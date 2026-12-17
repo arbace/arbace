@@ -865,6 +865,10 @@
 (def ^:dynamic *cblock* nil) ; the enclosing C block's compound literal objects: an atom of [:let D] markers (compound-lit)
 (def ^:dynamic *expr* false) ; block-stmts over an expression's region, no C block of its own
 
+;; the operands that take a place (a statement expression's value, a value's member: §15.3)
+(def ^:private place-cons #{["flat.load" 0] ["place.member" 0] ["place.index" 0] ["flat.addr" 0] ["flat.decay" 0]
+                            ["flat.store" 0] ["flat.update" 0] ["place.arrow" 0] ["num.part" 0]})
+
 (defn- take-val [v]
   (let [x (get @*env* v)]
     (when (nil? x) (machine! :shape (str "a value not pending: " v)))
@@ -879,7 +883,7 @@
 
 (defn- entry-of [op] (get-in (attrs op) [:c.res :entry]))
 
-(declare block-stmts value-of-region value-of-region* effect-region stmt-forms init-value fold-heads function-uses call-value*
+(declare read-place block-stmts value-of-region value-of-region* effect-region stmt-forms init-value fold-heads function-uses call-value*
          const-init? bare-addrs compound-lit)
 
 (defn- addr-form
@@ -996,7 +1000,11 @@
                      ;; a union's member: an unsafe read (a write too, one block an access)
                      (if (:p v)
                        (cond-> (dissoc (assoc v :p (list '. (get (:alias @*f*) (:p v) (:p v)) f) :t t :r mr) :sbase :bit) union (assoc :unsafe true) bit (assoc :bit bit))
-                       (cond-> {:p (list '. (:e v) f) :t t :r mr :fx (:fx v) :rvalue true :unsafe union} bit (assoc :bit bit))))
+                       (let [m (cond-> {:p (list '. (:e v) f) :t t :r mr :fx (:fx v) :rvalue true :unsafe union} bit (assoc :bit bit))]
+                         ;; a value's member no place op consumes (`({ ..; t; }).x - 1`: cstruct loads it nowhere): read
+                         (if (some place-cons (get *cons* (first (results op))))
+                           m
+                           (read-place m)))))
     "place.arrow" (let [[v] args
                         ;; a chain p->a->b (cstruct's one operation, its members' names its data in order: pr41750): each
                         ;; member but the last read through its pointer, a pointer itself
@@ -1034,8 +1042,14 @@
   "Statements then a value: one Rust block expression. A constant value suffixed: the block no constant, a method's receiver
   (`{ if n != 0 { return 5 } 3i32 }.wrapping_add(1)`) needs its type (an unsuffixed literal's method is rustc's E0689)."
   [stmts v]
-  (if (empty? stmts)
-    v
+  (cond
+    (empty? stmts) v
+    ;; a place kept for its consumers (a statement expression's `({ struct large t; ..; t; }).x`): the block reads it, a value
+    ;; as a place (`{ ..; t }.x`); its statements were dropped, the block `()` (20020320-1)
+    (and (:p v) (nil? (:e v)))
+    (let [r (read-place v)]
+      {:p (apply list 'do (concat stmts [(:e r)])) :t (:t v) :r (place-r v) :fx true :rvalue true})
+    :else
     (let [e (if (and (some? (:c v)) (or (int-t? (:t v)) (float-t? (:t v)))) (typed-lit v) (:e v))]
       (assoc v :e (apply list 'do (concat stmts [e])) :c nil :fx true))))
 
@@ -1770,9 +1784,12 @@
                           (let [[s v] (value-of-region (last rs))
                                 ;; its value a place (`({ int v = ..; v; })`) taken as a value (an operand of no place, `t +=
                                 ;; ({..})`: cstruct loads it nowhere): read
-                                pl #{["flat.load" 0] ["place.member" 0] ["place.index" 0] ["flat.addr" 0] ["flat.decay" 0]
-                                     ["flat.store" 0] ["flat.update" 0] ["place.arrow" 0] ["num.part" 0]}
-                                v (if (and (:p v) (not (contains? v :e)) (not (every? pl (get *cons* (first (results op))))))
+                                pl place-cons
+                                cs (get *cons* (first (results op)))
+                                ;; a member of it after statements (`({ struct large t; t.x = 2; t; }).x`, 20020320-1): read,
+                                ;; the member the block's (`{ ..; t }.x`), a value's
+                                v (if (and (:p v) (not (contains? v :e))
+                                           (or (not (every? pl cs)) (and (seq (into stmts s)) (seq cs) (every? #{["place.member" 0]} cs))))
                                     (read-place v) v)]
                             (block-expr (into stmts s) v))
                           {:stmts (into stmts (effect-region (last rs))) :void true}))

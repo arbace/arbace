@@ -1818,13 +1818,16 @@ no hoisting into statements as Go needs.
     jumps were never taken (670-D40 (a)). Since 680 (its fixture test/c/run/stmt-expr-jumps.c) ci takes them at eval and AOT,
     and the fixture takes each, as well as not: a `return`, `break`, `continue` and `goto` out of a statement expression in
     D functions (`into`, `cross`) and in ones printed structured (`sx`, `sxr`), and a `continue` and a `break` in an inner
-    loop's condition, the outer loop's (`sxc`). Taking them found three faults of c2r's printing, all fixed: a loop whose
+    loop's condition, the outer loop's (`sxc`). Taking them found four faults of c2r's printing, all fixed: a loop whose
     only `continue` stands in an inner loop's condition or step printed `break 'cN` with no block `'cN` (`loop-continues?`
     skipped a nested `for` whole, its body alone the inner loop's); a statement expression with a declaration inside, as a
     declaration's initializer, left its declaration's marker unprinted (`finish-lets` did not finish a `let`'s initializer);
     a statement expression's constant value as a method's receiver was an unsuffixed literal (`{ ..; 3 }.wrapping_add(1)`,
-    rustc's E0689), now suffixed (`3i32`), as `typed-lit` suffixes a constant receiver (`sxk`, `sxm`). ci's own fixture with
-    its long double and setjmp rows left out (c2r's refusals), one program a function, runs equal on rust-front's route.
+    rustc's E0689), now suffixed (`3i32`), as `typed-lit` suffixes a constant receiver (`sxk`, `sxm`); a struct's member of a
+    statement expression with statements (`({ struct large t; t.x = 2; t; }).x`, 20020320-1) printed the block's statements
+    and no value (`{ ..; t.x = 2; }`): the place is read, the member the block's (`{ ..; t }.x`), and a value's member that
+    no place operation consumes is read where it stands (`sxp`). ci's own fixture with its long double and setjmp rows left
+    out (c2r's refusals), one program a function, runs equal on rust-front's route.
   - *Checks.* Fixture test/core/kernel/c2r-dispatch.c covers a goto into a loop's body with its locals (one addressed), Duff's
     device, a computed goto through a static table and a local compared, jumps out of a statement expression taken and not,
     and crossing regions. Control `dispatch-state` (a goto to a C label lands at the next state) is caught by the run.

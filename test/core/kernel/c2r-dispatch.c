@@ -77,10 +77,18 @@ done:
 static int sxr(int n) { return 1 + ({ if (n < 0) return -100; n * 2; }); }
 
 /* a statement expression's constant value the receiver of the addition (`{ .. 3i32 }.wrapping_add(1)`), one initializing a
-   struct with a declaration inside, and a continue and a break in an inner loop's condition: the outer loop's (gcc's rule) */
+   struct with a declaration inside, a struct's member of one (`{ ..; t }.a`, 20020320-1), and a continue and a break in an
+   inner loop's condition: the outer loop's (gcc's rule) */
 struct pair { int a, b; };
 static int sxk(int n) { return ({ if (n) return 5; 3; }) + 1; }
 static int sxm(int n) { struct pair s = ({ struct pair t = { n, 2 }; if (n < 0) return -7; t; }); return s.a + s.b; }
+static struct pair gp = { 40, 50 };
+static int sxp(int n) {
+  int d = ({ struct pair t; t.a = n; if (n < 0) return -3; t; }).a - ({ if (n == 9) goto out; gp; }).b;
+  return d;
+out:
+  return 900;
+}
 static int sxc(int n) {
   int t = 0;
   for (int j = 0; j < 3; j++) {
@@ -119,7 +127,7 @@ int main(void) {
   printf("interp %d\n", interp(code));
   printf("sx %d %d %d %d %d\n", sx(2), sx(3), sx(5), sx(7), sx(10));
   printf("sxr %d %d %d\n", sxr(4), sxr(0), sxr(-1));
-  printf("sxk %d %d sxm %d %d sxc %d %d %d\n", sxk(0), sxk(1), sxm(5), sxm(-1), sxc(2), sxc(9), sxc(-7));
+  printf("sxk %d %d sxm %d %d sxc %d %d %d sxp %d %d %d\n", sxk(0), sxk(1), sxm(5), sxm(-1), sxc(2), sxc(9), sxc(-7), sxp(4), sxp(-1), sxp(9));
   printf("cross %d %d %d %d\n", cross(2), cross(3), cross(12), cross(61));
   return 0;
 }
