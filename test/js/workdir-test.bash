@@ -2,7 +2,7 @@
 # bin/lib/jsi/workdir.bash's jsi_work_clear, the JavaScript crop's guard on a check's work directory (2026-12-17, the user's
 # ruling: every check of the crop that clears a --work clears it there): a directory that holds something a check did not put
 # there is refused and kept (the negative control), an absent, empty or marked one cleared and marked, the crop's own places
-# (.tmp/jsi, .tmp/repr-js) cleared as they are; and no script of the crop removes a work directory another way. No build, no
+# (.tmp/jsi, .tmp/repr-js) cleared as they are, a DIR judged where it resolves; and no script of the crop removes a work directory another way. No build, no
 # tool: seconds. Usage: test/js/workdir-test.bash
 set -u
 root=$(cd "$(dirname "$0")/../.." && pwd)
@@ -12,8 +12,8 @@ fail=0
 ok() { echo "ok   $1"; }
 bad() { echo "FAIL $1"; fail=1; }
 w=$(mktemp -d "$TMPDIR/workdir-test.XXXXXX")
-own=$root/.tmp/repr-js/workdir-test.$$
-trap 'rm -rf "$w" "$own"' EXIT
+own=$root/.tmp/repr-js/workdir-test.$$ decoy=$root/.tmp/workdir-test-decoy.$$
+trap 'rm -rf "$w" "$own" "$decoy"' EXIT
 
 # the negative control: a --work naming a directory that holds something else
 mkdir -p "$w/other" && echo keep > "$w/other/tarball.tar.gz"
@@ -31,6 +31,15 @@ mkdir -p "$w/old" && : > "$w/old/rows.tsv" && echo x > "$w/old/a" && jsi_work_cl
 
 # the crop's own places: repr-js's as jsi's
 mkdir -p "$own" && echo x > "$own/f" && jsi_work_clear "$own" && [ ! -e "$own/f" ] && ok "under .tmp/repr-js: cleared" || bad "under .tmp/repr-js"
+
+# the crop's own places as a DIR resolves, not by its text (REVIEW-tools-1217 W1): a .. out of .tmp/repr-js, a link under it to a
+# directory elsewhere, with a trailing slash; both refused, the decoy's file kept (test/gate/workdir-test.bash: the place itself)
+mkdir -p "$decoy" "$own" && echo keep > "$decoy/keep" && ln -sfn "$decoy" "$own/l"
+jsi_work_clear "$root/.tmp/repr-js/../workdir-test-decoy.$$" 2> /dev/null; rc=$?
+[ $rc = 2 ] && [ -f "$decoy/keep" ] && ok "control: a .. out of .tmp/repr-js refused, its file kept" || bad "a .. out of .tmp/repr-js: status $rc"
+jsi_work_clear "$own/l/" 2> /dev/null; rc=$?
+[ $rc = 2 ] && [ -f "$decoy/keep" ] && ok "control: a link under .tmp/repr-js (a trailing slash) refused, its target kept" || bad "a link under .tmp/repr-js: status $rc"
+rm -rf "$own"
 
 # every work directory of the crop's scripts cleared by the guard
 left=$(grep -n 'rm -rf "\$work"' "$root"/bin/jsi "$root"/bin/repr-js "$root"/bin/js "$root"/bin/lib/jsi/*.bash "$root"/bin/lib/repr-js/*.bash 2>&1)

@@ -52,6 +52,31 @@ for t in $tools; do
   done < <(grep -v '^#' "$places")
 done
 
+# a fabricated tool (ARBACE_WORK_PLACES) whose own place is scratch under the checkout, for the controls that would empty a
+# place before their fix (REVIEW-tools-1217): a DIR is judged where it resolves, never by its text
+fk=wdtest fr=$root/.tmp/workdir-test.$$; owns+=("$fr")
+printf '%s own %s\n' "$fk" "${fr#"$root/"}/own" > "$w/places.txt"
+wclear() { ARBACE_WORK_PLACES=$w/places.txt arbace_work_clear "$fk" "$1"; }
+fresh() { rm -rf "$fr"; mkdir -p "$fr/own/run" "$fr/decoy/inner" && echo keep > "$fr/decoy/keep" && echo keep > "$fr/decoy/inner/keep" \
+  && echo x > "$fr/own/run/f" && ln -s "$fr/decoy" "$fr/own/l"; }
+refused() { # NAME DIR FILE...: DIR refused (status 2), every FILE kept
+  local n=$1 d=$2 rc f gone=; shift 2; fresh
+  wclear "$d" 2> "$w/err"; rc=$?
+  for f; do [ -e "$f" ] || gone="$gone ${f#"$fr/"}"; done
+  [ $rc = 2 ] && [ -z "$gone" ] && ok "$fk: control: $n refused, kept" || bad "$fk: $n: status $rc, gone:${gone:- none} ($(head -1 "$w/err"))"
+}
+refused "a .. out of the place (own/../decoy)" "$fr/own/../decoy" "$fr/decoy/keep"
+refused "the place itself with a trailing slash" "$fr/own/" "$fr/own/run/f"
+refused "the place itself" "$fr/own" "$fr/own/run/f"
+refused "the place itself by a .. (own/run/..)" "$fr/own/run/.." "$fr/own/run/f"
+refused "a symbolic link under the place" "$fr/own/l" "$fr/own/l" "$fr/decoy/keep"
+refused "a symbolic link under the place, with a trailing slash" "$fr/own/l/" "$fr/decoy/keep"
+refused "a path through a symbolic link under the place (own/l/inner)" "$fr/own/l/inner" "$fr/decoy/inner/keep"
+refused "a file, not a directory" "$fr/decoy/keep" "$fr/decoy/keep"
+fresh; wclear "$fr/own/run/" && [ ! -e "$fr/own/run/f" ] && [ -e "$fr/own/run/.$fk-work" ] && ok "$fk: under its place with a trailing slash: cleared" \
+  || bad "$fk: under its place with a trailing slash"
+fresh; wclear "$fr/own/run/../new" && [ -e "$fr/own/new/.$fk-work" ] && ok "$fk: a .. that stays under its place: cleared" || bad "$fk: a .. under its place"
+
 # repr-asm's object-roundtrip end to end: a foreign --work refused, its file kept (no build: the guard comes first)
 if [ -n "${ARBACE_HOST_EXE:-}" ]; then
   mkdir -p "$w/asm-foreign" && echo keep > "$w/asm-foreign/tarball.tar.gz"
