@@ -1990,9 +1990,9 @@ Notes:
 ```clojure
 (go/const
   "Numbers fundamental to the encoding.\n"
-  [^{:val \uFFFD} RuneError \uFFFD]   ; the "error" Rune or "Unicode replacement character"
+  ^{:go/atext {1 "'\\uFFFD'"}} [^{:val \uFFFD} RuneError \uFFFD]   ; the "error" Rune or "Unicode replacement character"
   [^{:val 128} RuneSelf 0x80]                ; characters below RuneSelf are represented as ...
-  [^{:val (rune 0x10FFFF)} MaxRune (rune 0x10FFFF)]   ; Maximum valid Unicode code point.
+  [^{:val (rune 0x10FFFF)} MaxRune ^{:go/text "'\\U0010FFFF'"} (rune 0x10FFFF)]   ; Maximum valid Unicode code point.
   [^{:val 4} UTFMax 4])                      ; maximum number of bytes of a UTF-8 encoded ...
 
 (go/const

@@ -25,10 +25,11 @@
                           gc's positions name the forms file and its lines (§12.3)
 
   The library: print-package, print-forms (forms in memory to {name text}), print-file."
-  (:require [arbace.repr.go.print-code :as code]
+  (:require [arbace.repr.go.lit :as lit]
+            [arbace.repr.go.print-code :as code]
             [arbace.repr.go.print-emit :as e]
             [arbace.string :as str])
-  (:import [java.io File FileInputStream InputStreamReader]
+  (:import [java.io File FileInputStream InputStreamReader StringReader]
            [java.nio.charset StandardCharsets]
            [java.nio.file Files CopyOption StandardCopyOption]
            [java.security MessageDigest]
@@ -47,6 +48,88 @@
         (loop [acc []]
           (let [f (read r false eof)]
             (if (identical? f eof) acc (recur (conj acc f)))))))))
+
+;; The spellings an integer's text in the forms carries (WF-6-H1 (c)): Arbace's reader reads 0x1F,
+;; 017, 8r17 and 2r101 as numbers, their spelling lost; the printer reads them as PLs with
+;; their Go spelling. A file's text is scanned for its tokens (strings, comments and character
+;; literals skipped), each integer token in a radix Go has (lit/go-radix-text) replaced by
+;; (go/spelled TOKEN "GO-TEXT") before it is read, which the forms then hold as a PL.
+
+(def ^:private clj-tokens
+  #"(?s)\"(?:[^\"\\]|\\.)*\"|;[^\n]*|\\.[^\s,()\[\]{}\";]*|[^\s,()\[\]{}\";\\'@^`~#]+")
+
+(defn spelled-text
+  "The text of a forms file with each integer token in a radix Go has (lit/go-radix-text)
+  replaced by (go/spelled TOKEN \"GO-TEXT\"), and the count of tokens replaced."
+  [^String text]
+  (let [m (re-matcher clj-tokens text)
+        sb (StringBuilder.)]
+    (loop [at 0 n 0]
+      (if (.find m)
+        (let [t (.group m)
+              g (when-not (#{\" \; \\} (.charAt t 0)) (lit/go-radix-text t))]
+          (if g
+            (do (.append sb (subs text at (.start m)))
+                (.append sb (str "(go/spelled " t " \"" g "\")"))
+                (recur (.end m) (inc n)))
+            (recur at n)))
+        (do (.append sb (subs text at))
+            [(str sb) n])))))
+
+(defn- spelled-form? [x] (and (seq? x) (= 'go/spelled (first x)) (= 3 (count x))))
+
+(defn- unspell
+  "x with every (go/spelled v t) its value v, in the forms and their metadata."
+  [x]
+  (let [m (when (instance? arbace.lang.IObj x) (meta x))
+        x' (cond
+             (spelled-form? x) (second x)
+             (seq? x) (apply list (map unspell x))
+             (vector? x) (mapv unspell x)
+             (map? x) (into (empty x) (map (fn [[k v]] [(unspell k) (unspell v)])) x)
+             (set? x) (into (empty x) (map unspell) x)
+             :else x)]
+    (if (and m (not (spelled-form? x))) (with-meta x' (unspell m)) x')))
+
+(defn- spell
+  "x with every (go/spelled v t) a PL of v spelled t, in the forms and in the type forms of
+  :tag and :type-params metadata (the other metadata, maps and the values of (rune n) and
+  (byte-string ...) their values)."
+  [x]
+  (let [m (when (instance? arbace.lang.IObj x) (meta x))
+        m (when m (cond-> (unspell (dissoc m :tag :type-params))
+                    (contains? m :tag) (assoc :tag (spell (:tag m)))
+                    (contains? m :type-params) (assoc :type-params (spell (:type-params m)))))
+        x' (cond
+             (spelled-form? x) (code/->PL (second x) nil (nth x 2) nil)
+             (and (seq? x) (#{'rune 'byte-string} (first x))) (unspell x)
+             (seq? x) (apply list (map spell x))
+             (vector? x) (mapv spell x)
+             (or (map? x) (set? x)) (unspell x)
+             :else x)]
+    (if (and m (instance? arbace.lang.IObj x')) (with-meta x' m) x')))
+
+(defn read-forms-spelled
+  "The forms of a file as read-forms gives them, each integer its text in the file spells in a
+  radix Go has a PL with its Go spelling (WF-6-H1 (c)): in the forms of declarations, and in
+  the type forms of their :tag and :type-params metadata."
+  [path]
+  (let [text (String. (Files/readAllBytes (.toPath (File. (str path)))) StandardCharsets/UTF_8)
+        [stext n] (spelled-text text)
+        forms (with-open [r (LineNumberingPushbackReader. (StringReader. stext))]
+                (binding [*read-eval* false]
+                  (let [eof (Object.)]
+                    (loop [acc []]
+                      (let [f (read r false eof)]
+                        (if (identical? f eof) acc (recur (conj acc f))))))))]
+    (if (zero? n)
+      forms
+      (mapv (fn [f]
+              (if (and (seq? f) (str/starts-with? (str (first f)) "go/")
+                       (not (#{'go/file 'go/package} (first f))))
+                (spell f)
+                (unspell f)))
+            forms))))
 
 (defn- go-ns-aliases
   "The qualifiers naming arbace.go in an ns form's :require."
@@ -316,7 +399,7 @@
       (e/tok "package") (e/sp) (e/tok (name-text (or (:package opts) pkg-name)))
       (e/nl 0)
       (write-imports (:imports opts))
-      (let [decls (vec decls)
+      (let [decls (mapv code/wrap-spelled decls)
             n (count decls)
             starts (when lines? (chunk-starts decls))]
         (if (empty? starts)
@@ -423,7 +506,7 @@
 (defn print-package
   "Prints the package of the forms file at path into out-dir; returns the file names."
   [path out-dir opts]
-  (let [pkg (collect path)
+  (let [pkg (collect path read-forms-spelled)
         out (File. (str out-dir))
         layout (:layout opts)
         files (print-forms pkg (assoc opts :layout (or layout (when (= :full (:positions (:package pkg))) :full))))]
