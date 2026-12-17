@@ -4561,12 +4561,19 @@ The results (2026-12-17, this host, `bin/core-kernel clojure-sample --no-twin`; 
 | namespace | forms (lowered, refused) | vars, effects | targets | probes (grid + extra + test files') | equal | tests, assertions | controls found |
 |---|---|---|---|---|---|---|---|
 | arbace.core.protocols | 14, 0 | 10, 5 | 34 | 23,745 (23,745 + 0 + 0) | 23,745 | no test file | 3 of 3 |
+| arbace.instant | 29, 0 | 23, 6 | 29 | 9,658 (9,372 + 286 + 0) | 9,658 | no test file | 3 of 3 |
 
 Phase 2's namespaces under the new check (each verdict and control as before; more probes, from the calls the test files make
 while they load): arbace.math 3,546, arbace.string 9,959, arbace.set 7,520, arbace.walk 3,077, cr9.sample 2,547, all equal.
 
+The extra probes (a namespace's own values, `extra-probes`): arbace.instant's instants (RFC 3339 texts, valid and not, read by
+its three readers and parse-timestamp; Dates, Calendars in three zones and Timestamps with nanoseconds printed by print-method
+and print-dup into a fresh writer each, whose text is part of the outcome; the constructors' fields; civil days). An instant's
+canonical text is its time (and nanoseconds, zone), a UUID's, a file's, a URL's their text.
+
 The controls: arbace.core.protocols: seq-reduce's first made second (366 probes), the first `reduced?` test made a truth test (270),
-CollReduce's extension to ASeq made LazySeq's (1,091).
+CollReduce's extension to ASeq made LazySeq's (1,091). arbace.instant: leap-year?'s 400 made 100 (2), print-date's and
+print-calendar's roots swapped (2,256), the unit's first quot (print-date's hours) made rem (15).
 
 ### 21.10 Decisions phase 3 adds (CR9-29 to CR9-35), not taken: what is built carries the recommended option
 

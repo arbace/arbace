@@ -58,6 +58,13 @@
     (str (canon-coll (str (.getName (class v)) (when (meta v) (str "^" (canon (dissoc (meta v) :line :column)))))
                      (if (map? v) (mapcat identity v) v)))
     (instance? Class v) (str "class " (.getName ^Class v))
+    ;; values phase 3's namespaces make (CR9-33): instants, UUIDs, files, URLs by their contents
+    (instance? java.sql.Timestamp v) (str "java.sql.Timestamp " (.getTime ^java.util.Date v) " " (.getNanos ^java.sql.Timestamp v))
+    (instance? java.util.Date v) (str (.getName (class v)) " " (.getTime ^java.util.Date v))
+    (instance? java.util.Calendar v) (str (.getName (class v)) " " (.getTimeInMillis ^java.util.Calendar v) " "
+                                          (.getID (.getTimeZone ^java.util.Calendar v)))
+    (or (instance? java.util.UUID v) (instance? java.io.File v) (instance? java.net.URL v) (instance? java.net.URI v))
+    (str (.getName (class v)) " " (str v))
     :else (.getName (class v))))
 
 (defn fresh
@@ -248,6 +255,10 @@
    [["first-as-second" "the first call of arbace.core/first (seq-reduce's) made second" "{:name \"arbace.core/first\"}" "{:name \"arbace.core/second\"}"]
     ["reduced-as-truth" "the first reduced? test (RT/isReduced) made a truth test (RT/booleanCast)" ":member \"arbace.lang.RT/isReduced\"" ":member \"arbace.lang.RT/booleanCast\""]
     ["aseq-as-lazyseq" "CollReduce's extension to ASeq made LazySeq's" "{:class \"arbace.lang.ASeq\"}" "{:class \"arbace.lang.LazySeq\"}"]]
+   "arbace.instant"
+   [["leap-400" "leap-year?'s (divisible? year 400) made 100" ":datum \"400\"" ":datum \"100\""]
+    ["print-date-calendar" "print-date's and print-calendar's roots swapped" [":name \"arbace.instant/print-date\"" ":name \"arbace.instant/print-calendar\""]]
+    ["first-div-rem" "the unit's first quot (print-date's hours) made rem" ":op \"div\"" ":op \"rem\""]]
    "arbace.walk"
    [["pre-post-swapped" "prewalk's and postwalk's roots swapped" [":name \"arbace.walk/prewalk\"" ":name \"arbace.walk/postwalk\""]]
     ["record-test" "walk's IRecord test made IMapEntry" "{:class \"arbace.lang.IRecord\"}" "{:class \"arbace.lang.IMapEntry\"}"]
@@ -399,8 +410,9 @@
     (cond
       (and sub (protocol? bv)) [(:arglists (get (:sigs bv) (keyword (subs sub (inc (.lastIndexOf ^String sub "#")))))) false]
       (or sub (instance? arbace.lang.MultiFn bv)) [(get method-arglists base) false]
-      v [(:arglists (meta v)) (boolean (:macro (meta v)))]
-      :else [nil false])))
+      (and v (:arglists (meta v))) [(:arglists (meta v)) (boolean (:macro (meta v)))]
+      ;; a fn no :arglists names (a def of a fn value): one to three arguments
+      :else ['([a] [a b] [a b c]) false])))
 
 (defn- probe-target? [x] (or (fn? x) (instance? arbace.lang.MultiFn x)))
 
@@ -436,7 +448,44 @@
           {} (range rounds)))
 
 ;; probes beyond the grid, by namespace: [NAME [ARG ...]] (an argument made anew per call by fresh)
-(defn- extra-probes [ns-sym] [])
+(def ^:private writer (fresh "writer" #(java.io.StringWriter.)))
+
+(def ^:private instant-texts
+  ["1970-01-01T00:00:00Z" "2026-12-17T20:30:15.123-05:00" "1985-04-12T23:20:50.52Z" "1985" "1985-04" "1985-04-12T23"
+   "1985-04-12T23:20" "2000-02-29T23:59:60.999999999+14:00" "1999-02-29T00:00:00Z" "1937-01-01T12:00:27.87+00:20"
+   "1582-10-10T00:00:00Z" "0001-01-01T00:00:00.000000001Z" "2026-13-01T00:00:00Z" "2026-12-17T24:00:00Z" "not a date" ""])
+
+(def ^:private instant-millis [0 -1 1 1765000000123 -62135596800000 253402300799999 951782400000 -12219292800001])
+
+(defn- instant-probes []
+  (let [i "arbace.instant/" c "arbace.core/"
+        dates (map #(java.util.Date. (long %)) instant-millis)
+        cals (for [ms instant-millis z ["GMT" "GMT+05:30" "GMT-08:00"]]
+               (fresh (str "calendar " ms " " z) #(doto (java.util.GregorianCalendar. (java.util.TimeZone/getTimeZone ^String z))
+                                                    (.setTimeInMillis (long ms)))))
+        stamps (for [ms instant-millis n [0 1 123456789 999999999]] (doto (java.sql.Timestamp. (long ms)) (.setNanos (int n))))
+        fields [[2026 12 17 20 30 15 123000000 -1 5 0] [1970 1 1 0 0 0 0 0 0 0] [1 1 1 0 0 0 1 1 14 0]
+                [2000 2 29 23 59 60 999999999 1 0 20] [1582 10 10 0 0 0 0 0 0 0] [-1 1 1 0 0 0 0 0 0 0]]]
+    (concat
+      (for [t instant-texts nm ["read-instant-date" "read-instant-calendar" "read-instant-timestamp"]] [(str i nm) [t]])
+      (for [t instant-texts] [(str i "parse-timestamp") [vector t]])
+      (for [f fields nm ["construct-date" "construct-calendar" "construct-timestamp"]] [(str i nm) f])
+      (for [f fields] [(str i "validated") [vector]])
+      (for [[y m d] (map #(take 3 %) fields) lp [true false]] [(str i "days-in-month") [m lp]])
+      (for [[y m d] (map #(take 3 %) fields)] [(str i "civil->days") [y m d]])
+      (for [n [0 -1 1 719468 -719468 2932896 -2932897 100000000]] [(str i "days->civil") [n]])
+      (for [y [1600 1700 1900 2000 2024 2026 -4]] [(str i "leap-year?") [y]])
+      (for [x dates mm ["print-method" "print-dup"]] [(str c mm "@java.util.Date") [x writer]])
+      (for [x cals mm ["print-method" "print-dup"]] [(str c mm "@java.util.Calendar") [x writer]])
+      (for [x stamps mm ["print-method" "print-dup"]] [(str c mm "@java.sql.Timestamp") [x writer]])
+      (for [x dates] [(str i "print-date") [x writer]])
+      (for [x cals] [(str i "print-calendar") [x writer]])
+      (for [x stamps] [(str i "print-timestamp") [x writer]]))))
+
+(defn- extra-probes [ns-sym]
+  (case (str ns-sym)
+    "arbace.instant" (instant-probes)
+    []))
 
 (defn check [root ns-sym test out pin & flags]
   (let [t0 (System/currentTimeMillis)
