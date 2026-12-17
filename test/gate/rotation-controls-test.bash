@@ -52,6 +52,11 @@ arbace_tool -e "
                     \"x86i-check\" (map #(str (nth % 1) \"/\" (nth % 2)) (fields \"test/asm/controls-x86i.txt\"))
                     \"a64i-check\" (map #(str (nth % 1) \"/\" (nth % 2)) (fields \"test/asm/controls-a64i.txt\"))
                     \"haskell-lib-stg\" (map first (fields \"test/haskell/lib-stg-controls.txt\"))
+                    ;; the round trip's controls (rt_controls: subject and reference in the list, else left) of the rotated parts' corpora
+                    ;; alone: samples' and stdlib's are ocaml-read's, never rotated (GDS28 (a)), and no rotated part has one (2026-12-17)
+                    \"ocaml-roundtrip\" (let [ps (set (map #(str (:part %)) (:parts (first (filter #(= nm (str (:name %))) steps)))))]
+                                          (for [x (fields \"test/ocaml/roundtrip-controls.txt\") :when (ps (first x)) y [(nth x 2) (nth x 3)]]
+                                            (str (first x) \"/\" y)))
                     \"asm-amd64-encode\" (for [f [\"test/asm/controls-encode.txt\" \"test/asm/controls-print.txt\" \"test/asm/controls-cross.txt\"]
                                               x (fields f) y [(nth x 1) (nth x 2)]] (arbace.string/replace y #\"^mc-x86/\" \"\"))
                     nil))
