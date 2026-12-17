@@ -31,6 +31,8 @@
 #      uncapped with a word at HEAVY_LOCK_CGROUP=0; a 24 GiB job's group as before (125%, oom.group 1); `all` runs alone, both
 #      ways, with memory to spare (the controls: the version before GM-1 (b) runs it beside a holder); on the real kernel
 #      (cgroup v2, the test's own parent), at a floor of 3 (a cap of 1 GiB) a process past it is killed and the job goes on.
+#  16. a signal (TERM, HUP) to a job's process group: heavy-lock exits 143 with its group removed (a fake root); the control
+#      HEAVY_LOCK_TEST_OLD_SIG (the version before, a bin/heavy-lock) leaves it.
 # The cgroups (cases 2b, 8, 12, 15): never the host's arbace-lock/ (its live jobs' groups): HEAVY_LOCK_CGROUP_ROOT is a parent of
 # the test's own, /sys/fs/cgroup/arbace-lock-test-PID (made with +memory +pids when the root has the memory controller and
 # this runs as root, removed at the end), else a directory with no controller (the real-cgroup cases skipped).
@@ -39,7 +41,8 @@
 # (looked) or its ticket (ticketed), its message (saidmem), a plain flock blocked (blocked), each 30 s at most. With sleeps of 0.3 s
 # between them and holders of 1 to 4 s, a run under strace failed case 5 (the plain flock before the ticket) and case 13 (the
 # holders gone before the waiters), the lock right in both.
-# HEAVY_LOCK_TEST_HL: another bin/heavy-lock to test (the negative proof: f9374cfdf's fails 9-14).
+# HEAVY_LOCK_TEST_HL: another bin/heavy-lock to test (the negative proof: f9374cfdf's fails 9-14). HEAVY_LOCK_TEST_CGROUP=0: no
+# cgroup of the test's own made (the real-cgroup cases skipped).
 # Usage: test/gate/heavy-lock-test.bash
 # gate-tests: alone (its jobs hold on each other)
 set -uo pipefail
@@ -57,7 +60,8 @@ unset ARBACE_HEAVY_HELD ARBACE_HEAVY_CMD HEAVY_LOCK_WAITS HEAVY_MEM_GIB HEAVY_LO
 G=1048576
 # the test's own cgroup parent (never the host's arbace-lock/, where the live jobs' groups are)
 CGR=/sys/fs/cgroup/arbace-lock-test-$$
-if grep -qw memory /sys/fs/cgroup/cgroup.subtree_control 2>/dev/null && mkdir "$CGR" 2>/dev/null \
+# (HEAVY_LOCK_TEST_CGROUP=0: none made, the real-cgroup cases skipped: a host where no test may make a cgroup, a clean run beside)
+if [ "${HEAVY_LOCK_TEST_CGROUP:-1}" != 0 ] && grep -qw memory /sys/fs/cgroup/cgroup.subtree_control 2>/dev/null && mkdir "$CGR" 2>/dev/null \
    && echo "+memory +pids" > "$CGR/cgroup.subtree_control" 2>/dev/null; then
   trap 'for c in "$CGR"/arbace-lock/*/; do rmdir "$c" 2>/dev/null; done; rmdir "$CGR/arbace-lock" "$CGR" 2>/dev/null' EXIT
 else
@@ -369,6 +373,39 @@ else
   echo "skip 15 (real): no cgroup v2 memory and pids controllers of the test's own ($CGR)"
 fi
 unset HEAVY_LOCK_MEMTOTAL_KIB HEAVY_LOCK_MEMAVAIL_KIB
+
+# 16. a signal to a job's process group (TERM, HUP) removes its group (the review of 2026-12-17: heavy-lock's `exit 143` trap
+#     skipped the rmdir): on a fake root, the job (heavy-lock's group of its own, setsid) empties its group's plain files (so
+#     that a plain rmdir can succeed, as the kernel's does) and waits; the process group signalled, heavy-lock exits 143 and
+#     its group is gone. The control: the version before (HEAVY_LOCK_TEST_OLD_SIG, a bin/heavy-lock) leaves it
+cat > "$T/sigjob" <<'EOF'
+#!/bin/bash
+g=$(grep -lx "$$" "$HEAVY_LOCK_CGROUP_ROOT"/arbace-lock/*/cgroup.procs 2>/dev/null | head -1); g=${g%/cgroup.procs}
+[ -n "$g" ] && for f in cgroup.procs memory.max memory.oom.group pids.max; do rm -f "$g/$f"; done
+echo "$1 start $(date +%s%N) ${g:--}" >> "$LOG"
+sleep 60
+EOF
+chmod +x "$T/sigjob"
+sig_case() {  # sig_case HEAVY-LOCK SIGNAL NAME: prints "STATUS GROUP-LEFT(0/1)"
+  local hl=$1 sg=$2 g pg st left=0
+  case_dir "sig-$3"; mkdir -p "$D/cg"; echo "memory pids" > "$D/cg/cgroup.subtree_control"
+  HEAVY_LOCK_CGROUP_ROOT=$D/cg HEAVY_MEM_GIB=1 setsid "$hl" "$T/sigjob" S 2> "$D/stderr.S" < /dev/null & pg=$!
+  await has_start S > /dev/null
+  g=$(awk '$1 == "S" && $2 == "start" {print $4}' "$LOG" < /dev/null)
+  # (setsid made the group, heavy-lock its leader: $!; never another group signalled)
+  [ "$(awk '{sub(/^.*\) /, ""); print $3}' "/proc/$pg/stat" 2>/dev/null < /dev/null)" = "$pg" ] && kill -"$sg" -- "-$pg"
+  wait "$pg"; st=$?
+  [ -n "$g" ] && [ "$g" != - ] && [ -d "$g" ] && left=1
+  echo "$st $left"
+}
+for sg in TERM HUP; do
+  r=$(sig_case "$HL" "$sg" "$sg")
+  [ "$r" = "143 0" ] && ok "16: SIG$sg to the job's group: heavy-lock exits 143, its group removed" || bad "16: SIG$sg: status and group left: $r ($(cat "$T/sig-$sg/stderr.S"))"
+done
+if [ -n "${HEAVY_LOCK_TEST_OLD_SIG:-}" ]; then
+  r=$(sig_case "$HEAVY_LOCK_TEST_OLD_SIG" TERM old)
+  [ "$r" = "143 1" ] && ok "16: the control: the version before leaves its group after SIGTERM" || bad "16: control: $r"
+fi
 
 [ "$fail" = 0 ] && echo "heavy-lock-test: passed" || echo "heavy-lock-test: FAILED"
 exit "$fail"

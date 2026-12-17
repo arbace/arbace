@@ -334,6 +334,11 @@ flock -u "$fa"
 # the slot held: the seconds waited appended to HEAVY_LOCK_WAITS when set (bin/gate's step's .waits: the summary's "its
 # tools waited ... for the lock"), then CMD, which inherits the held slot's descriptor (as flock(1)'s child did), not the others'
 [ -z "${HEAVY_LOCK_WAITS:-}" ] || echo $(( $(date +%s) - t0 )) >> "$HEAVY_LOCK_WAITS"
+# from here a signal (TERM, INT, HUP) no longer exits at once: it is noted, the job (which has it too, when it went to the group)
+# ends, and its group is still read and removed below, then 143 (the trap's `exit 143` skipped the rmdir, a group left behind
+# in arbace-lock/: the review of 2026-12-17); a signal before the job starts ends here, its group removed
+hl_sig=
+trap 'hl_sig=1' TERM INT HUP
 cg=
 if cg_on; then
   mkdir -p "$cg_root/arbace-lock" 2>/dev/null
@@ -349,6 +354,7 @@ if cg_on; then
      && echo 1 > "$cg/memory.oom.group" 2>/dev/null; then :; else rmdir "$cg" 2>/dev/null; cg=; fi
 fi
 [ -z "$all" ] || [ -n "$cg" ] || echo "heavy-lock: HEAVY_MEM_GIB=all runs uncapped: no cgroup v2 memory and pids controllers at $cg_root (or HEAVY_LOCK_CGROUP=0)" >&2
+if [ -n "$hl_sig" ]; then [ -z "$cg" ] || rmdir "$cg" 2>/dev/null; exit 143; fi
 ( [ -z "$cg" ] || echo "$BASHPID" > "$cg/cgroup.procs" || exit 125
   for k in "${!fd[@]}"; do [ "$k" = "$slot" ] || eval "exec ${fd[k]}>&-"; done; eval "exec $fa>&-"
   export ARBACE_HEAVY_HELD=1 ARBACE_HEAVY_LOCK="$lock" ARBACE_HEAVY_SLOT="$slot"; exec "$@" )
@@ -366,4 +372,5 @@ fi
 if [ -n "$cg" ]; then
   for _ in 1 2 3 4 5; do rmdir "$cg" 2>/dev/null && break; sleep 1; done
 fi
+[ -z "$hl_sig" ] || exit 143
 exit "$st"
