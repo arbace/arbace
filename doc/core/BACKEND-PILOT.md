@@ -1104,3 +1104,143 @@ the image. What queue 692 added is ISA-independent in its data and closes none o
   compute long double natively with the x87 unit.
 - **What both refuse**: setjmp (CR12-P22) and the wide yields of more than 128 bits (CR12-P23) for the same reasons;
   va_pack_len is a step on both (CR12-P24).
+
+## 17. CR12 on amd64 (queue 714): the shared split and the emitter, as built
+
+The brief (reports/691-cr12-amd64-brief.md) and the user's rulings (CR12-A1 to A12 as recommended; A2 with P7 (b)'s cap at 3;
+A7 (b) first; A12 = P16 (a)). Built on arm64 (the VM): everything amd64's code needs short of running it. What runs only on
+amd64 is in §17.6.
+
+### 17.1 The split (CR12-A11 (a); 6ec730841, b91a334d7)
+
+`arbace.kernel.native` is the ISA-neutral half: the table's kinds, the context's words, the state of a function's emission, the
+walk of the operations (control, the exits, P6 (b)'s fallback, P7 (b)'s held values, native calls' frames), the image's
+writer, `emit --isa arm64|amd64` and `mutate` (dispatching on the image's header). It calls the ISA's half through its table
+`isa` (`:b! :bcond! :cbz! :mov-imm! :slot-ld! :exit! :return! :table-body! :spill-forms :direct-call! :prologue! :igoto!
+:copy-f! :copy-w! :assemble :code-lines :mutate`, the temporaries and the header), loaded on first use:
+`arbace.kernel.native.arm64` (A64's templates, encoder and layout, moved unchanged) and `arbace.kernel.native.amd64`.
+
+The loader: `check_a64.go` (a64i's checks, moved), `check_x86.go` (§17.3), `native.go` the neutral half (the image's ISA from
+its header; `Prepare` refuses every function of an image of another ISA than GOARCH), `native_linux.go` for both ISAs
+(`linux && (arm64 || amd64)`, CR12-A10 (a): bytes mapped, the region's rest the ISA's fill, int3 on amd64), `native_other.go`
+elsewhere. The check files' names carry no GOARCH suffix, so both checks build on every host.
+
+The proof: arm64's images byte-identical with 727c28cc8's (native-sample, c-sample, native-oob, and the eight's, torture's 62
+and CR4a's 23 emit-list images: 96 images and their tables); native-sample 66 judged, 0 failed (23:02:06 to 23:03:41 UTC).
+The split went in as two commits: 6ec730841 holds only the loader file's rename (its `git add` failed on the old path and the
+commit went through with the staged rename alone), b91a334d7 the content.
+
+### 17.2 The emitter (CR12-A1 to A10)
+
+- **A1, the call.** Go's ABIInternal through a func value: the context in RAX, the exit code in RAX; RSP, RBP and R14 never
+  named, X15 only read (ucomisd's zero), DF never set. The self-test is `48 ff c0 c3` (inc rax; ret: 41 gives 42).
+- **A2, the registers.** RBX the context, RSI the slots, R13 the countdown, R12 the arena's top; RAX, RCX, RDX scratch (the
+  exit code, division's and a shift's implicit operands, a window's offset, a float slot's base); R8-R11, RDI, R15 the six
+  temporaries (R15 only in a `-buildmode=exe` executable: the check reads runtime/debug's build setting); X0-X7 the floats.
+  The frame's base (word 18), the statics (word 2), the windows (3-14) are memory operands. P7 (b)'s cap is 3.
+- **A3, the poll.** A back edge is `dec r13; jne T; mov eax, YIELD; ret` (`49 ff cd`, `0f 85 rel32`, `b8 imm32`, `c3`), the
+  yield resuming at T; the native entry's the same over its yield (`0f 85 06 00 00 00`), 15 bytes, resuming after it.
+- **A4, floats.** SSE2's legacy encodings: addsd, subsd, mulsd, divsd, ucomisd, cvt*, movsd, movq between the files.
+  A NaN result the evaluator looks at is its step (`ucomisd x, x; jp`); F2I is cvttsd2si with no steps (ci's F2I is x86's:
+  u64 and p by gcc's two-step sequence, `_Bool` by `ucomisd` with X15, setne or setp); fneg flips bit 63 through RAX; the
+  compares are ucomisd with `sete`&`setnp`, `setne`|`setp`, `seta`/`setae` (swapped for < and <=). A float parameter's
+  rounding keeps crt's NaN bits by queue 692's integer path (cvtsd2ss would quiet a signaling NaN). A u64 to a float:
+  gc's halving with the sticky bit for a value with its top bit set (one rounding).
+- **A5.** No red zone, no push, no call: a native call is a jump with its return address from a RIP-relative lea in the
+  record, its return `jmp *%rcx`.
+- **A6, division.** idiv runs only for a divisor neither 0 nor -1 (by -1: neg, the remainder 0; the minimum by -1 is ci's
+  trap's step, as on arm64), div only for a divisor not 0, with RDX zeroed: no #DE at a native PC.
+- **A7 (b), the encoding.** Each instruction by the asm crop's matcher and encoder (`arbace.asm.amd64.asm/assemble-one`), the
+  forms in its operand order; every branch in its long form (obj's relaxation, JCC_4 and JMP_4); every PC-relative operand
+  a fixup this namespace patches from its own one-pass layout (each size known before any offset). A fixup in any other
+  instruction is refused.
+- **A8, the check** (§17.3): each instruction's line is `i OFF HEX FORM | TEXT`, TEXT the matcher's MCInst as x86i's
+  `Inst.Text` writes it; the header `arbace-native 2 amd64`.
+- **A9, the boundary set** (§17.3).
+- **A10.** One `native_linux.go` for both ISAs; amd64's functions each at a 16-byte boundary, the gaps and the region's rest
+  `cc`.
+- **692's findings carried.** The `callees` line sizes the native entries' table (the image's, unchanged); the NaN path of
+  the float parameter's rounding; every case the templates do not cover is a refusal with its reason (a step by P6 (b)),
+  never an exception.
+
+**What amd64's first set refuses** (each its operation's step, P6 (b)): the wide class w (CR12-A13): its loads, stores,
+arithmetic, compares, conversions and constants. native-sample on amd64: 34 of 34 units native, 17155 instructions
+(84689 bytes), 253 operations their steps (arm64: 11, all of them wide operations arm64 steps too), every one of the wide
+class's kinds: wld 78, wbin 38, i2w 35, wst 32, w2i 19, wsh 17, wcmp 11, w 5, wneg 4, w2w 4, w2f 4, wtest 3, f2w 2, wnot 1. c-sample: 4 of 4, 1415 instructions, 12 steps; native-oob: 121 of 121,
+12860 instructions.
+
+### 17.3 The check on amd64 (check_x86.go)
+
+At a function's first entry (as a64i's on arm64) and, without mapping, by `flatrun --native-check IMAGE` on any host:
+
+1. **The sweep**: x86i's `Decode` at each recorded offset, from 0, each instruction where the previous ended; its length and
+   its `Text()` must be the image's, the sweep must end at the code's end.
+2. **The whitelist**: the templates' instructions by the matcher's name (no push, pop, call, std, syscall, loop, jrcxz,
+   VEX, EVEX, x87); no lock or rep prefix; no operand RSP, RBP or R14 in any width; XMM15 only in ucomisd; R15 only in an exe.
+3. **The boundary set**: every direct branch's target, every RIP-relative lea's target, the body's offset, every exit's
+   resume offset an instruction start; a backward branch only a poll's `jne` (`dec r13` before it, `mov eax, YIELD` and `ret`
+   after it, the yield resuming at its target); the native entry's 15-byte poll, its yield resuming after it; `jmp *%rcx`
+   alone, and only after the prologue's add, a native call's last context store or a native return's.
+
+The verb: `bin/core-kernel native-sample --isa amd64 --decode-only` (23:09:54 to 23:11:26 UTC, 34 judged, 0 failed). Every
+function of native-sample, c-sample and native-oob passes (34, 4, 121 functions; 2103, 248 and 972 direct branches, 49, 2
+and 1 back-edge polls, 27, 1 and 121 entry polls); the polls' bytes counted from the images (76, 3 and 122 polls). The
+controls, each refused by its own check: a word changed (the first function's second instruction, and one of each of 21
+templates' kinds: MOV64rm, MOV64mr, LEA64r, MULSDrr_Int, CVTTSD2SI64rr_Int, CVTSI642SDrr_Int, CVTSD2SSrr_Int,
+CVTSS2SDrr_Int, UCOMISDrr, MOVSDrm, MOVSDmr, IDIV64r, DIV64r, DEC64r, SHL64ri, SAR64ri, BTC64ri8, IMUL64rr, MOVSX64rr32,
+MOVZX32rm8, JMP64r: the ModRM's reg field changed, the text kept; the decoder reads another instruction or refuses it); a
+forward jump landing one byte into its target (boundary); the back edges without their poll (19 functions); the native
+entries without theirs (27); a store below RSP after each prologue's first instruction (`emit --red-zone`, 34); a write
+of R14 there (`emit --write-r14`, 34). The semantic control (`mutate semantic`: a body's first register add made a sub,
+same length) passes the check: its rejection is the judge's, on amd64.
+
+### 17.4 Decisions (CR12-A13 to CR12-A19; none ruled; each carried as recommended)
+
+> **CR12-A13. The wide class in amd64's first set.** (a) Every wide operation its step on amd64 (refused by its template,
+> P6 (b)), the native area and the exits' lists unused there, as built; (b) amd64's wide templates now, on §16.1's area
+> (add/adc, sub/sbb, mul's RDX:RAX, the compares by limbs); (c) (b) with long double's arithmetic by x87 (P18 (c)).
+> **Recommendation: (a)** for this set: every template here is checked on arm64 by the decoder alone, and the wide class is
+> the largest set of templates whose results only a run judges; (b) next, on the main host, where its runs are. **Carried:
+> (a).**
+
+> **CR12-A14. The branches' form.** (a) Every branch long (JCC_4, JMP_4), a one-pass layout, the poll's bytes fixed, as
+> built; (b) short branches where they reach (layout to a fixpoint, as obj's relaxation). **Recommendation: (a)**: sizes
+> known before any offset, the poll a fixed 15 bytes the check matches; the cost is code size (about 4 bytes a branch).
+> **Carried: (a).**
+
+> **CR12-A15. The indirect jumps.** (a) Only `jmp *%rcx`, after one of three fixed instructions (the prologue's resume, a
+> native call's entry, a native return's address), checked by the loader, as built; (b) any register, the targets left to
+> the boundary set (which cannot see an indirect target). **Recommendation: (a)**: each indirect target comes from Go's
+> table, the image's resume offsets or the record, never from a value the code computes. **Carried: (a).**
+
+> **CR12-A16. amd64's semantic control.** (a) A body's first register add made a sub (the same length, so the layout and
+> every other check hold), as built; (b) arm64's mul made an add (imul r, r is 4 bytes, add r, r 3: the layout shifts and
+> the boundary check refuses it, no longer a semantic control). **Recommendation: (a).** **Carried: (a).**
+
+> **CR12-A17. The image's line for an instruction.** (a) `i OFF HEX FORM | TEXT` (offset, bytes, the matcher's form and
+> its MCInst text), header `arbace-native 2 amd64`, as built; (b) one byte stream per function with a table of forms.
+> **Recommendation: (a)**: the loader's check is per instruction and the line carries all it compares. **Carried: (a).**
+
+> **CR12-A18. R15.** (a) A temporary, the loader refusing an image naming it outside a `-buildmode=exe` executable
+> (runtime/debug's build setting), as built; (b) never used (five temporaries). **Recommendation: (a)** (A2's ruling).
+> **Carried: (a).**
+
+> **CR12-A19. Where amd64's check runs.** (a) At a function's first entry on amd64 and statically on any host by `flatrun
+> --native-check` (the same code), as built; (b) on amd64 alone. **Recommendation: (a)**: the VM checks every emitted
+> instruction without amd64. **Carried: (a).**
+
+### 17.5 Dialects
+
+No dialect's definitions changed (test/core/dialects.edn: flat.edn, cstruct.edn and the kernel's grammar untouched); no
+version raised.
+
+### 17.6 What runs only on amd64 (the main host)
+
+From a checkout of the branch on the x86_64 host (`bin/core-kernel`'s ISA is the host's, `CORE_KERNEL_ISA` another):
+
+- `bin/core-kernel native-sample`: native-sample and c-sample run natively against the evaluator (the division rows d and o
+  among them: A6's survival), with amd64's rows (§17.2's steps; no-wsync and adc-sbc are arm64's) and controls (21 wrong
+  words, add-sub, no-poll, no-entry-poll, the probe).
+- `bin/core-kernel native --only LIST8` (the eight, §16.9), `bin/core-kernel native --only TORTURE62` (every 25th of
+  ref-gcc15.edn's torture-execute), `bin/core-kernel native --cstruct --corpus ci-run` (CR4a's 23).
+- `bin/repr-asm x86i-decode-check` (x86i's decoder against the crop's).
