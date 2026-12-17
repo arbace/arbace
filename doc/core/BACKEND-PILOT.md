@@ -2,7 +2,7 @@
 
 Status: research pilot, 2026-12-17, branch `cr12-pilot-682-1217` from `cr6-cr4a-1217` (c3dfc96ca). The survey (§1-§7) was
 written before the pilot; its open choices are DECISION blocks (§8), none of them ruled: what the pilot builds carries the
-recommendations, marked with their names. The pilot's record follows (§9 to §13, written with the pilot). The branch merges only
+recommendations, marked with their names. The pilot's record follows (§9 to §13, written with the pilot; §14 after the review). The branch merges only
 on the user's ruling.
 
 The stage (doc/core/PLAN.md §5, CR12; §5.1, "the own native-ISA back end", the user 2026-12-11): machine code for the flat dialect
@@ -154,7 +154,7 @@ a value region`, ...), and records it; the loader runs a refused unit on CR3's e
 accepted units natively and the rest evaluated, all over one frame layout. The loader also refuses a unit whose words its decoder
 does not take back to the intended forms, and runs it evaluated.
 
-## 8. Decisions (CR12-P1 to CR12-P8; none ruled)
+## 8. Decisions (CR12-P1 to CR12-P8; none ruled; CR12-P9 in §14)
 
 > **CR12-P1. The code region.** (a) `syscall.Mmap` anonymous RW, the code copied, `syscall.Mprotect` to RX, nothing more:
 > wazero's method, relying on Linux's coherence when a user page first becomes executable; (b) as (a), plus the architecture's
@@ -327,9 +327,11 @@ evaluator, native and Go). Each figure includes the start: about 0.02 s to load 
 ## 13. What I recommend keeping
 
 - Keep the convention (CR12-P2 (a)): a leaf through a Go func value, the context in x0, the exit code in x0, and every
-  irregular case exiting to the evaluator's own step. It needs no cgo and no assembly, survives Go's GC (the context is on the
-  goroutine's stack and holds only addresses of memory the Go side keeps alive), and made every trap the evaluator's error
-  without a signal handler.
+  irregular case exiting to the evaluator's own step. It needs no cgo and no assembly, and it made every trap the evaluator's
+  error without a signal handler. The garbage collector is safe with it: the context is on the goroutine's stack and holds
+  only addresses of memory the Go side keeps alive. But **native code cannot be preempted**: a loop with no exit holds up
+  every stop-the-world, and so the whole program, until it ends (§14, CR12-P9). This sentence corrects the first version of
+  §13, which said the convention "survives Go's GC" and stopped there.
 - Keep the encoder ahead of time with the decoder's check at first entry (CR12-P4, amended in §9). The mutation controls show
   what it catches and what it cannot.
 - Keep the third reading of CR3's bodies (CR12-P3). The templates come from the same table as the evaluator and flatc; the
@@ -337,3 +339,46 @@ evaluator, native and Go). Each figure includes the start: about 0.02 s to load 
 - Next, in this order: `flat.zero` and `flat.copy` as templates; native calls within the unit; values in registers within a
   tree (CR12-P7 (b)); floats (class f). Per-operation fallback (CR12-P6 (b)) once refusals by operation are this table's size.
 - Do not vendor wazero: its method is what was used, but none of its code is needed.
+
+## 14. After the review: preemption (CR12-P9)
+
+The review's point (the coordinator, 2026-12-17) holds. I read the runtime at the pin, TamaGo's go1.27.1
+(`/root/tamago-go`, pinned by `seed/goroot.sha256`):
+
+- `runtime/preempt.go`, `isAsyncSafePoint`: `f := findfunc(pc); if !f.valid() { // Not Go code. return false, 0 }`. Code
+  the program mapped itself has no entry in the module's function table, so no PC inside it is a safe point.
+- `runtime/signal_unix.go`, `doSigPreempt`: injects `asyncPreempt` only when `isAsyncSafePoint` says so. Otherwise it only
+  acknowledges the signal (`preemptGen`, `signalPending`), and the goroutine runs on.
+- `runtime/proc.go`, `stopTheWorldWithSema`: waits for every P to stop, `notetsleep` of 100 µs then `preemptall()` again,
+  with no bound. A P running native code never stops, so the GC's stop-the-world, and with it every other goroutine, waits
+  until the native code returns to Go. The pilot's code returns to Go only at an exit (a call, a trap, a window miss, the
+  return), so a native loop with none of them inside runs to its end unpreemptible.
+
+**The probe**, `tools/nativeprobe/main.go` (stdlib only, CGO_ENABLED=0, built with the pinned go). One goroutine runs a
+countdown of 8×10⁹ iterations (`subs x0, x0, #1; b.ne; ret`), mapped as the pilot maps its code and called through a func
+value. The main goroutine allocates 1 MiB and calls `runtime.GC()` every 20 ms, timing each call. A third goroutine ticks every
+millisecond and records its longest gap. The control runs the same countdown as a Go loop. Three runs of each, 2026-12-17
+13:48:09 to 13:48:24 UTC, 8 cores, load 3.91 to 4.32:
+
+| mode | the loop | GCs during it | the longest GC | the ticker's longest gap |
+|---|---|---|---|---|
+| native | 2.555, 2.549, 2.554 s | 1, 1, 1 | 2.535, 2.529, 2.533 s | 2.534, 2.530, 2.533 s |
+| go (control) | 2.542, 2.615, 2.558 s | 115, 114, 115 | 0.011, 0.021, 0.018 s | 0.005, 0.010, 0.006 s |
+
+With native code running, the one `runtime.GC()` begun during the loop lasts as long as the loop, and the ticker stands still
+for the same time: the whole program stops. The Go loop is preempted by signal and nothing waits more than about 20 ms.
+
+Today no unit is at risk inside flatrun: it is a process of its own, run under the judge's budget (`timeout`), and a hung
+run is a timeout like the evaluator's. In-process use by anything else (a REPL, a server, the tools' host) is a different
+case.
+
+> **CR12-P9. Preemption of native code.** (a) **A back-edge poll**: a countdown in a register (or a context word), decremented
+> on each loop's back edge. At zero it exits to Go with a yield code; the runner calls `runtime.Gosched()` (a safe point) and
+> resumes at the back edge. This is Go's own behaviour before 1.14. wazero does the same when asked: with
+> `WithCloseOnContextDone` (`ensureTermination`), `internal/engine/wazevo/frontend/lower.go` (at 403749ff39e0, the `loop`
+> opcode) inserts at each loop header a call that exits to Go with `ExitCodeCheckModuleExitCode`. `call_engine.go` handles that
+> code in Go, "not native code ... because native code cannot be preempted". RATIONALE.md, "Why it's safe to execute
+> runtime-generated machine codes against async Goroutine preemption", states the same unpreemptibility. wazero exits at every
+> iteration; a countdown exits every N-th. Cost: a `subs` and a `b.eq` a back edge, plus one exit code. (b) **As built**: native code only in processes of
+> its own (flatrun), under an outside deadline, with the stall accepted there. **Recommendation: (a)**, before native code runs
+> anywhere but a process of its own. **Carried: (b)**; (a) is not built, pending the ruling.
