@@ -1,0 +1,729 @@
+(ns arbace.kernel.native
+  "CR12's pilot (doc/core/BACKEND-PILOT.md; doc/core/PLAN.md §5, CR12): the flat dialect's integer and control operations
+  (SPEC.md §10) emitted as arm64 machine code, one unit (a core.code) at a time, for the loader go/arbace/coreflat (native.go),
+  which maps it in process and runs it over CR3's frame, every exit (a call, a trap, a memory access outside the windows, a
+  return of a value) the evaluator's own step of the operation. The templates are a third reading of CR3's bodies
+  (arbace.kernel.flat/bodies, resolved by an operation's attributes as the compiler resolves them): Go's integer operators and
+  the helpers the bodies name, translated to A64 forms, which the asm crop's encoder (arbace.repr.asm.arm64.enc) encodes. A unit
+  holding anything else is refused by the operation's name and runs on the evaluator.
+
+  -main emit UNIT IMAGE [--without KIND,...]
+                          the unit's code commands emitted into the native image IMAGE (its words, each with its form, and
+                          the exit tables; the refusals); --without takes kinds out of the template set (a control)
+  -main emit-list DIR LIST
+                          each program ID of LIST (its first column): DIR/ID.core emitted into DIR/ID.img; DIR/emit.tsv a row a
+                          program (ID STATUS NATIVE REFUSED WORDS MS)
+  -main mutate word|semantic IMAGE OUT
+                          the image with one word changed (the controls): word, the first function's second word's Rd changed,
+                          its form kept (the loader's decoder must refuse it); semantic, the first mul made an add, word and form
+                          (the decoder takes it; the run must differ from the evaluator's)"
+  (:require [arbace.kernel :as k]
+            [arbace.kernel.c :as c]
+            [arbace.kernel.flat :as flat]
+            [arbace.repr.asm.arm64.enc :as enc]
+            [arbace.string :as str])
+  (:import (java.util IdentityHashMap)))
+
+(set! *warn-on-reflection* true)
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; refusals
+
+(defn- refuse [opname kind & msg]
+  (throw (ex-info (apply str msg) {:native/op (str opname) :native/kind (some-> kind str)})))
+
+(defn- lng ^long [x] (if (instance? Long x) x (.longValue (biginteger x))))
+(defn- nm ^String [x] (if (string? x) x (name x)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the table's kinds (arbace.kernel.flatc's lookup)
+
+(defn- type-class [t] (cond (= t c/I) :i (= t c/F) :f (= t c/W) :w :else nil))
+
+(defn- op-sig [opts]
+  (let [t (:type opts)]
+    (if (and (seq? t) (= 'fn (first t)))
+      [(mapv type-class (nth t 1)) (type-class (first (nth t 2)))]
+      [[] nil])))
+
+(def ^:private by-sig
+  (group-by (fn [[_ cls op fields fixed]]
+              [op (vec (remove vector? fields)) (when (#{:i :f :w} cls) cls)
+               (into (set (keys fixed)) (for [f fields :when (vector? f)] (second f)))])
+            c/kinds))
+
+(defn- kind-of [opname ocls rcls as]
+  (let [cands (filter (fn [[_ _ _ _ fixed]] (every? (fn [[kk v]] (= v (get as kk))) fixed))
+                      (by-sig [opname ocls rcls (set (keys as))]))]
+    (when (= 1 (count cands)) (first cands))))
+
+(def accepted
+  "The template set's kinds: the integer subset of the table (the bodies this reading translates)."
+  '#{i il is fp g fa labaddr ld st adds pdiff cv bin neg bnot cmp lnot nop})
+
+(def ^:dynamic *accepted* accepted)
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the convention (BACKEND-PILOT.md §4): x0 the context on entry and the exit code on return; x19 the context, x20 the slots,
+;; x21 the frame's base, x22 the statics; the windows x23-x25 (the stack's), x12-x14 (the data's), x5-x7 (the heap's), the
+;; read-only data's in the context; x16, x17 the windows' scratch; the temporaries below. x18, x26-x30 and sp untouched.
+
+(def env-words 16)
+(def env-resume 15)
+(def temps [9 10 11 8 1 2 3 4 15])
+
+(defn- X [n] (list 'reg (symbol (str "x" n))))
+(defn- Wr [n] (list 'reg (symbol (str "w" n))))
+(defn- imm [n] (list 'imm n))
+(defn- mem [& xs] (apply list 'mem xs))
+
+(def ^:dynamic *items* nil)   ; an atom: [:ins FORM] [:label K] [:br K F]
+(def ^:dynamic *nlab* nil)
+(def ^:dynamic *free* nil)    ; the free temporaries (an atom)
+(def ^:dynamic *exits* nil)   ; an atom: [{:kind :step|:ret :op K :resume LABEL :name S}]
+(def ^:dynamic *index* nil)   ; IdentityHashMap op -> its pre-order index
+(def ^:dynamic *regs* nil)    ; value name -> its slot (an integer register: :ni + k)
+(def ^:dynamic *labels* nil)  ; an atom: the label codes defined, and jumped to
+(def ^:dynamic *jumps* nil)   ; {:brk K :cont K}: the innermost loop's or switch's labels
+(def ^:dynamic *tls* #{})     ; the thread-local statics
+(def ^:dynamic *in-value* false) ; inside a value region (ci runs its statements with their control ignored)
+
+(defn- ins! [f] (swap! *items* conj [:ins f]))
+(defn- label! [] (keyword (str "L" (swap! *nlab* inc))))
+(defn- deflabel! [l] (swap! *items* conj [:label l]))
+(defn- br! [l f] (swap! *items* conj [:br l f]))
+(defn- b! [l] (br! l (fn [off] (list 'b (imm off)))))
+(defn- bcond! [cnd l] (br! l (fn [off] (list (symbol (str "b." cnd)) (imm off)))))
+(defn- cbz! [r l] (br! l (fn [off] (list 'cbz (X r) (imm off)))))
+(defn- cbnz! [r l] (br! l (fn [off] (list 'cbnz (X r) (imm off)))))
+
+(defn- alloc! [] (let [[r & more] @*free*] (when-not r (refuse "native" nil "an expression too deep for the temporaries")) (reset! *free* more) r))
+(defn- release! [r] (swap! *free* conj r))
+
+(defn- mov-imm!
+  "r = the 64-bit value v (movz or movn, then movk for each other halfword)."
+  [r v]
+  (let [u (long v)
+        hw (fn [^long i] (bit-and (unsigned-bit-shift-right u (* 16 i)) 0xffff))
+        zeros (count (filter #(zero? (hw %)) (range 4)))
+        ones (count (filter #(= 0xffff (hw %)) (range 4)))
+        sh (fn [i] (when (pos? i) [(list 'shift 'lsl (imm (* 16 i)))]))]
+    (if (>= zeros ones)
+      (let [nz (filter #(not (zero? (hw %))) (range 4))]
+        (if (empty? nz)
+          (ins! (list 'movz (X r) (imm 0)))
+          (do (ins! (apply list 'movz (X r) (imm (hw (first nz))) (sh (first nz))))
+              (doseq [i (rest nz)] (ins! (apply list 'movk (X r) (imm (hw i)) (sh i)))))))
+      (let [nf (filter #(not= 0xffff (hw %)) (range 4))]
+        (if (empty? nf)
+          (ins! (list 'movn (X r) (imm 0)))
+          (do (ins! (apply list 'movn (X r) (imm (bit-xor 0xffff (hw (first nf)))) (sh (first nf))))
+              (doseq [i (rest nf)] (ins! (apply list 'movk (X r) (imm (hw i)) (sh i))))))))))
+
+(defn- based!
+  "A load or store of a 64-bit word at base + off (off a multiple of 8): the scaled immediate, or x16 the offset."
+  [op r base off]
+  (if (<= 0 off 32760)
+    (ins! (list op (X r) (mem (X base) (imm off))))
+    (do (mov-imm! 16 off) (ins! (list op (X r) (mem (X base) (X 16)))))))
+
+(defn- slot-ld! [r slot] (based! 'ldr r 20 (* 8 slot)))
+(defn- slot-st! [r slot] (based! 'str r 20 (* 8 slot)))
+
+(defn- exit! [code]
+  (if (< code 65536)
+    (ins! (list 'movz (X 0) (imm code)))
+    (mov-imm! 0 code))
+  (ins! '(ret)))
+
+(defn- new-exit!
+  "An exit to the evaluator's step of the operation op: its code (2 + its index); resume nil for a return."
+  [kind op resume]
+  (let [i (count @*exits*)]
+    (swap! *exits* conj {:kind kind :op (.get ^IdentityHashMap *index* op) :resume resume :name (str (k/op-name op))})
+    (+ 2 i)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the bodies' third reading: a resolved body (Go forms over the holes) to A64. A value is {:r REG :t TYPE :own BOOL} or
+;; {:c LONG :t TYPE-OR-NIL}; a register holds its Go type's value canonically (an int32 sign-extended, a uint32 zero-extended).
+
+(def ^:private go-types '{int64 :i64 uint64 :u64 uint :u64 uintptr :u64 int32 :i32 uint32 :u32 int16 :i16 uint16 :u16
+                          int8 :i8 uint8 :u8 byte :u8 int :i64})
+(def ^:private unsigned-types #{:u64 :u32 :u16 :u8})
+
+(defn- fold-type
+  "A constant's bits as the Go type t holds them."
+  [t ^long v]
+  (case t
+    :i8 (long (unchecked-byte v)) :u8 (bit-and v 0xff) :i16 (long (unchecked-short v)) :u16 (bit-and v 0xffff)
+    :i32 (long (unchecked-int v)) :u32 (bit-and v 0xffffffff) :bool (if (zero? v) 0 1) v))
+
+(defn- canon! [t r]
+  (case t
+    :i8 (ins! (list 'sxtb (X r) (Wr r)))
+    :u8 (ins! (list 'uxtb (Wr r) (Wr r)))
+    :i16 (ins! (list 'sxth (X r) (Wr r)))
+    :u16 (ins! (list 'uxth (Wr r) (Wr r)))
+    :i32 (ins! (list 'sxtw (X r) (Wr r)))
+    :u32 (ins! (list 'mov (Wr r) (Wr r)))
+    nil))
+
+(defn- reg!
+  "v in a register: [REG OWN] (a constant materialized into a new temporary)."
+  [v]
+  (if (contains? v :r) [(:r v) (:own v)] (let [r (alloc!)] (mov-imm! r (:c v)) [r true])))
+
+(defn- done! [v] (when (and (:r v) (:own v)) (release! (:r v))))
+
+(defn- dest!
+  "A destination register for an operation over the operands' registers rs (each [REG OWN]): an owned one reused, else new."
+  [rs]
+  (or (some (fn [[r own]] (when own r)) rs) (alloc!)))
+
+(defn- free-rest! [d rs] (doseq [[r own] rs :when (and own (not= r d))] (release! r)))
+
+(defn- vtype [& vs] (or (some #(when (:r %) (:t %)) vs) (some :t vs) :i64))
+
+(def ^:dynamic *slow* nil) ; the operation's slow exit's label (an atom, made on first use)
+
+(defn- slow-label! [] (or @*slow* (reset! *slow* (label!))))
+
+(def ^:private cmp-conds
+  {'== ["eq" "eq"] '!= ["ne" "ne"] '< ["lt" "lo"] '<= ["le" "ls"] '> ["gt" "hi"] '>= ["ge" "hs"]})
+
+(declare gen gen-stmt!)
+
+(defn- gen-bin [op a b]
+  (let [t (vtype a b)]
+    (if (and (:c a) (:c b) (#{'+ '- '* 'bit-and 'bit-or 'bit-xor} op))
+      {:c (fold-type t (case op + (unchecked-add (:c a) (:c b)) - (unchecked-subtract (:c a) (:c b))
+                         * (unchecked-multiply (:c a) (:c b)) bit-and (bit-and (:c a) (:c b))
+                         bit-or (bit-or (:c a) (:c b)) bit-xor (bit-xor (:c a) (:c b))))
+       :t t}
+      (let [small? (fn [v] (and (:c v) (<= 0 (:c v) 4095)))
+            ra (reg! a)]
+        (if (and (#{'+ '-} op) (small? b))
+          (let [d (dest! [ra])]
+            (ins! (list (if (= op '+) 'add 'sub) (X d) (X (first ra)) (imm (:c b))))
+            (free-rest! d [ra]) (canon! t d) {:r d :t t :own true})
+          (let [rb (reg! b) d (dest! [ra rb])
+                m ({'+ 'add '- 'sub '* 'mul 'bit-and 'and 'bit-or 'orr 'bit-xor 'eor} op)]
+            (ins! (list m (X d) (X (first ra)) (X (first rb))))
+            (free-rest! d [ra rb]) (canon! t d) {:r d :t t :own true}))))))
+
+(defn- gen-shift [op a b]
+  (let [t (vtype a)
+        ra (reg! a)
+        m (if (= op '<<) 'lsl (if (unsigned-types t) 'lsr 'asr))]
+    (if (:c b)
+      (let [n (:c b)]
+        (when-not (<= 0 n 63) (refuse "native" nil "a shift by " n))
+        (let [d (dest! [ra])] (ins! (list m (X d) (X (first ra)) (imm n))) (free-rest! d [ra]) (canon! t d) {:r d :t t :own true}))
+      (let [rb (reg! b) d (dest! [ra rb])]
+        (ins! (list m (X d) (X (first ra)) (X (first rb))))
+        (free-rest! d [ra rb]) (canon! t d) {:r d :t t :own true}))))
+
+(defn- gen-cmp [op a b]
+  (let [t (vtype a b)
+        [sc uc] (cmp-conds op)
+        ra (reg! a)]
+    (if (and (:c b) (<= 0 (:c b) 4095))
+      (ins! (list 'cmp (X (first ra)) (imm (:c b))))
+      (let [rb (reg! b)] (ins! (list 'cmp (X (first ra)) (X (first rb)))) (free-rest! -1 [rb])))
+    (let [d (dest! [ra])]
+      (ins! (list 'cset (X d) (symbol (if (unsigned-types t) uc sc))))
+      (free-rest! d [ra])
+      {:r d :t :bool :own true})))
+
+(defn- gen-div
+  "ci's SDiv, SRem (min: the width's minimum) and UDiv, URem (mask): the traps' tests exit to the evaluator's step."
+  [h a b z]
+  (let [signed (#{'ci/SDiv 'ci/SRem} h)
+        rem? (#{'ci/SRem 'ci/URem} h)
+        ra (reg! a) rb (reg! b)
+        own (fn [[r o]] (if o r (let [n (alloc!)] (ins! (list 'mov (X n) (X r))) n)))
+        x (own ra) y (own rb)
+        slow (slow-label!)]
+    (if signed
+      (let [ok (label!) m (alloc!)]
+        (cbz! y slow)
+        (mov-imm! m (:c z))
+        (ins! (list 'cmp (X x) (X m)))
+        (bcond! "ne" ok)
+        (ins! (list 'cmn (X y) (imm 1)))
+        (bcond! "eq" slow)
+        (deflabel! ok)
+        (release! m))
+      (let [mask (:c z)]
+        (when-not (= -1 mask)
+          (let [m (alloc!)]
+            (mov-imm! m mask)
+            (ins! (list 'and (X x) (X x) (X m)))
+            (ins! (list 'and (X y) (X y) (X m)))
+            (release! m)))
+        (cbz! y slow)))
+    (let [q (alloc!)]
+      (ins! (list (if signed 'sdiv 'udiv) (X q) (X x) (X y)))
+      (when rem? (ins! (list 'msub (X q) (X q) (X y) (X x))))
+      (release! x) (release! y)
+      {:r q :t :i64 :own true})))
+
+(defn- gen-const-div [op a b]
+  (let [t (vtype a)
+        ra (reg! a) rb (reg! b) d (alloc!)
+        m (if (unsigned-types t) 'udiv 'sdiv)]
+    (ins! (list m (X d) (X (first ra)) (X (first rb))))
+    (when (= op '%) (ins! (list 'msub (X d) (X d) (X (first rb)) (X (first ra)))))
+    (free-rest! -1 [ra rb]) (canon! t d)
+    {:r d :t t :own true}))
+
+;; the memory windows (BACKEND-PILOT.md §5): [GBASE LIMIT DELTA] registers, then the read-only window from the context
+(def ^:private windows [[23 24 25] [12 13 14] [5 6 7]])
+
+(defn- mem-access!
+  "A load (v nil) or store of width bytes at the address register a: each window's test, the access with the window's delta,
+  the read-only window for a load, else the slow exit. A load's result in a."
+  [width a v]
+  (let [done (label!)
+        [ld st] (case (long width) 1 ['ldrb 'strb] 2 ['ldrh 'strh] 4 ['ldr 'str] 8 ['ldr 'str])
+        vr (fn [r] (if (= 8 width) (X r) (Wr r)))
+        slow (slow-label!)]
+    (doseq [[g lim delta] windows]
+      (let [nxt (label!)]
+        (ins! (list 'sub (X 16) (X a) (X g)))
+        (ins! (list 'cmp (X 16) (X lim)))
+        (bcond! "hs" nxt)
+        (if v
+          (ins! (list st (vr v) (mem (X a) (X delta))))
+          (ins! (list ld (vr a) (mem (X a) (X delta)))))
+        (b! done)
+        (deflabel! nxt)))
+    (if v
+      (b! slow)
+      (do (ins! (list 'ldr (X 17) (mem (X 19) (imm 96))))
+          (ins! (list 'sub (X 16) (X a) (X 17)))
+          (ins! (list 'ldr (X 17) (mem (X 19) (imm 104))))
+          (ins! (list 'cmp (X 16) (X 17)))
+          (bcond! "hs" slow)
+          (ins! (list 'ldr (X 17) (mem (X 19) (imm 112))))
+          (ins! (list ld (vr a) (mem (X a) (X 17))))))
+    (deflabel! done)))
+
+(def ^:private load-widths '{.Load8 [1 :u8] .Load16 [2 :u16] .Load32 [4 :u32] .Load64 [8 :u64]})
+(def ^:private store-widths '{.Store8 1 .Store16 2 .Store32 4 .Store64 8})
+
+(defn- hole-attr [as h]
+  (let [kk (flat/hole-key h)]
+    (when-not (contains? as kk) (refuse "native" nil "no attribute " kk))
+    (if (= '$s (first h)) (nm (get as kk)) (lng (get as kk)))))
+
+(defn- gen
+  "The value of a resolved body's expression x: e the operation ({:as :in}), env the bound ?names."
+  [x e env]
+  (cond
+    (integer? x) {:c (lng x) :t nil}
+    (boolean? x) {:c (if x 1 0) :t :bool}
+    (and (symbol? x) (.startsWith (name x) "?"))
+    (if-let [v (get env x)] (assoc v :own false) (refuse "native" nil "an unbound " x))
+    (flat/hole? x)
+    (case (first x)
+      $i (let [r (alloc!)] (slot-ld! r ((:in e) (second x))) {:r r :t :i64 :own true})
+      $n {:c (hole-attr (:as e) x) :t (if (= 3 (count x)) (go-types (second x) :i64) :i64)}
+      $slot (if (= :i (second x))
+              (let [r (alloc!)] (slot-ld! r (hole-attr (:as e) x)) {:r r :t :i64 :own true})
+              (refuse "native" nil "a float slot"))
+      $base (let [r (alloc!)] (ins! (list 'mov (X r) (X 21))) {:r r :t :i64 :own true})
+      $global (let [s (hole-attr (:as e) x)]
+                (when (*tls* s) (refuse "native" nil "a thread-local static"))
+                (let [r (alloc!)] (based! 'ldr r 22 (* 8 s)) {:r r :t :i64 :own true}))
+      (refuse "native" nil "the hole " (pr-str x)))
+    (seq? x)
+    (let [[h & as] x]
+      (cond
+        (= h 'conv)
+        (let [t (or (go-types (first as)) (refuse "native" nil "a conversion to " (first as)))
+              v (gen (second as) e env)]
+          (cond
+            (:c v) {:c (fold-type t (:c v)) :t t}
+            (#{:i64 :u64} t) (assoc v :t t)
+            :else (let [[r own] (reg! v) d (if own r (alloc!))]
+                    (if (= t :u32) (ins! (list 'mov (Wr d) (Wr r)))
+                        (do (when-not own (ins! (list 'mov (X d) (X r)))) (canon! t d)))
+                    {:r d :t t :own true})))
+        (#{'+ '- '* 'bit-and 'bit-or 'bit-xor} h)
+        (if (and (= h '-) (= 1 (count as)))
+          (let [v (gen (first as) e env)]
+            (if (:c v) {:c (fold-type (vtype v) (unchecked-negate (:c v))) :t (:t v)}
+                (let [[r own] (reg! v) d (dest! [[r own]])] (ins! (list 'neg (X d) (X r))) (canon! (:t v) d) {:r d :t (:t v) :own true})))
+          (gen-bin h (gen (first as) e env) (gen (second as) e env)))
+        (= h 'bit-not)
+        (let [v (gen (first as) e env) [r own] (reg! v) d (dest! [[r own]])]
+          (ins! (list 'mvn (X d) (X r))) (canon! (vtype v) d) {:r d :t (vtype v) :own true})
+        (#{'<< '>>} h) (gen-shift h (gen (first as) e env) (gen (second as) e env))
+        (cmp-conds h) (gen-cmp h (gen (first as) e env) (gen (second as) e env))
+        (#{'/ '%} h) (let [b (gen (second as) e env)]
+                       (when-not (and (:c b) (not= 0 (:c b))) (refuse "native" nil "a Go division by a value"))
+                       (gen-const-div h (gen (first as) e env) b))
+        (= h 'ci/B) (assoc (gen (first as) e env) :t :i64)
+        (= h 'ci/Bool) (let [v (gen (first as) e env) [r own] (reg! v) d (dest! [[r own]])]
+                         (ins! (list 'cmp (X r) (imm 0))) (ins! (list 'cset (X d) 'ne)) {:r d :t :i64 :own true})
+        (#{'ci/SDiv 'ci/SRem 'ci/UDiv 'ci/URem} h)
+        (let [a (gen (first as) e env) b (gen (second as) e env) z (gen (nth as 2) e env)]
+          (when-not (:c z) (refuse "native" nil h ": its bound not a constant"))
+          (gen-div h a b z))
+        (load-widths h)
+        (let [[w t] (load-widths h)
+              _ (when-not (= '($M) (first as)) (refuse "native" nil h " of another memory"))
+              [r own] (reg! (gen (second as) e env))
+              d (if own r (let [n (alloc!)] (ins! (list 'mov (X n) (X r))) n))]
+          (mem-access! w d nil)
+          {:r d :t t :own true})
+        (#{'let-stable 'let-bind} h)
+        (let [[_k [v ex] body] as
+              bv (gen ex e env)
+              [r own] (reg! bv)
+              b (if own {:r r :t (vtype bv) :own true} (let [n (alloc!)] (ins! (list 'mov (X n) (X r))) {:r n :t (vtype bv) :own true}))
+              res (gen body e (assoc env v b))]
+          (if (= (:r res) (:r b)) (assoc res :own true) (do (release! (:r b)) res)))
+        (= h 'then) (do (doseq [s (butlast as)] (gen-stmt! s e env)) (gen (last as) e env))
+        :else (refuse "native" nil "the body's " h)))
+    :else (refuse "native" nil "the body's " (pr-str x))))
+
+(defn- gen-stmt! [x e env]
+  (cond
+    (and (seq? x) (= 'set! (first x)) (flat/hole? (second x)) (= '$slot (first (second x))) (= :i (second (second x))))
+    (let [v (gen (nth x 2) e env) [r own] (reg! v)]
+      (slot-st! r (hole-attr (:as e) (second x)))
+      (when own (release! r)))
+    (and (seq? x) (store-widths (first x)))
+    (let [[h m ad vx] x]
+      (when-not (= '($M) m) (refuse "native" nil h " of another memory"))
+      (let [[ar aown] (reg! (gen ad e env))
+            a (if aown ar (let [n (alloc!)] (ins! (list 'mov (X n) (X ar))) n))
+            [vr vown] (reg! (gen vx e env))]
+        (mem-access! (store-widths h) a vr)
+        (release! a) (when vown (release! vr))))
+    (and (seq? x) (= 'effect (first x))) (doseq [s (rest x)] (gen-stmt! s e env))
+    :else (done! (gen x e env))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the operations
+
+(defn- region-ops [r] (when-let [b (second r)] (k/block-ops b)))
+
+(defn- slot-of [v]
+  (or (get *regs* v) (refuse "native" nil "the value " v " has no integer register")))
+
+(defn- finish-op!
+  "After an operation's native code: its slow exit, when it used one, to its evaluator step, resuming after it."
+  [op]
+  (when-let [slow @*slow*]
+    (let [end (label!)]
+      (b! end)
+      (deflabel! slow)
+      (exit! (new-exit! :step op end))
+      (deflabel! end))))
+
+(defn- table-op! [op opts]
+  (let [opname (k/op-name op)
+        as (or (:attrs opts) {})
+        [ocls rcls] (op-sig opts)
+        row (kind-of opname ocls rcls as)
+        kd (first row)]
+    (when-not row (refuse opname nil "no kind of the table"))
+    (when-not (*accepted* kd) (refuse opname kd "outside the template set"))
+    (let [body (try (flat/resolve-statics (flat/expand (get flat/*bodies* kd)) (fn [h] (hole-attr as h)))
+                    (catch Exception x (refuse opname kd (.getMessage x))))
+          e {:as as :in (mapv slot-of (nth op 3))}
+          [res] (nth op 1)]
+      (binding [*slow* (atom nil)]
+        (try
+          (if res
+            (let [v (gen body e {}) [r own] (reg! v)]
+              (slot-st! r (slot-of res))
+              (when own (release! r)))
+            (gen-stmt! body e {}))
+          (catch arbace.lang.ExceptionInfo x
+            (if (= "native" (:native/op (ex-data x))) (refuse opname kd (.getMessage x)) (throw x))))
+        (finish-op! op)))))
+
+(declare stmts! op!)
+
+(defn- value-region!
+  "A value region's steps, then its yield's slot."
+  [opname r]
+  (let [ops (region-ops r)
+        y (last ops)]
+    (when-not (and y (= 'scf.yield (k/op-name y)) (= 1 (count (nth y 3))))
+      (refuse opname nil "a value region without its scf.yield"))
+    (binding [*jumps* {} *in-value* true]
+      (doseq [o (butlast ops)] (op! o)))
+    (slot-of (first (nth y 3)))))
+
+(defn- to-slot! [from to] (let [r (alloc!)] (slot-ld! r from) (slot-st! r to) (release! r)))
+
+(defn- jump! [opname code]
+  (let [code (long code)]
+    (cond
+      (= code 0) nil
+      (and *in-value* (or (= code 1) (>= code 16) (and (#{2 3} code) (not (get *jumps* (if (= 2 code) :brk :cont))))))
+      (refuse opname nil "control out of a value region")
+      (= code 1) (exit! 1)
+      (= code 2) (if-let [l (:brk *jumps*)] (b! l) (exit! 1))
+      (= code 3) (if-let [l (:cont *jumps*)] (b! l) (exit! 1))
+      (>= code 16) (do (swap! *labels* update :used conj code) (b! (keyword (str "C" code))))
+      :else (refuse opname nil "a jump of code " code))))
+
+(declare op!*)
+
+(defn- op! [op]
+  (try (op!* op)
+       (catch arbace.lang.ExceptionInfo x
+         (if (= "native" (:native/op (ex-data x))) (refuse (k/op-name op) nil (.getMessage x)) (throw x)))))
+
+(defn- op!* [op]
+  (let [opname (k/op-name op)
+        opts (k/op-opts op)
+        rs (vec (:regions opts))
+        as (or (:attrs opts) {})
+        [ocls rcls] (op-sig opts)
+        [res] (nth op 1)
+        args (nth op 3)]
+    (when (or (some #{:f :w} ocls) (#{:f :w} rcls))
+      (refuse opname nil "of class " (name (or (some #{:f :w} ocls) rcls))))
+    (case opname
+      scf.scope (stmts! (rs 0))
+      scf.if (if res
+               (let [els (label!) end (label!) r (alloc!)]
+                 (slot-ld! r (slot-of (first args))) (cbz! r els) (release! r)
+                 (to-slot! (value-region! opname (rs 0)) (slot-of res)) (b! end)
+                 (deflabel! els) (to-slot! (value-region! opname (rs 1)) (slot-of res))
+                 (deflabel! end))
+               (let [els (label!) end (label!) r (alloc!)]
+                 (slot-ld! r (slot-of (first args))) (cbz! r els) (release! r)
+                 (stmts! (rs 0)) (b! end)
+                 (deflabel! els)
+                 (when (and (= 2 (count rs)) (seq (region-ops (rs 1)))) (stmts! (rs 1)))
+                 (deflabel! end)))
+      (scf.and scf.or) (let [yes (label!) no (label!) end (label!) r (alloc!)]
+                         (slot-ld! r (slot-of (first args)))
+                         (if (= opname 'scf.and) (cbz! r no) (cbnz! r yes))
+                         (let [y (value-region! opname (rs 0))]
+                           (slot-ld! r y)
+                           (if (= opname 'scf.and) (cbz! r no) (cbnz! r yes)))
+                         (if (= opname 'scf.and) (b! yes) (b! no))
+                         (deflabel! yes) (mov-imm! r 1) (slot-st! r (slot-of res)) (b! end)
+                         (deflabel! no) (mov-imm! r 0) (slot-st! r (slot-of res))
+                         (deflabel! end) (release! r))
+      scf.elvis (let [other (label!) end (label!) r (alloc!)]
+                  (slot-ld! r (slot-of (first args))) (cbz! r other) (slot-st! r (slot-of res)) (b! end)
+                  (deflabel! other) (release! r)
+                  (to-slot! (value-region! opname (rs 0)) (slot-of res))
+                  (deflabel! end))
+      (scf.seq scf.stmt-expr) (to-slot! (value-region! opname (rs 0)) (slot-of res))
+      scf.loop (let [[rc rst rb] rs
+                     top (label!) cont (label!) brk (label!) cnd (label!)
+                     has-c (seq (region-ops rc))]
+                 (when (and has-c (zero? (lng (:post as 0)))) (b! cnd))
+                 (deflabel! top)
+                 (binding [*jumps* {:brk brk :cont cont}] (stmts! rb))
+                 (deflabel! cont)
+                 (when (seq (region-ops rst)) (binding [*jumps* {} *in-value* true] (doseq [o (region-ops rst)] (op! o))))
+                 (deflabel! cnd)
+                 (if has-c
+                   (let [y (value-region! opname rc) r (alloc!)] (slot-ld! r y) (cbnz! r top) (release! r))
+                   (b! top))
+                 (deflabel! brk))
+      scf.switch (let [brk (label!) r (alloc!) t (alloc!)
+                       unsigned (not= 0 (lng (:unsigned as 0)))
+                       dflt (lng (:default as 0))
+                       go (fn [code] (swap! *labels* update :used conj code) (keyword (str "C" code)))]
+                   (slot-ld! r (slot-of (first args)))
+                   (doseq [q (:cases as)]
+                     (let [[lo hi code] (mapv lng q)]
+                       (if (= lo hi)
+                         (do (mov-imm! t lo) (ins! (list 'cmp (X r) (X t))) (bcond! "eq" (go code)))
+                         (let [skip (label!)]
+                           (mov-imm! t lo) (ins! (list 'cmp (X r) (X t))) (bcond! (if unsigned "lo" "lt") skip)
+                           (mov-imm! t hi) (ins! (list 'cmp (X r) (X t))) (bcond! (if unsigned "ls" "le") (go code))
+                           (deflabel! skip)))))
+                   (release! t) (release! r)
+                   (if (zero? dflt) (b! brk) (b! (go dflt)))
+                   (binding [*jumps* (assoc *jumps* :brk brk)] (stmts! (rs 0)))
+                   (deflabel! brk))
+      cf.label (do (when *in-value* (refuse opname nil "a label in a value region"))
+                   (let [code (lng (:label as))]
+                     (swap! *labels* update :defs conj code)
+                     (deflabel! (keyword (str "C" code)))))
+      cf.br (jump! opname (:label as))
+      core.return (cond
+                    *in-value* (refuse opname nil "a return in a value region")
+                    (empty? args) (exit! 1)
+                    (seq as) (refuse opname nil "an aggregate's return")
+                    :else (exit! (new-exit! :ret op nil)))
+      (core.call core.call-indirect)
+      (let [end (label!)] (exit! (new-exit! :step op end)) (deflabel! end))
+      (scf.yield cf.indirect-br dc.capture dc.prompt) (refuse opname nil "outside the pilot")
+      (if (seq rs) (refuse opname nil "regions") (table-op! op opts)))))
+
+(defn- stmts! [r] (doseq [o (region-ops r)] (op! o)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; a code command: its registers (coreflat's assign: pre-order, a counter per class), its operations' pre-order indices,
+;; the prologue, the body, the layout and the encoding
+
+(defn- walk-ops
+  "Every operation of the regions rs in pre-order (an operation, then its regions')."
+  [rs]
+  (mapcat (fn [r] (mapcat (fn [o] (cons o (walk-ops (:regions (k/op-opts o))))) (region-ops r))) rs))
+
+(def ^:private ^java.util.concurrent.ConcurrentHashMap enc-cache (java.util.concurrent.ConcurrentHashMap.))
+
+(defn- encode-word ^long [form]
+  (if-let [w (.get enc-cache form)]
+    w
+    (let [r (try (enc/encode form) (catch Exception x (refuse "native" nil "the encoder refused " (pr-str form) ": " (.getMessage x))))]
+      (when (seq (:fixups r)) (refuse "native" nil "a fixup in " (pr-str form)))
+      (.put enc-cache form (long (:word r)))
+      (long (:word r)))))
+
+(defn- layout
+  "The items laid out: [[OFFSET FORM] ...] and the labels' offsets."
+  [items]
+  (let [offs (loop [[it & more] items pc 0 m {}]
+               (if-not it m
+                 (case (first it)
+                   :label (recur more pc (assoc m (second it) pc))
+                   (recur more (+ pc 4) m))))
+        forms (loop [[it & more] items pc 0 out []]
+                (if-not it out
+                  (case (first it)
+                    :label (recur more pc out)
+                    :ins (recur more (+ pc 4) (conj out [pc (second it)]))
+                    :br (let [[_ l f] it]
+                          (recur more (+ pc 4) (conj out [pc (f (- (long (or (offs l) (refuse "native" nil "no label " l))) pc))]))))))]
+    [forms offs]))
+
+(defn emit-code
+  "A core.code operation's native function: {:fn :ni :nI :words [[WORD FORM] ...] :body OFF :exits [...]}, or ex-info with
+  :native/op (the refusing operation's name) and :native/kind."
+  [op]
+  (let [opts (k/op-opts op)
+        as (:attrs opts)
+        ni (lng (:ni as))
+        rs (vec (:regions opts))
+        ops (walk-ops rs)
+        idx (IdentityHashMap.)
+        nI (volatile! 0)
+        regs (reduce (fn [m o]
+                       (let [[r] (nth o 1) [_ rc] (op-sig (k/op-opts o))]
+                         (if (and r (= :i rc)) (let [k @nI] (vswap! nI inc) (assoc m r (+ ni k))) m)))
+                     {} ops)]
+    (doseq [[i o] (map-indexed vector ops)] (.put idx o (int i)))
+    (binding [*items* (atom []) *nlab* (atom 0) *free* (atom temps) *exits* (atom []) *index* idx
+              *regs* regs *labels* (atom {:defs #{} :used #{}}) *jumps* nil]
+      (let [body (label!)]
+        (deflabel! :start)
+        (ins! (list 'mov (X 19) (X 0)))
+        (doseq [[i r] [[0 20] [1 21] [2 22] [3 23] [4 24] [5 25] [6 12] [7 13] [8 14] [9 5] [10 6] [11 7]]]
+          (ins! (list 'ldr (X r) (mem (X 19) (imm (* 8 i))))))
+        (ins! (list 'ldr (X 16) (mem (X 19) (imm (* 8 env-resume)))))
+        (br! :start (fn [off] (list 'adr (X 17) (imm off))))
+        (ins! (list 'add (X 16) (X 17) (X 16)))
+        (ins! (list 'br (X 16)))
+        (deflabel! body)
+        (stmts! (rs 0))
+        (exit! 0)
+        (let [{:keys [defs used]} @*labels*]
+          (when-let [m (seq (remove defs used))] (refuse "cf.br" nil "a jump to the label " (first m) " not in the unit")))
+        (let [[forms offs] (layout @*items*)]
+          {:fn (lng (:fn as)) :ni ni :nI @nI :body (offs body)
+           :words (mapv (fn [[_ f]] [(encode-word f) f]) forms)
+           :exits (mapv (fn [x] (assoc x :resume (when (:resume x) (offs (:resume x))))) @*exits*)})))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the image (the loader's input): a line a fact
+
+(defn emit-unit
+  "Every core.code of the unit u: [IMAGE-TEXT {:accepted N :refused N :by-op {OP N} :rows [[FN NAME VERDICT WHY] ...] :words N}]."
+  [u]
+  (let [forms (:forms u)
+        names (into {} (for [x forms :when (= 'core.func (k/op-name x)) :let [a (:attrs (k/op-opts x))]] [(lng (:fn a)) (:sym_name a)]))
+        tls (set (for [x forms :when (= 'flat.static (k/op-name x)) :let [a (:attrs (k/op-opts x))] :when (= 2 (lng (:ro a)))] (lng (:static a))))
+        sb (StringBuilder. "arbace-native 1 arm64\n")
+        stats (atom {:accepted 0 :refused 0 :by-op {} :rows [] :words 0})]
+    (binding [*tls* tls]
+      (doseq [x forms :when (= 'core.code (k/op-name x))]
+        (let [fid (lng (:fn (:attrs (k/op-opts x)))) fname (str (get names fid fid))]
+          (try
+            (let [f (emit-code x)]
+              (.append sb (str "fn " fid " " (:nI f) " " (count (:words f)) " " (:body f) " " (count (:exits f)) " " fname "\n"))
+              (doseq [[w form] (:words f)] (.append sb (format "w %08x %s\n" w (pr-str form))))
+              (doseq [[i {:keys [kind op resume] xname :name}] (map-indexed vector (:exits f))]
+                (.append sb (str "x " (+ 2 i) " " (name kind) " " op " " (or resume -1) " " xname "\n")))
+              (.append sb "end\n")
+              (swap! stats #(-> % (update :accepted inc) (update :words + (count (:words f)))
+                                (update :rows conj [fid fname "native" (str (count (:words f)) " words, " (count (:exits f)) " exits")]))))
+            (catch arbace.lang.ExceptionInfo e
+              (if-let [o (:native/op (ex-data e))]
+                (let [why (str o (when-let [kd (:native/kind (ex-data e))] (str " (" kd ")")) ": " (.getMessage e))]
+                  (.append sb (str "refused " fid " " fname " " (str/replace why #"\n" " ") "\n"))
+                  (swap! stats #(-> % (update :refused inc) (update-in [:by-op o] (fnil inc 0))
+                                    (update :rows conj [fid fname "refused" why]))))
+                (throw e)))))))
+    [(.toString sb) @stats]))
+
+(defn- summary [{:keys [accepted refused by-op words]}]
+  (str accepted " units native (" words " words), " refused " refused"
+       (when (seq by-op) (str "; refused by operation: " (str/join ", " (for [[o n] (sort-by (comp - val) by-op)] (str o " " n)))))))
+
+(defn- write-image!
+  "The unit's file emitted into IMAGE and IMAGE.tsv (a row a code command: FN NAME VERDICT WHY): its stats."
+  [unit image without]
+  (let [u (k/read-unit (slurp unit))]
+    (when (seq (:problems u)) (refuse "native" nil "the unit: " (first (:problems u))))
+    (let [[text st] (binding [*accepted* (if without (reduce disj accepted without) accepted)] (emit-unit u))]
+      (spit image text)
+      (spit (str image ".tsv") (apply str (for [[fid fname v why] (:rows st)] (str fid "\t" fname "\t" v "\t" (str/replace (str why) #"[\t\n]" " ") "\n"))))
+      st)))
+
+(defn- mutate-lines
+  "The image's lines with one word changed: :word, the prologue's second word's Rd made x21, its form kept (the decoder must
+  refuse it); :semantic, the first mul made an add, its word and form both (the decoder takes it; the run must differ)."
+  [ls how]
+  (case how
+    :word (let [i (first (keep-indexed (fn [i ^String l] (when (.startsWith l "w ") i)) ls))
+                j (inc i)
+                [_ w & form] (str/split (ls j) #" ")]
+            [(assoc ls j (str "w " (format "%08x" (bit-xor (Long/parseLong w 16) 1)) " " (str/join " " form))) j])
+    :semantic (let [j (first (keep-indexed (fn [i ^String l] (when (re-find #"^w [0-9a-f]+ \(mul " l) i)) ls))
+                    form (read-string (second (re-find #"^w [0-9a-f]+ (.*)$" (ls j))))
+                    f2 (apply list 'add (rest form))]
+                [(assoc ls j (format "w %08x %s" (encode-word f2) (pr-str f2))) j])))
+
+(defn -main [& args]
+  (case (first args)
+    "emit" (let [[_ unit image & more] args
+                 without (when (= "--without" (first more)) (set (map symbol (str/split (second more) #","))))
+                 t0 (System/nanoTime)
+                 st (write-image! unit image without)]
+             (println (str "core.kernel native: " (summary st) "; " (quot (- (System/nanoTime) t0) 1000000) " ms")))
+    "emit-list" (let [[_ dir list] args
+                      ids (vec (keep (fn [^String l] (when-not (str/blank? l) (first (str/split l #"\t")))) (str/split-lines (slurp list))))
+                      rows (vec (for [id ids]
+                                  (let [t0 (System/nanoTime)
+                                        r (try (let [st (write-image! (str dir "/" id ".core") (str dir "/" id ".img") nil)]
+                                                 [id "ok" (:accepted st) (:refused st) (:words st)])
+                                               (catch Exception e [id (str "error: " (.getMessage e)) 0 0 0]))]
+                                    (conj r (quot (- (System/nanoTime) t0) 1000000)))))]
+                  (spit (str dir "/emit.tsv") (apply str (for [r rows] (str (str/join "\t" (map #(str/replace (str %) #"[\t\n]" " ") r)) "\n"))))
+                  (println (str "core.kernel native: " (count rows) " programs emitted, " (count (filter #(= "ok" (second %)) rows)) " ok"))
+                  (flush)
+                  (System/exit (if (every? #(= "ok" (second %)) rows) 0 1)))
+    "mutate" (let [[_ how image out] args
+                   ls (str/split-lines (slurp image))
+                   [ls2 j] (mutate-lines ls (keyword how))]
+               (spit out (str (str/join "\n" ls2) "\n"))
+               (println (str "core.kernel native: " how ": line " (inc j) ": " (ls j) " -> " (ls2 j))))
+    (do (println "usage: arbace.kernel.native emit UNIT IMAGE [--without KIND,...] | emit-list DIR LIST | mutate word|semantic IMAGE OUT")
+        (System/exit 2))))

@@ -1,0 +1,141 @@
+/* CR12's pilot's sample (doc/core/BACKEND-PILOT.md): a C program built without musl (CI_NO_MUSL=1 bin/ci nodes) into
+   native-sample.nodes, raised into native-sample.core, whose integer functions the pilot runs natively. Its status is a
+   checksum of every part. An argument picks a trap in a native function (d: a division by zero, o: INT_MIN / -1, s: a store
+   through a null pointer, l: a load from an unmapped address) or a benchmark (b: bench's loops, a call in the innermost;
+   k: kernel's, the same work with no call). */
+static int table[64];
+static unsigned char bytes[300];
+static long counter = 3;
+static const short shorts[5] = { -3, 7, -11, 13, 32767 };
+
+static int fib(int n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); }
+
+static unsigned mix(unsigned a, unsigned b) {
+  a ^= b << 7; a += b >> 3; a *= 2654435761u; return a ^ (a >> 16);
+}
+
+static long widths(long x) {
+  signed char c = (signed char)x; unsigned char uc = (unsigned char)x;
+  short s = (short)(x * 3); unsigned short us = (unsigned short)(x * 5);
+  int i = (int)(x * 7); unsigned u = (unsigned)(x * 11);
+  long l = x * 13; unsigned long ul = (unsigned long)x * 17u;
+  return c + uc + s + us + i + (long)u + l + (long)(ul >> 1) + (i >> 3) + (u >> 5) + (c < uc) + (u > 7u) + (l <= -3);
+}
+
+static int divs(int a, int b, unsigned ua, unsigned ub) {
+  return a / b + a % b + (int)(ua / ub) + (int)(ua % ub) + (int)((long)a / (b | 1)) + (-a) % 7;
+}
+
+static int classify(int v) {
+  switch (v) {
+    case 0: return 1;
+    case 1: case 2: return 2;
+    case 3 ... 9: return 3;
+    case -5: return 4;
+    default: if (v > 100) return 5; break;
+  }
+  return 6;
+}
+
+static int loops(int n) {
+  int s = 0, i, j;
+  for (i = 0; i < n; i++) {
+    if (i % 3 == 0) continue;
+    if (i > 40) break;
+    for (j = 0; j < i; j++) s += j & i;
+  }
+  i = 0;
+  do { s += i++; } while (i < 5);
+  while (n-- > 0 && s < 100000) s += n;
+  return s;
+}
+
+static int gotos(int n) {
+  int s = 0;
+again:
+  s += n;
+  if (--n > 0) goto again;
+  if (s > 10) goto out;
+  s = -1;
+out:
+  return s;
+}
+
+static long arrays(int n) {
+  int local[32];
+  long s = 0;
+  for (int i = 0; i < 32; i++) local[i] = i * n;
+  for (int i = 0; i < 64; i++) table[i] = local[i & 31] - i;
+  for (int i = 0; i < 300; i++) bytes[i] = (unsigned char)(i * 7);
+  for (int i = 0; i < 64; i++) s += table[i] * (i & 1 ? 1 : -1);
+  for (int i = 0; i < 300; i += 3) s += bytes[i];
+  for (int i = 0; i < 5; i++) s += shorts[i];
+  int *p = &local[5];
+  s += *p + p[3] + (int)(&local[9] - p);
+  counter += s & 15;
+  return s + counter;
+}
+
+static int logic(int a, int b) {
+  int r = (a && b) + (a || b) * 2 + (!a) * 4 + (a ?: b) * 8 + (a > b ? a - b : b - a);
+  return r;
+}
+
+static int trap(char k, int z) {
+  volatile int *p = 0;
+  switch (k) {
+    case 'd': return 100 / z;
+    case 'o': return (z - 2147483647 - 1) / (z - 1);
+    case 's': *p = z; return 1;
+    case 'l': return *(volatile int *)(long)(0x7f00000000L + z);
+  }
+  return 0;
+}
+
+static unsigned bench(int rounds) {
+  unsigned h = 0;
+  int sieve[1000];
+  for (int r = 0; r < rounds; r++) {
+    for (int i = 0; i < 1000; i++) sieve[i] = 1;
+    for (int i = 2; i < 1000; i++)
+      if (sieve[i])
+        for (int j = i + i; j < 1000; j += i) sieve[j] = 0;
+    for (int i = 0; i < 1000; i++) h = mix(h, (unsigned)sieve[i] + (unsigned)i);
+    h += (unsigned)fib(12);
+  }
+  return h;
+}
+
+static unsigned kernel(int rounds) {
+  unsigned h = 0;
+  int sieve[1000];
+  for (int r = 0; r < rounds; r++) {
+    for (int i = 0; i < 1000; i++) sieve[i] = 1;
+    for (int i = 2; i < 1000; i++)
+      if (sieve[i])
+        for (int j = i + i; j < 1000; j += i) sieve[j] = 0;
+    for (int i = 0; i < 1000; i++) {
+      unsigned b = (unsigned)sieve[i] + (unsigned)i;
+      h ^= b << 7; h += b >> 3; h *= 2654435761u; h ^= h >> 16;
+    }
+  }
+  return h;
+}
+
+int main(int argc, char **argv) {
+  if (argc > 1 && argv[1][0] == 'b') return (int)(bench(2000) & 0x7f);
+  if (argc > 1 && argv[1][0] == 'k') return (int)(kernel(4000) & 0x7f);
+  if (argc > 1) return trap(argv[1][0], 0);
+  long s = 0;
+  s += fib(15);
+  s += mix(12345u, 678u) & 0xffff;
+  for (long x = -9; x < 9; x += 4) s += widths(x * 1000003);
+  s += divs(-91, 7, 4000000000u, 13u) + divs(77, -5, 9u, 4u);
+  for (int v = -6; v < 12; v++) s += classify(v) * v;
+  s += classify(500);
+  s += loops(60) + gotos(5) + gotos(1);
+  s += arrays(3);
+  s += logic(0, 5) + logic(3, 0) + logic(2, 9);
+  s += bench(2) + kernel(2);
+  return (int)((s ^ (s >> 8)) & 0x7f);
+}

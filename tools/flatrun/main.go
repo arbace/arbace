@@ -4,6 +4,8 @@
 // FILE [ARG...]; the program's status is flatrun's, a fault reported on the standard error as "flatrun: fault: ...", flatrun's
 // own failures (no file, a refused unit, no entry, a panic of the evaluator's) as "flatrun: internal: ..." with status 70.
 // --mutate names one of coreflat's negative controls (coreflat.Mutate): the evaluator's definitions changed one way.
+// --native IMAGE (CR12's pilot, doc/core/BACKEND-PILOT.md): the image's functions (arbace.kernel.native's) checked by a64i's decoder,
+// mapped and run as their code commands' bodies, the rest evaluated; --native-report FILE writes each function's verdict and runs.
 package main
 
 import (
@@ -30,12 +32,23 @@ func internal(out *bufio.Writer, format string, a ...any) {
 func main() {
 	args := os.Args[1:]
 	nodes, env := false, false
-	for len(args) > 0 && (args[0] == "--nodes" || args[0] == "--env" || args[0] == "--mutate") {
+	native, report := "", ""
+	for len(args) > 0 && (args[0] == "--nodes" || args[0] == "--env" || args[0] == "--mutate" || args[0] == "--native" || args[0] == "--native-report") {
 		switch args[0] {
 		case "--nodes":
 			nodes = true
 		case "--env":
 			env = true
+		case "--native", "--native-report":
+			if len(args) < 2 {
+				internal(nil, "%s: no file", args[0])
+			}
+			if args[0] == "--native" {
+				native = args[1]
+			} else {
+				report = args[1]
+			}
+			args = args[1:]
 		default:
 			if len(args) < 2 {
 				internal(nil, "--mutate: no mutation")
@@ -46,7 +59,7 @@ func main() {
 		args = args[1:]
 	}
 	if len(args) < 1 {
-		internal(nil, "usage: flatrun [--nodes] [--env] [--mutate M] FILE [ARG...]")
+		internal(nil, "usage: flatrun [--nodes] [--env] [--mutate M] [--native IMAGE [--native-report FILE]] FILE [ARG...]")
 	}
 	text, err := os.ReadFile(args[0])
 	if err != nil {
@@ -81,6 +94,10 @@ func main() {
 		if coreflat.Mutate != "" {
 			sys.Self = append(sys.Self, "--mutate", coreflat.Mutate)
 		}
+		if native != "" {
+			img, _ := filepath.Abs(native)
+			sys.Self = append(sys.Self, "--native", img)
+		}
 		sys.Self = append(sys.Self, file)
 	}
 	sys.StdFiles = [3]*os.File{os.Stdin, os.Stdout, os.Stderr}
@@ -96,6 +113,18 @@ func main() {
 		}
 		start, entry = l.Start, l.Entry
 	} else {
+		if native != "" {
+			itext, err := os.ReadFile(native)
+			if err != nil {
+				internal(out, "%v", err)
+			}
+			im, err := coreflat.ParseNative(string(itext))
+			if err != nil {
+				internal(out, "%v", err)
+			}
+			im.Prepare()
+			coreflat.Native = im
+		}
 		fl, err := coreflat.LoadText(p, string(text))
 		if err != nil {
 			internal(out, "%v", err)
@@ -108,6 +137,9 @@ func main() {
 	argv := append([]string{"a.out"}, args[1:]...)
 	status, fault := p.RunMain(start, entry, argv)
 	out.Flush()
+	if report != "" && coreflat.Native != nil {
+		os.WriteFile(report, []byte(coreflat.Native.ReportText()), 0o644)
+	}
 	if fault != nil {
 		fmt.Fprintln(os.Stderr, "flatrun: fault:", fault)
 	}
