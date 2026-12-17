@@ -1330,6 +1330,8 @@
                                     (and (= 'raw (first s)) (str/starts-with? (str (second s)) "AscribeUserType")))))]
     (-> (walk (comp fix-closure-ptr fix-cast fix-uneval fix-static fix-const fix-ty)
           (merge (if (:header facts) ((:header facts) rec) (select-keys rec [:def :def-id :phase :instance :symbol :name :kind :track-caller :spread-arg]))
+                 ;; K2 (G6): a C-variadic definition's mark (build's), for codegen's va_start and va_end
+                 (when (:c-variadic ours) {:c-variadic true})
                  {:args (:args ours) :ret (:ret ours)
                   :locals (:locals ours)
                   :scopes (mapv (fn [[p _]] [p nil nil nil false]) (:scopes ours))
@@ -5173,9 +5175,10 @@
                     ;; K2 (G10): a body refused for a value path resolved nowhere (build's *refuse-unresolved*, E0425) refuses
                     ;; the program, as rustc's resolver does before any body is built: a static's initializer's included,
                     ;; whose failed body the run's CTFE otherwise left zero (its address 0)
+                    ;; (K2 (G15): and a call's argument rustc refuses to a C-variadic function, E0617, as its typeck does)
                     _ (when record-less?
-                        (when-let [[nm _ err] (first (filter (fn [[_ b err]] (and (nil? b) (string? err) (str/starts-with? err "E0425: "))) bodies))]
-                          (throw (ex-info (str err " (in `" nm "`)") {:refused :e0425}))))
+                        (when-let [[nm _ err] (first (filter (fn [[_ b err]] (and (nil? b) (string? err) (re-find #"^E0(425|617): " err))) bodies))]
+                          (throw (ex-info (str err " (in `" nm "`)") {:refused (keyword (str/lower-case (subs err 0 5)))}))))
                     ;; K2 (G8): every free constant item without generics (`const _: () = assert!(..)` too) evaluated, as
                     ;; rustc's analysis does (rustc_hir_analysis' check_crate: eval_to_const_value_raw of each DefKind::Const
                     ;; whose generics are empty, used or not): an evaluation that reaches CTFE's own error (a panic, a failed
@@ -5627,7 +5630,9 @@
         read-ll (requiring-resolve 'arbace.repr.llvm/read-ll)
         lower-file (requiring-resolve 'arbace.cpp.lower/lower-file)
         spit-latin1 (requiring-resolve 'arbace.repr.llvm/spit-latin1)
-        r (lower-file (read-ll ll) (.getName (File. out)))]
+        ;; K2 (G6): a VaList passed as its storage's address (arbace.cpp.lower/*va-list-storage*)
+        r (with-bindings {(requiring-resolve 'arbace.cpp.lower/*va-list-storage*) true}
+            (lower-file (read-ll ll) (.getName (File. out))))]
     (if (:refused r) (str "refused (" (name (:refused r)) "): " (:message r)) (do (spit-latin1 out (:c r)) nil))))
 
 (def ^:dynamic *std-linked*

@@ -683,6 +683,36 @@
             (throw (ex-info what {:what what :refused :e0425 :name (peek names) :x (pr-str names)})))
           :else (unsupported "a path" (pr-str [rd (mapv :ident (:segs path)) (boolean (:lang path)) (first ty)])))))))
 
+(defn- variadic-arg-refusal
+  "K2 (doc/core/SPEC.md §15.5, G15): rustc_hir_typeck's check_argument_types for a C-variadic callee's argument past its fixed
+  ones, of type T (unadjusted): the words of rustc's E0617 for a type C's default argument promotions would widen (f32 to
+  c_double; i8, i16 and bool to c_int; u8 and u16 to c_uint) or a function item, else nil"
+  [t]
+  (let [cast (fn [nm to] (str "E0617: can't pass `" nm "` to variadic function (cast the value to `" to "`)"))]
+    (case (first t)
+      :float (when (#{"f16" "f32"} (second t)) (cast (second t) "c_double"))
+      :int (when (#{"i8" "i16"} (second t)) (cast (second t) "c_int"))
+      :uint (when (#{"u8" "u16"} (second t)) (cast (second t) "c_uint"))
+      :bool (cast "bool" "c_int")
+      :fndef "E0617: can't pass a function item to a variadic function"
+      nil)))
+
+(defn- check-variadic-args!
+  "K2 (G15): within a run with no record (*refuse-unresolved*), a call of a C-variadic function (a function item's signature
+  or a function pointer's) whose arguments past the fixed ones rustc refuses (variadic-arg-refusal) refuses the body, E0617, the
+  words :what beside {:refused :e0617}, which build-run raises to the program's refusal"
+  [f args]
+  (when *refuse-unresolved*
+    (let [ft (:ty (r-of f))
+          nfix (case (first ft)
+                 :fndef (let [sig (try (c/fndef-sig (second ft)) (catch Throwable _ nil))] (when (:variadic sig) (count (:inputs sig))))
+                 :fnptr (let [m (second ft)] (when (and (map? m) (:c-variadic m)) (count (:inputs m))))
+                 nil)]
+      (when nfix
+        (doseq [a (drop nfix args)]
+          (when-let [what (some-> (:ty (r-of a)) variadic-arg-refusal)]
+            (throw (ex-info what {:what what :refused :e0617}))))))))
+
 (def ^:private op-methods
   {"+" ["core::ops::arith::Add" "add"] "-" ["core::ops::arith::Sub" "sub"] "*" ["core::ops::arith::Mul" "mul"]
    "/" ["core::ops::arith::Div" "div"] "%" ["core::ops::arith::Rem" "rem"] "&" ["core::ops::bit::BitAnd" "bitand"]
@@ -929,7 +959,8 @@
                                  (mirror-expr f))
                                {:k :tuple :ty tt :fields (mapv mirror-expr (:args e)) :span (:span e) :tsi (:hir-id e)}]
                         :from-hir true :fn-span (:span e)))
-                  (mk e :call ty :fun (mirror-expr f) :args (mapv mirror-expr (:args e)) :from-hir true :fn-span (:span e)))))
+                  (do (check-variadic-args! f (:args e))
+                      (mk e :call ty :fun (mirror-expr f) :args (mapv mirror-expr (:args e)) :from-hir true :fn-span (:span e))))))
       :method (let [[def args] (or (:callee (r-of e)) (unsupported (str "a method call without its callee: " (:ident (:seg e)))))
                     fty [:fndef def args]]
                 (mk e :call ty :fun {:k :zst-literal :ty fty :span (or (method-ident-span e) (:span e)) :tsi (:hir-id e) :user-ty (:user-ty (r-of e))}
@@ -3724,6 +3755,8 @@
         ;; queue 600c: construct_fn's spread_arg, an `extern "rust-call"` function's last argument (not a closure's: the HACK that
         ;; makes a closure's ABI Rust), untupled by codegen (core's `impl FnOnce<A> for &mut F`'s call_once in a dependency's unit)
         b (if (and (map? (:node d)) (not= "Closure" (str (:kind d))) (= "rust-call" (get-in (:node d) [:header :abi]))) (assoc b :spread-arg n-args) b)
+        ;; K2 (G6): a C-variadic definition (FnSig::c_variadic): its last argument the VaList of its `...`, which codegen starts
+        b (if (and (map? (:node d)) (not= "Closure" (str (:kind d))) (some :c-variadic (:params (:node d)))) (assoc b :c-variadic true) b)
         ;; queue 565: the values' drop spans by local (schedule-drop!'s), for ElaborateDrops' Drop::drop calls
         b (if-let [ds (not-empty (:drop-spans (st)))] (assoc b :drop-spans ds) b)
         b (if (and *uninit-drops?* (*uninit-drops?* d)) (assoc b :uninit-drops true) b)
@@ -4108,7 +4141,7 @@
                              :block-context [] :check-overflow (boolean (or (:overflow-checks opts)
                                                                                ;; Builder::new: `#[rustc_inherit_overflow_checks]` checks too
                                                                                (some #(= "rustc_inherit_overflow_checks" (:unparsed %)) (:attrs (:node d)))))})]
-          (let [params (mapv (fn [p t] {:pat (lower-pattern (:pat p)) :ty t}) (:params n) (:inputs sig))
+          (let [params (mapv (fn [p t] {:pat (lower-pattern (:pat p)) :ty t}) (:params n) (if closure? (:inputs sig) (c/body-inputs n sig)))
                 params (if closure? (into [{:pat nil :ty env-ty}] params) params)
                 ;; (thir/cx's coroutine without parameters: a `()` resume argument)
                 params (if (and co (= 1 (count params))) (conj params {:pat nil :ty unit-ty}) params)

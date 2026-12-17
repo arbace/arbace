@@ -2078,6 +2078,12 @@
                      (try (statement-inner! bb s)
                           (catch Throwable e (throw (ex-info (str (.getMessage e) " in " (subs (pr-str (stmt-of s)) 0 (min 300 (count (pr-str (stmt-of s)))))) (ex-data e) e)))))
         ret-value! (fn [bb]
+                     ;; K2 (G6): a C-variadic definition's VaList ended at each return (codegen_return_terminator's va_end of the
+                     ;; `...` argument's place, LLVM's llvm.va_end)
+                     (when (:c-variadic body)
+                       (let [nm (symbol "g" "llvm.va_end.p0")]
+                         (declare! gl nm 'void [['ptr]])
+                         (emit! bb (list 'call 'void nm [['ptr (get-in @st [:allocas (:args body)])]]))))
                      (if c-ret
                        (let [r (fresh!)]
                          (emit! bb (list '= r (list 'load c-ret ['ptr (get-in @st [:allocas 0])] :align (:align (first lay)))))
@@ -2816,6 +2822,28 @@
                                                    (memcpy! bb yp tp (:size el)))
                                          (unsupported "typed_swap_nonoverlapping of this layout"))
                                        (when target (br-or-merge bb t target)))
+                                     ;; K2 (G6): va_arg::<T>(ap) as LLVM's `va_arg` instruction on the VaList's place, its value
+                                     ;; the destination's scalar (rustc_codegen_llvm's va_arg.rs expands x86-64's SysV va_arg inline
+                                     ;; over the register save area; LLVM's own instruction is the same read, and the one rsi's
+                                     ;; lowering takes as C's va_arg); va_copy and va_end as rustc's backends take them, their
+                                     ;; fallback bodies: a copy of the VaList's bytes into the destination, nothing
+                                     "va_arg"
+                                     (let [ap (operand! bb (first args))
+                                           dl (layout lt (place-type body dest))
+                                           sc (or (:scalar dl) (unsupported "va_arg of a non-scalar"))
+                                           r (fresh!)]
+                                       (when (:bool sc) (unsupported "va_arg of a bool"))
+                                       (emit! bb (list '= r (list 'va_arg ['ptr (:v ap)] (symbol (:imm sc)))))
+                                       (assign! bb dest {:ty (:imm sc) :v r})
+                                       (when target (br-or-merge bb t target)))
+                                     "va_copy"
+                                     (let [src (operand! bb (first args))
+                                           dl (layout lt (place-type body dest))]
+                                       (when-not (= :memory (:kind dl)) (unsupported "va_copy of a VaList not in memory"))
+                                       (memcpy! bb (place-of! bb dest) {:ptr (:v src) :align (:align dl) :ly dl} (:size dl))
+                                       (when target (br-or-merge bb t target)))
+                                     "va_end"
+                                     (when target (br-or-merge bb t target))
                                      ("volatile_load" "unaligned_volatile_load")
                                      (let [s (operand! bb (first args))
                                            el (layout lt (second (ty-struct (ty-of (first args)))))
@@ -3050,7 +3078,16 @@
                        (fn [a]
                          (when (alloca? a) (alloca! a))
                          (let [ly (nth lay a)]
-                           (if (= a spread)
+                           (cond
+                             ;; K2 (G6): a C-variadic definition's last argument, the VaList of its `...`: no parameter but a
+                             ;; place of its own, started (arg_local_refs: `PlaceRef::alloca` and va_start, LLVM's llvm.va_start)
+                             (and (:c-variadic body) (= a (:args body)))
+                             (let [nm (symbol "g" "llvm.va_start.p0")]
+                               (alloca! a)
+                               (declare! gl nm 'void [['ptr]])
+                               (emit! "start" (list 'call 'void nm [['ptr (get-in @st [:allocas a])]]))
+                               [])
+                             (= a spread)
                              ;; a "rust-call" ABI tuple argument arrives spread over one parameter per field and is rebuilt in
                              ;; a place of its own
                              (let [tys (rest (ty-struct (:ty (nth locs a))))
@@ -3084,6 +3121,7 @@
                                                            [[ci nm]])))
                                            (unsupported "memory aggregate in a spread argument"))))
                                      (range) tys)))
+                             :else
                            (case (:kind ly)
                              :zst []
                              :scalar (let [sc (:scalar ly) nm (symbol (str "%_" a))]
@@ -3134,6 +3172,7 @@
             (llbb! b)
             (emit! nm '(unreachable)))))
       (let [params (if (:track-caller body) (conj params ['ptr (list :align 8) (symbol "%_loc")]) params)
+            params (if (:c-variadic body) (conj params '&) params)
             params (if (indirect? (first lay)) (into [['ptr (list :sret (list 'array (:size (first lay)) 'i8)) (list :align (:align (first lay))) (symbol "%_0")]] params) params)
             s @st
             start-code (into (:start s) (get-in s [:bbs "start"]))

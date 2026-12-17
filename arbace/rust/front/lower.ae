@@ -489,7 +489,12 @@
 (defn- label-name [l] (when-let [l (some-val l)] (if (= 'label (head l)) (id-name (second l)) (id-name (fv l :ident)))))
 
 (defn- lower-fn-decl-params [d]
-  (vec (for [p (fv d :inputs)] {:pat (lower-pat (fv p :pat)) :ty (lower-ty (fv p :ty)) :attrs (lower-attrs (fv p :attrs))})))
+  ;; K2 (G6): a C-variadic definition's `...` (CVarArgs, its pattern `mut args` or none) stays a parameter of the body, marked
+  ;; :c-variadic: rustc's lower_fn_decl leaves it out of the signature's inputs (FnDecl::c_variadic) and keeps it among the
+  ;; body's params, typed core::ffi::VaList by typeck's check_fn and THIR's explicit_params
+  (vec (for [p (fv d :inputs)]
+         (cond-> {:pat (lower-pat (fv p :pat)) :ty (lower-ty (fv p :ty)) :attrs (lower-attrs (fv p :attrs))}
+           (= 'CVarArgs (fv (fv p :ty) :kind)) (assoc :c-variadic true)))))
 
 (defn lower-expr [x]
   (let [k (fv x :kind) sp (span-of x) attrs (lower-attrs (fv x :attrs))
@@ -973,6 +978,8 @@
      :self (implicit-self (fv d :inputs))
      :params params
      :output (let [o (fv d :output)] (when (= 'Ty (head o)) (binding [*sig* true] (lower-ty (second o)))))
+     ;; K2 (G6): C-variadic (a definition's too: its `...` the last of :params, marked :c-variadic)
+     :variadic (boolean (some :c-variadic params))
      :body (some-> (some-val (fv f :body)) lower-block)})))
 
 (defn- use-items [tree prefix sp attrs vis & [file]]

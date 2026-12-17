@@ -2797,6 +2797,28 @@
       (throw (ex-info (str "mono: " cd "'s attributes are not in core's sources (a macro-made item)") {:fact :callee})))
     (if ((:names (attrs-of cd)) "track_caller") (reify-mangle cd args) (instance-symbol {:def cd :args args :shim (when (= cd "core::ptr::drop_glue") :drop-glue)})))))
 
+(def ^:private va-list-intrinsics
+  "K2 (G6): VaList's methods whose bodies are one call of an intrinsic on the same arguments (core/src/ffi/va_list.rs at 1.99.1,
+  each `#[inline]`): next_arg's `va_arg(self)`, Clone::clone's `va_copy(self)`, Drop::drop's `va_end(self)`. No exported body
+  serves them (c2r's vocabulary of core, rust-c2r-core, has none), so a call of one is the call of its intrinsic, its body
+  inlined as rustc's MIR inliner would: codegen's va_arg the LLVM instruction, va_copy and va_end their fallback bodies (a copy
+  of the VaList, nothing), as rustc's backends take them"
+  {"next_arg" "va_arg" "clone" "va_copy" "drop" "va_end"})
+
+(defn va-list-intrinsic
+  "K2 (G6): the intrinsic a VaList method D's body is (va-list-intrinsics), else nil"
+  [d]
+  (when (and (string? d) (str/starts-with? d "core::ffi::va_list::{impl#"))
+    (when-let [i (va-list-intrinsics (c/path-name d))]
+      (when-let [m (get (:impls c/*si*) (c/path-parent d))]
+        (let [st (:self m)]
+          (when (and (seq? st) (= "adt" (str (first st))) (= "core::ffi::va_list::VaList" (second st))) i))))))
+
+(defn va-list-ty?
+  "K2 (G6): whether T is core::ffi::VaList (its drop glue is Drop::drop's va_end, nothing: va-list-intrinsics)"
+  [t]
+  (and (vector? t) (= :adt (first t)) (= "core::ffi::va_list::VaList" (second t))))
+
 (defn callee-fact
   "Instance::try_resolve's callee as the helper writes it: {:kind :symbol :def :can-unwind :track-caller [:intrinsic] [:external]}
   (a virtual call's with its vtable :slot, RFP44 (a); RF14: a trait method's by its impl)"
@@ -2809,6 +2831,9 @@
         {:keys [names]} (attrs-of d)]
     ;; (queue 600g, slice 23g: type_id_eq, which rustc_codegen_llvm leaves to its fallback body, a call of that function as
     ;; any other's, so lib-unit's L2 builds its instance: TypeId's PartialEq::eq)
+    (if-let [vi (va-list-intrinsic d)]
+      ;; K2 (G6): VaList's next_arg, clone and drop, their intrinsic's call (va-list-intrinsics)
+      {:kind "intrinsic" :def (str "core::intrinsics::" vi) :can-unwind false :track-caller false :intrinsic vi :symbol ""}
     (if (and (intrinsic? d) (not= "type_id_eq" (item-name-of d)))
       ;; (queue 600g, slice 37g: rotate_left and rotate_right, which rustc_codegen_llvm leaves to their fallback bodies, carry
       ;; the instance's symbol, which codegen's fallback-symbol takes where the dump's bodies have no instance of it: lib-unit's
@@ -2822,10 +2847,11 @@
                  :can-unwind (and (not (names "rustc_nounwind")) (boolean (or (#{"Rust" "rust-call" "rust-cold" ""} abi) (re-find #"unwind" abi))))
                  :track-caller (boolean (names "track_caller"))}
           (and (not shim) (or (not (mir-available? d)) (upstream-symbol d args))) (assoc :external true)
-          ;; queue 542 (C6): a C-variadic foreign function: its fixed parameters' count (the call's type `(i64, ...)`)
-          (and (not shim) (foreign-link-name d))
+          ;; queue 542 (C6): a C-variadic foreign function: its fixed parameters' count (the call's type `(i64, ...)`); K2 (G6): a
+          ;; local C-variadic definition's too
+          (and (not shim) (or (foreign-link-name d) (number? d)))
           (as-> m (let [sig (try (c/fndef-sig d) (catch Throwable _ nil))]
-                    (if (:variadic sig) (assoc m :variadic (count (:inputs sig))) m))))))))))
+                    (if (:variadic sig) (assoc m :variadic (count (:inputs sig))) m)))))))))))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; the record's type forms as types (for the layouts of the types core's bodies use), and the types' texts
@@ -4108,7 +4134,8 @@
       ;; drop_glue::<PathBuf>; needs_drop of the projection itself was false, the field's drop left out)
       (fn [] (let [t (erase-regions t)
                    t (if (some #(and (vector? %) (= :proj (first %))) (tree-seq coll? seq t)) (erase-regions (try (tc/normalize-deep t) (catch Throwable _ t))) t)]
-               (when (build/needs-drop? t) (instance-symbol {:def (c/lang "drop_glue") :args [t] :shim :drop-glue})))))))
+               ;; K2 (G6): VaList's glue is its Drop::drop, va_end's call, which is nothing (va-list-intrinsics): no glue
+               (when (and (build/needs-drop? t) (not (va-list-ty? t))) (instance-symbol {:def (c/lang "drop_glue") :args [t] :shim :drop-glue})))))))
 
 (defn record-slots
   "RFP44 (a): within build-program's bindings, record-virtual-slot over KEYS [[METHOD-PATH DYN-TEXT] ...]: {key slot-or-nil}"
