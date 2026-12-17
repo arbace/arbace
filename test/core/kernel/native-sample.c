@@ -10,6 +10,8 @@
    fctl: control of class f and w (queue 692): compound assignments and conditionals of double, float, long double,
    __int128 and unsigned _BitInt(100), their values copied (long double's sum a step, its yield copied after it).
    vsum: va_start and va_arg (queue 692): integers, doubles and long longs read from the varargs area.
+   bits: bit-fields (queue 692): signed and unsigned fields of char, short, int and long long units read, written and
+   compared, a 64-bit field, and a packed struct's fields.
    A trap's run calls trap twice, so that the trap is met in a natively called frame (queue 686, a native call within the
    unit: the first call of a function is Go's, which checks it). */
 static int table[64];
@@ -293,6 +295,25 @@ static double vsum(int n, ...) {
   return s;
 }
 
+/* bits: bit-fields (queue 692). */
+struct bf { unsigned char a : 3; signed char b : 4; unsigned short c : 9; short d : 5; int e : 17; unsigned f : 13;
+            long long g : 40; unsigned long long h : 64; };
+struct __attribute__((packed)) bp { unsigned long long x : 60; unsigned long long y : 10; };
+static struct bf bfs[3];
+static struct bp bps;
+static long bits(int n) {
+  long s = 0;
+  for (int i = 0; i < n; i++) {
+    struct bf *p = &bfs[i % 3];
+    p->a = i * 3; p->b = i - 4; p->c = i * 77; p->d = -i; p->e = i * -5000; p->f = i * 1234;
+    p->g = (long long)i * -123456789; p->h = ~(unsigned long long)i;
+    s += p->a + p->b + p->c + p->d + p->e + p->f + (long)(p->g >> 3) + (long)(p->h >> 60) + (p->b < 0) + (p->e > -9000);
+    s += (p->c = i * 99) + (p->b = i);
+  }
+  bps.x = 0xfffffffffffffffull; bps.y = n * 37;
+  return s + (long)bps.y + (long)(bps.x >> 40);
+}
+
 int main(int argc, char **argv) {
   if (argc > 1 && argv[1][0] == 'b') return (int)(bench(2000) & 0x7f);
   if (argc > 1 && argv[1][0] == 'k') return (int)(kernel(4000) & 0x7f);
@@ -315,6 +336,7 @@ int main(int argc, char **argv) {
   s += wides(5);
   s += fcalls(9);
   s += fctl(9);
+  s += bits(7);
   s += (long)vsum(3, 2, 1.5, 7ll, -3, 0.25, 1000000000000ll, 5, -2.0, -9ll);
   return (int)((s ^ (s >> 8)) & 0x7f);
 }

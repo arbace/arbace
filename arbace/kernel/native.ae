@@ -9,7 +9,7 @@
 
   -main emit UNIT IMAGE [--without KIND,...] [--no-poll] [--no-entry-poll] [--no-ncall] [--no-fallback] [--no-regs] [--no-spill]
                          [--no-wsync] [--f32-fcvt] [--refuse F,...] [--no-ycopy]
-                         [--no-va-store]
+                         [--no-va-store] [--bits-unsigned]
                           the unit's code commands emitted into the native image IMAGE (its words, each with its form, and
                           the exit tables; the refusals); --without takes kinds out of the template set (a control); --no-poll
                           emits the back edges bare, without their poll (a control: the loader refuses such a function);
@@ -27,7 +27,8 @@
                           refuses the functions named whole, after the native calls' callees were decided (a control: a call
                           to one takes its slow path, the queue's review); --no-ycopy leaves out the copies of a yield of
                           class f or w into its control's result (a control: the result stale, the judge must reject the run);
-                          --no-va-store leaves out va_arg's store of the advanced va_list (a control: the judge must reject)
+                          --no-va-store leaves out va_arg's store of the advanced va_list (a control: the judge must reject);
+                          --bits-unsigned extracts every bit-field by ubfx, a signed one too (a control: the judge must reject)
   -main emit-list DIR LIST
                           each program ID of LIST (its first column): DIR/ID.core emitted into DIR/ID.img; DIR/emit.tsv a row a
                           program (ID STATUS NATIVE REFUSED WORDS MS)
@@ -83,7 +84,7 @@
   '#{i il is fp g fa labaddr ld st copy zero adds pdiff cv bin neg bnot cmp lnot nop
      f fl fs fld fst i2f f2i r32 fbin fneg fcmp ftest
      w wld wst wbin wsh wneg wnot wcmp wtest i2w w2i w2w f2w w2f
-     va vastart vaarg})
+     va vastart vaarg bld bst})
 
 (def ^:dynamic *accepted* accepted)
 
@@ -237,6 +238,7 @@
 (declare fslot! f32-round! falloc! frelease! D)
 (def ^:dynamic *ret-f32* false) ; the function being emitted rounds its float result to a float (ci's Code.RetF32)
 (def ^:dynamic *va-store* true) ; va_arg's store of the advanced va_list (false: emit --no-va-store, a control)
+(def ^:dynamic *bits-sign* true) ; a signed bit-field's sbfx (false: emit --bits-unsigned, a control: ubfx for every field)
 (def ^:dynamic *frame* 0)       ; the function being emitted's frame size (ci's Code.FrameSize: its varargs area above it)
 
 (defn- return!
@@ -1201,6 +1203,39 @@
         (let [a (gen (first as) e env) b (gen (second as) e env) z (gen (nth as 2) e env)]
           (when-not (:c z) (refuse "native" nil h ": its bound not a constant"))
           (gen-div h a b z))
+        ;; ci's BitLoad and BitStore (queue 692): a field inside its unit (the packed case past it, CS290 (a), is the step): the
+        ;; unit loaded, its bits extracted (sbfx for a signed field, else ubfx), or the value's inserted (bfi) and the unit
+        ;; stored, the value stored given as the field reads it
+        (#{'ci/BitLoad 'ci/BitStore} h)
+        (let [store (= h 'ci/BitStore)
+              [m _ ax] as
+              _ (when-not (= '($M) m) (refuse "native" nil h " of another memory"))
+              a (:as e)
+              w ({"i8" 1 "u8" 1 "i16" 2 "u16" 2 "i32" 4 "u32" 4 "i64" 8 "u64" 8} (nm (:ty a)))
+              pos (lng (:offset a 0)) n (lng (:width a 0)) signed (not= 0 (lng (:signed a 0)))
+              ext (fn [d r p] (when (< n 64) (ins! (list (if (and signed *bits-sign*) 'sbfx 'ubfx) (X d) (X r) (imm p) (imm n)))))]
+          (when-not w (refuse "native" nil h " of the unit " (:ty a)))
+          (when-not (and (pos? n) (<= (+ pos n) (* 8 w))) (refuse "native" nil h ": a field past its unit"))
+          (if-not store
+            (let [[r own] (reg! (gen ax e env))
+                  d (if own r (let [x (alloc!)] (ins! (list 'mov (X x) (X r))) x))]
+              (mem-access! w d nil)
+              (ext d d pos)
+              {:r d :t :i64 :own true})
+            (let [[r own] (reg! (gen ax e env))
+                  [v vown] (reg! (gen (nth as 3) e env))
+                  hp (host-range! r w true)
+                  u (alloc!) d (alloc!)
+                  [ld st] (case (long w) 1 ['ldrb 'strb] 2 ['ldrh 'strh] 4 ['ldr 'str] 8 ['ldr 'str])
+                  ur (if (= 8 w) (X u) (Wr u))]
+              (when own (release! r))
+              (ins! (list ld ur (mem (X hp) (imm 0))))
+              (if (= n 64) (ins! (list 'mov (X u) (X v))) (ins! (list 'bfi (X u) (X v) (imm pos) (imm n))))
+              (ins! (list st ur (mem (X hp) (imm 0))))
+              (release! hp) (release! u)
+              (if (= n 64) (ins! (list 'mov (X d) (X v))) (ext d v 0))
+              (when vown (release! v))
+              {:r d :t :i64 :own true})))
         ;; ci's VaArgAt (queue 692): the va_list's word read, advanced by the argument's size rounded to 8, written back; the
         ;; word read is the argument's address
         (= h 'ci/VaArgAt)
@@ -1975,6 +2010,7 @@
                               *regvals* (not (some #{"--no-regs"} more)) *spill* (not (some #{"--no-spill"} more))
                               *wsync* (not (some #{"--no-wsync"} more)) *f32-nan* (not (some #{"--f32-fcvt"} more))
                               *ycopy* (not (some #{"--no-ycopy"} more)) *va-store* (not (some #{"--no-va-store"} more))
+                              *bits-sign* (not (some #{"--bits-unsigned"} more))
                               *refuse-fns* (set (some (fn [[a b]] (when (= "--refuse" a) (str/split b #","))) (partition 2 1 more)))]
                       (write-image! unit image without))]
              (println (str "core.kernel native: " (summary st) "; " (quot (- (System/nanoTime) t0) 1000000) " ms")))
@@ -1996,5 +2032,5 @@
                    [ls2 j] (mutate-lines ls (keyword how) head)]
                (spit out (str (str/join "\n" ls2) "\n"))
                (println (str "core.kernel native: " how ": line " (inc j) ": " (ls j) " -> " (ls2 j))))
-    (do (println "usage: arbace.kernel.native emit UNIT IMAGE [--without KIND,...] [--no-poll] [--no-entry-poll] [--no-ncall] [--no-fallback] [--no-regs] [--no-spill] [--no-wsync] [--f32-fcvt] [--refuse F,...] [--no-ycopy] [--no-va-store] | emit-list DIR LIST | mutate word[:HEAD]|semantic[:adc] IMAGE OUT")
+    (do (println "usage: arbace.kernel.native emit UNIT IMAGE [--without KIND,...] [--no-poll] [--no-entry-poll] [--no-ncall] [--no-fallback] [--no-regs] [--no-spill] [--no-wsync] [--f32-fcvt] [--refuse F,...] [--no-ycopy] [--no-va-store] [--bits-unsigned] | emit-list DIR LIST | mutate word[:HEAD]|semantic[:adc] IMAGE OUT")
         (System/exit 2))))
