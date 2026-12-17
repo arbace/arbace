@@ -1780,6 +1780,8 @@
     "expm1l" "log1pf" "log1pl" "logbf" "logbl" "fminl" "fmaxl" "hypotf" "hypotl" "fdimf" "fdiml" "remainderf" "remainderl"
     "fmaf" "fmal" "ilogbf" "ilogbl" "lroundf" "lroundl" "lrintf" "lrintl" "llroundf" "llroundl" "llrintf" "llrintl"
     "scalbnf" "scalbnl"
+    ;; queue 676: ldexp's float and long double spellings (musl's ldexpf, and ldexpl on x87's 80-bit long double)
+    "ldexpf" "ldexpl"
     ;; h-c-run: the complex functions' float and long double spellings (20020411-1's __builtin_conjf)
     "conjf" "conjl" "crealf" "creall" "cimagf" "cimagl" "cabsf" "cabsl" "cproj" "cprojf" "cprojl" "carg" "cargf" "cargl"})
 
@@ -1986,17 +1988,68 @@
                  :f (list 'ef (list 'fst (fty rt) (list 'fp (+ res 16)) (list 'fcall callee argns)))))]
     (seq-node (vec (concat fes bes [call])) {:k :i :t t :n (list 'fp res)})))
 
+;; queue 676: __builtin_nan (s) and __builtin_nans (s) with their payload, as gcc 15.2 folds them (fold-const-call.cc's
+;; fold_const_builtin_nan, real.cc's real_nan and encode_ieee_*)
+
+(defn- nan-payload
+  "real_nan's parse of a NaN's payload string s (real.cc 2569-2650): leading white space and one sign skipped (the sign
+  ignored), base 16 after 0x or 0X, 8 after 0, else 10, the digits accumulated modulo 2^192 (SIGNIFICAND_BITS on a 64-bit
+  host); the whole string consumed, else nil (not folded: gcc calls the library's nan, musl's NAN). An empty s is 0."
+  [^String s]
+  (let [n (count s)
+        i (loop [i 0] (if (and (< i n) (#{\space \tab \newline \return \formfeed (char 11)} (.charAt s i))) (recur (inc i)) i))
+        i (if (and (< i n) (#{\- \+} (.charAt s i))) (inc i) i)
+        [base i] (if (and (< i n) (= \0 (.charAt s i)))
+                   (if (and (< (inc i) n) (#{\x \X} (.charAt s (inc i)))) [16 (+ i 2)] [8 (inc i)])
+                   [10 i])
+        m (.subtract (.shiftLeft BigInteger/ONE 192) BigInteger/ONE)]
+    (loop [i i p BigInteger/ZERO]
+      (let [d (if (< i n) (Character/digit (.charAt s i) 16) -1)]
+        (if (and (<= 0 d) (< d base) (< (int (.charAt s i)) 128))
+          (recur (inc i) (.and (.add (.multiply p (biginteger base)) (biginteger d)) m))
+          (when (= i n) p))))))
+
+(defn- nan-arg
+  "A NaN builtin's argument as the string c_getstr gives (up to its first NUL), or nil when it is not a narrow string
+  literal."
+  [a]
+  (when (string-form? a)
+    (let [[units esize] (string-units a)]
+      (when (= 1 esize)
+        (apply str (map #(char (long %)) (take-while #(not (zero? (long %))) units)))))))
+
+(defn- nan-node
+  "The node of __builtin_nan (quiet) or __builtin_nans of type t on the argument form a: real_nan's payload placed in the
+  format's fraction (its low bits, the bits above the fraction dropped), the quiet bit (the fraction's top) set for nan and
+  cleared for nans, and a zero fraction then given the bit below it (encode_ieee_single, double, extended, quad and half);
+  x87's explicit integer bit set. A payload gcc does not fold (an invalid string, an argument not a string literal) is 0:
+  musl's nan gives the default NaN, the same bits. The sign is always clear. The decimal types' NaNs drop the payload
+  (dfp.cc's decimal_to_decnumber reads \"nan\" or \"snan\")."
+  [t quiet a]
+  (let [p (or (some-> (nan-arg a) nan-payload) BigInteger/ZERO)
+        frac (fn [f]
+               (let [x (.and ^BigInteger p (.subtract (.shiftLeft BigInteger/ONE (int f)) BigInteger/ONE))
+                     x (if quiet (.setBit x (int (dec f))) (.clearBit x (int (dec f))))]
+                 (if (zero? (.signum x)) (.setBit x (int (- f 2))) x)))
+        hex (fn [^BigInteger b] (str "0x" (.toString b 16)))]
+    (cond
+      (dec? t) (list 'w (wty t) (str (if quiet "0x7c" "0x7e") (apply str (repeat (quot (- (case (wty t) "d32" 32 "d64" 64 128) 8) 4) "0"))))
+      (and (q128? t) (= "q80" (wty t))) (list 'w "q80" (hex (-> (biginteger 0x7fff) (.shiftLeft 64) (.setBit 63) (.or (frac 63)))))
+      (q128? t) (list 'w "q128" (hex (.or (.shiftLeft (biginteger 0x7fff) 112) (frac 112))))
+      ;; float's and _Float16's NaN as the double whose fraction's top bits are theirs (crt's narrowing keeps them)
+      :else (let [[f sh] (cond (f32? t) [23 29] (f16? t) [10 42] :else [52 0])]
+              (list 'f (.longValue (.or (.shiftLeft (biginteger 0x7ff) 52) (.shiftLeft ^BigInteger (frac f) (int sh)))))))))
+
 (defn- builtin-call
   "A call of a builtin by name, or nil when it is an ordinary call."
   [^String nm args r]
   (let [t (:t r)]
     (if-let [[_ w] (re-matches #"__builtin_(inf|huge_val|nan|nans)(?:f16|f32|f64|f128|f32x|f64x|d32|d64|d128|d64x)" nm)]
       ;; queue 522: the _FloatN and decimal builtins' infinity and NaN, at the call's type (a q128 or dN constant)
-      {:k (kind t) :t t :n (cond (#{"inf" "huge_val"} w) (const-node Double/POSITIVE_INFINITY t)
-                                 (not= w "nans") (const-node Double/NaN t)
-                                 (q128? t) (list 'w (wty t) (if (= "q80" (wty t)) "0x7fffa000000000000000" "0x7fff4000000000000000000000000000"))
-                                 (dec? t) (list 'w (wty t) (str "0x7e" (apply str (repeat (quot (- (case (wty t) "d32" 32 "d64" 64 128) 8) 4) "0"))))
-                                 :else (list 'f 0x7ff4000000000000))}
+      ;; queue 676: a NaN's payload as gcc folds it (nan-node)
+      {:k (kind t) :t t :n (if (#{"inf" "huge_val"} w)
+                             (const-node Double/POSITIVE_INFINITY t)
+                             (nan-node t (= w "nan") (first args)))}
     (if-let [wt (and (seq args) (re-matches #"__builtin_(fabs(l|f128|f64x|d32|d64|d128|d64x)|isnanl?|isinfl?|isfinite|finitel?|signbitl?)" nm)
                      (= :w (kind (:t (res-of (first args))))) (let [at (:t (res-of (first args)))] (when (or (q128? at) (dec? at)) at)))]
       ;; queue 522: fabs and the classification builtins of a _Float128 or decimal operand, inline (the natives take doubles)
@@ -2056,11 +2109,10 @@
       ;; (long double's a q80 constant since queue 522: const-node at the call's type)
       ("__builtin_inf" "__builtin_huge_val" "__builtin_infl" "__builtin_huge_vall") {:k (kind t) :t t :n (const-node Double/POSITIVE_INFINITY t)}
       ("__builtin_inff" "__builtin_huge_valf") {:k :f :t t :n (list 'f (fbits Double/POSITIVE_INFINITY))}
-      ("__builtin_nan" "__builtin_nanl" "__builtin_nanf") {:k (kind t) :t t :n (const-node Double/NaN t)}
-      ;; a signaling NaN (queue 522: kept signaling by crt's float conversions, FE_INVALID when an operand)
-      ("__builtin_nans" "__builtin_nansf" "__builtin_nansl") (if (= :w (kind t))
-                                                              {:k :w :t t :n (list 'w (wty t) "0x7fffa000000000000000")}
-                                                              {:k :f :t t :n (list 'f 0x7ff4000000000000)})
+      ;; queue 676: the payload as gcc folds it (nan-node); a signaling NaN (queue 522: kept signaling by crt's float
+      ;; conversions, FE_INVALID when an operand)
+      ("__builtin_nan" "__builtin_nanl" "__builtin_nanf") {:k (kind t) :t t :n (nan-node t true (first args))}
+      ("__builtin_nans" "__builtin_nansf" "__builtin_nansl") {:k (kind t) :t t :n (nan-node t false (first args))}
       ;; queue 126: its operand's value at its operand's type (the checker's); reassociation is not the builder's
       "__builtin_assoc_barrier" (conv (ex (first args)) t)
       ("__builtin_shuffle" "__builtin_shufflevector") (vec-shuffle nm args t)
@@ -2370,6 +2422,12 @@
       (let [[es x] (held (conv (ex (first args)) t))
             it (ity t)]
         {:k :i :t t :n (list 'seq es (list 'if (list 'cmp "lt" it (:n x) '(i 0)) (list 'neg it (:n x)) (:n x)))})
+      ;; queue 676: nan, nanf and nanl of a string literal gcc folds as their builtins (fold_const_builtin_nan, even at -O0),
+      ;; the payload kept where musl's nan ignores it; a string it does not fold calls musl's (the default NaN, the same bits)
+      (and nm e (= :fn (:kind e)) (not (:no-builtin *cfg*)) (= 1 (count args))
+           (= (get {"nan" :double "nanf" :float "nanl" :ldouble} nm) (:k (under t)))
+           (some-> (nan-arg (first args)) nan-payload))
+      {:k (kind t) :t t :n (nan-node t true (first args))}
       (and nm (or (nil? e) (str/starts-with? nm "__atomic_")) (atomic-name nm)) (atomic-call nm args r)
       (and nm (overflow-builtins nm)) (overflow-call nm args)
       (and nm (bitg-builtins nm)) (bitg-call nm args r)
