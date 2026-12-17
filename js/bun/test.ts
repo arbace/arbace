@@ -12,8 +12,8 @@
 // text (undefined when it cannot be read), register(api) takes the runner's entry points (beginFile, runFile, uncaught,
 // stall), mockModule(spec, from, factory) overrides a module (mock.module: its value), mockWaits() takes the pending factories'
 // waits, setExport(ns, name, v) sets a module namespace's export binding, promiseState(p) a promise's state
-// ("pending", "fulfilled", "rejected") and promiseResult(p) its value or reason, settle(p) runs the event loop until p settles,
-// runTicks() the ticks and jobs there are, setSystemTime(ms) moves Date's clock (undefined: back to the run's clock),
+// ("pending", "fulfilled", "rejected") and promiseResult(p) its value or reason, settle(p) runs the microtasks until p settles
+// (waitFor(p) the event loop too: toThrow's wait, JSS96), runTicks() the ticks and jobs there are, setSystemTime(ms) moves Date's clock (undefined: back to the run's clock),
 // errorPrint(e) an error as an uncaught one prints, isWasmObject(v) and weakSize(v) what equality cannot see from here.
 // The fake timers' clock is the host's (go/arbace/js/bun/fake.go): fakeStart, fakeStop, fakeActive, fakeAdvance, fakeNext,
 // fakePending, fakeAll, fakeClear, fakeCount; ownTimeout and ownClear are a timer of the runner's own, never on that clock.
@@ -2180,9 +2180,9 @@ matchers.toContainAnyValues = function (r, vs) {
 };
 
 // toThrow: received a function (called; a function returning a rejected promise counts as one that threw, as Bun's does
-// for an async function that throws before its first await, and one returning a pending promise is waited for, as Bun's
-// expect waits for it: the matcher's result is then a promise, the judgment made when it settles), or the thrown value
-// itself under rejects
+// for an async function that throws before its first await, and one returning a pending promise is waited for where the matcher
+// is called, the event loop run, as Bun's expect waits for it; one a test's limit comes before makes the matcher's result a
+// promise, the judgment made when it settles), or the thrown value itself under rejects
 function thrown(ctx, received, name) {
   if (typeof received !== "function") {
     if (ctx.promise) return { threw: true, value: received };
@@ -2197,7 +2197,14 @@ function thrown(ctx, received, name) {
   }
   if (r instanceof PromiseOf) {
     runnerThen.call(r, noop, noop);
-    const st = host.settle(r);
+    // a pending promise's own then called once, without arguments, its promise handled (Bun's call_then_if_pending), then the
+    // event loop run until it settles, as Bun's toThrow waits (JSS96): pending only when a test's limit came first
+    const then = host.promiseState(r) === "pending" ? r.then : undefined;
+    if (typeof then === "function") {
+      const d = then.call(r);
+      if (d instanceof PromiseOf) runnerThen.call(d, noop, noop);
+    }
+    const st = host.waitFor(r);
     if (st === "pending") return { threw: false, pending: r };
     return st === "rejected" ? { threw: true, value: host.promiseResult(r) } : { threw: false, returned: r };
   }
@@ -2222,7 +2229,7 @@ function messageOf(e) {
 function throwMatcher(name) {
   matchers[name] = function (received, expected) {
     const t0 = thrown(this, received, name);
-    if (t0.pending) return t0.pending.then(() => judge.call(this, { threw: false, returned: t0.pending }, expected), e => judge.call(this, { threw: true, value: e }, expected));
+    if (t0.pending) return runnerThen.call(t0.pending, () => judge.call(this, { threw: false, returned: t0.pending }, expected), e => judge.call(this, { threw: true, value: e }, expected));
     return judge.call(this, t0, expected);
   };
   function judge(t, expected) {

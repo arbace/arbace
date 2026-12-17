@@ -221,12 +221,13 @@ bun_control() {
 # verdict, the reason; a failing test stated with its reason): rows test/PATH > describe > name, each test's verdict a row of its
 # own, a reported test not stated and a stated one not reported failing
 
-# bun_tests_run DIR OUT: DIR's test files run, OUT/{report,out,err,status}
+# bun_tests_run DIR OUT [OPTION...]: DIR's test files run (with more of the driver's options), OUT/{report,out,err,status}
 bun_tests_run() {
   local d=$1 o=$2 st=0
+  shift 2
   rm -rf "$o"; mkdir -p "$o"
   (cd "$d" && ulimit -v 4194304 && exec timeout "${JSI_BUN_TIMEOUT:-300}" "$(bun_exe)" test --limits shared --report "$o/report" \
-     $(ls *.test.ts | LC_ALL=C sort)) > "$o/out" 2> "$o/err" < /dev/null || st=$?
+     "$@" $(ls *.test.ts | LC_ALL=C sort)) > "$o/out" 2> "$o/err" < /dev/null || st=$?
   echo "$st" > "$o/status"
   [ -f "$o/report" ] || : > "$o/report"
 }
@@ -259,8 +260,8 @@ bun_tests_rows() {
 }
 
 # bun_tests_control ID MODE ARG...: a controls.tsv line for a control of the suite: replace-text FILE OLD NEW ROW (a copy of the
-# suite whose FILE has its first OLD replaced by NEW, ROW's verdict judged against its statement), other-report ROW OTHER (ROW's
-# report judged against OTHER's statement), self ROW
+# suite whose FILE has its first OLD replaced by NEW, ROW's verdict judged against its statement), fault NAME ROW (the suite run
+# with the driver's --fault NAME), other-report ROW OTHER (ROW's report judged against OTHER's statement), self ROW
 bun_tests_control() {
   local cid=$1 mode=$2 sd=$root/test/js/bun-apps/tests cp o v
   o=$work/runs/$(echo "$cid" | tr '/ >' '___')
@@ -271,6 +272,7 @@ bun_tests_control() {
       OLD=$4 NEW=$5 perl -0pi -e 's/\Q$ENV{OLD}\E/$ENV{NEW}/ or die "no text\n"' "$cp/$3" \
         || { printf '%s\tBROKEN\tthe text %s not found in %s\n' "$cid" "$4" "$3"; return; }
       bun_tests_run "$cp" "$o"; v=$(bun_tests_rows "$o/report" "$sd/want.report" "$6" "$6") ;;
+    fault) bun_tests_run "$sd" "$o" --fault "$3"; v=$(bun_tests_rows "$o/report" "$sd/want.report" "$4" "$4") ;;
     other-report) v=$(bun_tests_rows "$work/runs/tests/report" "$sd/want.report" "$3" "$4") ;;
     self) v=$(bun_tests_rows "$work/runs/tests/report" "$sd/want.report" "$3" "$3") ;;
     *) printf '%s\tBROKEN\tunknown mode %s\n' "$cid" "$mode"; return ;;
