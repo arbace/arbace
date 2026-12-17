@@ -1084,12 +1084,15 @@ clean_launch() {
       ARBACE_*|GATE_*|J2G_*|REPR_*|JAVA_CHECK_*|CLOJURE_TESTS_*|GOI_*|FROZEN_*|JAVAC_*|BOX_*|HEAVY_LOCK_*|TMPDIR|GOCACHE|GOFLAGS|GOROOT|GOOS|GOARCH|GOMEMLIMIT) unset+=(-u "$v") ;;
     esac
   done
+  # (the inner gate | tee, surviving a signal to the run's process group: clean_inner_run, below; the copies after it run whatever
+  # stopped the run, the review of 2026-12-17, G1)
+  clean_inner_run "$base/$sha.out" \
   env ${unset[@]+"${unset[@]}"} TMPDIR="$dir/.tmp/tmp" GOCACHE="$dir/.tmp/go-build" GATE_CLEAN_INNER=1 GATE_CLEAN_TAG="$tag" \
       GATE_CLEAN_ROTATION_STATUS="$rot" GATE_CLEAN_ROTATION_EDN="$base/$sha.rotation.edn" ${GATE_CLEAN_WHOLE:+GATE_CLEAN_WHOLE="$GATE_CLEAN_WHOLE"} \
       ARBACE_HEAVY_LOCK="${ARBACE_HEAVY_LOCK:-$main/.tmp/big.lock}" ${frozen:+FROZEN_JAR="$frozen"} ${only_env[@]+"${only_env[@]}"} \
       GATE_MEM_BUDGET_GIB="$GATE_MEM_BUDGET_GIB" \
-      ${lanes_env[@]+"${lanes_env[@]}"} "$dir/bin/gate" ${full:+--full} --clean 2>&1 | tee "$base/$sha.out"
-  st=${PIPESTATUS[0]}
+      ${lanes_env[@]+"${lanes_env[@]}"} "$dir/bin/gate" ${full:+--full} --clean
+  st=$?
   rm -rf "${out:?}"; mkdir -p "$out"
   for e in txt edn; do [ -f "$base/$sha.rotation.$e" ] && cp "$base/$sha.rotation.$e" "$out/rotation.$e"; done
   cp -a "$dir/.tmp/gate" "$out/gate" 2>"$TMPDIR/gate-clean.err"
@@ -1145,6 +1148,7 @@ clean_launch() {
   [ "$st" != 0 ] && [ -f "$root/test/gate/clean-$tag.edn" ] && [ -f "$dir/.tmp/gate/clean-record.edn" ] \
     && echo "   its passed steps kept in the record; the rest, on the user's word: bin/gate$( [ -n "$full" ] && echo ' --full') --clean --tag $tag --only failed"
   if [ "$st" = 0 ]; then echo "== gate --clean passed ($(secs "$t0"))"; else echo "== gate --clean FAILED ($(secs "$t0"))"; fi
+  trap - TERM HUP INT
   return "$st"
 }
 
@@ -1239,6 +1243,26 @@ clean_write() {
       "${GATE_CLEAN_LOGS_NAME:-}" "$logs/clean-record.edn" "$root" | sed 's/^/   /'
   fi
 }
+# clean_inner_run OUT CMD...: the launcher's run of the clone's inner gate (clean_launch), CMD 2>&1 | tee OUT, its status CMD's.
+# A signal to the run's whole process group (TERM from a supervisor, HUP when a session drops, INT from a terminal) reaches
+# the launcher, the inner gate and tee alike (the review of 2026-12-17, G1): the launcher only notes it (clean_sig: bash
+# runs its trap once the pipeline has ended) and goes on to copy the record and the logs; tee ignores the three and SIGPIPE,
+# so that it outlives a dead terminal or reader and the inner gate's EXIT trap (clean_stop) writes on into OUT to its end,
+# never dying of SIGPIPE; the launcher ignores SIGPIPE from then on too (its own reader may be gone)
+clean_sig=
+clean_inner_run() {
+  local out=$1 st; shift
+  clean_sig=
+  trap 'clean_sig=TERM' TERM; trap 'clean_sig=HUP' HUP; trap 'clean_sig=INT' INT
+  "$@" 2>&1 | (trap '' HUP INT TERM PIPE; exec tee "$out")
+  st=${PIPESTATUS[0]}
+  if [ -n "$clean_sig" ]; then
+    trap '' PIPE
+    [ "$st" != 0 ] || st=1
+    echo "gate --clean: the run stopped by SIG$clean_sig (status $st): its record and logs copied all the same"
+  fi
+  return "$st"
+}
 # clean_stop STATUS: the gate's EXIT trap (with the sampler's end). The user's ruling 3 of 2026-12-15: a clean run that stops
 # before its end (a build or a pre-step failed, the plan refused, --only's selection refused, a signal) still writes its record,
 # :status :failed and :stopped saying where, its steps so far each with its outcome, so that the launcher copies it to
@@ -1247,6 +1271,8 @@ clean_write() {
 clean_stop() {
   local st=$1
   [ -n "${GATE_CLEAN_INNER:-}" ] && [ -z "$clean_written" ] && [ -n "${logs:-}" ] && [ -d "$logs" ] || return 0
+  # (its output may go to a reader that is gone, a HUP's tee: the record is written first, and no write here dies of SIGPIPE)
+  trap '' PIPE
   # (here only when the run did not reach its end: failed, whatever the status; every early exit of bin/gate is 1 or 2, and a
   # signal's EXIT trap sees the last command's status, 0 as often as not, hence "by a signal")
   status=1

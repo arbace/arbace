@@ -20,6 +20,9 @@
 #  7. control: the builds loop as it was (a failed build ends the gate) stops at b2: no check ran, the record :stopped
 #  8. --only failed on the record of 6: b2 and b3 rebuilt, b1 not; c1 and c3 rerun, c0 and c2 skipped on their clean
 #     passes; and --only c3 makes b2 too, the build b3 needs (gate.clean's builds closed over the builds' :needs since GM-3 (b))
+# A signal to the clean run (the review of 2026-12-17, G1):
+#  9. TERM, HUP and INT to the run's whole process group: the launcher (clean_inner_run) goes on and copies the record and
+#     the logs, the inner gate's trap writes to its end through tee; control: the pipeline as it was copies nothing
 # Seconds, no build, no gate run. Usage: test/gate/clean-resume-test.bash
 # needs: exe (gate.clean on stage 0)
 set -u
@@ -234,6 +237,64 @@ else no "--only failed after GM-3 (b): $sb $sc: $(cat "$t/g-b.tsv" "$t/g-c.tsv")
 sel3 c3 builds > "$t/g-3.tsv" 2>&1; s3=$?
 [ $s3 = 0 ] && grep -qP '^run\tb3\t' "$t/g-3.tsv" && grep -qP '^run\tb2\t' "$t/g-3.tsv" && grep -qP '^none\tb1\t' "$t/g-3.tsv" \
   && ok "--only c3: b3 and b2, the build b3 needs, made (b1 not)" || no "--only c3's builds: $s3 $(cat "$t/g-3.tsv")"
+
+# ---- 9. the launcher survives a signal to the run's process group (the review of 2026-12-17, G1): bin/gate's clean_inner_run
+# (the clean-record block) runs a stand-in inner gate (an EXIT trap that writes its record, then 400 lines of output) | tee,
+# under a reader that dies with the group (a dropped session's); the group (its own, setsid) signalled while the inner gate
+# sleeps. The launcher goes on past the pipeline and copies the record and the output: the trap's every line in the tee'd
+# file, the launcher's status not 0. Controls: the launcher's pipeline as it was (`"$@" 2>&1 | tee`, no trap) copies nothing
+cat > "$t/inner-gate" <<'EOF'
+#!/bin/bash
+trap 'st=$?; echo "{:stopped $st}" > "$1/clean-record.edn"; for i in $(seq 400); do echo "the trap line $i"; done; echo end > "$1/trap-end"' EXIT
+echo started; sleep 30; echo never
+EOF
+cat > "$t/launcher" <<'EOF'
+#!/bin/bash
+# launcher BLOCK DIR: the launcher's run of the inner gate (BLOCK: bin/gate's clean-record block, or the old pipeline), its copies
+. "$1"; d=$2
+clean_inner_run "$d/out" "$(dirname "$0")/inner-gate" "$d"; st=$?
+cp "$d/clean-record.edn" "$d/clean-TAG.edn" 2>/dev/null; cp "$d/out" "$d/summary.txt"
+echo "$st" > "$d/launcher-end"
+EOF
+cat > "$t/block-old.bash" <<'EOF'
+clean_inner_run() { local out=$1; shift; "$@" 2>&1 | tee "$out"; return "${PIPESTATUS[0]}"; }
+EOF
+chmod +x "$t/inner-gate" "$t/launcher"
+pgid() { [ -n "$1" ] && awk '{sub(/^.*\) /, ""); print $3}' "/proc/$1/stat" 2>/dev/null; }
+sig_run() {  # sig_run BLOCK DIR SIGNAL: the launcher under a reader in a group of its own, the group signalled, 12 s for its end
+  local bl=$1 d=$2 sg=$3 pg i p
+  mkdir -p "$d"
+  # (started from a subshell, so that this shell keeps no job of it to report)
+  ( env ${dflt_int:+--default-signal=INT} setsid bash -c '"$1" "$2" "$3" 2>&1 | cat > /dev/null' - "$t/launcher" "$bl" "$d" < /dev/null & )
+  for i in $(seq 100); do grep -q started "$d/out" 2>/dev/null && break; sleep 0.1; done
+  p=$(pgrep -f "inner-gate $d\$" | head -1)
+  case $p in ''|*[!0-9]*) echo "no inner gate running"; return 1 ;; esac
+  pg=$(pgid "$p")
+  # (only a group of its own is signalled: a number, more than 1, not this test's group)
+  case $pg in ''|*[!0-9]*|0|1) echo "no group of its own"; return 1 ;; esac
+  [ "$pg" != "$(pgid $$)" ] || { echo "no group of its own"; return 1; }
+  kill -"$sg" -- "-$pg"
+  for i in $(seq 120); do [ -f "$d/launcher-end" ] && break; sleep 0.1; done
+  sleep 0.2
+  # (a control's survivors: the group's, never the test's own)
+  kill -KILL -- "-$pg" 2>/dev/null
+}
+dflt_int=; env --default-signal=INT true 2>/dev/null && dflt_int=1
+sigs="TERM HUP"; [ -n "$dflt_int" ] && sigs="$sigs INT"
+for sg in $sigs; do
+  d=$t/sig-$sg; sig_run "$t/block.bash" "$d" "$sg"
+  if [ -s "$d/launcher-end" ] && [ "$(cat "$d/launcher-end")" != 0 ] && [ -f "$d/clean-TAG.edn" ] \
+     && grep -q "the trap line 400" "$d/summary.txt" && [ -f "$d/trap-end" ]; then
+    ok "SIG$sg to the clean run's group: the launcher went on (status $(cat "$d/launcher-end")), the record copied, the inner trap's 400 lines all in its output"
+  else no "SIG$sg: launcher-end '$(cat "$d/launcher-end" 2>&1)', files $(ls "$d" | tr '\n' ' '), $(tail -n 2 "$d/out" 2>&1)"; fi
+done
+[ -n "$dflt_int" ] || echo "skip SIGINT: env has no --default-signal (a background job ignores SIGINT)"
+d=$t/sig-old-TERM; sig_run "$t/block-old.bash" "$d" TERM
+[ ! -f "$d/launcher-end" ] && [ ! -f "$d/clean-TAG.edn" ] && ok "control: the launcher's pipeline as it was dies with SIGTERM to the group: nothing copied" \
+  || no "control: the old launcher copied ($(ls "$d" | tr '\n' ' '))"
+d=$t/sig-old-HUP; sig_run "$t/block-old.bash" "$d" HUP
+[ ! -f "$d/launcher-end" ] && ok "control: and with SIGHUP (the inner trap $( [ -f "$d/trap-end" ] && echo ended || echo 'died before its end'))" \
+  || no "control HUP: the old launcher copied ($(ls "$d" | tr '\n' ' '))"
 
 echo "clean-resume-test: $n checks, $bad failed"
 [ "$bad" = 0 ]
