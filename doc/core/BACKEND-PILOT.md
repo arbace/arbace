@@ -1,0 +1,207 @@
+# CR12's pilot: the flat dialect's integer subset to arm64 machine code, loaded in process (queue 682)
+
+Status: research pilot, 2026-12-17, branch `cr12-pilot-682-1217` from `cr6-cr4a-1217` (c3dfc96ca). The survey (§1-§7) was
+written before the pilot; its open choices are DECISION blocks (§8), none of them ruled: what the pilot builds carries the
+recommendations, marked with their names. The pilot's record follows (§9 onwards, written with the pilot). The branch merges only
+on the user's ruling.
+
+The stage (doc/core/PLAN.md §5, CR12; §5.1, "the own native-ISA back end", the user 2026-12-11): machine code for the flat dialect
+(SPEC.md §10) from the assembly crops' encoders, loaded in process (wazero's method), judged per test against CR3's evaluator
+(SPEC.md §12). With staged definitions it is a third template set over the same operations, not a third implementation (the
+survey's "Futamura's lessons"; SPEC.md §12.1, "the own back end's (CR12): a third reading of the same bodies"; FL1 (c), FL7 (c)).
+
+## 1. What the pilot is for
+
+One question per part, each answered by a run on this host (arm64, Alpine Linux, the pinned go1.27.1 of TamaGo, `CGO_ENABLED=0`):
+
+1. Can Arbace put machine code in its own process and call it, with no cgo and with what its Go forms can carry?
+2. Can the code come from the asm crop's encoder, each word checked by the crop's own decoder?
+3. Can the templates be a reading of CR3's bodies (`arbace.kernel.flat/bodies`), not a new definition of each operation?
+4. Can the native code be judged per test against CR3's evaluator, with every trap the evaluator's error, and every unit it
+   cannot take run by the evaluator?
+5. What does it buy, measured against the evaluator and the compiler's Go (SPEC.md §12.5)?
+
+The scope is the task's: the flat dialect's integer and control operations (arithmetic, compare, branch, call, load and store on
+the unit's frame and a byte array), one unit at a time (CR6's unit, SPEC.md §16.8: one command; here a `core.code`), arm64 on
+Linux only. Anything else is refused by name and the unit runs on CR3's evaluator.
+
+## 2. Prior art: wazero's method
+
+Read at https://github.com/tetratelabs/wazero, commit 403749ff39e0dfbbee107d16f784595c16dfcae2 (2026-12-07), cloned into
+`.ref/wazero` (a reading; nothing vendored). Its optimizing compiler `wazevo` has an amd64 and an arm64 back end
+(`internal/engine/wazevo/backend/isa/{amd64,arm64}`).
+
+- **The code region** (`internal/platform/mmap_linux.go`, `mmapCodeSegment`; `mmap_unix.go`, `MprotectCodeSegment`): an anonymous
+  private mapping, `PROT_READ|PROT_WRITE` (huge pages when the size matches one), the code copied in, then `mprotect` to
+  `PROT_READ|PROT_EXEC`. No cgo: `golang.org/x/sys/unix`'s `Mmap` and `Mprotect`, which are Go's raw system calls. **No
+  instruction-cache maintenance** anywhere in the engine or the platform layer (searched: no `ic ivau`, no `dc cvau`, no flush):
+  it relies on Linux, whose arm64 `set_pte_at` path makes the caches coherent (`__sync_icache_dcache`) when a user page first
+  becomes executable, which the `mprotect` of a freshly written mapping is.
+- **Go to native** (`backend/isa/arm64/abi_entry_arm64.s`, `entrypoint`; `abi_entry_arm64.go`): an assembly trampoline in Go's
+  ABI0 (arguments on the stack): it loads the preamble's and the function's addresses, the execution context and the module
+  context into registers and jumps to a compiled preamble (`abi_entry_preamble.go`, `CompileEntryPreamble`), which moves the
+  parameters from a `[]uint64` into the function's registers, switches to a Go-allocated stack, and calls the function. amd64 the
+  same (`backend/isa/amd64/abi_entry_amd64.s`).
+- **Native to Go and back** (`wazevoapi/exitcode.go`; `call_engine.go`, `callWithStack`): the native code never calls Go. It
+  stores an exit code (`ExitCodeCallGoFunction`, `ExitCodeGrowStack`, `ExitCodeIntegerDivisionByZero`, ...) and the return address
+  in its execution context and returns to the trampoline; Go's loop switches on the code, does the work (a host function, the
+  stack's growth, a trap's error), and re-enters at the saved address by a second trampoline, `afterGoFunctionCallEntrypoint`.
+- **Traps** (`backend/isa/arm64/lower_instr.go`, `exitIfNot`, `lowerExitWithCode`): every trap is an explicit test and an exit
+  with its code (a division's zero divisor, its overflow, a bounds check, an unreachable), never a hardware fault, so no signal
+  handler of Go's ever sees a PC outside Go's code.
+- **The encoder** (`backend/isa/arm64/instr_encoding.go`): wazero's own, tested against expected words
+  (`instr_encoding_test.go`); no decoder.
+- License: Apache-2.0 (its `LICENSE`).
+
+## 3. What Arbace already has
+
+- **The asm crop's arm64 encoder** (`arbace.repr.asm.arm64.enc`, doc/asm/SPEC.md §12; AR2): an instruction form of arm64's GNU
+  syntax (`(add (reg x9) (reg x9) (imm 4))`, `(ldr (reg x9) (mem (reg x20) (imm 16)))`) to its 32-bit word by the table generated
+  from Go's `golang.org/x/arch/arm64/arm64asm`, judged against llvm-mc's encodings (`test/asm/encode-results-arm64.edn`). A
+  symbolic operand is a fixup (its field left zero); a numeric PC-relative operand (`(b (imm -8))`, `(cbz (reg x9) (imm 12))`,
+  `(adr (reg x17) (imm -40))`) is encoded as the offset from the instruction, so one function's code needs no relocation when its
+  branches are numeric. Measured on stage 0: the 23 instructions the pilot needs encode (the table loads in 0.35 s).
+- **Its decoder and its form lowering** (go/arbace/a64i: `Decode(word, pc)`, `FromForm(text, pc)`, `Inst.Key`): the two inputs of
+  a64i's one machine, which `arbace.asm.arm64.objrt` already compares word for word (an object's word decoded, its source form
+  lowered, the same `Key`). The pilot's check of every word is that comparison.
+- **The linker** (`arbace.asm.link`, ELF, Mach-O, COFF): not needed for a unit loaded in process. A function's code here is
+  position independent (PC-relative branches inside it, no other reference), and what it reaches of the program (its frame's
+  slots, the frame's base, the statics' table, the memory) comes through one context pointer.
+- **CR3's evaluator** (go/arbace/coreflat): a value is a register, which is a slot of the frame (`ci.Frame.I` past the function's
+  own); each operation is a step: an effect closure (`ci.E`) or a statement (`ci.Stmt`). A native unit can keep the same frame
+  and, wherever it cannot go on, hand one operation to the evaluator's own step for it, then go on.
+- **CR3's bodies** (`arbace.kernel.flat/bodies`): each value and effect kind's Go forms with staged choices; `expand` and
+  `resolve-statics` give, for one operation's attributes, a body whose holes are the operands (`($i 0)`), the frame's parts
+  (`($slot :i :slot)`, `($base)`, `($global :static)`, `($M)`) and Go's operators and crt's and ci's helpers
+  (`(conv int64 (conv int32 (+ ($i 0) ($i 1))))`, `(ci/SDiv ($i 0) ($i 1) -2147483648)`, `(.Load32 ($M) (conv uint64 ($i 0)))`).
+  The compiler (`arbace.kernel.flatc`) reads them as Go; the evaluator's generator stages them into closures. A third reading
+  translates the same resolved forms into arm64 instructions: Go's operators and the named helpers each a small template; a head
+  the reading does not know is a refusal by name.
+
+**What Arbace's Go forms cannot carry: an assembly file.** A package's forms (`go/package ... :files [...]`) list `.go` files only,
+`bin/repr-go print` writes `.go` files only, and goi refuses assembly (`arbace/go/run.ae`, `no-assembly!`: "assembly ... out of
+scope"). Go's own runtime's `.s` files come from TamaGo's GOROOT, never through the forms (`overlay/go` patches `.go` files only).
+So a wazero-style trampoline could only live outside the forms: in a plain Go directory such as `tools/flatrun` (built by `go
+build`, which would assemble a `.s` beside `main.go`), not in Arbace's printed packages. CR12-P2 below.
+
+**Go's register convention** (the pinned toolchain's `src/cmd/compile/abi-internal.md`, "arm64 architecture"): R0-R15 carry
+arguments and results; R16-R17 and R19-R25 are permanent scratch registers, R27 scratch, R26 the closure context (scratch after the
+call); R18 is reserved and never used; R28 is the goroutine, R29 the frame pointer, R30 the link register, RSP the stack pointer,
+all four the callee's to keep. A Go call through a function value whose code pointer is the native code therefore needs nothing
+from the code but: take its one argument in R0, give its result in R0, keep R18, R28, R29, R30 and RSP, never touch the Go
+stack, and return by `ret`. Such a leaf needs no assembly on Go's side.
+
+## 4. The calling convention (the leaf)
+
+- **Go calls a native function** through a Go function value of type `func(env uintptr) uint64`, built over the code's address
+  (a funcval whose first word is the entry), one argument: the address of the call's context, a `[]uint64` on Go's heap.
+- **The context** (`env`, 16 words): the frame's slots (`&fr.I[0]`), the frame's base (`fr.Base`), the statics' table
+  (`&P.Statics[0]`), four memory windows (the stack's slab, the data's, the heap's, the read-only data's: each its guest base, its
+  limit, and the host's delta so that a guest address plus the delta is the host's), and the resume offset. Go fills it at every
+  entry, so a window moved by Go between two entries (the heap grown by a call) is seen.
+- **The native code is a leaf**: it calls nothing, keeps nothing on the stack, uses x0-x17 and x19-x25 (x18, x26-x30 and SP
+  untouched), and keeps no value in a register across an exit: every value lives in its frame slot, CR3's register (SPEC.md
+  §12.2).
+- **Exits**: the code returns an exit code in x0: 0 the body's end (ci's `CNext`), 1 a return of no value or a jump to the return
+  (`CReturn`), N ≥ 2 the exit table's entry N: the operation (by its index in the function's operations in pre-order) whose
+  evaluator step Go runs, and for a step that is not a return, the offset at which the code resumes. Go's loop: run the step,
+  store the resume offset, call the code again; its prologue reloads the context and branches to the offset.
+- **A call** (`core.call`, `core.call-indirect`) is an exit: Go runs the evaluator's call step (the arguments read from their
+  registers, ci's `Call`, the result written to the call's register), then resumes the native code. So a native function calls
+  any function, native or evaluated, recursion included, and a `longjmp`, an `exit`, a fault or a signal of the callee unwinds
+  through Go frames only: no native frame is ever on the stack while Go runs.
+
+## 5. Traps
+
+The native code never faults: every trap of CR3's numerics (SPEC.md §12.4) is a test and an exit to the evaluator's step of the
+same operation, which raises the evaluator's error exactly as the evaluator does (its fault, its message, its signal handler).
+
+- **Division** (`ci/SDiv`, `ci/SRem`, `ci/UDiv`, `ci/URem`): a zero divisor (after the width's mask), or the width's minimum
+  divided by -1, exits; the evaluator's step then raises SIGFPE ("integer division by zero", "integer overflow").
+- **Memory**: a load or a store whose address falls outside the windows (the stack's, the data's, the heap's; a load also the
+  read-only data's), or within 7 bytes of a window's end, exits; the evaluator's step does the access through crt, which raises
+  SIGSEGV where crt does, or simply does it (an address of another slab, a mapped file). A store never goes to the read-only
+  window natively (crt's rule: it faults, or it is the initializers' write before `Seal`).
+- **The rest**: anything the evaluator would trap on that the pilot cannot test is outside the subset (refused).
+
+## 6. Where the templates come from
+
+Each table operation's code is its body read a third time: the kind's body (`flat/bodies`) expanded (`flat/expand`), its static
+choices taken by the operation's attributes (`flat/resolve-statics`, the compiler's way, attributes constants), and the resolved
+Go forms translated by a fixed reading of Go's integer operators and the helpers they name, with Go's types tracked (a value is
+held in an x register canonically for its Go type: an `int32` sign-extended, a `uint32` zero-extended, ...):
+
+| body form | arm64 |
+|---|---|
+| `($i N)`, `($slot :i :K)`, `($n :K)`, `($base)`, `($global :K)` | `ldr` from the slots (x20), a constant (`movz`/`movn`/`movk`), x21, `ldr` from the statics (x22) |
+| `+ - * bit-and bit-or bit-xor bit-not`, unary `-` | `add sub mul and orr eor mvn neg`, then the result's type made canonical |
+| `<< >>` | `lsl`, `asr` (a signed type) or `lsr` (unsigned), by register or immediate |
+| `conv T` | `sxtb sxth sxtw`, `uxtb uxth`, `mov w, w` (to uint32), nothing to a 64-bit type |
+| `== != < <= > >=`, `ci/B`, `ci/Bool` | `cmp` and `cset` (signed or unsigned conditions by the operands' type) |
+| `ci/SDiv ci/SRem ci/UDiv ci/URem`, `/ %` by a constant | the trap's tests and the exit (§5), `sdiv`/`udiv`, `msub` |
+| `.Load8/16/32/64 ($M) A`, `.Store8/16/32/64 ($M) A V` | the windows' tests (§5), `ldrb ldrh ldr`/`strb strh str` with the window's delta as a register offset |
+| `let-stable let-bind then effect set!` | a temporary, the statements in order, `str` to the slot |
+
+The control operations (`scf.*`, `cf.label`, `cf.br`, `core.return`, the calls) are the back end's own, as they are the
+evaluator's and the compiler's own (SPEC.md §12.1, "what the bodies do not hold"): `flatc`'s rules (a loop's top, continue and
+break labels; a switch's dispatch; jump codes 0-3 and labels from 16) as branches.
+
+## 7. Per-unit fallback
+
+A unit (one `core.code`) is accepted whole or refused whole. The emitter refuses it with the first operation it cannot take, by
+the operation's name and kind (`flat.copy (copy)`, `num.float (fbin)`, `cf.indirect-br`, `core.return of class f`, `cf.br out of
+a value region`, ...), and records it; the loader runs a refused unit on CR3's evaluator, so a program is always run whole, its
+accepted units natively and the rest evaluated, all over one frame layout. The loader also refuses a unit whose words its decoder
+does not take back to the intended forms, and runs it evaluated.
+
+## 8. Decisions (CR12-P1 to CR12-P8; none ruled)
+
+> **CR12-P1. The code region.** (a) `syscall.Mmap` anonymous RW, the code copied, `syscall.Mprotect` to RX, nothing more:
+> wazero's method, relying on Linux's coherence when a user page first becomes executable; (b) as (a), plus the architecture's
+> maintenance (`dc cvau`, `dsb ish`, `ic ivau`, `dsb ish`, `isb` over the code's lines) run once by a small routine at the region's
+> start before the first call; (c) a region kept writable and executable (W^X broken; refused by hardened kernels).
+> **Recommendation: (a)**, with (b) added the day a region is written twice (a redefinition at the REPL, a code cache), where
+> the kernel's first-exec coherence no longer covers it. **Carried: (a).**
+
+> **CR12-P2. The calling convention.** (a) a restricted leaf called through a Go function value (§4): no assembly, Go's
+> ABIInternal on arm64 as the pinned toolchain documents it, one argument and one result in R0; checked at load by a self-test
+> (a two-instruction function that returns its argument plus one); (b) a wazero-style trampoline in a `.s` file, which Arbace's
+> Go forms cannot carry (§3): it would live in `tools/flatrun` beside `main.go`, outside the printed packages; (c) extend
+> Arbace's Go forms to carry assembly (`go/package :s-files`, printed by repr/go, refused by goi as now), then (b) inside the
+> forms. **Recommendation: (a) for the pilot and while the code is a leaf**; (c) when the back end needs its own stack frames
+> (native calls between native functions, register arguments), since the ABIInternal dependency then grows beyond R0.
+> **Carried: (a).**
+
+> **CR12-P3. Where the templates come from.** (a) a third reading of CR3's resolved bodies (§6): Go's operators and named
+> helpers translated to arm64, a head it does not know refused by name; (b) a third column of `defnode`'s table, written by
+> hand per kind in arm64 forms; (c) the bodies rewritten in the kernel's own forms (FL1 (c)), all three readings generated from
+> them. **Recommendation: (a)** (one definition, F7's lesson; the reading is ~30 Go heads, not 60 kinds), (c) as the horizon
+> named by FL1 and FL7. **Carried: (a).**
+
+> **CR12-P4. The encoder.** (a) the asm crop's (`arbace.repr.asm.arm64.enc`), on the tools' host, ahead of time: the emitter
+> writes a native image (words and their forms) that the loader maps; each word checked at load by a64i's decoder against the
+> form's own lowering; (b) a new encoder in Go inside the loader (wazero's way: a JIT at load time, no tools' host needed);
+> (c) the crop's encoder ported to Go forms. **Recommendation: (a)** (the encoder judged by llvm-mc's records, the decoder by its
+> own, no third copy of A64's encodings); (b) or (c) when emission must happen at the REPL without the tools' host.
+> **Carried: (a).**
+
+> **CR12-P5. Traps.** (a) no hardware trap: explicit tests and an exit to the evaluator's step of the same operation, which
+> raises the evaluator's error (§5); (b) let the hardware fault (a load from an unmapped host address) and turn the signal into
+> the evaluator's error in a handler: Go's handler throws on a fault at a PC outside Go's code, so it needs `signal.Notify`
+> tricks or cgo, and a guest address is not a host address here anyway. **Recommendation: (a).** **Carried: (a).**
+
+> **CR12-P6. Per-unit fallback, or per operation.** (a) a unit is native whole or evaluated whole (the task's); (b) every
+> operation outside the subset an exit to its evaluator step, so every unit runs natively with holes; (c) (a) now, (b) once the
+> exits are counted per test and their cost known. **Recommendation: (c)**: the exit to an evaluator step is already the
+> pilot's mechanism for calls and traps, so (b) is a small change; counted first. **Carried: (a).**
+
+> **CR12-P7. Values: slots or registers.** (a) every value in its frame slot (CR3's register), loaded and stored around each
+> operation: an exit needs nothing saved; (b) values in machine registers within an operation's tree (the single-use values of
+> §10.3, as flatc rebuilds trees), spilled to their slots only before an exit. **Recommendation: (a) for the pilot**, (b) as
+> the first speed step after it. **Carried: (a).**
+
+> **CR12-P8. Where the pilot lives.** (a) the emitter `arbace.kernel.native` (Clojure, the tools' host), the loader and runner
+> in `go/arbace/coreflat` (its `native` files, linux/arm64 only, a stub elsewhere), `tools/flatrun --native IMAGE`, the verbs
+> `bin/core-kernel native-sample` and `native`; (b) a package of its own (`go/arbace/corenative`) beside coreflat. **Recommendation:
+> (a)** (the native body is a coreflat body: it reuses the evaluator's steps and frame), (b) once it has a second ISA.
+> **Carried: (a).**
