@@ -5718,3 +5718,228 @@ other paths), `bin/core-kernel clojure-sample` with the twin (the twin does not 
 the twin's own follow-up), `managed-sample`, `scheme-sample` and `bound` on linux-amd64, and the gate's java-check-judge and
 claude-md steps. No fixpoint is needed for this branch alone (no Go forms changed). The next step, CR9b-14 (a): the core level
 on the essential set, its refusals the next node kinds, then the twin.
+
+## 26. CR11: Python's round trip (slice 1, queue 710)
+
+(§25 is kept for queue 708's Go slice.) Python is CR11's crop of the unstructured kind (CR11-10 (a)). Its first slice is the
+round trip (CR11-3 (a)) of pyi's IR: each module's code objects lowered into one core unit, printed, read back, checked and
+lifted back to the code objects, whose printed text must be the IR's bytes, the unit its lift's lowering (703's judge, §23.3).
+pyi and its AOT read the same IR, so their verdicts hold by construction (CR7-S2 (a)). Built on branch cr11-python-710-1217
+from ea57a0ed1, this host (arm64, stage 0, light runs).
+
+### 26.1 The input and the unit (`arbace.kernel.python`)
+
+The input is a module's IR text as `bin/pyi ir FILE OUT` writes it (CR11-P1 (a)): the native reader in mode :full, the forms
+converted, `arbace.python.compile/compile-module` in mode :exec, printed by `arbace.python/ir-text` (doc/python/PYI-SPEC.md §3:
+a code object a map of 19 keys, `:code` its instructions `[OP ARG]`, `:handlers` the exception table's rows `[START END TARGET
+DEPTH LASTI?]`, `:lines` and `:positions` an instruction each, nested code objects in `:consts` as `{:code {...}}`).
+`arbace.kernel.python ir` makes it in the judging process as bin/pyi ir does (the python-sample check compares the two).
+
+The unit: header `{:crop :python :unit ID}`, the type alias `any`, then one `unit.python` (new, test/core/cr11.edn) a code
+object in preorder, `:sym` "co" and "co.I.J..." (I the constant's index), its attributes the code object's keys but `:code`,
+`:handlers` and `:lines` (and `:positions` when it is a string), `:flags` a vector (CR11-P11), a nested code object in
+`:consts` the symbol of its unit.python, a float `(float "TEXT" f64)` (§2: no doubles in the data). Its region holds the
+instructions as blocks (CR11-10 (a)):
+
+- **The stack as values** (CR11-P2 (a)): an instruction's operands the values it reads (those it leaves below, then those it
+  pops), its results those it pushes. `copy N` and `swap N` rename the stack and leave a `core.nop {:copy N}` / `{:swap N}`
+  with the values they touch, so every instruction keeps an operation carrying `:loc [:py INDEX LINE POSITION]` (CRS13).
+- **Blocks**: `b<I>` a run of instructions entered at I, its arguments the stack there; a jump `cf.br`, a conditional jump
+  `cf.cond-br [COND ARGS1.. ARGS2..] {:on :false|:true|:none|:not-none|:exhausted :args [N1 N2]}` (`:truth :python` where the
+  condition is any object), a fall into the next block `cf.br {:fall true}`; every region entered by a block of no name that
+  falls into the first instruction's. A block ends with a terminator (the flow check: cf.br, cf.cond-br, core.return,
+  dc.abort, dc.prompt, scf.yield).
+- **The exception table as prompts** (CR11-10 (a), CR11-P4 (a)): a row's range `p<S>` a block holding `dc.prompt [STACK..]
+  :succ [HANDLER] {:tag "python" :row R :depth D :lasti L}` over a region of the range's blocks, in **pieces**: a piece is cut
+  where control enters the range other than from inside the piece, and after an instruction that changes the stack below D.
+  Its operands the stack at the piece's entry; its region's entry block takes the values at D and above; the values below D
+  stay the p-block's arguments, so an abort to the prompt branches to HANDLER with the first D operands, the raising
+  instruction's index when L, and the exception. Branches out of a piece go to the blocks of the regions around it.
+- **Unreachable code** (two code objects of the corpus, synth/paths/finally-overrides): its stack depth the least its
+  constraints allow (CR11-P10 (a)).
+
+### 26.2 The instruction table
+
+`arbace.kernel.python/table` maps each of the IR's 99 instructions to an operation, fixed attributes saying which instruction
+it is, an ARG kind (none, a key, an optional value, a symbol, a count) and the stack effect; the lift inverts it, `python-sample`
+checks it is one to one. Runtime calls are CR11-6 (a)'s: `core.fn-ref {:prim ["python" NAME]}` then `core.call-indirect
+{:via :prim}`.
+
+| IR | core | which |
+|---|---|---|
+| `load-fast`, `store-fast`, `delete-fast`, `load-fast-and-clear`, `load-deref`, `store-deref`, `delete-deref`, `load-closure`, `store-cell`, `load-cell-and-clear`, `load-dict-or-deref`, `load-locals` | `place.get`, `place.set` | `:local`, `:cell`, `:deref`, `:closure` I; `:locals`, `:clear`, `:delete`, `:dict`; `:raise` UnboundLocalError or NameError (CR11-11) |
+| `load-global`, `store-global`, `delete-global`, `load-name`, `store-name`, `delete-name`, `load-dict-or-global`, `load-build-class` | `unit.global-get`, `unit.global-set` | `:names` I; `:locals`, `:builtins`, `:dict`, `:delete`, `:builtin "__build_class__"`, `:raise` |
+| `const` | `core.const` | `:k` I |
+| `binary`, `inplace`, `unary`, `not`, `to-bool`, `compare`, `contains`, the containers' appends, `load-attr`, `store-attr`, `delete-attr`, `subscr`, `store-subscr`, `delete-subscr`, `get-iter`, `get-aiter`, `get-anext`, `get-awaitable`, `with-enter`, `async-with-enter`, `with-except`, `format`, `get-len`, `match-class`, `match-keys`, `copy-dict-without-keys`, `unpack-sequence`, `unpack-ex` | `obj.send` | `:msg`, its operator or name index |
+| `for-iter` | `obj.send {:msg :next :end true}` then `cf.cond-br {:on :exhausted}` (CR11-P5 (a)) | |
+| `is` | `obj.eq {:python true}` | `:not` |
+| `check-exc-match`, `match-mapping`, `match-sequence` | `obj.is` | `:except`, `:mapping`, `:sequence` |
+| `build-tuple`, `list-to-tuple` | `core.tuple` (new) | `:spread` |
+| `build-list`, `build-set`, `build-map`, `build-slice`, `build-interpolation`, `build-template` | `obj.new` | `:class` |
+| `build-string` | `str.concat` (new, dialect str) | |
+| `call`, `call-ex` | `core.call-indirect {:apply :python}` (CR11-7) | `:kw` K; `:spread`, `:kw-dict` |
+| `make-function` | `obj.closure {:apply :python :code (sym "co.I")}` | `:k`, `:parts` |
+| `raise`, `reraise` | `dc.abort {:tag "python"}` | `:raise :raise`/`:reraise`, `:lasti` |
+| `return` | `core.return` | |
+| `yield-value` | `dc.capture {:shots :one :tag "python-gen"}`, its region aborting to the generator's prompt with `obj.new [K V] {:class "python-yield"}` (§19.1's suspend; CR11-P6 (a)) | |
+| `import-name`, `import-from`, `import-star` | `unit.import {:python true}` | `:names`, `:lazy`; `:from`; `:star` |
+| `jump`, `jump-if-*`, `nop`, `pop`, `copy`, `swap` | `cf.br`, `cf.cond-br`, `core.nop` | `:discard`, `:copy`, `:swap` |
+| `call-intrinsic` | `["python" "intrinsic" NAME]` | |
+| `end-async-for`, `get-yield-from-iter`, `yield-from`, `push-exc-info`, `pop-except`, `check-eg-match`, `prep-reraise-star`, `setup-annotations`, `print-expr`, `exit-init-check` | `["python" NAME]` (CR11-P7 (a)) | |
+
+New operations by CR11-5 (a)'s rule (test/core/cr11.edn, each with its INVENTORY §9 count): `unit.python` (the code object;
+definitions as `unit.wasm`, `unit.ocaml`), `cf.br` (13 crops) and `cf.cond-br` (8), `core.tuple` (10), `str.concat` (5, a new
+dialect `str`). The attributes the table adds to existing operations are in their definitions' docs (flat.edn's place.get,
+place.set, core.nop; managed.edn's obj.closure, obj.new, obj.is, obj.eq, core.call-indirect, unit.global-get/-set;
+control.edn's dc.prompt, dc.abort; cr11.edn's unit.import, obj.send).
+
+### 26.3 The judge
+
+Per module (`arbace.kernel.python judge ROOT OUT LIST`): lowered (a refusal its class: not-read, invalid, op, arg, data, keys,
+lines, positions, depth, unreachable, handler, shape, lower; the driver's no-ir when the reader or compiler refuses the
+source), printed, read back and printed again (the same bytes), every operation defined by a table of the core, the control
+checker (§17) and unit problems, the flow check (every block ended by a terminator; every operand defined before its use in its
+block or a block around it; every branch to a block of its region or of one around it, passing as many values as it takes;
+cf.cond-br's operands its `:args`), lifted back to the code objects (in the compiler's key order, CR11-P11), printed: the IR's
+bytes; and the unit equal to its lift's lowering.
+
+**The controls** (`python-sample`, each must be refused): faulty lowerings (an obj.send dropped, a call's arguments reversed,
+every prompt's handler a block later); edits of the sample's unit (an operation removed, one renamed to an undefined one, an
+operand undefined, a binary's operands swapped, a conditional branch's successors swapped, `:on :false` made `:true`, a
+prompt's handler moved to a block of as many arguments outside, made a block inside another prompt, a prompt's `:depth` one
+more, two prompts' rows exchanged, a call's `:apply :python` made `:exact`, a closure's made `:curried`, an instruction's index
+or line changed in its `:loc`, a constant's index changed, a yield's capture `:shots :multi`, a raise aborting to "ocaml", a
+fall into the next block removed, a space added); and the IR's text with a space more (its forms equal, its bytes not).
+
+### 26.4 As built, and the light proof (2026-12-17, this host)
+
+- `bin/core-kernel python-sample`: 29 judged, 0 failed. test/core/kernel/python_sample.py (try/except/else/finally, with,
+  async for and with, generators, yield from, comprehensions, match, f- and t-strings, closures, nonlocal, classes, del, star
+  arguments, except*, a type alias, generics: 96 of the 99 instructions; setup-annotations, print-expr and exit-init-check are
+  the compiler's for future annotations, the REPL and none of the corpus) compiled again and equal to python_sample.ir;
+  python_sample.core its lowering byte for byte (1,320 operations, 34 code objects); the table one to one; the 23 controls.
+- **pyi-aot-essential's programs** (test/python/essential-aot.txt), `python --essential`: **21 units, 21 equal, 0 failed,
+  0 refused**; 5,408 operations; 2.5 s the judge.
+- **The AOT corpus** (test/python/samples and synth, 151), `python`: **151 units, 151 equal, 0 failed, 0 refused**; 32,075
+  operations; 15.7 s the judge, 19 s in all.
+- **The stdlib** (the pinned tarball's Lib less Lib/test, 720), two slices: `--step 3`, **240 units, 240 equal, 0 refused**;
+  339,202 operations; 204 s in all, peak RSS 1.19 GB. `--step 4`, 180 units, 179 equal, 1 refused (positions:
+  Lib/__phello__/ham/eggs.py, an empty module, `:positions nil`), fixed (a nil `:positions` kept as an attribute) and equal
+  since. The two slices cover 360 of the 720.
+- **Lib/test** (1,153 files), `--lib-test --step 20`: **58 units, 58 equal, 0 refused**; 184,733 operations; 103 s, peak RSS
+  1.39 GB. Its badsyntax_ and bad_coding files are no-ir rows (four tried: all refused by the reader or the compiler).
+- The operations of the core used (the Lib/test slice's census): obj.send 25,602, core.const 25,305, place.get 22,752,
+  core.call-indirect 22,352, core.nop 18,051, cf.br 16,599, unit.global-get 12,565, place.set 6,933, unit.global-set 5,376,
+  dc.prompt 5,011, core.fn-ref 3,866 (pyi's runtime calls), core.return 3,574, unit.python 3,145, obj.closure 3,087,
+  dc.abort 2,877, cf.cond-br 2,555, obj.new 2,330, core.tuple 1,430, unit.import 700, str.concat 157, dc.capture and
+  scf.yield 131, obj.eq 104, obj.is 100.
+- The dialects' versions (their tables changed): cf 3, core 5, dc 6, obj 7, place 4, unit 9, and str 1 (new); `bound-gen`
+  rewrote test/core/bound/{bzip2,mixed}.core and go/arbace/corebound/adapters.ae (their dialect keys).
+
+**The main host's runs:** `bin/core-kernel python --record` (the AOT corpus and all of Lib: the stdlib's 720 and Lib/test's
+1,153, whole; writes test/core/kernel/python-results.edn, which later runs are judged against; about 45 minutes here by
+ESTIMATE from the slices: the judge 0.7 s a stdlib module, 1.5 s a Lib/test file), `bin/core-kernel python-sample`, and the
+core's checks on linux-amd64 (bound-sample and managed-sample with si's light driver, which this host has not built). No build
+of the runtime is needed for this slice (no Go forms of pyi's changed; adapters.ae's keys only): pyi-aot-runtime and the
+textsig build stay the main host's when their keys move.
+
+### 26.5 The gate step, designed, not added
+
+In test/gate/crops/python.edn, `:full` (CR11-3 (a)). Its memory: one process at a time (the IR, then the judge), 1.39 GB at
+most measured, GOMEMLIMIT 2 GiB:
+
+```clojure
+{:name core-python :mem-gib 2 :phase :full :chain python-full
+ :cmd "bin/core-kernel python-sample && bin/core-kernel python && bin/core-kernel python --stdlib"
+ :hosts [:stage0] :never-loads [arbace.j2g] :pins ["test/python/corpora.edn"]
+ :inputs [:lib-tools :tools "arbace/python.ae" "arbace/python/" "arbace/repr/python.ae" "arbace/repr/python/"
+          "test/python/samples/" "test/python/synth/" "test/python/essential-aot.txt"
+          "bin/core-kernel" "bin/lib/core/python" "arbace/kernel.ae" "arbace/kernel/python.ae" "arbace/kernel/control.ae"
+          "test/core/kernel/python_sample.py" "test/core/kernel/python_sample.ir" "test/core/kernel/python_sample.core"
+          "test/core/kernel/python-results.edn" "test/core/flat.edn" "test/core/cstruct.edn" "test/core/managed.edn"
+          "test/core/control.edn" "test/core/cr11.edn" "test/core/dialects.edn"]
+ :summary ["^core.python|^   FAIL|^   ok   control|^   refused " 40]}
+```
+
+The IR is the compiler's (arbace/python/) over the reader's forms (arbace/repr/python/), so those are its inputs, not pyi's
+runtime (go/arbace/py) nor goi. The stdlib is read from the pinned tarball's extraction (`bin/repr-python pins --fetch`).
+Time: about 10 minutes here (the AOT corpus 19 s, the stdlib by ESTIMATE from its step-3 slice), a :full step; Lib/test whole
+(about 30 minutes) only in the record, or a `--lib-test --step N` rotation by the night.
+
+### 26.6 Decisions slice 1 adds (CR11-P1 to CR11-P12), not taken: what is built carries the recommended option
+
+**DECISION CR11-P1: the input.**
+- (a) **The compiler's IR text, what pyi and its AOT run** (`bin/pyi ir`; made again in the judging process).
+- (b) The reader's forms (repr/python's AST): a tree, not the unstructured crop CR11-10 names; the compiler's choices lost.
+- (c) CPython's bytecode (dis): the oracle tier's, the host's interpreter.
+- *Recommended: (a).*
+
+**DECISION CR11-P2: the operand stack.**
+- (a) **SSA values; copy and swap renamings, each kept as a `core.nop {:copy N}`/`{:swap N}` for its index and line.**
+- (b) A stack place (`place.get`/`place.set` of slots): every instruction three operations, no data flow visible.
+- (c) copy and swap dropped: the lift could not give the instruction back, the IR's bytes lost.
+- *Recommended: (a).*
+
+**DECISION CR11-P3: a code object.**
+- (a) **One `unit.python` a code object, in preorder in the module's unit, a nested one named by `(sym "co.I")` in its
+  parent's constants and in `obj.closure`'s `:code`.**
+- (b) Nested regions (a function's code inside its parent's make-function): a closure's code is a constant, shared, not a
+  region of one use.
+- *Recommended: (a).* As unit.wasm's functions and unit.ocaml's.
+
+**DECISION CR11-P4: the exception table.**
+- (a) **A `dc.prompt` a row's piece, the handler its `:succ`, the depth's values the p-block's own, cut where the stack below
+  the depth changes** (§26.1). An instruction that changes the stack below D and raises hands its handler the piece's entry
+  stack: what the compiler's table means (CPython's: the stack is cut to D whatever the instruction did).
+- (b) One prompt a row, its whole range: a range entered in its middle (a loop's back edge, a jump into a try's body) and
+  push-exc-info at a cleanup range's start change the stack the handler takes (the first design, pinned to the range's
+  entry, was wrong there).
+- (c) The table kept as an attribute of the code object: no edge visible to the core's checks, the controls' changed edges
+  unseen.
+- *Recommended: (a).*
+
+**DECISION CR11-P5: for-iter.**
+- (a) **`obj.send {:msg :next :end true}` then `cf.cond-br {:on :exhausted}`.**
+- (b) A new `scf.iterate` (Python's alone: CR11-5 (a) refuses it).
+- *Recommended: (a).*
+
+**DECISION CR11-P6: yield.**
+- (a) **A one-shot `dc.capture` aborting to the generator's prompt "python-gen" with the continuation and the value** (§19.1's
+  suspend, as 704's one-shot route; the generator's frame the prompt's).
+- (b) A prim call (`["python" "yield"]`): the control the core cannot see.
+- *Recommended: (a).*
+
+**DECISION CR11-P7: what the core does not name.**
+- (a) **Prims of pyi's runtime (CR11-6 (a)) for the instructions no core operation means**: end-async-for, get-yield-from-iter,
+  yield-from, push-exc-info, pop-except, check-eg-match, prep-reraise-star, setup-annotations, print-expr, exit-init-check, and
+  call-intrinsic's NAME.
+- (b) New operations for them: Python's alone.
+- *Recommended: (a).* yield-from and push-exc-info are the next to lower in the core's terms when the evaluator wants them.
+
+**DECISION CR11-P8: frame slots.**
+- (a) **`place.get`/`place.set` of the frame's slots (`:local`, `:cell`, `:deref`, `:closure`), as Wasm's locals.**
+- (b) SSA values for the fast locals: a slot read after an exception's edge, a del, a cell shared with closures would need
+  phi-like block arguments everywhere and the lift would lose which instruction it was.
+- *Recommended: (a).*
+
+**DECISION CR11-P9: names and attributes.**
+- (a) **By the code object's tables' indices (`:names I`, `:k I`), the tables kept as the unit.python's attributes.**
+- (b) By the names themselves: the lift could not give back the index when a name is in a table twice.
+- *Recommended: (a).*
+
+**DECISION CR11-P10: unreachable code.**
+- (a) **Lowered with the least stack depth its constraints allow, blocks of no predecessor.**
+- (b) Refused (class unreachable): 2 code objects of the AOT corpus (synth/paths/finally-overrides f and g).
+- (c) Dropped: the IR's bytes lost.
+- *Recommended: (a).*
+
+**DECISION CR11-P11: maps' and sets' order.** Arbace's maps and sets keep their insertion order, so the IR's text carries it.
+- (a) **The lift rebuilds a code object in the compiler's key order; `:flags` (a set) a vector in the unit; a constant map or
+  set whose order the core's printer would change refused (class data); a code object of other key order refused (keys).**
+- (b) Byte equality given up for form equality: the round trip's bytes are the record's.
+- *Recommended: (a).* No refusal of either class in the corpora.
+
+**DECISION CR11-P12: the versions.**
+- (a) **One bump a dialect for the slice** (cf 3, core 5, dc 6, obj 7, place 4, unit 9; str 1 new).
+- (b) A bump a table change.
+- *Recommended: (a).*
