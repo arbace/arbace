@@ -846,12 +846,15 @@
         (let [[o v] (if (some? tag) (lower-value env tag) [[] nil])
               dflt (first (keep-indexed (fn [i c] (when (= "default" (hname c)) i)) cls))
               k0 (if dflt (count cls) (inc (count cls)))
-              brg (volatile! []) krg (volatile! []) cases (volatile! []) sb (IdentityHashMap.)
+              brg (volatile! []) krg (volatile! []) cases (volatile! [])
               ctpl (vec (map-indexed
                          (fn [i c]
                            (let [default (= "default" (hname c))
                                  es (if default [] (vec (second c)))
                                  body (drop (if default 1 2) c)
+                                 ;; a clause's keys substituted in its own surface only: a shared literal (nil, 0) that keys two
+                                 ;; clauses takes each clause's own key region (fixedbugs/issue28078)
+                                 sb (IdentityHashMap.)
                                  ks (mapv (fn [e] (let [r (+ k0 (count @krg))]
                                                     (sput! sb e (ph :yield r))
                                                     (vswap! krg conj (binding [*line* (or (:line (meta c)) *line*) *parent* c] (expr-region env e)))
@@ -861,7 +864,6 @@
                              (vswap! brg conj (stmts-region env body))
                              (dec-form (clause-tmpl c (if default 1 2) sb i))))
                          cls))
-              _ (when (some? tag) (.put sb tag (ph :arg 0)))
               head-items (concat [(first f)] (when init [(init-vec init)]) (when (some? tag) [(ph :arg 0)]))
               tpl (enc (let [y (apply list (concat head-items ctpl))] (if (meta f) (with-meta y (meta f)) y)))]
           (conj o (apply mk-op [] 'scf.switch (if (some? tag) [v] [])
@@ -914,7 +916,9 @@
         p (fresh) [i rv ok] (freshes 3)
         shape (mapv (fn [cm] (cond (nil? cm) :default (and (seq? cm) (= ">!" (hname cm))) :send :else :recv)) comms)
         call [(mk-op [p] 'core.fn-ref [] {:prim ["go" "select"]})
-              (mk-op [i rv ok] 'core.call-indirect (into [p] vs) {:via :prim :select shape :form (enc (apply ph :frag (map #(ph :arg (inc %)) (range (count xs)))))})]
+              ;; no communication operand (only a default clause, or none: bug118): the call has no surface, its results silent
+              (mk-op [i rv ok] 'core.call-indirect (into [p] vs) (cond-> {:via :prim :select shape}
+                                                                    (seq xs) (assoc :form (enc (apply ph :frag (map #(ph :arg (inc %)) (range (count xs))))))))]
         sb (let [m (IdentityHashMap.)] (doseq [[k x] (map-indexed vector xs)] (sput! m x (ph :item 0 k))) m)
         rgs (mapv (fn [c cm]
                     (let [default (nil? cm) body (drop (if default 1 2) c) a (fresh) b (fresh)]
