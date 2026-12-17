@@ -8,10 +8,10 @@
 # The other crops' rotated steps (2026-12-17, doc/AGENDA.md's "Left by JS11.4"), each family's subjects from its control file and
 # its record's ids read as the planner reads them (the :rotate's :id-re, else [\"ID\" ...] lines; :id-as applied): wasm-roundtrip
 # (test/wasm/controls.txt), x86i-check and a64i-check (LEVEL/SUBJECT of test/asm/controls-x86i.txt, controls-a64i.txt) and
-# haskell-lib-stg (test/haskell/lib-stg-controls.txt), all held. Not yet: asm-amd64-encode, ocaml-roundtrip, oi-check, oi-aot,
-# oi-suite-aot, python-native, llvmi-check and mliri-aot, whose control files name 48 subjects in their records and not in :always
-# (a control of another level, or one the tool runs whatever --only says, or a gap: each family's to tell, .tmp/PROGRESS.md of
-# js-checks-1217). Steps whose control is waived or a crossed pair of samples outside the record (C++'s, Scheme's) hold none.
+# haskell-lib-stg (test/haskell/lib-stg-controls.txt), asm-amd64-encode (subject and reference), ocaml-roundtrip (its rotated
+# parts' corpora: none has a control), oi-check, oi-aot and oi-suite-aot (the judged subjects), python-native (its rotated parts'
+# crossed pairs), llvmi-check and mliri-aot (eval's controls of the kinds the AOT judge runs, a :swap-check's :other too, and m2g's),
+# all held. Steps whose control is waived or a crossed pair of samples outside the record (C++'s, Scheme's) hold none.
 # Usage: test/gate/rotation-controls-test.bash [STEPS]
 # needs: exe (the check on stage 0)
 set -u
@@ -74,6 +74,14 @@ arbace_tool -e "
                     \"llvmi-check\" (map :subject (edn \"test/llvm/controls.edn\"))
                     \"asm-amd64-encode\" (for [f [\"test/asm/controls-encode.txt\" \"test/asm/controls-print.txt\" \"test/asm/controls-cross.txt\"]
                                               x (fields f) y [(nth x 1) (nth x 2)]] (arbace.string/replace y #\"^mc-x86/\" \"\"))
+                    ;; mliri's AOT judge (arbace/mlir/mliri.ae): eval's controls of the kinds it runs at AOT (a :swap-check's :other too) and
+                    ;; m2g's, each left when its subject is not in the run; the record's ids are files (#N stripped)
+                    \"mliri-aot\" (let [k #{:positive :swap-check :break :driver-flags :rv-mutate :no-rv :no-yaml :yaml-mutate :asm-mutate :no-asm}
+                                      f (fn [x] (first (arbace.string/split x #\"#\")))]
+                                  (concat (for [c (edn \"test/mlir/controls-eval.edn\") :when (k (:kind c))
+                                                y (cons (:subject c) (when (= :swap-check (:kind c)) [(:other c)]))]
+                                            (f y))
+                                          (for [c (edn \"test/mlir/controls-eval-aot.edn\") :when (:subject c)] (f (:subject c)))))
                     nil))
       ;; the record's ids as the planner reads them: the :id-re's group 1 (else [\"ID\" ...]), :id-as its replacement
       ids (fn [r] (let [re (re-pattern (or (:id-re r) \"^\\\\s*\\\\[\\\"([^\\\"]+)\\\"\"))]
