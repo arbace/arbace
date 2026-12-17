@@ -8,8 +8,9 @@
 #  3. bin/heavy-lock's `all`: a scratch lock (never the host's), a ticket of HEAVY_MEM_GIB=all holding it, its state's need
 #     54 GiB in KiB (whatever MemTotal is now)
 #  4. no size from live memory: bin/gate, bin/gate-lane, bin/heavy-lock and bin/lib/gate-run.bash read MemTotal only into
-#     the clean record's :host (a log), and MemAvailable only where an admission decides whether to wait now or a sampler
-#     logs it (the lines named below); a new read fails this until it is classed here
+#     the clean record's :host (a log) and into bin/heavy-lock's refusal of an `all` job on a host below its cap (GM-1 (b),
+#     2026-12-17: whether to start, never a size), and MemAvailable only where an admission decides whether to wait now or a
+#     sampler logs it (the lines named below); a new read fails this until it is classed here
 #  5. negative control: the same scan on a copy of bin/gate-lane with its old budget (MemTotal less 4) must fail
 # Seconds, no build, no gate run. Usage: test/gate/mem-floor-test.bash
 set -u
@@ -58,6 +59,7 @@ bin/gate:mem-kib %s:the clean record'"'"'s :host, a log of the balloon'"'"'s sta
 bin/gate:MemAvailable:the summary'"'"'s lowest MemAvailable (mem.tsv) and the free lane'"'"'s view (--plan): logs and a simulation of the free rule
 bin/gate-lane:MemAvailable:the free mode'"'"'s admission (whether to wait now) and its messages
 bin/heavy-lock:MemAvailable:the admission beside other holders, and the backfill (whether to wait now)
+bin/heavy-lock:memtotal:the refusal of an `all` job on a host whose MemTotal is below its cap (whether to start, GM-1 (b))
 bin/lib/gate-run.bash:MemAvailable:the sampler'"'"'s log (mem.tsv)
 '
 scan() {
@@ -77,10 +79,10 @@ scan() {
 scan "$here/bin/gate" "$here/bin/gate-lane" "$here/bin/heavy-lock" "$here/bin/lib/gate-run.bash" > "$t/scan.txt"
 [ ! -s "$t/scan.txt" ] && ok "no unclassed live-memory read in bin/gate, bin/gate-lane, bin/heavy-lock, bin/lib/gate-run.bash" \
   || no "live-memory reads not classed: $(cat "$t/scan.txt")"
-# and no MemTotal outside the record's line
+# and no MemTotal outside the record's line and heavy-lock's refusal of `all` (its $memtotal, compared with the cap alone)
 grep -Hn MemTotal "$here/bin/gate" "$here/bin/gate-lane" "$here/bin/heavy-lock" "$here/bin/lib/gate-run.bash" | grep -v ':[0-9]*:[[:space:]]*#' \
-  | grep -v 'mem-kib' > "$t/total.txt"
-[ ! -s "$t/total.txt" ] && ok "MemTotal read only for the record's :host :mem-kib" || no "MemTotal read: $(cat "$t/total.txt")"
+  | grep -v 'mem-kib' | grep -v '^[^:]*/bin/heavy-lock:[0-9]*:.*memtotal' > "$t/total.txt"
+[ ! -s "$t/total.txt" ] && ok "MemTotal read only for the record's :host :mem-kib and heavy-lock's refusal of all" || no "MemTotal read: $(cat "$t/total.txt")"
 
 # ---- 5. negative control: the old budget in a copy of bin/gate-lane
 mkdir -p "$t/c/bin"

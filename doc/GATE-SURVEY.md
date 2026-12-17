@@ -5339,9 +5339,7 @@ the VM (`ram_floor_mib`, deployed 18:04 UTC with a restart), the only memory gua
 the Mac, a test), `mem_budget_gib` the floor less 4, 52 (`GATE_MEM_BUDGET_GIB` when given), `mem_all_gib` the floor less 2,
 54. `bin/gate` computes the budget from it for every run and plan and exports it (the lanes', the clean run's, handed to the
 clone whatever its mode, and the planner's refusal below); `bin/gate-lane`'s default budget is the library's;
-`bin/heavy-lock`'s `all` is 54 GiB (a ticket of `all` still runs alone: 54 GiB at its 125% cap exceeds any MemAvailable of
-a 64 GiB guest; it still has no cgroup cap of its own, the caller's group holding the run, as `run-gg5.bash`'s
-`memory.max` 54 GiB does). `GATE_MEM_RESERVE_GIB` is gone. The clean record's `:host` names the floor and the budget
+`bin/heavy-lock`'s `all` is 54 GiB (its cap of its own: GM-1 (b), below). `GATE_MEM_RESERVE_GIB` is gone. The clean record's `:host` names the floor and the budget
 beside `:mem-kib`, the MemTotal seen at the end (a record of the balloon's state, never a size).
 
 Live memory still read, each deciding only whether to wait now or logging: `bin/heavy-lock`'s admission of a job beside
@@ -5354,6 +5352,30 @@ wait or start smaller; none of them sizes a cap or a budget. `test/gate/mem-floo
 figures and overrides, `bin/gate-lane`'s budget, `bin/heavy-lock`'s `all` on a scratch lock (54 GiB whatever MemTotal is),
 and a scan of `bin/gate`, `bin/gate-lane`, `bin/heavy-lock` and `bin/lib/gate-run.bash` in which every MemTotal and
 MemAvailable read is one of the classes above (its control: a copy of `bin/gate-lane` with the old budget is found).
+
+**`all` capped by the lock** (the user's ruling GM-1 (b) of 2026-12-17). `bin/heavy-lock` holds a job of `HEAVY_MEM_GIB=all`
+(`bin/gate --concurrent`'s whole run, the clean run's among them) in a cgroup of its own, `arbace-lock/TICKET` as every
+capped job's, with `memory.max` exactly `mem_all_gib` (the floor less 2, 54 GiB; never a percentage of it), `memory.oom.group`
+0 (a process past the cap is killed by the kernel, never the whole job: a clean run's step fails and the run goes on) and
+`pids.max` `HEAVY_LOCK_ALL_PIDS` (40000; `+pids` enabled in `arbace-lock`'s subtree). That is what `.tmp/gg3/run-gg5.bash`'s
+own group `arbace-capped/gg5` did around GG5's clean runs, now unnecessary: a clean run is `bin/gate --full --clean
+--concurrent`, the lock its group. It refuses an `all` job (status 2, before its ticket) on a host whose MemTotal is below
+the cap (`HEAVY_LOCK_MEMTOTAL_KIB`, its stand-in): a check whether to start, never a size (`run-gg5.bash` refused below 56;
+the cap is the figure that matters, and a guest at the floor shows a MemTotal a little below 56, its kernel's reserve);
+without the controllers (`HEAVY_LOCK_CGROUP=0`, another host) it runs uncapped and says so. A counted `oom_kill` or a
+`pids.events` max is reported at the end, the job's status kept. `all` still runs alone, now explicitly (a mark
+`LOCK.queue/.a-TICKET` beside the state, whose format stays the older versions'): its ticket is never admitted beside a
+holder, and no ticket beside a holder of `all`, whatever the memory (before, with no cgroup, the 100% rule let 54 GiB fit
+beside a small holder on a host with 56 GiB available). The other jobs' groups are as before (125% of the declaration,
+`oom.group` 1). The tools inside take no lock (`ARBACE_HEAVY_HELD=1`) and so make no group: the lanes' run stays in the cap.
+`HEAVY_LOCK_CGROUP_ROOT` names the cgroup root (default `/sys/fs/cgroup`) for the tests. `test/gate/heavy-lock-test.bash`'s
+case 15 holds it on a fake root (plain files): 54 GiB exactly, `oom.group` 0, `pids.max` 40000, `+pids` in the parent; 18 GiB
+at a floor of 20 and `HEAVY_LOCK_ALL_PIDS` 500; a faked `oom_kill` reported, the job's status kept; refused at a MemTotal of
+53 GiB; uncapped with a word at `HEAVY_LOCK_CGROUP=0`; a 24 GiB job's group as before; `all` alone both ways with 100 GiB
+available (the control, `HEAVY_LOCK_TEST_OLD_ALL` naming the version before, runs it beside both ways); and on the real
+kernel, at a floor of 3, a 2 GiB process killed in a 1 GiB cap while the job's shell goes on. The test's cgroups (cases 2b,
+8, 12 and 15) are its own since: a parent `/sys/fs/cgroup/arbace-lock-test-PID` (`+memory +pids`, removed at its end), never
+the host's `arbace-lock/` where the live jobs' groups are.
 
 **Refusal at plan time** (ruling 2). The planner (`test/gate/plan.ae`'s `over-budget`, with the budget `bin/gate` exports)
 refuses a step whose decision lets it run (run, after, build, always) and whose `:mem-gib` exceeds the budget: `gate plan:

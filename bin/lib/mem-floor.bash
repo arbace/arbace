@@ -8,7 +8,7 @@
 #   mem_budget_gib    the gate's memory budget, GATE_MEM_BUDGET_GIB, else the floor less 4 (52): the lanes' budget
 #                     (bin/gate-lane), the clean run's, and the planner's refusal of a step declaring more (gate.plan)
 #   mem_all_gib       what bin/heavy-lock's HEAVY_MEM_GIB=all stands for (a job that runs alone: the whole gate): the floor
-#                     less 2 (54), the cap a whole run is held to (.tmp/gg3/run-gg5.bash's memory.max)
+#                     less 2 (54), the cap a whole run is held to (bin/heavy-lock's group of an `all` job, GM-1 (b))
 # Live memory is still read where it decides only whether to wait now, never a size: bin/heavy-lock's admission beside
 # other holders (MemAvailable less 2 GiB), bin/gate-lane's free mode (MemAvailable less the margin), and the samplers'
 # and records' logs. Reads nothing, writes nothing, names no checkout path: sourced by bin/gate, bin/gate-lane and bin/heavy-lock.
