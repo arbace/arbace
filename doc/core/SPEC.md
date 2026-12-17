@@ -5320,9 +5320,9 @@ back.
 | `(letrec [[ID FN]...] BODY)` | N `place.cell {:unassigned true :rec true :name ID}` (the first `:letrec N`), each FN then `place.cell-set {:init I}`, the rest of the block BODY (§18.4's order) | |
 | `(sequence A B)` | A, then `core.nop [A] {:discard true}` (§22's drop), the rest of the block B | |
 | `(ifthenelse C T F)` | `scf.if [C] {:truth :ocaml}` | two regions |
-| `(switch L NC [[N L]...] NB [[N L]...] FAIL)` | `scf.switch [L] {:on :ocaml}` (managed: new in cr11.edn) | `:numconsts :consts [N...] :numblocks :blocks [N...]`, `:fail true`; a region a case, the fail last |
-| `(stringswitch L [[S L]...] D)` | `scf.switch [L] {:on :string}` | `:cases [S...]`, `:default true` |
-| `(staticcatch B [N [[ID VK]...]] H)`, `(staticraise N [A...])` | `scf.block {:exit N :vars [...]}` (two regions: the body; the handler, its block arguments the variables), `scf.break [A...] {:exit N}` | |
+| `(switch L NC [[N L]...] NB [[N L]...] FAIL)` | `scf.switch [L] {:on :ocaml}` (managed: new in cr11.edn, managed.edn's since queue 713, §24.6) | `:numconsts :consts [N...] :numblocks :blocks [N...]`, `:default true` (`:fail true` before scf 7); a region a case, the fail last |
+| `(stringswitch L [[S L]...] D)` | `scf.switch [L] {:on :string}` | `:cases [[S]...]` (`[S...]` before scf 7), `:default true` |
+| `(staticcatch B [N [[ID VK]...]] H)`, `(staticraise N [A...])` | `scf.block {:label N :vars [...]}` (two regions: the body; the handler, its block arguments the variables), `scf.break [A...] {:label N}` | `:exit N` before scf 7 (§24.6) |
 | `(trywith B ID H)` | `dc.prompt {:tag "ocaml" :name ID}`, its handler region's argument the exception (CR9-7's) | |
 | `(prim "raise" [E])`, `reraise`, `raise_notrace` | `dc.abort [E] {:tag "ocaml" :raise :raise}` (`:reraise`, `:raise_notrace`) | |
 | `(while C B)` | `scf.loop {:while true}` | two regions, the test and the body |
@@ -5742,7 +5742,7 @@ stage 0 (`ARBACE_HOST_EXE`, the seed's), light runs only.
 | `new`, `ctor-call` | a crop class: `obj.new {:class C}` (its initialization, then the allocation), the implicit `this$0`/`val$x` fields by `obj.set`, then the constructor's `obj.call :special C/<init>` (CR9b-16); a world class `obj.new {:member "C/<init>" :desc}`; a constructor's super or this call the same special call, the instance initializers after a super call, a record's fields at the end |
 | `new-array`, `array-init`, `aget`, `aset`, `alength` | `obj.array-new {:class :dims}`, `obj.array-new {:class}` with the elements, `obj.array-get`/`-set` (`:store-check` for references)/`-len` |
 | `cast`, `instance?`, `null-checked`, `class-lit` | `obj.cast {:class}` (`:non-null`), `obj.is`, `core.const {:class}` through the world |
-| `switch`, `if-instance` | `scf.switch {:cases}` on an i32 (CR9b-9 (a)): an int switch's labels, a string's (hashCode called for the NPE, then `equals`) and an enum's (`name()` then `equals`, interp's) the matching case's index; a pattern switch an `obj.is` chain with record accessors (an exception wrapped in MatchException), guards, the null label or an NPE |
+| `switch`, `if-instance` | `scf.switch {:cases :default}` on an i32 (CR9b-9 (a); `:default` true or a case's index since scf 7, §24.6): an int switch's labels, a string's (hashCode called for the NPE, then `equals`) and an enum's (`name()` then `equals`, interp's) the matching case's index; a pattern switch an `obj.is` chain with record accessors (an exception wrapped in MatchException), guards, the null label or an NPE |
 | `java-str` | a StringBuilder's `append(Object)` per part in order, an eager part `String.valueOf`'d first (CR9b-19) |
 | `lambda`, `method-ref` | `obj.closure {:iface :lambda}` (CR9b-12 (a)): its class interp's `new-lambda-klass`, made at lowering, its SAM's Meth a `CF$VarInvoke` calling the closure; the closure's captures a copy of the frame (CR9b-18); a bound receiver checked once before capture |
 | derived bodies | bridges (`value-convert`'d arguments and result), record accessors and `equals`/`hashCode`/`toString` (ObjectMethods' rules), `values`/`valueOf`/`$values` |
@@ -5853,3 +5853,95 @@ other paths), `bin/core-kernel clojure-sample` with the twin (the twin does not 
 the twin's own follow-up), `managed-sample`, `scheme-sample` and `bound` on linux-amd64, and the gate's java-check-judge and
 claude-md steps. No fixpoint is needed for this branch alone (no Go forms changed). The next step, CR9b-14 (a): the core level
 on the essential set, its refusals the next node kinds, then the twin.
+
+### 24.6 `scf.block` and `scf.switch` defined once (queue 713, branch scf-unify-713-1217 from 512b4a0e3, this host: arm64, light runs)
+
+When the CR11 line and CR9b's pilot merged, `scf.block` and `scf.switch` each had two definitions: cr11.edn's (Wasm's and
+OCaml's: `:depth`, `:exit`, `:on :ocaml`) and managed.edn's (709's, Java's: `:label`, `:cases`). flat.edn and cstruct.edn
+define `scf.switch` as well (C's). The survey, every table that defines one of them and every user:
+
+| Operation, table | Attributes | Lowering (writes) | Evaluator (reads) |
+|---|---|---|---|
+| `scf.block`, cr11.edn (`:crops 8`) | operands the body's entry arguments, `:bt`; a break `:depth N` | arbace.kernel.wasm: `block` (one region, `:bt`), `br` and its forms `scf.break {:depth}` | corewasm: the region, a break's depth resolved at load |
+| | `:exit N :vars`, two regions (body, handler); a break `{:exit N}` | arbace.kernel.ocaml: `staticcatch`, `staticraise` (and its lift) | coreocaml: `attrInt "exit"` on the block and the break |
+| `scf.block`, managed.edn | `:label L`, one region; a break `{:label L}`, its operand the value | arbace.kernel.java: `label`/`break`, for-each, `recur` to a loop's block | corejrt.ae: `(:label a)`; corejrt's Go twin does not run the Java steps |
+| `scf.switch`, cr11.edn (`:crops 12`) | `:on :ocaml`: `:numconsts :consts :numblocks :blocks`, `:fail true`; `:on :string`: `:cases [S...]`, `:default true` | arbace.kernel.ocaml: `switch`, `stringswitch` (and the lift) | coreocaml: `switchNode` |
+| `scf.switch`, managed.edn | `:cases [[V...]...]`, the region after the cases the default, `:default I` a case's region | arbace.kernel.java: `switch` on an i32 | corejrt.ae: `:cases` (`:default I` not read: such a unit refused) |
+| `scf.switch`, flat.edn (`:kinds [sw]`) | one region, the body; `:cases [[LO HI CODE]...]`, `:default CODE`, `:unsigned` | arbace.kernel.c (raising ci's `sw`) | coreflat's loader; flatc, c's checks |
+| `scf.switch`, cstruct.edn (`:rule :switch`) | one region, the body holding `scf.case`/`scf.default`; the form's attributes | arbace.kernel.cstruct | cgo, c2r (their printers), the census |
+
+Every definition has `:control #{}`, `:family :value` and `:recursive true`; the control checker took cr11.edn's where two
+tables define a name (arbace.kernel.control/defs, the later table's), so no mark moves. coremanaged (Scheme's evaluator) and
+the Clojure lowering use none of them.
+
+**What differs, on the evidence.** Of `scf.block`: how a break names its block (Java's label, a string; OCaml's static exit
+number, an integer; Wasm's relative depth, the block naming none) and whether a handler region takes the break's operands
+(OCaml's static catch) or they are the block's results (Java's, Wasm's). The first is one need with two spellings, `:label`
+and `:exit`, beside a second addressing, `:depth`; the second is the one-region form being the two-region form with the
+identity for its handler. So one operation. Of `scf.switch`: the same names with different shapes, `:cases` a vector of key
+vectors (Java) against a vector of strings (OCaml's `:on :string`), and `:default` an index (Java) against `true` (OCaml),
+the region after the cases implicit in Java's and explicit in OCaml's, `:fail true` OCaml's name for the same region under
+`:on :ocaml`. C's `scf.switch` is the candidate's other shape (candidates.edn's `scf/switch`: "fall-through an attribute"):
+one region, its labels the cases, told apart from the managed form by its region count and its table.
+
+**As built (CR11-U1 (a), CR11-U2 (a)).** One definition each in test/core/managed.edn, beside `scf.break` and `scf.loop`,
+carrying cr11.edn's `:crops` (CR11-5's evidence); cr11.edn's two removed.
+- `scf.block`: its first region the body, its operands the body's entry arguments (`:bt` their type); a break names it by
+  `:label` (Java's label, OCaml's exit number) or reaches it by `:depth` (Wasm's); with a second region, the handler, a break's
+  operands are the handler's block arguments (`:vars`) and the value the body's or the handler's. OCaml's `:exit N` is now
+  `:label N` on the block and on its `scf.break`.
+- `scf.switch`: `:cases [[K ...] ...]` each case region's keys, integers or, `:on :string`, strings (OCaml's
+  `stringswitch` now writes `[[S] ...]`); `:on :ocaml` keeps `:consts`/`:blocks` (OCaml's two key spaces, CR11-O4 (a));
+  `:default true` the region after the cases (OCaml's `:fail true` now `:default true`; Java's now writes it), `:default I`
+  case region I (Java's default label on a case), no `:default` no such region.
+- The users: arbace.kernel.ocaml's lowering and lift, coreocaml (`"label"`, `"default"`, a string case's key vector),
+  arbace.kernel.java (`:default` always written), corejrt.ae (`:default` read, `true` or an index, a value no case takes an
+  error; a block of another shape and a switch `:on` a kind other than integers refused by name). Wasm's lowering and corewasm
+  are unchanged (`:bt`, `:depth`). test/core/kernel/ocaml_sample.core lowered anew: three lines (`:label 13` twice, the
+  string cases).
+- Versions (CR11-W9 (a)): only scf's definitions changed, **scf 7** (a0cc5ae0...); dialects.edn linear, the old ones kept;
+  bound's keys held (no bound-gen).
+
+**The proof** (this host, stage 0, taskset -c 0-3, GOMAXPROCS=2, ulimit -v 8 GiB): every check of both lines at 512b4a0e3
+and after, the same: check, enc (69), units, control, scheme-sample, managed-sample, bound, bound-sample, wasm-sample,
+wasm-run-sample, `wasm --step 10` (214 modules equal), `wasm --run --step 10`, ocaml-sample (24), `ocaml --step 10` (35 units:
+32 equal, 3 refused effects), ocaml-run-sample (8 controls), `ocaml --run --step 10` (28 programs: 24 equal, 4 refused),
+`clojure-sample --no-twin` (12 namespaces, 0 failed), `bin/java-check --levels core` (8 of 8). The OCaml evaluator built
+afresh with the changed coreocaml (bin/lib/core/ocaml-build: printed by repr/go and compiled by TamaGo's go), its baseline
+the same inputs' build. C's checks not run: flat.edn, cstruct.edn and their users unchanged.
+
+**The main host's runs** (x86_64): the OCaml evaluator rebuilt (coreocaml changed) and `ocaml --run --record` judged against
+its record, `ocaml-run-sample`; `bin/java-check --levels core` on the gate's executable; the core's steps whose keys moved
+(scf 7). No fixpoint for this branch alone: corejrt's Go twin is unchanged and coreocaml is not in the executable.
+
+### 24.7 Decisions queue 713 adds (CR11-U1 to CR11-U3), not taken: what is built carries the recommended option
+
+**DECISION CR11-U1: `scf.block`.**
+- (a) **One operation, one target attribute:** `:label` names the block for Java and OCaml (the static exit's number), `:depth`
+  reaches it for Wasm; one region, or two with a handler that takes the break's operands. OCaml's units re-encoded (`:exit`
+  to `:label`), its evaluator with them.
+- (b) One definition, each crop's spelling kept (`:label`, `:exit`, `:depth`): the text unified, no unit changed, but two
+  names for one need.
+- (c) Two operations: `scf.block` (one region: Java's, Wasm's) and a `scf.catch` of two regions (OCaml's static catch): the
+  handler's form kept apart, though Wasm writes the same thing as two nested blocks.
+- *Recommended: (a)*: CR11-5's rule counts the candidate `scf/block` once (8 crops) and each need gets one name; the handler
+  region is the one-region form's generalization, not another meaning.
+
+**DECISION CR11-U2: `scf.switch` in the managed world.**
+- (a) **One operation:** `:cases [[K ...] ...]` for every key kind (`:on` absent integers, `:on :string` strings),
+  `:on :ocaml`'s `:consts`/`:blocks` kept as its two key spaces, `:default true` (the region after the cases) or `:default I`;
+  OCaml's string cases and `:fail` re-encoded, Java's default region marked.
+- (b) One definition with each crop's shapes kept, `:on` telling them apart: no unit changed, but `:cases` and `:default`
+  each meaning two things.
+- (c) `:on :ocaml` a name of its own (its two key spaces and `obj.is` inside the dispatch).
+- *Recommended: (a)*: one candidate (12 crops), one attribute a need; OCaml's two key spaces are an attribute of the
+  dispatch, as CR11-O4 (a) took.
+
+**DECISION CR11-U3: C's `scf.switch` (flat.edn, cstruct.edn) beside the managed one.**
+- (a) **Kept as the same operation's one-region form** (the body, its labels or `scf.case`/`scf.default` the cases,
+  fall-through by the body's order), told apart by its region count and level; its tables and users unchanged.
+- (b) A name of its own for one of the two shapes (Q6: where the shape differs, a name of its own), for instance MLIR's
+  `scf.index_switch` for the region-per-case form: C's and the managed units re-encoded.
+- (c) One shape for both, C's lowered to regions per case with fall-through an attribute (candidates.edn's wording).
+- *Recommended: (a)* now, as the merge left it; (b) or (c) when one lowering must read both (CR12's back end), the user's to
+  rule against Q6.
