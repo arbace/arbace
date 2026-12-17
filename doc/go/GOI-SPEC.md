@@ -1210,6 +1210,7 @@ table points them to goi's functions:
 | `runtime.Caller`, `runtime.Callers`, `runtime.FuncForPC` | goi's frames where it can (file, line, function name of interpreted frames), else gc's: a known difference (as built since v1: goi's frames and program counters, with `CallersFrames`, `runtime.Func`'s methods, `runtime.Stack`, `debug.Stack` and `reflect.Value.Pointer`: "Since v1: frames") |
 | `os.Args` | the program's arguments in program mode; at the REPL the REPL's (`*command-line-args*`) |
 | `runtime.NumGoroutine`, `runtime.GC`, `runtime.KeepAlive`, `runtime.SetFinalizer` | Go's own (finalizers of reflect-made values work; timing unspecified) |
+| `math`'s inexact functions (`Exp`, `Log`, `Pow`, `Sin`, ...: 36) | `arbace/gomath/gcamd64`'s, gc's linux/amd64 math on a CPU with FMA, on every host ("Since v1: goi's math", 675-M6 (d)) |
 
 ## 7. Calls across
 
@@ -5817,3 +5818,70 @@ divergences.edn.
   stage 0 predates.
 - The main host's: the build (`bin/arbace-go --gate-build`), then `bin/goi test --gc` (gc's own fma.out on x86_64), `bin/goi
   test`, and `bin/goi check` whole (every reference built again for the new key).
+
+## Since v1: goi's math, gc's linux/amd64 math on every host (2026-12-17, queue 675, 675-M6 (d))
+
+The user's ruling of 2026-12-17 (675-M6 (d)): amd64's Exp (its FMA path written as `math.FMA`) and Log ported, (a)'s unfused
+copy for the other inexact functions, goi's math mapped onto it, and a class for an amd64 without FMA. A Go program goi
+interprets computes, in every bit and on every host, what gc's linux/amd64 math computes on the records' host (an amd64 with
+AVX and FMA, GOAMD64=v1), goi's reference.
+
+**What go1.27.1's math is on linux/amd64.** Assembly: `Exp` (exp_amd64.s, two paths chosen at run time by exp_amd64.go's
+`useFMA = cpu.X86.HasAVX && cpu.X86.HasFMA`: VFMADD213SD and VFNMADD231SD on the FMA path), `Log` (log_amd64.s, one path) and
+`Hypot` (hypot_amd64.s, one path, whose bits equal its pure Go's), and the exact `Floor`, `Ceil`, `Trunc`, `Max`, `Min`
+(`Sqrt`, `FMA`, `Abs`, `Copysign` are the compiler's intrinsics, exact). Everything else is pure Go, compiled unfused at v1
+(`Exp2` has no amd64 assembly). The pure Go calls `Exp` or `Log` in `Pow`, `Sinh`, `Cosh`, `Tanh`, `Erf`, `Erfc`, `Gamma`
+(through `stirling` and `Pow`), `Log10`, `Log2`, `Acosh`, `Asinh`, `Erfinv`, `Erfcinv`, `Lgamma`, `Y0`, `Y1`, `Jn` and `Yn`: on
+amd64 those calls reach the assembly. The inexact functions: `Acos`, `Acosh`, `Asin`, `Asinh`, `Atan`, `Atan2`, `Atanh`, `Cbrt`,
+`Cos`, `Cosh`, `Erf`, `Erfc`, `Erfcinv`, `Erfinv`, `Exp`, `Exp2`, `Expm1`, `Gamma`, `Hypot`, `J0`, `J1`, `Jn`, `Lgamma`, `Log`,
+`Log10`, `Log1p`, `Log2`, `Pow`, `Sin`, `Sincos`, `Sinh`, `Tan`, `Tanh`, `Y0`, `Y1`, `Yn`. The exact ones, every host's alike:
+the bits' conversions, `Abs`, `Ceil`, `Copysign`, `Dim`, `FMA`, `Floor`, `Frexp`, `Ilogb`, `Inf`, `IsInf`, `IsNaN`, `Ldexp`,
+`Logb`, `Max`, `Min`, `Mod` and `Remainder` (exactly representable results, no product), `Modf`, `NaN`, `Nextafter`,
+`Nextafter32`, `Pow10` (one table product, correctly rounded), `Round`, `RoundToEven`, `Signbit`, `Sqrt`, `Trunc`.
+
+**The packages.** go/arbace/gomath (slice 6's, extended: (a)'s copy) holds every inexact function in pure Go, every product
+converted (tools/fmacheck -w): the same on every host, for the crops (scm's and mliri's bits do not move: slice 6's 40 values on
+its 1,000,000 arguments are identical before and after). go/arbace/gomath/gcamd64 is goi's math: `exp.go` ports `·archExp`
+instruction by instruction, both paths (`useFMA` true, the records' host's), each VFMADD a `math.FMA`; `log.go` ports `·archLog`;
+the thirteen files whose functions call `Exp` or `Log` are gomath's copies (the package's name changed and nothing else), so their
+calls reach the ports; `gomath.go` forwards the other inexact functions to gomath. amd64's quirks stay, as the reference has
+them: `Exp` is +Inf from 709.436139303104 up to its Overflow (pure Go is finite there), `Log` of a subnormal reads its exponent
+unnormalized (`Log(5e-324)` is -709.09), so `Log10`, `Pow`, `Lgamma`, `Y0` inherit it, and `Log` of a negative NaN is NaN
+0x7FF8000000000001.
+
+**The table.** go/arbace/gotable.edn's `:overrides` takes, besides goi's function names, a function of another package of the
+program, `[path name]` (arbace.go.table: the member's value that function, its package imported by the table's file): math's
+36 inexact functions are `arbace/gomath/gcamd64`'s, its exact functions and constants Go's. math/cmplx, interpreted, calls them.
+j2g copies the package into the program (`gomath/gcamd64` beside gomath and cmplx); version.bash keeps it out of the runtime key
+as gomath, gate_key hashes it.
+
+**What stays the executable's.** The compiled packages call the executable's own math: math/rand's and math/rand/v2's
+`NormFloat64`, `ExpFloat64` and `Zipf` (`Exp` and `Log` in the ziggurat's wedges and tails, compared in float32), math/big's
+digit estimate (`Log2`, a buffer size) and runtime/pprof's heap profile scaling. On the records' host that is gc's amd64 math,
+so they agree with the reference there; on another host math/rand's tails can differ in rare last bits (675-M6's DECISION
+math/rand). The AOT level builds with gc for the host (`host-config`), its math gc's own: unchanged.
+
+**The class.** An amd64 without AVX and FMA (or `GODEBUG=cpu.fma=off`) runs gc's other Exp path: test/goi/divergences.edn's
+`:gc-amd64-no-fma`, with its evidence; `bin/goi test --gc` there reports mathbits' gc run in it, and `--regen` keeps the golden.
+
+**Checked on the VM (arm64, 2026-12-17).**
+- gomath against the copy before its conversions built with `-gcflags=-d=fmahash=n`: 41 values on 1,000,000 arguments, equal;
+  against Go's own math built so, equal for every function that does not reach arm64's Exp or Exp2 assembly.
+- gcamd64 against Go's own math built with fusion off and its archExp and archLog M6's transcription (whose non-FMA path equals
+  amd64's machine code under x86i on 1,000,000 arguments): equal on all 41 values, FMA path; with `useFMA` false, equal to the
+  non-FMA transcription.
+- test/goi/run's `mathbits` (new): 107 lines, the edges above and every inexact function at two arguments where gc's arm64 math
+  differs. Its golden is derived twice, equal: the program over gcamd64 and over the transcription. Stage 0 (before) prints
+  gc's arm64 build's lines, 91 of them differing; an amd64 without FMA would differ in 11.
+- The generator on a reduced list (math and os, tamago/amd64): math's table file imports arbace/gomath/gcamd64 and names its 36
+  functions, Go's math the 31 others.
+- The fused-instruction scan (fmascan2) of an arm64 build calling every function: 0 in gomath, 10 in gcamd64, all `archExp`'s
+  explicit `math.FMA`s (Go's own math on arm64: 490).
+- `bin/goi check --essential --jobs 2` on stage 0 with the checkout's arbace.go.* (by golden output): 828 of 828 before (375 s of
+  checking) and after (364 s), no regression; the three run programs that reach math (heapsampling, known;
+  fixedbugs/issue7740 and bug258, passing) as recorded. `bin/goi test`: the checker's 4 tests and 48 assertions, repl 127 of
+  127, std 197 of 197, the run programs 25 of 28: `arith`, `fma` and `mathbits` wait for a back end and table built with the
+  change (stage 0 predates them). `bin/goi divergences`: 1,838 programs, 20 in 4 classes, the new one empty.
+- The main host's: the build (`bin/arbace-go --gate-build`: j2g's copy of gcamd64, the table's math file), then `bin/goi test
+  --gc` (gc's own mathbits.out on the EPYC, equal to the derived one; a CPU without FMA reports `:gc-amd64-no-fma`), `bin/goi
+  test` (mathbits by goi), and `bin/goi check --essential`.

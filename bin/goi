@@ -393,6 +393,16 @@ target_runs() {
   [ "$(uname -m)" = x86_64 ]
 }
 
+# fma_tests, target_fma (675-M6 (d)): goi's math is gc's linux/amd64 math on a CPU with AVX and FMA, the records' host
+# (go/arbace/gomath/gcamd64); gc's own Exp takes exp_amd64.s's other path on an amd64 without them (exp_amd64.go's useFMA),
+# so the tests of test/goi/run whose expected output is that math's last bits are gc's only on such a CPU. Elsewhere gc's
+# run of them differs by design: test/goi/divergences.edn's :gc-amd64-no-fma, never a failure nor regenerated
+fma_tests=" mathbits "
+target_fma() {
+  grep -qw fma /proc/cpuinfo 2>/dev/null && grep -qw avx /proc/cpuinfo 2>/dev/null \
+    && ! printf '%s\n' "${GODEBUG:-}" | tr , '\n' | grep -qx 'cpu\.\(fma\|avx\)=off'
+}
+
 # gc_env: Go's environment for gc's builds of printed forms (TamaGo's go1.27.1, GOPATH mode), for goi's target
 gc_env() {
   echo GOROOT="$goroot" GOTOOLCHAIN=local GOFLAGS= GO111MODULE=off GOPROXY=off GOEXPERIMENT= CGO_ENABLED=0 \
@@ -479,7 +489,14 @@ run_tests() {
       st=0; (cd "$goroot/test" && timeout 60 "$t/$n.gc/exe" > "$t/$n.gc/out" 2> "$t/$n.gc/err.raw") || st=$?
       echo $st > "$t/$n.gc/exit"
       stderr_head "$t/$n.gc/err.raw" > "$t/$n.gc/err"
-      if [ -n "$regen" ]; then
+      if [[ $fma_tests == *" $n "* ]] && ! target_fma; then
+        # 675-M6 (d): gc's math here is not the records' host's; goi's run below is still judged by the expected output
+        if cmp -s "$t/$n.gc/out" "${f%.ae}.out"; then
+          echo "goi test: gc's run of $n equals its expected output on a CPU without AVX and FMA (:gc-amd64-no-fma expects it to differ)" >&2
+        else
+          echo "goi test: gc's run of $n differs from its expected output in $(diff "$t/$n.gc/out" "${f%.ae}.out" | grep -c '^<') lines: this CPU has no AVX and FMA, test/goi/divergences.edn's :gc-amd64-no-fma (not regenerated)" >&2
+        fi
+      elif [ -n "$regen" ]; then
         cp "$t/$n.gc/out" "${f%.ae}.out"; cp "$t/$n.gc/err" "${f%.ae}.err"; cp "$t/$n.gc/exit" "${f%.ae}.exit"
       elif ! cmp -s "$t/$n.gc/out" "${f%.ae}.out" || ! cmp -s "$t/$n.gc/err" "${f%.ae}.err" || ! cmp -s "$t/$n.gc/exit" "${f%.ae}.exit"; then
         echo "goi test: gc's run of $n differs from its expected output (bin/goi test --regen)" >&2; failn=$((failn + 1)); continue

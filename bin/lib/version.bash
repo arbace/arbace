@@ -125,7 +125,8 @@ unset _p
 # part 2, the java.base pack of repr/java's shipped reader: no program embeds it until the read closure is
 # embedded, doc/classes/JAVA-FRONTEND-SURVEY.md, "As built: JN10 (write-ahead)", JFS147); nor the crops' Go forms
 # (go/arbace/{oi,scm,scminterp,py,libm,pytls,gomath}{.ae,/}: oi's, si's, pyi's, the libm port hsi and pyi import and the crypto/tls
-# _ssl imports (queue 552), go1.27.1's math/cmplx vendored that scm imports (queue 675's slice 6); the user, 2026-11-03,
+# _ssl imports (queue 552), go1.27.1's math/cmplx vendored that scm imports (queue 675's slice 6) and goi's math
+# gomath/gcamd64 that goi's table names (slice 9); the user, 2026-11-03,
 # before the re-seed after the backlog: a crop's Go change reruns no compile of the runtime's namespaces; c2j analyzes
 # the runtime's classes, not their Go natives; ci's, cinterp's and crt's stay, C's embedded runtime). Two programs of one runtime key
 # analyze a checkout's namespaces alike, so a build's host of that key compiles them (one j2g
