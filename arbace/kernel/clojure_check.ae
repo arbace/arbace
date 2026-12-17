@@ -8,7 +8,13 @@
   both against the pin's record. Then the controls: units lowered wrongly, each to be found by the probes, and the tests whose
   verdicts it moves shown.
 
-  -main check ROOT NS TEST OUT PIN   the whole check, its files in OUT; exit 1 on a failure"
+  The twin (--twin, queue 700, SPEC §21.6): the same unit loaded by corejrt.ae's Go-forms twin, go/arbace/corejrt, whose
+  executable (bin/core-kernel corejrt-build) gives arbace.kernel.corejrt-go/load-unit; its outcomes compared with corejrt.ae's
+  and c2j's per probe, the test file run on its roots, the controls found on it. --bench: the probes run on c2j's roots,
+  corejrt.ae's and the twin's, three rounds interleaved, each one's least time.
+
+  -main check ROOT NS TEST OUT PIN [--twin] [--bench]   the whole check, its files in OUT (TEST, PIN: - for none); exit 1 on a
+                                                        failure"
   (:require [arbace.kernel :as k]
             [arbace.kernel.clojure :as cl]
             [arbace.kernel.corejrt :as cj]))
@@ -207,6 +213,21 @@
       (into {} (for [[nm _] (:globals lu)] [nm (cj/global lu nm)])))
     (catch Throwable e (str (.getName (class e)) ": " (.getMessage e)))))
 
+(defn- twin-load
+  "The twin's load-unit (arbace.kernel.corejrt-go/load-unit, which the twin's executable interns), nil in any other."
+  []
+  (when-let [n (find-ns 'arbace.kernel.corejrt-go)]
+    (some-> (ns-resolve n 'load-unit) deref)))
+
+(defn- twin-roots
+  "A unit's text loaded by the twin (its globals private) and run: {NAME VALUE}, or the refusal's message."
+  [load t]
+  (try
+    (let [lu (load t :private)]
+      (doseq [f (:forms lu)] (f))
+      (into {} (for [[nm ^arbace.lang.Var v] (:globals lu)] [nm (.getRawRoot v)])))
+    (catch Throwable e (str (.getName (class e)) ": " (.getMessage e)))))
+
 (defn- outcomes
   "The probes' outcomes on roots (NAME to value): a vector, one text a probe."
   [roots probes]
@@ -225,9 +246,24 @@
           {:per (sorted-map) :diffs []}
           (map (fn [[nm args] a b] [[nm args] a b]) probes c2j core)))
 
-(defn check [root ns-sym test out pin]
+(defn- bench
+  "The probes run on each evaluator's roots (NAME to value), rounds interleaved: {EVALUATOR least-ms}."
+  [evals probes rounds]
+  (reduce (fn [acc _]
+            (reduce (fn [acc [k roots]]
+                      (let [t (System/nanoTime)
+                            _ (outcomes roots probes)
+                            ms (/ (double (- (System/nanoTime) t)) 1e6)]
+                        (update acc k #(if % (min % ms) ms))))
+                    acc evals))
+          {} (range rounds)))
+
+(defn check [root ns-sym test out pin & flags]
   (let [t0 (System/currentTimeMillis)
+        flags (set flags)
         test (when-not (= test "-") test)
+        pin (when-not (= pin "-") pin)
+        tload (when (flags "--twin") (or (twin-load) (refuse "--twin: the twin is not in this executable (arbace.kernel.corejrt-go/load-unit; bin/core-kernel corejrt-build, run as ARBACE_HOST_EXE)")))
         u (binding [cl/*src-root* (when (= ns-sym 'cr9.sample) (str root "/test/core/clojure"))] (cl/lower-ns root ns-sym))
         t (k/print-unit u)
         p (cl/judge-unit root t)
@@ -240,16 +276,19 @@
         style (if (= ns-sym 'arbace.math) :math :generic)
         core (core-roots root t)
         _ (when (string? core) (refuse "the core's unit: " core))
+        twin (when tload (twin-roots tload t))
+        _ (when (string? twin) (refuse "the twin's unit: " twin))
         ;; the test file loaded once, the vars without :inline; its tests run on c2j's roots (each call recorded), then
         ;; on the core's
         recorded (atom [])
-        [tests-c2j tests-core tns]
+        [tests-c2j tests-core tests-twin tns]
         (without-inline vs
           #(let [tns (when test (load-test-file test))
                  tc (if-not tns {} (with-roots fvs (fn [nm f] (fn [& args] (swap! recorded conj [nm (vec args)]) (apply f args)))
                       (fn [] (run-tests-of tns))))
-                 tk (if-not tns {} (with-roots fvs (fn [nm _] (get core nm)) (fn [] (run-tests-of tns))))]
-             [tc tk tns]))
+                 tk (if-not tns {} (with-roots fvs (fn [nm _] (get core nm)) (fn [] (run-tests-of tns))))
+                 tw (if (or (not tns) (not twin)) {} (with-roots fvs (fn [nm _] (get twin nm)) (fn [] (run-tests-of tns))))]
+             [tc tk tw tns]))
         grid (vec (for [[nm v] vs
                         args (if (fn? @v) (grid-of style nm v) [nil])]
                     [nm args]))
@@ -261,6 +300,7 @@
         n-grid (count (distinct (map pkey grid)))
         c2j-out (outcomes (into {} (for [[nm v] vs] [nm @v])) probes)
         core-out (outcomes core probes)
+        twin-out (when twin (outcomes twin probes))
         {:keys [per diffs]} (diff-count probes c2j-out core-out)
         fails (atom 0)
         say (fn [ok msg] (when-not ok (swap! fails inc)) (println (str "   " (if ok "ok  " "FAIL") " " msg)))
@@ -290,6 +330,25 @@
     (when rec
       (let [got {:test (count tests-core) :pass (sum tests-core :pass) :fail (sum tests-core :fail) :error (sum tests-core :error)}]
         (say (= rec got) (str "the test file's record " (pr-str rec) ": the core's " (if (= rec got) "the same" (pr-str got))))))
+    ;; the twin: its outcomes corejrt.ae's and the reference's, probe by probe; the test file's verdicts on its roots
+    (when twin
+      (let [tk (diff-count probes core-out twin-out)
+            tc (diff-count probes c2j-out twin-out)
+            eq (fn [{:keys [per]}] (reduce + (map first (vals per))))]
+        (spit (str out "/diffs-twin.txt")
+              (apply str (for [[nm a b args] (:diffs tc)] (str nm " " (pr-str (mapv canon args)) "\n  ref  " a "\n  twin " b "\n"))))
+        (say (and (empty? (:diffs tk)) (= (set (keys (:per tk))) (set names)))
+             (str "the twin: " (count (:per tk)) " forms, " (eq tk) " probes equal to corejrt.ae's, " (count (:diffs tk)) " different"))
+        (doseq [[nm a b] (take 5 (:diffs tk))] (println (str "        " nm ": corejrt.ae " a ", twin " b)))
+        (say (empty? (:diffs tc))
+             (str "the twin: " (eq tc) " probes equal to " refn ", " (count (:diffs tc)) " different (diffs-twin.txt)"))
+        (doseq [[nm a b] (take 5 (:diffs tc))] (println (str "        " nm ": " refn " " a ", twin " b)))
+        (when test
+          (say (= tests-twin tests-c2j)
+               (str "the test file on the twin's vars: " (count tests-twin) " tests, " (sum tests-twin :pass) " pass, "
+                    (sum tests-twin :fail) " fail, " (sum tests-twin :error) " error; each test's verdict "
+                    (if (= tests-twin tests-c2j) "c2j's" "NOT c2j's") (when (= tests-twin tests-core) ", and corejrt.ae's")))
+          (doseq [[tn r] tests-twin :when (not= r (tests-c2j tn))] (println (str "        " tn ": twin " r ", c2j " (tests-c2j tn)))))))
     ;; the controls
     (doseq [[cname what :as c] (get controls (str ns-sym))]
       (let [ct (control-text t c)
@@ -304,14 +363,34 @@
                                                              (let [[n a b] (first dd)] (str n " c2j " a " core " b)))
                                                "NOT found")
                       (if tns (str "; the test file: " (count moved) " tests' verdicts moved") "")
-                      (when (seq moved) (str " (" (apply str (interpose " " (take 4 moved))) (when (< 4 (count moved)) " ...") ")"))))))))
+                      (when (seq moved) (str " (" (apply str (interpose " " (take 4 moved))) (when (< 4 (count moved)) " ...") ")"))))))
+        (when tload
+          (let [troots (twin-roots tload ct)]
+            (if (string? troots)
+              (say false (str "control " what " on the twin: its unit refused: " troots))
+              (let [dd (:diffs (diff-count probes c2j-out (outcomes troots probes)))
+                    ts (if-not tns {} (without-inline vs #(with-roots fvs (fn [nm _] (get troots nm)) (fn [] (run-tests-of tns)))))
+                    moved (sort (for [[tn r] ts :when (not= r (tests-c2j tn))] tn))]
+                (say (boolean (and (seq dd) (or (seq moved) (not tns))))
+                     (str "control " what " on the twin: " (if (seq dd) (str "found, " (count dd) " probes differ") "NOT found")
+                          (if tns (str "; " (count moved) " tests' verdicts moved") "")))))))))
+    ;; the speed: the probes on c2j's roots (the reference's), corejrt.ae's and the twin's
+    (when (flags "--bench")
+      (let [ref (into {} (for [[nm v] vs] [nm @v]))
+            b (bench (cond-> [[:ref ref] [:core core]] twin (conj [:twin twin])) probes 3)
+            f (fn [x] (format "%.1f" (double x)))]
+        (println (str "core.clojure speed " ns-sym ": " (count probes) " probes, least of 3 interleaved rounds: " refn " "
+                      (f (:ref b)) " ms, corejrt.ae " (f (:core b)) " ms (" (f (/ (:core b) (:ref b))) "x)"
+                      (when twin (str ", the twin " (f (:twin b)) " ms (" (f (/ (:twin b) (:ref b))) "x the reference's, "
+                                      (f (/ (:twin b) (:core b))) "x corejrt.ae's)"))))
+        (spit (str out "/speed.edn") (pr-str (assoc b :ns (str ns-sym) :probes (count probes))))))
     (println (str "core.clojure judge: " ns-sym ": " @fails " failed (" (- (System/currentTimeMillis) t0) " ms)"))
     (zero? @fails)))
 
 (defn -main [& args]
-  (let [[cmd root ns test out pin] args
+  (let [[cmd root ns test out pin & flags] args
         ok (case cmd
-             "check" (check root (symbol ns) test out pin)
-             (do (println "usage: arbace.kernel.clojure-check check ROOT NS TEST OUT PIN") false))]
+             "check" (apply check root (symbol ns) test out (or pin "-") flags)
+             (do (println "usage: arbace.kernel.clojure-check check ROOT NS TEST OUT PIN [--twin] [--bench]") false))]
     (shutdown-agents)
     (System/exit (if ok 0 1))))

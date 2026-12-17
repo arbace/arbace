@@ -1,0 +1,162 @@
+;; corejrt: the kernel's text read (coremanaged's reader, go/arbace/coremanaged/read.ae, copied, as coremanaged copied coreflat's) (doc/core/SPEC.md §1-§4): plain data for the Clojure reader, as the unit's canonical text
+;; writes it: lists, vectors, maps, sets, symbols, keywords, strings with the Clojure printer's escapes, integers (a big one
+;; with N, wrapped to 64 bits as ci's loader wraps a node's), true, false and nil; ; a comment to the end of the line.
+(in-ns 'go.arbace.corejrt) (go/file "read.go" :doc "corejrt: the kernel's text read (coremanaged's reader, copied) (doc/core/SPEC.md §1-§4): lists, vectors, maps, sets, symbols, keywords, strings,\nintegers (64 bits, wrapped), true, false and nil.\n" :imports [
+    [fmt "fmt"]
+    [strconv "strconv"]
+    [strings "strings"]])
+
+(go/type Sym "Sym is a symbol.\n" string)
+(go/type Kw "Kw is a keyword, without its colon.\n" string)
+(go/type List "List is a list.\n" (slice any))
+(go/type Vec "Vec is a vector.\n" (slice any))
+(go/type Set "Set is a set.\n" (slice any))
+(go/type Map "Map is a map: its keys and values in the text's order.\n" (struct
+    ^{:tag (slice any)} K
+    ^{:tag (slice any)} V))
+
+(go/type reader (struct
+    ^{:tag string} s
+    ^{:tag int} i))
+
+(go/func Read "Read is every form of the text s.\n" [^string s] :results [(slice any) error]
+  (let [r (addr (lit reader :s s))
+        out (lit (slice any))]
+    (while true
+      (.skip r)
+      (when (>= (.-i r) (len (.-s r)))
+        (return out nil))
+      (let [(values x err) (.read r)]
+        (when (!= err nil)
+          (return nil err))
+        (set! out (append out x))))
+    (return out nil)))
+
+(go/method skip [^{:tag (* reader)} r]
+  (while (< (.-i r) (len (.-s r)))
+    (let [c (aget (.-s r) (.-i r))]
+      (switch
+        (case [(or (== c \space) (== c \newline) (== c \tab) (== c \return) (== c \,))]
+          (inc! (.-i r)))
+        (case [(== c \;)]
+          (while (and (< (.-i r) (len (.-s r))) (!= (aget (.-s r) (.-i r)) \newline))
+            (inc! (.-i r))))
+        (default
+          (return))))))
+
+(go/method items "items reads the forms up to the closing byte end." [^{:tag (* reader)} r ^byte end] :results [(slice any) error]
+  (let [l (lit (slice any))]
+    (while true
+      (.skip r)
+      (when (>= (.-i r) (len (.-s r)))
+        (return nil (fmt/Errorf "corejrt: an unclosed form")))
+      (when (== (aget (.-s r) (.-i r)) end)
+        (inc! (.-i r))
+        (return l nil))
+      (let [(values x err) (.read r)]
+        (when (!= err nil)
+          (return nil err))
+        (set! l (append l x))))
+    (return l nil)))
+
+(go/method read [^{:tag (* reader)} r] :results [any error]
+  (let [c (aget (.-s r) (.-i r))]
+    (switch
+      (case [(== c \()]
+        (inc! (.-i r))
+        (let [(values l err) (.items r \))]
+          (return (conv List l) err)))
+      (case [(== c \[)]
+        (inc! (.-i r))
+        (let [(values l err) (.items r \])]
+          (return (conv Vec l) err)))
+      (case [(== c \{)]
+        (inc! (.-i r))
+        (let [(values l err) (.items r \})]
+          (when (!= err nil)
+            (return nil err))
+          (when (!= (% (len l) 2) 0)
+            (return nil (fmt/Errorf "corejrt: a map of an odd number of forms")))
+          (let [m (lit Map)]
+            (for [i 0] (< i (len l)) (set! i + 2)
+              (set! (.-K m) (append (.-K m) (aget l i)))
+              (set! (.-V m) (append (.-V m) (aget l (+ i 1)))))
+            (return m nil))))
+      (case [(and (== c \#) (< (+ (.-i r) 1) (len (.-s r))) (== (aget (.-s r) (+ (.-i r) 1)) \{))]
+        (set! (.-i r) + 2)
+        (let [(values l err) (.items r \})]
+          (return (conv Set l) err)))
+      (case [(== c \")]
+        (return (.str r))))
+    (let [j (.-i r)]
+      (while (and (< j (len (.-s r))) (not (strings/ContainsRune " \n\t\r,()[]{}\";" (conv rune (aget (.-s r) j)))))
+        (inc! j))
+      (let [w (subslice (.-s r) (.-i r) j)]
+        (when (== w "")
+          (return nil (fmt/Errorf "corejrt: an unexpected %q at %d" (conv string c) (.-i r))))
+        (set! (.-i r) j)
+        (return (atom w))))))
+
+(go/func atom "atom is a word's value: nil, a boolean, a keyword, an integer or a symbol.\n" [^string w] :results [any error]
+  (switch w
+    (case ["nil"]
+      (return nil nil))
+    (case ["true"]
+      (return true nil))
+    (case ["false"]
+      (return false nil)))
+  (when (== (aget w 0) \:)
+    (return (conv Kw (subslice w 1)) nil))
+  (let [c (aget w 0)]
+    (when (or (and (>= c \0) (<= c \9)) (and (or (== c \-) (== c \+)) (> (len w) 1) (>= (aget w 1) \0) (<= (aget w 1) \9)))
+      (let [d (strings/TrimSuffix w "N")]
+        (when [(values v err) (strconv/ParseInt d 10 64)] (== err nil)
+          (return v nil))
+        (when [(values v err) (strconv/ParseUint d 10 64)] (== err nil)
+          (return (conv int64 v) nil))
+        (return nil (fmt/Errorf "corejrt: an integer beyond 64 bits: %s" w)))))
+  (return (conv Sym w) nil))
+
+(go/method str "str reads a string with the Clojure printer's escapes.\n" [^{:tag (* reader)} r] :results [any error]
+  (let [^{:tag strings/Builder} b (zero strings/Builder)
+        i (+ (.-i r) 1)]
+    (while (< i (len (.-s r)))
+      (let [c (aget (.-s r) i)]
+        (when (== c \")
+          (set! (.-i r) (+ i 1))
+          (return (.String b) nil))
+        (if (== c \\)
+          (do
+            (inc! i)
+            (when (>= i (len (.-s r)))
+              (break))
+            (switch (aget (.-s r) i)
+              (case [\n]
+                (.WriteByte b \newline))
+              (case [\t]
+                (.WriteByte b \tab))
+              (case [\r]
+                (.WriteByte b \return))
+              (case [\b]
+                (.WriteByte b 8))
+              (case [\f]
+                (.WriteByte b 12))
+              (case [\"]
+                (.WriteByte b \"))
+              (case [\\]
+                (.WriteByte b \\))
+              (case [\u]
+                (when (> (+ i 5) (len (.-s r)))
+                  (return nil (fmt/Errorf "corejrt: a short \\u escape")))
+                (let [(values v err) (strconv/ParseUint (subslice (.-s r) (+ i 1) (+ i 5)) 16 32)]
+                  (when (!= err nil)
+                    (return nil err))
+                  (.WriteRune b (conv rune v))
+                  (set! i + 4)))
+              (default
+                (return nil (fmt/Errorf "corejrt: an escape \\%c" (aget (.-s r) i)))))
+            (inc! i))
+          (do
+            (.WriteByte b c)
+            (inc! i)))))
+    (return nil (fmt/Errorf "corejrt: an unclosed string"))))

@@ -4172,7 +4172,7 @@ seven calls the generated `I_` methods, its stream an own `bz_stream`, its block
 compiled, `bin/pyi aot test/python/libtest_run.py test_bz2 SKIP`, against doc/python/PYTHON-SURVEY.md's record (97 equal, the 5
 `:pyio-size-type`), once on the node program on ci (`OpenNodes`) and once on the raised unit (`OpenUnit`).
 
-## 21. CR9: Clojure onto the core (the pilot, queue 693; phase 2, queue 697)
+## 21. CR9: Clojure onto the core (the pilot, queue 693; phase 2, queue 697; the Go-forms twin, queue 700)
 
 CR9 runs Clojure, then the Java forms, on the core: `Compiler`'s Expr trees lowered into the core's dialects, as c2j's
 successor. Its brief (queue 693, 2026-12-17) set decisions CR9-1 to CR9-13 and the pilot's P1-P3; the user ruled them all as
@@ -4402,3 +4402,107 @@ arbace/kernel/corejrt.ae, clojure.ae and clojure_check.ae are tools' namespaces,
 the pilot, so the executable's records need: the Clojure suite on eval and AOT (`bin/clojure-tests`, `--aot --essential`),
 `bin/diffcheck`, `bin/java-check --essential`, `--judge`, `--essential-compiled`, `bin/arbace-go --fixpoint`, programs,
 suite-aot-essential and oracle-go, plus `bin/core-kernel clojure-sample` and `managed-sample` on linux-amd64.
+
+### 21.6 The evaluator's Go-forms twin (queue 700, branch cr9-twin-700-1217 from 604d156fa, this host: arm64, light runs)
+
+CR9-14 accepted `arbace/kernel/corejrt.ae` for now and asked for its twin in Go forms next; corejrt.ae stays, the twin's oracle.
+
+- **The package** `go/arbace/corejrt` (`go.arbace.corejrt`, files fn, load, read, run; about 1,660 lines of Go as printed)
+  imports `arbace/jrt` and `arbace/lang` and calls them directly: a long is a `*jrt.Long`, a fn a `lang.IFn`, a var a
+  `*lang.Var`, RT's and Numbers' members by name (`RT.longCast`, `Numbers.add`, ...), the JDK's and RT's members of
+  `obj.call`, `obj.new` and `obj.get` through jrt's member tables (`Method.Info().Invoke`, `Constructor.Info().New`,
+  `Field.get`) with `Method.invoke`'s conversions, as corejrt.ae calls them by reflection. It shares coremanaged's shape
+  (CR9-1 (a)), not its code past the reader: coremanaged runs over si's machine, the twin over jrt's. The reader is
+  coremanaged's, copied (`corejrt/read.ae`, the package cannot import coremanaged's unexported reader); the loader is
+  coremanaged's form (694's techniques that apply): a function's frame one allocation with its slots inline up to 6, operands
+  as expressions (a slot, the frame up, a frame d up), constants inline (`exLit`, CR9-26), steps returning a signal (next,
+  yield, return, continue) instead of corejrt.ae's keywords, `scf.if`'s regions pre-built, `dc.prompt "jvm"` a deferred
+  `jrt.Catch`, `dc.wind` a deferred after-region.
+- **Closures** (CR9-25): an `obj.closure` is a `Compiler$AOTRestFn` of required arity 0 whose body is the twin's Go struct
+  (the clauses and the frame it closes over); the body implements c2j's `AOTF0` to `AOTF20` (a call of n arguments goes to
+  the fixed clause of n directly) and `AOTR0` (`doInvoke` of the rest seq: corejrt.ae's `(fn closure [& args])`, its bounded
+  count, its fixed clause or else the variadic one, else `ArityException` naming the demunged `:class`). A call
+  (`core.call-indirect`) invokes up to 20 arguments by IFn's own arity (CR9-27), more by the 20-and-rest form. The class is
+  nil (CR9-25): naming c2j's class would put the twin's fns on compiled code's linked fast path.
+- **Load**: `corejrt.Install` (after `RT.init`) interns `arbace.kernel.corejrt-go/load-unit`, `(load-unit TEXT MODE)` giving
+  what corejrt.ae's gives (`{:name NS :forms [FN ...] :globals {NAME VAR}}`, mode `:private` or `:install`, a refusal an
+  ex-info `corejrt-go: ...` with `{:corejrt/refused true}`); the forms run as corejrt.ae's, each its own frame, its value the
+  region's yield.
+- **The executable** (CR9-24): `bin/core-kernel corejrt-build [--ensure]` (`bin/lib/core/corejrt-build`) unpacks the pinned
+  seed's Go module (`bin/seed --fetch`, `.tmp/core-corejrt/seed`, once a pin), prints the package into it by repr/go
+  (`--layout lines`), derives `cmd/corejrtrun` from the seed's `cmd/arbace` (stage 0's main, `corejrt.Install()` called first
+  inside `jrt.RunMain`; the build refuses a main whose lines moved), and builds it as bin/seed builds stage 0: TamaGo's go,
+  the seed's overlay, `CGO_ENABLED=0`, its image of prepared namespaces made by a first link (`Install` does nothing under
+  `ARBACE_PREPARE`: the image is stage 0's namespaces alone), Go's cache private
+  (`.tmp/core-corejrt/gocache`). The result `.tmp/core-corejrt/corejrtrun` is stage 0 with the twin. Its key: the package,
+  repr/go's printer, the script, `bin/lib/seed-go.bash`, the seed's pin and Go's version; `--ensure` keeps a build at its key.
+- **The check** (`arbace.kernel.clojure-check`, `check ROOT NS TEST OUT PIN [--twin] [--bench]`): with `--twin`, run in the
+  twin's executable, the unit is also loaded by the twin (its globals private), every probe's outcome compared with
+  corejrt.ae's and with c2j's (`diffs-twin.txt`), the test file run on the twin's roots (each test's verdict c2j's), and every
+  control also loaded by the twin and required to be found there; `--bench` runs the probes on c2j's roots, corejrt.ae's and
+  the twin's, three rounds interleaved, each evaluator's least (`NS/speed.edn`). `bin/core-kernel clojure-sample` builds the
+  twin (`corejrt-build --ensure`) and runs the check in it (`ARBACE_HOST_EXE`) with `--twin` by default; `--no-twin` runs
+  corejrt.ae alone on the tools' host, `--bench` adds the speed (CR9-28).
+- **Tables**: none changed; no dialect's version raised.
+
+**What this host could run.** The twin's executable links jrt and lang, and compiling jrt alone takes more than this host's
+8 GiB (Go's compile of jrt stopped at 7.1 GB, GOMAXPROCS=2, `-p 1`), so the build, the twin's proof and its speed are the
+main host's (§21.8). Here: the package printed by repr/go and type-checked against the seed's jrt and lang read from source
+(`go/types` with bodies of the imports ignored: 0 errors); the derivation of `cmd/corejrtrun` applied to the seed's main;
+`clojure-sample --no-twin --bench` (corejrt.ae against c2j's, below, every check as 697 left it).
+
+Speed on this host (arm64, stage 0, 2026-12-17 19:28 UTC, `clojure-sample --no-twin --bench`): the probes of each
+namespace run on each evaluator's roots, three rounds interleaved, each one's least.
+
+| namespace | probes | c2j's (ms) | corejrt.ae (ms) | corejrt.ae / c2j's | the twin |
+|---|---|---|---|---|---|
+| arbace.math | 3,546 | 17.3 | 47.9 | 2.8x | the main host's |
+| arbace.string | 9,959 | 196.0 | 378.1 | 1.9x | the main host's |
+| arbace.set | 7,520 | 159.4 | 367.8 | 2.3x | the main host's |
+| arbace.walk | 2,909 | 47.2 | 150.7 | 3.2x | the main host's |
+| cr9.sample | 2,547 | 67.8 (the closure compiler's) | 113.5 | 1.7x | the main host's |
+
+### 21.7 Decisions the twin adds (CR9-24 to CR9-28), not taken: what is built carries the recommended option
+
+**DECISION CR9-24: where the twin's executable comes from.**
+- (a) **Stage 0's program plus the twin:** the pinned seed's module with `arbace/corejrt` printed in and stage 0's main
+  calling `corejrt.Install` first (`corejrt-build`), the tools' host's runtime and c2j's namespaces exactly (the check
+  compares in one process); its first build compiles the runtime (the main host's), later ones take Go's cache.
+- (b) Linked into Arbace's own executable (arbace-go's build, G1): every executable carries the twin, the twin the checkout's
+  runtime, not the seed's; the gate's build grows a package, and the core's check waits on a whole build.
+- (c) Reached through natives (a Java-forms class with `^:native` methods, as CInterp reaches arbace/cinterp): in the main
+  executable too, but the package could not import lang (a cycle), so every call would cross a bridge interface.
+- *Recommended: (a).* It is the shape managed-build gives managedrun, keyed and private, and stage 0 is already the host the
+  reference (c2j's code) runs on; (b) when the twin replaces corejrt.ae in the tools.
+
+**DECISION CR9-25: a closure's class.**
+- (a) **`Compiler$AOTRestFn` of required 0 with the twin's body**, the class nil: the shape of corejrt.ae's `(fn [& args])`,
+  with c2j's fixed-arity paths for direct calls.
+- (b) A Go type of its own implementing `IFn` (a class of jrt's tables made for it).
+- (c) The `AOTRestFn` with c2j's class for `:class` (`Compiler_AOT_FnClass`): compiled code would take its linked fast path
+  for a body it does not know.
+- *Recommended: (a).*
+
+**DECISION CR9-26: constants.**
+- (a) **Inline:** a `core.const` read once at load and given to every use (an `exLit`), a name defined twice refused.
+- (b) A slot a frame, set each time its block runs (corejrt.ae's).
+- *Recommended: (a)*, 694's technique; the lowering's names are the unit's, each defined once.
+
+**DECISION CR9-27: a call's arguments.**
+- (a) **Up to 20 by IFn's own arity**, more by the 20-and-rest form (c2j's limit).
+- (b) Up to 5, more by `applyTo` (corejrt.ae's).
+- *Recommended: (a).* No arity reaches `applyTo`'s seq when c2j's would not.
+
+**DECISION CR9-28: the twin in clojure-sample.**
+- (a) **By default:** `clojure-sample` builds the twin (`--ensure`) and runs in it with `--twin`; `--no-twin` for a host that
+  cannot build it (this Mac VM, under 8 GiB).
+- (b) Opt-in (`--twin`): clojure-sample as before, the twin a separate run.
+- *Recommended: (a)*, as managed-sample builds managedrun; the first run on a host compiles the runtime.
+
+### 21.8 The main host's runs for the twin (x86_64)
+
+`bin/core-kernel corejrt-build` (its first build compiles the runtime), then `bin/core-kernel clojure-sample --bench`: every
+form, probe and test of arbace.math, string, set and walk and of cr9.sample equal both ways (the twin against corejrt.ae, both
+against c2j's), the 18 controls found on the twin, and the speed table's last column. The executable's own records are
+unchanged by this branch (the twin is a package of its own executable, the tools' namespaces' change is clojure_check's), so
+beside it: the gate's build as 697's runs name it (§21.5), and `clojure-sample` and `managed-sample` on linux-amd64.
