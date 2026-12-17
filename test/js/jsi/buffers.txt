@@ -6,8 +6,10 @@
 # buffer), a case a line in values.txt's notation (go/arbace/jsi/selfcheck.ae's header). Each EXPECTED is written from
 # ECMA-262 (the bytes from IEEE 754's binary16, binary32 and binary64 encodings, two's complement and the modular
 # conversions ToInt8 to ToBigUint64), never from an engine. ECMA-262 bounds no buffer: jsi's bound is rt's
-# BufferMaxByteLength (2^28 bytes), a larger byteLength or maxByteLength a RangeError before any allocation (the `limit-`
-# cases: the implementation's limit, not the specification's). A NaN stored is a NaN encoding of the implementation's
+# BufferMaxByteLength (2^32 bytes, Bun's), a larger byteLength or maxByteLength a RangeError before any allocation (the
+# `limit-` cases: the implementation's limit, not the specification's); a block past 2^28 bytes is made only when the run's
+# address space has room for it (the `room-` cases, written for the 4 GiB cap selfcheck runs under: a block of 2^32 bytes
+# never fits, one of 2^28 + 1 does). A NaN stored is a NaN encoding of the implementation's
 # choice (NumericToRawBytes): jsi's are the quiet NaNs with the sign clear and the payload zero (the `impl-nan-` cases).
 # The ops slRun: selfchecksloppy.ae's; hostRun: selfcheckhost.ae's ($262.detachArrayBuffer); bufCapacity, bufMaxByteLength:
 # selfcheckbuf.ae's; the `rs-max-not-allocated` cases: a resizable buffer's maxByteLength is not allocated up front.
@@ -67,13 +69,20 @@ rs-max-not-allocated b = slRun "new ArrayBuffer(16, { maxByteLength: 100000000 }
 rs-max-not-allocated-zero b = slRun "new ArrayBuffer(0, { maxByteLength: 268435456 })" ; bufCapacity b => 0
 
 # the implementation's bound (rt's BufferMaxByteLength): a RangeError, never an allocation
-limit-bound bufMaxByteLength => 268435456
-limit-length-at-bound-plus-one slRun "new ArrayBuffer(268435457)" => throws RangeError
-limit-max-at-bound-plus-one slRun "new ArrayBuffer(0, { maxByteLength: 268435457 })" => throws RangeError
+limit-bound bufMaxByteLength => 4294967296
+limit-length-at-bound-plus-one slRun "new ArrayBuffer(4294967297)" => throws RangeError
+limit-max-at-bound-plus-one slRun "new ArrayBuffer(0, { maxByteLength: 4294967297 })" => throws RangeError
 limit-huge-length slRun "new ArrayBuffer(2 ** 52)" => throws RangeError
 limit-huge-max slRun "new ArrayBuffer(0, { maxByteLength: 2 ** 53 - 1 })" => throws RangeError
 limit-typed-huge slRun "new Float64Array(2 ** 40)" => throws RangeError
-limit-dataview-ok slRun "new DataView(new ArrayBuffer(0, { maxByteLength: 268435456 })).byteLength" => 0
+limit-dataview-ok slRun "new DataView(new ArrayBuffer(0, { maxByteLength: 4294967296 })).byteLength" => 0
+
+# the run's room (rt's bufHasRoom): past 2^28 bytes a block is made when the address space holds it, else a RangeError
+# before any allocation, the buffer unchanged
+room-past-checked slRun "new ArrayBuffer(2 ** 28 + 1).byteLength" => 268435457
+room-past-cap slRun "new ArrayBuffer(2 ** 32)" => throws RangeError
+room-typed-past-cap slRun "new Float64Array(2 ** 29)" => throws RangeError
+room-resize-past-cap slRun "var b = new ArrayBuffer(1, { maxByteLength: 2 ** 32 }); var e; try { b.resize(2 ** 32); } catch (x) { e = x.constructor.name; } [e, b.byteLength].join()" => "RangeError,1"
 
 # detach ($262.detachArrayBuffer: DetachArrayBuffer with key undefined)
 det-detached hostRun "var b = new ArrayBuffer(4); $262.detachArrayBuffer(b); b.detached" => true
@@ -145,7 +154,7 @@ tr-proto slRun "class B extends ArrayBuffer {} Object.getPrototypeOf(new B(1).tr
 tr-views-follow slRun "var b = new ArrayBuffer(2); var u = new Uint8Array(b); b.transfer(); u.length" => 0
 tr-zero slRun "var b = new ArrayBuffer(2); var c = b.transfer(0); [b.detached, c.byteLength].join()" => "true,0"
 tr-not-buffer slRun "ArrayBuffer.prototype.transfer.call({})" => throws TypeError
-tr-limit slRun "new ArrayBuffer(1).transfer(268435457)" => throws RangeError
+tr-limit slRun "new ArrayBuffer(1).transfer(4294967297)" => throws RangeError
 
 # the getters' receivers
 get-bytelength-not-buffer slRun "Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength').get.call({})" => throws TypeError
