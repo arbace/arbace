@@ -5003,3 +5003,292 @@ slice; the main host's record run measures it), so a :full step, not :essential;
   271 of 487), each typed alone in a copy of its file.
 - (b) Every program as `bin/oi check --native` types it (flags, libraries, modules, helpers): bin/oi's machinery in the driver.
 - *Recommended: (a)* for slice 1; (b) with slice 2, whose judge is bin/oi's.
+
+## 25. CR11: Go's round trip (slice 1, queue 708)
+
+Go is CR11's third crop. Its first slice is the round trip (CR11-3 (a)) of the checked Go forms: each program of goi's corpus
+read as Go forms, checked by goi's checker (arbace.go.check), lowered with the checker's types into one core unit, printed,
+read back, checked and lifted back to the Go forms, whose forms must equal the input's and whose printed Go text (repr/go's
+printer) must be the program's source bytes; the unit must also be its lift's lowering (§23.3's step 6). Built on branch
+cr11-go-708-1217 from 45dc94034 (§22's and §23's tip), this host (arm64, stage 0, light runs). The section is §25, not §24:
+§24 is left to CR9b, which another branch may write the same night.
+
+### 25.1 The input and the unit (`arbace.kernel.go`)
+
+The input is goi's corpus linux-test as repr/go's native reader converts it in mode `:full` (`bin/repr-go read --full
+--corpus linux-test`, .tmp/repr-go/forms/linux-test-full: 1,713 programs, each a package file `go/test/ID.ae` and its files),
+so that the forms print back to the Go source byte for byte (doc/go/SPEC.md §10.2). A program's package file is checked as
+goi checks it (`arbace.go.check/check-package`, the trees kept), its imports against the standard library's forms of
+tamago/goroot for tamago/amd64 (CR11-G2 (a)); a checker error, an unchecked declaration or a file the build constraints leave
+out refuses the program (`not-checked`). The forms the checker saw are the ones lowered (the loader's read cache), so each
+expression's node is found by the form's identity (§25.2).
+
+One unit a program, header `{:source {:crop :go :unit ID}}`: the type alias `any`, then for each file its top-level forms in
+order, the file's first operation carrying `:file` (its path under the corpus): `core.func {:go :func|:method :name N}` for a
+function or a method (its region the body; `:extern true` and no region for a body-less declaration), `unit.go {:var true}`
+for a package variable (a region an initializer, yielding its values) and `unit.go {:item FORM}` for every other top-level
+form (the file's head, imports, types, constants, directives), which the core does not lower in slice 1 (CR11-G8 (a)).
+
+**Variables and places** (CR11-G4 (a), CR11-G5 (a)). Every Go variable is a cell: a parameter's `place.cell {:param N}` of
+its block argument, a named result's `place.cell {:result N}`, a local's `place.cell {:name N}` of its initial value; a read
+`place.cell-get`, a write `place.cell-set`. A place (an assignment's target, `&`'s operand, a compound assignment's) is a
+managed `place.ref` (CR11-9): an object and a path, never an address: `{:var true}` a local's cell, `{:global N}` a package
+variable, `{:deref true}` a pointer's target, `{:field F :path P}` a field (P the checker's indices through embedded fields;
+`:deref true` through a pointer), `{:index K}` an element (K `:array`, `:slice`, `:ptr-array`), `{:key true}` a map's entry.
+`&x` is `place.ref {:addr true}` of x's place: a pointer is a place. Nil and bounds are checked before the place, explicitly:
+`obj.cast {:non-null true :raise ...}` of a pointer, `obj.cast {:bounds K :raise ...}` of an array and an index (both its
+results), so `place.ref` raises nothing and keeps cstruct's mark `#{}` (the control checker requires one mark a name).
+
+| Go forms (doc/go/SPEC.md §5-§8) | core | attributes, regions |
+|---|---|---|
+| a literal, `(zero T)`, a constant's name | `core.const` | `:type` (types.TypeString's spelling), `:ty` the scalar (i8 ... u64, f32, f64, i1, str, untyped); `:zero true` (as many results as targets); `:const N` |
+| a local's name; a package variable's; a function's | `place.cell-get`; `unit.global-get {:name N}`; `core.fn-ref {:fn N}` | |
+| `(+ - * / % << >> bit-and bit-or bit-xor bit-and-not)` | integers `num.int {:op :ty :overflow "wrap"}` (`/` and `%` `:raise`, an unsigned `>>` `:ushr`), floats `num.float`, strings' `+` `str.concat`; n-ary forms chained | others (complex numbers) a call |
+| `(== != < <= > >=)` | `num.cmp`, `str.compare`, `obj.eq {:go :ref}` (pointers, channels, maps, functions, slices against nil) | interfaces, structs, arrays a call |
+| `and`, `or`, `not` | `scf.and`, `scf.or {:truth :go}` (the second operand a region), `num.not` | |
+| a call | `core.call {:callee N}` (a package function), `core.call {:method M :recv ...}` (a method; `:recv-adjust`), `obj.call {:dispatch :interface :member M}`, `core.call-indirect` (any other value; `:spread true`) | |
+| `(.-f x)` | `obj.get {:field :path :derefs}`; a method value `obj.closure {:method M :bound true}` | |
+| `(aget x i)`, `(subslice x ...)` | `obj.array-get {:raise :kind}`, `obj.map {:op :get :ok}`, `str.index`; `obj.slice {:op :slice :parts}`, `str.slice` | |
+| `(lit T ...)` | `obj.new {:go :lit}`, `obj.array-new {:go :lit}`, `obj.slice {:op :lit}`, `obj.map {:op :lit}` (`:keys` when keyed); `&T{...}` `place.cell {:addr :lit}` (`:elided` an element's) | |
+| `(conv T x)` | `obj.box {:iface T}`, `num.conv`, `str.transcode {:from :to}` | others a call |
+| an implicit conversion to an interface (the checker's) | `obj.box {:iface T :implicit true}` | |
+| `(assert T x)` | `obj.cast {:assert T}` (`:ok true` two results) | |
+| `(fn [...] ...)` | `obj.closure {:go :fn}`, its region the body | |
+| `len cap append copy delete clear close make new` | `obj.slice`, `obj.map`, `conc.chan` by `:op`; `new` `place.cell {:new :type}` | `len` of a string, `min`, `max`, `print`, `complex` and the rest a call |
+| `panic`, `recover` | `dc.abort {:tag "go" :raise :panic}`; a call `{:recover :deferred}` | CR11-G8 |
+| `(<! ch)`, `(>! ch v)`, `(go call)` | `conc.chan {:op :recv}` (`:ok true`), `conc.chan {:op :send}`, `conc.spawn {:call K}` | CR11-13 (a) |
+| `(select ...)` | a call of goi's runtime `["go" "select"]` (its results the chosen index, value and ok; `:select` the clause kinds), then `scf.switch {:on :select}` | CR11-G6 |
+| `(defer call)` | `dc.wind {:defer true :reenter false :call K}`, no region, its operands the call's; the function's body under `dc.prompt {:tag "go" :frame true}` | CR11-G7 |
+| `let`, `let-type` | the bindings' operations, the rest of the block the body (§23's chains); `core.nop {:let-type}` | |
+| `set!` (one, many, `op=`), `aset`, `inc!`, `dec!` | `place.cell-set` of a place (`:n N` a tuple assignment, `:with [OP ATTRS]` a compound one, `:imm 1`); `obj.array-set`, `obj.map {:op :set}` | |
+| `if`, `when`, `cond` | `scf.if {:truth :go}` (`:when`, `:cond`), an init statement's `scf.scope {:init true}` | |
+| `switch`, `type-switch` | `scf.switch {:on :go}` (case expressions regions), `scf.switch {:on :type}` | |
+| `for`, `while`, `range` | `scf.loop {:go :for :parts}`, `{:while true}`, `{:range K}` (`:targets`) | |
+| `return`, an implicit return | `core.return` (`:implicit true`) | |
+| `break`, `continue`, `goto`, `fallthrough`, `label`, `do` | `scf.break`, `scf.continue`, `cf.br {:go :goto}`, `scf.break {:fallthrough true}`, `scf.block {:label L}` (`cf.label`), `scf.scope {:do true}` | |
+
+Every other call (CR11-6 (a)) is `core.fn-ref {:prim ["go" NAME]}` and `core.call-indirect {:via :prim}`: goi's runtime.
+
+### 25.2 The surface (CR11-G3 (a))
+
+The lift does not rebuild Go's syntax from the operations: each operation that stands for a form carries `:form`, the form
+with its operands' forms replaced by placeholders, as data (`core.go/arg I` an operand, `core.go/args I` a fragment's items,
+`core.go/item I K`, `core.go/body R` a region's statements, `core.go/stmt R` one, `core.go/yield R` a region's value,
+`core.go/with-init R` and `core.go/init` an init statement, `core.go/frag ...` several forms, `core.go/v K` a binding's value;
+metadata as `(core.go/meta M FORM)`, characters, floats, ratios and decimals as `core.go/char`, `core.go/double`, `core.go/ratio`
+and `core.go/decimal` of their text). An operation with no `:form` (a cell of a parameter, a runtime call's `core.fn-ref`) is
+silent. A binding's targets carry `:tgt K` and the first `:bind`, the pair's surface, and `:let {:n :meta :vmeta :head}` on
+a let's first. The forms' reader metadata (`:line`, `:column`) is kept (CR11-G15 (a)), so the lifted forms equal the input's
+with it.
+
+A literal value (a number, a string, `true`, `nil`) is shared by every occurrence, so its node is told by its parent form, then
+by its line, then (one parent's twins, `Int64{0, 0}`) by the order the checker met them; when the nodes left disagree on the
+type, the program is refused `typed` (CR11-G10).
+
+### 25.3 The judge
+
+1. the unit printed, read back with no problem and printed again to the same bytes;
+2. every operation defined by a table of the core (flat, cstruct, managed, control, cr11);
+3. the control checker's unit problems (§19.2);
+4. lifted: each region's operations read in order, a value pending until an operand takes it (its form put in the taker's
+   placeholder), a statement taking the pending values and leaving none, every operand pending or a variable in scope;
+5. the lifted forms equal the input's (each form with its metadata), and the read cache's forms replaced by them, repr/go's
+   printer (layout `:full`) gives the program's source bytes ($ARBACE_GOROOT/test);
+6. the lifted forms checked again by goi's checker, and lowered: the unit printed is the judged text (an operation's name, a
+   type, an attribute or an operand the lift does not see is caught here).
+
+A program that is not judged is **refused**, by class: `not-checked` (the checker's error, a file the build constraints leave
+out), `not-read` (no package file), `print` (the printer does not give the source: none seen), `typed` (a literal the checker
+types two ways at one place, or a form the checker recorded no node for), `generic` (a type parameter's make or composite
+literal), `shape` (a form the lowering does not take: `go/id`, a select's receive into a place), `lower` (any other refusal).
+
+### 25.4 The sample and the controls (`bin/core-kernel go-sample`)
+
+test/core/kernel/go_sample/go_sample.go (a struct and its pointer methods, an interface, interior pointers to a field and an
+element, a type switch, a range, slices, a map, strings and their conversions, a goroutine, channels, a select, defer, panic by
+division, recover, package variables), its forms of mode `:full` (go_sample/forms, read by `bin/repr-go`'s native reader with
+a files-mode spec), lowered to go_sample.core byte for byte and judged (314 operations); the ids' order; and 25 controls,
+each refused by the step it names: lowerings that drop an operation (the first num.int), change a field's name in its path,
+make a send a receive; in the unit, an operation's line removed, a `:type` changed, a constant's `:ty`, a place's `:path`, its
+`:field`, a pointer's `:deref` dropped, a send made a receive, a select's clause kinds changed, a `go` made a `defer`, a
+defer's `:defer` dropped, the frame's `dc.prompt` made an `scf.scope`, an element's bounds check removed, a division's `:raise`
+changed, a type switch made an expression switch, an implicit conversion's interface changed, an operation no table defines,
+an operand defined nowhere, two operations swapped, a call's surface changed, an assignment removed (its place and value used
+by nothing), a space added; and the Go source with one space more (its forms equal, its bytes not).
+
+### 25.5 New operations and versions
+
+In test/core/cr11.edn by CR11-5 (a) (each with its crops' count from INVENTORY §9): `unit.go` (the crop's unit, as
+`unit.wasm`, `unit.ocaml`), `place.ref` (a managed definition, CR11-9: `place/ref`, 4), `obj.slice` (1) and `obj.map` (2)
+(CR11-5's listed ones, for the user's ruling one by one: CR11-G9), `conc.chan` (2), `conc.spawn` (6), `str.concat` (5),
+`str.index` (3), `str.slice` (2), `str.compare` (4), `str.transcode` (3); a new dialect `str` (version 1). Go's attributes are
+written into the definitions they extend (CR11-O12 (a), CR11-G12 (a)): managed.edn's scf.if, scf.loop, scf.scope,
+scf.continue, core.const, core.fn-ref, core.return, core.call-indirect, obj.new, obj.array-new, obj.get, obj.array-set,
+obj.cast (`:non-null`, `:bounds`, `:assert`), obj.closure, obj.call, obj.eq, num.int, num.cmp, num.conv, place.cell,
+place.cell-get and place.cell-set (a `place.ref` their operand); control.edn's dc.wind (`:defer`), dc.prompt (`:frame`),
+dc.abort (`:raise :panic`); cr11.edn's scf.switch (`:on :go`, `:type`, `:select`), scf.and, scf.or, scf.block, obj.box
+(`:iface`). The operations with no managed definition (core.call, core.nop, core.func, num.not, scf.break, cf.br, cf.label:
+C's, in cstruct.edn and flat.edn) keep their definitions; their Go attributes are §25.1's. The dialects whose definitions
+changed are raised once each: conc 2, core 5, dc 5, num 6, obj 5, place 4, scf 6, unit 7, str 1; the boundary programs' keys
+regenerated (`bin/core-kernel bound-gen`).
+
+### 25.6 As built, and the light proof (2026-12-17, this host)
+
+- `bin/core-kernel go-sample`: 28 judged, 0 failed (the sample byte for byte, the ids, the sample's 314 operations equal, the
+  25 controls).
+- **Three slices of the corpus** (`bin/core-kernel go --step 5 --from K`, K = 0, 1, 2: 1,029 of the 1,713 programs, every
+  fifth from three offsets), GOMAXPROCS 2, GOMEMLIMIT 2GiB:
+
+  | slice | programs | equal | failed | refused | operations | judge | wall | peak RSS |
+  |---|---|---|---|---|---|---|---|---|
+  | `--from 0` | 343 | 340 | 0 | 3 (shape 2, generic 1) | 43,027 | 42.7 s | 104 s | 1.70 GB |
+  | `--from 1` | 343 | 338 | 0 | 5 (not-checked 3, generic 2) | 105,579 | 194.8 s | 256 s | 2.21 GB |
+  | `--from 2` | 343 | 337 | 0 | 6 (not-checked 4, generic 1, shape 1) | 48,597 | 47.3 s | 108 s | 1.97 GB |
+  | all three | 1,029 | **1,015** | **0** | **14** | 197,203 | 284.8 s | | |
+
+  The refusals: `not-checked` 7 (four programs use `syscall.Mmap`, which tamago's standard library has not, CR11-G2; three
+  whose forms record an `:init-order` goi's checker computes otherwise); `generic` 4 (a type parameter's `make` or composite
+  literal, CR11-G14); `shape` 3 (`go/id`, an identifier spelled as a universe name that names something else (2); a select's
+  receive into a pointer's target, gcc61253). `print` and `typed`: none in these slices. cmplxdivide (15,000 calls of goi's complex division) is 148 s
+  of slice 1's judge.
+- The census of the three slices: core.const 29,719, unit.global-get 20,898, place.cell-get 19,284, scf.yield 16,894,
+  core.call-indirect 15,429, core.fn-ref 15,084 (goi's runtime and function values), place.cell 9,299, unit.go 6,901,
+  core.call 6,400, place.ref 5,445, obj.new 5,328, num.float 4,387, num.int 4,067, obj.box 3,936, place.cell-set 3,785,
+  core.func 3,698, core.return 3,588, num.cmp 2,539, scf.if 2,379, obj.slice 1,853, obj.array-get 1,601, num.conv 1,347,
+  core.nop 1,295, obj.cast 1,281, dc.abort 1,206, obj.get 1,185, obj.closure 1,009, scf.scope 989, scf.loop 951, obj.map 946,
+  conc.chan 652, num.not 428, obj.array-set 342, obj.array-new 336, scf.or 333, dc.wind 272, str.concat 270, obj.call 269,
+  str.compare 264, scf.switch 222, dc.prompt 213, scf.and 192, conc.spawn 173, obj.eq 147, str.transcode 138, scf.break 76,
+  str.index 45, str.slice 33, cf.br 29 (and the rest fewer).
+- The core's checks after it: check, enc, units, control, scheme-sample, managed-sample, bound (after bound-gen),
+  bound-sample, clojure-sample (as it is), wasm-sample, wasm-run-sample, ocaml-sample, go-sample.
+
+**The main host's runs:** `bin/goi check` or `bin/repr-go read --full --corpus linux-test` (if .tmp/repr-go/forms/linux-test-full
+is stale), then
+`bin/core-kernel go --record` (the whole corpus, 1,713 programs; writes test/core/kernel/go-results.edn, which later runs are
+judged against; about 9 minutes here by estimate: the three slices' 285 s of judging scaled to 1,713 programs, and a minute to
+load), and `bin/core-kernel go-sample`.
+
+### 25.7 The gate step, designed, not added
+
+In test/gate/steps.edn beside goi's steps (Go has no crop fragment: its steps are the core's), `:full` (CR11-3 (a)), after
+goi-check-full, whose `bin/goi check` keeps .tmp/repr-go/forms/linux-test-full by its key (`refresh_corpora`). Its memory
+from the slices above (one judge, 2.21 GB at most with GOMEMLIMIT 2 GiB):
+
+```clojure
+{:name core-go :mem-gib 3 :phase :full :chain repr-go :needs [goi-check-full]
+ :cmd "bin/core-kernel go-sample && bin/core-kernel go"
+ :hosts [:stage0] :never-loads [arbace.j2g]
+ :inputs [:lib-tools :tools :repr-go :goi "bin/core-kernel" "bin/lib/core/go" "test/core/kernel/go_sample/"
+          "test/core/kernel/go-results.edn" "test/core/flat.edn" "test/core/cstruct.edn" "test/core/managed.edn"
+          "test/core/control.edn" "test/core/cr11.edn" "seed/goroot-test.sha256"]
+ :summary ["^core.go|^   FAIL|^   ok   control|^   refused " 40]}
+```
+
+`:tools` holds arbace/ (arbace.kernel, arbace.kernel.go, the control checker, repr/go's printer, goi's checker), `:goi`
+tamago/goroot's standard library forms, `:repr-go` the reader's scripts; the sources come from Go's test tree at its pin.
+Its time: about 9 minutes here (ESTIMATED from the three slices; the main host's record run measures it), so a `:full` step;
+`--step` by the night if the tier wants it shorter.
+
+### 25.8 Decisions slice 1 adds (CR11-G1 to CR11-G16), not taken: what is built carries the recommended option
+
+**DECISION CR11-G1: the input.**
+- (a) **repr/go's forms of mode `:full` (the native reader's conversion), checked by goi's checker; the bytes the Go source's,
+  printed by repr/go's printer from the lifted forms.**
+- (b) The corpus of mode `:lines` (goi's own), the bytes the forms' printed text (`k/pr-data`): no Go text in the judge.
+- (c) The Go source read by the native reader inside the judge: the reader's cost in every run.
+- *Recommended: (a).* It is the crop's REAP round trip with the core between its read and its print.
+
+**DECISION CR11-G2: the standard library the imports are checked against.**
+- (a) **tamago/goroot's forms for tamago/amd64** (goi's table, the forms in the checkout), the programs' own files for
+  linux/amd64; a program that needs what tamago's library has not (`syscall.Mmap`) refused `not-checked`.
+- (b) linux/amd64's standard library as forms (`bin/repr-go read --full` of std for linux): a second tree of forms to keep.
+- *Recommended: (a)* for slice 1: 4 of 1,029 programs refused.
+
+**DECISION CR11-G3: how the lift rebuilds the forms.**
+- (a) **A surface on each operation (`:form`, the form with placeholders), the lift a generic filling**; step 6 judges the
+  semantics the surface does not show.
+- (b) A rule a head (§23's tables): Go forms have about 60 heads and mode `:full`'s positions, comments and semicolons on
+  every form, which the rules would have to carry anyway.
+- (c) The input's forms kept beside the unit: no round trip.
+- *Recommended: (a).*
+
+**DECISION CR11-G4: Go's variables.**
+- (a) **Every variable a `place.cell`** (parameters, results, locals, a range's, a select's, a type switch's), read and
+  written by `place.cell-get` and `place.cell-set`.
+- (b) An SSA value for a variable never addressed, captured or assigned (the checker knows which): fewer operations, the lift's
+  names then on values.
+- *Recommended: (a)* for slice 1; (b) a pass over the unit, or slice 2's choice.
+
+**DECISION CR11-G5: interior pointers and their checks.**
+- (a) **A managed `place.ref` (CR11-9), its nil and bounds checks explicit `obj.cast {:non-null}` and `obj.cast {:bounds}`
+  before it**, so place.ref keeps cstruct's mark `#{}`.
+- (b) `place.ref` carrying `:raise` with the mark `#{:unwind}`: the two definitions' marks would disagree (the control
+  checker's rule of one mark a name), or C's place.ref would take a mark it does not need.
+- *Recommended: (a).*
+
+**DECISION CR11-G6: select.** (CR11-13 (a): a call unless the user lists it.)
+- (a) **A call of goi's runtime (`["go" "select"]`, the comm clauses' channels and values its operands, `:select` their kinds),
+  its results the chosen index, the value and ok, then `scf.switch {:on :select}`** whose receive regions take the value and ok
+  as block arguments.
+- (b) A `conc.select` operation with a region a clause.
+- *Recommended: (a).*
+
+**DECISION CR11-G7: defer.**
+- (a) **`dc.wind {:defer true :reenter false}` with no region, its operands the deferred call's, pushed on the function's
+  `dc.prompt {:tag "go" :frame true}`** (emitted only when the body defers), the calls made when the frame is left.
+- (b) `dc.wind` with its three regions, the rest of the function its body: lexical, wrong for a defer in a loop or a branch.
+- (c) A call of goi's runtime: the deferred list hidden from the core.
+- *Recommended: (a).*
+
+**DECISION CR11-G8: panic and recover.**
+- (a) **panic `dc.abort {:tag "go" :raise :panic}`; recover a call of goi's runtime `{:recover :deferred}`** (it answers only
+  in a deferred call, which the runtime knows).
+- (b) recover as a dc operation (a capture of the aborting value at the frame's prompt).
+- *Recommended: (a)* for slice 1; slice 2's evaluator decides (b).
+
+**DECISION CR11-G9: Go's operations.**
+- (a) **Operations: `place.ref`, `obj.slice`, `obj.map` (CR11-5's list, each for the user's ruling one by one), `conc.chan`,
+  `conc.spawn`, `str.concat`, `str.index`, `str.slice`, `str.compare`, `str.transcode` (by the counts); calls: complex numbers,
+  `unsafe`, `min`, `max`, `print`, a string's `len`, interface, struct and array equality, other conversions, select, recover.**
+- (b) Slices and maps calls of goi's runtime too (obj.slice has one crop, Go).
+- *Recommended: (a)*; the user rules obj.slice, obj.map and place.ref (CR11-5).
+
+**DECISION CR11-G10: a literal's node.**
+- (a) **Told by its parent form, its line, then one parent's order; refused `typed` when the nodes left disagree.**
+- (b) goi's checker records each literal's node by its position (`:go/apos` or an occurrence index): exact, a change to
+  arbace.go.check.
+- *Recommended: (a)* for slice 1 (no `typed` refusal in the slices); (b) when the checker is next changed.
+
+**DECISION CR11-G11: struct and array values.**
+- (a) **A struct's or an array's value an object (`obj.new`, `obj.array-new`), its copies implied by its `:type`** (a read or
+  a write of a value of struct or array type copies, as goi's machine does).
+- (b) An explicit copy operation at each copy point.
+- *Recommended: (a)* for slice 1; slice 2's evaluator decides.
+
+**DECISION CR11-G12: where Go's attributes are written.**
+- (a) **In the managed definitions they extend (CR11-O12 (a)); the operations with only C's definitions (core.call, core.nop,
+  core.func, num.not, scf.break, cf.br, cf.label) described here** until a managed definition takes them.
+- (b) Managed definitions of those seven now.
+- *Recommended: (a).*
+
+**DECISION CR11-G13: types.**
+- (a) **`:type` the Go type's spelling (types.TypeString's, as goi's checker prints it), `:ty` the core's scalar where there is
+  one, block arguments `any`.**
+- (b) A dialect of Go's types (`type/struct`, `type/iface`, ...).
+- *Recommended: (a)* for slice 1.
+
+**DECISION CR11-G14: generic code.**
+- (a) **Lowered with type parameters' spellings; a type parameter's `make` or composite literal refused `generic`.**
+- (b) The checker's instances lowered (one unit a program, each instance a function).
+- *Recommended: (a)* for slice 1 (4 of 1,029 refused).
+
+**DECISION CR11-G15: the reader's metadata.**
+- (a) **Kept in the surfaces (`:line`, `:column` of every form as read), so the lift's forms equal the input's with them.**
+- (b) Stripped, the forms compared without them: smaller units, but the checker's lines and §25.2's lookup then from
+  `:go/pos`.
+- *Recommended: (a).*
+
+**DECISION CR11-G16: per-iteration loop variables (Go 1.22's).**
+- (a) **Not marked: the package's `:config :lang` (in its `unit.go` item) decides, as goi decides.**
+- (b) Each for's variable's cell `{:per-iteration true}`.
+- *Recommended: (a)* for slice 1; (b) if slice 2's evaluator wants it local.
