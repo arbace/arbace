@@ -5464,4 +5464,7 @@ job's cgroup; the signal is now noted and the group removed before 143. Tests: `
 INT to a stand-in inner gate's group: the launcher goes on and copies; the old pipeline copies nothing), 10 (the chains;
 control without the kill), 11 (the stale consumer; control: the merge without the plan says `:passed`);
 `mem-floor-test.bash` (six checks); `heavy-lock-test.bash` 16 (TERM and HUP on a fake root; `HEAVY_LOCK_TEST_OLD_SIG`, the
-version before, leaves the group; `HEAVY_LOCK_TEST_CGROUP=0` makes no cgroup of the test's own).
+version before, leaves the group; `HEAVY_LOCK_TEST_CGROUP=0` makes no cgroup of the test's own). `bin/gate-tests` sets
+`HEAVY_LOCK_TEST_CGROUP=0` only when another holder of the host's big lock is active (the user's ruling of 2026-12-17), found
+read-only from the lock's tickets: a ticket whose state names a slot and whose process lives at its start time, the run's own
+ancestors left out; a caller's value stands (`test/gate/heavy-holders-test.bash`).
