@@ -4402,3 +4402,206 @@ arbace/kernel/corejrt.ae, clojure.ae and clojure_check.ae are tools' namespaces,
 the pilot, so the executable's records need: the Clojure suite on eval and AOT (`bin/clojure-tests`, `--aot --essential`),
 `bin/diffcheck`, `bin/java-check --essential`, `--judge`, `--essential-compiled`, `bin/arbace-go --fixpoint`, programs,
 suite-aot-essential and oracle-go, plus `bin/core-kernel clojure-sample` and `managed-sample` on linux-amd64.
+
+## 22. CR11: the crops onto the core; Wasm's round trip (slice 1, queue 701)
+
+CR11 (doc/core/PLAN.md §5; the brief reports/698-cr11-brief.md; CR11-1..16 ruled (a), the user 2026-12-17) moves the other
+crops onto the core one at a time, each machine kept as its oracle: Wasm, then OCaml, Go, Python and Haskell. Each crop's first
+slice is the round trip (CR11-3 (a)): the machine's own resolved IR (CR11-2 (a)) lowered into core units, printed, read back,
+checked and lifted back to the IR, the input's bytes equal, so the crop's eval and AOT verdicts hold by construction (CR7-S2
+(a)). The second slice is the evaluator, a twin over the crop's machine (CR11-4 (a)).
+
+Built on branch cr11-wasm-701-1217 from 604d156fa (the core line's tip: CR6's flat dialect, CR7's managed and control
+dialects, CR8's boundary, CR9's phase 2, 694's evaluator speed), this host (arm64, stage 0, light runs).
+
+### 22.1 The lowering (`arbace.kernel.wasm`)
+
+The input is wai's module forms (doc/wasm/SPEC.md §2-§3): the items repr/wasm reads from a binary or a text module, and a
+binary module's layer (§5). One core unit a module, header `{:source {:crop :wasm :module ID}}`, ID the testsuite's case id
+(`testsuite/PATH#K`, as `bin/repr-wasm wast` names it). Each item is one top-level operation, in the module's order:
+
+| item | operation | attributes, regions |
+|---|---|---|
+| `wasm/func` | `core.func` | `:index`, `:decl` (the item's map: `:type`, `:locals`, the names); one region, its entry block's arguments the parameters (typed), its operations the body, its `scf.yield` the values left; `:type (fn [PARAMS] [RESULTS])` |
+| `wasm/memory` | `flat.memory` (new) | `:index`, `:decl` |
+| `wasm/table` | `obj.array-new` | `:index`, `:decl`; its initializer a region |
+| `wasm/global` | `place.cell` | `:index`, `:decl`; its initializer a region |
+| `wasm/import`, `wasm/export` | `unit.import`, `unit.export` (new) | `:module :name :kind :index :desc`; `:name :kind :index` |
+| `wasm/start` | `unit.init` | `:func` |
+| `wasm/elem` | `core.const` | `:elem`, `:mode` (the item's map, its offset `:region` and its expressions their count); a region each |
+| `wasm/data` | `flat.data` | `:data`, `:mode`, `:bytes` (hex); its offset a region |
+| `wasm/type`, `wasm/rec`, `wasm/tag`, `wasm/custom`, `wasm/names`, `wasm/datacount`; the layer | `unit.wasm` (new) | `:item` the form; `:layer` the layer, the unit's last operation |
+
+**Values.** Every instruction is one operation, typed as the validator types it (arbace.wasm.valid's check_instr and its
+operand stack, through `valid/context` and `valid/func-context`): its operands the values it pops, its results the values it
+pushes, `:type (fn [INS] [OUTS])` the instruction's types (a reference `(ref null H)`, an unknown type in unreachable code
+`bot`). In unreachable code (the stack's unknown bottom) an operation's operands are the values the stack holds. A
+structured instruction's operands are its parameters (and `if`'s condition, last); its regions' entry blocks take them as
+arguments, so a region uses no value from outside it. A function's locals are places: `place.get`/`place.set {:local I}`,
+locals 0..N-1 the parameters, bound from the entry block's arguments. Linear memory (`flat.*`) and GC's objects (`obj.*`)
+share the unit with no boundary between them (CR11-15 (a)).
+
+### 22.2 The instruction table
+
+`arbace.kernel.wasm/classify` maps each of ops.ae's instructions and the legacy `rethrow` (568) to an operation and the
+attributes that say which instruction it is; the immediates are attributes of their own keys (`imm-keys`: `:local :global
+:table :memory :data :elem :func :exn :depth :typeidx :src :field :count :align :offset :lane :lanes :depths :else :heap :ref
+:value :bits :hex :types :cast-from :cast-to`). The lift inverts the table; `bin/core-kernel wasm-sample` checks it is one to one.
+
+| Wasm | core | which |
+|---|---|---|
+| `iNN.const`, `fNN.const` (`:bits`, a float's bit pattern: the kernel's data has no floats), `v128.const` (`:hex`), `ref.null` (`:heap`) | `core.const` | `:ty`; `:null true` |
+| `iNN.add` ... `shr_u`, `div`/`rem` | `num.int` | `:ty :op :signed`; `:msg` eval.ml's trap messages (CR11-11 (a)) |
+| `add128`, `sub128`, `mul_wide_s/u` | `num.int` | two results |
+| `clz ctz popcnt rotl rotr` | `num.bits` (new) | `:ty :op` |
+| `fNN.add sub mul div` | `num.float` | `:ty :op` |
+| `fNN.abs neg ceil floor trunc nearest sqrt min max copysign` | `num.math` (new) | `:ty :op` |
+| `eqz`, comparisons | `num.cmp` | `:ty :pred :signed` |
+| conversions, `extendN_s` | `num.conv` | `:ty :op :from :signed` (`:op :sext :width`); `trunc`'s `:msg` |
+| SIMD | `num.vector` (new) | `:shape :op` (`:lane`, `:lanes`) |
+| loads, stores (`v128`'s too) | `flat.load`, `flat.store` | `:ty :size :signed` (`v128`: `:op`); the memarg `:align :offset :memory` |
+| `memory.fill copy init` | `flat.copy` | `:fill true`, `:from :data` |
+| `memory.size`, `memory.grow`, `data.drop`, `table.grow`, `elem.drop` | `core.fn-ref {:prim ["wasm" NAME]}` and `core.call-indirect {:via :prim}` | CR11-6 (a): one crop's heads (flat/grow: Wasm alone, INVENTORY §9) |
+| atomics, `wait`, `notify`, `atomic.fence` | `conc.atomic` (new) | `:op :ty :size :rmw` |
+| `unreachable`; `nop`, `drop`; `select` | `core.trap {:msg "unreachable"}`; `core.nop` (`:discard true`); `core.select` (new) | |
+| `block`, `loop`, `if` | `scf.block` (new), `scf.loop`, `scf.if` | `:bt` the block type; `if`'s else region when the form has one |
+| `br`, `br_if` | `scf.break`, to a loop's label `scf.continue` | `:depth`, `:if true` |
+| `br_table`, `br_on_null`, `br_on_non_null`, `br_on_cast(_fail)`, `br_on_cast_desc_eq(_fail)` | `scf.break` | `:switch true :depths :else`; `:on` |
+| `return`; `call`, `return_call`; `call_indirect`, `call_ref` (and `return_`) | `core.return`; `core.call`; `core.call-indirect` | `:tail true`; `:via :table` or `:ref` |
+| `local.*`; `global.*` | `place.get`, `place.set` (`:tee true`); `unit.global-get/-set` | |
+| `table.get set size fill copy init` | `obj.array-get/-set/-len`, `obj.array-copy` (new) | `:of :table` |
+| `struct.*`, `array.*`, `ref.get_desc` | `obj.new`, `obj.get`, `obj.set`, `obj.array-*` | `:default`, `:desc`, `:fill`, `:from`, `:signed` |
+| `ref.is_null`, `ref.test`; `ref.cast`, `ref.as_non_null`; `ref.eq`; `ref.func` | `obj.is`; `obj.cast`; `obj.eq`; `core.fn-ref` | `:ref` the reference type |
+| `ref.i31`, `i31.get_s/u` | `obj.box` (new) | `:box :i31`, `:unbox :i31 :signed` |
+| `any.convert_extern`, `extern.convert_any` | `bound.handle` | `:to :any`, `:to :extern` (CRS6's host handle) |
+| `throw`, `throw_ref`, `rethrow` | `dc.abort {:tag "wasm"}` | `:exn`, `:exnref true`, `:rethrow true` |
+| `try_table`; legacy `try` | `dc.prompt {:tag "wasm"}` | `:catches`; `:handlers` (a region each) or `:delegate` |
+
+**New operations** (CR11-5 (a), `test/core/cr11.edn`, each with its crops' count from INVENTORY §9): `unit.import` (12),
+`unit.export` (6), `flat.memory` (3), `num.bits` (10), `num.math` (12), `num.vector` (9), `core.select` (12), `scf.block` (8),
+`obj.box` (4), `obj.array-copy` (6), `conc.atomic` (12), and `unit.wasm`, the crop's unit-level holder as `unit.scheme` and
+`unit.clojure` are. The table is one of arbace.kernel.enc's `def-tables-own` and arbace.kernel.control's `tables`. The dialects
+whose definitions it changed are raised once each (the after-tag rehearsal's rule): core 3, flat 3, num 4, obj 3, scf 4, unit
+5, and conc 1 (new); the boundary programs' keys regenerated (`bin/core-kernel bound-gen`: their declarations' keys name the
+dialects' versions).
+
+### 22.3 The judge
+
+A module is read (`bin/repr-wasm wast`'s module cases: a module command, the modules of `assert_unlinkable`,
+`assert_uninstantiable`, `assert_trap` and `assert_exception`; under the script's validation profile, doc/wasm/SPEC.md §9.1),
+validated, its input bytes taken (a binary module's own, which repr/wasm must print back from its forms and layer; a text
+module's canonical encoding), lowered, printed, and the text judged:
+
+1. read back with no problem, printed again to the same bytes;
+2. every operation defined by a table of the core (flat, cstruct, managed, control, cr11, bound);
+3. the control checker's unit problems (§19.2);
+4. CR11-15's worlds: no flat operation (`flat.*`, `conc.atomic`) whose type names a reference;
+5. lifted (every operand defined in its region before its use; each region ending with its `scf.yield`; each operation an
+   instruction of the table) to the module's forms, its layer the input's;
+6. the lifted module encoded: the input's bytes;
+7. (the controls' units, not made by the lowering) the unit is its lift's lowering, printed: a changed `:type`, a value's name
+   or an operation's order is caught.
+
+A module that is not judged is **refused** and counted by class: `not-read` (repr/wasm does not read it), `invalid` (the
+validator rejects it: the lowering types each instruction by it), `input-bytes` (repr/wasm does not print it back), `lower`
+(the lowering throws). A refusal is no failure; a failure is any step above.
+
+**The sample and the controls** (`bin/core-kernel wasm-sample`): test/core/kernel/wasm-sample.wast's five modules (MVP code,
+memory, tables and segments, the primitives, floats with a NaN and an infinity, unreachable code; GC's structs, arrays and
+i31; exceptions; SIMD; a binary module with a padded LEB128 and a name section, so a layer), the first one's unit
+test/core/kernel/wasm-sample.core byte for byte, and 13 controls, each refused by the step it names: a lowering that drops an
+operation (its value then undefined), one that drops an operation of no result, one that changes a type (`:ty` i64); in the
+unit, an operation's `:type` changed, an operation's line removed, an operation no table defines, an operand defined nowhere,
+a flat store of a reference type (CR11-15), a memarg's offset changed, a region's `scf.yield` removed, a space added; the
+input's bytes changed; the binary module's layer dropped.
+
+### 22.4 As built, and the light proof (2026-12-17, this host)
+
+- `bin/core-kernel wasm-sample`: 22 judged, 0 failed (the table's 568 instructions one to one, the sample byte for byte, the 5
+  modules, the 13 controls).
+- `bin/core-kernel wasm --step 3` (every third script of the 293, the root's then proposals/, legacy/ and custom/: 98
+  scripts): **1,129 modules, 1,129 equal byte for byte, 0 failed, 0 refused**; 32,074 operations; 16.1 s, peak RSS 1.08 GB
+  (GOMEMLIMIT 2GiB, GOMAXPROCS 2). `--step 10`: 30 scripts, 214 modules, all equal, 7.8 s, 1.05 GB.
+- The core's checks after it: check, enc, units, control, scheme-sample, managed-sample, bound (after bound-gen),
+  bound-sample, clojure-sample.
+
+**The main host's runs:** the whole testsuite, `bin/core-kernel wasm --record` (writes test/core/kernel/wasm-results.edn:
+the modules, the passes, the refusals by class, the failures' ids), and `bin/core-kernel wasm-sample`; then the gate's
+records the touched paths key (the wasm crop's, since arbace/wasm/valid.ae gained `context` and `func-context`, a refactor
+with no change of verdict: `bin/repr-wasm wast` and `bin/wai check`'s validator rows).
+
+**The gate step, designed, not added** (CR11-3 (a): the crop's fragment test/gate/crops/wasm.edn, `:full`). Its memory from
+the measurement above (one module at a time, 1.08 GB at most) with GOMEMLIMIT's 2 GiB:
+
+```clojure
+{:name core-wasm :mem-gib 2 :phase :full :cmd "bin/core-kernel wasm-sample && bin/core-kernel wasm"
+ :hosts [:stage0] :never-loads [arbace.j2g] :pins ["test/wasm/corpora.edn"]
+ :inputs [:lib-tools :tools :wasm "bin/core-kernel" "arbace/kernel.ae" "arbace/kernel/wasm.ae" "arbace/kernel/control.ae"
+          "test/core/kernel/wasm-sample.wast" "test/core/kernel/wasm-sample.core" "test/core/kernel/wasm-results.edn"
+          "test/core/flat.edn" "test/core/cstruct.edn" "test/core/managed.edn" "test/core/control.edn" "test/core/bound.edn"
+          "test/core/cr11.edn"]
+ :summary ["^core.wasm|^   FAIL|^   ok   control|^   (refused|fail) " 40]}
+```
+
+Its time: the third measured here took 16 s, so the whole testsuite about a minute here (ESTIMATED; the main host's run
+measures it).
+
+### 22.5 Decisions slice 1 adds (CR11-W1 to CR11-W9), not taken: what is built carries the recommended option
+
+**DECISION CR11-W1: the lowering's values.**
+- (a) **SSA typed by the validator:** an instruction one operation, its operands the values it pops, its results those it
+  pushes, its `:type` the instruction's; in unreachable code the operands the stack holds.
+- (b) A stack-explicit lowering: the operations in order with no operands, the stack implicit (a renaming; nothing for the
+  core to check, nothing for the evaluator to run on).
+- (c) The stack as places (`place.set`/`place.get` per slot): every value through a place.
+- *Recommended: (a).* The validator already computes every type; the evaluator (slice 2) and CR12's back end read SSA.
+
+**DECISION CR11-W2: where the new operations are defined.**
+- (a) **A table of their own, test/core/cr11.edn**, one of enc's `def-tables-own`: it moves only the dialects it defines
+  operations of.
+- (b) Into flat.edn and managed.edn: flat.edn's definitions are checked against ci's loader's kinds (`c-sample`), and every
+  flat or managed operation would sit beside the C or Scheme ones it has nothing to do with.
+- *Recommended: (a).*
+
+**DECISION CR11-W3: the instructions of Wasm alone (`memory.size`, `memory.grow`, `table.grow`, `data.drop`, `elem.drop`).**
+- (a) **Calls of wai's primitives** (CR11-6 (a)): `core.fn-ref {:prim ["wasm" NAME]}` with its immediates, and
+  `core.call-indirect {:via :prim}`.
+- (b) Operations (`flat.grow`, `flat.size`, `unit.drop`), listed for the user as carrying semantics a call would hide.
+- *Recommended: (a)* by CR11-5's count (flat/grow: Wasm alone); (b) if CR12's back end wants to inline memory.size.
+
+**DECISION CR11-W4: the items with no operation of the core.**
+- (a) **`unit.wasm` holding the item's form** (types, recursive groups, tags, custom sections, names, the data count), and the
+  binary's layer, as `unit.scheme` and `unit.clojure` hold their crops' units.
+- (b) Types into the type dialect now (`type-alias-def`s of `(dialect-type "type" "fn" ...)`, struct and array types),
+  tags as `obj.class`.
+- *Recommended: (a)* for slice 1; (b) with slice 2, when the evaluator reads them.
+
+**DECISION CR11-W5: what "the input's bytes" are.**
+- (a) **A binary module's own bytes (its layer kept in the unit); a text module's canonical encoding** (repr/wasm's
+  cross-format judge), the forms equal too.
+- (b) Also the canonical text (`print-items`) equal: implied by the forms.
+- *Recommended: (a).*
+
+**DECISION CR11-W6: which modules.**
+- (a) **`bin/repr-wasm wast`'s module cases** (a module command, the modules of `assert_unlinkable`, `assert_uninstantiable`,
+  `assert_trap`, `assert_exception`), each refusal classed.
+- (b) Also the modules of `assert_invalid`, lowered as far as they type, a class of their own: no instruction past the first
+  invalid one has a type.
+- *Recommended: (a).* An invalid module is not a module of the crop's records.
+
+**DECISION CR11-W7: branches to a loop.**
+- (a) **`br` and `br_if` to a loop's label `scf.continue`, other branches `scf.break`, all by `:depth`** (br_table's and
+  br_on_*'s targets may mix blocks and loops).
+- (b) Every branch `scf.break`, the label's kind implied.
+- *Recommended: (a)*, the brief's table.
+
+**DECISION CR11-W8: the type check.**
+- (a) **The canonical check** (a unit must be its lift's lowering, printed), the region-scoped operand check and CR11-15's.
+- (b) Also a per-operand check (each operand's producer's type a subtype of its user's): Wasm's subtyping in the core.
+- *Recommended: (a)* now, (b) with slice 2.
+
+**DECISION CR11-W9: versions.**
+- (a) **Each dialect whose definitions a commit changes raised once** (core 3, flat 3, num 4, obj 3, scf 4, unit 5, conc 1),
+  however many operations it gained.
+- (b) A version per operation added.
+- *Recommended: (a)*: the rule is "any change of a dialect's recorded SHA bumps its version", once per recorded SHA.
