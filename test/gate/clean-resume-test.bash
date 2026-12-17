@@ -12,6 +12,8 @@
 #     :runs (A's :stopped and :failed, B's --only failed and its logs), each step naming the run it passed at (c0 :run 0; b1,
 #     b2, c1, c2 :run 1)
 #  5. a stop in B (an --only run) merges too: the base's passes kept, B's failure in its own run
+# 11. a stopped --only run that made a producer again (the review of 2026-12-17, G2): the merge turns its unrun consumer's base
+#     pass :not-run :stale, the record :failed, --only failed reruns it; control: the merge without the run's plan keeps it
 # A failed build in a clean run (the user's ruling GM-3 (b) of 2026-12-17): bin/gate's builds block (between its "builds"
 # markers) with bin/lib/gate-run.bash's runner (run_one, report, step: the steps' commands really run, true or false), on a
 # fabricated plan: b1 passes, b2 fails (exit 7), b3 a build that needs b2, c0 and c2 on b1, c1 on b2, c3 on b3:
@@ -316,6 +318,43 @@ grep -v 'kill -TERM $kids' "$t/block.bash" > "$t/block-nokill.bash"
 K=$t/lr/kkkk.logs/gate; lv=$(inner_block=$t/block-nokill.bash chains_stop "$K" kkkk)
 [ -n "$lv" ] && ok "control: without that kill the chain and the step outlive the stopped gate" || no "control: nothing outlived the old trap"
 [ -z "$lv" ] || kill $lv 2>/dev/null
+
+# ---- 11. a stopped --only run's merge (the review of 2026-12-17, G2): at the base c0 (a producer) and c1 (its consumer,
+# uses c0/out) passed, c2 (uses c0/out too) failed; --only failed reruns c2 and with it c0 (its producer) and c1 (the
+# consumer of a producer rerun); the run stops after c0 and c2 passed, before c1. The merge (bin/gate's clean_write,
+# its plan's :uses) turns c1's base pass :not-run, :stale (passed at run 0, c0 made again), the record :failed; --only failed
+# on it reruns c1. Control: the merge without this run's plan (as before) keeps c1's base pass, the record :passed
+plan_uses() {  # plan_uses DIR: plan_logs's plan, c1 and c2 using c0/out
+  plan_logs "$1" 0
+  awk -F'\t' -v OFS='\t' '$1 == "c1" || $1 == "c2" { $16 = "c0/out" } { print }' "$1/plan.tsv" > "$1/plan.tsv.new" && mv "$1/plan.tsv.new" "$1/plan.tsv"
+}
+G0=$t/lr3/gggg.logs/gate; plan_uses "$G0"
+cat > "$t/clean-toy-g2.edn" <<'EOF'
+{:tag "toy" :commit "gggg" :date "2026-12-17T00:00:00Z" :mode :essential :status :failed :wall-s 9 :host {} :env {}
+ :steps [{:step "makefile" :kind :always :status :pass :audit :none} {:step "b1" :kind :build :status :pass :audit :none}
+         {:step "b2" :kind :build :status :pass :audit :none} {:step "c0" :kind :check :status :pass :key "k0" :audit :none}
+         {:step "c1" :kind :check :status :pass :key "k1" :audit :none} {:step "c2" :kind :check :status :fail :exit 1 :key "k2" :audit :none}]}
+EOF
+G1=$t/lr3/gggg.logs.1/gate; plan_uses "$G1"; outcomes "$G1" makefile=0 b1=0 b2=0 c0=0 c2=0
+export GATE_CLEAN_ONLY=failed GATE_CLEAN_BASE=$t/clean-toy-g2.edn GATE_CLEAN_LOGS_NAME=gggg.logs.1
+inner "$G1" hhhh 'eval "$trap_now"; exit 1' > "$t/g1.out" 2>&1
+m=$G1/clean-record.edn
+if [ -f "$m" ] && grep -q '^ :status :failed' "$m" && grep -q '{:step "c0", .*:status :pass, .*:run 1}' "$m" \
+   && grep -q '{:step "c2", .*:status :pass, .*:run 1}' "$m" \
+   && grep -q '{:step "c1", .*:status :not-run, .*:run 1, :stale {:passed-at 0, :producers \["c0"\]}}' "$m" \
+   && grep -q '1 passes of earlier runs stale.*: c1' "$t/g1.out"; then
+  ok "a stopped --only run that made c0 again: c1's base pass stale (:not-run at run 1, passed at 0, producer c0), the record :failed"
+else no "G2's merge: $(cat "$t/g1.out"; cat "$m" 2>&1 | head -30)"; fi
+G2=$t/lr3/gggg.logs.2/gate; plan_uses "$G2"
+cp "$m" "$t/clean-toy-g2m.edn"
+(root=$here; . "$here/bin/lib/tools.bash"; cd "$here" && arbace_tool -p "$here/test" -m gate.clean select "$here" "$G2" "$t/clean-toy-g2m.edn" "$t/lr3" failed checks) > "$t/g2.tsv" 2>&1
+grep -qP '^run\tc1\tfailed or not run clean at the base' "$t/g2.tsv" && ok "--only failed on that record reruns c1" || no "the stale c1 not selected: $(cat "$t/g2.tsv")"
+# the control: the merge as it was (no run's logs: no plan read)
+(root=$here; . "$here/bin/lib/tools.bash"; cd "$here" && arbace_tool -p "$here/test" -m gate.clean merge "$t/clean-toy-g2.edn" "$G1/clean-record.run.edn" failed gggg.logs.1 "$t/g2-old.edn" "$here") > "$t/g2-old.out" 2>&1
+grep -q '^ :status :passed' "$t/g2-old.edn" && grep -q '{:step "c1", .*:status :pass, .*:run 0}' "$t/g2-old.edn" \
+  && ok "control: the merge without this run's plan keeps c1's base pass, the record :passed though c1 never ran against c0's new output" \
+  || no "control G2: $(cat "$t/g2-old.out" "$t/g2-old.edn" 2>&1 | head -20)"
+unset GATE_CLEAN_ONLY GATE_CLEAN_BASE GATE_CLEAN_LOGS_NAME
 
 echo "clean-resume-test: $n checks, $bad failed"
 [ "$bad" = 0 ]

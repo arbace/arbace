@@ -26,12 +26,16 @@
       are not counted changed. A step's own plan/NAME.inputs missing in a run whose logs are there still
       counts as changed.
 
-  merge BASE-RECORD NEW-RECORD ONLY LOGS OUT [ROOT]
+  merge BASE-RECORD NEW-RECORD ONLY LOGS OUT [ROOT [RUN-LOGS]]
       the record of every run: the base's steps with the rerun's in their place (the steps it ran: not
       :skip, :not-needed), each step marking the run it passed at (:run, an index of :runs, which names
       each run's commit, date, mode, status, ONLY and logs); :status passed when every step passed
       with its audit ok; :commit the latest run's. ROOT (queue 023, report 022 finding 10): the base's steps
-      that ROOT's table no longer has (a step removed, a part renamed) are dropped and named."
+      that ROOT's table no longer has (a step removed, a part renamed) are dropped and named. RUN-LOGS (the review
+      of 2026-12-17, G2): this run's logs (plan.tsv's :uses); a base pass that this run did not rerun and whose
+      uses name a producer this run ran (passed or failed: its output made again) is no longer a pass: :not-run,
+      this run's, :stale naming the run it passed at and those producers, so that --only failed reruns it against
+      the new output (a run stopped before the consumers the selection closed over, GTS150's down, ran)."
   (:require [arbace.string :as str]
             [arbace.java.io :as io]
             [gate.plan :as plan])
@@ -229,7 +233,21 @@
     (let [{:keys [steps]} (read-file (or (System/getenv "GATE_STEPS") (str root "/test/gate/steps.edn")))]
       (into #{"pins"} (for [s steps p (or (:parts s) [nil])] (str (:name s) (when p (str "." (:part p)))))))))
 
-(defn- merge-records [base-file new-file only logs out & [root]]
+(defn stale-passes
+  "the review of 2026-12-17, G2: the base's steps OLD (each with its :run) with every pass this run did not rerun
+  (RAN-NAMES) whose :uses (USES-OF, this run's plan) name a producer MADE (the steps this run ran to a pass or a
+  failure, parts by their step's name) turned :not-run at run I, :stale {:passed-at RUN :producers [P...]}"
+  [old ran-names uses-of made i]
+  (let [made-for (fn [n] (seq (distinct (for [u (uses-of n) :let [p (first (str/split u #"/" 2))]
+                                              q (sort made) :when (or (= q p) (str/starts-with? q (str p "."))) :when (not= q n)]
+                                          q))))]
+    (map (fn [e]
+           (if-let [ps (and (not (ran-names (:step e))) (= :pass (:status e)) (made-for (:step e)))]
+             (assoc e :status :not-run :run i :stale {:passed-at (:run e) :producers (vec ps)})
+             e))
+         old)))
+
+(defn- merge-records [base-file new-file only logs out & [root run-logs]]
   (let [base (read-file base-file)
         [kept-steps dropped] (current-steps (:steps base) (table-names root))
         base (assoc base :steps kept-steps)
@@ -248,6 +266,12 @@
         ran (filter #(not (#{:skip :not-needed} (:status %))) (:steps new))
         ran-names (set (map :step ran))
         old (map #(if (:run %) % (assoc % :run 0)) (:steps base))
+        ;; G2: the base's passes whose producers this run made again, stale (a run stopped before their rerun)
+        rows (when (and (seq run-logs) (.isFile (File. (str run-logs "/plan.tsv")))) (plan-rows run-logs))
+        uses-of (into {} (map (juxt :name :uses) rows))
+        made (set (map :step (filter #(#{:pass :fail} (:status %)) ran)))
+        old (stale-passes old ran-names uses-of made i)
+        stale (filter :stale (filter #(= i (:run %)) old))
         steps (concat (map #(if (ran-names (:step %)) (assoc (first (filter (fn [r] (= (:step r) (:step %))) ran)) :run i) %) old)
                       (for [r ran :when (not (some #(= (:step %) (:step r)) old))] (assoc r :run i)))
         ok (every? passed? steps)]
@@ -266,6 +290,9 @@
                "\n :steps\n [" (str/join "\n  " (map edn-str steps)) "]}\n"))
     (println (str "gate --only: the record merged: " (count ran) " steps of this run, " (- (count steps) (count ran))
                   " of earlier runs; " (if ok "every step passed clean" (str (count (remove passed? steps)) " steps not passed clean"))
+                  (when (seq stale)
+                    (str "; " (count stale) " passes of earlier runs stale, their producers made again here and they not rerun"
+                         " (not run now: --only failed reruns them): " (str/join " " (map #(str (:step %)) stale))))
                   (when (seq dropped)
                     (str "; " (count dropped) " of the base record no longer in the table, dropped: "
                          (str/join " " (map #(str (:step %)) dropped))))))
@@ -274,6 +301,6 @@
 (defn -main [cmd & args]
   (case cmd
     "select" (let [[root logs base logs-root only mode] args] (select root logs base logs-root only mode))
-    "merge" (let [[base new only logs out root] args] (merge-records base new only logs out root)))
+    "merge" (let [[base new only logs out root run-logs] args] (merge-records base new only logs out root run-logs)))
   (shutdown-agents)
   (System/exit 0))
