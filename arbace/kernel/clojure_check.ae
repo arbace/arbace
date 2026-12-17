@@ -94,16 +94,22 @@
 
 (defn- outcome
   "f applied to args: its result's canonical text, or its exception's, with what it printed (*out*, *err* and arbace.test's
-  *test-out*) and the state of its fresh arguments after it."
+  *test-out*), what it counted (arbace.test's *report-counters*, bound to a fresh ref of the initial counts), and the state of
+  its fresh arguments after it."
   [f args]
   (let [w (java.io.StringWriter.)
         made (mapv (fn [a] (if (fresh? a) (a) a)) args)
-        tout (some-> (find-ns 'arbace.test) ns-interns (get '*test-out*))
-        r (with-bindings (cond-> {#'*out* w #'*err* w} tout (assoc tout w))
+        tvars (some-> (find-ns 'arbace.test) ns-interns)
+        tout (get tvars '*test-out*)
+        counters (get tvars '*report-counters*)
+        init (some-> (get tvars '*initial-report-counters*) deref)
+        c (when counters (ref init))
+        r (with-bindings (cond-> {#'*out* w #'*err* w} tout (assoc tout w) counters (assoc counters c))
             (try (canon (apply f made)) (catch Throwable t (canon t))))
         o (str w)
+        n (when (and c (not= @c init)) (canon @c))
         fs (keep (fn [[a m]] (when (fresh? a) (fresh-state m))) (map vector args made))]
-    (renumber (str r (when (seq o) (str " | out " (pr-str o))) (apply str (map #(str " | arg " %) fs))))))
+    (renumber (str r (when (seq o) (str " | out " (pr-str o))) (when n (str " | counted " n)) (apply str (map #(str " | arg " %) fs))))))
 
 (defn- arg-key [a]
   (cond (fresh? a) [:fresh (::fresh (meta a))]
@@ -285,6 +291,10 @@
    [["cause-message" "root-cause's getCause made getMessage" ":member \"java.lang.Throwable/getCause\"" ":member \"java.lang.Throwable/getMessage\""]
     ["line-file" "print-trace-element's line made its file" ":member \"java.lang.StackTraceElement/getLineNumber\"" ":member \"java.lang.StackTraceElement/getFileName\""]
     ["first-rest" "print-stack-trace's first made rest" "{:name \"arbace.core/first\"}" "{:name \"arbace.core/rest\"}"]]
+   "arbace.test"
+   [["pass-fail" "report :pass's counter :pass made :fail" ":datum \":pass\"" ":datum \":fail\"" 1]
+    ["predicate-pass" "assert-predicate's expansion's :pass made :fail" ":datum \":pass\"" ":datum \":fail\"" 3]
+    ["thrown-pass" "assert-expr thrown?'s expansion's :pass made :fail" ":datum \":pass\"" ":datum \":fail\"" 6]]
    "arbace.walk"
    [["pre-post-swapped" "prewalk's and postwalk's roots swapped" [":name \"arbace.walk/prewalk\"" ":name \"arbace.walk/postwalk\""]]
     ["record-test" "walk's IRecord test made IMapEntry" "{:class \"arbace.lang.IRecord\"}" "{:class \"arbace.lang.IMapEntry\"}"]
@@ -324,7 +334,12 @@
 
 (defn- root-of [^arbace.lang.Var v] (if (.hasRoot v) (.getRawRoot v) ::unbound))
 
-(defn- set-root! [^arbace.lang.Var v x] (if (identical? x ::unbound) (.unbindRoot v) (.bindRoot v x)))
+(defn- set-root!
+  "Var v's root made x (::unbound: none); a macro stays one (Var.bindRoot drops :macro, as Clojure's)."
+  [^arbace.lang.Var v x]
+  (let [mac (.isMacro v)]
+    (if (identical? x ::unbound) (.unbindRoot v) (.bindRoot v x))
+    (when mac (.setMacro v))))
 
 (defn- set-method! [^arbace.lang.MultiFn mf k f] (if (nil? f) (.removeMethod mf k) (.addMethod mf k f)))
 
@@ -384,15 +399,20 @@
   (try
     (let [lu (load t)
           snap (snapshot)
-          w (java.io.StringWriter.)
+          ;; *out* a stream's writer, as the load's is (arbace.test's *test-out* keeps it), what it gets kept
+          bs (java.io.ByteArrayOutputStream.)
+          w (java.io.OutputStreamWriter. bs)
           err (try (binding [*ns* (the-ns ns-sym) *out* w *err* w]
                      (doseq [f (:forms lu)] (f))
                      (add-outside-impls! ns-sym (:globals lu)))
                    nil
                    (catch Throwable e e))
+          ;; the globals' values before the runtime's are put back (a dynamic global is the runtime's var, CR9-37)
+          gs (into {} (for [[nm ^arbace.lang.Var v] (:globals lu)] [nm (.getRawRoot v)]))
           eff (capture! snap)]
       (when err (throw err))
-      {:globals (into {} (for [[nm ^arbace.lang.Var v] (:globals lu)] [nm (.getRawRoot v)])) :effects eff :printed (str w)})
+      (.flush w)
+      {:globals gs :effects eff :printed (String. (.toByteArray bs) "UTF-8")})
     (catch Throwable e (str (.getName (class e)) ": " (.getMessage e)))))
 
 (defn- twin-load
@@ -418,7 +438,12 @@
                         :else nil))
                 vals)))
 
-(defn- side-values [run] (expand (merge (:globals run) (into {} (for [[nm e] (:effects run)] [nm (:value e)])))))
+(defn- side-values
+  "A side's values: its globals', its effects' and their methods; an effect a multimethod's method its own (the runtime's
+  multimethod has its methods back, the run's are the effects)."
+  [run]
+  (let [ev (into {} (for [[nm e] (:effects run)] [nm (:value e)]))]
+    (merge (expand (merge (:globals run) ev)) ev)))
 
 ;; a multimethod's methods take its dispatch fn's arguments, which no :arglists names
 (def method-arglists
@@ -446,19 +471,44 @@
   "The probes' outcomes on vals (NAME to value): a vector, one text a probe."
   [vals probes]
   (clear-cwd!)
-  (mapv (fn [[nm args]]
-          (let [v (get vals nm ::missing)]
-            (cond (= v ::missing) "T missing"
-                  (nil? args) (renumber (canon v))
-                  :else (outcome v args))))
-        probes))
+  ;; *ns* a namespace made anew for each side's run: a probe that changes the current namespace (arbace.test's add-ns-meta,
+  ;; use-fixtures) starts from the same one on both sides
+  (when (find-ns 'cr9.probe) (remove-ns 'cr9.probe))
+  (binding [*ns* (create-ns 'cr9.probe)]
+    (mapv (fn [[nm args]]
+            (let [v (get vals nm ::missing)]
+              (cond (= v ::missing) "T missing"
+                    (nil? args) (renumber (canon v))
+                    :else (outcome v args))))
+          probes)))
 
-(defn- diff-count [probes c2j core]
+(defn- unstacked
+  "Outcome text t without what the stack it reads gives (CR9-37): the frames a printed trace lists (`    C.m (F:L)`), an
+  #error's frames ([C m \"F\" L]), a report's position in a source of Arbace's own (`(AFn.ae:100)`), file-position's vector;
+  the stack is the evaluator's on the core, compiled code's on c2j's."
+  ^String [^String t]
+  (-> t
+      (str/replace #"\\n +[\w$.#<>-]+\.[\w$#<>-]+ \([^()\\]*\)" "")
+      (str/replace #"\[[\w$.#<>-]+ [\w$#<>-]+ \\\"[^\"\\]*\\\" -?\d+\]" "[frame]")
+      (str/replace #"(\[frame\](\\n|\s)*)+" "[frames]")
+      (str/replace #"\(\w+\.ae:-?\d+\)" "(FILE:LINE)")
+      (str/replace #"PersistentVector\(java\.lang\.String:\"\w+\.ae\" I -?\d+\)" "PersistentVector(FILE LINE)")
+      ;; numbered again: the frames taken out had numbers of their own
+      (as-> u (let [m (atom {})
+                    id (fn [d] (or (@m d) (let [k (str "#" (inc (count @m)))] (swap! m assoc d k) k)))]
+                (str/replace u #"(__|--)#([0-9]+)" (fn [[_ sep d]] (str sep (id d))))))))
+
+(defn- diff-count
+  "The probes' outcomes compared: {:per {NAME [EQUAL DIFFERENT]} :diffs [[NAME A B ARGS] ...] :stack {NAME N}}, a probe whose
+  outcomes are the same but for the stack they read (unstacked) equal and counted in :stack (CR9-37)."
+  [probes c2j core]
   (reduce (fn [acc [[nm args] a b]]
-            (let [ok (same? nm a b)]
-              (-> acc (update-in [:per nm] (fnil update [0 0]) (if ok 0 1) inc)
-                  (cond-> (not ok) (update :diffs conj [nm a b args])))))
-          {:per (sorted-map) :diffs []}
+            (let [ok (same? nm a b)
+                  st (and (not ok) (= (unstacked a) (unstacked b)))]
+              (-> acc (update-in [:per nm] (fnil update [0 0]) (if (or ok st) 0 1) inc)
+                  (cond-> st (update-in [:stack nm] (fnil inc 0)))
+                  (cond-> (not (or ok st)) (update :diffs conj [nm a b args])))))
+          {:per (sorted-map) :diffs [] :stack (sorted-map)}
           (map (fn [[nm args] a b] [[nm args] a b]) probes c2j core)))
 
 (defn- bench
@@ -635,7 +685,7 @@
         c2j-out (outcomes c2j-vals probes)
         core-out (outcomes core probes)
         twin-out (when twin (outcomes twin probes))
-        {:keys [per diffs]} (diff-count probes c2j-out core-out)
+        {:keys [per diffs stack]} (diff-count probes c2j-out core-out)
         fails (atom 0)
         say (fn [ok msg] (when-not ok (swap! fails inc)) (println (str "   " (if ok "ok  " "FAIL") " " msg)))
         sum (fn [ts kk] (reduce + (map kk (vals ts))))
@@ -652,6 +702,9 @@
         (println (str "        the core's run printed " (count ls) " lines (c2j's load prints them not: its vars were new), first: " (first ls)))))
     (spit (str out "/forms.txt") (apply str (for [nm order :let [[e d] (per nm [0 0])]] (str nm "\t" e " equal\t" d " different\n"))))
     (spit (str out "/diffs.txt") (apply str (for [[nm a b args] diffs] (str nm " " (pr-str (mapv canon args)) "\n  c2j  " a "\n  core " b "\n"))))
+    (when (seq stack)
+      (println (str "        of them equal but for the stack they read (class stack, CR9-37): " (reduce + (vals stack)) " ("
+                    (apply str (interpose ", " (for [[nm n] stack] (str nm " " n)))) ")")))
     (doseq [nm order]
       (let [[e d] (per nm [0 0])]
         (when (or (pos? d) (zero? (+ e d))) (say false (str nm ": " e " equal, " d " different")))))
@@ -671,7 +724,7 @@
       (let [tnss (for [tf tests] (test-ns-name (renamed tf)))]
         (doseq [[tns rec] (map vector tnss recs)]
           (let [mine (into {} (filter #(.startsWith ^String (key %) (str tns "/")) tests-core))
-                got {:test (count mine) :pass (sum mine :pass) :fail (sum mine :fail) :error (sum mine :error)}]
+                got {:test (sum mine :test) :pass (sum mine :pass) :fail (sum mine :fail) :error (sum mine :error)}]
             (say (= rec got) (str "the test file " tns "'s record " (pr-str rec) ": the core's " (if (= rec got) "the same" (pr-str got))))))))
     ;; the twin: its outcomes corejrt.ae's and the reference's, probe by probe; the test files' verdicts on its values
     (when twin

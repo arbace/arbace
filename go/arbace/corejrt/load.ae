@@ -85,8 +85,8 @@
     (aset (.-slots s) nm i)
     i))
 
-(go/type loader "loader is a unit's load: its constants' values by name, its own globals' vars by name, the mode.\n"
-  (struct ^{:tag (map string any)} consts ^{:tag (map string (* lang/Var))} globals ^{:tag (slice string)} order ^bool install))
+(go/type loader "loader is a unit's load: its constants' values by name, its own globals' vars by name (the dynamic ones' names), the mode.\n"
+  (struct ^{:tag (map string any)} consts ^{:tag (map string (* lang/Var))} globals ^{:tag (slice string)} order ^{:tag (map string bool)} dynamic ^bool install))
 
 (go/type cx "cx is where an operation loads: its function's scope, the slot its region's yield writes (-1: none), its loop's
 arguments' slots (nil: outside a loop).\n"
@@ -485,6 +485,8 @@ or a :var.\n"
     (when (and (> (len xs) 3) (== (aget xs 0) (conv any (conv Sym "op"))) (== (aget xs 2) (conv any (conv Sym "unit.global-set"))))
       (let [f (parseOp x)
             nm (attrStr (.-attrs f) "name")]
+        (when (attrTrue (.-attrs f) "dynamic")
+          (aset (.-dynamic l) nm true))
         (when [(values _ seen) (aget (.-globals l) nm)] (not seen)
           (aset (.-globals l) nm nil)
           (set! (.-order l) (append (.-order l) nm)))))
@@ -492,7 +494,7 @@ or a :var.\n"
 
 (go/func Load
   "Load reads unit text s (one unit.clojure) and loads it; install: its own names the runtime's vars (interned), else each a
-var of its own, named but not interned (new Var(ns, sym), CR9-18's private globals, CR9-33). A unit the evaluator does not take is refused: the error.\n"
+var of its own, named but not interned (new Var(ns, sym), CR9-18's private globals, CR9-33), a dynamic one the runtime's (CR9-37). A unit the evaluator does not take is refused: the error.\n"
   [^string s ^bool install] :results [^{:tag (* Unit)} u ^error err]
   (defer ((fn []
             (when [p (recover)] (!= p nil)
@@ -514,14 +516,15 @@ var of its own, named but not interned (new Var(ns, sym), CR9-18's private globa
             (set! uo (addr f)))))
       (when (== uo nil)
         (fail "one unit.clojure expected, none found"))
-      (let [l (addr (lit loader :consts (make (map string any)) :globals (make (map string (* lang/Var))) :install install))]
+      (let [l (addr (lit loader :consts (make (map string any)) :globals (make (map string (* lang/Var))) :dynamic (make (map string bool)) :install install))]
         (range [_ rg (.-regions uo)]
           (collectNames l rg))
         (range [_ nm (.-order l)]
           (let [i (strings/Index nm "/")]
             (when (< i 1)
               (fail "a global's name %s is no NS/NAME" nm))
-            (if install
+            ;; a dynamic global the runtime's var even when private: a binding of its name is the one the unit's code sees (CR9-37)
+            (if (or install (aget (.-dynamic l) nm))
               (aset (.-globals l) nm (lang/RT_Var_String_String__Var (jrt/Str (subslice nm 0 i)) (jrt/Str (subslice nm (+ i 1)))))
               (aset (.-globals l) nm (lang/Var_New_Namespace_Symbol
                                        (lang/Namespace_FindOrCreate_Symbol__Namespace (lang/Symbol_Intern_String__Symbol (jrt/Str (subslice nm 0 i))))

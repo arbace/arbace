@@ -4540,7 +4540,9 @@ an interface's, the receiver's class first (nil passing), then the arguments' ca
 at the call (the diffcheck found it: arbace.core.protocols' IReduceInit coll-reduce of a nil collection and a string raised
 NullPointerException on the core, ClassCastException on c2j's code, while arbace.string/split of a nil pattern raises
 NullPointerException on both); a
-private global (the diffcheck's) named as the runtime's var of its name, not interned (CR9-33).
+private global (the diffcheck's) named as the runtime's var of its name, not interned (CR9-33); a dynamic one the runtime's var
+itself (CR9-37: arbace.test's `*report-counters*`, `*test-out*`, `report`: a binding of the name, by the check or by a test's
+expansion, is the one the unit's code reads; the unit's def of it an effect, put back after).
 
 **The diffcheck** (arbace.kernel.clojure-check), for what these namespaces do beyond defining vars:
 - **The run** (CR9-33): a unit runs with `*ns*` its namespace, as the load binds it (defprotocol's `intern *ns*`), what it prints
@@ -4564,7 +4566,16 @@ private global (the diffcheck's) named as the runtime's var of its name, not int
   own `clojure.test-clojure.*` kept), read once before any control and through no var of the namespace checked (a control's
   reader made a writer truncated it), from a copy in the namespace's directory; a file of helpers it uses (upstream's
   `clojure.test-helper`, by pin, no tests) loaded first and marked loaded. An object's identity hash in an outcome's text
-  (`#object[C 0x1f "C@1f"]`) is left out.
+  (`#object[C 0x1f "C@1f"]`) is left out. A test's :test count is its own and the nested runs' (test-fixtures' test-vars in a
+  test): a file's sum its record's.
+- **arbace.test's state** (CR9-37): each side's probes run in a namespace made anew (`*ns*`: add-ns-meta and use-fixtures change
+  the current namespace's metadata); each probe with `*report-counters*` bound to a fresh ref of the initial counts, what it
+  counted part of its outcome, as what it printed to `*test-out*`; a var's root set keeps its macro flag (Var.bindRoot drops
+  it); a multimethod's methods the run added are the side's own, not the runtime's put back.
+- **The class stack** (CR9-37): a probe whose outcomes are the same once what the stack gives is taken out (a printed trace's
+  frames, an #error's, a report's `(FILE.ae:LINE)`, file-position's vector) counts as equal and in the class `stack`, reported
+  by target: the core's frames are the evaluator's (corejrt$compile_op...), c2j's compiled code's; the test's own position
+  (`NO_SOURCE_FILE:46`) is compared.
 
 The results (2026-12-17, this host, `bin/core-kernel clojure-sample --no-twin`; the twin's run is the main host's):
 
@@ -4575,10 +4586,11 @@ The results (2026-12-17, this host, `bin/core-kernel clojure-sample --no-twin`; 
 | arbace.uuid | 3, 0 | 1, 2 | 3 | 770 (753 + 17 + 0) | 770 | no test file | 3 of 3 |
 | arbace.template | 2, 0 | 2, 0 | 2 | 2,365 (1,819 + 546 + 0) | 2,365 | no test file (arbace.test's judge its macro through `are`) | 3 of 3 |
 | arbace.stacktrace | 6, 0 | 6, 0 | 6 | 951 (878 + 73 + 0) | 951 | no test file | 3 of 3 |
+| arbace.test | 59, 0 | 43, 12 | 59 | 10,165 (9,860 + 305 + 1,022) | 10,130, and 35 class stack | 19 tests, 66 pass (records 14, 58, 0, 0 and 6, 8, 0, 0), each the same | 3 of 3 |
 | arbace.java.io | 58, 0 | 22, 6 | 124 | 46,488 (46,052 + 436 + 470) | 46,488 | 15 tests, 115 pass (record 15, 115, 0, 0), each the same | 3 of 3 |
 
 Phase 2's namespaces under the new check (each verdict and control as before; more probes, from the calls the test files make
-while they load): arbace.math 3,546, arbace.string 9,959, arbace.set 7,520, arbace.walk 3,077, cr9.sample 2,547, all equal.
+while they load): arbace.math 3,546, arbace.string 9,964, arbace.set 7,520, arbace.walk 3,077, cr9.sample 2,547, all equal.
 
 The extra probes (a namespace's own values, `extra-probes`): arbace.instant's instants (RFC 3339 texts, valid and not, read by
 its three readers and parse-timestamp; Dates, Calendars in three zones and Timestamps with nanoseconds printed by print-method
@@ -4600,9 +4612,16 @@ print-method's text's first part made nil (4). arbace.java.io: as-relative-path'
 verdict moves), make-reader's calls made make-writer's (70; four tests' verdicts, slurp's among them), the default encoding UTF-8
 made UTF-16 (12; test-as-file's). arbace.template: apply-template's zipmap made hash-map (170), the assertion `vector?` made
 `sequential?` (72), do-template's partition made partition-all (234). arbace.stacktrace: root-cause's getCause made getMessage
-(6), print-trace-element's line made its file (41), print-stack-trace's first made rest (60).
+(6), print-trace-element's line made its file (41), print-stack-trace's first made rest (60). arbace.test: report :pass's counter
+:pass made :fail (69; every test's verdict, 19), assert-predicate's expansion's :pass made :fail (247; 9), assert-expr thrown?'s
+expansion's :pass made :fail (232; can-test-thrown's).
 
-### 21.10 Decisions phase 3 adds (CR9-29 to CR9-36), not taken: what is built carries the recommended option
+arbace.test's 12 effects: the nine methods its defmethods add to `report` (dynamic, so the runtime's var, CR9-37; its defmulti,
+a defonce, keeps the runtime's MultiFn) and the roots its defs give three dynamic vars (the runtime's), each put back after the
+run; `assert-expr` and `use-fixtures` are its own multimethods, their methods probed as theirs.
+CR9-20's `:last-use` is not emitted (CR9-38).
+
+### 21.10 Decisions phase 3 adds (CR9-29 to CR9-38), not taken: what is built carries the recommended option
 
 **DECISION CR9-29: a def that is not a top-level form.**
 - (a) **Lowered where it stands** (`unit.global-set` inside the fn the analyzer makes of a top-level let, loop or try, or in any
@@ -4666,10 +4685,27 @@ made UTF-16 (12; test-as-file's). arbace.template: apply-template's zipmap made 
 - *Recommended: (a)* while c2j is the reference; (b) once the core's own back end (CR9-2) is, since registration and jrt's
   coverage are c2j's limits, not the language's.
 
+**DECISION CR9-37: arbace.test's dynamic state and the stack it reads.**
+- (a) **A dynamic global the runtime's var, the stack a class:** in the private mode a dynamic var is the runtime's own (both
+  evaluators), so the check's and a test's bindings reach the unit's code; each side's probes in a fresh namespace, the report
+  counters bound per probe and compared; outcomes that differ only in what the stack gives counted as class `stack` (35 of
+  arbace.test's probes), the rest compared byte for byte.
+- (b) Private dynamic vars, the check binding both the runtime's and the unit's: needs the unit's vars in every binding a test's
+  expansion makes, which expands to the runtime's names.
+- (c) The stack's differences left as failures, or corejrt made to push frames named as compiled code's (its fns' classes and the
+  unit's `:line`s): exact, but the evaluator's frames are not compiled code's until the core has a back end of its own (CR9-2).
+- *Recommended: (a).*
+
+**DECISION CR9-38: CR9-20's `:last-use`.**
+- (a) **Not emitted:** arbace.test's seqs (all-ns, ns-interns, a namespace's tests) are small; its runs and the test files held
+  within the probes' limits (`ulimit -v` 8 GiB, GOMEMLIMIT) on both evaluators, no retention found.
+- (b) Emitted for a local whose last use passes a lazy seq on (the head released), as CR9-20 (a) proposes.
+- *Recommended: (a) now*; (b) with the first namespace whose run holds a seq's head (CR9-20 stays open).
+
 ### 21.11 The main host's runs for phase 3 (x86_64)
 
 corejrt.ae, clojure.ae and clojure_check.ae are tools' namespaces and the twin's package changed (obj.set, the receiver's checks,
-private vars' names), so: the twin's build (`bin/core-kernel corejrt-build`) and `bin/core-kernel clojure-sample --bench` (every
+private vars' names, dynamic globals the runtime's), so: the twin's build (`bin/core-kernel corejrt-build`) and `bin/core-kernel clojure-sample --bench` (every
 namespace on the twin and corejrt.ae against c2j's, the controls on the twin); the gate's build as §21.5 names it (the Clojure suite
 on eval and AOT, `bin/diffcheck`, the java-check family, the fixpoint, programs, suite-aot-essential, oracle-go); `clojure-sample`
 and `managed-sample` on linux-amd64.
