@@ -2,7 +2,7 @@
    native-sample.nodes, raised into native-sample.core, whose integer functions the pilot runs natively. Its status is a
    checksum of every part. An argument picks a trap in a native function (d: a division by zero, o: INT_MIN / -1, s: a store
    through a null pointer, l: a load from an unmapped address) or a benchmark (b: bench's loops, a call in the innermost;
-   k: kernel's, the same work with no call). */
+   k: kernel's, the same work with no call; p: kernel's for about 2.5 s natively, CR12-P9's probe, run natively only). */
 static int table[64];
 static unsigned char bytes[300];
 static long counter = 3;
@@ -125,6 +125,7 @@ static unsigned kernel(int rounds) {
 int main(int argc, char **argv) {
   if (argc > 1 && argv[1][0] == 'b') return (int)(bench(2000) & 0x7f);
   if (argc > 1 && argv[1][0] == 'k') return (int)(kernel(4000) & 0x7f);
+  if (argc > 1 && argv[1][0] == 'p') return (int)(kernel(50000) & 0x7f);
   if (argc > 1) return trap(argv[1][0], 0);
   long s = 0;
   s += fib(15);
