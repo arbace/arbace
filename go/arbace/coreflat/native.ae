@@ -21,7 +21,8 @@
     ^{:tag int} Op
     ^{:tag uint64} Resume
     ^{:tag string} Name
-    ^{:tag bool} Call))
+    ^{:tag bool} Call
+    ^{:tag bool :doc "Yield: a back edge's poll ran out (CR12-P9): no step; Go reaches a safe point and resumes the code.\n"} Yield))
 
 (go/type nativeFn "nativeFn is one code command's native function: its index, its integer registers' count, the body's offset, its words\nand their forms, its exits; once mapped, its entry; its runs' counts.\n" (struct
     ^{:tag int} Fn
@@ -35,6 +36,7 @@
     ^{:tag entryFn} entry
     ^{:tag int64} Entries
     ^{:tag int64} Steps
+    ^{:tag int64} Yields
     ^{:tag (slice int64)} counts
     ^{:tag bool :doc "checked: its words checked by the decoder (at its first entry); bad: they failed, the evaluator runs it\n"} checked
     ^{:tag bool} bad))
@@ -45,6 +47,12 @@
     ^{:tag (slice (* nativeFn))} used))
 
 (go/var ^{:tag (* NativeImage) :doc "Native, when set (tools/flatrun --native), is the image whose functions replace their commands' bodies.\n"} Native)
+
+(go/const ^{:doc "pollBudget is the back edges a native function runs between two yields to Go (CR12-P9 (a), BACKEND-PILOT.md §14): at the\npilot's 2 to 8 ns a back edge, 0.1 to 0.5 ms between safe points, near Go's own preemption tick (10 ms) at its finest\nand a cost under 0.1 % (§14's measurement).\n"} pollBudget 65536)
+
+(go/var ^{:tag uint64 :doc "PollBudget is the countdown each entry starts from: pollBudget (tools/flatrun --native-poll-budget sets another, the\nprobe's control).\n"} PollBudget pollBudget)
+
+(go/var ^{:tag bool :doc "YieldGosched: a yield calls runtime.Gosched (tools/flatrun --native-yield return clears it, the probe's\ncomparison).\n"} YieldGosched true)
 
 (go/func ParseNative "ParseNative reads a native image's text.\n" [^string text] :results [(* NativeImage) error]
   (let [im (addr (lit NativeImage :Fns (lit (map int (* nativeFn)))))
@@ -76,7 +84,7 @@
             (let [(values code _) (strconv/Atoi (aget fs 1))
                   (values op _) (strconv/Atoi (aget fs 3))
                   (values res _) (strconv/ParseInt (aget fs 4) 10 64)]
-              (set! (.-Exits cur) (append (.-Exits cur) (lit nativeExit :Code code :Ret (== (aget fs 2) "ret") :Op op :Resume (conv uint64 res) :Name (aget fs 5) :Call (strings/HasPrefix (aget fs 5) "core.call"))))))
+              (set! (.-Exits cur) (append (.-Exits cur) (lit nativeExit :Code code :Ret (== (aget fs 2) "ret") :Op op :Resume (conv uint64 res) :Name (aget fs 5) :Call (strings/HasPrefix (aget fs 5) "core.call") :Yield (== (aget fs 2) "yield"))))))
           (case ["end"]
             (when (== cur nil)
               (return nil (fmt/Errorf "native: line %d: end" (+ i 2))))
@@ -103,6 +111,36 @@
         (return (fmt/Sprintf "decode: word %d's form %s: %s" i (aget (.-Forms f) i) gr)))
       (when (!= (.Key d) (.Key g))
         (return (fmt/Sprintf "decode: word %d %08x is not its form %s: %s, the form's %s" i w (aget (.-Forms f) i) (.Key d) (.Key g))))))
+  (return ""))
+
+(go/func branchOff "branchOff is a direct branch form's offset (b, bl, b.COND, cbz, cbnz, tbz, tbnz: its last operand), ok false for\nany other form.\n" [^string form] :results [int64 bool]
+  (let [h (strings/TrimPrefix form "(")]
+    (when [i (strings/Index h " ")] (>= i 0)
+      (set! h (subslice h 0 i)))
+    (when (not (or (== h "b") (== h "bl") (strings/HasPrefix h "b.") (== h "cbz") (== h "cbnz") (== h "tbz") (== h "tbnz")))
+      (return 0 false))
+    (let [j (strings/LastIndex form "(imm ")]
+      (when (< j 0)
+        (return 0 false))
+      (let [(values n err) (strconv/ParseInt (strings/TrimRight (subslice form (+ j 5)) ")") 10 64)]
+        (return n (== err nil))))))
+
+(go/func checkPolls "checkPolls is the poll's check (CR12-P9 (a)): every backward branch of the function is a poll's, subs x26, x26, #1, then\nb.ne to its target, then movz x0, #CODE and ret, CODE a yield exit resuming at the target. The forms are the words (checkWords\nruns first), so a back edge without its poll is refused, its function run on the evaluator.\n" ^string [^{:tag (* nativeFn)} f]
+  (let [fs (.-Forms f)]
+    (range [i form fs]
+      (let [(values off ok) (branchOff form)]
+        (when (or (not ok) (> off 0))
+          (continue))
+        (let [target (+ (conv int64 (* 4 i)) off)
+              code -1]
+          (when (or (not (strings/HasPrefix form "(b.ne ")) (== i 0) (> (+ i 2) (- (len fs) 1))
+                    (!= (aget fs (- i 1)) "(subs (reg x26) (reg x26) (imm 1))") (!= (aget fs (+ i 2)) "(ret)"))
+            (return (fmt/Sprintf "poll: word %d %s, a back edge to %d, without its poll" i form target)))
+          (when [(values n err) (fmt/Sscanf (aget fs (+ i 1)) "(movz (reg x0) (imm %d))" (addr code))] (or (!= err nil) (!= n 1))
+            (return (fmt/Sprintf "poll: word %d %s: its yield is %s" i form (aget fs (+ i 1)))))
+          (let [k (- code 2)]
+            (when (or (< k 0) (>= k (len (.-Exits f))) (not (.-Yield (aget (.-Exits f) k))) (!= (conv int64 (.-Resume (aget (.-Exits f) k))) target))
+              (return (fmt/Sprintf "poll: word %d %s: exit %d is not a yield resuming at %d" i form code target))))))))
   (return ""))
 
 (go/method Prepare "Prepare maps every function's words in one region and checks the convention by a self-test (a function that fails\nis refused, the report says why); each function's words are checked by the decoder when it is first entered (nativeBody.Run).\n" [^{:tag (* NativeImage)} im]
@@ -148,7 +186,7 @@
       (let [by (make (map string int64))
             ks (lit (slice string))]
         (range [i x (.-Exits f)]
-          (when (> (aget (.-counts f) i) 0)
+          (when (and (> (aget (.-counts f) i) 0) (not (.-Yield x)))
             (let [kk (.-Name x)]
               (when (.-Ret x)
                 (set! kk (+ kk "(ret)")))
@@ -158,7 +196,7 @@
         (let [d (lit (slice string))]
           (range [_ kk ks]
             (set! d (append d (fmt/Sprintf "%s %d" kk (aget by kk)))))
-          (.WriteString b (fmt/Sprintf "%d\t%s\tnative\t%d words, %d exits; %d entries, %d steps (%s)\n" (.-Fn f) (.-Name f) (len (.-Words f)) (len (.-Exits f)) (.-Entries f) (.-Steps f) (strings/Join d ", "))))))
+          (.WriteString b (fmt/Sprintf "%d\t%s\tnative\t%d words, %d exits; %d entries, %d steps (%s); %d yields\n" (.-Fn f) (.-Name f) (len (.-Words f)) (len (.-Exits f)) (.-Entries f) (.-Steps f) (strings/Join d ", ") (.-Yields f))))))
     (return (.String b))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -184,6 +222,8 @@
   (let [pre (preorder (.-Regions o) nil)
         steps (make (slice step) (len pre))]
     (range [_ x (.-Exits f)]
+      (when (.-Yield x)
+        (continue))
       (when (or (< (.-Op x) 0) (>= (.-Op x) (len pre)) (!= (.-Name (aget pre (.-Op x))) (.-Name x)))
         (.refuse im f (fmt/Sprintf "exit %d: operation %d is not %s" (.-Code x) (.-Op x) (.-Name x)))
         (return s))
@@ -217,12 +257,15 @@
         p (.-P (.-T fr))
         m (.-M p)
         ;; the context on the goroutine's stack: Go runs nothing between taking its address and the native code's use of it
-        ^{:tag (array 16 uint64)} env (zero (array 16 uint64))]
+        ^{:tag (array 17 uint64)} env (zero (array 17 uint64))]
     (when (not (.-checked f))
       (set! (.-checked f) true)
-      (when [why (checkWords f)] (!= why "")
-        (set! (.-bad f) true)
-        (.refuse Native f why)))
+      (let [why (checkWords f)]
+        (when (== why "")
+          (set! why (checkPolls f)))
+        (when (!= why "")
+          (set! (.-bad f) true)
+          (.refuse Native f why))))
     (when (.-bad f)
       (return (.Run (.-eval b) fr)))
     (inc! (.-Entries f))
@@ -234,6 +277,7 @@
     (aset env 15 (conv uint64 (.-Body f)))
     (windows (subslice env 0) m)
     (while true
+      (aset env 16 PollBudget)
       (let [code ((.-entry f) (conv uintptr (conv unsafe/Pointer (addr (aget env 0)))))]
         (runtime/KeepAlive fr)
         (runtime/KeepAlive env)
@@ -242,6 +286,15 @@
             (return ci/CNext))
           (case [1]
             (return ci/CReturn)))
+        (let [x (addr (aget (.-Exits f) (- (conv int code) 2)))]
+          ;; a yield (CR12-P9): back in Go, a safe point; Gosched lets a stop-the-world or another goroutine in (§14: returning
+          ;; alone leaves too short a window in Go for the preemption signal to find)
+          (when (.-Yield x)
+            (inc! (.-Yields f))
+            (when YieldGosched
+              (runtime/Gosched))
+            (aset env 15 (.-Resume x))
+            (continue)))
         (let [x (addr (aget (.-Exits f) (- (conv int code) 2)))
               st (aget (.-steps b) (.-Op x))]
           (inc! (.-Steps f))

@@ -6,6 +6,10 @@
 // --mutate names one of coreflat's negative controls (coreflat.Mutate): the evaluator's definitions changed one way.
 // --native IMAGE (CR12's pilot, doc/core/BACKEND-PILOT.md): the image's functions (arbace.kernel.native's) checked by a64i's decoder,
 // mapped and run as their code commands' bodies, the rest evaluated; --native-report FILE writes each function's verdict and runs.
+// CR12-P9's probe (BACKEND-PILOT.md §14): --gc-probe runs, beside the program, a goroutine calling runtime.GC() every 20 ms and
+// one ticking every millisecond, and writes on the standard error their longest wait; --native-poll-budget N sets the back
+// edges' countdown (coreflat.PollBudget; a huge one disables the poll, the control), --native-yield return a yield without
+// runtime.Gosched.
 package main
 
 import (
@@ -13,7 +17,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"runtime/debug"
+	"strconv"
+	"sync/atomic"
+	"time"
 
 	"arbace/ci"
 	_ "arbace/cix86" // functions of machine code run on x86i (queue 522c), as tools/cirun
@@ -33,8 +41,28 @@ func main() {
 	args := os.Args[1:]
 	nodes, env := false, false
 	native, report := "", ""
-	for len(args) > 0 && (args[0] == "--nodes" || args[0] == "--env" || args[0] == "--mutate" || args[0] == "--native" || args[0] == "--native-report") {
+	gcProbe := false
+	for len(args) > 0 && (args[0] == "--nodes" || args[0] == "--env" || args[0] == "--mutate" || args[0] == "--native" || args[0] == "--native-report" ||
+		args[0] == "--gc-probe" || args[0] == "--native-poll-budget" || args[0] == "--native-yield") {
 		switch args[0] {
+		case "--gc-probe":
+			gcProbe = true
+		case "--native-poll-budget":
+			if len(args) < 2 {
+				internal(nil, "--native-poll-budget: no number")
+			}
+			n, err := strconv.ParseUint(args[1], 10, 64)
+			if err != nil || n == 0 {
+				internal(nil, "--native-poll-budget: %q", args[1])
+			}
+			coreflat.PollBudget = n
+			args = args[1:]
+		case "--native-yield":
+			if len(args) < 2 || (args[1] != "return" && args[1] != "gosched") {
+				internal(nil, "--native-yield: return or gosched")
+			}
+			coreflat.YieldGosched = args[1] == "gosched"
+			args = args[1:]
 		case "--nodes":
 			nodes = true
 		case "--env":
@@ -59,7 +87,7 @@ func main() {
 		args = args[1:]
 	}
 	if len(args) < 1 {
-		internal(nil, "usage: flatrun [--nodes] [--env] [--mutate M] [--native IMAGE [--native-report FILE]] FILE [ARG...]")
+		internal(nil, "usage: flatrun [--nodes] [--env] [--mutate M] [--native IMAGE [--native-report FILE] [--native-poll-budget N] [--native-yield return|gosched]] [--gc-probe] FILE [ARG...]")
 	}
 	text, err := os.ReadFile(args[0])
 	if err != nil {
@@ -135,8 +163,15 @@ func main() {
 		internal(out, "no entry")
 	}
 	argv := append([]string{"a.out"}, args[1:]...)
+	var probeDone func()
+	if gcProbe {
+		probeDone = startGCProbe()
+	}
 	status, fault := p.RunMain(start, entry, argv)
 	out.Flush()
+	if probeDone != nil {
+		probeDone()
+	}
 	if report != "" && coreflat.Native != nil {
 		os.WriteFile(report, []byte(coreflat.Native.ReportText()), 0o644)
 	}
@@ -144,4 +179,50 @@ func main() {
 		fmt.Fprintln(os.Stderr, "flatrun: fault:", fault)
 	}
 	os.Exit(status)
+}
+
+// startGCProbe starts CR12-P9's probe: a goroutine allocating and calling runtime.GC() every 20 ms, timing each, and one ticking
+// every millisecond, keeping its longest gap; the function it returns stops both and writes the result on the standard error.
+func startGCProbe() func() {
+	var stop atomic.Bool
+	var gcs, gcMax, gcSum, gapMax atomic.Int64
+	done := make(chan struct{}, 2)
+	var sink []byte
+	go func() {
+		for !stop.Load() {
+			sink = make([]byte, 1<<20)
+			t := time.Now()
+			runtime.GC()
+			d := int64(time.Since(t))
+			gcs.Add(1)
+			gcSum.Add(d)
+			if d > gcMax.Load() {
+				gcMax.Store(d)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		_ = sink
+		done <- struct{}{}
+	}()
+	go func() {
+		last := time.Now()
+		for !stop.Load() {
+			time.Sleep(time.Millisecond)
+			now := time.Now()
+			if g := int64(now.Sub(last)); g > gapMax.Load() {
+				gapMax.Store(g)
+			}
+			last = now
+		}
+		done <- struct{}{}
+	}()
+	t0 := time.Now()
+	return func() {
+		run := time.Since(t0)
+		stop.Store(true)
+		<-done
+		<-done
+		fmt.Fprintf(os.Stderr, "flatrun: gc-probe: run %.3f s; %d GCs, the longest %.3f s, in all %.3f s; a 1 ms ticker's longest gap %.3f s\n",
+			run.Seconds(), gcs.Load(), time.Duration(gcMax.Load()).Seconds(), time.Duration(gcSum.Load()).Seconds(), time.Duration(gapMax.Load()).Seconds())
+	}
 }
