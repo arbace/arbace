@@ -3407,12 +3407,22 @@ every operation live in both, in the same block in both, keeps its order against
   (go/arbace/js/rt/coro.ae): the prompt's region is the pulled sequence's body on its own coroutine, a capture-then-abort
   (a suspend) its `yield`, a resume its `next`, the coroutine released by `stop` (its stack unwound by a recovered panic)
   when its continuation is collected (`runtime.AddCleanup`) or the run ends. No runtime patch (the survey's CRS7 (b) asked
-  for one; jsi showed none is needed). A suspended continuation holds a goroutine (a few KB): measured before CR11 moves
-  OCaml's fibers off oi's goroutines.
+  for one; jsi showed none is needed). Its costs, measured on the evaluator's route (queues 704 and 711, §19.8 "The one-shot
+  route measured"; arm64, GOMAXPROCS 2): a suspended continuation holds a Go coroutine, **10.0 KB with nothing between its
+  prompt and its capture** (1.9 KB of heap, an 8 KB stack of the evaluator's own Go frames) and **~1.4 KB more a core frame
+  between them** (37.8 KB at 20), 1.45x an oi fiber; a suspend-and-resume round trip costs **0.54-0.59 µs with one live
+  fiber and 1.2 µs among 100,000** (iter.Pull's own switch 26 ns, a goroutine hand-off's 103 ns: the rest is the
+  evaluator's prompt, capture, abort and resume), 2.1x faster than oi's effects up to 1,000 live fibers, 1.3x at 100,000,
+  and no CPU beside the wall time; a handler entered and left (a prompt whose region captures nothing) **0.39 µs**, its
+  coroutine taken from a pool (1.6 µs before queue 711, two thirds of it a new coroutine's stack growing). The bounds CR11's
+  OCaml slice carries (704-1): a round trip ≤ 0.6 µs at few fibers and ≤ 1.3 µs at 100k, about 100k shallow live fibers a
+  GiB. amd64's figures are owed by the main host (§19.8).
 - **Compiled, multi-shot** runs as `arbace.scheme.aot` runs `call/cc` today: a non-tail call's continuation a function of the
   values live after it, pushed as a heap frame before the call (si's `PushGo`), so a capture copies a list of heap frames and
   a resume reinstates them, as often as asked. The evaluator's is si's heap frames. Only Scheme and Haskell (`control0#`)
-  need it; everything `:one` takes the coroutine route.
+  need it; everything `:one` takes the coroutine route. The evaluator's heap route (also `--one-shot heap`, its control)
+  holds 616 B a shallow suspended continuation and 3.8 KB at 20 frames, and since queue 711 keeps nothing a resume (it kept
+  ~650 B a resume of a live one-shot generator before, CR7-OS1).
 - **A capture across Go** (a continuation captured inside a Go primitive's callback, si's `Unimplemented`) stays refused, a
   recorded class, in both routes.
 
@@ -3660,7 +3670,10 @@ surface, `go/arbace/scm/core.ae` (the frames read and set, a barrier told apart,
   further out passes through each coroutine between, and a resume drives the outermost, each driving the next. A coroutine
   whose prompt received an abort with no capture of it pending is stopped at once, and every one left when the run ends
   (`ReleaseCoroutines`); a stop unwinds its stack by a recovered panic, its run installed meanwhile. `--one-shot heap` puts
-  every tag on the heap route: the two routes give the same output on the samples.
+  every tag on the heap route: the two routes give the same output on the samples. Since queue 711 the Go coroutines are
+  pooled (CR7-OS2, below): a prompt's coroutine (`coro`: its run, its captures, its end) runs on a worker, one `iter.Pull`
+  whose body runs regions one after another, and a worker whose region ended goes back to a pool of at most 64 with its
+  stack grown; each region keeps a `coro` of its own, so a continuation of an ended region still traps.
 - *One shot* (CR7-C5): a `:one` continuation resumed a second time traps ("a one-shot continuation resumed twice", status 72),
   on both routes, wherever the continuation went (the checker refuses the shapes it can see, §19.3).
 - *lazy*: `lazy.thunk` is si's promise of its region (`scm.Promise`), `lazy.value` a written one, `lazy.force` si's rule: a
@@ -3713,7 +3726,9 @@ composable resume): a `dc.wind` inside such a segment, left normally after the r
 (the capture's), not the copy; Scheme's lowering resumes only at its prompt (no rebase), and no crop lowers that shape yet. A
 one-shot continuation is resumed into the frames its abort left from: resumed after its capture's region returned, or across
 a Go primitive's callback, it traps. A capture across a Go primitive's callback stays si's refused class on both routes. A
-one-shot continuation whose coroutine ended (an escape left it, or it was stopped) traps when resumed. The evaluator runs
+one-shot continuation whose coroutine ended (an escape left it, or it was stopped) traps when resumed. A `:multi` generator
+built on a prompt a next (no crop lowers one: Scheme's captures reach the form's prompt) keeps every resumed frame while it
+lives on the heap route, since its continuations are never used up (CR7-OS1's bound). The evaluator runs
 what §19.6 lowers and the operations of `managed-oneshot.core`; `scf.loop`, `scf.for`, `scf.break` and the managed dialect's
 operations no lowering emits yet are refused ("the evaluator has no step for ...").
 
@@ -3846,6 +3861,126 @@ with si's stdout and status and srfi's `--step 3` (569 checks) where a commit to
   every 32): no addition to si's surface, but `enter` and `clauseNode.Run` were 18 % of ntakl's full run (fe9a0acbe's
   profile).
 - *Recommended: (a)*. Carried: (a).
+
+#### The one-shot route measured (queue 704), and its follow-ups (queue 711, 2026-12-17, branch oneshot-fu-711-1217 from a7f9efc25, this host: arm64, light runs)
+
+§19.3 asked what a suspended continuation costs before CR11 moves OCaml's fibers off oi's goroutines. Queue 704 measured it
+(its report, reports/704-one-shot-measurement.md in the queue's record; the probes `tools/oneshot/`: `oneshot.sh build`,
+`run`, `analyze.py`'s tables); queue 711 fixed the two defects it found and measured again. The probes run one program a
+route with four experiments: **switch** (one generator, M suspend-and-resume round trips), **rr** (N generators live,
+rounds over all of them), **mem** (N generators left suspended at their first yield; D nested non-tail frames between the
+prompt and the yield), **enter** (M prompts entered and left, nothing captured: a handler that performs nothing). The routes:
+Go alone (`gofib`: `iter.Pull`, a goroutine and an unbuffered channel, oi's hand-off with its lock), the core's evaluator
+on the one-shot route (cr7-coro: `gen-core.py`'s units, a yield a `:one` capture whose region aborts with `%k`, a next a
+prompt around a tail resume, run by `probe`, managedrun's main with a measure) and on the heap route (cr7-heap:
+`--one-shot heap`), oi's effects (`gen.ml`: `match_with`, `perform`, `continue`) and si's `call/cc` (`gen.sps`). Each timing
+the least of 5 runs interleaved (run r of every configuration before run r+1 of any), its CPU beside, each timed loop ≥ 1 s,
+memory the median of 3 (Go's heap after two collections and its stacks, over N); GOMAXPROCS 2, `taskset -c 0-3`, an 8 GiB
+address-space limit, GOMEMLIMIT 6GiB.
+
+**704's comparison** (20:12Z-20:27Z, the host's 1-minute load 2.1-5.3 from other agents; a round trip in ns, a fiber's
+heap and stacks; oi's fiber its RSS, its stacks outside Go's heap):
+
+| experiment | go-pull | go-chan | oi | cr7-coro | cr7-heap | si |
+|---|---|---|---|---|---|---|
+| switch, 1 fiber | 52 | 207 | 1,234 | 587 | 1,232 (672 B kept a round trip) | 519 |
+| rr, 1,000 live | 60 | 219 | 1,416 | 678 | 795 (652 B kept) | 593 |
+| rr, 10,000 live | 88 | 250 | 1,706 | 952 | 795 (648 B kept) | 546 |
+| rr, 100,000 live | 149 | 313 | 1,592 | 1,207 | 916 (648 B kept) | 582 |
+| a suspended fiber, depth 0 | 3.6 KB | 3.8 KB | 6.7-7.2 KB | 10.1 KB | 616 B | 744 B |
+| a suspended fiber, depth 20 | 9.7 KB | 9.9 KB | 25.6-27.2 KB | 37.8 KB | 3.8 KB | 3.3 KB |
+| a handler entered and left | 182 | 282 | 1,179 | 1,622 | 114 | - |
+
+So the one-shot route answers §19.3 (704-1 (a)): 2.1x oi's speed from 1 to 1,000 live fibers, 1.8x at 10,000, 1.3x at
+100,000, no CPU beside the wall time (oi's hand-off wakes a second P: +20 % CPU), 1.45x oi's memory a fiber; its switch is
+9 % of its round trip (the evaluator's prompt, capture, abort and resume: 17 allocations, 824 B). It scales with the live
+fibers (1.7x from 1 to 100,000: cold stacks), never with the switches, and keeps nothing a switch. OCaml's testsuite's
+largest, evenodd.ml (50,000 handlers live), took 327 MB on oi; ~0.5 GB on the route by the mem rows (not run: nothing lowers
+OCaml onto the core yet). It found two defects:
+
+- **The heap route kept ~650 B a resume** while a one-shot generator lived (672 MB after 1M resumes, freed when it died).
+  The chain (queue 711): each next pushes a prompt frame on the loop's frames; the new capture's continuation reaches that
+  prompt frame, whose `Next` is the frame that resumed it (`resumeCall` of the next's prompt), whose function frame holds the
+  record of the continuation before (the loop's slots, a cell's value read into one alike), and so back to the first
+  resume. A `:one` continuation now lets its frames go once used (`resumeK`; a second resume traps before it reads them):
+  the chain stops at the first used continuation (CR7-OS1 (a)). si's `call/cc` generator keeps nothing: its continuations
+  are whole (no prompt a next), its frames bottom out at the first call, and each next's return continuation is replaced in
+  its variable; nor does `gen.sps` lowered onto the core (its captures `:multi` to the form's prompt, a frame that does not
+  move). The same unit with `:shots :multi` still keeps 672 B a resume (its continuations are never used up: §19.8's bound).
+- **A handler cost 1.6 µs**, two thirds of it growing a new coroutine's stack (`runtime.newstack`, `copystack`: 2 KB to
+  8 KB for the evaluator's frames): the coroutines are now pooled (CR7-OS2 (a), above).
+
+**711's runs.** The pool: 22:03Z-22:06Z, load 0.93-1.54, before and after in one interleaving (cr7-coro0 is a314ba28d's
+probe, before the pool), and the heap route fixed in the same runs. The heap route's fix: a7f9efc25's probe against
+a314ba28d's, 1M round trips, 5 runs interleaved at 21:57Z, load 1.90-2.30 (the switch and rr 1,000 rows' first figures; the
+heap route's other "before" figures are 704's, at its load):
+
+| experiment | cr7-coro before the pool | cr7-coro pooled | cr7-heap before the fix | cr7-heap fixed |
+|---|---|---|---|---|
+| switch, 1 fiber | 534 ns, 0 B kept | 538 ns, 0 B | 1,186 ns, 672 B kept (21:57Z; fixed then 427 ns, 0 B) | 409 ns, 0 B |
+| rr, 1 live | 675 | 681 | 1,550 (704) | 529 |
+| rr, 1,000 live | 619 | 623 | 785, 652 B kept (21:57Z; fixed then 447 ns, 0 B) | 430, 0 B |
+| rr, 10,000 live | 870 | 885 | 795 (704) | 439 |
+| rr, 100,000 live | 1,140 | 1,161 | 916 (704) | 529 |
+| a suspended fiber, depth 0 | 10,049 B (made in 4.6 µs) | 10,034 B (4.9 µs) | 616 B | 616 B (0.32 µs) |
+| a suspended fiber, depth 20 | 37,830 B | 37,814 B | 3,816 B | 3,816 B (1.7 µs) |
+| a handler entered and left | 1,542 ns | **393 ns** | 114 ns (704) | 105 ns |
+
+The pool takes a handler from 1,542 to 393 ns (3.9x) and changes nothing else: a round trip is a generator's own coroutine
+driven again, and a suspended fiber never frees its worker (its creation 5 % slower: a look into the pool, the region's job a
+closure). The heap route without its chain is 2.8x faster a round trip (the collector no longer marks a million frames) and now
+under the coroutine route at every N, 16x smaller a fiber and 3.7x cheaper a handler; the compiled route stays iter.Pull's
+(§19.3: Go's own stack, no frames on the heap), so 704-1's comparison stands for what the AOT will run, and the evaluator's
+choice of route is left to the user (704-1 (b) is cheaper now on this host).
+
+**The checks** (tools/oneshot, by hand, not in the gate; CR7-OS3): `oneshot.sh retain [M]` resumes one generator 1M times while
+it lives and requires the live heap flat (< 16 B a resume) on the heap route, its cell variant (`gen-core.py switchc`), the
+coroutines, si and `gen.sps` lowered onto the core, and its negative control (`PROBE_CONTROL=keep-used`) to keep > 256 B: 21:57Z
+(a314ba28d) and 22:02Z (with the pool) 6 judged, 0 failed (0.0 B a resume each; the control 672 B). `oneshot.sh pool` runs
+`gen-core.py pool` (region A captures `:one` into a cell and ends, its worker pooled; region B and a prompt nested in it end; a
+generator starts on a pooled worker; A's continuation resumed): pooled and not, `1 3 0` and the trap "a one-shot continuation
+whose coroutine has ended"; its negative control (`PROBE_CONTROL=pool-share`: the pooled worker's next region given the last
+region's `coro`) drives the generator instead and traps elsewhere: 22:07Z 3 judged, 0 failed. The core's checks after each
+commit (a314ba28d: 21:58:08Z-21:58:56Z; a21e13efa: 22:07:09Z-22:07:48Z): `check` (12 samples, 2 pairs, 46 controls), `enc` (69),
+`units` (12), `control` (11), `scheme-sample` (11), `managed-sample` (10), `bound` (18), `bound-sample`, and `scheme --corpus
+check --run --step 10` (6 of 6 with si's stdout and status, regressions none), 0 failed. No dialect's definitions changed (no
+version raised).
+
+**The main host's runs** (x86_64), owed: in a checkout of this branch, quiet (the big-job lock held),
+`tools/oneshot/oneshot.sh build`, then `bin/heavy-lock tools/oneshot/oneshot.sh run .tmp/oneshot/runs-amd64` (704's
+experiments, ~30 minutes here) and `python3 tools/oneshot/analyze.py .tmp/oneshot/runs-amd64`; the pool's before and after
+by `run.py`'s route cr7-coro0 (`ONESHOT_PROBE0` a probe built at a314ba28d, or the probe's `PROBE_CONTROL=no-pool`); then
+`oneshot.sh retain` and `oneshot.sh pool`. The bounds are relative (route against oi, coroutine against heap, before against
+after), so they hold on amd64 if its ratios do.
+
+**DECISION CR7-OS1: the heap route's retention a resume** (704-4).
+- (a) **A used `:one` continuation's frames let go** (`resumeK` clears `top` and `p` once `resumeArgs` counted the use; a
+  second resume traps before reading them): the chain stops at the first used continuation; `:multi` unchanged.
+- (b) The prompt frame's link cut when its region returns (`promptFrame` clearing `Next`): `:multi` too, but si's own
+  continuations (a `call/cc` of si's taken inside the region) re-enter through that link, so multi-shot re-entry would break.
+- (c) A capture copies its frames (the continuation shares nothing with the live frames): every capture pays a copy si's
+  never pays.
+- (d) Leave it, a bound of the control route.
+- *Recommended: (a)*: one test a resume, the one-shot rule's own consequence; (b) and (c) are the remedies if a crop lowers
+  a `:multi` generator on a prompt a next. Carried: (a).
+
+**DECISION CR7-OS2: a handler's coroutine** (704-3).
+- (a) **Workers pooled**: a Go coroutine runs prompts' regions in a loop, a region's end a suspension, a worker whose region
+  ended kept for the next prompt (at most 64, the rest stopped; a worker left by a panic or a stop never pooled), each region
+  a `coro` of its own.
+- (b) Finished `coro`s reused whole, a generation count in each continuation to tell a stale one: one allocation fewer, but
+  every continuation's check rests on the count (`pool-share`, the control, shows what a missing check does).
+- (c) GODEBUG `adaptivestackstart=1` (704: -20 %): process-wide, and the new stack still grows.
+- (d) An unbounded pool: idle workers hold up to 32 KB of stack each after deep regions.
+- *Recommended: (a)*: 3.9x on a handler, the rest unchanged, the identity of a region kept by construction. Carried: (a).
+
+**DECISION CR7-OS3: where the retention and the pool's checks live.**
+- (a) **tools/oneshot** (`oneshot.sh retain`, `oneshot.sh pool`, `ControlKeepUsed`, `ControlNoPool` and `ControlPoolShare`
+  set by the probe's `PROBE_CONTROL`): by hand with the measurements, not in the gate.
+- (b) Rows of `bin/core-kernel managed-sample` (the pool's unit and its control through `MANAGEDRUN_CONTROL`; the retention
+  through a measure primitive in managedrun): in the gate with CR7's checks, managed-sample's count raised.
+- *Recommended: (a)* for this night's branch (managed-sample's record unchanged); (b) is cheap (seconds) and the stronger
+  guard once the user wants it. Carried: (a).
 
 ## 20. CR8: the boundary dialect, and bzip2's bridge rewritten on it
 
