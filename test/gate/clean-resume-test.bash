@@ -20,9 +20,10 @@
 #  7. control: the builds loop as it was (a failed build ends the gate) stops at b2: no check ran, the record :stopped
 #  8. --only failed on the record of 6: b2 and b3 rebuilt, b1 not; c1 and c3 rerun, c0 and c2 skipped on their clean
 #     passes; and --only c3 makes b2 too, the build b3 needs (gate.clean's builds closed over the builds' :needs since GM-3 (b))
-# A signal to the clean run (the review of 2026-12-17, G1):
+# A signal to the clean run (the review of 2026-12-17, G1 and the chains):
 #  9. TERM, HUP and INT to the run's whole process group: the launcher (clean_inner_run) goes on and copies the record and
 #     the logs, the inner gate's trap writes to its end through tee; control: the pipeline as it was copies nothing
+# 10. a stopped inner gate stops its background chains and steps (clean_stop); control: without that kill they outlive it
 # Seconds, no build, no gate run. Usage: test/gate/clean-resume-test.bash
 # needs: exe (gate.clean on stage 0)
 set -u
@@ -82,7 +83,7 @@ inner() {  # inner LOGS COMMIT BODY...
   (
     root=$here; . "$here/bin/lib/tools.bash"; . "$here/bin/lib/mem-floor.bash"
     mem_of() { sed -n "s/.*:$2 \([0-9.]*\).*/\1/p" "$logs/$1.mem" 2>"$logs/mem-of.err"; }
-    . "$t/block.bash"
+    . "${inner_block:-$t/block.bash}"
     logs=$lg full= mode=essential status=0 commit=$c start=$(date +%s) GATE_HEAVY_CMD=env lane_rule= sampler_pid=999999999
     export GATE_CLEAN_INNER=1 GATE_CLEAN_TAG=toy GATE_MEM_BUDGET_GIB=52
     declare -A key=([c0]=k0 [c1]=k1 [c2]=k2) kind=([makefile]=always [b1]=build [b2]=build [c0]=check [c1]=check [c2]=check) memgib=()
@@ -295,6 +296,26 @@ d=$t/sig-old-TERM; sig_run "$t/block-old.bash" "$d" TERM
 d=$t/sig-old-HUP; sig_run "$t/block-old.bash" "$d" HUP
 [ ! -f "$d/launcher-end" ] && ok "control: and with SIGHUP (the inner trap $( [ -f "$d/trap-end" ] && echo ended || echo 'died before its end'))" \
   || no "control HUP: the old launcher copied ($(ls "$d" | tr '\n' ' '))"
+
+# ---- 10. a stopped inner gate stops its background chains (the review of 2026-12-17: a TERM to its PID alone left them
+# running, the big lock's slot and tee's pipe held): run A's stop again, with a chain (a subshell and its step) and a step in
+# the background; clean_stop leaves neither alive. Control: the block less that kill leaves both
+alive() { local p; for p in "$@"; do kill -0 "$p" 2>/dev/null && echo "$p"; done; }
+chains_stop() {  # chains_stop LOGS COMMIT: run A's stop with a chain and a step in the background; prints those still alive
+  local lg=$1; plan_logs "$lg" 0; outcomes "$lg" makefile=0 b1=0
+  inner "$lg" "$2" 'eval "$trap_now"; (sleep 31; :) & echo $! > "$logs/chain.pid"; sleep 32 & echo $! > "$logs/step.pid"; sleep 0.3
+    kill -TERM $BASHPID; sleep 5' > "$lg.out" 2>&1
+  sleep 0.3
+  alive "$(cat "$lg/chain.pid")" "$(cat "$lg/step.pid")" $(pgrep -P "$(cat "$lg/chain.pid")" 2>/dev/null)
+}
+J=$t/lr/jjjj.logs/gate; lv=$(chains_stop "$J" jjjj)
+[ -f "$J/clean-record.edn" ] && [ -s "$J/chain.pid" ] && [ -s "$J/step.pid" ] && [ -z "$lv" ] \
+  && ok "a stopped inner gate: its record written, its background chain and step stopped" || no "the chains stopped: alive '$lv', $(cat "$J.out")"
+[ -z "$lv" ] || kill $lv 2>/dev/null
+grep -v 'kill -TERM $kids' "$t/block.bash" > "$t/block-nokill.bash"
+K=$t/lr/kkkk.logs/gate; lv=$(inner_block=$t/block-nokill.bash chains_stop "$K" kkkk)
+[ -n "$lv" ] && ok "control: without that kill the chain and the step outlive the stopped gate" || no "control: nothing outlived the old trap"
+[ -z "$lv" ] || kill $lv 2>/dev/null
 
 echo "clean-resume-test: $n checks, $bad failed"
 [ "$bad" = 0 ]

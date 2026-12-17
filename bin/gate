@@ -1263,16 +1263,38 @@ clean_inner_run() {
   fi
   return "$st"
 }
+# clean_descendants PID: the PIDs of PID's living descendants (/proc's parent links), this reader and its ancestors left out
+# (the command substitution that runs it)
+clean_descendants() {
+  awk -v root="$1" 'BEGIN {
+      while (("ls /proc" | getline d) > 0) {
+        if (d !~ /^[0-9]+$/) continue
+        f = "/proc/" d "/stat"; line = ""; getline line < f; close(f)
+        if (line == "") continue
+        sub(/^.*\) /, "", line); split(line, a, " "); par[d] = a[2]
+      }
+      close("ls /proc")
+      getline me < "/proc/self/stat"; split(me, s0, " "); skip[s0[1]] = 1; sub(/^.*\) /, "", me); split(me, m, " ")
+      skip[m[2]] = 1; for (x = m[2]; (x in par) && x != root && x != 1; x = par[x]) skip[x] = 1
+      n = 1; q[1] = root
+      for (i = 1; i <= n; i++) for (p in par) if (par[p] == q[i] && !(p in skip)) { q[++n] = p; print p }
+    }'
+}
 # clean_stop STATUS: the gate's EXIT trap (with the sampler's end). The user's ruling 3 of 2026-12-15: a clean run that stops
 # before its end (a build or a pre-step failed, the plan refused, --only's selection refused, a signal) still writes its record,
 # :status :failed and :stopped saying where, its steps so far each with its outcome, so that the launcher copies it to
 # test/gate/clean-TAG.edn and a later `bin/gate --clean --tag TAG --only failed` (on the user's word) reruns the steps that
 # failed or never ran and keeps the passed ones (GT7's fix round). A run killed by SIGKILL (or the host's reboot) leaves none
 clean_stop() {
-  local st=$1
+  local st=$1 kids
   [ -n "${GATE_CLEAN_INNER:-}" ] && [ -z "$clean_written" ] && [ -n "${logs:-}" ] && [ -d "$logs" ] || return 0
   # (its output may go to a reader that is gone, a HUP's tee: the record is written first, and no write here dies of SIGPIPE)
   trap '' PIPE
+  # the run's background chains and their steps stopped with it (a signal to the inner gate's PID alone left them running,
+  # holding the big lock's slot and tee's pipe: the review of 2026-12-17); at the run's end none is left to stop
+  local me=$BASHPID   # (the shell's own: inside $(...) BASHPID would name the substitution's)
+  kids=$(clean_descendants "$me" 2>/dev/null)
+  [ -z "$kids" ] || kill -TERM $kids 2>/dev/null
   # (here only when the run did not reach its end: failed, whatever the status; every early exit of bin/gate is 1 or 2, and a
   # signal's EXIT trap sees the last command's status, 0 as often as not, hence "by a signal")
   status=1
