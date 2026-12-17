@@ -1516,6 +1516,42 @@
           (doseq [p dp] (println (str "   DEFS " p)))
           (doseq [id missing] (println (str "   NO ROW " id)))
           (System/exit (if (and (empty? dp) (empty? missing) (every? #(not= :fail (second %)) rows) (every? #(not= :throw (second %)) rows)) 0 1)))
+    ;; lowered ROOT OUT LIST THREADS: the list's programs (run_c's list.tsv) judged as "c" judges them, linked with musl, and
+    ;; each passing program's lowered node program raised by CR2 (flat-text) into OUT/nodes/ID.core: the flat unit CR4a's
+    ;; lowering gives, for CR12's native judge (bin/core-kernel native --cstruct). OUT/lowered.tsv: ID RESULT REASON
+    "lowered" (let [[_ root out list threads] args
+                    h (host/load-host (str root "/test/c/host"))
+                    lines (vec (remove str/blank? (str/split-lines (slurp list))))
+                    lib (when-not (System/getenv "CI_NO_MUSL") ((requiring-resolve 'arbace.c.runtime/library) h root))
+                    q (java.util.concurrent.ConcurrentLinkedQueue. ^java.util.Collection (vec (map-indexed vector lines)))
+                    res (java.util.concurrent.ConcurrentHashMap.)
+                    ws (doall (for [_ (range (Long/parseLong threads))]
+                                (future
+                                  (loop []
+                                    (when-let [[i l] (.poll q)]
+                                      (let [[id base std argstr rdn] (str/split l #"\t" -1)
+                                            opts (vec (cons (str "-std=" std) (remove str/blank? (str/split (or argstr "") #" "))))
+                                            row (try
+                                                  (let [t (read-tu h opts base rdn)]
+                                                    (if (= :ok (:status t))
+                                                      (let [[v why _ extra] (judge (with-meta [t] {:musl lib}) id)]
+                                                        (if (and (= v :pass) (:nodes extra))
+                                                          (let [f (java.io.File. (str out "/nodes/" id ".core"))]
+                                                            (.mkdirs (.getParentFile f))
+                                                            (spit f (flat-text (:nodes extra) id))
+                                                            [id "pass" ""])
+                                                          [id (name v) why]))
+                                                      [id (name (:status t)) (str (:message t))]))
+                                                  (catch Throwable e [id "throw" (str (.getName (class e)) ": " (.getMessage e))]))]
+                                        (.put res i row))
+                                      (recur))))))
+                    _ (doseq [w ws] @w)
+                    rows (mapv #(.get res %) (range (count lines)))]
+                (spit (str out "/lowered.tsv") (apply str (for [r rows] (str (str/join "\t" (map tsv-esc r)) "\n"))))
+                (println (str "core.cstruct lowered: " (count rows) " programs, " (count (filter #(= "pass" (second %)) rows))
+                              " passed and raised to their flat units"))
+                (flush)
+                (System/exit (if (every? #(#{"pass" "refused"} (second %)) rows) 0 1)))
     ;; musl ROOT WORK THREADS [STEP]: musl's sources (arbace.c.musl/sources, CI_MUSL's tree), each a unit of one translation
     ;; unit judged by its fragment; STEP: every STEP-th source; CSTRUCT_ONLY: a list of sources (src/math/j0.c,...) alone
     "musl" (let [[_ root work threads step] args

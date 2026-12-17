@@ -278,6 +278,21 @@ line must all be equal.
 - **torture-execute, a sample** (every 25th of ref-gcc15.edn's, 62 programs), 13:34:16 to 13:38:43 UTC: 62 of 62 as the
   evaluator. 8490 units native, 207 refused. 894 units were entered natively, 148,811 entries and 223,253 exits in all; none
   was refused at load.
+- **CR4a's programs** (after the review, `bin/core-kernel native --cstruct --corpus ci-run`, 13:47:05 to 13:51:33 UTC, two
+  threads). These are SPEC.md §11.8's: `test/c/run`'s 23 programs.
+  - Each is judged by cstruct's judge, linked with musl. Its lowered node program is raised by CR2 (`arbace.kernel.cstruct
+    lowered`, added for this), so the flat unit run is the one CR4a's lowering gives, not the one ci's builder gives (the
+    two are equal only after the static names are normalized).
+  - 23 of 23 pass the judge, and all 23 run natively with the evaluator's status, output and fault line: 20 exit 0;
+    ptr-sub-unsigned.c 3, signal-sync.c 136, thread-abort.c 134, as the evaluator.
+  - 4909 units native, 3512 refused: place.get of class f 2298, flat.load of class w 913, flat.zero 180, core.va-arg 44,
+    core.va-start 30, flat.vla-mark 27, core.const of class f 8, core.const of class w 2, flat.load of class f 2, num.conv of
+    class w 2, core.call of class f 1, core.va-pack-len 1. musl's units are counted once a program.
+  - 684 units entered natively: 53,506 entries and 56,844 exits. None was refused at load.
+  - CR4a's sample, c-sample.c, is in `native-sample` above. cstruct-sample proves its lowering gives the committed
+    `c-sample.core` byte for byte.
+  - CR4a's regression cases, `cstruct-cases.c`, have no `main` (a library unit judged by its fragment), so there is nothing of
+    theirs to run.
 - **Units refused, by operation.** The eight programs: place.get of class f 753, flat.load of class w 295, flat.zero 56,
   flat.load-bits 11, core.va-arg 10, core.va-start 5, flat.vla-mark 5, core.const of class f 4, num.conv of class w 4,
   flat.load of class f 2, flat.store-bits 2, num.conv of class f 2, scf.if of class f 2, scf.seq of class f 1. The refusals of

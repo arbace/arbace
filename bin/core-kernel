@@ -108,8 +108,10 @@
 #                                         a64i's decoder, run in process by tools/flatrun --native against CR3's evaluator
 #                                         (native-sample with each trap's argument and both benchmarks); the controls (an
 #                                         operation out of the template set, a word the decoder refuses, a mul made an add)
-#        bin/core-kernel native [--only LIST] [--corpus C,...]
-#                                         C's run corpora's programs built and raised as flat's, emitted, each run natively and
+#        bin/core-kernel native [--only LIST] [--corpus C,...] [--cstruct]
+#                                         C's run corpora's programs built and raised as flat's (--cstruct: CR4a's lowering's,
+#                                         each program judged by cstruct's judge and its lowered node program raised by CR2),
+#                                         emitted, each run natively and
 #                                         on the evaluator: equal status, output and fault line; the units refused by
 #                                         operation ($work/native/native.tsv, refused.tsv). CORE_KERNEL_THREADS (default 2)
 #        bin/core-kernel flat-gen         go/arbace/coreflat/table.ae written from arbace.kernel.flat's table
@@ -439,24 +441,32 @@ EOF2
   [ $bad = 0 ]
 }
 
-# run_native [--only LIST] [--corpus C,...]: C's run corpora's programs built and raised as flat's (arbace.kernel.flat units), each
+# run_native [--only LIST] [--corpus C,...] [--cstruct]: C's run corpora's programs built and raised as flat's (arbace.kernel.flat
+# units; --cstruct: CR4a's, each judged by cstruct's judge and its lowered node program raised, arbace.kernel.cstruct lowered), each
 # unit emitted (arbace.kernel.native emit-list), each program run on the evaluator and natively (4 times its budget): equal
 # status, output and fault line. WORK/native/native.tsv: ID VERDICT EVAL-STATUS NATIVE-STATUS UNITS-NATIVE UNITS-REFUSED EVAL-S
 # NATIVE-S DETAIL; WORK/native/refused.tsv: the refused units by operation
 run_native() {
   local corpora=torture-execute,torture-execute-mirror,tcc-tests2,compcert,mir,cxgo,benchmarksgame,gcc-c23-run,gcc-cpp-c23-run,gcc-c23-sub-run,gcc-gnu23-run,gcc-embed-run,gcc-va-opt-run,gcc-bitint-run,ci-run
-  local only= nw t0
+  local only= nw t0 from=flat
   while [ $# -gt 0 ]; do
     case $1 in
       --only) only=$(cd "$(dirname "$2")" && pwd)/$(basename "$2"); shift 2 ;;
       --corpus) corpora=$2; shift 2 ;;
-      *) echo "core-kernel native: [--only LIST] [--corpus C,...]" >&2; return 2 ;;
+      --cstruct) from=cstruct; shift ;;
+      *) echo "core-kernel native: [--only LIST] [--corpus C,...] [--cstruct]" >&2; return 2 ;;
     esac
   done
   t0=$(date +%s)
   nw=$work/native; c_list "$nw" "$corpora" "$only" || return 1
   "$root/bin/lib/core/flat-build" --ensure >&2 || return 1
-  (cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-3GiB} arbace_tool -p "$root/test" -m arbace.kernel.flat units "$root" "$nw" "$nw/list.tsv" "${CORE_KERNEL_THREADS:-2}")
+  if [ $from = cstruct ]; then
+    # CR4a's programs: judged by cstruct's judge (linked with musl), each passing one's lowered node program raised by CR2
+    (cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-3GiB} arbace_tool -p "$root/test" -m arbace.kernel.cstruct lowered "$root" "$nw" "$nw/list.tsv" "${CORE_KERNEL_THREADS:-2}")
+    awk -F'\t' '{ print $1 "\t" ($2 == "pass" ? "ok" : $2 ": " $3) "\t0" }' "$nw/lowered.tsv" > "$nw/units.tsv"
+  else
+    (cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-3GiB} arbace_tool -p "$root/test" -m arbace.kernel.flat units "$root" "$nw" "$nw/list.tsv" "${CORE_KERNEL_THREADS:-2}")
+  fi
   awk -F'\t' '$2 == "ok" { print $1 }' "$nw/units.tsv" > "$nw/built.list"
   (cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-3GiB} arbace_tool -m arbace.kernel.native emit-list "$nw/nodes" "$nw/built.list")
   . "$root/bin/lib/ci/budget.bash"
@@ -527,7 +537,7 @@ case ${1:-} in
   c2r-sample) shift; . "$root/bin/lib/core/c2r"; run_c2r_sample "$@" ;;
   c2r-controls) . "$root/bin/lib/core/c2r"; run_c2r_controls ;;
   c2r) shift; . "$root/bin/lib/core/c2r"; run_c2r "$@" ;;
-  -h|--help) sed -n '2,139p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
+  -h|--help) sed -n '2,141p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
   '') rc=0; arbace_tool -m arbace.kernel check "$root" || rc=1; run_mlir || rc=1
       arbace_tool -p "$root/test" -m arbace.kernel.c sample "$root" || rc=1
       arbace_tool -m arbace.kernel.enc check "$root" || rc=1
