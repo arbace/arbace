@@ -1030,8 +1030,14 @@
       ;; its place kept for va_start, va_copy and va_arg
       (va-t? t) (assoc :vaplace p))))
 
-(defn- block-expr "Statements then a value: one Rust block expression." [stmts v]
-  (if (empty? stmts) v (assoc v :e (apply list 'do (concat stmts [(:e v)])) :c nil :fx true)))
+(defn- block-expr
+  "Statements then a value: one Rust block expression. A constant value suffixed: the block no constant, a method's receiver
+  (`{ if n != 0 { return 5 } 3i32 }.wrapping_add(1)`) needs its type (an unsuffixed literal's method is rustc's E0689)."
+  [stmts v]
+  (if (empty? stmts)
+    v
+    (let [e (if (and (some? (:c v)) (or (int-t? (:t v)) (float-t? (:t v)))) (typed-lit v) (:e v))]
+      (assoc v :e (apply list 'do (concat stmts [e])) :c nil :fx true))))
 
 (defn- mark-mut! [p]
   (when (:rvalue p) (machine! :shape "a store to a value's member"))
@@ -1849,11 +1855,12 @@
        (when-let [e (get @(:externs *p*) (str (first (second s))))] (:noreturn e))))
 
 (defn- loop-continues?
-  "Whether a loop's body (its ops) holds a continue of this loop."
+  "Whether a loop's body (its ops) holds a continue of this loop: a nested loop's body continues that loop, its init,
+  condition and step (a statement expression's continue there, gcc's rule) the enclosing one."
   [ops]
   (boolean (some (fn [o] (or (= "scf.continue" (oname o))
-                             (and (not= "scf.for" (oname o))
-                                  (some #(loop-continues? (region-ops %)) (regions o)))))
+                             (some #(loop-continues? (region-ops %))
+                                   (cond-> (regions o) (= "scf.for" (oname o)) butlast))))
                  ops)))
 
 (defn- seq-stmts [forms] (vec (remove nil? forms)))
@@ -2463,7 +2470,8 @@
   "The [:let D] markers made let forms (mutability known once the whole function is translated)."
   [x]
   (cond
-    (and (vector? x) (= :let (first x))) (let-form (second x))
+    ;; its initializer finished too: a statement expression's block (`struct S s = ({ struct S t = ..; t; })`) holds markers
+    (and (vector? x) (= :let (first x))) (let-form (update (second x) :init finish-lets))
     (seq? x) (apply list (map finish-lets (remove gone? x)))
     (vector? x) (mapv finish-lets (remove gone? x))
     :else x))

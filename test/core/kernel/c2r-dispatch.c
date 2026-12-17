@@ -2,14 +2,15 @@
    block or loop holds printed as `let mut st: u32 = 0; 'd: loop { match st { .. } }`. A goto into a block, a local declared
    there and one whose address escapes kept across the states (20040704-1, pr43269, pr77766); Duff's device (a case inside
    the switch's do-while); a computed goto through label addresses in a static array, and one kept in a local and compared
-   (20040302-1); a goto and a return out of a statement expression in a D function, and out of one alone (printed
-   structured), not taken at run time; labels whose regions cross. Arbace's own, EPL-1.0. */
+   (20040302-1); a return, a break, a continue and a goto out of a statement expression in D functions, and out of one
+   alone (printed structured), each taken at run time and not taken (ci takes them since queue 680), and in an inner loop's
+   condition; labels whose regions cross. Arbace's own, EPL-1.0. */
 #include <stdio.h>
 
 static void bump(int *p) { *p += 3; }
 
-/* a goto into a loop's body: its locals live across the jump, one of them addressed; a goto and a return out of a statement
-   expression (never taken at run time: ci's run, the judge's reference, drops a jump out of a statement expression) */
+/* a goto into a loop's body: its locals live across the jump, one of them addressed; a goto, a return, a continue and a
+   break out of a statement expression, each taken by some n */
 static int into(int n) {
   int r = 0;
   if (n > 2) goto inside;
@@ -21,7 +22,7 @@ static int into(int n) {
     acc = n;
     bump(&acc);
     r += k % 7 + acc;
-    r += ({ if (r > 900) goto out; if (n < -50) return -1; 1; });
+    r += ({ if (r > 900) goto out; if (n < -50) return -1; if (n == -7) { n = 0; continue; } if (n == -9) break; 1; });
     if (n-- <= 0) break;
   }
 out:
@@ -62,12 +63,12 @@ op_end:
   return last == ops[2] && last != ops[0] ? acc : -1;
 }
 
-/* jumps out of a statement expression alone: a goto, a continue, a return, printed structured (Rust's block expressions);
-   never taken at run time, as into's */
+/* jumps out of a statement expression alone: a goto, a continue, a break, a return, printed structured (Rust's block
+   expressions); each taken by some n */
 static int sx(int n) {
   int t = 0;
   for (int i = 0; i < n; i++)
-    t += ({ int v = i * 3; if (v > 20) goto done; if (v == 9) continue; v; });
+    t += ({ int v = i * 3; if (v > 20) goto done; if (v == 9) continue; if (v == 18 && n == 7) break; v; });
   return t;
 done:
   return -t;
@@ -75,14 +76,30 @@ done:
 
 static int sxr(int n) { return 1 + ({ if (n < 0) return -100; n * 2; }); }
 
-/* crossing regions: the goto to b enters the loop a's backward goto makes */
+/* a statement expression's constant value the receiver of the addition (`{ .. 3i32 }.wrapping_add(1)`), one initializing a
+   struct with a declaration inside, and a continue and a break in an inner loop's condition: the outer loop's (gcc's rule) */
+struct pair { int a, b; };
+static int sxk(int n) { return ({ if (n) return 5; 3; }) + 1; }
+static int sxm(int n) { struct pair s = ({ struct pair t = { n, 2 }; if (n < 0) return -7; t; }); return s.a + s.b; }
+static int sxc(int n) {
+  int t = 0;
+  for (int j = 0; j < 3; j++) {
+    int i = 0;
+    while (({ if (i == n) continue; if (i == n + 7) break; i < 5; })) { t += 1; i++; }
+    t += 100;
+  }
+  return t;
+}
+
+/* crossing regions: the goto to b enters the loop a's backward goto makes; a goto back to a and a return out of a statement
+   expression */
 static int cross(int n) {
   int s = n;
   if (n & 1) goto b;
 a:
   s += 1;
 b:
-  s += 10;
+  s += ({ if (s == 13) goto a; if (s > 60) return -s; 10; });
   if (s < 40) goto a;
   return s;
 }
@@ -92,6 +109,7 @@ int main(void) {
   int code[] = { 0, 5, 1, 0, 3, 1, 2 }, i, c;
   for (i = 0; i < 20; i++) src[i] = (char) ('a' + i);
   for (i = 0; i < 6; i++) printf("into %d %d\n", i, into(i));
+  printf("into %d %d %d %d\n", into(-7), into(-9), into(-60), into(1000));
   for (c = 1; c <= 20; c += 3) {
     for (i = 0; i < 21; i++) dst[i] = '.';
     duff(dst, src, c);
@@ -99,8 +117,9 @@ int main(void) {
     printf("duff %d %s\n", c, dst);
   }
   printf("interp %d\n", interp(code));
-  printf("sx %d %d\n", sx(2), sx(3));
-  printf("sxr %d %d\n", sxr(4), sxr(0));
-  printf("cross %d %d\n", cross(2), cross(3));
+  printf("sx %d %d %d %d %d\n", sx(2), sx(3), sx(5), sx(7), sx(10));
+  printf("sxr %d %d %d\n", sxr(4), sxr(0), sxr(-1));
+  printf("sxk %d %d sxm %d %d sxc %d %d %d\n", sxk(0), sxk(1), sxm(5), sxm(-1), sxc(2), sxc(9), sxc(-7));
+  printf("cross %d %d %d %d\n", cross(2), cross(3), cross(12), cross(61));
   return 0;
 }
