@@ -9,7 +9,7 @@
 
   -main emit UNIT IMAGE [--without KIND,...] [--no-poll] [--no-entry-poll] [--no-ncall] [--no-fallback] [--no-regs] [--no-spill]
                          [--no-wsync] [--f32-fcvt] [--refuse F,...] [--no-ycopy]
-                         [--no-va-store] [--bits-unsigned] [--no-vla-sp]
+                         [--no-va-store] [--bits-unsigned] [--no-vla-sp] [--igoto-first]
                           the unit's code commands emitted into the native image IMAGE (its words, each with its form, and
                           the exit tables; the refusals); --without takes kinds out of the template set (a control); --no-poll
                           emits the back edges bare, without their poll (a control: the loader refuses such a function);
@@ -30,7 +30,8 @@
                           --no-va-store leaves out va_arg's store of the advanced va_list (a control: the judge must reject);
                           --bits-unsigned extracts every bit-field by ubfx, a signed one too (a control: the judge must reject);
                           --no-vla-sp leaves the stack pointer where it was after a VLA's or alloca's allocation (a control:
-                          the next allocation overlaps it, the judge must reject)
+                          the next allocation overlaps it, the judge must reject); --igoto-first sends every goto *e to the
+                          function's first label (a control: the judge must reject)
   -main emit-list DIR LIST
                           each program ID of LIST (its first column): DIR/ID.core emitted into DIR/ID.img; DIR/emit.tsv a row a
                           program (ID STATUS NATIVE REFUSED WORDS MS)
@@ -139,6 +140,7 @@
 (def ^:dynamic *defined* nil) ; an atom: the labels laid out so far (a branch to one of them goes backward: a back edge)
 (def ^:dynamic *poll* true)   ; the back edges' poll (false: emit --no-poll, the loader's control)
 (def ^:dynamic *callees* {})  ; fid -> a natively callable function's frame ({:NI :frame :params [SLOT ...]}): §15
+(def ^:dynamic *label-codes* []) ; the function's labels' control codes (cf.label), cf.indirect-br's targets (queue 692)
 (def ^:dynamic *refuse-fns* #{}) ; functions refused whole by name (emit --refuse F,...: a control, queue 692's review)
 (def ^:dynamic *fid* nil)     ; the function being emitted
 (def ^:dynamic *entry-poll* true) ; the native entry's poll (false: emit --no-entry-poll, the loader's control)
@@ -242,6 +244,7 @@
 (def ^:dynamic *va-store* true) ; va_arg's store of the advanced va_list (false: emit --no-va-store, a control)
 (def ^:dynamic *bits-sign* true) ; a signed bit-field's sbfx (false: emit --bits-unsigned, a control: ubfx for every field)
 (def ^:dynamic *vla-sp* true) ; a VLA's or alloca's new stack pointer stored (false: emit --no-vla-sp, a control)
+(def ^:dynamic *igoto-cmp* true) ; goto *e's comparisons (false: emit --igoto-first, a control: every goto *e to the first label)
 (def ^:dynamic *frame* 0)       ; the function being emitted's frame size (ci's Code.FrameSize: its varargs area above it)
 
 (defn- return!
@@ -1704,7 +1707,25 @@
                                (refuse opname nil "an aggregate's return"))
                     :else (return! (new-exit! :ret op nil) (slot-of (first args))))
       (core.call core.call-indirect) (call-op! op opname as res args ocls rcls)
-      (scf.yield cf.indirect-br dc.capture dc.prompt) (refuse opname nil "outside the pilot")
+      ;; GNU's goto *e (queue 692): ci's IGoto gives the control code e - crt.LabelBase; one of the function's labels is a branch
+      ;; to it (a back edge's poll included), any other the operation's evaluator step as a return (ci's statement's Ctl out of
+      ;; the body, as the evaluator's; a function with one has no native entry)
+      cf.indirect-br (let [r (alloc!)]
+                       (when *in-value* (refuse opname nil "an indirect jump in a value region"))
+                       (slot-ld! r (slot-of (first args)))
+                       (mov-imm! 16 6291456)
+                       (ins! (list 'sub (X r) (X r) (X 16)))
+                       (doseq [code *label-codes*]
+                         (swap! *labels* update :used conj code)
+                         (mov-imm! 16 code)
+                         (ins! (list 'cmp (X r) (X 16)))
+                         (if *igoto-cmp* (bcond! "eq" (keyword (str "C" code))) (b! (keyword (str "C" code)))))
+                       (release! r)
+                       (exit! (new-exit! :ret op nil)))
+      ;; setjmp and longjmp (ci's SjStmt and SjBody): a longjmp is a Go panic that SjBody recovers around its body; a panic
+      ;; cannot unwind the native code's frames (§16), so their units stay the evaluator's
+      (dc.capture dc.prompt) (refuse opname nil "setjmp's prompt and capture: a longjmp is a Go panic, which native frames cannot pass")
+      scf.yield (refuse opname nil "outside the pilot")
       (if (seq rs) (refuse opname nil "regions") (table-or-step! op opts))))))
 
 (defn- call-op!
@@ -1846,6 +1867,7 @@
                (every? (fn [p] (and (#{2 3} (count p)) (= :slot (first p)))) ps)
                (not-any? (fn [o] (let [[oc rc] (op-sig (k/op-opts o))] (or (some #{:w} oc) (= :w rc)))) ops)
                (not-any? (fn [o] (and (= 'core.return (k/op-name o)) (seq (:attrs (k/op-opts o))))) ops)
+               (not-any? (fn [o] (= 'cf.indirect-br (k/op-name o))) ops)
                (every? #{:i :f} rets)
                (<= (* 8 (+ record-words NI NF)) 32760))
       {:NI NI :ni (lng (:ni as)) :NF NF :nf (lng (:nf as 0)) :frame (lng (:frame as 0)) :rets rets
@@ -1918,6 +1940,7 @@
     (binding [*items* (atom []) *nlab* (atom 0) *free* (atom temps) *exits* (atom []) *index* idx
               *regs* regs *labels* (atom {:defs #{} :used #{}}) *jumps* nil *defined* (atom #{}) *fid* (lng (:fn as))
               *pending* (when *regvals* (atom {})) *pendable* (if *regvals* (pendable rs) #{})
+              *label-codes* (vec (distinct (for [o ops :when (= 'cf.label (k/op-name o))] (lng (:label (:attrs (k/op-opts o)))))))
               *fregs* fregs *ffree* (atom ftemps) *wregs* wregs *wtys* (atom {}) *frame* (lng (:frame as 0))]
       (let [body (label!)
             me (get *callees* (lng (:fn as)))]
@@ -2057,6 +2080,7 @@
                               *wsync* (not (some #{"--no-wsync"} more)) *f32-nan* (not (some #{"--f32-fcvt"} more))
                               *ycopy* (not (some #{"--no-ycopy"} more)) *va-store* (not (some #{"--no-va-store"} more))
                               *bits-sign* (not (some #{"--bits-unsigned"} more)) *vla-sp* (not (some #{"--no-vla-sp"} more))
+                              *igoto-cmp* (not (some #{"--igoto-first"} more))
                               *refuse-fns* (set (some (fn [[a b]] (when (= "--refuse" a) (str/split b #","))) (partition 2 1 more)))]
                       (write-image! unit image without))]
              (println (str "core.kernel native: " (summary st) "; " (quot (- (System/nanoTime) t0) 1000000) " ms")))
@@ -2078,5 +2102,5 @@
                    [ls2 j] (mutate-lines ls (keyword how) head)]
                (spit out (str (str/join "\n" ls2) "\n"))
                (println (str "core.kernel native: " how ": line " (inc j) ": " (ls j) " -> " (ls2 j))))
-    (do (println "usage: arbace.kernel.native emit UNIT IMAGE [--without KIND,...] [--no-poll] [--no-entry-poll] [--no-ncall] [--no-fallback] [--no-regs] [--no-spill] [--no-wsync] [--f32-fcvt] [--refuse F,...] [--no-ycopy] [--no-va-store] [--bits-unsigned] [--no-vla-sp] | emit-list DIR LIST | mutate word[:HEAD]|semantic[:adc] IMAGE OUT")
+    (do (println "usage: arbace.kernel.native emit UNIT IMAGE [--without KIND,...] [--no-poll] [--no-entry-poll] [--no-ncall] [--no-fallback] [--no-regs] [--no-spill] [--no-wsync] [--f32-fcvt] [--refuse F,...] [--no-ycopy] [--no-va-store] [--bits-unsigned] [--no-vla-sp] [--igoto-first] | emit-list DIR LIST | mutate word[:HEAD]|semantic[:adc] IMAGE OUT")
         (System/exit 2))))

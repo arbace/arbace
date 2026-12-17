@@ -10,9 +10,10 @@
    fctl: control of class f and w (queue 692): compound assignments and conditionals of double, float, long double,
    __int128 and unsigned _BitInt(100), their values copied (long double's sum a step, its yield copied after it).
    vsum: va_start and va_arg (queue 692): integers, doubles and long longs read from the varargs area.
-   bits: bit-fields (queue 692): signed and unsigned fields of char, short, int and long long units read, written and
+   bits: bit-fields (queue 692; B: bitsneg's signed field of -1): signed and unsigned fields of char, short, int and long long units read, written and
    compared, a 64-bit field, and a packed struct's fields.
    vlas: VLAs and alloca (queue 692): an array of i ints a loop's iteration, an alloca beside it, the array read after.
+   igo: GNU's goto *e (queue 692) over three labels, a back edge's goto between.
    A trap's run calls trap twice, so that the trap is met in a natively called frame (queue 686, a native call within the
    unit: the first call of a function is Go's, which checks it). */
 static int table[64];
@@ -314,6 +315,8 @@ static long bits(int n) {
   bps.x = 0xfffffffffffffffull; bps.y = n * 37;
   return s + (long)bps.y + (long)(bps.x >> 40);
 }
+/* bitsneg (argument B): a signed field of -1 read back, -1 & 0x7f, the bits-unsigned control's run. */
+static int bitsneg(void) { bfs[1].b = -1; return bfs[1].b & 0x7f; }
 
 /* vlas: VLAs and alloca (queue 692). */
 static long vlas(int n) {
@@ -328,11 +331,50 @@ static long vlas(int n) {
   return s;
 }
 
+/* igo: GNU's goto *e (queue 692). */
+static int igo(int n) {
+  void *tab[3] = { &&a, &&b, &&c };
+  int s = 0, i = 0;
+top:
+  if (i >= n) return s;
+  goto *tab[i++ % 3];
+a: s += 1; goto top;
+b: s += 10; goto top;
+c: s += 100; goto top;
+}
+
+/* ctl (argument X and a letter, queue 692): each semantic control's own run, its status the evaluator's only when the
+   template under test computes it (a 7-bit checksum of the whole run may let a wrong value collide): W a wide step's
+   operand made natively (no-wsync), F a signaling NaN to a float parameter (f32-fcvt), Y a float conditional's yield
+   (no-ycopy), V va_arg's second argument (no-va-store), S an array read after an alloca (no-vla-sp), G goto *e (igoto-first);
+   main calls ctl too (W), so that it is loaded, and its words checked, in the default run. */
+static int vsecond(int n, ...) {
+  __builtin_va_list ap; __builtin_va_start(ap, n);
+  int a = __builtin_va_arg(ap, int), b = __builtin_va_arg(ap, int);
+  __builtin_va_end(ap);
+  return n == 2 ? b : a;
+}
+static double ysel(int i) { double r = 1.0; double t = (i & 1) ? r * 3 : r - 7; return t; }
+static int ctl(int k, int x) {
+  switch (k) {
+  case 'W': { __int128 w = (__int128)x * 3 + 1; return (int)((w / 7) & 0x7f); }
+  case 'F': { union { unsigned long long u; double d; } sn; sn.u = 0x7ff0000020000000ull;
+              return fbits(1.5f) == 0x3fc00000u && fbits(sn.d) == 0x7f800001u ? 1 : 2; }
+  case 'Y': return (int)ysel(x);
+  case 'V': return vsecond(2, 5, 9);
+  case 'S': { int a[x]; a[0] = 1; char *p = __builtin_alloca(32); for (int j = 0; j < 32; j++) p[j] = 7; return a[0]; }
+  case 'G': return igo(3) & 0x7f;
+  }
+  return 0;
+}
+
 int main(int argc, char **argv) {
   if (argc > 1 && argv[1][0] == 'b') return (int)(bench(2000) & 0x7f);
   if (argc > 1 && argv[1][0] == 'k') return (int)(kernel(4000) & 0x7f);
   if (argc > 1 && argv[1][0] == 'f') return (int)((long)fbench(2000) & 0x7f);
   if (argc > 1 && argv[1][0] == 'p') return (int)(kernel(100000) & 0x7f);
+  if (argc > 1 && argv[1][0] == 'B') return bitsneg();
+  if (argc > 1 && argv[1][0] == 'X') return ctl(argv[1][1], 3);
   if (argc > 1) { trap('x', 0); return trap(argv[1][0], 0); }
   long s = 0;
   s += fib(15);
@@ -350,8 +392,10 @@ int main(int argc, char **argv) {
   s += wides(5);
   s += fcalls(9);
   s += fctl(9);
-  s += bits(7);
+  s += bits(7) + bitsneg();
   s += vlas(9);
+  s += igo(8);
+  s += ctl('W', 3);
   s += (long)vsum(3, 2, 1.5, 7ll, -3, 0.25, 1000000000000ll, 5, -2.0, -9ll);
   return (int)((s ^ (s >> 8)) & 0x7f);
 }
