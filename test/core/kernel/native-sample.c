@@ -3,7 +3,8 @@
    checksum of every part. An argument picks a trap in a native function (d: a division by zero, o: INT_MIN / -1, s: a store
    through a null pointer, l: a load from an unmapped address) or a benchmark (b: bench's loops, a call in the innermost;
    k: kernel's, the same work with no call; p: kernel's for about 2.5 s natively (100000 rounds since P7 (b), queue 686),
-   CR12-P9's probe, run natively only; f: fbench's float loop, queue 686's step 4).
+   CR12-P9's probe, run natively only; f: fbench's float loop, queue 686's step 4; w: wbench's wide loop of __int128s
+   and c: cbench's calls of a function with floats, queue 692).
    aggs: flat.copy and flat.zero (queue 686), inline up to 256 bytes, the step above it and for a copy overlapping forward.
    wides: the wide class w (queue 692). fcalls: native calls with float parameters and results (queue 692): fmix calls
    fhalf natively, fq's 0 / 0 is its step in a natively called frame, a signaling NaN to a float parameter stays signaling.
@@ -368,11 +369,31 @@ static int ctl(int k, int x) {
   return 0;
 }
 
+/* wbench and cbench: the w and c benchmarks (queue 692). */
+static long wbench(int n) {
+  __int128 a = 1, b = 3; long s = 0;
+  for (int r = 0; r < n; r++)
+    for (int i = 0; i < 1000; i++) {
+      a = a * 6364136223846793005 + b; b ^= a >> 17;
+      if (a > b) s += (long)(a >> 100) & 7;
+    }
+  return s + (long)(b & 0x7fff);
+}
+static double fstep(double a, float b) { return a * 0.999 + b; }
+static double cbench(int n) {
+  double x = 0;
+  for (int r = 0; r < n; r++)
+    for (int i = 0; i < 1000; i++) x = fstep(x, (float)i);
+  return x;
+}
+
 int main(int argc, char **argv) {
   if (argc > 1 && argv[1][0] == 'b') return (int)(bench(2000) & 0x7f);
   if (argc > 1 && argv[1][0] == 'k') return (int)(kernel(4000) & 0x7f);
   if (argc > 1 && argv[1][0] == 'f') return (int)((long)fbench(2000) & 0x7f);
   if (argc > 1 && argv[1][0] == 'p') return (int)(kernel(100000) & 0x7f);
+  if (argc > 1 && argv[1][0] == 'w') return (int)(wbench(2000) & 0x7f);
+  if (argc > 1 && argv[1][0] == 'c') return (int)((long)cbench(2000) & 0x7f);
   if (argc > 1 && argv[1][0] == 'B') return bitsneg();
   if (argc > 1 && argv[1][0] == 'X') return ctl(argv[1][1], 3);
   if (argc > 1) { trap('x', 0); return trap(argv[1][0], 0); }
@@ -395,6 +416,7 @@ int main(int argc, char **argv) {
   s += bits(7) + bitsneg();
   s += vlas(9);
   s += igo(8);
+  s += wbench(1) + (long)cbench(1);
   s += ctl('W', 3);
   s += (long)vsum(3, 2, 1.5, 7ll, -3, 0.25, 1000000000000ll, 5, -2.0, -9ll);
   return (int)((s ^ (s >> 8)) & 0x7f);
