@@ -4,7 +4,8 @@
 # negative control), an absent, empty or marked one cleared and marked, one holding a run's generic file (files.tsv) refused,
 # TOOL's own places cleared as they are, a DIR judged where it resolves (a fabricated tool's controls: .., trailing slashes,
 # links), arbace_work_take refusing alike; no `script` of the data removes "$work" or under it another way
-# (test/gate/workdir-scan.awk), each `site` calls the guard; repr-asm's object-roundtrip refuses a foreign --work before it reads
+# (test/gate/workdir-scan.awk: also any directory an option or the arguments name, $out, $dest...), each `site` calls the
+# guard and is scanned alike; repr-asm's object-roundtrip refuses a foreign --work before it reads
 # or builds anything (its control end to end); and test/js/workdir-test.bash runs within it (bin/gate-tests runs
 # test/gate/*-test.bash alone). No build: seconds.
 # Usage: test/gate/workdir-test.bash
@@ -60,7 +61,9 @@ for t in $tools; do
       script) l=$(awk -f "$root/test/gate/workdir-scan.awk" $root/$p 2>&1)
               [ -z "$l" ] && ok "$t: $p: no rm -rf of \"\$work\" or under it but by the guard" || bad "$t: $p removes \$work without the guard: $l" ;;
       site) n=$(grep -c "arbace_work_clear $t \"\\\$work\"" "$root/$p")
-            [ "$n" -ge 1 ] && ok "$t: $p calls the guard ($n)" || bad "$t: $p does not call arbace_work_clear $t" ;;
+            [ "$n" -ge 1 ] && ok "$t: $p calls the guard ($n)" || bad "$t: $p does not call arbace_work_clear $t"
+            l=$(awk -f "$root/test/gate/workdir-scan.awk" "$root/$p" 2>&1)
+            [ -z "$l" ] && ok "$t: $p: no rm -rf of a directory its caller names but by the guard" || bad "$t: $p removes a caller's directory without the guard: $l" ;;
     esac
   done < <(grep -v '^#' "$places")
 done
@@ -89,6 +92,32 @@ refused "a file, not a directory" "$fr/decoy/keep" "$fr/decoy/keep"
 fresh; wclear "$fr/own/run/" && [ ! -e "$fr/own/run/f" ] && [ -e "$fr/own/run/.$fk-work" ] && ok "$fk: under its place with a trailing slash: cleared" \
   || bad "$fk: under its place with a trailing slash"
 fresh; wclear "$fr/own/run/../new" && [ -e "$fr/own/new/.$fk-work" ] && ok "$fk: a .. that stays under its place: cleared" || bad "$fk: a .. under its place"
+
+# test/gate/workdir-scan.awk's control: a fabricated script, each removal the scan must flag (#flag) and each it must leave
+# (#keep); a caller-named variable is `work` or one an option or the arguments set (REVIEW-tools-1217 W3; the coordinator,
+# 2026-12-17: every --work, every --out)
+cat > "$w/scan-fixture.bash" <<'FIX'
+whole() { rm -rf "$work"; } #flag
+under() { local work=$2; rm -rf "$work/runs"; } #flag
+main() { case $1 in --out) out=$2 ;; --dest) dest=$(realpath -m "$2") ;; esac
+  rm -rf "$out" #flag
+  rm -rf "$dest/x" #flag
+  rm -rf "$work.lists/units" #flag
+}
+pos() { dir=${args[0]}; rm -rf "${dir}" ; } #flag
+guarded() { jsi_work_clear "$work" || return 2; rm -rf "$work/runs"; } #keep
+taken() { jsi_work_take "$work" || return 2; rm -rf "$work/runs" "$work/progs"; } #keep
+helper() { local work=$1; rm -rf "$work/progs"; } #keep
+resolved() { out=$(arbace_work_resolve jsi "$out") || return 2; rm -rf "$out"; } #keep
+sibling() { jsi_work_clear "$work.lists" || exit 2; rm -rf "$work.lists/units"; } #keep
+fixed() { work=$root/.tmp/repr-asm/x; rm -rf "$work"; } #keep
+internal() { local o=$work/runs/a; rm -rf "$o"; } #keep
+unclosed() { case $1 in --out) out=$2 ;; esac; rm -rf "$out" #flag
+FIX
+want=$(grep -n '#flag' "$w/scan-fixture.bash" | cut -d: -f1 | tr '\n' ' ')
+got=$(awk -f "$root/test/gate/workdir-scan.awk" "$w/scan-fixture.bash" | sed 's|^[^:]*:\([0-9]*\):.*|\1|' | sort -n | tr '\n' ' ')
+[ "$got" = "$want" ] && ok "control: test/gate/workdir-scan.awk flags lines $want of its fixture, no other" \
+  || bad "test/gate/workdir-scan.awk on its fixture: flagged lines ${got:-none}, want $want"
 
 # repr-asm's object-roundtrip end to end: a foreign --work refused, its file kept (no build: the guard comes first)
 if [ -n "${ARBACE_HOST_EXE:-}" ]; then
