@@ -7,7 +7,11 @@
 c_run_ref() {
   if [ "${ARBACE_C_JUDGE:-self}" = gcc ]; then echo test/c/ref-gcc15.edn; return 0; fi
   local k out modcache gccroot
-  k=$( (cd "$root" && sha256sum test/c/ref-gcc15.edn test/c/selfref.ae test/c/selfref-exceptions.edn test/c/selfref-derived.edn test/c/selfref-out.edn test/c/benchspec.edn test/c/corpora.edn test/c/synth/*.expect) | sha256sum | cut -c1-16)
+  # the key: the judge's inputs, and (680-D4 (a)) the names of test/c/run/'s and test/c/synth/'s programs, whose entries
+  # selfref.ae adds by listing those directories, with ci-run's verdict lines (a new fixture or a changed verdict is a new key)
+  k=$( (cd "$root" && { sha256sum test/c/ref-gcc15.edn test/c/selfref.ae test/c/selfref-exceptions.edn test/c/selfref-derived.edn test/c/selfref-out.edn test/c/benchspec.edn test/c/corpora.edn test/c/synth/*.expect
+         printf '%s\n' test/c/run/*.c test/c/synth/*.c | LC_ALL=C sort
+         grep -H -m1 '^/\* ci-run verdict: exit' test/c/run/*.c | LC_ALL=C sort; }) | sha256sum | cut -c1-16)
   out=$root/.tmp/ci-selfref/$k.edn
   if [ ! -s "$out" ]; then
     mkdir -p "$root/.tmp/ci-selfref"
