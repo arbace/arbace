@@ -25,7 +25,9 @@
   - A trailing comment: its anchor is the last list starting on its line, else the nearest one before (when it does not
     align, the nearest aligned list of the same top-level form); it goes at the end of
     the anchor's new line when that line is code with no comment of its own, or onto it when it is blank (its code moved
-    onto another line, a struct's fields on one line) (PLACED).
+    onto another line, a struct's fields on one line) (PLACED). When the anchor's new line does not hold the comment's code
+    (its tokens: metadata aside, hex as decimal) and a line within 60 does, the nearest such line is the comment's (WF-6-F1:
+    struct fields and constants carry no list to anchor on); that line taken, the nearest free line below it, else above.
   - Anything else (no aligned anchor: its form deleted or changed beyond its head and name; no room) is UNPLACED.
 
   The check (check-files): the multiset of comment texts (from the ; on, trimmed) of OLD within NEW's (nothing missing), NEW's
@@ -157,6 +159,25 @@
         a (or (last on) (last (filter #(< (:line %) line) ls)))]
     (when a (if (:new a) a (within-top ls a line false)))))
 
+(defn code-tokens
+  "A line's code as tokens, for telling whether a trailing comment's code is on a line: the code before its comment, its
+  metadata maps, ^T tags, ^ and brackets taken out, a hex number as its decimal (the re-read prints numbers in decimal)."
+  [{:keys [^String text comment]}]
+  (let [code (if comment (subs text 0 comment) text)
+        code (loop [c code] (let [c* (.replaceAll ^String c "\\{[^{}]*\\}" " ")] (if (= c* c) c (recur c*))))]
+    ;; ^T, a type tag's shorthand, out too (the re-read writes it in the metadata map: ^bool x, ^{:line n :tag bool} x)
+    (vec (for [t (.split (-> ^String code (.replaceAll "\\^[^\\s()\\[\\]{}\"^]+" " ") (.replaceAll "\\^" " ")) "[\\s()\\[\\]]+")
+               :when (seq t)]
+           (if (re-matches #"-?0[xX][0-9a-fA-F]+" t)
+             (str (if (.startsWith ^String t "-") "-" "") (java.math.BigInteger. ^String (subs t (inc (.indexOf (.toLowerCase ^String t) "x"))) 16))
+             t)))))
+
+(defn- holds?
+  "Whether the tokens tv hold the tokens ts, contiguous."
+  [tv ts]
+  (let [n (count ts)]
+    (boolean (some #(= ts (subvec tv % (+ % n))) (range 0 (inc (- (count tv) n)))))))
+
 (defn- old-comments
   "The old text's comments: [:block first-line [line-text...]] and [:trail line text-from-the-whitespace-before-the-;]."
   [old]
@@ -176,6 +197,7 @@
   [^String old-text ^String new-text]
   (let [old (scan-lines old-text)
         nw (atom (scan-lines new-text))
+        new0 (scan-lines new-text)
         ls (align (read-forms (text-lines-only old-text)) (read-forms (text-lines-only new-text)))
         in-ns-line (fn [lines] (some (fn [[i l]] (when (.startsWith ^String (:text l) "(in-ns ") (inc i))) (map-indexed vector lines)))
         old-ns (in-ns-line old)
@@ -239,7 +261,18 @@
                           :how (if t (str (count above) " of " k " blank lines above " t) "its form not in the re-read")}))))))
         :trail
         (let [a (trail-anchor ls line)
-              t (when a (+ line (- (:new a) (:line a))))]
+              t0 (when a (+ line (- (:new a) (:line a))))
+              ;; its code: the anchor's line when that line holds the comment's code, else the nearest line within 60 that
+              ;; does (an anchor list lines before it, fields or constants that moved by a line: WF-6-F1); else the anchor's
+              ts (code-tokens (nth old (dec line)))
+              code? (fn [ln] (and (<= 1 ln (count new0)) (holds? (code-tokens (nth new0 (dec ln))) ts)))
+              t (if (or (nil? t0) (empty? ts) (code? t0)) t0
+                  (or (first (filter code? (sort-by #(Math/abs (- % t0)) (range (max 1 (- t0 60)) (+ t0 61))))) t0))
+              ;; its code's line taken (two lines' fields or constants on one): the nearest free line below it within 20,
+              ;; else above
+              t (if (and t (not= t t0) (not (endable? t)) (not (free? t)))
+                  (or (first (filter free? (range (inc t) (+ t 21)))) (first (filter free? (range (dec t) (- t 21) -1))) t)
+                  t)]
           (cond
             (and t (endable? t)) (do (put-end! t x) (note! {:kind :placed :line line :n 1 :to t :how "at its line's end"}))
             (and t (free? t))
