@@ -4738,7 +4738,8 @@ boundary programs' keys regenerated (`bin/core-kernel bound-gen`).
   judge 19 s for the 89), peak RSS 1.24 GB. `--step 10`: 28 programs, 27 units, 24 equal, 3 effects, 1 no-dump, 85 s.
 - The calls of oi's table (`core.fn-ref`): 1,135 of the testsuite slice's 53,460 operations, 1,441 of the stdlib's 61,795.
 - The core's checks after it: check, enc, units, control, scheme-sample, managed-sample, bound (after bound-gen),
-  bound-sample, clojure-sample --no-twin, wasm-sample, wasm --step 10.
+  bound-sample, clojure-sample (its defaults: this base has no --no-twin, the twin is 700's), wasm-sample, wasm --step 10
+  (214 modules equal), ocaml-sample, and `ocaml --step 10` (both lists: 36 rows, 32 equal, 3 effects, 1 no-dump; 87 s).
 
 **The main host's runs:** `bin/oi stdlib` and `bin/oi corpus` (if stale), then `bin/core-kernel ocaml --record` (the stdlib,
 lib/testing and the 271 plain programs; writes test/core/kernel/ocaml-results.edn, which later runs are judged against; about
