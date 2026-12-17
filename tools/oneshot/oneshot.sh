@@ -1,0 +1,64 @@
+#!/bin/bash
+# Queue 704's probes (doc/core/SPEC.md §19.3: a goroutine hand-off against iter.Pull's switch, and a suspended fiber's memory,
+# on the core's evaluator against oi's effects and si's heap frames; the report: the queue's reports/704-one-shot-measurement.md).
+#
+#   tools/oneshot/oneshot.sh build     the probes built into .tmp/oneshot: gofib (Go alone: a channel hand-off, oi's hand-off
+#                                      with its lock, iter.Pull), probe (tools/managedrun's and si's light driver's main with a
+#                                      measure, over the packages bin/core-kernel managed-build prints), Gen.ae (gen.ml typed and
+#                                      translated by Arbace's typer for oi); bin/si light, bin/oi build and bin/oi stdlib first
+#   tools/oneshot/oneshot.sh run [OUT]  every experiment (switch at GOMAXPROCS 2, then 1 and 4; rr at 1, 1k, 10k, 100k live
+#                                      fibers; mem at 1k, 10k, 100k, depth 0, and 1k, 10k at depth 20; enter), 5 interleaved
+#                                      runs of each timing (3 of each memory), into OUT (default .tmp/oneshot/runs), then
+#                                      analyze.py's tables
+#
+# Each run under taskset -c ${ONESHOT_CPUS:-0-3}, an 8 GiB address-space limit and GOMEMLIMIT 6GiB (run.py). Light: no stage-0
+# build; the experiments take about 30 minutes on the Mac's VM (4 vCPUs). ONESHOT_OI, ONESHOT_OILIB name another oi and its library.
+set -euo pipefail
+root=$(cd "$(dirname "$0")/../.." && pwd)
+. "$root/bin/lib/tmpdir.bash"
+here=$root/tools/oneshot
+out=$root/.tmp/oneshot
+goroot=${ARBACE_GOROOT:-/root/tamago-go}
+mkdir -p "$out"
+cpus=${ONESHOT_CPUS:-0-3}
+
+build() {
+  "$root/bin/core-kernel" managed-build --ensure
+  "$root/bin/si" light
+  if [ -z "${ONESHOT_OI:-}" ]; then "$root/bin/oi" build; "$root/bin/oi" stdlib > "$out/oi-stdlib.log"; fi
+  local m=$out/mod
+  rm -rf "$m"; mkdir -p "$m/probe" "$out/gofib-mod"
+  cp -r "$root/.tmp/core-managed/go/scm" "$root/.tmp/core-managed/go/coremanaged" "$root/.tmp/core-managed/go/go.mod" "$m/"
+  cp "$here/probe/main.go" "$m/probe/main.go"
+  cp "$here/gofib/main.go" "$out/gofib-mod/main.go"
+  printf 'module gofib\n\ngo 1.27\n' > "$out/gofib-mod/go.mod"
+  (cd "$m" && CGO_ENABLED=0 GOFLAGS=-mod=mod GOCACHE=$out/gocache GOMAXPROCS=2 taskset -c "$cpus" "$goroot/bin/go" build -p 2 -trimpath -o "$out/probe" ./probe)
+  (cd "$out/gofib-mod" && CGO_ENABLED=0 GOFLAGS=-mod=mod GOCACHE=$out/gocache GOMAXPROCS=2 taskset -c "$cpus" "$goroot/bin/go" build -p 2 -trimpath -o "$out/gofib" .)
+  # gen.ml typed and translated as bin/oi run-native does (bin/lib/oi/typer.bash's typer_ns, the native library's interfaces)
+  . "$root/bin/lib/host.bash"
+  local exe stdlib=${ONESHOT_OISTDLIB:-$root/.tmp/oi/stdlib-native-build}
+  exe=$(arbace_host_exe)
+  (cd "$here" && ARBACE_PATH="$root" GOMEMLIMIT=1500MiB GOMAXPROCS=2 taskset -c "$cpus" "$exe" -m arbace.repr.ocaml.typer lambda --simplify \
+     --stdlib "$stdlib" --file gen.ml gen.ml) > "$out/Gen.ae"
+  rm -rf "$out/units"
+  echo "built $out/probe, $out/gofib, $out/Gen.ae"
+}
+
+run() {
+  local r=${1:-$out/runs}
+  mkdir -p "$r"
+  local py="python3 $here/run.py"
+  ONESHOT_DIR=$out $py "$r/switch.jsonl" switch --reps 5 --gmp 2
+  ONESHOT_DIR=$out $py "$r/switch-gmp.jsonl" switch --reps 5 --gmp 1,4 --routes go-pull,go-chan,go-oichan,cr7-coro,oi
+  ONESHOT_DIR=$out $py "$r/rr.jsonl" rr --reps 5 --n 1,1000,10000,100000 --depth 0
+  ONESHOT_DIR=$out $py "$r/mem-d0.jsonl" mem --reps 3 --n 1000,10000,100000 --depth 0
+  ONESHOT_DIR=$out $py "$r/mem-d20.jsonl" mem --reps 3 --n 1000,10000 --depth 20
+  ONESHOT_DIR=$out $py "$r/enter.jsonl" enter --reps 5 --routes go-pull,go-chan,cr7-coro,cr7-heap,oi
+  python3 "$here/analyze.py" "$r" | tee "$r/tables.md"
+}
+
+case "${1:-}" in
+  build) build ;;
+  run) shift; run "$@" ;;
+  *) echo "usage: tools/oneshot/oneshot.sh build | run [OUT]" >&2; exit 2 ;;
+esac
