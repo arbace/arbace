@@ -237,29 +237,60 @@
                              [[] 1] order)]
     {:header {:next-id next :source {:crop :c :program (:link (:source (:header link-unit)))}} :forms forms}))
 
+(defn top-aeb
+  "CR4a's units and their link as one .aeb (each unit its section, the link last): {:bytes :entries}."
+  [reg units link-unit]
+  (enc/encode-file (mapv (fn [x] {:name (or (:unit (:source (:header x))) [:link]) :header (:header x) :forms (:forms x)
+                                  :dialects (enc/unit-dialects reg (:header x) (:forms x) nil)})
+                         (conj (vec units) link-unit))))
+
+(defn- swap-ends [v] (if (< (count v) 2) v (assoc v 0 (peek v) (dec (count v)) (first v))))
+
 (defn judge-top
-  "A CR4a unit split per top-level operation and linked back, its units' text read back, an .aeb of them decoded the same:
-  byte for byte. [:pass DETAIL STATS] or [:fail WHY]."
-  [reg u]
+  "CR4a's judge per program (CR6, SPEC.md §16.8): its unit split per top-level operation (split-top), every unit a kernel unit,
+  the units' text read back the same units and printed again the same bytes, the units and their link encoded to one .aeb,
+  decoded (each unit's section checked against its key, the index against its digest) to the same forms, and the decoded
+  units linked (link-top) to the program's unit, printed byte for byte. [:pass DETAIL STATS] or [:fail WHY].
+
+  control, for the negative controls: :drop (a unit dropped from the decoded units), :flip (a byte of a unit's section
+  changed in the .aeb), :swap (the link's first and last units swapped); each must fail."
+  [reg u & [control]]
   (try
     (let [{:keys [units] lu :link} (split-top u)
           all (conj units lu)
           ps (first (keep-indexed (fn [i x] (when-let [p (seq (k/unit-problems x))] [i (first p)])) all))
-          back (link-top units lu)
           txt (units-text all)
           again (read-units txt)
-          aeb (enc/encode-file (mapv (fn [x] {:name (or (:unit (:source (:header x))) [:link]) :header (:header x) :forms (:forms x)
-                                              :dialects (enc/unit-dialects reg (:header x) (:forms x) nil)}) all))
-          dcd (enc/decode-file (:bytes aeb) reg)
-          d (some (fn [[a b]] (or (enc/difference (:header a) (:header b)) (enc/difference (:forms a) (:forms b)))) (map vector all (:units dcd)))]
+          lu* (if (= control :swap) (update-in lu [:forms 0] (fn [op] (rebuild-op op (fn [_ a] (update a :units swap-ends)) identity))) lu)
+          aeb (top-aeb reg units lu*)
+          ^bytes b (:bytes aeb)
+          b (if (= control :flip)
+              (let [[us ue] (:units (enc/read-file-index b reg)) c (aclone b) at (+ (long us) (quot (- (long ue) (long us)) 2))]
+                (aset-byte c at (unchecked-byte (bit-xor 0x01 (long (aget c at))))) c)
+              b)
+          dcd (vec (:units (enc/decode-file b reg)))
+          d (some (fn [[a x]] (or (enc/difference (:header a) (:header x)) (enc/difference (:forms a) (:forms x)))) (map vector (conj units lu*) dcd))
+          dus (pop dcd)
+          dus (if (= control :drop) (vec (concat (take 1 dus) (drop 2 dus))) dus)
+          back (link-top dus (peek dcd))]
       (cond
         ps [:fail (str "units: unit " (first ps) ": " (second ps))]
-        (not= (k/print-unit back) (k/print-unit u)) [:fail "link: printed, other bytes"]
         (not= (mapv #(select-keys % [:header :forms]) again) all) [:fail "units: read back, other units"]
+        (not= txt (units-text (mapv #(select-keys % [:header :forms]) again))) [:fail "units: printed again, other bytes"]
         d [:fail (str "aeb: decoded, other forms at " (pr-str d))]
-        :else [:pass "split per top-level operation, linked, read back, encoded and decoded: byte for byte"
-               {:units (count units) :aeb (alength ^bytes (:bytes aeb)) :text (count txt)}]))
+        (not= (k/print-unit back) (k/print-unit u)) [:fail "link: the decoded units linked, printed, other bytes"]
+        :else [:pass "split per top-level operation, read back, encoded, decoded and linked: byte for byte"
+               {:units (count units) :aeb (alength b) :text (count txt)}]))
     (catch arbace.lang.ExceptionInfo e [:fail (.getMessage e)])))
+
+(defn top-controls
+  "judge-top's negative controls on a program's unit: [[NAME OK DETAIL] ...], each OK when its judge fails with its message."
+  [reg u]
+  (for [[nm ctl expect] [["top-unit-dropped" :drop "which no unit is"]
+                         ["top-unit-bytes" :flip "do not hash to its by-name key"]
+                         ["top-link-swapped" :swap "the decoded units linked, printed, other bytes"]]]
+    (let [[v why] (judge-top reg u ctl)]
+      [nm (and (= v :fail) (str/includes? (str why) expect)) (str (name v) ": " why)])))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the references between units (the content keys' graph)
@@ -420,13 +451,13 @@
         cs ((requiring-resolve 'arbace.kernel.cstruct/raise-file) root "test/core/kernel/c-sample.c")
         [tv twhy tst] (judge-top reg cs)
         {tus :units tlu :link} (split-top cs)]
-    [(ok-row :sample "c-sample-units.core" (= txt want) (if (= txt want) "the units' text, byte for byte" "differs from the split's text"))
+    (vec (mapcat #(if (seq? %) % [%]) [(ok-row :sample "c-sample-units.core" (= txt want) (if (= txt want) "the units' text, byte for byte" "differs from the split's text"))
      (ok-row :sample "c-sample" (= v :pass) (if (= v :pass) (str why "; " (k/pr-data st)) why))
      (ok-row :sample "one edit" (and (= 1 moved) (pos? cmoved))
              (str "twice's constant changed: " moved " unit moved by name of " (count units) "; " cmoved " by content (the units naming twice's)"))
      (ok-row :sample "c-sample.c (CR4a)" (= tv :pass) (if (= tv :pass) (str twhy "; " (k/pr-data tst)) twhy))
-     (ctl "top-unit-missing" #(link-top (vec (rest tus)) tlu) "which no unit is")
      (ctl "top-unit-unlinked" #(link-top tus (update-in tlu [:forms 0] (fn [op] (rebuild-op op (fn [_ a] (update a :units pop)) identity)))) "is not in the link")
+     (for [[nm ok d] (top-controls reg cs)] (ok-row :control nm ok (str "refused: " d)))
      (ctl "unnamed-reference" #(link units (update-in lu [:forms 0] (fn [op] (rebuild-op op (fn [_ a] (update a :fns pop)) identity))))
           "which the link does not number")
      (ctl "unit-dropped" #(let [b (link (vec (rest units)) lu)] (when (not= (:forms b) (:forms u)) (refuse "link: other forms")) b)
@@ -437,7 +468,7 @@
           "given twice")
      (ctl "store-stale" #(let [cmds (assoc (mapv lower-unit units) 0 (lower-unit code-unit))]
                            (when (not= (link-commands cmds lu) nodes) (refuse "lower per unit: other node text")))
-          "other node text")]))
+          "other node text")]))))
 
 (defn- arg-cores [dirs]
   (vec (for [d dirs f (sort (.list (java.io.File. ^String d))) :when (str/ends-with? f ".core")] (str d "/" f))))
