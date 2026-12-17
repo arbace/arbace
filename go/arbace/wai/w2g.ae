@@ -8,15 +8,15 @@
     ^{:line 8} [sort "sort"]
     ^{:line 9} [strconv "strconv"]
     ^{:line 10} [strings "strings"]])
-
-
-
-
-
-
-
-
-
+    ;; w2g (doc/wasm/WAI.md §9; doc/wasm/WASM-SURVEY.md §7, WAS10 (a), WA7): a module's functions translated to Go, compiled by Go
+    ;; with wai into an AOT program in which each translated function runs as Go code in place of the interpreter. The unit is wai's
+    ;; internal code (§3): its static stack heights make every operand a slot of the frame known at translation, its branches carry
+    ;; their targets, so a function becomes one Go function with a label a branch target and a goto a branch; each instruction that
+    ;; is not a transfer of control is the interpreter's own case (w2gCases, generated from exec.go by `waidriver w2g-cases`) with
+    ;; the instruction's fields made constants. The calling convention is the interpreter's (the arguments and results on the
+    ;; machine's stack at the frame's base), so translated and interpreted functions call each other and the hosts freely. A
+    ;; function with try_table's handlers or a tail call is left to the interpreter (the first part of WA7). The translated
+    ;; functions are registered by the module's SHA-256 (RegisterAOT) and attached at instantiation.
 
 
 
@@ -226,7 +226,7 @@
 ^{:go/end 249} (go/func w2gFields ^string [^string body ^{:tag (* Code)} c ^int k ^bool shared]
   (let [in (aget (.-Ins c) k)
       ^{:line 228} rt (or shared (w2gRuntimeFields (.-Op in)))
-
+      ;; shared: the instructions through w2gFunc's array pointer ins (no bounds check: the shape fixes their count)
       ^{:line 230} insAt "code.Ins"]
     (when shared
       (set! insAt "ins"))
@@ -297,7 +297,7 @@
     (when seg
       (set! (values retNil retE) (values "return -1, nil" ^{:go/end 298} (fn ^string [^string e] (+ "return -1, " e)))))
 
-
+    ;; idx: an index immediate (a function's, a table's, a tag's) of the instruction k, a constant or read from the code
     (let [idx ^{:go/end 306} (fn ^string [^int k ^uint32 a]
           (when shared
             (return (fmt/Sprintf "ins[%d].A" k)))
@@ -334,7 +334,7 @@
         (fmt/Fprintf b "\tfor i := %d; i < %d; i++ {\n\t\tst[fp+i] = V{}\n\t}\n" (.-NParams c) (.-NLocals c)))
 
       (.WriteString b "\tvar sp int\n\tvar exn *Exn\n\tvar g *Func\n\t_, _, _, _, _ = code, inst, sp, exn, g\n")
-
+      ;; jump: to pc t, a return when t is the function's end (the results moved to the frame's base)
       (let [jump ^{:go/end 347} (fn ^string [^int t ^string ind]
             (when (and (< t (len (.-Ins c))) (== (.-Op (aget (.-Ins c) t)) OpReturn))
               (let [n (.-A (aget (.-Ins c) t))]
@@ -348,8 +348,8 @@
           ^{:line 348} brTo ^{:go/end 350} (fn ^string [^uint32 a ^uint32 h ^int t ^string ind]
             (+ (fmt/Sprintf "%ssp = X_br(st, sp, fp, %d, %d)\n" ind a h) (jump t ind)))
 
-
-
+          ;; an exception (a callee's, a throw's): returned to the caller, or with try_table's handlers looked up at the instruction k
+          ;; (Machine.catch, as the interpreter's throw: label)
           ^{:line 353} hasH (> (len (.-Handlers c)) 0)
           ^{:line 354} thrown false
           ^{:line 355} raise ^{:go/end 361} (fn ^string [^string e ^int k ^string ind]
@@ -359,7 +359,7 @@
             (set! thrown true)
             (fmt/Sprintf "%sexn = %s\n%sat = %d\n%sgoto Lthrow\n" ind e ind k ind))
 
-
+          ;; the handlers' targets, when an instruction can raise (else Lthrow and its switch are not written, nor their labels)
           ^{:line 363} raises false]
         (range [_ in (.-Ins c)]
           (switch (.-Op in)
@@ -382,7 +382,7 @@
         (when hasH
           (.WriteString b "\tvar at int\n\t_ = at\n"))
 
-
+        ;; the labels: the branch targets of lo..hi (and a segment's first instruction), a segment's entries
         (let [labels (lit (map int bool))]
           (range [t targets]
             (when (and (>= t lo) (< t hi))
@@ -431,7 +431,7 @@
                     (fmt/Fprintf b "\tcopy(st[fp:fp+%d], st[sp-%d:sp])\n\t%s\n" (.-A in) (.-A in) retNil))
                   (case [OpBrTable]
                     (let [tb (aget (.-Tables c) (.-B in))
-
+                        ;; the entries grouped by target (the last is the default, as are indices beyond)
                         ^{:line 435} last (aget tb (- (len tb) 1))
                         ^{:line 436} groups (lit (map target (slice int)))
                         ^{:line 437 :tag (slice target)} order (zero (slice target))]
@@ -469,7 +469,7 @@
 
                       (.WriteString b (+ (brTo (.-A in) (.-B in) (conv int (.-C in)) "\t\t") "\t}\n"))))
                   (case [OpReturnCall OpReturnCallIndirect OpReturnCallRef]
-
+                    ;; the callee's arguments moved to the frame's base, the call left to Machine.run's trampoline
                     (let [^string get (zero string)]
                       (switch (.-Op in)
                         (case [OpReturnCall]
@@ -504,7 +504,7 @@
               (fmt/Fprintf b "\treturn %d, nil\n" hi))
 
             (when thrown
-
+              ;; the handlers: the clause's target with its values pushed (Machine.catch), else the exception to the caller
               (.WriteString b ^{:go/breaks [4]} (+ "Lthrow:\n\t{\n\t\tnpc, nsp, ok := m.X_catch(code, inst, fp, at, exn)\n\t\tif !ok {\n\t\t\t" (retE "exn") "\n\t\t}\n"
                   "\t\tst = m.X_stack()\n\t\tsp = nsp\n\t\tswitch npc {\n"))
               (let [seen (lit (map int bool))]

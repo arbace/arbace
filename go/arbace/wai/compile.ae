@@ -48,7 +48,7 @@
 (go/type Code "Code is a function's (or a constant expression's) internal code.\n" (struct
     ^{:line 49 :tag (slice Ins)} Ins
     ^{:line 50 :tag int} NParams
-    ^{:line 51 :tag int} NLocals
+    ^{:line 51 :tag int} NLocals ; with the parameters
     ^{:line 52 :tag int} NResults
     ^{:line 53 :tag int} MaxHeight
     ^{:line 54 :tag (slice (slice target))} Tables
@@ -133,7 +133,7 @@
               (default
                 (set! (values (aget effPop op) (aget effPush op)) (values 1 1))))))
 
-
+        ;; the atomic accesses (threads, queue 326): their size, their stack effect
         (do (let [sz (atomicSizeOf n)]
             (when (> sz 0)
               (aset atomicSize op sz)
@@ -193,7 +193,7 @@
   ^{:line 193} [^{:val 2} lIf]
   ^{:line 194} [^{:val 3} lTry]
   ^{:line 195} [^{:val 4} lFunc]
-  ^{:line 196} [^{:val 5} lLegacy])
+  ^{:line 196} [^{:val 5} lLegacy]) ; the legacy exceptions' try (WA8)
 
 
 (go/type label (struct
@@ -283,7 +283,7 @@
 
 
 ^{:go/end 296} (go/method heap ^int32 [^{:tag (* compiler)} c]
-
+  ;; an exact heap type (0x62 and a type index; custom descriptors, queue 327): the canonical id with hExactBit
   (let [x (conv int32 0)]
     (when (== (aget (.-b (.-r c)) (.-p (.-r c))) 98)
       (inc! (.-p (.-r c)))
@@ -379,12 +379,12 @@
       (case [11]
         (let [l (aget (.-labels c) (- (len (.-labels c)) 1))]
           (when (and (== (.-kind l) lLegacy) (.-inCatch l) (not (.-outerDead l)) (not (.-dead c)))
-
+            ;; the last catch's results moved down over its slot (a branch to the try's end)
             (.brIns c OpBr 0))
 
           (set! (.-labels c) (subslice (.-labels c) _ (- (len (.-labels c)) 1)))
           (when (== (.-kind l) lFunc)
-
+            ;; the end of the function: its results to the frame's base
             (range [_ p (.-patches l)]
               (p (len (.-Ins (.-code c)))))
 
@@ -411,7 +411,7 @@
 
           (return nil)))
       (case [6]
-
+        ;; legacy try (WA8): a block whose body's range has a handler, closed by its first catch, catch_all or delegate
         (let [(values np nr) (.blocktype c)
             ^{:line 416} l (addr (lit label :kind lLegacy :np np :nr nr :outerDead (.-dead c) :height (- (.-h c) np)))]
           (when (not (.-dead c))
@@ -420,8 +420,8 @@
           (set! (.-labels c) (append (.-labels c) l))
           (return nil)))
       (case [7 25]
-
-
+        ;; catch TAG, catch_all: the body (or the previous catch) jumps to the end; the clause's code starts here with the
+        ;; exception's reference in the slot at the try's height, then the tag's values
         (let [l (aget (.-labels c) (- (len (.-labels c)) 1))
             ^{:line 426 :tag uint32} tag (zero uint32)
             ^{:line 427} np 0
@@ -433,7 +433,7 @@
 
           (when (not (.-outerDead l))
             (cond (and (not (.-dead c)) (.-inCatch l))
-
+              ;; a catch's results above its slot: moved down to the try's height as a branch to its end moves them
               (.brIns c OpBr 0)
               (not (.-dead c))
               (let [j (.emit c (lit Ins :Op OpJump))]
@@ -455,7 +455,7 @@
 
           (return nil)))
       (case [24]
-
+        ;; delegate L: the try ends; an exception of its body goes on past the handlers of the blocks between it and the label L
         (let [d (.u32 r)
             ^{:line 460} l (aget (.-labels c) (- (len (.-labels c)) 1))]
           (set! (.-labels c) (subslice (.-labels c) _ (- (len (.-labels c)) 1)))
@@ -481,7 +481,7 @@
 
           (return nil)))
       (case [9]
-
+        ;; rethrow L: the caught exception of the catch block L, from its slot
         (let [d (.u32 r)]
           (when (.-dead c)
             (return nil))
@@ -591,8 +591,8 @@
             (when (.-dead c)
               (return nil))
 
-
-
+            ;; the descriptor casts (custom descriptors, queue 327): a test of the value under the descriptor, which leaves
+            ;; the value and a flag, then br_if
             (when (or (== op OpBrOnCastDescEq) (== op OpBrOnCastDescEqFail))
               (.emit c (lit Ins :Op op :D (conv uint32 (bit-and (>> f 1) 1)) :E h2))
               (.adj c 1 0)
@@ -600,7 +600,7 @@
               (.popped c (- (len (.-Ins (.-code c))) 1))
               (return nil))
 
-
+            ;; D: the target type's nullability, E its heap type
             (let [i (.emit c (lit Ins :Op op :D (conv uint32 (bit-and (>> f 1) 1)) :E h2))
                 (values a h) (.branch c d ^{:go/end 605} (fn [^int pc] (set! (.-C (aget (.-Ins (.-code c)) i)) (conv uint64 pc))))]
               (set! (.-A (aget (.-Ins (.-code c)) i)) (conv uint32 a))
@@ -646,7 +646,7 @@
             (.adj c (len (.-Params t)) (len (.-Results t)))
             (return nil)))
         (case [OpCallIndirect OpReturnCallIndirect]
-
+          ;; binary: type then table
           (let [tid (aget (.-Types m) (.-A ins))]
             (set! (values (.-A ins) (.-B ins)) (values (.-B ins) (conv uint32 tid)))
             (let [t (aget ctypes tid)]
@@ -698,7 +698,7 @@
           (set! (.-A ins) (conv uint32 (aget (.-Types m) (.-A ins))))
           (set! (.-B ins) (conv uint32 (aget (.-Types m) (.-B ins)))))
         (case [OpTableInit OpMemoryInit]
-
+          ;; binary: the segment then the table or memory
           (set! (values (.-A ins) (.-B ins)) (values (.-B ins) (.-A ins))))
         (case [OpMemoryGrow OpMemorySize]
           (when (and (< (conv int (.-A ins)) (len (.-MemTypes m))) (.-Addr64 (aget (.-MemTypes m) (.-A ins))))
