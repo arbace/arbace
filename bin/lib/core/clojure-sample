@@ -14,6 +14,10 @@
 # (ARBACE_HOST_EXE) with --twin: every probe, test and control also on the twin; --no-twin: corejrt.ae alone, on the tools'
 # host. --bench: the probes' speed on each evaluator (the least of 3 interleaved rounds, NS/speed.edn). Work in
 # .tmp/core-clojure/NS. Exit 1 on a failure.
+# Phase 3 (queue 705, SPEC §21.9): the namespaces arbace.core loads (arbace.core.protocols, arbace.instant, arbace.uuid,
+# arbace.java.io) and arbace.test with what it loads (arbace.template, arbace.stacktrace), in load order; a namespace's test
+# files (none, one or more pins) are judged together, and the check runs in .tmp/core-clojure/NS/cwd, the files its probes make
+# there emptied before each side's run.
 # Usage: bin/core-kernel clojure-sample [--no-twin] [--bench] [NS ...]
 set -uo pipefail
 root=$(cd "$(dirname "$0")/../../.." && pwd)
@@ -28,35 +32,41 @@ while [ $# -gt 0 ]; do
     *) break ;;
   esac
 done
-[ $# -gt 0 ] || set -- arbace.math arbace.string arbace.set arbace.walk cr9.sample
+[ $# -gt 0 ] || set -- arbace.math arbace.string arbace.set arbace.walk cr9.sample arbace.core.protocols
 if [ $twin = 1 ]; then
   "$root/bin/lib/core/corejrt-build" --ensure || exit 1
   export ARBACE_HOST_EXE=$root/.tmp/core-corejrt/corejrtrun
   flags+=(--twin)
 fi
 export GOMAXPROCS=${GOMAXPROCS:-2} GOMEMLIMIT=${GOMEMLIMIT:-1500MiB}
+d=$root/test/core/clojure
 st=0
 for ns in "$@"; do
+  # the namespace's upstream test files, by pin (none: its grid and its controls alone)
   case $ns in
-    arbace.math|arbace.string|arbace.set|arbace.walk) pin=$root/test/core/clojure/${ns#arbace.}-test.pin ;;
-    cr9.sample) pin= ;;
-    *) echo "clojure-sample: no test file pinned for $ns (arbace.math, arbace.string, arbace.set, arbace.walk, cr9.sample)" >&2; exit 2 ;;
+    arbace.math|arbace.string|arbace.set|arbace.walk) pins=$d/${ns#arbace.}-test.pin ;;
+    arbace.java.io) pins=$d/java-io-test.pin ;;
+    arbace.test) pins="$d/test-test.pin $d/test-fixtures-test.pin" ;;
+    cr9.sample|arbace.core.protocols|arbace.instant|arbace.uuid|arbace.template|arbace.stacktrace) pins= ;;
+    *) echo "clojure-sample: $ns is not one of the namespaces lowered (arbace.math arbace.string arbace.set arbace.walk cr9.sample arbace.core.protocols arbace.instant arbace.uuid arbace.java.io arbace.template arbace.stacktrace arbace.test)" >&2; exit 2 ;;
   esac
   w=$root/.tmp/core-clojure/$ns
-  rm -rf "$w"; mkdir -p "$w"
-  if [ -z "$pin" ]; then
-    arbace_tool -p "$root/test/core/clojure" -m arbace.kernel.clojure-check check "$root" "$ns" - "$w" - "${flags[@]}" || st=1
-    continue
-  fi
-  pinv() { sed -n "s/^ *:\{0,1\}{\{0,1\}:$1 \"\([^\"]*\)\".*/\1/p" "$pin" | head -1; }
-  url=$(pinv url) sha=$(pinv sha256)
-  t=$root/.tmp/core-clojure/upstream/$sha.clj
-  if [ "$(sha256sum "$t" 2> "$TMPDIR/clojure-sample.err" | cut -c1-64)" != "$sha" ]; then
-    mkdir -p "${t%/*}"
-    curl -fsSL --max-time 60 -o "$t.part" "$url" || { echo "clojure-sample: the test file not fetched ($url)" >&2; exit 1; }
-    [ "$(sha256sum "$t.part" | cut -c1-64)" = "$sha" ] || { echo "clojure-sample: the test file's sha256 is not its pin's" >&2; exit 1; }
-    mv "$t.part" "$t"
-  fi
-  arbace_tool -m arbace.kernel.clojure-check check "$root" "$ns" "$t" "$w" "$pin" "${flags[@]}" || st=1
+  rm -rf "$w"; mkdir -p "$w/cwd"
+  ts= ps=
+  for pin in $pins; do
+    pinv() { sed -n "s/^ *:\{0,1\}{\{0,1\}:$1 \"\([^\"]*\)\".*/\1/p" "$pin" | head -1; }
+    url=$(pinv url) sha=$(pinv sha256)
+    t=$root/.tmp/core-clojure/upstream/$sha.clj
+    if [ "$(sha256sum "$t" 2> "$TMPDIR/clojure-sample.err" | cut -c1-64)" != "$sha" ]; then
+      mkdir -p "${t%/*}"
+      curl -fsSL --max-time 60 -o "$t.part" "$url" || { echo "clojure-sample: the test file not fetched ($url)" >&2; exit 1; }
+      [ "$(sha256sum "$t.part" | cut -c1-64)" = "$sha" ] || { echo "clojure-sample: the test file's sha256 is not its pin's" >&2; exit 1; }
+      mv "$t.part" "$t"
+    fi
+    ts=${ts:+$ts,}$t ps=${ps:+$ps,}$pin
+  done
+  path=()
+  [ "$ns" = cr9.sample ] && path=(-p "$d")
+  (cd "$w/cwd" && arbace_tool "${path[@]}" -m arbace.kernel.clojure-check check "$root" "$ns" "${ts:--}" "$w" "${ps:--}" "${flags[@]}") || st=1
 done
 exit $st

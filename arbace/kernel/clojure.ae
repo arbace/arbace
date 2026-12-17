@@ -21,10 +21,13 @@
   - `try` a `dc.prompt {:tag \"jvm\"}` whose second region is the catches (its block's argument the throwable, each catch a
     match by `obj.is`, none matching: an abort outward), `finally` a `dc.wind` with an empty before; `throw` a
     `dc.abort {:tag \"jvm\"}` carrying the throwable (CR9-7, CR9-15);
-  - constants `core.const {:datum TEXT}` (Clojure's printed text, read back equal; a class `:class`, a var `:var`).
+  - constants `core.const {:datum TEXT}` (Clojure's printed text, read back equal; a class `:class`, a var `:var`);
+  - a def wherever it stands a `unit.global-set` (CR9-29: the analyzer wraps a top-level let, loop or try in a fn); `set!` of
+    a var its `Var.set`, of a host field `obj.set {:member :desc}` (CR9-30); `case` a chain of `scf.if`s over its switch's
+    key, as c2j's switch takes them (CR9-31).
 
   The setup forms (`ns`, `set!`, `in-ns`, `require`) are recorded in `:setup`, not lowered (CR9-16). A kind not lowered yet is
-  refused with its name: a recorded class, never a skip.
+  refused with its name: the form is left out of the unit and recorded in `:refused` with its class (CR9-32), never a skip.
 
   -main lower ROOT NS OUT    NS's unit (its source arbace/NS.ae) into OUT, judged (printed, read back, printed again, the
                              control checker); exit 1 on a failure"
@@ -328,7 +331,7 @@
 
 (defn- yield-op [v] (mk-op [] 'scf.yield [v]))
 
-(declare lower-fn)
+(declare lower-fn lower-def)
 
 (defn- binding-init
   "A let or loop binding's init (c2j's emit-binding-init): its value, of the binding's primitive type when it has one."
@@ -502,6 +505,151 @@
           (let [[o r] (static-call "arbace.lang.Reflector/invokeConstructor" "(Ljava/lang/Class;[Ljava/lang/Object;)Ljava/lang/Object;" [cv a])]
             [(-> oc (into oa) (into o)) r nil]))))))
 
+(defn- lower-assign
+  "set! (c2j's emit-assign): of a var, its Var.set; of a host field not final, the target cast to the field's class before
+  the value's code runs, the value as the field's type, then obj.set {:member :desc} (:static true for a class's), the
+  value the set!'s; a final one by Reflector's setters, as c2j sets it (CR9-30)."
+  [env n]
+  (let [tn (node (:target n)) val (:val n)
+        final? (fn [^java.lang.reflect.Field f] (java.lang.reflect.Modifier/isFinal (.getModifiers f)))]
+    (case (:op tn)
+      "var" (let [[oc cv] (const (:var tn))]
+              (then (box (lower env val))
+                    (fn [v] (let [[o r] (op1 'obj.call [cv v] {:member "arbace.lang.Var/set" :desc "(Ljava/lang/Object;)Ljava/lang/Object;"
+                                                               :dispatch :virtual})]
+                              [(into oc o) r nil]))))
+      "instance-field"
+      (let [^java.lang.reflect.Field f (:field tn)]
+        (if (and f (public? (.getDeclaringClass f)) (not (final? f)))
+          (let [[to tv] (box (lower env (:target tn)))]
+            (if (terminated? tv) [to none nil]
+              (let [[co ct] (op1 'obj.cast [tv] {:class (.getName (.getDeclaringClass f))})
+                    [vo vv vp] (typed-arg env val (.getType f))]
+                (if (terminated? vv) [(-> to (into co) (into vo)) none nil]
+                  (let [[cv cvv] (if (cast-param? (.getType f)) (op1 'obj.cast [vv] {:class (.getName (.getType f))}) [[] vv])
+                        so (mk-op [] 'obj.set [ct cvv] :attrs {:member (member (.getDeclaringClass f) (.getName f)) :desc (desc-of (.getType f))})
+                        [bo bv] (box [[] cvv (when (.isPrimitive (.getType f)) (.getType f))])]
+                    [(-> to (into co) (into vo) (into cv) (conj so) (into bo)) bv nil])))))
+          (let [[to tv] (box (lower env (:target tn)))
+                [os s] (const (str (:fieldName tn)))]
+            (if (terminated? tv) [to none nil]
+              (then (box (lower env val))
+                    (fn [v] (let [[o r] (static-call "arbace.lang.Reflector/setInstanceField" "(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/Object;)Ljava/lang/Object;" [tv s v])]
+                              [(-> to (into os) (into o)) r nil])))))))
+      "static-field"
+      (let [^java.lang.reflect.Field f (:field tn)]
+        (when-not f (refuse "lower: set! of a static field by reflection"))
+        (if (final? f)
+          (let [[oc c] (const (.getDeclaringClass f)) [os s] (const (.getName f))]
+            (then (box (lower env val))
+                  (fn [v] (let [[o r] (static-call "arbace.lang.Reflector/setStaticField" "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Object;)Ljava/lang/Object;" [c s v])]
+                            [(-> oc (into os) (into o)) r nil]))))
+          (let [[vo vv] (typed-arg env val (.getType f))]
+            (if (terminated? vv) [vo none nil]
+              (let [so (mk-op [] 'obj.set [vv] :attrs {:member (member (.getDeclaringClass f) (.getName f)) :desc (desc-of (.getType f)) :static true})
+                    [bo bv] (box [[] vv (when (.isPrimitive (.getType f)) (.getType f))])]
+                [(-> (vec vo) (conj so) (into bo)) bv nil])))))
+      (refuse "lower: set! of a " (:op tn)))))
+
+(defn- as-long
+  "l, [OPS VALUE PRIM], as a primitive long (an int widened, a reference by RT's longCast)."
+  [l]
+  (let [p (nth l 2)]
+    (cond (= p Long/TYPE) l
+          (= p Integer/TYPE) (conv l p Long/TYPE)
+          (nil? p) (unbox-arg l Long/TYPE false)
+          :else (refuse "lower: case of a " p " key"))))
+
+(defn- lower-case
+  "case* (c2j's emit-case): the switch's key (Util.hash of the value, or a number's intValue, shifted and masked), each test's
+  key compared in turn, its check (Util.equiv, identity, or the long values') choosing its then or the default; the default
+  when no key is the value's. The value is boxed (CR9-31)."
+  [env n]
+  (let [[eo ev ep :as el] (lower env (:expr n))]
+    (if (terminated? ev) [eo none nil]
+      (let [shift (:shift n) mask (:mask n)
+            tests (into (sorted-map) (:tests n))
+            thens (:thens n)
+            skip (set (:skipCheck n))
+            tt (:testType n)
+            int-test? (= tt :int)
+            eref (fn [] (box [[] ev ep]))
+            dflt (fn [] (box (lower env (:defaultExpr n))))
+            ;; k, an i32 value, as an i64 shifted and masked
+            sm (fn [[ko kv]]
+                 (let [[o1 k64] (op1 'num.conv [kv] {:from "i32" :ty "i64"} Long/TYPE)]
+                   (if (zero? mask)
+                     [(into (vec ko) o1) k64]
+                     (let [[o2 sv] (const (long shift) Long/TYPE)
+                           [o3 r1] (op1 'num.int [k64 sv] {:op "shr" :ty "i64" :overflow "wrap"} Long/TYPE)
+                           [o4 mv] (const (long mask) Long/TYPE)
+                           [o5 r2] (op1 'num.int [r1 mv] {:op "and" :ty "i64" :overflow "wrap"} Long/TYPE)]
+                       [(-> (vec ko) (into o1) (into o2) (into o3) (into o4) (into o5)) r2]))))
+            check (fn [i t]
+                    ;; [OPS VALUE] a boolean, or nil: the then with no check
+                    (cond
+                      (and int-test? (nil? ep))
+                      (let [[eo2 e2] (eref) [to tv] (box (lower env t))
+                            [o r] (static-call "arbace.lang.Util/equiv" "(Ljava/lang/Object;Ljava/lang/Object;)Z" [e2 tv] Boolean/TYPE)]
+                        [(-> (vec eo2) (into to) (into o)) r])
+                      (and int-test? (= ep Long/TYPE))
+                      (let [[to tv] (as-long (lower env t)) [o r] (op1 'num.cmp [tv ev] {:op "eq" :ty "i64"} Boolean/TYPE)]
+                        [(into (vec to) o) r])
+                      int-test?
+                      (when-not (zero? mask)
+                        (let [[to tv] (as-long (lower env t)) [lo lv] (as-long [[] ev ep])
+                              [o r] (op1 'num.cmp [tv lv] {:op "eq" :ty "i64"} Boolean/TYPE)]
+                          [(-> (vec to) (into lo) (into o)) r]))
+                      (contains? skip i) nil
+                      (= tt :hash-identity)
+                      (let [[eo2 e2] (eref) [to tv] (box (lower env t))
+                            [o r] (static-call "arbace.lang.Util/identical" "(Ljava/lang/Object;Ljava/lang/Object;)Z" [e2 tv] Boolean/TYPE)]
+                        [(-> (vec eo2) (into to) (into o)) r])
+                      :else
+                      (let [[eo2 e2] (eref) [to tv] (box (lower env t))
+                            [o r] (static-call "arbace.lang.Util/equiv" "(Ljava/lang/Object;Ljava/lang/Object;)Z" [e2 tv] Boolean/TYPE)]
+                        [(-> (vec eo2) (into to) (into o)) r])))
+            ifv (fn [cv a b]
+                  (let [r (fresh)]
+                    [[(mk-op [r] 'scf.if [cv] :regions [(region-of [] a yield-op) (region-of [] b yield-op)] :attrs {:truth :clojure})]
+                     (if (and (terminated? (second a)) (terminated? (second b))) none r) nil]))
+            arm (fn [i t]
+                  (let [th (box (lower env (get thens i)))]
+                    (if-let [[co cv] (check i t)]
+                      (let [[o r] (ifv cv th (dflt))] [(into (vec co) o) r nil])
+                      th)))
+            chain (fn [[ko kv]]
+                    (reduce (fn [els [i t]]
+                              (let [[io iv] (const (long i) Long/TYPE)
+                                    [qo qv] (op1 'num.cmp [kv iv] {:op "eq" :ty "i64"} Boolean/TYPE)
+                                    [o r] (ifv qv (arm i t) els)]
+                                [(-> (vec io) (into qo) (into o)) r nil]))
+                            (dflt) (reverse (seq tests))))
+            pt ep
+            body (cond
+                   (not int-test?)
+                   (let [[bo bv] (eref)
+                         [ho hv] (static-call "arbace.lang.Util/hash" "(Ljava/lang/Object;)I" [bv] Integer/TYPE)
+                         [ko kv] (sm [(into (vec bo) ho) hv])
+                         [co cv] (chain [ko kv])]
+                     [(into (vec ko) co) cv nil])
+                   (nil? pt)
+                   (let [[bo bv] (eref)
+                         [io iv] (op1 'obj.is [bv] {:class "java.lang.Number"} Boolean/TYPE)
+                         [vo vv] (op1 'obj.call [bv] {:member "java.lang.Number/intValue" :desc "()I" :dispatch :virtual} Integer/TYPE)
+                         [ko kv] (sm [vo vv])
+                         [co cv cp :as c] (chain [ko kv])
+                         [o r] (ifv iv [(into (vec ko) co) cv cp] (dflt))]
+                     [(-> (vec bo) (into io) (into o)) r nil])
+                   (#{Long/TYPE Integer/TYPE} pt)
+                   (let [[ko kv] (if (= pt Long/TYPE) (op1 'num.conv [ev] {:from "i64" :ty "i32"} Integer/TYPE) [[] ev])
+                         [ko kv] (sm [ko kv])
+                         [co cv] (chain [ko kv])]
+                     [(into (vec ko) co) cv nil])
+                   (#{Short/TYPE Byte/TYPE} pt) (refuse "lower: case of a " pt " key")
+                   :else (dflt))]
+        [(into (vec eo) (first body)) (second body) nil]))))
+
 (defn- coll [env xs mem desc]
   (let [[oa a] (obj-array env xs)]
     (if (terminated? a) [oa none nil] (let [[o r] (static-call mem desc [a])] [(into oa o) r nil]))))
@@ -584,6 +732,9 @@
                              [o2 r] (static-call "arbace.lang.Compiler$AOT/strConcat" "([Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/String;" [tarr a])]
                          [(-> ot (into oa) (into o0) (into o1) (into o2)) r nil])))
       "fn" (lower-fn env n)
+      "def" (lower-def env n)
+      "set!" (lower-assign env n)
+      "case" (lower-case env n)
       (refuse "lower: no lowering yet of " (:op n) (when (:type n) (str " " (:type n)))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -674,30 +825,31 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the namespace
 
+(defn- lower-def
+  "A def (at the top, inside a top-level form or in a fn: CR9-29): its init, its metadata, the var's root set (the metadata the
+  second operand, CR9-23); its value the var."
+  [env n]
+  (let [^arbace.lang.Var var (:var n)
+        [io iv] (if (:initProvided n) (box (lower env (:init n))) [[] nil])
+        [mo mv] (if (and (not (terminated? iv)) (:meta n)) (box (lower env (:meta n))) [[] nil])
+        s (fresh)]
+    (if (or (terminated? iv) (terminated? mv))
+      [(into (vec io) mo) none nil]
+      [(conj (into (vec io) mo)
+             (mk-op [s] 'unit.global-set (vec (keep identity [iv mv]))
+                    :attrs (cond-> {:name (str (.-ns var) "/" (.-sym var))}
+                             (pos? (or (:line n) 0)) (assoc :line (:line n))
+                             (not (:initProvided n)) (assoc :declare true)
+                             (and (nil? iv) mv) (assoc :meta-only true)
+                             (:isDynamic n) (assoc :dynamic true))))
+       s nil])))
+
 (defn lower-form
-  "A top-level form's analyzed node (a def) as a region of the unit: the init, the var's root set (its metadata the
-  second operand), the global's value yielded."
+  "A top-level form's analyzed node as a region of the unit: its operations, its value yielded (a def's the var)."
   [x unchecked]
-  (let [n (node x)
-        env {:locals {} :unchecked unchecked}]
-    (if-not (= "def" (:op n))
-      ;; another top-level form: its value yielded
-      (let [[o v] (box (lower env x))]
-        (when (terminated? v) (refuse "lower: a top-level form that does not return"))
-        (mk-region [] (conj (vec o) (yield-op v))))
-     (let [^arbace.lang.Var var (:var n)
-          [io iv] (if (:initProvided n) (box (lower env (:init n))) [[] nil])
-          [mo mv] (if (:meta n) (box (lower env (:meta n))) [[] nil])
-          s (fresh)]
-      (when (terminated? iv) (refuse "lower: a def whose init does not return"))
-      (mk-region [] (concat io mo
-                            [(mk-op [s] 'unit.global-set (vec (keep identity [iv mv]))
-                                    :attrs (cond-> {:name (str (.-ns var) "/" (.-sym var))}
-                                             (pos? (or (:line n) 0)) (assoc :line (:line n))
-                                             (not (:initProvided n)) (assoc :declare true)
-                                             (and (nil? iv) mv) (assoc :meta-only true)
-                                             (:isDynamic n) (assoc :dynamic true)))
-                             (yield-op s)]))))))
+  (let [[o v] (box (lower {:locals {} :unchecked unchecked} x))]
+    (when (terminated? v) (refuse "lower: a top-level form that does not return"))
+    (mk-region [] (conj (vec o) (yield-op v)))))
 
 (defn ns-file ^String [ns-sym] (str (sreplace (sreplace (str ns-sym) "-" "_") "." "/") ".ae"))
 
@@ -720,21 +872,51 @@
 
 (defn setup-form? [f] (and (seq? f) (contains? setup-heads (first f))))
 
+(defn refusal-class
+  "A refusal's class, from its message: the kind not lowered (case, letfn, monitor-enter, new-instance, ...), or what the
+  lowering cannot keep (a fn adapted to a functional interface, a constant that does not read back, ...)."
+  ^String [^String msg]
+  (let [m (re-find #"^lower: no lowering yet of ([^ ]+)" msg)]
+    (cond
+      m (second m)
+      (.contains msg "functional interface") "fi-adapt"
+      (.contains msg "constant that does not read back") "constant"
+      (.contains msg "by reflection") "reflective-field"
+      (.contains msg "does not return") "no-return"
+      :else (let [w (re-find #"^lower: ([^:]+)" msg)] (if w (.replace ^String (second w) " " "-") "other")))))
+
+(defn- form-head [f] (if (seq? f) (str (first f) (when (symbol? (second f)) (str " " (second f)))) (pr-str f)))
+
 (defn lower-ns
   "Namespace ns-sym (loaded: its vars and their classes are c2j's) as one unit (CR9-3 (a)). Its setup forms (ns, set!) are
-  recorded in :setup, not lowered (CR9-16)."
+  recorded in :setup, not lowered (CR9-16). A form the lowering refuses is left out of the unit (its var stays the
+  runtime's) and recorded in :refused as [INDEX HEAD CLASS] (CR9-32); :refused-msgs, beside the unit, the messages."
   [root ns-sym]
   (require ns-sym)
   (let [fs (source-forms root ns-sym)
         setup (vec (keep-indexed (fn [i f] (when (setup-form? f) [i (str (first f))])) fs))
-        defs (vec (remove setup-form? fs))
         unchecked (boolean (some #(and (seq? %) (= 'set! (first %)) (= '*unchecked-math* (second %)) (nth % 2)) fs))]
     (binding [*n* (volatile! -1)]
-      (let [rs (binding [*ns* (the-ns ns-sym)] (mapv #(lower-form (analyze ns-sym %) unchecked) defs))
+      (let [lowered (binding [*ns* (the-ns ns-sym)]
+                      (vec (keep-indexed
+                             (fn [i f]
+                               (when-not (setup-form? f)
+                                 (let [save @*n*]
+                                   (try [i (lower-form (analyze ns-sym f) unchecked)]
+                                        (catch arbace.lang.ExceptionInfo e
+                                          (if (:core/clojure (ex-data e))
+                                            (do (vreset! *n* save)
+                                                [i nil [i (form-head f) (refusal-class (.getMessage e))] (.getMessage e)])
+                                            (throw e)))))))
+                             fs)))
+            rs (vec (keep second lowered))
+            refused (vec (keep #(nth % 2 nil) lowered))
             u (mk-op [] 'unit.clojure [] :regions rs
-                     :attrs {:kind "clojure" :name (str ns-sym) :forms (count rs) :setup setup :file (ns-file ns-sym)})
+                     :attrs (cond-> {:kind "clojure" :name (str ns-sym) :forms (count rs) :setup setup :file (ns-file ns-sym)}
+                              (seq refused) (assoc :refused refused)))
             [fs2 nid] (k/assign-ids [any-alias u] 1)]
-        {:header {:next-id nid :source {:crop :clojure :ns (str ns-sym)}} :forms (vec fs2)}))))
+        {:header {:next-id nid :source {:crop :clojure :ns (str ns-sym)}} :forms (vec fs2)
+         :refused-msgs (vec (keep #(nth % 3 nil) lowered))}))))
 
 (defn judge-unit
   "A unit's text judged as CR7's are: read back with no problem, printed again the same bytes, the control checker's

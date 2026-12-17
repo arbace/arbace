@@ -100,7 +100,7 @@
     sNext))
 
 ;; ---------------------------------------------------------------------------------------------------------------
-;; host members (obj.call, obj.new, obj.get): resolved at load by their descriptors, called through jrt's member tables
+;; host members (obj.call, obj.new, obj.get, obj.set): resolved at load by their descriptors, called through jrt's member tables
 
 (go/func checkArg "checkArg: an argument of a public reference type that is not an instance of it raises jrt's ClassCastException
 (compiled code's checked cast).\n"
@@ -123,16 +123,24 @@ IllegalArgumentException for a null primitive or a mismatch.\n"
     (raise (jrt/IllegalArgumentException_New_String (jrt/Str "argument type mismatch"))))
   x)
 
-(go/func args "args evaluates operands as in f, each checked (checkArg) and converted (convertArg) for its parameter.\n"
+(go/func checkedArgs "checkedArgs evaluates operands as in f, each checked (checkArg) for its parameter.\n"
   ^{:tag (slice any)} [^{:tag (slice (* jrt/Class))} ps ^{:tag (slice expr)} as ^{:tag (* frame)} f]
   (let [out (make (slice any) (len as))]
     (range [i x as]
       (let [v (.ev x f)]
         (checkArg (aget ps i) v)
         (aset out i v)))
-    (range [i p ps]
-      (aset out i (convertArg p (aget out i))))
     out))
+
+(go/func convertArgs "convertArgs converts checked arguments vs for their parameters (convertArg), in place.\n"
+  ^{:tag (slice any)} [^{:tag (slice (* jrt/Class))} ps ^{:tag (slice any)} vs]
+  (range [i p ps]
+    (aset vs i (convertArg p (aget vs i))))
+  vs)
+
+(go/func args "args evaluates operands as in f, each checked (checkArg) and converted (convertArg) for its parameter.\n"
+  ^{:tag (slice any)} [^{:tag (slice (* jrt/Class))} ps ^{:tag (slice expr)} as ^{:tag (* frame)} f]
+  (convertArgs ps (checkedArgs ps as f)))
 
 (go/type stStatic "stStatic is obj.call :dispatch :static.\n"
   (struct ^int r ^{:tag (* jrt/MethodInfo)} m ^{:tag (slice (* jrt/Class))} ps ^{:tag (slice expr)} as))
@@ -145,21 +153,26 @@ IllegalArgumentException for a null primitive or a mismatch.\n"
   (put f (.-r s) (.ev (.-a s) f))
   sNext)
 
-(go/type stVirtual "stVirtual is obj.call :dispatch :virtual or :interface: the receiver nil raises NullPointerException, one
-not of c jrt's ClassCastException, unless java.lang.Object declares the member too (root).\n"
+(go/type stVirtual "stVirtual is obj.call :dispatch :virtual or :interface (iface), checked as compiled code checks (CR9-35): a
+class's member, a nil receiver raises NullPointerException at once; then a receiver not of c raises jrt's ClassCastException,
+unless java.lang.Object declares the member too (root); then the arguments' casts; then an interface's nil receiver raises
+NullPointerException.\n"
   (struct ^int r ^{:tag (* jrt/Class)} c ^{:tag (* jrt/MethodInfo)} m ^{:tag (* jrt/MethodInfo)} root
-          ^{:tag (slice (* jrt/Class))} ps ^expr t ^{:tag (slice expr)} as))
+          ^{:tag (slice (* jrt/Class))} ps ^expr t ^{:tag (slice expr)} as ^bool iface))
 (go/method run ^int [^{:tag (* stVirtual)} s ^{:tag (* frame)} f]
   (let [tv (.ev (.-t s) f)
         m (.-m s)]
-    (when (== tv nil)
+    (when (and (== tv nil) (not (.-iface s)))
       (raise (jrt/NPE)))
-    (when (not (.IsInstance_O__Z (.-c s) tv))
+    (when (and (!= tv nil) (not (.IsInstance_O__Z (.-c s) tv)))
       (when (== (.-root s) nil)
         (raise (jrt/ClassCast tv (.-c s))))
       (set! m (.-root s)))
-    (put f (.-r s) (jrt/Box ((.-Invoke m) tv (args (.-ps s) (.-as s) f))))
-    sNext))
+    (let [vs (checkedArgs (.-ps s) (.-as s) f)]
+      (when (== tv nil)
+        (raise (jrt/NPE)))
+      (put f (.-r s) (jrt/Box ((.-Invoke m) tv (convertArgs (.-ps s) vs))))
+      sNext)))
 
 (go/func callStep "callStep loads obj.call {:member \"C/name\" :desc :dispatch} (CR9-5 (a)).\n"
   ^step [^Map a ^{:tag (slice expr)} rd ^int r]
@@ -178,7 +191,7 @@ not of c jrt's ClassCastException, unless java.lang.Object declares the member t
         (when (!= n (- (len rd) 1))
           (fail "obj.call %s: %d arguments for %d parameters" (attrStr a "member") (- (len rd) 1) n))
         (return (addr (lit stVirtual :r r :c c :m (resolveMethod c nm ps) :root (rootMethod nm ps) :ps ps
-                           :t (aget rd 0) :as (subslice rd 1))))))
+                           :t (aget rd 0) :as (subslice rd 1) :iface (== (attrStr a "dispatch") "interface"))))))
     (fail "obj.call %s: :dispatch %s" (attrStr a "member") (attrStr a "dispatch"))
     nil))
 
@@ -224,6 +237,41 @@ reads it (a static field's class initialized first, a primitive boxed).\n"
     (let [s (addr (lit stGet :r r :c c :fl (assert (* jrt/Field) fl)))]
       (when (not (attrTrue a "static"))
         (set! (.-t s) (aget rd 0)))
+      s)))
+
+(go/type stSet "stSet is obj.set {:member :desc} of a host field (CR9-30), of a static field when t is nil: the target's class
+checked (nil passing), the value as the field's type (checkArg), then a nil target raises NullPointerException;
+java.lang.reflect.Field's set, as corejrt.ae writes it. No result.\n"
+  (struct ^{:tag (* jrt/Class)} c ^{:tag (* jrt/Field)} fl ^{:tag (* jrt/Class)} ft ^expr t ^expr x))
+(go/method run ^int [^{:tag (* stSet)} s ^{:tag (* frame)} f]
+  (if (== (.-t s) nil)
+    (let [v (.ev (.-x s) f)]
+      (checkArg (.-ft s) v)
+      (.Set_O_O__V (.-fl s) nil v))
+    (let [tv (.ev (.-t s) f)
+          v (.ev (.-x s) f)]
+      (when (and (!= tv nil) (not (.IsInstance_O__Z (.-c s) tv)))
+        (raise (jrt/ClassCast tv (.-c s))))
+      (checkArg (.-ft s) v)
+      (when (== tv nil)
+        (raise (jrt/NPE)))
+      (.Set_O_O__V (.-fl s) tv v)))
+  sNext)
+
+(go/func setStep ^step [^Map a ^{:tag (slice expr)} rd]
+  (when (== (attrStr a "member") "")
+    (fail "obj.set of a managed object (no :member): not this evaluator's"))
+  (let [(values cn nm) (splitMember (attrStr a "member"))
+        c (classNamed cn)
+        fl (lookup (fn ^any [] (.Ref (.GetField_String__Field c (jrt/Str nm)))))]
+    (when (== fl nil)
+      (fail "no field %s" (attrStr a "member")))
+    (let [jf (assert (* jrt/Field) fl)
+          s (addr (lit stSet :c c :fl jf :ft (.GetType__Class jf)))]
+      (if (attrTrue a "static")
+        (set! (.-x s) (aget rd 0))
+        (do (set! (.-t s) (aget rd 0))
+            (set! (.-x s) (aget rd 1))))
       s)))
 
 ;; obj.cast, obj.is, obj.array-new

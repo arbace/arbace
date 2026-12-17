@@ -13,7 +13,8 @@
   arbace.kernel, every operation one the core's tables define (arbace.kernel.control's defs), its attributes as its definition
   says; a unit the evaluator does not take is refused at load, naming the operation.
 
-  The globals: :private (the diffcheck's, CR9-18), the unit's own names each a var of its own, apart from the runtime's,
+  The globals: :private (the diffcheck's, CR9-18), the unit's own names each a var of its own (named as the runtime's, not
+  interned: CR9-33), apart from the runtime's,
   every other name the runtime's var; :install, the unit's names the runtime's vars (a namespace loaded by the core)."
   (:require [arbace.kernel :as k]
             [arbace.kernel.control :as ctl]))
@@ -111,7 +112,7 @@
     (fn [fr] (loop [i 0] (if (< i n) (let [s ((aget a i) fr)] (if (nil? s) (recur (inc i)) s)) nil)))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
-;; host members (obj.call, obj.new, obj.get)
+;; host members (obj.call, obj.new, obj.get, obj.set)
 
 (defn- check-arg [^Class p a]
   (when (and (some? a) (not (.isPrimitive p)) (not= p Object)
@@ -155,11 +156,15 @@
             root (try (.getMethod Object nm (into-array Class ps)) (catch Throwable _ nil))
             n (count ps) t (first rd) rd (vec (rest rd))]
         (when (not= n (count rd)) (refuse "obj.call " (:member attrs) ": " (count rd) " arguments for " n " parameters"))
-        (fn [fr] (let [tv (t fr)
-                       args (object-array n)]
-                   (when (nil? tv) (throw (NullPointerException.)))
-                   (let [mm (if (instance? c tv) m (if root root (throw (class-cast tv c))))]
+        ;; as compiled code checks (CR9-35): a class's member, a nil receiver at once; an interface's, the receiver's class
+        ;; (a cast, nil passing), the arguments' casts, then a nil receiver at the call
+        (let [iface (= :interface (:dispatch attrs))]
+          (fn [fr] (let [tv (t fr)
+                         _ (when (and (nil? tv) (not iface)) (throw (NullPointerException.)))
+                         args (object-array n)
+                         mm (if (or (nil? tv) (instance? c tv)) m (if root root (throw (class-cast tv c))))]
                      (dotimes [i n] (let [v ((nth rd i) fr)] (check-arg (nth ps i) v) (aset args i v)))
+                     (when (nil? tv) (throw (NullPointerException.)))
                      (put fr (invoke-method mm tv args))))))
       (refuse "obj.call " (:member attrs) ": :dispatch " (:dispatch attrs)))))
 
@@ -188,6 +193,25 @@
                             (when (nil? tv) (throw (NullPointerException.)))
                             (when-not (instance? c tv) (throw (class-cast tv c)))
                             (aset fr (int r) (.get f tv)) nil))))))
+
+(defn- set-step
+  "obj.set {:member \"C/f\" :desc} of a host field (CR9-30): the target's class checked (a cast, nil passing), the value as the
+  field's type, then the target nil raises NullPointerException, the field written; :static true, of the class. No result."
+  [attrs rd]
+  (when-not (:member attrs) (refuse "obj.set of a managed object (no :member): not this evaluator's"))
+  (let [[cn nm] (split-member (:member attrs))
+        c (class-named cn)
+        ^java.lang.reflect.Field f (or (try (.getField c nm) (catch Throwable _ nil)) (refuse "no field " (:member attrs)))
+        ft (.getType f)]
+    (if (:static attrs)
+      (let [x (first rd)]
+        (fn [fr] (let [v (x fr)] (check-arg ft v) (.set f nil v)) nil))
+      (let [t (first rd) x (second rd)]
+        (fn [fr] (let [tv (t fr) v (x fr)]
+                     (when-not (or (nil? tv) (instance? c tv)) (throw (class-cast tv c)))
+                     (check-arg ft v)
+                     (when (nil? tv) (throw (NullPointerException.)))
+                     (.set f tv v) nil))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; num (CR9-6): the operands the boxes of their types
@@ -328,6 +352,7 @@
       "obj.call" (call-step a rd rs)
       "obj.new" (new-step a rd rs)
       "obj.get" (get-step a rd rs)
+      "obj.set" (set-step a rd)
 
       "obj.cast"
       (let [c (class-named (:class a)) x (first rd) nn (:non-null a)]
@@ -472,6 +497,21 @@
                  (let [s (run fr)]
                    (if (identical? s RETURN) (aget fr 1) (refuse "a clause ended with no core.return")))))}))
 
+(defn- private-var
+  "A var named nm (NS/NAME) as the runtime's var of that name is, not interned: interned anew in NS after NAME's mapping is
+  taken away, the mapping then put back as it was (CR9-33; the twin calls Var's constructor)."
+  [^String nm]
+  (let [s (symbol nm)
+        ^arbace.lang.Namespace ns (create-ns (symbol (namespace s)))
+        sym (symbol (name s))
+        old (.getMapping ns sym)]
+    (.unmap ns sym)
+    (let [v (.intern ns sym)]
+      (.unmap ns sym)
+      (cond (instance? arbace.lang.Var old) (.refer ns sym old)
+            (instance? Class old) (.importClass ns sym old))
+      v)))
+
 (defn load-unit
   "Unit text t (one unit.clojure) loaded: {:name NS :forms [RUN ...] :globals {NAME VAR}}; mode :private or :install."
   [root ^String t mode]
@@ -484,7 +524,8 @@
         names (distinct (for [[_ o] (k/all-ops [uop]) :when (= 'unit.global-set (k/op-name o))] (:name (attrs-of o))))
         globals (atom (into {} (for [nm names]
                                  [nm (case mode
-                                       :private (arbace.lang.Var/create)
+                                       ;; named, not interned: it prints as the runtime's does (CR9-33)
+                                       :private (private-var nm)
                                        :install (let [s (symbol nm)] (intern (create-ns (symbol (namespace s))) (symbol (name s)))))])))
         cx {:defs defs :globals globals}
         forms (mapv (fn [rg]

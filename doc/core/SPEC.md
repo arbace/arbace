@@ -4172,7 +4172,7 @@ seven calls the generated `I_` methods, its stream an own `bz_stream`, its block
 compiled, `bin/pyi aot test/python/libtest_run.py test_bz2 SKIP`, against doc/python/PYTHON-SURVEY.md's record (97 equal, the 5
 `:pyio-size-type`), once on the node program on ci (`OpenNodes`) and once on the raised unit (`OpenUnit`).
 
-## 21. CR9: Clojure onto the core (the pilot, queue 693; phase 2, queue 697; the Go-forms twin, queue 700)
+## 21. CR9: Clojure onto the core (the pilot, queue 693; phase 2, queue 697; the Go-forms twin, queue 700; phase 3, queue 705)
 
 CR9 runs Clojure, then the Java forms, on the core: `Compiler`'s Expr trees lowered into the core's dialects, as c2j's
 successor. Its brief (queue 693, 2026-12-17) set decisions CR9-1 to CR9-13 and the pilot's P1-P3; the user ruled them all as
@@ -4506,3 +4506,126 @@ form, probe and test of arbace.math, string, set and walk and of cr9.sample equa
 against c2j's), the 18 controls found on the twin, and the speed table's last column. The executable's own records are
 unchanged by this branch (the twin is a package of its own executable, the tools' namespaces' change is clojure_check's), so
 beside it: the gate's build as 697's runs name it (§21.5), and `clojure-sample` and `managed-sample` on linux-amd64.
+
+### 21.9 Phase 3: the namespaces arbace.core loads, and arbace.test (queue 705, branch cr9-p3-705-1217 from e2418752a, this host: arm64, light runs)
+
+**The order,** from the sources: arbace.core (arbace/core.ae) loads, besides its own files read into arbace.core (core_proxy,
+core_bean, core_print, genclass, core_deftype, gvec, core_classes: `in-ns 'arbace.core`, not namespaces of their own), four
+namespaces, in this order: `(load "core/protocols")` arbace.core.protocols, `(load "instant")` arbace.instant, `(load "uuid")`
+arbace.uuid, `(require '[arbace.java.io :as jio])` arbace.java.io (which requires arbace.string, lowered in phase 2). arbace.test
+requires arbace.template (which requires arbace.walk, phase 2), arbace.stacktrace and arbace.string. So: arbace.core.protocols,
+arbace.instant, arbace.uuid, arbace.java.io, arbace.template, arbace.stacktrace, arbace.test; one commit each.
+
+**The lowering takes** (arbace.kernel.clojure), beyond phase 2's kinds:
+- a def wherever it stands (CR9-29): defonce, defmulti and defprotocol expand to a let or a do whose defs the analyzer puts in a
+  `^:once` fn (a top-level let, loop or try is analyzed as a call of one); its var's root set by `unit.global-set` there too;
+- `set!` (CR9-30): of a var, `Var.set`; of a host field not final, `obj.set {:member "C/f" :desc}` (a class's, `:static true`),
+  the target cast to the field's class before the value's code runs, the value as the field's type, as c2j's emit-assign; a final
+  one by Reflector's setters (defprotocol's method builders set `AFunction.__methodImplCache`);
+- `case` (CR9-31): the switch's key (`Util.hash` of the value, or a number's `intValue`, shifted and masked, as a long), each
+  test's key compared in the switch's order, its check (`Util.equiv`, identity, or the long values) choosing its then or the
+  default, the default when no key is the value's (arbace.test's do-report).
+- A form it refuses is left out of the unit, its var the runtime's, and recorded in `unit.clojure`'s `:refused` as [INDEX HEAD
+  CLASS] (CR9-32): the class the kind not lowered (`case`, `letfn`, `monitor-enter`, `new-instance`, ...) or what cannot be kept
+  (`fi-adapt`, `constant`, `reflective-field`). None of the seven namespaces has one.
+
+**The evaluators** (corejrt.ae and the twin, go/arbace/corejrt, kept in step): `obj.set` with `:member` (CR9-30); a virtual or
+interface `obj.call`'s receiver checked as compiled code checks it (CR9-35): a class's member, a nil receiver at once (phase 2's);
+an interface's, the receiver's class first (nil passing), then the arguments' casts, then a nil receiver's NullPointerException
+at the call (the diffcheck found it: arbace.core.protocols' IReduceInit coll-reduce of a nil collection and a string raised
+NullPointerException on the core, ClassCastException on c2j's code, while arbace.string/split of a nil pattern raises
+NullPointerException on both); a
+private global (the diffcheck's) named as the runtime's var of its name, not interned (CR9-33).
+
+**The diffcheck** (arbace.kernel.clojure-check), for what these namespaces do beyond defining vars:
+- **The run** (CR9-33): a unit runs with `*ns*` its namespace, as the load binds it (defprotocol's `intern *ns*`), what it prints
+  kept. The runtime's state is taken before and after: a runtime var whose root the run changed (a protocol's methods, interned
+  by defprotocol and built by `-reset-methods`), and a method the run added to a runtime multimethod (a defmethod of
+  `print-method`), is put back as it was and kept as an effect, a target of its own. A protocol the unit defines takes, after the
+  run, the implementations other namespaces' loads add to the runtime's (arbace.core's extensions of IKVReduce, by their fns'
+  classes), as their later loads would, its methods built again. What the run printed is reported: defprotocol warns that the
+  protocol it defines takes over the runtime's methods, since the private protocol is not the runtime's.
+- **Targets:** each var of the unit, each effect, and, as targets of their own, each method of a multimethod (NAME@DISPATCH) and
+  each implementation of a protocol (NAME@CLASS#METHOD); a fn or multimethod probed over the grid by its arities (a macro with
+  &form and &env nil; a multimethod's by its dispatch's arguments, `method-arglists`; a protocol's by its signature), a value by
+  its canonical text. The numbers gensyms and anonymous fns' names carry are numbered by their first appearance in an outcome
+  (the process's counter, not the code's).
+- **The test files** (CR9-34): one or more pins a namespace; loaded on each side's values (so their macros are the side's),
+  then each test run alone through `arbace.test/test-vars` (the namespace's fixtures), or, when the namespace has a
+  `test-ns-hook`, the hook with the other tests hidden; each test's verdict the same both ways, each file's sums its pin's record.
+  Every value of the unit and every effect is set while a side's tests run (phase 2 set the fns alone). The files a probe makes
+  in the working directory (`.tmp/core-clojure/NS/cwd`) are removed before each side's run.
+
+The results (2026-12-17, this host, `bin/core-kernel clojure-sample --no-twin`; the twin's run is the main host's):
+
+| namespace | forms (lowered, refused) | vars, effects | targets | probes (grid + extra + test files') | equal | tests, assertions | controls found |
+|---|---|---|---|---|---|---|---|
+| arbace.core.protocols | 14, 0 | 10, 5 | 34 | 23,745 (23,745 + 0 + 0) | 23,745 | no test file | 3 of 3 |
+
+Phase 2's namespaces under the new check (each verdict and control as before; more probes, from the calls the test files make
+while they load): arbace.math 3,546, arbace.string 9,959, arbace.set 7,520, arbace.walk 3,077, cr9.sample 2,547, all equal.
+
+The controls: arbace.core.protocols: seq-reduce's first made second (366 probes), the first `reduced?` test made a truth test (270),
+CollReduce's extension to ASeq made LazySeq's (1,091).
+
+### 21.10 Decisions phase 3 adds (CR9-29 to CR9-35), not taken: what is built carries the recommended option
+
+**DECISION CR9-29: a def that is not a top-level form.**
+- (a) **Lowered where it stands** (`unit.global-set` inside the fn the analyzer makes of a top-level let, loop or try, or in any
+  fn): defonce, defmulti and defprotocol lower as the analyzer leaves them; a def in a fn sets its var when the fn runs, as
+  compiled code does.
+- (b) The analyzer's `^:once` fn around a top-level form unwrapped by the lowering (its body lowered inline), a def in any other fn
+  still refused.
+- *Recommended: (a).* It is c2j's: a DefExpr anywhere is a var's bindRoot; the private mode collects every `unit.global-set`.
+
+**DECISION CR9-30: set! of a host field.**
+- (a) **`obj.set {:member "C/f" :desc}`** (`:static true` for a class's field), the managed dialect's write with a host member as
+  `obj.get` reads one (obj version 3); a final field by Reflector's setters, as c2j sets it.
+- (b) Reflector's `setInstanceField` and `setStaticField` always: no table change, but every write by name at run time, and
+  their exceptions are not compiled code's.
+- *Recommended: (a).*
+
+**DECISION CR9-31: case.**
+- (a) **A chain of `scf.if`s over the switch's key** (c2j's emit-case: the key computed once, each test key compared in order,
+  its check, the default lowered once per arm that can fall to it): no table change.
+- (b) A switch operation (`scf.switch` with a region per key and a default): one dispatch, but a new operation in the tables and
+  in both evaluators.
+- (c) Refused and counted.
+- *Recommended: (a) now*; (b) when the emitter (CR9-2 (a)) wants a jump table.
+
+**DECISION CR9-32: a refused form.**
+- (a) **Left out and recorded:** `unit.clojure`'s `:refused [[INDEX HEAD CLASS] ...]` (unit version 5), its var the runtime's,
+  the namespace's other forms lowered and checked; the check prints the count by class.
+- (b) The namespace refused whole (phase 2's).
+- *Recommended: (a).*
+
+**DECISION CR9-33: what the diffcheck compares beyond a namespace's vars.**
+- (a) **The run's effects on the runtime, captured and put back:** `*ns*` bound as the load binds it, the runtime's var roots and
+  multimethods' methods taken before and after the run, each change a target; multimethods and protocols probed method by
+  method; a protocol the unit defines given other namespaces' implementations; private vars named as the runtime's (not
+  interned); gensyms' numbers renumbered in outcomes.
+- (b) The core's namespace installed (`:install`) in a process of its own, compared with c2j's by text: no capture, but no
+  values (fns, records) compared as they are (CR9-18 (b)).
+- *Recommended: (a).*
+
+**DECISION CR9-34: the test files.**
+- (a) **Loaded on each side's values, each test through test-vars or the namespace's test-ns-hook:** the side's macros expand the
+  file (arbace.test's and arbace.template's are judged by the verdicts), fixtures and hooks as Clojure runs them.
+- (b) Phase 2's: loaded once on c2j's values, each test by test-var alone (no fixtures, no hook).
+- *Recommended: (a).*
+
+**DECISION CR9-35: the receiver's checks in `obj.call` and `obj.set`.**
+- (a) **As compiled code checks:** a class's member (`:virtual`), a nil receiver first (phase 2's); an interface's
+  (`:interface`) and a field's write, the receiver's class (a cast, nil passing), the arguments' (the value's) casts, then a nil
+  receiver's NullPointerException at the call.
+- (b) Phase 2's for both: a nil receiver first.
+- *Recommended: (a).* The diffcheck found (b)'s difference for an interface (above); c2j's Go code calls an interface's method
+  after its arguments are converted, a class's through its receiver checked first.
+
+### 21.11 The main host's runs for phase 3 (x86_64)
+
+corejrt.ae, clojure.ae and clojure_check.ae are tools' namespaces and the twin's package changed (obj.set, the receiver's checks,
+private vars' names), so: the twin's build (`bin/core-kernel corejrt-build`) and `bin/core-kernel clojure-sample --bench` (every
+namespace on the twin and corejrt.ae against c2j's, the controls on the twin); the gate's build as §21.5 names it (the Clojure suite
+on eval and AOT, `bin/diffcheck`, the java-check family, the fixpoint, programs, suite-aot-essential, oracle-go); `clojure-sample`
+and `managed-sample` on linux-amd64.
