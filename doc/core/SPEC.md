@@ -4761,3 +4761,245 @@ recorded SHA moves (CR11-5's rule and CR11-W9 untouched).
   and the times**; a whole run is judged against wai's record row by row and against it for refusals.
 - (b) No record of its own: wai's alone, every refusal a failure.
 - *Recommended: (a)*, as slice 1's wasm-results.edn.
+
+## 23. CR11: OCaml's round trip (slice 1, queue 703)
+
+OCaml is CR11's second crop (CR11-1 (a)). Its first slice is the round trip (CR11-3 (a)) of oi's Lambda forms (CR11-2 (a):
+the machine's own resolved IR): each compilation unit's Lambda lowered into one core unit, printed, read back, checked and
+lifted back to the Lambda, whose forms must equal the input's and whose printed text must be the input's bytes. oi and o2j read
+the same Lambda, so their verdicts hold by construction (CR7-S2 (a)). Built on branch cr11-ocaml-703-1217 from 3ea89d2f2 (§22's
+tip), this host (arm64, stage 0, light runs).
+
+### 23.1 The input and the unit (`arbace.kernel.ocaml`)
+
+The input is a Lambda dump as doc/ocaml/SPEC.md §11.2 defines it, `(ocaml/lambda (lambda-program MODULE SIZE [REQUIRED...]
+CODE) META)`, as oi runs it: the native typer's simplified translation (arbace.repr.ocaml.typer `lambda --simplify`, TY18),
+for the stdlib and lib/testing the library `bin/oi stdlib` builds (.tmp/oi/lib/, .tmp/oi/testlib/), for a program the dump
+`bin/oi run-native` makes. One core unit a dump, header `{:source {:crop :ocaml :unit ID}}`: the type alias `any` (as §19.6's),
+then one `unit.ocaml` operation (new) whose attributes are the program's `:module :size :required :meta` and whose region is
+CODE, ending with its `scf.yield`.
+
+**Regions and values.** A node in value position is lowered to the operations that compute it, appended to the current block,
+and the SSA value that is its result; a node in tail position of a region continues it. A binding (`let`, `mutlet`, `letrec`)
+and a sequence's first part are statements: they take the values computed before them, and the rest of the block is their
+body, so the chains of lets a module's initialisation is (hundreds deep) stay at one depth. The same nodes in value position
+(an argument, a test) are an `scf.scope` whose region holds them. A raise and a static raise end their region (a
+terminator, no `scf.yield`); in value position likewise in an `scf.scope`. A variable is an SSA value: a function's parameter
+its region's block argument, a let's the binding's result, a try's exception, a static catch's variables and a for's counter
+block arguments of their regions; a mutable variable and a letrec's function are cells. Every Lambda identifier, value kind
+and kind of let is kept as an attribute (`:name`, `:vk`, `:let`, `:params`, `:vars`), so the lift writes the input's names
+back.
+
+| Lambda | core | attributes, regions |
+|---|---|---|
+| `(var ID)` | the variable's value (no operation); a letrec's function `place.cell-get` of its cell; a mutable variable read as `var` `place.cell-get {:var true}` | |
+| `(mutvar ID)`, `(assign ID L)` | `place.cell-get`, `place.cell-set` of its cell | |
+| `(const C)` | `core.const` | `(int N)` `:value N`, `(char N)` `:value N :char true`, any other (floats, boxed integers, strings, blocks of constants) `:datum C`, the constant's form |
+| `(apply F [A...])` | `core.call-indirect [F A...]` | `:apply :curried` (CR11-7); the arguments evaluated right to left, then the function (ocamlc's order) |
+| `(function KIND [[ID VK]...] VK BODY)` | `obj.closure` | `:apply :curried :clauses [[N false]] :params [[ID VK]...] :ret VK` (`:tupled true` for `:tupled`); one region, its block arguments the parameters, ending with `core.return` |
+| `(let K VK ID DEF BODY)` | `scf.scope [DEF]` with no region, the rest of the block BODY | `:let K :vk VK :name ID` |
+| `(mutlet VK ID DEF BODY)` | `place.cell [DEF]`, the rest of the block BODY | `:mutlet true :vk VK :name ID` |
+| `(letrec [[ID FN]...] BODY)` | N `place.cell {:unassigned true :rec true :name ID}` (the first `:letrec N`), each FN then `place.cell-set {:init I}`, the rest of the block BODY (§18.4's order) | |
+| `(sequence A B)` | A, then `core.nop [A] {:discard true}` (§22's drop), the rest of the block B | |
+| `(ifthenelse C T F)` | `scf.if [C] {:truth :ocaml}` | two regions |
+| `(switch L NC [[N L]...] NB [[N L]...] FAIL)` | `scf.switch [L] {:on :ocaml}` (managed: new in cr11.edn) | `:numconsts :consts [N...] :numblocks :blocks [N...]`, `:fail true`; a region a case, the fail last |
+| `(stringswitch L [[S L]...] D)` | `scf.switch [L] {:on :string}` | `:cases [S...]`, `:default true` |
+| `(staticcatch B [N [[ID VK]...]] H)`, `(staticraise N [A...])` | `scf.block {:exit N :vars [...]}` (two regions: the body; the handler, its block arguments the variables), `scf.break [A...] {:exit N}` | |
+| `(trywith B ID H)` | `dc.prompt {:tag "ocaml" :name ID}`, its handler region's argument the exception (CR9-7's) | |
+| `(prim "raise" [E])`, `reraise`, `raise_notrace` | `dc.abort [E] {:tag "ocaml" :raise :raise}` (`:reraise`, `:raise_notrace`) | |
+| `(while C B)` | `scf.loop {:while true}` | two regions, the test and the body |
+| `(for ID LO HI DIR B)` | `scf.loop [LO HI] {:for :to :name ID}` (`:downto`) | one region, its block argument the counter |
+| `(send K M O [A...])` | `obj.send [O M A...] {:kind K}` (new) | |
+| `(event L LOC?)` | `:loc [:event LOC?]` on the operation whose value is L's; an `scf.scope` around L when there is none (a variable) | CRS13: a location |
+| `(ifused ID L)` | `scf.scope {:ifused ID}` around L | |
+| `(prim NAME [A...])` | §23.2 | |
+
+### 23.2 The primitives
+
+`arbace.kernel.ocaml/classify` names each primitive's operation and the attributes that say which; `prim-name` inverts it,
+and `bin/core-kernel ocaml-sample` checks the two one to one over the sample's names. The arguments of a primitive are
+evaluated right to left.
+
+| Lambda's primitive | core | which |
+|---|---|---|
+| `makeblock T [SHAPE]`, `makemutable T [SHAPE]` | `obj.new` | `:tag T` (CR11-8), `:shape "(int,*)"` when printed, `:mutable [0 ... N-1]` |
+| `field_imm N`, `field_mut N`, `field_int N`, `floatfield N`, `field_computed` | `obj.field`; `obj.get` | `:field N`; `:imm true`, `:float true`, `:computed true` |
+| `setfield_imm N`, `setfield_ptr N`, `setfield_ptr(heap-init) N`, `..._computed`, `setfloatfield N` | `obj.set` | `:value :imm/:ptr`, `:init "heap-init"`, `:field N` or `:computed true`, `:float true` |
+| `global M!`, `setglobal M!` | `unit.global-get`, `unit.global-set` | `:name M` (`:local true` without the `!`) |
+| `caml_obj_tag`; `isint`; `==`, `!=` | `obj.tag {:ocaml true}` (new); `obj.is {:immediate true}`; `obj.eq` (`:ocaml true`, `:not true`) | |
+| `+ - * / mod and or xor lsl lsr asr ~`, `N+` | `num.int {:ty i63 :overflow "wrap"}` | `:op` (lsr `:ushr`, asr `:shr`); `/` and `mod` `:raise ["ocaml" "Division_by_zero"]` (CR11-11); `N+` `:op :add :imm N` |
+| `< <= > >=` | `num.cmp {:ty i63}` | `:op` |
+| `Int32.`, `Int64.`, `Nativeint.` `add sub mul div mod and or xor lsl lsr asr neg` | `obj.box {:unbox :int64}` of each boxed operand (a shift's count is an immediate), `num.int {:ty i64}` (`i32`), `obj.box {:box :int64}` of the result | `div`, `mod` `:raise` |
+| `Int32.== ... >=` (the same for Int64, Nativeint) | the operands unboxed, `num.cmp` | |
+| `+. -. *. /. ~. abs.`; `==. !=. <. <=. >. >=.`; `float_of_int` | `obj.box {:unbox :float}`, `num.float {:ty f64}`, `obj.box {:box :float}`; the comparisons `num.cmp {:ty f64}`; `num.conv {:ty f64 :from i63}` boxed | |
+| `array.get[K]`, `array.set[K]`, `array.length[K]`, `array.unsafe_get[K]`, `array.unsafe_set[K]` | `obj.array-get`, `obj.array-set`, `obj.array-len` | `:kind K`; the checked ones `:raise ["ocaml" "Invalid_argument" "index out of bounds"]`, the others `:unsafe true` |
+| `&&`, `\|\|` | `scf.and`, `scf.or {:truth :ocaml}` (managed: new in cr11.edn), the second operand a region | |
+| `makelazyblock` | `lazy.thunk {:prim "makelazyblock"}`, its region the closure applied to the unit (CR11-12) | |
+| Lazy.force: ocamlc's inline test (Matching's `inline_lazy_force_cond` after Simplif: `caml_obj_tag`, forward 250, lazy 246, forcing 244, CamlinternalLazy's `force_lazy_block`) | `lazy.force {:non-thunk :identity :reentry :raise :tag-var ID}` | the lift writes the test back with the tag's name |
+| `runstack perform resume reperform caml_alloc_stack caml_continuation_use_noexc caml_continuation_use_and_update_handler_noexc caml_get_continuation_callstack` | refused: the unit's class `effects` | until queue 704's measurement (§19.3) |
+| every other primitive and external (strings and bytes, `caml_compare`, `caml_hash`, I/O, `opaque`, `isout`, `makearray`, CamlinternalLazy's `caml_lazy_*`, domains, atomics, ...) | `core.fn-ref {:prim ["ocaml" NAME]}` and `core.call-indirect {:via :prim}` | CR11-6 (a): oi's primitive table |
+
+### 23.3 The judge
+
+A dump is read (Clojure's reader), lowered, printed, and the text judged:
+
+1. read back with no problem, printed again to the same bytes;
+2. every operation defined by a table of the core (flat, cstruct, managed, control, cr11);
+3. the control checker's unit problems (§19.2);
+4. lifted: each region's operations read in order, an expression's value pending until an operand takes it, a statement
+   (a binding, a sequence's discard, a letrec's cells and inits, a terminator, the region's end) taking the pending values and
+   leaving none; every operand pending in its region or a variable in scope (else "used before it is defined"); every
+   operation one of §23.1's and §23.2's with exactly their attributes;
+5. the lifted dump's forms equal the input's, and printed (`k/pr-data`, which prints every dump the typer writes byte for
+   byte) the input's bytes;
+6. the unit is its lift's lowering, printed: the lift does not see the order of independent operations, so a changed
+   evaluation order, a moved operation or a changed attribute the lift ignores is caught here.
+
+A dump that is not judged is **refused** and counted by class: `effects` (§23.2), `loc` (a node carrying a location map,
+`--loc`'s dumps), `shape` (a node the table does not know), `lower` (any other refusal of the lowering), `not-read`,
+`not-typed` (the typer's error form), and in the driver `no-dump` (the typer gives no Lambda: an error, no `.ml` source, a
+unit it needs). A refusal is no failure; a failure is any step above.
+
+**The sample and the controls** (`bin/core-kernel ocaml-sample`): test/core/kernel/ocaml_sample.ml (variants, floats, curried
+and partial applications, letrec, string and variant matches, a static catch, exceptions, refs, for and while, Int64, Int32 and
+Nativeint arithmetic, a record's mutable field, Lazy, an object and its messages, arrays, Obj.tag), its Lambda
+ocaml_sample.ae, lowered to ocaml_sample.core byte for byte and judged; the primitive table one to one over its 57 names (52 of them operations);
+ocaml_sample_fx.ae (an effect handler) refused as `effects`; and 19 controls, each refused by the step it names: a lowering
+that drops an operation, one that evaluates arguments left to right, one that changes a block's tag; in the unit, a tag
+changed, an application's `:apply :curried` made `:exact`, a closure's likewise, an operation's line removed, an operation no
+table defines, an operand defined nowhere, two independent operations swapped, Lazy.force's `:reentry :raise` made
+`:first-wins`, a raise's abort to another tag, a division's `:raise` dropped, an Int64 operand's unboxing removed, a
+switch's case key changed, a let's name changed, a sequence's discard removed, a space added; and the dump's text with one
+space more (its forms equal, its bytes not).
+
+**New operations and versions** (CR11-5 (a), test/core/cr11.edn, each with its crops' count from INVENTORY §9): `obj.tag` (9),
+`obj.send` (5), `unit.ocaml` (the crop's unit, as `unit.wasm`), and managed definitions of `scf.switch` (12) and `scf.and`,
+`scf.or` (`scf/if`, 13), whose other definitions are C's (cstruct, flat). The attributes slice 1 adds are written into the
+definitions they extend: `:apply :curried` (obj.closure, core.call-indirect), `:truth :ocaml` (scf.if), `:let` (scf.scope),
+`:while` and `:for` (scf.loop), `:mutlet` and `:rec` (place.cell), `:raise` (num.int, obj.array-get, -set), `:value` and the
+form `:datum` (core.const), `:reentry` (lazy.force), `:raise` (dc.abort), OCaml's boxes (obj.box), `:exit` (scf.block). The
+dialects whose definitions changed are raised once each: core 4, dc 4, lazy 2, num 5, obj 4, place 3, scf 5, unit 6; the
+boundary programs' keys regenerated (`bin/core-kernel bound-gen`).
+
+### 23.4 As built, and the light proof (2026-12-17, this host)
+
+- `bin/core-kernel ocaml-sample`: 24 judged, 0 failed (the sample byte for byte, the primitive table, the ids, the sample's
+  433 operations equal, the effects sample refused, the 19 controls).
+- **The stdlib** (bin/oi stdlib's native library, 71 units, and lib/testing), judged in two halves (every second unit of
+  order.txt, then the others with Testing): **72 units, 71 equal byte for byte, 0 failed, 1 refused (effects:
+  Stdlib__Effect)**; 61,795 operations; 9.9 s and 11.4 s, peak RSS 0.88 GB and 1.02 GB (GOMEMLIMIT 2GiB, GOMAXPROCS 2).
+- **The testsuite** (the run corpus's plain programs, §23.6 CR11-O13: 271), `bin/core-kernel ocaml --testsuite --step 3`:
+  91 programs, 89 typed (no-dump 2: tool-lexyacc/chars has no `.ml`, typing-labels/mixin2 the typer refuses); **89 units, 77
+  equal byte for byte, 0 failed, 12 refused (effects)**; 53,460 operations; 318 s in all (the typer about 3.3 s a program, the
+  judge 19 s for the 89), peak RSS 1.24 GB. `--step 10`: 28 programs, 27 units, 24 equal, 3 effects, 1 no-dump, 85 s.
+- The calls of oi's table (`core.fn-ref`): 1,135 of the testsuite slice's 53,460 operations, 1,441 of the stdlib's 61,795.
+- The core's checks after it: check, enc, units, control, scheme-sample, managed-sample, bound (after bound-gen),
+  bound-sample, clojure-sample (its defaults: this base has no --no-twin, the twin is 700's), wasm-sample, wasm --step 10
+  (214 modules equal), ocaml-sample, and `ocaml --step 10` (both lists: 36 rows, 32 equal, 3 effects, 1 no-dump; 87 s).
+
+**The main host's runs:** `bin/oi stdlib` and `bin/oi corpus` (if stale), then `bin/core-kernel ocaml --record` (the stdlib,
+lib/testing and the 271 plain programs; writes test/core/kernel/ocaml-results.edn, which later runs are judged against; about
+15 minutes here by estimate, the typer's 3.3 s a program the most of it), and `bin/core-kernel ocaml-sample`.
+
+### 23.5 The gate step, designed, not added
+
+In the crop's fragment test/gate/crops/ocaml.edn, `:full` (CR11-3 (a)). Its memory from the measurements above (one typer or
+one judge at a time, 1.24 GB at most) with the judge's GOMEMLIMIT 2 GiB and the typer's 1.5 GiB:
+
+```clojure
+{:name core-ocaml :mem-gib 2 :phase :full :chain ocaml-full
+ :cmd "bin/core-kernel ocaml-sample && bin/oi stdlib > /dev/null && bin/oi corpus && bin/core-kernel ocaml"
+ :hosts [:stage0] :never-loads [arbace.j2g] :pins ["test/ocaml/corpora.edn"]
+ :inputs [:lib-tools :tools :ocaml "bin/core-kernel" "bin/lib/core/ocaml" "arbace/kernel.ae" "arbace/kernel/ocaml.ae"
+          "arbace/kernel/control.ae" "test/core/kernel/ocaml_sample.ml" "test/core/kernel/ocaml_sample.ae"
+          "test/core/kernel/ocaml_sample.core" "test/core/kernel/ocaml_sample_fx.ae" "test/core/kernel/ocaml-results.edn"
+          "test/core/flat.edn" "test/core/cstruct.edn" "test/core/managed.edn" "test/core/control.edn" "test/core/cr11.edn"]
+ :summary ["^core.ocaml|^   FAIL|^   ok   control|^   refused " 40]}
+```
+
+`:ocaml` names the typer (arbace/repr/ocaml/), bin/oi and its libraries and test/ocaml/; the step reads oi's library and the
+corpus in the checkout's .tmp/oi and .tmp/repr-ocaml at their pins. Its time: about 15 minutes here (ESTIMATED from the step-3
+slice; the main host's record run measures it), so a :full step, not :essential; a rotation (`--step` by the night) if the
+:full tier wants it shorter.
+
+### 23.6 Decisions slice 1 adds (CR11-O1 to CR11-O13), not taken: what is built carries the recommended option
+
+**DECISION CR11-O1: the input.**
+- (a) **The native typer's simplified Lambda, what oi runs** (bin/oi stdlib's library, run-native's dumps; TY24 (a)'s default
+  path), no ocamlc at check time.
+- (b) The oracle's dumps (ocdump `--simplify`, ocamlc's `-dlambda`): the oracle tier's, the host's compiler.
+- (c) The raw translation (`-drawlambda`, before Simplif): not what oi runs.
+- *Recommended: (a).* The two paths' Lambda are already equal up to stamps (bin/oi stdlib-check), so (a) loses nothing of (b).
+
+**DECISION CR11-O2: a let.**
+- (a) **A regionless `scf.scope [DEF] {:let K :vk VK :name ID}` whose result is the variable, bound for the rest of its
+  block**, a region only when the let is in value position.
+- (b) An `scf.scope` with a region per let: a module's chain of hundreds of lets nests as deep, the text quadratic in it.
+- (c) No operation, the name a location of DEF's operation: an alias let (`(let :alias "" y (var x) ...)`) has no operation to
+  carry it.
+- *Recommended: (a).* CR7-M3 (a)'s SSA value, the name kept, the chains flat.
+
+**DECISION CR11-O3: a sequence.**
+- (a) **The first part's value taken by `core.nop {:discard true}`** (§22's drop), the rest of the block the second part.
+- (b) An `scf.seq` of two regions: a chain of sequences nests as lets would.
+- *Recommended: (a).*
+
+**DECISION CR11-O4: a switch.**
+- (a) **One `scf.switch {:on :ocaml}`** (a managed definition in cr11.edn): an immediate's value among the constant cases, a
+  block's tag among the block cases, the fail region shared.
+- (b) Written out: `obj.is {:immediate true}`, an `scf.if`, `obj.tag` and two switches, the fail region duplicated or an
+  `scf.block` around them.
+- *Recommended: (a)* for slice 1; (b) is the evaluator's or a back end's lowering, slice 2 decides.
+
+**DECISION CR11-O5: which primitives are operations.**
+- (a) **Blocks, fields, globals, tags, immediate and boxed arithmetic and comparisons, arrays' get, set and length, raise, the
+  short circuits, lazy blocks and Lazy.force**; every other primitive and external a call of oi's table (CR11-6 (a)), so strings,
+  bytes, compare, hash, I/O stay oi's until `str.*` and the rest enter by CR11-5's counts (with Go's and Python's slices).
+- (b) Every one of INVENTORY's 128 primitive candidates an operation now.
+- *Recommended: (a).* Each family mapped is one CR11-5 lists; the rest is one rule, and the census counts it.
+
+**DECISION CR11-O6: boxed numbers.**
+- (a) **Explicit: `obj.box {:unbox B}` of each boxed operand, the operation on the raw values, `obj.box {:box B}` of the
+  result** (CR11-8); the lift requires the pattern.
+- (b) Implicit: the operation `:boxed B`, the boxes the evaluator's.
+- *Recommended: (a).* A box is an allocation an evaluator or a back end may remove; it is the core's to see.
+
+**DECISION CR11-O7: Lazy.force.**
+- (a) **ocamlc's inline test recognized as one `lazy.force {:non-thunk :identity :reentry :raise :tag-var ID}`**, the lift
+  writing it back; CamlinternalLazy's own forcing (`caml_lazy_*`) stays calls of oi's table.
+- (b) The inline test left as it is (`obj.tag`, `scf.if`, a call of `force_lazy_block`): the core never sees a force.
+- *Recommended: (a)*, CR11-12 (a)'s `:reentry :raise`.
+
+**DECISION CR11-O8: events (locations).**
+- (a) **`:loc [:event ...]` on the operation whose value the event wraps**, an `scf.scope` around it when there is none.
+- (b) An operation of its own.
+- *Recommended: (a)*: CRS13's locations; the brief's "dropped" would lose the dump's bytes.
+
+**DECISION CR11-O9: for and while.**
+- (a) **`scf.loop {:for DIR :name ID}` (the bounds its operands, the counter its block argument) and `scf.loop {:while true}`
+  (a test region and a body region)**, the counted loop's rule (no step past the bound) in scf.loop's definition.
+- (b) Written out with `num.cmp`, `scf.if`, `num.int` and `scf.continue`.
+- *Recommended: (a)* for slice 1, (b) the evaluator's choice.
+
+**DECISION CR11-O10: effects.**
+- (a) **The whole unit refused, class `effects`, at its first effect primitive**, until queue 704's measurement.
+- (b) Only the function holding it refused, the rest lowered: a unit with a hole, no round trip.
+- *Recommended: (a).*
+
+**DECISION CR11-O11: the canonical check.**
+- (a) **Every unit judged against its lift's lowering** (§23.3, step 6): the lift reads expressions by their values, not their
+  order.
+- (b) As Wasm, only the controls' units.
+- *Recommended: (a).* It costs one lowering more a unit and is what catches an evaluation order changed.
+
+**DECISION CR11-O12: where the new attributes are written.**
+- (a) **In the definitions they extend** (managed.edn, control.edn, cr11.edn), so each dialect's recorded SHA moves and its
+  version is raised once (CR11-W9 (a)): core 4, dc 4, lazy 2, num 5, obj 4, place 3, scf 5, unit 6.
+- (b) In this section only, the tables unchanged: no bump, but a unit's meaning would change without its dialects' versions.
+- *Recommended: (a).*
+
+**DECISION CR11-O13: the testsuite's programs.**
+- (a) **The run corpus's plain programs** (bin/oi corpus's rows of kind run with no flags, libraries, arguments or directives:
+  271 of 487), each typed alone in a copy of its file.
+- (b) Every program as `bin/oi check --native` types it (flags, libraries, modules, helpers): bin/oi's machinery in the driver.
+- *Recommended: (a)* for slice 1; (b) with slice 2, whose judge is bin/oi's.
