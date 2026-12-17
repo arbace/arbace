@@ -2,7 +2,7 @@
 
 Status: research pilot, 2026-12-17, branch `cr12-pilot-682-1217` from `cr6-cr4a-1217` (c3dfc96ca). The survey (§1-§7) was
 written before the pilot; its open choices are DECISION blocks (§8), none of them ruled: what the pilot builds carries the
-recommendations, marked with their names. The pilot's record follows (§9 onwards, written with the pilot). The branch merges only
+recommendations, marked with their names. The pilot's record follows (§9 to §13, written with the pilot). The branch merges only
 on the user's ruling.
 
 The stage (doc/core/PLAN.md §5, CR12; §5.1, "the own native-ISA back end", the user 2026-12-11): machine code for the flat dialect
@@ -205,3 +205,135 @@ does not take back to the intended forms, and runs it evaluated.
 > `bin/core-kernel native-sample` and `native`; (b) a package of its own (`go/arbace/corenative`) beside coreflat. **Recommendation:
 > (a)** (the native body is a coreflat body: it reuses the evaluator's steps and frame), (b) once it has a second ISA.
 > **Carried: (a).**
+
+## 9. As built
+
+The pilot is commit dbe2ca87a's (on cr12-pilot-682-1217); its parts:
+
+- **The emitter**, `arbace/kernel/native.ae` (`arbace.kernel.native`, the tools' host). For each `core.code` command of a unit it
+  reads CR3's resolved bodies (`flat/expand`, `flat/resolve-statics`: the third reading of CR12-P3) and compiles them as typed
+  expression trees into A64 forms. The forms are encoded by the asm crop's `arbace.repr.asm.arm64.enc/encode` ahead of time
+  (CR12-P4). The image is text: a header `arbace-native 1 arm64`, then a function's `fn FID nI NWORDS BODYOFF NEXITS NAME`, its
+  words `w HEX FORM` and its exits `x CODE KIND OPIDX RESUME OPNAME`. A refused unit is written `refused FID NAME WHY`.
+  `IMAGE.tsv` holds a row a unit: native, or refused with its operation and reason. Verbs: `emit UNIT IMAGE [--without
+  KIND,...]`, `emit-list DIR LIST`, and `mutate word|semantic IMAGE OUT` (the controls).
+- **The loader and runner**, `go/arbace/coreflat/native.ae` (platform-neutral) with `native_linux_arm64.ae` (mmap, mprotect and
+  the func value) and `native_other.ae` (stubs: everything is refused, so the evaluator runs it). `coreflat/load.ae` records
+  each op's step while it builds a unit that has native code, then wraps that unit's body in `nativeBody`. The words are
+  checked by a64i's decoder when the function is first entered: `Decode(word, pc)` must equal `FromForm(form, pc)` by `Key()`.
+  This departs from CR12-P4's "at load": a program's library units (musl's, about 140 a program) are never entered, so
+  checking them at load would cost time for nothing. A function that fails the check runs on the evaluator, and the report
+  says why.
+- **The call.** `Prepare` maps every function's words in one region (rounded up to 64 KiB, written RW, then mprotect RX; no
+  icache flush, as wazero, CR12-P1). Before any function is called, a self-test `add x0, x0, #1; ret` must return 42 for 41.
+  A function is entered through `func(uintptr) uint64` over a funcval whose pc is the code's address (CR12-P2): no cgo and no
+  assembly. The argument (x0) is the context, 16 words on the Go stack: frame slots, frame Base, statics, the four memory
+  windows (stack, data, heap: read and write; read-only data: loads only), and word 15, the resume offset. The result (x0) is
+  the exit code: 0 is the evaluator's CNext, 1 is CReturn, N ≥ 2 is exit N-2. The prologue loads the context into
+  registers: x19 to x25 and x5 to x7, x12 to x14. x16 and x17 are scratch, and the temporaries come from x1 to x4, x8 to x11
+  and x15. In native-sample's image the registers are x0, x5 to x14, x16, x17 and x19 to x25 and nothing else. The code never
+  touches x18, x26 to x30 or sp, and every register it does touch is scratch under ABIInternal (abi-internal.md, arm64), so
+  nothing needs saving and the function returns by `ret` through the caller's x30.
+- **Exits.** An exit is an op whose step the evaluator runs: a call, a trap test that failed, or an access outside a window.
+  The runner calls the step's `E` (or, for a return of class i, its `S`), then re-enters at the exit's resume offset. Because
+  every value lives in its frame slot (CR12-P7 (a)), nothing needs saving. After a call, the windows are set again (the heap
+  may have moved).
+- **flatrun.** `--native IMAGE [--native-report FILE]`. The report has a row a function: native, refused, or refused-load,
+  with its words, exits, entries, and exit counts by op.
+- **bin/core-kernel.** `native-sample` (the samples and the controls, §11) and `native [--only LIST] [--corpus C,...]` (C's run
+  corpora, built and raised by `arbace.kernel.flat units`, emitted, each program run on the evaluator and natively under four
+  times its budget). The second writes `native.tsv` and `refused.tsv` (refused units by operation and reason). Two threads by
+  default.
+- `bin/lib/core/flat-build` adds a64i to flatrun's packages.
+
+**What it accepts.** Class i values only (int64 slots; sub-word types by canonical conversions). Kinds: `i il is fp g fa labaddr
+ld st adds pdiff cv bin neg bnot cmp lnot nop`. That covers constants, locals' and globals' addresses, loads and stores of 1, 2,
+4 and 8 bytes through the windows, pointer arithmetic, conversions, `+ - * & | ^ << >>` signed and unsigned, division and
+remainder (a zero divisor, or MIN / -1 for signed, exits to the evaluator's step, which raises the trap), comparisons and
+logical not. Control: `scf.scope if and or elvis seq stmt-expr loop switch`, `cf.label`, `cf.br` (jump codes 0 to 3 and labels),
+`core.return` (of class i or void), and `core.call` / `core.call-indirect` as exits.
+
+**What it refuses, by name.** Operations outside the template set (`flat.zero`, `flat.copy`, `flat.load-bits`, `flat.store-bits`,
+`flat.vla-mark`, `core.va-start`, `core.va-arg`, ...). Values of class f or w (floats, long doubles, wide). `cf.indirect-br`,
+`dc.capture`, `dc.prompt`, TLS statics, aggregate returns, and control inside a value region. A refused unit runs on CR3's
+evaluator (CR12-P6 (a)).
+
+## 10. Results
+
+Every native run is judged against CR3's evaluator on the same unit: status, the sha256 of stdout, its length, and the fault
+line must all be equal.
+
+- **The samples** (`bin/core-kernel native-sample`, 13:41:01 UTC): 15 judged, 0 failed.
+  - c-sample: 1 of 4 units native (`twice`); `main`, `make` and `sum` refused (flat.vla-mark, flat.zero, core.va-start); status
+    18, as the evaluator's.
+  - native-sample: 13 of 13 units native (3991 words), with status 72 and no argument. Each trap argument matches the
+    evaluator's fault line: d, division by zero, 136; o, INT_MIN / -1, 136; s, a store through null, 139; l, a load from
+    0x7f00000000, 139. The benchmarks match too: k, 39; b, 12. In each trap run, `trap` was entered natively and its trap was
+    the evaluator's step (num.int, num.int, flat.store, flat.load).
+- **CR2's eight programs** (§10.5's: benchmarksgame/binary-trees.c, ci-run/atomic-gcc.c, compcert/fft.c,
+  gcc-bitint-run/gcc.dg/bitint-122.c, gcc-c23-run/gcc.dg/c23-float-7a.c, mir/lacc/long-double-load.c,
+  tcc-tests2/85_asm-outside-function.c, torture-execute/20000112-1.c), 13:29:51 to 13:31:02 UTC: 8 of 8 as the evaluator.
+  binary-trees exits 139, as on the evaluator; the others exit 0. 1597 units native, 1152 refused. In fft, musl's `memset` ran
+  natively 1028 times and `memcpy`, `__fwritex` and `out` 8 times each.
+- **torture-execute, a sample** (every 25th of ref-gcc15.edn's, 62 programs), 13:34:16 to 13:38:43 UTC: 62 of 62 as the
+  evaluator. 8490 units native, 207 refused. 894 units were entered natively, 148,811 entries and 223,253 exits in all; none
+  was refused at load.
+- **Units refused, by operation.** The eight programs: place.get of class f 753, flat.load of class w 295, flat.zero 56,
+  flat.load-bits 11, core.va-arg 10, core.va-start 5, flat.vla-mark 5, core.const of class f 4, num.conv of class w 4,
+  flat.load of class f 2, flat.store-bits 2, num.conv of class f 2, scf.if of class f 2, scf.seq of class f 1. The refusals of
+  musl's float helpers (`__DOUBLE_BITS`, `__isless`, ...) are counted once a program. torture-execute's 62: flat.zero 132,
+  place.get of class f 40, flat.load of class w 12, flat.load-bits 7, core.const of class f 4, flat.store-bits 3,
+  core.va-arg 2, core.va-start 2, cf.indirect-br 1, core.call of class f 1, core.return of an aggregate 1, flat.copy 1.
+  `flat.zero` (a local aggregate's zeroing) is the first template to add; floats are the second.
+
+## 11. Controls
+
+All three are in `bin/core-kernel native-sample`.
+
+- **An unsupported op.** `emit --without bin` removes num.int from the template set. 12 of the 13 units are refused, each by
+  `num.int (bin)` and by nothing else; the run is the evaluator's (status 72).
+- **A wrong encoding.** `mutate word` flips bit 0 of the first function's second word (the prologue's `ldr x20, [x19]` becomes
+  `ldr x21, [x19]`) and keeps the form. The decoder refuses it: `classify refused-load decode: word 1 f9400275 is not its form
+  (ldr (reg x20) (mem (reg x19) (imm 0)))`, with both Keys. classify runs on the evaluator, the rest natively, and the status
+  is the evaluator's.
+- **A wrong but well-formed encoding.** `mutate semantic` makes the first `mul` an `add`, both its word and its form, so the
+  decoder takes it. The judge must reject the run: status 108 against the evaluator's 72. This shows that the decoder
+  catches only a word that does not match its form; meaning is the judge's.
+- **A trap is the evaluator's error.** The four trap runs of §10 have the evaluator's fault lines, and the report shows each
+  trap went through the native function's exit.
+
+## 12. Speed
+
+native-sample's two benchmarks: `k`, `kernel(4000)` (sieve and hash loops, no call), and `b`, `bench(2000)` (the same loops with a
+`mix` call in the innermost and `fib(12)` every round). Each was run 7 times by `.tmp/n682/bench.sh` in four ways: ci's
+interpreter over the nodes, CR3's evaluator over the unit, the evaluator with `--native`, and flatc's compiled Go
+(`arbace.kernel.flatc compile`, built with the pinned go1.27.1, CGO_ENABLED=0). Wall seconds, 2026-12-17 13:39:52 to 13:40:40
+UTC, on 8 cores with load 11.85 to 7.99 (other agents' work):
+
+| benchmark | ci | the evaluator | native | compiled Go |
+|---|---|---|---|---|
+| k: median (min to max) | 1.39 (1.31 to 1.78) | 2.31 (1.84 to 2.73) | **0.20** (0.19 to 0.20) | 0.06 (0.06 to 0.07) |
+| b: median (min to max) | 0.77 (0.74 to 1.16) | 1.34 (1.31 to 1.36) | **0.52** (0.51 to 0.53) | 0.07 (0.07 to 0.07) |
+
+An earlier set (13:31:18 to 13:32:04 UTC, load 5.17 to 4.28) agrees: k 1.88 / 0.22 / 0.08, b 1.57 / 0.56 / 0.07 (the
+evaluator, native and Go). Each figure includes the start: about 0.02 s to load the unit, and 0.04 s with the image.
+
+- Without calls (k), native code is about 10 times the evaluator's speed and about 3 times slower than compiled Go. The gap to
+  Go is CR12-P7 (a): every value goes through its slot.
+- With a call in the innermost loop (b), it is only 2.6 times the evaluator's speed. Each call is an exit: about 2 million
+  `mix` calls, each a return to Go, the evaluator's call step, a frame, and a native re-entry. Native calls within the unit
+  (a frame of the pilot's own) are the step that closes this gap.
+
+## 13. What I recommend keeping
+
+- Keep the convention (CR12-P2 (a)): a leaf through a Go func value, the context in x0, the exit code in x0, and every
+  irregular case exiting to the evaluator's own step. It needs no cgo and no assembly, survives Go's GC (the context is on the
+  goroutine's stack and holds only addresses of memory the Go side keeps alive), and made every trap the evaluator's error
+  without a signal handler.
+- Keep the encoder ahead of time with the decoder's check at first entry (CR12-P4, amended in §9). The mutation controls show
+  what it catches and what it cannot.
+- Keep the third reading of CR3's bodies (CR12-P3). The templates come from the same table as the evaluator and flatc; the
+  pilot added no op's semantics of its own.
+- Next, in this order: `flat.zero` and `flat.copy` as templates; native calls within the unit; values in registers within a
+  tree (CR12-P7 (b)); floats (class f). Per-operation fallback (CR12-P6 (b)) once refusals by operation are this table's size.
+- Do not vendor wazero: its method is what was used, but none of its code is needed.
