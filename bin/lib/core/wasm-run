@@ -1,0 +1,138 @@
+# CR11's Wasm slice 2 (queue task 702; doc/core/SPEC.md §22.6), sourced by bin/core-kernel (its $root, $work, $main) for
+# `bin/core-kernel wasm --run [--only LIST] [--step N]` and `wasm-run-sample`.
+#
+# The scripts are planned by arbace.wasm.check as bin/wai check plans them (each module written as its binary), every module
+# the plans wrote lowered into a unit (arbace.kernel.wasm lower-list; an assert_invalid's module does not lower and is never
+# instantiated), and each script run twice, timed: by the core's evaluator over wai's machine (bin/lib/core/wasm-build's
+# waicore: wai's light driver with each module's functions loaded from its unit, CORE_WASM_UNITS) and by wai's own light
+# driver (bin/wai light). Every row of the evaluator's run (testsuite/ and msg/, the commands judged by their own assertions)
+# is judged against wai's record test/wasm/eval-results.edn (arbace.kernel.wasm judge-run): equal, different, or refused (a
+# command that called a function on wai's interpreter because its module's unit was refused, counted by the refusal's
+# class), and beside it against wai's run here; the speed is the two runs' times on the same scripts (time.tsv).
+
+# wasm_scripts ONLY STEP OUT [FROM]: the testsuite's scripts as bin/wai check lists them (the root's, then proposals/, legacy/
+# and custom/; ONLY a file of paths under the testsuite), every STEPth from the FROMth (from 0), NAME<tab>PATH a line
+wasm_scripts() {
+  local only=$1 step=$2 out=$3 from=${4:-0} top ts
+  top=$(arbace_tool -e "(println (:top (:testsuite (:pins (read-string (slurp \"$root/test/wasm/corpora.edn\"))))))") || return 1
+  ts=${REPR_WASM_TREE:-$main/.tmp/wasm/tree}/$top
+  [ -d "$ts" ] || { echo "core-kernel wasm: $ts missing (bin/repr-wasm corpus fetch)" >&2; return 1; }
+  if [ -n "$only" ]; then
+    grep -v '^#' "$only" | sed '/^$/d'
+  else
+    { (cd "$ts" && ls *.wast); (cd "$ts" && find proposals legacy custom -name '*.wast' | LC_ALL=C sort); }
+  fi | awk -v s="$step" -v f="$from" -v ts="$ts" 'NR - 1 >= f && (NR - 1 - f) % s == 0 { printf "testsuite/%s\t%s/%s\n", $0, ts, $0 }' > "$out"
+}
+
+# wasm_prepare W: W/scripts.list planned into W (plans.list, plans/, mods/), every module lowered: W/units.list (WASM CORE a
+# line) and W/units.raw (the refusals beside)
+wasm_prepare() {
+  local w=$1 name plan mdir slug f
+  (cd "$root" && arbace_tool -m arbace.wasm.check plan "$w/scripts.list" "$w") 2> "$w/plan.err" > "$w/plan.log" \
+    || { grep -v 'Reflection warning\|recur arg\|Auto-boxing' "$w/plan.err" >&2; return 1; }
+  : > "$w/lower.in"
+  while IFS=$'\t' read -r name plan mdir; do
+    [ -d "$mdir" ] || continue
+    slug=$(basename "$mdir"); mkdir -p "$w/core/$slug"
+    for f in "$mdir"/*.wasm; do
+      [ -f "$f" ] && printf '%s\t%s\t%s\n' "$f" "$w/core/$slug/$(basename "$f" .wasm).core" "$name"
+    done
+  done < "$w/plans.list" >> "$w/lower.in"
+  (cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-2GiB} arbace_tool -m arbace.kernel.wasm lower-list "$w/lower.in" "$w/units.raw") 2> "$w/lower.err" \
+    || { grep -v 'Reflection warning\|recur arg\|Auto-boxing' "$w/lower.err" >&2; return 1; }
+  awk -F'\t' '$2 != "-"' "$w/units.raw" > "$w/units.list"
+}
+
+# wasm_twin W EXE: each plan run by the evaluator EXE and by wai's light driver, timed: W/rows.core, W/rows.wai, W/time.tsv
+# (SCRIPT CORE_S WAI_S), W/core.log (each module's load: ok or refused CLASS WHY)
+wasm_twin() {
+  local w=$1 exe=$2 wai=$root/.tmp/wai/wai name plan mdir slug t0 t1 t2 st
+  mkdir -p "$w/one"
+  : > "$w/rows.core"; : > "$w/rows.wai"; : > "$w/core.log"
+  printf 'script\tcore_s\twai_s\n' > "$w/time.tsv"
+  while IFS=$'\t' read -r name plan mdir; do
+    slug=$(basename "$mdir")
+    printf '%s\t%s\t%s\n' "$name" "$plan" "$mdir" > "$w/one/plan.list"
+    grep -F "/mods/$slug/" "$w/units.list" > "$w/one/units.list" || true
+    t0=$(date +%s.%N); st=0
+    CORE_WASM_UNITS=$w/one/units.list CORE_WASM_LOG=$w/one/core.log GOMEMLIMIT=${WAI_GOMEMLIMIT:-1500MiB} \
+      timeout "${WAI_TIMEOUT:-1800}" "$exe" wast "$w/one/plan.list" "$w/one/rows.core" 2> "$w/one/core.err" || st=$?
+    t1=$(date +%s.%N)
+    [ $st = 0 ] || printf '["testsuite/%s#0" :fail "core: the evaluator'"'"'s driver exits %s: %s"]\n' "${name#testsuite/}" "$st" \
+      "$(head -c 200 "$w/one/core.err" | tr '\n"\\' '   ')" >> "$w/one/rows.core"
+    GOMEMLIMIT=${WAI_GOMEMLIMIT:-1500MiB} timeout "${WAI_TIMEOUT:-1800}" "$wai" wast "$w/one/plan.list" "$w/one/rows.wai" 2>/dev/null || true
+    t2=$(date +%s.%N)
+    cat "$w/one/rows.core" >> "$w/rows.core"; cat "$w/one/rows.wai" >> "$w/rows.wai"; cat "$w/one/core.log" >> "$w/core.log" 2>/dev/null || true
+    printf '%s\t%s\t%s\n' "${name#testsuite/}" "$(echo "$t0 $t1" | awk '{printf "%.3f", $2-$1}')" "$(echo "$t1 $t2" | awk '{printf "%.3f", $2-$1}')" >> "$w/time.tsv"
+  done < "$w/plans.list"
+}
+
+# run_wasm_eval [--only LIST] [--step N] [--from K] [--record]: the slice's scripts planned, lowered, run on the evaluator
+# and on wai, judged; --record (the whole testsuite) writes test/core/kernel/wasm-run-results.edn, which a whole run is then
+# judged against (a row it does not name as refused must be equal)
+run_wasm_eval() {
+  local only= step=1 from=0 record= w=$work/wasm-run exe
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --only) only=$(cd "$(dirname "$2")" && pwd)/$(basename "$2"); shift 2 ;;
+      --step) step=$2; shift 2 ;;
+      --from) from=$2; shift 2 ;;
+      --record) record=1; shift ;;
+      *) echo "core-kernel wasm --run: [--only LIST] [--step N] [--from K] [--record]" >&2; return 2 ;;
+    esac
+  done
+  [ -n "$record" ] && { [ -n "$only" ] || [ "$step" != 1 ] || [ "$from" != 0 ]; } && { echo "core-kernel wasm --run: --record records the whole testsuite" >&2; return 2; }
+  rm -rf "${w:?}"; mkdir -p "$w"
+  # the run's record, test/core/kernel/wasm-run-results.edn: written by --record, else judged against when it exists
+  if [ -n "$record" ]; then echo "record $root/test/core/kernel/wasm-run-results.edn" > "$w/record"
+  elif [ -f "$root/test/core/kernel/wasm-run-results.edn" ] && [ -z "$only" ] && [ "$step" = 1 ] && [ "$from" = 0 ]; then
+    echo "$root/test/core/kernel/wasm-run-results.edn" > "$w/record"; fi
+  wasm_scripts "$only" "$step" "$w/scripts.list" "$from" || return 1
+  local t0; t0=$(date +%s)
+  wasm_prepare "$w" || return 1
+  echo "core.wasm run: $(wc -l < "$w/scripts.list") scripts planned, $(wc -l < "$w/units.list") of $(wc -l < "$w/units.raw") modules lowered ($(( $(date +%s) - t0 )) s)"
+  exe=${CORE_WASM_EXE:-$root/.tmp/core-wasm/waicore}
+  [ -n "${CORE_WASM_EXE:-}" ] || "$root/bin/lib/core/wasm-build" --ensure || return 1
+  wasm_twin "$w" "$exe"
+  (cd "$root" && arbace_tool -m arbace.kernel.wasm judge-run "$w" "$root/test/wasm/eval-results.edn") 2> >(grep -v 'Reflection warning\|recur arg\|Auto-boxing' >&2)
+}
+
+# run_wasm_run_sample: the slice's light proof (doc/core/SPEC.md §22.6): go/arbace/corewasm/table.ae the generator's text,
+# test/core/kernel/wasm-run-sample.wast run on the evaluator and on wai (every row passes, the same verdicts), then each control
+# of test/core/kernel/wasm-run-controls.txt (a unit changed) run on the evaluator: its named row must fail
+run_wasm_run_sample() {
+  local w=$work/wasm-run-sample exe fails=0 nm mo row id r
+  rm -rf "${w:?}"; mkdir -p "$w"
+  (cd "$root" && arbace_tool -m arbace.kernel.wasm table-check "$root") 2> >(grep -v 'Reflection warning\|recur arg\|Auto-boxing' >&2) || fails=$((fails + 1))
+  printf 'testsuite/wasm-run-sample.wast\t%s\n' "$root/test/core/kernel/wasm-run-sample.wast" > "$w/scripts.list"
+  wasm_prepare "$w" || return 1
+  exe=${CORE_WASM_EXE:-$root/.tmp/core-wasm/waicore}
+  [ -n "${CORE_WASM_EXE:-}" ] || "$root/bin/lib/core/wasm-build" --ensure || return 1
+  wasm_twin "$w" "$exe"
+  (cd "$root" && arbace_tool -m arbace.kernel.wasm judge-run "$w" -) 2> >(grep -v 'Reflection warning\|recur arg\|Auto-boxing' >&2) || fails=$((fails + 1))
+  if grep -v '^\["valid/' "$w/rows.core" | grep -qv ' :pass ""\]$'; then
+    echo "   FAIL sample: a row of the evaluator's run does not pass"; grep -v '^\["valid/' "$w/rows.core" | grep -v ' :pass ""\]$' | head -5
+    fails=$((fails + 1))
+  else echo "   ok   sample: $(grep -vc '^\["valid/' "$w/rows.core") rows, each passing on the evaluator and on wai"; fi
+  (cd "$root" && arbace_tool -m arbace.kernel.wasm mutants "$w" "$root/test/core/kernel/wasm-run-controls.txt") 2> >(grep -v 'Reflection warning\|recur arg\|Auto-boxing' >&2) || fails=$((fails + 1))
+  while IFS=$'\t' read -r nm mo row _; do
+    case $nm in ''|';'*) continue ;; esac
+    case $row in msg*) id="msg/wasm-run-sample.wast${row#msg}" ;; *) id="testsuite/wasm-run-sample.wast$row" ;; esac
+    [ -f "$w/control/$nm/units.list" ] || { fails=$((fails + 1)); continue; }
+    CORE_WASM_UNITS=$w/control/$nm/units.list GOMEMLIMIT=${WAI_GOMEMLIMIT:-1500MiB} timeout "${WAI_TIMEOUT:-600}" \
+      "$exe" wast "$w/plans.list" "$w/control/$nm/rows" 2> "$w/control/$nm/err" || true
+    r=$(grep -F "[\"$id\" " "$w/control/$nm/rows" | head -1)
+    case $r in
+      *' :fail '*) echo "   ok   control $nm: $id fails as it must: $(echo "$r" | sed 's/^[^]]*:fail //' | cut -c1-110)" ;;
+      *) echo "   FAIL control $nm: $id ${r:-has no row}"; fails=$((fails + 1)) ;;
+    esac
+  done < "$root/test/core/kernel/wasm-run-controls.txt"
+  # the speed (CR11-16 (a)): test/core/kernel/wasm-run-speed.wast's compute loops on the evaluator and on wai, interleaved
+  mkdir -p "$w/speed"
+  printf 'testsuite/wasm-run-speed.wast\t%s\n' "$root/test/core/kernel/wasm-run-speed.wast" > "$w/speed/scripts.list"
+  wasm_prepare "$w/speed" > /dev/null && wasm_twin "$w/speed" "$exe" &&
+    (cd "$root" && arbace_tool -m arbace.kernel.wasm judge-run "$w/speed" -) 2> >(grep -v 'Reflection warning\|recur arg\|Auto-boxing' >&2) | sed 's/^core.wasm run/core.wasm speed/' || fails=$((fails + 1))
+  grep -v '^\["valid/' "$w/speed/rows.core" | grep -qv ' :pass ""\]$' && { echo "   FAIL speed: a row does not pass"; fails=$((fails + 1)); }
+  echo "core.wasm run-sample: $(grep -c . "$w/rows.core") rows, $(grep -vc '^;' "$root/test/core/kernel/wasm-run-controls.txt") controls; $fails failed"
+  [ $fails = 0 ]
+}

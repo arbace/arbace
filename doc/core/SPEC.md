@@ -4403,7 +4403,7 @@ the pilot, so the executable's records need: the Clojure suite on eval and AOT (
 `bin/diffcheck`, `bin/java-check --essential`, `--judge`, `--essential-compiled`, `bin/arbace-go --fixpoint`, programs,
 suite-aot-essential and oracle-go, plus `bin/core-kernel clojure-sample` and `managed-sample` on linux-amd64.
 
-## 22. CR11: the crops onto the core; Wasm's round trip (slice 1, queue 701)
+## 22. CR11: the crops onto the core; Wasm's round trip (slice 1, queue 701) and evaluator (slice 2, queue 702)
 
 CR11 (doc/core/PLAN.md §5; the brief reports/698-cr11-brief.md; CR11-1..16 ruled (a), the user 2026-12-17) moves the other
 crops onto the core one at a time, each machine kept as its oracle: Wasm, then OCaml, Go, Python and Haskell. Each crop's first
@@ -4605,3 +4605,159 @@ measures it).
   however many operations it gained.
 - (b) A version per operation added.
 - *Recommended: (a)*: the rule is "any change of a dialect's recorded SHA bumps its version", once per recorded SHA.
+
+### 22.6 Slice 2: the evaluator, a twin over wai's machine (queue 702)
+
+Built on branch cr11-wasm2-702-1217 from 3ea89d2f2 (slice 1's tip), this host (arm64, stage 0, light runs, CPUs 0-3).
+
+**What it is** (CR11-3 (a), CR11-4 (a)). `go/arbace/corewasm` (forms, `go/arbace/corewasm.ae`) reads a unit slice 1 lowered
+(§22.2), loads each `core.func` into steps (Go closures over wai's value stack) and registers them as the module's functions,
+keyed by the module's bytes' SHA-256, through `wai.RegisterAOT`: the registry w2g's AOT programs use. `bin/lib/core/wasm-build`
+builds the package into wai's light driver (`bin/wai light`'s printed module, the package printed beside it, a file importing
+it): `.tmp/core-wasm/waicore`, kept while its key holds (the package's forms, wai's driver key, repr/go, the script, Go's
+version). The driver then runs a script's commands as wai's own driver does. Its stores, instances, linking, constant
+expressions (globals', elements' and data's initialisers), host functions, spectest and the assertions' comparisons stay
+wai's. Every Wasm function of a registered module is evaluated from its unit. wai's AOT check turns a function the evaluator
+left to the interpreter into the command's failure `w2g: N calls on the interpreter`.
+
+wai gains a small surface for it, `go/arbace/wai/twin.ae`: `Machine.ExecCode` (a code run as a frame with no call of its
+own), `Machine.ExnRef`, `HeapCode`, `HExactBit`, `Machine.IndirectTarget` (call_indirect's table lookup and its three traps),
+`Machine.RefTarget` (call_ref's null trap). Nothing in wai's machine changes. Its records' verdicts stay, but its key moves
+(the main host's runs).
+
+**The frame.** A function's locals sit at the frame pointer, as wai's interpreter puts them. Its SSA values follow in slots
+from `max(locals, results)`, one slot a value. A callee's arguments are written past the frame, where wai's `X_run` takes
+them. The function's results go to the frame's base, as wai's `OpReturn` puts them. A step returns `next`, `ret`, `thrown`,
+`tailc` (a tail call handed to wai's trampoline, `X_tailTo`), or a branch depth. Each structured operation (`scf.block`,
+`scf.loop`, `scf.if`, `dc.prompt`) consumes one level: a break moves its values to the target's slots, resolved at load time.
+
+**The operations.** The evaluator itself runs the control flow (`scf.*`, `scf.break` with `:on` `:nonzero`, `:table`,
+`:null`, `:non-null`, `:cast`, `:cast-fail`, `:cast-desc`, `:cast-desc-fail`; `scf.continue`; `core.return`), the exceptions
+(`dc.prompt` with try_table's catches and the legacy handlers, `dc.abort` for throw, throw_ref, rethrow and delegate), calls
+(`core.call`, `core.call-indirect` `:via :table`, `:ref`, `:prim`, and their tail forms), locals and globals (`place.get`,
+`place.set`, `unit.global-get/set`), constants, `core.select`, `core.nop`, `core.trap`, integer arithmetic and comparisons (`num.int`,
+`num.cmp` on i32 and i64), conversions (`num.conv`: wrap, extend, trunc) and the integer and float loads and stores
+(`flat.load`, `flat.store`). The trapping ones raise their `:msg` (CR11-11 (a)): `num.int`'s div and rem
+`[zero overflow]`, `num.conv`'s trunc `[overflow nan]`, `core.trap`'s. Every other operation (floats, SIMD, the GC
+dialect's, the tables', bulk memory's, atomics) is a **leaf**: the instruction slice 1's table names it
+(`go/arbace/corewasm/table.ae`, written by `bin/core-kernel wasm-twin-table` from `arbace.kernel.wasm`'s instruction
+table: an operation and its attributes, the immediates and `:msg` aside, give an instruction), built once with its
+immediates and run as a one-instruction code by wai's machine. Its traps are therefore wai's library's.
+
+**Refusals.** A unit the evaluator cannot load (an operation, a branch target or an arity it does not take; none in the
+slices below) is not registered. Its module's functions then stay on wai's interpreter, so its commands fail `w2g: ...`. The
+judge counts them as refused, in the load's class (`core.log`).
+
+**The verbs.**
+- `bin/core-kernel wasm --run [--only LIST] [--step N] [--from K] [--record]`: the scripts planned as `bin/wai check` plans
+  them; every module lowered (`arbace.kernel.wasm lower-list`, an invalid module refused by the validator first); the script
+  run on the evaluator and on wai's driver, alternating, under the same CPU pin; every row judged against wai's record
+  test/wasm/eval-results.edn as equal, different (unrecorded, or another verdict) or refused, by class. Also: the recorded
+  rows not run, the rows equal to wai's run here, and the time on both sides. `--record` (the whole testsuite) writes
+  test/core/kernel/wasm-run-results.edn: the counts, the refused rows and the times. A whole run is then judged against it: a
+  refused row it does not name fails.
+- `bin/core-kernel wasm-run-sample`: table.ae is the generator's text; test/core/kernel/wasm-run-sample.wast (4 modules: the
+  numerics and their traps, a factorial, a loop, br_table, exhaustion, memory, globals, SIMD, select, call_indirect,
+  return_call, try_table, an uncaught exception, GC struct and array, a null trap; 42 assertions) passes on the evaluator and
+  on wai, every row; the 13 controls of test/core/kernel/wasm-run-controls.txt (a unit's text changed by a regex) each make
+  their named row fail; test/core/kernel/wasm-run-speed.wast (fib 30, a 20M-iteration sum, a sieve, a float sum) is timed on
+  both.
+- The controls: a trap message changed (integer divide by zero); trunc's two messages swapped; unreachable's message
+  changed; a sub's operands swapped; an op changed (add to sub); a local's index changed; a constant changed; br_table's
+  depths changed; a load's offset changed; a lane changed (a leaf: the fallback's immediates); select's operands swapped;
+  a tail callee's constant changed; the evaluator withheld (no unit registered: the AOT check fails the row).
+
+**Measured (dev exe and the forms' build alike; the judge against test/wasm/eval-results.edn; times summed per script, CPUs
+0-3, GOMAXPROCS 2):**
+
+| slice | scripts | modules lowered | assertions (testsuite, msg) | equal | different | refused | evaluator / wai |
+|---|---|---|---|---|---|---|---|
+| `--step 10` | 30 | 214 of 726 | 10,219 (9,769, 450) | 10,219 | 0 | 0 | 0.52 / 0.31 s (1.70x) |
+| `--step 3` | 98 | 1,129 of 2,038 | 17,861 (17,376, 485) | 17,861 | 0 | 0 | 0.95 / 0.58 s (1.64x) |
+| `--step 5 --from 1` | 59 | 1,399 of 2,023 | 15,775 (15,474, 301) | 15,775 | 0 | 0 | 0.27 / 0.19 s (1.44x) |
+| `--step 7 --from 2` | 42 | 571 of 1,109 | 13,032 (12,192, 840) | 13,032 | 0 | 0 | 0.32 / 0.24 s (1.33x) |
+| control flow and exceptions (24 scripts: legacy/, try_table, throw, throw_ref, tag, the calls, br_on_*, block, loop, struct, array, ref_cast, linking) | 24 | 347 of 694 | 1,459 (1,202, 257) | 1,459 | 0 | 0 | 0.28 / 0.20 s (1.41x) |
+| the speed script | 1 | 1 | 5 | 5 | 0 | 0 | 0.78 / 0.65 s (1.20x) |
+
+The modules not lowered are those of `assert_invalid` and `assert_malformed` (no command runs them) and slice 1's refusals.
+`--step 5 --from 1` first refused 134 rows (br_on_cast_desc_eq's `:on :cast-desc`, a branch the evaluator did not take); with
+it taken, all were equal. The heaviest script of the testsuite here, skip-stack-guard-page.wast (exhaustion at wai's depth
+limit), takes 0.45 s against 0.21 s (2.17x). Every slice is inside CR11-16 (a)'s stated factor 3.
+
+**The main host's runs:** `bin/core-kernel wasm --run --record` (the whole testsuite: test/core/kernel/wasm-run-results.edn,
+its time); `bin/core-kernel wasm-run-sample`; the records wai's key moves with `go/arbace/wai/twin.ae` (`bin/wai check`,
+`bin/wai check --aot`; nothing in their verdicts changes). The gate step §22.4 designed gains the slice's verb and inputs:
+
+```clojure
+{:name core-wasm :mem-gib 2 :phase :full
+ :cmd "bin/core-kernel wasm-sample && bin/core-kernel wasm && bin/core-kernel wasm-run-sample && bin/core-kernel wasm --run"
+ :hosts [:stage0] :never-loads [arbace.j2g] :pins ["test/wasm/corpora.edn"]
+ :inputs [:lib-tools :tools :wasm "bin/core-kernel" "bin/lib/core/wasm-run" "bin/lib/core/wasm-build" "arbace/kernel.ae"
+          "arbace/kernel/wasm.ae" "arbace/kernel/control.ae" "go/arbace/corewasm.ae" "go/arbace/corewasm/"
+          "test/core/kernel/wasm-sample.wast" "test/core/kernel/wasm-sample.core" "test/core/kernel/wasm-results.edn"
+          "test/core/kernel/wasm-run-sample.wast" "test/core/kernel/wasm-run-controls.txt"
+          "test/core/kernel/wasm-run-speed.wast" "test/core/kernel/wasm-run-results.edn" "test/core/flat.edn"
+          "test/core/cstruct.edn" "test/core/managed.edn" "test/core/control.edn" "test/core/bound.edn" "test/core/cr11.edn"]
+ :summary ["^core.wasm|^   FAIL|^   ok   control|^   (refused|fail|different) " 40]}
+```
+
+**No new operations, no version changes.** The slice adds no operation and changes no table of test/core/, so no dialect's
+recorded SHA moves (CR11-5's rule and CR11-W9 untouched).
+
+### 22.7 Decisions slice 2 adds (CR11-W10 to CR11-W17), not taken: what is built carries the recommended option
+
+**DECISION CR11-W10: where the evaluator lives.**
+- (a) **A package of its own, go/arbace/corewasm, registered through w2g's AOT registry**, with a small exported surface in
+  wai (twin.ae) and nothing of wai's machine changed; built into wai's light driver by its own script.
+- (b) Inside wai (an evaluator mode of the machine): fewer exports, but wai's records' key and its code move with every
+  change of the twin.
+- (c) On the core's own evaluator (go/arbace/coreflat's), with wai's store as a boundary: the twin would not be over wai's
+  machine (CR11-4 (a) names wai's).
+- *Recommended: (a).*
+
+**DECISION CR11-W11: which operations the evaluator runs itself.**
+- (a) **The control, calls, exceptions, locals, globals, integer arithmetic, comparisons, conversions and loads and stores
+  itself; every other operation a leaf: its instruction run by wai's machine** as a one-instruction code (§22.6).
+- (b) Every operation natively: the floats' NaN canonicalisation, SIMD's 200-odd lanes ops, the GC dialect's casts and
+  subtyping duplicated from wai, each a place to differ.
+- (c) Every leaf through wai, the control too: no evaluator left.
+- *Recommended: (a).* What the core says (structure, values, traps by `:msg`) is the evaluator's; what is Wasm's library is
+  wai's, as CR11-6 (a) makes memory.grow a primitive. The table that maps an operation back to its instruction is slice 1's,
+  generated and checked.
+
+**DECISION CR11-W12: which traps the evaluator raises.**
+- (a) **The ones slice 1 lowers with `:msg` (div and rem, trunc, unreachable) by their `:msg`; call_indirect's and
+  call_ref's by wai's surface (their messages wai's); a leaf's by wai's library.**
+- (b) Every trap through `:msg`: slice 1 would mark the loads' out-of-bounds, the casts', the null dereferences', the
+  tables' (a lowering change, versions moved).
+- *Recommended: (a)* now; (b) when CR12's back end runs the loads itself.
+
+**DECISION CR11-W13: branches to a loop.**
+- (a) **`scf.continue` must target a loop; a plain `scf.break` to a loop's label is refused (slice 1 never emits one);
+  br_table's and br_on_*'s targets follow the label's kind** (CR11-W7 (a)).
+- (b) Every branch to a loop's label taken as a continue, whatever its head.
+- *Recommended: (a):* the unit says what it means, and a lowering mistake shows as a refusal.
+
+**DECISION CR11-W14: constant expressions.**
+- (a) **wai's instantiation**, as w2g's AOT programs do: a global's, an element's and a data segment's initialiser are
+  instantiation, not functions.
+- (b) The evaluator's: slice 1 would lower each initialiser as a function of its own.
+- *Recommended: (a).*
+
+**DECISION CR11-W15: a unit the evaluator cannot run.**
+- (a) **Not registered: its commands fail through wai's AOT check, the judge counting them as refused by the load's
+  class.** A refusal never passes silently on wai's interpreter.
+- (b) Fall back to wai's interpreter per function: the verdict right, the evaluator not tested.
+- *Recommended: (a).*
+
+**DECISION CR11-W16: the speed.**
+- (a) **CR11-16 (a)'s stated factor: 3 against wai's interpreter, per slice and on the speed script**, measured alternately
+  under the same CPU pin: 1.20x to 1.70x here; 2.17x on the exhaustion script, whose time is 20,000 frames' set-up.
+- (b) A factor of 2: the exhaustion script exceeds it.
+- *Recommended: (a).*
+
+**DECISION CR11-W17: the record.**
+- (a) **test/core/kernel/wasm-run-results.edn written by the main host's whole run (`--record`): the counts, the refused rows
+  and the times**; a whole run is judged against wai's record row by row and against it for refusals.
+- (b) No record of its own: wai's alone, every refusal a failure.
+- *Recommended: (a)*, as slice 1's wasm-results.edn.
