@@ -643,8 +643,14 @@ region (its value dropped).\n"
     (set! (deref pos) (+ (deref pos) 1)))
   (range [i _ (.-ops b)]
     (let [c (addr (aget (.-ops b) i))
-          p (deref pos)]
-      (set! (.-at fs) (append (.-at fs) (.-res c)))
+          p (deref pos)
+          ;; a tail call's value is returned, never written: no slot; an if's, a seq's or a scope's is written by its
+          ;; regions' yields: defined after them
+          tailres (and (>= (.-res c) 0) (.-tail c) (or (== (.-kind c) kCall) (== (.-kind c) kPrim)))
+          late (and (>= (.-res c) 0) (or (== (.-kind c) kIf) (== (.-kind c) kSeq) (== (.-kind c) kScope)))]
+      (if (or tailres late)
+        (set! (.-at fs) (append (.-at fs) -1))
+        (set! (.-at fs) (append (.-at fs) (.-res c))))
       (set! (deref pos) (+ p 1))
       (range [_ r (.-args c)]
         (when (and (== (.-d r) 0) (== (.-x r) nil) (> p (.-end (aget (.-sp fs) (.-i r)))))
@@ -652,14 +658,21 @@ region (its value dropped).\n"
       (range [_ r (.-lv c)]
         (when (and (== (.-d r) 0) (> p (.-end (aget (.-sp fs) (.-i r)))))
           (set! (.-end (addr (aget (.-sp fs) (.-i r)))) p)))
-      (when (>= (.-res c) 0)
+      (when (and (>= (.-res c) 0) (not tailres) (not late))
         (set! (.-def (addr (aget (.-sp fs) (.-res c)))) p)
         (when (< (.-end (aget (.-sp fs) (.-res c))) p)
           (set! (.-end (addr (aget (.-sp fs) (.-res c)))) p)))
       (when (pushes c)
         (set! (.-calls fs) (append (.-calls fs) p)))
       (range [_ rb (.-regs c)]
-        (.walk fs rb pos false)))))
+        (.walk fs rb pos false))
+      (when late
+        (let [q (deref pos)]
+          (set! (.-at fs) (append (.-at fs) (.-res c)))
+          (set! (deref pos) (+ q 1))
+          (set! (.-def (addr (aget (.-sp fs) (.-res c)))) q)
+          (when (< (.-end (aget (.-sp fs) (.-res c))) q)
+            (set! (.-end (addr (aget (.-sp fs) (.-res c)))) q)))))))
 
 (go/method allocate "allocate shares slots between values whose ranges do not meet, in every function of the unit.\n" [^{:tag (* loader)} l]
   (let [all (make (map (* fnc) (* fslots)))]
@@ -746,6 +759,7 @@ region (its value dropped).\n"
           (cond
             (!= (.-x r) nil) (aset (.-ex c) j (.-x r))
             (== (.-d r) 0) (aset (.-ex c) j (addr (lit exSlot :i (.-i r))))
+            (== (.-d r) 1) (aset (.-ex c) j (addr (lit exUp :i (.-i r))))
             :else (aset (.-ex c) j (addr (lit exRef :r (lit ref :d (.-d r) :i (.-i r)))))))))))
 
 (go/method blocksOf "blocksOf is function f's blocks: its entry and the inline regions' within, in order.\n"
