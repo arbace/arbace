@@ -7,9 +7,10 @@
   the helpers the bodies name, translated to A64 forms, which the asm crop's encoder (arbace.repr.asm.arm64.enc) encodes. A unit
   holding anything else is refused by the operation's name and runs on the evaluator.
 
-  -main emit UNIT IMAGE [--without KIND,...]
+  -main emit UNIT IMAGE [--without KIND,...] [--no-poll]
                           the unit's code commands emitted into the native image IMAGE (its words, each with its form, and
-                          the exit tables; the refusals); --without takes kinds out of the template set (a control)
+                          the exit tables; the refusals); --without takes kinds out of the template set (a control); --no-poll
+                          emits the back edges bare, without their poll (a control: the loader refuses such a function)
   -main emit-list DIR LIST
                           each program ID of LIST (its first column): DIR/ID.core emitted into DIR/ID.img; DIR/emit.tsv a row a
                           program (ID STATUS NATIVE REFUSED WORDS MS)
@@ -66,10 +67,13 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the convention (BACKEND-PILOT.md §4): x0 the context on entry and the exit code on return; x19 the context, x20 the slots,
 ;; x21 the frame's base, x22 the statics; the windows x23-x25 (the stack's), x12-x14 (the data's), x5-x7 (the heap's), the
-;; read-only data's in the context; x16, x17 the windows' scratch; the temporaries below. x18, x26-x30 and sp untouched.
+;; read-only data's in the context; x16, x17 the windows' scratch; the temporaries below; x26 the poll's countdown (CR12-P9,
+;; §14: loaded from the context's word 16, decremented on every back edge, a yield exit at zero). x18, x27-x30 and sp
+;; untouched.
 
-(def env-words 16)
+(def env-words 17)
 (def env-resume 15)
+(def env-poll 16)
 (def temps [9 10 11 8 1 2 3 4 15])
 
 (defn- X [n] (list 'reg (symbol (str "x" n))))
@@ -87,15 +91,34 @@
 (def ^:dynamic *jumps* nil)   ; {:brk K :cont K}: the innermost loop's or switch's labels
 (def ^:dynamic *tls* #{})     ; the thread-local statics
 (def ^:dynamic *in-value* false) ; inside a value region (ci runs its statements with their control ignored)
+(def ^:dynamic *defined* nil) ; an atom: the labels laid out so far (a branch to one of them goes backward: a back edge)
+(def ^:dynamic *poll* true)   ; the back edges' poll (false: emit --no-poll, the loader's control)
 
 (defn- ins! [f] (swap! *items* conj [:ins f]))
 (defn- label! [] (keyword (str "L" (swap! *nlab* inc))))
-(defn- deflabel! [l] (swap! *items* conj [:label l]))
+(defn- deflabel! [l] (swap! *defined* conj l) (swap! *items* conj [:label l]))
 (defn- br! [l f] (swap! *items* conj [:br l f]))
-(defn- b! [l] (br! l (fn [off] (list 'b (imm off)))))
-(defn- bcond! [cnd l] (br! l (fn [off] (list (symbol (str "b." cnd)) (imm off)))))
-(defn- cbz! [r l] (br! l (fn [off] (list 'cbz (X r) (imm off)))))
-(defn- cbnz! [r l] (br! l (fn [off] (list 'cbnz (X r) (imm off)))))
+(defn- back? [l] (contains? @*defined* l))
+
+(declare back-edge!)
+
+;; A branch to a label already laid out is a back edge: it goes through back-edge! (the poll), a conditional one as the inverse
+;; condition over it. Every backward branch of a function is then a poll's b.ne (the loader checks it: coreflat's checkPolls).
+(def ^:private inverse '{"eq" "ne" "ne" "eq" "lt" "ge" "ge" "lt" "le" "gt" "gt" "le" "lo" "hs" "hs" "lo" "ls" "hi" "hi" "ls"})
+
+(defn- b! [l] (if (back? l) (back-edge! l) (br! l (fn [off] (list 'b (imm off))))))
+(defn- bcond! [cnd l]
+  (if (back? l)
+    (let [skip (label!)] (br! skip (fn [off] (list (symbol (str "b." (inverse cnd))) (imm off)))) (back-edge! l) (deflabel! skip))
+    (br! l (fn [off] (list (symbol (str "b." cnd)) (imm off))))))
+(defn- cbz! [r l]
+  (if (back? l)
+    (let [skip (label!)] (br! skip (fn [off] (list 'cbnz (X r) (imm off)))) (back-edge! l) (deflabel! skip))
+    (br! l (fn [off] (list 'cbz (X r) (imm off))))))
+(defn- cbnz! [r l]
+  (if (back? l)
+    (let [skip (label!)] (br! skip (fn [off] (list 'cbz (X r) (imm off)))) (back-edge! l) (deflabel! skip))
+    (br! l (fn [off] (list 'cbnz (X r) (imm off))))))
 
 (defn- alloc! [] (let [[r & more] @*free*] (when-not r (refuse "native" nil "an expression too deep for the temporaries")) (reset! *free* more) r))
 (defn- release! [r] (swap! *free* conj r))
@@ -142,6 +165,19 @@
   (let [i (count @*exits*)]
     (swap! *exits* conj {:kind kind :op (.get ^IdentityHashMap *index* op) :resume resume :name (str (k/op-name op))})
     (+ 2 i)))
+
+(defn- back-edge!
+  "The back edge to the label l with its poll (CR12-P9 (a), BACKEND-PILOT.md §14): x26 counted down, the branch taken while it is
+  not zero; at zero a yield exit, the code resuming at l (Go reached a safe point and set the countdown again). Without the
+  poll (emit --no-poll, a control) the bare branch."
+  [l]
+  (if *poll*
+    (let [i (count @*exits*)]
+      (swap! *exits* conj {:kind :yield :op -1 :resume l :name "yield"})
+      (ins! (list 'subs (X 26) (X 26) (imm 1)))
+      (br! l (fn [off] (list 'b.ne (imm off))))
+      (exit! (+ 2 i)))
+    (br! l (fn [off] (list 'b (imm off))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the bodies' third reading: a resolved body (Go forms over the holes) to A64. A value is {:r REG :t TYPE :own BOOL} or
@@ -621,12 +657,13 @@
                      {} ops)]
     (doseq [[i o] (map-indexed vector ops)] (.put idx o (int i)))
     (binding [*items* (atom []) *nlab* (atom 0) *free* (atom temps) *exits* (atom []) *index* idx
-              *regs* regs *labels* (atom {:defs #{} :used #{}}) *jumps* nil]
+              *regs* regs *labels* (atom {:defs #{} :used #{}}) *jumps* nil *defined* (atom #{})]
       (let [body (label!)]
         (deflabel! :start)
         (ins! (list 'mov (X 19) (X 0)))
         (doseq [[i r] [[0 20] [1 21] [2 22] [3 23] [4 24] [5 25] [6 12] [7 13] [8 14] [9 5] [10 6] [11 7]]]
           (ins! (list 'ldr (X r) (mem (X 19) (imm (* 8 i))))))
+        (ins! (list 'ldr (X 26) (mem (X 19) (imm (* 8 env-poll)))))
         (ins! (list 'ldr (X 16) (mem (X 19) (imm (* 8 env-resume)))))
         (br! :start (fn [off] (list 'adr (X 17) (imm off))))
         (ins! (list 'add (X 16) (X 17) (X 16)))
@@ -706,7 +743,7 @@
     "emit" (let [[_ unit image & more] args
                  without (when (= "--without" (first more)) (set (map symbol (str/split (second more) #","))))
                  t0 (System/nanoTime)
-                 st (write-image! unit image without)]
+                 st (binding [*poll* (not (some #{"--no-poll"} more))] (write-image! unit image without))]
              (println (str "core.kernel native: " (summary st) "; " (quot (- (System/nanoTime) t0) 1000000) " ms")))
     "emit-list" (let [[_ dir list] args
                       ids (vec (keep (fn [^String l] (when-not (str/blank? l) (first (str/split l #"\t")))) (str/split-lines (slurp list))))
@@ -725,5 +762,5 @@
                    [ls2 j] (mutate-lines ls (keyword how))]
                (spit out (str (str/join "\n" ls2) "\n"))
                (println (str "core.kernel native: " how ": line " (inc j) ": " (ls j) " -> " (ls2 j))))
-    (do (println "usage: arbace.kernel.native emit UNIT IMAGE [--without KIND,...] | emit-list DIR LIST | mutate word|semantic IMAGE OUT")
+    (do (println "usage: arbace.kernel.native emit UNIT IMAGE [--without KIND,...] [--no-poll] | emit-list DIR LIST | mutate word|semantic IMAGE OUT")
         (System/exit 2))))
