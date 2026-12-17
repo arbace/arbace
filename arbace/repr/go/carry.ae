@@ -29,8 +29,11 @@
     (its tokens: metadata aside, hex as decimal) and a line within 60 does, the nearest such line is the comment's (WF-6-F1:
     struct fields and constants carry no list to anchor on); that line taken, the nearest free line below it, else above.
   - Anything else (no aligned anchor: its form deleted or changed beyond its head and name; no room) is UNPLACED.
-  Then the old text's hex spellings, which the re-read wrote in decimal, are restored where the literal is the same at the same
-  place in the code (restore-hex; WF-6-H1 (b)): HEX, and HEX-LEFT for an old 0x literal left decimal.
+  Then the old text's radix spellings (0x, legacy octal 0NNN, 2r, 8r, 16r) are checked: since WF-6-H1 (c) the re-read keeps
+  them (the printer prints them, the reader writes them), so one the re-read wrote in decimal where the literal is the same at
+  the same place in the code is a lost spelling, reported SPELLING-LOST and counted as a failure (lost-spellings; DECISION
+  H1C-2 (b)). --hex-only still restores them (restore-hex; WF-6-H1 (b)): HEX, and HEX-LEFT for an old literal left decimal,
+  for a re-read made before WF-6-H1 (c).
 
   The check (check-files): the multiset of comment texts (from the ; on, trimmed) of OLD within NEW's (nothing missing), NEW's
   beyond OLD's only the re-read's own (nothing invented), and NEW equal to the re-read as data, metadata and positions
@@ -331,13 +334,19 @@
                            (cond (= c \^) acc (= c \") (conj! acc [i e "\"\"" line]) :else (conj! acc [i e (subs text i e) line])))))))))))
 
 (defn- int-key
-  "An integer token's key, its value (hex and decimal alike: 0x10, 16 and 16N one key), else the token itself."
+  "An integer token's key, its value (every radix alike: 0x10, 020, 2r10000, 16 and 16N one key), else the token itself."
   [^String t]
-  (if-let [[_ sign hex dec] (re-matches #"([+-]?)(?:0[xX]([0-9a-fA-F]+)|(0|[1-9][0-9]*))N?" t)]
-    (str "#" (if (= sign "-") "-" "") (if hex (java.math.BigInteger. ^String hex 16) (java.math.BigInteger. ^String dec)))
+  (if-let [[_ sign hex oct r rd dec] (re-matches #"([+-]?)(?:0[xX]([0-9a-fA-F]+)|0([0-7]+)|(2|8|16)[rR]([0-9a-zA-Z]+)|(0|[1-9][0-9]*))N?" t)]
+    (str "#" (if (= sign "-") "-" "")
+         (cond hex (java.math.BigInteger. ^String hex 16) oct (java.math.BigInteger. ^String oct 8)
+               r (java.math.BigInteger. ^String rd (Integer/parseInt r)) :else (java.math.BigInteger. ^String dec)))
     t))
 
-(defn- hex? [^String t] (boolean (re-matches #"[+-]?0[xX][0-9a-fA-F]+N?" t)))
+(defn- hex?
+  "Whether t is an integer token in a radix spelling (0x, legacy octal 0NNN, 2r, 8r, 16r): the spellings the re-read keeps since
+  WF-6-H1 (c), and wrote in decimal before."
+  [^String t]
+  (boolean (re-matches #"[+-]?(?:0[xX][0-9a-fA-F]+|0[0-7]+|(?:2|8|16)[rR][0-9a-zA-Z]+)N?" t)))
 
 (defn- myers
   "The matched pairs [i j] of a shortest edit script between the vectors a and b (Myers' O(ND) diff), nil past max-d edits."
@@ -383,6 +392,8 @@
               (map (fn [[i j]] [(+ i p) (+ j p)]) mid)
               (map (fn [k] [(+ (- n s) k) (+ (- m s) k)]) (range s))))))
 
+(def ^:private ^:dynamic *hex-mode* "::lost: restore-hex reports what it would restore (lost-spellings)." nil)
+
 (defn restore-hex
   "The hex spellings of old-text's integer literals written back into new-text where a re-read turned them into decimals (WF-6-H1
   (b)): {:text :report}. The code of both texts as atoms (code-atoms: strings, comments and metadata aside), an integer's atom
@@ -407,15 +418,33 @@
                           :else {:put [(nth na j) raw]})))
             puts (sort-by #(- (first (first %))) (keep :put res))
             sb (StringBuilder. new-text)]
+        (if (= ::lost *hex-mode*)
+          ;; the check (H1C-2 (b)): the literals restore-hex would restore, reported, the text left
+          {:text new-text
+           :report (vec (for [[[_ _ _ l] raw] (reverse puts)] {:kind :spelling-lost :line l :text raw}))}
+        (do
         (doseq [[[s e] raw] puts] (.replace sb (int s) (int e) ^String raw))
         (let [lefts (filter :left res)]
           {:text (str sb)
            :report (into (if (or (seq puts) (seq lefts))
                            [{:kind :hex :n (count puts) :k (count (filter :already res)) :left (count lefts)}] [])
-                         (map (fn [{:keys [left raw how]}] {:kind :hex-left :line left :text raw :how how}) lefts))})))))
+                         (map (fn [{:keys [left raw how]}] {:kind :hex-left :line left :text raw :how how}) lefts))})))))))
+
+(defn lost-spellings
+  "The radix spellings of old-text's integer literals that new-text (a re-read) wrote in decimal, the same literal at the same
+  place in the code as restore-hex finds them: {:text new-text :report [{:kind :spelling-lost :line :text}]} (DECISION H1C-2
+  (b): since WF-6-H1 (c) a re-read keeps them, so each is a spelling the reader or the printer lost)."
+  [^String old-text ^String new-text]
+  (binding [*hex-mode* ::lost] (restore-hex old-text new-text)))
 
 (defn carry-all
-  "carry-text, then restore-hex on its result: {:text :report}."
+  "carry-text, then lost-spellings on its result: {:text :report}."
+  [^String old-text ^String new-text]
+  (let [{:keys [text report]} (carry-text old-text new-text) h (lost-spellings old-text text)]
+    {:text text :report (into report (:report h))}))
+
+(defn carry-restore
+  "carry-text, then restore-hex on its result (a re-read made before WF-6-H1 (c)): {:text :report}."
   [^String old-text ^String new-text]
   (let [{:keys [text report]} (carry-text old-text new-text) h (restore-hex old-text text)]
     {:text (:text h) :report (into report (:report h))}))
@@ -469,13 +498,15 @@
     :header-moved (str "HEADER-MOVED " name " " line "+" n " -> " to)
     :unplaced (str "UNPLACED " name " " line " (" how ") " (.trim ^String text))
     :hex (let [{:keys [k left]} m] (str "HEX " name " " n " restored (" k " already hex, " left " left)"))
-    :hex-left (str "HEX-LEFT " name " " line " " text " (" how ")")))
+    :hex-left (str "HEX-LEFT " name " " line " " text " (" how ")")
+    :spelling-lost (str "SPELLING-LOST " name " " line " " text " (the re-read wrote it in decimal)")))
 
 (defn carry-files
   "Carries OLD's comments into NEW in place and restores OLD's hex spellings (files, or directories: NEW's .ae files that OLD
   has); mode :hex-only restores the hex spellings alone (a NEW whose comments were carried already), :dry-run writes nothing.
-  Prints a line a comment block (PLACED, PRESENT, HEADER-KEPT, HEADER-MOVED, UNPLACED), and a file's HEX line and its HEX-LEFT
-  lines; returns the number of UNPLACED lines."
+  Prints a line a comment block (PLACED, PRESENT, HEADER-KEPT, HEADER-MOVED, UNPLACED), a SPELLING-LOST line a radix spelling
+  the re-read lost (H1C-2 (b)), and with :hex-only a file's HEX line and its HEX-LEFT lines; returns the number of UNPLACED and
+  SPELLING-LOST lines."
   [old new mode]
   (reduce + 0
     (for [[name o n] (pairs old new nil)]
@@ -485,7 +516,7 @@
           (let [{:keys [text report]} (if (= mode :hex-only) (restore-hex ot (slurp n)) (carry-all ot (slurp n)))]
             (when-not (= mode :dry-run) (spit n text))
             (doseq [m report] (println (line-of m name)))
-            (count (filter #(= :unplaced (:kind %)) report))))))))
+            (count (filter #(#{:unplaced :spelling-lost} (:kind %)) report))))))))
 
 (defn check-files
   "The check of every pair; prints a line a problem; returns their number."
@@ -511,7 +542,8 @@
     (doseq [c cases]
       (let [rd (fn [f] (slurp (str dir "/" c "/" f)))
             old (rd "old.ae") new (rd "new.ae") want (rd "want.ae")
-            {:keys [text report]} (carry-all old new)
+            ;; the cases' NEW are re-reads made before WF-6-H1 (c): carried with the restoration (--hex-only's)
+            {:keys [text report]} (carry-restore old new)
             unplaced (filter #(= :unplaced (:kind %)) report)
             kinds (into (sorted-map) (frequencies (map :kind report)))
             ;; kinds.edn, when the case has one: the report's kinds, counted
@@ -552,6 +584,17 @@
       (ok! (and (.contains ^String text "0x0040000) 2749 (bit-and x 0xFF00)") (not (.contains ^String text "0XAbC"))
                 (some #(and (= :hex-left (:kind %)) (= "0XAbC" (:text %))) report))
            (str c ": control: a literal whose value changed stays decimal, HEX-LEFT")))
+    ;; the check of H1C-2 (b): a re-read made before WF-6-H1 (c) (NEW, its radix spellings decimal) has each one restore-hex
+    ;; restores reported SPELLING-LOST, its text left as carry-text leaves it; a re-read that kept them (want.ae) none
+    (doseq [c ["hex-spellings" "emu-proc"]]
+      (let [rd (fn [f] (slurp (str dir "/" c "/" f)))
+            old (rd "old.ae") new (rd "new.ae") want (rd "want.ae")
+            {:keys [text report]} (carry-all old new)
+            lost (filter #(= :spelling-lost (:kind %)) report)
+            restored (:n (first (filter #(= :hex (:kind %)) (:report (carry-restore old new)))))]
+        (ok! (and (pos? (count lost)) (= (count lost) restored) (= text (:text (carry-text old new))))
+             (str c ": control: a re-read that lost " restored " radix spellings, each SPELLING-LOST, the text left"))
+        (ok! (empty? (:report (lost-spellings old want))) (str c ": a re-read that kept them: no SPELLING-LOST"))))
     @fails))
 
 (defn -main
