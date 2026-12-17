@@ -7,16 +7,17 @@
   translated to an ISA's forms, which the asm crop's encoders encode. A unit holding anything else is refused by the
   operation's name and runs on the evaluator.
 
-  This namespace is the ISA-neutral half (CR12-A11 (a)): the table's kinds, the context's words, the state of a function's
-  emission, the walk of the operations (control, the exits, the fallback of P6 (b), the held values of P7 (b), native calls'
-  frames), and the image's writer. Each ISA's half is a namespace of its own, a table of functions this half calls (`isa`):
-  arbace.kernel.native.arm64 (A64, the pilot's).
+  This namespace is the ISA-neutral half (CR12-A11 (a), BACKEND-PILOT.md §17): the table's kinds, the context's words, the
+  state of a function's emission, the walk of the operations (control, the exits, the fallback of P6 (b), the held values of
+  P7 (b), native calls' frames), and the image's writer. Each ISA's half is a namespace of its own, a table of functions this
+  half calls (`isa`): arbace.kernel.native.arm64 (A64, the pilot's) and arbace.kernel.native.amd64 (x86-64, CR12-A1..A10).
 
-  -main emit UNIT IMAGE [--isa arm64] [--without KIND,...] [--no-poll] [--no-entry-poll] [--no-ncall] [--no-fallback]
+  -main emit UNIT IMAGE [--isa arm64|amd64] [--without KIND,...] [--no-poll] [--no-entry-poll] [--no-ncall] [--no-fallback]
                          [--no-regs] [--no-spill] [--no-wsync] [--f32-fcvt] [--refuse F,...] [--no-ycopy]
-                         [--no-va-store] [--bits-unsigned] [--no-vla-sp] [--igoto-first]
-                          the unit's code commands emitted into the native image IMAGE for the ISA (arm64, the only one yet:
-                          its words, each with its form), the exit tables, the refusals; --without takes kinds out of the
+                         [--no-va-store] [--bits-unsigned] [--no-vla-sp] [--igoto-first] [--red-zone] [--write-r14]
+                          the unit's code commands emitted into the native image IMAGE for the ISA (arm64 by default: its
+                          words, each with its form; amd64: its instructions, each with its offset, bytes, form and the
+                          matcher's MCInst text, CR12-A8), the exit tables, the refusals; --without takes kinds out of the
                           template set (a control); --no-poll emits the back edges bare, without their poll (a control: the
                           loader refuses such a function); --no-entry-poll the native entries without theirs (the same
                           control, §15); --no-ncall makes every call an exit to Go (no native call within the unit, §15: the
@@ -37,8 +38,10 @@
                           --bits-unsigned extracts every bit-field unsigned, a signed one too (a control: the judge must
                           reject); --no-vla-sp leaves the stack pointer where it was after a VLA's or alloca's allocation (a
                           control: the next allocation overlaps it, the judge must reject); --igoto-first sends every goto *e
-                          to the function's first label (a control: the judge must reject)
-  -main emit-list DIR LIST [--isa arm64]
+                          to the function's first label (a control: the judge must reject); amd64's (the loader's whitelist
+                          must refuse each, CR12-A8): --red-zone a store below RSP after each prologue's first instruction,
+                          --write-r14 a write of R14 there
+  -main emit-list DIR LIST [--isa arm64|amd64]
                           each program ID of LIST (its first column): DIR/ID.core emitted into DIR/ID.img; DIR/emit.tsv a row a
                           program (ID STATUS NATIVE REFUSED WORDS MS)
   -main mutate HOW IMAGE OUT
@@ -46,7 +49,14 @@
                           arm64: word, the first function's second word's Rd changed, its form kept (the loader's decoder
                           must refuse it), word:HEAD the first word of that head (a template's: word:stp, word:ldp);
                           semantic, the first mul made an add, word and form (the decoder takes it; the run must differ from
-                          the evaluator's), semantic:adc the first adc made an sbc (a wide addition's, §16)."
+                          the evaluator's), semantic:adc the first adc made an sbc (a wide addition's, §16). amd64: word, the
+                          first function's second instruction's ModRM reg field changed (the slots loaded into RDI), its text
+                          kept (the decoder must refuse it), word:NAME the first instruction of that matcher's name (MOV64rm,
+                          MULSDrr, CVTTSD2SI64rr_Int, CVTSI642SDrr_Int, CVTSD2SSrr_Int, ...); semantic, the first register add
+                          made a sub in its bytes and its text, of the same length (the decoder takes it; the run must
+                          differ); boundary, the first
+                          forward jmp made to land one byte into its target (its text made the decoder's: the boundary check
+                          must refuse it)"
   (:require [arbace.kernel :as k]
             [arbace.kernel.c :as c]
             [arbace.kernel.flat :as flat]
@@ -158,7 +168,7 @@
 (def ^:dynamic *steps* nil)     ; an atom: the reasons of the operations run as their steps by the fallback, one a operation
 (def ^:dynamic *wregs* {})     ; value name -> its wide register (coreflat's assign: pre-order, class w's counter), §16
 (def ^:dynamic *wsync* true)   ; the exits' wide lists (false: emit --no-wsync, a control: the steps read stale wide registers)
-(def ^:dynamic *f32-nan* true) ; f32-round!'s NaN path (false: emit --f32-fcvt, a control: fcvt quiets a signaling NaN)
+(def ^:dynamic *f32-nan* true) ; f32-round!'s NaN path (false: emit --f32-fcvt, a control: the conversions quiet a signaling NaN)
 (def ^:dynamic *ret-f32* false) ; the function being emitted rounds its float result to a float (ci's Code.RetF32)
 (def ^:dynamic *va-store* true) ; va_arg's store of the advanced va_list (false: emit --no-va-store, a control)
 (def ^:dynamic *bits-sign* true) ; a signed bit-field's signed extraction (false: emit --bits-unsigned, a control: every field unsigned)
@@ -170,6 +180,7 @@
 (def ^:dynamic *fregs* nil)   ; value name -> its float slot (a float register: :nf + k)
 (def ^:dynamic *ycopy* true) ; the yields' copies of class f and w (false: emit --no-ycopy, a control: the result stale)
 (def ^:dynamic *wtys* nil) ; an atom: value name -> its wide type (the :ty of the operation that made it, or of the yield copied)
+(def ^:dynamic *controls* #{}) ; an ISA's own controls (amd64: :red-zone, :write-r14)
 
 (defn ins! [f] (swap! *items* conj [:ins f]))
 (defn label! [] (keyword (str "L" (swap! *nlab* inc))))
@@ -737,9 +748,9 @@
 ;; the image (the loader's input): a line a fact
 
 (defn isa-table
-  "The ISA's table by its name (arm64): its namespace's `isa`, loaded on first use."
+  "The ISA's table by its name (arm64, amd64): its namespace's `isa`, loaded on first use."
   [name]
-  (when-not (#{"arm64"} name) (throw (ex-info (str "native: no ISA " name) {})))
+  (when-not (#{"arm64" "amd64"} name) (throw (ex-info (str "native: no ISA " name) {})))
   @(requiring-resolve (symbol (str "arbace.kernel.native." name) "isa")))
 
 (defn emit-unit
@@ -817,6 +828,7 @@
                               *ycopy* (not (some #{"--no-ycopy"} more)) *va-store* (not (some #{"--no-va-store"} more))
                               *bits-sign* (not (some #{"--bits-unsigned"} more)) *vla-sp* (not (some #{"--no-vla-sp"} more))
                               *igoto-cmp* (not (some #{"--igoto-first"} more))
+                              *controls* (set (keep {"--red-zone" :red-zone "--write-r14" :write-r14} more))
                               *refuse-fns* (set (some-> (opt more "--refuse") (str/split #",")))]
                       (summary (write-image! unit image without)))]
              (println (str "core.kernel native: " st "; " (quot (- (System/nanoTime) t0) 1000000) " ms")))
@@ -840,5 +852,5 @@
                    [ls2 j] (binding [*isa* (isa-table isa-name)] ((isa :mutate) ls (keyword how) head))]
                (spit out (str (str/join "\n" ls2) "\n"))
                (println (str "core.kernel native: " how ": line " (inc j) ": " (ls j) " -> " (ls2 j))))
-    (do (println "usage: arbace.kernel.native emit UNIT IMAGE [--isa arm64] [--without KIND,...] [--no-poll] [--no-entry-poll] [--no-ncall] [--no-fallback] [--no-regs] [--no-spill] [--no-wsync] [--f32-fcvt] [--refuse F,...] [--no-ycopy] [--no-va-store] [--bits-unsigned] [--no-vla-sp] [--igoto-first] | emit-list DIR LIST [--isa arm64] | mutate HOW IMAGE OUT")
+    (do (println "usage: arbace.kernel.native emit UNIT IMAGE [--isa arm64|amd64] [--without KIND,...] [--no-poll] [--no-entry-poll] [--no-ncall] [--no-fallback] [--no-regs] [--no-spill] [--no-wsync] [--f32-fcvt] [--refuse F,...] [--no-ycopy] [--no-va-store] [--bits-unsigned] [--no-vla-sp] [--igoto-first] [--red-zone] [--write-r14] | emit-list DIR LIST [--isa arm64|amd64] | mutate HOW IMAGE OUT")
         (System/exit 2))))
