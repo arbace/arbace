@@ -70,6 +70,8 @@ arbace_tool -e "
                     \"python-native\" (let [ps (set (for [c (:corpora (edn \"test/python/corpora.edn\")) :when (:subset-native c)] (name (:id c))))]
                                         (for [c (edn \"test/python/controls-read.edn\") :when (ps (:corpus c)) y [(:subject c) (:reference c)]]
                                           (str (:corpus c) \"/\" y)))
+                    ;; llvmi: arbace.llvm.check's judge, the subject's run against the reference's recorded one
+                    \"llvmi-check\" (map :subject (edn \"test/llvm/controls.edn\"))
                     \"asm-amd64-encode\" (for [f [\"test/asm/controls-encode.txt\" \"test/asm/controls-print.txt\" \"test/asm/controls-cross.txt\"]
                                               x (fields f) y [(nth x 1) (nth x 2)]] (arbace.string/replace y #\"^mc-x86/\" \"\"))
                     nil))
