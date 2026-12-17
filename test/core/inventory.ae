@@ -6,7 +6,8 @@
   -main check ROOT [CROP...]    the rules below over test/core/inventory/CROP.edn (no CROP: every crop of
                                 test/crops/crops.edn, each with an inventory), a summary a level a line; exit 1 on a problem
   -main controls ROOT CROP...   the negative controls: each mutation of a passing inventory must fail with the problem it
-                                names, and only that one; exit 1 when one does not
+                                names, and only that one; then the report's own (axes-controls: an entry's stated axis
+                                wins over its candidates' defaults); exit 1 when one does not
   -main report ROOT [CROP...]   the report's generated part (doc/core/INVENTORY.md, CR0.5), markdown on stdout
   -main heads ROOT CROP LEVEL   the level's universe, one head a line
   -main todo ROOT CROP LEVEL    the heads of the level no entry covers, one a line
@@ -477,9 +478,18 @@
 
 (defn- cell [m] (str/join ", " (for [[c n] (sort-by (comp - val) m)] (str (name c) " (" n ")"))))
 
+(defn entry-axes
+  "an entry's axes as the report counts them: its candidates' defaults, joined, then the entry's own values, which win axis by
+  axis where the entry states them (D4's data correction, 2026-12-17: OCaml's one-shot effect captures are not dc/capture's
+  default :multi-shot)"
+  [cands en]
+  (merge (apply merge-with (fn [a b] (into (if (keyword? a) #{a} (set a)) (if (keyword? b) [b] b)))
+                (keep #(get-in cands [:ops % :axes]) (:ops en)))
+         (:axes en)))
+
 (defn report
   "the report's generated part, markdown: the counts, the candidates by the crops whose heads lower to them, the axes' values by
-  the crops whose heads touch them (an entry's own axes and its candidates'), and the gaps both ways"
+  the crops whose heads touch them (entry-axes: an entry's own values, its candidates' defaults on the axes it leaves), and the gaps both ways"
   [root names]
   (let [vc (vocab root)
         cands (:cands vc)
@@ -498,8 +508,7 @@
                      {} rows)
         touch (reduce (fn [m {:keys [crop covers]}]
                         (reduce (fn [m [_ en]]
-                                  (let [ax (apply merge-with (fn [a b] (into (if (keyword? a) #{a} (set a)) (if (keyword? b) [b] b)))
-                                                  (concat (keep #(get-in cands [:ops % :axes]) (:ops en)) [(:axes en)]))]
+                                  (let [ax (entry-axes cands en)]
                                     (reduce (fn [m [a v]] (reduce #(update-in %1 [[a %2] crop] (fnil inc 0)) m (if (keyword? v) [v] v)))
                                             m ax)))
                                 m covers))
@@ -611,6 +620,20 @@
               (mutate-level inv j (fn [es] (conj (vec es) [(re-pattern (java.util.regex.Pattern/quote ph)) :library]))))
          ["patterns overlap" true "no pattern in this inventory: not applicable"])])))
 
+(defn axes-controls
+  "[[NAME ok? detail]...]: the report's merge of axes (entry-axes) on dc/capture, whose default is :multi-shot: an entry that
+  states :control :one-shot must count as one-shot only, and one that states no :control must keep the default"
+  [root]
+  (let [cands (:cands (vocab root))
+        own (entry-axes cands (parse-entry ["arbace-control-head" :core '[dc/capture] {:control :one-shot}]))
+        dflt (entry-axes cands (parse-entry ["arbace-control-head" :core '[dc/capture]]))]
+    [(let [ok (= :one-shot (:control own))]
+       ["own axis wins" ok (if ok "dc/capture stated :one-shot counts :one-shot alone"
+                             (str "wanted :control :one-shot alone, got " (pr-str (:control own))))])
+     (let [ok (= :multi-shot (:control dflt))]
+       ["default kept" ok (if ok "dc/capture with no :control counts the default :multi-shot"
+                            (str "wanted :control :multi-shot, got " (pr-str (:control dflt))))])]))
+
 ;; ---- main
 
 (defn- level-of [inv lv] (some #(when (= (keyword lv) (:level %)) %) (:levels inv)))
@@ -626,7 +649,8 @@
               (println (str "core.inventory: " (count summary) " level(s), " (count problems) " problem(s)"))
               (when (seq problems) (System/exit 1)))
     "controls" (let [[_ root & cs] args
-                     rs (for [c cs [nm ok d] (controls root (keyword c))] [c nm ok d])]
+                     rs (concat (for [c cs [nm ok d] (controls root (keyword c))] [c nm ok d])
+                                (for [[nm ok d] (axes-controls root)] ["report" nm ok d]))]
                  (doseq [[c nm ok d] rs] (println (str "   " (if ok "ok  " "FAIL") " " c ": " nm ": " d)))
                  (println (str "core.inventory controls: " (count (remove #(nth % 2) rs)) " failed of " (count rs)))
                  (when (or (empty? rs) (some #(not (nth % 2)) rs)) (System/exit 1)))
