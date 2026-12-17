@@ -5,6 +5,7 @@
    k: kernel's, the same work with no call; p: kernel's for about 2.5 s natively (100000 rounds since P7 (b), queue 686),
    CR12-P9's probe, run natively only; f: fbench's float loop, queue 686's step 4).
    aggs: flat.copy and flat.zero (queue 686), inline up to 256 bytes, the step above it and for a copy overlapping forward.
+   wides: the wide class w (queue 692).
    A trap's run calls trap twice, so that the trap is met in a natively called frame (queue 686, a native call within the
    unit: the first call of a function is Go's, which checks it). */
 static int table[64];
@@ -200,6 +201,43 @@ static double fbench(int n) {
   return x + y;
 }
 
+static __int128 w128[4];
+static long double ldt[4];
+
+/* wides: the wide class w (queue 692, BACKEND-PILOT.md §16). __int128 and _BitInt arithmetic, shifts by constants, compares
+   and conversions, through memory; long double loads, stores, constants, negation, truth and conversions from a double (a
+   normal one native, zero, a subnormal, an infinity and a NaN their steps). Division and long double's arithmetic, compares
+   and conversions to double stay their steps. */
+static long wides(int n) {
+  __int128 a = (__int128)n * 1000000007 * 1000000009, b = -(__int128)n << 70;
+  unsigned __int128 u = ~(unsigned __int128)0 / (unsigned)(n + 3);
+  long s = 0;
+  for (int i = 0; i < 4; i++) {
+    w128[i] = a * (i + 1) - b + (__int128)i;
+    a = (a ^ (b >> 3)) | (__int128)i << 64;
+    b = (b & a) + ~a;
+    u = u * 3 + (u >> 65) + (u << 7) - (u >> 64);
+    s += (w128[i] < a) + 2 * (w128[i] >= b) + 4 * (u > (unsigned __int128)a) + 8 * (a == b) + 16 * (a != 0)
+         + 32 * (u <= (unsigned __int128)b);
+    s += (long)(w128[i] >> 64) ^ (long)w128[i] ^ (long)(u >> 100) ^ (unsigned)u ^ (int)-a;
+  }
+  _BitInt(100) x = (_BitInt(100))n * -123456789123456789;
+  unsigned _BitInt(70) y = (unsigned _BitInt(70))x + 5;
+  x = x * x + (x << 3) - (_BitInt(100))y;
+  s += (long)(x >> 20) + (long)y + (x < 0) + (y > 1000) + (long)(y >> 66);
+  double zero = n - n;
+  double ds[5] = { 1.5 * n, zero, 4e-320, 1.0 / zero, zero / zero };
+  for (int i = 0; i < 5; i++) ldt[i & 3] = ds[i];
+  long double l = ldt[0] + 0.0L, m = -l, k = 2.5L;
+  if (l) s += 64;
+  if (!ldt[1]) s += 128;
+  s += (long)(double)(m * k + l);
+  s += (ldt[3] > l) * 256 + (ldt[0] != ldt[0]) * 512;
+  long double li = (long double)(n - 7), lu = (long double)(unsigned long)(n * 3), lz = (long double)(n - n);
+  s += (long)(double)li + (long)(float)lu + (long)(float)ldt[0] + (lz ? 1024 : 0) + (long)li;
+  return s;
+}
+
 int main(int argc, char **argv) {
   if (argc > 1 && argv[1][0] == 'b') return (int)(bench(2000) & 0x7f);
   if (argc > 1 && argv[1][0] == 'k') return (int)(kernel(4000) & 0x7f);
@@ -219,5 +257,6 @@ int main(int argc, char **argv) {
   s += bench(2) + kernel(2);
   s += aggs(7);
   s += flts(9) + (long)fbench(3);
+  s += wides(5);
   return (int)((s ^ (s >> 8)) & 0x7f);
 }

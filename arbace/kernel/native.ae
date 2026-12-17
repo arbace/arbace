@@ -8,6 +8,7 @@
   holding anything else is refused by the operation's name and runs on the evaluator.
 
   -main emit UNIT IMAGE [--without KIND,...] [--no-poll] [--no-entry-poll] [--no-ncall] [--no-fallback] [--no-regs] [--no-spill]
+                         [--no-wsync]
                           the unit's code commands emitted into the native image IMAGE (its words, each with its form, and
                           the exit tables; the refusals); --without takes kinds out of the template set (a control); --no-poll
                           emits the back edges bare, without their poll (a control: the loader refuses such a function);
@@ -17,15 +18,18 @@
                           its evaluator step (P6 (b)), IMAGE.tsv having a row FN NAME step WHY for each such operation;
                           --no-regs keeps every value in its slot (CR12-P7 (a)) where by default a value used once by a later
                           table operation of its block stays in a register until then, spilled to its slot before any exit
-                          (P7 (b)); --no-spill leaves out the spill before an exit (a control: the judge must reject the run)
+                          (P7 (b)); --no-spill leaves out the spill before an exit (a control: the judge must reject the run);
+                          --no-wsync leaves out the exits' wide registers (§16: Go makes the step's wide operands from the native
+                          area before it, and copies its wide result back after; a control: the judge must reject the run)
   -main emit-list DIR LIST
                           each program ID of LIST (its first column): DIR/ID.core emitted into DIR/ID.img; DIR/emit.tsv a row a
                           program (ID STATUS NATIVE REFUSED WORDS MS)
-  -main mutate word[:HEAD]|semantic IMAGE OUT
+  -main mutate word[:HEAD]|semantic[:adc] IMAGE OUT
                           the image with one word changed (the controls): word, the first function's second word's Rd changed,
                           its form kept (the loader's decoder must refuse it), word:HEAD the first word of that head (a
                           template's: word:stp, word:ldp); semantic, the first mul made an add, word and form
-                          (the decoder takes it; the run must differ from the evaluator's)"
+                          (the decoder takes it; the run must differ from the evaluator's), semantic:adc the first adc made an
+                          sbc (a wide addition's, §16)"
   (:require [arbace.kernel :as k]
             [arbace.kernel.c :as c]
             [arbace.kernel.flat :as flat]
@@ -67,9 +71,11 @@
     (when (= 1 (count cands)) (first cands))))
 
 (def accepted
-  "The template set's kinds: the integer subset of the table (the bodies this reading translates)."
+  "The template set's kinds: the integer subset of the table (the bodies this reading translates), the floats (queue 686), the
+  wide class (queue 692, BACKEND-PILOT.md §16)."
   '#{i il is fp g fa labaddr ld st copy zero adds pdiff cv bin neg bnot cmp lnot nop
-     f fl fs fld fst i2f f2i r32 fbin fneg fcmp ftest})
+     f fl fs fld fst i2f f2i r32 fbin fneg fcmp ftest
+     w wld wst wbin wsh wneg wnot wcmp wtest i2w w2i w2w f2w w2f})
 
 (def ^:dynamic *accepted* accepted)
 
@@ -83,9 +89,10 @@
 ;; The context's words: 0 the slots of the frame Go entered (the activation's), 1 its base, 2 the statics, 3-14 the windows,
 ;; 15 the resume offset, 16 the countdown, then (§15) the innermost native frame as Go re-enters it: 17 its slots, 18 its
 ;; base, 19 its function, 20 the arena's top; 21 the arena's limit (0: no native call), 22 the C stack's pointer, 23 its
-;; lowest address, 24 the table of native entries by function; 25 the float slots of the frame Go entered (step 4).
+;; lowest address, 24 the table of native entries by function; 25 the float slots of the frame Go entered (step 4); 26 the
+;; wide registers' native area of the frame Go entered (queue 692, §16).
 
-(def env-words 26)
+(def env-words 27)
 (def env-resume 15)
 (def env-poll 16)
 (def env-cur-slots 17)
@@ -200,11 +207,18 @@
     (mov-imm! 0 code))
   (ins! '(ret)))
 
+(def ^:dynamic *wregs* {})     ; value name -> its wide register (coreflat's assign: pre-order, class w's counter), §16
+(def ^:dynamic *wsync* true)   ; the exits' wide lists (false: emit --no-wsync, a control: the steps read stale wide registers)
+
 (defn- new-exit!
-  "An exit to the evaluator's step of the operation op: its code (2 + its index); resume nil for a return."
+  "An exit to the evaluator's step of the operation op: its code (2 + its index); resume nil for a return. Its wide operands'
+  registers (:win) Go makes from the native area before the step, its wide result's (:wout) it copies back after (§16)."
   [kind op resume]
-  (let [i (count @*exits*)]
-    (swap! *exits* conj {:kind kind :op (.get ^IdentityHashMap *index* op) :resume resume :name (str (k/op-name op))})
+  (let [i (count @*exits*)
+        win (vec (keep *wregs* (nth op 3)))
+        wout (get *wregs* (first (nth op 1)))]
+    (swap! *exits* conj (cond-> {:kind kind :op (.get ^IdentityHashMap *index* op) :resume resume :name (str (k/op-name op))}
+                          (and *wsync* (or (seq win) wout)) (assoc :win win :wout wout)))
     (+ 2 i)))
 
 (defn- ctx [w] (mem (X 19) (imm (* 8 w))))
@@ -605,6 +619,383 @@
     (when own (frelease! r))
     {:r d :t :i64 :own true}))
 
+;; ---------------------------------------------------------------------------------------------------------------
+;; the wide class w (queue 692, BACKEND-PILOT.md §16). crt's Wide is a Go slice, which native code can neither make nor store
+;; (no allocation, no pointer store), so the templates keep a wide register in the native area of the frame Go entered (the
+;; context's word 26): three words a register, its limbs least significant first (the second 0 for a value of one limb) and
+;; its count of limbs (0: Go's register holds the value, one of more than two limbs or none written natively). Each exit
+;; whose evaluator step reads a wide register has Go make that register from the area first (its exit's w list), and one whose
+;; step writes one has Go copy it back after, so every step stays the evaluator's own. A value in the templates is
+;; {:w [LO HI] :own BOOL} (HI nil for a value of one limb), {:wc [LO HI]} a constant, or {:wslot K} a register not loaded.
+;; The templates: the bit-moving operations for every wide type of at most 128 bits (constants, loads, stores, and, or, xor,
+;; not, a floating type's negation and truth), the integer arithmetic of __int128 and _BitInt (add, sub, mul, neg, shifts,
+;; compares, conversions to and from the integers), and long double's exact conversions (from an integer, from a normal
+;; double, to a double or a float when nothing is dropped); the rest is the operation's step: the software floating formats'
+;; arithmetic, compares and roundings (crt's), division, the decimal types', the types of more than 128 bits.
+
+(def env-wslots 26)
+
+(defn- wtype
+  "A wide type by its name (sN, uN; qN a binary floating type, dN a decimal one), as coreflat's wtype and crt's WType: its
+  bits, signedness, limbs and size in memory."
+  [s]
+  (let [s (nm s) c (first s) n (Long/parseLong (subs s 1)) limbs (quot (+ n 63) 64)]
+    {:n n :signed (= c \s) :float (= c \q) :dec (= c \d) :limbs limbs
+     :size (cond (= c \d) (quot n 8) (<= n 128) 16 :else (* 8 limbs)) :name s}))
+
+(defn- wint? [t] (not (or (:float t) (:dec t))))
+
+(defn- wcheck!
+  "t has at most two limbs (the native area's), and is an integer type when int-only."
+  [t int-only what]
+  (when (> (:limbs t) 2) (refuse "native" nil "a wide type of more than 128 bits (" (:name t) ")"))
+  (when (and int-only (not (wint? t)))
+    (refuse "native" nil what " of " (:name t) ": " (if (:dec t) "a decimal type's" "a software floating format's") " (crt's)")))
+
+(defn- wconst-limbs
+  "crt's WParse: the decimal or 0x hex text v (a leading - or +) wrapped to t, as two limbs (the second 0 for one limb)."
+  [t ^String v]
+  (let [[neg v] (cond (.startsWith v "-") [true (subs v 1)] (.startsWith v "+") [false (subs v 1)] :else [false v])
+        [base v] (if (or (.startsWith ^String v "0x") (.startsWith ^String v "0X")) [16 (subs v 2)] [10 v])
+        b (java.math.BigInteger. ^String v (int base))
+        b (if neg (.negate b) b)
+        m64 (.subtract (.shiftLeft java.math.BigInteger/ONE 64) java.math.BigInteger/ONE)
+        limb (fn [i] (.longValue (.and (.shiftRight b (int (* 64 i))) m64)))
+        lo (limb 0) hi (if (= 2 (:limbs t)) (limb 1) 0)
+        b (mod (:n t) 64)
+        fix (fn [^long x] (if (zero? b) x (if (:signed t) (bit-shift-right (bit-shift-left x (- 64 b)) (- 64 b))
+                                                (bit-and x (dec (bit-shift-left 1 b))))))]
+    (if (= 2 (:limbs t)) [lo (fix hi)] [(fix lo) 0])))
+
+(defn- wslot-off [k]
+  (let [off (* 24 k)] (when (> (+ off 16) 32760) (refuse "native" nil "a wide register too far")) off))
+
+(defn- fix!
+  "crt's fix: the top limb's bits above N sign-extended (signed) or zero."
+  [t [lo hi]]
+  (let [top (if (= 2 (:limbs t)) hi lo) b (mod (:n t) 64)]
+    (when (pos? b) (ins! (list (if (:signed t) 'sbfx 'ubfx) (X top) (X top) (imm 0) (imm b))))))
+
+(defn- wreg!
+  "The wide value v of type t in registers: {:w [LO HI] :own BOOL}, HI nil for one limb (loaded from its register, or a constant
+  made)."
+  [v t]
+  (let [two (= 2 (:limbs t))]
+    (cond
+      (:w v) (let [[lo hi] (:w v)]
+               (when (and two (nil? hi)) (refuse "native" nil "a wide value of one limb as " (:name t)))
+               (if (and (not two) hi)
+                 (do (when (:own v) (release! hi)) {:w [lo nil] :own (:own v)})
+                 v))
+      (contains? v :wslot)
+      (let [off (wslot-off (:wslot v)) lo (alloc!) hi (when two (alloc!))]
+        (ins! (list 'ldr (X 17) (ctx env-wslots)))
+        (ins! (list 'ldr (X lo) (mem (X 17) (imm off))))
+        (when hi (ins! (list 'ldr (X hi) (mem (X 17) (imm (+ off 8))))))
+        {:w [lo hi] :own true})
+      (contains? v :wc)
+      (let [[l h] (:wc v) lo (alloc!) hi (when two (alloc!))]
+        (mov-imm! lo l) (when hi (mov-imm! hi h))
+        {:w [lo hi] :own true})
+      :else (refuse "native" nil "not a wide value"))))
+
+(defn- wdone! [v] (when (and (:w v) (:own v)) (doseq [r (:w v) :when r] (release! r))))
+
+(defn- wown!
+  "v (in registers) owned: its own registers, or copies."
+  [v]
+  (if (:own v) v
+      {:w (mapv (fn [r] (when r (let [n (alloc!)] (ins! (list 'mov (X n) (X r))) n))) (:w v)) :own true}))
+
+(defn- wslot-st!
+  "The wide value v of type t into the native area's register k: its limbs (the second 0 for one limb) and its count."
+  [k v t]
+  (let [off (wslot-off k) {[lo hi] :w :as r} (wreg! v t)]
+    (ins! (list 'ldr (X 17) (ctx env-wslots)))
+    (ins! (list 'str (X lo) (mem (X 17) (imm off))))
+    (ins! (list 'str (if hi (X hi) '(reg xzr)) (mem (X 17) (imm (+ off 8)))))
+    (ins! (list 'movz (X 16) (imm (:limbs t))))
+    (ins! (list 'str (X 16) (mem (X 17) (imm (+ off 16)))))
+    (wdone! r)))
+
+(defn- wdest!
+  "Destination registers for a result of t over the operands' values vs: an owned operand's, else new."
+  [t vs]
+  (if-let [v (first (filter :own vs))]
+    (:w v)
+    [(alloc!) (when (= 2 (:limbs t)) (alloc!))]))
+
+(defn- wfree-rest! [d vs] (doseq [v vs :when (:own v) r (:w v) :when (and r (not (some #{r} d)))] (release! r)))
+
+(declare gen-wide-int)
+
+(defn- wt [x e env] (or (:wt (gen x e env)) (refuse "native" nil "not a wide type: " (pr-str x))))
+
+(defn- gen-wide
+  "A wide head of a resolved body (crt's Wide methods and functions): its template, or a refusal (the operation's step)."
+  [h as e env]
+  (case h
+    .LoadWide
+    (let [[m a tx] as t (wt tx e env)]
+      (wcheck! t false "a load")
+      (when-not (= '($M) m) (refuse "native" nil h " of another memory"))
+      (let [[r own] (reg! (gen a e env))
+            hp (host-range! r (:size t) false)
+            _ (when own (release! r))
+            lo (alloc!) hi (when (= 2 (:limbs t)) (alloc!))]
+        (cond hi (ins! (list 'ldp (X lo) (X hi) (mem (X hp) (imm 0))))
+              (>= (:size t) 8) (ins! (list 'ldr (X lo) (mem (X hp) (imm 0))))
+              :else (ins! (list 'ldr (Wr lo) (mem (X hp) (imm 0)))))
+        (release! hp)
+        (fix! t [lo hi])
+        {:w [lo hi] :own true}))
+    .Norm
+    (let [[tx v] as t (wt tx e env) _ (wcheck! t false "a normalization") r (wown! (wreg! (gen v e env) t))]
+      (fix! t (:w r)) r)
+    (.Add .Sub .Mul .And .Or .Xor)
+    (let [[tx a b] as t (wt tx e env)
+          _ (wcheck! t (#{'.Add '.Sub '.Mul} h) (str "an operation " h))
+          va (wreg! (gen a e env) t) vb (wreg! (gen b e env) t)
+          [alo ahi] (:w va) [blo bhi] (:w vb)]
+      (if (= h '.Mul)
+        (let [hd (when ahi (alloc!))]
+          (when hd
+            (ins! (list 'umulh (X hd) (X alo) (X blo)))
+            (ins! (list 'madd (X hd) (X alo) (X bhi) (X hd)))
+            (ins! (list 'madd (X hd) (X ahi) (X blo) (X hd))))
+          (let [ld (if (:own va) alo (if (:own vb) blo (alloc!)))]
+            (ins! (list 'mul (X ld) (X alo) (X blo)))
+            (wfree-rest! [ld] [va vb])
+            (fix! t [ld hd])
+            {:w [ld hd] :own true}))
+        (let [[dlo dhi :as d] (wdest! t [va vb])
+              [m1 m2] ('{.Add [adds adc] .Sub [subs sbc] .And [and and] .Or [orr orr] .Xor [eor eor]} h)]
+          (ins! (list (if ahi m1 ({'adds 'add 'subs 'sub} m1 m1)) (X dlo) (X alo) (X blo)))
+          (when ahi (ins! (list m2 (X dhi) (X ahi) (X bhi))))
+          (wfree-rest! d [va vb])
+          (when (#{'.Add '.Sub} h) (fix! t d))
+          {:w d :own true})))
+    .Neg
+    (let [[tx a] as t (wt tx e env)]
+      (wcheck! t false "a negation")
+      (when (:dec t) (refuse "native" nil "a negation of " (:name t) ": a decimal type's (crt's)"))
+      (if (:float t)
+        ;; Norm, then the sign bit flipped (x87's at bit 15 of the second limb, binary128's at bit 63)
+        (let [r (wown! (wreg! (gen a e env) t)) [_ hi] (:w r)]
+          (fix! t (:w r))
+          (ins! (list 'eor (X hi) (X hi) (imm (if (= 80 (:n t)) 0x8000 Long/MIN_VALUE))))
+          r)
+        (let [va (wreg! (gen a e env) t) [alo ahi] (:w va) [dlo dhi :as d] (wdest! t [va])]
+          (if ahi
+            (do (ins! (list 'negs (X dlo) (X alo))) (ins! (list 'ngc (X dhi) (X ahi))))
+            (ins! (list 'neg (X dlo) (X alo))))
+          (fix! t d)
+          {:w d :own true})))
+    .Not
+    (let [[tx a] as t (wt tx e env) _ (wcheck! t false "a complement") va (wreg! (gen a e env) t) d (wdest! t [va])]
+      (doseq [[s r] (map vector (:w va) d) :when s] (ins! (list 'mvn (X r) (X s))))
+      (fix! t d)
+      {:w d :own true})
+    (.Shl .Shr)
+    (let [[tx a nx] as t (wt tx e env)
+          _ (wcheck! t true (str "a shift " h))
+          nv (gen nx e env)
+          N (:n t) two (= 2 (:limbs t))
+          va (wreg! (gen a e env) t) [alo ahi] (:w va)
+          sr (if (:signed t) 'asr 'lsr)
+          top (if two ahi alo)
+          fill! (fn [r] (if (:signed t) (ins! (list 'asr (X r) (X top) (imm 63))) (ins! (list 'movz (X r) (imm 0)))))
+          lo (alloc!) hi (when two (alloc!))]
+      ;; the count c a value (a constant too: the count of a wide operation is never held, P7 (b)); crt's Shl and Shr: N or
+      ;; more gives 0, or the sign's fill; A64's shifts by a register take c modulo 64, and a shift by 64 - c is (x >> 1) >> ~c
+      ;; (0 for c = 0)
+      (let [[c cown] (reg! nv) big (label!) out (label!) none (label!) shl (= h '.Shl)]
+        (mov-imm! 16 N)
+        (ins! (list 'cmp (X c) (X 16)))
+        (bcond! "hs" none)
+        (when two
+          (ins! (list 'tst (X c) (imm 64)))
+          (bcond! "ne" big))
+        (if shl
+          (do (when two
+                (ins! (list 'lsl (X hi) (X ahi) (X c)))
+                (ins! (list 'lsr (X 16) (X alo) (imm 1)))
+                (ins! (list 'mvn (X 17) (X c)))
+                (ins! (list 'lsr (X 16) (X 16) (X 17)))
+                (ins! (list 'orr (X hi) (X hi) (X 16))))
+              (ins! (list 'lsl (X lo) (X alo) (X c))))
+          (do (if two
+                (do (ins! (list 'lsr (X lo) (X alo) (X c)))
+                    (ins! (list 'lsl (X 16) (X ahi) (imm 1)))
+                    (ins! (list 'mvn (X 17) (X c)))
+                    (ins! (list 'lsl (X 16) (X 16) (X 17)))
+                    (ins! (list 'orr (X lo) (X lo) (X 16)))
+                    (ins! (list sr (X hi) (X ahi) (X c))))
+                (ins! (list sr (X lo) (X alo) (X c))))))
+        (b! out)
+        (when two
+          (deflabel! big)
+          (if shl
+            (do (ins! (list 'lsl (X hi) (X alo) (X c))) (ins! (list 'movz (X lo) (imm 0))))
+            (do (ins! (list sr (X lo) (X ahi) (X c))) (fill! hi)))
+          (b! out))
+        (deflabel! none)
+        (if shl
+          (do (ins! (list 'movz (X lo) (imm 0))) (when hi (ins! (list 'movz (X hi) (imm 0)))))
+          (do (fill! lo) (when hi (fill! hi))))
+        (deflabel! out)
+        (when cown (release! c)))
+      (wdone! va)
+      (fix! t [lo hi])
+      {:w [lo hi] :own true})
+    .Conv
+    (let [[tx w fx] as t (wt tx e env) f (wt fx e env)]
+      (wcheck! t true "a conversion") (wcheck! f true "a conversion")
+      (let [v (wreg! (gen w e env) f) [lo hi] (:w v)
+            dlo (alloc!) dhi (when (= 2 (:limbs t)) (alloc!))]
+        (ins! (list 'mov (X dlo) (X lo)))
+        (when dhi
+          (cond hi (ins! (list 'mov (X dhi) (X hi)))
+                (:signed f) (ins! (list 'asr (X dhi) (X lo) (imm 63)))
+                :else (ins! (list 'movz (X dhi) (imm 0)))))
+        (wdone! v)
+        (fix! t [dlo dhi])
+        {:w [dlo dhi] :own true}))
+    (crt/WFromInt64 crt/WFromUint64)
+    (let [[tx v] as t (wt tx e env)]
+      (if (and (:float t) (= 80 (:n t)))
+        ;; an integer to x87's (crt's qOfBig, exact: 64 significant bits): the magnitude normalized by its leading zeros, the
+        ;; exponent 16383 + 63 - those, the sign; zero is +0
+        (let [[r own] (reg! (gen v e env)) lo (alloc!) hi (alloc!) zero (label!) out (label!)]
+          (cbz! r zero)
+          (if (= h 'crt/WFromInt64)
+            (do (ins! (list 'cmp (X r) (imm 0)))
+                (ins! (list 'cneg (X lo) (X r) 'lt))
+                (ins! (list 'cset (X 17) 'lt)))
+            (do (ins! (list 'mov (X lo) (X r))) (ins! (list 'movz (X 17) (imm 0)))))
+          (ins! (list 'clz (X 16) (X lo)))
+          (ins! (list 'lsl (X lo) (X lo) (X 16)))
+          (mov-imm! hi (+ 16383 63))
+          (ins! (list 'sub (X hi) (X hi) (X 16)))
+          (ins! (list 'orr (X hi) (X hi) (X 17) '(shift lsl (imm 15))))
+          (b! out)
+          (deflabel! zero)
+          (ins! (list 'movz (X lo) (imm 0))) (ins! (list 'movz (X hi) (imm 0)))
+          (deflabel! out)
+          (when own (release! r))
+          {:w [lo hi] :own true})
+        (gen-wide-int h t v e env)))
+    crt/WFromFloat64
+    (let [[tx fx] as t (wt tx e env)]
+      (when-not (and (:float t) (= 80 (:n t)))
+        (refuse "native" nil "a conversion of a double to " (:name t) " (crt's rounding and flags)"))
+      ;; crt's fast path: a normal double's fields moved into x87's (exact); zero, a subnormal, an infinity or a NaN its step
+      (let [[d own] (freg! (gen fx e env)) b (alloc!) ex (alloc!) slow (slow-label!)]
+        (ins! (list 'fmov (X b) (D d)))
+        (when own (frelease! d))
+        (ins! (list 'ubfx (X ex) (X b) (imm 52) (imm 11)))
+        (cbz! ex slow)
+        (ins! (list 'cmp (X ex) (imm 2047)))
+        (bcond! "eq" slow)
+        (ins! (list 'movz (X 16) (imm 15360)))
+        (ins! (list 'add (X ex) (X ex) (X 16)))
+        (ins! (list 'lsr (X 16) (X b) (imm 63)))
+        (ins! (list 'orr (X ex) (X ex) (X 16) '(shift lsl (imm 15))))
+        (ins! (list 'lsl (X b) (X b) (imm 11)))
+        (ins! (list 'orr (X b) (X b) (imm Long/MIN_VALUE)))
+        {:w [b ex] :own true}))
+    (.Float64 .Float32)
+    (let [[tx w] as t (wt tx e env)]
+      (when-not (and (:float t) (= 80 (:n t)))
+        (refuse "native" nil "a conversion of " (:name t) " to a " (if (= h '.Float64) "double" "float") " (crt's rounding)"))
+      ;; x87's to a double or a float when exact: a normal value (its integer bit set) whose dropped bits are zero, in the
+      ;; format's normal range (no rounding: no flag, the same bits by any rounding mode); else the operation's step
+      (let [v (wreg! (gen w e env) t) [lo hi] (:w v) slow (slow-label!) ex (alloc!) b (alloc!)
+            f64 (= h '.Float64)]
+        (ins! (list 'tst (X lo) (imm (if f64 0x7ff 0xffffffffff))))
+        (bcond! "ne" slow)
+        (br! slow (fn [off] (list 'tbz (X lo) (imm 63) (imm off))))
+        (ins! (list 'and (X ex) (X hi) (imm 0x7fff)))
+        ;; the biased exponent in the target format: ex - 16383 + 1023 (double) or + 127 (float), in [1, 2046] or [1, 254]
+        (mov-imm! 16 (if f64 15360 16256))
+        (ins! (list 'subs (X ex) (X ex) (X 16)))
+        (bcond! "le" slow)
+        (ins! (list 'cmp (X ex) (imm (if f64 2046 254))))
+        (bcond! "gt" slow)
+        (if f64
+          (do (ins! (list 'ubfx (X b) (X lo) (imm 11) (imm 52)))
+              (ins! (list 'orr (X b) (X b) (X ex) '(shift lsl (imm 52))))
+              (ins! (list 'ubfx (X 16) (X hi) (imm 15) (imm 1)))
+              (ins! (list 'orr (X b) (X b) (X 16) '(shift lsl (imm 63)))))
+          (do (ins! (list 'ubfx (X b) (X lo) (imm 40) (imm 23)))
+              (ins! (list 'orr (X b) (X b) (X ex) '(shift lsl (imm 23))))
+              (ins! (list 'ubfx (X 16) (X hi) (imm 15) (imm 1)))
+              (ins! (list 'orr (X b) (X b) (X 16) '(shift lsl (imm 31))))))
+        (wdone! v)
+        (let [d (falloc!)]
+          (ins! (list 'fmov (if f64 (D d) (S d)) (if f64 (X b) (Wr b))))
+          (release! ex) (release! b)
+          {:d d :t (if f64 :f64 :f32) :own true})))
+    .Uint64
+    (let [[tx w] as t (wt tx e env)
+          _ (wcheck! t true "a conversion to an integer")
+          v (wreg! (gen w e env) t) [lo hi] (:w v)]
+      (when (and hi (:own v)) (release! hi))
+      {:r lo :t :u64 :own (:own v)})
+    (refuse "native" nil "the body's " h)))
+
+(defn- gen-wide-int
+  "crt's WFromInt64 and WFromUint64 to the integer type t: the value sign- or zero-extended, then t's fix."
+  [h t v e env]
+  (wcheck! t true "a conversion of an integer")
+  (let [[r own] (reg! (gen v e env))
+        lo (alloc!) hi (when (= 2 (:limbs t)) (alloc!))]
+    (ins! (list 'mov (X lo) (X r)))
+    (when own (release! r))
+    (when hi (if (= h 'crt/WFromInt64) (ins! (list 'asr (X hi) (X lo) (imm 63))) (ins! (list 'movz (X hi) (imm 0)))))
+    (fix! t [lo hi])
+    {:w [lo hi] :own true}))
+
+(defn- gen-wtest
+  "crt's IsZero of the wide w of type t, its truth when truth (not IsZero), as 0 or 1."
+  [t w truth]
+  (wcheck! t false "a truth")
+  (when (:dec t) (refuse "native" nil "a truth of " (:name t) ": a decimal type's (crt's)"))
+  (let [v (wreg! w t) [lo hi] (:w v) d (alloc!)]
+    (cond
+      (:float t) (do (ins! (list 'and (X 16) (X hi) (imm (if (= 80 (:n t)) 0x7fff Long/MAX_VALUE))))
+                     (ins! (list 'orr (X 16) (X 16) (X lo)))
+                     (ins! (list 'cmp (X 16) (imm 0))))
+      hi (do (ins! (list 'orr (X 16) (X lo) (X hi))) (ins! (list 'cmp (X 16) (imm 0))))
+      :else (ins! (list 'cmp (X lo) (imm 0))))
+    (wdone! v)
+    (ins! (list 'cset (X d) (if truth 'ne 'eq)))
+    {:r d :t :bool :own true}))
+
+(defn- gen-wcmp
+  "(op (crt's Cmp t a b) 0): an integer wide comparison, signed or not, as 0 or 1."
+  [op t a b]
+  (wcheck! t true "a comparison")
+  (let [va (wreg! a t) vb (wreg! b t) [alo ahi] (:w va) [blo bhi] (:w vb) d (alloc!)]
+    (if (#{'== '!=} op)
+      (if ahi
+        (do (ins! (list 'eor (X 16) (X alo) (X blo))) (ins! (list 'eor (X 17) (X ahi) (X bhi)))
+            (ins! (list 'orr (X 16) (X 16) (X 17))) (ins! (list 'cmp (X 16) (imm 0))))
+        (ins! (list 'cmp (X alo) (X blo))))
+      ;; a - b over both limbs (b - a for > and <=): its flags give lt/ge (signed) and lo/hs (unsigned)
+      (let [[[xl xh] [yl yh]] (if (#{'< '>=} op) [[alo ahi] [blo bhi]] [[blo bhi] [alo ahi]])]
+        (ins! (list 'cmp (X xl) (X yl)))
+        (when xh (ins! (list 'sbcs '(reg xzr) (X xh) (X yh))))))
+    (wdone! va) (wdone! vb)
+    (ins! (list 'cset (X d) (symbol (case op == "eq" != "ne" (< >) (if (:signed t) "lt" "lo") (>= <=) (if (:signed t) "ge" "hs")))))
+    {:r d :t :bool :own true}))
+
+(def ^:private wide-heads
+  '#{.LoadWide .Norm .Add .Sub .Mul .And .Or .Xor .Neg .Not .Shl .Shr .Conv crt/WFromInt64 crt/WFromUint64 crt/WFromFloat64
+     .LoadWideBits .StoreWideBits ci/WDiv ci/WRem})
+
+(defn- wexpr? [x] (or (and (seq? x) (contains? wide-heads (first x))) (and (flat/hole? x) (#{'$w '$wconst} (first x)))))
+
 (defn- fexpr?
   "Whether the resolved body's expression x is a float (its Go type float64 or float32), env the bound ?names."
   [x env]
@@ -612,7 +1003,7 @@
     (symbol? x) (let [v (get env x)] (boolean (or (:d v) (contains? v :fc))))
     (flat/hole? x) (or (= '$f (first x)) (and (= '$slot (first x)) (= :f (second x))))
     (seq? x) (let [[h & as] x]
-               (or (contains? '#{math/Float64frombits crt/F32ToF64 crt/F64ToF32 .LoadF32 .LoadF64} h)
+               (or (contains? '#{math/Float64frombits crt/F32ToF64 crt/F64ToF32 .LoadF32 .LoadF64 .Float64 .Float32} h)
                    (contains? fbin-ops h)
                    (and (= h 'conv) (contains? '#{float64 float32} (first as)))
                    (and (= h '-) (= 1 (count as)) (fexpr? (first as) env))
@@ -638,9 +1029,16 @@
               (let [r (alloc!)] (slot-ld! r (hole-attr (:as e) x)) {:r r :t :i64 :own true})
               (let [d (falloc!)] (fslot! 'ldr d (hole-attr (:as e) x)) {:d d :t :f64 :own true}))
       $f (let [a ((:in e) (second x))]
-           (when-not (vector? a) (refuse "native" nil "the float operand " (second x) " not a float"))
+           (when-not (and (vector? a) (= :f (first a))) (refuse "native" nil "the float operand " (second x) " not a float"))
            (let [d (falloc!)] (fslot! 'ldr d (second a)) {:d d :t :f64 :own true}))
       $u64 {:c (hole-attr (:as e) x) :t :u64}
+      $wt {:wt (wtype (or (get (:as e) (flat/hole-key x)) (refuse "native" nil "no attribute " (flat/hole-key x))))}
+      $w (let [a ((:in e) (second x))]
+           (when-not (and (vector? a) (= :w (first a))) (refuse "native" nil "the wide operand " (second x) " not wide"))
+           {:wslot (second a)})
+      $wconst (let [[_ tk vk] x t (wtype (get (:as e) tk))]
+                (wcheck! t false "a constant")
+                {:wc (wconst-limbs t (nm (get (:as e) vk)))})
       $base (let [r (alloc!)] (ins! (list 'mov (X r) (X 21))) {:r r :t :i64 :own true})
       $global (let [s (hole-attr (:as e) x)]
                 (when (*tls* s) (refuse "native" nil "a thread-local static"))
@@ -649,6 +1047,20 @@
     (seq? x)
     (let [[h & as] x]
       (cond
+        (or (wide-heads h) ('#{.Uint64 .Float64 .Float32} h)) (gen-wide h as e env)
+        (and (= h 'not) (seq? (first as)) (= '.IsZero (ffirst as)))
+        (let [[_ tx w] (first as)] (gen-wtest (wt tx e env) (gen w e env) true))
+        (= h '.IsZero) (let [[tx w] as] (gen-wtest (wt tx e env) (gen w e env) false))
+        (and (cmp-conds h) (seq? (first as)) (= '.Cmp (ffirst as)))
+        (let [[_ tx a b] (first as)]
+          (when-not (= 0 (second as)) (refuse "native" nil "a wide comparison with " (pr-str (second as))))
+          (gen-wcmp h (wt tx e env) (gen a e env) (gen b e env)))
+        (and (#{'let-stable 'let-bind} h) (wexpr? (first (rest (second as)))))
+        ;; a wide value bound: its registers (or its constant, or its register not loaded) while the body runs
+        (let [[_k [v ex] body] as
+              bv (gen ex e env)
+              res (gen body e (assoc env v bv))]
+          (if (and (:w res) (= (:w res) (:w bv))) (assoc res :own (:own bv)) (do (wdone! bv) res)))
         (= h 'math/Float64frombits) (let [v (gen (first as) e env)]
                                       (when-not (:c v) (refuse "native" nil "math/Float64frombits of a value"))
                                       {:fc (.longValue ^Number (:c v)) :t :f64})
@@ -797,8 +1209,24 @@
       (if (= h '.Move)
         (gen-move! (gen a e env) (gen b e env) (gen n e env))
         (gen-fill! (gen a e env) (gen b e env) (gen n e env))))
+    (and (seq? x) (= '.StoreWide (first x)))
+    (let [[h m ad tx vx] x t (wt tx e env)]
+      (wcheck! t false "a store")
+      (when-not (= '($M) m) (refuse "native" nil h " of another memory"))
+      ;; crt's StoreWide: the value (normalized by the body) in t's size, the bytes above its limbs its extension
+      (let [[ar aown] (reg! (gen ad e env))
+            hp (host-range! ar (:size t) true)
+            _ (when aown (release! ar))
+            v (wreg! (gen vx e env) t) [lo hi] (:w v)]
+        (cond hi (ins! (list 'stp (X lo) (X hi) (mem (X hp) (imm 0))))
+              (= 16 (:size t)) (do (if (:signed t) (ins! (list 'asr (X 16) (X lo) (imm 63))) (ins! (list 'movz (X 16) (imm 0))))
+                                   (ins! (list 'stp (X lo) (X 16) (mem (X hp) (imm 0)))))
+              (= 8 (:size t)) (ins! (list 'str (X lo) (mem (X hp) (imm 0))))
+              (= 4 (:size t)) (ins! (list 'str (Wr lo) (mem (X hp) (imm 0))))
+              :else (refuse "native" nil "a wide store of " (:size t) " bytes"))
+        (release! hp) (wdone! v)))
     (and (seq? x) (= 'effect (first x))) (doseq [s (rest x)] (gen-stmt! s e env))
-    :else (let [v (gen x e env)] (done! v) (fdone! v))))
+    :else (let [v (gen x e env)] (done! v) (fdone! v) (wdone! v))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the operations
@@ -829,7 +1257,9 @@
     (let [body (try (flat/resolve-statics (flat/expand (get flat/*bodies* kd)) (fn [h] (hole-attr as h)))
                     (catch Exception x (refuse opname kd (.getMessage x))))
           held (if *pending* @*pending* {})
-          e {:as as :in (mapv (fn [a] (or (get held a) (when-let [f (get *fregs* a)] [:f f]) (slot-of a))) (nth op 3))}
+          e {:as as :in (mapv (fn [a] (or (get held a) (when-let [f (get *fregs* a)] [:f f]) (when-let [w (get *wregs* a)] [:w w])
+                                          (slot-of a)))
+                              (nth op 3))}
           [res] (nth op 1)]
       (binding [*slow* (atom nil)]
         (try
@@ -838,6 +1268,10 @@
             (let [[d own] (freg! (gen body e {}))]
               (fslot! 'str d (or (get *fregs* res) (refuse "native" nil "the value " res " has no float register")))
               (when own (frelease! d)))
+            (and res (= :w rcls))
+            (let [t (wtype (or (:ty as) (refuse "native" nil "a wide result without its type")))]
+              (wcheck! t false "a result")
+              (wslot-st! (or (get *wregs* res) (refuse "native" nil "the value " res " has no wide register")) (gen body e {}) t))
             res
             (let [v (gen body e {})]
               (if (and *pending* (*pendable* res) (nil? @*slow*)
@@ -967,10 +1401,13 @@
       ;; of class w: no template; with the fallback a table operation or a call is its step, a return its evaluator step (Go's
       ;; frame: a function with such a value has no native entry), control is refused
       (cond
-        (and (not (special-ops opname)) (empty? rs) (= :f fw) (not (some #{:w} ocls)) (not= :w rcls))
+        (and (not (special-ops opname)) (empty? rs))
         (if *fallback* (table-or-step! op opts) (table-op! op opts))
         (not *fallback*) (refuse opname nil "of class " (name fw))
-        (and (not (special-ops opname)) (empty? rs)) (step-op! op (str opname ": of class " (name fw)))
+        ;; a call of class w (no class f): its call's exit as a call of class i, its wide operands and result through the native
+        ;; area (§16); a function with a wide value has no native entry
+        (and (#{'core.call 'core.call-indirect} opname) (not-any? #{:f} ocls) (not= :f rcls))
+        (let [end (label!)] (exit! (new-exit! :step op end)) (deflabel! end))
         (#{'core.call 'core.call-indirect} opname) (step-op! op (str opname ": of class " (name fw)))
         (and (= 'core.return opname) (not *callable*) (empty? as)) (exit! (new-exit! :ret op nil))
         :else (refuse opname nil "of class " (name fw)))
@@ -1215,12 +1652,17 @@
         fregs (reduce (fn [m o]
                         (let [[r] (nth o 1) [_ rc] (op-sig (k/op-opts o))]
                           (if (and r (= :f rc)) (let [k @nF] (vswap! nF inc) (assoc m r (+ nf k))) m)))
+                      {} ops)
+        nW (volatile! 0)
+        wregs (reduce (fn [m o]
+                        (let [[r] (nth o 1) [_ rc] (op-sig (k/op-opts o))]
+                          (if (and r (= :w rc)) (let [k @nW] (vswap! nW inc) (assoc m r k)) m)))
                       {} ops)]
     (doseq [[i o] (map-indexed vector ops)] (.put idx o (int i)))
     (binding [*items* (atom []) *nlab* (atom 0) *free* (atom temps) *exits* (atom []) *index* idx
               *regs* regs *labels* (atom {:defs #{} :used #{}}) *jumps* nil *defined* (atom #{}) *fid* (lng (:fn as))
               *pending* (when *regvals* (atom {})) *pendable* (if *regvals* (pendable rs) #{})
-              *fregs* fregs *ffree* (atom ftemps)]
+              *fregs* fregs *ffree* (atom ftemps) *wregs* wregs]
       (let [body (label!)
             me (get *callees* (lng (:fn as)))]
         (deflabel! :start)
@@ -1283,8 +1725,9 @@
                       (let [f (emit-code x)] (assoc f :steps @*steps*)))]
               (.append sb (str "fn " fid " " (:nI f) " " (count (:words f)) " " (:body f) " " (count (:exits f)) " " fname " " (:nentry f) "\n"))
               (doseq [[w form] (:words f)] (.append sb (format "w %08x %s\n" w (pr-str form))))
-              (doseq [[i {:keys [kind op resume] xname :name}] (map-indexed vector (:exits f))]
-                (.append sb (str "x " (+ 2 i) " " (name kind) " " op " " (or resume -1) " " xname "\n")))
+              (doseq [[i {:keys [kind op resume win wout] xname :name}] (map-indexed vector (:exits f))]
+                (.append sb (str "x " (+ 2 i) " " (name kind) " " op " " (or resume -1) " " xname
+                                 (when win (str " w" (str/join "," win) "/" (or wout -1))) "\n")))
               (.append sb "end\n")
               (swap! stats #(-> % (update :accepted inc) (update :words + (count (:words f)))
                                 (update :rows conj [fid fname "native" (str (count (:words f)) " words, " (count (:exits f)) " exits"
@@ -1328,9 +1771,12 @@
                 _ (when-not j (refuse "native" nil "no word of " head))
                 [_ w & form] (str/split (ls j) #" ")]
             [(assoc ls j (str "w " (format "%08x" (bit-xor (Long/parseLong w 16) 1)) " " (str/join " " form))) j])
-    :semantic (let [j (first (keep-indexed (fn [i ^String l] (when (re-find #"^w [0-9a-f]+ \(mul " l) i)) ls))
+    :semantic (let [[from to] (if head [head ({"adc" 'sbc} head)] ["mul" 'add])
+                    _ (when-not to (refuse "native" nil "no semantic change of " head))
+                    j (first (keep-indexed (fn [i ^String l] (when (re-find (re-pattern (str "^w [0-9a-f]+ \\(" from " ")) l) i)) ls))
+                    _ (when-not j (refuse "native" nil "no word of " from))
                     form (read-string (second (re-find #"^w [0-9a-f]+ (.*)$" (ls j))))
-                    f2 (apply list 'add (rest form))]
+                    f2 (apply list to (rest form))]
                 [(assoc ls j (format "w %08x %s" (encode-word f2) (pr-str f2))) j])))
 
 (defn -main [& args]
@@ -1340,7 +1786,8 @@
                  t0 (System/nanoTime)
                  st (binding [*poll* (not (some #{"--no-poll"} more)) *entry-poll* (not (some #{"--no-entry-poll"} more))
                               *ncall* (not (some #{"--no-ncall"} more)) *fallback* (not (some #{"--no-fallback"} more))
-                              *regvals* (not (some #{"--no-regs"} more)) *spill* (not (some #{"--no-spill"} more))]
+                              *regvals* (not (some #{"--no-regs"} more)) *spill* (not (some #{"--no-spill"} more))
+                              *wsync* (not (some #{"--no-wsync"} more))]
                       (write-image! unit image without))]
              (println (str "core.kernel native: " (summary st) "; " (quot (- (System/nanoTime) t0) 1000000) " ms")))
     "emit-list" (let [[_ dir list] args
@@ -1361,5 +1808,5 @@
                    [ls2 j] (mutate-lines ls (keyword how) head)]
                (spit out (str (str/join "\n" ls2) "\n"))
                (println (str "core.kernel native: " how ": line " (inc j) ": " (ls j) " -> " (ls2 j))))
-    (do (println "usage: arbace.kernel.native emit UNIT IMAGE [--without KIND,...] [--no-poll] [--no-entry-poll] [--no-ncall] [--no-fallback] [--no-regs] [--no-spill] | emit-list DIR LIST | mutate word[:HEAD]|semantic IMAGE OUT")
+    (do (println "usage: arbace.kernel.native emit UNIT IMAGE [--without KIND,...] [--no-poll] [--no-entry-poll] [--no-ncall] [--no-fallback] [--no-regs] [--no-spill] [--no-wsync] | emit-list DIR LIST | mutate word[:HEAD]|semantic[:adc] IMAGE OUT")
         (System/exit 2))))

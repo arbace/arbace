@@ -467,11 +467,24 @@ EOF2
   if [ "$(grep -c ': native, .*; 1 entries' <<< "$r")" = 2 ] && grep -q '^flts: .*num.conv [0-9]*, num.float 1' <<< "$r"; then
     echo "   ok   floats: flts and fbench native, flts's out-of-range conversions and NaN their steps: $(tr '\n' ' ' <<< "$r" | cut -c1-200)"
   else echo "   FAIL floats: $r"; bad=$((bad + 1)); fi
+  # the wide class (queue 692, §16): wides native; its steps those of division, long double's arithmetic, compares and
+  # conversion to an integer, and the conversions of a double that is not normal and of a long double not exact
+  n=$((n + 1)); r=$(awk -F'\t' '$2 == "wides" { print $3 ", " $4 }' "$nw/native-sample-.report")
+  if grep -q '^native, .*; 1 entries, [0-9]* steps (num.int 4, num.float 1, num.conv [0-9]*, num.cmp 2, core.return(ret) 1)' <<< "$r"; then
+    echo "   ok   wides: native, its steps division's, long double's arithmetic and compares, conversions not exact: $(cut -c1-160 <<< "$r")"
+  else echo "   FAIL wides: $r"; bad=$((bad + 1)); fi
+  # control: the exits' wide registers left out (emit --no-wsync, §16): the steps read Go's stale wide registers, the judge
+  # must reject the run
+  arbace_tool -m arbace.kernel.native emit "$dir/native-sample.core" "$nw/nowsync.img" --no-wsync || return 1
+  r=$(nat_one 60 --native "$nw/nowsync.img" "$dir/native-sample.core" | cut -f1-4); n=$((n + 1))
+  if [ "$r" != "$ev" ]; then echo "   ok   control no-wsync: rejected by the judge (status $(cut -f1 <<< "$r"), the evaluator's $(cut -f1 <<< "$ev"))"
+  else echo "   FAIL control no-wsync: its run is the evaluator's"; bad=$((bad + 1)); fi
   # controls: a word of each later template changed, its form kept (queue 686): the decoder refuses its function (stp, ldp:
   # flat.zero's and flat.copy's; the native call's return and its context's store, §15; fmul, fcvtzs, scvtf and fcvt: the
-  # float templates', step 4)
+  # float templates', step 4; adc, sbcs, umulh, sbfx, ngc, cneg and clz: the wide templates', queue 692)
   local hd
-  for hd in stp ldp 'sub (reg x27) (reg x20)' 'str (reg x27) (mem (reg x19) (imm 160))' fmul fcvtzs scvtf fcvt; do
+  for hd in stp ldp 'sub (reg x27) (reg x20)' 'str (reg x27) (mem (reg x19) (imm 160))' fmul fcvtzs scvtf fcvt \
+            adc sbcs umulh sbfx ngc cneg clz; do
     local hf=${hd%% *}
     arbace_tool -m arbace.kernel.native mutate "word:$hd" "$nw/native-sample.img" "$nw/word-$hf.img" > "$nw/word-$hf.log" || return 1
     r=$(nat_one 60 --native "$nw/word-$hf.img" --native-report "$nw/word-$hf.report" "$dir/native-sample.core" | cut -f1-4); n=$((n + 1))
@@ -484,6 +497,11 @@ EOF2
   r=$(nat_one 60 --native "$nw/semantic.img" "$dir/native-sample.core" | cut -f1-4); n=$((n + 1))
   if [ "$r" != "$ev" ]; then echo "   ok   control mul-add: rejected by the judge (status $(cut -f1 <<< "$r"), the evaluator's $(cut -f1 <<< "$ev"))"
   else echo "   FAIL control mul-add: its run is the evaluator's"; bad=$((bad + 1)); fi
+  # control: a wide addition's adc made an sbc in word and form (§16): the decoder takes it, the judge must catch the run
+  arbace_tool -m arbace.kernel.native mutate semantic:adc "$nw/native-sample.img" "$nw/semantic-adc.img" > "$nw/semantic-adc.log" || return 1
+  r=$(nat_one 60 --native "$nw/semantic-adc.img" "$dir/native-sample.core" | cut -f1-4); n=$((n + 1))
+  if [ "$r" != "$ev" ]; then echo "   ok   control adc-sbc: rejected by the judge (status $(cut -f1 <<< "$r"), the evaluator's $(cut -f1 <<< "$ev"))"
+  else echo "   FAIL control adc-sbc: its run is the evaluator's"; bad=$((bad + 1)); fi
   # control: values held in registers (CR12-P7 (b), queue 686) not spilled before an exit (emit --no-spill): the steps read stale
   # slots, the judge must reject the runs (l: the load's address held, its step faults elsewhere)
   arbace_tool -m arbace.kernel.native emit "$dir/native-sample.core" "$nw/nospill.img" --no-spill || return 1
