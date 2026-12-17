@@ -3316,7 +3316,7 @@ A signature is `(fn [PARAM-TYPES] [RESULT-TYPES])` over these, the same shape as
 
 | operation | family | attributes |
 |---|---|---|
-| `bound.world` | definition | `:sym_name`, `:crop` (`:c`, `:go`, `:scheme`, ...), `:strings` (the world's string representation: `:wtf8`, `:scalar` (scalar values required: Scheme's characters, Rust's `&str`), `:utf16`, `:bytes`), `:unit` (the unit holding its code, by its `:source` name), `:threads` (`:one` for a flat world's one C thread) |
+| `bound.world` | definition | `:sym_name`, `:crop` (`:c`, `:go`, `:scheme`, ...), `:strings` (the world's string representation: `:wtf8`, `:scalar` (scalar values required: Scheme's characters, Rust's `&str`), `:utf16`, `:bytes`), `:nodes` (a flat world's node program, a `.nodes` file or a library's `nodes.ae`, raised to its flat unit, §10), `:keep` (true: the raised unit is the program text's first unit), `:threads` (1 for a flat world's one C thread, `:many`) |
 | `bound.lock` | definition | `:sym_name` (`"c/thread"`, `"py/gil"`, `"scheme/machine"`), `:order` (an integer: locks are taken in ascending order only, §20.7), `:world` |
 | `bound.resource` | definition | `:sym_name`; `:world`, the world it lives in: a flat resource is bytes of flat memory (`:size`, `:new` and `:drop` the flat functions that make and free it, `:zero` true when made zeroed), a managed one is an object of its world (a Scheme procedure) |
 | `bound.import` | definition | `:sym_name` (the flat function), `:world` (the flat world), `:from` (the calling world), `:decl` the declaration's unit name (`[:fn "BZ2_bzCompress"]`, §16.8) and `:decl-key` its by-name key, `:sig`, `:c.types` (the C types, for the printers; the node program carries none), `:adapter` (the signature's adapter, §20.4), `:locks` (§20.7) |
@@ -3335,7 +3335,8 @@ boundary's own, and every adapter has them.
 ### 20.4 Adapters per signature, keyed by the declaration's unit (CRS5 (b))
 
 - **One adapter a signature.** The generator (`arbace.kernel.bound`) groups a boundary unit's imports and exports by `:sig`
-  and gives each group one `bound.adapter`, its name a function of the signature (`imp_h_s32_s32_s32__s32`), its region one
+  and gives each group one `bound.adapter`, its name a function of the signature (`imp_bbz_stream_s32_s32_s32__s32`: `imp`, a `b`orrow of `bz_stream` and three `s32`, one
+  `s32` result), its region one
   block whose arguments are the signature's parameters in representation types (a handle `type/handle`, an integer `i64`, a
   string or bytes the managed side's reference) and whose operations are, in order: each parameter lowered (`bound.handle :get`
   for a handle, `bound.lower` for a scalar, a string or bytes, `bound.pin` for pinned bytes), the `bound.foreign-call` with
@@ -3355,22 +3356,24 @@ boundary's own, and every adapter has them.
 
 - **The table.** A boundary has one table of cells; a cell holds a resource's name, its kind (`own` or `borrow`), its object
   (a managed world's value) or its flat address and size, and a generation. A **handle** is one 64-bit word, the cell's index in
-  the low 32 bits and its generation in the high 32 (CR8-B4): a freed cell's next handle has another generation, so a handle
-  kept past its release is told from the cell's later handle. The table is a root of Go's heap: an object a flat world holds by
+  the low 32 bits, its generation in the next 31 and its kind in the top bit (1: a borrow) (CR8-B4): a freed cell's next handle
+  has another generation, so a handle kept past its release is told from the cell's later handle, and a stale handle's message
+  says whether it was an `own` or a `borrow` one. The table is a root of Go's heap: an object a flat world holds by
   handle stays alive until the handle is released.
 - **`own`** handles are made by `bound.handle :new` (a flat resource's `:new` function called, or a managed object entered) and
-  freed by `bound.handle :drop` (its `:drop` function called): exactly once. **A second drop is a defined trap**: `bound: own
-  handle N (R) freed twice`.
+  freed by `bound.handle :drop` (its `:drop` function called): exactly once. **A second drop is a defined trap**: `OP: own
+  handle N (R) freed twice` (every message of the runtime is prefixed by the operation that raised it: `bound.import F`,
+  `bound.export F`, or the glue's own name).
 - **`borrow`** handles are lent by an adapter for one call (`bound.handle :lend`: a managed object passed to a flat function, a
   flat resource passed by `borrow`), and every borrow a call lent is released when that call returns, normally or by a trap.
-  **A borrow used after its call returned is a defined trap**: `bound: borrow handle N (R) used after its call returned`. A
-  borrow is never dropped (`bound: borrow handle N (R) cannot be dropped: it is released when its call returns`).
+  **A borrow used after its call returned is a defined trap**: `OP: borrow handle N (R) used after its call returned`. A
+  borrow is never dropped (`OP: borrow handle N (R) cannot be dropped: it is released when its call returns`).
 - **Pinned bytes** (`(pinned bytes)`, or a pin held by an `own` handle across several calls): a managed byte array's own memory
   mapped into flat memory as a slab of its own (crt's slabs are Go slices: `pyctypes`' `mapGo`, queue 261), no copy; unmapped
   when its call returns or its handle is dropped. No Go pointer is stored in flat memory (CR4b-Q7): the flat world holds an
   address of its own address space.
 - **Views** (`bound/view`): a managed world reads and writes a flat resource only through its handle, within the resource's
-  size (`bound: view of R: offset 80 + 4 past its 80 bytes`); a pointer to another resource is stored by its handle
+  size (`OP: view of R: offset 76 + 8 past its 80 bytes`); a pointer to another resource is stored by its handle
   (`StoreAddr`), never by a number the managed side computed.
 - **Every use is checked**: a handle of another resource, of a freed cell or of another generation is refused with its message.
   A use costs one bounds-checked slice index and two compares.
@@ -3382,10 +3385,10 @@ boundary's own, and every adapter has them.
   pyi's strings are WTF-8 already, Java's and JavaScript's UTF-16 (transcoded at the boundary, losslessly both ways), Scheme's
   and Rust's scalar values. `bytes` is a separate type: bytes are never validated.
 - **Lifting a string checks it**: malformed bytes (not WTF-8: an invalid sequence, an overlong form, a pair written as two
-  halves) are a defined trap, `bound.lift: string: malformed WTF-8 at byte N`.
+  halves) are a defined trap, `OP: string: malformed WTF-8 at byte N`.
 - **A lone surrogate into a world that requires scalar values** (`:strings :scalar`) is a defined trap, CRS9 (b)'s rule for a
-  result with no meaning: `bound.lift: a lone surrogate U+D800 at byte N of a string for WORLD, which requires Unicode scalar
-  values` (CR8-B7). A world of `:wtf8` or `:utf16` receives it unchanged.
+  result with no meaning: `bound.import F: a lone surrogate U+D800 at byte N of a string for WORLD, which requires Unicode
+  scalar values` (CR8-B7). A world of `:wtf8` or `:utf16` receives it unchanged.
 
 ### 20.7 Locks (CRS11 (a))
 
@@ -3397,8 +3400,8 @@ boundary's own, and every adapter has them.
   interpreter's lock while its C thread holds the baton"), a `:release` of a lock not held, and, at the end, a lock acquired
   and not released (`bound.import F: lock L acquired and not released`) or a held lock released and not taken again, are each
   refused.
-- **The runtime** performs the events (a lock a `sync.Mutex`) and checks `:held` at each call (`bound: F called without lock
-  L held`), so a program that breaks the declaration traps where it breaks it.
+- **The runtime** performs the events (a lock a `sync.Mutex`) and checks `:held` at each call (`bound.import F: called without
+  lock L held`; an acquire out of order `OP: acquires lock L (order N) while holding M (order K)`), so a program that breaks the declaration traps where it breaks it.
 - A place shared by two worlds runs under Go's memory model, whatever each world declares (the ruling); the bzip2 boundary
   shares none (its resources are reached through handles, its calls serialised by `c/thread`), so no difference is recorded yet.
 
@@ -3412,7 +3415,7 @@ boundary:
 - the flat world is the same node program **raised into a flat unit** (`arbace.kernel.c/raise`, §10) and run by **CR3's
   evaluator** (`coreflat.LoadText`), its static initializers run and musl initialized as `clib.Open` does;
 - the boundary unit `test/core/bound/bzip2.core` declares the worlds (`c`, `go`), the locks (`py/gil` 1, `c/thread` 2), the
-  resources (`bz_stream`, 80 bytes zeroed, made by `malloc` and freed by `free`; `buf`, flat bytes; `pin`, a pinned array) and
+  resources (`bz_stream`, 80 bytes zeroed, made by `malloc` and freed by `free`; `pin`, a pinned Go array) and
   the seven imports the module calls (`BZ2_bzCompressInit`, `BZ2_bzCompress`, `BZ2_bzCompressEnd`, `BZ2_bzDecompressInit`,
   `BZ2_bzDecompress`, `BZ2_bzDecompressEnd`, `pybz2_layout`), each `(borrow "bz_stream")` where the C takes a `bz_stream *`;
 - the glue holds a `bz_stream` by an `own` handle, writes its fields through a view, gives `next_in` and `next_out` as the
@@ -3448,8 +3451,8 @@ and the aggregate types (lists, records) wait for an import that takes one.
 - *Recommended: (a).* Carried.
 
 **DECISION CR8-B4: a handle's word.**
-- (a) **The index in the low 32 bits, a generation in the high 32**: a handle kept past its release is refused even when its
-  cell was reused.
+- (a) **The index in the low 32 bits, a generation in the next 31, the kind (borrow) in the top bit**: a handle kept past its
+  release is refused even when its cell was reused, its message naming its kind.
 - (b) The index alone: a stale handle may name the cell's next object.
 - *Recommended: (a).* Carried.
 
@@ -3492,7 +3495,92 @@ and the aggregate types (lists, records) wait for an import that takes one.
 - *Recommended: (a) now, (b)* when a boundary is raised from a header rather than written.
 
 **DECISION CR8-B12: the boundary in the gate.**
-- (a) **Its own step, `core-bound`, `:full`** (`bin/core-kernel bound-sample`: the checker, the generated files, the library's
-  tests both ways, the mixed program and the controls), as `core-attach` is.
+- (a) **Its own step, `core-bound`, `:full`** (`bin/core-kernel bound && bin/core-kernel bound-sample`: the checker, the
+  generated files, the library's tests both ways, the mixed program and the controls), as `core-attach` is.
 - (b) Inside `core-kernel`'s default run.
 - *Recommended: (a).*
+
+### 20.10 As built, and the light proof (queue 685, 2026-12-17)
+
+Built on branch `cr8-685-1217` (the VM, arm64, stage 0 the tools' host, every probe under `ulimit -v` 8 GiB and GOMEMLIMIT
+3 GiB, at most 2 threads). Each choice of §20.9 carried is its recommendation; none is ruled.
+
+- **The dialect's definitions**, `test/core/bound.edn` (12 operations, the interface types); `test/core/dialects.edn` has
+  `"bound"` appended at its end, version 1 at its definitions' SHA-256. `arbace.kernel.enc` takes a table of
+  `def-tables-own` into a dialect's definitions only when the dialect has operations there, so no other dialect's SHA-256 moved
+  (`bin/core-kernel enc`: 61 checks, the one more the `bound` row).
+- **The checker and generator**, `arbace/kernel/bound.ae` (`bin/core-kernel bound`, `bound-gen`, `bound-raise NAME OUT`).
+- **The runtime**, `go/arbace/corebound/bound.ae` (hand-written), and **the generated adapters**,
+  `go/arbace/corebound/adapters.ae`: 11 adapters (5 signatures of bzip2's, 6 of the mixed program's, one an export), then
+  each boundary unit's type (`Bzip2`, `Mixed`): `NewX` (its locks declared, its flat resources' drops, its functions
+  resolved), `New_R` per flat resource, `I_F` per import (its `:held` checked, its `:enter` events, its `:exit` events
+  deferred), `X_F` per export, and `Imports`, `Sig`, `Invoke`, the generic call a managed world's glue makes.
+- **The boundary programs**, `test/core/bound/`: `bzip2.core` (the boundary unit; its flat world the library's committed node
+  program `go/arbace/clib/bzip2/nodes.ae`, raised at run time: 1,167 top-level operations, 7.5 MB of text, 4.8 s, 1.34 GB),
+  `mixed.c` and its node program `mixed.nodes` (built without musl: `CI_NO_MUSL=1 bin/ci nodes`), `mixed.core` (three units:
+  the C side raised, the boundary unit, the Scheme side's `bound.side`), `mixed.out` (the program's output), and each
+  program's adapter unit `NAME-adapters.core`.
+- **The driver**, `tools/boundrun/main.go`, built with the packages it needs by `bin/lib/core/bound-build` (repr/go's lines
+  layout, TamaGo's go, `.tmp/core-bound`, keyed); `bin/lib/core/bound-sample` runs the proof (`bin/core-kernel
+  bound-sample`). The gate step `core-bound` (`:full`, CR8-B12 (a)) is appended at the end of `test/gate/steps.edn`.
+
+**The check** (`bin/core-kernel bound`, 2026-12-17 14:58:45-14:58:52 UTC, 7.1 s, 1.40 GB): 18 judged, 0 failed. Each program
+whole (operations defined, keys current, classes, locks), its CR6 round trip (bzip2.core 3,375 bytes of text, 2,393 encoded;
+mixed.core 37,974 and 13,976), its text, its adapter unit and adapters.ae the generator's byte for byte; nine static controls,
+each refused with its message:
+
+| control | the change | refused |
+|---|---|---|
+| lock-not-released | `BZ2_bzCompress`'s `:exit` emptied | `bound.import BZ2_bzCompress: lock c/thread acquired and not released` |
+| lock-order | `scm_apply1` holding `c/thread`, acquiring `scheme/machine` | `acquires lock scheme/machine (order 1) while holding c/thread (order 2)` |
+| release-not-held | `BZ2_bzCompressEnd` releasing `c/thread` | `releases lock c/thread, not held` |
+| stale-key | `BZ2_bzDecompress`'s `:decl-key` zeros | `stale: its declaration's by-name key is b54f716a..., the import records 0000...` |
+| no-declaration | an import of `pybz2_nope` | `the flat world has no declaration [:fn "pybz2_nope"]` |
+| classes | `BZ2_bzCompressEnd` given a second parameter | `its signature lowers to 2 flat values [i64 i64], the code takes 1 [i64]` |
+| not-an-itype | `c_use_kept`'s parameter `int` | `int is not an interface type` |
+| defined-in-world | the export named `c_map_sum` | `the flat world defines c_map_sum: an export answers a declaration` |
+| adapters-follow-signature | `BZ2_bzCompress`'s action declared `s64` | another adapter (`imp_bbz_stream_s64__s32`), so the committed adapters.ae is stale |
+
+**The proof** (`bin/core-kernel bound-sample`, 14:58:52-14:59:18 UTC from a cold build and raising, 25.7 s, 1.38 GB the
+raising's peak; the driver 174 MB). bzip2 1.0.8's own `make test` (its tarball by lib.conf's pin) and clib_test's case, through
+today's bridge (`clib`: the node program on ci) and through the boundary (the raised unit on CR3's evaluator, its stream an own
+handle, its input and output Go arrays pinned): 7 cases, 0 failed, each output byte for byte the other's and the tarball's.
+
+| case | bytes | clib | the boundary on CR3 |
+|---|---|---|---|
+| compress sample1.ref -1 | 32,348 | 437 ms | 856 ms |
+| compress sample2.ref -2 | 73,732 | 950 ms | 1,867 ms |
+| compress sample3.ref -3 | 235 | 2,159 ms | 4,091 ms |
+| decompress sample1.bz2 | 98,696 | 132 ms | 262 ms |
+| decompress sample2.bz2 | 212,340 | 303 ms | 588 ms |
+| decompress sample3.bz2 -s | 120,244 | 232 ms | 383 ms |
+| clib_test's TestBzip2 (-9 and back) | 60 | 1 ms | 4 ms |
+
+With `BOUND_VIA=clib,unit,nodes` (14:55:52-14:56:09 UTC) the boundary over the node program on ci gave the same bytes in
+clib's times (418, 915, 2,133, 127, 292, 237 ms): the adapters cost nothing measurable; CR3's evaluator is the factor 2.
+Then the table's controls (an own `bz_stream` freed twice, used after its free, an `s32` out of range, a view past the
+resource's 80 bytes), each refused, and no handle live at the end.
+
+The mixed program, C + Scheme as one core program: the Scheme side (si's runtime) calls six C functions through the boundary
+(pinned bytes, copied bytes, a string in and a cstring out, a borrow of a Scheme procedure that C calls back through the export
+`scm_apply1`); its output, 6 lines, is `mixed.out` byte for byte with the C side on CR3's evaluator and on ci. Then the runtime's
+controls, each refused: a borrow kept by C and used after its call (`bound.export scm_apply1: borrow handle 1 (proc) used after
+its call returned`), a lone surrogate into Scheme (`bound.import c_greeting: a lone surrogate U+D800 at byte 5 of a string for
+scheme, which requires Unicode scalar values`), an own pin freed twice, a borrow dropped, an import called without
+`scheme/machine` held, an acquire out of order; after them the program goes on (`c_map_sum` of the identity over 1..4 is 10)
+and no handle is live.
+
+**The core's checks** before and after, all green: `check` (7 samples, 2 pairs, 46 controls), `enc` (60 checks before, 61
+after), `units` (12), `c-sample` (20), `flat-sample` (5), `attach check` (18); before 14:27:15-14:27:58 UTC, after
+14:57:08-14:57:46 UTC.
+
+**Not yet on the boundary**: `go/arbace/pybz2` still calls `clib` (CR8-B2 (a): the main host's step below); the aggregates;
+`f32`, `f64` and `char` (lowered by the table, no import takes one); `(bytes "HEX")` as data (CR8-B5: no unit holds bytes yet);
+an import's result of `string`, `bytes` or a handle; an export's parameters beyond integers, bools and borrows of managed
+objects; a world of more than one thread. The Scheme side runs on si's runtime, not on the core (CR7, §18-§19).
+
+**For the main host (x86_64)**: the step itself, `bin/core-kernel bound && bin/core-kernel bound-sample`, then
+`BOUND_VIA=clib,unit,nodes bin/core-kernel bound-sample bzip2`; CR8-B2's move, `go/arbace/pybz2` onto `corebound.Bzip2` (its
+seven calls the generated `I_` methods, its stream an own `bz_stream`, its blocks pinned, the GIL its `py/gil`), with test_bz2
+compiled, `bin/pyi aot test/python/libtest_run.py test_bz2 SKIP`, against doc/python/PYTHON-SURVEY.md's record (97 equal, the 5
+`:pyio-size-type`), once on the node program on ci (`OpenNodes`) and once on the raised unit (`OpenUnit`).
