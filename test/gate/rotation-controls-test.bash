@@ -57,6 +57,13 @@ arbace_tool -e "
                     \"ocaml-roundtrip\" (let [ps (set (map #(str (:part %)) (:parts (first (filter #(= nm (str (:name %))) steps)))))]
                                           (for [x (fields \"test/ocaml/roundtrip-controls.txt\") :when (ps (first x)) y [(nth x 2) (nth x 3)]]
                                             (str (first x) \"/\" y)))
+                    ;; oi's judge lines of the step's record (controls-ok: the subject in the run, else left), the subjects the record
+                    ;; runs and judges (\"pass\" or \"fail\"): a classed one has no judgment of its own, left in any run
+                    (\"oi-check\" \"oi-aot\" \"oi-suite-aot\")
+                    (let [judged (set (for [l (arbace.string/split-lines (slurp (:universe r)))
+                                            :let [m (re-find #\"^\\s*\\[\\\"([^\\\"]+)\\\" \\\"(?:pass|fail)\\\"\" l)] :when m] (second m)))]
+                      (for [x (fields \"test/ocaml/controls.txt\") :when (and (= \"judge\" (first x)) (= (nth x 1) (base (:universe r))))
+                            :let [y (nth x 3)] :when (judged y)] y))
                     \"asm-amd64-encode\" (for [f [\"test/asm/controls-encode.txt\" \"test/asm/controls-print.txt\" \"test/asm/controls-cross.txt\"]
                                               x (fields f) y [(nth x 1) (nth x 2)]] (arbace.string/replace y #\"^mc-x86/\" \"\"))
                     nil))
