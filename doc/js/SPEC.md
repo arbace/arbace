@@ -5399,6 +5399,15 @@ timed out at 15 s (7 of 32 whole-file runs at a load of 14 to 17); a client whos
 (ECONNRESET, 1 of 32). The http package's tests TestIdleWaitStall and TestIdleWaitHandshakeStall, each with its fault leg
 (`IdleWaitAtOnce`, the wait as before).
 
+**As built, pending the user's ruling: a due timer is not held by the sockets** (queue 677, 2026-12-17). The loop took a posted
+completion first whenever one was queued, and looked at its timers only when none was: completions that come as fast as the loop takes
+them held every timer and immediate for as long as they came (64 node:net connections echoing a byte: a timeout of 200 ms fired after
+13.8 s, the loop taking 8,000 completions a second meanwhile). Node's and Bun's loops run their due timers once a turn. Now a timer due
+for 100 ms (`timerLate`, net.ae) runs before the next completion; of a timer just due and a completion, the completion still goes first.
+It was serve.test.ts's "should allow use of custom timeout": its stream's "Hello," is flushed by an immediate (the writes of one tick go
+out together), which the uploads of the tests beside it held for 2 to 3 s, so its idle time of 8 s, counted from that late write,
+outlasted the stream's own sleep of 10 s, counted from the enqueue.
+
 **As built: the errors of a file that does not load** (JS11.4, 2026-12-14; build-error.test.ts). A file that imports by a statement,
 exports nothing, awaits nothing at its top level and uses the free name `module` or `exports` is CommonJS to Bun's parser whatever its
 extension, and an import statement cannot stand there. It ran as a module until then ("module is not defined"); now import() and
