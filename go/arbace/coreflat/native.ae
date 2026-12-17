@@ -244,7 +244,9 @@
   (return out))
 
 (go/method attach "attach gives the code command o, whose body the evaluator's steps rec built, its native function f when the image\nhas one and its registers and exits agree; else the evaluator's body s stays.\n" ^ci/Stmt [^{:tag (* NativeImage)} im ^{:tag (* cmd)} c ^{:tag (* Op)} o ^{:tag (* nativeFn)} f ^ci/Stmt s]
-  (when (or (!= (.-nI c) (.-NI f)) (!= (.-nF c) 0) (!= (.-nW c) 0))
+  ;; float and wide registers (CR12-P6 (b), §15): only their operations' steps use them, on the frame Go entered (a function with
+  ;; one has no native entry); its integer registers must be the image's
+  (when (or (!= (.-nI c) (.-NI f)) (and (>= (.-NEntry f) 0) (or (!= (.-nF c) 0) (!= (.-nW c) 0) (!= (.-nf c) 0))))
     (.refuse im f (fmt/Sprintf "registers: the loader's %d i, %d f, %d w; the image's %d i" (.-nI c) (.-nF c) (.-nW c) (.-NI f)))
     (return s))
   (let [pre (preorder (.-Regions o) nil)
@@ -263,12 +265,15 @@
     (set! (.-used im) (append (.-used im) f))
     (set! (.-counts f) (make (slice int64) (len (.-Exits f))))
     (set! (.-body f) (addr (lit nativeBody :f f :steps steps :eval s)))
+    (when [(values wb ok) (assert (* wbody) s)] ok
+      (set! (.-wb (.-body f)) wb))
     (return (.-body f))))
 
 (go/type nativeBody "nativeBody is a code command's body run natively: its function, the evaluator's steps its exits run, the evaluator's\nbody (a label's entry, never met: no jump enters a function from outside).\n" (struct
     ^{:tag (* nativeFn)} f
     ^{:tag (slice step)} steps
-    ^{:tag ci/Stmt} eval))
+    ^{:tag ci/Stmt} eval
+    ^{:tag (* wbody) :doc "wb is the evaluator's body when it holds wide registers: the native run holds them as it does (their operations' steps\nuse them).\n"} wb))
 
 (go/func window "window sets the context's window i (BACKEND-PILOT.md §4) to the slab s: its base, its limit (its length less 7: an access of\nup to 8 bytes at an offset below it is inside), the host's delta; empty (limit 0) for none, or a read-only slab when write.\n" [^{:tag (slice uint64)} env ^int i ^{:tag (* crt/Slab)} s ^bool write]
   (let [k (+ 3 (* 3 i))]
@@ -329,6 +334,9 @@
           (aset (.-fntab im) (.-Fn f) (+ (conv uint64 (.-addr f)) (conv uint64 (.-NEntry f)))))))
     (when (.-bad f)
       (return (.Run (.-eval b) fr)))
+    (when (!= (.-wb b) nil)
+      (.enter (.-wb b) fr)
+      (defer (.leave (.-wb b) fr)))
     (inc! (.-Entries f))
     (when (> (len (.-I fr)) 0)
       (aset env 0 (conv uint64 (conv uintptr (conv unsafe/Pointer (addr (aget (.-I fr) 0)))))))

@@ -439,14 +439,21 @@ EOF2
   n=$((n + 1)); r=$(awk -F'\t' '$2 == "aggs"' "$nw/native-sample-.report")
   if grep -q 'native.*; 1 entries, .*flat.zero 1, flat.copy 2' <<< "$r"; then echo "   ok   aggs: copies and zeroings inline, 3 steps (2 of 320 bytes, 1 overlapping): $(cut -f4 <<< "$r")"
   else echo "   FAIL aggs: $r"; bad=$((bad + 1)); fi
-  # control: num.int out of the template set
-  arbace_tool -m arbace.kernel.native emit "$dir/native-sample.core" "$nw/without.img" --without bin || return 1
+  # control: num.int out of the template set, with the fallback off (CR12-P6 (a)): its units refused whole
+  arbace_tool -m arbace.kernel.native emit "$dir/native-sample.core" "$nw/without.img" --without bin --no-fallback || return 1
   ev=$(nat_one 60 "$dir/native-sample.core" | cut -f1-4)
   r=$(nat_one 60 --native "$nw/without.img" --native-report "$nw/without.report" "$dir/native-sample.core" | cut -f1-4)
   why=$(awk -F'\t' '$3 == "refused" && $4 ~ /^num.int \(bin\)/' "$nw/without.img.tsv" | wc -l); n=$((n + 1))
   if [ "$why" -gt 0 ] && [ "$r" = "$ev" ] && ! awk -F'\t' '$3 == "refused" && $4 !~ /^num.int \(bin\)/ { bad = 1 } END { exit !bad }' "$nw/without.img.tsv"; then
     echo "   ok   control unsupported: num.int out of the template set: $why units refused by num.int (bin), run on the evaluator: status $(cut -f1 <<< "$r")"
   else echo "   FAIL control unsupported: $why units refused by num.int; run $(tr '\t' ' ' <<< "$r")"; bad=$((bad + 1)); fi
+  # P6 (b) (queue 686, §15): the same template set with the fallback: every unit native, each num.int its evaluator step
+  arbace_tool -m arbace.kernel.native emit "$dir/native-sample.core" "$nw/fallback.img" --without bin || return 1
+  r=$(nat_one 60 --native "$nw/fallback.img" --native-report "$nw/fallback.report" "$dir/native-sample.core" | cut -f1-4); n=$((n + 1))
+  why=$(awk -F'\t' '$3 == "step" && $4 ~ /^num.int \(bin\)/' "$nw/fallback.img.tsv" | wc -l)
+  if [ "$why" -gt 0 ] && [ "$r" = "$ev" ] && [ "$(awk -F'\t' '$3 == "refused"' "$nw/fallback.img.tsv" | wc -l)" = 0 ]; then
+    echo "   ok   fallback: num.int out of the template set, every unit native, its $why operations their evaluator steps ($(grep -o '[0-9]* steps' "$nw/fallback.report" | awk '{ s += $1 } END { print s }') steps run): status $(cut -f1 <<< "$r")"
+  else echo "   FAIL fallback: $why operations their steps; run $(tr '\t' ' ' <<< "$r")"; bad=$((bad + 1)); fi
   # control: a word the decoder refuses
   arbace_tool -m arbace.kernel.native mutate word "$nw/native-sample.img" "$nw/word.img" > "$nw/word.log" || return 1
   r=$(nat_one 60 --native "$nw/word.img" --native-report "$nw/word.report" "$dir/native-sample.core" | cut -f1-4); n=$((n + 1))
@@ -494,7 +501,7 @@ EOF2
   if [ -n "$gmax" ] && [ -n "$cmax" ] && awk -v g="$gmax" -v c="$cmax" 'BEGIN { exit !(g < 0.25 && c > 1.0) }'; then
     echo "   ok   probe poll: ${pr#flatrun: gc-probe: }; without (the countdown never at zero): ${pc#flatrun: gc-probe: }"
   else echo "   FAIL probe poll: with the poll: $pr; without: $pc"; bad=$((bad + 1)); fi
-  echo "core.kernel native sample: $(awk -F'\t' '$3 == "native"' "$nw/native-sample.img.tsv" | wc -l) of native-sample's $(wc -l < "$nw/native-sample.img.tsv") units native, c-sample's $(awk -F'\t' '$3 == "native"' "$nw/c-sample.img.tsv" | wc -l) of $(wc -l < "$nw/c-sample.img.tsv"); $n judged, $bad failed"
+  echo "core.kernel native sample: $(awk -F'\t' '$3 == "native"' "$nw/native-sample.img.tsv" | wc -l) of native-sample's $(awk -F'\t' '$3 != "step"' "$nw/native-sample.img.tsv" | wc -l) units native, c-sample's $(awk -F'\t' '$3 == "native"' "$nw/c-sample.img.tsv" | wc -l) of $(awk -F'\t' '$3 != "step"' "$nw/c-sample.img.tsv" | wc -l) ($(awk -F'\t' '$3 == "step"' "$nw/c-sample.img.tsv" | wc -l) operations their steps); $n judged, $bad failed"
   [ $bad = 0 ]
 }
 
@@ -502,7 +509,8 @@ EOF2
 # units; --cstruct: CR4a's, each judged by cstruct's judge and its lowered node program raised, arbace.kernel.cstruct lowered), each
 # unit emitted (arbace.kernel.native emit-list), each program run on the evaluator and natively (4 times its budget): equal
 # status, output and fault line. WORK/native/native.tsv: ID VERDICT EVAL-STATUS NATIVE-STATUS UNITS-NATIVE UNITS-REFUSED EVAL-S
-# NATIVE-S DETAIL; WORK/native/refused.tsv: the refused units by operation
+# NATIVE-S DETAIL; WORK/native/refused.tsv: the refused units by operation; WORK/native/steps.tsv: the operations native units run
+# as their evaluator steps (CR12-P6 (b)) by operation
 run_native() {
   local corpora=torture-execute,torture-execute-mirror,tcc-tests2,compcert,mir,cxgo,benchmarksgame,gcc-c23-run,gcc-cpp-c23-run,gcc-c23-sub-run,gcc-gnu23-run,gcc-embed-run,gcc-va-opt-run,gcc-bitint-run,ci-run
   local only= nw t0 from=flat
@@ -542,9 +550,13 @@ run_native() {
   # a refusal's key: its operation, kind and reason, numbers as N (a unit of a library counted once a program)
   find "$nw/nodes" -name '*.img.tsv' -print0 | xargs -0 cat | awk -F'\t' '$3 == "refused" { k = $4; gsub(/[0-9]+/, "N", k); c[substr(k, 1, 70)]++ }
     END { for (k in c) print c[k] "\t" k }' | sort -t"$(printf '\t')" -k1,1nr -k2 > "$nw/refused.tsv"
+  # the operations run as their evaluator steps in native units (CR12-P6 (b), queue 686), by operation and reason
+  find "$nw/nodes" -name '*.img.tsv' -print0 | xargs -0 cat | awk -F'\t' '$3 == "step" { k = $4; gsub(/[0-9]+/, "N", k); c[substr(k, 1, 70)]++ }
+    END { for (k in c) print c[k] "\t" k }' | sort -t"$(printf '\t')" -k1,1nr -k2 > "$nw/steps.tsv"
   awk -F'\t' '$2 == "differs" { print "   FAIL " $1 ": " $9 }' "$nw/native.tsv"
   awk -F'\t' '$2 != "ok" { print "   not built " $1 ": " $2 }' "$nw/units.tsv"
   echo "core.kernel native: refused units by operation: $(head -12 "$nw/refused.tsv" | awk -F'\t' '{ printf "%s%s: %s", (NR > 1 ? "; " : ""), $2, $1 }')"
+  echo "core.kernel native: operations their steps in native units: $(awk -F'\t' '{ n += $1 } END { print n + 0 }' "$nw/steps.tsv"); by operation: $(head -12 "$nw/steps.tsv" | awk -F'\t' '{ printf "%s%s: %s", (NR > 1 ? "; " : ""), $2, $1 }')"
   awk -F'\t' -v secs=$(( $(date +%s) - t0 )) '{ n++; v[$2]++; nu += $5; ru += $6; es += $7; ns += $8 }
     END { printf "core.kernel native: %d programs, %d as the evaluator, %d differ; units %d native, %d refused; run seconds the evaluator %.1f, native %.1f; %d s in all\n", n, v["equal"], v["differs"], nu, ru, es, ns, secs }' "$nw/native.tsv"
   awk -F'\t' '$2 == "differs" { bad = 1 } END { exit bad }' "$nw/native.tsv"

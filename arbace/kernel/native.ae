@@ -7,12 +7,14 @@
   the helpers the bodies name, translated to A64 forms, which the asm crop's encoder (arbace.repr.asm.arm64.enc) encodes. A unit
   holding anything else is refused by the operation's name and runs on the evaluator.
 
-  -main emit UNIT IMAGE [--without KIND,...] [--no-poll] [--no-entry-poll] [--no-ncall]
+  -main emit UNIT IMAGE [--without KIND,...] [--no-poll] [--no-entry-poll] [--no-ncall] [--no-fallback]
                           the unit's code commands emitted into the native image IMAGE (its words, each with its form, and
                           the exit tables; the refusals); --without takes kinds out of the template set (a control); --no-poll
                           emits the back edges bare, without their poll (a control: the loader refuses such a function);
                           --no-entry-poll the native entries without theirs (the same control, §15); --no-ncall makes every
-                          call an exit to Go (no native call within the unit, §15: the comparison)
+                          call an exit to Go; --no-fallback refuses a unit with an operation the templates refuse (CR12-P6
+                          (a)) where by default that operation alone is its evaluator step (P6 (b)); IMAGE.tsv has a row
+                          FN NAME step WHY for each such operation (no native call within the unit, §15: the comparison)
   -main emit-list DIR LIST
                           each program ID of LIST (its first column): DIR/ID.core emitted into DIR/ID.img; DIR/emit.tsv a row a
                           program (ID STATUS NATIVE REFUSED WORDS MS)
@@ -118,6 +120,9 @@
 (def ^:dynamic *entry-poll* true) ; the native entry's poll (false: emit --no-entry-poll, the loader's control)
 (def ^:dynamic *ncall* true)  ; native calls within the unit (false: emit --no-ncall, every call an exit as before)
 (def ^:dynamic *callable* false) ; the function being emitted has a native entry (its returns check who called it)
+(def ^:dynamic *fallback* true) ; CR12-P6 (b): an operation the templates refuse is its evaluator step (false: emit
+                                ; --no-fallback, P6 (a): the unit is refused)
+(def ^:dynamic *steps* nil)     ; an atom: the reasons of the operations run as their steps by the fallback, one a operation
 
 (defn- ins! [f] (swap! *items* conj [:ins f]))
 (defn- label! [] (keyword (str "L" (swap! *nlab* inc))))
@@ -648,6 +653,29 @@
 
 (declare stmts! op! walk-ops direct-call!)
 
+(defn- step-op!
+  "The operation run as its evaluator step (CR12-P6 (b), BACKEND-PILOT.md §15): an exit resuming after it."
+  [op why]
+  (swap! *steps* conj why)
+  (let [end (label!)] (exit! (new-exit! :step op end)) (deflabel! end)))
+
+(defn- table-or-step!
+  "A table operation's template, or (P6 (b)) when the reading refuses it, its step, the template's partial code taken back."
+  [op opts]
+  (if-not *fallback*
+    (table-op! op opts)
+    (let [items @*items* exits @*exits* free @*free* defined @*defined*]
+      (try (table-op! op opts)
+           (catch arbace.lang.ExceptionInfo x
+             (if-let [o (:native/op (ex-data x))]
+               (do (reset! *items* items) (reset! *exits* exits) (reset! *free* free) (reset! *defined* defined)
+                   (step-op! op (str o (when-let [kd (:native/kind (ex-data x))] (str " (" kd ")")) ": " (.getMessage x))))
+               (throw x)))))))
+
+(def ^:private special-ops
+  '#{scf.scope scf.if scf.and scf.or scf.elvis scf.seq scf.stmt-expr scf.loop scf.switch cf.label cf.br core.return core.call
+     core.call-indirect scf.yield cf.indirect-br dc.capture dc.prompt})
+
 (defn- value-region!
   "A value region's steps, then its yield's slot."
   [opname r]
@@ -688,8 +716,15 @@
         [ocls rcls] (op-sig opts)
         [res] (nth op 1)
         args (nth op 3)]
-    (when (or (some #{:f :w} ocls) (#{:f :w} rcls))
-      (refuse opname nil "of class " (name (or (some #{:f :w} ocls) rcls))))
+    (if-let [fw (or (some #{:f :w} ocls) (#{:f :w} rcls))]
+      ;; a value of class f or w: no template (floats come later); with the fallback a table operation or a call is its step,
+      ;; a return its evaluator step (Go's frame: a function with such a value has no native entry), control is refused
+      (cond
+        (not *fallback*) (refuse opname nil "of class " (name fw))
+        (and (not (special-ops opname)) (empty? rs)) (step-op! op (str opname ": of class " (name fw)))
+        (#{'core.call 'core.call-indirect} opname) (step-op! op (str opname ": of class " (name fw)))
+        (and (= 'core.return opname) (not *callable*) (empty? as)) (exit! (new-exit! :ret op nil))
+        :else (refuse opname nil "of class " (name fw)))
     (case opname
       scf.scope (stmts! (rs 0))
       scf.if (if res
@@ -758,7 +793,9 @@
       core.return (cond
                     *in-value* (refuse opname nil "a return in a value region")
                     (empty? args) (return! :void nil)
-                    (seq as) (refuse opname nil "an aggregate's return")
+                    (seq as) (if (and *fallback* (not *callable*))
+                               (exit! (new-exit! :ret op nil)) ; its evaluator step (P6 (b)): no native entry with one
+                               (refuse opname nil "an aggregate's return"))
                     :else (return! (new-exit! :ret op nil) (slot-of (first args))))
       (core.call core.call-indirect)
       (let [end (label!)
@@ -774,7 +811,7 @@
           (exit! (new-exit! :step op end)))
         (deflabel! end))
       (scf.yield cf.indirect-br dc.capture dc.prompt) (refuse opname nil "outside the pilot")
-      (if (seq rs) (refuse opname nil "regions") (table-op! op opts)))))
+      (if (seq rs) (refuse opname nil "regions") (table-or-step! op opts))))))
 
 (defn- stmts! [r] (doseq [o (region-ops r)] (op! o)))
 
@@ -848,7 +885,10 @@
         nI (count (filter (fn [o] (let [[r] (nth o 1) [_ rc] (op-sig (k/op-opts o))] (and r (= :i rc)))) ops))
         ps (:params as)]
     (when (and (zero? (lng (:nf as 0))) (zero? (lng (:variadic as 0)))
-               (every? (fn [p] (and (= 2 (count p)) (= :slot (first p)))) ps))
+               (every? (fn [p] (and (= 2 (count p)) (= :slot (first p)))) ps)
+               ;; no value of class f or w (a natively called frame has integer slots only), no aggregate's return
+               (not-any? (fn [o] (let [[oc rc] (op-sig (k/op-opts o))] (or (some #{:f :w} oc) (#{:f :w} rc)))) ops)
+               (not-any? (fn [o] (and (= 'core.return (k/op-name o)) (seq (:attrs (k/op-opts o))))) ops))
       {:NI (+ (lng (:ni as)) nI) :ni (lng (:ni as)) :frame (lng (:frame as 0)) :params (mapv #(lng (second %)) ps)})))
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -954,7 +994,7 @@
         names (into {} (for [x forms :when (= 'core.func (k/op-name x)) :let [a (:attrs (k/op-opts x))]] [(lng (:fn a)) (:sym_name a)]))
         tls (set (for [x forms :when (= 'flat.static (k/op-name x)) :let [a (:attrs (k/op-opts x))] :when (= 2 (lng (:ro a)))] (lng (:static a))))
         sb (StringBuilder. "arbace-native 1 arm64\n")
-        stats (atom {:accepted 0 :refused 0 :by-op {} :rows [] :words 0})
+        stats (atom {:accepted 0 :refused 0 :by-op {} :rows [] :words 0 :steps 0 :steps-by-op {}})
         callees (if *ncall*
                   (into {} (for [x forms :when (= 'core.code (k/op-name x)) :let [c (callee-frame x)] :when c]
                              [(lng (:fn (:attrs (k/op-opts x)))) c]))
@@ -963,14 +1003,19 @@
       (doseq [x forms :when (= 'core.code (k/op-name x))]
         (let [fid (lng (:fn (:attrs (k/op-opts x)))) fname (str (get names fid fid))]
           (try
-            (let [f (emit-code x)]
+            (let [f (binding [*steps* (atom [])]
+                      (let [f (emit-code x)] (assoc f :steps @*steps*)))]
               (.append sb (str "fn " fid " " (:nI f) " " (count (:words f)) " " (:body f) " " (count (:exits f)) " " fname " " (:nentry f) "\n"))
               (doseq [[w form] (:words f)] (.append sb (format "w %08x %s\n" w (pr-str form))))
               (doseq [[i {:keys [kind op resume] xname :name}] (map-indexed vector (:exits f))]
                 (.append sb (str "x " (+ 2 i) " " (name kind) " " op " " (or resume -1) " " xname "\n")))
               (.append sb "end\n")
               (swap! stats #(-> % (update :accepted inc) (update :words + (count (:words f)))
-                                (update :rows conj [fid fname "native" (str (count (:words f)) " words, " (count (:exits f)) " exits")]))))
+                                (update :rows conj [fid fname "native" (str (count (:words f)) " words, " (count (:exits f)) " exits"
+                                                                            (when (seq (:steps f)) (str ", " (count (:steps f)) " operations their steps")))])))
+              (doseq [why (:steps f)]
+                (swap! stats #(-> % (update :steps inc) (update-in [:steps-by-op (first (str/split why #"[ :]" 2))] (fnil inc 0))
+                                  (update :rows conj [fid fname "step" why])))))
             (catch arbace.lang.ExceptionInfo e
               (if-let [o (:native/op (ex-data e))]
                 (let [why (str o (when-let [kd (:native/kind (ex-data e))] (str " (" kd ")")) ": " (.getMessage e))]
@@ -980,9 +1025,10 @@
                 (throw e)))))))
     [(.toString sb) @stats]))
 
-(defn- summary [{:keys [accepted refused by-op words]}]
+(defn- summary [{:keys [accepted refused by-op words steps steps-by-op]}]
   (str accepted " units native (" words " words), " refused " refused"
-       (when (seq by-op) (str "; refused by operation: " (str/join ", " (for [[o n] (sort-by (comp - val) by-op)] (str o " " n)))))))
+       (when (seq by-op) (str "; refused by operation: " (str/join ", " (for [[o n] (sort-by (comp - val) by-op)] (str o " " n)))))
+       (when (pos? steps) (str "; " steps " operations their steps: " (str/join ", " (for [[o n] (sort-by (comp - val) steps-by-op)] (str o " " n)))))))
 
 (defn- write-image!
   "The unit's file emitted into IMAGE and IMAGE.tsv (a row a code command: FN NAME VERDICT WHY): its stats."
@@ -1017,7 +1063,7 @@
                  without (when (= "--without" (first more)) (set (map symbol (str/split (second more) #","))))
                  t0 (System/nanoTime)
                  st (binding [*poll* (not (some #{"--no-poll"} more)) *entry-poll* (not (some #{"--no-entry-poll"} more))
-                              *ncall* (not (some #{"--no-ncall"} more))]
+                              *ncall* (not (some #{"--no-ncall"} more)) *fallback* (not (some #{"--no-fallback"} more))]
                       (write-image! unit image without))]
              (println (str "core.kernel native: " (summary st) "; " (quot (- (System/nanoTime) t0) 1000000) " ms")))
     "emit-list" (let [[_ dir list] args
@@ -1038,5 +1084,5 @@
                    [ls2 j] (mutate-lines ls (keyword how) head)]
                (spit out (str (str/join "\n" ls2) "\n"))
                (println (str "core.kernel native: " how ": line " (inc j) ": " (ls j) " -> " (ls2 j))))
-    (do (println "usage: arbace.kernel.native emit UNIT IMAGE [--without KIND,...] [--no-poll] [--no-entry-poll] [--no-ncall] | emit-list DIR LIST | mutate word[:HEAD]|semantic IMAGE OUT")
+    (do (println "usage: arbace.kernel.native emit UNIT IMAGE [--without KIND,...] [--no-poll] [--no-entry-poll] [--no-ncall] [--no-fallback] | emit-list DIR LIST | mutate word[:HEAD]|semantic IMAGE OUT")
         (System/exit 2))))
