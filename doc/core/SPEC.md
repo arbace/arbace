@@ -2176,12 +2176,13 @@ CR6 of doc/core/PLAN.md §5, after the user's D3 (2026-12-17 06:17 UTC): **CRS20
 MLIR's bytecode (a string and symbol table, varints, back-references for shared subtrees, per-unit sections decoded lazily, a
 version per dialect; the text stays canonical; text ↔ binary byte for byte); **CRS21 (b) now, then (c)**, a content key per
 unit at every stage, stable ids the identity and hashes the keys only (go-whim); **CRS19 (c)**, readers and printers as
-crop programs speaking encoded forms over a pipe (CR10, after this stage). This section is CR6's design (queue 679, phase 1):
-the format's grammar (§16.2-§16.6), the contracts (§16.7), the units and their keys on the flat path (§16.8), what was
-measured (§16.9), the prototype (§16.10), the decisions for the user (§16.11) and the proof (§16.12). **Nothing in a DECISION
-block is taken**: where the grammar below depends on one, it is written as the recommendation, marked with the decision's
-name, and changes with the ruling. Only §16.3 (the varints), §16.4 (the string table) and §16.5 (the values) are built, in
-the prototype `arbace.kernel.enc` (`arbace/kernel/enc.ae`).
+crop programs speaking encoded forms over a pipe (CR10, after this stage). This section is CR6's design (queue 679, phase 1)
+and its build (phase 2): the format's grammar (§16.2-§16.6), the contracts (§16.7), the units and their keys on the flat path
+(§16.8), what was measured (§16.9), the encoder (§16.10), the decisions (§16.11), the proof (§16.12) and phase 2's own choices
+(§16.13). **The user ruled CR6-D1 to CR6-D13 as recommended (2026-12-17)**; the grammar below is the ruled one, built in
+`arbace.kernel.enc` (`arbace/kernel/enc.ae`, the container) and `arbace.kernel.units` (`arbace/kernel/units.ae`, the units on
+the flat path and CR4a's). Phase 2's choices the rulings do not settle are §16.13's DECISION blocks, **not taken**: what is
+built carries their recommendations, marked with their names.
 
 ### 16.1 Prior art: MLIR's bytecode as the MLIR crop reads it
 
@@ -2209,30 +2210,47 @@ that is not MLIR's.
 file     := magic version:varint section*
 magic    := 0x41 0x45 0xEF 0x42                              "AE" 0xEF "B"
 section  := id:byte length:varint byte{length}              ids ascending; an unknown id refused
-  0  dialects  := count:varint (name:text version:varint){count}
+  0  dialects  := count:varint (name:text version:varint){count}       names ascending
   1  index     := count:varint entry{count} digest:byte{32}
-       entry   := name:value flags:byte base-line:svarint offset:varint length:varint
+       entry   := name:text flags:byte base-line:svarint offset:varint length:varint
                   by-name-key:byte{32} content-key:byte{32}?
   2  units     := unit-section{index count}, one after the other, at the index's offsets
 text     := length:varint wtf-8:byte{length}
 ```
 
+An entry's name is the unit's name (§16.8) as the kernel prints data (`pr-data`); two units of a file never share one.
+
 - **One format for every forms file**: a core unit's text (`.core`), a crop's forms (`jdk/forms`, `tamago/`, musl's forms).
-  The dialects section says what the file holds (§16.6). The extension is CR6-D13.
+  The dialects section says what the file holds (§16.6). The extension is `.aeb` (CR6-D13 (a)).
 - **The index** names each unit, where its section starts and how long it is, and its keys (§16.8). A reader that wants one
   unit reads the dialects and the index and decodes that unit's section alone, the per-unit sections decoded lazily that the
   ruling asks for. The index ends with the SHA-256 of the bytes before it in the file (magic, version, dialects, index
   entries), so a flipped byte in an offset or a base line is refused, as one in a unit is by its key (§16.7).
-- **`base-line`** is the unit's first line in the text it was read from (CR6-D4); `content-key` is present, and `flags`'
-  bit 0 set, when the file holds every unit the unit names (§16.8); the other bits are reserved and refused when set.
+- **`base-line`** is the line its unit's positions are relative to, the line of its first position (0 when it has none,
+  CR6-P7); `content-key` is present, and `flags`' bit 0 set, when the file holds every unit the unit names (§16.8); the other
+  bits are reserved and refused when set.
 - **No alignment.** MLIR aligns sections for resources that are mapped in place (dense blobs); Arbace's forms have none.
 
 ```
-unit-section := strings dialects header:value count:varint value{count} positions layer?
-dialects     := count:varint (name:varint version:varint){count}   the dialects this unit uses, names in its table (§16.6)
-positions    := count:varint (line-delta:svarint column:varint){count}          (CR6-D4 (b))
-layer        := (CR6-D1 (a))
+unit-section := strings dialects positions header:value count:varint value{count} layer
+dialects     := count:varint (name:varint version:varint){count}   the dialects this unit uses, names in its table, ascending
+positions    := count:varint (line-delta:svarint column:varint){count}          (CR6-D4 (b)): the first delta from base-line
+layer        := 0x00                                                 the unit's text is its printer's
+              | 0x01 count:varint (copy:varint skip:varint n:varint text:varint{n}){count}
+                     count:varint (run:varint text:varint){count}   (CR6-D1 (a)): the script, then the gaps
 ```
+
+The positions come before the values so that a decoder gives each positioned value its position as it reads it. A crop's
+forms unit has the header `nil` (tag 0). The texts of the layer are indices into the unit's table.
+
+**The layer** (CR6-D1 (a)). A unit's text is split as the reader's lexer splits it, into tokens (a string, a character, a
+number, a symbol, a delimiter, a prefix `'` `` ` `` `~` `~@` `@` `^` `#'` `#_` `#{` `#(` `#"`) and the gaps between them
+(whitespace, commas, comments). The printer P gives the forms' text (`arbace.kernel/print-unit` for a kernel unit; for a
+crop's forms the kernel's data printer with the reader's shorthands, `^Sym`, `^:k` and `'x`, where the metadata or the form
+allows them, `arbace.kernel.enc/printed`). The layer is the text against P's: **the script**, a greedy diff of the tokens (copy
+COPY of P's, skip SKIP of them, insert the text's), and **the gaps** that differ from the default, each after RUN default ones;
+a gap's default is P's own between two of P's tokens that are neighbours in P, else none after an opener or a prefix or before
+a closer, else one space. A unit whose text is P's has no layer (`0x00`); a decoder that wants forms skips it.
 
 A unit section is self-contained (CR6-D2 (b)): its own string table, its own dialects and versions, its own back-references
 (CR6-D3), its positions relative to its base line. The file's dialects section is the union of its units', so a reader refuses a
@@ -2283,13 +2301,27 @@ One tag byte, then the value's fields. These are the Clojure reader's kinds, eve
 | 14 | a double | its 8 bytes, IEEE 754 bits, little-endian (so `##NaN`, `-0.0` exactly) |
 | 15 | a big decimal (`1.50M`) | the scale, svarint; the unscaled value as tag 4's fields |
 | 16 | a ratio | the numerator, the denominator, each as tag 4's fields |
-| 17 | a back-reference (CR6-D3 (a)) | the index of an earlier subtree of the unit |
+| 17 | a back-reference (CR6-D3 (a)) | the index of an earlier subtree of the unit, varint |
 | 18 | a positioned value (CR6-D4 (b)) | the value; its position the next of the unit's positions section |
+| 19 | an int (`java.lang.Integer`, CR6-P1) | svarint, refused outside the int's range |
 
 Maps and sets in a canonical order make the bytes a function of the value: two equal units encode the same, which the keys
-need (§16.8). Tags 17 and 18 are the grammar's under the recommendations, not in the prototype. The reader's other kinds (a
-regular expression, an instant, a UUID, a tagged literal, a record) are refused by the encoder until a tree holds one; none
-of the committed trees does (§16.9).
+need (§16.8); a decoder refuses members out of that order (CR6-D5 (a)). The reader's other kinds (a regular expression, an
+instant, a UUID, a tagged literal, a record) are refused by the encoder until a tree holds one; none of the committed trees
+does (§16.9).
+
+**Back-references** (CR6-D3 (a)). Every subtree of a unit, a value with its metadata, has an identity: its kind, its value
+(for a collection its members' identities), its metadata's identity apart from a position, and whether it is positioned; and a
+plain size, the bytes it takes with no back-reference and no position. The encoder numbers the subtrees of plain size 4 or
+more in the order it completes them; one met again is written as tag 17 and its number. The decoder numbers them the same
+way (it computes the plain sizes as it reads) and gives the same object for every reference, so decoding gives structural
+sharing. A reference to a subtree that holds positions takes the next positions of the section, so equal subtrees at two
+places keep their own lines.
+
+**Positions** (CR6-D4 (b)). A value is positioned when its metadata holds `:line` and `:column`, both `java.lang.Integer`, as
+the Clojure reader (`LineNumberingPushbackReader`) gives them; the two are taken out of its metadata (the rest, if any, stays
+under tag 12), it is written under tag 18, and its line and column go to the positions section, in the order the values are
+written. A `{:line N}` that a crop's printer wrote (a long, or no `:column`) is metadata like any other.
 
 ### 16.6 Dialects and their versions
 
@@ -2297,9 +2329,19 @@ A dialect is a vocabulary whose meaning may change: a core dialect (`flat`, `num
 `unit`, ..., from `test/core/flat.edn` and `test/core/cstruct.edn`; MLIR's dialects for an MLIR unit) or a crop's forms
 (`java-forms`, `go-forms`, `c-forms`, `clojure`). The file lists the dialects its units use, each with a version, and each unit
 the ones it uses. **A reader refuses a dialect it does not know and a version it was not built for**: the negative control
-"an unknown dialect version". A version is a positive integer per dialect, where it comes from is CR6-D6. The encoding itself
-has the container's version after the magic; a change to §16.2-§16.5 is a new container version, and a reader refuses one
-it does not know.
+"an unknown dialect version". The encoding itself has the container's version after the magic (1); a change to §16.2-§16.5
+is a new container version, and a reader refuses one it does not know.
+
+**The registry** (CR6-D6 (a), as built): `test/core/dialects.edn`, `{:container 1 :dialects {NAME {:versions [[V SHA] ...]}}}`,
+each dialect's versions in order, the last the one this reader is built for, each beside the SHA-256 of its definitions at that
+version. The dialects (CR6-P6): each core dialect named by its operations' prefix (`cf`, `core`, `dc`, `flat`, `mach`, `num`,
+`place`, `scf`, `type`, `unit`), its definitions its operations' entries in `test/core/flat.edn` and `test/core/cstruct.edn`;
+`kernel`, the kernel's own syntax (`arbace.kernel`'s operation and block keys and its top-level heads); `mlir`, an MLIR unit's
+operations (§9); and the crops' forms, `java-forms`, `go-forms`, `c-forms` and `clojure`, whose versions have no table here and
+are raised by hand. A unit uses `kernel` and the prefix dialects of its operations' names (`mlir` for a name of no core
+prefix); a crop's forms unit uses its crop's. **`bin/core-kernel enc dialects`** (and the default `enc` check) recomputes every
+SHA-256 and fails when a table changed with its version unchanged, naming the new SHA-256; its control changes a definition and
+is refused.
 
 ### 16.7 The contracts
 
@@ -2322,16 +2364,19 @@ it does not know.
 
 ### 16.8 Units and keys on the flat path (CRS21 (b))
 
-**A unit is a top-level form** (go-whim's unit, measured there: doc/CORE-SURVEY.md, "The program as a graph"). Which forms
-those are, per dialect, is CR6-D7; the recommendation:
+**A unit is a top-level form** (go-whim's unit, measured there: doc/CORE-SURVEY.md, "The program as a graph"), per dialect
+(CR6-D7 (a)). As built (the names' rules are CR6-P2, CR6-P3 and CR6-P5):
 
 | dialect | a unit | its name |
 |---|---|---|
-| the flat dialect (CR2, §10) | one command: a `core.func` with its `core.code`, a `flat.static` with its `flat.data`, a `unit.init`, `unit.entry`, an alias | the function's or the static's name; an anonymous static (a string literal) by its contents, as the link already merges them (`arbace.c.build/link-text`'s `:strings`); an internal name by its translation unit's name, not its index in link order (`[19 "builtin_tls"]` today) |
-| the structured dialect (CR4a, §11) | a top-level operation of a `unit.tu`: `unit.defn`, `unit.var`, `type.tag`, `type.typedef`, `unit.declare`, a directive | `(sym TU NAME)`, a tag by its key |
-| Java forms (`jdk/`) | a top-level form: a class (`defclass`, one a file today), `in-ns`, `import` | the class's name |
-| Go forms (`tamago/`) | a top-level form: `go/func`, a type, a `var` or `const` group, `go/file` | the package and the name |
-| MLIR (§9) | a top-level operation (a function, a global) | its symbol |
+| the flat dialect (CR2, §10) | one command, one top-level operation: a `core.func` (a declaration or a native), a `core.code`, a `mach.fetch`, a `flat.static` or `flat.static-at`, a `flat.static-alias`, a `flat.data`, a `unit.fn-alias`, a `unit.init`, the `unit.entry` (CR6-P2) | `[KIND & NAME]`: `[:fn "f"]`, `[:native "f"]`, `[:code "f"]`, `[:mcode "f"]`, `[:static N]`, `[:alias N]`, `[:data N OFFSET]`, `[:fnalias "f"]`, `[:init H]`, `[:entry]`; a function by its symbol, a static by its name as the node program writes it (an internal one's `"[TU \"name\"]"`), an anonymous static `["anon" H]` by its data, an undefined object `["at" K]` by its order, an initializer by its text (H, 16 hex digits of a SHA-256) (CR6-P3) |
+| the program's link (flat) | `unit.link` | the program's name, `:source {:crop :c :link P}` |
+| the structured dialect (CR4a, §11) | a top-level operation: a `unit.tu` (a file: the main file or a header unit) or a `type.layout` (CR6-P5) | `[:tu N KIND KEY]` (the header unit's key or the file's namespace), `[:layout N]` |
+| the program's link (CR4a) | `unit.link` | `:source {:crop :c :link P}` |
+| a `.core` file | each `(core/unit H)` with the forms after it | its `:source`'s `:unit`, else its `:source` |
+| a crop's forms (`jdk/`, `tamago/`, musl's forms, any `.ae`) | a top-level form | `[HEAD NAME]` (`[defclass Foo]`, `[go/func F]`, `[ns arbace.x]`), `[HEAD]` when its second member is not an atom (CR6-P10) |
+
+A name met twice in a program or a file is taken again as `[NAME K]`, K its occurrence (2, 3, ...).
 
 A program, a file or a translation unit is then a sequence of units: its text is the units' texts one after the other, each
 beginning with its `(core/unit H)` header (§2), and its encoded file has one unit section per unit. Units refer to each other
@@ -2359,8 +2404,31 @@ relative to the unit (CR6-D4) and references by name (CR6-D7).
   unsound, so each declaration has its check: a stage declared by name, given a unit beside a changed unit it names, must give
   the same output (a stage that reads the named unit gives another, and the check names it wrong).
 
-**How a rebuild finds its units.** A stage S with the key of its own code K(S) keeps a store (the main checkout's `.tmp/`,
-shared as musl's forms are) from `(S, K(S), key(U))` to its output for U. Given a program's index, S looks every unit up,
+**The flat path as built** (`arbace.kernel.units`, CR6-D7 (a), D8 (a)). `split` takes a raised flat unit (`arbace.kernel.c/raise`,
+one a program) and gives its units, one a command in the program's order, and its link unit:
+
+- each unit's header `{:next-id N :source {:crop :c :unit NAME}}`, its ids from 1 in creation order (`k/id-items`' order, so a
+  unit's ids are what `k/assign-ids` gives it), its location `(file-loc "" 1 1)`, line 1 of its own text (CR6-P7);
+- every reference by name: a function's `:fn` (`core.func`, `core.code`, `mach.fetch`, `core.call`, `core.fn-ref`, `unit.fn-alias`'s
+  `:fn` and `:to`, `unit.entry`'s `:fn` and `:start`) and a static's `:static` (`flat.static`, `flat.static-at`, `flat.data`,
+  `flat.global`, `flat.static-alias`'s `:static` and `:of`) its name, not its index;
+- the link unit `(core/unit {:next-id 2 :source {:crop :c :link P}})` with one `(op [] unit.link [] :attrs {:fns [NAME ...]
+  :statics [NAME ...]} :id 1)`: the functions' names in index order from 0, the statics' from 1. It records the statics'
+  numbering because the node program does not give statics their indices in its text's order (`at` commands come late).
+
+`link` is `split`'s inverse: the units in order, each name its index, each unit's ids after the ones before it, each command's
+location its line of `P.nodes`, the header `{:next-id N :source {:crop :c :nodes P}}`. **Linked, the units are the raised unit
+byte for byte**, so the node program stays byte for byte: CR3's loader and compiler (`go/arbace/coreflat`,
+`arbace.kernel.flatc`) take the linked unit unchanged, the names resolved to indices at the link (CR6-P4). A text of units is
+their texts one after the other (`k/read-units`; `k/check-text` takes one; `test/core/kernel/c-sample-units.core` is
+c-sample's units).
+
+**CR4a as built.** `split-top` gives a structured program's top-level operations as units the same way (ids from 1; no
+references by id between them; records and objects keep their program-wide numbers, `(d/rec N)`, `(d/obj N)`, CR6-P5), and its
+link unit `unit.link {:units [NAME ...]}` their order; `link-top` gives the program back, byte for byte.
+
+**How a rebuild finds its units.** A stage S with the key of its own code K(S) keeps a store from `(S, K(S), key(U))` to its
+output for U (CR6-P8 for where). Given a program's index, S looks every unit up,
 rebuilds those missing, and runs its whole-program step (the link, which numbers functions and statics, the program's order of
 `unit.init`) over the outputs. A change to one unit then rebuilds that unit and, for the stages keyed by content, the units that
 name it; the link runs again (its time is phase 2's to measure). On the C path the reader and the checker run per translation
@@ -2368,6 +2436,18 @@ unit (the checker's scope); the stages after them (CR4a's raising, its lowering,
 CR4b, c2r) run per unit. The builder already has the shape: `arbace.c.build/unit-fragment` gives a translation unit's items with
 placeholders, `?fN` and `?sN`, resolved by name at `link-text`, and musl's forms and fragments are kept by key (`arbace.c.musl`,
 `.tmp/shared/ci-musl-forms`).
+
+As built, the stage is `flat-lower`, the lowering of one flat unit to its node command (`arbace.kernel.c/lower-command`, its
+references still names); K(S) is the SHA-256 of `arbace/kernel.ae`, `arbace/kernel/c.ae`, `arbace/kernel/units.ae` and
+`arbace/kernel/enc.ae`; the store is `STORE/flat-lower/K(S)/KEY.edn`, one command a file; the link numbers the names
+(`link-commands`) and prints the program (`arbace.kernel.c/program-text`). The keys come from the program's `.aeb` index when
+it is held encoded, else from each unit's section (an encoding a unit). Nothing of it reaches the gate's planner (CR6-D11 (a)).
+
+**The content key as built**: the strongly connected components of the reference graph (Tarjan's, iterative), each component
+hashed once as SHA-256 of `"arbace-scc 1\n"`, its members' names and by-name keys in name order, and the names and content keys
+of the units outside it that its members name, in name order; a member's content key the SHA-256 of `"arbace-content 1\n"`,
+that hash and its name. A unit naming a unit its file does not hold has none (flags' bit 0 clear). A flat unit names the units
+of the functions and statics it names (their declarations, code, aliases and data); the link unit names every unit.
 
 **What a key is not**: an identity. The ids are (§6); a key is computed at a stage's end, as a cache's key (CRS21's ruling).
 
@@ -2463,30 +2543,39 @@ through j2g).
 **Not measured here, for the main host** (§16.12): the encoding's speed compiled (in the executable or in Go), the whole C
 corpora's flat units, a rebuild's time per unit.
 
-### 16.10 The prototype (built: `arbace/kernel/enc.ae`, `bin/core-kernel enc`)
+### 16.10 The encoder (built: `arbace/kernel/enc.ae`, `arbace/kernel/units.ae`, `bin/core-kernel enc`, `units`)
 
-`arbace.kernel.enc` holds §16.3's varints, §16.4's WTF-8 table and §16.5's tags 0 to 16, over one unit's forms with no file
-header: `encode` (forms → bytes: the table, the count, the forms) and `decode` (refusing what is not exactly that),
-`difference` (the judge: kind, value and metadata at every depth, doubles by bits, decimals by scale), `roundtrip` and
-`check`. It needs nothing of another namespace but `arbace.kernel` (`pr-data`, `read-forms`, `print-unit`).
+Phase 2 (2026-12-17, branch cr6-p2-1217). `arbace.kernel.enc` holds the container: §16.3's varints, §16.4's table, §16.5's tags
+0 to 19 with back-references and positions, the layer, a unit's section (`encode-unit`, `decode-unit`), the keys (`by-name-key`,
+`content-keys`), the file (`encode-file`, `read-file-index`, `decode-entry`: one unit decoded from the index alone,
+`decode-file`), a text's units (`text-units`) and the judge `difference` (kind, value and metadata at every depth, doubles by
+bits, decimals by scale, an int apart from a long). It needs nothing but `arbace.kernel`. `arbace.kernel.units` holds §16.8's
+flat and CR4a units, the store and the judges. The verbs:
 
-- `bin/core-kernel enc` (`check`): the six samples of `test/core/kernel/` each read, encoded, decoded to the same forms, printed
-  again **byte for byte their text**, and encoded again to the same bytes; eleven varints at the length edges (0, 127, 128,
-  16383, 16384, 2^49 - 1, 2^49, 2^56 - 1, 2^56, -1, `Long/MIN_VALUE`), unsigned and signed; ten edge texts (empty, NUL, two-,
-  three- and four-byte characters, unpaired high and low surrogates, a low before a high); six negative controls, each refused
-  with its own message (a tag flipped to 99, the table cut short, a string index past the table, a surrogate pair written as
-  two halves, a trailing byte, a count past the data). 24 checks, 0 failed, under a second. It is the last part of
-  `bin/core-kernel`'s default run, so the full tier's step `core-kernel` (whose inputs hold `arbace/kernel/`) runs it.
-- `bin/core-kernel enc roundtrip FILE...`: every file of `jdk/forms`, `jdk/javac`, `jdk/ocaml`, `tamago/goroot`, `tamago/cmd`
-  and musl's forms encoded and decoded to the same forms, positions and metadata included, and encoded again to the same bytes:
-  see §16.12's record of the run. Byte for byte against their texts waits for the layer (CR6-D1).
-- `test/core/enc_measure.ae` (namespace `core.enc-measure`): §16.9's measurements, for the main host to run over larger inputs.
+- `bin/core-kernel enc` (`check`, also the default run's): the samples of `test/core/kernel/*.core` and three crop files (a
+  `jdk/forms` class with comments and spellings, a small one, a Go file), each text → `.aeb` → text byte for byte, forms → bytes
+  → forms the same, bytes → forms → bytes the same; the registry (§16.6) and its control; edge texts, a back-reference (a subtree
+  written once, referenced twice, one object decoded), positions; eleven varints; the negative controls of §16.12, each
+  refused with its own message (those with a stub not refused when their check is stubbed, `*stub*`), and phase 1's controls
+  of the table (a text cut short, a string index past the table, a surrogate pair as two halves, a count past the data). 59
+  checks.
+- `bin/core-kernel enc roundtrip FILE|@LIST...`, `encode FILE OUT.aeb`, `print FILE.aeb`, `verify FILE.aeb...`, `index FILE.aeb`,
+  `dialects`.
+- `bin/core-kernel units` (`sample`, also the default run's): c-sample split, its units' text `c-sample-units.core` byte for
+  byte, linked back, encoded and decoded, lowered per unit and linked to `c-sample.nodes` byte for byte; one edit (twice's
+  constant) moving one unit by name; c-sample's C raised by CR4a, split per top-level operation and linked back; six controls.
+  `units programs DIR...` judges every raised `CORE` with its `NODES` the same way; `units rebuild CORE NODES [STORE]` measures
+  the store; `units split CORE`, `units link UNITS`.
+- `bin/core-kernel c --units` (the env `CORE_KERNEL_UNITS=1`): each program CR2 passes also judged as `units programs` judges
+  it, inside the corpus run.
+- `test/core/enc_measure.ae` (namespace `core.enc-measure`): §16.9's measurements, for larger inputs.
 
-The prototype is `.ae`, evaluated on stage 0; where the encoder lives is CR6-D12.
+The encoder is `.ae`, evaluated on stage 0; Go forms only when CR10 measures the pipe's cost (CR6-D12 (c)).
 
 ### 16.11 Decisions for the user (CR6-D1 to CR6-D13)
 
-Each with its options and a recommendation; none is taken.
+**Ruled: each as recommended (the user, 2026-12-17)**: D1 (a), D2 (b), D3 (a), D4 (b), D5 (a), D6 (a), D7 (a), D8 (a), D9 (a),
+D10 (a), D11 (a), D12 (c), D13 (a). The blocks stay as they were put.
 
 **DECISION CR6-D1: what "text ↔ binary byte for byte" means for the crops' forms trees.** A core unit's text is canonical and
 needs nothing more. `jdk/`, `tamago/` and musl's forms were written by their crops' printers, not by a printer of forms: the
@@ -2643,13 +2732,138 @@ unpaired surrogates: §16.4's WTF-8 is the fix, and the check's texts and its co
 prototype's form, make the bytes 82% to 139% of the text; §16.9's samples give 53% to 85% with positions apart (CR6-D4). The
 evaluated decoder takes 3.1 times the compiled reader here, positions included (each `{:line :column}` map a metadata value).
 
-**For the main host** (heavy; none is needed before the rulings, and the forms-level round trip of every tree above ran here,
-light):
-- After phase 2, with the encoding's judge in the runs: `bin/heavy-lock bin/core-kernel c --record` (C's run corpora's flat
-  units, about 1.25 to 1.5 h on 4 threads, §10.5), `bin/heavy-lock bin/core-kernel cstruct` and `bin/heavy-lock bin/core-kernel
-  cstruct-musl` (the structured units, musl's 1,330 sources about 8 minutes); the per-unit rebuild on a corpus program
-  (phase 2's verb).
+**Phase 2's proof** (branch cr6-p2-1217; this host, stage 0, evaluated `.ae`, two processes at a time beside other agents'
+work; times from `date -u` and the runs' clocks).
+
+1. **Text ↔ binary byte for byte, every committed forms tree** (`bin/core-kernel enc roundtrip @LIST`, a run a tree, 2026-12-17
+   09:40:59 to 09:47:30 UTC): each file's text split into its units, each unit's layer taken against its printer, encoded to an
+   `.aeb`, decoded to the same forms (positions and metadata included), **printed back to the file's text byte for byte**, and
+   encoded again to the same bytes.
+
+| tree | files | units | with a layer | text | `.aeb` | layers | read | layer | encode | decode | print | wall, peak |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `jdk/forms` | 4,483 | 16,176 | 12,060 | 38,506,743 | 26,779,423 (69.5%) | 1,626,949 | 18.9 s | 35.3 s | 48.5 s | 16.9 s | 21.2 s | 193 s, 0.87 GB |
+| `jdk/javac` | 2,512 | 9,093 | 6,763 | 18,598,268 | 12,677,807 (68.2%) | 767,327 | 9.8 s | 18.4 s | 25.0 s | 8.8 s | 11.1 s | 100 s, 0.86 GB |
+| `jdk/ocaml` | 64 | 217 | 154 | 605,223 | 515,564 (85.2%) | 20,179 | 0.4 s | 0.8 s | 1.1 s | 0.4 s | 0.5 s | 5 s, 0.79 GB |
+| `tamago/goroot` | 2,152 | 34,576 | 31,496 | 30,697,101 | 32,023,211 (104.3%) | 1,829,631 | 14.6 s | 43.8 s | 42.5 s | 17.4 s | 17.5 s | 188 s, 1.25 GB |
+| `tamago/cmd` | 758 | 19,118 | 17,825 | 29,781,239 | 25,665,152 (86.2%) | 1,306,328 | 17.2 s | 34.0 s | 48.0 s | 18.1 s | 21.8 s | 198 s, 1.86 GB |
+| musl's forms | 1,833 | 71,297 | 7,194 | 8,376,334 | 17,944,388 (214.2%) | 151,544 | 6.7 s | 7.1 s | 25.1 s | 11.0 s | 5.4 s | 86 s, 0.91 GB |
+| **all** | **11,802** | **150,477** | **75,492** | **126,564,908** | **115,605,545 (91.3%)** | **5,701,958 (4.5%)** | **67.6 s** | **139.3 s** | **190.2 s** | **72.6 s** | **77.5 s** | |
+
+   **Every file passes.** The layers are 4.5% of the text (§16.9 estimated 2.4% to 20.3% for the gaps alone; the printer's own
+   gaps are defaults, so most of a file's spacing costs nothing). Phase 1's 92.4% with positions as metadata is now 91.3% with
+   positions apart, back-references, keys, names and layers in: the per-unit costs (a table, a 64-byte pair of keys and a name
+   a unit, CR6-P9) are what keep musl's forms (71,297 units of 117 bytes of text on average) at 214% and `tamago/goroot`'s
+   34,576 at 104%; trees of larger units are at 68% to 86%. The evaluated decoder reads the bytes in 1.07 times the compiled
+   reader's time for the text (72.6 s against 67.6 s); the time is the layer's and the encoder's.
+2. **The flat path's units, C's corpus programs** (`bin/core-kernel units programs`, the 56 programs of CR5's run `r12`,
+   `cr5-direct/.tmp/d/r12/nodes`, every program's raised flat unit with its node text, two processes, 09:14:53 to 09:40:51 UTC):
+   **56 of 56 pass**: split into 150,403 units (2,686 a program on average), every unit a kernel unit, linked back to the raised
+   unit byte for byte, the units' text read back the same units and printed again the same bytes, an `.aeb` of them decoded to the
+   same forms and encoded again to the same bytes, and **lowered unit by unit and linked to the node text byte for byte**.
+   267,996,567 bytes of raised text, 273,451,447 of units' text (+2.0%: a header a unit), 133,034,556 bytes of `.aeb` (49.6% of
+   the raised text); 3,073 s of process time, 55 s a program. C's corpora's own runs are the main host's (below).
+3. **The negative controls** (`bin/core-kernel enc`, `units`): a flipped byte in a unit (refused by its key: "unit U's bytes do
+   not hash to its by-name key"), in the index and in the digest (refused by the digest: "the index's digest does not hold"), a
+   truncated section ("section 2 of N bytes runs past the data"), an unknown dialect version and an unknown dialect, a map's and
+   a set's members out of order, an unknown tag, a back-reference out of range, positions left over, trailing bytes, an unknown
+   section, an unknown container version, a changed dialect table with its version unchanged: **each refused with its own
+   message**, and the key's, the digest's, the dialects' and the order's controls **not refused with their check stubbed**
+   (`*stub*`). On the units: a name the link does not number, a unit dropped, two units' ids overlapping, a stale store entry,
+   CR4a's unit missing from the link and a unit outside it: each refused.
+4. **One unit changed rebuilds that unit alone** (`bin/core-kernel units rebuild`, `c-O0.run.ptr-sub-unsigned`, 1,612 units,
+   09:11:25 UTC): cold, 1,612 lowered in 6.5 s (the keys 4.8 s, the lowering 0.6 s, the link 1.0 s), the node text byte for
+   byte; warm, 0 lowered, 4.9 s, the keys' 4.7 s an encoding a unit; one constant of `[:code "start_c11"]` changed, **1 lowered**,
+   the node text the changed program's whole lowering byte for byte (0.9 s for the whole). With the keys read from the program's
+   `.aeb` index, as a program held encoded gives them: cold 0.7 s, warm 0 lowered in 0.19 s, one unit changed 1 lowered in 0.19 s
+   (the lowering's 0.09 s is the store's reads, the link's 0.09 s the numbering and the print). **Keys moved: 1 by name, 9 by
+   content**, of 1,613 (the unit and the eight whose content reaches it: the units that name `start_c11`, the link among them). On c-sample (`units` sample): twice's constant 2 made 3 moves 1 unit by name of 17, 6 by content.
+5. **Sizes and read speed**: above (1, 2) and §16.9.
+
+The checks at the head (09:47:45 UTC): `bin/core-kernel enc` 59 checks, 0 failed (1.4 s); `check` 7 samples (with
+`c-sample-units.core`), 2 pairs, 46 controls, 0 failed (0.4 s); `units` 10 judged, 0 failed (4.1 s); `c-sample` 20 judged, 0
+failed (2.3 s); `cstruct-sample` 13 rows, 0 failed (4.4 s).
+
+**For the main host** (heavy):
+- `bin/heavy-lock bin/core-kernel c --record --units`: C's run corpora's flat units, each CR2 passes also split, linked, encoded
+  and lowered per unit in the run (about 1.25 to 1.5 h on 4 threads without `--units`, §10.5; `--units` adds about 55 s of one
+  thread a program as measured here, so the run's own record without it first is the safer order).
+- `bin/heavy-lock bin/core-kernel cstruct` and `bin/heavy-lock bin/core-kernel cstruct-musl`: CR4a's units are judged on the
+  sample only; a corpus judge per program (split-top, link-top, `.aeb`) is the next slice, then these runs.
+- The per-unit rebuild over a whole corpus (`bin/core-kernel units rebuild` per program, the store shared, CR6-P8 (b)): the
+  share of units another program already lowered.
 - After CR6-D12: the encoder's and decoder's speed compiled, which needs a build that embeds `arbace.kernel.enc` (a gate build).
-- Now, optionally, light to medium: `arbace_tool -p test -m core.enc-measure units DIR` over the `cr5-direct` run's other
-  `.tmp/d/*/nodes` directories (279 MB in `r12` alone; 19 programs took 359 s and 1.9 GB here), the normalized units' sharing over
-  more programs.
+
+### 16.13 Phase 2's choices: decisions for the user (CR6-P1 to CR6-P10)
+
+Choices the rulings did not settle, met in phase 2. **None is taken**: what is built carries each recommendation, and changes
+with the ruling.
+
+**DECISION CR6-P1: an int in the value grammar.** Stage 0's reader gives `:line` and `:column` as `java.lang.Integer`, and the
+Go forms hold them outside a position too (`^{:line 28} @labels` read as `{:line 28 :column 5}`, a long and an int).
+- (a) **Tag 19, an int** (svarint, its range checked): the forms decode the same, kind for kind (the judge tells an int from a
+  long).
+- (b) An int encoded as a long: one tag less; the decoded forms differ from the read ones in a kind no printer shows.
+- (c) An int as a big integer (tag 4, what phase 1's prototype did unawares): the decoded value prints `28N`'s kind.
+- *Recommended and carried: (a).*
+
+**DECISION CR6-P2: a flat unit's extent.**
+- (a) **One command a unit**, as the node program's commands are (a function's declaration, its code, a static, each of its data
+  pieces apart): one unit one top-level operation; split and link keep the order.
+- (b) A function's declaration and its code one unit, a static and its data one (§16.8's phase 1 table): fewer units (17 → 12
+  in c-sample), a unit of two or more operations, the link reordering.
+- *Recommended and carried: (a).* Its index costs 64 bytes of keys a unit (P9).
+
+**DECISION CR6-P3: names on the flat path.** The node program names what CR2 raises: a function by its symbol, a static by
+its name, an internal static by `[TU "name"]` with TU its translation unit's index in link order.
+- (a) **The names as the node program gives them**, an anonymous static by 16 hex digits of the SHA-256 of its size, alignment,
+  read-only flag and data, an undefined object (`at`) by its order, an initializer by its text with names, a name met again
+  `[NAME K]`.
+- (b) An internal static by its translation unit's file (§16.8's phase 1 recommendation): stable when a file is inserted
+  before it; the node program does not hold the file, so CR2 would raise from the builder's fragments.
+- *Recommended and carried: (a)* now, (b) when CR2 raises from the fragments (CR4a's path).
+
+**DECISION CR6-P4: where the names become indices.**
+- (a) **At the link, in `arbace.kernel.units`**: the linked unit, byte for byte CR2's, is what CR3's Go loader and compiler take,
+  unchanged; the per-unit lowering's commands are numbered by `link-commands`.
+- (b) In CR3's loader (`go/arbace/coreflat`): the loader reads the units and the link unit itself; the Go side learns names.
+- *Recommended and carried: (a)*, (b) when CR3 runs per unit (its per-function cache).
+
+**DECISION CR6-P5: CR4a's unit.**
+- (a) **A top-level operation of the raised program** (a `unit.tu`, a whole file, or a `type.layout`): split and link exact
+  today, the header units shared between programs as units.
+- (b) A top-level operation of a `unit.tu` (`unit.defn`, `unit.var`, `type.tag`, ...), §16.8's phase 1 table: needs the records'
+  and objects' program-wide numbers (`(d/rec N)`, `(d/obj N)`) named first, else one struct inserted moves every unit after it.
+- *Recommended and carried: (a)* now, (b) after naming the records.
+
+**DECISION CR6-P6: the dialects' granularity.**
+- (a) **A core dialect per operation-name prefix**, `kernel` for the kernel's syntax, `mlir` for any other prefix, a dialect per
+  crop's forms; `test/core/dialects.edn` keeps each dialect's versions as `[[V SHA] ...]`, its history.
+- (b) One dialect per table (`flat.edn`, `cstruct.edn`): fewer, coarser; an edit to one operation moves both paths' versions.
+- *Recommended and carried: (a).* Version 1 is not yet released: phase 2 re-recorded `unit`'s SHA-256 when it added `unit.link`.
+
+**DECISION CR6-P7: lines relative to a unit.**
+- (a) **A unit's base line its first position's line** (0 without positions), kept in the index, not in the section; a flat
+  unit's command at `(file-loc "" 1 1)`, the link giving it the program's line.
+- (b) The base line the unit's first line in the file's text: a unit's positions then depend on the comments before its form.
+- *Recommended and carried: (a).*
+
+**DECISION CR6-P8: where the per-unit stores live.**
+- (a) **`bin/core-kernel`'s work directory** (`.tmp/core-kernel/units-store` of the checkout running it), a per-run cache.
+- (b) The main checkout's `.tmp/` shared by the worktrees (as musl's forms are): the store reused across branches, keyed by the
+  stage's code so never stale.
+- *Recommended: (b)* when a stage is run by a gate step; carried (a) while only `units rebuild` uses it.
+
+**DECISION CR6-P9: a small unit's overhead.** Each index entry holds a name and 32 or 64 bytes of keys, and each section its own
+table: `jdk/forms/javax/script.ae`, 13 one-line forms in 474 bytes, is 2,164 encoded.
+- (a) **As is**: one rule; trees of large forms pay little (§16.12).
+- (b) Content keys only in a file of units that name each other (flat programs), not in crop forms files, whose units name none.
+- (c) Units under a size grouped into one.
+- *Recommended and carried: (a)*, (b) if the crop forms' `.aeb`s are stored.
+
+**DECISION CR6-P10: a crop's forms unit and its text.** A unit is a top-level form; its text runs from its first token to the
+next unit's first token (the file's first unit from the file's start), so the units' texts are the file's one after the other
+and the comments before a form are the form's predecessor's layer.
+- (a) **As above**, the whole file one unit `[:file]` when the lexer's count of forms is not the reader's (no file of the trees).
+- (b) A form's leading comments its own (the text split at the last newline before its first token).
+- *Recommended and carried: (a)*: simpler, exact; (b) if a stage reads a form's comments as its documentation.
