@@ -1430,7 +1430,10 @@ Further files of MLIR's crop, each from the same pin and under the same license,
   print_github_annotation; `go/arbace/js/bun/load.ae`'s resolveMsg and its helpers follow `src/jsc/ResolveMessage.rs`,
   `go/arbace/js/bun/node.ae`'s layerESM `src/jsc/bindings/ModuleLoader.cpp`, `go/arbace/js/bun/sqlite/wrapper.ae`'s class Database
   `src/js/bun/sqlite.ts`, `go/arbace/js/bun/ccomp/ccomp.ae`'s nextIsFrame `src/runtime/node/zlib/NativeZstd.rs`, and
-  `js/bun/node/tls.ts`'s sniName and checkServerIdentity's host name guard `src/js/node/tls.ts`; each file's header says so. MIT
+  `js/bun/node/tls.ts`'s sniName and checkServerIdentity's host name guard `src/js/node/tls.ts`; each file's header says so. By the
+  same ruling (the user, 2026-12-17): `go/arbace/js/bun/serve.ae`'s noProxyMatches and inBlock (its glue's JavaScript) are ported
+  from `src/dotenv/no_proxy.rs` (matches, split_port, cidr_contains), and `go/arbace/js/whatwg/99-install.ts`'s sizeText from
+  `src/bun_core/fmt.rs` (SizeFormatter's Display); the comment above each says so. MIT
   License (Bun's LICENSE.md: "Bun itself is MIT-licensed"; it names no copyright holder) (text below, "Bun"). The Database's
   transactions are, through Bun's, better-sqlite3's (https://github.com/WiseLibs/better-sqlite3, `lib/methods/transaction.js`): MIT
   License, Copyright (c) 2017 Joshua Wise (the MIT License's text below, "Node.js", under that copyright line). text_diff's cleanup passes are diff-match-patch's (Copyright 2018 The diff-match-patch Authors): Apache License 2.0

@@ -46,6 +46,7 @@ if (host.bun) {
 // size", test/js/bun/util/inspect.test.js, "Blob inspect"): the size as bun.fmt.size writes it (a count under 512 in bytes, else
 // the 1000-based unit of the integer log2 divided by 9, one decimal when the value is within 0.1 of a whole number, else two), a
 // Blob as "Blob (SIZE)" (and its type), a file's as "FileRef (PATH)" with its type, a Response as its fields and its body.
+// sizeText is ported from Bun's src/bun_core/fmt.rs (SizeFormatter's Display, bun-v1.4.5; MIT: LICENSE.md's Bun entry).
 if (host.bun) {
   const sizeText = (n: number): string => {
     if (n === 0) return "0 KB";
