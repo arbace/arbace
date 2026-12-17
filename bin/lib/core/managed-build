@@ -1,0 +1,42 @@
+#!/bin/bash
+# The core's evaluator of the managed and control dialects built outside Arbace's executable (doc/core/SPEC.md §19.8), as
+# bin/lib/core/flat-build builds tools/flatrun: the Go forms of go/arbace/{scm,coremanaged} printed by repr/go (lines layout) into
+# the module .tmp/core-managed/go (module arbace), tools/managedrun's main beside them, built by TamaGo's go (CGO_ENABLED=0, a
+# private GOCACHE) into .tmp/core-managed/managedrun. Keyed: .tmp/core-managed/key holds the digest of what the build is made
+# from; --ensure keeps the build when the key is the checkout's.
+# Usage: bin/core-kernel managed-build [--ensure]
+set -euo pipefail
+root=$(cd "$(dirname "$0")/../../.." && pwd)
+. "$root/bin/lib/tmpdir.bash"
+out=$root/.tmp/core-managed
+goroot=${ARBACE_GOROOT:-/root/tamago-go}
+go=$goroot/bin/go
+pkgs="scm coremanaged"
+mkdir -p "$out"; exec 9>"$out/build.lock"; flock 9
+key() {
+  (cd "$root" && {
+     { for p in $pkgs; do find "go/arbace/$p.ae" "go/arbace/$p" -type f ! -name '*_test.ae'; done
+       find tools/managedrun bin/repr-go bin/lib/repr-go-host.bash arbace/repr/go.ae arbace/repr/go bin/lib/core/managed-build -type f; } \
+       2>"$TMPDIR/managed-key.err" | LC_ALL=C sort | xargs -d '\n' sha256sum
+     printf 'go %s %s\n' "$goroot" "$(head -1 "$goroot/VERSION" 2>"$TMPDIR/managed-key.err")"; } | sha256sum | cut -c1-64)
+}
+if [ "${1:-}" = --ensure ]; then
+  if [ -x "$out/managedrun" ] && [ "$(cat "$out/key" 2>"$TMPDIR/managed-key.err")" = "$(key)" ]; then
+    echo "kept $out/managedrun (its key the checkout's)"; exit 0
+  fi
+elif [ -n "${1:-}" ]; then echo "usage: bin/core-kernel managed-build [--ensure]" >&2; exit 2
+fi
+k=$(key)
+rm -f "$out/key"
+rm -rf "$out/go"; mkdir -p "$out/go/managedrun"
+printf 'module arbace\n\ngo 1.27\n' > "$out/go/go.mod"
+for p in $pkgs; do
+  mkdir -p "$out/go/$p"
+  "$root/bin/repr-go" print --layout lines --no-line-directives "$root/go/arbace/$p.ae" "$out/go/$p" > "$out/print-$p.log" 2>&1 \
+    || { cat "$out/print-$p.log" >&2; exit 1; }
+  rm -f "$out/go/$p"/*_test.go
+done
+cp "$root/tools/managedrun/main.go" "$out/go/managedrun/"
+(cd "$out/go" && CGO_ENABLED=0 GOFLAGS=-mod=mod GOCACHE=$out/gocache GOMAXPROCS=2 "$go" build -p 2 -trimpath -o "$out/managedrun" ./managedrun)
+printf '%s\n' "$k" > "$out/key"
+echo "built $out/managedrun"
