@@ -1308,6 +1308,19 @@ vectors that begin lines, `:go/breaks`, `:go/end`); writing them out as text and
 back gives them again. Forms written by hand have the lines of their own text, which is what
 source lines mean: printed Go then reports the `.ae` file's lines (§12.3).
 
+Forms edited by hand after a conversion carry `;` comments, which the printer never prints, so a
+re-read (the forms' print read again) loses them. `bin/repr-go carry-comments OLD NEW`
+(`arbace.repr.go.carry`; WF-1 (b), WF-1-D2 (b), the user 2026-12-17) carries them from the old
+`.ae` files into the re-read, turning only blank lines into comment lines and appending only to
+line ends, so the re-read keeps its forms, its lines and its print: a block of whole-line comments
+onto the blank lines above the form it preceded (the two files' forms aligned by their lists), a
+trailing comment at the end of its code's line, an old file header the re-read rewrote from
+`go/file`'s doc kept below the new one (`HEADER-KEPT`, for review), and what has no aligned form
+or no room reported `UNPLACED`. `--check OLD NEW REREAD` holds the result to the old comments
+(none missing, none invented) and to the re-read's forms as data, metadata and positions included;
+`--selftest` runs `test/repr/go/carry/`'s cases (from wai's re-read, 2026-12-17, and crt's) and
+its negative controls.
+
 What `:lines` does not keep: columns, and the lines of operators and brackets that gc uses as
 node positions when they are not on the line where the node begins (gc's syntax tree positions
 a binary expression at its operator, a call at its `(`, a selector at its `.`). For Go's usual
