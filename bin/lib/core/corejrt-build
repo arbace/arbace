@@ -1,0 +1,94 @@
+#!/bin/bash
+# CR9's evaluator over jrt's machine in Go forms (doc/core/SPEC.md §21.6, queue 700): go/arbace/corejrt, the twin of
+# arbace/kernel/corejrt.ae, built into an executable that holds the runtime it runs over: stage 0's program (the pinned seed's
+# Go module, seed/arbace-seed-go.tar.xz.sha256, the archive by bin/seed --fetch) with the package arbace/corejrt printed by
+# repr/go (lines layout) into it, and its main stage 0's own (cmd/arbace) with corejrt.Install called first, as
+# cmd/corejrtrun. The executable is stage 0 plus the var arbace.kernel.corejrt-go/load-unit: bin/core-kernel clojure-sample
+# runs arbace.kernel.clojure-check in it (ARBACE_HOST_EXE), the twin beside corejrt.ae and c2j's compiled namespaces in one
+# process. Built as bin/seed builds stage 0: GOROOT TamaGo's go (ARBACE_GOROOT), the seed's overlay, CGO_ENABLED=0, its image of
+# prepared namespaces made by a first link; Go's cache private (.tmp/core-corejrt/gocache). Its first build compiles the
+# runtime's packages (jrt's compile alone takes more than 8 GiB: the main host's, not the Mac VM's light runs); later builds
+# take the cache. Keyed: .tmp/core-corejrt/key holds the digest of what the build is made from; --ensure keeps the build when
+# the key is the checkout's.
+# Usage: bin/core-kernel corejrt-build [--ensure]
+set -euo pipefail
+root=$(cd "$(dirname "$0")/../../.." && pwd)
+. "$root/bin/lib/tmpdir.bash"
+. "$root/bin/lib/seed-go.bash"
+out=$root/.tmp/core-corejrt
+goroot=$(seed_go_goroot)
+go=$goroot/bin/go
+pin=$root/seed/arbace-seed-go.tar.xz.sha256
+mkdir -p "$out"; exec 9>"$out/build.lock"; flock 9
+key() {
+  (cd "$root" && {
+     { find go/arbace/corejrt.ae go/arbace/corejrt -type f ! -name '*_test.ae'
+       find bin/repr-go bin/lib/repr-go-host.bash arbace/repr/go.ae arbace/repr/go bin/lib/core/corejrt-build bin/lib/seed-go.bash -type f
+       echo seed/arbace-seed-go.tar.xz.sha256; } 2>"$TMPDIR/corejrt-key.err" | LC_ALL=C sort | xargs -d '\n' sha256sum
+     printf 'go %s %s\n' "$goroot" "$(head -1 "$goroot/VERSION" 2>"$TMPDIR/corejrt-key.err")"; } | sha256sum | cut -c1-64)
+}
+if [ "${1:-}" = --ensure ]; then
+  if [ -x "$out/corejrtrun" ] && [ "$(cat "$out/key" 2>"$TMPDIR/corejrt-key.err")" = "$(key)" ]; then
+    echo "kept $out/corejrtrun (its key the checkout's)"; exit 0
+  fi
+elif [ -n "${1:-}" ]; then echo "usage: bin/core-kernel corejrt-build [--ensure]" >&2; exit 2
+fi
+k=$(key)
+rm -f "$out/key"
+# the seed's module, unpacked once a pin (seed.sha256 names it)
+want=$(seed_go_want "$pin")
+src=$out/seed/$seed_go_top
+if [ "$(cat "$out/seed/seed.sha256" 2>"$TMPDIR/corejrt-key.err")" != "$want" ]; then
+  archive=$("$root/bin/seed" --fetch | tail -1) || { echo "corejrt-build: the seed not fetched (bin/seed --fetch)" >&2; exit 1; }
+  [ -f "$archive" ] || { echo "corejrt-build: bin/seed --fetch gave no archive ($archive)" >&2; exit 1; }
+  rm -rf "$out/seed"; mkdir -p "$out/seed"
+  xz -dc "$archive" | tar -C "$out/seed" -xf - || { echo "corejrt-build: cannot unpack $archive" >&2; exit 1; }
+  printf '%s\n' "$want" > "$out/seed/seed.sha256"
+fi
+mod=$src/mod
+# the seed's overlay of Go's runtime and reflect (as seed_go_build writes it)
+ovl=$out/overlay.json
+{
+  printf '{"Replace": {'
+  sep=
+  for pd in "$src"/overlay/*/; do
+    for f in "$pd"*.go; do
+      [ -f "$f" ] || continue
+      printf '%s\n "%s": "%s"' "$sep" "$goroot/src/$(basename "$pd")/$(basename "$f")" "$f"
+      sep=,
+    done
+  done
+  printf '}}\n'
+} > "$ovl"
+# the twin's package, printed into the module
+rm -rf "$mod/corejrt"; mkdir -p "$mod/corejrt"
+"$root/bin/repr-go" print --layout lines --no-line-directives "$root/go/arbace/corejrt.ae" "$mod/corejrt" > "$out/print-corejrt.log" 2>&1 \
+  || { cat "$out/print-corejrt.log" >&2; exit 1; }
+rm -f "$mod/corejrt"/*_test.go
+# the main: stage 0's, its first call corejrt.Install
+rm -rf "$mod/cmd/corejrtrun"; cp -r "$mod/cmd/arbace" "$mod/cmd/corejrtrun"
+m=$mod/cmd/corejrtrun/main.go
+sed -i -e 's|^\t"arbace/lang"$|\t"arbace/lang"\n\t"arbace/corejrt"|' \
+       -e 's|jrt.RunMain(func() { lang.Main_Main_String1__V(args) })|jrt.RunMain(func() { corejrt.Install(); lang.Main_Main_String1__V(args) })|' "$m"
+grep -q '^	"arbace/corejrt"$' "$m" && grep -q 'corejrt.Install(); lang.Main_Main_String1__V(args)' "$m" \
+  || { echo "corejrt-build: stage 0's main ($m) is not as expected: its import of arbace/lang or its jrt.RunMain line changed" >&2; exit 1; }
+version=$(seed_go_field "$src/SEED.edn" version)
+arch=$(seed_go_host_arch)
+build() { # OUT [LDFLAGS]
+  (cd "$mod" && env $(seed_go_env "$arch") GOCACHE="$out/gocache" GOMAXPROCS="${GOMAXPROCS:-2}" \
+     "$go" build -p "${GOMAXPROCS:-2}" -trimpath -buildvcs=false ${2:+"-ldflags=$2"} -overlay "$ovl" -o "$1" arbace/cmd/corejrtrun) \
+    > "$out/build.log" 2>&1 || { tail -20 "$out/build.log" >&2; echo "corejrt-build: the build failed ($out/build.log)" >&2; exit 1; }
+}
+# the image of prepared namespaces, made by the executable built without it (as bin/seed's stage 0)
+image=$mod/cmd/corejrtrun/image.bin
+: > "$image"
+build "$out/prepare/corejrtrun"
+nss=$(tr '\n' ' ' < "$src/namespaces.txt")
+printf '(doseq [n (quote [%s])]\n  (try (require n) (catch Throwable e (println "image: not prepared:" n (.getMessage e)))))\n' "$nss" > "$out/prepare.ae"
+GOGC=${GOGC:-400} ARBACE_PREPARE=$image "$out/prepare/corejrtrun" "$out/prepare.ae" > "$out/prepare.log" 2>&1 \
+  || { tail -20 "$out/prepare.log" >&2; echo "corejrt-build: prepare failed ($out/prepare.log)" >&2; exit 1; }
+[ -s "$image" ] || { echo "corejrt-build: prepare wrote no image ($out/prepare.log)" >&2; exit 1; }
+rm -rf "$out/prepare"
+build "$out/corejrtrun" "-s -w -X 'main.arbaceVersion=$version'"
+printf '%s\n' "$k" > "$out/key"
+echo "built $out/corejrtrun ($(stat -c %s "$out/corejrtrun") bytes)"

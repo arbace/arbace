@@ -8,8 +8,23 @@
   both against the pin's record. Then the controls: units lowered wrongly, each to be found by the probes, and the tests whose
   verdicts it moves shown.
 
-  -main check ROOT NS TEST OUT PIN   the whole check, its files in OUT; exit 1 on a failure"
+  Phase 3 (queue 705, SPEC §21.9): a unit's run binds *ns* to its namespace, as the load does; what the run changes outside
+  the unit's own vars (a runtime var's root, as a protocol's methods interned by defprotocol, a method added to a runtime
+  multimethod, as a defmethod of print-method) is captured, put back after the run, and probed as a form of its own (CR9-33),
+  and a multimethod or a protocol is probed method by method; the test files (one or more) are loaded on each side's roots, so
+  their macros are the side's (CR9-34), and run test by test through arbace.test/test-vars (the namespace's fixtures), or its
+  test-ns-hook with the other tests hidden (CR9-34).
+
+  The twin (--twin, queue 700, SPEC §21.6): the same unit loaded by corejrt.ae's Go-forms twin, go/arbace/corejrt, whose
+  executable (bin/core-kernel corejrt-build) gives arbace.kernel.corejrt-go/load-unit; its outcomes compared with corejrt.ae's
+  and c2j's per probe, the test file run on its roots, the controls found on it. --bench: the probes run on c2j's roots,
+  corejrt.ae's and the twin's, three rounds interleaved, each one's least time.
+
+  -main check ROOT NS TEST OUT PIN [--twin] [--bench]   the whole check, its files in OUT (TEST, PIN: - for none, or files
+                                                        separated by commas, a pin a test file); exit 1 on a failure"
   (:require [arbace.kernel :as k]
+            [arbace.string :as str]
+            [arbace.repr.clojure.rename :as rn]
             [arbace.kernel.clojure :as cl]
             [arbace.kernel.corejrt :as cj]))
 
@@ -44,18 +59,61 @@
     (str (canon-coll (str (.getName (class v)) (when (meta v) (str "^" (canon (dissoc (meta v) :line :column)))))
                      (if (map? v) (mapcat identity v) v)))
     (instance? Class v) (str "class " (.getName ^Class v))
+    ;; values phase 3's namespaces make (CR9-33): instants, UUIDs, files, URLs by their contents
+    (instance? java.sql.Timestamp v) (str "java.sql.Timestamp " (.getTime ^java.util.Date v) " " (.getNanos ^java.sql.Timestamp v))
+    (instance? java.util.Date v) (str (.getName (class v)) " " (.getTime ^java.util.Date v))
+    (instance? java.util.Calendar v) (str (.getName (class v)) " " (.getTimeInMillis ^java.util.Calendar v) " "
+                                          (.getID (.getTimeZone ^java.util.Calendar v)))
+    (or (instance? java.util.UUID v) (instance? java.io.File v) (instance? java.net.URL v) (instance? java.net.URI v))
+    (str (.getName (class v)) " " (str v))
     :else (.getName (class v))))
 
+(defn fresh
+  "A probe's argument made anew for each call (a writer, a stream): label names it, make makes it; its state after the call
+  is part of the outcome."
+  [label make]
+  (with-meta (fn [] (make)) {::fresh label}))
+
+(defn- fresh? [a] (and (fn? a) (some? (::fresh (meta a)))))
+
+(defn- fresh-state [x]
+  (cond (instance? java.io.StringWriter x) (str "W " (pr-str (str x)))
+        (instance? java.io.ByteArrayOutputStream x) (str "B " (pr-str (vec (.toByteArray ^java.io.ByteArrayOutputStream x))))
+        :else (canon x)))
+
+(defn- renumber
+  "Text t with the numbers gensyms and fns' names carry (after __ or --) numbered by their first appearance: the counter
+  they come from is the process's, not the code's (CR9-33); an object's identity hash (#object[C 0x1f \"C@1f\"]) left out."
+  ^String [^String t]
+  (let [t (if (.contains t "#object[") (str/replace t #"(#object\[[^ \]]+) 0x[0-9a-f]+( \"[^\"@]*)(@[0-9a-f]+)?" "$1$2") t)]
+  (if (or (.contains t "__") (.contains t "--"))
+    (let [m (atom {})
+          id (fn [d] (or (@m d) (let [k (str "#" (inc (count @m)))] (swap! m assoc d k) k)))]
+      (str/replace t #"(__|--)([0-9]+)" (fn [[_ sep d]] (str sep (id d)))))
+    t)))
+
 (defn- outcome
-  "f applied to args: its result's canonical text, or its exception's, with what it printed."
+  "f applied to args: its result's canonical text, or its exception's, with what it printed (*out*, *err* and arbace.test's
+  *test-out*), what it counted (arbace.test's *report-counters*, bound to a fresh ref of the initial counts), and the state of
+  its fresh arguments after it."
   [f args]
   (let [w (java.io.StringWriter.)
-        r (binding [*out* w] (try (canon (apply f args)) (catch Throwable t (canon t))))
-        o (str w)]
-    (if (empty? o) r (str r " | out " (pr-str o)))))
+        made (mapv (fn [a] (if (fresh? a) (a) a)) args)
+        tvars (some-> (find-ns 'arbace.test) ns-interns)
+        tout (get tvars '*test-out*)
+        counters (get tvars '*report-counters*)
+        init (some-> (get tvars '*initial-report-counters*) deref)
+        c (when counters (ref init))
+        r (with-bindings (cond-> {#'*out* w #'*err* w} tout (assoc tout w) counters (assoc counters c))
+            (try (canon (apply f made)) (catch Throwable t (canon t))))
+        o (str w)
+        n (when (and c (not= @c init)) (canon @c))
+        fs (keep (fn [[a m]] (when (fresh? a) (fresh-state m))) (map vector args made))]
+    (renumber (str r (when (seq o) (str " | out " (pr-str o))) (when n (str " | counted " n)) (apply str (map #(str " | arg " %) fs))))))
 
 (defn- arg-key [a]
-  (cond (fn? a) [:fn (System/identityHashCode a)]
+  (cond (fresh? a) [:fresh (::fresh (meta a))]
+        (fn? a) [:fn (System/identityHashCode a)]
         (instance? Double a) [:d (Double/doubleToRawLongBits a)]
         :else [:v (canon a)]))
 
@@ -75,65 +133,106 @@
 (def p2 [nil "" "a b c" "abc" "a-b" \b 0 1 -2 [1 2] {:a 1} #{1 2} #{2 3} #"b" str keyword {:a :x} [:a] '(do (when a b))])
 (def p3 [nil "a-b-c" #"-" "x" \- 2 {:a 1} #{1 2} identity])
 
+
 (defn- arities
-  "The fixed arities var v's :arglists name, a variadic one by its required count and one more."
-  [^arbace.lang.Var v]
-  (distinct (for [al (:arglists (meta v))
+  "The fixed arities an :arglists names, a variadic one by its required count and one more."
+  [arglists]
+  (distinct (for [al arglists
                   :let [i (.indexOf ^java.util.List (vec al) '&)]
                   n (if (neg? i) [(count al)] [i (inc i)])]
               n)))
 
-(defn- grid-of [style nm v]
+(defn- grid-of
+  "The grid's argument lists for a form of arglists (a macro's two first arguments nil, its &form and &env)."
+  [style nm arglists macro?]
   (case style
-    :math (let [al (:arglists (meta v)) a (when (= 1 (count al)) (count (first al)))]
+    :math (let [al arglists a (when (= 1 (count al)) (count (first al)))]
             (cond (= 0 a) [[] [] []]
                   (= 1 a) (map vector g1)
                   (= 2 a) (for [x g2 y g2] [x y])
                   :else (refuse "probe: " nm " has no one arity")))
-    :generic (mapcat (fn [n] (case (int n)
-                               0 [[]]
-                               1 (map vector p1)
-                               2 (for [x p2 y p2] [x y])
-                               3 (for [x p3 y p3 z p3] [x y z])
-                               (for [x p3 y p3 z p3] (into [x y z] (repeat (- n 3) 1)))))
-                     (arities v))))
+    :generic (map (fn [args] (if macro? (into [nil nil] args) args))
+                  (mapcat (fn [n] (case (int n)
+                                    0 [[]]
+                                    1 (map vector p1)
+                                    2 (for [x p2 y p2] [x y])
+                                    3 (for [x p3 y p3 z p3] [x y z])
+                                    (for [x p3 y p3 z p3] (into [x y z] (repeat (- n 3) 1)))))
+                          (arities arglists)))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
-;; the test file
+;; the test files
+
+(defn- test-ns-name
+  "The namespace a test file's text declares."
+  [^String s]
+  (or (some-> (re-find #"\(ns\s+([^\s()\^{}]+)" s) second symbol) (refuse "a test file with no ns form")))
+
+(def ^:private renamed
+  "A test file's text renamed as bin/clojure-tests renames the suite (arbace.repr.clojure.rename: the vendored Clojure's names,
+  its resource paths, not the suite's own clojure.test-clojure.*) (CR9-34); read once, before any control, through no var of
+  the namespace checked (a control's reader made a writer would truncate the file)."
+  (memoize (fn [^String test] (rn/rename (String. (java.nio.file.Files/readAllBytes (.toPath (java.io.File. test))) "UTF-8")))))
 
 (defn- load-test-file
-  "Upstream's test file TEST loaded as namespace cr9.test-file, clojure.* renamed arbace.* as bin/clojure-tests' rename
-  does: the namespace's symbol."
+  "Upstream's test file TEST loaded, renamed as bin/clojure-tests renames it, under its own namespace's name (a test-ns-hook
+  finds it): the namespace's symbol."
   [^String test]
-  (let [s (-> (slurp test)
-              (.replaceFirst "\\(ns [^\\s]+" "(ns cr9.test-file")
-              (sreplace "clojure." "arbace."))]
-    (when (find-ns 'cr9.test-file) (remove-ns 'cr9.test-file))
+  (let [s (renamed test)
+        tns (test-ns-name s)]
+    (when (find-ns tns) (remove-ns tns))
     (load-string s)
-    'cr9.test-file))
+    ;; a library loaded (a later file's :use or :require finds it, as the test helper)
+    (dosync (commute @#'arbace.core/*loaded-libs* conj tns))
+    tns))
 
 (defn- run-tests-of
-  "Each test of namespace tns run alone: {NAME {:test :pass :fail :error}} in order of their names."
+  "Each test of namespace tns run alone: through arbace.test/test-vars (the namespace's fixtures), or, when the namespace has
+  a test-ns-hook, the hook run with the other tests hidden (their :test taken away) (CR9-34). {NS/NAME {:test :pass :fail
+  :error}} in order."
   [tns]
-  (let [t-var (resolve 'arbace.test/test-var)
+  (let [t-vars (resolve 'arbace.test/test-vars)
         counters (resolve 'arbace.test/*report-counters*)
         init @(resolve 'arbace.test/*initial-report-counters*)
-        out (resolve 'arbace.test/*test-out*)]
+        out (resolve 'arbace.test/*test-out*)
+        hook (get (ns-interns tns) 'test-ns-hook)
+        tests (vec (for [[s v] (ns-interns tns) :when (:test (meta v))] [s v]))]
     (into (sorted-map)
-          (for [[s v] (ns-interns tns) :when (:test (meta v))]
-            (let [c (ref init)]
-              (with-bindings {counters c out (java.io.StringWriter.)} (t-var v))
-              [(str s) (select-keys @c [:test :pass :fail :error])])))))
+          (for [[s v] tests]
+            (let [c (ref init)
+                  others (vec (for [[_ o] tests :when (not (identical? o v))] o))]
+              (with-bindings {counters c out (java.io.StringWriter.)}
+                (if hook
+                  (let [saved (mapv meta others)]
+                    (try (doseq [o others] (alter-meta! o dissoc :test))
+                         (hook)
+                         (finally (doseq [[o m] (map vector others saved)] (reset-meta! o m)))))
+                  (t-vars [v])))
+              [(str tns "/" s) (select-keys @c [:test :pass :fail :error])])))))
 
-(defn- with-roots
-  "The vars of vs ([NAME VAR] ...) given roots (f NAME ORIGINAL) while body runs, then their own again."
-  [vs f body]
-  (let [saved (into {} (for [[nm ^arbace.lang.Var v] vs] [nm @v]))]
+(defn- clear-cwd!
+  "The working directory emptied when it is a check's own (.tmp/core-clojure/NS/cwd, bin/lib/core/clojure-sample's): the
+  files a probe makes there (arbace.java.io's) are each side's alone."
+  []
+  (let [d (java.io.File. (System/getProperty "user.dir"))]
+    (when (and (= "cwd" (.getName d)) (.contains (.getPath d) "/.tmp/core-clojure/"))
+      (letfn [(rm [^java.io.File f] (when (.isDirectory f) (doseq [c (.listFiles f)] (rm c))) (.delete f))]
+        (doseq [c (.listFiles d)] (rm c))))))
+
+(defn- run-test-files
+  "The test files loaded (their macros those of the roots in force) and their tests run: {NS/NAME verdict}."
+  [tests]
+  (clear-cwd!)
+  (apply merge (sorted-map) (for [t tests] (run-tests-of (load-test-file t)))))
+
+(defn- with-values
+  "The settable entries (NAME to {:get :set}) given the values vals has while body runs, then their own again."
+  [settable vals body]
+  (let [saved (into {} (for [[nm {g :get}] settable] [nm (g)]))]
     (try
-      (doseq [[nm ^arbace.lang.Var v] vs] (.bindRoot v (f nm @v)))
+      (doseq [[nm {s :set}] settable :when (contains? vals nm)] (s (get vals nm)))
       (body)
-      (finally
-        (doseq [[nm ^arbace.lang.Var v] vs] (.bindRoot v (saved nm)))))))
+      (finally (doseq [[nm {s :set}] settable] (s (saved nm)))))))
 
 (defn- without-inline
   "body run with the vars of vs without :inline (the test file loaded inside, so its calls go through the vars)."
@@ -168,6 +267,34 @@
    [["catch-class" "safe-div's first catch's class made IllegalStateException" "{:class \"java.lang.ArithmeticException\"}" "{:class \"java.lang.IllegalStateException\"}"]
     ["finally-dropped" "only-finally's finally region's print made a str" "{:name \"arbace.core/print\"}" "{:name \"arbace.core/str\"}" 1]
     ["throw-non-throwable" "rethrow's ex-info made vector: a throw of a value no Throwable" "{:name \"arbace.core/ex-info\"}" "{:name \"arbace.core/vector\"}"]]
+   "arbace.core.protocols"
+   [["first-as-second" "the first call of arbace.core/first (seq-reduce's) made second" "{:name \"arbace.core/first\"}" "{:name \"arbace.core/second\"}"]
+    ["reduced-as-truth" "the first reduced? test (RT/isReduced) made a truth test (RT/booleanCast)" ":member \"arbace.lang.RT/isReduced\"" ":member \"arbace.lang.RT/booleanCast\""]
+    ["aseq-as-lazyseq" "CollReduce's extension to ASeq made LazySeq's" "{:class \"arbace.lang.ASeq\"}" "{:class \"arbace.lang.LazySeq\"}"]]
+   "arbace.instant"
+   [["leap-400" "leap-year?'s (divisible? year 400) made 100" ":datum \"400\"" ":datum \"100\""]
+    ["print-date-calendar" "print-date's and print-calendar's roots swapped" [":name \"arbace.instant/print-date\"" ":name \"arbace.instant/print-calendar\""]]
+    ["first-div-rem" "the unit's first quot (print-date's hours) made rem" ":op \"div\"" ":op \"rem\""]]
+   "arbace.uuid"
+   [["string-test" "default-uuid-reader's string? made keyword?" "{:name \"arbace.core/string?\"}" "{:name \"arbace.core/keyword?\"}"]
+    ["dup-as-method" "print-dup's defmethod made print-method's (its addMethod on print-method)" "{:name \"arbace.core/print-dup\"}" "{:name \"arbace.core/print-method\"}"]
+    ["write-text" "print-method's text: its str's first part made nil" ":datum \"\\\"#uuid \\\\\\\"\\\"\"" ":datum \"nil\""]]
+   "arbace.java.io"
+   [["absolute-hidden" "as-relative-path's isAbsolute made isHidden" ":member \"java.io.File/isAbsolute\"" ":member \"java.io.File/isHidden\""]
+    ["reader-writer" "make-reader's calls made make-writer's" "{:name \"arbace.java.io/make-reader\"}" "{:name \"arbace.java.io/make-writer\"}"]
+    ["utf8-utf16" "the default encoding UTF-8 made UTF-16" ":datum \"\\\"UTF-8\\\"\"" ":datum \"\\\"UTF-16\\\"\""]]
+   "arbace.template"
+   [["zipmap-hash-map" "apply-template's zipmap made hash-map" "{:name \"arbace.core/zipmap\"}" "{:name \"arbace.core/hash-map\"}"]
+    ["vector-sequential" "the assertion vector? made sequential?" "{:name \"arbace.core/vector?\"}" "{:name \"arbace.core/sequential?\"}"]
+    ["partition-all" "do-template's partition made partition-all" "{:name \"arbace.core/partition\"}" "{:name \"arbace.core/partition-all\"}"]]
+   "arbace.stacktrace"
+   [["cause-message" "root-cause's getCause made getMessage" ":member \"java.lang.Throwable/getCause\"" ":member \"java.lang.Throwable/getMessage\""]
+    ["line-file" "print-trace-element's line made its file" ":member \"java.lang.StackTraceElement/getLineNumber\"" ":member \"java.lang.StackTraceElement/getFileName\""]
+    ["first-rest" "print-stack-trace's first made rest" "{:name \"arbace.core/first\"}" "{:name \"arbace.core/rest\"}"]]
+   "arbace.test"
+   [["pass-fail" "report :pass's counter :pass made :fail" ":datum \":pass\"" ":datum \":fail\"" 1]
+    ["predicate-pass" "assert-predicate's expansion's :pass made :fail" ":datum \":pass\"" ":datum \":fail\"" 3]
+    ["thrown-pass" "assert-expr thrown?'s expansion's :pass made :fail" ":datum \":pass\"" ":datum \":fail\"" 6]]
    "arbace.walk"
    [["pre-post-swapped" "prewalk's and postwalk's roots swapped" [":name \"arbace.walk/prewalk\"" ":name \"arbace.walk/postwalk\""]]
     ["record-test" "walk's IRecord test made IMapEntry" "{:class \"arbace.lang.IRecord\"}" "{:class \"arbace.lang.IMapEntry\"}"]
@@ -198,37 +325,322 @@
          (let [d (Double/longBitsToDouble (.longValue (BigInteger. (subs r 2) 16)))] (and (<= 0.0 d) (< d 1.0))))
     (= c r)))
 
-(defn- core-roots
-  "A unit's text loaded (its globals private) and run: {NAME VALUE} of its globals, or the refusal's message."
-  [root t]
+;; ---------------------------------------------------------------------------------------------------------------
+;; what a unit's run changes in the runtime (CR9-33)
+
+(defn- runtime-vars [] (vec (for [n (all-ns) [_ v] (ns-interns n) :when (var? v)] v)))
+
+(defn- var-name ^String [^arbace.lang.Var v] (str (.-ns v) "/" (.-sym v)))
+
+(defn- root-of [^arbace.lang.Var v] (if (.hasRoot v) (.getRawRoot v) ::unbound))
+
+(defn- set-root!
+  "Var v's root made x (::unbound: none); a macro stays one (Var.bindRoot drops :macro, as Clojure's)."
+  [^arbace.lang.Var v x]
+  (let [mac (.isMacro v)]
+    (if (identical? x ::unbound) (.unbindRoot v) (.bindRoot v x))
+    (when mac (.setMacro v))))
+
+(defn- set-method! [^arbace.lang.MultiFn mf k f] (if (nil? f) (.removeMethod mf k) (.addMethod mf k f)))
+
+(defn- snapshot
+  "The runtime's vars' roots and its multimethods' method tables."
+  []
+  (let [vs (runtime-vars)
+        roots (java.util.IdentityHashMap.)]
+    (doseq [v vs] (.put roots v (root-of v)))
+    {:roots roots
+     :mfs (vec (for [^arbace.lang.Var v vs :let [r (root-of v)] :when (instance? arbace.lang.MultiFn r)]
+                 [r (var-name v) (.getMethodTable ^arbace.lang.MultiFn r)]))}))
+
+(defn- capture!
+  "What changed since snap, put back as it was: {NAME {:value V :get G :set S}}, a runtime var's root by the var's name, a
+  runtime multimethod's method by NAME@DISPATCH (nil: none); a var the run interned, unmapped (:new true)."
+  [snap]
+  (let [^java.util.IdentityHashMap roots (:roots snap)
+        vr (vec (for [^arbace.lang.Var v (runtime-vars)
+                      :let [known (.containsKey roots v) old (.get roots v) new (root-of v)]
+                      :when (or (not known) (not (identical? old new)))]
+                  (if known
+                    (do (set-root! v old) [(var-name v) {:value new :get #(root-of v) :set #(set-root! v %)}])
+                    (do (ns-unmap (.-ns v) (.-sym v)) [(var-name v) {:value new :new true :get (constantly ::missing) :set (fn [_])}]))))
+        mr (vec (for [[^arbace.lang.MultiFn mf nm old] (distinct (:mfs snap))
+                      :let [new (.getMethodTable mf)]
+                      :when (not (identical? old new))
+                      k (distinct (concat (keys old) (keys new)))
+                      :let [a (get old k) b (get new k)]
+                      :when (not (identical? a b))]
+                  [(str nm "@" (pr-str k)) {:value b :mf mf :k k :old a}]))]
+    (doseq [[_ {:keys [mf k old]}] mr] (set-method! mf k old))
+    (into {} (concat vr (for [[nm {:keys [mf k] :as e}] mr]
+                          [nm (assoc (dissoc e :mf :k :old) :get #(get (.getMethodTable ^arbace.lang.MultiFn mf) k) :set #(set-method! mf k %))])))))
+
+(defn- protocol? [x] (and (map? x) (contains? x :on-interface) (contains? x :sigs)))
+
+(defn- add-outside-impls!
+  "Each protocol the unit defines (a global's root) given the implementations the loads of other namespaces add to the
+  runtime's protocol of its name (an implementation whose fns' classes are another namespace's), in the runtime's order, as
+  their later loads add them; its methods then built again (-reset-methods), as extend builds them (CR9-33)."
+  [ns-sym globals]
+  (let [prefix (str (namespace-munge ns-sym) "$")]
+    (doseq [[nm ^arbace.lang.Var pv] globals
+            :let [p (root-of pv) rv (find-var (symbol nm)) rp (when rv (root-of rv))]
+            :when (and (protocol? p) (protocol? rp))
+            :let [outside (filter (fn [[_ ms]] (some (fn [[_ f]] (not (.startsWith (.getName (class f)) prefix))) ms)) (:impls rp))]
+            :when (seq outside)]
+      (.bindRoot pv (update p :impls (fn [im] (reduce (fn [m [c ms]] (assoc m c ms)) (or im {}) outside))))
+      (arbace.core/-reset-methods (.getRawRoot pv)))))
+
+(defn- run-side
+  "A unit loaded by load (its text to {:forms [THUNK ...] :globals {NAME VAR}}) and run with *ns* its namespace, as the load
+  binds it, what it prints kept: {:globals {NAME VALUE} :effects {NAME {:value :get :set}} :printed TEXT}, or the refusal's or
+  failure's message."
+  [ns-sym load t]
   (try
-    (let [lu (cj/load-unit root t :private)]
-      (cj/run-unit lu)
-      (into {} (for [[nm _] (:globals lu)] [nm (cj/global lu nm)])))
+    (let [lu (load t)
+          snap (snapshot)
+          ;; *out* a stream's writer, as the load's is (arbace.test's *test-out* keeps it), what it gets kept
+          bs (java.io.ByteArrayOutputStream.)
+          w (java.io.OutputStreamWriter. bs)
+          err (try (binding [*ns* (the-ns ns-sym) *out* w *err* w]
+                     (doseq [f (:forms lu)] (f))
+                     (add-outside-impls! ns-sym (:globals lu)))
+                   nil
+                   (catch Throwable e e))
+          ;; the globals' values before the runtime's are put back (a dynamic global is the runtime's var, CR9-37)
+          gs (into {} (for [[nm ^arbace.lang.Var v] (:globals lu)] [nm (.getRawRoot v)]))
+          eff (capture! snap)]
+      (when err (throw err))
+      (.flush w)
+      {:globals gs :effects eff :printed (String. (.toByteArray bs) "UTF-8")})
     (catch Throwable e (str (.getName (class e)) ": " (.getMessage e)))))
 
-(defn- outcomes
-  "The probes' outcomes on roots (NAME to value): a vector, one text a probe."
-  [roots probes]
-  (mapv (fn [[nm args]]
-          (let [v (get roots nm ::missing)]
-            (cond (= v ::missing) "T missing"
-                  (nil? args) (canon v)
-                  :else (outcome v args))))
-        probes))
+(defn- twin-load
+  "The twin's load-unit (arbace.kernel.corejrt-go/load-unit, which the twin's executable interns), nil in any other."
+  []
+  (when-let [n (find-ns 'arbace.kernel.corejrt-go)]
+    (some-> (ns-resolve n 'load-unit) deref)))
 
-(defn- diff-count [probes c2j core]
+;; ---------------------------------------------------------------------------------------------------------------
+;; a side's values: its forms', its effects', and their methods
+
+(defn- expand
+  "Values {NAME value} with each multimethod's methods (NAME@DISPATCH) and each protocol's implementations
+  (NAME@CLASS#METHOD) as values of their own."
+  [vals]
+  (into vals
+        (mapcat (fn [[nm x]]
+                  (cond (instance? arbace.lang.MultiFn x)
+                        (for [[k f] (.getMethodTable ^arbace.lang.MultiFn x)] [(str nm "@" (pr-str k)) f])
+                        (protocol? x)
+                        (for [[c ms] (:impls x) [mk f] ms]
+                          [(str nm "@" (if (class? c) (.getName ^Class c) (pr-str c)) "#" (name mk)) f])
+                        :else nil))
+                vals)))
+
+(defn- side-values
+  "A side's values: its globals', its effects' and their methods; an effect a multimethod's method its own (the runtime's
+  multimethod has its methods back, the run's are the effects)."
+  [run]
+  (let [ev (into {} (for [[nm e] (:effects run)] [nm (:value e)]))]
+    (merge (expand (merge (:globals run) ev)) ev)))
+
+;; a multimethod's methods take its dispatch fn's arguments, which no :arglists names
+(def method-arglists
+  {"arbace.core/print-method" '([x writer]) "arbace.core/print-dup" '([x writer]) "arbace.test/report" '([m])
+   "arbace.test/assert-expr" '([msg form]) "arbace.test/use-fixtures" '([fixture-type & args])
+   "arbace.java.io/do-copy" '([input output opts])})
+
+(defn- arglists-of
+  "[ARGLISTS MACRO?] of probe target nm: a var's :arglists, a multimethod's or its method's method-arglists, a protocol
+  implementation's signature's (from vals, c2j's)."
+  [nm vals]
+  (let [[base sub] (let [i (.indexOf ^String nm "@")] (if (neg? i) [nm nil] [(subs nm 0 i) (subs nm (inc i))]))
+        v (try (find-var (symbol base)) (catch Throwable _ nil))
+        bv (get vals base)]
+    (cond
+      (and sub (protocol? bv)) [(:arglists (get (:sigs bv) (keyword (subs sub (inc (.lastIndexOf ^String sub "#")))))) false]
+      (or sub (instance? arbace.lang.MultiFn bv)) [(get method-arglists base) false]
+      (and v (:arglists (meta v))) [(:arglists (meta v)) (boolean (:macro (meta v)))]
+      ;; a fn no :arglists names (a def of a fn value): one to three arguments
+      :else ['([a] [a b] [a b c]) false])))
+
+(defn- probe-target? [x] (or (fn? x) (instance? arbace.lang.MultiFn x)))
+
+(defn- outcomes
+  "The probes' outcomes on vals (NAME to value): a vector, one text a probe."
+  [vals probes]
+  (clear-cwd!)
+  ;; *ns* a namespace made anew for each side's run: a probe that changes the current namespace (arbace.test's add-ns-meta,
+  ;; use-fixtures) starts from the same one on both sides
+  (when (find-ns 'cr9.probe) (remove-ns 'cr9.probe))
+  (binding [*ns* (create-ns 'cr9.probe)]
+    (mapv (fn [[nm args]]
+            (let [v (get vals nm ::missing)]
+              (cond (= v ::missing) "T missing"
+                    (nil? args) (renumber (canon v))
+                    :else (outcome v args))))
+          probes)))
+
+(defn- unstacked
+  "Outcome text t without what the stack it reads gives (CR9-37): the frames a printed trace lists (`    C.m (F:L)`), an
+  #error's frames ([C m \"F\" L]), a report's position in a source of Arbace's own (`(AFn.ae:100)`), file-position's vector;
+  the stack is the evaluator's on the core, compiled code's on c2j's."
+  ^String [^String t]
+  (-> t
+      (str/replace #"\\n +[\w$.#<>-]+\.[\w$#<>-]+ \([^()\\]*\)" "")
+      (str/replace #"\[[\w$.#<>-]+ [\w$#<>-]+ \\\"[^\"\\]*\\\" -?\d+\]" "[frame]")
+      (str/replace #"(\[frame\](\\n|\s)*)+" "[frames]")
+      (str/replace #"\(\w+\.ae:-?\d+\)" "(FILE:LINE)")
+      (str/replace #"PersistentVector\(java\.lang\.String:\"\w+\.ae\" I -?\d+\)" "PersistentVector(FILE LINE)")
+      ;; numbered again: the frames taken out had numbers of their own
+      (as-> u (let [m (atom {})
+                    id (fn [d] (or (@m d) (let [k (str "#" (inc (count @m)))] (swap! m assoc d k) k)))]
+                (str/replace u #"(__|--)#([0-9]+)" (fn [[_ sep d]] (str sep (id d))))))))
+
+(defn- diff-count
+  "The probes' outcomes compared: {:per {NAME [EQUAL DIFFERENT]} :diffs [[NAME A B ARGS] ...] :stack {NAME N}}, a probe whose
+  outcomes are the same but for the stack they read (unstacked) equal and counted in :stack (CR9-37)."
+  [probes c2j core]
   (reduce (fn [acc [[nm args] a b]]
-            (let [ok (same? nm a b)]
-              (-> acc (update-in [:per nm] (fnil update [0 0]) (if ok 0 1) inc)
-                  (cond-> (not ok) (update :diffs conj [nm a b args])))))
-          {:per (sorted-map) :diffs []}
+            (let [ok (same? nm a b)
+                  st (and (not ok) (= (unstacked a) (unstacked b)))]
+              (-> acc (update-in [:per nm] (fnil update [0 0]) (if (or ok st) 0 1) inc)
+                  (cond-> st (update-in [:stack nm] (fnil inc 0)))
+                  (cond-> (not (or ok st)) (update :diffs conj [nm a b args])))))
+          {:per (sorted-map) :diffs [] :stack (sorted-map)}
           (map (fn [[nm args] a b] [[nm args] a b]) probes c2j core)))
 
-(defn check [root ns-sym test out pin]
+(defn- bench
+  "The probes run on each evaluator's values (NAME to value), rounds interleaved: {EVALUATOR least-ms}."
+  [evals probes rounds]
+  (reduce (fn [acc _]
+            (reduce (fn [acc [k vals]]
+                      (let [t (System/nanoTime)
+                            _ (outcomes vals probes)
+                            ms (/ (double (- (System/nanoTime) t)) 1e6)]
+                        (update acc k #(if % (min % ms) ms))))
+                    acc evals))
+          {} (range rounds)))
+
+;; probes beyond the grid, by namespace: [NAME [ARG ...]] (an argument made anew per call by fresh)
+(def ^:private writer (fresh "writer" #(java.io.StringWriter.)))
+
+(def ^:private instant-texts
+  ["1970-01-01T00:00:00Z" "2026-12-17T20:30:15.123-05:00" "1985-04-12T23:20:50.52Z" "1985" "1985-04" "1985-04-12T23"
+   "1985-04-12T23:20" "2000-02-29T23:59:60.999999999+14:00" "1999-02-29T00:00:00Z" "1937-01-01T12:00:27.87+00:20"
+   "1582-10-10T00:00:00Z" "0001-01-01T00:00:00.000000001Z" "2026-13-01T00:00:00Z" "2026-12-17T24:00:00Z" "not a date" ""])
+
+(def ^:private instant-millis [0 -1 1 1765000000123 -62135596800000 253402300799999 951782400000 -12219292800001])
+
+(defn- instant-probes []
+  (let [i "arbace.instant/" c "arbace.core/"
+        dates (map #(java.util.Date. (long %)) instant-millis)
+        cals (for [ms instant-millis z ["GMT" "GMT+05:30" "GMT-08:00"]]
+               (fresh (str "calendar " ms " " z) #(doto (java.util.GregorianCalendar. (java.util.TimeZone/getTimeZone ^String z))
+                                                    (.setTimeInMillis (long ms)))))
+        stamps (for [ms instant-millis n [0 1 123456789 999999999]] (doto (java.sql.Timestamp. (long ms)) (.setNanos (int n))))
+        fields [[2026 12 17 20 30 15 123000000 -1 5 0] [1970 1 1 0 0 0 0 0 0 0] [1 1 1 0 0 0 1 1 14 0]
+                [2000 2 29 23 59 60 999999999 1 0 20] [1582 10 10 0 0 0 0 0 0 0] [-1 1 1 0 0 0 0 0 0 0]]]
+    (concat
+      (for [t instant-texts nm ["read-instant-date" "read-instant-calendar" "read-instant-timestamp"]] [(str i nm) [t]])
+      (for [t instant-texts] [(str i "parse-timestamp") [vector t]])
+      (for [f fields nm ["construct-date" "construct-calendar" "construct-timestamp"]] [(str i nm) f])
+      (for [f fields] [(str i "validated") [vector]])
+      (for [[y m d] (map #(take 3 %) fields) lp [true false]] [(str i "days-in-month") [m lp]])
+      (for [[y m d] (map #(take 3 %) fields)] [(str i "civil->days") [y m d]])
+      (for [n [0 -1 1 719468 -719468 2932896 -2932897 100000000]] [(str i "days->civil") [n]])
+      (for [y [1600 1700 1900 2000 2024 2026 -4]] [(str i "leap-year?") [y]])
+      (for [x dates mm ["print-method" "print-dup"]] [(str c mm "@java.util.Date") [x writer]])
+      (for [x cals mm ["print-method" "print-dup"]] [(str c mm "@java.util.Calendar") [x writer]])
+      (for [x stamps mm ["print-method" "print-dup"]] [(str c mm "@java.sql.Timestamp") [x writer]])
+      (for [x dates] [(str i "print-date") [x writer]])
+      (for [x cals] [(str i "print-calendar") [x writer]])
+      (for [x stamps] [(str i "print-timestamp") [x writer]]))))
+
+(def ^:private uuid-texts
+  ["00000000-0000-0000-0000-000000000000" "f81d4fae-7dec-11d0-a765-00a0c91e6bf6" "F81D4FAE-7DEC-11D0-A765-00A0C91E6BF6"
+   "ffffffff-ffff-ffff-ffff-ffffffffffff" "1-2-3-4-5" "f81d4fae7dec11d0a76500a0c91e6bf6" "f81d4fae-7dec-11d0-a765" "" "zz"])
+
+(defn- uuid-probes []
+  (let [us (keep #(try (java.util.UUID/fromString ^String %) (catch Throwable _ nil)) uuid-texts)]
+    (concat
+      (for [t (concat uuid-texts [nil :k 42 'sym])] ["arbace.uuid/default-uuid-reader" [t]])
+      (for [u us mm ["print-method" "print-dup"]] [(str "arbace.core/" mm "@java.util.UUID") [u writer]]))))
+
+(defn- io-probes []
+  (let [i "arbace.java.io/"
+        bais (fn [^String t] (fresh (str "bytes in " t) #(java.io.ByteArrayInputStream. (.getBytes t "UTF-8"))))
+        reader (fn [^String t] (fresh (str "reader " t) #(java.io.StringReader. t)))
+        baos (fresh "bytes out" #(java.io.ByteArrayOutputStream.))
+        coerce [nil "a/b" "file:/x/y" "file:/a%20b/c%E2%82%AC" "http://h/p" (java.io.File. "a") (java.io.File. "/a/b")
+                (java.net.URL. "file:/tmp/a%20b") (java.net.URL. "http://h/p") (java.net.URI. "file:/a") (java.net.URI. "http://h/p")
+                42 :k]
+        ins (fn [] [(bais "abc\u20ac") (reader "line1\nline2") (.getBytes "xyz" "UTF-8") (char-array "chars") "in.txt"
+                    (java.io.File. "in.txt") "text" nil 42])
+        outs [baos writer "out.txt" (java.io.File. "out2.txt") nil]]
+    (concat
+      [[(str i "copy") ["hello\nworld \u20ac" (java.io.File. "in.txt")]]]
+      (for [x coerce nm ["as-file" "as-url"]] [(str i nm) [x]])
+      (for [x ["a%20b" "%E2%82%AC" "%zz" "plain" "%" "a+b" ""]] [(str i "escaped-utf8-urlstring->str") [x]])
+      (for [x ["a" "/a" (java.io.File. "x/y") "../z" "a/../../b" nil]] [(str i "as-relative-path") [x]])
+      (for [xs [["a"] ["a" "b"] ["/a" "b"] [(java.io.File. "a") "b" "c"] ["a" "/b"] ["a" "../b"] [nil "b"]]] [(str i "file") xs])
+      (for [x (ins) o outs] [(str i "copy") [x o]])
+      (for [x (ins) o outs] [(str i "copy") [x o :encoding "UTF-16" :buffer-size 3]])
+      (for [x (ins) nm ["reader" "input-stream"] opts [[] [:encoding "UTF-8"] [:encoding "no-such"]]] [(str i nm) (into [x] opts)])
+      (for [o outs nm ["writer" "output-stream"] opts [[] [:append true] [:encoding "UTF-16"]]] [(str i nm) (into [o] opts)])
+      (for [opts [{} {:buffer-size 7} {:encoding "UTF-16"} {:append true} nil]
+            nm ["buffer-size" "encoding" "append?"]] [(str i nm) [opts]])
+      [[(str i "make-parents") ["d1/d2/f"]] [(str i "make-parents") ["d1" "d3" "f"]] [(str i "delete-file") ["d1/d2" true]]
+       [(str i "delete-file") ["nope"]] [(str i "delete-file") ["nope" :silently]] [(str i "delete-file") ["out.txt"]]
+       [(str i "copy") [(java.io.File. "out2.txt") writer]] [(str i "resource") ["non/existent"]] [(str i "resource") ["arbace/core.ae"]]])))
+
+(defn- template-probes []
+  (let [t "arbace.template/"
+        argvs ['[x] '[x y] '[] '(x y) '[x :k] '[x x] '[a b c]]
+        exprs ['(+ x y) '[x {y #{x}}] 'x '(f (g x) "y" :x) nil '(let [x 1] (+ x y))]
+        valss [[1 2] [1] [] '[(inc 1) z] [nil false] [1 2 3 4 5] (range 4)]]
+    (concat
+      (for [a argvs e exprs v valss] [(str t "apply-template") [a e v]])
+      ;; an empty argv not: (partition 0 values) is endless, on both sides
+      (for [a argvs :when (seq a) e exprs v valss] [(str t "do-template") (into [nil nil a e] v)]))))
+
+(defn- stacktrace-probes []
+  (let [st "arbace.stacktrace/"
+        el (fn [c m f l] (StackTraceElement. ^String c ^String m ^String f (int l)))
+        els [(el "arbace.core$eval12$fn__13" "invoke" "core.ae" 42) (el "java.lang.Thread" "run" nil -1)
+             (el "user$f" "invokeStatic" "NO_SOURCE_FILE" 1) (el "a.B" "c" "B.java" -2) (el "x$y$z__99" "doInvoke" "x.ae" 0)]
+        traced (fn [^Throwable t n] (doto t (.setStackTrace (into-array StackTraceElement (take n (cycle els))))))
+        ts [(traced (RuntimeException. "plain") 3)
+            (traced (ex-info "with data" {:a 1 :b [2 3]} (traced (IllegalStateException. "inner") 2)) 4)
+            (traced (Exception. "outer" (traced (Exception. "middle" (traced (ArithmeticException. "root") 1)) 2)) 5)
+            (traced (Error. (str nil)) 0) (traced (ex-info "" {}) 1) (traced (AssertionError. "no trace") 0)]]
+    (concat
+      (for [t ts] [(str st "root-cause") [t]])
+      (for [t ts] [(str st "print-throwable") [t]])
+      (for [e els] [(str st "print-trace-element") [e]])
+      (for [t ts n [nil 0 1 2 10]] [(str st "print-stack-trace") (if n [t n] [t])])
+      (for [t ts n [nil 0 1 2 10]] [(str st "print-cause-trace") (if n [t n] [t])]))))
+
+(defn- extra-probes [ns-sym]
+  (case (str ns-sym)
+    "arbace.stacktrace" (stacktrace-probes)
+    "arbace.template" (template-probes)
+    "arbace.java.io" (io-probes)
+    "arbace.instant" (instant-probes)
+    "arbace.uuid" (uuid-probes)
+    []))
+
+(defn check [root ns-sym test out pin & flags]
   (let [t0 (System/currentTimeMillis)
-        test (when-not (= test "-") test)
+        flags (set flags)
+        tests (when-not (= test "-") (str/split test #","))
+        pins (when-not (= pin "-") (str/split pin #","))
+        tload (when (flags "--twin") (or (twin-load) (refuse "--twin: the twin is not in this executable (arbace.kernel.corejrt-go/load-unit; bin/core-kernel corejrt-build, run as ARBACE_HOST_EXE)")))
         u (binding [cl/*src-root* (when (= ns-sym 'cr9.sample) (str root "/test/core/clojure"))] (cl/lower-ns root ns-sym))
+        uop (first (filter #(and (k/op? %) (= 'unit.clojure (k/op-name %))) (:forms u)))
+        refused (vec (:refused (:attrs (k/op-opts uop))))
+        u (dissoc u :refused-msgs)
         t (k/print-unit u)
         p (cl/judge-unit root t)
         _ (when p (refuse "the unit: " p))
@@ -236,82 +648,138 @@
         names (vec (distinct (for [[_ o] (k/all-ops (:forms u)) :when (= 'unit.global-set (k/op-name o))]
                                (:name (:attrs (k/op-opts o))))))
         vs (mapv (fn [nm] [nm (or (find-var (symbol nm)) (refuse "no c2j var " nm))]) names)
-        fvs (filterv (fn [[_ v]] (fn? @v)) vs)
         style (if (= ns-sym 'arbace.math) :math :generic)
-        core (core-roots root t)
-        _ (when (string? core) (refuse "the core's unit: " core))
-        ;; the test file loaded once, the vars without :inline; its tests run on c2j's roots (each call recorded), then
-        ;; on the core's
+        load-core (fn [t] (cj/load-unit root t :private))
+        core-run (run-side ns-sym load-core t)
+        _ (when (string? core-run) (refuse "the core's unit: " core-run))
+        twin-run (when tload (run-side ns-sym (fn [t] (tload t :private)) t))
+        _ (when (string? twin-run) (refuse "the twin's unit: " twin-run))
+        ;; the settable entries: the unit's vars (c2j's, their roots) and what the run changed in the runtime
+        effects (into (sorted-map) (:effects core-run))
+        settable (merge (into {} (for [[nm ^arbace.lang.Var v] vs] [nm {:get #(root-of v) :set #(set-root! v %)}]))
+                        (into {} (for [[nm e] effects :when (not (contains? (set names) nm))] [nm (select-keys e [:get :set])])))
+        c2j-vals (expand (into {} (for [[nm {g :get}] settable] [nm (g)])))
+        core (side-values core-run)
+        twin (when twin-run (side-values twin-run))
+        ;; the test files, loaded and run on c2j's values (each call of a fn recorded), then on the core's
         recorded (atom [])
-        [tests-c2j tests-core tns]
-        (without-inline vs
-          #(let [tns (when test (load-test-file test))
-                 tc (if-not tns {} (with-roots fvs (fn [nm f] (fn [& args] (swap! recorded conj [nm (vec args)]) (apply f args)))
-                      (fn [] (run-tests-of tns))))
-                 tk (if-not tns {} (with-roots fvs (fn [nm _] (get core nm)) (fn [] (run-tests-of tns))))]
-             [tc tk tns]))
-        grid (vec (for [[nm v] vs
-                        args (if (fn? @v) (grid-of style nm v) [nil])]
+        rec-vals (into {} (for [[nm x] c2j-vals :when (contains? settable nm)]
+                            [nm (if (fn? x) (fn [& args] (swap! recorded conj [nm (vec args)]) (apply x args)) x)]))
+        on (fn [vals] (if-not tests {} (without-inline vs #(with-values settable vals (fn [] (run-test-files tests))))))
+        tests-c2j (on rec-vals)
+        tests-core (on core)
+        tests-twin (when twin (on twin))
+        ;; the probes: each target's grid, the extra ones, the test files' calls; a value's form its value
+        order (vec (distinct (concat names (keys effects) (sort (remove (set (concat names (keys effects))) (distinct (concat (keys c2j-vals) (keys core))))))))
+        grid (vec (for [nm order
+                        :let [x (get c2j-vals nm ::missing)
+                              [al mac] (arglists-of nm c2j-vals)]
+                        args (if (probe-target? x) (grid-of style nm al mac) [nil])]
                     [nm args]))
         pkey (fn [[nm args]] [nm (when args (mapv arg-key args))])
-        probes (loop [ps (concat grid @recorded) seen #{} acc []]
+        probes (loop [ps (concat grid (extra-probes ns-sym) @recorded) seen #{} acc []]
                  (if-let [[q & more] (seq ps)]
                    (let [kk (pkey q)] (if (seen kk) (recur more seen acc) (recur more (conj seen kk) (conj acc q))))
                    acc))
         n-grid (count (distinct (map pkey grid)))
-        c2j-out (outcomes (into {} (for [[nm v] vs] [nm @v])) probes)
+        c2j-out (outcomes c2j-vals probes)
         core-out (outcomes core probes)
-        {:keys [per diffs]} (diff-count probes c2j-out core-out)
+        twin-out (when twin (outcomes twin probes))
+        {:keys [per diffs stack]} (diff-count probes c2j-out core-out)
         fails (atom 0)
         say (fn [ok msg] (when-not ok (swap! fails inc)) (println (str "   " (if ok "ok  " "FAIL") " " msg)))
         sum (fn [ts kk] (reduce + (map kk (vals ts))))
-        rec (when pin (:record (read-string (slurp pin))))
-        ;; the reference: c2j's compiled namespace; the sample's, the closure compiler's load of its source
+        recs (for [p pins] (:record (read-string (slurp p))))
         refn (if (= ns-sym 'cr9.sample) "the closure compiler's" "c2j's")]
-    (println (str "core.clojure " ns-sym ": the unit " (count names) " forms (" (count t) " bytes, "
-                  (get-in u [:header :next-id]) " ids), judged; " (count probes) " probes (" n-grid " of the grid, "
-                  (- (count probes) n-grid) " more of the test file's " (count @recorded) " calls)"))
-    (spit (str out "/forms.txt") (apply str (for [[nm _] vs :let [[e d] (per nm [0 0])]] (str nm "\t" e " equal\t" d " different\n"))))
+    (println (str "core.clojure " ns-sym ": the unit " (count (:regions (k/op-opts uop))) " forms lowered, " (count refused) " refused"
+                  (when (seq refused) (str " (" (apply str (interpose ", " (for [[c n] (sort (frequencies (map #(nth % 2) refused)))] (str n " " c)))) ")"))
+                  ", " (count names) " vars, " (count effects) " effects on the runtime (" (count t) " bytes, "
+                  (get-in u [:header :next-id]) " ids), judged; " (count order) " targets, " (count probes) " probes (" n-grid " of the grid, "
+                  (- (count probes) n-grid) " more of the extra ones and the test files' " (count @recorded) " calls)"))
+    (doseq [[i h c] refused] (println (str "        refused: form " i " (" h "): " c)))
+    (when (seq (:printed core-run))
+      (let [ls (str/split-lines (:printed core-run))]
+        (println (str "        the core's run printed " (count ls) " lines (c2j's load prints them not: its vars were new), first: " (first ls)))))
+    (spit (str out "/forms.txt") (apply str (for [nm order :let [[e d] (per nm [0 0])]] (str nm "\t" e " equal\t" d " different\n"))))
     (spit (str out "/diffs.txt") (apply str (for [[nm a b args] diffs] (str nm " " (pr-str (mapv canon args)) "\n  c2j  " a "\n  core " b "\n"))))
-    (doseq [[nm _] vs]
+    (when (seq stack)
+      (println (str "        of them equal but for the stack they read (class stack, CR9-37): " (reduce + (vals stack)) " ("
+                    (apply str (interpose ", " (for [[nm n] stack] (str nm " " n)))) ")")))
+    (doseq [nm order]
       (let [[e d] (per nm [0 0])]
         (when (or (pos? d) (zero? (+ e d))) (say false (str nm ": " e " equal, " d " different")))))
-    (say (and (empty? diffs) (= (set (keys per)) (set names)))
-         (str (count per) " forms of " (count vs) ", " (reduce + (map first (vals per))) " probes equal to " refn ", "
-              (reduce + (map second (vals per))) " different (each form's: forms.txt, from "
+    (say (and (empty? diffs) (= (set (keys per)) (set order)))
+         (str (count per) " targets of " (count order) ", " (reduce + (map first (vals per))) " probes equal to " refn ", "
+              (reduce + (map second (vals per))) " different (each target's: forms.txt, from "
               (apply min (map #(reduce + %) (vals per))) " to " (apply max (map #(reduce + %) (vals per))) " probes)"))
     (doseq [[nm a b] (take 5 diffs)] (println (str "        " nm ": c2j " a ", core " b)))
-    (when test (say (= tests-core tests-c2j)
-         (str "the test file on the core's vars: " (count tests-core) " tests, " (sum tests-core :pass) " pass, "
+    (when tests (say (= tests-core tests-c2j)
+         (str "the test files on the core's vars: " (count tests-core) " tests, " (sum tests-core :pass) " pass, "
               (sum tests-core :fail) " fail, " (sum tests-core :error) " error; on c2j's: " (count tests-c2j) ", "
               (sum tests-c2j :pass) ", " (sum tests-c2j :fail) ", " (sum tests-c2j :error) "; each test's verdict "
               (if (= tests-core tests-c2j) "the same" "NOT the same"))))
     (doseq [[tn r] tests-core :when (not= r (tests-c2j tn))] (println (str "        " tn ": core " r ", c2j " (tests-c2j tn))))
-    (when rec
-      (let [got {:test (count tests-core) :pass (sum tests-core :pass) :fail (sum tests-core :fail) :error (sum tests-core :error)}]
-        (say (= rec got) (str "the test file's record " (pr-str rec) ": the core's " (if (= rec got) "the same" (pr-str got))))))
+    (when tests (spit (str out "/tests.edn") (with-out-str (doseq [[tn r] tests-c2j] (prn tn r (tests-core tn))))))
+    (when (seq recs)
+      (let [tnss (for [tf tests] (test-ns-name (renamed tf)))]
+        (doseq [[tns rec] (map vector tnss recs)]
+          (let [mine (into {} (filter #(.startsWith ^String (key %) (str tns "/")) tests-core))
+                got {:test (sum mine :test) :pass (sum mine :pass) :fail (sum mine :fail) :error (sum mine :error)}]
+            (say (= rec got) (str "the test file " tns "'s record " (pr-str rec) ": the core's " (if (= rec got) "the same" (pr-str got))))))))
+    ;; the twin: its outcomes corejrt.ae's and the reference's, probe by probe; the test files' verdicts on its values
+    (when twin
+      (let [tk (diff-count probes core-out twin-out)
+            tc (diff-count probes c2j-out twin-out)
+            eq (fn [{:keys [per]}] (reduce + (map first (vals per))))]
+        (spit (str out "/diffs-twin.txt")
+              (apply str (for [[nm a b args] (:diffs tc)] (str nm " " (pr-str (mapv canon args)) "\n  ref  " a "\n  twin " b "\n"))))
+        (say (and (empty? (:diffs tk)) (= (set (keys (:per tk))) (set order)))
+             (str "the twin: " (count (:per tk)) " targets, " (eq tk) " probes equal to corejrt.ae's, " (count (:diffs tk)) " different"))
+        (doseq [[nm a b] (take 5 (:diffs tk))] (println (str "        " nm ": corejrt.ae " a ", twin " b)))
+        (say (empty? (:diffs tc))
+             (str "the twin: " (eq tc) " probes equal to " refn ", " (count (:diffs tc)) " different (diffs-twin.txt)"))
+        (doseq [[nm a b] (take 5 (:diffs tc))] (println (str "        " nm ": " refn " " a ", twin " b)))
+        (when tests
+          (say (= tests-twin tests-c2j)
+               (str "the test files on the twin's vars: " (count tests-twin) " tests, " (sum tests-twin :pass) " pass, "
+                    (sum tests-twin :fail) " fail, " (sum tests-twin :error) " error; each test's verdict "
+                    (if (= tests-twin tests-c2j) "c2j's" "NOT c2j's") (when (= tests-twin tests-core) ", and corejrt.ae's")))
+          (doseq [[tn r] tests-twin :when (not= r (tests-c2j tn))] (println (str "        " tn ": twin " r ", c2j " (tests-c2j tn)))))))
     ;; the controls
-    (doseq [[cname what :as c] (get controls (str ns-sym))]
-      (let [ct (control-text t c)
-            croots (core-roots root ct)]
-        (if (string? croots)
-          (say false (str "control " what ": its unit refused: " croots))
-          (let [dd (:diffs (diff-count probes c2j-out (outcomes croots probes)))
-                ts (if-not tns {} (without-inline vs #(with-roots fvs (fn [nm _] (get croots nm)) (fn [] (run-tests-of tns)))))
-                moved (sort (for [[tn r] ts :when (not= r (tests-c2j tn))] tn))]
-            (say (boolean (and (seq dd) (or (seq moved) (not tns))))
-                 (str "control " what ": " (if (seq dd) (str "found, " (count dd) " probes differ, first "
-                                                             (let [[n a b] (first dd)] (str n " c2j " a " core " b)))
-                                               "NOT found")
-                      (if tns (str "; the test file: " (count moved) " tests' verdicts moved") "")
-                      (when (seq moved) (str " (" (apply str (interpose " " (take 4 moved))) (when (< 4 (count moved)) " ...") ")"))))))))
+    (let [control (fn [what label run]
+                    (if (string? run)
+                      (say false (str "control " what label ": its unit refused: " run))
+                      (let [cvals (side-values run)
+                            set2 (merge settable (into {} (for [[nm e] (:effects run) :when (not (contains? settable nm))] [nm (select-keys e [:get :set])])))
+                            dd (:diffs (diff-count probes c2j-out (outcomes cvals probes)))
+                            ts (if-not tests {} (without-inline vs #(with-values set2 cvals (fn [] (run-test-files tests)))))
+                            moved (sort (for [[tn r] ts :when (not= r (tests-c2j tn))] tn))]
+                        (say (boolean (and (seq dd) (or (seq moved) (not tests))))
+                             (str "control " what label ": " (if (seq dd) (str "found, " (count dd) " probes differ, first "
+                                                                              (let [[n a b] (first dd)] (str n " c2j " a " core " b)))
+                                                                "NOT found")
+                                  (if tests (str "; the test files: " (count moved) " tests' verdicts moved") "")
+                                  (when (seq moved) (str " (" (apply str (interpose " " (take 4 moved))) (when (< 4 (count moved)) " ...") ")")))))))]
+      (doseq [[cname what :as c] (get controls (str ns-sym))]
+        (let [ct (control-text t c)]
+          (control what "" (run-side ns-sym load-core ct))
+          (when tload (control what " on the twin" (run-side ns-sym (fn [t] (tload t :private)) ct))))))
+    ;; the speed: the probes on c2j's values (the reference's), corejrt.ae's and the twin's
+    (when (flags "--bench")
+      (let [b (bench (cond-> [[:ref c2j-vals] [:core core]] twin (conj [:twin twin])) probes 3)
+            f (fn [x] (format "%.1f" (double x)))]
+        (println (str "core.clojure speed " ns-sym ": " (count probes) " probes, least of 3 interleaved rounds: " refn " "
+                      (f (:ref b)) " ms, corejrt.ae " (f (:core b)) " ms (" (f (/ (:core b) (:ref b))) "x)"
+                      (when twin (str ", the twin " (f (:twin b)) " ms (" (f (/ (:twin b) (:ref b))) "x the reference's, "
+                                      (f (/ (:twin b) (:core b))) "x corejrt.ae's)"))))
+        (spit (str out "/speed.edn") (pr-str (assoc b :ns (str ns-sym) :probes (count probes))))))
     (println (str "core.clojure judge: " ns-sym ": " @fails " failed (" (- (System/currentTimeMillis) t0) " ms)"))
     (zero? @fails)))
 
 (defn -main [& args]
-  (let [[cmd root ns test out pin] args
+  (let [[cmd root ns test out pin & flags] args
         ok (case cmd
-             "check" (check root (symbol ns) test out pin)
-             (do (println "usage: arbace.kernel.clojure-check check ROOT NS TEST OUT PIN") false))]
+             "check" (apply check root (symbol ns) test out (or pin "-") flags)
+             (do (println "usage: arbace.kernel.clojure-check check ROOT NS TEST OUT PIN [--twin] [--bench]") false))]
     (shutdown-agents)
     (System/exit (if ok 0 1))))
