@@ -103,7 +103,8 @@
 #                       is final only when that class file does not store it)
 #
 # Environment: REPR_JAVA_EXE (bin/repr-java's; the source level's javac), JAVAD_EXE (javad on Arbace),
-# JAVAD_THREADS (the decompiler's --thread-count), JAVAD_DECOMPILE_GIB (javad's big-lock declaration, default 16),
+# JAVAD_THREADS (the decompiler's --thread-count), JAVAD_GOMEMLIMIT (javad's Go memory limit, default 30GiB, capped at the
+# gate's admission), JAVAD_DECOMPILE_GIB (javad's big-lock declaration, default 34),
 # JAVAD_DECOMPILE_SLICE (top-level classes per decompiler process; default 0, the module in one), JAVAD_DECOMPILE_TIMEOUT
 # (a decompiler process's wall cap in seconds, default 3600), JAVAD_STANDIN_HEAP
 # (default 6g), JAVAD_STANDIN_PATCHES=0 (the unpatched stand-in), JAVAD_PATCHES_SKIP=NNNN,... (the stand-in without those
@@ -558,9 +559,15 @@ decompile() {
       -p "$s/mods" -m alliin.decompiler/decompiler.main.decompiler.ConsoleDecompiler "${a[@]}" "$in" "$out" > "$log" 2>&1
   else
     local exe; exe=$(javad_exe) || return 1
-    # javad on Arbace's memory over a module is not measured yet: under the big lock (JAVAD_DECOMPILE_GIB, default 16)
-    if [ -n "${ARBACE_HEAVY_HELD:-}" ]; then /usr/bin/time -v timeout "${JAVAD_DECOMPILE_TIMEOUT:-3600}" "$exe" "${a[@]}" "$in" "$out" > "$log" 2>&1
-    else HEAVY_MEM_GIB=${JAVAD_DECOMPILE_GIB:-16} /usr/bin/time -v "$root/bin/heavy-lock" timeout "${JAVAD_DECOMPILE_TIMEOUT:-3600}" "$exe" "${a[@]}" "$in" "$out" > "$log" 2>&1; fi
+    # javad on Arbace's memory over a module, measured (GG5's third clean run, 2026-12-17): with no Go memory limit the collector
+    # let java.base's heap reach 55.7 GB in 53 s (64 threads), and the run's cgroup killed it; under GOMEMLIMIT=30GiB java.base
+    # decompiles whole in 507 s at a 29.9 GB peak, every top-level class written (jdk.compiler: 11.7 GB unbounded, the rest
+    # under 2.2 GB). The limit moves no output: the decompiler's memory bailout rethrows OutOfMemoryError, and jrt throws it only
+    # for an array's or native memory's limit, never for the heap. JAVAD_GOMEMLIMIT (default 30GiB, capped at the gate's
+    # admission by bin/gate-policy mem); the big lock outside the gate (JAVAD_DECOMPILE_GIB, default 34)
+    local gml; gml=${JAVAD_GOMEMLIMIT:-$("$root/bin/gate-policy" mem 30GiB)}
+    if [ -n "${ARBACE_HEAVY_HELD:-}" ]; then GOMEMLIMIT=$gml /usr/bin/time -v timeout "${JAVAD_DECOMPILE_TIMEOUT:-3600}" "$exe" "${a[@]}" "$in" "$out" > "$log" 2>&1
+    else GOMEMLIMIT=$gml HEAVY_MEM_GIB=${JAVAD_DECOMPILE_GIB:-34} /usr/bin/time -v "$root/bin/heavy-lock" timeout "${JAVAD_DECOMPILE_TIMEOUT:-3600}" "$exe" "${a[@]}" "$in" "$out" > "$log" 2>&1; fi
   fi
 }
 # by_id: the decompiler's name in the judgment: javad KEY16, standin (the unpatched stand-in) or standin pSERIES16 (the patched one)
