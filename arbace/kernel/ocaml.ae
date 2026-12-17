@@ -27,6 +27,10 @@
                                 the controls; exit 1 on a failure
   -main judge ROOT OUT LIST     each dump of LIST (ID TAB FILE a line) judged: a row a dump in OUT (ID RESULT CLASS MS DETAIL),
                                 the census in OUT.census, the totals and the refusals by class on stdout; exit 1 on a failure
+  -main lower-list LIST RAW     each dump of LIST (ID TAB DUMP TAB OUT a line) lowered, its unit printed to OUT; RAW a row a
+                                dump (ID OUT ok, or ID - CLASS WHY): slice 2's evaluator's units (bin/lib/core/ocaml-run)
+  -main mutants UNIT CTL DIR    slice 2's controls: CTL's lines (NAME FIND REPLACE WHAT) each write UNIT with FIND's first
+                                occurrence replaced to DIR/NAME.core; a FIND the unit lacks fails
   -main lower FILE              a dump's unit
   -main lift FILE               a unit's Lambda dump"
   (:require [arbace.kernel :as k]
@@ -754,6 +758,34 @@
                             (reduce + (vals @cen)) " operations; " (quot (- (System/nanoTime) t00) 1000000) " ms"))
               (doseq [[[v c] n] (sort-by key @cls)] (println (str "   " (name v) " " (name c) ": " n)))
               (when (pos? (long (:fail @tot 0))) (System/exit 1)))
+    "lower-list" (let [[_ lst raw] args
+                       rows (keep (fn [l] (when-not (str/blank? l) (str/split l #"\t"))) (str/split-lines (slurp lst)))
+                       sb (StringBuilder.) tot (atom {})]
+                   (doseq [[id path out] rows]
+                     (let [form (try (first (k/read-forms (slurp path))) (catch Throwable e (str "read: " (msg e))))
+                           u (cond (string? form) [:not-read form]
+                                   (and (seq? form) (= 'ocaml/error (first form))) [:not-typed (str (nth form 2 ""))]
+                                   :else (try (lower-dump form id)
+                                              (catch Throwable e (if-let [c (:core/ocaml (ex-data e))] [c (msg e)] [:lower (msg e)]))))]
+                       (if (vector? u)
+                         (do (swap! tot update (first u) (fnil inc 0))
+                             (.append sb (str id "\t-\t" (name (first u)) "\t" (second u) "\n")))
+                         (do (spit out (k/print-unit u))
+                             (swap! tot update :ok (fnil inc 0))
+                             (.append sb (str id "\t" out "\tok\t\n"))))))
+                   (spit raw (str sb))
+                   (println (str "core.ocaml lower: " (count rows) " units: " (:ok @tot 0) " lowered"
+                                 (apply str (for [[c n] (sort-by key (dissoc @tot :ok))] (str ", " n " refused " (name c)))))))
+    "mutants" (let [[_ unit ctl dir] args
+                    t (slurp unit)]
+                ;; the run's controls (bin/lib/core/ocaml-run, CR11's slice 2): each line NAME TAB FIND TAB REPLACE TAB DOC, the unit
+                ;; with FIND's first occurrence replaced written to DIR/NAME.core; a FIND the unit lacks is a failure
+                (doseq [l (str/split-lines (slurp ctl)) :when (and (not (str/blank? l)) (not (str/starts-with? l ";")))]
+                  (let [[nm find repl] (str/split l #"\t")
+                        repl (or repl "")]
+                    (when-not (str/includes? t find) (println (str "   FAIL control " nm ": the unit holds no " find)) (System/exit 1))
+                    (spit (str dir "/" nm ".core") (swap1 t find repl)))))
     "lower" (do (print (k/print-unit (lower-dump (first (k/read-forms (slurp (second args)))) (or (nth args 2 nil) (second args))))) (flush))
     "lift" (println (k/pr-data (lift-unit (k/read-unit (slurp (second args))))))
-    (do (println "arbace.kernel.ocaml: sample ROOT | judge ROOT OUT LIST | lower FILE [ID] | lift FILE") (System/exit 2))))
+    (do (println "arbace.kernel.ocaml: sample ROOT | judge ROOT OUT LIST | lower-list LIST RAW | mutants UNIT CONTROLS DIR | lower FILE [ID] | lift FILE")
+        (System/exit 2))))

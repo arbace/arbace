@@ -1,0 +1,252 @@
+# CR11's OCaml slice 2 (queue task 707; doc/core/SPEC.md §23.7), sourced by bin/core-kernel (its $root, $work, $main) for
+# `bin/core-kernel ocaml --run [--stdlib] [--step N] [--from K] [--only LIST] [--reps R] [--record]` and `ocaml-run-sample`.
+#
+# The programs are 703's (bin/lib/core/ocaml): the run corpus's plain programs (bin/oi corpus's .tmp/oi/corpus.tsv, kind run, no
+# flags, libraries, arguments or directives), each typed by the native typer (its Lambda, what oi runs) in a copy of its
+# directory, every Nth from the Kth; --stdlib takes the stdlib's own tests among them (lib-*) and puts every unit of the stdlib on
+# the evaluator as well (each lowered once, keyed: .tmp/core-ocaml/lib). Each dump is lowered into a unit (arbace.kernel.ocaml
+# lower-list), and each program run, interleaved R times (--reps, default 1), by the core's evaluator over oi's machine
+# (bin/lib/core/ocaml-build's oicore, its units in CORE_OCAML_UNITS) and by oi's interpreter (the same driver, CORE_OCAML_UNITS
+# unset), as bin/oi runs a plain program: `oi run LIB UNIT.ae --` in its directory, stdout and stderr in one file, stdin
+# /dev/null, OCAML_RUN_TIMEOUT seconds (default 120). Each run is judged by the test's own verdict (oi's .tmp/oi/own-run-oi.tsv,
+# the .reference's digest and the header's status: oi_check.ae's result-of), and the evaluator's verdict compared with oi's
+# recorded one (test/ocaml/check-oi-native.edn) and with oi's run here: equal, different, or refused (the program's unit not on
+# the evaluator: the lowering's class, effects among them, or the evaluator's), every refusal counted by its class. Rows in
+# $work/ocaml-run/rows.tsv (ID ROW CLASS CORE_VERDICT OI_VERDICT RECORDED CORE_S OI_S DETAIL), the speed in time.tsv (the least
+# of the R runs of each side). --record (the whole corpus, both lists: the main host's) writes
+# test/core/kernel/ocaml-run-results.edn; without it a run is judged against the record when it exists (no recorded equal may
+# turn different).
+
+# ocaml_lib W: the stdlib's units (.tmp/oi/lib/order.txt) lowered once into .tmp/core-ocaml/lib, keyed by the dumps and the
+# lowering; W/lib.list the evaluator's lines (NAME PATH, or NAME - CLASS WHY)
+ocaml_lib() {
+  local w=$1 oi=${OI_DIR:-$root/.tmp/oi} l=$root/.tmp/core-ocaml/lib key u
+  [ -s "$oi/lib/order.txt" ] || { echo "core-kernel ocaml: $oi/lib/order.txt missing (bin/oi stdlib)" >&2; return 1; }
+  key=$({ sha256sum "$root/arbace/kernel/ocaml.ae" "$root/arbace/kernel.ae"; while read -r u; do sha256sum "$oi/lib/$u.ae"; done < "$oi/lib/order.txt"; } |
+        sed 's/ .*//' | sha256sum | cut -c1-64)
+  if [ "$(cat "$l/key" 2>/dev/null)" != "$key" ]; then
+    rm -rf "${l:?}"; mkdir -p "$l"
+    while read -r u; do printf '%s\t%s\t%s\n' "$u" "$oi/lib/$u.ae" "$l/$u.core"; done < "$oi/lib/order.txt" > "$l/lower.in"
+    (cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-2GiB} arbace_tool -m arbace.kernel.ocaml lower-list "$l/lower.in" "$l/units.raw") 2> "$l/lower.err" \
+      || { grep -v 'Reflection warning\|recur arg\|Auto-boxing' "$l/lower.err" >&2; return 1; }
+    printf '%s\n' "$key" > "$l/key"
+  fi
+  cut -f1,2,3,4 "$l/units.raw" | awk -F'\t' '$2 != "-" { print $1 "\t" $2; next } { print }' > "$w/lib.list"
+}
+
+# ocaml_programs W STDLIB STEP FROM ONLY: the programs selected, typed (a dump kept by its source's digest in
+# .tmp/core-ocaml/typed), W/list.tsv (ID UNIT DUMP DIR) and W/nodump.tsv
+ocaml_programs() {
+  local w=$1 stdlib=$2 step=$3 from=$4 only=$5 oi=${OI_DIR:-$root/.tmp/oi} top tests exe id kind flags incs args env base u d t sum
+  top=${OI_TOP:-$root/.tmp/repr-ocaml/ocaml-5.5.0}; tests=$top/testsuite/tests
+  [ -s "$oi/corpus.tsv" ] || { echo "core-kernel ocaml: $oi/corpus.tsv missing (bin/oi corpus)" >&2; return 1; }
+  [ -d "$oi/stdlib-native-build" ] || { echo "core-kernel ocaml: $oi/stdlib-native-build missing (bin/oi stdlib)" >&2; return 1; }
+  [ -d "$tests" ] || { echo "core-kernel ocaml: $tests missing (bin/repr-ocaml corpus fetch)" >&2; return 1; }
+  . "$root/bin/lib/host.bash"; exe=$(arbace_host_exe) || return 1
+  awk -F'\t' '$2 == "run" && $3 == "" && $4 == "" && $5 == "" && $6 == ""' "$oi/corpus.tsv" | LC_ALL=C sort -t "$(printf '\t')" -k1,1 |
+    awk -F'\t' -v l="$stdlib" '!l || $1 ~ /^lib-/' |
+    if [ -n "$only" ]; then awk -F'\t' 'NR == FNR { if ($0 !~ /^#/) want[$1] = 1; next } $1 in want' "$only" -; else cat; fi |
+    awk -v s="$step" -v f="$from" 'NR - 1 >= f && (NR - 1 - f) % s == 0' > "$w/programs.tsv"
+  : > "$w/list.tsv"; : > "$w/nodump.tsv"
+  while IFS=$'\t' read -r id kind flags incs args env; do
+    base=$(basename "$id"); u=$(echo "${base:0:1}" | tr a-z A-Z)${base:1}
+    [ -f "$tests/$id.ml" ] || { printf '%s\tno-dump\tno source\n' "$id" >> "$w/nodump.tsv"; continue; }
+    sum=$(cat "$tests/$id.ml" "$oi/stdlib-native-build/stdlib.cmi" 2>/dev/null | sha256sum | cut -c1-16)
+    t=$root/.tmp/core-ocaml/typed/$id; d=$w/run/$id; mkdir -p "$t" "$d"
+    if [ "$(cat "$t/sum" 2>/dev/null)" != "$sum" ]; then
+      rm -f "$t"/*; cp "$tests/$id.ml" "$t/"
+      (cd "$t" && ARBACE_PATH=$root GOMEMLIMIT=1500MiB GOMAXPROCS=2 timeout "${OI_TYPER_TIMEOUT:-240}" \
+        "$exe" -m arbace.repr.ocaml.typer lambda --simplify --stdlib "$oi/stdlib-native-build" --file "$base.ml" "$base.ml" > "$u.ae" 2> typer.err) || true
+      printf '%s\n' "$sum" > "$t/sum"
+    fi
+    if [ -s "$t/$u.ae" ] && ! grep -q '^(ocaml/error' "$t/$u.ae"; then
+      cp "$t/$u.ae" "$d/"; cp "$tests/$id.ml" "$d/"
+      printf '%s\t%s\t%s\t%s\n' "$id" "$u" "$d/$u.ae" "$d" >> "$w/list.tsv"
+    else
+      printf '%s\tno-dump\t%s\n' "$id" "$(head -c 200 "$t/$u.ae" "$t/typer.err" 2>/dev/null | grep -v '^==>' | tr '\t\n' '  ' | head -c 160)" >> "$w/nodump.tsv"
+    fi
+  done < "$w/programs.tsv"
+}
+
+# ocaml_verdict OWN ID STATUS OUT: the test's own verdict on a run (oi_check.ae's result-of over OI_OWN): pass, or fail REASON
+ocaml_verdict() {
+  local own=$1 id=$2 st=$3 out=$4 sha bytes
+  sha=$(sha256sum < "$out" | cut -c1-64); bytes=$(wc -c < "$out")
+  awk -F'\t' -v id="$id" -v st="$st" -v sha="$sha" -v b="$bytes" '$1 == id { f = 1
+      if (st == $2 && (sha == $3 || $3 == "*" || ($5 != "" && sha == $5))) print "pass"
+      else if (st != $2) print "fail status " st ", ocamlc " $2
+      else print "fail output differs (" b " bytes, ocamlc " $4 ")"
+      exit }
+    END { if (!f) print "no-own" }' "$own"
+}
+
+# ocaml_one EXE LIB DIR UNIT UNITS OUT: one run of a program (UNITS empty: oi's interpreter alone), its status; the seconds on
+# stdout as "STATUS SECONDS"
+ocaml_one() {
+  local exe=$1 lib=$2 d=$3 u=$4 units=$5 out=$6 cap=${7:-${OCAML_RUN_TIMEOUT:-120}} st=0 t0 t1
+  t0=$(date +%s.%N)
+  # bin/oi's limits: CAP seconds of CPU, four times it of wall time
+  if [ -n "$units" ]; then
+    (cd "$d" && ulimit -t "$cap" && CORE_OCAML_UNITS=$units CORE_OCAML_LOG=$d/core.log GOMEMLIMIT=${OI_GOMEMLIMIT:-1500MiB} \
+       timeout $((4 * cap)) "$exe" run "$lib" "$u.ae" -- < /dev/null > "$out" 2>&1) || st=$?
+  else
+    (cd "$d" && ulimit -t "$cap" && GOMEMLIMIT=${OI_GOMEMLIMIT:-1500MiB} timeout $((4 * cap)) "$exe" run "$lib" "$u.ae" -- < /dev/null > "$out" 2>&1) || st=$?
+  fi
+  case $st in 124|152|137) st=limit ;; esac
+  t1=$(date +%s.%N)
+  echo "$st $(echo "$t1 - $t0" | bc)"
+}
+
+run_ocaml_run() {
+  local stdlib= step=1 from=0 only= reps=1 record= w exe lib oi own id u dump d i r st s cs os cbest obest cv ov rec cls det n cap row
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --stdlib) stdlib=1; shift ;;
+      --step) step=$2; shift 2 ;;
+      --from) from=$2; shift 2 ;;
+      --only) only=$2; shift 2 ;;
+      --reps) reps=$2; shift 2 ;;
+      --record) record=1; shift ;;
+      *) echo "core-kernel ocaml --run: [--stdlib] [--step N] [--from K] [--only LIST] [--reps R] [--record]" >&2; return 2 ;;
+    esac
+  done
+  [ -n "$record" ] && { [ -n "$stdlib" ] || [ "$step" != 1 ] || [ -n "$only" ]; } && { echo "core-kernel ocaml --run: --record runs the whole corpus" >&2; return 2; }
+  oi=${OI_DIR:-$root/.tmp/oi}; own=${OI_OWN:-$oi/own-run-oi.tsv}; lib=$oi/lib
+  [ -s "$own" ] || { echo "core-kernel ocaml --run: $own missing (bin/oi check's own verdicts)" >&2; return 1; }
+  w=$work/ocaml-run; rm -rf "${w:?}"; mkdir -p "$w/run"
+  exe=${CORE_OCAML_EXE:-$root/.tmp/core-ocaml/oicore}
+  [ -n "${CORE_OCAML_EXE:-}" ] || "$root/bin/lib/core/ocaml-build" --ensure || return 1
+  if [ -n "$stdlib" ]; then ocaml_lib "$w" || return 1; else : > "$w/lib.list"; fi
+  ocaml_programs "$w" "$stdlib" "$step" "$from" "$only" || return 1
+  awk -F'\t' '{ print $1 "\t" $3 "\t" $4 "/" $2 ".core" }' "$w/list.tsv" > "$w/lower.in"
+  (cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-2GiB} arbace_tool -m arbace.kernel.ocaml lower-list "$w/lower.in" "$w/units.raw") 2> "$w/lower.err" \
+    || { grep -v 'Reflection warning\|recur arg\|Auto-boxing' "$w/lower.err" >&2; return 1; }
+  rec=$root/test/ocaml/check-oi-native.edn
+  : > "$w/rows.tsv"; printf 'program\tcore_s\toi_s\n' > "$w/time.tsv"
+  while IFS=$'\t' read -r id u dump d; do
+    { grep -v "^$u	" "$w/lib.list"; awk -F'\t' -v id="$id" -v u="$u" 'BEGIN { OFS = "\t" } $1 == id { $1 = u; print }' "$w/units.raw" | cut -f1-4; } > "$d/units.list"
+    cap=$(awk -F'\t' -v id="$id" -v t="${OCAML_RUN_TIMEOUT:-120}" '!/^#/ && $1 == id && $2 + 0 > t { t = $2 + 0 } END { print t }' "$root/test/ocaml/oi-cpu-caps.tsv")
+    cbest=; obest=
+    for i in $(seq 1 "$reps"); do
+      rm -f "$d/core.log"
+      r=$(ocaml_one "$exe" "$lib" "$d" "$u" "$d/units.list" "$d/core.out" "$cap"); cs=${r%% *}; s=${r#* }
+      [ -z "$cbest" ] || [ "$(echo "$s < $cbest" | bc)" = 1 ] && cbest=$s
+      r=$(ocaml_one "$exe" "$lib" "$d" "$u" "" "$d/oi.out" "$cap"); os=${r%% *}; s=${r#* }
+      [ -z "$obest" ] || [ "$(echo "$s < $obest" | bc)" = 1 ] && obest=$s
+    done
+    cv=$(ocaml_verdict "$own" "$id" "$cs" "$d/core.out"); ov=$(ocaml_verdict "$own" "$id" "$os" "$d/oi.out")
+    [ "$cs" = limit ] && cv="fail timeout $cap s"; [ "$os" = limit ] && ov="fail timeout $cap s"
+    n=$(grep -F "[\"$id\" " "$rec" | head -1 | sed 's/^ *\["[^"]*" "\([a-z-]*\)".*/\1/')
+    # the program's unit on the evaluator, else the class of its refusal (the lowering's, or the evaluator's from its log)
+    cls=; det=
+    if grep -qx "core $u" "$d/core.log" 2>/dev/null; then cls=core
+    else
+      cls=$(awk -F'\t' -v id="$id" '$1 == id && $2 == "-" { print $3 }' "$w/units.raw")
+      det=$(awk -F'\t' -v id="$id" '$1 == id && $2 == "-" { print $4 }' "$w/units.raw" | head -c 140)
+      if [ -z "$cls" ]; then
+        det=$(grep "^oi $u " "$d/core.log" 2>/dev/null | head -1 | cut -d' ' -f3- | head -c 140)
+        cls=$(echo "$det" | cut -d: -f1 | cut -d' ' -f1); [ -n "$cls" ] || cls=absent
+      fi
+    fi
+    # equal: the evaluator's verdict, status and output oi's here; the recorded verdict beside (RECORDED: agrees or the record's)
+    if [ "$cls" != core ]; then row=refused
+    elif [ "$cs" = limit ] && [ "$os" = limit ]; then row=timeout; det="both runs past the limit (CPU $cap s, wall $((4 * cap)) s)"
+    elif [ "$cv" = "$ov" ] && [ "$cs" = "$os" ] && cmp -s "$d/core.out" "$d/oi.out"; then row=equal
+    else row=different; det="core: $cs $(head -c 300 "$d/core.out" | tr '\t\n' '  ' | head -c 100)"; fi
+    if [ -n "$n" ] && [ "${cv%% *}" = "$n" ]; then n=agrees; fi
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$row" "$cls" "$cv" "$ov" "${n:-none}" "$cbest" "$obest" "$det" >> "$w/rows.tsv"
+    printf '%s\t%s\t%s\n' "$id" "$cbest" "$obest" >> "$w/time.tsv"
+    awk -v u="$u" '/^oi / && $2 != u { print $2 "\t" $3 }' "$d/core.log" 2>/dev/null >> "$w/libs.tsv"
+  done < "$w/list.tsv"
+  awk -F'\t' '{ print $1 "\trefused\tno-dump\t-\t-\t-\t0\t0\t" $3 }' "$w/nodump.tsv" >> "$w/rows.tsv"
+  ocaml_run_census "$w" "$stdlib"
+  local rc=0 rf=$root/test/core/kernel/ocaml-run-results.edn
+  grep -q "	different	" "$w/rows.tsv" && rc=1
+  if [ -n "$record" ]; then
+    { echo ';; CR11'"'"'s OCaml slice 2 (doc/core/SPEC.md §23.7; bin/core-kernel ocaml --run --record): the run corpus'"'"'s plain programs'
+      echo ';; each run by the core'"'"'s evaluator over oi'"'"'s machine and by oi, judged by the test'"'"'s own verdict; :equal the programs whose'
+      echo ';; verdicts and outputs are equal, :refused CLASS -> count, :different ids. Generated.'
+      awk -F'\t' '{ n++; v[$2]++; if ($2 == "refused") c[$3]++; if ($2 == "different") f = f "\n  \"" $1 "\""; if ($2 == "equal") e = e "\n  \"" $1 "\"" }
+        END { printf "{:programs %d :equal %d :different %d :refused {", n, v["equal"], v["different"]; s = ""
+              for (k in c) { printf "%s:%s %d", s, k, c[k]; s = " " }; printf "}\n :differing [%s]\n :equals [%s]}\n", f, e }' "$w/rows.tsv"
+    } > "$rf"
+    echo "core.ocaml run: recorded test/core/kernel/ocaml-run-results.edn"
+  elif [ -f "$rf" ]; then
+    awk -F'\t' 'NR == FNR { if (/:equals/) on = 1; if (on && $0 ~ /^  "/) { gsub(/[ "\]}]/, ""); eq[$0] = 1 } next }
+      $2 == "different" && ($1 in eq) { print "   FAIL (equal in the record) " $1; e = 1 } END { exit e }' "$rf" "$w/rows.tsv" || rc=1
+  fi
+  return $rc
+}
+
+# ocaml_run_census W STDLIB: the slice's counts, the speed's sums and the library units left to oi
+ocaml_run_census() {
+  local w=$1 stdlib=$2
+  awk -F'\t' -v l="$stdlib" '{ n++; v[$2]++; if ($2 == "refused") c[$3]++; if ($2 != "refused" && $4 ~ /^pass/) p++
+      if ($2 == "different") d = d "\n   DIFFERENT " $1 ": core " $4 ", oi " $5 ", recorded " $6 "; " $9
+      if ($2 == "timeout") d = d "\n   TIMEOUT " $1 ": " $9
+      if ($2 != "refused" && $2 != "timeout") { if ($6 == "agrees") a++; else if ($6 == "none") nr++; else x = x "\n   recorded " $6 ", here " $4 ": " $1 } }
+    END { printf "core.ocaml run%s: %d programs: %d equal, %d different, %d timeout, %d refused", (l ? " (stdlib on the evaluator)" : ""), n, v["equal"], v["different"], v["timeout"], v["refused"]
+          for (k in c) printf ", %s %d", k, c[k]
+          printf "; %d passing by their own verdict on the evaluator; oi'"'"'s record agrees on %d, %d not in it%s%s\n", p, a, nr, x, d }' "$w/rows.tsv"
+  awk -F'\t' 'NR > 1 && $2 > 0 && $3 > 0 { c += $2; o += $3; n++ } END { if (n) printf "   speed: %d programs, evaluator %.2f s, oi %.2f s, ratio %.2f\n", n, c, o, c / o }' "$w/time.tsv"
+  [ -s "$w/libs.tsv" ] && sort -u "$w/libs.tsv" | awk -F'\t' '$2 != "absent"' | awk -F'\t' '{ printf "   library unit left to oi: %s (%s)\n", $1, $2 }'
+  return 0
+}
+
+# run_ocaml_run_sample: slice 2's light proof: the sample (test/core/kernel/ocaml_sample.ae, its unit ocaml_sample.core) on the
+# evaluator and on oi, equal output and status; the controls (test/core/kernel/ocaml-run-controls.txt: the unit changed, the
+# evaluator's output must differ from oi's; "withheld": the unit not given, it must be counted as not on the evaluator); the speed
+# program test/core/kernel/ocaml_run_speed.ml's dump (ocaml_run_speed.ae) timed on both, interleaved, the least of five runs
+run_ocaml_run_sample() {
+  local w=$work/ocaml-run-sample exe lib fails=0 r cs os nm find repl doc i s cbest= obest= load
+  lib=${OI_DIR:-$root/.tmp/oi}/lib
+  rm -rf "${w:?}"; mkdir -p "$w/s" "$w/control" "$w/speed"
+  exe=${CORE_OCAML_EXE:-$root/.tmp/core-ocaml/oicore}
+  [ -n "${CORE_OCAML_EXE:-}" ] || "$root/bin/lib/core/ocaml-build" --ensure || return 1
+  cp "$root/test/core/kernel/ocaml_sample.ae" "$w/s/Ocaml_sample.ae"
+  printf 'Ocaml_sample\t%s\n' "$root/test/core/kernel/ocaml_sample.core" > "$w/s/units.list"
+  r=$(ocaml_one "$exe" "$lib" "$w/s" Ocaml_sample "$w/s/units.list" "$w/s/core.out"); cs=${r%% *}
+  r=$(ocaml_one "$exe" "$lib" "$w/s" Ocaml_sample "" "$w/s/oi.out"); os=${r%% *}
+  if ! grep -qx 'core Ocaml_sample' "$w/s/core.log"; then echo "   FAIL sample: its unit not on the evaluator: $(grep Ocaml_sample "$w/s/core.log")"; fails=$((fails + 1))
+  elif [ "$cs" != 0 ] || [ "$os" != 0 ] || ! cmp -s "$w/s/core.out" "$w/s/oi.out"; then
+    echo "   FAIL sample: the evaluator's run (status $cs) differs from oi's (status $os)"; diff "$w/s/oi.out" "$w/s/core.out" | head -5; fails=$((fails + 1))
+  else echo "   ok   sample: $(wc -l < "$w/s/core.out") lines, the evaluator's equal to oi's (status 0)"; fi
+  (cd "$root" && arbace_tool -m arbace.kernel.ocaml mutants "$root/test/core/kernel/ocaml_sample.core" "$root/test/core/kernel/ocaml-run-controls.txt" "$w/control") \
+    2> >(grep -v 'Reflection warning\|recur arg\|Auto-boxing' >&2) || fails=$((fails + 1))
+  while IFS=$'\t' read -r nm find repl doc; do
+    case $nm in ''|';'*) continue ;; esac
+    mkdir -p "$w/control/$nm"; cp "$w/s/Ocaml_sample.ae" "$w/control/$nm/"
+    if [ "$find" = - ]; then printf 'Stdlib\t-\twithheld\tno unit\n' > "$w/control/$nm/units.list"
+    else printf 'Ocaml_sample\t%s\n' "$w/control/$nm.core" > "$w/control/$nm/units.list"; fi
+    r=$(ocaml_one "$exe" "$lib" "$w/control/$nm" Ocaml_sample "$w/control/$nm/units.list" "$w/control/$nm/core.out"); cs=${r%% *}
+    if [ "$find" = - ]; then
+      if grep -qx 'core Ocaml_sample' "$w/control/$nm/core.log" 2>/dev/null; then echo "   FAIL control $nm: the unit counted on the evaluator"; fails=$((fails + 1))
+      else echo "   ok   control $nm: not on the evaluator, counted: $(grep ' Ocaml_sample ' "$w/control/$nm/core.log" | head -1)"; fi
+    elif ! grep -qx 'core Ocaml_sample' "$w/control/$nm/core.log" 2>/dev/null; then
+      echo "   FAIL control $nm: the changed unit not on the evaluator: $(grep Ocaml_sample "$w/control/$nm/core.log" | head -1)"; fails=$((fails + 1))
+    elif [ "$cs" = 0 ] && cmp -s "$w/control/$nm/core.out" "$w/s/oi.out"; then
+      echo "   FAIL control $nm: the evaluator's run equals oi's"; fails=$((fails + 1))
+    else echo "   ok   control $nm: differs as it must (status $cs): $(diff "$w/s/oi.out" "$w/control/$nm/core.out" | grep '^>' | head -1 | cut -c1-90)"; fi
+  done < "$root/test/core/kernel/ocaml-run-controls.txt"
+  # the speed (CR11-16 (a)): the speed program's unit lowered, then interleaved: the evaluator, oi, five times; the least of each
+  cp "$root/test/core/kernel/ocaml_run_speed.ae" "$w/speed/Ocaml_run_speed.ae"
+  printf 'Ocaml_run_speed\t%s\t%s\n' "$w/speed/Ocaml_run_speed.ae" "$w/speed/Ocaml_run_speed.core" > "$w/speed/lower.in"
+  (cd "$root" && arbace_tool -m arbace.kernel.ocaml lower-list "$w/speed/lower.in" "$w/speed/units.raw") 2> >(grep -v 'Reflection warning\|recur arg\|Auto-boxing' >&2) > /dev/null || fails=$((fails + 1))
+  cut -f1-4 "$w/speed/units.raw" > "$w/speed/units.list"
+  load=$(cut -d' ' -f1-3 /proc/loadavg)
+  for i in 1 2 3 4 5; do
+    rm -f "$w/speed/core.log"
+    r=$(ocaml_one "$exe" "$lib" "$w/speed" Ocaml_run_speed "$w/speed/units.list" "$w/speed/core.out"); cs=${r%% *}; s=${r#* }
+    [ -z "$cbest" ] || [ "$(echo "$s < $cbest" | bc)" = 1 ] && cbest=$s
+    r=$(ocaml_one "$exe" "$lib" "$w/speed" Ocaml_run_speed "" "$w/speed/oi.out"); os=${r%% *}; s=${r#* }
+    [ -z "$obest" ] || [ "$(echo "$s < $obest" | bc)" = 1 ] && obest=$s
+  done
+  if ! grep -qx 'core Ocaml_run_speed' "$w/speed/core.log" || [ "$cs" != 0 ] || [ "$os" != 0 ] || ! cmp -s "$w/speed/core.out" "$w/speed/oi.out"; then
+    echo "   FAIL speed: the evaluator's run differs from oi's, or its unit is not on it"; fails=$((fails + 1))
+  else
+    printf '   ok   speed: evaluator %.3f s, oi %.3f s (least of 5, interleaved), ratio %.2f; load %s\n' "$cbest" "$obest" "$(echo "$cbest / $obest" | bc -l)" "$load"
+    [ "$(echo "$cbest > 3 * $obest" | bc)" = 1 ] && { echo "   FAIL speed: beyond CR11-16's factor 3"; fails=$((fails + 1)); }
+  fi
+  echo "core.ocaml run-sample: 1 program, $(grep -vc '^;\|^$' "$root/test/core/kernel/ocaml-run-controls.txt") controls; $fails failed"
+  [ $fails = 0 ]
+}

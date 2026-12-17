@@ -5003,3 +5003,175 @@ slice; the main host's record run measures it), so a :full step, not :essential;
   271 of 487), each typed alone in a copy of its file.
 - (b) Every program as `bin/oi check --native` types it (flags, libraries, modules, helpers): bin/oi's machinery in the driver.
 - *Recommended: (a)* for slice 1; (b) with slice 2, whose judge is bin/oi's.
+
+### 23.7 Slice 2: the evaluator, a twin over oi's machine (queue 707)
+
+Built on branch cr11-ocaml2-707-1217 from 45dc94034 (703 merged onto 702), this host (arm64, stage 0, light runs, CPUs 0-3,
+GOMAXPROCS 2).
+
+**What it is** (CR11-3 (a), CR11-4 (a)). `go/arbace/coreocaml` (forms, `go/arbace/coreocaml.ae`) reads a unit slice 1 lowered
+(§23.1) and loads it into a `*oi.Code`: oi's own node trees (`oi.Node`, a Go closure over oi's `Frame`), built from the unit's
+operations as oi's compiler builds them from the Lambda (compile.go), so the code runs on oi's machine: oi's values, heap,
+frames, tail-call trampoline, exceptions, poll points and backtrace slots. oi gains a small surface, `go/arbace/oi/twin.ae`:
+the hook `oi.TwinCompile`, which `Program.Compile` consults first (a unit it takes is the evaluator's, every other oi's
+compiler's), and the pieces the evaluator builds with (`TailCall`, `TailArgs`, `Thread.CallExact`, `Thread.Tick`,
+`Thread.BtPush/BtPop`, `RunTry`, `Constant`, `GlobalName`, `Program.GlobalGet/GlobalSet`, `Program.PrimOp`, `FastPrim`,
+`EventSlot`, `BtUnknown`). Nothing of oi's machine changes; its records' verdicts stay, its key moves (the main host's runs).
+`bin/lib/core/ocaml-build` prints oi's packages, the driver (test/ocaml/oi/cmd.ae) and coreocaml into a copy of bin/oi build's
+module, a file of the driver's package importing coreocaml, and builds `.tmp/core-ocaml/oicore` with TamaGo's go
+(CGO_ENABLED=0), kept while its key holds. In it, `CORE_OCAML_UNITS` names the units the evaluator takes (NAME TAB UNIT a line,
+or NAME - CLASS WHY for a unit the lowering refused) and `CORE_OCAML_LOG` gets a line a unit (`core NAME`, or `oi NAME WHY`);
+without `CORE_OCAML_UNITS` the driver is oi's alone. A unit's `:module` and `:size` must be the dump's (else `stale`).
+
+**The operations.** The evaluator itself runs the control (`scf.if`, `scf.switch` on OCaml's values and on strings, `scf.and`,
+`scf.or`, `scf.block` and `scf.break`, `scf.loop` while and for, `scf.yield`, `core.return`), the variables (`scf.scope`'s
+lets, `place.cell` and its get and set, the letrec's cells), closures (`obj.closure {:apply :curried}`: a function of oi's,
+the variables it uses captured by value into its environment when it is made), calls (`core.call-indirect {:apply
+:curried}` through oi's apply, a partial application or an over-application as OCaml's; `{:apply :exact}` the callee's arity
+the arguments' number, else the call fails; a call in tail position a tail call on oi's trampoline), the exceptions
+(`dc.prompt {:tag "ocaml"}` a try through oi's RunTry, `dc.abort` raise, reraise and raise_notrace with the slot of its
+operand's event; another prompt tag the evaluator's own abort), the globals (`unit.global-get/set`), the constants
+(`core.const`, a datum through oi's structured constants), Lazy (`lazy.thunk` oi's makelazyblock over the region's closure,
+`lazy.force {:reentry :raise}` CR11-12's: a forward block its field, a lazy or forcing block CamlinternalLazy's
+force_lazy_block, anything else itself), integer arithmetic and comparisons on 63 bits (`num.int`, `num.cmp`, the division's
+trap its `:raise ["ocaml" "Division_by_zero"]`), `obj.tag`, `obj.is {:immediate}`, `obj.eq`, the arrays' checked get, set and
+length (the trap its `:raise`, `Invalid_argument "index out of bounds"`), `obj.box` (the value itself on oi's machine,
+CR11-8), `obj.send` and `core.nop`. The blocks (`obj.new`, `obj.field`, `obj.get`, `obj.set`), floats (`num.float`,
+`num.conv`, f64's `num.cmp`), boxed integers (`num.int` and `num.cmp` on i32, i64 and the native integer, named by their
+operand's unbox) and every call of oi's table (`core.call-indirect {:via :prim}` of a `core.fn-ref`) are **leaves**: oi's
+primitive of that name over the operands the evaluator evaluated (`Program.PrimOp`, or oi's fast form `FastPrim` when the
+operands need no order of their own), so the heap's words and floats' boxes are counted as oi counts them (CR11-O15).
+Effects stay refused by the lowering (class effects, §23.6), their programs counted by class; queue 704 measures the
+one-shot route. No operation or attribute is new, so no dialect's version moves.
+
+**The frame.** A function's parameters are its frame's first slots, then its bindings (a let, a cell, a for's counter, a
+static exit's handler values, a prompt's exception), one slot each, cleared at their block's end as oi clears a let's. An
+SSA value a later operation of its region takes once is not stored: it is that operation's operand node, so the trees are
+oi's (CR11-O16). The operands are evaluated in the order their computations start in the unit, that is the order slice 1
+emitted them (ocamlc's, right to left, the callee last), an unbox starting where its operand starts (CR11-O17); a value
+taken out of that order, twice, or across a statement is refused (class `order`; none in the slices). A static exit returns
+its scf.block's token up the tree, checked only where an operand may hold one.
+
+**Backtraces.** The `:loc` events give oi's backtrace slots by oi's rules (OC217 (a)): a call's slot entered once the callee
+and arguments are evaluated (before them from four arguments), a primitive's around itself, a raise's its operand's event, a
+non-tail call without an event a pc of unknown location in a unit with events, no slot in tail position (CR11-O19).
+
+**Refusals.** A unit the evaluator cannot load is left to oi's compiler and logged with the class of its refusal; a program
+whose own unit is not on the evaluator is a refused row, by that class (the lowering's: effects, no-dump; the evaluator's).
+A library unit left to oi (the stdlib slice's Stdlib__Effect, effects) is listed beside the counts (CR11-O18).
+
+**The verbs.**
+- `bin/core-kernel ocaml --run [--stdlib] [--step N] [--from K] [--only LIST] [--reps R] [--record]` (bin/lib/core/ocaml-run):
+  slice 1's programs (§23.6 CR11-O13, typed by the native typer, each dump kept by its source's digest in
+  .tmp/core-ocaml/typed) lowered (`arbace.kernel.ocaml lower-list`) and run as bin/oi runs a plain program (`oi run LIB
+  UNIT.ae --` in its directory, stdout and stderr one file, stdin /dev/null, 120 s), by the evaluator and by oi in the same
+  driver, interleaved R times (the least time of each side kept); each run judged by the test's own verdict (oi's
+  own-run-oi.tsv: the .reference's digest and the header's status, oi_check.ae's result-of). A row is **equal** when the
+  evaluator's verdict, status and output bytes are oi's here, **different** otherwise, **refused** by class; oi's record
+  test/ocaml/check-oi-native.edn is compared beside ("agrees"). `--stdlib` takes the stdlib's tests (lib-*) and puts every
+  unit of the stdlib on the evaluator too (lowered once, keyed: .tmp/core-ocaml/lib). `--record` (the whole corpus) writes
+  test/core/kernel/ocaml-run-results.edn; a later run fails on a recorded equal turned different.
+- `bin/core-kernel ocaml-run-sample`: test/core/kernel/ocaml_sample.core (slice 1's sample unit) on the evaluator and on oi,
+  output and status equal; the 8 controls of test/core/kernel/ocaml-run-controls.txt; the speed program
+  test/core/kernel/ocaml_run_speed.ml (its dump ocaml_run_speed.ae: fib 25, a 3M-iteration tail loop, a 20,000-node tree, an
+  exception out of Array.iteri 2,000 times, a sieve, a 100,000-element list mapped and folded) timed on both, interleaved, the
+  least of five, which must stay within CR11-16's factor 3.
+- The controls (each a unit changed by a literal replacement, the evaluator's run must differ from oi's): a wrong exception
+  (the division's :raise Not_found: uncaught), a swapped operand (Int32.sub), a wrong tag (the record's obj.new tag 3, which
+  Obj.tag prints), a curried application applied exactly (add3 4 6: the call fails), a constant changed, a switch's block
+  cases swapped (a crash), a try's prompt tag changed (Division_by_zero escapes it), and the unit withheld (counted off the
+  evaluator: `oi Ocaml_sample absent`).
+
+**Measured** (oicore, this host: CPUs 0-3 shared with other agents, load 3.1 to 3.8, GOMAXPROCS 2; one run a side,
+interleaved; the times summed over the slice's programs on the evaluator's side):
+
+| slice | programs | units on the evaluator | equal | different | timeout | refused (class) | evaluator / oi |
+|---|---|---|---|---|---|---|---|
+| `--step 10` | 28 | 24 | 24 | 0 | 0 | 4 (effects 3, no-dump 1) | 41.5 / 42.3 s (0.98x) |
+| `--step 5 --from 2` | 54 | 47 | 47 | 0 | 0 | 7 (effects 5, no-dump 2) | 46.7 / 50.3 s (0.93x) |
+| `--stdlib --step 2` (lib-*, the stdlib's 70 units too) | 28 | 28 + 70 | 27 | 0 | 1 | 0 (Stdlib__Effect left to oi) | 150.5 / 144.7 s (1.04x); 29.4 / 24.4 s (1.21x) without the timeout |
+| the speed program (`ocaml-run-sample`, least of 5) | 1 | 1 | 1 | 0 | 0 | 0 | 0.96 / 0.97 s (0.99x) |
+
+Every equal row passes by its test's own verdict on both sides, and oi's record agrees on each. The timeout,
+lib-format/mc_pr586_par2 (seven domains printing through a synchronized formatter), passes in 1.2 s or hangs from run to run on
+either side alike (three runs each here: oi passed once, the evaluator none; earlier the evaluator passed once while oi hung):
+the machine's scheduling of domains on a loaded host, not the evaluator's code. The stdlib slice's extra second a program
+is loading the 70 units' text (about 50 ms a run). The first build ran lazy/lazy3 (a billion-step for loop of `incr r`) at
+2.18x: place.cell-set and core.nop then evaluated their operands into a new slice each time; both now take their operands
+directly (0.83x).
+
+**The main host's runs:** `bin/core-kernel ocaml --run --record` (the 271 plain programs, each typed, lowered and run on both
+sides; writes test/core/kernel/ocaml-run-results.edn; about 15 minutes by estimate from the slices, the typer's 3 s a program
+and the long runs the most of it), `bin/core-kernel ocaml --run --stdlib` (the 56 lib-* programs with the stdlib on the
+evaluator; about 10 minutes by estimate), `bin/core-kernel ocaml-run-sample`; and, as arbace/oi changed (the hook, CR11-O14),
+the executables rebuilt and bin/oi's own checks (`bin/oi check --native`, the essential subset) at their new key: with no
+units named the hook is never taken, so every verdict should stay.
+
+### 23.8 Decisions slice 2 adds (CR11-O14 to CR11-O21), not taken: what is built carries the recommended option
+
+**DECISION CR11-O14: where the evaluator meets oi.**
+- (a) **Its own package, `go/arbace/coreocaml`, behind a hook oi's `Program.Compile` consults first (`oi.TwinCompile`) and a
+  small surface (`go/arbace/oi/twin.ae`)**, built into oi's driver by its own script; with no units named the driver is oi's.
+- (b) A registry keyed by the unit's digest, as wai's `RegisterAOT` (702): oi has no AOT registry to reuse, so it would be a
+  new one, and the units would be told by bytes rather than by their globals' names.
+- (c) The evaluator inside package oi: oi's internals reachable, but oi's package and key carry the core's code.
+- *Recommended: (a).* The surface is 88 lines of forms, oi's machine unchanged. Its cost: arbace/oi is in goi's table
+  (go/arbace/gotable.edn, OC165 (a)) and so compiled into the executables, whose keys move with it: the main host rebuilds
+  them, and the table gains the surface's exported members (none of which Arbace's code calls). `bin/oi table-check` here
+  (6 minutes, 4.4 GB peak): the table of arbace/oi grows from 88 functions, 20 variables, 30 types and 20 methods to 98, 21,
+  31 and 27 (78 to 90 signatures; each configuration's digest 3.3 KB more, 1.1 KB compressed); goi's checker finds nothing in
+  the new files. Its one error, the `:init-order` annotation's line of compile.go's blank variable (forms 950, checker 976),
+  is the base's: the same check on 45dc94034's arbace/oi fails alike.
+
+**DECISION CR11-O15: what the evaluator runs itself.**
+- (a) **The control, the variables and cells, closures, calls, tail calls, exceptions, globals, constants, Lazy, integer
+  arithmetic and comparisons on 63 bits, tags, immediates, physical equality and the arrays' checked access; the blocks,
+  fields, floats, boxed integers and every call of oi's table as leaves, oi's primitive of that name over the evaluated
+  operands**.
+- (b) Every operation the evaluator's own, the blocks and floats included: it would have to repeat oi's accounting of the
+  heap's words (Gc's counters, which tests print) and of floats' boxes, a second copy of the machine's policy.
+- *Recommended: (a).* As 702's leaves; what the core decides (control, calls, exceptions, traps) is the evaluator's.
+
+**DECISION CR11-O16: SSA values on oi's frame.**
+- (a) **A value its region's later operation takes once is that operation's operand node; only bindings get a slot**: the
+  trees are oi's compiler's, and so is the speed.
+- (b) A slot a value, as 702's frame over wai: simpler, but every operand a store and a load, and oi's frames sized by the
+  unit's values rather than its variables.
+- *Recommended: (a).*
+
+**DECISION CR11-O17: the operands' order.**
+- (a) **The order their computations start in the unit** (slice 1's emission order, ocamlc's right to left), an unbox starting
+  where its operand starts, so boxed arithmetic (`obj.box` of two operands, then `num.int`) keeps OCaml's order; anything else
+  refused, class order.
+- (b) The operands strictly in stack order: refuses every boxed binary operation (the unboxes follow both operands).
+- (c) Left to right as written: a swapped evaluation order, which the testsuite's evaluation-order tests catch.
+- *Recommended: (a).*
+
+**DECISION CR11-O18: a library unit the evaluator does not take.**
+- (a) **Left to oi's compiler, counted and listed; the program's row judged when the program's own unit is on the
+  evaluator** (the stdlib slice's Stdlib__Effect, refused by the lowering as effects).
+- (b) The row refused whenever any unit it links is not on the evaluator: every stdlib-slice program would be refused for
+  Stdlib__Effect, which none of them calls.
+- *Recommended: (a).*
+
+**DECISION CR11-O19: backtraces.**
+- (a) **The events' slots by oi's rules (OC217 (a))**, from slice 1's `:loc`, so a program that prints its backtrace prints
+  oi's.
+- (b) No slots: the backtrace tests would differ, and the judge would class them.
+- *Recommended: (a).*
+
+**DECISION CR11-O20: the judge.**
+- (a) **Both runs in the same driver, interleaved, under bin/oi's limits (CPU 120 s or the program's cap, wall four times it);
+  each run judged by the test's own verdict (oi's own-run-oi.tsv, oi_check.ae's rule); a row equal when the evaluator's
+  verdict, status and output bytes are oi's here; oi's record test/ocaml/check-oi-native.edn compared beside**; a row where
+  both runs pass the limit is counted apart (timeout), neither equal nor different.
+- (b) oi_check.ae's judge-only over the record alone: the record's runs are the main host's, not this driver's, and a
+  different verdict here could hide behind a known class.
+- *Recommended: (a).*
+
+**DECISION CR11-O21: the slices.**
+- (a) **The testsuite's plain programs with the program's unit on the evaluator, the stdlib oi's; `--stdlib`: the stdlib's
+  own tests (lib-*) with all 70 units of the stdlib on the evaluator as well.**
+- (b) The stdlib on the evaluator in every run: the strongest, but about 50 ms more a run (loading 70 units' text), and a
+  program's difference no longer told from the library's.
+- *Recommended: (a).*
