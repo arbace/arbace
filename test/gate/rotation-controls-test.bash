@@ -48,6 +48,7 @@ arbace_tool -e "
       base (fn [f] (last (arbace.string/split f #\"/\")))
       crop-need (fn [nm r]
                   (case nm
+                    ;; the subject alone: bin/repr-wasm roundtrip reads a reference's bytes from its corpus's whole list, run or not
                     \"wasm-roundtrip\" (map second (fields \"test/wasm/controls.txt\"))
                     \"x86i-check\" (map #(str (nth % 1) \"/\" (nth % 2)) (fields \"test/asm/controls-x86i.txt\"))
                     \"a64i-check\" (map #(str (nth % 1) \"/\" (nth % 2)) (fields \"test/asm/controls-a64i.txt\"))
