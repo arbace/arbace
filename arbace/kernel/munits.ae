@@ -224,9 +224,18 @@
   (or (get (:methods (attrs-of op)) i)
       (first (for [o (k/block-ops (second r)) :when (and (k/op? o) (= 'unit.global-set (k/op-name o)))] (:name (attrs-of o))))))
 
-(defn- uniq [names]
-  (let [seen (HashMap.)]
-    (mapv (fn [nm] (let [c (long (or (.get seen nm) 0))] (.put seen nm (inc c)) (if (zero? c) nm (conj nm (inc c))))) names)))
+(defn- uniq
+  "names made unique: a name's first use kept, a repeat [NAME K], K from 2 the first that is no name given or made (review
+  757 L2: [[\"a\"] [\"a\"] [\"a\" 2]] gave [\"a\" 2] twice)."
+  [names]
+  (let [seen (HashMap.) taken (java.util.HashSet. ^java.util.Collection names)]
+    (mapv (fn [nm]
+            (if-not (.containsKey seen nm)
+              (do (.put seen nm 2) nm)
+              (loop [c (long (.get seen nm))]
+                (let [x (conj nm c)]
+                  (if (.contains taken x) (recur (inc c)) (do (.put seen nm (inc c)) (.add taken x) x))))))
+          names)))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; split and link
@@ -253,6 +262,26 @@
           (vec (filter #(contains? want [(def-of (first %)) (second %)]) defs))
           (recur more))))))
 
+(def counters-name
+  "The name of the unit that holds the bases of a program's process counters (CR6-P25; review 757 M3): its one operation, a
+  unit.link, has :classes [[NAME C] ...], each unit's least counter (class-base). The link holds none, so that its key is the program's,
+  not the process's: a lowering numbers on from wherever its process stands, and what the process loads between two of
+  a program's forms numbers too, so no base relative to the program's least is the program's alone."
+  [:counters])
+
+(defn- entry-named-bases "Every unit of the link's entries with its base, [NAME BASE]: a unit's, a shell's, its regions' or slices'." [entries]
+  (mapcat (fn [e] (when-not (keyword? (first e)) (cons [(first e) (second e)] (nth e 2 nil)))) entries))
+
+(defn- map-entry-bases "entries with f applied to every base." [entries f]
+  (mapv (fn [e] (if (keyword? (first e))
+                  e
+                  (cond-> (assoc e 1 (f (second e)))
+                    (>= (count e) 3) (assoc 2 (mapv (fn [[rn rb]] [rn (f rb)]) (nth e 2))))))
+        entries))
+
+(defn- entry-names "Every unit name the link's entries give, in order (a name given twice among them)." [entries]
+  (mapcat (fn [e] (when-not (keyword? (first e)) (cons (first e) (map first (nth e 2 nil))))) entries))
+
 (defn- source-label [header] (let [s (:source header)] (or (some #(get s %) [:unit :ns :dump :module :class :program]) "")))
 
 (defn split
@@ -261,9 +290,11 @@
   with its ids from 1, its values from %0, the alias definitions it uses before it, its header {:next-id N :source {:crop C
   :unit NAME}}. The link unit holds the program's forms that are no operation, then (op [] unit.link [] :attrs {:header H
   :units [ENTRY ...]} :id 1): H the program's header but its :next-id; an ENTRY [:form J] (the link's J-th form), [NAME BASE]
-  (a unit and its bases {:values V :classes C :lines L}: its values' least %N, its class counters' least __N for a crop of
-  counter-crops, its least source line, each left out when 0 or none), or [NAME BASE [[RNAME RBASE] ...]] (a shell, the
-  operation without its :regions, and its regions' units)."
+  (a unit and its bases {:values V :lines L}: its values' least %N, its least source line, each left out when 0 or none), [NAME BASE
+  [[RNAME RBASE] ...]] (a shell, the operation without its :regions, and its regions' units; an operation of region-ops
+  without :regions is a unit, [NAME BASE]) or [NAME BASE [[SNAME SBASE] ...] :slices]; and, when a unit of a crop of
+  counter-crops holds a process counter, :counters counters-name, the unit (the units' last) of one (op [] unit.link []
+  :attrs {:classes [[NAME C] ...]} :id 1), each such unit's least counter (class-base, CR6-P17, CR6-P25)."
   [{:keys [header forms]}]
   (let [crop (:crop (:source header))
         defs (vec (remove k/op? forms))
@@ -288,7 +319,9 @@
                                                                        :regions [(list 'region (apply list (concat (take 3 b) (mapcat identity (k/block-pairs b)) g)))])))
                                        snames gs)]
                          {:entry [nm sb (mapv (fn [sn [rb _]] [sn rb]) snames sus) :slices] :units (into [su] (map second sus))})
-                       (not (contains? region-ops (k/op-name op)))
+                       ;; an operation of region-ops without :regions (a namespace with no lowered form, review 757 M4)
+                       ;; is one unit: its entry says that no :regions is put back
+                       (or (not (contains? region-ops (k/op-name op))) (not (contains? (k/op-opts op) :regions)))
                        (let [[b u] (mk nm op)] {:entry [nm b] :units [u]})
                        :else
                        (let [rs (:regions (k/op-opts op))
@@ -298,10 +331,15 @@
                          {:entry [nm sb (mapv (fn [rn [rb _]] [rn rb]) rnames rus)] :units (into [su] (map second rus))})))
                    bases ops)
         oi (volatile! -1) di (volatile! -1)
-        entries (mapv (fn [x] (if (k/op? x) (:entry (nth made (vswap! oi inc))) [:form (vswap! di inc)])) forms)]
-    {:units (vec (mapcat :units made))
+        entries (mapv (fn [x] (if (k/op? x) (:entry (nth made (vswap! oi inc))) [:form (vswap! di inc)])) forms)
+        ;; the process counters' bases out of the link, in a unit of their own (CR6-P25): the link the program's alone
+        cbs (vec (keep (fn [[nm b]] (when-let [c (:classes b)] [nm c])) (entry-named-bases entries)))
+        entries (map-entry-bases entries #(dissoc % :classes))]
+    {:units (cond-> (vec (mapcat :units made))
+              (seq cbs) (conj {:header {:next-id 2 :source {:crop crop :unit counters-name}}
+                               :forms [(kc/mk-op [] 'unit.link [] :attrs {:classes cbs} :id 1)]}))
      :link {:header {:next-id 2 :source {:crop crop :link (source-label header)}}
-            :forms (conj defs (kc/mk-op [] 'unit.link [] :attrs {:header (dissoc header :next-id) :units entries} :id 1))}}))
+            :forms (conj defs (kc/mk-op [] 'unit.link [] :attrs (cond-> {:header (dissoc header :next-id) :units entries} (seq cbs) (assoc :counters counters-name)) :id 1))}}))
 
 (defn- body-op "A unit's operation: its last form, after the alias definitions it uses." [u]
   (let [op (peek (vec (:forms u)))] (when-not (k/op? op) (refuse "link: unit " (k/pr-data (:unit (:source (:header u)))) " holds no operation")) op))
@@ -313,15 +351,25 @@
   (let [lop (peek (vec (:forms link-unit)))
         _ (when-not (and (k/op? lop) (= 'unit.link (k/op-name lop))) (refuse "link: the link unit holds no unit.link"))
         lforms (vec (remove k/op? (:forms link-unit)))
-        {:keys [header] entries :units} (attrs-of lop)
+        {:keys [header counters] entries :units} (attrs-of lop)
         by (into {} (map (fn [u] [(:unit (:source (:header u))) u]) units))
         get-u (fn [nm] (or (get by nm) (refuse "link: the link names " (k/pr-data nm) ", which no unit is")))
-        named (set (mapcat (fn [e] (when-not (keyword? (first e)) (cons (first e) (map first (nth e 2 nil))))) entries))
+        all-named (cond-> (vec (entry-names entries)) counters (conj counters))
+        _ (when-let [d (first (for [[nm c] (frequencies all-named) :when (> (long c) 1)] nm))]
+            (refuse "link: the link names " (k/pr-data d) " twice"))
+        named (set all-named)
         _ (when-let [m (first (remove named (keys by)))] (refuse "link: unit " (k/pr-data m) " is not in the link"))
+        cmap (when counters
+               (let [cs (:classes (attrs-of (body-op (get-u counters))))]
+                 (when-not (and (vector? cs) (every? #(and (vector? %) (= 2 (count %)) (integer? (second %)) (not (neg? (long (second %))))) cs))
+                   (refuse "link: the counters' unit holds no :classes [[NAME C] ...]"))
+                 (when-let [m (first (remove named (map first cs)))] (refuse "link: the counters name " (k/pr-data m) ", which the link does not"))
+                 (into {} cs)))
         cur (volatile! 1)
         crop (:crop (:source header))
         place (fn [u b ^long skip]
                 (let [{vb :values cb :classes lb :lines} b
+                      cb (or cb (get cmap (:unit (:source (:header u)))))
                       op (cond-> (shift-values (body-op u) (long (or vb 0))) cb (shift-classes cb) lb (as-> o (map-lines crop o #(+ (long %) (long lb)))))
                       base @cur
                       op (walk-op op #(+ base (long %) -1 (- skip)))]
@@ -372,16 +420,29 @@
         (assoc lu :forms (conj (pop (:forms lu)) lop2))))))
 
 (defn- bump-base
-  "The link with a unit's base raised by one: part :values, :classes or :lines (a control)."
+  "The link with a unit's base raised by one: part :values or :lines (a control)."
   [lu part]
   (let [lop (peek (:forms lu))
         es (:units (attrs-of lop))
-        ;; a region's unit (it holds values, lines and, for a crop of counter-crops, classes), else the first unit's
+        ;; a region's unit (it holds values and lines), else the first unit's
         path (or (first (keep-indexed (fn [i e] (when (and (>= (count e) 3) (seq (nth e 2))) [:units i 2 0 1])) es))
                  (first (keep-indexed (fn [i e] (when-not (keyword? (first e)) [:units i 1])) es)))]
     (if-not path
       lu
       (let [lop2 (apply list (concat (take 4 lop) (mapcat (fn [[kk v]] [kk (if (= kk :attrs) (update-in v (conj path part) (fnil inc 0)) v)]) (k/op-pairs lop))))]
+        (assoc lu :forms (conj (pop (:forms lu)) lop2))))))
+
+(defn- twice-named
+  "The link with its first entry that names a unit given again after it (a control, review 757 L4: linked, the unit would
+  stand twice)."
+  [lu]
+  (let [lop (peek (:forms lu))
+        es (:units (attrs-of lop))
+        i (first (keep-indexed (fn [i e] (when-not (keyword? (first e)) i)) es))]
+    (if-not i
+      lu
+      (let [es2 (vec (concat (take (inc i) es) [(nth es i)] (drop (inc i) es)))
+            lop2 (apply list (concat (take 4 lop) (mapcat (fn [[kk v]] [kk (if (= kk :attrs) (assoc v :units es2) v)]) (k/op-pairs lop))))]
         (assoc lu :forms (conj (pop (:forms lu)) lop2))))))
 
 (defn canonical
@@ -398,8 +459,9 @@
   FORMS-KEY] ...]}.
 
   control, for the negative controls: :drop (a unit dropped from the decoded units), :flip (a byte of a unit's section
-  changed), :swap (two region units swapped in the link), :base (a unit's value base changed in the link), :class (a unit's class
-  counters' base changed in the link), :lines (a unit's lines' base changed in the link); each must fail."
+  changed), :swap (two region units swapped in the link), :base (a unit's value base changed in the link), :class (a unit's
+  process counters' base changed in the counters' unit, CR6-P25), :lines (a unit's lines' base changed in the link), :twice
+  (a unit named twice in the link); each must fail."
   [reg u & [control]]
   (try
     (let [u (canonical u)
@@ -408,15 +470,24 @@
           ps (first (keep-indexed (fn [i x] (when-let [p (seq (k/unit-problems x))] [i (first p)])) all))
           txt (apply str (map k/print-unit all))
           again (mapv #(select-keys % [:header :forms]) (k/read-units txt))
-          lu* (case control :swap (swap-regions lu) :base (bump-base lu :values) :class (bump-base lu :classes) :lines (bump-base lu :lines) lu)
-          a (aeb reg units lu*)
+          lu* (case control :swap (swap-regions lu) :base (bump-base lu :values) :lines (bump-base lu :lines)
+                :twice (twice-named lu) lu)
+          units* (if (= control :class)
+                   (mapv #(if (= counters-name (unit-name %))
+                           (let [op (peek (:forms %))
+                                 op2 (apply list (concat (take 4 op) (mapcat (fn [[kk v]] [kk (if (= kk :attrs) (update-in v [:classes 0 1] inc) v)]) (k/op-pairs op))))]
+                             (assoc % :forms (conj (pop (:forms %)) op2)))
+                           %)
+                        units)
+                   units)
+          a (aeb reg units* lu*)
           ^bytes b (:bytes a)
           b (if (= control :flip)
               (let [[us ue] (:units (enc/read-file-index b reg)) c (aclone b) at (+ (long us) (quot (- (long ue) (long us)) 2))]
                 (aset-byte c at (unchecked-byte (bit-xor 0x01 (long (aget c at))))) c)
               b)
           dcd (vec (:units (enc/decode-file b reg)))
-          d (some (fn [[x y]] (or (enc/difference (:header x) (:header y)) (enc/difference (:forms x) (:forms y)))) (map vector (conj units lu*) dcd))
+          d (some (fn [[x y]] (or (enc/difference (:header x) (:header y)) (enc/difference (:forms x) (:forms y)))) (map vector (conj units* lu*) dcd))
           dus (pop dcd)
           dus (if (= control :drop) (vec (concat (take 1 dus) (drop 2 dus))) dus)
           back (link dus (peek dcd))]
@@ -504,7 +575,11 @@
      ["haskell" "haskell_sample" (str kd "/haskell_sample.stg.ae") nil ["(int 31)" "(int 30)"]]
      ["go" "go_sample" (str kd "/go_sample/forms") (str kd "/go_sample/forms/go/test/go_sample.ae")
       ["(* 3 ^{:go/pos" "(* 4 ^{:go/pos" "go/test/go_sample/go_sample.ae"]]
-     ["clojure" "arbace.set" root nil ["(reduce conj s1 s2)" "(reduce conj s2 s1)" "arbace/set.ae"]]]))
+     ["clojure" "arbace.set" root nil ["(reduce conj s1 s2)" "(reduce conj s2 s1)" "arbace/set.ae"]]
+     ;; the controls' namespaces (test/core/kernel/munits, review 757): a string like a counter, gensyms, a multimethod's
+     ;; regions; a namespace with no lowered form (M4)
+     ["clojure" "cr6.msample" (str kd "/munits") nil nil]
+     ["clojure" "cr6.mempty" (str kd "/munits") nil nil]]))
 
 (def ^:dynamic *say* println)
 
@@ -546,15 +621,16 @@
         (when edit
           (let [[p2 f2] (edit-input crop path file edit work)
                 lowered2 (lower-input root crop id p2 f2)
-                ks (fn [us] (into {} (for [[mid u] us :when (map? u) [nm kk] (unit-keys reg u)] [(if (= nm [:link]) [:link mid] [mid nm]) kk])))]
+                ks (fn [us] (into {} (for [[mid u] us :when (map? u) [nm kk] (unit-keys reg u)] [(cond (= nm [:link]) [:link mid] (= nm counters-name) [:counters mid] :else [mid nm]) kk])))]
             (if-let [bad (first (filter (comp vector? second) lowered2))]
               (add! [:edit (str crop " " id) false (str "the edited input not lowered: " (second (second bad)))])
               (let [ka (ks lowered) kb (ks lowered2)
-                    mv (vec (for [n (into (set (keys ka)) (keys kb)) :when (and (not= :link (first n)) (not= (get ka n) (get kb n)))] (second n)))
+                    own? #(#{:link :counters} (first %))
+                    mv (vec (for [n (into (set (keys ka)) (keys kb)) :when (and (not (own? n)) (not= (get ka n) (get kb n)))] (second n)))
                     lk (some #(and (= :link (first %)) (not= (get ka %) (get kb %))) (keys kb))]
                 (add! [:edit (str crop " " id) (= 1 (count mv))
                        (str (pr-str (first edit)) " made " (pr-str (second edit)) ": " (count mv) " of "
-                            (count (remove #(= :link (first %)) (keys kb))) " units moved by name " (pr-str mv) (when lk ", a link too"))])))))))
+                            (count (remove own? (keys kb))) " units moved by name " (pr-str mv) (when lk ", a link too"))])))))))
     ;; the controls on the samples that have what each changes
     (let [[_ cu] (first (lower-input root "clojure" "arbace.set" root nil))
           [_ wu] (first (lower-input root "wasm" "wasm-sample.wast" (str root "/test/core/kernel/wasm-sample.wast") nil))
@@ -565,17 +641,19 @@
                                  ["slices-swapped" hu :swap "other bytes"]
                                  ["value-base" cu :base "other bytes"]
                                  ["class-base" cu :class "other bytes"]
-                                 ["line-base" cu :lines "other bytes"]]]
+                                 ["line-base" cu :lines "other bytes"]
+                                 ["link-names-twice" wu :twice "twice"]]]
         (let [[v why] (judge reg u ctl)]
           (add! [:control nm (and (= v :fail) (str/includes? (str why) expect)) (str (name v) ": " why)])))
-      ;; the process counters (CR6-P17; review 757 H1): cr6.msample lowered twice in this process, c2j's counters and the
-      ;; reader's gensyms numbered on between them, keys the same; its constant "tag__1", no counter, kept as it is
+      ;; the process counters (CR6-P17, CR6-P25; review 757 H1, M3): cr6.msample lowered twice in this process, c2j's counters
+      ;; and the reader's gensyms numbered on between them, every key the same, the link's too (the counters' unit alone
+      ;; moves); its constant "tag__1", no counter, kept as it is
       (let [msrc (str root "/test/core/kernel/munits")
             low #(second (first (lower-input root "clojure" "cr6.msample" msrc nil)))
             u1 (low) u2 (low)]
         (if (or (vector? u1) (vector? u2))
           (add! [:control "counters-relowered" false (str "not lowered: " (pr-str (if (vector? u1) u1 u2)))])
-          (let [ka (dissoc (unit-keys reg u1) [:link]) kb (dissoc (unit-keys reg u2) [:link])
+          (let [ka (dissoc (unit-keys reg u1) counters-name) kb (dissoc (unit-keys reg u2) counters-name)
                 mv (vec (for [n (into (set (keys ka)) (keys kb)) :when (not= (get ka n) (get kb n))] n))
                 t (apply str (map k/print-unit (:units (split (canonical u2)))))
                 kept (str/includes? t "\"\\\"tag__1\\\"\"")]
