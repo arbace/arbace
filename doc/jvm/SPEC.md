@@ -25,7 +25,7 @@ The format checks of JVMS 4.8 (JV3, §8) are a third reading of the same forms, 
 ## 2. The class file
 
 ```
-(jvm/class-file {:minor 0 :major 70}                 ; and :magic N when it is not 0xCAFEBABE
+(jvm/class-file {:minor 0 :major 70}                 ; and :magic N when it is not 0xCAFEBABE, :pool-count N (§2.1)
  (pool [1 ENTRY] [2 ENTRY] ...)
  {:access 0x0021 :this 7 :super 2 :interfaces [8 9]}
  (fields (field {:access 0x0002 :name 9 :desc 10} ATTRIBUTE ...) ...)
@@ -37,11 +37,20 @@ The format checks of JVMS 4.8 (JV3, §8) are a third reading of the same forms, 
 Every number is the file's: `:access` the access flags' bits (JVMS tables 4.1-B, 4.5-A, 4.6-A; the text prints them in hex),
 `:this`, `:super`, `:name`, `:desc`, the interfaces and every other reference a constant pool index (`:super` 0 for
 `java/lang/Object` and `module-info`). The counts (`constant_pool_count`, `fields_count`, ...) and the lengths
-(`attribute_length`, `code_length`) are implied by the items.
+(`attribute_length`, `code_length`) are implied by the items (a malformed pool count stated, §2.1).
 
 ### 2.1 The constant pool (JVMS 4.4)
 
 `(pool [INDEX ENTRY] ...)`, in the file's order, each index stated (a `Long` or a `Double` takes two: the next index skips one).
+
+`constant_pool_count` is implied: the last entry's index plus its slots (two for a `Long` or a `Double`, JVMS 4.4.5), 1 for no
+entry. The header states it, `:pool-count N`, only where the file's is another that the entries can still be read from (queue
+770, found by review 769b): a last `Long` or `Double` at index count-1, its second slot past the pool (JVMS 4.4.5: index n+1
+must be valid; HotSpot's "Invalid constant pool entry", the format checks' `:pool-entry`), or a count of 0 with no entry (JVMS
+4.1; `:pool-size`). Both are malformed and no producer writes them; the forms keep the count so the file prints back byte for
+byte, and `encode` refuses any other stated count. Before, the reader stopped at the count and the writer derived it, so such a
+file printed back with the count one more (or 1 for 0); a well-formed pool ending on a wide entry was never affected.
+Fixtures: test/jvm/fixtures/pool (bin/repr-jvm unit).
 
 | tag | entry |
 |---|---|
@@ -188,7 +197,7 @@ fail) are described in doc/classes/CLASSFILE-CROP-SURVEY.md, "As built: JV0, JV1
 `jvm/class` form.
 
 ```
-(jvm/class {:minor 0 :major 70 :access 0x0021 :this "Hello" :super "java/lang/Object" :interfaces []}
+(jvm/class {:minor 0 :major 70 :access 0x0021 :this "Hello" :super "java/lang/Object" :interfaces []}   ; :magic, :pool-count as :full's
  (fields (field {:access 0x0002 :name "x" :desc "I"} (ConstantValue [:int 3])) ...)
  (methods
   (method {:access 0x0001 :name "<init>" :desc "()V"}

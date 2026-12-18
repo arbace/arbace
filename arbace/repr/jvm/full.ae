@@ -112,13 +112,14 @@
 (def pool-heads (into {} (map (fn [[t [h w]]] [h [t w]]) pool-tags)))
 
 (defn- read-pool
-  "[entries names]: entries the pool's [index form] in order; names an object array of the Utf8 entries' strings."
+  "[entries names n]: entries the pool's [index form] in order; names an object array of the Utf8 entries' strings; n the
+  file's constant_pool_count."
   [^bytes b ^longs p]
   (let [n (u2! b p)
         names (object-array (max n 1))]
     (loop [k 1 out (transient [])]
       (if (>= k n)
-        [(persistent! out) names]
+        [(persistent! out) names n]
         (let [tag (u1! b p)
               [head w] (or (pool-tags tag) (throw (ex-info (str "repr/jvm: constant pool tag " tag " at entry " k) {:tag tag})))]
           (case w
@@ -144,10 +145,30 @@
   (if (and (seq? x) (= 'bits (first x))) (Long/parseUnsignedLong ^String (second x) 16)
       (throw (ex-info (str "repr/jvm: not a (bits \"...\") form: " (pr-str x)) {}))))
 
-(defn- write-pool [^ByteArrayOutputStream o entries]
-  (let [n (if (seq entries)
-            (let [[k form] (peek (vec entries))] (+ k (if ('#{Long Double} (first form)) 2 1)))
-            1)]
+(defn pool-count
+  "The constant_pool_count the entries imply (JVMS 4.1, 4.4.5): the last entry's index plus its slots (a Long or a Double two),
+  1 when there is none."
+  ^long [entries]
+  (if (seq entries)
+    (let [[k form] (peek (vec entries))] (+ (long k) (if ('#{Long Double} (first form)) 2 1)))
+    1))
+
+(defn- stated-count?
+  "Whether n is a constant_pool_count the entries can be read from, other than the one they imply: the reader stops at index n,
+  so a file's count is the implied one but where a last Long or Double's second slot lies past it (n one less: JVMS 4.4.5's
+  n+1 not valid) or the pool is empty and the count 0 (JVMS 4.1's at least 1). Both are malformed (the format checks'
+  :pool-entry and :pool-size); the forms keep them so that the file prints back byte for byte."
+  [n entries]
+  (let [implied (pool-count entries)]
+    (or (and (empty? entries) (= n 0))
+        (and (seq entries) ('#{Long Double} (first (second (peek (vec entries))))) (= n (dec implied))))))
+
+(defn- write-pool [^ByteArrayOutputStream o entries stated]
+  (let [implied (pool-count entries)
+        n (cond (or (nil? stated) (= stated implied)) implied
+                (stated-count? stated entries) stated
+                :else (throw (ex-info (str "repr/jvm: a constant pool count of " stated " where the entries give " implied)
+                                      {:pool-count stated})))]
     (w2 o (check-u n 16 "the constant pool's count"))
     (loop [expect 1 es (seq entries)]
       (when es
@@ -507,7 +528,7 @@
   [^bytes b]
   (let [p (long-array [0])
         magic (u4! b p) minor (u2! b p) major (u2! b p)
-        [pool names] (read-pool b p)
+        [pool names n-pool] (read-pool b p)
         acc (u2! b p) this (u2! b p) super (u2! b p) ifs (read-u2s b p)
         fields (rep (u2! b p) #(read-member b p names 'field))
         methods (rep (u2! b p) #(read-member b p names 'method))
@@ -516,7 +537,9 @@
     (when (> end (alength b)) (throw (ex-info "repr/jvm: truncated" {})))
     (apply list
            (cond-> ['jvm/class-file
-                    (cond-> {:minor minor :major major} (not= magic 0xCAFEBABE) (assoc :magic magic))
+                    (cond-> {:minor minor :major major}
+                      (not= magic 0xCAFEBABE) (assoc :magic magic)
+                      (not= n-pool (pool-count pool)) (assoc :pool-count n-pool))
                     (apply list 'pool pool)
                     {:access acc :this this :super super :interfaces ifs}
                     (apply list 'fields fields)
@@ -527,12 +550,12 @@
 (defn encode
   "The class file of :full forms."
   ^bytes [form]
-  (let [[head {:keys [minor major magic]} [_ & pool] {:keys [access this super interfaces]} [_ & fields] [_ & methods]
+  (let [[head {:keys [minor major magic pool-count]} [_ & pool] {:keys [access this super interfaces]} [_ & fields] [_ & methods]
          [_ & attrs] trailing] form
         o (out)]
     (when (not= head 'jvm/class-file) (throw (ex-info (str "repr/jvm: not a (jvm/class-file ...) form: " head) {})))
     (w4 o (or magic 0xCAFEBABE)) (w2 o minor) (w2 o major)
-    (write-pool o pool)
+    (write-pool o pool pool-count)
     (w2 o access) (w2 o this) (w2 o super) (write-u2s o interfaces)
     (doseq [ms [fields methods]]
       (w2 o (count ms))
