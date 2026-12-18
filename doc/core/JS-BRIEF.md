@@ -2,7 +2,7 @@
 
 Status: a brief with a pilot, 2026-12-18, branch `core-js-brief-758-1218` from 335e703a6 (the core chain's tip), this host
 (arm64, stage 0, light runs). **Ruled (the user, 2026-12-18): CR11-J1 to CR11-J12, all (a)**, "start now" (§11); J-S1 is queue
-782. As the brief was written, what was built carried the recommended option, was marked EXPERIMENTAL, and nothing ran it: no
+782 (doc/core/SPEC.md §29.1-§29.7), J-S2 queue 797 (§29.8-§29.13: the twin below is go/arbace/corejs, tools/jscore removed). As the brief was written, what was built carried the recommended option, was marked EXPERIMENTAL, and nothing ran it: no
 check, gate step or key. The model is queue 706's CR9b
 brief. CR11 has put OCaml, Python, Go, Wasm and Haskell onto the core (doc/core/SPEC.md §22-§28), each crop's machine its
 oracle. JavaScript is not in doc/core/PLAN.md yet. The user's scope for the crop is single-page HTML+WebGPU apps and Bun apps.

@@ -8295,7 +8295,7 @@ stale copy found), before the sample's checks.
   failed); `bin/core-kernel bound-gen` rewrote
   test/core/bound/{bzip2,mixed}.core and go/arbace/corebound/adapters.ae (their dialect keys; `bin/core-kernel bound`: 18, 0
   failed); `bin/core-kernel control`: 11, 0 failed.
-- **The pilot's twin** (tools/jscore, EXPERIMENTAL, by hand) now reads arbace.kernel.js's units: a suspension's operands from
+- **The pilot's twin** (tools/jscore, EXPERIMENTAL, by hand; since J-S2 go/arbace/corejs, §29.8, and tools/jscore removed) now reads arbace.kernel.js's units: a suspension's operands from
   its packed value. `tools/jscore/pilot.sh`: the 10 own cases equal on jsi and on the twin, `interp-static 0`, the six
   controls as before (four differ, two refused and equal). The samples js_sample and js_sample_strict run on the twin equal to
   jsi, every function on the core (`interp-static 0`); the module sample is refused (`js.module-body` not in the pilot's
@@ -8329,7 +8329,7 @@ test262's pinned tree and QuickJS's (GOMODCACHE). Its memory: three judge proces
 so `:mem-gib 3` (ESTIMATE: three times the largest; `--jobs 2` halves it at a third more time). Its time: about 30 s with 3
 shards, the sample 3 s.
 test262 whole is a `:nightly` step of the same command with `--test262` (J-S3), and the read corpora's `--all` beside it.
-The twin's run of the essential runs (CR11-J12's second half) is slice 2's (J-S2).
+The twin's run of the essential runs (CR11-J12's second half) is slice 2's (J-S2): §29.13's core-js-run.
 
 ### 29.6 Decisions slice 1 adds (J-S1-D1 to J-S1-D13), not taken: what is built carries the recommended option
 
@@ -8370,7 +8370,7 @@ The twin's run of the essential runs (CR11-J12's second half) is slice 2's (J-S2
 - *Recommended: (a).*
 
 **DECISION J-S1-D6: the pilot's files.**
-- (a) **test/core/jspilot.ae removed (arbace.kernel.js holds its table); tools/jscore kept EXPERIMENTAL, its pilot.sh on
+- (a) **test/core/jspilot.ae removed (arbace.kernel.js holds its table); tools/jscore kept EXPERIMENTAL (until J-S2-D6), its pilot.sh on
   arbace.kernel.js's judge and the twin reading the suspension's shape.**
 - (b) Both kept: two tables to keep in step.
 - (c) The twin removed until slice 2: the pilot's evidence for J-S2 lost.
@@ -8442,3 +8442,225 @@ The twin's run of the essential runs (CR11-J12's second half) is slice 2's (J-S2
 - §29.5's step added to test/gate/crops/js.edn, and the gate's reading of it, after the tag (the main host's).
 - After 782c: the same runs (its counts unchanged here), the four appended versions' steps (enc, bound, control, the crops'
   samples; `bound-gen` rewrote nothing: the boundary units and corebound do not move).
+
+### 29.8 J-S2: JavaScript's evaluator on the core (queue 797)
+
+Built on branch core-js-s2-797-1218 from 28d47554d (J-S1 with its review's fixes), this host (arm64, stage 0, light runs,
+GOMAXPROCS 4). JS-BRIEF's J-S2, with CR11-J5 to CR11-J9 and CR11-J11 as the user ruled them (all (a)): the evaluator a package
+of its own over jsi's AOT registry, jsi unchanged (its key 00ba2ddaf1989b2e…, its records and checks as they were); exceptions
+and finally the core's (CR11-J5); generators and async a one-shot `dc.capture` whose suspension is jsi's coroutine, a leaf
+(CR11-J6: the core evaluator's own one-shot route not exercised); the event loop the host's (CR11-J7); modules through jsi's
+cases (CR11-J11); jsi's verdict per run the oracle. No operation, attribute or dialect version is added (test/core/dialects.edn
+unchanged); arbace.kernel.js's lowering unchanged (§29.1-§29.3).
+
+**The evaluator** (`go/arbace/corejs`):
+
+- **The package** `corejs` (go/arbace/corejs.ae; read.ae, eval.ae, twin.ae) is the pilot's twin (tools/jscore, queue 758, J-S1's
+  782), written as Go and read into these Go forms by repr/go's native reader (`bin/repr-go read --reader native` in a module of
+  jsi's print; J-S2-D6). tools/jscore and its pilot.sh are removed: `bin/core-kernel js-run-sample` holds what pilot.sh held.
+- **The build** (`bin/lib/core/js-build`, keyed by jsi's key, the forms, repr/go and itself; `--ensure`): jsi's print
+  (bin/lib/repr-js/build.bash's), jsi's package main as the library `aotjsi` (as bin/lib/jsi/aot.bash makes it for js2g's
+  programs), corejs printed by repr/go, a main of three lines; TamaGo's go, CGO_ENABLED=0, jsi's Go cache; about 25 s cold, 1 s
+  warm. `.tmp/core-js/jscore` is jsi's command with `CORE_JS_UNITS`'s units attached.
+- **The index** (`CORE_JS_UNITS`), a line a unit: `SOURCE GOAL CORE` (GOAL script, strict or module; CORE the unit's text) or
+  `SOURCE GOAL - CLASS OP WHY` (the lowering refused it). Each unit is lowered by jsi at start (its key, its functions' shapes),
+  its header held to jsi's goal and strictness (class `key`), each `unit.js` compiled to a `rt.Region` in jsi's order (class
+  `shape` otherwise), and registered (`rt.AOTRegister`, `rt.AOTRegisterShape`): jsi's attach then runs every function of the
+  unit on the evaluator (`interp-static 0`). A unit the evaluator refuses, or the lowering refused, is registered by its key with
+  no shapes under the name `jsi CLASS OP SOURCE`: jsi's attach leaves it on the machine and its functions entered there are
+  counted in the run's row under that name (J-S2-D2). `CORE_JS_LOG`: a line a unit, `core SOURCE GOAL N`, `jsi SOURCE GOAL
+  CLASS OP WHY` (OP the innermost core operation being compiled, or the lowering's), `nounit SOURCE GOAL WHY` (jsi's front end
+  rejects it).
+- **What the evaluator runs itself**: the dataflow (each SSA value in jsi's frame's register of its number) and the core's
+  control: `scf.if`, `scf.and`, `scf.or`, `scf.elvis`, `scf.loop` (with its per-iteration cells), `scf.block`, `scf.break`,
+  `scf.continue`, `scf.switch`, `dc.prompt`, `dc.wind`, `dc.abort`, `core.return`, `scf.yield`. Every other operation is a leaf,
+  jsi's case for its `:js` (`rt.AOTCase_NAME`, its statics rebuilt from the core's attributes); a region-taking leaf
+  (`scf.scope`'s scope-record and with, for-in, for-of, the winds, derived-return, optional, block) is given the core's regions.
+  Added at J-S2: `unit.init` (js.module-body: jsi's case, ExecuteModule's environment and cells, with the core's region),
+  `unit.import` (import-call, import-meta: leaves; loading and linking the host's), `core.trap` (pending), and `scf.loop
+  :copy-record` as jsi's loop case with the core's three regions (J-S2-D5; the pilot refused it).
+- **The step** (J-S2-D1): the evaluator counts a step where jsi's machine counts one, a turn of a loop it runs itself (rt's
+  `(*Agent).step`, transcribed over the exported `ag.M.Steps` and `ag.M.StepLimit`, the limit's abort `rt.Abort`); calls,
+  for-in, for-of and the trampoline count theirs in jsi's cases. The shared agents' stop check every 1,024 steps is rt's alone
+  (unexported). `CORE_JS_STEP=off` leaves the count out (the control step-off).
+
+### 29.9 The runs and their judge (`bin/core-kernel js-run`, bin/lib/core/js-run)
+
+- **The plan**: jsi's essential eval plan, `bin/lib/jsi/check.bash`'s `jsi_check_plan` restricted to test/js/essential-eval.txt's
+  IDs: 1,027 runs of test262 and QuickJS (run-batch's lines) and jsi's 10 own cases (`jsi run --zone utc`), **1,037 rows**.
+- **The units of a run** (J-S2-D4): its file at its goal and strictness; for a test262 run, the harness files it evaluates
+  (assert.js, sta.js, doneprintHandle.js for an async test, its includes) at the run's strictness; the modules its file imports
+  (a relative specifier of `from`, `import` or `import()`), followed through their imports, at the goal module. 1,090 units,
+  lowered by jsi and judged by arbace.kernel.js in `--jobs` shards (bin/lib/core/js's `js_shards`, §29.3, its waits and
+  trailers); a unit the judge passes is the index's with its core text, one it fails is left to jsi's machine with its class.
+- **Both sides**: jsi's run-batch (jsi itself, the oracle) and the evaluator's, in `--jobs` shards, each process waited for by
+  its pid, every run a row (a shard that died: each run without a row retried alone, as jsi's check does; a run that fails
+  alone gets an `aborted` row, so its verdict differs); jsi's own cases by `run`, their printed output the outcome.
+- **The judge per run** (J-S2-D8): jsi's verdict (the outcome, the missing column, QuickJS's caller or an async test's last
+  line) and the evaluator's equal. A row is:
+  - `different` when they differ;
+  - `refused no-unit` when jsi's front end rejects the run's file (a syntax-negative test: nothing runs on either side);
+  - `refused CLASS` when any unit or function of the run was left to jsi's machine (J-S2-D3, as CR11-O23 (a)): never equal;
+  - `equal` otherwise.
+- **No silent fallback** (J-S2-D2): a row's fallbacks, `CLASS/OP`, are each unit of the run the index left to jsi (the
+  lowering's class or the evaluator's, with its operation); `absent/-` when jsi's machine ran a function of a unit no index entry
+  holds, `unattached/-` of a registered unit not attached (its shapes not the program's, `--aot-disable`), each from
+  run-batch's interp-static and the unit it names; `run-time/core.eval` or `run-time/-` when it ran code made at run time
+  (interp-dynamic: a direct eval's when a unit of the run holds one, else a built-in's: Function, an indirect eval,
+  `$262.evalScript`); `nocount/-` when the row carries no count (the evaluator registered nothing). rows.tsv: ID RESULT CLASS
+  FALLBACKS (functions on jsi's machine) FALLBACK-LIST STEPS (`=` when the evaluator's step count is jsi's) JSI-US CORE-US
+  JSI-OUTCOME CORE-OUTCOME.
+- **The record**, test/core/kernel/js-run-results.edn: `{:runs :equal :different :refused {CLASS N} :fallback-rows N
+  :fallbacks {"CLASS OP" rows}}`; `--record` only after a run with no difference; a run is held to the whole line, which must
+  exist. 1 on a difference, a shard's failure or the record.
+
+### 29.10 The run sample and the controls (`bin/core-kernel js-run-sample`)
+
+The 10 own cases and §29.4's four samples, each run without the harness (run-batch's raw; the module quickjs-module) on both
+sides: each row equal, its steps jsi's, its printed output (`run --zone utc`) jsi's, but js_sample, whose direct eval's code is
+made at run time: refused `run-time/core.eval`, its output jsi's. **14 cases, 11 controls: ok**, about 3 s warm. Each control
+changes the evaluator's input or run; its result `RESULT:FALLBACKS STEPS` must begin with the expected prefix:
+
+| control | the change | expected |
+|---|---|---|
+| op | control.js's unit: `===` made `!==` | `different:` |
+| swap | control.js's unit: two operands of `+` swapped | `different:` |
+| finally | control.js's unit: a finally's region emptied | `different:` |
+| tail | tail-calls.js's unit: `:tail` dropped (a RangeError) | `different:` |
+| unknown | an operation renamed `core.constant` | `refused:op/core.constant` |
+| key | the header strict for a sloppy run | `refused:key/unit.js` |
+| withheld | control.js's index line removed | `refused:absent/-` |
+| lowering | control.js's index line a lowering's refusal (`- lift -`) | `refused:lift/-` |
+| aot-disable | run-batch `--aot-disable` (every unit on the machine) | `refused:unattached/-` |
+| unregistered | `CORE_JS_UNITS` empty (jsi's machine alone, no count) | `refused:nocount/-` |
+| step-off | `CORE_JS_STEP=off` | `steps-differ: equal:-` (16 steps jsi's, 7 the evaluator's) |
+
+The pilot's six (op, swap, finally, tail, unknown, key: pilot.sh, 758) printed `differs` or `refused 1`, not their class or
+operation; the other five are J-S2's. Before the classes, the five fallback controls were invisible: the pilot's twin judged a
+row by its output alone, and an unregistered run printed no count.
+
+### 29.11 Measured (2026-12-18, this host)
+
+| run | rows | equal | different | refused (class) | fallback rows (class/op) | steps jsi's | jsi / the evaluator (us summed) |
+|---|---:|---:|---:|---|---|---:|---|
+| `js-run --essential`, the scratch build before the import scan (modules by `*FIXTURE*`) | 1,037 | 904 | 0 | no-unit 42, run-time 88, absent 3 | 91: run-time 88, absent 3 | 1,037 | 5,965,694 / 3,591,394 |
+| `js-run --essential --record` (go/arbace/corejs's build) | 1,037 | **907** | **0** | no-unit 42, run-time 88 | 88: run-time/core.eval 74, run-time/- 14 | **1,037** | 5,327,951 / 3,885,658 |
+| the same, the evaluator registering nothing (a wrapper unsetting `CORE_JS_UNITS`) | 1,037 | 0 | 0 | no-unit 42, nocount 995 | 1,037: nocount/- | 1,037 | |
+| `js-run-sample` | 14 | 13 | 0 | run-time 1 (js_sample) | 1: run-time/core.eval | 14 | |
+
+- **The units**: 1,090 (the 1,027 runs' files, test262's harness at both strictnesses, 48 imported modules); jsi's front end
+  rejects 42 (the syntax-negative tests); arbace.kernel.js's judge passes the other 1,048 (none left to jsi by the lowering);
+  the evaluator takes all 1,048 (none refused). 158 of the 1,037 rows run a module, an `import()` or both: all equal but those
+  whose code is made at run time.
+- **The 88 run-time rows**: 74 run a direct eval's code (test262's eval-code, annexB's eval, QuickJS's test_eval and
+  test_closure), 14 a built-in's (Function, an indirect eval, `$262.evalScript`, `$262.createRealm`'s evalScript). Their units ran
+  on the evaluator; the code made at run time ran on jsi's machine (interp-dynamic), so the row is refused (J-S2-D3).
+- **The steps**: every row's step count is jsi's (1,037 of 1,037): the evaluator counts a loop's turn where jsi's machine does,
+  and the rest are jsi's cases'. With `CORE_JS_STEP=off`, control.js counts 7 against jsi's 16.
+- **Time**: one run of each side (no repeats; a loaded host, 8 cores shared with other agents): the runs' own times summed,
+  jsi 5.3 s, the evaluator 3.9 s (0.73x); the evaluator's start registers 1,090 units (about 0.5 s a process, outside the runs'
+  times). The whole `js-run --essential`: 45-51 s with 3 jobs (the lowering and judge of the units about 20 s, the two sides'
+  runs about 15 s). The pilot's 1,027 runs ran at the same order of speed (JS-BRIEF §0); a quiet measurement is the main host's.
+- **The driver's controls** (by hand, `CORE_JS_EXE` a wrapper of .tmp/797's): the evaluator dying after its first row of a
+  run-batch (`exit 137`; each run without a row retried alone, each dying again, an `aborted` row, its verdict different: rc
+  1, 343 s); the evaluator registering nothing (rows with no count: 995 `refused nocount`, rc 1, the record's line not held).
+- **J-S1 unchanged** after `js_shards` was factored out of bin/lib/core/js: `js-sample` 48 judged, 0 failed; `js --essential`
+  1,107 units, 1,065 printed back byte for byte, 42 refused front-negative, 119,104 operations, held to its record.
+
+### 29.12 Decisions J-S2 adds (J-S2-D1 to J-S2-D8), not taken: what is built carries the recommended option
+
+**DECISION J-S2-D1: the step counter.**
+- (a) **The evaluator's own step, a transcription of rt's `(*Agent).step` over the exported `ag.M.Steps`, `ag.M.StepLimit` and
+  `rt.Abort`, counted where jsi's machine counts one (a loop's turn); jsi unchanged.** Every essential row's count is jsi's; the
+  shared agents' stop check every 1,024 steps stays rt's (an agent spinning in an evaluator's loop with no call sees a stop
+  request late).
+- (b) CR11-J9 (a) as the user ruled it: `rt.AOTStep(ag)` exported (one line in rt), the check included; jsi's key moves once,
+  its records unchanged, bin/jsi's checks rerun at the new key on the main host.
+- (c) No count (the pilot's): a runaway loop meets only the CPU limit, and the rows' steps differ.
+- *Recommended: (a) now, as the brief of queue 797 keeps jsi unchanged; (b) with jsi's next change of its own.* **CR11-J9 was
+  ruled (a), the export: this slice holds the count equal without it, and the user may still ask for the export.**
+
+**DECISION J-S2-D2: what a fallback is, and its naming.**
+- (a) **Every unit of a run left to jsi's machine, named `CLASS/OP` (the lowering's refusal or the evaluator's, its innermost
+  operation), and every function jsi's machine ran (run-batch's interp-static and interp-dynamic): `absent/-`, `unattached/-`,
+  `run-time/core.eval` or `run-time/-`, `nocount/-` for a row with no count; a refused unit registered by its key with no
+  shapes under its name, so jsi's own count names it.**
+- (b) The counts alone (the pilot's `interp-static N`): the class of the first unit unknown.
+- (c) A hook in jsi's machine reporting each function it runs: jsi changes.
+- *Recommended: (a).* As CR11-O25 (a) and CR11-P-D1 (a).
+
+**DECISION J-S2-D3: a run with a fallback.**
+- (a) **Refused, its class the first fallback's, never equal, even when its output is jsi's; counted in the rows and the
+  record (`:fallback-rows`, `:fallbacks`).** The 88 runs whose code is made at run time are refused `run-time`.
+- (b) Equal, the fallbacks counted beside: 995 rows equal (all but the syntax-negative tests), the row's verdict not the
+  evaluator's alone.
+- (c) The code made at run time lowered at run time: a lowering of jsi's IR onto the core in Go, beside arbace.kernel.js's (a
+  second copy), or the units made by an eval's text keyed and lowered ahead (its context is the caller's: not knowable ahead).
+- *Recommended: (a)*, as CR11-O23 (a); (c) when the core's own evaluator (CR12) lowers at run time.
+
+**DECISION J-S2-D4: the units of a run.**
+- (a) **Its file at its goal and strictness, the harness files it evaluates at its strictness, and the modules it imports (a
+  relative specifier of `from`, `import` or `import()`), followed through their imports.**
+- (b) Its directory's `*FIXTURE*.js` for a module test: 3 rows left their modules absent (QuickJS's test_cyclic_import.js,
+  dynamic-import's always-create-new-promise.js at both strictnesses).
+- (c) The modules jsi's loader loads, logged by a hook: jsi changes.
+- *Recommended: (a).* A specifier built at run time (`import(name)`) is not found: its module counted `absent`, never silent.
+
+**DECISION J-S2-D5: `scf.loop :copy-record`.**
+- (a) **jsi's loop case with the core's three regions (a region-taking leaf, as for-in and for-of): the record's per-iteration
+  copy (rt's `perIteration`, its `Record` unexported) jsi's.**
+- (b) The evaluator's own loop with the copy: rt's record fields are unexported.
+- (c) Refused, class `op` (the pilot's): the unit left to jsi.
+- *Recommended: (a).*
+
+**DECISION J-S2-D6: the evaluator's form.**
+- (a) **Go forms, go/arbace/corejs, read from the Go text by repr/go's native reader, printed back by js-build; tools/jscore
+  and its pilot.sh removed (js-run-sample holds their cases and controls).**
+- (b) tools/jscore kept as Go text: Arbace's own code not in its own forms.
+- (c) Hand-written forms: the same forms at more cost.
+- *Recommended: (a).*
+
+**DECISION J-S2-D7: a run whose file jsi's front end rejects.**
+- (a) **Refused `no-unit` (42, the syntax-negative tests): nothing runs on either side.**
+- (b) Equal: the verdicts are equal, but the evaluator decided nothing.
+- (c) Left out of the plan: the plan no longer jsi's.
+- *Recommended: (a).*
+
+**DECISION J-S2-D8: the oracle and the judge.**
+- (a) **jsi's run of the same plan line under the same run-batch, its outcome, missing column and QuickJS's caller or the async
+  test's last line, against the evaluator's; the step count compared and reported (every row's equal), not the verdict; each
+  test's own verdict jsi's check's (test/js/check-eval.edn), not judged again here.**
+- (b) Each run held to its test's own verdict as well (arbace.js.check's judge over the evaluator's rows): the same verdicts
+  where jsi's equal the evaluator's, a stage 0 judge more.
+- (c) The steps part of the verdict: a step difference with equal outputs is the evaluator's count, not the program's behavior.
+- *Recommended: (a).*
+
+### 29.13 The gate step, designed, not added; the main host's runs
+
+In test/gate/crops/js.edn, after §29.5's core-js:
+
+```clojure
+{:name core-js-run :mem-gib 3 :phase :essential :chain core-js :essential-when-changed :js :needs [js-essential]
+ :cmd "bin/core-kernel js-run-sample && bin/core-kernel js-run --essential"
+ :hosts [:stage0 :go] :never-loads [arbace.j2g] :pins ["test/js/corpora.edn"]
+ :inputs [:lib-tools :tools :jsi "bin/core-kernel" "bin/lib/core/js" "bin/lib/core/js-run" "bin/lib/core/js-build"
+          "bin/lib/jsi/check.bash" "bin/lib/repr-js/build.bash" "bin/lib/repr-js/corpora.bash" "bin/repr-go"
+          "go/arbace/corejs.ae" "go/arbace/corejs" "arbace/repr/go.ae" "arbace/repr/go"
+          "arbace/kernel.ae" "arbace/kernel/js.ae" "arbace/kernel/control.ae" "arbace/js/dialect.ae" "test/js/dialect.edn"
+          "test/js/essential-eval.txt" "test/js/features.edn" "test/js/jsi/run" "test/core/kernel/js_sample.js"
+          "test/core/kernel/js_sample_strict.js" "test/core/kernel/js_sample_module.js" "test/core/kernel/js_sample_wind.js"
+          "test/core/kernel/js-run-results.edn" "test/core/flat.edn" "test/core/cstruct.edn" "test/core/managed.edn"
+          "test/core/control.edn" "test/core/cr11.edn" "test/core/dialects.edn"]
+ :summary ["^core.js run|^   FAIL|^   DIFF|^   refused |^   fallback " 30]}
+```
+
+and its controls in the fragment's `;;@ controls`: `core-js-run "bin/lib/core/js-run"` (the 11 controls live in
+`run_js_run_sample`). Its memory: the largest process 0.9 GB (`/usr/bin/time -v`, the essential run; the sample 0.8 GB), three jobs
+under 3 GiB; its time about 50 s with 3 jobs, the sample 3.5 s, the evaluator's build 25 s cold.
+
+The main host's runs:
+- `bin/core-kernel js-run-sample` and `bin/core-kernel js-run --essential` on linux-amd64 (jscore built by js-build): the same
+  record expected (1,037 runs, 907 equal, 0 different, 42 no-unit, 88 run-time).
+- J-S3: the evaluator over test262 whole (the eval record's 92,614 rows) and QuickJS's, nightly, after §29.7's round trip; a
+  quiet speed measurement of the evaluator against jsi.
+- §29.13's step added to test/gate/crops/js.edn, after the tag.

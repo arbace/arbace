@@ -141,7 +141,7 @@ js_record_line() { # W: the record's line of a run, {:units :pass :fail :refused
 
 js_record_hold() { # LINE REC: the run's record line LINE held to the record REC, all of it (the review's L1); 1 when REC is
   # missing or differs
-  [ -f "$2" ] || { echo "   FAIL no record ${2#$root/} (bin/core-kernel js --essential --record)"; return 1; }
+  [ -f "$2" ] || { echo "   FAIL no record ${2#$root/} (its run with --record)"; return 1; }
   local want; want=$(grep -v '^;;' "$2")
   [ "$1" = "$want" ] || { echo "   FAIL the run $1, the record's $want (${2#$root/})"; return 1; }
 }
@@ -174,6 +174,45 @@ run_js_sample() { # bin/core-kernel js-sample: the samples' IR jsi's now, with i
   return $rc
 }
 
+js_shards() { # W JOBS [CORE-DIR]: W/units.tsv's units (ID GOAL SOURCE) lowered by jsi and judged in JOBS shards (W/s/I.tsv,
+  # .lower, .prints, .rows, .judge), each unit's core text in CORE-DIR when given; 1 naming each shard that failed (the review's H1)
+  local w=$1 jobs=$2 keep=$3 i st rc=0 exe
+  local -a pids
+  exe=$(jsi_exe)
+  [ -z "$keep" ] || mkdir -p "$keep"
+  awk -v j="$jobs" -v d="$w/s" '{ print > (d "/" (NR % j) ".tsv") }' "$w/units.tsv"
+  # jsi lowers each shard, each process waited for by its pid (the review's H1: a bare wait returns 0), a row a unit
+  pids=()
+  for ((i = 0; i < jobs; i++)); do
+    [ -s "$w/s/$i.tsv" ] || continue
+    ( ulimit -v 4194304; exec "$exe" lower --batch "$w/s/$i.tsv" --out "$w/s/$i.prints" > "$w/s/$i.lower" 2> "$w/s/$i.lower.err" ) &
+    pids[i]=$!
+  done
+  for i in "${!pids[@]}"; do
+    wait "${pids[i]}"; st=$?
+    [ $st = 0 ] || { echo "   FAIL jsi lower --batch, shard $i: exit $st ($(tail -1 "$w/s/$i.lower.err" 2>/dev/null))"; rc=1; }
+    [ "$(wc -l < "$w/s/$i.lower")" = "$(wc -l < "$w/s/$i.tsv")" ] ||
+      { echo "   FAIL jsi lower --batch, shard $i: $(wc -l < "$w/s/$i.lower") rows for $(wc -l < "$w/s/$i.tsv") units"; rc=1; }
+  done
+  # the judge of each shard, waited for by its pid: exit 0, or 1 when a unit failed, and its trailer last
+  pids=()
+  for ((i = 0; i < jobs; i++)); do
+    [ -s "$w/s/$i.tsv" ] || continue
+    (cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-2GiB} arbace_tool -m arbace.kernel.js judge "$root" "$w/s/$i.tsv" "$w/s/$i.prints" \
+       "$w/s/$i.rows" ${keep:+"$keep"}) > "$w/s/$i.judge" 2> "$w/s/$i.judge.err" &
+    pids[i]=$!
+  done
+  for i in "${!pids[@]}"; do
+    wait "${pids[i]}"; st=$?
+    if [ $st -gt 1 ] || [ ! -f "$w/s/$i.rows" ] || ! tail -1 "$w/s/$i.judge" | grep -q '^core\.js: [0-9]* units: '; then
+      echo "   FAIL the judge of shard $i: exit $st, no trailer or no rows"
+      grep -v 'Reflection warning\|recur arg for primitive\|Auto-boxing' "$w/s/$i.judge.err" | tail -5; rc=1
+    fi
+    grep '^   FAIL' "$w/s/$i.judge" | head -50 || true
+  done
+  return $rc
+}
+
 run_js() {
   local which=essential step=1 jobs=3 keep= record= w t262= qjs= bun= exe c i n rc=0 rec=$root/test/core/kernel/js-results.edn t0 st
   local -a pids
@@ -202,36 +241,7 @@ run_js() {
   done | LC_ALL=C sort -u | awk -v s="$step" '(NR - 1) % s == 0' > "$w/units.tsv"
   n=$(wc -l < "$w/units.tsv")
   [ "$n" -gt 0 ] || { echo "core-kernel js: no units" >&2; return 1; }
-  awk -v j="$jobs" -v d="$w/s" '{ print > (d "/" (NR % j) ".tsv") }' "$w/units.tsv"
-  # jsi lowers each shard, each process waited for by its pid (the review's H1: a bare wait returns 0), a row a unit
-  pids=()
-  for ((i = 0; i < jobs; i++)); do
-    [ -s "$w/s/$i.tsv" ] || continue
-    ( ulimit -v 4194304; exec "$exe" lower --batch "$w/s/$i.tsv" --out "$w/s/$i.prints" > "$w/s/$i.lower" 2> "$w/s/$i.lower.err" ) &
-    pids[i]=$!
-  done
-  for i in "${!pids[@]}"; do
-    wait "${pids[i]}"; st=$?
-    [ $st = 0 ] || { echo "   FAIL jsi lower --batch, shard $i: exit $st ($(tail -1 "$w/s/$i.lower.err" 2>/dev/null))"; rc=1; }
-    [ "$(wc -l < "$w/s/$i.lower")" = "$(wc -l < "$w/s/$i.tsv")" ] ||
-      { echo "   FAIL jsi lower --batch, shard $i: $(wc -l < "$w/s/$i.lower") rows for $(wc -l < "$w/s/$i.tsv") units"; rc=1; }
-  done
-  # the judge of each shard, waited for by its pid: exit 0, or 1 when a unit failed, and its trailer last
-  pids=()
-  for ((i = 0; i < jobs; i++)); do
-    [ -s "$w/s/$i.tsv" ] || continue
-    (cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-2GiB} arbace_tool -m arbace.kernel.js judge "$root" "$w/s/$i.tsv" "$w/s/$i.prints" \
-       "$w/s/$i.rows" ${keep:+"$w/core"}) > "$w/s/$i.judge" 2> "$w/s/$i.judge.err" &
-    pids[i]=$!
-  done
-  for i in "${!pids[@]}"; do
-    wait "${pids[i]}"; st=$?
-    if [ $st -gt 1 ] || [ ! -f "$w/s/$i.rows" ] || ! tail -1 "$w/s/$i.judge" | grep -q '^core\.js: [0-9]* units: '; then
-      echo "   FAIL the judge of shard $i: exit $st, no trailer or no rows"
-      grep -v 'Reflection warning\|recur arg for primitive\|Auto-boxing' "$w/s/$i.judge.err" | tail -5; rc=1
-    fi
-    grep '^   FAIL' "$w/s/$i.judge" | head -50 || true
-  done
+  js_shards "$w" "$jobs" "${keep:+$w/core}" || rc=1
   [ $rc = 0 ] || { echo "core.js: $n units ($which): a shard failed, no counts"; return 1; }
   js_report "$w" || rc=1
   case $which in bun|all)
