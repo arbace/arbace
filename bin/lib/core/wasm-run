@@ -124,9 +124,19 @@ run_wasm_run_sample() {
     (cd "$w/control/$nm" && CORE_WASM_UNITS=$w/control/$nm/units.list GOMEMLIMIT=${WAI_GOMEMLIMIT:-1500MiB} timeout "${WAI_TIMEOUT:-600}" \
       "$exe" wast "$w/plans.list" "$w/control/$nm/rows") 2> "$w/control/$nm/err" || true
     r=$(grep -F "[\"$id\" " "$w/control/$nm/rows" | head -1)
+    # (queue 743, M1) "w2g: N calls on the interpreter" is the AOT check's: the mutated unit did not load and wai ran the module,
+    # so the row's failure shows nothing of the evaluator's run of the change: not caught (but for MODULE "-", every unit withheld,
+    # whose failure that is); a decoy-... control, a unit made unloadable, must come out so
+    local why; why=$(echo "$r" | sed 's/^[^]]*:fail //' | cut -c1-110)
     case $r in
-      *' :fail '*) echo "   ok   control $nm: $id fails as it must: $(echo "$r" | sed 's/^[^]]*:fail //' | cut -c1-110)" ;;
-      *) echo "   FAIL control $nm: $id ${r:-has no row}"; fails=$((fails + 1)) ;;
+      *' :fail "'*'w2g: '*' calls on the interpreter'*)
+        if [ "$mo" = - ]; then echo "   ok   control $nm: $id fails as it must, wai's alone: $why"
+        elif [[ $nm == decoy-* ]]; then echo "   ok   control $nm: not caught, as a decoy must be: $why"
+        else echo "   FAIL control $nm: $id fails only as the interpreter's run (the unit not loaded): $why"; fails=$((fails + 1)); fi ;;
+      *' :fail '*) if [[ $nm == decoy-* ]]; then echo "   FAIL control $nm: a decoy caught: $why"; fails=$((fails + 1))
+                   else echo "   ok   control $nm: $id fails as it must: $why"; fi ;;
+      *) if [[ $nm == decoy-* ]]; then echo "   FAIL control $nm: a decoy, $id ${r:-has no row}"
+         else echo "   FAIL control $nm: $id ${r:-has no row}"; fi; fails=$((fails + 1)) ;;
     esac
   done < "$root/test/core/kernel/wasm-run-controls.txt"
   # the speed (CR11-16 (a)): test/core/kernel/wasm-run-speed.wast's compute loops on the evaluator and on wai, interleaved
