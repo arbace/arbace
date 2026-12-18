@@ -3310,11 +3310,15 @@ run), its entries in `arbace.attach`'s tables (`crop-dialects`, `crop-sources`, 
 `bin/lib/attach/program.bash`, its samples in `arbace.attach.check/crop-samples`, and its corpus to `bin/core-kernel attach
 corpus CROP SPEC MODE`.
 
-**The judge, since 740** (`arbace.attach.check/same`, every crop; its interface `(same CROP A B)`, nil or why not): CR6's
+**The judge, since 740** (`arbace.attach.check/same`, every crop; its interface `(same CROP A B)`, nil or why not): since queue
+786's review (M3), neither value may hold a sorted map, sorted set or record (`kind-refused`, asked first, before anything is
+compared or sorted: CR10-A15 (a), the rule queue 784 enforces in the encoder; every crop but Wasm, whose reader still builds a
+sorted map, `kind-exempt`, until 784); CR6's
 `enc/difference` (kinds, values and metadata at every depth, a double by its bits: `=` without its NaN, so `=` is not asked
 apart, review 769b's L2); the two values' CR6 encodings (one unit of the crop's dialect) byte for byte (CR10-A18); the crop's
 `.ae` text byte for byte where it has one (`ae-texts`: C's unit texts, Scheme's forms file, assembly's, Wasm's, LLVM's and the
-JVM's layouts, C++'s unit text, Python's forms as `bin/repr-python read` writes them); and, since review 769b (M1), **the crop's printed output of both values** (`prints`): Wasm's
+JVM's layouts, C++'s unit text, Python's forms written by `write-forms` after the judge's sort, `python-sorted`: not the text
+`bin/repr-python read` writes for an attached value, CR10-P3 (b)); and, since review 769b (M1), **the crop's printed output of both values** (`prints`): Wasm's
 binary encoder with the layer (a script's commands each), the JVM's class file, as hex, the text crops' `:print` with the layer,
 and C++'s `:print` of the file form and the forms (queue 773: mode `:full`'s original text, else mode `:lines`) and
 Python's (queue 786: mode `:full`'s the file's bytes, else the printer's text). The values and texts judge what the reader gave; the printed outputs judge what a consumer makes of it, where an order or a map's kind CR6 does
@@ -3609,12 +3613,14 @@ attach corpus`, whose reads go through `read`.
 - **The verbs** (`arbace.attach.python`): `:read` `{:path :main :full :minor}`: the file at `:path` read under the name `:main`
   (absent, the path's last name, as `bin/repr-python read` copies it), `:full` mode `:full` (each node's `:pos`, the tokens,
   the file's `:encoding` and `:bom` in the module's map, so that the print is the file's bytes), `:minor` the grammar (14, the
-  default, 3.14.10's; 15, 3.15.2's). Its value `{:forms [MODULE]}`, MODULE the `(python/module ...)` form, its map last, or
+  default, 3.14.10's; 15, 3.15.2's; another refused, thrown with `:class :minor`, the review's L2). Its value `{:forms [MODULE]}`, MODULE the `(python/module ...)` form, its map last, or
   `{:error ERROR}`, ERROR the `(python/error ...)` form of a file `ast.parse` rejects (CR10-P2); a file the runtime cannot
   decode is refused, thrown with its `:class`, both ways. `:print` `{:forms [MODULE]}`: the module's Python text, mode `:full`'s
   the file's bytes (`full-bytes`) as Latin-1 characters, one a byte, mode `:lines`' the printer's (`print-module`).
 - **CR10-A15 (a), the user's rule of 2026-12-18 (no sorted map or set crosses the pipe; readers hand plain maps, printers
-  sort):** the reader's maps are plain (`read-string`'s and `convert`'s `into {}`), no sorted collection. Its `.ae` writer
+  sort):** the reader's maps are plain (`read-string`'s and `convert`'s `into {}`), no sorted collection, and the judge now refuses one
+(`kind-refused`, before `python-sorted` runs; control `python judge sees a sorted map`: sample 1's module map made a sorted map,
+refused, where b136791a0's judge took it for the same). Its `.ae` writer
   (`write-forms`) prints a map's entries in their order, and stays so; the judge's printer sorts (CR10-P3 (b), queue 786's
   fast-forward, at main's word of 2026-12-18): `arbace.attach.check/python-sorted` rebuilds the value's maps as array maps,
   their entries sorted by their keys' printed forms, before `write-forms` writes Python's `.ae` text for the comparison. Python's
@@ -3623,19 +3629,26 @@ attach corpus`, whose reads go through `read`.
   prints `['b', 'a', 'c'] ['z', 'y']`. The proof is the control: with `python-sorted` undone, `type_comments.py`'s attached
   value is refused (its module map's `:type-ignores` and `:tokens` come back from CR6 in another order); with it, every file
   below is the same. `bin/repr-python read`'s text and every record are unchanged (442e1dcef's writer sort is undone).
-- **The samples** (`attach check`, 2026-12-18 14:11:31-14:13:17 UTC): test/python/samples' `classes.py`, `literals.py`,
+- **The samples** (`attach check`, 2026-12-18 14:11:31-14:13:17 UTC, at 442e1dcef): test/python/samples' `classes.py`, `literals.py`,
   `type_comments.py` (`:full`), `control.py` (`:lines`) and `patterns.py` under 3.15's grammar (`:full`); test/python/errors'
   `future-braces.py` (an error form both ways, "not a chance"); a file that is not there (thrown both ways). Twelve rows, each
   ok: the seven samples; `python print` (five printed both ways the same, the four `:full` ones the file's bytes); `python
   printed back` (the four `:full` samples, in process and attached); `python garbled-forms` (`:malformed` at byte 296, 103 ms);
   `python judge controls` (sample 1's value changed five ways of the six, no double in it, each refused); `python
-  canon-removed` (`map-entries` undone: 1 of the 7 refused, `type_comments.py`, the `.ae` texts differ). 102 judged, 0 failed
-  (90 before). After the fast-forward (CR10-P3 (b), 2026-12-18 15:04:43-15:05:40 UTC, the VM): 102 judged, 0 failed, `python
+  canon-removed` (442e1dcef's writer sort, `map-entries`, undone: 1 of the 7 refused, `type_comments.py`, the `.ae` texts
+  differ). 102 judged, 0 failed (90 before). After the fast-forward (CR10-P3 (b), 2026-12-18 15:04:43-15:05:40 UTC, the VM): 102 judged, 0 failed, `python
   canon-removed` with `python-sorted` undone, 1 of 7 refused (`type_comments.py`, the `.ae` texts differ); samples, errors and
-  synthetic both ways, 226 the same of 226.
+  synthetic both ways, 226 the same of 226. After the review's fixes (15:29:59-15:30:49 UTC): 108 judged, 0 failed; four more
+  samples (M2, L2): test/core/kernel/python-315.py, 3.15-only (`lazy import`, an unpacking comprehension), under `:minor 15`
+  forms and under the default an error form; functions.py under `:main "attach/renamed.py"`; classes.py under `:minor 13`,
+  refused both ways; and two rows: `python request keys` (the 3.15 file forms with `:minor 15` and an error form without, the
+  `:main` the module map's `:file`, the `:minor 13` refusal, each in process and attached: patterns.py reads alike under both
+  grammars, so it showed nothing crossing) and `python judge sees a sorted map` (M3). `python canon-removed`: 1 of 11 refused.
 - **The corpora** (`bin/core-kernel attach corpus python python:CORPUS[@ROOT],... both`, mode `:full`, the round trip's level 4
   read: test/python/corpora.edn's corpora by id, their files selected as tools/pydump/corpus.py selects them, each count its
-  `:files`; CPython's Lib/ extracted from the pinned tarball, the site-packages apks fetched by their pins (tools/pydump/
+  `:files`, refused otherwise since the review's M1 (the root normalized, each path relativized against it: a root with a
+  trailing slash had cut every path's first character, a missing root read nothing, both judged rc 0), a read that throws both
+  ways reported apart, not counted the same; CPython's Lib/ extracted from the pinned tarball, the site-packages apks fetched by their pins (tools/pydump/
   apks.sha256, aarch64) and extracted; stage 0, GOMAXPROCS=4, the large ones in three interleaved parts at once):
 
 | corpus | when (UTC) | files | the same both ways | in process | attached (the server's reader) | peak: server, client |
@@ -3645,6 +3658,11 @@ attach corpus`, whose reads go through `read`.
 | stdlib (335637 lines) | 14:17:17-14:25:46 | 720 | 720 | 106.2 s, 6.8 a second | 506.3 s, 1.4 a second (108.7 s) | 1067, 1195 MiB |
 | lib-test (667670 lines) | 14:26:12-14:41:08 | 1153 (4 errors) | 1153 | 200.6 s, 5.7 a second | 961.1 s, 1.2 a second (202.1 s) | 1663, 2090 MiB |
 | site-packages (330603 lines, 20 apks) | 14:41:33-14:46:07 | 921 | 921 | 64.6 s, 14.3 a second | 284.4 s, 3.2 a second (65.4 s) | 1333, 1534 MiB |
+
+  The rows above ran at 442e1dcef (its writer sorted, `map-entries`). At the tip after the review's fixes (no reader change):
+  samples, errors and synthetic both ways (15:31:17-15:31:35 UTC): 226, the same 226; stdlib and lib-test every 37th
+  (15:31:35-15:32:49): 51, the same 51, 0 thrown both ways. The reviewer's sparse runs at b136791a0 (15:20:21-15:22:28): stdlib and
+  lib-test every 37th 51 of 51, site-packages every 31st 30 of 30, the small corpora 226 of 226.
 
   **3020 files read (every one of the corpora but language-core, which lib-test holds), every one the same both ways (CR6's
   difference, the encodings, the `.ae` texts and the printed outputs); none classed.** The errors are the files the corpora record as `ast.parse`'s

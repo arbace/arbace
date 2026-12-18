@@ -18,11 +18,13 @@
                         testsuite's scripts, each read whole by :read-wast; the commands read counted), LLVM's
                         llvm:SRC:LIST,... (repr/llvm's lists, llvm/test's paths under SRC), the JVM's classes:DIR,JAR,...
                         (the class files under each directory and in each jar), C++'s cpp:LIST,... (repr/cpp's round trip
-                        lists, each file read natively in mode :full as the own judge reads it); every
+                        lists, each file read natively in mode :full as the own judge reads it), Python's
+                        python:CORPUS[@ROOT],... (test/python/corpora.edn's corpora, ROOT the pin's extracted root, each
+                        selection's count its :files, each file read natively in mode :full); every
                         STEP-th item, or list:FILE (one {:id :args} a line, as MODE list prints them); MODE both (each read
                         both ways and judged), local or attached (one path, for its speed and memory), list (the items printed,
                         so that an attached run's process loads no crop to list them). One line a failure, then the totals:
-                        items, judged the same, files a second each way, the server's start-up, the processes' peak memory"
+                        items, judged the same, thrown both ways alike (not judged), files a second each way, the server's start-up, the processes' peak memory"
   (:require [arbace.attach :as at]
             [arbace.kernel.enc :as enc]
             [arbace.string :as str]))
@@ -67,7 +69,9 @@
 (def ae-texts
   "Each crop's .ae text of a read's value, for the judge's byte for byte (queue 740): C's unit texts, Scheme's forms file (with
   the layer when the read has one, as bin/repr-scheme read --full writes it), assembly's (its header, an item a line, the layer), Wasm's (a module's, or a script's commands'), LLVM's (a module's, with its layer), the JVM's (repr/jvm's layout), C++'s (the unit's,
-  repr/c's layout), Python's (the module's, or the error's, as bin/repr-python read writes it)."
+  repr/c's layout), Python's (the module's, or the error's, written by repr/python's write-forms after the judge's sort,
+  python-sorted: not the text bin/repr-python read writes for an attached value, whose maps keep the order CR6 gives them,
+  CR10-P3 (b); queue 786's review, M3)."
   {:c (fn [a] (when (and (map? a) (:file-form a)) ((requiring-resolve 'arbace.repr.c/unit-texts) a "f")))
    :asm (fn [a] (when (and (map? a) (:forms a)) ((requiring-resolve 'arbace.repr.asm/ae-text) (:forms a) (:layer a) (:dialect a))))
    ;; Wasm's: a module's (arbace.repr.wasm/ae-text, its layer with :full), or a script's commands each so
@@ -146,12 +150,41 @@
    :python (fn [v] (when (and (map? v) (seq (:forms v)))
                      (printing #((requiring-resolve 'arbace.attach.python/print-local) (select-keys v [:forms])))))})
 
+(defn kind-refused
+  "The first sorted map, sorted set or record in x, its metadata included, as why the judge refuses it, or nil (CR10-A15 (a),
+  the user 2026-12-18: no sorted map or set crosses the pipe, readers hand plain maps; queue 786's review, M3: CR6's difference
+  sees a sorted map, a record and an array map alike as :map, and Python's judge sorts before it writes, so the kind is asked
+  here, of both values, before anything is compared or sorted; the rule queue 784 enforces in the encoder). Walked with a stack
+  of its own, not the value's depth."
+  [x]
+  (let [st (java.util.ArrayDeque.)]
+    (when (some? x) (.push st x))
+    (loop []
+      (when-not (.isEmpty st)
+        (let [y (.pop st)]
+          (if (or (sorted? y) (record? y))
+            (str (cond (record? y) "a record" (map? y) "a sorted map" :else "a sorted set") " (" (.getName (class y)) ")")
+            (do (when (instance? arbace.lang.IMeta y) (when-let [m (meta y)] (.push st m)))
+                (cond (map? y) (doseq [[k v] y] (when (some? k) (.push st k)) (when (some? v) (.push st v)))
+                      (coll? y) (doseq [z y] (when (some? z) (.push st z)))
+                      :else nil)
+                (recur))))))))
+
+(def kind-exempt
+  "The crops whose values kind-refused does not ask yet: Wasm's reader still builds sorted maps (its :local-names, review 769b's
+  H1), which queue 784 changes with the encoder's refusal (attach check at queue 786's review: Wasm's samples 1 and 7 to 10
+  refused, every other crop's value plain)."
+  #{:wasm})
+
 (defn- same
-  "nil when the two values are the same, else why not: CR6's difference (kinds, values and metadata at every depth, a double by
-  its bits: = without its NaN, review 769b's L2); since queue 740 their CR6 encodings byte for byte, and the crop's .ae texts
-  byte for byte where it has one; since review 769b the crop's printed outputs of both values (prints)."
+  "nil when the two values are the same, else why not: since queue 786's review (M3), neither value holds a sorted map, sorted
+  set or record (kind-refused, before any comparison or the judge's own sort; every crop but kind-exempt's); CR6's difference (kinds, values and metadata at
+  every depth, a double by its bits: = without its NaN, review 769b's L2); since queue 740 their CR6 encodings byte for byte,
+  and the crop's .ae texts byte for byte where it has one; since review 769b the crop's printed outputs of both values (prints)."
   [crop a b]
-  (or (when-let [d (enc/difference a b)] (str "CR6's judge: " (pr-str d)))
+  (or (when-not (kind-exempt crop) (when-let [w (kind-refused a)] (str "CR10-A15 (a): " w " in the first value")))
+      (when-not (kind-exempt crop) (when-let [w (kind-refused b)] (str "CR10-A15 (a): " w " in the second value")))
+      (when-let [d (enc/difference a b)] (str "CR6's judge: " (pr-str d)))
       (when-not (java.util.Arrays/equals ^bytes (enc-bytes crop a) ^bytes (enc-bytes crop b)) "the CR6 encodings differ")
       (when-let [t (ae-texts crop)]
         (when-not (= (t a) (t b)) "the .ae texts differ"))
@@ -328,14 +361,20 @@
          {:path "test/cpp/samples/auto.cpp" :main "auto.cpp" :std "gnu++17" :full true}
          {:path "test/cpp/samples/absent.cpp" :main "absent.cpp" :std "c++23"}]
     ;; Python's (queue 786): the tree's samples in mode :full and :lines, type comments (the module map's :type-ignores),
-    ;; 3.15's grammar, a file ast.parse rejects (an error form both ways), a file that is not there (thrown both ways)
+    ;; 3.15's grammar, a file ast.parse rejects (an error form both ways), a file that is not there (thrown both ways); since
+    ;; the review (M2, L2): a 3.15-only file under 3.15's grammar and under the default (forms, then an error form), a file read
+    ;; under a :main of its own (the module map's :file), a :minor no grammar has (refused both ways)
     :python [{:path "test/python/samples/classes.py" :full true}
              {:path "test/python/samples/control.py"}
              {:path "test/python/samples/literals.py" :full true}
              {:path "test/python/samples/type_comments.py" :full true}
              {:path "test/python/samples/patterns.py" :full true :minor 15}
              {:path "test/python/errors/future-braces.py" :full true}
-             {:path "test/python/samples/absent.py"}]})
+             {:path "test/python/samples/absent.py"}
+             {:path "test/core/kernel/python-315.py" :full true :minor 15}
+             {:path "test/core/kernel/python-315.py" :full true}
+             {:path "test/python/samples/functions.py" :main "attach/renamed.py"}
+             {:path "test/python/samples/classes.py" :minor 13}]})
 
 (defn- file-latin1
   "A file's bytes as Latin-1 characters, one a byte (a printed file's bytes compared as text)."
@@ -501,6 +540,34 @@
           (str "sample " (nth h1 2) " (names-2.wasm, :full), its attached value: " (if (first h1) "the same" "NOT the same")
                "; with names-of's index order undone (e899e08f5's names-of): " (or (second h1) "NOT refused"))]]))))
 
+(defn- python-rows
+  "Python's own controls (queue 786's review): M2, the request's :minor and :main seen crossing the pipe (python-315.py under
+  3.15's grammar forms, under the default an error form; a :main of its own the module map's :file; a :minor no grammar has
+  refused), each in process and attached; M3, sample 1's value with its module's map made a sorted map refused by the judge
+  (CR10-A15 (a)), where kind-refused undone (b136791a0's judge) took it for the same."
+  [args local rem]
+  (let [ix (fn [pred] (first (keep-indexed (fn [i a] (when (pred a) i)) args)))
+        i15 (ix #(and (= 15 (:minor %)) (str/ends-with? (:path %) "/python-315.py")))
+        i14 (ix #(and (nil? (:minor %)) (str/ends-with? (:path %) "/python-315.py")))
+        im (ix :main) i13 (ix #(= 13 (:minor %)))
+        file-of (fn [v] (:file (last (first (:forms v)))))
+        both (fn [i ok?] (and (ok? (nth local i)) (ok? (nth rem i))))
+        minor-ok (and (both i15 #(seq (:forms %))) (both i14 #(and (map? %) (:error %))))
+        main-ok (both im #(= (:main (nth args im)) (file-of %)))
+        bad-minor (both i13 #(and (vector? %) (= :thrown (first %)) (str/includes? (str (second %)) ":minor names the grammar")))
+        base (nth local 0)
+        x (first (:forms base))
+        sorted-v (assoc base :forms [(apply list (concat (butlast x) [(into (sorted-map) (last x))]))])
+        w (same :python base sorted-v)
+        w0 (undone 'arbace.attach.check/kind-refused (fn [_] (constantly nil)) #(same :python base sorted-v))]
+    [["python request keys" (and minor-ok main-ok bad-minor)
+      (str "python-315.py with :minor 15 " (if (both i15 #(seq (:forms %))) "forms" "NOT forms") " and without "
+           (if (both i14 #(and (map? %) (:error %))) "an error form" "NOT an error form") ", both ways; :main "
+           (pr-str (:main (nth args im))) " the module map's :file both ways: " main-ok "; :minor 13 refused both ways: " bad-minor)]
+     ["python judge sees a sorted map" (and (some? w) (nil? w0))
+      (str "sample 1's module map made a sorted map: " (or w "NOT refused") "; with kind-refused undone (b136791a0's judge): "
+           (or w0 "the same"))]]))
+
 (defn- crop-rows
   "[[NAME OK DETAIL] ...] of a crop of crop-samples."
   [^String root crop]
@@ -553,7 +620,8 @@
       (when deep
         [[(str nm " deep form") (and (vector? deep) (= :thrown (first deep)) (boolean (re-find #"^the reply does not encode: its value nests \d+ deep" (str (second deep)))))
           (str "a list 20000 deep, attached: " (pr-str deep))]])
-      (judge-rows crop args local rem))))
+      (judge-rows crop args local rem)
+      (when (= crop :python) (python-rows args local rem)))))
 
 (defn check [^String root]
   (let [rows (concat (samples root) (mapcat #(crop-rows root %) (keys crop-samples)) (controls))
@@ -662,9 +730,11 @@
   "Python's corpora (queue 786), comma-separated CORPUS or CORPUS@ROOT: each corpus of test/python/corpora.edn by its id, its
   :where's paths less its :exclude under ROOT (its pin's extracted root, CPython's tarball's or the site-packages apks') or
   under the checkout (a corpus whose :where names a :root), every .py file sorted by its path relative to the root as
-  tools/pydump/corpus.py selects them (C locale order, bytes); each read natively in mode :full, under that relative path,
-  the module and its print the file's bytes (the round trip's level 4 read). The id CORPUS/REL; a file in two corpora read
-  once."
+  tools/pydump/corpus.py selects them (C locale order, bytes), the root normalized and each path relativized against it; each
+  read natively in mode :full, under that relative path, as the round trip's level 4 reads them (corpus judges the two values,
+  not a print). A root that is not a directory, or a selection whose count is not the corpus's :files, is refused before any
+  read (queue 786's review, M1: a root with a trailing slash cut every path's first character, a missing one read nothing).
+  The id CORPUS/REL; a file in two corpora (language-core in lib-test) read once, under its first corpus."
   [^String root ^String spec]
   (let [corpora (:corpora (read-string (slurp (str root "/test/python/corpora.edn"))))
         seen (java.util.HashSet.)
@@ -680,20 +750,28 @@
                :let [[id dir] (str/split c #"@" 2)
                      cp (or (first (filter #(= (keyword id) (:id %)) corpora)) (throw (ex-info (str "attach corpus: no Python corpus " id) {})))
                      w (:where cp)
-                     base (if (:root w) (str root "/" (:root w)) (or dir (throw (ex-info (str "attach corpus: " id " needs @ROOT, its pin's root") {}))))
+                     bdir (if (:root w) (str root "/" (:root w)) (or dir (throw (ex-info (str "attach corpus: " id " needs @ROOT, its pin's root") {}))))
+                     bpath (.normalize (.toAbsolutePath (.toPath (java.io.File. ^String bdir))))
+                     base (.toString bpath)
+                     _ (when-not (.isDirectory (java.io.File. base))
+                         (throw (ex-info (str "attach corpus: " id "'s root " bdir " is not a directory") {})))
                      ex (map norm (:exclude w))
                      rels (for [p (:paths w)
                                 :let [f (java.io.File. (str base "/" p))]
                                 r (if (.isFile f)
                                     [(norm p)]
                                     (for [^java.io.File g (file-seq f) :when (and (.isFile g) (str/ends-with? (.getName g) ".py"))]
-                                      (norm (subs (.getPath g) (inc (count base))))))
+                                      (.toString (.relativize bpath (.normalize (.toAbsolutePath (.toPath g)))))))
                                 :when (not-any? #(or (= r %) (str/starts-with? r (str % "/"))) ex)]
-                            r)]
-               r (sort by-bytes (distinct rels))
-               :let [cid (str id "/" r)]
-               :when (.add seen cid)]
-           {:id cid :args {:path (str base "/" r) :main r :full true}}))))
+                            r)
+                     sel (sort by-bytes (distinct rels))
+                     _ (when-not (= (count sel) (:files cp))
+                         (throw (ex-info (str "attach corpus: " id " under " bdir " selects " (count sel) " files, not its :files "
+                                              (:files cp) " (test/python/corpora.edn)") {})))]
+               r sel
+               :let [path (str base "/" r)]
+               :when (.add seen path)]
+           {:id (str id "/" r) :args {:path path :main r :full true}}))))
 
 (defn- class-items
   "The class files of each source (comma-separated): a directory's (every .class under it, by sorted path) or a jar's (every
@@ -743,7 +821,7 @@
         kinds (atom (sorted-map))
         kind-of (fn [v] (cond (and (map? v) (:error v)) :error (and (map? v) (:forms v)) :forms (and (map? v) (:refused v)) :refused
                               (and (map? v) (:custom v)) :custom (vector? v) (first v) :else :other))
-        nforms (atom 0) tl (atom 0) tr (atom 0) tv (atom 0) bad (atom 0) restarts (atom 0) start (atom nil) server-hwm (atom 0) bytes (atom 0)
+        thrown-both (atom 0) nforms (atom 0) tl (atom 0) tr (atom 0) tv (atom 0) bad (atom 0) restarts (atom 0) start (atom nil) server-hwm (atom 0) bytes (atom 0)
         attach! (fn [] (let [h (at/attach crop)] (when (nil? @start) (reset! start (:start-ms h))) h))
         ;; the in-process reader loaded before the first read, its time the in-process path's start-up (the server's is its hello)
         load-ms (when loc? (let [t0 (System/nanoTime)] (requiring-resolve (at/local-readers crop)) (ms t0)))
@@ -767,13 +845,15 @@
             _ (let [v (if rem? b a)] (when (and (map? v) (vector? (:forms v))) (swap! nforms + (count (:forms v)))))
             why (cond (and (vector? b) (= :attach (first b))) (str "attachment: " (nth b 2))
                       both? (same crop a b))]
-        (when why (swap! bad inc) (println (str "   FAIL " (:id it) ": " why)))))
+        (when why (swap! bad inc) (println (str "   FAIL " (:id it) ": " why)))
+        ;; (queue 786's review, M1: a read that throws both ways alike is reported apart, not counted the same: no value judged)
+        (when (and both? (not why) (vector? a) (= :thrown (first a))) (swap! thrown-both inc))))
     (when rem? (when-let [p (:pid (get @at/attachments crop))] (swap! server-hwm max (or (vm-hwm p) 0))) (at/detach crop))
     (let [n (count items) wall (ms t00)
           fps (fn [t] (if (pos? (long t)) (format "%.1f" (/ (* 1000.0 n) (double t))) "-"))]
       (println (str "core.attach corpus " (name crop) " " spec " every " step ": " n " items, mode " mode
                     " (" (str/join ", " (for [[k c] @kinds] (str c " " (name k)))) "; " @nforms " forms)"
-                    (when both? (str ", " (- n @bad) " the same both ways, " @bad " not"))
+                    (when both? (str ", " (- n @bad @thrown-both) " the same both ways, " @thrown-both " thrown both ways alike (not judged), " @bad " not"))
                     (when (and rem? (not both?)) (str ", " @bad " failed"))
                     (when loc? (str "; in process " @tl " ms (" (fps @tl) " a second), the reader's load " load-ms " ms"))
                     (when rem? (str "; attached " @tr " ms (" (fps @tr) " a second; the server's reader " (quot (long @tv) 1000)
