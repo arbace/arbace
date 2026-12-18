@@ -552,7 +552,7 @@ repr-cpp-host-record: ## record g++ 15.2's and clang 23.1.5's answers under test
 	bin/repr-cpp host record
 repr-cpp-host-check: ## the host's compilers still give test/cpp/host/'s answers and libstdc++'s headers their digests (bin/repr-cpp host check)
 	bin/repr-cpp host check
-repr-cpp-pins-check: ## test/cpp/corpora.edn's pins against the tarballs and compilers on the host (bin/repr-cpp pins check)
+repr-cpp-pins-check: ## test/cpp/corpora.edn's pins against the tarballs on the host, the compilers' with --oracle alone (bin/repr-cpp pins check)
 	bin/repr-cpp pins check
 repr-cpp-target-gen: ## Arbace's own C++ target: cpp/target/host/'s predefined macros, option deltas and __has_ answers made from c/target/abi.edn, cpp/target/dialect.edn and clang's half cpp/target/clang.edn (bin/repr-cpp target gen)
 	bin/repr-cpp target gen

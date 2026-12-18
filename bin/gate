@@ -650,6 +650,20 @@ gate_scrub_env() {
 if [ -z "${GATE_CLEAN_INNER:-}" ] && [ -z "$pins" ] && { [ -z "$clean" ] || [ -n "$plan_only" ]; }; then
   gate_scrub_env
 fi
+# queue 764 (review 768c, M2 (b)): outside --oracle the toolchains are the pinned trees' alone, whatever the mode (--pins and the
+# clean run's inner gate included, which skip the scrub above; CHEZ, CHIBI, LLVM_BIN and LLI are in none of its families): a
+# caller's choice of a toolchain is dropped, so that the pin libraries below name the trees, or none, and no step or pins verb runs
+# the caller's (CHEZ=chez bin/gate --pins ran the host's chez). With --oracle a caller's is kept, as the oracle tier's children rely on
+gate_pin_vars="CHEZ CHIBI ARBACE_CHEZ_ROOT ARBACE_CHIBI_ROOT ARBACE_CHIBI_BIN REPR_LLVM_BIN REPR_LLVM_AS REPR_LLVM_OPT LLVM_BIN LLI
+  LLVM_TBLGEN LLVM_SPLIT_FILE REPR_ASM_MC REPR_ASM_TBLGEN ARBACE_CLANG ARBACE_CLANGXX ARBACE_LLD ARBACE_LLVM_ROOT ARBACE_RUSTC ARBACE_GHC
+  ARBACE_GCC ARBACE_GXX ARBACE_GCC_BIN ARBACE_GXX_BIN ARBACE_GCC_ROOT ARBACE_OCAMLC ARBACE_OCAMLOPT ARBACE_OCAMLC_BIN ARBACE_OCAMLOPT_BIN
+  ARBACE_OCAML_LIB OCAMLLIB ARBACE_PYTHON ARBACE_PYTHON_BIN ARBACE_PYTHON_ROOT ARBACE_RISCV_GCC ARBACE_RISCV_GCC_ROOT"
+if [ -z "$oracle" ]; then
+  gate_pin_dropped=
+  for v in $gate_pin_vars; do [ -n "${!v+x}" ] && { unset "$v"; gate_pin_dropped="$gate_pin_dropped $v"; }; done
+  [ -z "$gate_pin_dropped" ] || [ -n "${GATE_CLEAN_INNER:-}" ] \
+    || echo "gate: outside --oracle the toolchains are the pinned trees' alone: the environment's$gate_pin_dropped dropped (queue 764)" >&2
+fi
 . "$root/bin/lib/gate-run.bash"
 . "$root/bin/lib/gate-cache.bash" # arbace_main_checkout, arbace_gate_exes
 . "$root/bin/lib/tools.bash"
@@ -735,15 +749,26 @@ gate_host_id() {  # gate_host_id RECIPE: a host's identity from its recipe (OP<T
       esac
     done 3< "$f"; } | sha256sum | cut -c1-64
 }
+# queue 764 (review 768c, M2 (a)): a toolchain host's identity runs its toolchain (its recipe's version, lines and prog items,
+# gate_gcc_id's gcc): outside --oracle a host every step (or part) naming which is :oracle names no planned step, so its
+# identity is none there, its recipe not run. gate_oracle_only_hosts TABLE: those hosts' names, none with --oracle
+gate_oracle_only_hosts() {
+  [ -z "${oracle:-}" ] || return 0
+  arbace_tool -p "$root/test" -e "(require 'gate.crops 'gate.plan) (let [ss (gate.plan/expand-parts (:steps (gate.crops/read-table \"$1\")))
+    need (set (for [s ss :when (not= :oracle (:phase s)) h (:hosts s)] h))] (doseq [h (distinct (for [s ss h (:hosts s)] h)) :when (not (need h))] (println (name h))))"
+}
 gate_host_ids() {  # gate_host_ids DIR: DIR/hosts.edn gains the :host-ids hosts a step names that plan_inputs does not write
-  local d=$1 f h add=
+  local d=$1 f h add= skip
   rm -rf "${d:?}/host-recipes"; mkdir -p "$d/host-recipes"
   arbace_tool -p "$root/test" -m gate.crops host-recipes "${GATE_STEPS:-$root/test/gate/steps.edn}" "$d/hosts.edn" \
     > "$d/host-recipes.tsv" 2> "$d/host-recipes.err" || { echo "gate: the hosts' recipes (test/gate/crops.ae):" >&2; cat "$d/host-recipes.err" >&2; return 1; }
   [ -s "$d/host-recipes.tsv" ] || return 0
+  [ -n "${gate_oracle_only+set}" ] && skip=$gate_oracle_only || skip=$(gate_oracle_only_hosts "${GATE_STEPS:-$root/test/gate/steps.edn}") || { echo "gate: the oracle tier's hosts (test/gate/plan.ae's expand-parts)" >&2; return 1; }
   awk -F'\t' -v o="$d/host-recipes" '{ f = o "/" $1 ".tsv"; sub(/^[^\t]*\t/, ""); print > f }' "$d/host-recipes.tsv"
   for f in "$d"/host-recipes/*.tsv; do
-    h=$(basename "$f" .tsv); add="$add :$h \"$(gate_host_id "$f")\""$'\n'
+    h=$(basename "$f" .tsv)
+    if [[ $'\n'$skip$'\n' == *$'\n'$h$'\n'* ]]; then add="$add :$h \"none\""$'\n'; continue; fi
+    add="$add :$h \"$(gate_host_id "$f")\""$'\n'
   done
   # the map's closing brace, the file's last character, after the new hosts
   { sed '$ s/}$//' "$d/hosts.edn"; printf '%s}\n' "$add"; } > "$d/hosts.edn.new" && mv "$d/hosts.edn.new" "$d/hosts.edn"
@@ -751,7 +776,16 @@ gate_host_ids() {  # gate_host_ids DIR: DIR/hosts.edn gains the :host-ids hosts 
 # --- gt9-hosts end
 # plan_inputs (bin/lib/gate-run.bash) followed by the table's hosts, for every plan (run_plan, the audit's, the clean run's)
 eval "gate_plan_inputs_base() $(declare -f plan_inputs | tail -n +2)"
-plan_inputs() { gate_plan_inputs_base "$@" && gate_host_ids "$1"; }
+# queue 764 (M2 (a)): :gcc's identity (gate_gcc_id, gate-run.bash's plan_inputs: gcc --version, -print-prog-name) none outside
+# --oracle when every :gcc step is :oracle; the runner's own function unchanged (it is in every key), wrapped here
+eval "gate_gcc_id_run() $(declare -f gate_gcc_id | tail -n +2)"
+gate_gcc_id() {
+  if [[ $'\n'${gate_oracle_only:-}$'\n' == *$'\n'gcc$'\n'* ]]; then echo none; else gate_gcc_id_run; fi
+}
+plan_inputs() {
+  gate_oracle_only=$(gate_oracle_only_hosts "${GATE_STEPS:-$root/test/gate/steps.edn}") || { echo "gate: the oracle tier's hosts (test/gate/plan.ae's expand-parts)" >&2; return 1; }
+  gate_plan_inputs_base "$@" && gate_host_ids "$1"
+}
 # GTS216 (a): the :full chains run beside the serial run (test/gate/crops.ae's concurrent): none in the clean run (serial, §7),
 # with GATE_FULL_PARALLEL (every chain at once already) or GATE_CROPS_CONCURRENT=0
 gate_crop_chains() {

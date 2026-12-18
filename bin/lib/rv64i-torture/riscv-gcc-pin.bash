@@ -43,7 +43,7 @@ riscv_pin_env() {
     h=$(riscv_pin_home); export ARBACE_RISCV_GCC=$h/root/usr/bin/riscv-none-elf-gcc ARBACE_RISCV_GCC_ROOT=$h/root; return 0
   fi
   export ARBACE_RISCV_GCC_ROOT=
-  p= # the host's riscv-none-elf-gcc: the oracle tier's alone (queue 764: bin/rv64i-torture make and native, the producer's verbs)
+  p= # the host's riscv-none-elf-gcc: the oracle tier's alone (queue 764: bin/rv64i-torture make, the producers' verb)
   [ "${1:-}" = --oracle ] && { p=$(type -P riscv-none-elf-gcc 2>"$TMPDIR/riscv-pin.err") || p=; }
   if [ -n "$p" ] && riscv_pin_at "$p"; then export ARBACE_RISCV_GCC=$p; else export ARBACE_RISCV_GCC=$riscv_pin_absent; fi
 }
