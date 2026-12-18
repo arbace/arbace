@@ -243,6 +243,31 @@ own `MemoryEffectOpInterface` reads:
 The core's own dialects (flat, managed, places, control, numerics, ...) are defined in this shape by the stages that build
 them, from the ruled vocabulary (test/core/candidates.edn): CR2 and CR3 the flat dialect, CR7 the managed and control ones.
 
+**The tables' entries** (queue 721, as built). The core's tables (`test/core/flat.edn`, `cstruct.edn`, `managed.edn`,
+`control.edn`, `bound.edn`, `cr11.edn`) are read with the Clojure reader, so a double quote in a `:doc` is written `\"`: a bare
+one ends the string there, and the rest of the doc enters the entry as stray keys (the quoted word, a symbol) with string
+values, and through `arbace.kernel.enc/dialect-defs` the dialects' SHA-256s (§16.6). Three were found and escaped (control.edn's
+`dc.prompt` and `dc.abort`, `:tag "go"`; managed.edn's `obj.new`, `:class "list", "set", ...`), at `dc` 9 and `obj` 10. Each
+table's header documents its entries' keys, a line `;;   :KEY  what it holds` (three spaces, under `;; :ops`); **`bin/core-kernel
+enc`** (`arbace.kernel.enc/tables-problems`, a row a table; also `enc dialects`) checks every entry of every table enc reads
+against the union of those keys (19 today, §7's five among them): each key a documented keyword, `:doc` one string, no other
+value a string but `:forms`'s (cstruct.edn's "a description in a string"). A finding names the table, the entry and the key.
+Its controls: a bare quote put back in `dc.prompt`'s doc (`:tag "python"`), refused naming the key `python`; an unknown key
+`:docs` on `obj.new`, refused naming it; each not refused with the check stubbed (`:table-keys`). The check sits in enc and not
+in `arbace.kernel.control` because enc reads all six tables (control reads five, not bound.edn) and hashes what a stray key
+corrupts. A new key enters by a header line in its table.
+
+**DECISION CR-T1: which keys a table's entry may carry.**
+- (a) **The union of the six headers' documented keys, for every table**: the tables share §7's shape, a name two tables define
+  names one rule (§11.3, Q6), and cr11.edn's and bound.edn's headers say their keys are flat.edn's and managed.edn's. One list,
+  derived from the headers; a key misplaced in another table (`:kinds` in cstruct.edn) passes.
+- (b) Per table: each table's header lists every key its entries use, and the check holds each table to its own (cstruct.edn
+  would add `:overflow`; managed.edn `:candidates`, `:definition`, `:overflow`; control.edn, bound.edn and cr11.edn their lists in
+  full): a misplaced key refused, six lists kept, an inherited key written again in each.
+- (c) A schema as data (a `:keys` entry in each table, or a file of its own) read by enc: no comment parsed, but a second
+  place beside the header's prose that says what each key holds.
+- *Recommended and carried: (a).*
+
 ## 8. The checks (`bin/core-kernel`)
 
 - **`check`**: the samples (`test/core/kernel/*.core`) read and print back byte for byte, with no problem; the pairs of versions
