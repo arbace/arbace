@@ -5326,6 +5326,143 @@ validate-opts refuses), so nothing the probes start needs stopping.
   instrument, check and the like run on both sides alike (test.check is not in the tools' host: check's probes raise the same
   error).
 
+### 21.17 The review of the lowering (queue 747, branch cr9-lowering-747-1218 from c8638deb0, this host: arm64)
+
+An independent review of CR9's lowering at 03326abdb (tasks/747-REVIEW-cr9-lowering-1218.md in the queue: 0 HIGH, 5 MEDIUM,
+7 LOW, 11 probe gaps) read the lowering against c2j's emitter. The probes came first. Each finding and each gap became a
+target of the grid in the samples whose reference is the closure compiler's load of their source: `cr9.sample` got new
+forms, and the new `cr9.unchecked` covers `*unchecked-math*`. Both are `bin/core-kernel clojure-sample --no-twin
+cr9.sample cr9.unchecked`. Each probe was run on the old lowering: 03326abdb's `clojure.ae` and `corejrt.ae` loaded in
+place of the tree's, under the tree's check. It was then run again after the fixes.
+
+The closure compiler's answers on the review's forms are the ones c2j's emitter gives as the review reads it, with two
+exceptions. First, a sorted map and a map entry in code are a plain map and a vector, in c2j's emit-value as in the JVM's
+emitValue. Second, a self-recursive `^long` fn already has its arglists when its own body is analysed: the analyzer's
+DefExpr parse sets them. The review's M5 and L4 are therefore narrower than stated: a record and metadata for M5, a var
+defined later for L4.
+
+| finding | probe (target) | 03326abdb | after | fix |
+|---|---|---|---|---|
+| M1 `^long` return | `ret-long` (\a), `ret-prims` (1e20, 2^64N, \a, ...) | 1 and 31 differ: RT/longCast's IllegalArgumentException, 97 for \a | equal | Number's longValue/doubleValue (CR9-63) |
+| M2 interface call on nil | `add-counted` (nil: atom 0 against 1), `get-cast` (nil with `(int "x")`) | 1 and 14 differ | equal | `:non-null` for `:virtual` only (CR9-64) |
+| M3 6+ arguments | `calls-many` (5, 6, 20, 22 args: the rest's class, chunked-seq?), `first-of-many` (6 lazy fns) | 31 and 31 differ: PersistentVector$ChunkedSeq, 6 fns run | equal: ArraySeq, 1 run | invoke up to 20, then applyTo of an ArraySeq (CR9-65) |
+| M4 `*unchecked-math*` | `cr9.unchecked/edges`; the loop probes over `inc-wrapped` | 31 differ; 0 of 7 loop probes (long overflow) | equal; 7 of 7 | the flag per form (CR9-66) |
+| M5 constants | `consts` (a record, metadata on a built map); `sorted-set-const` | 31 and 31 differ: a map for the record, metadata dropped, a hash set | `consts` equal; `sorted-set-const` refused (`constant`) | as emit-value (CR9-67) |
+| L1 a double as a float | `float-args` | the whole unit fails to load: `num.conv f64 to f32` | equal | conv f64 to f32 (CR9-73) |
+| L2 Integer literal typed long | `int-literal` | 31 differ: Integer | equal: Long | its long (CR9-69) |
+| L3 a def in a fn | `def-order` | 29 differ: the init read the old metadata | equal | c2j's order (CR9-70) |
+| L4 analysis after the load | `redef-fwd` (a declared var called, redefined) | 31 differ: RT/longCast of the redefined value | equal | arglists as loaded (CR9-68) |
+| L5 `^:once` clearing | `once-twice` | 31 differ: `[[x] [x]]` | equal: `[[x] nil]` | cells cleared at the last use (CR9-74) |
+| L6 runtime-made classes, fields | none found that differs | - | - | proxies' classes and non-public classes' fields by reflection (CR9-71) |
+| L7 an unresolved qualified method | `qualified-call` | 31 differ: String's toUpperCase found | equal: IllegalArgumentException for Object | invokeInstanceMethodOfClass (CR9-72) |
+
+The probe gaps were equal on 03326abdb as well. They are grid rows now (CR9-75):
+- `case-int`, `case-sparse`, `case-hash`, `case-collide` ("Aa" and "BB"), `case-prim`, `case-int-prim`, `case-chars`,
+  `case-lists`;
+- `even-odd` (a letfn outside loops) and `bit-ops`;
+- `box-set` (set! of `arbace.lang.Box`'s field, and of a nil target's);
+- `thread-frames` (future and bound-fn under a binding);
+- `destr`, `kw-call`, `lazy-pairs`, `vol`, `delayed`, `self-fn` and `nan-const`;
+- `ret-double` and `long-param`;
+- `cr9.unchecked`'s bit operations.
+
+Deep recursion stays a bounded-resource difference with no row, because corejrt's frames are deeper.
+
+After the fixes:
+- `cr9.sample`: 59 forms, 1 refused (`sorted-set-const`, `constant`), 4,482 probes, all equal; 7 of 7 loop probes; its 4
+  controls found.
+- `cr9.unchecked`: 9 forms, 1,269 probes, all equal; 7 of 7 loop probes; 3 controls found (inc's wrap made trap,
+  uncheckedIntCast made intCast, ushr made shr).
+
+**DECISION CR9-63: a reference returned as `^long` or `^double`.**
+- (a) **Number's longValue (doubleValue) after a cast to Number** (nil passing, then the call's NullPointerException), as
+  c2j's ret-body unboxes it (ASM's unbox).
+- (b) RT's casts, unchecked ones under `*unchecked-math*`. Unchecked, they equal (a), but checked ones throw out of range
+  and take a char.
+- *Recommended: (a).*
+
+**DECISION CR9-64: an interface call's receiver when an argument has code.**
+- (a) **The receiver cast lets nil pass, and the NullPointerException comes at the call**, after the arguments' code, as
+  CR9-35 (a) states. A class's member keeps `:non-null`.
+- (b) `:non-null` for every dispatch, as 03326abdb had it.
+- *Recommended: (a).*
+
+**DECISION CR9-65: `core.call-indirect` of 6 or more arguments.**
+- (a) **IFn's invoke of their number up to 20, then applyTo of an ArraySeq of an Object[]**, c2j's invoke node: a
+  variadic fn's rest is an ArraySeq, and lazy work over it is not chunked.
+- (b) applyTo of an ArraySeq from 6 on. The values are equal for an AFn, but an IFn of its own invoke arities would differ.
+- (c) applyTo of a vector's seq, as 03326abdb did.
+- *Recommended: (a).*
+
+**DECISION CR9-66: `*unchecked-math*`.**
+- (a) **Per form, in load order.** Each `(set! *unchecked-math* X)` among the setup forms sets it for the forms after it
+  (X evaluated). The analysis is bound to it, which decides the inline expansions, and the lowering's casts take it. This
+  is c2j's unit's `:unchecked-math`.
+- (b) File-wide, true when any `set!` sets it, as 03326abdb guessed: wrong before the set! and after a later false.
+- *Recommended: (a).*
+
+**DECISION CR9-67: a constant that does not read back.**
+- (a) **As c2j's emit-value makes it:**
+  - a record or deftype is read from its print-dup text (`RT/readString`);
+  - a map, vector, hash set or seq is built by RT's constructors, its metadata set by IObj's withMeta (a sorted map
+    becomes a map and a map entry a vector, as compiled code's are);
+  - anything else is refused as `constant`. A sorted set is the case: c2j reads it from print-dup text this host does
+    not read back.
+- (b) Only plain classes built, the rest refused: records and metadata become refusals that c2j embeds.
+- *Recommended: (a).*
+
+**DECISION CR9-68: the arglists the analysis sees.**
+- (a) **The `:arglists` of the vars the namespace's forms define (def, defn, defn-, defmacro, defonce) are taken out of
+  their metadata during the lowering's analysis, then put back.** Each def's own analysis sets them again, as c2j's load
+  did, so a form before a var's def sees none: a declared var's call gets no primitive return cast.
+- (b) The namespace's state after its load, as 03326abdb had it: a declared `^long` var's call is cast, which differs when
+  the var is redefined.
+- *Recommended: (a).* The `:tag` and `.isDynamic` of a var a later form defines stay as loaded. No probe reaches them.
+
+**DECISION CR9-69: an Integer (Short, Byte) literal the analysis types `long`.**
+- (a) **Its long, as c2j's unboxed literal is**, so its box is a Long.
+- (b) The Integer, with `Long/valueOf` passing it as it is, as 03326abdb had it.
+- *Recommended: (a).*
+
+**DECISION CR9-70: a def's order.**
+- (a) **c2j's:**
+  - At the top of a form, the init and the root are set, then the metadata. This is one global-set, unless the
+    metadata's code is more than constants.
+  - Anywhere else, the metadata is set first, then the init and the root (two global-sets: `:meta-only`, then the root).
+- (b) The init, the metadata, then one set, as 03326abdb had it.
+- *Recommended: (a).*
+
+**DECISION CR9-71: a class made at run time, a field of a class that is not public.**
+- (a) **By reflection, as c2j's runtime-class? and field-ok? decide:** a proxy's class, and a field whose class is not
+  public. Classes the program does not register already went this way (CR9-36).
+- (b) Direct, as 03326abdb had it.
+- *Recommended: (a).* No probe in this phase's corpora differs.
+
+**DECISION CR9-72: a qualified method the analysis did not resolve.**
+- (a) **`Reflector/invokeInstanceMethodOfClass` of its qualifying class**, as c2j calls it.
+- (b) `invokeInstanceMethod` of the value's class, as 03326abdb did: it finds a method the class named has not.
+- *Recommended: (a).*
+
+**DECISION CR9-73: `num.conv` from f64 to f32.**
+- (a) **corejrt's conv-fn gives `unchecked-float`.** The lowering emits it for a double given as a float parameter
+  (Reflector's match accepts it) and for a float loop's recur.
+- (b) Refused in the lowering: a form refused where c2j calls Float/valueOf.
+- *Recommended: (a).* Before this, the unit failed to load as a whole.
+
+**DECISION CR9-74: a `^:once` fn's closed-over values.**
+- (a) **Each one compiled code may clear** (not primitive, canBeCleared) is put in a cell of its own, made with the fn.
+  The fn reads the cell, and its read marked shouldClear also writes nil. An inner fn reads an enclosing once fn's cell
+  when it is made, as c2j copies the field. lazy-seq's bodies get the cells too.
+- (b) Kept, as CR9-20, CR9-38 and CR9-44 left it, and classed: a once fn called twice differs.
+- *Recommended: (a).*
+
+**DECISION CR9-75: the probe gaps.**
+- (a) **A grid row each in the samples** (`cr9.sample`'s forms; `cr9.unchecked`, a sample of its own, because the
+  flag changes the forms after it). Its controls and loop probes are as any namespace's.
+- (b) Extra probes of the vendored namespaces: few of their forms reach these classes.
+- *Recommended: (a).* Deep recursion has no row: corejrt's frames are deeper than compiled code's, a bounded-resource
+  difference.
+
 ## 22. CR11: the crops onto the core; Wasm's round trip (slice 1, queue 701) and evaluator (slice 2, queue 702)
 
 CR11 (doc/core/PLAN.md §5; the brief reports/698-cr11-brief.md; CR11-1..16 ruled (a), the user 2026-12-17) moves the other
