@@ -30,7 +30,8 @@ js_run_imports() { # FILE...: each FILE's relative module specifiers (from '...'
 
 js_run_units() { # W T262 RUNS: RUNS's runs' units (run-batch's lines), W/units.tsv (ID GOAL SOURCE, ID uN by the sorted GOAL
   # and SOURCE) and W/run-units.tsv (RUN UNIT); the modules a run's file imports (statically or by import()), followed through
-  # their imports, its units at the goal module (J-S2-D4)
+  # their imports, its units at the goal module (J-S2-D4); W/agent-units.tsv's (RUN GOAL SOURCE), when the caller gives it, the
+  # scripts a run's agents evaluate ($262.agent.start's text is a string, not found here: a worker's units are the caller's)
   local w=$1 t262=$2 runs=$3 new
   cut -f3 "$runs" | LC_ALL=C sort -u > "$w/imp.files"
   cp "$w/imp.files" "$w/imp.seen"; : > "$w/imports.tsv"
@@ -60,6 +61,7 @@ js_run_units() { # W T262 RUNS: RUNS's runs' units (run-batch's lines), W/units.
       }
       c = split(substr(mods[$1], 2), ms, "\t"); for (i = 1; i <= c; i++) print $1 "\tmodule\t" ms[i]
     }' "$w/run-modules.tsv" "$runs" > "$w/run-units0.tsv"
+  [ ! -s "$w/agent-units.tsv" ] || cat "$w/agent-units.tsv" >> "$w/run-units0.tsv"
   cut -f2,3 "$w/run-units0.tsv" | LC_ALL=C sort -u | awk -F'\t' '{ print "u" NR "\t" $1 "\t" $2 }' > "$w/units.tsv"
   awk -F'\t' 'NR == FNR { id[$2 "\t" $3] = $1; next } { print $1 "\t" id[$2 "\t" $3] }' "$w/units.tsv" "$w/run-units0.tsv" > "$w/run-units.tsv"
 }
@@ -158,17 +160,31 @@ js_run_census() { # W WHICH: the counts of W/rows.tsv on stdout, the classes and
           for (k in fb) printf "3\t   fallback %s: %d rows\n", k, fb[k] }' "$1/rows.tsv" | LC_ALL=C sort -t$'\t' -k1,1n -k2,2 | cut -f2-
 }
 
-js_run_record_line() { # W: the record's line, {:runs :equal :different :refused {CLASS N} :fallback-rows N :fallbacks {"CLASS OP" N}}
+js_run_record_line() { # W: the record, {:runs :equal :different :refused {CLASS N} :fallbacks {"ROW" {"CLASS" N}}}: the shape every
+  # crop shares (queue 797c, as OCaml's CR11-O27 (a)): a row only when it left something to jsi's machine, N its fallback list's
+  # entries of the class (rows.tsv's FALLBACK-LIST: a unit, or a kind of function run there); :fallback-rows and the sums by
+  # class derived from it, never stored
   awk -F'\t' '
-    { n++; r[$2]++; if ($2 == "refused") c[$3]++; if ($4 > 0 || $5 != "-") fr++
-      if ($5 != "-") { k = split($5, l, ","); delete seen; for (i = 1; i <= k; i++) if (!(l[i] in seen)) { seen[l[i]] = 1; fb[l[i]]++ } } }
-    function keys(a, ks,   x, m, i, j, t) { m = 0; for (x in a) ks[++m] = x
+    function sorted(a, ks,   x, m, i, j, t) { m = 0; for (x in a) ks[++m] = x
       for (i = 1; i <= m; i++) for (j = i + 1; j <= m; j++) if (ks[j] < ks[i]) { t = ks[i]; ks[i] = ks[j]; ks[j] = t }; return m }
+    { n++; r[$2]++; if ($2 == "refused") c[$3]++
+      if ($5 != "-") { delete k1; k = split($5, l, ","); for (i = 1; i <= k; i++) { split(l[i], q, "/"); k1[q[1]]++ }
+        m = sorted(k1, kk); t = ""; for (i = 1; i <= m; i++) t = t (i > 1 ? " " : "") "\"" kk[i] "\" " k1[kk[i]]
+        fb[$1] = "{" t "}" } }
     END { printf "{:runs %d :equal %d :different %d :refused {", n, r["equal"], r["different"]
-          m = keys(c, ks); for (i = 1; i <= m; i++) printf "%s:%s %d", (i > 1 ? " " : ""), ks[i], c[ks[i]]
-          printf "} :fallback-rows %d :fallbacks {", fr
-          m = keys(fb, ks2); for (i = 1; i <= m; i++) { split(ks2[i], p, "/"); printf "%s\"%s %s\" %d", (i > 1 ? " " : ""), p[1], p[2], fb[ks2[i]] }
+          m = sorted(c, ks); for (i = 1; i <= m; i++) printf "%s:%s %d", (i > 1 ? " " : ""), ks[i], c[ks[i]]
+          printf "}\n :fallbacks {"
+          m = sorted(fb, ks2); for (i = 1; i <= m; i++) printf "\n  \"%s\" %s", ks2[i], fb[ks2[i]]
           printf "}}\n" }' "$1/rows.tsv"
+}
+
+js_run_record_hold() { # GOT REC: the run's record GOT held to REC, all of it; 1 when REC is missing or differs, its first lines
+  # that differ shown
+  [ -f "$2" ] || { echo "   FAIL no record ${2#$root/} (its run with --record)"; return 1; }
+  [ "$1" = "$(grep -v '^;;' "$2")" ] && return 0
+  echo "   FAIL the run's record is not ${2#$root/}'s (< the record's, > the run's):"
+  diff <(grep -v '^;;' "$2") <(printf '%s\n' "$1") | grep '^[<>]' | head -8 | sed 's/^/      /'
+  return 1
 }
 
 run_js_run() {
@@ -232,11 +248,12 @@ run_js_run() {
     [ $rc = 0 ] || { echo "core.kernel js-run: not recorded: the run failed"; return 1; }
     { printf '%s\n' ";; CR11's JavaScript evaluator on the core over jsi's essential eval plan (doc/core/SPEC.md §29.8; bin/core-kernel" \
         ";; js-run --essential --record): each run on jsi and on the evaluator, judged by jsi's verdict. Generated: :runs, :equal," \
-        ";; :different, :refused CLASS -> runs, :fallback-rows (a unit or function left to jsi's machine), :fallbacks \"CLASS OP\" -> rows."
+        ";; :different, :refused CLASS -> runs, :fallbacks ROW -> CLASS -> its units or kinds of function left to jsi's machine (a row" \
+        ";; only when it left one; the rows with one and the sums by class derived, never stored: the shape every crop shares)."
       echo "$got"; } > "$rec"
     echo "core.kernel js-run: recorded test/core/kernel/js-run-results.edn"
   else
-    js_record_hold "$got" "$rec" || rc=1
+    js_run_record_hold "$got" "$rec" || rc=1
   fi
   return $rc
 }
@@ -281,6 +298,21 @@ run_js_run_sample() {
   for f in "$root"/test/js/jsi/run/*.js; do printf 'own:%s\traw\t%s\t-\n' "$(basename "$f" .js)" "$f"; done > "$w/runs.tsv"
   for n in js_sample js_sample_strict js_sample_wind; do printf '%s\traw\t%s\t-\n' "$n" "$root/test/core/kernel/$n.js"; done >> "$w/runs.tsv"
   printf 'js_sample_module\tquickjs-module\t%s\t-\n' "$root/test/core/kernel/js_sample_module.js" >> "$w/runs.tsv"
+  # the agents case (CR11-J9 (a)): a worker agent spinning in a loop of the evaluator's with no call, its 100 statements a
+  # turn; the main agent starts it and ends (no wait: its steps its own, not the worker's timing), the run's end stops the
+  # cluster, and the worker, which no check stops before its 1,024th step, reaches its loop and must stop there (rt.AOTStep's
+  # check), else jsi's join gives up after 10 s ("aborted: the run's agents did not stop"). The worker's text written in $w/s,
+  # the main's literal the same text, the worker a unit of the run (W/agent-units.tsv)
+  local body i
+  body=; for i in $(seq 100); do body+='x = (x * 31 + 7) % 1000003; '; done
+  printf 'var x = 1; for (;;) { %s}\n' "$body" > "$w/s/js_sample_agents_worker.js"
+  { echo "// js-run-sample's agents case (doc/core/SPEC.md §29.10): a worker agent spinning in a loop with no call, stopped at the"
+    echo "// run's end by the cluster's stop (CR11-J9 (a)); src is js_sample_agents_worker.js's text, byte for byte"
+    printf "var src = '%s\\\\n';\n" "$(cat "$w/s/js_sample_agents_worker.js")"
+    echo '$262.agent.start(src);'
+    echo "print('a worker started: ' + src.length + ' characters');"; } > "$w/s/js_sample_agents.js"
+  printf 'js_sample_agents\traw\t%s\t-\n' "$w/s/js_sample_agents.js" >> "$w/runs.tsv"
+  printf 'js_sample_agents\tsloppy\t%s\n' "$w/s/js_sample_agents_worker.js" > "$w/agent-units.tsv"
   js_run_units "$w" "$t262" "$w/runs.tsv"
   js_shards "$w" 2 "$w/core" > "$w/shards.out" || { cat "$w/shards.out"; return 1; }
   js_run_index "$w"

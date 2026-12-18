@@ -8447,10 +8447,16 @@ The twin's run of the essential runs (CR11-J12's second half) is slice 2's (J-S2
 
 Built on branch core-js-s2-797-1218 from 28d47554d (J-S1 with its review's fixes), this host (arm64, stage 0, light runs,
 GOMAXPROCS 4). JS-BRIEF's J-S2, with CR11-J5 to CR11-J9 and CR11-J11 as the user ruled them (all (a)): the evaluator a package
-of its own over jsi's AOT registry, jsi unchanged (its key 00ba2ddaf1989b2e…, its records and checks as they were); exceptions
-and finally the core's (CR11-J5); generators and async a one-shot `dc.capture` whose suspension is jsi's coroutine, a leaf
-(CR11-J6: the core evaluator's own one-shot route not exercised); the event loop the host's (CR11-J7); modules through jsi's
-cases (CR11-J11); jsi's verdict per run the oracle. No operation, attribute or dialect version is added (test/core/dialects.edn
+of its own over jsi's AOT registry, jsi unchanged but for one export, `rt.AOTStep` (CR11-J9 (a), queue 797c: jsi's key moves
+once, from 00ba2ddaf1989b2e… to a156d5cb0c5877a5…, its records and checks as they were); exceptions and finally the core's
+(CR11-J5); generators and async a one-shot `dc.capture` whose suspension is jsi's coroutine, a leaf (CR11-J6); the event loop
+the host's (CR11-J7); modules through jsi's cases (CR11-J11); jsi's verdict per run the oracle.
+- **CR7's heap route is not exercised by JavaScript.** Generators and async functions are CR11-J6 (a)'s leaf: jsi's coroutine
+  holds the suspended frame, and the evaluator's `dc.capture` hands it over; neither the core evaluator's own one-shot capture
+  nor CR7's heap-allocated continuation runs here. "CR7's heap route" was the wording of queue 797's brief, not a ruling
+  (the coordinator, 2026-12-18); the rulings are CR11-J6 (a) and CR7's own.
+
+ No operation, attribute or dialect version is added (test/core/dialects.edn
 unchanged); arbace.kernel.js's lowering unchanged (§29.1-§29.3).
 
 **The evaluator** (`go/arbace/corejs`):
@@ -8479,10 +8485,12 @@ unchanged); arbace.kernel.js's lowering unchanged (§29.1-§29.3).
   Added at J-S2: `unit.init` (js.module-body: jsi's case, ExecuteModule's environment and cells, with the core's region),
   `unit.import` (import-call, import-meta: leaves; loading and linking the host's), `core.trap` (pending), and `scf.loop
   :copy-record` as jsi's loop case with the core's three regions (J-S2-D5; the pilot refused it).
-- **The step** (J-S2-D1): the evaluator counts a step where jsi's machine counts one, a turn of a loop it runs itself (rt's
-  `(*Agent).step`, transcribed over the exported `ag.M.Steps` and `ag.M.StepLimit`, the limit's abort `rt.Abort`); calls,
-  for-in, for-of and the trampoline count theirs in jsi's cases. The shared agents' stop check every 1,024 steps is rt's alone
-  (unexported). `CORE_JS_STEP=off` leaves the count out (the control step-off).
+- **The step** (J-S2-D1 (b), CR11-J9 (a)): the evaluator counts a step where jsi's machine counts one, a turn of a loop it runs
+  itself, by rt's own step exported for it: `func AOTStep(ag *Agent) { ag.step() }` (go/arbace/js/rt/aotattach.ae, read back
+  from its Go by repr/go's reader as jsi's cases gen does, `--full --goos linux --goarch amd64`: the other 121 files of rt read
+  back identical). It holds the step limit's abort and, every 1,024 steps, a stopped cluster's stop (an agent spinning in a
+  loop of the evaluator's stops at the run's end, the agents case of §29.10). Calls, for-in, for-of and the trampoline count
+  theirs in jsi's cases. `CORE_JS_STEP=off` leaves the count out (the control step-off).
 
 ### 29.9 The runs and their judge (`bin/core-kernel js-run`, bin/lib/core/js-run)
 
@@ -8510,15 +8518,27 @@ unchanged); arbace.kernel.js's lowering unchanged (§29.1-§29.3).
   `$262.evalScript`); `nocount/-` when the row carries no count (the evaluator registered nothing). rows.tsv: ID RESULT CLASS
   FALLBACKS (functions on jsi's machine) FALLBACK-LIST STEPS (`=` when the evaluator's step count is jsi's) JSI-US CORE-US
   JSI-OUTCOME CORE-OUTCOME.
-- **The record**, test/core/kernel/js-run-results.edn: `{:runs :equal :different :refused {CLASS N} :fallback-rows N
-  :fallbacks {"CLASS OP" rows}}`; `--record` only after a run with no difference; a run is held to the whole line, which must
-  exist. 1 on a difference, a shard's failure or the record.
+- **The record**, test/core/kernel/js-run-results.edn: `{:runs :equal :different :refused {CLASS N} :fallbacks {"ROW"
+  {"CLASS" N}}}`, the shape every crop shares (queue 797c; OCaml's CR11-O27 (a)): a row only when it left something to jsi's
+  machine, N its fallback list's entries of that class; the rows with a fallback and the sums by class are derived, never
+  stored (the census prints them, with their operations). `--record` only after a run with no difference; a run is held to the
+  whole record, which must exist (a difference shows its first lines). 1 on a difference, a shard's failure or the record.
+- **A worker agent's units** (`$262.agent.start`'s text, a string) are not found by the scan; a caller names them
+  (W/agent-units.tsv, the sample's agents case). rt's counts are per agent and run-batch prints the main agent's, so a worker's
+  functions on jsi's machine are not in its row: no essential run starts an agent (0 of the 1,027 files call
+  `$262.agent.start`); test262 whole does (J-S3, which must count them first).
 
 ### 29.10 The run sample and the controls (`bin/core-kernel js-run-sample`)
 
-The 10 own cases and §29.4's four samples, each run without the harness (run-batch's raw; the module quickjs-module) on both
-sides: each row equal, its steps jsi's, its printed output (`run --zone utc`) jsi's, but js_sample, whose direct eval's code is
-made at run time: refused `run-time/core.eval`, its output jsi's. **14 cases, 11 controls: ok**, about 3 s warm. Each control
+The 10 own cases, §29.4's four samples and the agents case, each run without the harness (run-batch's raw; the module
+quickjs-module) on both sides: each row equal, its steps jsi's, its printed output (`run --zone utc`) jsi's, but js_sample,
+whose direct eval's code is made at run time: refused `run-time/core.eval`, its output jsi's. **15 cases, 11 controls: ok**,
+about 3 s warm. The agents case (queue 797c, written into the work directory): the main agent starts a worker on a script
+whose one loop has 100 statements a turn and no call, and ends; the worker's script is a unit of the run, so its loop is the
+evaluator's. No check stops it before its 1,024th step, so it reaches the loop whatever the timing, and the run's end stops
+the cluster: with `rt.AOTStep` it stops at its next 1,024th step (equal, 75 ms on each side); at 41dfbe8c0 (the transcription)
+it spun until jsi's join gave up after 10 s, `different`, "aborted: the run's agents did not stop within 10s" (10,001,928 us,
+jsi 113,601 us), neither its step limit (10,000,000 steps, some 300 s of these turns) nor the CPU limit reached. Each control
 changes the evaluator's input or run; its result `RESULT:FALLBACKS STEPS` must begin with the expected prefix:
 
 | control | the change | expected |
@@ -8546,7 +8566,7 @@ row by its output alone, and an unregistered run printed no count.
 | `js-run --essential`, the scratch build before the import scan (modules by `*FIXTURE*`) | 1,037 | 904 | 0 | no-unit 42, run-time 88, absent 3 | 91: run-time 88, absent 3 | 1,037 | 5,965,694 / 3,591,394 |
 | `js-run --essential --record` (go/arbace/corejs's build) | 1,037 | **907** | **0** | no-unit 42, run-time 88 | 88: run-time/core.eval 74, run-time/- 14 | **1,037** | 5,327,951 / 3,885,658 |
 | the same, the evaluator registering nothing (a wrapper unsetting `CORE_JS_UNITS`) | 1,037 | 0 | 0 | no-unit 42, nocount 995 | 1,037: nocount/- | 1,037 | |
-| `js-run-sample` | 14 | 13 | 0 | run-time 1 (js_sample) | 1: run-time/core.eval | 14 | |
+| `js-run-sample` (797c: with the agents case) | 15 | 14 | 0 | run-time 1 (js_sample) | 1: run-time/core.eval | 15 | |
 
 - **The units**: 1,090 (the 1,027 runs' files, test262's harness at both strictnesses, 48 imported modules); jsi's front end
   rejects 42 (the syntax-negative tests); arbace.kernel.js's judge passes the other 1,048 (none left to jsi by the lowering);
@@ -8569,16 +8589,16 @@ row by its output alone, and an unregistered run printed no count.
 
 ### 29.12 Decisions J-S2 adds (J-S2-D1 to J-S2-D8), not taken: what is built carries the recommended option
 
-**DECISION J-S2-D1: the step counter.**
-- (a) **The evaluator's own step, a transcription of rt's `(*Agent).step` over the exported `ag.M.Steps`, `ag.M.StepLimit` and
-  `rt.Abort`, counted where jsi's machine counts one (a loop's turn); jsi unchanged.** Every essential row's count is jsi's; the
-  shared agents' stop check every 1,024 steps stays rt's (an agent spinning in an evaluator's loop with no call sees a stop
-  request late).
-- (b) CR11-J9 (a) as the user ruled it: `rt.AOTStep(ag)` exported (one line in rt), the check included; jsi's key moves once,
-  its records unchanged, bin/jsi's checks rerun at the new key on the main host.
+**DECISION J-S2-D1: the step counter.** *Taken: (b), CR11-J9 (a) as ruled, the user, 2026-12-18 (queue 797c).*
+- (a) The evaluator's own step, a transcription of rt's `(*Agent).step` over the exported `ag.M.Steps`, `ag.M.StepLimit` and
+  `rt.Abort`, jsi unchanged: every essential row's count jsi's, but the shared cluster's stop check every 1,024 steps (rt's,
+  unexported) left out, so an agent spinning in an evaluator's loop with no call never stops at the run's end (the agents
+  case: 10 s, then jsi's join gives up). Built at 41dfbe8c0, removed at 797c.
+- (b) **CR11-J9 (a): `rt.AOTStep(ag)` exported (one line in rt), the check included; jsi's key moves once, its records
+  unchanged, bin/jsi's checks owed at the new key (§29.13).**
 - (c) No count (the pilot's): a runaway loop meets only the CPU limit, and the rows' steps differ.
-- *Recommended: (a) now, as the brief of queue 797 keeps jsi unchanged; (b) with jsi's next change of its own.* **CR11-J9 was
-  ruled (a), the export: this slice holds the count equal without it, and the user may still ask for the export.**
+- 797 built (a) and recommended it because the brief of queue 797 quoted CR11-J8's "jsi unchanged" without CR11-J9's
+  exception (the coordinator's brief, not the ruling); the ruling was (a) of CR11-J9 throughout, and 797c builds it.
 
 **DECISION J-S2-D2: what a fallback is, and its naming.**
 - (a) **Every unit of a run left to jsi's machine, named `CLASS/OP` (the lowering's refusal or the evaluator's, its innermost
@@ -8591,7 +8611,7 @@ row by its output alone, and an unregistered run printed no count.
 
 **DECISION J-S2-D3: a run with a fallback.**
 - (a) **Refused, its class the first fallback's, never equal, even when its output is jsi's; counted in the rows and the
-  record (`:fallback-rows`, `:fallbacks`).** The 88 runs whose code is made at run time are refused `run-time`.
+  record (`:fallbacks`, a row's classes).** The 88 runs whose code is made at run time are refused `run-time`.
 - (b) Equal, the fallbacks counted beside: 995 rows equal (all but the syntax-negative tests), the row's verdict not the
   evaluator's alone.
 - (c) The code made at run time lowered at run time: a lowering of jsi's IR onto the core in Go, beside arbace.kernel.js's (a
@@ -8660,7 +8680,13 @@ under 3 GiB; its time about 50 s with 3 jobs, the sample 3.5 s, the evaluator's 
 
 The main host's runs:
 - `bin/core-kernel js-run-sample` and `bin/core-kernel js-run --essential` on linux-amd64 (jscore built by js-build): the same
-  record expected (1,037 runs, 907 equal, 0 different, 42 no-unit, 88 run-time).
+  record expected (1,037 runs, 907 equal, 0 different, 42 no-unit, 88 run-time; 88 rows in `:fallbacks`, all `run-time`).
+- **jsi's checks owed at its new key** (`rt.AOTStep`, queue 797c; jsi's key a156d5cb0c5877a5…; its records must not move):
+  every gate step whose inputs cover go/arbace/js/ (test/gate/crops/js.edn): the essential js-essential (`bin/jsi check
+  --essential` and `bin/jsi check --aot --essential`, both run here: 1,037 rows each, 0 not passing, 0 differing from the record),
+  jsi-page-essential, jsi-bun-essential, jsi-bun-aot-essential; the full jsi-selfcheck, jsi-lower, jsi-check, jsi-aot, js-read,
+  js-ts, js-page, jsi-page, jsi-shim, jsi-programs, jsi-bun, jsi-bun-tests, jsi-bun-aot and core-inventory; the weekly
+  jsi-ucd; and J-S1's `bin/core-kernel js-sample` and `js --essential` (run here, unchanged).
 - J-S3: the evaluator over test262 whole (the eval record's 92,614 rows) and QuickJS's, nightly, after §29.7's round trip; a
   quiet speed measurement of the evaluator against jsi.
 - §29.13's step added to test/gate/crops/js.edn, after the tag.
