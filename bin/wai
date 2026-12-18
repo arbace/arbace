@@ -89,19 +89,28 @@ srcs_key() {
 }
 
 # the light driver: go/arbace/wai and test/wasm/wai-driver printed by repr/go (bin/build-go --print-only), built by TamaGo's go
+# when its key is stale, one build at a time under .tmp/wai/wai.lock, the key read again once the lock is ours (queue 723: two
+# unlocked lights each began with rm -rf .tmp/wai/print and failed the other's build, as rv64i's in GG5's fourth clean run)
+wai_current() { [ -x "$wai_exe" ] && [ -d "$wai_dir/print/mod" ] && [ "$(cat "$wai_dir/key" 2>"$TMPDIR/wai-key.err")" = "$1" ]; }
 light() {
   [ -z "${WAI_EXE:-}" ] || return 0
-  local key out=$wai_dir/print src=$wai_dir/print-root
-  key=$(srcs_key)
-  if [ -x "$wai_exe" ] && [ "$(cat "$wai_dir/key" 2>"$TMPDIR/wai-key.err")" = "$key" ]; then return 0; fi
+  local key; key=$(srcs_key)
+  wai_current "$key" && return 0
+  mkdir -p "$wai_dir"
+  ( flock 9
+    wai_current "$key" && exit 0
+    rm -f "$wai_dir/key"
+    light_build && echo "$key" > "$wai_dir/key" ) 9> "$wai_dir/wai.lock"
+}
+light_build() {
+  local out=$wai_dir/print src=$wai_dir/print-root
   rm -rf "$out" "$src"; mkdir -p "$src/go/arbace"
   ln -s "$root/go/arbace/wai.ae" "$root/go/arbace/wai" "$root/test/wasm/wai-driver/go/arbace/waidriver.ae" \
-    "$root/test/wasm/wai-driver/go/arbace/waidriver" "$src/go/arbace/"
-  "$root/bin/build-go" --print-only --module arbace --work "$out" "$src" >&2
+    "$root/test/wasm/wai-driver/go/arbace/waidriver" "$src/go/arbace/" || return 1
+  "$root/bin/build-go" --print-only --module arbace --work "$out" "$src" >&2 || return 1
   (cd "$out/mod" && export GOROOT="$goroot" GOTOOLCHAIN=local GOFLAGS= GOWORK=off GO111MODULE=on GOPROXY=off CGO_ENABLED=0 \
      GOCACHE="${WAI_GOCACHE:-$wai_dir/gocache}" GOMAXPROCS=${GOMAXPROCS:-4} &&
      "$goroot/bin/go" build -p 2 -trimpath -o "$wai_exe" ./waidriver/)
-  echo "$key" > "$wai_dir/key"
 }
 
 judge() { # RESULTS ROWS CLASSES RECORD IDS [KIND]
