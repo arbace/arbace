@@ -312,7 +312,7 @@ var coreOf = map[string]string{
 	"method": "obj.closure", "set-function-name": "obj.property", "super-constructor": "obj.proto",
 	"super-call": "core.call-indirect", "init-fields": "obj.send", "new-target": "place.get", "callee": "place.get",
 	"arguments": "obj.new", "class": "obj.class", "class-extends": "obj.class", "class-fields": "obj.property",
-	"private-name": "obj.new", "private-get": "obj.get", "private-set": "obj.set", "private-in": "obj.is",
+	"private-name": "obj.new", "private-get": "obj.get", "private-set": "obj.set", "private-in": "obj.send",
 	"private-field-add": "obj.set", "private-method-add": "obj.set", "private-accessor-add": "obj.set",
 	"using": "obj.send", "dispose-scope": "dc.wind",
 	// suspension: dc.capture :shots :one
@@ -949,13 +949,14 @@ func (c *comp) op(o *op) step {
 		a, body := A(0), R(0)
 		return RC(jo, func(ag *rt.Agent, f *rt.Frame) rt.Ctl { return rt.AOTCase_with(ag, f, f.Regs[a], body) })
 	case "iterator-guard":
-		s, body := rt.AOTStatic_iterator_guard(jo), R(0)
+		// a dc.wind of three regions, the body the second (SPEC §29.2: the before and after empty)
+		s, body := rt.AOTStatic_iterator_guard(jo), R(1)
 		return RC(jo, func(ag *rt.Agent, f *rt.Frame) rt.Ctl { return rt.AOTCase_iterator_guard(ag, f, &s, body) })
 	case "for-of":
 		s, a, body := rt.AOTStatic_for_of(jo), A(0), R(0)
 		return RC(jo, func(ag *rt.Agent, f *rt.Frame) rt.Ctl { return rt.AOTCase_for_of(ag, f, &s, f.Regs[a], body) })
 	case "dispose-scope":
-		s, body := rt.AOTStatic_dispose_scope(jo), R(0)
+		s, body := rt.AOTStatic_dispose_scope(jo), R(1)
 		return RC(jo, func(ag *rt.Agent, f *rt.Frame) rt.Ctl { return rt.AOTCase_dispose_scope(ag, f, &s, body) })
 	case "derived-return":
 		a, this := A(0), R(0)

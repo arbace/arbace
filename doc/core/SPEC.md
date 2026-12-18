@@ -8113,13 +8113,32 @@ dialect's 125 ops: js.func is `unit.js`, js.try below); the js op's own attribut
 | choices | and, or; coalesce, default, optional; cond, if | `scf.and`, `scf.or {:truth :js}`; `scf.elvis {:on :nullish}`, `{:on :undefined}`, `{:on :nullish :chain true}`; `scf.if {:truth :js}` |
 | properties (J3) | get-named, get, set-named, set, delete-named, delete; super-get-named, super-get, super-set-named, super-set; super-base | `obj.send`; `obj.send {:super true}`; **`obj.proto {:home true}`** |
 | literals | object, array; define-field, define-method, set-function-name, class-fields; set-prototype; copy-data-properties, object-rest, array-append, -spread, -hole | `obj.new {:class "Object"}`, `{:class "Array"}`; **`obj.property`** `{:define :data}`, `{:define :method}`, `{:define :name}`, `{:define :fields}`; **`obj.proto {:set true}`**; `obj.send` |
-| iteration (J10) | get-iterator, iterator-step, -rest, -close; iterator-guard; for-in, for-of; loop | `obj.send`; `dc.wind {:close :iterator}`; `scf.loop {:over :keys}`, `{:over :iterator}`; `scf.loop` |
+| iteration (J10) | get-iterator, iterator-step, -rest, -close; iterator-guard; for-in, for-of; loop | `obj.send`; `dc.wind {:close :iterator}` (three regions, below); `scf.loop {:over :keys}`, `{:over :iterator}`; `scf.loop` |
 | control | switch; label, break, continue; block; return, derived-return; result; completion; debugger; pending | `scf.switch {:match :strict-equal}`; `scf.block`, `scf.break`, `scf.continue`; `scf.scope`; `core.return` (`{:derived true}`); `scf.yield`; `place.set {:completion true}`; `core.hint`; `core.trap` |
-| exceptions (J5) | try; throw, throw-error; dispose-scope, using | a catch `dc.prompt {:tag "js"}` (the body and the handler region), a finally `dc.wind` (before empty, the body, after the finally), both a wind whose body is the prompt alone (`{:js :try-catch}`); `dc.abort {:tag "js"}` (`{:new true}`); `dc.wind {:dispose true}`, `obj.send` |
+| exceptions (J5) | try; throw, throw-error; dispose-scope, using | a catch `dc.prompt {:tag "js"}` (the body and the handler region), a finally `dc.wind` (before empty, the body, after the finally), both a wind whose body is the prompt alone (`{:js :try-catch}`); `dc.abort {:tag "js"}` (`{:new true}`); `dc.wind {:dispose true}` (three regions, below), `obj.send` |
 | functions | closure, method; call, new, super-call; super-constructor; this, new-target, callee, param, rest; arguments; eval, eval-declare; init-fields | `obj.closure {:apply :js}` (`{:home true}`); `core.call-indirect {:apply :js}` (`{:construct true}`, `{:super true}`); **`obj.proto {:constructor true}`**; `place.get {:frame ...}`; `obj.new {:class "Arguments"}`; **`core.eval {:apply :js}`**, `{:declare true}`; `obj.send` |
-| classes (J3) | class, class-extends; private-name; private-get, -set, -in; private-field-, -method-, -accessor-add | **`obj.class`** (`{:extends true}`); `obj.new {:class "PrivateName"}`; `obj.get`, `obj.set`, `obj.is {:private true}`; `obj.set {:private true :add ...}` |
+| classes (J3) | class, class-extends; private-name; private-get, -set, -in; private-field-, -method-, -accessor-add | **`obj.class`** (`{:extends true}`); `obj.new {:class "PrivateName"}`; `obj.get`, `obj.set`, `obj.send {:private true}` (J-S1-D11); `obj.set {:private true :add ...}` |
 | modules | import-call, import-meta; module-body | `unit.import {:dynamic true}`, `{:meta true}`; `unit.init` |
 | suspension (J6) | generator-start, yield, await | `dc.capture {:shots :one :tag "js-gen"}` (`"js-async"` an await), §19.1's suspend (below) |
+
+**The winds** (782's review, M5; J-S1-D12). `dc.wind` has three regions (before, body, after: control.edn), so
+js.iterator-guard and js.dispose-scope, each of one region, lower to a wind whose before and after are empty and whose body is
+the js op's region, as a finally's try (`lower-try`) pads; the after action is the attribute's (`:close :iterator` the
+iterator closed on an abrupt exit, `:dispose true` the scope's resources disposed), the run time's as the finally's is its
+region. The lift takes the body and refuses a wind whose before or after is not empty (class `:lift`); the judge's shape check
+(§29.3) refuses a `dc.wind` of other than three regions. (758's pilot lowered them with one region: no check held it.)
+
+**The marks of the operations that may throw** (782's review, M6; J-S1-D11). A js op the dialect marks `:throws` lowers to a
+core operation marked `:unwind` (§19.2), or to one of the definitions the C and flat crops share whose JavaScript form raises by
+an attribute: `place.get` and `place.set` (`:tdz`, `:const`), `core.return {:derived true}`, `scf.loop` over an iterator or
+keys, `scf.scope {:record :object}`, `dc.capture` (an await or yield its function rejects); those keep their marks (frame
+slots `#{}`, §19.2), the attribute what a transformation reads. The definitions only managed code uses gained `:unwind`:
+`place.cell-set` (a captured const's or dead zone's write), `unit.global-set` (`:strict true`'s ReferenceError) and
+`unit.import` (`:dynamic true`'s specifier). js.private-in is `obj.send {:private true}`, as `in` is `obj.send`: `obj.is` is
+speculatable (`#x in o` throws a TypeError when o is not an object, so it may not be hoisted). js-sample's "the raising ops'
+marks" holds every js op that may throw to this rule (`raising-problems`, `raise-by-attribute`). Versions: dc 11, obj 12, place 8,
+unit 13 (appended); control.ae's place-moved control holds the rule for a place operation of no mark on place.cell-set with its
+mark `#{}` there, as the sample was written.
 
 **The suspensions.** A capture's region holds one `dc.abort` to the capture's own tag, whose region packs the continuation
 and the js op's operands with an `obj.new {:class "js-start"}`, `"js-yield"` or `"js-await"` and yields it; the capture's
@@ -8140,12 +8159,17 @@ essential corpus's census the eight are **10,800 of 119,104 operations, 9.07 %**
 
 ### 29.3 The judge
 
-`judge-ir` (one IR text): read (else refused, class `:not-read`), verified by arbace.js.dialect (`:invalid`), lowered (`:op`,
-`:collision` a js attribute that is the core's, `:shape`), printed; then the text must:
+`judge-ir` (one IR text, the goal its list line names): read, verified by arbace.js.dialect, lowered and printed; then the
+text must:
 
+0. carry the listed goal (`goal-problem`, class `:goal`; 782's review, M2): a module listed `module` with `:goal :module`, a
+   unit listed `strict` or `module` with `:strictness :strict`, and a unit listed `sloppy` but strict only by a `"use strict"`
+   directive of its source's prologue (`directive-strict?`, the bytes read as jsi's prologue: whitespace, comments, a
+   hashbang, string-literal statements);
 1. read back by `arbace.kernel` with no problem, and print again to the same bytes;
 2. hold only operations a table of the core defines;
-3. pass the control checker (`ctl/unit-problems`: a capture's `:tag` and `:shots`, a one-shot continuation linear);
+3. pass the control checker (`ctl/unit-problems`: a capture's `:tag` and `:shots`, a one-shot continuation linear) and the
+   shape check (`shape-problems`: a `dc.wind` of three regions, a `dc.prompt` of one or two, a `dc.capture` of one);
 4. pass the flow check (`flow-problems`): every operand defined before its use in its block or a block around it (an op's
    results after its regions), every value defined once in its function (jsi's IR is structured: Python's terminator-based
    check does not apply);
@@ -8153,61 +8177,99 @@ essential corpus's census the eight are **10,800 of 119,104 operations, 9.07 %**
 6. carry the header's `:key`, jsi's key of the source at the header's goal and strictness;
 7. be its lift's lowering, byte for byte.
 
-A failure is a row `fail`, class `:core`, with the first reason; a refusal is a row `refused` with its class. The driver adds
-the units with no print: `front` (jsi's front end refused the source: `front-negative` a parse negative by its own front
-matter, its expected verdict; `front-proposal` a test262 test of a stage 3 proposal, test/js/features.edn's `:out-of-scope`;
-`front-fixture` a test262 fixture the front end refuses as a module, a negative test's input; `front-jsx` a .js file of
-corpora.edn's `:jsx`) and `lower` (jsi's lower refused it).
+Checks 6 and 7 hold an **edited** text (782's review, M4): a unit as arbace.kernel.js lowers it carries jsi's key by
+construction and is its lift's lowering, since the lowering is a function of the IR; they refuse a unit changed after its
+lowering (a header's strictness and key changed together, a packed suspension's class: what checks 0 to 5 let through),
+the controls key-changed, strictness-key and packed-class.
+
+Every problem is a failure, a row `fail` with its class (`:not-read`, `:invalid`, `:op`, `:collision`, `:shape`, `:lower`,
+`:goal`, `:unit`, `:check`, `:control`, `:flow`, `:lift`, `:bytes`, `:key`) and the first reason: the core side refuses
+nothing (782's review, M1). A unit with no print is refused only with evidence (J-S1-D13): `front-negative` a parse negative
+whose expected error constructor is jsi's (test262's from test262.tsv's neg-phase and neg-type, another's from its own front
+matter; a parse negative jsi refuses with another constructor fails, class `front`); `front-proposal` a test262 test of a stage
+3 proposal (test/js/features.edn's `:out-of-scope`); `front-fixture` a test262 fixture the front end refuses as a module, a
+negative test's input; `front-jsx` a .js file of corpora.edn's `:jsx`. Any other refusal of jsi's front end fails, class
+`front`, and jsi's lower failing fails, class `lower`.
+
+The driver (782's review, H1, L1, L2): each jsi shard and judge shard waited for by its pid, each exit status held (jsi 0,
+the judge 0 or 1), a shard's `.lower` a row for each of its units, a judge's output ending with its trailer (`core.js: N
+units: ...`); every unit of units.tsv exactly one row, each missing one named; the counts by corpus with their classes under
+them; an essential run at step 1 held to the whole record line (which must exist), and `--record` refusing after a failed
+run. `bin/core-kernel js-sample` holds the samples' `.ir` to jsi's lowering of their `.js` now (L3), with its own control (a
+stale copy found), before the sample's checks.
 
 ### 29.4 As built, and the light proof (2026-12-18, this host)
 
-- **`bin/core-kernel js-sample`: 34 judged, 0 failed.** Three samples, each jsi's IR of its source (`jsi lower`, made by hand
+- **`bin/core-kernel js-sample`: 48 judged, 0 failed** since 782c (the review's fixes; 34 at 185e5e5a0). Four samples, each jsi's IR of its source (`jsi lower`, made by hand
   and committed with it) lowered to its `.core` byte for byte and judged: test/core/kernel/js_sample.js (a sloppy script:
   closures, getters, optional chains, a class with a private field and a static field, a derived class with super, a
   generator, labelled loops, for-of and for-in, switch, try/catch/finally and try/finally, with, a direct eval, arguments,
   spread, rest destructuring, BigInt, a regular expression, delete, an async function: 527 operations, 22 functions),
   js_sample_strict.js (a `"use strict"` script: strict tail calls, a derived constructor's return, a generator with yield*:
   130 operations, 6 functions), js_sample_module.js (a module: import.meta, a dynamic import, a top-level await: 46
-  operations, 3 functions). The table one to one with the dialect; the ids' order `k/assign-ids`'s; 40 operations of the
+  operations, 3 functions), and since 782c js_sample_wind.js (a sloppy script of the winds: an array destructuring, a
+  for-of left by break, a `using` declaration: 133 operations, 6 functions, one iterator-guard and one dispose-scope; its run
+  `closed 1 closed 2 in scope disposed`). The strict sample is listed `sloppy` (strict by its directive), the module
+  `module`. The samples' `.ir` jsi's lowering now (the driver's check, a stale copy its control); the raising ops' marks (73
+  js ops that may throw). The table one to one with the dialect; the ids' order `k/assign-ids`'s; 40 operations of the
   core's tables used. Each source run on jsi gives its expected output (the strict sample `false base 5,6`, the module
   `object 84 true`).
-- **The controls**, each failing first (the unchanged sample passes) for the reason named:
+- **The controls**, each failing first (the unchanged sample passes), each held to its check's prefix (`CHECK:`, the
+  message's start) and, where named, a phrase of its message (782's review, M3: at 185e5e5a0 a substring anywhere; with the
+  lift's table-attribute and try-tag checks disabled, five controls now fail where none did):
 
 | control | the change | refused by |
 |---|---|---|
-| garbled | the unit's text garbled (a parenthesis added) | `unit:` read |
+| garbled | the unit's text garbled (a parenthesis added) | `unit` (read) |
 | strictness | the header's `:strictness :sloppy` made `:strict` | `bytes` (the lift's `:strict true`) |
 | strictness-key | the header and the IR both strict, the source and key kept | `key` |
-| op-dropped | an operation's line removed (the first obj.send) | `flow` (its value used before defined) |
-| drop-op | a lowering that drops the first obj.send | `flow` |
+| op-dropped | an operation's line removed (the first obj.send) | `flow` (used before it is defined) |
+| drop-op | a lowering that drops the first obj.send | `flow` (used before it is defined) |
 | swap-args | a lowering that reverses a call's arguments | `bytes` |
-| op-undefined | an operation renamed (`obj.sendx`) | `check` (no table defines it) |
-| operand-undefined | an operand renamed to a value defined nowhere | `flow` |
+| op-undefined | an operation renamed (`obj.sendx`) | `check` (defined by no table) |
+| operand-undefined | an operand renamed to a value defined nowhere | `flow` (used before it is defined) |
 | operands-swapped | a binary operator's operands swapped | `bytes` |
 | operator-changed | `===` made `!==` | `bytes` |
 | js-changed | `:js :get-named` made `:set-named` (the same core operation) | `bytes` |
-| truth-changed | an if's `:truth :js` made `:ocaml` | `lift` (the table's attribute) |
-| fixed-changed | a for-of's `:over :iterator` made `:keys` | `lift` |
+| truth-changed | an if's `:truth :js` made `:ocaml` | `lift` (`:truth`) |
+| fixed-changed | a for-of's `:over :iterator` made `:keys` | `lift` (`:over`) |
 | label-moved | a break's `:label` changed | `bytes` |
-| catch-tag | a try's prompt tagged `"ocaml"` | `lift` |
-| throw-tag | a throw's abort to `"ocaml"` | `lift` |
-| shots-multi | a suspension's `:shots :one` made `:multi` | `lift` |
+| catch-tag | a try's prompt tagged `"ocaml"` | `lift` (tagged) |
+| throw-tag | a throw's abort to `"ocaml"` | `lift` (`:tag`) |
+| shots-multi | a suspension's `:shots :one` made `:multi` | `lift` (`:shots`) |
 | continuation-twice | a suspension's continuation used twice | `control` (used 2 times) |
-| suspend-tag | a suspension's abort to `"js-async"` | `control` (not carried out by an abort to its tag) |
+| suspend-tag | a suspension's abort to `"js-async"` | `control` (not resumed) |
+| packed-class | a yield's packed `{:class "js-yield"}` made `"js-await"` (782c) | `check` (not its lift's lowering: check 7 alone) |
 | finally-dropped | a lowering that empties a finally's region | `bytes` |
 | loc-changed | an operation's `:loc` moved | `bytes` |
 | goal-changed | `:goal :script` made `:module` | `bytes` |
 | key-changed | the header's `:key` changed | `key` |
-| spacing | a space added | `unit:` printed again |
+| spacing | a space added | `unit` (printed again) |
 | bytes | the IR's text with a space more (its forms equal) | `bytes` |
+| wind-one-region | a lowering that gives an iterator-guard its one region, the pilot's (782c) | `shape` (dc.wind) |
+| wind-before | a lowering that puts an operation in an iterator-guard's before region (782c) | `lift` (an empty before) |
+| unmarked-raise | place.cell-set's `:unwind` dropped, the marks of 185e5e5a0 (782c) | `marks` (set-captured) |
+| speculatable-raise | private-in lowered to obj.is again (782c) | `marks` (js.private-in ... speculatable) |
+| listed-module | js_sample listed `module` (782c) | `goal` (listed module) |
+| listed-strict | js_sample listed `strict` (782c) | `goal` (listed strict) |
+| sloppy-strict | js_sample's source under js_sample_strict's header, listed `sloppy` (782c) | `goal` (no "use strict" directive) |
+| module-script | js_sample_module listed `sloppy` (782c) | `goal` (listed sloppy) |
+
+  The driver's controls (782c, by hand, `JSI_EXE` a wrapper of .tmp/r782's or .tmp/782c's): a jsi that dies after its first
+  row (`js --arbace-own --jobs 1`: rc 1, "exit 137", "1 rows for 5 units"; at 185e5e5a0 "1 units ... 0 failed", rc 0); a jsi
+  whose print holds an op the dialect lacks (rc 1, `fail invalid`; at 185e5e5a0 `refused invalid`, rc 0); a jsi that
+  lowers every unit sloppy (essential: rc 1, 527 `fail goal`, 525 listed strict and 2 listed module; at 185e5e5a0 the two
+  module units passed, rc 0); a jsi refusing with TypeError where the source expects SyntaxError (rc 1, 2 `fail front`); a
+  record differing only in `:refused` or `:operations` (refused; at 185e5e5a0 accepted), a missing record (refused); `--record`
+  after the invalid-op wrapper's failed essential run (rc 1, "not recorded", the record unchanged).
 
 - **jsi's essential corpus**, `bin/core-kernel js --essential` (test/js/essential-eval.txt's sources, a unit a source and
   goal, and test262's 43 harness files at both goals): **1,107 units: 1,065 lowered and printed back byte for byte, 0 failed,
   42 refused, all `front-negative`** (parse negatives: jsi's front end refuses them, their expected verdict). own 10 of 10,
   QuickJS 6 of 6, test262 1,049 of 1,091. 119,104 operations; 27-40 s with 3 shards, 65 s CPU, the largest process 0.95 GB.
   `--record` wrote test/core/kernel/js-results.edn (`{:units 1107 :pass 1065 :fail 0 :refused {:front-negative 42}
-  :operations 119104}`); a run is held to its units, equal and failed (a count changed by hand: the run fails, "the counts
-  ... the record's").
+  :operations 119104}`); a run is held to the whole record line (782c: at 185e5e5a0 to its units, equal and failed). 782c's
+  run: the same counts, the record unchanged.
 - **The read corpora** (test/js/corpora.edn's `:read`):
 
 | corpus | units | equal | failed | refused (class) | operations | time |
@@ -8221,18 +8283,25 @@ corpora.edn's `:jsx`) and `lower` (jsi's lower refused it).
   them for the run, a lowering of its own not made here). **No unit of any corpus failed.** The test262 slice: 1,262 s of CPU
   (61 ms a unit), the largest process 1.63 GB (GOMEMLIMIT 2 GiB); its census's eight new operations 7.30 % of its operations
   (170,981 of 2,343,563). A step-50 slice measured the rate first (2,083 units, 52 s, none failed).
+  782c (the review's fixes) ran them again: every count above the same (the test262 slice 356 s; each of its 1,779
+  front-negatives' expected constructor jsi's; Bun 86 s), and no class moved.
 - **test262 whole is not run here**: about 104,000 units (every test at each of its goals, the harness at both, the fixtures
   as modules), about 43 minutes with 3 shards (ESTIMATE: the step-5 slice's 8 min 41 s times five), past the 20 minutes a
   light run may take. It is the main host's (J-S3; JS-BRIEF §9), nightly by CR11-J12 (a).
 - **Versions** (the tables changed: eight operations added, JavaScript's sentence on 36 others): core 9, dc 10, num 8, obj 11,
-  place 7, scf 10, str 3, unit 12 (`bin/core-kernel enc`: 83 checks, 0 failed); `bin/core-kernel bound-gen` rewrote
+  place 7, scf 10, str 3, unit 12 (`bin/core-kernel enc`: 83 checks, 0 failed); 782c appended dc 11, obj 12, place 8, unit 13
+  (the winds' sentence, private-in's, the three `:unwind` marks: `enc` 84 checks, 0 failed; `bound` 18, 0 failed; `control` 11,
+  0 failed; `check`, c-sample, flat-compile-sample, scheme-, wasm-, ocaml-, python-, haskell- and go-sample unchanged, 0
+  failed); `bin/core-kernel bound-gen` rewrote
   test/core/bound/{bzip2,mixed}.core and go/arbace/corebound/adapters.ae (their dialect keys; `bin/core-kernel bound`: 18, 0
   failed); `bin/core-kernel control`: 11, 0 failed.
 - **The pilot's twin** (tools/jscore, EXPERIMENTAL, by hand) now reads arbace.kernel.js's units: a suspension's operands from
   its packed value. `tools/jscore/pilot.sh`: the 10 own cases equal on jsi and on the twin, `interp-static 0`, the six
   controls as before (four differ, two refused and equal). The samples js_sample and js_sample_strict run on the twin equal to
   jsi, every function on the core (`interp-static 0`); the module sample is refused (`js.module-body` not in the pilot's
-  evaluator: J11, slice 2's).
+  evaluator: J11, slice 2's). 782c: the twin reads the winds' body as their second region and private-in as obj.send; pilot.sh
+  as before; js_sample_wind (`closed 1 closed 2 in scope disposed`) and a private-in case (`true false true`, the TypeError
+  caught) equal to jsi on the twin, `interp-static 0`.
 
 ### 29.5 The gate step, designed, not added
 
@@ -8248,20 +8317,21 @@ chain js-essential after js-essential (jsi's essential check builds jsi):
           "test/js/essential-eval.txt" "test/js/features.edn" "test/core/kernel/js_sample.js" "test/core/kernel/js_sample.ir"
           "test/core/kernel/js_sample.core" "test/core/kernel/js_sample_strict.js" "test/core/kernel/js_sample_strict.ir"
           "test/core/kernel/js_sample_strict.core" "test/core/kernel/js_sample_module.js" "test/core/kernel/js_sample_module.ir"
-          "test/core/kernel/js_sample_module.core" "test/core/kernel/js-results.edn" "test/core/flat.edn" "test/core/cstruct.edn"
+          "test/core/kernel/js_sample_module.core" "test/core/kernel/js_sample_wind.js" "test/core/kernel/js_sample_wind.ir"
+          "test/core/kernel/js_sample_wind.core" "test/core/kernel/js-results.edn" "test/core/flat.edn" "test/core/cstruct.edn"
           "test/core/managed.edn" "test/core/control.edn" "test/core/cr11.edn" "test/core/dialects.edn"]
  :summary ["^core.js|^   FAIL|^   refused " 20]}
 ```
 
-and its controls in the fragment's `;;@ controls`: `core-js "arbace/kernel/js.ae"` (the sample's 25 controls live in
-`check-sample`). The `:jsi` alias already holds jsi's forms (the IR is jsi's lower), test/js/ and arbace/js/; the corpus is
+and its controls in the fragment's `;;@ controls`: `core-js "arbace/kernel/js.ae"` (the sample's 33 controls live in
+`check-sample`, the stale-IR control in bin/lib/core/js's `run_js_sample`). The `:jsi` alias already holds jsi's forms (the IR is jsi's lower), test/js/ and arbace/js/; the corpus is
 test262's pinned tree and QuickJS's (GOMODCACHE). Its memory: three judge processes at once, 0.95 GB the largest measured,
 so `:mem-gib 3` (ESTIMATE: three times the largest; `--jobs 2` halves it at a third more time). Its time: about 30 s with 3
 shards, the sample 3 s.
 test262 whole is a `:nightly` step of the same command with `--test262` (J-S3), and the read corpora's `--all` beside it.
 The twin's run of the essential runs (CR11-J12's second half) is slice 2's (J-S2).
 
-### 29.6 Decisions slice 1 adds (J-S1-D1 to J-S1-D10), not taken: what is built carries the recommended option
+### 29.6 Decisions slice 1 adds (J-S1-D1 to J-S1-D13), not taken: what is built carries the recommended option
 
 **DECISION J-S1-D1: a suspension.**
 - (a) **§19.1's suspend, as Python's yield: a one-shot capture whose region aborts to its own tag with the continuation and the
@@ -8315,13 +8385,14 @@ The twin's run of the essential runs (CR11-J12's second half) is slice 2's (J-S2
 
 **DECISION J-S1-D8: the classes of a unit with no print.**
 - (a) **front-negative (its own verdict), front-proposal, front-fixture, front-jsx, front, lower; TypeScript files counted,
-  not units.**
+  not units.** (782c: front and lower are failures, J-S1-D13.)
 - (b) One class, front: the expected refusals not told from the others.
 - *Recommended: (a).*
 
 **DECISION J-S1-D9: the record.**
 - (a) **test/core/kernel/js-results.edn, the essential corpus's counts (units, equal, failed, refused by class, operations);
-  an essential run is held to its units, equal and failed.**
+  an essential run is held to all of them** (782c, the review's L1: at 185e5e5a0 its units, equal and failed), the record
+  required, `--record` refused after a failed run.
 - (b) No record: the step requires no failure only, a unit lost from the list unnoticed.
 - (c) A row per unit (1,107 lines).
 - *Recommended: (a).*
@@ -8329,6 +8400,33 @@ The twin's run of the essential runs (CR11-J12's second half) is slice 2's (J-S2
 **DECISION J-S1-D10: test262 whole.**
 - (a) **The main host's (J-S3), nightly: here a step-5 slice (a fifth of the units).**
 - (b) Here, about 43 minutes by estimate: past a light run's 20 minutes, asked first.
+- *Recommended: (a).*
+
+**DECISION J-S1-D11: the marks of the operations JavaScript may throw from** (782's review, M6).
+- (a) **js.private-in `obj.send {:private true}` (not the speculatable `obj.is`); `:unwind` added to the definitions only
+  managed code uses that JavaScript makes raise (place.cell-set, unit.global-set, unit.import); the definitions the C and
+  flat crops share keep their marks and raise by attribute (place.get, place.set, core.return, scf.loop, scf.scope,
+  dc.capture), held by js-sample's raising-marks check.**
+- (b) `:unwind` on every definition a throwing js op lowers to, the shared ones too: C's frame slots and returns would mark
+  an unwind (§19.2's frame slots `#{}`), and every C transformation would lose the moves the marks allow.
+- (c) A mark by attribute (`:control-when {:tdz #{:unwind}}`): a new key in every table and in the checker, CR12's work.
+- *Recommended: (a).* Versions obj 12, place 8, unit 13, appended.
+
+**DECISION J-S1-D12: js.iterator-guard's and js.dispose-scope's wind** (782's review, M5).
+- (a) **`dc.wind`'s three regions, the before and after empty, the body the js op's region (as a finally's try), the after
+  action the attribute's; a shape check of the dc operations' regions in the judge.**
+- (b) A one-region form of `dc.wind` defined (`{:close ...}` meaning body only): two shapes of one operation, every reader
+  told apart by attribute.
+- (c) A new operation (`dc.guard`): one more operation for what a wind already says.
+- *Recommended: (a).* dc 11, the sentence.
+
+**DECISION J-S1-D13: the evidence of a refusal and the listed goal** (782's review, M1, M2).
+- (a) **Only jsi's front end refuses, and only with evidence: a parse negative whose expected error constructor is jsi's
+  (test262.tsv's neg-phase and neg-type, or the source's front matter), a stage 3 proposal's test, a fixture, a JSX file;
+  everything else, and every problem of the core side, a failure. Each unit held to its list line's goal and strictness (a
+  sloppy-listed unit strict only by its directive).**
+- (b) The constructor not compared: a parse negative refused for another reason counted as its verdict.
+- (c) The core side's refusals kept (at 185e5e5a0): an IR the core cannot hold counted beside the front end's.
 - *Recommended: (a).*
 
 ### 29.7 The main host's runs
@@ -8342,3 +8440,5 @@ The twin's run of the essential runs (CR11-J12's second half) is slice 2's (J-S2
   the core's checks and samples on that host (bound-sample, managed-sample, the crops' `*-sample` verbs) and whatever build
   embeds corebound.
 - §29.5's step added to test/gate/crops/js.edn, and the gate's reading of it, after the tag (the main host's).
+- After 782c: the same runs (its counts unchanged here), the four appended versions' steps (enc, bound, control, the crops'
+  samples; `bound-gen` rewrote nothing: the boundary units and corebound do not move).

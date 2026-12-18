@@ -16,14 +16,17 @@
 #               lower reads JavaScript) -- each at its front matter's goal (flags: module, onlyStrict) when it has one,
 #               else a module when a line begins with import or export (.mjs always, .cjs never), else sloppy;
 #   --all       the five.
-# A unit with no print: a row refused, its class front (jsi's front end refused the source: front-negative a parse negative
-# by its front matter, its expected verdict; front-proposal a test262 test of a stage 3 proposal, test/js/features.edn's
-# :out-of-scope; front-fixture a test262 fixture, a negative test's input; front-jsx a .js file of corpora.edn's :jsx) or
-# lower (jsi's lower refused it); the judge's classes are arbace.kernel.js's. Rows in
-# $work/js/rows.tsv (ID RESULT CLASS MS DETAIL), the census in rows.tsv.census, the counts by corpus on stdout. --step N:
-# every Nth unit; --jobs N shards (3); --keep each unit's core text in $work/js/core/. --record (the essential corpus, whole)
-# writes test/core/kernel/js-results.edn; without it an essential run is judged against the record when it exists (no
-# failure allowed, the counts the record's). GOMEMLIMIT 2GiB a shard unless set.
+# A unit with no print is refused only with evidence (js_report): front-negative (a parse negative, jsi's error constructor
+# its expected one), front-proposal, front-fixture, front-jsx; anything else is a failure (front, lower), as every failure
+# of the judge is (arbace.kernel.js: the IR not read or not valid, the lowering's, the listed goal's, a check's). Every unit
+# must have exactly one row. Rows in $work/js/rows.tsv (ID RESULT CLASS MS DETAIL), the census in rows.tsv.census, the
+# counts by corpus on stdout with their classes under them. --step N: every Nth unit; --jobs N shards (3); --keep each
+# unit's core text in $work/js/core/. --record (the essential corpus, whole, after a run with no failure) writes
+# test/core/kernel/js-results.edn; an essential run at step 1 is held to the whole record, which must exist. 1 on a failure.
+# GOMEMLIMIT 2GiB a shard unless set.
+#
+# `bin/core-kernel js-sample` (run_js_sample): the samples' .ir held to jsi's lowering of their .js now (with a stale copy as
+# its control), then arbace.kernel.js's sample and controls.
 
 js_goal() { # FILE: its front matter's flags when it has them (module, onlyStrict), else module when a line begins with
   # import or export (.mjs always, .cjs never), else sloppy
@@ -71,38 +74,109 @@ js_units() { # WHICH T262 QJS BUN: the units, ID<TAB>GOAL<TAB>SOURCE
   esac
 }
 
-js_report() { # W: the units with no print classed, the rows and the census gathered, the counts by corpus printed
-  # the units with no print: jsi's front end or lower refused them; a front refusal classed by the source's own verdict
-  # (front-negative: its front matter's negative phase parse), test262.tsv's features (front-proposal: a stage 3 proposal of
-  # test/js/features.edn's :out-of-scope), its kind (front-fixture: a test262 fixture, a negative test's input) or corpora.edn's
-  # :jsx (front-jsx: JSX in a .js file)
-  local w=$1 oos jsx
+js_ctor() { # FILE: the error constructor of its front matter's negative (type:), or nothing
+  awk '/\/\*---/ { f = 1 } f && /^negative:/ { n = 1; next } f && n && /^ +type:/ { sub(/^ +type: */, ""); sub(/[ \r]+$/, ""); print; exit }
+       f && n && /^[A-Za-z]/ { n = 0 } /---\*\// { f = 0 }' "$1" 2>/dev/null
+}
+
+js_phase() { # FILE: the phase of its front matter's negative, or nothing
+  awk '/\/\*---/ { f = 1 } f && /^negative:/ { n = 1; next } f && n && /^ +phase:/ { sub(/^ +phase: */, ""); sub(/[ \r]+$/, ""); print; exit }
+       f && n && /^[A-Za-z]/ { n = 0 } /---\*\// { f = 0 }' "$1" 2>/dev/null
+}
+
+js_report() { # W: the units with no print classed, every unit held to one row, the rows and census gathered, the counts by
+  # corpus printed, each corpus's classes under it; 1 when a unit has no row or two, or a row names no unit
+  # A unit with no print is refused only with evidence (the review's M1, M2): front-negative, its source a parse negative
+  # whose expected error constructor is jsi's (test262.tsv's neg-phase and neg-type, else its front matter's); front-proposal,
+  # a test262 test of a stage 3 proposal (test/js/features.edn's :out-of-scope); front-fixture, a test262 fixture (a negative
+  # test's input); front-jsx, a .js file of corpora.edn's :jsx. Any other front refusal is a failure, class front, and jsi's
+  # lower failing a failure, class lower.
+  local w=$1 oos jsx id src bad=0
   oos=$(sed -n '/:out-of-scope/,/:pending/p' "$root/test/js/features.edn" | grep -o '^ *{\{0,1\} *"[^"]*"' | tr -d ' {"' | paste -sd, -)
   jsx=$(sed -n 's/^ *:jsx \[\(.*\)\]$/\1/p' "$root/test/js/corpora.edn" | tr -d '"' | tr ' ' ',')
   cat "$w"/s/*.lower | awk -F'\t' '$2 == "error" { print $1 }' > "$w/front.ids"
-  awk -F'\t' 'NR == FNR { e[$1] = 1; next } ($1 in e) { print $1 "\t" $3 }' "$w/front.ids" "$w/units.tsv" |
-    while IFS=$'\t' read -r id src; do
-      awk '/\/\*---/ { f = 1 } f && /phase: *parse/ { n = 1 } /---\*\// { f = 0 } END { exit !n }' "$src" 2>/dev/null && echo "$id"
-    done > "$w/front-negative.ids"
+  # the negatives' evidence outside test262.tsv: ID<TAB>PHASE<TAB>CTOR from the source's front matter
+  awk -F'\t' 'NR == FNR { e[$1] = 1; next } ($1 in e) && $1 !~ /^test262/ { print $1 "\t" $3 }' "$w/front.ids" "$w/units.tsv" |
+    while IFS=$'\t' read -r id src; do printf '%s\t%s\t%s\n' "$id" "$(js_phase "$src")" "$(js_ctor "$src")"; done > "$w/front-negative.tsv"
   cat "$w"/s/*.lower | awk -F'\t' -v oos="$oos" -v jsx="$jsx" '
-    FILENAME ~ /test262.tsv$/ { if ($2 == "fixture") fx["test262:" $1] = 1; if ($7 != "-") { n = split($7, f, ","); for (i = 1; i <= n; i++) if (f[i] in OOS) { p["test262:" $1] = p["test262-strict:" $1] = 1; break } } next }
-    FILENAME ~ /front-negative.ids$/ { neg[$1] = 1; next }
-    $2 == "error" { c = ($1 in neg) ? "front-negative" : ($1 in p) ? "front-proposal" : ($1 in fx) ? "front-fixture" : ($1 in J) ? "front-jsx" : "front"
-                    print $1 "\trefused\t" c "\t0\t" $5; next }
-    $2 == "fail" { print $1 "\trefused\tlower\t0\t" $5 }
+    FILENAME ~ /test262.tsv$/ { if ($2 == "fixture") fx["test262:" $1] = 1
+                                if ($4 == "parse") neg["test262:" $1] = neg["test262-strict:" $1] = $5
+                                if ($7 != "-") { n = split($7, f, ","); for (i = 1; i <= n; i++) if (f[i] in OOS) { p["test262:" $1] = p["test262-strict:" $1] = 1; break } }
+                                next }
+    FILENAME ~ /front-negative.tsv$/ { if ($2 == "parse") neg[$1] = $3; next }
+    $2 == "error" { ctor = $5; sub(/:.*/, "", ctor)
+                    if ($1 in neg) c = (neg[$1] == ctor) ? "front-negative" : "front"
+                    else c = ($1 in p) ? "front-proposal" : ($1 in fx) ? "front-fixture" : ($1 in J) ? "front-jsx" : "front"
+                    d = $5; if (c == "front" && ($1 in neg)) d = "a parse negative of " neg[$1] ", jsi refused it with " $5
+                    print $1 "\t" (c == "front" ? "fail" : "refused") "\t" c "\t0\t" d; next }
+    $2 == "fail" { print $1 "\tfail\tlower\t0\t" $5 }
     BEGIN { n = split(oos, o, ","); for (i = 1; i <= n; i++) OOS[o[i]] = 1
             m = split(jsx, x, ","); for (i = 1; i <= m; i++) J["bun:" x[i]] = 1 }' \
-    "$root/.tmp/repr-js/lists/test262.tsv" "$w/front-negative.ids" - > "$w/noprint.tsv"
+    "$root/.tmp/repr-js/lists/test262.tsv" "$w/front-negative.tsv" - > "$w/noprint.tsv"
   cat "$w"/s/*.rows "$w/noprint.tsv" | LC_ALL=C sort > "$w/rows.tsv"
+  # every unit one row, every row a unit's (the review's H1)
+  awk -F'\t' 'NR == FNR { u[$1] = 1; next } { r[$1]++ }
+    END { for (k in u) if (!(k in r)) { print "   FAIL " k ": no row (jsi printed no row for it, or its print never reached the judge)"; e++ }
+          for (k in r) { if (!(k in u)) { print "   FAIL " k ": a row of no listed unit"; e++ } else if (r[k] > 1) { print "   FAIL " k ": " r[k] " rows"; e++ } }
+          if (e) print "   FAIL " e " unit(s) without exactly one row"; exit e > 0 }' "$w/units.tsv" "$w/rows.tsv" | LC_ALL=C sort > "$w/complete.txt" || bad=1
+  head -20 "$w/complete.txt"; [ "$(wc -l < "$w/complete.txt")" -gt 20 ] && tail -1 "$w/complete.txt"
   cat "$w"/s/*.rows.census | awk -F'\t' '{ c[$1] += $2; d[$1] = $3 } END { for (k in c) print k "\t" c[k] "\t" d[k] }' |
     LC_ALL=C sort -t$'\t' -k2,2nr -k1,1 > "$w/rows.tsv.census"
+  # the counts by corpus, each corpus's classes under it (the review's L2)
   awk -F'\t' '{ split($1, p, ":"); k = p[1]; sub(/-strict$/, "", k); u[k]++; v[k, $2]++; if ($2 != "pass") c[k, $2 " " $3]++; K[k] = 1 }
-    END { for (k in K) { printf "core.js: %s: %d units: %d lowered and printed back byte for byte, %d failed, %d refused\n", k, u[k], v[k, "pass"], v[k, "fail"], v[k, "refused"]
-            for (x in c) { split(x, y, SUBSEP); if (y[1] == k) printf "   %s: %d\n", y[2], c[x] } } }' "$w/rows.tsv" | sort
+    END { for (k in K) { printf "%s\t0\tcore.js: %s: %d units: %d lowered and printed back byte for byte, %d failed, %d refused\n", k, k, u[k], v[k, "pass"], v[k, "fail"], v[k, "refused"]
+            for (x in c) { split(x, y, SUBSEP); if (y[1] == k) printf "%s\t1\t   %s: %d\n", k, y[2], c[x] } } }' "$w/rows.tsv" |
+    LC_ALL=C sort -t$'\t' -k1,1 -k2,2n -k3,3 | cut -f3-
+  return $bad
+}
+
+js_record_line() { # W: the record's line of a run, {:units :pass :fail :refused {CLASS N} :operations}
+  awk -F'\t' 'NR == FNR { ops += $2; next } { n++; v[$2]++; if ($2 == "refused") c[$3]++ }
+    END { printf "{:units %d :pass %d :fail %d :refused {", n, v["pass"], v["fail"]; s = ""
+          k = ""; for (x in c) k = k " " x; m = split(substr(k, 2), ks, " ")
+          for (i = 1; i <= m; i++) for (j = i + 1; j <= m; j++) if (ks[j] < ks[i]) { t = ks[i]; ks[i] = ks[j]; ks[j] = t }
+          for (i = 1; i <= m; i++) { printf "%s:%s %d", s, ks[i], c[ks[i]]; s = " " }; printf "} :operations %d}\n", ops }' \
+    "$1/rows.tsv.census" "$1/rows.tsv"
+}
+
+js_record_hold() { # LINE REC: the run's record line LINE held to the record REC, all of it (the review's L1); 1 when REC is
+  # missing or differs
+  [ -f "$2" ] || { echo "   FAIL no record ${2#$root/} (bin/core-kernel js --essential --record)"; return 1; }
+  local want; want=$(grep -v '^;;' "$2")
+  [ "$1" = "$want" ] || { echo "   FAIL the run $1, the record's $want (${2#$root/})"; return 1; }
+}
+
+js_samples="js_sample:sloppy js_sample_strict:sloppy js_sample_module:module js_sample_wind:sloppy"
+
+js_ir_check() { # EXE DIR W: each sample's .ir in DIR jsi's lowering of its .js now (the review's L3); 1 naming each stale one
+  local exe=$1 dir=$2 w=$3 s nm opt bad=0
+  for s in $js_samples; do
+    nm=${s%%:*}; opt=; [ "${s#*:}" = module ] && opt=--module
+    ( ulimit -v 4194304; "$exe" lower $opt "$dir/$nm.js" > "$w/$nm.ir" 2> "$w/$nm.ir.err" )
+    cmp -s "$w/$nm.ir" "$dir/$nm.ir" || { echo "   FAIL $nm.ir: not jsi's lowering of $nm.js now (jsi lower $opt: $w/$nm.ir)"; bad=1; }
+  done
+  return $bad
+}
+
+run_js_sample() { # bin/core-kernel js-sample: the samples' IR jsi's now, with its control, then arbace.kernel.js's sample
+  local exe w=$work/js-sample rc=0
+  . "$root/bin/lib/repr-js/corpora.bash"
+  . "$root/bin/lib/repr-js/build.bash"
+  jsi_build || return 1; exe=$(jsi_exe)
+  rm -rf "${w:?}"; mkdir -p "$w/now" "$w/stale"
+  if js_ir_check "$exe" "$root/test/core/kernel" "$w/now"; then echo "   ok   sample the IR: the $(echo $js_samples | wc -w) samples' .ir jsi's lowering now"
+  else rc=1; fi
+  # its control: a copy of the samples with js_sample.ir a byte longer must be found stale
+  cp "$root"/test/core/kernel/js_sample*.js "$root"/test/core/kernel/js_sample*.ir "$w/stale/"; printf ' ' >> "$w/stale/js_sample.ir"
+  if js_ir_check "$exe" "$w/stale" "$w/now" > "$w/stale.out"; then echo "   FAIL control stale-ir: a stale js_sample.ir accepted"; rc=1
+  else echo "   ok   control stale-ir: $(grep -c FAIL "$w/stale.out") stale (js_sample.ir a byte longer) found"; fi
+  (cd "$root" && arbace_tool -m arbace.kernel.js sample "$root") 2> >(grep -v 'Reflection warning\|recur arg for primitive\|Auto-boxing' >&2) || rc=1
+  return $rc
 }
 
 run_js() {
-  local which=essential step=1 jobs=3 keep= record= w t262= qjs= bun= exe c i n rc=0 rec=$root/test/core/kernel/js-results.edn t0
+  local which=essential step=1 jobs=3 keep= record= w t262= qjs= bun= exe c i n rc=0 rec=$root/test/core/kernel/js-results.edn t0 st
+  local -a pids
   while [ $# -gt 0 ]; do
     case $1 in
       --essential|--test262|--quickjs|--arbace-own|--bun|--all) which=${1#--}; shift ;;
@@ -129,48 +203,54 @@ run_js() {
   n=$(wc -l < "$w/units.tsv")
   [ "$n" -gt 0 ] || { echo "core-kernel js: no units" >&2; return 1; }
   awk -v j="$jobs" -v d="$w/s" '{ print > (d "/" (NR % j) ".tsv") }' "$w/units.tsv"
-  # jsi lowers each shard, then the judge takes each shard's prints, the shards at once
+  # jsi lowers each shard, each process waited for by its pid (the review's H1: a bare wait returns 0), a row a unit
+  pids=()
   for ((i = 0; i < jobs; i++)); do
     [ -s "$w/s/$i.tsv" ] || continue
-    ( ulimit -v 4194304; "$exe" lower --batch "$w/s/$i.tsv" --out "$w/s/$i.prints" > "$w/s/$i.lower" 2> "$w/s/$i.lower.err" ) &
+    ( ulimit -v 4194304; exec "$exe" lower --batch "$w/s/$i.tsv" --out "$w/s/$i.prints" > "$w/s/$i.lower" 2> "$w/s/$i.lower.err" ) &
+    pids[i]=$!
   done
-  wait || { echo "core-kernel js: jsi lower failed" >&2; cat "$w"/s/*.lower.err >&2; return 1; }
+  for i in "${!pids[@]}"; do
+    wait "${pids[i]}"; st=$?
+    [ $st = 0 ] || { echo "   FAIL jsi lower --batch, shard $i: exit $st ($(tail -1 "$w/s/$i.lower.err" 2>/dev/null))"; rc=1; }
+    [ "$(wc -l < "$w/s/$i.lower")" = "$(wc -l < "$w/s/$i.tsv")" ] ||
+      { echo "   FAIL jsi lower --batch, shard $i: $(wc -l < "$w/s/$i.lower") rows for $(wc -l < "$w/s/$i.tsv") units"; rc=1; }
+  done
+  # the judge of each shard, waited for by its pid: exit 0, or 1 when a unit failed, and its trailer last
+  pids=()
   for ((i = 0; i < jobs; i++)); do
     [ -s "$w/s/$i.tsv" ] || continue
     (cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-2GiB} arbace_tool -m arbace.kernel.js judge "$root" "$w/s/$i.tsv" "$w/s/$i.prints" \
        "$w/s/$i.rows" ${keep:+"$w/core"}) > "$w/s/$i.judge" 2> "$w/s/$i.judge.err" &
+    pids[i]=$!
   done
-  wait
-  for ((i = 0; i < jobs; i++)); do
-    [ -s "$w/s/$i.tsv" ] || continue
-    [ -f "$w/s/$i.rows" ] || { echo "core-kernel js: the judge of shard $i failed" >&2
-                                grep -v 'Reflection warning\|recur arg for primitive\|Auto-boxing' "$w/s/$i.judge.err" | tail -5 >&2; rc=1; }
-    grep '^   FAIL' "$w/s/$i.judge" || true
+  for i in "${!pids[@]}"; do
+    wait "${pids[i]}"; st=$?
+    if [ $st -gt 1 ] || [ ! -f "$w/s/$i.rows" ] || ! tail -1 "$w/s/$i.judge" | grep -q '^core\.js: [0-9]* units: '; then
+      echo "   FAIL the judge of shard $i: exit $st, no trailer or no rows"
+      grep -v 'Reflection warning\|recur arg for primitive\|Auto-boxing' "$w/s/$i.judge.err" | tail -5; rc=1
+    fi
+    grep '^   FAIL' "$w/s/$i.judge" | head -50 || true
   done
-  [ $rc = 0 ] || return 1
-  js_report "$w"
+  [ $rc = 0 ] || { echo "core.js: $n units ($which): a shard failed, no counts"; return 1; }
+  js_report "$w" || rc=1
   case $which in bun|all)
     echo "core.js: bun: $( (cd "$bun" && find test -name '*.test.*' -not -path 'test/js/bun/jsc-stress/*') | grep -cE '\.test\.(ts|tsx|mts|cts|jsx)$') TypeScript and JSX files of :read not units (jsi lower reads JavaScript)" ;;
   esac
   echo "core.js: $n units ($which, step $step, $jobs jobs), $(awk -F'\t' '{ s += $2 } END { print s + 0 }' "$w/rows.tsv.census") operations, $(( $(date -u +%s) - t0 )) s"
   awk -F'\t' '$2 == "fail" { e = 1 } END { exit e }' "$w/rows.tsv" || rc=1
+  # the record (the review's L1): written only after a run with no failure; an essential run held to all of it
+  local got
+  got=$(js_record_line "$w")
   if [ -n "$record" ]; then
+    [ $rc = 0 ] || { echo "core.kernel js: not recorded: the run failed"; return 1; }
     { printf '%s\n' ";; CR11's JavaScript round trip over jsi's essential corpus (doc/core/SPEC.md §29; bin/core-kernel js --essential" \
         ";; --record): each unit (a source at a goal and strictness) lowered by jsi, onto the core, printed, read back, checked," \
         ";; lifted back to jsi's bytes. Generated: :units, :pass (equal), :fail, :refused CLASS -> count, :operations."
-      awk -F'\t' 'NR == FNR { ops += $2; next } { n++; v[$2]++; if ($2 == "refused") c[$3]++ }
-        END { printf "{:units %d :pass %d :fail %d :refused {", n, v["pass"], v["fail"]; s = ""
-              k = ""; for (x in c) k = k " " x; m = split(substr(k, 2), ks, " ")
-              for (i = 1; i <= m; i++) for (j = i + 1; j <= m; j++) if (ks[j] < ks[i]) { t = ks[i]; ks[i] = ks[j]; ks[j] = t }
-              for (i = 1; i <= m; i++) { printf "%s:%s %d", s, ks[i], c[ks[i]]; s = " " }; printf "} :operations %d}\n", ops }' \
-        "$w/rows.tsv.census" "$w/rows.tsv"
-    } > "$rec"
+      echo "$got"; } > "$rec"
     echo "core.kernel js: recorded test/core/kernel/js-results.edn"
-  elif [ "$which" = essential ] && [ "$step" = 1 ] && [ -f "$rec" ]; then
-    local got want
-    got=$(awk -F'\t' '{ n++; v[$2]++ } END { printf "%d %d %d", n, v["pass"], v["fail"] }' "$w/rows.tsv")
-    want=$(sed -n 's/^{:units \([0-9]*\) :pass \([0-9]*\) :fail \([0-9]*\) .*/\1 \2 \3/p' "$rec")
-    [ "$got" = "$want" ] || { echo "   FAIL the counts (units pass fail) $got, the record's $want (test/core/kernel/js-results.edn)"; rc=1; }
+  elif [ "$which" = essential ] && [ "$step" = 1 ]; then
+    js_record_hold "$got" "$rec" || rc=1
   fi
   return $rc
 }
