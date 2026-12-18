@@ -1977,3 +1977,30 @@
       (is (re-find #"3:1: '#embed' not supported in traditional C" (first (get ts 3)))))
     (let [r (rd "trad2.c" "#if __has_embed(__FILE__ limit(6))\n#endif\n" [] :preprocess)]
       (is (= :ok (:status r)) "C23's __has_embed without -traditional-cpp"))))
+
+;; queue 811 (review 783's L4): a static of no name of its own (a block-scope static, a temporary, a compound literal) was
+;; named by its key's identity ("java.lang.Object@HEX"), so one program built twice gave two node programs as the process had
+;; allocated before; now by its place (arbace.c.build's place-name). Built without musl in two processes, the second after
+;; other allocations: the same node program, no identity in it, the names the places'.
+
+(deftest static-names-by-place
+  (let [root (System/getProperty "user.dir")
+        work (doto (java.io.File. (str root "/.tmp/judge-test-static-names")) (.mkdirs))
+        out-a (str work "/a.nodes") out-b (str work "/b.nodes")
+        run (fn [out pre]
+              (sh-status {"CI_NO_MUSL" "1" "root" root}
+                         "bash" "-c" (str "set -u; . \"$root/bin/lib/tools.bash\"; arbace_tool " pre
+                                          " -m arbace.c.run test/c/host nodes -o \"$0\" test/c/judge/static-names.c")
+                         out))]
+    (try
+      (is (= 0 (run out-a "")))
+      (is (= 0 (run out-b "-e '(do (def junk (vec (repeatedly 4099 (fn [] (Object.))))) (str (Object.)))'")))
+      (let [a (slurp out-a) b (slurp out-b)
+            names (set (map second (re-seq #"(?m)^\(static \d+ \d+ \d+ \d+ \"(.*)\"\)$" a)))]
+        (is (= a b) "the same node program from both processes")
+        (is (not (re-find #"Object@" a)) "no identity's name")
+        (is (every? names ["origin.__compound_literal.1" "nums.__compound_literal.1" "z.__temp.1" "u.__temp.1" "counter.n"
+                           "shadows.n" "shadows.n.2" "shadows.n.3" "outer$inner$0.calls" "lit.__compound_literal.1"])
+            (str "the places' names: " (pr-str (sort names)))))
+      (finally
+        (doseq [f (reverse (file-seq work))] (.delete ^java.io.File f))))))

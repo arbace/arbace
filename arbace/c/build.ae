@@ -131,6 +131,7 @@
 
 (defn- new-frag []
   {:frag true
+   :owner {:name "?" :counts (atom {})} ; the owner of statics of no name built outside any definition (place-name)
    :fkeys (HashMap.)          ; fn key -> L
    :fns (ArrayList.)          ; L -> [key name]
    :skeys (HashMap.)          ; static key -> L
@@ -158,6 +159,7 @@
 
 (defn- new-prog []
   {:out (ArrayList.)          ; the commands
+   :owner {:name "?" :counts (atom {})} ; the owner of statics of no name built outside any definition (place-name)
    :fns (HashMap.)            ; key -> id (a global function by name, a static one by [unit name])
    :fn-names (ArrayList.)     ; id -> name
    :statics (HashMap.)        ; key -> idx
@@ -201,20 +203,47 @@
   [ro]
   (cond (= ro :tls) 2 ro 1 :else 0))
 
+(def ^:dynamic *owner* nil) ; the definition being built, which names its statics of no name: {:name :counts (an atom)}
+
+(defn- owner-of
+  "The owner of a function's or an object's statics of no name (place-name): its name, its counts from none."
+  [nm]
+  {:name (str nm) :counts (atom {})})
+
+(defn- place-name
+  "The name of a static of no name of its own, by its place (queue 811; review 783's L4: it was its key's identity,
+  \"java.lang.Object@HEX\", which depends on what the process allocated before): its owner's name (*owner*: the function,
+  a nested function by its own name, or the object whose initializer is built; \"?\" outside any) and
+  - a block-scope static `NAME`: OWNER.NAME, the K-th of that name in its owner from the second OWNER.NAME.K;
+  - a compound literal of static storage: OWNER.__compound_literal.K, a temporary OWNER.__temp.K;
+  K from 1, in the order the builder meets them (the source's). Called once, when the static is new."
+  [kind nm]
+  (let [o (or *owner* (:owner *p*))
+        ck (if (= kind :local) [kind nm] kind)
+        k (long (get (swap! (:counts o) update ck (fnil inc 0)) ck))]
+    (case kind
+      :local (str (:name o) "." nm (when (> k 1) (str "." k)))
+      :clit (str (:name o) ".__compound_literal." k)
+      :temp (str (:name o) ".__temp." k))))
+
 (defn- static-idx
-  "A static object's index, allocated (SIZE ALIGN RO) when new; ro true, false or :tls (a thread-local object)."
-  [key size align ro]
-  (if (:frag *p*)
-    ;; a fragment's own static (a static local, a temporary, a compound literal: its key is new)
-    (let [[l new?] (frag-static! key #(vector :n size align (ro-code ro) (str (if (vector? key) (last key) key))))]
-      (item-ref! [:s l] [:s l])
-      (sph l))
-  (let [^HashMap ss (:statics *p*)]
-    (or (.get ss key)
-        (let [i (swap! (:nstatic *p*) inc)]
-          (.put ss key i)
-          (emit! (list 'static i size align (ro-code ro) (str (if (vector? key) (last key) key))))
-          i)))))
+  "A static object's index, allocated (SIZE ALIGN RO) when new; ro true, false or :tls (a thread-local object). Its name
+  (the static's fifth field) its key's last part (an object's name, [UNIT NAME] for an internal one), or (nm), called when
+  it is new, for a static of no name of its own (place-name)."
+  ([key size align ro] (static-idx key size align ro nil))
+  ([key size align ro nm]
+   (let [name-of #(if nm (nm) (str (if (vector? key) (last key) key)))]
+     (if (:frag *p*)
+       ;; a fragment's own static (a static local, a temporary, a compound literal: its key is new)
+       (let [[l new?] (frag-static! key #(vector :n size align (ro-code ro) (name-of)))]
+         (item-ref! [:s l] [:s l])
+         (sph l))
+       (let [^HashMap ss (:statics *p*)]
+         (or (.get ss key)
+             (let [i (swap! (:nstatic *p*) inc)]
+               (.put ss key i)
+               (emit! (list 'static i size align (ro-code ro) (name-of)))
+               i)))))))
 
 (defn- hex-of ^String [^bytes b]
   (let [sb (StringBuilder.)]
@@ -717,7 +746,8 @@
   (let [loc (cond
               (:static (:m e)) {:loc :static :idx (static-idx [:local (:id e)] (size-of t) (obj-align e t)
                                                                 (let [c (contains? (chk/quals t) :const)]
-                                                                  (if (and (:thread_local (:m e)) (not c)) :tls c)))}
+                                                                  (if (and (:thread_local (:m e)) (not c)) :tls c))
+                                                                #(place-name :local (str (:name e))))}
               (or (and (= :array (:k (unq t))) (:vla (unq t))) (var-size? t))
               (cond-> {:loc :vla :slot (new-slot! :i) :size (new-slot! :i)}
                 ;; a VLA a nested function uses (CS321 (a)): its address mirrored in the frame's memory
@@ -1484,7 +1514,7 @@
   [t]
   (if (and *f* (not *static-init*))
     (list 'fp (frame-alloc! (size-of t) (align-of t)))
-    (list 'g (static-idx [:temp (Object.)] (size-of t) (align-of t) false))))
+    (list 'g (static-idx [:temp (Object.)] (size-of t) (align-of t) false #(place-name :temp nil)))))
 
 (defn- compound-lit-object
   "A compound literal's object: {:t :a (its address node) :stores (the initializing stores to run before it, none when
@@ -1498,7 +1528,7 @@
         tls? (boolean (:thread_local (meta f)))
         static? (or (:static (meta f)) tls? (nil? *f*) *static-init*)
         a (if static?
-            (list 'g (static-idx [:clit (Object.)] (size-of t) (align-of t) (if tls? :tls false)))
+            (list 'g (static-idx [:clit (Object.)] (size-of t) (align-of t) (if tls? :tls false) #(place-name :clit nil)))
             (frame-temp t))
         stores (build-init-stores t a (apply list 'init els) (not static?))]
     (if static?
@@ -3235,7 +3265,8 @@
     (try
     (binding [*f* (atom {:ni 0 :nf 0 :frame 0 :labels {} :locals {} :fn-ret rt :fn-name (:name e)
                          :addressed (into (addressed-names body) (nested-names body)) :rtts (IdentityHashMap.) :vmrecs (IdentityHashMap.)})
-              *vm-typedefs* (atom {})]
+              *vm-typedefs* (atom {})
+              *owner* (owner-of (if nf (:name nf) (:name e)))]
       (let [;; a nested function keeps its static chain (its parent's frame base, set by the caller in its global) in its frame
             chain-pro (when nf
                         (let [off (frame-alloc! 8 8)]
@@ -3386,8 +3417,8 @@
 ;; text with placeholders and its references in the order the build first made them. link-text chooses the definitions by
 ;; build-program's rules over the same keys in the same order, and replays the chosen items in build-program's order:
 ;; each reference allocated and emitted when new to the program, the placeholders replaced. So a program linked from
-;; fragments is byte for byte the one build-program built from the units (but the names of statics of no name, which
-;; print an identity), and a library unit's fragment, made once, is cached (arbace.c.musl).
+;; fragments is byte for byte the one build-program built from the units (the names of statics of no name too, by their
+;; place since queue 811: place-name), and a library unit's fragment, made once, is cached (arbace.c.musl).
 
 (def fragment-version
   "The fragments' format: in the prebuilt runtime's key (arbace.c.musl/runtime-key)."
@@ -3545,7 +3576,7 @@
                                                      #(let [fs (atom {:ni 0 :nf 0 :frame 0 :labels {} :locals {} :addressed #{}})
                                                             [l] (frag-static! [:obj k] (fn [] [:obj k]))
                                                             _ (item-ref! [:s l] [:o l nil nil "no definition"])
-                                                            stores (binding [*static-init* true *f* fs]
+                                                            stores (binding [*static-init* true *f* fs *owner* (owner-of (if (vector? k) (last k) k))]
                                                                      (build-init-stores t (list 'g (sph l)) (nth f 2) false))]
                                                         (init-cmd fs stores)))))))))
             fcands (binding [*u* u *cfg* ucfg]
@@ -3783,7 +3814,8 @@
                 idx (.get ^HashMap (:statics *p*) [:obj k])]
             (when init
               (let [fs (atom {:ni 0 :nf 0 :frame 0 :labels {} :locals {} :addressed #{}})
-                    stores (binding [*static-init* true *f* fs] (build-init-stores t (list 'g idx) (nth f 2) false))]
+                    stores (binding [*static-init* true *f* fs *owner* (owner-of (if (vector? k) (last k) k))]
+                             (build-init-stores t (list 'g idx) (nth f 2) false))]
                 (.add ^ArrayList (:inits *p*) (init-cmd fs stores)))))))
 ;; the functions: static ones always, an external one's strong definition over a weak one
       (let [chosen (HashMap.)]
