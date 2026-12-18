@@ -77,6 +77,19 @@ for crop in cpp llvm scheme python; do
   check "the pins step's :$crop ($cmd), no --oracle" 0
 done
 
+# 3b. Haskell's and Rust's pins commands, their trees absent: no ghc or rustc runs (bin/hsi's pins_ghc, bin/repr-rust's pins_check);
+# their pin libraries' probes are queue 762's, so the leg runs on a tree that has them (ghc_pin_env --oracle), else says so
+standin "$w/standin" ghc ghc-pkg rustc rustdoc
+if grep -q 'ghc_pin_env ${oracle:+--oracle}' "$R/bin/gate"; then
+  for crop in haskell rust; do
+    cmd=$(awk -F'\t' -v c="$crop" '$1 == c { print $3 }' "$w/crop-pins.tsv")
+    ( genv; eval "$(grep -E '^\. "\$root/bin/lib/(repr-rust/rustc|repr-haskell/ghc)-pin.bash"' "$R/bin/gate")"
+      cd "$R" && GATE_ORACLE= bash -c "$cmd" ) > "$w/crop-$crop.log" 2>&1
+    check "the pins step's :$crop ($cmd), its tree absent, no --oracle" 0
+  done
+else echo "skip the pins step's :haskell and :rust: this tree's ghc and rustc pin libraries are before queue 762's"; fi
+rm -f "$w/standin/ghc" "$w/standin/ghc-pkg" "$w/standin/rustc" "$w/standin/rustdoc"
+
 # 4. clean_pins' JDK and gcc blocks (extracted from bin/gate), no --oracle: no java, javac or gcc runs; with --oracle the JDK's do
 sed -n '/^  jv=none jrel=none$/,/^  fj=none$/p' "$R/bin/gate" > "$w/jdk.bash"
 sed -n "/^  # (the user's ruling of 2026-12-10: the gcc at its pin, ARBACE_GCC/,/^  # GTS211 (a)/p" "$R/bin/gate" > "$w/gcc.bash"
