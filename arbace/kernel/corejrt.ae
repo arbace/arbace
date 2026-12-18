@@ -810,6 +810,30 @@
   [b]
   (fn [fr] (let [s ((:run b) fr)] (if (identical? s YIELD) nil s))))
 
+(defn- op-line
+  "The Java line of operation op's location, :loc (file-loc FILE LINE COL) with LINE positive (arbace.kernel.java's calls of a
+  class read with its Java lines, CR9b-46), else nil."
+  [op]
+  (let [l (:loc (k/op-opts op))]
+    (when (and (seq? l) (= 'file-loc (first l)) (integer? (nth l 2 nil)) (pos? (long (nth l 2))))
+      (int (nth l 2)))))
+
+(defn- line-node
+  "A node of interp's carrying Java line ln (Compiler$CF$Node.line), whose Node.at sets a frame's line as interp's call nodes do
+  (CR9b-46); made once a call, at load."
+  ^arbace.lang.Compiler$CF$Node [ln]
+  (let [n (arbace.lang.Compiler$CF$Local. \L (int 0))]
+    (set! (.-line n) (int ln))
+    n))
+
+(defmacro ^:private java-line!
+  "The running Java method's line set to node n's before a call, as interp's Node.at sets it (CR9b-46): its frame is interp's,
+  the thread's top (Compiler$CF$Thr.top: interp's Meth runs the unit's method, its frame the top while the body runs), whose
+  line a stack trace and StackWalker show (Compiler$CF$Rt.describe). A macro: the step's own code, no call of its own."
+  [n]
+  `(when-let [f# (.-top ~(with-meta '(arbace.lang.Compiler$CF$Rt/enter) {:tag 'arbace.lang.Compiler$CF$Thr}))]
+     (.at ~(with-meta n {:tag 'arbace.lang.Compiler$CF$Node}) f#)))
+
 (defn- cr9b-step
   "Operation op's step when it is the Java forms' (an operation or an attribute CR9 does not take), else nil."
   [cx op nm a rd rs regs]
@@ -928,21 +952,30 @@
                    (locking o (run fr)))))
 
       ;; the world's members (CR9b-1 (a), CR9b-2 (a)): resolved at the first run
+      ;; a call's line (its :loc) the Java frame's before the call (CR9b-46)
       "obj.call"
       (when w
-        (let [n (count rd) f (lazy #((:call w) a n))]
-          (fn [fr] (let [vs (object-array n)]
-                     (dotimes [i n] (aset vs i ((rd i) fr)))
-                     (put fr ((f) vs))))))
-
-      "obj.new"
-      (when w
-        (if (:class a)
-          (let [f (lazy #((:alloc w) (:class a)))] (fn [fr] (put fr ((f)))))
-          (let [n (count rd) f (lazy #((:new w) a))]
+        (let [n (count rd) f (lazy #((:call w) a n)) ln (some-> (op-line op) line-node)]
+          (if ln
+            (fn [fr] (let [vs (object-array n)]
+                       (dotimes [i n] (aset vs i ((rd i) fr)))
+                       (java-line! ln)
+                       (put fr ((f) vs))))
             (fn [fr] (let [vs (object-array n)]
                        (dotimes [i n] (aset vs i ((rd i) fr)))
                        (put fr ((f) vs)))))))
+
+      "obj.new"
+      (when w
+        (let [ln (some-> (op-line op) line-node)]
+          (if (:class a)
+            (let [f (lazy #((:alloc w) (:class a)))]
+              (if ln (fn [fr] (java-line! ln) (put fr ((f)))) (fn [fr] (put fr ((f))))))
+            (let [n (count rd) f (lazy #((:new w) a))]
+              (fn [fr] (let [vs (object-array n)]
+                         (dotimes [i n] (aset vs i ((rd i) fr)))
+                         (when ln (java-line! ln))
+                         (put fr ((f) vs))))))))
 
       "obj.get"
       (when w

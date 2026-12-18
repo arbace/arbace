@@ -121,6 +121,9 @@
 ;;   outer-pats  a lambda's body sees no pattern binding of the function it is made in (t06349, t06357 core-refused)
 ;;   serial-refuse  a serializable lambda or method reference made as any lambda, its writeReplace refusing at run time
 ;;             (CR9b-24 (a), the phase 2's: t04763 t04769 t04775 t05964 t06159 t06200 t06256 t06257 t06258 core-refused)
+;; queue 802 (CR9b-42's frames, SPEC §24.16):
+;;   lines     no call's :loc (CR9b-46): the Java frames' lines unknown (-1) at core, as before (p802's Frames probe; t06142
+;;             t06143 once jrt drops the core's frames, CR9b-45)
 
 (def ^:private control (System/getenv "ARBACE_CORE_CONTROL"))
 
@@ -136,10 +139,29 @@
 
 (defn- fresh [] (symbol (str "%" (vswap! *n* inc))))
 
-(defn- mk-op [results nm operands & {:keys [regions attrs]}]
+(defn- mk-op [results nm operands & {:keys [regions attrs loc]}]
   (apply list (concat ['op (vec results) nm (vec operands)]
                       (when (seq regions) [:regions (vec regions)])
-                      (when (seq attrs) [:attrs attrs]))))
+                      (when (seq attrs) [:attrs attrs])
+                      (when loc [:loc loc]))))
+
+(def ^:dynamic *line*
+  "The Java line of the node being lowered (:java-line: a class read with its Java lines, repr/java read --line-numbers), the
+  innermost around it, or nil: interp's *line* (CR9b-46)."
+  nil)
+
+(def ^:dynamic *java-file*
+  "The source file of the class whose bodies are lowered (interp's Rt/sourceFile: its top-level class's simple name), a
+  call's :loc's file."
+  nil)
+
+(defn- call-loc
+  "Operation nm's location: a call's (obj.call, obj.new) the Java line around it, (file-loc FILE LINE 0) as the core's
+  locations are (SPEC §5), which the evaluator sets as the Java frame's line before the call (CR9b-46); nil for another
+  operation, with no line, or under the control lines."
+  [nm]
+  (when (and *line* (or (= nm 'obj.call) (= nm 'obj.new)) (not (ctl? "lines")))
+    (list 'file-loc (or *java-file* "") (int *line*) 0)))
 
 (defn- mk-region [args ops] (list 'region (apply list (concat ['block nil (mapv (fn [x] [x any-t]) args)] ops))))
 
@@ -152,7 +174,7 @@
   (if (dead?)
     none
     (let [r (fresh)]
-      (vswap! *blk* update :ops conj (mk-op [r] nm (vec operands) :regions regions :attrs attrs))
+      (vswap! *blk* update :ops conj (mk-op [r] nm (vec operands) :regions regions :attrs attrs :loc (call-loc nm)))
       r)))
 
 (defn- term!
@@ -292,7 +314,8 @@
   (if (dead?)
     none
     (let [_ (when (and control (= control (str "refuse:" (name (:op an))))) (refuse (:op an) "the control " control))
-          v (lower* env an)]
+          l (:java-line an)
+          v (if (and l (not= l *line*)) (binding [*line* l] (lower* env an)) (lower* env an))]
       (count! (:op an) :lowered)
       v)))
 
@@ -1591,12 +1614,19 @@
       (swap! *units* update (nest-of n) (fnil conj []) e)
       (load-entries! (nest-of n) [e]))))
 
+(defn- source-file
+  "Class n's (internal name) source file as interp names a frame's (Rt/sourceFile)."
+  [n]
+  (Compiler$CF$Rt/sourceFile (cname n)))
+
 (defn build-method!
   "interp's build-method! on the core: Meth mt of method entry m of class k (declaration d) lowered, its body the region's."
   [^Compiler$CF$Klass k d m ^Compiler$CF$Meth mt]
   (binding [env/*compile-set* (atom (:compile-set (.-info k)))
             interp/*klasses* (:klasses (.-info k))
-            *n* (volatile! 0)]
+            *n* (volatile! 0)
+            *java-file* (source-file (:name d))
+            *line* nil]
     (let [static? (has? (:flags m) 0x0008)
           [ps r] (method-region k d m)
           v (install-body! mt (and static? (not= "<init>" (:name m))) ps)]
@@ -1608,7 +1638,7 @@
   [^Compiler$CF$Klass k n]
   (let [nodes* (when-not (ctl? "clinit") (:clinit @(:state (a/decl n))))]
     (when (seq nodes*)
-      (let [build (fn [] (binding [*n* (volatile! 0)] (second (clinit-region k n))))
+      (let [build (fn [] (binding [*n* (volatile! 0) *java-file* (source-file n) *line* nil] (second (clinit-region k n))))
             r (try (build) (catch Throwable e (if (interp/pending? e) nil (throw e))))]
         (if r
           (let [v (arbace.lang.Var/create)]
