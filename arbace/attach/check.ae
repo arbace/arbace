@@ -13,7 +13,8 @@
                         (arbace.c.musl/sources), MLIR's tier:SRC (test/mlir/corpus-tier.tsv's sections under SRC), Scheme's
                         scheme (test/scheme/corpora.edn's files that are here, then test/scheme/probes.edn's texts),
                         assembly's asm:ARCH:LIST (a list of bin/repr-asm --arch ARCH corpus lists), Wasm's wast:DIR (the
-                        testsuite's scripts, each read whole by :read-wast; the commands read counted); every
+                        testsuite's scripts, each read whole by :read-wast; the commands read counted), LLVM's
+                        llvm:SRC:LIST,... (repr/llvm's lists, llvm/test's paths under SRC); every
                         STEP-th item, or list:FILE (one {:id :args} a line, as MODE list prints them); MODE both (each read
                         both ways and judged), local or attached (one path, for its speed and memory), list (the items printed,
                         so that an attached run's process loads no crop to list them). One line a failure, then the totals:
@@ -46,7 +47,7 @@
 
 (def ae-texts
   "Each crop's .ae text of a read's value, for the judge's byte for byte (queue 740): C's unit texts, Scheme's forms file (with
-  the layer when the read has one, as bin/repr-scheme read --full writes it), assembly's (its header, an item a line, the layer), Wasm's (a module's, or a script's commands')."
+  the layer when the read has one, as bin/repr-scheme read --full writes it), assembly's (its header, an item a line, the layer), Wasm's (a module's, or a script's commands'), LLVM's (a module's, with its layer)."
   {:c (fn [a] (when (and (map? a) (:file-form a)) ((requiring-resolve 'arbace.repr.c/unit-texts) a "f")))
    :asm (fn [a] (when (and (map? a) (:forms a)) ((requiring-resolve 'arbace.repr.asm/ae-text) (:forms a) (:layer a) (:dialect a))))
    ;; Wasm's: a module's (arbace.repr.wasm/ae-text, its layer with :full), or a script's commands each so
@@ -60,6 +61,10 @@
                                                          :else (str ";; crash " (pr-str (:crash c)) "\n"))
                                                    (when (:custom-invalid c) (str ";; custom-invalid " (pr-str (:custom-invalid c)) "\n")))))
                        (ae fs (:layer a))))))
+   ;; LLVM's: the module's .ae text (a fixed namespace: the judge's, not a file's), its layer's line with :full
+   :llvm (fn [a] (when (and (map? a) (:forms a))
+                   (str ((requiring-resolve 'arbace.repr.llvm/module-text) "llvm.attached" (:forms a))
+                        (when (:layer a) ((requiring-resolve 'arbace.repr.llvm.full/layer-text) (:layer a))))))
    :scheme (fn [a] (when (and (map? a) (:forms a))
                      (if (:layer a)
                        ((requiring-resolve 'arbace.repr.scheme.full/ae-text) (:forms a) (:layer a))
@@ -223,7 +228,11 @@
           {:path "test/js/own/bun-loaders2/app/data/blob.wasm" :full true}
           {:verb :read-text :text "(module (memory 1) (data (i32.const 0) \"ab\\00c\") (global f64 (f64.const -0)) (func (export \"f\") (result f32) (f32.const nan:0x200000)))"}
           {:verb :read-text :text "(module (func (result i32) (i32.const)))"}
-          {:verb :read-wast :name "probe.wast" :text "(module binary \"\\00asm\\01\\00\\00\\00\")\n(assert_malformed (module binary \"\\00asm\\02\\00\\00\\00\") \"unknown binary version\")\n(assert_invalid (module (func (result i32))) \"type mismatch\")"}]})
+          {:verb :read-wast :name "probe.wast" :text "(module binary \"\\00asm\\01\\00\\00\\00\")\n(assert_malformed (module binary \"\\00asm\\02\\00\\00\\00\") \"unknown binary version\")\n(assert_invalid (module (func (result i32))) \"type mismatch\")"}]
+   ;; LLVM's: the tree's hand-written modules, a probe, a text, a text the reader refuses
+   :llvm [{:path "test/llvm/hw/dbg.ll" :full true} {:path "test/llvm/hw/implicit.ll"} {:path "test/llvm/probes/verify/addf.ll" :full true}
+         {:text "; a module\n@g = global i32 7, align 4\n\ndefine i32 @f(i32 %x) {\nentry:\n  %y = add nsw i32 %x, 1 ; one\n  ret i32 %y\n}\n" :full true}
+         {:text "define i32 @f( {\n" :full true}]})
 
 (def crop-prepare
   "What a crop's samples need made first: Wasm's binary module, wasm-sample.wast's first module encoded (no .wasm module is in
@@ -240,7 +249,7 @@
 (def layer-prints
   "The crops whose :print takes a read's layer and gives the original text back (Wasm's layer prints bytes, its :print the
   canonical text)."
-  #{:scheme :asm})
+  #{:scheme :asm :llvm})
 
 (defn- crop-rows
   "[[NAME OK DETAIL] ...] of a crop of crop-samples."
@@ -337,6 +346,22 @@
                         (fl "motorola-integers") (assoc :motorola-integers true)
                         (some fl ["reject" "error-input" "not-input"]) (assoc :recover true))})))
 
+(defn- llvm-items
+  "repr/llvm's lists (NAME<tab>PATH a line, comma-separated), each module read in :full (the text family's mode): a path
+  llvm/test/... under SRC (the pinned tarball's extraction, bin/llvm-corpus extract), test/... the checkout's, an absolute one as
+  it is; split/... (the split-file sections, which the pin's split-file makes) left out and counted on the standard error; a
+  module in two lists read once."
+  [^String root ^String src ^String lists]
+  (let [rows (for [l (str/split lists #",") r (str/split-lines (slurp l)) :when (not (str/blank? r))
+                   :let [[n p] (str/split r #"\t" -1)]] [n p])
+        seen (java.util.HashSet.)
+        rows (filter (fn [[n]] (.add seen n)) rows)
+        split (filter #(str/starts-with? (second %) "split/") rows)]
+    (when (seq split)
+      (binding [*out* *err*] (println (str "attach corpus llvm: " (count split) " split-file sections left out (the pin's split-file makes them)"))))
+    (vec (for [[n p] rows :when (not (str/starts-with? p "split/"))]
+           {:id n :args {:path (cond (str/starts-with? p "/") p (str/starts-with? p "llvm/") (str src "/" p) :else (str root "/" p)) :full true}}))))
+
 (defn- wast-items
   "The testsuite's scripts under DIR, as bin/repr-wasm wast lists them (the root's, then proposals/, legacy/ and custom/'s,
   each sorted): one :read-wast a script."
@@ -356,6 +381,7 @@
                     (= spec "scheme") (scheme-items root)
                     (str/starts-with? spec "asm:") (let [[_ arch l] (str/split spec #":" 3)] (asm-items arch l))
                     (str/starts-with? spec "wast:") (wast-items (subs spec 5))
+                    (str/starts-with? spec "llvm:") (let [[_ src ls] (str/split spec #":" 3)] (llvm-items root src ls))
                     :else (throw (ex-info (str "attach corpus: no spec " spec) {})))
         items (vec (take-nth (long step) items))
         both? (= mode "both") loc? (or both? (= mode "local")) rem? (or both? (= mode "attached"))

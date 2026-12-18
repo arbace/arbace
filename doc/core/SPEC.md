@@ -3299,7 +3299,7 @@ complete as the host allows before a larger one is sliced.
 | Scheme | test/scheme/corpora.edn's 17 corpora (the SRFI and Chez's mats fetched by their pins), and the probes | 334 files, 1249 probes | 15.7 MB | whole |
 | assembly | test/asm/corpora.edn's read corpora, the three architectures' (bin/repr-asm --arch A corpus lists); a64-libgcc's 7 files absent (gcc 15.2.0's tarball is not on the VM) | 2054 of 2061 files | 23.4 MB | whole but 7 |
 | Wasm | test/wasm/corpora.edn's testsuite, 293 .wast scripts, their 8274 module commands (the read level's rows of test/wasm/wast-results.edn); the Go-built modules (go-wasip1, go-js) are not built here | 8274 commands | 12.3 MB | whole testsuite |
-| LLVM, JVM | llvm-project 23.1.5's .ll tests; class files | thousands | GBs | (below) |
+| LLVM | llvm-project 23.1.5's llvm/test, 44893 .ll files (bin/llvm-corpus extract), repr/llvm's lists of them, its probes and hand-written modules, and the pinned pack rt (test/llvm/ir/rt.tar.xz); the split-file sections not made here | 44893 files | 732 MB | the lists whole (2211 modules), llvm/test every 10th (4490) |
 
 **What each attached crop adds.** `arbace/attach/CROP.ae` (its verbs: `read-local` and `print-local`, the one function both paths
 run), its entries in `arbace.attach`'s tables (`crop-dialects`, `crop-sources`, `local-readers`, `read-verbs`) and the server's
@@ -3397,6 +3397,28 @@ the client refuses it as `:malformed` with CR6's message (the unit's bytes do no
 - **Owed:** the Go-built corpus (go-wasip1, go-js, 10 programs each; `bin/repr-wasm corpus build` runs TamaGo's go), read with
   `:read` both ways, on a host that builds it.
 
+#### LLVM IR (repr/llvm)
+
+- **The verbs:** `:read` `{:path}` or `{:text}`, with `:full`: `arbace.repr.llvm.read/read-module` over the file's text (Latin-1,
+  as bin/repr-llvm reads it), `{:forms}`; with `:full` `arbace.repr.llvm.full/read-full`, `{:forms :layer}` (the text family's
+  mode; its forms the plain mode's). A module the reader refuses throws (`{:llvm/refused CLASS :llvm/offset N}`), both ways.
+  `:print` `{:forms}`: the IR text (`arbace.repr.llvm/print-ll`); with `:layer`, the original text (`print-full`).
+- **No order to fix:** LLVM's `.ae` writer is C's layout, maps sorted (CR10-A15 holds); the judge's `.ae` text is
+  `arbace.repr.llvm/module-text` under one namespace (`llvm.attached`) with the layer's line.
+- **The samples** (`attach check`, 08:17:34-08:18:27 UTC): `test/llvm/hw/dbg.ll` (`:full`, 16 forms) and `hw/implicit.ll` (4),
+  the probe `test/llvm/probes/verify/addf.ll` (`:full`), a module's text with a comment (2 forms), a definition left open (refused
+  both ways, `llvm: line 2: expected a type` with `{:llvm/refused :parse :llvm/offset 17}`); four printed both ways the same, with
+  the layer the original text byte for byte; the control refused, `:malformed`, in 39 ms.
+- **The corpora** (`bin/core-kernel attach corpus llvm llvm:SRC:LIST,... both 1`, mode `:full`; stage 0, GOMAXPROCS=4):
+
+| slice | when (UTC) | modules | the same both ways | in process | attached (the server's reader) | start-up | peak: server, client |
+|---|---|---:|---:|---|---|---|---|
+| repr/llvm's lists (valid, valid-wide, reject, reject-opt, reject-other, reject-av, probes, essential, hw) and the pack rt's 252 modules, a module in two lists once; 263 split-file sections left out | 08:18:59-08:20:28 | 2211 (2045 forms, 166 refused), 12.3 MB | 2211 | 6.9 s, 319 a second | 33.8 s, 65 a second (7.2 s) | 471 ms | 1293, 1405 MiB |
+| llvm/test's .ll files, every 10th by sorted path | 08:20:41-08:24:26 | 4490 (4411 forms, 79 refused), 68 MB | 4490 | 17.6 s, 255 a second | 75.8 s, 59 a second (17.3 s) | 508 ms | 914, 999 MiB |
+
+- **Owed:** the split-file sections (263 in the lists: the pin's split-file, an LLVM tool, makes them, `bin/llvm-corpus scan`);
+  llvm/test whole (44893 files, about 40 min both ways at these rates on one thread: not light).
+
 #### Decisions 740 adds (CR10-A14 onwards; CR10-A11 to A13 are §17.10's)
 
 **DECISION CR10-A14: which readers next, and in which order.**
@@ -3441,7 +3463,7 @@ reader's; a printer that prints a map in its own order prints the two differentl
 - (a) **Both**: `:path` (the server reads the file, as the crop's tools do: no text on the pipe) or `:text` (the REPL's text, a
   probe).
 - (b) Text only, as MLIR's sections.
-- *Recommended: (a).* Carried for Scheme and assembly.
+- *Recommended: (a).* Carried for Scheme, assembly and LLVM.
 
 **DECISION CR10-A20: a reader's settings beyond the file (assembly's dialect).** A file's dialect (its syntax, llvm-mc's lexer
 options) and the reader's recovery come from the corpus's list (a test's RUN lines), not from the file.
