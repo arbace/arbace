@@ -45,7 +45,12 @@
 #                                 --only names others, or with --essential test/java/essential.txt's (queue 718,
 #                                 a partial run); a body the lowering refuses is core-refused, its node kind
 #                                 the reason (a recorded class, never a skip); ARBACE_CORE_CONTROL=KIND a negative
-#                                 control's wrong lowering (arbace.kernel.java's list), never --record'ed
+#                                 control's wrong lowering (arbace.kernel.java's list), never --record'ed;
+#                                 a test without committed forms is unread unless JAVA_CHECK_CORE_READ=native
+#                                 (queue 738): its sources read without javac on the tools' host, java.base from
+#                                 the pack, cached in JAVA_CHECK_CORE_FORMS (default WORK/forms-native), a
+#                                 fallback to javac unread; native-all reads the committed tests so too (the
+#                                 control: their forms the committed ones, byte for byte)
 #                                 since F6 (doc/classes/JAVA-DEFERRED-TRIAGE.md, "As built: F6", JCS95
 #                                 (c)) a test whose sources name javac's API (com.sun.tools.javac,
 #                                 com.sun.source, javax.tools, javax.lang.model,
@@ -1554,6 +1559,22 @@ check_one() {
   while IFS= read -r k; do [ -n "$k" ] && opts+=("$k"); done <<< "$(fw_opts "$p/plan.tsv")" # JB6: the vendored frameworks' class path
   if [ -n "$from_committed" ]; then
     forms=$root/test/java/forms/$id
+    # queue 738 (CR9b's phase 3): the core level beyond the committed forms. JAVA_CHECK_CORE_READ=native reads a
+    # test that has none without javac (core_native_read); native-all reads every test so (its control: the
+    # committed tests' forms read again, byte for byte); unset, a test without committed forms is unread, never run
+    case ",$levels," in
+      *,core,*)
+        case ${JAVA_CHECK_CORE_READ:-} in
+          native-all) core_native_read "$id" "$p" "$dir" ${opts[@]+"${opts[@]}"} || { cat "$p/core-read.row"; return 0; }
+                      forms=$(cat "$p/core-read.dir") ;;
+          native) if [ ! -d "$forms" ]; then
+                    core_native_read "$id" "$p" "$dir" ${opts[@]+"${opts[@]}"} || { cat "$p/core-read.row"; return 0; }
+                    forms=$(cat "$p/core-read.dir")
+                  fi ;;
+          "") [ -d "$forms" ] || { printf '%s\tcore\tunread\tno committed forms (test/java/forms/%s; JAVA_CHECK_CORE_READ=native reads them without javac)\n' "$id" "$id"; return 0; } ;;
+          *) printf '%s\tcore\terror\tJAVA_CHECK_CORE_READ is native or native-all, not %s\n' "$id" "$JAVA_CHECK_CORE_READ"; return 0 ;;
+        esac ;;
+    esac
     echo "$forms" > "$p/forms.dir"
   else
     rm -rf "$p/src"; mkdir -p "$p/src"
@@ -1673,6 +1694,53 @@ check_one() {
       fi
       rm -rf "$p/classes" ;;
   esac
+}
+
+# core_native_read ID P DIR [JAVAC-OPTION...]: queue 738 (CR9b's phase 3), the core level's forms of a test without
+# committed ones, where javac's tool executable is not (this VM): the test's sources (its plan's files, renamed as the
+# read level's) read by repr/java without javac on the tools' host (arbace.repr.java read --no-javac, java.base's
+# declarations from the pack, REPR_JAVA_PACK=1), cached in JAVA_CHECK_CORE_FORMS (default WORK/forms-native) by the
+# reader's sources, the read's options and the sources. A read with a fallback to javac (a file that meets what only
+# javac answers), or that fails, gives no forms: P/core-read.row, "ID core unread REASON" (the class :read-failed),
+# and status 1; else the forms' directory in P/core-read.dir. The nread level's record (test/java/check-nread.edn)
+# says where the native read is javac's byte for byte; JAVA_CHECK_CORE_READ=native-all is the control on the
+# committed tests
+core_native_read() {
+  local id=$1 p=$2 dir=$3 k rel dst pre ro=() key nf st reason c
+  shift 3
+  rm -f "$p/core-read.row" "$p/core-read.dir"
+  rm -rf "$p/src"; mkdir -p "$p/src"
+  while IFS=$'\t' read -r k rel dst pre; do
+    [ "$k" = file ] || continue
+    mkdir -p "$(dirname "$p/src/$dst")"
+    { printf '%s' "$pre"; cat "$(src_of "$dir" "$rel")"; } > "$p/src/$dst"
+  done < "$p/plan.tsv"
+  while IFS= read -r k; do [ -n "$k" ] && ro+=("$k"); done <<< "$(read_opts "$@")"
+  while IFS= read -r k; do [ -n "$k" ] && ro+=("$k"); done <<< "$(fw_read_opts "$p/plan.tsv")"
+  key=$( { echo "native $core_reader_key"; printf '%s\n' ${ro[@]+"${ro[@]}"}; (cd "$p/src" && find . -type f | LC_ALL=C sort | xargs -d '\n' sha256sum); } | sha256sum | cut -c1-24)
+  nf=$(cache_slot "${JAVA_CHECK_CORE_FORMS:-$work/forms-native}" "$key")
+  exec 6> "$nf.lock"; flock 6
+  if [ ! -f "$nf.result" ]; then
+    rm -rf "$nf" "$nf.tmp"
+    st=0
+    (cd "$root" && REPR_JAVA_PACK=1 arbace_tool -m arbace.repr.java read --no-javac ${ro[@]+"${ro[@]}"} "$nf.tmp" "$p/src") > "$nf.log" 2>&1 || st=$?
+    if [ "$st" -gt 128 ] || ! read_finished "$nf.log"; then
+      # killed or unfinished: no result, not cached
+      rm -rf "$nf.tmp"; flock -u 6; exec 6>&-
+      printf '%s\tcore\tunread\tthe read without javac did not finish (status %s)\n' "$id" "$st" > "$p/core-read.row"; return 1
+    fi
+    c=$(sed -n 's/^no javac: .* \([0-9][0-9]*\) fallbacks to javac.*/\1/p' "$nf.log" | head -1)
+    if [ "$st" = 0 ] && grep -q ' converted, 0 failed, 0 javac errors' "$nf.log" && [ "${c:-0}" = 0 ]; then
+      rm -f "$nf.tmp/repr-java-nojavac.edn"; mv "$nf.tmp" "$nf"; printf 'pass\t\n' > "$nf.result"
+    else
+      reason=$( { [ "${c:-0}" = 0 ] || grep -m1 '^no javac: ' "$nf.log"; grep -m1 '^FAILED ' "$nf.log" | sed 's|^FAILED [^ ]* ||'; grep -m1 -E 'error|Exception|failed' "$nf.log"; } | head -1 | tr '\t' ' ' | cut -c1-300)
+      rm -rf "$nf.tmp"; printf 'fail\tthe read without javac: %s\n' "${reason:-status $st}" > "$nf.result"
+    fi
+  fi
+  flock -u 6; exec 6>&-
+  if grep -q '^pass' "$nf.result"; then echo "$nf" > "$p/core-read.dir"; return 0; fi
+  printf '%s\tcore\tunread\t%s\n' "$id" "$(cut -f2 "$nf.result" | sed -e "s|$p|RUN|g" -e "s|$root|.|g")" > "$p/core-read.row"
+  return 1
 }
 
 # nread_one ID P KEY FORMS: the level nread (JFS123 (b), doc/classes/JAVA-FRONTEND-SURVEY.md, "As built:
@@ -1842,6 +1910,11 @@ check() {
       echo "java-check: --record with ARBACE_CORE_CONTROL=$ARBACE_CORE_CONTROL: a control's wrong lowering is never recorded" >&2; return 2
     fi
     from_committed=1 core_partial=1
+    # queue 738: the native read's key (core_native_read), the reader's sources
+    if [ -n "${JAVA_CHECK_CORE_READ:-}" ]; then
+      . "$root/bin/lib/repr-java/host.bash"
+      core_reader_key=$(repr_java_reader_hash) || return 1
+    fi
     # queue 718 (CR9b's phase 2): --essential at the core level, the essential tests (test/java/essential.txt) as a
     # partial run (each judged against its recorded row; a core-refused one its recorded class, no essential failure)
     if [ -n "$essential" ]; then pargs+=(--list "$root/test/java/essential.txt"); essential=""
@@ -1870,9 +1943,9 @@ check() {
   jc plan "$ref" "$work" ${pargs[@]+"${pargs[@]}"} >&2
   jc plan-diag "$ref" "$work" "$levels" >&2
   echo "== java-check: $(wc -l < "$work/run.list") tests at the levels $levels, $jobs at a time (the executable $rexe${texe:+; the tests naming the javac API on $texe})" >&2
-  export -f src_of fw_store fw_worlds fw_cp fw_opts fw_read_opts fw_path cache_slot cache_take tool_test tool_listed classes_test test_classes cover_env cover_settle limited limited_cpu attempt_limits timeout_kind note_attempt program_tmo test_limit test_wall check_one nread_one read_opts read_finished first_line root_cause classes_sha classes_verdict judge run_actions jtreg_props run_dirs mask_hashes mask_dirs test_dir plan_bad check_diag diag_actions diag_root diag_norm diag_first_diff diag_golden diag_judge judge_own judge_golden interp_cpus
+  export -f src_of fw_store fw_worlds fw_cp fw_opts fw_read_opts fw_path cache_slot cache_take core_native_read arbace_tool tool_test tool_listed classes_test test_classes cover_env cover_settle limited limited_cpu attempt_limits timeout_kind note_attempt program_tmo test_limit test_wall check_one nread_one read_opts read_finished first_line root_cause classes_sha classes_verdict judge run_actions jtreg_props run_dirs mask_hashes mask_dirs test_dir plan_bad check_diag diag_actions diag_root diag_norm diag_first_diff diag_golden diag_judge judge_own judge_golden interp_cpus
   reset_timeout_log "$work/timeout-attempts.tsv"
-  export root work formsc forms_only save jdktest levels timeout from_committed load rexe texe tplatform tool_re tool_listed_re cf_re reader_key="${reader_key:-}" classes_opts_s="${classes_opts[*]}"
+  export root work formsc forms_only save jdktest levels core_reader_key="${core_reader_key:-}" timeout from_committed load rexe texe tplatform tool_re tool_listed_re cf_re reader_key="${reader_key:-}" classes_opts_s="${classes_opts[*]}"
   xargs -a "$work/run.list" -P "$jobs" -I{} bash -c 'classes_opts=($classes_opts_s); check_one "$1"' _ {} 8>&- | LC_ALL=C sort > "$work/results.tsv"
   case ",$levels," in *,interp,*) export -f again interp_one; export jobs; again interp "$work/results.tsv" interp_one 8>&- ;; esac
   case ",$levels," in
