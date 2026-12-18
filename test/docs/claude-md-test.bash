@@ -178,7 +178,7 @@ CLAUDE.md	s/`doc\/JOURNAL.md` is append-only./`doc\/JOURNAL.md` is rewritten fre
 CLAUDE.md	s/^- No new code may depend on/- New code may depend on/
 CLAUDE.md	$a\- `bin/box-vendor` checks the box's forms.
 doc/LAYOUT.md	s/,repr-wasm,wai}`)/,wai}`)/
-doc/LAYOUT.md	s/a64i,wai,cix86}`, pyi's/a64i,wai}`, pyi's/
+doc/LAYOUT.md	s/wai,cix86,corewasm,coreocaml,corepy}`, pyi's/wai,cix86,corewasm,coreocaml}`, pyi's/
 doc/LAYOUT.md	s/`jdk\/provenance.edn`, `jdk\/platform\/`, /`jdk\/provenance.edn`, /
 doc/LAYOUT.md	s/claude-md,$/claude-md, gate-tests,/
 doc/LAYOUT.md	s/`wasm-essential`, `llvm-essential`,/`wasm-check-essential`, `llvm-essential`,/
