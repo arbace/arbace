@@ -3,7 +3,7 @@
 import json, sys, statistics as st
 from collections import defaultdict
 
-ORDER = ["go-pull", "go-chan", "go-oichan", "cr7-coro", "cr7-coro0", "cr7-heap", "oi", "si"]
+ORDER = ["go-pull", "go-chan", "go-oichan", "cr7-eval", "cr7-coro", "cr7-coro0", "cr7-heap", "oi", "si"]
 
 
 def load(paths):
@@ -30,7 +30,7 @@ def trips(r):
 
 def alloc_cols(r):
     ms = r.get("measures") or []
-    if r["route"] in ("cr7-coro", "cr7-coro0", "cr7-heap", "si") and len(ms) >= 2:
+    if r["route"] in ("cr7-eval", "cr7-coro", "cr7-coro0", "cr7-heap", "si") and len(ms) >= 2:
         a, b = ms[0], ms[1]
         t = trips(r)
         return (b["totalalloc"] - a["totalalloc"]) / t, (b["mallocs"] - a["mallocs"]) / t, (b["heap"] - a["heap"]) / t

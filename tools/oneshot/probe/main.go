@@ -7,6 +7,9 @@
 //	probe core [--one-shot heap|coro] [--pp PSYNTAX.ss] [--lib DIR]... UNIT [ARG...]
 //	probe si --pp PSYNTAX.ss [--lib DIR]... FILE
 //
+// The evaluator's route is the heap's (managedrun's default since queue 735); --one-shot coro runs the tags whose captures are
+// all :one on iter.Pull's coroutines (the compiled route's model).
+//
 // A core unit lowered from Scheme (bin/core-kernel scheme's lowering of si's --aot-dump: gen.sps on the core, queue 711) boots
 // psyntax from --pp; its (watchdog N) is the measure as in si's programs. PROBE_CONTROL=keep-used sets
 // coremanaged.ControlKeepUsed (a used :one continuation keeps its frames, the heap route's retention before 711: the
@@ -58,13 +61,13 @@ func main() {
 	scm.Def("probe-measure", 0, 0, func(a []any) any { measure(); return scm.Unspec })
 	if len(args) > 0 && args[0] == "core" {
 		args = args[1:]
-		heap := false
+		coro := false
 		pp := ""
 		var libs []string
 		for len(args) > 1 && (args[0] == "--one-shot" || args[0] == "--pp" || args[0] == "--lib") {
 			switch args[0] {
 			case "--one-shot":
-				heap = args[1] == "heap"
+				coro = args[1] == "coro"
 			case "--pp":
 				pp = args[1]
 			default:
@@ -90,8 +93,8 @@ func main() {
 			fmt.Fprintf(os.Stderr, "probe: refused: %v\n", err)
 			os.Exit(3)
 		}
-		if heap {
-			u.CoroTags = nil
+		if coro {
+			u.CoroTags = u.OneShotTags
 		}
 		scm.AtExit = measure
 		defer func() {

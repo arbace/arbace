@@ -5,8 +5,9 @@
 // --lib its library path. The status is the program's (scm.Report's: 255 an uncaught raise, (exit n)'s n); a unit refused
 // (by the evaluator, or a unit the dumper refused) "managedrun: refused: ..." with status 3, as si's AOT refuses; a trap of the
 // dialects "managedrun: trap: ..." with status 72; managedrun's own failures "managedrun: internal: ..." with status 70.
-// --one-shot heap runs every capture on the machine's heap frames (the one-shot route off: its tags' prompts too), the route
-// the evaluator takes for :multi tags; the default puts the tags whose captures are all :one on iter.Pull's coroutines.
+// Every capture runs on the machine's heap frames (--one-shot heap, the default: 704-1 (b), the user 2026-12-18); --one-shot
+// coro puts the tags whose captures are all :one on iter.Pull's coroutines, the compiled route's (SPEC.md §19.3), run here as
+// its model and for its pool's checks (bin/core-kernel managed-sample).
 package main
 
 import (
@@ -23,12 +24,16 @@ func main() {
 	args := os.Args[1:]
 	pp := ""
 	var libs []string
-	heap := false
+	coro := false
 	for len(args) > 1 && (args[0] == "--pp" || args[0] == "--lib" || args[0] == "--one-shot") {
 		if args[0] == "--pp" {
 			pp = args[1]
 		} else if args[0] == "--one-shot" {
-			heap = args[1] == "heap"
+			if args[1] != "heap" && args[1] != "coro" {
+				fmt.Fprintf(os.Stderr, "managedrun: internal: --one-shot heap or coro, not %s\n", args[1])
+				os.Exit(70)
+			}
+			coro = args[1] == "coro"
 		} else {
 			libs = append(libs, args[1])
 		}
@@ -48,8 +53,8 @@ func main() {
 		fmt.Fprintf(os.Stderr, "managedrun: refused: %v\n", err)
 		os.Exit(3)
 	}
-	if heap {
-		u.CoroTags = nil
+	if coro {
+		u.CoroTags = u.OneShotTags
 	}
 	// a negative control's switch (bin/core-kernel managed-sample): §19.5's rule broken
 	if os.Getenv("MANAGEDRUN_CONTROL") == "force-overwrite" {

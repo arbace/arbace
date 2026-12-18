@@ -28,8 +28,13 @@ ROUTES = list(TOTAL)
 # built before the pool) when set, else the probe with PROBE_CONTROL=no-pool; so the pool's before and after run interleaved.
 # Not among the default routes
 TOTAL["cr7-coro0"] = TOTAL["cr7-coro"]
+# cr7-eval (queue 735): the evaluator's own route, the probe run with no --one-shot (what managedrun runs a unit on): the
+# coroutines before 735, the heap since (704-1 (b), the user 2026-12-18), so one route name measures both commits' probes with
+# the same inputs. Not among the default routes
+TOTAL["cr7-eval"] = 2000000
 # handlers entered and left (enter: a prompt or match_with, nothing performed; the Go routes a fiber started and run to its end)
-ENTER = {"go-pull": 7000000, "go-chan": 4000000, "cr7-coro": 2000000, "cr7-coro0": 2000000, "cr7-heap": 10000000, "oi": 1000000}
+ENTER = {"go-pull": 7000000, "go-chan": 4000000, "cr7-coro": 2000000, "cr7-coro0": 2000000, "cr7-heap": 10000000, "cr7-eval": 10000000,
+         "oi": 1000000}
 
 
 def limits():
@@ -55,6 +60,8 @@ def cmd(route, op, n, m, depth):
         return [GOFIB, "-mode", mode, "-op", "create" if op == "enter" else op, "-n", str(n), "-m", str(mm), "-depth", str(depth)]
     if route.startswith("cr7-"):
         probe = os.environ.get("ONESHOT_PROBE0") or PROBE if route == "cr7-coro0" else PROBE
+        if route == "cr7-eval":
+            return [probe, "core", unit(op, n, m, depth), "x"]
         return [probe, "core", "--one-shot", route[4:8], unit(op, n, m, depth), "x"]
     if route == "oi":
         return [OI, "run", OILIB, GEN_AE, "--", op, str(n), str(m), str(depth)]
