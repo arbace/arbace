@@ -1118,7 +1118,7 @@ program whose forms differ is a fault of the compiler or of a body, fixed or cla
 
 CR5 of doc/core/PLAN.md §5: the three crops that end in `arbace.cpp.lower` (llvmi, cppi, rsi) move onto the core, the plan's
 proof "llvmi's, cppi's and rsi's records per test unchanged". This section is the design (queue 668, slice 1); what was built
-follows in §13.8.
+follows in §13.8, and slice 4's leftovers in §13.9.
 
 ### 13.1 The three paths today (read: bin/llvmi, bin/cppi, bin/rsi, arbace/llvm/run.ae, arbace/rust/lower.ae)
 
@@ -1275,6 +1275,8 @@ host's):
   tx-O0.960513-1, tx-O0 and tx-O2 ieee.copysign2) fail llvmi's own check on the same host the same way, byte for byte: the
   record is x86_64's and the VM arm64, its run of the same node program another (long double and NaN-sign tests, the O0 builds
   computing at run time what O2's fold; the cause is llvmi's crop's to class). About 2.5 hours at 2 threads, peak 4.3 GB.
+  (Queue 800, §13.9: for decl-type-specifiers the cause found is the lowering's x86_fp80 store, not the host; the 13 that
+  unwind are now judged at the fragment level.)
 - **The fragment unit** (§13.5; `fragment-raise`, `fragment-lower`, `fragment-judge`; the verb `arbace.kernel.llvm fragments`):
   all 175 of llvmi's lowered C modules byte for byte (C++'s 14 included; 273 s). Its judge holds the ids' creation order
   (`k/assign-ids` over the stripped forms, as §11's judge), a rule slice 4's control found missing.
@@ -1316,9 +1318,9 @@ host's):
   `core-kernel-llvm`, `-llvm-direct`, `-llvm-cpp` and `-llvm-rust` (one process at a time, 12 GiB). The cstruct steps (§11)
   share one chain, `core-kernel-cstruct`, so their needs are waited on (chain-needs-test).
 
-Left for later slices: x86_fp80, integers past 64 bits and vectors in the direct emission; C++ and Rust in the direct emission
-(unwinding, their runtimes); Arbace's own front ends' IR (cppi's own route for the 6 programs clang rejects, rsi's `--front
-own`); cstruct's peak on units of megabytes.
+Left for later slices: x86_fp80, integers past 64 bits and vectors in the direct emission (taken: §13.9); C++ and Rust in the
+direct emission (unwinding, their runtimes); Arbace's own front ends' IR (cppi's own route for the 6 programs clang rejects,
+rsi's `--front own`); cstruct's peak on units of megabytes.
 
 **Decisions (ruled as recommended, the user, 2026-12-16).**
 - **668-cpp-1:** C++'s IR is clang's, from the pinned packs; the 6 programs clang rejects are counted no-ir (Arbace's own
@@ -1331,8 +1333,108 @@ own`); cstruct's peak on units of megabytes.
   wrappers' kept.
 - **668-direct-3:** atomicrmw and cmpxchg as plain load, operation and store (ci switches threads only at calls).
 - **668-direct-4:** a linked program past `DIRECT_MAX_NODES` is `:heavy`, counted with its bar checked, not judged.
-- **668-direct-6:** x86_fp80, integers past 64 bits and vectors stay refused for a later slice.
+- **668-direct-6:** x86_fp80, integers past 64 bits and vectors stay refused for a later slice (taken by queue 800: §13.9).
 - **668-ctl-1:** an add emitted as sub is a sample row proved held by every static judge, not a refused control.
 - **668-ctl-2:** `core-kernel-llvm-rust` runs one process at a time at 12 GiB.
 - **The linked modes' cap:** CR2's judge of a whole linked program runs below `CSTRUCT_CR2_MAX`; past it the verdict is
   `:equal`, kept apart from `:pass` in every record and summary line, with the program's size.
+
+### 13.9 As built: slice 4's leftovers (queue 800, 2026-12-18, branch core-cr5-rest-800-1218)
+
+§13.8 left four things to a later slice: x86_fp80, integers past 64 bits and vectors in the direct emission (668-direct-6),
+and the 13 modules that unwind, left to bin/llvmi. Each is now lowered onto the core or classed with its evidence. Numbers are
+the VM's (stage 0, arm64).
+
+**The cases, counted.** The emission alone (`arbace.kernel.llvm.emit/emit-module` over all 562 of llvmi's modules, base
+df7ccf665 against this branch): before, 477 emitted, 70 refused, 2 threw, 13 unwind; after, 524 emitted, 25 refused, none
+threw, 13 unwind. The 154 C-pack modules that already passed emit the same fragment, printed form for printed form, so their
+runs and bars stand as §13.8 measured them. 47 modules emit that did not: the C pack's 8 below, and 39 of ee and tx (outside
+llvm-direct's corpora: the main host's to run).
+- **The C pack's 8** (llvm-direct's scope, §13.8's refused 8): `direct/wide` 6: c-O0.synth.decl-bitint-wide (i256, and a
+  byval parameter), c-O0.synth.decl-type-specifiers, c-O0.synth.lib-math-builtins and c-O2.synth.lib-math-builtins
+  (x86_fp80), c-O0.run.builtin-stdc (i256), c-O2.run.builtin-clear-padding (i128); `direct/const` 1: c-O2.run.builtin-stdc
+  (a vector constant; also i575 and i576 and vector reductions); `direct/vector` 1: c-O2.run.ptr-sub-narrow. All 8 lowered.
+  `bin/core-kernel llvm-direct --only` the 8 (282 s, one thread): 8 pass, none refused; the bar 8 of 8 byte for byte (103,130
+  operations); each run, ci's and the evaluator's, passing llvmi's judge 8 of 8 (its controls rejected); each side's run the
+  composed path's for 7 of 8, the eighth differing by its recorded class (c-O0.synth.decl-type-specifiers, below).
+- **The 2 that threw**: ee.Interpreter.test-interp-target-ext-type (the lowering's size refusal of `(target "spirv.Event")`
+  escaping) now refused `direct/type`; tx-O0.ieee.copysign2 (an x86_fp80 infinity converted to float) now emitted.
+- **The 25 still refused**, none in the C pack, each with its class: `direct/va` 12 (va_start, va_arg: tx-O0 and tx-O2
+  20071213-1, 931004-12, user-printf, va-arg-17, va-arg-4, tx-O2.20041214-1, ee.Interpreter.test-interp-variable-arguments),
+  `direct/intrinsic` 5 (llvm.returnaddress: tx-O0 and tx-O2 20010122-1 and 20030811-1; llvm.usub.sat: tx-O2.pr80421),
+  `direct/const` 3 (an address truncated by ptrtoint to i32 or i1: ee.MCJIT 2003-10-18-PHINode-ConstantExpr-CondCode-Failure,
+  test-common-symbols-alignment, test-constantexpr), `direct/alias` 1 (ee.Interpreter.alias), `direct/datalayout` 1
+  (ee.MCJIT.2008-06-05-APInt-OverAShr, 32-bit pointers), `direct/indirectbr` 1 (tx-O0.20041214-1), `direct/odd-int-mem` 1
+  (cpp.samples.bitfields, an i24 in memory), `direct/type` 1 (above). They stay on the composed path.
+- **The 13 that unwind**: ee.MCJIT.eh and eh-lg-pic; cpp.samples classes, coroutine, io and p1-first; cpp.runtime atomics,
+  ctor-throw, hello, library, thread-throw, threads and uncaught. Their IR is llvmi's (not cppi's packs' `x.ll`: the module
+  ids and paths differ), so llvm-cpp's rows do not cover them.
+
+**What was lowered** (`arbace.kernel.llvm.emit`; every node kind already in `test/core/flat.edn`, no dialect change):
+- **Integers past 64 bits** are crt's Wide at the container type the lowering's C gives them (`u128` up to 128 bits, `uN`
+  rounded up to 64 bits past it), held in frame memory as the lowering holds an iN under `*ci*` (zero-extended); arithmetic,
+  shifts, comparisons, casts and calls by crt's `w*` nodes (`wbin`, `wsh`, `wcmp`, `w2w`, `i2w`, `w2i`, `wcall`, `aw`, `pw`,
+  `retw`), a signed operation through a sign-extended copy (`sN`). A load or store whose store size is not the container's
+  goes through a zeroed temporary and copies the IR's store size. The intrinsics on them: smax, smin, umax, umin, abs, ctpop,
+  ctlz and cttz (by 64-bit limbs), fshl, fshr, scmp and ucmp. Refused still (`direct/wide`): a switch on one (the lowering
+  refuses it too) and with.overflow on one; neither is in the corpora.
+- **x86_fp80** is crt's `q80` (x87's encoding, 16 bytes in memory, the IR's 10 stored): its constants from the IR's `0xK`
+  hex, its decimals rounded to nearest even, and infinities and NaNs; arithmetic by `wbin` on `q80`, frem by `fmodl`, the
+  math intrinsics by musl's `l` functions, conversions by `f2w`, `w2f`, `w2i` and `i2w`.
+- **Vectors** are arrays of lanes in frame memory, laid out as the IR's memory (each lane its element's store size, an i1
+  vector of at most 64 lanes packed into bits), each operation scalarized lane by lane as the lowering's LL5 does:
+  arithmetic, comparisons, casts, bitcasts, select, insertelement, extractelement, shufflevector (an undefined lane zero),
+  loads and stores, vector constants and splats, the reductions (add, mul, and, or, xor, smax, smin, umax, umin) and
+  `llvm.experimental.cttz.elts`. A vector returned by a function stays refused (`direct/vector`; none in the corpora).
+- **byval parameters**: the caller passes `(am PTR SIZE)`, the callee copies it into its frame (`pm`) and its pointer is the
+  copy's.
+- **The bar** reads a static whose initializer the C builder writes as a Wide constant's store (`wst TY ADDR (w TY TEXT)`:
+  the value's bytes, wrapped to N bits, sign-filled for `sN`), as the composed path writes a long double's or an i128's.
+
+**The fixture** `test/core/kernel/llvm-wide.ll` (x86_fp80, i128 to i256, vectors and byval in one module, written for this
+slice): the base's emitter refuses it (`direct/wide`). `llvm-sample` gains three rows (its composed fragment byte for byte,
+its direct unit judged and linked, the bar on its 7 objects and 9 functions) and two controls (`wide-static-byte`: the
+x86_fp80 static's exponent changed in the emitted fragment, refused by the bar; `wide-image`: the composed fragment's long
+double initializer changed, refused by the bar's reading of `wst`): 11 rows before, 16 after, 41 s. `llvm-direct` runs it on
+ci and on CR3's evaluator, each run's output its header's four lines (LLVM's semantics) with an empty error output, and the
+composed program's run its own line (below).
+
+**The composed path's x86_fp80 store** (evidence for c-O0.synth.decl-type-specifiers, one of §13.8's 5): the direct
+emission's run prints lli's recorded output (`test/llvm/ref-lli23.edn`: stdout 5bfda48d, 202 bytes), the composed program's
+another (d76c1c0f, 200 bytes): its line 20 `(double)ld = 0` for `3.5`. The cause is `arbace.cpp.lower`'s x86_fp80 store
+under `*ci*` (small-tails, 2026-11-21): it writes the long double and then two zero bytes at offset 8, a rule written for
+CS35's binary64 long double; ci's long double is x87's in 16 bytes (`c/target/abi.edn`, LDBL p 64), its sign and exponent in
+bytes 8 and 9, which the rule zeroes. The fixture shows it alone: a stored 3.5 read back prints 0 on the composed path.
+llvm-direct counts this difference by its class (`test/core/kernel/llvm-direct-differs.edn`, `:composed-fp80-store`) and
+fails on any other. The x86_64 record passes this module, so the main host's composed run is to be confirmed (it may run
+another C target or predate the x87 long double).
+
+**The 13 that unwind, judged at the fragment level.** `bin/core-kernel llvm` takes llvmi's lowered C for them (the lowering
+`arbace.llvm.run lower-list` writes, C++'s check route) and judges it as llvm-cpp judges cppi's programs (`arbace.kernel.llvm.cpp
+judge`, which now takes an already lowered `.c`): cstruct by the fragment 13 of 13 (319,085 operations, 347 s) and the
+fragment unit 13 of 13 (237,831 operations, 139 s), at one thread (at two, cpp.runtime.library's 1.7 MB of C ran out of
+6 GiB), peak 6.3 GB, 8 minutes. `--linked RTLIB` links them with C++'s lowered runtime and musl instead (the main host's:
+bin/cppi runtime-ci's library, 10 to 20 minutes and 11 GiB to build). Their runs stay bin/llvmi's (its eh link with that
+runtime), counted and not run here; their direct emission stays refused (CR5-Q4's protocol is not emitted).
+
+**Decisions (proposed, built as recommended; for the user's ruling).**
+- **800-wide-1. Integers past 64 bits.** (a) crt's Wide at the lowering's container type, in frame memory, by crt's `w*`
+  nodes; (b) 64-bit limbs in I slots, the carries and products written by the emitter; (c) stay refused. Recommended and
+  built: (a), the arithmetic the composed program's node program runs, so the two runs compare one arithmetic.
+- **800-f80-1. x86_fp80.** (a) crt's `q80`, x87's encoding, the IR's 10 bytes stored; (b) as double (CS35's former rule),
+  losing the 11 bits and lli's output. Built: (a).
+- **800-vec-1. Vectors.** (a) arrays of lanes in frame memory, scalarized, no dialect change; (b) vector types and operations
+  in the flat dialect (dialects append-only: new ops, their lowering to ci). Built: (a); (b) when a target wants SIMD.
+- **800-eh-1. The 13 that unwind.** (a) judged at the fragment level from llvmi's own lowered C, linked with C++'s runtime
+  under `--linked`, their runs llvmi's; (b) the direct emission of CR5-Q4's protocol, linked with C++'s lowered runtime
+  (the main host's build); (c) counted only, as before. Built: (a); (b) the next slice's, with C++ and Rust in the direct
+  emission.
+- **800-ld-1. A run that differs by the composed path's own failure.** (a) recorded with its class and evidence in
+  `test/core/kernel/llvm-direct-differs.edn`, any other difference failing the step; (b) the lowering's store fixed (drop the
+  two zero bytes at offset 8 under `*ci*`), which changes llvmi's lowering and so its records per test, outside this slice.
+  Built: (a); (b) recommended as llvmi's crop's follow-up, with ieee.copysign2's memcmp (the rule's reason) checked after it.
+
+**For the main host**: llvm-direct over the C pack's 162 (154 emit as before; the 8 measured here on the VM), llvm over all
+of llvmi's corpora (the 13 at the fragment level, and `--linked` with C++'s runtime), the 39 newly emitted ee and tx modules
+through the direct emission's runs (outside llvm-direct's corpora today), and the x86_64 confirmation of decl-type-specifiers'
+composed run.

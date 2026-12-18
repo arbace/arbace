@@ -258,6 +258,34 @@
                      (if (and (= v :pass) (empty? ps))
                        "held by the unit's judge, the bar and CR2's judge (a program of other code: only a run refuses it, llvm-direct's)"
                        (str "refused statically: " (name v) " " (cut why) " " (cut (first ps)))))))))
+    ;; (d) the fixture test/core/kernel/llvm-wide.ll (queue 800, SPEC.md §13.9): x86_fp80, integers past 64 bits, vectors and
+    ;; byval, which the base's emitter refused (direct/wide); its composed fragment through the fragment unit, the module emitted
+    ;; with no C, judged, linked and judged by CR2, and the bar; its run is llvm-direct's (the module's own lines, its header)
+    (let [fid "llvm-wide" fll (str root "/test/core/kernel/llvm-wide.ll")
+          lc ((requiring-resolve 'arbace.llvm.run/lower-one) fll (str fid ".c") (:layer ctx))
+          _ (when (:c lc) ((requiring-resolve 'arbace.repr.llvm/spit-latin1) (str work "/c/" fid ".c") (:c lc)))
+          tu (when (:c lc) (read-tu h ["-std=gnu23"] (str work "/c") (str fid ".c")))
+          wfr (when (= :ok (:status tu)) (unit-fragment (:unit tu)))
+          [wv wwhy wtext] (if wfr (fragment-judge wfr fid) [:fail (str "the composed path: " (or (:message lc) (:message tu))) ""])
+          _ (row! "llvm-wide.ll composed" (= wv :pass)
+                  (if (= wv :pass) (str "llvmi's lowering's fragment raised into a unit of " (count (re-seq #"\(op " wtext)) " operations, lowered byte for byte") wwhy))
+          forms ((requiring-resolve 'arbace.llvm.run/normalize) ((requiring-resolve 'arbace.repr.llvm/read-ll) fll))
+          dfr (try ((em 'emit-module) forms) (catch arbace.lang.ExceptionInfo e {:refused (.getMessage e)}))
+          [dv dwhy dn back] (if (:refused dfr) [:refused (:refused dfr) 0 nil] (direct-side ctx fid dfr))
+          _ (row! "llvm-wide.ll direct" (= dv :pass)
+                  (if (= dv :pass) (str "x86_fp80, i128 to i256, vectors and byval emitted with no C, its unit of " dn " operations judged byte for byte, linked, CR2's judge on the linked program") (str (name dv) ": " dwhy)))
+          [bp bn] (if (and back wfr) (bar back wfr (:layer-keys ctx)) [["no fragment to compare"] {}])
+          _ (row! "llvm-wide.ll the bar" (empty? bp)
+                  (if (empty? bp) (str (:objects bn) " objects (an x86_fp80's and an i128's among them) and " (:functions bn) " functions byte for byte with the composed path's")
+                      (str/join "; " (take 3 bp))))]
+      (when (and back wfr)
+        (let [bar-of (fn [d c] (let [[ps] (bar d c (:layer-keys ctx))] (if (seq ps) [:fail (str/join "; " ps)] [:pass ""])))]
+          ;; the x86_fp80 static's sign and exponent (its bytes 8 and 9, 0x4000) in the emitted fragment
+          (control! "wide-static-byte" "the x86_fp80 static ld's exponent 0x4000 made 0x4001 in the emitted fragment"
+                    #(bar-of (edit-item back "ld" (fn [s] (edit1 s "(i 16384)" "(i 16385)"))) wfr) "object \"ld\": bytes")
+          ;; the bar's reading of a Wide constant's store (the C builder's wst of the static's initializer)
+          (control! "wide-image" "the composed fragment's long double initializer 0x4000e000000000000000 made 0x4000e000000000000001"
+                    #(bar-of back (edit-item wfr "ld" (fn [s] (edit1 s "\"0x4000e000000000000000\"" "\"0x4000e000000000000001\"")))) "object \"ld\": bytes"))))
     (vec rows)))
 
 (defn -main [& args]

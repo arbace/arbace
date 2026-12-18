@@ -57,14 +57,14 @@
 #                                         every program of C's run corpora built and raised (as flat's), its unit compiled and
 #                                         its node program translated by cf2g: the same forms; $work/flat-compile/compile.tsv.
 #                                         CORE_KERNEL_THREADS (default 2), GOMEMLIMIT (default 3GiB)
-#        bin/core-kernel llvm [--corpus C,...] [--only LIST]
+#        bin/core-kernel llvm [--corpus C,...] [--only LIST] [--linked RTLIB]
 #                                         LLVM IR on the core (CR5, SPEC.md §13.4), the composed path: llvmi's modules (its
 #                                         corpora, default all) lowered as llvmi lowers them, the lowered C judged as cstruct's
 #                                         (linked with musl: the node program llvmi's, byte for byte), the unit run on CR3's
 #                                         evaluator and the node program on ci, each side by llvmi's own judge against
 #                                         test/llvm/check-eval-linux-amd64.edn, and the two runs compared; a module that unwinds
-#                                         is left to bin/llvmi. CORE_KERNEL_THREADS (default 2), CORE_KERNEL_JOBS (default 4),
-#                                         GOMEMLIMIT (default 3GiB); writes $work/llvm/
+#                                         judged at the fragment level (--linked: with C++'s runtime RTLIB), its run llvmi's.
+#                                         CORE_KERNEL_THREADS (2), CORE_KERNEL_JOBS (4), GOMEMLIMIT (3GiB); writes $work/llvm/
 #        bin/core-kernel llvm-cpp [--corpus C,...] [--only LIST] [--linked [RUNTIME-DIR]]
 #                                         C++ on the core (CR5, SPEC.md §13.4), the composed path at the fragment level:
 #                                         cppi's recorded programs, clang's IR from the pinned packs, lowered and read as
@@ -330,8 +330,11 @@ run_flat_compile() {
 # structured dialect and judged as cstruct judges C's programs, linked with musl (the node program llvmi's, byte for byte), each
 # passing program's node program and flat unit written (cstruct --units); the unit run on CR3's evaluator and the node program on
 # ci (tools/flatrun, flatrun --nodes), each side judged by llvmi's own judge (arbace.llvm.check judge) against its record
-# test/llvm/check-eval-linux-amd64.edn, and the two runs compared. A module that unwinds (C++'s runtime linked) is counted and
-# left to bin/llvmi.
+# test/llvm/check-eval-linux-amd64.edn, and the two runs compared. A module that unwinds (C++'s runtime linked: bin/llvmi's
+# llvm-eh) is judged at the fragment level (queue 800, SPEC.md §13.9): its lowered C read as bin/llvmi's eh link reads it
+# (arbace.cpp.run's reading) and judged by cstruct by its fragment and through its fragment unit (arbace.kernel.llvm.cpp judge,
+# as llvm-cpp's); with --linked RTLIB (the main host's: C++'s lowered runtime, bin/cppi runtime-ci's library) linked with the
+# runtime and musl instead. Its run stays bin/llvmi's: counted, never run or compared here.
 
 # llvm_run1 ID BUDGET EXE MODE... FILE: one run as bin/llvmi's run1 does it (an empty standard input, llvmi's fixed environment
 # for a module whose main takes it, its own verdict's arguments): ID STATUS OUT-SHA OUT-BYTES ERR-SHA ERR-BYTES FIRST-ERR-LINE
@@ -350,15 +353,17 @@ llvm_run1() {
   rm -rf "$rd"
 }
 
-# run_llvm [--corpus C,...] [--only LIST]: the composed path over llvmi's corpora (default all of llvmi's: ee, c-O0, c-O2, cpp,
-# tx-O0, tx-O2; tx the sample test/llvm/tx-sample.txt unless LLVMI_TX_ALL=1); --only a file of module ids
+# run_llvm [--corpus C,...] [--only LIST] [--linked RTLIB]: the composed path over llvmi's corpora (default all of llvmi's: ee,
+# c-O0, c-O2, cpp, tx-O0, tx-O2; tx the sample test/llvm/tx-sample.txt unless LLVMI_TX_ALL=1); --only a file of module ids;
+# --linked the modules that unwind judged linked with C++'s lowered runtime RTLIB (bin/cppi runtime-ci's library: the main host's)
 run_llvm() {
-  local corpora=ee,c-O0,c-O2,cpp,tx-O0,tx-O2 only= lw=$work/llvm th=${CORE_KERNEL_THREADS:-2} jobs=${CORE_KERNEL_JOBS:-4} side rc=0
+  local corpora=ee,c-O0,c-O2,cpp,tx-O0,tx-O2 only= lw=$work/llvm th=${CORE_KERNEL_THREADS:-2} jobs=${CORE_KERNEL_JOBS:-4} side rc=0 rtlib=
   while [ $# -gt 0 ]; do
     case $1 in
       --only) only=$(cd "$(dirname "$2")" && pwd)/$(basename "$2"); shift 2 ;;
       --corpus) corpora=$2; shift 2 ;;
-      *) echo "core-kernel llvm: [--corpus C,...] [--only LIST]" >&2; return 2 ;;
+      --linked) rtlib=$(cd "$2" && pwd) || return 2; shift 2 ;;
+      *) echo "core-kernel llvm: [--corpus C,...] [--only LIST] [--linked RTLIB]" >&2; return 2 ;;
     esac
   done
   export REPR_ASM_TABLE=${REPR_ASM_TABLE:-$root/asm/amd64/table.edn} GOMEMLIMIT=${GOMEMLIMIT:-3GiB}
@@ -373,7 +378,18 @@ run_llvm() {
   awk -F'\t' '$2 == "ok" && $3 != "eh" { print $1 "\t'"$lw"'/c\tgnu23\t\t" $1 ".c" }' "$lw/c/lower.tsv" > "$lw/build.list"
   # the modules taken: all but those that unwind (their C links C++'s lowered runtime: bin/llvmi's)
   awk -F'\t' 'FILENAME == ARGV[1] { if ($3 == "eh") eh[$1] = 1; next } !($1 in eh)' "$lw/c/lower.tsv" "$lw/modules.tsv" > "$lw/taken.tsv"
-  echo "core.kernel llvm: $(wc -l < "$lw/modules.tsv") modules of $corpora, $(wc -l < "$lw/taken.tsv") taken, $(awk -F'\t' '$3 == "eh"' "$lw/c/lower.tsv" | wc -l) that unwind left to bin/llvmi"
+  echo "core.kernel llvm: $(wc -l < "$lw/modules.tsv") modules of $corpora, $(wc -l < "$lw/taken.tsv") taken, $(awk -F'\t' '$3 == "eh"' "$lw/c/lower.tsv" | wc -l) that unwind judged at the fragment level (their runs bin/llvmi's)"
+  # the modules that unwind (queue 800): llvmi's lowered C (C++'s check route) judged as llvm-cpp judges cppi's programs, by the
+  # fragment (linked with C++'s lowered runtime under --linked); their runs bin/llvmi's, counted here and never compared
+  awk -F'\t' '$2 == "ok" && $3 == "eh" { print $1 "\t'"$lw"'/c/" $1 ".c" }' "$lw/c/lower.tsv" > "$lw/eh.list"
+  if [ -s "$lw/eh.list" ]; then
+    mkdir -p "$lw/eh"
+    # one thread (CORE_KERNEL_EH_THREADS): cpp.runtime.library's 1.7 MB of C at two ran out of 6 GiB on the VM; at one, 13 of 13
+    # in 8 minutes, peak 6.3 GB (queue 800)
+    (cd "$root" && arbace_tool -m arbace.kernel.llvm.cpp judge "$root" "$lw/eh" "$lw/eh.list" "${CORE_KERNEL_EH_THREADS:-1}" ${rtlib:+"$rtlib"}) > "$lw/eh.out" 2>&1 || rc=1
+    grep -E "^core.kernel llvm-cpp|^   [A-Z]+ |^(runtime: |fatal error)" "$lw/eh.out" | sed "s/^core.kernel llvm-cpp:/core.kernel llvm: the modules that unwind,/"
+    echo "core.kernel llvm: $(wc -l < "$lw/eh.list") modules that unwind, their runs bin/llvmi's (C++'s lowered runtime): counted, not run here"
+  fi
   (cd "$root" && arbace_tool -p "$root/test" -m arbace.kernel.cstruct c "$root" "$lw" "$lw/build.list" "$th" --units) || rc=1
   # llvmi's judge's inputs: the build's rows (a module cstruct did not pass is a build failure), the arguments, the runs
   awk -F'\t' '{ print $1 "\t" ($2 == "pass" ? "ok" : "cstruct-" $2) "\t\t" $3 }' "$lw/cstruct.tsv" > "$lw/build.tsv"
