@@ -717,6 +717,17 @@
           (and (= c \,) (zero? d)) (recur (inc i) d nil (inc i) (conj out (subs t start i)))
           :else (recur (inc i) d nil start out))))))
 
+(defn- conv-instance
+  "queue 771: an explicit instantiation's text read whole as a type that is a conversion function's name, (operator conv (fn PS
+  R)) or that name under its class's qualifiers (cpp/scope C ... (operator conv (fn PS R))): [the function's name, (operator conv
+  R) under the same qualifiers, as a member conversion function is named, and its parameters PS], or nil."
+  [x]
+  (cond (and (seq? x) (= 'operator (first x)) (= 'conv (second x)) (seq? (nth x 2 nil)) (= 'fn (first (nth x 2))))
+        (let [[_ ps r] (nth x 2)] [(with-meta (list 'operator 'conv r) (meta x)) ps])
+        (and (seq? x) (= 'cpp/scope (first x)))
+        (when-let [[nm ps] (conv-instance (last x))] [(with-meta (apply list (concat (butlast x) [nm])) (meta x)) ps])
+        :else nil))
+
 (defn- split-id
   "An explicit instantiation's declaration `body` with its declarator-id's template-id (`f<S>`, `N<int>::f<int>`) cut out:
   [body-with-__ID__ the-id-text] or nil. The id ends at the last > before the first top-level ( or the text's end."
@@ -1845,8 +1856,14 @@
                       (list (symbol (str "cpp/" kw)) nm))
                     (let [[body idt] (or (split-id body) [body nil])
                           [ty nm] (or (ty/parse-decl body) (gap :template "an instantiated declaration"))
+                          ;; queue 771: a conversion function's instantiation (g++.pt/memtemp19.C's `template S::operator int();`)
+                          ;; has no declared type: parse-decl reads the whole text as the type, the name (cpp/scope S (operator conv
+                          ;; (fn [] int))) with no declarator, so the name was nil (vary-meta of nil, a NullPointerException)
+                          cv (when (and (nil? nm) (nil? idt)) (conv-instance ty))
                           nm (if idt (or (name-of idt) (gap :template "an instantiated name")) (if (string? nm) (ident nm) (esc-name nm)))]
-                      (if (and (seq? ty) (= (first ty) 'fn))
+                      (cond
+                        cv (list 'c/declare (esc-name (first cv)) (second cv))
+                        (and (seq? ty) (= (first ty) 'fn))
                         (list 'c/declare (addm nm (dissoc (meta ty) :tag)) (vary-meta (let [ps (second ty)
                                                                          pl (first (filter #(= (kind %) "FunctionProtoTypeLoc") (kids n)))
                                                                          names (when pl (mapv :name (filter #(= (kind %) "ParmVarDecl") (kids pl))))]
@@ -1854,7 +1871,8 @@
                                                                        (with-meta (mapv (fn [t nm] (if nm (with-meta (ident nm) {:tag t}) t)) ps names) (meta ps))
                                                                        ps))
                                                                    assoc :tag (nth ty 2)))
-                        (list 'c/var (vary-meta nm assoc :tag (esc-name ty))))))
+                        :else (list 'c/var (vary-meta (or nm (gap :template "an instantiated declaration's name"))
+                                                      assoc :tag (esc-name ty))))))
                 f (list 'cpp/instantiate f)]
             [(if ext (vary-meta f assoc :extern true) f)])
           "EmptyDecl" [(list 'c/null)] ; a constructed list: a quoted one carries this file's :line, which the layout reads (review 196, finding 7)
