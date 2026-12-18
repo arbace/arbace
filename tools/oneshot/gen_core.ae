@@ -5,11 +5,14 @@
 ;; compares nothing of the two (bin/lib/core/managed-sample runs this one).
 ;;
 ;; Run on stage 0 (ARBACE_PATH at the checkout: bin/lib/tools.bash's arbace_tool): EXE tools/oneshot/gen_core.ae ARGS
-;;   KIND ARG... [--depth D]   one unit on stdout, as gen-core.py KIND ARG... gives it (switch M, switchc M, enter M, mem N,
-;;                             rr N R, pool, poolmax N, killpool N, lastco N, passthru N, grid NAME)
+;;   KIND ARG... [--depth D]   one unit on stdout, as gen-core.py KIND ARG... gives it (switch M, switchc M, switchw M,
+;;                             enter M, mem N, rr N R, pool, poolmax N, killpool N, lastco N, passthru N, grid NAME)
 ;;   grid                      the grid's shapes' names, as gen-core.py grid
 ;;   --to FILE KIND ARG... [--to FILE KIND ARG...]...
 ;;                             each unit written to its FILE (one run for many units: managed-sample's)
+;; Its numbers (M, N, R, D) are Java longs (Long/parseLong): plain decimal digits with an optional sign, up to 2^63-1, where
+;; gen-core.py's int() also takes "1_000", surrounding blanks and any size (queue 779, L3). managed-sample's are its own
+;; defaults or RETAIN_M, POOL_N and KILL_N, which must then be such digits.
 ;;
 ;; The Python's order of evaluation is kept (its counters: the ids as printed, the constants' indices and the grid's names as
 ;; built), so every builder below evaluates its parts left to right, eagerly (vectors, never lazy sequences).
@@ -206,6 +209,41 @@
         ops (cat* ops [(call "%pm0" "%pm" [])])]
     (cat* ops (timed [(call "%res" "%loop" ["%zero"])] "%res"))))
 
+(defn- windr
+  "res = dc.wind with empty before and after around body-ops (which end with core.return)"
+  [res body-ops]
+  (let [a (str res "b") b (str res "a")]
+    (op [res] "dc.wind" [] [(block [] [(op [a] "core.undef" []) (op [] "core.return" [a])]) (block [] body-ops)
+                            (block [] [(op [b] "core.undef" []) (op [] "core.return" [b])])])))
+
+(defn- unit-switchw
+  "switch, the generator's body inside its own dc.wind and each next inside a consumer's dc.wind and with-exception-handler:
+  every resume rebases the generator's wind entry onto the consumer's list and the consumer's handler with it (queue 779, H2)"
+  [m depth]
+  (let [ops (cat* (prelude depth)
+                  [(prim "%weh" "with-exception-handler" [2 2 "n"]) (const "%M" (str m))
+                   (closure "%hdl" ["%e"] [(op [] "core.return" ["%e"])])
+                   (op ["%first"] "dc.prompt" []
+                       [(block [] [(windr "%sw" [(call "%wz" "%dp" ["%depth"]) (op [] "core.return" ["%wz"])])
+                                   (op [] "scf.yield" ["%sw"])])]
+                       (at "tag" "gen"))])
+        ops (cat* ops
+                  [(cell "%loopc")
+                   (closure "%loop" ["%r" "%n"]
+                            [(call "%c" "%lt" ["%n" "%M"])
+                             (iff "%out" "%c"
+                                  [(closure "%th" [] (cat* (nxt "%tr" "%r" "%a") [(op [] "core.return" ["%tr"])]))
+                                   (windr "%r2" [(call "%wh" "%weh" ["%hdl" "%th"]) (op [] "core.return" ["%wh"])])
+                                   (call "%n2" "%plus" ["%n" "%one"])
+                                   (op ["%l"] "place.cell-get" ["%loopc"])
+                                   (call "%lz" "%l" ["%r2" "%n2"] true)
+                                   (op [] "scf.yield" ["%lz"])]
+                                  [(call "%pmx" "%pm" []) (op [] "scf.yield" ["%n"])])
+                             (op [] "core.return" ["%out"])])
+                   (op ["%ls"] "place.cell-set" ["%loopc" "%loop"])])
+        ops (cat* ops [(call "%pm0" "%pm" [])])]
+    (cat* ops (timed [(call "%res" "%loop" ["%first" "%zero"])] "%res"))))
+
 (defn- unit-enter [m depth]
   (let [ops (cat* (prelude depth) [(const "%M" (str m))])
         ops (cat* ops
@@ -312,7 +350,7 @@
     (cat* ops (timed [(call "%rres" "%rounds" ["%zero"])] "%rres"))))
 
 ;; ---- queue 748's differential grid: every one-shot shape, run on the heap frames and on the coroutines
-;; (bin/lib/core/managed-sample compares the two; test/core/kernel/oneshot-grid.txt holds each shape's outputs). Each unit
+;; (bin/lib/core/managed-sample judges each against test/core/kernel/oneshot-grid.txt, its expected output). Each unit
 ;; prints one line and ends with %o7.
 
 (defn- u [p] (str "%" p (swap! names inc)))
@@ -627,11 +665,108 @@
              (abort-resume "%a" "%first") [(op ["%av"] "obj.get" ["%a"] nil (at "field" 1))] (show "%av")
              (abort-resume "%b" "%first") (show "%b"))))
 
+(defn- windba
+  "res = dc.wind whose before and after display their labels"
+  [res before body-ops after]
+  (op [res] "dc.wind" [] [(block [] (cat* (say before) (undef-ret))) (block [] body-ops) (block [] (cat* (say after) (undef-ret)))]))
+
+(defn- grid-w3-stale-wind
+  "queue 779, H1: a generator started inside a wind X since left, resumed outside X, leaves its own wind G normally (its winds
+  rebased onto the resumer's list), then the consumer aborts to an outer prompt: X's after must not run again"
+  []
+  (let [e (u "esc")]
+    (end (cat* (gprims)
+               [(yield-cl)
+                (windba "%first" "X<"
+                        [(op ["%g"] "dc.prompt" []
+                             [(block [] [(windba "%w" "g<" [(call "%y1" "%yield" ["%one"]) (op [] "core.return" ["%y1"])] ">g")
+                                         (op [] "scf.yield" ["%w"])])]
+                             (at "tag" "gen"))
+                         (op [] "core.return" ["%g"])]
+                        ">X")
+                (op ["%r"] "dc.prompt" [] [(block [] (cat* (gen-next "%nv" "%first") (show "%nv")
+                                                           [(abort-with "exn" [(const e (q "esc"))] e)]))]
+                    (at "tag" "exn"))]
+               (show "%r")))))
+
+(defn- grid-w3b-stale-yield
+  "queue 779, H1: the same, the generator yielding again after leaving G: the yield's abort must not run X's after"
+  []
+  (end (cat* (gprims)
+             [(yield-cl)
+              (windba "%first" "X<"
+                      [(op ["%g"] "dc.prompt" []
+                           [(block [] [(windba "%w" "g<" [(call "%y1" "%yield" ["%one"]) (op [] "core.return" ["%y1"])] ">g")
+                                       (call "%y2" "%yield" ["%two"])
+                                       (op [] "scf.yield" ["%y2"])])]
+                           (at "tag" "gen"))
+                       (op [] "core.return" ["%g"])]
+                      ">X")]
+             (gen-next "%nv" "%first") [(op ["%vv"] "obj.get" ["%nv"] nil (at "field" 1))] (show "%vv"))))
+
+(defn- grid-w-inregion
+  "queue 779, H1: %k resumed (not in tail) in its capture's region with a wind between the capture and its prompt: the resumed
+  copy leaves its wind normally; back in the region, still inside the wind, an abort to \"exn\" leaves it again"
+  []
+  (end (cat* (gprims)
+             [(op ["%r"] "dc.prompt" []
+                  [(block [] [(op ["%pq"] "dc.prompt" []
+                                  [(block [] [(windba "%w" "b"
+                                                      (cat* [(op ["%c"] "dc.capture" []
+                                                                 [(block ["%kq"] (cat* [(op ["%x"] "dc.resume" ["%kq" "%one"])] (show "%x")
+                                                                                       [(abort-with "exn" [] "%two")]))]
+                                                                 (at "shots" ":one" "tag" "t"))]
+                                                            (show "%c") [(op [] "core.return" ["%c"])])
+                                                      "a")
+                                              (op [] "scf.yield" ["%w"])])]
+                                  (at "tag" "t"))
+                              (op [] "scf.yield" ["%pq"])])]
+                  (at "tag" "exn"))]
+             (show "%r"))))
+
+(defn- grid-plain-prim
+  "queue 779, M2: an abort's region whose only call is a primitive (list-sort) whose comparator aborts to the same tag: the
+  region runs at its prompt (§19.1), so the comparator's abort reaches that prompt"
+  []
+  (let [xs (u "xs") lst (u "lst")]
+    (end (cat* (gprims)
+               [(yield-cl) (const lst "(2 1)")
+                (closure "%cmp" ["%a" "%b"] [(abort-with "gen" [(const xs (q "x"))] xs)])
+                (op ["%r"] "dc.prompt" []
+                    [(block [] [(op [] "dc.abort" [] [(block [] [(call "%sr" "%sort" ["%cmp" lst]) (op [] "scf.yield" ["%sr"])])]
+                                    (at "tag" "gen"))])]
+                    (at "tag" "gen"))]
+               (show "%r")))))
+
+(defn- grid-late-nested
+  "queue 779, M1: CR7-OS7's shape through a same-tag prompt in the capture's region (the checker refuses it since 779): the
+  carrying abort lands inside the region, which returns normally; %k, boxed, is resumed after"
+  []
+  (end (cat* (gprims)
+             [(cell "%C")
+              (op ["%a"] "dc.prompt" []
+                  [(block [] (cat* [(op ["%s"] "dc.capture" []
+                                        [(block ["%kq"] [(op ["%q"] "dc.prompt" []
+                                                             [(block [] [(abort-with "gen" [(op ["%bx"] "obj.new" ["%kq"] nil (at "class" "box"))] "%bx")])]
+                                                             (at "tag" "gen"))
+                                                         (op ["%cs"] "place.cell-set" ["%C" "%q"])
+                                                         (op [] "scf.yield" ["%one"])])]
+                                        (at "shots" ":one" "tag" "gen"))]
+                                   (show "%s") [(op [] "scf.yield" ["%s"])]))]
+                  (at "tag" "gen"))]
+             (show "%a")
+             [(op ["%bb"] "place.cell-get" ["%C"]) (op ["%kl"] "obj.get" ["%bb"] nil (at "field" 0))
+              (op ["%r"] "dc.prompt" [] [(block [] [(op ["%x"] "dc.resume" ["%kl" "%two"] nil (at "tail" true)) (op [] "scf.yield" ["%x"])])]
+                  (at "tag" "gen"))]
+             (show "%r"))))
+
 (def ^:private grid
   [["try-wind" grid-try-wind] ["try-wind0" grid-try-wind0] ["guard" grid-guard] ["callcc" grid-callcc]
    ["inregion" grid-inregion] ["inregion-heap-prompt" grid-inregion-heap-prompt] ["inregion-nested" grid-inregion-nested]
    ["sort" grid-sort] ["late" grid-late] ["redrive" grid-redrive] ["twice" grid-twice] ["outer-abort" grid-outer-abort]
-   ["effect" grid-effect] ["consumer-wind" grid-consumer-wind] ["abort-resume" grid-abort-resume]])
+   ["effect" grid-effect] ["consumer-wind" grid-consumer-wind] ["abort-resume" grid-abort-resume]
+   ["w3-stale-wind" grid-w3-stale-wind] ["w3b-stale-yield" grid-w3b-stale-yield] ["w-inregion" grid-w-inregion]
+   ["plain-prim" grid-plain-prim] ["late-nested" grid-late-nested]])
 
 ;; ---- queue 748's pool and kill units (managed-sample's rows; managedrun's measure prints goroutines= and workers=)
 
@@ -706,6 +841,7 @@
                       "switch" [kind (unit-switch (n 1) depth)]
                       "enter" [kind (unit-enter (n 1) depth)]
                       "switchc" [kind (unit-switchc (n 1) depth)]
+                      "switchw" [kind (unit-switchw (n 1) depth)]
                       "mem" [kind (unit-mem (n 1) depth)]
                       "pool" [kind (unit-pool)]
                       "rr" [kind (unit-rr (n 1) (n 2) depth)]

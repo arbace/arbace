@@ -17,7 +17,9 @@
 // its frames: the heap route's retention of 704-4, before 711), no-pool (a new coroutine a prompt), pool-share (a pooled
 // worker's next region given the last region's coroutine), and queue 748's: drop-winds (a coroutine left by a panic leaves the
 // resumer's wind list: its afters skipped), cross-ok (a :one continuation captured in a Go primitive's callback resumed) or
-// kill-stop (a killed coroutine's worker stopped, the coroutines an abort passed through left suspended).
+// kill-stop (a killed coroutine's worker stopped, the coroutines an abort passed through left suspended); and queue 779's
+// leak-word (one word kept a heap resume: the retention rows' threshold must see it) and wind-up (si's wind exit restoring the
+// list its entry recorded: a resumed copy's exit restores a stale one).
 package main
 
 import (
@@ -100,6 +102,10 @@ func main() {
 		coremanaged.ControlCrossOK = true
 	case "kill-stop":
 		coremanaged.ControlKillStop = true
+	case "leak-word":
+		coremanaged.ControlLeakWord = true
+	case "wind-up":
+		scm.ControlWindUp = true
 	default:
 		fmt.Fprintf(os.Stderr, "managedrun: internal: MANAGEDRUN_CONTROL %s\n", c)
 		os.Exit(70)

@@ -5,6 +5,7 @@
 # next a prompt whose region resumes %k (tail), so one coroutine is one generator.
 #
 #   gen-core.py switch M        one generator, M round trips (a resume and a suspend each), timed in the unit
+#   gen-core.py switchw M       switch, the generator's body in a dc.wind, each next in a consumer's wind and handler (779)
 #   gen-core.py mem N           N generators started and left suspended at their first yield (measured before and after)
 #   gen-core.py enter M         M prompts of the one-shot tag whose region returns at once (a handler entered and left)
 #   gen-core.py rr N R          N generators live, R rounds over all of them (N*R round trips), the rounds timed in the unit
@@ -263,6 +264,43 @@ def unit_switchc(m, depth):
     return ops
 
 
+def windr(res, body_ops):
+    # res = dc.wind with empty before and after around body_ops (which end with core.return)
+    a, b = res + "b", res + "a"
+    return op([res], "dc.wind", [], [block([], [op([a], "core.undef", []), op([], "core.return", [a])]), block([], body_ops),
+                                     block([], [op([b], "core.undef", []), op([], "core.return", [b])])])
+
+
+def unit_switchw(m, depth):
+    # as switch, the generator's body inside its own dc.wind and each next inside a consumer's dc.wind and
+    # with-exception-handler: every resume rebases the generator's wind entry onto the consumer's list and the consumer's
+    # handler with it (queue 779, H2: a used :one continuation's wind list and handler stack let go)
+    ops = prelude(depth) + [prim("%weh", "with-exception-handler", [2, 2, "n"]), const("%M", str(m)),
+                            closure("%hdl", ["%e"], [op([], "core.return", ["%e"])]),
+                            op(["%first"], "dc.prompt", [], [block([], [
+                                windr("%sw", [call("%wz", "%dp", ["%depth"]), op([], "core.return", ["%wz"])]),
+                                op([], "scf.yield", ["%sw"])])], {"tag": "gen"})]
+    ops += [
+        op(["%loopc"], "place.cell", [], attrs={"unassigned": True}),
+        closure("%loop", ["%r", "%n"], [
+            call("%c", "%lt", ["%n", "%M"]),
+            iff("%out", "%c", [
+                closure("%th", [], nxt("%tr", "%r", "%a") + [op([], "core.return", ["%tr"])]),
+                windr("%r2", [call("%wh", "%weh", ["%hdl", "%th"]), op([], "core.return", ["%wh"])]),
+                call("%n2", "%plus", ["%n", "%one"]),
+                op(["%l"], "place.cell-get", ["%loopc"]),
+                call("%lz", "%l", ["%r2", "%n2"], tail=True),
+                op([], "scf.yield", ["%lz"]),
+            ], [call("%pmx", "%pm", []), op([], "scf.yield", ["%n"])]),
+            op([], "core.return", ["%out"]),
+        ]),
+        op(["%ls"], "place.cell-set", ["%loopc", "%loop"]),
+    ]
+    ops += [call("%pm0", "%pm", [])]
+    ops += timed([call("%res", "%loop", ["%first", "%zero"])], "%res")
+    return ops
+
+
 def unit_enter(m, depth):
     # M prompts of the one-shot tag whose region returns at once (no capture): a handler installed and left (OCaml's
     # match_with around a computation that performs nothing)
@@ -394,7 +432,7 @@ def unit_rr(n, rounds, depth):
 
 
 # --- queue 748's differential grid (gen-core.py grid NAME): every one-shot shape, run on the heap frames and on the
-# coroutines (bin/lib/core/managed-sample compares the two; test/core/kernel/oneshot-grid.txt holds each shape's outputs).
+# coroutines (bin/lib/core/managed-sample judges each against test/core/kernel/oneshot-grid.txt, its expected output).
 # Each unit prints one line and ends with %o7.
 
 _n = [0]
@@ -731,10 +769,95 @@ def grid_abort_resume():
     return end(ops)
 
 
+def windba(res, before, body_ops, after):
+    # res = dc.wind whose before and after display their labels
+    return op([res], "dc.wind", [], [block([], say(before) + undef_ret()), block([], body_ops), block([], say(after) + undef_ret())])
+
+
+def grid_w3_stale_wind():
+    # queue 779, H1: a generator started inside a wind X since left, resumed outside X, leaves its own wind G normally (its
+    # winds rebased onto the resumer's list), then the consumer aborts to an outer prompt: X's after must not run again
+    e = u("esc")
+    ops = gprims() + [yield_cl(),
+        windba("%first", "X<", [
+            op(["%g"], "dc.prompt", [], [block([], [
+                windba("%w", "g<", [call("%y1", "%yield", ["%one"]), op([], "core.return", ["%y1"])], ">g"),
+                op([], "scf.yield", ["%w"])])], {"tag": "gen"}),
+            op([], "core.return", ["%g"])], ">X"),
+        op(["%r"], "dc.prompt", [], [block([], gen_next("%nv", "%first") + show("%nv") +
+                                           [abort_with("exn", [const(e, q("esc"))], e)])], {"tag": "exn"}),
+    ] + show("%r")
+    return end(ops)
+
+
+def grid_w3b_stale_yield():
+    # queue 779, H1: the same, the generator yielding again after leaving G: the yield's abort must not run X's after
+    ops = gprims() + [yield_cl(),
+        windba("%first", "X<", [
+            op(["%g"], "dc.prompt", [], [block([], [
+                windba("%w", "g<", [call("%y1", "%yield", ["%one"]), op([], "core.return", ["%y1"])], ">g"),
+                call("%y2", "%yield", ["%two"]),
+                op([], "scf.yield", ["%y2"])])], {"tag": "gen"}),
+            op([], "core.return", ["%g"])], ">X"),
+    ] + gen_next("%nv", "%first") + [op(["%vv"], "obj.get", ["%nv"], attrs={"field": 1})] + show("%vv")
+    return end(ops)
+
+
+def grid_w_inregion():
+    # queue 779, H1: %k resumed (not in tail) in its capture's region with a wind between the capture and its prompt: the
+    # resumed copy leaves its wind normally; back in the region, still inside the wind, an abort to "exn" leaves it again
+    ops = gprims() + [
+        op(["%r"], "dc.prompt", [], [block([], [
+            op(["%pq"], "dc.prompt", [], [block([], [
+                windba("%w", "b", [
+                    op(["%c"], "dc.capture", [], [block(["%kq"], [op(["%x"], "dc.resume", ["%kq", "%one"])] + show("%x") +
+                                                                 [abort_with("exn", [], "%two")])],
+                       {"shots": ":one", "tag": "t"})] + show("%c") + [op([], "core.return", ["%c"])], "a"),
+                op([], "scf.yield", ["%w"])])], {"tag": "t"}),
+            op([], "scf.yield", ["%pq"])])], {"tag": "exn"}),
+    ] + show("%r")
+    return end(ops)
+
+
+def grid_plain_prim():
+    # queue 779, M2: an abort's region whose only call is a primitive (list-sort) whose comparator aborts to the same tag: the
+    # region runs at its prompt (§19.1), so the comparator's abort reaches that prompt
+    xs, lst = u("xs"), u("lst")
+    ops = gprims() + [yield_cl(), const(lst, "(2 1)"),
+        closure("%cmp", ["%a", "%b"], [abort_with("gen", [const(xs, q("x"))], xs)]),
+        op(["%r"], "dc.prompt", [], [block([], [
+            op([], "dc.abort", [], [block([], [call("%sr", "%sort", ["%cmp", lst]), op([], "scf.yield", ["%sr"])])],
+               {"tag": "gen"})])], {"tag": "gen"}),
+    ] + show("%r")
+    return end(ops)
+
+
+def grid_late_nested():
+    # queue 779, M1: CR7-OS7's shape through a same-tag prompt in the capture's region (the checker refuses it since 779):
+    # the carrying abort lands inside the region, which returns normally; %k, boxed, is resumed after
+    ops = gprims() + [
+        op(["%C"], "place.cell", [], attrs={"unassigned": True}),
+        op(["%a"], "dc.prompt", [], [block([], [
+            op(["%s"], "dc.capture", [], [block(["%kq"], [
+                op(["%q"], "dc.prompt", [], [block([], [
+                    abort_with("gen", [op(["%bx"], "obj.new", ["%kq"], attrs={"class": "box"})], "%bx")])], {"tag": "gen"}),
+                op(["%cs"], "place.cell-set", ["%C", "%q"]),
+                op([], "scf.yield", ["%one"])])], {"shots": ":one", "tag": "gen"})] + show("%s") +
+            [op([], "scf.yield", ["%s"])])], {"tag": "gen"}),
+    ] + show("%a") + [
+        op(["%bb"], "place.cell-get", ["%C"]), op(["%kl"], "obj.get", ["%bb"], attrs={"field": 0}),
+        op(["%r"], "dc.prompt", [], [block([], [op(["%x"], "dc.resume", ["%kl", "%two"], attrs={"tail": True}),
+                                                 op([], "scf.yield", ["%x"])])], {"tag": "gen"}),
+    ] + show("%r")
+    return end(ops)
+
+
 GRID = {"try-wind": grid_try_wind, "try-wind0": grid_try_wind0, "guard": grid_guard, "callcc": grid_callcc,
         "inregion": grid_inregion, "inregion-heap-prompt": grid_inregion_heap_prompt, "inregion-nested": grid_inregion_nested,
         "sort": grid_sort, "late": grid_late, "redrive": grid_redrive, "twice": grid_twice, "outer-abort": grid_outer_abort,
-        "effect": grid_effect, "consumer-wind": grid_consumer_wind, "abort-resume": grid_abort_resume}
+        "effect": grid_effect, "consumer-wind": grid_consumer_wind, "abort-resume": grid_abort_resume,
+        "w3-stale-wind": grid_w3_stale_wind, "w3b-stale-yield": grid_w3b_stale_yield, "w-inregion": grid_w_inregion,
+        "plain-prim": grid_plain_prim, "late-nested": grid_late_nested}
 
 
 # --- queue 748's pool and kill units (managed-sample's rows; managedrun's measure prints goroutines= and workers=)
@@ -817,6 +940,8 @@ def main():
         body = unit_switch(int(a[1]), depth)
     elif kind == "enter":
         body = unit_enter(int(a[1]), depth)
+    elif kind == "switchw":
+        body = unit_switchw(int(a[1]), depth)
     elif kind == "switchc":
         body = unit_switchc(int(a[1]), depth)
     elif kind == "mem":

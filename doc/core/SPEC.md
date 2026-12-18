@@ -3426,8 +3426,11 @@ every operation live in both, in the same block in both, keeps its order against
 
 - **`:shots` is an attribute of `dc.capture`** (D4), required. A `:one` continuation is **linear**: its `%k` is used exactly
   once, as `dc.resume`'s first operand, in the capture's own region, not under an `obj.closure`, a `lazy.thunk` or a loop
-  (any of which could run the use twice or let it escape). The checker refuses any other use ("its continuation escapes");
-  a `:one` continuation that escapes anyway at run time (through a crop's primitive) traps on its second resume (CR7-C5).
+  (any of which could run the use twice or let it escape), or carried out by a `dc.abort` to the capture's own tag (a
+  suspend, CR7-E4) that no `dc.prompt` of the tag inside the region catches (queue 779: an abort caught there carries nothing
+  out, the region returns, CR7-OS7's shape). The checker refuses any other use ("its continuation escapes", "... inside its
+  region catches"); a `:one` continuation that escapes anyway at run time (through a crop's primitive) traps on its second
+  resume (CR7-C5).
 - **Compiled, one-shot** runs on Go's coroutines through the public `iter.Pull` (704-1, the user 2026-12-18: the compiled
   route stays iter.Pull's), as jsi's generators do (go/arbace/js/rt/coro.ae): the prompt's region is the pulled sequence's body
   on its own coroutine, a capture-then-abort (a suspend) its `yield`, a resume its `next`, the coroutine released by `stop` (its
@@ -3447,7 +3450,11 @@ every operation live in both, in the same block in both, keeps its order against
   frames, a used `:one` continuation's frames let go (CR7-OS1), its second resume still a trap. On arm64 (queue 735's
   interleaved runs, CPU time under a loaded host): a round trip 0.52 µs with one live fiber and 0.65 µs among 100,000 (the
   coroutines: 0.64 and 1.56 µs), **616 B a suspended continuation with nothing between prompt and capture and 3.8 KB at 20
-  core frames** (the coroutines: 10.0 and 37.8 KB), a handler entered and left 0.13 µs (0.48 µs). The coroutines run in the
+  core frames** (the coroutines: 10.0 and 37.8 KB), a handler entered and left 0.13 µs (0.48 µs). A resume copies the
+  segment between the prompt and the capture (`copySeg`), and a `:one` capture walks it for a primitive's callback, so **a
+  round trip grows with the frames suspended**: about 26 ns a frame on the heap frames, 10-16 ns on the coroutines (whose
+  capture walks them too), 0.5 µs at depth 0, 3.3 µs at 100 frames, 26 µs at 1,000 and 0.26-0.35 ms at 10,000 (the
+  coroutines: 0.6, 1.2, 10-16 µs and 0.16-0.19 ms; queue 779, §19.8). The coroutines run in the
   evaluator only when asked (`managedrun --one-shot coro`): the compiled route's model, its pool's checks
   (`bin/core-kernel managed-sample`) and its measure; their pool (CR7-OS2) serves the compiled route alone (CR7-OS4).
 - **Compiled, multi-shot** runs as `arbace.scheme.aot` runs `call/cc` today: a non-tail call's continuation a function of the
@@ -3760,10 +3767,12 @@ and the frames' reads (`run`, `get`: 30 %) and the allocations of a call's frame
 `SI_TIMEOUT` as bin/si's).
 
 **Bounds.** The heap route's rebasing copies the winds and handlers a resumed segment carries onto the resumer's (§19.3's
-composable resume): a `dc.wind` inside such a segment, left normally after the resume, restores the list its frame recorded
-(the capture's), not the copy; Scheme's lowering resumes only at its prompt (no rebase), and no crop lowers that shape yet. A
-one-shot continuation is resumed into the frames its abort left from: resumed after its capture's region returned, or across
-a Go primitive's callback, it traps. A capture across a Go primitive's callback stays si's refused class on both routes. A
+composable resume); a `dc.wind` inside such a segment, left normally after the resume, leaves the list's top entry, the copy
+(since queue 779's H1: it restored the list its frame recorded, the capture's, and so ran an after of the capture's again or
+dropped the resumer's winds). A one-shot continuation is resumed into the frames its abort left from: resumed across a Go
+primitive's callback it traps on both routes; resumed after its capture's region returned it traps on the coroutines and is
+reinstated on the heap frames (CR7-OS7, a route difference the checker's refusals keep out of the lowerings; queue 779's L1).
+A capture across a Go primitive's callback stays si's refused class on both routes. A
 one-shot continuation whose coroutine ended (an escape left it, or it was stopped) traps when resumed. A `:multi` generator
 built on a prompt a next (no crop lowers one: Scheme's captures reach the form's prompt) keeps every resumed frame while it
 lives on the heap route, since its continuations are never used up (CR7-OS1's bound). The evaluator runs
@@ -3796,7 +3805,8 @@ operations no lowering emits yet are refused ("the evaluator has no step for ...
 **DECISION CR7-E4: a one-shot continuation carried out by an abort.** §19.3's linearity rule asks that `%k` be used once, by
 a resume, in the capture's own region; a suspend (a yield: §19.1's dc/suspend) hands `%k` out through an abort to its tag.
 - (a) **The checker admits a use under a `dc.abort` to the capture's own tag**, the one resume then counted at run time
-  (CR7-C5's trap).
+  (CR7-C5's trap); since queue 779, with no `dc.prompt` of the tag between the capture and the abort (one inside the region
+  catches the abort: nothing is carried out).
 - (b) A suspend as an operation of its own (`dc.suspend`), the checker's rule unchanged.
 - *Recommended: (a)*: the shape is §19.1's own, and the trap catches what the checker cannot see. Carried: (a)
   (`arbace.kernel.control`'s `capture-problems`).
@@ -4031,7 +4041,9 @@ compiled route stays iter.Pull's), and **CR7-OS3 (b)**, the retention and pool c
 **The route.** coremanaged's loader keeps the tags every capture of which is `:one` as `Unit.OneShotTags` and leaves
 `Unit.CoroTags`, the tags run on the coroutines, empty: every `dc.prompt`, capture, abort and resume of the evaluator runs on
 si's heap frames, as the `:multi` tags did (§19.3). Why the heap: since queue 711's fix (CR7-OS1) it keeps nothing a resume,
-and it is cheaper on every row of 704's measure (below); a suspended continuation is a list of heap frames, never a Go stack.
+and it is cheaper on every row of 704's measure (below), each measured with nothing between the prompt and the capture; at
+depth its round trip grows faster than the coroutines' (queue 779's M3: 26 against 13 µs at 1,000 frames, §19.3); a
+suspended continuation is a list of heap frames, never a Go stack.
 `coro.ae` and its pool stay as the compiled route's model: `managedrun --one-shot coro` (and the probe's) puts the one-shot
 tags on the coroutines; `--one-shot heap` is the default, any other value refused (status 70). The other evaluators already
 keep a one-shot suspension on the heap or refuse it: Python's yield on the core (corepy, §26.9) is pyi's kept frame, a
@@ -4086,7 +4098,9 @@ bin/core-kernel managed-sample`, in `:crops`' `:shared`) runs it.
 **Bounds.** The two routes differ where a `:one` continuation outlives its capture's region (its `%k` stored, the region
 returned normally, the continuation resumed later): the heap frames reinstate the frames the region already returned through
 (`#<void>` above), the coroutines trap (the coroutine has ended). The checker refuses the shape (the continuation escapes,
-§19.3); only a crop's primitive could carry `%k` out (CR7-OS7). The heap route allocates more a round trip (1,072 B against
+§19.3; and since queue 779, the continuation carried by an abort that a prompt of its tag inside the region catches, which
+it accepted before: the grid's `late-nested`, heap 1122 and the coroutines' trap); only a crop's primitive could carry `%k`
+out (CR7-OS7). The heap route allocates more a round trip (1,072 B against
 824 B, 20 objects against 17) and holds none of it.
 
 **DECISION CR7-OS4: the coroutine route once the evaluator is on the heap.**
@@ -4116,7 +4130,8 @@ hand).
 
 **DECISION CR7-OS7: a `:one` continuation resumed after its capture's region returned.** The heap route reinstates it, the
 coroutines trap (Bounds).
-- (a) **Recorded as a bound**: the checker refuses the shape; no lowering emits it.
+- (a) **Recorded as a bound**: the checker refuses the shape (`%k` stored, or, since queue 779, carried by an abort a
+  same-tag prompt in the region catches); no lowering emits it.
 - (b) The heap route traps too: a frame pushed under a `:one` capture's region marks the continuation used when the region
   returns (a frame more a capture).
 - *Recommended: (a)*; (b) the remedy if a crop's lowering meets the shape. Carried: (a).
@@ -4126,7 +4141,8 @@ coroutines trap (Bounds).
 Queue 748 answers the review of 711 (1 HIGH, 3 MEDIUM, 4 LOW) and puts the two routes side by side: **the differential
 grid**, `tools/oneshot/gen-core.py grid NAME`, one unit a shape, each run with `--one-shot heap` and `--one-shot coro`, its
 outputs in `test/core/kernel/oneshot-grid.txt`; managed-sample's rows require every shape's two routes to agree, or a
-`differs` line naming the route difference stated here. Before is 6f043f085's evaluator (07:01:50Z), after this branch's
+`differs` line naming the route difference stated here (since queue 779, each route the shape's expected output by the
+semantics, or its stated difference: below). Before is 6f043f085's evaluator (07:01:50Z), after this branch's
 (07:06:20Z and 07:12:07Z, managed-sample's rows 07:12:20Z-07:12:25Z, 43 judged, 0 failed); the last two shapes were added at
 e5d9a9710, their "before" that commit's evaluator:
 
@@ -4174,7 +4190,7 @@ e5d9a9710, their "before" that commit's evaluator:
   heap frames run it above the prompt's frame (so an abort or yield within it reaches the same tag's prompt: call/cc's shape,
   an abort whose region resumes a continuation); the coroutines ran it on the resumer's frames, the prompt gone, so a
   generator resumed from it found no prompt for its next yield. Fixed: on the coroutines a region that may reach a prompt (a
-  call or a control operation, `plainRegion`) runs as a new prompt of the tag (one tail resume: coroPrompt's fast path, no
+  call or a control operation, `plainRegion`; since queue 779 a primitive's application too) runs as a new prompt of the tag (one tail resume: coroPrompt's fast path, no
   coroutine taken), a plain one (a yield's record) as before. Control: the grid's `abort-resume` (before: "z", then "no
   prompt tagged "gen"").
 - **LOW, the pool and kill.** A kill (a handler's prompt taking an abort with nothing to resume) stopped the worker, so each
@@ -4234,6 +4250,110 @@ above the inner, which a coroutine cannot (iter.Pull does not nest a running cor
   evaluator could never match.
 - (c) The heap frames re-enter the primitive: its Go frames are gone.
 - *Recommended: (a)*. Carried: (a); `:multi` stays si's (Bounds).
+
+#### The review of 748 (queue 779, 2026-12-18, branch oneshot-routes-748-1218 from b4750769b, this host: arm64, light runs)
+
+Queue 779 answers the review of 748 (2 HIGH, 3 MEDIUM, 1 other, 6 LOW) and gives **the grid its expected outputs**: each
+shape's output written from the semantics (§19.1's composable continuations, §19.3's refusals), not copied from either route,
+as an `expect` line of `test/core/kernel/oneshot-grid.txt`; a `differs` line now names the route, its decision and that
+route's output. Every route must give the expected output or its stated difference, so a shape both routes get wrong fails.
+Before is b4750769b's evaluator (the same build the review measured), after this branch's.
+
+**The findings, each with its row or control** (each failing at b4750769b; managed-sample's run of this branch's rows with
+b4750769b's managedrun, 13:19:03Z: 75 judged, 9 failed, the ones below; this branch's, 13:18:41Z-13:18:49Z: 75 judged, 0
+failed):
+- **H1, a wind's normal exit restored a stale list.** si's `DynamicWind` (`go/arbace/scm/eval.ae`) pushed an exit frame that
+  set the wind list to the `Up` its entry recorded; the heap frames' composable resume and the coroutines put a resumed
+  segment's winds on the resumer's list (rebased copies), so leaving the wind after a resume restored the capture's list: an
+  after already run ran again, or the resumer's winds were dropped. Fixed: the exit pops the list's top entry (`W = W.Up`:
+  `w` itself, or its copy on the resumer's list), as the review's mut4; si's own programs never rebase, so their list's top
+  is always `w` and nothing of theirs changes (the si suites below, unchanged). Rows: the grid's `w3-stale-wind` (heap before:
+  `X<g<>g>Xg<>g#<void>>Xesc`, the after `>X` again), `w3b-stale-yield` (both routes before: `...>X2`) and `w-inregion` (both
+  routes before: `bb1a12`, the after `a` once short). Control: `MANAGEDRUN_CONTROL=wind-up` (si's `ControlWindUp`, the exit
+  as before) and `w3b-stale-yield` must differ on each route (found: `X<g<>g>Xg<>g>X2`).
+- **H2, a used `:one` continuation kept its winds and handlers.** `resumeK` and `resumeRunning` let a used continuation's
+  frames go (CR7-OS1) but kept `dk.w`, `dk.h` and the coroutines' `pw`, `ph`: closures over the resumer's frames, so the chain
+  of every resume stayed live (472 B a resume on the heap frames, 624 B on the coroutines, with a wind and a handler around
+  the yield and the resume). Fixed: `releaseUsed` (`go/arbace/coremanaged/run.ae`) clears all six after the rebase, on the
+  heap frames' resume, the in-region resume and `coroAbort`. Rows: `gen_core.ae switchw` (the switch unit, the generator's
+  body inside a wind, each next inside the consumer's wind and a `with-exception-handler`), retained on both routes: before
+  472.0 and 624.0 B a resume, after 0.0 and 0.1 B; its keep-used control on the heap frames 1,096 B, found.
+- **The threshold (the review's L5).** The flat rows' 16 B would pass a leak of one pointer a resume (8 B). Now under 4 B;
+  control: `MANAGEDRUN_CONTROL=leak-word` (one word appended a heap resume) on the switch unit must not be flat (found: 8.9 B).
+  The flat rows measure 0.0-0.1 B.
+- **M1, the checker accepted `late-nested`.** `capture-problems` (`arbace/kernel/control.ae`) admitted a `:one` continuation
+  under any `dc.abort` to its tag, even one inside a `dc.prompt` of the same tag within the capture's region: that prompt
+  catches the abort, the region returns, and the continuation resumed later is CR7-OS7's shape (heap 1122, the coroutines'
+  trap). Fixed: the uses' ancestors are read outward from the capture, and an abort to the tag counts only with no prompt of
+  the tag before it; one under such a prompt is refused ("... carried by an abort to "t" that a dc.prompt of "t" inside its
+  region catches (CR7-OS7)"). Controls in `bin/core-kernel control` (13 judged): `carried-out` (the abort through a prompt of
+  another tag: accepted) and `carried-caught` (the same under a prompt of `t`: refused). The grid's `late-nested` runs the shape
+  (expected `1122`, the coroutines' `differs` line CR7-OS7). §19.3, CR7-E4, CR7-OS7 and its Bounds corrected.
+- **M2, a primitive's region counted as plain.** `plainRegion` (`go/arbace/coremanaged/coro.ae`) let a `kPrim` step (and a
+  fused primitive in an operand) through, so on the coroutines an abort's region calling `list-sort` ran on the resumer's
+  frames with its prompt gone, and the comparator's abort to the same tag found no prompt. Fixed: plainRegion is now a list
+  of the steps that neither call nor raise, and a fused operand is plain only as a read, a constant, a closure made or
+  `obj.eq`. Row: the grid's `plain-prim` (coroutines before: the trap "no prompt tagged "gen"").
+- **M3, the round trip at depth.** 735's "cheaper on every row" held at depth 0 only. `copySeg` copies the resumed segment
+  on every heap resume, and every `:one` capture walks it (`crossesCallback`) on both routes. `gen_core.ae switch M --depth D`
+  (the generator under D non-tail frames, resumed M times), three runs each at 13:19:34Z-13:19:37Z (load 2.4-2.7, the host
+  shared with other agents), the evaluator of this branch:
+
+| D | M | heap: a round trip | coroutines: a round trip | peak RSS, heap / coroutines |
+|---|---|---|---|---|
+| 0 | 10,000 | 0.48-0.55 µs | 0.60-0.64 µs | 21 / 17-19 MB |
+| 100 | 10,000 | 3.2-3.9 µs | 1.1-1.3 µs | 124-128 / 17-19 MB |
+| 1,000 | 10,000 | 26.8-27.8 µs | 12.9-15.3 µs | 282-307 / 17-19 MB |
+| 10,000 | 2,000 | 259-351 µs | 162-185 µs | 295-325 / 13 MB |
+
+  b4750769b's at 0 and 1,000 (13:19:49Z, and interleaved with this branch's at 13:20): heap 0.49-0.54 and 23.9-25.0 µs, the
+  coroutines 0.58-0.61 and 10.4-14.2 µs; this branch's coroutines at 1,000 ranged 9.4-15.7 µs over six runs, the same
+  collections (5) as b4750769b's: the host's noise, no change. So a heap round trip costs about 26 ns a suspended frame, the
+  coroutines' 10-16 ns (§19.3 states it). The heap route stays the evaluator's (CR7-OS4): the lowerings' generators suspend
+  shallow (Python's and OCaml's at their prompt); a deep suspension is the shape where the compiled route's coroutines win.
+- **L1** (the evaluator's Bounds claimed a continuation resumed after its region returned traps): rewritten for the two
+  routes. **L2, the dropped coroutines.** The coroutine model keeps a suspended coroutine whose continuation was dropped until
+  the run ends (the review's `dropped`: 10,000 generators, +19.7 MB heap and +82 MB stack, 10,001 goroutines; the heap
+  frames +16 B in all). Stated as the model's bound: the compiled route releases one by `runtime.AddCleanup` (§19.3), the
+  evaluator's model does not, and the evaluator's default route (the heap frames) keeps nothing. **L3**: gen_core.ae's numbers
+  are Java longs (its header states it; RETAIN_M, POOL_N and KILL_N must be plain digits). **L4**: the no-python test states
+  its scope (the units) and checks the rest of the step statically: bin/si, managed-build and managed-sample name python on no
+  line but a comment. **L5**: the threshold, above. **L6**: noted (no change).
+
+**The grid's expected outputs** (`expect` lines; status 0 unless given; `|` a line's end):
+
+| Shape | Expected | At b4750769b | Now |
+|---|---|---|---|
+| try-wind | cleanup cleanup boom caught | both | both |
+| try-wind0 | cleanup boom0 caught | both | both |
+| guard | cleanup cleanup boom | both | both |
+| callcc | cleanup cleanup out | both | both |
+| inregion | 3 | both | both |
+| inregion-heap-prompt | 23 | both | both |
+| inregion-nested | 23 | heap; coroutines CR7-OS8's trap | the same |
+| sort | `y`, status 72, the trap "captured inside a Go primitive's callback" | both | both |
+| late | `1 #<void>` | heap; coroutines CR7-OS7's trap | the same |
+| redrive | `101 102` | heap; coroutines CR7-OS7's trap | the same |
+| twice | `#<void>`, status 72, "resumed twice" | both | both |
+| outer-abort | ccx | both | both |
+| effect | 6 | both | both |
+| consumer-wind | `gg2ag#<void>` | both | both |
+| abort-resume | `z2z`, status 72, "resumed twice" | both | both |
+| w3-stale-wind (779) | `X<g<>g>Xg<>g#<void>esc` | coroutines; heap wrong | both |
+| w3b-stale-yield (779) | `X<g<>g>Xg<>g2` | **both wrong** (`...>X2`) | both |
+| w-inregion (779) | `bb1a1a2` | **both wrong** (`bb1a12`) | both |
+| plain-prim (779) | `x` | heap; coroutines wrong (no prompt) | both |
+| late-nested (779) | 1122 | heap; coroutines CR7-OS7's trap | the same |
+
+**Checks** (this host, GOMAXPROCS 4): `bin/si light` and the light si checks after H1 (13:21:57Z-13:23:35Z): `bin/si unit`
+(only arm64's known TestNumberCases, 675), `test --si` 61 of 64 (3 known, 0 failing), `check --only essential-check.txt` 47
+of 50 (0 failing), `r7rs` 1,234 of 1,234, `srfi` 1,231 checks, `corpora controls-test`, `check --aot --only
+essential-aot.txt` 14 of 14 the same compiled; `bin/core-kernel scheme-sample` 11/0, `check` 46 controls 0 failed,
+`control` 13/0, `python-sample` 29/0, and CR7's Scheme slices on the evaluator (`scheme --run`: check's every fifth 9 of 10,
+0 failing; srfi's every third 569 checks; r7rs 1,234) (13:23:44Z-13:24:29Z). The gate's 35 one-shot runs (the review's
+`.tmp/779/ms` units on both routes and the Scheme sample) byte for byte b4750769b's (13:24:40Z); the new grid's 40 runs
+differ from b4750769b's exactly on the six route cells above. gen_core.ae against gen-core.py (`python3 -I`, a comparator
+only): 195 of 196 inputs the same (13:21:41Z; the other, `--depth 2 --depth 3`, is the review's known malformed case).
 
 ## 20. CR8: the boundary dialect, and bzip2's bridge rewritten on it
 

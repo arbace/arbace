@@ -3,9 +3,11 @@
 # queue 748, the fourth merge rehearsal's finding): a python3 (and python) stand-in first on PATH, recording each call and
 # exiting 99, then bin/lib/core/managed-sample --units-only, the part of the step that ran python3 before (the controls'
 # mutations of managed-oneshot.core, and tools/oneshot/gen-core.py's units, now tools/oneshot/gen_core.ae's on stage 0): it
-# must make every unit (4 mutated samples, 7 one-shot units, one per grid shape) with no call recorded. Its control: the
-# stand-in itself, called once, must be recorded and exit 99. The rest of the step (bin/si light, the managed-build, the runs)
-# never ran python3. Seconds, no build. Usage: test/gate/managed-sample-nopython-test.bash
+# must make every unit (4 mutated samples, 8 one-shot units, one per grid shape) with no call recorded. Its control: the
+# stand-in itself, called once, must be recorded and exit 99. Its scope (queue 779, L4): the units, the one part that ran
+# python3; the rest of the step (bin/si light, the managed-build, the runs: a build and a minute, too heavy for gate-tests) is
+# held by a static check instead: bin/si, bin/lib/core/managed-build and bin/lib/core/managed-sample name python on no line
+# but a comment. Seconds, no build. Usage: test/gate/managed-sample-nopython-test.bash
 # needs: exe (gen_core.ae on stage 0)
 set -u
 here=$(cd "$(dirname "$0")/../.." && pwd)
@@ -33,11 +35,17 @@ if [ "$n" = 0 ]; then ok "managed-sample --units-only: no python3 call"
 else no "managed-sample --units-only: $n python3 calls: $(head -3 "$t/calls" | tr '\n' ';')"; fi
 g=$( [ -s "$t/work/grid-names" ] && wc -w < "$t/work/grid-names" || echo 0)
 made=0
-for f in twice no-after force-value set-immutable retain-switch retain-switchc pool poolmax killpool passthru lastco \
+for f in twice no-after force-value set-immutable retain-switch retain-switchc retain-switchw pool poolmax killpool passthru lastco \
          $( [ -s "$t/work/grid-names" ] && sed 's/[^ ][^ ]*/grid-&/g' "$t/work/grid-names"); do
   [ -s "$t/work/$f.core" ] && made=$((made + 1))
 done
-if [ $rc = 0 ] && [ "$g" -gt 0 ] && [ $made = $((11 + g)) ]; then ok "managed-sample --units-only: status 0, $made units (11 and $g grid shapes)"
-else no "managed-sample --units-only: status $rc, $made units of $((11 + g)) ($(tail -2 "$t/out" | tr '\n' ' '))"; fi
+if [ $rc = 0 ] && [ "$g" -gt 0 ] && [ $made = $((12 + g)) ]; then ok "managed-sample --units-only: status 0, $made units (12 and $g grid shapes)"
+else no "managed-sample --units-only: status $rc, $made units of $((12 + g)) ($(tail -2 "$t/out" | tr '\n' ' '))"; fi
+# the rest of the step, statically: no line but a comment names python in the scripts it runs
+for f in bin/si bin/lib/core/managed-build bin/lib/core/managed-sample; do
+  l=$(grep -n -i 'python' "$here/$f" | grep -v '^[0-9]*:[[:space:]]*#' | head -1)
+  if [ -z "$l" ]; then ok "$f: python named on no line but a comment"
+  else no "$f: python named outside a comment: $(cut -c1-120 <<< "$l")"; fi
+done
 [ $bad = 0 ] && echo "managed-sample-nopython-test: passed" || echo "managed-sample-nopython-test: $bad failed"
 [ $bad = 0 ]

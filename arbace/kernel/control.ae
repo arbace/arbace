@@ -128,6 +128,18 @@
                           (uses v (region-ops o) (conj anc o))))
           xs))
 
+(defn- carrier
+  "How the ancestors anc (outermost first) of a :one continuation's use carry it out to its capture's prompt (tag): :abort, an
+  abort to the tag with no prompt of the tag between it and the capture; :caught, the first such abort under a prompt of the
+  tag inside the capture's region (the abort lands there, the region goes on: CR7-OS7's shape, queue 779 M1); nil, none"
+  [anc tag]
+  (loop [xs anc]
+    (when-let [x (first xs)]
+      (cond (and (= 'dc.prompt (k/op-name x)) (= (:tag (attrs x)) tag))
+            (when (some #(and (= 'dc.abort (k/op-name %)) (= (:tag (attrs %)) tag)) (rest xs)) :caught)
+            (and (= 'dc.abort (k/op-name x)) (= (:tag (attrs x)) tag)) :abort
+            :else (recur (rest xs))))))
+
 (defn capture-problems [unit]
   (for [[_ o] (k/all-ops (filter k/op? (:forms unit))) :when (= 'dc.capture (k/op-name o))
         :let [a (attrs o) sh (:shots a)]
@@ -144,9 +156,14 @@
                       (some #(escape-ops (k/op-name %)) anc)
                       [(str (nm-id o) " :shots :one: its continuation " kv " escapes: used under " (nm-id (first (filter #(escape-ops (k/op-name %)) anc))))]
                       ;; CR7-E4 (§19.8): the suspend, the continuation carried out by an abort to the capture's own tag (a
-                      ;; yield's, §19.1), its one resume then counted at run time (CR7-C5's trap)
+                      ;; yield's, §19.1), its one resume then counted at run time (CR7-C5's trap); an abort that a prompt
+                      ;; of the tag inside the region catches carries nothing out (queue 779, M1: the region returns, and
+                      ;; the continuation resumed after it is CR7-OS7's shape, where the routes differ)
+                      (= :caught (carrier anc (:tag a)))
+                      [(str (nm-id o) " :shots :one: its continuation " kv " is carried by an abort to " (pr-str (:tag a))
+                            " that a dc.prompt of " (pr-str (:tag a)) " inside its region catches (CR7-OS7)")]
                       (not (or (and (= 'dc.resume (k/op-name u)) (= kv (first (nth u 3))))
-                               (some #(and (= 'dc.abort (k/op-name %)) (= (:tag (attrs %)) (:tag a))) anc)))
+                               (= :abort (carrier anc (:tag a)))))
                       [(str (nm-id o) " :shots :one: its continuation " kv " is used by " (nm-id u) ", not resumed nor carried out by an abort to " (pr-str (:tag a)))]
                       :else nil)))]
     p))
@@ -194,6 +211,14 @@
           ds (str/replace-first t "(op [%y] dc.resume [%k %x] :id 8)" "(op [%y] dc.resume [%k %x] :id 8)\n            (op [%z] dc.resume [%k %y] :id 12)") "used 2 times"]
          ["one-shot-escapes" "a one-shot continuation captured by a closure"
           ds (-> t (str/replace-first "(op [%y] dc.resume [%k %x] :id 8)" "(op [%y] obj.closure [] :regions [\n              (region\n                (block nil [] :id 13\n                  (op [%w] dc.resume [%k %x] :id 14)\n                  (op [] core.return [%w] :id 15)\n                )\n              )\n            ] :attrs {:clauses [[0 false]]} :id 8)")) "escapes"]
+         ;; queue 779, M1: the continuation carried by an abort to "t" out of the region (a prompt of another tag between):
+         ;; accepted; the same abort under a prompt of "t" inside the region, which catches it: refused
+         ["carried-out" "a one-shot continuation carried by an abort to its tag through a prompt of another tag: accepted"
+          ds (-> t (str/replace-first "{:next-id 16" "{:next-id 18")
+                 (str/replace-first "(op [%y] dc.resume [%k %x] :id 8)" "(op [%y] dc.prompt [] :regions [\n              (region\n                (block nil [] :id 13\n                  (op [] dc.abort [] :regions [\n                    (region\n                      (block nil [] :id 14\n                        (op [%w] obj.new [%k] :attrs {:class \"box\"} :id 15)\n                        (op [] scf.yield [%w] :id 16)\n                      )\n                    )\n                  ] :attrs {:tag \"t\"} :id 17)\n                )\n              )\n            ] :attrs {:tag \"u\"} :id 8)")) nil]
+         ["carried-caught" "a one-shot continuation carried by an abort that a prompt of its tag inside its region catches"
+          ds (-> t (str/replace-first "{:next-id 16" "{:next-id 18")
+                 (str/replace-first "(op [%y] dc.resume [%k %x] :id 8)" "(op [%y] dc.prompt [] :regions [\n              (region\n                (block nil [] :id 13\n                  (op [] dc.abort [] :regions [\n                    (region\n                      (block nil [] :id 14\n                        (op [%w] obj.new [%k] :attrs {:class \"box\"} :id 15)\n                        (op [] scf.yield [%w] :id 16)\n                      )\n                    )\n                  ] :attrs {:tag \"t\"} :id 17)\n                )\n              )\n            ] :attrs {:tag \"t\"} :id 8)")) "inside its region catches"]
          ["undefined" "an operation no table defines" ds (str/replace-first t "obj.eq" "obj.eqx") "no operation of the core's tables"]]]
     (vec (concat
            [[:tables "marks" (empty? mp) (if (empty? mp) (str (count tables) " tables, every definition marked") (first mp))]

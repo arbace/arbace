@@ -12,20 +12,22 @@
 # Scheme sample run with the re-entrant force's first value overwritten (R7RS's rule broken: the output differs).
 #
 # The one-shot rows (queue 735, CR7-OS3 (b), the user 2026-12-18: tools/oneshot's retain and pool checks in the gate), units of
-# tools/oneshot/gen-core.py made here, managedrun's measure on (MANAGEDRUN_MEASURE=1: the live heap after two collections, an
-# "M heap=" line at the loop's start and end). Retention (704-4, CR7-OS1): one generator resumed RETAIN_M times (default
-# 100,000) while it lives keeps the live heap flat (under 16 B a resume) on the evaluator's route (no flag: the heap frames),
-# its cell variant, the coroutines (--one-shot coro), and gen.sps (si's call/cc generator) lowered onto the core; the heap rows'
-# controls bring 704-4's bug back (MANAGEDRUN_CONTROL=keep-used: a used :one continuation keeps its frames) and must retain
-# (over 256 B a resume). The pool (704-3, CR7-OS2): gen-core.py's pool unit on the coroutines, pooled and not (no-pool), prints
-# 1, 3, 0 and traps on the ended region's continuation; its control (pool-share) must not. The evaluator's route (704-1 (b)):
-# the pool unit with no flag runs on the heap frames (the ended region's continuation reinstated: 1, 3, 0, #<void>, status 0),
-# told apart from the coroutines' trap.
+# tools/oneshot/gen-core.py made here, managedrun's measure on (MANAGEDRUN_MEASURE=1: the live heap after two collections, an "M
+# heap=" line at the loop's start and end). Retention (704-4, CR7-OS1): one generator resumed RETAIN_M times (default 100,000)
+# while it lives keeps the live heap flat (under 4 B a resume, queue 779's L5: one word a resume fails, the control leak-word)
+# on the evaluator's route (no flag: the heap frames), its cell variant, its wind and handler variant (switchw, queue 779's H2:
+# a used continuation's winds and handlers let go) on both routes, the coroutines (--one-shot coro), and gen.sps (si's call/cc
+# generator) lowered onto the core; the heap rows' controls bring 704-4's bug back (MANAGEDRUN_CONTROL=keep-used: a used :one
+# continuation keeps its frames) and must retain (over 256 B a resume). The pool (704-3, CR7-OS2): gen-core.py's pool unit on
+# the coroutines, pooled and not (no-pool), prints 1, 3, 0 and traps on the ended region's continuation; its control
+# (pool-share) must not. The evaluator's route (704-1 (b)): the pool unit with no flag runs on the heap frames (the ended
+# region's continuation reinstated: 1, 3, 0, #<void>, status 0), told apart from the coroutines' trap.
 #
 # Queue 748's rows: the differential grid (gen-core.py grid: every one-shot shape on both routes, test/core/kernel/
-# oneshot-grid.txt, the routes agreeing but for the differences §19.8 states) with its controls (drop-winds, cross-ok); the
-# pool's stop past 64 (poolmax); kill's worker pooled and the coroutines an abort passed through killed (killpool, passthru),
-# their control kill-stop; an ended region's value let go (lastco). Exit 1 on a failure.
+# oneshot-grid.txt: each shape's expected output by the semantics, queue 779's, or a route difference §19.8 states) with its
+# controls (drop-winds, cross-ok, and 779's wind-up); the pool's stop past 64 (poolmax); kill's worker pooled and the coroutines
+# an abort passed through killed (killpool, passthru), their control kill-stop; an ended region's value let go (lastco). Exit 1
+# on a failure.
 #
 # No host python3 at check time (CLAUDE.md, the crops' contract): the one-shot units are gen-core.py's as
 # tools/oneshot/gen_core.ae makes them on stage 0 (byte for byte the same; gen-core.py stays for tools/oneshot's probes), and
@@ -53,7 +55,8 @@ units() { # the controls' mutated samples and the one-shot units (gen_core.ae, o
   mutate set-immutable '(op [%st] obj.set [%pt %nine] :attrs {:field 1}' '(op [%st] obj.set [%pt %nine] :attrs {:field 0}' "$k/managed-oneshot.core" ||
     return 1
   local a g; arbace_tool "$gen" grid > "$w/grid-names" && [ -s "$w/grid-names" ] || return 1
-  a=(--to "$w/retain-switch.core" switch "$rm" --to "$w/retain-switchc.core" switchc "$rm" --to "$w/pool.core" pool
+  a=(--to "$w/retain-switch.core" switch "$rm" --to "$w/retain-switchc.core" switchc "$rm"
+     --to "$w/retain-switchw.core" switchw "$rm" --to "$w/pool.core" pool
      --to "$w/poolmax.core" poolmax "$pn" --to "$w/killpool.core" killpool "$kn" --to "$w/passthru.core" passthru "$kn"
      --to "$w/lastco.core" lastco 1000000)
   for g in $(cat "$w/grid-names"); do a+=(--to "$w/grid-$g.core" grid "$g"); done
@@ -124,13 +127,17 @@ mrun() { # NAME CONTROL -- managedrun args: the run with the measure on, $w/NAME
 kept() { # NAME: bytes kept a resume (the live heap at the loop's end less at its start, over RETAIN_M), or "-"
   awk -v m="$rm" '/^M heap=/ { sub(/^M heap=/, ""); h[n++] = $1 + 0 } END { if (n < 2) print "-"; else printf "%.1f\n", (h[1] - h[0]) / m }' "$w/$1.err"
 }
-retain() { # NAME CONTROL WANT(flat|keep) WHAT -- managedrun args
+# flat: under 4 B a resume (queue 779, L5: one word, 8 B, kept a resume must fail; the control leak-word keeps one)
+retain() { # NAME CONTROL WANT(flat|keep|word) WHAT -- managedrun args
   local nm=$1 c=$2 want=$3 what=$4 rc b; shift 4
   rc=$(mrun "$nm" "$c" "$@"); b=$(kept "$nm")
   if [ "$rc" != 0 ] || [ "$b" = - ]; then bad "$what: status $rc, $(head -c 200 "$w/$nm.err")"; return; fi
   if [ "$want" = flat ]; then
-    if awk -v b="$b" 'BEGIN { exit !(b < 16) }'; then ok "$what: $b B kept a resume over $rm resumes (flat: under 16)"
-    else bad "$what: $b B kept a resume over $rm resumes (not flat: 16 or more)"; fi
+    if awk -v b="$b" 'BEGIN { exit !(b < 4) }'; then ok "$what: $b B kept a resume over $rm resumes (flat: under 4)"
+    else bad "$what: $b B kept a resume over $rm resumes (not flat: 4 or more)"; fi
+  elif [ "$want" = word ]; then
+    if awk -v b="$b" 'BEGIN { exit !(b >= 4) }'; then ok "control $what: found, $b B kept a resume over $rm resumes (not flat)"
+    else bad "control $what: not found, $b B kept a resume (the flat rows would not see one word a resume)"; fi
   elif awk -v b="$b" 'BEGIN { exit !(b > 256) }'; then ok "control $what: found, $b B kept a resume over $rm resumes (704-4's retention)"
   else bad "control $what: not found, $b B kept a resume (the row would not see 704-4's retention)"; fi
 }
@@ -138,6 +145,10 @@ retain retain-heap '' flat "retention, the evaluator's route (the heap frames): 
 retain retain-heap-keep keep-used keep "the heap route's used :one continuations keep their frames (keep-used): gen-core.py switch" "$w/retain-switch.core" x
 retain retain-cell '' flat "retention, the heap frames, the record in a cell: gen-core.py switchc" "$w/retain-switchc.core" x
 retain retain-cell-keep keep-used keep "the heap route's used :one continuations keep their frames (keep-used): gen-core.py switchc" "$w/retain-switchc.core" x
+retain retain-heap-word leak-word word "one word kept a heap resume (leak-word): gen-core.py switch" "$w/retain-switch.core" x
+retain retain-wind '' flat "retention, the heap frames, a wind and a handler around the yield and the resume (queue 779, H2): gen-core.py switchw" "$w/retain-switchw.core" x
+retain retain-wind-keep keep-used keep "the heap route's used :one continuations keep their frames (keep-used): gen-core.py switchw" "$w/retain-switchw.core" x
+retain retain-wind-coro '' flat "retention, iter.Pull's coroutines, a wind and a handler (queue 779, H2): gen-core.py switchw" --one-shot coro "$w/retain-switchw.core" x
 retain retain-coro '' flat "retention, iter.Pull's coroutines (--one-shot coro): gen-core.py switch" --one-shot coro "$w/retain-switch.core" x
 retain retain-scheme '' flat "retention, gen.sps (si's call/cc generator) lowered onto the core (:multi)" --pp "$pp" --lib "$root/scheme/lib" "$w/gen.core" gen.sps switch 1 "$rm" 0
 pool() { # NAME CONTROL -- managedrun args: the run's stdout and stderr in one line
@@ -156,34 +167,41 @@ got=$(pool route '' "$w/pool.core" x)
 if [ "$got" = "1|3|0|#<void>|" ] && [ "$got" != "$(pool route-coro '' --one-shot coro "$w/pool.core" x)" ]; then
   ok "the evaluator's route is the heap frames (704-1 (b)): the pool unit without --one-shot gives $got, the coroutines trap"
 else bad "the evaluator's route: the pool unit without --one-shot gives $got, not the heap frames' 1|3|0|#<void>|"; fi
-# queue 748's differential grid: every one-shot shape on both routes, each line as test/core/kernel/oneshot-grid.txt has it;
-# a shape whose routes differ must be one of its "differs" lines (a route difference §19.8 states), any other must agree
-grid() { # NAME ROUTE CONTROL: the grid's line of a run
+# queue 748's differential grid with queue 779's expected outputs: every one-shot shape on both routes, each route's output
+# (status, stdout, stderr's first line) the shape's "expect" line in test/core/kernel/oneshot-grid.txt, or that route's
+# "differs" line (a route difference §19.8 states); so a shape both routes get wrong fails, and one where they differ
+# unstated fails on the route that is wrong
+grid() { # NAME ROUTE CONTROL: the run's status, stdout and stderr's first line, tab separated
   (cd "$k" && MANAGEDRUN_CONTROL=$3 timeout 120 "$mr" --one-shot "$2" "$w/grid-$1.core" x > "$w/grid-$1.$2.out" 2> "$w/grid-$1.$2.err" < /dev/null)
-  printf '%s\t%s\t%s\t%s\t%s\n' "$1" "$2" $? "$(tr '\n' '|' < "$w/grid-$1.$2.out")" "$(head -1 "$w/grid-$1.$2.err")"
+  printf '%s\t%s\t%s\n' $? "$(tr '\n' '|' < "$w/grid-$1.$2.out")" "$(head -1 "$w/grid-$1.$2.err")"
 }
-gk=$k/oneshot-grid.txt; : > "$w/oneshot-grid.got"
+gk=$k/oneshot-grid.txt
+want() { # NAME ROUTE: the output the grid's file wants, and the decision when it is a stated difference
+  local d; d=$(awk -F'\t' -v g="$1" -v r="$2" '$1 == "differs" && $2 == g && $3 == r { print $4 "\t" $5 "\t" $6 "\t" $7 }' "$gk")
+  if [ -n "$d" ]; then printf '%s\n' "$d"
+  else awk -F'\t' -v g="$1" '$1 == "expect" && $2 == g { print "-\t" $3 "\t" $4 "\t" $5 }' "$gk"; fi
+}
+[ "$(awk -F'\t' '$1 == "expect" { print $2 }' "$gk" | sort | tr '\n' ' ')" = "$(tr ' ' '\n' < "$w/grid-names" | grep . | sort | tr '\n' ' ')" ] \
+  && ok "the grid's file: an expected output for each of the $(wc -w < "$w/grid-names") shapes" \
+  || bad "the grid's file: its expected outputs are not the grid's shapes ($gk)"
 for g in $(cat "$w/grid-names"); do
   [ -s "$w/grid-$g.core" ] || { bad "gen_core.ae grid $g failed"; continue; }
-  h=$(grid "$g" heap '') c=$(grid "$g" coro '')
-  printf '%s\n%s\n' "$h" "$c" >> "$w/oneshot-grid.got"
-  if [ "$h" != "$(grep -F "$g	heap	" "$gk")" ] || [ "$c" != "$(grep -F "$g	coro	" "$gk")" ]; then
-    bad "the grid's $g: heap $(cut -f3- <<< "$h" | tr '\t' ' '), coro $(cut -f3- <<< "$c" | tr '\t' ' '), not $gk's"; continue
-  fi
-  d=$(awk -v g="$g" '$1 == "differs" && $2 == g { print $3 }' "$gk")
-  if [ "$(cut -f3- <<< "$h")" = "$(cut -f3- <<< "$c")" ]; then
-    if [ -z "$d" ]; then ok "the grid's $g: the routes agree: $(cut -f3- <<< "$h" | tr '\t' ' ')"
-    else bad "the grid's $g: the routes agree, yet $gk states a difference ($d)"; fi
-  elif [ -n "$d" ]; then ok "the grid's $g: a route difference, $d: heap $(cut -f3,4 <<< "$h" | tr '\t' ' '), coro $(cut -f3- <<< "$c" | tr '\t' ' ')"
-  else bad "the grid's $g: the routes differ, no difference stated: heap $(cut -f3- <<< "$h"), coro $(cut -f3- <<< "$c")"; fi
+  for r in heap coro; do
+    got=$(grid "$g" $r '') wt=$(want "$g" $r); d=${wt%%$'\t'*}
+    if [ -z "$wt" ]; then bad "the grid's $g ($r): no expected output in $gk"
+    elif [ "$got" = "${wt#*$'\t'}" ] && [ "$d" = - ]; then ok "the grid's $g ($r): as expected, $(tr '\t' ' ' <<< "$got")"
+    elif [ "$got" = "${wt#*$'\t'}" ]; then ok "the grid's $g ($r): the route difference $d, $(tr '\t' ' ' <<< "$got")"
+    else bad "the grid's $g ($r): $(tr '\t' ' ' <<< "$got"), not $([ "$d" = - ] && echo expected || echo "$d's") $(cut -f2- <<< "$wt" | tr '\t' ' ')"; fi
+  done
 done
 # the grid's controls, each to be found: the review's HIGH 1 brought back (drop-winds: a coroutine left by an abort to a try
-# prompt skips its wind's after) and MEDIUM 3 (cross-ok: a yield in list-sort's comparator resumed, the heap frames' stale
-# barrier skipped)
-for cc in "try-wind coro drop-winds" "sort heap cross-ok"; do
+# prompt skips its wind's after), MEDIUM 3 (cross-ok: a yield in list-sort's comparator resumed, the heap frames' stale
+# barrier skipped), and 779's H1 (wind-up: si's wind exit restores the list its entry recorded, so a resumed copy's exit
+# restores a stale list: X's after again on both routes)
+for cc in "try-wind coro drop-winds" "sort heap cross-ok" "w3b-stale-yield heap wind-up" "w3b-stale-yield coro wind-up"; do
   set -- $cc
-  got=$(grid "$1" "$2" "$3")
-  if [ "$got" != "$(grep -F "$1	$2	" "$gk")" ]; then ok "control $3 ($1 on $2): found, $(cut -f3- <<< "$got" | tr '\t' ' ')"
+  got=$(grid "$1" "$2" "$3") wt=$(want "$1" "$2")
+  if [ "$got" != "${wt#*$'\t'}" ]; then ok "control $3 ($1 on $2): found, $(tr '\t' ' ' <<< "$got")"
   else bad "control $3 ($1 on $2): not found"; fi
 done
 # the pool's stop past 64 and kill (queue 748): POOL_N generators suspended at once, then ended: 64 workers pooled (65
