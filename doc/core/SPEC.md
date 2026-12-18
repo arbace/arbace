@@ -3404,6 +3404,14 @@ static), unchanged (`bound`: 18 judged, 0 failed).
 Review 783's M1 (the cap and a text-encoded `.aeb`) is corrected first: §16.15's sentence and `arbace.kernel/indent-cap`'s
 docstring, and the decision below. CR6-Q-D4 (b), review 783's L1 and L2 follow in this section.
 
+**The sample of one name in several translation units** (review 783's L1; `test/core/kernel/c-statics/a.c` to `d.c`, built
+without musl in two orders, `c-statics.nodes` (a, b, c, d) and `c-statics-rev.nodes` (d, c, b, a), `CI_NO_MUSL=1 bin/ci nodes`;
+no host toolchain at the check): three internal `xdigits`, two of the same bytes; a static function `xdigits`; an internal
+`shared` beside an external one; two internal `count`s and a block-scope `count`; a static `twice` of two bodies; a
+`static inline bits` in three files. 43 commands. `units sample`'s `c-statics` row raises both, splits them, links them back
+to the raised unit and lowers them per unit and links them to the node text (`link-commands`), byte for byte, the names met
+again (`[NAME K]`, then) among them.
+
 **DECISION CR6-Q-D8: a text-encoded `.aeb` across the cap (review 783's M1; for the user, (b) recommended and carried).** The
 cap changes `print-unit`'s text, and `arbace.kernel.enc/encode-text` keeps each unit's layer, its text against `print-unit`'s.
 Shown by review 783's probe (scratch, rerun by the VM): base's `scheme-sample.core` encoded with the printer before the cap (no
