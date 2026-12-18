@@ -111,10 +111,11 @@
 #                                         (native-sample with each trap's argument and the three benchmarks, k, b and f); the controls (an
 #                                         operation out of the template set, a word the decoder refuses, a mul made an add,
 #                                         back edges without their poll); CR12-P9's probe (a GC beside a native loop, with
-#                                         the poll and without). --decode-only (amd64's, on any host, §17): the images
-#                                         checked by flatrun --native-check (x86i's decoder, the whitelist, the boundary
-#                                         set, the polls) and the polls' bytes, with the check's controls; and the
-#                                         templates' test (queue 745): every form amd64.ae can emit, from its source, checked
+#                                         the poll and without). --decode-only (on any host, §17): the images checked by
+#                                         flatrun --native-check (amd64: x86i's decoder, the whitelist, the boundary set,
+#                                         the polls, and the polls' bytes; arm64: a64i's decoder, the whitelist, the polls),
+#                                         with the check's controls; and the templates' test (queue 745, arm64's queue 756):
+#                                         every form ISA.ae can emit, from its source, checked
 #        bin/core-kernel native [--only LIST] [--corpus C,...] [--cstruct]
 #                                         C's run corpora's programs built and raised as flat's (--cstruct: CR4a's lowering's,
 #                                         each program judged by cstruct's judge and its lowered node program raised by CR2),
@@ -678,8 +679,12 @@ EOF2
 # btc, the indirect jump
 native_amd64_heads=(MOV64rm MOV64mr LEA64r MULSDrr_Int CVTTSD2SI64rr_Int CVTSI642SDrr_Int CVTSD2SSrr_Int CVTSS2SDrr_Int UCOMISDrr
                     MOVSDrm MOVSDmr IDIV64r DIV64r DEC64r SHL64ri SAR64ri BTC64ri8 IMUL64rr MOVSX64rr32 MOVZX32rm8 JMP64r)
+# arm64's (queue 756, --decode-only): a word of each of these heads in native-sample's image, its lowest bit flipped (a register
+# field), its form kept
+native_arm64_heads=(ldr str mul stp ldp fmul fcvtzs scvtf fcvt adc sbcs umulh sbfx ngc cneg clz bfi ubfx)
 
-# run_native_decode ISA: the native pilot's static half for an ISA this host may not run (CR12-A8, A9; BACKEND-PILOT.md §17):
+# run_native_decode ISA: the native pilot's static half for an ISA this host may not run (CR12-A8, A9; BACKEND-PILOT.md §17;
+# arm64's, queue 756: its images, the templates' test and the controls a check refuses, a64i's decoder, the whitelist, the polls):
 # native-sample's, c-sample's and native-oob's images emitted for ISA, every function checked by flatrun --native-check (amd64:
 # x86i's decoder over each instruction, its length and the matcher's text the image records, the whitelist, the boundary set,
 # the back edges' and native entries' polls), the polls' exact bytes counted from the image; the controls, each refused by its
@@ -687,8 +692,8 @@ native_amd64_heads=(MOV64rm MOV64mr LEA64r MULSDrr_Int CVTTSD2SI64rr_Int CVTSI64
 # poll, the native entries without theirs, a store below RSP (the red zone Go does not have), a write of R14; and the
 # semantic control (an add made a sub in bytes and text) taken by the check (the judge's, on the ISA's host)
 run_native_decode() {
-  local isa=$1 dir=$root/test/core/kernel nw=$work/native-decode n=0 bad=0 f r why hd st
-  [ "$isa" = amd64 ] || { echo "core-kernel native-sample --decode-only: amd64's alone (arm64's check runs with its runs)" >&2; return 2; }
+  local isa=$1 dir=$root/test/core/kernel nw=$work/native-decode n=0 bad=0 f r why hd st heads
+  case $isa in amd64|arm64) ;; *) echo "core-kernel native-sample --decode-only: amd64 or arm64" >&2; return 2 ;; esac
   "$root/bin/lib/core/flat-build" --ensure >&2 || return 1
   rm -rf "$nw"; mkdir -p "$nw"
   for f in c-sample native-sample native-oob; do
@@ -698,24 +703,35 @@ run_native_decode() {
     else echo "   FAIL $f: $(grep -m3 $'\trefused\t' <<< "$r" | tr '\n' ' ')"; bad=$((bad + 1)); fi
   done
   # the polls' exact bytes (CR12-A3 (a)): a back edge's dec r13 (49 ff cd), jne rel32 (0f 85), mov eax, imm32 (b8), ret (c3);
-  # a native entry's the same, its jne over the yield (0f 85 06 00 00 00)
-  for f in c-sample native-sample native-oob; do
+  # a native entry's the same, its jne over the yield (0f 85 06 00 00 00) (arm64's polls: checkPolls's, over the forms)
+  [ $isa = amd64 ] && for f in c-sample native-sample native-oob; do
     r=$(awk '$1 == "i" { h[NR] = $3 } END { for (k in h) if (h[k] == "49ffcd") { p++; if (h[k+1] ~ /^0f85........$/ && h[k+2] ~ /^b8........$/ && h[k+3] == "c3") ok++; if (h[k+1] == "0f8506000000") e++ } print p + 0, ok + 0, e + 0 }' "$nw/$f.img")
     n=$((n + 1)); set -- $r
     if [ "$1" -gt 0 ] && [ "$1" = "$2" ]; then echo "   ok   polls $f: $1 polls, each 49ffcd 0f85.rel32 b8.imm32 c3 ($3 of them native entries' 0f8506000000)"
     else echo "   FAIL polls $f: $1 dec r13, $2 with the poll's bytes"; bad=$((bad + 1)); fi
   done
-  # the templates' test (queue 745): every instruction form arbace/kernel/native/amd64.ae can emit, enumerated from its source
-  # (arbace.kernel.native templates), one function each, checked as an image: none refused but its controls, each by its own
-  # rule (the red-zone's and write-r14's templates by the ABI's, control-name's pushq by the whitelist's names)
-  arbace_tool -m arbace.kernel.native templates "$root/arbace/kernel/native/amd64.ae" "$nw/templates.img" > "$nw/templates.log" \
+  # the templates' test (queue 745; arm64's, queue 756): every instruction form arbace/kernel/native/ISA.ae can emit,
+  # enumerated from its source (arbace.kernel.native templates), one function each, checked as an image: none refused but its
+  # controls, each by its own rule (amd64: the red-zone's and write-r14's templates by the ABI's, control-name's pushq by the
+  # whitelist's names; arm64: control-name's svc by the names, control-x18, -x28, -x30 and -sp by the registers kept); on
+  # arm64 the whitelist (check_a64.ae's a64Allowed) is the forms' names exactly: none missing, none dead
+  arbace_tool -m arbace.kernel.native templates "$root/arbace/kernel/native/$isa.ae" "$nw/templates.img" --isa $isa > "$nw/templates.log" \
     || { cat "$nw/templates.log"; return 1; }
   r=$("$flat_exe" --native-check "$nw/templates.img"); n=$((n + 1))
-  why=$(awk -F'\t' '$3 == "refused" && !(($2 == "control-name" && $4 ~ /^whitelist: .*: PUSH64r is not a template.s instruction$/) || ($2 ~ /^control-L/ && $4 ~ /^whitelist: .* names (RSP|R14) /))' <<< "$r")
+  local nctl=3 names= wl= dead= missing=
+  if [ $isa = amd64 ]; then
+    why=$(awk -F'\t' '$3 == "refused" && !(($2 == "control-name" && $4 ~ /^whitelist: .*: PUSH64r is not a template.s instruction$/) || ($2 ~ /^control-L/ && $4 ~ /^whitelist: .* names (RSP|R14) /))' <<< "$r")
+  else
+    nctl=5
+    why=$(awk -F'\t' '$3 == "refused" && !(($2 == "control-name" && $4 ~ /^whitelist: .*: svc is not a template.s instruction$/) || ($2 ~ /^control-(x18|x28|x30|sp)$/ && index($4, "names " substr($2, 9) " ") > 0 && $4 ~ /^whitelist: /))' <<< "$r")
+    names=$(sed -n 's/^names: //p' "$nw/templates.log" | tr ' ' '\n' | LC_ALL=C sort)
+    wl=$(awk '/} a64Allowed$/ { on = 1; next } on && /^$/ { exit } on' "$root/go/arbace/coreflat/check_a64.ae" | grep -o '\["[^"]*" true\]' | cut -d'"' -f2 | LC_ALL=C sort)
+    dead=$(LC_ALL=C comm -23 <(echo "$wl") <(echo "$names") | paste -sd' '); missing=$(LC_ALL=C comm -13 <(echo "$wl") <(echo "$names") | paste -sd' ')
+  fi
   f=$(grep -c '^fn .* control-' "$nw/templates.img"); st=$(grep -c $'\tcontrol-[^\t]*\trefused\t' <<< "$r")
-  if [ -z "$why" ] && [ "$f" = 3 ] && [ "$st" = 3 ]; then
-    echo "   ok   templates: $(sed 's/^core.kernel native templates (amd64): //' "$nw/templates.log"), each decoded and in the whitelist; its 3 controls refused by their rules"
-  else echo "   FAIL templates: $(head -3 <<< "$why" | cut -f2,4 | tr '\t\n' '  ')($st of $f controls refused) $(tail -1 <<< "$r" | cut -c1-80)"; bad=$((bad + 1)); fi
+  if [ -z "$why" ] && [ "$f" = $nctl ] && [ "$st" = $nctl ] && [ -z "$dead$missing" ]; then
+    echo "   ok   templates: $(head -1 "$nw/templates.log" | sed 's/^core.kernel native templates ([a-z0-9]*): //'), each decoded and in the whitelist$( [ $isa = arm64 ] && echo " ($(wc -l <<< "$wl") names, each among the forms)"); its $nctl controls refused by their rules"
+  else echo "   FAIL templates: $(head -3 <<< "$why" | cut -f2,4 | tr '\t\n' '  ')($st of $f controls refused)$( [ -n "$missing" ] && echo " names not in the whitelist: $missing;")$( [ -n "$dead" ] && echo " dead entries: $dead;") $(tail -1 <<< "$r" | cut -c1-80)"; bad=$((bad + 1)); fi
   # ctl IMAGE KIND PATTERN: IMAGE's check must refuse, every refusal's reason matching PATTERN
   ctl() {
     local img=$1 kind=$2 pat=$3 out
@@ -727,16 +743,31 @@ run_native_decode() {
   }
   arbace_tool -m arbace.kernel.native mutate word "$nw/native-sample.img" "$nw/word.img" > /dev/null || return 1
   ctl "$nw/word.img" wrong-word '^decode: '
-  for hd in "${native_amd64_heads[@]}"; do
+  # a word of each of these templates' heads changed (arm64: native_arm64_heads, a64i's decoder takes a word that is not its
+  # form's lowering for none of them)
+  if [ $isa = amd64 ]; then heads=("${native_amd64_heads[@]}"); else heads=("${native_arm64_heads[@]}"); fi
+  for hd in "${heads[@]}"; do
     arbace_tool -m arbace.kernel.native mutate "word:$hd" "$nw/native-sample.img" "$nw/word-$hd.img" > /dev/null || return 1
-    ctl "$nw/word-$hd.img" "wrong-word ($hd)" "^decode: .*$hd "
+    if [ $isa = amd64 ]; then ctl "$nw/word-$hd.img" "wrong-word ($hd)" "^decode: .*$hd "; else ctl "$nw/word-$hd.img" "wrong-word ($hd)" "^decode: .*[(]$hd "; fi
   done
-  arbace_tool -m arbace.kernel.native mutate boundary "$nw/native-sample.img" "$nw/boundary.img" > /dev/null || return 1
-  ctl "$nw/boundary.img" boundary '^boundary: .*not an instruction.s start'
+  if [ $isa = amd64 ]; then
+    arbace_tool -m arbace.kernel.native mutate boundary "$nw/native-sample.img" "$nw/boundary.img" > /dev/null || return 1
+    ctl "$nw/boundary.img" boundary '^boundary: .*not an instruction.s start'
+  fi
   arbace_tool -m arbace.kernel.native emit "$dir/native-sample.core" "$nw/nopoll.img" --isa $isa --no-poll > /dev/null || return 1
-  ctl "$nw/nopoll.img" no-poll '^poll: instruction .* without its poll'
+  ctl "$nw/nopoll.img" no-poll '^poll: (instruction|word) .* without its poll'
   arbace_tool -m arbace.kernel.native emit "$dir/native-sample.core" "$nw/noentry.img" --isa $isa --no-entry-poll > /dev/null || return 1
   ctl "$nw/noentry.img" no-entry-poll '^poll: the native entry'
+  if [ $isa = arm64 ]; then
+    # the semantic control (BACKEND-PILOT.md §11): a mul made an add in word and form, taken by the check (its run the judge's)
+    arbace_tool -m arbace.kernel.native mutate semantic "$nw/native-sample.img" "$nw/semantic.img" > /dev/null || return 1
+    r=$("$flat_exe" --native-check "$nw/semantic.img"); st=$?; n=$((n + 1))
+    if [ $st = 0 ] && ! grep -q $'\trefused\t' <<< "$r" && ! cmp -s "$nw/semantic.img" "$nw/native-sample.img"; then
+      echo "   ok   control mul-add: taken by the check (a well-formed word, its form's; its run is the judge's): $(diff "$nw/native-sample.img" "$nw/semantic.img" | grep '^>' | cut -c3-90)"
+    else echo "   FAIL control mul-add: $(grep -m1 $'\trefused\t' <<< "$r")"; bad=$((bad + 1)); fi
+    echo "core.kernel native decode ($isa): $(grep -c '^w ' "$nw/native-sample.img") words of native-sample, $(grep -c '^w ' "$nw/c-sample.img") of c-sample, $(grep -c '^w ' "$nw/native-oob.img") of native-oob; $n judged, $bad failed"
+    [ $bad = 0 ]; return
+  fi
   arbace_tool -m arbace.kernel.native emit "$dir/native-sample.core" "$nw/redzone.img" --isa $isa --red-zone > /dev/null || return 1
   ctl "$nw/redzone.img" red-zone '^whitelist: .* names RSP'
   arbace_tool -m arbace.kernel.native emit "$dir/native-sample.core" "$nw/r14.img" --isa $isa --write-r14 > /dev/null || return 1

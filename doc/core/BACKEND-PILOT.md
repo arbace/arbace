@@ -1207,6 +1207,19 @@ templates, and a `pushq`). At 745: 253 sites, 882 forms, each name of x86Allowed
 127-bit type on arm64) no longer use checked arithmetic, which threw. native-sample gains fill6, copy200, bits63 and
 wmask127, with the edges row.
 
+**Queue 756** (745's method on arm64). arm64's check had no whitelist: checkWords compared each word's a64i decode with its
+form's lowering, so any instruction a64i decodes passed (svc, bl, msr, a write of x28 or sp: the templates row's controls,
+all five taken at 08:50 UTC before the change). check_a64.go now has one, as amd64's: `a64Allowed`, the forms' names (78:
+the integer, float and branch templates, each b.COND by its condition), and `a64Kept`, the registers no template names
+(x18, x28, x29, x30, sp, in both widths), judged after the decode at a function's first entry and by `--native-check`. The
+enumeration is one engine for both ISAs (`arbace.kernel.native.templates`; amd64's image byte for byte 745's, its lines
+apart), arm64's half in `arbace.kernel.native.arm64-templates` (its tables and constants read from the namespace, a local
+function called in a form evaluated, mem-access!'s float register taken from its callers): 334 sites, 12349 forms, 4803
+encodable, each decoded and in the whitelist; the whitelist is the forms' names exactly (the row fails on a name missing
+or a dead entry). `native-sample --isa arm64 --decode-only` runs on any host: the images, the templates row with its five
+controls (svc by the names, x18, x28, x30 and sp by the registers), a word changed (one of 18 heads too), the polls left
+out, and the mul made an add (taken).
+
 ### 17.4 Decisions (CR12-A13 to CR12-A19; none ruled; each carried as recommended)
 
 > **CR12-A13. The wide class in amd64's first set.** (a) Every wide operation its step on amd64 (refused by its template,
