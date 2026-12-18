@@ -4965,6 +4965,7 @@ live-frame, and three controls of its own, each found and each moving a test's v
 | arbace.repl | 15, 2 (reflective-field: source-fn, pst) | 15, 0 | 15 | 525 (437 + 88 + 0) | 525 | 7 tests, 22 pass (record 7, 22, 0, 0), the same | 7 of 7, live-frame found | 3 of 3 |
 | arbace.xml | 16, 0 | 16, 0 | 16 | 1,269 (1,217 + 52 + 0) | 1,269 | not run here: upstream's clojure_xml.clj (1 test) parses, class host-lacks | 7 of 7, live-frame found | 3 of 3 |
 | arbace.test.tap | 12, 0 | 7, 5 | 12 | 451 (373 + 78 + 0) | 451 | no test file (upstream's tap.clj tests clojure.core's tap>) | 7 of 7, live-frame found | 3 of 3 |
+| arbace.test.junit | 28, 0 | 20, 8 | 28 | 4,999 (4,832 + 167 + 0) | 3,677, and 1,322 class stack | no test file upstream | 7 of 7, live-frame found | 3 of 3 |
 
 - **arbace.data** (its target `diff` in the loop probes): the two protocols' extensions (`extend` of nil and Object,
   `extend-protocol` of Set, List, Map) are the run's effects on its own protocols, probed implementation by implementation
@@ -5026,6 +5027,13 @@ live-frame, and three controls of its own, each found and each moving a test's v
   trace the check's own) as `[data]` (`method-arglists`), and with what it counts. Its controls: print-tap-pass's "ok" made
   "OK" (72), print-diagnostics' `(= :pass (:type data))` made `:fail` (8: a passing report whose actual value is a
   throwable), print-tap-diagnostic's split at \n made at a space (196).
+- **arbace.test.junit** (its target `package-class`): its fns `set!` and read `*depth*` and `*var-context*`, which
+  with-junit-output binds; each probe now runs with the bindings its namespace's macro makes (`probe-bindings-of`, the
+  runtime's dynamic vars, made anew each probe), so they print rather than fail. `junit-report`'s eight methods are effects,
+  probed with `report-maps`. message-el prints `at: FILE:LINE` from `file-position 5`, a frame of the stack the probe runs on
+  (the evaluator's on the core): 1,322 probes are equal once it is taken out, class `stack` (CR9-37's, the pattern added).
+  Its controls: escape-xml-map's entities lt and gt swapped (17), package-class's lastIndexOf made indexOf (38; c2j reaches
+  it by reflection, CR9-36, so the method's name is a Reflector call's constant), test-name's reverse made seq (2).
 
 ### 21.15 Decisions phase 4 adds (CR9-42 on), not taken: what is built carries the recommended option
 

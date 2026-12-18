@@ -97,6 +97,14 @@
       (str/replace t #"(__|--)([0-9]+)" (fn [[_ sep d]] (str sep (id d)))))
     t)))
 
+(def ^:dynamic *probe-bindings*
+  "By namespace checked: the dynamic vars (the runtime's, CR9-37) a probe runs with, as the namespace's macro binds them
+  (arbace.test.junit's *depth* and *var-context*, which its fns set! and read): {VAR-NAME VALUE}, made anew each probe."
+  {})
+
+(defn- probe-bindings []
+  (into {} (for [[nm v] *probe-bindings*] [(find-var (symbol nm)) v])))
+
 (defn- outcome
   "f applied to args: its result's canonical text, or its exception's, with what it printed (*out*, *err* and arbace.test's
   *test-out*), what it counted (arbace.test's *report-counters*, bound to a fresh ref of the initial counts), and the state of
@@ -110,7 +118,7 @@
         init (some-> (get tvars '*initial-report-counters*) deref)
         c (when counters (ref init))
         ;; *in* an empty reader of its own (CR9-42): a probe reads no stdin (arbace.edn/read of no argument reads *in*)
-        r (with-bindings (cond-> {#'*out* w #'*err* w #'*in* (arbace.lang.LineNumberingPushbackReader. (java.io.StringReader. ""))}
+        r (with-bindings (cond-> (merge (probe-bindings) {#'*out* w #'*err* w #'*in* (arbace.lang.LineNumberingPushbackReader. (java.io.StringReader. ""))})
                            tout (assoc tout w) counters (assoc counters c))
             (try (canon (apply f made)) (catch Throwable t (canon t))))
         o (str w)
@@ -368,6 +376,10 @@
    [["ok-text" "print-tap-pass's \"ok\" made \"OK\"" ":datum \"\\\"ok\\\"\"" ":datum \"\\\"OK\\\"\""]
     ["pass-test" "print-diagnostics' (= :pass (:type data)) made :fail" ":datum \":pass\"" ":datum \":fail\""]
     ["split-lines" "print-tap-diagnostic's split at \\n made at a space" ":datum \"\\\"\\\\n\\\"\"" ":datum \"\\\" \\\"\""]]
+   "arbace.test.junit"
+   [["escape-lt-gt" "escape-xml-map's entities lt and gt swapped" ":datum \"[apos lt gt quot amp]\"" ":datum \"[apos gt lt quot amp]\""]
+    ["last-index" "package-class's reflective lastIndexOf made indexOf (its name a Reflector call's constant)" ":datum \"\\\"lastIndexOf\\\"\"" ":datum \"\\\"indexOf\\\"\""]
+    ["reverse-seq" "test-name's reverse made seq" "{:name \"arbace.core/reverse\"}" "{:name \"arbace.core/seq\"}"]]
    "arbace.walk"
    [["pre-post-swapped" "prewalk's and postwalk's roots swapped" [":name \"arbace.walk/prewalk\"" ":name \"arbace.walk/postwalk\""]]
     ["record-test" "walk's IRecord test made IMapEntry" "{:class \"arbace.lang.IRecord\"}" "{:class \"arbace.lang.IMapEntry\"}"]
@@ -542,7 +554,8 @@
 (def method-arglists
   {"arbace.core/print-method" '([x writer]) "arbace.core/print-dup" '([x writer]) "arbace.test/report" '([m])
    "arbace.test/assert-expr" '([msg form]) "arbace.test/use-fixtures" '([fixture-type & args])
-   "arbace.java.io/do-copy" '([input output opts]) "arbace.test.tap/tap-report" '([data])})
+   "arbace.java.io/do-copy" '([input output opts]) "arbace.test.tap/tap-report" '([data])
+   "arbace.test.junit/junit-report" '([m])})
 
 (defn- arglists-of
   "[ARGLISTS MACRO?] of probe target nm: a var's :arglists, a multimethod's or its method's method-arglists, a protocol
@@ -585,6 +598,8 @@
       (str/replace #"\[[\w$.#<>-]+ [\w$#<>-]+ \\\"[^\"\\]*\\\" -?\d+\]" "[frame]")
       (str/replace #"(\[frame\](\\n|\s)*)+" "[frames]")
       (str/replace #"\(\w+\.ae:-?\d+\)" "(FILE:LINE)")
+      ;; arbace.test.junit's message-el: its "at: FILE:LINE" from file-position
+      (str/replace #"at: [\w.$-]*:-?\d+" "at: FILE:LINE")
       (str/replace #"PersistentVector\(java\.lang\.String:\"\w+\.ae\" I -?\d+\)" "PersistentVector(FILE LINE)")
       ;; numbered again: the frames taken out had numbers of their own
       (as-> u (let [m (atom {})
@@ -835,8 +850,28 @@
       (for [x ["" "a" "a\nb\n\nc" "x\r\ny" (apply str (repeat 3 "l\n"))]] [(str tp "print-tap-diagnostic") [x]])
       (for [x [0 1 99 nil "n"]] [(str tp "print-tap-plan") [x]]))))
 
+(defn- junit-probes []
+  (let [j "arbace.test.junit/"
+        vs [#'arbace.edn/read #'arbace.edn/read-string]]
+    (concat
+      (for [m (report-maps) k [":begin-test-ns" ":end-test-ns" ":begin-test-var" ":end-test-var" ":pass" ":fail" ":error" ":default"]]
+        [(str j "junit-report@" k) [m]])
+      (for [x ["" "a<b>&'\"c" "plain" "\u20ac<"]] [(str j "escape-xml") [x]])
+      (for [x ["" "a<b>&'\"c" "plain"]] [(str j "element-content") [x]])
+      (for [t ['testcase "suite" :k] p [true false] a [nil {} {:name "n<" :classname "a.b"} {:k "'"}]] [(str j "start-element") [t p a]])
+      (for [t ['testcase "s"] p [true false]] [(str j "finish-element") [t p]])
+      (for [x [[] vs (reverse vs) (list #'arbace.edn/read)]] [(str j "test-name") [x]])
+      (for [x ["a.b.C" "C" "" ".x" "a."]] [(str j "package-class") [x]])
+      (for [x ["a.b.C" "C"]] [(str j "start-suite") [x]])
+      (for [[n c] [["t" "a.b"] ["t<" "c"]]] [(str j "start-case") [n c]])
+      (for [p [nil "a.b"] c ["C" "D"]] [(str j "suite-attrs") [p c]])
+      (for [m [nil "msg" "two\nlines"] e ['(= 1 2) nil] a [1 nil "a<b"]] [(str j "failure-el") [m e a]])
+      (for [m [nil "msg"] a [(first (filter #(instance? Throwable (:actual %)) (report-maps))) 2 nil]] [(str j "error-el") [m '(f) a]])
+      (for [f ["indent" "finish-case" "finish-suite"]] [(str j f) []]))))
+
 (defn- extra-probes [ns-sym]
   (case (str ns-sym)
+    "arbace.test.junit" (junit-probes)
     "arbace.test.tap" (tap-probes)
     "arbace.xml" (xml-probes)
     "arbace.repl" (repl-probes)
@@ -898,6 +933,7 @@
    "arbace.core.reducers" ["arbace.core.reducers/reduce" (fn [t i] (t + i (range (inc i))))]
    "arbace.xml" ["arbace.xml/emit-element" (fn [t i] (with-out-str (t {:tag (keyword (str "e" i)) :attrs {:i i}})))]
    "arbace.test.tap" ["arbace.test.tap/print-tap-plan" (fn [t i] (with-out-str (t i)))]
+   "arbace.test.junit" ["arbace.test.junit/package-class" (fn [t i] (t (apply str (interpose "." (range (inc i))))))]
    "arbace.repl" ["arbace.repl/demunge" (fn [t i] (t (str "arbace.core$fn__" i "$x_QMARK_")))]})
 
 (defn- loop-unit
@@ -1112,11 +1148,16 @@
   (arbace.repl's test-doc expands (doc clojure.pprint), a namespace's doc only when it is loaded)."
   {"arbace.repl" '[arbace.pprint]})
 
+(def probe-bindings-of
+  "By namespace: *probe-bindings*."
+  {"arbace.test.junit" {"arbace.test.junit/*depth*" 1 "arbace.test.junit/*var-context*" ()}})
+
 (defn check [root ns-sym test out pin & flags]
   (doseq [n (test-requires (str ns-sym))] (require n))
   (let [pins (when-not (= pin "-") (str/split pin #","))]
     (binding [*left-out* (apply merge {} (for [p pins] (:left-out (read-string (slurp p)))))
-              *resource-dir* (str out "/path")]
+              *resource-dir* (str out "/path")
+              *probe-bindings* (get probe-bindings-of (str ns-sym) {})]
       (apply check* root ns-sym test out pin flags))))
 
 (defn -main [& args]
