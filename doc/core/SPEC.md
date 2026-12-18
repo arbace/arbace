@@ -6031,7 +6031,7 @@ enum's values, valueOf and $values 26 each, record-accessor 11.
 ### 24.9 The twin and the main host's runs
 
 **The twin** (go/arbace/corejrt, built into stage 0's program as .tmp/core-corejrt/corejrtrun on the main host) runs CR9's 24
-operations and none of the Java steps. For the 428 on the twin it needs:
+operations and none of the Java steps. For the 428 on the twin it needs (items 1 to 4 written by queue 722, §24.11):
 1. the Java steps of corejrt.ae's `cr9b-step` in Go forms: `core.const {:class}`, a value-less `core.return`, `place.local`,
    `place.get`, `place.set`; `scf.block` and `scf.break {:label}`, `scf.loop`/`scf.continue` with `:label`; `scf.switch`
    (`:cases`, `:default` true or I); num 6 at Java's types (`:div-zero`, `:mask`, `:sat`, fmod, i32 and f32, every `ne`);
@@ -6099,6 +6099,85 @@ needed for this branch.
   check-core.edn; no gate step yet.
 - (b) The essential gate's rule (every test must pass) at `core` now: a gate step `java-check-core` on the main host.
 - *Recommended: (a)* until the twin holds the 428 (§24.9), then (b) on the twin.
+
+### 24.11 The twin's Java steps (queue 722, branch cr9b-twin-java-722-1218 from a4f1f1c66, this host: arm64, light runs)
+
+**What the twin now holds** (go/arbace/corejrt, a new file java.ae beside fn, load, read and run): §24.9's items 1 to 4, corejrt.ae's
+CR9b section one step for one, each Go form naming its source there. As in corejrt.ae, load.ae's `op` asks the Java steps first
+(`javaStep`, cr9b-step's twin: nil when the operation is CR9's alone), in every unit; the world's members only in a unit with a
+world, the number rules only in a Java unit.
+
+| corejrt.ae (arbace/kernel/corejrt.ae) | the twin (go/arbace/corejrt) |
+|---|---|
+| cr9b-step `core.const` (`:class` with a world) | `javaClassConst`, `stClassConst`: a step, the class resolved at its first run (a constant is otherwise inline, CR9-26) |
+| cr9b-step `core.return` with no value | `stReturn` with no operand |
+| `place.local`, `place.get`, `place.set` (`writer`) | `stPlaceLocal`, `stPlaceGet`, `stPlaceSet` (`placeOf`: the slot d frames up) |
+| `scf.block`, `scf.break`; `scf.loop`, `scf.continue` with `:label` (cx `:labels`) | `stBlockL`, `stBreak`, `stLoopL`, `stContinueL`; cx `labels`, a chain of `label` (CR9b-31) |
+| `scf.switch` (`:cases`, `:default` true or I, an error past every case) | `stSwitch` |
+| `java-num-int`, `java-num-float` (`fmod`), `java-num-cmp`, `java-num-conv` (`d2l`, `d2i`), `int-box`, `float-box` | `javaNumInt`, `javaNumFloat` (`math.Mod`, CR9b-32), `javaNumCmp`, `javaNumConv` (`d2l`, `d2i`), `intBox`, `floatBox`; `jl`, `jd` Compiler$CF$Rt's toJ and toD |
+| `obj.eq`, `obj.array-len`, `obj.array-get`, `obj.array-set` (`array-index`), `obj.array-new` (`:dims`) | `stEq`, `stArrayLen`, `stArrayGet`, `stArraySet` (`arrayIndex`), `stArrayDims`, `stArrayOf` |
+| `obj.monitor` (`locking`) | `stMonitor` (jrt's MonitorEnter, MonitorExit deferred) |
+| the world's `obj.call`, `obj.new`, `obj.get`, `obj.set`, `obj.cast`, `obj.is` (`lazy`, `world-class`) | `stWCall`, `stWAlloc`, `stWGet`, `stWSet`, `stWCast`, `stWIs` (`lazy`: a sync.Once, a throw kept and thrown again as a delay's; `worldClass`); the attributes the runtime's data (`cljOf`) |
+| `obj.closure {:iface}` over `(aclone fr)` (CR9b-18); the control live-frame | `stJClosure` over a copy of the frame; `jlam`, a Compiler$AOTRestFn of no required arguments |
+| `compile-java-fn` | `javaFn`, `jfn.invoke` |
+| `dead-values-cleared` (CR9b-27 (a)); the control keep-values | `deadValuesCleared`, `stKill`, in `block` for a Java unit |
+| `dc.wind`, dc 5 (CR9b-7 (a)) | run.ae's `stWind` (CR9b-33) |
+| `load-java-unit` | `LoadJava`; the var `arbace.kernel.corejrt-go/load-java-unit` (`loadJavaFn`, each method's function a `jentry`), interned by `Install` |
+
+try-with-resources' closing (CR9b-28 (a)) is the lowering's (an inner `dc.wind` guarded by an i1 `place.local`), so the places and
+dc 5's wind are all the twin needs for it. arbace.kernel.java's `load-entries!` takes the twin's `load-java-unit` when the
+executable interns it, corejrt.ae's otherwise, or always under `ARBACE_CORE_TWIN=off` (CR9b-30). No table changed, so no dialect
+version moved; stage 0 has no `arbace.kernel.corejrt-go`, so every run here stays on corejrt.ae.
+
+**Checked here:**
+- The package printed by repr/go and type-checked (go/types, its imports jrt and lang read from the pinned seed's source):
+  **0 errors** (`.tmp/p722/tc.sh`, queue 700's script).
+- The twin's reader (read.go alone, compiled with the pinned toolchain) reads the 8 jls programs' units (queue 709's
+  `ARBACE_CORE_UNITS` dumps) with no atom it would misread (a float, a character).
+- The twin's build (`bin/core-kernel corejrt-build` under `ulimit -v 8388608`, GOMAXPROCS 2, 01:17:55 to 01:21:31 UTC, the seed
+  unpacked from a pinned copy, no fetch): **stopped by the cap**, as queue 700's: Go's compile of `arbace/jrt` ran out of memory
+  at 7.08 GB in use, before the twin's package was compiled. The build, and so every run of the Java steps on the twin, is the
+  main host's. No smaller harness runs them: java.go calls jrt and lang throughout, so it links only with them.
+- The core's checks against the chain's tip (721's run at a4f1f1c66), all 0 failed, the same lines but times: check, enc (80), units 12, control 11, managed-sample 10, bound 18, `clojure-sample
+  --no-twin`, and `java-check --levels core` on the 8 jls programs 8/8 (01:13:45 to 01:17:12 UTC).
+
+**What the main host runs** (x86_64; the twin is linked with jrt there):
+1. `bin/core-kernel corejrt-build`.
+2. `JAVA_CHECK_EXE=.tmp/core-corejrt/corejrtrun bin/java-check --levels core --essential`: the 428 on the twin, every row against
+   test/java/check-core.edn, and its wall time against the same run with `ARBACE_CORE_TWIN=off` (corejrt.ae on the same
+   executable) and against interp's.
+3. The controls on the twin, each as `ARBACE_CORE_CONTROL=C` on the run of 2: the lowering's (arith, compare, box, catch,
+   for-each, switch, clinit, finally, new-order, refuse:try, nfin, nfin-always, assert, capture-index, mutables, set-value,
+   serializable, null-check, break, monitor) and the evaluator's (keep-values: t05534 times out; live-frame: t03213 differs), each
+   moving the tests it moves on corejrt.ae (§24.3, §24.8).
+4. `bin/core-kernel clojure-sample --bench`: the Clojure side of the twin, whose dc.wind and inline regions changed (CR9b-33).
+5. Then CR9b-29 (b): `java-check --levels core --essential` on the twin as a must-pass step.
+
+**DECISION CR9b-30: which evaluator arbace.kernel.java's units run on.**
+- (a) **The twin's `load-java-unit` whenever the executable interns it** (§24.9 item 3), corejrt.ae's otherwise;
+  `ARBACE_CORE_TWIN=off` runs corejrt.ae's on the twin's executable, so both run the same tests on one executable.
+- (b) The twin only on request (an environment variable or a java-check flag), corejrt.ae's by default.
+- (c) A java-check level of its own (`core-twin`), recorded apart from `core`.
+- *Recommended: (a).* (c) if the two ever need separate records.
+
+**DECISION CR9b-31: the twin's labelled break and continue.**
+- (a) **A signal of its own for each label** (an int the loader gives, as run.ae's next, yield, return and continue), the label
+  chain in the loader's cx: corejrt.ae's marker objects.
+- (b) A Go panic recovered at the label: a recover per labelled region, the cost on every run.
+- *Recommended: (a).*
+
+**DECISION CR9b-32: Java's floating remainder in the twin.**
+- (a) **Go's `math.Mod`:** exact (the dividend's sign, a zero remainder signed as the dividend), NaN for a zero divisor, an
+  infinite dividend or a NaN, the dividend for an infinite divisor: corejrt.ae's `fmod` case by case.
+- (b) `java.math.BigDecimal`'s remainder through jrt, as corejrt.ae computes it: an allocation per operation.
+- *Recommended: (a);* the main host's 428 (t03215 Numbers among them) compare the two.
+
+**DECISION CR9b-33: dc 5's wind in the twin's Clojure units.**
+- (a) **One `dc.wind` step for every unit** (corejrt.ae's): a Clojure `finally` has no exit of its own, so its units see no
+  change, and the labels are carried by every inline region (scf.if, scf.loop, dc.prompt, dc.wind) as corejrt.ae's `assoc` keeps
+  `:labels`.
+- (b) The old step (the after region deferred, its signal dropped) kept for Clojure units, dc 5's for Java units.
+- *Recommended: (a).* clojure-sample's run on the twin (main host, item 4) shows it.
 
 ## 25. CR11: Go's round trip (slice 1, queue 708)
 

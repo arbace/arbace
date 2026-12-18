@@ -86,12 +86,15 @@
     i))
 
 (go/type loader "loader is a unit's load: its constants' values by name, its own globals' vars by name (the dynamic ones' names), the mode;
-live: the control live-frame (CR9-39), a closure over the live frame inside a loop too.\n"
-  (struct ^{:tag (map string any)} consts ^{:tag (map string (* lang/Var))} globals ^{:tag (slice string)} order ^{:tag (map string bool)} dynamic ^bool install ^bool live))
+live: the control live-frame (CR9-39), a closure over the live frame inside a loop too. A Java unit's (java.ae, queue 722):
+java (corejrt.ae's cx :java), its world (cx :world, nil in a Clojure unit), keep (the control keep-values, CR9b-27), the
+last signal given to a label (nsig).\n"
+  (struct ^{:tag (map string any)} consts ^{:tag (map string (* lang/Var))} globals ^{:tag (slice string)} order ^{:tag (map string bool)} dynamic ^bool install ^bool live
+          ^bool java ^any world ^bool keep ^int nsig))
 
 (go/type cx "cx is where an operation loads: its function's scope, the slot its region's yield writes (-1: none), its loop's
-arguments' slots (nil: outside a loop).\n"
-  (struct ^{:tag (* scope)} fs ^int yield ^{:tag (slice int)} loop))
+arguments' slots (nil: outside a loop), the labels around it (java.ae; corejrt.ae's cx :labels).\n"
+  (struct ^{:tag (* scope)} fs ^int yield ^{:tag (slice int)} loop ^{:tag (* label)} labels))
 
 (go/method ref "ref is value nm's expression where scope s uses it: a constant's value, or its slot d frames up.\n"
   ^expr [^{:tag (* loader)} l ^{:tag (* scope)} s ^string nm]
@@ -258,12 +261,22 @@ arguments the loop's.\n"
       (set! (.-args b) (append (.-args b) (.def (.-fs c) nm))))
     (when loop
       (set! (.-loop c) (.-args b)))
-    (for [j 3] (< j (len bl)) (inc! j)
-      (when [(values _ isKw) (assert Kw (aget bl j))] isKw
-        (inc! j)
-        (continue))
-      (when [s (.op l c (parseOp (aget bl j)))] (!= s nil)
-        (set! (.-steps b) (append (.-steps b) s))))
+    (let [^{:tag (slice form)} ops nil
+          ^{:tag (slice step)} sts nil]
+      (for [j 3] (< j (len bl)) (inc! j)
+        (when [(values _ isKw) (assert Kw (aget bl j))] isKw
+          (inc! j)
+          (continue))
+        (let [o (parseOp (aget bl j))]
+          (set! ops (append ops o))
+          (set! sts (append sts (.op l c o)))))
+      ;; a Java unit's dead values cleared after their last use (CR9b-27 (a); corejrt.ae's compile-block, java.ae's
+      ;; deadValuesCleared), not under the control keep-values
+      (when (and (.-java l) (not (.-keep l)))
+        (set! sts (deadValuesCleared (.-fs c) ops sts)))
+      (range [_ s sts]
+        (when (!= s nil)
+          (set! (.-steps b) (append (.-steps b) s)))))
     b))
 
 (go/method clauseOf "clauseOf loads block bl as a clause of a closure inside scope up: req parameters, a rest one when rest,
@@ -336,6 +349,10 @@ or a :var.\n"
         rd (.refs l fs (.-args o))
         r -1
         regs (.-regions o)]
+    ;; CR9b (queue 709; the twin's, queue 722): a class literal of the world's classes, a step resolved at its first run
+    ;; (corejrt.ae's cr9b-step "core.const")
+    (when (and (== (.-name o) "core.const") (!= (.-world l) nil) (!= (attrStr a "class") "") (== (len (.-res o)) 1))
+      (return (.javaClassConst l (.def fs (aget (.-res o) 0)) (attrStr a "class"))))
     (when (== (.-name o) "core.const")
       (when (!= (len (.-res o)) 1)
         (fail "core.const: one result"))
@@ -348,6 +365,9 @@ or a :var.\n"
       (let [s (.def fs nm)]
         (when (== i 0)
           (set! r s))))
+    ;; CR9b: the Java forms' operations and attributes first (java.ae's javaStep, corejrt.ae's cr9b-step), else CR9's
+    (when [s (.javaStep l c o rd r)] (!= s nil)
+      (return s))
     (switch (.-name o)
       (case ["unit.global-get"]
         (return (addr (lit stGlobalGet :r r :v (.theVar l (attrStr a "name")) :dyn (attrTrue a "dynamic")))))
@@ -402,21 +422,21 @@ or a :var.\n"
       (case ["scf.if"]
         (when (!= (len regs) 2)
           (fail "scf.if: two regions"))
-        (let [in (lit cx :fs fs :yield r :loop (.-loop c))]
+        (let [in (.at c r)]
           (return (addr (lit stIf :x (aget rd 0) :b1 (.block l in (regionBlock (aget regs 0)) false)
                              :b2 (.block l in (regionBlock (aget regs 1)) false))))))
       (case ["scf.loop"]
         (let [bl (regionBlock (aget regs 0))]
           (when (!= (len (blockArgs bl)) (len rd))
             (fail "scf.loop: %d values for %d arguments" (len rd) (len (blockArgs bl))))
-          (let [b (.block l (lit cx :fs fs :yield r) bl true)]
+          (let [b (.block l (.at c r) bl true)]
             (return (addr (lit stLoop :as rd :b b))))))
       (case ["dc.prompt"]
         (when (!= (attrStr a "tag") "jvm")
           (fail "dc.prompt :tag %q: this evaluator's prompts are \"jvm\"" (attrStr a "tag")))
         (when (!= (len regs) 2)
           (fail "dc.prompt \"jvm\" with no handler"))
-        (let [in (lit cx :fs fs :yield r :loop (.-loop c))
+        (let [in (.at c r)
               body (.block l in (regionBlock (aget regs 0)) false)
               h (.block l in (regionBlock (aget regs 1)) false)]
           (when (!= (len (.-args h)) 1)
@@ -432,9 +452,9 @@ or a :var.\n"
         (when (!= (len regs) 3)
           (fail "dc.wind: three regions"))
         (return (addr (lit stWind
-                           :bb (.block l (lit cx :fs fs :yield -1 :loop (.-loop c)) (regionBlock (aget regs 0)) false)
-                           :bo (.block l (lit cx :fs fs :yield r :loop (.-loop c)) (regionBlock (aget regs 1)) false)
-                           :ba (.block l (lit cx :fs fs :yield -1 :loop (.-loop c)) (regionBlock (aget regs 2)) false)))))
+                           :bb (.block l (.at c -1) (regionBlock (aget regs 0)) false)
+                           :bo (.block l (.at c r) (regionBlock (aget regs 1)) false)
+                           :ba (.block l (.at c -1) (regionBlock (aget regs 2)) false)))))
       ;; its captures the values at its making (CR9-39 (b)): inside a loop of its function a copy of the frame, elsewhere
       ;; the live frame (corejrt.ae's); the control live-frame the live frame always
       (case ["obj.closure"]
