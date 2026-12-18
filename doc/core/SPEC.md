@@ -4958,11 +4958,17 @@ live-frame, and three controls of its own, each found and each moving a test's v
 | namespace | forms (lowered, refused) | vars, effects | targets | probes (grid + extra + test files') | equal | tests, assertions | loop probes | controls found |
 |---|---|---|---|---|---|---|---|---|
 | arbace.data | 14, 0 | 9, 2 | 21 | 5,056 (4,957 + 0 + 99) | 5,056 | 1 test, 17 pass (record 1, 17, 0, 0), the same | 7 of 7, live-frame found | 3 of 3 |
+| arbace.zip | 29, 0 | 28, 0 | 28 | 6,029 (4,973 + 1,056 + 0) | 6,029 | no test file (upstream's clojure_zip.clj has no test) | 7 of 7, live-frame found | 3 of 3 |
 
 - **arbace.data** (its target `diff` in the loop probes): the two protocols' extensions (`extend` of nil and Object,
   `extend-protocol` of Set, List, Map) are the run's effects on its own protocols, probed implementation by implementation
   (NAME@CLASS#METHOD). Its controls: the Set diff's set/difference made set/intersection (147 probes), an array's equality
   partition :sequential made :atom (1), diff-associative's merge made conj (401); each moves diff-test's verdict.
+- **arbace.zip** (its target `vector-zip`): the grid's values are no locations, so its extra probes (`zip-probes`) are every
+  location `next` reaches in six trees of the three zippers, the end's too, made by c2j's constructors (a location's metadata
+  holds its zipper's fns, which each side's navigation calls): each navigation over each, each edit with a node, a vector or a
+  fn. Its controls: down's and up's roots swapped (241), a path's first :l made :r (20), next's test of the end marker :end made
+  :done (6).
 
 ## 22. CR11: the crops onto the core; Wasm's round trip (slice 1, queue 701) and evaluator (slice 2, queue 702)
 
