@@ -8071,3 +8071,126 @@ chain. What changed against the text above:
   (no key added, none refused), and the chain's escaped quotes elsewhere in managed.edn stay.
 - **bin/core-kernel.** Both sides' verbs and help kept (`go --run`, `go-run-sample` beside `python --run`,
   `python-run-sample`, `haskell-sample`, `haskell`), the no-verb list their union, and `-h` printing the whole header again.
+
+## 29. CR11's coverage accounting and the run steps (queues 743, 754)
+
+Queue 743 (branch cr11-coverage-743-1218, the review of 2026-12-18) made each run slice's `equal` prove that the evaluator ran:
+a row both sides agree on is the evaluator's only when the program's own code was on it, else it is **refused**, by class.
+Queue 754 (branch cr11-gate-754-1218 from 62557fd48, this host: arm64, stage 0, light runs, GOMAXPROCS 4) gives those classes
+here, the runs' records (§29.3) and the gate's steps for the five run samples (§29.4). No dialect, operation or evaluator
+changes; neither pyi nor hsi (their records and keys stay).
+
+### 29.1 The rule
+
+- **Python** (`python --run`, §26.9). corepy logs `core QUAL HASH` (a code object run by the evaluator; QUAL one word, its
+  spaces made `_`), `pyi QUAL CLASS WHY` (refused by name), `nounit HASH CLASS WHY` (a text the index registers without a
+  unit), `mod HASH FILE` (a registered text pyi attached, at its first call) and `stats native N loop M` (pyi's own
+  `PYI_AOT_STATS`: the code objects loaded with no unit attached). `py_logs` reads the program's own IR text's state (its
+  hash; `--lib-test` the module's, by its file) and run-judge turns an equal run whose own text is not `ok` into `refused`.
+  `--lib-test`: a test the loop reported and the evaluator's run did not, its module not timed out on both sides, is **lost**
+  and fails the run; a module whose two runs exit differently fails it; the equal tests of a module whose own text is not `ok`
+  are refused.
+- **Haskell** (`haskell --run`, §27.9). An equal run with no closure of the program's on the evaluator is refused,
+  `cover:CLASS`. hsi's own list of the closures a run entered (`HSI_AOT_MODULES`) gives the closures hsi's `aotInstall` refused
+  for their shape (counted in `hs.AOTRefused` alone): `hs_shapes` logs each as `hsi KEY aot-shape WHY`.
+- **Wasm** (§22.6). A control row failing only as `w2g: N calls on the interpreter` (its unit not loaded: wai ran the module)
+  is not caught, but for a control that withholds every unit (MODULE `-`).
+- **OCaml, Go** (§23.7, §28). The record checks fail a recorded equal now refused or timeout (they failed on different alone,
+  and under busybox awk matched no id). Go: a function the evaluator refused is logged once, by its class (it was logged a
+  second time as `generic`).
+- **The samples.** A refusal catches a control only when it is the class the control's EXPECT column names; a `decoy-...`
+  control must come out missed.
+
+### 29.2 The classes
+
+Each class is a refused row's (a program's; `--lib-test` a test's), the class its record counts (§29.3).
+
+| crop | class | the reason | example |
+|---|---|---|---|
+| Python | `nounit:CLASS` | the own IR text has no unit: the lowering refused it (CLASS the lowering's class), or the index withholds it | python-run-sample's `withheld` (`nounit:control`): equal under the old judge, refused now |
+| Python | `nounit:attach` | `py_units`: the unit's code objects are not as many as pyi reads in the IR text (`pycore --count`, aotAttach's count), so pyi would attach none; refused by name instead of silently left on pyi's loop | none in 743's reruns (the essential 21, the lib-test slice's 11 modules); a lowering that drops a nested code object |
+| Python | `noattach` | the own text registered with a unit, but pyi attached none of its code objects (no `mod` line): the registry's count is not the text's, or the run never called it | python-run-sample's `count-mismatch` (the index's count one less): equal under the old judge, refused now |
+| Python | `nocore` | the own text attached, but each of its code objects that ran was refused by name (`pyi QUAL CLASS WHY`) | run-judging-test's py-logs case |
+| Python | `nolog` | the evaluator's run wrote no log (it died before corepy's first line) | run-judging-test's py-logs case |
+| Python | `lost` (an outcome) | `--lib-test`: a test pyi's loop reported and the evaluator's run did not, its module not timed out on both sides; a failure, not `missing` | run-judging-test's lib-test case |
+| Haskell | `cover:noaot` | `hscore aot` failed: no shapes, nothing registered | haskell-run-sample's `noaot` (HS_AOT_EXE a script that fails) |
+| Haskell | `cover:nounits` | no index for the program (corehs's `nounits`) | haskell-run-sample's `withheld` |
+| Haskell | `cover:module` | each of the program's modules' lowering refused: no unit | none in 743's reruns |
+| Haskell | `cover:aot-shape` | every closure the run entered was refused by hsi's aotInstall for its shape (`aot-shape` lines) | haskell-run-sample's `aot-shape` (the index's shapes rewritten): 4 closures refused |
+| Haskell | `cover:refused` | every closure it entered was refused by name (corehs's classes: shape, lift, primop, ...) | none in 743's reruns |
+| Haskell | `cover:nocore` | no closure of its index entered at all | testsuite's cgrun057 (`+RTS -xc`: the RTS prints its usage and exits before main) and lib/base/T16916, `equal` in 732's run, refused in 743's |
+| Haskell | `aot-shape` (a closure's) | a closure hsi entered, registered, logged by neither side: aotInstall refused its tree's shape | the closures of the `aot-shape` control |
+
+The inputs' classes of `haskell --run` (`unrecorded`, `no-dump`, `prep`, ...: §27.13) and the closures' (`shape`, `lift`, ...)
+are as before, counted apart from `cover:CLASS`.
+
+### 29.3 The records
+
+Five files under test/core/kernel/, each written by its slice's `--record` and judged against by every later run of the
+slice (the records themselves are the main host's, on x86_64):
+
+- **wasm-run-results.edn** (`wasm --run --record`, the whole testsuite; arbace.kernel.wasm judge-run): one map,
+  `{:scripts N :assertions N :equal N :different N :refused {CLASS N} :refused-ids [ID ...] :time-core S :time-wai S}`. A later
+  whole run fails on a refused row the record does not name.
+- **ocaml-run-results.edn** (`ocaml --run --record`, the corpus whole) and **go-run-results.edn** (`go --run --record`): one
+  map, `{:programs N :equal N :different N :timeout N [:skipped N] :refused {:CLASS N} :differing [ID ...] :equals [ID ...]}`
+  (`ocaml_run_record_write`, `go_run_record_write`). Every later run, whole or sliced, fails on a row the record holds equal
+  that is now refused, timeout or different (`*_run_record_check`).
+- **python-run-results.edn** (`python --run [--essential | --aot | --stdlib | --lib-test] --record`) and
+  **haskell-run-results.edn** (`haskell --run [--corpus C,...] [--own] --record`), bin/lib/core/run-record: a map from a
+  slice's name (python's WHICH; haskell's corpora, `:own` for `--own`) to its block, one block a whole run of that slice, the
+  others kept when one is written again:
+
+```clojure
+{
+;; slice essential
+ "essential" {:rows 21 :outcomes {"equal" 21} :refused {}
+  :differing []
+  :equals [
+  "samples/functions.py"
+  ...]}
+}
+```
+
+  A row is a program (`--lib-test` a test, MODULE/TEST), its outcome the run's, a refused row's class as §29.2 gives it. Every
+  later run fails on a row any block holds equal that is now anything else (`run_record_check`).
+
+**Shown here** (2026-12-18, the outputs deleted after): `python --run --essential --record` (08:26:48-08:27:04) wrote the
+essential block, 21 rows, 21 equal (277 code objects on the evaluator, all the programs' own); the run's rows with one made
+refused failed the check (`FAIL (equal in the record, now refused noattach) synth/ops/add.py`), as run they passed.
+`haskell --run --corpus samples --record` (08:27:14-08:28:33) wrote the samples block: 26 rows, 25 equal, 1 timeout
+(samples/Loop, at the limits). `ocaml_run_record_write` on an earlier `ocaml --run` slice's rows (28 programs: 24 equal,
+refused effects 3 and no-dump 1), `go_run_record_write` on `go --run --step 50`'s (08:28:49-08:31:24: 35 programs, 19 equal,
+refused generic 5, skipped 11) and wasm's judge-run on the run sample's work directory (42 assertions, 42 equal) each wrote a
+record the reader reads back.
+
+### 29.4 The gate's steps
+
+In test/gate/steps.edn beside core-kernel's steps, `:phase :full`, in `:crops`' `:shared` (the core's evaluators, each over
+a crop's machine; the crop's fragment holds none of them):
+
+| step | command | hosts, pins | memory declared (measured peak) | wall (measured) |
+|---|---|---|---|---|
+| core-wasm-run-sample | `bin/core-kernel wasm-run-sample` | :stage0 :go | 1.5 GiB (0.75) | 25 s |
+| core-ocaml-run-sample | `bin/oi stdlib > /dev/null && bin/core-kernel ocaml-run-sample` | :stage0 :go; test/ocaml/corpora.edn | 1 GiB (0.46) | 39 s (+ 8 s, the library kept) |
+| core-go-run-sample | `bin/core-kernel go-run-sample` | :stage0; seed/goroot-test.sha256 | 2 GiB (1.35) | 103 s |
+| core-python-run-sample | `bin/core-kernel python-run-sample` | :stage0 :go; test/python/corpora.edn | 1.5 GiB (0.76) | 264 s |
+| core-haskell-run-sample | `bin/core-kernel haskell-run-sample` | :stage0 :go; eval-corpora.edn and the STG and native-inputs packs' pins | 2 GiB (1.26) | 133 s |
+| core-run-judging | `test/core/kernel/run-judging-test.bash` | none | 1 GiB (0.01) | 1 s |
+
+Measured on this host under strace (bin/gate --audit's tracing, test/gate/audit.awk's reducer), the builds kept (their keys'
+hashing read what a build reads); each trace judged by gate.audit against the step's declared inputs: no undeclared read.
+core-haskell-run-sample's trace ran the host's gcc and g++ (gcc-pin.bash's `gcc_pin_at`, `-dumpfullversion`, the probe
+bin/hsi's pin libraries make when the pinned tree is not taken): gate.audit names :gcc an outside tree the step does not
+declare. hsi-essential and hsi-check, which source the same libraries, declare no :gcc either; where the pinned GCC is taken
+the probe runs nothing. oi's library for ocaml's (`bin/oi stdlib`, kept by its key:
+about 4.5 minutes when it is not), the STG packs and hsi's image for haskell's (`bin/oracle-records unpack`, `hscore image`)
+are made by the step's own command.
+
+### 29.5 The main host's
+
+- The steps' reads under the gate's own audit (`bin/gate --audit core-wasm-run-sample ...`, gate-reads-test's way), and their
+  first passes (`bin/gate --full`).
+- The records, on x86_64: `wasm --run --record`, `ocaml --run --record`, `go --run --record`, `python --run --record` (the AOT
+  corpus) and `--lib-test --record`, `haskell --run --record` (samples,synthetic) and `--corpus testsuite-core --own --record`
+  (and nofib's when its tree is fetched).
