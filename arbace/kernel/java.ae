@@ -117,6 +117,7 @@
 ;;   field-by-name  a field no name finds (two captures of one name) refused, not read by its index (t05950 core-refused)
 ;;   world-super  a method no reflective method names called without the world superclass's superCall (interp's CallV
 ;;             path for a protected method of the world: AbstractMethodError, t04334 t04341 t04383 t04436 t04437)
+;;   outer-pats  a lambda's body sees no pattern binding of the function it is made in (t06349, t06357 core-refused)
 
 (def ^:private control (System/getenv "ARBACE_CORE_CONTROL"))
 
@@ -318,6 +319,14 @@
     (assoc-in env [:locals (:id b)] {:place (emit! 'place.local [v])})
     (assoc-in env [:locals (:id b)] {:v v})))
 
+(defn- pat-of
+  "The place of pattern binding id in env: its function's, else an enclosing function's (queue 738: a lambda's body
+  reads a pattern binding of the function it is made in, as any captured local, through the closure's frame copy:
+  t06349, t06357), nil when none has it."
+  [env id]
+  (or (some-> (:pats env) deref (get id))
+      (when-not (ctl? "outer-pats") (some #(get @% id) (:outer-pats env)))))
+
 (defn- class-info [n] (some-> (interp/klass n) .-info))
 
 (defn- field-name
@@ -338,7 +347,7 @@
   "Binding b's value in env: its value, its place read, the receiver, or a captured value read from the receiver's
   fields (a local or anonymous class's val$x, an outer instance's this$0, through the enclosing instances)."
   [env b]
-  (let [e (or (get-in env [:locals (:id b)]) (some-> (:pats env) deref (get (:id b)) (#(hash-map :place %))))]
+  (let [e (or (get-in env [:locals (:id b)]) (some-> (pat-of env (:id b)) (#(hash-map :place %))))]
     (cond
       (:place e) (emit! 'place.get [(:place e)])
       e (:v e)
@@ -1072,7 +1081,8 @@
   bindings declared at its entry."
   [env ret args f]
   (let [pats (atom {}) order (atom [])
-        fenv (assoc env :pats pats :pat-order order :targets {} :ret ret)]
+        fenv (assoc env :pats pats :pat-order order :targets {} :ret ret
+                    :outer-pats (if-let [p (:pats env)] (cons p (:outer-pats env)) (:outer-pats env)))]
     (binding [*blk* (volatile! {:ops [] :dead false})]
       (let [v (f fenv)]
         (when-not (dead?)
