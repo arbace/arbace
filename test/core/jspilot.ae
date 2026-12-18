@@ -1,0 +1,374 @@
+(ns core.jspilot
+  "EXPERIMENTAL: the JavaScript pilot of doc/core/JS-BRIEF.md (queue 758), not a stage of the plan and not wired into any check
+  or gate step. jsi's IR (the js dialect, doc/js/SPEC.md §11.2, as `jsi lower` prints it) lowered onto the core's managed and
+  control dialects, one unit a source text, each js.func a `unit.js` operation, then judged as CR11's slices judge theirs: the
+  unit printed, read back by arbace.kernel with no problem and printed again to the same bytes, lifted back to the js dialect and
+  printed by arbace.js.dialect to jsi's own bytes. The units are what tools/jscore (the pilot's twin over jsi's machine) runs.
+
+  Every core operation carries `:js NAME`, the js op it came from (the lift's key, as Python's table's fixed attributes say
+  which instruction an operation is, doc/core/SPEC.md §26.2); the js op's own attributes follow under their names, but a
+  control op's `:id` and `:target`, which become `:label`; doubles are `(float \"TEXT\" f64)` (kernel data has no doubles).
+
+    lower TABLE IR ID           the unit's core text on stdout
+    judge TABLE CORE-DIR LIST OUT
+                                LIST a line a unit (ID<TAB>IR-FILE): each lowered into CORE-DIR/ID.core and judged; a row a
+                                unit in OUT: ID, ok or the refusal's class and reason, the core operations, and those the
+                                core's tables do not define (test/core/{flat,cstruct,managed,control,cr11}.edn)
+    census CORE-FILE...         each core operation's count over the units, and whether a table defines it"
+  (:require [arbace.kernel :as k]
+            [arbace.js.dialect :as jd]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(defn- refuse [cls & msg] (throw (ex-info (apply str msg) {::class cls})))
+
+(def any-t '(type-alias "any"))
+(def any-alias (list 'type-alias-def "any" '(dialect-type "obj" "any" {})))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the table: each js op a core operation and the attributes that are the core's, not the js op's (doc/core/JS-BRIEF.md §2)
+
+(def table
+  {"const" ['core.const {}]
+   "regexp" ['obj.new {:class "RegExp"}]
+   "template-object" ['obj.new {:class "TemplateObject" :once :site}]
+   "concat" ['str.concat {}]
+   ;; static bindings: a frame slot (flat's place), a cell the slot holds (managed's place.cell), a closure's captured cell
+   "get-local" ['place.get {}]
+   "set-local" ['place.set {}]
+   "init-local" ['place.set {:init true}]
+   "new-cell" ['place.cell {:unassigned true}]
+   "get-cell" ['place.cell-get {}]
+   "set-cell" ['place.cell-set {}]
+   "init-cell" ['place.cell-set {:init true}]
+   "get-captured" ['place.cell-get {:captured true}]
+   "set-captured" ['place.cell-set {:captured true}]
+   ;; dynamic bindings
+   "global-declare" ['unit.global-declare {}]
+   "global-get" ['unit.global-get {}]
+   "global-set" ['unit.global-set {}]
+   "global-typeof" ['unit.global-get {:typeof true}]
+   "global-init" ['unit.global-set {:init true}]
+   "scope-record" ['scf.scope {:record :declarative}]
+   "with" ['scf.scope {:record :object}]
+   "name-get" ['place.lookup {}]
+   "name-set" ['place.lookup {:write true}]
+   "name-init" ['place.lookup {:write true :init true}]
+   "name-typeof" ['place.lookup {:typeof true}]
+   "name-delete" ['place.lookup {:delete true}]
+   "name-callee" ['place.lookup {:callee true}]
+   "name-ref" ['place.lookup {:ref true}]
+   "ref-get" ['place.lookup {:deref true}]
+   "ref-set" ['place.lookup {:deref true :write true}]
+   "var-set" ['place.lookup {:write true :var true}]
+   "eval-declare" ['core.eval {:declare true}]
+   "annexb-set" ['place.lookup {:write true :annexb true}]
+   ;; operators: messages to the runtime's protocol (user code may run: ToPrimitive)
+   "binary" ['obj.send {}]
+   "unary" ['obj.send {}]
+   "typeof" ['obj.tag {}]
+   "to-numeric" ['obj.send {}]
+   "inc" ['num.generic {:op "inc"}]
+   "dec" ['num.generic {:op "dec"}]
+   "to-property-key" ['obj.send {}]
+   "to-string" ['obj.send {}]
+   "require-object-coercible" ['obj.send {}]
+   ;; short-circuit and choice
+   "and" ['scf.and {:truth :js}]
+   "or" ['scf.or {:truth :js}]
+   "coalesce" ['scf.elvis {:on :nullish}]
+   "cond" ['scf.if {:truth :js}]
+   "default" ['scf.elvis {:on :undefined}]
+   "optional" ['scf.elvis {:on :nullish :chain true}]
+   ;; properties
+   "get-named" ['obj.send {}]
+   "get" ['obj.send {}]
+   "set-named" ['obj.send {}]
+   "set" ['obj.send {}]
+   "delete-named" ['obj.send {}]
+   "delete" ['obj.send {}]
+   "super-base" ['obj.proto {:home true}]
+   "super-get-named" ['obj.send {:super true}]
+   "super-get" ['obj.send {:super true}]
+   "super-set-named" ['obj.send {:super true}]
+   "super-set" ['obj.send {:super true}]
+   ;; literals
+   "object" ['obj.new {:class "Object"}]
+   "define-field" ['obj.property {:define :data}]
+   "define-method" ['obj.property {:define :method}]
+   "set-prototype" ['obj.proto {:set true}]
+   "copy-data-properties" ['obj.send {}]
+   "object-rest" ['obj.send {}]
+   "array" ['obj.new {:class "Array"}]
+   "array-append" ['obj.send {}]
+   "array-spread" ['obj.send {}]
+   "array-hole" ['obj.send {}]
+   ;; iteration
+   "get-iterator" ['obj.send {}]
+   "iterator-step" ['obj.send {}]
+   "iterator-rest" ['obj.send {}]
+   "iterator-close" ['obj.send {}]
+   "iterator-guard" ['dc.wind {:close :iterator}]
+   ;; control
+   "if" ['scf.if {:truth :js}]
+   "loop" ['scf.loop {}]
+   "for-in" ['scf.loop {:over :keys}]
+   "for-of" ['scf.loop {:over :iterator}]
+   "switch" ['scf.switch {:match :strict-equal}]
+   "label" ['scf.block {}]
+   "break" ['scf.break {}]
+   "continue" ['scf.continue {}]
+   "block" ['scf.scope {}]
+   ;; "try": dc.prompt and dc.wind (lower-try)
+   "dispose-scope" ['dc.wind {:dispose true}]
+   "using" ['obj.send {}]
+   "throw" ['dc.abort {:tag "js"}]
+   "throw-error" ['dc.abort {:tag "js" :new true}]
+   "return" ['core.return {}]
+   "derived-return" ['core.return {:derived true}]
+   "result" ['scf.yield {}]
+   "completion" ['place.set {:completion true}]
+   "debugger" ['core.hint {}]
+   ;; functions ("func": unit.js, lower-func)
+   "closure" ['obj.closure {:apply :js}]
+   "method" ['obj.closure {:apply :js :home true}]
+   "set-function-name" ['obj.property {:define :name}]
+   "call" ['core.call-indirect {:apply :js}]
+   "new" ['core.call-indirect {:apply :js :construct true}]
+   "super-constructor" ['obj.proto {:constructor true}]
+   "super-call" ['core.call-indirect {:apply :js :construct true :super true}]
+   "init-fields" ['obj.send {}]
+   "this" ['place.get {:frame :this}]
+   "new-target" ['place.get {:frame :new-target}]
+   "callee" ['place.get {:frame :callee}]
+   "arguments" ['obj.new {:class "Arguments"}]
+   "param" ['place.get {:frame :param}]
+   "rest" ['place.get {:frame :rest}]
+   "eval" ['core.eval {:apply :js}]
+   "class" ['obj.class {}]
+   "class-extends" ['obj.class {:extends true}]
+   "class-fields" ['obj.property {:define :fields}]
+   "private-name" ['obj.new {:class "PrivateName"}]
+   "private-get" ['obj.get {:private true}]
+   "private-set" ['obj.set {:private true}]
+   "private-in" ['obj.is {:private true}]
+   "private-field-add" ['obj.set {:private true :add :field}]
+   "private-method-add" ['obj.set {:private true :add :method}]
+   "private-accessor-add" ['obj.set {:private true :add :accessor}]
+   "import-call" ['unit.import {:dynamic true}]
+   "import-meta" ['unit.import {:meta true}]
+   "module-body" ['unit.init {}]
+   ;; suspension: one-shot captures (§19.1's suspend), lowered; the twin refuses them (no coroutine route yet)
+   "generator-start" ['dc.capture {:shots :one :tag "js-gen" :start true}]
+   "yield" ['dc.capture {:shots :one :tag "js-gen"}]
+   "await" ['dc.capture {:shots :one :tag "js-async"}]
+   "pending" ['core.trap {}]})
+
+(def renames
+  "a control op's attributes renamed in the core: its :id or :target a :label"
+  {"label" {:id :label} "loop" {:id :label} "for-in" {:id :label} "for-of" {:id :label} "switch" {:id :label}
+   "break" {:target :label} "continue" {:target :label}})
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; values and data
+
+(defn- vsym [n] (symbol (str "%" n)))
+(defn- vnum [s] (Long/parseLong (subs (name s) 1)))
+
+(defn- to-data [v]
+  (cond (double? v) (list 'float (pr-str v) 'f64)
+        (vector? v) (mapv to-data v)
+        (map? v) (into {} (map (fn [[a b]] [a (to-data b)]) v))
+        :else v))
+
+(defn- from-data [v]
+  (cond (and (seq? v) (= 'float (first v)))
+        (let [t (second v)]
+          (case t "##NaN" Double/NaN "##Inf" Double/POSITIVE_INFINITY "##-Inf" Double/NEGATIVE_INFINITY (Double/parseDouble t)))
+        (vector? v) (mapv from-data v)
+        (map? v) (into {} (map (fn [[a b]] [a (from-data b)]) v))
+        :else v))
+
+(defn- mk-op [res nm args regions attrs loc]
+  (apply list (concat ['op (mapv vsym res) nm (mapv vsym args)]
+                      (when (seq regions) [:regions (vec regions)])
+                      (when (seq attrs) [:attrs attrs])
+                      (when loc [:loc (into [:js] loc)]))))
+
+(defn- mk-region [args ops] (list 'region (apply list 'block nil (mapv (fn [a] [(vsym a) any-t]) args) ops)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; lowering
+
+(declare lower-op)
+
+(defn- lower-region [{:keys [args ops]}] (mk-region args (mapv lower-op ops)))
+
+(defn- short-name [nm] (let [s (str nm)] (when-not (str/starts-with? s "js.") (refuse :op "not a js op: " s)) (subs s 3)))
+
+(defn- lower-try
+  "js.try as the control dialect: a catch a prompt tagged \"js\" over the body with the handler region (CR9-7 (a)'s shape), a
+  finally a dc.wind around it (its after region the finally block); both: the wind's body the prompt alone"
+  [{:keys [attrs loc regions]}]
+  (let [[body handler fin] (map lower-region regions)
+        {:keys [catch finally]} attrs
+        a (into {:js :try :tag "js"} attrs)
+        none (mk-region [] [])]
+    (cond (and catch finally)
+          (mk-op [] 'dc.wind [] [none (mk-region [] [(mk-op [] 'dc.prompt [] [body handler] {:js :try-catch :tag "js"} nil)]) fin] a loc)
+          catch (mk-op [] 'dc.prompt [] [body handler] a loc)
+          finally (mk-op [] 'dc.wind [] [none body fin] a loc)
+          :else (refuse :shape "a js.try without catch or finally"))))
+
+(defn lower-op [{:keys [name res args attrs loc regions] :as op}]
+  (let [s (short-name name)]
+    (if (= s "try")
+      (lower-try op)
+      (let [[core fixed] (or (get table s) (refuse :op "no core operation for js." s))
+            ren (get renames s {})
+            own (map (fn [[kk v]] [(get ren kk kk) (to-data v)]) attrs)]
+        (doseq [[kk _] own] (when (or (contains? fixed kk) (= kk :js)) (refuse :collision "js." s "'s attribute " kk " is the core's")))
+        (mk-op res core args (map lower-region regions) (into (assoc fixed :js (keyword s)) own) loc)))))
+
+(defn- lower-func [{:keys [attrs loc regions]}]
+  (mk-op [] 'unit.js [] (map lower-region regions) (to-data attrs) loc))
+
+(defn lower-unit
+  "a unit's js forms (its header and its js.func ops, parsed by arbace.js.dialect) lowered: {:header H :forms [...]}"
+  [header ops id]
+  (let [m (second header)
+        [fs nid] (k/assign-ids (into [any-alias] (map lower-func ops)) 1)]
+    {:header {:next-id nid :source {:crop :js :unit id :goal (:goal m) :strictness (if (:strict m) :strict :sloppy)}}
+     :forms (vec fs)}))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; lifting: a unit back to the js dialect
+
+(def ^:private inverse (into {} (for [[s ren] renames] [s (into {} (map (fn [[a b]] [b a]) ren))])))
+
+(defn- opts [o] (k/op-opts o))
+
+(declare lift-op)
+
+(defn- lift-region [r]
+  (let [b (second r)]
+    {:args (mapv (comp vnum first) (nth b 2)) :ops (mapv lift-op (k/block-ops b))}))
+
+(def ^:private empty-region {:args [] :ops []})
+
+(defn- jloc [o] (when-let [l (:loc (opts o))] (when-not (= :js (first l)) (refuse :lift "a :loc not js's")) (vec (rest l))))
+
+(defn- lift-try [o a]
+  (let [rs (:regions (opts o))
+        own (not-empty (dissoc a :js :tag))
+        base {:name 'js.try :res [] :args [] :attrs own :loc (jloc o)}]
+    (cond (and (:catch a) (:finally a))
+          (let [[_ body fin] rs
+                inner (k/block-ops (second body))
+                p (first inner)]
+            (when-not (and (= 1 (count inner)) (= 'dc.prompt (k/op-name p)) (= :try-catch (:js (:attrs (opts p)))))
+              (refuse :lift "a try's wind does not hold its catch's prompt alone"))
+            (let [[pb ph] (:regions (opts p))]
+              (assoc base :regions [(lift-region pb) (lift-region ph) (lift-region fin)])))
+          (:catch a) (let [[body handler] rs] (assoc base :regions [(lift-region body) (lift-region handler) empty-region]))
+          (:finally a) (let [[_ body fin] rs] (assoc base :regions [(lift-region body) empty-region (lift-region fin)]))
+          :else (refuse :lift "a try without catch or finally"))))
+
+(defn lift-op [o]
+  (let [[_ res nm args] o
+        a (:attrs (opts o))
+        j (:js a)
+        s (when (keyword? j) (name j))]
+    (when-not s (refuse :lift (k/op-name o) " without :js"))
+    (if (= s "try")
+      (do (when-not (#{'dc.prompt 'dc.wind} nm) (refuse :lift "js.try from " nm)) (lift-try o a))
+      (let [[core fixed] (or (get table s) (refuse :lift "no js op " s))
+            inv (get inverse s {})]
+        (when-not (= core nm) (refuse :lift "js." s " from " nm ", the table's " core))
+        (doseq [[kk v] fixed] (when-not (= v (get a kk)) (refuse :lift "js." s "'s " kk " is " (pr-str (get a kk)) ", the table's " (pr-str v))))
+        {:name (symbol (str "js." s)) :res (mapv vnum res) :args (mapv vnum args)
+         :attrs (not-empty (into {} (for [[kk v] (apply dissoc a :js (keys fixed))] [(get inv kk kk) (from-data v)])))
+         :loc (jloc o)
+         :regions (not-empty (mapv lift-region (:regions (opts o))))}))))
+
+(defn lift-unit
+  "a unit read by arbace.kernel back to [HEADER OPS] of the js dialect"
+  [{:keys [header forms]}]
+  (let [src (:source header)
+        fs (filter k/op? forms)]
+    (doseq [f fs] (when-not (= 'unit.js (k/op-name f)) (refuse :lift "a top-level " (k/op-name f))))
+    [(list 'js/ir {:goal (:goal src) :strict (= :strict (:strictness src)) :funcs (count fs)})
+     (vec (for [f fs]
+            {:name 'js.func :res [] :args [] :attrs (from-data (:attrs (opts f))) :loc (jloc f)
+             :regions (mapv lift-region (:regions (opts f)))}))]))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the judge
+
+(defn- slurp-text ^String [^String path]
+  (String. (java.nio.file.Files/readAllBytes (.toPath (java.io.File. path))) java.nio.charset.StandardCharsets/UTF_8))
+
+(defn- spit-text [^String path ^String s]
+  (let [f (java.io.File. path)] (when-let [d (.getParentFile f)] (.mkdirs d))
+    (with-open [o (java.io.FileOutputStream. f)] (.write o (.getBytes s java.nio.charset.StandardCharsets/UTF_8)))))
+
+(defn defined-ops
+  "the operation names the core's tables define"
+  [root]
+  (set (for [f ["flat" "cstruct" "managed" "control" "cr11"]
+             o (:ops (read-string (slurp-text (str root "/test/core/" f ".edn"))))]
+         (:name o))))
+
+(defn- census-of [forms]
+  (frequencies (map (fn [[_ o]] (k/op-name o)) (filter (fn [[_ x]] (k/op? x)) (k/id-items forms)))))
+
+(defn judge-text
+  "a unit's IR text (jsi lower's) lowered and judged: [CORE-TEXT CENSUS] when it holds, else throws with its class"
+  [tbl ^String text id]
+  (let [forms (try (read-string (str "[" text "\n]")) (catch Exception e (refuse :not-read (.getMessage e))))
+        ops (try (jd/verify-unit tbl forms) (catch Exception e (refuse :invalid (.getMessage e))))
+        u (lower-unit (first forms) ops id)
+        t (k/print-unit u)
+        ru (k/read-unit t)]
+    (when (seq (:problems ru)) (refuse :unit (first (:problems ru))))
+    (when-not (= t (k/print-unit ru)) (refuse :unit "printed again, other bytes"))
+    (let [[h lops] (lift-unit ru)
+          back (jd/print-unit tbl h lops)]
+      (when-not (= back text)
+        (let [i (or (first (filter #(not= (.charAt text (int %)) (.charAt back (int %))) (range (min (count text) (count back)))))
+                    (min (count text) (count back)))]
+          (refuse :lift "the lift prints other bytes than jsi's at character " i)))
+      [t (census-of (:forms ru))])))
+
+(defn judge [table-path core-dir list-path out]
+  (let [tbl (jd/read-table table-path)
+        root (str (.getParentFile (.getParentFile (.getParentFile (.getAbsoluteFile (java.io.File. ^String table-path))))))
+        defs (defined-ops root)
+        rows (for [line (str/split-lines (slurp-text list-path)) :when (seq line)
+                   :let [[id ir] (str/split line #"\t")]]
+               (try
+                 (let [[t c] (judge-text tbl (slurp-text ir) id)
+                       new (sort (remove defs (keys c)))]
+                   (spit-text (str core-dir "/" id ".core") t)
+                   (str id "\tok\t" (reduce + (vals c)) "\t" (str/join "," (map #(str % ":" (c %)) new))))
+                 (catch Exception e
+                   (str id "\t" (name (or (::class (ex-data e)) :fault)) "\t" (str/replace (str (.getMessage e)) #"\s+" " ")))))]
+    (spit-text out (str (str/join "\n" rows) "\n"))))
+
+(defn census [root files]
+  (let [defs (defined-ops root)
+        c (apply merge-with + (for [f files] (census-of (:forms (k/read-unit (slurp-text f))))))]
+    (doseq [[nm n] (sort-by (comp - val) c)]
+      (println (str nm "\t" n "\t" (if (contains? defs nm) "defined" "new"))))))
+
+(defn -main [verb & args]
+  (case verb
+    "lower" (let [[table-path ir id] args
+                  tbl (jd/read-table table-path)
+                  forms (read-string (str "[" (slurp-text ir) "\n]"))]
+              (print (k/print-unit (lower-unit (first forms) (jd/verify-unit tbl forms) id)))
+              (flush))
+    "judge" (apply judge args)
+    "census" (census (first args) (rest args))
+    (do (println "core.jspilot: lower TABLE IR ID | judge TABLE CORE-DIR LIST OUT | census ROOT CORE-FILE...") (System/exit 2))))
