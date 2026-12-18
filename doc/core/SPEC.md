@@ -3258,7 +3258,11 @@ CR6-Q2 (a), CR6-Q3 (b).**
   Built below.
 
 **CR6-Q1 as built** (`arbace/kernel.ae`: `indent-cap`, 16; `indent` writes `(min depth 16)` depths). A line deeper than depth
-16 is written at 32 columns; the reader ignores indentation, so the forms, the keys and the `.aeb` are what they were. Five
+16 is written at 32 columns; the reader ignores indentation, so the forms, the keys of forms (`unit-key`, the units' and the
+programs' `.aeb`s `program-aeb` and munits' `aeb` encode, no layer) and those `.aeb`s are what they were. **A text-encoded `.aeb`
+is not** (review 783's M1, corrected by queue 809; CR6-Q-D8, §16.16): `arbace.kernel.enc/encode-text` keeps each unit's layer,
+its text against `print-unit`'s, so a text the printer wrote before the cap now encodes with a layer (other bytes, other
+by-name keys), and an `.aeb` written from such a text before the cap prints back the capped text, not its own. Five
 committed texts held deeper lines and are reprinted, their lines' text after the indentation unchanged:
 `test/core/kernel/scheme-sample.core` (84 columns at its deepest; 52,133 bytes now 46,645), `c-sample.core` (48; 36,826 now
 35,742), `c-sample-units.core` (48; 38,086 now 37,002), `haskell_sample.core` (42; 46,676 now 46,446) and
@@ -3394,6 +3398,26 @@ static), unchanged (`bound`: 18 judged, 0 failed).
 - the gate's steps on these paths (`bin/gate --plan` names them): the core's units and enc steps, and C's flat path's;
 - CR6-Q-D4 for the user.
 
+
+### 16.16 CR6-Q-D4 (b) built, and review 783's findings (queue 809, branch cr6-static-hash-809-1218 from d616e2668, this host: arm64, stage 0, light runs)
+
+Review 783's M1 (the cap and a text-encoded `.aeb`) is corrected first: §16.15's sentence and `arbace.kernel/indent-cap`'s
+docstring, and the decision below. CR6-Q-D4 (b), review 783's L1 and L2 follow in this section.
+
+**DECISION CR6-Q-D8: a text-encoded `.aeb` across the cap (review 783's M1; for the user, (b) recommended and carried).** The
+cap changes `print-unit`'s text, and `arbace.kernel.enc/encode-text` keeps each unit's layer, its text against `print-unit`'s.
+Shown by review 783's probe (scratch, rerun by the VM): base's `scheme-sample.core` encoded with the printer before the cap (no
+layer), its `.aeb` decoded and printed with the capped printer gives 46,645 bytes, not its 52,133; the same text encoded now
+has a layer, other bytes and other by-name keys, and still prints back byte for byte. No text-encoded `.aeb` is stored or
+committed, and CR6's store keys on forms (`unit-key`, no layer).
+- (a) The printer's layout a version the `.aeb` carries (a text-encoded `.aeb` names the layout its layers are against, and a
+  decoder refuses another);
+- (b) **record it**: a text-encoded `.aeb` written before 783 from a text deeper than 16 no longer gives back its text; none is
+  kept;
+- (c) `encode-text` takes the indentation out before comparing (the layer then never holds a line's leading blanks, and a
+  text's own indentation is lost).
+- *Recommended: (b)*, carried here (this paragraph, §16.15's corrected sentence and `indent-cap`'s docstring). (a) when
+  `.aeb`s of texts are kept.
 
 ## 17. CR10: attachment, a crop's reader and printer over a pipe
 
