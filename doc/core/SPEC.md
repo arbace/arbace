@@ -1408,6 +1408,11 @@ bytes 8 and 9, which the rule zeroes. The fixture shows it alone: a stored 3.5 r
 llvm-direct counts this difference by its class (`test/core/kernel/llvm-direct-differs.edn`, `:composed-fp80-store`) and
 fails on any other. The x86_64 record passes this module, so the main host's composed run is to be confirmed (it may run
 another C target or predate the x87 long double).
+**Already fixed on main** (the main session, 2026-12-18): queue 671's f6a3d21d3 (2026-12-16, "llvmi's x86_fp80 store and
+bitcast for ci's q80 long double") replaced the rule: main's `arbace/cpp/lower.ae` writes an x86_fp80's 10 bytes by
+`__builtin_memcpy` under `*ci*`, its comment naming this bug. It is not in this branch's base (df7ccf665, the CR5 line), which
+keeps the old rule. So no records move and no follow-up is owed: the row of `llvm-direct-differs.edn` holds only until the CR5
+line takes main, when decl-type-specifiers' composed run prints `3.5` and the row is retired (the merge plan's CR5 step).
 
 **The 13 that unwind, judged at the fragment level.** `bin/core-kernel llvm` takes llvmi's lowered C for them (the lowering
 `arbace.llvm.run lower-list` writes, C++'s check route) and judges it as llvm-cpp judges cppi's programs (`arbace.kernel.llvm.cpp
@@ -1432,7 +1437,8 @@ runtime), counted and not run here; their direct emission stays refused (CR5-Q4'
 - **800-ld-1. A run that differs by the composed path's own failure.** (a) recorded with its class and evidence in
   `test/core/kernel/llvm-direct-differs.edn`, any other difference failing the step; (b) the lowering's store fixed (drop the
   two zero bytes at offset 8 under `*ci*`), which changes llvmi's lowering and so its records per test, outside this slice.
-  Built: (a); (b) recommended as llvmi's crop's follow-up, with ieee.copysign2's memcmp (the rule's reason) checked after it.
+  Built: (a), until the merge with main: (b) is already main's, queue 671's f6a3d21d3 (above), so the row is retired at the
+  merge and nothing is owed to llvmi's crop.
 
 **For the main host**: llvm-direct over the C pack's 162 (154 emit as before; the 8 measured here on the VM), llvm over all
 of llvmi's corpora (the 13 at the fragment level, and `--linked` with C++'s runtime), the 39 newly emitted ee and tx modules
