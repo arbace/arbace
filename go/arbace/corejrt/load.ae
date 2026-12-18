@@ -103,11 +103,13 @@ constant defined twice in one function is refused (CR9-26 (a)).\n" [^{:tag (* sc
   (delete (.-slots s) nm)
   (aset (.-consts s) nm v))
 
-(go/type loader "loader is a unit's load: its own globals' vars by name (the dynamic ones' names), the mode;
+(go/type loader "loader is a unit's load: its own globals' vars by name (the dynamic ones' names, the names a global-set without
+:declare sets: defined, CR9-60), the mode;
 live: the control live-frame (CR9-39), a closure over the live frame inside a loop too. A Java unit's (java.ae, queue 722):
 java (corejrt.ae's cx :java), its world (cx :world, nil in a Clojure unit), keep (the control keep-values, CR9b-27), the
 last signal given to a label (nsig).\n"
-  (struct ^{:tag (map string (* lang/Var))} globals ^{:tag (slice string)} order ^{:tag (map string bool)} dynamic ^bool install ^bool live
+  (struct ^{:tag (map string (* lang/Var))} globals ^{:tag (slice string)} order ^{:tag (map string bool)} dynamic
+          ^{:tag (map string bool)} defined ^bool install ^bool live
           ^bool java ^any world ^bool keep ^int nsig))
 
 (go/type cx "cx is where an operation loads: its function's scope, the slot its region's yield writes (-1: none), its loop's
@@ -542,6 +544,8 @@ or a :var.\n"
             nm (attrStr (.-attrs f) "name")]
         (when (attrTrue (.-attrs f) "dynamic")
           (aset (.-dynamic l) nm true))
+        (when (not (attrTrue (.-attrs f) "declare"))
+          (aset (.-defined l) nm true))
         (when [(values _ seen) (aget (.-globals l) nm)] (not seen)
           (aset (.-globals l) nm nil)
           (set! (.-order l) (append (.-order l) nm)))))
@@ -571,15 +575,17 @@ var of its own, named but not interned (new Var(ns, sym), CR9-18's private globa
             (set! uo (addr f)))))
       (when (== uo nil)
         (fail "one unit.clojure expected, none found"))
-      (let [l (addr (lit loader :globals (make (map string (* lang/Var))) :dynamic (make (map string bool)) :install install :live live))]
+      (let [l (addr (lit loader :globals (make (map string (* lang/Var))) :dynamic (make (map string bool)) :defined (make (map string bool)) :install install :live live))]
         (range [_ rg (.-regions uo)]
           (collectNames l rg))
         (range [_ nm (.-order l)]
           (let [i (strings/Index nm "/")]
             (when (< i 1)
               (fail "a global's name %s is no NS/NAME" nm))
-            ;; a dynamic global the runtime's var even when private: a binding of its name is the one the unit's code sees (CR9-37)
-            (if (or install (aget (.-dynamic l) nm))
+            ;; a dynamic global the runtime's var even when private: a binding of its name is the one the unit's code sees (CR9-37);
+            ;; a name the unit only declares (every global-set of it :declare, its defining form refused and left out: arbace.spec.alpha's
+            ;; spec-impl, a reify's) the runtime's too, as the refused form's var is (CR9-60, queue 752): a var of its own stays unbound
+            (if (or install (aget (.-dynamic l) nm) (not (aget (.-defined l) nm)))
               (aset (.-globals l) nm (lang/RT_Var_String_String__Var (jrt/Str (subslice nm 0 i)) (jrt/Str (subslice nm (+ i 1)))))
               (aset (.-globals l) nm (lang/Var_New_Namespace_Symbol
                                        (lang/Namespace_FindOrCreate_Symbol__Namespace (lang/Symbol_Intern_String__Symbol (jrt/Str (subslice nm 0 i))))
