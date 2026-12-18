@@ -155,8 +155,15 @@
 (defn- kill9 [pid]
   (.waitFor (.start (ProcessBuilder. ^java.util.List ["kill" "-9" (str pid)]))))
 
+(declare controls*)
+
 (defn controls
-  "[[NAME OK DETAIL] ...]."
+  "[[NAME OK DETAIL] ...] (an element that is a list of rows spliced in)."
+  []
+  (mapcat #(if (string? (first %)) [%] %) (controls*)))
+
+(defn- controls*
+  "The controls' rows, an element a row or a list of rows."
   []
   (let [row (fn [nm [cls msg t] want-cls ^String want-msg bound]
               [nm (and (= cls want-cls) (str/includes? (str msg) want-msg) (< (long t) (long bound)))
@@ -201,12 +208,38 @@
            ["sorted-request" (and e (= [:a 0] (:attach/sorted (ex-data e))) (str/includes? (.getMessage e) "a sorted map in the request's value at [:a 0]")
                                   (= :pong after) (< t 5000))
             (str (if e (str "refused: " (.getMessage e)) (str "not refused: " (pr-str (second r)))) "; then " (pr-str after) " (" t " ms)")]))
-     (let [t0 (System/nanoTime)
-           r (try [:value (at/request :c {:verb :sorted})] (catch arbace.lang.ExceptionInfo e [:refused e]))
+     ;; queue 784c: a sorted map in a symbol's metadata and in a vector's, each refused at [0 :meta :m]; a map whose key is :meta
+     ;; (its path once read back as metadata): each refused by name, the attachment kept
+     (let [one (fn [v path]
+                 (let [r (try [:value (at/request :c {:verb :ping :value [v]})] (catch Throwable e [:refused e]))
+                       ^Throwable e (when (= :refused (first r)) (second r))]
+                   [(boolean (and (instance? arbace.lang.ExceptionInfo e) (= path (:attach/sorted (ex-data e)))
+                                  (str/includes? (.getMessage e) (str "a sorted map in the request's value at " (pr-str path)))))
+                    (if e (str (when-not (instance? arbace.lang.ExceptionInfo e) (str (.getName (class e)) ": ")) (.getMessage e)) (str "not refused: " (pr-str (second r))))]))
+           t0 (System/nanoTime)
+           rs [(one (with-meta 'f {:m (sorted-map 2 "b" 1 "a")}) [0 :meta :m]) (one (with-meta [1] {:m (sorted-map 2 "b" 1 "a")}) [0 :meta :m])]
+           rk [(one {:meta [{:a (sorted-map 2 1)}]} [0 :meta 0 :a]) (one {:meta {:m (sorted-map 2 1 1 2)}} [0 :meta :m])]
            t (ms t0)
-           ^Throwable e (when (= :refused (first r)) (second r))]
-       ["sorted-reply" (and e (str/includes? (.getMessage e) "the reply does not encode: a sorted set in the reply's value at [:forms 0]") (< t 5000))
-        (str (if e (str "refused: " (.getMessage e)) (str "not refused: " (pr-str (second r)))) " (" t " ms)")])
+           after (try (at/request :c {:verb :ping}) (catch Throwable x x))]
+       (list ["sorted-request-meta" (and (every? first rs) (= :pong after) (< t 5000))
+              (str "a symbol's metadata: " (second (first rs)) "; a vector's: " (second (second rs)) "; then " (pr-str after) " (" t " ms)")]
+             ["sorted-request-path" (and (every? first rk) (= :pong after))
+              (str "a map's key :meta: " (second (first rk)) "; " (second (second rk)))]))
+     ;; the reply's: a sorted set, then a sorted map in a symbol's and in a vector's metadata; the attachment kept after each
+     (let [one (fn [shape ^String want]
+                 (let [r (try [:value (at/request :c (cond-> {:verb :sorted} shape (assoc :shape shape)))] (catch arbace.lang.ExceptionInfo e [:refused e]))
+                       ^Throwable e (when (= :refused (first r)) (second r))
+                       after (try (at/request :c {:verb :ping}) (catch Throwable x x))]
+                   [(boolean (and e (str/includes? (.getMessage e) want) (= :pong after)))
+                    (str (if e (str "refused: " (.getMessage e)) (str "not refused: " (pr-str (second r)))) "; then " (pr-str after))]))
+           t0 (System/nanoTime)
+           r0 (one nil "the reply does not encode: a sorted set in the reply's value at [:forms 0]")
+           rs [(one :symbol-meta "the reply does not encode: a sorted map in the reply's value at [:forms 0 :meta :m]")
+               (one :vector-meta "the reply does not encode: a sorted map in the reply's value at [:forms 0 :meta :m]")]
+           t (ms t0)]
+       (list ["sorted-reply" (and (first r0) (< t 15000)) (str (second r0) " (" t " ms, the three)")]
+             ["sorted-reply-meta" (and (every? first rs) (< t 15000))
+              (str "a symbol's metadata: " (second (first rs)) "; a vector's: " (second (second rs)))]))
      (do (at/attach :c {:env ctl-env})
          (row "exit-mid-request" (refusal #(at/request :c {:verb :exit})) :died "exit status 3" 5000))
      (row "after-a-failure" (refusal #(at/request :c {:verb :ping})) :detached "closed after a failure (died)" 1000)
@@ -279,7 +312,9 @@
       (str "read in process and through the server: " (or (same :c c-local c-rem) "the same value, metadata included, the .ae texts byte for byte")
            "; the server started in " (:start-ms h) " ms")]
      ["c-sample.c print" (= c-print ((requiring-resolve 'arbace.repr.c/print-c) (:file-form c-local) (:forms c-local)))
-      (str "the printer both ways: " (count c-print) " characters, the same")]
+      (if (string? c-print)
+        (str "the printer both ways: " (count c-print) " characters" (if (= c-print ((requiring-resolve 'arbace.repr.c/print-c) (:file-form c-local) (:forms c-local))) ", the same" ", NOT the same"))
+        (str "the print through the attachment: " (pr-str c-print)))]
      ["an error" (and (= e-local e-loc2) (= e-loc2 e-rem))
       (str "a file that does not exist, both ways: " (pr-str e-rem))]
      ["C's REPL" (and (= 1 (- (long id1) (long id0))) (= u-rem u-loc) (seq (:units u-rem)))
@@ -517,7 +552,8 @@
         _ (at/detach crop)
         ctl (do (at/attach crop {:env ctl-env})
                 (let [[cls msg t] (refusal #(at/request crop {:verb :garble :of (update (first args) :verb (fn [v] (or v (at/read-verbs crop))))}))]
-                  [(and (= cls :malformed) (str/includes? (str msg) "do not hash to its by-name key") (< (long t) 60000))
+                  ;; the forms' unit garbled, not a refusal's reply (queue 784c)
+                  [(and (= cls :malformed) (str/includes? (str msg) "unit [:forms]'s bytes do not hash to its by-name key") (< (long t) 60000))
                    (str (if cls (str (name cls) ": " msg) (str "not refused: " (pr-str msg))) " (" t " ms)")]))
         nm (name crop)]
     (at/detach crop)
@@ -707,13 +743,18 @@
                                           (do (swap! restarts inc)
                                               (when-let [p (:pid (get @at/attachments crop))] (swap! server-hwm max (or (vm-hwm p) 0)))
                                               (attach!) [:attach (:attach/class (ex-data e)) (.getMessage e)])
-                                          (thrown e))))]
+                                          ;; the pipe's refusal (a request's sorted map, a reply that does not encode): a failure
+                                          ;; in every mode, never a reader's own refusal (queue 784c)
+                                          (if (or (:attach/sorted (ex-data e)) (str/starts-with? (str (.getMessage e)) "the reply does not encode"))
+                                            [:refused (.getMessage e)]
+                                            (thrown e)))))]
                            (swap! tr + (ms t0))
                            (swap! tv + (long (or (:verb-us (:last (get @at/attachments crop))) 0)))
                            v))
             _ (swap! kinds update (kind-of (if rem? b a)) (fnil inc 0))
             _ (let [v (if rem? b a)] (when (and (map? v) (vector? (:forms v))) (swap! nforms + (count (:forms v)))))
             why (cond (and (vector? b) (= :attach (first b))) (str "attachment: " (nth b 2))
+                      (and (vector? b) (= :refused (first b))) (str "the pipe refused: " (second b))
                       both? (same crop a b))]
         (when why (swap! bad inc) (println (str "   FAIL " (:id it) ": " why)))))
     (when rem? (when-let [p (:pid (get @at/attachments crop))] (swap! server-hwm max (or (vm-hwm p) 0))) (at/detach crop))

@@ -3610,11 +3610,15 @@ and the printers sort. Queue 784 enforces it, on 773's tip (760's C++ merged ont
 
 **The refusal.** `arbace.attach/encode-message`, the one encoder of every message both ways, refuses a sorted map or a sorted set
 in a message's head or value (`refuse-sorted`): a search without recursion (a collection's members, a map's keys and values,
-metadata), then the path of the first one, `a sorted map in the reply's value at [:forms 0 5 :function_type 1 0 3 :mem_layout 3
+the metadata of any value that has it, a symbol's included), then the path of the first one, found with the object (`sorted-path`
+gives both, so the path is never read back: queue 784c), `a sorted map in the reply's value at [:forms 0 5 :function_type 1 0 3 :mem_layout 3
 :attrs]: CR10-A15 (a), no sorted map or set crosses the pipe (CR6 keeps no order): a plain map, whose printers sort, or a vector
 of pairs` (`ex-data` `{:attach/sorted PATH}`). On the client it is thrown before the request is written (the attachment kept);
 on the server the reply says it (`the reply does not encode: ...`, §17.11's M5 path), so a reader that builds one is a judged
-difference in every corpus, never a pass; in `attach check` too (queue 784b): every read and request of a row through the
+difference in every corpus, never a pass: in mode `both` by the judge, and in mode `attached` too, where the pipe's refusal (a
+request's sorted map, a reply that does not encode) is counted failed, `the pipe refused: ...`, not as a reader's own throw (queue
+784c: with f172136cf's xegpu reader and the review's one-item list, rc 0 and "1 thrown, 0 failed" before, 17:16:21 UTC; rc 1,
+"1 refused, 1 failed" after, 17:16:29); in `attach check` too (queue 784b): every read and request of a row through the
 attachment is taken as its outcome, so a refused reply is one judged FAIL naming the path (`one side threw: the reply does not
 encode: a sorted map ... at PATH`) and the rows after it still run, and the server garbles a refused reply as it sends one.
 With f172136cf's xegpu reader, `attach check` stopped at the MLIR sample (962350483, 14:58:52-14:59:09 UTC: rc 1, no row
@@ -3624,9 +3628,17 @@ keep encoding what they encode.
 
 **The controls** (`attach check`): `sorted-request`, a request whose value holds `{:a [(sorted-map 2 "b" 1 "a")]}`, refused
 naming `[:a 0]`, then a `:ping` on the same attachment answered; `sorted-reply`, the server's control verb `:sorted` (under
-`ARBACE_ATTACH_CONTROLS`, as the other controls) replying `{:forms [(sorted-set 3 1 2)]}`, refused naming `[:forms 0]`. Run
-against f172136cf's `arbace.attach`, server and readers (2026-12-18 14:03:03-14:03:54 UTC): both fail, `not refused: :pong` and
-`the server has no verb :sorted` (92 judged, 2 failed); at this commit they pass.
+`ARBACE_ATTACH_CONTROLS`, as the other controls) replying `{:forms [(sorted-set 3 1 2)]}`, refused naming `[:forms 0]`, then a
+`:ping` answered. Queue 784c (review of 784): `sorted-request-meta`, a sorted map in a symbol's metadata and in a vector's, each
+refused at `[0 :meta :m]`; `sorted-request-path`, maps whose key is `:meta` (`{:meta [{:a (sorted-map 2 1)}]}`, `{:meta {:m
+...}}`), each refused by name at its path (962350483 read the path back, as metadata, and threw a ClassCastException or named a
+set); `sorted-reply-meta`, `:sorted` with `:shape :symbol-meta` and `:vector-meta`, refused at `[:forms 0 :meta :m]`, a `:ping`
+answered after each. With only f172136cf's `arbace/attach.ae` (17:12:39-17:13:45 UTC) all five fail for the meaningful reason:
+`sorted-request: not refused: :pong`, `sorted-reply: not refused: {:forms [#{1 3 2}]}` (the set's order already changed in
+transit), the metadata and path rows not refused (95 judged, 5 failed); with 88932328f's (17:11:26-17:12:39) the symbol's
+metadata not refused, request and reply, and the `:meta` key a ClassCastException (95 judged, 3 failed); at this commit all
+pass. Each crop's `garbled-forms` row now asks for `unit [:forms]` in the refusal, so a garbled refusal's reply (`unit
+[:reply]`, Wasm's with f172136cf's reader) fails it (it passed before, 17:14:03).
 
 **The audit** (every attached reader: C's and MLIR's (681), Scheme's, assembly's, Wasm's, LLVM's, the JVM's, C++'s): the
 readers' namespaces searched for `sorted-map`, `sorted-map-by`, `sorted-set` and `(sorted ...)`, each hit followed to whether it
