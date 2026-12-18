@@ -156,9 +156,10 @@ IllegalArgumentException for a null primitive or a mismatch.\n"
 (go/type stVirtual "stVirtual is obj.call :dispatch :virtual or :interface (iface), checked as compiled code checks (CR9-35): a
 class's member, a nil receiver raises NullPointerException at once; then a receiver not of c raises jrt's ClassCastException,
 unless java.lang.Object declares the member too (root); then the arguments' casts; then an interface's nil receiver raises
-NullPointerException.\n"
+NullPointerException. ifm: m is an interface's method, called on an object of a class made at run time as that class's own
+(CR9-54, dynMethod).\n"
   (struct ^int r ^{:tag (* jrt/Class)} c ^{:tag (* jrt/MethodInfo)} m ^{:tag (* jrt/MethodInfo)} root
-          ^{:tag (slice (* jrt/Class))} ps ^expr t ^{:tag (slice expr)} as ^bool iface))
+          ^{:tag (slice (* jrt/Class))} ps ^expr t ^{:tag (slice expr)} as ^bool iface ^bool ifm))
 (go/method run ^int [^{:tag (* stVirtual)} s ^{:tag (* frame)} f]
   (let [tv (.ev (.-t s) f)
         m (.-m s)]
@@ -171,8 +172,19 @@ NullPointerException.\n"
     (let [vs (checkedArgs (.-ps s) (.-as s) f)]
       (when (== tv nil)
         (raise (jrt/NPE)))
+      (when (and (.-ifm s) (== m (.-m s)) (lang/Compiler_AOT_IsDyn_O__Z tv))
+        (set! m (dynMethod m (.-ps s) tv)))
       (put f (.-r s) (jrt/Box ((.-Invoke m) tv (convertArgs (.-ps s) vs))))
       sNext)))
+
+(go/func dynMethod "dynMethod is interface method m (parameters ps) as receiver tv's class has it, tv an object of a class made at
+run time (a proxy or reify the runtime made: no Go type with the interface's methods, which m's invoke converts to): its class's
+own public method, as the reflector finds it, else m (corejrt.ae's invoke-method, CR9-54 (a)).\n"
+  ^{:tag (* jrt/MethodInfo)} [^{:tag (* jrt/MethodInfo)} m ^{:tag (slice (* jrt/Class))} ps ^any tv]
+  (let [dm (lookup (fn ^any [] (.Ref (.GetMethod_String_Class1__Method (jrt/GetClass tv) (jrt/Str (.-Name m)) (classArray ps)))))]
+    (when (== dm nil)
+      (return m))
+    (.Info (assert (* jrt/Method) dm))))
 
 (go/func callStep "callStep loads obj.call {:member \"C/name\" :desc :dispatch} (CR9-5 (a)).\n"
   ^step [^Map a ^{:tag (slice expr)} rd ^int r]
@@ -190,8 +202,10 @@ NullPointerException.\n"
       (case ["virtual" "interface"]
         (when (!= n (- (len rd) 1))
           (fail "obj.call %s: %d arguments for %d parameters" (attrStr a "member") (- (len rd) 1) n))
-        (return (addr (lit stVirtual :r r :c c :m (resolveMethod c nm ps) :root (rootMethod nm ps) :ps ps
-                           :t (aget rd 0) :as (subslice rd 1) :iface (== (attrStr a "dispatch") "interface"))))))
+        (let [jm (resolveMethodOf c nm ps)]
+          (return (addr (lit stVirtual :r r :c c :m (.Info jm) :root (rootMethod nm ps) :ps ps
+                             :t (aget rd 0) :as (subslice rd 1) :iface (== (attrStr a "dispatch") "interface")
+                             :ifm (.IsInterface__Z (.GetDeclaringClass__Class jm))))))))
     (fail "obj.call %s: :dispatch %s" (attrStr a "member") (attrStr a "dispatch"))
     nil))
 
