@@ -2364,7 +2364,8 @@ version. The dialects (CR6-P6): each core dialect named by its operations' prefi
 `kernel`, the kernel's own syntax (`arbace.kernel`'s operation and block keys and its top-level heads); `mlir`, an MLIR unit's
 operations (§9); and the crops' forms, `java-forms`, `go-forms`, `c-forms` and `clojure`, whose versions have no table here and
 are raised by hand. A unit uses `kernel` and the prefix dialects of its operations' names (`mlir` for a name of no core
-prefix); a crop's forms unit uses its crop's. **`bin/core-kernel enc dialects`** (and the default `enc` check) recomputes every
+prefix), and a managed unit its crop's (`scheme-dump`, `wasm-forms`, `ocaml-lambda`, `python-ir`, `haskell-stg`, `go-forms`,
+`clojure`, `java-forms`: the crop's forms its attributes hold, §16.14, CR6-P15); a crop's forms unit uses its crop's. **`bin/core-kernel enc dialects`** (and the default `enc` check) recomputes every
 SHA-256 and fails when a table changed with its version unchanged, naming the new SHA-256; its control changes a definition and
 is refused.
 
@@ -2939,6 +2940,216 @@ and the comments before a form are the form's predecessor's layer.
 - (c) (a) written beside the run's rows (`$work/cstruct/aeb/ID.aeb`): the encoded corpus kept for CR10's readers, its disk the
   units' (about 30% of their text).
 - *Recommended and carried: (a).*
+
+### 16.14 The managed and control units (queue 741, branch cr6-managed-units-741-1218 from 90a938176, this host: arm64, stage 0, light runs)
+
+What §16.8 and §16.12 did for the flat path, done for the units CR7 to CR11 lower: Scheme's dumps (§19.6), Clojure's
+namespaces (§21), Java's nests (§24), Wasm's modules (§22), OCaml's Lambda (§23), Go's programs (§25), Python's code objects
+(§26) and Haskell's STG modules (§27). Each crop lowers a program into one core unit; `arbace.kernel.munits`
+(`arbace/kernel/munits.ae`) splits it into units, links them back, and judges the split through the `.aeb`. What is built
+carries each recommendation below (CR6-P13 to CR6-P22; the task named them from P11, which §16.13 already holds), **not
+taken**.
+
+**The split** (`split`, `link`). A unit a top-level operation (CR6-D7 (a)), as CR4a's (§16.8), with these additions:
+
+- **Regions as units** (CR6-P14). An operation whose regions are its source's forms, `unit.clojure` (a top-level form a
+  region) and `unit.java` (a method a region), is a *shell*, the operation without its `:regions`, and one unit a region,
+  `(op [] unit.region [] :regions [R] :id 1)`; a region's name its method (`unit.java`'s `:methods`) or the var it sets
+  (`unit.global-set`'s `:name`).
+- **Bindings as units** (CR6-P19). An operation of one region of one block whose operations are a sequence of bindings, each
+  its operations and then the `unit.global-set` that binds it by name, no value of one used by another (`unit.haskell`: a
+  module's top-level bindings, measured: no value crosses two of them), is a shell and one unit a binding, `unit.region`
+  holding a block of the binding's operations (the block's header copied). A module where a value crosses two bindings stays
+  one unit (the control `slices-crossing`).
+- **Names** (CR6-P16): `[OP & PARTS]`, PARTS the attributes that say what the operation is of (`:sym`, `:kind`, `:name`,
+  `:module`, `:index`, `:data`, `:elem`, `:func`, an `:item`'s or `:form`'s head and name, a `:header`'s `:file`), a region's
+  `[... :region KEY]`, a binding's `[... :slice NAME]`; a name met again `[NAME K]`.
+- **Per unit, from their least** (the bases in the link): its ids from 1 (CR6-D8 (a)); its value names `%N` from their least
+  (CR6-P13: the lowerings number values program-wide, so one value more moved every later unit); for Clojure the process
+  counters of its closures' classes, `fn__N` (CR6-P17: c2j numbers them per process, so the same namespace lowered twice in
+  one process gave other units, 13 of 15 moved by a re-lowering alone); its source lines (CR6-P18): a map's `:line`, Python's
+  `:firstlineno` and `:loc [:py I LINE COLS]`, Go's positions under its `go`-namespaced keys (`:go/pos`, `:go/apos`,
+  `:go/parens`, `:go/ops`, `:go/comments`, ...: every `[LINE COL ...]`), and the `:line N` of a Clojure var's printed metadata
+  (`core.const`'s `:datum`). Each is a bijection (a subtraction at places the structure decides), so the link is exact.
+- **Aliases.** Each unit holds the alias definitions it uses (`(type-alias-def "any" ...)`, every crop's), so that it is a
+  kernel unit of its own; the link holds the program's own and puts them back.
+- **The link** (`unit.link`, `test/core/cstruct.edn`): `{:header H :units [ENTRY ...]}`, H the program's header but its
+  `:next-id`; an ENTRY `[:form J]` (the link unit's J-th form), `[NAME BASE]`, `[NAME BASE [[RNAME RBASE] ...]]` (a shell and
+  its regions) or `[NAME BASE [[SNAME SBASE] ...] :slices]`; BASE `{:values V :classes C :lines L}`, each left out when 0 or
+  none.
+- **Canonical** (`canonical`): a unit is split as its text reads (§2). The lowerings give some kinds in memory that their text
+  does not (Clojure's `:line`, an `Integer` from the reader, prints and reads as a long; CR6-P1's tag 19 would key them apart).
+
+**The judge** (`judge`, as CR4a's `judge-top`): the program's unit split, every unit a kernel unit, the units' text read back
+the same units and printed again the same bytes, the units and their link encoded to one `.aeb` in memory and decoded (each
+section checked against its by-name key, the index against its digest) to the same forms, and the decoded units linked to the
+program's unit, **printed byte for byte**.
+
+**The verbs.** `bin/core-kernel units managed` (`sample`, the default; 13 s): each crop's sample lowered from its input
+(`scheme-sample.dump`, `wasm-sample.wast`'s five modules, `ocaml_sample.ae`, `python_sample.ir`, `haskell_sample.stg.ae`,
+go_sample's forms, `arbace.set`'s source), judged; one edit of each sample's input, a constant of one function, measured; the
+controls. `units managed judge LIST OUT`: every input of LIST (`CROP TAB ID TAB PATH [TAB FILE]`), rows in OUT, the units'
+keys in `OUT.keys`, the totals and the distinct units a crop. `units managed edit CROP ID A B [FILE]`: the units whose by-name
+key moved between inputs A and B.
+
+**The crops' dialects** (CR6-P15). A managed unit's attributes hold its crop's forms: a Wasm unit's `:item (wasm/type 0 (func
+[i32 i32] [i32]))`, a Go unit's `:item` and `:form` (the Go forms with their positions), OCaml's constants `(immstring ...)`,
+`(int32 ...)`, `(block ...)`, Haskell's `(int ...)`, `(word ...)`, Python's code objects' fields, Scheme's constants as si
+prints them, Clojure's and Java's names and descriptors. No dialect versioned them: a change to repr/wasm's items would have
+left every encoded Wasm unit readable with another meaning. `enc/unit-dialects` now adds, to a unit whose `:source`'s `:crop`
+is one of `enc/crop-attr-dialects`, its crop's dialect: `scheme-dump`, `wasm-forms`, `ocaml-lambda`, `python-ir`,
+`haskell-stg` (new in `test/core/dialects.edn`, version 1, no table: raised by hand, as `java-forms` is), `go-forms`,
+`clojure` and `java-forms` (there already). C's units (`:c`) are left as they were (CR6-P15 (c)).
+
+**The versions appended:** `unit` 12 (`unit.region`, new in `test/core/managed.edn`; `unit.link`'s managed form in
+`test/core/cstruct.edn`); the five crop dialects above, each `[[1 nil]]`.
+
+**The controls** (`units managed`, each failing the judge with its own message, or refused by the decoder):
+
+| control | what | refused by |
+|---|---|---|
+| `unit-dropped` | a Wasm unit dropped from the decoded units | "which no unit is" |
+| `unit-bytes` | a byte of a unit's section changed in the `.aeb` | "do not hash to its by-name key" |
+| `regions-swapped` | two region units of `arbace.set` swapped in the link | "linked, printed, other bytes" |
+| `slices-swapped` | two binding units of haskell_sample swapped in the link | the same |
+| `slices-crossing` | a binding's `unit.global-set` given the value of the binding before it | the module not sliced |
+| `value-base` | a region unit's values' base raised by one in the link | "linked, printed, other bytes" |
+| `class-base` | its class counters' base raised by one | the same |
+| `line-base` | its lines' base raised by one | the same |
+| `crop-dialect-version` | a Wasm `.aeb` read by a reader built for `wasm-forms` 2 | "this reader is built for version" |
+| `crop-dialect-unknown` | the same read by a reader without `wasm-forms` | "unknown dialect wasm-forms" |
+
+`bin/core-kernel units managed`: 28 judged (the 11 programs of the 7 samples, 7 edits, 10 controls), 0 failed, 13 s. `enc` (85 checks), `check` (14 samples, 2 pairs, 46 controls), `units` (12) and `control` (11) pass as before, 0 failed.
+
+**The proof: each crop's units, text ↔ binary byte for byte** (`units managed judge`, one process a crop, one at a time,
+`taskset -c 0-3`, GOMAXPROCS 2, `ulimit -v` 8 GiB; 2026-12-18 06:35 to 07:07 UTC, the end times from the logs). The inputs are what this host holds, read
+where the crops' own runs left them (other worktrees' `.tmp/`, the main checkout's pinned stores): a program a row, each
+lowered as its crop's judge lowers it.
+
+| crop | the inputs (on this host) | programs | lowered and judged | byte for byte | units | distinct by key | by forms | units' text | `.aeb` | wall, peak |
+|---|---|---:|---:|---|---:|---:|---:|---:|---:|---|
+| Scheme | si's dumps left by the crops' runs (`scheme --corpus check, srfi, r7rs, ecraven`), every one found, 39 | 40 | 39 | 39 of 39 | 139 | 63 | 63 | 40,732,543 | 12,087,516 (29.7%) | 5 m 5 s, 3.05 GB |
+| Wasm | the spec testsuite at 92a3d806 (`.tmp/wasm/tree`), every script: its modules | 2,514 | 2,514 | 2,514 of 2,514 | 23,870 | 12,044 | 12,033 | 10,455,228 | 11,711,043 (112.0%) | 4 m 13 s, 1.35 GB |
+| OCaml | oi's stdlib Lambda (73) and the testsuite's dumps of `ocaml`'s list (25) | 98 | 94 (4 effects, the lowering's own refusal) | 94 of 94 | 94 | 94 | 94 | 9,750,880 | 3,449,725 (35.4%) | 1 m 27 s, 1.28 GB |
+| Python | pyi's IR of the AOT corpus (`python --aot`'s 151, test/python's samples and synth) | 151 | 151 | 151 of 151 | 1,620 | 1,427 | 1,427 | 4,105,645 | 3,090,493 (75.3%) | 1 m 22 s, 0.98 GB |
+| Haskell | the libraries' STG pack at -O0 (haskell-stg-libs-O0-ghc-9.14.1), every 10th module of 510 | 51 | 51 | 51 of 51 | 2,193 | 2,193 | 2,091 | 5,590,030 | 3,380,505 (60.5%) | 1 m 33 s, 1.17 GB |
+| Go | linux-test's forms of mode `:full`, the 43 programs of a `go --step` slice | 43 | 41 (2 the checker's `:init-order` refusal) | 41 of 41 | 573 | 572 | 572 | 944,402 | 714,313 (75.6%) | 42 s, 1.66 GB |
+| Clojure | `clojure-sample`'s namespaces but cr9.sample (`test/core/clojure`'s, off the tools' path), lowered from the checkout | 23 | 23 | 23 of 23 | 508 | 508 | 505 | 2,312,032 | 1,363,676 (59.0%) | 50 s, 1.04 GB |
+| Java | `java-check --levels core --essential` (428 tests, 428 pass, 416 s) with `ARBACE_CORE_UNITS`: every nest's unit it loaded | 486 | 486 | 486 of 486 | 3,050 | 3,050 | 2,306 | 8,018,727 | 4,846,245 (60.4%) | 60 s, 0.99 GB |
+| **all** | | **3,406** | **3,399** | **3,399 of 3,399** | **32,047** | | | **81,909,487** | **40,643,516 (49.6%)** | |
+
+
+Every program a crop lowers passes: split, read back, encoded, decoded, linked, **printed byte for byte**. The programs not
+lowered are their crops' own refusals, the same classes their judges record (OCaml's effects, §23; Go's checker on two
+programs' `:init-order`, §25), and one file of the Scheme list that is no Scheme dump (`k2-raiser`'s `r8/vec.dump`, a flat
+unit's dump). Distinct by key counts the units' sections (their names inside); by forms, their forms alone. Wasm's `.aeb` is
+112% of its units' text, musl's case (CR6-P9): 23,870 units of 438 bytes of text on average, each with its table and keys.
+
+**One edit moves one unit.** The edit of each sample's input (`units managed`), and an insertion where it shows what a unit's
+name or attributes hold (`units managed edit`):
+
+| crop | the edit (the input's text) | units | moved by name | the link |
+|---|---|---:|---:|---|
+| Scheme | `scheme-sample.dump`: a constant `"again"` made `"agaim"` | 3 | 1 (the program's unit) | the same |
+| Wasm | `wasm-sample.wast`: `(i32.const 42)` made 43 (five modules) | 50 | 1 (`["core.func" 4]`) | the same |
+| Wasm | a function inserted first in module 1 | 32 | 28 (the indices after it) | moved |
+| OCaml | `ocaml_sample.ae`: a constant `"Ocaml_sample.Bad"` changed | 1 | 1 (the module) | the same |
+| Python | `python_sample.ir`: a constant `"scale"` changed | 34 | 1 (the module's code) | the same |
+| Python | `python_sample.py`: a blank line inserted before the first statement, compiled again (`arbace.kernel.python ir`) | 34 | 4 (the module, its three class bodies' `__firstlineno__`) | moved |
+| Haskell | `haskell_sample.stg.ae`: `(int 31)` made 30 | 21 | 1 (`lookupBit64`'s binding) | the same |
+| Go | go_sample's forms: circle's `area`'s constant 3 made 4 | 20 | 1 (`["core.func" "area" "go/method" "area" 2]`) | the same |
+| Clojure | `arbace/set.ae`: `union`'s `(reduce conj s1 s2)` made `s2 s1` | 15 | 1 (`union`'s region) | moved (the class counters' bases: the lowering's process numbered on) |
+| Clojure | a blank line inserted after the `ns` form | 15 | 2 (`subset?`, `superset?`: their var's `:line` a constant) | moved |
+| Java | t03218's unit (`ARBACE_CORE_UNITS`'s text): a constant `2.5` of `main` made `3.5` (the unit's text, not the Java source) | 30 | 1 (`main`'s region) | the same |
+
+
+Before CR6-P17 and P18, the Clojure constant moved 13 of 15 units (the counters) and the inserted line 13 of 15 (the lines);
+Python's inserted line 34 of 34. What still moves is a value the program sees: Python's class bodies hold their
+`__firstlineno__` as a constant, and `arbace.set`'s `subset?` and `superset?` evaluate their var's metadata, its `:line`, as a
+constant. Wasm names its functions, globals and types by index, so a function inserted first moves the units after it
+(CR6-P21). Scheme's and OCaml's programs are one unit (CR6-P20): their edits move the program.
+
+**Decisions (CR6-P13 to CR6-P22), not taken: what is built carries the recommended option.**
+
+**DECISION CR6-P13: value names and kinds per unit.**
+- (a) **Each unit's `%N` from its least, the base in the link; a unit split as its text reads** (`canonical`).
+- (b) Values renamed in their order of definition, the map in the link: the same keys, a longer link.
+- (c) As the lowerings name them, program-wide: one value more moves every unit after it.
+- *Recommended and carried: (a).*
+
+**DECISION CR6-P14: the regions of `unit.clojure` and `unit.java`.**
+- (a) **A shell and one `unit.region` a region** (`unit` 12), split and linked by CR6.
+- (b) The lowerings (CR9's, CR9b's, their twins) emit one top-level operation a form or a method: no shell, no `unit.region`;
+  the twins' loaders change.
+- (c) A namespace or a nest one unit: an edit moves it whole.
+- *Recommended and carried: (a)*, (b) when a stage needs a namespace's forms keyed apart at its own load.
+
+**DECISION CR6-P15: the crops' forms in attributes.**
+- (a) **A dialect a crop, added to its units' dialects** (`enc/crop-attr-dialects`): the five new ones raised by hand.
+- (b) A table of each crop's attribute kinds (the constants' heads, the item grammar), hashed as the core dialects are, so an
+  edit without a version fails the check: a table to keep per crop.
+- (c) As before: the crops' data unversioned in the units.
+- C's CR4a units hold `:c.form`s too; they are left out, so that no C unit's bytes move here: `c-forms` added to them with
+  CR4a's next change.
+- *Recommended and carried: (a)*, (b) for a crop whose attribute grammar changes often.
+
+**DECISION CR6-P16: a managed unit's name.**
+- (a) **The operation's name and its naming attributes**, `[NAME K]` for a repeat.
+- (b) A name by the content's hash: stable under renaming, never under an edit.
+- *Recommended and carried: (a).*
+
+**DECISION CR6-P17: Clojure's process counters (`fn__N`).**
+- (a) **From their least per unit, the base in the link** (`counter-crops`): the units stable, the link moving.
+- (b) c2j numbers a form's classes from its own start: the same names in every process; c2j's class names, and the AOT's
+  records that hold them, change.
+- (c) As they are: a namespace lowered twice gives other keys.
+- *Recommended and carried: (a)*, (b) if c2j's class names are ever made per form for their own reasons.
+
+**DECISION CR6-P18: source lines in attributes.**
+- (a) **From their least per unit, the base in the link** (`map-lines`, per crop's places).
+- (b) The lowerings keep lines out of the attributes, in a side table per unit (as §16.5's positions section keeps the
+  reader's): the cleaner split; every crop's lowering and lift change.
+- (c) As they are: a line inserted moves every unit below it.
+- *Recommended and carried: (a)*, (b) when a crop's lowering next changes its locations.
+
+**DECISION CR6-P19: Haskell's bindings.**
+- (a) **A shell and one unit a binding** when no value crosses two bindings, else the module one unit.
+- (b) The lowering emits one top-level operation a binding.
+- (c) The module one unit.
+- *Recommended and carried: (a).*
+
+**DECISION CR6-P20: Scheme's and OCaml's programs.** A program is one scope (Scheme's `scf.scope` of cells, OCaml's nested
+lets); values cross its definitions.
+- (a) **One unit a program (a dump's unit, a Lambda module)** as now.
+- (b) The lowerings name a program's top-level definitions (a cell's or a global's name) and refer to each other by name, as
+  Haskell's do: a unit a definition, (a)'s split then (P19 (a)).
+- *Recommended: (b)* as the next step of CR7's and CR11's OCaml lowering; *carried: (a).*
+
+**DECISION CR6-P21: Wasm's indices.**
+- (a) **Names by index, as Wasm's own identity is**: an insertion moves the units after it.
+- (b) Names by the text format's symbolic names (`$add`) where the module gives them, the indices in the link: binary modules
+  have none.
+- *Recommended and carried: (a).*
+
+**DECISION CR6-P22: the managed units' content keys.** They name each other by global names (`unit.global-get`'s `:name`,
+`core.fn-ref`'s `:prim`), not by unit.
+- (a) **No graph yet: each unit's content key its own** (flags' bit 0 clear), as CR4a's.
+- (b) The graph from the names a unit reads to the units that set them.
+- *Recommended and carried: (a)*, (b) when a stage keys by content.
+
+**DECISION CR6-P23: where the check runs.** `units managed` reads every crop's lowering (the Go checker over `tamago/goroot`'s
+forms among them), beyond the inputs of the gate's `core-kernel` step.
+- (a) **A verb of its own, run by hand and in the crops' runs**: no gate step yet.
+- (b) A step of the full tier, its inputs every crop's lowering and the samples.
+- *Recommended: (b)*; *carried: (a)*, the step's inputs the main host's to declare.
+
+**For the main host** (heavy):
+- each crop's whole corpus judged per unit: the lists as the crops' runs make them (`bin/core-kernel scheme --corpus ...`'s
+  dumps, `wasm`'s testsuite, `ocaml --stdlib --testsuite`'s dumps, `python --aot --stdlib --lib-test`'s IR, `haskell --libs
+  --progs`'s modules, `go`'s linux-test forms, the 24 namespaces of `clojure-sample`, `java-check --levels core --essential`
+  with `ARBACE_CORE_UNITS`), then `bin/heavy-lock bin/core-kernel units managed judge LIST OUT` a crop; Python's Lib and its
+  corpora are not on this host (the user's choice).
+- Go's insertion edit (the forms read again by repr/go from an edited source).
 
 
 ## 17. CR10: attachment, a crop's reader and printer over a pipe
