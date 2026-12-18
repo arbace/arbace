@@ -4,6 +4,8 @@
 # SIGPIPE (141). Each control takes the guard's own text from the slice (a function whole, or the statement found by its
 # text), runs it under pipefail on fabricated input whose match comes first and is followed by 5000 more lines, and checks
 # the branch taken; a clean input checks the other branch. Against the files before 734's fixes the overrun cases fail.
+# Since 746 the counts also with a grep that stops at its first match without draining its input; against the files
+# before 746 those cases fail.
 # Seconds, no build, no executable.
 # Usage: test/bin/pipefail-grep-core-test.bash
 set -uo pipefail
@@ -66,7 +68,7 @@ for ((i = 1; i <= 50; i++)); do printf 'm%d\tequal\tok\tok\tpass\n' $i; done > "
 
 # 4-5. wasm-run's run-sample: a row that does not pass first of 5000, in the sample and in the speed run
 eval "wasm_rows() { local w=\$1
-if $(line bin/lib/core/wasm-run '^  if grep -v .*"\$w/rows\.core" \|' | sed -e 's/^ *if //' -e 's/; then$//'); then echo bad; else echo good; fi; }"
+if $(line bin/lib/core/wasm-run '^  if .*grep -v .*"\$w/rows\.core" \|' | sed -e 's/^ *if //' -e 's/; then$//'); then echo bad; else echo good; fi; }"
 eval "wasm_speed() { local w=\$1 fails=0
 $(line bin/lib/core/wasm-run '"\$w/speed/rows\.core" \| grep -[a-z]+ ' | sed 's/^ *//') > /dev/null
 echo \$fails; }"
@@ -80,6 +82,17 @@ rows "$T/wa/g/rows.core" '["valid/x" :fail "valid rows are not judged here"]'; c
 [ "$(wasm_rows "$T/wa/g")" = good ] && ok "wasm-run sample: every judged row passing passes" || no "wasm-run sample: every judged row passing failed"
 [ "$(wasm_speed "$T/wa/b")" = 1 ] && ok "wasm-run speed: a failing row first of 5000 fails" || no "wasm-run speed: a failing row first of 5000 passed"
 [ "$(wasm_speed "$T/wa/g")" = 0 ] && ok "wasm-run speed: every judged row passing passes" || no "wasm-run speed: every judged row passing failed"
+
+# 6-9. the counts (746): `WRITER | grep -vc PAT > /dev/null` held only because GNU grep, seeing /dev/null, stops at the
+# first match and then drains its stdin; a grep that stops without draining (ugrep does) leaves the writer 141. Here such
+# a grep: -m1 added to each count (a stop at the first selected line, no drain); the count read from a pipe holds
+grep() { local a; for a; do case $a in --*) ;; -*c*) command grep -m1 "$@"; return ;; esac; done; command grep "$@"; }
+c=$(go_class "$T/g1"); [ "$c" != core ] && ok "go-run, a grep that does not drain: a goi function first of 5000 goi lines classed $c" || no "go-run, a grep that does not drain: classed core"
+o=$(go_sample_run "$T/gs" s1 f ns u); st=$?
+[ $st = 1 ] && ok "go-run sample, a grep that does not drain: a goi function first of 5000 goi lines fails" || no "go-run sample, a grep that does not drain: passed ($st)"
+[ "$(wasm_rows "$T/wa/b")" = bad ] && ok "wasm-run sample, a grep that does not drain: a failing row first of 5000 fails" || no "wasm-run sample, a grep that does not drain: passed"
+[ "$(wasm_speed "$T/wa/b")" = 1 ] && ok "wasm-run speed, a grep that does not drain: a failing row first of 5000 fails" || no "wasm-run speed, a grep that does not drain: passed"
+unset -f grep
 
 echo "pipefail-grep-core-test: $((n - bad)) of $n passed"
 [ $bad = 0 ]
