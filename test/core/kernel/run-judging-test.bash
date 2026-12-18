@@ -17,6 +17,9 @@
 #                another slice's kept and a slice written again in place; a row recorded equal in any block now refused, timeout
 #                or lost fails, a row of no block passes; py_record and hs_record normalize their rows (a refused row's class:
 #                python's OWN-STATE, a lib-test row's its module's, haskell's detail's first word)
+#   fallbacks    (queue 795) python-run's py_fallbacks: the logs' "execs" and "toloop" lines summed (each process's, by
+#                operation), "-" for a run that logged none; the record's :fallbacks written from a row's count, and a later
+#                row with more printed, not failed
 # RUN_JUDGING_LIB names another directory to source the four files from (the queue's demonstration: the files as before 743,
 # where every case must fail). Usage: test/core/kernel/run-judging-test.bash
 set -uo pipefail
@@ -55,6 +58,28 @@ case_py_logs() {
   printf 'mod eeee /lib/test/test_cf/test_pool.py\ncore <module> eeee\n' > "$d/ltd.log"
   got=$(py_logs "$d" ltd dddd test.test_cf.test_pool); [ "$(cut -f6 <<< "$got")" = ok ] \
     && ok "py-logs: a dotted module id (test.test_cf.test_pool) found by its file, test_cf/test_pool.py" || bad "py-logs: dotted gave '$got'"
+}
+
+# fallbacks (queue 795)
+case_fallbacks() {
+  local d=$T/fallbacks got out
+  mkdir -p "$d"
+  declare -F py_fallbacks > /dev/null || { bad "fallbacks: no py_fallbacks (bin/lib/core/python-run)"; return; }
+  printf 'core <module> aaaa\nexec <module> aaaa match-class*2,format*1\nexecs 7 match-class*5,format*2\ntoloop 0\nexecs 3 match-class*1,with-enter*2\ntoloop 4\n' > "$d/two.log"
+  printf 'core <module> aaaa\nstats native 1 loop 2\n' > "$d/none.log"
+  got=$(py_fallbacks "$d" two); [ "$got" = "$(printf '14\tmatch-class*6,to-loop*4,format*2,with-enter*2')" ] \
+    && ok "fallbacks: two processes' execs and toloop summed, by operation, the most first" || bad "fallbacks: two gave '$got'"
+  got=$(py_fallbacks "$d" none); [ "$(cut -f1 <<< "$got")" = - ] \
+    && ok "fallbacks: a run that logged no count is -, not 0" || bad "fallbacks: none gave '$got'"
+  declare -F run_record_write > /dev/null || { bad "fallbacks: no run_record_write"; return; }
+  printf 'p/a\tequal\t-\t3\np/b\tequal\t-\t-\np/c\trefused\tnocore\t0\n' > "$d/n1"
+  run_record_write "$d/r.edn" aot "a test record" "$d/n1"
+  grep -q '^  :fallbacks {$' "$d/r.edn" && grep -q '^   "p/a" 3$' "$d/r.edn" && grep -q '^   "p/c" 0}$' "$d/r.edn" && ! grep -q '"p/b" -' "$d/r.edn" \
+    && ok "fallbacks: the record's :fallbacks, a row's count, none for a row that logged none" || bad "fallbacks: the record: $(tr '\n' ';' < "$d/r.edn")"
+  printf 'p/a\tequal\t-\t5\np/b\tequal\t-\t9\np/c\trefused\tnocore\t0\n' > "$d/n2"
+  if out=$(run_record_check "$d/r.edn" "$d/n2") && grep -q "more fallbacks than the record's: p/a 5 (recorded 3)" <<< "$out" && ! grep -q p/b <<< "$out"; then
+    ok "fallbacks: a row with more than the record's printed, the check passing"
+  else bad "fallbacks: the check: $(tr '\n' ';' <<< "$out")"; fi
 }
 
 # lib-test: W/runs.tsv (ID CORE-RC CORE-SHA CORE-ERR LOOP-RC LOOP-SHA LOOP-ERR CORE-MS LOOP-MS CORE-N PYI-N REFUSALS OWN-N LOOP-N
@@ -148,7 +173,7 @@ case_run_record() {
   mkdir -p "$d/py" "$d/hs"
   printf 'p/a\trefused\tx\tx\tx\tx\tx\t0\t0\t\t0\t-\tnounit:control\n' > "$d/py/rows.tsv"
   root=$d/root; mkdir -p "$root/test/core/kernel" "$root/bin/lib/core"; cp "$lib/run-record" "$root/bin/lib/core/"
-  py_record "$d/py" aot "" > /dev/null; [ "$(cat "$d/py/norm.tsv")" = "$(printf 'p/a\trefused\tnounit:control')" ] \
+  py_record "$d/py" aot "" > /dev/null; [ "$(cat "$d/py/norm.tsv")" = "$(printf 'p/a\trefused\tnounit:control\t-')" ] \
     && ok "run-record: py_record's row: a refused program's class its OWN-STATE" || bad "run-record: py_record: $(cat "$d/py/norm.tsv")"
   printf 'h/a\trefused\tpass\tpass\t-\t0\t0\tcover:nocore the run hsi'"'"'s alone\nh/b\trefused\t-\t-\t-\t0\t0\tunrecorded h/b: no STG\n' > "$d/hs/rows.tsv"
   hs_record "$d/hs" "samples,synthetic" 1 > /dev/null; grep -q '^ "samples,synthetic" {:rows 2 :outcomes {"refused" 2} :refused {"cover:nocore" 1 "unrecorded" 1}$' "$root/test/core/kernel/haskell-run-results.edn" \
@@ -160,6 +185,7 @@ load python-run && { case_py_logs; case_lib_test; }
 load haskell-run && { case_hs_cover; case_hs_summary; }
 if [ -f "$lib/run-record" ]; then load run-record; fi
 case_run_record
+case_fallbacks
 for f in ocaml-run go-run; do load $f; done
 declare -F ocaml_run_record_check > /dev/null && declare -F go_run_record_check > /dev/null || bad "records: no ocaml_run_record_check or go_run_record_check in $lib"
 case_records

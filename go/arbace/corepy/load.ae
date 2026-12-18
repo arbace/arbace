@@ -18,7 +18,9 @@
   [xBuildTuple 30] [xBuildList 31] [xBuildSet 32] [xBuildMap 33] [xBuildSlice 34] [xListAppend 35] [xSetAdd 36] [xMapAdd 37]
   [xListToTuple 38] [xUnpackSequence 39] [xLoadAttr 40] [xStoreAttr 41] [xSubscr 42] [xStoreSubscr 43] [xDeleteSubscr 44]
   [xGetIter 45] [xCall 46] [xMakeFunction 47] [xPushExcInfo 48] [xPopExcept 49] [xCheckExcMatch 50]
-  [xExec 51] [xReturn 52] [xRaise 53] [xReraise 54] [xBr 55] [xCond 56] [xForIter 57] [xBad 58])
+  [xExec 51] [xReturn 52] [xRaise 53] [xReraise 54] [xBr 55] [xCond 56] [xForIter 57] [xBad 58]
+  ;; queue 795: the evaluator's own steps for what it left to pyi's loop (own.ae; doc/core/SPEC.md §30.2)
+  [xYieldValue 59] [xFormat 60] [xBuildString 61] [xGetLen 62] [xLoadBuildClass 63] [xUnpackEx 64] [xGetAwaitable 65])
 
 (go/var
   [xcodes (lit (map string int)
@@ -33,7 +35,9 @@
             ["list-to-tuple" xListToTuple] ["unpack-sequence" xUnpackSequence] ["load-attr" xLoadAttr] ["store-attr" xStoreAttr]
             ["subscr" xSubscr] ["store-subscr" xStoreSubscr] ["delete-subscr" xDeleteSubscr] ["get-iter" xGetIter] ["call" xCall]
             ["make-function" xMakeFunction] ["push-exc-info" xPushExcInfo] ["pop-except" xPopExcept]
-            ["check-exc-match" xCheckExcMatch] ["return" xReturn] ["raise" xRaise] ["reraise" xReraise])]
+            ["check-exc-match" xCheckExcMatch] ["return" xReturn] ["raise" xRaise] ["reraise" xReraise]
+            ["yield-value" xYieldValue] ["format" xFormat] ["build-string" xBuildString] ["get-len" xGetLen]
+            ["load-build-class" xLoadBuildClass] ["unpack-ex" xUnpackEx] ["get-awaitable" xGetAwaitable])]
   [binops (lit (map string int) ["+" 0] ["-" 1] ["*" 2] ["/" 3] ["floor-div" 4] ["%" 5] ["**" 6] ["<<" 7] [">>" 8] ["bit-and" 9]
             ["bit-or" 10] ["bit-xor" 11] ["mat-mult" 12])]
   [unops (lit (map string int) ["+" 0] ["-" 1] ["bit-not" 2])]
@@ -71,7 +75,10 @@ it (source and destination slots, in pairs), and a branch's targets, depths and 
     ^{:tag (slice int)} sp
     ^{:tag (slice (slice int32))} bm
     ^{:tag (slice bool)} back
-    ^{:tag (slice string)} tn))
+    ^{:tag (slice string)} tn
+    ;; an xExec's instruction (queue 795): its name and the run's count of its executions on pyi's loop (execCounter)
+    ^string op
+    ^{:tag (* int64)} cnt))
 
 (go/type prog "prog is a code object's compiled unit: its steps and each instruction's first step (-1: none).\n" (struct
     ^{:tag (slice step)} steps
@@ -594,13 +601,27 @@ the moves, and the stack with each operand at its slot.\n" [^{:tag (* compiler)}
         (refuse "stack" "%s: %d results for %d pushed" name (len (.-res o)) push))
       (let [(values mv out) (.operands cp st ins pop peek)
             s (lit step :i (.-idx o) :a a :b b :d cnt :mv mv)
-            (values x ok) (aget xcodes name)]
+            (values x ok) (aget xcodes name)
+            lbl name]
         ;; a prompt's piece: an instruction that changes the stack below the prompt's depth must raise nothing (CR11-P13)
         (when [d (.-pd (.-cur cp))] (and (>= d 0) (< (- cnt pop) d) (not (aget quiet name)) (not p4Run))
           (refuse "handler-stack" "%s at %d changes the stack below its prompt's depth %d and may raise" name (.-idx o) d))
+        ;; an async generator's yield stays pyi's (its value wrapped, asyncGenWrapped unexported: queue 795, CR11-P-D3)
+        (when (and ok ownOff (>= x xYieldValue))
+          (set! ok false))
+        (when (and ok (== x xYieldValue) (== (bit-and (.-Flags (.-c cp)) (bit-or py/CodeGenerator py/CodeCoroutine)) (bit-or py/CodeGenerator py/CodeCoroutine)))
+          (set! ok false)
+          (set! lbl "yield-value:async"))
         (if ok
-          (set! (.-x s) x)
-          (set! (.-x s) xExec))
+          (do
+            (set! (.-x s) x)
+            (when (== x xYieldValue)
+              ;; a generator thrown into enters at its yield: pyi's instruction raises what genThrow holds (counted)
+              (set! (.-cnt s) (execCounter "yield-value:throw"))))
+          (do
+            (set! (.-x s) xExec)
+            (set! (.-op s) lbl)
+            (set! (.-cnt s) (execCounter lbl))))
         (.check cp o name a b)
         (.emit cp s)
         (return (append (append (make (slice string) 0 (+ (- cnt pop) push)) (spread (subslice out 0 (- cnt pop)))) (spread (.-res o))))))))

@@ -8,6 +8,7 @@
 #   ;; slice NAME
 #    "NAME" {:rows N :outcomes {"equal" N "refused" N ...} :refused {"CLASS" N ...}
 #     :differing ["ID" ...]
+#     :fallbacks {"ID" N ...}
 #     :equals [
 #     "ID"
 #     ...]}
@@ -16,7 +17,10 @@
 # different, timeout, unstable, lost, missing); a refused row's CLASS the run's (python: nounit:CLASS, noattach, nocore, nolog;
 # haskell: cover:CLASS or its inputs' class, unrecorded, no-dump, ...). Every block's :equals binds every later run, whole or
 # sliced: a row recorded equal in any slice that the run judged and did not find equal fails it (run_record_check).
-# NORM, the run's rows normalized: ID TAB OUTCOME TAB CLASS (CLASS "-" unless refused).
+# NORM, the run's rows normalized: ID TAB OUTCOME TAB CLASS (CLASS "-" unless refused) [TAB FALLBACKS]. Queue 795: FALLBACKS, a
+# row's fallbacks to the language's own interpreter on the evaluator's side (python: py_fallbacks), "-" when its run logged none:
+# :fallbacks holds each row's that has a number (a block without any has none), and a later run prints a line for a row whose
+# fallbacks are more than the record's (not a failure: doc/core/SPEC.md §30, CR11-P-D4).
 
 # run_record_write FILE SLICE COMMENT NORM: FILE with SLICE's block made from NORM, the other slices' blocks kept (sorted by name)
 run_record_write() {
@@ -26,14 +30,17 @@ run_record_write() {
     [ -f "$f" ] && awk -v s="$s" '/^;; slice / { on = ($3 != s) } on && !/^}$/' "$f"
     printf ';; slice %s\n' "$s"
     LC_ALL=C sort -t$'\t' -k1,1 "$n" | awk -F'\t' -v s="$s" '
-      { r++; o[$2]++; if ($2 == "refused") c[$3]++; if ($2 == "different") d = d (d == "" ? "" : " ") "\"" $1 "\""; if ($2 == "equal") e = e "\n  \"" $1 "\"" }
+      { r++; o[$2]++; if ($2 == "refused") c[$3]++; if ($2 == "different") d = d (d == "" ? "" : " ") "\"" $1 "\""; if ($2 == "equal") e = e "\n  \"" $1 "\""
+        if ($4 ~ /^[0-9]+$/) f = f "\n   \"" $1 "\" " $4 }
       END { printf " \"%s\" {:rows %d :outcomes {", s, r; x = ""
             n = 0; for (k in o) ks[++n] = k; for (i = 1; i <= n; i++) for (j = i + 1; j <= n; j++) if (ks[j] < ks[i]) { y = ks[i]; ks[i] = ks[j]; ks[j] = y }
             for (i = 1; i <= n; i++) { printf "%s\"%s\" %d", x, ks[i], o[ks[i]]; x = " " }
             printf "} :refused {"; x = ""
             n = 0; for (k in c) cs[++n] = k; for (i = 1; i <= n; i++) for (j = i + 1; j <= n; j++) if (cs[j] < cs[i]) { y = cs[i]; cs[i] = cs[j]; cs[j] = y }
             for (i = 1; i <= n; i++) { printf "%s\"%s\" %d", x, cs[i], c[cs[i]]; x = " " }
-            printf "}\n  :differing [%s]\n  :equals [%s]}\n", d, e }'
+            printf "}\n  :differing [%s]\n", d
+            if (f != "") printf "  :fallbacks {%s}\n", f
+            printf "  :equals [%s]}\n", e }'
   } > "$t.blocks"
   {
     printf '%s\n' "$c" | sed 's/^/;; /'
@@ -50,7 +57,10 @@ run_record_write() {
 # and returns 1 on one (a recorded equal now refused, timeout, lost, different or unstable: queue 743's rule)
 run_record_check() {
   [ -f "$1" ] || return 0
-  awk -F'\t' 'NR == FNR { if (/^;; slice /) on = 0; if (/:equals \[/) on = 1
-                          if (on && match($0, /^  "[^"]*"/)) eq[substr($0, 4, RLENGTH - 4)] = 1; next }
-    $2 != "equal" && ($1 in eq) { print "   FAIL (equal in the record, now " $2 ($3 != "-" ? " " $3 : "") ") " $1; e = 1 } END { exit e }' "$1" "$2"
+  awk -F'\t' 'NR == FNR { if (/^;; slice /) on = fo = 0; if (/:equals \[/) { on = 1; fo = 0 }; if (/:fallbacks \{/) fo = 1
+                          if (on && match($0, /^  "[^"]*"/)) eq[substr($0, 4, RLENGTH - 4)] = 1
+                          if (fo && match($0, /^   "[^"]*" [0-9]+/)) { split(substr($0, 5), kv, "\" "); fb[kv[1]] = kv[2] + 0 }; next }
+    $2 != "equal" && ($1 in eq) { print "   FAIL (equal in the record, now " $2 ($3 != "-" ? " " $3 : "") ") " $1; e = 1 }
+    $4 ~ /^[0-9]+$/ && ($1 in fb) && $4 + 0 > fb[$1] { print "   more fallbacks than the record'"'"'s: " $1 " " $4 " (recorded " fb[$1] ")" }
+    END { exit e }' "$1" "$2"
 }

@@ -130,7 +130,7 @@ py_side() {
      LC_ALL=C.UTF-8 TZ=UTC PYTHONIOENCODING=utf-8 PYTHONDONTWRITEBYTECODE=1 ARBACE_HOST_EXE="$PY_EXE" \
      PYI_AOT_COMPILER="$py_store/compiler.sh" CORE_PYTHON_PATH="$PY_LIB" GOMAXPROCS="${CORE_PYTHON_THREADS:-2}" \
      GOMEMLIMIT="${CORE_PYTHON_GOMEMLIMIT:-2GiB}" ${units:+CORE_PYTHON_UNITS="$units" CORE_PYTHON_LOG="$d/$nm.log"} \
-     ${CORE_PYTHON_P4:+CORE_PYTHON_P4="$CORE_PYTHON_P4"} \
+     ${CORE_PYTHON_P4:+CORE_PYTHON_P4="$CORE_PYTHON_P4"} ${CORE_PYTHON_OWN:+CORE_PYTHON_OWN="$CORE_PYTHON_OWN"} \
      taskset -c "${CORE_PYTHON_CPUS:-0-3}" "$py_store/pycore" "$ir" "$@" < /dev/null > "$d/$nm.out" 2> "$d/$nm.err") || rc=$?
   t1=$(date +%s%N)
   [ $rc = 124 ] && rc=timeout
@@ -253,9 +253,10 @@ run_python_run() {
     if [ "$which" = lib-test ]; then
       py_lt_rows "$w/runs" "$nm" "$id" >> "$w/lt.tsv"
     fi
-    printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$(py_outcome "$w/runs" "$nm.core")" "$(py_outcome "$w/runs" "$nm.loop")" \
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$(py_outcome "$w/runs" "$nm.core")" "$(py_outcome "$w/runs" "$nm.loop")" \
       "$(cat "$w/runs/$nm.core.best")" "$(cat "$w/runs/$nm.loop.best")" \
-      "$(py_logs "$w/runs" "$nm.core" "$(cut -f1 "$w/own/$nm.idx")" "$([ "$which" != lib-test ] || echo "$id")")" >> "$w/runs.tsv"
+      "$(py_logs "$w/runs" "$nm.core" "$(cut -f1 "$w/own/$nm.idx")" "$([ "$which" != lib-test ] || echo "$id")")" \
+      "$(py_fallbacks "$w/runs" "$nm.core")" >> "$w/runs.tsv"
     rm -f "$py_store/units/index-$$-"*
   done < "$w/programs.tsv"
   echo "core.python run: $n programs ($which, step $step from $from, reps $reps)"
@@ -264,23 +265,26 @@ run_python_run() {
   return $rc
 }
 
-# py_record W WHICH RECORD (queue 754): the run's rows normalized (W/norm.tsv: ID OUTCOME CLASS; --lib-test a test a row, a
-# refused test's class its module's OWN-STATE) and, with RECORD, written as WHICH's block of test/core/kernel/python-run-results.edn
+# py_record W WHICH RECORD (queue 754): the run's rows normalized (W/norm.tsv: ID OUTCOME CLASS FALLBACKS; --lib-test a test a
+# row, a refused test's class its module's OWN-STATE, its fallbacks its module's run's; queue 795: FALLBACKS py_fallbacks' total,
+# "-" when the run logged none) and, with RECORD, written as WHICH's block of test/core/kernel/python-run-results.edn
 # (bin/lib/core/run-record), else judged against every block of it
 py_record() {
   local w=$1 which=$2 rf=$root/test/core/kernel/python-run-results.edn
   . "$root/bin/lib/core/run-record"
   if [ "$which" = lib-test ]; then
-    awk -F'\t' -v OFS='\t' 'NR == FNR { st[$1] = $15; next } { m = $1; sub(/\/.*/, "", m); print $1, $2, ($2 == "refused" ? st[m] : "-") }' \
+    awk -F'\t' -v OFS='\t' 'NR == FNR { st[$1] = $15; fb[$1] = ($16 == "" ? "-" : $16); next }
+      { m = $1; sub(/\/.*/, "", m); print $1, $2, ($2 == "refused" ? st[m] : "-"), fb[m] }' \
       "$w/runs.tsv" "$w/lt.tsv" > "$w/norm.tsv"
   elif [ -f "$w/rows.tsv" ]; then
-    awk -F'\t' -v OFS='\t' '{ print $1, $2, ($2 == "refused" ? $13 : "-") }' "$w/rows.tsv" > "$w/norm.tsv"
+    awk -F'\t' -v OFS='\t' '{ print $1, $2, ($2 == "refused" ? $13 : "-"), ($14 == "" ? "-" : $14) }' "$w/rows.tsv" > "$w/norm.tsv"
   else : > "$w/norm.tsv"; fi
   if [ -n "$3" ]; then
     run_record_write "$rf" "$which" "CR11's Python slice 2 (doc/core/SPEC.md §26.9, §29.3; bin/core-kernel python --run [--$which] --record): each
 program (--lib-test: each test, MODULE/TEST) run by the core's evaluator over pyi's machine and by pyi's loop, judged by its own
 verdict; a slice's block: its rows' outcomes, the refused by class (queue 743's: nounit:CLASS, noattach, nocore, nolog), the
-differing rows and the equal ones." "$w/norm.tsv"
+differing rows and the equal ones; queue 795: each row's fallbacks to pyi (doc/core/SPEC.md §30: the instructions run by pyi's
+loop's own code, AotExec, and the frames handed to its loop, AotToLoop, on the evaluator's side)." "$w/norm.tsv"
     echo "core.python run: recorded the $which slice in test/core/kernel/python-run-results.edn"
   else
     run_record_check "$rf" "$w/norm.tsv"
@@ -333,10 +337,42 @@ py_report() {
           s = ""; for (y in k) s = s " " y " " k[y]; if (s) printf " (by class:%s)", s
           printf ", %d loaded with no unit attached (on pyi'"'"'s loop: outside the index, no unit, or another count)%s", l, (x ? "; " x " runs wrote no count" : "")
           s = ""; for (y in s15) s = s " " y " " s15[y]; if (s) printf "; programs whose own code objects were not on the evaluator:%s", s; print "" }' "$w/runs.tsv"
+  # queue 795: the fallbacks to pyi (py_fallbacks), the runs' sum by operation
+  awk -F'\t' '$16 == "-" || $16 == "" { x++; next } { t += $16; if ($16 > 0) r++; n = split($17, a, ","); for (i = 1; i <= n; i++) { split(a[i], kv, "*"); k[kv[1]] += kv[2] } }
+    END { m = 0; for (y in k) ks[++m] = y
+          for (i = 1; i <= m; i++) for (j = i + 1; j <= m; j++) if (k[ks[j]] > k[ks[i]] || (k[ks[j]] == k[ks[i]] && ks[j] < ks[i])) { y = ks[i]; ks[i] = ks[j]; ks[j] = y }
+          s = ""; for (i = 1; i <= m; i++) s = s (s == "" ? "" : ",") ks[i] "*" k[ks[i]]
+          printf "   fallbacks to pyi (the instructions pyi'"'"'s loop'"'"'s own code ran, the frames handed to it): %d in %d programs%s%s\n", t, r, (s ? " (by operation: " s ")" : ""), (x ? "; " x " runs logged no count" : "") }' "$w/runs.tsv"
   awk -F'\t' '$8 > 0 && $9 > 0 { r = $8 / $9; print $1 "\t" $8 "\t" $9 "\t" sprintf("%.3f", r) }' "$w/runs.tsv" > "$w/time.tsv"
   awk -F'\t' '{ n++; s += log($4); if ($4 > m) { m = $4; mi = $1 } }
     END { if (n) printf "   speed: the core / pyi'"'"'s loop, the least of each side'"'"'s runs: geometric mean %.3f over %d programs, the most %.3f (%s)\n", exp(s / n), n, m, mi }' "$w/time.tsv"
   return $rc
+}
+
+# py_fallbacks D NAME...: the runs' fallbacks to pyi (queue 795; doc/core/SPEC.md §30), from each D/NAME.log (CORE_PYTHON_LOG):
+# TOTAL TAB BY-OPERATION, TOTAL the instructions run by pyi's loop's own code (AotExec) and the frames handed to it while a
+# tracing tool was set (AotToLoop, "to-loop"), BY-OPERATION NAME*N comma separated, the most first; "-" when no run of them
+# logged its count (killed, or os._exit)
+py_fallbacks() {
+  local d=$1; shift
+  local n; for n in "$@"; do [ -f "$d/$n.log" ] && cat "$d/$n.log"; done | awk '
+    $1 == "execs" { seen = 1; t += $2; m = split($3, a, ","); for (i = 1; i <= m; i++) { split(a[i], kv, "*"); c[kv[1]] += kv[2] } }
+    $1 == "toloop" { seen = 1; t += $2; if ($2 > 0) c["to-loop"] += $2 }
+    END { if (!seen) { printf "-\t"; exit }
+          n = 0; for (k in c) ks[++n] = k
+          for (i = 1; i <= n; i++) for (j = i + 1; j <= n; j++) if (c[ks[j]] > c[ks[i]] || (c[ks[j]] == c[ks[i]] && ks[j] < ks[i])) { y = ks[i]; ks[i] = ks[j]; ks[j] = y }
+          s = ""; for (i = 1; i <= n; i++) s = s (s == "" ? "" : ",") ks[i] "*" c[ks[i]]
+          printf "%d\t%s", t, s }'
+}
+
+# py_own_probe D NAME... (queue 795): each operation test/core/kernel/python-run-own.txt names is the evaluator's own: no code
+# object of the runs' logs compiled to a step leaving it to pyi (an "exec" line naming it); prints the offending code objects
+py_own_probe() {
+  local d=$1; shift
+  local n; for n in "$@"; do [ -f "$d/$n.log" ] && cat "$d/$n.log"; done |
+    awk 'NR == FNR { if ($0 !~ /^;;/ && NF) own[$1] = 1; next }
+      $1 == "exec" { m = split($4, a, ","); for (i = 1; i <= m; i++) { split(a[i], kv, "*"); if (kv[1] in own) { print kv[1] " in " $2; e = 1 } } }
+      END { exit e }' "$root/test/core/kernel/python-run-own.txt" -
 }
 
 # python-run-sample: slice 2's light proof. test/core/kernel/python_run_sample.py on the evaluator and on pyi's loop (outputs,
@@ -349,7 +385,8 @@ run_python_run_sample() {
   local w=$work/python-run-sample d idx sample=$root/test/core/kernel/python_run_sample.py rc=0 name find repl what ir h st
   py_env || return 1
   rm -rf "${w:?}"; mkdir -p "$w/runs"
-  printf 'sample\t%s\nspeed\t%s\n' "$sample" "$root/test/core/kernel/python_run_speed.py" | py_ir "$w" || return 1
+  printf 'sample\t%s\nspeed\t%s\nown\t%s\n' "$sample" "$root/test/core/kernel/python_run_speed.py" "$root/test/core/kernel/python_run_own.py" |
+    py_ir "$w" || return 1
   ir=$(awk -F'\t' '$1 == "sample" { print $2 }' "$w/ir.tsv")
   [ -s "$ir" ] || { echo "   FAIL the sample: no IR text (${ir:-none}): $(cut -f2- "$w/noir.tsv" | head -1)"; return 1; }
   printf 'sample\t%s\n' "$ir" | py_units "$py_store/units" "$w/sample.idx" || return 1
@@ -357,9 +394,21 @@ run_python_run_sample() {
   py_pair "$w/runs" sample "$(py_store_index sample "$w/sample.idx")" 1 "$ir" "$sample"
   if [ "$(py_outcome "$w/runs" sample.core)" = "$(py_outcome "$w/runs" sample.loop)" ] && cmp -s "$w/runs/sample.core.err" "$w/runs/sample.loop.err" &&
      [ "$(grep -c '^core ' "$w/runs/sample.core.log")" = "$(cut -f2 "$w/sample.idx")" ]; then
-    echo "   ok   the sample: the evaluator's run is pyi's loop's (status $(cat "$w/runs/sample.core.rc"), $(wc -l < "$w/runs/sample.core.out") lines), its $(cut -f2 "$w/sample.idx") code objects all on the evaluator"
+    echo "   ok   the sample: the evaluator's run is pyi's loop's (status $(cat "$w/runs/sample.core.rc"), $(wc -l < "$w/runs/sample.core.out") lines), its $(cut -f2 "$w/sample.idx") code objects all on the evaluator; fallbacks to pyi $(py_fallbacks "$w/runs" sample.core | tr '\t' ' ')"
   else
     echo "   FAIL the sample: the evaluator's run is not pyi's loop's, or a code object was not on the evaluator"; rc=1
+  fi
+  # the evaluator's own operations (queue 795): test/core/kernel/python_run_own.py on both sides, equal, every code object on the
+  # evaluator; then no code object of it, the sample or the speed program (below) leaving one of them to pyi
+  local oi; oi=$(awk -F'\t' '$1 == "own" { print $2 }' "$w/ir.tsv")
+  [ -s "$oi" ] || { echo "   FAIL the own operations' program: no IR text (${oi:-none}): $(grep '^own' "$w/noir.tsv" | cut -f2- | head -1)"; return 1; }
+  printf 'own\t%s\n' "$oi" | py_units "$py_store/units" "$w/own.idx" || return 1
+  py_pair "$w/runs" own "$(py_store_index own "$w/own.idx")" 1 "$oi" "$root/test/core/kernel/python_run_own.py"
+  if [ "$(py_outcome "$w/runs" own.core)" = "$(py_outcome "$w/runs" own.loop)" ] && cmp -s "$w/runs/own.core.out" "$w/runs/own.loop.out" &&
+     cmp -s "$w/runs/own.core.err" "$w/runs/own.loop.err" && [ "$(grep -c '^core ' "$w/runs/own.core.log")" = "$(cut -f2 "$w/own.idx")" ]; then
+    echo "   ok   the own operations' program: the evaluator's run is pyi's loop's (status $(cat "$w/runs/own.core.rc"), $(wc -l < "$w/runs/own.core.out") lines), its $(cut -f2 "$w/own.idx") code objects all on the evaluator; fallbacks to pyi $(py_fallbacks "$w/runs" own.core | tr '\t' ' ')"
+  else
+    echo "   FAIL the own operations' program: the evaluator's run is not pyi's loop's, or a code object was not on the evaluator"; rc=1
   fi
   # the controls
   local cs=$w/controls ex; mkdir -p "$cs"; : > "$cs/runs.tsv"; : > "$cs/cover.txt"
@@ -429,6 +478,16 @@ run_python_run_sample() {
   else
     echo "   FAIL speed: the outputs differ"; rc=1
   fi
+  echo "   ..   speed: fallbacks to pyi $(py_fallbacks "$w/runs" speed.core | tr '\t' ' ') (the core's last run)"
+  local bad; bad=$(py_own_probe "$w/runs" sample.core speed.core own.core | tr '\n' ';')
+  if [ -z "$bad" ]; then echo "   ok   the evaluator's own operations ($(grep -v '^;;' "$root/test/core/kernel/python-run-own.txt" | tr '\n' ' ' | sed 's/ $//')): none left to pyi"
+  else echo "   FAIL the evaluator's own operations: left to pyi: $bad"; rc=1; fi
+  # its control: the own steps left out (CORE_PYTHON_OWN=off), the own operations' program equal and the probe failing on it
+  CORE_PYTHON_OWN=off py_side "$w/runs" ownoff.core "$(py_store_index own "$w/own.idx")" "$oi" "$root/test/core/kernel/python_run_own.py"
+  bad=$(py_own_probe "$w/runs" ownoff.core | awk '{ n++; o[$1] = 1 } END { for (k in o) s = s (s ? " " : "") k; if (n) print n " code objects (" s ")" }')
+  if [ "$(py_outcome "$w/runs" ownoff.core)" = "$(py_outcome "$w/runs" own.loop)" ] && cmp -s "$w/runs/ownoff.core.out" "$w/runs/own.loop.out" && [ -n "$bad" ]; then
+    echo "   ok   control own-off: the own steps left out (CORE_PYTHON_OWN=off), the run equal and the probe failing: $bad leave them to pyi; fallbacks to pyi $(py_fallbacks "$w/runs" ownoff.core | cut -f1)"
+  else echo "   FAIL control own-off: the run differs from pyi's loop's, or the probe found nothing (${bad:-none})"; rc=1; fi
   rm -f "$py_store/units/index-$$-"*
   echo "core.python run-sample: $([ $rc = 0 ] && echo ok || echo FAILED)"
   return $rc

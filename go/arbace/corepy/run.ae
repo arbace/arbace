@@ -5,6 +5,7 @@
 ;; raises SystemError. While a tracing or monitoring tool is set the frame goes on on pyi's loop (AotToLoop), at an instruction's
 ;; start, as pyi's AOT hands its frames over.
 (in-ns 'go.arbace.corepy) (go/file "run.go" :imports [
+    [atomic "sync/atomic"]
     [py "arbace/py"]])
 
 (go/func moves "moves sets the destination slots of mv from its source slots, as one parallel assignment.\n" [^{:tag (* py/Frame)} f ^{:tag (slice int32)} mv]
@@ -26,7 +27,8 @@
       (return s nil))))
 
 (go/method run "run runs frame f from its PC (py.NativeFunc's contract).\n" [^{:tag (* prog)} p ^{:tag (* py/Thread)} t ^{:tag (* py/Frame)} f] :results [py/Object error]
-  (let [(values s err) (.enter p f)]
+  (let [(values s err) (.enter p f)
+        pc0 (.-PC f)]
     (when (!= err nil)
       (return nil err))
     (let [steps (.-steps p)]
@@ -34,6 +36,7 @@
         (let [st (addr (aget steps s))]
           (when (>= (.-i st) 0)
             (when (and (.-first st) (py/AotTracing))
+              (atomic/AddInt64 (addr toLoopN) 1)
               (set! (.-PC f) (.-i st))
               (return nil py/AotToLoop))
             (set! (.-Lasti f) (.-i st))
@@ -177,6 +180,7 @@
             (case [xExec]
               ;; the loop's own instruction (yields among them: a value returned, the frame suspended); one that jumps goes on at
               ;; the instruction it sets
+              (atomic/AddInt64 (.-cnt st) 1)
               (let [(values r err) (py/AotExec t f (.-i st))]
                 (when (or (!= err nil) (!= r nil))
                   (return r err))
@@ -185,6 +189,33 @@
                     (when (!= err2 nil)
                       (return nil err2))
                     (set! s e)))))
+            (case [xYieldValue]
+              ;; a generator's yield (pyi's opYieldValue, gen.go): the value handed out, the frame suspended; a frame entered at its
+              ;; yield is a generator thrown into, whose exception pyi's instruction raises (genThrow, unexported): AotExec, counted
+              (when (== (.-i st) pc0)
+                (atomic/AddInt64 (.-cnt st) 1)
+                (return (py/AotExec t f (.-i st))))
+              (let [v (py/AotPop f)]
+                (set! (.-Suspended f) true)
+                (return v nil)))
+            (case [xFormat]
+              (when [err (ownFormat f (.-a st) (.-b st))] (!= err nil)
+                (return nil err)))
+            (case [xBuildString]
+              (when [err (ownBuildString f (.-a st))] (!= err nil)
+                (return nil err)))
+            (case [xGetLen]
+              (when [err (ownGetLen f)] (!= err nil)
+                (return nil err)))
+            (case [xLoadBuildClass]
+              (when [err (ownLoadBuildClass f)] (!= err nil)
+                (return nil err)))
+            (case [xUnpackEx]
+              (when [err (ownUnpackEx f (.-a st) (.-b st))] (!= err nil)
+                (return nil err)))
+            (case [xGetAwaitable]
+              (when [err (ownGetAwaitable f (.-a st))] (!= err nil)
+                (return nil err)))
             (case [xReturn]
               (return (py/AotReturn f)))
             (case [xRaise]
