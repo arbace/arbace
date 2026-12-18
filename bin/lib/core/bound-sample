@@ -7,7 +7,16 @@
 #           over the node program on ci)
 #   mixed   test/core/bound/mixed.core, C + Scheme as one core program: its flat unit on CR3's evaluator and its node program
 #           on ci, each output test/core/bound/mixed.out byte for byte; the runtime's controls
-# Usage: bin/core-kernel bound-sample [bzip2|mixed]...   (default both)
+#   cross   test/core/bound/cross.core (§20.12), C + Scheme as one core program, the Scheme side lowered by CR7: si's dump of
+#           cross.scm cross.dump byte for byte; the core run (the flat unit on CR3's evaluator, the lowered unit on CR7's)
+#           against the composed run (cross.nodes on ci, cross.scm on si's evaluator, run with env -u of the core run's
+#           CORE_BOUND_CONTROL): stdout and stderr each apart against the other run's and cross.out, cross.err, the status
+#           255 both (the program ends refusing a re-entry), nothing left to a reference machine (a fallback makes the row
+#           not equal); then the negative controls, each found: a refusal turned off (pass-escape, pass-longjmp,
+#           pass-reentry: the output differs), a side left to its reference machine (fallback-c, fallback-scheme: counted),
+#           and the runtime's controls (a handle crossing the wrong way, the C thread's lock misused)
+# Usage: bin/core-kernel bound-sample [bzip2|mixed|cross]...   (default bzip2 and mixed: cross's run is a step designed, not
+# added, doc/core/SPEC.md §20.12)
 # Exit status: 0 when every case holds and every control is refused with its message.
 set -uo pipefail
 root=$(cd "$(dirname "$0")/../../.." && pwd)
@@ -52,7 +61,44 @@ for p in "${parts[@]}"; do
         fi
       done
       "$run" mixed "$root/test/core/bound/mixed.core" unit --controls | grep '^   ' || rc=1 ;;
-    *) echo "bound-sample: no part $p (bzip2, mixed)" >&2; exit 2 ;;
+    cross)
+      echo "bound-sample cross: $(date -u +%FT%TZ)"
+      b=$root/test/core/bound cw=$out/cross; rm -rf "$cw"; mkdir -p "$cw"
+      ok() { echo "   ok   $1"; }
+      bad() { echo "   FAIL $1"; rc=1; }
+      if "$run" dump-side "$b/cross.core" "$cw/cross.dump" 2> "$cw/dump.err" && cmp -s "$cw/cross.dump" "$b/cross.dump"; then
+        ok "cross.scm dumped by si's dumper: test/core/bound/cross.dump byte for byte"
+      else bad "cross.scm's dump is not test/core/bound/cross.dump ($cw/cross.dump, $cw/dump.err)"; fi
+      # one run: NAME MODE [env...]: stdout, stderr, status and facts apart
+      xrun() { local nm=$1 mode=$2; shift 2
+        env "$@" "$run" cross "$b/cross.core" "$mode" --facts "$cw/$nm.facts" > "$cw/$nm.out" 2> "$cw/$nm.err" < /dev/null
+        echo $? > "$cw/$nm.status"; }
+      xrun composed composed -u CORE_BOUND_CONTROL
+      xrun core core -u CORE_BOUND_CONTROL
+      fb=$(sed -n 's/^fallbacks //p' "$cw/core.facts")
+      if [ "$(cat "$cw/core.status")" = 255 ] && [ "$(cat "$cw/composed.status")" = 255 ] && [ "$fb" = 0 ] \
+         && cmp -s "$cw/core.out" "$cw/composed.out" && cmp -s "$cw/core.err" "$cw/composed.err" \
+         && cmp -s "$cw/core.out" "$b/cross.out" && cmp -s "$cw/core.err" "$b/cross.err"; then
+        ok "cross as one core program ($(sed -n 's/^c //p' "$cw/core.facts"); $(sed -n 's/^scheme //p' "$cw/core.facts")): stdout $(wc -l < "$cw/core.out") lines and stderr $(wc -l < "$cw/core.err") apart, each the composed run's ($(sed -n 's/^c //p' "$cw/composed.facts"); $(sed -n 's/^scheme //p' "$cw/composed.facts")) and test/core/bound/cross.{out,err} byte for byte, status 255 both, 0 fallbacks"
+      else
+        bad "cross: core status $(cat "$cw/core.status"), composed $(cat "$cw/composed.status"), fallbacks ${fb:-?}; stdout $(cmp -s "$cw/core.out" "$cw/composed.out" && echo equal || echo DIFFERENT), stderr $(cmp -s "$cw/core.err" "$cw/composed.err" && echo equal || echo DIFFERENT), against the records $(cmp -s "$cw/core.out" "$b/cross.out" && cmp -s "$cw/core.err" "$b/cross.err" && echo equal || echo DIFFERENT) ($cw)"
+      fi
+      for c in pass-escape pass-longjmp pass-reentry; do
+        xrun "$c" core CORE_BOUND_CONTROL=$c
+        if ! cmp -s "$cw/$c.out" "$b/cross.out" || ! cmp -s "$cw/$c.err" "$b/cross.err"; then
+          ok "control $c: found, the run differs from the composed run's: $(diff "$b/cross.out" "$cw/$c.out" | grep '^[<>]' | head -1)"
+        else bad "control $c: not found, the run as the composed run's"; fi
+      done
+      for c in fallback-c fallback-scheme; do
+        xrun "$c" core CORE_BOUND_CONTROL=$c
+        f=$(sed -n 's/^fallbacks //p' "$cw/$c.facts")
+        if [ "${f:-0}" -gt 0 ]; then ok "control $c: found, $f left to a reference machine, so the row is not equal (its output $(cmp -s "$cw/$c.out" "$b/cross.out" && echo "the same" || echo "other"))"
+        else bad "control $c: not counted"; fi
+      done
+      "$run" cross "$b/cross.core" core --controls < /dev/null 2> /dev/null | grep '^   ' > "$cw/controls.out"
+      cat "$cw/controls.out"
+      [ "$(grep -c '^   ok' "$cw/controls.out")" = 4 ] && ! grep -q '^   FAIL' "$cw/controls.out" || rc=1 ;;
+    *) echo "bound-sample: no part $p (bzip2, mixed, cross)" >&2; exit 2 ;;
   esac
 done
 [ $rc = 0 ] && echo "core.bound sample: every case held, every control refused" || echo "core.bound sample: FAILED"
