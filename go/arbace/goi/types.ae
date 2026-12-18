@@ -10,7 +10,7 @@
 (in-ns 'go.arbace.goi)
 
 (go/file "types.go"
-  :imports [[fmt "fmt"] [reflect "reflect"] [strings "strings"] [sync "sync"] [atomic "sync/atomic"] [unsafe "unsafe"]])
+  :imports [[fmt "fmt"] [math "math"] [reflect "reflect"] [strings "strings"] [sync "sync"] [atomic "sync/atomic"] [unsafe "unsafe"]])
 
 (go/const
   [^{:tag byte} convNone 0]
@@ -697,13 +697,59 @@ fastNone, not kept).\n"
 
 (go/func loadF ^float64 [^{:tag reflect/Kind} k ^unsafe/Pointer p]
   (when (== k reflect/Float32)
-    (return (conv float64 @(conv (* float32) p))))
+    (return (W32 @(conv (* float32) p))))
   @(conv (* float64) p))
 
 (go/func storeF [^{:tag reflect/Kind} k ^unsafe/Pointer p ^float64 v]
   (if (== k reflect/Float32)
-    (set! @(conv (* float32) p) (conv float32 v))
+    (set! @(conv (* float32) p) (N32 v))
     (set! @(conv (* float64) p) v)))
+
+;; ---------------------------------------------------------------------------------------
+;; A float32 in an F slot (§4.2; queue 761): its value as a float64, a NaN's sign and payload
+;; kept bit for bit, so that a signaling NaN stays signaling wherever gc only moves the float32
+;; (a load, a store, an argument, a result, an interface's content). Go's float32 <-> float64
+;; conversions, and reflect's Float and SetFloat, quiet it; W32 and N32 are the two moves, Go's
+;; conversions for every value but a signaling NaN (a quiet NaN's payload is shifted the same).
+
+(go/func W32 "W32 is float32 f as an F slot holds it: float64(f), a signaling NaN kept signaling.\n" ^float64 [^float32 f]
+  (when (== f f)
+    (return (conv float64 f)))
+  (nan64 f))
+
+(go/func nan64 "nan64 is NaN f widened bit for bit: its sign, and its payload above float64's.\n" ^float64 [^float32 f]
+  (let [b (math/Float32bits f)]
+    (math/Float64frombits (bit-or (<< (conv uint64 (>> b 31)) 63) 0x7ff0000000000000 (<< (conv uint64 (bit-and b 0x7fffff)) 29)))))
+
+(go/func N32 "N32 is F slot value x of a float32 as the float32: float32(x), a signaling NaN kept signaling.\n" ^float32 [^float64 x]
+  (when (== x x)
+    (return (conv float32 x)))
+  (nan32 x))
+
+(go/func nan32 "nan32 is NaN x narrowed bit for bit: its sign, and its payload's high 23 bits (quiet when they are 0).\n" ^float32 [^float64 x]
+  (let [b (math/Float64bits x)
+        m (conv uint32 (bit-and (>> b 29) 0x7fffff))]
+    (when (== m 0)
+      (set! m 0x400000))
+    (math/Float32frombits (bit-or (<< (conv uint32 (>> b 63)) 31) 0x7f800000 m))))
+
+(go/var float32RT ((inst reflect/TypeFor float32)))
+
+(go/func floatOfValue
+  "floatOfValue is reflect.Value v of a float kind as an F value, a float32 by W32 (Value.Float
+quiets a signaling NaN; Convert between float32 types keeps the bits, Go's issue 36400).\n"
+  ^float64 [^{:tag reflect/Value} v]
+  (when (and (== (.Kind v) reflect/Float32) (.CanInterface v))
+    (return (W32 (assert float32 (.Interface (.Convert v float32RT))))))
+  (.Float v))
+
+(go/func setFloat
+  "setFloat sets settable v of a float kind to F value x, a float32 by N32 (Value.SetFloat quiets
+a signaling NaN).\n"
+  [^{:tag reflect/Value} v ^float64 x]
+  (if (== (.Kind v) reflect/Float32)
+    (.Set v (.Convert (reflect/ValueOf (N32 x)) (.Type v)))
+    (.SetFloat v x)))
 
 ;; ---------------------------------------------------------------------------------------
 ;; Values and reflect.Values by slot kind (maps, compiled calls without an invoker)

@@ -648,6 +648,13 @@ Nodes are typed Go closures over one frame (G2, survey §2.7). Their Go types, i
   as Go does (the node performs Go's operation at the type: `int8(a) / int8(b)`, so gc's
   semantics, `MinInt8 / -1` included, come from gc itself).
 - **Floats**: an `F` of `float32` holds the value rounded to `float32` after every operation.
+  A NaN's sign and payload are kept bit for bit (queue 761): a float32 enters an `F` slot by
+  `goi.W32` and leaves it by `goi.N32` (loads and stores, compiled calls' arguments and results,
+  the table's invokers and adapters, reflect's values, interfaces, complex64's parts), so a
+  signaling NaN stays signaling wherever gc only moves the float32. Go's `float32(f)` and
+  `float64(f)` conversions, reflect's `Float` and `SetFloat`, quiet it; goi keeps them only where
+  gc converts (`CvF32` of a float64, `CvF64` of a float32; between float32 types no node) and in
+  the arithmetic, whose operands reach Go's float32 operation by `N32` as gc's do.
 - `R` nodes return the representations of §5.1; `P` nodes the address of a place, from which
   typed loads and stores are made (§4.4).
 

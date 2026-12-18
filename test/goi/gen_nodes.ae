@@ -105,15 +105,19 @@
   (concat
     (for [[sfx t] [["F64" "float64"] ["F32" "float32"]]
           [nm op] [["Add" "+"] ["Sub" "-"] ["Mul" "*"] ["Div" "/"]]]
-      (let [at (fn [x] (if (= t "float64") x (str "(conv float32 " x ")")))
+      ;; a float32 operand narrowed by N32, so that a signaling NaN reaches the operation as gc's does (queue 761)
+      (let [at (fn [x] (if (= t "float64") x (str "(N32 " x ")")))
             nm* (fn [x] (if (= t "float64") x (str "(conv float64 " x ")")))]
         (reg! (str nm sfx) :F :F :F)
         (reg! (str nm "K" sfx) :F :F :float64)
         (str "(go/func " nm sfx " ^F [^F x ^F y] (fn ^float64 [" fr "] " (nm* (str "(" op " " (at "(x fr)") " " (at "(y fr)") ")")) "))\n"
-             "(go/func " nm "K" sfx " ^F [^F x ^float64 k] (let [c " (at "k") "] (fn ^float64 [" fr "] " (nm* (str "(" op " " (at "(x fr)") " c)")) ")))\n")))
-    (do (reg! "NegF" :F :F) (reg! "CvF32" :F :F)
+             "(go/func " nm "K" sfx " ^F [^F x ^float64 k] (let [c " (if (= t "float64") "k" "(conv float32 k)") "] (fn ^float64 [" fr "] " (nm* (str "(" op " " (at "(x fr)") " c)")) ")))\n")))
+    ;; CvF32 is float32(x) of a float64, CvF64 float64(x) of a float32 (its F slot's value by N32): Go's conversions, which
+    ;; quiet a signaling NaN; a conversion between float32 types is no node (queue 761)
+    (do (reg! "NegF" :F :F) (reg! "CvF32" :F :F) (reg! "CvF64" :F :F)
         ["(go/func NegF ^F [^F x] (fn ^float64 [" fr "] (- (x fr))))\n"
-         "(go/func CvF32 ^F [^F x] (fn ^float64 [" fr "] (conv float64 (conv float32 (x fr)))))\n"])
+         "(go/func CvF32 ^F [^F x] (fn ^float64 [" fr "] (conv float64 (conv float32 (x fr)))))\n"
+         "(go/func CvF64 ^F [^F x] (fn ^float64 [" fr "] (conv float64 (N32 (x fr)))))\n"])
     (for [[nm op] cmpops]
       (do (reg! (str nm "F") :B :F :F)
           (str "(go/func " nm "F ^B [^F x ^F y] (fn ^bool [" fr "] (" op " (x fr) (y fr))))\n")))
