@@ -796,6 +796,48 @@
     (when report (spit report (pr-str {:results results :counts counts})))
     counts))
 
+(defn- under-cwd
+  "A file the messages name, as the reader names it: resolved against cpp/*cwd* when it is relative and *cwd* is set (an
+  attached read, CR10's arbace.attach.haskell), else as the process's directory has it (read-files' jobs run in the module's)"
+  ^File [^String g]
+  (let [h (File. g)]
+    (if (or (.isAbsolute h) (nil? cpp/*cwd*)) h (File. ^String cpp/*cwd* g))))
+
+(defn dump-text
+  "One module's native read as the text of its dump (what read-files writes to OUT/FILE.edn): {:file :text :view}, :file the
+  module's file the dump is named by (an .hsc module's X.hs), :view a CPP module's module view in mode :full (read-files'
+  FILE.view), else nil. f0 relative to cpp/*cwd* (the process's directory when unset), inst the GHC installation
+  (arbace.repr.haskell.driver/installation; nil for a module that needs no preprocessing); an .hsc module's hsc2hs output
+  X.hs read, its :hsc2hs record from HSPP/X.hs.hspp.edn. A module the parser rejects throws, its message \"rejected\" and
+  the messages ghc -fno-code prints, {:class :rejected :messages TEXT} (queue 787: read-files' body, the attached reader's
+  too)"
+  [inst flags ^String f0 & {:keys [hspp full]}]
+  (let [hsc (str/ends-with? f0 ".hsc")
+        f (if hsc (subs f0 0 (dec (count f0))) f0)
+        base (when (and hsc hspp)
+               (dumped (read-string (str "[" (slurp (str hspp "/" f ".hspp.edn")) "]")) 'hsdump/config))
+        pre (preprocess inst flags f)
+        r (read-text (:text pre) f flags :signature (str/ends-with? f ".hsig") :raw (not full))
+        _ (when (:messages r)
+            (let [m (messages-text r ((requiring-resolve 'arbace.repr.haskell.errors/text-lines)
+                                      (fn [g] (file-text (under-cwd g)))))]
+              (throw (ex-info (str "rejected\n" m) {:class :rejected :messages m}))))
+        fd (when full (full-data r pre f (String. (file-bytes f) "UTF-8")))
+        pre (cond-> pre (seq (:view-markers fd)) (assoc-in [:cpp :view-markers] (:view-markers fd)))
+        cfg (config flags (file-bytes f) :base base :inst inst :pre pre :full full)]
+    {:file f
+     :text (if full
+             (str (str/join "\n" (map form-text (dump-forms r cfg fd))) "\n")
+             ;; mode :lines: the fused writer, the parser's tree written as the dump's text
+             (let [b (StringBuilder.)]
+               (write-form b (list 'hsdump/config cfg)) (.append b "\n")
+               (write-form b (list 'hsdump/pragmas (:pragmas r))) (.append b "\n")
+               (write-dump b (:tree r) f) (.append b "\n")
+               (str b)))
+     ;; mode :full: a CPP module's module view beside its dump, as the helper's dump --full writes it (the text level's
+     ;; reference: FILE.view)
+     :view (when (and full (:cpp pre)) (:text fd))}))
+
 (defn read-files
   "Reads modules natively into OUT/FILE.edn (the dump's form), each preprocessed natively; an .hsc
   module's hsc2hs output X.hs (the helper's), with its :hsc2hs record from HSPP/X.hs.hspp.edn. A
@@ -804,40 +846,20 @@
   (let [inst (drv/installation libdir)]
     (count
      (filter identity
-             (for [f0 files]
-               (let [hsc (str/ends-with? f0 ".hsc")
-                     f (if hsc (subs f0 0 (dec (count f0))) f0)
-                     base (when (and hsc hspp)
-                            (dumped (read-string (str "[" (slurp (str hspp "/" f ".hspp.edn")) "]")) 'hsdump/config))
-                     o (File. (str out "/" f ".edn"))]
-                 (try
-                   (let [pre (preprocess inst flags f)
-                         r (read-text (:text pre) f flags :signature (str/ends-with? f ".hsig") :raw (not full))
-                         _ (when (:messages r)
-                             (throw (ex-info (str "rejected\n" (messages-text r ((requiring-resolve 'arbace.repr.haskell.errors/text-lines)
-                                                                                 (fn [g] (file-text (File. ^String g))))))
-                                             {})))
-                         fd (when full (full-data r pre f (String. (file-bytes f) "UTF-8")))
-                         pre (cond-> pre (seq (:view-markers fd)) (assoc-in [:cpp :view-markers] (:view-markers fd)))
-                         cfg (config flags (file-bytes f) :base base :inst inst :pre pre :full full)]
-                     (.mkdirs (.getParentFile o))
-                     (if full
-                       (spit o (str (str/join "\n" (map form-text (dump-forms r cfg fd))) "\n"))
-                       ;; mode :lines: the fused writer, the parser's tree written as the dump's text
-                       (let [b (StringBuilder.)]
-                         (write-form b (list 'hsdump/config cfg)) (.append b "\n")
-                         (write-form b (list 'hsdump/pragmas (:pragmas r))) (.append b "\n")
-                         (write-dump b (:tree r) f) (.append b "\n")
-                         (spit o (str b))))
-                     ;; mode :full: a CPP module's module view beside its dump, as the helper's dump --full writes it
-                     ;; (the text level's reference: FILE.view)
-                     (when (and full (:cpp pre)) (spit (str out "/" f ".view") (:text fd)))
-                     (println "read" f)
-                     true)
-                   (catch Exception e
-                     (println (str "repr-haskell: native read: " f ": " (ex-message e)
-                                   (when-let [sp (:span (ex-data e))] (str " at " (pr-str (a/dump-span sp f))))))
-                     false))))))))
+             (for [f0 files
+                   :let [f (if (str/ends-with? f0 ".hsc") (subs f0 0 (dec (count f0))) f0)]]
+               (try
+                 (let [{:keys [file text view]} (dump-text inst flags f0 :hspp hspp :full full)
+                       o (File. (str out "/" file ".edn"))]
+                   (.mkdirs (.getParentFile o))
+                   (spit o text)
+                   (when view (spit (str out "/" file ".view") view))
+                   (println "read" file)
+                   true)
+                 (catch Exception e
+                   (println (str "repr-haskell: native read: " f ": " (ex-message e)
+                                 (when-let [sp (:span (ex-data e))] (str " at " (pr-str (a/dump-span sp f))))))
+                   false)))))))
 
 (defn -main [& args]
   (let [[verb & more] args

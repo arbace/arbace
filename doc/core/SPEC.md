@@ -3318,10 +3318,12 @@ sorted map, `kind-exempt`, until 784); CR6's
 apart, review 769b's L2); the two values' CR6 encodings (one unit of the crop's dialect) byte for byte (CR10-A18); the crop's
 `.ae` text byte for byte where it has one (`ae-texts`: C's unit texts, Scheme's forms file, assembly's, Wasm's, LLVM's and the
 JVM's layouts, C++'s unit text, Python's forms written by `write-forms` after the judge's sort, `python-sorted`: not the text
-`bin/repr-python read` writes for an attached value, CR10-P3 (b)); and, since review 769b (M1), **the crop's printed output of both values** (`prints`): Wasm's
+`bin/repr-python read` writes for an attached value, CR10-P3 (b); Haskell's forms file written by `forms-text` after the
+judge's sort, `haskell-sorted`, metadata maps included, CR10-H4); and, since review 769b (M1), **the crop's printed output of both values** (`prints`): Wasm's
 binary encoder with the layer (a script's commands each), the JVM's class file, as hex, the text crops' `:print` with the layer,
 and C++'s `:print` of the file form and the forms (queue 773: mode `:full`'s original text, else mode `:lines`) and
-Python's (queue 786: mode `:full`'s the file's bytes, else the printer's text). The values and texts judge what the reader gave; the printed outputs judge what a consumer makes of it, where an order or a map's kind CR6 does
+Python's (queue 786: mode `:full`'s the file's bytes, else the printer's text) and Haskell's (queue 787: mode `:full`'s the
+module's text, else the braces layout). The values and texts judge what the reader gave; the printed outputs judge what a consumer makes of it, where an order or a map's kind CR6 does
 not keep could still matter (H1, Wasm's). A crop absent from `prints` (C's, MLIR's) is judged without; a crop attached later adds
 its printer there.
 
@@ -3336,13 +3338,13 @@ its printer there.
 - `CROP canon-removed` (M2): the crop's `.ae` writer with CR10-A15's order undone for the run (`unordered`: Scheme's
   `layer-str`, Wasm's `canon`, the JVM's `entries`, C's layout's `form-str` for assembly and LLVM, and for C++, whose forms hold
   no map but their metadata, C's layout's `meta-str` writing a form's metadata in its map's order, its flags and entries
-  unsorted, queue 773; Python's judge's sort `python-sorted`, queue 786, CR10-P3 (b)): some sample's attached value must be refused (the `.ae` texts differ), so the `.ae` comparison is shown to see an order its writer depends on.
+  unsorted, queue 773; Python's judge's sort `python-sorted`, queue 786, CR10-P3 (b); Haskell's `haskell-sorted`, queue 787): some sample's attached value must be refused (the `.ae` texts differ), so the `.ae` comparison is shown to see an order its writer depends on.
 - `wasm judge sees H1` (M1's control): `names-2.wasm`'s attached value is the same, and with `names-of`'s index order undone
   (e899e08f5's `names-of`) it is refused, the printed outputs differ. The reviewer's probe on e899e08f5's `names-of` and this
   judge, 2026-12-18 11:15:37 UTC: names-2-10 and names-0-11 **different** (the printed outputs), names-0-3 the same; with the fix
   (11:15:40) all three the same, each attached value encoded back to its file.
 - `CROP printed back` (H1): each sample's value, in process and attached, printed back to its input byte for byte (Wasm's
-  `:full` binary modules, the JVM's class files but the bare forms', the layered text crops', C++'s `:full` reads: queue 773; Python's `:full` reads: queue 786).
+  `:full` binary modules, the JVM's class files but the bare forms', the layered text crops', C++'s `:full` reads: queue 773; Python's `:full` reads: queue 786; Haskell's `:full` reads: queue 787).
 - `scheme deep form` (M5): a list 20000 deep, read attached: refused with a message naming the value's depth (below).
 
 **Review 769b's lows.** Taken: L1, a thrown exception without a message judged by its printed form, as the server's reply
@@ -3674,12 +3676,92 @@ refused, where b136791a0's judge took it for the same). Its `.ae` writer
 - **Owed:** the compiled server (`bin/heavy-lock bin/core-kernel attach build python`) and `attach check` and the corpora
   against it; mode `:lines` over the corpora (its forms are `:full`'s without positions and tokens, `full->lines`, CR10-P4).
 
+#### Haskell (repr/haskell's native reader, queue 787)
+
+- **The reader:** repr/haskell's native reader (doc/haskell/NATIVE.md: GHC 9.14.1's lexer, its Happy grammar's tables and
+  actions, the Haddock pass; unlit and GHC's C preprocessor natively, the GHC installation read as data), its dump converted into
+  Haskell forms (`arbace.repr.haskell/convert-dump`) and written as the forms file `bin/repr-haskell read` writes
+  (`arbace.repr.haskell.write/forms-text`), as the round trip reads a module; the helper's route (tools/hsdump on GHC) stays out,
+  a host toolchain's (CR10-H2). The read is `native/dump-text`, read-files' body made a function (queue 787; the dumps byte for
+  byte HEAD's on 33 modules of the corpus, CPP, .hsc, boot and literate ones among them, in both modes: 66 reads, 2026-12-18
+  15:52 UTC), so the attached read and `bin/repr-haskell read --reader native` share it.
+- **The verbs** (`arbace.attach.haskell`): `:read` `{:path :file :flags :inst :hspp :full}`: the module's file at `:path` read
+  under `:file`, its name relative to the directory the read runs in, which is the path less it (the corpus's
+  `src/GHC/Word.hs`; absent, the path's last name), `:flags` GHC's flags as the corpus plans them (absent, none: GHC2021),
+  `:inst` the GHC installation's tree (`bin/repr-haskell target derive`'s, no GHC: its LIBDIR, its sysroot; absent, none, for a
+  module that needs no preprocessing), `:hspp` an .hsc module's hsc2hs records, `:full` mode `:full`. Its value `{:forms FORMS}`,
+  FORMS the forms file's text read back by Arbace's reader (what `bin/repr-haskell print` reads), with `:misread` when that text
+  does not read back as the converter's forms, or `{:error TEXT}`, the messages `ghc -fno-code` prints for a module GHC rejects.
+  The converter's own forms hold its literals as records (`arbace.repr.haskell.syntax/Lit`, a value with its spelling and line),
+  which CR10-A15 (a) refuses; they never leave the reader (CR10-H1). `:print` `{:forms FORMS}`: the module's Haskell text
+  (`print-module`: mode `:full`'s the original text, a CPP module's module view; else the braces layout).
+- **CR10-A15 (a):** the forms' maps are the reader's, plain, no record; the judge refuses one (`kind-refused`; control `haskell
+  judge sees a record`: sample 1's converter forms, their Lits, refused; its value, the forms file's read back, the same). The
+  writer prints a map's entries in their order (the `hs/module` form's `:config`; a mode `:full` form's `:hs/text` in its
+  metadata), which CR6 does not keep, so the judge's printer sorts (`haskell-sorted`, CR10-P3 (b)'s rule, CR10-H4), the maps
+  of the metadata too (the first corpus run, with the metadata's maps unsorted, judged 6 modules' `.ae` texts different, their
+  values `=`: `:hs/text {[145 7] "0xDC80" [145 26] "0xDD00"}`; sorted, the 6 the same, 16:14:15 UTC).
+- **The samples** (`attach check`, 2026-12-18 16:44:17-16:45:36 UTC, 79 s for every crop): test/haskell's `Shape.hs` (`:full` and `:lines`),
+  `full/Space.hs`, `r6/Bird.lhs` (literate), `r6/Str.hsig` (a signature), `r6/Boot.hs-boot` (a boot file), `r6/User.hs` read
+  under `:file "r6/User.hs"`, `errors/ExtLambdaCase.hs` under Haskell2010 (the messages both ways) and with `-XLambdaCase`
+  (forms), a file that is not there (thrown both ways); none needs preprocessing, so the gate's step needs no installation (the
+  corpora's, .tmp's). Rows: the ten samples; `haskell print` (8 printed both ways the same, the `:full` ones the module's text);
+  `haskell printed back` (5); `haskell garbled-forms`; `haskell judge controls` (6 ways of 6, a double among the forms);
+  `haskell canon-removed` (`haskell-sorted` undone: 8 of 10 refused, the `.ae` texts differ); `haskell request keys` (`:file`
+  the module's `:file` both ways; `:flags` the messages without `-XLambdaCase`, forms with it, both ways); `haskell judge sees a
+  record`. 125 judged, 0 failed (108 before).
+- **The corpora** (`bin/core-kernel attach corpus haskell haskell:CORPUS[@ROOT],... both`, mode `:full`, the text level's read,
+  the installation `ARBACE_HASKELL_INST`, by default `bin/repr-haskell target derive`'s, made here in 8 s at 15:42 UTC, its
+  .hsc outputs the pinned pack's (BORROWED, as the round trip's)): `ghc-9.14.1` is repr/haskell's corpus, its plan's 1345
+  modules, .hsc modules and boot files under the extracted tarball, each under its package's flags, the installation's products
+  placed first (`hs-place`, never into the checkout's tree); `samples`, `synthetic`, `nofib` and `testsuite` are
+  test/haskell/eval-corpora.edn's, their files as `bin/hsi pins --count` measures them (`hs-measured`: nofib's whole tree, 628,
+  its `:where`'s seven suites holding 611), read under GHC's default flags. Refused before any read: a root or installation
+  that is not a directory, a selection whose count is not the plan's or `:files`, a planned file that is not there. Stage 0,
+  GOMAXPROCS=4, the large ones in three interleaved parts at once:
+
+| corpus | when (UTC) | files | the same both ways (of them GHC's messages) | thrown both ways, classed | in process | attached (the server's reader) | peak: server, client |
+|---|---|---:|---:|---:|---|---|---|
+| samples, synthetic (12369 lines) | 15:52:36-15:57:18 | 63 | 63 (0) | 0 | 50.9 s, 1.2 a second | 105.6 s, 0.6 a second (49.9 s) | 1537, 1704 MiB |
+| ghc-9.14.1, the boot libraries (338146 lines) | @@GHCWHEN@@ | 1345 | 1339 (0) | 6 | @@GHCIN@@ | @@GHCAT@@ | @@GHCPEAK@@ |
+| nofib (110659 lines) | 16:31:58-16:41:55 | 628 | 601 (21) | 27 | 126.0 s, 5.0 a second | 228.5 s, 2.7 a second (124.9 s) | 1327, 1315 MiB |
+| testsuite (311309 lines) | 16:14:24-16:31:12 | 11227 | 10608 (336) | 619 | 717.4 s, 15.6 a second | 1146.5 s, 9.8 a second (692.2 s) | 2069, 2105 MiB |
+
+  13263 files, 12611 the same both ways, 652 thrown both ways alike, 0 different.
+
+  **Every read judged is the same both ways; none differs.** A read that throws, in process and attached alike (the same
+  message), is not judged and is classed (the `THROWN` lines, `.tmp/787/classify.py`'s classes): the boot libraries' 6 are R5's
+  modules whose text is another file's (a CPP `#include` of Haskell source: bytestring's `ReadInt`, `ReadNat`, os-string's and
+  filepath's `Posix`, `Windows`), which do not convert in mode `:full` (doc/haskell/HASKELL-NOTES.md, R5;
+  roundtrip-ghc-9.14.1-text-tree-known.edn's header; `bin/repr-haskell read --full` of their native dumps fails the same way,
+  2 of 2 tried): read in mode `:lines`, the 6 are the same both ways (16:32:07 UTC). The testsuite's 619 and nofib's 27, by class:
+
+  - **Mode `:full` only, 284** (the testsuite's 257, nofib's 27): read again in mode `:lines` (16:42-16:44 UTC), each is the same
+    both ways: mode `:full`'s token check refuses the conversion (`arbace.repr.haskell.full`, "the full layout prints X where the
+    source has Y": 236, among them nofib's 14 hartel programs, generated code, and GenUtils.lhs), the converter's `not a name` in
+    `:full` (36), a literate module's places in `:full` (nofib's 12 `.lhs`, "Range [A, B) out of bounds").
+  - **In both modes, 362:** a construct the converter does not convert (332: Template Haskell quotes 166, an expression 77, a
+    statement 46, a name 20, a type 9, a GADT telescope 9, record update fields 4, a splice declaration 1), an `ANN` pragma (16,
+    "Don't know how to create ISeq from: arbace.lang.Symbol"), a forms text Arbace's reader refuses (2, `\x` escapes: printer
+    tests), the preprocessing (7 a test's own header absent, the test's Makefile or flags make it; 3 an unterminated `#if`, an
+    `#error`, unlit), the reader (a stack overflow on parsing001.hs, a range out of bounds on T3389.hs).
+
+  These are the converter's and the preprocessing's limits over a corpus repr/haskell's round trip does not hold (its corpus is
+  the boot libraries'), each the same in process as attached; none is CR10's. The `{:error}` values (the testsuite's 336, nofib's
+  21) are modules GHC rejects under the default flags (should_fail tests; programs needing their Makefile's flags), the
+  same messages both ways. Attached is about 1.9 times the in-process time on the boot libraries (1.6 on the testsuite): the
+  server's reader takes the in-process time, the rest is CR6's encoding and decoding of mode `:full`'s forms, whose metadata
+  (`:hs/pos`, the tokens' places) make most of a module's values.
+- **Owed:** the compiled server (`bin/heavy-lock bin/core-kernel attach build haskell`, its src/ a copy of arbace/repr/haskell,
+  a crop path) and `attach check` and the corpora against it; mode `:lines` over the corpora; the testsuite and nofib under
+  their tests' own flags (all.T's, the Makefiles').
+
 #### Where 740 stops, and the readers after it
 
 Seven crops are attached (C, MLIR, Scheme, assembly, Wasm, LLVM, the JVM); C++ the eighth since queue 760 (§17.11's C++). The
 others, by what each needs:
 - **A native reader of a large front end, not yet tried:** Haskell's (arbace.repr.haskell's native reader; 1989 modules extracted
-  on the VM), Python's (arbace.repr.python.parser; CPython 3.14.10's tarball here, not extracted; *attached by queue 786*, §17.11's Python), Rust's (arbace.repr.rust.native;
+  on the VM; *attached by queue 787*, §17.11's Haskell), Python's (arbace.repr.python.parser; CPython 3.14.10's tarball here, not extracted; *attached by queue 786*, §17.11's Python), Rust's (arbace.repr.rust.native;
   its crates here as packed crates), OCaml's (its native reader to be confirmed; the 5.5.0 tarball here). Each fits the design
   (Arbace's own reader, text in) but is evaluated on stage 0 at the front ends' rates (the Rust front's 81% in the evaluator,
   CRS19), so its slices are the next task's, each with its corpus extracted first.
@@ -3878,6 +3960,49 @@ order, so a value read back from CR6 (its map entries in the kernel printer's or
   are 3.14's, a sample reads under 3.15's.
 - (b) One grammar a server, chosen at its start: a client reading both would attach twice.
 - *Recommended: (a).* Carried.
+
+#### Decisions 787 adds (CR10-H1 onwards)
+
+**DECISION CR10-H1: the value of a Haskell read.** The converter's forms hold its literals as records
+(`arbace.repr.haskell.syntax/Lit`: the value, its spelling, its line), which CR10-A15 (a) refuses and CR6 does not encode.
+- (a) **The forms file's forms:** `forms-text`'s text read back by Arbace's reader, `{:forms FORMS}` (`:misread` beside when it
+  does not read back as the forms), or `{:error TEXT}`: what `bin/repr-haskell read` writes and `print` reads, no record; the
+  converter untouched.
+- (b) The converter's forms: refused by the judge (the control `haskell judge sees a record`), and by 784's encoder.
+- (c) The converter changed to hold no record (a literal's spelling as metadata): repr/haskell's forms and records change for
+  the attachment's sake.
+- (d) The forms file's text, a string: no forms crossing, CR10's point lost.
+- *Recommended: (a).* Carried.
+
+**DECISION CR10-H2: Haskell's reader, which route.**
+- (a) **The native reader alone** (doc/haskell/NATIVE.md, the round trip's reader since 2026-11-07), the installation read as
+  data (`:inst`, `bin/repr-haskell target derive`'s, made without GHC or a C compiler).
+- (b) Both, the request naming the route: the helper's is GHC's, the oracle tier's (CR10-A14 (c), as CR10-P1 (b)).
+- *Recommended: (a).* Carried.
+
+**DECISION CR10-H3: the GHC installation of a read.**
+- (a) **In the request (`:inst`), absent for a module that needs no preprocessing:** the read names what it reads (CR10-A12's
+  rule); the gate's samples need none.
+- (b) One installation a server, from its environment at its start: a client reading for two installations attaches twice, and
+  a sample's read depends on the server's environment.
+- *Recommended: (a).* Carried.
+
+**DECISION CR10-H4: CR10-A15 (a) for Haskell's `.ae` text.** `forms-text` writes a map's entries in their order (the
+`hs/module` form's `:config`, a mode `:full` form's `:hs/text` in its metadata), which CR6's decoding does not keep.
+- (a) **The judge's printer sorts** (`haskell-sorted`: every map, the metadata's too, as array maps sorted by their keys'
+  printed forms), the writer as it is: CR10-P3 (b), main's rule for every crop after Python.
+- (b) The writer sorts: repr/haskell's forms files change (the round trip's records read them).
+- *Recommended: (a).* Built.
+
+**DECISION CR10-H5: Haskell's corpora, which reads.**
+- (a) **Mode `:full`, the text level's read**, over repr/haskell's corpus (the boot libraries, the round trip's) and
+  eval-corpora.edn's corpora with `:files` (samples, synthetic, nofib, the testsuite) under GHC's default flags, their
+  selection `bin/hsi pins --count`'s; a module that does not convert in `:full` classed and read in `:lines`.
+- (b) Both modes over every corpus: twice the reads for no form `:full` lacks (mode `:lines`' forms are `:full`'s less the
+  places and tokens).
+- (c) The testsuite and nofib under their tests' own flags (all.T's, the Makefiles'): a plan neither corpus has for the read
+  level yet.
+- *Recommended: (a).* Carried; (b) and (c) owed as runs.
 
 ## 18. The managed dialect (CR7)
 

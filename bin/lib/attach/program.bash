@@ -4,7 +4,8 @@
 # `-m arbace.attach.server CROP` as the arbace executable does and arbace.attach's client starts it unchanged
 # (ARBACE_ATTACH_<CROP>=its path, CR10-A4). The crop's reader (arbace.repr.c*, arbace.repr.mlir*, arbace.mlir.*: none of them
 # arbace_crop_paths') and the attachment's namespaces (arbace/attach*) are the base's, compiled into the shipped build of the
-# checkout, so src/ holds no copy (a crop whose reader is a crop path would copy it, as RF14a copies the Rust front). Nothing
+# checkout, so src/ holds no copy; a crop whose reader is a crop path copies it, as RF14a copies the Rust front (Haskell's
+# arbace/repr/haskell, queue 787). Nothing
 # keyed changes: bin/arbace-go and bin/lib/program.bash are called, not edited. Sourced by bin/core-kernel with $root set and
 # arbace_tool defined.
 #
@@ -25,7 +26,7 @@
 . "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 
 attach_crop_ok() {
-  case $1 in c|mlir|scheme|asm|wasm|llvm|jvm|cpp|python) return 0 ;; *) echo "attach: no crop $1 (c, mlir, scheme, asm, wasm, llvm, jvm, cpp, python)" >&2; return 2 ;; esac
+  case $1 in c|mlir|scheme|asm|wasm|llvm|jvm|cpp|python|haskell) return 0 ;; *) echo "attach: no crop $1 (c, mlir, scheme, asm, wasm, llvm, jvm, cpp, python, haskell)" >&2; return 2 ;; esac
 }
 
 attach_key() {
@@ -48,6 +49,11 @@ attach_prog() {
   [[ $key =~ ^[0-9a-f]{64}$ ]] || { echo "attach: attach_prog needs the crop's key (not '$key')" >&2; return 2; }
   ns=arbace.attach.$crop
   rm -rf "$d"; mkdir -p "$d/src/attachexe" || return 1
+  # queue 787: repr/haskell is a crop path (arbace_crop_paths; arbace/j2g/embed.ae's excluded: evaluated from the checkout, not
+  # embedded), so its program's src/ holds a copy of it, as RF14a's holds the Rust front (bin/lib/repr-rust/compiled.bash)
+  if [ "$crop" = haskell ]; then
+    mkdir -p "$d/src/arbace/repr" && cp -a "$root/arbace/repr/haskell" "$root/arbace/repr/haskell.ae" "$d/src/arbace/repr/" || return 1
+  fi
   printf '{:main attachexe.main :name "attach-%s"}\n' "$crop" > "$d/program.edn"
   cat > "$d/src/attachexe/main.ae" <<EOS
 (ns attachexe.main
