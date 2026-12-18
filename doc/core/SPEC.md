@@ -4966,6 +4966,7 @@ live-frame, and three controls of its own, each found and each moving a test's v
 | arbace.xml | 16, 0 | 16, 0 | 16 | 1,269 (1,217 + 52 + 0) | 1,269 | not run here: upstream's clojure_xml.clj (1 test) parses, class host-lacks | 7 of 7, live-frame found | 3 of 3 |
 | arbace.test.tap | 12, 0 | 7, 5 | 12 | 451 (373 + 78 + 0) | 451 | no test file (upstream's tap.clj tests clojure.core's tap>) | 7 of 7, live-frame found | 3 of 3 |
 | arbace.test.junit | 28, 0 | 20, 8 | 28 | 4,999 (4,832 + 167 + 0) | 3,677, and 1,322 class stack | no test file upstream | 7 of 7, live-frame found | 3 of 3 |
+| arbace.reflect (with reflect/java.ae, loaded) | 24, 5 (new-instance: defrecord Constructor, Method, Field; deftype JavaReflector, AsmReflector) | 21, 3 | 28 | 3,612 (3,420 + 192 + 0) | 3,612 | not run here: upstream's reflect.clj imports the suite's Java class reflector.IBar$Factory, class host-lacks | 7 of 7, live-frame found | 3 of 3 |
 
 - **arbace.data** (its target `diff` in the loop probes): the two protocols' extensions (`extend` of nil and Object,
   `extend-protocol` of Set, List, Map) are the run's effects on its own protocols, probed implementation by implementation
@@ -5034,6 +5035,19 @@ live-frame, and three controls of its own, each found and each moving a test's v
   (the evaluator's on the core): 1,322 probes are equal once it is taken out, class `stack` (CR9-37's, the pattern added).
   Its controls: escape-xml-map's entities lt and gt swapped (17), package-class's lastIndexOf made indexOf (38; c2j reaches
   it by reflection, CR9-36, so the method's name is a Reflector call's constant), test-name's reverse made seq (2).
+- **arbace.reflect** (its target `field-descriptor->class-symbol`): its source ends in `(load "reflect/java")`; the lowering
+  now reads a loaded file's forms into the namespace's unit after the load form, which is a setup form (CR9-48), as is
+  `import`. The diffcheck found that analysis itself changed the runtime: defprotocol's `gen-interface` defined a new
+  interface `arbace.reflect.Reflector` in place of c2j's, which c2j's JavaReflector implements, so the core's `do-reflect`
+  found no implementation (107 probes); and analysing a deftype or defrecord, even one then refused, defined its class anew.
+  Now gen-interface gives the compiled interface of the name during the lowering, and a deftype or defrecord is refused
+  before it is analysed (CR9-49): the classes stay c2j's. arbace.core.reducers had the same two (its CollFold interface, the
+  deftype Cat), masked: fold of c2j's folder fell to CollFold's extension to Object, whose result is the same; it stays 0
+  failed with its counts. Upstream's reflect.clj imports `reflector.IBar$Factory`, a Java class of the suite's build: not
+  pinned here, class `host-lacks`. Its extra probes (`reflect-probes`): typerefs of each kind reflected with and without
+  ancestors, descriptors and internal names converted, flags parsed in each context. Its controls: typename of a symbol, `<>`
+  made `()` (1), access-flag's contexts made symbols (38), descriptor-class-name's I made long (5: case's default, its copy
+  for a key past the last test, CR9-31).
 
 ### 21.15 Decisions phase 4 adds (CR9-42 on), not taken: what is built carries the recommended option
 
@@ -5083,6 +5097,25 @@ live-frame, and three controls of its own, each found and each moving a test's v
   test runs, differ by order alone: a control "found" by noise.
 - (c) find-doc left out of the probes.
 - *Recommended: (a).*
+
+**DECISION CR9-48: a namespace's loaded files, and import.**
+- (a) **Read into the namespace's unit:** a top-level `(load "PATH" ...)` is a setup form (not lowered, recorded in
+  `:setup`), the forms of its files following it, read in the namespace (PATH relative to its directory), as the closure
+  compiler's load evaluates them there; `import` a setup form as `ns` and `require` are (CR9-16): the runtime's namespace
+  has c2j's imports.
+- (b) The load lowered as a call of `arbace.core/load`: the core's run would load the files through the closure compiler,
+  redefining c2j's vars of the namespace in the runtime, the reference changed under the check.
+- (c) The namespace refused: arbace.reflect and arbace.pprint (seven files) left out.
+- *Recommended: (a).*
+
+**DECISION CR9-49: what analysis may define.**
+- (a) **Nothing c2j has already:** during the lowering `gen-interface` (defprotocol's, definterface's) gives the class of
+  its name when it exists, and a top-level deftype or defrecord is refused before analysis (class `new-instance`, CR9-9's
+  classes not lowered yet), so the runtime's classes stay c2j's for the unit's code and for c2j's.
+- (b) As before: analysis defines a new interface or class of the name, which every lookup by name then finds; the core's
+  protocol dispatch misses c2j's implementations (arbace.reflect's 107 probes).
+- (c) Each check in a fresh process, the lowering in another: the classes are still the runtime's anew in the check.
+- *Recommended: (a)*, until deftype and reify lower (CR9-9), when the unit defines its classes itself.
 
 
 ## 22. CR11: the crops onto the core; Wasm's round trip (slice 1, queue 701) and evaluator (slice 2, queue 702)

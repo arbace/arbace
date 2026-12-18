@@ -911,18 +911,32 @@
   "Where namespaces' sources are, when not ROOT/arbace (a sample's: test/core/clojure)."
   nil)
 
+(defn- read-file-forms [ns-sym ^String f]
+  (with-open [r (arbace.lang.LineNumberingPushbackReader. (java.io.FileReader. f))]
+    (binding [*ns* (the-ns ns-sym)]
+      (vec (take-while #(not= % ::eof) (repeatedly #(read {:eof ::eof} r)))))))
+
+(defn- load-form? [f] (and (seq? f) (= 'load (first f)) (next f) (every? string? (rest f))))
+
 (defn source-forms
-  "The forms of namespace ns's source, read in it."
+  "The forms of namespace ns's source, read in it; a top-level (load \"PATH\" ...) followed by the forms of the files it
+  loads (PATH relative to the namespace's directory, or from the source root when it starts with /), read in the namespace
+  (CR9-48): the load a setup form, its files' forms the namespace's own."
   [root ns-sym]
-  (let [f (str (or *src-root* root) "/" (ns-file ns-sym))]
-    (with-open [r (arbace.lang.LineNumberingPushbackReader. (java.io.FileReader. f))]
-      (binding [*ns* (the-ns ns-sym)]
-        (vec (take-while #(not= % ::eof) (repeatedly #(read {:eof ::eof} r))))))))
+  (let [base (or *src-root* root)
+        f (str base "/" (ns-file ns-sym))
+        dir (let [nf (ns-file ns-sym) i (.lastIndexOf ^String nf "/")] (if (neg? i) "" (subs nf 0 (inc i))))]
+    (vec (mapcat (fn [x]
+                   (if (load-form? x)
+                     (cons x (mapcat (fn [^String p] (read-file-forms ns-sym (str base "/" (if (.startsWith p "/") (subs p 1) (str dir p)) ".ae")))
+                                     (rest x)))
+                     [x]))
+                 (read-file-forms ns-sym f)))))
 
 (defn analyze [ns-sym form]
   (binding [*ns* (the-ns ns-sym)] (arbace.lang.Compiler/analyze arbace.lang.Compiler$C/EVAL form)))
 
-(def setup-heads '#{ns set! in-ns require})
+(def setup-heads '#{ns set! in-ns require load import})
 
 (defn setup-form? [f] (and (seq? f) (contains? setup-heads (first f))))
 
@@ -941,6 +955,27 @@
 
 (defn- form-head [f] (if (seq? f) (str (first f) (when (symbol? (second f)) (str " " (second f)))) (pr-str f)))
 
+(def ^:private class-defining-heads
+  "The top-level forms whose analysis defines a named class (deftype*'s), refused before it (CR9-49): the class stays c2j's,
+  as the namespace's load left it, for the unit's other forms (their obj.new of it) and for c2j's own code that names it."
+  '#{deftype defrecord})
+
+(defn- keep-compiled-interfaces
+  "body run with gen-interface (defprotocol's and definterface's, at analysis) giving the class of the name when it exists
+  (c2j's, compiled), not a new one in its place (CR9-49): a new interface of the name would be the one the core's code
+  resolves, one c2j's classes do not implement."
+  [body]
+  (let [v #'arbace.core/gen-interface
+        orig (.getRawRoot ^arbace.lang.Var v)
+        keep (fn [&form &env & options]
+               (let [{:keys [name]} (apply hash-map options)
+                     c (try (Class/forName (str name)) (catch Throwable _ nil))]
+                 (if c (list 'java.lang.Class/forName (str name)) (apply orig &form &env options))))]
+    ;; Var.bindRoot drops :macro: set again each time
+    (try (.bindRoot ^arbace.lang.Var v keep) (.setMacro ^arbace.lang.Var v)
+         (body)
+         (finally (.bindRoot ^arbace.lang.Var v orig) (.setMacro ^arbace.lang.Var v)))))
+
 (defn lower-ns
   "Namespace ns-sym (loaded: its vars and their classes are c2j's) as one unit (CR9-3 (a)). Its setup forms (ns, set!) are
   recorded in :setup, not lowered (CR9-16). A form the lowering refuses is left out of the unit (its var stays the
@@ -952,17 +987,19 @@
         unchecked (boolean (some #(and (seq? %) (= 'set! (first %)) (= '*unchecked-math* (second %)) (nth % 2)) fs))]
     (binding [*n* (volatile! -1)]
       (let [lowered (binding [*ns* (the-ns ns-sym)]
-                      (vec (keep-indexed
+                      (keep-compiled-interfaces #(vec (keep-indexed
                              (fn [i f]
                                (when-not (setup-form? f)
                                  (let [save @*n*]
-                                   (try [i (lower-form (analyze ns-sym f) unchecked)]
+                                   (try (when (and (seq? f) (class-defining-heads (first f)))
+                                          (refuse "lower: no lowering yet of new-instance (" (first f) ": its class c2j's, not analyzed)"))
+                                        [i (lower-form (analyze ns-sym f) unchecked)]
                                         (catch arbace.lang.ExceptionInfo e
                                           (if (:core/clojure (ex-data e))
                                             (do (vreset! *n* save)
                                                 [i nil [i (form-head f) (refusal-class (.getMessage e))] (.getMessage e)])
                                             (throw e)))))))
-                             fs)))
+                             fs))))
             rs (vec (keep second lowered))
             refused (vec (keep #(nth % 2 nil) lowered))
             u (mk-op [] 'unit.clojure [] :regions rs
