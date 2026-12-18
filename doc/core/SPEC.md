@@ -6803,6 +6803,35 @@ labels and refuses it at load ("no such label around"). Both refuse such a unit,
 would mean loading a unit it can only refuse later, so corejrt.ae's `:labels nil` in `compile-fn` (as `compile-java-fn` has it)
 is the alignment if one is wanted.
 
+### 24.14 The twin's CR9 sync (queue 752, branch twin-cr9-752-on744-747-1218 from b36f779b3, this host: arm64, light runs)
+
+Five decisions of §21.16 and §21.17 changed what corejrt.ae does; the twin (go/arbace/corejrt) now does the same, each in a commit
+of its own. Each is probed on real units, lowered on stage 0 by the tree's lowering (`cr9.sample`, `arbace.spec.alpha`,
+`arbace.pprint`), loaded by the printed twin over stand-in runtimes (jrt's classes and members, lang's vars: the real ones need
+the main host's build); each probe fails on b36f779b3's twin and gives corejrt.ae's outcome after.
+
+**More than 20 arguments** (CR9-65). `invoke` already took IFn's invoke of the arity up to 20 (CR9-27); past 20 it called the
+invoke of 20 and an array, and now calls applyTo of an ArraySeq of all of them, as invoke-arities. `cr9.sample`'s `calls-many`:
+its call of 22 arguments went to the 21-parameter invoke, and goes to applyTo of an ArraySeq of 22; its call of 20 stays invoke.
+
+**num.conv f64 to f32** (CR9-73). conv1 refused it, so `cr9.sample` (its `float-args`) did not load; it is RT.doubleCast's value
+narrowed to float32 (Java's d2f, rounding to nearest) and boxed by Float.valueOf. The unit loads; 1.1, 1e300 and -0.0 give
+the Float of their float32.
+
+**An interface's method on a class made at run time** (CR9-54 (a)). `stVirtual` keeps whether its method is an interface's
+(`ifm`, the resolved Method's declaring class, `resolveMethodOf`); on a receiver of a class made at run time
+(Compiler$AOT/isDyn) such a method is the receiver's class's public method of that name and parameters (`dynMethod`), the
+interface's when it has none. java.lang.Object's method, taken for a receiver not of the class, is never an interface's.
+`arbace.pprint`'s three calls of PrettyFlush/ppflush: on a proxy's object they called the interface's method, and now the
+proxy class's; on another object, the interface's still. The probe is weaker than a run: the stand-in reflector only records
+which class's method is invoked, while CR9-54 (b), jrt's Method.invoke dispatching such an object, is the main host's.
+
+**A name the unit only declares, a defonce's** (CR9-60, CR9-61). `collectNames` records the names some global-set without
+`:declare` sets (`defined`) and the names of a `:once` global-set (`once`); a name not defined, or a defonce's, is the
+runtime's var (RT.var) in a private load too, as a dynamic one (CR9-37). `arbace.spec.alpha`'s `spec-impl` and
+`regex-spec-impl` (declared, their reify refused) and `registry-ref` (a defonce) were private vars and are the runtime's;
+`conform`, a name the unit defines, stays its own.
+
 ## 25. CR11: Go's round trip (slice 1, queue 708)
 
 Go is CR11's third crop. Its first slice is the round trip (CR11-3 (a)) of the checked Go forms: each program of goi's corpus
