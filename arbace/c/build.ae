@@ -2983,6 +2983,22 @@
       (= 'for (first f)) (let [[_ init c step] f] (or (in-expr c) (in-expr step) (in-expr init)))
       :else (in-expr f))))
 
+;; queue 778 (review 775's M6): a declaration whose initializer calls setjmp (`int r = setjmp(jb);`, as programs commonly
+;; programs write it, though 7.13.1.1 lists only the expression positions) is a setjmp statement of its own: its block is a
+;; let, never guarded (has-setjmp?), so before no statement held the call, setjmp recorded the function's entry, and a
+;; longjmp ran the whole body again from its start (a loop's counter set to its first value again: sj0.c ran forever).
+;; Likewise a for whose controlling expression or step calls setjmp guards its loop alone, not its first clause, which a
+;; longjmp must not run again (C11 7.13.2.1: the objects keep the values they had at the longjmp).
+(defn- setjmp-decl
+  "The nodes of a block's declaration x: those of local-decl, an SjStmt around them when its initializer calls setjmp."
+  [x nodes]
+  (letfn [(in-expr [y] (cond (seq? y) (or (setjmp-call? (first y)) (some in-expr y))
+                             (vector? y) (some in-expr y)
+                             :else false))]
+    (if (and (seq nodes) (in-expr x))
+      [(list 'sj (fresh-code!) (list 'do (vec nodes)))]
+      nodes)))
+
 (defn- stmt*
   [s]
   (cond
@@ -2997,8 +3013,9 @@
                             out
                             (let [x (first xs)]
                               (if (decl-head? x)
-                                (recur (next xs) (into out (local-decl x)))
-                                (recur (nnext xs) (into out (local-decl (with-meta (list 'c/var x (second xs)) (meta x)))))))))]
+                                (recur (next xs) (into out (setjmp-decl x (local-decl x))))
+                                (let [d (with-meta (list 'c/var x (second xs)) (meta x))]
+                                  (recur (nnext xs) (into out (setjmp-decl d (local-decl d)))))))))]
               (if-let [[m l] @*vla-block*]
                 (let [ss (into decls (binding [*vla-stack* (conj *vla-stack* m)] (stmts body)))]
                   (list 'do (-> [(list 'x (list 'ei (list 'vlamark m l)))]
@@ -3104,7 +3121,12 @@
 
 (defn build-stmt [s]
   (let [n (stmt* s)]
-    (if (has-setjmp? s) (list 'sj (fresh-code!) n) n)))
+    (cond
+      (not (has-setjmp? s)) n
+      ;; a for's setjmp in its controlling expression or step: the loop guarded, its first clause run once (queue 778)
+      (and (seq? s) (= 'for (first s)) (not (calls-setjmp? (second s))) (= 'do (first n)))
+      (let [ss (second n)] (list 'do (conj (pop ss) (list 'sj (fresh-code!) (peek ss)))))
+      :else (list 'sj (fresh-code!) n))))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Functions
