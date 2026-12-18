@@ -4456,6 +4456,12 @@ arbace.math, arbace.string, arbace.set and arbace.walk as c2j compiled them):
   out of a catch, a finally alone, a fn's own name, three arities with a rest parameter, closures, keyword invokes, the
   literals, a `^long` loop. Its reference is the same source loaded by the tools' host's closure compiler (no c2j build
   holds it); it has no test file.
+- **A loop's inits in order** (queue 733): a loop's inits are lowered as let's are, each local bound to its init's value
+  for the inits after it (Clojure's `loop` binds sequentially). The lowering before lowered them all in the loop's outer
+  scope, so an init naming an earlier local was refused as "a local outside its scope" (pprint's justify-clauses).
+  cr9.sample's `loop-inits` holds it (b's init `(inc a)` under an outer `a` of its own, f's init a fn closing over the
+  loop's a and b, called in the body); its control `loop-init-outer` makes b's init read the outer a, as an outer-scope
+  lowering would (3 probes differ). On the earlier lowering the form is refused and the control's text is not in the unit.
 
 The results (2026-12-17, this host):
 
