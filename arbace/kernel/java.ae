@@ -22,7 +22,9 @@
   - if, and, or, not scf.if; loop and recur scf.loop and scf.continue with :label; label and break scf.block and scf.break
     (CR9b-6 (a)); a for-each a labelled loop in a labelled block (its continue a break out of the body's block);
   - try a dc.prompt \"jvm\" whose handler matches the catches by obj.is, finally a dc.wind (dc 5: its after region on every
-    exit, CR9b-7 (a)); throw a dc.abort; locking and a synchronized method obj.monitor (CR9b-8 (a));
+    exit, CR9b-7 (a)), a :normal-finally an inner dc.wind guarded by an i1 place the handler clears (CR9b-28 (a)); throw a
+    dc.abort; locking and a synchronized method obj.monitor (CR9b-8 (a)); assert javac's $assertionsDisabled test
+    (CR9b-25 (a)); a synthetic null check Objects.requireNonNull (CR9b-26 (a));
   - a member call obj.call {:member :desc :dispatch :static|:virtual|:interface|:special}, a field obj.get and obj.set,
     `new` of a crop class obj.new {:class} (its initialization, CR9b-10 (a), then the allocation) then the constructor's
     special call (CR9b-16), of a class of the world obj.new {:member \"C/<init>\"};
@@ -30,7 +32,8 @@
     chain of obj.is and the guards (CR9b-9 (a)); java-str a StringBuilder's appends (CR9b-11 (a), CR9b-19);
   - a lambda or a method reference obj.closure {:iface} (CR9b-12 (a)), its class interp's lambda class, its method
     calling the closure.
-  A kind not lowered is refused by name (core-refused: KIND), a recorded class, never a skip (CR9b-13 (a))."
+  A kind not lowered is refused by name (core-refused: KIND), a recorded class, never a skip (CR9b-13 (a)); a serializable
+  lambda written by serialization refuses at run time (CR9b-24 (a), refuse-at-run!)."
   (:require [arbace.kernel :as k]
             [arbace.kernel.corejrt :as cj]
             [arbace.kernel.clojure :as kc]
@@ -51,10 +54,18 @@
 
 (defn- count! [kind what] (swap! census update-in [kind what] (fnil inc 0)))
 
+(defonce ^:private census-file
+  (delay (when-let [f (not-empty (System/getenv "ARBACE_CORE_CENSUS"))]
+           ;; a directory: one file a process (queue 718, a whole run's census, each test its own)
+           (if (.isDirectory (java.io.File. ^String f))
+             (str (java.io.File/createTempFile "census-" ".edn" (java.io.File. ^String f)))
+             f))))
+
 (defn- census!
-  "The census written to the file ARBACE_CORE_CENSUS names, when set (the pilot's per-kind counts)."
+  "The census written to the file ARBACE_CORE_CENSUS names, when set (the pilot's per-kind counts), or to a file of its
+  own in the directory it names."
   []
-  (when-let [f (System/getenv "ARBACE_CORE_CENSUS")] (spit f (pr-str (into (sorted-map-by #(compare (str %1) (str %2))) @census)))))
+  (when-let [f @census-file] (spit f (pr-str (into (sorted-map-by #(compare (str %1) (str %2))) @census)))))
 
 (defn refused? [e] (some #(contains? (ex-data %) :core/refused) (take 16 (take-while some? (iterate #(.getCause ^Throwable %) e)))))
 
@@ -86,6 +97,19 @@
 ;;   refuse:K  node kind K refused (the refusal's path: core-refused, its class :core-refused)
 ;;   live-frame  the evaluator's (arbace.kernel.corejrt, CR9-39, queue 712), not the lowering's: a lambda over the live
 ;;             frame, not a copy (t03213's runnables made in a loop then print its last turn's value)
+;; queue 718 (CR9b's phase 2, the essential set; each found by a moved verdict of the essential tests, SPEC §24.8):
+;;   nfin      a :normal-finally (with-resources' closing) dropped (t05976)
+;;   nfin-always  a :normal-finally run after an exception too (t05981)
+;;   assert    an assert's guard dropped (its flag and its test): the AssertionError thrown (t06154, t06155)
+;;   capture-index  a captured value's field found by its index among the class's own fields, the superclasses' not
+;;             counted (the phase's bug: t06155, t06197 load-failed)
+;;   mutables  a set! in a call's or a field's target not seen (the phase's bug: t04894, t04908 core-refused)
+;;   set-value a set!'s value the place's old value, not the new (t04894, t04908)
+;;   serializable  a serializable lambda refused at lowering (the pilot's: t04764, t06199 core-refused)
+;;   null-check  a synthetic null check an obj.cast :non-null, not Objects.requireNonNull (t05859: no requireNonNull frame)
+;;   keep-values the evaluator's (corejrt): no dead value's slot cleared (t05534 times out, its WeakReference kept)
+;;   monitor   a monitor's region run without the lock (none of the essential tests moves: a gap of the set)
+;;   break     a break out of a for-each its continue, out of a loop with no values its next turn
 
 (def ^:private control (System/getenv "ARBACE_CORE_CONTROL"))
 
@@ -247,7 +271,7 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the lowering
 
-(declare lower if!)
+(declare lower if! true! false!)
 
 (defmulti lower* (fn [env an] (:op an)))
 
@@ -289,7 +313,14 @@
 
 (defn- class-info [n] (some-> (interp/klass n) .-info))
 
-(defn- field-name [n idx] (:name (nth (:fields (class-info n)) idx)))
+(defn- field-name
+  "The name of class n's field at index idx (interp's: its superclasses' fields first, so idx counts from their number;
+  queue 718: the index of a capture of a class whose superclass has fields, t06155, t06197)."
+  [n idx]
+  (if (ctl? "capture-index")
+    (:name (nth (:fields (class-info n)) idx))
+    (or (some (fn [[nm i]] (when (= i idx) nm)) (:field-index (class-info n)))
+        (refuse :local "no field " idx " in " n))))
 
 (defn- this-val [env] (or (:this env) (refuse :local "no receiver here")))
 
@@ -330,7 +361,9 @@
         p (or (get-in env [:locals (:id b) :place]) (some-> (:pats env) deref (get (:id b)))
               (refuse :set-local "a set! of a local that is no place: " (:sym b)))
         v (coerce env (:val an) (:type b))]
-    (emit! 'place.set [p v])))
+    (if (ctl? "set-value")
+      (let [old (emit! 'place.get [p])] (emit! 'place.set [p v]) old)
+      (emit! 'place.set [p v]))))
 
 (defmethod lower* :this-path [env an]
   (reduce (fn [v c] (emit! 'obj.get [v] :attrs {:member (member c "this$0")})) (this-val env) (:path an)))
@@ -342,8 +375,17 @@
 
 (defmethod lower* :convert [env an] (convert (lower env (:expr an)) (:from an) (:to an)))
 
-(defmethod lower* :null-checked [env an]
-  (emit! 'obj.cast [(lower env (:expr an))] :attrs {:class "java.lang.Object" :non-null true}))
+(defn- null-checked!
+  "Value v checked non-null as javac checks a synthetic null (an outer instance, a bound method reference's receiver):
+  a call of Objects.requireNonNull, its value v (queue 718, CR9b-26 (a): the NullPointerException's stack trace holds
+  requireNonNull's frame, as interp's NullChecked and the JVM's, t05859)."
+  [v]
+  (if (ctl? "null-check")
+    (emit! 'obj.cast [v] :attrs {:class "java.lang.Object" :non-null true})
+    (do (call! [v] "java.util.Objects/requireNonNull" "(Ljava/lang/Object;)Ljava/lang/Object;" :static)
+        v)))
+
+(defmethod lower* :null-checked [env an] (null-checked! (lower env (:expr an))))
 
 (defmethod lower* :cast [env an]
   (let [v (lower env (:expr an))]
@@ -464,7 +506,11 @@
   (let [tg (or (get-in env [:targets (:id (:target an))]) (refuse :break "its target not in scope"))
         ty (:type tg) v (:val an)
         x (when v (if (#{:none "V" :null} ty) (lower env v) (coerce env v ty)))]
-    (term! 'scf.break (if (val? x) [x] []) :attrs {:label (:brk tg)})))
+    (cond
+      ;; the control break: a break out of a for-each its continue, out of a loop with no values its next turn
+      (and (ctl? "break") (:cont tg)) (term! 'scf.break [] :attrs {:label (:cont tg)})
+      (and (ctl? "break") (:loop tg) (empty? (:types tg))) (term! 'scf.continue [] :attrs {:label (:loop tg)})
+      :else (term! 'scf.break (if (val? x) [x] []) :attrs {:label (:brk tg)}))))
 
 (defmethod lower* :return [env an]
   (let [ret (:ret env) v (:val an)]
@@ -478,12 +524,17 @@
 ;; try, catch, finally (dc 5)
 
 (defmethod lower* :try [env an]
-  (when (:normal-finally an) (refuse :try "a :normal-finally (with-resources)"))
   (let [ty (vt an)
         rt (if (= ty :null) "Ljava/lang/Object;" ty)
         expr? (not (#{:none "V"} ty))
         conv (fn [b] (if expr? (coerce env b rt) (lower env b)))
         catches (:catches an)
+        ;; queue 718 (CR9b-24 (a)): a :normal-finally (with-resources' closing) runs after the body's normal exit and its
+        ;; jumps (a return, break or continue out of it), not after an exception (interp's Try: nfin when the body is
+        ;; done): a dc.wind whose after region runs it when an i1 place, cleared by the handler, still holds true; an
+        ;; exception it raises leaves the try (the catches are not around it), as interp's
+        nfin (when-not (ctl? "nfin") (:normal-finally an))
+        ok (when nfin (emit! 'place.local [(true!)]))
         protected (fn []
                     (if (empty? catches)
                       (conv (:body an))
@@ -492,6 +543,7 @@
                                :regions [(region* [] #(conv (:body an)))
                                          (region* [e]
                                                   (fn []
+                                                    (when ok (emit! 'place.set [ok (if (ctl? "nfin-always") (true!) (false!))]))
                                                     (letfn [(chain [cs]
                                                               (if (empty? cs)
                                                                 (term! 'dc.abort [e] :attrs {:tag "jvm"})
@@ -505,14 +557,23 @@
                                                                                                              (lower (bind env (:b c) e) (:body c)))]
                                                                                                   cb))
                                                                                    (region* [] #(chain (rest cs)))]))))]
-                                                      (chain catches))))]))))]
+                                                      (chain catches))))]))))
+        guarded (if nfin
+                  (fn []
+                    (emit! 'dc.wind [] :regions [(region* [] (fn [] nil)) (region* [] protected)
+                                                 (region* [] #(do (if! (emit! 'place.get [ok]) (fn [] (lower env nfin) nil) (fn [] nil)) nil))]))
+                  protected)]
+    (when nfin (count! [:try :normal-finally] :lowered))
     (if-let [fin (when-not (ctl? "finally") (:finally an))]
-      (emit! 'dc.wind [] :regions [(region* [] (fn [] nil)) (region* [] protected) (region* [] #(do (lower env fin) nil))])
-      (protected))))
+      (do (count! [:try :finally] :lowered)
+      (emit! 'dc.wind [] :regions [(region* [] (fn [] nil)) (region* [] guarded) (region* [] #(do (lower env fin) nil))]))
+      (guarded))))
 
 (defmethod lower* :monitor [env an]
   (let [l (lower env (:lock an)) ty (vt an)]
-    (emit! 'obj.monitor [l] :regions [(region* [] #(lower env (:body an)))])))
+    (if (ctl? "monitor")
+      (lower env (:body an))
+      (emit! 'obj.monitor [l] :regions [(region* [] #(lower env (:body an)))]))))
 
 ;; members
 
@@ -841,6 +902,7 @@
                            (vec (for [l (:labels c) :when (contains? l :const)]
                                   (let [v (:const l)] (+ (if (ctl? "switch") 1 0) (long (if (char? v) (int v) v)))))))))
         regions (mapv (fn [c] (region* [] #(arm (:body c)))) cases)]
+    (count! [:switch kind (if dflt-arm :default-index :default-region)] :lowered)
     (emit! 'scf.switch [idx]
            :attrs {:cases (or int-cases (vec (for [i (range (count cases))] [i])))
                    :default (if dflt-arm dflt-arm true)}
@@ -861,11 +923,34 @@
 
 (defn- tc [d] (interp/tc d))
 
+(defn refuse-at-run!
+  "A refusal met while the program runs (queue 718): printed as the core level's (\"java-check: core-refused: KIND
+  (...)\", run.ae's) and the process ended with status 125, so that no catch of the program's hides it."
+  [kind msg]
+  (count! kind :refused)
+  (census!)
+  (.flush System/out)
+  (.println System/err (str "java-check: core-refused: " (name kind) " (core-refused: " (name kind) ": " msg ")"))
+  (.flush System/err)
+  (System/exit 125))
+
+(defn- serial-refusal!
+  "CR9b-24 (a): a serializable lambda's or method reference's class k (its Serializable marker interp's lambda-markers)
+  made as any lambda's, its one field the closure; its writeReplace (as interp's serial-lambda! sets it, when the world
+  has SerialLambdas) refuses at run time by name, since the closure's captures are a copy of its frame, not the
+  SerializedLambda's captured arguments (JCS169 (a))."
+  [^Compiler$CF$Klass k an]
+  (when (try (Class/forName "jdk.internal.jrt.SerialLambdas") (catch Throwable _ nil))
+    (arbace.lang.Reflector/invokeStaticMethod
+      (Class/forName "arbace.lang.Compiler$CFGo") "setMethod"
+      (object-array [(.-cls k) "writeReplace" (make-array Class 0) Object (int 0x12)
+                     (fn [this] (refuse-at-run! :serializable-lambda (str "a serializable " (name (:op an)) " written: its captures are a frame's copy")))]))))
+
 (defn- lambda-klass!
   "The lambda's class (interp's new-lambda-klass, named Outer$$Lambda/N as interp names it), its SAM's method running the
   closure in its object's one field with the arguments of types ps, its result of type ret: its id in the unit."
   [env an ps ret lname]
-  (when (:serializable an) (refuse (:op an) "a serializable lambda (JCS169's SerializedLambda)"))
+  (when (and (:serializable an) (ctl? "serializable")) (refuse (:op an) "a serializable lambda (JCS169's SerializedLambda)"))
   (let [k (#'interp/new-lambda-klass (:class env) (:fi an) (#'interp/lambda-markers an) 1)
         sam (:sam an)
         mt (Compiler$CF$Meth. k (:name sam) (:desc sam) (int 1))
@@ -885,6 +970,7 @@
                                               (interp/nodes (cons (Compiler$CF$Local. \L (int 0))
                                                                   (map (fn [p s] (Compiler$CF$Local. (char (tc p)) (int s))) ps pslots)))))
     (#'interp/lambda-done! k mt (:bridges sam))
+    (when (:serializable an) (serial-refusal! k an))
     (swap! lambda-klasses assoc id k)
     id))
 
@@ -906,7 +992,7 @@
             (refuse :method-ref "a variable arity method reference"))
         recv (when (= kind :bound)
                (let [r (lower env (:recv an))]
-                 (if (:null-check an) (emit! 'obj.cast [r] :attrs {:class "java.lang.Object" :non-null true}) r)))
+                 (if (:null-check an) (null-checked! r) r)))
         id (lambda-klass! env an ips iret nil)
         args (vec (repeatedly (count ips) fresh))
         conv-args (fn [vs ps tps] (mapv (fn [v p tp] (value-convert v p tp)) vs ps tps))
@@ -932,7 +1018,22 @@
     (emit! 'obj.closure [] :attrs {:iface (cname (:fi an)) :lambda id :ref (str (cname owner) "/" name)} :regions [r])))
 
 (defmethod lower* :fi-adapter [env an] (refuse :fi-adapter "a Clojure fn as a functional interface"))
-(defmethod lower* :assert [env an] (refuse :assert "assertions"))
+(defmethod lower* :assert [env an]
+  ;; queue 718 (CR9b-25 (a)): javac's shape, the class's $assertionsDisabled read (obj.get :static), the test, an
+  ;; AssertionError thrown; the world answers the flag as interp's AssertOn does (assertions off, as the JVM's default,
+  ;; but on while the class's initialization has not completed); an interface's holder (interp's :holder-top) none
+  (when (and (not (:holder-top an)) (crop-class? (:class an)))
+    (let [md (:msg-desc an)
+          err {:op :new :class "java/lang/AssertionError" :ctor {:desc (str "(" (or md "") ")V")}
+               :args (if (:msg an) [(:msg an)] []) :type "Ljava/lang/AssertionError;"}
+          dis (if (ctl? "assert")
+                (false!)
+                (emit! 'obj.get [] :attrs {:member (member (:class an) "$assertionsDisabled") :desc "Z" :static true}))]
+      (if! dis (fn [] nil)
+           (fn [] (if! (if (ctl? "assert") (false!) (coerce env (:test an) "Z")) (fn [] nil)
+                       (fn [] (term! 'dc.abort [(lower env err)] :attrs {:tag "jvm"})))
+             nil))
+      nil)))
 (defmethod lower* :ctor-call [env an]
   (if-let [site (:ctor-site env)] (do (site env an) nil) (refuse :ctor-call "a constructor call outside the prologue")))
 
@@ -945,7 +1046,11 @@
   (let [acc (volatile! #{})]
     (letfn [(walk [x]
               (cond (and (map? x) (:op x)) (do (when (= :set-local (:op x)) (vswap! acc conj (:id (:b x))))
-                                               (doseq [[kk v] x :when (not (#{:b :boundary :type :field :sam :ctor :target :hidden} kk))] (walk v)))
+                                               ;; an invoke's or a field's :target is a node (queue 718: a set! as a
+                                               ;; call's receiver, t04894), a loop's or a label's its target's record
+                                               (doseq [[kk v] x :when (or (not (#{:b :boundary :type :field :sam :ctor :target :hidden} kk))
+                                                                          (and (= kk :target) (map? v) (:op v) (not (ctl? "mutables"))))]
+                                                 (walk v)))
                     (map? x) (run! walk (vals x))
                     (or (vector? x) (seq? x)) (run! walk x)
                     :else nil))]
@@ -1138,8 +1243,9 @@
             params (when ab (:params ab))
             pargs (vec (repeatedly (count ps) fresh))
             env0 (assoc (base-env k d m (:body ab)) :this this)
-            lock (fn [env f] (if sync?
-                               (let [l (if static? (emit! 'core.const [] :attrs {:class (cname (:name d))}) this)]
+            lock (fn [env f] (if (and sync? (not (ctl? "monitor")))
+                               (let [_ (count! [:method :synchronized] :lowered)
+                                     l (if static? (emit! 'core.const [] :attrs {:class (cname (:name d))}) this)]
                                  (emit! 'obj.monitor [l] :regions [(region* [] f)]))
                                (f)))]
         [(concat (when this ["Ljava/lang/Object;"]) ps)
@@ -1250,7 +1356,12 @@
   (when-let [k (interp/klass owner)] (#'interp/find-static k fname)))
 
 (defn- world-get [a]
-  (let [[owner fname] (split-member (:member a)) h (host)]
+  (let [[owner fname] (split-member (:member a)) h (host)
+        ak (when (and (:static a) (= fname "$assertionsDisabled") (nil? (static-place owner fname))) (interp/klass owner))]
+    (if ak
+      ;; an assert's flag (CR9b-25 (a)): disabled once the class's initialization completed (interp's AssertOn), read
+      ;; with no initialization of its own (the assert's code runs in the class, initializing or initialized)
+      (fn [_] (Boolean/valueOf (.initDone ^Compiler$CF$Klass ak)))
     (if (:static a)
       (if-let [[^Compiler$CF$Klass sk i] (static-place owner fname)]
         (fn [_] (.init sk) (aget (.-statics sk) (int i)))
@@ -1262,7 +1373,7 @@
           (fn [o] (.superField h (null-check o) fname false nil)))
         (if-let [^java.lang.reflect.Field f (interp/find-field (interp/internal->class owner) fname)]
           (fn [o] (.get f (null-check o)))
-          (fn [o] (.superField h (null-check o) fname false nil)))))))
+          (fn [o] (.superField h (null-check o) fname false nil))))))))
 
 (defn- world-set [a]
   (let [[owner fname] (split-member (:member a)) h (host)]

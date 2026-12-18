@@ -5694,7 +5694,7 @@ units named the hook is never taken, so every verdict should stay.
   program's difference no longer told from the library's.
 - *Recommended: (a).*
 
-## 24. CR9b: the Java forms onto the core (the pilot, queue 709)
+## 24. CR9b: the Java forms onto the core (the pilot, queue 709; phase 2, queue 718)
 
 The brief (queue 706, `.tmp/worktrees/q/reports/706-cr9b-brief.md`, 2026-12-17) set CR9b-1 to CR9b-15, none ruled yet. The
 pilot carries each recommended option (named below where it is used) and adds CR9b-16 to CR9b-23 (§24.4), also carried as
@@ -5736,17 +5736,17 @@ stage 0 (`ARBACE_HOST_EXE`, the seed's), light runs only.
 | `if`, `and`, `or`, `not`, `nil?`, `identical?` | `scf.if {:truth :clojure}`, `obj.eq` |
 | `let`, `loop`, `recur`, `label`, `break` | block values; `scf.loop {:label}`/`scf.continue {:label}`; `scf.block {:label}`/`scf.break {:label}` (CR9b-6 (a)) |
 | `for-each` | a labelled `scf.block` (its break) around a labelled `scf.loop`, the body in an inner `scf.block` (its continue); arrays by index (`obj.array-len`, NPE on nil), iterables by `hasNext`/`next` |
-| `try`, `throw` | `dc.prompt "jvm"` whose handler tests the catches by `obj.is` and rethrows by `dc.abort`; finally a `dc.wind` (dc 5); `:normal-finally` refused |
+| `try`, `throw` | `dc.prompt "jvm"` whose handler tests the catches by `obj.is` and rethrows by `dc.abort`; finally a `dc.wind` (dc 5); `:normal-finally` an inner `dc.wind` guarded by an i1 place (queue 718, CR9b-28, §24.8) |
 | `monitor`, synchronized methods | `obj.monitor` (CR9b-8 (a)) on the lock, `this` or the class |
 | `invoke`, `get-field`, `set-field`, `get-static`, `set-static` | `obj.call {:member :desc :dispatch :static\|:virtual\|:interface\|:special}` (`:array true` an array's clone), `obj.get`/`obj.set` (`:static`) |
 | `new`, `ctor-call` | a crop class: `obj.new {:class C}` (its initialization, then the allocation), the implicit `this$0`/`val$x` fields by `obj.set`, then the constructor's `obj.call :special C/<init>` (CR9b-16); a world class `obj.new {:member "C/<init>" :desc}`; a constructor's super or this call the same special call, the instance initializers after a super call, a record's fields at the end |
 | `new-array`, `array-init`, `aget`, `aset`, `alength` | `obj.array-new {:class :dims}`, `obj.array-new {:class}` with the elements, `obj.array-get`/`-set` (`:store-check` for references)/`-len` |
-| `cast`, `instance?`, `null-checked`, `class-lit` | `obj.cast {:class}` (`:non-null`), `obj.is`, `core.const {:class}` through the world |
+| `cast`, `instance?`, `null-checked`, `class-lit` | `obj.cast {:class}`, `obj.is`, a call of `Objects.requireNonNull` (queue 718, CR9b-26; the pilot's `obj.cast :non-null`), `core.const {:class}` through the world |
 | `switch`, `if-instance` | `scf.switch {:cases :default}` on an i32 (CR9b-9 (a); `:default` true or a case's index since scf 7, §24.6): an int switch's labels, a string's (hashCode called for the NPE, then `equals`) and an enum's (`name()` then `equals`, interp's) the matching case's index; a pattern switch an `obj.is` chain with record accessors (an exception wrapped in MatchException), guards, the null label or an NPE |
 | `java-str` | a StringBuilder's `append(Object)` per part in order, an eager part `String.valueOf`'d first (CR9b-19) |
 | `lambda`, `method-ref` | `obj.closure {:iface :lambda}` (CR9b-12 (a)): its class interp's `new-lambda-klass`, made at lowering, its SAM's Meth a `CF$VarInvoke` calling the closure; the closure's captures a copy of the frame (CR9b-18); a bound receiver checked once before capture |
 | derived bodies | bridges (`value-convert`'d arguments and result), record accessors and `equals`/`hashCode`/`toString` (ObjectMethods' rules), `values`/`valueOf`/`$values` |
-| `fi-adapter`, `assert`, `var-deref`/`var-invoke` | refused, refused, `unit.global-get` (untested: none of the 8) |
+| `fi-adapter`, `assert`, `var-deref`/`var-invoke` | refused; javac's `$assertionsDisabled` test (queue 718, CR9b-25, §24.8); `unit.global-get` (untested: none of the 428) |
 
 The tables (test/core/managed.edn, control.edn) gain `scf.block`, `scf.break` and `scf.switch` in managed (cstruct's names,
 the same control marks), `obj.monitor` (`#{:unwind}`, recursive), `unit.java`, and the attributes above in the docs of
@@ -5945,6 +5945,135 @@ its record, `ocaml-run-sample`; `bin/java-check --levels core` on the gate's exe
 - (c) One shape for both, C's lowered to regions per case with fall-through an attribute (candidates.edn's wording).
 - *Recommended: (a)* now, as the merge left it; (b) or (c) when one lowering must read both (CR12's back end), the user's to
   rule against Q6.
+
+### 24.8 Phase 2: java-check's essential set on the core (queue 718, branch cr9b-p2-718-1217 from 41edd602f, this host: arm64, stage 0, light runs)
+
+CR9b-14 (a)'s next step: the 428 tests of test/java/essential.txt (8 jls, 120 hotspot, 160 jdk, 140 langtools; every one
+passing at interp) at the `core` level on corejrt.ae, each judged by its own verdict against its row, a refusal its class.
+
+**The level.** `bin/java-check --levels core --essential` runs the essential list as a partial run (`--essential` was refused at
+`core` before): a core-refused test is its recorded class `:core-refused`, not an essential failure (CR9b-29 (a)); every core
+run is a partial one for `--save` too. test/java/check-core.edn now holds the 428 rows (the 8 jls rows among them, unchanged).
+
+**The verdicts** (stage 0, `JAVA_CHECK_INTERP_CPUS=4`, `--jobs 2`, `taskset -c 0-3`, GOMAXPROCS 2):
+
+| state | pass | core-refused | fail | timeout | load-failed | wall |
+|---|---|---|---|---|---|---|
+| 41edd602f with the level (8d247923a) | 411 | 14: try's `:normal-finally` 6, assert 4, set-local 2, a serializable lambda 2 | 1 (t05859) | 1 (t05534) | 1 (t06197) | 428 s |
+| the lowering's gaps filled (0dfc5278a) | 428 | 0 | 0 | 0 | 0 | 327 s, 332 s |
+
+Against the JDK's record (the oracle tier) 427 agree; t05384 (Bug4736959) passes by its own verdict, its stdout differing from
+the JDK's record's (interp's row is a pass; its oracle-tier agreement was not run here).
+
+**The gaps, biggest first**, each with its control (`ARBACE_CORE_CONTROL`, arbace.kernel.java's list) and the verdicts it moves:
+
+| gap | programs | the change | control: verdicts moved |
+|---|---|---|---|
+| try's `:normal-finally` (with-resources' closing) | 6: t04593 t05583 t05976 t05977 t05980 t05981 | an inner `dc.wind` whose after region runs the closing when an i1 `place.local`, cleared first by the prompt's handler, still holds true: after the body's normal exit and its jumps, never after an exception; an exception of the closing leaves the try, the catches not around it (interp's `Try.nfin`; CR9b-28 (a)) | `nfin` (dropped): t05976 fail ("found 0" closed resources); `nfin-always` (run after an exception too): t05981 fail |
+| assert | 4: t04573 t04579 t06154 t06155 | javac's shape: `obj.get {:member "C/$assertionsDisabled" :static true}`, `scf.if`, the test, an AssertionError `dc.abort`'d; the world answers the flag as interp's `AssertOn` (disabled once the class's initialization completed, enabled while it runs), with no initialization of its own; an interface's holder none, as interp (CR9b-25 (a)) | `assert` (the guard dropped, the error thrown): t06154, t06155 fail (t04573's and t04579's asserts are on paths not run) |
+| a captured value's field index (a bug of the pilot's) | 2: t06155 (with assert), t06197 | `field-name` finds the field by interp's `:field-index` (the superclasses' fields counted first), not by its position among the class's own: a local or anonymous class whose superclass has fields | `capture-index` (the old lookup): t06155, t06197 load-failed |
+| a `set!` as a call's receiver (a bug of the pilot's) | 2: t04894 t04908 | `mutables` walks an invoke's and a field's `:target` when it is a node (a loop's or a label's `:target` is its record), so the local is a place | `mutables`: both core-refused; `set-value` (a set!'s value the place's old one): both fail with an NPE |
+| serializable lambdas and method references | 2: t04764 t06199 (neither serializes) | lowered as any lambda, the class implementing Serializable as interp's `lambda-markers` make it; its `writeReplace` (set as interp's `serial-lambda!` sets it, when the world has SerialLambdas) refuses at run time by name: `java-check: core-refused: serializable-lambda`, status 125, uncatchable (`refuse-at-run!`), since the closure's captures are a frame's copy, not SerializedLambda's captured arguments (CR9b-24 (a)). A probe that writes one (`.tmp/q718/probe/forms/p718`) gives the refusal on the core and "written" on interp | `serializable` (refused at lowering, the pilot's): both core-refused |
+| a synthetic null check | 1: t05859 | `Objects.requireNonNull` called, its operand the value (javac's shape, interp's `NullChecked`), not `obj.cast :non-null`: the NullPointerException's trace holds requireNonNull's frame, which t05859 looks for; a bound method reference's receiver the same (CR9b-26 (a)) | `null-check` (the cast): t05859 fail |
+| a value kept reachable by the frame | 1: t05534 (HashMapCloneLeak waits for a WeakReference cleared) | corejrt.ae clears, in a Java unit, the slot of each value a block defines after the operation that uses it last (in its operands or its regions', transitively), when that operation completes normally; a block's arguments are never cleared (scf.continue and a handler write them), and a Java closure's copy keeps what it captured (CR9b-27 (a)). The SSA frame held every value until the method returned, the clone's original map with it | `keep-values` (the evaluator's): t05534 timeout (20 s, then 40 s) |
+
+**The paths no essential test had reached** (the census: `ARBACE_CORE_CENSUS` now also names a directory, one file a process;
+the whole set's in .tmp/q718/census-sum.txt):
+- `dc.wind` (a finally): lowered in 7 programs (t04271 t05003 t05570 t05592 t05594 t05987 t06075); the control `finally` moves
+  t05987 (differ: "hello" for "x") and t06075 (timeout). These are its first verdicts.
+- `obj.monitor`: 14 `locking`s in 8 programs and one synchronized method (t03413); the control `monitor` (the region run
+  without the lock) moves none: no essential test calls wait or notify under a lock or depends on exclusion, a gap of the set.
+- labels and breaks: `label` in 1 program, `break` 17 times in 12; the control `break` (a for-each's break its continue, a
+  value-less loop's its next turn) moves t03867, t04302 and t04633 (timeouts): the first verdicts on Java's labelled `scf.break`.
+- `scf.switch :default I` (713's path): no essential test has a default label in a case with others (the census counts
+  `[:switch KIND :default-index]` 0, `:default-region` 59). A probe (`.tmp/q718/probe/forms2/p718b`: `(2 :default)` in an int
+  switch, `("b" :default)`, `(GREEN :default)`, `(nil :default)` in a pattern switch) lowers all four kinds to `:default I`
+  and prints interp's output exactly; no verdict holds it yet.
+- Not met by the 428: `fi-adapter`, `var-deref`, `var-invoke`, a variable-arity method reference (still refused by name,
+  CR9b-23 (a)).
+
+**Nodes lowered** over the 428 (the census, a coerced constant once): const 10,364, local 7,755, invoke 5,733, new 2,552,
+set-static 2,413, do 1,609, arith 1,515, get-static 1,306, if 1,303, let 1,090, compare 1,044, convert 916, ctor 815, set-local
+767, this-path 712, get-field 666, throw 573, cast 511, java-str 485, recur 452, loop 423, aget 382, set-field 328, array-init
+316, try 293, not 211, lambda 201, clinit 172, new-array 154, method-ref 114, aset 105, for-each 90, class-lit 85, identical?
+80, alength 79, switch 59, nil? 58, and 57, return 46, or 42, null-checked 34, bool= 25, assert 20, break 17, monitor 14,
+if-instance 13, instance? 12, outer-param-path 10, ctor-call 3, label 2; derived: bridge 43, record-object-method 27, the
+enum's values, valueOf and $values 26 each, record-accessor 11.
+
+**The tables are unchanged:** every change is the lowering's choice of existing operations (`place.local`, `dc.wind`, `obj.get`,
+`obj.call`) or corejrt.ae's evaluation, so no dialect's SHA moved and no version was raised.
+
+### 24.9 The twin and the main host's runs
+
+**The twin** (go/arbace/corejrt, built into stage 0's program as .tmp/core-corejrt/corejrtrun on the main host) runs CR9's 24
+operations and none of the Java steps. For the 428 on the twin it needs:
+1. the Java steps of corejrt.ae's `cr9b-step` in Go forms: `core.const {:class}`, a value-less `core.return`, `place.local`,
+   `place.get`, `place.set`; `scf.block` and `scf.break {:label}`, `scf.loop`/`scf.continue` with `:label`; `scf.switch`
+   (`:cases`, `:default` true or I); num 6 at Java's types (`:div-zero`, `:mask`, `:sat`, fmod, i32 and f32, every `ne`);
+   `obj.eq`, `obj.array-get`/`-set` (`:store-check`)/`-len`, `obj.array-new` (`:dims`); `obj.monitor`; and the world's
+   `obj.call`, `obj.new`, `obj.get`, `obj.set`, `obj.cast`, `obj.is`, `obj.closure {:iface}`;
+2. dc 5's `dc.wind` (the after region on every exit, an exit of its own replacing the pending one), which the twin lacks
+   since 709;
+3. a `load-java-unit` of a unit text and a world (the map of arbace.kernel.java's functions, called as IFns), interned as
+   `arbace.kernel.corejrt-go/load-java-unit`, and arbace.kernel.java's `load-entries!` preferring it when present (as
+   clojure_check's `twin-load`);
+4. CR9b-18's frame copy at a Java closure's creation, and CR9b-27's dead values cleared;
+5. then, on the main host: `bin/core-kernel corejrt-build`, and `bin/java-check --levels core --essential` with
+   `JAVA_CHECK_EXE=.tmp/core-corejrt/corejrtrun`, every row against check-core.edn, the controls above on it, and its time
+   per test against interp's.
+
+**The main host's runs** (x86_64): the 428 at `core` on the gate's executable (JAVA_CHECK_EXE unset) and then on the twin (above);
+java-check's other levels unchanged by this branch but run for the record: `bin/java-check --essential` (interp) and `--judge`,
+`--essential-compiled`; the gate's java steps (java-check, java-check-judge, java-compiled) and claude-md. The executable's Go
+forms are unchanged (arbace.kernel.java and corejrt.ae are tools' namespaces, run.ae and java-check scripts), so no fixpoint is
+needed for this branch.
+
+### 24.10 Decisions phase 2 adds (CR9b-24 to CR9b-29), not taken: what is built carries the recommended option
+
+**DECISION CR9b-24: serializable lambdas and method references.**
+- (a) **Made as any lambda** (the class Serializable as interp's markers make it), **their `writeReplace` refusing at run time
+  by name** (`core-refused: serializable-lambda`, status 125, past any catch of the program's).
+- (b) The JVM's SerializedLambda: explicit captures (the closure's operands, CR9b-18 (c)) and the body a region the unit names,
+  registered with SerialLambdas (capturing class, implementation, captured arguments), its factory making a closure of the
+  captured arguments.
+- (c) Refused at lowering, the pilot's CR9b-23 (a): two essential tests refused that never serialize.
+- *Recommended: (a)* now, (b) when a program of the record serializes one.
+
+**DECISION CR9b-25: assert.**
+- (a) **javac's shape,** `obj.get` of the class's `$assertionsDisabled` and the test, the world answering the flag as interp's
+  AssertOn (disabled once the class is initialized).
+- (b) A runtime call of the class's initialization state (a member of interp's Klass): the same answer, a member no Java code
+  names.
+- (c) Assertions dropped, as when disabled: wrong while `<clinit>` runs (interp's t06029, the user's 2026-11-23).
+- *Recommended: (a).* When the classes are the core's (CR9b-1 (b)), `$assertionsDisabled` becomes a real static set by
+  `<clinit>`, as javac's.
+
+**DECISION CR9b-26: synthetic null checks.**
+- (a) **`Objects.requireNonNull` called** (javac's, interp's `NullChecked`): its frame in the exception's trace.
+- (b) The brief's `obj.cast {:non-null true}`, the evaluator adding requireNonNull's frame to the trace.
+- *Recommended: (a).* (b) hides a call the program observes.
+
+**DECISION CR9b-27: what a frame keeps reachable.**
+- (a) **The evaluator clears a value's slot after its last use in its block** (Java units; block arguments kept; a closure's
+  copy keeps its own), as a JVM frame pops its temporaries.
+- (b) The lowering marks the last uses (an attribute, or a `core.drop` of the value): explicit in the unit, a new operation or
+  attribute (a core bump) that every back end must honour.
+- (c) Nothing cleared, t05534 a recorded class (`:core-reachability`): the frame's values live until the method returns.
+- *Recommended: (a)* now, as an evaluator's freedom (JLS 12.6.1 lets an implementation drop what no later code reads); (b)
+  when a compiled back end (CR9b-15) needs it stated. Clojure's units keep their slots (CR9's live-frame closures read them).
+
+**DECISION CR9b-28: try-with-resources' closing (`:normal-finally`).**
+- (a) **An inner `dc.wind`, its after region guarded by an i1 place the handler clears:** no table change.
+- (b) A `dc.wind` attribute (`:normal true`: the after region on the body's yield and jumps, not on an abort): one operation,
+  dc's version raised, every evaluator taking it.
+- (c) javac's desugaring repeated by the lowering (the closing at each exit of the body): no new rule, the code repeated.
+- *Recommended: (a);* (b) if a second crop needs the same exit set (Python's `with` is the candidate, CR11).
+
+**DECISION CR9b-29: the essential set at `core`.**
+- (a) **A partial run** (`--levels core --essential`): refusals recorded as `:core-refused`, regressions against
+  check-core.edn; no gate step yet.
+- (b) The essential gate's rule (every test must pass) at `core` now: a gate step `java-check-core` on the main host.
+- *Recommended: (a)* until the twin holds the 428 (§24.9), then (b) on the twin.
 
 ## 25. CR11: Go's round trip (slice 1, queue 708)
 

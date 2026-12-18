@@ -500,12 +500,39 @@
 
       (refuse "no step for " nm)))))
 
+(defn- dead-values-cleared
+  "A Java unit's block (CR9b-27 (a), queue 718): steps whose step j, completing normally, clears the slots of the values
+  the block's operations define whose last use (in an operation's operands or its regions', transitively) is operation
+  j, so that a value no later operation reads keeps nothing reachable (a JVM frame's temporaries are popped; interp's
+  frames hold locals alone: t05534, HashMapCloneLeak, waits for a WeakReference cleared). The block's arguments are
+  never cleared (scf.continue and a handler write them); a Java closure copies its frame at creation (CR9b-18), so a
+  value cleared after the closure's operation lives on in the copy."
+  [fs ops steps]
+  (let [defs (into {} (for [[j op] (map-indexed vector ops) nm (results op)] [nm j]))
+        last-use (reduce (fn [m [j op]]
+                           (reduce (fn [m x] (if (and (symbol? x) (contains? defs x)) (assoc m x j) m))
+                                   m (tree-seq coll? seq (concat (operands op) (regions-of op)))))
+                         (into {} (map (fn [[nm j]] [nm j]) defs))
+                         (map-indexed vector ops))
+        kills (reduce (fn [m [nm j]] (update m j (fnil conj []) (second (where fs nm)))) {} last-use)]
+    (vec (map-indexed (fn [j step]
+                        (if-let [ks (seq (kills j))]
+                          (let [^ints ka (int-array ks) n (alength ka)]
+                            (fn [^objects fr]
+                              (let [s (step fr)]
+                                (when (nil? s) (dotimes [i n] (aset fr (aget ka i) nil)))
+                                s)))
+                          step))
+                      steps))))
+
 (defn- compile-block
   "Block b in cx: {:run (fn [frame] signal) :args [SLOT ...]}; its arguments' slots defined first."
   [cx b mode]
   (let [args (mapv #(def-slot! (:fs cx) %) (block-args b))
         cx (if (= mode :loop) (assoc cx :loop args) cx)
-        steps (mapv #(compile-op cx %) (k/block-ops b))]
+        ops (k/block-ops b)
+        steps (mapv #(compile-op cx %) ops)
+        steps (if (and (:java cx) (not (:keep-values cx))) (dead-values-cleared (:fs cx) ops steps) steps)]
     {:run (run-block steps) :args args}))
 
 (defn- compile-fn
@@ -969,7 +996,9 @@
         _ (when-not (= 1 (count uops)) (refuse "one unit.java expected, " (count uops) " found"))
         uop (first uops)
         cx {:defs (ctl/defs root) :globals (atom {}) :world w :java true
-            :live-frame (= "live-frame" (System/getenv "ARBACE_CORE_CONTROL"))}
+            :live-frame (= "live-frame" (System/getenv "ARBACE_CORE_CONTROL"))
+            ;; the control keep-values (CR9b-27): no dead value cleared (t05534's WeakReference then never cleared)
+            :keep-values (= "keep-values" (System/getenv "ARBACE_CORE_CONTROL"))}
         fns (mapv (fn [rg] (let [cf (compile-java-fn (assoc cx :fs nil) (region-block rg)) inv (:invoke cf)]
                              (fn [^objects args] (inv nil args))))
                   (regions-of uop))]
