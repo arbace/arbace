@@ -11,7 +11,8 @@
   corpus CROP SPEC MODE [STEP]
                         a read corpus: C's torture:DIR (bin/repr-c's ppcheck lists: DIR/base.txt, DIR/gcc.list) or musl
                         (arbace.c.musl/sources), MLIR's tier:SRC (test/mlir/corpus-tier.tsv's sections under SRC), Scheme's
-                        scheme (test/scheme/corpora.edn's files that are here, then test/scheme/probes.edn's texts); every
+                        scheme (test/scheme/corpora.edn's files that are here, then test/scheme/probes.edn's texts),
+                        assembly's asm:ARCH:LIST (a list of bin/repr-asm --arch ARCH corpus lists); every
                         STEP-th item, or list:FILE (one {:id :args} a line, as MODE list prints them); MODE both (each read
                         both ways and judged), local or attached (one path, for its speed and memory), list (the items printed,
                         so that an attached run's process loads no crop to list them). One line a failure, then the totals:
@@ -30,15 +31,23 @@
   (try (when-let [[_ v] (re-find #"VmHWM:\s*(\d+)" (slurp (str "/proc/" pid "/status")))] (Long/parseLong v))
        (catch Throwable _ nil)))
 
+(defn- thrown
+  "[:thrown MESSAGE], and the exception's data when it has any (queue 740: an assembly reader's refusal, {:at :asm/refused}),
+  without the keys the attachment adds (:attach/...)."
+  [^Throwable e]
+  (let [d (not-empty (into {} (remove #(and (keyword? (key %)) (= "attach" (namespace (key %))))) (ex-data e)))]
+    (cond-> [:thrown (.getMessage e)] d (conj d))))
+
 (defn- outcome
-  "f's value, or [:thrown MESSAGE] (the thrown message, as the in-process reader's caller would see it)."
+  "f's value, or [:thrown MESSAGE DATA?] (the thrown message and data, as the in-process reader's caller would see them)."
   [f]
-  (try (f) (catch Throwable e [:thrown (.getMessage e)])))
+  (try (f) (catch Throwable e (thrown e))))
 
 (def ae-texts
   "Each crop's .ae text of a read's value, for the judge's byte for byte (queue 740): C's unit texts, Scheme's forms file (with
-  the layer when the read has one, as bin/repr-scheme read --full writes it)."
+  the layer when the read has one, as bin/repr-scheme read --full writes it), assembly's (its header, an item a line, the layer)."
   {:c (fn [a] (when (and (map? a) (:file-form a)) ((requiring-resolve 'arbace.repr.c/unit-texts) a "f")))
+   :asm (fn [a] (when (and (map? a) (:forms a)) ((requiring-resolve 'arbace.repr.asm/ae-text) (:forms a) (:layer a) (:dialect a))))
    :scheme (fn [a] (when (and (map? a) (:forms a))
                      (if (:layer a)
                        ((requiring-resolve 'arbace.repr.scheme.full/ae-text) (:forms a) (:layer a))
@@ -189,7 +198,14 @@
   back to the original text byte for byte; then the control, the reply to the first sample's read garbled (a corrupted frame of
   the crop's forms), refused as :malformed."
   {:scheme [{:path "scheme/vendor/chibi/chibi/test.scm" :full true} {:path "scheme/vendor/chibi/chibi/test.scm"}
-            {:text "(define (f x) #(1 2.5 #\\x41 \"s\") . 3)" :full true} {:text "(a #| an unclosed list" :full true}]})
+            {:text "(define (f x) #(1 2.5 #\\x41 \"s\") . 3)" :full true} {:text "(a #| an unclosed list" :full true}]
+   ;; riscv64's in-tree tests, arm64's, amd64's AT&T and Intel text; a statement refused, then the same read with :recover
+   :asm [{:path "test/asm/rv64i/misc.s" :arch "riscv64" :full true} {:path "test/asm/obj-613/cfa1.s" :arch "riscv64"}
+         {:path "test/asm/obj-arm64/relocs.s" :arch "arm64" :full true}
+         {:text "  .text\nf:\tmovq %rax, 8(%rsp) # a comment\n  ret\n" :full true}
+         {:text ".intel_syntax noprefix\n  mov rax, qword ptr [rsp + 8]\n" :full true}
+         {:text "  .text\n  movq $1, (%rax\n  ret\n" :full true}
+         {:text "  .text\n  movq $1, (%rax\n  ret\n" :full true :recover true}]})
 
 (defn- crop-rows
   "[[NAME OK DETAIL] ...] of a crop of crop-samples."
@@ -201,7 +217,7 @@
         rem (mapv #(outcome (fn [] (at/read crop %))) args)
         pl (requiring-resolve (symbol (str "arbace.attach." (name crop)) "print-local"))
         prints (vec (for [[a v] (map vector args local) :when (and (map? v) (seq (:forms v)))]
-                      (let [pa (select-keys v [:forms :layer])
+                      (let [pa (select-keys v [:forms :layer :dialect])
                             r (at/request crop (assoc pa :verb :print))]
                         [(= r (pl pa)) (or (not (:layer v)) (= r (or (:text a) (slurp (:path a))))) (count r)])))
         _ (at/detach crop)
@@ -270,6 +286,20 @@
     (vec (concat (for [[k p ok] fs :when ok] {:id k :args {:path p :full true}})
                  (for [{:keys [id text]} (ld (str root "/test/scheme/probes.edn"))] {:id (str "probe/" id) :args {:text text :full true}})))))
 
+(defn- asm-items
+  "A list of bin/repr-asm --arch ARCH corpus lists (NAME<tab>PATH<tab>FLAGS a line, .tmp/repr-asm/lists/ID.list), each file's
+  read as the round trip's check reads it (arbace.repr.asm's check): the syntax and lexer options of its flags, gnu/*recover*
+  for an error test, its input or a file no llvm-mc reads, mode :full."
+  [arch ^String list]
+  (vec (for [l (str/split-lines (slurp list)) :when (not (str/blank? l))
+             :let [[n p fl] (str/split l #"\t" -1)
+                   fl (set (str/split (or fl "") #" "))]]
+         {:id n :args (cond-> {:path p :arch arch :full true}
+                        (some fl ["plan9" "apple" "intel" "dis"]) (assoc :syntax (some fl ["plan9" "apple" "intel" "dis"]))
+                        (fl "masm-integers") (assoc :masm-integers true)
+                        (fl "motorola-integers") (assoc :motorola-integers true)
+                        (some fl ["reject" "error-input" "not-input"]) (assoc :recover true))})))
+
 (defn corpus [^String root crop ^String spec ^String mode step]
   (let [items (cond (str/starts-with? spec "torture:") (torture-items (subs spec 8))
                     (= spec "musl") (musl-items root)
@@ -277,6 +307,7 @@
                     (str/starts-with? spec "list:") (vec (for [l (str/split-lines (slurp (subs spec 5))) :when (not (str/blank? l))] (read-string l)))
                     (str/starts-with? spec "tier:") (mlir-items root (subs spec 5))
                     (= spec "scheme") (scheme-items root)
+                    (str/starts-with? spec "asm:") (let [[_ arch l] (str/split spec #":" 3)] (asm-items arch l))
                     :else (throw (ex-info (str "attach corpus: no spec " spec) {})))
         items (vec (take-nth (long step) items))
         both? (= mode "both") loc? (or both? (= mode "local")) rem? (or both? (= mode "attached"))
@@ -303,7 +334,7 @@
                                           (do (swap! restarts inc)
                                               (when-let [p (:pid (get @at/attachments crop))] (swap! server-hwm max (or (vm-hwm p) 0)))
                                               (attach!) [:attach (:attach/class (ex-data e)) (.getMessage e)])
-                                          [:thrown (.getMessage e)])))]
+                                          (thrown e))))]
                            (swap! tr + (ms t0))
                            (swap! tv + (long (or (:verb-us (:last (get @at/attachments crop))) 0)))
                            v))

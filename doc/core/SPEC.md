@@ -3289,13 +3289,17 @@ at the checkout's key itself: it computes that key for the hello already, and th
 
 Queue 740 attaches the readers after C's and MLIR's that the design of §17.1-§17.6 allows as it stands: a reader written in
 Arbace, evaluated (or embedded) on the tools' host, from a text or a file to forms that CR6 encodes (§16.5's values), with no
-helper's dump and no build. **The order** is by the size of the crop's read corpora on the VM where it was done, smallest first
-(CR10-A14): a small corpus is read whole within the VM's limits, so each crop's proof is as complete as the host allows before a
-larger one is sliced.
+helper's dump and no build. **The order** is by the size of the crop's read corpora on the VM where it was done, smallest first,
+the size counted in reads (a file, a script's command; each read is one request and one reply, so the reads set a run's time on
+the pipe more than the bytes do) (CR10-A14): a small corpus is read whole within the VM's limits, so each crop's proof is as
+complete as the host allows before a larger one is sliced.
 
-| crop | read corpora on the VM (2026-12-18) | here |
-|---|---|---|
-| Scheme | test/scheme/corpora.edn's 17 corpora, 334 files, 15.7 MB (the SRFI and Chez's mats fetched by their pins), and 1249 probes | whole |
+| crop | read corpora on the VM (2026-12-18) | reads | bytes | here |
+|---|---|---:|---:|---|
+| Scheme | test/scheme/corpora.edn's 17 corpora (the SRFI and Chez's mats fetched by their pins), and the probes | 334 files, 1249 probes | 15.7 MB | whole |
+| assembly | test/asm/corpora.edn's read corpora, the three architectures' (bin/repr-asm --arch A corpus lists); a64-libgcc's 7 files absent (gcc 15.2.0's tarball is not on the VM) | 2054 of 2061 files | 23.4 MB | whole but 7 |
+| Wasm | test/wasm/corpora.edn's testsuite, 293 .wast scripts (the read level's 16549 judged commands); the Go-built modules not built here | 16549 | 12.3 MB | (below) |
+| LLVM, JVM | llvm-project 23.1.5's .ll tests; class files | thousands | GBs | (below) |
 
 **What each attached crop adds.** `arbace/attach/CROP.ae` (its verbs: `read-local` and `print-local`, the one function both paths
 run), its entries in `arbace.attach`'s tables (`crop-dialects`, `crop-sources`, `local-readers`, `read-verbs`) and the server's
@@ -3331,6 +3335,36 @@ the client refuses it as `:malformed` with CR6's message (the unit's bytes do no
   and 795 errors (the probes' token batteries mostly). In process 6.5 s (242 items a second); attached 54.5 s (29 a second; the
   server's reader 7.0 s of it, the rest the messages: a layer is the largest value of a Scheme read, and it travels in the head);
   the server's start-up 461 ms; the server's peak 1808 MiB, the client's 2345 MiB (it reads in process too, and judges).
+
+#### Assembly (repr/asm)
+
+- **The verbs:** `:read` `{:path P}` or `{:text T}`, with `:arch` (amd64, arm64, riscv64), `:syntax` (att, intel, gnu, apple,
+  plan9, dis; absent, the architecture's GNU spelling), llvm-mc's lexer options `:masm-integers` and `:motorola-integers`,
+  `:recover` (repr/asm's `gnu/*recover*`: an error test's statements refused one at a time; absent, false, CR10-A12) and `:full`:
+  `arbace.repr.asm/read-text`, or `read-full` with `:full`, in the dialect `arbace.repr.asm/dialect` makes of them and the path (a
+  `.S` the C preprocessor's), the file read as Latin-1 as bin/repr-asm reads it. Its value `{:forms :dialect}`, and `:layer` with
+  `:full`. A statement the reader refuses throws `ex-info` (`{:at N :asm/refused CLASS}`), both ways. `:print` `{:forms :dialect}`:
+  the canonical text, or with `:layer` the original.
+- **A refusal judged with its data (every crop, since 740):** a read that throws is judged by its message and its `ex-data`, the
+  keys the attachment adds (`:attach/...`) left out: `[:thrown M D]`.
+- **No order to fix:** assembly's `.ae` writer is C's layout (`arbace.repr.c.layout/form-str`), which prints a map's entries sorted
+  (CR10-A15 holds already).
+- **The samples** (`attach check`, 07:59:22-08:00:03 UTC): riscv64's `test/asm/rv64i/misc.s` (:full, 22 forms) and
+  `test/asm/obj-613/cfa1.s` (14), arm64's `test/asm/obj-arm64/relocs.s` (:full, 46), amd64's AT&T and Intel text, a memory operand
+  left open (refused both ways, `expected , or ) in a memory operand (line 2)` with `{:at 7 :asm/refused :syntax}`) and the same
+  text with `:recover` (3 forms); seven printed both ways the same, the original text byte for byte; the control refused,
+  `:malformed`, in 22 ms.
+- **The corpora** (`bin/core-kernel attach corpus asm asm:ARCH:LIST both 1`, each arch's lists concatenated, mode `:full`, as the
+  round trip's check reads them; stage 0, GOMAXPROCS=4):
+
+| arch (corpora) | when (UTC) | files | the same both ways | in process | attached (the server's reader) | start-up | peak: server, client |
+|---|---|---:|---:|---|---|---|---|
+| amd64 (musl, mc-asmparser, mc-x86) | 08:00:32-08:02:49 | 810 | 810 | 17.4 s, 47 a second | 50.9 s, 16 a second (17.6 s) | 949 ms | 1062, 1344 MiB |
+| arm64 (a64-musl, mc-aarch64, mc-asmparser-aarch64, a64-box, a64-go-testdata) | 08:03:01-08:03:30 | 437 | 437 | 3.1 s, 141 a second | 10.4 s, 42 a second (3.4 s) | 725 ms | 872, 910 MiB |
+| riscv64 (rv-musl, mc-riscv, mc-riscv-dis, lld-riscv, rv-go, rv-go-testdata) | 08:03:30-08:03:57 | 807 | 807 | 2.8 s, 289 a second | 10.0 s, 81 a second (3.1 s) | 776 ms | 833, 852 MiB |
+
+  2054 files, 23.4 MB, every one the same both ways (=, CR6's difference, the encodings and the `.ae` texts byte for byte).
+  Owed: a64-libgcc's 7 files (gcc 15.2.0's libgcc/config/aarch64/*.S), on a host with its tarball.
 
 #### Decisions 740 adds (CR10-A14 onwards; CR10-A11 to A13 are §17.10's)
 
@@ -3374,7 +3408,15 @@ reader's; a printer that prints a map in its own order prints the two differentl
 - (a) **Both**: `:path` (the server reads the file, as the crop's tools do: no text on the pipe) or `:text` (the REPL's text, a
   probe).
 - (b) Text only, as MLIR's sections.
-- *Recommended: (a).* Carried for Scheme.
+- *Recommended: (a).* Carried for Scheme and assembly.
+
+**DECISION CR10-A20: a reader's settings beyond the file (assembly's dialect).** A file's dialect (its syntax, llvm-mc's lexer
+options) and the reader's recovery come from the corpus's list (a test's RUN lines), not from the file.
+- (a) **The request names them** (`:arch :syntax :masm-integers :motorola-integers :recover`), each absent one the default, as
+  CR10-A12 for C: the server's value never depends on a binding of the client's.
+- (b) The request carries the dialect's map itself (`{:arch :syntax :cpp ...}`, the `.ae` header's): one argument, but the
+  client then computes what `arbace.repr.asm/dialect` computes.
+- *Recommended: (a).* Carried.
 
 ## 18. The managed dialect (CR7)
 

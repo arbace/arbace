@@ -25,7 +25,7 @@
 . "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 
 attach_crop_ok() {
-  case $1 in c|mlir|scheme) return 0 ;; *) echo "attach: no crop $1 (c, mlir, scheme)" >&2; return 2 ;; esac
+  case $1 in c|mlir|scheme|asm) return 0 ;; *) echo "attach: no crop $1 (c, mlir, scheme, asm)" >&2; return 2 ;; esac
 }
 
 attach_key() {
