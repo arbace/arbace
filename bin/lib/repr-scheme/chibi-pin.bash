@@ -12,12 +12,12 @@
 #
 #   chibi_pin_home        the tree's home: ARBACE_CHIBI_HOME, else the main checkout's .tmp/chibi-0.12
 #   chibi_pin_version     the pinned version, from the apk's name (0.12; chibi-scheme -V prints 0.12.0)
-#   chibi_pin_at EXE      status 0 when EXE -V names the pinned version
-#   chibi_pin_env         CHIBI, when the caller named none (a CHIBI set is kept), is the tree's wrapper when it is taken, else the
-#                         host's chibi-scheme when at the pin, else the missing name chibi-not-at-the-pin (the host :chibi absent:
+#   chibi_pin_at EXE      status 0 when the apk that installed EXE is at the pinned version (apk_pin_host_at: EXE never run, queue 764)
+#   chibi_pin_env [--oracle]  CHIBI, when the caller named none (a CHIBI set is kept), is the tree's wrapper when it is taken, else the
+#                         host's chibi-scheme when at the pin (with --oracle alone), else the missing name chibi-not-at-the-pin (the host :chibi absent:
 #                         no key, no run); ARBACE_CHIBI_BIN, the real executable whose bytes are :chibi's identity (the tree's
 #                         usr/bin/chibi-scheme, else the host's, through its links), ARBACE_CHIBI_ROOT the tree or empty
-#   chibi_pin_path        no chibi run: chibi_pin_env, for the crop's scripts
+#   chibi_pin_path [--oracle]  no chibi run: chibi_pin_env, for the crop's scripts
 #   chibi_pin_have, chibi_pin_why, chibi_pin_id
 #                         a chibi at the pin, the refusal's reason, :chibi's identity (the recorded recipe)
 #   chibi_pin_take        the tree from the store's apk (bin/repr-scheme chibi take); chibi_pin_fetch downloads it first
@@ -31,7 +31,7 @@ chibi_pin_how="bin/repr-scheme chibi fetch"
 chibi_pin_home() { echo "${ARBACE_CHIBI_HOME:-$(crop_main)/.tmp/chibi-0.12}"; }
 chibi_pin_version() { awk '$1 !~ /^#/ && NF == 2 { n = $2; sub(/.*\/chibi-scheme-/, "", n); sub(/-r[0-9]+\.apk$/, "", n); print n; exit }' "$chibi_pin_file"; }
 # chibi_pin_at CMD: "chibi-scheme 0.12.0 ..." names 0.12 or 0.12.N
-chibi_pin_at() { "$1" -V 2>&1 | head -1 | grep -q -E "^chibi-scheme $(chibi_pin_version)(\.[0-9]+)* "; }
+chibi_pin_at() { apk_pin_host_at "$1" "$(chibi_pin_version)"; } # by the apk that installed it (0.12 or 0.12.N), never run (queue 764)
 chibi_pin_wkey() { echo "$(apk_pin_key "$chibi_pin_file") $(chibi_pin_home)"; }
 chibi_pin_taken() {
   local h; h=$(chibi_pin_home)
@@ -44,7 +44,8 @@ chibi_pin_env() {
     if chibi_pin_taken; then
       h=$(chibi_pin_home); export CHIBI=$h/bin/chibi-scheme ARBACE_CHIBI_ROOT=$h/root ARBACE_CHIBI_BIN=$h/root/usr/bin/chibi-scheme; return 0
     fi
-    p=$(type -P chibi-scheme 2>"$TMPDIR/chibi-pin.err") || p=
+    p= # the host's chibi-scheme: the oracle tier's alone (queue 764)
+    [ "${1:-}" = --oracle ] && { p=$(type -P chibi-scheme 2>"$TMPDIR/chibi-pin.err") || p=; }
     if [ -n "$p" ] && chibi_pin_at "$p"; then CHIBI=$p; else CHIBI=$chibi_pin_absent; fi
     export CHIBI
   fi
@@ -54,12 +55,12 @@ chibi_pin_env() {
     *) export ARBACE_CHIBI_ROOT=; p=$(type -P "$CHIBI" 2>"$TMPDIR/chibi-pin.err") && export ARBACE_CHIBI_BIN=$(readlink -f "$p") || export ARBACE_CHIBI_BIN=$chibi_pin_absent ;;
   esac
 }
-chibi_pin_path() { chibi_pin_env; }
+chibi_pin_path() { chibi_pin_env "$@"; }
 
 chibi_pin_have() { chibi_pin_env; [ "$CHIBI" != "$chibi_pin_absent" ]; }
 chibi_pin_why() {
-  local v; v=$(chibi-scheme -V 2>&1 | head -1) || v=
-  echo "the host's chibi-scheme is ${v:-none}, not $(chibi_pin_version); bin/repr-scheme chibi take, after $chibi_pin_how once in the main checkout"
+  local p v=; p=$(type -P chibi-scheme 2>"$TMPDIR/chibi-pin.err") && v=$(apk_pin_host_version "$p")
+  echo "Chibi-Scheme $(chibi_pin_version)'s tree is not taken (the host's chibi-scheme, its apk ${v:-none}, is the oracle tier's alone); bin/repr-scheme chibi take, after $chibi_pin_how once in the main checkout"
 }
 # chibi_pin_id: :chibi's identity (test/gate/steps.edn's :host-ids :chibi; test/oracle-records/oracle.bash's chibi case) of the chibi
 # chibi_pin_env names: the version line and the real executable's bytes. The tree's bytes are the pinned apk's, so the identity is the

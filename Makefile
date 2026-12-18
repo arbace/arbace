@@ -1367,8 +1367,8 @@ repr-ocaml-opam: ## O7: the opam set (fetched at pinned versions): read, round t
 	bin/repr-ocaml dumps opam-sexplib0 opam-fmt opam-astring opam-uutf opam-re opam-yojson opam-containers opam-pprint opam-cmdliner opam-base64
 repr-python-fetch: ## PY1: CPython 3.14.10's tarball and the site-packages apks fetched once into .tmp/repr-python/, checked by their pins, extracted (bin/repr-python pins --fetch)
 	bin/repr-python pins --fetch
-repr-python-pins: ## PY1: the oracle (python3 3.14.10's apk), the tarball, the apks and every corpus's measures of test/python/corpora.edn hold (bin/repr-python pins --check)
-	bin/repr-python pins --check
+repr-python-pins: ## PY1: the oracle (CPython 3.14.10 at its pin), the tarball, the apks and every corpus's measures of test/python/corpora.edn hold (bin/repr-python pins --check --oracle; without --oracle the files alone)
+	bin/repr-python pins --check --oracle
 repr-python-count: ## PY1: every Python corpus's files, lines, digest, test methods and rejected files as measured now (bin/repr-python pins --count)
 	bin/repr-python pins --count
 repr-python-spec-check: ## PY1: doc/python/SPEC.md's checklist against Parser/Python.asdl and the oracle's ast, its examples, its forms blocks read (bin/repr-python spec-check)

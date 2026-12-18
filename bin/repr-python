@@ -15,10 +15,10 @@
 #                                  .tmp/repr-python/pyperformance-1.14.0, checked by its SHA-256 and size
 #   bin/repr-python pins --count   every corpus's measures (files, lines, digest, tests, rejected files) as
 #                                  tools/pydump/corpus.py gives them now
-#   bin/repr-python pins --check   the pins hold: the oracle (tools/pydump/PYTHON_VERSION: its version, sys.version,
+#   bin/repr-python pins --check [--oracle]   the pins hold: with --oracle alone (queue 764) the oracle (tools/pydump/PYTHON_VERSION: its version, sys.version,
 #                                  the pinned tree's apk, else the installed apk's name and checksum for the host's architecture), the tarball's
 #                                  SHA-256 and SHA-512, pyperformance's SHA-256, the reference files' SHA-256, every fetched apk's SHA-256; and
-#                                  every corpus's measures equal test/python/corpora.edn's (fetches first)
+#                                  every corpus's measures equal test/python/corpora.edn's (fetches first; the tests and rejected files with --oracle)
 #   bin/repr-python oracle fetch|take|which
 #                                  queue 637 (the user's (b) on report 635, 2026-12-10): the oracle, CPython 3.14.10, at its pin and
 #                                  never installed: tools/pydump/python-apks.sha256's apk for the host's architecture into the
@@ -190,6 +190,10 @@ arbace_exe() {
 [ "$PYV" = 3.14 ] && python_pin_path
 # oracle_here: an oracle at the pin to run (3.15: the 3.15.2 oracle on PATH)
 oracle_here() { if [ "$PYV" = 3.14 ]; then python_pin_have; else type -P python3 >/dev/null; fi; }
+# pins_oracle: the oracle's run in pins --check, with --oracle alone (queue 764: the pins step runs no toolchain outside the oracle
+# tier, the pinned tree's CPython either; its pin, and the corpora's tests and rejected files, are then the oracle tier's)
+pins_files_only=
+pins_oracle() { [ -z "$pins_files_only" ] && oracle_here; }
 # py SCRIPT ARGS...: a script of tools/pydump on the oracle, isolated; python3 looked for here only (queue 213)
 need_python() {
   if [ "$PYV" = 3.14 ]; then python_pin_have || die "no CPython 3.14.10 at its pin here ($(python_pin_why)): ${1:-this verb} runs it"; fi
@@ -364,7 +368,7 @@ measure() {
     if [ "$excl" != - ]; then IFS=, read -ra ea <<< "$excl"; for e in "${ea[@]}"; do args+=(--exclude "$e"); done; fi
     local c tests=-
     c=$(count_files "$b" "${args[@]}")
-    if oracle_here; then
+    if pins_oracle; then
       if [ "$t" != - ]; then tests=$(cd "$b" && py corpus.py tests "$b" "${args[@]}"); fi
       printf 'corpus\t%s\t%s\t%s\n' "$id" "$(echo "$c" | tr ' ' '\t')" "$tests"
       (cd "$b" && py corpus.py rejected "$b" "${args[@]}") | sed "s/^/rejected\t$id\t/"
@@ -419,7 +423,8 @@ cmd_check() {
   # files (CPython's ast) are the oracle tier's; the files, lines and digests are checked here. Since queue 637 the oracle is the
   # one at its pin (bin/lib/repr-python/python-pin.bash: the pinned tree, else the host's python3 when at the pin), a python3 of
   # another build none (the host :python absent, as bin/gate names it)
-  if oracle_here; then check_oracle || bad=1
+  if pins_oracle; then check_oracle || bad=1
+  elif [ -n "$pins_files_only" ]; then echo "  oracle: the oracle tier's (bin/repr-python pins --check --oracle; queue 764): its pin, and the corpora's tests and rejected files, not run here"
   else echo "  oracle: none at its pin here ($(python_pin_why)): its pin, and the corpora's tests and rejected files, are the oracle tier's (bin/repr-python pins --check where it is)"; fi
   cmd_fetch | sed 's/^/  /'
   top=$(TOP)
@@ -429,7 +434,7 @@ cmd_check() {
   done < <(rows)
   grep -q 'PY_VERSION *"3.14.10"' "$top/Include/patchlevel.h" || { echo "  the tarball's PY_VERSION is not 3.14.10"; bad=1; }
   local want have
-  if oracle_here; then
+  if pins_oracle; then
     want=$(rows | awk -F'\t' '$1 == "corpus" { print $1 "\t" $2 "\t" $6 "\t" $7 "\t" $8 "\t" $9 } $1 == "rejected"' | LC_ALL=C sort)
   else want=$(rows | awk -F'\t' '$1 == "corpus" { print $1 "\t" $2 "\t" $6 "\t" $7 "\t" $8 }' | LC_ALL=C sort); fi
   have=$(measure | LC_ALL=C sort)
@@ -438,7 +443,7 @@ cmd_check() {
     diff <(echo "$want") <(echo "$have") | sed 's/^/    /' || true
     bad=1
   else
-    if oracle_here; then echo "  corpora: $(echo "$have" | grep -c '^corpus') corpora, their files, lines, digests, tests and rejected files as recorded"
+    if pins_oracle; then echo "  corpora: $(echo "$have" | grep -c '^corpus') corpora, their files, lines, digests, tests and rejected files as recorded"
     else echo "  corpora: $(echo "$have" | grep -c '^corpus') corpora, their files, lines and digests as recorded (tests and rejected files: python3's)"; fi
   fi
   # the site-packages of every other fetched architecture: the same .py files (corpora.edn's claim)
@@ -450,7 +455,7 @@ cmd_check() {
     if [ "$got" = "$rec" ]; then echo "  site-packages of $arch: the same files, lines and digest"
     else echo "  site-packages of $arch: $got, recorded $rec"; bad=1; fi
   done
-  if [ $bad = 0 ]; then echo "pins --check: $(oracle_here && echo "the oracle, ")the tarball, the apks and the corpora hold"; else echo "pins --check: FAILED"; return 1; fi
+  if [ $bad = 0 ]; then echo "pins --check: $(pins_oracle && echo "the oracle, ")the tarball, the apks and the corpora hold"; else echo "pins --check: FAILED"; return 1; fi
 }
 
 cmd_spec_check() {
@@ -1220,7 +1225,7 @@ case "${1:-}" in
     case "${2:-}" in
       --fetch) cmd_fetch ;;
       --count) cmd_count ;;
-      --check) cmd_check ;;
+      --check) case ${3:-} in --oracle) ;; *) pins_files_only=1 ;; esac; cmd_check ;;
       *) sed -n '2,90p' "$0"; exit 2 ;;
     esac ;;
   oracle)
