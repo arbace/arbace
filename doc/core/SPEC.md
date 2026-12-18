@@ -7274,3 +7274,243 @@ never shipped and are dropped (conc 3's SHA is 715's conc 2's: both are 708's te
 flat 4 and lazy 3 keep their numbers and SHAs, the chain having left those dialects' tables as 715 found them (bound.edn's
 bound.pin and bound.foreign-call carry Haskell's sentences, so bound moves).
 `bin/core-kernel bound-gen` rewrote test/core/bound/bzip2.core, mixed.core and go/arbace/corebound/adapters.ae.
+
+## 28. CR11: Go's evaluator over goi's machine (slice 2, queue 716)
+
+Built on branch cr11-go2-716-1217 from 41edd602f (slice 1, queue 708, merged after 713 and 710), this host (arm64, stage 0,
+light runs, CPUs 0-3, GOMAXPROCS 2). §27 is kept for queue 715 (Haskell); merged after it and after 718, 721, 717 and 722,
+§28.8.
+
+### 28.1 What it is (CR11-3 (a), CR11-4 (a))
+
+`arbace.kernel.corego` (arbace/kernel/corego.ae) runs a program's unit (slice 1's lowering, §25.1, read back from its text)
+on goi's machine. It is goi's program mode (`arbace.go.run`, which bin/goi's check runs) with three of goi's vars held (each
+call of goi's goes through its var, so stage 0 needs no new build, CR11-G17):
+
+- `arbace.go.repl/define!`: each package goi defines of the program (its `:path` the unit's `go/package`'s) gives its checked
+  trees and declarations to the evaluator's tables (CR11-G19);
+- `arbace.go.build/build-func`: each function of the program goi builds (eagerly, in program mode) is asked of the evaluator
+  first: its `core.func` (by name and line, the line its surface's, CR11-G15) compiled into the checked tree goi's builder
+  takes (GOI-SPEC.md §3.7), and `build-code` makes goi's nodes of it; a function the evaluator refuses is built by goi from
+  its own checked tree, the class logged (and so is a tree goi's builder refuses, class `build`); goi's liveness planner
+  plans the evaluator's tree as goi's (CR11-G20);
+- `arbace.go.build/op`: before `RunProgram`, the unit's functions goi never asked for (a generic function's body) logged.
+
+`CORE_GO_LOG` gets a line a function: `core NAME LINE`, or `goi NAME LINE CLASS WHY`, and `goi var LINE var-init -` for each
+package variable's initializer (goi's, CR11-G21).
+
+**What the evaluator compiles.** Every operation of a function's regions, into the checker's node of the same meaning: variables
+(`place.cell` and its bindings `:tgt`/`:n` into one declaration, a let's (`:let {:n K}`) K declarations and the rest of its
+region the checker's block, `:param`, `:result`, `:range`, `:case-var`, `:recv`; a captured or addressed cell, which the unit
+tells, a cell of goi's; a declared constant no variable, its reads its value), places (`place.ref` `:var`, `:global`, `:field`
+by the checker's `:path`, `:index`, `:key`, `:deref`, `:addr`) and their reads and writes (`place.cell-get`, `place.cell-set`
+plain, `:n` tuples, `:with` compound assignments and `:imm` increments), the control (`scf.if`, `scf.scope` `:init`, `scf.loop`
+`:go :for`, `:while` and `:range` (new variables, assigned ones, and other places by `:targets`' regions), `scf.switch` `:on
+:go`, `:type` and `:select`, `scf.block`, `scf.break` `:fallthrough`, `scf.continue`, `cf.br :goto`, `cf.label`, `scf.and`,
+`scf.or`, `core.return`), calls (`core.call` `:callee` and `:method` with its `:recv-adjust`, `obj.call {:dispatch :interface}`,
+`core.call-indirect`, `core.fn-ref`; a call of several results as operands or returned given as its results, CR11-G25),
+goroutines, channels and select (`conc.spawn`, `conc.chan`, the select's runtime call and its `scf.switch`), defer, panic and
+recover (`dc.wind {:defer}`, `dc.abort {:raise :panic}`, `dc.prompt {:tag "go" :frame true}` the function's frame, recover goi's
+builtin), values (`core.const` by its `:val`, CR11-G18; `num.int`, `num.float`, `num.cmp`, `num.not`, `num.conv`, `str.*`,
+`obj.eq`, `obj.box`, `obj.cast`, `obj.get`, `obj.array-get`, `obj.slice`, `obj.map`, `obj.new`, `obj.array-new`, `obj.closure`)
+and `core.nop`'s discards. A function's tree has only the unit's operations in it: the surface (`:form`) is read for its
+location alone (CR11-G15: an operation's line, a selector call's name's line, a select clause's line, a function literal's
+closing brace, the lines `runtime.Caller` and a nil receiver's panic report). What runs is goi's: its nodes, frames, scheduler,
+runtime and builtins, so a panic's value, a deferred call's order, a select's choice and a goroutine's run are goi's machine's
+over the unit's operations.
+
+**What stays goi's** (CR11-G21): the declarations (unit.go's items: types, constants, imports, CR11-G8 (a)), the package
+variables' initializers (`unit.go {:var true}`'s regions, built by goi from its checked initializers), generic functions and
+their instances (a call of one names its callee, the type arguments only in the surface), and every function the evaluator
+refuses (an operation or a shape it does not take, a type the package does not spell once, CR11-G19). A row of the run is
+`core` when every function of the program is the evaluator's; the variables' initializers are counted beside.
+
+### 28.2 The run (`bin/core-kernel go --run`) and the verdicts (CR11-G22)
+
+bin/lib/core/go-run: slice 1's programs (§25.1, `--step N --from K` alike), those whose action is `run` (bin/goi's
+action_of; `-goexperiment` and `-godebug` skipped, `action`), each lowered (`arbace.kernel.go lower-list`) and run by the
+evaluator and by goi, interleaved (`--reps R`), in $GOROOT/test with bin/goi's run_env and limited's limits, standard output
+and error one stream. A program that runs a command (`os/exec`: Go's toolchain) is skipped (`go-command`) unless an importcfg
+of std is here (bin/goi check's, `STDLIB_IMPORTCFG`): without it both runs fail alike and their outputs differ by their logs'
+times. Each run is judged by the test's own verdict, Go's test driver's for a run test: status 0 and the stream the golden
+.out, or empty without one. A row is **equal** (the evaluator's verdict, status and bytes goi's here), **different**,
+**timeout** (both past the limit) or **refused** (by class); goi's record (test/goi/check-linux-amd64.edn, judged against gc on
+amd64) beside, `agrees` or its own word. `--record` (the whole corpus) writes test/core/kernel/go-run-results.edn.
+
+### 28.3 The light proof (2026-12-18, this host)
+
+The round trip first (bug118's fix, 95c77bb92, then CR11-G18's `:val`): `bin/core-kernel go --step 5 --from 3`, 342 programs,
+332 equal, 9 refused (generic 3, not-checked 2, typed 4), and issue28078 then failing (a literal keying two cases, fixed in
+the same commit); `--from 4`, 342 programs, 338 equal, 4 refused (generic 2, shape 1, typed 1). After core 7, `--step 25
+--from 0`: 69 equal.
+
+The run, `bin/core-kernel go --run --step 5 --from K` at 6772a2b3a (logs .tmp/p716/logs/run-g{0,1,2}.*, under ulimit -v 8 GiB):
+
+| slice | programs | equal | different | timeout | refused | skipped (action, go-command) | wall | peak RSS | speed (sum) |
+|---|---|---|---|---|---|---|---|---|---|
+| `--from 0` | 343 | 171 | 0 | 0 | 43 | 129 (126, 3) | 360 s | 1.49 GB | 1.96 |
+| `--from 1` | 343 | 162 | 0 | 0 | 40 | 141 (136, 5) | 641 s | 3.21 GB | 1.58 |
+| `--from 2` | 343 | 167 | 1 | 0 | 44 | 131 (127, 4) | 461 s | 1.73 GB | 1.76 |
+| all three | 1029 | 500 | 1 | 0 | 127 | 401 (389, 12) | | | |
+
+Every equal row's verdict is its own test's (498 pass on both, 2 fail on both: maymorestack and heapsampling, which goi's
+record has passing and known, both runs failing alike here); goi's record agrees with goi's run here on 497. The one
+different row is finprofiled (finalizers under a memory profile, `:known` in goi's record): goi runs it in 40 to 44 s, the
+evaluator in 47 to 50 s, at its limit, so it is equal or past the limit by the host's load (equal in an earlier run of the
+slice, 46.99 s; past it in this one and in two runs of its own). Its operations are the evaluator's and its output, when it
+ends, goi's: a speed row, not a meaning one.
+
+The refusals by class (127): `generic` 100 (a generic function's body, or a call of one, goi's: the type arguments are in the
+surface alone, CR11-G21), `fn-ref` 7 (a method expression `T.M` as a value), `not-checked` 6 (goi's checker refuses the
+program: `syscall.Mmap` 4, an `:init-order` annotation 2), `prim` 5 (`unsafe.Add`, `String`, `StringData`, `SliceData`:
+goi's runtime calls the evaluator does not name), `type` 4 (an `obj.new` or `obj.array-new` the unit gives no `:type`, a
+field the composite's spelling does not find, a spelling two types share), `shape` 2 (a `go/id` the unit keeps), `range` 1
+(a range over a function), `absent` 1 (issue29504: a function at line 20001 the unit does not hold), `no-log` 1 (noinit: goi
+refuses `go:linkname` before the evaluator is asked). The skipped (401): their action is not `run` (389) or they run Go's
+command without an importcfg here (12, CR11-G24).
+
+The core's checks after each commit (.tmp/p716/checks.sh, bin/core-kernel's check enc units control scheme-sample
+managed-sample bound bound-sample go-sample wasm-sample ocaml-sample python-sample, then go-run-sample): all rc 0 at
+23:23:15-23:25:02Z (c0, after 95c77bb92), 00:05:20-00:08:13Z (c2, 1daabb230), 00:27:10-00:30:03Z (c3, 1ddef63e7) and
+01:00:10-01:03:02Z (c4, 6772a2b3a); after d31411d2f (c1, 23:39:42-23:41:40Z) bound failed by its keys until 85474ce06's
+bound-gen (bound and bound-sample rc 0 at 23:41:59-23:42:26Z).
+
+### 28.4 The controls and the speed (`bin/core-kernel go-run-sample`)
+
+The samples: go_sample (slice 1's, its unit test/core/kernel/go_sample/go_sample.core: 9 functions on the evaluator, its 2
+package variables' initializers goi's) and go_run_sample (test/core/kernel/go_run_sample: a panic's value through a deferred
+recover, the defers' order, a select of two arms, directed channels between goroutines, a method through a pointer; 8
+functions), each on the evaluator and on goi, output and status equal. The controls (test/core/kernel/go-run-controls.txt)
+change go_run_sample's unit, and the evaluator's run must then differ from goi's, the changed function still the
+evaluator's:
+
+| control | the change | the evaluator's output |
+|---|---|---|
+| wrong-panic-value | panic's boxed operand `v`, not `v * 100` | `recovered 3` |
+| swapped-operand | `st.size() - sum` | `-96` |
+| channel-direction | produce's send a receive | blocked (the limit) |
+| select-arm-order | the select's channels swapped between its arms | `b=A a=B` |
+| defer-dropped | the deferred closure evaluated, not deferred | `d:` |
+| changed-constant | `:val 100` made 101 | `recovered 303` |
+| go-inline | `go produce(...)` a call | blocked (the limit) |
+| withheld | no unit | every function goi's, counted |
+
+Two controls block forever: goi detects no deadlock (its process has goroutines of its own), so the controls run at the
+limit 1 (5 s of CPU, 20 s of wall time) and their row is the limit's.
+
+The speed (CR11-16 (a)): test/core/kernel/go_run_speed (fib, a sieve, a map of strings, interface calls, a pipeline through a
+goroutine), lowered, then five runs of each interleaved, the least of each: the evaluator 1.238 s, goi 0.746 s, ratio 1.66 (c4;
+1.63 at c2). Over the slices' equal rows the sums' ratio is 1.58 to 1.96, small programs' cost being the load. The evaluator's
+run is goi's nodes; its cost is a constant: loading arbace.kernel's namespaces and compiling the unit (about 0.5 s here), within
+CR11-16's factor.
+
+### 28.5 Versions
+
+core 6 -> 7 (`:val` on `core.const`, managed.edn's doc; CR11-G18), and `bin/core-kernel bound-gen` after it (the boundary
+units' keys). No other dialect changed; no new operation (CR11-5). (The slice's own; merged, core 7 -> 8, §28.8.)
+
+### 28.6 The main host's runs
+
+`bin/core-kernel go --run --record` (the whole corpus, after `bin/goi check`, whose importcfg lets the go-command programs
+run; about 41 minutes here by estimate: the three fifths took 24.4) and `bin/core-kernel go-run-sample`; no executable is built.
+
+### 28.7 Decisions slice 2 adds (CR11-G17 to CR11-G25), not taken: what is built carries the recommended option
+
+**DECISION CR11-G17: where the evaluator meets goi.**
+- (a) **An Arbace namespace on stage 0 (`arbace.kernel.corego`) holding three of goi's vars (build-func, define!, op): each
+  function's operations compiled into the checked tree goi's builder takes, goi's builder making goi's nodes.** Nothing of goi
+  changes, nothing is built: the evaluator is the tools' host's (stage 0 has goi), and goi's typed node kinds, frames, cells and
+  scheduler are reached through the one interface goi already has.
+- (b) A Go package beside goi's back end (`go/arbace/coregoi`, as 707's coreocaml) making goi's nodes through goi's
+  factories (`b/op`'s natives) directly, built into an executable of its own: the factories' contracts (slot kinds, cells,
+  liveness plans, defer's frames) repeated outside goi's builder, and an executable linking goi's machine to build (the
+  8 GiB cap here, the main host's).
+- (c) A tree-walking evaluator of its own in Arbace: goroutines, channels, select, defer and panic its own, not goi's
+  machine's, and many times slower.
+- *Recommended: (a).* Its cost: the tree goi's builder takes is the checker's shape, which the evaluator must keep in step
+  with (GOI-SPEC.md §3.7); a node it makes wrong is caught by goi's builder (the function then goi's, class `build`).
+
+**DECISION CR11-G18: a constant's value in the unit.**
+- (a) **The lowering writes `:val` on the operation whose result is a constant expression's value, at its type (an integer,
+  `(core.go/int TEXT)` beyond a long, `(core.go/double ...)`, `[:c RE IM]`, a string, a boolean); the evaluator takes it
+  and evaluates none of its operands.** core 7.
+- (b) The evaluator computes constants from their operations: Go's untyped arithmetic (exact rationals, then the type's
+  rounding and overflow rules) and iota repeated outside the checker.
+- (c) From the surface (`:form`): against §28.1's rule that the operations alone say what runs.
+- *Recommended: (a).* A constant's value is the checker's (the lowering already reads it there for `:type`). Note: a zero
+  value `(zero T)` keeps no `:type` of its own (its type form has no node of the checker's); the evaluator takes the
+  variable's type from its reads, its address, else the checked declaration of its name on its line (CR11-G19).
+
+**DECISION CR11-G19: types and names through goi's checked package.**
+- (a) **By spelling and name: an operation's `:type` (types.TypeString's) through the types goi's checker gave the function's
+  own tree first (its local types), then the package's; a callee, a package variable and a method by name through the
+  package's checked trees and declarations; a variable the unit gives no type (a zero value never read) typed by the checked
+  declaration of its name on its line; another package's declared constant (`core.const {:const "pkg/Name"}`) valued by
+  goi's checked package, the platform's.** A spelling two types of one scope share is refused (`type`). The last is forced:
+  the unit's `:val` of another package's constant is tamago's library's (CR11-G2 (a)), and tamago's syscall spells
+  `SIGCHLD` 1 where linux's is 17 (sigchld.go sent itself SIGHUP on the evaluator).
+- (b) The types in the unit (Go's types as the `type` dialect's definitions): the declarations moved into the core, a slice
+  of its own (CR11-G8 (a) left them goi's).
+- *Recommended: (a)* for slice 2; slice 1's CR11-G2 then wants (b) of its own (linux's library for the lowering's
+  constants), or the lowering to write no `:val` on another package's constant.
+
+**DECISION CR11-G20: goi's liveness plans.**
+- (a) None for an evaluated function: its slots live to its end, goi's builder's behavior without a plan. stackobj3 (a
+  finalizer that must run after a variable's last use) then fails on the evaluator and passes on goi.
+- (b) **goi's planner over the evaluator's tree: a let's bindings and the rest of its region given as the checker's block
+  (`:let true :decls :stmts`, the shape the planner reads), the variables the evaluator's own objects by identity.**
+- *Recommended: (b).* The planner is goi's, unchanged; a tree it cannot read has no plan (goi's own rule), the slots then
+  live to the end as in (a).
+
+**DECISION CR11-G21: what stays goi's, and what a row counts.**
+- (a) **Package variables' initializers, generic functions and their instances, and the functions the evaluator refuses are
+  goi's; a row is `core` when every function of the program is the evaluator's, the initializers counted beside.**
+- (b) The initializers on the evaluator too (goi's `build-inits` given the unit's `unit.go {:var true}` regions): the next
+  step, a hook more.
+- (c) A row `core` only when nothing is goi's: most programs with package variables refused.
+- *Recommended: (a), then (b).*
+
+**DECISION CR11-G22: the verdict and the comparison.**
+- (a) **The test's own verdict (Go's test driver's for a run test) on both runs here; a row equal when the evaluator's
+  verdict, status and bytes are goi's; goi's record beside, never the judge** (it is amd64's, judged against gc, and this
+  host is arm64: a float's conversion differs, CR11-16).
+- (b) Against goi's record alone: rows would differ by the host, not by the evaluator.
+- *Recommended: (a).*
+
+**DECISION CR11-G23: the speed.**
+- (a) **Whole runs, five of each interleaved, the least of each (707's), the evaluator's cost of loading arbace.kernel and
+  compiling the unit counted.**
+- (b) Only the run after the load: the evaluator's code is goi's nodes, so it would read 1.0 by construction.
+- *Recommended: (a).*
+
+**DECISION CR11-G24: the go-command programs and the controls that block.**
+- (a) **A program that runs a command is skipped here unless bin/goi check's importcfg of std exists (the main host's runs
+  have it); the controls run at the limit 1, a blocked control's row the limit's.**
+- (b) `go list -export std` made here: a build of std on this VM, against its rule.
+- *Recommended: (a).*
+
+**DECISION CR11-G25: the conversions the unit leaves implicit.**
+- (a) **The evaluator adds the checker's conversion to an interface where a value of a non-interface type meets an
+  interface-typed target and the unit has no `obj.box`: a call's several results passed (`fmt.Sprintf(fmter())`), returned
+  (`return h()`) or assigned (`i, ok = <-c` into an interface), and a call of several results boxed as one (`obj.box` of a
+  tuple: each value boxed).** Go's assignability, decided by the types alone.
+- (b) The lowering writes an `obj.box` per value there (the unit then says it): slice 1's lowering changes, the units of
+  the record move.
+- *Recommended: (a)* for slice 2 (the evaluator's rule is the one the lowering's would be); (b) when slice 1's lowering is
+  next changed, the evaluator's rule then unused.
+
+### 28.8 The merge
+
+Merged onto the chain's tip 3882b1e5f (715's §27, 718's §24, 721's table check, 717's §26.9, 722) as a fast-forward of the
+chain. What changed against the text above:
+
+- **core's version.** The chain already had core 7 (715's merge, §27.8), so this slice's core 7 never shipped and is dropped:
+  the chain's dialects.edn is kept and one version appended, core 8, the SHA-256 of the merged tables (`:val` on `core.const`
+  beside the chain's definitions). No other dialect moves: `bin/core-kernel enc` names core alone. §28.5's "core 6 -> 7" reads
+  core 7 -> 8 on the chain.
+- **The boundary units.** `bin/core-kernel bound-gen` run again on the merged tree (core 8 moves their by-name keys):
+  test/core/bound/bzip2.core, mixed.core and go/arbace/corebound/adapters.ae rewritten.
+- **The tables' docs.** `core.const`'s doc (managed.edn) is this slice's line, one string; 721's known-keys check holds on it
+  (no key added, none refused), and the chain's escaped quotes elsewhere in managed.edn stay.
+- **bin/core-kernel.** Both sides' verbs and help kept (`go --run`, `go-run-sample` beside `python --run`,
+  `python-run-sample`, `haskell-sample`, `haskell`), the no-verb list their union, and `-h` printing the whole header again.

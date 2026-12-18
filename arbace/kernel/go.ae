@@ -39,6 +39,7 @@
             [arbace.go.check.load :as ld]
             [arbace.go.check.env :as e]
             [arbace.go.check.types :as t]
+            [arbace.go.check.const :as cc]
             [arbace.repr.go.print :as rp])
   (:import [java.io File]
            [java.util IdentityHashMap]))
@@ -683,6 +684,37 @@
             [(into (:ops p) o) rs])))
       :else (refuse (if n :shape :typed) "no expression of head " (pr-str (first f)) (when n (str " (" (:op n) ")"))))))
 
+(defn- const-val
+  "The value of constant node n as the unit writes it (CR11-G18 (a)), or nil: at an integer type an integer (beyond a long
+  (core.go/int TEXT)), at a float type a double (core.go/double), at a complex type [:c RE IM], a string or a boolean as itself."
+  [n]
+  (when (and (map? n) (= :constant (:mode n)) (not= :unknown (:val n)) (some? (:val n)))
+    (let [v (:val n) ty (:type n) b (when ty (t/basic (if (t/untyped? ty) (t/default-type ty) ty)))
+          int* (fn [x] (let [i (if (integer? x) x (cc/int-val x))]
+                         (cond (nil? i) nil
+                               (<= Long/MIN_VALUE i Long/MAX_VALUE) (long i)
+                               :else (list 'core.go/int (str (biginteger i))))))
+          dbl (fn [x] (enc (double (cc/to-double x))))]
+      (cond
+        (or (string? v) (boolean? v)) v
+        (nil? b) nil
+        (t/integer-type? b) (int* v)
+        (t/float-type? b) (if (cc/complex? v) (dbl (cc/re-part v)) (dbl v))
+        (t/complex-type? b) (let [z (cc/complex-val v)] [:c (dbl (nth z 1)) (dbl (nth z 2))])
+        :else nil))))
+
+(defn- with-val
+  "Operations ops with :val v on the one whose results hold r."
+  [ops r v]
+  (let [i (last (keep-indexed (fn [i o] (when (some #(= r %) (nth o 1)) i)) ops))]
+    (if (nil? i)
+      ops
+      (let [o (nth ops i) ps (vec (partition 2 (drop 4 o)))
+            ps (if (some #(= :attrs (first %)) ps)
+                 (mapv (fn [[kk vv]] (if (= :attrs kk) [kk (assoc vv :val v)] [kk vv])) ps)
+                 (conj ps [:attrs {:val v}]))]
+        (assoc (vec ops) i (apply list (concat (take 4 o) (apply concat ps))))))))
+
 (defn lower-expr
   "An expression form: [OPS RESULTS], want 1, N (a binding of N targets) or :stmt (as many as it gives). An implicit conversion
   to an interface (the checker's convert-iface) is an obj.box {:iface T :implicit true} of the value."
@@ -690,7 +722,11 @@
   (binding [*line* (line-of f)]
     (let [v (view f)
           _ (when (and v *used*) (.put ^IdentityHashMap *used* (:outer v) true))
-          [ops rs] (binding [*cur* [f v] *parent* f] (lower-expr* env f want))]
+          [ops rs] (binding [*cur* [f v] *parent* f] (lower-expr* env f want))
+          ;; a constant's value (CR11-G18 (a)): :val on the operation of its value, at its type
+          ;; (a boolean's value false; a literal true or false, which no node of the checker's keys)
+          cv (if (boolean? f) f (const-val (:node v)))
+          ops (if (some? cv) (with-val ops (first rs) cv) ops)]
       (if (and (:iface v) (= 1 (count rs)))
         (let [b (fresh)] [(conj ops (mk-op [b] 'obj.box rs {:iface (tstr (:iface v)) :implicit true :form (enc (ph :arg 0))})) [b]])
         [ops rs]))))
@@ -846,12 +882,15 @@
         (let [[o v] (if (some? tag) (lower-value env tag) [[] nil])
               dflt (first (keep-indexed (fn [i c] (when (= "default" (hname c)) i)) cls))
               k0 (if dflt (count cls) (inc (count cls)))
-              brg (volatile! []) krg (volatile! []) cases (volatile! []) sb (IdentityHashMap.)
+              brg (volatile! []) krg (volatile! []) cases (volatile! [])
               ctpl (vec (map-indexed
                          (fn [i c]
                            (let [default (= "default" (hname c))
                                  es (if default [] (vec (second c)))
                                  body (drop (if default 1 2) c)
+                                 ;; a clause's keys substituted in its own surface only: a shared literal (nil, 0) that keys two
+                                 ;; clauses takes each clause's own key region (fixedbugs/issue28078)
+                                 sb (IdentityHashMap.)
                                  ks (mapv (fn [e] (let [r (+ k0 (count @krg))]
                                                     (sput! sb e (ph :yield r))
                                                     (vswap! krg conj (binding [*line* (or (:line (meta c)) *line*) *parent* c] (expr-region env e)))
@@ -861,7 +900,6 @@
                              (vswap! brg conj (stmts-region env body))
                              (dec-form (clause-tmpl c (if default 1 2) sb i))))
                          cls))
-              _ (when (some? tag) (.put sb tag (ph :arg 0)))
               head-items (concat [(first f)] (when init [(init-vec init)]) (when (some? tag) [(ph :arg 0)]))
               tpl (enc (let [y (apply list (concat head-items ctpl))] (if (meta f) (with-meta y (meta f)) y)))]
           (conj o (apply mk-op [] 'scf.switch (if (some? tag) [v] [])
@@ -914,7 +952,9 @@
         p (fresh) [i rv ok] (freshes 3)
         shape (mapv (fn [cm] (cond (nil? cm) :default (and (seq? cm) (= ">!" (hname cm))) :send :else :recv)) comms)
         call [(mk-op [p] 'core.fn-ref [] {:prim ["go" "select"]})
-              (mk-op [i rv ok] 'core.call-indirect (into [p] vs) {:via :prim :select shape :form (enc (apply ph :frag (map #(ph :arg (inc %)) (range (count xs)))))})]
+              ;; no communication operand (only a default clause, or none: bug118): the call has no surface, its results silent
+              (mk-op [i rv ok] 'core.call-indirect (into [p] vs) (cond-> {:via :prim :select shape}
+                                                                    (seq xs) (assoc :form (enc (apply ph :frag (map #(ph :arg (inc %)) (range (count xs))))))))]
         sb (let [m (IdentityHashMap.)] (doseq [[k x] (map-indexed vector xs)] (sput! m x (ph :item 0 k))) m)
         rgs (mapv (fn [c cm]
                     (let [default (nil? cm) body (drop (if default 1 2) c) a (fresh) b (fresh)]
@@ -1608,4 +1648,22 @@
                (when (seq bad) (System/exit 1)))
     "lower" (let [[_ dir pf id] args chk (check-program dir (File. ^String pf))]
               (print (k/print-unit (lower-program dir chk (or id pf)))) (flush))
-    (do (println "arbace.kernel.go: sample ROOT | judge ROOT OUT LIST | lower DIR PF [ID]") (System/exit 2))))
+    ;; slice 2 (§28, queue 716): each program of LIST (ID DIR PF OUT, tab-separated) checked and lowered, its unit printed
+    ;; into OUT; RAW gets ID OUT, or ID - CLASS WHY (the checker's or the lowering's refusal)
+    "lower-list" (let [[_ lst raw] args
+                       rows (keep (fn [l] (when-not (str/blank? l) (str/split l #"\t"))) (str/split-lines (slurp lst)))
+                       sb (StringBuilder.)]
+                   (doseq [[id dir pf out] rows]
+                     (let [r (try
+                               (let [chk (try (check-program dir (File. ^String pf))
+                                              (catch Throwable e (if-let [c (:core/go (ex-data e))] [c (msg e)] [:not-checked (msg e)])))]
+                                 (if (vector? chk)
+                                   chk
+                                   (try (spit out (k/print-unit (lower-program dir chk id))) nil
+                                        (catch Throwable e (if-let [c (:core/go (ex-data e))] [c (msg e)] [:lower (msg e)])))))
+                               (finally (ld/clear-cache!)))]
+                       (.append sb (if r
+                                     (str id "\t-\t" (name (first r)) "\t" (str/replace (str (second r)) #"\s+" " ") "\n")
+                                     (str id "\t" out "\n")))))
+                   (spit raw (str sb)))
+    (do (println "arbace.kernel.go: sample ROOT | judge ROOT OUT LIST | lower DIR PF [ID] | lower-list LIST RAW") (System/exit 2))))
