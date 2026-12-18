@@ -23,6 +23,12 @@
    bigs: wide values of more than 128 bits (queue 737, the three-word scheme extended): _BitInt(256), unsigned _BitInt(200)
    and _BitInt(130) in the native area, their constants, loads, stores, carries, compares, conversions and conditional
    yields natively (Q: bigq's 256-bit carries).
+   sjs: setjmp and longjmp (queue 805, CR12-P32): two setjmp statements (a switch's and an if's), longjmps from two
+   natively called frames below (sjleaf, sjthrow) to either and one from within the second's region to the first; each
+   longjmp enters sjs's code again at its capture's entry (J: sjs alone).
+   dvs: division of the wide class (queue 805): long double's quotients (x87's routine, crt's xdiv), __int128's, unsigned
+   __int128's, _BitInt(100)'s and _BitInt(40)'s quotients and remainders of both signs, by divisors below 2^32, of 2^32 or
+   more (a dividend below 2^64 natively, else the step) and of 2^64 or more (the step), MIN / -1 (V: dvs alone).
    A trap's run calls trap twice, so that the trap is met in a natively called frame (queue 686, a native call within the
    unit: the first call of a function is Go's, which checks it). */
 static int table[64];
@@ -422,7 +428,8 @@ static int bigq(int x) {
 static double ysel(int i) { double r = 1.0; double t = (i & 1) ? r * 3 : r - 7; return t; }
 static int ctl(int k, int x) {
   switch (k) {
-  case 'W': { __int128 w = (__int128)x * 3 + 1; return (int)((w / 7) & 0x7f); }
+  /* W: w / 7 a template (queue 805), w % (x * 2^64 + 7) the step reading w (a divisor of 2^64 or more): no-wsync's control */
+  case 'W': { __int128 w = (__int128)x * 3 + 1; return (int)(((w / 7) + w % (((__int128)x << 64) | 7)) & 0x7f); }
   case 'F': { union { unsigned long long u; double d; } sn; sn.u = 0x7ff0000020000000ull;
               return fbits(1.5f) == 0x3fc00000u && fbits(sn.d) == 0x7f800001u ? 1 : 2; }
   case 'Y': return (int)ysel(x);
@@ -478,6 +485,69 @@ static long wmask127(int n) {
   return (long)(x >> 100) + (long)(x & 0xff);
 }
 
+typedef long sjbuf[8];
+int setjmp(sjbuf);
+void longjmp(sjbuf, int);
+static sjbuf sja, sjb;
+static long sjlog;
+static void sjthrow(int which, int v) {
+  sjlog = sjlog * 3 + v;
+  if (which) longjmp(sjb, v);
+  longjmp(sja, v);
+}
+static long sjleaf(int k) {
+  if (k % 3) sjthrow(k & 1, k);
+  return k * 5;
+}
+static long sjs(int n) {
+  volatile long acc = 0;
+  volatile int round = 0;
+  switch (setjmp(sja)) {
+  case 0: acc = 1; break;
+  case 4: acc = acc * 7 + 4; break;
+  default: acc = acc * 5 + sjlog % 97; break;
+  }
+  round++;
+  if (round < n) {
+    if (setjmp(sjb) == 0) {
+      acc += sjleaf(round);
+      acc += 1000;
+    } else {
+      acc += 50;
+    }
+    longjmp(sja, round + 10);
+  }
+  return acc + sjlog;
+}
+static long dvs(int n) {
+  long s = 0;
+  long double x = 1.0L + n, y = 3.0L;
+  for (int i = 0; i < 40; i++) {
+    long double q = x / y, r = y / x;
+    s += ldh(q) ^ ldh(r) ^ (long)(q * 1000);
+    x = x * 1.7L + (long double)i / 3.0L;
+    y = y * 0.9L - 0.01L * i;
+  }
+  unsigned __int128 ua = ((unsigned __int128)(n + 1) << 90) + 12345u;
+  unsigned long w = 0x123456789abcdefull * (unsigned)n;
+  for (int i = 1; i < 30; i++) {
+    __int128 a = (__int128)ua, dv = (i & 1) ? -(__int128)(i * 7919) : (__int128)1 << (i * 2 + 7);
+    __int128 sw = (__int128)w, na = -a;
+    s += (long)(a / dv) ^ (long)(a % dv) ^ (long)(na / dv) ^ (long)(na % dv) ^ (long)((a / dv) >> 64);
+    s += (long)(sw / dv) ^ (long)(sw % dv) ^ (long)(-sw / dv);
+    s += (long)(ua / (unsigned __int128)dv) ^ (long)(ua % (unsigned __int128)dv);
+    _BitInt(100) b = (_BitInt(100))(a >> 30), bd = (_BitInt(100))(i * 3 - 40);
+    s += (long)(b / bd) ^ (long)(b % bd);
+    _BitInt(40) c = (_BitInt(40))(long)(w >> 30) - 7, cd = (_BitInt(40))(i - 15);
+    if (cd != 0) s += (long)(c / cd) ^ (long)(c % cd);
+    ua = ua * 3u + (unsigned)i;
+    w = w * 5u + (unsigned)i;
+  }
+  volatile int m1 = -1;
+  __int128 mn = (__int128)((unsigned __int128)1 << 127);
+  s += (long)((mn / m1) >> 100) + (long)(mn % m1);
+  return s;
+}
 int main(int argc, char **argv) {
   if (argc > 1 && argv[1][0] == 'b') return (int)(bench(2000) & 0x7f);
   if (argc > 1 && argv[1][0] == 'k') return (int)(kernel(4000) & 0x7f);
@@ -487,6 +557,8 @@ int main(int argc, char **argv) {
   if (argc > 1 && argv[1][0] == 'c') return (int)((long)cbench(2000) & 0x7f);
   if (argc > 1 && argv[1][0] == 'B') return bitsneg();
   if (argc > 1 && argv[1][0] == 'X') return ctl(argv[1][1], 3);
+  if (argc > 1 && argv[1][0] == 'J') return (int)(sjs(6) & 0x7f);
+  if (argc > 1 && argv[1][0] == 'V') return (int)(dvs(7) & 0x7f);
   if (argc > 1) { trap('x', 0); return trap(argv[1][0], 0); }
   long s = 0;
   s += fib(15);
@@ -512,6 +584,8 @@ int main(int argc, char **argv) {
   s += fill6(5) + copy200(3) + bits63(7) + wmask127(9);
   s += ldops(5) + ldround(2);
   s += bigs(5) + bigq(4);
+  s += sjs(6);
+  s += dvs(7);
   s += (long)vsum(3, 2, 1.5, 7ll, -3, 0.25, 1000000000000ll, 5, -2.0, -9ll);
   return (int)((s ^ (s >> 8)) & 0x7f);
 }

@@ -27,6 +27,7 @@
     ^{:tag bool} Call
     ^{:tag bool :doc "Yield: a back edge's poll ran out (CR12-P9): no step; Go reaches a safe point and resumes the code.\n"} Yield
     ^{:tag bool :doc "WCopy: a wide yield's copy (queue 737, CR12-P23 (b)): no step; Go copies its wide register WIn[0] into WOut.\n"} WCopy
+    ^{:tag bool :doc "Sj: setjmp's capture entry (queue 805, CR12-P32): never an exit the code takes; Resume is where Go enters the code\nagain when a longjmp returns to the capture (its operation Op, a dc.capture).\n"} Sj
     ^{:tag (slice int) :doc "WIn are the wide registers the step reads, made from the native area before it (BACKEND-PILOT.md §16).\n"} WIn
     ^{:tag int :doc "WOut is the wide register the step writes, copied into the native area after it; -1 for none.\n"} WOut))
 
@@ -51,6 +52,7 @@
     ^{:tag int :doc "WStride is the words a wide register takes in the native area (queue 737: its limbs, as many as the function's largest\nwide type has, then their count): the fn line's tenth field, 3 when it has none.\n"} WStride
     ^{:tag (* nativeBody) :doc "body is the function's attached body: its exits' evaluator steps.\n"} body
     ^{:tag int64 :doc "Nested counts the function's exits from a natively called frame (§15).\n"} Nested
+    ^{:tag int64 :doc "SjEntries counts the longjmps that entered the code again at a capture's entry (queue 805, CR12-P32).\n"} SjEntries
     ^{:tag (slice byte) :doc "Code is an amd64 function's bytes (CR12-A11 (a): its instructions' lines in order).\n"} Code
     ^{:tag (slice x86Ins) :doc "Insts are an amd64 function's instructions: offset, length, form, the matcher's MCInst text (CR12-A8 (a)).\n"} Insts))
 
@@ -133,7 +135,7 @@
             (let [(values code _) (strconv/Atoi (aget fs 1))
                   (values op _) (strconv/Atoi (aget fs 3))
                   (values res _) (strconv/ParseInt (aget fs 4) 10 64)]
-              (let [x (lit nativeExit :Code code :Ret (== (aget fs 2) "ret") :Op op :Resume (conv uint64 res) :Name (aget fs 5) :Call (strings/HasPrefix (aget fs 5) "core.call") :Yield (== (aget fs 2) "yield") :WCopy (== (aget fs 2) "wcopy") :WOut -1)]
+              (let [x (lit nativeExit :Code code :Ret (== (aget fs 2) "ret") :Op op :Resume (conv uint64 res) :Name (aget fs 5) :Call (strings/HasPrefix (aget fs 5) "core.call") :Yield (== (aget fs 2) "yield") :WCopy (== (aget fs 2) "wcopy") :Sj (== (aget fs 2) "sj") :WOut -1)]
                 ;; the wide registers' lists (§16): w IN,IN.../OUT
                 (when (and (>= (len fs) 7) (strings/HasPrefix (aget fs 6) "w"))
                   (let [io (strings/SplitN (subslice (aget fs 6) 1) "/" 2)]
@@ -173,6 +175,8 @@
   (let [why (checkWords f)]
     (when (== why "")
       (set! why (checkPolls f)))
+    (when (== why "")
+      (set! why (checkResumes f)))
     (return why)))
 
 (go/method CheckAll "CheckAll checks every function of the image by its ISA's check without mapping or running it (tools/flatrun\n--native-check: amd64's images checked on any host, CR12-A8): one line a refused function, then the counts.\n" ^string [^{:tag (* NativeImage)} im]
@@ -291,7 +295,10 @@
         (let [d (lit (slice string))]
           (range [_ kk ks]
             (set! d (append d (fmt/Sprintf "%s %d" kk (aget by kk)))))
-          (.WriteString b (fmt/Sprintf "%d\t%s\tnative\t%d words, %d exits; %d entries, %d steps (%s); %d yields; %d nested\n" (.-Fn f) (.-Name f) (+ (len (.-Words f)) (len (.-Insts f))) (len (.-Exits f)) (.-Entries f) (.-Steps f) (strings/Join d ", ") (.-Yields f) (.-Nested f))))))
+          (let [sj ""]
+            (when (> (.-SjEntries f) 0)
+              (set! sj (fmt/Sprintf "; %d longjmp entries" (.-SjEntries f))))
+            (.WriteString b (fmt/Sprintf "%d\t%s\tnative\t%d words, %d exits; %d entries, %d steps (%s); %d yields; %d nested%s\n" (.-Fn f) (.-Name f) (+ (len (.-Words f)) (len (.-Insts f))) (len (.-Exits f)) (.-Entries f) (.-Steps f) (strings/Join d ", ") (.-Yields f) (.-Nested f) sj))))))
     (return (.String b))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -317,9 +324,32 @@
     (.refuse im f (fmt/Sprintf "registers: the loader's %d i, %d+%d f, %d w; the image's %d i, %d f" (.-nI c) (.-nf c) (.-nF c) (.-nW c) (.-NI f) (.-NF f)))
     (return s))
   (let [pre (preorder (.-Regions o) nil)
-        steps (make (slice step) (len pre))]
+        steps (make (slice step) (len pre))
+        b0 (addr (lit nativeBody))]
+    (let [sjAt (make (map ci/Ctl uint64))
+          prompt false]
+      (range [_ o pre]
+        (when (== (.-Name o) "dc.prompt")
+          (set! prompt true)))
+      (range [_ x (.-Exits f)]
+        (when (not (.-Sj x))
+          (continue))
+        (when (or (not prompt) (< (.-Op x) 0) (>= (.-Op x) (len pre)) (!= (.-Name (aget pre (.-Op x))) "dc.capture") (>= (.-NEntry f) 0))
+          (.refuse im f (fmt/Sprintf "exit %d: a capture's entry not of a dc.capture under a prompt entered from Go only" (.-Code x)))
+          (return s))
+        (aset sjAt (conv ci/Ctl (attrI (aget pre (.-Op x)) "label")) (.-Resume x)))
+      ;; a prompt whose captures the image does not all name: the evaluator's body
+      (when prompt
+        (range [_ o pre]
+          (when (!= (.-Name o) "dc.capture")
+            (continue))
+          (when [(values _ ok) (aget sjAt (conv ci/Ctl (attrI o "label")))] (not ok)
+            (.refuse im f "a dc.capture without its entry in the image")
+            (return s)))
+        (set! (.-sjAt b0) sjAt)
+        (set! (.-sjOf b0) (sjLabels (.-Regions o) 0 nil))))
     (range [_ x (.-Exits f)]
-      (when (.-Yield x)
+      (when (or (.-Yield x) (.-Sj x))
         (continue))
       ;; a wide yield's copy (queue 737): its two registers the frame's
       (when (.-WCopy x)
@@ -337,7 +367,10 @@
         (aset steps (.-Op x) st)))
     (set! (.-used im) (append (.-used im) f))
     (set! (.-counts f) (make (slice int64) (len (.-Exits f))))
-    (set! (.-body f) (addr (lit nativeBody :f f :steps steps :eval s)))
+    (set! (.-f b0) f)
+    (set! (.-steps b0) steps)
+    (set! (.-eval b0) s)
+    (set! (.-body f) b0)
     (when [(values wb ok) (assert (* wbody) s)] ok
       (set! (.-wb (.-body f)) wb))
     (return (.-body f))))
@@ -346,7 +379,20 @@
     ^{:tag (* nativeFn)} f
     ^{:tag (slice step)} steps
     ^{:tag ci/Stmt} eval
-    ^{:tag (* wbody) :doc "wb is the evaluator's body when it holds wide registers: the native run holds them as it does (their operations' steps\nuse them).\n"} wb))
+    ^{:tag (* wbody) :doc "wb is the evaluator's body when it holds wide registers: the native run holds them as it does (their operations' steps\nuse them).\n"} wb
+    ^{:tag (map ci/Ctl uint64) :doc "sjAt is a prompt's captures' entries by their labels (queue 805, CR12-P32), nil for a function with no prompt.\n"} sjAt
+    ^{:tag (slice ci/Ctl) :doc "sjOf is the innermost capture's label around each operation (pre-order), 0 for none: the frame's setjmp statement as\nSjStmt's Run sets it.\n"} sjOf))
+
+(go/func sjLabels "sjLabels is the innermost dc.capture's label around each operation of the regions rs in pre-order (cur outside them).\n" ^{:tag (slice ci/Ctl)} [^{:tag (slice Region)} rs ^ci/Ctl cur ^{:tag (slice ci/Ctl)} out]
+  (range [_ r rs]
+    (range [_ b r]
+      (range [_ o b]
+        (set! out (append out cur))
+        (let [in cur]
+          (when (== (.-Name o) "dc.capture")
+            (set! in (conv ci/Ctl (attrI o "label"))))
+          (set! out (sjLabels (.-Regions o) in out))))))
+  (return out))
 
 (go/func window "window sets the context's window i (BACKEND-PILOT.md §4) to the slab s: its base, its limit (its length less 7: an access of\nup to 8 bytes at an offset below it is inside), the host's delta; empty (limit 0) for none, or a read-only slab when write.\n" [^{:tag (slice uint64)} env ^int i ^{:tag (* crt/Slab)} s ^bool write]
   (let [k (+ 3 (* 3 i))]
@@ -391,14 +437,10 @@
 
 (go/method Run ^ci/Ctl [^{:tag (* nativeBody)} b ^{:tag (* ci/Frame)} fr]
   (let [f (.-f b)
-        t (.-T fr)
-        p (.-P t)
-        m (.-M p)
         im Native
-        ;; the context on the goroutine's stack: Go runs nothing between taking its address and the native code's use of it
-        ^{:tag (array 29 uint64)} env (zero (array 29 uint64))
         ;; the wide registers' native area (§16): three words a register, its limbs and its count of limbs (0: Go's register); as
-        ;; many limbs as the function's largest wide type has (queue 737: WStride words a register)
+        ;; many limbs as the function's largest wide type has (queue 737: WStride words a register). A prompt's runs share it
+        ;; (queue 805: a longjmp's entry again keeps the frame's wide registers, as the evaluator's frame keeps them)
         ^{:tag (slice uint64)} wl nil]
     (when (not (.-checked f))
       (set! (.-checked f) true)
@@ -411,13 +453,40 @@
           (aset (.-fntab im) (.-Fn f) (+ (conv uint64 (.-addr f)) (conv uint64 (.-NEntry f)))))))
     (when (.-bad f)
       (return (.Run (.-eval b) fr)))
+    ;; an activation entered from Go (a longjmp's entry again is not another: SjEntries counts those)
+    (inc! (.-Entries f))
     (when (!= (.-wb b) nil)
       (.enter (.-wb b) fr)
       (defer (.leave (.-wb b) fr))
       (when (> (.-N (.-wb b)) 0)
-        (set! wl (make (slice uint64) (* (.-WStride f) (.-N (.-wb b)))))
-        (aset env 26 (addrOf (addr (aget wl 0))))))
-    (inc! (.-Entries f))
+        (set! wl (make (slice uint64) (* (.-WStride f) (.-N (.-wb b)))))))
+    ;; setjmp's prompt (queue 805, CR12-P32): the activation under ci.SjRun, as SjBody runs its body: a longjmp to a jmp_buf
+    ;; this frame set (a step's Go panic, raised with no native code on Go's stack) enters the code again at the capture's entry,
+    ;; the region's setjmp then returning longjmp's value; a longjmp to another frame passes on
+    (when (== (.-sjAt b) nil)
+      (return (.run b fr wl (conv uint64 (.-Body f)))))
+    (let [^ci/Ctl ctl ci/CNext]
+      (ci/SjRun fr (fn [^ci/Ctl code]
+                     (let [off (conv uint64 (.-Body f))]
+                       (when (!= code 0)
+                         (let [(values at ok) (aget (.-sjAt b) code)]
+                           (when (not ok)
+                             (panic (fmt/Sprintf "coreflat: native: a longjmp to the setjmp statement %d, not a capture of the image" code)))
+                           (set! off at)
+                           (inc! (.-SjEntries f))))
+                       (set! ctl (.run b fr wl off)))))
+      (return ctl))))
+
+(go/method run "run is one entry of the native code from Go at the offset off (the body's, or a capture's entry), the wide registers'\nnative area wl: its exits' steps until it returns.\n" ^ci/Ctl [^{:tag (* nativeBody)} b ^{:tag (* ci/Frame)} fr ^{:tag (slice uint64)} wl ^uint64 off]
+  (let [f (.-f b)
+        t (.-T fr)
+        p (.-P t)
+        m (.-M p)
+        im Native
+        ;; the context on the goroutine's stack: Go runs nothing between taking its address and the native code's use of it
+        ^{:tag (array 29 uint64)} env (zero (array 29 uint64))]
+    (when (> (len wl) 0)
+      (aset env 26 (addrOf (addr (aget wl 0)))))
     (when (> (len (.-I fr)) 0)
       (aset env 0 (conv uint64 (conv uintptr (conv unsafe/Pointer (addr (aget (.-I fr) 0)))))))
     (aset env 1 (.-Base fr))
@@ -426,7 +495,7 @@
       (aset env 25 (conv uint64 (conv uintptr (conv unsafe/Pointer (addr (aget (.-F fr) 0)))))))
     (when (> (len (.-Statics p)) 0)
       (aset env 2 (conv uint64 (conv uintptr (conv unsafe/Pointer (addr (aget (.-Statics p) 0)))))))
-    (aset env 15 (conv uint64 (.-Body f)))
+    (aset env 15 off)
     (windows (subslice env 0) m)
     ;; the innermost frame, the activation's to begin with; the native calls' arena from its top at Go's level (§15)
     (aset env 17 (aget env 0))
@@ -494,6 +563,9 @@
                   (wsyncOut wl ws (.-WOut x) (.-WStride cur)))
                 (aset env 15 (.-Resume x))
                 (continue))
+              ;; a capture's entry is where Go enters the code, never an exit the code takes (queue 805)
+              (when (.-Sj x)
+                (panic (fmt/Sprintf "coreflat: native: function %d took exit %d, a capture's entry" (.-Fn cur) code)))
               (let [st (aget (.-steps (.-body cur)) (.-Op x))
                     sfr fr]
                 (when nested
@@ -512,6 +584,10 @@
                   (when nested
                     (panic "coreflat: native: a wide register in a natively called frame"))
                   (wsyncIn wl (wregs fr) (.-WIn x) (.-WStride cur)))
+                ;; a prompt's step (queue 805): the frame's setjmp statement the innermost capture around the operation, as SjStmt's
+                ;; Run sets it around its region (setjmp's native records it); a natively called frame has no prompt
+                (when (and (not nested) (!= (.-sjOf (.-body cur)) nil))
+                  (.SjSet fr (aget (.-sjOf (.-body cur)) (.-Op x))))
                 (when (.-Ret x)
                   (when (!= a0 0)
                     (set! arenaTop base))

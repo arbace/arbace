@@ -108,7 +108,8 @@
 #                                         native-sample.core's code commands emitted as the host's code (arm64, or amd64 on
 #                                         x86_64; CORE_KERNEL_ISA), each instruction checked by the ISA's decoder (a64i,
 #                                         x86i), run in process by tools/flatrun --native against CR3's evaluator
-#                                         (native-sample with each trap's argument and the three benchmarks, k, b and f); the controls (an
+#                                         (native-sample with each trap's argument, the three benchmarks, k, b and f, J, setjmp's sjs, and V, dvs); the
+#                                         controls (an
 #                                         operation out of the template set, a word the decoder refuses, a mul made an add,
 #                                         back edges without their poll); CR12-P9's probe (a GC beside a native loop, with
 #                                         the poll and without). --decode-only (on any host, §17): the images checked by
@@ -431,6 +432,8 @@ native-sample l
 native-sample k
 native-sample b
 native-sample f
+native-sample J
+native-sample V
 EOF2
   # each trap in trap's second call (the first, Go's, returns), a native call within the unit (queue 686, §15): its step in the
   # natively called frame (1 nested), the fault's trace the evaluator's
@@ -505,29 +508,29 @@ EOF2
   why=$(awk -F'\t' '$3 == "refused-load" && $4 ~ /^decode: /' "$nw/word.report" | head -1)
   if [ -n "$why" ] && [ "$r" = "$ev" ]; then echo "   ok   control wrong-word: refused by the decoder ($(cut -f2 <<< "$why"): $(cut -f4 <<< "$why" | cut -c1-90)...), run on the evaluator"
   else echo "   FAIL control wrong-word: the decoder took it, or the run differs: $why"; bad=$((bad + 1)); fi
-  # floats (queue 686's step 4, §15): flts and fbench native; flts's conversions out of the range where A64's fcvtzs and x86's
-  # cvttsd2si agree, and its NaN's division, their evaluator steps
+  # floats (queue 686's step 4, §15): flts and fbench native; flts's NaN's division its evaluator step; its conversions out of
+  # the range where A64's fcvtzs and x86's cvttsd2si agree x86's integer indefinite value natively (queue 805; their steps
+  # before). amd64 (CR12-A4 (a)): cvttsd2si is ci's F2I over its whole domain
   n=$((n + 1)); r=$(awk -F'\t' '$2 == "flts" || $2 == "fbench" { print $2 ": " $3 ", " $4 }' "$nw/native-sample-.report")
-  # amd64 (CR12-A4 (a)): cvttsd2si is ci's F2I over its whole domain, so flts's conversions are no steps there; its long double
-  # operations (the wide class, CR12-A13) are
-  if [ "$(grep -c ': native, .*; 1 entries' <<< "$r")" = 2 ] && { { [ $isa = arm64 ] && grep -q '^flts: .*num.conv [0-9]*, num.float 1' <<< "$r"; } || { [ $isa = amd64 ] && grep -q '^flts: .*num.float 1' <<< "$r"; }; }; then
-    echo "   ok   floats: flts and fbench native, flts's out-of-range conversions and NaN their steps: $(tr '\n' ' ' <<< "$r" | cut -c1-200)"
+  if [ "$(grep -c ': native, .*; 1 entries' <<< "$r")" = 2 ] && grep -q '^flts: .*num.float 1' <<< "$r" && ! grep -q '^flts: .*num.conv' <<< "$r"; then
+    echo "   ok   floats: flts and fbench native, flts's out-of-range conversions native, its NaN's division its step: $(tr '\n' ' ' <<< "$r" | cut -c1-200)"
   else echo "   FAIL floats: $r"; bad=$((bad + 1)); fi
-  # the wide class (queue 692, §16): wides native; its steps those of division, long double's arithmetic, compares and
-  # conversion to an integer, and the conversions of a double that is not normal and of a long double not exact
+  # the wide class (queue 692, §16): wides native; its steps those of long double's arithmetic, compares and conversion to an
+  # integer off their fast paths, and the conversions of a double that is not normal and of a long double not exact (its
+  # unsigned __int128 division native on arm64 since queue 805, its step before)
   n=$((n + 1)); r=$(awk -F'\t' '$2 == "wides" { print $3 ", " $4 }' "$nw/native-sample-.report")
   # amd64: the wide class is its steps (CR12-A13), wides native with each of its wide operations a step
-  if { [ $isa = arm64 ] && grep -q '^native, .*; 1 entries, [0-9]* steps (num.int 4, num.float 1, num.conv [0-9]*, num.cmp 2, core.return(ret) 1)' <<< "$r"; } \
+  if { [ $isa = arm64 ] && grep -q '^native, .*; 1 entries, [0-9]* steps (num.float 1, num.conv [0-9]*, num.int 3, num.cmp 2, core.return(ret) 1)' <<< "$r"; } \
      || { [ $isa = amd64 ] && grep -q '^native, .*; 1 entries, [0-9]* steps' <<< "$r"; }; then
-    echo "   ok   wides: native, its steps division's, long double's arithmetic and compares, conversions not exact: $(cut -c1-160 <<< "$r")"
+    echo "   ok   wides: native, its steps long double's arithmetic and compares, conversions not exact: $(cut -c1-160 <<< "$r")"
   else echo "   FAIL wides: $r"; bad=$((bad + 1)); fi
   # long double's software arithmetic (queue 737, §18): ldops and ldround native, on arm64 none of their operations a step but
-  # division's (the compares, the truncations, and add, sub and mul as native calls of the image's routines; their slow paths
-  # the steps, run); amd64: native, the wide class its steps (CR12-A13)
+  # their slow paths' (the compares, the truncations, and add, sub, mul and, since queue 805, division as native calls of the
+  # image's routines; their slow paths the steps, run); amd64: native, the wide class its steps (CR12-A13)
   n=$((n + 1)); r=$(awk -F'\t' '$2 == "ldops" || $2 == "ldround" { print $2 ": " $3 ", " $4 }' "$nw/native-sample-.report")
-  why=$(awk -F'\t' '($2 == "ldops" || $2 == "ldround") && $3 == "step" && $4 !~ /ci\/WDiv/' "$nw/native-sample.img.tsv" | wc -l)
+  why=$(awk -F'\t' '($2 == "ldops" || $2 == "ldround") && $3 == "step"' "$nw/native-sample.img.tsv" | wc -l)
   if [ "$(grep -c ': native, .*; 1 entries' <<< "$r")" = 2 ] && { [ $isa = amd64 ] || [ "$why" = 0 ]; }; then
-    echo "   ok   ldops: long double's arithmetic native, $( [ $isa = arm64 ] && echo "no operation a step but division's" || echo "its steps the wide class's"): $(tr '\n' ' ' <<< "$r" | cut -c1-200)"
+    echo "   ok   ldops: long double's arithmetic native, $( [ $isa = arm64 ] && echo "no operation a step, division's too" || echo "its steps the wide class's"): $(tr '\n' ' ' <<< "$r" | cut -c1-200)"
   else echo "   FAIL ldops: $why operations their steps; $(tr '\n' ' ' <<< "$r")"; bad=$((bad + 1)); fi
   # wide values of more than 128 bits (queue 737, §18): bigs and bigq native, on arm64 their steps multiplication's alone, bigs's conditional yields of _BitInt(256) copied in the area (its function's stride 5); amd64: native, those yields
   # its copy exits (the area holds none of them, CR12-A13)
@@ -536,6 +539,15 @@ EOF2
   if [ "$(grep -c ': native, .*; 1 entries' <<< "$r")" = 2 ] && { [ $isa = amd64 ] || { [ "$why" = 0 ] && grep -q '^fn [0-9]* .* bigs .* 5$' "$nw/native-sample.img"; }; }; then
     echo "   ok   bigs: wide values over 128 bits native, $( [ $isa = arm64 ] && echo "their steps multiplication's" || echo "its steps the wide class's"): $(tr '\n' ' ' <<< "$r" | cut -c1-200)"
   else echo "   FAIL bigs: $why operations their steps; $(tr '\n' ' ' <<< "$r")"; bad=$((bad + 1)); fi
+  # division of the wide class (queue 805): dvs native; on arm64 no operation a step as emitted (long double's division the
+  # routine's native call, the integer types' a template), its steps at run time those of the divisions the templates leave
+  # to the evaluator (a divisor of 2^64 or more, or of 2^32 or more with a dividend of 2^64 or more) and the calls of ldh (a
+  # long double parameter: no native entry); amd64: native, the wide class its steps (CR12-A13)
+  n=$((n + 1)); r=$(awk -F'\t' '$2 == "dvs" { print $3 ", " $4 }' "$nw/native-sample-V.report")
+  why=$(awk -F'\t' '$2 == "dvs" && $3 == "step"' "$nw/native-sample.img.tsv" | wc -l)
+  if grep -q '^native, .*; 1 entries, ' <<< "$r" && { [ $isa = amd64 ] || { [ "$why" = 0 ] && grep -q ' steps (core.call [0-9]*, num.int [0-9]*, core.return(ret) 1)' <<< "$r"; }; }; then
+    echo "   ok   dvs: division of the wide class native, $( [ $isa = arm64 ] && echo "none a step as emitted" || echo "its steps the wide class's"): $(cut -c1-160 <<< "$r")"
+  else echo "   FAIL dvs: $why operations their steps; $r"; bad=$((bad + 1)); fi
   # native calls with floats (queue 692, §16): fmix, fhalf, fq and fbits entered from Go once each, then called natively; fq's
   # 0 / 0 its step in a natively called frame (its float slots the arena's), and fbits's signaling NaN's store
   n=$((n + 1)); r=$(awk -F'\t' '$2 == "fmix" || $2 == "fhalf" || $2 == "fq" || $2 == "fbits" { print $2 ": " $4 }' "$nw/native-sample-.report")
@@ -592,6 +604,20 @@ EOF2
   evx=$(nat_one 60 "$dir/native-sample.core" XS | cut -f1-4)
   if [ "$r" != "$evx" ]; then echo "   ok   control no-vla-sp: rejected by the judge (XS: status $(cut -f1 <<< "$r"), the evaluator's $(cut -f1 <<< "$evx"))"
   else echo "   FAIL control no-vla-sp: its run is the evaluator's"; bad=$((bad + 1)); fi
+  # setjmp and longjmp (queue 805, CR12-P32): sjs native, its longjmps (from sjthrow, natively called through sjleaf, and
+  # its own) entering its code again at their captures' entries; before queue 805 it was refused by dc.prompt
+  n=$((n + 1)); r=$(awk -F'\t' '$2 == "sjs" || $2 == "sjleaf" || $2 == "sjthrow" { print $2 ": " $3 ", " $4 }' "$nw/native-sample-J.report")
+  if grep -q '^sjs: native, .*; 1 entries, .*; [1-9][0-9]* longjmp entries$' <<< "$r" && grep -q '^sjthrow: native, .*; [1-9][0-9]* nested' <<< "$r" \
+     && grep -q '^sjleaf: native, .*; 1 entries' <<< "$r"; then
+    echo "   ok   setjmp: sjs native, its longjmps entering it again at their captures, sjleaf and sjthrow called natively: $(grep -o '^sjs: .*' <<< "$r" | cut -d';' -f2- | cut -c1-120)"
+  else echo "   FAIL setjmp: $(tr '\n' ' ' <<< "$r" | cut -c1-300)"; bad=$((bad + 1)); fi
+  # control (queue 805, on both ISAs: the shared half's): a capture's entry after its region (emit --sj-after), sjs's (J): a
+  # longjmp skips its setjmp statement, the judge must reject the run
+  arbace_tool -m arbace.kernel.native emit "$dir/native-sample.core" "$nw/sjafter.img" --isa $isa --sj-after || return 1
+  r=$(nat_one 60 --native "$nw/sjafter.img" "$dir/native-sample.core" J | cut -f1-4); n=$((n + 1))
+  evx=$(nat_one 60 "$dir/native-sample.core" J | cut -f1-4)
+  if [ "$r" != "$evx" ]; then echo "   ok   control sj-after: rejected by the judge (J: status $(cut -f1 <<< "$r"), the evaluator's $(cut -f1 <<< "$evx"))"
+  else echo "   FAIL control sj-after: its run is the evaluator's"; bad=$((bad + 1)); fi
   # GNU's goto *e (queue 692, §16): igo native, its jumps to its labels inline
   n=$((n + 1)); r=$(awk -F'\t' '$2 == "igo" { print $3 ", " $4 }' "$nw/native-sample-.report")
   if grep -q '^native, .*; 1 entries, 1 steps (core.return(ret) 1)' <<< "$r"; then echo "   ok   igo: native, goto *e inline: $(cut -c1-160 <<< "$r")"
@@ -611,9 +637,10 @@ EOF2
   if [ "$r" != "$evx" ]; then echo "   ok   control no-wsync: rejected by the judge (XW: status $(cut -f1 <<< "$r"), the evaluator's $(cut -f1 <<< "$evx"))"
   else echo "   FAIL control no-wsync: its run is the evaluator's"; bad=$((bad + 1)); fi
   # controls (queue 737): the long double routines' results rounded toward zero (emit --x87-trunc), ldround's (XL); the limbs of
-  # a value over 128 bits added without their carries (emit --wide-nocarry), bigq's (XQ): the judge must reject each run
+  # a value over 128 bits added without their carries (emit --wide-nocarry), bigq's (XQ): the judge must reject each run; queue
+  # 805: a signed wide division's quotient and remainder left unsigned (emit --wdiv-nosign), dvs's (V)
   local ctl
-  for ctl in x87-trunc:XL wide-nocarry:XQ; do
+  for ctl in x87-trunc:XL wide-nocarry:XQ wdiv-nosign:V; do
     arbace_tool -m arbace.kernel.native emit "$dir/native-sample.core" "$nw/${ctl%%:*}.img" --isa $isa --${ctl%%:*} || return 1
     r=$(nat_one 60 --native "$nw/${ctl%%:*}.img" "$dir/native-sample.core" ${ctl##*:} | cut -f1-4); n=$((n + 1))
     evx=$(nat_one 60 "$dir/native-sample.core" ${ctl##*:} | cut -f1-4)

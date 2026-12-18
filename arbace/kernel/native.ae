@@ -15,7 +15,7 @@
   -main emit UNIT IMAGE [--isa arm64|amd64] [--without KIND,...] [--no-poll] [--no-entry-poll] [--no-ncall] [--no-fallback]
                          [--no-regs] [--no-spill] [--no-wsync] [--f32-fcvt] [--refuse F,...] [--no-ycopy]
                          [--no-va-store] [--bits-unsigned] [--no-vla-sp] [--igoto-first] [--x87-trunc] [--wide-nocarry]
-                         [--x87-any-mode] [--x87-no-inexact]
+                         [--x87-any-mode] [--x87-no-inexact] [--sj-after] [--wdiv-nosign]
                          [--red-zone] [--write-r14]
                           the unit's code commands emitted into the native image IMAGE for the ISA (arm64 by default: its
                           words, each with its form; amd64: its instructions, each with its offset, bytes, form and the
@@ -45,7 +45,11 @@
                           reject); --wide-nocarry adds and subtracts the limbs of a value of more than 128 bits without their
                           carries (queue 737, a control: the judge must reject); --x87-any-mode leaves out the long double
                           routines' test of crt's RoundMode (they round to nearest in every mode), --x87-no-inexact their
-                          FE_INEXACT (review 775's M5: controls of native-fenv, the judge must reject each); amd64's (the
+                          FE_INEXACT (review 775's M5: controls of native-fenv, the judge must reject each); --sj-after puts
+                          a setjmp capture's entry after its region (queue 805, CR12-P32: a longjmp skips the setjmp
+                          statement; a control: the judge must reject); --wdiv-nosign leaves a signed wide division's
+                          quotient and remainder unsigned (queue 805, arm64's template; a control: the judge must reject);
+                          amd64's (the
                           loader's whitelist
                           must refuse each, CR12-A8): --red-zone a store below RSP after each prologue's first instruction,
                           --write-r14 a write of R14 there
@@ -197,6 +201,8 @@
 (def ^:dynamic *x87-round* true) ; the x87 routines' rounding (false: emit --x87-trunc, a control: the judge must reject the run)
 (def ^:dynamic *wcarry* true)   ; the carries of more than two limbs (false: emit --wide-nocarry, a control: the judge must reject)
 (def ^:dynamic *x87-mode* true) ; the x87 routines' test of RoundMode (false: emit --x87-any-mode, a control: the judge must reject)
+(def ^:dynamic *wdiv-sign* true) ; a signed wide division's result sign (false: emit --wdiv-nosign, a control: the judge must reject)
+(def ^:dynamic *sj-entry* true) ; a capture's entry before its region (false: emit --sj-after, a control: a longjmp enters after it)
 (def ^:dynamic *x87-inexact* true) ; their FE_INEXACT (false: emit --x87-no-inexact, a control: the judge must reject)
 
 (defn ins! [f] (swap! *items* conj [:ins f]))
@@ -691,9 +697,24 @@
       ;; the body, as the evaluator's; a function with one has no native entry)
       cf.indirect-br (do (when *in-value* (refuse opname nil "an indirect jump in a value region"))
                          ((isa :igoto!) op (slot-of (first args))))
-      ;; setjmp and longjmp (ci's SjStmt and SjBody): a longjmp is a Go panic that SjBody recovers around its body; a panic
-      ;; cannot unwind the native code's frames (§16), so their units stay the evaluator's
-      (dc.capture dc.prompt) (refuse opname nil "setjmp's prompt and capture: a longjmp is a Go panic, which native frames cannot pass")
+      ;; setjmp and longjmp (ci's SjBody and SjStmt; CR12-P32, queue 805): a longjmp is a Go panic, raised by a step, so no
+      ;; native code is on Go's stack when it unwinds (the code returned to Go for the step; natively called frames are the
+      ;; arena's). The prompt is its region natively, its function entered from Go only (no native entry: callee-frame), and Go
+      ;; runs the activation under ci.SjRun (coreflat's nativeBody.Run): a longjmp to this frame enters the code again at its
+      ;; capture's entry, the label before its region, which the image names (an sj line: x CODE sj OP RESUME dc.capture); the
+      ;; region's setjmp, its call's step, then returns longjmp's value (ci's sjResume), as SjStmt's Enter runs it again. Go sets
+      ;; the frame's setjmp statement (ci's SjSet) before each step, the innermost capture around its operation, as SjStmt's Run
+      ;; does around its region.
+      dc.prompt (if (or *in-value* *callable*)
+                  (refuse opname nil "setjmp's prompt in a value region or a natively callable function")
+                  (stmts! (rs 0)))
+      dc.capture (if *in-value*
+                   (refuse opname nil "setjmp's capture in a value region")
+                   (let [l (label!)]
+                     (swap! *exits* conj {:kind :sj :op (.get ^IdentityHashMap *index* op) :resume l :name "dc.capture"})
+                     (if *sj-entry*
+                       (do (deflabel! l) (stmts! (rs 0)))
+                       (do (stmts! (rs 0)) (deflabel! l)))))
       scf.yield (refuse opname nil "outside the pilot")
       (if (seq rs) (refuse opname nil "regions") (table-or-step! op opts))))))
 
@@ -756,6 +777,8 @@
                (not-any? (fn [o] (let [[oc rc] (op-sig (k/op-opts o))] (or (some #{:w} oc) (= :w rc)))) ops)
                (not-any? (fn [o] (and (= 'core.return (k/op-name o)) (seq (:attrs (k/op-opts o))))) ops)
                (not-any? (fn [o] (= 'cf.indirect-br (k/op-name o))) ops)
+               ;; setjmp's prompt (CR12-P32): Go runs its activation under ci.SjRun, so it is entered from Go only
+               (not-any? (fn [o] ('#{dc.prompt dc.capture} (k/op-name o))) ops)
                (every? #{:i :f} rets)
                (<= (* 8 (+ record-words NI NF)) 32760))
       {:NI NI :ni (lng (:ni as)) :NF NF :nf (lng (:nf as 0)) :frame (lng (:frame as 0)) :rets rets
@@ -910,7 +933,8 @@
                               *ycopy* (not (some #{"--no-ycopy"} more)) *va-store* (not (some #{"--no-va-store"} more))
                               *bits-sign* (not (some #{"--bits-unsigned"} more)) *vla-sp* (not (some #{"--no-vla-sp"} more))
                               *igoto-cmp* (not (some #{"--igoto-first"} more)) *x87-round* (not (some #{"--x87-trunc"} more))
-                              *wcarry* (not (some #{"--wide-nocarry"} more))
+                              *wcarry* (not (some #{"--wide-nocarry"} more)) *sj-entry* (not (some #{"--sj-after"} more))
+                              *wdiv-sign* (not (some #{"--wdiv-nosign"} more))
                               *x87-mode* (not (some #{"--x87-any-mode"} more)) *x87-inexact* (not (some #{"--x87-no-inexact"} more))
                               *controls* (set (keep {"--red-zone" :red-zone "--write-r14" :write-r14} more))
                               *refuse-fns* (set (some-> (opt more "--refuse") (str/split #",")))]
@@ -951,5 +975,5 @@
                   (when (:names st) (println (str "names: " (str/join " " (:names st)))))
                   (flush)
                   (System/exit (if (seq (:unresolved st)) 1 0)))
-    (do (println "usage: arbace.kernel.native emit UNIT IMAGE [--isa arm64|amd64] [--without KIND,...] [--no-poll] [--no-entry-poll] [--no-ncall] [--no-fallback] [--no-regs] [--no-spill] [--no-wsync] [--f32-fcvt] [--refuse F,...] [--no-ycopy] [--no-va-store] [--bits-unsigned] [--no-vla-sp] [--igoto-first] [--x87-trunc] [--wide-nocarry] [--x87-any-mode] [--x87-no-inexact] [--red-zone] [--write-r14] | emit-list DIR LIST [--isa arm64|amd64] | mutate HOW IMAGE OUT | templates SOURCE IMAGE [--isa arm64|amd64]")
+    (do (println "usage: arbace.kernel.native emit UNIT IMAGE [--isa arm64|amd64] [--without KIND,...] [--no-poll] [--no-entry-poll] [--no-ncall] [--no-fallback] [--no-regs] [--no-spill] [--no-wsync] [--f32-fcvt] [--refuse F,...] [--no-ycopy] [--no-va-store] [--bits-unsigned] [--no-vla-sp] [--igoto-first] [--x87-trunc] [--wide-nocarry] [--x87-any-mode] [--x87-no-inexact] [--sj-after] [--wdiv-nosign] [--red-zone] [--write-r14] | emit-list DIR LIST [--isa arm64|amd64] | mutate HOW IMAGE OUT | templates SOURCE IMAGE [--isa arm64|amd64]")
         (System/exit 2))))
