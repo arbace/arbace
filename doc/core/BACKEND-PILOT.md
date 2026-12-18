@@ -1476,3 +1476,177 @@ are left for a later task.
   function): with 68b9fea03's coreflat (12:30:09 UTC) `mid` ran 17,659 calls as steps and `leaf2` was entered 16,000 times
   from Go; with the defer (12:29:48) 1 and 1; the output the evaluator's in both.
 
+
+## 19. CR12's next slice (queue 805): setjmp natively, the wide class's division, conversions out of range, as built
+
+A branch from fef1ca195. Three things: setjmp and longjmp in native code (P30 (b) built, CR12-P32), the operations
+native-sample's units still ran as their steps counted by kind with the largest kinds taken into native code (CR12-P33 to
+P35), and amd64 kept as it was (its decode-only check at its count).
+
+### 19.1 setjmp and longjmp (CR12-P32)
+
+The premise of P22 and P30 was that a longjmp, a Go panic, would have to pass native frames. It does not: native code is
+never on Go's stack when a step runs. The code returns to Go with an exit code and Go runs the step (coreflat's
+`nativeBody.Run`), and a natively called frame is the arena's, not the machine stack's (§15). So a longjmp from a natively
+called frame already unwound correctly, with the arena's top restored by review 775's M2 defer (§18.7). A run before this
+queue showed it: native-sample's new `sjs` was refused by dc.prompt, while `sjthrow` (native, its longjmps 3 steps in a
+natively called frame) and `sjleaf` (entered from Go 5 times) ran natively (20:19:53 UTC, statuses 48 and 125 as the
+evaluator's). What blocked the prompt's function was the re-entry: after a longjmp, ci's `SjBody` enters its body again at
+the setjmp statement's label, and native code had no entry there.
+
+- **The emitter** (arbace/kernel/native.ae). `dc.prompt` emits its region. `dc.capture` defines a label before its region
+  and records it as an `sj` exit, `x CODE sj OP RESUME dc.capture`. This exit is never taken: it names where Go enters the
+  code again. A function with either has no native entry (`callee-frame`), so it is always entered from Go. A prompt or
+  capture in a value region, or in a natively callable function, stays refused by name.
+- **The loader** (go/arbace/coreflat/native.ae). `ParseNative` reads the kind `sj`. `attach` maps each capture's label
+  (the `dc.capture`'s `:label`, ci's `SjStmt.Code`) to its resume offset, and finds each operation's innermost capture
+  (`sjLabels`, in pre-order). A function whose prompt's captures the image does not all name, or whose `sj` exit is not a
+  dc.capture, is refused (its evaluator body runs).
+- **The run.** A function with a prompt runs under `ci.SjRun`, the compiled path's own `SjBody`. A longjmp to a jmp_buf the
+  frame set enters the code again at the capture's offset (the context's word 15, as any resume does, through the
+  prologue's `br`); the region's setjmp step then returns longjmp's value (ci's `sjResume`). Before each step the frame's
+  setjmp statement is set (`Frame.SjSet`) to the operation's innermost capture, as `SjStmt.Run` sets it around its region,
+  so setjmp's native records the right label. Natively called frames have no prompt. The wide registers' area and the
+  wide body's enter and leave span the whole activation, so a re-entry keeps them, as the evaluator's frame does. Each
+  entry builds the context again, from `T.SP` as sjTry restored it.
+- **The report** keeps `N entries` for activations and adds `; N longjmp entries` when there are any.
+- **arm64's resume check** (`checkResumes`, new in check_a64.ae). The body's offset, and every exit's resume but a return's,
+  must be a word of the function. amd64's boundary check already holds every resume to an instruction's start, sj's too.
+- **The fixture.** native-sample.c's `sjs`: two setjmp statements (a switch's and an if's), longjmps from `sjthrow`
+  (natively called through `sjleaf`) to either, and one from within the second's region to the first; J runs it alone.
+  Before (HEAD's emitter, 20:19:53): sjs refused by dc.prompt. After (20:20:15): sjs native, `1 entries, 18 steps (core.call
+  17, ...); 7 longjmp entries`, sjleaf and sjthrow called natively, status 125 as the evaluator's. native-sample's new row
+  `setjmp` requires that.
+- **Its control.** `emit --sj-after` puts a capture's entry after its region, so a longjmp skips its setjmp statement. The
+  judge rejects it: J at status 74 against 125 (20:20:36), and the row `control sj-after`. This row and `setjmp` run on
+  both ISAs, since the emitter's half is shared.
+- **CR4a's one setjmp unit** (ci-run/signal-sync.c, refused in §18.4) is now native: `main` with `2 longjmp entries`,
+  status 136 as the evaluator's (`bin/core-kernel native --cstruct --corpus ci-run`, 20:52:21 to 21:00:43 UTC, 23
+  programs, 23 as the evaluator, 0 refused).
+
+### 19.2 The operations still evaluated, by kind (CR12-P33 to P35)
+
+Counted two ways: as emitted (the image's `step` rows, the templates' refusals under P6 (b)), and at run time
+(native-sample's default run, the report's steps by kind, a Go entry's return left out). HEAD's emitter is fef1ca195's,
+applied to the final sample; the new one is this branch's.
+
+As emitted, on HEAD's own sample (5): `ci/WDiv` 4 (ldops 2, long double's; ctl 1, `__int128`'s; wides 1, `unsigned
+__int128`'s) and a product over 128 bits 1 (bigs, P29). The largest kind was the wide class's division. On the final
+sample HEAD emits 23: WDiv 16, WRem 6 (dvs's 17, ctl's 2, ldops's 2, wides's 1), Mul 1. This branch emits 1: bigs's Mul.
+
+At run time, before → after (by kind, the whole run):
+
+| kind | before | after |
+|---|---|---|
+| num.int | 486 | 101 |
+| num.conv | 83 | 7 |
+| core.call | 367 | 384 |
+| num.cmp | 5 | 5 |
+| num.float | 3 | 3 |
+| flat.load, flat.store, flat.copy, flat.zero | 3, 1, 2, 1 | 3, 1, 2, 1 |
+
+The operations each unit moved:
+
+- **dvs** (new, queue 805): its 17 divisions and remainders of `__int128`, `unsigned __int128`, `_BitInt(100)` and
+  `_BitInt(40)` are templates. num.int 473 → 90; the 90 left are the divisions the templates leave to the evaluator (a
+  divisor of 2^64 or more, or of 2^32 or more with a dividend of 2^64 or more). Its core.call 80 are ldh's calls.
+- **flts**: its conversions to an integer out of the range where fcvtzs and cvttsd2si agree, num.conv 74 → 0.
+- **wides**: its `unsigned __int128` division (num.int 4 → 3) and two out-of-range conversions (num.conv 8 → 6).
+- **ctl**: W's `w / 7` (num.int 2 → 1). The 1 left is W's `w % (x * 2^64 + 7)`, kept a step on purpose: no-wsync's control
+  needs a step that reads a wide register.
+- **ldops**: its two long double divisions are native calls of the routine `xdiv`. Both divide by zero here, so they still
+  fail to their steps at run time (num.int 6 unchanged).
+- **sjs**: refused → native (§19.1). Its core.call 17 are setjmp's and longjmp's natives, as every extern's call is.
+
+The templates:
+
+- **Integer division of the wide class** (arm64.ae's `gen-wide`, `ci/WDiv` and `ci/WRem` of an integer type of at most 128
+  bits). It works on the magnitudes, the sign fixed after: a quotient by the operands' signs' xor, a remainder by the
+  dividend's. fix! wraps signed MIN / -1 to MIN, as crt does. A divisor below 2^32 takes three udivs of 64 by 32 bits.
+  One of 2^32 or more takes one udiv when the dividend's magnitude is below 2^64. A divisor of 0 goes to the step, which
+  raises crt's SIGFPE.
+- **x87 division** (`xdiv`, beside xadd and xmul, ending in xround). It is crt's `xdiv`: (q1, r1) and (q2, r2) as two
+  128-by-64 divisions (`div128!`, Hacker's Delight's divlu: two 32-bit digits, each a udiv by the divisor's high half
+  corrected at most twice, unrolled with no loop), the sticky bit r2 != 0. The slow path (zero, a denormal, an infinity, a
+  NaN, a rounding mode not to nearest, a result out of range) is the step.
+- **Conversions to an integer** (`gen-f2i`). Out of fcvtzs's agreeing range they produce x86's integer indefinite value,
+  as crt's cvtt64 and cvtt32 do: MinInt64 or MinInt32 for a NaN or a value past the range. For u64 and p, gcc's two steps:
+  2^63 or more converts x - 2^63 and flips the top bit; 2^64 or more gives 0.
+- **Their probe** (.tmp/805/p/dv.c, with musl, 20:29:09 to 20:29:29 UTC): 3000 random divisions in the five integer types
+  of both signs, 4000 long double divisions, and 28 doubles at every conversion's edges (±0, the 32- and 64-bit bounds
+  either side, 2^63, 1.8e19, 3e19, ±inf, NaN) to each integer type. Natively, the output was the evaluator's
+  (3891 bytes, digest 7c2d82b6bdb5cdec). main's steps fell from num.int 43000 and num.conv 100 (HEAD's emitter, 20:29:50,
+  the same output) to num.int 16596 and num.conv 0.
+- **The control** `emit --wdiv-nosign` (the signed results left unsigned): V at status 25 against 109.
+
+What is left, largest first:
+
+- core.call 384: ldh's 322 calls (a long double parameter: no native entry, §16), main's 35 first calls and externs, and
+  ldround's 24 (ldh's).
+- num.int 101: dvs's 90 large divisions, ldops's 6 x87 slow paths, wides's 3, ctl's 1 and bigs's 1.
+- num.conv 7: wides's 6 and fcalls's 1, conversions that are not exact.
+- num.cmp 5: long double compares with an infinity or a NaN.
+
+The next kind to take is the calls with a wide parameter (CR12-P36).
+
+### 19.3 The proofs
+
+On this branch's final tree (arm64, this host; GOMAXPROCS 4):
+
+- `bin/core-kernel native-sample`: 82 judged, 0 failed (20:41:30 to 20:43:56 UTC; again on the final tree, 21:07:03 to
+  21:09:36). HEAD's snapshot (`git archive` of
+  fef1ca195 with its flatrun, 20:49:28 to 20:52:13) judged 76. Its one failure there was the GC probe's row, the timing row
+  that fails under load: a 2.95 s GC without the poll against 1.22 s with it, and here every process ran on 4 cores beside
+  another agent's run. The six new rows are J's and V's runs, `setjmp`, `dvs`, and the controls `sj-after` and
+  `wdiv-nosign`. The rows `floats`, `wides` and `ldops` now require the conversions and division natively.
+- `native-sample --isa amd64 --decode-only`: 36 judged before (HEAD's snapshot, 20:37:22) and after (20:46:03); its
+  native-sample 43 → 47 functions (the sample's sjs, sjleaf, sjthrow and dvs), 915 → 1082 resume offsets (sjs's two
+  capture entries among them, each at an instruction's start), the templates' test unchanged (253 sites, 882 forms).
+- `native-sample --isa arm64 --decode-only`: 31 judged before (20:35:37) and after (20:47:07); the templates' test 552 →
+  632 sites (the division and conversion templates), the whitelist's 83 names unchanged (no new instruction kind).
+- check: 10 samples, 2 pairs, 46 controls; enc: 62 checks; flat-sample 5; flat-compile-sample 4; c-sample 20;
+  cstruct-sample 13 rows (21:03:22 to 21:03:48 UTC), 0 failed in each. native-sample.c regenerates its .nodes and .core
+  byte for byte (`CI_NO_MUSL=1 bin/ci nodes`, then `arbace.kernel.cstruct/flat-text`), as fef1ca195's did.
+- `native --cstruct --corpus ci-run` (§19.1): 23 as the evaluator; CR4a's steps 19 → 17 (16 products over 128 bits,
+  va_pack_len 1; its 2 divisions now templates), its refused unit 1 → 0.
+
+### 19.4 Decisions (CR12-P32 to CR12-P36; none ruled; each carried as recommended)
+
+> **CR12-P32. setjmp and longjmp natively** (P22 and P30 revisited). (a) Refused by name, as before; (b) a refusal at the
+> call into native code when a setjmp is live above it; (c) native frames unwound by a saved SP/FP chain on a longjmp;
+> (d) a trampoline returning through each native frame; (e) the prompt's activation under ci.SjRun, re-entered at its
+> capture's offset, as built. (b) to (d) answer a problem that does not exist here: no native frame is on Go's stack when a
+> step raises the panic, and the arena's top is restored by its defer. **Recommendation: (e)**: two new pieces (an `sj` line
+> and SjRun around the run), and the prompt's semantics are ci's own. **Carried: (e).**
+
+> **CR12-P33. The division of the wide class's integers.** (a) Its step, as before; (b) templates on the magnitudes, a
+> divisor below 2^32 by three udivs, or a dividend below 2^64 by one, the rest the step, as built; (c) a full 128-by-128
+> division (normalization and Knuth's D, or 128 unrolled shift-subtract steps), no step but for zero. **Recommendation:
+> (b)**: every division in native-sample and CR4a has a small divisor, and the step stays exact for the rest. **Carried:
+> (b).**
+
+> **CR12-P34. Long double's division.** (a) Its step, as before; (b) the routine `xdiv`, crt's fast path with its two
+> Div64s as divlu, as built; (c) the same code inline at each site. **Recommendation: (b)**, as P25's routines.
+> **Carried: (b).**
+
+> **CR12-P35. A conversion to an integer out of fcvtzs's agreeing range** (arm64). (a) Its step, as before; (b) x86's
+> integer indefinite value inline, gcc's two steps for u64, as built. **Recommendation: (b)**: crt's cvtt64 and cvtt32 are
+> two constants and one subtraction. **Carried: (b).**
+
+> **CR12-P36. The calls of a function with a wide parameter** (the largest kind left, ldh's 322). (a) Their steps, as now;
+> (b) a natively called frame with its own wide area in the arena (the callee's stride, its parameters copied in by the
+> caller's templates); (c) the parameter passed in two integer registers for at most 128 bits, the area only for more.
+> **Recommendation: (b)** in a next slice: §16's rule that only the frame Go entered has wide registers becomes "every frame
+> has its area". **Carried: (a)** in this slice.
+
+### 19.5 What runs only on the main host (x86_64)
+
+The emitter's setjmp half is shared, so amd64 emits sjs natively too: its capture entries pass the boundary check (§19.3).
+Owed there:
+
+- `bin/core-kernel native-sample` on amd64: the rows `setjmp` and `control sj-after` and J's and V's runs. dvs and the W
+  case are the wide class's steps on amd64 (A13), so `dvs` accepts amd64's steps.
+- `native --cstruct --corpus ci-run`: signal-sync's prompt natively on amd64.
+- `native --only LIST8` and `native --only TORTURE62` on both ISAs: their long double programs now divide through `xdiv`
+  and their wide divisions take the templates on arm64. This host can run the arm64 side but did not, since those runs are
+  longer than this slice's budget.
