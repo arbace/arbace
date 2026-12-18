@@ -1,0 +1,87 @@
+#!/bin/bash
+# bin/core-kernel units c2j [sample | all | NS ...]: CR6 over c2j's output (queue 806; doc/core/SPEC.md §16.16,
+# arbace.kernel.c2ju). The namespaces are compiled by c2j on the tools' host as bin/lib/ci/c2j-check compiles ci's (their
+# units recorded with ARBACE_COMPILE and ARBACE_PREPARE, ARBACE_NO_AOT so that the host's compiled loaders record none, arbace.c2j.main/run over
+# their sources, no j2g and no Go build), then each namespace's files split per definition (a unit a top-level unit c2j
+# compiled), the units' text encoded and decoded (text <-> .aeb byte for byte), read again and linked: c2j's files byte for byte.
+# sample (the default, about a minute): arbace.set, arbace.walk, arbace.data, arbace.zip and arbace.core.protocols, then four
+# edits of arbace.set's union (its body; a line added inside it; an inner fn added; a constant added), each compiled again from
+# an overlay of the edited file and measured: union's unit alone moves (and the namespace's link), and c2j's files that changed
+# for contrast. all: every namespace the executable embeds but arbace.core (j2g's embed list; long: ask first). NS ...: those.
+# Work in .tmp/core-kernel/c2ju. Exit 1 on a failure.
+set -uo pipefail
+root=$(cd "$(dirname "$0")/../../.." && pwd)
+. "$root/bin/lib/tmpdir.bash"
+. "$root/bin/lib/tools.bash"
+. "$root/bin/lib/host.bash"
+work=$root/.tmp/core-kernel/c2ju
+mkdir -p "$work"
+quiet() { grep -v 'Reflection warning\|recur arg for primitive\|Auto-boxing'; }
+
+# compile OUT SRCPATH NS...: c2j over the namespaces into OUT/out (SRCPATH the source path, the checkout's or an overlay before it)
+compile() {
+  local w=$1 path=$2; shift 2
+  rm -rf "$w"; mkdir -p "$w"
+  cat > "$w/compile.ae" <<A
+(def nss (quote [$*]))
+(doseq [n nss] (try (require n) (catch Throwable e (println "aot: not loaded:" n (.getMessage e)))))
+(require (quote arbace.c2j.main))
+(let [want (set (map #(str (-> (str %) (.replace "." "/") (.replace "-" "_")) ".ae") nss))
+      srcs (vec (distinct (filter want (map #(aget ^objects % 0) (arbace.lang.Compiler\$AST/units)))))
+      r (arbace.c2j.main/run "$w/out" srcs)]
+  (println "aot:" (count (:compiled r)) "sources compiled," (:classes r) "classes;" (count (:failed r)) "failed")
+  (doseq [[s m] (:failed r)] (println "aot: not compiled:" s m))
+  (shutdown-agents)
+  (System/exit 0))
+A
+  local host; host=$(arbace_host_exe) || return 1
+  GOMEMLIMIT=${GOMEMLIMIT:-$("$root/bin/gate-policy" mem 3GiB)} GOGC=200 ARBACE_COMPILE=1 ARBACE_NO_AOT=1 ARBACE_NO_IMAGE=1 \
+    ARBACE_PATH_FIRST=1 ARBACE_PATH=$path ARBACE_AOT_ROOT=$root ARBACE_PREPARE=$w/compile.image "$host" "$w/compile.ae" > "$w/compile.log" 2>&1 \
+    || { tail -20 "$w/compile.log" >&2; echo "c2j-units: the compile failed ($w/compile.log)" >&2; return 1; }
+  grep '^aot:' "$w/compile.log"
+  ! grep -q '^aot: not compiled\|^aot: not loaded' "$w/compile.log"
+}
+
+check() { (cd "$root" && arbace_tool -m arbace.kernel.c2ju check "$root" "$1/out" "$1/${2:-units}") 2> >(quiet >&2); }
+moved() { (cd "$root" && arbace_tool -m arbace.kernel.c2ju moved "$1" "$2") 2> >(quiet >&2); }
+
+case ${1:-sample} in
+  sample)
+    nss="arbace.set arbace.walk arbace.data arbace.zip arbace.core.protocols"
+    fails=0
+    compile "$work/base" "$root" $nss && check "$work/base" && C2JU_RAW=1 check "$work/base" raw > /dev/null || fails=$((fails+1))
+    (cd "$root" && arbace_tool -m arbace.kernel.c2ju controls "$root" "$work/base/out" aot_arbace_set) 2> >(quiet >&2) || fails=$((fails+1))
+    # the edits: NAME FROM TO, each the first occurrence in arbace/set.ae (union's), each to move union's unit alone
+    while IFS='|' read -r name from to; do
+      d=$work/$name; rm -rf "$d"; mkdir -p "$d/src/arbace"
+      FROM=$from TO=$to perl -0pe 'BEGIN { ($t = $ENV{TO}) =~ s/\\n/\n/g } s/\Q$ENV{FROM}\E/$t/' "$root/arbace/set.ae" > "$d/src/arbace/set.ae"
+      if cmp -s "$root/arbace/set.ae" "$d/src/arbace/set.ae"; then echo "   FAIL edit $name: the edit changed nothing"; fails=$((fails+1)); continue; fi
+      compile "$d/c2j" "$d/src:$root" $nss > /dev/null && check "$d/c2j" > "$d/check.log" && C2JU_RAW=1 check "$d/c2j" raw >> "$d/check.log" \
+        || { cat "$d/check.log"; echo "   FAIL edit $name: not compiled or not checked"; fails=$((fails+1)); continue; }
+      files=$(cd "$work/base/out/arbace" && for f in *.ae; do cmp -s "$f" "$d/c2j/out/arbace/$f" || echo "$f"; done | wc -l)
+      moved "$work/base/units/keys.tsv" "$d/c2j/units/keys.tsv" > "$d/moved.txt"
+      moved "$work/base/raw/keys.tsv" "$d/c2j/raw/keys.tsv" > "$d/moved-raw.txt"
+      want='moved aot_arbace_set [c2j/unit "def arbace.set/union"]'
+      link='moved aot_arbace_set [c2j/link "aot_arbace_set"]'
+      got=$(grep '^   ' "$d/moved.txt" | sed 's/^ *//' | grep -vxF "$link")
+      if [ "$got" = "$want" ]; then ok="ok  "; else ok=FAIL; fails=$((fails+1)); fi
+      echo "   $ok edit $name: $(head -1 "$d/moved.txt"): $(echo "$got" | tr '\n' ';')$(grep -qxF "   $link" "$d/moved.txt" && echo ' (and the link)');" \
+           "without CR6-C2 to C5 (C2JU_RAW): $(head -1 "$d/moved-raw.txt" | sed 's/, new.*//'); c2j's files changed: $files"
+    done <<'E'
+body|(reduce conj s1 s2)|(reduce conj s2 s1)
+line|([] #{})|([] #{})\n
+inner-fn|(reduce conj s2 s1)|(reduce (fn [a b] (conj a b)) s2 s1)
+constant|([] #{})|([] #{:none})
+E
+    echo "core-kernel units c2j: sample, $fails failed"
+    [ $fails = 0 ] ;;
+  all)
+    nss=$(ARBACE_PATH=$root "$(arbace_host_exe)" -e '(require (quote arbace.j2g.embed) (quote arbace.string))
+(doseq [[p text] (sort (arbace.j2g.embed/sources "."))
+        :when (and (arbace.string/starts-with? p "arbace/") (arbace.string/ends-with? p ".ae") (re-find #"(?m)^\(ns( |$)" text))]
+  (println (-> (subs p 0 (- (count p) 3)) (arbace.string/replace "/" ".") (arbace.string/replace "_" "-"))))' | grep -vx 'arbace\.core' | tr '\n' ' ') \
+      || { echo "c2j-units: the embedded namespaces not listed" >&2; exit 1; }
+    compile "$work/all" "$root" $nss; c=$?
+    check "$work/all" && [ $c = 0 ] ;;
+  *) compile "$work/ns" "$root" "$@" && check "$work/ns" ;;
+esac
