@@ -6179,6 +6179,68 @@ version moved; stage 0 has no `arbace.kernel.corejrt-go`, so every run here stay
 - (b) The old step (the after region deferred, its signal dropped) kept for Clojure units, dc 5's for Java units.
 - *Recommended: (a).* clojure-sample's run on the twin (main host, item 4) shows it.
 
+### 24.12 Monitors that matter, and `:default I` from Java (queue 725, branch cr9b-monitor-725-1218 from 3882b1e5f, this host: arm64, stage 0, light runs)
+
+§24.8 found that no essential test depends on mutual exclusion, so the `monitor` control moved nothing. Six probes now do, in
+`test/core/kernel/java_probes` (package `p725`, Java forms written by hand, each class's comment giving its Java, as the VM has no
+javac tool executable to read Java; `MAIN.out` beside each is interp's output). They are probes, not essential tests: the
+essential list is a record and stays as it was.
+
+| probe | what a wrong monitor changes | interp, corejrt.ae | `ARBACE_CORE_CONTROL=monitor` on corejrt.ae (three runs) |
+|---|---|---|---|
+| `Counter`: two threads, 100000 each, `synchronized (lock) { n++; }`; `holdsLock` in a block | lost updates; holdsLock | `counter: 200000`, `holds: true` | 160563, 165987, 183511; `holds: false` |
+| `Handoff`: one slot, `put`/`take` synchronized with `wait`/`notifyAll`, 2000 values | wait and notify outside the monitor | `taken: 2000 sum: 2001000 in order: true` | IllegalMonitorStateException in both threads, `taken: 0`, status 97 |
+| `Reentrant`: synchronized `outer` calls synchronized `inner` and `synchronized (this) { inner(); }`, two threads, 50000 each | reentry; holdsLock in `inner`; lost updates | `reentrant: 200000 held: true` | 181795, 181476, 188119; `held: false` |
+| `StaticSync`: a static synchronized method against `synchronized (StaticSync.class)` | the method's lock is the class | `static: 200000` | 154022, 151562, 152561 |
+| `ThisVsMethod`: a synchronized method against `synchronized (o)` on the same object | the method's lock is `this` | `this: 200000` | 153425, 154263, 155841 |
+| `Dflt`: `case null, default` in a pattern, String and Integer switch, a bare default in the middle of an int switch | (§24.12, `:default I`) | the same 15 lines | — |
+
+Every probe's output on corejrt.ae equals interp's. The control is caught by all five monitor probes. corejrt.ae does not
+serialize threads: a Java thread is the host's thread (a goroutine, GOMAXPROCS 2 here), and the counts lost under the control
+show the regions interleave; `holdsLock` (Counter, Reentrant) and wait's IllegalMonitorStateException (Handoff) catch the
+control even where threads would not interleave. The census of the five: `:monitor` 5, `[:method :synchronized]` 6.
+
+**`:default I` from Java.** The converter (arbace/repr/java/convert.ae, `switch-arms`) writes a bare `default` as the switch's
+trailing default wherever Java put it (`case 1: ...; default: ...; case 3: ...` reaches the default region), and an arm labelled
+`case null, default` as the label `(nil :default)`, moved after the other arms. So `case null, default` is the one Java way to
+`scf.switch`'s `:default I`. `Dflt`'s census: `[:switch :pattern :default-index]` 3 (a String or Integer selector with a `null`
+label is a pattern switch), `[:switch :int :default-region]` 1; its 15 lines equal interp's.
+
+**The twin.** Read against corejrt.ae, its monitor needs no fix: `stMonitor` enters with jrt's MonitorEnter and defers
+MonitorExit, which runs on a panic (a throw) and on every signal out of the region; wait and notify are the world's calls into
+jrt's Object, as on corejrt.ae; a static synchronized method's lock is `core.const {:class}`, the twin's `javaClassConst` through
+the world's `class`, the object `synchronized (C.class)` locks. Nothing changed, so no type-check was run. The main host runs
+the probes on the twin, after `bin/core-kernel corejrt-build`:
+
+```
+p=$PWD/test/core/kernel/java_probes
+for m in Counter Handoff Reentrant StaticSync ThisVsMethod Dflt; do
+  for c in none monitor; do
+    ARBACE_CORE_CONTROL=$([ $c = none ] || echo $c) ARBACE_PATH=$p:$PWD JAVA_TOOL_OPTIONS=-Darbace.spec.skip-macros=true \
+      timeout 300 .tmp/core-corejrt/corejrtrun test/java/run.ae --core $PWD --load files $p p725.$m >.tmp/p725-$m-$c.out
+    echo "$m $c status $?"; [ $c = none ] && diff .tmp/p725-$m-$c.out $p/p725/$m.out && echo "$m equal"
+  done
+done
+```
+
+Every `none` run equal to its `.out` (status 0); every `monitor` run of the five monitor probes different (Handoff status 97);
+then the same with `ARBACE_CORE_TWIN=off` (corejrt.ae on the twin's executable).
+
+**DECISION CR9b-34: where the probes live and who runs them.**
+- (a) **Probes in test/core/kernel/java_probes, with their expected output, run by hand** (this section's commands), no step of
+  the gate.
+- (b) A java-check corpus of its own (`core-probes`): the probes read as tests, recorded in a check file of their own, and the
+  `monitor` control's moved verdicts recorded with the others' (`--control`).
+- (c) Added to the essential list: refused here, the list is a record.
+- *Recommended: (a)* until the twin runs them on the main host; then (b), so the control is checked as the others are.
+
+**DECISION CR9b-35: one `monitor` control or two.**
+- (a) **One control, as built:** both a `synchronized` block and a synchronized method lowered without the lock; every monitor
+  probe catches it.
+- (b) Two, each found apart: `monitor-block` (by reading, Counter, StaticSync and ThisVsMethod would catch it; Reentrant's block
+  is inside a synchronized method) and `monitor-method` (Handoff, Reentrant, StaticSync, ThisVsMethod).
+- *Recommended: (a);* (b) if a lowering of one ever diverges from the other's.
+
 ## 25. CR11: Go's round trip (slice 1, queue 708)
 
 Go is CR11's third crop. Its first slice is the round trip (CR11-3 (a)) of the checked Go forms: each program of goi's corpus
