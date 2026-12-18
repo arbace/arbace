@@ -1300,3 +1300,148 @@ publishes later (its members published again, SA90 (b)) is called once ClearRefl
       (ClearReflectionCaches)
       (when [got (testInvoke765 m o 0)] (!= got "the class's own, published since")
         (.Errorf t "after ClearReflectionCaches: %s, want the class's own, published since" got)))))
+
+;; ---------------------------------------------------------------------------------------
+;; queue 801: 772b's M3 (a compiled class's abstract method, a proxy's slot, routed: CR9-76) and the interpreter's calls of a
+;; resolved method (InvokeDirect, InvokeTypedCall and the typed invokers, which call invokers without Method.invoke: CR9-78).
+
+(go/type testW801
+  "testW801 is the Go interface of a compiled abstract class W (as j2g's W_I), which a proxy of W's DynSub_W has.\n"
+  (interface Object_I (Flush__V [])))
+
+(go/type testSub801
+  "testSub801 is an object of a proxy of W (as j2g's DynSub_W): W's Go methods, its flush the proxy's slot; not the Go type
+of the interface F it implements nominally (an AOT package's).\n"
+  (struct testDyn765))
+(go/method Flush__V [^{:tag (* testSub801)} t] (set! testLog765 (append testLog765 "the proxy's slot")))
+
+(go/func TestMethodInvokeDynAbstract
+  "TestMethodInvokeDynAbstract: queue 801, 772b's M3. (proxy [W F] [] (flush [] ...)), W a compiled abstract class whose
+flush is abstract (its invoker W's virtual one, the Go assertion to W_I), F an interface outside the closed world declaring
+flush: the proxy lists no flush (a slot), so W's abstract member is the class's; Method.invoke of F.flush on the proxy calls
+it, which reaches the slot. The negative control: the same class made at run time (an interpreted abstract class, no Go
+type of its own) keeps the interface's member.\n"
+  [^{:tag (* testing/T)} t]
+  (let [f (Define (addr (lit ClassInfo :Name "test.F801" :Kind KindInterface
+                             :Modifiers (bit-or AccPublic AccInterface AccAbstract) :Go "arbace/jrt.F801")))
+        w (Define (addr (lit ClassInfo :Name "test.W801" :Kind KindClass :Modifiers (bit-or AccPublic AccAbstract)
+                             :Super Object_class :Go "arbace/jrt.testW801")))
+        w2 (DefineDynamic (addr (lit ClassInfo :Name "test.V801" :Kind KindClass :Modifiers (bit-or AccPublic AccAbstract)
+                                     :Super Object_class :Go "arbace/jrt.testDyn765 (an interpreted abstract class)")))
+        p (DefineDynamic (addr (lit ClassInfo :Name "test.P801" :Kind KindClass :Modifiers AccPublic :Super w
+                                    :Interfaces (lit (slice (* Class)) f) :Go "arbace/jrt.testSub801 (a proxy of W)")))
+        p2 (DefineDynamic (addr (lit ClassInfo :Name "test.Q801" :Kind KindClass :Modifiers AccPublic :Super w2
+                                     :Interfaces (lit (slice (* Class)) f) :Go "arbace/jrt.testDyn765 (a class of V)")))]
+    (set! (.-Methods (.Info f))
+          (lit (slice MethodInfo) (lit MethodInfo :Name "flush" :Return Prim_void :Modifiers (bit-or AccPublic AccAbstract)
+                                       :Invoke (testLogger765 "the interface's member"))))
+    (set! (.-Methods (.Info w))
+          (lit (slice MethodInfo) (lit MethodInfo :Name "flush" :Return Prim_void :Modifiers (bit-or AccPublic AccAbstract)
+                                       :Invoke (fn ^any [^any this ^{:tag (slice any)} args]
+                                                 (.Flush__V (assert testW801 this)) nil))))
+    (set! (.-Methods (.Info w2))
+          (lit (slice MethodInfo) (lit MethodInfo :Name "flush" :Return Prim_void :Modifiers (bit-or AccPublic AccAbstract)
+                                       :Invoke (testLogger765 "V's abstract member"))))
+    (let [o (addr (lit testSub801 :testDyn765 (lit testDyn765 :cls p :ifaces (lit (map (* Class) bool) [f true]))))
+          o2 (addr (lit testDyn765 :cls p2 :ifaces (lit (map (* Class) bool) [f true])))
+          m (.GetMethod_String_Class1__Method f (Str "flush") nil)]
+      (.MarkDynamic o)
+      (.MarkDynamic o2)
+      (when [got (testInvoke765 m o 0)] (!= got "the proxy's slot")
+        (.Errorf t "Method.invoke of F.flush on a proxy of W: %s, want the proxy's slot" got))
+      (when [got (testInvoke765 m o2 0)] (!= got "the interface's member")
+        (.Errorf t "Method.invoke of F.flush on an object of V (made at run time): %s, want the interface's member" got)))))
+
+(go/type testSize801
+  "testSize801 is the Go interface of an interface outside the closed world with long size() and long add(long).\n"
+  (interface Object_I (Size__J ^int64 []) (Add_J__J ^int64 [^int64 j])))
+
+(go/type testAot801 "testAot801 is an object of a compiled class implementing it.\n" (struct testAot765))
+(go/method Size__J ^int64 [^{:tag (* testAot801)} t] (set! testLog765 (append testLog765 "the compiled class's")) 5)
+(go/method Add_J__J ^int64 [^{:tag (* testAot801)} t ^int64 j]
+  (set! testLog765 (append testLog765 "the compiled class's"))
+  (+ 2 j))
+
+(go/func testRun801 "testRun801 is f's result on x, 0 with \"a panic\" logged when it panics.\n"
+  ^int64 [^{:tag (func [any] [int64])} f ^any x]
+  (defer ((fn [] (when (!= (recover) nil) (set! testLog765 (append testLog765 "a panic"))))))
+  (f x))
+
+(go/func TestEvaluatorInvokeDyn
+  "TestEvaluatorInvokeDyn: queue 801, CR9-78. The interpreter's calls of a resolved interface method, which call invokers
+without Method.invoke: InvokeDirect (Invoke), InvokeTyped0 (InvokeTypedCall: Disp), InvokeTypedJ0 and J1 (typedReady:
+TDisp) and the planned InvokeTypedFJ0 and FJ1 (TDisp), on an object of a class made at run time with a size and an add of its
+own, call the class's method with the arguments converted, as Method.invoke does; on a compiled class's object (the negative
+control) each takes the interface's invoker as before (Invoke, Disp, TDisp).\n"
+  [^{:tag (* testing/T)} t]
+  (let [i (Define (addr (lit ClassInfo :Name "test.I801" :Kind KindInterface
+                             :Modifiers (bit-or AccPublic AccInterface AccAbstract) :Go "arbace/jrt.testSize801")))
+        c (DefineDynamic (addr (lit ClassInfo :Name "test.C801" :Kind KindClass :Modifiers AccPublic :Super Object_class
+                                    :Interfaces (lit (slice (* Class)) i) :Go "arbace/jrt.testDyn765 (a reify)")))
+        a (Define (addr (lit ClassInfo :Name "test.A801" :Kind KindClass :Modifiers AccPublic :Super Object_class
+                             :Interfaces (lit (slice (* Class)) i) :Go "arbace/jrt.testAot801")))
+        size (fn ^int64 [^string via ^any this]
+               (set! testLog765 (append testLog765 via))
+               (.Size__J (assert testSize801 this)))
+        add (fn ^int64 [^string via ^any this ^int64 j]
+              (set! testLog765 (append testLog765 via))
+              (.Add_J__J (assert testSize801 this) j))]
+    (set! (.-Methods (.Info i))
+          (lit (slice MethodInfo)
+               (lit MethodInfo :Name "size" :Return Prim_long :Modifiers (bit-or AccPublic AccAbstract)
+                    :Invoke (fn ^any [^any this ^{:tag (slice any)} args] (size "Invoke" this))
+                    :Disp (fn ^any [^int32 k ^any this ^{:tag (slice any)} args] (size "Disp" this))
+                    :TDisp (fn [^int32 k ^any this ^int64 j0 ^int64 j1 ^int64 j2 ^float64 d0 ^float64 d1 ^float64 d2 ^any a0
+                                ^any a1 ^any a2]
+                             :results [int64 float64 any]
+                             (return (size "TDisp" this) 0.0 nil))
+                    :TRet \J)
+               (lit MethodInfo :Name "add" :Params (lit (slice (* Class)) Prim_long) :Return Prim_long
+                    :Modifiers (bit-or AccPublic AccAbstract)
+                    :Invoke (fn ^any [^any this ^{:tag (slice any)} args] (add "Invoke" this (assert int64 (aget args 0))))
+                    :Disp (fn ^any [^int32 k ^any this ^{:tag (slice any)} args] (add "Disp" this (assert int64 (aget args 0))))
+                    :TDisp (fn [^int32 k ^any this ^int64 j0 ^int64 j1 ^int64 j2 ^float64 d0 ^float64 d1 ^float64 d2 ^any a0
+                                ^any a1 ^any a2]
+                             :results [int64 float64 any]
+                             (return (add "TDisp" this j0) 0.0 nil))
+                    :TRet \J)))
+    (set! (.-Methods (.Info c))
+          (lit (slice MethodInfo)
+               (lit MethodInfo :Name "size" :Return Prim_long :Modifiers AccPublic
+                    :Invoke (fn ^any [^any this ^{:tag (slice any)} args]
+                              (set! testLog765 (append testLog765 "the class's own")) (int64 7)))
+               (lit MethodInfo :Name "add" :Params (lit (slice (* Class)) Prim_long) :Return Prim_long :Modifiers AccPublic
+                    :Invoke (fn ^any [^any this ^{:tag (slice any)} args]
+                              (set! testLog765 (append testLog765 "the class's own")) (+ 4 (assert int64 (aget args 0)))))))
+    (let [o (addr (lit testDyn765 :cls c :ifaces (lit (map (* Class) bool) [i true])))
+          ao (addr (lit testAot801 :testAot765 (lit testAot765 :cls a)))
+          m (.GetMethod_String_Class1__Method i (Str "size") nil)
+          m2 (.GetMethod_String_Class1__Method i (Str "add") (RefArrayOf Class_class Prim_long))
+          calls (lit (slice (struct ^string name ^{:tag (func [any] [int64])} call ^string want))
+                     (lit _ "InvokeDirect"
+                          (fn ^int64 [^any x]
+                            (Compiler_Evaluator_RawJ_O__J_native
+                              (Compiler_Evaluator_InvokeDirect_Method_O_O1__O_native m x nil)))
+                          "Invoke")
+                     (lit _ "InvokeTyped0" (fn ^int64 [^any x] (Compiler_Evaluator_RawJ_O__J_native
+                                                                 (Compiler_Evaluator_InvokeTyped0_Method_O__O_native m x)))
+                          "Disp")
+                     (lit _ "InvokeTypedJ0" (fn ^int64 [^any x] (Compiler_Evaluator_InvokeTypedJ0_Method_O__J_native m x))
+                          "TDisp")
+                     (lit _ "InvokeTypedFJ0" (fn ^int64 [^any x] (Compiler_Evaluator_InvokeTypedFJ0_Method_O__J_native m x))
+                          "TDisp")
+                     (lit _ "InvokeTypedJ1" (fn ^int64 [^any x] (Compiler_Evaluator_InvokeTypedJ1_Method_O_O1_C_J_D_O__J_native
+                                                                  m2 x nil \J 3 0.0 nil))
+                          "TDisp")
+                     (lit _ "InvokeTypedFJ1" (fn ^int64 [^any x] (Compiler_Evaluator_InvokeTypedFJ1_Method_O_J_D_O__J_native
+                                                                   m2 x 3 0.0 nil))
+                          "TDisp"))]
+      (.MarkDynamic o)
+      (range [_ k calls]
+        (set! testLog765 nil)
+        (when [r (testRun801 (.-call k) o)] (or (!= r 7) (!= (strings/Join testLog765 ", ") "the class's own"))
+          (.Errorf t "%s on a C (made at run time): %d via %v, want 7 via the class's own" (.-name k) r testLog765))
+        (set! testLog765 nil)
+        (when [r (testRun801 (.-call k) ao)]
+              (or (!= r 5) (!= (strings/Join testLog765 ", ") (+ (.-want k) ", the compiled class's")))
+          (.Errorf t "%s on an A (compiled): %d via %v, want 5 via %s" (.-name k) r testLog765 (.-want k)))))))

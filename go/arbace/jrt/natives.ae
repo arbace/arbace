@@ -87,9 +87,7 @@ name, for stack traces, ends in (cut)).\n"
   "Compiler_AST_Dynamic_Class__Z_native is AST.dynamic: whether c is a class DefineDynamic made
 (a class made at run time).\n"
   ^bool [^{:tag (* Class)} c]
-  (.RLock registryMu)
-  (defer (.RUnlock registryMu))
-  (aget dynamicClasses c))
+  (dynamicClass c))
 
 (go/func Compiler_AOT_IsDyn_O__Z_native
   "Compiler_AOT_IsDyn_O__Z_native is AOT.isDyn: whether o, not nil, is an object of a class made
@@ -194,9 +192,10 @@ method (a hinted interop call; EVAL-NOTES.md, \"The suite's last failures\"), as
 arguments converted (convertArgs), the method called through its invoker, an exception it throws
 propagating as it is (Method.invoke wraps it in InvocationTargetException, which Reflector then
 unwraps), a primitive result boxed. A null receiver of an instance method is
-NullPointerException.\n"
+NullPointerException. An interface's method on an object of a class made at run time is the member
+Method.invoke calls (dynReceiver: the class's own method, CR9-54; queue 801, CR9-78).\n"
   ^any [^{:tag (* Method)} m ^any obj ^{:tag (* RefArray)} args]
-  (let [info (.-info m)]
+  (let [info (.dynReceiver m obj)]
     (when (and (== (bit-and (.-mods m) AccStatic) 0) (== obj nil))
       (panic (NPE)))
     (let [cargs (convertArgs (.-params m) args)]
@@ -299,11 +298,15 @@ invoker, as InvokeDirect's native does after converting a boxed array (the count
 InvokeTypedCount): a null receiver of an instance method NullPointerException; its result as the invoker
 returns it. java-speed-1129: a member table's method through the table's dispatch function directly
 (MethodInfo.Disp), without its closure; the errors made apart (InvokeTypedFail), so the call's own frame
-stays small.\n"
+stays small. An interface's method on an object of a class made at run time is the member Method.invoke
+calls (typedRouted, its invoker; queue 801, CR9-78).\n"
   ^any [^{:tag (* Method)} m ^any obj ^{:tag (slice any)} args]
   (let [info (.-info m)]
     (when (and (== (bit-and (.-mods m) AccStatic) 0) (== obj nil))
       (Compiler_Evaluator_InvokeTypedFail m 0 0))
+    (when (and (!= obj nil) (IsDynamic obj))
+      (when [r (typedRouted m obj)] (!= r nil)
+        (return ((.-Invoke r) obj args))))
     (when (!= (.-Disp info) nil)
       (return ((.-Disp info) (.-Index info) obj args)))
     (when (== (.-Invoke info) nil)
@@ -411,10 +414,13 @@ of m with three arguments, handed in the thread's array s, cleared after the cal
 (go/func typedReady
   "typedReady: whether method m's typed invoker serves a call on obj of n arguments whose result is
 wanted as kind k (J, D or L): its result is of that kind, it has n parameters, and obj is a receiver
-(not nil) unless m is static (the null receiver's NullPointerException is InvokeTypedCall's).\n"
+(not nil) unless m is static (the null receiver's NullPointerException is InvokeTypedCall's), and the
+call is m's own (typedRouted: an interface's method on an object of a class made at run time that
+dynReceiver sends elsewhere goes the boxed way, InvokeTypedCall's).\n"
   ^bool [^{:tag (* Method)} m ^any obj ^byte k ^int n]
   (and (== (.-TRet (.-info m)) k) (== (len (.-params m)) n)
-       (or (!= obj nil) (!= (bit-and (.-mods m) AccStatic) 0))))
+       (or (!= obj nil) (!= (bit-and (.-mods m) AccStatic) 0))
+       (or (== obj nil) (not (IsDynamic obj)) (== (typedRouted m obj) nil))))
 
 (go/func typedArgOK
   "typedArgOK: whether a typed argument (the char t of its type, the object a of a reference) goes to
@@ -578,10 +584,40 @@ method (the interpreter's nodes throw it first; InvokeTypedCall's).\n"
   (when (and (== obj nil) (== (bit-and (.-mods m) AccStatic) 0))
     (Compiler_Evaluator_InvokeTypedFail m 0 0)))
 
+(go/func typedRouted
+  "typedRouted is the member a call of m on obj takes instead of m's own, obj an object marked dynamic (the
+callers read the header's flag first, IsDynamic, inlined: a call on an object of the world costs that
+load): dynReceiver's choice, an interface's method on an object of a class made at run time its class's
+method (queue 801, CR9-78); nil when the call is m's own. m's typed invoker (TDisp) and Disp convert the
+receiver to the interface's Go type as its boxed one does; a routed member always has an invoker
+(dynReceiverOf's).\n"
+  ^{:tag (* MethodInfo)} [^{:tag (* Method)} m ^any obj]
+  (let [r (.dynReceiver m obj)]
+    (when (== r (.-info m))
+      (return nil))
+    r))
+
+(go/func typedRouteCall
+  "typedRouteCall is a planned typed call of m on obj (its arguments a long j, a double d or an object a
+by its parameters' kinds, as TypedPlan planned them) through routed member r's invoker (typedRouted),
+its result as the invoker returns it.\n"
+  ^any [^{:tag (* Method)} m ^{:tag (* MethodInfo)} r ^any obj ^{:tag (slice int64)} js ^{:tag (slice float64)} ds
+        ^{:tag (slice any)} as]
+  (let [args (make (slice any) (len (.-params m)))]
+    (range [i p (.-params m)]
+      (let [t (conv uint16 \L)]
+        (when (!= (.-desc p) 0)
+          (set! t (conv uint16 (.-desc p))))
+        (aset args i (Compiler_Evaluator_InvokeTypedArg p t (aget js i) (aget ds i) (aget as i)))))
+    ((.-Invoke r) obj args)))
+
 (go/func Compiler_Evaluator_InvokeTypedFJ0_Method_O__J_native
   "Compiler_Evaluator_InvokeTypedFJ0_Method_O__J_native is a planned typed call of m without arguments (TypedPlan).\n"
   ^int64 [^{:tag (* Method)} m ^any obj]
   (typedRecv m obj)
+  (when (and (!= obj nil) (IsDynamic obj))
+    (when [r (typedRouted m obj)] (!= r nil)
+      (return (Compiler_Evaluator_RawJ_O__J_native (typedRouteCall m r obj nil nil nil)))))
   (let [info (.-info m)
         (values j _ _) ((.-TDisp info) (.-Index info) obj 0 0 0 0.0 0.0 0.0 nil nil nil)]
     j))
@@ -591,6 +627,10 @@ method (the interpreter's nodes throw it first; InvokeTypedCall's).\n"
   ^int64 [^{:tag (* Method)} m ^any obj ^int64 j0 ^float64 d0 ^any a0]
   (typedRecv m obj)
   (typedRef (aget (.-params m) 0) a0)
+  (when (and (!= obj nil) (IsDynamic obj))
+    (when [r (typedRouted m obj)] (!= r nil)
+      (return (Compiler_Evaluator_RawJ_O__J_native
+                (typedRouteCall m r obj (lit (slice int64) j0) (lit (slice float64) d0) (lit (slice any) a0))))))
   (let [info (.-info m)
         (values j _ _) ((.-TDisp info) (.-Index info) obj j0 0 0 d0 0.0 0.0 a0 nil nil)]
     j))
@@ -602,6 +642,10 @@ method (the interpreter's nodes throw it first; InvokeTypedCall's).\n"
   (typedRecv m obj)
   (typedRef (aget (.-params m) 0) a0)
   (typedRef (aget (.-params m) 1) a1)
+  (when (and (!= obj nil) (IsDynamic obj))
+    (when [r (typedRouted m obj)] (!= r nil)
+      (return (Compiler_Evaluator_RawJ_O__J_native
+                (typedRouteCall m r obj (lit (slice int64) j0 j1) (lit (slice float64) d0 d1) (lit (slice any) a0 a1))))))
   (let [info (.-info m)
         (values j _ _) ((.-TDisp info) (.-Index info) obj j0 j1 0 d0 d1 0.0 a0 a1 nil)]
     j))
@@ -615,6 +659,11 @@ arguments (TypedPlan).\n"
   (typedRef (aget (.-params m) 0) a0)
   (typedRef (aget (.-params m) 1) a1)
   (typedRef (aget (.-params m) 2) a2)
+  (when (and (!= obj nil) (IsDynamic obj))
+    (when [r (typedRouted m obj)] (!= r nil)
+      (return (Compiler_Evaluator_RawJ_O__J_native
+                (typedRouteCall m r obj (lit (slice int64) j0 j1 j2) (lit (slice float64) d0 d1 d2)
+                                (lit (slice any) a0 a1 a2))))))
   (let [info (.-info m)
         (values j _ _) ((.-TDisp info) (.-Index info) obj j0 j1 j2 d0 d1 d2 a0 a1 a2)]
     j))
@@ -623,6 +672,9 @@ arguments (TypedPlan).\n"
   "Compiler_Evaluator_InvokeTypedFD0_Method_O__D_native is a planned typed call of m without arguments (TypedPlan).\n"
   ^float64 [^{:tag (* Method)} m ^any obj]
   (typedRecv m obj)
+  (when (and (!= obj nil) (IsDynamic obj))
+    (when [r (typedRouted m obj)] (!= r nil)
+      (return (Compiler_Evaluator_RawD_O__D_native (typedRouteCall m r obj nil nil nil)))))
   (let [info (.-info m)
         (values _ j _) ((.-TDisp info) (.-Index info) obj 0 0 0 0.0 0.0 0.0 nil nil nil)]
     j))
@@ -632,6 +684,10 @@ arguments (TypedPlan).\n"
   ^float64 [^{:tag (* Method)} m ^any obj ^int64 j0 ^float64 d0 ^any a0]
   (typedRecv m obj)
   (typedRef (aget (.-params m) 0) a0)
+  (when (and (!= obj nil) (IsDynamic obj))
+    (when [r (typedRouted m obj)] (!= r nil)
+      (return (Compiler_Evaluator_RawD_O__D_native
+                (typedRouteCall m r obj (lit (slice int64) j0) (lit (slice float64) d0) (lit (slice any) a0))))))
   (let [info (.-info m)
         (values _ j _) ((.-TDisp info) (.-Index info) obj j0 0 0 d0 0.0 0.0 a0 nil nil)]
     j))
@@ -643,6 +699,10 @@ arguments (TypedPlan).\n"
   (typedRecv m obj)
   (typedRef (aget (.-params m) 0) a0)
   (typedRef (aget (.-params m) 1) a1)
+  (when (and (!= obj nil) (IsDynamic obj))
+    (when [r (typedRouted m obj)] (!= r nil)
+      (return (Compiler_Evaluator_RawD_O__D_native
+                (typedRouteCall m r obj (lit (slice int64) j0 j1) (lit (slice float64) d0 d1) (lit (slice any) a0 a1))))))
   (let [info (.-info m)
         (values _ j _) ((.-TDisp info) (.-Index info) obj j0 j1 0 d0 d1 0.0 a0 a1 nil)]
     j))
@@ -656,6 +716,11 @@ arguments (TypedPlan).\n"
   (typedRef (aget (.-params m) 0) a0)
   (typedRef (aget (.-params m) 1) a1)
   (typedRef (aget (.-params m) 2) a2)
+  (when (and (!= obj nil) (IsDynamic obj))
+    (when [r (typedRouted m obj)] (!= r nil)
+      (return (Compiler_Evaluator_RawD_O__D_native
+                (typedRouteCall m r obj (lit (slice int64) j0 j1 j2) (lit (slice float64) d0 d1 d2)
+                                (lit (slice any) a0 a1 a2))))))
   (let [info (.-info m)
         (values _ j _) ((.-TDisp info) (.-Index info) obj j0 j1 j2 d0 d1 d2 a0 a1 a2)]
     j))
