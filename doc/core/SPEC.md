@@ -3293,7 +3293,8 @@ Found on the way, not the printer's: a Clojure namespace's units' keys depend on
 run's proof code was other than the second's, and 34 of Clojure's 571 units had other keys: 21 `[:counters]` units (CR6-P25:
 as designed, one a namespace that has one) and 13 regions, each a `defprotocol` (`arbace.core.protocols/CollReduce`,
 `arbace.data/Diff`, `arbace.reflect/Reflector`, ...). With the same proof code, the printer before and after gave equal keys
-(the table's row). The protocols' regions are CR6-P25's case again and are left for the review of CR6's managed units.
+(the table's row). The protocols' regions are CR6-P25's case again and are left for the review of CR6's managed units
+(found and fixed by queue 806: CR6-P29, §16.16).
 
 **CR6-Q3 as built** (`arbace/kernel/units.ae`: `internal-name`, `names`, `split`, `link`, `link-commands`). The node program
 writes an internal static's name `"[TU \"name\"]"`, TU its translation unit's number in the program (ci's builder: the key
@@ -3394,6 +3395,199 @@ static), unchanged (`bound`: 18 judged, 0 failed).
 - the gate's steps on these paths (`bin/gate --plan` names them): the core's units and enc steps, and C's flat path's;
 - CR6-Q-D4 for the user.
 
+
+### 16.16 c2j's units through the encoder (queue 806, branch cr6-c2j-units-806-1218 from d616e2668, this host: arm64, stage 0, `taskset -c 0-3`)
+
+The definition-hash survey (`doc/DEFINITION-HASH-SURVEY.md` on `definition-hash-survey-1218`, ruled by the user 2026-12-18:
+every DHS as recommended) sets the first scope: c2j's output for Arbace's own namespaces, keyed per definition, DHS7 (a) the
+key the SHA-256 of CR6's canonical unit encoding, (b) the printed text's until CR6's encoder covers c2j's trees. This section
+is that cover, and CR6-P25 again first.
+
+**CR6-P25 again: a definition's key that depended on load history.** 783's proof found 13 Clojure regions, each a
+`defprotocol`, whose keys moved when the process had loaded other code first (§16.15). The cause: `defprotocol` builds each
+method's dispatch fn under a name of gensym's, `G__5583`, so its closure's class is `arbace.core.protocols$fn__2$G__5583__8`.
+Gensym numbers from RT's `nextID`, the counter c2j's class names take theirs from (CR6-P17), so it is a process counter; but
+munits' recognizer took only the `__N` that ends a class name's segment (`fn__2`, `G__5583__8`'s `8`), so `5583` stayed in
+the unit. The fix (`arbace/kernel/munits.ae`, `cre`, `sre`, `class-counters`, `shift-class`): in a segment after a `$`, every
+`__N` that ends it or is followed by `__` is a counter, `G__M__K`'s `M` and `K` both; the unit's least is its base, in the
+counters' unit (CR6-P25 (a)), as before. The counters' unit itself still moves with the process: it is the process's record
+by CR6-P25 (a)'s design, and holds no definition.
+
+- **Probe** (scratch `core.p806`: `arbace.core.protocols` lowered in a fresh process, and again after 300 fns evaluated, RT's
+  counter moved as other code loaded first would): before, 5 regions moved (`CollReduce`, `InternalReduce`, `IKVReduce`,
+  `Datafiable`, `Navigable`) and the counters' unit; after, the counters' unit alone.
+- **Control** (`units managed sample`'s `counters-relowered`, made stricter): `test/core/kernel/munits/cr6/msample.ae` now
+  holds a protocol (`Sized`), and the control lowers `cr6.msample`, evaluates 64 fns (other code loaded), lowers it again, and
+  requires every key but the counters' unit's the same. On the base (munits.ae as at d616e2668, the sample with the protocol):
+  FAIL, `1 moved [["unit.clojure" "clojure" "cr6.msample" :region "cr6.msample/Sized"]]` (and `region-inserted` FAIL, the
+  protocol's region moving beside the shell); here: ok, 0 moved, `units managed sample` 36 judged, 0 failed.
+- **783's 13** (scratch `core.q806`: arbace.core.protocols, arbace.core.reducers, arbace.data, arbace.java.io and
+  arbace.reflect lowered after 0 and after 300 fns evaluated, 152 units; "before" with d616e2668's munits.ae loaded over the
+  checkout's): before, the 13 regions moved (`CollReduce`, `Datafiable`, `IKVReduce`, `InternalReduce`, `Navigable`,
+  `CollFold`, `Diff`, `EqualityPartition`, `Coercions`, `IOFactory`, `ClassResolver`, `Reflector`, `TypeReference`) and the
+  5 counters' units; after, the 5 counters' units alone.
+
+**DECISION CR6-P29: gensym's counters in a class's name (CR6-P25 again).**
+- (a) **Every `__N` of a class name's segment that ends it or is followed by `__`** (built): one more shape of the counter
+  CR6-P17 already takes out, no dialect change (the units' text never held a base).
+- (b) Each namespace lowered in an id space of its own (`RT/ID_SPACE` seeded from its name, as c2j's build seeds a source's,
+  SA143): the counters' unit would not move with the process either; but the lowering's analysis defines classes
+  (`Compiler$Dyn/defineClass`), and a namespace lowered twice in one process (the controls, a REPL) would define its classes'
+  names twice.
+- (c) As P25 left it: the key of a definition depends on what the process loaded (DHS1 (a) broken).
+- *Recommended and taken: (a)*; (b) if the counters' unit should be the program's too.
+
+**c2j's units as built** (`arbace/kernel/c2ju.ae`, `arbace.kernel.c2ju`; `bin/core-kernel units c2j [sample | all | NS ...]`,
+`bin/lib/core/c2j-units`). c2j's tree (`arbace.c2j.main/run`'s, compiled on stage 0 as `bin/ci c2j-check` compiles ci's:
+`ARBACE_COMPILE`, `ARBACE_PREPARE`, `ARBACE_NO_AOT`) is read a namespace at a time (`packages.edn`: its sources' loaders
+`aot_X__init.ae`, its holder `aot_X.ae` with its continuations `aot_X.K.ae`, its interfaces' and types' files), each file's
+class by the Clojure reader without positions (c2j's own `^{:line N}` stays metadata). A unit is a top-level unit c2j
+compiled (`Compiler$AST/units`, DHS2 (a)):
+
+- its loader method `unitK` (in the loader, or in a split loader's part, SA210), named `unit` in the unit;
+- the holder's member classes its method makes (`(new arbace.set$union)`, `(new arbace.set$eval1726000004$...)`): each made
+  by one method, the first, with every class nested in it (CR6-C1);
+- the values of the constants they read: c2j's pool (`Compiler$AOT/pool`'s text, `arbace.c2j.emit/pool-encode`'s format)
+  parsed into data, one tree an entry (`["v" "arbace.core" "conj"]`, `["M" ["m" [...]] ...]`, the shared keywords' and symbols'
+  references resolved), `:lconsts` the loader's, `:hconsts` the holder's, a split loader's alias followed to the part whose
+  pool holds it.
+
+Written `(c2j/unit NAME {:lconsts [..] :hconsts [..]} METHOD CLASS ...)`; a file of the namespace no unit takes (an interface,
+a deftype's class) `(c2j/file FILE FORM)`, a file the Java forms compiler wrote (`aot_jf_*.ae`: one in the 230
+namespaces, arbace.repr.llvm.verify's) `(c2j/text FILE TEXT)`; last the namespace's link `(c2j/link PACKAGE {...})`. The units' text is Java
+forms, encoded by CR6's encoder as a crop's forms file (each top-level form a unit, dialect `java-forms`, the text's layer
+kept): **its by-name keys are the units' keys** (`UNITS/keys.tsv`), DHS7 (a).
+
+What makes a unit's output depend on other units is taken out of the unit and into the link, each a unit's own from its
+least, the link holding the base (CR6-C2 to C5): the constants' numbers (`const-N`, numbered by first use across the class:
+a unit's from 0 in the order it reads them, the link mapping them back); the id space's counters (`fn__1726000009`,
+`eval1726000004`, the reader's `x__1726000033__auto__`, in symbols, strings, metadata and the constants' texts: every number
+of the source's slot, the slot found from the holder's class names; written U+E000 and the offset); the emitter's
+temporaries (`root-33`, `fncls__4`, `arg-36`: gsym's, numbered across their class; U+E001 and the offset); the source lines
+(metadata `:line`, `Compiler$AOT/at`'s, a constant map's `:line`). A text that already holds U+E000 or U+E001 is refused.
+The link holds the files' texts outside their class (the comment, `(in-ns 'arbace)`), the classes' skeletons (the units'
+places as markers, the pool's and the constants' fields, a split loader's parts and `load` methods), each unit's bases and
+constants' numbers, and the constants no unit reads (none met). **`link-package`** puts each unit back, its numbers by its
+bases, makes each pool's text again from the units' constants (the shared entries first as met, as `pool-fields` does), and
+prints each class as c2j prints it (`arbace.c2j.main/form-texts`, its continuations): **c2j's files byte for byte**.
+
+`check-package` judges a namespace: split; the units' text encoded, decoded, printed again (byte for byte) and the decoded
+units encoded again (the same bytes); the text read again and linked (every file of the namespace byte for byte).
+`controls` (on arbace.set): a constant's value changed (other bytes), two units swapped (refused: a constant read with two
+values), a unit dropped (refused), a unit's line base moved in the link (other bytes), a unit's constants' numbers reversed in
+the link (refused), a byte of a unit's section in the `.aeb` (refused: not its by-name key): each found.
+
+**Measured: the sample** (`bin/core-kernel units c2j`, the default: arbace.set, arbace.walk, arbace.data, arbace.zip and
+arbace.core.protocols; 76 s, peak 1.1 GB, with the edits and the controls): 5 namespaces, 162 units, 17 files, 472,948 bytes of c2j's text; the units' text
+519,314 bytes, `.aeb` 460,436 bytes; 0 failed. **One edit, one unit:** four edits of arbace.set's `union`, each compiled again
+from an overlay of the edited file (`ARBACE_PATH` the overlay first, so its id space is the same source's), keys compared
+(`c2ju moved`), against `C2JU_RAW=1`, the same split with CR6-C2 to C5 off:
+
+| edit of `union` | units moved | without C2 to C5 | c2j's files changed |
+|---|---|---|---|
+| its body (`(reduce conj s1 s2)` made `s2 s1`) | 1: union's | 1 | 1 (the holder) |
+| a line added inside it | 1: union's, and the link | 13 of 18 | 2 (the loader and the holder) |
+| an inner fn added (`(fn [a b] (conj a b))`) | 1: union's, and the link | 12 of 18 | 1 |
+| a constant added (`#{}` made `#{:none}`) | 1: union's, and the link | 13 of 18 | 1 |
+
+Each of the 174 units (162, the 7 files kept whole, the 5 links) other than union's kept its key. The link moves when the
+bases, the constants' numbers or the classes' order move (an edit that does neither, the body's, leaves it).
+
+**Measured: Arbace's namespaces** (every namespace the executable embeds, j2g's embed list, 230 but `arbace.core`, which
+the tools' host has loaded before any source is recorded; 2026-12-18 22:27 to 23:05 UTC). In one c2j process the 230 passed
+the 8 GiB cap (out of memory after 6 minutes, 6.3 GB in use), so they ran in 8 shards of about 29 namespaces (round robin
+over the list; `arbace.core.reducers`'s shard with `arbace.core.protocols` too, whose interfaces its reify implements), each
+`bin/core-kernel units c2j NS ...` (c2j, then the check on 2 jobs): 146 to 430 s a shard, 2,167 s in all, peak 6.2 GB.
+
+| | |
+|---|---:|
+| namespaces, byte for byte | **230 of 230** |
+| c2j's files, their text | 1,046 files, **200,467,782 bytes** |
+| units (c2j's top-level units) | **17,195** (+ 64 files kept whole, 1 Java forms compiler's file as text, 230 links: 17,490 keys, 17,259 distinct) |
+| their names | `def` 13,133, `declare` 2,231, `method` 121, `form` 1,710 (230 namespaces' first, 1,480 `[NAME K]`) |
+| the units' text | 205,274,961 bytes |
+| their `.aeb` | **157,214,325 bytes** (78% of c2j's text) |
+| constants no unit reads; classes no method makes (orphans) | 0; 0 |
+| the largest | `arbace.cpp.sema`: 1,111 units, 56 files, 21.9 MB, `.aeb` 16.8 MB, 303 s |
+
+The check's time is mostly CR6's encoder's (arbace.kernel.enc's own 1.8 MB: the units' text read 1.6 s, its layer 4.0 s,
+encoded 6.4 s, of about 17 s): 2,929 s summed over the namespaces.
+
+**What DHS7 still needs** (not built here):
+- **The key before the emission.** These keys are over c2j's output, the analysed unit compiled: they need c2j run, and they
+  move with c2j's emitter (DHS9 (a): c2j's code key beside them). DHS3 (a)'s key is over the analysed unit itself, the Expr tree
+  c2j reads (`Compiler$AST/node`), which CR9's lowering already turns into core forms per top-level form (`unit.clojure`'s
+  regions, §21): keying those regions by this encoder (§16.14's managed units, now load-independent, CR6-P29) is the shorter road.
+- **c2j per unit** (DH1, DH2): today c2j still compiles a namespace whole and the split is made after it. A store keyed by these
+  keys pays only when c2j emits one unit alone and the link assembles the namespace's files: the pools, the classes' order
+  and the loaders' parts are the link's whole-namespace step here already (`link-package`), so DH1's emission per unit could
+  write this text directly.
+- **References for content keys** (DHS4 (a)): the units' `:refs` are empty, so a unit's content key is its own. A caller's
+  output names its linked callees' classes, arities and speculation masks (F5, F6): its references are those callees' link
+  interfaces, and a macro's users its closure's (DHS4 (a), DHS8); neither graph is computed here.
+- **Stable ids from the source** (DHS2 (a), `(ns, kind, name)`): the names here come from the output (CR6-C6), and a unit that
+  binds no var and adds no method is `"form"`, taken again by its occurrence (`[NAME K]`), so inserting such a form renames
+  the later ones of the namespace (the ns form's four units, a top-level `do`, an `extend`).
+- **The files kept whole** (`c2j/file`: interfaces, deftypes' classes) keep their absolute lines and counters.
+- **The whole program in one c2j run** (one process, as the build's prepare, with `arbace.core`): out of memory at this host's
+  8 GiB cap. A shard's c2j run records the namespaces it loads, not all, so where c2j's output depends on the whole program
+  (direct linking's plan) a shard's may differ from the build's; the build's own tree is the main host's to split.
+
+**Decisions (CR6-C1 to CR6-C7), written for the user; what is built carries the recommended option:**
+
+**DECISION CR6-C1: a c2j unit's grain.**
+- (a) **A top-level unit c2j compiled: its loader method, the member classes it makes (nested ones inside), its constants'
+  values** (built).
+- (b) The namespace: c2j's grain today, its files' bytes; every edit moves it (the survey's 132 units a commit by namespace).
+- (c) A class: finer, but a unit's method and its classes move together in every edit measured, and a class alone has no
+  stable id (an anonymous fn's is a counter).
+- *Recommended: (a).*
+
+**DECISION CR6-C2: the constants.**
+- (a) **A unit's constants renumbered from 0, their values in the unit as data, the namespace's numbers in the link, the pool's
+  text made again at the link** (built).
+- (b) The pool's text kept in the link, the unit holding the numbers alone: a constant's value changed would move no unit (an
+  unsound key).
+- (c) c2j emits a pool per unit (DH1: c2j's output changed, an epoch).
+- *Recommended: (a)*, (c) with DH1.
+
+**DECISION CR6-C3: the id space's counters.**
+- (a) **A unit's from its least, the base in the link, marked U+E000 in the unit** (built).
+- (b) An id space per unit in c2j, seeded by its stable id (the survey's §4.3, SA143's `RT.ID_SPACE`; DH1, an epoch).
+- (c) Left: an inner fn added renumbers every later unit of the source (12 of arbace.set's 18).
+- *Recommended: (a) now*, (b) with DH1, which also gives the Go output its stability.
+
+**DECISION CR6-C4: the emitter's temporaries.** (a) **From their least, marked U+E001** (built); (b) gsym numbered per
+top-level class in c2j (DH1); (c) left. *Recommended: (a)*, (b) with DH1.
+
+**DECISION CR6-C5: the lines.** (a) **A unit's from its least (metadata, `Compiler$AOT/at`, a constant's `:line`), the base in
+the link** (built: DHS5 (a)'s positions out of the key); (b) c2j's lines relative, a base applied at the file's assembly (DH1);
+(c) left: a line added moves every later unit (13 of 18). *Recommended: (a)*, (b) with DH1. As CR6's L8 (§16.14): a user's
+map with a `:line` key in a constant shifts with the lines (stability only; exact both ways).
+
+**DECISION CR6-C6: a unit's name.**
+- (a) **What the method defines** (built): `"def NS/NAME"` (the first var it gives a root, `.bindRoot`), else `"method
+  NS/MULTI DISPATCH"` (an `.addMethod`), else `"declare NS/NAME"` (a var it gives metadata alone: `declare`, a `def` without a
+  value), else `"form"`; repeats `[NAME K]` (the encoder's). A `declare` and its `defn` are two names, so neither renames the
+  other.
+- (b) The source's top-level form's stable id (DHS2 (a)): read from the source, which needs each namespace's reader context
+  (its aliases, for `::a/k`), and a top-level form c2j splits into several units (`ns`, `do`) still needs an ordinal.
+- (c) The method's place `unitK`: renamed by any insertion before it.
+- *Recommended: (a) now*, (b) with DH1, which has the source's forms at hand.
+
+**DECISION CR6-C7: the encoding of c2j's units.**
+- (a) **Java forms, a crop's forms file of dialect `java-forms`** (built): c2j's own printing, metadata kept, the text's layer
+  for byte for byte; the pool's entries as tagged vectors in c2j's format's own tags.
+- (b) Kernel units (`unit.c2j` operations with the forms as attributes): the kernel's printer prints data without metadata
+  (`pr-data`), which c2j's forms need everywhere (tags, lines, modifiers).
+- (c) A dialect `c2j-pool` for the entries' tags, raised when `pool-encode`'s format changes (as CR6-P28 (b) for descriptors).
+- *Recommended: (a)*, (c) when the pool's format first changes. No dialect version is raised (`unit` stays 14).
+
+**For the main host:**
+- `bin/gate --audit core-units-c2j` (the new `:full` step, `test/gate/steps.edn`; its declaration is c-c2j's with the kernel's
+  and the sample's sources, not audited here), then the step;
+- `bin/heavy-lock bin/core-kernel units c2j all` (every embedded namespace in one c2j run, as the build's prepare: over 8 GiB, so not run here);
+- the decisions CR6-P29 and CR6-C1 to C7 for the user.
 
 ## 17. CR10: attachment, a crop's reader and printer over a pipe
 
