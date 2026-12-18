@@ -6479,8 +6479,9 @@ classed, none skipped; the gaps filled biggest first, one a commit, each with it
 **The read.** Committed Java forms exist for the 428 alone (test/java/forms), and this host has no javac tool executable. The
 native read does without it: `bin/java-check --levels core` with `JAVA_CHECK_CORE_READ=native` reads a test that has no
 committed forms by `arbace.repr.java read --no-javac` on stage 0 (`REPR_JAVA_PACK=1`: java.base's declarations from
-jdk/platform/java.base.decls; the other modules' from `REPR_JAVA_PLATFORM`), cached by the reader's hash, the platform, the
-options and the sources (`JAVA_CHECK_CORE_FORMS`, else `.tmp/java-check/forms-native`). A test whose read falls back to javac is
+jdk/platform/java.base.decls; the other modules' from `REPR_JAVA_PLATFORM`), cached by the reader's hash, the platform's path, the
+options and the sources (`JAVA_CHECK_CORE_FORMS`, else `.tmp/java-check/forms-native`); since review 776 (§24.15, M1) by the
+contents: the host executable's, the platform's class files' and the frameworks' source trees', and never `--record`ed (M2). A test whose read falls back to javac is
 the row `unread` (class `:read-failed`), never a skip; `native-all` reads the 428 that way too (the check of the read itself).
 Unset, a test without committed forms is `unread "no committed forms"`. The read was checked first: 24 essential tests read
 natively give forms byte for byte the committed ones and pass (the reader's hash 630123cb… is the provenance's). The other modules
@@ -6512,21 +6513,22 @@ ARBACE_MEM_GIB 8, one attempt: `JAVA_CHECK_ONCE=1` after s01; the times UTC, 202
 Each gap was rerun after its fix (g1 to g5, below), and the slices' unread tests of s01 to s05 not in the native read's record
 again with the platform (s11).
 
-**The whole set.** The 2932 by the slices' last rows (a test rerun after a gap's fix counted at its rerun), and the 428 essential
-ones from their committed forms at the end:
+**The whole set.** The 2932 by the slices' last rows (a test rerun after a gap's fix counted at its rerun; review 776's reruns,
+§24.15, counted the same), and the 428 essential ones from their committed forms at the end; each class by its evidence
+(§24.15, M3), not by lists of ids:
 
 | | tests | |
 |---|---|---|
-| **pass** | **2870** | the 428 and 2442 of the 2932 |
-| timeout, interp passing (CR9b-37) | 228 | at 100 s of CPU 60, at 50 s 17, at 10 s 151 (hotspot 206, jdk 22) |
-| the record a non-pass (interp's row) | 65 | fail 32, timeout 20, load-failed 10, differ 3 |
-| a tool test: javac's tool (harness) | 57 | langtools 41, jdk 16 (the XML and javax.tools tests): the main host's texe |
+| **pass** | **2870** | the 428 and 2442 of the 2932 (t05973's forms unattested: the native read's record for it is `:unread`, L5) |
+| timeout, interp passing (CR9b-37) | 228 | 61 at 100 s of CPU (`--timeout 20`: 5 x 20 s), 17 at 50 s, 151 at 10 s (s14's rows say "timeout 2 s", limited's TMO); hotspot 206, jdk 22 |
+| the record a non-pass (interp's row) | 62 | 57 the core's row interp's (fail 27, timeout 18, load-failed 10, differ 2), and 5 whose row is not the record's but interp's on stage 0, the same forms: t03295 t04543 t05052 (fail), t05793 t07728 (timeout) |
+| a tool test: javac's tool (harness) | 58 | langtools 41, jdk 17 (the XML and javax.tools tests): the main host's texe |
 | not run to an end: the slow tier | 43 | (s15) |
-| stage 0's world: interp on stage 0 fails the same | 42 | jls 26 (classes the world gained after q620's stage 0: java.io.Serial, VarHandle$AccessMode, the chronologies, the module classes, ...), jdk 16 (ModuleDescriptor, ModuleLayer.boot, the stream tests' TestNG reflection, java.class.version, Proxy's loader, a certificate expired since the record, ...) |
-| unread: the native read sends it to javac | 30 | every one a row of the native read's record that is not a pass (check-nread.edn) |
-| frames: the core's stack frames (CR9b-42) | 14 | |
-| reads its class files (harness) | 10 | |
-| memory: over the 8 GiB cap here | 1 | t05445 HugeToString (a 4 GiB block) |
+| stage 0's world: interp on stage 0 the same | 43 | jls 26 (classes the world gained after q620's stage 0: java.io.Serial, VarHandle$AccessMode, the chronologies, the module classes, ...), jdk 17 (ModuleDescriptor, ModuleLayer.boot, the stream tests' TestNG reflection, java.class.version, Proxy's loader, a certificate expired since the record, t05445's 4 GiB block over the 8 GiB cap, ...) |
+| unread: the native read sends it to javac | 31 | every one a row of the native read's record that is not a pass (check-nread.edn) |
+| frames: the core's stack frames (CR9b-42) | 13 | |
+| reads its class files (harness) | 11 | |
+| core recursion depth (CR9b-44) | 1 | t04614 (H1, §24.15) |
 | core-refused | **0** | |
 | **total** | **3360** | |
 
@@ -6546,26 +6548,29 @@ None of the five changes corejrt.ae, an operation or a table: they are arbace.ke
 hands the evaluator. The twin (go/arbace/corejrt) calls the same world functions as IFns (§24.9, item 3), so it needs none of
 them in Go; its runs are the main host's (below).
 
-**The classes left**, none of them a gap of the lowering found here:
-- *Stage 0's world* (42): t04608 t04681 t04723 t04833 t04876 t05627 t05790 t05795 t05799 t05801 t08202 t08207 t08392 t08393
-  t08394 t08395 t08759 t08760 t08761 t08762 t08763 t08767 t08768 t08769 t09152 t09153 t09154 t09155 t09156 t09162 t09545 t09546
-  t09552 t09553 t09936 t09937 t09938 t09939 t09940 t10323 t10706 t11089. Each was run at interp on stage 0 from the same forms
-  (.tmp/p738/interp1.sh) and fails there the same, but t05795 t05799 t05801 (t05790's cause, the same message) and t08207 (its
-  stdout on stage 0 interp's, byte for byte).
-- *Frames* (14): t04612 t04613 t04614 t04680 t04684 t04701 t04789 t04806 t04807 t04863 t05766 t06142 t06143 t07688: each
-  passes at interp on stage 0 (t04807 and t06143 by their siblings') and fails at `core` where a frame is read: a
-  caller-sensitive method's caller (getCallerClass, reflection's access check: t04863 and t07688 reach a private member),
-  StackWalker, a trace's lines, Logger's inferred caller, ThreadMXBean's locked frames.
-- *Unread* (30): t03453 t03454 t03456 t03457 t03458 t03567 t04725 t04729 t04733 t04829 t05677 t05947 t05951 t05971 t06087
-  t06120 t06127 t06158 t06175 t06247 t06249 t06250 t06251 t06252 t06253 t06280 t06282 t06309 t06373 t08324.
-- *Tool tests* (57) and *class files* (10): `bin/java-check`'s `tool_listed` and `classes_test`; tool tests now run at `core` on
-  javac's tool executable as at interp (242c32c8a), untested here.
+**The classes left**: one a gap of the core found here and not filled (core recursion depth, H1), the rest none of the
+lowering's. Each member's evidence is in §24.15 (M3): an interp-on-stage-0 row for every member of stage 0's world, frames,
+recursion depth and the record's five.
+- *Stage 0's world* (43): t04608 t04681 t04723 t04833 t04876 t05445 t05627 t05790 t05795 t05799 t05801 t08202 t08207 t08392
+  t08393 t08394 t08395 t08759 t08760 t08761 t08762 t08763 t08767 t08768 t08769 t09152 t09153 t09154 t09155 t09156 t09162 t09545
+  t09546 t09552 t09553 t09936 t09937 t09938 t09939 t09940 t10323 t10706 t11089: at interp on stage 0, the same forms, the same row.
+- *Frames* (13): t04612 t04613 t04680 t04684 t04701 t04789 t04806 t04807 t04863 t05766 t06142 t06143 t07688: each passes at
+  interp on stage 0 and fails at `core` where a frame is read: a caller-sensitive method's caller (getCallerClass, reflection's
+  access check: t04863 and t07688 reach a private member), StackWalker, a trace's lines, Logger's inferred caller,
+  ThreadMXBean's locked frames (t04789's failure is one of two: "MonitorInfo ... doesn't match" or an index -1 of an empty trace).
+- *Core recursion depth* (1): t04614 (MultiThreadStackWalk recurses 1000 Java calls): StackOverflowError at `core`, interp
+  passing on stage 0; §24.15, H1.
+- *Unread* (31): t03453 t03454 t03456 t03457 t03458 t03567 t04725 t04729 t04733 t04829 t04849 t05677 t05947 t05951 t05971
+  t06087 t06120 t06127 t06158 t06175 t06247 t06249 t06250 t06251 t06252 t06253 t06280 t06282 t06309 t06373 t08324.
+- *Tool tests* (58) and *class files* (11): `bin/java-check`'s `tool_listed` and `classes_test`; tool tests now run at `core` on
+  javac's tool executable as at interp (242c32c8a), untested here (L7: where the tool exists, a `core` run resolves its
+  `platform-dir` at the start, as interp's, so a missing platform stops the run).
 - *The slow tier* (43): t03352 t03372 t03445 t03448 t03449 t03450 t03451 t03452 t03459 t03480 t03513 t03516 t03626 t03627
   t03628 t03637 t03686 t03720 t03722 t03744 t03756 t03796 t03797 t03798 t03805 t03836 t03881 t03897 t03907 t03908 t03942 t04494
   t04620 t04656 t04819 t05123 t05214 t05291 t05704 t05714 t05716 t05718 t08163.
-- *The record's non-pass* (65): interp's row is not a pass; where `core`'s verdict differs from it (t03295 and t04543 load-failed
-  where interp fails: the core analyses every body before the run, interp's builders the ones called; t05793 and t07728 fail
-  where interp times out) it is no regression.
+- *The record's non-pass* (62 with the five): interp's row is not a pass and the core's row is interp's, on the record or on
+  stage 0 (t03295 and t04543 load-fail at interp on stage 0 too: `getSystemResourceAsStream` on a subclass and
+  `ClassLoader.resources` are stage 0's world, L1).
 
 **The main host's runs** (x86_64; none needs an Arbace build, java-check and arbace.kernel.java are scripts and tools'
 namespaces):
@@ -6574,13 +6579,16 @@ namespaces):
    `serial-refuse` on it, and the p738 probes (`Clone`, `Multi`, `Protected`, `PatLambda`, `Serial`) at `core` on it and on
    corejrt.ae (`ARBACE_CORE_TWIN=off`).
 2. The whole set at `core` with javac's read (`JAVA_CHECK_CORE_READ` unset fails a test without committed forms: on the main
-   host, the read is javac's tool's, or `native` with the pinned platform): first on the twin, the 228 timeouts and the slow tier
-   (43) above all; the tool tests (57) and class-file tests (10) on texe; the 30 the native read sends to javac.
-3. The stage 0 classes (42) and t05445 on the gate's executable, where the world is the record's.
+   host, the read is javac's tool's, or `native` with the pinned platform): first on the twin, the 228 timeouts (the 151 of
+   10 s of CPU at 100 s or more) and the slow tier (43) above all; the tool tests (58) and class-file tests (11) on texe; the
+   31 the native read sends to javac.
+3. Stage 0's world (43) on the gate's executable, where the world is the record's.
 4. Then check-core.edn's rows for the whole set and a class for each non-pass the twin keeps (CR9b-43).
 5. jrt's frames for the Java units' (CR9b-42), a Go change and a build.
+6. Review 776's (§24.15): p776's probes (Deep2, Deep3, DeepShape) and t04614 at `core` on the twin and on corejrt.ae
+   (`ARBACE_CORE_TWIN=off`) and at interp, and CR9b-44 when the user rules it; test/java/core-read-test.bash.
 
-### 24.14 Decisions phase 3 adds (CR9b-36 to CR9b-43), not taken: what is built carries the recommended option
+### 24.14 Decisions phase 3 adds (CR9b-36 to CR9b-44), not taken: what is built carries the recommended option
 
 **DECISION CR9b-36: how the whole set is read on a host with no javac tool.**
 - (a) **The native read on stage 0** (`JAVA_CHECK_CORE_READ=native`), java.base from the pack and the other modules from a
@@ -6588,8 +6596,9 @@ namespaces):
 - (b) Only on the main host, javac's tool reading every test as interp's level does: no VM slice of the whole set.
 - (c) The native read's forms committed for the whole set (as test/java/forms for the 428): 2932 more trees in git, a record of
   a reader that is not javac's.
-- *Recommended: (a)* here, the main host's runs (javac's read, the pinned platform) the record; the 29 tests the native read
-  sends to javac (the native read's record, check-nread.edn) run there.
+- *Recommended: (a)* here, the main host's runs (javac's read, the pinned platform) the record; the 31 tests the native read
+  sends to javac (the native read's record, check-nread.edn) run there. Since review 776 the read's forms are keyed by the
+  contents they come from and `--record` refuses them (§24.15, M1 and M2).
 
 **DECISION CR9b-37: a timeout at `core` on stage 0.**
 - (a) **Inconclusive, one attempt, its own class** (`timeout (interp passes)`): corejrt.ae is Clojure evaluated by stage 0's
@@ -6626,18 +6635,180 @@ namespaces):
 - (a) **Deferred to jrt, on the main host:** jrt's `stackFrames` hides interp's frames only, and a frame's line comes from interp's
   `Frame.line`; the core's frames are corejrt.ae's evaluator. A fix is jrt's (Go forms, a build): the core's evaluator frames
   hidden, each Java unit's frame named by its class and method and its line from the op's location. 13 tests wait on it
-  (caller-sensitive methods, StackWalker, Throwable's trace, Logger's caller, ThreadMXBean's locked frames).
+  (caller-sensitive methods, StackWalker, Throwable's trace, Logger's caller, ThreadMXBean's locked frames); t04614, once
+  counted here, is the core's recursion depth (CR9b-44).
 - (b) The core's evaluator pushing interp's Frame for each Java call (interp's own bookkeeping reused): no build, but the core
   then depends on interp's evaluator state, which CR9b's direction removes.
 - *Recommended: (a).*
 
 **DECISION CR9b-43: tests this host cannot judge.**
-- (a) **A class each, named here, the main host's to run:** tool tests (javac's tool, 57), class-file tests (10), tests whose
-  native read falls back to javac (29), tests stage 0's world fails at interp the same (42: stage 0 is older than the record's
-  executable, or the date), the memory cap (1).
+- (a) **A class each, named here, the main host's to run:** tool tests (javac's tool, 58), class-file tests (11), tests whose
+  native read falls back to javac (31), tests stage 0's world fails at interp the same (43: stage 0 is older than the record's
+  executable, the date, or the memory cap), each class by its evidence (§24.15, M3).
 - (b) Records of the VM's classes in check-core.edn now: a record must be the main host's (the gate's executable, the pinned
   platform).
 - *Recommended: (a).*
+
+**DECISION CR9b-44: the core's recursion depth (review 776's H1, §24.15), the user's to rule.**
+- (a) **Interp's depth on corejrt.ae:** a Java-call counter in corejrt.ae's call path that throws StackOverflowError at interp's
+  `Rt/MAX_DEPTH` (10000), and the Clojure evaluator's `Evaluator/MAX_DEPTH` raised above what those calls take (7 to 10
+  evaluated calls a Java call in the shapes measured, 3 more for each region a call sits in: 150,000 or more), so the Java
+  counter is reached first. Cost: an executable change (arbace/lang/Compiler.ae: an Arbace build, the fixpoint and the gate's
+  executable on the main host; stage 0 at the next seed); about 140 to 200 MB of frames and Go stack at 10000 Java frames on
+  stage 0 (14 to 19.5 KB a Java frame measured, under Go's 1 GB stack limit); every evaluated Clojure program's own depth limit
+  raised fifteenfold with it, a runaway recursion holding that much before its error. The twin's counter as (b)'s.
+- (b) **Keep the class "core recursion depth"** for corejrt.ae (t04614 today; Deep2, Deep3 and DeepShape its probes), its depth
+  the evaluator's (about 1000 to 1425 Java calls, by shape), and give the twin a Java-call counter at interp's 10000 (an int on
+  the thread's state in Go; the twin's Java calls are Go calls, whose stack overflow is fatal, so it needs one in any case):
+  the class is then corejrt.ae's alone, and a test past it is judged on the twin. Cost: no build now; corejrt.ae's depth stays
+  shape-dependent.
+- *Recommended: (b).* corejrt.ae is the reference evaluator on the tools' host, the twin the core's runtime; (a) costs a build
+  and widens every evaluated program's limit for one test of the set.
+
+### 24.15 Review 776 of queue 738: the recursion cap, the read's key, the classes' evidence (branch cr9b-phase3-738-1218 from 97af08d26, this host: arm64, stage 0, light runs)
+
+Review 776 (a non-author's, 2026-12-18) found no wrong result in the five fixes, and one class hiding a core-wrong result. Each
+finding, as fixed here or left:
+
+**H1: the core's recursion depth; t04614 out of the frames class.** t04614 (MultiThreadStackWalk, 1000 Java calls deep) fails at
+`core` with StackOverflowError and passes at interp on stage 0. The cause is a configured budget, not Go's stack running out:
+- arbace/lang/Compiler.ae's Clojure evaluator counts every call of an evaluated fn or method (`invokeFn`, `invokeMethod`: a Frame
+  pushed, `EvalState.depth` raised) and throws StackOverflowError past `Evaluator/MAX_DEPTH`, 10000 ("Go's stack overflow is
+  fatal", J2G-SPEC §10.5: the counter keeps it from coming). Interp's Java calls count on interp's own `Rt/MAX_DEPTH`, 10000.
+- corejrt.ae and arbace.kernel.java are evaluated Clojure on stage 0, and one Java call at `core` is several evaluated calls: the
+  world's call fn, cr9b-step's operation, then run-block, compile-op and dead-values-cleared for each region it sits in,
+  compile-java-fn, load-java-unit's and load-entries!' entry fns (a trace printed at `core` shows them between two Java frames).
+- The probe: test/core/kernel/java_probes/p776's DeepShape reads `EvalState.depth` by reflection at each call of Deep2's and
+  Deep3's shapes: 7 evaluated calls a Java call in Deep2's (a call as a statement), 10 in Deep3's (a call inside an expression),
+  31 at the first call; at interp 0. Hence (10000 − 31) / 7 = 1424 and Deep2's 1425 at `core`, (10000 − 31) / 10 = 997 and
+  Deep3's 997; interp's 9998 for both. p776's NAME.out (interp) and NAME.core.out (`core`) hold the outputs (13:00 UTC).
+  The review measured the same depth on 335e703a6's java.ae: the cap is older than 738.
+- The cost of interp's depth on corejrt.ae (CR9b-44 (a)): a scratch probe (.tmp/r776's DeepMem: VmRSS at Java depth 10 and N, in
+  a shape of 10 evaluated calls a call) measured 13.9 KB a Java frame at N = 200 and 19.5 KB at N = 900 at `core` (1.4 to 1.9 KB
+  an evaluated call: its Frame and the Go stack of the evaluator's walk under it), 0.3 KB at interp (N = 9900): about 140 to 200
+  MB at 10000 Java frames, under Go's 1 GB goroutine stack limit (overlay/go/runtime/proc.ae's maxstacksize). And
+  `Evaluator/MAX_DEPTH` is the executable's, every evaluated program's (an Arbace build).
+- t04614 is its own class, "core recursion depth" (§24.13), Deep2, Deep3 and DeepShape its probes; rerun at `core` (c1, below):
+  StackOverflowError again. CR9b-44 puts the choice to the user.
+
+**M1: the native read's key** held the platform's path, the frameworks' source paths and not the tools' host. Fixed (5cd54804e):
+the key holds the reader's sources, the host executable's content and REPR_JAVA_PLATFORM's class files' (`core_read_key`, once a
+run; `bin/java-check --core-read-key` prints it), each fwlib world's source tree by content and its frameworks.edn entry
+(`fw_key`), the options and the sources. test/java/core-read-test.bash checks it (12 checks: stable; moved by a platform class
+file and by the host; not by a non-class file nor by a tree of links to the same files; moved by a framework source).
+
+**M2: `--record` at `core` with a native read.** Fixed: refused, status 2, as `ARBACE_CORE_CONTROL` is. The control: 97af08d26's
+script ran `--levels core --record --only t99999` with `JAVA_CHECK_CORE_READ=native` to status 0 (a record written, of no test);
+5cd54804e's refuses it before any run (12:45 UTC; the check also in core-read-test.bash).
+
+**M3: the classes by evidence.** 97af08d26's tally (a scratch final.py) classed stage 0's world and the frames by lists of ids, and
+"the record a non-pass" before every other class, so a core-only failure could hide. The classing is now by evidence
+(.tmp/r776/classify.py on this host; its rules here):
+- the record a non-pass only when the core's row is interp's (verdict and first line, masked: hash codes, the work's paths, a
+  fn's number, a line of arbace.kernel.java, the bytes in use), on the record or on stage 0;
+- stage 0's world only when interp's row on stage 0 (the comparator: java-check's `core` level run without `--core`, the same
+  forms, harness and judge) is the core's;
+- the core-only classes (frames, core recursion depth) only for a test whose interp row on stage 0 is a pass, whose core row bears
+  the class's sign (depth: a StackOverflowError; frames: neither it nor an out of memory) and whose first line is the one its
+  evidence row names; any other non-pass a GAP, and a class the rows do not bear REJECTED.
+- The control: given 97af08d26's lists (`--old-frames`), the classing rejects t04614 from frames ("the core row does not bear
+  its sign"); final.py had classed it there. With the evidence it is "core recursion depth".
+- The evidence, one interp-on-stage-0 row for each member of stage 0's world, the frames, the depth and the record's five (i1:
+  12:46–12:48 UTC, 62 tests, interp on stage 0 from the same forms; the core row is the last, c1's for those rerun):
+
+| test | class | the core's row (masked) | interp's on stage 0 |
+|---|---|---|---|
+| t03295 | record | load-failed: No accessible static method getSystemResourceAsStream in compiler.c1.TestClass | the same |
+| t04543 | record | load-failed: No accessible method resources in java.lang.ClassLoader | the same |
+| t04608 | stage 0 | fail: java.lang.UnsupportedOperationException: java.lang.ModuleLayer.boot is not in  | the same |
+| t04612 | frames | fail: Unexpected exception:; caused by: java.lang.RuntimeException: Got class arbace | pass  |
+| t04613 | frames | fail: java.lang.RuntimeException: No reflection frame | pass  |
+| t04614 | depth | fail: java.lang.StackOverflowError | pass  |
+| t04680 | frames | fail: java.lang.RuntimeException: Bad e.callStack[0].getMethodName(): | pass  |
+| t04681 | stage 0 | fail: java.lang.Exception: Forgot to update java.class.version? | the same |
+| t04684 | frames | fail: java.lang.RuntimeException: Expected A in frame 37 but got invoke | pass  |
+| t04701 | frames | fail: java.lang.RuntimeException: Class: arbace.kernel.java$world_call$fn__N.invoke( | pass  |
+| t04723 | stage 0 | fail: java.lang.RuntimeException | the same |
+| t04789 | frames | fail: java.lang.RuntimeException: MonitorInfo java.lang.Object@H doesn't match. | pass  |
+| t04806 | frames | fail: java.lang.RuntimeException: Monitor not expectedt04806.LockingThread$Lock@H | pass  |
+| t04807 | frames | fail: java.lang.RuntimeException: Monitor not expectedt04807.SynchronizerLockingThre | pass  |
+| t04833 | stage 0 | load-failed: java.lang.ClassNotFoundException: java.lang.module.ModuleDescriptor | the same |
+| t04863 | frames | fail: java.lang.RuntimeException: Reflection access checks are disabled | pass  |
+| t04876 | stage 0 | fail: Test creating proxy class with the null class loader. | the same |
+| t05052 | record | load-failed: java.lang.ClassNotFoundException: com.sun.tools.javac.Main | the same |
+| t05445 | stage 0 | fail: runtime: out of memory: cannot allocate 4294967296-byte block (N in use) | the same |
+| t05627 | stage 0 | load-failed: No matching constructor of java/util/ResourceBundle$Control for argument types | the same |
+| t05766 | frames | fail: java.lang.RuntimeException: Bad class name: | pass  |
+| t05790 | stage 0 | fail: java.lang.RuntimeException: java.lang.reflect.InvocationTargetException; cause | the same |
+| t05793 | record | fail: java.lang.RuntimeException: java.lang.reflect.InvocationTargetException; cause | the same |
+| t05795 | stage 0 | fail: java.lang.RuntimeException: java.lang.reflect.InvocationTargetException; cause | the same |
+| t05799 | stage 0 | fail: java.lang.RuntimeException: java.lang.reflect.InvocationTargetException; cause | the same |
+| t05801 | stage 0 | fail: java.lang.RuntimeException: java.lang.reflect.InvocationTargetException; cause | the same |
+| t06142 | frames | fail: java.lang.RuntimeException: Incorrect line number expected: 14, got: 945; caus | pass  |
+| t06143 | frames | fail: java.lang.RuntimeException: Incorrect line number expected: 15, got: 522; caus | pass  |
+| t07688 | frames | fail: java.lang.Error: Unexpected access to ExternalSuper.priv_invoke | pass  |
+| t07728 | record | fail: runtime: out of memory: cannot allocate 17179869184-byte block (N in use) | the same |
+| t08202 | stage 0 | fail: ERROR: cert is expired but not in EXPIRY_EXC_ENTRIES | the same |
+| t08207 | stage 0 | differ: stdout differs (2839 bytes, the JDK's 2839): [ [   Version: V3   Subject: CN=A | the same |
+| t08392 | stage 0 | load-failed: java.lang.ClassNotFoundException: java.lang.module.ModuleDescriptor | the same |
+| t08393 | stage 0 | load-failed: java.lang.ClassNotFoundException: java.lang.module.ModuleDescriptor | the same |
+| t08394 | stage 0 | load-failed: java.lang.ClassNotFoundException: java.lang.module.ModuleDescriptor | the same |
+| t08395 | stage 0 | load-failed: java.lang.ClassNotFoundException: java.lang.module.ModuleDescriptor$Version | the same |
+| t08759 | stage 0 | load-failed: java.lang.ClassNotFoundException: java.io.CharConversionException | the same |
+| t08760 | stage 0 | load-failed: java.lang.ClassNotFoundException: java.io.Serial | the same |
+| t08761 | stage 0 | load-failed: No matching constructor of java/lang/ClassValue for argument types [] | the same |
+| t08762 | stage 0 | load-failed: No accessible static method invokeDefault in java.lang.reflect.InvocationHandl | the same |
+| t08763 | stage 0 | load-failed: java.lang.ClassNotFoundException: java.net.spi.InetAddressResolverProvider | the same |
+| t08767 | stage 0 | load-failed: java.lang.ClassNotFoundException: java.lang.module.InvalidModuleDescriptorExce | the same |
+| t08768 | stage 0 | load-failed: java.lang.ClassNotFoundException: java.lang.module.Configuration | the same |
+| t08769 | stage 0 | load-failed: java.lang.ClassNotFoundException: java.lang.module.Configuration | the same |
+| t09152 | stage 0 | load-failed: java.lang.ClassNotFoundException: java.time.chrono.HijrahChronology | the same |
+| t09153 | stage 0 | load-failed: java.lang.ClassNotFoundException: java.time.chrono.HijrahDate | the same |
+| t09154 | stage 0 | load-failed: java.lang.ClassNotFoundException: java.time.chrono.HijrahChronology | the same |
+| t09155 | stage 0 | load-failed: java.lang.ClassNotFoundException: java.time.chrono.JapaneseChronology | the same |
+| t09156 | stage 0 | load-failed: java.lang.ClassNotFoundException: java.time.chrono.MinguoChronology | the same |
+| t09162 | stage 0 | load-failed: java.lang.ClassNotFoundException: java.lang.runtime.ObjectMethods | the same |
+| t09545 | stage 0 | load-failed: java.lang.ClassNotFoundException: java.lang.invoke.VarHandle$AccessMode | the same |
+| t09546 | stage 0 | load-failed: java.lang.ClassNotFoundException: java.lang.invoke.ConstantBootstraps | the same |
+| t09552 | stage 0 | load-failed: java.lang.ClassNotFoundException: java.lang.invoke.VarHandle$AccessMode | the same |
+| t09553 | stage 0 | load-failed: java.lang.ClassNotFoundException: java.lang.invoke.VarHandle$AccessMode | the same |
+| t09936 | stage 0 | load-failed: No accessible constructor of java.util.concurrent.ForkJoinTask | the same |
+| t09937 | stage 0 | load-failed: No accessible method compareToFoldCase in java.lang.String | the same |
+| t09938 | stage 0 | load-failed: No accessible method getOwner in t09938.JB5Locks$Lock2 | the same |
+| t09939 | stage 0 | load-failed: No accessible method getParameterAnnotations in java.lang.reflect.Executable | the same |
+| t09940 | stage 0 | load-failed: No matching method join for argument types ["Ljava/time/Duration;"]; candidate | the same |
+| t10323 | stage 0 | load-failed: java.lang.ClassNotFoundException: javax.smartcardio.TerminalFactory | the same |
+| t10706 | stage 0 | fail: java.lang.NoSuchFieldException: builder | the same |
+| t11089 | stage 0 | fail: java.lang.NoSuchFieldException: currentState | the same |
+
+**The rows moved** by the rerun at `core` (c1: 19 tests, 12:50–12:59 UTC, 5cd54804e's script, the platform rebuilt and the
+forms read again under the new key: t04614, t03323 and the tests whose class changed) and by the classing:
+- t03323: its row was s01's `fail 143` (its second attempt killed by hand); now `timeout` (100 s of CPU): class timeout as before.
+- t04614: frames → core recursion depth (the row the same, StackOverflowError).
+- t04789: the row `fail` ArrayIndexOutOfBounds (index -1, s11) → `fail` "MonitorInfo ... doesn't match": frames both (the
+  thread's locked frames read either way).
+- t06393: `unread` (s04, before the platform) → `load-failed` com.sun.tools.javac.Main; class: the record a non-pass → a tool test.
+- t04849: the record a non-pass (differ) → unread (its core row is the read's, not a run's).
+- t05046: the record a non-pass (fail) → class files (its core row is a missing foo.jar, not interp's ClassNotFoundException).
+- t05445: memory → stage 0's world (interp on stage 0 the same out of memory under the 8 GiB cap).
+- The other 13 rows of c1 are the slices'. The passes are unchanged: 2870.
+
+**The lows.** L1 (t03295, t04543 are stage 0's world: their rows interp's on stage 0) and L2 (the counts: unread 31, frames 13,
+the `world-super` control's comment now naming t04418, f8ae4fc9e) are fixed in §24.13 and §24.14; L3 with M1. L4: the timeouts'
+CPU is stated (§24.13: 61 at 100 s, 17 at 50 s, 151 at 10 s); the review's sample of 13 at 200 s of CPU passed 8 (t03537 t03647
+t03650 t03658 t03690 t03905 t04643 t08185), so the class is inconclusive, not a verdict. L5: t05973 passes on native forms the
+native read's record (`:unread`) does not attest javac's; counted a pass, marked "forms unattested". L6: the read runs under
+`limited_cpu` (ARBACE_MEM_GIB's memory, `JAVA_CHECK_CORE_READ_CPU` s of CPU, default 600, four times that of wall; a read cut
+short is not cached; 5cd54804e). L7 (the tool test's path at `core` untested; a missing `platform-dir` stops a `core` run where
+javac's tool exists, as interp's) is noted in §24.13. L8 (a Proxy handler's checked exception reaches the caller unwrapped at
+interp and `core` alike, where Java throws UndeclaredThrowableException) is interp's, not 738's, and stays.
+
+**Checks** (2026-12-18, UTC): the p738 probes at `core` each interp's output and each control moving it (13:03:57–13:04:15);
+the review's p776 probes (CloneX, FieldX, PatX, SerialX, SerialY, SerialZ, WorldX, GVNCut, SafeCut; Deep) at `core` and interp
+(13:04:26–13:05:39): each `core` output interp's, but Deep's (H1: -1, a StackOverflowError, at depth 1000 in main, a thread and an interface default), and
+each the review's own `core` output; p776's Deep2, Deep3 and DeepShape from their committed forms, each output its file (13:00);
+`bin/core-kernel check` (14 samples, 2 pairs, 46 controls, 0 failed) and `enc` (80 checks, 0 failed), test/java/core-read-test.bash
+(12 checks, 0 failed), 13:05:53–13:05:58; fast5 at the branch's tip.
 
 ## 25. CR11: Go's round trip (slice 1, queue 708)
 
