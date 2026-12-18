@@ -5948,7 +5948,7 @@ units named the hook is never taken, so every verdict should stay.
   program's difference no longer told from the library's.
 - *Recommended: (a).*
 
-## 24. CR9b: the Java forms onto the core (the pilot, queue 709; phase 2, queue 718)
+## 24. CR9b: the Java forms onto the core (the pilot, queue 709; phase 2, queue 718; phase 3, queue 738)
 
 The brief (queue 706, `.tmp/worktrees/q/reports/706-cr9b-brief.md`, 2026-12-17) set CR9b-1 to CR9b-15, none ruled yet. The
 pilot carries each recommended option (named below where it is used) and adds CR9b-16 to CR9b-23 (§24.4), also carried as
@@ -6469,6 +6469,175 @@ then the same with `ARBACE_CORE_TWIN=off` (corejrt.ae on the twin's executable).
 - (b) Two, each found apart: `monitor-block` (by reading, Counter, StaticSync and ThisVsMethod would catch it; Reentrant's block
   is inside a synchronized method) and `monitor-method` (Handoff, Reentrant, StaticSync, ThisVsMethod).
 - *Recommended: (a);* (b) if a lowering of one ever diverges from the other's.
+
+### 24.13 Phase 3: java-check's whole set on the core (queue 738, branch cr9b-phase3-738-1218 from 335e703a6, this host: arm64, stage 0, light runs)
+
+CR9b-29 (a)'s next step: every test of java-check's set (3360: the 428 essential ones and 2932 more) at the `core` level on
+corejrt.ae, run in slices, each judged by its own verdict against interp's row (test/java/check-interp.edn); every non-pass
+classed, none skipped; the gaps filled biggest first, one a commit, each with its control.
+
+**The read.** Committed Java forms exist for the 428 alone (test/java/forms), and this host has no javac tool executable. The
+native read does without it: `bin/java-check --levels core` with `JAVA_CHECK_CORE_READ=native` reads a test that has no
+committed forms by `arbace.repr.java read --no-javac` on stage 0 (`REPR_JAVA_PACK=1`: java.base's declarations from
+jdk/platform/java.base.decls; the other modules' from `REPR_JAVA_PLATFORM`), cached by the reader's hash, the platform, the
+options and the sources (`JAVA_CHECK_CORE_FORMS`, else `.tmp/java-check/forms-native`). A test whose read falls back to javac is
+the row `unread` (class `:read-failed`), never a skip; `native-all` reads the 428 that way too (the check of the read itself).
+Unset, a test without committed forms is `unread "no committed forms"`. The read was checked first: 24 essential tests read
+natively give forms byte for byte the committed ones and pass (the reader's hash 630123cb… is the provenance's). The other modules
+came from a platform of this host's jdk26u build (/root/jdk26u's linux-aarch64-server-release, its jdk/modules and each jmod's
+module-info, symlinked into `.tmp/p738/platform`), not the pinned own platform (CR9b-36).
+
+**The runs** (stage 0 q620's, `JAVA_CHECK_EXE` stage 0 too, GOMAXPROCS 4, `--jobs 3`, `JAVA_CHECK_INTERP_CPUS=4`,
+ARBACE_MEM_GIB 8, one attempt: `JAVA_CHECK_ONCE=1` after s01; the times UTC, 2026-12-18):
+
+| slice | UTC | at | tests | pass | the others, as the slice found them |
+|---|---|---|---|---|---|
+| s01 hotspot | 07:46–08:26 | 335e703a6 + 4ac8eed33's read, two attempts | 100 | 88 | timeout 6 (t03323's second attempt killed by hand); super.clone 2 (t03253 t03255); the record's non-pass 4 |
+| s02 hotspot c2 | 08:27–08:45, stopped | b080cd723 | 80 | 56 | timeout 14; unread 5; the record's 5 (82% of its time in timeouts: hotspot moved last) |
+| s03 langtools | 08:45–08:55 | b080cd723 | 300 | 244 | tool tests 26; unread 17; serializable-lambda 6; class files 4; frames 2; `local` 1 (t05950) |
+| s04 langtools, jdk | 09:00–09:11 | 3af7055fe | 300 | 266 | tool tests 15; AbstractMethodError 6; class files 5; the record's 4; `local` 2 (t06349 t06357); timeout 1; unread 1 |
+| s05 jdk | 09:12–09:25 | 4d2f794e4 | 300 | 247 | unread 36 (32 of them modules the pack lacks: the platform added after it); frames and stage 0 10; serializable-lambda 3; the record's 3; timeout 1 |
+| s06 jdk | 09:29–09:47 | e3f6e7244, the platform from here on | 300 | 292 | the record's 4; timeout 3; t04876 (stage 0) |
+| s07 jdk | 09:48–10:05 | e3f6e7244 | 300 | 294 | timeout 4; the record's 1; t05445 (memory) |
+| s08 jdk | 10:08–10:25 | 5e699e851 | 300 | 277 | stage 0 9; timeout 6; the record's 5; frames 1; tool 1; unread 1 |
+| s09 jdk | 10:26–10:43 | 5e699e851 | 300 | 278 | tool tests 15; timeout 4; class files 1; stage 0 2 (t08202 t08207) |
+| s10 hotspot | 10:45–11:01, stopped | 5e699e851 | 44 | 26 | timeout 18 |
+| s11 s05's unread again, with the platform | 11:01–11:03 | 5e699e851 | 32 | 29 | frames 3 (t04789 t04806 t04807) |
+| s12 jdk, jls | 11:04–11:14 | 5e699e851 | 185 | 128 | stage 0 26 (jls); the record's 27; timeout 3; unread 1 |
+| s13 hotspot, 50 s of CPU | 11:15–11:21, stopped | 5e699e851 | 24 | 7 | timeout 17 |
+| s14 hotspot, 10 s of CPU | 11:21–11:39 | 5e699e851 | 356 | 190 | timeout 151; the record's 13; frames 1 (t07688); unread 1 |
+| s15 the slow tier | 11:39–11:42, stopped | 5e699e851 | 43 | — | not run to an end: their own limits are 110 to 1395 s of CPU (test/java/timeouts.txt) |
+| the 428, committed forms | 11:43–11:48 | 5e699e851 | 428 | 428 | none (427 agree with the JDK's record, t05384 as in phase 2) |
+
+Each gap was rerun after its fix (g1 to g5, below), and the slices' unread tests of s01 to s05 not in the native read's record
+again with the platform (s11).
+
+**The whole set.** The 2932 by the slices' last rows (a test rerun after a gap's fix counted at its rerun), and the 428 essential
+ones from their committed forms at the end:
+
+| | tests | |
+|---|---|---|
+| **pass** | **2870** | the 428 and 2442 of the 2932 |
+| timeout, interp passing (CR9b-37) | 228 | at 100 s of CPU 60, at 50 s 17, at 10 s 151 (hotspot 206, jdk 22) |
+| the record a non-pass (interp's row) | 65 | fail 32, timeout 20, load-failed 10, differ 3 |
+| a tool test: javac's tool (harness) | 57 | langtools 41, jdk 16 (the XML and javax.tools tests): the main host's texe |
+| not run to an end: the slow tier | 43 | (s15) |
+| stage 0's world: interp on stage 0 fails the same | 42 | jls 26 (classes the world gained after q620's stage 0: java.io.Serial, VarHandle$AccessMode, the chronologies, the module classes, ...), jdk 16 (ModuleDescriptor, ModuleLayer.boot, the stream tests' TestNG reflection, java.class.version, Proxy's loader, a certificate expired since the record, ...) |
+| unread: the native read sends it to javac | 30 | every one a row of the native read's record that is not a pass (check-nread.edn) |
+| frames: the core's stack frames (CR9b-42) | 14 | |
+| reads its class files (harness) | 10 | |
+| memory: over the 8 GiB cap here | 1 | t05445 HugeToString (a 4 GiB block) |
+| core-refused | **0** | |
+| **total** | **3360** | |
+
+**The gaps, biggest first**, each with its control (`ARBACE_CORE_CONTROL`, arbace.kernel.java's list) and a probe
+(test/core/kernel/java_probes/p738: the Java beside the forms read natively, `MAIN.out` interp's output; each prints interp's
+output on the core and fails under its control):
+
+| gap | tests | the change | control: verdicts moved | probe |
+|---|---|---|---|---|
+| serializable lambdas and method references written by serialization | 9: t04763 t04769 t04775 t05964 t06159 t06200 t06256 t06257 t06258 | made as interp makes them (CR9b-24 (b), recommended by phase 2 "when a program of the record serializes one"): the lambda class's fields are the captured values (the receiver first), its SAM's method takes them into its frame and calls the implementation, a region of the unit whose block arguments are the captured values and the SAM's arguments (javac's `lambda$m$N`); the object `obj.new {:class}` of a class the world knows by a name of its own (`C$$SerialLambdaN`), its fields set by `obj.set` (`C/#I`); interp's `serial-lambda!` registers it with SerialLambdas and gives it the SerializedLambda's `writeReplace` | `serial-refuse` (phase 2's making): the nine core-refused at run time; `serializable` (the pilot's): those and t04764 t06199 refused at lowering | Serial |
+| a protected method of the world, called on a program's subclass | 6: t04334 t04341 t04383 t04418 t04436 t04437 (AbstractMethodError) | interp's CallV order when no method of the receiver's class is found: the world superclass's `superCall`, then the receiver's method, then a Proxy's handler, then AbstractMethodError (`world-method-of`) | `world-super`: the six fail | Protected |
+| `super.clone()` of Object | 2: t03253 t03255 | `:special` Object.clone as interp's ObjectCall: Rt's `cloneOf` (an interpreted object's fields copied), else the world's superCall | `super-clone`: both fail | Clone |
+| a lambda reading a pattern binding of the method it is made in | 2: t06349 t06357 (core-refused `local`) | the function's pattern bindings are an outer chain a lambda's body looks up (`pat-of`, `:outer-pats`) | `outer-pats`: both core-refused | PatLambda |
+| a captured field no name finds | 1: t05950 (core-refused `local`) | the field read and written by its index, `C/#I` (`field-at`), interp's own address of it | `field-by-name`: core-refused | Multi |
+
+None of the five changes corejrt.ae, an operation or a table: they are arbace.kernel.java's lowering and the world's functions it
+hands the evaluator. The twin (go/arbace/corejrt) calls the same world functions as IFns (§24.9, item 3), so it needs none of
+them in Go; its runs are the main host's (below).
+
+**The classes left**, none of them a gap of the lowering found here:
+- *Stage 0's world* (42): t04608 t04681 t04723 t04833 t04876 t05627 t05790 t05795 t05799 t05801 t08202 t08207 t08392 t08393
+  t08394 t08395 t08759 t08760 t08761 t08762 t08763 t08767 t08768 t08769 t09152 t09153 t09154 t09155 t09156 t09162 t09545 t09546
+  t09552 t09553 t09936 t09937 t09938 t09939 t09940 t10323 t10706 t11089. Each was run at interp on stage 0 from the same forms
+  (.tmp/p738/interp1.sh) and fails there the same, but t05795 t05799 t05801 (t05790's cause, the same message) and t08207 (its
+  stdout on stage 0 interp's, byte for byte).
+- *Frames* (14): t04612 t04613 t04614 t04680 t04684 t04701 t04789 t04806 t04807 t04863 t05766 t06142 t06143 t07688: each
+  passes at interp on stage 0 (t04807 and t06143 by their siblings') and fails at `core` where a frame is read: a
+  caller-sensitive method's caller (getCallerClass, reflection's access check: t04863 and t07688 reach a private member),
+  StackWalker, a trace's lines, Logger's inferred caller, ThreadMXBean's locked frames.
+- *Unread* (30): t03453 t03454 t03456 t03457 t03458 t03567 t04725 t04729 t04733 t04829 t05677 t05947 t05951 t05971 t06087
+  t06120 t06127 t06158 t06175 t06247 t06249 t06250 t06251 t06252 t06253 t06280 t06282 t06309 t06373 t08324.
+- *Tool tests* (57) and *class files* (10): `bin/java-check`'s `tool_listed` and `classes_test`; tool tests now run at `core` on
+  javac's tool executable as at interp (242c32c8a), untested here.
+- *The slow tier* (43): t03352 t03372 t03445 t03448 t03449 t03450 t03451 t03452 t03459 t03480 t03513 t03516 t03626 t03627
+  t03628 t03637 t03686 t03720 t03722 t03744 t03756 t03796 t03797 t03798 t03805 t03836 t03881 t03897 t03907 t03908 t03942 t04494
+  t04620 t04656 t04819 t05123 t05214 t05291 t05704 t05714 t05716 t05718 t08163.
+- *The record's non-pass* (65): interp's row is not a pass; where `core`'s verdict differs from it (t03295 and t04543 load-failed
+  where interp fails: the core analyses every body before the run, interp's builders the ones called; t05793 and t07728 fail
+  where interp times out) it is no regression.
+
+**The main host's runs** (x86_64; none needs an Arbace build, java-check and arbace.kernel.java are scripts and tools'
+namespaces):
+1. The twin: `bin/core-kernel corejrt-build`, then `bin/java-check --levels core --essential` with
+   `JAVA_CHECK_EXE=.tmp/core-corejrt/corejrtrun`, and the controls `super-clone`, `field-by-name`, `world-super`, `outer-pats`,
+   `serial-refuse` on it, and the p738 probes (`Clone`, `Multi`, `Protected`, `PatLambda`, `Serial`) at `core` on it and on
+   corejrt.ae (`ARBACE_CORE_TWIN=off`).
+2. The whole set at `core` with javac's read (`JAVA_CHECK_CORE_READ` unset fails a test without committed forms: on the main
+   host, the read is javac's tool's, or `native` with the pinned platform): first on the twin, the 228 timeouts and the slow tier
+   (43) above all; the tool tests (57) and class-file tests (10) on texe; the 30 the native read sends to javac.
+3. The stage 0 classes (42) and t05445 on the gate's executable, where the world is the record's.
+4. Then check-core.edn's rows for the whole set and a class for each non-pass the twin keeps (CR9b-43).
+5. jrt's frames for the Java units' (CR9b-42), a Go change and a build.
+
+### 24.14 Decisions phase 3 adds (CR9b-36 to CR9b-43), not taken: what is built carries the recommended option
+
+**DECISION CR9b-36: how the whole set is read on a host with no javac tool.**
+- (a) **The native read on stage 0** (`JAVA_CHECK_CORE_READ=native`), java.base from the pack and the other modules from a
+  platform of the host's own jdk26u build, unpinned; the forms cached in the run's work directory, never committed.
+- (b) Only on the main host, javac's tool reading every test as interp's level does: no VM slice of the whole set.
+- (c) The native read's forms committed for the whole set (as test/java/forms for the 428): 2932 more trees in git, a record of
+  a reader that is not javac's.
+- *Recommended: (a)* here, the main host's runs (javac's read, the pinned platform) the record; the 29 tests the native read
+  sends to javac (the native read's record, check-nread.edn) run there.
+
+**DECISION CR9b-37: a timeout at `core` on stage 0.**
+- (a) **Inconclusive, one attempt, its own class** (`timeout (interp passes)`): corejrt.ae is Clojure evaluated by stage 0's
+  interpreter, an interpreter running an interpreter; ReadUTF (t04241) takes 3.1 s of user time at interp and had not ended after
+  360 s at `core` (2 cores, the same forms). The twin (Go) removes one layer: the timeouts are rerun there, on the main host.
+- (b) A timeout limit raised for `core` (a factor of interp's): the slices' wall time grows by hours for verdicts the twin gives
+  anyway.
+- (c) A class `:core-speed` recorded now: a class must hold evidence, and a timeout's evidence is the twin's run.
+- *Recommended: (a);* a class of check-core.edn only for a timeout the twin keeps.
+
+**DECISION CR9b-38: `super.clone()` of Object.**
+- (a) **interp's ObjectCall:** an interpreted object cloned by Rt's `cloneOf`, a world object by its superCall.
+- (b) A `core.clone` operation (obj's): explicit, a dialect's version raised, every back end taking it.
+- *Recommended: (a)* while the classes are interp's (CR9b-1 (b) moves it to the core's own objects).
+
+**DECISION CR9b-39: a field the analysis gives no name.**
+- (a) **Its index, `C/#I`,** interp's own address of a captured field (the field-index the analysis records).
+- (b) Unique names made by the analysis for every synthetic field: a change to arbace.classes.analyze that every level sees.
+- (c) Refused by name, as phase 2 left it (t05950 core-refused).
+- *Recommended: (a).* The member text names a slot the world gives, not a name a program wrote.
+
+**DECISION CR9b-40: a method no class of the program declares, on a program's object.**
+- (a) **interp's CallV order** (the world superclass's superCall, the receiver's method, a Proxy's handler, AbstractMethodError).
+- (b) The world's methods resolved at lowering into `obj.call {:dispatch :special}`: wrong for a method the subclass overrides
+  later by a default or a bridge.
+- *Recommended: (a).*
+
+**DECISION CR9b-41: a lambda's view of its function's pattern bindings.**
+- (a) **An outer chain looked up after the lambda's own** (a binding captured as any local).
+- (b) The analysis rewriting a pattern binding into a local before the lambda: the same verdicts, a change every level sees.
+- *Recommended: (a).*
+
+**DECISION CR9b-42: stack frames at `core`.**
+- (a) **Deferred to jrt, on the main host:** jrt's `stackFrames` hides interp's frames only, and a frame's line comes from interp's
+  `Frame.line`; the core's frames are corejrt.ae's evaluator. A fix is jrt's (Go forms, a build): the core's evaluator frames
+  hidden, each Java unit's frame named by its class and method and its line from the op's location. 13 tests wait on it
+  (caller-sensitive methods, StackWalker, Throwable's trace, Logger's caller, ThreadMXBean's locked frames).
+- (b) The core's evaluator pushing interp's Frame for each Java call (interp's own bookkeeping reused): no build, but the core
+  then depends on interp's evaluator state, which CR9b's direction removes.
+- *Recommended: (a).*
+
+**DECISION CR9b-43: tests this host cannot judge.**
+- (a) **A class each, named here, the main host's to run:** tool tests (javac's tool, 57), class-file tests (10), tests whose
+  native read falls back to javac (29), tests stage 0's world fails at interp the same (42: stage 0 is older than the record's
+  executable, or the date), the memory cap (1).
+- (b) Records of the VM's classes in check-core.edn now: a record must be the main host's (the gate's executable, the pinned
+  platform).
+- *Recommended: (a).*
 
 ## 25. CR11: Go's round trip (slice 1, queue 708)
 
