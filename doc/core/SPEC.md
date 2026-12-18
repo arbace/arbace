@@ -68,7 +68,9 @@ the keys before `:regions`, ` :regions [`, a newline, each region `(region` on a
 `(block NAME ARGS` with its keys (`:id N :from [...]`) on one line one depth further, the block's operations one depth further
 still, each block's and region's `)` on a line of
 its own at its opening's depth, then `]` at the operation's depth with the keys after `:regions` and the closing `)`. A depth is
-two spaces. A map's entries are printed in the order of their keys' printed text, with no commas; a set's members the same; every
+two spaces, up to depth 16: a line deeper than that is indented as depth 16, 32 columns (CR6-Q1 (b), the user 2026-12-18;
+§16.15). The indentation is the text's alone: the reader ignores it, so no form, key, `.aeb` byte or dialect version depends on
+it. A map's entries are printed in the order of their keys' printed text, with no commas; a set's members the same; every
 other value as `pr-str` prints it. The text ends with a newline.
 
 ## 3. Operations
@@ -3237,6 +3239,58 @@ with it); round trips stay exact.
   corpora are not on this host (the user's choice).
 - Go's insertion edit (the forms read again by repr/go from an edited source), now with `units managed edit go ... FILE`
   (M6).
+
+### 16.15 M1's questions ruled: CR6-Q1 (b), CR6-Q2 (a), CR6-Q3 (b) (queue 783, branch cr6-q1q3-783-1218 from 097134648, this host: arm64, stage 0, light runs)
+
+The questions are doc/core/M1-QUESTIONS.md's (queue 769a, branch `mac/core-m1q-769-1218` at d9fb599cf, not on this
+branch's base; M1's measurement, queue 750, is `mac/core-m1-750-1218`). **The user ruled them on 2026-12-18: CR6-Q1 (b),
+CR6-Q2 (a), CR6-Q3 (b).**
+
+- **CR6-Q1 (b): the core text's indentation capped at depth 16** (32 columns). The printer and §2 only. Built below.
+- **CR6-Q2 (a): each unit's section stays self-contained** (its own string table, its own dialects), the container stays 1,
+  and the `.aeb`'s size is left to the store's compression when it matters. **Nothing is built for it**: it is the encoding
+  as §16.2 to §16.5 describe it. The note measured what it leaves: Wasm's `.aeb` is 1.21 of its units' text (one section packed
+  0.53, the `.aeb` deflated 0.50), C's 0.48 (packed 0.19, deflated 0.12).
+- **CR6-Q3 (b): C's internal statics named by their symbol at CR6's split, their translation unit's number in the link.**
+  Built below.
+
+**CR6-Q1 as built** (`arbace/kernel.ae`: `indent-cap`, 16; `indent` writes `(min depth 16)` depths). A line deeper than depth
+16 is written at 32 columns; the reader ignores indentation, so the forms, the keys and the `.aeb` are what they were. Five
+committed texts held deeper lines and are reprinted, their lines' text after the indentation unchanged:
+`test/core/kernel/scheme-sample.core` (84 columns at its deepest; 52,133 bytes now 46,645), `c-sample.core` (48; 36,826 now
+35,742), `c-sample-units.core` (48; 38,086 now 37,002), `haskell_sample.core` (42; 46,676 now 46,446) and
+`test/core/bound/mixed.core` (48; 37,974 now 36,846). The other fourteen committed `.core` texts print the same bytes.
+
+**The proof** (scratch, not committed: the lists of M1's corpora as `test/core/m1.bash list` makes them, on branch
+`mac/core-m1-750-1218`; each program lowered as M1 lowers it, C's raised flat unit read from its `.core`). Each program's unit
+printed whole by the printer and read back; split (C: `arbace.kernel.units`, else `arbace.kernel.munits`); each unit printed and
+read back; the read-back units encoded to the program's `.aeb`. Run once with the printer before the cap and once after, the
+same code otherwise:
+
+| crop | programs (modules) | not lowered | units | every unit's name, by-name key and content key | every program's `.aeb` (SHA-256, bytes) | `.aeb` bytes | whole text before → after | widest before → after |
+|---|---:|---:|---:|---|---|---:|---:|---:|
+| C (48 programs) | 48 | 0 | 63,726 | equal | equal | 67,467,107 | 135,549,663 → 130,194,731 | 150 → 32 |
+| Python | 21 | 0 | 299 | equal | equal | 517,887 | 654,364 → 654,364 | 18 → 18 |
+| Wasm | 1,004 | 0 | 9,040 | equal | equal | 3,721,978 | 2,121,443 → 2,070,241 | 246 → 32 |
+| Clojure | 24 | 0 | 571 | equal | equal | 1,411,866 | 2,272,815 → 2,257,911 | 78 → 32 |
+| OCaml | 42 | 16 | 84 | equal | equal | 1,121,755 | 3,546,260 → 3,040,030 | 366 → 32 |
+| Scheme | 46 | 0 | 204 | equal | equal | 12,567,194 | 38,385,898 → 31,784,634 | 402 → 32 |
+| Java | 486 | 0 | 3,536 | equal | equal | 4,846,245 | 7,024,111 → 6,977,677 | 120 → 32 |
+| Go | 519 | 14 | 6,550 | equal | equal | 16,832,515 | 29,515,088 → 29,504,510 | 48 → 32 |
+| Haskell | 126 | 0 | 2,751 | equal | equal | 17,966,005 | 989,727,844 → 50,223,448 | 7,404 → 32 |
+| all | 2,316 | 30 | 86,761 | SHA-256 of the sorted lines `0c29f56f...071369`, both runs | `4844f852...0548de`, both runs | 126,452,552 | 1,208,797,486 → 256,707,546 | |
+
+The units' texts one after the other: 1,214,558,883 bytes before, 262,468,943 after. Every whole text read back printed the
+same bytes again in both runs. The modules not lowered are refused alike in both runs (OCaml's effects, Go's errorcheck tests).
+Haskell's `synthetic/primops-word`: its whole text 205,068,621 bytes before, **4,608,733** after (the note's estimate at depth 16,
+4,608,733); its units' text 205,070,989 before, 4,611,101 after; its `.aeb` 1,539,013 bytes, the same. The proof's shard holding
+it ran 482 s before the cap and 127 s after (6.2 GB at its peak both times: the lowering's, not the text's).
+
+Found on the way, not the printer's: a Clojure namespace's units' keys depend on what the process loaded before it. The first
+run's proof code was other than the second's, and 34 of Clojure's 571 units had other keys: every program's `[:counters]` unit
+(CR6-P25: as designed; 21 of the 24 namespaces hold one) and 13 regions, each a `defprotocol` (`arbace.core.protocols/CollReduce`, `arbace.data/Diff`,
+`arbace.reflect/Reflector`, ...). With the same proof code, the printer before and after gave equal keys (the table's row).
+The protocols' regions are CR6-P25's case again and are left for the review of CR6's managed units.
 
 
 ## 17. CR10: attachment, a crop's reader and printer over a pipe
