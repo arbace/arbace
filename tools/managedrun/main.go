@@ -8,11 +8,19 @@
 // Every capture runs on the machine's heap frames (--one-shot heap, the default: 704-1 (b), the user 2026-12-18); --one-shot
 // coro puts the tags whose captures are all :one on iter.Pull's coroutines, the compiled route's (SPEC.md §19.3), run here as
 // its model and for its pool's checks (bin/core-kernel managed-sample).
+//
+// For managed-sample's rows and their negative controls (queue 735, CR7-OS3 (b)): MANAGEDRUN_MEASURE=1 defines the primitive
+// probe-measure (tools/oneshot/gen-core.py's units) and redefines watchdog (tools/oneshot/gen.sps's measure, as the probe does),
+// each writing the live Go heap after two collections to stderr as one line "M heap=... stack=... goroutines=...";
+// MANAGEDRUN_CONTROL names one control's switch: force-overwrite (§19.5's rule broken), keep-used (a used :one continuation keeps
+// its frames: the heap route's retention of 704-4, before 711), no-pool (a new coroutine a prompt) or pool-share (a pooled
+// worker's next region given the last region's coroutine).
 package main
 
 import (
 	"fmt"
 	"os"
+	"runtime"
 	"runtime/debug"
 	"runtime/pprof"
 
@@ -20,8 +28,23 @@ import (
 	"arbace/scm"
 )
 
+// measure writes the live heap after two collections (the measure of managed-sample's retention rows).
+func measure(a []any) any {
+	scm.FlushAll()
+	runtime.GC()
+	runtime.GC()
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	fmt.Fprintf(os.Stderr, "M heap=%d stack=%d goroutines=%d\n", ms.HeapAlloc, ms.StackInuse, runtime.NumGoroutine())
+	return scm.Unspec
+}
+
 func main() {
 	args := os.Args[1:]
+	if os.Getenv("MANAGEDRUN_MEASURE") != "" {
+		scm.Def("probe-measure", 0, 0, measure)
+		scm.Def("watchdog", 1, 1, measure)
+	}
 	pp := ""
 	var libs []string
 	coro := false
@@ -56,9 +79,20 @@ func main() {
 	if coro {
 		u.CoroTags = u.OneShotTags
 	}
-	// a negative control's switch (bin/core-kernel managed-sample): §19.5's rule broken
-	if os.Getenv("MANAGEDRUN_CONTROL") == "force-overwrite" {
+	// a negative control's switch (bin/core-kernel managed-sample)
+	switch c := os.Getenv("MANAGEDRUN_CONTROL"); c {
+	case "":
+	case "force-overwrite":
 		coremanaged.ControlForceOverwrite = true
+	case "keep-used":
+		coremanaged.ControlKeepUsed = true
+	case "no-pool":
+		coremanaged.ControlNoPool = true
+	case "pool-share":
+		coremanaged.ControlPoolShare = true
+	default:
+		fmt.Fprintf(os.Stderr, "managedrun: internal: MANAGEDRUN_CONTROL %s\n", c)
+		os.Exit(70)
 	}
 	if r := coremanaged.Refused(u); r != "" {
 		fmt.Fprintf(os.Stderr, "managedrun: refused: the dumper refused a unit: %s\n", r)
