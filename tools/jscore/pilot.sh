@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
-# EXPERIMENTAL: the JavaScript pilot of doc/core/JS-BRIEF.md (queue 758), by hand only: no check, gate step or key runs it.
+# EXPERIMENTAL: the JavaScript pilot of doc/core/JS-BRIEF.md (queue 758), its lowering arbace.kernel.js's since J-S1 (queue 782),
+# by hand only: no check, gate step or key runs it.
 #
 #   tools/jscore/pilot.sh JSI-DIR WORK
 #
 # JSI-DIR a jsi build of bin/lib/repr-js/build.bash's (its executable JSI-DIR/jsi and its printed module JSI-DIR/print/mod);
 # WORK a directory of .tmp/. The steps:
-#   1. jsi's own run cases (test/js/jsi/run/*.js) lowered by jsi (`jsi lower`), then onto the core and judged by
-#      test/core/jspilot.ae on the tools' host (stage 0): WORK/core/own-NAME.core, WORK/own.rows (a row a unit: ok or refused);
+#   1. jsi's own run cases (test/js/jsi/run/*.js) lowered by jsi (`jsi lower --batch`), then onto the core and judged by
+#      arbace.kernel.js (arbace/kernel/js.ae, J-S1) on the tools' host (stage 0): WORK/core/own-NAME.core, WORK/own.rows
+#      (a row a unit: ID RESULT CLASS MS DETAIL);
 #   2. the twin built: jsi's command as the library aotjsi (as bin/lib/jsi/aot.bash makes it) with tools/jscore/main.go, a
 #      light Go build by TamaGo's go (CGO_ENABLED=0), WORK/twin/jscore;
 #   3. each case run on jsi and on the twin (its unit attached from WORK/core), the output held to the case's .out, the
@@ -23,15 +25,14 @@ jsi=$jdir/jsi; pm=$jdir/print/mod
 export GOMAXPROCS=${GOMAXPROCS:-4}
 
 # 1. lower and judge
-mkdir -p "$work/ir" "$work/core"
+mkdir -p "$work/core"
 for f in "$root"/test/js/jsi/run/*.js; do
-  n=$(basename "$f" .js)
-  "$jsi" lower "$f" > "$work/ir/own-$n.ir"
-  printf 'own-%s\t%s\n' "$n" "$work/ir/own-$n.ir"
+  printf 'own-%s\tsloppy\t%s\n' "$(basename "$f" .js)" "$f"
 done > "$work/own.list"
+"$jsi" lower --batch "$work/own.list" --out "$work/own.prints" > "$work/own.lower"
 ( . "$root/bin/lib/tools.bash"
-  arbace_tool -p "$root/test" -m core.jspilot judge "$root/test/js/dialect.edn" "$work/core" "$work/own.list" "$work/own.rows" ) \
-  2>&1 | grep -v 'Reflection warning' || true
+  arbace_tool -m arbace.kernel.js judge "$root" "$work/own.list" "$work/own.prints" "$work/own.rows" "$work/core" ) \
+  2>&1 | grep -v 'Reflection warning\|recur arg\|Auto-boxing' || true
 cat "$work/own.rows"
 
 # 2. the twin

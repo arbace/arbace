@@ -1,11 +1,12 @@
 // EXPERIMENTAL: the JavaScript pilot's twin (doc/core/JS-BRIEF.md, queue 758), not a stage of the plan. jsi's command (its
 // package main printed as the library aotjsi, as bin/lib/jsi/aot.bash makes it for js2g's programs) with the core units of
-// test/core/jspilot.ae attached through jsi's AOT registry (rt.AOTRegister, rt.AOTRegisterShape): a registered unit's
-// functions run on this evaluator of the core's operations, every other unit on jsi's machine. As CR11's twins: the dataflow
-// (the SSA values in the frame's registers), the control (scf.if, scf.and, scf.or, scf.elvis, scf.loop, scf.block,
-// scf.break, scf.continue, scf.switch, dc.prompt, dc.wind, dc.abort, core.return, scf.yield) and the constants' and places'
-// choice are the evaluator's, read from the core unit; each other operation is a leaf, jsi's case for the js op its `:js`
-// names (rt's exported entry AOTCase_NAME, its statics made from the core operation's attributes, never from jsi's own IR).
+// arbace.kernel.js (arbace/kernel/js.ae, J-S1, queue 782) attached through jsi's AOT registry (rt.AOTRegister,
+// rt.AOTRegisterShape): a registered unit's functions run on this evaluator of the core's operations, every other unit on
+// jsi's machine. As CR11's twins: the dataflow (the SSA values in the frame's registers), the control (scf.if, scf.and,
+// scf.or, scf.elvis, scf.loop, scf.block, scf.break, scf.continue, scf.switch, dc.prompt, dc.wind, dc.abort, core.return,
+// scf.yield) and the constants' and places' choice are the evaluator's, read from the core unit; each other operation is a
+// leaf, jsi's case for the js op its `:js` names (rt's exported entry AOTCase_NAME, its statics made from the core
+// operation's attributes, never from jsi's own IR).
 //
 // Usage: jscore jsi's arguments (run FILE, run-batch ...), with JSCORE_UNITS naming an index, a line a unit:
 // SOURCE<TAB>GOAL<TAB>CORE-FILE (GOAL script, strict or module). On stderr: `jscore: registered NAME N functions`, or
@@ -187,6 +188,55 @@ func vnums(v any) []int {
 	return ns
 }
 
+// blockOps a block's operations, its keys (:id, :from) left out
+func blockOps(b list) []any {
+	var xs []any
+	for j := 3; j < len(b); j++ {
+		if k, ok := b[j].(kw); ok && (k == "id" || k == "from") {
+			j++
+			continue
+		}
+		xs = append(xs, b[j])
+	}
+	return xs
+}
+
+// suspendArgs a suspension's operands: its capture's region holds one dc.abort whose region's first operation is the
+// obj.new packing the continuation and the js op's operands
+func suspendArgs(rs vec) []int {
+	bad := refusal{"shape", "a suspension not a capture, an abort and an obj.new"}
+	if len(rs) != 1 {
+		panic(bad)
+	}
+	first := func(r any, name string) list {
+		rl, ok := r.(list)
+		if !ok || len(rl) != 2 {
+			panic(bad)
+		}
+		xs := blockOps(rl[1].(list))
+		if len(xs) == 0 {
+			panic(bad)
+		}
+		o := xs[0].(list)
+		if string(o[2].(sym)) != name {
+			panic(bad)
+		}
+		return o
+	}
+	ab := first(rs[0], "dc.abort")
+	var ars vec
+	for i := 4; i+1 < len(ab); i += 2 {
+		if ab[i].(kw) == "regions" {
+			ars = ab[i+1].(vec)
+		}
+	}
+	if len(ars) != 1 {
+		panic(bad)
+	}
+	pk := first(ars[0], "obj.new")
+	return vnums(pk[3].(vec)[1:])
+}
+
 func parseOp(x any) *op {
 	l := x.(list)
 	if len(l) < 4 || l[0] != sym("op") {
@@ -200,6 +250,12 @@ func parseOp(x any) *op {
 		case "loc":
 			o.loc = l[i+1].(vec)
 		case "regions":
+			if o.name == "dc.capture" {
+				// a suspension (SPEC §29.2): its operands the packed value's after the continuation, the region (the
+				// suspend's capture, abort and obj.new) jsi's case itself
+				o.args = suspendArgs(l[i+1].(vec))
+				continue
+			}
 			for _, r := range l[i+1].(vec) {
 				rl := r.(list)
 				if len(rl) != 2 {
@@ -225,7 +281,7 @@ func parseOp(x any) *op {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// the pilot's table, as test/core/jspilot.ae's: the core operation each js op is lowered to (a core unit whose operation
+// the table, as arbace.kernel.js's (arbace/kernel/js.ae): the core operation each js op is lowered to (a core unit whose operation
 // is not its :js's is refused)
 
 var coreOf = map[string]string{

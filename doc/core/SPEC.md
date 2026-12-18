@@ -8071,3 +8071,274 @@ chain. What changed against the text above:
   (no key added, none refused), and the chain's escaped quotes elsewhere in managed.edn stay.
 - **bin/core-kernel.** Both sides' verbs and help kept (`go --run`, `go-run-sample` beside `python --run`,
   `python-run-sample`, `haskell-sample`, `haskell`), the no-verb list their union, and `-h` printing the whole header again.
+
+## 29. CR11: JavaScript's round trip (slice 1, J-S1, queue 782)
+
+JavaScript is CR11's sixth crop (doc/core/JS-BRIEF.md; CR11-J1 to CR11-J12 ruled (a) by the user, 2026-12-18). Its first slice
+is the round trip (CR11-3 (a)) of jsi's IR (the js dialect, doc/js/SPEC.md §11.2, as `jsi lower` prints a unit): each source
+text at its goal and strictness lowered into one core unit, printed, read back, checked and lifted back to the js dialect, whose
+print must be jsi's bytes, the unit its lift's lowering (703's judge, §23.3). jsi's machine and the twin read the same IR, so
+the verdicts of slice 2 hold by construction (CR7-S2 (a)). Built on branch core-js-s1-782-1218 from c815a0899 (758's brief and
+pilot), this host (arm64, stage 0, light runs).
+
+### 29.1 The input and the unit (`arbace.kernel.js`)
+
+- **The input** is jsi's IR text, as `jsi lower --batch` prints a unit (arbace.js.dialect reads and verifies it). jsi is
+  built as bin/lib/repr-js/build.bash builds it (its key unchanged by this slice) or named by `JSI_EXE`.
+- **The unit** (CR11-J2): one source text at one goal and strictness. The header
+  `{:source {:crop :js :unit ID :goal G :strictness S :key K}}` holds the IR's goal (`:script`, `:module`, `:eval`), its
+  strictness (a `"use strict"` directive's included: jsi's `u.Strict`) and, when the source is known, **K jsi's unit key**
+  (go/arbace/js/rt's `MakeUnitKey`: the SHA-256 of the goal's name, a byte 1 strict or 0, and the text's bytes), so a unit is
+  keyed as jsi keys it and the twin's index can match it to jsi's lowering (the pilot's finding, JS-BRIEF §10).
+- Each `js.func` is a **`unit.js`** operation (the crop's own unit, `unit/module`, as `unit.python`): its attributes jsi's,
+  its one region the body, in jsi's order (f0 the script's, module's or eval's body). Every operation lowered carries
+  **`:js NAME`**, the op it came from and the lift's key, and `:loc [:js START END]`. jsi's values keep their names (`%N`, a
+  function's registers); doubles are written `(float TEXT f64)`.
+- The lift (`lift-unit`) gives the header `(js/ir {:goal :strict :funcs})` and the functions back; arbace.js.dialect prints
+  them in jsi's layout.
+
+### 29.2 The table
+
+One js op, one core operation and the attributes that are the core's (`arbace.kernel.js/table`, 123 entries for the
+dialect's 125 ops: js.func is `unit.js`, js.try below); the js op's own attributes kept under their names, but a control op's
+`:id` and `:target`, its `:label`:
+
+| family | js ops | core |
+|---|---|---|
+| constants, strings | const; regexp, template-object; concat | `core.const`; `obj.new {:class "RegExp"}`, `{:class "TemplateObject" :once :site}`; `str.concat` |
+| static bindings | get-local, set-local, init-local; new-cell; get-, set-, init-cell; get-, set-captured | `place.get`, `place.set` (`{:init true}`); `place.cell {:unassigned true}`; `place.cell-get`, `place.cell-set` (`{:init true}`, `{:captured true}`) |
+| the global record | global-declare; global-get, -typeof; global-set, -init | **`unit.global-declare`**; `unit.global-get` (`{:typeof true}`); `unit.global-set` (`{:init true}`) |
+| run-time records (J4) | scope-record, with; name-get, -set, -init, -typeof, -delete, -callee, -ref; ref-get, ref-set; var-set; annexb-set | `scf.scope {:record :declarative}`, `{:record :object}`; **`place.lookup`** with `:write`, `:init`, `:typeof`, `:delete`, `:callee`, `:ref`, `:deref`, `:var`, `:annexb` |
+| operators | binary, unary, to-numeric, to-property-key, to-string, require-object-coercible; typeof; inc, dec | `obj.send`; `obj.tag`; **`num.generic {:op "inc"}`**, `{:op "dec"}` |
+| choices | and, or; coalesce, default, optional; cond, if | `scf.and`, `scf.or {:truth :js}`; `scf.elvis {:on :nullish}`, `{:on :undefined}`, `{:on :nullish :chain true}`; `scf.if {:truth :js}` |
+| properties (J3) | get-named, get, set-named, set, delete-named, delete; super-get-named, super-get, super-set-named, super-set; super-base | `obj.send`; `obj.send {:super true}`; **`obj.proto {:home true}`** |
+| literals | object, array; define-field, define-method, set-function-name, class-fields; set-prototype; copy-data-properties, object-rest, array-append, -spread, -hole | `obj.new {:class "Object"}`, `{:class "Array"}`; **`obj.property`** `{:define :data}`, `{:define :method}`, `{:define :name}`, `{:define :fields}`; **`obj.proto {:set true}`**; `obj.send` |
+| iteration (J10) | get-iterator, iterator-step, -rest, -close; iterator-guard; for-in, for-of; loop | `obj.send`; `dc.wind {:close :iterator}`; `scf.loop {:over :keys}`, `{:over :iterator}`; `scf.loop` |
+| control | switch; label, break, continue; block; return, derived-return; result; completion; debugger; pending | `scf.switch {:match :strict-equal}`; `scf.block`, `scf.break`, `scf.continue`; `scf.scope`; `core.return` (`{:derived true}`); `scf.yield`; `place.set {:completion true}`; `core.hint`; `core.trap` |
+| exceptions (J5) | try; throw, throw-error; dispose-scope, using | a catch `dc.prompt {:tag "js"}` (the body and the handler region), a finally `dc.wind` (before empty, the body, after the finally), both a wind whose body is the prompt alone (`{:js :try-catch}`); `dc.abort {:tag "js"}` (`{:new true}`); `dc.wind {:dispose true}`, `obj.send` |
+| functions | closure, method; call, new, super-call; super-constructor; this, new-target, callee, param, rest; arguments; eval, eval-declare; init-fields | `obj.closure {:apply :js}` (`{:home true}`); `core.call-indirect {:apply :js}` (`{:construct true}`, `{:super true}`); **`obj.proto {:constructor true}`**; `place.get {:frame ...}`; `obj.new {:class "Arguments"}`; **`core.eval {:apply :js}`**, `{:declare true}`; `obj.send` |
+| classes (J3) | class, class-extends; private-name; private-get, -set, -in; private-field-, -method-, -accessor-add | **`obj.class`** (`{:extends true}`); `obj.new {:class "PrivateName"}`; `obj.get`, `obj.set`, `obj.is {:private true}`; `obj.set {:private true :add ...}` |
+| modules | import-call, import-meta; module-body | `unit.import {:dynamic true}`, `{:meta true}`; `unit.init` |
+| suspension (J6) | generator-start, yield, await | `dc.capture {:shots :one :tag "js-gen"}` (`"js-async"` an await), §19.1's suspend (below) |
+
+**The suspensions.** A capture's region holds one `dc.abort` to the capture's own tag, whose region packs the continuation
+and the js op's operands with an `obj.new {:class "js-start"}`, `"js-yield"` or `"js-await"` and yields it; the capture's
+value is the value sent in. It is Python's yield (§26.2), and the control checker's rule (CR7-E4, §19.8): the continuation
+used once, carried out by an abort to the capture's tag. The continuation and the packed value are named `%kI` and `%yI` (I
+the unit's count of suspensions), apart from jsi's registers. The lift takes the op's operands from the packed value; the
+rest of the shape is held by the unit being its lift's lowering. (The pilot's captures had no region: the checker refuses
+them.)
+
+**The new operations** (test/core/cr11.edn, the inventory's format, INVENTORY §9's counts as `:crops`): `unit.js`
+(`unit/module`, 11), `unit.global-declare` (`unit/var`, 7), `place.lookup` (`place/lookup`, 1), `obj.property`
+(`obj/property`, 1), `obj.proto` (`obj/proto`, 1), `obj.class` (`obj/class`, 10), `core.eval` (`core/eval`, 6), `num.generic`
+(`num/generic`, 4). The three of one crop enter by CR11-5's second rule (each carries JavaScript's core semantics a call would
+hide: the descriptor model, the replaceable prototype link, lookup through run-time records; CR11-J3, CR11-J4). Each other
+operation JavaScript lowers to carries JavaScript's sentence in its table's `:doc` ("JavaScript's (SPEC §29): ..."). In the
+essential corpus's census the eight are **10,800 of 119,104 operations, 9.07 %** (the pilot's estimate 9.3 %): obj.property
+4,698, unit.js 3,198, place.lookup 1,282, core.eval 674, unit.global-declare 571, num.generic 296, obj.class 56, obj.proto 25.
+
+### 29.3 The judge
+
+`judge-ir` (one IR text): read (else refused, class `:not-read`), verified by arbace.js.dialect (`:invalid`), lowered (`:op`,
+`:collision` a js attribute that is the core's, `:shape`), printed; then the text must:
+
+1. read back by `arbace.kernel` with no problem, and print again to the same bytes;
+2. hold only operations a table of the core defines;
+3. pass the control checker (`ctl/unit-problems`: a capture's `:tag` and `:shots`, a one-shot continuation linear);
+4. pass the flow check (`flow-problems`): every operand defined before its use in its block or a block around it (an op's
+   results after its regions), every value defined once in its function (jsi's IR is structured: Python's terminator-based
+   check does not apply);
+5. lift back to the js dialect, printed by arbace.js.dialect to the IR's bytes;
+6. carry the header's `:key`, jsi's key of the source at the header's goal and strictness;
+7. be its lift's lowering, byte for byte.
+
+A failure is a row `fail`, class `:core`, with the first reason; a refusal is a row `refused` with its class. The driver adds
+the units with no print: `front` (jsi's front end refused the source: `front-negative` a parse negative by its own front
+matter, its expected verdict; `front-proposal` a test262 test of a stage 3 proposal, test/js/features.edn's `:out-of-scope`;
+`front-fixture` a test262 fixture the front end refuses as a module, a negative test's input; `front-jsx` a .js file of
+corpora.edn's `:jsx`) and `lower` (jsi's lower refused it).
+
+### 29.4 As built, and the light proof (2026-12-18, this host)
+
+- **`bin/core-kernel js-sample`: 34 judged, 0 failed.** Three samples, each jsi's IR of its source (`jsi lower`, made by hand
+  and committed with it) lowered to its `.core` byte for byte and judged: test/core/kernel/js_sample.js (a sloppy script:
+  closures, getters, optional chains, a class with a private field and a static field, a derived class with super, a
+  generator, labelled loops, for-of and for-in, switch, try/catch/finally and try/finally, with, a direct eval, arguments,
+  spread, rest destructuring, BigInt, a regular expression, delete, an async function: 527 operations, 22 functions),
+  js_sample_strict.js (a `"use strict"` script: strict tail calls, a derived constructor's return, a generator with yield*:
+  130 operations, 6 functions), js_sample_module.js (a module: import.meta, a dynamic import, a top-level await: 46
+  operations, 3 functions). The table one to one with the dialect; the ids' order `k/assign-ids`'s; 40 operations of the
+  core's tables used. Each source run on jsi gives its expected output (the strict sample `false base 5,6`, the module
+  `object 84 true`).
+- **The controls**, each failing first (the unchanged sample passes) for the reason named:
+
+| control | the change | refused by |
+|---|---|---|
+| garbled | the unit's text garbled (a parenthesis added) | `unit:` read |
+| strictness | the header's `:strictness :sloppy` made `:strict` | `bytes` (the lift's `:strict true`) |
+| strictness-key | the header and the IR both strict, the source and key kept | `key` |
+| op-dropped | an operation's line removed (the first obj.send) | `flow` (its value used before defined) |
+| drop-op | a lowering that drops the first obj.send | `flow` |
+| swap-args | a lowering that reverses a call's arguments | `bytes` |
+| op-undefined | an operation renamed (`obj.sendx`) | `check` (no table defines it) |
+| operand-undefined | an operand renamed to a value defined nowhere | `flow` |
+| operands-swapped | a binary operator's operands swapped | `bytes` |
+| operator-changed | `===` made `!==` | `bytes` |
+| js-changed | `:js :get-named` made `:set-named` (the same core operation) | `bytes` |
+| truth-changed | an if's `:truth :js` made `:ocaml` | `lift` (the table's attribute) |
+| fixed-changed | a for-of's `:over :iterator` made `:keys` | `lift` |
+| label-moved | a break's `:label` changed | `bytes` |
+| catch-tag | a try's prompt tagged `"ocaml"` | `lift` |
+| throw-tag | a throw's abort to `"ocaml"` | `lift` |
+| shots-multi | a suspension's `:shots :one` made `:multi` | `lift` |
+| continuation-twice | a suspension's continuation used twice | `control` (used 2 times) |
+| suspend-tag | a suspension's abort to `"js-async"` | `control` (not carried out by an abort to its tag) |
+| finally-dropped | a lowering that empties a finally's region | `bytes` |
+| loc-changed | an operation's `:loc` moved | `bytes` |
+| goal-changed | `:goal :script` made `:module` | `bytes` |
+| key-changed | the header's `:key` changed | `key` |
+| spacing | a space added | `unit:` printed again |
+| bytes | the IR's text with a space more (its forms equal) | `bytes` |
+
+- **jsi's essential corpus**, `bin/core-kernel js --essential` (test/js/essential-eval.txt's sources, a unit a source and
+  goal, and test262's 43 harness files at both goals): **1,107 units: 1,065 lowered and printed back byte for byte, 0 failed,
+  42 refused, all `front-negative`** (parse negatives: jsi's front end refuses them, their expected verdict). own 10 of 10,
+  QuickJS 6 of 6, test262 1,049 of 1,091. 119,104 operations; 27-40 s with 3 shards, 65 s CPU, the largest process 0.95 GB.
+  `--record` wrote test/core/kernel/js-results.edn (`{:units 1107 :pass 1065 :fail 0 :refused {:front-negative 42}
+  :operations 119104}`); a run is held to its units, equal and failed (a count changed by hand: the run fails, "the counts
+  ... the record's").
+- **The read corpora** (test/js/corpora.edn's `:read`):
+
+| corpus | units | equal | failed | refused (class) | operations | time |
+|---|---:|---:|---:|---|---:|---:|
+| QuickJS (tests/*.js, repl.js, examples/*.js) | 20 | 20 | 0 | 0 | 24,420 | 16 s |
+| arbace-own (arbace.js, wasm_exec.js, test/js/own/*.js) | 5 | 3 | 0 | 2 front-negative | 7,195 | 6 s |
+| Bun (test/**/*.test.{js,mjs,cjs}, 177 modules, 17 sloppy) | 194 | 193 | 0 | 1 front-jsx | 445,165 | 160 s |
+| test262 `--step 5` (every fifth unit) | 20,824 | 18,970 | 0 | 1,779 front-negative, 71 front-proposal, 4 front-fixture | 2,343,563 | 521 s |
+
+  Bun's 2,153 TypeScript and JSX files of `:read` are not units: `jsi lower` reads JavaScript (TypeScript's front end strips
+  them for the run, a lowering of its own not made here). **No unit of any corpus failed.** The test262 slice: 1,262 s of CPU
+  (61 ms a unit), the largest process 1.63 GB (GOMEMLIMIT 2 GiB); its census's eight new operations 7.30 % of its operations
+  (170,981 of 2,343,563). A step-50 slice measured the rate first (2,083 units, 52 s, none failed).
+- **test262 whole is not run here**: about 104,000 units (every test at each of its goals, the harness at both, the fixtures
+  as modules), about 43 minutes with 3 shards (ESTIMATE: the step-5 slice's 8 min 41 s times five), past the 20 minutes a
+  light run may take. It is the main host's (J-S3; JS-BRIEF §9), nightly by CR11-J12 (a).
+- **Versions** (the tables changed: eight operations added, JavaScript's sentence on 36 others): core 9, dc 10, num 8, obj 11,
+  place 7, scf 10, str 3, unit 12 (`bin/core-kernel enc`: 83 checks, 0 failed); `bin/core-kernel bound-gen` rewrote
+  test/core/bound/{bzip2,mixed}.core and go/arbace/corebound/adapters.ae (their dialect keys; `bin/core-kernel bound`: 18, 0
+  failed); `bin/core-kernel control`: 11, 0 failed.
+- **The pilot's twin** (tools/jscore, EXPERIMENTAL, by hand) now reads arbace.kernel.js's units: a suspension's operands from
+  its packed value. `tools/jscore/pilot.sh`: the 10 own cases equal on jsi and on the twin, `interp-static 0`, the six
+  controls as before (four differ, two refused and equal). The samples js_sample and js_sample_strict run on the twin equal to
+  jsi, every function on the core (`interp-static 0`); the module sample is refused (`js.module-body` not in the pilot's
+  evaluator: J11, slice 2's).
+
+### 29.5 The gate step, designed, not added
+
+CR11-J12 (a): the essential gate holds the round trip of the essential corpus with its controls. In test/gate/crops/js.edn,
+chain js-essential after js-essential (jsi's essential check builds jsi):
+
+```clojure
+{:name core-js :mem-gib 3 :phase :essential :chain js-essential :essential-when-changed :js :needs [js-essential]
+ :cmd "bin/core-kernel js-sample && bin/core-kernel js --essential"
+ :hosts [:stage0 :go] :never-loads [arbace.j2g] :pins ["test/js/corpora.edn"]
+ :inputs [:lib-tools :tools :jsi "bin/core-kernel" "bin/lib/core/js" "bin/lib/repr-js/build.bash" "bin/lib/repr-js/corpora.bash"
+          "arbace/kernel.ae" "arbace/kernel/js.ae" "arbace/kernel/control.ae" "arbace/js/dialect.ae" "test/js/dialect.edn"
+          "test/js/essential-eval.txt" "test/js/features.edn" "test/core/kernel/js_sample.js" "test/core/kernel/js_sample.ir"
+          "test/core/kernel/js_sample.core" "test/core/kernel/js_sample_strict.js" "test/core/kernel/js_sample_strict.ir"
+          "test/core/kernel/js_sample_strict.core" "test/core/kernel/js_sample_module.js" "test/core/kernel/js_sample_module.ir"
+          "test/core/kernel/js_sample_module.core" "test/core/kernel/js-results.edn" "test/core/flat.edn" "test/core/cstruct.edn"
+          "test/core/managed.edn" "test/core/control.edn" "test/core/cr11.edn" "test/core/dialects.edn"]
+ :summary ["^core.js|^   FAIL|^   refused " 20]}
+```
+
+and its controls in the fragment's `;;@ controls`: `core-js "arbace/kernel/js.ae"` (the sample's 25 controls live in
+`check-sample`). The `:jsi` alias already holds jsi's forms (the IR is jsi's lower), test/js/ and arbace/js/; the corpus is
+test262's pinned tree and QuickJS's (GOMODCACHE). Its memory: three judge processes at once, 0.95 GB the largest measured,
+so `:mem-gib 3` (ESTIMATE: three times the largest; `--jobs 2` halves it at a third more time). Its time: about 30 s with 3
+shards, the sample 3 s.
+test262 whole is a `:nightly` step of the same command with `--test262` (J-S3), and the read corpora's `--all` beside it.
+The twin's run of the essential runs (CR11-J12's second half) is slice 2's (J-S2).
+
+### 29.6 Decisions slice 1 adds (J-S1-D1 to J-S1-D10), not taken: what is built carries the recommended option
+
+**DECISION J-S1-D1: a suspension.**
+- (a) **§19.1's suspend, as Python's yield: a one-shot capture whose region aborts to its own tag with the continuation and the
+  operands packed by an `obj.new` (`"js-start"`, `"js-yield"`, `"js-await"`).**
+- (b) The pilot's capture with no region, its operands the js op's: the control checker refuses it (no continuation to hold
+  linear).
+- (c) A new operation (`dc.suspend`): the shape the core already has, named twice.
+- *Recommended: (a).*
+
+**DECISION J-S1-D2: the unit's key.**
+- (a) **The header's `:key` jsi's `MakeUnitKey` of the source at the unit's goal and strictness, held by the judge.**
+- (b) The goal and strictness alone: a unit of another text at the same goal would pass for it.
+- (c) The core's own key (arbace.kernel.units): not the key jsi's machine and the twin's index use.
+- *Recommended: (a).*
+
+**DECISION J-S1-D3: the units of a corpus.**
+- (a) **One unit per (source, goal): test262's both-mode files two units, the harness at both goals, QuickJS's test_builtin.js
+  once (its per-function runs are copies made by the check, not sources), parse negatives listed and refused by the front
+  end.**
+- (b) One unit per run (758's: test_builtin.js 17 times, each copy a source of its own).
+- (c) One unit per file at its first goal: the strict lowering of a both-mode file never judged.
+- *Recommended: (a).* CR11-J2's unit.
+
+**DECISION J-S1-D4: the flow check.**
+- (a) **A structured check: every operand defined before its use in its block or a block around it, every value defined once
+  in its function.**
+- (b) None: the lift's bytes catch most changes, but a value used out of scope could still print back.
+- (c) Python's terminator-based check: jsi's IR has no branches between blocks.
+- *Recommended: (a).*
+
+**DECISION J-S1-D5: the existing operations' docs.**
+- (a) **JavaScript's sentence on each operation it lowers to that gives an attribute JavaScript's meaning (36), as the other
+  crops did: eight dialects move (core, dc, num, obj, place, scf, str, unit).**
+- (b) The new operations' docs alone: five dialects move, the attributes JavaScript gives `scf.if`, `scf.loop`, `dc.prompt`
+  and the rest undefined by any table.
+- *Recommended: (a).*
+
+**DECISION J-S1-D6: the pilot's files.**
+- (a) **test/core/jspilot.ae removed (arbace.kernel.js holds its table); tools/jscore kept EXPERIMENTAL, its pilot.sh on
+  arbace.kernel.js's judge and the twin reading the suspension's shape.**
+- (b) Both kept: two tables to keep in step.
+- (c) The twin removed until slice 2: the pilot's evidence for J-S2 lost.
+- *Recommended: (a).*
+
+**DECISION J-S1-D7: the goal of a file outside test262.**
+- (a) **Its front matter's flags (module, onlyStrict) when it has them, else a module when a line begins with import or
+  export (.mjs always, .cjs never), else sloppy.**
+- (b) Every file sloppy: Bun's 177 modules refused by the front end.
+- (c) Both goals, one refused: a refusal counted for every file.
+- *Recommended: (a).*
+
+**DECISION J-S1-D8: the classes of a unit with no print.**
+- (a) **front-negative (its own verdict), front-proposal, front-fixture, front-jsx, front, lower; TypeScript files counted,
+  not units.**
+- (b) One class, front: the expected refusals not told from the others.
+- *Recommended: (a).*
+
+**DECISION J-S1-D9: the record.**
+- (a) **test/core/kernel/js-results.edn, the essential corpus's counts (units, equal, failed, refused by class, operations);
+  an essential run is held to its units, equal and failed.**
+- (b) No record: the step requires no failure only, a unit lost from the list unnoticed.
+- (c) A row per unit (1,107 lines).
+- *Recommended: (a).*
+
+**DECISION J-S1-D10: test262 whole.**
+- (a) **The main host's (J-S3), nightly: here a step-5 slice (a fifth of the units).**
+- (b) Here, about 43 minutes by estimate: past a light run's 20 minutes, asked first.
+- *Recommended: (a).*
+
+### 29.7 The main host's runs
+
+- `bin/core-kernel js-sample` and `bin/core-kernel js --essential` on linux-amd64 (jsi built by bin/lib/repr-js/build.bash; the
+  same counts expected: 1,107 units, 1,065 equal, 42 front-negative).
+- `bin/core-kernel js --test262` whole (about 104,000 units; about 43 minutes here by ESTIMATE) and `bin/core-kernel js --all`
+  (test262, QuickJS, arbace-own and Bun's JavaScript): J-S3's round trip half; every refusal in its class.
+- The steps whose inputs this slice moved: the core's tables (test/core/flat.edn, cstruct.edn, managed.edn, control.edn,
+  cr11.edn, dialects.edn) and the boundary units (test/core/bound/{bzip2,mixed}.core, go/arbace/corebound/adapters.ae), so
+  the core's checks and samples on that host (bound-sample, managed-sample, the crops' `*-sample` verbs) and whatever build
+  embeds corebound.
+- §29.5's step added to test/gate/crops/js.edn, and the gate's reading of it, after the tag (the main host's).

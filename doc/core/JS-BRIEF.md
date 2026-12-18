@@ -19,7 +19,8 @@ the record of the brief.
 
 ## 0. Measured (2026-12-18, this host)
 
-**Slice 1's round trip** runs on stage 0 through `test/core/jspilot.ae`:
+**Slice 1's round trip** ran on stage 0 through the pilot's `test/core/jspilot.ae` (since J-S1, queue 782, it is
+`arbace.kernel.js`, doc/core/SPEC.md §29, and the pilot's file is gone):
 
 - The steps: jsi's IR, lowered onto the core, printed, read back by `arbace.kernel` with no problem, printed again to the same
   bytes, lifted back to the js dialect, and printed by `arbace.js.dialect` byte for byte as jsi printed it.
@@ -121,6 +122,9 @@ The machine is closure compilation over heap frames (doc/js/SPEC.md §11.4):
   or nothing per unit. The pilot's twin reuses it unchanged (§8).
 
 ## 2. The lowering (test/core/jspilot.ae, EXPERIMENTAL)
+
+As the pilot built it. J-S1 (queue 782) made it `arbace.kernel.js` (arbace/kernel/js.ae): the same table, the suspensions as
+§19.1's suspend, the header's `:key`; doc/core/SPEC.md §29 is its record.
 
 The unit's shape follows Python's slice 1 (SPEC §26.2):
 
