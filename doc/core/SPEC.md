@@ -8001,6 +8001,8 @@ gate step's `:mem-gib` 2 to 3.
 - (c) The libraries' code kept compiled between runs (an image of the evaluator's closures): the cost gone, a second format to
   keep in step with the units.
 - *Recommended: (a)*, then the follow-up; the user's to rule whether the factor binds sub-second runs.
+- **Ruled (the user, 2026-12-18): CR11-16 (b), the factor 3 measured, not judged, below 1 s on hsi**, as built; the follow-up
+  is queue 810 (§27.20).
 
 ### 27.17 The main host's runs (x86_64), queue 796
 
@@ -8117,6 +8119,80 @@ writer (queue 795c) shared.
   lowering's list fails; essential is the user's to rule.
 - (b) Essential: 3.6 s, but the essential gate's list is the user's.
 - (c) Not a step (as before): the round trip checked only by hand.
+- *Recommended: (a).*
+
+### 27.20 The library closures a run enters, read alone (queue 810)
+
+On branch cr11-haskell-lazy-810-1218 from 46f6108c8 (this host, arm64, stage 0, CPUs 0-3, GOMAXPROCS 4, GOMEMLIMIT 6 GiB, under
+`ulimit -v 8 GiB`): CR11-16 (b)'s follow-up (CR11-H31). corehs read a library module's whole unit at its first closure's
+compilation; timed in a build with timing lines (not kept), samples/Classes's core side spent 174 ms reading 27 units (16 MB, the
+largest 50 ms) and 42 ms registering its index's 46,000 lines, of its 0.42 s (hsi 0.26 s).
+
+**The closure index** (CR11-H39 (a)). Each library unit gets `UNIT.cix` beside it in the store (haskell-run's `hs_cix`, made
+when the libraries' index is made, kept by the unit's name): `cix 1 SIZE` (the unit's bytes), then `NAME TAB OFF TAB LEN TAB
+SOFF TAB SLEN` a top-level closure or thunk, its operation's bytes and its `unit.global-set`'s, found from the printer's lines
+(an operation of the unit's block starts a line; brackets counted outside strings, a string's lines carried). The libraries'
+index lists it as the `mod` line's fourth field (its key's prefix `libidx-3`); a unit it cannot index has none and is read
+whole. corehs, for a module with an index, reads the index at the module's first closure and each closure's two spans alone
+(`ReadAt`), parses the two operations and lifts that one; the 850 library units' indexes are 3.3 MB, made in 28 s. The program's
+own units are read whole as before (CR11-H41 (a)). A closure's key, the lowering's key (ns-closure's) and the units are unchanged.
+
+**The guard** (CR11-H40 (a)). A closure served by the index is refused, class `index` (construct `closure`), by name, unless the
+index's SIZE is the unit's size, the first span is one `obj.closure` or `lazy.thunk` operation of one result, and the second one
+`unit.global-set` of that result whose `:name` is the closure asked for; the refusal is a fallback (§27.15), its row never equal.
+Two controls plant a wrong index for GHC.Internal.System.IO in Nfib's index (haskell-run-sample's FIND `index:swap` and
+`index:stale`, REPL the module and closures) and pass only when `print` is refused by name, class `index`, never on a difference:
+- **index-swap**: print's and print1's places swapped. On a planted build without the guard (the size check and the span checks
+  dropped) print1's bytes are compiled for print and refused `shape let` by gen (by luck, not by name): FAIL. Now `the index
+  serves ghc-internal:GHC.Internal.System.IO/print1 at 9683, not .../print`: ok.
+- **index-stale**: a copy of the unit one line longer than its index says, every place still its closure's. Without the guard
+  the run is the evaluator's, silent: FAIL. Now `index: stale, its header "cix 1 168414", the unit 168448 bytes`: ok.
+
+**Measured**, interleaved (one process at a time, each program's three runs in a rotating order, three rounds, this host pinned to
+CPUs 0-3): hsi (no units), **new** (this hscore, the closure indexes) and **old** (46f6108c8's hscore on the same index without
+the fourth field: every library unit read whole); a program's factor its core's least run over hsi's least, the 61 short
+programs of samples and synthetic (Loop, at the memory cap, §27.15, not run; Nfib apart):
+
+| | geometric mean (median runs; slowest core run) | worst | over 3 | Nfib |
+|---|---|---|---|---|
+| old (46f6108c8) | 3.69 (3.60; 5.06) | 8.40, LibContainers 0.42 / 0.05 s | 42 | 1.08 (3.23-3.34 / 2.99-3.39 s) |
+| new | **2.11** (2.05; 2.81) | **3.00**, LibPosix 0.18 / 0.06 s | **0** | **0.99** (2.97-3.12 / 2.99-3.39 s) |
+
+The sums of the least runs: old 28.12 s, new 19.30 s, hsi 13.49 s. Every program's status is alike on the three sides (Echo,
+Exc, runtime-exceptions, Trace and runtime-loop exit non-zero as their plans expect). `bin/core-kernel haskell --run --only` the
+62 (2 min 52 s): 62 equal, 0 fallbacks, 15,135 closures on the core, 0 refused. haskell-run-sample: 9 equal, 0 fallbacks, 23
+controls (withheld-lib's unchanged: `fallback:absent 65 closures`, absent/package), 0 failed, Nfib 1.03x; run-judging-test 36 ok.
+What remains of the fixed cost is mostly the registration of the index's 46,000 lines (42 ms in Classes; CR11-H42).
+
+### 27.21 Decisions queue 810 adds (CR11-H39 to CR11-H42), not taken: what is built carries the recommended option
+
+**DECISION CR11-H39: finding a library closure's bytes.**
+- (a) **A closure index beside each library unit, made by haskell-run when the libraries' index is made, its spans read alone**:
+  a run reads only the closures it enters; the index a derived file, kept with its unit.
+- (b) corehs scans the unit's bytes at the module's first closure (no file kept): no index to go stale, but every entered
+  module's whole unit still read (16 MB for Classes), only the parsing saved.
+- (c) The lowering writes one file a closure: no index, but 44,825 files, and the printer and the unit format change.
+- *Recommended: (a).*
+
+**DECISION CR11-H40: the index's guard.**
+- (a) **Every served closure checked (the unit's size, one closure operation, its `unit.global-set` naming it), else refused
+  `index` by name, a fallback**: a wrong offset or a stale index never runs.
+- (b) A digest of the unit in the index, checked at the module's first closure: catches every change, but reads the whole unit
+  again (the cost back).
+- (c) None, trusting the store's content addressing: a planted or stale index runs another closure silently (index-swap,
+  index-stale).
+- *Recommended: (a).*
+
+**DECISION CR11-H41: the program's own units.**
+- (a) **Read whole, as before**: a program's modules are small, and the controls edit copies of them (an index would have to
+  follow each edit).
+- (b) Indexed too: one path, but each edit control remakes the index of its copy.
+- *Recommended: (a).*
+
+**DECISION CR11-H42: the fixed cost left.**
+- (a) **Kept, measured and named: the index's 46,000 lines parsed and registered each run (42 ms in Classes), the follow-up a
+  faster parse (no Sscanf) or the libraries' lines registered from a binary table**; no program over the factor now.
+- (b) Done here: a further change to corehs's registration with no program over the factor to show for it.
 - *Recommended: (a).*
 
 ## 28. CR11: Go's evaluator over goi's machine (slice 2, queue 716)

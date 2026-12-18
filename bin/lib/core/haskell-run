@@ -36,6 +36,8 @@
 # now logged by hs_shapes from hsi's own list of the closures entered, HSI_AOT_MODULES; refused: every one refused by name;
 # nocore: none entered). Rows in $work/haskell-run/rows.tsv, the speed (the least of the
 # R runs of each side, the run's seconds) in time.tsv.
+# Queue 810 (SPEC §27.20): each library unit gets a closure index (hs_cix, UNIT.cix, the mod line's fourth field), and corehs
+# reads a library closure's bytes alone when it is compiled, refused by name (class index) unless they are that closure's.
 # Queue 796 (SPEC §27.15): the libraries on the evaluator and no silent fallback. Every module of the library packages
 # (CORE_HASKELL_LIB_PKGS, default hs_lib_pkgs: 20 packages, the 18 whose modules the run corpora enter, 213 modules, and
 # ghc-prim and ghc-bignum, which none enters; "none" for none) is lowered once and its
@@ -112,6 +114,36 @@ hs_unit_store() {
   mkdir -p "$hs_ust/lib"
 }
 
+# hs_cix UNIT: the unit's closure index (queue 810, CR11-H39 (a)) beside it, UNIT's .cix: "cix 1 SIZE" (the unit's bytes), then
+# NAME TAB OFF TAB LEN TAB SOFF TAB SLEN a top-level closure or thunk: its operation's bytes and its unit.global-set's, found by
+# the printer's lines (an operation of the unit's block starts a line, its brackets counted outside strings, a string's lines
+# carried). corehs reads a library closure's two spans alone and refuses it (class index, by name) unless they are that
+# closure's; a unit it cannot index (no block, brackets unbalanced, a name with a tab) has none and is read whole
+hs_cix() {
+  local u=$1 x=${1%.core}.cix
+  [ -f "$x" ] && return 0
+  LC_ALL=C awk '
+    BEGIN { d = 0; td = -1; off = 0 }
+    { ls = off; off += length($0) + 1
+      i0 = ins; s = (ins ? "\"" : "") $0; gsub(/\\./, "", s); q = s; ins = gsub(/"/, "", q) % 2
+      gsub(/"[^"]*"/, "", s); sub(/"[^"]*$/, "", s); o = s; c = s
+      no = gsub(/[[({]/, "", o); nc = gsub(/[])}]/, "", c)
+      d0 = d; d += no - nc
+      if (td < 0) { if ($0 ~ /^\(block nil \[\] :id [0-9]+$/ && unit) td = d; if ($0 ~ /^\(op \[\] unit\.haskell /) unit = 1; next }
+      if (!i0 && d0 == td && $0 ~ /^\(op \[/) {
+        cur = ""; cs = ls
+        if (match($0, /^\(op \[%[0-9]+\] (obj\.closure|lazy\.thunk) /)) { cur = substr($0, 6, RLENGTH - 5); sub(/\].*/, "", cur) }
+        else if ($0 ~ /^\(op \[\] unit\.global-set \[%[0-9]+\] /) {
+          r = $0; sub(/^\(op \[\] unit\.global-set \[/, "", r); sub(/\].*/, "", r)
+          if ((r in st) && match($0, /:name "([^"\\]|\\.)*"/)) {
+            n = substr($0, RSTART + 7, RLENGTH - 8); gsub(/\\\\/, "\001", n); gsub(/\\"/, "\"", n); gsub(/\001/, "\\", n)
+            if (n ~ /\t/) bad = 1
+            out[++k] = n "\t" st[r] "\t" ln[r] "\t" ls "\t" (off - ls) } } }
+      if (cur != "" && d == td) { st[cur] = cs; ln[cur] = off - cs; cur = "" } }
+    END { if (td < 0 || d != 0 || ins || bad) exit 1; print "cix 1 " off; for (i = 1; i <= k; i++) print out[i] }' "$u" > "$x.$$" &&
+    mv "$x.$$" "$x" || rm -f "$x.$$"
+}
+
 # hs_lower OUT LIST FAULT: LIST's modules (ID TAB PATH) lowered by one process into OUT (arbace.kernel.haskell units), its lines
 # (ID TAB unit TAB FILE | ID TAB refused TAB WHY) in OUT/out.tsv. Fails (queue 796c) when the run loaded a namespace the key does not
 # cover (ns_closure_extra on its CORE_HASKELL_LOADED) or wrote another count of lines than LIST's, or other ids or another order
@@ -147,7 +179,7 @@ hs_libidx() {
   pk=$(printf '%s\n' $pk | LC_ALL=C sort -u | tr '\n' ' '); pk=${pk% }
   hs_unit_store || return 1; lk=$HS_LKEY; st=$hs_ust; d=$hs_ust/lib
   # (the shapes made by hscore itself, HS_EXE, never HS_AOT_EXE, a control's generator for the program's: its digest the key's)
-  key=$(printf '%s\n' libidx-2 "$lk" "$HS_LIBS" "$pk" "$(sha256sum < "$HS_EXE" | cut -c1-64)" | sha256sum | cut -c1-32)
+  key=$(printf '%s\n' libidx-3 "$lk" "$HS_LIBS" "$pk" "$(sha256sum < "$HS_EXE" | cut -c1-64)" | sha256sum | cut -c1-32)
   if [ ! -f "$d/$key.idx" ] || [ ! -f "$d/$key.mods" ]; then
     local tmp=$w/lib; rm -rf "$tmp"; mkdir -p "$tmp/lower"; : > "$tmp/todo.tsv"; : > "$tmp/all.tsv"
     for p in $pk; do
@@ -168,9 +200,12 @@ hs_libidx() {
       done
     fi
     : > "$tmp/idx"; : > "$tmp/mods"
+    # (queue 810) each library unit with its closure index (hs_cix), the mod line's fourth field: corehs reads its closures alone
     while IFS=$'\t' read -r mk h; do
       printf '%s\t%s\n' "$mk" "$(cat "$st/$h.idx")" >> "$tmp/mods"
-      [ "$(cat "$st/$h.idx")" = unit ] && printf 'mod\t%s\t%s\n' "$mk" "$st/$h.core" >> "$tmp/idx"
+      [ "$(cat "$st/$h.idx")" = unit ] || continue
+      if hs_cix "$st/$h.core"; then printf 'mod\t%s\t%s\t%s\n' "$mk" "$st/$h.core" "$st/$h.cix" >> "$tmp/idx"
+      else printf 'mod\t%s\t%s\n' "$mk" "$st/$h.core" >> "$tmp/idx"; fi
     done < "$tmp/all.tsv"
     # the shapes: hsi's own generator on every closure of the modules lowered (any program's directory: the first's)
     awk -F'\t' '$2 == "unit" {print $1}' "$tmp/mods" > "$tmp/modules"
@@ -702,6 +737,23 @@ run_haskell_run_sample() {
       elif [ "$find" = cover:aot-shape ]; then
         sed -i 's/^fn\t\(.*\)\t0x[0-9a-f]*$/fn\t\1\t0x1/' "$(cut -f2 "$c/map.tsv")"
       elif [[ $find == plan:* ]]; then :
+      # (queue 810) a library module's closure index planted wrong in the program's index, REPL "MODULE [A B]": index:swap A's and
+      # B's places swapped in a copy of MODULE's index (A served B's bytes), index:stale a copy of MODULE's unit one line longer
+      # than its index says (every place still the same closure's): each must be refused by name (class index), never run
+      elif [[ $find == index:* ]]; then
+        local x ml mk ma mb; x=$(cut -f2 "$c/map.tsv"); read -r mk ma mb <<< "$repl"
+        ml=$(awk -F'\t' -v m="$mk" '$1 == "mod" && $2 == m && NF == 4' "$x")
+        [ -n "$ml" ] || { echo "   FAIL control $name: no indexed module $mk in $prog's index"; nf=$((nf + 1)); continue; }
+        cp "$(cut -f3 <<< "$ml")" "$c/ix.core"; cp "$(cut -f4 <<< "$ml")" "$c/ix.cix"
+        case $find in
+          index:swap) awk -F'\t' -v OFS='\t' -v a="$ma" -v b="$mb" 'NR == FNR { if ($1 == a) pa = $2 OFS $3 OFS $4 OFS $5; if ($1 == b) pb = $2 OFS $3 OFS $4 OFS $5; next }
+                        $1 == a && pb != "" { print a, pb; next } $1 == b && pa != "" { print b, pa; next } { print }' "$c/ix.cix" "$c/ix.cix" > "$c/ix.swap"
+                      cmp -s "$c/ix.swap" "$c/ix.cix" && { echo "   FAIL control $name: no $ma and $mb in $mk's index"; nf=$((nf + 1)); continue; }
+                      mv "$c/ix.swap" "$c/ix.cix" ;;
+          index:stale) printf ';; a line the index does not know\n' >> "$c/ix.core" ;;
+          *) echo "   FAIL control $name: no index control $find"; nf=$((nf + 1)); continue ;;
+        esac
+        awk -F'\t' -v OFS='\t' -v m="$mk" -v u="$c/ix.core" -v i="$c/ix.cix" '$1 == "mod" && $2 == m { $3 = u; $4 = i } { print }' "$x" > "$x.new" && mv "$x.new" "$x"
       else
         # the unit edited: FIND's first occurrence in the program's units (a copy of the store's)
         local x f g hit=""; x=$(cut -f2 "$c/map.tsv")
@@ -747,6 +799,12 @@ run_haskell_run_sample() {
       local row; row=$(awk -F'\t' -v i="$id" '$1 == i { print $2 "\t" $8 }' "$c/rows.tsv")
       if [ "${row%%$'\t'*}" = refused ] && [[ ${row#*$'\t'} == "$xp "* ]]; then r="ok   (the run hsi's alone, judged refused: $(echo "${row#*$'\t'}" | cut -c1-110))"
       else r="FAIL (judged $(echo "$row" | tr '\t' ' ' | cut -c1-120), not refused $xp)"; nf=$((nf + 1)); fi
+    elif [[ $find == index:* ]]; then
+      # (queue 810) a wrong index caught by name alone: the closure EXPECT names refused with class index (its construct closure);
+      # a difference, or any other refusal, is the index served unchecked
+      if awk -v x="$xp" 'BEGIN {split(x, e, " ")} $1 == "hsi" && $3 == e[1] && $4 == e[2] && (e[3] == "" || $5 == e[3]) {f = 1} END {exit !f}' "$lg"; then
+        r="ok   (refused: $(awk -v n="${xp%% *}" '$1 == "hsi" && $3 == n' "$lg" | head -1 | cut -d' ' -f2- | cut -c1-140); core $cv, hsi $hv)"
+      else r="FAIL (not refused by name: core $cv status $cst, hsi $hv status $hst, $(grep -m1 '^hsi ' "$lg" | cut -d' ' -f2-5 | sed 's/^$/nothing/') refused)"; nf=$((nf + 1)); fi
     elif [ "$cv" != "$hv" ] || [ "$cst" != "$hst" ] || ! cmp -s "$o.core.stdout" "$o.hsi.stdout" || ! cmp -s "$o.core.stderr" "$o.hsi.stderr"; then
       r="ok   (core $cv status $cst, hsi $hv status $hst)"
     # (queue 743, M1) a refusal catches a control only when it is the one EXPECT names (NAME CLASS: the closure the change is in, the
