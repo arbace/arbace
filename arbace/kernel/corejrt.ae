@@ -119,9 +119,16 @@
              (java.lang.reflect.Modifier/isPublic (.getModifiers p)) (not (instance? p a)))
     (throw (class-cast a p))))
 
-(defn- invoke-method [^java.lang.reflect.Method m t ^objects args]
-  (try (.invoke m t args)
-       (catch java.lang.reflect.InvocationTargetException e (throw (.getCause e)))))
+(defn- invoke-method
+  "m invoked on t. An interface's method on an object of a class made at run time (a proxy or reify the runtime made, its
+  class no Go type with the interface's methods) is its class's own method, as the reflector finds it (CR9-54): the host's
+  invoke of the interface's method converts to the interface's Go type, which such an object has not."
+  [^java.lang.reflect.Method m t ^objects args]
+  (let [m (if (and (some? t) (.isInterface (.getDeclaringClass m)) (arbace.lang.Compiler$AOT/isDyn t))
+            (or (try (.getMethod (class t) (.getName m) (.getParameterTypes m)) (catch Throwable _ nil)) m)
+            m)]
+    (try (.invoke m t args)
+         (catch java.lang.reflect.InvocationTargetException e (throw (.getCause e))))))
 
 (defn- resolve-method ^java.lang.reflect.Method [^Class c ^String nm ps]
   (or (try (.getMethod c nm (into-array Class ps)) (catch Throwable _ nil))
@@ -585,13 +592,19 @@
         sets (for [[_ o] (k/all-ops [uop]) :when (= 'unit.global-set (k/op-name o))] (attrs-of o))
         names (distinct (map :name sets))
         dynamic (set (keep #(when (:dynamic %) (:name %)) sets))
+        ;; a name the unit only declares (its defining form refused, left out: arbace.spec.alpha's spec-impl, a reify's) is
+        ;; the runtime's var, as the refused form's (CR9-60): a private var of its own would stay unbound
+        declared (set (for [nm names :when (every? :declare (filter #(= nm (:name %)) sets))] nm))
+        ;; a defonce's name the runtime's var too (CR9-61): its root bound, the defonce keeps it, as a namespace loaded again
+        ;; does (arbace.spec.alpha's registry-ref, the atom arbace.core.specs.alpha's specs are in)
+        once (set (keep #(when (:once %) (:name %)) sets))
         interned (fn [nm] (let [s (symbol nm)] (intern (create-ns (symbol (namespace s))) (symbol (name s)))))
         globals (atom (into {} (for [nm names]
                                  [nm (case mode
                                        ;; named, not interned: it prints as the runtime's does (CR9-33); a dynamic var the
                                        ;; runtime's own, so that a binding of its name (a macro's expansion, a caller's) is
                                        ;; the one the unit's code sees (CR9-37)
-                                       (:private :live-frame) (if (contains? dynamic nm) (interned nm) (private-var nm))
+                                       (:private :live-frame) (if (or (contains? dynamic nm) (contains? declared nm) (contains? once nm)) (interned nm) (private-var nm))
                                        :install (interned nm))])))
         cx {:defs defs :globals globals :live-frame (or (= mode :live-frame) (= "live-frame" (System/getenv "ARBACE_CORE_CONTROL")))}
         forms (mapv (fn [rg]
