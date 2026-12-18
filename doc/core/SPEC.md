@@ -2378,7 +2378,9 @@ test/core/c2r-divergences.edn).
 K3 (doc/KERNEL-DEMO-SURVEY.md §8: the ladder, the first ten TUs in Rust booting to the same transcript) on c2r's core passes:
 doc/core/K3-BRIEF.md. It holds the boot path in Linux 7.3.8's pinned tree, the raise-only measurement of 22 TUs on that path
 under an approximate configuration (2026-12-18), and the slices with their sizes (K3-S0 to S7). It also holds the decisions
-K3-D1 to D8 (nothing taken) and the questions K3-Q1 to Q11 for the demo's tree. Nothing is built.
+K3-D1 to D8 (nothing taken) and the coordinator's answers to its questions K3-Q1 to Q11, read from the demo's tree the same
+night. They correct the configuration: the demo's resolved `.config` is kept on its host, so the measurement is to be repeated on
+it, with the `-E` texts regenerated and checked by their recorded digests. Nothing is built.
 
 The measurement found four gaps in Arbace's general GNU C:
 

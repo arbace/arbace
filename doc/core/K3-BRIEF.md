@@ -1,9 +1,10 @@
 # K3: the kernel's boot transcript on c2r's core passes, a brief
 
 Status: a design note with measurements, queue 804, 2026-12-18. **Nothing is built**; no file under `arbace/`, `bin/` or
-`test/` changed. Base: branch `k3-brief-804-1218` from `00d2379c7` (K2 round 13). The decisions (§6) are the user's; the
-questions (§7) are for the coordinator, who answers them from the demo's tree (`/root/kernel-demo`, not on this host). SPEC
-§15.12 points here.
+`test/` changed. Base: branch `k3-brief-804-1218` from `00d2379c7` (K2 round 13). The decisions (§6) are the user's. §7 holds
+the coordinator's answers to the brief's questions K3-Q1 to Q11, read the night of 2026-12-18 from the demo's tree and its store
+(`/root/kernel-demo`, `/root/arbace/.tmp/kernel-demo`, on the demo's host, read only; the queue's reports/804-k3-answers.md).
+They correct §3.1's configuration caveat. SPEC §15.12 points here.
 
 Sources:
 
@@ -76,8 +77,9 @@ panic, after `prepare_namespace` (`init/do_mounts.c:457`) and `kernel/panic.c`.
 **What this means for the ladder.** Nothing reaches the transcript until step 7. Every TU in steps 1-6 runs silently and must be
 right, or the transcript is empty rather than different. A Rust TU on that stretch that breaks gives no line to compare: the
 judge's verdict is "no transcript", and debugging needs a side channel. The candidates are `earlyprintk=serial`, which changes
-the command line and so the transcript, or KDS15 (b)'s PVH entry; K3-Q7 asks what kdvmm has. The executed set (KDS §6.2) is not
-measured yet (K3-Q5).
+the command line and so the transcript, or KDS15 (b)'s PVH entry, which kdvmm lacks (K3-Q7). §7's answers give two diagnostic
+channels instead: `earlycon=uart8250,io,0x3f8` for diagnostic boots, never judged, and kdvmm's "exit N at rip X" on any
+unexpected exit, read against System.map (K3-Q4). The executed set (KDS §6.2) is not measured yet (K3-Q5).
 
 ## 3. What c2r refuses on the way: measured
 
@@ -92,7 +94,17 @@ A kernel TU needs:
 
 This host has no gcc (the brief forbids host toolchains) and no kconfig binary. K1 read gcc's `-E` output, made on the demo's
 host, and the demo's `.config` is not here. So **an exact measurement is not possible here**. The probe measured what can be
-measured, with every approximation named:
+measured, with every approximation named.
+
+**Corrected by K3-Q2 and Q3 (§7).** The demo's resolved configuration is kept on its host: the store's `ref/out/.config`, SHA-256
+`e935b305...79ea88d4`, 40,915 bytes, 499 options `=y`, made from the fragment `plan/k0.config` (`345090f8...2706f`), with the
+reference build's whole `O=` tree, `include/generated/` included. K1's `-E` texts are gone, but each unit's digest is recorded
+(`results/read-k1.edn`'s `:i-sha256`, 539 rows), and so is each unit's command line (1,156 Kbuild `.cmd` files and
+`compile_commands.json`'s 635 entries). **The numbers of this section and of §3.2 are the approximation's.** They are to be
+measured again on the exact configuration: each TU's `-E` regenerated from the pinned tarball by its `.cmd` (`-E` for `-c`) with
+the demo's pinned compiler (`pin/toolchain.edn`: Alpine's gcc 15.2.0-r9 for x86_64), each checked against its `:i-sha256`, then
+§3.2's raise over those texts. Two routes: (a) the store's files and the pinned compiler reach this host, the user's call
+(decisions item 29, (a) recommended); (b) the regeneration runs on the demo's host and only the texts, by digest, come here.
 
 - **The configuration:** `approx.config`, 269 lines by hand, from the survey's §1.2. To those it adds:
   - the 178 unconditional `select`s of `config X86` and `config X86_64` (`arch/x86/Kconfig`);
@@ -285,6 +297,21 @@ lib leaves or on the path, and are the cheapest:
 After S1-S4, their own not-yets are 0-3 each. Their header asm functions go to S6's shims. Whether each runs on the boot path is
 K3-Q5's executed set: KDS §6.2 asks for ten that the boot executes.
 
+**What §7's answers change in the slices.**
+- **S0:** K3-Q10 found the packed enum's layout bug in Arbace's own fixture too (`test/c/c23/gnu_kernel_constructs.c:10-16`
+  asserts a size of 1, which ci's checker would fail), so S0 also scans C's stored corpora for packed enums.
+- **S1:** K3-Q9: the Rust sysroot for `x86_64-unknown-none` is not scripted, and its `compiler_builtins` is a 6 KB stub. S1 or
+  S7's first day scripts it at rustc 1.99.1's pin, choosing between the real `compiler_builtins` (with `mem`) and the kernel's
+  own `mem*` functions.
+- **S7 is smaller:** K3-Q6: `bin/run-k1 link` and `control` are the ladder's driver already. A rung is a subset of objects
+  swapped in a copy of the `O=` tree, then Kbuild's `make bzImage`, with the source extracted at its recorded path (K3-Q2).
+- **The silent prefix (§2.2):** K3-Q4: for diagnostic boots only, never judged, `earlycon=uart8250,io,0x3f8`
+  (`CONFIG_SERIAL_EARLYCON=y`) writes from setup_arch's early parameters on. Before that, kdvmm stops any unexpected exit
+  (a triple fault included) with "exit N at rip X" and stops on HLT, and that RIP read against System.map names the function.
+- **Step 2 of §2.2 can join the ladder** (K3-Q11): `gdt_idt.c` and `map_kernel.c` compile with `-fPIC` into NAME.o, then
+  `objcopy --prefix-symbols=__pi_` makes NAME.pi.o. A printed TU follows NAME.o's command and then that objcopy step, a
+  post-step beside objtool in k1.py's `tus()`.
+
 **In all**, S0-S6 come to about 1,100-1,750 lines of Arbace with 8-9 fixtures. At c2r's pace that is 4-7 days, before S7's
 demo-side 3-5 days and the debugging of a silent prefix (§2.2): about two weeks to the first ten, as the survey's 3-5 days for
 K3 assumed c2r's TU shape already built.
@@ -329,7 +356,8 @@ K3 assumed c2r's TU shape already built.
 
    *Recommended: (a).* It is a layout bug, and c2r's layout lines would carry it.
 6. **K3-D6, where K3's reads come from.** Options:
-   - (a) KDS12 (a): gcc's `-E` per TU on the demo's host, recorded by digest, as K1 read them.
+   - (a) KDS12 (a): gcc's `-E` per TU on the demo's host, recorded by digest, as K1 read them. The texts themselves are no
+     longer kept, but their digests and command lines are (K3-Q3), so they are regenerated and checked by digest (§3.1).
    - (b) repr/c's own preprocessing with `-include` and the demo's configuration, after gaps 1-3 are fixed.
 
    *Recommended: (a) for K3*, K1's proven path. Gaps 1-3 are recorded for (b) and fixed when KDS12 (b) starts, each with a
@@ -345,35 +373,50 @@ K3 assumed c2r's TU shape already built.
 
    *Recommended: (a).* It is (b)'s lib leaves plus four on the path, each measured.
 
-## 7. Questions for the coordinator (answerable from `/root/kernel-demo` by reading)
+## 7. The coordinator's answers (from `/root/kernel-demo` and its store, read only, 2026-12-18 night)
 
-1. **K3-Q1, the demo's state.** Which branches exist, and where do they point? Is `k1-print-proof` (`b148736`) merged into the
-   demo's main? Are K0's pieces (`bin/fetch-kernel`, the reference build's script, kdvmm, the recorded transcripts and their
-   SHA-256, the judge `bin/judge-boot`) committed, and at which paths? *Changes:* whether K3-S7 starts from a K0/K1 base or
-   builds it.
-2. **K3-Q2, the configuration.** The demo's resolved `.config` (its path and SHA-256), and whether the reference build's
-   `include/generated/` (`autoconf.h`, `bounds.h`, `asm-offsets.h`, `rq-offsets.h`) is kept in its store. *Changes:* §3's
-   approximation becomes exact, and the hdr column and the asm counts move (§3.2).
-3. **K3-Q3, the preprocessed TUs.** Does the demo keep K1's gcc `-E` texts per TU (by digest, with each TU's command line from
-   `compile_commands.json`)? *Changes:* with them, §3's measurement can be rerun exactly on this host with no toolchain, and
-   gaps 1-3 drop out of K3 (K3-D6 (a)).
-4. **K3-Q4, the transcript's head.** The reference transcript's first ten lines. Do any appear before `console_init` by another
-   route (an early console from the command line or kdvmm's setup)? *Changes:* whether §2.2's silent prefix holds, which
-   decides how far before step 7 a Rust TU can be judged at all.
-5. **K3-Q5, the executed set.** Has the `KVM_SET_GUEST_DEBUG` measurement (KDS §6.2) been made, and which TUs does the boot
-   execute? *Changes:* K3-D8's ten. A TU that is never executed is linked but proves nothing.
-6. **K3-Q6, the ladder's driver.** Does any of KDS9 (a) exist: the object swap, the `.cmd` no-op or the stage after
-   `vmlinux.a`, the relink to bzImage? K1 linked "by Kbuild's own steps": is that driver reusable for a foreign object?
-   *Changes:* K3-S7's size.
-7. **K3-Q7, kdvmm.** Is it committed? Does it have the PVH entry (KDS15 (b)) or a debug channel (a second port, a
-   `KVM_EXIT_IO` log of every write) besides the 16550A? *Changes:* how a silent failure in §2.2's steps 1-6 is debugged.
-8. **K3-Q8, objtool.** In the reference build, does objtool run per object or on `vmlinux.o`, and with which options (the
-   `.cmd` of an object, and the link's)? *Changes:* when a Rust object first meets objtool (R4), and whether S5's attributes
-   need more (`.discard.*`, `ANNOTATE_*`).
-9. **K3-Q9, rustc for the target.** Is P5's core and compiler_builtins build for `x86_64-unknown-none` scripted in the demo, at
-   rustc 1.99.1's pin? *Changes:* K3-S7's first day.
-10. **K3-Q10, the checker on the kernel (KDS22).** Has ci's checker run over any of K1's units since K1? With which failures,
-    and do the packed-enum assertions (gap 4) appear? *Changes:* K3-S0's size: a census of what else the checker refuses on the
-    real texts.
-11. **K3-Q11, the `.pi` objects.** How do `arch/x86/boot/startup/*.c` build (the `__pi_` prefix by objcopy, `-fPIC`, their
-    flags)? *Changes:* whether step 2 of §2.2 can join the ladder at all, or stays C like the wrapper until K6.
+The questions as §7 first asked them are in this file's first version (de02c6b31); the full answers are the queue's
+reports/804-k3-answers.md. kernel-demo has no remote. Moving its files or the store's products to this host is the user's call
+(decisions item 29); until then K3 plans both routes of §3.1.
+
+1. **K3-Q1, the demo's state.** `k1-print-proof` (`b148736`) is **not merged**. kernel-demo's main is `05fdff9` (K0's closing
+   commits), and k1-print-proof branches from `6472e24`, 20 files apart. Its pieces: the fetch `bin/fetch` with `pin/linux.edn`
+   and `pin/toolchain.edn` (gcc 15.2.0-r9, binutils 2.45.1-r1, by exact Alpine versions); the reference build `bin/ref-k0`;
+   the VMM `vmm/main.go` with `bin/kdvmm`; the judge `bin/judge-boot` with `bin/lib/judge_boot.py`; K1's driver `bin/run-k1`
+   with `bin/lib/k1.py` and `k1_overlay.py`; `bin/demo`. The transcripts: `ref/boot-k0.txt` (129 lines), `ref/k0/boot-{a-2,b-1}.txt`
+   and `results/k1/boot-k1-{1,2}.txt`. Arbace's side is `kernel-k1-1207` (`15c013bc3`).
+2. **K3-Q2, the configuration.** Kept: the store's `ref/out/.config` (`e935b305...79ea88d4`, 499 `=y`), its fragment
+   `plan/k0.config`, the build knobs (KBUILD_BUILD_TIMESTAMP 2026-12-06, USER and HOST kd, VERSION 1), and the whole `O=` tree
+   with `include/generated/` (autoconf.h, asm-offsets.h, bounds.h, compile.h, rq-offsets.h, ...). The extracted source tree is
+   gone; the tarball is kept (`92e118f3...0eec`). §3's approximation differs from it, so §3 is re-measured (§3.1).
+3. **K3-Q3, the preprocessed TUs.** The `-E` texts are **not kept** at scale (K1's 1,340 MB are gone; the store holds 8 survey
+   units). Kept: each unit's `:i-sha256` (539 rows) and the command lines (1,156 `.cmd` files, absolute paths into the store's
+   `ref/linux-7.3.8`). A rerun extracts the tarball at that path (or rewrites the prefix) and runs each command with `-E` for
+   `-c`: gcc's preprocessor and nothing else.
+4. **K3-Q4, the transcript's head.** The first lines are setup_arch's (the version banner, the command line `console=ttyS0`, the
+   e820 map, NX, the static calls). **In content they are logged before console_init; in bytes they reach the UART only when the
+   8250 console registers and replays the log.** CONFIG_EARLY_PRINTK is off and the command line is `console=ttyS0` alone, so
+   §2.2's silent prefix holds. The two diagnostic channels are in §5's note.
+5. **K3-Q5, the executed set.** **Not measured:** kdvmm makes no `KVM_SET_GUEST_DEBUG` call. K3-D8 stays (a), reordered when it
+   is measured.
+6. **K3-Q6, the ladder's driver.** **Reusable.** `bin/run-k1 link` (k1.py's `link()`) puts printed objects in a copy of the `O=`
+   tree and reruns `make -C SRC O=BUILD ARCH=x86_64 -j4 bzImage` with the knobs; Kbuild relinked vmlinux.a, vmlinux.o, vmlinux and
+   the bzImage, recompiling 3 files, none a printed object, equal to the reference. `bin/run-k1 control` already swaps one object
+   (lib/bcd.o's mutant, and the crossed pair bcd as lib/ctype.o).
+7. **K3-Q7, kdvmm.** Committed on k1-print-proof. It boots by the 32-bit protocol (the zero page at 0x7000, type_of_loader 0xff,
+   protected mode with paging off). **No PVH entry**, though CONFIG_PVH=y puts the PVH note in the image. Its channels: the polled
+   16550A at 0x3f8 and the stop reasons ("exit N at rip X", HLT with status 3); no 0xE9 port.
+8. **K3-Q8, objtool.** **Per object**, as each compile's `.cmd` post-step: `objtool --hacks=jump_label --hacks=noinstr
+   --static-call --uaccess OBJ`. vmlinux.o is a plain `ld -m elf_x86_64 -z noexecstack --no-warn-rwx-segments -r`, with no objtool
+   (CONFIG_LTO_NONE=y). So a Rust object meets objtool at its own step (R4).
+9. **K3-Q9, rustc for the target.** **Not scripted.** The 12-07 survey's probe left a sysroot in the store: libcore.rlib (about
+   67 MB), a 6 KB libcompiler_builtins.rlib built from a `#![compiler_builtins] #![no_builtins] #![no_std]` stub, rust-src, and
+   rust/probe.rs. No script or command record survives. K3 scripts it (§5's note).
+10. **K3-Q10, the checker on the kernel.** **Not run:** K1's rows record read, print and object only; KDS22 was adopted for K2.
+    The packed enum is reproduced on the demo's host too (`4 4 8` against gcc's `1 1 2`), and Arbace's own fixture
+    `test/c/c23/gnu_kernel_constructs.c:10-16` asserts the kernel's cpuid packed enum has size 1. It is the only committed C
+    source of test/c with both; C's stored corpora are S0's scan.
+11. **K3-Q11, the `.pi` objects.** `gdt_idt.c` and `map_kernel.c` are outside K1's 539: vmlinux.a's 568 members are 539 C units,
+    27 `.S` and these two `.pi.o`. Each compiles with `-fPIC` and the usual `-include` set into NAME.o, then
+    `objcopy --prefix-symbols=__pi_` makes NAME.pi.o; `tus()` kept only members whose `.cmd` compiles a `.c` directly. They can
+    join the ladder by that post-step (§5's note). `la57toggle` is a `.S`.
