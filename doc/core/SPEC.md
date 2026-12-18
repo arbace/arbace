@@ -5948,6 +5948,101 @@ units named the hook is never taken, so every verdict should stay.
   program's difference no longer told from the library's.
 - *Recommended: (a).*
 
+### 23.9 Slice 2 continued: every unit on the evaluator, effects, no silent fallback (queue 794)
+
+Built on branch cr11-ocaml-run-794-1218 from 59605a40c (cr11-gate-754-1218's tip, 707 and 743 in it), this host (arm64,
+stage 0, light runs, CPUs shared with other agents, load 10 to 19, GOMAXPROCS 4).
+
+**The accounting** (743's lesson, CR11-O25 (a)). Every unit a run leaves to oi is a line of `CORE_OCAML_LOG` naming why:
+`oi NAME CLASS OP WHY`, CLASS `absent` (no unit given: OP `-`), the lowering's class (`effects`, ...: OP the operation or
+primitive refused, which arbace.kernel.ocaml's `lower-list` now writes as the units list's fifth column, `refuse-at`), `read`
+(the unit's text unreadable), or the evaluator's own refusal: the loader keeps the stack of the operations it is loading, so a
+refusal names its class and operation (`op obj.tagx`, `shape core.call-indirect`, `load OP` for one of oi's InternalErrors). A
+unit the evaluator took is `core NAME`. `bin/lib/core/ocaml-run`'s `ocaml_fallbacks` counts a log's oi lines by CLASS/OP (a
+missing log counts one `nolog`); each row of rows.tsv carries them (column 10, `CLASS/OP:N,...`, column 11 their number), the
+census prints `fallbacks: T units on oi in R rows: CLASS/OP n, ...` and the record `:fallback-rows` and `:fallbacks {"CLASS OP"
+N}`. A row whose own unit ran on the evaluator but whose run left a library unit to oi is refused `lib-CLASS` (its commonest
+class), never equal (CR11-O23 (a)). test/core/kernel/run-judging-test.bash's ocaml-fallbacks case fails on 59605a40c's
+ocaml-run (no such functions) and passes here.
+
+**The library** (CR11-O22 (a)). Every run lowers the stdlib's 71 units (ocaml_lib, kept by key in .tmp/core-ocaml/lib) and
+gives them with the program's; `--lib-on-oi` gives 707's runs (the library oi's, every unit of it counted `absent`).
+
+**Effects** (CR11-O24 (a)). runstack, perform, resume, reperform and the fibers' externals (caml_alloc_stack,
+caml_continuation_use_noexc, caml_continuation_use_and_update_handler_noexc, caml_get_continuation_callstack) are lowered as
+every other primitive, `core.fn-ref {:prim ["ocaml" NAME]}` and `core.call-indirect {:via :prim}` (classify's `{:op :call
+:effect true}`; no operation or attribute added, no dialect's version moves). The evaluator evaluates perform and the externals
+as oi's primitives (leaves, as blocks and floats); runstack, resume and reperform as oi's compiler does (compile.go's applyFn):
+their native closure, `oi.EffectFn(NAME)` (twin.ae's one addition), applied to the operands, a tail call (`oi.TailCall`) in tail
+position, so a handler's `continue k v` in tail position grows no stack (effects/evenodd's 100,000 and the effects program's
+200,000 resumes). The fibers, their goroutines and their one-shot rule stay oi's machine's (§19.3's route question untouched:
+the evaluator decides nothing about fibers).
+
+**The run sample** (`bin/core-kernel ocaml-run-sample`), each row with the 71 units on the evaluator and failing on any
+fallback: the sample (ocaml_sample.core, 21 units on the evaluator), the effects program test/core/kernel/ocaml_run_fx.ml
+(its dump ocaml_run_fx.ae, lowered at run time: a deep handler resumed in tail position 200,000 times, a generator, a shallow
+handler, discontinue, reperform through a handler that does not match, Effect.Unhandled, Continuation_already_resumed, an
+exception out of a fiber to exnc, a scheduler of cooperative threads; 23 units) and the speed program (19 units); 10 controls,
+two new: `op-unknown` (an operation no table defines: the evaluator refuses the unit, counted `op obj.tagx`) and
+`withheld-lib` (Stdlib__Effect withheld from the effects program's run: counted `absent`). Controls' fifth column:
+`refused:CLASS/OP` or `fallback:UNIT:CLASS/OP`.
+
+**Measured** (oicore; one run a side, interleaved; times summed over the slice's rows):
+
+| run | programs | equal | different | timeout | refused (class) | fallbacks (units on oi, rows) | evaluator / oi |
+|---|---|---|---|---|---|---|---|
+| ocaml-run-sample, 59605a40c's lowering, `CORE_OCAML_LIB_ON_OI=1` | 3 | (0 whole) | 0 | 0 | 3 failed: sample and speed equal with 20 and 18 units on oi, fx refused effects | 61 in 3: absent 60, effects/perform 1 | |
+| ocaml-run-sample, the library lowered, 59605a40c's effects | 3 | 2 | 0 | 0 | 1 failed: fx (its unit and Stdlib__Effect refused effects) | 2 in 1: effects/perform 1, effects/resume 1 | |
+| ocaml-run-sample, built | 3 | 3 | 0 | 0 | 0 | 0 | speed 1.01x to 1.15x |
+| `--step 10`, 59605a40c's lowering, `--lib-on-oi` (707's runs) | 28 | 4 | 0 | 0 | 24: lib-absent 20, effects 3, no-dump 1 | 439 in 23: absent 436, effects 3 | 92.9 / 97.3 s (0.95x) |
+| `--step 10`, built, `--lib-on-oi` | 28 | 4 | 0 | 0 | 24: lib-absent 23, no-dump 1 | 436 in 23: absent 436 | 75.2 / 65.4 s (1.15x) |
+| `--step 10`, built | 28 | 27 | 0 | 0 | 1: no-dump 1 | 0 | 74.2 / 71.7 s (1.04x) |
+| the 36 effects programs (effect-syntax/*, effects/*, 4 more), 59605a40c's lowering, `--lib-on-oi` | 36 | 0 | 0 | 0 | 36: effects 30, lib-absent 6 | 778 in 36: absent 748, effects 30 | |
+| the 36 effects programs, built | 36 | 36 | 0 | 0 | 0 | 0 | 9.2 / 6.6 s (1.39x) |
+| `--step 5 --from 2`, built | 54 | 52 | 0 | 0 | 2: no-dump 2 | 0 | 58.1 / 52.1 s (1.12x) |
+| `--stdlib --step 2`, built (Stdlib__Effect on the evaluator now) | 28 | 27 | 0 | 1 (lib-format/mc_pr586_par2, §23.7) | 0 | 0 | 149.7 / 144.3 s (1.04x) |
+Every equal row passes by its test's own verdict on both sides, and oi's record agrees on each. 707's `--step 10` counted 24
+equal (§23.7): those rows ran their own unit on the evaluator and the library on oi, which CR11-O23 now refuses as lib-absent;
+here 27 are equal with every unit on the evaluator. The small effects programs' 1.39x is the 71 library units loaded a run
+(about 50 to 100 ms on this loaded host, against their 0.1 s); their long one, parallel/test_issue_11094, runs at 1.17x.
+
+**The main host's runs:** `bin/core-kernel ocaml --run --record` (the whole plain corpus with the library on the evaluator:
+the record's first; 707's estimate 15 minutes, plus about 0.1 s a program for the library), `bin/core-kernel ocaml --run
+--stdlib`, `bin/core-kernel ocaml-run-sample` (the gate step's first pass at its new key: memory 1.5 GiB declared, 0.85 measured here with the library lowered afresh, 18 s);
+and, as arbace/oi changed (twin.ae's `EffectFn`, a function nothing of oi calls), the executables rebuilt at oi's new key and
+bin/oi's essential checks: no verdict should move.
+
+### 23.10 Decisions queue 794 adds (CR11-O22 to CR11-O25), not taken: what is built carries the recommended option
+
+**DECISION CR11-O22: the library in a run.**
+- (a) **Every unit of the stdlib on the evaluator in every run (`--lib-on-oi` keeps 707's runs)**: a program equal is the
+  evaluator's whole run, at about 0.1 s more a run.
+- (b) The library oi's but for `--stdlib` (CR11-O21 (a), 707): a row equal while most of its code ran on oi.
+- (c) Only the units a program reaches: the same proof, less loading, but the reach is oi's to compute (its link order).
+- *Recommended: (a).* (This revises CR11-O21's (a), whose (b) it is.)
+
+**DECISION CR11-O23: a run with a unit left to oi.**
+- (a) **Refused `lib-CLASS` (the commonest class of its fallbacks), never equal, even when its own unit ran on the evaluator;
+  every fallback counted by class and operation, in the rows, the census and the record.**
+- (b) Equal, the fallbacks counted beside: the count would be seen, the row's verdict not the evaluator's.
+- (c) Different: a fallback is no difference of output.
+- *Recommended: (a).*
+
+**DECISION CR11-O24: effects.**
+- (a) **oi's primitives, called as oi's compiler calls them: perform and the externals leaves, runstack, resume and reperform
+  oi's native closures applied (`oi.EffectFn`), a tail call in tail position; no core operation added; the fibers oi's.**
+- (b) The core's delimited control (`dc.prompt`, `dc.capture`, `dc.resume` on the evaluator's coroutines): the evaluator's own
+  fibers, a second implementation of oi's one-shot and Unhandled rules beside oi's, and §19.3's route chosen by the way.
+- (c) Refused (class effects) until §19.3's route is ruled: 36 programs of the corpus and Stdlib__Effect, and so every
+  program that links it, left to oi.
+- *Recommended: (a).* (b) stays open for the day the core's own fibers are measured against oi's (queue 704's numbers).
+
+**DECISION CR11-O25: naming a fallback.**
+- (a) **`oi NAME CLASS OP WHY`, the operation from the lowering's refusal (`:core/op`, lower-list's fifth column) or the
+  loader's stack of operations being loaded**.
+- (b) `oi NAME WHY` (707): the class and operation parsed from the text.
+- *Recommended: (a).*
+
 ## 24. CR9b: the Java forms onto the core (the pilot, queue 709; phase 2, queue 718)
 
 The brief (queue 706, `.tmp/worktrees/q/reports/706-cr9b-brief.md`, 2026-12-17) set CR9b-1 to CR9b-15, none ruled yet. The
@@ -8172,7 +8267,7 @@ a crop's machine; the crop's fragment holds none of them):
 | step | command | hosts, pins | memory declared (measured peak) | wall (measured) |
 |---|---|---|---|---|
 | core-wasm-run-sample | `bin/core-kernel wasm-run-sample` | :stage0 :go | 1.5 GiB (0.75) | 25 s |
-| core-ocaml-run-sample | `bin/oi stdlib > /dev/null && bin/core-kernel ocaml-run-sample` | :stage0 :go; test/ocaml/corpora.edn | 1 GiB (0.46) | 39 s (+ 8 s, the library kept) |
+| core-ocaml-run-sample | `bin/oi stdlib > /dev/null && bin/core-kernel ocaml-run-sample` | :stage0 :go; test/ocaml/corpora.edn | 1.5 GiB (0.85, queue 794: the library lowered and on the evaluator; 754: 1 GiB, 0.46) | 39 s (+ 8 s, the library kept); 18 s with the library lowered (queue 794) |
 | core-go-run-sample | `bin/core-kernel go-run-sample` | :stage0; seed/goroot-test.sha256 | 2 GiB (1.35) | 103 s |
 | core-python-run-sample | `bin/core-kernel python-run-sample` | :stage0 :go; test/python/corpora.edn | 1.5 GiB (0.76) | 264 s |
 | core-haskell-run-sample | `bin/core-kernel haskell-run-sample` | :stage0 :go; eval-corpora.edn and the STG and native-inputs packs' pins | 2 GiB (1.26) | 133 s |

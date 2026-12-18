@@ -13,6 +13,8 @@
 #                index (nounits) or every closure refused for its shape (aot-shape) is not the evaluator's
 #   hs-summary   haskell-run's hs_summary counts the refusals by their class (the fourth word), not the closure's name
 #   records      ocaml-run's and go-run's record checks: a program the record holds equal that is now refused or timeout fails
+#   ocaml-fallbacks (queue 794) ocaml-run's ocaml_fallbacks and its census and record: every unit a run left to oi (CORE_OCAML_LOG's
+#                "oi NAME CLASS OP WHY", a missing log one nolog) counted by its class and operation, and written in the record
 #   run-record   (queue 754) run-record's writer and check, python --run's and haskell --run's records: a slice's block written,
 #                another slice's kept and a slice written again in place; a row recorded equal in any block now refused, timeout
 #                or lost fails, a row of no block passes; py_record and hs_record normalize their rows (a refused row's class:
@@ -160,7 +162,25 @@ load python-run && { case_py_logs; case_lib_test; }
 load haskell-run && { case_hs_cover; case_hs_summary; }
 if [ -f "$lib/run-record" ]; then load run-record; fi
 case_run_record
+# ocaml-fallbacks (queue 794): no fallback to oi silent
+case_ocaml_fallbacks() {
+  local d=$T/ocaml-fallbacks got
+  mkdir -p "$d"
+  declare -F ocaml_fallbacks > /dev/null && declare -F ocaml_fallback_census > /dev/null || { bad "ocaml-fallbacks: no ocaml_fallbacks or ocaml_fallback_census in $lib/ocaml-run"; return; }
+  printf 'core Main\noi Stdlib absent - not given\noi Stdlib__List absent - not given\noi Stdlib__Effect effects resume an effect: resume\n' > "$d/log"
+  got=$(ocaml_fallbacks "$d/log"); [ "$got" = "3 absent/-:2,effects/resume:1" ] && ok "ocaml-fallbacks: a log's units on oi by class and operation ($got)" || bad "ocaml-fallbacks: $got"
+  printf 'core Main\n' > "$d/clean"; got=$(ocaml_fallbacks "$d/clean"); [ "$got" = "0 -" ] && ok "ocaml-fallbacks: none in a run whole on the evaluator" || bad "ocaml-fallbacks: a clean log gave $got"
+  got=$(ocaml_fallbacks "$d/none"); [ "$got" = "1 nolog/-:1" ] && ok "ocaml-fallbacks: a run with no log counted (nolog)" || bad "ocaml-fallbacks: no log gave $got"
+  printf 'a\tequal\tcore\tpass\tpass\tagrees\t1\t1\t-\t-\t0\nb\trefused\tlib-absent\tpass\tpass\tagrees\t1\t1\tx\tabsent/-:2,effects/resume:1\t3\n' > "$d/rows"
+  got=$(ocaml_fallback_census "$d/rows"); grep -q '3 units on oi in 1 rows' <<< "$got" && grep -q 'absent/- 2' <<< "$got" && grep -q 'effects/resume 1' <<< "$got" \
+    && ok "ocaml-fallbacks: the census counts the rows' units on oi" || bad "ocaml-fallbacks: census $got"
+  ocaml_run_record_write "$d/rec.edn" "$d/rows"
+  grep -q '^ :fallback-rows 1 :fallbacks {.*"absent -" 2' "$d/rec.edn" && grep -q '"effects resume" 1' "$d/rec.edn" && grep -q ':refused {:lib-absent 1}' "$d/rec.edn" \
+    && ok "ocaml-fallbacks: the record counts them (:fallback-rows, :fallbacks by class and operation)" || bad "ocaml-fallbacks: record $(tr '\n' ';' < "$d/rec.edn")"
+}
+
 for f in ocaml-run go-run; do load $f; done
+case_ocaml_fallbacks
 declare -F ocaml_run_record_check > /dev/null && declare -F go_run_record_check > /dev/null || bad "records: no ocaml_run_record_check or go_run_record_check in $lib"
 case_records
 [ $fail = 0 ] && echo "run-judging-test: ok" || echo "run-judging-test: FAILED"
