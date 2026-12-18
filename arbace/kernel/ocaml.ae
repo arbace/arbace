@@ -185,8 +185,8 @@
 (defn- mk-region [args ops] (list 'region (apply list (concat ['block nil (mapv (fn [a] [a any-t]) args)] ops))))
 
 (defn- node [x]
-  (when-not (seq? x) (refuse :shape "not a Lambda node: " (k/pr-data x)))
-  (when (and (> (count x) 1) (map? (last x))) (refuse :loc "a node with a location map: " (first x)))
+  (when-not (seq? x) (refuse-at :shape "node" "not a Lambda node: " (k/pr-data x)))
+  (when (and (> (count x) 1) (map? (last x))) (refuse-at :loc (first x) "a node with a location map: " (first x)))
   [(first x) (vec (rest x))])
 
 (declare lower-value lower-tail)
@@ -241,13 +241,13 @@
   (let [c (classify nm)]
     (when *seen* (swap! *seen* conj nm))
     (case (:op c)
-      :raise (refuse :lower "a raise in value position")
+      :raise (refuse-at :lower nm "a raise in value position")
       (scf.and scf.or)
-      (let [_ (when-not (= 2 (count args)) (refuse :shape nm " of " (count args) " arguments"))
+      (let [_ (when-not (= 2 (count args)) (refuse-at :shape nm nm " of " (count args) " arguments"))
             [oa va] (lower-value env (first args)) r (fresh)]
         [(conj oa (mk-op [r] (:op c) [va] :regions [(end-region env [] (second args) 'scf.yield)] :attrs (:attrs c))) r])
       :lazy
-      (let [_ (when-not (= 1 (count args)) (refuse :shape nm " of " (count args) " arguments"))
+      (let [_ (when-not (= 1 (count args)) (refuse-at :shape nm nm " of " (count args) " arguments"))
             [oa va] (lower-value env (first args)) u (fresh) y (fresh) r (fresh)]
         [(conj oa (mk-op [r] 'lazy.thunk [] :regions [(mk-region [] [(mk-op [u] 'core.const [] :attrs {:value 0})
                                                                        (mk-op [y] 'core.call-indirect [va u] :attrs {:apply :curried})
@@ -280,13 +280,13 @@
   [env x]
   (let [[h a] (node x)]
     (case h
-      var (let [e (or (env (a 0)) (refuse :lower "a variable bound nowhere: " (a 0)))]
+      var (let [e (or (env (a 0)) (refuse-at :lower "var" "a variable bound nowhere: " (a 0)))]
             (case (:kind e)
               nil [[] (:v e)]
               :rec (let [r (fresh)] [[(mk-op [r] 'place.cell-get [(:v e)])] r])
               :mut (let [r (fresh)] [[(mk-op [r] 'place.cell-get [(:v e)] :attrs {:var true})] r])))
       mutvar (let [e (env (a 0))]
-               (when-not (= :mut (:kind e)) (refuse :lower "a mutvar of no mutable variable: " (a 0)))
+               (when-not (= :mut (:kind e)) (refuse-at :lower "mutvar" "a mutvar of no mutable variable: " (a 0)))
                (let [r (fresh)] [[(mk-op [r] 'place.cell-get [(:v e)])] r]))
       const (let [c (a 0) r (fresh)
                   at (case (first c) int {:value (second c)} char {:value (second c) :char true} {:datum c})]
@@ -336,7 +336,7 @@
                                            :attrs {:for dir :name id})))
              r])
       assign (let [[id v] a e (env id)]
-               (when-not (= :mut (:kind e)) (refuse :lower "an assign of no mutable variable: " id))
+               (when-not (= :mut (:kind e)) (refuse-at :lower "assign" "an assign of no mutable variable: " id))
                (let [[o vv] (lower-value env v) r (fresh)] [(conj o (mk-op [r] 'place.cell-set [(:v e) vv])) r]))
       send (let [[kind m o args] a [oa vs] (lower-args env args) [oo vo] (lower-value env o) [om vm] (lower-value env m) r (fresh)]
              [(-> oa (into oo) (into om) (conj (mk-op [r] 'obj.send (into [vo vm] vs) :attrs {:kind kind}))) r])
@@ -346,7 +346,7 @@
                 (let [r (fresh)] [[(mk-op [r] 'scf.scope [] :regions [(end-region env [] l 'scf.yield)] :loc loc)] r])))
       ifused (let [[id l] a r (fresh)]
                [[(mk-op [r] 'scf.scope [] :regions [(end-region env [] l 'scf.yield)] :attrs {:ifused id})] r])
-      (refuse :shape "no Lambda node " (k/pr-data h)))))
+      (refuse-at :shape (k/pr-data h) "no Lambda node " (k/pr-data h)))))
 
 (defn lower-tail
   "A Lambda node in tail position of its region: [OPS VALUE], VALUE nil when the operations end in a terminator. A binding's or
@@ -378,7 +378,7 @@
       staticraise (let [[n args] a [o vs] (lower-args env args)] [(conj o (mk-op [] 'scf.break vs :attrs {:label n})) nil])
       prim (let [[nm args] a c (classify nm)]
              (if (= :raise (:op c))
-               (let [_ (when-not (= 1 (count args)) (refuse :shape nm " of " (count args) " arguments"))
+               (let [_ (when-not (= 1 (count args)) (refuse-at :shape nm nm " of " (count args) " arguments"))
                      [o v] (lower-value env (first args))]
                  [(conj o (mk-op [] 'dc.abort [v] :attrs (:attrs c))) nil])
                (lower-value env x)))
@@ -388,9 +388,9 @@
   "A Lambda dump (ocaml/lambda (lambda-program MODULE SIZE [REQUIRED...] CODE) META) lowered into one unit: {:header H :forms
   [...]}, ids in creation order."
   [d id]
-  (when-not (and (seq? d) (= 'ocaml/lambda (first d)) (= 3 (count d))) (refuse :shape "not an ocaml/lambda dump"))
+  (when-not (and (seq? d) (= 'ocaml/lambda (first d)) (= 3 (count d))) (refuse-at :shape "ocaml/lambda" "not an ocaml/lambda dump"))
   (let [[_ p meta] d]
-    (when-not (and (seq? p) (= 'lambda-program (first p)) (= 5 (count p))) (refuse :shape "not a lambda-program"))
+    (when-not (and (seq? p) (= 'lambda-program (first p)) (= 5 (count p))) (refuse-at :shape "lambda-program" "not a lambda-program"))
     (let [[_ m size req code] p]
       (binding [*n* (volatile! -1)]
         (let [u (mk-op [] 'unit.ocaml [] :regions [(end-region {} [] code 'scf.yield)]
@@ -733,6 +733,14 @@
             (let [[v c d st] judged] [:sample id (= v :pass) (str (name v) (when (not= v :pass) (str " " (name c) ": " d)) (when st (str " " (reduce + (vals st)) " operations")))])
             (let [[v c d st] fxj] [:sample "ocaml_sample_fx (effects as oi's primitives, CR11-O24)" (= v :pass)
                                     (str (name v) (when (not= v :pass) (str " " (name c) ": " d)) (when st (str " " (reduce + (vals st)) " operations")))])]
+           ;; (queue 794c, CR11-O25 (a)) a lowering's refusal names its class and the Lambda form or primitive it stopped at, the
+           ;; units list's OP column (the review's two dumps)
+           (for [[nm body want] [["a variable bound nowhere" "(var \"nowhere_1\")" [:lower "var"]]
+                                 ["&& of one argument" "(prim \"&&\" [(const (int 1))])" [:shape "&&"]]]]
+             (let [txt (str "(ocaml/lambda (lambda-program \"Probe\" 0 [] (prim \"setglobal Probe!\" [(prim \"makeblock 0\" [" body "])])) {:file \"probe.ml\" :ocaml \"5.5.0\"})")
+                   got (try (lower-dump (first (k/read-forms txt)) "probe") [:lowered nil]
+                            (catch Throwable e [(:core/ocaml (ex-data e)) (:core/op (ex-data e))]))]
+               [:sample (str "a refusal's operation: " nm) (= got want) (str "refused " (pr-str got) ", want " (pr-str want))]))
            (for [[n doc f w] controls]
              (let [m (try (f) (catch Exception e (str "threw: " (.getMessage e))))]
                [:control n (boolean (and m (str/includes? m w))) (str doc ": " (or m "accepted"))]))))))

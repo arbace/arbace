@@ -5955,13 +5955,14 @@ stage 0, light runs, CPUs shared with other agents, load 10 to 19, GOMAXPROCS 4)
 
 **The accounting** (743's lesson, CR11-O25 (a)). Every unit a run leaves to oi is a line of `CORE_OCAML_LOG` naming why:
 `oi NAME CLASS OP WHY`, CLASS `absent` (no unit given: OP `-`), the lowering's class (`effects`, ...: OP the operation or
-primitive refused, which arbace.kernel.ocaml's `lower-list` now writes as the units list's fifth column, `refuse-at`), `read`
+primitive refused, which arbace.kernel.ocaml's `lower-list` now writes as the units list's fifth column, `refuse-at`: since
+queue 794c, §23.11, at every refusal of the lowering), `read`
 (the unit's text unreadable), or the evaluator's own refusal: the loader keeps the stack of the operations it is loading, so a
 refusal names its class and operation (`op obj.tagx`, `shape core.call-indirect`, `load OP` for one of oi's InternalErrors). A
 unit the evaluator took is `core NAME`. `bin/lib/core/ocaml-run`'s `ocaml_fallbacks` counts a log's oi lines by CLASS/OP (a
 missing log counts one `nolog`); each row of rows.tsv carries them (column 10, `CLASS/OP:N,...`, column 11 their number), the
-census prints `fallbacks: T units on oi in R rows: CLASS/OP n, ...` and the record `:fallback-rows` and `:fallbacks {"CLASS OP"
-N}`. A row whose own unit ran on the evaluator but whose run left a library unit to oi is refused `lib-CLASS` (its commonest
+census prints `fallbacks: T units on oi in R rows: CLASS/OP n, ...` and the record `:fallbacks {ROW {CLASS N}}` (794c's
+shape, CR11-O27 (a); 794 wrote `:fallback-rows` and `:fallbacks {"CLASS OP" N}`). A row whose own unit ran on the evaluator but whose run left a library unit to oi is refused `lib-CLASS` (its commonest
 class), never equal (CR11-O23 (a)). test/core/kernel/run-judging-test.bash's ocaml-fallbacks case fails on 59605a40c's
 ocaml-run (no such functions) and passes here.
 
@@ -5997,7 +5998,7 @@ two new: `op-unknown` (an operation no table defines: the evaluator refuses the 
 | `--step 10`, 59605a40c's lowering, `--lib-on-oi` (707's runs) | 28 | 4 | 0 | 0 | 24: lib-absent 20, effects 3, no-dump 1 | 439 in 23: absent 436, effects 3 | 92.9 / 97.3 s (0.95x) |
 | `--step 10`, built, `--lib-on-oi` | 28 | 4 | 0 | 0 | 24: lib-absent 23, no-dump 1 | 436 in 23: absent 436 | 75.2 / 65.4 s (1.15x) |
 | `--step 10`, built | 28 | 27 | 0 | 0 | 1: no-dump 1 | 0 | 74.2 / 71.7 s (1.04x) |
-| the 36 effects programs (effect-syntax/*, effects/*, 4 more), 59605a40c's lowering, `--lib-on-oi` | 36 | 0 | 0 | 0 | 36: effects 30, lib-absent 6 | 778 in 36: absent 748, effects 30 | |
+| the 36 effects programs (whose source names Effect, perform, match_with or try_with: effect-syntax's 12, effects' 20, 4 more), 59605a40c's lowering, `--lib-on-oi` | 36 | 0 | 0 | 0 | 36: effects 30, lib-absent 6 | 778 in 36: absent 748, effects 30 | |
 | the 36 effects programs, built | 36 | 36 | 0 | 0 | 0 | 0 | 9.2 / 6.6 s (1.39x) |
 | `--step 5 --from 2`, built | 54 | 52 | 0 | 0 | 2: no-dump 2 | 0 | 58.1 / 52.1 s (1.12x) |
 | `--stdlib --step 2`, built (Stdlib__Effect on the evaluator now) | 28 | 27 | 0 | 1 (lib-format/mc_pr586_par2, §23.7) | 0 | 0 | 149.7 / 144.3 s (1.04x) |
@@ -6041,6 +6042,88 @@ bin/oi's essential checks: no verdict should move.
 - (a) **`oi NAME CLASS OP WHY`, the operation from the lowering's refusal (`:core/op`, lower-list's fifth column) or the
   loader's stack of operations being loaded**.
 - (b) `oi NAME WHY` (707): the class and operation parsed from the text.
+- *Recommended: (a).*
+
+### 23.11 The judge's reach (queue 794c: the review of 794, and go-run alike)
+
+Fast-forward on cr11-ocaml-run-794-1218 from 507b63556, this host (arm64, stage 0, light runs, load 6 to 13, GOMAXPROCS 4).
+The review (not the author's) found the twin judge blind in two ways, and Go's twin judge (bin/lib/core/go-run, §28) the same:
+
+- **The channels** (M1, CR11-O26 (a)). Each side's stdout and stderr went to one file (`> OUT 2>&1`) and the core-against-
+  reference comparison read that file alone, so a run that wrote its stdout on fd 2 was equal (the review's mutation: the
+  lowered Stdlib's stdout opened on fd 2, `core.const {:value 1}` to 2 before `caml_ml_open_descriptor_out`: the evaluator's
+  stdout 0 bytes and stderr 87, oi's the reverse, the merged files identical). Now the merged file stays the test's own
+  verdict's (as ocamltest's and Go's test driver's references hold both streams), and a row equal on it is run once more on
+  each side with stdout and stderr apart (`ocaml_channels`, `go_channels`): equal only when each channel is the reference's,
+  else different (`the channels apart: ...`). go-run's merged file was the judge's too (go-run:67's `cmp -s core.out
+  goi.out`, go_sample_run's and the controls'), so the same holds there.
+- **The environment** (M2, CR11-O28 (a)). oi's side inherited CORE_OCAML_UNITS and CORE_OCAML_LOG from its caller, and
+  twin.ae's init takes the evaluator whenever CORE_OCAML_UNITS is set: with both exported, `ocaml-run-sample` passed while
+  its "oi" runs logged 133 `core` lines. Each run now unsets every CORE_OCAML_* (CORE_GO_* in go-run) its environment holds
+  (`env -u`), the evaluator's side then given only its own two (one). In go-run the reference runs `arbace.go.run`, which
+  reads no CORE_GO_* (only arbace.kernel.corego reads CORE_GO_LOG): the leak did not reach Go's judge (its env-leak control
+  passes on 507b63556's go-run as well); the unset and the control keep it so.
+- **The operation of a refusal** (M3, CR11-O25 (a) as written). `refuse-at` had no caller since the effects' refusal went:
+  every lowering refusal now names its Lambda form or primitive (`var`, `mutvar`, `assign`, the primitive of a wrong arity,
+  `node`, the unknown node's head, `ocaml/lambda`, `lambda-program`); the evaluator's order and region-end refusals, judged
+  after the operation's load returned, name that operation (`refuseAt`), not the enclosing one.
+- **The row's rule** (L1): `ocaml_row_class LOG UNIT ID RAW`, factored out of the run, gives core, nolog, the lowering's or
+  the evaluator's class, or lib-CLASS for a run that left a library unit to oi; run-judging-test's ocaml-row-class case
+  holds the rule (5 cases).
+- **withheld** (L2) requires its `oi Ocaml_sample absent` line (a missing log fails it).
+- **The library's key** (L3, `ocaml_lib_key`): arbace/kernel/ocaml.ae, kernel.ae, string.ae and walk.ae, the tool host's
+  digest, and each unit's name with its dump's digest (run-judging-test's ocaml-lib-key: another host, a unit renamed with the
+  same bytes; walk.ae and string.ae probed by hand, each moving the key).
+- **The effects set** (L4): the 36 programs are those whose source names Effect, perform, match_with or try_with; effects/
+  manylive (none of them) was run apart: equal, no fallback.
+- **The effects program's expected output** (L5): judged against oi alone; its `.reference` is for the oracle tier to record
+  from OCaml 5.5.0 at its pin (by hand-tracing: count 200000, ask 1021, gen 1,4,9,16,25,36, shallow 103, discontinue 42,
+  reperform 100, unhandled Other, 5 then already resumed, exnc Failure("inside"), sched a1 b1 a2 m1 b2 a3 m2).
+
+**The controls, before and after** (507b63556's harness, oicore and lowering against this one's):
+
+| control | where | 507b63556 | now |
+|---|---|---|---|
+| `channel-swap`: print_endline (Stdlib's field 45) made prerr_endline (52) in the committed sample unit, stdout empty before it | ocaml-run-controls.txt | FAIL (equal) | ok: stdout core 68 bytes, oi 87; stderr core 19, oi 0 |
+| `env-leak`: the reference run with CORE_OCAML_UNITS and CORE_OCAML_LOG exported | ocaml-run-controls.txt | FAIL (its unset taken out: 21 core lines; the review's run: 133) | ok: no log written, oi's output |
+| `order-refused`: a statement inserted while a value is pending | ocaml-run-controls.txt | FAIL (`order scf.scope`) | ok: `order core.nop` |
+| refusal's operation, `var` and `&&` (the review's dumps) | ocaml-sample | lower-list's OP `-` | `var`, `&&` |
+| `withheld` with no log | ocaml-run-sample | passed | fails |
+| ocaml-row-class, ocaml-lib-key, the record's shape | run-judging-test | FAIL (no such functions; the old shape) | ok |
+| `channel-swap`: the evaluator's side through a wrapper sending stdout to stderr (the judge's control: no Go function of the run sample writes Println's bytes to stderr; builtin println prints an `any` as a pair) | go-run-controls.txt | judged equal merged (the only comparison) | ok: stdout core 0 bytes, goi 36; stderr core 36, goi 0 |
+| `env-leak`: goi's run with CORE_GO_LOG exported | go-run-controls.txt | passes (not reachable, above) | ok |
+
+**No count moved:** ocaml-run-sample 3 programs, 13 controls, 0 failed; `ocaml --run --step 10` 28: 27 equal, no-dump 1,
+0 fallbacks (16:19-16:24 UTC); the 36 effects programs 36 equal (16:24-16:25); slice 1's `ocaml --step 10` 35 of 35
+(16:25-16:27); ocaml-sample 26 judged (24 and the two refusal rows); go-run-sample 2 programs, 11 controls, 0 failed; `go
+--run --step 50` 35: 19 equal, refused generic 5, skipped 11 (16:28-16:31, as 754's). The runs apart add one run a side to
+each equal row (not timed): `ocaml --run --step 10` took 4 min 49 s here against 794's 2 min 30 s (a loaded host both times).
+
+**The main host's runs:** as §23.9's (the record's first, `--record`, now with the channels apart: up to about twice its
+wall time) and `bin/core-kernel go --run --record` when it is next recorded; the two run-sample gate steps at their new keys.
+
+### 23.12 Decisions queue 794c adds (CR11-O26 to CR11-O28), not taken: what is built carries the recommended option
+
+**DECISION CR11-O26: stdout and stderr in the twin judge.**
+- (a) **The merged file the test's own verdict's; a row equal on it run once more on each side with the two apart, equal
+  only when each is the reference's**: exact, about one more run a side for each equal row.
+- (b) One run a side, its two streams read through pipes into a merged file and two apart: no extra run, but the merged order
+  is the reader's, not the program's, and an own verdict could then fail on a passing program.
+- (c) The two apart only, the merged file their concatenation: the own verdict wrong for any test interleaving them.
+- *Recommended: (a).* A row whose runs differ from run to run (domains, goroutines) could differ apart while equal merged:
+  it is counted different, its detail `the channels apart: ...`.
+
+**DECISION CR11-O27: the record's fallbacks** (the coordinator's shape for every crop's run record, 2026-12-18).
+- (a) **`:fallbacks {"ROW-ID" {"CLASS" N ...} ...}`, a row only when it left a unit to oi; totals and per-class sums derived,
+  never stored beside it** (the rows' CLASS/OP stays in rows.tsv).
+- (b) 794's `:fallback-rows N :fallbacks {"CLASS OP" N}`: the sums alone, the rows lost, and a key that would clash with the
+  other crops' blocks.
+- *Recommended: (a).*
+
+**DECISION CR11-O28: the reference run's environment.**
+- (a) **Every CORE_OCAML_* (CORE_GO_*) unset at each run (`env -u`), the evaluator's side given its own**: a caller's export
+  cannot reach either side.
+- (b) Unset once at the top of the run's function: one place, but a helper called alone (a control, a probe) would inherit.
 - *Recommended: (a).*
 
 ## 24. CR9b: the Java forms onto the core (the pilot, queue 709; phase 2, queue 718)
@@ -8032,8 +8115,9 @@ bound-gen (bound and bound-sample rc 0 at 23:41:59-23:42:26Z).
 The samples: go_sample (slice 1's, its unit test/core/kernel/go_sample/go_sample.core: 9 functions on the evaluator, its 2
 package variables' initializers goi's) and go_run_sample (test/core/kernel/go_run_sample: a panic's value through a deferred
 recover, the defers' order, a select of two arms, directed channels between goroutines, a method through a pointer; 8
-functions), each on the evaluator and on goi, output and status equal. The controls (test/core/kernel/go-run-controls.txt)
-change go_run_sample's unit, and the evaluator's run must then differ from goi's, the changed function still the
+functions), each on the evaluator and on goi, output and status equal (and, since queue 794c, stdout and stderr each equal
+apart, §23.11, CR11-O26 (a); the controls channel-swap and env-leak test the judge itself, not a unit). The controls
+(test/core/kernel/go-run-controls.txt) change go_run_sample's unit, and the evaluator's run must then differ from goi's, the changed function still the
 evaluator's:
 
 | control | the change | the evaluator's output |

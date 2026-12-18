@@ -15,6 +15,10 @@
 #   records      ocaml-run's and go-run's record checks: a program the record holds equal that is now refused or timeout fails
 #   ocaml-fallbacks (queue 794) ocaml-run's ocaml_fallbacks and its census and record: every unit a run left to oi (CORE_OCAML_LOG's
 #                "oi NAME CLASS OP WHY", a missing log one nolog) counted by its class and operation, and written in the record
+#                by row and class (794c)
+#   ocaml-row-class (queue 794c) ocaml-run's ocaml_row_class: a run that left a library unit to oi is lib-CLASS, never core;
+#                no log nolog; a refused unit its refusal's class (the evaluator's or the lowering's)
+#   ocaml-lib-key (queue 794c) ocaml-run's ocaml_lib_key: another tool host or a unit renamed moves the library cache's key
 #   run-record   (queue 754) run-record's writer and check, python --run's and haskell --run's records: a slice's block written,
 #                another slice's kept and a slice written again in place; a row recorded equal in any block now refused, timeout
 #                or lost fails, a row of no block passes; py_record and hs_record normalize their rows (a refused row's class:
@@ -175,12 +179,46 @@ case_ocaml_fallbacks() {
   got=$(ocaml_fallback_census "$d/rows"); grep -q '3 units on oi in 1 rows' <<< "$got" && grep -q 'absent/- 2' <<< "$got" && grep -q 'effects/resume 1' <<< "$got" \
     && ok "ocaml-fallbacks: the census counts the rows' units on oi" || bad "ocaml-fallbacks: census $got"
   ocaml_run_record_write "$d/rec.edn" "$d/rows"
-  grep -q '^ :fallback-rows 1 :fallbacks {.*"absent -" 2' "$d/rec.edn" && grep -q '"effects resume" 1' "$d/rec.edn" && grep -q ':refused {:lib-absent 1}' "$d/rec.edn" \
-    && ok "ocaml-fallbacks: the record counts them (:fallback-rows, :fallbacks by class and operation)" || bad "ocaml-fallbacks: record $(tr '\n' ';' < "$d/rec.edn")"
+  # (queue 794c, CR11-O27 (a)) the record's :fallbacks ROW -> CLASS -> N, a row only when it left a unit to oi, no totals beside
+  tr '\n' ' ' < "$d/rec.edn" | grep -q ':fallbacks { *"b" {"absent" 2 "effects" 1}}' && ! grep -q '"a" {' "$d/rec.edn" && ! grep -q ':fallback-rows' "$d/rec.edn" \
+    && grep -q ':refused {:lib-absent 1}' "$d/rec.edn" \
+    && ok "ocaml-fallbacks: the record counts them by row and class (:fallbacks {ROW {CLASS N}}, the clean row absent)" || bad "ocaml-fallbacks: record $(tr '\n' ';' < "$d/rec.edn")"
+}
+
+# ocaml-row-class (queue 794c, the review's L1): CR11-O23 (a)'s rule, a run that left a unit to oi is never the evaluator's
+case_ocaml_row_class() {
+  local d=$T/ocaml-row-class got
+  mkdir -p "$d"
+  declare -F ocaml_row_class > /dev/null || { bad "ocaml-row-class: no ocaml_row_class in $lib/ocaml-run"; return; }
+  printf 'p\t-\teffects\tan effect: perform\tperform\n' > "$d/raw"
+  printf 'core Main\ncore Stdlib\n' > "$d/whole"
+  got=$(ocaml_row_class "$d/whole" Main id "$d/raw" | cut -f1,3); [ "$got" = "core	0" ] && ok "ocaml-row-class: every unit on the evaluator: core" || bad "ocaml-row-class: a whole run gave $got"
+  printf 'core Main\noi Stdlib absent - not given\noi Stdlib__List absent - not given\noi Stdlib__Effect effects resume an effect\n' > "$d/lib"
+  got=$(ocaml_row_class "$d/lib" Main id "$d/raw" | cut -f1,3); [ "$got" = "lib-absent	3" ] && ok "ocaml-row-class: its own unit on the evaluator, library units on oi: refused lib-absent, never core" || bad "ocaml-row-class: a library fallback gave $got"
+  got=$(ocaml_row_class "$d/none" Main id "$d/raw" | cut -f1); [ "$got" = nolog ] && ok "ocaml-row-class: no log: nolog" || bad "ocaml-row-class: no log gave $got"
+  printf 'oi Main op obj.tagx obj.tagx is no operation\n' > "$d/refused"
+  got=$(ocaml_row_class "$d/refused" Main id "$d/raw" | cut -f1); [ "$got" = op ] && ok "ocaml-row-class: its unit refused by the evaluator: the refusal's class" || bad "ocaml-row-class: a refusal gave $got"
+  printf 'oi Main effects perform an effect: perform\n' > "$d/lowered"
+  got=$(ocaml_row_class "$d/lowered" Main p "$d/raw" | cut -f1); [ "$got" = effects ] && ok "ocaml-row-class: its unit refused by the lowering: the lowering's class" || bad "ocaml-row-class: a lowering's refusal gave $got"
+}
+
+# ocaml-lib-key (queue 794c, the review's L3): the library cache's key moves with the tool host and a unit's name
+case_ocaml_lib_key() {
+  local d=$T/ocaml-lib-key k0 k1 k2
+  mkdir -p "$d/oi/lib"
+  declare -F ocaml_lib_key > /dev/null || { bad "ocaml-lib-key: no ocaml_lib_key in $lib/ocaml-run"; return; }
+  printf 'A\nB\n' > "$d/oi/lib/order.txt"; echo same > "$d/oi/lib/A.ae"; echo same > "$d/oi/lib/B.ae"; echo C > "$d/oi/lib/C.ae"
+  printf '#!/bin/sh\n# host1\n' > "$d/host1"; printf '#!/bin/sh\n# host2\n' > "$d/host2"; chmod +x "$d/host1" "$d/host2"
+  k0=$(OI_DIR=$d/oi ARBACE_HOST_EXE=$d/host1 ocaml_lib_key); k1=$(OI_DIR=$d/oi ARBACE_HOST_EXE=$d/host2 ocaml_lib_key)
+  printf 'A\nC\n' > "$d/oi/lib/order.txt"; echo same > "$d/oi/lib/C.ae"; k2=$(OI_DIR=$d/oi ARBACE_HOST_EXE=$d/host1 ocaml_lib_key)
+  [ -n "$k0" ] && [ "$k0" != "$k1" ] && ok "ocaml-lib-key: another tool host, another key" || bad "ocaml-lib-key: the host left the key ($k0 $k1)"
+  [ -n "$k2" ] && [ "$k0" != "$k2" ] && ok "ocaml-lib-key: a unit renamed with the same bytes, another key" || bad "ocaml-lib-key: a renamed unit left the key ($k0 $k2)"
 }
 
 for f in ocaml-run go-run; do load $f; done
 case_ocaml_fallbacks
+case_ocaml_row_class
+case_ocaml_lib_key
 declare -F ocaml_run_record_check > /dev/null && declare -F go_run_record_check > /dev/null || bad "records: no ocaml_run_record_check or go_run_record_check in $lib"
 case_records
 [ $fail = 0 ] && echo "run-judging-test: ok" || echo "run-judging-test: FAILED"
