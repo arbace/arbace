@@ -744,10 +744,21 @@ forms_key() {
   fi
 }
 
+# one build at a time under .tmp/oi/bin/oi.lock, the key read again once the lock is ours (queue 723: two unlocked builds, each
+# beginning with rm -rf .tmp/oi/mod, failed each other's, as rv64i's light in GG5's fourth clean run; ocaml-full's and
+# ocaml-ppx-expect's chains both build it)
+oi_current() { [ -x "$EXE" ] && [ -d "$OI_DIR/mod/oi" ] && [ "$(cat "$OI_DIR/bin/key" 2>&1)" = "$1" ]; }
 cmd_build() {
   mkdir -p "$OI_DIR/bin"
   local key; key=$(forms_key)
-  if [ -x "$EXE" ] && [ "$(cat "$OI_DIR/bin/key" 2>&1)" = "$key" ]; then return 0; fi
+  oi_current "$key" && return 0
+  ( flock 9
+    oi_current "$key" && exit 0
+    rm -f "$OI_DIR/bin/key"
+    cmd_build_locked
+    echo "$key" > "$OI_DIR/bin/key" ) 9> "$OI_DIR/bin/oi.lock"
+}
+cmd_build_locked() {
   local mod=$OI_DIR/mod
   rm -rf "$mod"; mkdir -p "$mod/oi/cmd/oi" "$mod/oicapi" "$mod/ci" "$mod/crt"
   printf 'module arbace\n\ngo 1.27\n' > "$mod/go.mod"
@@ -766,7 +777,6 @@ cmd_build() {
   fi
   mkdir -p "$mod/oi/testdata"; cp "$root/test/ocaml/oi/testdata/"* "$mod/oi/testdata/"
   (cd "$mod" && GOCACHE=$OI_DIR/gocache GOFLAGS=-p=4 GOMAXPROCS=4 CGO_ENABLED=0 GOTOOLCHAIN=local GOENV=off "$GO" build -trimpath -o "$EXE" ./oi/cmd/oi) || die "go build"
-  echo "$key" > "$OI_DIR/bin/key"
 }
 
 # the package's own tests (its _test files' forms), go vet and go test on the printed package
