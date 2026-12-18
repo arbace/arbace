@@ -1661,9 +1661,9 @@ unchanged. The rungs, top down:
   confirmed by the user, 2026-12-18);
   rustc -O's behaviour there is the oracle tier's, 777's L4), a call of setjmp or its kin (Rust has no sound setjmp; the kernel has none), a frame builtin other than
   `__builtin_alloca` (`__builtin_frame_address`, `__builtin_return_address`, `__builtin_apply*`, `__builtin_va_arg_pack`;
-  alloca is printed since queue 767, §15.3), a VLA (cstruct keeps its length as the declaration's C form and its `sizeof` a
-  `core.query` over the place, no operations c2r prints: raised there first, then `c2r_rt`'s scoped allocator holds it), the
-  wide types Rust lacks (§15.3), and a GNU nested function needing a frame per activation of its enclosing function or jumping
+  alloca is printed since queue 767, §15.3), a VLA c2r does not print yet (one of more than one variable length, or in a
+  struct, a typedef's or a static: §15.3's variable length arrays, printed since queue 799), the wide types Rust lacks
+  (§15.3), and a GNU nested function needing a frame per activation of its enclosing function or jumping
   to its label (`c2r-nested`, §15.3's nested functions). **K2-Q4, taken.**
 - **Rungs to come, by call graph** (§14.4's, unchanged in their rules, now with Rust's types): a pointer parameter only indexed
   is `&[T]` or `&mut [T]`, one only dereferenced `&T`, `&mut T` or a result, one only used by `->` a reference to the struct.
@@ -1761,9 +1761,15 @@ no hoisting into statements as Go needs.
   `fn printf(fmt: *const c_char, ...) -> c_int` (probe q03: runs, printf's output ci's). A variadic definition is `unsafe extern
   "C" fn f(n: c_int, mut args: ...)` reading `args.next_arg::<T>()` (`c_variadic` is stable since 1.99.0, KDS §1.6); `va_list`
   passed on is `VaList`; `va_copy` is `.clone()`.
-- **Wide types.** `__int128` and `_BitInt(N)` up to 128 bits are `i128`/`u128` (an N-bit one masked on every store, as CR4b's);
-  `long double` (x87's 80 bits), `_Float128`, the decimal types, `_Complex` and `_BitInt` over 128 bits have no Rust type:
-  classed (`c2r-wide`) in K2, then a `c2r_rt` port of crt's `Wide` (go/arbace/crt) as a later rung.
+- **Wide types.** `__int128` and `unsigned __int128` are `i128`/`u128`, their arithmetic C's as any integer's (`wrapping_*`,
+  `c2r_rt`'s division), passed through `...` as words (the variadics below); gcc's `__builtin_add_overflow`, `_sub_` and `_mul_`
+  storing into one (queue 799, pr84169) compute the exact result of operands of 64 bits or less in `i128` (`u128` for two
+  unsigned 64-bit factors), its overflow a negative value into `u128` or a value above `i128::MAX` into `i128`, none in the
+  result's own type; a 128-bit operand of theirs is not yet. `_BitInt(N)` of any N, `long double` (x87's 80 bits), `_Float128`,
+  the decimal types and `_Complex` are classed `c2r-wide`: a `_BitInt(N)` of N up to 128 needs its N bits kept on every store
+  and operation (masked as CR4b's, its overflow at N bits, its conversions from N bits), not printed yet (queue 799 left it:
+  the corpus holding them, gcc-bitint-run, is outside te10, the mirror and c2r-sample, and most of its programs hold wider
+  ones too); the others a `c2r_rt` port of crt's `Wide` (go/arbace/crt) as a later rung. Fixture: test/core/kernel/c2r-int128.c.
 - **GNU vectors** (round 8; ci's builder's CS320 (a): `vec-binary`, `vec-unary`, `vec-shuffle`, `vec-as-array`). A vector
   type is `#[repr(C, align(N))] #[derive(Clone, Copy)] struct VecT { v: [T; L] }` (`VecI32x4`, one a lane type and count), N the
   checker's size and its alignment (GCC's: a vector is aligned to its size), held by its layout line `size_of == N &&
@@ -1874,9 +1880,18 @@ no hoisting into statements as Go needs.
   - `va_arg(ap, T)` is `unsafe { ap.next_arg::<T>() }`, an operation with an effect (bound in ci's order among a call's
     arguments, read once where its value is dropped). T is a type `next_arg` takes (`VaArgSafe`): `i32`, `u32`, `i64`, `u64`,
     `f64` and raw pointers, which are C's promoted types. A narrower type (`char`, `short`, `float`, `_Bool`: undefined in C
-    after the promotions), an aggregate, a function pointer, a va_list behind a pointer, in a struct or in a static, a va_list
+    after the promotions), a function pointer, a va_list behind a pointer, in a struct or in a static, a va_list
     converted, compared, passed to a `...` or to a parameter of another type, and the address of a function with a va_list
     parameter are refused, classed `c2r-va`.
+  - *Words* (queue 799). A value `next_arg` cannot read (a struct, a union, a GNU vector, `__int128`, `unsigned __int128`)
+    passed to the program's own variadic function goes as its bytes in u64 words, ceil(size / 8) of them, each
+    `c2r_rt::va_word(p, n)` over the value bound once (its argument bound as `bound-args` binds an order-sensitive one, ci's
+    right-to-left order kept); `va_arg(ap, T)` of such a T reads as many `next_arg::<u64>()` in order into a zeroed T's bytes
+    (`c2r_rt::va_put`). Both ends are the crate's: within the program the words agree by construction, on rust-front's route
+    and natively; an outside C caller passing such a value to a printed variadic function would pass it by the ABI's
+    classification instead (a struct of one INTEGER eightbyte agrees, x86-64's SysV; a wider one, a float's or a 128-bit
+    integer does not), which a whole program never has. Such a value passed to a function not the unit's (`printf`) stays
+    not yet. Fixture: test/core/kernel/c2r-va-words.c; control `va-words` (the words read back in reverse).
   - The callers' arguments past the fixed ones are the unit's promoted values (`num.conv`, as for printf): `c as i32`, `f as
     f64`, a constant suffixed (`2.5f64`); rustc refuses a missing cast (E0617, G15), as the front does, the control
     `va-promote`. A struct passed to `...` stays not yet (VaList cannot read it back).
@@ -1949,6 +1964,23 @@ no hoisting into statements as Go needs.
   alloca-release-first (a 1 MiB block, which musl's malloc maps and free unmaps, read in a return's value) and alloca-leak
   (2000 calls' 32-byte blocks noted by address: released, musl's malloc hands out 138 again and again, never released 2000)
   each make the run differ (bin/lib/core/c2r's c2r_faults, 777's test gaps).
+- **Variable length arrays** (queue 799; cstruct's place.local regions, c2r's `vla-decl`). cstruct raises a VLA's sizes as its
+  `place.local`'s regions (`vla-sizes`), outermost first, each the size's operations and its value yielded: evaluated where the
+  declaration stands, as C evaluates them, once (`char b[k++ + 3]`); the declarator's form keeps them as written, so the lowering
+  back to C forms is unchanged (test/core/cstruct.edn's place.local: `:regions [[:rest :value]]`). c2r prints the array as its
+  first element's pointer, `let a: *mut T = c2r_rt::vla(&raw mut c2r_vbN, LEN, SIZE) as *mut T`: `c2r_rt::vla` frees the block
+  the declaration took when it last ran (a jump back before the declaration, a loop's next pass: the earlier array's lifetime
+  over, gcc's deallocation, PR 19771), takes LEN elements of SIZE bytes from musl's malloc after a 16-byte header holding their
+  size, and records the block in `c2r_vbN`, a local of the function's head (null), freed at every exit with alloca's release
+  (the same return wrapping). Its decay is the pointer, its `sizeof` the header's size (`c2r_rt::vla_size`: the bytes fixed at
+  the declaration, the length's variable changed after or not); the sizeof's operand is the `core.query`'s region, a
+  reference to the array, read by c2r (no operation added). A recursive activation's arrays are its own (`c2r_vbN` a local),
+  the dispatch tier hoists the pointer as any declaration (vla-dealloc-1, 20040811-1: a goto back before it). Not yet (refused
+  `c2r-vla`): more than one variable length, or a fixed length of a variable element (`int a[2][n]`: pr22061-4); a VLA in a
+  struct (GNU's), a VLA a nested function names, a typedef's VLA (its length evaluated at the typedef: no region), a static
+  VLA, and a pointer to a VLA type (pr22061-1's parameter). A VLA's pointer returned by its function is refused
+  `c2r-escape`; its address stored (vla-dealloc-1's `p = x`) stays printed, defined while it is not read after the array's
+  scope. Fixture: test/core/kernel/c2r-vla.c; control `vla-leak` (every block kept: 2000 passes at 2000 addresses).
 - **Default argument promotions** (queue 767). A variadic argument the unit left unpromoted (a builtin's call, cstruct giving
   `__builtin_printf` no prototype: pr69691's `char`) is promoted by c2r, a narrower integer to `i32` and `f32` to `f64`, as C
   requires and rustc's E0617 demands.

@@ -5,13 +5,18 @@
   arbace.kernel.cfacts), nothing of cgo's copied.
 
   The rungs (§15.2) from census's facts: a machine cause of setjmp, asm, a frame builtin or an unraised form refused and classed
-  (c2r-setjmp, c2r-asm, c2r-frame, c2r-unraised; an asm statement of an empty template and alloca printed, queue 767; a wide type the printer meets c2r-wide, a VLA c2r-vla, a nested function
+  (c2r-setjmp, c2r-asm, c2r-frame, c2r-unraised; an asm statement of an empty template and alloca printed, queue 767; a wide type the printer meets c2r-wide, a VLA of more than one variable length (or in a struct, a typedef's, a static) c2r-vla, a nested function
   needing a frame per activation or jumping to its enclosing function's label c2r-nested); a case in a nested
   block, a jump out of a statement expression or a computed goto D; a variadic definition V (round 10, below). Slice 3 prints S, V
   and U (census's P1, an object escaping: a Rust local addressed by &raw mut, never a reference), any other construct the
   function's \"not yet\" with its cause:
     - C's integer types as Rust's fixed widths (char i8, or u8 under -funsigned-char; _Bool u8; long i64; __int128 i128), float
-      f32, double f64; every conversion of the unit an `as` cast where the types differ;
+      f32, double f64; every conversion of the unit an `as` cast where the types differ; gcc's overflow builtins into a 128-bit
+      result (queue 799, overflow-value);
+    - a variable length array (queue 799, vla-decl): cstruct's place.local region its length, a pointer into c2r_rt::vla's
+      block, freed when its declaration runs again and at every exit, its sizeof the block's header (vla-sizeof);
+    - through `...` (queue 799, va-words?): a struct, a union, a vector or a 128-bit integer passed to the program's own variadic
+      function as u64 words (c2r_rt::va_word) and read back by va_arg word by word (c2r_rt::va_put);
     - C's arithmetic (§15.3, K2-Q3): + - * and unary - as `wrapping_*`, a shift by a variable `wrapping_shl`/`wrapping_shr` of
       the count as u32 (taken modulo the width, as ci masks it), by a constant the masked count; / and % by other than a
       constant neither 0 nor -1 c2r_rt's sdiv_T, srem_T, udiv_T, urem_T (musl's raise(SIGFPE) on a zero divisor and MIN / -1,
@@ -1022,8 +1027,11 @@
                       (when-not n (machine! :shape (str "no name for " pv)))
                       (if (contains? (:slocals @*f*) pv)
                         {:p (list '* (list '&raw 'mut n)) :sbase n :t (:c.type (attrs op)) :unsafe true :smut true}
-                        ;; a va_list object a VaList (§15.3's variadics)
-                        (cond-> {:p n :t (:c.type (attrs op)) :local pv} (contains? (:va @*f*) pv) (assoc :r va-t))))
+                        ;; a va_list object a VaList (§15.3's variadics); a variable length array its first element's pointer
+                        ;; (vla-decl): only decayed or sizeof's operand
+                        (cond-> {:p n :t (:c.type (attrs op)) :local pv}
+                          (contains? (:va @*f*) pv) (assoc :r va-t)
+                          (contains? (:vla-pvs @*f*) pv) (assoc :vla (get (:vla-pvs @*f*) pv)))))
                     (case (:kind e)
                       :obj (let [nm (:name e) v (get (:vars *p*) nm)]
                              (when-not (or (:file-scope e) (extern-obj? e)) (machine! :static (str "the block-scope static " nm)))
@@ -1251,10 +1259,28 @@
   (let [pr (va-proto ft)]
     (vec (map-indexed (fn [i p] (if (va-tag? (get pr i)) :valist p)) params))))
 
+(defn- va-words?
+  "Whether a value of Rust type r goes through `...` as words (799's va: a type VaList cannot read, VaArgSafe's i32, u32, i64,
+  u64, f64 and raw pointers aside): a struct, a union, a GNU vector, i128 and u128, passed by the caller as its bytes in
+  ceil(size/8) u64 words (c2r_rt::va_word) and read back by va_arg word by word (c2r_rt::va_put), when the callee is the
+  program's own."
+  [r]
+  (boolean (or (struct-t? r) (vec-t? r) (contains? '#{i128 u128} r))))
+
+(defn- va-word-forms
+  "The u64 words of the value bound to sym, of Rust type r (va-words?): c2r_rt::va_word over its bytes, 8 at a time."
+  [sym r]
+  (let [n (long (rsize r))
+        q (list 'as (list '&raw 'const sym) '(*const u8))]
+    (for [i (range 0 (max 1 (quot (+ n 7) 8)))]
+      (list (rt! "va_word") (if (zero? i) q (list '.add q (* 8 i))) (max 0 (- n (* 8 i)))))))
+
 (defn- arg-for
-  "An argument value for a parameter of C type pt (nil: variadic)."
-  [v pt]
+  "An argument value for a parameter of C type pt (nil: variadic). own: the callee is the program's (a value VaList cannot
+  read is passed as words, va-words?: its form as is here, bound and split by bound-args)."
+  [v pt & [own]]
   (cond
+    (and (nil? pt) own (va-words? (:t v))) (:e v)
     ;; a va_list parameter (:valist, va-params; §15.3's variadics): a va_list's clone, as ci passes its pointer
     (= :valist pt) (if (va-t? (:t v)) (:e v) (machine! :va "a va_list parameter given no va_list"))
     (and (nil? pt) (va-t? (:t v))) (machine! :va "a va_list passed to a variadic function's ...")
@@ -1277,17 +1303,26 @@
   assignment, x++: writes?); the rest stay in place. `printf(\"%d %d\", c, f(&c))` binds f(&c), `printf(\"%d %d\", f(&c), c)`
   binds c, a call whose only argument that is no constant is the effect binds nothing. With a callee (a call through a
   pointer, evaluated by ci before the arguments) it is the last of the list, its form :e, bound as one more argument."
-  [args params & [callee]]
+  [args params & [callee own]]
   (let [vs (cond-> (vec args) callee (conj callee))
-        forms (cond-> (vec (map-indexed (fn [i v] (arg-for v (get params i))) args)) callee (conj (:e callee)))
+        forms (cond-> (vec (map-indexed (fn [i v] (arg-for v (get params i) own)) args)) callee (conj (:e callee)))
+        ;; 799's va: a value passed as words, always bound (its words read its bytes through the binding)
+        wordy (into {} (for [i (range (count args)) :let [v (nth args i)]
+                             :when (and own (>= (long i) (count params)) (va-words? (:t v)))]
+                         [i (:t v)]))
         writes? (fn [v] (or (:fx v) (some #(and (seq? %) (= '= (first %))) (tree-seq coll? seq (:e v)))))
         sens? (fn [v] (not (or (some? (:c v)) (:str v) (:fnval v))))
         must (set (for [j (range (count vs)) :let [r (nth vs j)] :when (sens? r)
                         :when (some (fn [l] (and (sens? l) (or (writes? l) (writes? r)))) (subvec vs 0 j))]
                     j))
         ;; C2R_FAULT call-order: nothing bound, the arguments in Rust's own order, left to right, against ci's
-        binds (if (fault? "call-order") [] (vec (for [i (reverse (range (count vs))) :when (must i)] [i (fresh! "a")])))]
-    [forms binds (reduce (fn [fs [i s]] (assoc fs i s)) forms binds)]))
+        binds (vec (for [i (reverse (range (count vs))) :when (if (fault? "call-order") (contains? wordy i) (or (must i) (contains? wordy i)))]
+                     [i (fresh! "a")]))
+        bound (reduce (fn [fs [i s]] (assoc fs i s)) forms binds)
+        bound (if (seq wordy)
+                (vec (mapcat (fn [i x] (if-let [r (get wordy i)] (va-word-forms x r) [x])) (range) bound))
+                bound)]
+    [forms binds bound]))
 
 (defn- call-indirect
   "A call through a function pointer (§15.3): `match f { Some(g) => unsafe { g(..) }, None => c2r_rt::null_call() }`."
@@ -1343,7 +1378,7 @@
         var? (or (:variadic ft) noproto)
         _ (when (and (not var?) (not= (count params) (count args))) (machine! :call (str "a call of " cname " with " (count args) " arguments")))
         _ (when (and (not own) (= cname "main")) (machine! :call "main called"))
-        [forms binds bound] (bound-args args params)
+        [forms binds bound] (bound-args args params nil own)
         f (if own (get (:rname *p*) cname) (symbol cname))
         _ (when own (swap! *f* update :callees conj cname))
         _ (when-not own
@@ -1579,11 +1614,27 @@
   [op v]
   (let [p (or (:vaplace v) (machine! :va "va_arg of a va_list not an own object (behind a pointer, in a struct, a static)"))
         t (:c.type (attrs op))
-        r (rtype t)]
-    (when-not (or (contains? '#{i32 u32 i64 u64 f64} r) (ptr-t? r))
-      (machine! :va (str "va_arg of " (pr-str (ty-form r)) " (VaList's next_arg reads i32, u32, i64, u64, f64 and pointers)")))
+        r (rtype t)
+        next (fn [r] (list (list :turbofish '.next_arg (ty-form r)) (:p p)))]
     (mark-mut! p)
-    {:p (list (list :turbofish '.next_arg (ty-form r)) (:p p)) :t t :r r :unsafe true :rvalue true :fx true}))
+    (cond
+      (or (contains? '#{i32 u32 i64 u64 f64} r) (ptr-t? r))
+      {:p (next r) :t t :r r :unsafe true :rvalue true :fx true}
+      ;; 799's va: a struct, a union, a vector, i128 or u128, as the program's callers pass it (va-words?): its words read in
+      ;; order into a zeroed object's bytes (C2R_FAULT va-words: the words in reverse order)
+      (va-words? r)
+      (let [n (long (rsize r)) o (fresh! "v") q (fresh! "q")
+            k (max 1 (quot (+ n 7) 8))
+            is (cond-> (vec (range k)) (fault? "va-words") rseq)]
+        {:p (apply list 'do
+                   (concat [(list 'let (list :has (list 'mut o) (ty-form r)) (zero-form r))
+                            (list 'let q (list 'as (list '&raw 'mut o) '(*mut u8)))]
+                           (for [i is] (list (rt! "va_put") (if (zero? (long i)) q (list '.add q (* 8 (long i))))
+                                             (max 0 (- n (* 8 (long i)))) (next 'u64)))
+                           [o]))
+         :t t :r r :unsafe true :rvalue true :fx true})
+      :else
+      (machine! :va (str "va_arg of " (pr-str (ty-form r)) " (VaList's next_arg reads i32, u32, i64, u64, f64 and pointers; a narrower type undefined after C's promotions)")))))
 
 (declare overflow-value float-class)
 (defn- builtin-value [op args]
@@ -1696,20 +1747,24 @@
   fits there (each operand's value signed: its width, one more when unsigned; add and sub one more than the wider; mul n+m
   bits for an n-bit and an m-bit operand, one more when both are unsigned: an unsigned's magnitude is below 2^n, a signed's at
   most 2^(m-1), so a 64-bit unsigned times a signed one fits), its wrap `e as R`, the overflow
-  `r as i128 != e`; two unsigned 64-bit operands of a mul in u128, where their exact product fits. a, b and res evaluated
-  left to right, as ci's builder."
+  `r as i128 != e`; two unsigned 64-bit operands of a mul in u128, where their exact product fits. A 128-bit *res (queue
+  799, pr84169) of operands of 64 bits or less: the exact result in i128 or u128 as above (the operands' bits alone), its
+  overflow none in the same type, a negative i128's into u128, a u128's above i128's maximum into i128; a 128-bit operand is
+  not yet. a, b and res evaluated left to right, as ci's builder."
   [b [x y p]]
   (let [op (cond (str/includes? b "add") 'wrapping_add (str/includes? b "sub") 'wrapping_sub :else 'wrapping_mul)
         x (to-int x 'i32) y (to-int y 'i32)
         rt (:ptr (:t p))
-        _ (when-not (and (int-t? (:t x)) (int-t? (:t y)) (ptr-t? (:t p)) (int-t? rt) (< (long (first (int-info rt))) 128))
-            (machine! :builtin (str b " of other than integers of 64 bits or less")))
+        _ (when-not (and (int-t? (:t x)) (int-t? (:t y)) (ptr-t? (:t p)) (int-t? rt)
+                         (< (long (first (int-info (:t x)))) 128) (< (long (first (int-info (:t y)))) 128))
+            (machine! :builtin (str b " of other than integers of 64 bits or less (a 128-bit result aside)")))
         eb (fn [t] (let [[n s] (int-info t)] (if s (long n) (inc (long n)))))
         wd (fn [t] (long (first (int-info t))))
+        rt128 (= 128 (wd rt))
         need (max (long (if (= op 'wrapping_mul)
                           (+ (wd (:t x)) (wd (:t y)) (if (or (signed? (:t x)) (signed? (:t y))) 0 1))
                           (inc (max (eb (:t x)) (eb (:t y))))))
-                  (eb rt))
+                  (if rt128 0 (eb rt)))
         w (cond (<= need 128) 'i128
                 (and (= op 'wrapping_mul) (not (signed? (:t x))) (not (signed? (:t y)))) 'u128
                 :else (machine! :builtin (str b " of a 64-bit unsigned and a signed operand")))
@@ -1721,7 +1776,10 @@
               (list 'let q (:e p))
               (list 'let r (list 'as e rt))
               (in-unsafe (list '= (list '* q) r))
-              (list '!= (list 'as r w) e))
+              (cond (not rt128) (list '!= (list 'as r w) e)
+                    (= rt w) 'false
+                    (= w 'i128) (list '< e 0)
+                    :else (list '< r 0)))
      :t 'bool :fx true}))
 
 (defn- lit-number
@@ -1746,6 +1804,18 @@
         (lit (if (case h < (neg? r) > (pos? r) <= (<= r 0) >= (>= r 0) == (zero? r) != (not (zero? r))) 1 0) 'i32))
       {:e (list h (:e x) (:e y)) :t 'bool :fx (fx x y)})))
 
+(defn- vla-sizeof
+  "sizeof of a variable length array (queue 799): its operand's region a reference to one (vla-decl), decayed or not: the
+  bytes its declaration took, as C fixes them there (c2r_rt::vla_size); nil for any other query."
+  [op]
+  (when (= 'sizeof (un (:c.head (attrs op))))
+    (let [ops (some-> (first (regions op)) region-ops)
+          r (first ops)]
+      (when (and r (= "place.ref" (oname r)) (seq (operands r))
+                 (contains? (:vla-pvs @*f*) (first (operands r)))
+                 (every? #(#{"flat.decay" "scf.yield"} (oname %)) (rest ops)))
+        {:e (in-unsafe (list (rt! "vla_size") (list 'as (get (:names @*f*) (first (operands r))) '(*mut u8)))) :t 'usize}))))
+
 (defn- op-value
   "An operation's value from its operands' values."
   [op]
@@ -1755,12 +1825,16 @@
                        c (lit-const op)]
                    (conv (lit c (if (float? c) 'f64 'i64)) (scalar-t t) (bool-c? t)))
       ("core.enum-ref" "core.query") (let [v (:value a)]
-                                       (when-not (number? v) (machine! :query (str n " of no constant")))
-                                       (conv (lit v 'i64) (scalar-t (:c.type a))))
+                                       (if-let [vs (when-not (number? v) (vla-sizeof op))]
+                                         (conv vs (scalar-t (:c.type a)))
+                                         (do (when-not (number? v) (machine! :query (str n " of no constant")))
+                                             (conv (lit v 'i64) (scalar-t (:c.type a))))))
       ("place.ref" "place.index" "flat.deref" "place.member" "place.arrow") (place-of op args)
       "flat.decay" (let [p (first args)]
                      (cond (:str p) p
                            (:fnval p) p
+                           ;; a variable length array (vla-decl): its pointer
+                           (:vla p) {:e (:p p) :t {:ptr (:er (:vla p))}}
                            (and (:p p) (vector? (place-r p)))
                            (if (every? #(= ["place.index" 0] %) (get *cons* (first (results op))))
                              {:arr p}
@@ -2081,6 +2155,11 @@
                                            (apply list 'do (concat (when (label-used? S) [(list 'quote (symbol S))]) [acc] (bodies i)))))))]
           [inner])))))
 
+(defn- vla-type?
+  "Whether a C type is a variable length array's (its outermost level variable: the checker's :vla, no :n)."
+  [t]
+  (let [t (ct t)] (boolean (and (map? t) (= :array (:k t)) (:vla t) (nil? (:n t))))))
+
 (defn- declare!
   "A place.local or place.param's Rust name, registered."
   [op]
@@ -2115,7 +2194,7 @@
                   (swap! *f* update :dnames conj u)
                   u)
                 s)]
-        (rtype (:c.type a))
+        (when-not (and (= "place.local" (oname op)) (vla-type? (:c.type a))) (rtype (:c.type a)))
         (swap! *f* update :names assoc pv s)
         ;; a va_list local (§15.3's variadics): a VaList, mut (va_start and va_copy assign it, va_arg advances it)
         (when (va-tag? (get-in a [:c.res :m :tag])) (swap! *f* update :va (fnil conj #{}) pv) (swap! *f* update :mut conj pv))
@@ -2547,6 +2626,36 @@
       (let [stmts (block-stmts* ops spliced?)]
         (if (and own (seq @own)) (into @own stmts) stmts)))))
 
+(defn- vla-decl
+  "A variable length array's declaration (queue 799, §15.3): cstruct's region its length (its C value, evaluated where the
+  declaration stands), the array a pointer to its first element, `let a: *mut T = c2r_rt::vla(&raw mut c2r_vbN, LEN, SIZE) as
+  *mut T`: c2r_rt::vla frees the block the declaration's last execution took (a jump back before the declaration, a loop's
+  next pass: its lifetime over, gcc's deallocation, PR 19771) and takes one of LEN elements of SIZE bytes, the bytes kept
+  before it for sizeof (vla_size); c2r_vbN the declaration's own, a local of the function's head, freed at every exit
+  (vla-exits). One variable length, the outermost, of an element of fixed size; a static VLA, one a nested function names,
+  one whose length cstruct did not raise (a typedef's), and one of more variable lengths refused, c2r-vla."
+  [op]
+  (let [a (attrs op) t (ct (:c.type a)) pv (first (results op))
+        rs (regions op)]
+    (when (get-in a [:c.res :m :static]) (machine! :vla "a static variable length array"))
+    (when (contains? (:frames @*f*) pv) (machine! :vla "a variable length array a nested function names"))
+    (when (empty? rs) (machine! :vla "a variable length array whose length cstruct did not raise (a typedef's)"))
+    (when (or (> (count rs) 1) (some :vla (take-while map? (iterate #(some-> (:of %) ct) (some-> (:of t) ct)))))
+      (machine! :vla "a variable length array of more than one variable length, or of a variable length's element"))
+    (let [s (declare! op)
+          er (rtype (:of t))
+          es (long (rsize er))
+          k (count (:vlas @*f*))
+          slot (symbol (str "c2r_vb" (inc k)))
+          [ss v] (value-of-region (first rs))
+          lv (block-expr ss v)
+          len (if (some? (:c lv)) (lit-form (:c lv) 'usize) (list 'as (:e (to-int lv 'i64)) 'usize))]
+      (swap! *f* update :vlas (fnil conj []) slot)
+      (swap! *f* update :vla-pvs (fnil assoc {}) pv {:er er})
+      [:let {:pv pv :sym s :type {:ptr er}
+             ;; C2R_FAULT vla-leak: the block the declaration took last kept (and none freed at the exits: alloca-exits)
+             :init (in-unsafe (list 'as (list (rt! (if (fault? "vla-leak") "vla_keep" "vla")) (list '&raw 'mut slot) len es) (ty-form {:ptr er})))}])))
+
 (defn- block-stmts* [ops spliced?]
   (let [;; a declaration of several declarators with a type defined in it (`struct { int i; } s, *sp;`: cstruct's unit.group,
         ;; 980506-2) its declarations in place, in the block
@@ -2558,6 +2667,8 @@
         (cond
           ;; a block-scope extern object: the file-scope object's static, nothing declared (777's H1)
           (and (= n "place.local") (extern-obj? (:c.res (attrs op)))) nil
+          ;; a variable length array (queue 799): its length cstruct's region, its storage c2r_rt's (vla-decl)
+          (and (= n "place.local") (vla-type? (:c.type (attrs op)))) (.add out (vla-decl op))
           (= n "place.local") (do (declare! op)
                                   (when (contains? (:frames @*f*) (first (results op))) (swap! *f* update :fdecls assoc (first (results op)) op))
                                   (when-not (contains? (:slocals @*f*) (first (results op)))
@@ -2825,11 +2936,13 @@
 (defn- alloca-exits
   "A function's statements with alloca's scope (queue 767): `let c2r_mark = c2r_rt::alloca_mark();` first, each return's value
   computed then the blocks above the mark freed (`return { let c2r_r = e; c2r_rt::alloca_release(c2r_mark); c2r_r }`), the
-  tail's too, and a release at the end of a function that falls off it."
-  [stmts rt]
+  tail's too, and a release at the end of a function that falls off it. vlas (queue 799): the variable length arrays' blocks
+  (vla-decl's c2r_vbN), each null at the head and freed at every exit with alloca's (C2R_FAULT vla-leak: never freed)."
+  [stmts rt alloca? vlas]
   (let [;; C2R_FAULT alloca-leak: no release (the blocks live on); alloca-release-first: the blocks freed before a return's
         ;; value is computed (777's controls)
-        rel (if (fault? "alloca-leak") '(do) (list (rt! "alloca_release") 'c2r_mark))
+        rel (apply list 'do (concat (when (and alloca? (not (fault? "alloca-leak"))) [(list (rt! "alloca_release") 'c2r_mark)])
+                                    (when-not (fault? "vla-leak") (for [v vlas] (list (rt! "vla_free") v)))))
         wrap (fn [e] (if (fault? "alloca-release-first")
                        (list 'do rel (list 'let 'c2r_r e) 'c2r_r)
                        (list 'do (list 'let 'c2r_r e) rel 'c2r_r)))
@@ -2846,7 +2959,9 @@
                    ;; a value's tail (the function's result)
                    rt (conj (vec (butlast body)) (wrap lastf))
                    :else (conj body rel))]
-    (into [(list 'let 'c2r_mark (list (rt! "alloca_mark")))] body)))
+    (into (vec (concat (when alloca? [(list 'let 'c2r_mark (list (rt! "alloca_mark")))])
+                       (for [v vlas] (list 'let (list :has (list 'mut v) '(*mut u8)) (null-form {:ptr 'u8})))))
+          body)))
 
 (defn translate-fn
   "A function's Rust item forms, or {:machine CAUSE :why TEXT}; dispatch: on §15.2's D (d-plan, d-body)."
@@ -2898,7 +3013,7 @@
                       (conj (vec (butlast stmts)) (second (last stmts)))
                       stmts)
               ;; alloca (queue 767): the allocator's mark at the head, released at every return and at the end
-              stmts (if (:alloca @*f*) (alloca-exits stmts rt) stmts)
+              stmts (if (or (:alloca @*f*) (seq (:vlas @*f*))) (alloca-exits stmts rt (:alloca @*f*) (:vlas @*f*)) stmts)
               pds (mapv #(decl-stmt % nil) params)
               ;; a parameter a nested function names (§15.3): its static set from the Rust parameter at the head
               pds (mapv (fn [d p] (if (contains? (:frames @*f*) (:pv d))
@@ -3116,7 +3231,7 @@
       [(apply list 'rs/mod 'c2r_rt
               (concat
                [(apply list (concat '(unsafe extern "C" (fn raise [_ i32] -> i32) (fn abort [] -> !))
-                                    (when (some #{"alloca"} hs) ['(fn malloc [_ usize] -> (*mut u8)) '(fn free [_ (*mut u8)])])))]
+                                    (when (some #{"alloca" "vla" "vla_keep" "vla_free"} hs) ['(fn malloc [_ usize] -> (*mut u8)) '(fn free [_ (*mut u8)])])))]
                ;; alloca's blocks (queue 767): a list through each block's first word, newest first, its head a static
                (when (some #{"alloca"} hs) [(list 'static 'mut 'ALLOCA '(*mut u8) (null-form {:ptr 'u8}))])
                (for [h hs]
@@ -3132,6 +3247,42 @@
                                  (.write (as p (*mut (*mut u8))) (.read (&raw const ALLOCA)))
                                  (.write (&raw mut ALLOCA) p)
                                  (.wrapping_add p 16)))
+                   ;; 799's va: a value VaList cannot read passed as its bytes, 8 a word (va-words?); n the bytes left from p
+                   "va_word" (list 'pub 'fn 'va_word '[p (*const u8) n usize] '-> 'u64
+                                   (list 'unsafe
+                                         '(let (:has (mut w) u64) 0)
+                                         '(let (:has (mut j) usize) 0)
+                                         (list 'while '(&& (< j 8) (< j n))
+                                               (list '= 'w (list (symbol "|") 'w '(.wrapping_shl (as (.read (.add p j)) u64) (as (* j 8) u32))))
+                                               '(= j (+ j 1)))
+                                         'w))
+                   "va_put" '(pub fn va_put [p (*mut u8) n usize w u64]
+                               (unsafe
+                                 (let (:has (mut j) usize) 0)
+                                 (while (&& (< j 8) (< j n))
+                                   (.write (.add p j) (as (.wrapping_shr w (as (* j 8) u32)) u8))
+                                   (= j (+ j 1)))))
+                   ;; a variable length array's storage (queue 799, vla-decl): the block its declaration took last freed, n
+                   ;; elements of es bytes after a 16-byte header holding their size (vla_size), malloc's alignment kept
+                   "vla" '(pub fn vla [slot (*mut (*mut u8)) n usize es usize] -> (*mut u8)
+                            (unsafe
+                              (if (!= (as (.read slot) usize) 0) (free (.read slot)))
+                              (let b (.wrapping_mul n es))
+                              (let p (malloc (.wrapping_add b 16)))
+                              (if (== (as p usize) 0) (abort))
+                              (.write (as p (*mut usize)) b)
+                              (.write slot p)
+                              (.wrapping_add p 16)))
+                   "vla_keep" '(pub fn vla_keep [slot (*mut (*mut u8)) n usize es usize] -> (*mut u8)
+                                 (unsafe
+                                   (let b (.wrapping_mul n es))
+                                   (let p (malloc (.wrapping_add b 16)))
+                                   (if (== (as p usize) 0) (abort))
+                                   (.write (as p (*mut usize)) b)
+                                   (.write slot p)
+                                   (.wrapping_add p 16)))
+                   "vla_size" '(pub fn vla_size [p (*mut u8)] -> usize (unsafe (.read (as (.wrapping_sub p 16) (*mut usize)))))
+                   "vla_free" '(pub fn vla_free [p (*mut u8)] (unsafe (if (!= (as p usize) 0) (free p))))
                    "alloca_mark" '(pub fn alloca_mark [] -> (*mut u8) (unsafe (.read (&raw const ALLOCA))))
                    "alloca_release" '(pub fn alloca_release [m (*mut u8)]
                                        (unsafe
@@ -3153,6 +3304,8 @@
 ;; not the unit's (qsort's callback), may reach every function whose address is taken), so one object stands for the one live
 ;; frame's, set where C initializes it. An owner that may be re-entered needs a frame per activation, a trampoline Rust has
 ;; not: refused, c2r-nested, as a goto to an enclosing function's label (a jump out of a frame, as longjmp's).
+
+(defn- in-query? "Whether an operation's parents hold a core.query (sizeof's unevaluated operand)." [ps] (boolean (some #(= "core.query" (oname %)) ps)))
 
 (defn- escapes
   "Where the values seed tags go (777's M5, L6): seed (fn [op parents]) a value's tag or nil; a tagged value followed through
@@ -3326,11 +3479,18 @@
                            :when (and top (not= i top) (contains? (get (:tlocals nf) top) (:name f)))]
                        (:name f))))
         ;; an alloca block's pointer returned by its function, stored outside its locals (777's L6): c2r-escape
-        fesc (into {} (for [[f k d] (sort-by str (escapes tus (fn [o ps] (when (and (= "core.builtin" (oname o)) (= "__builtin_alloca" (or (get-in (attrs o) [:c.sub [0] :builtin]) (some-> (un (:c.head (attrs o))) str))))
-                                                                      (some-> (last (filter #(= "unit.defn" (oname %)) ps)) (attrs) (get-in [:c.sub [1] :name]))))))
-                            :when (or (not= k :return) (= f d))]
-                        [f [:escape (str "an alloca block of " f (if (= k :return) " returned by it" " stored outside its locals")
-                                         ": used after the function returns it reads a dead frame (undefined in C)")]]))
+        ;; a variable length array's returned by its function (queue 799; a store of its address stays printed: vla-dealloc-1's
+        ;; `p = x`, defined while it is not read after the array's scope)
+        fesc (into {} (for [[f k d] (sort-by str (escapes tus (fn [o ps] (let [fname #(some-> (last (filter (fn [x] (= "unit.defn" (oname x))) ps)) (attrs) (get-in [:c.sub [1] :name]))]
+                                                                       (cond (and (= "core.builtin" (oname o)) (= "__builtin_alloca" (or (get-in (attrs o) [:c.sub [0] :builtin]) (some-> (un (:c.head (attrs o))) str))))
+                                                                             (fname)
+                                                                             (and (= "place.ref" (oname o)) (vla-type? (:c.type (attrs o))) (not (in-query? ps)))
+                                                                             (some->> (fname) (vector :vla)))))))
+                            :when (if (vector? f) (and (= k :return) (= (second f) d)) (or (not= k :return) (= f d)))]
+                        (if (vector? f)
+                          [(second f) [:escape (str "a variable length array of " (second f) " returned by it: used after the function returns it reads a dead frame (undefined in C)")]]
+                          [f [:escape (str "an alloca block of " f (if (= k :return) " returned by it" " stored outside its locals")
+                                           ": used after the function returns it reads a dead frame (undefined in C)")]])))
         ;; every block-scope static's name, before any function is translated (777's M4): FUNCTION_NAME, `_` suffixed until it is
         ;; no other module item's
         bsnames (let [used (atom (set (concat (map str (vals rname)) (for [[_ caps] fcaps [_ c] caps] (str (:sym c))))))]
