@@ -3332,7 +3332,7 @@ its printer there.
 - `CROP canon-removed` (M2): the crop's `.ae` writer with CR10-A15's order undone for the run (`unordered`: Scheme's
   `layer-str`, Wasm's `canon`, the JVM's `entries`, C's layout's `form-str` for assembly and LLVM, and for C++, whose forms hold
   no map but their metadata, C's layout's `meta-str` writing a form's metadata in its map's order, its flags and entries
-  unsorted, queue 773; Python's writer's `map-entries`, queue 786): some sample's attached value must be refused (the `.ae` texts differ), so the `.ae` comparison is shown to see an order its writer depends on.
+  unsorted, queue 773; Python's judge's sort `python-sorted`, queue 786, CR10-P3 (b)): some sample's attached value must be refused (the `.ae` texts differ), so the `.ae` comparison is shown to see an order its writer depends on.
 - `wasm judge sees H1` (M1's control): `names-2.wasm`'s attached value is the same, and with `names-of`'s index order undone
   (e899e08f5's `names-of`) it is refused, the printed outputs differ. The reviewer's probe on e899e08f5's `names-of` and this
   judge, 2026-12-18 11:15:37 UTC: names-2-10 and names-0-11 **different** (the printed outputs), names-0-3 the same; with the fix
@@ -3615,10 +3615,14 @@ attach corpus`, whose reads go through `read`.
   the file's bytes (`full-bytes`) as Latin-1 characters, one a byte, mode `:lines`' the printer's (`print-module`).
 - **CR10-A15 (a), the user's rule of 2026-12-18 (no sorted map or set crosses the pipe; readers hand plain maps, printers
   sort):** the reader's maps are plain (`read-string`'s and `convert`'s `into {}`), no sorted collection. Its `.ae` writer
-  (`write-forms`) printed a map's entries in their order; it now prints them sorted by their keys' printed forms
-  (`arbace.repr.python.convert/map-entries`, CR10-P3). The proof is the control: with `map-entries` undone, `type_comments.py`'s
-  attached value is refused (its module map's `:type-ignores` and `:tokens` come back from CR6 in another order); with it,
-  every file below is the same. No record reads that text: the round trip compares the forms read back.
+  (`write-forms`) prints a map's entries in their order, and stays so; the judge's printer sorts (CR10-P3 (b), queue 786's
+  fast-forward, at main's word of 2026-12-18): `arbace.attach.check/python-sorted` rebuilds the value's maps as array maps,
+  their entries sorted by their keys' printed forms, before `write-forms` writes Python's `.ae` text for the comparison. Python's
+  forms hold maps only as attributes (keyword keys); a dict or set display is a vector in its source's order (`(dict [KEYS]
+  [VALUES])`, `(set [...])`) and is not reordered: `d = {'b': 1, 'a': 2, 'c': {'z': 0, 'y': 1}}` read, printed and run on pyi
+  prints `['b', 'a', 'c'] ['z', 'y']`. The proof is the control: with `python-sorted` undone, `type_comments.py`'s attached
+  value is refused (its module map's `:type-ignores` and `:tokens` come back from CR6 in another order); with it, every file
+  below is the same. `bin/repr-python read`'s text and every record are unchanged (442e1dcef's writer sort is undone).
 - **The samples** (`attach check`, 2026-12-18 14:11:31-14:13:17 UTC): test/python/samples' `classes.py`, `literals.py`,
   `type_comments.py` (`:full`), `control.py` (`:lines`) and `patterns.py` under 3.15's grammar (`:full`); test/python/errors'
   `future-braces.py` (an error form both ways, "not a chance"); a file that is not there (thrown both ways). Twelve rows, each
@@ -3626,7 +3630,9 @@ attach corpus`, whose reads go through `read`.
   printed back` (the four `:full` samples, in process and attached); `python garbled-forms` (`:malformed` at byte 296, 103 ms);
   `python judge controls` (sample 1's value changed five ways of the six, no double in it, each refused); `python
   canon-removed` (`map-entries` undone: 1 of the 7 refused, `type_comments.py`, the `.ae` texts differ). 102 judged, 0 failed
-  (90 before).
+  (90 before). After the fast-forward (CR10-P3 (b), 2026-12-18 15:04:43-15:05:40 UTC, the VM): 102 judged, 0 failed, `python
+  canon-removed` with `python-sorted` undone, 1 of 7 refused (`type_comments.py`, the `.ae` texts differ); samples, errors and
+  synthetic both ways, 226 the same of 226.
 - **The corpora** (`bin/core-kernel attach corpus python python:CORPUS[@ROOT],... both`, mode `:full`, the round trip's level 4
   read: test/python/corpora.edn's corpora by id, their files selected as tools/pydump/corpus.py selects them, each count its
   `:files`; CPython's Lib/ extracted from the pinned tarball, the site-packages apks fetched by their pins (tools/pydump/
@@ -3828,14 +3834,18 @@ helper's text byte for byte.
 - (c) The dump's text: a string, no forms crossing the pipe, CR10's point lost.
 - *Recommended: (a).* Carried.
 
-**DECISION CR10-P3: CR10-A15 (a) in Python's writer.** `write-forms` printed a map's entries in their order, so a value read
-back from CR6 (its map entries in the kernel printer's order) wrote another `.ae` text: `type_comments.py`'s module map.
-- (a) **The writer sorts a map's entries by their keys' printed forms** (`map-entries`): the user's rule of 2026-12-18 (readers
-  hand plain maps, printers sort); the text of `bin/repr-python read`'s forms files changes in its maps' order only, and no
-  record reads it (the round trip compares forms read back).
-- (b) The judge leaves Python's `.ae` text out: the writer's own text unproved, as CR10-A15 (b).
-- (c) CR6 keeps an array map's order: the encoder is queue 784's, not this one's.
-- *Recommended: (a).* Carried.
+**DECISION CR10-P3: CR10-A15 (a) for Python's `.ae` text, where it sorts.** `write-forms` prints a map's entries in their
+order, so a value read back from CR6 (its map entries in the kernel printer's order) wrote another `.ae` text:
+`type_comments.py`'s module map.
+- (a) The writer sorts a map's entries by their keys' printed forms (`map-entries`, as 442e1dcef built it first): the text of
+  `bin/repr-python read`'s forms files changes in its maps' order (no record reads it), and repr/python's own writer changes
+  for the attach judge's sake.
+- (b) **The judge's printer sorts** (`arbace.attach.check/python-sorted`: the value's maps rebuilt as array maps, their
+  entries sorted, before `write-forms`), the writer as it was: repr/python's text and records untouched; a later crop that
+  needs the same does it in its own judge printer, not in its writer (main, 2026-12-18).
+- (c) The judge leaves Python's `.ae` text out: the writer's own text unproved, as CR10-A15 (b).
+- (d) CR6 keeps an array map's order: the encoder is queue 784's, not this one's.
+- *Recommended: (b).* Built by queue 786's fast-forward (main's word, 2026-12-18), listed for the user.
 
 **DECISION CR10-P4: Python's corpora, which reads.**
 - (a) **Mode `:full`, the round trip's level 4 read** (each node's `:pos`, the tokens, the encoding): mode `:lines`' forms are
