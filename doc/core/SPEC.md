@@ -3292,13 +3292,15 @@ Arbace, evaluated (or embedded) on the tools' host, from a text or a file to for
 helper's dump and no build. **The order** is by the size of the crop's read corpora on the VM where it was done, smallest first,
 the size counted in reads (a file, a script's command; each read is one request and one reply, so the reads set a run's time on
 the pipe more than the bytes do) (CR10-A14): a small corpus is read whole within the VM's limits, so each crop's proof is as
-complete as the host allows before a larger one is sliced.
+complete as the host allows before a larger one is sliced. The JVM's corpora (44264 class files) and LLVM's (44893 files) are of
+one size; LLVM went first, its corpus whole on the VM, seven eighths of the JVM's being javac's builds.
 
 | crop | read corpora on the VM (2026-12-18) | reads | bytes | here |
 |---|---|---:|---:|---|
 | Scheme | test/scheme/corpora.edn's 17 corpora (the SRFI and Chez's mats fetched by their pins), and the probes | 334 files, 1249 probes | 15.7 MB | whole |
 | assembly | test/asm/corpora.edn's read corpora, the three architectures' (bin/repr-asm --arch A corpus lists); a64-libgcc's 7 files absent (gcc 15.2.0's tarball is not on the VM) | 2054 of 2061 files | 23.4 MB | whole but 7 |
 | Wasm | test/wasm/corpora.edn's testsuite, 293 .wast scripts, their 8274 module commands (the read level's rows of test/wasm/wast-results.edn); the Go-built modules (go-wasip1, go-js) are not built here | 8274 commands | 12.3 MB | whole testsuite |
+| JVM | test/jvm/corpora.edn's: the frozen jar's 5781 class files and the essential pack's 321 (bytecode-check, java-jls, javac's samples) here; the platform (27598) and javac's classes (10564) are builds (bin/javac-vendor) | 6102 of 44264 class files | 15.9 MB (the jar) | all here |
 | LLVM | llvm-project 23.1.5's llvm/test, 44893 .ll files (bin/llvm-corpus extract), repr/llvm's lists of them, its probes and hand-written modules, and the pinned pack rt (test/llvm/ir/rt.tar.xz); the split-file sections not made here | 44893 files | 732 MB | the lists whole (2211 modules), llvm/test every 10th (4490) |
 
 **What each attached crop adds.** `arbace/attach/CROP.ae` (its verbs: `read-local` and `print-local`, the one function both paths
@@ -3419,6 +3421,59 @@ the client refuses it as `:malformed` with CR6's message (the unit's bytes do no
 - **Owed:** the split-file sections (263 in the lists: the pin's split-file, an LLVM tool, makes them, `bin/llvm-corpus scan`);
   llvm/test whole (44893 files, about 40 min both ways at these rates on one thread: not light).
 
+#### The JVM's class files (repr/jvm)
+
+- **The verbs:** `:read` `{:path}` or `{:jar :entry}` (the server reads the bytes, CR10-A22), with `:mode`: `:full` (the default,
+  `arbace.repr.jvm.full/decode`, the round trip's), `:symbolic` (`arbace.repr.jvm/symbolic`) or `:bare` (the symbolic forms without
+  the producer's choices); its value `{:forms [FORM]}`. A file repr/jvm does not decode throws, both ways. `:print` `{:forms
+  [FORM]}`: the class file's bytes, as hex (CR10-A23), a symbolic form assembled, a `:full` one encoded.
+- **CR10-A15 a third time:** repr/jvm's `.ae` writer (`arbace.repr.jvm/layout`) printed a map's entries in their order;
+  `emit-flat` now prints them sorted by key (`{:access 0x0021 :interfaces [] :super 4 :this 2}` where it was `{:access 0x0021
+  :this 2 :super 4 :interfaces []}`). The text reads back to the same forms (repr/jvm's round trip and its unit tests compare forms
+  read back, not texts; test/jvm/fixtures/J.ae is an input, unchanged). For the user's ruling with CR10-A15.
+- **The samples** (`attach check`, 08:32:28-08:33:33 UTC): test/jvm/fixtures/J.ae printed into `.tmp/attach-check/J.class`, read
+  in each mode, and from a jar (`J.jar!J.class`, `:symbolic`); a file that is no class file (refused both ways, `repr/jvm: constant
+  pool tag 32 at entry 1` with `{:tag 32}`); four printed both ways the same, the `:full` and symbolic ones the original bytes; the
+  control refused, `:malformed`, in 51 ms.
+- **The corpora** (`bin/core-kernel attach corpus jvm classes:DIR,JAR,... both 1`, mode `:full`; stage 0, GOMAXPROCS=4):
+
+| corpus | when (UTC) | class files | the same both ways | in process | attached (the server's reader) | start-up | peak: server, client |
+|---|---|---:|---:|---|---|---|---|
+| the essential pack (test/jvm/packs/essential.tar.xz, by `bin/repr-jvm corpus list`): bytecode-check 24, java-jls 230, javac-samples-java 63, -module 4 | 08:33:46-08:34:25 | 321 | 321 | 0.8 s, 405 a second | 13.3 s, 24 a second (0.9 s) | 1763 ms | 1012, 1085 MiB |
+| the frozen jar arbace-for-java-26-v4 (test/oracle/frozen-jar.sha256's; its entries read from the jar) | 08:34:40-08:43:16 | 5781 | 5781 | 22.6 s, 256 a second | 198.6 s, 29 a second (25.9 s) | 1262 ms | 1224, 1411 MiB |
+
+- **Owed:** the platform's 27598 class files and javac's 10564 (javac-baseline, javac-jdk, javac-java.base: `bin/javac-vendor`
+  builds them; javac's tool executable is a build); and the symbolic mode over the corpora (here on the samples only).
+
+#### Where 740 stops, and the readers after it
+
+Seven crops are attached (C, MLIR, Scheme, assembly, Wasm, LLVM, the JVM). The others, by what each needs:
+- **A native reader of a large front end, not yet tried:** Haskell's (arbace.repr.haskell's native reader; 1989 modules extracted
+  on the VM), Python's (arbace.repr.python.parser; CPython 3.14.10's tarball here, not extracted), Rust's (arbace.repr.rust.native;
+  its crates here as packed crates), OCaml's (its native reader to be confirmed; the 5.5.0 tarball here). Each fits the design
+  (Arbace's own reader, text in) but is evaluated on stage 0 at the front ends' rates (the Rust front's 81% in the evaluator,
+  CRS19), so its slices are the next task's, each with its corpus extracted first.
+- **Data the VM lacks:** C++'s native reader (`read-cpp-native`, no oracle) reads libstdc++'s headers from the tree made from gcc
+  15.2.0's tarball (bin/lib/repr-cpp/sysroot.bash), which is not here (nor are assembly's a64-libgcc files, the same tarball).
+- **A build:** Java's (repr/java's read runs on javac's tool executable), JavaScript's (jsi's front end, `bin/repr-js build`), the
+  JVM's absent corpora (bin/javac-vendor), Wasm's Go-built modules; and every crop's compiled server program (§17.9).
+- **Not by this design:** Go's native reader (entangled, CR10-A8 (b)); the helper-dump readers' oracle routes (CR10-A14 (c));
+  Clojure's, the core's own reader, in the REPL's process (CRS19 (b)).
+
+The main host's runs, beside §17.9's (each crop's program built and `attach check` against it):
+
+```
+bin/core-kernel attach corpus scheme scheme both 1
+for a in amd64 arm64 riscv64; do bin/repr-asm --arch $a corpus lists; done     # a64-libgcc with gcc 15.2.0's tarball
+bin/core-kernel attach corpus asm asm:arm64:.tmp/repr-asm/lists/a64-libgcc.list both 1
+bin/core-kernel attach corpus wasm wast:$MAIN/.tmp/wasm/tree/testsuite-92a3d806c7d70f5b63f125e6155b8d76304509f1 both 1
+bin/repr-wasm corpus build                                                      # then :read over .tmp/wasm/go/GOOS/*.wasm
+bin/llvm-corpus scan                                                            # the split-file sections, then llvm/test whole
+bin/core-kernel attach corpus llvm llvm:SRC:LISTS both 1
+bin/core-kernel attach corpus jvm classes:PLATFORM,JAVAC-CLASSES,... both 1     # after bin/javac-vendor
+for c in scheme asm wasm llvm jvm; do bin/heavy-lock bin/core-kernel attach build $c; done
+```
+
 #### Decisions 740 adds (CR10-A14 onwards; CR10-A11 to A13 are §17.10's)
 
 **DECISION CR10-A14: which readers next, and in which order.**
@@ -3484,6 +3539,13 @@ options) and the reader's recovery come from the corpus's list (a test's RUN lin
 - (b) The bytes as a string (Latin-1, one character a byte) or as hex, decoded by the verb.
 - (c) A bytes tag in CR6 (a container change).
 - *Recommended: (a)*; (b) if the REPL reads modules it holds in memory. Carried: (a).
+
+**DECISION CR10-A23: bytes out.** The JVM's printer gives a class file's bytes, which a reply cannot carry either (CR10-A22).
+- (a) **As hex** (lower case, two characters a byte): the reply a string, the client decodes it when it needs the bytes.
+- (b) The server writes a file the request names (`:out`), the reply its path and length.
+- (c) A bytes tag in CR6.
+- *Recommended: (a)* (a class file is kilobytes); (b) if a printer's output is large. Carried: (a). (Wasm's printer here is the
+  canonical text; its binary encoder, when attached, the same rule.)
 
 ## 18. The managed dialect (CR7)
 

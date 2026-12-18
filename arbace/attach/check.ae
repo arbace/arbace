@@ -14,7 +14,8 @@
                         scheme (test/scheme/corpora.edn's files that are here, then test/scheme/probes.edn's texts),
                         assembly's asm:ARCH:LIST (a list of bin/repr-asm --arch ARCH corpus lists), Wasm's wast:DIR (the
                         testsuite's scripts, each read whole by :read-wast; the commands read counted), LLVM's
-                        llvm:SRC:LIST,... (repr/llvm's lists, llvm/test's paths under SRC); every
+                        llvm:SRC:LIST,... (repr/llvm's lists, llvm/test's paths under SRC), the JVM's classes:DIR,JAR,...
+                        (the class files under each directory and in each jar); every
                         STEP-th item, or list:FILE (one {:id :args} a line, as MODE list prints them); MODE both (each read
                         both ways and judged), local or attached (one path, for its speed and memory), list (the items printed,
                         so that an attached run's process loads no crop to list them). One line a failure, then the totals:
@@ -47,7 +48,7 @@
 
 (def ae-texts
   "Each crop's .ae text of a read's value, for the judge's byte for byte (queue 740): C's unit texts, Scheme's forms file (with
-  the layer when the read has one, as bin/repr-scheme read --full writes it), assembly's (its header, an item a line, the layer), Wasm's (a module's, or a script's commands'), LLVM's (a module's, with its layer)."
+  the layer when the read has one, as bin/repr-scheme read --full writes it), assembly's (its header, an item a line, the layer), Wasm's (a module's, or a script's commands'), LLVM's (a module's, with its layer), the JVM's (repr/jvm's layout)."
   {:c (fn [a] (when (and (map? a) (:file-form a)) ((requiring-resolve 'arbace.repr.c/unit-texts) a "f")))
    :asm (fn [a] (when (and (map? a) (:forms a)) ((requiring-resolve 'arbace.repr.asm/ae-text) (:forms a) (:layer a) (:dialect a))))
    ;; Wasm's: a module's (arbace.repr.wasm/ae-text, its layer with :full), or a script's commands each so
@@ -65,6 +66,8 @@
    :llvm (fn [a] (when (and (map? a) (:forms a))
                    (str ((requiring-resolve 'arbace.repr.llvm/module-text) "llvm.attached" (:forms a))
                         (when (:layer a) ((requiring-resolve 'arbace.repr.llvm.full/layer-text) (:layer a))))))
+   ;; the JVM's: each form's layout (arbace.repr.jvm/layout)
+   :jvm (fn [a] (when (and (map? a) (:forms a)) (apply str (map (requiring-resolve 'arbace.repr.jvm/layout) (:forms a)))))
    :scheme (fn [a] (when (and (map? a) (:forms a))
                      (if (:layer a)
                        ((requiring-resolve 'arbace.repr.scheme.full/ae-text) (:forms a) (:layer a))
@@ -232,7 +235,11 @@
    ;; LLVM's: the tree's hand-written modules, a probe, a text, a text the reader refuses
    :llvm [{:path "test/llvm/hw/dbg.ll" :full true} {:path "test/llvm/hw/implicit.ll"} {:path "test/llvm/probes/verify/addf.ll" :full true}
          {:text "; a module\n@g = global i32 7, align 4\n\ndefine i32 @f(i32 %x) {\nentry:\n  %y = add nsw i32 %x, 1 ; one\n  ret i32 %y\n}\n" :full true}
-         {:text "define i32 @f( {\n" :full true}]})
+         {:text "define i32 @f( {\n" :full true}]
+   ;; the JVM's: a fixture class file of the tree in each mode and in a jar, a file that is no class file
+   :jvm [{:path ".tmp/attach-check/J.class"} {:path ".tmp/attach-check/J.class" :mode :symbolic} {:path ".tmp/attach-check/J.class" :mode :bare}
+         {:jar ".tmp/attach-check/J.jar" :entry "J.class" :mode :symbolic}
+         {:path "test/js/own/bun-loaders2/app/data/blob.wasm"}]})
 
 (def crop-prepare
   "What a crop's samples need made first: Wasm's binary module, wasm-sample.wast's first module encoded (no .wasm module is in
@@ -244,7 +251,19 @@
                  items ((requiring-resolve 'arbace.repr.wasm.text/module-items) m)]
              (.mkdirs (.getParentFile f))
              (java.nio.file.Files/write (.toPath f) ^bytes ((requiring-resolve 'arbace.repr.wasm.binary/encode) items nil)
-                                        ^"[Ljava.nio.file.OpenOption;" (make-array java.nio.file.OpenOption 0))))})
+                                        ^"[Ljava.nio.file.OpenOption;" (make-array java.nio.file.OpenOption 0))))
+   ;; the JVM's: test/jvm/fixtures/J.ae printed into its class file, and that file in a jar
+   :jvm (fn [^String root]
+          (let [d (str root "/.tmp/attach-check")
+                ^bytes b ((requiring-resolve 'arbace.repr.jvm.full/encode)
+                          ((requiring-resolve 'arbace.repr.jvm/parse) (slurp (str root "/test/jvm/fixtures/J.ae"))))]
+            (.mkdirs (java.io.File. d))
+            (java.nio.file.Files/write (.toPath (java.io.File. (str d "/J.class"))) b
+                                       ^"[Ljava.nio.file.OpenOption;" (make-array java.nio.file.OpenOption 0))
+            (with-open [z (java.util.zip.ZipOutputStream. (java.io.FileOutputStream. (str d "/J.jar")))]
+              (.putNextEntry z (java.util.zip.ZipEntry. "J.class"))
+              (.write z b 0 (alength b))
+              (.closeEntry z))))})
 
 (def layer-prints
   "The crops whose :print takes a read's layer and gives the original text back (Wasm's layer prints bytes, its :print the
@@ -255,7 +274,7 @@
   "[[NAME OK DETAIL] ...] of a crop of crop-samples."
   [^String root crop]
   (let [_ (when-let [f (crop-prepare crop)] (f root))
-        abs (fn [a] (if (:path a) (assoc a :path (str root "/" (:path a))) a))
+        abs (fn [a] (cond-> a (:path a) (assoc :path (str root "/" (:path a))) (:jar a) (assoc :jar (str root "/" (:jar a)))))
         args (mapv abs (crop-samples crop))
         local (mapv #(outcome (fn [] (at/read-local crop %))) args)
         h (at/attach crop)
@@ -265,7 +284,12 @@
                           :when (and (map? v) (seq (:forms v)) (not (and (map? (first (:forms v))) (:head (first (:forms v))))))]
                       (let [pa (cond-> (select-keys v [:forms :layer :dialect]) (not (layer-prints crop)) (dissoc :layer))
                             r (at/request crop (assoc pa :verb :print))]
-                        [(= r (pl pa)) (or (not (:layer pa)) (= r (or (:text a) (slurp (:path a))))) (count r)])))
+                        [(= r (pl pa))
+                         (cond (= :bare (:mode a)) true   ; the JVM's bare forms set the producer's choices aside: other bytes
+                               (= crop :jvm) (= r (.formatHex (java.util.HexFormat/of) ^bytes ((requiring-resolve 'arbace.attach.jvm/class-bytes) a)))
+                               (:layer pa) (= r (or (:text a) (slurp (:path a))))
+                               :else true)
+                         (count r)])))
         _ (at/detach crop)
         ctl (do (at/attach crop {:env ctl-env})
                 (let [[cls msg t] (refusal #(at/request crop {:verb :garble :of (update (first args) :verb (fn [v] (or v (at/read-verbs crop))))}))]
@@ -276,11 +300,11 @@
     (concat
       (for [[i a l r] (map vector (range) args local rem)]
         [(str nm " sample " (inc i)) (nil? (same crop l r))
-         (str (when (:verb a) (str (:verb a) " ")) (if (:path a) (subs (:path a) (inc (count root))) (pr-str (:text a))) (when (:full a) " (:full)") ": "
+         (str (when (:verb a) (str (:verb a) " ")) (cond (:path a) (subs (:path a) (inc (count root))) (:jar a) (str (subs (:jar a) (inc (count root))) "!" (:entry a)) :else (pr-str (:text a))) (when (:full a) " (:full)") (when (:mode a) (str " " (:mode a))) ": "
               (or (same crop l r) (str "the same both ways (" (if (and (map? l) (:forms l)) (str (count (:forms l)) " forms" (when (:error l) ", an error")) (pr-str l)) ")"))
               (when (zero? i) (str "; the server started in " (:start-ms h) " ms")))])
       [[(str nm " print") (every? #(and (first %) (second %)) prints)
-        (str (count prints) " printed both ways the same" (when (layer-prints crop) "; with a layer, the original text byte for byte") " ("
+        (str (count prints) " printed both ways the same" (cond (layer-prints crop) "; with a layer, the original text byte for byte" (= crop :jvm) "; the class file's bytes (as hex) the original's, but the bare forms'") " ("
              (str/join ", " (map #(str (nth % 2) " characters") prints)) ")")]
        [(str nm " garbled-forms") (first ctl) (second ctl)]])))
 
@@ -362,6 +386,21 @@
     (vec (for [[n p] rows :when (not (str/starts-with? p "split/"))]
            {:id n :args {:path (cond (str/starts-with? p "/") p (str/starts-with? p "llvm/") (str src "/" p) :else (str root "/" p)) :full true}}))))
 
+(defn- class-items
+  "The class files of each source (comma-separated): a directory's (every .class under it, by sorted path) or a jar's (every
+  .class entry, by sorted name), each read in :full (repr/jvm's round trip's mode)."
+  [^String srcs]
+  (vec (for [src (str/split srcs #",")
+             it (if (str/ends-with? src ".jar")
+                  (with-open [z (java.util.zip.ZipFile. ^String src)]
+                    (vec (for [n (sort (keep #(let [n (.getName ^java.util.zip.ZipEntry %)] (when (str/ends-with? n ".class") n))
+                                             (enumeration-seq (.entries z))))]
+                           {:id (str (.getName (java.io.File. ^String src)) "!" n) :args {:jar src :entry n}})))
+                  (for [p (sort (keep #(let [f ^java.io.File %] (when (and (.isFile f) (str/ends-with? (.getName f) ".class")) (.getPath f)))
+                                      (file-seq (java.io.File. ^String src))))]
+                    {:id (subs p (inc (count src))) :args {:path p}}))]
+         it)))
+
 (defn- wast-items
   "The testsuite's scripts under DIR, as bin/repr-wasm wast lists them (the root's, then proposals/, legacy/ and custom/'s,
   each sorted): one :read-wast a script."
@@ -382,6 +421,7 @@
                     (str/starts-with? spec "asm:") (let [[_ arch l] (str/split spec #":" 3)] (asm-items arch l))
                     (str/starts-with? spec "wast:") (wast-items (subs spec 5))
                     (str/starts-with? spec "llvm:") (let [[_ src ls] (str/split spec #":" 3)] (llvm-items root src ls))
+                    (str/starts-with? spec "classes:") (class-items (subs spec 8))
                     :else (throw (ex-info (str "attach corpus: no spec " spec) {})))
         items (vec (take-nth (long step) items))
         both? (= mode "both") loc? (or both? (= mode "local")) rem? (or both? (= mode "attached"))
