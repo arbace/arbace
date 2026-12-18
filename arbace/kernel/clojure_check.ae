@@ -359,6 +359,12 @@
       [(str "(op [" b0 "] obj.call [" a0 "] ") (str "(op [" b0 "] obj.call [" outer "] ")])))
 
 
+(defn sample-ns?
+  "Is ns-sym one of CR9's samples (test/core/clojure/cr9/: cr9.sample, cr9.unchecked), its reference the closure compiler's
+  load of its source?"
+  [ns-sym]
+  (.startsWith (str ns-sym) "cr9."))
+
 (def controls
   {"arbace.math"
    [["sin-as-cos" "sin's static replaced by cos's" "\"java.lang.Math/sin\"" "\"java.lang.Math/cos\""]
@@ -383,6 +389,10 @@
     ;; the lowering before queue 733 lowered a loop's inits in its outer scope: loop-inits' (inc a) read as the outer a's
     ["loop-init-outer" "loop-inits' b init reads the outer a, not the loop's: a loop's inits in the outer scope (its texts found by the form's shape)"
      loop-inits-outer nil]]
+   "cr9.unchecked"
+   [["inc-wrap-as-trap" "inc-wrapped's inc (the first wrapping one) made a trapping one" ":attrs {:op \"inc\" :overflow \"wrap\" :ty \"i64\"}" ":attrs {:op \"inc\" :overflow \"trap\" :ty \"i64\"}"]
+    ["int-unchecked-as-checked" "int-wrapped's uncheckedIntCast made intCast" ":member \"arbace.lang.RT/uncheckedIntCast\"" ":member \"arbace.lang.RT/intCast\""]
+    ["ushr-as-shr" "bits' unsigned-bit-shift-right made bit-shift-right" ":op \"ushr\"" ":op \"shr\""]]
    "arbace.core.protocols"
    [["first-as-second" "the first call of arbace.core/first (seq-reduce's) made second" "{:name \"arbace.core/first\"}" "{:name \"arbace.core/second\"}"]
     ["reduced-as-truth" "the first reduced? test (RT/isReduced) made a truth test (RT/booleanCast)" ":member \"arbace.lang.RT/isReduced\"" ":member \"arbace.lang.RT/booleanCast\""]
@@ -1177,6 +1187,7 @@
    "arbace.set" ["arbace.set/union" (fn [t i] (t #{i} #{:a}))]
    "arbace.walk" ["arbace.walk/stringify-keys" (fn [t i] (t {(keyword (str "k" i)) [i]}))]
    "cr9.sample" ["cr9.sample/count-down" (fn [t i] (t i))]
+   "cr9.unchecked" ["cr9.unchecked/inc-wrapped" (fn [t i] (t (+ Long/MAX_VALUE (- i))))]
    "arbace.core.protocols" ["arbace.core.protocols/seq-reduce" (fn [t i] (t (range (inc i)) +))]
    "arbace.instant" ["arbace.instant/leap-year?" (fn [t i] (t (+ 1999 i)))]
    "arbace.uuid" ["arbace.uuid/default-uuid-reader" (fn [t i] (t (str "f81d4fae-7dec-11d0-a765-00a0c91e6bf" i)))]
@@ -1239,7 +1250,7 @@
         tests (when-not (= test "-") (str/split test #","))
         pins (when-not (= pin "-") (str/split pin #","))
         tload (when (flags "--twin") (or (twin-load) (refuse "--twin: the twin is not in this executable (arbace.kernel.corejrt-go/load-unit; bin/core-kernel corejrt-build, run as ARBACE_HOST_EXE)")))
-        u (binding [cl/*src-root* (when (= ns-sym 'cr9.sample) (str root "/test/core/clojure"))] (cl/lower-ns root ns-sym))
+        u (binding [cl/*src-root* (when (sample-ns? ns-sym) (str root "/test/core/clojure"))] (cl/lower-ns root ns-sym))
         uop (first (filter #(and (k/op? %) (= 'unit.clojure (k/op-name %))) (:forms u)))
         refused (vec (:refused (:attrs (k/op-opts uop))))
         u (dissoc u :refused-msgs)
@@ -1299,7 +1310,7 @@
         say (fn [ok msg] (when-not ok (swap! fails inc)) (println (str "   " (if ok "ok  " "FAIL") " " msg)))
         sum (fn [ts kk] (reduce + (map kk (vals ts))))
         recs (for [p pins] (:record (read-string (slurp p))))
-        refn (if (= ns-sym 'cr9.sample) "the closure compiler's" "c2j's")]
+        refn (if (sample-ns? ns-sym) "the closure compiler's" "c2j's")]
     (println (str "core.clojure " ns-sym ": the unit " (count (:regions (k/op-opts uop))) " forms lowered, " (count refused) " refused"
                   (when (seq refused) (str " (" (apply str (interpose ", " (for [[c n] (sort (frequencies (map #(nth % 2) refused)))] (str n " " c)))) ")"))
                   ", " (count names) " vars, " (count effects) " effects on the runtime (" (count t) " bytes, "

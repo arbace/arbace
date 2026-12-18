@@ -272,7 +272,17 @@
     ["u16" "i32"] (fn [a] (Integer/valueOf (int (.charValue ^Character a))))
     ["u16" "i64"] (fn [a] (long (int (.charValue ^Character a))))
     ["f32" "f64"] (fn [a] (double (float a)))
+    ;; a double as a float parameter or a float loop's recur (c2j's unchecked-float, CR9-73)
+    ["f64" "f32"] (fn [a] (Float/valueOf (unchecked-float (double a))))
     (refuse "num.conv " from " to " ty)))
+
+(defmacro ^:private invoke-arities
+  "IFn g's call on the values of the readers as at frame fr, n of them (core.call-indirect): IFn's invoke of their number up
+  to 20, applyTo of an ArraySeq past (c2j's invoke node, CR9-65)."
+  [g as fr n]
+  `(case (int ~n)
+     ~@(mapcat (fn [k] [k `(.invoke ~g ~@(for [i (range k)] `((~as ~i) ~fr)))]) (range 21))
+     (.applyTo ~g (arbace.lang.ArraySeq/create (object-array (map #(% ~fr) ~as))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the loader
@@ -347,15 +357,9 @@
           (let [g (f fr)]
             (when-not (instance? arbace.lang.IFn g) (throw (if (nil? g) (NullPointerException.) (class-cast g arbace.lang.IFn))))
             (aset fr (int r)
-                  (let [^arbace.lang.IFn g g]
-                    (case n
-                      0 (.invoke g)
-                      1 (.invoke g ((as 0) fr))
-                      2 (.invoke g ((as 0) fr) ((as 1) fr))
-                      3 (.invoke g ((as 0) fr) ((as 1) fr) ((as 2) fr))
-                      4 (.invoke g ((as 0) fr) ((as 1) fr) ((as 2) fr) ((as 3) fr))
-                      5 (.invoke g ((as 0) fr) ((as 1) fr) ((as 2) fr) ((as 3) fr) ((as 4) fr))
-                      (.applyTo g (seq (mapv #(% fr) as))))))
+                  ;; IFn's invoke up to 20 arguments, applyTo of an ArraySeq past them, as c2j's code calls (CR9-65): a
+                  ;; variadic fn's rest parameter an ArraySeq, not a vector's chunked seq
+                  (let [^arbace.lang.IFn g g] (invoke-arities g as fr n)))
             nil)))
 
       "obj.call" (call-step a rd rs)
