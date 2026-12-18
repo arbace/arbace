@@ -18,8 +18,9 @@
 # JSI/CORE). The counts on stdout; --record writes test/core/kernel/js-run-results.edn after a run with no difference; an
 # essential run is held to the whole record, which must exist. 1 on a difference, a shard's failure or the record.
 #
-# js-run-sample: jsi's own run cases and §29.4's four samples on both sides (each equal, no fallback, its steps jsi's), and the
-# controls (§29.10), each failing first and held to its check's prefix.
+# js-run-sample: jsi's own run cases, §29.4's four samples, the lone surrogates' and the agents case on both sides (each equal,
+# no fallback, its steps and printed output jsi's), and the controls (§29.10), each failing first and held to its check's
+# prefix and the phrase that pins its cause.
 
 js_run_imports() { # FILE...: each FILE's relative module specifiers (from '...', import '...', import('...')), resolved
   # against its directory, as FILE<TAB>MODULE lines
@@ -77,19 +78,28 @@ js_run_index() { # W: W/index.tsv, the evaluator's index from the lowering's row
     $2 == "fail" { d = $5; gsub(/\t/, " ", d); print src[$1] "\t" g[$1] "\t-\tlower\t-\t" d }' "$w/units.tsv" - >> "$w/index.tsv"
 }
 
+js_run_clean() { # every CORE_JS_* of the caller's environment unset (queue 797d, M2 of 797's review), in a run's subshell:
+  # the evaluator gets only what the driver gives it (CORE_JS_UNITS, CORE_JS_LOG and a control's), never a caller's
+  # CORE_JS_STEP or CORE_JS_TRACE; jsi reads none
+  local v
+  for v in $(compgen -e | grep '^CORE_JS_'); do unset "$v"; done
+}
+
 js_run_batch() { # EXE LIST OUT T262 [INDEX LOG]: run-batch of LIST on EXE (the evaluator when INDEX is given), each run of a
   # shard that died retried alone (as jsi's check: a CPU limit, a crash), a row a run; 1 when a run has no row
   local exe=$1 list=$2 out=$3 t262=$4 idx=${5:-} log=${6:-} line id st
   ( ulimit -v 4194304; ulimit -t "${JS_RUN_SHARD_CPU:-1200}"
-    if [ -n "$idx" ]; then export CORE_JS_UNITS=$idx CORE_JS_LOG=$log; fi
+    js_run_clean; if [ -n "$idx" ]; then export CORE_JS_UNITS=$idx CORE_JS_LOG=$log; fi
     exec "$exe" run-batch --harness "$t262/harness" "$list" ) > "$out" 2> "$out.err" || true
   awk -F'\t' 'NR == FNR { done[$1] = 1; next } !($1 in done)' "$out" "$list" > "$out.left"
   while IFS= read -r line; do
     id=${line%%$'\t'*}
     printf '%s\n' "$line" > "$out.retry-list"
+    # its CPU limit, and four times it of wall time (jsi's check's limited_cpu: a run blocked without spending CPU ends too)
     ( ulimit -v 4194304; ulimit -t "${JS_RUN_RUN_CPU:-60}"
-      if [ -n "$idx" ]; then export CORE_JS_UNITS=$idx CORE_JS_LOG=$log.retry; fi
-      exec "$exe" run-batch --harness "$t262/harness" "$out.retry-list" ) > "$out.retry-row" 2>/dev/null && st=0 || st=$?
+      js_run_clean; if [ -n "$idx" ]; then export CORE_JS_UNITS=$idx CORE_JS_LOG=$log.retry; fi
+      exec timeout -s KILL $((4 * ${JS_RUN_RUN_CPU:-60})) "$exe" run-batch --harness "$t262/harness" "$out.retry-list" ) \
+      > "$out.retry-row" 2>/dev/null && st=0 || st=$?
     if [ $st = 0 ] && [ -s "$out.retry-row" ]; then cat "$out.retry-row" >> "$out"
     else printf '%s\taborted: the run alone, status %s\t-\t0\t0\n' "$id" "$st" >> "$out"; fi
   done < "$out.left"
@@ -105,7 +115,7 @@ js_run_own() { # EXE OUT [INDEX LOG]: jsi's own run cases (test/js/jsi/run/*.js)
     n=$(basename "$f" .js)
     grep -qx "own:$n" "$W_ESS" 2>/dev/null || [ -z "${W_ESS:-}" ] || continue
     o=$( (cd "$root" && ulimit -v 4194304
-          if [ -n "$idx" ]; then export CORE_JS_UNITS=$idx CORE_JS_LOG=$log; fi
+          js_run_clean; if [ -n "$idx" ]; then export CORE_JS_UNITS=$idx CORE_JS_LOG=$log; fi
           exec "$exe" run --zone utc "test/js/jsi/run/$n.js") 2> "$out.err" | tr '\n\t' '| ')
     if [ -n "$idx" ]; then
       e=$(sed -n 's/^jsi aot: interp-static \([0-9]*\) interp-dynamic \([0-9]*\) unit \(.*\)$/\1\t\2\t\3/p' "$out.err" | tail -1)
@@ -243,6 +253,10 @@ run_js_run() {
   js_run_census "$w" "$which"
   echo "core.js run: $n runs ($which, $jobs jobs), $(( $(date -u +%s) - t0 )) s"
   awk -F'\t' '$2 == "different" { e = 1 } END { exit e }' "$w/rows.tsv" || rc=1
+  # the steps held (queue 797d, M2 of 797's review): every row's step count jsi's, else the run fails (the record is written only
+  # after a run that holds them all)
+  awk -F'\t' '$6 != "=" { split($6, p, "/"); print "   STEPS " $1 ": jsi " p[1] " steps, the evaluator " p[2] }' "$w/rows.tsv" | head -20
+  awk -F'\t' '$6 != "=" { e = 1 } END { exit e }' "$w/rows.tsv" || rc=1
   got=$(js_run_record_line "$w")
   if [ -n "$record" ]; then
     [ $rc = 0 ] || { echo "core.kernel js-run: not recorded: the run failed"; return 1; }
@@ -258,6 +272,16 @@ run_js_run() {
   return $rc
 }
 
+js_run_ran() { # LOG SOURCE: whether the evaluator entered a function of SOURCE's unit (corejs's "ran SOURCE GOAL" line)
+  grep -q "^ran $2 " "$1" 2>/dev/null
+}
+
+js_run_printed_diff() { # JSI CORE: the first line the two printed outputs differ at, "printed: jsi \"X\", the evaluator \"Y\""
+  awk 'NR == FNR { a[FNR] = $0; n = FNR; next } { b[FNR] = $0; m = FNR }
+       END { k = (n > m ? n : m); for (i = 1; i <= k; i++) if (!(i in a) || !(i in b) || a[i] != b[i]) {
+               printf "printed: jsi \"%s\", the evaluator \"%s\"\n", (i in a ? a[i] : "<none>"), (i in b ? b[i] : "<none>"); exit } }' "$1" "$2"
+}
+
 js_run_one() { # W SUB CASE INDEX [ENV=V...] [-- ARGS...]: CASE's run (a line of W/runs.tsv) on the evaluator with INDEX (and the
   # environment and run-batch's arguments given), judged against jsi's row in W/jsi.out: "RESULT:FALLBACKS STEPS" on stdout
   local w=$1 sub=$2 id=$3 idx=$4 c; shift 4
@@ -269,7 +293,7 @@ js_run_one() { # W SUB CASE INDEX [ENV=V...] [-- ARGS...]: CASE's run (a line of
   cp "$w/units.tsv" "$w/eval-units.txt" "$c/"
   awk -F'\t' -v id="$id" '$1 == id' "$w/run-units.tsv" > "$c/run-units.tsv"
   awk -F'\t' -v id="$id" '$1 == id' "$w/jsi.out" > "$c/jsi.out"
-  ( ulimit -v 4194304; export CORE_JS_UNITS=$idx CORE_JS_LOG=$c/units.log; [ ${#env[@]} = 0 ] || export "${env[@]}"
+  ( ulimit -v 4194304; js_run_clean; export CORE_JS_UNITS=$idx CORE_JS_LOG=$c/units.log; [ ${#env[@]} = 0 ] || export "${env[@]}"
     exec "$core" run-batch --harness "$t262/harness" ${args[@]+"${args[@]}"} "$c/runs.tsv" ) > "$c/core.out" 2> "$c/core.err" || true
   [ -s "$c/core.out" ] || { echo "norow:-"; return; }
   touch "$c/units.log"; sort -u -o "$c/units.log" "$c/units.log"
@@ -277,13 +301,17 @@ js_run_one() { # W SUB CASE INDEX [ENV=V...] [-- ARGS...]: CASE's run (a line of
   # the printed output too (jsi run --zone utc against jsi's, W/out/CASE.jsi): a run that prints otherwise is different
   local f g=
   f=$(cut -f3 "$c/runs.tsv"); [ "$(cut -f2 "$c/runs.tsv")" = quickjs-module ] && g=--module
-  ( cd "$root" && ulimit -v 4194304; export CORE_JS_UNITS=$idx CORE_JS_LOG=$c/run.log; [ ${#env[@]} = 0 ] || export "${env[@]}"
+  ( cd "$root" && ulimit -v 4194304; js_run_clean; export CORE_JS_UNITS=$idx CORE_JS_LOG=$c/run.log; [ ${#env[@]} = 0 ] || export "${env[@]}"
     exec "$core" run --zone utc $g ${args[@]+"${args[@]}"} "$f" ) > "$c/printed" 2>/dev/null || true
+  local why=
   if ! cmp -s "$c/printed" "$w/out/$id.jsi"; then
     awk -F'\t' -v OFS='\t' '$2 == "equal" || $2 == "refused" { $2 = "different"; $5 = "-" } { print }' "$c/rows.tsv" > "$c/rows.p"
     mv "$c/rows.p" "$c/rows.tsv"
+    why=" $(js_run_printed_diff "$w/out/$id.jsi" "$c/printed")"
   fi
-  awk -F'\t' '{ print $2 ":" ($2 == "refused" ? $5 : "-") " " $6 }' "$c/rows.tsv"
+  # the cause (queue 797d, L3 of 797's review): the evaluator's outcome when it is not jsi's, the printed output's first line
+  # that differs
+  WHY=$why awk -F'\t' '{ print $2 ":" ($2 == "refused" ? $5 : "-") " " $6 ($9 != $10 ? " outcome: " $10 : "") ENVIRON["WHY"] }' "$c/rows.tsv"
 }
 
 run_js_run_sample() {
@@ -298,6 +326,9 @@ run_js_run_sample() {
   for f in "$root"/test/js/jsi/run/*.js; do printf 'own:%s\traw\t%s\t-\n' "$(basename "$f" .js)" "$f"; done > "$w/runs.tsv"
   for n in js_sample js_sample_strict js_sample_wind; do printf '%s\traw\t%s\t-\n' "$n" "$root/test/core/kernel/$n.js"; done >> "$w/runs.tsv"
   printf 'js_sample_module\tquickjs-module\t%s\t-\n' "$root/test/core/kernel/js_sample_module.js" >> "$w/runs.tsv"
+  # the lone surrogates' case (queue 797d, H1 of 797's review): strings, a key and a template holding unpaired surrogates, every
+  # code unit printed: the kept text must carry them to the evaluator (the kernel's escape, corejs's reader)
+  printf 'js_sample_lone\traw\t%s\t-\n' "$root/test/core/kernel/js_sample_lone.js" >> "$w/runs.tsv"
   # the agents case (CR11-J9 (a)): a worker agent spinning in a loop of the evaluator's with no call, its 100 statements a
   # turn; the main agent starts it and ends (no wait: its steps its own, not the worker's timing), the run's end stops the
   # cluster, and the worker, which no check stops before its 1,024th step, reaches its loop and must stop there (rt.AOTStep's
@@ -318,7 +349,7 @@ run_js_run_sample() {
   js_run_index "$w"
   (cd "$w/core" && grep -l ':js :eval[ }]' -- *.core 2>/dev/null | sed 's/\.core$//') > "$w/eval-units.txt" || true
   ( ulimit -v 4194304; exec "$exe" run-batch --harness "$t262/harness" "$w/runs.tsv" ) > "$w/jsi.out" 2> "$w/jsi.err" || true
-  ( ulimit -v 4194304; export CORE_JS_UNITS=$w/index.tsv CORE_JS_LOG=$w/units.log
+  ( ulimit -v 4194304; js_run_clean; export CORE_JS_UNITS=$w/index.tsv CORE_JS_LOG=$w/units.log
     exec "$core" run-batch --harness "$t262/harness" "$w/runs.tsv" ) > "$w/core.out" 2> "$w/core.err" || true
   sort -u -o "$w/units.log" "$w/units.log"
   [ "$(wc -l < "$w/core.out")" = "$(wc -l < "$w/runs.tsv")" ] && [ "$(wc -l < "$w/jsi.out")" = "$(wc -l < "$w/runs.tsv")" ] ||
@@ -332,9 +363,14 @@ run_js_run_sample() {
     f=$(awk -F'\t' -v id="$n" '$1 == id { print $3 }' "$w/runs.tsv")
     g=; [ "$n" = js_sample_module ] && g=--module
     (cd "$root" && ulimit -v 4194304 && exec "$exe" run --zone utc $g "$f") > "$w/out/$n.jsi" 2>/dev/null || true
-    (cd "$root" && ulimit -v 4194304 && CORE_JS_UNITS=$w/index.tsv CORE_JS_LOG=$w/out/$n.log exec "$core" run --zone utc $g "$f") \
+    (cd "$root" && ulimit -v 4194304 && js_run_clean && CORE_JS_UNITS=$w/index.tsv CORE_JS_LOG=$w/out/$n.log exec "$core" run --zone utc $g "$f") \
       > "$w/out/$n.core" 2> "$w/out/$n.err" || true
-    ok=1; [ "$got" = "$want" ] && [ "$st" = = ] && cmp -s "$w/out/$n.jsi" "$w/out/$n.core" || ok=0
+    # the printed output is the verdict's too (queue 797d): a run that prints otherwise is different, never equal
+    cmp -s "$w/out/$n.jsi" "$w/out/$n.core" || got="different ($(js_run_printed_diff "$w/out/$n.jsi" "$w/out/$n.core"))"
+    # the agents case's worker ran on the evaluator (queue 797d, M3 of 797's review): its unit's "ran" line, since rt counts the
+    # main agent's functions alone
+    [ "$n" = js_sample_agents ] && ! js_run_ran "$w/out/$n.log" "$w/s/js_sample_agents_worker.js" && got="$got, its worker not on the evaluator"
+    ok=1; [ "$got" = "$want" ] && [ "$st" = = ] || ok=0
     [ $ok = 1 ] || rc=1
     printf '   %s case %s: %s (%s), steps %s, the printed output %s\n' "$([ $ok = 1 ] && echo 'ok  ' || echo FAIL)" "$n" "$got" "$want" \
       "$([ "$st" = = ] && echo "jsi's" || echo "$st")" "$(cmp -s "$w/out/$n.jsi" "$w/out/$n.core" && echo "jsi's" || echo DIFFERS)"
@@ -350,12 +386,24 @@ run_js_run_sample() {
   mkidx() { awk -F'\t' -v OFS='\t' -v s="$1" -v c="$2" '$1 == s { if (c == "") next; $3 = c } { print }' "$w/index.tsv" > "$3"; }
   sed 's/\(:op \)"==="\(} :loc \[:js 262 269\]\)/\1"!=="\2/' "$cc" > "$cs/op.core"
   sed 's/obj.send \[%23 %30\]/obj.send [%30 %23]/' "$cc" > "$cs/swap.core"
-  awk '/:id 145$/ { skip = 1; print; next } skip && /^ *\)$/ { skip = 0 } !skip' "$cc" > "$cs/finally.core"
+  # the finally's region: the block holding control.js's print("cleanup") (its finally clause), emptied (queue 797d, L3: found
+  # by its content, not by an id the lowering may move)
+  local fid
+  fid=$(awk '/\(block nil \[\] :id [0-9]+$/ { b = $NF } /:value "cleanup"/ { print b; exit }' "$cc")
+  awk -v id="$fid" '$0 ~ "\\(block nil \\[\\] :id " id "$" { skip = 1; print; next } skip && /^ *\)$/ { skip = 0 } !skip' "$cc" > "$cs/finally.core"
+  grep -q ':value "cleanup"' "$cs/finally.core" && { echo "   FAIL control finally: the finally's region (print(\"cleanup\")) not emptied"; rc=1; }
+  # swapped (M1 of 797's review): control.js's index line given closures.js's core text, another source's unit
+  awk -F'\t' -v s="$(u own:closures)" '$1 == s { print $3 }' "$w/index.tsv" > "$cs/swapped.path"
+  # unescaped (H1): the lone case's kept text with its escapes made ?, the text the old writer wrote
+  local lc
+  lc=$w/core/$(awk -F'\t' -v s="$(u js_sample_lone)" '$3 == s { print $1 }' "$w/units.tsv").core
+  sed 's/\\u[dD][89abAB][0-9a-fA-F][0-9a-fA-F]/?/g; s/\\u[dD][c-fC-F][0-9a-fA-F][0-9a-fA-F]/?/g' "$lc" > "$cs/unescaped.core"
   sed 's/ :tail true//' "$tc" > "$cs/tail.core"
   sed 's/(op \[%0\] core.const /(op [%0] core.constant /' "$cc" > "$cs/unknown.core"
   sed '1s/:strictness :sloppy/:strictness :strict/' "$cc" > "$cs/key.core"
   local name case_ idx expect res
-  while IFS='|' read -r name case_ expect; do
+  local phrase
+  while IFS='|' read -r name case_ expect phrase; do
     case $name in
       op|swap|finally|unknown|key) cmp -s "$cs/$name.core" "$cc" && { echo "   FAIL control $name changed nothing"; rc=1; continue; }
                                    mkidx "$ctl_src" "$cs/$name.core" "$cs/$name.idx"; res=$(js_run_one "$w" "c-$name" "$case_" "$cs/$name.idx") ;;
@@ -366,16 +414,25 @@ run_js_run_sample() {
                   "$w/index.tsv" > "$cs/lowering.idx"; res=$(js_run_one "$w" c-lowering "$case_" "$cs/lowering.idx") ;;
       aot-disable) res=$(js_run_one "$w" c-aot-disable "$case_" "$w/index.tsv" -- --aot-disable) ;;
       unregistered) res=$(js_run_one "$w" c-unregistered "$case_" "$w/index.tsv" CORE_JS_UNITS=) ;;
+      swapped) mkidx "$ctl_src" "$(cat "$cs/swapped.path")" "$cs/swapped.idx"; res=$(js_run_one "$w" c-swapped "$case_" "$cs/swapped.idx") ;;
+      unescaped) cmp -s "$cs/unescaped.core" "$lc" && { echo "   FAIL control unescaped changed nothing"; rc=1; continue; }
+                 mkidx "$(u js_sample_lone)" "$cs/unescaped.core" "$cs/unescaped.idx"; res=$(js_run_one "$w" c-unescaped "$case_" "$cs/unescaped.idx") ;;
+      agents-withheld) mkidx "$w/s/js_sample_agents_worker.js" "" "$cs/agents.idx"
+                       (cd "$root" && ulimit -v 4194304 && js_run_clean && CORE_JS_UNITS=$cs/agents.idx CORE_JS_LOG=$cs/agents.log \
+                         exec "$core" run --zone utc "$w/s/js_sample_agents.js") > "$cs/agents.out" 2>&1 || true
+                       if js_run_ran "$cs/agents.log" "$w/s/js_sample_agents_worker.js"; then res="ran: the worker on the evaluator"
+                       else res="not-ran: the worker not on the evaluator (the case fails)"; fi ;;
       step-off) res=$(js_run_one "$w" c-step-off "$case_" "$w/index.tsv" CORE_JS_STEP=off)
                 [ "${res##* }" = = ] || res="steps-differ: $res" ;;
     esac
-    if [ "${res#"$expect"}" != "$res" ]; then printf '   ok   control %s: %s [%s]\n' "$name" "$res" "$expect"
-    else printf '   FAIL control %s: %s [%s]\n' "$name" "$res" "$expect"; rc=1; fi
+    if [ "${res#"$expect"}" != "$res" ] && { [ -z "$phrase" ] || [ "${res#*"$phrase"}" != "$res" ]; }; then
+      printf '   ok   control %s: %s [%s%s]\n' "$name" "$res" "$expect" "${phrase:+, $phrase}"
+    else printf '   FAIL control %s: %s [%s%s]\n' "$name" "$res" "$expect" "${phrase:+, $phrase}"; rc=1; fi
   done <<'CONTROLS'
-op|own:control|different:
-swap|own:control|different:
-finally|own:control|different:
-tail|own:tail-calls|different:
+op|own:control|different:|printed: jsi "00 10 20", the evaluator "30"
+swap|own:control|different:|printed: jsi "00 10 20", the evaluator "10 00 20"
+finally|own:control|different:|printed: jsi "cleanup"
+tail|own:tail-calls|different:|outcome: threw RangeError: Maximum call stack size exceeded
 unknown|own:control|refused:op/core.constant
 key|own:control|refused:key/unit.js
 withheld|own:control|refused:absent/-
@@ -383,7 +440,10 @@ lowering|own:control|refused:lift/-
 aot-disable|own:control|refused:unattached/-
 unregistered|own:control|refused:nocount/-
 step-off|own:control|steps-differ: equal:-
+swapped|own:control|refused:key/unit.js|
+unescaped|js_sample_lone|different:|printed: jsi "1 55296 57343
+agents-withheld|js_sample_agents|not-ran:|
 CONTROLS
-  echo "core.js run sample: $(wc -l < "$w/rows.tsv") cases, 11 controls: $([ $rc = 0 ] && echo ok || echo FAIL)"
+  echo "core.js run sample: $(wc -l < "$w/rows.tsv") cases, 14 controls: $([ $rc = 0 ] && echo ok || echo FAIL)"
   return $rc
 }

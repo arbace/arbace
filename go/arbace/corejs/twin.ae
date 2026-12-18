@@ -24,14 +24,19 @@
 
 (go/type fnCore (struct
     ^{:line 26 :tag rt/Region} body
-    ^{:line 27 :tag int} nregs))
+    ^{:line 27 :tag int} nregs
+    ;; the unit's source and goal ("SOURCE GOAL"), for the log of the units entered (queue 797d)
+    ^{:tag string} unit))
 
 
 (go/var
   ^{:line 31} [^sync/Mutex mu]
   ^{:line 32} [units (lit (map rt/UnitKey (map string (* fnCore))))]
   ^{:line 33} [byCode (lit (map (* rt/FuncCode) (* fnCore)))]
-  ^{:line 34} [trace (!= (os/Getenv "CORE_JS_TRACE") "")])
+  ^{:line 34} [trace (!= (os/Getenv "CORE_JS_TRACE") "")]
+  ;; the units a function of which the evaluator entered, each logged once ("ran SOURCE GOAL", CORE_JS_LOG's file only): that a
+  ;; worker agent's unit ran here, not on jsi's machine (queue 797d, M3 of 797's review: rt counts per agent)
+  [ran (lit (map string bool))])
 
 
 ^{:go/end 55} (go/func dispatch [^{:tag (* rt/Frame)} f ^rt/Value a] :results [rt/Value rt/Ctl]
@@ -46,6 +51,10 @@
           (panic (addr (lit rt/Abort :Reason (+ "corejs: no core function for " s)))))
 
         (aset byCode (.-Code f) fc)
+        (when (and (!= logw nil) (not (aget ran (.-unit fc))))
+          (aset ran (.-unit fc) true)
+          (logf "ran %s" (.-unit fc)))
+
         (when trace
           (fmt/Fprintf os/Stderr "corejs: core %s\n" s))))
 
@@ -145,6 +154,11 @@
                 (when [(values g st) (values (.get src "goal") (.get src "strictness"))] (or (!= g wantGoal) (!= st wantStrict))
                   (panic (lit refusal :class "key" :op "unit.js" :why (fmt/Sprintf "the unit is %v %v, the run %v %v" g st wantGoal wantStrict))))
 
+                ;; and its identity: the header's :key, jsi's key of the source the kernel lowered, must be this source's (queue
+                ;; 797d, M1 of 797's review): another source's core text, by a mapping's fault, is never attached here
+                (when [(values k want) (values (.get src "key") (rt/AOTKeyText (rt/AOTUnitKey u text)))] (!= k want)
+                  (panic (lit refusal :class "key" :op "unit.js" :why (fmt/Sprintf "the unit's :key %v is not this source's, %s" k want))))
+
                 (set! header true)
                 (continue)))
 
@@ -158,7 +172,7 @@
               (let [s (assert string (.get (.-attrs o) "sym"))
                   ^{:line 159} c (addr (lit comp))
                   ^{:line 160} body (.region c (aget (.-regs o) 0))]
-                (aset fns s (addr (lit fnCore :body body :nregs (.-nregs c))))
+                (aset fns s (addr (lit fnCore :body body :nregs (.-nregs c) :unit (+ src " " goal))))
                 (set! order (append order s))))))
 
         (when (not header)

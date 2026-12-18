@@ -8470,7 +8470,8 @@ unchanged); arbace.kernel.js's lowering unchanged (§29.1-§29.3).
   warm. `.tmp/core-js/jscore` is jsi's command with `CORE_JS_UNITS`'s units attached.
 - **The index** (`CORE_JS_UNITS`), a line a unit: `SOURCE GOAL CORE` (GOAL script, strict or module; CORE the unit's text) or
   `SOURCE GOAL - CLASS OP WHY` (the lowering refused it). Each unit is lowered by jsi at start (its key, its functions' shapes),
-  its header held to jsi's goal and strictness (class `key`), each `unit.js` compiled to a `rt.Region` in jsi's order (class
+  its header held to jsi's goal and strictness and its `:key` to this source's jsi key (class `key`: another source's core text
+  never attached, 797d), each `unit.js` compiled to a `rt.Region` in jsi's order (class
   `shape` otherwise), and registered (`rt.AOTRegister`, `rt.AOTRegisterShape`): jsi's attach then runs every function of the
   unit on the evaluator (`interp-static 0`). A unit the evaluator refuses, or the lowering refused, is registered by its key with
   no shapes under the name `jsi CLASS OP SOURCE`: jsi's attach leaves it on the machine and its functions entered there are
@@ -8502,14 +8503,23 @@ unchanged); arbace.kernel.js's lowering unchanged (§29.1-§29.3).
   lowered by jsi and judged by arbace.kernel.js in `--jobs` shards (bin/lib/core/js's `js_shards`, §29.3, its waits and
   trailers); a unit the judge passes is the index's with its core text, one it fails is left to jsi's machine with its class.
 - **Both sides**: jsi's run-batch (jsi itself, the oracle) and the evaluator's, in `--jobs` shards, each process waited for by
-  its pid, every run a row (a shard that died: each run without a row retried alone, as jsi's check does; a run that fails
-  alone gets an `aborted` row, so its verdict differs); jsi's own cases by `run`, their printed output the outcome.
+  its pid, every run a row (a shard that died: each run without a row retried alone, as jsi's check does, under its CPU limit
+  and four times it of wall time; a run that fails alone gets an `aborted` row of five columns, no count: never equal, `refused
+  nocount/-` when jsi's run failed alone with the same status, else `different`); jsi's own cases by `run`, their printed
+  output the outcome. The evaluator's side gets only the driver's variables (CORE_JS_UNITS, CORE_JS_LOG, a control's): every
+  CORE_JS_* of the caller's environment is unset for each run (797d).
 - **The judge per run** (J-S2-D8): jsi's verdict (the outcome, the missing column, QuickJS's caller or an async test's last
   line) and the evaluator's equal. A row is:
   - `different` when they differ;
   - `refused no-unit` when jsi's front end rejects the run's file (a syntax-negative test: nothing runs on either side);
   - `refused CLASS` when any unit or function of the run was left to jsi's machine (J-S2-D3, as CR11-O23 (a)): never equal;
   - `equal` otherwise.
+  - The step count is held as well (797d): a row whose steps are not jsi's fails the run (`   STEPS ID: ...`), so the record is
+    written only after a run that holds every row's.
+  - A run's printed text is part of the verdict wherever the run has one (797d): jsi's own cases (their output is the
+    outcome), every case and control of the run sample (§29.10). run-batch discards a run's prints on both sides (jsi's host,
+    `io.Discard`), so a test262 or QuickJS row carries only what jsi reports of it (the outcome, the missing column, the async
+    test's last line, QuickJS's caller).
 - **No silent fallback** (J-S2-D2): a row's fallbacks, `CLASS/OP`, are each unit of the run the index left to jsi (the
   lowering's class or the evaluator's, with its operation); `absent/-` when jsi's machine ran a function of a unit no index entry
   holds, `unattached/-` of a registered unit not attached (its shapes not the program's, `--aot-disable`), each from
@@ -8532,21 +8542,25 @@ unchanged); arbace.kernel.js's lowering unchanged (§29.1-§29.3).
 
 The 10 own cases, §29.4's four samples and the agents case, each run without the harness (run-batch's raw; the module
 quickjs-module) on both sides: each row equal, its steps jsi's, its printed output (`run --zone utc`) jsi's, but js_sample,
-whose direct eval's code is made at run time: refused `run-time/core.eval`, its output jsi's. **15 cases, 11 controls: ok**,
+whose direct eval's code is made at run time: refused `run-time/core.eval`, its output jsi's; a case whose printed output differs
+is `different`, never equal (797d). The lone surrogates' case (797d, test/core/kernel/js_sample_lone.js) prints every code unit
+of strings, a key and a template holding unpaired surrogates; the agents case requires its worker's unit to have run on the
+evaluator (its `ran` line in the log). **16 cases, 14 controls: ok**,
 about 3 s warm. The agents case (queue 797c, written into the work directory): the main agent starts a worker on a script
 whose one loop has 100 statements a turn and no call, and ends; the worker's script is a unit of the run, so its loop is the
 evaluator's. No check stops it before its 1,024th step, so it reaches the loop whatever the timing, and the run's end stops
 the cluster: with `rt.AOTStep` it stops at its next 1,024th step (equal, 75 ms on each side); at 41dfbe8c0 (the transcription)
 it spun until jsi's join gave up after 10 s, `different`, "aborted: the run's agents did not stop within 10s" (10,001,928 us,
 jsi 113,601 us), neither its step limit (10,000,000 steps, some 300 s of these turns) nor the CPU limit reached. Each control
-changes the evaluator's input or run; its result `RESULT:FALLBACKS STEPS` must begin with the expected prefix:
+changes the evaluator's input or run; its result `RESULT:FALLBACKS STEPS [outcome: …] [printed: …]` must begin with the
+expected prefix and, where one is given, hold the phrase that pins the cause (797d, L3 of 797's review):
 
 | control | the change | expected |
 |---|---|---|
-| op | control.js's unit: `===` made `!==` | `different:` |
-| swap | control.js's unit: two operands of `+` swapped | `different:` |
-| finally | control.js's unit: a finally's region emptied | `different:` |
-| tail | tail-calls.js's unit: `:tail` dropped (a RangeError) | `different:` |
+| op | control.js's unit: `===` made `!==` | `different:`, `printed: jsi "00 10 20", the evaluator "30"` |
+| swap | control.js's unit: two operands of `+` swapped | `different:`, `printed: jsi "00 10 20", the evaluator "10 00 20"` |
+| finally | control.js's unit: its finally's region emptied (the block holding `print("cleanup")`, found by its content) | `different:`, `printed: jsi "cleanup"` |
+| tail | tail-calls.js's unit: `:tail` dropped | `different:`, `outcome: threw RangeError: Maximum call stack size exceeded` |
 | unknown | an operation renamed `core.constant` | `refused:op/core.constant` |
 | key | the header strict for a sloppy run | `refused:key/unit.js` |
 | withheld | control.js's index line removed | `refused:absent/-` |
@@ -8554,6 +8568,9 @@ changes the evaluator's input or run; its result `RESULT:FALLBACKS STEPS` must b
 | aot-disable | run-batch `--aot-disable` (every unit on the machine) | `refused:unattached/-` |
 | unregistered | `CORE_JS_UNITS` empty (jsi's machine alone, no count) | `refused:nocount/-` |
 | step-off | `CORE_JS_STEP=off` | `steps-differ: equal:-` (16 steps jsi's, 7 the evaluator's) |
+| swapped | control.js's index line given closures.js's core text (797d, M1) | `refused:key/unit.js` |
+| unescaped | js_sample_lone's kept text with its `\uXXXX` escapes made `?`, the old writer's (797d, H1) | `different:`, `printed: jsi "1 55296 57343` |
+| agents-withheld | the agents case's worker's index line removed (797d, M3) | `not-ran:` (the case's check fails) |
 
 The pilot's six (op, swap, finally, tail, unknown, key: pilot.sh, 758) printed `differs` or `refused 1`, not their class or
 operation; the other five are J-S2's. Before the classes, the five fallback controls were invisible: the pilot's twin judged a
@@ -8665,16 +8682,18 @@ In test/gate/crops/js.edn, after §29.5's core-js:
  :hosts [:stage0 :go] :never-loads [arbace.j2g] :pins ["test/js/corpora.edn"]
  :inputs [:lib-tools :tools :jsi "bin/core-kernel" "bin/lib/core/js" "bin/lib/core/js-run" "bin/lib/core/js-build"
           "bin/lib/jsi/check.bash" "bin/lib/repr-js/build.bash" "bin/lib/repr-js/corpora.bash" "bin/repr-go"
+          "bin/lib/repr-go-host.bash" "bin/lib/repr-go/" "seed/goroot.sha256"
           "go/arbace/corejs.ae" "go/arbace/corejs" "arbace/repr/go.ae" "arbace/repr/go"
           "arbace/kernel.ae" "arbace/kernel/js.ae" "arbace/kernel/control.ae" "arbace/js/dialect.ae" "test/js/dialect.edn"
           "test/js/essential-eval.txt" "test/js/features.edn" "test/js/jsi/run" "test/core/kernel/js_sample.js"
           "test/core/kernel/js_sample_strict.js" "test/core/kernel/js_sample_module.js" "test/core/kernel/js_sample_wind.js"
+          "test/core/kernel/js_sample_lone.js"
           "test/core/kernel/js-run-results.edn" "test/core/flat.edn" "test/core/cstruct.edn" "test/core/managed.edn"
           "test/core/control.edn" "test/core/cr11.edn" "test/core/dialects.edn"]
  :summary ["^core.js run|^   FAIL|^   DIFF|^   refused |^   fallback " 30]}
 ```
 
-and its controls in the fragment's `;;@ controls`: `core-js-run "bin/lib/core/js-run"` (the 11 controls live in
+and its controls in the fragment's `;;@ controls`: `core-js-run "bin/lib/core/js-run"` (the 14 controls live in
 `run_js_run_sample`). Its memory: the largest process 0.9 GB (`/usr/bin/time -v`, the essential run; the sample 0.8 GB), three jobs
 under 3 GiB; its time about 50 s with 3 jobs, the sample 3.5 s, the evaluator's build 25 s cold.
 
@@ -8690,3 +8709,84 @@ The main host's runs:
 - J-S3: the evaluator over test262 whole (the eval record's 92,614 rows) and QuickJS's, nightly, after §29.7's round trip; a
   quiet speed measurement of the evaluator against jsi.
 - §29.13's step added to test/gate/crops/js.edn, after the tag.
+
+### 29.14 The review of 797 and 797c, fixed (queue 797d)
+
+The review (one H, three M, L1-L6) found the evaluator's input losing lone surrogates and three ways the judge could be fooled.
+Each fix has a control that fails before it and passes after; no operation, attribute or dialect version is added
+(test/core/dialects.edn unchanged), jsi is as 797c left it, and no count of the record moves (it is not re-recorded).
+
+**H1: lone surrogates.** The core's string model was established first, over its whole path (a probe on the tools' host,
+.tmp/797d/path.ae; a JavaScript unit, u302, and a Java unit, a class whose method returns `"a\uD800b"`, run on the core):
+- In memory, a unit's strings are UTF-16 and keep an unpaired surrogate: the Java unit, judged and loaded from its in-memory
+  text (corejrt.ae on stage 0), prints the code units 97 55296 98.
+- The text: the kernel's printer (`pr-str`) leaves an unpaired surrogate as it is, and UTF-8 cannot carry it (Java's encoder
+  writes `?`). This loses it where a text is written: JavaScript's kept `.core` files (the evaluator's input) and Java's
+  `ARBACE_CORE_UNITS` dumps (a debugging aid; the Java crop's units are never read back from it).
+- The reader takes the escape `\uD800` back to the same code unit, never U+FFFD; CR6's binary is WTF-8 (arbace.kernel.enc §16)
+  and carries it as it is: u302 and the Java unit with their strings escaped read, encode, decode and print back byte for
+  byte, each lone surrogate kept.
+- corejs's reader wrote an escaped surrogate with `WriteRune`, so U+FFFD.
+
+So the existing escape carries it losslessly (case 2a of the coordinator's order): a text change, no dialect version.
+
+**DECISION J-S2-D9: a lone surrogate in a unit's text.** *Built: (a).*
+- (a) **The writer escapes each unpaired surrogate `\uXXXX`** (arbace.kernel.js's `escape-lone`, at the kept file), the readers
+  take it back (Arbace's reader as it is; corejs's `writeUnit`, the surrogate's three bytes of generalized UTF-8, which jsi's
+  `ir.S` makes the code unit); a pair stays UTF-8's four bytes. No dialect changes.
+- (b) A new literal kind for a string of code units (`(utf16 [...])`): a definition, so a version of every dialect whose
+  attributes hold strings, and every crop's printer.
+- (c) The kept files WTF-8: the text no longer UTF-8, every tool reading it (editors, grep, the Clojure reader's UTF-8
+  decoding) wrong on those bytes.
+- *Recommended: (a).* Java's `ARBACE_CORE_UNITS` dump could take the same escape; it is not the Java crop's input, so it is
+  left as it is and noted.
+
+J-S1's judge now judges the file the evaluator reads (`file-problem`): the unit's text, escaped, in UTF-8, written to the kept
+file and read back from it, must be read to the unit it prints byte for byte, else the unit fails `file:`. Its sample has a row
+(js_sample's unit with a lone `\uD800`, a lone `\uDFFF` and a pair) and a control, `no-escape` (the text written with no escape:
+`file: the text the evaluator reads is another unit`).
+
+Before and after:
+
+| check | at dc2052ad7 | after |
+|---|---|---|
+| js-run-sample's js_sample_lone case | FAIL `different`: jsi prints `1 55296 57343`, the evaluator `1 63 63` | ok, equal, printed output jsi's |
+| js-run-sample's `unescaped` control | FAIL (changed nothing: the old text has `?` already) | ok, `different:`, `printed: jsi "1 55296 57343 …"` |
+| js-sample's `no-escape` control, its `lone surrogates` row | absent: no check of the written file | ok |
+| the essential's units with a lone surrogate | u302 and u839 (`"?"` for `"\uD800"`, `"\uDFFF"`), u548-u564 (`"a?"` for `"a\uDC00"`) | `"\uD800"`, `"\uDFFF"`, `"a\uDC00"` in the kept text |
+
+The essential rows of those units keep their verdicts, now for the right reason:
+- test262's and test262-strict's `RegExp/dotall/with-dotall-unicode.js` (u302, u839): equal before and after. Before, the
+  evaluator tested `/^.$/su.test("?")`, which holds too; now it tests `"\uD800"` and `"\uDFFF"`, as jsi does.
+- QuickJS's test_builtin.js runs (u548-u564, one unit a run): `test`, `test_array`, `test_date`, `test_enum`,
+  `test_finalization_registry`, `test_generator`, `test_map`, `test_math`, `test_number`, `test_rope`, `test_symbol`,
+  `test_typed_array`, `test_weak_map`, `test_weak_map_cycles` equal before and after; `test_eval`, `test_function`,
+  `test_string` refused `run-time` before and after (code made at run time).
+
+**M1: a unit's identity.** corejs's register holds the header's `:key` to `rt.AOTKeyText(rt.AOTUnitKey(u, text))`, this
+source's jsi key, refusing `key/unit.js` otherwise. The review's pair (a.js and b.js, their index's core paths swapped): at
+dc2052ad7 b.js registered with a.js's program and ran silently (no fallback, 0 steps against jsi's 3; a.js caught only as `shape`
+by its register bound); after, both refused `key/unit.js`. The sample's `swapped` control (control.js given closures.js's
+text): `refused:shape/unit.js` at dc2052ad7 (another check's), `refused:key/unit.js` after.
+
+**M2: the steps and the caller's environment.** `CORE_JS_STEP=off bin/core-kernel js-run --essential`: rc 0, steps jsi's in
+770 of 1,037 at dc2052ad7 (the review; the VM's check at 17:23); after, rc 0 and steps jsi's in all 1,037 with `CORE_JS_STEP=off
+CORE_JS_TRACE=1` in the caller's environment (unset for the evaluator). A step regression outside the sample (an evaluator
+wrapper that runs jscore with its loops uncounted, `CORE_JS_EXE`): rc 0 at dc2052ad7 (steps reported, not held); rc 1 after,
+770 of 1,037 and 20 `STEPS` lines shown.
+
+**M3: the agents case's worker.** corejs logs `ran SOURCE GOAL` the first time it enters a function of a unit (CORE_JS_LOG's
+file only, once a unit and process); the agents case requires its worker's line. The `agents-withheld` control (the worker's
+index line removed): at dc2052ad7 the case was equal with the worker on jsi's machine (the review); after, `not-ran:`, the case
+failing. A worker's own fallbacks counted in its row stay J-S3's first item (rt counts per agent).
+
+**The L items.** L2: §29.13's inputs gain bin/lib/repr-go-host.bash, bin/lib/repr-go/ and seed/goroot.sha256 (and the new
+sample). L3: the `different:` controls pinned to their cause (the table of §29.10); finally's region found by its content. L4:
+§29.9's text. L5: the retry under four times its CPU limit of wall time. L6: the per-iteration copy's slot of no cell is rt's
+fault (`internal: slot N holds no cell`), not a Go panic. L1 stays by the shared design.
+
+**The runs after** (this host, 2026-12-18): js-run-sample 16 cases, 14 controls, ok; `js-run --essential`: 1,037 runs, 907
+equal, 0 different, 130 refused (no-unit 42, run-time 88), steps jsi's in 1,037 of 1,037, held to the record (rc 0); js-sample 50
+judged, 0 failed; `js --essential` 1,107 units, 1,065 printed back byte for byte, 42 refused, 119,104 operations.
+
+The main host's runs: §29.13's, with the sample's 16 cases and 14 controls; the record expected unchanged.

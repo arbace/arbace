@@ -207,7 +207,8 @@
 (def ^:dynamic *fault*
   "a faulty lowering, for the controls: :drop-op (the first obj.send left out), :swap-args (a call's arguments reversed),
   :drop-finally (a finally's region emptied), :wind-one (an iterator-guard's wind of its one region), :wind-before (an
-  operation in an iterator-guard's before region)"
+  operation in an iterator-guard's before region), :no-escape (the kept text written with no escape, so UTF-8 loses a lone
+  surrogate, queue 797d)"
   nil)
 
 (defn- vsym [n] (symbol (str "%" n)))
@@ -432,9 +433,47 @@
 
 (defn- slurp-bytes ^bytes [^String path] (java.nio.file.Files/readAllBytes (.toPath (java.io.File. path))))
 
-(defn- spit-text [^String path ^String s]
+(defn- spit-bytes [^String path ^bytes b]
   (let [f (java.io.File. path)] (when-let [d (.getParentFile f)] (.mkdirs d))
-    (with-open [o (java.io.FileOutputStream. f)] (.write o (utf8 s)))))
+    (with-open [o (java.io.FileOutputStream. f)] (.write o b))))
+
+(defn- spit-text [^String path ^String s] (spit-bytes path (utf8 s)))
+
+(defn- msg [^Throwable e] (str/replace (or (.getMessage e) (str (class e))) #"[\t\n\r]" " "))
+
+(defn- first-diff [^String a ^String b]
+  (or (first (filter #(not= (.charAt a (int %)) (.charAt b (int %))) (range (min (count a) (count b))))) (min (count a) (count b))))
+
+(defn escape-lone
+  "A unit's text with each unpaired surrogate written as the escape \\uXXXX (queue 797d, H1 of 797's review). The kernel's
+  printer leaves one as it is and UTF-8 cannot carry it (Java's encoder writes ?), but the reader takes the escape back to the
+  same code unit; a pair stays as it is, UTF-8's four bytes. Every string of a unit is a literal of its text, so the escape is
+  inside one. CR6's binary is WTF-8 and carries a lone surrogate as it is (arbace.kernel.enc)."
+  ^String [^String s]
+  (let [n (.length s) sb (StringBuilder. n)]
+    (loop [i 0]
+      (if (< i n)
+        (let [c (.charAt s i)]
+          (cond (and (Character/isHighSurrogate c) (< (inc i) n) (Character/isLowSurrogate (.charAt s (inc i))))
+                (do (.append sb c) (.append sb (.charAt s (inc i))) (recur (+ i 2)))
+                (or (Character/isHighSurrogate c) (Character/isLowSurrogate c))
+                (let [h (str/upper-case (Integer/toHexString (int c)))] (.append sb "\\u") (.append sb h) (recur (inc i)))
+                :else (do (.append sb c) (recur (inc i)))))
+        (.toString sb)))))
+
+(defn file-problem
+  "The text the evaluator reads judged (queue 797d): T, the unit's text, written as the kept file holds it (escape-lone, then
+  UTF-8) to PATH (nil: in memory) and read back from it, must be read to the unit T prints, byte for byte; nil, or why not."
+  [^String t path]
+  (let [ft (if (= *fault* :no-escape) t (escape-lone t))
+        b (utf8 ft)
+        back (if path (do (spit-bytes path b) (slurp-text path)) (String. ^bytes b java.nio.charset.StandardCharsets/UTF_8))
+        ru (k/read-unit back)]
+    (cond (seq (:problems ru)) (str "file: the text the evaluator reads: " (first (:problems ru)))
+          (not= t (k/print-unit ru))
+          (str "file: the text the evaluator reads is another unit (at character " (first-diff (k/print-unit ru) t)
+               "; a string the file does not carry, a lone surrogate?)")
+          :else nil)))
 
 (defn defs [root] (ctl/defs root))
 
@@ -516,10 +555,6 @@
       "goal: listed sloppy, the unit strict with no \"use strict\" directive in its source"
       :else nil)))
 
-(defn- msg [^Throwable e] (str/replace (or (.getMessage e) (str (class e))) #"[\t\n\r]" " "))
-
-(defn- first-diff [^String a ^String b]
-  (or (first (filter #(not= (.charAt a (int %)) (.charAt b (int %))) (range (min (count a) (count b))))) (min (count a) (count b))))
 
 (defn judge-text
   "A unit's text judged against its IR (TBL the dialect's table, INPUT the IR's text, SRC the source's bytes or nil): nil, or the
@@ -665,6 +700,8 @@
         used (reduce into #{} (map :used rows))
         tp (table-problems tbl)
         rp (raising-problems tbl ds)
+        ;; js_sample's unit with a lone surrogate and a pair in its first string (queue 797d): the file must carry both
+        lt (str/replace-first t ":value \"" (str ":value \"" (char 0xD800) "a" (char 0xDFFF) (char 0xD83D) (char 0xDE00)))
         winds-seen (frequencies (for [[_ o] (k/all-ops (filter k/op? (:forms (k/read-unit (:t wind))))) :when (= 'dc.wind (k/op-name o))]
                                   (:js (oattrs o))))
         controls
@@ -712,6 +749,8 @@
          ["listed-strict" "js_sample listed strict" #(goal-problem "strict" (hdr (by "js_sample")) src) "goal" "listed strict"]
          ["sloppy-strict" "a sloppy-listed unit strict with no directive (js_sample's source under js_sample_strict's header)"
           #(goal-problem "sloppy" (hdr (by "js_sample_strict")) src) "goal" "no \"use strict\" directive"]
+         ["no-escape" "js_sample's unit with a lone surrogate written with no escape (UTF-8 writes ?)"
+          #(binding [*fault* :no-escape] (file-problem lt nil)) "file" "another unit"]
          ["module-script" "js_sample_module listed sloppy" #(goal-problem "sloppy" (hdr (by "js_sample_module")) (:src (by "js_sample_module"))) "goal" "listed sloppy"]]]
     (vec (concat
            (mapcat :rows rows)
@@ -726,6 +765,9 @@
              (str "js_sample_wind's dc.wind operations by :js: " (pr-str (into (sorted-map) winds-seen)))]
             [:sample "the directive" (nil? (goal-problem "sloppy" (hdr (by "js_sample_strict")) (:src (by "js_sample_strict"))))
              "js_sample_strict listed sloppy, strict by its directive: accepted"]
+            [:sample "lone surrogates" (and (not= lt t) (nil? (file-problem lt nil)) (str/includes? (escape-lone lt) "\\uD800a\\uDFFF"))
+             (str "js_sample's first string given a lone \\uD800, a lone \\uDFFF and a pair: the kept file reads back to the unit; "
+                  (or (file-problem lt nil) "carried"))]
             [:sample "operations used" (every? ds used) (str (count used) " operations of the core's tables: " (str/join " " (sort used)))]]
            (for [[nn doc f w phrase] controls] (control-row nn doc f w phrase))))))
 
@@ -763,12 +805,15 @@
             [v c d st t] (cond (nil? goal) [:fail :unlisted "a print of a unit LIST does not hold" nil nil]
                                (nil? src) [:fail :source (str "the source " p " not read") nil nil]
                                :else (judge-ir tbl ds id input src goal))
+            ;; the kept file is judged too: the text the evaluator reads (queue 797d); without CORE-DIR, as it would be written
+            fp (when (and t (= v :pass)) (try (file-problem t (when core-dir (str core-dir "/" id ".core"))) (catch Throwable e (str "file: " (msg e)))))
+            [v c d] (if fp [:fail :core fp] [v c d])
             ms (quot (- (System/nanoTime) t0) 1000000)]
         (swap! tot update v (fnil inc 0))
         (when (not= v :pass) (swap! cls update [v c] (fnil inc 0)))
         (when st (swap! cen #(merge-with + % st)))
         (when (= v :fail) (println (str "   FAIL " id ": " d)))
-        (when (and core-dir t) (spit-text (str core-dir "/" id ".core") t))
+        (when (and core-dir t (not= v :pass)) (spit-bytes (str core-dir "/" id ".core") (utf8 (escape-lone t))))
         (.append sb (str id "\t" (name v) "\t" (name c) "\t" ms "\t" (str/replace (str d) #"[\t\n]" " ") "\n"))))
     (spit-text out (str sb))
     (spit-text (str out ".census") (apply str (for [[nn c] (sort-by (comp - val) @cen)] (str nn "\t" c "\t" (if (contains? ds nn) "defined" "new") "\n"))))
