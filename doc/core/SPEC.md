@@ -1657,7 +1657,8 @@ unchanged. The rungs, top down:
   with an operand of an effect, a call, `++`, `--` or an assignment, is refused on both sides since 777's M2, ci's
   `asm-effects?` reading the statement's tokens, c2r's `c-effect?` its operands' forms, a superset. With no optimizer, the
   check-time judge sees nothing of a barrier: a `memory` clobber or a `"+r"` operand constrains an optimizing compiler's
-  reordering (a spin loop on a flag a handler sets), which c2r's print drops (no `compiler_fence`, no `black_box`: 670-D51);
+  reordering (a spin loop on a flag a handler sets), which c2r's print drops (no `compiler_fence`, no `black_box`: 670-D51,
+  confirmed by the user, 2026-12-18);
   rustc -O's behaviour there is the oracle tier's, 777's L4), a call of setjmp or its kin (Rust has no sound setjmp; the kernel has none), a frame builtin other than
   `__builtin_alloca` (`__builtin_frame_address`, `__builtin_return_address`, `__builtin_apply*`, `__builtin_va_arg_pack`;
   alloca is printed since queue 767, §15.3), a VLA (cstruct keeps its length as the declaration's C form and its `sizeof` a
@@ -2233,6 +2234,14 @@ What is not shared: Go's and Rust's types and names, crt's accessors and wide va
 Ruled by the user, 2026-12-16: K2-Q1 (a), rust-front judges, rustc 1.99.1 in the oracle tier only, a program the route cannot
 run classed `c2r-judge-gap` with its gap and never passed; K2-Q2 to Q12 each as recommended, as taken at 30739e161. The options
 stay below as they were put.
+
+Queue 753's and 767's decisions, 670-D46 to D54, each taken on its recommended option, confirmed by the user, 2026-12-18: D46 a
+nested function's address counted taken anywhere in the unit, a capturing one whose address leaves by return or atexit refused
+(since 777's M5 `c2r-escape`); D47 a nested name clashing with a file-scope name not yet; D48 a local named as a module static
+printed `c2r_l_NAME`; D49 one fixed precedence of the refusal causes; D50 a `null_call` arm in the computed goto's dispatch; D51
+an empty-template asm printed as nothing, no `compiler_fence`; D52 alloca as `c2r_rt`'s scoped allocator, released at every
+exit; D53 c2r applying the default argument promotions; D54 the classes left out (VLA, the wide types, setjmp, the other frame
+builtins) staying refused.
 
 1. **K2-Q1, the judge.** (a) rust-front's route (Arbace's own Rust: front, MIR, codegen, rsi's lowering, ci with musl) with no
    record, std-linked, overflow checks on, as §15.5's judges 3 and 4, widened by G1-G7 (rust-front's work, not c2r's); rustc
