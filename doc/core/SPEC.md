@@ -2372,3 +2372,18 @@ test/core/c2r-divergences.edn).
     cgo-sample's, shared; its other checks lost); (c) the row left differing, c2r-sample failing; (d) refused at the raise
     when a format prints `%p` (a format is not always a constant). *Recommended and taken: (a)*; its price, a real difference
     in a number printed as `%#lx` with 8 or more digits is classed `c2r-address` and not `differs`, still never a pass.
+
+### 15.12 K3: the brief (queue 804)
+
+K3 (doc/KERNEL-DEMO-SURVEY.md §8: the ladder, the first ten TUs in Rust booting to the same transcript) on c2r's core passes:
+doc/core/K3-BRIEF.md. It holds the boot path in Linux 7.3.8's pinned tree, the raise-only measurement of 22 TUs on that path
+under an approximate configuration (2026-12-18), and the slices with their sizes (K3-S0 to S7). It also holds the decisions
+K3-D1 to D8 (nothing taken) and the questions K3-Q1 to Q11 for the demo's tree. Nothing is built.
+
+The measurement found four gaps in Arbace's general GNU C:
+
+- three in repr/c's preprocessor: GNU's comma paste with a named variadic parameter, `,##` with no space before it, and
+  `_Pragma` of a macro-expanded operand;
+- one in the checker: a packed enum's size is 4, not gcc's 1. This is a layout bug that c2r's layout lines would carry.
+
+The note's §3.1 has their places.
