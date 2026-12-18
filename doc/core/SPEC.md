@@ -4963,6 +4963,7 @@ live-frame, and three controls of its own, each found and each moving a test's v
 | arbace.datafy | 4, 0 | 3, 2 | 11 | 1,069 (1,009 + 60 + 0) | 1,069 | no test file upstream | 7 of 7, live-frame found | 3 of 3 |
 | arbace.core.reducers | 27, 3 (new-instance: reducer, folder, deftype Cat) | 25, 1 | 30 | 17,940 (14,608 + 0 + 3,332) | 17,940 | 8 tests, 18 pass (record 9, 19, 0, 0 less test-closed-over-clearing, left out: class retention), the same | 7 of 7, live-frame found | 3 of 3 |
 | arbace.repl | 15, 2 (reflective-field: source-fn, pst) | 15, 0 | 15 | 525 (437 + 88 + 0) | 525 | 7 tests, 22 pass (record 7, 22, 0, 0), the same | 7 of 7, live-frame found | 3 of 3 |
+| arbace.xml | 16, 0 | 16, 0 | 16 | 1,269 (1,217 + 52 + 0) | 1,269 | not run here: upstream's clojure_xml.clj (1 test) parses, class host-lacks | 7 of 7, live-frame found | 3 of 3 |
 
 - **arbace.data** (its target `diff` in the loop probes): the two protocols' extensions (`extend` of nil and Object,
   `extend-protocol` of Set, List, Map) are the run's effects on its own protocols, probed implementation by implementation
@@ -5010,6 +5011,15 @@ live-frame, and three controls of its own, each found and each moving a test's v
   test run makes some: test-dynamic-ns): its printed blocks are compared as a set (CR9-47). Its controls: doc's special names
   `{catch try}` made `{catch do}` (1; test-doc), apropos' string match contains made contentEquals (9; test-apropos), dir's
   expansion's println made print (32; test-dir).
+- **arbace.xml** (its target `emit-element`): the tools' host has no `javax.xml.parsers` (stage 0's build: "SAXParserFactory.newInstance
+  is not in the Go build"), so every parse raises that UnsupportedOperationException on both sides, equal but empty: the
+  content handler's proxy, parse and the safe parser's features are lowered and loaded but not exercised here, and upstream's
+  clojure_xml.clj (CLJ-2611, 1 test, 1 pass on the suite's build, which has the parsers) errs on both sides: no pin, class
+  `host-lacks`; the main host's suite judges it. A var declared and never bound (`*stack*`, `*current*`, `*state*`, `*sb*`)
+  is now unbound on the core's side as on c2j's (the check read the runtime var's raw root, an Unbound object). Its extra
+  probes (`xml-probes`): eleven documents parsed both ways, elements and strings emitted (plain maps: a struct map made by one
+  side's `element` is no struct of the other's). Its controls: emit-element's println of a string made print (18), (name (:tag
+  e)) made (str (:tag e)) (58), an attribute's opening quote =' made =" (4).
 
 ### 21.15 Decisions phase 4 adds (CR9-42 on), not taken: what is built carries the recommended option
 

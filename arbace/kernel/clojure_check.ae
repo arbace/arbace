@@ -360,6 +360,10 @@
    [["catch-as-do" "doc's special names: catch's doc made do's" ":datum \"{& fn, catch try, finally try}\"" ":datum \"{& fn, catch do, finally try}\""]
     ["contains-equals" "apropos' match of a string: contains made contentEquals" ":member \"java.lang.String/contains\"" ":member \"java.lang.String/contentEquals\""]
     ["dir-print" "dir's expansion's println made print (the unit's second println; the first is source's)" ":datum \"arbace.core/println\"" ":datum \"arbace.core/print\"" 1]]
+   "arbace.xml"
+   [["text-print" "emit-element's println of a string made print" "{:name \"arbace.core/println\"}" "{:name \"arbace.core/print\"}"]
+    ["tag-name-str" "emit-element's (name (:tag e)) made (str (:tag e))" "{:name \"arbace.core/name\"}" "{:name \"arbace.core/str\"}"]
+    ["attr-quote" "an attribute's opening quote =' made =\\\" (doseq's unchunked arm, a map's seq)" ":datum \"\\\"='\\\"\"" ":datum \"\\\"=\\\\\\\"\\\"\"" 1]]
    "arbace.walk"
    [["pre-post-swapped" "prewalk's and postwalk's roots swapped" [":name \"arbace.walk/prewalk\"" ":name \"arbace.walk/postwalk\""]]
     ["record-test" "walk's IRecord test made IMapEntry" "{:class \"arbace.lang.IRecord\"}" "{:class \"arbace.lang.IMapEntry\"}"]
@@ -492,7 +496,8 @@
                    nil
                    (catch Throwable e e))
           ;; the globals' values before the runtime's are put back (a dynamic global is the runtime's var, CR9-37)
-          gs (into {} (for [[nm ^arbace.lang.Var v] (:globals lu)] [nm (.getRawRoot v)]))
+          ;; a var declared and never bound (arbace.xml's *stack*) unbound, as c2j's (root-of)
+          gs (into {} (for [[nm ^arbace.lang.Var v] (:globals lu)] [nm (root-of v)]))
           eff (capture! snap)]
       (when err (throw err))
       (.flush w)
@@ -786,8 +791,28 @@
       (for [x [#"^defmacro$" #"def.acr." "efmac" 'reduce-kv "nothing-has-this-name" #"^ns-"]] [(str r "apropos") [x]])
       (for [x ['arbace.edn 'arbace.zip 'arbace.repl 'arbace.string 'no-such 'str]] [(str r "dir-fn") [x]]))))
 
+(defn- xml-probes
+  "arbace.xml's documents, well formed and not (attributes, text, nested and empty elements, entities, a DTD of its own, an
+  external entity of a file the check makes), parsed from a fresh stream by parse and by parse with startparse-sax (the tools'
+  host has no javax.xml.parsers: both sides raise its UnsupportedOperationException); elements and strings emitted."
+  []
+  (let [x "arbace.xml/"
+        texts ["<a/>" "<a k='v' l=\"w\">t<b/>u<c>d</c></a>" "<?xml version='1.0'?><r>  <s> x </s>\n</r>" "<a>&lt;&amp;&#65;</a>"
+               "<a><![CDATA[<x>]]></a><!-- c -->" "<a>" "" "<a></b>" "<!DOCTYPE a [<!ENTITY e 'ee'>]><a>&e;</a>"
+               "<!DOCTYPE a [<!ENTITY x SYSTEM 'xxe.txt'>]><a>&x;</a>" "<n:a xmlns:n='u'><n:b/></n:a>"]
+        in (fn [^String t] (fresh (str "xml " t) #(do (spit "xxe.txt" "outside") (java.io.ByteArrayInputStream. (.getBytes t "UTF-8")))))
+        unsafe (deref (find-var 'arbace.xml/startparse-sax))
+        ;; plain maps: a struct map made by one side's element is no struct of the other's (its accessors refuse it)
+        es [{:tag :a} {:tag :a :attrs {:k "v"} :content ["t" {:tag :b}]} "text" {:tag :x :content []} {:tag :y :attrs {} :content nil}
+            {:tag :s :attrs {:q "1" :r "x'y"} :content ["c" {:tag :t :content ["d"]}]}]]
+    (concat
+      (for [t texts] [(str x "parse") [(in t)]])
+      (for [t texts] [(str x "parse") [(in t) unsafe]])
+      (for [e es nm ["emit" "emit-element" "tag" "attrs" "content"]] [(str x nm) [e]]))))
+
 (defn- extra-probes [ns-sym]
   (case (str ns-sym)
+    "arbace.xml" (xml-probes)
     "arbace.repl" (repl-probes)
     "arbace.datafy" (datafy-probes)
     "arbace.edn" (edn-probes)
@@ -845,6 +870,7 @@
    "arbace.edn" ["arbace.edn/read-string" (fn [t i] (t (str "[" i " {:k " i "}]")))]
    "arbace.datafy" ["arbace.datafy/datafy" (fn [t i] (let [v (t (atom i))] [v (meta v)]))]
    "arbace.core.reducers" ["arbace.core.reducers/reduce" (fn [t i] (t + i (range (inc i))))]
+   "arbace.xml" ["arbace.xml/emit-element" (fn [t i] (with-out-str (t {:tag (keyword (str "e" i)) :attrs {:i i}})))]
    "arbace.repl" ["arbace.repl/demunge" (fn [t i] (t (str "arbace.core$fn__" i "$x_QMARK_")))]})
 
 (defn- loop-unit
