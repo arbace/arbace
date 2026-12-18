@@ -21,6 +21,7 @@
   CGO_CENSUS_FNS=FILE writes a row per function: PROGRAM FUNCTION RUNG OPERATIONS CAUSES."
   (:require [arbace.kernel :as k]
             [arbace.kernel.cstruct :as cs]
+            [arbace.c.build :as build]
             [arbace.string :as str]
             [arbace.repr.c.host :as host])
   (:import (java.util HashMap ArrayList)))
@@ -194,7 +195,7 @@
           ops)))
 
 (defn- function-facts
-  "One function's facts: {:name :ops N :machine #{CAUSE} :p2 #{CAUSE} :p3 #{CAUSE} :callees #{NAME} :statics #{KEY}
+  "One function's facts: {:name :ops N :machine #{CAUSE} :p2 #{CAUSE} :p3 #{CAUSE} :asm-barrier BOOL :callees #{NAME} :statics #{KEY}
   :static-fates [[KEY FATE] ...] :params {SHAPE N} :helpers {HELPER N} :local-objects {[KIND CLASS] N}}."
   [defn-op recs tu skey]
   (let [a (attrs defn-op)
@@ -208,9 +209,10 @@
         calls (vec (for [[o] ops :when (#{"core.call" "core.builtin"} (oname o))] [(oname o) (callee o)]))
         machine (cond-> #{}
                   (has "core.form") (conj :unraised)
-                  (has "mach.asm") (conj :asm)
+                  ;; an asm statement but an empty template's (queue 803: the builder emits nothing for one, build/empty-asm?)
+                  (some (fn [[o]] (and (= "mach.asm" (oname o)) (not (build/empty-asm? (cs/undatum (:c.form (attrs o))))))) ops)
+                  (conj :asm)
                   (or (has "cf.indirect-br") (has "core.label-addr")) (conj :computed-goto)
-                  (:variadic ftype) (conj :variadic-definition)
                   (some (fn [[_ c]] (setjmp-names c)) calls) (conj :setjmp)
                   (some (fn [[n c]] (and (= n "core.builtin") (frame-builtins c))) calls) (conj :frame-builtin)
                   (some (fn [[o ps]] (and (#{"scf.case" "scf.default"} (oname o)) (not= "scf.switch" (oname (peek ps))))) ops)
@@ -221,6 +223,9 @@
         obj-fates (vec (for [[o kind t] objs] [o kind t (place-fate us (first (results o)))]))
         own (remove (fn [[_ kind]] (= kind :static)) obj-fates)
         p2 (cond-> (set (keep (fn [[_ _ _ f]] (fate-cause f)) own))
+             ;; a varargs definition's frame holds its arguments past its parameters (ci's VA area): P1 (queue 803; machine
+             ;; before)
+             (:variadic ftype) (conj :variadic-definition)
              (some (fn [[_ _ t]] (has-union? recs t)) own) (conj :union-object)
              (some (fn [[o]] (and (not (#{"place.local" "place.param"} (oname o)))
                                   (= :union (:k (un (:c.type (attrs o)))))
@@ -266,6 +271,8 @@
                                              (seq (results o)) (seq (.get us (first (results o)))))]
                       :assignment-as-value)))]
     {:name fname :ops (inc (count ops)) :machine machine :p2 p2 :p3 p3
+     ;; an asm statement of an empty template (no cause since queue 803; c2r refuses one still, K2's c2r-asm)
+     :asm-barrier (boolean (some (fn [[o]] (and (= "mach.asm" (oname o)) (build/empty-asm? (cs/undatum (:c.form (attrs o)))))) ops))
      :callees (set (keep (fn [[n c]] (when (= n "core.call") c)) calls))
      :statics (set (map first srefs)) :static-fates srefs
      :params params :helpers helpers
@@ -405,12 +412,13 @@
 
 (def raiser-ops
   "The operations arbace.kernel.cgo's plain tier translates (its op-value*, stmt-of, block-stmts and plain-fn cases, read at
-  2ca2bcaab, with core.builtin since b85f83730): every other operation sends its function to the machine tier."
+  2ca2bcaab, with core.builtin since b85f83730, core.va-arg and mach.asm (an empty template) since queue 803): every other
+  operation sends its function to the machine tier."
   '#{core.builtin unit.defn unit.directive type.tag type.layout core.lit core.enum-ref num.conv num.arith num.unary num.not num.cmp
      flat.offset flat.ptr-diff flat.addr flat.decay core.query core.init-list place.ref flat.deref place.index place.member
      place.arrow flat.string flat.load flat.store flat.update place.local place.param place.init core.call core.call-indirect
      scf.scope scf.if scf.for scf.switch scf.and scf.or scf.elvis scf.comma scf.yield core.return scf.break scf.continue
-     scf.case scf.default})
+     scf.case scf.default core.va-arg mach.asm})
 
 (defn- tclass
   "A C type's class for the coverage: s8 ... u64, f32, f64, bool, ptr, or its kind's name (an enumeration its compatible type)."

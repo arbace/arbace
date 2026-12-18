@@ -16,8 +16,10 @@
   variables where §14.4's static rule admits them, else crt's (G); a VLA no address leaves a Go slice in a function with no
   ci frame below it; a struct crossing into ci (an argument, a result, an adapter) as bytes in crt's memory, as ci passes
   one. Every plain function that takes t lowers the C stack as ci.Enter does (spDown, CR4b-Q11 (a)), so every frame is at
-  ci's address. Machine: varargs definitions, setjmp, goto into a block, a case in a nested block, unraised forms, and what
-  the raiser does not take yet (the reasons it records). ci's order of evaluation is kept: a call's arguments right to left
+  ci's address. A varargs definition (queue 803, CR4b-Q14) takes its arguments past its parameters as a Go ...ci.Arg and
+  gives them to ci.Enter, whose frame holds them in its VA area as ci's call does; its callers call it through ci. An asm
+  statement of an empty template, the only one the builder takes, is nothing (CR4b-Q15). Machine: setjmp, goto into a block,
+  a case in a nested block, unraised forms, and what the raiser does not take yet (the reasons it records). ci's order of evaluation is kept: a call's arguments right to left
   (CS31 (a)), a compound assignment's value before its place is read; Go's order is lexical elsewhere, as the node
   program's. Signed overflow wraps (Go's arithmetic); division by zero, the minimum by -1 and a float's conversion to an
   integer go through ci's functions (SDiv, UDiv, F2IConv), as the machine does; a float product added is rounded explicitly
@@ -844,7 +846,9 @@
   "A direct call of function name with argument values args (each already its parameter's type, or promoted): ci's order, the
   arguments right to left."
   [name args ret-g & [callee]]
-  (let [plain? (and name (contains? (:plain *ctx*) name))
+  (let [plain? (and name (contains? (:plain *ctx*) name)
+                     ;; a varargs definition is called through ci (its adapter), its arguments ci.Args (queue 803)
+                     (not (:variadic (get (:ftypes *ctx*) name))))
         id (when name (get (:fn-ids *ctx*) name))
         _ (when name (swap! *f* update :calls conj name))
         ;; through ci, a Go struct crosses as bytes in crt's memory (ci-agg-arg)
@@ -930,7 +934,11 @@
   another expression assigned to _)."
   [v]
   (if-not (:call? v)
-    (vec (:s v))
+    ;; a value bound to a temporary and then not used (__builtin_expect's z++, queue 803): the temporary given to _
+    (cond-> (vec (:s v))
+      (and (symbol? (:e v)) (::tmp (meta (:e v)))
+           (>= 1 (count (filter #(= (:e v) %) (tree-seq coll? seq (:s v))))))
+      (conj (list 'set! '_ (:e v))))
     (let [e (loop [e (:e v)] (if (and (seq? e) (#{'conv '.-I '.-F '.-W} (first e))) (recur (last e)) e))]
       (conj (vec (:s v))
             (if (and (seq? e) (symbol? (first e))
@@ -1151,12 +1159,44 @@
         (#{'int8 'uint8 'int16 'uint16 :bool} (:g v)) (conv v 'int32)
         :else v))
 
+(defn- va-place
+  "A va_list's place (queue 803): the unit gives va_start, va_arg and va_end the va_list loaded (flat.load's value, its place
+  kept beside it); a Go local, or crt memory at an address."
+  [v what]
+  (let [p (::place v)
+        ivs (concat (:idxs p) (keep (fn [[k x]] (when (= k :i) x)) (:path p)))]
+    (when-not (#{:local :mem :gelem :gv} (:place p)) (machine! what " of a va_list of no place"))
+    ;; an element or a member of a Go value (va_list aps[10], a.g): read and written in place, its indices of no effect
+    (when (some #(or (seq (:s %)) (:call? %)) ivs) (machine! what " of a va_list at an index of effects"))
+    p))
+
+(defn- va-next
+  "The va_list at place p advanced past a slot of size bytes (ci.VaArgAt's rule, rounded to 8): the slot's address, bound,
+  read and written once: in crt memory ci.VaArgAt itself, a Go local read into a temporary then advanced."
+  [p size]
+  (let [step (bit-and-not (+ (long size) 7) 7)]
+    (case (:place p)
+      :mem (let [a (:addr p)]
+             (bind (merge (merge-flags [a]) {:e (list 'ci/VaArgAt 'M (:e a) size) :g 'int64 :s (vec (:s a)) :mem? true :memw? true})))
+      (let [old (bind (assoc (place-read p) :reads #{}))]
+        (assoc old :s (conj (vec (:s old)) (place-write p (list '+ (:e old) step))) :writes #{(place-name p)} :memw? true :mem? true)))))
+
 (defn- builtin-value
   "A core.builtin's value, as the builder lowers the builtin; machine for one the plain tier does not take."
   [a ct vs]
   (let [nm (or (builtin-name a) (machine! "a builtin of no name"))
         g (when (and ct (not= :void (:k (chk/unq ct)))) (gtype ct))]
     (cond
+      ;; queue 803: va_start stores the frame's VA area into the va_list (the builder's vastart; its arguments past the
+      ;; second evaluated first), va_end evaluates its operand's place
+      (#{"__builtin_va_start" "__builtin_c23_va_start"} nm)
+      (let [v (first vs) p (va-place v nm) more (drop 2 vs)]
+        (when-not (:variadic @*f*) (machine! nm " outside a varargs definition"))
+        (merge (merge-flags (cons v more))
+               {:e nil :g nil :void true :mem? true :memw? true :call? false
+                :s (vec (concat (mapcat expr-stmt more) (:s v) [(place-write p '(conv int64 (.-VA fr)))]))}))
+      (= nm "__builtin_va_end")
+      (let [v (first vs)] (va-place v nm) {:e nil :g nil :void true :s (vec (:s v)) :mem? false :memw? false :call? false})
       (build/atomic-name nm) (let [v (atomic-value nm ct vs)]
                                  (if (or (:void v) (nil? g) (= g (:g v)) (and (= :bool (:g v)) (= :bool (:k (ctype ct))))) v (conv v g)))
       (#{"__builtin_inf" "__builtin_huge_val" "__builtin_infl" "__builtin_huge_vall" "__builtin_inff" "__builtin_huge_valf"} nm)
@@ -1246,6 +1286,19 @@
                     :mem (:addr p)
                     (machine! "an address-taken local")))
       flat.deref {:place :mem :addr (first vs) :ct ct :g (place-g ct)}
+      ;; va_arg (queue 803): the builder's vaarg, the va_list's pointer read and advanced once (ci.VaArgAt's, or a Go
+      ;; local's), the place of ct at the slot it held; an aggregate's slot its size, a scalar's at least 8 bytes, rounded to 8
+      core.va-arg (let [u (chk/unq ct)]
+                    (when (or (:vla u) (and (= :array (:k u)) (not (integer? (:n u))))) (machine! "va_arg of a type of variable size"))
+                    (let [size (if (#{:struct :union :array} (:k u)) (csize ct) (max 8 (long (csize ct))))
+                          p (va-place (first vs) "va_arg")]
+                      (if *used*
+                        {:place :mem :addr (va-next p size) :ct ct :g (place-g ct)}
+                        ;; va_arg(ap, T); for its effect alone: the va_list advanced, no slot named
+                        {:e nil :g nil :void true :mem? true :memw? true :call? false
+                         :s (case (:place p)
+                              :mem (let [a (:addr p)] (conj (vec (:s a)) (list 'ci/VaArgAt 'M (:e a) size)))
+                              [(place-write p (list '+ (:e (place-read p)) (bit-and-not (+ (long size) 7) 7)))])})))
       place.arrow (member-place {:place :mem :addr (first vs)} (:c.res a) ct)
       place.member (member-place (first vs) (:c.res a) ct)
       place.index (let [[x i] vs
@@ -1319,7 +1372,8 @@
                   (when-not (:place p) (machine! "a load of no place"))
                   (if-let [idx (and (fault? "static-crt") (:sname p) (get (:statics *ctx*) (:sname p)))]
                     (place-read {:place :mem :addr {:e (list 'aget 'G idx) :g 'int64 :s []} :ct (:ct p) :g (place-g (:ct p))})
-                    (place-read p)))
+                    ;; the place kept beside the value: va_start and va_arg write the va_list the unit gives them loaded
+                    (assoc (place-read p) ::place p)))
       flat.string (if-let [i (string-static a)] {:string i} {:no-static true})
       flat.decay (let [p (first vs)]
                    (cond
@@ -1356,7 +1410,7 @@
                           t (:e x)]
                       (merge x {:s (conj (vec (:s x)) (list 'when (list '< t 0) (list 'set! t (list '- t))))}))
                     (do
-                  (when (and (contains? (:plain *ctx*) nm) (not= (count vs) (count (:params ft))))
+                  (when (and (contains? (:plain *ctx*) nm) (not (:variadic ft)) (not= (count vs) (count (:params ft))))
                     (machine! "a call of " nm " with another number of arguments"))
                   (call-value nm (mapv #(if (= :bool (:g %)) (conv % 'int32) %) vs) rg))))
       flat.store (let [[p v] vs]
@@ -1755,7 +1809,16 @@
                    (let [falls (and (< i (dec n)) (not (terminating? st))
                                     (not (and (seq? (last (get-in clauses [i 1]))) false)))
                          ;; a clause that ended in break does not fall
-                         ended-break (let [[_ b] (nth groups i)] (and (seq b) (= 'scf.break (op-nm (last b)))))
+                         ;; (or in a block ending in break, case 1: { ...; break; }, or before a preprocessing
+                         ;; directive's marker, an #undef or an #include's end: queue 803)
+                         ended-break (let [[_ b] (nth groups i)]
+                                       (loop [b (vec b)]
+                                         (let [o (peek b)]
+                                           (cond (nil? o) false
+                                                 (= 'scf.break (op-nm o)) true
+                                                 (= 'unit.directive (op-nm o)) (recur (pop b))
+                                                 (= 'scf.scope (op-nm o)) (recur (region-ops (first (regions o))))
+                                                 :else false))))
                          st (if (and falls (not ended-break)) (conj st '(fallthrough)) st)]
                      (if (= 'scf.default (op-nm lab))
                        (with-meta (apply list 'default st) (when (has-break? st #{'break}) {::breaks true}))
@@ -1829,6 +1892,9 @@
     (case nm
       place.local nil
       place.init (let [[p v] vs] v)
+      ;; an empty asm template (queue 803): the builder emits nothing for it (build/empty-asm?, the only asm it takes), and
+      ;; the statements lower-asm made of its operands stand beside it in the unit
+      mach.asm (if (build/empty-asm? (cs/undatum (:c.form a))) [] (machine! "an asm statement of a template"))
       core.return (if-let [v (first vs)]
                     (let [g (:ret-g @*f*) v (rounded (conv v g)) [s [e]] (seqv [v])]
                       (conj s (list 'return e)))
@@ -1869,6 +1935,18 @@
       (core.call core.call-indirect flat.store flat.update core.builtin num.conv) (expr-stmt (op-value op vs))
       (machine! "a statement " nm))))
 
+(defn- unused-stmts
+  "The statements of a value no operation uses: expr-stmt's; a place's (an lvalue as a statement, `*f();`, lower-asm's
+  read-write operand) evaluated as the builder's effect evaluates it, its address computed and a scalar in crt memory read
+  (queue 803: the place's effects had been dropped)."
+  [v]
+  (if (:place v)
+    (case (:place v)
+      :mem (if (:g v) (let [r (place-read v)] (conj (vec (:s r)) (list 'set! '_ (:e r)))) (expr-stmt (:addr v)))
+      :gelem (vec (mapcat expr-stmt (:idxs v)))
+      [])
+    (expr-stmt v)))
+
 (defn- block-stmts
   "A block's operations as a flat statement list; vals receives each value (the one region yields stays there)."
   [ops ^HashMap vals uses]
@@ -1902,7 +1980,7 @@
           (let [v (binding [*used* true] (op-value op vs))]
             (.put vals r v)
             (.put ^HashMap (:last-vals @*f*) r v))
-          r (let [v (op-value op vs)] (doseq [s (expr-stmt v)] (.add out s)))
+          r (let [v (op-value op vs)] (doseq [s (unused-stmts v)] (.add out s)))
           :else (doseq [s (stmt-of op vs vals)] (.add out s)))))
     (swap! *f* assoc :cenv env0)
     (swap! *f* update :bdepth dec)
@@ -2128,18 +2206,23 @@
   [op]
   (let [{:keys [name t]} (defn-info op)
         ops (region-ops (first (regions op)))
-        _ (when (:variadic t) (machine! "a varargs definition"))
         ret (:ret t)
         ret-g (when-not (= :void (:k (chk/unq ret))) (value-g ret))
         all (ops-of ops)
         _ (nbit-uses! (#'census/walk op))
         refs (into {} (for [o all :when (and (= 'place.ref (op-nm o)) (seq (op-args o)))] [(first (op-res o)) (first (op-args o))]))
+        ;; a va_list loaded only for va_start or va_end is written there, not read (queue 803: Go's declared and not used)
+        va-set (set (for [o all :when (and (= 'core.builtin (op-nm o))
+                                           (#{"__builtin_va_start" "__builtin_c23_va_start" "__builtin_va_end"} (builtin-name (attrs o))))]
+                      (first (op-args o))))
         will-read (set (for [o all :when (#{'flat.load 'flat.update} (op-nm o))
+                             :when (not (and (= 'flat.load (op-nm o)) (va-set (first (op-res o)))))
                              :let [p (get refs (first (op-args o)))] :when p] p))
         ;; an aggregate's parts reached (an array decayed, a member): it is used; one only declared is not (Go refuses it)
         touched (set (for [o all :when (#{'flat.decay 'place.member 'place.index} (op-nm o))
                            :let [p (get refs (first (op-args o)))] :when p] p))]
     (binding [*f* (atom {:n 0 :vars {} :read #{} :calls #{} :names (set (keys (:gname *ctx*))) :ret-g ret-g
+                         :variadic (boolean (:variadic t))
                          :will-read will-read :touched touched :pending-decl {} :prologue [] :last-vals (HashMap.) :fname name :globals [] :statics #{}
                          :cenv {}
                          :fold-heads (let [ws (#'census/walk op)
@@ -2160,6 +2243,9 @@
       (swap! *f* update :names into (map (comp str :sym) (vals (:gvars *ctx*))))
       (swap! *f* update :names into (for [x (vals (:snames *ctx*)) k [:name :load :store]] (str (k x))))
       (frame-layout! op)
+      ;; a varargs definition (queue 803): its arguments past its parameters a Go ...ci.Arg, given to ci.Enter, whose frame
+      ;; holds them in its VA area as ci's call does (va_start's and va_arg's memory, ci's addresses)
+      (when (:variadic @*f*) (swap! *f* assoc :va-sym (fresh-name "va") :uses-t true))
       (let [params (vec (for [o ops :when (= 'place.param (op-nm o))]
                           (let [a (attrs o) ct (:c.type a) g (value-g ct) pv (first (op-res o))
                                 sym (fresh-name (go-name (str (:c.name a))))]
@@ -2187,10 +2273,11 @@
                 (machine! "a VLA in a nested block beside ci's frames (ci keeps it in the C stack)"))
             body (vla-downs body takes-t)
             body (cond
-                   (:frame @*f*)
-                   (into [(list ::decl (list 'values 'fr 'sp) (list 'ci/Enter 't (list 'aget 'F id) (symbol (str "CC" id)) nil))
-                          (list 'defer (list 'ci/Leave 't 'fr 'sp))
-                          (list ::decl 'base (list 'conv 'int64 '(.-Base fr)))]
+                   (or (:frame @*f*) (:variadic @*f*))
+                   (into (cond-> [(list ::decl (list 'values 'fr 'sp)
+                                        (list 'ci/Enter 't (list 'aget 'F id) (symbol (str "CC" id)) (:va-sym @*f*)))
+                                  (list 'defer (list 'ci/Leave 't 'fr 'sp))]
+                           (or (:frame @*f*) (:needs-base @*f*)) (conj (list ::decl 'base (list 'conv 'int64 '(.-Base fr)))))
                          (concat (:prologue @*f*) body))
                    ;; CR4b-Q11 (a): a function that takes t lowers the C stack as ci.Enter would, so that every frame below
                    ;; it is at ci's address
@@ -2213,20 +2300,22 @@
                 (binding [*out* *err*] (prn :undeclared name body)))
             f @*f*]
         {:name name :ret-g ret-g :params params :body body :calls (:calls f) :uses-t (:uses-t f) :globals (:globals f)
-         :frame (boolean (:frame f)) :folds (or (:folds f) 0)
+         :frame (boolean (or (:frame f) (:variadic f))) :folds (or (:folds f) 0) :va (:va-sym f)
          :param-gs (mapv #(:tag (meta %)) params) :f32 (= 'float32 ret-g)}))))
 
 (defn- go-func
   "The plain function's form, t first when it needs one."
-  [{:keys [name ret-g params body]} needs-t gname]
-  (let [ps (vec (concat (when needs-t [(with-meta 't {:tag '(* ci/Thread)})]) params))]
+  [{:keys [name ret-g params body va]} needs-t gname]
+  (let [ps (vec (concat (when needs-t [(with-meta 't {:tag '(* ci/Thread)})]) params
+                        ;; a varargs definition's arguments past its parameters (queue 803)
+                        (when va ['& (with-meta va {:tag '(slice ci/Arg)})])))]
     (apply list 'go/func (symbol gname) (if ret-g (with-meta ps {:tag ret-g}) ps) body)))
 
 (defn- adapter
   "cfID: the Native of the plain function's Func, its arguments read from ci's frame as cf2g's prologue reads them: a struct
   from the bytes at its argument's address (ci.Arg K m); a struct result written to the place the caller's hidden first
   argument gives, that address its result (build.ae's RetM convention)."
-  [{:keys [ret-g param-gs]} id needs-t gname]
+  [{:keys [ret-g param-gs va]} id needs-t gname]
   (let [sret (agg-named ret-g)
         args (for [[i g] (map-indexed vector param-gs) :let [i (if sret (inc i) i)]]
                (cond
@@ -2234,7 +2323,8 @@
                  (wide-g? g) (list 'argW 'args i (wt-of g))
                  (float-g? g) (let [e (list 'argF 'args i)] (if (= g 'float64) e (list 'conv g e)))
                  :else (let [e (list 'argI 'args i)] (if (= g 'int64) e (list 'conv g e)))))
-        call (apply list (symbol gname) (concat (when needs-t ['t]) args))
+        call (apply list (symbol gname) (concat (when needs-t ['t]) args
+                                                (when va [(list 'spread (list 'varArgs 'args (+ (count param-gs) (if sret 1 0))))])))
         body (cond (nil? ret-g) [call '(return (lit ci/Arg))]
                    (wide-g? ret-g) [(list 'return (list 'lit 'ci/Arg :K \w :W call))]
                    sret [(list (:store sret) '(argI args 0) call) '(return (lit ci/Arg :K \i :I (argI args 0)))]
@@ -2254,6 +2344,8 @@
              ^crt/Wide [^{:tag (slice ci/Arg)} args ^int i ^crt/WType wt] (when (> (len args) i) (return (.-W (aget args i))))
              (return (crt/WFromInt64 wt 0)))
 
+   '(go/func varArgs "varArgs is a compiled function's arguments past its first n (a varargs definition's ...), none when the caller\ngave no more.\n"
+             ^{:tag (slice ci/Arg)} [^{:tag (slice ci/Arg)} args ^int n] (when (> (len args) n) (return (subslice args n))) (return nil))
    '(go/func argM "argM is the address of the aggregate argument i of a compiled function's call (its bytes in crt's memory).\n"
              ^int64 [^{:tag (slice ci/Arg)} args ^int i] (when (> (len args) i) (return (conv int64 (.-Addr (aget args i))))) (return 0))
    '(go/func spDown "spDown lowers the thread's C stack pointer by n bytes, 16-aligned, as ci.Enter lowers it for a frame (CR4b-Q11):\nthe frames below a plain function are at ci's addresses. It gives the pointer spUp restores.\n"
@@ -2415,9 +2507,8 @@
                                            [(:name d) (try (plain-fn (:op d))
                                                            (catch arbace.lang.ExceptionInfo e
                                                              (if (:cgo/machine (ex-data e)) {:machine (.getMessage e)} (throw e))))]))))
-                    ;; a varargs definition is never plain (plain-fn): left out from the start, so that no caller is
-                    ;; refused in a first round for calling it as a plain function and then kept out
-                    plain (loop [plain (set (remove #(:variadic (get (:ftypes ctx) %)) names)) i 0]
+                    ;; a varargs definition is plain since queue 803, called through ci by every caller (call-value)
+                    plain (loop [plain (set names) i 0]
                             (let [r (try-all plain plain)
                                   ok (set (for [[n x] r :when (not (:machine x)) :when (contains? plain n)] n))]
                               (if (or (= ok plain) (> i 8)) ok (recur ok (inc i)))))]
@@ -2442,6 +2533,14 @@
                                     (when-let [[_ d] (re-matches #"CC([0-9]+)" (name (second f)))]
                                       (let [d (Long/parseLong d)] (and (contains? ids d) (not (:frame (r (ids d))))))))
                                []
+                               ;; a plain varargs definition's Code: its frame and Variadic, no Params, so that ci.Enter
+                               ;; takes every argument it is given as a variadic one (the fixed ones are Go values)
+                               (and (seq? f) (= 'go/var (first f)) (symbol? (second f))
+                                    (when-let [[_ d] (re-matches #"CC([0-9]+)" (name (second f)))]
+                                      (:va (r (ids (Long/parseLong d))))))
+                               (let [[_ _ [_ [_ _ & kvs]]] f
+                                     kv (apply hash-map kvs)]
+                                 [(list 'go/var (second f) (list 'addr (list 'lit 'ci/Code :FrameSize (:FrameSize kv) :Variadic true)))])
                                (and (seq? f) (= 'go/func (first f))
                                     (when-let [[_ d] (re-matches #"cf([0-9]+)" (name (second f)))] (contains? ids (Long/parseLong d))))
                                (let [id (Long/parseLong (subs (name (second f)) 2)) n (ids id) x (r n)]
