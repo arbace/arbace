@@ -1287,8 +1287,9 @@ conversion of the 80-bit format), the wide types of more than 128 bits (611) and
 
 - **Compares** (crt's `CmpOp` of x87's 80 bits and of binary128) inline: an operand whose exponent is all ones (an infinity
   or a NaN) is the operation's slow exit (its step); else each operand's sign-magnitude key (x87: the significand, then the
-  exponent; binary128: the high word without its sign) made a two's complement key by its sign, the keys compared by
-  `cmp`/`sbcs` (equality by `eor`/`orr`, so +0 = -0), the condition crt's.
+  exponent, at least 1 for a significand not 0 since §18.7; binary128: the high word without its sign) made a two's
+  complement key by its sign, the keys compared by `cmp`/`sbcs` (equality by `eor`/`orr`, so +0 = -0), the condition
+  crt's.
 - **The conversion to an integer** (crt's `Uint64` of an x87 value, its truncation, no flag) inline: the exponent rebased,
   outside (-64, 64) or a NaN or infinity 0 (crt's), the significand shifted, negated by the sign.
 - **Add, sub and mul** as native calls of the image's own routines (CR12-P25 (a)): crt's fast paths `xadd`, `xsub`,
@@ -1303,7 +1304,7 @@ conversion of the 80-bit format), the wide types of more than 128 bits (611) and
 - **The context** (CR12-P26): words 27 and 28 are the addresses of crt's `FFlags` and `RoundMode` (Go sets them at each
   `Run`); the context has 29 words on both ISAs.
 - **What stays the step.** Division (`ci/WDiv`) and the remainder, `_Float128`'s add, sub and mul (crt has no fast path
-  for binary128: its arithmetic is big.Int's, exact, CR12-P28), every slow path above.
+  for binary128: its arithmetic is big.Int's, exact, CR12-P31), every slow path above.
 - **native-sample.c's `ldops` and `ldround`**: long double's add, sub, mul, the compares and truncations in a loop, the
   halving of a value down to the last bits of the significand, zeros, an infinity, a NaN, an underflow and an overflow
   (the slow paths), each value's bits hashed by `ldh`; `ldround` (ctl `XL`) the rounding of two additions and a product. Both native, no static step but division's.
@@ -1437,3 +1438,41 @@ now an exit: its first runs are amd64's), and native-sample's new functions (`ld
 their wide operations are steps and `bigs`'s two yields copy exits). Owed: `bin/core-kernel native-sample` (the new rows
 `ldops` and `bigs` accept amd64's steps), `native --only LIST8`, `native --only TORTURE62` and `native --cstruct --corpus
 ci-run`, and `native-sample --isa amd64 --decode-only` (also checked here).
+
+### 18.7 Review 775's findings fixed (queue 737's author)
+
+Review 775 (a non-author's, of 737 merged with 756 at 68b9fea03) found no H and six M. Fixed here, on
+cr12-arm64-756-on-737-1218: M1, M5, M3 and M2, and L5 (§18.1 cited CR12-P28 for `_Float128`'s arithmetic; P31 is meant).
+M4 (crt's NaN results are the default NaN, an x87's the operand's) and M6 (ci's setjmp inside a loop restarts the loop)
+are left for a later task.
+
+- **A correction of 737's record (L6).** The queue's report said that a NaN or an infinity in the truncation to an integer
+  takes the slow exit; it does not: the inline code gives 0 there, as crt's `qtrunc` does and as §18.1 says.
+- **M1: native-sample's "control unsupported" on amd64.** With `--without bin --no-fallback` amd64 refuses every unit with a
+  wide operation by "the wide class on amd64 is its step" (CR12-A13) before any num.int: at 12:25:04 UTC, 36 refused, 10 of
+  them so (wmask127, ldround, fctl, ldops, bigs, bigq, ctl, ldh, wides, wbench). The row accepts exactly those refusals on
+  amd64 and names them; on arm64 it is as before.
+- **M5: the routines' rounding-mode test and FE_INEXACT.** `test/core/kernel/native-fenv.c`, built with musl (bin/ci's
+  fesetround, feclearexcept and fetestexcept are crt's RoundMode and FFlags) into native-fenv.nodes and native-fenv.core:
+  long double's add, sub and mul under the four modes, FE_INEXACT read after each, its status a hash of every value and
+  flag. native-sample runs it natively against the evaluator (12:28:20 UTC: status 59 both; main native, its 320 dynamic
+  num.int the slow paths of the three modes not to nearest and the divisions). Its controls, emit flags: `--x87-any-mode`
+  (the routines' RoundMode test left out: status 39 against 59, 12:28:24) and `--x87-no-inexact` (their FE_INEXACT left
+  out: 179 against 59, 12:28:27), each rejected by the judge.
+- **M3: x87 pseudo-denormals compared by their bits.** An x87 scales exponent 0 as exponent 1, so a pseudo-denormal (exponent
+  0, integer bit 1) equals the normal of exponent 1 with its significand. crt's `qmag` and the inline key now take
+  max(exponent, 1) for a significand not 0 (a denormal's order is unchanged; zero's key stays 0, so +0 = -0). Review 775's
+  ldt.c: `010 010` before (`pd == mn`, `pd5 > mn` false); at 12:26:29 UTC the new inline compare against the old crt
+  (flatrun not rebuilt) disagreed, native `100 001`, the evaluator `010 010`; after flatrun's rebuild with the new crt
+  (12:29:43), SAME at 12:30:15, `100 001`, as an x87. ldx.c changes in its two lines of pd5 against the minimum normal
+  (12:30:31, SAME). A Go test of crt's printed `qmag`/`Cmp`/`CmpOp` (10 orders, 6 compares, on the pinned go) passes with the
+  change and fails 9 ways without it (12:27:10, 12:27:21). No C record moves: the only pseudo-denormals in gcc 15.2's
+  testsuite are gcc.target/i386/builtin-issignaling-1.c's, which no record runs, and arithmetic never makes one. Stage 0
+  embeds the old crt: its evaluator (bin/ci, the oracle side's node programs) keeps the old order until the main host
+  rebuilds it; flatrun, built from the checkout, has the new.
+- **M2: a longjmp leaked the native calls' arena.** A step's longjmp is a Go panic that unwound coreflat's Run past its
+  restores of `arenaTop`; after about 12,000 a Go-entered Run had no native calls. Run now restores `arenaTop` to its base
+  in a `defer`. Review 775's sjx.c (60,000 longjmps out of natively called frames, then 2,000 calls through a refused
+  function): with 68b9fea03's coreflat (12:30:09 UTC) `mid` ran 17,659 calls as steps and `leaf2` was entered 16,000 times
+  from Go; with the defer (12:29:48) 1 and 1; the output the evaluator's in both.
+
