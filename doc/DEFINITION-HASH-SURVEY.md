@@ -270,7 +270,7 @@ One C program (vim's, 2.1-4.8 MB, 239,000-545,000 nodes) through 104 phases as o
 Content hashes were built beside the ids, Unison's way: SHA-256 of a node's form with every reference by its target's hash; cycles
 as Tarjan SCCs hashed as one unit, ordered by Weisfeiler-Lehman colour refinement so that nothing depends on file order (a first
 version broke ties by containment order, and two mutually pointing structs hashed differently in the two orders); equal nodes one
-hash. Measured over 103 snapshots: 3.5% of 26.1 M nodes distinct; a struct member's change moves **1,149 forms by content, 72 by
+hash. Measured over the 104 boundaries (the 103 snapshots for the store): 3.5% of 26.1 M nodes distinct; a struct member's change moves **1,149 forms by content, 72 by
 name** (the type cascade: struct, typedef, every user); hashing a version 85-210 ms. The store that won was **each top-level
 unit's own bytes with the stable ids, 10.3%** of the snapshots, against 21.9% for nodes by content hash: a form naming `buf_T` by
 id keeps its bytes when `buf_T` changes. Its recommendation, built: *keep the sequential ids; hash at a phase's end, as a key*,
@@ -282,7 +282,7 @@ exact); a key that is too fine (content) re-keys a fifth of the program, so the 
 
 Every definition identified by a hash of its syntax tree, names replaced by their referents' hashes; a mutually recursive cycle
 hashed as one unit, its members `#h.0`, `#h.1`; names are metadata of the codebase, so renaming is free, nothing is recompiled, and
-a dependency update is a propagation the tool performs (**to verify**: unison-lang.org, "The big idea"; the hash function SHA3-512).
+a dependency update is a refactoring the tool walks through with a todo list of the dependents, the codebase never broken midway (unison-lang.org/docs/the-big-idea/: "Each Unison definition is identified by a hash of its syntax tree", "names are just separately stored metadata that don't affect the function's hash", "512-bit SHA3 hashes", "a tidy todo list"; the page does not describe an update procedure beyond that, and the cycle form `#h.0` is not on it).
 Unison has no late binding to keep: an update makes new hashes for every dependent, which is exactly the content cascade of §2.5
 (p99 14,254 forms here). It shows identity by hash is coherent when the language is designed for it; Arbace's REPL, with vars
 rebound in place, is not.
@@ -291,7 +291,7 @@ rebound in place, is not.
 
 A module's interface file records a fingerprint (MD5) per exported declaration, and the module's usages: which names of which
 modules it used, at which fingerprints. A module recompiles only when something it used changed its fingerprint, not when its
-imports' bodies changed (**to verify**: GHC's commentary, "Recompilation avoidance"). The closest prior art to DHS4 (a): keys per
+imports' bodies changed (GHC User's Guide, "Separate compilation", recompilation checking, downloads.haskell.org/ghc/latest/docs/users_guide/separate_compilation.html: "a fingerprint (in fact an MD5 hash) of each interface file" and of each declaration, and the fingerprints of everything used at the last compile; GHC's commentary page, gitlab.haskell.org/ghc/ghc/-/wikis/commentary/compiler/recompilation-avoidance, was unreachable, Anubis "Access Denied"). The closest prior art to DHS4 (a): keys per
 definition over the *interface* a user reads, with the usage recorded per user. Unfoldings (inlinable bodies) are part of the
 interface, as Arbace's macros and speculation masks are.
 
@@ -299,20 +299,20 @@ interface, as Arbace's macros and speculation masks are.
 
 Definitions named by a `DefPathHash`, a hash of their path (crate, module, name, disambiguator), stable across edits and sessions;
 queries' results fingerprinted, a red/green marking over the dependency graph re-runs a query only when an input fingerprint moved,
-and a re-run whose result has the old fingerprint stops the propagation (**to verify**: rustc-dev-guide, "Incremental compilation in
-detail"). Both halves of go-whim's answer at industrial scale: stable ids for identity, fingerprints for keys, early cutoff.
+and a re-run whose result has the old fingerprint stops the propagation (rustc-dev-guide, "Incremental compilation in detail", rustc-dev-guide.rust-lang.org/queries/incremental-compilation-in-detail.html:
+a 128-bit fingerprint of each query result, hashed by stable equivalents such as `DefPath`s; the red-green marking `try_mark_green`; a re-evaluated node whose result is
+unchanged is green and its dependents are not recomputed; the page does not use the words "early cutoff"). The page says the keys of nodes are fingerprints of their query keys; the `DefPathHash` name is not on it. Both halves of go-whim's answer at industrial scale: stable ids for identity, fingerprints for keys, early cutoff.
 
 ### 3.5 Bazel and Nix
 
 - Bazel: an action's key is its command line, environment and its inputs' content digests; outputs go to a content-addressed
   store, so an action whose output did not change leaves its dependents' keys unchanged (early cutoff). For Java, dependents compile
-  against header jars (ijar, turbine), so a body change does not recompile them (**to verify**: bazel.build, "Remote caching";
-  `java_library`'s header compilation). That is the interface key of §2.2's linking, at the class's grain.
+  against header jars (ijar, turbine), so a body change does not recompile them (bazel.build/remote/caching: an action has "inputs, output names, a command line, and environment variables", results in an action cache (`/ac/`) and a content-addressable store (`/cas/`); the page states neither content digests as the key nor early cutoff. bazel.build/docs/bazel-and-java: `ijar` "remove[s] everything except call signatures", the resulting jars are "header jars", "used to improve the compilation incrementality"; the page's sentence on when dependents recompile was read only through a summary, and turbine is not described on it (only a toolchain option and "header compilation" in a feature list). **To verify**: the content-digest key, early cutoff and turbine.) That is the interface key of §2.2's linking, at the class's grain.
 - Nix: an input-addressed derivation is keyed by its inputs, transitively, so any change rebuilds every dependent; content-addressed
-  derivations (RFC 62, experimental) key a dependent by its inputs' outputs, which gives early cutoff (**to verify**: NixOS RFC 62).
+  derivations (RFC 62, experimental) key a dependent by its inputs' outputs, which gives early cutoff (NixOS RFC 62, github.com/NixOS/rfcs/blob/master/rfcs/0062-content-addressed-paths.md: an output id is `(hashModulo(drv), output)`; a dependent's input derivations are resolved to `Realisation(inDrv).path`, a mapping "intentionally not injective"; the RFC speaks of "substantial build cutoffs", not "early cutoff", and of "experimental support" behind the `ca-derivation` flag).
   The two are Arbace's `gate_key` (input-addressed, whole) and the per-unit store this survey proposes.
 - "Build systems à la carte" (Mokhov, Mitchell, Peyton Jones, ICFP 2018) names the parts: early cutoff, verifying traces (a task's
-  recorded inputs with their hashes, rerun only when one moved) and constructive traces (outputs fetched by key) (**to verify**).
+  recorded inputs with their hashes, rerun only when one moved) and constructive traces (outputs fetched by key) (**to verify**: the paper's text was not reachable; only that it appeared at ICFP 2018, as *Proc. ACM Program. Lang.* 2(ICFP), and that the journal version is JFP 30, e11, 2020, DOI 10.1017/S0956796820000088, cambridge.org and microsoft.com/en-us/research/publication/build-systems-a-la-carte/).
   DHS9's traces of the translator's definitions are verifying traces.
 
 ### 3.6 Clojure's AOT
@@ -320,8 +320,7 @@ detail"). Both halves of go-whim's answer at industrial scale: stable ids for id
 `compile` writes a class per fn (`ns$name`, inner fns `ns$name$fn__1234`) and a loader `ns__init` with the namespace's constants
 as `const__N` fields; the counter behind `fn__1234` is global to the process, so class names depend on load order; there is no
 incremental compile below the namespace. Direct linking (Clojure 1.8, `:direct-linking`) makes callers invoke the callee's class
-statically, so a callee recompiled alone breaks its callers until they recompile too (`^:redef` opts a var out) (**to verify**:
-clojure.org, "Direct Linking"). Arbace's F5 linking is guarded (the var's root is checked), so it stays correct at the REPL; but the
+statically, so a callee redefined alone is not seen by callers compiled with it until they are recompiled; `^:redef` and `^:dynamic` vars are never direct linked (clojure.org/reference/compilation, "Direct Linking": "var redefinitions will not be seen by code that has been compiled with direct linking"; "As of Clojure 1.8, the Clojure core library itself is compiled with direct linking"; flag `-Dclojure.compiler.direct-linking=true`). Arbace's F5 linking is guarded (the var's root is checked), so it stays correct at the REPL; but the
 emitted bytes depend on the callee all the same.
 
 ### 3.7 Arbace's own
@@ -619,7 +618,10 @@ DH4 is independent and the cheapest (DHS11).
 - arbace-2026's history, tag `arbace-2026-final`, read in `/root/arbace-mac.git`: the 45 sampled commits from `675ccd435` to
   `ed9f51f55` (the list in `.tmp/keep/dhs-1218/hist/commits.txt`), and this repository's `fe3ceb8ab`, `f6a3d21d3`,
   `23a2e5f32`, `471358935`, `056b623e4`.
-- Prior art not fetched (each marked **to verify** where cited): Unison (unison-lang.org, "The big idea"); GHC's commentary,
-  "Recompilation avoidance"; the rustc dev guide, "Incremental compilation in detail"; Bazel's remote caching and Java header
-  compilation; NixOS RFC 62 (content-addressed derivations); Mokhov, Mitchell and Peyton Jones, "Build systems à la carte" (ICFP
-  2018); clojure.org, "Direct Linking".
+- Prior art, fetched 2026-12-18 (§3 cites each): unison-lang.org/docs/the-big-idea/; GHC User's Guide, separate_compilation.html;
+  rustc-dev-guide.rust-lang.org/queries/incremental-compilation-in-detail.html; bazel.build/remote/caching and
+  bazel.build/docs/bazel-and-java; github.com/NixOS/rfcs, rfcs/0062-content-addressed-paths.md; clojure.org/reference/compilation.
+  Unreachable: gitlab.haskell.org/ghc/ghc/-/wikis/commentary/compiler/recompilation-avoidance (Anubis "Access Denied", also with
+  `.md`); the text of "Build systems à la carte" (the PDF at microsoft.com/en-us/research/uploads/prod/2018/03/build-systems.pdf
+  came as an unreadable stream, dl.acm.org/doi/10.1145/3236774 answered 403, the journal pages do not carry the terms): still
+  **to verify**, with Bazel's turbine, content-digest keys and early cutoff.
