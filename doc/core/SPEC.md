@@ -1649,7 +1649,8 @@ unchanged. The rungs, top down:
   `core.form` (unraised), `mach.asm` with a non-empty template (an empty one, an optimization barrier, prints as nothing: the
   refinement §14.6 names), a call of setjmp or its kin (Rust has no sound setjmp; the kernel has none), a frame builtin
   (`__builtin_alloca`, `__builtin_frame_address`, `__builtin_return_address`, `__builtin_apply*`), a VLA (until `c2r_rt` has a
-  scoped allocator), and the wide types Rust lacks (§15.3). **K2-Q4, taken.**
+  scoped allocator), the wide types Rust lacks (§15.3), and a GNU nested function needing a frame per activation of its
+  enclosing function or jumping to its label (`c2r-nested`, §15.3's nested functions). **K2-Q4, taken.**
 - **Rungs to come, by call graph** (§14.4's, unchanged in their rules, now with Rust's types): a pointer parameter only indexed
   is `&[T]` or `&mut [T]`, one only dereferenced `&T`, `&mut T` or a result, one only used by `->` a reference to the struct.
   Rust adds a condition Go does not need: **the borrow rules**. A reference argument must be made at the call (`&mut x`), used
@@ -1810,7 +1811,8 @@ no hoisting into statements as Go needs.
     structured first, since Rust's `return`, `break 'l` and `continue 'l` (and tier 1's `break 'go_L`) stand in a block
     expression as C's do. It is printed on D only when that fails, and its row gives the rung it is printed on.
   - *Not printed.* A goto to a label of an enclosing function (GNU's nonlocal goto from a nested function, pr51447's `bar`: a
-    jump out of a frame, as longjmp's) and a case inside a statement expression are not yet. A nested function's labels and
+    jump out of a frame, as longjmp's) is refused, `c2r-nested` (queue 753); a case inside a statement expression is not yet
+    (ci's checker refuses it since queue 680, as gcc). A nested function's labels and
     gotos are its own, not its enclosing function's states.
   - *ci and jumps out of statement expressions.* Until queue 680 ci's run, the judge's reference, dropped a jump out of a
     statement expression: `return`, `continue` and `goto` there went on with the statement expression's slot, its stale value
@@ -1859,6 +1861,28 @@ no hoisting into statements as Go needs.
     f64`, a constant suffixed (`2.5f64`); rustc refuses a missing cast (E0617, G15), as the front does, the control
     `va-promote`. A struct passed to `...` stays not yet (VaList cannot read it back).
   - Fixture: test/core/kernel/c2r-variadic.c.
+- **GNU's nested functions** (queue 753; c2r's `nested-frames`). gcc reaches an enclosing function's frame from a nested one
+  through the static chain, and a nested function's address is a trampoline built on the stack per activation. Rust has
+  neither (a fn pointer carries no environment, a closure that captures is no `extern "C" fn`), so:
+  - *The function.* A nested function is a function of the module under its C name, printed as any other (a nested
+    definition in its enclosing function's body prints nothing there); calls by name and its address (`Some(f2)`, an `unsafe
+    extern "C" fn`) are as for any function. Its labels and states are its own (§15.3's dispatch tier).
+  - *The objects it names.* A local or parameter of an enclosing function that a nested function names (a value of the
+    enclosing tree used inside the nested function, by the unit's operands) is a `static mut` of the module, named
+    `OWNER_NAME` (unique, `_` suffixed), zero at first and set where C initializes it (`(&raw mut S).write(v)`, a local of a loop
+    body on every pass); every use, the owner's included, is the static's (§15.3's static mut spelling). A parameter keeps its
+    Rust parameter, the static set from it at the function's head.
+  - *The rule.* One static stands for the owner's one live frame, which holds when the owner is never active twice: no path
+    of the call graph leads from the owner back to it. The graph is census's callees (an enclosing function's include its
+    nested ones'), a call through a pointer and a call of a function not the unit's (musl's qsort calls its comparator) each
+    reaching every function of the unit whose address is taken. The check is the unit's alone.
+  - *Refused* (`c2r-nested`): an owner that may be active twice (a frame per activation is gcc's trampoline), and a goto to
+    an enclosing function's label (a jump out of a frame). *Not yet:* a block-scope static or an over-aligned object
+    (`:talign`, `:dalign`) named by a nested function, a value other than a local or parameter, and a nested function's name
+    defined twice in the unit.
+  - Fixtures: test/core/kernel/c2r-nested.c (every shape: a captured local written through a pointer to a nested function
+    called back, a loop body's local, a parameter, a struct and an array, two levels, qsort's comparator, no capture, a nested
+    function's block static, a computed goto through the owner's label pointer) and c2r-nested-reentered.c (refused).
 
 ### 15.4 The runtime and the memory
 
