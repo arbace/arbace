@@ -4961,6 +4961,7 @@ live-frame, and three controls of its own, each found and each moving a test's v
 | arbace.zip | 29, 0 | 28, 0 | 28 | 6,029 (4,973 + 1,056 + 0) | 6,029 | no test file (upstream's clojure_zip.clj has no test) | 7 of 7, live-frame found | 3 of 3 |
 | arbace.edn | 2, 0 | 2, 0 | 2 | 1,315 (785 + 530 + 0) | 1,315 | no test file (upstream's edn.clj is generative, test.generative's) | 7 of 7, live-frame found | 3 of 3 |
 | arbace.datafy | 4, 0 | 3, 2 | 11 | 1,069 (1,009 + 60 + 0) | 1,069 | no test file upstream | 7 of 7, live-frame found | 3 of 3 |
+| arbace.core.reducers | 27, 3 (new-instance: reducer, folder, deftype Cat) | 25, 1 | 30 | 17,940 (14,608 + 0 + 3,332) | 17,940 | 8 tests, 18 pass (record 9, 19, 0, 0 less test-closed-over-clearing, left out: class retention), the same | 7 of 7, live-frame found | 3 of 3 |
 
 - **arbace.data** (its target `diff` in the loop probes): the two protocols' extensions (`extend` of nil and Object,
   `extend-protocol` of Set, List, Map) are the run's effects on its own protocols, probed implementation by implementation
@@ -4983,6 +4984,18 @@ live-frame, and three controls of its own, each found and each moving a test's v
   for the probes and arbace.edn's, classes (reflected through arbace.reflect, which it requires at run time), each datafied;
   nav over collections, keys and values. Its controls: the metadata key ::obj made ::object (8), an IRef's deref made identity
   (31), sortmap's sorted-map made hash-map (10).
+- **arbace.core.reducers** (its target `reduce`): three forms refused, class `new-instance` (reducer's and folder's reify, the
+  deftype Cat: CR9-9's classes are not lowered yet); their vars stay the runtime's (c2j's), so the core's map, filter, take, ...
+  hand their closures to c2j's reify, which calls them. A reducible is no collection: its text is now its class and what it
+  reduces to (`into []`, CR9-45), so the probes see the core's transformers at work. Upstream's reducers.clj needs
+  test.generative and data.generators, which the tools' host lacks: the check gives them as stubs (CR9-43). Its
+  test-closed-over-clearing is left out by name on both sides, class `retention` (CR9-44): it reduces `(range 1e8)`, a
+  Range that keeps its chunks, through r/map; the core's xf closure keeps r/map's frame, its `coll` (CR9-39 (b): the live frame
+  outside a loop), so the range's head stays reachable while the reduction runs: 490 MB more than c2j's live at the peak over
+  8e6 elements (a GC'd sample every 2e6), the check out of memory at 1e8 (6 GiB). The recorder of the test files' calls now
+  keys an argument whose text throws (test-mapcat-obeys-reduced's lazy seq) by its identity. Its controls: reduce's
+  java.util.Map test made java.util.List (3,340 probes; 3 tests), mapcat's reduced? test of a value made a truth test (7;
+  test-mapcat), take's counter (atom n) made (volatile! n) (191; test-mapcat-obeys-reduced).
 
 ### 21.15 Decisions phase 4 adds (CR9-42 on), not taken: what is built carries the recommended option
 
@@ -4993,6 +5006,30 @@ live-frame, and three controls of its own, each found and each moving a test's v
 - (b) The process's stdin: a probe could block on a terminal or consume a pipe's input meant for another, and its outcome
   depends on how the check was started.
 - *Recommended: (a).* No outcome of the twelve earlier namespaces moves (none reads `*in*`).
+
+**DECISION CR9-43: a test file's libraries the tools' host lacks (test.generative, data.generators).**
+- (a) **Stubs of the check's own:** `defspec` defines nothing and a generator is a fn no deftest calls; a spec is no deftest
+  (the suite runs the specs in a phase of their own) and a record counts deftests, so the file's deftests run as upstream's.
+- (b) The libraries' jars by pin, translated by repr/clojure as bin/clojure-tests does, and loaded: the specs' namespaces whole,
+  a fetch and a translation for each check.
+- (c) The test file left out (the grid alone judges the namespace).
+- *Recommended: (a)*; (b) if a spec is ever to be judged per side.
+
+**DECISION CR9-44: a test the core cannot pass for a reason of its own, known and measured.**
+- (a) **Left out by name on both sides, with its class** (the pin's `:left-out {NAME {:class :record}}`; the record's sums
+  less its record): reducers' test-closed-over-clearing, class `retention`, the first namespace whose run needs a closure to
+  hold less than its frame (CR9-20's and CR9-38's open (b), CR9-39 (c)).
+- (b) Explicit captures now (CR9-39 (c): a closure holds the values its regions use, not its maker's frame), in corejrt.ae and
+  the twin: the test would pass; a change to both evaluators and the twin's build (the main host's), beyond this phase.
+- (c) Run as it is: the check dies out of memory, every other verdict of the namespace lost with it.
+- *Recommended: (a) now*; (b) as its own queue, which takes the test back.
+
+**DECISION CR9-45: a reducible's text.**
+- (a) **Its class and what it reduces to** (`into []` of it; an exception's text when the reduction throws): a reducer or
+  folder (an object implementing `CollReduce` itself, never a collection) is judged by what it does.
+- (b) Its class alone (phase 3's `:else`): every reducers transformer's probe equal whatever its closure does (the controls on
+  take and mapcat found nothing).
+- *Recommended: (a).* No earlier namespace's outcome holds such an object.
 
 
 ## 22. CR11: the crops onto the core; Wasm's round trip (slice 1, queue 701) and evaluator (slice 2, queue 702)

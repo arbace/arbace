@@ -69,6 +69,8 @@
                                           (.getID (.getTimeZone ^java.util.Calendar v)))
     (or (instance? java.util.UUID v) (instance? java.io.File v) (instance? java.net.URL v) (instance? java.net.URI v))
     (str (.getName (class v)) " " (str v))
+    ;; a reducible no collection (arbace.core.reducers' reducer and folder, CR9-45): its class and what it reduces to
+    (instance? arbace.core.protocols.CollReduce v) (str (.getName (class v)) " reducing to " (canon (into [] v)))
     :else (.getName (class v))))
 
 (defn fresh
@@ -120,7 +122,10 @@
   (cond (fresh? a) [:fresh (::fresh (meta a))]
         (fn? a) [:fn (System/identityHashCode a)]
         (instance? Double a) [:d (Double/doubleToRawLongBits a)]
-        :else [:v (canon a)]))
+        ;; an argument whose text throws (a test file's lazy seq that throws past a point) by its identity
+        :else (try [:v (canon a)] (catch Throwable _ [:obj (System/identityHashCode a)]))))
+
+(defn- canon-arg [a] (try (canon a) (catch Throwable t (str "unprintable " (.getName (class a)) " (" (canon t) ")"))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the grids
@@ -191,8 +196,12 @@
     (dosync (commute @#'arbace.core/*loaded-libs* conj tns))
     tns))
 
+(def ^:dynamic *left-out*
+  "The tests a pin leaves out by name ({NS/NAME {:class :record}}, the pin's :left-out, CR9-44): neither side runs them."
+  {})
+
 (defn- run-tests-of
-  "Each test of namespace tns run alone: through arbace.test/test-vars (the namespace's fixtures), or, when the namespace has
+  "Each test of namespace tns run alone (but those *left-out* names): through arbace.test/test-vars (the namespace's fixtures), or, when the namespace has
   a test-ns-hook, the hook run with the other tests hidden (their :test taken away) (CR9-34). {NS/NAME {:test :pass :fail
   :error}} in order."
   [tns]
@@ -201,7 +210,7 @@
         init @(resolve 'arbace.test/*initial-report-counters*)
         out (resolve 'arbace.test/*test-out*)
         hook (get (ns-interns tns) 'test-ns-hook)
-        tests (vec (for [[s v] (ns-interns tns) :when (:test (meta v))] [s v]))]
+        tests (vec (for [[s v] (ns-interns tns) :when (and (:test (meta v)) (not (contains? *left-out* (str tns "/" s))))] [s v]))]
     (into (sorted-map)
           (for [[s v] tests]
             (let [c (ref init)
@@ -224,10 +233,24 @@
       (letfn [(rm [^java.io.File f] (when (.isDirectory f) (doseq [c (.listFiles f)] (rm c))) (.delete f))]
         (doseq [c (.listFiles d)] (rm c))))))
 
+(defn- generative-stubs!
+  "upstream's test.generative and data.generators (maven's jars, which bin/clojure-tests translates; the tools' host has
+  neither), as a test file's :require finds them: defspec defines nothing (a spec is no deftest: the suite runs the specs in
+  its phase of their own, a record counts deftests), a generator a fn no deftest calls (CR9-43)."
+  []
+  (when-not (find-ns 'clojure.test.generative)
+    (binding [*ns* (create-ns 'clojure.test.generative)]
+      (eval '(do (arbace.core/refer 'arbace.core) (defmacro defspec [& _] nil))))
+    (binding [*ns* (create-ns 'clojure.data.generators)]
+      (eval '(do (arbace.core/refer 'arbace.core)
+                 (defn uniform [& _] (throw (UnsupportedOperationException. "clojure.data.generators: the check's stub")))))))
+  (dosync (commute @#'arbace.core/*loaded-libs* into '[clojure.test.generative clojure.data.generators])))
+
 (defn- run-test-files
   "The test files loaded (their macros those of the roots in force) and their tests run: {NS/NAME verdict}."
   [tests]
   (clear-cwd!)
+  (generative-stubs!)
   (apply merge (sorted-map) (for [t tests] (run-tests-of (load-test-file t)))))
 
 (defn- with-values
@@ -316,6 +339,10 @@
    [["obj-key" "datafy's metadata key ::obj made ::object" ":datum \":arbace.datafy/obj\"" ":datum \":arbace.datafy/object\""]
     ["deref-identity" "an IRef's datafy: deref made identity" "{:name \"arbace.core/deref\"}" "{:name \"arbace.core/identity\"}"]
     ["sorted-hash" "sortmap's sorted-map made hash-map" "{:name \"arbace.core/sorted-map\"}" "{:name \"arbace.core/hash-map\"}"]]
+   "arbace.core.reducers"
+   [["map-as-list" "reduce's java.util.Map test made java.util.List (a list reduced as a map, by kv-reduce)" "{:class \"java.util.Map\"}" "{:class \"java.util.List\"}"]
+    ["reduced-truth" "mapcat's reduced? test of a value made a truth test (RT/isReduced made RT/booleanCast, its second)" ":member \"arbace.lang.RT/isReduced\"" ":member \"arbace.lang.RT/booleanCast\"" 1]
+    ["atom-volatile" "take's counter (atom n) made (volatile! n)" "{:name \"arbace.core/atom\"}" "{:name \"arbace.core/volatile!\"}"]]
    "arbace.walk"
    [["pre-post-swapped" "prewalk's and postwalk's roots swapped" [":name \"arbace.walk/prewalk\"" ":name \"arbace.walk/postwalk\""]]
     ["record-test" "walk's IRecord test made IMapEntry" "{:class \"arbace.lang.IRecord\"}" "{:class \"arbace.lang.IMapEntry\"}"]
@@ -752,7 +779,8 @@
    "arbace.data" ["arbace.data/diff" (fn [t i] (t {:a i :b [i 1]} {:a 0 :b [i 2]}))]
    "arbace.zip" ["arbace.zip/vector-zip" (fn [t i] (first (t [i [i 1]])))]
    "arbace.edn" ["arbace.edn/read-string" (fn [t i] (t (str "[" i " {:k " i "}]")))]
-   "arbace.datafy" ["arbace.datafy/datafy" (fn [t i] (let [v (t (atom i))] [v (meta v)]))]})
+   "arbace.datafy" ["arbace.datafy/datafy" (fn [t i] (let [v (t (atom i))] [v (meta v)]))]
+   "arbace.core.reducers" ["arbace.core.reducers/reduce" (fn [t i] (t + i (range (inc i))))]})
 
 (defn- loop-unit
   "The loop forms lowered in namespace ns-sym: one unit.clojure, a form each (its value the form's fn)."
@@ -780,7 +808,7 @@
   (try (let [lu (load t)] (binding [*ns* (the-ns ns-sym)] (mapv #(%) (:forms lu))))
        (catch Throwable e (str (.getName (class e)) ": " (.getMessage e)))))
 
-(defn check [root ns-sym test out pin & flags]
+(defn- check* [root ns-sym test out pin & flags]
   (let [t0 (System/currentTimeMillis)
         flags (set flags)
         tests (when-not (= test "-") (str/split test #","))
@@ -850,7 +878,7 @@
       (let [ls (str/split-lines (:printed core-run))]
         (println (str "        the core's run printed " (count ls) " lines (c2j's load prints them not: its vars were new), first: " (first ls)))))
     (spit (str out "/forms.txt") (apply str (for [nm order :let [[e d] (per nm [0 0])]] (str nm "\t" e " equal\t" d " different\n"))))
-    (spit (str out "/diffs.txt") (apply str (for [[nm a b args] diffs] (str nm " " (pr-str (mapv canon args)) "\n  c2j  " a "\n  core " b "\n"))))
+    (spit (str out "/diffs.txt") (apply str (for [[nm a b args] diffs] (str nm " " (pr-str (mapv canon-arg args)) "\n  c2j  " a "\n  core " b "\n"))))
     (when (seq stack)
       (println (str "        of them equal but for the stack they read (class stack, CR9-37): " (reduce + (vals stack)) " ("
                     (apply str (interpose ", " (for [[nm n] stack] (str nm " " n)))) ")")))
@@ -874,14 +902,18 @@
         (doseq [[tns rec] (map vector tnss recs)]
           (let [mine (into {} (filter #(.startsWith ^String (key %) (str tns "/")) tests-core))
                 got {:test (sum mine :test) :pass (sum mine :pass) :fail (sum mine :fail) :error (sum mine :error)}]
-            (say (= rec got) (str "the test file " tns "'s record " (pr-str rec) ": the core's " (if (= rec got) "the same" (pr-str got))))))))
+            (let [lo (for [[k v] *left-out* :when (.startsWith ^String k (str tns "/"))] [k v])
+                  want (apply merge-with - rec (map (comp :record second) lo))]
+              (doseq [[k v] lo] (println (str "        left out on both sides: " k " (class " (:class v) ", its record " (pr-str (:record v)) ", CR9-44)")))
+              (say (= want got) (str "the test file " tns "'s record " (pr-str rec) (when (seq lo) (str ", less the " (count lo) " left out, " (pr-str want)))
+                                     ": the core's " (if (= want got) "the same" (pr-str got)))))))))
     ;; the twin: its outcomes corejrt.ae's and the reference's, probe by probe; the test files' verdicts on its values
     (when twin
       (let [tk (diff-count probes core-out twin-out)
             tc (diff-count probes c2j-out twin-out)
             eq (fn [{:keys [per]}] (reduce + (map first (vals per))))]
         (spit (str out "/diffs-twin.txt")
-              (apply str (for [[nm a b args] (:diffs tc)] (str nm " " (pr-str (mapv canon args)) "\n  ref  " a "\n  twin " b "\n"))))
+              (apply str (for [[nm a b args] (:diffs tc)] (str nm " " (pr-str (mapv canon-arg args)) "\n  ref  " a "\n  twin " b "\n"))))
         (say (and (empty? (:diffs tk)) (= (set (keys (:per tk))) (set order)))
              (str "the twin: " (count (:per tk)) " targets, " (eq tk) " probes equal to corejrt.ae's, " (count (:diffs tk)) " different"))
         (doseq [[nm a b] (take 5 (:diffs tk))] (println (str "        " nm ": corejrt.ae " a ", twin " b)))
@@ -956,6 +988,11 @@
         (spit (str out "/speed.edn") (pr-str (assoc b :ns (str ns-sym) :probes (count probes))))))
     (println (str "core.clojure judge: " ns-sym ": " @fails " failed (" (- (System/currentTimeMillis) t0) " ms)"))
     (zero? @fails)))
+
+(defn check [root ns-sym test out pin & flags]
+  (let [pins (when-not (= pin "-") (str/split pin #","))]
+    (binding [*left-out* (apply merge {} (for [p pins] (:left-out (read-string (slurp p)))))]
+      (apply check* root ns-sym test out pin flags))))
 
 (defn -main [& args]
   (let [[cmd root ns test out pin & flags] args
