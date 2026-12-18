@@ -2365,7 +2365,8 @@ version. The dialects (CR6-P6): each core dialect named by its operations' prefi
 operations (§9); and the crops' forms, `java-forms`, `go-forms`, `c-forms` and `clojure`, whose versions have no table here and
 are raised by hand. A unit uses `kernel` and the prefix dialects of its operations' names (`mlir` for a name of no core
 prefix), and a managed unit its crop's (`scheme-dump`, `wasm-forms`, `ocaml-lambda`, `python-ir`, `haskell-stg`, `go-forms`,
-`clojure`, `java-forms`: the crop's forms its attributes hold, §16.14, CR6-P15); a crop's forms unit uses its crop's. **`bin/core-kernel enc dialects`** (and the default `enc` check) recomputes every
+`clojure`, `java-forms`: the crop's forms its attributes hold, §16.14, CR6-P15; `wasm-forms` is also CR10's attached reader's,
+queue 740's line: both are repr/wasm's items); a crop's forms unit uses its crop's. **`bin/core-kernel enc dialects`** (and the default `enc` check) recomputes every
 SHA-256 and fails when a table changed with its version unchanged, naming the new SHA-256; its control changes a definition and
 is refused.
 
@@ -2948,26 +2949,33 @@ namespaces (§21), Java's nests (§24), Wasm's modules (§22), OCaml's Lambda (�
 (§26) and Haskell's STG modules (§27). Each crop lowers a program into one core unit; `arbace.kernel.munits`
 (`arbace/kernel/munits.ae`) splits it into units, links them back, and judges the split through the `.aeb`. What is built
 carries each recommendation below (CR6-P13 to CR6-P22; the task named them from P11, which §16.13 already holds), **not
-taken**.
+taken**; CR6-P23 is taken as (b), and CR6-P24 to P28 (queue 763, after review 757) are taken as recommended.
 
 **The split** (`split`, `link`). A unit a top-level operation (CR6-D7 (a)), as CR4a's (§16.8), with these additions:
 
 - **Regions as units** (CR6-P14). An operation whose regions are its source's forms, `unit.clojure` (a top-level form a
   region) and `unit.java` (a method a region), is a *shell*, the operation without its `:regions`, and one unit a region,
   `(op [] unit.region [] :regions [R] :id 1)`; a region's name its method (`unit.java`'s `:methods`) or the var it sets
-  (`unit.global-set`'s `:name`).
+  (`unit.global-set`'s `:name`), else the multimethod's method it adds or the first var it sets at any depth (CR6-P26). An
+  operation of these without `:regions` (a namespace with no lowered form) is one unit, `[NAME BASE]` (review 757 M4).
 - **Bindings as units** (CR6-P19). An operation of one region of one block whose operations are a sequence of bindings, each
   its operations and then the `unit.global-set` that binds it by name, no value of one used by another (`unit.haskell`: a
   module's top-level bindings, measured: no value crosses two of them), is a shell and one unit a binding, `unit.region`
-  holding a block of the binding's operations (the block's header copied). A module where a value crosses two bindings stays
-  one unit (the control `slices-crossing`).
+  holding a block of the binding's operations (the block's header copied) and, as `:attrs {:data [...]}`, the shell's `:data`
+  entries its operations name (CR6-P27). A module where a value crosses two bindings stays one unit (the control
+  `slices-crossing`).
 - **Names** (CR6-P16): `[OP & PARTS]`, PARTS the attributes that say what the operation is of (`:sym`, `:kind`, `:name`,
   `:module`, `:index`, `:data`, `:elem`, `:func`, an `:item`'s or `:form`'s head and name, a `:header`'s `:file`), a region's
-  `[... :region KEY]`, a binding's `[... :slice NAME]`; a name met again `[NAME K]`.
+  `[... :region KEY]`, a binding's `[... :slice NAME]`; a Python code object's `[unit.python KIND QUALNAME]` (CR6-P24); a name
+  met again `[NAME K]`, K the first from 2 that no name holds.
 - **Per unit, from their least** (the bases in the link): its ids from 1 (CR6-D8 (a)); its value names `%N` from their least
   (CR6-P13: the lowerings number values program-wide, so one value more moved every later unit); for Clojure the process
-  counters of its closures' classes, `fn__N` (CR6-P17: c2j numbers them per process, so the same namespace lowered twice in
-  one process gave other units, 13 of 15 moved by a re-lowering alone); its source lines (CR6-P18): a map's `:line`, Python's
+  counters, RT's nextID (CR6-P17: c2j numbers them per process, so the same namespace lowered twice in one process gave other
+  units, 13 of 15 moved by a re-lowering alone): only where they stand, c2j's class names in `:class`, `:member` and `:desc`
+  (a `__N` ending a segment after a `$`: `ns$name$fn__N`) and the reader's gensyms `NAME__N__auto__` in a `:datum`'s text,
+  never another string (review 757 H1: a constant `"tag__1"` pinned the base and was stored as `"tag__0"`), their bases in
+  the counters' unit, not the link (CR6-P25); a Python code object's path of constants' indices (`:sym`, every `:code (sym
+  PATH.I)` it holds made `(sym .I)`; CR6-P24); its source lines (CR6-P18): a map's `:line`, Python's
   `:firstlineno` and `:loc [:py I LINE COLS]`, Go's positions under its `go`-namespaced keys (`:go/pos`, `:go/apos`,
   `:go/parens`, `:go/ops`, `:go/comments`, ...: every `[LINE COL ...]`), and the `:line N` of a Clojure var's printed metadata
   (`core.const`'s `:datum`). Each is a bijection (a subtraction at places the structure decides), so the link is exact.
@@ -2975,8 +2983,10 @@ taken**.
   kernel unit of its own; the link holds the program's own and puts them back.
 - **The link** (`unit.link`, `test/core/cstruct.edn`): `{:header H :units [ENTRY ...]}`, H the program's header but its
   `:next-id`; an ENTRY `[:form J]` (the link unit's J-th form), `[NAME BASE]`, `[NAME BASE [[RNAME RBASE] ...]]` (a shell and
-  its regions) or `[NAME BASE [[SNAME SBASE] ...] :slices]`; BASE `{:values V :classes C :lines L}`, each left out when 0 or
-  none.
+  its regions) or `[NAME BASE [[SNAME SBASE] ...] :slices]`; BASE `{:values V :lines L :path P}`, each left out when 0 or
+  none (P a Python code object's path); `:counters [:counters]` when a unit holds a process counter: the unit of that name,
+  one `unit.link` whose `:classes [[NAME C] ...]` give each such unit's least counter, the units' last (CR6-P25). Link refuses
+  a link that names a unit twice, a unit it does not name, and a binding's `:data` other than its shell's that it names.
 - **Canonical** (`canonical`): a unit is split as its text reads (§2). The lowerings give some kinds in memory that their text
   does not (Clojure's `:line`, an `Integer` from the reader, prints and reads as a long; CR6-P1's tag 19 would key them apart).
 
@@ -2987,10 +2997,12 @@ program's unit, **printed byte for byte**.
 
 **The verbs.** `bin/core-kernel units managed` (`sample`, the default; 13 s): each crop's sample lowered from its input
 (`scheme-sample.dump`, `wasm-sample.wast`'s five modules, `ocaml_sample.ae`, `python_sample.ir`, `haskell_sample.stg.ae`,
-go_sample's forms, `arbace.set`'s source), judged; one edit of each sample's input, a constant of one function, measured; the
-controls. `units managed judge LIST OUT`: every input of LIST (`CROP TAB ID TAB PATH [TAB FILE]`), rows in OUT, the units'
-keys in `OUT.keys`, the totals and the distinct units a crop. `units managed edit CROP ID A B [FILE]`: the units whose by-name
-key moved between inputs A and B.
+go_sample's forms, `arbace.set`'s source, and `test/core/kernel/munits`'s `cr6.msample` and `cr6.mempty`, which the verb puts
+on the path), judged; one edit of each sample's input, a constant of one function, measured; the controls. `units managed
+judge LIST OUT`: every input of LIST (`CROP TAB ID TAB PATH [TAB FILE]`), rows in OUT, the units' keys in `OUT.keys`, the
+totals and the distinct units a crop. `units managed edit CROP ID A B [FILE]`: every program of inputs A and B lowered, the
+units whose by-name key moved, the new and the gone apart (review 757 L3), the link's and the counters' unit's moves; FILE
+(Go's package file) relative is taken under A and under B, under A is rebased under B (M6).
 
 **The crops' dialects** (CR6-P15). A managed unit's attributes hold its crop's forms: a Wasm unit's `:item (wasm/type 0 (func
 [i32 i32] [i32]))`, a Go unit's `:item` and `:form` (the Go forms with their positions), OCaml's constants `(immstring ...)`,
@@ -3002,7 +3014,9 @@ is one of `enc/crop-attr-dialects`, its crop's dialect: `scheme-dump`, `wasm-for
 `clojure` and `java-forms` (there already). C's units (`:c`) are left as they were (CR6-P15 (c)).
 
 **The versions appended:** `unit` 12 (`unit.region`, new in `test/core/managed.edn`; `unit.link`'s managed form in
-`test/core/cstruct.edn`); the five crop dialects above, each `[[1 nil]]`.
+`test/core/cstruct.edn`), then 13 (queue 763: `unit.link`'s `:counters`, `:path`, no `:classes`; `unit.region`'s `:data`);
+the five crop dialects above, each `[[1 nil]]`; `wasm-forms`'s line is queue 740's, taken with its four neighbours
+(`scheme-forms`, `asm-forms`, `llvm-forms`, `jvm-forms`) as 740 wrote them, so that the two merge as one entry.
 
 **The controls** (`units managed`, each failing the judge with its own message, or refused by the decoder):
 
@@ -3014,12 +3028,19 @@ is one of `enc/crop-attr-dialects`, its crop's dialect: `scheme-dump`, `wasm-for
 | `slices-swapped` | two binding units of haskell_sample swapped in the link | the same |
 | `slices-crossing` | a binding's `unit.global-set` given the value of the binding before it | the module not sliced |
 | `value-base` | a region unit's values' base raised by one in the link | "linked, printed, other bytes" |
-| `class-base` | its class counters' base raised by one | the same |
+| `class-base` | a unit's process counters' base raised by one in the counters' unit | the same |
 | `line-base` | its lines' base raised by one | the same |
+| `link-names-twice` | a Wasm link's entry repeated (queue 763, L4) | "the link names ... twice" |
+| `data-copied` | a Haskell binding's `:data` one entry short (CR6-P27) | "holds other :data than its shell's" |
+| `counters-relowered` | `cr6.msample` lowered twice in one process (H1, M3) | every key the same but the counters' unit's, `"tag__1"` kept |
+| `data-edit` | haskell_sample's `UnicodeByteArray` made strict (M5) | the shell and the 3 bindings that name it move, no other |
+| `region-inserted` | a `defmethod` inserted first in `cr6.msample` (L1) | the shell moves, one region new, none renamed |
+| `python-constant-inserted` | a constant inserted first in python_sample's module (M7) | the module moves, none renamed |
 | `crop-dialect-version` | a Wasm `.aeb` read by a reader built for `wasm-forms` 2 | "this reader is built for version" |
 | `crop-dialect-unknown` | the same read by a reader without `wasm-forms` | "unknown dialect wasm-forms" |
 
-`bin/core-kernel units managed`: 28 judged (the 11 programs of the 7 samples, 7 edits, 10 controls), 0 failed, 13 s. `enc` (85 checks), `check` (14 samples, 2 pairs, 46 controls), `units` (12) and `control` (11) pass as before, 0 failed.
+`bin/core-kernel units managed`: 28 judged (the 11 programs of the 7 samples, 7 edits, 10 controls), 0 failed, 13 s; after
+queue 763, 36 (13 programs, 7 edits, 16 controls), 0 failed. `enc` (85 checks), `check` (14 samples, 2 pairs, 46 controls), `units` (12) and `control` (11) pass as before, 0 failed.
 
 **The proof: each crop's units, text ↔ binary byte for byte** (`units managed judge`, one process a crop, one at a time,
 `taskset -c 0-3`, GOMAXPROCS 2, `ulimit -v` 8 GiB; 2026-12-18 06:35 to 07:07 UTC, the end times from the logs). The inputs are what this host holds, read
@@ -3052,15 +3073,18 @@ name or attributes hold (`units managed edit`):
 |---|---|---:|---:|---|
 | Scheme | `scheme-sample.dump`: a constant `"again"` made `"agaim"` | 3 | 1 (the program's unit) | the same |
 | Wasm | `wasm-sample.wast`: `(i32.const 42)` made 43 (five modules) | 50 | 1 (`["core.func" 4]`) | the same |
-| Wasm | a function inserted first in module 1 | 32 | 28 (the indices after it) | moved |
+| Wasm | a function inserted first in module 1 | 32 | 28 (the indices after it; queue 763's count: 13 moved, 8 new, 7 gone) | moved |
 | OCaml | `ocaml_sample.ae`: a constant `"Ocaml_sample.Bad"` changed | 1 | 1 (the module) | the same |
 | Python | `python_sample.ir`: a constant `"scale"` changed | 34 | 1 (the module's code) | the same |
 | Python | `python_sample.py`: a blank line inserted before the first statement, compiled again (`arbace.kernel.python ir`) | 34 | 4 (the module, its three class bodies' `__firstlineno__`) | moved |
 | Haskell | `haskell_sample.stg.ae`: `(int 31)` made 30 | 21 | 1 (`lookupBit64`'s binding) | the same |
 | Go | go_sample's forms: circle's `area`'s constant 3 made 4 | 20 | 1 (`["core.func" "area" "go/method" "area" 2]`) | the same |
-| Clojure | `arbace/set.ae`: `union`'s `(reduce conj s1 s2)` made `s2 s1` | 15 | 1 (`union`'s region) | moved (the class counters' bases: the lowering's process numbered on) |
+| Clojure | `arbace/set.ae`: `union`'s `(reduce conj s1 s2)` made `s2 s1` | 15 | 1 (`union`'s region) | moved (the class counters' bases: the lowering's process numbered on); since CR6-P25 the same, the counters' unit moves |
 | Clojure | a blank line inserted after the `ns` form | 15 | 2 (`subset?`, `superset?`: their var's `:line` a constant) | moved |
 | Java | t03218's unit (`ARBACE_CORE_UNITS`'s text): a constant `2.5` of `main` made `3.5` (the unit's text, not the Java source) | 30 | 1 (`main`'s region) | the same |
+| Python | queue 763: `python_sample.ir`'s module given a constant `"new"` first | 34 | 1 (the module; 67 "moved", every later one renamed, before CR6-P24) | moved (the paths) |
+| Clojure | queue 763: a `defmethod` inserted first in `cr6.msample` | 8 | 1 (the shell, its `:forms`), 1 new (before CR6-P26: 3 moved, 1 new) | moved |
+| Go | queue 763: go_sample's `area` constant with the edit verb and FILE (M6) | 20 | 1 (2, `in-ns` and `ns`, before: B lowered with A's package file) | the same |
 
 
 Before CR6-P17 and P18, the Clojure constant moved 13 of 15 units (the counters) and the inserted line 13 of 15 (the lines);
@@ -3139,17 +3163,80 @@ lets); values cross its definitions.
 
 **DECISION CR6-P23: where the check runs.** `units managed` reads every crop's lowering (the Go checker over `tamago/goroot`'s
 forms among them), beyond the inputs of the gate's `core-kernel` step.
-- (a) **A verb of its own, run by hand and in the crops' runs**: no gate step yet.
-- (b) A step of the full tier, its inputs every crop's lowering and the samples.
-- *Recommended: (b)*; *carried: (a)*, the step's inputs the main host's to declare.
+- (a) A verb of its own, run by hand and in the crops' runs: no gate step yet.
+- (b) **A step of the full tier, its inputs every crop's lowering and the samples.**
+- *Recommended: (b)*; **taken: (b)** (the main host's ruling, 2026-12-18): the step `core-units-managed` (`:phase :full`,
+  test/gate/steps.edn), its inputs declared as traced (queue 763, review 757 M1: no `:never-loads arbace.j2g`, c2j's emit's
+  reads `arbace/j2g/jrt.ae`, `arbace/j2g/names.ae` and `go/arbace/jrt/*.ae`, and `test/core/kernel/munits/`; gate.audit 0
+  undeclared on the VM's trace).
+
+**After review 757 (queue 763, the same branch; reports/757-review-741.md: H1, M1-M7, L1-L8).** Fixed, each with a
+probe or control that failed before and passes after: H1 (process counters only where they stand), M1 (the step's
+declaration), M2 (one `wasm-forms` with queue 740's), M3 (CR6-P25), M4 (a region-op without `:regions`), M5 (CR6-P27), M6 (the
+edit verb's FILE), M7 (CR6-P24), L1 (CR6-P26), L2 (`uniq`: `[["a"] ["a"] ["a" 2]]` gave `["a" 2]` twice, now `["a" 3]`), L3
+(moved, new and gone apart), L4 (a unit named twice refused), L5 (P23 (b) above), L6 (the edit's work emptied first); L7 and
+L8 recorded (CR6-P28 and below). Judged again on the VM after the fixes (`units managed judge`, `taskset -c 0-3`, GOMAXPROCS 4,
+2026-12-18 10:03 to 10:05 UTC): Clojure, the 23 namespaces and `cr6.msample`, `cr6.mempty`, 25 of 25 byte for byte, 537 units
+(the counters' units among them), 29 s, 1.0 GB; Python, the 151 IR of the AOT corpus (k2-va's `.tmp/py710/ir151`), 151 of
+151, 1,620 units, 1,411 distinct by key, 1,241 by forms (no path in a unit: the same code objects share their bytes), 46 s,
+0.9 GB; Haskell, every 10th module of the -O0 pack, 51 of 51, 2,193 units, text 5,949,440 bytes (the copied `:data`), 38 s,
+1.1 GB. The table above is 741's, before the fixes.
+
+**DECISION CR6-P24: Python's code objects' names (review 757 M7).** A code object's unit was named by its path of
+constants' indices (`"co.6"`, `"co.17.9"`) and held it (`:sym`, every `:code (sym ...)`): one module constant inserted first
+renamed every later unit and changed its bytes (P21's case, unrecorded for Python).
+- (a) **Kind and `:qualname`** (`[unit.python :function "Point.__init__"]`, `[NAME K]` for repeats: a function's lambdas),
+  the path out of the unit (`path-out`: `:sym` dropped, `(sym PATH.I)` made `(sym .I)`) and in the link (BASE's `:path`).
+- (b) Names as before, the path in the unit: an insertion renames and moves every later code object.
+- (c) Names by `:qualname`, the path kept in the unit: renames stop, the bytes still move.
+- *Recommended and taken: (a).* A path already starting with `.` leaves the operation as it was (no bijection).
+
+**DECISION CR6-P25: the process counters' bases (review 757 M3).** The link held each unit's least counter, so its key was
+the process's: no store keyed by link would hit across processes, and every Clojure edit moved the link. A base relative to
+the program's least is no cure: what a cold process loads between two of a program's forms numbers too (arbace.set lowered
+cold, then warm in the same process: intersection's region 388 above bubble-max-key's, then 4).
+- (a) **A unit of their own, `[:counters]`** (one `unit.link` with `:classes [[NAME C] ...]`, the units' last, named by the
+  link's `:counters`): the link and every other unit the program's; the counters' unit alone moves between processes.
+- (b) A field of the `.aeb`'s index beside `:base-line`, outside every section's key: the container's version raised.
+- (c) As 741 built it: the link moves with the process.
+- *Recommended and taken: (a)*, (b) if a store ever keys a program by its index.
+
+**DECISION CR6-P26: a region that sets no var (review 757 L1).** A defmulti and its defmethods were `[... :region]`,
+`[... :region 2]`, ...: an inserted method renamed every later one.
+- (a) **What it adds or defines:** a multimethod's method `[MULTI DISPATCH]` (its `MultiFn/addMethod` call's var and dispatch
+  constant), else the first var it sets at any depth (a defmulti's), else its place as before.
+- (b) The head and a hash of the form: stable under insertion, renamed by any edit of the region.
+- *Recommended and taken: (a).*
+
+**DECISION CR6-P27: what a Haskell binding means beyond its operations (review 757 M5).** A binding's `obj.new {:tag CON}`
+and its matches resolve through the module's `stg/data` table, which only the shell held: a constructor made strict, or
+reordered (`dataToTag#`), moved the shell alone.
+- (a) **The entries a binding names copied into its unit** (`unit.region`'s `:attrs {:data [...]}`, the table's order; link
+  checks the copy), as aliases are copied.
+- (b) A content-key edge from each binding to the shell (CR6-P22 (b)).
+- *Recommended and taken: (a)*; constructors of other modules stay names (P22).
+
+**DECISION CR6-P28: the `clojure` and `java-forms` dialects in managed units (review 757 L7).** They also version the
+attributes that hold names and JVM descriptors (`:member`, `:desc`, `:class`): a raised `java-forms` invalidates every Java
+unit, and a change of the descriptors' format has no dialect of its own.
+- (a) **Recorded, as they are**: one dialect each for the forms and the names they carry.
+- (b) A dialect for descriptors (`jvm-desc`), added to the units that hold one.
+- *Recommended and taken: (a)*, (b) when the descriptors' format first changes.
+
+**Recorded (review 757 L8).** User data can pin a unit's line base low: `map-lines` shifts every `:line N` of a Clojure datum's
+text and every integer pair under a `go/*` key. That costs edit stability only (a unit whose least line is a datum's moves
+with it); round trips stay exact.
 
 **For the main host** (heavy):
+- `bin/gate --audit core-units-managed` (the step's declaration after M1), and the merge with queue 740 (`test/gate/steps.edn`'s
+  `:crops :shared` conflicts: keep both `pipefail-grep-core` and `core-units-managed`);
 - each crop's whole corpus judged per unit: the lists as the crops' runs make them (`bin/core-kernel scheme --corpus ...`'s
   dumps, `wasm`'s testsuite, `ocaml --stdlib --testsuite`'s dumps, `python --aot --stdlib --lib-test`'s IR, `haskell --libs
   --progs`'s modules, `go`'s linux-test forms, the 24 namespaces of `clojure-sample`, `java-check --levels core --essential`
   with `ARBACE_CORE_UNITS`), then `bin/heavy-lock bin/core-kernel units managed judge LIST OUT` a crop; Python's Lib and its
   corpora are not on this host (the user's choice).
-- Go's insertion edit (the forms read again by repr/go from an edited source).
+- Go's insertion edit (the forms read again by repr/go from an edited source), now with `units managed edit go ... FILE`
+  (M6).
 
 
 ## 17. CR10: attachment, a crop's reader and printer over a pipe
