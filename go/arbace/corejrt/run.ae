@@ -156,9 +156,9 @@ IllegalArgumentException for a null primitive or a mismatch.\n"
 (go/type stVirtual "stVirtual is obj.call :dispatch :virtual or :interface (iface), checked as compiled code checks (CR9-35): a
 class's member, a nil receiver raises NullPointerException at once; then a receiver not of c raises jrt's ClassCastException,
 unless java.lang.Object declares the member too (root); then the arguments' casts; then an interface's nil receiver raises
-NullPointerException. ifm: m is an interface's method (jm its Method), called on an object of a class made at run time as
-Method.invoke calls it, the class's method (jrt's DynReceiver: CR9-54, queue 801's CR9-77).\n"
-  (struct ^int r ^{:tag (* jrt/Class)} c ^{:tag (* jrt/MethodInfo)} m ^{:tag (* jrt/Method)} jm ^{:tag (* jrt/MethodInfo)} root
+NullPointerException. ifm: m is an interface's method, called on an object of a class made at run time as Method.invoke
+calls it, the class's method (dynMethod: CR9-54, queue 801's CR9-77).\n"
+  (struct ^int r ^{:tag (* jrt/Class)} c ^{:tag (* jrt/MethodInfo)} m ^{:tag (* jrt/MethodInfo)} root
           ^{:tag (slice (* jrt/Class))} ps ^expr t ^{:tag (slice expr)} as ^bool iface ^bool ifm))
 (go/method run ^int [^{:tag (* stVirtual)} s ^{:tag (* frame)} f]
   (let [tv (.ev (.-t s) f)
@@ -172,10 +172,46 @@ Method.invoke calls it, the class's method (jrt's DynReceiver: CR9-54, queue 801
     (let [vs (checkedArgs (.-ps s) (.-as s) f)]
       (when (== tv nil)
         (raise (jrt/NPE)))
-      (when (and (.-ifm s) (== m (.-m s)))
-        (set! m (jrt/DynReceiver (.-jm s) tv)))
+      (when (and (.-ifm s) (== m (.-m s)) (lang/Compiler_AOT_IsDyn_O__Z tv))
+        (set! m (dynMethod m (.-ps s) tv)))
       (put f (.-r s) (jrt/Box ((.-Invoke m) tv (convertArgs (.-ps s) vs))))
       sNext)))
+
+(go/func dynMethod "dynMethod is interface method m (parameters ps) as Method.invoke calls it on tv, an object of a class made at
+run time (CR9-54 (a); queue 801's CR9-77, its review's H1): of tv's class's public methods (getMethods) of m's name and
+parameters, the instance methods whose return is assignable to m's, the most specific (the last of equals); it when a class
+declares it, with an invoker, not abstract unless a compiled class declares it (CR9-76), else m; m itself when static or
+private. It is jrt's dynReceiverOf (jrt.DynReceiver) written with what the pinned seed's jrt has, as corejrt-build builds the
+twin over the seed: at the seed that carries DynReceiver the twin calls it (its cache) and this goes. Not cached: a
+getMethods a call.\n"
+  ^{:tag (* jrt/MethodInfo)} [^{:tag (* jrt/MethodInfo)} m ^{:tag (slice (* jrt/Class))} ps ^any tv]
+  (when (!= (bit-and (.-Modifiers m) (bit-or jrt/AccStatic jrt/AccPrivate)) 0)
+    (return m))
+  (let [^{:tag (* jrt/Method)} best nil]
+    (range [_ x (.-A (.GetMethods__Method1 (jrt/GetClass tv)))]
+      (let [c (assert (* jrt/Method) x)
+            ci (.Info c)]
+        (when (and (== (.-Name ci) (.-Name m)) (== (bit-and (.GetModifiers__I c) jrt/AccStatic) 0)
+                   (.IsAssignableFrom_Class__Z (.-Return m) (.-Return ci)) (sameClasses (.-Params ci) ps)
+                   (or (== best nil) (.IsAssignableFrom_Class__Z (.-Return (.Info best)) (.-Return ci))))
+          (set! best c))))
+    (when (== best nil)
+      (return m))
+    (let [bi (.Info best)
+          d (.GetDeclaringClass__Class best)]
+      (when (or (== bi m) (== (.-Invoke bi) nil) (.IsInterface__Z d)
+                (and (!= (bit-and (.GetModifiers__I best) jrt/AccAbstract) 0) (jrt/Compiler_AST_Dynamic_Class__Z_native d)))
+        (return m))
+      bi)))
+
+(go/func sameClasses "sameClasses: whether a and b are the same classes in the same order.\n"
+  ^bool [^{:tag (slice (* jrt/Class))} a ^{:tag (slice (* jrt/Class))} b]
+  (when (!= (len a) (len b))
+    (return false))
+  (range [i x a]
+    (when (!= x (aget b i))
+      (return false)))
+  true)
 
 (go/func callStep "callStep loads obj.call {:member \"C/name\" :desc :dispatch} (CR9-5 (a)).\n"
   ^step [^Map a ^{:tag (slice expr)} rd ^int r]
@@ -194,7 +230,7 @@ Method.invoke calls it, the class's method (jrt's DynReceiver: CR9-54, queue 801
         (when (!= n (- (len rd) 1))
           (fail "obj.call %s: %d arguments for %d parameters" (attrStr a "member") (- (len rd) 1) n))
         (let [jm (resolveMethodOf c nm ps)]
-          (return (addr (lit stVirtual :r r :c c :m (.Info jm) :jm jm :root (rootMethod nm ps) :ps ps
+          (return (addr (lit stVirtual :r r :c c :m (.Info jm) :root (rootMethod nm ps) :ps ps
                              :t (aget rd 0) :as (subslice rd 1) :iface (== (attrStr a "dispatch") "interface")
                              :ifm (.IsInterface__Z (.GetDeclaringClass__Class jm))))))))
     (fail "obj.call %s: :dispatch %s" (attrStr a "member") (attrStr a "dispatch"))
