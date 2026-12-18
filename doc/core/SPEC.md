@@ -6598,6 +6598,165 @@ versions: `bin/core-kernel bound-gen` rewrote test/core/bound/bzip2.core, mixed.
   CR11-5's candidate `cf/br` counted twice.
 - *Recommended: (a).*
 
+### 26.9 Slice 2: the evaluator, a twin over pyi's machine (queue 717)
+
+Built on branch cr11-python2-717-1217 from 8c3425e54, this host (arm64, stage 0, light runs, CPUs 0-3 shared with two other
+agents, GOMAXPROCS 2, every probe under `ulimit -v 8 GiB` and GOMEMLIMIT).
+
+**What it is** (CR11-3 (a), CR11-4 (a)). `go/arbace/corepy` (forms, `go/arbace/corepy.ae`: read.ae the units' reader, load.ae
+the loader, run.ae the evaluator, twin.ae the driver's side) reads a unit slice 1 lowered (§26.1, one `unit.python` a code
+object) and makes it the code object's native function (`py.NativeFunc`), registered for its IR text with pyi's own AOT
+registry (`py.AotRegister`, the natives in the IR's preorder), so it runs on pyi's machine: pyi's frames, value stack, locals
+and cells, objects, calls (a Python function's frame pushed and run by pyi's loop, which enters the callee's native at its
+PC), exceptions (pyi's loop unwinds by the code object's exception table and enters the handler at its target), generators
+(the frame suspended and resumed at its PC) and eval breaker. **Nothing of pyi changes**: the evaluator uses the helpers pyi
+already exports for arbace.python.aot's compiled code (`AotCall`, `AotLoadAttr`, `AotForIter`, `AotExec`, `AotReraise`,
+`AotTracing`, `AotToLoop`, ...), so pyi's records and keys stay. `bin/lib/core/python-build` prints py and the modules it
+imports (libm, expat, pyexpat, pytls) and corepy into `.tmp/core-python/mod` and builds the driver `.tmp/core-python/pycore`
+with TamaGo's go (CGO_ENABLED=0), kept while its key holds (about 26 s a build here). `pycore IR FILE [ARGS]` is a compiled
+program's process (`py.AotMain`) whose main module's IR is IR; `CORE_PYTHON_UNITS` names an index (HASH COUNT unit, or HASH
+COUNT CLASS:WHY for a text the lowering refused; the units beside it), whose texts the evaluator takes wherever pyi reads them
+(the main module, the stdlib's imports through the IR cache); `CORE_PYTHON_LOG` gets a line a code object (`core QUAL`, or
+`pyi QUAL CLASS WHY`, the code object left to pyi's loop). Without `CORE_PYTHON_UNITS` the driver is pyi's AOT program on its
+loop alone (pyi's `PYI_AOT_LOOP`'s reference).
+
+**The machine** (CR11-P15 (a)). The unit's SSA values live where pyi's code keeps them, on the frame's value stack: the loader
+replays each block's abstract stack from its block arguments (a p-block's the whole stack, an inner piece's above its depth)
+and checks that every operation's operands are the values at the slots the instruction reads; where they are not (a faulty
+unit, the controls) it records the moves, and a fall-through that is not the identity is refused (`entry`). Each instruction
+is one step of the evaluator's switch over its kinds: the control (`cf.br`, `cf.cond-br` on Python's truth and on None,
+`obj.send {:msg :next}` with its exhausted edge as for-iter, `core.return`, `dc.capture` as yield, `dc.abort` as raise and
+reraise, the prompts), the stack's own work (`core.nop`'s copy, swap and discard), the constants (`core.const`, the unit's
+`:consts` entry put in the code object when it differs) and the locals, cells and globals (`place.*`, `unit.global-*`); the
+rest are **leaves**, pyi's helper for that instruction over the operands at their slots (binary and unary operations,
+comparisons, calls, attributes, subscripts, imports, with, format, the intrinsics, `core.call-indirect {:via :prim}`), and an
+instruction slice 1 kept as a primitive without a helper of its own goes through `AotExec`. Entering a code object at a PC (a
+call's return, a generator's resumption, a handler) jumps to that instruction's first step and checks the frame's stack depth
+against the unit's (else SystemError, `corepy: QUAL entered at PC with N values, the unit's M`). At each instruction's start
+the frame's Lasti and PC are set as pyi's loop sets them, and while a tracing or monitoring tool is set the frame goes on on
+pyi's loop (`AotToLoop`), so sys.settrace and sys.monitoring see pyi's events (CR11-P17 (a)).
+
+**The exception table as prompts** (CR11-P14 (a)). The handler table pyi unwinds by is the unit's: each `dc.prompt` gives the
+rows of its piece's instructions, its handler the `:succ`'s first instruction, its `:depth` and `:lasti`; the lines come from
+the operations' `:loc`. Each is put in the code object only when it differs from the IR's (a unit slice 1 lowered faithfully
+changes nothing; a control's moved handler is run as moved). A `make-function` operand's `:code` must name the code object's
+own nested unit (else refused).
+
+**Generators as one-shot captures** (P6). `dc.capture {:shots :one :tag "python-gen"}` is yield-value: the value at its slot
+returned to pyi's generator machinery with the frame's PC at the capture's continuation, which the next send enters (the
+resumed value pushed by pyi, at the slot the capture's result names); yield-from and the async forms are pyi's helpers.
+
+**CR11-P4's handler-stack case** (CR11-P16 (a)). P4 (a) cuts a prompt where the stack below its depth changes; an instruction
+that consumes values below the depth D of the piece it is in and may still raise hands the handler, in the core's meaning, the
+piece's entry stack (CPython's: the stack cut to D), while pyi's loop unwinds from the stack it left. The loader refuses such
+an instruction by name (`handler-stack`: an instruction of a piece whose pops take the stack below D, other than the ones that
+never raise: nop, pop, copy, swap, const, the local and cell moves, push-exc-info, pop-except), and the code object runs on
+pyi's loop, counted. **The probe**, test/core/kernel/python_p4.py with its hand-edited IR python_p4.ir (CPython's compiler
+emits no such table; g's `const` and `load-global` are pushed above a handler of depth 2, the call pops below it and raises):
+pyi's loop answers `g raised SystemError pyi: Go panic: runtime error: index out of range [-1]` (its unwinding indexes below
+the stack); the evaluator refuses g by name and the run is pyi's, equal; with the refusal left out (`CORE_PYTHON_P4=run`) the
+evaluator runs g to `g returned entry`, the core's meaning (the handler's two values the piece's entry stack's). So the two
+disagree on such a table, pyi's loop by a crash. The rule is static and conservative: in the corpora one code object meets
+it, codeop's `_maybe_compile` (Lib/test's test_site), a `reraise` in a with's cleanup range; with the refusal left out it runs
+on the evaluator and test_site's 43 tests stay equal.
+
+**The judge** (CR11-P18 (a)). `bin/core-kernel python --run [--essential | --aot | --stdlib | --lib-test] [--step N] [--from
+K] [--reps R] [--only LIST]` (bin/lib/core/python-run): each program's IR from pyi's compiler (the compile server, its IR
+cache shared with pyi's), each IR text lowered once into a unit (`arbace.kernel.python units`, kept by the lowering's sources'
+key), and each program run twice in the same driver, interleaved: pyi's loop (no units named) and the evaluator (its units,
+the stdlib's too with `--stdlib` and `--lib-test`), under one limit (CORE_PYTHON_TIMEOUT, 120 s). A program's row is equal
+when the evaluator's own verdict (`arbace.kernel.python run-judge`: the program's status, output and golden as pyi-aot's
+check judges them) and its output bytes are the loop's here; pyi's record (test/python's) is compared beside. `--lib-test`
+runs test/python/libtest_run.py MODULE on both sides and judges each test by its CASE line, check-lib-test-linux-amd64.edn's
+column beside; a module that times out on either side is counted apart. `bin/core-kernel python-run-sample`: the runnable
+sample test/core/kernel/python_run_sample.py (calls, closures, classes and super, with, generators with send, throw and close,
+yield from, match, raise from, except*, loops, unpacking: 23 code objects) equal and all on the evaluator, the controls, the P4
+probe, and the speed program test/core/kernel/python_run_speed.py.
+
+**The controls** (test/core/kernel/python-run-controls.txt, 10, each caught: the run differs from the loop's, or the unit is
+refused by name): a wrong exception (chained's `except KeyError` given ValueError), a swapped operand (`-7 // 2` as `2 // -7`),
+a handler moved (the lowering's `:edge`), a handler's lasti changed (one value more than its block takes), a generator's
+yielded value changed, a changed constant, a branch flipped, the calls' arguments swapped (`:swap-args`), an operation dropped
+(`:drop-op`), and the unit withheld (every code object on pyi's loop, the run equal: counted off the evaluator).
+
+**Measured** (pycore here; the times the least of each side's runs, the ratio the evaluator's over the loop's):
+
+| slice | programs | code objects on the evaluator / loop | equal | different | timeout | refused (class) | evaluator / loop |
+|---|---|---|---|---|---|---|---|
+| `--essential` (00:32-00:33 UTC) | 21 | 277 / 0 | 21 | 0 | 0 | 0 | geomean 0.78, max 1.06 |
+| `--aot` (00:33-00:35) | 151 | 1,602 / 0 | 151 | 0 | 0 | 0 | geomean 0.92, max 2.19 (global-nonlocal.py) |
+| `--stdlib --step 5` (00:37-00:38; the AOT corpus, its imports on the evaluator too) | 31 | 6,980 / 0 | 31 | 0 | 0 | 0 | geomean 1.62, max 4.08 (and.py: 208 / 51 ms, the start) |
+| `--lib-test --step 50 --from 7` (00:39-00:44) | 11 modules, 300 tests | 15,250 / 1 | 299 | 0 | 1 module (test_ftplib, both sides; 1 test counted apart) | 1 (handler-stack) | not measured (one run a side) |
+| the speed program (00:58, least of 5) | 1 | all / 0 | 1 | 0 | 0 | 0 | 202 / 196 ms (1.03x) |
+
+Every equal row of the first three passes by its own verdict on both sides, and pyi's record agrees on each (21/21, 151/151,
+31/31). In the Lib/test slice the evaluator's outcome is the loop's on all 299 tests; pyi's record (linux-amd64) agrees on 268
+of the 297 it holds, the other 29 the loop's here as well (test_ftplib 13 and test_site 14, the sandbox's network and site
+directories; test_future_stmt 1, test_platform 1). The stdlib slice's ratio is startup: each run reads and parses the units of
+the modules it imports (6,980 code objects in all), lazily, a unit when its code object is first loaded; the first build parsed
+the whole store a run (geomean 2.24). Inside CR11-16's factor 3 on every slice's geometric mean and on the speed program; the
+one program past it is a 51 ms run. A Lib/test row's time is one run a side, the first side paying the IR cache's first reads,
+so it is no measure.
+
+**The main host's runs:** `bin/core-kernel python --run --lib-test` (Lib/test whole: the record's 529 modules), `bin/core-kernel python --run --stdlib` (the AOT corpus's 151 programs with every
+module they import on the evaluator), `python --run --aot --reps 5` for the speed, and the sample. No pyi file changed, so pyi's records and gate keys
+stay.
+
+### 26.10 Decisions slice 2 adds (CR11-P13 to CR11-P18), not taken: what is built carries the recommended option
+
+**DECISION CR11-P13: where the evaluator meets pyi.**
+- (a) **Its own package, `go/arbace/corepy`, given to pyi through its AOT registry (`py.AotRegister`: natives for an IR text's
+  code objects in preorder) in its own driver (`pycore`, `py.AotMain`)**: pyi unchanged, its records and keys stay; the C
+  libraries' modules pyi's executable links (pyssl, pysqlite3, the compressors' glue, clib, pyctypes) not linked, so a program importing them takes pyi's
+  ImportError on both sides alike.
+- (b) A hook in pyi's loop, as oi's `TwinCompile` (707): pyi's package and every executable that embeds it rebuilt, its key
+  moved, for nothing the registry does not already give.
+- (c) The evaluator inside package py: pyi's internals reachable, but pyi's key carries the core's code.
+- *Recommended: (a).*
+
+**DECISION CR11-P14: the exception table.**
+- (a) **The prompts are the table: the rows, the handlers' targets, depths and lasti derived from the unit's `dc.prompt`s,
+  the lines from `:loc`, put in the code object when they differ from the IR's**, so a unit's moved handler runs as moved.
+- (b) The IR's table always: the controls' moved handlers unseen (handler-moved and handler-lasti would pass).
+- (c) The evaluator's own unwinding: a second copy of pyi's tracebacks, lasti and f_lineno policy.
+- *Recommended: (a).*
+
+**DECISION CR11-P15: what the evaluator runs itself.**
+- (a) **The values on pyi's frame stack (stack-resident SSA: an operation's operands checked to be at the slots the
+  instruction reads, moves only for a unit that differs), the control, constants, locals, cells and globals the evaluator's;
+  every instruction's work a leaf, pyi's exported helper for it (`AotExec` for the rest)**.
+- (b) SSA values in Go locals, written back at calls and block ends (arbace.python.aot's register generator, queue 216):
+  faster, but a second machine's spill rules, and a frame's stack no longer what pyi's loop takes over at a handler or trace.
+- (c) Every instruction's work the evaluator's own: a second copy of pyi's object model.
+- *Recommended: (a).* As 707's leaves: what the core decides (the dataflow, the control, the handlers, the constants) is
+  the evaluator's, and each control changes one of those.
+
+**DECISION CR11-P16: CR11-P4's handler-stack case.**
+- (a) **Refused by name statically (`handler-stack`), the code object left to pyi's loop and counted**; `CORE_PYTHON_P4=run`
+  leaves the refusal out (the probe's second run).
+- (b) Run on the evaluator with the core's meaning (the handler takes the piece's entry stack, as CPython): the probe's row
+  then differs from pyi's (pyi crashes), and so would any such program's.
+- (c) pyi's loop changed to cut to the depth from the instruction's entry stack: pyi's runtime and records change, outside
+  this slice.
+- (d) A finer rule: only instructions that pop before they may raise (pyi's call does; `reraise`, which raises with its
+  operand counted in CPython, not): `_maybe_compile` back on the evaluator, but each instruction's raising point a claim to
+  keep in step with pyi.
+- *Recommended: (a)*, (d) when a corpus needs it (one code object today).
+
+**DECISION CR11-P17: tracing.**
+- (a) **At an instruction's start, a set tracing or monitoring tool hands the frame to pyi's loop (`AotTracing`,
+  `AotToLoop`)**, as pyi's compiled code does: the events are pyi's.
+- (b) The events raised by the evaluator: a second copy of pyi's line and instruction events.
+- *Recommended: (a).*
+
+**DECISION CR11-P18: the judge and the slices.**
+- (a) **Both runs in the same driver, interleaved, each judged by the program's own verdict (pyi-aot's golden and status;
+  Lib/test per test by its CASE line), equal when the verdict and output bytes are the loop's; pyi's record beside; a timed-out
+  module counted apart; the stdlib's and Lib/test's imports on the evaluator through pyi's IR cache**, each text lowered once.
+- (b) Against pyi's record alone: the record is linux-amd64's (29 Lib/test rows differ here on both sides by the host), so a
+  verdict could hide behind the host.
+- *Recommended: (a).*
+
 ## 27. CR11: Haskell's round trip (slice 1, queue 715)
 
 Haskell's first slice is the round trip (CR11-3 (a)) of hsi's STG forms (CR11-2 (a): GHC's final STG, doc/haskell/STG-SPEC.md,

@@ -769,6 +769,56 @@
 
 ;; ---------------------------------------------------------------------------------------------------------------
 
+;; ---------------------------------------------------------------------------------------------------------------
+;; slice 2's judge (queue 717, §26.9): each program run by corepy (the core's evaluator over pyi's machine) and by pyi's loop,
+;; each run judged by the program's own verdict
+
+(defn- name-or-str [x] (if (keyword? x) (name x) (str x)))
+
+(defn- edn-lines [f] (for [l (str/split-lines (slurp f)) :when (str/starts-with? l "{")] (read-string l)))
+
+(defn- run-outcome [rc sha err]
+  {:status (if (re-matches #"[0-9]+" rc) (Long/parseLong rc) (keyword rc)) :stdout sha :stderr-last err})
+
+(defn- run-verdict
+  "A run's verdict by its reference REF (the golden text's, else CPython's record): :pass, :fail, :no-ref or :excluded."
+  [o ref]
+  (cond (nil? ref) :no-ref
+        (:excluded ref) :excluded
+        (let [e (:stderr-last ref)]
+          (and (= (:status o) (:status ref)) (= (:stdout o) (:stdout ref)) (or (= e :any) (= (:stderr-last o) (or e "")))))
+        :pass
+        :else :fail))
+
+(defn run-judge
+  "RUNS (ID CORE-RC CORE-SHA CORE-ERR LOOP-RC LOOP-SHA LOOP-ERR CORE-MS LOOP-MS CORE-N PYI-N REFUSALS) judged into OUT (ID ROW
+  CORE-VERDICT LOOP-VERDICT RECORDED CORE-MS LOOP-MS CORE-N PYI-N REFUSALS): ROW equal (the two verdicts and the outcomes equal),
+  different, or timeout (either side's); RECORDED the record's :result (pyi's AOT, test/python/check-aot-linux-amd64.edn). Prints
+  the counts; 1 when a row is different."
+  [runs ref golden record out]
+  (let [refs (merge (into {} (map (juxt :id identity)) (edn-lines ref))
+                    ((requiring-resolve 'arbace.python.aot/golden-refs) golden))
+        rec (into {} (map (juxt :id identity)) (edn-lines record))
+        rows (for [l (str/split-lines (slurp runs)) :when (seq l)
+                   :let [[id crc csha cerr lrc lsha lerr cms lms cn pn refs*] (str/split l #"\t" -1)
+                         co (run-outcome crc csha cerr) lo (run-outcome lrc lsha lerr)
+                         cv (run-verdict co (refs id)) lv (run-verdict lo (refs id))
+                         row (cond (or (= crc "timeout") (= lrc "timeout")) :timeout
+                                   (and (= cv lv) (= co lo)) :equal
+                                   :else :different)
+                         r (get-in rec [id :result] :none)]]
+               [id row cv lv r cms lms cn pn (or refs* "")])
+        n (frequencies (map second rows))
+        agree (count (filter (fn [[_ _ cv _ r]] (= (= cv :pass) (= r :pass))) rows))]
+    (spit out (apply str (for [r rows] (str (str/join "\t" (map name-or-str r)) "\n"))))
+    (doseq [[id row cv lv r] rows :when (not= row :equal)]
+      (println (str "   " (name row) " " id ": core " (name cv) ", pyi's loop " (name lv) ", recorded " (name r))))
+    (println (str "core.python run: " (count rows) " programs: " (:equal n 0) " equal, " (:different n 0) " different, "
+                  (:timeout n 0) " timeout; the core's verdict as pyi's record's (pass or not) for " agree " of " (count rows)
+                  "; verdicts: core " (into (sorted-map) (frequencies (map #(nth % 2) rows)))
+                  ", loop " (into (sorted-map) (frequencies (map #(nth % 3) rows)))))
+    (if (pos? (:different n 0)) 1 0)))
+
 (defn -main [& args]
   (case (first args)
     "sample" (let [rs (check-sample (second args)) bad (remove #(nth % 2) rs)]
@@ -808,6 +858,22 @@
            (spit raw (str sb))
            (println (str "core.python ir: " (count rows) " sources: " (:ok @tot 0) " compiled, " (:no-ir @tot 0) " refused no-ir")))
     "lower" (do (print (k/print-unit (lower-module (read-string (slurp (second args))) (or (nth args 2 nil) (second args))))) (flush))
+    "units" (let [[_ lst fault] args
+                  rows (keep (fn [l] (when-not (str/blank? l) (str/split l #"\t"))) (str/split-lines (slurp lst)))
+                  tot (atom {})]
+              ;; queue 717 (§26.9): each IR text of LIST (IN TAB OUT TAB ID) lowered into its unit's text OUT for corepy, the
+              ;; evaluator over pyi's machine; a refusal OUT.refused (CLASS TAB WHY). FAULT, a keyword's name, binds *fault*
+              ;; (the controls' faulty lowerings)
+              (binding [*fault* (when (seq fault) (keyword fault))]
+                (doseq [[in out id] rows]
+                  (let [r (try (k/print-unit (lower-module (read-string (slurp in)) (or id in)))
+                               (catch Throwable e [(name (or (:core/python (ex-data e)) :lower)) (msg e)]))]
+                    (if (string? r)
+                      (do (spit out r) (swap! tot update :ok (fnil inc 0)))
+                      (do (spit (str out ".refused") (str (first r) "\t" (second r) "\n")) (swap! tot update :refused (fnil inc 0)))))))
+              (println (str "core.python units: " (count rows) " IR texts: " (:ok @tot 0) " lowered, " (:refused @tot 0) " refused")))
+    "run-judge" (let [[_ runs ref golden record out] args]
+                  (System/exit (run-judge runs ref golden record out)))
     "lift" (println (ir-print (lift-unit (k/read-unit (slurp (second args))))))
-    (do (println "arbace.kernel.python: sample ROOT | ir LIST RAW | judge ROOT OUT LIST | lower FILE [ID] | lift FILE")
+    (do (println "arbace.kernel.python: sample ROOT | ir LIST RAW | judge ROOT OUT LIST | lower FILE [ID] | units LIST [FAULT] | lift FILE")
         (System/exit 2))))
