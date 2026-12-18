@@ -4968,6 +4968,7 @@ live-frame, and three controls of its own, each found and each moving a test's v
 | arbace.test.junit | 28, 0 | 20, 8 | 28 | 4,999 (4,832 + 167 + 0) | 3,677, and 1,322 class stack | no test file upstream | 7 of 7, live-frame found | 3 of 3 |
 | arbace.reflect (with reflect/java.ae, loaded) | 24, 5 (new-instance: defrecord Constructor, Method, Field; deftype JavaReflector, AsmReflector) | 21, 3 | 28 | 3,612 (3,420 + 192 + 0) | 3,612 | not run here: upstream's reflect.clj imports the suite's Java class reflector.IBar$Factory, class host-lacks | 7 of 7, live-frame found | 3 of 3 |
 | arbace.inspector | 27, 0 | 13, 0 | 26 | 2,257 (2,126 + 131 + 0) | 2,257 | no test file upstream | 7 of 7, live-frame found | 3 of 3 |
+| arbace.spec.gen.alpha | 21, 1 (monitor-enter: dynaload's locking) | 61, 0 | 61 | 1,819 (1,819 + 0 + 0) | 1,819 | no test file upstream | 7 of 7, live-frame found (5 of 7 differ) | 3 of 3 |
 
 - **arbace.data** (its target `diff` in the loop probes): the two protocols' extensions (`extend` of nil and Object,
   `extend-protocol` of Set, List, Map) are the run's effects on its own protocols, probed implementation by implementation
@@ -5055,6 +5056,13 @@ live-frame, and three controls of its own, each found and each moving a test's v
   probed (`method-arglists`); its extra probes (`inspector-probes`): map entries, maps, sets, seqs, vectors, Java collections
   and atoms by tag, leaf, child and count. Its controls: collection-tag's :entry made :seq (9), is-leaf :seqable's false made
   true (53), atom?'s coll? made seq? (41).
+- **arbace.spec.gen.alpha** (its target `quick-check`): dynaload is refused, class `monitor-enter` (its `locking`), so it
+  stays c2j's. Its generators load test.check, which the tools' host lacks: every generator's probe is the same
+  FileNotFoundException on both sides, so the grid judges the unit's own code around them (the refs' delays, the macros'
+  expansions: `delay`, `lazy-combinators`, `lazy-prims`). The loop probes' target throws whatever its argument, so the control
+  live-frame moves 5 of the 7 (loop-recur's and doseq's outcomes do not show the loop's variable). Its controls:
+  quick-check-ref's namespace made clojure.test.chek (32), for-all*-ref's made clojure.test.check.propertys (32), the delay
+  macro's expansion's delay-impl made delay-impl2 (32).
 
 ### 21.15 Decisions phase 4 adds (CR9-42 on), not taken: what is built carries the recommended option
 
