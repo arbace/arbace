@@ -24,7 +24,8 @@
 # Judged: a program by its verdict as bin/hsi check judges it (on an arm64 host the arm64 reference first, then its own verdict,
 # own_ref's: its golden status, stdout and stderr, test/haskell/own-verdicts.tsv; then GHC's record, test/haskell/ref-ghc914.edn;
 # all.T's ignore_stdout; a stderr starting "hsi: " hsi's refusal, :hsi), each side's: equal (the verdicts equal and the outputs
-# byte for byte), different, timeout (a side killed at the limits or out of memory at its cap, counted apart) or refused (the
+# byte for byte; a stdout all.T ignores not compared), different, unstable (the verdicts alike, the outputs not, and hsi's side run
+# again not repeating its own: counted apart), timeout (a side killed at the limits or out of memory at its cap, counted apart) or refused (the
 # program's inputs not made: no STG, a Cmm main, its stubs not recorded, its C not built; by name, neither side run); the core's
 # verdict beside hsi's record (test/haskell/check-hsi.edn's :result). The closures each run put on the evaluator and the refusals
 # by class (the evaluator's log, CORE_HASKELL_LOG) are counted. Rows in $work/haskell-run/rows.tsv, the speed (the least of the
@@ -106,6 +107,9 @@ hs_units() {
     printf '%s\t%s\n' "$id" "$x.tsv" >> "$w/map.tsv"
   done < "$w/progs.tsv"
 }
+
+# hs_testsuite_here: the testsuite's pinned tree is here (bin/hsi pins --fetch testsuite's marker beside it)
+hs_testsuite_here() { [ -d "$root/.tmp/hsi/ghc-9.14.1/testsuite/tests" ] && ls "$root"/.tmp/hsi/ghc-9.14.1/testsuite.* > /dev/null 2>&1; }
 
 # hs_corpora W CORPORA: W/hsi-plan.txt, bin/hsi check's plan of CORPORA by its own code (bin/lib/hsi/plan.bash's hsi_plan_corpus:
 # ID SRC MAIN FLAGS RUN-OPTS NAME STDIN KIND, U+001F between, "-" for none)
@@ -260,8 +264,19 @@ hs_judge() {
     hv=$(hs_verdict "$w" "$id" hsi "$hst" "$ex" "$so" "$se" "$pe" "$ig")
     nc=$(grep -c '^core ' "$lg" || true); nr=$(grep -c '^hsi ' "$lg" || true)
     if [ "$cv" = timeout ] || [ "$hv" = timeout ]; then res=timeout
-    elif [ "$cv" = "$hv" ] && [ "$cst" = "$hst" ] && cmp -s "$o.core.stdout" "$o.hsi.stdout" && cmp -s "$o.core.stderr" "$o.hsi.stderr"; then res=equal
-    else res=different; det="status $cst/$hst; $(diff "$o.core.stdout" "$o.hsi.stdout" | head -3 | tr '\n\t' '  ' | cut -c1-120) $(head -c 160 "$o.core.stderr" | tr '\n\t' '  ')"; fi
+    # (all.T's ignore_stdout: a stdout the testsuite does not compare, conc065's count of lines, is not compared here either)
+    elif [ "$cv" = "$hv" ] && [ "$cst" = "$hst" ] && { [ "$ig" = ignore ] || cmp -s "$o.core.stdout" "$o.hsi.stdout"; } && cmp -s "$o.core.stderr" "$o.hsi.stderr"; then res=equal
+    else res=different; det="status $cst/$hst; $(diff "$o.core.stdout" "$o.hsi.stdout" | head -3 | tr '\n\t' '  ' | cut -c1-120) $(head -c 160 "$o.core.stderr" | tr '\n\t' '  ')"
+      # the verdicts alike and the outputs not: hsi's side run again; outputs hsi itself does not repeat (a run's timing in its
+      # stderr, an undefined behaviour's stack) are no difference of the core's: unstable, counted apart (queue 732)
+      if [ "$cv" = "$hv" ] && [ "$cst" = "$hst" ]; then
+        cp "$o.hsi.stdout" "$o.hsi1.stdout"; cp "$o.hsi.stderr" "$o.hsi1.stderr"
+        hs_one "$w" hsi "$id" "$units" > /dev/null < /dev/null
+        if ! { { [ "$ig" = ignore ] || cmp -s "$o.hsi1.stdout" "$o.hsi.stdout"; } && cmp -s "$o.hsi1.stderr" "$o.hsi.stderr"; }; then
+          res=unstable; det="hsi's own two runs differ; $det"
+        fi
+      fi
+    fi
     printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$res" "$cv" "$hv" "${rec:--}" "$nc" "$nr" "$det" >> "$w/rows.tsv"
     printf '%s\t%s\t%s\n' "$id" "$cbest" "$hbest" >> "$w/time.tsv"
     echo "   $res $id: core $cv, hsi $hv, record ${rec:--}; $nc closures on the core, $nr refused; ${cbest}s / ${hbest}s"
@@ -281,7 +296,8 @@ hs_ready() {
 hs_summary() {
   local w=$1
   echo "core.haskell --run: $(wc -l < "$w/rows.tsv") programs: $(awk -F'\t' '$2 == "equal"' "$w/rows.tsv" | wc -l) equal," \
-       "$(awk -F'\t' '$2 == "different"' "$w/rows.tsv" | wc -l) different, $(awk -F'\t' '$2 == "timeout"' "$w/rows.tsv" | wc -l) timeout," \
+       "$(awk -F'\t' '$2 == "different"' "$w/rows.tsv" | wc -l) different, $(awk -F'\t' '$2 == "unstable"' "$w/rows.tsv" | wc -l) unstable (hsi's own runs differ)," \
+       "$(awk -F'\t' '$2 == "timeout"' "$w/rows.tsv" | wc -l) timeout," \
        "$(awk -F'\t' '$2 == "refused"' "$w/rows.tsv" | wc -l) refused (their inputs);" \
        "core verdicts vs the record: $(awk -F'\t' '$3 == $5' "$w/rows.tsv" | wc -l) equal;" \
        "closures on the core $(awk -F'\t' '{s += $6} END {print s + 0}' "$w/rows.tsv"), refused $(awk -F'\t' '{s += $7} END {print s + 0}' "$w/rows.tsv")"
@@ -319,7 +335,8 @@ run_haskell_run() {
   hs_judge "$w" "$reps"
   hs_summary "$w"
   awk -F'\t' '$3 == "refused"' "$w/units.tsv" | cut -f4 | sed 's/:.*//' | sort | uniq -c | sed 's/^ */   module refused: /'
-  ! awk -F'\t' '$2 == "different"' "$w/rows.tsv" | grep -q .
+  # (no pipe into grep -q: under pipefail awk's SIGPIPE made a different row pass)
+  ! awk -F'\t' '$2 == "different" {f = 1} END {exit !f}' "$w/rows.tsv"
 }
 
 # haskell-run-sample: slice 2's light proof. The sample programs of test/core/kernel/haskell-run-controls.txt's first line
@@ -331,15 +348,21 @@ run_haskell_run_sample() {
   hs_env || return 1
   rm -rf "${w:?}"; mkdir -p "$w"
   progs=$(sed -n 's/^;; programs: //p' "$cf"); sp=$(sed -n 's/^;; speed: //p' "$cf")
-  hs_corpora "$w" samples,synthetic || return 1
-  hs_plan "$w" $progs $sp || return 1
+  # (queue 732) the testsuite's programs (its C and its foreign stubs) and controls when its pinned tree is here (bin/hsi pins
+  # --fetch testsuite's marker): never fetched by the sample; without it, said and left out
+  local corpora=samples,synthetic tp="" cprogs
+  if hs_testsuite_here; then corpora=$corpora,testsuite-core tp=$(sed -n 's/^;; testsuite programs: //p' "$cf")
+  else echo "   (no testsuite tree, bin/hsi pins --fetch testsuite: its programs and controls not run)"; fi
+  hs_corpora "$w" "$corpora" || return 1
+  hs_plan "$w" $progs $tp $sp || return 1
   # the controls' programs planned too (a control's program the sample does not judge: its own plan)
   mkdir -p "$w/cplan"; cp "$w/hsi-plan.txt" "$w/cplan/"
-  hs_plan "$w/cplan" $(grep -v '^;' "$cf" | cut -f2 | grep -v '^control/' | LC_ALL=C sort -u) || return 1
+  cprogs=$(grep -v '^;' "$cf" | cut -f2 | grep -v '^control/' | { [ -n "$tp" ] && cat || grep -v '^testsuite/'; } | LC_ALL=C sort -u)
+  hs_plan "$w/cplan" $cprogs || return 1
   hs_ready "$w" || return 1
   hs_judge "$w" 1
   hs_summary "$w"
-  awk -F'\t' '$2 != "equal"' "$w/rows.tsv" | grep -q . && bad=1
+  awk -F'\t' '$2 != "equal" {f = 1} END {exit !f}' "$w/rows.tsv" && bad=1
   local nc; nc=$(awk -F'\t' '{s += $6} END {print s + 0}' "$w/rows.tsv")
   [ "$nc" -gt 0 ] || { echo "   FAIL no closure ran on the evaluator"; bad=1; }
   # the controls: NAME TAB PROGRAM TAB FIND TAB REPLACE TAB WHAT
@@ -349,11 +372,20 @@ run_haskell_run_sample() {
     n=$((n + 1)); c=$w/controls/$name; mkdir -p "$c"
     # the plan's controls (queue 732): plan:stubs a program whose source needs foreign stubs (its main REPL's line, written into
     # the control's directory) with STG and no stubs in its pack: refused by name before either side runs
+    # (a testsuite program's control without its tree: said, not run)
+    if [[ $prog == testsuite/* ]] && [ -z "$tp" ]; then n=$((n - 1)); echo "   control $name: not run (no testsuite tree): $what"; continue; fi
     if [ "$find" = plan:stubs ]; then
       local ob=${prog//\//_}; mkdir -p "$c/src" "$c/pack/$prog"
-      printf 'module Main where\n%s\nmain :: IO ()\nmain = return ()\n' "$repl" > "$c/src/Main.hs"
-      cp -r "$HS_PROGS/samples/Nfib/stg" "$c/pack/$prog/stg"
-      printf '%s\037' "$prog" "$c/src" Main.hs - - Main - plain 0 - - - > "$c/plan.tsv"; echo - >> "$c/plan.tsv"
+      if [[ $prog == control/* ]]; then
+        printf 'module Main where\n%s\nmain :: IO ()\nmain = return ()\n' "$repl" > "$c/src/Main.hs"
+        cp -r "$HS_PROGS/samples/Nfib/stg" "$c/pack/$prog/stg"
+        printf '%s\037' "$prog" "$c/src" Main.hs - - Main - plain 0 - - - > "$c/plan.tsv"; echo - >> "$c/plan.tsv"
+      else
+        # a program of the tree whose pack entry records stubs: its plan, its pack entry's STG without them
+        awk -F'\037' -v i="$prog" '$1 == i' "$w/cplan/plan.tsv" > "$c/plan.tsv"
+        [ -d "$HS_PROGS/$prog/stubs" ] || { echo "   FAIL control $name: $prog's pack entry records no stubs"; nf=$((nf + 1)); continue; }
+        cp -r "$HS_PROGS/$prog/stg" "$c/pack/$prog/stg"
+      fi
       if hs_prep "$c" "$prog" "$c/pack"; then r="FAIL (prepared: the missing stubs not refused)"; nf=$((nf + 1))
       elif grep -q "^stubs	$prog: its foreign stubs are not in haskell-stg-progs" "$c/refused/$ob"; then r="ok   (refused: $(cut -f2 "$c/refused/$ob" | cut -c1-120))"
       else r="FAIL (refused otherwise: $(cat "$c/refused/$ob"))"; nf=$((nf + 1)); fi
