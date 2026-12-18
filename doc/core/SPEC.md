@@ -4127,7 +4127,8 @@ Queue 748 answers the review of 711 (1 HIGH, 3 MEDIUM, 4 LOW) and puts the two r
 grid**, `tools/oneshot/gen-core.py grid NAME`, one unit a shape, each run with `--one-shot heap` and `--one-shot coro`, its
 outputs in `test/core/kernel/oneshot-grid.txt`; managed-sample's rows require every shape's two routes to agree, or a
 `differs` line naming the route difference stated here. Before is 6f043f085's evaluator (07:01:50Z), after this branch's
-(07:06:20Z, and managed-sample's rows 07:07:40Z-07:07:45Z):
+(07:06:20Z and 07:12:07Z, managed-sample's rows 07:12:20Z-07:12:25Z, 43 judged, 0 failed); the last two shapes were added at
+e5d9a9710, their "before" that commit's evaluator:
 
 | Shape (grid unit) | Heap, before | Coroutines, before | Now: heap / coroutines | Done |
 |---|---|---|---|---|
@@ -4144,6 +4145,8 @@ outputs in `test/core/kernel/oneshot-grid.txt`; managed-sample's rows require ev
 | an escaped `:one` k resumed twice (`twice`) | the trap (twice) | the trap | unchanged, both | agree |
 | an abort with nothing pending to an outer one-shot prompt through a resumed generator (`outer-abort`) | ccx | ccx | unchanged, both | agree |
 | an effect: perform and a handler resuming `%k`, twice (`effect`) | 6 | 6 | unchanged, both | agree |
+| the consumer's next inside its own wind (`consumer-wind`, the review's test gap 5) | gg2ag#<void> | gg2ag#<void> | unchanged, both | agree |
+| next as an abort whose region resumes `%k` (kAbort's fast path), then again (`abort-resume`, test gap 3) | z2z, the trap (twice) | z, trap: no prompt tagged "gen" | z2z, the trap, both | found by the grid, fixed |
 
 **The findings, each with its control** (each control failing before its fix; the gate's rows find each again):
 - **HIGH 1, the coroutines skipped the winds' afters** when a panic left a coroutine (an abort to a prompt no coroutine holds,
@@ -4167,6 +4170,13 @@ outputs in `test/core/kernel/oneshot-grid.txt`; managed-sample's rows require ev
 - **MEDIUM 4, an ended coroutine driven again.** coroDrive drove the coroutine a passed-on abort resumed even when it had
   ended meanwhile (its worker gone: a Go slice-bounds panic, status 70). Fixed: drive refuses an ended coroutine or one
   without a worker, and coroDrive traps after a pass-on that ended it. Control: the grid's `redrive` (before: status 70).
+- **Found by the grid: an abort's region ran outside its prompt on the coroutines.** §19.1 runs it at the prompt, and the
+  heap frames run it above the prompt's frame (so an abort or yield within it reaches the same tag's prompt: call/cc's shape,
+  an abort whose region resumes a continuation); the coroutines ran it on the resumer's frames, the prompt gone, so a
+  generator resumed from it found no prompt for its next yield. Fixed: on the coroutines a region that may reach a prompt (a
+  call or a control operation, `plainRegion`) runs as a new prompt of the tag (one tail resume: coroPrompt's fast path, no
+  coroutine taken), a plain one (a yield's record) as before. Control: the grid's `abort-resume` (before: "z", then "no
+  prompt tagged "gen"").
 - **LOW, the pool and kill.** A kill (a handler's prompt taking an abort with nothing to resume) stopped the worker, so each
   such handler made a new coroutine; now the kill resumes the coroutine with a resume that panics in its suspend, the
   worker's job recovers it and the worker goes back to the pool (`runJob`, `kill`). The coroutines an abort passed through
@@ -4193,11 +4203,12 @@ can reach).
 **The compiled route's places.** The compiled route is not built (§19.3): its driver is to be coro.ae's design (§19.8,
 "Where"), so HIGH 1's fix is a rule for it: when CR12's AOT lowers a one-shot capture, the driver's path for a panic out of
 a coroutine must carry the coroutine's wind list (or run its afters) before the panic goes on, as
-`go/arbace/coremanaged/coro.ae` lines 203-213 (drive's defer) now do; the in-region resume (coro.ae lines 334-359), the
-callback's refusal (`go/arbace/coremanaged/run.ae` lines 46-61 and 336) and the kill (coro.ae lines 249-258 and 279-299)
-are the others it carries. jsi's generators (`go/arbace/js/rt/coro.ae`: `coroutine.run` at coro.go's line 120, `resume`
-at line 152, as its forms' positions record) use the same iter.Pull pass-through of a panic, but JS keeps no wind list on a
-shared machine (a throw completes the body; finally runs within it), so they need no change.
+`go/arbace/coremanaged/coro.ae` lines 203-213 (drive's defer) now do; the abort's region at its prompt (coroDrive, lines
+231-266), the in-region resume (lines 353-378), the callback's refusal (`go/arbace/coremanaged/run.ae` lines 46-61 and 336)
+and the kill (coro.ae lines 268-277 and 298-318) are the others it carries. jsi's generators (`go/arbace/js/rt/coro.ae`:
+`coroutine.run` at coro.go's line 120, `resume` at line 152, as its forms' positions record) use the same iter.Pull
+pass-through of a panic, but JS keeps no wind list on a shared machine (a throw completes the body; finally runs within it),
+so they need no change.
 
 **DECISION CR7-OS8: `%k` resumed in its capture's region across another one-shot prompt's coroutine.** The continuation's
 frames are on two coroutines' stacks, the inner one running the resume; the composable resume would run the outer stack

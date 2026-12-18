@@ -695,10 +695,43 @@ def grid_effect():
     return end(ops)
 
 
+def grid_consumer_wind():
+    # the review's test gap 5: the consumer's next inside its own dc.wind, the generator's yields inside its (each after says
+    # which); the heap route's rebasing bound (§19.8) shared by both routes
+    ops = gprims() + [yield_cl(),
+        op(["%first"], "dc.prompt", [], [block([], [
+            wind("%w", [call("%y1", "%yield", ["%one"]), call("%y2", "%yield", ["%two"]), op([], "core.return", ["%y2"])],
+                 say("g")),
+            op([], "scf.yield", ["%w"])])], {"tag": "gen"}),
+        wind("%cw", gen_next("%x", "%first") + [op(["%xv"], "obj.get", ["%x"], attrs={"field": 1})] + show("%xv") +
+             [op([], "core.return", ["%x"])], say("a")),
+    ] + gen_next("%y", "%cw") + show("%y")
+    return end(ops)
+
+
+def abort_resume(res, r):
+    kk, uu, x = u("kk"), u("uu"), u("x")
+    return [op([kk], "obj.get", [r], attrs={"field": 0}), op([uu], "core.undef", []),
+            op([res], "dc.prompt", [], [block([], say("z") + [
+                op([], "dc.abort", [], [block([], [op([x], "dc.resume", [kk, uu], attrs={"tail": True}),
+                                                   op([], "scf.yield", [x])])], {"tag": "gen"})])], {"tag": "gen"})]
+
+
+def grid_abort_resume():
+    # the review's test gap 3: next as an abort whose region resumes %k at once (kAbort's fast path on the heap frames: the
+    # continuation put on the prompt, base == p), then the same %k so resumed again: the trap
+    ops = gprims() + [yield_cl(),
+        op(["%first"], "dc.prompt", [], [block([], [call("%y1", "%yield", ["%one"]), call("%y2", "%yield", ["%two"]),
+                                                     op([], "scf.yield", ["%y2"])])], {"tag": "gen"}),
+    ] + abort_resume("%a", "%first") + [op(["%av"], "obj.get", ["%a"], attrs={"field": 1})] + show("%av") + \
+        abort_resume("%b", "%first") + show("%b")
+    return end(ops)
+
+
 GRID = {"try-wind": grid_try_wind, "try-wind0": grid_try_wind0, "guard": grid_guard, "callcc": grid_callcc,
         "inregion": grid_inregion, "inregion-heap-prompt": grid_inregion_heap_prompt, "inregion-nested": grid_inregion_nested,
         "sort": grid_sort, "late": grid_late, "redrive": grid_redrive, "twice": grid_twice, "outer-abort": grid_outer_abort,
-        "effect": grid_effect}
+        "effect": grid_effect, "consumer-wind": grid_consumer_wind, "abort-resume": grid_abort_resume}
 
 
 # --- queue 748's pool and kill units (managed-sample's rows; managedrun's measure prints goroutines= and workers=)

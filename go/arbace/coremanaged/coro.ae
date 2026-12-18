@@ -238,6 +238,11 @@ passed through left suspended), for a negative control (bin/core-kernel managed-
       (when (== (.-target req) co)
         (when (== (.-pending co) 0)
           (kill m co))
+        ;; the abort's region runs at its prompt, the prompt still there (§19.1, as the heap frames run it above the prompt's
+        ;; frame): a region that may reach a prompt of its tag (a call, a control operation) runs as a new prompt of the tag
+        ;; (one tail resume: coroPrompt's fast path, no coroutine), a plain one (a yield's record) here (queue 748)
+        (when (not (plainRegion (aget (.-regs (.-c req)) 0)))
+          (return (coroPrompt m (.-f req) (.-c req))))
         (return (run m (.-f req) (aget (.-regs (.-c req)) 0) 0)))
       (when (== cur nil)
         (trap "an abort to a prompt tagged %q no coroutine holds" (.-s (.-c req))))
@@ -245,6 +250,20 @@ passed through left suspended), for a negative control (bin/core-kernel managed-
       (when (.-ended co)
         (trap "a one-shot continuation whose coroutine has ended (left by an escape or stopped)"))))
   (return nil true))
+
+(go/func plainRegion "plainRegion is whether region b's steps, its nested regions' included, neither call nor control (no
+prompt, capture, abort, resume, wind or force): run, it cannot reach a prompt.\n"
+  ^bool [^{:tag (* blk)} b]
+  (for [i 0] (< i (len (.-ops b))) (inc! i)
+    (let [c (addr (aget (.-ops b) i))]
+      (switch (.-kind c)
+        (case [kCall kPrompt kCapture kAbort kResume kWind kForce] (return false))
+        (case [kClosure kThunk])
+        (default
+          (range [_ r (.-regs c)]
+            (when (not (plainRegion r))
+              (return false)))))))
+  true)
 
 (go/func passOn "passOn suspends the running coroutine with req, an abort to a prompt further out that co, suspended, passed on;
 if the running coroutine is killed meanwhile (its prompt took the abort with nothing to resume), co is killed with it when no
