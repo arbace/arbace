@@ -3455,7 +3455,10 @@ Seven crops are attached (C, MLIR, Scheme, assembly, Wasm, LLVM, the JVM). The o
   CRS19), so its slices are the next task's, each with its corpus extracted first.
 - **Data the VM lacks:** C++'s native reader (`read-cpp-native`, no oracle) reads libstdc++'s headers from the tree made from gcc
   15.2.0's tarball (bin/lib/repr-cpp/sysroot.bash), which is not here (nor are assembly's a64-libgcc files, the same tarball).
-- **A build:** Java's (repr/java's read runs on javac's tool executable), JavaScript's (jsi's front end, `bin/repr-js build`), the
+- **Java's, next with those:** repr/java's read on javac's tool executable is a build, but its read without javac
+  (`--no-javac`, the native parser and provider, JN9e) runs on stage 0 and fits the design; its corpora (jdk26u's sources, the
+  Java checks' tests) are here, and its reads are evaluated too.
+- **A build:** JavaScript's (jsi's front end, `bin/repr-js build`), the
   JVM's absent corpora (bin/javac-vendor), Wasm's Go-built modules; and every crop's compiled server program (§17.9).
 - **Not by this design:** Go's native reader (entangled, CR10-A8 (b)); the helper-dump readers' oracle routes (CR10-A14 (c));
   Clojure's, the core's own reader, in the REPL's process (CRS19 (b)).
