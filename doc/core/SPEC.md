@@ -2398,7 +2398,7 @@ is refused.
 
 | dialect | a unit | its name |
 |---|---|---|
-| the flat dialect (CR2, §10) | one command, one top-level operation: a `core.func` (a declaration or a native), a `core.code`, a `mach.fetch`, a `flat.static` or `flat.static-at`, a `flat.static-alias`, a `flat.data`, a `unit.fn-alias`, a `unit.init`, the `unit.entry` (CR6-P2) | `[KIND & NAME]`: `[:fn "f"]`, `[:native "f"]`, `[:code "f"]`, `[:mcode "f"]`, `[:static N]`, `[:alias N]`, `[:data N OFFSET]`, `[:fnalias "f"]`, `[:init H]`, `[:entry]`; a function by its symbol, a static by its name as the node program writes it (an internal one's `"[TU \"name\"]"`), an anonymous static `["anon" H]` by its data, an undefined object `["at" K]` by its order, an initializer by its text (H, 16 hex digits of a SHA-256) (CR6-P3) |
+| the flat dialect (CR2, §10) | one command, one top-level operation: a `core.func` (a declaration or a native), a `core.code`, a `mach.fetch`, a `flat.static` or `flat.static-at`, a `flat.static-alias`, a `flat.data`, a `unit.fn-alias`, a `unit.init`, the `unit.entry` (CR6-P2) | `[KIND & NAME]`: `[:fn "f"]`, `[:native "f"]`, `[:code "f"]`, `[:mcode "f"]`, `[:static N]`, `[:alias N]`, `[:data N OFFSET]`, `[:fnalias "f"]`, `[:init H]`, `[:entry]`; a function by its symbol, a static by its name as the node program writes it, an internal one by its symbol, `["internal" "name"]` (its node name `"[TU \"name\"]"`, TU its translation unit's number in the program, the link's: CR6-Q3 (b), §16.15), an anonymous static `["anon" H]` by its data, an undefined object `["at" K]` by its order, an initializer by its text (H, 16 hex digits of a SHA-256) (CR6-P3) |
 | the program's link (flat) | `unit.link` | the program's name, `:source {:crop :c :link P}` |
 | the structured dialect (CR4a, §11) | a top-level operation: a `unit.tu` (a file: the main file or a header unit) or a `type.layout` (CR6-P5) | `[:tu N KIND KEY]` (the header unit's key or the file's namespace), `[:layout N]` |
 | the program's link (CR4a) | `unit.link` | `:source {:crop :c :link P}` |
@@ -2442,8 +2442,11 @@ one a program) and gives its units, one a command in the program's order, and it
   `:fn` and `:to`, `unit.entry`'s `:fn` and `:start`) and a static's `:static` (`flat.static`, `flat.static-at`, `flat.data`,
   `flat.global`, `flat.static-alias`'s `:static` and `:of`) its name, not its index;
 - the link unit `(core/unit {:next-id 2 :source {:crop :c :link P}})` with one `(op [] unit.link [] :attrs {:fns [NAME ...]
-  :statics [NAME ...]} :id 1)`: the functions' names in index order from 0, the statics' from 1. It records the statics'
-  numbering because the node program does not give statics their indices in its text's order (`at` commands come late).
+  :statics [NAME ...] :tus {NAME TU}} :id 1)`: the functions' names in index order from 0, the statics' from 1. It records the
+  statics' numbering because the node program does not give statics their indices in its text's order (`at` commands come
+  late). `:tus` (CR6-Q3 (b), `unit` 14; left out when there is none) gives each internal static's translation unit's number:
+  its unit's `flat.static` holds `:name` its symbol, and the link gives it back its node name `"[TU \"name\"]"`, as
+  `link-commands` gives it to its lowered `static` command.
 
 `link` is `split`'s inverse: the units in order, each name its index, each unit's ids after the ones before it, each command's
 location its line of `P.nodes`, the header `{:next-id N :source {:crop :c :nodes P}}`. **Linked, the units are the raised unit
@@ -3287,10 +3290,105 @@ Haskell's `synthetic/primops-word`: its whole text 205,068,621 bytes before, **4
 it ran 482 s before the cap and 127 s after (6.2 GB at its peak both times: the lowering's, not the text's).
 
 Found on the way, not the printer's: a Clojure namespace's units' keys depend on what the process loaded before it. The first
-run's proof code was other than the second's, and 34 of Clojure's 571 units had other keys: every program's `[:counters]` unit
-(CR6-P25: as designed; 21 of the 24 namespaces hold one) and 13 regions, each a `defprotocol` (`arbace.core.protocols/CollReduce`, `arbace.data/Diff`,
-`arbace.reflect/Reflector`, ...). With the same proof code, the printer before and after gave equal keys (the table's row).
-The protocols' regions are CR6-P25's case again and are left for the review of CR6's managed units.
+run's proof code was other than the second's, and 34 of Clojure's 571 units had other keys: 21 `[:counters]` units (CR6-P25:
+as designed, one a namespace that has one) and 13 regions, each a `defprotocol` (`arbace.core.protocols/CollReduce`,
+`arbace.data/Diff`, `arbace.reflect/Reflector`, ...). With the same proof code, the printer before and after gave equal keys
+(the table's row). The protocols' regions are CR6-P25's case again and are left for the review of CR6's managed units.
+
+**CR6-Q3 as built** (`arbace/kernel/units.ae`: `internal-name`, `names`, `split`, `link`, `link-commands`). The node program
+writes an internal static's name `"[TU \"name\"]"`, TU its translation unit's number in the program (ci's builder: the key
+`[unit name]` printed), so musl's `vfprintf.c`'s `xdigits` was `"[22 \"xdigits\"]"` in one program and another number in the
+next, and its unit, its data and every unit naming it differed from program to program.
+
+- `split` names an internal static by its symbol, `["internal" "xdigits"]` (its unit `[:static "internal" "xdigits"]`; one
+  met again `[["internal" NAME] K]`, as every name), and its `flat.static` holds `:name "xdigits"`. A name that does not print
+  back the same from `[TU NAME]` stays as it is.
+- The link keeps the numbers: `unit.link`'s `:tus {NAME TU}`, left out when the program has no internal static. `link` gives each
+  internal `flat.static` its node name back, and `link-commands` gives it to its lowered `static` command, so the linked unit
+  is the raised unit byte for byte and the node program is the node text byte for byte (`units sample`'s `c-sample` row).
+- **`unit` is raised to 14** (`unit.link`'s `:doc` in `test/core/flat.edn` names `:tus`). Every unit holding a `unit.*`
+  operation moves with it, in every crop: every program's link, C's `unit.init`, `unit.fn-alias` and `unit.entry`, the
+  managed crops' shells and `unit.region` units. Over M1's 48 C programs, 2,672 of 63,726 units' by-name keys moved: the 48
+  links, 48 entries, 712 function aliases and 1,170 initializers (the `unit` version; an initializer naming an internal
+  static is renamed too, its name a hash of its text), 385 internal statics (their names and `:name`), 271 code units and 38 static aliases that name one. The
+  functions' declarations (27,798), natives (15,219) and data (1,955) did not move, nor did any other code unit.
+- `test/core/dialects.edn` only grows: a version raised is a line of its own after the table, `["unit" 14 "288961d2..."]`,
+  which `arbace.kernel.enc/dialects-table` adds to the dialect's `:versions` (the registry and `enc`'s dialect check read the
+  table through it). The table's lines are as they were.
+
+**The controls** (`units sample`; each fails on the base, 097134648 with the controls alone, and passes here):
+
+| control | on the base | here |
+|---|---|---|
+| `statics-renumbered`: c-sample's internal statics in translation unit 3, not 0 (another program's link order); its units by key, and linked back | 7 of 17 units moved by name: FAIL | 0 of 17; linked, the renumbered unit byte for byte: ok |
+| `static-changed`: renumbered and one static changed (`counter`'s size 4 made 8) | 7 of 17 moved: FAIL | 1 of 17 (the static's own unit): ok |
+
+**The store's sharing measured again** (scratch `core.d783`, as 769a's `core.m1q dedupe`: each program's raised unit split and
+encoded, each unit's section bytes and by-name key; the links left out; libc-like a unit whose name, translation unit numbers
+taken out, is in at least 10 of the programs). M1's C programs outside gcc's corpora, 29 programs, 45,475 units:
+
+| | units | section bytes | distinct by key, the base | their bytes | distinct by key, CR6-Q3 (b) | their bytes |
+|---|---:|---:|---:|---:|---:|---:|
+| libc-like | 38,327 | 27,735,824 | 3,780 | 7,797,263 | 3,603 | 6,974,574 |
+| the programs' own | 7,148 | 8,174,239 | 3,082 | 5,741,770 | 2,970 | 4,965,824 |
+| all | 45,475 | 35,910,063 | 6,862 | 13,539,033 | 6,573 | 11,940,398 |
+
+With gcc's corpora, the 48 programs, 63,678 units, 61.4 MB: 7,589 distinct (29.2 MB) on the base, 7,288 (27.6 MB) here;
+libc-like 8.49 MB on the base, 7.66 MB here.
+
+**The note's estimate (about 1.3 MB) is not reached: the translation units' numbers were the smaller part of the numbering.**
+The rest is the functions' occurrence numbers. A static function (musl's `static inline` ones, `__syscall3`, `a_cas`,
+`__FLOAT_BITS`, ...) is in the node program by its symbol alone, `(fn ID "a_cas")`, once in each translation unit that defines it;
+the split names the K-th `["a_cas" K]`, and K is the order of the translation units the program links. Two of `fmt_fp`'s ten
+variants differ only in `["__FLOAT_BITS" 4]` against `["__FLOAT_BITS" 6]`, and `["__DOUBLE_BITS" 5]` against `["__DOUBLE_BITS" 6]`;
+`__lock`'s in `["a_cas" 7]` against `["a_cas" 11]`. Of the 11,794 code units of the 48 programs, 8,158 are a repeat's, `[:code NAME K]`. As a
+bound, the same units with every function's occurrence number taken out of their forms (`[NAME K]` made `NAME`, which also
+merges two different static functions of one name) leave libc-like 725 distinct units, 962,581 bytes, and all 1,638, 2,959,244
+bytes (CR6-Q-D4 below).
+
+**Decisions (CR6-Q-D1 to CR6-Q-D7), the ones this work took:**
+
+**DECISION CR6-Q-D1: where the cap lives.** (a) **A constant of the printer, `arbace.kernel/indent-cap`, 16**; (b) an option of
+`print-unit` (a second canonical text). *Taken: (a)*: one canonical text. `tools/oneshot/gen-core.py` (queue 704's probe
+generator, not a canonical text: the evaluator reads it, nothing prints it back) keeps its own unbounded indentation.
+
+**DECISION CR6-Q-D2: an internal static's name.** (a) **`["internal" NAME]`**; (b) the bare symbol `NAME` (an external static of
+the same symbol would make the two `[NAME K]` by order, which is the numbering again); (c) `[NAME TU]` (keeps the number).
+*Taken: (a).*
+
+**DECISION CR6-Q-D3: the numbers in the link.** (a) **`:tus {NAME TU}`**, the internal statics only; (b) a vector beside
+`:statics`, one entry a static, nil for the external ones; (c) the node names themselves in `:statics` (the units' names
+then held twice). *Taken: (a).*
+
+**DECISION CR6-Q-D4: the static functions' occurrence numbers (not built: for the user).** The ruling named the statics; the
+measurement says the functions' `[NAME K]` keep most of libc's copies apart.
+- (a) Leave them: libc-like 6.97 MB a store over the 29 programs.
+- (b) **A repeated static function named by its code**: `[NAME H]`, H the hash of its code unit with its own name and the names
+  it calls taken out (a cycle of static functions hashed as one, as the content key's components, §16.8), K only among
+  identical copies of one program (interchangeable). The split and link only; `unit` up again. About 1 MB by the bound above.
+- (c) ci's builder writes a static function's translation unit, as it does a static's (`[TU "name"]`), and the link keeps it
+  as `:tus` here: every node program and its records move, and `[NAME K]` stays for one symbol's copies across translation
+  units, the common case (`__syscall3` in every file of musl that makes a system call).
+- *Recommended: (b).*
+
+**DECISION CR6-Q-D5: `test/core/dialects.edn` append-only.** (a) **A raised version a top-level form after the table, one a line**,
+read by `dialects-table`; (b) each `:versions` written one entry a line inside the table (the closing line still moves, and
+the table's lines must be rewritten once); (c) one file a version raised. *Taken: (a).*
+
+**DECISION CR6-Q-D6: the controls' second program.** (a) **c-sample's text with its translation unit's number rewritten** (0 to
+3), as another link order gives it; (b) two corpus programs that share a musl function (each judge a minute, and the pair
+depends on the musl hold). *Taken: (a)*; the measurement above is (b)'s at scale.
+
+**DECISION CR6-Q-D7: the records that move.** Not re-recorded here (the task's rule): `test/core/kernel/c-sample-units.core`
+(its three internal statics, the nine operations naming them, three initializers' names and the link; `units sample`'s first row fails
+until it is printed again: `arbace_tool -m arbace.kernel.units split test/core/kernel/c-sample.core`). No other committed record
+holds a C unit's key or name: `test/core/bound/*.core`'s `:decl-key`s are `[:fn NAME]` units' (no `unit` operation, no
+static), unchanged (`bound`: 18 judged, 0 failed).
+
+**For the main host:**
+- `test/core/kernel/c-sample-units.core` printed again (above), then `bin/core-kernel units sample` (light);
+- the gate's steps on these paths (`bin/gate --plan` names them): the core's units and enc steps, and C's flat path's;
+- CR6-Q-D4 for the user.
 
 
 ## 17. CR10: attachment, a crop's reader and printer over a pipe
