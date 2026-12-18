@@ -7471,9 +7471,13 @@ none.
 ### 27.11 The main host's runs (x86_64), slice 2
 
 - `bin/core-kernel haskell-run-sample` and `bin/core-kernel haskell --run --reps 5` (the 63 programs, the speed).
-- The testsuite's and nofib's programs (check-hsi-own.edn's `:libs :own`, 894 more, and check-hsi.edn's): their trees fetched
-  (`bin/hsi pins --fetch testsuite nofib`); `haskell --run` plans only the corpora the tree holds, so this asks for its plan to
-  take bin/hsi check's (its `one`'s arguments, stdin and C stubs) first.
+- The testsuite's and nofib's 894 programs (check-hsi-own.edn's `:libs :own` of those corpora; since queue 732, §27.13, the run
+  plans them as bin/hsi check does, by its own code, with their arguments, stdin and C stubs): `bin/hsi pins --fetch testsuite
+  nofib`, then `bin/core-kernel haskell --run --corpus testsuite-core,nofib --own` (`--corpus testsuite-core,nofib` alone: every
+  program of the two corpora, check-hsi.edn's). The pack haskell-stg-progs holds the STG of 784 of the 894 (47 of them with
+  their foreign stubs, which the run builds with ci as check does), 47 a dump failure and 63 no entry (refused by name: `no-dump`,
+  `unrecorded`). Read from hsi's record: check-hsi.edn's `:run` of the 832 it holds sum to 1,993 s of hsi, so both sides about
+  4,000 s one at a time, plus each program's lowering and `hscore aot`: one to two hours.
 
 ### 27.12 The merge
 
@@ -7484,6 +7488,84 @@ test/docs/claude-md-test.bash's one control on that phrase drops corehs from the
 verbs and help (`haskell --run` and `haskell-run-sample` beside `go --run`, `go-run-sample`, `python --run` and
 `python-run-sample`), the no-verb list their union, and `-h` printed by its end marker (727); test/gate/core-kernel-help-test.bash
 holds on it. §27.9 to §27.11 keep their numbers, inside §27 before §28. No dialect moves: `bin/core-kernel enc` names none.
+
+### 27.13 The plan: bin/hsi check's arguments, stdin and C stubs (queue 732)
+
+Built on branch haskell-run-plan-732-1218 from 0304f56c0 (this host, arm64, CPUs 0-3, GOMAXPROCS 2, under `ulimit -v 8 GiB`).
+
+**What changed.** `bin/core-kernel haskell --run` planned the samples and the synthetic corpus by a copy of bin/hsi check's
+loop (each NAME.args and NAME.stdin read again) and ran each program with none of the rest of check's inputs, so the
+testsuite's and nofib's programs could not run. Now the plan is check's own: its plan loop and the parts of its `one` that make
+a program's run inputs moved, as they were, from bin/lib/hsi/check into **bin/lib/hsi/plan.bash**, which check and
+bin/lib/core/haskell-run both source; check calls each function where its code stood (the moved text compared with check's
+before the move: equal but each `return 0` after a result line, now `return 1` with check's `|| return 0`), and the plan both
+make of samples, synthetic and the testsuite (on a tree of its tests' files as testsuite-run.edn's `:files` name them, nofib
+absent here) is the same 806 rows byte for byte. What the core's plan carries, from that code:
+
+- `hsi_plan_corpus` (check's rows ID SRC MAIN FLAGS RUN-OPTS NAME STDIN KIND): **the arguments** (a sample's NAME.args, a test's
+  extra_run_opts as test/haskell/eval/run_plan.ae plans them from testsuite-run.edn, nofib's PROG_ARGS and FAST_OPTS), **the
+  stdin** (NAME.stdin, nofib's .faststdin, boot.edn's made input) and the flags (all.T's, nofib's SRC_HC_OPTS and its C);
+- `hsi_run_flags`, `hsi_run_stubs` (**the foreign stubs** haskell-stg-progs records with the program's STG, taken when its source
+  exports a function or imports a wrapper or a capi function; the pack lacking them: refused by name, check's `:unrecorded`),
+  `hsi_run_native` (its own C and its stubs' built by ci, `--c`, `--c-main`; its Cmm, `--cmm`; its assembly, `--asm`),
+  `hsi_run_rts` (`--threaded`, `--with-rtsopts`), `hsi_run_io` (the run's stdin and arguments in its directory: a made stdin
+  copied in, /dev/null as the empty file, a `<` in the arguments the stdin's);
+- `hsi_skipped`, `cpu_limit` and `wall_cap` (with `hsi_cpu_caps`: test/haskell/cpu-caps.tsv, CORE_HASKELL_TIMEOUT for
+  HSI_TIMEOUT), `own_ref` and `ignore_stdout` (the judge, CR11-H22).
+
+`--corpus C,...` names the corpora (default samples,synthetic); `--own` keeps check-hsi-own.edn's `:libs :own` among them. The
+run guard of `hs_one` (§27.9's incident) admits the three trees' directories (test/haskell/eval, the testsuite's tests, nofib)
+and the run's copy under the run's own work directory; `hs_prep` makes each program's inputs once (W/la/ID, W/stubs/ID) under
+its work directory.
+
+**Measured here** (the testsuite and nofib trees are not on this host, nor GHC's source tree, so no C is built here):
+
+| run | programs | result |
+|---|---|---|
+| `haskell-run-sample` (04:05-04:06 UTC) | 9 (Echo and runtime-textio added: arguments and stdin), 15 controls | 9 equal, 15 caught; Nfib 3.09 / 2.99 s (1.03x) |
+| `haskell --run` (04:07-04:08) | 63 | 62 equal, 0 different; samples/Loop a timeout (the core's side out of memory at the 8 GiB cap, §27.9's) |
+| the plans, by reading | 806 rows (63 and the testsuite's 743) | check's plan before the move and plan.bash's equal byte for byte |
+| the stubs, by reading | a fixture given ffi008's recorded stubs | the plan carries the pack's ffi008_stub.c and .h, `--c` given |
+
+**The plan's controls** (test/core/kernel/haskell-run-controls.txt, `plan:`): `stdin-withheld` (Echo's stdin: its verdict fail,
+status 3, where pass), `stdin-withheld-textio` (runtime-textio's: fail where pass), `arg-dropped` (Echo's `y`: its stderr
+`Echo ["x"]`, fail where pass), each alike on both sides; `stubs-withheld` (a module with a foreign export, its pack holding its
+STG and no stubs: refused by name, `control/stubs: its foreign stubs are not in haskell-stg-progs`).
+
+### 27.14 Decisions queue 732 adds (CR11-H21 to CR11-H24), not taken: what is built carries the recommended option
+
+**DECISION CR11-H21: where the run's plan comes from.**
+- (a) **bin/hsi check's own code, moved into a library both source (bin/lib/hsi/plan.bash): its plan loop and the run inputs of
+  its `one`, check calling them where they stood**: one code for the arguments, stdin, flags, stubs, C, RTS and limits. Its cost:
+  bin/lib/hsi/ is in hsi's gate key (test/gate/crops/haskell.edn's `:hsi`), so hsi's steps run again once on the main host;
+  hscore's key (bin/lib/core/haskell-build's) is unchanged.
+- (b) A mode of bin/hsi check that writes each program's run line (its `hsi run` arguments, stdin, directory) for the core to read:
+  hsi's plan exactly, but check's prelude (hsi's build, its libraries and images, GHC's source tree for the RTS headers) even for
+  the samples, and the core's runs tied to check's work directory.
+- (c) The core restating check's plan (as 724 did for the samples): two copies to keep in step, which this task's rule forbids.
+- *Recommended: (a).*
+
+**DECISION CR11-H22: the judge of a program.**
+- (a) **As bin/hsi check judges it, by its moved code: on an arm64 host the arm64 reference, then `own_ref` (the golden files,
+  `golden:`, `boot:`, `ignore`, a pending test's last newline), then GHC's record, all.T's ignore_stdout; no reference the verdict
+  `no-ref`**; equal (§27.9) unchanged: the verdicts and the outputs both sides', byte for byte.
+- (b) own-verdicts.tsv alone (724's, the samples'): the testsuite's and nofib's golden, boot, ignore and pending rows misread.
+- *Recommended: (a).*
+
+**DECISION CR11-H23: a program whose inputs cannot be made.**
+- (a) **Refused by name before either side runs, a row `refused` with its class (`no-dump`, `unrecorded`, `stubs`, `c-build`,
+  `cmm-main`, `skipped`), counted apart and not a failure**: as check's `:no-dump`, `:unrecorded`, `:hsi` (c-build) and
+  `:skipped` results.
+- (b) Run on hsi alone: a verdict nothing of the core made.
+- (c) The run fails: 110 of the 894 have no STG in the pack today.
+- *Recommended: (a).*
+
+**DECISION CR11-H24: the plan's controls.**
+- (a) **In haskell-run-sample, on the samples: a stdin withheld (Echo, runtime-textio) and an argument dropped (Echo), each
+  verdict changed alike on both sides; a missing stub on a fixture (a module with a foreign export, its pack the STG and no
+  stubs) refused by name**: this host has no testsuite tree, whose ffi programs are the stubs' users.
+- (b) The stub control on the testsuite's ffi programs (ffi008 and others): the main host's only, the sample needing the trees.
+- *Recommended: (a)*, (b) beside it on the main host once the sample runs there with the trees.
 
 ## 28. CR11: Go's evaluator over goi's machine (slice 2, queue 716)
 
