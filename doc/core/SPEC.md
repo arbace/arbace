@@ -3309,13 +3309,32 @@ run), its entries in `arbace.attach`'s tables (`crop-dialects`, `crop-sources`, 
 `bin/lib/attach/program.bash`, its samples in `arbace.attach.check/crop-samples`, and its corpus to `bin/core-kernel attach
 corpus CROP SPEC MODE`.
 
-**The judge, since 740** (`arbace.attach.check/same`, every crop): `=`; CR6's `enc/difference` (kinds and metadata at every depth);
-the two values' CR6 encodings (one unit of the crop's dialect) byte for byte (CR10-A18); and the crop's `.ae` text byte for byte
-where it has one (`ae-texts`: C's unit texts, Scheme's forms file).
+**The judge, since 740** (`arbace.attach.check/same`, every crop; its interface `(same CROP A B)`, nil or why not): CR6's
+`enc/difference` (kinds, values and metadata at every depth, a double by its bits: `=` without its NaN, so `=` is not asked
+apart, review 769b's L2); the two values' CR6 encodings (one unit of the crop's dialect) byte for byte (CR10-A18); the crop's
+`.ae` text byte for byte where it has one (`ae-texts`: C's unit texts, Scheme's forms file, assembly's, Wasm's, LLVM's and the
+JVM's layouts); and, since review 769b (M1), **the crop's printed output of both values** (`prints`): Wasm's binary encoder with
+the layer (a script's commands each), the JVM's class file, as hex, and the text crops' `:print` with the layer. The values and
+texts judge what the reader gave; the printed outputs judge what a consumer makes of it, where an order or a map's kind CR6 does
+not keep could still matter (H1, Wasm's). A crop absent from `prints` (C's, MLIR's) is judged without; a crop attached later adds
+its printer there.
 
-**The control, each crop** (`attach check`'s `CROP garbled-forms`): the server's `:garble` with `:of`, a request of the crop's
-own: the server runs its first sample's read and flips one byte near the end of the reply's frame, which lies in the forms' unit;
-the client refuses it as `:malformed` with CR6's message (the unit's bytes do not hash to its by-name key), within 60 s.
+**The controls, each crop** (`attach check`):
+- `CROP garbled-forms`: the server's `:garble` with `:of`, a request of the crop's own: the server runs its first sample's read
+  and flips one byte near the end of the reply's frame, which lies in the forms' unit; the client refuses it as `:malformed` with
+  CR6's message (the unit's bytes do not hash to its by-name key), within 60 s. It proves the transport, not the judge: CR6's
+  digest refuses the frame before any value exists (review 769b's M2).
+- `CROP judge controls` (review 769b's M2): the first sample's real value changed in one place, each way that applies of six (a
+  list made a vector; a form's metadata dropped, or added where it has none; a double's sign flipped; a long made one more; a
+  string made longer; a keyword renamed), each fed to `same` against the value and each refused; at least three must apply.
+- `CROP canon-removed` (M2): the crop's `.ae` writer with CR10-A15's order undone for the run (`unordered`: Scheme's
+  `layer-str`, Wasm's `canon`, the JVM's `entries`, C's layout's `form-str` for assembly and LLVM): some sample's attached value
+  must be refused (the `.ae` texts differ), so the `.ae` comparison is shown to see an order its writer depends on.
+- `wasm judge sees H1` (M1's control): `names-2.wasm`'s attached value is the same, and with `names-of`'s index order undone
+  (e899e08f5's `names-of`) it is refused, the printed outputs differ. The reviewer's probe on e899e08f5's `names-of` and this
+  judge, 2026-12-18 11:15:37 UTC: names-2-10 and names-0-11 **different** (the printed outputs), names-0-3 the same; with the fix
+  (11:15:40) all three the same, each attached value encoded back to its file.
+- `CROP printed back` (H1): each sample's value, in process and attached, printed back to its input byte for byte.
 
 #### Scheme (repr/scheme)
 

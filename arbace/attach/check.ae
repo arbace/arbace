@@ -1,9 +1,11 @@
 (ns arbace.attach.check
   "CR10's proof (doc/core/SPEC.md §17.8): bin/core-kernel attach.
 
-  check ROOT            the samples read in process and through the attached server, the same values (=, and CR6's judge:
-                        metadata at every depth) and C's .ae texts byte for byte; the printers both ways; an error both ways
-                        the same; C's REPL reading its header through the attachment; the negative controls (a killed server, a
+  check ROOT            the samples read in process and through the attached server, the same values (CR6's judge: kinds,
+                        values and metadata at every depth; the CR6 encodings, the crop's .ae texts and its printed outputs
+                        byte for byte: same); the printers both ways, and each value printed back to its input; an error both
+                        ways the same; C's REPL reading its header through the attachment; the judge's controls (a real value
+                        mutated, a writer's map order undone, Wasm's H1); the negative controls (a killed server, a
                         truncated reply, a version mismatch, a stale program and a current one, a stale server, a request past
                         its deadline, a garbled reply, a server that exits mid-request, a request after a failure, a control
                         verb with the controls off), each refused with its class and message within its bound
@@ -80,16 +82,50 @@
     (try (:bytes (enc/encode-file [{:name [:value] :header nil :forms [v] :dialects (at/dialects-of reg crop)}]))
          (catch Throwable _ nil))))
 
+(defn- hex ^String [^bytes b] (.formatHex (java.util.HexFormat/of) b))
+
+(defn- printing
+  "f's value, or the message of what it threw (a printer that refuses a value refuses it both ways alike)."
+  [f]
+  (try (f) (catch Throwable e (str "threw: " (or (.getMessage e) e)))))
+
+(defn- text-print
+  "A text crop's printer of a read's value: its :print (arbace.attach.CROP/print-local) of the forms, with the layer and the
+  dialect when the read has them (the original text)."
+  [crop]
+  (fn [v] (when (and (map? v) (:forms v))
+            (printing #((requiring-resolve (symbol (str "arbace.attach." (name crop)) "print-local")) (select-keys v [:forms :layer :dialect]))))))
+
+(def prints
+  "Each crop's printer of a read's value, for the judge (review 769b's M1): what the crop's own printer makes of the value, so
+  that a difference no value comparison sees (a map's order or kind that a printer depends on) is seen in its output. Wasm's
+  binary encoder (arbace.repr.wasm.binary/encode, with the layer; a script's commands each), as hex; the JVM's class file (its
+  :print), as hex; the text crops' :print with the layer. A crop absent here (C's, MLIR's: their samples print both ways in
+  attach check) is judged without."
+  {:wasm (fn [v] (when (and (map? v) (vector? (:forms v)))
+                   (let [encode (requiring-resolve 'arbace.repr.wasm.binary/encode)
+                         e (fn [items layer] (printing #(hex (encode items layer))))
+                         fs (:forms v)]
+                     (if (and (map? (first fs)) (:head (first fs)))
+                       (str/join "\n" (for [c fs] (if (:items c) (e (:items c) (:layer c)) "-")))
+                       (e fs (:layer v))))))
+   :jvm (fn [v] (when (and (map? v) (:forms v))
+                  (printing #((requiring-resolve 'arbace.attach.jvm/print-local) {:forms (:forms v)}))))
+   :scheme (text-print :scheme)
+   :asm (text-print :asm)
+   :llvm (text-print :llvm)})
+
 (defn- same
-  "nil when the two values are the same (=, CR6's difference: kinds and metadata at every depth; since queue 740 their CR6
-  encodings byte for byte, and the crop's .ae texts byte for byte where it has one), else why not."
+  "nil when the two values are the same, else why not: CR6's difference (kinds, values and metadata at every depth, a double by
+  its bits: = without its NaN, review 769b's L2); since queue 740 their CR6 encodings byte for byte, and the crop's .ae texts
+  byte for byte where it has one; since review 769b the crop's printed outputs of both values (prints)."
   [crop a b]
-  (cond
-    (not= a b) "not ="
-    :else (or (when-let [d (enc/difference a b)] (str "CR6's judge: " (pr-str d)))
-              (when-not (java.util.Arrays/equals ^bytes (enc-bytes crop a) ^bytes (enc-bytes crop b)) "the CR6 encodings differ")
-              (when-let [t (ae-texts crop)]
-                (when-not (= (t a) (t b)) "the .ae texts differ")))))
+  (or (when-let [d (enc/difference a b)] (str "CR6's judge: " (pr-str d)))
+      (when-not (java.util.Arrays/equals ^bytes (enc-bytes crop a) ^bytes (enc-bytes crop b)) "the CR6 encodings differ")
+      (when-let [t (ae-texts crop)]
+        (when-not (= (t a) (t b)) "the .ae texts differ"))
+      (when-let [p (prints crop)]
+        (when-not (= (p a) (p b)) "the printed outputs differ"))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the controls (§17.5)
@@ -277,15 +313,13 @@
   canonical text)."
   #{:scheme :asm :llvm})
 
-(defn- hex ^String [^bytes b] (.formatHex (java.util.HexFormat/of) b))
-
 (defn- printed-back
   "[PRINTED ORIGINAL] of a sample's value v read with args a, where the crop prints a read back to its input (review 769b's H1:
   the attached value, not only the in-process one): Wasm's binary module read with :full encoded (arbace.repr.wasm.binary/encode)
   against the file's bytes, the JVM's class file printed (but the bare forms') against its bytes, as hex; a text crop's forms
   printed with their layer against the text. nil where there is none; a printer that throws gives its message."
   [crop a v]
-  (let [p (fn [f] (try (f) (catch Throwable e (str "threw: " (or (.getMessage e) e)))))
+  (let [p printing
         file (fn [] (hex ((requiring-resolve 'arbace.attach.jvm/class-bytes) a)))]
     (when (and (map? v) (seq (:forms v)) (not (and (map? (first (:forms v))) (:head (first (:forms v))))))
       (cond
@@ -296,6 +330,86 @@
         (layer-prints crop) (when (:layer v)
                               [(p #((requiring-resolve (symbol (str "arbace.attach." (name crop)) "print-local")) (select-keys v [:forms :layer :dialect])))
                                (or (:text a) (slurp (:path a)))])))))
+
+(defn- mutate-first
+  "[true X'] with f applied to x's first part (depth first, a map's values in its order) that pred holds of, else [false x]; the
+  collections on the way rebuilt with their kind and metadata."
+  [pred f x]
+  (if (pred x)
+    [true (f x)]
+    (cond
+      (map? x) (loop [es (seq x)]
+                 (if-let [[k v] (first es)]
+                   (let [[ok v2] (mutate-first pred f v)] (if ok [true (assoc x k v2)] (recur (next es))))
+                   [false x]))
+      (vector? x) (loop [i 0]
+                    (if (< i (count x))
+                      (let [[ok y] (mutate-first pred f (nth x i))] (if ok [true (assoc x i y)] (recur (inc i))))
+                      [false x]))
+      (seq? x) (loop [i 0 ys (seq x)]
+                 (if ys
+                   (let [[ok y] (mutate-first pred f (first ys))]
+                     (if ok [true (with-meta (apply list (concat (take i x) [y] (next ys))) (meta x))] (recur (inc i) (next ys))))
+                   [false x]))
+      :else [false x])))
+
+(def mutations
+  "The judge's negative controls (review 769b's M2): a real sample's value changed in one place, each a difference the judge must
+  refuse. [NAME PRED F]: F applied to the value's first part PRED holds of."
+  [["a list made a vector" #(and (seq? %) (seq %)) #(with-meta (vec %) (meta %))]
+   ["a form's metadata dropped, or added to one that has none" seq? #(with-meta % (if (seq (meta %)) nil {:line 1}))]
+   ["a double's sign flipped" #(instance? Double %) #(- (double %))]
+   ["a long made one more" #(instance? Long %) inc]
+   ["a string made one character longer" string? #(str % "x")]
+   ["a keyword renamed" keyword? #(keyword (namespace %) (str (name %) "x"))]])
+
+(def unordered
+  "Each crop's .ae writer with CR10-A15's map order undone, for the canon-removed control (review 769b's M2): [VAR MAKE], MAKE
+  of the var's function its stand-in. Scheme's layer's fixed keys (layer-str) printed as pr-str prints them; Wasm's canon the
+  identity; the JVM's entries in the map's order; assembly's and LLVM's writer, C's layout, its maps in their order."
+  (let [layout (fn [orig]
+                 (let [v (requiring-resolve 'arbace.repr.c.layout/form-str)]
+                   (fn [x] (if (map? x) (str "{" (str/join ", " (map (fn [[k y]] (str (@v k) " " (@v y))) x)) "}") (orig x)))))]
+    {:scheme ['arbace.repr.scheme.full/layer-str (fn [_] pr-str)]
+     :wasm ['arbace.repr.wasm/canon (fn [_] identity)]
+     :jvm ['arbace.repr.jvm/entries (fn [_] seq)]
+     :asm ['arbace.repr.c.layout/form-str layout]
+     :llvm ['arbace.repr.c.layout/form-str layout]}))
+
+(defn- undone
+  "f called with the var sym names bound to (make its-function) (with-redefs-fn): a fix undone, for a control."
+  [sym make f]
+  (let [v (requiring-resolve sym)]
+    (with-redefs-fn {v (make @v)} f)))
+
+(defn- judge-rows
+  "The judge's controls of a crop's samples (review 769b's M2): the first sample whose value holds forms, mutated each way that
+  applies, each refused; the crop's writer's map order undone, some sample refused (the .ae texts differ); for Wasm, H1's control
+  (M1): names-of's index order undone, the attached value of names-2.wasm refused (the printed outputs differ)."
+  [crop args local rem]
+  (let [nm (name crop)
+        [i0 base] (first (keep-indexed (fn [i v] (when (and (map? v) (seq (:forms v))) [i v])) local))
+        ms (vec (for [[mn pred f] mutations
+                      :let [[ok v2] (mutate-first pred f base)]
+                      :when ok]
+                  [mn (same crop base v2)]))
+        [sym make] (unordered crop)
+        diffs (undone sym make #(vec (keep-indexed (fn [i [l r]] (when-let [w (same crop l r)] [(inc i) w])) (map vector local rem))))
+        h1 (when (= crop :wasm)
+             (let [i (first (keep-indexed (fn [i a] (when (some-> (:path a) (str/ends-with? "/names-2.wasm")) i)) args))
+                   l (nth local i) r (nth rem i)]
+               [(nil? (same crop l r)) (undone 'arbace.repr.wasm.binary/index-order (fn [_] seq) #(same crop l r)) (inc i)]))]
+    (concat
+      [[(str nm " judge controls") (and (>= (count ms) 3) (every? second ms))
+        (str "sample " (inc i0) "'s value changed " (count ms) " ways (of " (count mutations) "), each refused: "
+             (str/join "; " (for [[mn w] ms] (str mn ": " (or w "NOT refused")))))]
+       [(str nm " canon-removed") (boolean (seq diffs))
+        (str "with " sym "'s order undone, " (count diffs) " of " (count local) " samples judged different"
+             (when-let [[i w] (first diffs)] (str " (sample " i ": " w ")")))]]
+      (when h1
+        [[(str nm " judge sees H1") (and (first h1) (some? (second h1)))
+          (str "sample " (nth h1 2) " (names-2.wasm, :full), its attached value: " (if (first h1) "the same" "NOT the same")
+               "; with names-of's index order undone (e899e08f5's names-of): " (or (second h1) "NOT refused"))]]))))
 
 (defn- crop-rows
   "[[NAME OK DETAIL] ...] of a crop of crop-samples."
@@ -339,7 +453,8 @@
         (str (count backs) " samples printed back to their input byte for byte from the value read in process and from the attached one"
              (when-let [bad (seq (keep (fn [[x y i]] (when-not (and x y) (str "sample " (inc i) (when-not x " in process") (when-not y " attached")))) backs))]
                (str "; not: " (str/join ", " bad))))]
-       [(str nm " garbled-forms") (first ctl) (second ctl)]])))
+       [(str nm " garbled-forms") (first ctl) (second ctl)]]
+      (judge-rows crop args local rem))))
 
 (defn check [^String root]
   (let [rows (concat (samples root) (mapcat #(crop-rows root %) (keys crop-samples)) (controls))
