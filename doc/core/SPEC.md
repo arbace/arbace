@@ -3689,7 +3689,8 @@ refused, where b136791a0's judge took it for the same). Its `.ae` writer
   under `:file`, its name relative to the directory the read runs in, which is the path less it (the corpus's
   `src/GHC/Word.hs`; absent, the path's last name), `:flags` GHC's flags as the corpus plans them (absent, none: GHC2021),
   `:inst` the GHC installation's tree (`bin/repr-haskell target derive`'s, no GHC: its LIBDIR, its sysroot; absent, none, for a
-  module that needs no preprocessing), `:hspp` an .hsc module's hsc2hs records, `:full` mode `:full`. Its value `{:forms FORMS}`,
+  module that needs no preprocessing; a module CPP turns on is then refused, `{:class :request}`, queue 787c), `:hspp` an .hsc
+  module's hsc2hs records, `:full` mode `:full`; `:inst` and `:hspp` absolute paths, a relative one refused (CR10-H7). Its value `{:forms FORMS}`,
   FORMS the forms file's text read back by Arbace's reader (what `bin/repr-haskell print` reads), with `:misread` when that text
   does not read back as the converter's forms, or `{:error TEXT}`, the messages `ghc -fno-code` prints for a module GHC rejects.
   The converter's own forms hold its literals as records (`arbace.repr.haskell.syntax/Lit`, a value with its spelling and line),
@@ -3709,15 +3710,24 @@ refused, where b136791a0's judge took it for the same). Its `.ae` writer
   `haskell printed back` (5); `haskell garbled-forms`; `haskell judge controls` (6 ways of 6, a double among the forms);
   `haskell canon-removed` (`haskell-sorted` undone: 8 of 10 refused, the `.ae` texts differ); `haskell request keys` (`:file`
   the module's `:file` both ways; `:flags` the messages without `-XLambdaCase`, forms with it, both ways); `haskell judge sees a
-  record`. 125 judged, 0 failed (108 before).
+  record`. 125 judged, 0 failed (108 before). Since queue 787c (CR10-H7), where the GHC installation is here (`ARBACE_HASKELL_INST`,
+  else the checkout's `.tmp/repr-haskell/target/derived`), three samples more (`crop-extra`): test/haskell/cpp/Trad.hs (`#include`,
+  `#define`, `#if`) with `:inst`, the same without (refused both ways, `{:class :request}`), and an .hsc module's hsc2hs output
+  with its record (the installation's `hsc/ghci/GHCi/Utils.hs`, ghci's flags) with `:inst` and `:hspp`; and the row `haskell
+  installation keys` (Trad.hs's options' `:cpp` both ways, the refusal both ways, Utils.hsc's options' `:hsc2hs` both ways).
+  A module CPP turned on prints its module view, so `haskell print` and `printed back` compare it both ways only
+  (`hs-original`). The gate's checkout has no installation: there the row says "not run" and the three are not read.
 - **The corpora** (`bin/core-kernel attach corpus haskell haskell:CORPUS[@ROOT],... both`, mode `:full`, the text level's read,
   the installation `ARBACE_HASKELL_INST`, by default `bin/repr-haskell target derive`'s, made here in 8 s at 15:42 UTC, its
   .hsc outputs the pinned pack's (BORROWED, as the round trip's)): `ghc-9.14.1` is repr/haskell's corpus, its plan's 1345
   modules, .hsc modules and boot files under the extracted tarball, each under its package's flags, the installation's products
   placed first (`hs-place`, never into the checkout's tree); `samples`, `synthetic`, `nofib` and `testsuite` are
   test/haskell/eval-corpora.edn's, their files as `bin/hsi pins --count` measures them (`hs-measured`: nofib's whole tree, 628,
-  its `:where`'s seven suites holding 611), read under GHC's default flags. Refused before any read: a root or installation
-  that is not a directory, a selection whose count is not the plan's or `:files`, a planned file that is not there. Stage 0,
+  its `:where`'s seven suites holding 611), read under GHC's default flags. Refused before any read (queue 787c's additions in
+  CR10-H6): an installation without its LIBDIR and settings, a root that is not a directory, an `@ROOT` for a corpus of the
+  checkout's (samples, synthetic), a selection whose count is not the plan's or `:files` or whose digest is not `:digest`
+  (bin/hsi's files_measure), the boot libraries' tree whose extraction marker does not name the tarball's SHA-256, a planned
+  module that is not there (before `hs-place` writes anything; the .hsc modules' outputs after). Stage 0,
   GOMAXPROCS=4, the large ones in three interleaved parts at once:
 
 | corpus | when (UTC) | files | the same both ways (of them GHC's messages) | thrown both ways, classed | in process | attached (the server's reader) | peak: server, client |
@@ -3755,6 +3765,25 @@ refused, where b136791a0's judge took it for the same). Its `.ae` writer
   same messages both ways. Attached is about 1.9 times the in-process time on the boot libraries (1.6 on the testsuite, 1.8 on nofib): the
   server's reader takes the in-process time, the rest is CR6's encoding and decoding of mode `:full`'s forms, whose metadata
   (`:hs/pos`, the tokens' places) make most of a module's values.
+- **The review's findings (queue 787c, `.tmp/worktrees/q/reports/787-review.md`):** H1, a corpus run passed when every read threw
+  (a fake installation, a LIBDIR naming no tree: "0 the same both ways, 6 thrown both ways alike", status 0): the installation's
+  settings checked before any read, and a run fails when it judges no value or when a corpus's thrown reads pass their bound
+  (test/core/attach-thrown.edn, CR10-H6), for every crop's corpus run. M2, only the count checked: the digest (Haskell's eval
+  corpora and Python's corpora, `sums-digest`: the `sha256sum` lines bin/hsi and tools/pydump/corpus.py hash) and the boot
+  libraries' extraction marker. L1, a value with `:misread` counted the same: a `MISREAD` line, counted apart, the run failed.
+  L2, a CPP module without `:inst` threw a NullPointerException: refused, `{:class :request}` (`arbace.repr.haskell.native/preprocess`
+  throws `{:class :no-installation}`, the verb refuses). L3, `hs-place` wrote into a wrong root before the plan's check refused it,
+  and its guard knew the worktree only: the modules checked first, and the main checkout (`git rev-parse --git-common-dir`'s
+  parent) guarded too. L4, the gate never sent `:inst`, `:hspp` or CPP: the samples above, where the installation is. L5, the
+  record row's "kind-refused undone" detail compared a value with itself: now the converter's forms against their CR6 round trip
+  (the records become maps, which CR6's difference does not see; the printed outputs differ). L6, an `@ROOT` for samples or
+  synthetic was ignored (refused, Python's corpora too) and a relative `:hspp` resolved against the process's directory
+  (refused, CR10-H7). Each with its control, failing before and passing after (d6eabdea5's check.ae, haskell.ae and native.ae on
+  ARBACE_PATH before the tree's, 2026-12-18 17:37:15-17:44:32 UTC; `.tmp/787c/`). `attach check` at 787c: 129 judged, 0 failed
+  with the installation (17:37:15-17:38:38), 126 without (`haskell installation keys` not run, 17:44:52-17:46:13). Sparse runs
+  under the new verdict (17:46:18-17:49:32, both ways): nofib every 4th, 157 files, 151 the same, 6 thrown (bound 27);
+  ghc-9.14.1 and the testsuite every 40th, 315 files, 300 the same, 15 thrown; Python's stdlib every 30th and samples, 25 the
+  same, none thrown: each status 0.
 - **Owed:** the compiled server (`bin/heavy-lock bin/core-kernel attach build haskell`, its src/ a copy of arbace/repr/haskell,
   a crop path) and `attach check` and the corpora against it; mode `:lines` over the corpora; the testsuite and nofib under
   their tests' own flags (all.T's, the Makefiles').
@@ -4006,6 +4035,30 @@ order, so a value read back from CR6 (its map entries in the kernel printer's or
 - (c) The testsuite and nofib under their tests' own flags (all.T's, the Makefiles'): a plan neither corpus has for the read
   level yet.
 - *Recommended: (a).* Carried; (b) and (c) owed as runs.
+
+**DECISION CR10-H6: when a corpus run fails** (queue 787c, the review's H1: the shared count let a run whose every read threw
+pass).
+- (a) **A declared bound:** a run fails on any read not the same, on a value with `:misread`, when it judges no value, and when a
+  corpus's thrown reads (both ways alike in mode both, the one side's in mode local or attached) pass the bound
+  test/core/attach-thrown.edn records for it (the crop's corpus by the item's `:corpus`, else its id's first name), each
+  bound the count of a whole run whose reads are classed here; a corpus not there may throw none. Raised by hand with its run
+  and classes, lowered when a reader's fix makes reads values.
+- (b) Thrown reads never fail a run, the totals alone reporting them: 787's gap.
+- (c) Any thrown read fails a run: the testsuite's 619 classed limits of the converter would fail every run, hiding a new one.
+- *Recommended: (a).* Built: Haskell's ghc-9.14.1 6, testsuite 619, nofib 27, samples and synthetic 0; Python's corpora 0
+  (786's runs); other crops' corpora none, so a thrown read there now fails the run until its bound is recorded (C++'s
+  gxx-old-deja's 2 NullPointerExceptions of §17.11's C++ part, fixed by queue 771 on its branch, among them).
+
+**DECISION CR10-H7: the installation's keys, in the request and in the gate** (queue 787c, the review's L4 and L6).
+- (a) **`:inst` and `:hspp` absolute, a relative one refused** (the server's directory is not the client's, and the read runs in
+  the module's), **and the gate's samples read them where the installation is**: test/haskell/cpp/Trad.hs and an .hsc output with
+  `:inst` and `:hspp`, the row `haskell installation keys`; where it is not (the gate's checkout, which derives none), the row
+  says so. The trade: the gate's key does not hold `.tmp/`'s installation, so a server dropping `:inst` or `:hspp` is caught by a
+  run where the installation is (hand runs, the corpora's hosts), not by the gate's own (a control: a server that drops both
+  fails `attach check` at three rows, d6eabdea5's judge passed it).
+- (b) Relative paths resolved against the module's directory: a request's meaning then depends on `:file`.
+- (c) The gate derives the installation (8 s, the corpus's tarball fetched, about 34 MB): the gate's step would fetch.
+- *Recommended: (a).* Built.
 
 ## 18. The managed dialect (CR7)
 
