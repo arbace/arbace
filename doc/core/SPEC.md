@@ -4964,6 +4964,7 @@ live-frame, and three controls of its own, each found and each moving a test's v
 | arbace.core.reducers | 27, 3 (new-instance: reducer, folder, deftype Cat) | 25, 1 | 30 | 17,940 (14,608 + 0 + 3,332) | 17,940 | 8 tests, 18 pass (record 9, 19, 0, 0 less test-closed-over-clearing, left out: class retention), the same | 7 of 7, live-frame found | 3 of 3 |
 | arbace.repl | 15, 2 (reflective-field: source-fn, pst) | 15, 0 | 15 | 525 (437 + 88 + 0) | 525 | 7 tests, 22 pass (record 7, 22, 0, 0), the same | 7 of 7, live-frame found | 3 of 3 |
 | arbace.xml | 16, 0 | 16, 0 | 16 | 1,269 (1,217 + 52 + 0) | 1,269 | not run here: upstream's clojure_xml.clj (1 test) parses, class host-lacks | 7 of 7, live-frame found | 3 of 3 |
+| arbace.test.tap | 12, 0 | 7, 5 | 12 | 451 (373 + 78 + 0) | 451 | no test file (upstream's tap.clj tests clojure.core's tap>) | 7 of 7, live-frame found | 3 of 3 |
 
 - **arbace.data** (its target `diff` in the loop probes): the two protocols' extensions (`extend` of nil and Object,
   `extend-protocol` of Set, List, Map) are the run's effects on its own protocols, probed implementation by implementation
@@ -5020,6 +5021,11 @@ live-frame, and three controls of its own, each found and each moving a test's v
   probes (`xml-probes`): eleven documents parsed both ways, elements and strings emitted (plain maps: a struct map made by one
   side's `element` is no struct of the other's). Its controls: emit-element's println of a string made print (18), (name (:tag
   e)) made (str (:tag e)) (58), an attribute's opening quote =' made =" (4).
+- **arbace.test.tap** (its target `print-tap-plan`): `tap-report` is a dynamic multimethod, so the runtime's var (CR9-37);
+  its five methods are the run's effects, each probed with arbace.test's reports (`report-maps`: each type, a throwable's
+  trace the check's own) as `[data]` (`method-arglists`), and with what it counts. Its controls: print-tap-pass's "ok" made
+  "OK" (72), print-diagnostics' `(= :pass (:type data))` made `:fail` (8: a passing report whose actual value is a
+  throwable), print-tap-diagnostic's split at \n made at a space (196).
 
 ### 21.15 Decisions phase 4 adds (CR9-42 on), not taken: what is built carries the recommended option
 
