@@ -7,7 +7,8 @@
                         ways the same; C's REPL reading its header through the attachment; the judge's controls (a real value
                         mutated, a writer's map order undone, Wasm's H1); the negative controls (a killed server, a
                         truncated reply, a version mismatch, a stale program and a current one, a stale server, a request past
-                        its deadline, a garbled reply, a server that exits mid-request, a request after a failure, a control
+                        its deadline, a garbled reply, a server that exits mid-request, a sorted map handed across either way
+                        (CR10-A15 (a)), a request after a failure, a control
                         verb with the controls off), each refused with its class and message within its bound
   key CROP              the crop's key (CR10-A10): its sources' SHA-256, a compiled program's store key and build key
   corpus CROP SPEC MODE [STEP]
@@ -187,6 +188,22 @@
      (do (at/attach :c {:env ctl-env})
          (row "garbled-thrown" (refusal #(at/request :c {:verb :garble :of {:verb :read :path "test/core/kernel/no-such-file.c" :base (at/root)}}))
               :malformed "do not hash to its by-name key" 5000))
+     ;; CR10-A15 (a), the user 2026-12-18: a sorted map handed across, refused by name with its path, the attachment kept
+     (do (at/attach :c {:env ctl-env})
+         (let [t0 (System/nanoTime)
+               r (try [:value (at/request :c {:verb :ping :value {:a [(sorted-map 2 "b" 1 "a")]}})] (catch arbace.lang.ExceptionInfo e [:refused e]))
+               t (ms t0)
+               ^Throwable e (when (= :refused (first r)) (second r))
+               after (try (at/request :c {:verb :ping}) (catch Throwable x x))]
+           ["sorted-request" (and e (= [:a 0] (:attach/sorted (ex-data e))) (str/includes? (.getMessage e) "a sorted map in the request's value at [:a 0]")
+                                  (= :pong after) (< t 5000))
+            (str (if e (str "refused: " (.getMessage e)) (str "not refused: " (pr-str (second r)))) "; then " (pr-str after) " (" t " ms)")]))
+     (let [t0 (System/nanoTime)
+           r (try [:value (at/request :c {:verb :sorted})] (catch arbace.lang.ExceptionInfo e [:refused e]))
+           t (ms t0)
+           ^Throwable e (when (= :refused (first r)) (second r))]
+       ["sorted-reply" (and e (str/includes? (.getMessage e) "the reply does not encode: a sorted set in the reply's value at [:forms 0]") (< t 5000))
+        (str (if e (str "refused: " (.getMessage e)) (str "not refused: " (pr-str (second r)))) " (" t " ms)")])
      (do (at/attach :c {:env ctl-env})
          (row "exit-mid-request" (refusal #(at/request :c {:verb :exit})) :died "exit status 3" 5000))
      (row "after-a-failure" (refusal #(at/request :c {:verb :ping})) :detached "closed after a failure (died)" 1000)
@@ -236,7 +253,9 @@
         u-loc (get @@units 'c.attach-b)
         _ (reset! @units {})
         ;; MLIR's samples, each section both ways
-        secs (mlir-sections (str root "/test/mlir/read-samples.mlir"))
+        ;; and xegpu's mem_layout, whose reader built a sorted map (queue 784, CR10-A15 (a)): its keys out of order in the text
+        secs (conj (mlir-sections (str root "/test/mlir/read-samples.mlir"))
+                   "func.func @f(%arg0: !xegpu.mem_desc<32x64xf16, #xegpu.mem_layout<stride = [1, 32], block = [16, 16]>>) {\n  return\n}\n")
         m-loc (mapv #(at/read :mlir {:text %}) secs)
         mh (at/attach :mlir)
         m-rem (mapv #(at/read :mlir {:text %}) secs)

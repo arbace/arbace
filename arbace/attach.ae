@@ -138,9 +138,64 @@
                         [nm (assoc (first fs) :forms (vec (rest fs)))]))]
       (if (contains? head :attach/units) (assoc v :units us) v))))
 
+(defn- sorted-coll?
+  "x's first sorted map or sorted set, depth first (a map's keys and values, a collection's members, metadata), counted without
+  recursion: nil when it has none."
+  [x]
+  (let [q (java.util.ArrayDeque.)]
+    (.push q (if (nil? x) ::none x))
+    (loop []
+      (when-not (.isEmpty q)
+        (let [y (.pop q)]
+          (if (sorted? y)
+            y
+            (do (when-let [m (when (instance? arbace.lang.IMeta y) (meta y))] (.push q m))
+                (cond (map? y) (doseq [[k v] y] (when (some? k) (.push q k)) (when (some? v) (.push q v)))
+                      (coll? y) (doseq [e y] (when (some? e) (.push q e))))
+                (recur))))))))
+
+(defn sorted-path
+  "The path to the first sorted map or sorted set in x (CR10-A15 (a), the user 2026-12-18: none crosses the pipe), or nil: a
+  vector's or list's index, a map's key (its value) or [:key K] (the key itself), [:member M] a set's, :meta an object's metadata."
+  [x]
+  (when (sorted-coll? x)
+    (let [q (java.util.ArrayDeque.)]
+      (.push q [x []])
+      (loop []
+        (when-not (.isEmpty q)
+          (let [[y path] (.pop q)]
+            (if (sorted? y)
+              path
+              (let [kids (concat (when-let [m (when (instance? arbace.lang.IMeta y) (meta y))] [[m (conj path :meta)]])
+                                 (cond (map? y) (mapcat (fn [[k v]] [[k (conj path [:key k])] [v (conj path k)]]) y)
+                                       (set? y) (map (fn [e] [e (conj path [:member e])]) y)
+                                       (coll? y) (map-indexed (fn [i e] [e (conj path i)]) y)))]
+                ;; pushed in reverse, so that the first part is searched first
+                (doseq [kv (reverse kids) :when (coll? (first kv))] (.push q kv))
+                (recur)))))))))
+
+(defn refuse-sorted
+  "x refused when it holds a sorted map or sorted set (CR10-A15 (a), the user 2026-12-18): readers hand no sorted maps across the
+  pipe, since CR6 keeps no map's order (a decoded map is an array map in the kernel printer's order, or a hash map); a reader
+  hands a plain map, whose printers sort, or a vector of pairs. The message names the collection's kind and its path."
+  [^String what x]
+  (when-let [path (sorted-path x)]
+    (let [y (reduce (fn [y k] (cond (= :meta k) (meta y)
+                                    (and (vector? k) (= :key (first k))) (second k)
+                                    (and (vector? k) (= :member (first k))) (second k)
+                                    (map? y) (get y k)
+                                    :else (nth (seq y) k)))
+                    x path)]
+      (throw (ex-info (str "a sorted " (if (map? y) "map" "set") " in " what " at " (k/pr-data path)
+                           ": CR10-A15 (a), no sorted map or set crosses the pipe (CR6 keeps no order): a plain map, whose printers sort, or a vector of pairs")
+                      {:attach/sorted path})))))
+
 (defn encode-message
-  "A message: its kind (:hello :request :reply), its head map and value, as one .aeb's bytes."
+  "A message: its kind (:hello :request :reply), its head map and value, as one .aeb's bytes; a sorted map or set in either
+  refused by name (refuse-sorted)."
   ^bytes [reg crop kind head v]
+  (refuse-sorted (str "the " (name kind) "'s head") head)
+  (refuse-sorted (str "the " (name kind) "'s value") v)
   (let [ds (dialects-of reg crop)
         [vh named] (value-units v)
         us (into [{:name [kind] :header nil :forms [(assoc head :value-head vh)] :dialects ds}]

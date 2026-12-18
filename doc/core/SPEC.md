@@ -3434,7 +3434,8 @@ attach corpus`, whose reads go through `read`.
   layout prints them); its text reads back to the same items and layer and encodes to the same bytes (checked on the sample
   module). **Unlike Scheme's fix this changes the text bin/repr-wasm read writes** (the key order of a map whose keys were not
   sorted: `{:mut false, :type f64}` where it was `{:type f64, :mut false}`); no `.ae` of Wasm's is recorded in the tree, and the
-  round trip compares forms read back, not texts, so no record moves. For the user's ruling with CR10-A15.
+  round trip compares forms read back, not texts, so no record moves. Ruled with CR10-A15 (a) (the user, 2026-12-18): the printers
+  sort.
 - **The samples** (`attach check`, 08:09:45-08:10:24 UTC): CR11's `test/core/kernel/wasm-sample.wast` (`:read-wast`, 5 module
   commands), its first module encoded into `.tmp/attach-check/wasm-sample.wasm` (`:read`, `:full`, 31 items: no `.wasm` module is
   in the tree), a 17-byte file that is not a module (refused both ways, `magic header not detected` with `{:wasm/malformed ... :at
@@ -3445,8 +3446,8 @@ attach corpus`, whose reads go through `read`.
   their 8274 module commands (the read level's rows, all of them): **293 the same both ways**. In process 17.0 s (17 scripts a
   second); attached 24.5 s (12 a second; the server's reader 16.4 s of it); the server's start-up 1252 ms; the server's peak 977
   MiB, the client's 993 MiB.
-- **A wrong pass, found by review 769b (H1), and its fix:** the reader holds a function's local names in a sorted map
-  (`binary.ae`'s `apply-names`); CR6 has no sorted map, so the attached value holds them in an array map in CR6's order (locals 2
+- **A wrong pass, found by review 769b (H1), and its fix:** the reader held a function's local names in a sorted map
+  (`binary.ae`'s `apply-names`; since queue 784 an array map in index order, CR10-A15 (a)); CR6 has no sorted map, so the attached value holds them in an array map in CR6's order (locals 2
   and 10 as `(10 2)`) or, past eight, a hash map. The value is `=` and judged the same, but `names-of` wrote the name section in
   the map's order, so the attached value encoded back to other bytes than the file's; nothing compared an attached value's print
   with the input. `names-of` now writes each function's local names in index order (`index-order`), whatever the map's kind.
@@ -3489,7 +3490,8 @@ attach corpus`, whose reads go through `read`.
 - **CR10-A15 a third time:** repr/jvm's `.ae` writer (`arbace.repr.jvm/layout`) printed a map's entries in their order;
   `emit-flat` now prints them sorted by key (`{:access 0x0021 :interfaces [] :super 4 :this 2}` where it was `{:access 0x0021
   :this 2 :super 4 :interfaces []}`). The text reads back to the same forms (repr/jvm's round trip and its unit tests compare forms
-  read back, not texts; test/jvm/fixtures/J.ae is an input, unchanged). For the user's ruling with CR10-A15.
+  read back, not texts; test/jvm/fixtures/J.ae is an input, unchanged). Ruled with CR10-A15 (a) (the user, 2026-12-18): the
+  printers sort.
 - **The samples** (`attach check`, 08:32:28-08:33:33 UTC): test/jvm/fixtures/J.ae printed into `.tmp/attach-check/J.class`, read
   in each mode, and from a jar (`J.jar!J.class`, `:symbolic`); a file that is no class file (refused both ways, `repr/jvm: constant
   pool tag 32 at entry 1` with `{:tag 32}`); four printed both ways the same, the `:full` and symbolic ones the original bytes; the
@@ -3601,6 +3603,72 @@ attach corpus`, whose reads go through `read`.
   C++'s compiled server program (§17.9: `bin/heavy-lock bin/core-kernel attach build cpp`) and `attach check` and the corpora
   against it.
 
+#### CR10-A15 (a) enforced (queue 784)
+
+The user ruled CR10-A15 (a) with its sorted-map clause on 2026-12-18: readers hand no sorted map or sorted set across the pipe,
+and the printers sort. Queue 784 enforces it, on 773's tip (760's C++ merged onto 740's fixed tip).
+
+**The refusal.** `arbace.attach/encode-message`, the one encoder of every message both ways, refuses a sorted map or a sorted set
+in a message's head or value (`refuse-sorted`): a search without recursion (a collection's members, a map's keys and values,
+metadata), then the path of the first one, `a sorted map in the reply's value at [:forms 0 5 :function_type 1 0 3 :mem_layout 3
+:attrs]: CR10-A15 (a), no sorted map or set crosses the pipe (CR6 keeps no order): a plain map, whose printers sort, or a vector
+of pairs` (`ex-data` `{:attach/sorted PATH}`). On the client it is thrown before the request is written (the attachment kept);
+on the server the reply says it (`the reply does not encode: ...`, §17.11's M5 path), so a reader that builds one is a judged
+difference in every corpus, never a pass. The check is CR10's, not CR6's: CR6's other users (the kernel's units, the records)
+keep encoding what they encode.
+
+**The controls** (`attach check`): `sorted-request`, a request whose value holds `{:a [(sorted-map 2 "b" 1 "a")]}`, refused
+naming `[:a 0]`, then a `:ping` on the same attachment answered; `sorted-reply`, the server's control verb `:sorted` (under
+`ARBACE_ATTACH_CONTROLS`, as the other controls) replying `{:forms [(sorted-set 3 1 2)]}`, refused naming `[:forms 0]`. Run
+against f172136cf's `arbace.attach`, server and readers (2026-12-18 14:03:03-14:03:54 UTC): both fail, `not refused: :pong` and
+`the server has no verb :sorted` (92 judged, 2 failed); at this commit they pass.
+
+**The audit** (every attached reader: C's and MLIR's (681), Scheme's, assembly's, Wasm's, LLVM's, the JVM's, C++'s): the
+readers' namespaces searched for `sorted-map`, `sorted-map-by`, `sorted-set` and `(sorted ...)`, each hit followed to whether it
+reaches what the reader hands over; then the refusal run over `attach check` and each crop's light corpora (below), which would
+refuse any that was missed.
+
+| reader | field | before | after |
+|---|---|---|---|
+| Wasm (`arbace.repr.wasm.binary`, `:read`) | a function's `:local-names` (`apply-names`) | a sorted map, index to name | an array map in index order (`ordered-map`); the encoder writes the name section in index order whatever the map's order (`index-order`, review 769b's H1) |
+| Wasm (`:read` with `:full`) | the layer's `:widths` (`widths-of`) | a sorted map, a LEB128 width to its ordinals | an array map in width order; the writer reads it as `{ordinal width}` |
+| Wasm (`:read` with `:full`) | the layer's `:flags` | a sorted map by the keys' `str` | an array map in that order; the encoder looks each key up |
+| MLIR (`arbace.repr.mlir.attrs.xegpu`, `:read-section`) | `#xegpu.mem_layout`'s `{:attrs ...}` | a sorted map, a key's name to its attribute | an array map sorted by name; its printer sorts (`sort-by key`) |
+
+Each new map is an array map in the sorted map's order, so the in-process value prints with `pr-str` as before and every recorded
+text is unmoved; what crosses is any map, its printers sorting. The searches' other hits are the checkers', the tables' and the
+reports' (repr/c's and repr/cpp's checks, `arbace.mlir.ods`, `preds`, `corpus`, ...), or local to a reader and handed over as a
+vector (C's `sys-changes`, C++'s aggregate `slots`, MLIR's sparse-tensor `comps`); Scheme's, assembly's, LLVM's, the JVM's and
+C++'s readers build none. Wasm's case was found by the refusal itself: `attach check` stopped at its first run on the
+`wasm print` request, `a sorted map in the request's head at [:forms 1 2 :local-names]`. MLIR's: `test/mlir/corpus-tier.tsv`
+holds no xegpu section, so `attach check` reads a new MLIR sample, a function whose argument's type carries `#xegpu.mem_layout<stride
+= [1, 32], block = [16, 16]>`, and the corpus `list:` of the seven sections of llvm-project 23.1.5's `mlir/test` that write a
+`mem_layout` (Dialect/XeGPU's `ops.mlir`, `invalid.mlir`, `sg-to-lane-distribute*.mlir`, Conversion/XeGPUToXeVM's
+`loadstore_matrix.mlir`): with f172136cf's xegpu reader and the refusal all seven are refused attached (14:01:14-14:01:25 UTC),
+with the change all seven the same both ways.
+
+**attach check** (14:01:37-14:02:27 UTC): 92 judged, 0 failed (f172136cf's: 90, 14:04:01-14:04:52). The rows that move: the two
+controls, new; `read-samples.mlir`, 11 sections where it was 10 (the xegpu sample); `stale-program` and `stale-server`, the C
+crop's key (its sources changed). Every other row's text is the same, the print rows' character counts and `printed back` rows
+included: the printed outputs are byte for byte as they were.
+
+**The corpora** (`bin/core-kernel attach corpus CROP SPEC both STEP`, stage 0, GOMAXPROCS=4, GOMEMLIMIT=6GiB, at most three at once
+beside other queues' runs; 2026-12-18 UTC), each the same count as its last run under the judge:
+
+| crop: corpus | when | items | the same both ways | last run |
+|---|---|---:|---:|---|
+| Scheme: the 17 corpora and the probes | 14:06:07-14:08:54 | 1583 (110981 forms) | 1583 | 1583 (740) |
+| assembly amd64, arm64, riscv64 (740's lists) | 14:08:54-14:13:59 | 810, 437, 807 | 810, 437, 807 | the same (740) |
+| Wasm: the testsuite's 293 scripts | 14:13:59-14:15:52 | 293 (8274 commands) | 293 | 293 (740) |
+| LLVM: repr/llvm's lists and the pack rt; llvm/test every 10th | 14:06:07-14:14:07 | 2211; 4490 | 2211; 4490 | the same (740) |
+| the JVM: the essential pack; the frozen jar | 14:14:07-14:27:14 | 321; 5781 | 321; 5781 | the same (740) |
+| C++: gxx-dg every 10th (pp-check's `--sample 10` list; the reader unchanged, so a sample) | 14:06:21-14:10:31 | 1807 (9810 forms) | 1807 | 1807 (773) |
+| C: torture-execute every 10th, torture-compile every 40th, the mirror every 10th, musl every 20th | 14:10:36-14:16:01 | 168, 45, 11, 67 | 168, 45, 11, 67 | the same (681) |
+| MLIR: the core tier every 40th; whole; the xegpu sections | 14:16:01-14:27:50 | 234; 9343 (8779 forms, 564 errors); 7 | 234; 9343; 7 | 234 (681); whole, first here |
+
+No row moves: every item of every corpus reads the same both ways under the refusal, so after the conversions no reader hands a
+sorted map there.
+
 #### Where 740 stops, and the readers after it
 
 Seven crops are attached (C, MLIR, Scheme, assembly, Wasm, LLVM, the JVM); C++ the eighth since queue 760 (§17.11's C++). The
@@ -3661,11 +3729,16 @@ reader's; a printer that prints a map in its own order prints the two differentl
 - (c) CR6 keeps an array map's order (a container change, every encoded file's bytes).
 - *Recommended: (a).* Carried; the next crops' writers are checked for the same (§17.11's judge compares their `.ae` texts).
   Assembly's (C's layout) sorts already; Wasm's did not and now does (a change of the text bin/repr-wasm read writes, §17.11's
-  Wasm), so (a) asks the user's ruling for Wasm's writer as well as Scheme's.
-- **Open, for the user (review 769b's H1):** (a) holds for printers, not for a value's consumers: where a reader builds a sorted
-  map, its order is information CR6 does not keep (Wasm's `:local-names`). Wasm's encoder now sorts what it writes (§17.11's
-  Wasm), so no record depends on the ruling; the clause to add is the user's: (d) readers give no sorted maps, or their consumers
-  sort; or (c) above, CR6 keeps an array map's or a sorted map's order.
+  Wasm), as the JVM's.
+- Review 769b's H1 found that (a) held for printers but not for a value's consumers: where a reader builds a sorted map, its
+  order is information CR6 does not keep (Wasm's `:local-names`). The clause it asked for: (d) readers give no sorted maps, or
+  (c) CR6 keeps an array map's or a sorted map's order.
+- **Ruled: (a), with its sorted-map clause (the user, 2026-12-18).** The rule: **a reader hands no sorted map and no sorted set
+  across the pipe**; it hands a plain map, whose printers sort, or a vector of pairs, so that nothing a consumer makes of a value
+  depends on an order CR6 does not keep. **The printers sort map entries** (Wasm's `canon` and its encoder's `index-order`,
+  repr/jvm's `entries`, C's layout, Scheme's layer's fixed keys). It is enforced (queue 784, §17.11's "CR10-A15 (a) enforced"):
+  `arbace.attach/encode-message` refuses a sorted map or set in a message's head or value by name, with its path
+  (`refuse-sorted`), on both sides of the pipe.
 
 **DECISION CR10-A16: a reader whose forms are inside its value.** Scheme's read-all gives `{:data [{:off :form} ...]}`; §17.4 makes
 `:forms` a unit of its own and keeps every other key in the head.
