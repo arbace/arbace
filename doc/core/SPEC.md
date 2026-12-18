@@ -1648,11 +1648,15 @@ unchanged. The rungs, top down:
 - **Refused, classed** (no tier; the program's row a class of `test/core/c2r-divergences.edn` with the function named; of a
   function's or a program's several causes the first in one precedence, c2r's `refusal-order`: unraised, setjmp, asm, a frame
   builtin, a wide type, a VLA, va, a nested function's frame, never by the causes' or the functions' names, 768b's L1):
-  `core.form` (unraised), `mach.asm` with a non-empty template (an empty one, an optimization barrier, prints as nothing: the
-  refinement §14.6 names), a call of setjmp or its kin (Rust has no sound setjmp; the kernel has none), a frame builtin
-  (`__builtin_alloca`, `__builtin_frame_address`, `__builtin_return_address`, `__builtin_apply*`), a VLA (until `c2r_rt` has a
-  scoped allocator), the wide types Rust lacks (§15.3), and a GNU nested function needing a frame per activation of its
-  enclosing function or jumping to its label (`c2r-nested`, §15.3's nested functions). **K2-Q4, taken.**
+  `core.form` (unraised), `mach.asm` with a non-empty template or an asm goto (an empty one, an optimization barrier, prints as
+  nothing since queue 767: the refinement §14.6 names; ci's builder runs it as its operands alone, a tied output its input's
+  value in the unit's operations after it, so c2r prints those and a dropped output place with an effect as its address, its
+  effect once), a call of setjmp or its kin (Rust has no sound setjmp; the kernel has none), a frame builtin other than
+  `__builtin_alloca` (`__builtin_frame_address`, `__builtin_return_address`, `__builtin_apply*`, `__builtin_va_arg_pack`;
+  alloca is printed since queue 767, §15.3), a VLA (cstruct keeps its length as the declaration's C form and its `sizeof` a
+  `core.query` over the place, no operations c2r prints: raised there first, then `c2r_rt`'s scoped allocator holds it), the
+  wide types Rust lacks (§15.3), and a GNU nested function needing a frame per activation of its enclosing function or jumping
+  to its label (`c2r-nested`, §15.3's nested functions). **K2-Q4, taken.**
 - **Rungs to come, by call graph** (§14.4's, unchanged in their rules, now with Rust's types): a pointer parameter only indexed
   is `&[T]` or `&mut [T]`, one only dereferenced `&T`, `&mut T` or a result, one only used by `->` a reference to the struct.
   Rust adds a condition Go does not need: **the borrow rules**. A reference argument must be made at the call (`&mut x`), used
@@ -1901,6 +1905,19 @@ no hoisting into statements as Go needs.
   - Fixtures: test/core/kernel/c2r-nested.c (every shape: a captured local written through a pointer to a nested function
     called back, a loop body's local, a parameter, a struct and an array, two levels, qsort's comparator, no capture, a nested
     function's block static, a computed goto through the owner's label pointer) and c2r-nested-reentered.c (refused).
+- **alloca** (queue 767; `c2r_rt::alloca`). `__builtin_alloca(n)` is `c2r_rt::alloca(n)`: a block of musl's `malloc(n + 16)`,
+  its first word the link of a list whose head is `c2r_rt`'s static, the caller given the block 16 bytes in (malloc's 16-byte
+  alignment kept, gcc's BIGGEST_ALIGNMENT on amd64). A function that calls it marks the head at its entry (`let c2r_mark =
+  c2r_rt::alloca_mark();`) and frees the blocks above the mark at every exit (`c2r_rt::alloca_release(c2r_mark)`): a return's
+  value is computed first (`return { let c2r_r = e; release; c2r_r }`), the tail's too, and a function falling off its end
+  releases there. A block lives until its function returns, as C's, in a loop too; a recursive activation's blocks are its
+  own. A function left by longjmp is refused anyway (setjmp), and by `exit` needs no release. alloca's other spellings
+  (`alloca`, `__builtin_alloca_with_align`) stay `c2r-frame`. Fixture: test/core/kernel/c2r-alloca.c (a block read back,
+  blocks in a loop, the alignment, a size of 0, a void function's end, an early return, recursion, a dispatch-tier function, a
+  struct in a block).
+- **Default argument promotions** (queue 767). A variadic argument the unit left unpromoted (a builtin's call, cstruct giving
+  `__builtin_printf` no prototype: pr69691's `char`) is promoted by c2r, a narrower integer to `i32` and `f32` to `f64`, as C
+  requires and rustc's E0617 demands.
 
 ### 15.4 The runtime and the memory
 
