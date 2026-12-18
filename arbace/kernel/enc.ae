@@ -424,17 +424,15 @@
                 per (concat (map table def-tables) (filter (comp seq second) (map table def-tables-own)))]
             (when (some (comp seq second) per) (k/pr-data (vec per))))))
 
-(defn dialects-table
-  "test/core/dialects.edn as data: its first form, the dialects and their versions, each later form [NAME VERSION SHA-256] (a
-  version raised since, a line of its own: the file only grows, queue 783) added to NAME's :versions in the file's order."
-  [root]
-  (let [[m & raised] (k/read-forms (slurp (str root "/test/core/dialects.edn")))]
-    (reduce (fn [m x]
-              (if (and (vector? x) (= 3 (count x)) (string? (first x)) (contains? (:dialects m) (first x)))
-                (update-in m [:dialects (first x) :versions] conj [(nth x 1) (nth x 2)])
-                (throw (ex-info (str "test/core/dialects.edn: a version raised is [NAME VERSION SHA-256] of a dialect the table names, not "
-                                     (k/pr-data x)) {}))))
-            m raised)))
+(defn dialects-form-problem
+  "test/core/dialects.edn's text holds one form, the table: a version raised is appended inside its dialect's :versions, the
+  old vector a prefix of the new (CR6-Q-D5 (a), main 2026-12-18), and a form after the table, such as a trailing [NAME VERSION
+  SHA-256], is refused by name, never merged nor skipped (read-edn reads the first form alone). nil, or the refusal."
+  [^String text]
+  (let [[_ & more] (k/read-forms text)]
+    (when (seq more)
+      (str (count more) " form(s) after the table, refused (a version raised goes inside its dialect's :versions): "
+           (k/pr-data (first more))))))
 
 (def ^:private registries (java.util.concurrent.ConcurrentHashMap.))
 
@@ -442,7 +440,7 @@
   "The dialects this reader is built for: {NAME VERSION}, each the last of its :versions in ROOT's test/core/dialects.edn."
   [root]
   (or (.get ^java.util.concurrent.ConcurrentHashMap registries root)
-      (let [r (into {} (for [[n {:keys [versions]}] (:dialects (dialects-table root))] [n (first (last versions))]))]
+      (let [r (into {} (for [[n {:keys [versions]}] (:dialects (read-edn (str root "/test/core/dialects.edn")))] [n (first (last versions))]))]
         (.put ^java.util.concurrent.ConcurrentHashMap registries root r)
         r)))
 
@@ -457,9 +455,11 @@
   [[NAME OK DETAIL] ...]; defs-fn (for the controls) gives a dialect's definitions."
   ([root] (dialects-problems root #(dialect-defs root %)))
   ([root defs-fn]
-   (let [reg (:dialects (dialects-table root))
+   (let [reg (:dialects (read-edn (str root "/test/core/dialects.edn")))
          core (core-dialects root)]
      (vec (concat
+            [(let [p (dialects-form-problem (slurp (str root "/test/core/dialects.edn")))]
+               ["dialects.edn" (nil? p) (or p "one form, the table (CR6-Q-D5 (a))")])]
             (for [[n {:keys [versions]}] (sort-by key reg)]
               (let [d (defs-fn n)
                     sha (when d (hex (sha256 d)))
@@ -1383,6 +1383,11 @@
                      hit (some (fn [[n ok d]] (when (and (= n "num") (not ok)) d)) ps)]
                  [:control "dialect-table-changed" (boolean (and hit (str/includes? hit "unchanged")))
                   (if hit (str "refused: num " hit) "not refused")])
+          ;; CR6-Q-D5 (a): a version raised as a trailing form after the table is refused by name
+          dtrail (let [p (dialects-form-problem (str (slurp (str root "/test/core/dialects.edn"))
+                                                     "\n[\"unit\" 99 \"" (apply str (repeat 64 "0")) "\"]\n"))]
+                   [:control "dialect-trailing-form" (boolean (and p (str/includes? p "\"unit\" 99")))
+                    (if p (str "refused: " p) "not refused")])
           texts ["" "a" "\u0000" "é" "€" "😀" "\ud800" "x\udc00y" "\udc00\ud800" "\ud800𐀀"]
           tr (let [{:keys [bytes]} (encode-unit {:header nil :forms [texts] :dialects []})
                    back (first (:forms (decode-unit bytes 0 (alength ^bytes bytes) 0 reg)))]
@@ -1442,7 +1447,7 @@
                         "test/core/control.edn: dc.prompt has the key python" :table-keys)
                (control "table-unknown-key" (tjudge "test/core/managed.edn" #(str/replace-first % "{:name obj.new " "{:name obj.new :docs true "))
                         "test/core/managed.edn: obj.new has the key :docs" :table-keys)]]
-      (vec (concat rts dps tps [dctl tr br pp] (varint-edges) cs tcs)))))
+      (vec (concat rts dps tps [dctl dtrail tr br pp] (varint-edges) cs tcs)))))
 
 (defn- args-files [xs] (vec (mapcat #(if (str/starts-with? % "@") (remove str/blank? (str/split-lines (slurp (subs % 1)))) [%]) xs)))
 

@@ -3312,9 +3312,10 @@ next, and its unit, its data and every unit naming it differed from program to p
   links, 48 entries, 712 function aliases and 1,170 initializers (the `unit` version; an initializer naming an internal
   static is renamed too, its name a hash of its text), 385 internal statics (their names and `:name`), 271 code units and 38 static aliases that name one. The
   functions' declarations (27,798), natives (15,219) and data (1,955) did not move, nor did any other code unit.
-- `test/core/dialects.edn` only grows: a version raised is a line of its own after the table, `["unit" 14 "288961d2..."]`,
-  which `arbace.kernel.enc/dialects-table` adds to the dialect's `:versions` (the registry and `enc`'s dialect check read the
-  table through it). The table's lines are as they were.
+- `test/core/dialects.edn` only grows: `unit` 14 is appended inside `unit`'s `:versions`, `[14 "288961d2..."]`, the old
+  vector a prefix of the new, as every branch raises a version (CR6-Q-D5 (a), main 2026-12-18; d1bf1f113's trailing line and
+  its reader `dialects-table` are gone, one format). A form after the table is refused by name: `enc`'s row `dialects.edn`
+  (`arbace.kernel.enc/dialects-form-problem`), and the control `dialect-trailing-form` (a trailing `["unit" 99 ...]` refused).
 
 **The controls** (`units sample`; each fails on the base, 097134648 with the controls alone, and passes here):
 
@@ -3371,9 +3372,12 @@ measurement says the functions' `[NAME K]` keep most of libc's copies apart.
   units, the common case (`__syscall3` in every file of musl that makes a system call).
 - *Recommended: (b).*
 
-**DECISION CR6-Q-D5: `test/core/dialects.edn` append-only.** (a) **A raised version a top-level form after the table, one a line**,
-read by `dialects-table`; (b) each `:versions` written one entry a line inside the table (the closing line still moves, and
-the table's lines must be rewritten once); (c) one file a version raised. *Taken: (a).*
+**DECISION CR6-Q-D5: `test/core/dialects.edn` append-only.** (a) **A version raised is appended inside its dialect's
+`:versions`, the old vector a prefix of the new** (the convention every branch follows), a form after the table refused by name
+(`dialects-form-problem`, with a control); (b) a raised version a top-level form after the table, one a line, merged by a reader
+(`dialects-table`, as d1bf1f113 built it first): a second format beside the first; (c) each `:versions` one entry a line inside
+the table; (d) one file a version raised. *Taken: (a)* (main, 2026-12-18: one format; the fast-forward after d1bf1f113), listed
+for the user.
 
 **DECISION CR6-Q-D6: the controls' second program.** (a) **c-sample's text with its translation unit's number rewritten** (0 to
 3), as another link order gives it; (b) two corpus programs that share a musl function (each judge a minute, and the pair
