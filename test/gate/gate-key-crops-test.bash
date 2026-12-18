@@ -24,6 +24,8 @@
 # MLS6 (a) (queue 633): the TableGen the assembly and MLIR crops share, arbace/tablegen.ae (arbace/asm/tablegen.ae before), out of every key.
 # JavaScript (queue 658, JS0): repr/js, arbace/js, go/arbace/js and jsi, their scripts' libraries out of every key.
 # CR1 (doc/core/SPEC.md): the core's kernel, arbace/kernel.ae and arbace/kernel/ (CR2's arbace.kernel.c with them), out of every key.
+# CR11's slices 2 (queues 707-724; the audit's rules since queue 808): the core's evaluators go/arbace/core{wasm,ocaml,py,hs}, each
+# built into its light driver alone, out of every key.
 # By hand: test/gate/gate-key-crops-test.bash [ARBACE_GO [VERSION_BASH [AUDIT_AE [JAVAC_KEY_BASH]]]]   (older copies to test)
 set -uo pipefail
 src=$(cd "$(dirname "$0")/../.." && pwd)
@@ -52,6 +54,8 @@ arbace/repr/cpp/ncheck.ae arbace/repr/cpp/tcheck.ae arbace/repr/llvm/mutate.ae a
 arbace/repr/ocaml.ae arbace/repr/ocaml/print.ae arbace/repr/haskell.ae arbace/repr/rust/x.ae
 go/arbace/x86i.ae go/arbace/x86i/cpu.ae go/arbace/emu.ae go/arbace/emu/as.ae go/arbace/a64i.ae go/arbace/a64i/exec.ae go/arbace/rv64i.ae go/arbace/rv64i/exec.ae go/arbace/cix86.ae go/arbace/cix86/call.ae
 arbace/repr/wasm.ae arbace/repr/wasm/x.ae arbace/wasm/x.ae go/arbace/wai.ae go/arbace/wai/x.ae bin/lib/repr-wasm/x bin/lib/wai/x
+go/arbace/corewasm.ae go/arbace/corewasm/x.ae go/arbace/coreocaml.ae go/arbace/coreocaml/x.ae go/arbace/corepy.ae go/arbace/corepy/x.ae
+go/arbace/corehs.ae go/arbace/corehs/x.ae
 bin/lib/rv64i/x bin/lib/rv64i/go-check.bash bin/lib/rv64i-torture/cc-wrap arbace/asm/riscv64/torture.ae arbace/asm/riscv64/torture_run.ae
 arbace/repr/asm.ae arbace/repr/asm/dis.ae arbace/repr/asm/riscv64/gnu.ae arbace/repr/asm/riscv64/goasm.ae
 arbace/repr/asm/riscv64/enc.ae arbace/repr/asm/riscv64/encheck.ae arbace/repr/asm/riscv64/matint.ae arbace/repr/asm/riscv64/relax.ae
@@ -223,6 +227,11 @@ cr=$(sed -n '/^(def crop-rules/,/\])$/p' "$aud")
 for p in $crops; do
   q="!${p%\*}"
   if grep -qF "\"$q\"" <<< "$cr"; then ok "the audit's crop-rules name $q"; else bad "the audit's crop-rules do not name $q"; fi
+done
+# queue 808: each rule names a path of the list, by name (the count below then only confirms it)
+for q in $(echo "$cr" | grep -o '"![^"]*"' | tr -d '"'); do
+  if echo "$crops" | sed 's/\*$//' | grep -qxF "${q#!}"; then ok "arbace_crop_paths names the audit's rule $q"
+  else bad "arbace_crop_paths does not name the audit's rule $q"; fi
 done
 [ "$(echo "$cr" | grep -o '"![^"]*"' | wc -l)" = "$(echo "$crops" | wc -l)" ] && ok "the audit's crop-rules are the list, no more" \
   || bad "the audit's crop-rules: $(echo "$cr" | grep -o '"![^"]*"' | wc -l) rules, the list $(echo "$crops" | wc -l)"
