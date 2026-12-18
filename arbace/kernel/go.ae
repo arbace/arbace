@@ -724,7 +724,9 @@
           _ (when (and v *used*) (.put ^IdentityHashMap *used* (:outer v) true))
           [ops rs] (binding [*cur* [f v] *parent* f] (lower-expr* env f want))
           ;; a constant's value (CR11-G18 (a)): :val on the operation of its value, at its type
-          ops (if-let [cv (const-val (:node v))] (with-val ops (first rs) cv) ops)]
+          ;; (a boolean's value false; a literal true or false, which no node of the checker's keys)
+          cv (if (boolean? f) f (const-val (:node v)))
+          ops (if (some? cv) (with-val ops (first rs) cv) ops)]
       (if (and (:iface v) (= 1 (count rs)))
         (let [b (fresh)] [(conj ops (mk-op [b] 'obj.box rs {:iface (tstr (:iface v)) :implicit true :form (enc (ph :arg 0))})) [b]])
         [ops rs]))))
@@ -1646,4 +1648,22 @@
                (when (seq bad) (System/exit 1)))
     "lower" (let [[_ dir pf id] args chk (check-program dir (File. ^String pf))]
               (print (k/print-unit (lower-program dir chk (or id pf)))) (flush))
-    (do (println "arbace.kernel.go: sample ROOT | judge ROOT OUT LIST | lower DIR PF [ID]") (System/exit 2))))
+    ;; slice 2 (§28, queue 716): each program of LIST (ID DIR PF OUT, tab-separated) checked and lowered, its unit printed
+    ;; into OUT; RAW gets ID OUT, or ID - CLASS WHY (the checker's or the lowering's refusal)
+    "lower-list" (let [[_ lst raw] args
+                       rows (keep (fn [l] (when-not (str/blank? l) (str/split l #"\t"))) (str/split-lines (slurp lst)))
+                       sb (StringBuilder.)]
+                   (doseq [[id dir pf out] rows]
+                     (let [r (try
+                               (let [chk (try (check-program dir (File. ^String pf))
+                                              (catch Throwable e (if-let [c (:core/go (ex-data e))] [c (msg e)] [:not-checked (msg e)])))]
+                                 (if (vector? chk)
+                                   chk
+                                   (try (spit out (k/print-unit (lower-program dir chk id))) nil
+                                        (catch Throwable e (if-let [c (:core/go (ex-data e))] [c (msg e)] [:lower (msg e)])))))
+                               (finally (ld/clear-cache!)))]
+                       (.append sb (if r
+                                     (str id "\t-\t" (name (first r)) "\t" (str/replace (str (second r)) #"\s+" " ") "\n")
+                                     (str id "\t" out "\n")))))
+                   (spit raw (str sb)))
+    (do (println "arbace.kernel.go: sample ROOT | judge ROOT OUT LIST | lower DIR PF [ID] | lower-list LIST RAW") (System/exit 2))))
