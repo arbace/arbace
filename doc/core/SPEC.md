@@ -5070,6 +5070,31 @@ live-frame, and three controls of its own, each found and each moving a test's v
   quick-check-ref's namespace made clojure.test.chek (32), for-all*-ref's made clojure.test.check.propertys (32), the delay
   macro's expansion's delay-impl made delay-impl2 (32).
 
+**The namespaces not brought on in this phase, classed** (each loads in the tools' host, compiled by c2j; the lowering's
+refusals as `bin/core-kernel`'s lowering reports them):
+- **arbace.pprint** (with its seven loaded files, CR9-48): lowered and judged, a unit of 2.0 MB; refused: definterface
+  PrettyFlush (class `import`, its ImportExpr), five deftypes (`new-instance`, CR9-49). The lowering refused justify-clauses
+  (cl_format.ae) as "a local outside its scope": a loop's inits were lowered all in the loop's outer scope, while Clojure's are
+  sequential (its `pad-only` reads the loop's `strs`); they are now lowered in order, each local bound to its init's value
+  for the inits after it, as let's are. Its probes are not run: the grid's arguments make c2j's own parse-lb-options (a
+  private fn) allocate without end, out of memory at 6 GiB in 14 s; class `grid-diverges`. Owed (a phase 4b): arguments of
+  pprint's own for its private parsers (cl-format's directives, pretty-writer's state), its test files (pprint.clj and the
+  files it loads, 58 tests, 474 pass on the suite).
+- **arbace.spec.alpha**: the lowering stops (no refusal): analysing its reify at line 968, `if-let`'s macroexpansion fails
+  its spec check ("did not conform to spec"), though the form is well formed: analysing spec.alpha's own earlier forms
+  changes the spec machinery the macroexpansion runs on; class `analysis-state`, to be found in 4b.
+  **arbace.core.specs.alpha** and **arbace.spec.test.alpha** lower (spec.test.alpha with two `monitor-enter`) but register
+  specs in spec.alpha's registry, an atom's contents the run's capture does not put back (CR9-33 captures var roots and
+  multimethods); class `registry-state`, after spec.alpha.
+- **arbace.main**, **arbace.core.server**, **arbace.java.shell**, **arbace.java.process**, **arbace.java.browse**,
+  **arbace.java.javadoc** lower (main with two `reflective-field`, server with a `monitor-enter`, process with three
+  `new-instance`), but their fns act outside the process: main's options exit it (`System/exit`), the server opens sockets,
+  shell and process start processes, browse and javadoc a browser. The grid would call them with any argument: class
+  `outside-effects` (CR9-50).
+- **arbace.java.api** is no Clojure: its loaded file is a Java forms class (`defclass Clojure`), its one form refused at its
+  import; the Java forms are CR9b's.
+- arbace/core_*.ae, gvec.ae and genclass.ae are arbace.core's own files (`in-ns 'arbace.core`), not namespaces of their own.
+
 ### 21.15 Decisions phase 4 adds (CR9-42 on), not taken: what is built carries the recommended option
 
 **DECISION CR9-42: what a probe reads from `*in*`.**
@@ -5137,6 +5162,16 @@ live-frame, and three controls of its own, each found and each moving a test's v
   protocol dispatch misses c2j's implementations (arbace.reflect's 107 probes).
 - (c) Each check in a fresh process, the lowering in another: the classes are still the runtime's anew in the check.
 - *Recommended: (a)*, until deftype and reify lower (CR9-9), when the unit defines its classes itself.
+
+**DECISION CR9-50: a namespace whose fns act outside the process.**
+- (a) **Not on the grid:** brought on with probes of their own only (no grid for those targets): commands of the check's own
+  in its working directory, a server on port 0 stopped by the probe, main's options that return (no exit), no browser;
+  arbace.main, arbace.core.server, arbace.java.shell, arbace.java.process, arbace.java.browse and arbace.java.javadoc wait for
+  that (a phase 4b).
+- (b) The grid as for the others: the check's process would exit at main's help option, and start processes and sockets
+  from arbitrary arguments.
+- (c) Refused as namespaces, left to the suite's tests on the main host.
+- *Recommended: (a).*
 
 
 ## 22. CR11: the crops onto the core; Wasm's round trip (slice 1, queue 701) and evaluator (slice 2, queue 702)
