@@ -1,0 +1,59 @@
+#!/bin/bash
+# The core's evaluator over hsi's machine (doc/core/SPEC.md §27.9; CR11-4 (a)) built into one driver with hsi's runtime: hsi's
+# packages printed by repr/go as bin/hsi's runtime_print prints them (go/arbace/hs, libm, crt, ci, x86i, emu and hsi's driver
+# test/haskell/hsi/cmd.ae, unchanged), the Go forms of go/arbace/corehs printed beside them, and one file of three lines added to
+# the driver's package, importing corehs (its init registers the units with hsi's AOT registry, hs.AOTRegister, when
+# CORE_HASKELL_UNITS names them), built by TamaGo's go (CGO_ENABLED=0) into .tmp/core-haskell/hscore: hsi's driver, its every
+# command and option, plus the evaluator; without CORE_HASKELL_UNITS it is hsi's driver alone. No profile-guided build (hsi's
+# hsi.pgo): both sides of a judged run are this one executable.
+# Keyed: .tmp/core-haskell/rt.key the printed runtime's (its forms and repr/go), .tmp/core-haskell/key the whole build's;
+# --ensure keeps a build whose key is the checkout's. GOCACHE .tmp/core-haskell/gocache (the worktree's own).
+# Usage: bin/lib/core/haskell-build [--ensure]
+set -euo pipefail
+root=$(cd "$(dirname "$0")/../../.." && pwd)
+. "$root/bin/lib/tmpdir.bash"
+out=$root/.tmp/core-haskell
+goroot=${ARBACE_GOROOT:-/root/tamago-go}
+go=$goroot/bin/go
+mkdir -p "$out"; exec 9>"$out/build.lock"; flock 9
+digest() {
+  (cd "$root" && {
+     find "$@" -type f 2>"$TMPDIR/haskell-key.err" | LC_ALL=C sort | xargs -d '\n' sha256sum
+     printf 'go %s %s\n' "$goroot" "$(head -1 "$goroot/VERSION" 2>"$TMPDIR/haskell-key.err")"; } | sha256sum | cut -c1-64)
+}
+rt_pkgs="go/arbace/hs.ae:hs go/arbace/libm.ae:libm test/haskell/hsi/cmd.ae:hs/cmd/hsi go/arbace/crt.ae:crt go/arbace/ci.ae:ci go/arbace/x86i.ae:x86i go/arbace/emu.ae:emu"
+rt_inputs=(go/arbace/hs.ae go/arbace/hs go/arbace/libm.ae go/arbace/libm go/arbace/crt.ae go/arbace/crt go/arbace/ci.ae go/arbace/ci
+           go/arbace/x86i.ae go/arbace/x86i go/arbace/emu.ae go/arbace/emu test/haskell/hsi/cmd.ae test/haskell/hsi/cmd
+           bin/repr-go bin/lib/repr-go-host.bash arbace/repr/go.ae arbace/repr/go)
+key() { digest "${rt_inputs[@]}" go/arbace/corehs.ae go/arbace/corehs bin/lib/core/haskell-build; }
+if [ "${1:-}" = --ensure ]; then
+  if [ -x "$out/hscore" ] && [ "$(cat "$out/key" 2>"$TMPDIR/haskell-key.err")" = "$(key)" ]; then
+    echo "kept $out/hscore (its key the checkout's)" >&2; exit 0
+  fi
+elif [ -n "${1:-}" ]; then echo "usage: bin/lib/core/haskell-build [--ensure]" >&2; exit 2
+fi
+k=$(key); rk=$(digest "${rt_inputs[@]}")
+rm -f "$out/key"
+mod=$out/mod
+mkdir -p "$mod"
+printf 'module arbace\n\ngo 1.27\n' > "$mod/go.mod"
+: > "$out/print.log"
+if [ "$(cat "$out/rt.key" 2>"$TMPDIR/haskell-key.err")" != "$rk" ]; then
+  rm -f "$out/rt.key"
+  for p in $rt_pkgs; do
+    rm -rf "${mod:?}/${p#*:}"; mkdir -p "$mod/${p#*:}"
+    ARBACE_PATH="$root" "$root/bin/repr-go" print "$root/${p%%:*}" "$mod/${p#*:}" >> "$out/print.log" 2>&1 \
+      || { cat "$out/print.log" >&2; exit 1; }
+    rm -f "$mod/${p#*:}"/*_test.go
+  done
+  printf '%s\n' "$rk" > "$out/rt.key"
+fi
+rm -rf "$mod/corehs"; mkdir -p "$mod/corehs"
+ARBACE_PATH="$root" "$root/bin/repr-go" print --layout lines --no-line-directives "$root/go/arbace/corehs.ae" "$mod/corehs" >> "$out/print.log" 2>&1 \
+  || { cat "$out/print.log" >&2; exit 1; }
+printf 'package main\n\nimport _ "arbace/corehs"\n' > "$mod/hs/cmd/hsi/corehs.go"
+(cd "$mod" && export GOROOT="$goroot" GOTOOLCHAIN=local GOFLAGS= GOWORK=off GO111MODULE=on GOPROXY=off CGO_ENABLED=0 GOENV=off \
+   GOCACHE="${CORE_HASKELL_GOCACHE:-$out/gocache}" GOMAXPROCS=${GOMAXPROCS:-2} &&
+   "$go" build -p 2 -trimpath -o "$out/hscore" ./hs/cmd/hsi)
+printf '%s\n' "$k" > "$out/key"
+echo "built $out/hscore" >&2

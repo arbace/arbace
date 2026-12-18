@@ -7274,3 +7274,141 @@ never shipped and are dropped (conc 3's SHA is 715's conc 2's: both are 708's te
 flat 4 and lazy 3 keep their numbers and SHAs, the chain having left those dialects' tables as 715 found them (bound.edn's
 bound.pin and bound.foreign-call carry Haskell's sentences, so bound moves).
 `bin/core-kernel bound-gen` rewrote test/core/bound/bzip2.core, mixed.core and go/arbace/corebound/adapters.ae.
+
+### 27.9 Slice 2: the evaluator over hsi's machine (queue 724)
+
+Built on branch cr11-haskell2-724-1218 from 3882b1e5f, this host (arm64, stage 0, light runs, CPUs 0-3 shared with three other
+agents, GOMAXPROCS 2, every build and probe under `ulimit -v 8 GiB` and GOMEMLIMIT).
+
+**What it is** (CR11-3 (a), CR11-4 (a)). `go/arbace/corehs` (forms, `go/arbace/corehs.ae`: read.ae the units' reader, lift.ae
+the unit's region read back into STG's shapes, as `arbace.kernel.haskell`'s lift reads it, gen.ae the evaluator, twin.ae the
+driver's side) takes the units slice 1 lowers (§27.1, one `unit.haskell` a module) and makes each top-level closure of a
+program's module code over hsi's machine, given to hsi through **its own AOT registry** (`hs.AOTRegister`, the hook hsi's
+compiled programs use, HE8): when hsi compiles a top-level closure whose key (`UNIT:MODULE NAME`) and tree shape are
+registered, the installer's code replaces the closure's tree. **Nothing of hsi changes** (CR11-H16 (a)): the registration's
+shape is the one hsi's own generator gives (`hscore aot`, its `hs.AOTRegister("KEY", 0xSHAPE, ...)` lines), and the evaluator
+reads the tree hsi compiled from the same STG through reflection, read-only (each binder's frame slot, the liveness clearings,
+a primop's implementation, a join point's slots), so hsi's records and gate keys stay. `bin/lib/core/haskell-build` prints hsi's
+packages as `bin/hsi`'s runtime_print does (hs, libm, crt, ci, x86i, emu and hsi's driver test/haskell/hsi/cmd.ae) and corehs
+beside them, adds one file of three lines to the driver's package (`import _ "arbace/corehs"`), and builds `.tmp/core-haskell/
+hscore` with TamaGo's go (CGO_ENABLED=0; about 13 s a build here, kept while its key holds): hsi's driver, every command, plus
+the evaluator. `CORE_HASKELL_UNITS` names a directory whose map.tsv gives each program's index (a `mod` line a module unit, a
+`fn` line a top-level closure's key and shape), the program found from hsi run's `--prog` (its path holds `/ID/`);
+`CORE_HASKELL_LOG` gets a line a closure (`core KEY`, or `hsi KEY CLASS WHY`, the closure left to hsi's interpreter). Without
+`CORE_HASKELL_UNITS` the driver is hsi's alone.
+
+**The code** (CR11-H17 (a)). Each unit expression is paired with the node hsi compiled from the same STG and made a Go function
+of the frame returning the next code, hsi's AOT's kind under hsi's trampoline: the values live in hsi's frame slots (so hsi's
+collector, liveness clearings, case frames and continuations see the frame as hsi's own), and the work is hsi's machine's
+helpers: `Ret1`/`RetN`, `PushCase` with the node's case, `Enter` (blackholing, the update frame, the rethrow, the freeze),
+`AotCallG`/`AotApp` (eval/apply, PAPs, over- and under-saturation), `NewCon0`/`NewConN`, `AllocClosure`. What runs is the
+unit's: each operand read from the slot of the binder it names, the global it names or the literal it holds (the unit's
+`core.const` datum, narrowed as hsi's loader narrows it); its constructors' tags (resolved among the closure's constructors and
+their type's); a case's keys and dispatch (`:on :con` by constructor, `:prim` by key, `:poly` its DEFAULT, `:multi` the tuple's
+binders, as hsi's `CaseE` continues), its continuation put on the node (`SetK`, as the AOT does) once the whole closure is made;
+a let's closures with the unit's update flag (a flag that is not hsi's: the closure's code a lambda of its own); the join
+points (`scf.block`'s label: the slots hsi's jumps assign, the body code of its own); the primops by the unit's `:primop` name
+on the unit's operands (the node's implementation of that name; another name refused: `primop`; hsi's operand order for
+min/maxDouble#/Float#), the conc operations checked against theirs (CR11-13 (a): `conc.chan {:op :make/:recv/:send :mvar
+true}` newMVar#/takeMVar#/putMVar#, `conc.spawn` fork#/forkOn#), MVars and threads hsi's scheduler's; a foreign call's operands
+must be hsi's (else `ffi`), then hsi's node. A unit whose shape is not hsi's tree (another construct where hsi has its node, a
+binder count, an alternative count, a global the closure's tree does not name) is refused by name and the closure stays
+hsi's, its tree untouched (the hooks applied only when the whole closure compiled). The library modules stay hsi's (-O2 pack),
+and so do top-level constructors and strings (hsi's loader builds them, CR11-H18 (a)).
+
+**Thunks, MVars, forkIO** (CR11-12 (a), CR11-13 (a); CR11-H18 (a), H19 (a)). `lazy.thunk {:update true}` is an updatable
+closure (upd `u`), `{:update false :single true}` single-entry (`s`), else re-entrant (`r`); `lazy.force`'s exact attributes
+(`:non-thunk :identity :reentry :blackhole :on-raise :rethrow :on-interrupt :freeze`) are hsi's `Enter`, and a force of other
+attributes is refused (`force`). takeMVar#, putMVar#, readMVar#, fork# and the rest are hsi's primops under hsi's scheduler,
+reached through the unit's `:primop` (their libraries' modules stay hsi's: at -O0 a program calls `GHC.Internal.MVar`'s
+functions, so the hand-off a program makes is the unit's call, and the control below changes it).
+
+**The judge** (CR11-H20 (a)). `bin/core-kernel haskell --run [--own] [--step N] [--from K] [--reps R] [--only LIST]`
+(bin/lib/core/haskell-run): each program of the run corpora the tree holds (samples and synthetic, 63; `--own` check-hsi-own.edn's
+`:libs :own` ones of them, the same 63), its modules lowered once (`arbace.kernel.haskell units OUT LIST`, kept by the module's
+and the lowering's digest in .tmp/core-haskell/units, the unit text's indentation taken off: a module of deeply nested lets
+prints a unit of 205 MB, 2.9 MB without it, its forms the same), its shapes by `hscore aot`, and run twice in the same driver,
+interleaved (the sides' order alternating): hsi (no units named) and the evaluator, each as bin/hsi check's `one` runs it (a fresh
+copy of its directory, `env -i`, its stdin and arguments, `ulimit -t` CORE_HASKELL_TIMEOUT, 60 s, a wall cap three times it),
+the -O2 libraries' pack and their images. A program's row is equal when the evaluator's verdict by the program's own (its golden
+status, stdout and stderr, test/haskell/own-verdicts.tsv; on an arm64 host the arm64 reference first, as bin/hsi check) and its
+output bytes are hsi's here; check-hsi.edn's result beside; a run killed at the limits or out of memory at its cap is a timeout,
+counted apart. `bin/core-kernel haskell-run-sample`: test/core/kernel/haskell-run-controls.txt's programs equal, its controls,
+and the speed program samples/Nfib (`nfib 32`, the program's own recursion on the evaluator).
+
+**The controls** (test/core/kernel/haskell-run-controls.txt, 11, each caught): a constructor's tag (Classes' `Flat` made `Nest`:
+hsi's fatal), a swapped operand (Nfib's `n - 2` as `2 - n`), a case's alternatives moved (the lowering's `:swap-alts`: refused,
+`shape`), a thunk not updated (runtime-laziness's `y = trace "shared" 2`, `:update false`: `y + y` traces twice), an MVar hand-off
+broken (runtime-threads' `replicateM 5 (takeMVar mv)` reading: the sum 5 where 15), a changed literal (Nfib's `n < 2` as `n < 3`),
+an application's argument dropped (`:arity`), a thunk made strict (`:strict`: refused, `lift`), a primop changed (Fma's
+`timesFloat#` as `plusFloat#`: refused, `primop`), a primop's operands swapped (primops-double's `1.0 /## 0.0` as `0.0 /## 1.0`),
+and the units withheld (every closure on hsi's interpreter, the run equal). Two of the lowering's faults are no control here:
+`:drop-op` (no `num.int` in any -O0 program's unit) and `:tag` (its first `obj.new` is the module's `$trModule`, a top-level
+constructor hsi's loader builds).
+
+**Measured** (hscore here; the ratio the evaluator's seconds over hsi's):
+
+| slice | programs | closures on the evaluator | equal | different | timeout | refused (class) | evaluator / hsi |
+|---|---|---|---|---|---|---|---|
+| samples and synthetic, all (01:55-01:59 UTC) | 63 | 521 | 63 | 0 | 0 | 0 | geomean 1.08, max 1.30 (class-integral, 0.13 / 0.10 s); 33.7 / 33.6 s in all |
+| `haskell-run-sample` (02:09) | 7, 11 controls | 50 | 7 | 0 | 0 | 0 | Nfib 3.33 / 3.20 s (1.04x) |
+| `--reps 5`, the four longest but Loop (02:10-02:11, least of five) | 4 | 19 | 4 | 0 | 0 | 0 | Nfib 3.06 / 2.98 s (1.03x), runtime-deep 3.95 / 4.06 s, StmBlock 0.90 / 0.90 s, primops-word 0.31 / 0.27 s; 8.22 / 8.21 s in all |
+
+Inside CR11-16's factor 3 on every program (the largest ratio a 0.1 s run's) and on the speed program. Every row's verdicts
+are equal and its outputs byte for byte. The evaluator's verdict is its own pass on 61 and hsi's record
+agrees on each; primops-double and primops-float fail on both sides alike (their stdout is neither the golden nor the arm64
+reference's: hsi's NaN sign on this arm64 host, the record's pass being the x86_64 host's). samples/Loop (7 GB of heap) ran out
+of memory at the 8 GiB cap on hsi's side in one run and passed on both in the next: the cap's, counted as a timeout when it
+happens. Before two fixes the first run refused 16 closures by name (`global`: GHC.Internal.Prim's `void#`, which hsi's loader
+names `void#`; `literal`: a bignum literal's `N`; `case`: an unboxed tuple's alternative, which hsi keeps as its DEFAULT); now
+none.
+
+### 27.10 Decisions slice 2 adds (CR11-H16 to CR11-H20), not taken: what is built carries the recommended option
+
+**DECISION CR11-H16: where the evaluator meets hsi.**
+- (a) **Its own package, `go/arbace/corehs`, given to hsi through its AOT registry (`hs.AOTRegister`) in hsi's own driver plus
+  one import (`hscore`); the shapes from hsi's own generator (`hscore aot`), hsi's compiled tree read through reflection,
+  read-only**: hsi unchanged, its records and keys stay.
+- (b) Exported accessors in package hs for the node fields the evaluator reads (slots, clearings, primop functions, join
+  slots): no reflection, but hsi's key moves and every executable embedding hs rebuilds.
+- (c) The slots and liveness recomputed from the STG by the evaluator: no reading of hsi's tree, but a second copy of hsi's
+  compile.go and live.go, which must agree with hsi's for the collector and the continuations.
+- *Recommended: (a).* As 717's CR11-P13 (a): the registry exists for compiled code, and reflection keeps hsi's key.
+
+**DECISION CR11-H17: what the evaluator runs itself.**
+- (a) **The dataflow (each operand the unit's), the control (cases, keys, joins, jumps, lets, update flags), the constructors'
+  tags and the literals the evaluator's; every primop a leaf, hsi's implementation of the unit's `:primop` name; calls, entries,
+  frames, the heap, exceptions and threads hsi's machine's**.
+- (b) The primops the evaluator's own too: a second copy of hsi's primop table.
+- (c) Only the closures' entry the evaluator's (the body hsi's node): nothing of the unit would run.
+- *Recommended: (a).* As 707 and 717: what the core decides is the evaluator's, and each control changes one of those.
+
+**DECISION CR11-H18: thunks and the top level.**
+- (a) **A let's thunk updated as the unit says (`:update`, `:single`), entered by hsi's `Enter` (blackholing, the update, the
+  rethrow, the freeze, CR11-12 (a)); a force of other attributes refused; top-level closures' code the unit's but their update
+  flag, and the top-level constructors and strings, hsi's loader's** (the registry replaces a top-level closure's body only).
+- (b) The top level the evaluator's as well (its own loader): a second copy of hsi's loader and its static data.
+- *Recommended: (a).*
+
+**DECISION CR11-H19: MVars and forkIO.**
+- (a) **hsi's primops under hsi's scheduler, reached by the unit's `:primop`, `conc.chan`'s `:op` and `:mvar` and `conc.spawn`
+  checked against the primop (else refused, `conc`)**.
+- (b) The evaluator's own MVars and threads: a second scheduler beside hsi's, whose interleaving the verdicts would see.
+- *Recommended: (a).*
+
+**DECISION CR11-H20: the judge and the slices.**
+- (a) **Both runs in the same driver, interleaved, each judged by the program's own verdict (as bin/hsi check: the golden files,
+  the arm64 reference on an arm64 host), equal when the verdicts and outputs are hsi's here; check-hsi.edn's result beside; a
+  side killed or out of memory at the limits counted apart; the corpora the tree holds (samples, synthetic) here, the
+  testsuite's and nofib's on the main host** (their pinned trees; this host has none).
+- (b) Through bin/hsi check with HSI_EXE swapped: its every path, but it needs the GHC source tree (`native-libdir`) even for
+  the samples, and its run directory is shared by both sides.
+- (c) Against hsi's record alone: the record is x86_64's (primops-double and primops-float differ here on both sides).
+- *Recommended: (a)*, (b) on the main host once the driver takes `--run`'s units.
+
+### 27.11 The main host's runs (x86_64), slice 2
+
+- `bin/core-kernel haskell-run-sample` and `bin/core-kernel haskell --run --reps 5` (the 63 programs, the speed).
+- The testsuite's and nofib's programs (check-hsi-own.edn's `:libs :own`, 894 more, and check-hsi.edn's): their trees fetched
+  (`bin/hsi pins --fetch testsuite nofib`); `haskell --run` plans only the corpora the tree holds, so this asks for its plan to
+  take bin/hsi check's (its `one`'s arguments, stdin and C stubs) first.
