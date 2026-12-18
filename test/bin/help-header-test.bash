@@ -5,11 +5,12 @@
 # both sides are stripped before they are compared). The fragility this replaced: `sed -n '2,NNp'`, a range every edit of a
 # header left short (llvmi, wai, ...) or past it (it printed code), found by hand. Then the controls, each a copy of
 # bin/gate-policy with its marker range changed to a fixed one short of the header, or past it, which must be refused.
-# About 15 s (the scripts' -h, each under a 15 s timeout), no executable, no build.
+# About 2 s (the scripts' -h, each under a 15 s timeout), no executable, no build. Run by the gate's makefile step (test/gate/steps.edn),
+# out of test/gate/ so that gate-tests neither runs it nor keys on bin/.
 # Excluded by name, with the reason:
 #   bin/repr-python  prints chosen parts of its header on purpose (two sed prints, not the whole header)
 #   bin/pyi          prints up to its "# Environment:" line, the header goes on past it (a marker of its own, not a range)
-# Usage: test/gate/help-header-test.bash
+# Usage: test/bin/help-header-test.bash
 set -uo pipefail
 here=$(cd "$(dirname "$0")/../.." && pwd)
 export TMPDIR=${TMPDIR:-$here/.tmp/tmp}
