@@ -35,9 +35,11 @@ static int tied(long long v) {
   return out + k;
 }
 
-/* an input alone, of no output: the builder evaluates nothing (an empty template's barrier) */
+/* inputs alone, of no output and no effect: an empty template's barrier, nothing to evaluate. An input operand of an effect (a
+   call, an assignment, ++ or --) is no barrier (777's M2: gcc evaluates it once): ci's builder refuses it and the census ranks
+   it M, cgo-asm-effect.c's in_effect, judged by cgo-controls' asm-effect */
 static unsigned in_only(unsigned u) {
-  asm("" : : "r"(u), "r"(next()));
+  asm("" : : "r"(u), "r"(u + 3u));
   return u ^ 5u;
 }
 

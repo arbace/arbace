@@ -1503,7 +1503,13 @@ Raised by queue 803 (the machine-only functions, §14.11), taken as recommended 
     plain function, the census's `:asm` cause only for a template that is not empty, both by `build/empty-asm?`, made public
     (Q13 (a)'s way, a commit of `arbace/c/build.ae` alone, no behaviour change); (b) the census's own copy of the rule (two
     sources, Q13 (c)'s objection); (c) left machine. *Recommended and taken: (a)*: the stratified list's second machine cause (5
-    of 15, every template empty), fixture `cgo-asm.c`.
+    of 15, every template empty), fixture `cgo-asm.c`. **An operand of an effect** (777's M2 of queue 767, 08a288e85 on the K2
+    line): an empty template whose operands, not lowered by `lower-asm`, call, assign, `++` or `--` is no barrier, since gcc
+    evaluates each operand once and a barrier evaluates none. `empty-asm?`'s `asm-effects?` clause is taken onto this branch word
+    for word (no C record moves: 777's scan of every C corpus), so ci's builder refuses such a statement, the census ranks its
+    function M (`:asm`) and cgo leaves it machine, on both sides of the K2 merge. Its case is `cgo-asm-effect.c`'s `in_effect`,
+    outside the sample (ci builds no node program of it), judged by cgo-controls' `asm-effect`; `cgo-asm.c`'s `in_only` keeps
+    operands of no effect.
 
 ### 14.10 As built (slices 1 to 4, 2026-12-16, branch core-cr4b-1216 at e9e47827a)
 
@@ -1683,6 +1689,13 @@ to cf2g with the reason it recorded (its own limits beside the ladder's).
 - **The whole corpora are the main host's run** (x86_64): `bin/core-kernel cgo --jobs 4 --record`, and the census over C's
   run corpora; the gate's `core-kernel-cgo-sample` and `core-kernel-c2r-sample`; C's essential check for `build.ae` (Q13's
   rule for `empty-asm?` made public).
+- **The asm of an effect (803's fix, the coordinator's word after a trial merge with the K2 line).** `cgo-asm.c`'s `in_only`
+  held `asm("" : : "r"(u), "r"(next()))`: ci and cgo both dropped `next()` and agreed, gcc calls it once. With the K2 line's
+  `asm-effects?` (Q15 above) ci refuses the statement, so the fixture's program would not build after the merge. `in_only`
+  keeps operands of no effect; `in_effect` moved to `cgo-asm-effect.c`, and cgo-controls gains its eighth control, `asm-effect`:
+  the census must give `in_effect` the cause `:asm` and cgo's rule leave it machine, `in_pure` beside it (an operand of no
+  effect) passing with no cause. c2r's reason for an empty template no longer reads "census M: asm" (the census has no such
+  cause since Q15): "an empty asm template (census :asm-barrier, CR4b-Q15)".
 
 ## 15. C → Rust from the structured dialect (K2, c2r)
 
