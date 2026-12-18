@@ -3457,7 +3457,8 @@ every operation live in both, in the same block in both, keeps its order against
   holds 616 B a shallow suspended continuation and 3.8 KB at 20 frames, and since queue 711 keeps nothing a resume (it kept
   ~650 B a resume of a live one-shot generator before, CR7-OS1).
 - **A capture across Go** (a continuation captured inside a Go primitive's callback, si's `Unimplemented`) stays refused, a
-  recorded class, in both routes.
+  recorded class, in both routes: a `:one` continuation whose frames hold a nested run's barrier traps when resumed, on the
+  heap frames and on the coroutines alike (queue 748, CR7-OS9); a `:multi` one keeps si's own rule (§19.8).
 
 ### 19.4 What the control dialect does not decide
 
@@ -4119,6 +4120,102 @@ coroutines trap (Bounds).
 - (b) The heap route traps too: a frame pushed under a `:one` capture's region marks the continuation used when the region
   returns (a frame more a capture).
 - *Recommended: (a)*; (b) the remedy if a crop's lowering meets the shape. Carried: (a).
+
+#### The two one-shot routes compared, and the review of 711 (queue 748, 2026-12-18, branch oneshot-routes-748-1218 from 6f043f085, this host: arm64, light runs)
+
+Queue 748 answers the review of 711 (1 HIGH, 3 MEDIUM, 4 LOW) and puts the two routes side by side: **the differential
+grid**, `tools/oneshot/gen-core.py grid NAME`, one unit a shape, each run with `--one-shot heap` and `--one-shot coro`, its
+outputs in `test/core/kernel/oneshot-grid.txt`; managed-sample's rows require every shape's two routes to agree, or a
+`differs` line naming the route difference stated here. Before is 6f043f085's evaluator (07:01:50Z), after this branch's
+(07:06:20Z, and managed-sample's rows 07:07:40Z-07:07:45Z):
+
+| Shape (grid unit) | Heap, before | Coroutines, before | Now: heap / coroutines | Done |
+|---|---|---|---|---|
+| generator, wind, abort to a try prompt after a resume (`try-wind`) | cleanup cleanup boom caught | cleanup boom caught | the same, both | HIGH 1 fixed |
+| the same, the abort before the first yield (`try-wind0`) | cleanup boom0 caught | boom0 caught | the same, both | HIGH 1 fixed |
+| si's guard shape: call/cc, with-exception-handler escaping, the generator raising (`guard`) | cleanup cleanup boom | cleanup boom | the same, both | HIGH 1 fixed |
+| a call/cc escape out of a resumed generator (`callcc`) | cleanup cleanup out | cleanup out | the same, both | HIGH 1 fixed |
+| `%k` resumed in its capture's region, §19.3's linear shape (`inregion`) | 3 | trap: resumed while its coroutine runs | 3, both | MEDIUM 2 fixed |
+| the same, a heap prompt between (`inregion-heap-prompt`) | 23 | the trap | 23, both | MEDIUM 2 fixed |
+| the same across another one-shot prompt's coroutine (`inregion-nested`) | 23 | the trap | 23 / the trap | CR7-OS8, stated |
+| a yield in list-sort's comparator (`sort`) | `y`, then a trap far away (obj.get of a value that is no object) | `yyy(1 2 3)` | the trap, both | MEDIUM 3 fixed (CR7-OS9) |
+| a `:one` k resumed after its region returned (`late`) | 1 #<void> | 1, the trap (ended) | unchanged | CR7-OS7, stated |
+| b's k resumed to its end, then a's k, which spans b's region (`redrive`) | 101 102 | 101, a Go panic (slice bounds, status 70) | 101 102 / 101, the trap (ended) | MEDIUM 4 fixed; CR7-OS7 |
+| an escaped `:one` k resumed twice (`twice`) | the trap (twice) | the trap | unchanged, both | agree |
+| an abort with nothing pending to an outer one-shot prompt through a resumed generator (`outer-abort`) | ccx | ccx | unchanged, both | agree |
+| an effect: perform and a handler resuming `%k`, twice (`effect`) | 6 | 6 | unchanged, both | agree |
+
+**The findings, each with its control** (each control failing before its fix; the gate's rows find each again):
+- **HIGH 1, the coroutines skipped the winds' afters** when a panic left a coroutine (an abort to a prompt no coroutine holds,
+  si's raise through a handler that escapes, a call/cc escape): drive's deferred path put the resumer's run back with its own
+  wind list, so the escape's reinstate saw no wind to leave. Fixed: the coroutine's wind list (which extends the resumer's)
+  carried out (`go/arbace/coremanaged/coro.ae`, drive's defer). Control: the grid's four rows (before: one "cleanup" short on
+  the coroutines); in the gate, `MANAGEDRUN_CONTROL=drop-winds` brings the bug back and `try-wind` on the coroutines must
+  differ (found: "cleanup boom caught").
+- **MEDIUM 2, the in-region resume.** A capture's region resuming `%k` (a handler that does not unwind) trapped on the
+  coroutines. Fixed: a continuation whose coroutine is the one running it is resumed as the heap frames resume it, its
+  frames down to the coroutine's region barrier copied onto the resumer's, winds and handlers rebased (`resumeRunning`).
+  Control: the grid's `inregion` and `inregion-heap-prompt` (before: the trap). Across another one-shot prompt's coroutine
+  it stays a trap (CR7-OS8).
+- **MEDIUM 3, a yield in a Go primitive's callback.** The heap frames resumed it past the callback's stale barrier at top
+  level (scm/eval.ae's loop skips it), returning the comparator's value as list-sort's: wrong, or a trap elsewhere; the
+  coroutines ran it (their Go stack keeps the callback). Fixed: a `:one` continuation whose frames hold a nested run's
+  barrier (other than the ones the coroutines run their regions behind) is marked at its capture and refused when resumed,
+  on both routes: "a one-shot continuation captured inside a Go primitive's callback (si's refused class)" (CR7-OS9).
+  Control: the grid's `sort` on each route (before: a trap far away on the heap, `yyy(1 2 3)` on the coroutines); in the
+  gate, `MANAGEDRUN_CONTROL=cross-ok` and `sort` on the heap must differ (found: "obj.get of a value that is no object").
+- **MEDIUM 4, an ended coroutine driven again.** coroDrive drove the coroutine a passed-on abort resumed even when it had
+  ended meanwhile (its worker gone: a Go slice-bounds panic, status 70). Fixed: drive refuses an ended coroutine or one
+  without a worker, and coroDrive traps after a pass-on that ended it. Control: the grid's `redrive` (before: status 70).
+- **LOW, the pool and kill.** A kill (a handler's prompt taking an abort with nothing to resume) stopped the worker, so each
+  such handler made a new coroutine; now the kill resumes the coroutine with a resume that panics in its suspend, the
+  worker's job recovers it and the worker goes back to the pool (`runJob`, `kill`). The coroutines an abort passed through
+  on its way out are killed with their target when nothing of theirs is pending (`passOn`), where they stayed suspended to
+  the run's end. Controls: `gen-core.py killpool 1000` and `passthru 1000` (goroutines/workers at the end: before 1/1000
+  and 1001/2000, now 2/1 and 3/2, 07:05:53Z); in the gate, `MANAGEDRUN_CONTROL=kill-stop` (the kill before 748) must find
+  both again. `poolmax 100` checks the pool's stop past 64 (65 goroutines once 100 regions ended; 136 workers made for 200
+  regions: 64 reused), the same before and after.
+- **LOW, what an ended coroutine keeps.** `lastCo` (pool-share's control) was set at every region's end and kept the last
+  ended coroutine with its value, base frame and resume: now set under the control alone, and an ended coroutine's worker,
+  runs, base, resume and value cleared (`endCoro`). Control: `gen-core.py lastco 1000000` (a region valued a 1,000,000-slot
+  array, dropped): before 16,008,784 B still live on the coroutines (07:06:06Z), now 1,032 B (07:06:16Z); the gate's row
+  requires under 64 KiB.
+- **LOW, the coroutines' globals** (`cur`, `live`, `pool`, `lastCo`, coro.ae's package variables) assume one si machine a
+  process at a time, as managedrun and the probe run: two machines on two goroutines would share them. The compiled route
+  keeps its coroutines in the run's state.
+
+**Bounds.** A `:one` continuation whose capture's region resumes it across another one-shot prompt's coroutine (a capture to
+`t` from a region of `u`, both one-shot tags) traps on the coroutines (CR7-OS8). A `:multi` continuation captured inside a
+Go primitive's callback keeps si's own rule (resumed at top level past the stale barrier, refused in a nested run): si's
+behaviour, Scheme's call/cc, unchanged. A kill runs no after region (as before; a coroutine killed holds no frames anyone
+can reach).
+
+**The compiled route's places.** The compiled route is not built (§19.3): its driver is to be coro.ae's design (§19.8,
+"Where"), so HIGH 1's fix is a rule for it: when CR12's AOT lowers a one-shot capture, the driver's path for a panic out of
+a coroutine must carry the coroutine's wind list (or run its afters) before the panic goes on, as
+`go/arbace/coremanaged/coro.ae` lines 203-213 (drive's defer) now do; the in-region resume (coro.ae lines 334-359), the
+callback's refusal (`go/arbace/coremanaged/run.ae` lines 46-61 and 336) and the kill (coro.ae lines 249-258 and 279-299)
+are the others it carries. jsi's generators (`go/arbace/js/rt/coro.ae`: `coroutine.run` at coro.go's line 120, `resume`
+at line 152, as its forms' positions record) use the same iter.Pull pass-through of a panic, but JS keeps no wind list on a
+shared machine (a throw completes the body; finally runs within it), so they need no change.
+
+**DECISION CR7-OS8: `%k` resumed in its capture's region across another one-shot prompt's coroutine.** The continuation's
+frames are on two coroutines' stacks, the inner one running the resume; the composable resume would run the outer stack
+above the inner, which a coroutine cannot (iter.Pull does not nest a running coroutine in itself).
+- (a) **Recorded as a route difference**: the coroutines trap ("... across another one-shot prompt's coroutine (the
+  coroutine route's bound)"), the heap frames resume it; no lowering emits it (OCaml's handlers resume `%k` in their own
+  prompt's region, the grid's `inregion`).
+- (b) The coroutines copy the inner coroutine's frames as heap frames too: its prompt's frame would then be a coroutine's
+  prompt off its coroutine (a second route inside the first).
+- *Recommended: (a)*. Carried: (a).
+
+**DECISION CR7-OS9: a yield in a Go primitive's callback.**
+- (a) **Refused on both routes** when the `:one` continuation is resumed (the barrier found at the capture, one walk of its
+  frames), as §19.3 states; the review's remedy.
+- (b) The coroutines run it, the heap frames refuse it: a route difference that the compiled route would carry and the
+  evaluator could never match.
+- (c) The heap frames re-enter the primitive: its Go frames are gone.
+- *Recommended: (a)*. Carried: (a); `:multi` stays si's (Bounds).
 
 ## 20. CR8: the boundary dialect, and bzip2's bridge rewritten on it
 
