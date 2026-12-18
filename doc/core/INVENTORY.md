@@ -59,7 +59,9 @@ The universe shapes, in the end: `:def`, `:edn`, `:calls`, `:fields`, `:case`, `
 
 ## 2. In numbers
 
-Eighteen crops, 115 levels, **40,365 heads**: 37,130 core (92%), 1,220 front, 937 syntax, 1,078 library. They take about 3,070
+Every count here is summed from §9's generated tables, the entries counted from test/core/inventory/; regenerate §9, then this.
+
+Eighteen crops, 115 levels, **40,369 heads**: 37,192 core (92%), 1,221 front, 937 syntax, 1,019 library. They take about 3,070
 entries; the large levels are tables classified by family patterns (LLVM's 16,423 intrinsics, arm64's 7,484 instruction records,
 MLIR's 3,460 operations, RISC-V's 3,122 records, x86-64's 2,591 mnemonics). Only 276 heads (0.7%) come from explicit lists, each
 with its reason; three entries are catch-all patterns (§6).
@@ -70,13 +72,13 @@ with its reason; three entries are catch-all patterns (§6).
 | Java | 5 | 197 | 167 | 29 | 1 | | 13 special forms, 19 macros: 16 and 20 |
 | Go | 8 | 834 | 785 | 13 | 30 | 6 | about 107: 123 (declarations, statements, expressions, builtins, types), with goi's 51 node kinds and 660 operations |
 | C | 5 | 261 | 223 | 26 | 11 | 1 | about 115: 147, with the node program's 114 |
-| C++ | 8 | 371 | 291 | 58 | 16 | 6 | C's plus about 70: 202 (its printer takes C's heads too), sema's 111 |
-| LLVM IR | 8 | 16,825 | 16,620 | 43 | 80 | 82 | about 85: 76 instructions and 17 items |
-| Rust | 17 | 347 | 294 | 35 | 18 | | about 65: 139, with MIR's 130 and 78 intrinsics |
+| C++ | 8 | 372 | 296 | 59 | 16 | 1 | C's plus about 70: 203 (its printer takes C's heads too), sema's 111 |
+| LLVM IR | 8 | 16,825 | 16,640 | 43 | 80 | 62 | about 85: 76 instructions and 17 items |
+| Rust | 17 | 350 | 297 | 35 | 18 | | about 65: 139, with MIR's 130 and 81 intrinsics |
 | Scheme | 2 | 482 | 255 | 5 | | 222 | 10 core forms: 10, and 472 primitives |
 | OCaml | 9 | 331 | 257 | 53 | 7 | 14 | about 108: 118, Lambda's 22, 191 primitives and externals |
 | Python | 4 | 392 | 257 | 5 | 9 | 121 | 112 ASDL nodes, about 80 IR operations: 88 and 100 |
-| Haskell | 8 | 962 | 790 | 81 | 26 | 65 | about 30 top heads, STG about 36: 124, STG's 38, 762 primops |
+| Haskell | 8 | 962 | 824 | 81 | 26 | 31 | about 30 top heads, STG about 36: 124, STG's 38, 762 primops |
 | WebAssembly | 4 | 601 | 592 | 4 | 5 | | 15 items, 493 instructions: 23 and 567 |
 | x86-64 asm | 4 | 2,744 | 2,706 | 11 | 27 | | open: 2,591 mnemonics |
 | arm64 asm | 4 | 7,702 | 7,660 | 11 | 31 | | open: 7,484 records, a64i's 128 operations |
@@ -85,9 +87,9 @@ with its reason; three entries are catch-all patterns (§6).
 | JVM class files | 5 | 278 | 164 | 77 | 37 | | the opcodes: 202 |
 | JavaScript | 9 | 469 | 311 | 83 | 11 | 64 | about 70 node kinds: 73, TypeScript's 77, the IR's 125 |
 
-**The vocabulary.** 140 candidates and 32 proposed (§3): 172. `core/const` serves all eighteen crops; `num/int`, `num/float`,
-`num/conv` and `core/call-indirect` seventeen; 29 candidates serve one crop, and three serve none (`bound/lift`, `bound/lower`,
-`type/handle`). Of the 83 axis values one is touched by no head: `undefined no-ub`.
+**The vocabulary.** 140 candidates and the 32 proposed (§3, adopted by D1): 172. `core/const` serves all eighteen crops; `num/int`, `num/float`,
+`num/conv` and `core/call-indirect` seventeen; 26 candidates serve one crop, and three serve none (`bound/lift`, `bound/lower`,
+`type/handle`). Of the 94 axis values two are touched by no head: `concurrency global-lock` and `undefined no-ub`.
 
 ## 3. The proposals: the vocabulary's growth, for D1
 
@@ -202,7 +204,8 @@ them honest), and CR1 starts from it.
 
 ## 9. The tables (generated)
 
-`bin/core-inventory report` at the commit that added this file; every count above is taken from them.
+`bin/core-inventory report` as regenerated at 5f91b7dd7, with main's repr/cpp printer (its pack-index head); every count above is
+taken from them.
 
 <!-- generated: bin/core-inventory report (test/core/inventory.ae); regenerate, do not edit -->
 
