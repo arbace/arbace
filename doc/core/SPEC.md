@@ -1655,7 +1655,16 @@ unchanged. The rungs, top down:
   value), the unit's operations after it, so c2r prints those and a dropped output place with an effect as its address, its
   effect once; one lower-asm leaves, input-only or outside its grammar, ci builds as nothing, its operands unevaluated, so one
   with an operand of an effect, a call, `++`, `--` or an assignment, is refused on both sides since 777's M2, ci's
-  `asm-effects?` reading the statement's tokens, c2r's `c-effect?` its operands' forms, a superset. With no optimizer, the
+  `asm-effects?` reading the statement's tokens, c2r's `c-effect?` its operands' forms, a superset. **Fixed (review 803)**
+  (queue 803's review, M1 and M2: ci and cgo dropped a call gcc makes, their runs agreeing): `asm-effects?` took only an
+  identifier before `(` for a call and an operand `asm-operands` could not parse for none; now any call expression is an
+  effect, its callee an identifier (sizeof's kin aside), a `]` (`fa[0]()`), a member's name (`s.fp()`, `p->fp()`) or a `)`
+  (`(*fp)()`, `((fn_t) p)()`, `f()()`), a `)` closing a cast to a type of keywords alone (`(unsigned long)(x)`) excepted,
+  and operands `asm-operands` cannot parse (a statement expression, printed over lines) are an effect: the asm no barrier,
+  refused, the safe side. A cast to a typedef's name, `(T)(x)`, counts as a call: a harmless asm refused, never an effect
+  dropped. Control: ci's judge test `asm-effects` (test/c/judge_test.ae, test/c/judge/asm-effects.c, one spelling a
+  function: `(*fp)()`, `fa[0]()`, `((fn_t) vp)()` and `({ next(); })` were barriers before; an identifier's call, `s.fp()`,
+  `p->fp()` and `f()()` were refused already; a pure input, a keyword cast and no operand stay barriers). With no optimizer, the
   check-time judge sees nothing of a barrier: a `memory` clobber or a `"+r"` operand constrains an optimizing compiler's
   reordering (a spin loop on a flag a handler sets), which c2r's print drops (no `compiler_fence`, no `black_box`: 670-D51,
   confirmed by the user, 2026-12-18);
