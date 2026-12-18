@@ -195,6 +195,16 @@
         (when (and ok (> (count groups) 1))
           (mapv (fn [g] [(some #(when (= 'unit.global-set (k/op-name %)) (:name (attrs-of %))) g) g]) groups))))))
 
+(defn data-for
+  "The entries of a slice-op's :data table (unit.haskell's [[TYCON [[CON ARITY REPS STRICTNESS] ...]] ...], CR11-8) that the
+  operations ops name (a type's or one of its constructors' name among their strings), in the table's order: what a
+  binding's constructions and matches mean (constructor order, arity, strictness), copied into its unit (CR6-P27; review
+  757 M5)."
+  [data ops]
+  (let [ss (java.util.HashSet.)]
+    (walk-data (fn [x] (when (string? x) (.add ss x)) x) ops)
+    (vec (filter (fn [[t cs]] (or (.contains ss t) (some #(.contains ss (first %)) cs))) data))))
+
 (defn- atomic? [v] (or (string? v) (keyword? v) (symbol? v) (number? v)))
 
 (defn- unwrap "A Go form without its core.go/meta wrappers." [x]
@@ -315,7 +325,8 @@
                              [sb su] (mk nm (shell-of op))
                              gs (slices op)
                              snames (uniq (mapv (fn [[kk _]] (into (conj nm :slice) (when kk [kk]))) gs))
-                             sus (mapv (fn [sn [_ g]] (mk sn (kc/mk-op [] 'unit.region [] :id 0
+                             data (:data (attrs-of op))
+                             sus (mapv (fn [sn [_ g]] (mk sn (kc/mk-op [] 'unit.region [] :id 0 :attrs (when-let [d (seq (data-for data g))] {:data (vec d)})
                                                                        :regions [(list 'region (apply list (concat (take 3 b) (mapcat identity (k/block-pairs b)) g)))])))
                                        snames gs)]
                          {:entry [nm sb (mapv (fn [sn [rb _]] [sn rb]) snames sus) :slices] :units (into [su] (map second sus))})
@@ -381,7 +392,14 @@
                         (= 2 (count e)) (place (get-u (first e)) (second e) 0)
                         (= :slices (nth e 3 nil))
                         (let [shell (place (get-u (first e)) (second e) 0)
-                              bs (vec (map-indexed (fn [i [sn sb]] (second (first (:regions (k/op-opts (place (get-u sn) sb (if (zero? i) 1 2)))))))
+                              data (:data (attrs-of shell))
+                              bs (vec (map-indexed (fn [i [sn sb]]
+                                                     (let [o (place (get-u sn) sb (if (zero? i) 1 2))
+                                                           blk (second (first (:regions (k/op-opts o))))]
+                                                       ;; the :data a binding's unit holds is the shell's that its operations name
+                                                       (when-not (= (vec (:data (attrs-of o))) (data-for data (k/block-ops blk)))
+                                                         (refuse "link: unit " (k/pr-data sn) " holds other :data than its shell's that it names"))
+                                                       blk))
                                                    (nth e 2)))
                               b0 (first bs)
                               blk (apply list (concat (take 3 b0) (mapcat identity (k/block-pairs b0)) (mapcat k/block-ops bs)))]
@@ -461,7 +479,8 @@
   control, for the negative controls: :drop (a unit dropped from the decoded units), :flip (a byte of a unit's section
   changed), :swap (two region units swapped in the link), :base (a unit's value base changed in the link), :class (a unit's
   process counters' base changed in the counters' unit, CR6-P25), :lines (a unit's lines' base changed in the link), :twice
-  (a unit named twice in the link); each must fail."
+  (a unit named twice in the link), :data (a binding's unit with a :data entry fewer than its shell's that it names,
+  CR6-P27); each must fail."
   [reg u & [control]]
   (try
     (let [u (canonical u)
@@ -472,14 +491,22 @@
           again (mapv #(select-keys % [:header :forms]) (k/read-units txt))
           lu* (case control :swap (swap-regions lu) :base (bump-base lu :values) :lines (bump-base lu :lines)
                 :twice (twice-named lu) lu)
+          units* (case control
+                   :data (let [i (first (keep-indexed (fn [i x] (when (:data (attrs-of (peek (vec (:forms x))))) i)) units))]
+                           (if-not i
+                             units
+                             (update units i (fn [x] (let [op (peek (:forms x))
+                                                           op2 (apply list (concat (take 4 op) (mapcat (fn [[kk v]] [kk (if (= kk :attrs) (update v :data pop) v)]) (k/op-pairs op))))]
+                                                       (assoc x :forms (conj (pop (:forms x)) op2)))))))
+                   units)
           units* (if (= control :class)
                    (mapv #(if (= counters-name (unit-name %))
                            (let [op (peek (:forms %))
                                  op2 (apply list (concat (take 4 op) (mapcat (fn [[kk v]] [kk (if (= kk :attrs) (update-in v [:classes 0 1] inc) v)]) (k/op-pairs op))))]
                              (assoc % :forms (conj (pop (:forms %)) op2)))
                            %)
-                        units)
-                   units)
+                        units*)
+                   units*)
           a (aeb reg units* lu*)
           ^bytes b (:bytes a)
           b (if (= control :flip)
@@ -642,7 +669,8 @@
                                  ["value-base" cu :base "other bytes"]
                                  ["class-base" cu :class "other bytes"]
                                  ["line-base" cu :lines "other bytes"]
-                                 ["link-names-twice" wu :twice "twice"]]]
+                                 ["link-names-twice" wu :twice "twice"]
+                                 ["data-copied" hu :data "other :data"]]]
         (let [[v why] (judge reg u ctl)]
           (add! [:control nm (and (= v :fail) (str/includes? (str why) expect)) (str (name v) ": " why)])))
       ;; the process counters (CR6-P17, CR6-P25; review 757 H1, M3): cr6.msample lowered twice in this process, c2j's counters
@@ -660,6 +688,20 @@
             (add! [:control "counters-relowered" (and (empty? mv) kept (not= (k/print-unit u1) (k/print-unit u2)))
                    (str (count ka) " units lowered twice (the program's text " (if (= (k/print-unit u1) (k/print-unit u2)) "the same" "other")
                         "): " (count mv) " moved " (pr-str mv) "; \"tag__1\" " (if kept "kept" "rewritten"))]))))
+      ;; a stg/data edited (CR6-P27; review 757 M5): its constructor made strict, the shell and every binding that builds or
+      ;; matches it move (each holds the :data it names), no other
+      (let [hp (str root "/test/core/kernel/haskell_sample.stg.ae")
+            [p2] (edit-input "haskell-data" hp nil ["[:U] [:lazy])])" "[:U] [:strict])])" nil] work)
+            [[_ hu2]] (lower-input root "haskell" "haskell_sample" p2 nil)]
+        (if (vector? hu2)
+          (add! [:control "data-edit" false (str "the edited input not lowered: " (second hu2))])
+          (let [ka (unit-keys reg hu) kb (unit-keys reg hu2)
+                mv (set (for [n (keys kb) :when (and (not= n [:link]) (not= (get ka n) (get kb n)))] n))
+                {:keys [units]} (split (canonical hu))
+                want (set (for [x units :when (or (= 'unit.haskell (k/op-name (body-op x))) (:data (attrs-of (body-op x))))] (unit-name x)))]
+            (add! [:control "data-edit" (and (= mv want) (> (count want) 1))
+                   (str (count mv) " of " (dec (count kb)) " units moved by name, " (count want) " name the type (the shell and "
+                        (dec (count want)) " bindings)" (when (not= mv want) (str "; moved " (pr-str (sort-by k/pr-data mv)))))]))))
       ;; a binding that uses another's value is not sliced (CR6-P19): the module stays one unit
       (let [t (swap1 (k/print-unit (canonical hu)) "unit.global-set [%1]" "unit.global-set [%0]")
             op (first (filter #(= 'unit.haskell (k/op-name %)) (filter k/op? (:forms (k/read-unit t)))))]
