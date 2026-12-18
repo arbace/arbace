@@ -509,3 +509,199 @@ in a walk, nothing below the launched main.\n"
         n (frameNames (stackFrames raw nil nil (interpSample) false))]
     (when (!= n "java.lang.String.charAt A.m A.n B.lambda$x$0 B.main")
       (.Errorf t "cut trace: %s" n))))
+
+;; ---------------------------------------------------------------------------------------
+;; the core's frames (CR9b-45, doc/core/SPEC.md §24.16): a Java unit's method at `core` runs as interp's Meth whose body is
+;; the core's evaluator (arbace.kernel.corejrt's evaluated fns, or the twin's Go package arbace/corejrt) calling through
+;; arbace.kernel.java's world; its frames lie between two Java frames. The Go frames and evaluated frames below are those
+;; of p802.Frames's trace from its lambda on stage 0 at `core` (corejrt.ae), each machinery frame once
+
+(go/var testCoreAFn_class
+  (Define (addr (lit ClassInfo :Name "arbace.lang.AFn" :Kind KindClass :Modifiers AccPublic :Super Object_class
+                     :Go "arbace/lang.AFn" :Source "AFn.ae"))))
+(go/var testCoreApply_class
+  (Define (addr (lit ClassInfo :Name "arbace.core$apply" :Kind KindClass :Modifiers AccPublic :Super Object_class
+                     :Go "arbace/aot_arbace_core.A_arbace_core_apply_A" :Source "core.ae"))))
+
+(go/const
+  [^{:tag string :val "arbace/lang.Compiler_CodeRun_InvokeFn_Compiler_EvalFn_Compiler_CMethod_Compiler_Frame_Compiler_EvalState__O.func1"
+     :doc "testEvalCall: the evaluator's call of an evaluated fn (its try body: isEvalCall), where its frame is pushed.\n"}
+   testEvalCall "arbace/lang.Compiler_CodeRun_InvokeFn_Compiler_EvalFn_Compiler_CMethod_Compiler_Frame_Compiler_EvalState__O.func1"]
+  [^{:tag string :val "arbace/lang.(*Compiler_CF_Meth).Invoke_O_O1__O"
+     :doc "testMethInvoke: interp's Meth.invoke, a Java method's entry (isInterpEntry).\n"}
+   testMethInvoke "arbace/lang.(*Compiler_CF_Meth).Invoke_O_O1__O"])
+
+(go/func coreEvals
+  "coreEvals: evaluated frames (Compiler$Evaluator.trace's elements, innermost first) of the classes given, each NAME
+or NAME:LINE, its method invoke.\n"
+  ^{:tag (* RefArray)} [^{:tag (slice string)} names]
+  (let [a (NewRefArray StackTraceElement_class (conv int32 (len names)))]
+    (range [i n names]
+      (let [cls n
+            file "java.ae"]
+        (when (strings/Contains n "corejrt$")
+          (set! file "corejrt.ae"))
+        (aset (.-A a) i (StackTraceElement_New_String_String_String_I (Str cls) (Str "invoke") (Str file) 1))))
+    a))
+
+(go/func coreCall
+  "coreCall: the Go frames of one Java method's call at core from its caller's body (the world's call, the evaluator's
+steps, the unit's fn, the var's fn, interp's VarInvoke and Meth.run), up to the callee's Meth.invoke: evals, its
+evaluated frames, innermost first.\n"
+  ^{:tag (slice string)} [^int evals]
+  (let [^{:tag (slice string)} r nil]
+    (for [i 0] (< i evals) (inc! i)
+      (set! r (append r testEvalCall
+                      "arbace/lang.Compiler_CodeRun_InvokeFn_Compiler_EvalFn_Compiler_CMethod_Compiler_Frame_Compiler_EvalState__O"
+                      "arbace/lang.(*Compiler_EvalFn).Invoke_O__O")))
+    (append r "arbace/lang.(*Compiler_CF_VarInvoke).Eval_Compiler_CF_Frame__O"
+            "arbace/lang.(*Compiler_CF_Meth).Run_Compiler_CF_Frame__O" testMethInvoke)))
+
+(go/func coreLambdaTrace
+  "coreLambdaTrace: p802.Frames's trace from its lambda at core (main calls a, a's lambda calls trace, trace makes the
+Throwable): the Go frames, the evaluated frames and interp's frames (lines when line).\n"
+  [^bool line] :results [^{:tag (slice runtime/Frame)} raw ^{:tag (* RefArray)} evals ^{:tag (slice iframe)} it]
+  (let [^{:tag (slice string)} fns (lit (slice string) "arbace/jrt.(*Throwable).FillInStackTrace__Throwable"
+                                         "arbace/lang.(*Compiler_CFGo_GoHost).NewInstance_Constructor_O1__O")
+        ln (fn ^int [^int n] (when (not line) (return -1)) n)]
+    ;; trace's body: world_new, cr9b_step, run_block, compile_java_fn, load_java_unit's fn, load_entries!'s fn
+    (set! fns (append fns (spread (coreCall 6))))
+    ;; the lambda's body (corejrt's closure, applied by the lambda class's var: AFn.applyToHelper, core's apply)
+    (set! fns (append fns testEvalCall testEvalCall testEvalCall testEvalCall testEvalCall testEvalCall
+                      "arbace/lang.AFn_ApplyToHelper_IFn_ISeq__O"
+                      "arbace/aot_arbace_core.(*A_arbace_core_apply_A).Invoke_O_O_O__O"))
+    (set! fns (append fns (spread (coreCall 1))))
+    ;; a's body calling the lambda's run, main's calling a
+    (set! fns (append fns (spread (coreCall 7))))
+    (set! fns (append fns (spread (coreCall 7))))
+    ;; below main: run.ae's evaluated frames
+    (set! fns (append fns testEvalCall))
+    (set! raw (goFrames fns))
+    (set! evals (coreEvals (lit (slice string)
+                                "arbace.kernel.java$world_new$fn__1" "arbace.kernel.corejrt$cr9b_step$fn__2"
+                                "arbace.kernel.corejrt$run_block$fn__3" "arbace.kernel.corejrt$compile_java_fn$fn__4"
+                                "arbace.kernel.corejrt$load_java_unit$fn__5$fn__6" "arbace.kernel.java$load_entries_BANG_$fn__7"
+                                "arbace.kernel.java$world_call$fn__8" "arbace.kernel.corejrt$cr9b_step$fn__2"
+                                "arbace.kernel.corejrt$dead_values_cleared$fn__9$fn__10" "arbace.kernel.corejrt$run_block$fn__3"
+                                "arbace.kernel.corejrt$compile_java_fn$fn__4" "arbace.kernel.corejrt$cr9b_step$fn__2$fn__11"
+                                "arbace.kernel.java$fn__12$fn__13"
+                                "arbace.kernel.java$world_call$fn__8" "arbace.kernel.corejrt$cr9b_step$fn__2"
+                                "arbace.kernel.corejrt$dead_values_cleared$fn__9$fn__10" "arbace.kernel.corejrt$run_block$fn__3"
+                                "arbace.kernel.corejrt$compile_java_fn$fn__4" "arbace.kernel.corejrt$load_java_unit$fn__5$fn__6"
+                                "arbace.kernel.java$load_entries_BANG_$fn__7"
+                                "arbace.kernel.java$world_call$fn__8" "arbace.kernel.corejrt$cr9b_step$fn__2"
+                                "arbace.kernel.corejrt$dead_values_cleared$fn__9$fn__10" "arbace.kernel.corejrt$run_block$fn__3"
+                                "arbace.kernel.corejrt$compile_java_fn$fn__4" "arbace.kernel.corejrt$load_java_unit$fn__5$fn__6"
+                                "arbace.kernel.java$load_entries_BANG_$fn__7"
+                                "user$eval1")))
+    (set! it (lit (slice iframe)
+                  (lit iframe :cls "p802.Frames" :method "trace" :file "Frames.java" :flags 1 :line (ln 15))
+                  (lit iframe :cls "p802.Frames" :method "lambda$a$0" :file "Frames.java" :flags 0 :line (ln 29))
+                  (lit iframe :cls "p802.Frames$$Lambda/1" :method "run" :flags 3 :line -1)
+                  (lit iframe :cls "p802.Frames" :method "a" :file "Frames.java" :flags 1 :line (ln 30))
+                  (lit iframe :cls "p802.Frames" :method "main" :file "Frames.java" :flags 5 :line (ln 34))))
+    (return)))
+
+(go/func TestCoreFrames
+  "The core's frames between two Java frames not shown (CR9b-45): a trace and a walk of p802.Frames's lambda as at core
+show interp's, as the interpreter's own trace does; a method the Java code called (compiled) kept; an exception's
+constructor at the top dropped; the twin's Go frames dropped as the evaluated ones; a capture that ends in the core's
+frames; the core's frames with no Java frame after them (the core's Clojure units) kept.\n"
+  [^{:tag (* testing/T)} t]
+  (RegisterFrames (lit (slice FrameInfo)
+                       (lit FrameInfo :Go "arbace/lang.AFn_ApplyToHelper_IFn_ISeq__O" :Class "arbace.lang.AFn" :Method "applyToHelper")
+                       (lit FrameInfo :Go "arbace/aot_arbace_core.(*A_arbace_core_apply_A).Invoke_O_O_O__O" :Class "arbace.core$apply"
+                            :Method "invoke")))
+  (let [(values raw evals it) (coreLambdaTrace true)
+        fs (stackFrames raw evals nil it false)
+        got (frameNames fs)
+        want "p802.Frames.trace p802.Frames.lambda$a$0 p802.Frames.a p802.Frames.main"]
+    (when (!= got want)
+      (.Errorf t "trace:\n got %s\nwant %s" got want))
+    (when (and (== (len fs) 4) (or (!= (.-line (aget fs 0)) 15) (!= (.-line (aget fs 1)) 29) (!= (.-line (aget fs 2)) 30)))
+      (.Errorf t "trace's lines: %v" fs)))
+  ;; a walk: the caller of trace is the lambda's method (getCallerClass: GetCallerClassTest t04612), no compiled frame of
+  ;; the core's (AFn, apply) between them (the walk's own frames, Throwable's here, left out)
+  (let [(values raw evals it) (coreLambdaTrace true)
+        w (frameNames (stackFrames (subslice raw 1) evals nil it true))
+        want "p802.Frames.trace p802.Frames.lambda$a$0 p802.Frames$$Lambda/1.run/h p802.Frames.a p802.Frames.main"]
+    (when (!= w want)
+      (.Errorf t "walk:\n got %s\nwant %s" w want)))
+  ;; a compiled method the Java code called, between the callee's Java frame and the core's frames of the call: kept
+  (let [raw (goFrames (append (append (lit (slice string) "arbace/lang.(*Compiler_CF_Meth).Run_Compiler_CF_Frame__O" testMethInvoke
+                                           "arbace/jrt.(*String).CharAt_I__C")
+                                      (spread (coreCall 2)))
+                              testEvalCall))
+        evals (coreEvals (lit (slice string) "arbace.kernel.java$world_call$fn__8" "arbace.kernel.java$load_entries_BANG_$fn__7"
+                              "user$eval1"))
+        it (lit (slice iframe) (lit iframe :cls "D" :method "g" :flags 1 :line 7) (lit iframe :cls "D" :method "main" :flags 5 :line 3))
+        n (frameNames (stackFrames raw evals nil it false))]
+    (when (!= n "D.g java.lang.String.charAt D.main")
+      (.Errorf t "a compiled callee: %s" n)))
+  ;; an exception of the program's class made at core: its constructor's frame at the top dropped, as interp's
+  (let [raw (goFrames (append (append (lit (slice string) "arbace/jrt.(*Throwable).FillInStackTrace__Throwable")
+                                      (spread (coreCall 1)))
+                              (spread (coreCall 1))))
+        evals (coreEvals (lit (slice string) "arbace.kernel.java$world_call$fn__8" "arbace.kernel.java$world_new$fn__14"))
+        it (lit (slice iframe) (lit iframe :k RuntimeException_class :cls "E" :method "<init>" :flags 1)
+                (lit iframe :cls "D" :method "f" :flags 5 :line 9))
+        n (frameNames (stackFrames raw evals nil it false))]
+    (when (!= n "D.f")
+      (.Errorf t "an exception's constructor: %s" n)))
+  ;; the twin's Go frames (go/arbace/corejrt) between two Java frames
+  (let [raw (goFrames (lit (slice string) "arbace/jrt.(*String).CharAt_I__C" testEvalCall
+                           "arbace/corejrt.(*stWCall).run" "arbace/corejrt.(*blk).run" "arbace/corejrt.(*clause).exit"
+                           "arbace/corejrt.(*clo).Invoke_O_O__O" testEvalCall
+                           "arbace/lang.(*Compiler_CF_VarInvoke).Eval_Compiler_CF_Frame__O" testMethInvoke
+                           testEvalCall "arbace/corejrt.(*stWCall).run" "arbace/corejrt.(*blk).run" testEvalCall testMethInvoke))
+        evals (coreEvals (lit (slice string) "arbace.kernel.java$world_call$fn__8" "arbace.kernel.java$load_entries_BANG_$fn__7"
+                              "arbace.kernel.java$world_call$fn__8" "arbace.kernel.java$load_entries_BANG_$fn__7"))
+        it (lit (slice iframe) (lit iframe :cls "D" :method "g" :flags 1 :line 7) (lit iframe :cls "D" :method "main" :flags 5 :line 3))
+        n (frameNames (stackFrames raw evals nil it false))]
+    (when (!= n "java.lang.String.charAt D.g D.main")
+      (.Errorf t "the twin's frames: %s" n)))
+  ;; a capture that ends in the core's frames (a trace's 1024 Go frames: a Java call at core takes a hundred and more):
+  ;; the frames below the last captured entry follow, the core's before them dropped
+  (let [(values raw evals it) (coreLambdaTrace true)
+        n (frameNames (stackFrames (subslice raw _ 30) evals nil it false))]
+    (when (!= n "p802.Frames.trace p802.Frames.lambda$a$0 p802.Frames.a p802.Frames.main")
+      (.Errorf t "a capture ending in the core's frames: %s" n)))
+  ;; the program's reflective call made by the core's interop (arbace.kernel.java's world-call: the host's invoke of
+  ;; Method.invoke, the evaluator's interop in the world's fn): its frame kept (p802.Refl, HiddenFrames t04613); the same
+  ;; interop in an evaluated fn of another namespace pops it, as before
+  (let [interop (lit (slice string) "arbace/lang.Compiler_CF_MethodFn_Call_O1__O" "arbace/lang.(*Compiler_CF_MethodFn).Call_O1__O"
+                     "arbace/jrt.(*Method).Invoke_O_O1__O.func1" "arbace/jrt.callWrapping" "arbace/jrt.(*Method).Invoke_O_O1__O"
+                     "arbace/jrt.init.7573.func601" "arbace/jrt.Compiler_Evaluator_InvokeDirect_Method_O_O1__O_native"
+                     "arbace/lang.Compiler_Evaluator_InvokeDirect_Method_O_O1__O_NoInit"
+                     "arbace/lang.Compiler_Evaluator_InvokeDirect_Method_O_O1__O"
+                     "arbace/lang.(*Compiler_CFGo_GoHost).Invoke_Method_O_O1__O" "arbace/lang.Compiler_CF_Host_invoke"
+                     "arbace/jrt.decodeMembers.func1" "arbace/jrt.Compiler_Evaluator_InvokeDirect_Method_O_O1__O_native"
+                     "arbace/lang.Compiler_Evaluator_InvokeResolved_Method_Class1_O_O1__O"
+                     "arbace/lang.Compiler_CodeRun_Call_Method_Class1_List_Z_O_O1__O"
+                     "arbace/lang.(*Compiler_CodeHostInstance).Run_Compiler_Frame__O"
+                     "arbace/lang.Compiler_CodeRun_RunObject_Compiler_CMethod_Compiler_Frame__O")
+        raw (goFrames (append (append (lit (slice string) "arbace/lang.(*Compiler_CF_Meth).Run_Compiler_CF_Frame__O" testMethInvoke)
+                                      (spread interop))
+                              (spread (coreCall 2))))
+        evals (coreEvals (lit (slice string) "arbace.kernel.java$world_call$fn__8" "arbace.kernel.java$load_entries_BANG_$fn__7"))
+        it (lit (slice iframe) (lit iframe :k nil :cls "p802.Refl" :method "walk" :flags 1 :line 9)
+                (lit iframe :cls "p802.Refl" :method "main" :flags 5 :line 14))
+        w (frameNames (stackFrames raw evals nil it true))
+        n (frameNames (stackFrames raw evals nil it false))]
+    (when (!= w "p802.Refl.walk java.lang.reflect.Method.invoke/r p802.Refl.main")
+      (.Errorf t "the program's reflective call, walk: %s" w))
+    ;; a trace shows Method.invoke's literal and its own frame (TestInterpFrames's reflective trace)
+    (when (or (not (strings/HasPrefix n "p802.Refl.walk java.lang.reflect.Method.invoke/r")) (not (strings/HasSuffix n "/r p802.Refl.main"))
+              (strings/Contains n "arbace.kernel"))
+      (.Errorf t "the program's reflective call, trace: %s" n))
+    (let [raw2 (goFrames (append (append (lit (slice string) "arbace/jrt.(*String).CharAt_I__C") (spread (subslice interop 2)))
+                                 testEvalCall))
+          o (frameNames (stackFrames raw2 (coreEvals (lit (slice string) "user$f")) nil nil true))]
+      (when (!= o "java.lang.String.charAt user$f.invoke")
+        (.Errorf t "an evaluated fn's interop: %s" o))))
+  ;; the core's frames with no Java frame after them (a Clojure unit the core runs): kept
+  (let [raw (goFrames (lit (slice string) testEvalCall "arbace/corejrt.(*blk).run" testEvalCall))
+        evals (coreEvals (lit (slice string) "arbace.kernel.corejrt$run_block$fn__3" "user$f"))
+        n (frameNames (stackFrames raw evals nil nil false))]
+    (when (!= n "arbace.kernel.corejrt$run_block$fn__3.invoke arbace.corejrt.blk.run user$f.invoke")
+      (.Errorf t "the core's Clojure frames: %s" n))))
