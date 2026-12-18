@@ -61,15 +61,46 @@
   compiler numbers them in the process that lowers the namespace."
   #{:clojure})
 
-(def ^:private cre #"__(0|[1-9][0-9]*)(?![0-9])")
+(def class-keys
+  "The attributes whose strings name a class (a closure's :class, a member's class in :member, a descriptor's in :desc): the
+  only places c2j's class names, and so their counters, stand (queue 763, review 757 H1)."
+  #{:class :member :desc})
 
-(defn class-base "The least N of the counters __N in forms' strings, nil when none." [forms]
+;; a counter of c2j's class names: the __N ending a segment after a $ (ns$name$fn__N, ns$name$local__N, ...), the segment's
+;; head in group 1; and the reader's gensym of a syntax-quote, NAME__N__auto__ (a macro's quoted forms in a :datum's text)
+(def ^:private cre #"(\$[^$/;]*?)__(0|[1-9][0-9]*)(?=$|[$/;])")
+(def ^:private gre #"__(0|[1-9][0-9]*)__auto__")
+
+(defn- walk-counters
+  "forms with f applied to every string that may hold a process counter, (f RE TEXT): a string of class-keys with cre, a
+  :datum's text with gre; no other string (a user's constant \"tag__1\" is no counter)."
+  [f x]
+  (cond (map? x) (into {} (map (fn [[a b]] [a (cond (and (string? b) (contains? class-keys a)) (f cre b)
+                                                     (and (string? b) (= a :datum)) (f gre b)
+                                                     :else (walk-counters f b))])
+                               x))
+        (seq? x) (apply list (map #(walk-counters f %) x))
+        (vector? x) (mapv #(walk-counters f %) x)
+        (set? x) (into #{} (map #(walk-counters f %) x))
+        :else x))
+
+(defn- counter-of [re m] (Long/parseLong (if (= re cre) (nth m 2) (nth m 1))))
+
+(defn class-base
+  "The least N of the process counters in forms (CR6-P17): c2j's class names' __N (class-keys) and the reader's gensyms'
+  NAME__N__auto__ (a :datum's text), both RT's nextID; nil when none."
+  [forms]
   (let [m (volatile! nil)]
-    (walk-data (fn [x] (when (string? x) (doseq [[_ n] (re-seq cre x)] (let [n (Long/parseLong n)] (vswap! m #(if % (min (long %) n) n))))) x) forms)
+    (walk-counters (fn [re s] (doseq [x (re-seq re s)] (let [n (counter-of re x)] (vswap! m #(if % (min (long %) n) n)))) s) forms)
     @m))
 
-(defn shift-classes "forms with every counter __N of their strings made __(N+d)." [forms ^long d]
-  (if (zero? d) forms (walk-data (fn [x] (if (string? x) (str/replace x cre (fn [[_ n]] (str "__" (+ (Long/parseLong n) d)))) x)) forms)))
+(defn shift-classes "forms with every process counter class-base reads made N+d." [forms ^long d]
+  (if (zero? d)
+    forms
+    (walk-counters (fn [re s] (str/replace s re (fn [x] (if (= re cre)
+                                                          (str (nth x 1) "__" (+ (counter-of re x) d))
+                                                          (str "__" (+ (counter-of re x) d) "__auto__")))))
+                   forms)))
 
 (defn- long? [x] (instance? Long x))
 
@@ -537,6 +568,20 @@
                                  ["line-base" cu :lines "other bytes"]]]
         (let [[v why] (judge reg u ctl)]
           (add! [:control nm (and (= v :fail) (str/includes? (str why) expect)) (str (name v) ": " why)])))
+      ;; the process counters (CR6-P17; review 757 H1): cr6.msample lowered twice in this process, c2j's counters and the
+      ;; reader's gensyms numbered on between them, keys the same; its constant "tag__1", no counter, kept as it is
+      (let [msrc (str root "/test/core/kernel/munits")
+            low #(second (first (lower-input root "clojure" "cr6.msample" msrc nil)))
+            u1 (low) u2 (low)]
+        (if (or (vector? u1) (vector? u2))
+          (add! [:control "counters-relowered" false (str "not lowered: " (pr-str (if (vector? u1) u1 u2)))])
+          (let [ka (dissoc (unit-keys reg u1) [:link]) kb (dissoc (unit-keys reg u2) [:link])
+                mv (vec (for [n (into (set (keys ka)) (keys kb)) :when (not= (get ka n) (get kb n))] n))
+                t (apply str (map k/print-unit (:units (split (canonical u2)))))
+                kept (str/includes? t "\"\\\"tag__1\\\"\"")]
+            (add! [:control "counters-relowered" (and (empty? mv) kept (not= (k/print-unit u1) (k/print-unit u2)))
+                   (str (count ka) " units lowered twice (the program's text " (if (= (k/print-unit u1) (k/print-unit u2)) "the same" "other")
+                        "): " (count mv) " moved " (pr-str mv) "; \"tag__1\" " (if kept "kept" "rewritten"))]))))
       ;; a binding that uses another's value is not sliced (CR6-P19): the module stays one unit
       (let [t (swap1 (k/print-unit (canonical hu)) "unit.global-set [%1]" "unit.global-set [%0]")
             op (first (filter #(= 'unit.haskell (k/op-name %)) (filter k/op? (:forms (k/read-unit t)))))]
