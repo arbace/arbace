@@ -1,0 +1,820 @@
+;; corehs: the expressions of a closure's unit made code over hsi's machine (doc/core/SPEC.md §27.9; CR11-H17 (a)). The code is
+;; hsi's AOT's kind (go/arbace/hs/aot.ae, HE8): a Go function of the frame returning the next code to run, under hsi's trampoline,
+;; with hsi's frames (a case's frame pushed with its continuation, update frames, apply frames), heap objects, calls (AotApp,
+;; AotCallG: eval/apply), entries (Enter: blackholing, the update, the rethrow on unwind, the freeze), primops and scheduler. Each
+;; expression is paired with the node hsi compiled from the same STG (walked by reflection, read-only: CR11-H16 (a)), which gives
+;; the frame's slots each binder lives in (so hsi's collector, its liveness clearings and its continuations see the frame as hsi's
+;; own) and the nodes the machine's helpers take; what runs is the unit's: its operands (each read from the slot of the binder it
+;; names, the global it names, the literal it holds), its constructors' tags, its cases' keys and dispatch, its update flags, its
+;; primops (by :primop, the node's implementation of that name, else refused), its joins and lets. A unit that differs from hsi's
+;; tree in its shape (another construct where hsi has its node) is refused by name and the closure stays hsi's.
+(in-ns 'go.arbace.corehs) (go/file "gen.go" :imports [
+    [fmt "fmt"]
+    [math "math"]
+    [big "math/big"]
+    [reflect "reflect"]
+    [strconv "strconv"]
+    [strings "strings"]
+    [unsafe "unsafe"]
+    [hs "arbace/hs"]])
+
+(go/type code "code is compiled code: hsi's goCode's function.\n" (func [^{:tag (* hs/Machine)} m ^{:tag (slice hs/Value)} env] [hs/Expr (slice hs/Value)]))
+
+;; ---------------------------------------------------------------------------------------------------------------------------
+;; hsi's compiled tree, read (reflect: its unexported fields, read-only)
+
+(go/func fld "fld is field name of the struct x points to, readable whatever its export.\n" ^reflect/Value [^any x ^string name]
+  (let [v (.FieldByName (.Elem (reflect/ValueOf x)) name)]
+    (when (not (.IsValid v))
+      (refuse "hsi" "%T has no field %s" x name))
+    (return (.Elem (reflect/NewAt (.Type v) (unsafe/Pointer (.UnsafeAddr v)))))))
+
+(go/func vfld "vfld is field name of the addressable struct value v, readable.\n" ^reflect/Value [^reflect/Value v ^string name]
+  (let [f (.FieldByName v name)]
+    (when (not (.IsValid f))
+      (refuse "hsi" "%s has no field %s" (.Type v) name))
+    (return (.Elem (reflect/NewAt (.Type f) (unsafe/Pointer (.UnsafeAddr f)))))))
+
+(go/func fexpr ^hs/Expr [^any x ^string name]
+  (let [v (fld x name)]
+    (when (.IsNil v)
+      (return nil))
+    (let [(values e _) (assert hs/Expr (.Interface v))]
+      (return e))))
+
+(go/func fint ^int [^any x ^string name]
+  (return (conv int (.Int (fld x name)))))
+
+(go/func ints ^{:tag (slice int)} [^reflect/Value v]
+  (let [out (make (slice int) (.Len v))]
+    (for [i 0] (< i (.Len v)) (inc! i)
+      (aset out i (conv int (.Int (.Index v i)))))
+    (return out)))
+
+(go/type hatom "hatom is one of hsi's atoms: its kind (0 slot, 1 global, 2 literal), slot, global and literal.\n" (struct
+    ^int kind
+    ^int slot
+    ^{:tag (* hs/Global)} g
+    ^hs/Value lit))
+
+(go/func hatoms "hatoms is a field of hsi's atoms ([]Atom).\n" ^{:tag (slice hatom)} [^reflect/Value v]
+  (let [out (make (slice hatom) (.Len v))]
+    (for [i 0] (< i (.Len v)) (inc! i)
+      (aset out i (hatomOf (.Index v i))))
+    (return out)))
+
+(go/func hatomOf ^hatom [^reflect/Value a]
+  (let [p (conv (* hs/Atom) (unsafe/Pointer (.UnsafeAddr a)))]
+    (return (lit hatom :kind (conv int (.Uint (vfld a "kind"))) :slot (conv int (.Int (vfld a "slot"))) :g (.G p) :lit (.Lit p)))))
+
+;; ---------------------------------------------------------------------------------------------------------------------------
+;; the compilation's context and scopes
+
+(go/type gctx "gctx is one top-level closure's compilation: the globals and constructors its tree names (a unit's other name resolved\namong them), and the hooks put in place once all of it compiled (a refusal leaves hsi's tree as it was).\n" (struct
+    ^{:tag (map string (* hs/Global))} globals
+    ^{:tag (map string (* hs/DataCon))} dcs
+    ^{:tag (slice (func []))} hooks
+    ^int nodes))
+
+(go/type gjoin "gjoin is a join point: its arguments' slots and its body's code.\n" (struct
+    ^{:tag (slice int)} slots
+    ^hs/Expr expr))
+
+(go/type gscope "gscope is a frame: each binder's slot, each join point.\n" (struct
+    ^{:tag (map string int)} slots
+    ^{:tag (map string (* gjoin))} joins))
+
+(go/type rd "rd reads an operand: a slot, a global, or a literal.\n" (struct
+    ^int k
+    ^int slot
+    ^{:tag (* hs/Global)} g
+    ^hs/Value v))
+
+(go/method get ^hs/Value [^{:tag (* rd)} r ^{:tag (* hs/Machine)} m ^{:tag (slice hs/Value)} env]
+  (switch (.-k r)
+    (case [aLocal]
+      (return (aget env (.-slot r))))
+    (case [aGlobal]
+      (return (.GV m (.-g r)))))
+  (return (.-v r)))
+
+(go/method noteG "noteG records a global hsi's tree names, by its name (GHC.Internal.Prim's void#, realWorld#, coercionToken#,\nproxy# and nullAddr#, the loader's own, by their short names: by the unit's too).\n" [^{:tag (* gctx)} c ^{:tag (* hs/Global)} g]
+  (aset (.-globals c) (.-Name g) g)
+  (when (not (strings/Contains (.-Name g) ":"))
+    (aset (.-globals c) (+ "ghc-internal:GHC.Internal.Prim/" (.-Name g)) g)))
+
+(go/method note "note records the globals and constructors of hsi's atoms.\n" [^{:tag (* gctx)} c ^{:tag (slice hatom)} as]
+  (range [_ a as]
+    (when (!= (.-g a) nil)
+      (.noteG c (.-g a)))))
+
+(go/method noteDC [^{:tag (* gctx)} c ^{:tag (* hs/DataCon)} d]
+  (when (!= d nil)
+    (aset (.-dcs c) (.-Name d) d)))
+
+(go/func litValue "litValue is a literal datum's value as hsi's loader makes it (compile.go's literal): (int N), (word N), (char N),\n(double BITS), (float BITS), (nulladdr) ...; ok false for one hsi's node holds (a string's, a label's address, rubbish).\n" [^any d] :results [hs/Value bool]
+  (let [(values l ok) (assert lst d)]
+    (when (or (not ok) (< (len l) 1))
+      (refuse "literal" "no literal datum: %v" d))
+    (let [(values h _) (assert sym (aget l 0))
+          arg (fn [] :results [uint64]
+                (when (< (len l) 2)
+                  (refuse "literal" "a literal of no value: %v" d))
+                (type-switch [x (aget l 1)]
+                  (case [int]
+                    (return (conv uint64 (conv int64 x))))
+                  (case [numTok]
+                    (when [(values n err) (strconv/ParseUint (conv string x) 10 64)] (== err nil)
+                      (return n))
+                    ;; a bignum's token (the reader's N suffix): its value modulo 2^64, as the loader's
+                    (let [(values b ok) (.SetString (new big/Int) (strings/TrimSuffix (conv string x) "N") 10)]
+                      (when (not ok)
+                        (refuse "literal" "a literal's integer %v" x))
+                      (return (.Uint64 (.And b b (.SetUint64 (new big/Int) math/MaxUint64))))))
+                  (case [bool]
+                    (when x
+                      (return 1))
+                    (return 0)))
+                (refuse "literal" "a literal's integer %v" d)
+                (return 0))]
+      (switch (conv string h)
+        (case ["int" "int64" "char"]
+          (return (conv int64 (arg)) true))
+        (case ["int8"]
+          (return (conv int64 (conv int8 (arg))) true))
+        (case ["int16"]
+          (return (conv int64 (conv int16 (arg))) true))
+        (case ["int32"]
+          (return (conv int64 (conv int32 (arg))) true))
+        (case ["word" "word64"]
+          (return (arg) true))
+        (case ["word8"]
+          (return (conv uint64 (conv uint8 (arg))) true))
+        (case ["word16"]
+          (return (conv uint64 (conv uint16 (arg))) true))
+        (case ["word32"]
+          (return (conv uint64 (conv uint32 (arg))) true))
+        (case ["double"]
+          (return (math/Float64frombits (arg)) true))
+        (case ["float"]
+          (return (math/Float32frombits (conv uint32 (arg))) true))
+        (case ["nulladdr"]
+          (return (conv uint64 0) true))))
+    (return nil false)))
+
+(go/func litKey "litKey is a case key as hsi keys its alternatives (an unsigned integer as its 64 bits signed).\n" ^hs/Value [^hs/Value v]
+  (when [(values w ok) (assert uint64 v)] ok
+    (return (conv int64 w)))
+  (return v))
+
+(go/method rdOf "rdOf is the unit's operand a, read in frame sc; h hsi's atom at the same place (nil: none), whose global or literal\nstands for a name or literal the unit holds as it does.\n" ^{:tag (* rd)} [^{:tag (* gctx)} c ^{:tag (* gscope)} sc ^xatom a ^{:tag (* hatom)} h]
+  (switch (.-k a)
+    (case [aLocal]
+      (let [(values s ok) (aget (.-slots sc) (.-name a))]
+        (when (not ok)
+          (refuse "atom" "%s is no binder of the frame" (.-name a)))
+        (return (addr (lit rd :k aLocal :slot s)))))
+    (case [aGlobal]
+      (when (and (!= h nil) (!= (.-g h) nil) (or (== (.-Name (.-g h)) (.-name a)) (== (+ "ghc-internal:GHC.Internal.Prim/" (.-Name (.-g h))) (.-name a))))
+        (return (addr (lit rd :k aGlobal :g (.-g h)))))
+      (when [(values g ok) (aget (.-globals c) (.-name a))] ok
+        (return (addr (lit rd :k aGlobal :g g))))
+      (refuse "global" "%s is no global hsi's closure names" (.-name a))))
+  (let [o (.-op a)]
+    (when (== (.-name o) "core.const")
+      (when [(values v ok) (litValue (aget (.-attrs o) "datum"))] ok
+        (return (addr (lit rd :k aLit :v v)))))
+    (when (and (!= h nil) (== (.-kind h) 2))
+      (return (addr (lit rd :k aLit :v (.-lit h)))))
+    (refuse "literal" "%s's literal where hsi's node has none" (.-name o))
+    (return nil)))
+
+(go/func same "same reports a unit's operand read as hsi's atom reads.\n" ^bool [^{:tag (* rd)} r ^hatom h]
+  (switch (.-k r)
+    (case [aLocal]
+      (return (and (== (.-kind h) 0) (== (.-slot h) (.-slot r)))))
+    (case [aGlobal]
+      (return (and (== (.-kind h) 1) (== (.-g h) (.-g r))))))
+  (return (and (== (.-kind h) 2) (== (.-lit h) (.-v r)))))
+
+(go/method rds "rds is the unit's operands, paired with hsi's atoms when they are as many.\n" ^{:tag (slice (* rd))} [^{:tag (* gctx)} c ^{:tag (* gscope)} sc ^{:tag (slice xatom)} as ^{:tag (slice hatom)} hs]
+  (let [out (make (slice (* rd)) (len as))]
+    (range [i a as]
+      (let [^{:tag (* hatom)} h nil]
+        (when (== (len as) (len hs))
+          (set! h (addr (aget hs i))))
+        (aset out i (.rdOf c sc a h))))
+    (return out)))
+
+(go/method dc "dc is the constructor the unit names: hsi's node's when the names agree, else one the closure's tree names, or one of\nthe same type.\n" ^{:tag (* hs/DataCon)} [^{:tag (* gctx)} c ^string name ^{:tag (* hs/DataCon)} hd]
+  (when (and (!= hd nil) (== (.-Name hd) name))
+    (return hd))
+  (when [(values d ok) (aget (.-dcs c) name)] ok
+    (return d))
+  (when (and (!= hd nil) (!= (.-TyCon hd) nil))
+    (range [_ d (.-Cons (.-TyCon hd))]
+      (when (== (.-Name d) name)
+        (return d))))
+  (refuse "tag" "%s is no constructor hsi's closure names" name)
+  (return nil))
+
+(go/func kind ^string [^hs/Expr n]
+  (return (fmt/Sprintf "%T" n)))
+
+(go/func want "want refuses a pairing of the unit's expression with another node than hsi's kind.\n" [^{:tag (* xexpr)} x ^hs/Expr n ^string k]
+  (when (!= (kind n) k)
+    (refuse "shape" "the unit's %s (%s) where hsi has a %s" (xname x) (opName x) (kind n))))
+
+(go/func opName ^string [^{:tag (* xexpr)} x]
+  (when (== (.-op x) nil)
+    (return "-"))
+  (return (.-name (.-op x))))
+
+(go/func xname ^string [^{:tag (* xexpr)} x]
+  (return (aget (lit (slice string) "app" "enter" "jump" "con" "tuple" "prim" "ffi" "case" "let" "letne" "tick" "lit") (.-k x))))
+
+(go/func clears "clears is an entry's or a primop's clearings: the slots it kills and the activation's locals from clr.\n" [^{:tag (slice hs/Value)} env ^{:tag (slice int)} kill ^int clr]
+  (range [_ k kill]
+    (aset env k nil))
+  (when (and (> clr 0) (< (- clr 1) (len env)))
+    (clear (subslice env (- clr 1)))))
+
+;; ---------------------------------------------------------------------------------------------------------------------------
+;; the expressions
+
+(go/method gen "gen is expression x's code in frame sc, paired with hsi's node n.\n" ^code [^{:tag (* gctx)} c ^{:tag (* xexpr)} x ^hs/Expr n ^{:tag (* gscope)} sc]
+  (inc! (.-nodes c))
+  (switch (.-k x)
+    (case [xTick]
+      (return (.gen c (.-body x) n sc)))
+    (case [xLetne]
+      (return (.genLetne c x n sc)))
+    (case [xLit]
+      (want x n "*hs.Lit")
+      (let [r (.rdOf c sc (.-f x) (addr (lit hatom :kind 2 :lit (.V (assert (* hs/Lit) n)))))
+            v (.-v r)]
+        (return (fn [^{:tag (* hs/Machine)} m ^{:tag (slice hs/Value)} env] :results [hs/Expr (slice hs/Value)]
+                  (.Ret1 m v)
+                  (return nil nil)))))
+    (case [xEnter]
+      (want x n "*hs.Enter")
+      (let [e (assert (* hs/Enter) n)
+            hf (hatomOf (fld e "f"))
+            f (.rdOf c sc (.-f x) (addr hf))
+            kill (.KillSlots e)
+            clr (fint e "clr")]
+        (.note c (lit (slice hatom) (hatomOf (fld e "f"))))
+        (return (fn [^{:tag (* hs/Machine)} m ^{:tag (slice hs/Value)} env] :results [hs/Expr (slice hs/Value)]
+                  (let [v (.get f m env)]
+                    (clears env kill clr)
+                    (when [(values t ok) (assert (* hs/Thunk) v)] ok
+                      (return (.AotJump m (.Enter m t))))
+                    (.Ret1 m v)
+                    (return nil nil))))))
+    (case [xApp]
+      (return (.genApp c x n sc)))
+    (case [xJump]
+      (want x n "*hs.Jump")
+      (let [(values j ok) (aget (.-joins sc) (.-join x))]
+        (when (not ok)
+          (refuse "join" "a jump to %s, no join point of the frame" (.-join x)))
+        (let [jn (assert (* hs/Jump) n)
+              ha (hatoms (fld jn "args"))
+              as (.rds c sc (.-args x) ha)]
+          (.note c ha)
+          (when (!= (len as) (len (.-slots j)))
+            (refuse "join" "a jump to %s with %d arguments, %d its" (.-join x) (len as) (len (.-slots j))))
+          (let [slots (.-slots j)]
+            (return (fn [^{:tag (* hs/Machine)} m ^{:tag (slice hs/Value)} env] :results [hs/Expr (slice hs/Value)]
+                      (switch (len as)
+                        (case [0])
+                        (case [1]
+                          (aset env (aget slots 0) (.get (aget as 0) m env)))
+                        (default
+                          (let [^{:tag (array 8 hs/Value)} buf (zero (array 8 hs/Value))
+                                vs (subslice buf 0 0)]
+                            (range [_ a as]
+                              (set! vs (append vs (.get a m env))))
+                            (range [i k slots]
+                              (aset env k (aget vs i))))))
+                      (return (.AotJump m (.-expr j) env))))))))
+    (case [xCon]
+      (want x n "*hs.ConE")
+      (let [ce (assert (* hs/ConE) n)
+            ha (hatoms (fld ce "args"))
+            as (.rds c sc (.-args x) ha)
+            d (.dc c (.-tag x) (.DC ce))
+            st (.Static ce)]
+        (.note c ha)
+        (.noteDC c (.DC ce))
+        (when (and (!= st nil) (== d (.DC ce)) (== (len as) (len (.-F st))))
+          (let [eq true]
+            (range [i a as]
+              (when (or (!= (.-k a) aLit) (!= (.-v a) (aget (.-F st) i)))
+                (set! eq false)))
+            (when eq
+              (return (fn [^{:tag (* hs/Machine)} m ^{:tag (slice hs/Value)} env] :results [hs/Expr (slice hs/Value)]
+                        (.Ret1 m st)
+                        (return nil nil))))))
+        (when (== (len as) 0)
+          (return (fn [^{:tag (* hs/Machine)} m ^{:tag (slice hs/Value)} env] :results [hs/Expr (slice hs/Value)]
+                    (.Ret1 m (.NewCon0 m d))
+                    (return nil nil))))
+        (return (fn [^{:tag (* hs/Machine)} m ^{:tag (slice hs/Value)} env] :results [hs/Expr (slice hs/Value)]
+                  (let [k (hs/NewConN d (len as))]
+                    (range [i a as]
+                      (aset (.-F k) i (.get a m env)))
+                    (.Ret1 m k)
+                    (return nil nil))))))
+    (case [xTuple]
+      (want x n "*hs.Tuple")
+      (let [ha (hatoms (fld n "args"))
+            as (.rds c sc (.-args x) ha)]
+        (.note c ha)
+        (when (== (len as) 1)
+          (let [a (aget as 0)]
+            (return (fn [^{:tag (* hs/Machine)} m ^{:tag (slice hs/Value)} env] :results [hs/Expr (slice hs/Value)]
+                      (.Ret1 m (.get a m env))
+                      (return nil nil)))))
+        (return (fn [^{:tag (* hs/Machine)} m ^{:tag (slice hs/Value)} env] :results [hs/Expr (slice hs/Value)]
+                  (let [vs (make (slice hs/Value) (len as))]
+                    (range [i a as]
+                      (aset vs i (.get a m env)))
+                    (.RetN m vs)
+                    (return nil nil))))))
+    (case [xPrim]
+      (return (.genPrim c x n sc)))
+    (case [xFFI]
+      (want x n "*hs.FFIE")
+      (let [ha (hatoms (fld n "args"))
+            as (.rds c sc (.-args x) ha)]
+        (.note c ha)
+        (when (!= (len as) (len ha))
+          (refuse "ffi" "a foreign call of %d arguments, hsi's %d" (len as) (len ha)))
+        (range [i a as]
+          (when (not (same a (aget ha i)))
+            (refuse "ffi" "a foreign call's argument %d is not hsi's" i)))
+        (when (== (.attrKw (.-op x) "ffi") "static")
+          (when (!= (.String (fld n "raw")) (.attrStr (.-op x) "symbol"))
+            (refuse "ffi" "a foreign call of %s, hsi's of %s" (.attrStr (.-op x) "symbol") (.String (fld n "raw")))))
+        (return (fn [^{:tag (* hs/Machine)} m ^{:tag (slice hs/Value)} env] :results [hs/Expr (slice hs/Value)]
+                  (return (hs/Eval n m env))))))
+    (case [xCase]
+      (return (.genCase c x n sc)))
+    (case [xLet]
+      (return (.genLet c x n sc))))
+  (refuse "shape" "an expression of kind %d" (.-k x))
+  (return nil))
+
+(go/method genApp "genApp is a call: hsi's aotApp's paths (eval/apply) on the unit's function and arguments.\n" ^code [^{:tag (* gctx)} c ^{:tag (* xexpr)} x ^hs/Expr n ^{:tag (* gscope)} sc]
+  (want x n "*hs.App")
+  (let [ap (assert (* hs/App) n)
+        hf (hatomOf (fld ap "f"))
+        ha (hatoms (fld ap "args"))
+        f (.rdOf c sc (.-f x) (addr hf))
+        as (.rds c sc (.-args x) ha)
+        na (len as)]
+    (.note c (lit (slice hatom) hf))
+    (.note c ha)
+    (when (> na 8)
+      (return (fn [^{:tag (* hs/Machine)} m ^{:tag (slice hs/Value)} env] :results [hs/Expr (slice hs/Value)]
+                (let [vs (make (slice hs/Value) na)]
+                  (range [i a as]
+                    (aset vs i (.get a m env)))
+                  (return (.AotApp m ap env (.get f m env) vs))))))
+    (when (== (.-k f) aGlobal)
+      (let [cs (addr (lit hs/CallSite))
+            g (.-g f)
+            dictG (and (> na 0) (== (.-k (aget as 0)) aGlobal))]
+        (return (fn [^{:tag (* hs/Machine)} m ^{:tag (slice hs/Value)} env] :results [hs/Expr (slice hs/Value)]
+                  (let [vs (.ArgBuf m na)]
+                    (range [i a as]
+                      (aset vs i (.get a m env)))
+                    (return (.AotCallG m ap cs env g vs dictG)))))))
+    (return (fn [^{:tag (* hs/Machine)} m ^{:tag (slice hs/Value)} env] :results [hs/Expr (slice hs/Value)]
+              (let [vs (.ArgBuf m na)]
+                (range [i a as]
+                  (aset vs i (.get a m env)))
+                (return (.AotApp m ap env (.get f m env) vs)))))))
+
+(go/type hprim "hprim is one of hsi's primops' implementations, read from its node.\n" (struct
+    ^string name
+    ^{:tag (func [(slice hs/Value)] [hs/Value])} f1
+    ^{:tag (func [hs/Value hs/Value] [hs/Value])} f2
+    ^{:tag (func [(slice hs/Value)] [(slice hs/Value)])} fm
+    ^{:tag (func [(* hs/Machine) (* hs/PrimE) (slice hs/Value)] [hs/Value])} fx
+    ^{:tag (func [(* hs/Machine) (slice hs/Value)] [hs/Expr (slice hs/Value)])} ctl))
+
+(go/func primOf ^hprim [^{:tag (* hs/PrimE)} pe]
+  (let [p (.Interface (fld pe "p"))
+        out (lit hprim)]
+    (set! (.-name out) (.-Name (assert (* hs/Primop) p)))
+    (when [v (fld p "f1")] (not (.IsNil v))
+      (set! (.-f1 out) (assert (func [(slice hs/Value)] [hs/Value]) (.Interface v))))
+    (when [v (fld p "f2")] (not (.IsNil v))
+      (set! (.-f2 out) (assert (func [hs/Value hs/Value] [hs/Value]) (.Interface v))))
+    (when [v (fld p "fm")] (not (.IsNil v))
+      (set! (.-fm out) (assert (func [(slice hs/Value)] [(slice hs/Value)]) (.Interface v))))
+    (when [v (fld p "fx")] (not (.IsNil v))
+      (set! (.-fx out) (assert (func [(* hs/Machine) (* hs/PrimE) (slice hs/Value)] [hs/Value]) (.Interface v))))
+    (when [v (fld p "ctl")] (not (.IsNil v))
+      (set! (.-ctl out) (assert (func [(* hs/Machine) (slice hs/Value)] [hs/Expr (slice hs/Value)]) (.Interface v))))
+    (return out)))
+
+(go/func concOK "concOK checks a conc operation's attributes against its primop (CR11-13 (a)): the MVar's make, receive and send,\nthe spawn.\n" [^{:tag (* uop)} o ^string p]
+  (switch (.-name o)
+    (case ["conc.chan"]
+      (let [w ""]
+        (switch p
+          (case ["newMVar#"]
+            (set! w "make"))
+          (case ["takeMVar#"]
+            (set! w "recv"))
+          (case ["putMVar#"]
+            (set! w "send")))
+        (when (or (== w "") (!= (.attrKw o "op") w) (not (.isTrue o "mvar")))
+          (refuse "conc" "conc.chan %v of the primop %s" (.-attrs o) p))))
+    (case ["conc.spawn"]
+      (when (and (!= p "fork#") (!= p "forkOn#"))
+        (refuse "conc" "conc.spawn of the primop %s" p)))))
+
+(go/method genPrim "genPrim is a primop by the unit's :primop, the node's implementation of that name (else refused), on the unit's\noperands: PrimE.eval's paths.\n" ^code [^{:tag (* gctx)} c ^{:tag (* xexpr)} x ^hs/Expr n ^{:tag (* gscope)} sc]
+  (when (== (kind n) "*hs.Unimpl")
+    (return (fn [^{:tag (* hs/Machine)} m ^{:tag (slice hs/Value)} env] :results [hs/Expr (slice hs/Value)]
+              (return (hs/Eval n m env)))))
+  (want x n "*hs.PrimE")
+  (let [pe (assert (* hs/PrimE) n)
+        p (primOf pe)
+        ha (hatoms (fld pe "args"))
+        as (.rds c sc (.-args x) ha)
+        na (len as)
+        clr (fint pe "clr")]
+    (.note c ha)
+    (when (!= (.-name p) (.-prim x))
+      (refuse "primop" "the unit's primop %s where hsi's node has %s" (.-prim x) (.-name p)))
+    (concOK (.-op x) (.-prim x))
+    (switch (.-prim x)
+      (case ["minDouble#" "maxDouble#" "minFloat#" "maxFloat#"]
+        ;; hsi's code generator's operand order (compile.go): a literal second
+        (when (and (== na 2) (== (.-k (aget as 0)) aLit) (!= (.-k (aget as 1)) aLit))
+          (set! as (lit (slice (* rd)) (aget as 1) (aget as 0))))))
+    (when (and (!= (.-f2 p) nil) (== na 2))
+      (let [f2 (.-f2 p)
+            a0 (aget as 0)
+            a1 (aget as 1)]
+        (return (fn [^{:tag (* hs/Machine)} m ^{:tag (slice hs/Value)} env] :results [hs/Expr (slice hs/Value)]
+                  (.Ret1 m (f2 (.get a0 m env) (.get a1 m env)))
+                  (return nil nil)))))
+    (let [args (fn [^{:tag (* hs/Machine)} m ^{:tag (slice hs/Value)} env ^bool buf] :results [(slice hs/Value)]
+                 (let [^{:tag (slice hs/Value)} vs nil]
+                   (if (and buf (<= na 8))
+                     (set! vs (.PrimBuf m na))
+                     (set! vs (make (slice hs/Value) na)))
+                   (range [i a as]
+                     (aset vs i (.get a m env)))
+                   (return vs)))]
+      (cond
+        (!= (.-f1 p) nil)
+        (let [f1 (.-f1 p)]
+          (return (fn [^{:tag (* hs/Machine)} m ^{:tag (slice hs/Value)} env] :results [hs/Expr (slice hs/Value)]
+                    (.Ret1 m (f1 (args m env true)))
+                    (return nil nil))))
+        (!= (.-fm p) nil)
+        (let [fm (.-fm p)]
+          (return (fn [^{:tag (* hs/Machine)} m ^{:tag (slice hs/Value)} env] :results [hs/Expr (slice hs/Value)]
+                    (let [r (fm (args m env true))]
+                      (if (== (len r) 1)
+                        (.Ret1 m (aget r 0))
+                        (.RetN m r))
+                      (return nil nil)))))
+        (!= (.-fx p) nil)
+        (let [fx (.-fx p)]
+          (return (fn [^{:tag (* hs/Machine)} m ^{:tag (slice hs/Value)} env] :results [hs/Expr (slice hs/Value)]
+                    (.Ret1 m (fx m pe (args m env true)))
+                    (return nil nil))))
+        (!= (.-ctl p) nil)
+        (let [ctl (.-ctl p)]
+          (return (fn [^{:tag (* hs/Machine)} m ^{:tag (slice hs/Value)} env] :results [hs/Expr (slice hs/Value)]
+                    (let [vs (args m env false)]
+                      (clears env nil clr)
+                      (return (ctl m vs))))))))
+    (refuse "primop" "%s has no implementation in hsi's node" (.-prim x))
+    (return nil)))
+
+(go/func pure "pure reports a primop node hsi's case evaluates without a frame (PrimE.simple).\n" ^bool [^hs/Expr n]
+  (when (!= (kind n) "*hs.PrimE")
+    (return false))
+  (let [pe (assert (* hs/PrimE) n)
+        p (primOf pe)
+        na (.Len (fld pe "args"))]
+    (when (and (!= (.-f2 p) nil) (== na 2))
+      (return true))
+    (return (and (or (!= (.-f1 p) nil) (!= (.-fx p) nil)) (<= na 8)))))
+
+(go/method genCase "genCase is a case: the scrutinee under the node's frame (or at once when hsi's case takes it without one), the\ncontinuation the unit's dispatch: its keys, its binders in hsi's slots.\n" ^code [^{:tag (* gctx)} c ^{:tag (* xexpr)} x ^hs/Expr n ^{:tag (* gscope)} sc]
+  (want x n "*hs.CaseE")
+  (let [ce (assert (* hs/CaseE) n)
+        hk (conv int (.Uint (fld ce "kind")))
+        bslot (fint ce "bslot")
+        halts (fld ce "alts")
+        hlits (fld ce "lits")
+        hdef (fld ce "def")
+        hscrut (fexpr ce "scrut")
+        on (aget (lit (slice string) "con" "prim" "poly" "multi") hk)
+        xalts (.-alts x)
+        xdef (.-def x)]
+    ;; an unboxed tuple's alternative: hsi's DEFAULT (compile.go's caseExpr)
+    (when (and (== on "multi") (== xdef nil) (== (len xalts) 1))
+      (set! xdef (aget xalts 0))
+      (set! xalts nil))
+    (when (!= on (.-on x))
+      (refuse "case" "a case on %s where hsi's is on %s" (.-on x) on))
+    (when (and (!= (.-binder x) "") (>= bslot 0))
+      (aset (.-slots sc) (.-binder x) bslot))
+    (let [scrut (.gen c (.-scrut x) hscrut sc)
+          ^{:tag (slice (* hs/DataCon))} dcs nil
+          ^{:tag (slice hs/Value)} keys nil
+          ^{:tag (slice (slice int))} binds nil
+          ^{:tag (slice code)} bodies nil
+          ^code def nil
+          ^{:tag (slice int)} mbinds nil
+          hv halts]
+      (when (== on "prim")
+        (set! hv hlits))
+      (when (!= (len xalts) (.Len hv))
+        (refuse "case" "%d alternatives where hsi's case (on %s, %d constructors', %d literals' alternatives) has %d" (len xalts) on (.Len halts) (.Len hlits) (.Len hv)))
+      (range [i a xalts]
+        (let [ha (.Elem (.Index hv i))
+              bs (ints (vfld ha "binds"))
+              hb (.Interface (vfld ha "body"))]
+          (when (!= (len bs) (len (.-binds a)))
+            (refuse "case" "an alternative of %d binders, hsi's %d" (len (.-binds a)) (len bs)))
+          (range [k b (.-binds a)]
+            (aset (.-slots sc) b (aget bs k)))
+          (if (== on "prim")
+            (let [(values v ok) (litValue (.-lit a))]
+              (when (not ok)
+                (refuse "case" "a case's key %v" (.-lit a)))
+              (set! keys (append keys (litKey v))))
+            (let [hd (.AltDC ce i)]
+              (.noteDC c hd)
+              (when (== (.-con a) "")
+                (refuse "case" "a constructor's alternative of no constructor"))
+              (set! dcs (append dcs (.dc c (.-con a) hd)))))
+          (set! binds (append binds bs))
+          (set! bodies (append bodies (.gen c (.-body a) (assert hs/Expr hb) sc)))))
+      (when (!= (== xdef nil) (.IsNil hdef))
+        (refuse "case" "a DEFAULT where hsi's case has none, or none where it has one"))
+      (when (!= xdef nil)
+        (let [hd (.Elem hdef)
+              bs (ints (vfld hd "binds"))]
+          (when (!= (len bs) (len (.-binds xdef)))
+            (refuse "case" "a DEFAULT of %d binders, hsi's %d" (len (.-binds xdef)) (len bs)))
+          (range [k b (.-binds xdef)]
+            (aset (.-slots sc) b (aget bs k)))
+          (set! mbinds bs)
+          (set! def (.gen c (.-body xdef) (assert hs/Expr (.Interface (vfld hd "body"))) sc))))
+      (let [^code k nil]
+        (cond
+          (== on "multi")
+          (do
+            (when (== def nil)
+              (refuse "case" "an unboxed tuple's case of no alternative"))
+            (let [nb (len mbinds)]
+              (set! k (fn [^{:tag (* hs/Machine)} m ^{:tag (slice hs/Value)} env] :results [hs/Expr (slice hs/Value)]
+                        (switch nb
+                          (case [0])
+                          (case [1]
+                            (aset env (aget mbinds 0) (.R m)))
+                          (default
+                            (let [rs (.Rs m)]
+                              (when (!= (len rs) nb)
+                                (.Fatal m (fmt/Sprintf "unboxed tuple of the wrong size: the alternative binds %d, %d returned" nb (len rs)))
+                                (return nil nil))
+                              (range [i s mbinds]
+                                (aset env s (aget rs i))))))
+                        (return (def m env))))))
+          (== on "prim")
+          (set! k (fn [^{:tag (* hs/Machine)} m ^{:tag (slice hs/Value)} env] :results [hs/Expr (slice hs/Value)]
+                    (let [v (.R m)]
+                      (when (>= bslot 0)
+                        (aset env bslot v))
+                      (when (> (len keys) 0)
+                        (let [kk (litKey v)]
+                          (range [i key keys]
+                            (when (== kk key)
+                              (return ((aget bodies i) m env))))))
+                      (when (== def nil)
+                        (.Fatal m (+ "no alternative for " (hs/Show v)))
+                        (return nil nil))
+                      (return (def m env)))))
+          (== on "poly")
+          (set! k (fn [^{:tag (* hs/Machine)} m ^{:tag (slice hs/Value)} env] :results [hs/Expr (slice hs/Value)]
+                    (let [v (.R m)]
+                      (when (>= bslot 0)
+                        (aset env bslot v))
+                      (when (== def nil)
+                        (.Fatal m (+ "no alternative for " (hs/Show v)))
+                        (return nil nil))
+                      (return (def m env)))))
+          :else
+          (set! k (fn [^{:tag (* hs/Machine)} m ^{:tag (slice hs/Value)} env] :results [hs/Expr (slice hs/Value)]
+                    (let [v (.R m)]
+                      (when (>= bslot 0)
+                        (aset env bslot v))
+                      (if [(values cv ok) (assert (* hs/Con) v)] ok
+                        (range [i d dcs]
+                          (when (== (.-DC cv) d)
+                            (let [bs (aget binds i)]
+                              (when (< (len (.-F cv)) (len bs))
+                                (.Fatal m (+ "case: a constructor of fewer fields than its alternative binds: " (hs/ShowShallow v)))
+                                (return nil nil))
+                              (range [f s bs]
+                                (aset env s (aget (.-F cv) f))))
+                            (return ((aget bodies i) m env))))
+                        (when (> (len dcs) 0)
+                          (.Fatal m (+ "case of an algebraic type on " (hs/ShowShallow v)))
+                          (return nil nil)))
+                      (when (== def nil)
+                        (.Fatal m (+ "no alternative for " (hs/Show v)))
+                        (return nil nil))
+                      (return (def m env))))))
+        (let [kk k]
+          (set! (.-hooks c) (append (.-hooks c) (fn [] (.SetK ce kk)))))
+        (switch (kind hscrut)
+          (case ["*hs.Enter"]
+            (when (== (.-k (.-scrut x)) xEnter)
+              (let [se (assert (* hs/Enter) hscrut)
+                    hf (hatomOf (fld se "f"))
+                    f (.rdOf c sc (.-f (.-scrut x)) (addr hf))
+                    kill (.KillSlots se)
+                    clr (fint se "clr")]
+                (return (fn [^{:tag (* hs/Machine)} m ^{:tag (slice hs/Value)} env] :results [hs/Expr (slice hs/Value)]
+                          (let [v (.get f m env)]
+                            (when [(values t ok) (assert (* hs/Thunk) v)] ok
+                              (when (!= (.-L t) nil)
+                                (.PushCase m ce env)
+                                (clears env kill clr)
+                                (return (.AotJump m (.Enter m t))))
+                              (set! v (.-Ind t)))
+                            (.Ret1 m v)
+                            (return (k m env))))))))
+          (case ["*hs.Lit"]
+            (return (fn [^{:tag (* hs/Machine)} m ^{:tag (slice hs/Value)} env] :results [hs/Expr (slice hs/Value)]
+                      (scrut m env)
+                      (return (k m env)))))
+          (case ["*hs.PrimE"]
+            (when (pure hscrut)
+              (return (fn [^{:tag (* hs/Machine)} m ^{:tag (slice hs/Value)} env] :results [hs/Expr (slice hs/Value)]
+                        (scrut m env)
+                        (return (k m env)))))))
+        (return (fn [^{:tag (* hs/Machine)} m ^{:tag (slice hs/Value)} env] :results [hs/Expr (slice hs/Value)]
+                  (.PushCase m ce env)
+                  (return (scrut m env))))))))
+
+(go/method genLet "genLet is a let: closures, thunks and constructors allocated in hsi's slots as the unit makes them (a thunk's\nupdate flag the unit's), a rec group's fields filled once all are allocated, then the body.\n" ^code [^{:tag (* gctx)} c ^{:tag (* xexpr)} x ^hs/Expr n ^{:tag (* gscope)} sc]
+  (want x n "*hs.LetE")
+  (let [le (assert (* hs/LetE) n)
+        hb (fld le "binds")
+        rec (.Bool (fld le "rec"))
+        nb (len (.-binds x))]
+    (when (!= rec (.-rec x))
+      (refuse "let" "a let whose recursion is not hsi's"))
+    (when (!= nb (.Len hb))
+      (refuse "let" "a let of %d bindings, hsi's %d" nb (.Len hb)))
+    (let [slots (make (slice int) nb)
+          lams (make (slice (* hs/Lambda)) nb)
+          dcs (make (slice (* hs/DataCon)) nb)
+          statics (make (slice (* hs/Con)) nb)
+          fields (make (slice (slice (* rd))) nb)]
+      (for [i 0] (< i nb) (inc! i)
+        (aset slots i (conv int (.Int (vfld (.Index hb i) "slot")))))
+      (when rec
+        (range [i b (.-binds x)]
+          (aset (.-slots sc) (.-name b) (aget slots i))))
+      (range [i b (.-binds x)]
+        (let [hbi (.Index hb i)]
+          (if (== (.-kind b) bCon)
+            (let [ha (hatoms (vfld hbi "args"))
+                  hd (.BindDC le i)]
+              (when (== hd nil)
+                (refuse "let" "the unit's constructor %s where hsi binds a closure" (.-tag b)))
+              (.note c ha)
+              (.noteDC c hd)
+              (aset fields i (.rds c sc (.-args b) ha))
+              (aset dcs i (.dc c (.-tag b) hd))
+              (when [st (.BindStatic le i)] (and (!= st nil) (== (aget dcs i) hd) (== (len (aget fields i)) (len (.-F st))))
+                (let [eq true]
+                  (range [k a (aget fields i)]
+                    (when (or (!= (.-k a) aLit) (!= (.-v a) (aget (.-F st) k)))
+                      (set! eq false)))
+                  (when eq
+                    (aset statics i st)))))
+            (let [l (.BindLam le i)
+                  ha (hatoms (vfld hbi "free"))]
+              (when (== l nil)
+                (refuse "let" "the unit's closure %s where hsi binds a constructor" (.-name b)))
+              (.note c ha)
+              (when (or (!= (len (.-free b)) (.-NFree l)) (!= (len (.-params b)) (.-NArgs l)))
+                (refuse "let" "%s of %d free variables and %d arguments, hsi's %d and %d" (.-name b) (len (.-free b)) (len (.-params b)) (.-NFree l) (.-NArgs l)))
+              (when (!= (== (.-kind b) bFun) (> (.-NArgs l) 0))
+                (refuse "let" "%s a function where hsi's is a thunk, or a thunk where it is a function" (.-name b)))
+              (let [fa (make (slice xatom) (len (.-free b)))]
+                (range [k nm (.-free b)]
+                  (aset fa k (lit xatom :k aLocal :name nm)))
+                (aset fields i (.rds c sc fa ha)))
+              (let [nsc (addr (lit gscope :slots (lit (map string int)) :joins (lit (map string (* gjoin)))))]
+                (range [k nm (.-free b)]
+                  (aset (.-slots nsc) nm k))
+                (range [k nm (.-params b)]
+                  (aset (.-slots nsc) nm (+ (.-NFree l) k)))
+                (let [body (.gen c (.-body b) (.-Body l) nsc)]
+                  (if (== (.-upd b) (.-Upd l))
+                    (let [li i]
+                      (aset lams i l)
+                      (set! (.-hooks c) (append (.-hooks c) (fn [] (.InstallLam le li body)))))
+                    ;; the unit's update flag, not hsi's: the closure's code of its own (CR11-12 (a): the update is the unit's)
+                    (aset lams i (addr (lit hs/Lambda :Name (.-Name l) :Upd (.-upd b) :NFree (.-NFree l) :NArgs (.-NArgs l) :NSlots (.-NSlots l)
+                                                        :Body (hs/NewGoCode body (.-Body l)))))))))))
+        (when (not rec)
+          (aset (.-slots sc) (.-name b) (aget slots i))))
+      (let [body (.gen c (.-body x) (fexpr le "body") sc)]
+        (if (not rec)
+          (return (fn [^{:tag (* hs/Machine)} m ^{:tag (slice hs/Value)} env] :results [hs/Expr (slice hs/Value)]
+                    (for [i 0] (< i nb) (inc! i)
+                      (let [fs (aget fields i)]
+                        (cond
+                          (!= (aget lams i) nil)
+                          (let [(values v fr) (hs/AllocClosure (aget lams i) (len fs))]
+                            (range [k a fs]
+                              (aset fr k (.get a m env)))
+                            (aset env (aget slots i) v))
+                          (!= (aget statics i) nil)
+                          (aset env (aget slots i) (aget statics i))
+                          (== (len fs) 0)
+                          (aset env (aget slots i) (.NewCon0 m (aget dcs i)))
+                          :else
+                          (let [k (hs/NewConN (aget dcs i) (len fs))]
+                            (range [q a fs]
+                              (aset (.-F k) q (.get a m env)))
+                            (aset env (aget slots i) k)))))
+                    (return (body m env))))
+          (return (fn [^{:tag (* hs/Machine)} m ^{:tag (slice hs/Value)} env] :results [hs/Expr (slice hs/Value)]
+                    (for [i 0] (< i nb) (inc! i)
+                      (if (!= (aget lams i) nil)
+                        (let [(values v _) (hs/AllocClosure (aget lams i) (len (aget fields i)))]
+                          (aset env (aget slots i) v))
+                        (aset env (aget slots i) (hs/NewConN (aget dcs i) (len (aget fields i))))))
+                    (for [i 0] (< i nb) (inc! i)
+                      (let [fs (aget fields i)
+                            ^{:tag (slice hs/Value)} dst nil]
+                        (type-switch [o (aget env (aget slots i))]
+                          (case [(* hs/Fun)]
+                            (set! dst (.-Free o)))
+                          (case [(* hs/Thunk)]
+                            (set! dst (.-Free o)))
+                          (case [(* hs/Con)]
+                            (set! dst (.-F o))))
+                        (range [k a fs]
+                          (aset dst k (.get a m env)))))
+                    (return (body m env)))))))))
+
+(go/func findJoin "findJoin is a jump to join point name in hsi's tree n (nil: none; nested closures not searched: no jump leaves its\nframe).\n" ^{:tag (* hs/Jump)} [^hs/Expr n ^string name ^{:tag (map any bool)} seen]
+  (when (== n nil)
+    (return nil))
+  (type-switch [x n]
+    (case [(* hs/Jump)]
+      (let [j (.Interface (fld x "j"))]
+        (when (== (.String (fld j "name")) name)
+          (return x))
+        (when (not (aget seen j))
+          (aset seen j true)
+          (return (findJoin (fexpr j "body") name seen)))))
+    (case [(* hs/CaseE)]
+      (when [r (findJoin (fexpr x "scrut") name seen)] (!= r nil)
+        (return r))
+      (range [_ f (lit (slice string) "alts" "lits")]
+        (let [v (fld x f)]
+          (for [i 0] (< i (.Len v)) (inc! i)
+            (when [r (findJoin (assert hs/Expr (.Interface (vfld (.Elem (.Index v i)) "body"))) name seen)] (!= r nil)
+              (return r)))))
+      (when [d (fld x "def")] (not (.IsNil d))
+        (return (findJoin (assert hs/Expr (.Interface (vfld (.Elem d) "body"))) name seen))))
+    (case [(* hs/LetE)]
+      (return (findJoin (fexpr x "body") name seen))))
+  (return nil))
+
+(go/method genLetne "genLetne is a join point: its arguments in the slots hsi's jumps to it assign, its body code of its own (a goCode\nthe jumps continue at), then the letne's body.\n" ^code [^{:tag (* gctx)} c ^{:tag (* xexpr)} x ^hs/Expr n ^{:tag (* gscope)} sc]
+  (let [jp (findJoin n (.-join x) (lit (map any bool)))]
+    (when (!= jp nil)
+      (let [j (.Interface (fld jp "j"))
+            slots (ints (fld j "slots"))
+            jb (fexpr j "body")
+            g (addr (lit gjoin :slots slots))]
+        (when (!= (len slots) (len (.-jvars x)))
+          (refuse "join" "join point %s of %d arguments, hsi's %d" (.-join x) (len (.-jvars x)) (len slots)))
+        (aset (.-joins sc) (.-join x) g)
+        (range [k v (.-jvars x)]
+          (aset (.-slots sc) v (aget slots k)))
+        (set! (.-expr g) (hs/NewGoCode (.gen c (.-jbody x) jb sc) jb))))
+    (return (.gen c (.-body x) n sc))))
