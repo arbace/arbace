@@ -430,9 +430,12 @@ java.lang.reflect.Field's set, as corejrt.ae writes it. No result.\n"
       (aset (.-s f) (.-y s) (.ev (.-x s) f))))
   sYield)
 
-(go/type stReturn (struct ^expr x))
+(go/type stReturn "stReturn is core.return: its value, nil when it has none (a void method's, corejrt.ae's cr9b-step \"core.return\").\n"
+  (struct ^expr x))
 (go/method run ^int [^{:tag (* stReturn)} s ^{:tag (* frame)} f]
-  (set! (.-ret f) (.ev (.-x s) f))
+  (if (== (.-x s) nil)
+    (set! (.-ret f) nil)
+    (set! (.-ret f) (.ev (.-x s) f)))
   sReturn)
 
 (go/func setAll "setAll writes the values of as into slots ls of f, every value read first.\n"
@@ -477,7 +480,7 @@ java.lang.reflect.Field's set, as corejrt.ae writes it. No result.\n"
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; dc (CR9-7, CR9-15): a "jvm" prompt the runtime's try, its handler run after the region's frames are gone; an abort a
-;; throw; a wind a try-finally
+;; throw; a wind a try-finally, dc 5's (queue 722: corejrt.ae's since queue 709)
 
 (go/type stPrompt (struct ^{:tag (* blk)} body ^{:tag (* blk)} h ^int hslot))
 (go/method guarded "guarded runs the prompt's region: its signal, or the throwable it raised.\n"
@@ -505,16 +508,33 @@ java.lang.reflect.Field's set, as corejrt.ae writes it. No result.\n"
       (raise e))
     sNext))
 
+;; dc.wind, dc 5 (CR9b-7 (a); corejrt.ae's "dc.wind"): the before region, then the body; the after region runs on every exit of
+;; the body (a yield, an abort, a return, a break or a continue out of it); an exit of the after region's own (a return, a
+;; break, a continue) replaces the pending one, the body's exception included (JLS 14.20.2), and an abort out of it replaces
+;; it as the throw does
 (go/type stWind (struct ^{:tag (* blk)} bb ^{:tag (* blk)} bo ^{:tag (* blk)} ba))
-(go/method body ^int [^{:tag (* stWind)} s ^{:tag (* frame)} f]
-  (defer (.run (.-ba s) f))
-  (.run (.-bo s) f))
+(go/method guarded "guarded runs the wind's body: its signal, or the throwable it raised.\n"
+  [^{:tag (* stWind)} s ^{:tag (* frame)} f] :results [^int sig ^{:tag jrt/Throwable_I} exc]
+  (defer (jrt/Catch (addr exc)))
+  (set! sig (.run (.-bo s) f))
+  (return))
+(go/func exitSig "exitSig is whether signal s leaves its region (corejrt.ae's exit?): neither the next step nor a yield.\n"
+  ^bool [^int s]
+  (and (!= s sNext) (!= s sYield)))
 (go/method run ^int [^{:tag (* stWind)} s ^{:tag (* frame)} f]
   (.run (.-bb s) f)
-  (let [sig (.body s f)]
-    (when (== sig sYield)
-      (return sNext))
-    sig))
+  (let [(values sig exc) (.guarded s f)]
+    (when (!= exc nil)
+      (let [sa (.run (.-ba s) f)]
+        (when (exitSig sa)
+          (return sa))
+        (raise exc)))
+    (let [sa (.run (.-ba s) f)]
+      (when (exitSig sa)
+        (return sa))
+      (when (== sig sYield)
+        (return sNext))
+      sig)))
 
 ;; obj.closure (CR9-9): an IFn of the runtime (fn.ae); cp: over a copy of the frame (CR9-39 (b), a closure inside a loop)
 (go/type stClosure (struct ^int r ^{:tag (* cdef)} d ^bool cp))
