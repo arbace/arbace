@@ -6818,6 +6818,126 @@ each the review's own `core` output; p776's Deep2, Deep3 and DeepShape from thei
 (12 checks, 0 failed), 13:05:53–13:05:58. After the coordinator's follow-ups: core-read-test.bash on its scratch root (12 checks,
 0 failed; the control above), classes-test.bash (6 checks, 0 failed), and fast5 at the branch's tip.
 
+### 24.16 The frames class: jrt's frames for the Java units (queue 802, CR9b-42; branch cr9b-frames-802-1218 from d52e5928a, this host: arm64, stage 0, light runs, no build)
+
+**What the 13 read.** A Java unit's method at `core` runs as interp's Meth (`Meth.invoke` pushes interp's Frame, the shadow
+stack jrt reads through `Compiler$CF$Rt.describe`), its body a `CF$VarInvoke` of the unit's function, which corejrt.ae's
+evaluated fns run through arbace.kernel.java's world. So the Java frames are there at `core` (p802's Frames on stage 0: every
+Java frame of interp's trace, in order), but between two of them lie the core's own: the evaluated frames of arbace.kernel.java
+and arbace.kernel.corejrt (`world_call`, `cr9b_step`, `run_block`, `compile_java_fn`, `load_java_unit`, `load_entries!`: 7 to
+10 a call, §24.15), the compiled frames a lambda's call passes (`arbace.lang.AFn.applyToHelper`, `arbace.core$apply`), and the Java
+frames' lines are -1 (the core sets no Frame.line). And the evaluator's interop in the world's fn (`(.invoke h rm o args)`)
+pops a reflective call's frames above it (`isEvalInterop`): the program's own `m.invoke(...)` frame is lost (p802's Refl:
+interp's walk `walk, Method.invoke, main`, the core's `walk, main`). By test, what it reads and what the core showed on stage 0
+(d52e5928a's jrt):
+
+| test | reads | on stage 0 at `core` | needs | expected on the gate's executable |
+|---|---|---|---|---|
+| t04612 GetCallerClassTest | StackWalker's and Reflection's caller class, from a lambda among others | the lambda's caller is `arbace.core$apply` (a compiled frame in the core's call) | CR9b-45's cut in a walk | pass |
+| t04613 HiddenFrames | a walk with SHOW_REFLECT_FRAMES from a method Method.invoke called | no Method.invoke frame (the interop's pop) | CR9b-45's interop rule | pass |
+| t04680 LoggerInterfaceTest | a trace's frame [0] in the program's Logger | `invoke` (world_new's frame) | the cut | pass |
+| t04684 GenerifyStackTraces | another thread's trace (as it began to wait) and its own, frame names from the bottom | `invoke` in frame 37 | the cut | pass |
+| t04701 ChainedExceptions | three traces' frames, their lines and depths | a world_call frame at [0] | the cut, the constructor's frame at the top dropped, CR9b-46's lines | pass |
+| t04789 ThreadMXBeanProxy | a thread's locked monitors and their frames | MonitorInfo's frame not the locking one (or an empty trace: index -1) | the cut (the frame count at monitorenter, jrt's heldPush, and at the query the same frames) | pass (its other form, index -1 of an empty trace, s11's, the same cause) |
+| t04806 LockedMonitors | ThreadInfo's locked monitors' depths and frames | "Monitor not expected" | the cut | pass |
+| t04807 LockedSynchronizers | as t04806 | "Monitor not expected" | the cut | pass |
+| t04863 IllegalAccessInInvoke | Method.invoke's access check by its caller (reflectCaller's walk) | the first frame past Method.invoke an evaluated one (no class): no check | the cut | pass |
+| t05766 TestInferCaller | Logger's inferred caller class, also through `m2.invoke(m, ...)` | an empty class name | the cut and the interop rule | pass |
+| t06142 T7024096 | `getStackTrace()[1]`'s line | line 978 of corejrt.ae (945 at d52e5928a) | the cut and the lines | pass |
+| t06143 T8020689 | `getStackTrace()[2]`'s line | line 522 of corejrt.ae | the cut and the lines | pass |
+| t07688 TestReflectionHierarchy | Method.invoke's access check by its caller | no check: "Unexpected access" | the cut | pass |
+
+t04614 is not among them: its class is the core's recursion depth (CR9b-44, §24.15's H1), which neither change touches: p776's
+Deep2, Deep3 and DeepShape give their committed `.core.out` again with both changes (1425, 997; 19:48:00–19:48:38 UTC), and
+t04614 fails again with StackOverflowError (f1, below). It stays visible: the cut drops frames, it adds no depth and hides
+no error.
+
+**The change.**
+- **jrt** (go/arbace/jrt/throwable.ae, CR9b-45): `stackFrames` marks the core's frames (`isCoreFrame`: an evaluated frame of a
+  class `arbace.kernel.*`, a Go frame of package `arbace/corejrt`, the twin's) and, where an interpreted Java frame follows them,
+  drops every frame from the first of them after the previous Java frame (or the top) to that Java frame, `top` and `popped`
+  given back as they were there (an exception's constructor frame at the top is dropped as interp's). The frames before the
+  first (a compiled method the Java code called, the program's reflective call) stay; with no Java frame after them (the
+  core's Clojure units) nothing changes; a capture whose Go frames end inside the core's frames (1024 Go frames: a Java call at
+  `core` takes a hundred and more) drops them before the interpreted frames that follow. The evaluator's interop pop
+  (`interopPop`) is decided at the evaluated fn that made it: the core's (its world's call of the host) keeps the reflective
+  call above it, any other fn pops it as before. `TestCoreFrames` (throwable_test.ae) holds the cases.
+- **The lines** (arbace/kernel/java.ae and corejrt.ae, CR9b-46): the lowering carries interp's `*line*` (a node's
+  `:java-line`, the innermost around it) and gives each `obj.call` and `obj.new` the location `:loc (file-loc FILE LINE 0)`
+  (§5), FILE the class's source as interp names it (`Rt/sourceFile`); corejrt.ae's step of such a call sets the running Java
+  frame's line before it, as interp's call nodes do: a node of interp's carrying the line (`Compiler$CF$Local` with `Node.line`
+  set at load) and its `Node.at` on the thread's top frame (`Compiler$CF$Rt/enter`'s `Thr.top`, the Meth's frame while the body
+  runs). The control `lines` (arbace.kernel.java's list) leaves the `:loc` out. No Go change: stage 0 runs it.
+
+**Proofs** (2026-12-18, UTC; no build):
+- **The mini jrt** (.tmp/802/mini, not committed): jrt printed from the tree by repr/go (d52e5928a's and the change's), the real
+  functions extracted from the printed Go (stackFrames, frameOf, demangle, lookupFrame, RegisterFrames, classOfGo, javaSource,
+  the is* predicates, isCoreFrame, interopPop, the types), a support file standing in for the class registry, String, RefArray
+  and StackTraceElement, and the printed tests (TestInterpFrames, TestInterpFrameLines, TestCoreFrames) run by `go test` with
+  TamaGo's go (/root/tamago-go, GOCACHE in the scratch): on d52e5928a's functions TestCoreFrames fails (each of its eight
+  cases), TestInterpFrames and TestInterpFrameLines pass; on the change's all three pass (19:54:08, 19:57:19). The base's
+  trace of TestCoreFrames's first case, class and method by class and method, is p802 Frames's lambda trace printed at `core` on
+  stage 0 (33 frames, fn numbers masked): the same, so the Go frames the test builds are the ones the core makes.
+- **The type check** (765's `tc -target arbace/jrt` against the pinned seed, c8aea390..., stage 0's module): the seed's
+  stackFrames is d52e5928a's (its frame functions differ from the tree's only in isInterpInternal's Bytecode prefixes), so the
+  change is spliced into the seed's throwable.go (stackFrames replaced, isCoreFrame and interopPop added): 0 errors (19:55:22);
+  with TestCoreFrames and its helpers added as declarations, 0 errors (19:56:11); the negative control (interopPop called with
+  two arguments) 1 error (19:55:43).
+- **Stage 0** (corejrt.ae, the lines): p802's Frames at `core` gives interp's lines in every trace and walk (15, 29, 30, 34; 25,
+  31; 12, 35, and the walk's 18); its traces with CR9b-45's cut applied to the printed trace (`.tmp/802/emulate.py`: from the
+  first `arbace.kernel.*` frame after a Java frame to the next Java frame) are interp's, line for line. The p725, p738 and
+  p776 probes at `core` each give their committed output (19:48:00–19:48:38). The 13 and t04614 at `core` (f1, the native read,
+  19:49:29–19:50:06): each fails as its evidence says (classes-test: 6 checks, 0 failed). A sample of the `core` passes (every
+  19th of rows.tsv's 2870, 151 tests, 19:57:35–20:02:17): 150 pass, t05322 differs, the `:random-output` test
+  (divergences.edn: a DSA signature's length, 46 to 48 bytes), which also differs under the control `lines` (1 run of 4) and
+  passes in 2 runs of 3 with the change. The cost of a line: a loop of 200,000 calls of a static method (.tmp/802's Hot), 1,798–1,811 ms
+  without (`lines`) and 1,880–1,897 ms with (4.5%, 0.4 µs a call); the frame's line set by a reflective `set!` cost 577 ns,
+  `Node.at` (a hinted call, interp's own) 67 ns.
+
+**The main host's runs** to move the 13 rows (x86_64; the gate's executable carries the checkout's jrt, corejrtrun the seed's):
+1. `bin/jrt test --arch amd64 --package jrt -run 'TestCoreFrames|TestInterpFrames|TestInterpFrameLines|TestReflectCaller|TestStackTraces|TestPrintStackTrace'`:
+   all pass.
+2. The gate's executable with this branch (`bin/arbace-go --gate-build`, or the gate's own build after the merge), then
+   `bin/java-check --levels core --list LIST` with LIST the 13 and t04614 (`JAVA_CHECK_EXE` unset, javac's read): the 13 pass,
+   t04614 fails with StackOverflowError (CR9b-44's class); `JAVA_CHECK_CORE_READ=native` with the pinned platform gives the same.
+3. p802's probes at `core` on the gate's executable: each output its `.out` (interp's); p725, p738 and p776 as before.
+4. Then java-whole's rows (test/core/java-whole/rows.tsv, the main host's record): the 13 from `frames` to `pass`, evidence.tsv's
+   13 lines out (the class empty), classes-test.bash's control on the frames class moved with them;
+   test/java/check-core.edn's rows with them.
+5. On the twin (`bin/core-kernel corejrt-build`, corejrtrun): its runtime is the seed's, without CR9b-45, and the twin's loader
+   ignores `:loc` (CR9b-47): the 13 stay `frames` there, counted, never equal, until a seed carries jrt's change.
+No test is moved by this host: the 13 stay in the frames class, each with its reason (evidence.tsv: "waits on jrt's change").
+
+### 24.17 Decisions queue 802 adds (CR9b-45 to CR9b-47), not taken: what is built carries the recommended option
+
+**DECISION CR9b-45: where the core's frames are hidden.**
+- (a) **jrt's stackFrames, by span:** from the first core frame after a Java frame to the next interpreted Java frame, every
+  frame dropped; the evaluator's interop pop decided at its evaluated fn (the core's keeps the reflective call). One rule for
+  traces, walks, caller classes (reflectCaller) and ThreadMXBean's frame counts, which all read stackFrames.
+- (b) By name: every `arbace.kernel.*` evaluated frame and every `arbace/corejrt` Go frame elided everywhere. Simpler, but the
+  compiled frames inside the core's call (`arbace.core$apply`, `AFn.applyToHelper`) and the interop's pop remain (t04612,
+  t04613, t05766 stay), and the core's Clojure units lose their frames too.
+- (c) A hook of the core's own (a `CoreTrace` beside `GoiTrace`): the core keeps its Java frames and jrt puts them in place of
+  its Go frames. The frames exist already as interp's (Meth.invoke's), so a second bookkeeping of the same frames.
+- *Recommended: (a).* CR9b-42 (b) (the core pushing interp's Frame) is moot: interp's Meth already pushes it.
+
+**DECISION CR9b-46: the Java line at `core`.**
+- (a) **The call's location** `:loc (file-loc FILE LINE 0)` on `obj.call` and `obj.new`, the evaluator setting the Java
+  frame's line by interp's `Node.at` before the call: §5's place for a line, 4.5% on a loop of calls (0.4 µs a call).
+- (b) A `:line` attribute the world's call fn reads (arbace.kernel.java): both evaluators at once, the twin unchanged, but a
+  location carried as an attribute, against §5.
+- (c) No lines: t04701, t06142 and t06143 stay (their lines).
+- *Recommended: (a).*
+
+**DECISION CR9b-47: the twin.**
+- (a) **Deferred to a seed:** corejrtrun's runtime is the seed's jrt (no cut) and its loader ignores `:loc`; the 13 stay
+  `frames` on the twin, counted, until a seed carries CR9b-45, and the twin's line (its `stWCall` setting the frame's line from
+  the op's `:loc`, a Go change of go/arbace/corejrt) comes with it.
+- (b) corejrt-build splices the checkout's stackFrames, isCoreFrame and interopPop into the seed's throwable.go (the seed's
+  stackFrames is d52e5928a's; the splice type-checks, 0 errors above) and the twin sets the line now: the twin's rows move
+  before a seed, its runtime then no longer the seed's.
+- *Recommended: (a).*
+
 ## 25. CR11: Go's round trip (slice 1, queue 708)
 
 Go is CR11's third crop. Its first slice is the round trip (CR11-3 (a)) of the checked Go forms: each program of goi's corpus
