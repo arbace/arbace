@@ -28,7 +28,8 @@
 
 (go/method run "run runs frame f from its PC (py.NativeFunc's contract).\n" [^{:tag (* prog)} p ^{:tag (* py/Thread)} t ^{:tag (* py/Frame)} f] :results [py/Object error]
   (let [(values s err) (.enter p f)
-        pc0 (.-PC f)]
+        pc0 (.-PC f)
+        lasti0 (.-Lasti f)]
     (when (!= err nil)
       (return nil err))
     (let [steps (.-steps p)]
@@ -37,6 +38,7 @@
           (when (>= (.-i st) 0)
             (when (and (.-first st) (py/AotTracing))
               (atomic/AddInt64 (addr toLoopN) 1)
+              (atomic/StoreInt32 (addr tracedSeen) 1)
               (set! (.-PC f) (.-i st))
               (return nil py/AotToLoop))
             (set! (.-Lasti f) (.-i st))
@@ -191,8 +193,10 @@
                     (set! s e)))))
             (case [xYieldValue]
               ;; a generator's yield (pyi's opYieldValue, gen.go): the value handed out, the frame suspended; a frame entered at its
-              ;; yield is a generator thrown into, whose exception pyi's instruction raises (genThrow, unexported): AotExec, counted
-              (when (== (.-i st) pc0)
+              ;; yield again (PC set back to Lasti: a generator thrown into or closed, gen.go's genThrow, unexported) runs pyi's
+              ;; instruction, which raises what genThrow holds: AotExec, counted. Queue 795c (L1): a frame resumed at PC Lasti+1
+              ;; onto another yield (x = yield (yield 1)) is no throw: its own step
+              (when (and (== (.-i st) pc0) (== lasti0 pc0))
                 (atomic/AddInt64 (.-cnt st) 1)
                 (return (py/AotExec t f (.-i st))))
               (let [v (py/AotPop f)]

@@ -790,14 +790,26 @@
         :pass
         :else :fail))
 
+(defn fallback-class
+  "Queue 795c (CR11-P-D6): the class a row with fallbacks to pyi is refused by, from py_fallbacks' FALLBACKS (a number, uncounted
+  or -) and FALLBACK-OPS (NAME*N, the most first): fallback:uncounted (a count lost), fallback:trace (a tracing tool seen: the
+  frames it started not counted), else fallback:NAME of the commonest operation; nil for a row with none."
+  [fb fbo]
+  (cond (= fb "uncounted") "fallback:uncounted"
+        (empty? fbo) nil
+        (re-find #"(^|,)trace\*" fbo) "fallback:trace"
+        :else (str "fallback:" (first (str/split (first (str/split fbo #",")) #"\*")))))
+
 (defn run-judge
   "RUNS (ID CORE-RC CORE-SHA CORE-ERR LOOP-RC LOOP-SHA LOOP-ERR CORE-MS LOOP-MS CORE-N PYI-N REFUSALS OWN-N LOOP-N OWN-STATE
   [FALLBACKS FALLBACK-OPS]) judged into OUT (ID ROW CORE-VERDICT LOOP-VERDICT RECORDED CORE-MS LOOP-MS CORE-N PYI-N REFUSALS OWN-N
-  LOOP-N OWN-STATE FALLBACKS FALLBACK-OPS; queue 795: the evaluator's fallbacks to pyi, python-run's py_fallbacks, \"-\" none logged): ROW
-  equal (the two verdicts and the outcomes equal, and the program's own IR text on the evaluator: OWN-STATE ok), refused (the
-  verdicts and the outcomes equal, its own text not on the evaluator: OWN-STATE nounit:CLASS, noattach, nocore or nolog, python-run's
-  py_logs; queue 743: such a run is pyi's loop's twice), different, or timeout (either side's); RECORDED the record's :result (pyi's
-  AOT, test/python/check-aot-linux-amd64.edn). Prints the counts; 1 when a row is different."
+  LOOP-N CLASS FALLBACKS FALLBACK-OPS; queue 795: the evaluator's fallbacks to pyi, python-run's py_fallbacks, \"-\" none logged):
+  ROW equal (the two verdicts and the outcomes equal, the program's own IR text on the evaluator, OWN-STATE ok, and no fallback to
+  pyi), refused (the verdicts and the outcomes equal, CLASS why the run is not the evaluator's: its own text not on it, OWN-STATE
+  nounit:CLASS, noattach, nocore or nolog, python-run's py_logs, queue 743: such a run is pyi's loop's twice; or, queue 795c,
+  CR11-P-D6, a fallback to pyi, fallback-class's), different, or timeout (either side's); CLASS ok for a row not refused; RECORDED
+  the record's :result (pyi's AOT, test/python/check-aot-linux-amd64.edn). Prints the counts and the refused by class; 1 when a
+  row is different."
   [runs ref golden record out]
   (let [refs (merge (into {} (map (juxt :id identity)) (edn-lines ref))
                     ((requiring-resolve 'arbace.python.aot/golden-refs) golden))
@@ -805,21 +817,27 @@
         rows (for [l (str/split-lines (slurp runs)) :when (seq l)
                    :let [[id crc csha cerr lrc lsha lerr cms lms cn pn refs* on lp own fb fbo] (str/split l #"\t" -1)
                          own (if (seq own) own "nolog")
+                         fb (if (seq fb) fb "-") fbo (or fbo "")
                          co (run-outcome crc csha cerr) lo (run-outcome lrc lsha lerr)
                          cv (run-verdict co (refs id)) lv (run-verdict lo (refs id))
+                         cls (if (not= own "ok") own (or (fallback-class fb fbo) "ok"))
                          row (cond (or (= crc "timeout") (= lrc "timeout")) :timeout
-                                   (and (= cv lv) (= co lo)) (if (= own "ok") :equal :refused)
+                                   (and (= cv lv) (= co lo)) (if (= cls "ok") :equal :refused)
                                    :else :different)
                          r (get-in rec [id :result] :none)]]
-               [id row cv lv r cms lms cn pn (or refs* "") (or on "0") (or lp "-") own (if (seq fb) fb "-") (or fbo "")])
+               [id row cv lv r cms lms cn pn (or refs* "") (or on "0") (or lp "-") cls fb fbo])
         n (frequencies (map second rows))
         agree (count (filter (fn [[_ _ cv _ r]] (= (= cv :pass) (= r :pass))) rows))]
     (spit out (apply str (for [r rows] (str (str/join "\t" (map name-or-str r)) "\n"))))
-    (doseq [[id row cv lv r _ _ cn pn _ _ _ own] rows :when (not= row :equal)]
+    (doseq [[id row cv lv r _ _ cn pn _ _ _ cls fb fbo] rows :when (not= row :equal)]
       (println (str "   " (name row) " " id ": core " (name cv) ", pyi's loop " (name lv) ", recorded " (name r)
-                    (when (= row :refused) (str "; its own code objects not on the evaluator: " own ", " cn " on it, " pn " refused")))))
-    (println (str "core.python run: " (count rows) " programs: " (:equal n 0) " equal, " (:refused n 0) " refused (the run pyi's loop's), "
-                  (:different n 0) " different, " (:timeout n 0) " timeout; the core's verdict as pyi's record's (pass or not) for "
+                    (when (= row :refused)
+                      (if (str/starts-with? cls "fallback:")
+                        (str "; " cls ": fallbacks to pyi " fb (when (seq fbo) (str " (" fbo ")")))
+                        (str "; its own code objects not on the evaluator: " cls ", " cn " on it, " pn " refused"))))))
+    (println (str "core.python run: " (count rows) " programs: " (:equal n 0) " equal, " (:refused n 0) " refused "
+                  (into (sorted-map) (frequencies (keep (fn [[_ row _ _ _ _ _ _ _ _ _ _ cls]] (when (= row :refused) cls)) rows)))
+                  ", " (:different n 0) " different, " (:timeout n 0) " timeout; the core's verdict as pyi's record's (pass or not) for "
                   agree " of " (count rows) "; verdicts: core " (into (sorted-map) (frequencies (map #(nth % 2) rows)))
                   ", loop " (into (sorted-map) (frequencies (map #(nth % 3) rows)))))
     (if (pos? (:different n 0)) 1 0)))
@@ -877,6 +895,9 @@
                     (if (string? r)
                       (do (spit out r) (swap! tot update :ok (fnil inc 0)))
                       (do (spit (str out ".refused") (str (first r) "\t" (second r) "\n")) (swap! tot update :refused (fnil inc 0)))))))
+              ;; queue 795c: the namespaces this run loaded (CORE_PYTHON_LOADED), which python-run's key must cover
+              (when-let [lf (System/getenv "CORE_PYTHON_LOADED")]
+                (spit lf (apply str (for [n (sort (map str @@#'arbace.core/*loaded-libs*))] (str n "\n")))))
               (println (str "core.python units: " (count rows) " IR texts: " (:ok @tot 0) " lowered, " (:refused @tot 0) " refused")))
     "run-judge" (let [[_ runs ref golden record out] args]
                   (System/exit (run-judge runs ref golden record out)))
