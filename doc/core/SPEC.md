@@ -1833,7 +1833,9 @@ no hoisting into statements as Go needs.
     unused place value: 20000703-1); each of the four fixes undone, it fails.
   - *Checks.* Fixture test/core/kernel/c2r-dispatch.c covers a goto into a loop's body with its locals (one addressed), Duff's
     device, a computed goto through a static table and a local compared, jumps out of a statement expression taken and not,
-    and crossing regions; c2r-sxj.c the jumps out of statement expressions of ci's fixture. Control `dispatch-state` (a goto to a C label lands at the next state) is caught by the run.
+    and crossing regions; c2r-sxj.c the jumps out of statement expressions of ci's fixture. Control `dispatch-state` (a goto to a C label lands at the next state) is caught by the run,
+    and `dispatch-addr` (queue 753: a label's address `&&L` the next state's, so a computed goto's state is corrupted;
+    c2r-controls.c's `cgoto`, a static table of three label addresses) by the run too.
 - **Variadics** (round 10, over G6 and G15, §15.5). ci's `va_list` is one pointer (`typedef void *__builtin_va_list`, repr/c),
   passed and copied by value, `va_arg` reading the 8-byte slot it points at and advancing it; Rust's is `core::ffi::VaList`,
   whose clone is `va_copy` and whose drop is `va_end`. A C object is a va_list by its declared type's name (`va_list`,
