@@ -78,7 +78,9 @@
       copied); a va_list parameter (own or libc's: vprintf) a VaList; any other use refused, classed c2r-va;
     - GNU's nested functions (queue 753, §15.3; nested-frames): a nested function a function of the module, the objects of
       its enclosing functions it names statics of the module (set where C initializes them, a parameter at its function's
-      head) when their owner is never active twice by the unit's call graph, else refused, classed c2r-nested.
+      head) when their owner is never active twice by the unit's call graph (an address taken in a file-scope initializer
+      counted), else refused, classed c2r-nested, as a capturing one whose address leaves its owner (returned, atexit's); a
+      nested name another file-scope name's not yet, a local named as a module static c2r_l_NAME (768b's review, queue 767).
   A function is S when it holds no unsafe block and calls only S functions, else V (an `unsafe fn`; the fixpoint over the call
   graph), U when census places it on P1; C's main is `#[unsafe(no_mangle)] pub [unsafe] extern \"C\" fn main(argc, argv) -> i32`.
 
@@ -2010,6 +2012,11 @@
         s)
       :else
       (let [s (rust-name nm)
+            ;; a local or parameter named as a module static (a file-scope object's, a captured object's, a block static's):
+            ;; renamed `c2r_l_NAME`, a let binding shadowing a static being rustc's E0530 (768b's M2)
+            mstatics (set (concat (for [n (keys (:vars *p*))] (str (get (:rname *p*) n))) (map #(str (:sym %)) @(:bstatics *p*))
+                                  (for [[_ caps] (:fcaps *p*) [_ c] caps] (str (:sym c)))))
+            s (if (contains? mstatics (str s)) (symbol (str "c2r_l_" (str/replace (str s) #"^r#" ""))) s)
             ;; the dispatch tier hoists every declaration of its states to the function's head: one name each (§15.3)
             s (if (:dispatch @*f*)
                 (let [taken (:dnames @*f*) u (loop [i 1 c s] (if (contains? taken c) (recur (inc i) (symbol (str s "_" i))) c))]
@@ -2660,9 +2667,13 @@
                             (snum (get order (inc (.indexOf ^java.util.List order l)) l))
                             (snum l))
                           (machine! :shape (str "a goto to the label " l " of no state"))))
+          ;; a computed goto's state a number the function's labels gave (§15.3's dispatch tier): one of no state (a label of
+          ;; another function's, 768b's L2) faults as ci's jump to no label, c2r_rt's null_call; else the last state the rest
+          indirect? (some #(and (seq? %) (= 'c2r$goto (first %)) (= :indirect (second %))) (tree-seq coll? seq states))
           arms (map-indexed (fn [i [l ss]]
-                              (list '=> (if (= i (dec (count states))) '_ (snum l)) (d-resolve (apply list 'do ss) num)))
-                            states)]
+                              (list '=> (if (and (not indirect?) (= i (dec (count states)))) '_ (snum l)) (d-resolve (apply list 'do ss) num)))
+                            states)
+          arms (if indirect? (concat arms [(list '=> '_ (list (rt! "null_call")))]) arms)]
       (vec (concat pre [(list 'let (list :has (list 'mut 'st) 'u32) 0)
                         (list 'loop ''d (apply list 'match 'st arms))])))))
 
@@ -2726,7 +2737,7 @@
           top (get (:ftop *p*) (:id (k/op-opts op)))
           caps (get (:fcaps *p*) top)
           _ (when-let [[c w] (get (:fbad *p*) top)] (machine! c w))
-          _ (when (contains? (:ndup *p*) name) (machine! :shape (str "the nested function " name "'s name defined twice")))]
+          _ (when (contains? (:ndup *p*) name) (machine! :shape (str "the nested function " name "'s name defined twice, or another file-scope name's")))]
       (binding [*f* (atom (cond-> {:names (into {} (for [[v cp] caps] [v (:sym cp)])) :mut #{} :n 0 :labels 0 :used #{} :unsafe 0 :raw 0
                                    :decls {} :callees #{} :slocals (set (keys caps)) :frames (set (keys caps))
                                    :fname (str (get (:rname *p*) name))
@@ -2849,13 +2860,22 @@
 (def ^:private d-causes #{:computed-goto :case-in-nested-block :goto-into-block :jump-out-of-stmt-expr})
 (def ^:private refusals {:unraised "c2r-unraised" :asm "c2r-asm" :setjmp "c2r-setjmp" :frame-builtin "c2r-frame" :wide "c2r-wide" :vla "c2r-vla" :va "c2r-va" :nested "c2r-nested"})
 
+(def ^:private refusal-order
+  "The refusal classes' precedence (768b's L1): a function's or a program's class the first of its causes here, never by the
+  causes' or the functions' names. census's whole-function causes first (unraised, setjmp, asm, a frame builtin), the
+  printer's after (a wide type, a VLA, va, a nested function's frame)."
+  [:unraised :setjmp :asm :frame-builtin :wide :vla :va :nested])
+
+(defn- first-refusal "The first of causes ms in refusal-order, or nil." [ms]
+  (first (filter (set ms) refusal-order)))
+
 (defn- census-rung
   "§15.2's rung from census's facts (K2-Q11: census's public census until arbace.kernel.cfacts): {:rung :refused|:D|:U|:V
   :class :why}, or nil when the printer decides (S or V)."
   [fc]
   (let [m (:machine fc) causes (fn [xs] (str/join " " (map name (sort xs))))]
     (cond
-      (some refusals m) {:rung :refused :class (refusals (first (filter refusals (sort m)))) :why (str "census M: " (causes m))}
+      (some refusals m) {:rung :refused :class (refusals (first-refusal m)) :why (str "census M: " (causes m))}
       (some d-causes m) {:rung :D :why (str "census M: " (causes m))}
       (seq m) {:rung :D :why (str "census M: " (causes m))}
       ;; P1 (an escaping object) printed as U: the object a Rust local addressed by &raw mut (§15.2)
@@ -2975,7 +2995,8 @@
   (let [defined (set (map :name fns))
         dname (fn [o] (get-in (attrs o) [:c.sub [1] :name]))
         did (fn [o] (:id (k/op-opts o)))
-        taken (into #{} (comp (mapcat #(fn-refs (:op %))) (filter defined)) fns)
+        ;; every function of the unit whose address is taken: in a function or a file-scope initializer (768b's H1)
+        taken (into #{} (comp (mapcat fn-refs) (filter defined)) tus)
         ;; the call graph (census's callees: an enclosing function's include its nested ones'), a call through a pointer or of
         ;; a function not the unit's to every function whose address is taken
         succ (into {} (for [f facts]
@@ -2987,6 +3008,26 @@
                                     (seen x) (recur seen (pop todo))
                                     :else (recur (conj seen x) (into (pop todo) (get succ x))))
                               false)))
+        ;; the functions whose address leaves the unit's frames (768b's M1): returned, or given to atexit and its kin (a value
+        ;; of a function's place.ref followed through conversions and loads); a capturing nested one's frame would outlive it
+        esc (let [ops (map second (k/all-ops tus))
+                  step (fn [m]
+                         (reduce (fn [m o]
+                                   (let [e (entry-of o) n (oname o)]
+                                     (cond (and (= "place.ref" n) (empty? (operands o)) (= :fn (:kind e)))
+                                           (into m (for [r (results o)] [r (:name e)]))
+                                           (and (#{"num.conv" "flat.decay" "flat.load" "core.cast"} n) (m (first (operands o))))
+                                           (into m (for [r (results o)] [r (m (first (operands o)))]))
+                                           :else m)))
+                                 m ops))
+                  m (step (step {}))
+                  callee (fn [o] (let [a (attrs o)] (or (get-in a [:c.sub [0] :entry :name]) (get-in a [:c.sub [0] :builtin])
+                                                        (let [h (un (:c.head a))] (when (symbol? h) (name h))))))]
+              (set (for [o ops
+                         :when (or (= "core.return" (oname o))
+                                   (and (#{"core.call" "core.builtin"} (oname o)) (#{"atexit" "at_quick_exit" "on_exit"} (callee o))))
+                         v (operands o) :let [f (m v)] :when f]
+                     f)))
         tops (for [t tus [o ps] (#'census/walk t) :when (and (= "unit.defn" (oname o)) (not-any? #(= "unit.defn" (oname %)) ps))] o)
         per (for [top tops
                   :let [w (#'census/walk top)
@@ -3002,6 +3043,11 @@
                                         [v (let [{:keys [op] :as p} (prod v) a (attrs op)]
                                              (assoc p :name (or (:c.name a) (:name (:c.res a)))))]))
                         owners (set (map :owner (vals caps)))
+                        ;; the nested functions naming an enclosing frame's object
+                        capturing (for [[d] nested
+                                        :let [dw (#'census/walk d) inside (set (mapcat (comp results first) dw))]
+                                        :when (some (fn [[o]] (some #(and (not (inside %)) (prod %)) (operands o))) dw)]
+                                    (dname d))
                         ;; [CAUSE WHY]: :nested refused (§15.2), :shape not yet
                         bad (or (some (fn [[_ {:keys [op]}]]
                                         (cond (not (#{"place.local" "place.param"} (oname op)))
@@ -3011,6 +3057,9 @@
                                               (or (get-in (attrs op) [:c.res :dalign]) (:talign (un (:c.type (attrs op)))))
                                               [:shape "a nested function names an over-aligned object of its enclosing function"]))
                                       caps)
+                                (some #(when (esc %)
+                                         [:nested (str "the nested function " % "'s address leaves its owner (returned or given to atexit) while it names the owner's objects: a frame outliving its activation, gcc's trampoline")])
+                                      (sort capturing))
                                 (some #(when (reenters? %)
                                          [:nested (str "the function " % " may be active twice while a nested function names its objects: a frame per activation, gcc's trampoline")])
                                       (sort owners)))]]
@@ -3040,9 +3089,20 @@
                                                  y (loop [b base] (if (contains? @used b) (recur (str b "_")) b))]
                                              (swap! used conj y)
                                              [v (assoc cp :sym (symbol y))])))])))
-        ;; a nested function's name defined twice in the unit (two enclosing functions' `bar`): not yet
-        ndup (let [nested (set (for [f all-fns :let [i (:id (k/op-opts (:op f)))] :when (and (contains? (:ftop nf) i) (not= i (get (:ftop nf) i)))] (:name f)))]
-               (set (for [[n k] (frequencies (map :name all-fns)) :when (and (> (long k) 1) (nested n))] n)))
+        ;; a nested function's name defined twice in the unit (two enclosing functions' `bar`), or another file-scope name's: a
+        ;; file-scope object's (one Rust item each, rustc's E0428; 768b's H2), a declared function's (libc's `abs`), or a
+        ;; builtin's a call names (ci and c2r resolve `abs(x)` to the builtin, not the nested definition GNU C's scope gives;
+        ;; 768b's M3): not yet
+        ndup (let [nested (set (for [f all-fns :let [i (:id (k/op-opts (:op f)))] :when (and (contains? (:ftop nf) i) (not= i (get (:ftop nf) i)))] (:name f)))
+                   other (set (concat (keys vars)
+                                      (for [t tus [o ps] (#'census/walk t)
+                                            :let [n (oname o) a (attrs o)]
+                                            x (cond (and (= "unit.declare" n) (not-any? #(= "unit.defn" (oname %)) ps)) [(get-in a [:c.sub [1] :name])]
+                                                    (= "core.builtin" n) [(get-in a [:c.sub [0] :builtin])
+                                                                          (let [h (un (:c.head a))] (when (symbol? h) (name h)))])
+                                            :when x]
+                                        x)))]
+               (set (for [[n k] (frequencies (map :name all-fns)) :when (and (nested n) (or (> (long k) 1) (other n)))] n)))
         externs (atom {})
         statics (atom [])
         rt (atom #{})]
@@ -3257,7 +3317,9 @@
                                                  census (rung-str reached (:census r))
                                                  rr (rust-rungs reached (:rungs r))
                                                  why (pr-str (into (sorted-map) (for [[k [c w]] (:why r)] [k (str c " (" w ")")])))
-                                                 refused (first (keep (fn [[_ [c]]] (when (str/starts-with? c "c2r-") c)) (:why r)))]
+                                                 refused (let [cs (set (keep (fn [[_ [c]]] (when (str/starts-with? c "c2r-") c)) (:why r)))
+                                                               k (first-refusal (keep (fn [[k c]] (when (cs c) k)) refusals))]
+                                                           (if k (refusals k) (first (sort cs))))]
                                              (if-not (:ok r)
                                                [(if refused (str "refused " refused) "not-yet") (get sv :S 0) (get sv :V 0) (count reached)
                                                 "-" "-" "-" "-" census rr "-" why]

@@ -1645,7 +1645,9 @@ unchanged. The rungs, top down:
   `core.label-addr` (a label's address is its state number, cast to a pointer where C stores it), a return or jump leaving an
   `scf.stmt-expr`, and labels whose regions cross (below). Measured: a dispatch loop runs on rust-front (§15.5, p16); printed
   since round 9 (§15.3, the dispatch tier).
-- **Refused, classed** (no tier; the program's row a class of `test/core/c2r-divergences.edn` with the function named):
+- **Refused, classed** (no tier; the program's row a class of `test/core/c2r-divergences.edn` with the function named; of a
+  function's or a program's several causes the first in one precedence, c2r's `refusal-order`: unraised, setjmp, asm, a frame
+  builtin, a wide type, a VLA, va, a nested function's frame, never by the causes' or the functions' names, 768b's L1):
   `core.form` (unraised), `mach.asm` with a non-empty template (an empty one, an optimization barrier, prints as nothing: the
   refinement §14.6 names), a call of setjmp or its kin (Rust has no sound setjmp; the kernel has none), a frame builtin
   (`__builtin_alloca`, `__builtin_frame_address`, `__builtin_return_address`, `__builtin_apply*`), a VLA (until `c2r_rt` has a
@@ -1794,7 +1796,9 @@ no hoisting into statements as Go needs.
     default: to the end), each case starting its state wherever it stands; a block is its statements.
   - *The states.* State 0 is the entry. The C labels jumped to are 1 to K in the text's order, so a label's address is never
     null; the flattened statements' states follow, in the stream's order. The arms stand in the stream's order, the last one
-    `_` (the match exhaustive without a panic). A statement after a jump or a return and before the next state is never
+    `_` (the match exhaustive without a panic). A function with a computed goto names every state's arm and adds `_ =>
+    c2r_rt::null_call()`: a state number its labels never gave (another function's label address, undefined in GNU C) faults
+    as a jump to no code, never landing at the last state (768b's L2). A statement after a jump or a return and before the next state is never
     reached and not printed.
   - *Declarations.* Every local the states declare is hoisted to the function's head as `let mut x: T = ZERO;` (§15.3's zero)
     and set where C initializes it. A local of an inner C block so lives across states, and keeps its value where a goto
@@ -1875,11 +1879,25 @@ no hoisting into statements as Go needs.
   - *The rule.* One static stands for the owner's one live frame, which holds when the owner is never active twice: no path
     of the call graph leads from the owner back to it. The graph is census's callees (an enclosing function's include its
     nested ones'), a call through a pointer and a call of a function not the unit's (musl's qsort calls its comparator) each
-    reaching every function of the unit whose address is taken. The check is the unit's alone.
-  - *Refused* (`c2r-nested`): an owner that may be active twice (a frame per activation is gcc's trampoline), and a goto to
-    an enclosing function's label (a jump out of a frame). *Not yet:* a block-scope static or an over-aligned object
+    reaching every function of the unit whose address is taken, in a function or in a file-scope initializer (`static int
+    (*fp)(int) = walk;`, a table of function pointers: 768b's H1). The check is the unit's alone. A signal raised by a fault
+    (SIGFPE, SIGSEGV) or arriving asynchronously, whose handler re-enters an owner that calls no external function, is outside
+    it (768b's L5): `raise`, `kill`, `alarm`, `signal` and `sigaction` are external, so a handler the program installs and
+    raises itself is seen.
+  - *Refused* (`c2r-nested`): an owner that may be active twice (a frame per activation is gcc's trampoline), a capturing
+    nested function whose address leaves its owner (returned, or given to `atexit`, `at_quick_exit` or `on_exit`; its value
+    followed through conversions and loads: called after the owner returned it reads a dead frame, undefined in GNU C, where one
+    static would read the last activation's; 768b's M1; one stored in a file-scope object and called while the owner is active
+    stays printed), and a goto to an enclosing function's label (a jump out of a frame). *Not yet:* a block-scope static or an over-aligned object
     (`:talign`, `:dalign`) named by a nested function, a value other than a local or parameter, and a nested function's name
-    defined twice in the unit.
+    defined twice in the unit or another file-scope name's: a file-scope object's (two Rust items of one name, rustc's E0428;
+    768b's H2), a declared function's or a builtin's a call names (`abs`: GNU C's scope makes the call the nested function's,
+    ci's builder and c2r take the builtin; 768b's M3).
+  - *Names.* A local or parameter named as a module static (a file-scope object's, a captured object's `OWNER_NAME`, a block
+    static's) is printed `c2r_l_NAME`: a let binding shadowing a static is rustc's E0530, which rust-front does not model
+    (768b's M2; the oracle tier's rustc sees it).
+  - Fixtures of 768b's review: c2r-nested-global-fp.c and c2r-nested-global-table.c (H1, refused), c2r-nested-var-name.c
+    (H2, not yet), c2r-nested-escape.c (M1, refused), c2r-nested-libc-name.c (M3, not yet), c2r-nested-clash.c (M2, printed).
   - Fixtures: test/core/kernel/c2r-nested.c (every shape: a captured local written through a pointer to a nested function
     called back, a loop body's local, a parameter, a struct and an array, two levels, qsort's comparator, no capture, a nested
     function's block static, a computed goto through the owner's label pointer) and c2r-nested-reentered.c (refused).

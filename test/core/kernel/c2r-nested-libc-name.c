@@ -1,0 +1,7 @@
+/* K2's c2r, GNU's nested functions (doc/core/SPEC.md §15.3; 768b's review of queue 753, its probe n18): a nested function named as a
+   libc function (M3): GNU C's scope makes abs(x) in f the nested function, ci and c2r took the builtin; not yet.
+   Arbace's own, EPL-1.0. */
+#include <stdio.h>
+#include <stdlib.h>
+static int f(int x) { int abs(int v) { return v + 1000; } return abs(x); }
+int main(void) { printf("abs %d %d\n", f(-3), abs(-3)); return 0; }
