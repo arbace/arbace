@@ -158,6 +158,43 @@
     (doseq [[n [_ nt]] (map-indexed vector sorted)]
       (t/update-info! nt assoc :goi/vargen (inc n)))))
 
+(def ^:dynamic *defer-bodies*
+  "Whether check-package leaves the bodies of the package's plain functions (no method, no type parameters, not init or main)
+  unchecked (queue 766): each such declaration gets :tree-delay, a delay that checks its body under the package's check's
+  bindings (one at a time) and gives its tree, for goi's builder to build the function on its first call; the unused imports
+  are not judged. Only for a package whose whole check is known to pass: arbace.go.run's check cache (GOI_CHECK_CACHE), keyed
+  by the package's forms, its interpreted imports' keys, the table's digest and the checker's sources."
+  false)
+
+(def ^:private defer-lock "One deferred body checked at a time (the package's check state is shared)." (Object.))
+
+(defn- deferrable?
+  "Whether x's body may be left for later (*defer-bodies*): a plain function's."
+  [x]
+  (let [d @(o x :decl)]
+    (and (= :func (:kind d)) (not (:method d)) (not (:unsupported d))
+         (empty? (o x :tparams)) (empty? (o x :rtparams))
+         (not (#{"init" "main" "_"} (o x :name))))))
+
+(defn- defer-body!
+  "Leaves x's body for later: its declaration's :tree-delay checks it when forced, under bindings bs (check-package's), and
+  throws {:go/errors} when the body has errors (a stale cache: never with a key that holds)."
+  [x bs]
+  (let [d (o x :decl)]
+    (vswap! d assoc :tree-delay
+            (delay
+              (locking defer-lock
+                (with-bindings* bs
+                  (fn []
+                    (let [n (count @e/*errors*)]
+                      (decl/check-body! x)
+                      (let [errs (drop n @e/*errors*)]
+                        (when (seq errs)
+                          (throw (ex-info (str "goi: a deferred body has errors: " (:file (first errs)) ":" (:line (first errs)) ": "
+                                               (:msg (first errs)))
+                                          {:go/errors (vec errs)}))))
+                      (:tree @d)))))))))
+
 (defn check-package
   "Checks the package of source src (load/package-source) in session: the package (a
   volatile, its :scope its objects) with :result {:errors :decls ...}. resolve: path, file ->
@@ -211,7 +248,9 @@
         (doseq [x objs :when (and (= :type (o x :kind)) (o x :alias))] (decl/obj-decl! x))
         (doseq [x objs :when (not= :type (o x :kind))] (decl/obj-decl! x))
         ;; the bodies, then what each declaration left for later
-        (doseq [x @(:bodies ctx)] (decl/check-body! x))
+        (let [bs (when *defer-bodies* (get-thread-bindings))]
+          (doseq [x @(:bodies ctx)]
+            (if (and bs (deferrable? x)) (defer-body! x bs) (decl/check-body! x))))
         ;; validType of the type declarations, in the order they began (GR7c)
         (loop []
           (let [vs @code/*valid-types*]
@@ -246,7 +285,7 @@
           ;; skipped declarations (what the checker does not check): their imports used
           (doseq [d decls :when (:unsupported @d)]
             (mark-qualifiers-used! (:file @d) (:spec @d)))
-          (doseq [fi fis] (decl/unused-imports! fi))
+          (when-not *defer-bodies* (doseq [fi fis] (decl/unused-imports! fi)))
           ;; initialization order
           (let [order (decl/init-order objs)
                 ;; go/types' monomorph, when no error was found (GR7c)
@@ -339,7 +378,7 @@
                            ;; order, the package's scope
                            :decl-infos (when keep-trees
                                     (vec (for [d decls]
-                                           (select-keys @d [:id :kind :spec :form :obj :lhs :tree :generic :unsupported
+                                           (select-keys @d [:id :kind :spec :form :obj :lhs :tree :tree-delay :generic :unsupported
                                                             :method :base :file]))))
                            :order (when keep-trees order)
                            ;; the resolve mode: the initializers' variables [name file line col]

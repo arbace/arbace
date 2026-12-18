@@ -328,6 +328,17 @@ but in the REPL's process and its stdout: it returns `nil`, or throws `GoExit` w
 
 `os.Exit` and the other members whose meaning goi must own are the table's overrides (§6.7).
 
+**Program mode's imports and check cache** (queue 766, 755's M2). `bin/goi run ROOT NS` reads an import that the table does not
+list, nor its digest interpret, from the forms root, `ROOT/go/PATH.ae`, as a directory test's packages are read; such packages
+are checked and defined first, in dependency order. With `GOI_CHECK_CACHE=DIR`, each interpreted package whose whole check
+passed and whose eager build passed in an earlier run is not checked whole again: its entry (`DIR/KK/KEY.edn`: its
+initialization order as names) is keyed by the SHA-256 of the cache's version, the configuration, the table's digest, goi's
+checker and builder sources as the process loaded them, the package's forms files and its interpreted imports' keys. A hit checks
+the package's declarations with the bodies of its plain functions deferred (`arbace.go.check/*defer-bodies*`: each checked and
+built on its first call, one at a time) and takes the entry's initialization order; a hit whose check fails is checked whole.
+`GOI_CHECK_CACHE_TRACE` prints each package's hit or miss and key on standard error. Its controls: `test/core/m2/run.bash
+cache-control` (a changed unit and its importer re-checked, a body error found, a forged entry hiding it).
+
 ### 2.8 Summary of the commands
 
 | command | effect |
