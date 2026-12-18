@@ -1,8 +1,9 @@
 # JavaScript onto the core: a brief (CR11, queue 758)
 
 Status: a brief with a pilot, 2026-12-18, branch `core-js-brief-758-1218` from 335e703a6 (the core chain's tip), this host
-(arm64, stage 0, light runs). **Nothing here is decided**: CR11-J1 to CR11-J12 (§11) go to the user. What is built carries the
-recommended option, is marked EXPERIMENTAL, and nothing runs it: no check, gate step or key. The model is queue 706's CR9b
+(arm64, stage 0, light runs). **Ruled (the user, 2026-12-18): CR11-J1 to CR11-J12, all (a)**, "start now" (§11); J-S1 is queue
+782. As the brief was written, what was built carried the recommended option, was marked EXPERIMENTAL, and nothing ran it: no
+check, gate step or key. The model is queue 706's CR9b
 brief. CR11 has put OCaml, Python, Go, Wasm and Haskell onto the core (doc/core/SPEC.md §22-§28), each crop's machine its
 oracle. JavaScript is not in doc/core/PLAN.md yet. The user's scope for the crop is single-page HTML+WebGPU apps and Bun apps.
 
@@ -407,9 +408,9 @@ The costs are in working days, as PLAN.md's CR11 is "L each".
 - **The step limit** (J9).
 - **The event loop's policy** differs between the page and Bun. Putting it in the core would freeze one of them (J7).
 
-## 11. Decisions for the user (CR11-J1 to CR11-J12), not taken
+## 11. Decisions for the user (CR11-J1 to CR11-J12): ruled, all (a) (the user, 2026-12-18)
 
-What is built carries the recommended option.
+The user ruled every decision (a) on 2026-12-18; what was built already carried the recommended option.
 
 **DECISION CR11-J1: JavaScript in CR11.**
 - (a) **The sixth crop of CR11, now: slices J-S1 and J-S2 as the five crops had, jsi its oracle.**
@@ -417,6 +418,7 @@ What is built carries the recommended option.
 - (c) Not on the core: JS stays on jsi alone.
 - *Recommended: (a).* The pilot shows the fit costs little: 90.7 % of the operations are defined today, and slice 1's round
   trip is already whole on the essential corpus.
+- *Ruled: (a), the user, 2026-12-18.*
 
 **DECISION CR11-J2: the unit.**
 - (a) **One core unit per source text, each `js.func` a `unit.js` operation (the crop's own unit, `unit/module`, as
@@ -425,6 +427,7 @@ What is built carries the recommended option.
   in the core. It is a larger lowering with no oracle gain at slice 1.
 - (c) One unit per function: the unit's key no longer jsi's.
 - *Recommended: (a).*
+- *Ruled: (a), the user, 2026-12-18.*
 
 **DECISION CR11-J3: property access and the object model.**
 - (a) **`obj.send` for every access that may run user code (get, set, delete, operators, iteration's steps); adopt
@@ -433,6 +436,7 @@ What is built carries the recommended option.
 - (c) Everything through `obj.send`, defines included: no new operation, but `obj.send` no longer says whether user code may
   run.
 - *Recommended: (a)*, as the inventory proposed.
+- *Ruled: (a), the user, 2026-12-18.*
 
 **DECISION CR11-J4: names looked up at run time.**
 - (a) **Adopt `place/lookup` for `with`, sloppy direct eval's bindings and Annex B (`name-*`, `ref-*`, `var-set`,
@@ -441,6 +445,7 @@ What is built carries the recommended option.
   `with`'s unscopables and eval's var hoisting.
 - (c) Refuse them, class `:lookup`. Every sloppy test with `with` or a direct eval stays on jsi.
 - *Recommended: (a).*
+- *Ruled: (a), the user, 2026-12-18.*
 
 **DECISION CR11-J5: exceptions and finally.**
 - (a) **A `"js"` prompt with a handler region for catch (CR9b-7 (a)'s form), `dc.wind` for finally, a both-try as a wind
@@ -448,6 +453,7 @@ What is built carries the recommended option.
 - (b) Completions as dataflow (a completion record value threaded through regions), as jsi's `Ctl`: closer to the spec's
   text, but a second control channel beside the core's.
 - *Recommended: (a).* The pilot's evaluator runs it, and the finally control shows the after region is the core's.
+- *Ruled: (a), the user, 2026-12-18.*
 
 **DECISION CR11-J6: generators and async.**
 - (a) **`dc.capture :shots :one` (tag `"js-gen"` or `"js-async"`), its suspension jsi's coroutine at slice 2 (a leaf), the
@@ -457,6 +463,7 @@ What is built carries the recommended option.
 - (c) A state-machine lowering of generator bodies into `scf` (as regenerator does): no control dialect, a much larger
   lowering.
 - *Recommended: (a).*
+- *Ruled: (a), the user, 2026-12-18.*
 
 **DECISION CR11-J7: the event loop.**
 - (a) **A host boundary: promise jobs and events enqueued inside leaves, `RunJobs` and `RunEvents` the host's (jsi's driver,
@@ -464,6 +471,7 @@ What is built carries the recommended option.
 - (b) The queue in the core (`conc.job` to enqueue, a drain operation at the unit's end): one loop policy for page and Bun.
 - (c) Nothing named: jobs stay entirely inside leaves.
 - *Recommended: (a).*
+- *Ruled: (a), the user, 2026-12-18.*
 
 **DECISION CR11-J8: where the evaluator meets jsi.**
 - (a) **Its own package and driver over jsi's AOT registry (`rt.AOTRegister`, `rt.AOTRegisterShape`), jsi unchanged, as
@@ -471,6 +479,7 @@ What is built carries the recommended option.
 - (b) A hook in jsi's machine: jsi's key moves for nothing the registry does not give.
 - (c) The evaluator inside package rt: rt's internals reachable, but jsi's key carries the core's code.
 - *Recommended: (a).*
+- *Ruled: (a), the user, 2026-12-18.*
 
 **DECISION CR11-J9: the step counter.**
 - (a) **Export `rt.AOTStep(ag)` (one line in rt; jsi's key moves once, its records unchanged); the twin counts a step where
@@ -478,23 +487,27 @@ What is built carries the recommended option.
 - (b) No count, as the pilot does: a runaway loop meets only the CPU limit.
 - (c) The twin's own counter and limit: different numbers from jsi's.
 - *Recommended: (a)*, at J-S2.
+- *Ruled: (a), the user, 2026-12-18.*
 
 **DECISION CR11-J10: `for-of`.**
 - (a) **`scf.loop` with the iterator record in a slot, as the pilot does; `scf/iterate` left to Python's ruling.**
 - (b) Adopt `scf/iterate` with Python's: one iteration operation for both.
 - *Recommended: (a)* until Python's `scf/iterate` is ruled, then (b) if it is adopted.
+- *Ruled: (a), the user, 2026-12-18.*
 
 **DECISION CR11-J11: modules.**
 - (a) **`unit.init` (`js.module-body`) and `unit.import` taken by the twin through jsi's cases at J-S2 (the module's region
   the core's), linking and loading the host's.**
 - (b) Modules stay on jsi's machine, a recorded class.
 - *Recommended: (a).* It is the 15 refused units' main class, and it is cheap.
+- *Ruled: (a), the user, 2026-12-18.*
 
 **DECISION CR11-J12: the essential step and the tiers.**
 - (a) **The essential gate: the round trip of the 10 own cases and the 1,029 essential units (about a minute on stage 0) and
   the twin's run of the 1,027 essential runs (seconds), each with its controls; test262 whole nightly on the main host.**
 - (b) Test262 whole in every gate: about 56x the round trip's time.
 - *Recommended: (a).*
+- *Ruled: (a), the user, 2026-12-18.*
 
 ## 12. What the main host owes
 
