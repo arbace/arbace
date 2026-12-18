@@ -13,6 +13,10 @@
 #                index (nounits) or every closure refused for its shape (aot-shape) is not the evaluator's
 #   hs-summary   haskell-run's hs_summary counts the refusals by their class (the fourth word), not the closure's name
 #   records      ocaml-run's and go-run's record checks: a program the record holds equal that is now refused or timeout fails
+#   run-record   (queue 754) run-record's writer and check, python --run's and haskell --run's records: a slice's block written,
+#                another slice's kept and a slice written again in place; a row recorded equal in any block now refused, timeout
+#                or lost fails, a row of no block passes; py_record and hs_record normalize their rows (a refused row's class:
+#                python's OWN-STATE, a lib-test row's its module's, haskell's detail's first word)
 # RUN_JUDGING_LIB names another directory to source the four files from (the queue's demonstration: the files as before 743,
 # where every case must fail). Usage: test/core/kernel/run-judging-test.bash
 set -uo pipefail
@@ -122,8 +126,40 @@ case_records() {
   done
 }
 
+# run-record (queue 754): the slices' record of python --run and haskell --run
+case_run_record() {
+  local d=$T/run-record rf out
+  mkdir -p "$d"
+  declare -F run_record_write > /dev/null && declare -F run_record_check > /dev/null || { bad "run-record: no run_record_write or run_record_check (bin/lib/core/run-record)"; return; }
+  printf 'p/a\tequal\t-\np/b\trefused\tnoattach\np/c\tdifferent\t-\n' > "$d/n1"
+  printf 'm/t1\tequal\t-\nm/t2\tlost\t-\n' > "$d/n2"
+  run_record_write "$d/r.edn" aot "a test record" "$d/n1" && run_record_write "$d/r.edn" lib-test "a test record" "$d/n2" \
+    && run_record_write "$d/r.edn" aot "a test record" "$d/n1"
+  [ "$(grep -c '^;; slice ' "$d/r.edn")" = 2 ] && grep -q '^ "aot" {:rows 3 :outcomes {"different" 1 "equal" 1 "refused" 1} :refused {"noattach" 1}$' "$d/r.edn" \
+    && grep -q '^ "lib-test" {:rows 2 :outcomes {"equal" 1 "lost" 1} :refused {}$' "$d/r.edn" && [ "$(tail -1 "$d/r.edn")" = "}" ] \
+    && ok "run-record: two slices' blocks, the first written again in place, counts and classes" || bad "run-record: $(tr '\n' ';' < "$d/r.edn")"
+  printf 'p/a\ttimeout\t-\nm/t1\trefused\tnocore\np/z\tdifferent\t-\n' > "$d/n3"
+  if out=$(run_record_check "$d/r.edn" "$d/n3"); then bad "run-record: the check passed recorded equals now timeout and refused"
+  elif grep -q 'now timeout) p/a' <<< "$out" && grep -q 'now refused nocore) m/t1' <<< "$out" && ! grep -q p/z <<< "$out"; then
+    ok "run-record: a row recorded equal in either slice now timeout or refused fails; a row of no block does not"
+  else bad "run-record: the check: $(tr '\n' ';' <<< "$out")"; fi
+  run_record_check "$d/r.edn" "$d/n1" > /dev/null && ok "run-record: the recorded rows again pass" || bad "run-record: the recorded rows fail their own record"
+  # py_record and hs_record: the rows normalized
+  mkdir -p "$d/py" "$d/hs"
+  printf 'p/a\trefused\tx\tx\tx\tx\tx\t0\t0\t\t0\t-\tnounit:control\n' > "$d/py/rows.tsv"
+  root=$d/root; mkdir -p "$root/test/core/kernel" "$root/bin/lib/core"; cp "$lib/run-record" "$root/bin/lib/core/"
+  py_record "$d/py" aot "" > /dev/null; [ "$(cat "$d/py/norm.tsv")" = "$(printf 'p/a\trefused\tnounit:control')" ] \
+    && ok "run-record: py_record's row: a refused program's class its OWN-STATE" || bad "run-record: py_record: $(cat "$d/py/norm.tsv")"
+  printf 'h/a\trefused\tpass\tpass\t-\t0\t0\tcover:nocore the run hsi'"'"'s alone\nh/b\trefused\t-\t-\t-\t0\t0\tunrecorded h/b: no STG\n' > "$d/hs/rows.tsv"
+  hs_record "$d/hs" "samples,synthetic" 1 > /dev/null; grep -q '^ "samples,synthetic" {:rows 2 :outcomes {"refused" 2} :refused {"cover:nocore" 1 "unrecorded" 1}$' "$root/test/core/kernel/haskell-run-results.edn" \
+    && ok "run-record: hs_record's block: cover:CLASS and the inputs' class" || bad "run-record: hs_record: $(tr '\n' ';' < "$root/test/core/kernel/haskell-run-results.edn" 2>&1)"
+  root=$here
+}
+
 load python-run && { case_py_logs; case_lib_test; }
 load haskell-run && { case_hs_cover; case_hs_summary; }
+if [ -f "$lib/run-record" ]; then load run-record; fi
+case_run_record
 for f in ocaml-run go-run; do load $f; done
 declare -F ocaml_run_record_check > /dev/null && declare -F go_run_record_check > /dev/null || bad "records: no ocaml_run_record_check or go_run_record_check in $lib"
 case_records

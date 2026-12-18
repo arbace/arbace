@@ -1,5 +1,6 @@
 # CR11's Haskell slice 2 (queue task 724; doc/core/SPEC.md §27.9, §27.13), sourced by bin/core-kernel (its $root, $work, $main) for
-# `bin/core-kernel haskell --run [--corpus C,...] [--own] [--step N] [--from K] [--reps R] [--only LIST]` and `haskell-run-sample`.
+# `bin/core-kernel haskell --run [--corpus C,...] [--own] [--step N] [--from K] [--reps R] [--only LIST] [--record]` and
+# `haskell-run-sample`.
 #
 # The evaluator is corehs (go/arbace/corehs) in hsi's own driver, bin/lib/core/haskell-build's hscore: `hscore run --lib LIBS
 # --image IMAGES [C, CMM, ASM, RTS] --prog STG --name NAME -- ARGS` runs a program as bin/hsi check runs it, each top-level closure of
@@ -354,7 +355,7 @@ hs_summary() {
 }
 
 run_haskell_run() {
-  local step=1 from=0 own= only= reps=1 corpora=samples,synthetic w=$work/haskell-run ids
+  local step=1 from=0 own= only= reps=1 record= corpora=samples,synthetic w=$work/haskell-run ids rc=0
   while [ $# -gt 0 ]; do
     case $1 in
       --corpus) corpora=$2; shift 2 ;;
@@ -363,9 +364,11 @@ run_haskell_run() {
       --from) from=$2; shift 2 ;;
       --only) only=$2; shift 2 ;;
       --reps) reps=$2; shift 2 ;;
-      *) echo "core-kernel haskell --run: [--corpus C,...] [--own] [--step N] [--from K] [--reps R] [--only LIST]" >&2; return 2 ;;
+      --record) record=1; shift ;;
+      *) echo "core-kernel haskell --run: [--corpus C,...] [--own] [--step N] [--from K] [--reps R] [--only LIST] [--record]" >&2; return 2 ;;
     esac
   done
+  [ -n "$record" ] && { [ "$step" != 1 ] || [ "$from" != 0 ] || [ -n "$only" ]; } && { echo "core-kernel haskell --run: --record records a whole slice" >&2; return 2; }
   hs_env || return 1
   rm -rf "${w:?}"; mkdir -p "$w"
   hs_corpora "$w" "$corpora" || return 1
@@ -382,7 +385,27 @@ run_haskell_run() {
   hs_summary "$w"
   awk -F'\t' '$3 == "refused"' "$w/units.tsv" | cut -f4 | sed 's/:.*//' | sort | uniq -c | sed 's/^ */   module refused: /'
   # (no pipe into grep -q: under pipefail awk's SIGPIPE made a different row pass)
-  ! awk -F'\t' '$2 == "different" {f = 1} END {exit !f}' "$w/rows.tsv"
+  awk -F'\t' '$2 == "different" {f = 1} END {exit !f}' "$w/rows.tsv" && rc=1
+  hs_record "$w" "$corpora${own:+:own}" "$record" || rc=1
+  return $rc
+}
+
+# hs_record W SLICE RECORD (queue 754): the run's rows normalized (W/norm.tsv: ID OUTCOME CLASS, a refused row's class its
+# detail's first word: cover:CLASS, or its inputs' class) and, with RECORD, written as SLICE's block (the corpora, ":own" for
+# --own) of test/core/kernel/haskell-run-results.edn (bin/lib/core/run-record), else judged against every block of it
+hs_record() {
+  local w=$1 rf=$root/test/core/kernel/haskell-run-results.edn
+  . "$root/bin/lib/core/run-record"
+  awk -F'\t' -v OFS='\t' '{ c = $8; sub(/ .*/, "", c); print $1, $2, ($2 == "refused" ? c : "-") }' "$w/rows.tsv" > "$w/norm.tsv"
+  if [ -n "$3" ]; then
+    run_record_write "$rf" "$2" "CR11's Haskell slice 2 (doc/core/SPEC.md §27.9, §27.13, §29.3; bin/core-kernel haskell --run [--corpus C,...] [--own]
+--record): each program run by the core's evaluator over hsi's machine and by hsi, judged as bin/hsi check judges it; a slice's
+block (its corpora, :own for --own): its rows' outcomes, the refused by class (their inputs' class, or queue 743's cover:CLASS:
+noaot, nounits, module, aot-shape, refused, nocore), the differing rows and the equal ones." "$w/norm.tsv"
+    echo "core.haskell --run: recorded the $2 slice in test/core/kernel/haskell-run-results.edn"
+  else
+    run_record_check "$rf" "$w/norm.tsv"
+  fi
 }
 
 # haskell-run-sample: slice 2's light proof. The sample programs of test/core/kernel/haskell-run-controls.txt's first line
