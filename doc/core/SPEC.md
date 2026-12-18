@@ -6832,6 +6832,65 @@ runtime's var (RT.var) in a private load too, as a dynamic one (CR9-37). `arbace
 `regex-spec-impl` (declared, their reify refused) and `registry-ref` (a defonce) were private vars and are the runtime's;
 `conform`, a name the unit defines, stays its own.
 
+### 24.15 jrt's Method.invoke for classes made at run time (queue 765, CR9-54 (b), branch jrt-invoke-dyn-765-1218 from 6b412cedd, this host: arm64, light runs)
+
+**How jrt holds them.** A class the evaluator makes at run time is a `ClassInfo` that `DefineDynamic` registers: a deftype,
+defrecord or reify (`Compiler$Dyn/defineClass`), a proxy (`defineProxyClass`: of Object a Dyn class, of another class C one
+whose objects are j2g's `DynSub_C`) or an interface (`defineInterface`). Their objects are of one Go type, `Dyn` or `DynSub_C`,
+that has a Go method for every method of the closed world's interfaces (j2g's dyn.ae), each calling the fn its class set for
+the method's slot; `jrt.Dynamic` (`DynImplements`) gives the nominal check, and such an object is marked dynamic in its header
+(`IsDynamic`). `setMethod` puts a method whose name and descriptor have a slot in the slot. For a proxy it stops there, and
+reflection reaches the method through the interface's or superclass's member, whose invoker calls the Go method. A method with
+no slot (an interface outside the closed world) goes in the class's `ByKey` and also into its `Methods`, as a `MethodInfo`
+whose invoker applies the fn. So `getMethod` and `getMethods` on the class (`publicMethods`) already list it, and nothing there
+changes.
+
+**The cause.** A compiled namespace's interface outside the closed world is translated into an AOT package (pprint's
+`PrettyFlush` in `aot_arbace_pprint`). The invoker of its member table is a Go assertion to its Go interface
+(`this.(A_arbace_pprint_PrettyFlush_A).Ppflush__V()`), and its isInstance adds the nominal check for a dynamic object. On
+pprint's proxy of Writer, `Method.invoke` passed the instance check and then panicked in the assertion: the proxy's
+`DynSub_Writer` has the closed world's interfaces' Go methods, not `Ppflush__V`.
+
+**The fix** (jrt's alone; `go/arbace/jrt` is the same on main at 039f5cc05, so the commit applies there as it is).
+`Method.invoke` now dispatches as Java does (JLS 15.12.4.4) for an interface's instance method on an object that is a
+`Dynamic` marked dynamic (`dynReceiver`, reflect.ae). The method called is the public method of that name and parameters that
+`getMethod` finds on the object's class (`publicMethods`), provided a class declares it (not an interface), it has an invoker
+and it is not abstract. Otherwise the interface's member is called, as before: a proxy's slot method keeps its Go method.
+
+Three decisions are carried on their recommended options:
+- **Where.** (a) **jrt's Method.invoke**, the one place every reflective caller passes. (b) j2g's interface invokers, which
+  would mean regenerating every package. (c) Only lang's Reflector, which would leave direct Method.invoke callers such as
+  corejrt.ae before CR9-54 (a).
+- **Which receivers.** (a) **An interface's method on a dynamic object only.** Compiled objects keep their Go dispatch. (b)
+  Every receiver, which would slow every reflective call for no change.
+- **Which method.** (a) **getMethod's, when a class declares it**, else the interface's member. (b) The receiver class's own
+  `Methods` only. It equals (a) here, but it misses a superclass that declares the method.
+
+**The probe** (stub runtimes; queue 765's `mini` harness). jrt's real code was extracted from the tree's printed jrt, before
+and after the change: `Method.invoke`, `getMethod`, `publicMethods`, `isInstance`, `IsDynamic` and `dynNominal`, with a small
+support file. The world it runs in is built as the seed builds it: `PrettyFlush` as `aot_arbace_pprint`'s `j2g_classes.go`
+defines it, the proxy class as `defineProxyClass` and `setMethod` make it, and its object a `DynSub` of Writer marked dynamic.
+- The probe, `Method.invoke(PrettyFlush.ppflush, the proxy's object)`: before, `panic: interface conversion: *jrt.dynSub is
+  not jrt.prettyFlushGo`; after, the proxy's ppflush fn.
+- Five controls are the same before and after:
+  - a compiled class's object;
+  - `IDeref.deref` on the proxy (a slot, through its Go method);
+  - `Writer.flush` (a class's method);
+  - the proxy class's getMethod with its invoker (the twin's `dynMethod`);
+  - getMethod then Method.invoke (corejrt.ae's `invoke-method`).
+- jrt's new `TestMethodInvokeDynReceiver` (reflect_test.ae, printed) runs on the same mini jrt. It fails before, on the
+  assertion's panic, and passes after.
+
+The type check: the seed's jrt with this change made to its `reflect.go` gives 0 errors, and with the new test's declarations
+also 0; a negative control gives 1. The tree's printed `reflect.go` in the seed's jrt gives the same 49 errors before and
+after: the tree's jrt has moved on since the seed.
+
+**What the probe cannot show.** The real types: `Dyn`, `DynSub_Writer`, `setMethod`'s invoker (`dynConvert`, the fn's
+`applyTo`), the AOT package and pprint itself are stand-ins built to their shape. The interpreter's typed calls (`Disp`,
+`TDisp`) and the twin's `stVirtual` call a member's invoker without `Method.invoke`, so they are unchanged. The twin keeps
+CR9-54 (a)'s `dynMethod`. The real runs are the main host's: jrt's tests, corejrt-build, and clojure-sample with the twin
+(pprint's PrettyFlush on a proxy).
+
 ## 25. CR11: Go's round trip (slice 1, queue 708)
 
 Go is CR11's third crop. Its first slice is the round trip (CR11-3 (a)) of the checked Go forms: each program of goi's corpus
