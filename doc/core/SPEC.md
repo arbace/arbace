@@ -6498,6 +6498,13 @@ were; only where a string becomes the runtime's again does the twin decode it (`
 `\uXXXX` escape of a surrogate writes its unit the same way, as Clojure's reader makes its char (the kernel's printer writes no
 such escape today). Both entries, `load-unit` and `load-java-unit`, take the text through `unitText`.
 
+**A label's signals are above the step's own** (LOW, latent). `javaStep` takes a labelled `scf.block`, `scf.loop` and
+`scf.continue` in any unit, and a label's signals came from the loader's counter, which `LoadJava` started at 15 but `Load` (a
+Clojure unit) at 0: a Clojure unit's first label would have broken with 1 (run.ae's yield) and its loops with 2 and 3 (return,
+continue), so a `core.return` inside a labelled loop was taken for its break. The Clojure lowering writes no `:label`, so no test
+moved. `sig` now gives a number above `sContinue` in every loader (`LoadJava`'s 15 dropped), corejrt.ae's fresh marker objects'
+property: no label's signal is a step's.
+
 ## 25. CR11: Go's round trip (slice 1, queue 708)
 
 Go is CR11's third crop. Its first slice is the round trip (CR11-3 (a)) of the checked Go forms: each program of goi's corpus
