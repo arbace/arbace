@@ -83,8 +83,8 @@ bun_go_overlay() {
       first=0
       printf '"%s":"%s"' "$goroot/src/$rel" "$f"
     done < <(cd "$ov" && find . -name '*.go' | LC_ALL=C sort | sed "s|^\\.|$ov|")
-    printf '}}\n'; } > "$json.new" || return 1
-  mv -f "$json.new" "$json"
+    printf '}}\n'; } > "$json.new.$$" || return 1
+  mv -f "$json.new.$$" "$json"   # (queue 723: a file of its own, two callers at once wrote one json.new)
   echo "-overlay=$json"
 }
 
@@ -100,12 +100,23 @@ bun_sqlite_links="go/arbace/ci.ae go/arbace/ci go/arbace/crt.ae go/arbace/crt go
 bun_tls_links="x509roots/go/arbace/x509roots/fallback/bundle.ae x509roots/go/arbace/x509roots/fallback/bundle"
 
 # bun_build: the driver built when its key changed ($JSI_BUN_EXE: that executable instead); prints nothing
+# one build at a time under .tmp/jsi/bun/bun.lock, the key read again once the lock is ours (queue 723: two unlocked builds, each
+# beginning with rm -rf .tmp/jsi/bun/print, failed each other's, as rv64i's in GG5's fourth clean run; js-full's jsi-bun and
+# js-bun's chain both build it)
+bun_current() { [ -x "$bun_dir/bun" ] && [ -d "$bun_dir/print/mod" ] && [ "$(cat "$bun_dir/key" 2>/dev/null)" = "$1" ]; }
 bun_build() {
   [ -z "${JSI_BUN_EXE:-}" ] || return 0
-  local key goroot out=$bun_dir/print src=$bun_dir/print-root exe=$bun_dir/bun ovl
+  local key; key=$(bun_key)
+  bun_current "$key" && return 0
+  mkdir -p "$bun_dir"
+  ( flock 9
+    bun_current "$key" && exit 0
+    rm -f "$bun_dir/key"
+    bun_build_locked && echo "$key" > "$bun_dir/key" ) 9> "$bun_dir/bun.lock"
+}
+bun_build_locked() {
+  local goroot out=$bun_dir/print src=$bun_dir/print-root exe=$bun_dir/bun ovl
   goroot=$(jscorp_goroot)
-  key=$(bun_key)
-  if [ -x "$exe" ] && [ "$(cat "$bun_dir/key" 2>/dev/null)" = "$key" ]; then return 0; fi
   rm -rf "$out" "$src"; mkdir -p "$src/go/arbace/jsi"
   ln -s "$root/go/arbace/js.ae" "$root/go/arbace/wai.ae" "$root/go/arbace/wai" "$src/go/arbace/"
   cp -rs "$root/go/arbace/js" "$src/go/arbace/"
@@ -117,7 +128,7 @@ bun_build() {
   mkdir -p "$src/go/arbace/x509roots/fallback"
   for f in $bun_tls_links; do ln -s "$root/$f" "$src/go/arbace/x509roots/fallback/"; done
   ovl=$(bun_go_overlay) || return 1
-  ARBACE_PRINT_GOMEMLIMIT=${ARBACE_PRINT_GOMEMLIMIT:-1500MiB} "$root/bin/build-go" --print-only --module arbace --work "$out" "$src" >&2
+  ARBACE_PRINT_GOMEMLIMIT=${ARBACE_PRINT_GOMEMLIMIT:-1500MiB} "$root/bin/build-go" --print-only --module arbace --work "$out" "$src" >&2 || return 1
   # the Node layer (JS10.4): js/bun embedded as the package arbace/js/bunts, made here (not forms: go:embed's files)
   mkdir -p "$out/mod/js/bunts" && cp -r "$root/js/bun" "$out/mod/js/bunts/src"
   printf '%s\n' "// Package bunts is the Node layer's TypeScript (js/bun), embedded: made by bin/lib/jsi/bun.bash." "package bunts" "" \
@@ -125,9 +136,8 @@ bun_build() {
     "// Sources is js/bun's tree." "func Sources() fs.FS { s, _ := fs.Sub(src, \"src\"); return s }" > "$out/mod/js/bunts/bunts.go"
   (cd "$out/mod" && export GOROOT="$goroot" GOTOOLCHAIN=local GOFLAGS= GOWORK=off GO111MODULE=on GOPROXY=off CGO_ENABLED=0 \
      GOCACHE="${JSI_BUN_GOCACHE:-${GOCACHE:-$bun_dir/gocache}}" GOMAXPROCS=${GOMAXPROCS:-4} &&
-     "$goroot/bin/go" build -p 2 -trimpath "$ovl" -o "$exe.new" ./jsi/bun/)
+     "$goroot/bin/go" build -p 2 -trimpath "$ovl" -o "$exe.new" ./jsi/bun/) &&
   mv -f "$exe.new" "$exe"
-  echo "$key" > "$bun_dir/key"
 }
 
 # bun_gotest: the HTTP engine's own Go tests (go/arbace/js/bun/http's _test files, JS10.7), the package printed alone with them
