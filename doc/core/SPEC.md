@@ -6853,9 +6853,27 @@ pprint's proxy of Writer, `Method.invoke` passed the instance check and then pan
 
 **The fix** (jrt's alone; `go/arbace/jrt` is the same on main at 039f5cc05, so the commit applies there as it is).
 `Method.invoke` now dispatches as Java does (JLS 15.12.4.4) for an interface's instance method on an object that is a
-`Dynamic` marked dynamic (`dynReceiver`, reflect.ae). The method called is the public method of that name and parameters that
-`getMethod` finds on the object's class (`publicMethods`), provided a class declares it (not an interface), it has an invoker
-and it is not abstract. Otherwise the interface's member is called, as before: a proxy's slot method keeps its Go method.
+`Dynamic` marked dynamic (`dynReceiver`, reflect.ae). The interface's method must not be private: a private method's invoker
+is not virtual (JCS350 (a)). The method called is the most specific public method of that name and parameters that
+`getMethod` finds on the object's class (`publicMethods`), under these conditions:
+- it is an instance method;
+- its return is assignable to the interface's;
+- a class declares it (the receiver's class or a superclass, not an interface);
+- it is not abstract, and it has an invoker.
+
+Otherwise the interface's member is called, as before. The choice is cached per receiver class and member, and
+`ClearReflectionCaches` clears the cache along with the public member lists. The first three conditions and the cache came from
+the review (below).
+
+**Which calls take the route** (the review's M2).
+- For a proxy, `setMethod` lists only the methods without a slot in `Methods`, so its slot methods keep their Go method.
+- For a deftype, defrecord or reify, `setMethod` lists every method in `Methods`, the slot ones too (j2g's dyn.ae,
+  `setMethod`). So every reflective call of an interface's method on such an object now takes the route, the closed world's
+  interfaces included: it calls `setMethod`'s invoker (`applyTo` of the fn, `dynConvert` of the class's return), not the Go
+  slot method (its `convert-result` of the interface's return, the `dynSuper` fallback).
+- The review found no difference for these classes on its stand-ins (no `dynSuper`, the same fn, primitive results through
+  the same RT casts), but the stand-ins cannot prove `dynConvert` equal to `convert-result`. The main host's run checks a
+  reflective `Counted.count` on a deftype, a reify and a proxy.
 
 Three decisions are carried on their recommended options:
 - **Where.** (a) **jrt's Method.invoke**, the one place every reflective caller passes. (b) j2g's interface invokers, which
@@ -6863,8 +6881,9 @@ Three decisions are carried on their recommended options:
   corejrt.ae before CR9-54 (a).
 - **Which receivers.** (a) **An interface's method on a dynamic object only.** Compiled objects keep their Go dispatch. (b)
   Every receiver, which would slow every reflective call for no change.
-- **Which method.** (a) **getMethod's, when a class declares it**, else the interface's member. (b) The receiver class's own
-  `Methods` only. It equals (a) here, but it misses a superclass that declares the method.
+- **Which method.** (a) **getMethod's, when a class declares it** (an instance method, its return assignable to the
+  interface's), else the interface's member. (b) The receiver class's own `Methods` only. It equals (a) here, but it misses a
+  superclass that declares the method.
 
 **The probe** (stub runtimes; queue 765's `mini` harness). jrt's real code was extracted from the tree's printed jrt, before
 and after the change: `Method.invoke`, `getMethod`, `publicMethods`, `isInstance`, `IsDynamic` and `dynNominal`, with a small
@@ -6890,6 +6909,57 @@ after: the tree's jrt has moved on since the seed.
 `TDisp`) and the twin's `stVirtual` call a member's invoker without `Method.invoke`, so they are unchanged. The twin keeps
 CR9-54 (a)'s `dynMethod`. The real runs are the main host's: jrt's tests, corejrt-build, and clojure-sample with the twin
 (pprint's PrettyFlush on a proxy).
+
+**The review** (queue 772b, by a non-author, of 835eea244 and 4fb054329; its probe in a mini jrt of 23 cases and a
+benchmark). Fixed in one jrt commit after 835eea244 (8ae806c40), so main takes the two together:
+- **H1:** a static method of the same name and parameters was chosen when its return was more specific: a defrecord's
+  `create` factory (`setStaticMethod`), a deftype's `getBasis`. Only instance methods are candidates now.
+- **H2:** an interface's private method, invoked after setAccessible, was routed to the class's public method of the same
+  name. Private methods are left out of the route.
+- **M1:** a method whose return the interface's does not admit (a proxy superclass's `int size()` for L's `long size()`) was
+  chosen. The candidate's return must now be assignable to the interface's.
+- **L1:** every call scanned `publicMethods`. The choice is now cached, as above.
+- **L2:** the docstring line over the file's width is cut.
+- **M2:** the scope above is now stated.
+
+New jrt tests, run as printed on the mini jrt, against 835eea244's reflect.ae and against the fix:
+
+| test | 835eea244 (11:40:40 UTC) | fix (11:40:33 UTC) |
+|---|---|---|
+| `TestMethodInvokeDynStatic` | fails: the static factory is called | passes |
+| `TestMethodInvokeDynPrivate` | fails: C's helper is called | passes |
+| `TestMethodInvokeDynReturn` | fails: S's int size is called | passes |
+| `TestMethodInvokeDynCache` | passes | passes |
+| `TestMethodInvokeDynReceiver` | passes | passes |
+
+Without the cache's clear, `TestMethodInvokeDynCache` fails (11:40:43).
+
+The review's probe, rerun (11:40:54–11:41:15 UTC), counting the cases not as Java:
+- 835eea244: 7 (A1, A2, A3, B1, C1, D1, H3);
+- before 765: 13;
+- the review's three clauses: 2;
+- the fix: 2 (D1 and H3, which are M3 and M4).
+
+The cost of a Method.invoke on a dynamic receiver whose class has 1, 30 and 300 other public methods:
+
+| | 1 | 30 | 300 |
+|---|---|---|---|
+| before 765 | 20 ns | 18 ns | 18 ns |
+| 835eea244 | 36 ns | 51 ns | 187 ns |
+| the clauses, uncached | 41 ns | 61 ns | 286 ns |
+| the fix | 29 ns | 29 ns | 30 ns |
+
+The fix applied to the seed's own `reflect.go`, with the tests' declarations, type-checks with 0 errors; a negative control
+gives 1.
+
+Known and left, as before 765, neither a regression:
+- **M3:** an abstract method declared by a compiled superclass blocks the route. In `(proxy [java.io.Writer] [F] (flush []
+  ...))`, with F an AOT interface, Writer's abstract flush is the candidate, so F's invoker runs and its assertion fails. The
+  route could skip an abstract candidate only when its class was made at run time, since a compiled class's abstract member
+  has a virtual invoker.
+- **M4:** an AOT interface's default method on a dynamic object that does not override it goes to the interface's member,
+  whose assertion fails; likewise a sub-interface's overriding default is not taken. `DefaultMethodFor`, as
+  Proxy.invokeDefault calls it, would serve both.
 
 ## 25. CR11: Go's round trip (slice 1, queue 708)
 
