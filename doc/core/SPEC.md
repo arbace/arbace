@@ -4962,6 +4962,7 @@ live-frame, and three controls of its own, each found and each moving a test's v
 | arbace.edn | 2, 0 | 2, 0 | 2 | 1,315 (785 + 530 + 0) | 1,315 | no test file (upstream's edn.clj is generative, test.generative's) | 7 of 7, live-frame found | 3 of 3 |
 | arbace.datafy | 4, 0 | 3, 2 | 11 | 1,069 (1,009 + 60 + 0) | 1,069 | no test file upstream | 7 of 7, live-frame found | 3 of 3 |
 | arbace.core.reducers | 27, 3 (new-instance: reducer, folder, deftype Cat) | 25, 1 | 30 | 17,940 (14,608 + 0 + 3,332) | 17,940 | 8 tests, 18 pass (record 9, 19, 0, 0 less test-closed-over-clearing, left out: class retention), the same | 7 of 7, live-frame found | 3 of 3 |
+| arbace.repl | 15, 2 (reflective-field: source-fn, pst) | 15, 0 | 15 | 525 (437 + 88 + 0) | 525 | 7 tests, 22 pass (record 7, 22, 0, 0), the same | 7 of 7, live-frame found | 3 of 3 |
 
 - **arbace.data** (its target `diff` in the loop probes): the two protocols' extensions (`extend` of nil and Object,
   `extend-protocol` of Set, List, Map) are the run's effects on its own protocols, probed implementation by implementation
@@ -4996,6 +4997,19 @@ live-frame, and three controls of its own, each found and each moving a test's v
   keys an argument whose text throws (test-mapcat-obeys-reduced's lazy seq) by its identity. Its controls: reduce's
   java.util.Map test made java.util.List (3,340 probes; 3 tests), mapcat's reduced? test of a value made a truth test (7;
   test-mapcat), take's counter (atom n) made (volatile! n) (191; test-mapcat-obeys-reduced).
+- **arbace.repl** (its target `demunge`): source-fn and pst refused, class `reflective-field` (a field c2j reaches by
+  reflection: `.source` of a CompilerException, `.-line`); their vars stay the runtime's. The diffcheck found that a quoted
+  constant lost its metadata: special-doc-map's quoted lists keep the reader's `{:line :column}` in compiled code, and the
+  core's `core.const` printed none; a constant is now printed with its metadata (CR9-46), so the units of every namespace
+  with a quoted list carry it. Upstream's repl.clj (by pin, with test-helper and its sample namespace repl/example.clj, a pin
+  of no tests) needs: arbace.pprint loaded (test-doc expands `(doc clojure.pprint)`, a namespace's doc only when loaded; the
+  check's `test-requires`), and the sample namespace loaded as a source on the path (`NS/path`, `-p`; the check's
+  `test-resources`), so that source-fn reads `foo`'s source as the suite's does. Its extra probes (`repl-probes`): special
+  forms' and namespaces' docs, printed; fn class names demunged; stack elements as text; CompilerExceptions' and others' root
+  causes; apropos and dir-fn over names and patterns. find-doc walks `all-ns`, whose order moves as namespaces come and go (a
+  test run makes some: test-dynamic-ns): its printed blocks are compared as a set (CR9-47). Its controls: doc's special names
+  `{catch try}` made `{catch do}` (1; test-doc), apropos' string match contains made contentEquals (9; test-apropos), dir's
+  expansion's println made print (32; test-dir).
 
 ### 21.15 Decisions phase 4 adds (CR9-42 on), not taken: what is built carries the recommended option
 
@@ -5030,6 +5044,21 @@ live-frame, and three controls of its own, each found and each moving a test's v
 - (b) Its class alone (phase 3's `:else`): every reducers transformer's probe equal whatever its closure does (the controls on
   take and mapcat found nothing).
 - *Recommended: (a).* No earlier namespace's outcome holds such an object.
+
+**DECISION CR9-46: a constant's metadata.**
+- (a) **Printed with it** (`*print-meta*`; read back with it, its text the same printed again): a quoted list's `{:line
+  :column}` and any `^{...}` of a quoted form are the constant's, as compiled code's constant keeps them (emitValue's
+  withMeta).
+- (b) Dropped (phases 2 and 3): equal by `=`, but a probe that sees metadata (special-doc-map's lists) differs from c2j's.
+- *Recommended: (a).* The twelve earlier namespaces' probes stay equal with it (their units change where they quote a list).
+
+**DECISION CR9-47: a probe whose output's order is the runtime's.**
+- (a) **Compared as a set of its printed blocks** (arbace.repl/find-doc: its order `all-ns`'s, a table whose order moves as a
+  test run adds namespaces; the numbers of gensyms taken out of each block), every other probe byte for byte.
+- (b) Byte for byte: equal on the main run (the two sides' outcomes taken back to back), but a control's outcomes, taken after
+  test runs, differ by order alone: a control "found" by noise.
+- (c) find-doc left out of the probes.
+- *Recommended: (a).*
 
 
 ## 22. CR11: the crops onto the core; Wasm's round trip (slice 1, queue 701) and evaluator (slice 2, queue 702)

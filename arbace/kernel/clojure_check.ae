@@ -184,6 +184,13 @@
   the namespace checked (a control's reader made a writer would truncate the file)."
   (memoize (fn [^String test] (rn/rename (String. (java.nio.file.Files/readAllBytes (.toPath (java.io.File. test))) "UTF-8")))))
 
+(def test-resources
+  "The test files loaded as a source on the path (bin/lib/core/clojure-sample's NS/path, ARBACE_PATH), not by load-string: a
+  var's :file its path, as the suite's (arbace.repl/source-fn reads a var's source there)."
+  #{'clojure.test-clojure.repl.example})
+
+(def ^:dynamic *resource-dir* "The check's directory on the path (NS/path)." nil)
+
 (defn- load-test-file
   "Upstream's test file TEST loaded, renamed as bin/clojure-tests renames it, under its own namespace's name (a test-ns-hook
   finds it): the namespace's symbol."
@@ -191,7 +198,13 @@
   (let [s (renamed test)
         tns (test-ns-name s)]
     (when (find-ns tns) (remove-ns tns))
-    (load-string s)
+    (if (and *resource-dir* (test-resources tns))
+      (let [rel (str (sreplace (sreplace (str tns) "-" "_") "." "/") ".clj")
+            f (java.io.File. (str *resource-dir* "/" rel))]
+        (.mkdirs (.getParentFile f))
+        (spit f s)
+        (arbace.lang.Compiler/load (java.io.StringReader. s) rel (.getName f)))
+      (load-string s))
     ;; a library loaded (a later file's :use or :require finds it, as the test helper)
     (dosync (commute @#'arbace.core/*loaded-libs* conj tns))
     tns))
@@ -343,6 +356,10 @@
    [["map-as-list" "reduce's java.util.Map test made java.util.List (a list reduced as a map, by kv-reduce)" "{:class \"java.util.Map\"}" "{:class \"java.util.List\"}"]
     ["reduced-truth" "mapcat's reduced? test of a value made a truth test (RT/isReduced made RT/booleanCast, its second)" ":member \"arbace.lang.RT/isReduced\"" ":member \"arbace.lang.RT/booleanCast\"" 1]
     ["atom-volatile" "take's counter (atom n) made (volatile! n)" "{:name \"arbace.core/atom\"}" "{:name \"arbace.core/volatile!\"}"]]
+   "arbace.repl"
+   [["catch-as-do" "doc's special names: catch's doc made do's" ":datum \"{& fn, catch try, finally try}\"" ":datum \"{& fn, catch do, finally try}\""]
+    ["contains-equals" "apropos' match of a string: contains made contentEquals" ":member \"java.lang.String/contains\"" ":member \"java.lang.String/contentEquals\""]
+    ["dir-print" "dir's expansion's println made print (the unit's second println; the first is source's)" ":datum \"arbace.core/println\"" ":datum \"arbace.core/print\"" 1]]
    "arbace.walk"
    [["pre-post-swapped" "prewalk's and postwalk's roots swapped" [":name \"arbace.walk/prewalk\"" ":name \"arbace.walk/postwalk\""]]
     ["record-test" "walk's IRecord test made IMapEntry" "{:class \"arbace.lang.IRecord\"}" "{:class \"arbace.lang.IMapEntry\"}"]
@@ -367,7 +384,26 @@
 
 (defn- random? [nm] (= nm "arbace.math/random"))
 
+(declare same-text?)
+
+(defn- unordered?
+  "A target whose output's order is the runtime's namespace table's (arbace.repl/find-doc walks all-ns, a hash table whose
+  order moves as namespaces come and go: a test run makes some): its printed blocks compared as a set (CR9-47)."
+  [nm] (= nm "arbace.repl/find-doc"))
+
+(defn- blocks
+  "Text t's printed blocks, sorted; the numbers renumber gave by first appearance in the whole text taken out (each block's
+  order is its own)."
+  [^String t]
+  (sort (map #(-> % (str/replace #"\"$" "") (str/replace #"(__|--)#[0-9]+#?" "$1#")) (str/split t #"-------------------------"))))
+
 (defn- same? [nm ^String c ^String r]
+  (cond
+    (= c r) true
+    (unordered? nm) (= (blocks c) (blocks r))
+    :else (same-text? nm c r)))
+
+(defn- same-text? [nm ^String c ^String r]
   (if (random? nm)
     (and (.startsWith c "D ") (.startsWith r "D ")
          (let [d (Double/longBitsToDouble (.longValue (BigInteger. (subs r 2) 16)))] (and (<= 0.0 d) (< d 1.0))))
@@ -723,8 +759,36 @@
       (for [x xs] [(str d "datafy") [x]])
       (for [c [[1 2] {:a 1} #{1} '(1) nil "s"] k [0 :a nil 5] v [1 nil]] [(str d "nav") [c k v]]))))
 
+(defn- repl-probes
+  "arbace.repl's values: the special forms' and namespaces' docs, printed; fns' class names demunged; stack elements as text;
+  throwables' root causes; apropos and dir-fn over names."
+  []
+  (require 'arbace.edn 'arbace.zip)
+  (let [r "arbace.repl/"
+        specials '[. def do if let loop letfn fn monitor-enter new quote recur set! throw try var catch & no-such map]
+        nss [(find-ns 'arbace.edn) (find-ns 'arbace.zip) (find-ns 'arbace.repl)]
+        el (fn [c m f l] (StackTraceElement. ^String c ^String m ^String f (int l)))
+        els [(el "arbace.core$eval12$fn__13" "invoke" "core.ae" 42) (el "java.lang.Thread" "run" nil -1)
+             (el "user$f" "invokeStatic" "NO_SOURCE_FILE" 1) (el "a.B" "c" "B.java" -2) (el "x$y_QMARK_$z__99" "doInvoke" "x.clj" 0)
+             (el "p.q$r" "invoke" "q.cljc" 7)]
+        ce (arbace.lang.Compiler$CompilerException. "src.ae" 3 4 (RuntimeException. "inner"))
+        ce0 (arbace.lang.Compiler$CompilerException. "NO_SOURCE_FILE" 1 1 (IllegalStateException. "deep" (ArithmeticException. "root")))]
+    (concat
+      (for [x specials] [(str r "special-doc") [x]])
+      (for [x specials] [(str r "print-doc") [(try ((deref (find-var 'arbace.repl/special-doc)) x) (catch Throwable _ {:name x}))]])
+      (for [n nss] [(str r "namespace-doc") [n]])
+      (for [n nss] [(str r "print-doc") [((deref (find-var 'arbace.repl/namespace-doc)) n)]])
+      (for [v ['arbace.core/map 'arbace.core/when 'arbace.edn/read 'arbace.zip/next]] [(str r "print-doc") [(meta (find-var v))]])
+      (for [x ["arbace.core$fn__1" "a$b$c__d" "foo_QMARK_" "x$fn__12$y" "" "arbace.core$_PLUS_" "a.b$c_BANG___4" "eval$fn$fn"]]
+        [(str r "demunge") [x]])
+      (for [e els] [(str r "stack-element-str") [e]])
+      (for [t [ce ce0 (RuntimeException. "a" (RuntimeException. "b")) (ex-info "x" {}) (Exception.)]] [(str r "root-cause") [t]])
+      (for [x [#"^defmacro$" #"def.acr." "efmac" 'reduce-kv "nothing-has-this-name" #"^ns-"]] [(str r "apropos") [x]])
+      (for [x ['arbace.edn 'arbace.zip 'arbace.repl 'arbace.string 'no-such 'str]] [(str r "dir-fn") [x]]))))
+
 (defn- extra-probes [ns-sym]
   (case (str ns-sym)
+    "arbace.repl" (repl-probes)
     "arbace.datafy" (datafy-probes)
     "arbace.edn" (edn-probes)
     "arbace.zip" (zip-probes)
@@ -780,7 +844,8 @@
    "arbace.zip" ["arbace.zip/vector-zip" (fn [t i] (first (t [i [i 1]])))]
    "arbace.edn" ["arbace.edn/read-string" (fn [t i] (t (str "[" i " {:k " i "}]")))]
    "arbace.datafy" ["arbace.datafy/datafy" (fn [t i] (let [v (t (atom i))] [v (meta v)]))]
-   "arbace.core.reducers" ["arbace.core.reducers/reduce" (fn [t i] (t + i (range (inc i))))]})
+   "arbace.core.reducers" ["arbace.core.reducers/reduce" (fn [t i] (t + i (range (inc i))))]
+   "arbace.repl" ["arbace.repl/demunge" (fn [t i] (t (str "arbace.core$fn__" i "$x_QMARK_")))]})
 
 (defn- loop-unit
   "The loop forms lowered in namespace ns-sym: one unit.clojure, a form each (its value the form's fn)."
@@ -989,9 +1054,16 @@
     (println (str "core.clojure judge: " ns-sym ": " @fails " failed (" (- (System/currentTimeMillis) t0) " ms)"))
     (zero? @fails)))
 
+(def test-requires
+  "By namespace: what its test files find loaded in upstream's suite, which loads every namespace before it runs a file
+  (arbace.repl's test-doc expands (doc clojure.pprint), a namespace's doc only when it is loaded)."
+  {"arbace.repl" '[arbace.pprint]})
+
 (defn check [root ns-sym test out pin & flags]
+  (doseq [n (test-requires (str ns-sym))] (require n))
   (let [pins (when-not (= pin "-") (str/split pin #","))]
-    (binding [*left-out* (apply merge {} (for [p pins] (:left-out (read-string (slurp p)))))]
+    (binding [*left-out* (apply merge {} (for [p pins] (:left-out (read-string (slurp p)))))
+              *resource-dir* (str out "/path")]
       (apply check* root ns-sym test out pin flags))))
 
 (defn -main [& args]
