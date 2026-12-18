@@ -414,6 +414,42 @@
              {:path "test/haskell/errors/ExtLambdaCase.hs" :flags ["-XHaskell2010" "-XLambdaCase"]}
              {:path "test/haskell/sample/Absent.hs"}]})
 
+(defn- hs-installation
+  "The GHC installation Haskell's reads use (queue 787c, the review's H1): ARBACE_HASKELL_INST, else the checkout's
+  .tmp/repr-haskell/target/derived (bin/repr-haskell target derive's). [PATH nil], PATH its canonical path, when it holds its
+  LIBDIR and its settings (sysroot/LIBDIR/settings, what arbace.repr.haskell.driver/installation reads first); else [nil WHY]."
+  [^String root]
+  (let [inst (or (System/getenv "ARBACE_HASKELL_INST") (str root "/.tmp/repr-haskell/target/derived"))
+        lf (java.io.File. (str inst "/LIBDIR"))
+        st (when (.isFile lf) (java.io.File. (str inst "/sysroot" (str/trim (slurp (.getPath lf))) "/settings")))]
+    (cond (not (.isFile lf)) [nil (str "the GHC installation " inst " has no LIBDIR (bin/repr-haskell target derive)")]
+          (not (.isFile ^java.io.File st)) [nil (str "the GHC installation " inst " has no settings, " (.getPath ^java.io.File st))]
+          :else [(.getCanonicalPath (java.io.File. ^String inst)) nil])))
+
+(def crop-extra
+  "Samples a crop adds where what they need is here (queue 787c, the review's L4), each with its paths absolute. Haskell's, with
+  the GHC installation (hs-installation; none in the gate's checkout, the trade doc/core/SPEC.md §17.11 states): a module CPP
+  turns on (test/haskell/cpp/Trad.hs: #include, #define, #if) read with :inst, the same without (refused both ways, {:class
+  :request}), and an .hsc module's hsc2hs output with its record (the installation's hsc/ghci/GHCi/Utils.hs, ghci's flags)
+  read with :inst and :hspp: a server that drops :inst or :hspp reads other values."
+  {:haskell (fn [^String root]
+              (when-let [i (first (hs-installation root))]
+                (let [trad (str root "/test/haskell/cpp/Trad.hs")]
+                  [{:path trad :flags ["-haddock"] :inst i :full true}
+                   {:path trad :flags ["-haddock"] :full true}
+                   {:path (str i "/hsc/ghci/GHCi/Utils.hsc") :file "GHCi/Utils.hsc" :inst i :hspp (str i "/hsc/ghci") :full true
+                    :flags ["-XHaskell2010" "-XNoImplicitPrelude" "-haddock" "-this-unit-id" "ghci" "-hide-all-packages"
+                            "-package" "base" "-package" "unix" "-DHAVE_INTERNAL_INTERPRETER"]}])))})
+
+(defn- hs-original
+  "The text a Haskell mode :full read prints back to (queue 787c): the module's file, an .hsc module's hsc2hs output X.hs; nil
+  for a module CPP turned on (its options' :cpp), whose print is its module view, judged both ways alike only."
+  [a v]
+  (let [o (try ((requiring-resolve 'arbace.repr.haskell.print/module-options) (:forms v)) (catch Throwable _ nil))
+        ^String p (:path a)]
+    (when-not (:cpp o)
+      (slurp (if (str/ends-with? p ".hsc") (subs p 0 (dec (count p))) p)))))
+
 (defn- file-latin1
   "A file's bytes as Latin-1 characters, one a byte (a printed file's bytes compared as text)."
   ^String [^String path]
@@ -478,10 +514,11 @@
         (= crop :python) (when (and (:full a) (= :full (:mode (last (first (:forms v))))))
                            [(p #((requiring-resolve 'arbace.attach.python/print-local) {:forms (:forms v)}))
                             (file-latin1 (:path a))])
-        ;; Haskell's mode :full read printed against the module's text (queue 787: the samples need no CPP, whose print is the
-        ;; module view)
+        ;; Haskell's mode :full read printed against the module's text (queue 787; 787c: an .hsc module's hsc2hs output, none
+        ;; for a module CPP turned on, whose print is the module view)
         (= crop :haskell) (when (:full a)
-                            [(p #((requiring-resolve 'arbace.attach.haskell/print-local) {:forms (:forms v)})) (slurp (:path a))])
+                            (when-let [o (hs-original a v)]
+                              [(p #((requiring-resolve 'arbace.attach.haskell/print-local) {:forms (:forms v)})) o]))
         (layer-prints crop) (when (:layer v)
                               [(p #((requiring-resolve (symbol (str "arbace.attach." (name crop)) "print-local")) (select-keys v [:forms :layer :dialect])))
                                (or (:text a) (slurp (:path a)))])))))
@@ -616,8 +653,12 @@
   "Haskell's own controls (queue 787): the request's :file and :flags seen crossing the pipe (User.hs read under r6/User.hs, the
   module's :file both ways; ExtLambdaCase.hs under Haskell2010 the messages, with -XLambdaCase forms, each in process and
   attached); CR10-H1, the converter's own forms (sample 1's, their literals arbace.repr.haskell.syntax/Lit records) refused by
-  the judge, where its value, the forms file's read back, holds none."
-  [args local rem]
+  the judge, where its value, the forms file's read back, holds none; with kind-refused undone, those forms against their CR6
+  round trip (each record become a map: what the pipe would make of them; queue 787c, the review's L5, a value against itself
+  before). Queue 787c (the review's L4), where the GHC installation is here (crop-extra): the installation's keys crossing the
+  pipe, :inst (Trad.hs's options' :cpp both ways; without :inst refused both ways, {:class :request}) and :hspp (Utils.hsc's
+  options' :hsc2hs both ways); where it is not, the row says so."
+  [^String root args local rem]
   (let [ix (fn [pred] (first (keep-indexed (fn [i a] (when (pred a) i)) args)))
         both (fn [i ok?] (and (ok? (nth local i)) (ok? (nth rem i))))
         opts (fn [v] (try ((requiring-resolve 'arbace.repr.haskell.print/module-options) (:forms v)) (catch Throwable _ nil)))
@@ -627,22 +668,38 @@
         file-ok (both ifile #(= (:file (nth args ifile)) (:file (opts %))))
         flags-ok (and (both ilc #(and (map? %) (string? (:error %)))) (both ilc2 #(boolean (seq (:forms %)))))
         raw ((requiring-resolve 'arbace.attach.haskell/converted) (nth args 0))
+        rt (first (enc/decode (enc/encode [raw])))
         w (same :haskell raw raw)
-        w0 (undone 'arbace.attach.check/kind-refused (fn [_] (constantly nil)) #(same :haskell raw raw))
-        w1 (same :haskell (nth local 0) (nth local 0))]
+        w0 (undone 'arbace.attach.check/kind-refused (fn [_] (constantly nil)) #(same :haskell raw rt))
+        w1 (same :haskell (nth local 0) (nth local 0))
+        [inst why] (hs-installation root)
+        itr (ix #(and (:inst %) (str/ends-with? (:path %) "/Trad.hs")))
+        inoi (ix #(and (not (:inst %)) (str/ends-with? (:path %) "/Trad.hs")))
+        ihs (ix :hspp)
+        inst-ok (when inst
+                  {:cpp (boolean (and itr (both itr #(boolean (:cpp (opts %))))))
+                   :request (boolean (and inoi (both inoi #(and (vector? %) (= :thrown (first %)) (= :request (:class (nth % 2 nil)))))))
+                   :hsc2hs (boolean (and ihs (both ihs #(boolean (:hsc2hs (opts %))))))})]
     [["haskell request keys" (and file-ok flags-ok)
       (str ":file " (pr-str (:file (nth args ifile))) " the module's :file both ways: " file-ok "; ExtLambdaCase.hs under "
            "Haskell2010 the messages and with -XLambdaCase forms, both ways: " flags-ok)]
      ["haskell judge sees a record" (and (some? w) (nil? w1))
-      (str "sample 1's converter forms (their Lits): " (or w "NOT refused") "; with kind-refused undone: " (or w0 "the same")
-           "; its value, the forms file's read back: " (or w1 "the same"))]]))
+      (str "sample 1's converter forms (their Lits): " (or w "NOT refused") "; with kind-refused undone, against their CR6 round trip ("
+           (if (kind-refused rt) "records still" "the records maps") "): " (or w0 "the same, the records unseen")
+           "; its value, the forms file's read back: " (or w1 "the same"))]
+     ["haskell installation keys" (or (nil? inst) (every? true? (vals inst-ok)))
+      (if inst
+        (str "with " inst ": Trad.hs with :inst CPP's record (its options' :cpp) both ways: " (:cpp inst-ok)
+             "; without :inst refused both ways, {:class :request}: " (:request inst-ok)
+             "; GHCi/Utils.hsc with :hspp its hsc2hs record (its options' :hsc2hs) both ways: " (:hsc2hs inst-ok))
+        (str "not run: " why " (the gate's checkout has none, doc/core/SPEC.md §17.11)"))]]))
 
 (defn- crop-rows
   "[[NAME OK DETAIL] ...] of a crop of crop-samples."
   [^String root crop]
   (let [_ (when-let [f (crop-prepare crop)] (f root))
         abs (fn [a] (cond-> a (:path a) (assoc :path (str root "/" (:path a))) (:jar a) (assoc :jar (str root "/" (:jar a)))))
-        args (mapv abs (crop-samples crop))
+        args (into (mapv abs (crop-samples crop)) (when-let [f (crop-extra crop)] (f root)))
         local (mapv #(outcome (fn [] (at/read-local crop %))) args)
         h (at/attach crop)
         rem (mapv #(outcome (fn [] (at/read crop %))) args)
@@ -660,8 +717,8 @@
                                (and (= crop :cpp) (:full a)) (= r ((requiring-resolve 'arbace.repr.cpp/latin1) (:path a)))
                                ;; Python's mode :full: the file's bytes (Latin-1, one character a byte)
                                (and (= crop :python) (:full a)) (= r (file-latin1 (:path a)))
-                               ;; Haskell's mode :full: the module's text (a module without CPP, as the samples are)
-                               (and (= crop :haskell) (:full a)) (= r (slurp (:path a)))
+                               ;; Haskell's mode :full: the module's text (queue 787c: hs-original, none for a CPP module)
+                               (and (= crop :haskell) (:full a)) (if-let [o (hs-original a v)] (= r o) true)
                                :else true)
                          (count r)])))
         backs (vec (keep (fn [[i a l r]] (when-let [[pl o] (printed-back crop a l)] [(= pl o) (= (first (printed-back crop a r)) o) i]))
@@ -676,7 +733,7 @@
     (concat
       (for [[i a l r] (map vector (range) args local rem)]
         [(str nm " sample " (inc i)) (nil? (same crop l r))
-         (str (when (:verb a) (str (:verb a) " ")) (cond (:path a) (subs (:path a) (inc (count root))) (:jar a) (str (subs (:jar a) (inc (count root))) "!" (:entry a)) :else (pr-str (:text a))) (when (:full a) " (:full)") (when (:minor a) (str " (:minor " (:minor a) ")")) (when (:mode a) (str " " (:mode a))) (when (:profile a) (str " (:profile " (:profile a) ")")) ": "
+         (str (when (:verb a) (str (:verb a) " ")) (cond (:path a) (let [^String q (:path a)] (if (str/starts-with? q (str root "/")) (subs q (inc (count root))) q)) (:jar a) (str (subs (:jar a) (inc (count root))) "!" (:entry a)) :else (pr-str (:text a))) (when (:full a) " (:full)") (when (:inst a) " (:inst)") (when (:hspp a) " (:hspp)") (when (:minor a) (str " (:minor " (:minor a) ")")) (when (:mode a) (str " " (:mode a))) (when (:profile a) (str " (:profile " (:profile a) ")")) ": "
               (or (same crop l r) (str "the same both ways (" (if (and (map? l) (:forms l)) (str (count (:forms l)) " forms" (when (:error l) ", an error")) (pr-str l)) ")"))
               (when (zero? i) (str "; the server started in " (:start-ms h) " ms")))])
       [[(str nm " print") (every? #(and (first %) (second %)) prints)
@@ -693,7 +750,7 @@
           (str "a list 20000 deep, attached: " (pr-str deep))]])
       (judge-rows crop args local rem)
       (when (= crop :python) (python-rows args local rem))
-      (when (= crop :haskell) (haskell-rows args local rem)))))
+      (when (= crop :haskell) (haskell-rows root args local rem)))))
 
 (defn check [^String root]
   (let [rows (concat (samples root) (mapcat #(crop-rows root %) (keys crop-samples)) (controls))
@@ -798,6 +855,33 @@
                           :args (into (vec (remove str/blank? (str/split (or cargs "") #"\s+")))
                                       ["-iquote" (str (.getParent (java.io.File. ^String path)))])}}))))
 
+(defn- sums-digest
+  "The SHA-256 (hex) of `sha256sum`'s lines of the files, \"SHA256  NAME\\n\" one a [NAME FILE] in the order given: a corpus's
+  :digest (bin/hsi's files_measure, tools/pydump/corpus.py count; queue 787c, the review's M2)."
+  ^String [pairs]
+  (enc/hex (apply enc/sha256 (for [[^String n ^java.io.File f] pairs]
+                               (str (enc/hex (enc/sha256 (java.nio.file.Files/readAllBytes (.toPath f)))) "  " n "\n")))))
+
+(defn- digest-check!
+  "Refuses a corpus whose files' digest (sums-digest of PAIRS) is not its recorded one (queue 787c, the review's M2: a tree of
+  the same count and other content is not the corpus)."
+  [^String id ^String where ^String recorded ^String file pairs]
+  (when-not recorded
+    (throw (ex-info (str "attach corpus: " id " has no :digest (" file ")") {})))
+  (let [d (sums-digest pairs)]
+    (when-not (= d recorded)
+      (throw (ex-info (str "attach corpus: " id " under " where ": its files' digest " d " is not its :digest " recorded " (" file ")") {})))))
+
+(defn- checkouts
+  "The checkout at root and the main checkout it may be a worktree of (git rev-parse --git-common-dir's parent; queue 787c, the
+  review's L3), canonical paths."
+  [^String root]
+  (let [main (try (let [p (.start (ProcessBuilder. ^java.util.List ["git" "-C" root "rev-parse" "--path-format=absolute" "--git-common-dir"]))
+                        out (str/trim (String. (.readAllBytes (.getInputStream p)) "UTF-8"))]
+                    (when (and (zero? (.waitFor p)) (seq out)) (.getParent (java.io.File. ^String out))))
+                  (catch Exception _ nil))]
+    (distinct (for [c (cons root (when main [main]))] (.getCanonicalPath (java.io.File. ^String c))))))
+
 (defn- py-items
   "Python's corpora (queue 786), comma-separated CORPUS or CORPUS@ROOT: each corpus of test/python/corpora.edn by its id, its
   :where's paths less its :exclude under ROOT (its pin's extracted root, CPython's tarball's or the site-packages apks') or
@@ -805,8 +889,10 @@
   tools/pydump/corpus.py selects them (C locale order, bytes), the root normalized and each path relativized against it; each
   read natively in mode :full, under that relative path, as the round trip's level 4 reads them (corpus judges the two values,
   not a print). A root that is not a directory, or a selection whose count is not the corpus's :files, is refused before any
-  read (queue 786's review, M1: a root with a trailing slash cut every path's first character, a missing one read nothing).
-  The id CORPUS/REL; a file in two corpora (language-core in lib-test) read once, under its first corpus."
+  read (queue 786's review, M1: a root with a trailing slash cut every path's first character, a missing one read nothing), or
+  whose digest is not its :digest (tools/pydump/corpus.py count's: the sha256sum lines of the relative paths, in that order;
+  queue 787c, the review's M2), and an @ROOT for a corpus of the checkout's (queue 787c, L6: ignored before). The id
+  CORPUS/REL, the item's :corpus CORPUS; a file in two corpora (language-core in lib-test) read once, under its first corpus."
   [^String root ^String spec]
   (let [corpora (:corpora (read-string (slurp (str root "/test/python/corpora.edn"))))
         seen (java.util.HashSet.)
@@ -822,6 +908,8 @@
                :let [[id dir] (str/split c #"@" 2)
                      cp (or (first (filter #(= (keyword id) (:id %)) corpora)) (throw (ex-info (str "attach corpus: no Python corpus " id) {})))
                      w (:where cp)
+                     _ (when (and (:root w) dir)
+                         (throw (ex-info (str "attach corpus: " id " is the checkout's " (:root w) ", not under @" dir) {})))
                      bdir (if (:root w) (str root "/" (:root w)) (or dir (throw (ex-info (str "attach corpus: " id " needs @ROOT, its pin's root") {}))))
                      bpath (.normalize (.toAbsolutePath (.toPath (java.io.File. ^String bdir))))
                      base (.toString bpath)
@@ -839,11 +927,12 @@
                      sel (sort by-bytes (distinct rels))
                      _ (when-not (= (count sel) (:files cp))
                          (throw (ex-info (str "attach corpus: " id " under " bdir " selects " (count sel) " files, not its :files "
-                                              (:files cp) " (test/python/corpora.edn)") {})))]
+                                              (:files cp) " (test/python/corpora.edn)") {})))
+                     _ (digest-check! id bdir (:digest cp) "test/python/corpora.edn" (for [r sel] [r (java.io.File. (str base "/" r))]))]
                r sel
                :let [path (str base "/" r)]
                :when (.add seen path)]
-           {:id (str id "/" r) :args {:path path :main r :full true}}))))
+           {:id (str id "/" r) :corpus id :args {:path path :main r :full true}}))))
 
 (defn- class-items
   "The class files of each source (comma-separated): a directory's (every .class under it, by sorted path) or a jar's (every
@@ -872,13 +961,14 @@
 (defn- hs-place
   "bin/repr-haskell's native_place_inputs for the attached reads (queue 787): the installation's configure products (INST/configured)
   and the plan's .hsc modules' hsc2hs outputs (INST/hsc/PKG/X.hs) put into the extracted tree SRC, where Cabal's build makes them,
-  a file copied when it is absent or differs; SRC must not be the checkout's own tree (only its .tmp/), so that no tracked file is
-  written."
+  a file copied when it is absent or differs; SRC must not be a checkout's own tree (only its .tmp/), the checkout's nor the
+  main checkout's whose worktree it is (queue 787c, the review's L3: checkouts), so that no tracked file is written. Its caller
+  has found the plan's files there first."
   [^String root ^String src ^String inst plan]
-  (let [rt (str (.getCanonicalPath (java.io.File. root)) "/")
-        sc (str (.getCanonicalPath (java.io.File. src)) "/")]
-    (when (and (str/starts-with? sc rt) (not (str/starts-with? sc (str rt ".tmp/"))))
-      (throw (ex-info (str "attach corpus: " src " is the checkout's tree, not an extracted corpus under .tmp/") {})))
+  (let [sc (str (.getCanonicalPath (java.io.File. src)) "/")]
+    (doseq [c (checkouts root) :let [rt (str c "/")]]
+      (when (and (str/starts-with? sc rt) (not (str/starts-with? sc (str rt ".tmp/"))))
+        (throw (ex-info (str "attach corpus: " src " is the checkout " c "'s tree, not an extracted corpus under .tmp/") {}))))
     (let [put (fn [^java.io.File from ^java.io.File to]
                 (let [b (java.nio.file.Files/readAllBytes (.toPath from))]
                   (when-not (and (.isFile to) (java.util.Arrays/equals b (java.nio.file.Files/readAllBytes (.toPath to))))
@@ -903,21 +993,24 @@
 (defn- hs-items
   "Haskell's corpora (queue 787), comma-separated CORPUS or CORPUS@ROOT, each read natively in mode :full (the round trip's text
   level's read) with the GHC installation ARBACE_HASKELL_INST names (default the checkout's .tmp/repr-haskell/target/derived,
-  bin/repr-haskell target derive's; a directory, refused otherwise). ghc-9.14.1, repr/haskell's corpus
-  (test/haskell/corpus-ghc-9.14.1.edn): its packages' modules, .hsc modules and boot files as bin/repr-haskell corpus list plans
-  them, each under its package's flags ($libdir the installation's, $repo the checkout), its .hsc modules' hsc2hs records from
-  INST/hsc/PKG, under ROOT, the extracted tarball (default the checkout's .tmp/repr-haskell/corpus/ghc-9.14.1), the installation's
-  products placed first (hs-place); the id PKG/FILE, as the round trip's records name them. Or a corpus of
-  test/haskell/eval-corpora.edn with :files (samples and synthetic, the checkout's; testsuite, nofib, ROOT the pin's tree): its
-  measured directories under ROOT (hs-measured), the files its :select globs name, sorted by UTF-8 bytes, each read in its directory under GHC's
-  default flags (GHC2021); the id CORPUS/REL. Refused before any read: a ROOT that is not a directory, a selection whose count
-  is not the corpus's (the plan's, or :files), a planned file that is not there; paths taken by relativize. A file in two
-  corpora read once, under its first."
+  bin/repr-haskell target derive's; hs-installation: its LIBDIR and its settings there, refused otherwise, queue 787c).
+  ghc-9.14.1, repr/haskell's corpus (test/haskell/corpus-ghc-9.14.1.edn): its packages' modules, .hsc modules and boot files as
+  bin/repr-haskell corpus list plans them, each under its package's flags ($libdir the installation's, $repo the checkout), its
+  .hsc modules' hsc2hs records from INST/hsc/PKG, under ROOT, the extracted tarball (default the checkout's
+  .tmp/repr-haskell/corpus/ghc-9.14.1, its extraction's marker ROOT/../ghc-9.14.1.extracted naming the corpus's :tarball
+  :sha256, as bin/repr-haskell's corpus_fetch writes it), the installation's products placed first (hs-place); the id
+  PKG/FILE, as the round trip's records name them. Or a corpus of test/haskell/eval-corpora.edn with :files (samples and
+  synthetic, the checkout's, no @ROOT; testsuite, nofib, ROOT the pin's tree): its measured directories under ROOT
+  (hs-measured), the files its :select globs name, sorted by UTF-8 bytes, their count its :files and their digest its
+  :digest (bin/hsi's files_measure: the sha256sum lines of ./PATH, PATH relative to the measured directory); each read in its
+  directory under GHC's default flags (GHC2021); the id CORPUS/REL. Refused before any read: an installation without its
+  settings, a ROOT that is not a directory, a selection whose count, digest or marker is not the corpus's, a planned file that
+  is not there (the plan's modules before anything is placed, its .hsc modules' outputs after; queue 787c, the review's L3);
+  paths taken by relativize. Each item names its :corpus (the thrown reads' bound, corpus). A file in two corpora read once,
+  under its first."
   [^String root ^String spec]
-  (let [inst (or (System/getenv "ARBACE_HASKELL_INST") (str root "/.tmp/repr-haskell/target/derived"))
-        _ (when-not (.isDirectory (java.io.File. ^String inst))
-            (throw (ex-info (str "attach corpus: the GHC installation " inst " is not a directory (bin/repr-haskell target derive)") {})))
-        inst (.getCanonicalPath (java.io.File. ^String inst))
+  (let [[inst why] (hs-installation root)
+        _ (when-not inst (throw (ex-info (str "attach corpus: " why) {})))
         libdir (str/trim (slurp (str inst "/LIBDIR")))
         evals (:corpora (read-string (slurp (str root "/test/haskell/eval-corpora.edn"))))
         seen (java.util.HashSet.)
@@ -925,7 +1018,12 @@
                  (let [f (.getCanonicalFile (java.io.File. d))]
                    (when-not (.isDirectory f) (throw (ex-info (str "attach corpus: " d " is not a directory") {})))
                    f))
-        glob (fn [^String g] (re-pattern (str "^" (str/replace (str/replace g "." "\\.") "*" ".*") "$")))]
+        glob (fn [^String g] (re-pattern (str "^" (str/replace (str/replace g "." "\\.") "*" ".*") "$")))
+        missing (fn [xs] (remove #(.isFile (java.io.File. ^String (:read %))) xs))
+        gone! (fn [id ^java.io.File src xs n]
+                (when (seq xs)
+                  (throw (ex-info (str "attach corpus: " id " under " (.getPath src) ": " (count xs) " of " n
+                                       " planned files are not there (the first " (:read (first xs)) ")") {}))))]
     (vec (for [c (str/split spec #",")
                :let [[id dir] (str/split c #"@" 2)
                      plan-file (java.io.File. (str root "/test/haskell/corpus-" id ".edn"))
@@ -935,33 +1033,39 @@
                        (.isFile plan-file)
                        (let [cp (read-string (slurp plan-file))
                              ^java.io.File src (dir-of (or dir (str root "/.tmp/repr-haskell/corpus/" id)))
+                             tb (:tarball cp)
+                             mk (java.io.File. (.getParentFile src) (str (:root tb) ".extracted"))
+                             _ (when-not (and (.isFile mk) (str/starts-with? (slurp mk) (str (:sha256 tb) " ")))
+                                 (throw (ex-info (str "attach corpus: " id " under " (.getPath src) ": its marker " (.getPath mk)
+                                                      " does not name the tarball " (:sha256 tb) " (bin/repr-haskell's corpus_fetch)") {})))
                              x (fn [^String t] (-> t (str/replace "$libdir" libdir) (str/replace "$repo" root)))
                              plan (for [p (:packages cp)]
                                     {:name (:name p) :dir (:dir p)
                                      :flags (mapv x (concat [(str "-X" (:language p))] (map #(str "-X" %) (:extensions p)) ["-haddock"] (:ghc-flags p)))
                                      :files (mapv #(if (vector? %) (second %) %) (concat (:modules p) (:hsc p) (:boot p)))})
-                             _ (hs-place root (.getPath src) inst plan)
                              its (vec (for [{:keys [name dir flags files]} plan
                                             ^String f files
                                             :let [hsp (java.io.File. (str inst "/hsc/" name))]]
                                         {:id (str name "/" (if (str/ends-with? f ".hsc") (subs f 0 (dec (count f))) f))
+                                         :corpus id
                                          :args (cond-> {:path (str (.getPath src) "/" dir "/" f) :file f :flags flags :inst inst :full true}
                                                  (.isDirectory hsp) (assoc :hspp (.getPath hsp)))
-                                         :read (let [p (str (.getPath src) "/" dir "/" f)] (if (str/ends-with? p ".hsc") (subs p 0 (dec (count p))) p))}))
-                             gone (remove #(.isFile (java.io.File. ^String (:read %))) its)]
-                         (when (seq gone)
-                           (throw (ex-info (str "attach corpus: " id " under " (.getPath src) ": " (count gone) " of " (count its)
-                                                " planned files are not there (the first " (:read (first gone)) ")") {})))
+                                         :read (let [p (str (.getPath src) "/" dir "/" f)] (if (str/ends-with? p ".hsc") (subs p 0 (dec (count p))) p))}))]
+                         (gone! id src (missing (remove #(str/ends-with? (:path (:args %)) ".hsc") its)) (count its))
+                         (hs-place root (.getPath src) inst plan)
+                         (gone! id src (missing its) (count its))
                          its)
                        (and ev (:files ev))
                        (let [w (:where ev)
+                             _ (when (and (:root w) dir)
+                                 (throw (ex-info (str "attach corpus: " id " is the checkout's " (:root w) ", not under @" dir) {})))
                              ^java.io.File base (dir-of (if (:root w) (str root "/" (:root w))
                                                             (or dir (throw (ex-info (str "attach corpus: " id " needs @ROOT, its pin's tree") {})))))
                              bp (.toPath base)
                              pats (map glob (:select w))
+                             [mdir] (hs-measured (keyword id) ["."])
                              rels (sort utf8-order
-                                        (distinct (for [^String p (hs-measured (keyword id) ["."])
-                                                        ^java.io.File g (file-seq (java.io.File. base p))
+                                        (distinct (for [^java.io.File g (file-seq (java.io.File. base ^String mdir))
                                                         :when (and (.isFile g) (some #(re-find % (.getName g)) pats))
                                                         :let [r (.toString (.relativize bp (.toPath (.getCanonicalFile g))))]
                                                         :when (not (str/starts-with? r ".git/"))]
@@ -969,8 +1073,11 @@
                          (when-not (= (count rels) (:files ev))
                            (throw (ex-info (str "attach corpus: " id " under " (.getPath base) " selects " (count rels) " files, not its :files "
                                                 (:files ev) " (test/haskell/eval-corpora.edn)") {})))
+                         (digest-check! id (.getPath base) (:digest ev) "test/haskell/eval-corpora.edn"
+                                        (for [^String r rels]
+                                          [(str "./" (if (= mdir ".") r (subs r (inc (count mdir))))) (java.io.File. base r)]))
                          (vec (for [r rels :let [p (str (.getPath base) "/" r)]]
-                                {:id (str id "/" r) :args {:path p :flags [] :inst inst :full true} :read p})))
+                                {:id (str id "/" r) :corpus id :args {:path p :flags [] :inst inst :full true} :read p})))
                        :else (throw (ex-info (str "attach corpus: no Haskell corpus " id " (test/haskell/corpus-" id ".edn, or eval-corpora.edn's with :files)") {})))]
                it its
                :when (.add seen (:read it))]
@@ -986,7 +1093,14 @@
                         :when (and (.isFile f) (str/ends-with? (.getName f) ".wast"))] (rel f)))]
     (vec (for [f (concat root-ws sub)] {:id (str "testsuite/" f) :args {:verb :read-wast :path (str dir "/" f)}}))))
 
-(defn corpus [^String root crop ^String spec ^String mode step]
+(defn corpus
+  "A read corpus run (§17.8): each item read in process, attached or both ways, judged (both) by same. It fails (queue 787c, the
+  review's H1) on any item judged not the same or not read (an attachment's failure); when no item gives a value to judge (all
+  thrown, or none selected); when a corpus's reads thrown (both ways alike, or on the one side read) are more than its bound
+  in test/core/attach-thrown.edn (the crop's corpus by the item's :corpus, else its id's first name; a corpus not there, none);
+  and on a value with :misread (the reader's own check that its forms file reads back as its forms, Haskell's), named and
+  counted apart, never the same (the review's L1)."
+  [^String root crop ^String spec ^String mode step]
   (let [items (cond (str/starts-with? spec "torture:") (torture-items (subs spec 8))
                     (= spec "musl") (musl-items root)
                     ;; a list written by mode list: one item a line, {:id :args}
@@ -1008,9 +1122,11 @@
             (doseq [it items] (println (pr-str (assoc it :args (args-of it)))))
             (flush) (shutdown-agents) (System/exit 0))
         kinds (atom (sorted-map))
-        kind-of (fn [v] (cond (and (map? v) (:error v)) :error (and (map? v) (:forms v)) :forms (and (map? v) (:refused v)) :refused
+        kind-of (fn [v] (cond (and (map? v) (:misread v)) :misread (and (map? v) (:error v)) :error (and (map? v) (:forms v)) :forms (and (map? v) (:refused v)) :refused
                               (and (map? v) (:custom v)) :custom (vector? v) (first v) :else :other))
-        thrown-both (atom 0) nforms (atom 0) tl (atom 0) tr (atom 0) tv (atom 0) bad (atom 0) restarts (atom 0) start (atom nil) server-hwm (atom 0) bytes (atom 0)
+        thrown-both (atom 0) nthrown (atom {}) misread (atom 0) nforms (atom 0) tl (atom 0) tr (atom 0) tv (atom 0) bad (atom 0) restarts (atom 0) start (atom nil) server-hwm (atom 0) bytes (atom 0)
+        bounds (get (read-string (slurp (str root "/test/core/attach-thrown.edn"))) crop {})
+        corpus-of (fn [it] (or (:corpus it) (first (str/split (str (:id it)) #"/"))))
         attach! (fn [] (let [h (at/attach crop)] (when (nil? @start) (reset! start (:start-ms h))) h))
         ;; the in-process reader loaded before the first read, its time the in-process path's start-up (the server's is its hello)
         load-ms (when loc? (let [t0 (System/nanoTime)] (requiring-resolve (at/local-readers crop)) (ms t0)))
@@ -1035,24 +1151,42 @@
             why (cond (and (vector? b) (= :attach (first b))) (str "attachment: " (nth b 2))
                       both? (same crop a b))]
         (when why (swap! bad inc) (println (str "   FAIL " (:id it) ": " why)))
-        ;; (queue 786's review, M1: a read that throws both ways alike is reported apart, not counted the same: no value judged)
-        (when (and both? (not why) (vector? a) (= :thrown (first a)))
-          (swap! thrown-both inc)
-          ;; (queue 787: each named with its message, the evidence of its class)
-          (println (str "   THROWN " (:id it) ": " (let [m (str (second a))] (subs m 0 (min 300 (count m)))))))))
+        ;; (queue 786's review, M1: a read that throws both ways alike is reported apart, not counted the same: no value judged;
+        ;; queue 787c: one side's too, and each counted against its corpus's bound)
+        (let [v (if both? a (if rem? b a))
+              cut (fn [m] (let [m (str m)] (subs m 0 (min 300 (count m)))))]
+          (when (and (not why) (vector? v) (= :thrown (first v)))
+            (when both? (swap! thrown-both inc))
+            (swap! nthrown update (corpus-of it) (fnil inc 0))
+            ;; (queue 787: each named with its message, the evidence of its class)
+            (println (str "   THROWN " (:id it) ": " (cut (second v)))))
+          ;; (queue 787c, the review's L1: a value whose forms file does not read back as its forms, named, counted apart)
+          (when (and (not why) (map? v) (:misread v))
+            (swap! misread inc)
+            (println (str "   MISREAD " (:id it) ": " (cut (:misread v))))))))
     (when rem? (when-let [p (:pid (get @at/attachments crop))] (swap! server-hwm max (or (vm-hwm p) 0))) (at/detach crop))
     (let [n (count items) wall (ms t00)
+          nthr (reduce + 0 (vals @nthrown))
+          judged (- n (long @bad) nthr (long @misread))
+          over (for [[k c] (sort-by key @nthrown) :let [b (get bounds k 0)] :when (> (long c) (long b))] [k c b])
           fps (fn [t] (if (pos? (long t)) (format "%.1f" (/ (* 1000.0 n) (double t))) "-"))]
       (println (str "core.attach corpus " (name crop) " " spec " every " step ": " n " items, mode " mode
                     " (" (str/join ", " (for [[k c] @kinds] (str c " " (name k)))) "; " @nforms " forms)"
-                    (when both? (str ", " (- n @bad @thrown-both) " the same both ways, " @thrown-both " thrown both ways alike (not judged), " @bad " not"))
+                    (when both? (str ", " judged " the same both ways, " @thrown-both " thrown both ways alike (not judged), " @bad " not"))
                     (when (and rem? (not both?)) (str ", " @bad " failed"))
+                    (when-not both? (str ", " nthr " thrown"))
+                    (when (pos? (long @misread)) (str ", " @misread " misread (not judged)"))
                     (when loc? (str "; in process " @tl " ms (" (fps @tl) " a second), the reader's load " load-ms " ms"))
                     (when rem? (str "; attached " @tr " ms (" (fps @tr) " a second; the server's reader " (quot (long @tv) 1000)
                                     " ms of it, the rest the messages' encoding, the pipe and their decoding), the server's start-up " @start " ms, "
                                     @restarts " re-attached, the server's peak " (quot (long @server-hwm) 1024) " MiB"))
                     "; this process's peak " (quot (long (or (vm-hwm "self") 0)) 1024) " MiB; " wall " ms"))
-      (zero? (long @bad)))))
+      ;; (queue 787c, the review's H1: a run that judges nothing, or whose thrown reads pass their bound, fails)
+      (doseq [[k c b] over]
+        (println (str "   BOUND " (name crop) " " k ": " c " reads thrown, more than its bound " b " (test/core/attach-thrown.edn)")))
+      (when-not (pos? judged)
+        (println (str "   NOTHING JUDGED: of " n " items none gave a value " (if both? "both ways" "read"))))
+      (and (zero? (long @bad)) (pos? judged) (empty? over) (zero? (long @misread))))))
 
 (defn main [& args]
   (let [root (at/root)
