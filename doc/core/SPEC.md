@@ -4200,6 +4200,13 @@ Go primitive's callback keeps si's own rule (resumed at top level past the stale
 behaviour, Scheme's call/cc, unchanged. A kill runs no after region (as before; a coroutine killed holds no frames anyone
 can reach).
 
+**No host python3 at check time** (the fourth merge rehearsal, queue 774; CLAUDE.md's crops' contract): managed-sample's
+units are `tools/oneshot/gen_core.ae`'s, gen-core.py ported to Arbace and run on stage 0 (one run for every unit), byte
+for byte gen-core.py's on each input the step uses and on the probes' kinds (27 of 27, 12:32:31Z); the controls' mutations
+are bash's (the same bytes as the Python's). `test/gate/managed-sample-nopython-test.bash` (bin/gate-tests) puts a
+recording `python3` stand-in first on PATH and requires `managed-sample --units-only` to make every unit with no call;
+at ff863a3c6 it fails (7 calls before the stand-in's status 99 stops the chains; 27 calls with the real python3).
+
 **The compiled route's places.** The compiled route is not built (§19.3): its driver is to be coro.ae's design (§19.8,
 "Where"), so HIGH 1's fix is a rule for it: when CR12's AOT lowers a one-shot capture, the driver's path for a panic out of
 a coroutine must carry the coroutine's wind list (or run its afters) before the panic goes on, as

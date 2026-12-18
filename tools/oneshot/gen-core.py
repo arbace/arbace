@@ -17,6 +17,9 @@
 #   gen-core.py lastco N        a one-shot region's N-slot value dropped: no ended coroutine holds it (queue 748)
 #   gen-core.py passthru N      N generators an abort to an outer one-shot prompt passes through: killed with it (queue 748)
 #
+# tools/oneshot/gen_core.ae is this generator on Arbace (queue 748), its units byte for byte these: bin/core-kernel
+# managed-sample runs it, since the gate's steps run no host python3 at check time; a change to one is a change to both.
+#
 # The unit prints "T wall_us cpu_ms count" for the timed part, and calls probe-measure (tools/oneshot/probe.go's primitive) where
 # the heap is measured.
 import sys
