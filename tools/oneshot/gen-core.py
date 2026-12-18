@@ -11,6 +11,11 @@
 #   gen-core.py pool            the pool's control (queue 711): a continuation of an ended region resumed after its worker
 #                               was reused must trap
 #   gen-core.py ... --depth D   each generator calls D nested non-tail frames before it starts yielding
+#   gen-core.py grid [NAME]     queue 748's differential grid: the names, or one shape's unit (test/core/kernel/oneshot-grid.txt)
+#   gen-core.py poolmax N       N generators suspended at once, then each ended, twice: the pool's 64 (queue 748)
+#   gen-core.py killpool N      N handlers left by an abort with nothing pending: each kill's worker pooled (queue 748)
+#   gen-core.py lastco N        a one-shot region's N-slot value dropped: no ended coroutine holds it (queue 748)
+#   gen-core.py passthru N      N generators an abort to an outer one-shot prompt passes through: killed with it (queue 748)
 #
 # The unit prints "T wall_us cpu_ms count" for the timed part, and calls probe-measure (tools/oneshot/probe.go's primitive) where
 # the heap is measured.
@@ -385,6 +390,385 @@ def unit_rr(n, rounds, depth):
     return ops
 
 
+# --- queue 748's differential grid (gen-core.py grid NAME): every one-shot shape, run on the heap frames and on the
+# coroutines (bin/lib/core/managed-sample compares the two; test/core/kernel/oneshot-grid.txt holds each shape's outputs).
+# Each unit prints one line and ends with %o7.
+
+_n = [0]
+
+
+def u(p):
+    _n[0] += 1
+    return f"%{p}{_n[0]}"
+
+
+def gprims():
+    return [
+        prim("%display", "display", [1, 2, "n"]),
+        prim("%newline", "newline", [0, 1, "n"]),
+        prim("%plus", "+", [0, -1, "2n"]),
+        prim("%lt", "<", [2, -1, "2n"]),
+        prim("%cons", "cons", [2, 2, "n"]),
+        prim("%callcc", "call-with-current-continuation", [1, 1, "n"]),
+        prim("%weh", "with-exception-handler", [2, 2, "n"]),
+        prim("%raise", "raise", [1, 1, "n"]),
+        prim("%sort", "list-sort", [2, 2, "n"]),
+        const("%zero", "0"),
+        const("%one", "1"),
+        const("%two", "2"),
+        const("%hundred", "100"),
+    ]
+
+
+def yield_cl(tag="gen"):
+    return closure("%yield", ["%v"], [
+        op(["%sent"], "dc.capture", [], [block(["%k"], [
+            op([], "dc.abort", [], [block([], [
+                op(["%p"], "obj.new", ["%k", "%v"], attrs={"class": "yielded"}),
+                op([], "scf.yield", ["%p"]),
+            ])], {"tag": tag}),
+        ])], {"shots": ":one", "tag": tag}),
+        op([], "core.return", ["%sent"]),
+    ])
+
+
+def dummy_capture(tag):
+    # a closure never called whose capture puts TAG among the one-shot tags (the coroutines' with --one-shot coro)
+    k = u("dk")
+    return closure(u("dummy"), [], [
+        op([u("dv")], "dc.capture", [], [block([k], [op([], "scf.yield", [k])])], {"shots": ":one", "tag": tag}),
+        op([u("dr")], "core.undef", []),
+        op([], "core.return", [f"%dr{_n[0]}"]),
+    ])
+
+
+def say(text):
+    c, r = u("s"), u("sd")
+    return [const(c, q(text)), call(r, "%display", [c])]
+
+
+def show(v):
+    return [call(u("sh"), "%display", [v])]
+
+
+def undef_ret():
+    x = u("ud")
+    return [op([x], "core.undef", []), op([], "core.return", [x])]
+
+
+def wind(res, body_ops, after_ops):
+    a = u("wa")
+    return op([res], "dc.wind", [], [block([], undef_ret()), block([], body_ops),
+                                     block([], after_ops + [op([a], "core.undef", []), op([], "core.return", [a])])])
+
+
+def abort_with(tag, ops_value, v):
+    return op([], "dc.abort", [], [block([], ops_value + [op([], "scf.yield", [v])])], {"tag": tag})
+
+
+def gen_next(res, r):
+    kk, uu, x = u("kk"), u("uu"), u("x")
+    return [op([kk], "obj.get", [r], attrs={"field": 0}), op([uu], "core.undef", []),
+            op([res], "dc.prompt", [], [block([], [op([x], "dc.resume", [kk, uu], attrs={"tail": True}),
+                                                   op([], "scf.yield", [x])])], {"tag": "gen"})]
+
+
+def end(ops):
+    return ops + [call("%o7", "%newline", [])]
+
+
+def grid_try_wind():
+    # HIGH 1: a generator's region left by an abort to a try prompt (a tag no capture takes) after a resume: its wind's
+    # after runs (finally), then the handler
+    b = u("boom")
+    ops = gprims() + [yield_cl(),
+        op(["%first"], "dc.prompt", [], [block([], [
+            wind("%w", [call("%y1", "%yield", ["%one"]), abort_with("exn", [const(b, q("boom"))], b)], say("cleanup ")),
+            op([], "scf.yield", ["%w"])])], {"tag": "gen"}),
+        op(["%r"], "dc.prompt", [], [block([], gen_next("%x", "%first") + [op([], "scf.yield", ["%x"])])], {"tag": "exn"}),
+    ] + show("%r") + say(" caught")
+    return end(ops)
+
+
+def grid_try_wind0():
+    # HIGH 1, the region's first run: the abort leaves the generator before its first yield
+    b = u("boom")
+    ops = gprims() + [yield_cl(),
+        op(["%r"], "dc.prompt", [], [block([], [
+            op(["%g"], "dc.prompt", [], [block([], [
+                wind("%w", [abort_with("exn", [const(b, q("boom0"))], b)], say("cleanup ")),
+                op([], "scf.yield", ["%w"])])], {"tag": "gen"}),
+            op([], "scf.yield", ["%g"])])], {"tag": "exn"}),
+    ] + show("%r") + say(" caught")
+    return end(ops)
+
+
+def grid_guard():
+    # HIGH 1 through si: guard's shape (call/cc around with-exception-handler, the handler escaping), the generator raising
+    b = u("boom")
+    ops = gprims() + [yield_cl(),
+        op(["%E"], "place.cell", [], attrs={"unassigned": True}),
+        op(["%first"], "dc.prompt", [], [block([], [
+            wind("%w", [call("%y1", "%yield", ["%one"]), const(b, q("boom")), call("%rz", "%raise", [b]),
+                        op([], "core.return", ["%rz"])], say("cleanup ")),
+            op([], "scf.yield", ["%w"])])], {"tag": "gen"}),
+        closure("%handler", ["%e"], [op(["%esc"], "place.cell-get", ["%E"]), call("%hz", "%esc", ["%e"], tail=True),
+                                     op([], "core.return", ["%hz"])]),
+        closure("%thunk", [], gen_next("%tx", "%first") + [op([], "core.return", ["%tx"])]),
+        closure("%body", ["%k0"], [op(["%es"], "place.cell-set", ["%E", "%k0"]),
+                                   call("%bz", "%weh", ["%handler", "%thunk"], tail=True), op([], "core.return", ["%bz"])]),
+        call("%r", "%callcc", ["%body"]),
+    ] + show("%r")
+    return end(ops)
+
+
+def grid_callcc():
+    # HIGH 1 through si: a call/cc escape out of a resumed generator
+    o = u("out")
+    ops = gprims() + [yield_cl(),
+        op(["%E"], "place.cell", [], attrs={"unassigned": True}),
+        op(["%first"], "dc.prompt", [], [block([], [
+            wind("%w", [call("%y1", "%yield", ["%one"]), op(["%esc"], "place.cell-get", ["%E"]), const(o, q("out")),
+                        call("%ez", "%esc", [o]), op([], "core.return", ["%ez"])], say("cleanup ")),
+            op([], "scf.yield", ["%w"])])], {"tag": "gen"}),
+        closure("%body", ["%k0"], [op(["%es"], "place.cell-set", ["%E", "%k0"])] + gen_next("%bx", "%first") +
+                [op([], "core.return", ["%bx"])]),
+        call("%r", "%callcc", ["%body"]),
+    ] + show("%r")
+    return end(ops)
+
+
+def grid_inregion():
+    # MEDIUM 2: §19.3's linear shape (a handler that does not unwind): %k resumed in its capture's own region
+    ops = gprims() + [
+        op(["%r"], "dc.prompt", [], [block([], [
+            op(["%c"], "dc.capture", [], [block(["%k"], [op(["%x"], "dc.resume", ["%k", "%one"], attrs={"tail": True}),
+                                                         op([], "scf.yield", ["%x"])])], {"shots": ":one", "tag": "t"}),
+            call("%d", "%plus", ["%c", "%one"]),
+            op([], "scf.yield", ["%d"])])], {"tag": "t"}),
+    ] + show("%r")
+    return end(ops)
+
+
+def grid_inregion_heap_prompt():
+    # MEDIUM 2 with a heap prompt ("u", no capture) between the capture and its prompt
+    ten = u("ten")
+    ops = gprims() + [const(ten, "10"),
+        op(["%r"], "dc.prompt", [], [block([], [
+            op(["%i"], "dc.prompt", [], [block([], [
+                op(["%c"], "dc.capture", [], [block(["%k"], [op(["%x"], "dc.resume", ["%k", "%one"], attrs={"tail": True}),
+                                                             op([], "scf.yield", ["%x"])])], {"shots": ":one", "tag": "t"}),
+                call("%d", "%plus", ["%c", "%one"]),
+                op([], "scf.yield", ["%d"])])], {"tag": "u"}),
+            call("%e", "%plus", ["%i", ten]),
+            op([], "scf.yield", ["%e"])])], {"tag": "t"}),
+    ] + show("%r")
+    return end(ops)
+
+
+def grid_inregion_nested():
+    # MEDIUM 2 across another one-shot prompt ("u", a one-shot tag too): the continuation spans u's region
+    ten = u("ten")
+    ops = gprims() + [const(ten, "10"), dummy_capture("u"),
+        op(["%r"], "dc.prompt", [], [block([], [
+            op(["%i"], "dc.prompt", [], [block([], [
+                op(["%c"], "dc.capture", [], [block(["%k"], [op(["%x"], "dc.resume", ["%k", "%one"], attrs={"tail": True}),
+                                                             op([], "scf.yield", ["%x"])])], {"shots": ":one", "tag": "t"}),
+                call("%d", "%plus", ["%c", "%one"]),
+                op([], "scf.yield", ["%d"])])], {"tag": "u"}),
+            call("%e", "%plus", ["%i", ten]),
+            op([], "scf.yield", ["%e"])])], {"tag": "t"}),
+    ] + show("%r")
+    return end(ops)
+
+
+def grid_sort():
+    # MEDIUM 3: a yield inside a Go primitive's callback (list-sort's comparator), the consumer iterating to the end
+    lst = u("lst")
+    ops = gprims() + [yield_cl(), const(lst, "(3 1 2)"),
+        closure("%cmp", ["%a", "%b"], [call("%pr", "%cons", ["%a", "%b"]), call("%cy", "%yield", ["%pr"]),
+                                       call("%cl", "%lt", ["%a", "%b"], tail=True), op([], "core.return", ["%cl"])]),
+        op(["%first"], "dc.prompt", [], [block([], [call("%sorted", "%sort", ["%cmp", lst]),
+                                                     op(["%fin"], "obj.new", ["%sorted"], attrs={"class": "end"}),
+                                                     op([], "scf.yield", ["%fin"])])], {"tag": "gen"}),
+        op(["%loopc"], "place.cell", [], attrs={"unassigned": True}),
+        closure("%loop", ["%rr"], [
+            op(["%is"], "obj.is", ["%rr"], attrs={"class": "yielded"}),
+            iff("%out", "%is", say("y") + gen_next("%r2", "%rr") + [
+                op(["%l"], "place.cell-get", ["%loopc"]), call("%lz", "%l", ["%r2"], tail=True), op([], "scf.yield", ["%lz"])],
+                [op(["%fv"], "obj.get", ["%rr"], attrs={"field": 0}), call("%fz", "%display", ["%fv"], tail=True),
+                 op([], "scf.yield", ["%fz"])]),
+            op([], "core.return", ["%out"])]),
+        op(["%ls"], "place.cell-set", ["%loopc", "%loop"]),
+        call("%run", "%loop", ["%first"]),
+    ]
+    return end(ops)
+
+
+def grid_late():
+    # CR7-OS7: a :one continuation resumed after its capture's region returned
+    ops = gprims() + [
+        op(["%C"], "place.cell", [], attrs={"unassigned": True}),
+        op(["%a"], "dc.prompt", [], [block([], [
+            op(["%s"], "dc.capture", [], [block(["%k"], [op(["%cs"], "place.cell-set", ["%C", "%k"]),
+                                                         op([], "scf.yield", ["%one"])])], {"shots": ":one", "tag": "gen"}),
+            op([], "scf.yield", ["%s"])])], {"tag": "gen"}),
+    ] + show("%a") + say(" ") + [
+        op(["%kl"], "place.cell-get", ["%C"]), op(["%ul"], "core.undef", []),
+        op(["%r"], "dc.prompt", [], [block([], [op(["%x"], "dc.resume", ["%kl", "%ul"], attrs={"tail": True}),
+                                                 op([], "scf.yield", ["%x"])])], {"tag": "gen"}),
+    ] + show("%r")
+    return end(ops)
+
+
+def grid_redrive():
+    # MEDIUM 4: b's continuation resumed to its end, then a's continuation, which spans b's region, resumed
+    ops = gprims() + [
+        op(["%C"], "place.cell", [], attrs={"unassigned": True}),
+        op(["%ka"], "dc.prompt", [], [block([], [
+            op(["%rb"], "dc.prompt", [], [block([], [
+                op(["%r"], "dc.capture", [], [block(["%kb"], [
+                    op(["%cs"], "place.cell-set", ["%C", "%kb"]),
+                    op(["%ra"], "dc.capture", [], [block(["%k"], [abort_with("a", [], "%k")])], {"shots": ":one", "tag": "a"}),
+                    op([], "scf.yield", ["%ra"])])], {"shots": ":one", "tag": "b"}),
+                call("%s", "%plus", ["%r", "%hundred"]),
+                op([], "scf.yield", ["%s"])])], {"tag": "b"}),
+            op([], "scf.yield", ["%rb"])])], {"tag": "a"}),
+        op(["%kb2"], "place.cell-get", ["%C"]),
+        op(["%x"], "dc.prompt", [], [block([], [op(["%x1"], "dc.resume", ["%kb2", "%one"], attrs={"tail": True}),
+                                                 op([], "scf.yield", ["%x1"])])], {"tag": "b"}),
+    ] + show("%x") + say(" ") + [
+        op(["%y"], "dc.prompt", [], [block([], [op(["%y1"], "dc.resume", ["%ka", "%two"], attrs={"tail": True}),
+                                                 op([], "scf.yield", ["%y1"])])], {"tag": "a"}),
+    ] + show("%y")
+    return end(ops)
+
+
+def grid_twice():
+    # an escaped :one continuation resumed twice: the trap on both
+    ops = gprims() + [yield_cl(),
+        op(["%first"], "dc.prompt", [], [block([], [call("%y1", "%yield", ["%one"]), op([], "scf.yield", ["%y1"])])],
+           {"tag": "gen"}),
+    ] + gen_next("%a", "%first") + show("%a") + gen_next("%b", "%first") + show("%b")
+    return end(ops)
+
+
+def grid_outer_abort():
+    # an abort with no capture to an outer one-shot prompt, from a resumed generator inside it: the generator's after runs
+    x = u("x")
+    ops = gprims() + [yield_cl(), dummy_capture("o"),
+        op(["%r"], "dc.prompt", [], [block([], [
+            op(["%g"], "dc.prompt", [], [block([], [
+                wind("%w", [call("%y1", "%yield", ["%one"]), abort_with("o", [const(x, q("x"))], x)], say("c")),
+                op([], "scf.yield", ["%w"])])], {"tag": "gen"}),
+        ] + gen_next("%gx", "%g") + [op([], "scf.yield", ["%gx"])])], {"tag": "o"}),
+    ] + show("%r")
+    return end(ops)
+
+
+def grid_effect():
+    # a handler that does not unwind, as an effect: perform captures :one to the handler's prompt and aborts with %k and the
+    # value; the handler resumes %k with the value doubled (OCaml's continue), twice
+    ops = gprims() + [
+        closure("%perform", ["%v"], [
+            op(["%pv"], "dc.capture", [], [block(["%k"], [
+                abort_with("eff", [op(["%pp"], "obj.new", ["%k", "%v"], attrs={"class": "op"})], "%pp")])],
+               {"shots": ":one", "tag": "eff"}),
+            op([], "core.return", ["%pv"])]),
+        op(["%hc"], "place.cell", [], attrs={"unassigned": True}),
+        closure("%handle", ["%res"], [
+            op(["%isop"], "obj.is", ["%res"], attrs={"class": "op"}),
+            iff("%ho", "%isop", [
+                op(["%hk"], "obj.get", ["%res"], attrs={"field": 0}), op(["%hv"], "obj.get", ["%res"], attrs={"field": 1}),
+                call("%h2", "%plus", ["%hv", "%hv"]),
+                op(["%hn"], "dc.prompt", [], [block([], [op(["%hx"], "dc.resume", ["%hk", "%h2"], attrs={"tail": True}),
+                                                          op([], "scf.yield", ["%hx"])])], {"tag": "eff"}),
+                op(["%hl"], "place.cell-get", ["%hc"]), call("%hz", "%hl", ["%hn"], tail=True), op([], "scf.yield", ["%hz"])],
+                [op([], "scf.yield", ["%res"])]),
+            op([], "core.return", ["%ho"])]),
+        op(["%hs"], "place.cell-set", ["%hc", "%handle"]),
+        op(["%r0"], "dc.prompt", [], [block([], [call("%p1", "%perform", ["%one"]), call("%p2", "%perform", ["%two"]),
+                                                  call("%ps", "%plus", ["%p1", "%p2"]), op([], "scf.yield", ["%ps"])])],
+           {"tag": "eff"}),
+        call("%r", "%handle", ["%r0"]),
+    ] + show("%r")
+    return end(ops)
+
+
+GRID = {"try-wind": grid_try_wind, "try-wind0": grid_try_wind0, "guard": grid_guard, "callcc": grid_callcc,
+        "inregion": grid_inregion, "inregion-heap-prompt": grid_inregion_heap_prompt, "inregion-nested": grid_inregion_nested,
+        "sort": grid_sort, "late": grid_late, "redrive": grid_redrive, "twice": grid_twice, "outer-abort": grid_outer_abort,
+        "effect": grid_effect}
+
+
+# --- queue 748's pool and kill units (managed-sample's rows; managedrun's measure prints goroutines= and workers=)
+
+def count_loop(name, n_const, body_ops):
+    # (name i): body_ops (which may read %i), then name (i+1) while i < N, as a tail self call; %i its parameter
+    c, l, z, i2, o = u("c"), u("l"), u("z"), u("i2"), u("o")
+    return [op([name + "c"], "place.cell", [], attrs={"unassigned": True}),
+            closure(name, ["%i"], [call(c, "%lt", ["%i", n_const]),
+                                   iff(o, c, body_ops + [call(i2, "%plus", ["%i", "%one"]),
+                                                         op([l], "place.cell-get", [name + "c"]),
+                                                         call(z, l, [i2], tail=True), op([], "scf.yield", [z])],
+                                       [op([], "scf.yield", ["%i"])]),
+                                   op([], "core.return", [o])]),
+            op([u("cs")], "place.cell-set", [name + "c", name])]
+
+
+def unit_poolmax(n):
+    # N generators suspended at once (each a worker), then each run to its end: the pool keeps 64 workers and stops the
+    # rest (measured: goroutines); then N more suspended at once: 64 of their workers the pool's (workers= counts the made)
+    ops = gprims() + [yield_cl(), prim("%pm", "probe-measure", [0, 0, "n"]), const("%N", str(n)),
+                      op(["%arr"], "obj.array-new", ["%N", "%zero"], attrs={"fill": True})]
+    g = u("g0")
+    mk = [op([g], "dc.prompt", [], [block([], [call(u("y"), "%yield", ["%one"]), op([], "scf.yield", ["%zero"])])],
+             {"tag": "gen"}), op([u("as")], "obj.array-set", ["%arr", "%i", g])]
+    r = u("r")
+    fin = [op([r], "obj.array-get", ["%arr", "%i"])] + gen_next(u("e"), r)
+    ops += count_loop("%mk", "%N", mk) + count_loop("%fin", "%N", fin)
+    ops += [call("%pm0", "%pm", []), call("%m1", "%mk", ["%zero"]), call("%f1", "%fin", ["%zero"]), call("%pm1", "%pm", []),
+            call("%m2", "%mk", ["%zero"]), call("%pm2", "%pm", []), call("%f2", "%fin", ["%zero"])]
+    return end(ops + show("%f2"))
+
+
+def unit_killpool(n):
+    # N handlers each left by an abort with nothing pending (an exception-like effect to a one-shot tag): each kills its
+    # coroutine; the killed region's worker goes back to the pool (workers= stays small)
+    x = u("x")
+    body = [op([u("h")], "dc.prompt", [], [block([], [abort_with("o", [], "%one")])], {"tag": "o"})]
+    ops = gprims() + [dummy_capture("o"), prim("%pm", "probe-measure", [0, 0, "n"]), const("%N", str(n))]
+    ops += count_loop("%lp", "%N", body)
+    ops += [call("%pm0", "%pm", []), call("%r", "%lp", ["%zero"]), call("%pm1", "%pm", [])]
+    return end(ops + show("%r"))
+
+
+def unit_passthru(n):
+    # N times: a generator inside a one-shot prompt "o", resumed, aborts to "o" with nothing pending: "o"'s coroutine is
+    # killed, and the generator's, which the abort passed through, with it (goroutines= stays flat)
+    x = u("x")
+    gq = u("gq")
+    body = [op([u("ro")], "dc.prompt", [], [block([], [
+        op([gq], "dc.prompt", [], [block([], [call(u("y"), "%yield", ["%one"]), abort_with("o", [], "%one")])], {"tag": "gen"}),
+    ] + gen_next(x, gq) + [op([], "scf.yield", [x])])], {"tag": "o"})]
+    ops = gprims() + [yield_cl(), dummy_capture("o"), prim("%pm", "probe-measure", [0, 0, "n"]), const("%N", str(n))]
+    ops += count_loop("%lp", "%N", body)
+    ops += [call("%pm0", "%pm", []), call("%r", "%lp", ["%zero"]), call("%pm1", "%pm", [])]
+    return end(ops + show("%r"))
+
+
+def unit_lastco(n):
+    # a one-shot prompt's region whose value is an N-slot array, called from a closure that keeps only its length: once the
+    # closure returned, nothing should hold the array (an ended coroutine kept as lastCo held its value: queue 748)
+    ops = gprims() + [yield_cl(), prim("%pm", "probe-measure", [0, 0, "n"]), const("%N", str(n)),
+        closure("%f", [], [
+            op(["%a"], "dc.prompt", [], [block([], [op(["%arr"], "obj.array-new", ["%N", "%zero"], attrs={"fill": True}),
+                                                     op([], "scf.yield", ["%arr"])])], {"tag": "gen"}),
+            op(["%al"], "obj.array-len", ["%a"]), op([], "core.return", ["%al"])]),
+        call("%pm0", "%pm", []), call("%r", "%f", []), call("%pm1", "%pm", [])]
+    return end(ops + show("%r"))
+
+
 def main():
     a = sys.argv[1:]
     depth = 0
@@ -405,6 +789,20 @@ def main():
         body = unit_pool()
     elif kind == "rr":
         body = unit_rr(int(a[1]), int(a[2]), depth)
+    elif kind == "poolmax":
+        body = unit_poolmax(int(a[1]))
+    elif kind == "killpool":
+        body = unit_killpool(int(a[1]))
+    elif kind == "lastco":
+        body = unit_lastco(int(a[1]))
+    elif kind == "passthru":
+        body = unit_passthru(int(a[1]))
+    elif kind == "grid":
+        if len(a) < 2:
+            print(" ".join(GRID))
+            return
+        body = GRID[a[1]]()
+        kind = "grid-" + a[1]
     else:
         sys.exit("kind?")
     body.append(op([], "scf.yield", ["%o7"] if kind != "mem" else ["%o9"]))

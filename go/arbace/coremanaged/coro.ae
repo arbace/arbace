@@ -78,8 +78,30 @@ the same coro), a pool that leaks one fiber's identity into the next: a negative
 
 (go/var ^{:tag (* coroReq) :doc "coroDone is the suspension a worker's region ends with.\n"} coroDone (addr (lit coroReq)))
 
+(go/var ^{:tag int :doc "WorkersMade counts the workers made (a pooled one reused is not counted): managed-sample's pool rows.\n"}
+  WorkersMade)
+
+(go/var ^{:tag (* coroIn) :doc "coroKill is the resume that unwinds a suspended coroutine (kill): its suspend panics coroKilled.\n"}
+  coroKill (addr (lit coroIn)))
+
+(go/var ^{:tag bool :doc "ControlDropWinds leaves the resumer's wind list in place when a panic leaves a coroutine (the review's
+HIGH 1 brought back: the region's afters skipped), for a negative control (bin/core-kernel managed-sample's grid).\n"}
+  ControlDropWinds)
+
+(go/var ^{:tag bool :doc "ControlKillStop kills as before queue 748 (the worker stopped, not pooled; the coroutines an abort
+passed through left suspended), for a negative control (bin/core-kernel managed-sample's kill rows).\n"} ControlKillStop)
+
+(go/func runJob "runJob runs a worker's job; a kill's unwinding (coroKilled) ends the job, the worker kept (queue 748).\n"
+  [^{:tag (func [])} job]
+  (defer ((fn []
+            (when [p (recover)] (!= p nil)
+              (when [(values _ ok) (assert coroKilled p)] (not ok)
+                (panic p))))))
+  (job))
+
 (go/func newWorker "newWorker is a worker: its body runs each job given it, suspending with coroDone after each, until stopped.\n"
   ^{:tag (* coroWorker)} []
+  (inc! WorkersMade)
   (let [w (addr (lit coroWorker))]
     (set! (values (.-next w) (.-stop w))
           (^{:inst [(* coroReq)]} iter/Pull
@@ -92,7 +114,7 @@ the same coro), a pool that leaks one fiber's identity into the next: a negative
               (while true
                 (let [job (.-job w)]
                   (set! (.-job w) nil)
-                  (job))
+                  (runJob job))
                 (when (not (yield coroDone))
                   (return))))))
     w))
@@ -113,7 +135,7 @@ the same coro), a pool that leaks one fiber's identity into the next: a negative
     (return))
   (set! pool (append pool w)))
 
-(go/var ^{:tag (* coro) :doc "lastCo is the coro whose region ended last (ControlPoolShare's).\n"} lastCo)
+(go/var ^{:tag (* coro) :doc "lastCo is the coro whose region ended last, kept under ControlPoolShare alone.\n"} lastCo)
 
 (go/func newCoro "newCoro is a new prompt's coro (ControlPoolShare: the last ended one's, reset, when a worker is pooled).\n"
   ^{:tag (* coro)} []
@@ -124,6 +146,12 @@ the same coro), a pool that leaks one fiber's identity into the next: a negative
 
 (go/func coroTag ^bool [^string tag] (aget coroTags tag))
 
+(go/func baseMark "baseMark is the prompt of co's region, nil once co ended or while it runs.\n" ^{:tag (* promptMark)}
+  [^{:tag (* coro)} co]
+  (when (or (.-ended co) (.-running co) (== (.-base co) nil))
+    (return nil))
+  (assert (* promptMark) (.-A (.-base co))))
+
 (go/func coroPrompt "coroPrompt is dc.prompt c on the one-shot route: its region started on a new coroutine and driven.\n"
   [^{:tag (* scm/M)} m ^{:tag (* scm/Env)} f ^{:tag (* opc)} c] :results [any bool]
   ;; a prompt whose region is a resume of a continuation of its tag (a generator's next, §19.1): the continuation's own
@@ -132,8 +160,8 @@ the same coro), a pool that leaks one fiber's identity into the next: a negative
     (when (and (== (.-kind r0) kResume) (.-tail r0))
       (when [(values dk ok) (assert (* DCont) (arg f r0 0))] (and ok (> (len (.-cos dk)) 0))
         (let [co (aget (.-cos dk) 0)
-              pm (assert (* promptMark) (.-A (.-base co)))]
-          (when (and (== (.-tag pm) (.-s c)) (not (.-ended co)) (not (.-running co)))
+              pm (baseMark co)]
+          (when (and (!= pm nil) (== (.-tag pm) (.-s c)))
             (let [(values _ vals) (resumeArgs f r0)]
               (set! (.-dead pm) false)
               (set! (.-w pm) (.-W m))
@@ -156,6 +184,8 @@ the same coro), a pool that leaks one fiber's identity into the next: a negative
 
 (go/func drive "drive runs co to its next suspension or its end: the request it suspended with, or nil and its region's value.\n"
   [^{:tag (* scm/M)} m ^{:tag (* coro)} co ^{:tag (* coroIn)} in] :results [^{:tag (* coroReq)} req ^any v]
+  (when (or (.-ended co) (== (.-w co) nil))
+    (trap "a one-shot continuation whose coroutine has ended (left by an escape or stopped)"))
   (if (.-started co)
     (do (set! (.-Next (.-base co)) (.Frames m))
         (set! (.-nb co) (.Rejoin m (addr (.-st co)) (.-nb co))))
@@ -167,14 +197,20 @@ the same coro), a pool that leaks one fiber's identity into the next: a negative
     (set! cur co)
     (set! (.-running co) true)
     ;; a panic out of the coroutine (an escape to the resumer's frames, a trap, an exit): the resumer's run back, the coroutine
-    ;; ended (iter.Pull has unwound it)
+    ;; ended (iter.Pull has unwound it). The wind list goes out as the coroutine left it (it extends the resumer's: Rejoin,
+    ;; the resume's rebase), so the escape's reinstate runs the region's afters (finally, defer) on its way to its target, as
+    ;; the heap frames do (queue 748, the review's HIGH 1)
     (defer ((fn []
               (when (.-running co)
                 (set! cur prev)
                 (set! (.-running co) false)
                 (set! (.-ended co) true)
                 (delete live co)
-                (set! (.-st co) (.SwapRun m (.-out co)))))))
+                (let [w (.-W m)]
+                  (.SwapRun m (.-out co))
+                  (when (not ControlDropWinds)
+                    (set! (.-W m) w)))
+                (endCoro co)))))
     (let [(values r ok) ((.-next (.-w co)))]
       (set! cur prev)
       (set! (.-running co) false)
@@ -185,11 +221,11 @@ the same coro), a pool that leaks one fiber's identity into the next: a negative
         ;; the region ended: its worker back to the pool, holding nothing of it
         (when ok
           (putWorker (.-w co))
-          (set! lastCo co))
-        (set! (.-w co) nil)
-        (set! (.-st co) (lit scm/RunState))
-        (set! (.-out co) (lit scm/RunState))
-        (return nil (.-res co)))
+          (when ControlPoolShare
+            (set! lastCo co)))
+        (let [res (.-res co)]
+          (endCoro co)
+          (return nil res)))
       (return r nil))))
 
 (go/func coroDrive "coroDrive drives co with resume in until its region ends (its value delivered) or an abort reaches its prompt
@@ -205,8 +241,30 @@ the same coro), a pool that leaks one fiber's identity into the next: a negative
         (return (run m (.-f req) (aget (.-regs (.-c req)) 0) 0)))
       (when (== cur nil)
         (trap "an abort to a prompt tagged %q no coroutine holds" (.-s (.-c req))))
-      (set! in (suspend cur req))))
+      (set! in (passOn m co req))
+      (when (.-ended co)
+        (trap "a one-shot continuation whose coroutine has ended (left by an escape or stopped)"))))
   (return nil true))
+
+(go/func passOn "passOn suspends the running coroutine with req, an abort to a prompt further out that co, suspended, passed on;
+if the running coroutine is killed meanwhile (its prompt took the abort with nothing to resume), co is killed with it when no
+capture of its own prompt is pending (queue 748: nothing can resume it then).\n"
+  ^{:tag (* coroIn)} [^{:tag (* scm/M)} m ^{:tag (* coro)} co ^{:tag (* coroReq)} req]
+  (defer ((fn []
+            (when [p (recover)] (!= p nil)
+              (when [(values _ ok) (assert coroKilled p)] (and ok (== (.-pending co) 0) (not ControlKillStop))
+                (kill m co))
+              (panic p)))))
+  (suspend cur req))
+
+(go/func endCoro "endCoro lets an ended coro's region go: its worker, its runs, its base frame, its last resume and value.\n"
+  [^{:tag (* coro)} co]
+  (set! (.-w co) nil)
+  (set! (.-st co) (lit scm/RunState))
+  (set! (.-out co) (lit scm/RunState))
+  (set! (.-base co) nil)
+  (set! (.-in co) nil)
+  (set! (.-res co) nil))
 
 (go/func suspend "suspend hands req to co's resumer and waits for the next resume; a stop unwinds co from here.\n"
   ^{:tag (* coroIn)} [^{:tag (* coro)} co ^{:tag (* coroReq)} req]
@@ -214,23 +272,39 @@ the same coro), a pool that leaks one fiber's identity into the next: a negative
     (panic (lit coroKilled)))
   (let [in (.-in co)]
     (set! (.-in co) nil)
+    (when (== in coroKill)
+      (panic (lit coroKilled)))
     in))
 
-(go/func kill "kill stops suspended coroutine co, its run installed while its stack unwinds.\n" [^{:tag (* scm/M)} m ^{:tag (* coro)} co]
+(go/func kill "kill stops suspended coroutine co, its run installed while its stack unwinds: resumed with coroKill, its suspend
+panics coroKilled, which its worker's runJob recovers; the worker, suspended at its region's end, goes back to the pool (queue
+748: a handler that aborts with nothing pending no longer costs a new coroutine). No after region runs.\n"
+  [^{:tag (* scm/M)} m ^{:tag (* coro)} co]
   (when (or (.-ended co) (.-running co) (not (.-started co)))
     (return))
   (set! (.-ended co) true)
   (delete live co)
-  (let [out (.SwapRun m (.-st co))]
-    ((.-stop (.-w co)))
-    (.SwapRun m out)))
+  (let [out (.SwapRun m (.-st co))
+        w (.-w co)]
+    (when ControlKillStop
+      ((.-stop w))
+      (.SwapRun m out)
+      (endCoro co)
+      (return))
+    (set! (.-in co) coroKill)
+    (let [(values r ok) ((.-next w))]
+      (.SwapRun m out)
+      (when (and ok (== r coroDone))
+        (putWorker w))))
+  (endCoro co))
 
 (go/func coroCapture "coroCapture is dc.capture's continuation on the one-shot route: its frames left in place, the coroutine of its
 prompt p named.\n"
   ^{:tag (* DCont)} [^{:tag (* scm/M)} m ^{:tag (* scm/K)} top ^{:tag (* scm/K)} p ^bool one]
   (let [co (.-co (assert (* promptMark) (.-A p)))]
     (inc! (.-pending co))
-    (addr (lit DCont :top top :p p :w (.-W m) :h (.-H m) :one one :cos (lit (slice (* coro)) co)
+    (addr (lit DCont :top top :p p :w (.-W m) :h (.-H m) :one one :cross (and one (crossesCallback top p))
+               :cos (lit (slice (* coro)) co)
                :pw (.-w (assert (* promptMark) (.-A p))) :ph (.-h (assert (* promptMark) (.-A p)))))))
 
 (go/func coroAbort "coroAbort is dc.abort c to prompt p on the one-shot route: the afters run out to the prompt's wind list, the
@@ -257,13 +331,42 @@ prompt left, the running coroutine suspended with the abort; resumed, the captur
       (set! (.-H m) (rebaseH (.-h dk) (.-ph dk) (.-H m)))
       (return (scm/ValuesOf (.-vals in)) true))))
 
+(go/func resumeRunning "resumeRunning is dc.resume of a continuation of the running coroutine's prompt (a capture's region that
+resumes its %k, §19.3's linear shape, a handler that does not unwind): as the heap frames resume it (resumeK), the frames from
+the capture down to the coroutine's region barrier copied onto base, the winds and handlers rebased from the prompt's, so both
+routes give the composable resume of §19.1 (queue 748, the review's MEDIUM 2).\n"
+  [^{:tag (* scm/M)} m ^{:tag (* DCont)} dk ^{:tag (slice any)} vals ^{:tag (* scm/K)} base ^{:tag (* scm/Wind)} w0
+   ^{:tag (* scm/Hs)} h0] :results [any bool]
+  (let [co (aget (.-cos dk) 0)
+        ^{:tag (* scm/K)} rb nil]
+    (for [x (.-top dk)] (!= x nil) (set! x (.-Next x))
+      (when (== (.-Next x) (.-p dk))
+        (set! rb x)
+        (break)))
+    (when (or (== rb nil) (not (.IsBarrier rb)))
+      (trap "a one-shot continuation's frames do not reach its coroutine's region"))
+    (dec! (.-pending co))
+    (let [top (copySeg (.-top dk) rb base)
+          w (.-w dk)
+          h (.-h dk)]
+      (when (.-one dk)
+        (set! (.-top dk) nil)
+        (set! (.-p dk) nil))
+      (when (!= w0 (.-pw dk))
+        (set! w (rebaseW (.-w dk) (.-pw dk) w0)))
+      (when (!= h0 (.-ph dk))
+        (set! h (rebaseH (.-h dk) (.-ph dk) h0)))
+      (return (.Apply m (addr (lit scm/Cont :K top :W w :H h)) vals)))))
+
 (go/func coroResume "coroResume is dc.resume of a one-shot route's continuation: its prompt's coroutine driven again.\n"
   [^{:tag (* scm/M)} m ^{:tag (* DCont)} dk ^{:tag (slice any)} vals] :results [any bool]
   (let [co (aget (.-cos dk) 0)]
     (when (.-ended co)
       (trap "a one-shot continuation whose coroutine has ended (left by an escape or stopped)"))
+    ;; its own coroutine running it is resumeRunning's (resumeK); one running further out (the resume in a capture's region
+    ;; on a nested one-shot prompt's coroutine) would run the outer stack above the inner: the coroutines' bound (CR7-OS8)
     (when (.-running co)
-      (trap "a one-shot continuation resumed while its coroutine runs"))
+      (trap "a one-shot continuation resumed in its capture's region across another one-shot prompt's coroutine (the coroutine route's bound)"))
     (dec! (.-pending co))
     (return (coroDrive m co (addr (lit coroIn :dk dk :vals vals))))))
 
