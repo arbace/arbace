@@ -1,15 +1,16 @@
 (ns arbace.attach.server
   "CR10's server (doc/core/SPEC.md §17): `-m arbace.attach.server CROP` writes its hello on the standard output, then answers
   each request frame of its standard input with one reply frame, until the input ends. The crop's verbs are its namespace's
-  (arbace.attach.c, arbace.attach.mlir: `verbs`, a map from verb to function of the request's map); :ping is every crop's;
-  the controls (:sleep, :truncate, :garble, :exit) only with ARBACE_ATTACH_CONTROLS=1 (CR10-A7). Nothing but frames is
+  (arbace.attach.c, arbace.attach.mlir, arbace.attach.scheme, ...: `verbs`, a map from verb to function of the request's map);
+  :ping is every crop's; the controls (:sleep, :truncate, :garble, :exit) only with ARBACE_ATTACH_CONTROLS=1 (CR10-A7); :garble
+  with :of REQUEST garbles the reply to a request of the crop's own (a corrupted frame of its forms, queue 740). Nothing but frames is
   written to the standard output: the crop's own printing goes to the standard error."
   (:require [arbace.attach :as at]
             [arbace.kernel.enc :as enc]))
 
 (set! *warn-on-reflection* true)
 
-(def crop-verbs {:c 'arbace.attach.c/verbs :mlir 'arbace.attach.mlir/verbs})
+(def crop-verbs {:c 'arbace.attach.c/verbs :mlir 'arbace.attach.mlir/verbs :scheme 'arbace.attach.scheme/verbs})
 
 (defn- controls? [] (= "1" (System/getenv "ARBACE_ATTACH_CONTROLS")))
 
@@ -66,7 +67,10 @@
                               (.write out (byte-array (map unchecked-byte [(bit-and n 0xff) (bit-and (bit-shift-right n 8) 0xff) 0 0])))
                               (.write out b 0 (quot n 2)) (.flush out)
                               (System/exit 4))
-                  :garble (let [^bytes b (msg :reply {:status :ok :id id} :pong)
+                  ;; with :of, a request of the crop's own (queue 740): its verb run and its reply garbled, so that the
+                  ;; corrupted frame carries the crop's forms
+                  :garble (let [of (:of args)
+                                ^bytes b (msg :reply {:status :ok :id id} (if of ((verbs (:verb of)) (dissoc of :verb)) :pong))
                                 i (- (alength b) 3)]
                             (aset-byte b i (unchecked-byte (bit-xor 0x01 (long (aget b i)))))
                             (at/write-frame! out b))

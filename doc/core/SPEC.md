@@ -3285,6 +3285,97 @@ at the checkout's key itself: it computes that key for the hello already, and th
   changes path").
 - *Recommended: (a)*, then (b) if the REPL is to attach compiled programs routinely. Carried: (a).
 
+### 17.11 The next readers (queue 740)
+
+Queue 740 attaches the readers after C's and MLIR's that the design of §17.1-§17.6 allows as it stands: a reader written in
+Arbace, evaluated (or embedded) on the tools' host, from a text or a file to forms that CR6 encodes (§16.5's values), with no
+helper's dump and no build. **The order** is by the size of the crop's read corpora on the VM where it was done, smallest first
+(CR10-A14): a small corpus is read whole within the VM's limits, so each crop's proof is as complete as the host allows before a
+larger one is sliced.
+
+| crop | read corpora on the VM (2026-12-18) | here |
+|---|---|---|
+| Scheme | test/scheme/corpora.edn's 17 corpora, 334 files, 15.7 MB (the SRFI and Chez's mats fetched by their pins), and 1249 probes | whole |
+
+**What each attached crop adds.** `arbace/attach/CROP.ae` (its verbs: `read-local` and `print-local`, the one function both paths
+run), its entries in `arbace.attach`'s tables (`crop-dialects`, `crop-sources`, `local-readers`, `read-verbs`) and the server's
+(`crop-verbs`), its forms dialect in `test/core/dialects.edn` (version 1, no table: raised by hand, CR10-A17), its crop in
+`bin/lib/attach/program.bash`, its samples in `arbace.attach.check/crop-samples`, and its corpus to `bin/core-kernel attach
+corpus CROP SPEC MODE`.
+
+**The judge, since 740** (`arbace.attach.check/same`, every crop): `=`; CR6's `enc/difference` (kinds and metadata at every depth);
+the two values' CR6 encodings (one unit of the crop's dialect) byte for byte (CR10-A18); and the crop's `.ae` text byte for byte
+where it has one (`ae-texts`: C's unit texts, Scheme's forms file).
+
+**The control, each crop** (`attach check`'s `CROP garbled-forms`): the server's `:garble` with `:of`, a request of the crop's
+own: the server runs its first sample's read and flips one byte near the end of the reply's frame, which lies in the forms' unit;
+the client refuses it as `:malformed` with CR6's message (the unit's bytes do not hash to its by-name key), within 60 s.
+
+#### Scheme (repr/scheme)
+
+- **The verbs:** `:read` `{:path P}` or `{:text T}`, with `:full`: `arbace.repr.scheme.read/read-all` in R6RS mode (with `:full`,
+  `arbace.repr.scheme.full/read-full`), the file's text as `bin/repr-scheme read` takes it (`slurp`, UTF-8); its value
+  `{:forms [FORM ...] :offsets [[START END] ...] :error E}`, and `:layer` with `:full` (read-all's `:data` split so that the forms
+  are a unit of their own, CR10-A16). `:print` `{:forms}`: Chez's `write`, a datum a line; with `:layer`, the original text.
+- **The finding, and its fix (CR10-A15):** the first sample's read was `=`, the same to CR6's judge and the same encoded, but its
+  `.ae` text differed: CR6 writes a map's entries in the kernel printer's order (§16.5), so the layer `{:nodes ... :end ...}` came
+  back `{:end ... :nodes ...}`, and `arbace.repr.scheme.full/ae-text` printed it with `pr-str`, in the map's own order. `ae-text`
+  now prints the layer's two keys in a fixed order, `:nodes` then `:end`, the order read-all builds it in: every `.ae` text
+  bin/repr-scheme writes is what it was, and one written from a value that crossed the pipe is the same.
+- **The samples** (`attach check`, 2026-12-18 07:46-07:51 UTC): `scheme/vendor/chibi/chibi/test.scm` with `:full` and without (74
+  forms), a vector, character, string and dotted tail (1 form), an unclosed list (an error both ways); the three reads with forms
+  printed both ways the same, and with the layer the original text byte for byte (37910, 22840 and 37 characters); the control
+  refused, `:malformed`, at byte 25985 of a 26 KB frame, in 259 ms.
+- **The corpus** (`bin/core-kernel attach corpus scheme scheme both 1`, 07:50:21-07:52:47 UTC, stage 0, GOMAXPROCS=4): 1583
+  items, every file of the 17 corpora (334) and every probe (1249), each read with `:full`: **1583 the same both ways**, 788 forms
+  and 795 errors (the probes' token batteries mostly). In process 6.5 s (242 items a second); attached 54.5 s (29 a second; the
+  server's reader 7.0 s of it, the rest the messages: a layer is the largest value of a Scheme read, and it travels in the head);
+  the server's start-up 461 ms; the server's peak 1808 MiB, the client's 2345 MiB (it reads in process too, and judges).
+
+#### Decisions 740 adds (CR10-A14 onwards; CR10-A11 to A13 are §17.10's)
+
+**DECISION CR10-A14: which readers next, and in which order.**
+- (a) **The readers the design allows as it stands (Arbace's own, text or bytes in, CR6's values out, no helper and no build),
+  by the size of their read corpora on the host doing the work, smallest first**: each proof as whole as the host allows.
+- (b) By the crop's use at the REPL (the readers people attach first).
+- (c) The helper-dump readers too (Rust's, Haskell's, OCaml's, Python's, C++'s oracle route): their input is a host toolchain's
+  dump, so the server would be a converter of the oracle tier's output, not a reader of the language.
+- *Recommended: (a).* Carried.
+
+**DECISION CR10-A15: a map's entry order across the pipe.** CR6 writes a map's entries in the kernel printer's order, so a decoded
+value is `=`, has the same encoding and the same metadata, but a small (array) map holds its entries in that order, not the
+reader's; a printer that prints a map in its own order prints the two differently.
+- (a) **The crop's `.ae` writer prints such a map in a fixed order** (Scheme's layer: `:nodes` then `:end`, today's output
+  unchanged): the text depends on the value, not on how its map was built.
+- (b) The judge prints both values with the kernel printer (maps in its order) in place of the crop's writer: the crop's own `.ae`
+  text left unproved.
+- (c) CR6 keeps an array map's order (a container change, every encoded file's bytes).
+- *Recommended: (a).* Carried; the next crops' writers are checked for the same (§17.11's judge compares their `.ae` texts).
+
+**DECISION CR10-A16: a reader whose forms are inside its value.** Scheme's read-all gives `{:data [{:off :form} ...]}`; §17.4 makes
+`:forms` a unit of its own and keeps every other key in the head.
+- (a) **The crop's verb gives `{:forms :offsets ...}`** (the same information, the forms a unit): the protocol unchanged.
+- (b) The reader's map as it is: the forms in the head, one large unit.
+- (c) §17.4 extended to name other keys as units (`:layer`, `:data`): every crop's messages change.
+- *Recommended: (a)*; (c) if a layer's size makes the head the attachment's cost (Scheme's: §17.11's corpus numbers).
+
+**DECISION CR10-A17: a crop's forms dialect.**
+- (a) **One dialect a crop** (`scheme-forms` 1, ...), in `test/core/dialects.edn` with no table, raised by hand as `c-forms` is.
+- (b) One `crop-forms` dialect for every crop's forms: one version for unrelated vocabularies.
+- *Recommended: (a).* Carried.
+
+**DECISION CR10-A18: the encodings in the judge.**
+- (a) **Both values encoded as one CR6 unit of the crop's dialect, the bytes equal**, beside `=`, CR6's difference and the
+  `.ae` texts: the claim "byte for byte" stated in CR6's own terms, for every crop, also one with no `.ae` writer.
+- (b) As 681 judged (`=`, the difference, C's texts).
+- *Recommended: (a).* Carried.
+
+**DECISION CR10-A19: a file or its text.**
+- (a) **Both**: `:path` (the server reads the file, as the crop's tools do: no text on the pipe) or `:text` (the REPL's text, a
+  probe).
+- (b) Text only, as MLIR's sections.
+- *Recommended: (a).* Carried for Scheme.
+
 ## 18. The managed dialect (CR7)
 
 CR7 of doc/core/PLAN.md §5, after D4 (the user, 2026-12-17: CRS7 (b), CRS12 (a) split; ANSWERS "The core's D4"). The managed

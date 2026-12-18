@@ -10,7 +10,8 @@
   key CROP              the crop's key (CR10-A10): its sources' SHA-256, a compiled program's store key and build key
   corpus CROP SPEC MODE [STEP]
                         a read corpus: C's torture:DIR (bin/repr-c's ppcheck lists: DIR/base.txt, DIR/gcc.list) or musl
-                        (arbace.c.musl/sources), MLIR's tier:SRC (test/mlir/corpus-tier.tsv's sections under SRC); every
+                        (arbace.c.musl/sources), MLIR's tier:SRC (test/mlir/corpus-tier.tsv's sections under SRC), Scheme's
+                        scheme (test/scheme/corpora.edn's files that are here, then test/scheme/probes.edn's texts); every
                         STEP-th item, or list:FILE (one {:id :args} a line, as MODE list prints them); MODE both (each read
                         both ways and judged), local or attached (one path, for its speed and memory), list (the items printed,
                         so that an attached run's process loads no crop to list them). One line a failure, then the totals:
@@ -34,16 +35,32 @@
   [f]
   (try (f) (catch Throwable e [:thrown (.getMessage e)])))
 
+(def ae-texts
+  "Each crop's .ae text of a read's value, for the judge's byte for byte (queue 740): C's unit texts, Scheme's forms file (with
+  the layer when the read has one, as bin/repr-scheme read --full writes it)."
+  {:c (fn [a] (when (and (map? a) (:file-form a)) ((requiring-resolve 'arbace.repr.c/unit-texts) a "f")))
+   :scheme (fn [a] (when (and (map? a) (:forms a))
+                     (if (:layer a)
+                       ((requiring-resolve 'arbace.repr.scheme.full/ae-text) (:forms a) (:layer a))
+                       (apply str (map #(str (pr-str %) "\n") (:forms a))))))})
+
+(defn- enc-bytes
+  "A value as one unit of CR6's encoding, its bytes (the crop's dialect declared), or nil when it does not encode."
+  [crop v]
+  (let [reg (enc/registry (at/root))]
+    (try (:bytes (enc/encode-file [{:name [:value] :header nil :forms [v] :dialects (at/dialects-of reg crop)}]))
+         (catch Throwable _ nil))))
+
 (defn- same
-  "nil when the two values are the same (=, CR6's difference: kinds and metadata at every depth, and for C the .ae texts
-  byte for byte), else why not."
+  "nil when the two values are the same (=, CR6's difference: kinds and metadata at every depth; since queue 740 their CR6
+  encodings byte for byte, and the crop's .ae texts byte for byte where it has one), else why not."
   [crop a b]
   (cond
     (not= a b) "not ="
     :else (or (when-let [d (enc/difference a b)] (str "CR6's judge: " (pr-str d)))
-              (when (and (= crop :c) (map? a) (:file-form a))
-                (let [ut (requiring-resolve 'arbace.repr.c/unit-texts)]
-                  (when-not (= (ut a "f") (ut b "f")) "the .ae texts differ"))))))
+              (when-not (java.util.Arrays/equals ^bytes (enc-bytes crop a) ^bytes (enc-bytes crop b)) "the CR6 encodings differ")
+              (when-let [t (ae-texts crop)]
+                (when-not (= (t a) (t b)) "the .ae texts differ")))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the controls (§17.5)
@@ -166,8 +183,47 @@
      ["read-samples.mlir print" (and m-pr m-full)
       (str "each section's generic print both ways the same; printed with its layer, the section's text byte for byte")]]))
 
+(def crop-samples
+  "The crops attached since queue 740 (doc/core/SPEC.md §17.11): each one's samples, read arguments with paths under the root,
+  each read in process and through the server and judged; each read with forms printed both ways, and with its layer printed
+  back to the original text byte for byte; then the control, the reply to the first sample's read garbled (a corrupted frame of
+  the crop's forms), refused as :malformed."
+  {:scheme [{:path "scheme/vendor/chibi/chibi/test.scm" :full true} {:path "scheme/vendor/chibi/chibi/test.scm"}
+            {:text "(define (f x) #(1 2.5 #\\x41 \"s\") . 3)" :full true} {:text "(a #| an unclosed list" :full true}]})
+
+(defn- crop-rows
+  "[[NAME OK DETAIL] ...] of a crop of crop-samples."
+  [^String root crop]
+  (let [abs (fn [a] (if (:path a) (assoc a :path (str root "/" (:path a))) a))
+        args (mapv abs (crop-samples crop))
+        local (mapv #(outcome (fn [] ((requiring-resolve (at/local-readers crop)) %))) args)
+        h (at/attach crop)
+        rem (mapv #(outcome (fn [] (at/read crop %))) args)
+        pl (requiring-resolve (symbol (str "arbace.attach." (name crop)) "print-local"))
+        prints (vec (for [[a v] (map vector args local) :when (and (map? v) (seq (:forms v)))]
+                      (let [pa (select-keys v [:forms :layer])
+                            r (at/request crop (assoc pa :verb :print))]
+                        [(= r (pl pa)) (or (not (:layer v)) (= r (or (:text a) (slurp (:path a))))) (count r)])))
+        _ (at/detach crop)
+        ctl (do (at/attach crop {:env ctl-env})
+                (let [[cls msg t] (refusal #(at/request crop {:verb :garble :of (assoc (first args) :verb (at/read-verbs crop))}))]
+                  [(and (= cls :malformed) (str/includes? (str msg) "do not hash to its by-name key") (< (long t) 60000))
+                   (str (if cls (str (name cls) ": " msg) (str "not refused: " (pr-str msg))) " (" t " ms)")]))
+        nm (name crop)]
+    (at/detach crop)
+    (concat
+      (for [[i a l r] (map vector (range) args local rem)]
+        [(str nm " sample " (inc i)) (nil? (same crop l r))
+         (str (if (:path a) (subs (:path a) (inc (count root))) (pr-str (:text a))) (when (:full a) " (:full)") ": "
+              (or (same crop l r) (str "the same both ways (" (if (and (map? l) (:forms l)) (str (count (:forms l)) " forms" (when (:error l) ", an error")) (pr-str l)) ")"))
+              (when (zero? i) (str "; the server started in " (:start-ms h) " ms")))])
+      [[(str nm " print") (every? #(and (first %) (second %)) prints)
+        (str (count prints) " printed both ways the same; with a layer, the original text byte for byte ("
+             (str/join ", " (map #(str (nth % 2) " characters") prints)) ")")]
+       [(str nm " garbled-forms") (first ctl) (second ctl)]])))
+
 (defn check [^String root]
-  (let [rows (concat (samples root) (controls))
+  (let [rows (concat (samples root) (mapcat #(crop-rows root %) (keys crop-samples)) (controls))
         bad (remove second rows)]
     (doseq [[nm ok d] rows] (println (str "   " (if ok "ok  " "FAIL") " " nm ": " d)))
     (println (str "core.attach: " (count rows) " judged, " (count bad) " failed"))
@@ -198,12 +254,29 @@
                                        (.clear cache) (.put cache f t) t))]
                            {:text (subs s (Integer/parseInt a) (Integer/parseInt b))}))}))))
 
+(defn- scheme-items
+  "Scheme's read corpora (queue 740): every file of test/scheme/corpora.edn's corpora that is here (ARBACE_SCHEME_CORPORA, go-whim's
+  whimsical by GOWHIM, as bin/repr-scheme finds them; the corpora absent named on the standard error), then the probes
+  (test/scheme/probes.edn, each a text): each read in mode :full, as the round trip reads them."
+  [^String root]
+  (let [ld #(read-string (slurp %))
+        cf (requiring-resolve 'arbace.repr.scheme.check/corpus-files)
+        fs (for [c (:corpora (ld (str root "/test/scheme/corpora.edn"))) [k p] (cf root c)] [k p (.exists (java.io.File. ^String p))])
+        gone (remove #(nth % 2) fs)]
+    (when (seq gone)
+      (binding [*out* *err*]
+        (println (str "attach corpus scheme: " (count gone) " of " (count fs) " corpus files absent here, of "
+                      (str/join ", " (distinct (map #(first (str/split (first %) #"/")) gone)))))))
+    (vec (concat (for [[k p ok] fs :when ok] {:id k :args {:path p :full true}})
+                 (for [{:keys [id text]} (ld (str root "/test/scheme/probes.edn"))] {:id (str "probe/" id) :args {:text text :full true}})))))
+
 (defn corpus [^String root crop ^String spec ^String mode step]
   (let [items (cond (str/starts-with? spec "torture:") (torture-items (subs spec 8))
                     (= spec "musl") (musl-items root)
                     ;; a list written by mode list: one item a line, {:id :args}
                     (str/starts-with? spec "list:") (vec (for [l (str/split-lines (slurp (subs spec 5))) :when (not (str/blank? l))] (read-string l)))
                     (str/starts-with? spec "tier:") (mlir-items root (subs spec 5))
+                    (= spec "scheme") (scheme-items root)
                     :else (throw (ex-info (str "attach corpus: no spec " spec) {})))
         items (vec (take-nth (long step) items))
         both? (= mode "both") loc? (or both? (= mode "local")) rem? (or both? (= mode "attached"))
@@ -212,7 +285,7 @@
             (doseq [it items] (println (pr-str (assoc it :args (args-of it)))))
             (flush) (shutdown-agents) (System/exit 0))
         kinds (atom (sorted-map))
-        kind-of (fn [v] (cond (and (map? v) (:forms v)) :forms (and (map? v) (:error v)) :error (and (map? v) (:refused v)) :refused
+        kind-of (fn [v] (cond (and (map? v) (:error v)) :error (and (map? v) (:forms v)) :forms (and (map? v) (:refused v)) :refused
                               (and (map? v) (:custom v)) :custom (vector? v) (first v) :else :other))
         tl (atom 0) tr (atom 0) tv (atom 0) bad (atom 0) restarts (atom 0) start (atom nil) server-hwm (atom 0) bytes (atom 0)
         attach! (fn [] (let [h (at/attach crop)] (when (nil? @start) (reset! start (:start-ms h))) h))
