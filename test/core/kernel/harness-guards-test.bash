@@ -11,6 +11,7 @@
 # Usage: test/core/kernel/harness-guards-test.bash
 set -uo pipefail
 here=$(cd "$(dirname "$0")/../../.." && pwd)
+[ -n "$here" ] && [ -f "$here/VERSION" ] || { echo "harness-guards-test: no checkout found from $0" >&2; exit 2; }
 export TMPDIR=${TMPDIR:-$here/.tmp/tmp}
 mkdir -p "$TMPDIR"
 T=$here/.tmp/harness-guards-test
