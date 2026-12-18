@@ -68,10 +68,19 @@
   only places c2j's class names, and so their counters, stand (queue 763, review 757 H1)."
   #{:class :member :desc})
 
-;; a counter of c2j's class names: the __N ending a segment after a $ (ns$name$fn__N, ns$name$local__N, ...), the segment's
-;; head in group 1; and the reader's gensym of a syntax-quote, NAME__N__auto__ (a macro's quoted forms in a :datum's text)
-(def ^:private cre #"(\$[^$/;]*?)__(0|[1-9][0-9]*)(?=$|[$/;])")
+;; a counter of c2j's class names: in a segment after a $ (ns$name$fn__N, ns$name$local__N, ...), each __N that ends the
+;; segment or is followed by __: the compiler's own (fn__N) and a gensym's the segment is named by (defprotocol's method
+;; builder, ns$fn__N$G__M__K: G__M is gensym's, RT's nextID as the compiler's are; CR6-P29, queue 806); and the reader's gensym
+;; of a syntax-quote, NAME__N__auto__ (a macro's quoted forms in a :datum's text)
+(def ^:private cre #"\$[^$/;]*")
+(def ^:private sre #"__(0|[1-9][0-9]*)(?=$|__)")
 (def ^:private gre #"__(0|[1-9][0-9]*)__auto__")
+
+(defn- class-counters "The counters of a class name's segments (cre, sre)." [^String s]
+  (for [seg (re-seq cre s) [_ n] (re-seq sre seg)] (Long/parseLong n)))
+
+(defn- shift-class "A class name with every counter of its segments made N+d." ^String [^String s ^long d]
+  (str/replace s cre (fn [seg] (str/replace seg sre (fn [[_ n]] (str "__" (+ (Long/parseLong n) d)))))))
 
 (defn- walk-counters
   "forms with f applied to every string that may hold a process counter, (f RE TEXT): a string of class-keys with cre, a
@@ -86,22 +95,23 @@
         (set? x) (into #{} (map #(walk-counters f %) x))
         :else x))
 
-(defn- counter-of [re m] (Long/parseLong (if (= re cre) (nth m 2) (nth m 1))))
+(defn- counters-of "The counters of a string walk-counters gives: a class name's (cre), a :datum's gensyms' (gre)." [re ^String s]
+  (if (= re cre) (class-counters s) (map #(Long/parseLong (nth % 1)) (re-seq gre s))))
 
 (defn class-base
   "The least N of the process counters in forms (CR6-P17): c2j's class names' __N (class-keys) and the reader's gensyms'
   NAME__N__auto__ (a :datum's text), both RT's nextID; nil when none."
   [forms]
   (let [m (volatile! nil)]
-    (walk-counters (fn [re s] (doseq [x (re-seq re s)] (let [n (counter-of re x)] (vswap! m #(if % (min (long %) n) n)))) s) forms)
+    (walk-counters (fn [re s] (doseq [n (counters-of re s)] (vswap! m #(if % (min (long %) (long n)) n))) s) forms)
     @m))
 
 (defn shift-classes "forms with every process counter class-base reads made N+d." [forms ^long d]
   (if (zero? d)
     forms
-    (walk-counters (fn [re s] (str/replace s re (fn [x] (if (= re cre)
-                                                          (str (nth x 1) "__" (+ (counter-of re x) d))
-                                                          (str "__" (+ (counter-of re x) d) "__auto__")))))
+    (walk-counters (fn [re s] (if (= re cre)
+                                (shift-class s d)
+                                (str/replace s gre (fn [x] (str "__" (+ (Long/parseLong (nth x 1)) d) "__auto__")))))
                    forms)))
 
 (defn- long? [x] (instance? Long x))
@@ -769,12 +779,14 @@
                                  ["data-copied" hu :data "other :data"]]]
         (let [[v why] (judge reg u ctl)]
           (add! [:control nm (and (= v :fail) (str/includes? (str why) expect)) (str (name v) ": " why)])))
-      ;; the process counters (CR6-P17, CR6-P25; review 757 H1, M3): cr6.msample lowered twice in this process, c2j's counters
-      ;; and the reader's gensyms numbered on between them, every key the same, the link's too (the counters' unit alone
-      ;; moves); its constant "tag__1", no counter, kept as it is
+      ;; the process counters (CR6-P17, CR6-P25, CR6-P29; review 757 H1, M3): cr6.msample lowered twice in this process, other
+      ;; code loaded between them (c2j's counters, the reader's and gensym's numbered on), every key the same, the link's too and
+      ;; its protocol's (the counters' unit alone moves); its constant "tag__1", no counter, kept as it is
       (let [msrc (str root "/test/core/kernel/munits")
             low #(second (first (lower-input root "clojure" "cr6.msample" msrc nil)))
-            u1 (low) u2 (low)]
+            u1 (low)
+            _ (dotimes [i 64] (eval (list 'fn [] (list 'inc i))))
+            u2 (low)]
         (if (or (vector? u1) (vector? u2))
           (add! [:control "counters-relowered" false (str "not lowered: " (pr-str (if (vector? u1) u1 u2)))])
           (let [ka (dissoc (unit-keys reg u1) counters-name) kb (dissoc (unit-keys reg u2) counters-name)
