@@ -3337,6 +3337,17 @@ its printer there.
 - `CROP printed back` (H1): each sample's value, in process and attached, printed back to its input byte for byte.
 - `scheme deep form` (M5): a list 20000 deep, read attached: refused with a message naming the value's depth (below).
 
+**Review 769b's lows.** Taken: L1, a thrown exception without a message judged by its printed form, as the server's reply
+writes it (queue 760's change, the same); L2, `=` not asked apart from CR6's difference (above); L3, repr/jvm's writer sorts by
+`pr-str` as Wasm's does (CR6 keeps `k/pr-data`: the writers' order is their own text's, and `pr-str` tells apart the keys `str`
+confused); L5, `:garble :of` runs its verb as any verb runs, so a throwing read's reply is garbled, not the server killed
+(control `garbled-thrown`: `:malformed` where it was `:died`); L6, the stale texts (this section's judge, check.ae's doc,
+core-attach's measure); L7, an unknown verb refused in process with the server's message and class (`:unknown-verb`), and a
+corpus counting it as the read's refusal, not the attachment's failure (Wasm's sample 13). Left: L4, Scheme's layer printed in
+its fixed order only when its keys are `:nodes` and `:end`: read-full builds no other layer, a nested map has none, and any
+order difference a later layer brings shows as a judged difference (the `.ae` texts, the printed outputs), a false fail, never a
+pass.
+
 **A read's bounds (review 769b's M5, M6).** CR6's encoder recurses a level a frame, so a value nested deeper than the server's stack
 allows does not encode (Scheme's lists between 1000 and 3000 deep with `:full`, between 3000 and 5000 without, on stage 0): the
 reply then says `the reply does not encode: its value nests N deep, past what CR6's recursive encoder reaches here

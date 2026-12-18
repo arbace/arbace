@@ -38,10 +38,12 @@
 
 (defn- thrown
   "[:thrown MESSAGE], and the exception's data when it has any (queue 740: an assembly reader's refusal, {:at :asm/refused}),
-  without the keys the attachment adds (:attach/...)."
+  without the keys the attachment adds (:attach/...). The message as the server's reply writes it (arbace.attach.server's
+  thrown-head): an exception without one by its printed form (queue 760: C++'s reader throwing a NullPointerException, nil in
+  process, \"java.lang.NullPointerException\" through the pipe, judged \"not =\" before)."
   [^Throwable e]
   (let [d (not-empty (into {} (remove #(and (keyword? (key %)) (= "attach" (namespace (key %))))) (ex-data e)))]
-    (cond-> [:thrown (.getMessage e)] d (conj d))))
+    (cond-> [:thrown (or (.getMessage e) (str e))] d (conj d))))
 
 (defn- outcome
   "f's value, or [:thrown MESSAGE DATA?] (the thrown message and data, as the in-process reader's caller would see them)."
@@ -174,6 +176,10 @@
          (row "past-deadline" (refusal #(at/request :c {:verb :sleep :ms 30000 :deadline-ms 500})) :deadline "past its deadline of 500 ms" 3000))
      (do (at/attach :c {:env ctl-env})
          (row "garbled-reply" (refusal #(at/request :c {:verb :garble})) :malformed "do not hash to its by-name key" 5000))
+     ;; review 769b's L5: a garbled reply to a read that throws, the thrown reply garbled (the server died before)
+     (do (at/attach :c {:env ctl-env})
+         (row "garbled-thrown" (refusal #(at/request :c {:verb :garble :of {:verb :read :path "test/core/kernel/no-such-file.c" :base (at/root)}}))
+              :malformed "do not hash to its by-name key" 5000))
      (do (at/attach :c {:env ctl-env})
          (row "exit-mid-request" (refusal #(at/request :c {:verb :exit})) :died "exit status 3" 5000))
      (row "after-a-failure" (refusal #(at/request :c {:verb :ping})) :detached "closed after a failure (died)" 1000)
@@ -274,7 +280,9 @@
           {:path ".tmp/attach-check/names-3.wasm" :full true} {:verb :read-wast :path "test/core/kernel/wasm-names.wast"}
           ;; review 769b's M4: the rules a request names (:profile), refused under proposals/threads/'s, read under the default
           {:verb :read-text :text "(module (memory 1 4294967296))" :profile "proposals/threads/memory.wast"}
-          {:verb :read-text :text "(module (memory 1 4294967296))"}]
+          {:verb :read-text :text "(module (memory 1 4294967296))"}
+          ;; review 769b's L7: a verb the crop has not, refused alike
+          {:verb :no-such-verb :text ""}]
    ;; LLVM's: the tree's hand-written modules, a probe, a text, a text the reader refuses
    :llvm [{:path "test/llvm/hw/dbg.ll" :full true} {:path "test/llvm/hw/implicit.ll"} {:path "test/llvm/probes/verify/addf.ll" :full true}
          {:text "; a module\n@g = global i32 7, align 4\n\ndefine i32 @f(i32 %x) {\nentry:\n  %y = add nsw i32 %x, 1 ; one\n  ret i32 %y\n}\n" :full true}
@@ -402,7 +410,7 @@
                       :when ok]
                   [mn (same crop base v2)]))
         [sym make] (unordered crop)
-        diffs (undone sym make #(vec (keep-indexed (fn [i [l r]] (when-let [w (same crop l r)] [(inc i) w])) (map vector local rem))))
+        diffs (when sym (undone sym make #(vec (keep-indexed (fn [i [l r]] (when-let [w (same crop l r)] [(inc i) w])) (map vector local rem)))))
         h1 (when (= crop :wasm)
              (let [i (first (keep-indexed (fn [i a] (when (some-> (:path a) (str/ends-with? "/names-2.wasm")) i)) args))
                    l (nth local i) r (nth rem i)]
@@ -410,10 +418,11 @@
     (concat
       [[(str nm " judge controls") (and (>= (count ms) 3) (every? second ms))
         (str "sample " (inc i0) "'s value changed " (count ms) " ways (of " (count mutations) "), each refused: "
-             (str/join "; " (for [[mn w] ms] (str mn ": " (or w "NOT refused")))))]
-       [(str nm " canon-removed") (boolean (seq diffs))
+             (str/join "; " (for [[mn w] ms] (str mn ": " (or w "NOT refused")))))]]
+      (when sym
+       [[(str nm " canon-removed") (boolean (seq diffs))
         (str "with " sym "'s order undone, " (count diffs) " of " (count local) " samples judged different"
-             (when-let [[i w] (first diffs)] (str " (sample " i ": " w ")")))]]
+             (when-let [[i w] (first diffs)] (str " (sample " i ": " w ")")))]])
       (when h1
         [[(str nm " judge sees H1") (and (first h1) (some? (second h1)))
           (str "sample " (nth h1 2) " (names-2.wasm, :full), its attached value: " (if (first h1) "the same" "NOT the same")
@@ -457,12 +466,13 @@
               (when (zero? i) (str "; the server started in " (:start-ms h) " ms")))])
       [[(str nm " print") (every? #(and (first %) (second %)) prints)
         (str (count prints) " printed both ways the same" (cond (layer-prints crop) "; with a layer, the original text byte for byte" (= crop :jvm) "; the class file's bytes (as hex) the original's, but the bare forms'") " ("
-             (str/join ", " (map #(str (nth % 2) " characters") prints)) ")")]
-       [(str nm " printed back") (and (seq backs) (every? #(and (first %) (second %)) backs))
+             (str/join ", " (map #(str (nth % 2) " characters") prints)) ")")]]
+      (when (or (#{:wasm :jvm} crop) (layer-prints crop))
+       [[(str nm " printed back") (and (seq backs) (every? #(and (first %) (second %)) backs))
         (str (count backs) " samples printed back to their input byte for byte from the value read in process and from the attached one"
              (when-let [bad (seq (keep (fn [[x y i]] (when-not (and x y) (str "sample " (inc i) (when-not x " in process") (when-not y " attached")))) backs))]
-               (str "; not: " (str/join ", " bad))))]
-       [(str nm " garbled-forms") (first ctl) (second ctl)]]
+               (str "; not: " (str/join ", " bad))))]])
+      [[(str nm " garbled-forms") (first ctl) (second ctl)]]
       (when deep
         [[(str nm " deep form") (and (vector? deep) (= :thrown (first deep)) (boolean (re-find #"^the reply does not encode: its value nests \d+ deep" (str (second deep)))))
           (str "a list 20000 deep, attached: " (pr-str deep))]])
@@ -604,7 +614,7 @@
             b (when rem? (let [t0 (System/nanoTime)
                                v (try (at/read crop args)
                                       (catch arbace.lang.ExceptionInfo e
-                                        (if (:attach/class (ex-data e))
+                                        (if (#{:start :version :died :truncated :malformed :protocol :deadline :detached} (:attach/class (ex-data e)))
                                           (do (swap! restarts inc)
                                               (when-let [p (:pid (get @at/attachments crop))] (swap! server-hwm max (or (vm-hwm p) 0)))
                                               (attach!) [:attach (:attach/class (ex-data e)) (.getMessage e)])
