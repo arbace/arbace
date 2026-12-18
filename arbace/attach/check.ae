@@ -231,7 +231,11 @@
           {:path "test/js/own/bun-loaders2/app/data/blob.wasm" :full true}
           {:verb :read-text :text "(module (memory 1) (data (i32.const 0) \"ab\\00c\") (global f64 (f64.const -0)) (func (export \"f\") (result f32) (f32.const nan:0x200000)))"}
           {:verb :read-text :text "(module (func (result i32) (i32.const)))"}
-          {:verb :read-wast :name "probe.wast" :text "(module binary \"\\00asm\\01\\00\\00\\00\")\n(assert_malformed (module binary \"\\00asm\\02\\00\\00\\00\") \"unknown binary version\")\n(assert_invalid (module (func (result i32))) \"type mismatch\")"}]
+          {:verb :read-wast :name "probe.wast" :text "(module binary \"\\00asm\\01\\00\\00\\00\")\n(assert_malformed (module binary \"\\00asm\\02\\00\\00\\00\") \"unknown binary version\")\n(assert_invalid (module (func (result i32))) \"type mismatch\")"}
+          ;; review 769b's H1: a name section's local names, in index order (sample 7 the names already in CR6's order; 8 locals 2
+          ;; and 10, which CR6 orders 10 first; 9 twelve names, a hash map past CR6's eight), and the script that holds them
+          {:path ".tmp/attach-check/names-1.wasm" :full true} {:path ".tmp/attach-check/names-2.wasm" :full true}
+          {:path ".tmp/attach-check/names-3.wasm" :full true} {:verb :read-wast :path "test/core/kernel/wasm-names.wast"}]
    ;; LLVM's: the tree's hand-written modules, a probe, a text, a text the reader refuses
    :llvm [{:path "test/llvm/hw/dbg.ll" :full true} {:path "test/llvm/hw/implicit.ll"} {:path "test/llvm/probes/verify/addf.ll" :full true}
          {:text "; a module\n@g = global i32 7, align 4\n\ndefine i32 @f(i32 %x) {\nentry:\n  %y = add nsw i32 %x, 1 ; one\n  ret i32 %y\n}\n" :full true}
@@ -241,25 +245,28 @@
          {:jar ".tmp/attach-check/J.jar" :entry "J.class" :mode :symbolic}
          {:path "test/js/own/bun-loaders2/app/data/blob.wasm"}]})
 
+(defn- write-bytes [^String path ^bytes b]
+  (.mkdirs (.getParentFile (java.io.File. path)))
+  (java.nio.file.Files/write (.toPath (java.io.File. path)) b ^"[Ljava.nio.file.OpenOption;" (make-array java.nio.file.OpenOption 0)))
+
 (def crop-prepare
-  "What a crop's samples need made first: Wasm's binary module, wasm-sample.wast's first module encoded (no .wasm module is in
-  the tree), in the checkout's .tmp/attach-check/."
+  "What a crop's samples need made first: Wasm's binary modules (no .wasm module is in the tree), wasm-sample.wast's first module
+  encoded and wasm-names.wast's binary modules as they are (names-K.wasm, K the module's ordinal), in the checkout's
+  .tmp/attach-check/."
   {:wasm (fn [^String root]
-           (let [f (java.io.File. (str root "/.tmp/attach-check/wasm-sample.wasm"))
-                 [_ m] (first (filter #(= :text (first %)) (map (requiring-resolve 'arbace.repr.wasm.wast/module-of)
-                                                                 ((requiring-resolve 'arbace.repr.wasm.lex/read-sexps) (slurp (str root "/test/core/kernel/wasm-sample.wast"))))))
+           (let [mods (fn [f] (keep (requiring-resolve 'arbace.repr.wasm.wast/module-of)
+                                    ((requiring-resolve 'arbace.repr.wasm.lex/read-sexps) (slurp (str root "/test/core/kernel/" f)))))
+                 [_ m] (first (filter #(= :text (first %)) (mods "wasm-sample.wast")))
                  items ((requiring-resolve 'arbace.repr.wasm.text/module-items) m)]
-             (.mkdirs (.getParentFile f))
-             (java.nio.file.Files/write (.toPath f) ^bytes ((requiring-resolve 'arbace.repr.wasm.binary/encode) items nil)
-                                        ^"[Ljava.nio.file.OpenOption;" (make-array java.nio.file.OpenOption 0))))
+             (write-bytes (str root "/.tmp/attach-check/wasm-sample.wasm") ((requiring-resolve 'arbace.repr.wasm.binary/encode) items nil))
+             (doseq [[k [_ b]] (map vector (range 1 100) (filter #(= :binary (first %)) (mods "wasm-names.wast")))]
+               (write-bytes (str root "/.tmp/attach-check/names-" k ".wasm") b))))
    ;; the JVM's: test/jvm/fixtures/J.ae printed into its class file, and that file in a jar
    :jvm (fn [^String root]
           (let [d (str root "/.tmp/attach-check")
                 ^bytes b ((requiring-resolve 'arbace.repr.jvm.full/encode)
                           ((requiring-resolve 'arbace.repr.jvm/parse) (slurp (str root "/test/jvm/fixtures/J.ae"))))]
-            (.mkdirs (java.io.File. d))
-            (java.nio.file.Files/write (.toPath (java.io.File. (str d "/J.class"))) b
-                                       ^"[Ljava.nio.file.OpenOption;" (make-array java.nio.file.OpenOption 0))
+            (write-bytes (str d "/J.class") b)
             (with-open [z (java.util.zip.ZipOutputStream. (java.io.FileOutputStream. (str d "/J.jar")))]
               (.putNextEntry z (java.util.zip.ZipEntry. "J.class"))
               (.write z b 0 (alength b))
@@ -269,6 +276,26 @@
   "The crops whose :print takes a read's layer and gives the original text back (Wasm's layer prints bytes, its :print the
   canonical text)."
   #{:scheme :asm :llvm})
+
+(defn- hex ^String [^bytes b] (.formatHex (java.util.HexFormat/of) b))
+
+(defn- printed-back
+  "[PRINTED ORIGINAL] of a sample's value v read with args a, where the crop prints a read back to its input (review 769b's H1:
+  the attached value, not only the in-process one): Wasm's binary module read with :full encoded (arbace.repr.wasm.binary/encode)
+  against the file's bytes, the JVM's class file printed (but the bare forms') against its bytes, as hex; a text crop's forms
+  printed with their layer against the text. nil where there is none; a printer that throws gives its message."
+  [crop a v]
+  (let [p (fn [f] (try (f) (catch Throwable e (str "threw: " (or (.getMessage e) e)))))
+        file (fn [] (hex ((requiring-resolve 'arbace.attach.jvm/class-bytes) a)))]
+    (when (and (map? v) (seq (:forms v)) (not (and (map? (first (:forms v))) (:head (first (:forms v))))))
+      (cond
+        (= crop :wasm) (when (and (:full a) (:path a) (str/ends-with? (:path a) ".wasm"))
+                         [(p #(hex ((requiring-resolve 'arbace.repr.wasm.binary/encode) (:forms v) (:layer v)))) (file)])
+        (= crop :jvm) (when-not (= :bare (:mode a))
+                        [(p #((requiring-resolve 'arbace.attach.jvm/print-local) {:forms (:forms v)})) (file)])
+        (layer-prints crop) (when (:layer v)
+                              [(p #((requiring-resolve (symbol (str "arbace.attach." (name crop)) "print-local")) (select-keys v [:forms :layer :dialect])))
+                               (or (:text a) (slurp (:path a)))])))))
 
 (defn- crop-rows
   "[[NAME OK DETAIL] ...] of a crop of crop-samples."
@@ -290,6 +317,8 @@
                                (:layer pa) (= r (or (:text a) (slurp (:path a))))
                                :else true)
                          (count r)])))
+        backs (vec (keep (fn [[i a l r]] (when-let [[pl o] (printed-back crop a l)] [(= pl o) (= (first (printed-back crop a r)) o) i]))
+                         (map vector (range) args local rem)))
         _ (at/detach crop)
         ctl (do (at/attach crop {:env ctl-env})
                 (let [[cls msg t] (refusal #(at/request crop {:verb :garble :of (update (first args) :verb (fn [v] (or v (at/read-verbs crop))))}))]
@@ -306,6 +335,10 @@
       [[(str nm " print") (every? #(and (first %) (second %)) prints)
         (str (count prints) " printed both ways the same" (cond (layer-prints crop) "; with a layer, the original text byte for byte" (= crop :jvm) "; the class file's bytes (as hex) the original's, but the bare forms'") " ("
              (str/join ", " (map #(str (nth % 2) " characters") prints)) ")")]
+       [(str nm " printed back") (and (seq backs) (every? #(and (first %) (second %)) backs))
+        (str (count backs) " samples printed back to their input byte for byte from the value read in process and from the attached one"
+             (when-let [bad (seq (keep (fn [[x y i]] (when-not (and x y) (str "sample " (inc i) (when-not x " in process") (when-not y " attached")))) backs))]
+               (str "; not: " (str/join ", " bad))))]
        [(str nm " garbled-forms") (first ctl) (second ctl)]])))
 
 (defn check [^String root]

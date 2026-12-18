@@ -3396,6 +3396,16 @@ the client refuses it as `:malformed` with CR6's message (the unit's bytes do no
   their 8274 module commands (the read level's rows, all of them): **293 the same both ways**. In process 17.0 s (17 scripts a
   second); attached 24.5 s (12 a second; the server's reader 16.4 s of it); the server's start-up 1252 ms; the server's peak 977
   MiB, the client's 993 MiB.
+- **A wrong pass, found by review 769b (H1), and its fix:** the reader holds a function's local names in a sorted map
+  (`binary.ae`'s `apply-names`); CR6 has no sorted map, so the attached value holds them in an array map in CR6's order (locals 2
+  and 10 as `(10 2)`) or, past eight, a hash map. The value is `=` and judged the same, but `names-of` wrote the name section in
+  the map's order, so the attached value encoded back to other bytes than the file's; nothing compared an attached value's print
+  with the input. `names-of` now writes each function's local names in index order (`index-order`), whatever the map's kind.
+  The fixtures, `test/core/kernel/wasm-names.wast`'s three binary modules (local names 0-3, 2 and 10, 0-11) written into
+  `.tmp/attach-check/names-K.wasm`, are samples 7-10, and the row `wasm printed back` encodes each `.wasm` sample's attached value
+  and in-process value and compares them with the file: with e899e08f5's `names-of` it fails (2026-12-18 11:11:57-11:12:57 UTC:
+  samples 8 and 9 attached), with the fix it passes (11:10:36-11:11:54 UTC). The other crops have the same row: the JVM's class
+  files printed back (the bare forms' aside), and the text crops' forms printed with their layer back to the text.
 - **Owed:** the Go-built corpus (go-wasip1, go-js, 10 programs each; `bin/repr-wasm corpus build` runs TamaGo's go), read with
   `:read` both ways, on a host that builds it.
 
@@ -3498,6 +3508,10 @@ reader's; a printer that prints a map in its own order prints the two differentl
 - *Recommended: (a).* Carried; the next crops' writers are checked for the same (§17.11's judge compares their `.ae` texts).
   Assembly's (C's layout) sorts already; Wasm's did not and now does (a change of the text bin/repr-wasm read writes, §17.11's
   Wasm), so (a) asks the user's ruling for Wasm's writer as well as Scheme's.
+- **Open, for the user (review 769b's H1):** (a) holds for printers, not for a value's consumers: where a reader builds a sorted
+  map, its order is information CR6 does not keep (Wasm's `:local-names`). Wasm's encoder now sorts what it writes (§17.11's
+  Wasm), so no record depends on the ruling; the clause to add is the user's: (d) readers give no sorted maps, or their consumers
+  sort; or (c) above, CR6 keeps an array map's or a sorted map's order.
 
 **DECISION CR10-A16: a reader whose forms are inside its value.** Scheme's read-all gives `{:data [{:off :form} ...]}`; §17.4 makes
 `:forms` a unit of its own and keeps every other key in the head.
