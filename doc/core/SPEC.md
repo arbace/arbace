@@ -3614,7 +3614,12 @@ metadata), then the path of the first one, `a sorted map in the reply's value at
 :attrs]: CR10-A15 (a), no sorted map or set crosses the pipe (CR6 keeps no order): a plain map, whose printers sort, or a vector
 of pairs` (`ex-data` `{:attach/sorted PATH}`). On the client it is thrown before the request is written (the attachment kept);
 on the server the reply says it (`the reply does not encode: ...`, §17.11's M5 path), so a reader that builds one is a judged
-difference in every corpus, never a pass. The check is CR10's, not CR6's: CR6's other users (the kernel's units, the records)
+difference in every corpus, never a pass; in `attach check` too (queue 784b): every read and request of a row through the
+attachment is taken as its outcome, so a refused reply is one judged FAIL naming the path (`one side threw: the reply does not
+encode: a sorted map ... at PATH`) and the rows after it still run, and the server garbles a refused reply as it sends one.
+With f172136cf's xegpu reader, `attach check` stopped at the MLIR sample (962350483, 14:58:52-14:59:09 UTC: rc 1, no row
+judged); now it judges 92 rows, `read-samples.mlir` and its print failing at section 10 with the path (15:01:22-15:02:12; with
+f172136cf's Wasm reader as well, 92 judged, 10 failed, each naming its path, 15:04:13-15:05:06). The check is CR10's, not CR6's: CR6's other users (the kernel's units, the records)
 keep encoding what they encode.
 
 **The controls** (`attach check`): `sorted-request`, a request whose value holds `{:a [(sorted-map 2 "b" 1 "a")]}`, refused

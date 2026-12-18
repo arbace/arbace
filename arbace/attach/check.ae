@@ -130,7 +130,10 @@
   its bits: = without its NaN, review 769b's L2); since queue 740 their CR6 encodings byte for byte, and the crop's .ae texts
   byte for byte where it has one; since review 769b the crop's printed outputs of both values (prints)."
   [crop a b]
-  (or (when-let [d (enc/difference a b)] (str "CR6's judge: " (pr-str d)))
+  (or (let [t? #(and (vector? %) (= :thrown (first %)))]
+        ;; one side refused (a reply that does not encode, a sorted map refused by name with its path, CR10-A15 (a)): its message
+        (when (not= (t? a) (t? b)) (str "one side threw: " (second (if (t? a) a b)))))
+      (when-let [d (enc/difference a b)] (str "CR6's judge: " (pr-str d)))
       (when-not (java.util.Arrays/equals ^bytes (enc-bytes crop a) ^bytes (enc-bytes crop b)) "the CR6 encodings differ")
       (when-let [t (ae-texts crop)]
         (when-not (= (t a) (t b)) "the .ae texts differ"))
@@ -232,8 +235,10 @@
   (let [c-args {:path "test/core/kernel/c-sample.c" :base root}
         c-local (at/read :c c-args)
         h (at/attach :c)
-        c-rem (at/read :c c-args)
-        c-print (at/request :c {:verb :print :file-form (:file-form c-local) :forms (:forms c-local)})
+        ;; every read and request through the attachment taken as its outcome (queue 784b): a refused reply a judged row, not the
+        ;; check's end
+        c-rem (outcome #(at/read :c c-args))
+        c-print (outcome #(at/request :c {:verb :print :file-form (:file-form c-local) :forms (:forms c-local)}))
         bad-args {:path "test/core/kernel/no-such-file.c" :base root}
         e-local (outcome #(at/read :c bad-args))
         _ (at/detach :c)
@@ -245,7 +250,7 @@
         inc! (requiring-resolve 'arbace.c.repl/include!)
         units (requiring-resolve 'arbace.c.repl/units)
         _ (reset! @units {})
-        _ (inc! "<stddef.h>" 'c.attach-a)
+        _ (outcome #(inc! "<stddef.h>" 'c.attach-a))
         id1 (:id (get @at/attachments :c))
         u-rem (get @@units 'c.attach-a)
         _ (at/detach :c)
@@ -258,13 +263,17 @@
                    "func.func @f(%arg0: !xegpu.mem_desc<32x64xf16, #xegpu.mem_layout<stride = [1, 32], block = [16, 16]>>) {\n  return\n}\n")
         m-loc (mapv #(at/read :mlir {:text %}) secs)
         mh (at/attach :mlir)
-        m-rem (mapv #(at/read :mlir {:text %}) secs)
+        m-rem (mapv #(outcome (fn [] (at/read :mlir {:text %}))) secs)
         m-bad (keep-indexed (fn [i [a b]] (when-let [w (same :mlir a b)] [i w])) (map vector m-loc m-rem))
-        m-pr (every? true? (for [r m-loc :when (:forms r)]
-                             (= (at/request :mlir {:verb :print-section :forms (:forms r)})
-                                ((requiring-resolve 'arbace.attach.mlir/print-local) {:forms (:forms r)}))))
-        m-full (every? true? (for [[r s] (map vector m-loc secs) :when (:forms r)]
-                               (= s (at/request :mlir {:verb :print-section :forms (:forms r) :layer (:layer r)}))))]
+        ;; [I ATTACHED] of each section whose print differs (the generic print both ways; with its layer, the section's text)
+        m-pr (vec (keep-indexed (fn [i r] (when (:forms r)
+                                            (let [x (outcome #(at/request :mlir {:verb :print-section :forms (:forms r)}))]
+                                              (when-not (= x ((requiring-resolve 'arbace.attach.mlir/print-local) {:forms (:forms r)})) [i x]))))
+                                m-loc))
+        m-full (vec (keep-indexed (fn [i [r s]] (when (:forms r)
+                                                  (let [x (outcome #(at/request :mlir {:verb :print-section :forms (:forms r) :layer (:layer r)}))]
+                                                    (when-not (= s x) [i x]))))
+                                  (map vector m-loc secs)))]
     (at/detach :mlir)
     [["c-sample.c" (nil? (same :c c-local c-rem))
       (str "read in process and through the server: " (or (same :c c-local c-rem) "the same value, metadata included, the .ae texts byte for byte")
@@ -277,8 +286,10 @@
       (str "(c/include \"<stddef.h>\") through the attachment: request " id1 ", the unit the in-process one (" (count (:units u-rem)) " header unit)")]
      ["read-samples.mlir" (empty? m-bad)
       (str (count secs) " sections both ways: " (if (seq m-bad) (pr-str (first m-bad)) "the same values") "; the server started in " (:start-ms mh) " ms")]
-     ["read-samples.mlir print" (and m-pr m-full)
-      (str "each section's generic print both ways the same; printed with its layer, the section's text byte for byte")]]))
+     ["read-samples.mlir print" (and (empty? m-pr) (empty? m-full))
+      (if-let [[i x] (first (concat m-pr m-full))]
+        (str "section " i "'s print differs: " (pr-str x))
+        (str "each section's generic print both ways the same; printed with its layer, the section's text byte for byte"))]]))
 
 (def crop-samples
   "The crops attached since queue 740 (doc/core/SPEC.md §17.11): each one's samples, read arguments with paths under the root,
@@ -492,7 +503,7 @@
         prints (vec (for [[a v] (map vector args local)
                           :when (and (map? v) (seq (:forms v)) (not (and (map? (first (:forms v))) (:head (first (:forms v))))))]
                       (let [pa (cond-> (select-keys v [:forms :layer :dialect :file-form]) (not (layer-prints crop)) (dissoc :layer))
-                            r (at/request crop (assoc pa :verb :print))]
+                            r (outcome #(at/request crop (assoc pa :verb :print)))]
                         [(= r (pl pa))
                          (cond (= :bare (:mode a)) true   ; the JVM's bare forms set the producer's choices aside: other bytes
                                (= crop :jvm) (= r (.formatHex (java.util.HexFormat/of) ^bytes ((requiring-resolve 'arbace.attach.jvm/class-bytes) a)))
@@ -517,7 +528,7 @@
               (or (same crop l r) (str "the same both ways (" (if (and (map? l) (:forms l)) (str (count (:forms l)) " forms" (when (:error l) ", an error")) (pr-str l)) ")"))
               (when (zero? i) (str "; the server started in " (:start-ms h) " ms")))])
       [[(str nm " print") (every? #(and (first %) (second %)) prints)
-        (str (count prints) " printed both ways the same" (cond (layer-prints crop) "; with a layer, the original text byte for byte" (= crop :cpp) "; with :full, the original text byte for byte" (= crop :jvm) "; the class file's bytes (as hex) the original's, but the bare forms'") " ("
+        (str (count (filter first prints)) " of " (count prints) " printed both ways the same" (cond (layer-prints crop) "; with a layer, the original text byte for byte" (= crop :cpp) "; with :full, the original text byte for byte" (= crop :jvm) "; the class file's bytes (as hex) the original's, but the bare forms'") " ("
              (str/join ", " (map #(str (nth % 2) " characters") prints)) ")")]]
       (when (or (#{:wasm :jvm :cpp} crop) (layer-prints crop))
        [[(str nm " printed back") (and (seq backs) (every? #(and (first %) (second %)) backs))
