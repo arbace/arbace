@@ -525,7 +525,10 @@ DH4 is independent and the cheapest (DHS11).
   history's cascades use the base's graph, the interface is read from the text (parameters and name metadata, not the masks), and
   the sample is j2g-heavy (§2.6). None of the conclusions rests on a figure within a factor of two.
 
-## 10. Decisions for the user (DHS1-DHS14)
+## 10. Decisions for the user (DHS1-DHS14), ruled as recommended (the user, 2026-12-18)
+
+**Ruled (the user, 2026-12-18, about 13:55 UTC):** DHS1 to DHS14 all as recommended below: every (a); DHS7 (b) until CR6's
+encoder covers c2j's units; DH1 after the tag.
 
 - **DHS1 Identity and keys.** (a) **Stable ids for identity** (`ns/name` and §4.1), **content and interface hashes as keys only**,
   computed at a stage's end; (b) Unison's identity by hash, SCCs ordered by Weisfeiler-Lehman (go-whim built it and kept it as a
