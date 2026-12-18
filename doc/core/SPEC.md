@@ -6505,6 +6505,16 @@ continue), so a `core.return` inside a labelled loop was taken for its break. Th
 moved. `sig` now gives a number above `sContinue` in every loader (`LoadJava`'s 15 dropped), corejrt.ae's fresh marker objects'
 property: no label's signal is a step's.
 
+**Malformed input, refused alike** (the review's note; no lowering writes any of it). Two of its three differences are aligned
+with corejrt.ae: `scf.block` takes a `:label` that is present whatever its value, nil too (`hasAttr`, corejrt.ae's `contains?`;
+before, the twin refused `:label nil`), and `scf.switch :default false` is refused (before, the twin took it for no default).
+The third stays, documented: a CR9 clause (`obj.closure` without `:iface`) inside a labelled region. corejrt.ae's `compile-fn`
+keeps the cx's `:labels`, so a `scf.break` or labelled `scf.continue` in the clause to a label outside it loads, and refuses when
+it runs ("a clause ended with no core.return": the label's marker leaves the clause); the twin's `clauseOf` starts with no
+labels and refuses it at load ("no such label around"). Both refuse such a unit, at load or at the break; aligning the twin
+would mean loading a unit it can only refuse later, so corejrt.ae's `:labels nil` in `compile-fn` (as `compile-java-fn` has it)
+is the alignment if one is wanted.
+
 ## 25. CR11: Go's round trip (slice 1, queue 708)
 
 Go is CR11's third crop. Its first slice is the round trip (CR11-3 (a)) of the checked Go forms: each program of goi's corpus
