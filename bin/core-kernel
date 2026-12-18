@@ -517,6 +517,21 @@ EOF2
      || { [ $isa = amd64 ] && grep -q '^native, .*; 1 entries, [0-9]* steps' <<< "$r"; }; then
     echo "   ok   wides: native, its steps division's, long double's arithmetic and compares, conversions not exact: $(cut -c1-160 <<< "$r")"
   else echo "   FAIL wides: $r"; bad=$((bad + 1)); fi
+  # long double's software arithmetic (queue 737, §18): ldops and ldround native, on arm64 none of their operations a step but
+  # division's (the compares, the truncations, and add, sub and mul as native calls of the image's routines; their slow paths
+  # the steps, run); amd64: native, the wide class its steps (CR12-A13)
+  n=$((n + 1)); r=$(awk -F'\t' '$2 == "ldops" || $2 == "ldround" { print $2 ": " $3 ", " $4 }' "$nw/native-sample-.report")
+  why=$(awk -F'\t' '($2 == "ldops" || $2 == "ldround") && $3 == "step" && $4 !~ /ci\/WDiv/' "$nw/native-sample.img.tsv" | wc -l)
+  if [ "$(grep -c ': native, .*; 1 entries' <<< "$r")" = 2 ] && { [ $isa = amd64 ] || [ "$why" = 0 ]; }; then
+    echo "   ok   ldops: long double's arithmetic native, $( [ $isa = arm64 ] && echo "no operation a step but division's" || echo "its steps the wide class's"): $(tr '\n' ' ' <<< "$r" | cut -c1-200)"
+  else echo "   FAIL ldops: $why operations their steps; $(tr '\n' ' ' <<< "$r")"; bad=$((bad + 1)); fi
+  # wide values of more than 128 bits (queue 737, §18): bigs and bigq native, on arm64 their steps multiplication's alone, bigs's conditional yields of _BitInt(256) copied in the area (its function's stride 5); amd64: native, those yields
+  # its copy exits (the area holds none of them, CR12-A13)
+  n=$((n + 1)); r=$(awk -F'\t' '$2 == "bigs" || $2 == "bigq" { print $2 ": " $3 ", " $4 }' "$nw/native-sample-.report")
+  why=$(awk -F'\t' '($2 == "bigs" || $2 == "bigq") && $3 == "step" && $4 !~ /^num.int \(wbin\): a wide body of more than 128 bits: \.Mul$/' "$nw/native-sample.img.tsv" | wc -l)
+  if [ "$(grep -c ': native, .*; 1 entries' <<< "$r")" = 2 ] && { [ $isa = amd64 ] || { [ "$why" = 0 ] && grep -q '^fn [0-9]* .* bigs .* 5$' "$nw/native-sample.img"; }; }; then
+    echo "   ok   bigs: wide values over 128 bits native, $( [ $isa = arm64 ] && echo "their steps multiplication's" || echo "its steps the wide class's"): $(tr '\n' ' ' <<< "$r" | cut -c1-200)"
+  else echo "   FAIL bigs: $why operations their steps; $(tr '\n' ' ' <<< "$r")"; bad=$((bad + 1)); fi
   # native calls with floats (queue 692, §16): fmix, fhalf, fq and fbits entered from Go once each, then called natively; fq's
   # 0 / 0 its step in a natively called frame (its float slots the arena's), and fbits's signaling NaN's store
   n=$((n + 1)); r=$(awk -F'\t' '$2 == "fmix" || $2 == "fhalf" || $2 == "fq" || $2 == "fbits" { print $2 ": " $4 }' "$nw/native-sample-.report")
@@ -591,6 +606,16 @@ EOF2
   evx=$(nat_one 60 "$dir/native-sample.core" XW | cut -f1-4)
   if [ "$r" != "$evx" ]; then echo "   ok   control no-wsync: rejected by the judge (XW: status $(cut -f1 <<< "$r"), the evaluator's $(cut -f1 <<< "$evx"))"
   else echo "   FAIL control no-wsync: its run is the evaluator's"; bad=$((bad + 1)); fi
+  # controls (queue 737): the long double routines' results rounded toward zero (emit --x87-trunc), ldround's (XL); the limbs of
+  # a value over 128 bits added without their carries (emit --wide-nocarry), bigq's (XQ): the judge must reject each run
+  local ctl
+  for ctl in x87-trunc:XL wide-nocarry:XQ; do
+    arbace_tool -m arbace.kernel.native emit "$dir/native-sample.core" "$nw/${ctl%%:*}.img" --isa $isa --${ctl%%:*} || return 1
+    r=$(nat_one 60 --native "$nw/${ctl%%:*}.img" "$dir/native-sample.core" ${ctl##*:} | cut -f1-4); n=$((n + 1))
+    evx=$(nat_one 60 "$dir/native-sample.core" ${ctl##*:} | cut -f1-4)
+    if [ "$r" != "$evx" ]; then echo "   ok   control ${ctl%%:*}: rejected by the judge (${ctl##*:}: status $(cut -f1 <<< "$r"), the evaluator's $(cut -f1 <<< "$evx"))"
+    else echo "   FAIL control ${ctl%%:*}: its run is the evaluator's"; bad=$((bad + 1)); fi
+  done
   fi
   # the semantic controls of queue 692 run native-sample's ctl (argument X and a letter), one template's own result,
   # not the whole run's 7-bit checksum, which a wrong value may collide with
@@ -598,13 +623,15 @@ EOF2
   # flat.zero's and flat.copy's; the native call's return and its context's store, §15; fmul, fcvtzs, scvtf and fcvt: the
   # float templates', step 4; adc, sbcs, umulh, sbfx, ngc, cneg and clz: the wide templates', queue 692; the record's float
   # slots, stored by the call and loaded by the return, queue 692; va_start's varargs area and va_arg's store, vsum's; bfi and ubfx: the bit-fields'; the stack
-  # pointer's store and the size's rounding: the VLAs'; crt.LabelBase's movz: goto *e's)
+  # pointer's store and the size's rounding: the VLAs'; crt.LabelBase's movz: goto *e's; the routines' return to their call
+  # site: the long double routines', and ngcs: the negation of more than two limbs, queue 737)
   local hd heads
   if [ $isa = arm64 ]; then
     heads=(stp ldp 'sub (reg x27) (reg x20)' 'str (reg x27) (mem (reg x19) (imm 160))' fmul fcvtzs scvtf fcvt
            adc sbcs umulh sbfx ngc cneg clz 'str (reg x17) (mem (reg x27) (imm 40))' 'ldr (reg x17) (mem (reg x27) (imm 40))'
            'add (reg x11) (reg x21) (imm 16)' 'str (reg x16) (mem (reg x11) (imm 0))' bfi ubfx
-           'str (reg x8) (mem (reg x19) (imm 176))' 'and (reg x8) (reg x8) (imm -16)' 'movz (reg x16) (imm 96) (shift lsl (imm 16))')
+           'str (reg x8) (mem (reg x19) (imm 176))' 'and (reg x8) (reg x8) (imm -16)' 'movz (reg x16) (imm 96) (shift lsl (imm 16))'
+           'br (reg x15)' ngcs)
   else
     # amd64's (CR12-A8): an instruction of each template's kind, its ModRM's reg field changed, its text kept
     heads=("${native_amd64_heads[@]}")

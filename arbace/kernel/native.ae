@@ -14,7 +14,8 @@
 
   -main emit UNIT IMAGE [--isa arm64|amd64] [--without KIND,...] [--no-poll] [--no-entry-poll] [--no-ncall] [--no-fallback]
                          [--no-regs] [--no-spill] [--no-wsync] [--f32-fcvt] [--refuse F,...] [--no-ycopy]
-                         [--no-va-store] [--bits-unsigned] [--no-vla-sp] [--igoto-first] [--red-zone] [--write-r14]
+                         [--no-va-store] [--bits-unsigned] [--no-vla-sp] [--igoto-first] [--x87-trunc] [--wide-nocarry]
+                         [--red-zone] [--write-r14]
                           the unit's code commands emitted into the native image IMAGE for the ISA (arm64 by default: its
                           words, each with its form; amd64: its instructions, each with its offset, bytes, form and the
                           matcher's MCInst text, CR12-A8), the exit tables, the refusals; --without takes kinds out of the
@@ -38,7 +39,10 @@
                           --bits-unsigned extracts every bit-field unsigned, a signed one too (a control: the judge must
                           reject); --no-vla-sp leaves the stack pointer where it was after a VLA's or alloca's allocation (a
                           control: the next allocation overlaps it, the judge must reject); --igoto-first sends every goto *e
-                          to the function's first label (a control: the judge must reject); amd64's (the loader's whitelist
+                          to the function's first label (a control: the judge must reject); --x87-trunc rounds the long double
+                          routines' results toward zero (queue 737: crt rounds to nearest even; a control: the judge must
+                          reject); --wide-nocarry adds and subtracts the limbs of a value of more than 128 bits without their
+                          carries (queue 737, a control: the judge must reject); amd64's (the loader's whitelist
                           must refuse each, CR12-A8): --red-zone a store below RSP after each prologue's first instruction,
                           --write-r14 a write of R14 there
   -main emit-list DIR LIST [--isa arm64|amd64]
@@ -114,9 +118,10 @@
 ;; 15 the resume offset, 16 the countdown, then (§15) the innermost native frame as Go re-enters it: 17 its slots, 18 its
 ;; base, 19 its function, 20 the arena's top; 21 the arena's limit (0: no native call), 22 the C stack's pointer, 23 its
 ;; lowest address, 24 the table of native entries by function; 25 the float slots of the frame Go entered (step 4); 26 the
-;; wide registers' native area of the frame Go entered (queue 692, §16).
+;; wide registers' native area of the frame Go entered (queue 692, §16); 27 the address of crt's FFlags, 28 of crt's RoundMode
+;; (queue 737: the software formats' fast paths read the rounding direction and raise FE_INEXACT as crt's do).
 
-(def env-words 27)
+(def env-words 29)
 (def env-resume 15)
 (def env-poll 16)
 (def env-cur-slots 17)
@@ -129,6 +134,8 @@
 (def env-fntab 24)
 (def env-fslots 25)
 (def env-wslots 26)
+(def env-fflags 27)
+(def env-round 28)
 (def record-words
   "A native call's record at the arena's top, below the callee's slots: the return address, the caller's slots, base,
   function and C stack pointer, and its float slots (the context's word 25, queue 692)."
@@ -181,6 +188,10 @@
 (def ^:dynamic *ycopy* true) ; the yields' copies of class f and w (false: emit --no-ycopy, a control: the result stale)
 (def ^:dynamic *wtys* nil) ; an atom: value name -> its wide type (the :ty of the operation that made it, or of the yield copied)
 (def ^:dynamic *controls* #{}) ; an ISA's own controls (amd64: :red-zone, :write-r14)
+(def ^:dynamic *isa-state* nil) ; an atom: the ISA's own state of the function being emitted (arm64: the runtime's routines its
+                                ; sites call, emitted once after the body by the ISA's :epilogue!, queue 737)
+(def ^:dynamic *x87-round* true) ; the x87 routines' rounding (false: emit --x87-trunc, a control: the judge must reject the run)
+(def ^:dynamic *wcarry* true)   ; the carries of more than two limbs (false: emit --wide-nocarry, a control: the judge must reject)
 
 (defn ins! [f] (swap! *items* conj [:ins f]))
 (defn label! [] (keyword (str "L" (swap! *nlab* inc))))
@@ -204,6 +215,15 @@
         wout (get *wregs* (first (nth op 1)))]
     (swap! *exits* conj (cond-> {:kind kind :op (.get ^IdentityHashMap *index* op) :resume resume :name (str (k/op-name op))}
                           (and *wsync* (or (seq win) wout)) (assoc :win win :wout wout)))
+    (+ 2 i)))
+
+(defn wcopy-exit!
+  "A copy exit (queue 737, CR12-P23 (b)): Go makes the wide register a from the native area when it holds it, copies Go's
+  value into b and b's into the area (its count 0 when it has more limbs than the area's), resuming at the label resume: its
+  code."
+  [a b resume]
+  (let [i (count @*exits*)]
+    (swap! *exits* conj {:kind :wcopy :op -1 :resume resume :name "wcopy" :win [a] :wout b})
     (+ 2 i)))
 
 (defn yield-exit!
@@ -301,8 +321,49 @@
                                                 (bit-and x (unsigned-bit-shift-right -1 (- 64 b))))))]
     (if (= 2 (:limbs t)) [lo (fix hi)] [(fix lo) 0])))
 
-(defn wslot-off [k]
-  (let [off (* 24 k)] (when (> (+ off 16) 32760) (refuse "native" nil "a wide register too far")) off))
+(def ^:dynamic *wstride*
+  "The words a wide register takes in the native area of the function being emitted (queue 737, the three-word scheme
+  extended): its limbs, as many as the largest wide type of the function has (at least two, at most the ISA's :max-limbs),
+  then their count. 3 on amd64 (its wide class is its steps, CR12-A13) and for a function of no type over 128 bits."
+  3)
+
+(defn wslot-off
+  "The native area's offset of the wide register k (queue 737: up to 16 MiB; the ISA addresses the far ones, arm64 by pages)."
+  [k]
+  (let [off (* 8 *wstride* k)] (when (> (+ off (* 8 (dec *wstride*))) 16773120) (refuse "native" nil "a wide register too far")) off))
+
+(defn wcount-off
+  "The offset of a wide register's count of limbs from its first limb's: its last word."
+  []
+  (* 8 (dec *wstride*)))
+
+(defn wconst-all
+  "crt's WParse of the text v wrapped to t, as t's limbs (any number), its top limb fixed (sign-extended or cleared above N)."
+  [t ^String v]
+  (let [[neg v] (cond (.startsWith v "-") [true (subs v 1)] (.startsWith v "+") [false (subs v 1)] :else [false v])
+        [base v] (if (or (.startsWith ^String v "0x") (.startsWith ^String v "0X")) [16 (subs v 2)] [10 v])
+        b (java.math.BigInteger. ^String v (int base))
+        b (if neg (.negate b) b)
+        m64 (.subtract (.shiftLeft java.math.BigInteger/ONE 64) java.math.BigInteger/ONE)
+        ls (mapv (fn [i] (.longValue (.and (.shiftRight b (int (* 64 i))) m64))) (range (:limbs t)))
+        r (mod (:n t) 64)
+        fix (fn [^long x] (if (zero? r) x (if (:signed t) (bit-shift-right (bit-shift-left x (- 64 r)) (- 64 r))
+                                                (bit-and x (unsigned-bit-shift-right -1 (- 64 r))))))]
+    (update ls (dec (count ls)) fix)))
+
+(defn fn-wstride
+  "The stride of the code command op's wide registers (*wstride*): one more than the most limbs of a wide type its operations
+  name (:ty of a wide result or of an operation over wide operands, :from of a wide operand), at least 3, at most one more
+  than the ISA's :max-limbs (2 when it has none)."
+  [ops max-limbs]
+  (let [ls (for [o ops
+                 :let [opts (k/op-opts o) [oc rc] (op-sig opts) as (:attrs opts)]
+                 :when (or (= :w rc) (some #{:w} oc))
+                 kk [:ty :from]
+                 :let [v (get as kk)]
+                 :when (and v (re-matches #"[suqd][0-9]+" (nm v)))]
+             (:limbs (wtype v)))]
+    (inc (min max-limbs (reduce max 2 ls)))))
 
 (def wide-heads
   '#{.LoadWide .Norm .Add .Sub .Mul .And .Or .Xor .Neg .Not .Shl .Shr .Conv crt/WFromInt64 crt/WFromUint64 crt/WFromFloat64
@@ -390,11 +451,12 @@
   [op opts]
   (if-not *fallback*
     (table-op! op opts)
-    (let [items @*items* exits @*exits* free @*free* ffree @*ffree* defined @*defined*]
+    (let [items @*items* exits @*exits* free @*free* ffree @*ffree* defined @*defined* ist (some-> *isa-state* deref)]
       (try (table-op! op opts)
            (catch arbace.lang.ExceptionInfo x
              (if-let [o (:native/op (ex-data x))]
                (do (reset! *items* items) (reset! *exits* exits) (reset! *free* free) (reset! *ffree* ffree) (reset! *defined* defined)
+                   (when *isa-state* (reset! *isa-state* ist))
                    (step-op! op (str o (when-let [kd (:native/kind (ex-data x))] (str " (" kd ")")) ": " (.getMessage x))))
                (throw x)))))))
 
@@ -450,11 +512,21 @@
     :i (to-slot! a b)
     :f (do (when-not (<= 0 (* 8 (max a b)) 32760) (refuse "native" nil "a float slot too far"))
            ((isa :copy-f!) a b))
-    :w (let [ty (or (get @*wtys* v) (refuse opname nil "a wide yield of no known type"))
-             t (wtype ty)]
-         (when (> (:limbs t) 2) (refuse opname nil "a wide yield of more than 128 bits (" (:name t) ")"))
-         (swap! *wtys* assoc res ty)
-         ((isa :copy-w!) (wslot-off a) (wslot-off b)))))
+    :w (let [ty (get @*wtys* v)
+             t (when ty (wtype ty))
+             ck (get *isa* :copy-w-checked!)
+             wcopy! (fn [why] (swap! *steps* conj (str opname " (wcopy): " why))
+                      (let [end (label!)] (exit! (wcopy-exit! a b end)) (deflabel! end)))]
+         (when ty (swap! *wtys* assoc res ty))
+         (cond
+           ;; the area holds it (queue 737: its limbs, as many as the function's stride allows)
+           (and t (<= (:limbs t) (dec *wstride*))) ((isa :copy-w!) (wslot-off a) (wslot-off b))
+           ;; Go holds it (more limbs than the stride: the area's count 0): Go copies it, an exit counted as a step (CR12-P23 (b))
+           t (wcopy! (str "a wide yield of more limbs than the area's (" (:name t) ")"))
+           ;; of no known type (a call's result): the area's words copied when it holds the value (its count not 0), else the
+           ;; copy exit; an ISA without the check (amd64's, whose wide class is its steps, CR12-A13) its copy exit
+           ck (let [end (label!)] (ck (wslot-off a) (wslot-off b) (wcopy-exit! a b end)) (deflabel! end))
+           :else (wcopy! "a wide yield of no known type")))))
 
 (defn- value-op!
   "scf.if, scf.seq or scf.stmt-expr of class f or w: as class i's, the yield copied by its class."
@@ -728,7 +800,8 @@
               *regs* regs *labels* (atom {:defs #{} :used #{}}) *jumps* nil *defined* (atom #{}) *fid* (lng (:fn as))
               *pending* (when *regvals* (atom {})) *pendable* (if *regvals* (pendable rs) #{})
               *label-codes* (vec (distinct (for [o ops :when (= 'cf.label (k/op-name o))] (lng (:label (:attrs (k/op-opts o)))))))
-              *fregs* fregs *ffree* (atom (isa :ftemps)) *wregs* wregs *wtys* (atom {}) *frame* (lng (:frame as 0))]
+              *fregs* fregs *ffree* (atom (isa :ftemps)) *wregs* wregs *wtys* (atom {}) *frame* (lng (:frame as 0))
+              *isa-state* (atom {}) *wstride* (fn-wstride ops (get *isa* :max-limbs 2))]
       (let [body (label!)
             me (get *callees* (lng (:fn as)))]
         ;; the prologue (:start, every entry from Go) and the native entry (:nentry, §15) when the function has one
@@ -737,10 +810,13 @@
         (binding [*callable* (boolean me) *ret-f32* (boolean (:ret-f32 me))]
           (stmts! (rs 0))
           (return! :next nil))
+        ;; the ISA's code after the body: arm64's runtime routines its sites call (queue 737)
+        (when-let [ep (get *isa* :epilogue!)] (ep))
         (let [{:keys [defs used]} @*labels*]
           (when-let [m (seq (remove defs used))] (refuse "cf.br" nil "a jump to the label " (first m) " not in the unit")))
         (let [[code offs] ((isa :assemble) @*items*)]
           {:fn (lng (:fn as)) :ni ni :nI @nI :body (offs body) :nentry (if me (offs :nentry) -1) :NF (if me (:NF me) -1)
+           :wstride *wstride*
            :code code
            :exits (mapv (fn [x] (assoc x :resume (when (:resume x) (offs (:resume x))))) @*exits*)})))))
 
@@ -777,7 +853,7 @@
             (let [f (binding [*steps* (atom [])]
                       (let [f (emit-code x)] (assoc f :steps @*steps*)))]
               (.append sb (str "fn " fid " " (:nI f) " " (count (:code f)) " " (:body f) " " (count (:exits f)) " " fname " " (:nentry f)
-                               " " (:NF f) "\n"))
+                               " " (:NF f) (when (not= 3 (:wstride f)) (str " " (:wstride f))) "\n"))
               ((isa :code-lines) sb (:code f))
               (doseq [[i {:keys [kind op resume win wout] xname :name}] (map-indexed vector (:exits f))]
                 (.append sb (str "x " (+ 2 i) " " (name kind) " " op " " (or resume -1) " " xname
@@ -827,7 +903,8 @@
                               *wsync* (not (some #{"--no-wsync"} more)) *f32-nan* (not (some #{"--f32-fcvt"} more))
                               *ycopy* (not (some #{"--no-ycopy"} more)) *va-store* (not (some #{"--no-va-store"} more))
                               *bits-sign* (not (some #{"--bits-unsigned"} more)) *vla-sp* (not (some #{"--no-vla-sp"} more))
-                              *igoto-cmp* (not (some #{"--igoto-first"} more))
+                              *igoto-cmp* (not (some #{"--igoto-first"} more)) *x87-round* (not (some #{"--x87-trunc"} more))
+                              *wcarry* (not (some #{"--wide-nocarry"} more))
                               *controls* (set (keep {"--red-zone" :red-zone "--write-r14" :write-r14} more))
                               *refuse-fns* (set (some-> (opt more "--refuse") (str/split #",")))]
                       (summary (write-image! unit image without)))]
@@ -861,5 +938,5 @@
                                 " functions written" (when (seq (:unresolved st)) (str "; unresolved sites at lines " (str/join ", " (:unresolved st))))))
                   (flush)
                   (System/exit (if (seq (:unresolved st)) 1 0)))
-    (do (println "usage: arbace.kernel.native emit UNIT IMAGE [--isa arm64|amd64] [--without KIND,...] [--no-poll] [--no-entry-poll] [--no-ncall] [--no-fallback] [--no-regs] [--no-spill] [--no-wsync] [--f32-fcvt] [--refuse F,...] [--no-ycopy] [--no-va-store] [--bits-unsigned] [--no-vla-sp] [--igoto-first] [--red-zone] [--write-r14] | emit-list DIR LIST [--isa arm64|amd64] | mutate HOW IMAGE OUT | templates SOURCE IMAGE")
+    (do (println "usage: arbace.kernel.native emit UNIT IMAGE [--isa arm64|amd64] [--without KIND,...] [--no-poll] [--no-entry-poll] [--no-ncall] [--no-fallback] [--no-regs] [--no-spill] [--no-wsync] [--f32-fcvt] [--refuse F,...] [--no-ycopy] [--no-va-store] [--bits-unsigned] [--no-vla-sp] [--igoto-first] [--x87-trunc] [--wide-nocarry] [--red-zone] [--write-r14] | emit-list DIR LIST [--isa arm64|amd64] | mutate HOW IMAGE OUT | templates SOURCE IMAGE")
         (System/exit 2))))
