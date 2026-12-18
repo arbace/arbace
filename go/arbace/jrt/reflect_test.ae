@@ -1104,3 +1104,92 @@ allocation; NullPointerException for null; IllegalAccessException for java.lang.
       (.Error t "a class with no source: its placeholder resolved"))
     (when (!= (aget testLoads "other R Ltest.L;") 0)
       (.Error t "test.L loaded"))))
+
+;; ---------------------------------------------------------------------------------------
+;; Method.invoke of an interface's method on an object of a class made at run time (CR9-54 (b), queue 765): the class's
+;; own method is called, as Java dispatches; the interface's invoker converts the receiver to the interface's Go type, which
+;; such an object has for an interface of the closed world only (pprint's PrettyFlush, an AOT package's interface, on
+;; pprint's proxy of Writer).
+
+(go/var ^{:tag (slice string) :doc "testLog765: what TestMethodInvokeDynReceiver's methods were called, in order.\n"} testLog765)
+
+(go/type testFlush765
+  "testFlush765 is the Go interface of an interface outside the closed world (as an AOT package's), which an object of a
+class made at run time has not.\n"
+  (interface Object_I (Is_testFlush765 []) (Ppflush__V [])))
+
+(go/type testDyn765
+  "testDyn765 is an object of a class made at run time (as j2g's DynSub_C: its class, the interfaces it implements
+nominally, marked dynamic), without the Go methods of testFlush765.\n"
+  (struct Object ^{:tag (* Class)} cls ^{:tag (map (* Class) bool)} ifaces))
+(go/method Ref ^any [^{:tag (* testDyn765)} t] (when (== t nil) (return nil)) t)
+(go/method GetClass__Class ^{:tag (* Class)} [^{:tag (* testDyn765)} t] (.-cls t))
+(go/method ToString__String ^{:tag (* String)} [^{:tag (* testDyn765)} t] (Object_toString t))
+(go/method Clone__O ^any [^{:tag (* testDyn765)} t] (panic (CloneNotSupported t)))
+(go/method DynImplements ^bool [^{:tag (* testDyn765)} t ^{:tag (* Class)} c] (aget (.-ifaces t) c))
+
+(go/type testDynGo765
+  "testDynGo765 is an object of a class made at run time whose Go type has the interface's methods (as Dyn has every
+interface of the closed world's), its class with no method of its own: the interface's invoker is called.\n"
+  (struct testDyn765))
+(go/method Is_testFlush765 [^{:tag (* testDynGo765)} t])
+(go/method Ppflush__V [^{:tag (* testDynGo765)} t] (set! testLog765 (append testLog765 "the Go method")))
+
+(go/type testAot765 "testAot765 is an object of a compiled class implementing the interface.\n"
+  (struct Object ^{:tag (* Class)} cls))
+(go/method Ref ^any [^{:tag (* testAot765)} t] (when (== t nil) (return nil)) t)
+(go/method GetClass__Class ^{:tag (* Class)} [^{:tag (* testAot765)} t] (.-cls t))
+(go/method ToString__String ^{:tag (* String)} [^{:tag (* testAot765)} t] (Object_toString t))
+(go/method Clone__O ^any [^{:tag (* testAot765)} t] (panic (CloneNotSupported t)))
+(go/method Is_testFlush765 [^{:tag (* testAot765)} t])
+(go/method Ppflush__V [^{:tag (* testAot765)} t] (set! testLog765 (append testLog765 "the compiled class's")))
+
+(go/func TestMethodInvokeDynReceiver
+  "TestMethodInvokeDynReceiver: CR9-54 (b), queue 765. The interface as an AOT package defines it (its isInstance the Go
+assertion, else a dynamic object's nominal check; its invoker the Go assertion); a class made at run time implementing it
+with a method of its own (as setMethod adds one with no slot); Method.invoke of the interface's method on its object calls
+the class's method. The negative controls: a compiled class's object, and a dynamic object whose class has no method of its
+own but whose Go type has the interface's, take the interface's invoker as before.\n"
+  [^{:tag (* testing/T)} t]
+  (let [iface (Define (addr (lit ClassInfo :Name "test.Flush765" :Kind KindInterface
+                                 :Modifiers (bit-or AccPublic AccInterface AccAbstract) :Go "arbace/jrt.testFlush765")))
+        dc (DefineDynamic (addr (lit ClassInfo :Name "test.Proxy765" :Kind KindClass :Modifiers AccPublic :Super Object_class
+                                     :Interfaces (lit (slice (* Class)) iface) :Go "arbace/jrt.testDyn765 (a proxy)")))
+        dc2 (DefineDynamic (addr (lit ClassInfo :Name "test.Reify765" :Kind KindClass :Modifiers AccPublic :Super Object_class
+                                      :Interfaces (lit (slice (* Class)) iface) :Go "arbace/jrt.testDynGo765 (a reify)")))
+        ac (Define (addr (lit ClassInfo :Name "test.Aot765" :Kind KindClass :Modifiers AccPublic :Super Object_class
+                              :Interfaces (lit (slice (* Class)) iface) :Go "arbace/jrt.testAot765")))]
+    (set! (.-IsInstance (.Info iface))
+          (fn ^bool [^any x]
+            (let [(values _ ok) (assert testFlush765 x)]
+              (when ok (return true)))
+            (and (!= x nil) (IsDynamic x) (dynNominal x iface true))))
+    (set! (.-Methods (.Info iface))
+          (lit (slice MethodInfo)
+               (lit MethodInfo :Name "ppflush" :Return Prim_void :Modifiers (bit-or AccPublic AccAbstract)
+                    :Invoke (fn ^any [^any this ^{:tag (slice any)} args] (.Ppflush__V (assert testFlush765 this)) nil))))
+    (set! (.-Methods (.Info dc))
+          (lit (slice MethodInfo)
+               (lit MethodInfo :Name "ppflush" :Return Prim_void :Modifiers AccPublic
+                    :Invoke (fn ^any [^any this ^{:tag (slice any)} args]
+                              (set! testLog765 (append testLog765 "the class's own")) nil))))
+    (set! (.-Methods (.Info ac))
+          (lit (slice MethodInfo)
+               (lit MethodInfo :Name "ppflush" :Return Prim_void :Modifiers AccPublic
+                    :Invoke (fn ^any [^any this ^{:tag (slice any)} args] (.Ppflush__V (assert (* testAot765) this)) nil))))
+    (let [o (addr (lit testDyn765 :cls dc :ifaces (lit (map (* Class) bool) [iface true])))
+          o2 (addr (lit testDynGo765 :testDyn765 (lit testDyn765 :cls dc2 :ifaces (lit (map (* Class) bool) [iface true]))))
+          a (addr (lit testAot765 :cls ac))
+          m (.GetMethod_String_Class1__Method iface (Str "ppflush") nil)]
+      (.MarkDynamic o)
+      (.MarkDynamic o2)
+      (range [_ c (lit (slice (struct ^string name ^any obj ^string want))
+                       (lit _ "a class made at run time, its own method" o "the class's own")
+                       (lit _ "a compiled class" a "the compiled class's")
+                       (lit _ "a class made at run time with no method of its own" o2 "the Go method"))]
+        (set! testLog765 nil)
+        (.Invoke_O_O1__O m (.-obj c) nil)
+        (when (or (!= (len testLog765) 1) (!= (aget testLog765 0) (.-want c)))
+          (.Errorf t "Method.invoke of %s's ppflush on %s: %v, want %s" (.-Name (.Info iface)) (.-name c) testLog765 (.-want c))))
+      (when (!= (.GetDeclaringClass__Class (.GetMethod_String_Class1__Method (GetClass o) (Str "ppflush") nil)) dc)
+        (.Error t "getMethod on the class made at run time: not its own method")))))

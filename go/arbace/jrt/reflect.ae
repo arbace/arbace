@@ -465,7 +465,8 @@ java.lang.String.valueOf(java.lang.Object).\n"
   "Invoke_O_O1__O is Method.invoke: for an instance method, NullPointerException for a null
 receiver and IllegalArgumentException for one that is not an instance of the declaring class;
 the arguments checked and converted (convertArgs); the method called through its invoker,
-virtually; an exception it throws wrapped in InvocationTargetException; a primitive result
+virtually (an interface's method on an object of a class made at run time: the class's own,
+dynReceiver); an exception it throws wrapped in InvocationTargetException; a primitive result
 boxed, void giving null.\n"
   ^any [^{:tag (* Method)} m ^any obj ^{:tag (* RefArray)} args]
   (let [info (.-info m)]
@@ -481,10 +482,44 @@ boxed, void giving null.\n"
       (when (not (.IsInstance_O__Z (.-clazz m) obj))
         (panic (IllegalArgumentException_New_String
                  (Str (+ "object of type " (.GoName (GetClass obj)) " is not an instance of " (.GoName (.-clazz m))))))))
-    (let [cargs (convertArgs (.-params m) args)]
-      (when (== (.-Invoke info) nil)
+    (let [cargs (convertArgs (.-params m) args)
+          inv (.-Invoke (.dynReceiver m obj))]
+      (when (== inv nil)
         (panic (AbstractMethodError_New_String (Str (+ (.GoName (.-clazz m)) "." (.-Name info))))))
-      (Box (callWrapping (fn ^any [] ((.-Invoke info) obj cargs)))))))
+      (Box (callWrapping (fn ^any [] (inv obj cargs)))))))
+
+(go/method dynReceiver
+  "dynReceiver is the member Method.invoke calls on receiver obj: m's own, unless m is an interface's
+instance method and obj an object of a class made at run time (a Dynamic marked dynamic: a proxy,
+reify, deftype or class of Java forms the evaluator made), whose class's public method of m's name
+and parameters (Class.getMethod's, publicMethods) is called when a class declares it (the receiver's
+class or a superclass, not an interface), with an invoker, not abstract: Java's dispatch (JLS 15.12.4.4), CR9-54 (b), queue 765. The interface's
+invoker converts the receiver to the interface's Go type, which such an object (j2g's Dyn or a
+DynSub_C) has for an interface of the closed world only; a compiled namespace's interface outside it
+(an AOT package's: pprint's PrettyFlush on pprint's proxy of Writer) it has not, and the conversion
+panicked. Otherwise, and when no class declares it (a proxy's method of a slot is its interface's
+member, whose Go method reaches the slot), m's.\n"
+  ^{:tag (* MethodInfo)} [^{:tag (* Method)} m ^any obj]
+  (let [info (.-info m)
+        c (.-clazz m)]
+    (when (or (!= (bit-and (.-mods m) AccStatic) 0) (== obj nil) (not (.IsInterface__Z c)))
+      (return info))
+    (let [(values _ dyn) (assert Dynamic obj)]
+      (when (or (not dyn) (not (IsDynamic obj)))
+        (return info)))
+    (let [rc (GetClass obj)]
+      (when (or (== rc nil) (== rc c))
+        (return info))
+      (let [ms (.publicMethods rc)
+            ^{:tag (* reflMember)} best nil]
+        (range [i e ms]
+          (when (and (== (.-Name (.-m e)) (.-Name info)) (sameParams (.-Params (.-m e)) (.-Params info)))
+            (when (or (== best nil) (.assignableFrom (.-Return (.-m best)) (.-Return (.-m e))))
+              (set! best (addr (aget ms i))))))
+        (when (or (== best nil) (== (.-m @best) info) (== (.-Invoke (.-m @best)) nil)
+                  (!= (bit-and (.-Modifiers (.-m @best)) AccAbstract) 0) (.IsInterface__Z (.-decl @best)))
+          (return info))
+        (.-m @best)))))
 
 (go/method Ref ^any [^{:tag (* Method)} t] (when (== t nil) (return nil)) t)
 (go/method GetClass__Class ^{:tag (* Class)} [^{:tag (* Method)} t] Method_class)
