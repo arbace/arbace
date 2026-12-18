@@ -260,12 +260,38 @@
 (defn path-in "path-out's inverse: op with :sym PATH, every :code (sym .I...) it holds made (sym PATH.I...)." [op ^String p]
   (map-code-refs #(if (.startsWith ^String % ".") (str p %) %) (update-attrs op #(assoc % :sym p))))
 
+(defn- defmethod-key
+  "A region that adds a method to a multimethod (its entry block's MultiFn/addMethod call): [MULTI DISPATCH], the var the
+  multimethod is read from (unit.global-get's :name, through an obj.cast) and the dispatch value's constant (core.const's
+  :datum, :class or :var); else nil."
+  [ops]
+  (let [by (into {} (for [o ops :when (k/op? o) r (second o)] [r o]))
+        src (fn src [v] (when-let [o (by v)] (if (= 'obj.cast (k/op-name o)) (src (first (nth o 3))) o)))]
+    (first (for [o ops :when (and (k/op? o) (= 'obj.call (k/op-name o))
+                                   (str/ends-with? (str (:member (attrs-of o))) "MultiFn/addMethod"))
+                 :let [[t d] (nth o 3) to (src t) do* (by d)
+                       mn (when (and to (= 'unit.global-get (k/op-name to))) (:name (attrs-of to)))
+                       dv (when (and do* (= 'core.const (k/op-name do*))) (some #(get (attrs-of do*) %) [:datum :class :var]))]
+                 :when (and (string? mn) (string? dv))]
+             [mn dv]))))
+
+(defn- first-set "The :name of the first unit.global-set in x, at any depth, else nil." [x]
+  (cond (and (k/op? x) (= 'unit.global-set (k/op-name x))) (:name (attrs-of x))
+        (map? x) nil
+        (coll? x) (some first-set x)
+        :else nil))
+
 (defn- region-key
   "A region's name within its operation: its method ([CLASS KEY], unit.java's :methods), else the name of the first var its
-  entry block sets (unit.global-set's :name), else nil."
+  entry block sets (unit.global-set's :name), else a multimethod's method it adds ([MULTI DISPATCH], defmethod-key), else
+  the first var it sets at any depth (a defmulti's, a def in a top-level let), else nil, named by its place (review 757
+  L1, CR6-P26)."
   [op ^long i r]
-  (or (get (:methods (attrs-of op)) i)
-      (first (for [o (k/block-ops (second r)) :when (and (k/op? o) (= 'unit.global-set (k/op-name o)))] (:name (attrs-of o))))))
+  (let [ops (k/block-ops (second r))]
+    (or (get (:methods (attrs-of op)) i)
+        (first (for [o ops :when (and (k/op? o) (= 'unit.global-set (k/op-name o)))] (:name (attrs-of o))))
+        (defmethod-key ops)
+        (first-set r))))
 
 (defn- uniq
   "names made unique: a name's first use kept, a repeat [NAME K], K from 2 the first that is no name given or made (review
@@ -738,6 +764,19 @@
             (add! [:control "data-edit" (and (= mv want) (> (count want) 1))
                    (str (count mv) " of " (dec (count kb)) " units moved by name, " (count want) " name the type (the shell and "
                         (dec (count want)) " bindings)" (when (not= mv want) (str "; moved " (pr-str (sort-by k/pr-data mv)))))]))))
+      ;; a method inserted before a multimethod's others (CR6-P26; review 757 L1): one region more, named by its multimethod
+      ;; and dispatch value; no other region renamed or moved, the shell (its :forms, the count of its regions) moved
+      (let [msrc (str root "/test/core/kernel/munits")
+            [p2] (edit-input "clojure-regions" msrc nil ["(defmethod area :square" "(defmethod area :triangle [s] (:base s))\n\n(defmethod area :square" "cr6/msample.ae"] work)
+            [[_ u1]] (lower-input root "clojure" "cr6.msample" msrc nil)
+            [[_ u2]] (lower-input root "clojure" "cr6.msample" p2 nil)]
+        (if (or (vector? u1) (vector? u2))
+          (add! [:control "region-inserted" false (str "not lowered: " (pr-str (if (vector? u1) u1 u2)))])
+          (let [ka (dissoc (unit-keys reg u1) [:link] counters-name) kb (dissoc (unit-keys reg u2) [:link] counters-name)
+                mv (vec (for [n (keys kb) :when (and (contains? ka n) (not= (get ka n) (get kb n)))] n))
+                added (vec (remove (set (keys ka)) (keys kb)))]
+            (add! [:control "region-inserted" (and (= mv [["unit.clojure" "clojure" "cr6.msample"]]) (= added [["unit.clojure" "clojure" "cr6.msample" :region "cr6.msample/area" ":triangle"]]))
+                   (str (count mv) " moved " (pr-str mv) ", new " (pr-str added))]))))
       ;; a Python module's constant inserted first (CR6-P24; review 757 M7): every later code object's path of constants'
       ;; indices moves (the link's), no unit's name; the module's unit alone moves
       (let [pp (str root "/test/core/kernel/python_sample.ir")
