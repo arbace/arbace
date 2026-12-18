@@ -3324,11 +3324,12 @@ apart, review 769b's L2); the two values' CR6 encodings (one unit of the crop's 
 `.ae` text byte for byte where it has one (`ae-texts`: C's unit texts, Scheme's forms file, assembly's, Wasm's, LLVM's and the
 JVM's layouts, C++'s unit text, Python's forms written by `write-forms` after the judge's sort, `python-sorted`: not the text
 `bin/repr-python read` writes for an attached value, CR10-P3 (b); Haskell's forms file written by `forms-text` after the
-judge's sort, `haskell-sorted`, metadata maps included, CR10-H4); and, since review 769b (M1), **the crop's printed output of both values** (`prints`): Wasm's
+judge's sort, `haskell-sorted`, metadata maps included, CR10-H4; OCaml's forms file written by `write-forms` after the judge's
+sort, `ocaml-sorted`, CR10-O4); and, since review 769b (M1), **the crop's printed output of both values** (`prints`): Wasm's
 binary encoder with the layer (a script's commands each), the JVM's class file, as hex, the text crops' `:print` with the layer,
 and C++'s `:print` of the file form and the forms (queue 773: mode `:full`'s original text, else mode `:lines`) and
 Python's (queue 786: mode `:full`'s the file's bytes, else the printer's text) and Haskell's (queue 787: mode `:full`'s the
-module's text, else the braces layout). The values and texts judge what the reader gave; the printed outputs judge what a consumer makes of it, where an order or a map's kind CR6 does
+module's text, else the braces layout) and OCaml's (queue 788: mode `:full`'s the file's bytes, else the printer's text). The values and texts judge what the reader gave; the printed outputs judge what a consumer makes of it, where an order or a map's kind CR6 does
 not keep could still matter (H1, Wasm's). A crop absent from `prints` (C's, MLIR's) is judged without; a crop attached later adds
 its printer there.
 
@@ -3793,13 +3794,81 @@ refused, where b136791a0's judge took it for the same). Its `.ae` writer
   a crop path) and `attach check` and the corpora against it; mode `:lines` over the corpora; the testsuite and nofib under
   their tests' own flags (all.T's, the Makefiles').
 
+#### OCaml (repr/ocaml's native reader, queue 788)
+
+- **The reader:** repr/ocaml's native reader (arbace.repr.ocaml.native, the reader of the round trip since 2026-11-07, OC170:
+  OCaml 5.5.0's lexer and parser ported, no ocamlc and no ocdump), the helper's dump text it writes
+  (`arbace.repr.ocaml.parser/dump`, and in mode `:full` the layout's, `native/layout-text`) converted into OCaml forms
+  (`arbace.repr.ocaml.convert/convert`, `convert-full`), written as the forms file `bin/repr-ocaml read` writes (`write-forms`,
+  `read-check`) and read back (CR10-O1). The helper's route (tools/ocdump on the host's compiler-libs) stays out, a host
+  toolchain's (CR10-A14 (c)).
+- **The verbs** (`arbace.attach.ocaml`): `:read` `{:path :file :full :toplevel}`: the file at `:path` read under `:file` (the
+  dump's file name, in the file form's metadata; absent, the path's last name, as `bin/repr-ocaml read` names it; a corpus's
+  path relative to its base, as the round trip's native read names it), `:full` mode `:full` (the layout in the metadata's
+  `:layout`, `bin/repr-ocaml read --full`), `:toplevel` a toplevel script (ocdump's `--use-file`; else an interface for an
+  `.mli`, an implementation otherwise). Its value `{:forms [FILE]}`, FILE the `(ocaml/impl ...)`, `(ocaml/intf ...)` or
+  `(ocaml/toplevel ...)` form, or `{:error ERROR}`, the `(ocaml/error KIND MESSAGE)` form of a file the parser (in mode
+  `:full`, or the layout's lexer) rejects. `:print` `{:forms [FILE]}`: mode `:full`'s the file's bytes (`full-text`, a byte
+  mark its byte) as Latin-1 characters, one a byte; else the printer's text (`print-file`).
+- **CR10-A15 (a):** the forms' maps are the reader's, plain; the writer writes a map's entries in their order (the file form's
+  `{:file :ocaml :mode :layout}`, a node's attributes), which CR6 does not keep, so the judge's printer sorts (`ocaml-sorted`,
+  CR10-P3 (b), CR10-O4); the control `ocaml canon-removed` (the sort undone: 5 of 10 samples refused, the `.ae` texts differ).
+  The forms hold no double (a float constant is its text, `(float "1.5")`): the judge's controls change sample 1's value 5
+  ways of the 6, each refused.
+- **The samples** (`attach check`, 2026-12-18 18:12:36-18:14:13 UTC): test/ocaml/samples' `core.ml` (`:full` and `:lines`),
+  `core.mli`, `classes.ml`, `effects.ml` (`:full`), `modules.ml` (`:lines`), `ops.ml` read under `:file "attach/ops.ml"`
+  (`:full`), `types.ml` read as a toplevel script (`:toplevel`), test/ocaml/errors/lexer_01.ml (the lexer's error form both
+  ways), a file that is not there (thrown both ways). Rows: the ten samples; `ocaml print` (8 printed both ways the same, the
+  `:full` ones the file's bytes); `ocaml printed back` (5); `ocaml garbled-forms`; `ocaml judge controls`; `ocaml
+  canon-removed`; `ocaml request keys` (`:file` the file form's `:file` both ways, `:toplevel` an `ocaml/toplevel` form both
+  ways). 145 judged, 0 failed (129 before, with the GHC installation here).
+- **The corpora** (`bin/core-kernel attach corpus ocaml ocaml:CORPUS[@ROOT],... both`, mode `:full`, the text level's read;
+  stage 0, GOMAXPROCS=4, the three parts at once): every corpus of test/ocaml/corpora.edn, its `.ml` and `.mli` files under its
+  paths as `bin/repr-ocaml`'s corpus_list selects them, each read under its path relative to the base. Refused before any
+  read: a base that is not a directory, an `@ROOT` for the samples (the checkout's), a selection whose count is not `:files` or
+  whose digest is not test/core/attach-corpora.edn's (CR10-O2: measured from fresh extractions of the pins, the SHA-256 of
+  ocaml-5.5.0.tar.xz and the ten opam tarballs checked first, go-whim's whiml at its commit and tree hash; every count and line
+  count the corpora file's).
+
+| corpus | when (UTC) | files | the same both ways (of them error forms) | thrown | in process | attached (the server's reader) | peak: server, client |
+|---|---|---:|---:|---:|---|---|---|
+| testsuite (179633 lines) | 18:15:54-18:22:55 | 1862 | 1862 (61) | 0 | 96.2 s, 19.3 a second | 161.4 s, 11.5 a second (95.1 s) | 1210, 1270 MiB |
+| stdlib, compiler-sources, compiler-backend (227179 lines) | 18:15:54-18:25:28 | 744 | 744 (2) | 0 | 125.9 s, 5.9 a second | 222.5 s, 3.3 a second (124.3 s) | 1215, 1233 MiB |
+| whiml, samples, the ten opam corpora (152744 lines) | 18:15:54-18:25:10 | 556 | 556 (17) | 0 | 120.2 s, 4.6 a second | 216.7 s, 2.6 a second (120.3 s) | 3422, 3631 MiB |
+
+  **3162 files (559556 lines), every one the same both ways; none thrown, none different.** The 80 error forms (the
+  testsuite's 61, yojson's 11, astring's and cmdliner's 2 each, fmt's and uutf's 1, the stdlib's 2 templates) are the files
+  test/ocaml/read-results.edn records as the native parser's rejections, each passing there by its own verdict (OC213 (a): the
+  testsuite's by their tests' references; the opam set's and the stdlib's as their builds read them, a toplevel script's or
+  a template's read); read again as a list of those 80 (18:25:55-18:26:02 UTC), each an error form both ways, so the counts per corpus
+  are the same files. OCaml's bounds in test/core/attach-thrown.edn are 0 for its 16 corpora. Attached is about 1.7 times
+  the in-process time (1.8 on the compiler's sources): the server's reader takes the in-process time, the rest is CR6's
+  encoding of mode `:full`'s layouts. The three parts ran at once on the VM's 8 cores (4 threads each): their rates are not
+  one run's alone. whiml's files (7 of 58479 lines) make the third part's peak.
+- **The controls (queue 788):** a stdlib tree of the same 150 files, `stdlib/list.ml` one line longer: refused by its digest
+  (status 1), the pinned tree's accepted (status 0; 18:26:16-18:26:18 UTC); a list of two OCaml reads that throw: `BOUND ocaml allthrow` and
+  `NOTHING JUDGED`, status 1 (18:26:18-18:26:23 UTC); a server that drops `:file` and `:toplevel` (an ARBACE_PATH overlay of
+  server.ae, 18:26:33-18:28:07): `attach check` 145 judged, 7 failed, OCaml's `request keys` and its samples 7 (`[:forms 0 2
+  :file] "attach/ops.ml" against "ops.ml"`) and 8 (`ocaml/toplevel against ocaml/impl`), and Haskell's four that send `:file`;
+  the judge's controls and `canon-removed` above; `bin/core-kernel attach embedded` (18:28:07-18:29:37): PASS, 226 embedded
+  namespaces, 214 loaded with them, none a crop path (arbace/attach/ is `excluded` and a crop path, CR10-A28 (a)).
+- **The compiled server (CR10-A28 (a)):** `bin/core-kernel attach program ocaml DIR` (18:29:37-18:29:45) copies into src/ the
+  16 files of `arbace_crop_paths` the server loads, each under one of OCaml's sources, the key's (`crop-sources*`'s `:ocaml`:
+  arbace/repr/ocaml.ae, arbace/repr/ocaml/, arbace/attach/ocaml.ae, with `server-sources`): the attach layer's three
+  (arbace/attach.ae, server.ae, ocaml.ae), the kernel's two and repr/ocaml's eleven (actions, ast, convert, doc, docstrings,
+  lex, native, parser, print, report, tables; arbace/repr/ocaml.ae, the command line, is not loaded). OCaml's key at this
+  tree: 5e166696800fc2a8e2f61eda9981316d74e495822c5a3f0b0c85d8b3362bfc16.
+- **Owed, the main host's:** `bin/heavy-lock bin/core-kernel attach build ocaml`, then `attach check` and the corpora against
+  the compiled program (`ARBACE_ATTACH_OCAML=$(bin/core-kernel attach path ocaml)`); the corpora in mode `:lines`.
+
 #### Where 740 stops, and the readers after it
 
 Seven crops are attached (C, MLIR, Scheme, assembly, Wasm, LLVM, the JVM); C++ the eighth since queue 760 (§17.11's C++). The
 others, by what each needs:
 - **A native reader of a large front end, not yet tried:** Haskell's (arbace.repr.haskell's native reader; 1989 modules extracted
   on the VM; *attached by queue 787*, §17.11's Haskell), Python's (arbace.repr.python.parser; CPython 3.14.10's tarball here, not extracted; *attached by queue 786*, §17.11's Python), Rust's (arbace.repr.rust.native;
-  its crates here as packed crates), OCaml's (its native reader to be confirmed; the 5.5.0 tarball here). Each fits the design
+  its crates here as packed crates), OCaml's (its native reader to be confirmed; the 5.5.0 tarball here; *attached by queue 788*,
+  §17.11's OCaml). Each fits the design
   (Arbace's own reader, text in) but is evaluated on stage 0 at the front ends' rates (the Rust front's 81% in the evaluator,
   CRS19), so its slices are the next task's, each with its corpus extracted first.
 - **Data the VM lacks:** C++'s native reader (`read-cpp-native`, no oracle) reads libstdc++'s headers from the tree made from gcc
@@ -4063,6 +4132,38 @@ pass).
   fails `attach check` at three rows, d6eabdea5's judge passed it).
 - (b) Relative paths resolved against the module's directory: a request's meaning then depends on `:file`.
 - (c) The gate derives the installation (8 s, the corpus's tarball fetched, about 34 MB): the gate's step would fetch.
+- *Recommended: (a).* Built.
+
+#### Decisions 788 adds (CR10-O1 onwards)
+
+**DECISION CR10-O1: the value of an OCaml read.**
+- (a) **The forms file's form:** the converter's forms written by `write-forms`, checked by `read-check` and read back,
+  `{:forms [FILE]}`, or `{:error ERROR}`: what `bin/repr-ocaml read` writes and `print` reads (CR10-H1 (a)'s rule).
+- (b) The converter's forms as they are: `read-check` makes them `=` to the read back ones, but the round trip reads the file.
+- (c) The dump's text, a string: no forms crossing.
+- *Recommended: (a).* Built.
+
+**DECISION CR10-O2: the identity of OCaml's corpora** (787c's rule: a corpus run refuses a tree that is not its pin's).
+test/ocaml/corpora.edn records counts and lines, no digest; the tarball's tree has no marker naming its SHA-256 (its VERSION),
+an opam package's an empty `.extracted`.
+- (a) **The attach layer's table, test/core/attach-corpora.edn:** per corpus the count and the `sums-digest` of its selection,
+  measured once from fresh extractions of the pins (their SHA-256 checked first), refused when either differs.
+- (b) test/ocaml/corpora.edn gains `:digest`: repr/ocaml's record, every OCaml step's key moves, and its `corpus check` would
+  not check it.
+- (c) The count alone, and the markers: a tree of the same count and other content passes (787's M2).
+- *Recommended: (a).* Built.
+
+**DECISION CR10-O3: OCaml's corpora, which reads.**
+- (a) **Mode `:full`, the text level's read, every file of the 16 corpora** (the round trip's and the opam set's), each under its
+  path relative to the base, a file's kind by its extension.
+- (b) Both modes: twice the reads for no form `:full` lacks (`:lines`' forms are `:full`'s less the layout).
+- (c) The files the record passes by a toplevel's read (`own verdict: read as the toplevel reads ...`) read with `:toplevel`
+  too: a second read of 17 files, whose plain read the record classes already.
+- *Recommended: (a).* Carried; (b) owed as a run.
+
+**DECISION CR10-O4: CR10-A15 (a) for OCaml's `.ae` text.** `write-forms` writes a map's entries in their order.
+- (a) **The judge's printer sorts** (`ocaml-sorted`, haskell-sorted's walk), the writer as it is: CR10-P3 (b).
+- (b) The writer sorts: repr/ocaml's forms files change (its round trip's records read them).
 - *Recommended: (a).* Built.
 
 ### 17.12 The attach layer out of the executables (queue 807)
