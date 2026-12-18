@@ -53,7 +53,8 @@
 
 (def ae-texts
   "Each crop's .ae text of a read's value, for the judge's byte for byte (queue 740): C's unit texts, Scheme's forms file (with
-  the layer when the read has one, as bin/repr-scheme read --full writes it), assembly's (its header, an item a line, the layer), Wasm's (a module's, or a script's commands'), LLVM's (a module's, with its layer), the JVM's (repr/jvm's layout)."
+  the layer when the read has one, as bin/repr-scheme read --full writes it), assembly's (its header, an item a line, the layer), Wasm's (a module's, or a script's commands'), LLVM's (a module's, with its layer), the JVM's (repr/jvm's layout), C++'s (the unit's,
+  repr/c's layout)."
   {:c (fn [a] (when (and (map? a) (:file-form a)) ((requiring-resolve 'arbace.repr.c/unit-texts) a "f")))
    :asm (fn [a] (when (and (map? a) (:forms a)) ((requiring-resolve 'arbace.repr.asm/ae-text) (:forms a) (:layer a) (:dialect a))))
    ;; Wasm's: a module's (arbace.repr.wasm/ae-text, its layer with :full), or a script's commands each so
@@ -105,8 +106,9 @@
   "Each crop's printer of a read's value, for the judge (review 769b's M1): what the crop's own printer makes of the value, so
   that a difference no value comparison sees (a map's order or kind that a printer depends on) is seen in its output. Wasm's
   binary encoder (arbace.repr.wasm.binary/encode, with the layer; a script's commands each), as hex; the JVM's class file (its
-  :print), as hex; the text crops' :print with the layer. A crop absent here (C's, MLIR's: their samples print both ways in
-  attach check) is judged without."
+  :print), as hex; the text crops' :print with the layer; C++'s :print of the file form and the forms (queue 773: mode
+  :full's original text, the file form saying so, else mode :lines). A crop absent here (C's, MLIR's: their samples print both
+  ways in attach check) is judged without."
   {:wasm (fn [v] (when (and (map? v) (vector? (:forms v)))
                    (let [encode (requiring-resolve 'arbace.repr.wasm.binary/encode)
                          e (fn [items layer] (printing #(hex (encode items layer))))
@@ -118,7 +120,9 @@
                   (printing #((requiring-resolve 'arbace.attach.jvm/print-local) {:forms (:forms v)}))))
    :scheme (text-print :scheme)
    :asm (text-print :asm)
-   :llvm (text-print :llvm)})
+   :llvm (text-print :llvm)
+   :cpp (fn [v] (when (and (map? v) (:file-form v))
+                  (printing #((requiring-resolve 'arbace.attach.cpp/print-local) (select-keys v [:file-form :forms])))))})
 
 (defn- same
   "nil when the two values are the same, else why not: CR6's difference (kinds, values and metadata at every depth, a double by
@@ -343,7 +347,8 @@
   "[PRINTED ORIGINAL] of a sample's value v read with args a, where the crop prints a read back to its input (review 769b's H1:
   the attached value, not only the in-process one): Wasm's binary module read with :full encoded (arbace.repr.wasm.binary/encode)
   against the file's bytes, the JVM's class file printed (but the bare forms') against its bytes, as hex; a text crop's forms
-  printed with their layer against the text. nil where there is none; a printer that throws gives its message."
+  printed with their layer against the text; C++'s mode :full read printed (its file form saying :positions :full) against
+  the file's bytes (Latin-1, a character a byte; queue 773). nil where there is none; a printer that throws gives its message."
   [crop a v]
   (let [p printing
         file (fn [] (hex ((requiring-resolve 'arbace.attach.jvm/class-bytes) a)))]
@@ -353,6 +358,9 @@
                          [(p #(hex ((requiring-resolve 'arbace.repr.wasm.binary/encode) (:forms v) (:layer v)))) (file)])
         (= crop :jvm) (when-not (= :bare (:mode a))
                         [(p #((requiring-resolve 'arbace.attach.jvm/print-local) {:forms (:forms v)})) (file)])
+        (= crop :cpp) (when (and (:full a) (:file-form v))
+                        [(p #((requiring-resolve 'arbace.attach.cpp/print-local) (select-keys v [:file-form :forms])))
+                         ((requiring-resolve 'arbace.repr.cpp/latin1) (:path a))])
         (layer-prints crop) (when (:layer v)
                               [(p #((requiring-resolve (symbol (str "arbace.attach." (name crop)) "print-local")) (select-keys v [:forms :layer :dialect])))
                                (or (:text a) (slurp (:path a)))])))))
@@ -392,15 +400,28 @@
 (def unordered
   "Each crop's .ae writer with CR10-A15's map order undone, for the canon-removed control (review 769b's M2): [VAR MAKE], MAKE
   of the var's function its stand-in. Scheme's layer's fixed keys (layer-str) printed as pr-str prints them; Wasm's canon the
-  identity; the JVM's entries in the map's order; assembly's and LLVM's writer, C's layout, its maps in their order."
+  identity; the JVM's entries in the map's order; assembly's and LLVM's writer, C's layout, its maps in their order; C++'s, whose
+  forms hold no map but their metadata, C's layout's metadata (meta-str: its flags and entries sorted) in the map's order (queue
+  773; the :line and :column left out, a flag or a symbol tag written alone, as meta-str writes them)."
   (let [layout (fn [orig]
                  (let [v (requiring-resolve 'arbace.repr.c.layout/form-str)]
-                   (fn [x] (if (map? x) (str "{" (str/join ", " (map (fn [[k y]] (str (@v k) " " (@v y))) x)) "}") (orig x)))))]
+                   (fn [x] (if (map? x) (str "{" (str/join ", " (map (fn [[k y]] (str (@v k) " " (@v y))) x)) "}") (orig x)))))
+        meta-order (fn [_]
+                     (let [v (requiring-resolve 'arbace.repr.c.layout/form-str)]
+                       (fn [m]
+                         (let [m (dissoc m :line :column)
+                               tag (:tag m)
+                               simple (and (symbol? tag) (empty? (dissoc (meta tag) :line)))]
+                           (apply str (for [[k y] m]
+                                        (cond (true? y) (str "^" k " ")
+                                              (and simple (= k :tag)) (str "^" (@v y) " ")
+                                              :else (str "^{" (@v k) " " (@v y) "} "))))))))]
     {:scheme ['arbace.repr.scheme.full/layer-str (fn [_] pr-str)]
      :wasm ['arbace.repr.wasm/canon (fn [_] identity)]
      :jvm ['arbace.repr.jvm/entries (fn [_] seq)]
      :asm ['arbace.repr.c.layout/form-str layout]
-     :llvm ['arbace.repr.c.layout/form-str layout]}))
+     :llvm ['arbace.repr.c.layout/form-str layout]
+     :cpp ['arbace.repr.c.layout/meta-str meta-order]}))
 
 (defn- undone
   "f called with the var sym names bound to (make its-function) (with-redefs-fn): a fix undone, for a control."
@@ -479,7 +500,7 @@
       [[(str nm " print") (every? #(and (first %) (second %)) prints)
         (str (count prints) " printed both ways the same" (cond (layer-prints crop) "; with a layer, the original text byte for byte" (= crop :cpp) "; with :full, the original text byte for byte" (= crop :jvm) "; the class file's bytes (as hex) the original's, but the bare forms'") " ("
              (str/join ", " (map #(str (nth % 2) " characters") prints)) ")")]]
-      (when (or (#{:wasm :jvm} crop) (layer-prints crop))
+      (when (or (#{:wasm :jvm :cpp} crop) (layer-prints crop))
        [[(str nm " printed back") (and (seq backs) (every? #(and (first %) (second %)) backs))
         (str (count backs) " samples printed back to their input byte for byte from the value read in process and from the attached one"
              (when-let [bad (seq (keep (fn [[x y i]] (when-not (and x y) (str "sample " (inc i) (when-not x " in process") (when-not y " attached")))) backs))]

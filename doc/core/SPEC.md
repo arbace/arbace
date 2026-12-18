@@ -3314,8 +3314,9 @@ corpus CROP SPEC MODE`.
 `enc/difference` (kinds, values and metadata at every depth, a double by its bits: `=` without its NaN, so `=` is not asked
 apart, review 769b's L2); the two values' CR6 encodings (one unit of the crop's dialect) byte for byte (CR10-A18); the crop's
 `.ae` text byte for byte where it has one (`ae-texts`: C's unit texts, Scheme's forms file, assembly's, Wasm's, LLVM's and the
-JVM's layouts, C++'s unit text); and, since review 769b (M1), **the crop's printed output of both values** (`prints`): Wasm's binary encoder with
-the layer (a script's commands each), the JVM's class file, as hex, and the text crops' `:print` with the layer. The values and
+JVM's layouts, C++'s unit text); and, since review 769b (M1), **the crop's printed output of both values** (`prints`): Wasm's
+binary encoder with the layer (a script's commands each), the JVM's class file, as hex, the text crops' `:print` with the layer,
+and C++'s `:print` of the file form and the forms (queue 773: mode `:full`'s original text, else mode `:lines`). The values and
 texts judge what the reader gave; the printed outputs judge what a consumer makes of it, where an order or a map's kind CR6 does
 not keep could still matter (H1, Wasm's). A crop absent from `prints` (C's, MLIR's) is judged without; a crop attached later adds
 its printer there.
@@ -3329,13 +3330,16 @@ its printer there.
   list made a vector; a form's metadata dropped, or added where it has none; a double's sign flipped; a long made one more; a
   string made longer; a keyword renamed), each fed to `same` against the value and each refused; at least three must apply.
 - `CROP canon-removed` (M2): the crop's `.ae` writer with CR10-A15's order undone for the run (`unordered`: Scheme's
-  `layer-str`, Wasm's `canon`, the JVM's `entries`, C's layout's `form-str` for assembly and LLVM): some sample's attached value
+  `layer-str`, Wasm's `canon`, the JVM's `entries`, C's layout's `form-str` for assembly and LLVM, and for C++, whose forms hold
+  no map but their metadata, C's layout's `meta-str` writing a form's metadata in its map's order, its flags and entries
+  unsorted, queue 773): some sample's attached value
   must be refused (the `.ae` texts differ), so the `.ae` comparison is shown to see an order its writer depends on.
 - `wasm judge sees H1` (M1's control): `names-2.wasm`'s attached value is the same, and with `names-of`'s index order undone
   (e899e08f5's `names-of`) it is refused, the printed outputs differ. The reviewer's probe on e899e08f5's `names-of` and this
   judge, 2026-12-18 11:15:37 UTC: names-2-10 and names-0-11 **different** (the printed outputs), names-0-3 the same; with the fix
   (11:15:40) all three the same, each attached value encoded back to its file.
-- `CROP printed back` (H1): each sample's value, in process and attached, printed back to its input byte for byte.
+- `CROP printed back` (H1): each sample's value, in process and attached, printed back to its input byte for byte (Wasm's
+  `:full` binary modules, the JVM's class files but the bare forms', the layered text crops', C++'s `:full` reads: queue 773).
 - `scheme deep form` (M5): a list 20000 deep, read attached: refused with a message naming the value's depth (below).
 
 **Review 769b's lows.** Taken: L1, a thrown exception without a message judged by its printed form, as the server's reply
@@ -3520,12 +3524,18 @@ attach corpus`, whose reads go through `read`.
   it; `bin/core-kernel attach corpus cpp` sets it (`cpp_sysroot`), and the server inherits it with the current directory, whose
   `cpp/target/host` the reader reads (CR10-A25). The APKBUILD pin (`:alpine-clang23`) is the oracle's provenance, not read.
 - **No order to fix:** C++'s `.ae` writer is C's layout (`arbace.repr.cpp/unit-text`), maps sorted (CR10-A15 holds); the judge's
-  `.ae` text is that unit text, the forms' and the file form's metadata included through CR6's difference and encoding.
+  `.ae` text is that unit text, the forms' and the file form's metadata included through CR6's difference and encoding. The
+  forms hold no map but their metadata, which C's layout's `meta-str` writes sorted (its flags, then its entries): the
+  `cpp canon-removed` control undoes that sort (queue 773).
 - **The samples** (`attach check`, 11:14:35-11:15:27 UTC, its last run; CR10-A26): test/cpp/samples' `classes.cpp` (`:full`, 10 forms),
   `decls.cpp` (17), `vexing.cpp` with `-DN=2 -iquote test/cpp/samples` (`:full`, 3) and `auto.cpp` at gnu++17 (`:full`, 4), the
   tree's samples that include no header; a file that is not there (thrown both ways, its path); four printed both ways the same,
   the three `:full` ones the original text byte for byte; the control refused, `:malformed`, at byte 514, in 71 ms. 62 judged, 0
-  failed (55 before).
+  failed (55 before). Under 740's judge (queue 773, 760 merged onto ec50708de; 11:59:14-12:00:12 UTC): 90 judged, 0 failed, C++'s
+  ten rows the five samples, `cpp print`, `cpp printed back` (the three `:full` samples, in process and attached, the file's
+  bytes), `cpp garbled-forms` (at byte 514, 86 ms), `cpp judge controls` (sample 1's value changed five ways of the six, no
+  double in it, each refused) and `cpp canon-removed` (`meta-str`'s order undone: 2 of the 5 samples refused, sample 1 first,
+  the `.ae` texts differ).
 - **The corpora** (`bin/core-kernel attach corpus cpp cpp:LIST,... both 1`, mode `:full`: each file read as the round trip's own
   judge reads it at level 5, under its name, its modelled options and `-iquote` its directory, a coroutines file below C++20 at
   C++20 (CR10-A27); the lists `bin/lib/repr-cpp/pp-check --corpus C --sample N --lists-only` makes, `bin/cppi list samples`;
@@ -3576,6 +3586,16 @@ attach corpus`, whose reads go through `read`.
   6 differ (linux-headers' asm/ and linux/types.h, linux/random.h, which libstdc++'s src/c++11/random.cc reaches) and are left
   out of the tree, as sysroot.bash says: a file that reads them finds them absent on both paths alike; the main host (amd64) has
   them at their digests.
+- **Again under 740's stricter judge (queue 773, 760 merged onto ec50708de, 2026-12-18 UTC):** the same lists, stage 0,
+  GOMAXPROCS=4, at most three runs at once; `same` now also compares C++'s printed outputs (`prints`). gxx-dg whole but the
+  three below, in three parts at once (12:01:12-12:26:14): 18063 files (107460 forms; 4 thrown), 18063 the same both ways;
+  gxx-old-deja whole (12:25:34-12:39:03): 3229 (14352 forms; 2 thrown, ctor1.C's and memtemp19.C's NullPointerException), 3229
+  the same; c-c++-common whole (12:25:34-12:32:37): 3251 (28500 forms; 5 thrown), 3251 the same; libstdcxx-testsuite-every-40
+  (12:28:08-12:51:02): 244 (1593 forms), 244 the same; `parse/limits-initializer1.C` under a deadline of 600 s (12:34:12-12:38:02):
+  the same both ways (96.6 s in process, 110.0 s attached). **No file's verdict moved: 24788 the same both ways.**
+  `cpp0x/nsdmi-union6.C` and `cpp2a/paren-init38.C` read attached alone (12:40:21-12:40:32): the server dies on each (exit
+  status 2), as before. Queue 771's fixes of the five files (`cpp-crashes-771-1218`) are not on this branch: here the five
+  behave as in 760's run.
 - **Owed:** libstdc++'s testsuite whole (9725 files: about 20 h both ways on one thread at the VM's 7.4 s a file, the headers'
   reads); the two crashes and the two exceptions, again once repr/cpp's next task fixes the reader; gxx-modules' lists (the dg check's);
   C++'s compiled server program (§17.9: `bin/heavy-lock bin/core-kernel attach build cpp`) and `attach check` and the corpora
