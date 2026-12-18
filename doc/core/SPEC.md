@@ -4311,6 +4311,15 @@ failed):
   collections (5) as b4750769b's: the host's noise, no change. So a heap round trip costs about 26 ns a suspended frame, the
   coroutines' 10-16 ns (§19.3 states it). The heap route stays the evaluator's (CR7-OS4): the lowerings' generators suspend
   shallow (Python's and OCaml's at their prompt); a deep suspension is the shape where the compiled route's coroutines win.
+- **O1, a tail with steps between** (its own commit). The loader's `tail` (`go/arbace/coremanaged/load.ae`) marked a step
+  tail when its value's one use was a return or a yield, wherever in the block: with steps between (a display before the
+  return), the tail step returned at once and they never ran. Fixed: `tailAt`, the use the very next step of the same block
+  at each level of the yields (the review's mut3). Rows: the grid's `tail-skip` (a closure: 1 + 1, display 2, return; expected
+  `22`, before `2` on both routes) and `tail-skip2` (a capture whose region returns, then a display, then the prompt's yield;
+  expected `21`, before `1`). The gate's 35 one-shot runs and the Scheme sample unchanged (13:28:17Z); CR7's Scheme slices on
+  the evaluator again 10 of 10, 4 of 4 and 1 of 1 runs si's stdout and status byte for byte, scheme-sample 11/0 and
+  python-sample 29/0 (13:28:24Z-13:29:07Z); managed-sample 79 judged, 0 failed (13:28:00Z-13:28:07Z), with b4750769b's
+  managedrun 13 failed (the nine above and these four).
 - **L1** (the evaluator's Bounds claimed a continuation resumed after its region returned traps): rewritten for the two
   routes. **L2, the dropped coroutines.** The coroutine model keeps a suspended coroutine whose continuation was dropped until
   the run ends (the review's `dropped`: 10,000 generators, +19.7 MB heap and +82 MB stack, 10,001 goroutines; the heap
@@ -4344,6 +4353,8 @@ failed):
 | w-inregion (779) | `bb1a1a2` | **both wrong** (`bb1a12`) | both |
 | plain-prim (779) | `x` | heap; coroutines wrong (no prompt) | both |
 | late-nested (779) | 1122 | heap; coroutines CR7-OS7's trap | the same |
+| tail-skip (779, O1) | 22 | **both wrong** (`2`) | both |
+| tail-skip2 (779, O1) | 21 | **both wrong** (`1`) | both |
 
 **Checks** (this host, GOMAXPROCS 4): `bin/si light` and the light si checks after H1 (13:21:57Z-13:23:35Z): `bin/si unit`
 (only arm64's known TestNumberCases, 675), `test --si` 61 of 64 (3 known, 0 failing), `check --only essential-check.txt` 47

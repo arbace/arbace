@@ -852,12 +852,33 @@ def grid_late_nested():
     return end(ops)
 
 
+def grid_tail_skip():
+    # queue 779, O1: in a closure, %s = 1 + 1, a display, return %s: %s's one use is the return two steps on, so its step is
+    # no tail (the display between must run)
+    ops = gprims() + [
+        closure("%f", [], [call("%s", "%plus", ["%one", "%one"])] + show("%two") + [op([], "core.return", ["%s"])]),
+        call("%a", "%f", []),
+    ] + show("%a")
+    return end(ops)
+
+
+def grid_tail_skip2():
+    # queue 779, O1: the same with a capture whose region returns: %c's one use is the region's yield past a display
+    ops = gprims() + [
+        op(["%a"], "dc.prompt", [], [block([], [
+            op(["%c"], "dc.capture", [], [block(["%kq"], [op([], "scf.yield", ["%one"])])], {"shots": ":one", "tag": "gen"})] +
+            show("%two") + [op([], "scf.yield", ["%c"])])], {"tag": "gen"}),
+    ] + show("%a")
+    return end(ops)
+
+
 GRID = {"try-wind": grid_try_wind, "try-wind0": grid_try_wind0, "guard": grid_guard, "callcc": grid_callcc,
         "inregion": grid_inregion, "inregion-heap-prompt": grid_inregion_heap_prompt, "inregion-nested": grid_inregion_nested,
         "sort": grid_sort, "late": grid_late, "redrive": grid_redrive, "twice": grid_twice, "outer-abort": grid_outer_abort,
         "effect": grid_effect, "consumer-wind": grid_consumer_wind, "abort-resume": grid_abort_resume,
         "w3-stale-wind": grid_w3_stale_wind, "w3b-stale-yield": grid_w3b_stale_yield, "w-inregion": grid_w_inregion,
-        "plain-prim": grid_plain_prim, "late-nested": grid_late_nested}
+        "plain-prim": grid_plain_prim, "late-nested": grid_late_nested, "tail-skip": grid_tail_skip,
+        "tail-skip2": grid_tail_skip2}
 
 
 # --- queue 748's pool and kill units (managed-sample's rows; managedrun's measure prints goroutines= and workers=)
