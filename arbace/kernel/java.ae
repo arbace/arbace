@@ -115,6 +115,8 @@
 ;; queue 738 (CR9b's phase 3, the whole set; each found by a moved verdict of the set or a probe, SPEC §24.13):
 ;;   super-clone  super.clone() (Object's) by the host's objectMethod, the pilot's: an equals, a Boolean (t03253, t03255)
 ;;   field-by-name  a field no name finds (two captures of one name) refused, not read by its index (t05950 core-refused)
+;;   world-super  a method no reflective method names called without the world superclass's superCall (interp's CallV
+;;             path for a protected method of the world: AbstractMethodError, t04334 t04341 t04383 t04436 t04437)
 
 (def ^:private control (System/getenv "ARBACE_CORE_CONTROL"))
 
@@ -1300,6 +1302,24 @@
       [(interp/desc->class n) nil]
       (if-let [k (interp/klass n)] [(.-cls k) k] [(interp/internal->class n) nil]))))
 
+(defn- world-method-of
+  "A call of method key, which no reflective method of the owner names, on o (interp's CallV/reflect, its rm nil): a
+  protected method of the nearest world superclass of o's crop class (its superCall; queue 738: PrintStream's
+  clearError, ObjectOutputStream's enableReplaceObject, t04334, t04383), else o's class's public method of the key
+  (an interface of the crop on an object of the world), else a proxy's handler, else an AbstractMethodError."
+  [o ^String key ^objects args]
+  (let [h (host)
+        c (when-not (ctl? "world-super") (some-> (.klassOf h o) .worldSuper))
+        r (if c (try (.superCall h o c key args) (catch UnsupportedOperationException _ ::none)) ::none)]
+    (if-not (identical? r ::none)
+      r
+      (if-let [m2 (Compiler$CF$Rt/receiverMethod o key)]
+        (.invoke h m2 o args)
+        (if-let [pm (when (java.lang.reflect.Proxy/isProxyClass (class o)) (Compiler$CF$Rt/proxyMethod o key))]
+          (try (.invoke (java.lang.reflect.Proxy/getInvocationHandler o) o pm args)
+               (catch Throwable e (throw (Compiler$CF$Rt/unwrap e))))
+          (throw (AbstractMethodError. (str (.getName (class o)) "." key))))))))
+
 (defn- world-call [a nargs]
   (let [[owner nm] (split-member (:member a)) desc (:desc a) key (str nm desc) h (host)
         k (when-not (t/array? owner) (interp/klass owner))
@@ -1344,9 +1364,7 @@
                 (if-let [m (when-let [ok (.klassOf h o)] (.virtual ok key))]
                   (.invoke ^Compiler$CF$Meth m o args)
                   (cond
-                    (nil? rm) (if-let [m2 (Compiler$CF$Rt/receiverMethod o key)]
-                                (.invoke h m2 o args)
-                                (throw (AbstractMethodError. (str (.getName (class o)) "." key))))
+                    (nil? rm) (world-method-of o key args)
                     obj-clone (or (Compiler$CF$Rt/cloneOf o) (.invoke h rm o args))
                     :else (.invoke h rm o args))))))))
       (throw (ex-info (str "corejrt: obj.call :dispatch " (:dispatch a)) {})))))
