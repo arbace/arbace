@@ -4,7 +4,9 @@
 # Each control below takes the guard's own text from the script that holds it (a function whole, or the statement found
 # by its text), runs it under pipefail on fabricated input whose match comes first and is followed by more than the
 # writer's buffer (2000 to 5000 lines), and checks the branch taken; a small or empty input checks the other branch.
-# Against the files before 734's fixes the "overrun" cases fail. Seconds, no build, no executable, no gate run.
+# Against the files before 734's fixes the "overrun" cases fail. Since 746 also the early readers under set -e
+# (`x=$(WRITER | head -N)`, whose 141 ends the script), the reasons' `{ grep -m1; grep -m1; } | head -1`, and the forms
+# guards on grep's status 2; against the files before 746 those cases fail. Seconds, no build, no executable, no gate run.
 # Usage: test/bin/pipefail-grep-test.bash
 set -uo pipefail
 here=$(cd "$(dirname "$0")/../.." && pwd)
@@ -185,6 +187,145 @@ mkdir -p "$T/rg"; : > "$T/rg/known.failing"; echo "go p/a.go code" > "$T/rg/know
   for ((i = 0; i < 5000; i++)); do echo "  [:go \"p/b$i.go\" {:tree :pass :code :pass}]"; done; echo '}'; } > "$T/rg/results.edn"
 [ "$(rg_fixed "$T/rg/results.edn" "$T/rg")" = "  go p/a.go code" ] && ok "repr-go check: a known difference that now passes reported" \
   || no "repr-go check: a known difference that now passes not reported"
+
+# 17. the forms guards (1-3) when grep -rl prints names and exits 2 (a file it could not read): still a leak (746)
+grep() { command grep "$@"; local s=$?; [ $s = 0 ] && return 2; return $s; } # names printed, status 2
+for g in jc fw rt; do
+  case $g in jc) want=1 ;; *) want=2 ;; esac
+  case $g in rt) "${g}_guard" "$T/one/forms-new" > /dev/null 2>&1 ;; *) "${g}_guard" "$T/one" > /dev/null 2>&1 ;; esac; st=$?
+  [ $st = $want ] && ok "$g forms guard, grep's status 2 with a name printed: status $st" || no "$g forms guard, grep's status 2 with a name printed: status $st, not $want"
+done
+unset -f grep
+
+# The early readers under set -e (734 and 746): `x=$(WRITER | head -N)` is the writer's 141 once head has its lines, and
+# errexit ends the script there. Each runs below in a subshell under set -euo pipefail; the match first, then past the pipe.
+long=a-name-long-enough-to-make-the-writer-write-past-the-pipe-buffer-of-sixty-four-kilobytes-soon
+# 18. bin/repr-haskell native_dump_corpus (live): an .hsc module first of 3000 in a package's module list (746)
+eval "rh_hsc() { local live=1 files=\$1
+if $(line bin/repr-haskell 'elif [ -n "$live" ] && ' | sed -e 's/^ *elif //' -e 's/; then$//'); then echo hsc; else echo none; fi; }"
+files="A.hsc"; for ((i = 0; i < 3000; i++)); do files+=" Data/Module/With/A/Long/Name$i.hs"; done
+[ "$(rh_hsc "$files")" = hsc ] && ok "repr-haskell live: an .hsc module first of 3000 goes through hsc2hs" || no "repr-haskell live: an .hsc module first of 3000 missed"
+[ "$(rh_hsc "A.hs B.hs")" = none ] && ok "repr-haskell live: no .hsc module, none" || no "repr-haskell live: no .hsc module taken as one"
+
+# 19. bin/hsi verify-libs: the 3 smallest of 5000 packages, and --sample N a number (746)
+mkdir -p "$T/hs"
+for ((i = 0; i < 5000; i++)); do printf 'pkg-%05d-%s/M.hi\tx\tx\t%d\n' $i $long $((i + 1)); done > "$T/hs/manifest"
+eval "hs_pkgs() ( set -e; lpin=x n=\$1; oracle_manifest() { echo \"$T/hs/manifest\"; }
+$(line bin/hsi 'pkgs=$(awk -F')
+printf '%s' \"\$pkgs\" )"
+o=$(hs_pkgs 3); st=$?
+[ $st = 0 ] && [ "$o" = "pkg-00000-$long,pkg-00001-$long,pkg-00002-$long" ] && ok "hsi verify-libs --sample 3: the 3 smallest of 5000" || no "hsi verify-libs --sample 3: status $st, '${o:0:60}'"
+eval "hs_opt() ( die() { echo \"hsi: \$*\" >&2; exit 1; }; n= pkgs=
+while [ \$# -gt 0 ]; do
+$(line bin/hsi '--sample) n=$2')
+done; echo \"\$n\" )"
+o=$(hs_opt --sample 12 2>/dev/null); st=$?
+[ $st = 0 ] && [ "$o" = 12 ] && ok "hsi verify-libs --sample 12 taken" || no "hsi verify-libs --sample 12: status $st, '$o'"
+hs_opt --sample twelve > /dev/null 2>&1 && no "hsi verify-libs --sample twelve taken" || ok "hsi verify-libs --sample twelve refused"
+
+# 20. bin/lib/repr-haskell/lib-check: a module directory of 5000 modules at the root
+eval "lc_root() ( set -e; nd=\$1
+$(line bin/lib/repr-haskell/lib-check 'root_mods=$(cd "$nd" && find')
+printf '%s' \"\$root_mods\" )"
+mkdir -p "$T/lc/many" "$T/lc/none/lower"; for ((i = 0; i < 5000; i++)); do : > "$T/lc/many/M$i-$long.edn"; done
+o=$(lc_root "$T/lc/many"); st=$?
+[ $st = 0 ] && [ -n "$o" ] && ok "lib-check: 5000 modules at the root, one named" || no "lib-check: 5000 modules at the root: status $st, '$o'"
+o=$(lc_root "$T/lc/none"); st=$?
+[ $st = 0 ] && [ -z "$o" ] && ok "lib-check: no module at the root, none" || no "lib-check: no module at the root: status $st, '$o'"
+
+# 21. bin/lib/repr-haskell/lib-stg --ifaces own: a plan naming 3000 paths of another checkout
+eval "ls_foreign() ( set -e; own=\$1 root=\$2
+$(line bin/lib/repr-haskell/lib-stg 'foreign=$(cut -f2- "$own/plan.txt"')
+printf '%s\n' \"\$foreign\" )"
+mkdir -p "$T/ls/other" "$T/ls/mine"
+for ((i = 0; i < 3000; i++)); do printf 'm%d\t@/elsewhere/.tmp/repr-haskell/%s/m%d.o\n' $i $long $i; done > "$T/ls/other/plan.txt"
+for ((i = 0; i < 30; i++)); do printf 'm%d\t@%s/.tmp/repr-haskell/m%d.o\n' $i "$T/ls" $i; done > "$T/ls/mine/plan.txt"
+o=$(ls_foreign "$T/ls/other" "$T/ls"); st=$?
+[ $st = 0 ] && [ "$(grep -c . <<< "$o")" = 3 ] && ok "lib-stg: 3 of a plan's 3000 foreign paths named" || no "lib-stg: a plan's 3000 foreign paths: status $st, $(grep -c . <<< "$o") named"
+o=$(ls_foreign "$T/ls/mine" "$T/ls"); st=$?
+[ $st = 0 ] && [ -z "$o" ] && ok "lib-stg: a plan of this checkout, none foreign" || no "lib-stg: a plan of this checkout: status $st, '$o'"
+
+# 22-25. bin/repr-llvm: the stale pack rt (746), --only's unknown modules, the files not found (check, heldout-check)
+eval "rl_stale() ( set -e; root=\$1 rt_ir=\$1
+$(span bin/repr-llvm '^ *bad=\$\(awk .* -v hw=' '"\$rt_ir/rt\.tsv"')
+printf '%s\n' \"\$bad\" )"
+mkdir -p "$T/rl"; echo x > "$T/rl/m.ll"
+for ((i = 0; i < 300; i++)); do printf 'stale-%d-%s\tcheckout:m.ll\tnot-its-hash\n' $i $long; done > "$T/rl/rt.tsv"
+o=$(rl_stale "$T/rl"); st=$?
+[ $st = 0 ] && [ "$(grep -c . <<< "$o")" = 5 ] && ok "repr-llvm: 5 of 300 stale rt modules named" || no "repr-llvm: 300 stale rt modules: status $st, $(grep -c . <<< "$o") named"
+eval "rl_only() ( set -e; work=\$1
+$(line bin/repr-llvm 'FILENAME == ARGV[1] { h[$1] = 1; next }')
+printf '%s\n' \"\$bad\" )"
+echo known > "$T/rl/rel.list"; for ((i = 0; i < 3000; i++)); do echo "unknown-$i-$long"; done > "$T/rl/only.ids"
+o=$(rl_only "$T/rl"); st=$?
+[ $st = 0 ] && [ "$(grep -c . <<< "$o")" = 3 ] && ok "repr-llvm check --only: 3 of 3000 unknown modules named" || no "repr-llvm check --only: 3000 unknown: status $st, $(grep -c . <<< "$o") named"
+eval "rl_missing() ( set -e; work=\$1
+$(line bin/repr-llvm "close(\$2) }' \"\$work/list\"")
+printf '%s\n' \"\$missing\" )"
+eval "rl_hmissing() ( set -e; work=\$1
+$(line bin/repr-llvm "close(\$2) }' \"\$work/bases.list\"")
+printf '%s\n' \"\$missing\" )"
+for ((i = 0; i < 3000; i++)); do printf 'm%d-%s\t%s/no-such/m%d.ll\n' $i $long "$T" $i; done > "$T/rl/list"; cp "$T/rl/list" "$T/rl/bases.list"
+o=$(rl_missing "$T/rl"); st=$?
+[ $st = 0 ] && [ "$(grep -c . <<< "$o")" = 3 ] && ok "repr-llvm check: 3 of 3000 files not found named" || no "repr-llvm check: 3000 not found: status $st, $(grep -c . <<< "$o") named"
+o=$(rl_hmissing "$T/rl"); st=$?
+[ $st = 0 ] && [ "$(grep -c . <<< "$o")" = 3 ] && ok "repr-llvm heldout-check: 3 of 3000 bases not found named" || no "repr-llvm heldout-check: 3000 not found: status $st, $(grep -c . <<< "$o") named"
+
+# 26. bin/repr-ocaml rt_types' negative control: the first typed files of 1000
+eval "ro_c() ( set -e; w=\$1 list=\$1/list
+$(line bin/repr-ocaml 'c1=$(while read -r f; do')
+$(line bin/repr-ocaml 'c2=$(while read -r f; do')
+echo \"\$c1 \$c2\" )"
+mkdir -p "$T/ro/types/print" "$T/ro/types/orig"
+for ((i = 0; i < 1000; i++)); do f=f$i-$long; echo "$f"; : > "$T/ro/types/print/$f.sig"; echo "$i" > "$T/ro/types/orig/$f.sig"; done > "$T/ro/list"
+o=$(ro_c "$T/ro"); st=$?
+[ $st = 0 ] && [ "$o" = "f0-$long f1-$long" ] && ok "repr-ocaml: the negative control's two files of 1000" || no "repr-ocaml: the negative control's files of 1000: status $st, '${o:0:40}'"
+
+# 27. bin/repr-asm mc-x86-obj (746): a test of 3000 RUN lines
+eval "ra_run() ( set -e; f=\$1
+$(line bin/repr-asm 'r=$(grep ')
+printf '%s' \"\$r\" )"
+for ((i = 0; i < 3000; i++)); do echo "# RUN: llvm-mc -triple=x86_64 -filetype=obj %s $i $long"; done > "$T/ra.s"
+o=$(ra_run "$T/ra.s"); st=$?
+[ $st = 0 ] && [ "$(wc -w <<< "$o")" = 24 ] && ok "repr-asm: the first 3 of 3000 RUN lines" || no "repr-asm: 3000 RUN lines: status $st, $(wc -w <<< "$o") words"
+
+# 28-32. the reasons of bin/java-check and bin/jvmi (746): `{ grep -m1 A | sed; grep -m1 B; } | head -1` is 1 when the
+# second grep finds nothing (and 141 when head quits first): under errexit the read would end there, not record its reason
+mkdir -p "$T/rs/dec"
+printf 'FAILED %s/dec/A.java cannot convert\n' "$T/rs" > "$T/rs/x.log"; cp "$T/rs/x.log" "$T/rs/read.log"
+printf 'diff -r a/x.edn %s/x.tmp/A.edn\n' "$T/rs" > "$T/rs/x.diff"
+for v in 'forms.log|forms=$T/rs/x' 'nf.log|nf=$T/rs/x' 'f.log|f=$T/rs/x'; do
+  eval "jc_reason() ( set -e; ${v#*|}
+$(line bin/java-check "reason=\$( { grep -m1 '^FAILED ' \"\$${v%%|*}\"")
+printf '%s' \"\$reason\" )"
+  o=$(jc_reason); st=$?
+  [ $st = 0 ] && [ "$o" = "cannot convert" ] && ok "java-check reason (\$${v%%|*}): FAILED alone, its reason" || no "java-check reason (\$${v%%|*}): status $st, '$o'"
+done
+eval "jc_d() ( set -e; nf=$T/rs/x forms=$T/rs/f
+$(line bin/java-check "d=\$( { grep -m1 '^diff ' \"\$nf.diff\"")
+printf '%s' \"\$d\" )"
+o=$(jc_d); st=$?
+[ $st = 0 ] && [ "$o" = "A.edn" ] && ok "java-check differ: a diff line alone, its file" || no "java-check differ: status $st, '$o'"
+eval "jv_why() ( set -e; c=$T/rs
+$(line bin/jvmi "why=\$( { grep -m1 '^FAILED ' \"\$c/read.log\"")
+printf '%s' \"\$why\" )"
+o=$(jv_why); st=$?
+[ $st = 0 ] && [ "$o" = "A.java cannot convert" ] && ok "jvmi aot read: FAILED alone, its reason" || no "jvmi aot read: status $st, '$o'"
+
+# 33-37. the counts (746): `WRITER | grep -c PAT > /dev/null` held only because GNU grep, seeing /dev/null, stops at
+# the first match and then drains its stdin; a grep that stops without draining (ugrep does) leaves the writer 141. Here
+# such a grep: -m1 added to each count (a stop at the first selected line, no drain); the count read from a pipe holds
+grep() { local a; for a; do case $a in --*) ;; -*c*) command grep -m1 "$@"; return ;; esac; done; command grep "$@"; }
+for ((i = 0; i < 500; i++)); do rm -f "$T/rt/units/u$i/lowered.c"; done
+[ "$(rsi_missing "$T/rt")" = rebuild ] && ok "rsi runtime-ci, a grep that does not drain: 500 units without lowered C rebuilt" || no "rsi runtime-ci, a grep that does not drain: taken as current"
+[ "$(cppi_missing "$T/rt")" = rebuild ] && ok "cppi runtime_ci, a grep that does not drain: 500 units without lowered C rebuilt" || no "cppi runtime_ci, a grep that does not drain: taken as current"
+{ echo 'import javax.tools.ToolProvider; import java.lang.classfile.ClassFile;'
+  for ((i = 0; i < 20000; i++)); do echo "    int field$i = $i; // a code line"; done; } > "$p/A.java"
+tool_test && ok "java-check tool_test, a grep that does not drain: javax.tools first of 20000 lines" || no "java-check tool_test, a grep that does not drain: missed"
+classes_test && ok "java-check classes_test, a grep that does not drain: java.lang.classfile first of 20000 lines" || no "java-check classes_test, a grep that does not drain: missed"
+[ "$(rg_fixed "$T/rg/results.edn" "$T/rg")" = "  go p/a.go code" ] && ok "repr-go check, a grep that does not drain: a known difference that now passes reported" \
+  || no "repr-go check, a grep that does not drain: a known difference that now passes not reported"
+unset -f grep
 
 echo "pipefail-grep-test: $((n - bad)) of $n passed"
 [ $bad = 0 ]
