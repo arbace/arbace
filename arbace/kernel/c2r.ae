@@ -79,10 +79,15 @@
     - GNU's nested functions (queue 753, §15.3; nested-frames): a nested function a function of the module, the objects of
       its enclosing functions it names statics of the module (set where C initializes them, a parameter at its function's
       head) when their owner is never active twice by the unit's call graph (an address taken in a file-scope initializer
-      counted), else refused, classed c2r-nested, as a capturing one whose address leaves its owner (returned, atexit's); a
-      nested name another file-scope name's not yet, a local named as a module static c2r_l_NAME (768b's review, queue 767);
-    - an asm statement that runs no instruction (queue 767, §15.2; barrier-asm?: an empty template, no goto) nothing, ci's
-      lowering of its operands the unit's operations after it; __builtin_alloca c2r_rt's scoped allocator (§15.3: musl's
+      counted, none under sizeof), else refused, classed c2r-nested; a capturing one whose address may outlive the frames it
+      names (returned by a function enclosing it, stored outside the unit's locals, atexit's; escapes) refused c2r-escape, as
+      an alloca block returned or stored so; a nested name another file-scope name's or a local's of its tree not yet, a local
+      named as a module static (every block static named first: bsnames) c2r_l_NAME (768b's and 777's reviews, queue 767);
+    - names (777's M1): every name c2r makes c2r_-prefixed (fresh!'s c2r_a1, c2r_mark, c2r_r, c2r_l_NAME), a C name c2r_X
+      printed c2r_c_c2r_X (rust-name); a block-scope extern object its file-scope static, no local (777's H1); the functions
+      printed those main reaches through calls, addresses and the file-scope objects' initializers (reachable, 777's M3);
+    - an asm statement that runs no instruction (queue 767, §15.2; barrier-asm?: an empty template, no goto, an operand of
+      an effect only when ci's builder lowered it) nothing, ci's lowering of its operands the unit's operations after it; __builtin_alloca c2r_rt's scoped allocator (§15.3: musl's
       malloc behind a 16-byte link, marked at the function's head, released at each exit, a return's value computed first);
       a variadic argument the unit left unpromoted promoted (a narrower integer to i32, f32 to f64).
   A function is S when it holds no unsafe block and calls only S functions, else V (an `unsafe fn`; the fixpoint over the call
@@ -854,15 +859,21 @@
 (def ^:private suffixed '#{self Self super crate main c2r_panic c2r_rt core std alloc _ c2r_va})
 
 (defn- rust-name
-  "A C name in Rust: a keyword a raw identifier (r#match), self, Self, super, crate and the crate's own names suffixed _ (§15.1)."
+  "A C name in Rust: a keyword a raw identifier (r#match), self, Self, super, crate and the crate's own names suffixed _ (§15.1);
+  one in c2r's own prefix `c2r_` (its generated names': c2r_mark, c2r_r, c2r_l_NAME, c2r_va) `c2r_c_NAME`, so no C name is
+  one of them (one-to-one: a C name `c2r_c_x` is `c2r_c_c2r_c_x`; 777's M1)."
   [^String n]
   (let [s (symbol n)]
-    (cond (contains? suffixed s) (symbol (str n "_"))
+    (cond (str/starts-with? n "c2r_") (symbol (str "c2r_c_" n))
+          (contains? suffixed s) (symbol (str n "_"))
           (contains? rust-words s) (symbol (str "r#" n))
           :else s)))
 
-(defn- fresh! [base]
-  (let [n (:n (swap! *f* update :n inc))] (symbol (str base n))))
+(defn- fresh!
+  "A temporary's name, in c2r's own prefix (c2r_a1, c2r_t2): no C name is one (rust-name; a C local `a1` captured an argument's
+  binding `let a1 = g(); f(a1, a1)`, 777's M1)."
+  [base]
+  (let [n (:n (swap! *f* update :n inc))] (symbol (str "c2r_" base n))))
 
 (defn- label! [base] (let [n (:labels (swap! *f* update :labels inc))] (str base n)))
 (defn- use-label! [l] (swap! *f* update :used conj l) (list 'quote (symbol l)))
@@ -896,11 +907,31 @@
 (defn- form-metas "A form's d/meta maps, outermost first, and the form inside them." [f]
   (loop [f f ms []] (if (and (seq? f) (= 'd/meta (first f))) (recur (second f) (conj ms (nth f 2 nil))) [ms f])))
 
+(def ^:private pure-c-heads
+  "The C forms' heads with no effect of their own (their operands' aside); sizeof's, alignof's and typeof's operands unevaluated."
+  '#{+ - * / % << >> < > <= >= == != bit-and bit-xor bit-or bit-not and or not aget arbace.core/deref deref addr -> comma cast
+     conv lit if d/meta})
+
+(defn- c-effect?
+  "Whether a C form may have an effect: an assignment, ++ or --, or a call (any head c2r does not know pure: a superset of ci's
+  builder's asm-effects?, which reads the statement's tokens; 777's M2)."
+  [x]
+  (let [x (un x)]
+    (cond (seq? x) (let [h (un (first x))]
+                     (cond (seq? h) true
+                           (#{'sizeof 'alignof 'typeof '_Alignof} h) false
+                           (and (symbol? h) (or (contains? pure-c-heads h) (str/starts-with? (name h) ".-"))) (boolean (some c-effect? (rest x)))
+                           :else true))
+          (vector? x) (boolean (some c-effect? x))
+          :else false)))
+
 (defn- barrier-asm?
   "An asm statement that runs no instruction (§15.2; ci's builder's empty-asm?, queue 767): its template empty, no asm goto,
   and either lowered by ci's builder (:ci/lowered: a tied output's value, the raised unit's operations after it, h-c-run's
-  lower-asm) or with no write-only output (ci builds such a one as nothing, its operands unevaluated). It prints nothing: gcc's
-  optimization barrier constrains the optimizer, never a defined program's output."
+  lower-asm) or with no write-only output and no operand with an effect (ci builds such a one as nothing, its operands
+  unevaluated; one with an effect, an input-only call or `a[i++]`, refused there and here, gcc evaluating each operand once:
+  777's M2). It prints nothing: in a run of ci's, with no optimizer, a barrier changes no output (an optimizing compiler's
+  reordering across it, a `memory` clobber's, is the oracle tier's: §15.2)."
   [op]
   (let [[ms f] (form-metas (:c.form (attrs op)))
         [h tmpl & kvs] (when (seq? f) f)
@@ -908,7 +939,8 @@
         constraint (fn [o] (let [o (un o)] (un (if (vector? (un (first o))) (second o) (first o)))))]
     (boolean (and (= 'c/asm h) (= "" (un tmpl)) m (not (contains? m :goto)) (not-any? :goto ms)
                   (or (some :ci/lowered ms)
-                      (not-any? #(str/starts-with? (str (constraint %)) "=") (un (:outputs m))))))))
+                      (and (not-any? #(str/starts-with? (str (constraint %)) "=") (un (:outputs m)))
+                           (not-any? #(c-effect? (last (un %))) (concat (un (:outputs m)) (un (:inputs m))))))))))
 
 (def ^:private frame-refused
   "census's frame builtins c2r has no Rust form for: all but __builtin_alloca (queue 767)."
@@ -973,12 +1005,18 @@
 (defn- place-r "A place's Rust type: its C type's, or the pointee's where the unit gives the place no C type." [p]
   (or (:r p) (if (:t p) (rtype (:t p)) (machine! :shape "a place of no type"))))
 
+(defn- extern-obj?
+  "Whether a declaration's entry is a block-scope `extern` object (C23 6.2.2: the file-scope object of its name, no object of
+  the block's): its place.local declares nothing, its uses the static's (777's H1)."
+  [e]
+  (boolean (and (= :obj (:kind e)) (:extern (:m e)))))
+
 (defn- place-of
   "A place value's Rust place: {:p FORM :t C-TYPE :local PLACE-VALUE :unsafe (through a raw pointer or a static mut)}."
   [op args]
   (case (oname op)
     "place.ref" (let [e (entry-of op)]
-                  (if (seq (operands op))
+                  (if (and (seq (operands op)) (not (extern-obj? e)))
                     (let [pv (first (operands op))
                           n (get (:names @*f*) pv)]
                       (when-not n (machine! :shape (str "no name for " pv)))
@@ -988,7 +1026,7 @@
                         (cond-> {:p n :t (:c.type (attrs op)) :local pv} (contains? (:va @*f*) pv) (assoc :r va-t))))
                     (case (:kind e)
                       :obj (let [nm (:name e) v (get (:vars *p*) nm)]
-                             (when-not (:file-scope e) (machine! :static (str "the block-scope static " nm)))
+                             (when-not (or (:file-scope e) (extern-obj? e)) (machine! :static (str "the block-scope static " nm)))
                              (when-not v
                                (let [t (or (:t e) (:c.type (attrs op)))]
                                  (swap! (:externs *p*) assoc nm {:static (rtype t)})))
@@ -2054,10 +2092,8 @@
       (contains? (:frames @*f*) pv) (get (:names @*f*) pv)
       (get-in a [:c.res :m :static])
       ;; a block-scope static: a static mut of the module, named by its function (§15.3), set once by its constant initializer
-      (let [taken (set (concat (map str (vals (:rname *p*))) (map #(str (:sym %)) @(:bstatics *p*))
-                               (for [[_ caps] (:fcaps *p*) [_ c] caps] (str (:sym c)))))
-            base (str/replace (str (:fname @*f*) "_" nm) #"^r#" "")
-            s (symbol (loop [b base] (if (contains? taken b) (recur (str b "_")) b)))]
+      (let [;; named before any function is translated (bstatic-names: 777's M4)
+            s (or (get (:bsnames *p*) pv) (machine! :shape (str "the block-scope static " nm " unnamed")))]
         (swap! (:bstatics *p*) conj {:sym s :r (rtype (:c.type a)) :t (:c.type a) :pv pv})
         (swap! *f* update :names assoc pv s)
         (swap! *f* update :slocals conj pv)
@@ -2066,9 +2102,13 @@
       (let [s (rust-name nm)
             ;; a local or parameter named as a module static (a file-scope object's, a captured object's, a block static's):
             ;; renamed `c2r_l_NAME`, a let binding shadowing a static being rustc's E0530 (768b's M2)
-            mstatics (set (concat (for [n (keys (:vars *p*))] (str (get (:rname *p*) n))) (map #(str (:sym %)) @(:bstatics *p*))
+            ;; every block static's name known before any function is translated (777's M4); `c2r_l_NAME` free of every module
+            ;; static too, suffixed `_` until it is (777's M1; a C name is never c2r_-prefixed: rust-name)
+            mstatics (set (concat (for [n (keys (:vars *p*))] (str (get (:rname *p*) n))) (map str (vals (:bsnames *p*)))
                                   (for [[_ caps] (:fcaps *p*) [_ c] caps] (str (:sym c)))))
-            s (if (contains? mstatics (str s)) (symbol (str "c2r_l_" (str/replace (str s) #"^r#" ""))) s)
+            s (if (contains? mstatics (str s))
+                (symbol (loop [b (str "c2r_l_" (str/replace (str s) #"^r#" ""))] (if (contains? mstatics b) (recur (str b "_")) b)))
+                s)
             ;; the dispatch tier hoists every declaration of its states to the function's head: one name each (§15.3)
             s (if (:dispatch @*f*)
                 (let [taken (:dnames @*f*) u (loop [i 1 c s] (if (contains? taken c) (recur (inc i) (symbol (str s "_" i))) c))]
@@ -2516,6 +2556,8 @@
       (binding [*cur* op]
       (let [n (oname op)]
         (cond
+          ;; a block-scope extern object: the file-scope object's static, nothing declared (777's H1)
+          (and (= n "place.local") (extern-obj? (:c.res (attrs op)))) nil
           (= n "place.local") (do (declare! op)
                                   (when (contains? (:frames @*f*) (first (results op))) (swap! *f* update :fdecls assoc (first (results op)) op))
                                   (when-not (contains? (:slocals @*f*) (first (results op)))
@@ -2785,8 +2827,12 @@
   computed then the blocks above the mark freed (`return { let c2r_r = e; c2r_rt::alloca_release(c2r_mark); c2r_r }`), the
   tail's too, and a release at the end of a function that falls off it."
   [stmts rt]
-  (let [rel (list (rt! "alloca_release") 'c2r_mark)
-        wrap (fn [e] (list 'do (list 'let 'c2r_r e) rel 'c2r_r))
+  (let [;; C2R_FAULT alloca-leak: no release (the blocks live on); alloca-release-first: the blocks freed before a return's
+        ;; value is computed (777's controls)
+        rel (if (fault? "alloca-leak") '(do) (list (rt! "alloca_release") 'c2r_mark))
+        wrap (fn [e] (if (fault? "alloca-release-first")
+                       (list 'do rel (list 'let 'c2r_r e) 'c2r_r)
+                       (list 'do (list 'let 'c2r_r e) rel 'c2r_r)))
         walk (fn walk [x]
                (cond (and (seq? x) (= 'return (first x)))
                      (if (= 2 (count x)) (list 'return (wrap (walk (second x)))) (list 'do rel x))
@@ -2816,6 +2862,7 @@
           top (get (:ftop *p*) (:id (k/op-opts op)))
           caps (get (:fcaps *p*) top)
           _ (when-let [[c w] (get (:fbad *p*) top)] (machine! c w))
+          _ (when-let [[c w] (get (:fesc *p*) name)] (machine! c w))
           _ (when (contains? (:ndup *p*) name) (machine! :shape (str "the nested function " name "'s name defined twice, or another file-scope name's")))]
       (binding [*f* (atom (cond-> {:names (into {} (for [[v cp] caps] [v (:sym cp)])) :mut #{} :n 0 :labels 0 :used #{} :unsafe 0 :raw 0
                                    :decls {} :callees #{} :slocals (set (keys caps)) :frames (set (keys caps))
@@ -2889,22 +2936,42 @@
                                             (= :void (:k (ct r))) []
                                             :else ['-> (ext-type r)])))))))]))
 
-(defn- fn-refs "The functions a function names by address (a place.ref of a function not called)." [op]
-  (set (for [[_ o] (k/all-ops [op]) :let [e (entry-of o)]
-             :when (and (= "place.ref" (oname o)) (empty? (operands o)) (= :fn (:kind e)))]
+(defn- fn-refs
+  "The functions a function names by address (a place.ref of a function not called), none under sizeof's or alignof's
+  unevaluated operand (a core.query: 777's L1)."
+  [op]
+  (set (for [[o ps] (#'census/walk op) :let [e (entry-of o)]
+             :when (and (= "place.ref" (oname o)) (empty? (operands o)) (= :fn (:kind e))
+                        (not-any? #(= "core.query" (oname %)) ps))]
+         (:name e))))
+
+(defn- obj-refs
+  "The file-scope objects an operation's tree names (a block-scope extern's too), none under an unevaluated operand."
+  [op]
+  (set (for [[o ps] (#'census/walk op) :let [e (entry-of o)]
+             :when (and (= "place.ref" (oname o)) (= :obj (:kind e))
+                        (or (and (empty? (operands o)) (:file-scope e)) (extern-obj? e))
+                        (not-any? #(= "core.query" (oname %)) ps))]
          (:name e))))
 
 (defn- reachable
-  "The functions main reaches by direct calls (the census's callees) and by address, in the unit's order."
-  [fns facts]
-  (let [callees (merge-with into (into {} (for [f facts] [(:name f) (set (:callees f))]))
-                            (into {} (for [f fns] [(:name f) (fn-refs (:op f))])))
+  "The functions main reaches by direct calls (the census's callees), by address, and through the file-scope objects they
+  name, an object's initializer naming functions and objects (a command table's: 777's M3), in the unit's order."
+  [fns facts tus]
+  (let [vops (for [t tus [o] (#'census/walk t) :when (= "unit.var" (oname o))] o)
+        edges (merge-with into
+                          (into {} (for [f facts] [[:f (:name f)] (set (map #(vector :f %) (:callees f)))]))
+                          (into {} (for [f fns] [[:f (:name f)] (into (set (map #(vector :f %) (fn-refs (:op f))))
+                                                                     (map #(vector :v %) (obj-refs (:op f))))]))
+                          (apply merge-with into {}
+                                 (for [o vops :let [n (get-in (attrs o) [:c.sub [1] :name])] :when n]
+                                   {[:v n] (into (set (map #(vector :f %) (fn-refs o))) (map #(vector :v %) (obj-refs o)))})))
         defined (set (map :name fns))]
-    (loop [seen #{} todo ["main"]]
-      (if-let [n (first todo)]
-        (if (or (seen n) (not (defined n))) (recur seen (rest todo))
-            (recur (conj seen n) (concat (rest todo) (get callees n))))
-        (filterv #(seen (:name %)) fns)))))
+    (loop [seen #{} todo [[:f "main"]]]
+      (if-let [[k n :as x] (first todo)]
+        (if (or (seen x) (and (= :f k) (not (defined n)))) (recur seen (rest todo))
+            (recur (conj seen x) (concat (rest todo) (get edges x))))
+        (filterv #(seen [:f (:name %)]) fns)))))
 
 (defn- units-of [unit]
   (let [forms (:forms unit)
@@ -2939,13 +3006,13 @@
   (count (filter unsafe-block? (tree-seq coll? seq forms))))
 
 (def ^:private d-causes #{:computed-goto :case-in-nested-block :goto-into-block :jump-out-of-stmt-expr})
-(def ^:private refusals {:unraised "c2r-unraised" :asm "c2r-asm" :setjmp "c2r-setjmp" :frame-builtin "c2r-frame" :wide "c2r-wide" :vla "c2r-vla" :va "c2r-va" :nested "c2r-nested"})
+(def ^:private refusals {:unraised "c2r-unraised" :asm "c2r-asm" :setjmp "c2r-setjmp" :frame-builtin "c2r-frame" :wide "c2r-wide" :vla "c2r-vla" :va "c2r-va" :nested "c2r-nested" :escape "c2r-escape"})
 
 (def ^:private refusal-order
   "The refusal classes' precedence (768b's L1): a function's or a program's class the first of its causes here, never by the
   causes' or the functions' names. census's whole-function causes first (unraised, setjmp, asm, a frame builtin), the
   printer's after (a wide type, a VLA, va, a nested function's frame)."
-  [:unraised :setjmp :asm :frame-builtin :wide :vla :va :nested])
+  [:unraised :setjmp :asm :frame-builtin :wide :vla :va :nested :escape])
 
 (defn- first-refusal "The first of causes ms in refusal-order, or nil." [ms]
   (first (filter (set ms) refusal-order)))
@@ -2974,7 +3041,7 @@
         root (fn root [v]
                (when-let [o (prod v)]
                  (case (oname o)
-                   "place.ref" (let [e (entry-of o)] (when (and (empty? (operands o)) (= :obj (:kind e)) (:file-scope e)) (:name e)))
+                   "place.ref" (let [e (entry-of o)] (when (or (and (empty? (operands o)) (= :obj (:kind e)) (:file-scope e)) (extern-obj? e)) (:name e)))
                    ("place.index" "place.member" "flat.decay") (root (first (operands o)))
                    nil)))]
     (set (keep identity
@@ -3087,6 +3154,61 @@
 ;; frame's, set where C initializes it. An owner that may be re-entered needs a frame per activation, a trampoline Rust has
 ;; not: refused, c2r-nested, as a goto to an enclosing function's label (a jump out of a frame, as longjmp's).
 
+(defn- escapes
+  "Where the values seed tags go (777's M5, L6): seed (fn [op parents]) a value's tag or nil; a tagged value followed through
+  conversions, loads, casts, arithmetic, an scf.if's yields, and a local's initializer or store and its loads back; the set of
+  [TAG :return FUNCTION] (a return of the innermost function's), [TAG :global nil] (stored into any place but a local's whole
+  object) and [TAG :atexit nil] (atexit's, at_quick_exit's or on_exit's argument)."
+  [tus seed]
+  (let [w (vec (for [t tus x (#'census/walk t)] x))
+        prod (into {} (for [[o] w r (results o)] [r o]))
+        dname (fn [o] (get-in (attrs o) [:c.sub [1] :name]))
+        callee (fn [o] (let [a (attrs o)] (or (get-in a [:c.sub [0] :entry :name]) (get-in a [:c.sub [0] :builtin])
+                                              (let [h (un (:c.head a))] (when (symbol? h) (name h))))))
+        ;; the local object a place is part of (its whole, an element or a member of it), or nil (through a pointer: anywhere)
+        root (fn root [v] (when-let [o (prod v)]
+                            (case (oname o)
+                              "place.ref" (when (and (seq (operands o)) (not (extern-obj? (entry-of o)))) (first (operands o)))
+                              ("place.index" "place.member" "flat.decay") (root (first (operands o)))
+                              nil)))
+        ;; vs: a value's [TAG :v] (the tagged value itself) or [TAG :c] (a place or pointer holding one: a local, its element)
+        step (fn [st]
+               (reduce
+                (fn [[vs ls evs] [o ps]]
+                  (let [n (oname o) os (operands o)
+                        tv (fn [v] (let [[t k] (get vs v)] (when (= k :v) t)))
+                        tag (fn [vs x k] (into vs (for [r (results o)] [r [x k]])))
+                        sd (seed o ps)]
+                    (cond
+                      sd [(tag vs sd :v) ls evs]
+                      (and (#{"num.conv" "core.cast" "num.arith" "flat.decay"} n) (some #(get vs %) os))
+                      [(into vs (for [r (results o)] [r (some #(get vs %) os)])) ls evs]
+                      (and (= "flat.load" n) (get vs (first os))) [(tag vs (first (get vs (first os))) :v) ls evs]
+                      (and (= "place.ref" n) (seq os) (get ls (first os))) [(tag vs (get ls (first os)) :c) ls evs]
+                      (and (#{"place.index" "place.member"} n) (= :c (second (get vs (first os))))) [(tag vs (first (get vs (first os))) :c) ls evs]
+                      (and (= "scf.yield" n) (some #(get vs %) os) (seq ps)) [(into vs (for [r (results (peek ps))] [r (some #(get vs %) os)])) ls evs]
+                      (and (= "place.init" n) (tv (second os))) [vs (assoc ls (first os) (tv (second os))) evs]
+                      (and (= "flat.store" n) (tv (second os)))
+                      (if-let [l (root (first os))]
+                        [vs (assoc ls l (tv (second os))) evs]
+                        ;; into an object a tagged pointer points at (an alloca block's own list: `x->next = head`), which
+                        ;; lives no longer than the frame: no escape
+                        (if (loop [v (first os)]
+                              (let [po (prod v)]
+                                (cond (get vs v) true
+                                      (and po (#{"place.index" "place.member" "place.arrow" "flat.decay" "flat.deref" "flat.load"} (oname po))) (recur (first (operands po)))
+                                      :else false)))
+                          [vs ls evs]
+                          [vs ls (conj evs [(tv (second os)) :global nil])]))
+                      (and (= "core.return" n) (some tv os))
+                      [vs ls (conj evs [(some tv os) :return (some-> (last (filter #(= "unit.defn" (oname %)) ps)) dname)])]
+                      (and (#{"core.call" "core.builtin"} n) (#{"atexit" "at_quick_exit" "on_exit"} (callee o)) (some tv os))
+                      [vs ls (conj evs [(some tv os) :atexit nil])]
+                      :else [vs ls evs])))
+                st w))]
+    (loop [st [{} {} #{}] k 0]
+      (let [st2 (step st)] (if (or (= st2 st) (>= k 8)) (nth st2 2) (recur st2 (inc k)))))))
+
 (defn- nested-frames
   "The unit's nested functions: {:ftop {DEFN-ID TOP-ID} :fcaps {TOP-ID {PLACE-VALUE {:op DECL :owner NAME :name C-NAME}}}
   :fbad {TOP-ID [CAUSE WHY]}}, each top-level function's captured objects (a place value a nested function names, declared by
@@ -3108,26 +3230,9 @@
                                     (seen x) (recur seen (pop todo))
                                     :else (recur (conj seen x) (into (pop todo) (get succ x))))
                               false)))
-        ;; the functions whose address leaves the unit's frames (768b's M1): returned, or given to atexit and its kin (a value
-        ;; of a function's place.ref followed through conversions and loads); a capturing nested one's frame would outlive it
-        esc (let [ops (map second (k/all-ops tus))
-                  step (fn [m]
-                         (reduce (fn [m o]
-                                   (let [e (entry-of o) n (oname o)]
-                                     (cond (and (= "place.ref" n) (empty? (operands o)) (= :fn (:kind e)))
-                                           (into m (for [r (results o)] [r (:name e)]))
-                                           (and (#{"num.conv" "flat.decay" "flat.load" "core.cast"} n) (m (first (operands o))))
-                                           (into m (for [r (results o)] [r (m (first (operands o)))]))
-                                           :else m)))
-                                 m ops))
-                  m (step (step {}))
-                  callee (fn [o] (let [a (attrs o)] (or (get-in a [:c.sub [0] :entry :name]) (get-in a [:c.sub [0] :builtin])
-                                                        (let [h (un (:c.head a))] (when (symbol? h) (name h))))))]
-              (set (for [o ops
-                         :when (or (= "core.return" (oname o))
-                                   (and (#{"core.call" "core.builtin"} (oname o)) (#{"atexit" "at_quick_exit" "on_exit"} (callee o))))
-                         v (operands o) :let [f (m v)] :when f]
-                     f)))
+        ;; where a function's address goes (777's M5): [NAME :return|:global|:atexit FUNCTION]
+        evs (escapes tus (fn [o _] (let [e (entry-of o)]
+                                     (when (and (= "place.ref" (oname o)) (empty? (operands o)) (= :fn (:kind e))) (:name e)))))
         tops (for [t tus [o ps] (#'census/walk t) :when (and (= "unit.defn" (oname o)) (not-any? #(= "unit.defn" (oname %)) ps))] o)
         per (for [top tops
                   :let [w (#'census/walk top)
@@ -3139,14 +3244,19 @@
                         caps (into {} (for [[d] nested
                                             :let [dw (#'census/walk d) inside (set (mapcat (comp results first) dw))]
                                             [o] dw v (operands o)
-                                            :when (and (not (inside v)) (prod v))]
+                                            ;; a block-scope extern object is the file-scope one's, no frame's (777's H1)
+                                            :when (and (not (inside v)) (prod v) (not (extern-obj? (:c.res (attrs (:op (prod v)))))))]
                                         [v (let [{:keys [op] :as p} (prod v) a (attrs op)]
                                              (assoc p :name (or (:c.name a) (:name (:c.res a)))))]))
                         owners (set (map :owner (vals caps)))
+                        ;; each nested function's enclosing functions
+                        anc (into {} (for [[d ps] nested] [(dname d) (set (map dname (filter #(= "unit.defn" (oname %)) ps)))]))
+                        ;; the names the top's functions declare (a nested function's name hiding one, rustc's E0618: 777's M6)
+                        tlocals (set (for [[o] w :when (and (#{"place.local" "place.param"} (oname o)) (not (extern-obj? (:c.res (attrs o)))))]
+                                       (or (:c.name (attrs o)) (:name (:c.res (attrs o))))))
                         ;; the nested functions naming an enclosing frame's object
                         capturing (for [[d] nested
-                                        :let [dw (#'census/walk d) inside (set (mapcat (comp results first) dw))]
-                                        :when (some (fn [[o]] (some #(and (not (inside %)) (prod %)) (operands o))) dw)]
+                                        :when (some (fn [[o]] (some #(contains? caps %) (operands o))) (#'census/walk d))]
                                     (dname d))
                         ;; [CAUSE WHY]: :nested refused (§15.2), :shape not yet
                         bad (or (some (fn [[_ {:keys [op]}]]
@@ -3157,16 +3267,24 @@
                                               (or (get-in (attrs op) [:c.res :dalign]) (:talign (un (:c.type (attrs op)))))
                                               [:shape "a nested function names an over-aligned object of its enclosing function"]))
                                       caps)
-                                (some #(when (esc %)
-                                         [:nested (str "the nested function " % "'s address leaves its owner (returned or given to atexit) while it names the owner's objects: a frame outliving its activation, gcc's trampoline")])
+                                ;; its address returned by a function enclosing it (not a sibling's: 777's L2), stored outside the
+                                ;; frames' locals or given to atexit: callable after the frames it names ended, undefined in GNU C
+                                ;; (768b's M1, 777's M5): c2r-escape
+                                ;; C2R_FAULT escape: an escaping nested function lowered as any other (777's control)
+                                (some (fn [f]
+                                        (when-let [[_ k d] (when-not (fault? "escape") (first (filter (fn [[t k d]] (and (= t f) (or (not= k :return) (contains? (anc f) d)))) (sort-by str evs))))]
+                                          [:escape (str "the nested function " f "'s address " ({:return (str "returned by " d) :global "stored outside its owner's locals" :atexit "given to atexit"} k)
+                                                        " while it names its enclosing frames' objects: callable after they ended (undefined in GNU C)")]))
                                       (sort capturing))
-                                (some #(when (reenters? %)
+                                ;; C2R_FAULT nested-reenter: a re-entered owner lowered with one static (768b's and 777's control)
+                                (some #(when (and (reenters? %) (not (fault? "nested-reenter")))
                                          [:nested (str "the function " % " may be active twice while a nested function names its objects: a frame per activation, gcc's trampoline")])
                                       (sort owners)))]]
-              {:top (did top) :ids (map (comp did first) nested) :caps caps :bad bad})]
+              {:top (did top) :ids (map (comp did first) nested) :caps caps :bad bad :tlocals tlocals})]
     {:ftop (into {} (for [{:keys [top ids]} per i (cons top ids)] [i top]))
      :fcaps (into {} (for [{:keys [top caps]} per :when (seq caps)] [top caps]))
-     :fbad (into {} (for [{:keys [top bad]} per :when bad] [top bad]))}))
+     :fbad (into {} (for [{:keys [top bad]} per :when bad] [top bad]))
+     :tlocals (into {} (for [{:keys [top tlocals]} per] [top tlocals]))}))
 
 (defn translate-program
   "A raised unit's Rust file: {:forms :ok bool :rungs {name :S|:V|:U|:D|:refused} :why {name [class why]} :census {name rung}
@@ -3177,7 +3295,7 @@
         facts (:functions c)
         crung (into {} (for [f facts] [(:name f) f]))
         all-fns fns
-        fns (reachable fns facts)
+        fns (reachable fns facts tus)
         defined (set (map :name all-fns))
         rname (into {} (for [n (concat defined (keys vars))] [n (if (= n "main") 'main (rust-name n))]))
         ;; GNU's nested functions (§15.3): their captured objects statics of the module, each named by its owner
@@ -3202,7 +3320,28 @@
                                                                           (let [h (un (:c.head a))] (when (symbol? h) (name h)))])
                                             :when x]
                                         x)))]
-               (set (for [[n k] (frequencies (map :name all-fns)) :when (and (nested n) (or (> (long k) 1) (other n)))] n)))
+               ;; or a name its top-level function's tree declares (an owner's local hiding it: rustc's E0618, 777's M6)
+               (into (set (for [[n k] (frequencies (map :name all-fns)) :when (and (nested n) (or (> (long k) 1) (other n)))] n))
+                     (for [f all-fns :let [i (:id (k/op-opts (:op f))) top (get (:ftop nf) i)]
+                           :when (and top (not= i top) (contains? (get (:tlocals nf) top) (:name f)))]
+                       (:name f))))
+        ;; an alloca block's pointer returned by its function, stored outside its locals (777's L6): c2r-escape
+        fesc (into {} (for [[f k d] (sort-by str (escapes tus (fn [o ps] (when (and (= "core.builtin" (oname o)) (= "__builtin_alloca" (or (get-in (attrs o) [:c.sub [0] :builtin]) (some-> (un (:c.head (attrs o))) str))))
+                                                                      (some-> (last (filter #(= "unit.defn" (oname %)) ps)) (attrs) (get-in [:c.sub [1] :name]))))))
+                            :when (or (not= k :return) (= f d))]
+                        [f [:escape (str "an alloca block of " f (if (= k :return) " returned by it" " stored outside its locals")
+                                         ": used after the function returns it reads a dead frame (undefined in C)")]]))
+        ;; every block-scope static's name, before any function is translated (777's M4): FUNCTION_NAME, `_` suffixed until it is
+        ;; no other module item's
+        bsnames (let [used (atom (set (concat (map str (vals rname)) (for [[_ caps] fcaps [_ c] caps] (str (:sym c))))))]
+                  (into {} (for [t tus [o ps] (#'census/walk t)
+                                 :let [a (attrs o)]
+                                 :when (and (= "place.local" (oname o)) (get-in a [:c.res :m :static]) (not (extern-obj? (:c.res a))))
+                                 :let [f (some-> (last (filter #(= "unit.defn" (oname %)) ps)) attrs (get-in [:c.sub [1] :name]))
+                                       nm (or (:c.name a) (:name (:c.res a)))
+                                       base (str/replace (str (get rname f f) "_" nm) #"^r#" "")
+                                       y (loop [b base] (if (contains? @used b) (recur (str b "_")) b))]]
+                             (do (swap! used conj y) [(first (results o)) (symbol y)]))))
         externs (atom {})
         statics (atom [])
         rt (atom #{})]
@@ -3210,7 +3349,7 @@
                    :snames (atom {}) :smembers (atom {}) :smut (static-muts unit) :taken (atom #{}) :bstatics (atom []) :strs (atom [])
                    :sbits (atom {}) :saligns (atom {}) :spacked (atom {}) :vtypes (atom {}) :vops (atom {})
                    :va-names (va-names unit)
-                   :ftop (:ftop nf) :fcaps fcaps :fbad (:fbad nf) :ndup ndup}]
+                   :ftop (:ftop nf) :fcaps fcaps :fbad (:fbad nf) :ndup ndup :fesc fesc :bsnames bsnames}]
       (let [results (vec (for [f fns]
                            (let [fc (crung (:name f))
                                  ;; a variadic definition printed (§15.3's variadics): census's cause no rung of c2r's

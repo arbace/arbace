@@ -26,7 +26,7 @@
 # c2r-sample: test/core/kernel/c2r-rung1.c, c2r-statics.c, c2r-pointers.c, c2r-bitfields.c, c2r-atomics.c, c2r-builtins.c,
 # c2r-compound.c, c2r-packed.c, c2r-vectors.c, c2r-dispatch.c, c2r-variadic.c, c2r-sxj.c, c2r-nested.c, c2r-nested-reentered.c, the 768b fixtures c2r-nested-global-fp.c, c2r-nested-global-table.c,
 # c2r-nested-var-name.c, c2r-nested-escape.c, c2r-nested-libc-name.c, c2r-nested-clash.c,
-# c2r-asm.c and c2r-alloca.c (by path), then CR4b's sample test/core/kernel/cgo-sample.txt
+# c2r-asm.c, c2r-alloca.c, and 777's c2r-block-extern.c, c2r-table-fn.c, c2r-asm-effects.c (refused c2r-asm) and c2r-names.c (by path), then CR4b's sample test/core/kernel/cgo-sample.txt
 # (ids and paths, as cgo-sample takes them). --only LIST: a file of ids or checkout paths instead. A row a program:
 #   ID  S=N V=N of TOTAL (the functions main reaches printed safe, printed as unsafe fn: V and U)  unsafe=U (unsafe blocks in the
 #   functions)  raw=R (raw-pointer types in the functions and statics)  det=same|differs  rt=same|differs|error
@@ -223,7 +223,7 @@ run_c2r_sample() {
   t0=$(date +%s)
   cw=$work/c2r; rm -rf "${cw:?}"; mkdir -p "$cw"
   if [ -n "$only" ]; then grep -v '^#' "$only" | grep . > "$cw/all.txt"
-  else { echo test/core/kernel/c2r-rung1.c; echo test/core/kernel/c2r-statics.c; echo test/core/kernel/c2r-pointers.c; echo test/core/kernel/c2r-bitfields.c; echo test/core/kernel/c2r-atomics.c; echo test/core/kernel/c2r-builtins.c; echo test/core/kernel/c2r-compound.c; echo test/core/kernel/c2r-packed.c; echo test/core/kernel/c2r-vectors.c; echo test/core/kernel/c2r-dispatch.c; echo test/core/kernel/c2r-variadic.c; echo test/core/kernel/c2r-sxj.c; echo test/core/kernel/c2r-nested.c; echo test/core/kernel/c2r-nested-reentered.c; for x in global-fp global-table var-name escape libc-name clash; do echo test/core/kernel/c2r-nested-$x.c; done; echo test/core/kernel/c2r-asm.c; echo test/core/kernel/c2r-alloca.c; grep -v '^#' "$root/test/core/kernel/cgo-sample.txt" | grep .; } > "$cw/all.txt"; fi
+  else { echo test/core/kernel/c2r-rung1.c; echo test/core/kernel/c2r-statics.c; echo test/core/kernel/c2r-pointers.c; echo test/core/kernel/c2r-bitfields.c; echo test/core/kernel/c2r-atomics.c; echo test/core/kernel/c2r-builtins.c; echo test/core/kernel/c2r-compound.c; echo test/core/kernel/c2r-packed.c; echo test/core/kernel/c2r-vectors.c; echo test/core/kernel/c2r-dispatch.c; echo test/core/kernel/c2r-variadic.c; echo test/core/kernel/c2r-sxj.c; echo test/core/kernel/c2r-nested.c; echo test/core/kernel/c2r-nested-reentered.c; for x in global-fp global-table var-name escape libc-name clash; do echo test/core/kernel/c2r-nested-$x.c; done; echo test/core/kernel/c2r-asm.c; echo test/core/kernel/c2r-alloca.c; for x in block-extern table-fn asm-effects names; do echo test/core/kernel/c2r-$x.c; done; grep -v '^#' "$root/test/core/kernel/cgo-sample.txt" | grep .; } > "$cw/all.txt"; fi
   grep '^test/.*\.c$' "$cw/all.txt" > "$cw/paths.txt" || true
   grep -v '^test/.*\.c$' "$cw/all.txt" > "$cw/ids.txt" || true
   : > "$cw/list.tsv"
@@ -357,7 +357,16 @@ run_c2r() {
 #   va-promote     a variadic argument's promotion cast dropped  the front (rustc's E0617, G15)
 #   dispatch-addr  a label's address (&&L) the next state's: a    the run
 #                  computed goto's dispatch state corrupted
-c2r_faults=(wrap-plain:run ptr-scale:run post-pre:run struct-ref:run static-write:run call-order:run loop-false:run layout-offset:layout dispatch-state:run va-promote:front dispatch-addr:run)
+#   alloca-release-first  alloca's blocks freed before a return's  the run (a 1 MiB block, mmap'd by musl's malloc, read after
+#                  value is computed                             its munmap)
+#   alloca-leak    alloca's blocks never freed                   the run (2000 blocks at 2000 addresses, released at 138)
+#   nested-reenter a re-entered owner of a nested function       the run (c2r-nested-reentered.c: one static for every
+#                  lowered with one static (768b)                activation)
+#   escape         a capturing nested function whose address     the run (c2r-nested-escape.c: the last activation's value,
+#                  leaves its owner lowered as any other (777)   ci's a dead frame's)
+# A fault NAME:JUDGE:PATH raises PATH, a fixture refused unfaulted (its refusal the control's subject), not c2r-controls.c.
+c2r_faults=(wrap-plain:run ptr-scale:run post-pre:run struct-ref:run static-write:run call-order:run loop-false:run layout-offset:layout dispatch-state:run va-promote:front dispatch-addr:run
+            alloca-release-first:run alloca-leak:run nested-reenter:run:test/core/kernel/c2r-nested-reentered.c escape:run:test/core/kernel/c2r-nested-escape.c)
 c2r_fixture=test/core/kernel/c2r-controls.c
 
 # c2r_refuser CW N: the first judge of §15.5's order that refuses N (print, layout, front, run), none (its run ci's) or
@@ -388,8 +397,8 @@ run_c2r_controls() {
   cgo_env "$cc" || return 1
   # the fixture raised unfaulted (base) and once a fault, three raisers at a time
   for x in base "${c2r_faults[@]}"; do
-    f=${x%%:*}
-    ( d=$cc/raise-$f; mkdir -p "$d"; printf '%s\t%s\tgnu23\t\t%s\n' "$c2r_fixture" "$root" "$c2r_fixture" > "$d/list.tsv"
+    f=${x%%:*} fx=$c2r_fixture; [ "${x#*:*:}" != "$x" ] && fx=${x#*:*:}
+    ( d=$cc/raise-$f; mkdir -p "$d"; printf '%s\t%s\tgnu23\t\t%s\n' "$fx" "$root" "$fx" > "$d/list.tsv"
       unset C2R_FAULT; [ "$f" = base ] || export C2R_FAULT=$f
       c2r_raise "$d" 1 ) &
     pids+=($!); if [ ${#pids[@]} -ge 3 ]; then wait "${pids[0]}"; pids=("${pids[@]:1}"); fi
@@ -408,7 +417,7 @@ run_c2r_controls() {
   done
   [ ${#tr[@]} -gt 0 ] && { c2r_judge "$cc/all" "${tr[@]}" > "$cc/judge.out" 2>&1 || { cat "$cc/judge.out" >&2; return 1; }; }
   for x in base "${c2r_faults[@]}"; do
-    f=${x%%:*} want=${x#*:}
+    f=${x%%:*} want=${x#*:}; want=${want%%:*}
     n=$(awk -F'\t' -v i="control/$f" '$1 == i {print $2}' "$cc/all/c2r.tsv")
     if [ -z "$n" ]; then echo "   FAIL control $( [ "$f" = base ] && echo base || echo "fault $f"): $(awk -F'\t' -v f="$f" '$1 == f {print $2}' "$cc/untranslated.tsv")"; bad=$((bad + 1)); continue; fi
     r=$(c2r_refuser "$cc/all" "$n")

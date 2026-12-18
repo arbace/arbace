@@ -1647,11 +1647,18 @@ unchanged. The rungs, top down:
   since round 9 (§15.3, the dispatch tier).
 - **Refused, classed** (no tier; the program's row a class of `test/core/c2r-divergences.edn` with the function named; of a
   function's or a program's several causes the first in one precedence, c2r's `refusal-order`: unraised, setjmp, asm, a frame
-  builtin, a wide type, a VLA, va, a nested function's frame, never by the causes' or the functions' names, 768b's L1):
+  builtin, a wide type, a VLA, va, a nested function's frame, an escape (c2r-escape, §15.3), never by the causes' or the
+  functions' names, 768b's L1):
   `core.form` (unraised), `mach.asm` with a non-empty template or an asm goto (an empty one, an optimization barrier, prints as
-  nothing since queue 767: the refinement §14.6 names; ci's builder runs it as its operands alone, a tied output its input's
-  value in the unit's operations after it, so c2r prints those and a dropped output place with an effect as its address, its
-  effect once), a call of setjmp or its kin (Rust has no sound setjmp; the kernel has none), a frame builtin other than
+  nothing since queue 767: the refinement §14.6 names; ci's builder's lower-asm makes one with an output, `"=` or `"+`, its
+  operands' C statements within a small grammar (each input's and output place's effect once, a tied output its input's
+  value), the unit's operations after it, so c2r prints those and a dropped output place with an effect as its address, its
+  effect once; one lower-asm leaves, input-only or outside its grammar, ci builds as nothing, its operands unevaluated, so one
+  with an operand of an effect, a call, `++`, `--` or an assignment, is refused on both sides since 777's M2, ci's
+  `asm-effects?` reading the statement's tokens, c2r's `c-effect?` its operands' forms, a superset. With no optimizer, the
+  check-time judge sees nothing of a barrier: a `memory` clobber or a `"+r"` operand constrains an optimizing compiler's
+  reordering (a spin loop on a flag a handler sets), which c2r's print drops (no `compiler_fence`, no `black_box`: 670-D51);
+  rustc -O's behaviour there is the oracle tier's, 777's L4), a call of setjmp or its kin (Rust has no sound setjmp; the kernel has none), a frame builtin other than
   `__builtin_alloca` (`__builtin_frame_address`, `__builtin_return_address`, `__builtin_apply*`, `__builtin_va_arg_pack`;
   alloca is printed since queue 767, §15.3), a VLA (cstruct keeps its length as the declaration's C form and its `sizeof` a
   `core.query` over the place, no operations c2r prints: raised there first, then `c2r_rt`'s scoped allocator holds it), the
@@ -1846,6 +1853,10 @@ no hoisting into statements as Go needs.
     and crossing regions; c2r-sxj.c the jumps out of statement expressions of ci's fixture. Control `dispatch-state` (a goto to a C label lands at the next state) is caught by the run,
     and `dispatch-addr` (queue 753: a label's address `&&L` the next state's, so a computed goto's state is corrupted;
     c2r-controls.c's `cgoto`, a static table of three label addresses) by the run too.
+    The controls of 768b's and 777's reviews raise a fixture refused unfaulted, the refusal skipped (bin/lib/core/c2r's
+    NAME:JUDGE:PATH): `nested-reenter` (c2r-nested-reentered.c's owner lowered with one static: walk 0 against walk 60) and
+    `escape` (c2r-nested-escape.c's escaping nested function printed: the last activation's value against ci's dead frame's),
+    each caught by the run.
 - **Variadics** (round 10, over G6 and G15, §15.5). ci's `va_list` is one pointer (`typedef void *__builtin_va_list`, repr/c),
   passed and copied by value, `va_arg` reading the 8-byte slot it points at and advancing it; Rust's is `core::ffi::VaList`,
   whose clone is `va_copy` and whose drop is `va_end`. A C object is a va_list by its declared type's name (`va_list`,
@@ -1888,23 +1899,40 @@ no hoisting into statements as Go needs.
     (SIGFPE, SIGSEGV) or arriving asynchronously, whose handler re-enters an owner that calls no external function, is outside
     it (768b's L5): `raise`, `kill`, `alarm`, `signal` and `sigaction` are external, so a handler the program installs and
     raises itself is seen.
-  - *Refused* (`c2r-nested`): an owner that may be active twice (a frame per activation is gcc's trampoline), a capturing
-    nested function whose address leaves its owner (returned, or given to `atexit`, `at_quick_exit` or `on_exit`; its value
-    followed through conversions and loads: called after the owner returned it reads a dead frame, undefined in GNU C, where one
-    static would read the last activation's; 768b's M1; one stored in a file-scope object and called while the owner is active
-    stays printed), and a goto to an enclosing function's label (a jump out of a frame). *Not yet:* a block-scope static or an over-aligned object
+  - *Refused* (`c2r-nested`): an owner that may be active twice (a frame per activation is gcc's trampoline), and a goto to
+    an enclosing function's label (a jump out of a frame). *Refused* (`c2r-escape`, 777's M5, L2): a capturing nested
+    function whose address is returned by a function enclosing it (a sibling's return is inside the owner's activation:
+    defined, printed), stored into any place but a local of the unit (a global, a member reached through a pointer), or given
+    to `atexit`, `at_quick_exit` or `on_exit` (768b's M1): called after the frames it names ended it reads them, undefined in GNU
+    C, where one static would read the last activation's. The address is followed (c2r's `escapes`) through conversions,
+    loads, casts, arithmetic, an `scf.if`'s yields (a conditional) and a local's initializer or store and its loads back (an
+    element or member of a local aggregate too); not through a call's argument (a callee storing it) or a call's result. A
+    defined program storing one into a global and calling it while the owner is active (768b's n14) is refused too: the rule's
+    price. *Not yet:* a block-scope static or an over-aligned object
     (`:talign`, `:dalign`) named by a nested function, a value other than a local or parameter, and a nested function's name
     defined twice in the unit or another file-scope name's: a file-scope object's (two Rust items of one name, rustc's E0428;
     768b's H2), a declared function's or a builtin's a call names (`abs`: GNU C's scope makes the call the nested function's,
     ci's builder and c2r take the builtin; 768b's M3).
   - *Names.* A local or parameter named as a module static (a file-scope object's, a captured object's `OWNER_NAME`, a block
-    static's) is printed `c2r_l_NAME`: a let binding shadowing a static is rustc's E0530, which rust-front does not model
-    (768b's M2; the oracle tier's rustc sees it).
+    static's, every block static named before any function is translated: 777's M4) is printed `c2r_l_NAME`, `_` suffixed
+    until free: a let binding shadowing a static is rustc's E0530, which rust-front does not model (768b's M2; the oracle tier's
+    rustc sees it). A nested function named as a local or parameter of its top-level function's tree is not yet (the local
+    hides it in GNU C, the Rust local hides the module's function: rustc's E0618, 777's M6). Every name c2r makes is in the
+    prefix `c2r_` (a temporary `c2r_a1`, `c2r_mark`, `c2r_r`, `c2r_l_NAME`, `c2r_va`), and a C name in it is printed
+    `c2r_c_NAME` (§15.1, 777's M1).
   - Fixtures of 768b's review: c2r-nested-global-fp.c and c2r-nested-global-table.c (H1, refused), c2r-nested-var-name.c
     (H2, not yet), c2r-nested-escape.c (M1, refused), c2r-nested-libc-name.c (M3, not yet), c2r-nested-clash.c (M2, printed).
   - Fixtures: test/core/kernel/c2r-nested.c (every shape: a captured local written through a pointer to a nested function
     called back, a loop body's local, a parameter, a struct and an array, two levels, qsort's comparator, no capture, a nested
     function's block static, a computed goto through the owner's label pointer) and c2r-nested-reentered.c (refused).
+- **A block-scope extern object** (777's H1). `extern int g;` in a block declares no object of the block's: its uses are the
+  file-scope object's static (or the extern's, an object not the unit's), no `let` printed, a nested function naming it no
+  capture. Fixture: test/core/kernel/c2r-block-extern.c.
+- **Reachable functions** (777's M3). The functions printed are those main reaches through calls, addresses and the
+  file-scope objects a reached function names, an object's initializer naming functions and objects (a command table's,
+  `static int (*cb)(int) = leaf;`). An address under sizeof's or alignof's unevaluated operand (`sizeof(&walk)`, a
+  `core.query`) counts neither there nor among the taken functions of the nested functions' rule (777's L1). Fixture:
+  test/core/kernel/c2r-table-fn.c.
 - **alloca** (queue 767; `c2r_rt::alloca`). `__builtin_alloca(n)` is `c2r_rt::alloca(n)`: a block of musl's `malloc(n + 16)`,
   its first word the link of a list whose head is `c2r_rt`'s static, the caller given the block 16 bytes in (malloc's 16-byte
   alignment kept, gcc's BIGGEST_ALIGNMENT on amd64). A function that calls it marks the head at its entry (`let c2r_mark =
@@ -1915,6 +1943,11 @@ no hoisting into statements as Go needs.
   (`alloca`, `__builtin_alloca_with_align`) stay `c2r-frame`. Fixture: test/core/kernel/c2r-alloca.c (a block read back,
   blocks in a loop, the alignment, a size of 0, a void function's end, an early return, recursion, a dispatch-tier function, a
   struct in a block).
+  A block returned by its function or stored outside its locals (a global, through a pointer not into a block of its own)
+  is refused, `c2r-escape` (used after the return it reads a dead frame, undefined in C; 777's L6). The controls
+  alloca-release-first (a 1 MiB block, which musl's malloc maps and free unmaps, read in a return's value) and alloca-leak
+  (2000 calls' 32-byte blocks noted by address: released, musl's malloc hands out 138 again and again, never released 2000)
+  each make the run differ (bin/lib/core/c2r's c2r_faults, 777's test gaps).
 - **Default argument promotions** (queue 767). A variadic argument the unit left unpromoted (a builtin's call, cstruct giving
   `__builtin_printf` no prototype: pr69691's `char`) is promoted by c2r, a narrower integer to `i32` and `f32` to `f64`, as C
   requires and rustc's E0617 demands.
