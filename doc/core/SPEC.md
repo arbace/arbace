@@ -7052,6 +7052,11 @@ The type checks:
 A routed planned call on a dynamic object costs 19.4 ns, and Method.invoke on it 26–27 ns (the review's K, 1 to 300 other
 methods).
 
+Corrected by the review (801's review, interleaved and paired, pinned, 25 rounds against 765's tip): J0 +1.32 ns (+36%,
+`typedReady` no longer inlined: cost 130 against Go's budget of 80), `InvokeDirect` +1.51 ns (+28%), Typed0 +0.62 ns, FJ0
++0.32 ns; a routed J0 costs 32.6 ns, the route looked up twice (`typedReady`, then `InvokeTypedCall`). The fix and its
+numbers: §24.17.
+
 **Decisions** (the recommended option built).
 
 **DECISION CR9-76: an abstract candidate (772b's M3).**
@@ -7064,7 +7069,7 @@ methods).
 
 **DECISION CR9-77: the twin's interface call on a dynamic object.**
 - (a) **jrt's route, exported as `DynReceiver`**, with the step keeping its Method: one rule for reflection, the interpreter
-  and the twin.
+  and the twin. (Until the next seed the twin keeps its own copy, §24.17's H1: corejrt-build builds it over the seed's jrt.)
 - (b) The twin's own copy of the rule (`dynMethod` with the filters): two copies to keep equal.
 - (c) `Method.invoke` itself: it converts the arguments again and wraps the exceptions the twin would unwrap.
 - *Recommended: (a).*
@@ -7114,6 +7119,104 @@ Known and left:
   `.tmp/801/src`);
 - the evaluator's hinted calls on dynamic receivers (an interface's long and double methods, planned and not), and the
   speed of the java-speed records' typed calls.
+
+### 24.17 801's review fixed (queue 801c: two H, three M, three L; branch cr9-dyn-801-1218 from 8959fe66d; this host: arm64, light runs)
+
+The review (801-review, a non-author's) found 801 ready with fixes. Each fix has a control that fails before it and passes
+after (UTC, 2026-12-18; pinned go1.27.1, GOMAXPROCS=4, ulimit -v 8 GiB, GOMEMLIMIT=6GiB; scratch `.tmp/801c`).
+
+**H1: the twin did not build on the seed.** 801's `stVirtual` called `jrt.DynReceiver`, which the pinned seed's jrt
+(c8aea390) lacks, and corejrt-build builds the twin over the seed's jrt.
+- Fix: a twin-local `dynMethod` with 801's filters, written with only what the seed's jrt has: `getMethods`
+  (`GetMethods__Method1`), the Method's `Info`, modifiers and declaring class, `IsAssignableFrom_Class__Z`, and
+  `Compiler_AST_Dynamic_Class__Z_native`. Of the receiver's class's public methods of the member's name and parameters, the
+  instance ones whose return is assignable to the member's, the most specific (the last of equals); taken when a class
+  declares it, with an invoker, not abstract unless a compiled class declares it; else the member. The step's `jm` is gone.
+- L1: the call sits behind `lang/Compiler_AOT_IsDyn_O__Z` again, so an ordinary receiver pays one test.
+- It returns to `jrt.DynReceiver` at the next seed (the seed that carries it): one rule again, with its cache.
+- Controls: the printed twin type-checks against the seed's own jrt with 0 errors (801's twin: 1, `undefined:
+  jrt.DynReceiver`). The twin over 752's stand-in runtimes (`.tmp/801c/twinp`, a stand-in `getMethods` listing the
+  record's instance `create` and its static factory): `h1` fails on 6b412cedd's twin (the static factory, 1 of 2) and
+  passes on 801c's (2 of 2); `ppflush` 6 of 6 on both.
+
+**H2, M2, M3: the cost.** The review's proto2, built:
+- `Method.route` (a bool `newMethod` sets once): an interface's instance member, not private, the only members
+  `dynReceiver` may route. `dynReceiver` returns the member at once when it is clear.
+- `typedReady` is 765's three clauses again (inlined, cost 25); each typed call site ANDs `typedOwn` after it, also inlined
+  (cost 25): `!m.route || !IsDynamic(obj)`. A routed member on a dynamic receiver thus always takes the boxed way, which
+  routes once (M2).
+- `InvokeTypedCall` and the planned FJ0-3 and FD0-3 test `(and (.-route m) (IsDynamic obj))` and call out of line:
+  `typedCallDyn`, and `typedDyn0` to `typedDyn3` (one an arity, the planned call passing only its own slots). `InvokeDirect`
+  calls `dynReceiver` only behind the same test (M3).
+- Inlining (`-gcflags=-m=2` on the mini module): 765's tip "can inline typedReady with cost 25", 3 call sites inlined; 801c
+  "can inline typedReady with cost 25" and "can inline typedOwn with cost 25", 3 and 3 call sites inlined; `typedCallDyn`
+  and `typedDyn0-3` not inlined (cost 269 to 383), as meant.
+
+The cost on the mini jrt (the reviewer's harness: 4 variants interleaved and shuffled each round, pinned to one core, 25
+rounds, 20:33:38–20:36:25; ns per call, median [Q1–Q3]; paired median delta against 765's tip, and for the dynamic rows
+against 801):
+
+| call | 765's tip | 801 | 801c | proto2 | 801 Δ | 801c Δ |
+|---|---|---|---|---|---|---|
+| `InvokeTypedJ0`, an interface's member | 3.37 [3.31–4.00] | 4.55 | 3.64 [3.60–3.71] | 3.68 | +1.20 | +0.29 |
+| `InvokeTypedJ0`, a class's member | 3.43 [3.37–4.51] | 4.53 | 3.63 [3.59–3.75] | 3.62 | +1.14 | +0.22 |
+| `InvokeTyped0`, an interface's | 6.09 [6.01–6.67] | 6.98 | 6.41 [6.33–6.77] | 6.38 | +0.92 | +0.29 |
+| `InvokeTyped0`, a class's | 6.17 [6.00–7.13] | 6.71 | 6.36 [6.32–6.47] | 6.38 | +0.59 | +0.28 |
+| planned `InvokeTypedFJ0`, an interface's | 3.37 [3.31–4.23] | 3.64 | 3.62 [3.60–3.70] | 3.68 | +0.30 | +0.27 |
+| planned `InvokeTypedFJ0`, a class's | 3.34 [3.31–3.48] | 3.63 | 3.63 [3.61–3.75] | 3.64 | +0.30 | +0.29 |
+| `InvokeDirect`, an interface's | 5.24 [5.13–5.35] | 6.66 | 5.17 [5.13–5.44] | 5.45 | +1.48 | +0.00 |
+| routed `InvokeTypedJ0`, a dynamic object | – | 31.19 | 18.74 [18.42–18.88] | 19.00 | | −12.69 |
+| routed planned `InvokeTypedFJ0` | – | 18.17 | 18.43 [18.41–18.77] | 18.76 | | +0.30 |
+| routed `InvokeTyped0` | – | 16.39 | 16.67 [16.57–16.91] | 17.48 | | +0.27 |
+
+An ordinary receiver pays about a cycle (0.2–0.3 ns) on every typed call: the flag's load and test; `InvokeDirect` pays
+nothing measurable. 765's tip cannot run the routed rows (it fails them).
+
+**M1: setMethod's invoker.** A REPL type's method `setMethod` lists, which the route now takes for an interface outside the
+closed world, called its fn through `ApplyTo` over a seq. Its `Invoke` (arbace/j2g dyn.ae) now calls `dynCall impl this
+args` (`dynCallFast`: the fn's arity invoke, no seq, up to 3 arguments), as `setStaticMethod`'s does. Controls: a stage-0
+check of `native-forms` (`.tmp/801c/m1check.ae`) fails on 8959fe66d's dyn.ae and passes on 801c's; lang's printed file with
+the new invoker spliced into the seed's `j2g_dyn.go` type-checks with 0 errors (a wrong arity: 1). Not measured here: it
+needs the built executable.
+
+**DECISION CR9-81: `route` for the closed world's interfaces (801's review, M1's second part).** Not built; for the
+coordinator.
+- (a) Compute `route` only for interfaces outside the closed world: `dynamicClass c`, or an interface of an AOT package. A
+  closed-world interface's member on a Dyn then keeps its Go method (TDisp through the Dyn's Go method and its slot), never
+  the sync.Map. It needs a marker jrt lacks today: j2g sets a ClassInfo flag on an AOT package's classes; the tests' `F801`
+  needs it.
+- (b) **Keep `route` for every interface** (801c): a closed-world interface's call on a REPL object routes, about 16 ns more
+  than its Go method plus `setMethod`'s invoker (now through `dynCall`).
+- *Recommended: (b) now, (a) when the main host's measurement shows the routed cost matters.* The measurement: `(.count
+  ^Counted x)` on a REPL deftype, 765's tip against 801c, on the built executable.
+
+**L2: an AOT interface's default.** CR9-79 holds by construction for compiled namespaces (definterface, gen-interface and
+defprotocol declare only abstract members) and was counted on the seed's AOT packages only. A refusal in j2g's emission
+needs the same AOT-package marker as CR9-81 (a), since the JDK's closed-world interfaces do declare defaults: not small,
+written down. Revisit with CR9-81 (a).
+
+**L3: the tests.** `TestEvaluatorInvokeDyn` now covers each kind and each of `typedRouteCall`'s arities to two:
+InvokeDirect, Typed0, Typed1 and Typed2 (L), J0 and J1, D0 and D2, planned FJ0, FJ1, FD0 and FD2 (an interface with
+`size()J`, `add(J)J`, `half()D` and `scale(JD)D`), on three receivers:
+- a class made at run time with its own members: each call reaches the class's own (7);
+- a class made at run time with none of its own whose Go type has the interface's methods (the route is the member's own,
+  M1's case): each reaches the Go method (7), the boxed calls through Disp, the planned through TDisp, InvokeDirect through
+  Invoke;
+- a compiled class's object (the control): the interface's invokers as before (5).
+A class's own member (C801's size) on the dynamic object is never routed: InvokeDirect and J0 reach it.
+- On the mini jrt: 801c passes both tests; 765's tip fails both (12 calls on C, 4 on G); 801 fails 4 (J0, J1, D0 and
+  D2 on G take TDisp, not Disp: the value is the same, the way changed by 801c's design). The negative control, J0 without
+  `typedOwn`, fails J0 on C (a panic) and on G.
+- 801c's printed jrt type-checks against the seed's module with 0 errors (a control with a planted error: 1).
+
+`dyn-method` (corejrt.ae, the reference) keeps its `getMethods` a call, a new array each time: the reference evaluator's
+speed only (L1's note).
+
+**The main host's runs** (in addition to §24.16's):
+- jrt's tests, the twin through corejrt-build over the seed, and clojure-sample with the twin;
+- the java-speed records' typed calls (the cost above, on the real jrt);
+- `(.count ^Counted x)` on a REPL deftype, a reify and a record, 765's tip against 801c (CR9-81);
+- 801's `cr801.probe` on the built executable.
 
 ## 25. CR11: Go's round trip (slice 1, queue 708)
 
