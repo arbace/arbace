@@ -29,9 +29,12 @@ unset REPR_LLVM_BIN ARBACE_CLANG ARBACE_CLANGXX ARBACE_LLD ARBACE_OCAMLC ARBACE_
 
 # gcc_pin_path's own probe (gcc -dumpfullversion, bin/repr-cpp's first lines) is queue 759's, left out here
 ran() { cut -d' ' -f1-2 "$LOG" 2>/dev/null | sed "s|$w/||" | grep -vx 'standin/gcc -dumpfullversion' | sort | uniq -c | tr -s ' ' | tr '\n' ';'; }
-check() { # NAME WANT-RUNS: WANT-RUNS 0 (none ran) or 1 (some ran)
-  local r; r=$(ran)
-  if { [ "$2" = 0 ] && [ -z "$r" ]; } || { [ "$2" = 1 ] && [ -n "$r" ]; }; then echo "ok   $1${r:+ (ran:$r)}"
+check() { # NAME WANT-RUNS [LOG ERE]: WANT-RUNS 0 (none ran) or 1 (some ran); with LOG and ERE, the command reached its probes too
+  # (review 768c, M5: a command that stops before them runs nothing and would pass): LOG holds a line that its probe path prints
+  local r reached=1; r=$(ran)
+  [ $# -lt 4 ] || grep -Eq "$4" "$3" 2>/dev/null || reached=
+  if [ -n "$reached" ] && { { [ "$2" = 0 ] && [ -z "$r" ]; } || { [ "$2" = 1 ] && [ -n "$r" ]; }; }; then echo "ok   $1${r:+ (ran:$r)}"
+  elif [ -z "$reached" ]; then echo "FAIL $1: it did not reach its probes (no /$4/ in $3)${r:+; ran:$r}"; fail=1
   else echo "FAIL $1: ${r:-nothing ran}$([ "$2" = 1 ] && echo ', the oracle tier runs its probes')"; fail=1; fi
   : > "$LOG"
 }
@@ -74,7 +77,10 @@ gate_crop_pins_list "$R/test/gate/steps.edn" > "$w/crop-pins.tsv"
 for crop in cpp llvm scheme python; do
   cmd=$(awk -F'\t' -v c="$crop" '$1 == c { print $3 }' "$w/crop-pins.tsv")
   ( genv; cd "$R" && GATE_ORACLE= bash -c "$cmd" ) > "$w/crop-$crop.log" 2>&1
-  check "the pins step's :$crop ($cmd), no --oracle" 0
+  # each command's line after its probes: C++'s oracle-tier line, LLVM's verdict after its version loop, Scheme's boot files
+  # (after Chez's and Chibi's versions), Python's verdict
+  case $crop in cpp) m="none run here" ;; llvm) m='^llvm pins: ' ;; scheme) m='petite[.]boot|^scheme pins: ' ;; python) m='^pins --check: ' ;; esac
+  check "the pins step's :$crop ($cmd), no --oracle" 0 "$w/crop-$crop.log" "$m"
 done
 
 # 3b. Haskell's and Rust's pins commands, their trees absent: no ghc or rustc runs (bin/hsi's pins_ghc, bin/repr-rust's pins_check);
@@ -85,7 +91,8 @@ if grep -q 'ghc_pin_env ${oracle:+--oracle}' "$R/bin/gate"; then
     cmd=$(awk -F'\t' -v c="$crop" '$1 == c { print $3 }' "$w/crop-pins.tsv")
     ( genv; eval "$(grep -E '^\. "\$root/bin/lib/(repr-rust/rustc|repr-haskell/ghc)-pin.bash"' "$R/bin/gate")"
       cd "$R" && GATE_ORACLE= bash -c "$cmd" ) > "$w/crop-$crop.log" 2>&1
-    check "the pins step's :$crop ($cmd), its tree absent, no --oracle" 0
+    case $crop in haskell) m='no GHC at its pin here' ;; rust) m='rustc at the pin absent' ;; esac
+    check "the pins step's :$crop ($cmd), its tree absent, no --oracle" 0 "$w/crop-$crop.log" "$m"
   done
 else echo "skip the pins step's :haskell and :rust: this tree's ghc and rustc pin libraries are before queue 762's"; fi
 rm -f "$w/standin/ghc" "$w/standin/ghc-pkg" "$w/standin/rustc" "$w/standin/rustdoc"
@@ -93,13 +100,15 @@ rm -f "$w/standin/ghc" "$w/standin/ghc-pkg" "$w/standin/rustc" "$w/standin/rustd
 # 4. clean_pins' JDK and gcc blocks (extracted from bin/gate), no --oracle: no java, javac or gcc runs; with --oracle the JDK's do
 sed -n '/^  jv=none jrel=none$/,/^  fj=none$/p' "$R/bin/gate" > "$w/jdk.bash"
 sed -n "/^  # (the user's ruling of 2026-12-10: the gcc at its pin, ARBACE_GCC/,/^  # GTS211 (a)/p" "$R/bin/gate" > "$w/gcc.bash"
+# (each block extracted, not empty: review 768c, M5)
+[ -s "$w/jdk.bash" ] && [ -s "$w/gcc.bash" ] || { echo "FAIL clean_pins' JDK or gcc block not found in $R/bin/gate ($(wc -l < "$w/jdk.bash"), $(wc -l < "$w/gcc.bash") lines)"; fail=1; }
 for o in "" 1; do
   ( oracle=$o root=$R st=0; export ARBACE_FROZEN_JAVA_HOME=$w/standin-jdk; mkdir -p "$w/standin-jdk/bin"; standin "$w/standin-jdk/bin" java javac
     . "$R/bin/lib/tmpdir.bash"; . "$w/jdk.bash" ) > "$w/jdk$o.log" 2>&1
-  check "clean_pins' JDK block, $([ -n "$o" ] && echo with || echo no) --oracle" "${o:-0}"
+  check "clean_pins' JDK block, $([ -n "$o" ] && echo with || echo no) --oracle" "${o:-0}" "$w/jdk$o.log" "$([ -n "$o" ] && echo 'no JDK 26|system JDK' || echo 'none run here')"
 done
 ( oracle= root=$R st=0 ARBACE_GCC=gcc pt=$w; . "$w/gcc.bash" ) > "$w/gcc.log" 2>&1
-check "clean_pins' gcc block (bin/repr-c host check), no --oracle" 0
+check "clean_pins' gcc block (bin/repr-c host check), no --oracle" 0 "$w/gcc.log" 'no gcc run here'
 
 # 5. the oracle tier: --oracle names the host's tools at the pin by their apks (a fake database), none run; C++'s pins command runs
 # the compilers' probes
@@ -121,4 +130,46 @@ cmd=$(awk -F'\t' '$1 == "cpp" { print $3 }' "$w/crop-pins.tsv")
 ( cd "$R" && GATE_ORACLE=1 bash -c "$cmd" ) > "$w/crop-cpp-oracle.log" 2>&1
 check "the pins step's :cpp with --oracle" 1
 
+
+# 6. review 768c, M2 (b): a caller's CHEZ, CHIBI, REPR_LLVM_BIN and ARBACE_RUSTC (stand-ins) through bin/gate's startup as --pins
+# runs it (its scrubs and pin environment, from the essential gate's scrub to GHC's line; pins=1, no --oracle), then the pins step's
+# Scheme, LLVM and Rust commands, the trees absent: the caller's are dropped, none runs
+export ARBACE_LLVM_HOME=$w/none ARBACE_OCAML_HOME=$w/none ARBACE_CHEZ_HOME=$w/none ARBACE_CHIBI_HOME=$w/none ARBACE_PYTHON_HOME=$w/none
+standin "$w/standin-llvm" llvm-as opt lli FileCheck clang
+standin "$w/standin-rust" rustc rustdoc
+sed -n '/^if \[ -z "\${GATE_CLEAN_INNER:-}" \] && \[ -z "\$pins" \]/,/^\. "\$root\/bin\/lib\/repr-haskell\/ghc-pin.bash"/p' "$R/bin/gate" > "$w/startup.bash"
+[ -s "$w/startup.bash" ] || { echo "FAIL bin/gate's startup lines not found in $R/bin/gate"; fail=1; }
+v762=; grep -q 'ghc_pin_env ${oracle:+--oracle}' "$R/bin/gate" && v762=1
+for crop in scheme llvm $([ -n "$v762" ] && echo rust); do
+  cmd=$(awk -F'\t' -v c="$crop" '$1 == c { print $3 }' "$w/crop-pins.tsv")
+  ( export CHEZ=$w/standin/chez CHIBI=$w/standin/chibi-scheme REPR_LLVM_BIN=$w/standin-llvm ARBACE_RUSTC=$w/standin-rust/rustc
+    oracle= pins=1 clean= plan_only= root=$R; . "$R/bin/lib/tmpdir.bash"; cd "$R" && . "$w/startup.bash" 2>"$w/startup-$crop.err"
+    GATE_ORACLE= bash -c "$cmd" ) > "$w/caller-$crop.log" 2>&1
+  case $crop in scheme) m='PIN chez' ;; llvm) m='PIN no LLVM at the pin' ;; rust) m='rustc at the pin absent' ;; esac
+  check "a caller's CHEZ, CHIBI, REPR_LLVM_BIN, ARBACE_RUSTC (stand-ins), bin/gate --pins's startup, then :$crop" 0 "$w/caller-$crop.log" "$m"
+done
+[ -n "$v762" ] || echo "skip :rust with a caller's ARBACE_RUSTC: this tree's rustc pin library is before queue 762's"
+
+# 7. review 768c, M2 (a): the hosts' identities as bin/gate's plan_inputs makes them (its gt9-hosts functions and plan_inputs, the
+# runner's base hosts.edn in its place), the fake trees taken and the stand-ins first on PATH: outside --oracle no toolchain host's
+# recipe runs (each none) nor gate_gcc_id's gcc; with --oracle they run (the identities). The mode (--plan, --full, --clean) reaches
+# none of this: whether the identities run is --oracle's alone
+export ARBACE_LLVM_HOME=$h/llvm ARBACE_OCAML_HOME=$h/ocaml ARBACE_CHEZ_HOME=$h/chez ARBACE_CHIBI_HOME=$h/chibi ARBACE_PYTHON_HOME=$h/python
+standin "$w/standin" ghc rustc
+sed -n '/^# --- gt9-hosts begin/,/^# --- gt9-hosts end/p; /^# plan_inputs (bin\/lib\/gate-run.bash) followed/,/^# GTS216 (a)/p' "$R/bin/gate" > "$w/hosts.bash"
+grep -q '^gate_host_ids()' "$w/hosts.bash" && grep -q '^plan_inputs()' "$w/hosts.bash" || { echo "FAIL bin/gate's host functions not found in $R/bin/gate"; fail=1; }
+for o in "" 1; do
+  mkdir -p "$w/hosts$o"
+  ( oracle=$o root=$R; . "$R/bin/lib/tmpdir.bash"; genv "$o"; . "$R/bin/lib/tools.bash"; . "$R/bin/lib/gate-run.bash"; cd "$R"
+    . "$w/hosts.bash"
+    gate_plan_inputs_base() { printf '{:gate "g" :gcc "%s"}\n' "$(gate_gcc_id)" > "$1/hosts.edn"; }
+    plan_inputs "$w/hosts$o" ) > "$w/hosts$o.log" 2>&1
+  tr -d '\n' < "$w/hosts$o/hosts.edn" > "$w/hosts$o.edn" 2>/dev/null
+  if [ -z "$o" ]; then
+    check "the hosts' identities, no --oracle (:gcc :cxx :llvm :ocaml :chez :python :ghc :rustc none, unrun): $(grep -o ':[a-z-]* "none"' "$w/hosts.edn" | tr '\n' ' ')" 0 \
+      "$w/hosts.edn" ':cxx "none".*:llvm "none"'
+  else
+    check "the hosts' identities with --oracle" 1 "$w/hosts1.edn" ':gcc "[0-9a-f]{64}".*:cxx "[0-9a-f]{64}"'
+  fi
+done
 [ $fail = 0 ] && { echo "pins-no-exec-test: ok"; [ -n "${KEEP:-}" ] || rm -rf "$w"; } || { echo "pins-no-exec-test: FAILED ($w)"; exit 1; }
