@@ -1,0 +1,38 @@
+(ns arbace.attach.python
+  "CR10's Python reader (doc/core/SPEC.md §17.11, queue 786): repr/python's native reader (PY9b, no CPython: the native lexer
+  and the generated parser, arbace.repr.python.native/read-dump, the helper's dump text) converted into Python forms
+  (arbace.repr.python.convert/convert), as `bin/repr-python read` reads a file, and its printer, as the attached server's verbs,
+  and `read-local`, the same function in process. :read is a file {:path :main :full :minor}: `:main` the name the file is
+  read under (absent, the path's last name, as bin/repr-python read copies it), `:full` mode :full (each node's :pos and the
+  tokens, the file's encoding and BOM, so that the print is the file's bytes), `:minor` the grammar (14, the default:
+  3.14.10's; 15: 3.15.2's); its value {:forms [MODULE]} (MODULE the (python/module ...) form, its map last), or {:error
+  ERROR} (ERROR the (python/error ...) form of a file ast.parse rejects). A file the runtime cannot decode (a charset it lacks)
+  is refused, thrown with its :class, both ways. :print {:forms [MODULE]} is the module's Python text: mode :full's the
+  file's bytes (arbace.repr.python.convert/full-bytes) as Latin-1 characters, one a byte; mode :lines's the printer's
+  (arbace.repr.python.print/print-module). No sorted map or set: the reader's maps are plain (CR10-A15 (a), the user
+  2026-12-18)."
+  (:require [arbace.repr.python.convert :as cv]
+            [arbace.repr.python.lex :as lex]
+            [arbace.repr.python.native :as nv]
+            [arbace.repr.python.print :as pr]))
+
+(set! *warn-on-reflection* true)
+
+(defn read-local
+  "repr/python's native read of {:path :main :full :minor}: {:forms [MODULE]} or {:error ERROR}."
+  [{:keys [path main full minor]}]
+  (let [f (java.io.File. ^String path)
+        bs (java.nio.file.Files/readAllBytes (.toPath f))
+        text (binding [lex/*minor* (long (or minor 14))] (nv/read-dump bs (or main (.getName f)) (boolean full)))
+        x (cv/convert text)]
+    (if (cv/error-form? x) {:error x} {:forms [x]})))
+
+(defn print-local
+  "repr/python's print of {:forms [MODULE]}: the module's Python text (mode :full's bytes as Latin-1 characters)."
+  ^String [{:keys [forms]}]
+  (let [x (first forms)]
+    (if (= :full (:mode (cv/module-map x)))
+      (String. ^bytes (cv/full-bytes x) "ISO-8859-1")
+      (pr/print-module x))))
+
+(def verbs {:read read-local :print print-local})

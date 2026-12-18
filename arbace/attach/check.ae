@@ -54,7 +54,7 @@
 (def ae-texts
   "Each crop's .ae text of a read's value, for the judge's byte for byte (queue 740): C's unit texts, Scheme's forms file (with
   the layer when the read has one, as bin/repr-scheme read --full writes it), assembly's (its header, an item a line, the layer), Wasm's (a module's, or a script's commands'), LLVM's (a module's, with its layer), the JVM's (repr/jvm's layout), C++'s (the unit's,
-  repr/c's layout)."
+  repr/c's layout), Python's (the module's, or the error's, as bin/repr-python read writes it)."
   {:c (fn [a] (when (and (map? a) (:file-form a)) ((requiring-resolve 'arbace.repr.c/unit-texts) a "f")))
    :asm (fn [a] (when (and (map? a) (:forms a)) ((requiring-resolve 'arbace.repr.asm/ae-text) (:forms a) (:layer a) (:dialect a))))
    ;; Wasm's: a module's (arbace.repr.wasm/ae-text, its layer with :full), or a script's commands each so
@@ -74,6 +74,9 @@
                         (when (:layer a) ((requiring-resolve 'arbace.repr.llvm.full/layer-text) (:layer a))))))
    ;; C++'s: the unit's .ae text (arbace.repr.cpp/unit-text, C's layout, as bin/repr-cpp read writes it)
    :cpp (fn [a] (when (and (map? a) (:file-form a)) ((requiring-resolve 'arbace.repr.cpp/unit-text) a)))
+   ;; Python's: the module's .ae text (arbace.repr.python.convert/write-forms, its maps' entries sorted), or the error form's
+   :python (fn [a] (when (map? a)
+                     (when-let [x (or (first (:forms a)) (:error a))] ((requiring-resolve 'arbace.repr.python.convert/write-forms) x))))
    ;; the JVM's: each form's layout (arbace.repr.jvm/layout)
    :jvm (fn [a] (when (and (map? a) (:forms a)) (apply str (map (requiring-resolve 'arbace.repr.jvm/layout) (:forms a)))))
    :scheme (fn [a] (when (and (map? a) (:forms a))
@@ -107,7 +110,8 @@
   that a difference no value comparison sees (a map's order or kind that a printer depends on) is seen in its output. Wasm's
   binary encoder (arbace.repr.wasm.binary/encode, with the layer; a script's commands each), as hex; the JVM's class file (its
   :print), as hex; the text crops' :print with the layer; C++'s :print of the file form and the forms (queue 773: mode
-  :full's original text, the file form saying so, else mode :lines). A crop absent here (C's, MLIR's: their samples print both
+  :full's original text, the file form saying so, else mode :lines); Python's :print of the module (queue 786: mode :full's
+  bytes, else the printer's text). A crop absent here (C's, MLIR's: their samples print both
   ways in attach check) is judged without."
   {:wasm (fn [v] (when (and (map? v) (vector? (:forms v)))
                    (let [encode (requiring-resolve 'arbace.repr.wasm.binary/encode)
@@ -122,7 +126,10 @@
    :asm (text-print :asm)
    :llvm (text-print :llvm)
    :cpp (fn [v] (when (and (map? v) (:file-form v))
-                  (printing #((requiring-resolve 'arbace.attach.cpp/print-local) (select-keys v [:file-form :forms])))))})
+                  (printing #((requiring-resolve 'arbace.attach.cpp/print-local) (select-keys v [:file-form :forms])))))
+   ;; Python's :print (queue 786): mode :full's the file's bytes, mode :lines's the printer's text
+   :python (fn [v] (when (and (map? v) (seq (:forms v)))
+                     (printing #((requiring-resolve 'arbace.attach.python/print-local) (select-keys v [:forms])))))})
 
 (defn- same
   "nil when the two values are the same, else why not: CR6's difference (kinds, values and metadata at every depth, a double by
@@ -304,7 +311,21 @@
          {:path "test/cpp/samples/decls.cpp" :main "decls.cpp" :std "c++23"}
          {:path "test/cpp/samples/vexing.cpp" :main "vexing.cpp" :std "c++23" :args ["-DN=2" "-iquote" "test/cpp/samples"] :full true}
          {:path "test/cpp/samples/auto.cpp" :main "auto.cpp" :std "gnu++17" :full true}
-         {:path "test/cpp/samples/absent.cpp" :main "absent.cpp" :std "c++23"}]})
+         {:path "test/cpp/samples/absent.cpp" :main "absent.cpp" :std "c++23"}]
+    ;; Python's (queue 786): the tree's samples in mode :full and :lines, type comments (the module map's :type-ignores),
+    ;; 3.15's grammar, a file ast.parse rejects (an error form both ways), a file that is not there (thrown both ways)
+    :python [{:path "test/python/samples/classes.py" :full true}
+             {:path "test/python/samples/control.py"}
+             {:path "test/python/samples/literals.py" :full true}
+             {:path "test/python/samples/type_comments.py" :full true}
+             {:path "test/python/samples/patterns.py" :full true :minor 15}
+             {:path "test/python/errors/future-braces.py" :full true}
+             {:path "test/python/samples/absent.py"}]})
+
+(defn- file-latin1
+  "A file's bytes as Latin-1 characters, one a byte (a printed file's bytes compared as text)."
+  ^String [^String path]
+  (String. (java.nio.file.Files/readAllBytes (.toPath (java.io.File. path))) "ISO-8859-1"))
 
 (defn- write-bytes [^String path ^bytes b]
   (.mkdirs (.getParentFile (java.io.File. path)))
@@ -348,7 +369,8 @@
   the attached value, not only the in-process one): Wasm's binary module read with :full encoded (arbace.repr.wasm.binary/encode)
   against the file's bytes, the JVM's class file printed (but the bare forms') against its bytes, as hex; a text crop's forms
   printed with their layer against the text; C++'s mode :full read printed (its file form saying :positions :full) against
-  the file's bytes (Latin-1, a character a byte; queue 773). nil where there is none; a printer that throws gives its message."
+  the file's bytes (Latin-1, a character a byte; queue 773); Python's mode :full read printed against the file's bytes
+  (queue 786). nil where there is none; a printer that throws gives its message."
   [crop a v]
   (let [p printing
         file (fn [] (hex ((requiring-resolve 'arbace.attach.jvm/class-bytes) a)))]
@@ -361,6 +383,9 @@
         (= crop :cpp) (when (and (:full a) (:file-form v))
                         [(p #((requiring-resolve 'arbace.attach.cpp/print-local) (select-keys v [:file-form :forms])))
                          ((requiring-resolve 'arbace.repr.cpp/latin1) (:path a))])
+        (= crop :python) (when (and (:full a) (= :full (:mode (last (first (:forms v))))))
+                           [(p #((requiring-resolve 'arbace.attach.python/print-local) {:forms (:forms v)}))
+                            (file-latin1 (:path a))])
         (layer-prints crop) (when (:layer v)
                               [(p #((requiring-resolve (symbol (str "arbace.attach." (name crop)) "print-local")) (select-keys v [:forms :layer :dialect])))
                                (or (:text a) (slurp (:path a)))])))))
@@ -402,7 +427,8 @@
   of the var's function its stand-in. Scheme's layer's fixed keys (layer-str) printed as pr-str prints them; Wasm's canon the
   identity; the JVM's entries in the map's order; assembly's and LLVM's writer, C's layout, its maps in their order; C++'s, whose
   forms hold no map but their metadata, C's layout's metadata (meta-str: its flags and entries sorted) in the map's order (queue
-  773; the :line and :column left out, a flag or a symbol tag written alone, as meta-str writes them)."
+  773; the :line and :column left out, a flag or a symbol tag written alone, as meta-str writes them); Python's writer's map
+  entries (map-entries) in the map's order (queue 786)."
   (let [layout (fn [orig]
                  (let [v (requiring-resolve 'arbace.repr.c.layout/form-str)]
                    (fn [x] (if (map? x) (str "{" (str/join ", " (map (fn [[k y]] (str (@v k) " " (@v y))) x)) "}") (orig x)))))
@@ -421,7 +447,8 @@
      :jvm ['arbace.repr.jvm/entries (fn [_] seq)]
      :asm ['arbace.repr.c.layout/form-str layout]
      :llvm ['arbace.repr.c.layout/form-str layout]
-     :cpp ['arbace.repr.c.layout/meta-str meta-order]}))
+     :cpp ['arbace.repr.c.layout/meta-str meta-order]
+     :python ['arbace.repr.python.convert/map-entries (fn [_] seq)]}))
 
 (defn- undone
   "f called with the var sym names bound to (make its-function) (with-redefs-fn): a fix undone, for a control."
@@ -480,6 +507,8 @@
                                (:layer pa) (= r (or (:text a) (slurp (:path a))))
                                ;; C++'s mode :full: the file form says so, its print the original's bytes (Latin-1, one character a byte)
                                (and (= crop :cpp) (:full a)) (= r ((requiring-resolve 'arbace.repr.cpp/latin1) (:path a)))
+                               ;; Python's mode :full: the file's bytes (Latin-1, one character a byte)
+                               (and (= crop :python) (:full a)) (= r (file-latin1 (:path a)))
                                :else true)
                          (count r)])))
         backs (vec (keep (fn [[i a l r]] (when-let [[pl o] (printed-back crop a l)] [(= pl o) (= (first (printed-back crop a r)) o) i]))
@@ -494,13 +523,13 @@
     (concat
       (for [[i a l r] (map vector (range) args local rem)]
         [(str nm " sample " (inc i)) (nil? (same crop l r))
-         (str (when (:verb a) (str (:verb a) " ")) (cond (:path a) (subs (:path a) (inc (count root))) (:jar a) (str (subs (:jar a) (inc (count root))) "!" (:entry a)) :else (pr-str (:text a))) (when (:full a) " (:full)") (when (:mode a) (str " " (:mode a))) (when (:profile a) (str " (:profile " (:profile a) ")")) ": "
+         (str (when (:verb a) (str (:verb a) " ")) (cond (:path a) (subs (:path a) (inc (count root))) (:jar a) (str (subs (:jar a) (inc (count root))) "!" (:entry a)) :else (pr-str (:text a))) (when (:full a) " (:full)") (when (:minor a) (str " (:minor " (:minor a) ")")) (when (:mode a) (str " " (:mode a))) (when (:profile a) (str " (:profile " (:profile a) ")")) ": "
               (or (same crop l r) (str "the same both ways (" (if (and (map? l) (:forms l)) (str (count (:forms l)) " forms" (when (:error l) ", an error")) (pr-str l)) ")"))
               (when (zero? i) (str "; the server started in " (:start-ms h) " ms")))])
       [[(str nm " print") (every? #(and (first %) (second %)) prints)
-        (str (count prints) " printed both ways the same" (cond (layer-prints crop) "; with a layer, the original text byte for byte" (= crop :cpp) "; with :full, the original text byte for byte" (= crop :jvm) "; the class file's bytes (as hex) the original's, but the bare forms'") " ("
+        (str (count prints) " printed both ways the same" (cond (layer-prints crop) "; with a layer, the original text byte for byte" (#{:cpp :python} crop) "; with :full, the original text byte for byte" (= crop :jvm) "; the class file's bytes (as hex) the original's, but the bare forms'") " ("
              (str/join ", " (map #(str (nth % 2) " characters") prints)) ")")]]
-      (when (or (#{:wasm :jvm :cpp} crop) (layer-prints crop))
+      (when (or (#{:wasm :jvm :cpp :python} crop) (layer-prints crop))
        [[(str nm " printed back") (and (seq backs) (every? #(and (first %) (second %)) backs))
         (str (count backs) " samples printed back to their input byte for byte from the value read in process and from the attached one"
              (when-let [bad (seq (keep (fn [[x y i]] (when-not (and x y) (str "sample " (inc i) (when-not x " in process") (when-not y " attached")))) backs))]
@@ -614,6 +643,43 @@
                           :args (into (vec (remove str/blank? (str/split (or cargs "") #"\s+")))
                                       ["-iquote" (str (.getParent (java.io.File. ^String path)))])}}))))
 
+(defn- py-items
+  "Python's corpora (queue 786), comma-separated CORPUS or CORPUS@ROOT: each corpus of test/python/corpora.edn by its id, its
+  :where's paths less its :exclude under ROOT (its pin's extracted root, CPython's tarball's or the site-packages apks') or
+  under the checkout (a corpus whose :where names a :root), every .py file sorted by its path relative to the root as
+  tools/pydump/corpus.py selects them (C locale order, bytes); each read natively in mode :full, under that relative path,
+  the module and its print the file's bytes (the round trip's level 4 read). The id CORPUS/REL; a file in two corpora read
+  once."
+  [^String root ^String spec]
+  (let [corpora (:corpora (read-string (slurp (str root "/test/python/corpora.edn"))))
+        seen (java.util.HashSet.)
+        norm (fn [^String p] (.toString (.normalize (.toPath (java.io.File. p)))))
+        ;; the paths' UTF-8 bytes compared unsigned, lexicographically (corpus.py's sort key)
+        by-bytes (fn [^String a ^String b]
+                   (let [x (.getBytes a "UTF-8") y (.getBytes b "UTF-8") n (min (alength x) (alength y))]
+                     (loop [i 0]
+                       (if (< i n)
+                         (let [d (- (bit-and (aget x i) 0xff) (bit-and (aget y i) 0xff))] (if (zero? d) (recur (inc i)) d))
+                         (- (alength x) (alength y))))))]
+    (vec (for [c (str/split spec #",")
+               :let [[id dir] (str/split c #"@" 2)
+                     cp (or (first (filter #(= (keyword id) (:id %)) corpora)) (throw (ex-info (str "attach corpus: no Python corpus " id) {})))
+                     w (:where cp)
+                     base (if (:root w) (str root "/" (:root w)) (or dir (throw (ex-info (str "attach corpus: " id " needs @ROOT, its pin's root") {}))))
+                     ex (map norm (:exclude w))
+                     rels (for [p (:paths w)
+                                :let [f (java.io.File. (str base "/" p))]
+                                r (if (.isFile f)
+                                    [(norm p)]
+                                    (for [^java.io.File g (file-seq f) :when (and (.isFile g) (str/ends-with? (.getName g) ".py"))]
+                                      (norm (subs (.getPath g) (inc (count base))))))
+                                :when (not-any? #(or (= r %) (str/starts-with? r (str % "/"))) ex)]
+                            r)]
+               r (sort by-bytes (distinct rels))
+               :let [cid (str id "/" r)]
+               :when (.add seen cid)]
+           {:id cid :args {:path (str base "/" r) :main r :full true}}))))
+
 (defn- class-items
   "The class files of each source (comma-separated): a directory's (every .class under it, by sorted path) or a jar's (every
   .class entry, by sorted name), each read in :full (repr/jvm's round trip's mode)."
@@ -650,6 +716,7 @@
                     (str/starts-with? spec "wast:") (wast-items (subs spec 5))
                     (str/starts-with? spec "llvm:") (let [[_ src ls] (str/split spec #":" 3)] (llvm-items root src ls))
                     (str/starts-with? spec "cpp:") (cpp-items (subs spec 4))
+                    (str/starts-with? spec "python:") (py-items root (subs spec 7))
                     (str/starts-with? spec "classes:") (class-items (subs spec 8))
                     :else (throw (ex-info (str "attach corpus: no spec " spec) {})))
         items (vec (take-nth (long step) items))
