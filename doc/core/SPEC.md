@@ -6695,7 +6695,10 @@ of the 297 it holds, the other 29 the loop's here as well (test_ftplib 13 and te
 directories; test_future_stmt 1, test_platform 1). The stdlib slice's ratio is startup: each run reads and parses the units of
 the modules it imports (6,980 code objects in all), lazily, a unit when its code object is first loaded; the first build parsed
 the whole store a run (geomean 2.24). Inside CR11-16's factor 3 on every slice's geometric mean and on the speed program; the
-one program past it is a 51 ms run. A Lib/test row's time is one run a side, the first side paying the IR cache's first reads,
+one program past it is a 51 ms run. At the commit (2d14b6cc9, 01:07-01:08 UTC) the same runs gave `--essential` 21/21 equal, geomean
+1.12 (max 2.40, match.py), and `--aot` 151/151, geomean 1.02 (max 2.65, recursion-limit.py), the speed program 1.06x:
+one run a side moves a slice's geomean by about a third on this shared host, so the speed claim is the speed program's
+least of five and the slices' order of magnitude. A Lib/test row's time is one run a side, the first side paying the IR cache's first reads,
 so it is no measure.
 
 **The main host's runs:** `bin/core-kernel python --run --lib-test` (Lib/test whole: the record's 529 modules), `bin/core-kernel python --run --stdlib` (the AOT corpus's 151 programs with every
