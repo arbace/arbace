@@ -1,0 +1,419 @@
+;; corejs: JavaScript's evaluator on the core (doc/core/SPEC.md §29.8; J-S2, queue 797; CR11-J5 to CR11-J9 and CR11-J11, ruled
+;; (a)): arbace.kernel.js's units (§29.1) read here and attached to jsi's units through jsi's AOT registry (rt.AOTRegister,
+;; rt.AOTRegisterShape), jsi unchanged (CR11-J8 (a)). This file: the core unit's text read (a small reader of the kernel's
+;; forms), the operations parsed, the table (the core operation each js op is lowered to, as arbace.kernel.js's) and a core
+;; operation's js op rebuilt from the core's attributes, for its case's statics and its location.
+(in-ns 'go.arbace.corejs) (go/file "read.go" :doc "corejs: JavaScript's evaluator on the core (doc/core/SPEC.md §29.8; J-S2, queue 797; CR11-J5 to CR11-J9 and CR11-J11, ruled\n(a)): arbace.kernel.js's units (§29.1) read here and attached to jsi's units through jsi's AOT registry (rt.AOTRegister,\nrt.AOTRegisterShape), jsi unchanged (CR11-J8 (a)). This file: the core unit's text read (a small reader of the kernel's\nforms), the operations parsed, the table (the core operation each js op is lowered to, as arbace.kernel.js's) and a core\noperation's js op rebuilt from the core's attributes, for its case's statics and its location.\n" :imports [
+
+
+    ^{:line 9} [strconv "strconv"]
+    ^{:line 10} [strings "strings"]
+
+    ^{:line 12} [ir "arbace/js/ir"]])
+
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the core unit's text: a small reader of the kernel's forms (lists, vectors, maps, strings, keywords, symbols, integers)
+
+(go/type list (slice any))
+(go/type vec (slice any))
+(go/type kmap (slice any)) ; key, value, ...
+(go/type kw string)
+(go/type sym string)
+
+(go/type reader (struct
+    ^{:line 25 :tag string} s
+    ^{:line 26 :tag int} i))
+
+
+^{:go/end 44} (go/method ws [^{:tag (* reader)} r]
+  (while (< (.-i r) (len (.-s r)))
+    (let [c (aget (.-s r) (.-i r))]
+      (when (== c \;)
+        (while (and (< (.-i r) (len (.-s r))) (!= (aget (.-s r) (.-i r)) \newline))
+          (inc! (.-i r)))
+
+        (continue))
+
+      (when (or (== c \space) (== c \newline) (== c \tab) (== c \return) (== c \,))
+        (inc! (.-i r))
+        (continue))
+
+      (return))))
+
+
+
+^{:go/end 59} (go/method items ^{:tag (slice any)} [^{:tag (* reader)} r ^byte end]
+  (let [^{:tag (slice any)} xs (zero (slice any))]
+    (while true
+      (.ws r)
+      (when (>= (.-i r) (len (.-s r)))
+        (panic (lit refusal :class "read" :why "the text ends inside a form")))
+
+      (when (== (aget (.-s r) (.-i r)) end)
+        (inc! (.-i r))
+        (return xs))
+
+      (set! xs (append xs (.read r))))))
+
+
+
+^{:go/end 131} (go/method read ^any [^{:tag (* reader)} r]
+  (.ws r)
+  (let [c (aget (.-s r) (.-i r))]
+    (switch c
+      (case [\(]
+        (inc! (.-i r))
+        (return (conv list (.items r \)))))
+      (case [\[]
+        (inc! (.-i r))
+        (return (conv vec (.items r \]))))
+      (case [\{]
+        (inc! (.-i r))
+        (return (conv kmap (.items r \}))))
+      (case [\"]
+        (inc! (.-i r))
+        (let [^strings/Builder b (zero strings/Builder)]
+          (while true
+            (let [c (aget (.-s r) (.-i r))]
+              (inc! (.-i r))
+              (switch c
+                (case [\"]
+                  (return (.String b)))
+                (case [\\]
+                  (let [e (aget (.-s r) (.-i r))]
+                    (inc! (.-i r))
+                    (switch e
+                      (case [\n]
+                        (.WriteByte b \newline))
+                      (case [\t]
+                        (.WriteByte b \tab))
+                      (case [\r]
+                        (.WriteByte b \return))
+                      (case [\b]
+                        (.WriteByte b \backspace))
+                      (case [\f]
+                        (.WriteByte b \formfeed))
+                      (case [\u]
+                        (let [(values n _) (strconv/ParseUint (subslice (.-s r) (.-i r) (+ (.-i r) 4)) 16 32)]
+                          (set! (.-i r) + 4)
+                          (.WriteRune b (conv rune n))))
+                      (default
+                        (.WriteByte b e)))))
+
+                (default
+                  (.WriteByte b c))))))))
+
+
+
+    (let [j (.-i r)]
+      (while (and (< (.-i r) (len (.-s r))) (not (strings/ContainsRune " \n\t\r,()[]{}\"" (conv rune (aget (.-s r) (.-i r))))))
+        (inc! (.-i r)))
+
+      (let [t (subslice (.-s r) j (.-i r))]
+        (switch
+          (case [(== t "nil")]
+            (return nil))
+          (case [(== t "true")]
+            (return true))
+          (case [(== t "false")]
+            (return false))
+          (case [(== (aget t 0) \:)]
+            (return (conv kw (subslice t 1))))
+          (case [(or ^:go/paren (and (>= (aget t 0) \0) (<= (aget t 0) \9)) ^:go/paren (and (== (aget t 0) \-) (> (len t) 1) (>= (aget t 1) \0) (<= (aget t 1) \9)))]
+            (let [(values n err) (strconv/ParseInt t 10 64)]
+              (when (!= err nil)
+                (panic (lit refusal :class "read" :why (+ "a number " t))))
+
+              (return n))))
+
+        (conv sym t)))))
+
+
+^{:go/breaks [[4 139]] :go/end 140} (go/method get ^any [^kmap m ^string k]
+  (for [i 0] (< (+ i 1) (len m)) (set! i + 2)
+    (when [(values x ok) (assert kw (aget m i))] (and ok (== (conv string x) k))
+      (return (aget m (+ i 1)))))
+
+
+  nil)
+
+
+
+(go/type op "an operation: (op [RES] NAME [ARGS] :regions [...] :attrs {...} :loc [...] :id N)\n" (struct
+    ^{:line 144 :tag (slice int)} res
+    ^{:line 145 :tag string} name
+    ^{:line 146 :tag (slice int)} args
+    ^{:line 147 :tag kmap} attrs
+    ^{:line 148 :tag vec} loc
+    ^{:line 149 :tag (slice block)} regs)) ; each region's one block
+
+
+(go/type block (struct
+    ^{:line 153 :tag (slice int)} args
+    ^{:line 154 :tag (slice (* op))} ops))
+
+
+^{:go/end 164} (go/func vnum ^int [^any x]
+  (let [s (conv string (assert sym x))
+      (values n err) (strconv/Atoi (subslice s 1))]
+    (when (or (!= err nil) (!= (aget s 0) \%))
+      (panic (lit refusal :class "read" :why (+ "not a value " s))))
+
+    ^{:line 163} n))
+
+
+^{:go/end 172} (go/func vnums ^{:tag (slice int)} [^any v]
+  (let [^{:tag (slice int)} ns (zero (slice int))]
+    (range [_ x (assert vec v)]
+      (set! ns (append ns (vnum x))))
+
+    ^{:line 171} ns))
+
+
+
+^{:go/end 185} (go/func blockOps "blockOps a block's operations, its keys (:id, :from) left out\n" ^{:tag (slice any)} [^list b]
+  (let [^{:tag (slice any)} xs (zero (slice any))]
+    (for [j 3] (< j (len b)) (inc! j)
+      (when [(values k ok) (assert kw (aget b j))] (and ok ^:go/paren (or (== k "id") (== k "from")))
+        (inc! j)
+        (continue))
+
+      (set! xs (append xs (aget b j))))
+
+    ^{:line 184} xs))
+
+
+
+
+^{:go/end 221} (go/func suspendArgs "suspendArgs a suspension's operands: its capture's region holds one dc.abort whose region's first operation is the\nobj.new packing the continuation and the js op's operands\n" ^{:tag (slice int)} [^vec rs]
+  (let [bad (lit refusal :class "shape" :why "a suspension not a capture, an abort and an obj.new")]
+    (when (!= (len rs) 1)
+      (panic bad))
+
+    (let [first ^{:go/end 208} (fn ^list [^any r ^string name]
+          (let [(values rl ok) (assert list r)]
+            (when (or (not ok) (!= (len rl) 2))
+              (panic bad))
+
+            (let [xs (blockOps (assert list (aget rl 1)))]
+              (when (== (len xs) 0)
+                (panic bad))
+
+              (let [o (assert list (aget xs 0))]
+                (when (!= (conv string (assert sym (aget o 2))) name)
+                  (panic bad))
+
+                ^{:line 207} o))))
+
+        ^{:line 209} ab (first (aget rs 0) "dc.abort")
+        ^{:line 210 :tag vec} ars (zero vec)]
+      (for [i 4] (< (+ i 1) (len ab)) (set! i + 2)
+        (when (== (assert kw (aget ab i)) "regions")
+          (set! ars (assert vec (aget ab (+ i 1))))))
+
+
+      (when (!= (len ars) 1)
+        (panic bad))
+
+      (let [pk (first (aget ars 0) "obj.new")]
+        (vnums (subslice (assert vec (aget pk 3)) 1))))))
+
+
+^{:go/end 264} (go/func parseOp ^{:tag (* op)} [^any x]
+  (let [l (assert list x)]
+    (when (or (< (len l) 4) (!= (aget l 0) (conv sym "op")))
+      (panic (lit refusal :class "read" :why "not an operation")))
+
+    (let [o (addr (lit op :res (vnums (aget l 1)) :name (conv string (assert sym (aget l 2))) :args (vnums (aget l 3))))]
+      (for [i 4] (< (+ i 1) (len l)) (set! i + 2)
+        (switch (assert kw (aget l i))
+          (case ["attrs"]
+            (set! (.-attrs o) (assert kmap (aget l (+ i 1)))))
+          (case ["loc"]
+            (set! (.-loc o) (assert vec (aget l (+ i 1)))))
+          (case ["regions"]
+            (when (== (.-name o) "dc.capture")
+              ;; a suspension (SPEC §29.2): its operands the packed value's after the continuation, the region (the
+              ;; suspend's capture, abort and obj.new) jsi's case itself
+              (set! (.-args o) (suspendArgs (assert vec (aget l (+ i 1)))))
+              (continue))
+
+            (range [_ r (assert vec (aget l (+ i 1)))]
+              (let [rl (assert list r)]
+                (when (!= (len rl) 2)
+                  (panic (lit refusal :class "read" :why (+ "a region of " (strconv/Itoa (- (len rl) 1)) " blocks"))))
+
+                (let [b (assert list (aget rl 1))
+                    ^{:line 248 :tag block} blk (zero block)]
+                  (range [_ a (assert vec (aget b 2))]
+                    (set! (.-args blk) (append (.-args blk) (vnum (aget (assert vec a) 0)))))
+
+                  (for [j 3] (< j (len b)) (inc! j)
+                    (when [(values k ok) (assert kw (aget b j))] (and ok ^:go/paren (or (== k "id") (== k "from")))
+                      (inc! j)
+                      (continue))
+
+                    (set! (.-ops blk) (append (.-ops blk) (parseOp (aget b j)))))
+
+                  (set! (.-regs o) (append (.-regs o) blk))))))))
+
+
+
+      ^{:line 263} o)))
+
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the table, as arbace.kernel.js's (arbace/kernel/js.ae): the core operation each js op is lowered to (a core unit whose operation
+;; is not its :js's is refused)
+
+(go/var coreOf (lit (map string string)
+    ^{:line 271} ["const" "core.const"] ["concat" "str.concat"] ["get-local" "place.get"] ["set-local" "place.set"] ["init-local" "place.set"]
+    ^{:line 272} ["new-cell" "place.cell"] ["get-cell" "place.cell-get"] ["set-cell" "place.cell-set"] ["init-cell" "place.cell-set"]
+    ^{:line 273} ["get-captured" "place.cell-get"] ["set-captured" "place.cell-set"] ["global-declare" "unit.global-declare"]
+    ^{:line 274} ["global-get" "unit.global-get"] ["global-set" "unit.global-set"] ["global-typeof" "unit.global-get"]
+    ^{:line 275} ["global-init" "unit.global-set"] ["name-ref" "place.lookup"] ["ref-get" "place.lookup"] ["ref-set" "place.lookup"]
+    ^{:line 276} ["binary" "obj.send"] ["unary" "obj.send"] ["typeof" "obj.tag"] ["to-numeric" "obj.send"] ["inc" "num.generic"]
+    ^{:line 277} ["dec" "num.generic"] ["to-string" "obj.send"] ["to-property-key" "obj.send"] ["require-object-coercible" "obj.send"]
+    ^{:line 278} ["and" "scf.and"] ["or" "scf.or"] ["coalesce" "scf.elvis"] ["cond" "scf.if"] ["default" "scf.elvis"]
+    ^{:line 279} ["get-named" "obj.send"] ["get" "obj.send"] ["set-named" "obj.send"] ["set" "obj.send"] ["object" "obj.new"]
+    ^{:line 280} ["define-field" "obj.property"] ["array" "obj.new"] ["array-append" "obj.send"] ["if" "scf.if"] ["loop" "scf.loop"]
+    ^{:line 281} ["for-in" "scf.loop"] ["switch" "scf.switch"] ["label" "scf.block"] ["break" "scf.break"] ["continue" "scf.continue"]
+    ^{:line 282} ["block" "scf.scope"] ["throw" "dc.abort"] ["throw-error" "dc.abort"] ["return" "core.return"] ["result" "scf.yield"]
+    ^{:line 283} ["completion" "place.set"] ["closure" "obj.closure"] ["call" "core.call-indirect"] ["new" "core.call-indirect"]
+    ^{:line 284} ["this" "place.get"] ["param" "place.get"] ["rest" "place.get"]
+    ;; added after the first runs: the rest of the leaves that neither suspend nor reach the module loader
+    ^{:line 286} ["regexp" "obj.new"] ["template-object" "obj.new"] ["scope-record" "scf.scope"] ["with" "scf.scope"]
+    ^{:line 287} ["name-get" "place.lookup"] ["name-set" "place.lookup"] ["name-init" "place.lookup"] ["name-typeof" "place.lookup"]
+    ^{:line 288} ["name-delete" "place.lookup"] ["name-callee" "place.lookup"] ["var-set" "place.lookup"] ["annexb-set" "place.lookup"]
+    ^{:line 289} ["eval-declare" "core.eval"] ["eval" "core.eval"] ["delete-named" "obj.send"] ["delete" "obj.send"]
+    ^{:line 290} ["super-base" "obj.proto"] ["super-get-named" "obj.send"] ["super-get" "obj.send"] ["super-set-named" "obj.send"]
+    ^{:line 291} ["super-set" "obj.send"] ["optional" "scf.elvis"] ["define-method" "obj.property"] ["set-prototype" "obj.proto"]
+    ^{:line 292} ["copy-data-properties" "obj.send"] ["object-rest" "obj.send"] ["array-spread" "obj.send"] ["array-hole" "obj.send"]
+    ^{:line 293} ["get-iterator" "obj.send"] ["iterator-step" "obj.send"] ["iterator-rest" "obj.send"] ["iterator-close" "obj.send"]
+    ^{:line 294} ["iterator-guard" "dc.wind"] ["for-of" "scf.loop"] ["derived-return" "core.return"] ["debugger" "core.hint"]
+    ^{:line 295} ["method" "obj.closure"] ["set-function-name" "obj.property"] ["super-constructor" "obj.proto"]
+    ^{:line 296} ["super-call" "core.call-indirect"] ["init-fields" "obj.send"] ["new-target" "place.get"] ["callee" "place.get"]
+    ^{:line 297} ["arguments" "obj.new"] ["class" "obj.class"] ["class-extends" "obj.class"] ["class-fields" "obj.property"]
+    ^{:line 298} ["private-name" "obj.new"] ["private-get" "obj.get"] ["private-set" "obj.set"] ["private-in" "obj.send"]
+    ^{:line 299} ["private-field-add" "obj.set"] ["private-method-add" "obj.set"] ["private-accessor-add" "obj.set"]
+    ^{:line 300} ["using" "obj.send"] ["dispose-scope" "dc.wind"]
+    ;; modules (CR11-J11 (a)): the module's body jsi's case with the core's region, import() and import.meta leaves
+    ^{:line 302} ["module-body" "unit.init"] ["import-call" "unit.import"] ["import-meta" "unit.import"]
+    ;; a construct of a later milestone: jsi's case, which aborts the run
+    ^{:line 304} ["pending" "core.trap"]
+    ;; suspension: dc.capture :shots :one
+    ^{:line 306} ["generator-start" "dc.capture"] ["yield" "dc.capture"] ["await" "dc.capture"]))
+
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; an operation's js op rebuilt from the core's attributes, for its case's statics (rt.AOTStatic_NAME) and its location
+
+^{:go/end 378} (go/func attrValue ^any [^string kind ^any v]
+  (switch kind
+    (case ["int" "id" "target" "slot" "capture"]
+      (return (conv int (assert int64 v))))
+    (case ["bool"]
+      (return (assert bool v)))
+    (case ["string"]
+      (return (ir/S (assert string v))))
+    (case ["sym"]
+      (return (assert string v)))
+    (case ["keyword"]
+      (return (conv ir/Kw (conv string (assert kw v)))))
+    (case ["strings" "nstrings"]
+      (let [^{:tag (slice ir/Str)} ss (zero (slice ir/Str))]
+        (range [_ x (assert vec v)]
+          (if (== x nil)
+            (set! ss (append ss nil))
+
+            (set! ss (append ss (ir/S (assert string x))))))
+
+
+        (return ss)))
+    (case ["ints" "slots"]
+      (let [^{:tag (slice int)} ns (zero (slice int))]
+        (range [_ x (assert vec v)]
+          (set! ns (append ns (conv int (assert int64 x)))))
+
+        (return ns)))
+    (case ["range"]
+      (let [r (assert vec v)]
+        (return (lit ir/Range (conv int (assert int64 (aget r 0))) (conv int (assert int64 (aget r 1)))))))
+    (case ["captures"]
+      (let [^{:tag (slice ir/Capture)} cs (zero (slice ir/Capture))]
+        (range [_ x (assert vec v)]
+          (let [c (assert vec x)]
+            (set! cs (append cs (lit ir/Capture :Captured (== (aget c 0) (conv kw "captured")) :Index (conv int (assert int64 (aget c 1))))))))
+
+        (return cs)))
+    (case ["value"]
+      (type-switch [x v]
+        (case [list] ; (float "TEXT" f64)
+          (let [t (assert string (aget x 1))]
+            (switch t
+              (case ["##NaN"]
+                (return (nan)))
+              (case ["##Inf"]
+                (return (inf 1)))
+              (case ["##-Inf"]
+                (return (inf -1))))
+
+            (let [(values f err) (strconv/ParseFloat t 64)]
+              (when (!= err nil)
+                (panic (lit refusal :class "read" :why (+ "a float " t))))
+
+              (return f))))
+        (case [string]
+          (return (ir/S x)))
+        (case [bool]
+          (return x))
+        (case [kw]
+          (return (conv ir/Kw (conv string x))))
+        (case [kmap]
+          (return (conv ir/BigInt (assert string (.get x "bigint"))))))))
+
+
+  (panic (lit refusal :class "read" :why (+ "an attribute of kind " kind))))
+
+
+^{:go/end 383} (go/func nan ^float64 []
+  (let [z 0.0]
+    (/ z z)))
+
+
+^{:go/end 388} (go/func inf ^float64 [^float64 s]
+  (let [z 0.0]
+    (/ s z)))
+
+
+(go/var labelKey (lit (map string string) ["label" "id"] ["loop" "id"] ["for-in" "id"] ["for-of" "id"] ["switch" "id"] ["break" "target"] ["continue" "target"]))
+
+
+
+^{:go/end 420} (go/func jsOp "jsOp is the core operation o as its js op NAME: the attributes the js op's table declares (the core's own dropped, a\ncontrol op's :label its :id or :target), its values, its location\n" ^{:tag (* ir/Op)} [^{:tag (* op)} o ^string name]
+  (let [(values code ok) (ir/Lookup (+ "js." name))]
+    (when (not ok)
+      (panic (lit refusal :class "op" :why (+ "no js op " name))))
+
+    (let [spec (aget ir/Table code)
+        ^{:line 400} jo (addr (lit ir/Op :Code code :Start -1 :End -1))]
+      (range [_ r (.-res o)]
+        (set! (.-Res jo) (append (.-Res jo) (conv ir/Value r))))
+
+      (range [_ a (.-args o)]
+        (set! (.-Args jo) (append (.-Args jo) (conv ir/Value a))))
+
+      (when (== (len (.-loc o)) 3)
+        (set! (values (.-Start jo) (.-End jo)) (values (conv int (assert int64 (aget (.-loc o) 1))) (conv int (assert int64 (aget (.-loc o) 2))))))
+
+      (range [_ as (.-Attrs spec)]
+        (let [key (.-Key as)]
+          (when [(values lk ok) (aget labelKey name)] (and ok (== lk key))
+            (set! key "label"))
+
+          (when [v (.get (.-attrs o) key)] (!= v nil)
+            (set! (.-Attrs jo) (append (.-Attrs jo) (lit ir/Attr :Key (.-Key as) :Val (attrValue (.-Kind as) v)))))))
+
+
+      ^{:line 419} jo)))

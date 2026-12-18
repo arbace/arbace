@@ -1,0 +1,247 @@
+;; corejs: the units and the driver (doc/core/SPEC.md §29.8). Main is jsi's command (its package main printed as the library
+;; aotjsi, as bin/lib/jsi/aot.bash makes it for js2g's programs) with the units of CORE_JS_UNITS registered first.
+(in-ns 'go.arbace.corejs) (go/file "twin.go" :doc "corejs: the units and the driver (doc/core/SPEC.md §29.8). Main is jsi's command (its package main printed as the library\naotjsi, as bin/lib/jsi/aot.bash makes it for js2g's programs) with the units of CORE_JS_UNITS registered first.\n" :imports [
+
+
+    ^{:line 6} [bufio "bufio"]
+    ^{:line 7} [fmt "fmt"]
+    ^{:line 8} [os "os"]
+    ^{:line 9} [strings "strings"]
+    ^{:line 10} [sync "sync"]
+
+    ^{:line 12} [aotjsi "arbace/aotjsi"]
+    ^{:line 13} [js "arbace/js"]
+    ^{:line 14} [ir "arbace/js/ir"]
+    ^{:line 15} [lower "arbace/js/lower"]
+    ^{:line 16} [rt "arbace/js/rt"]])
+
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the units: registered by their key and their functions' shapes; a function's body found at its first entry by its unit's
+;; key and its symbol. A unit the evaluator does not take is registered by its key with no shapes, under the name
+;; "jsi CLASS OP SOURCE": jsi's attach leaves it on the machine (a unit is attached whole or not at all) and its functions
+;; entered there are counted in the run's row (interp-static) under that name (J-S2-D2).
+
+(go/type fnCore (struct
+    ^{:line 26 :tag rt/Region} body
+    ^{:line 27 :tag int} nregs))
+
+
+(go/var
+  ^{:line 31} [^sync/Mutex mu]
+  ^{:line 32} [units (lit (map rt/UnitKey (map string (* fnCore))))]
+  ^{:line 33} [byCode (lit (map (* rt/FuncCode) (* fnCore)))]
+  ^{:line 34} [trace (!= (os/Getenv "CORE_JS_TRACE") "")])
+
+
+^{:go/end 55} (go/func dispatch [^{:tag (* rt/Frame)} f ^rt/Value a] :results [rt/Value rt/Ctl]
+  (.Lock mu)
+  (let [fc (aget byCode (.-Code f))]
+    (when (== fc nil)
+      (let [u (aget units (rt/AOTUnitKey (.-Unit (.-Unit (.-Code f))) (.-Src (.-Unit (.-Code f)))))
+          ^{:line 42} s (symOf (.-Op (.-Code f)))]
+        (set! fc (aget u s))
+        (when (== fc nil)
+          (.Unlock mu)
+          (panic (addr (lit rt/Abort :Reason (+ "corejs: no core function for " s)))))
+
+        (aset byCode (.-Code f) fc)
+        (when trace
+          (fmt/Fprintf os/Stderr "corejs: core %s\n" s))))
+
+
+    (.Unlock mu)
+    ((.-body fc) f a)))
+
+
+
+^{:go/breaks [[5 65]] :go/end 66} (go/func symOf "symOf is a js.func's symbol (a Go string in jsi's IR, a JavaScript string by the table's kind)\n" ^string [^{:tag (* ir/Op)} fn]
+  (type-switch [s (.Attr fn "sym")]
+    (case [string]
+      (return s))
+    (case [ir/Str]
+      (return (.GoString (rt/StringFromUnits s)))))
+
+  "")
+
+
+^{:go/end 68} (go/func attach ^rt/Region [^{:tag (slice (* ir/Op))} ops] dispatch)
+
+
+^{:go/end 86} (go/func unitText "unitText is a source's text and jsi's lowering of it at the goal (script, strict or module): its key and functions\n" [^string src ^string goal] :results [string (* ir/Unit) error]
+  (let [(values text e) (os/ReadFile src)]
+    (when (!= e nil)
+      (return "" nil e))
+
+    (let [(values module strict) (values (== goal "module") (== goal "strict"))
+        (values prog _ perr) (js/Parse (conv string text) (lit js/Options :Module module :Strict strict))]
+      (when (!= perr nil)
+        (return "" nil (fmt/Errorf "front %s" (.-Msg perr))))
+
+      (let [(values u ^:assign e) (lower/Lower (conv string text) prog (lit lower/Options :Module module :Strict strict))]
+        (when (!= e nil)
+          (return "" nil e))
+
+        (return (conv string text) u nil)))))
+
+
+
+^{:go/end 101} (go/func leave "leave registers the unit of src at goal as one the evaluator does not take, named \"jsi CLASS OP SOURCE\"\n" [^string src ^string goal ^refusal rf]
+  (let [(values text u err) (unitText src goal)]
+    (when (!= err nil)
+      (logf "nounit %s %s %v" src goal err)
+      (return))
+
+    (let [op (.-op rf)]
+      (when (== op "")
+        (set! op "-"))
+
+      (rt/AOTRegister (rt/AOTUnitKey u text) (addr (lit rt/AOTUnit :Name (+ "jsi " (.-class rf) " " op " " src))))
+      (logf "jsi %s %s %s %s %s" src goal (.-class rf) op (oneLine (.-why rf))))))
+
+
+^{:go/end 105} (go/func oneLine ^string [^string s]
+  (.Replace (strings/NewReplacer "\n" " " "\t" " " "\r" " ") s))
+
+
+
+^{:go/end 192} (go/func register "register compiles the core unit at corePath for jsi's unit of src at goal and registers it; a refusal is returned\n" [^string src ^string goal ^string corePath] :results [^{:tag (* refusal)} rerr]
+  (defer (^{:go/end 117} (fn []
+        (when [r (recover)] (!= r nil)
+          (if [(values rf ok) (assert refusal r)] ok
+            (set! rerr (addr rf))
+
+            (set! rerr (addr (lit refusal :class "fault" :why (fmt/Sprint r)))))))))
+
+
+
+  (let [(values text u err) (unitText src goal)]
+    (when (!= err nil)
+      (return (addr (lit refusal :class "front" :why (.Error err)))))
+
+    (let [(values ct e) (os/ReadFile corePath)]
+      (when (!= e nil)
+        (return (addr (lit refusal :class "read" :why (.Error e)))))
+
+      (let [r (addr (lit reader :s (conv string ct)))
+          ^{:line 127} fns (lit (map string (* fnCore)))
+          ^{:line 128 :tag (slice string)} order (zero (slice string))
+          ^{:line 129} header false]
+        (while true
+          (.ws r)
+          (when (>= (.-i r) (len (.-s r)))
+            (break))
+
+          (let [x (.read r)
+              (values l ok) (assert list x)]
+            (when (and ok (== (len l) 2) (== (aget l 0) (conv sym "core/unit")))
+              ;; the header: the unit lowered with the goal and strictness of jsi's unit for this run (its key's), else the
+              ;; core's functions would be attached to a unit of other semantics (a strict run's of a sloppy lowering)
+              (let [(values src _) (assert kmap (.get (assert kmap (aget l 1)) "source"))
+                  (values wantGoal wantStrict) (values (conv kw (.-Goal u)) (conv kw "sloppy"))]
+                (when (.-Strict u)
+                  (set! wantStrict "strict"))
+
+                (when [(values g st) (values (.get src "goal") (.get src "strictness"))] (or (!= g wantGoal) (!= st wantStrict))
+                  (panic (lit refusal :class "key" :op "unit.js" :why (fmt/Sprintf "the unit is %v %v, the run %v %v" g st wantGoal wantStrict))))
+
+                (set! header true)
+                (continue)))
+
+            (when (or (not ok) (== (len l) 0) (!= (aget l 0) (conv sym "op")))
+              (continue)) ; the type alias
+
+            (let [o (parseOp x)]
+              (when (!= (.-name o) "unit.js")
+                (panic (lit refusal :class "shape" :op (.-name o) :why (+ "a top-level " (.-name o)))))
+
+              (let [s (assert string (.get (.-attrs o) "sym"))
+                  ^{:line 159} c (addr (lit comp))
+                  ^{:line 160} body (.region c (aget (.-regs o) 0))]
+                (aset fns s (addr (lit fnCore :body body :nregs (.-nregs c))))
+                (set! order (append order s))))))
+
+        (when (not header)
+          (panic (lit refusal :class "key" :op "unit.js" :why "no core/unit header")))
+
+        (when (!= (len order) (len (.-Funcs u)))
+          (panic (lit refusal :class "shape" :op "unit.js" :why (fmt/Sprintf "%d core functions, jsi's unit %d" (len order) (len (.-Funcs u))))))
+
+        (let [shapes (make (slice rt/AOTShapeKey) (len (.-Funcs u)))]
+          (range [i fn (.-Funcs u)]
+            (let [s (symOf fn)
+                ^{:line 173} fc (aget fns s)]
+              (when (or (== fc nil) (!= (aget order i) s))
+                (panic (lit refusal :class "shape" :op "unit.js" :why (+ "no core function " s " in jsi's order"))))
+
+              (when (> (.-nregs fc) (.Int fn "regs" 0))
+                (panic (lit refusal :class "shape" :op "unit.js" :why (fmt/Sprintf "%s uses %d values, its frame holds %d" s (.-nregs fc) (.Int fn "regs" 0)))))
+
+              (set! (values _ (aget shapes i)) (rt/AOTFuncShape fn true))))
+
+          ^{:go/breaks [8]} (let [key (rt/AOTUnitKey u text)]
+            (.Lock mu)
+            (aset units key fns)
+            (.Unlock mu)
+            (rt/AOTRegister key (addr (lit rt/AOTUnit :Name src :Shapes shapes)))
+            (range [_ k shapes]
+              (rt/AOTRegisterShape (rt/AOTShapeText k) attach))
+
+            (logf "core %s %s %d" src goal (len order))
+            nil))))))
+
+
+(go/var ^{:tag (* os/File)} logw)
+
+
+
+^{:go/end 204} (go/func logf "logf writes a line of the log (CORE_JS_LOG, else stderr): \"core SOURCE GOAL N\" a unit taken (N functions), \"jsi SOURCE GOAL\nCLASS OP WHY\" a unit left to jsi's machine, \"nounit SOURCE GOAL WHY\" one jsi's front end rejects (no unit to leave)\n" [^string format & ^{:tag (slice any)} a]
+  (let [w logw]
+    (when (== w nil)
+      (set! w os/Stderr))
+
+    (fmt/Fprintf w (+ format "\n") (spread a))))
+
+
+
+
+
+
+^{:go/end 248} (go/func Main "Main is jsi's command with CORE_JS_UNITS's units registered first: an index, a line a unit, SOURCE<TAB>GOAL<TAB>CORE (GOAL\nscript, strict or module; CORE the unit's core text) or SOURCE<TAB>GOAL<TAB>-<TAB>CLASS<TAB>OP<TAB>WHY (the lowering refused\nit: left to jsi's machine, named). Run-batch's rows then carry interp-static (functions of a unit left to jsi's machine, the\nfirst such unit named) and interp-dynamic (functions of code made at run time); `run` prints them on stderr.\n" []
+  (when [p (os/Getenv "CORE_JS_LOG")] (!= p "")
+    (let [(values f err) (os/OpenFile p (bit-or os/O_CREATE os/O_WRONLY os/O_APPEND) 0644)]
+      (when (!= err nil)
+        (fmt/Fprintln os/Stderr "corejs:" err)
+        (os/Exit 1))
+
+      (set! logw f)))
+
+  (when [idx (os/Getenv "CORE_JS_UNITS")] (!= idx "")
+    (let [(values f err) (os/Open idx)]
+      (when (!= err nil)
+        (fmt/Fprintln os/Stderr "corejs:" err)
+        (os/Exit 1))
+
+      (let [sc (bufio/NewScanner f)]
+        (.Buffer sc (make (slice byte) (<< 1 16)) (<< 1 20))
+        (while (.Scan sc)
+          (let [fs (strings/Split (.Text sc) "\t")]
+            (switch
+              (case [(and (== (len fs) 3) (!= (aget fs 2) "-"))]
+                (when [rf (register (aget fs 0) (aget fs 1) (aget fs 2))] (!= rf nil)
+                  (leave (aget fs 0) (aget fs 1) @rf)))
+
+              (case [(and (>= (len fs) 5) (== (aget fs 2) "-"))]
+                (let [why ""]
+                  (when (> (len fs) 5)
+                    (set! why (aget fs 5)))
+
+                  (leave (aget fs 0) (aget fs 1) (lit refusal :class (aget fs 3) :op (aget fs 4) :why why))))
+              (default
+                (fmt/Fprintf os/Stderr "corejs: an index line of %d fields\n" (len fs))
+                (os/Exit 1)))))
+
+
+        (.Close f))))
+
+  (aotjsi/Main))
