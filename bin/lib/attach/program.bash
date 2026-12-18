@@ -2,12 +2,15 @@
 # --build-program (REAP7, doc/go/BUILD.md, "A user's program"; the machinery RF14a uses, bin/lib/repr-rust/compiled.bash): a
 # program directory whose src/ holds the dispatcher attachexe.main, whose -main is arbace.main/main, so that the program runs
 # `-m arbace.attach.server CROP` as the arbace executable does and arbace.attach's client starts it unchanged
-# (ARBACE_ATTACH_<CROP>=its path, CR10-A4). The crop's reader (arbace.repr.c*, arbace.repr.mlir*, arbace.mlir.*: none of them
-# arbace_crop_paths') and the attachment's namespaces (arbace/attach*) are the base's, compiled into the shipped build of the
-# checkout, so src/ holds no copy; a crop whose reader is a crop path copies it, as RF14a copies the Rust front (Haskell's
-# arbace/repr/haskell, queue 787). Nothing
-# keyed changes: bin/arbace-go and bin/lib/program.bash are called, not edited. Sourced by bin/core-kernel with $root set and
-# arbace_tool defined.
+# (ARBACE_ATTACH_<CROP>=its path, CR10-A4). No executable embeds the attach layer (CR10-A28 (a), queue 807, doc/core/SPEC.md
+# §17.12): arbace/attach.ae and arbace/attach/ are arbace_crop_paths', as the kernel they load is, and so are the readers of
+# MLIR, assembly, Wasm, the JVM and Haskell (repr/mlir and arbace/mlir, repr/asm, repr/wasm and arbace/wasm, repr/jvm,
+# repr/haskell). So src/ holds a copy of every file of arbace_crop_paths that the server's namespaces load (attach_loads over
+# arbace.main, arbace.attach, arbace.attach.server and arbace.attach.CROP, loaded as host_compile loads the embedded ones), as
+# RF14a copies the Rust front; each such file must lie under one of the crop's arbace.attach/crop-sources, the key, or the program
+# is refused (a reader's edit then always moves the program's key). The base's namespaces among them (repr/c, repr/scheme,
+# repr/llvm, repr/cpp, repr/python: embedded, keyed by the base) are not copied. Nothing keyed changes: bin/arbace-go and
+# bin/lib/program.bash are called, not edited. Sourced by bin/core-kernel with $root set and arbace_tool defined.
 #
 # Stored by key (CR10-A10 (a), the user 2026-12-17), as RF14a stores the Rust front (rf_exe_store, rf_exe_build): the key is
 # the crop's source-key (arbace.attach/source-key: its reader's sources, arbace/attach*'s and this file, by path and content;
@@ -22,6 +25,14 @@
 #                          checkout's compiled namespaces are not at hand, then c2j, a whole-program j2g run, Go's build; the
 #                          main host's, under bin/heavy-lock), its path printed
 #   attach_path CROP       the store's program at the checkout's key, printed; 1 with the message when the store has none
+#   attach_loads LIST      the namespaces LIST's (a file, one a line) load, required in order on the tools' host as host_compile
+#                          requires the embedded ones (ARBACE_PATH_FIRST, no compiled loader, no image): `STEP NS PATH CROP`,
+#                          one a namespace loaded, PATH its file under the checkout (- when none), CROP the arbace_crop_paths
+#                          pattern it matches (- when none); `NOTLOADED NS MESSAGE` for one that fails to load
+#   attach_embedded        CR10-A28's control (queue 807): the embedded namespaces (bin/lib/program.bash's embedded_nss, the
+#                          list host_compile requires and c2j compiles every loaded unit of) loaded as host_compile loads them;
+#                          status 1 when a file of arbace_crop_paths is among those they load (it would be compiled into the
+#                          base's aot/, every key leaving it out) or one fails to load
 
 . "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 
@@ -49,11 +60,9 @@ attach_prog() {
   [[ $key =~ ^[0-9a-f]{64}$ ]] || { echo "attach: attach_prog needs the crop's key (not '$key')" >&2; return 2; }
   ns=arbace.attach.$crop
   rm -rf "$d"; mkdir -p "$d/src/attachexe" || return 1
-  # queue 787: repr/haskell is a crop path (arbace_crop_paths; arbace/j2g/embed.ae's excluded: evaluated from the checkout, not
-  # embedded), so its program's src/ holds a copy of it, as RF14a's holds the Rust front (bin/lib/repr-rust/compiled.bash)
-  if [ "$crop" = haskell ]; then
-    mkdir -p "$d/src/arbace/repr" && cp -a "$root/arbace/repr/haskell" "$root/arbace/repr/haskell.ae" "$d/src/arbace/repr/" || return 1
-  fi
+  # CR10-A28 (a): the files of arbace_crop_paths the server loads (the attach layer, the kernel, a crop path's reader), copied
+  # into src/, each under one of the crop's sources (the key's), or the program refused
+  attach_copy "$crop" "$d" || return 1
   printf '{:main attachexe.main :name "attach-%s"}\n' "$crop" > "$d/program.edn"
   cat > "$d/src/attachexe/main.ae" <<EOS
 (ns attachexe.main
@@ -68,6 +77,67 @@ attach_prog() {
   (reset! arbace.attach/build-key key)
   (apply arbace.main/main args))
 EOS
+}
+
+# attach_copy CROP DIR: the server's files of arbace_crop_paths copied into DIR/src/, at their paths (see the header)
+attach_copy() {
+  local crop=$1 d=$2 t srcs step ns p cp s n=0 bad=0
+  t=$(mktemp -d "${TMPDIR:-$root/.tmp/tmp}/attach-copy.XXXXXX") || return 1
+  printf '%s\n' arbace.main arbace.attach arbace.attach.server "arbace.attach.$crop" > "$t/nss"
+  attach_loads "$t/nss" > "$t/loads" || { rm -rf "$t"; return 1; }
+  srcs=$( (cd "$root" && arbace_tool -e "(require 'arbace.attach) (doseq [p (arbace.attach/crop-sources :$crop)] (println p))") | grep -v '^Reflection\|^Auto-boxing\|recur arg') \
+    || { rm -rf "$t"; echo "attach: the sources of $crop not read" >&2; return 1; }
+  while read -r step ns p cp; do
+    [ "$step" != NOTLOADED ] || { echo "attach: $crop's server: $ns does not load: $p $cp" >&2; bad=1; continue; }
+    [ "$cp" != - ] || continue
+    s=$(while read -r e; do case $p in "$e"|"$e"/*) echo "$e"; break ;; esac; done <<< "$srcs")
+    [ -n "$s" ] || { echo "attach: $crop's server loads $p ($ns, of arbace_crop_paths' $cp), which none of its sources (arbace.attach/crop-sources, the key) holds" >&2; bad=1; continue; }
+    mkdir -p "$d/src/${p%/*}" && cp -a "$root/$p" "$d/src/$p" || bad=1
+    n=$((n + 1))
+  done < "$t/loads"
+  rm -rf "$t"
+  [ $bad = 0 ] || { echo "attach: the program of $crop refused (CR10-A28 (a))" >&2; return 1; }
+  echo "attach: $crop's program: $n files of arbace_crop_paths copied into src/" >&2
+}
+
+attach_loads() {
+  local list=$1 out
+  . "$root/bin/lib/version.bash"
+  out=$( (cd "$root" && ARBACE_NO_AOT=1 ARBACE_NO_IMAGE=1 ARBACE_PATH_FIRST=1 arbace_tool -e "(require 'arbace.string)
+(doseq [n (remove empty? (arbace.string/split-lines (slurp \"$list\")))]
+  (let [before (set (map ns-name (all-ns)))]
+    (try (require (symbol n)) (catch Throwable e (println \"NOTLOADED\" n (.getMessage e))))
+    (doseq [m (sort (remove before (map ns-name (all-ns))))] (println \"LOADED\" n m))))
+(shutdown-agents)") 2>/dev/null) || { echo "attach: the namespaces of $list not loaded" >&2; return 1; }
+  local tag step ns p g cp
+  while read -r tag step ns; do
+    case $tag in
+      NOTLOADED) echo "NOTLOADED $step $ns" ;;
+      LOADED) p=arbace/$(echo "${ns#arbace.}" | tr . / | tr - _).ae; [[ $ns == arbace.* && -f $root/$p ]] || p=-
+              cp=-
+              if [ "$p" != - ]; then for g in "${arbace_crop_paths[@]}"; do [[ $p == $g ]] && { cp=$g; break; }; done; fi
+              echo "$step $ns $p $cp" ;;
+    esac
+  done <<< "$out"
+}
+
+attach_embedded() {
+  local t exe n bad
+  . "$root/bin/lib/program.bash"; . "$root/bin/lib/host.bash"
+  exe=$(arbace_host_exe) || return 1
+  t=$(mktemp -d "${TMPDIR:-$root/.tmp/tmp}/attach-embedded.XXXXXX") || return 1
+  embedded_nss "$exe" > "$t/nss" 2>/dev/null && [ -s "$t/nss" ] || { rm -rf "$t"; echo "attach embedded: no embedded namespaces listed" >&2; return 1; }
+  attach_loads "$t/nss" > "$t/loads" || { rm -rf "$t"; return 1; }
+  n=$(wc -l < "$t/nss")
+  bad=$(awk '$1 == "NOTLOADED" || $4 != "-"' "$t/loads")
+  echo "attach embedded: $n embedded namespaces (embedded_nss), $(grep -vc '^NOTLOADED' "$t/loads") namespaces loaded with them"
+  rm -rf "$t"
+  if [ -n "$bad" ]; then
+    echo "$bad" | awk '{print "   FAIL " ($1 == "NOTLOADED" ? "not loaded: " $0 : $2 " (" $3 ", of arbace_crop_paths: " $4 ") loaded by the embedded " $1)}'
+    echo "attach embedded: FAIL, $(echo "$bad" | wc -l) namespaces of arbace_crop_paths (or not loaded) in the embedded set's load closure: compiled into the base's aot/ while every key leaves them out (CR10-A28)"
+    return 1
+  fi
+  echo "attach embedded: PASS, no namespace of arbace_crop_paths in the embedded set's load closure (CR10-A28 (a))"
 }
 
 attach_build() {

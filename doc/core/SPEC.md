@@ -2962,8 +2962,9 @@ Queue 681. This section is the protocol (§17.1-§17.7), written before the pilo
   main host's build, stored by its key, §17.9; `bin/core-kernel attach path CROP` prints the store's program at the checkout's
   key), else the client's own executable (`ARBACE_HOST_EXE`, else `/proc/self/exe`) run with the server's entry: the same
   protocol, the crop's namespaces as that executable loads them (compiled when it embeds them and the checkout's sources are
-  the same, else evaluated: `RT.load`'s `toolSource`). A compiled program built from other sources than the checkout's is
-  refused at its hello (CR10-A10).
+  the same, else evaluated: `RT.load`'s `toolSource`). No executable embeds the attach layer (CR10-A28 (a), §17.12), so on
+  the client's own executable the server's namespaces are the checkout's, evaluated (`ARBACE_PATH`, which the server
+  inherits). A compiled program built from other sources than the checkout's is refused at its hello (CR10-A10).
 
 ### 17.2 The frames
 
@@ -3199,9 +3200,13 @@ The server as a crop program of its own is a user's program of `bin/arbace-go --
 user's program"; RF14a's machinery, `bin/lib/repr-rust/compiled.bash`): `bin/core-kernel attach program CROP DIR` writes its
 directory (`program.edn` `{:main attachexe.main :name "attach-CROP"}`, `src/attachexe/main.ae` requiring the attachment's
 namespaces, its `-main` arbace.main's, so the program runs `-m arbace.attach.server CROP` as the arbace executable does), and
-`bin/core-kernel attach build CROP` builds it. No source is copied: C's and MLIR's readers and `arbace/attach*` are none of
-`arbace_crop_paths`, so the shipped build of the checkout compiles them. The client runs it with `ARBACE_ATTACH_<CROP>` naming
-it (CR10-A4). Not built on the VM (a base build, c2j, j2g and Go's build are heavy).
+`bin/core-kernel attach build CROP` builds it. Its `src/` holds a copy of every file of `arbace_crop_paths` the server loads
+(CR10-A28 (a), §17.12; until queue 807 this said that no source is copied, C's and MLIR's readers and `arbace/attach*` being
+none of `arbace_crop_paths`, which was wrong for MLIR's, the kernel's and, since queues 740 and 787, the assembly's, Wasm's,
+the JVM's and Haskell's): the attach layer and the kernel's encoding for every crop, and MLIR's, assembly's, Wasm's, the
+JVM's and Haskell's readers, each file under one of the crop's sources (the key) or the program refused; the readers the
+base embeds (repr/c, repr/scheme, repr/llvm, repr/cpp, repr/python) are the shipped build's. The client runs it with
+`ARBACE_ATTACH_<CROP>` naming it (CR10-A4). Not built on the VM (a base build, c2j, j2g and Go's build are heavy).
 
 **Stored by key** (CR10-A10 (a), the user 2026-12-17), as RF14a stores the Rust front (`rf_exe_store`, `rf_exe_build`,
 `rf_exe_path`): the key is the crop's `arbace.attach/source-key` (`bin/core-kernel attach key CROP`), the one a server's hello
@@ -4006,6 +4011,79 @@ order, so a value read back from CR6 (its map entries in the kernel printer's or
 - (c) The testsuite and nofib under their tests' own flags (all.T's, the Makefiles'): a plan neither corpus has for the read
   level yet.
 - *Recommended: (a).* Carried; (b) and (c) owed as runs.
+
+### 17.12 The attach layer out of the executables (queue 807)
+
+Review 787's M1: `arbace/attach/haskell.ae` was embedded (none of `arbace/j2g/embed.ae`'s `excluded`), and its namespace
+requires repr/haskell, a crop path that `bin/lib/version.bash`'s `arbace_crop_paths` keeps out of every key. The base build's
+`host_compile` (`bin/lib/program.bash`) requires every embedded namespace and c2j compiles every unit loaded, so the next base
+build would have compiled repr/haskell into `aot/` while every key left it out: an executable holding a stale reader while
+its key says it is current (CLAUDE.md, the crops' contract: a crop's "paths out of every key when no executable embeds them").
+
+**The measurement** (no base build: the build's own list, `embedded_nss`, which `host_compile` now calls, each namespace
+required in its order on stage 0 as `host_compile` requires it, `ARBACE_PATH_FIRST`, no compiled loader, no image; the files
+of the namespaces loaded matched against `arbace_crop_paths`; 2026-12-18, d6eabdea5's tree): 239 embedded namespaces, 372
+loaded with them, 145 of them crop paths, every one through the attach layer. Each attach namespace alone, in a fresh
+process (files of `arbace_crop_paths` it loads; KiB of their sources):
+
+| Namespace | Crop-path namespaces | KiB | Patterns |
+|---|---|---|---|
+| `arbace.attach` | 2 | 116 | `arbace/kernel.ae`, `arbace/kernel/*` (the kernel and CR6's encoding) |
+| `arbace.attach.server`, `arbace.attach.check` | 2 each | 116 | the same, through `arbace.attach` |
+| `arbace.attach.c`, `.cpp`, `.llvm`, `.python`, `.scheme` | 0 | 0 | their readers are embedded (repr/c since C9; repr/cpp, repr/llvm, repr/python, repr/scheme since W2) |
+| `arbace.attach.asm` | 10 | 127 | `arbace/repr/asm.ae`, `arbace/repr/asm/*` (9) |
+| `arbace.attach.wasm` | 7 | 246 | `arbace/repr/wasm/*` (6), `arbace/wasm/*` (1, the validator) |
+| `arbace.attach.jvm` | 5 | 99 | `arbace/repr/jvm.ae`, `arbace/repr/jvm/*` (4) |
+| `arbace.attach.mlir` | 101 | 2133 | `arbace/repr/mlir.ae`, `arbace/repr/mlir/*` (98), `arbace/mlir/*` (2) |
+| `arbace.attach.haskell` | 20 | 914 | `arbace/repr/haskell.ae`, `arbace/repr/haskell/*` (19) |
+
+So the finding was wider than Haskell and older than 740: MLIR's reader (the pilot, §17.8) and the kernel (`arbace.attach`
+requires `arbace.kernel` and `arbace.kernel.enc`, and the embedded `arbace.c.repl` required `arbace.attach`) were already in
+the embedded set's load closure; 740 added the assembly's, Wasm's and the JVM's readers, 787 Haskell's.
+
+**DECISION CR10-A28: the attach layer and the crops' readers it loads, embedded or not.**
+- (a) **Not embedded, loaded when used**: `arbace/attach.ae` and `arbace/attach/` (the client, the server, the check, the ten
+  adapters) join `embed.ae`'s `excluded` and `arbace_crop_paths` (and the audit's `crop-rules`, which
+  test/gate/gate-key-crops-test.bash checks alike), as the kernel they load is; `arbace.c.repl` resolves `arbace.attach/read`
+  when a header is read (`requiring-resolve`), not at load, so C's REPL and the run level's `-m arbace.c.repl run-nodes` load
+  no attach layer. The server and the in-process reads already resolve a crop's adapter by name (`crop-verbs`,
+  `local-readers`). The server as a compiled program is its own program keyed by its own sources (§17.9): its `src/` holds a
+  copy of every file of `arbace_crop_paths` the server loads (`attach_copy`: `attach_loads` over `arbace.main`,
+  `arbace.attach`, `arbace.attach.server` and the crop's adapter), each under one of the crop's `crop-sources`, or the
+  program is refused; `crop-sources` gains `server-sources`, the kernel and CR6's encoding with the client, the server and the
+  maker, so an edit to the encoding moves every crop's key (at d6eabdea5 it moved none).
+- (b) Embedded, the crops' paths leaving `arbace_crop_paths`: the attach layer, the kernel and MLIR's, assembly's, Wasm's, the
+  JVM's and Haskell's readers (145 namespaces, about 3.6 MiB of sources) compiled into every executable and hashed by every key,
+  so an edit to any of them rebuilds the executables and reruns the steps on them; the crops' readers would ship ahead of their
+  re-seed windows.
+- *Recommended: (a).* Carried; for the user.
+
+**The control** (`bin/core-kernel attach embedded`, `attach_embedded` in bin/lib/attach/program.bash; the full tier's step
+core-attach-embedded): the embedded namespaces loaded as `host_compile` loads them, status 1 when a file of
+`arbace_crop_paths` is among those they load (or one does not load). At d6eabdea5's tree (17:39:59-17:41:50 UTC, the new check
+over the old sources): FAIL, 145 namespaces, the table's. At this commit's (17:41:54-17:43:19 UTC): PASS, 226 embedded
+namespaces (the 13 of the attach layer out), 214 loaded with them, none a crop path; peak RSS 3.3 GiB. Its negative control:
+the tree with `arbace.c.repl` requiring `arbace.attach` again fails, `arbace.attach`, `arbace.kernel` and
+`arbace.kernel.enc` loaded by the embedded `arbace.c`. Every crop's program directory (`attach program CROP DIR`) made at
+this commit: 5 files copied for C, C++, LLVM, Python and Scheme (the attach layer's three and the kernel's two), 15 for the
+assembly, 12 for Wasm, 10 for the JVM, 106 for MLIR, 25 for Haskell; Haskell's and Wasm's attached evaluated on stage 0 from
+their directories (their copies first on `ARBACE_PATH`), a read the same as in process. A namespace an adapter resolves only
+when a read needs it (`requiring-resolve`: Haskell's errors, MLIR's verifier, ...) is not copied: the compiled program loads
+it from the checkout, evaluated, and the crop's sources, the key, hold it.
+
+**The main host's runs** (each from the checkout; none on the VM, the base build and the programs' builds heavy):
+
+```
+bin/heavy-lock bin/arbace-go --build          # the base: the shipped build's aot/ without the attach layer
+grep -c '"arbace/\(attach\|kernel\|mlir\|wasm\|repr/\(haskell\|mlir\|asm\|wasm\|jvm\)\)[^"]*__init"' target/arbace-go/aot/packages.edn   # 0
+bin/core-kernel attach embedded               # PASS
+for c in c mlir scheme asm wasm llvm jvm cpp python haskell; do
+  bin/core-kernel attach key $c; bin/heavy-lock bin/core-kernel attach build $c; done   # new keys: every crop's moves
+```
+
+The keys before (d6eabdea5) and after are in queue 807's report; every crop's key moves (`server-sources`), so every stored
+program of `.tmp/attach-exe` is rebuilt at its new key, and the base's aot key and gate_key move once (the attach layer
+leaves them).
 
 ## 18. The managed dialect (CR7)
 
