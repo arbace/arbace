@@ -44,7 +44,7 @@
 
 c2r_stubs() {
   local d=$1 t
-  mkdir -p "$d"
+  mkdir -p "$d"; printf '{"control/address" 1}\n' > "$d/budget.edn"
   for t in rustc rustdoc cargo gcc cc clang; do
     printf '#!/bin/sh\necho "stub $0 called" >> "%s/stubs.log"\nexit 99\n' "$d" > "$d/$t"; chmod +x "$d/$t"
   done
@@ -122,7 +122,8 @@ c2r_lone() {
 }
 
 # c2r_run_keep ID OUT CMD...: cgo_run (bin/lib/core/cgo), its line, the run's standard output also kept in OUT (the first MiB:
-# c2r-address's evidence, below)
+# c2r-address's evidence, below) and OUT.unaddr the sha256 of the whole output through c2r_unaddr, byte for byte (799's
+# review, H1: no output cut, no newline or NUL dropped)
 c2r_run_keep() {
   local id=$1 keep=$2 rd st; shift 2
   rd=$(mktemp -d "$TMPDIR/c2r-run.XXXXXX")
@@ -132,18 +133,31 @@ c2r_run_keep() {
   printf '%s\t%s\t%s\t%s\n' "$st" "$(sha256sum < "$rd/out" | cut -d' ' -f1)" "$(wc -c < "$rd/out")" \
     "$(grep -m1 '^\(ci\(aot\|run\): \(fault\|internal\)\|fatal error: \|runtime: \|panic: \)' "$rd/err" | cut -c1-200 | tr '\t' ' ')"
   head -c 1048576 "$rd/out" > "$keep"
+  c2r_unaddr < "$rd/out" | sha256sum | cut -d' ' -f1 > "$keep.unaddr"
   rm -rf "$rd"
 }
 
-# c2r_unaddr: a run's output with every printed address (0x and 8 or more hex digits: musl's %p) one token
-c2r_unaddr() { sed -E 's/0x[0-9a-f]{8,}/0x@/g'; }
+# c2r_unaddr: a run's output with every printed address one token: musl's %p (0x, lowercase hex) of an address in cirun's heap
+# or above (crt's regions, go/arbace/crt/mem.ae: Heap 0x100000000, the brk's, 0x1 and 8 digits; MapBase 0x7f0000000000 to
+# StackTop, mmap's and the stack's, 0x7f and 10 digits), a whole token. Any other value printed in hex (a 64-bit hash's %#lx,
+# a 32-bit %#x, a static's address under Data) stays itself (799's review, H1); a value masked by chance is one in [2^32,
+# 2^33) or [0x7f0000000000, 2^47): D10's price, bounded so (SPEC §15.11)
+c2r_unaddr() { sed -E 's/0x(1[0-9a-f]{8}|7f[0-9a-f]{10})\b/0x@/g'; }
+
+# c2r_addr_only ST RUST_OUT CI_OUT: the two runs, of the same status ST (and fault line, the caller's), differ only in printed
+# addresses: neither a fault nor a timeout (whose cut output proves nothing), and the whole outputs the same through
+# c2r_unaddr (c2r_run_keep's OUT.unaddr); the caller has them differ as they are (cgo_same), so some address differs
+c2r_addr_only() {
+  [ "$1" != timeout ] && ! c2r_fault "$1" "" && [ -s "$2.unaddr" ] && [ "$(cat "$2.unaddr")" = "$(cat "$3.unaddr")" ]
+}
 
 # c2r_run_one CW N: N's Rust program (CW/judge/N/N.nodes) and its C program (CW/N/c.nodes) run as bin/ci check runs a program
 # (cgo_run: no argument, an empty standard input, ID's budget, the Rust's C2R_BUDGET_FACTOR times it); writes
 # CW/judge/N/verdict, N VERDICT DETAIL ST SUM BYTES FAULT CI (equal, both-fault: equal with the Rust run faulting, gap,
 # address: the same status and fault line, the standard outputs differing and the same once every printed address is one
-# token (c2r_unaddr; SPEC §15.4, K2-Q5: Rust's objects are its own, their addresses not ci's), classed c2r-address, never a
-# pass; differs; killed: a run stopped from outside). The outputs kept beside (rust.out, ci.out, the first MiB). A timeout of
+# token (c2r_addr_only; SPEC §15.4, K2-Q5: Rust's objects are its own, their addresses not ci's), classed c2r-address where
+# the test's own verdict does not pass the run; differs; killed: a run stopped from outside). The outputs kept beside
+# (rust.out, ci.out, the first MiB; rust.out.unaddr, ci.out.unaddr, the whole through c2r_unaddr). A timeout of
 # a test ci's record passes is run again once
 c2r_run_one() {
   local cw=$1 n=$2 bw=$1/judge id gp cr ci v d f
@@ -162,8 +176,8 @@ c2r_run_one() {
     if c2r_fault "${cr%%$'\t'*}" "$f"; then v=both-fault d="both runs fault: rust status ${cr%%$'\t'*}${f:+ $f}; ci status ${ci%%$'\t'*}$(cut -f4 <<< "$ci" | sed 's/^./ &/')"
     else v=equal d="status ${ci%%$'\t'*}$([ "$gp" = - ] || echo " (the text needs $gp, not reached)")"; fi
   elif cgo_same "$(cut -f1,4 <<< "$cr")" "$(cut -f1,4 <<< "$ci")" && ! c2r_fault "${cr%%$'\t'*}" "$f" &&
-       [ "$(c2r_unaddr < "$bw/$n/rust.out")" = "$(c2r_unaddr < "$bw/$n/ci.out")" ]; then
-    v=address d="c2r-address: status ${ci%%$'\t'*}, the outputs the same but for printed addresses: $(diff "$bw/$n/rust.out" "$bw/$n/ci.out" | grep -c '^<') lines, the first rust '$(diff "$bw/$n/rust.out" "$bw/$n/ci.out" | grep -m1 '^<' | cut -c3-80)', ci '$(diff "$bw/$n/rust.out" "$bw/$n/ci.out" | grep -m1 '^>' | cut -c3-80)'"
+       c2r_addr_only "${cr%%$'\t'*}" "$bw/$n/rust.out" "$bw/$n/ci.out"; then
+    v=address d="c2r-address: status ${ci%%$'\t'*}, the outputs the same but for printed addresses: $(diff "$bw/$n/rust.out" "$bw/$n/ci.out" | grep -c '^<') lines (of the first MiB), the first rust '$(diff "$bw/$n/rust.out" "$bw/$n/ci.out" | grep -m1 '^<' | cut -c3-80)', ci '$(diff "$bw/$n/rust.out" "$bw/$n/ci.out" | grep -m1 '^>' | cut -c3-80)'"
   else v=differs d="rust $(tr '\t' ' ' <<< "$cr" | cut -c1-120); ci $(tr '\t' ' ' <<< "$ci" | cut -c1-120)"; fi
   printf '%s\t%s\t%s\t%s\t%s\n' "$n" "$v" "$d" "$cr" "$(cut -f1 <<< "$ci") $(cut -f4 <<< "$ci")" > "$bw/$n/verdict"
 }
@@ -223,7 +237,7 @@ c2r_judge() {
     run+=("$n")
   done
   if [ ${#run[@]} -gt 0 ]; then
-    export -f c2r_run_one c2r_run_keep c2r_unaddr c2r_fault c2r_live_gaps cgo_run cgo_same ci_budget; export root TMPDIR
+    export -f c2r_run_one c2r_run_keep c2r_unaddr c2r_addr_only c2r_fault c2r_live_gaps cgo_run cgo_same ci_budget; export root TMPDIR
     printf '%s\n' "${run[@]}" | PATH=$sp xargs -P "${jobs:-${C2R_JOBS:-2}}" -I{} bash -c 'c2r_run_one "$1" "$2"' _ "$cw" {}
     for n in "${run[@]}"; do
       if [ "$(cut -f2 "$bw/$n/verdict" 2>/dev/null)" = killed ] || [ ! -s "$bw/$n/verdict" ]; then echo "$n" >> "$bw/killed.txt"
@@ -419,6 +433,31 @@ c2r_refuser() {
   fi
 }
 
+# c2r_address_controls CC: the address rule (c2r_run_keep, c2r_unaddr, c2r_addr_only) on planted pairs of outputs, CC's scratch;
+# each pair's outputs differ as they are, and only a stack's or a heap's address differing makes it address (799's review,
+# H1): newlines and a NUL kept, a 64-bit hash's %#lx and a 32-bit %#x not addresses, the whole output compared past the
+# first MiB, a timeout never address
+c2r_address_controls() {
+  local d=$1/address p name want rs cs r c v
+  mkdir -p "$d"; printf '{"control/address" 1}\n' > "$d/budget.edn"
+  for p in "stack|address|printf 'leaf 0x7ffffefffe20\\n'|printf 'leaf 0x7ffffefffee0\\n'" \
+           "heap|address|printf 'p 0x100000010 q\\n'|printf 'p 0x100000040 q\\n'" \
+           "newlines|differs|printf 'total 42\\n'|printf 'total 42\\n\\n\\n'" \
+           "nul|differs|printf 'a\\0b\\n'|printf 'ab\\n'" \
+           "hash64|differs|printf 'fnv 0x4dfa743b9e429566\\n'|printf 'fnv 0xca46ae3b8184ab38\\n'" \
+           "hex32|differs|printf '0xdeadbeef\\n'|printf '0xdeadbeee\\n'" \
+           "past-mib|differs|head -c 1100000 /dev/zero; echo 1|head -c 1100000 /dev/zero; echo 2" \
+           "timeout|differs|printf 'leaf 0x7ffffefffe20\\n'; exec sleep 3|printf 'leaf 0x7ffffefffee0\\n'; exec sleep 3"; do
+    IFS='|' read -r name want rs cs <<< "$p"
+    r=$(CI_BUDGETS=$d/budget.edn c2r_run_keep control/address "$d/$name.rust" bash -c "$rs")
+    c=$(CI_BUDGETS=$d/budget.edn c2r_run_keep control/address "$d/$name.ci" bash -c "$cs")
+    if cgo_same "$r" "$c"; then v=equal
+    elif cgo_same "$(cut -f1,4 <<< "$r")" "$(cut -f1,4 <<< "$c")" && c2r_addr_only "${r%%$'\t'*}" "$d/$name.rust" "$d/$name.ci"; then v=address
+    else v=differs; fi
+    if [ "$v" = "$want" ]; then echo "   ok   control address $name: $v"; else echo "   FAIL control address $name: $v, not $want"; fi
+  done
+}
+
 run_c2r_controls() {
   local cc=$work/c2r-controls t0 x f k=0 pids=() bad=0 st row n r want jobs=${C2R_JOBS:-2} tr=()
   t0=$(date +%s)
@@ -460,7 +499,8 @@ run_c2r_controls() {
     elif [ "${r%% *}" = none ] || [ "${r%% *}" = both-fault ]; then echo "   FAIL control fault $f: every judge passes it (${r})"; bad=$((bad + 1))
     else echo "   FAIL control fault $f: refused by the ${r%% *} judge, not by the $want judge it names (${r#* })"; bad=$((bad + 1)); fi
   done | tee "$cc/controls.txt"
+  c2r_address_controls "$cc" | tee -a "$cc/controls.txt"
   bad=$(grep -c '^   FAIL' "$cc/controls.txt")
-  echo "core.kernel c2r-controls: ${#c2r_faults[@]} raiser faults and their base (${c2r_fixture##*/}); $bad not refused by their judge or failing; $(( $(date +%s) - t0 )) s"
+  echo "core.kernel c2r-controls: ${#c2r_faults[@]} raiser faults and their base (${c2r_fixture##*/}), the address rule's $(grep -c '^   [a-zA-Z]* *control address ' "$cc/controls.txt") planted pairs; $bad not refused by their judge or failing; $(( $(date +%s) - t0 )) s"
   [ "$bad" = 0 ]
 }

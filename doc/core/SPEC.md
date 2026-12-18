@@ -1891,7 +1891,9 @@ no hoisting into statements as Go needs.
     and natively; an outside C caller passing such a value to a printed variadic function would pass it by the ABI's
     classification instead (a struct of one INTEGER eightbyte agrees, x86-64's SysV; a wider one, a float's or a 128-bit
     integer does not), which a whole program never has. Such a value passed to a function not the unit's (`printf`) stays
-    not yet. Fixture: test/core/kernel/c2r-va-words.c; control `va-words` (the words read back in reverse).
+    not yet. A constant such argument is bound with its type's suffix (`129127208515966861312i128`), never as a bare
+    literal, Rust's i32 (799's review, H3). Fixture: test/core/kernel/c2r-va-words.c (its `lit` line: 128-bit constants, large,
+    small and negative); control `va-words` (the words read back in reverse).
   - The callers' arguments past the fixed ones are the unit's promoted values (`num.conv`, as for printf): `c as i32`, `f as
     f64`, a constant suffixed (`2.5f64`); rustc refuses a missing cast (E0617, G15), as the front does, the control
     `va-promote`. A struct passed to `...` stays not yet (VaList cannot read it back).
@@ -1978,7 +1980,8 @@ no hoisting into statements as Go needs.
   the dispatch tier hoists the pointer as any declaration (vla-dealloc-1, 20040811-1: a goto back before it). Not yet (refused
   `c2r-vla`): more than one variable length, or a fixed length of a variable element (`int a[2][n]`: pr22061-4); a VLA in a
   struct (GNU's), a VLA a nested function names, a typedef's VLA (its length evaluated at the typedef: no region), a static
-  VLA, and a pointer to a VLA type (pr22061-1's parameter). A VLA's pointer returned by its function is refused
+  VLA, a pointer to a VLA type (pr22061-1's parameter), and an element aligned above 16 (`_Alignas(32)`: malloc's block and
+  its header give 16, 799's review, M1). A VLA's pointer returned by its function is refused
   `c2r-escape`; its address stored (vla-dealloc-1's `p = x`) stays printed, defined while it is not read after the array's
   scope. Fixture: test/core/kernel/c2r-vla.c; control `vla-leak` (every block kept: 2000 passes at 2000 addresses).
 - **Default argument promotions** (queue 767). A variadic argument the unit left unpromoted (a builtin's call, cstruct giving
@@ -1994,7 +1997,8 @@ no hoisting into statements as Go needs.
 - **Memory is Rust's (K2-Q5, taken).** Locals are Rust locals, statics Rust statics, the heap musl's `malloc`. CR4b keeps ci's
   addresses because its Go runs on ci; c2r's cannot, so a program whose output depends on an address (a printed `%p`, the order
   of two objects' addresses, a hash of an address) differs from ci's and is classed `c2r-address` (built in queue 799 for
-  printed addresses, 799-D10: an output ci's once every printed address is one token; an order or a hash still differs). The
+  printed addresses, 799-D10: an output ci's once every address printed in cirun's heap, mmap or stack is one token; an order
+  or a hash still differs). The
   frames' offsets (CR4b-Q10's `arbace.c.build/fn-frames`) are not needed.
 
 ### 15.5 The judge, measured
@@ -2366,9 +2370,44 @@ test/core/c2r-divergences.edn).
    `va-words` (the words read back in reverse: c2r-va-words.c's two-word values swapped), each caught by the run.
 10. **799-D10, a run differing only in printed addresses.** cgo-frames.c (CR4b's sample, in c2r-sample's list) was refused
     `c2r-vla` until this round; printed now, its run is ci's but for the `%p` lines of leaf and addr_param (Rust's frames are
-    not ci's, §15.4). (a) The class §15.4 names, `c2r-address`, built: the run's status and fault line ci's and its standard
-    output ci's once every `0x` and 8 or more hex digits is one token, a verdict `address` of its own, never a pass and
-    counted apart, its evidence the differing lines' count and the first pair; (b) cgo-frames.c out of c2r's list (the list is
-    cgo-sample's, shared; its other checks lost); (c) the row left differing, c2r-sample failing; (d) refused at the raise
-    when a format prints `%p` (a format is not always a constant). *Recommended and taken: (a)*; its price, a real difference
-    in a number printed as `%#lx` with 8 or more digits is classed `c2r-address` and not `differs`, still never a pass.
+    not ci's, §15.4). (a) The class §15.4 names, `c2r-address`, built: the run's status and fault line ci's, neither a fault
+    nor a timeout, and its whole standard output ci's once every address printed in cirun's memory is one token (as fixed by
+    the review, below), a verdict `address` of its own, counted apart and never a pass of itself (a test whose own verdict
+    passes the run keeps its pass), its evidence the differing lines' count and the first pair; (b) cgo-frames.c out of c2r's
+    list (the list is cgo-sample's, shared; its other checks lost); (c) the row left differing, c2r-sample failing; (d) refused
+    at the raise when a format prints `%p` (a format is not always a constant). *Recommended and taken: (a)*; its price,
+    bounded by the review's fix: a number printed in lowercase hex that falls in cirun's heap or above it, [2^32, 2^33) as
+    `0x1` and 8 digits or [0x7f0000000000, 2^47) as `0x7f` and 10, is taken for an address; a 64-bit hash's `%#lx` (a chance of
+    about 2^-24 to fall there), a 32-bit `%#x` and a static's address (cirun's Data, 7 digits) stay `differs`.
+
+**Fixed (review).** The review of 00d2379c7 (reports/799-review.md) found three faults and one gap, each shown failing at
+00d2379c7 and passing after by its fixture or control:
+
+- *H1, the address rule hid real differences.* The kept outputs were cut to their first MiB and compared through `$(...)`,
+  which drops trailing newlines and NULs, and the token (`0x` and 8 or more hex digits) took any 64-bit value for an address:
+  bigout.c under C2R_FAULT=post-pre (its difference past the first MiB) and hash.c (an FNV-1a `%#lx`) were `address`. Now
+  `c2r_run_keep` keeps the sha256 of the whole output through `c2r_unaddr` beside the first MiB, `c2r_addr_only` compares the
+  two digests byte for byte and refuses a timeout's run, and `c2r_unaddr`'s token is an address of cirun's heap, mmap or stack
+  (crt's regions, go/arbace/crt/mem.ae) as a whole token. The runs differ as they are (cgo_same), so a differing address is
+  required. The controls hold eight planted pairs through the same functions (`control address`): a stack's and a heap's
+  address `address`; extra trailing newlines, a NUL, a 64-bit hash, a 32-bit `%#x`, a difference past the first MiB and two
+  timeouts `differs` (six of the eight fail under 00d2379c7's rule).
+- *H2, address overrode a test's own verdict.* torture-execute-mirror's return-addr.c (its reference `:o2 :differ`, the status
+  alone compared) passed before the rule and was `c2r-address` after: the mirror 90/100 at 00d2379c7, not the 91 reported.
+  test/core/c2r.ae's outcome asks arbace.c.run/result first and classes `c2r-address` only a run it does not pass.
+- *H3, a constant 128-bit argument through `...` lost its type.* arg-for's word branch passed the bare literal, bound as Rust's
+  i32 (`f(1, (__int128) 7 << 64, 5)`: "big 5" against ci's "big 7005"; `(__int128) 9` read 16 bytes from 4): it passes
+  `typed-lit`'s form now. rust-front took the out-of-range literal where rustc refuses it (overflowing_literals): a judge gap,
+  left open, for the oracle tier's rustc to catch.
+- *M1, a VLA's element aligned above 16.* `c2r_rt::vla`'s data is malloc's plus 16; valign.c's `_Alignas(32)` element is
+  refused `c2r-vla` now (ci's own VlaAlloc is 16-aligned too, so ci's "align 129" is not gcc's either).
+
+The counts after (each corpus's rows the fixes can reach rerun with `--only`: a differing or address row, a 128-bit argument
+through `...`, an aligned type): c2r-controls' 17 faults each refused by its judge, the base passing, the 8 planted pairs right;
+c2r-sample's 58 programs 46 equal, 2 both faulting, 1 c2r-address (cgo-frames.c), none differing; the mirror's return-addr.c,
+pr92904.c and pr91597.c pass, the mirror 91/100 again; te10's 931004-6.c, align-1.c and strct-pack-2.c pass, te10 148 as
+reported (it has no differing row for the rule to take).
+
+Left, the review's L's: vla-leak's fixture sees the blocks kept on re-entry, not the frees at the exits (the review's vxnest.c
+shows them freed); `sizeof(int[k++])` is not yet as a query of no constant, and `int (*p)[n]` and `&a` have the bare reason;
+va_word reads a struct's padding bytes (uninitialized to Rust, harmless here).

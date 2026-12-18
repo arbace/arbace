@@ -2,8 +2,9 @@
    GNU vector, __int128 and unsigned __int128 passed to the program's own variadic function as their bytes in u64 words
    (c2r_rt::va_word), read back by va_arg word by word (c2r_rt::va_put): a 1-byte struct, a 12-byte one of an int and a
    double's halves, a 24-byte one, a union, a 16-byte vector, both 128-bit integers beside ints and doubles in one call, a
-   struct argument with an effect among others in ci's order, and a va_list passed on to the program's v-function that
-   reads a struct. Arbace's own, EPL-1.0. */
+   struct argument with an effect among others in ci's order, a va_list passed on to the program's v-function that reads
+   a struct, and 128-bit constants, large, small and negative, passed as such (799's review, H3: a constant's word bound
+   with its type, never Rust's i32). Arbace's own, EPL-1.0. */
 #include <stdarg.h>
 #include <stdio.h>
 
@@ -69,5 +70,6 @@ int main(void) {
   k = 0;
   printf("order %lld %d\n", sum("mim", next(), k, next()), k);
   printf("pass %d\n", pass(1, b));
+  printf("lit %lld\n", sum("IiIIU", (__int128) 7 << 64, 5, (__int128) 9, (__int128) -3, (unsigned __int128) 1 << 120));
   return 0;
 }
