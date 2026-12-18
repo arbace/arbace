@@ -1218,7 +1218,10 @@ function called in a form evaluated, mem-access!'s float register taken from its
 encodable, each decoded and in the whitelist; the whitelist is the forms' names exactly (the row fails on a name missing
 or a dead entry). `native-sample --isa arm64 --decode-only` runs on any host: the images, the templates row with its five
 controls (svc by the names, x18, x28, x30 and sp by the registers), a word changed (one of 18 heads too), the polls left
-out, and the mul made an add (taken).
+out, and the mul made an add (taken). On 737's merge (§18): 548 sites, 16887 forms, 6006 encodable, none unresolved (a wide
+register's limb, `limb-mem`, area!'s state at emission, taken as its base x17 or a page's temporary and its offsets' bounds,
+0 to 32760 by 8); the whitelist 83 names (adcs, b.cc, csel, ngcs and tbnz added: the x87 routines' and the wide values'),
+the kept set unchanged (x15, the routines' return, and x17, the area's base, are the templates' own), and the heads 22.
 
 ### 17.4 Decisions (CR12-A13 to CR12-A19; none ruled; each carried as recommended)
 
