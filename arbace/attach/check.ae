@@ -12,7 +12,8 @@
                         a read corpus: C's torture:DIR (bin/repr-c's ppcheck lists: DIR/base.txt, DIR/gcc.list) or musl
                         (arbace.c.musl/sources), MLIR's tier:SRC (test/mlir/corpus-tier.tsv's sections under SRC), Scheme's
                         scheme (test/scheme/corpora.edn's files that are here, then test/scheme/probes.edn's texts),
-                        assembly's asm:ARCH:LIST (a list of bin/repr-asm --arch ARCH corpus lists); every
+                        assembly's asm:ARCH:LIST (a list of bin/repr-asm --arch ARCH corpus lists), Wasm's wast:DIR (the
+                        testsuite's scripts, each read whole by :read-wast; the commands read counted); every
                         STEP-th item, or list:FILE (one {:id :args} a line, as MODE list prints them); MODE both (each read
                         both ways and judged), local or attached (one path, for its speed and memory), list (the items printed,
                         so that an attached run's process loads no crop to list them). One line a failure, then the totals:
@@ -45,9 +46,20 @@
 
 (def ae-texts
   "Each crop's .ae text of a read's value, for the judge's byte for byte (queue 740): C's unit texts, Scheme's forms file (with
-  the layer when the read has one, as bin/repr-scheme read --full writes it), assembly's (its header, an item a line, the layer)."
+  the layer when the read has one, as bin/repr-scheme read --full writes it), assembly's (its header, an item a line, the layer), Wasm's (a module's, or a script's commands')."
   {:c (fn [a] (when (and (map? a) (:file-form a)) ((requiring-resolve 'arbace.repr.c/unit-texts) a "f")))
    :asm (fn [a] (when (and (map? a) (:forms a)) ((requiring-resolve 'arbace.repr.asm/ae-text) (:forms a) (:layer a) (:dialect a))))
+   ;; Wasm's: a module's (arbace.repr.wasm/ae-text, its layer with :full), or a script's commands each so
+   :wasm (fn [a] (when (and (map? a) (vector? (:forms a)))
+                   (let [ae (requiring-resolve 'arbace.repr.wasm/ae-text)
+                         fs (:forms a)]
+                     (if (and (map? (first fs)) (:head (first fs)))
+                       (apply str (for [c fs] (str ";; " (:k c) " " (:head c) " " (:kind c) "\n"
+                                                   (cond (:items c) (ae (:items c) (:layer c))
+                                                         (:malformed c) (str ";; malformed " (pr-str (:malformed c)) "\n")
+                                                         :else (str ";; crash " (pr-str (:crash c)) "\n"))
+                                                   (when (:custom-invalid c) (str ";; custom-invalid " (pr-str (:custom-invalid c)) "\n")))))
+                       (ae fs (:layer a))))))
    :scheme (fn [a] (when (and (map? a) (:forms a))
                      (if (:layer a)
                        ((requiring-resolve 'arbace.repr.scheme.full/ae-text) (:forms a) (:layer a))
@@ -205,24 +217,49 @@
          {:text "  .text\nf:\tmovq %rax, 8(%rsp) # a comment\n  ret\n" :full true}
          {:text ".intel_syntax noprefix\n  mov rax, qword ptr [rsp + 8]\n" :full true}
          {:text "  .text\n  movq $1, (%rax\n  ret\n" :full true}
-         {:text "  .text\n  movq $1, (%rax\n  ret\n" :full true :recover true}]})
+         {:text "  .text\n  movq $1, (%rax\n  ret\n" :full true :recover true}]
+   ;; a script (CR11's sample), a binary module, the text format, a malformed module both ways, a script's assert_malformed
+   :wasm [{:verb :read-wast :path "test/core/kernel/wasm-sample.wast"} {:path ".tmp/attach-check/wasm-sample.wasm" :full true}
+          {:path "test/js/own/bun-loaders2/app/data/blob.wasm" :full true}
+          {:verb :read-text :text "(module (memory 1) (data (i32.const 0) \"ab\\00c\") (global f64 (f64.const -0)) (func (export \"f\") (result f32) (f32.const nan:0x200000)))"}
+          {:verb :read-text :text "(module (func (result i32) (i32.const)))"}
+          {:verb :read-wast :name "probe.wast" :text "(module binary \"\\00asm\\01\\00\\00\\00\")\n(assert_malformed (module binary \"\\00asm\\02\\00\\00\\00\") \"unknown binary version\")\n(assert_invalid (module (func (result i32))) \"type mismatch\")"}]})
+
+(def crop-prepare
+  "What a crop's samples need made first: Wasm's binary module, wasm-sample.wast's first module encoded (no .wasm module is in
+  the tree), in the checkout's .tmp/attach-check/."
+  {:wasm (fn [^String root]
+           (let [f (java.io.File. (str root "/.tmp/attach-check/wasm-sample.wasm"))
+                 [_ m] (first (filter #(= :text (first %)) (map (requiring-resolve 'arbace.repr.wasm.wast/module-of)
+                                                                 ((requiring-resolve 'arbace.repr.wasm.lex/read-sexps) (slurp (str root "/test/core/kernel/wasm-sample.wast"))))))
+                 items ((requiring-resolve 'arbace.repr.wasm.text/module-items) m)]
+             (.mkdirs (.getParentFile f))
+             (java.nio.file.Files/write (.toPath f) ^bytes ((requiring-resolve 'arbace.repr.wasm.binary/encode) items nil)
+                                        ^"[Ljava.nio.file.OpenOption;" (make-array java.nio.file.OpenOption 0))))})
+
+(def layer-prints
+  "The crops whose :print takes a read's layer and gives the original text back (Wasm's layer prints bytes, its :print the
+  canonical text)."
+  #{:scheme :asm})
 
 (defn- crop-rows
   "[[NAME OK DETAIL] ...] of a crop of crop-samples."
   [^String root crop]
-  (let [abs (fn [a] (if (:path a) (assoc a :path (str root "/" (:path a))) a))
+  (let [_ (when-let [f (crop-prepare crop)] (f root))
+        abs (fn [a] (if (:path a) (assoc a :path (str root "/" (:path a))) a))
         args (mapv abs (crop-samples crop))
-        local (mapv #(outcome (fn [] ((requiring-resolve (at/local-readers crop)) %))) args)
+        local (mapv #(outcome (fn [] (at/read-local crop %))) args)
         h (at/attach crop)
         rem (mapv #(outcome (fn [] (at/read crop %))) args)
         pl (requiring-resolve (symbol (str "arbace.attach." (name crop)) "print-local"))
-        prints (vec (for [[a v] (map vector args local) :when (and (map? v) (seq (:forms v)))]
-                      (let [pa (select-keys v [:forms :layer :dialect])
+        prints (vec (for [[a v] (map vector args local)
+                          :when (and (map? v) (seq (:forms v)) (not (and (map? (first (:forms v))) (:head (first (:forms v))))))]
+                      (let [pa (cond-> (select-keys v [:forms :layer :dialect]) (not (layer-prints crop)) (dissoc :layer))
                             r (at/request crop (assoc pa :verb :print))]
-                        [(= r (pl pa)) (or (not (:layer v)) (= r (or (:text a) (slurp (:path a))))) (count r)])))
+                        [(= r (pl pa)) (or (not (:layer pa)) (= r (or (:text a) (slurp (:path a))))) (count r)])))
         _ (at/detach crop)
         ctl (do (at/attach crop {:env ctl-env})
-                (let [[cls msg t] (refusal #(at/request crop {:verb :garble :of (assoc (first args) :verb (at/read-verbs crop))}))]
+                (let [[cls msg t] (refusal #(at/request crop {:verb :garble :of (update (first args) :verb (fn [v] (or v (at/read-verbs crop))))}))]
                   [(and (= cls :malformed) (str/includes? (str msg) "do not hash to its by-name key") (< (long t) 60000))
                    (str (if cls (str (name cls) ": " msg) (str "not refused: " (pr-str msg))) " (" t " ms)")]))
         nm (name crop)]
@@ -230,11 +267,11 @@
     (concat
       (for [[i a l r] (map vector (range) args local rem)]
         [(str nm " sample " (inc i)) (nil? (same crop l r))
-         (str (if (:path a) (subs (:path a) (inc (count root))) (pr-str (:text a))) (when (:full a) " (:full)") ": "
+         (str (when (:verb a) (str (:verb a) " ")) (if (:path a) (subs (:path a) (inc (count root))) (pr-str (:text a))) (when (:full a) " (:full)") ": "
               (or (same crop l r) (str "the same both ways (" (if (and (map? l) (:forms l)) (str (count (:forms l)) " forms" (when (:error l) ", an error")) (pr-str l)) ")"))
               (when (zero? i) (str "; the server started in " (:start-ms h) " ms")))])
       [[(str nm " print") (every? #(and (first %) (second %)) prints)
-        (str (count prints) " printed both ways the same; with a layer, the original text byte for byte ("
+        (str (count prints) " printed both ways the same" (when (layer-prints crop) "; with a layer, the original text byte for byte") " ("
              (str/join ", " (map #(str (nth % 2) " characters") prints)) ")")]
        [(str nm " garbled-forms") (first ctl) (second ctl)]])))
 
@@ -300,6 +337,16 @@
                         (fl "motorola-integers") (assoc :motorola-integers true)
                         (some fl ["reject" "error-input" "not-input"]) (assoc :recover true))})))
 
+(defn- wast-items
+  "The testsuite's scripts under DIR, as bin/repr-wasm wast lists them (the root's, then proposals/, legacy/ and custom/'s,
+  each sorted): one :read-wast a script."
+  [^String dir]
+  (let [rel (fn [^java.io.File f] (subs (.getPath f) (inc (count dir))))
+        root-ws (sort (filter #(str/ends-with? % ".wast") (.list (java.io.File. dir))))
+        sub (sort (for [d ["proposals" "legacy" "custom"] ^java.io.File f (file-seq (java.io.File. (str dir "/" d)))
+                        :when (and (.isFile f) (str/ends-with? (.getName f) ".wast"))] (rel f)))]
+    (vec (for [f (concat root-ws sub)] {:id (str "testsuite/" f) :args {:verb :read-wast :path (str dir "/" f)}}))))
+
 (defn corpus [^String root crop ^String spec ^String mode step]
   (let [items (cond (str/starts-with? spec "torture:") (torture-items (subs spec 8))
                     (= spec "musl") (musl-items root)
@@ -308,6 +355,7 @@
                     (str/starts-with? spec "tier:") (mlir-items root (subs spec 5))
                     (= spec "scheme") (scheme-items root)
                     (str/starts-with? spec "asm:") (let [[_ arch l] (str/split spec #":" 3)] (asm-items arch l))
+                    (str/starts-with? spec "wast:") (wast-items (subs spec 5))
                     :else (throw (ex-info (str "attach corpus: no spec " spec) {})))
         items (vec (take-nth (long step) items))
         both? (= mode "both") loc? (or both? (= mode "local")) rem? (or both? (= mode "attached"))
@@ -318,7 +366,7 @@
         kinds (atom (sorted-map))
         kind-of (fn [v] (cond (and (map? v) (:error v)) :error (and (map? v) (:forms v)) :forms (and (map? v) (:refused v)) :refused
                               (and (map? v) (:custom v)) :custom (vector? v) (first v) :else :other))
-        tl (atom 0) tr (atom 0) tv (atom 0) bad (atom 0) restarts (atom 0) start (atom nil) server-hwm (atom 0) bytes (atom 0)
+        nforms (atom 0) tl (atom 0) tr (atom 0) tv (atom 0) bad (atom 0) restarts (atom 0) start (atom nil) server-hwm (atom 0) bytes (atom 0)
         attach! (fn [] (let [h (at/attach crop)] (when (nil? @start) (reset! start (:start-ms h))) h))
         ;; the in-process reader loaded before the first read, its time the in-process path's start-up (the server's is its hello)
         load-ms (when loc? (let [t0 (System/nanoTime)] (requiring-resolve (at/local-readers crop)) (ms t0)))
@@ -326,7 +374,7 @@
     (when rem? (attach!))
     (doseq [it items]
       (let [args (args-of it)
-            a (when loc? (let [t0 (System/nanoTime) v (outcome #((requiring-resolve (at/local-readers crop)) args))] (swap! tl + (ms t0)) v))
+            a (when loc? (let [t0 (System/nanoTime) v (outcome #(at/read-local crop args))] (swap! tl + (ms t0)) v))
             b (when rem? (let [t0 (System/nanoTime)
                                v (try (at/read crop args)
                                       (catch arbace.lang.ExceptionInfo e
@@ -339,6 +387,7 @@
                            (swap! tv + (long (or (:verb-us (:last (get @at/attachments crop))) 0)))
                            v))
             _ (swap! kinds update (kind-of (if rem? b a)) (fnil inc 0))
+            _ (let [v (if rem? b a)] (when (and (map? v) (vector? (:forms v))) (swap! nforms + (count (:forms v)))))
             why (cond (and (vector? b) (= :attach (first b))) (str "attachment: " (nth b 2))
                       both? (same crop a b))]
         (when why (swap! bad inc) (println (str "   FAIL " (:id it) ": " why)))))
@@ -346,7 +395,7 @@
     (let [n (count items) wall (ms t00)
           fps (fn [t] (if (pos? (long t)) (format "%.1f" (/ (* 1000.0 n) (double t))) "-"))]
       (println (str "core.attach corpus " (name crop) " " spec " every " step ": " n " items, mode " mode
-                    " (" (str/join ", " (for [[k c] @kinds] (str c " " (name k)))) ")"
+                    " (" (str/join ", " (for [[k c] @kinds] (str c " " (name k)))) "; " @nforms " forms)"
                     (when both? (str ", " (- n @bad) " the same both ways, " @bad " not"))
                     (when (and rem? (not both?)) (str ", " @bad " failed"))
                     (when loc? (str "; in process " @tl " ms (" (fps @tl) " a second), the reader's load " load-ms " ms"))

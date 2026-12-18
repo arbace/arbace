@@ -3298,7 +3298,7 @@ complete as the host allows before a larger one is sliced.
 |---|---|---:|---:|---|
 | Scheme | test/scheme/corpora.edn's 17 corpora (the SRFI and Chez's mats fetched by their pins), and the probes | 334 files, 1249 probes | 15.7 MB | whole |
 | assembly | test/asm/corpora.edn's read corpora, the three architectures' (bin/repr-asm --arch A corpus lists); a64-libgcc's 7 files absent (gcc 15.2.0's tarball is not on the VM) | 2054 of 2061 files | 23.4 MB | whole but 7 |
-| Wasm | test/wasm/corpora.edn's testsuite, 293 .wast scripts (the read level's 16549 judged commands); the Go-built modules not built here | 16549 | 12.3 MB | (below) |
+| Wasm | test/wasm/corpora.edn's testsuite, 293 .wast scripts, their 8274 module commands (the read level's rows of test/wasm/wast-results.edn); the Go-built modules (go-wasip1, go-js) are not built here | 8274 commands | 12.3 MB | whole testsuite |
 | LLVM, JVM | llvm-project 23.1.5's .ll tests; class files | thousands | GBs | (below) |
 
 **What each attached crop adds.** `arbace/attach/CROP.ae` (its verbs: `read-local` and `print-local`, the one function both paths
@@ -3366,6 +3366,37 @@ the client refuses it as `:malformed` with CR6's message (the unit's bytes do no
   2054 files, 23.4 MB, every one the same both ways (=, CR6's difference, the encodings and the `.ae` texts byte for byte).
   Owed: a64-libgcc's 7 files (gcc 15.2.0's libgcc/config/aarch64/*.S), on a host with its tarball.
 
+#### WebAssembly (repr/wasm)
+
+- **The verbs:** `:read` `{:path :full}`, a binary module's file (CR6 carries no bytes, so the server reads the file, CR10-A22):
+  `arbace.repr.wasm.binary/decode`, `{:forms ITEMS}`, and `:layer` with `:full`; `:read-text` `{:text}` or `{:path}`, a module in
+  the text format (`arbace.repr.wasm.text/read-module`), `{:forms ITEMS}`; `:read-wast` `{:path}` or `{:text :name}`, a testsuite
+  script: every command that holds a module read as bin/repr-wasm wast reads it (`arbace.repr.wasm.wast`'s `module-of` and
+  `read-items`, under the script's profile), `{:forms [COMMAND ...]}`, a command `{:k :head}` with `:kind` and `:items` (a binary
+  module's `:layer` beside) or `:malformed M` or `:crash M`, and an `assert_invalid_custom`'s `:custom-invalid`; `:print`
+  `{:forms}`, the canonical text (`arbace.repr.wasm.print/module-text`). A malformed module given to `:read` or `:read-text` throws
+  (`{:wasm/malformed M :at N}`), both ways. A crop of several readers: the request names its verb, `arbace.attach/read` takes
+  `:verb` (CR10-A21).
+- **CR10-A15 again, and its fix:** the first two samples were `=`, the same to CR6's judge and the same encoded, but their `.ae`
+  texts differed: `arbace.repr.wasm/ae-text` printed items and layer with `pr-str`, and a module's small maps (`{:type f64 :mut
+  false}`, a memory's limits) came back in CR6's order. `ae-text` now prints every map's entries sorted by key (`canon`, as C's
+  layout prints them); its text reads back to the same items and layer and encodes to the same bytes (checked on the sample
+  module). **Unlike Scheme's fix this changes the text bin/repr-wasm read writes** (the key order of a map whose keys were not
+  sorted: `{:mut false, :type f64}` where it was `{:type f64, :mut false}`); no `.ae` of Wasm's is recorded in the tree, and the
+  round trip compares forms read back, not texts, so no record moves. For the user's ruling with CR10-A15.
+- **The samples** (`attach check`, 08:09:45-08:10:24 UTC): CR11's `test/core/kernel/wasm-sample.wast` (`:read-wast`, 5 module
+  commands), its first module encoded into `.tmp/attach-check/wasm-sample.wasm` (`:read`, `:full`, 31 items: no `.wasm` module is
+  in the tree), a 17-byte file that is not a module (refused both ways, `magic header not detected` with `{:wasm/malformed ... :at
+  0}`), the text format (6 items) and a malformed one (refused both ways), a script with a binary module, an `assert_malformed` and
+  an `assert_invalid` (3 commands); the two modules' canonical texts printed both ways the same; the control refused, `:malformed`,
+  in 36 ms.
+- **The corpus** (`bin/core-kernel attach corpus wasm wast:TESTSUITE both 1`, 08:10:44-08:11:43 UTC): the testsuite's 293 scripts,
+  their 8274 module commands (the read level's rows, all of them): **293 the same both ways**. In process 17.0 s (17 scripts a
+  second); attached 24.5 s (12 a second; the server's reader 16.4 s of it); the server's start-up 1252 ms; the server's peak 977
+  MiB, the client's 993 MiB.
+- **Owed:** the Go-built corpus (go-wasip1, go-js, 10 programs each; `bin/repr-wasm corpus build` runs TamaGo's go), read with
+  `:read` both ways, on a host that builds it.
+
 #### Decisions 740 adds (CR10-A14 onwards; CR10-A11 to A13 are §17.10's)
 
 **DECISION CR10-A14: which readers next, and in which order.**
@@ -3385,6 +3416,8 @@ reader's; a printer that prints a map in its own order prints the two differentl
   text left unproved.
 - (c) CR6 keeps an array map's order (a container change, every encoded file's bytes).
 - *Recommended: (a).* Carried; the next crops' writers are checked for the same (§17.11's judge compares their `.ae` texts).
+  Assembly's (C's layout) sorts already; Wasm's did not and now does (a change of the text bin/repr-wasm read writes, §17.11's
+  Wasm), so (a) asks the user's ruling for Wasm's writer as well as Scheme's.
 
 **DECISION CR10-A16: a reader whose forms are inside its value.** Scheme's read-all gives `{:data [{:off :form} ...]}`; §17.4 makes
 `:forms` a unit of its own and keeps every other key in the head.
@@ -3417,6 +3450,18 @@ options) and the reader's recovery come from the corpus's list (a test's RUN lin
 - (b) The request carries the dialect's map itself (`{:arch :syntax :cpp ...}`, the `.ae` header's): one argument, but the
   client then computes what `arbace.repr.asm/dialect` computes.
 - *Recommended: (a).* Carried.
+
+**DECISION CR10-A21: a crop of several readers.** Wasm reads a binary module, a module's text and a testsuite script.
+- (a) **One verb a reader** (`:read`, `:read-text`, `:read-wast`), the request naming it; `arbace.attach/read` takes `:verb`, the
+  crop's first reader when absent (`read-verbs`), in process the crop's `verbs` map (`read-local`).
+- (b) One `:read` dispatching on the argument's kind (a path's extension, a text's head).
+- *Recommended: (a).* Carried.
+
+**DECISION CR10-A22: bytes in.** CR6's values have no bytes (§16.5), so a binary module cannot travel in a request.
+- (a) **The server reads the file** (`:path`), as C's and assembly's do; bytes the REPL holds are written to a file first.
+- (b) The bytes as a string (Latin-1, one character a byte) or as hex, decoded by the verb.
+- (c) A bytes tag in CR6 (a container change).
+- *Recommended: (a)*; (b) if the REPL reads modules it holds in memory. Carried: (a).
 
 ## 18. The managed dialect (CR7)
 
