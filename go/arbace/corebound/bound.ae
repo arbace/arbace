@@ -7,7 +7,7 @@
   :doc "Package corebound is the core's boundary between worlds (doc/core/SPEC.md §20): a boundary's table of own and borrow
 handles, its locks, the strings' checks, pinned byte arrays, views of flat resources, and a flat world (a flat-dialect unit on
 CR3's evaluator, arbace/coreflat) called through the adapters generated from the boundary units (adapters.go).\n"
-  :imports [[fmt "fmt"] [os "os"] [strings "strings"] [sync "sync"] [ci "arbace/ci"] [coreflat "arbace/coreflat"] [crt "arbace/crt"]])
+  :imports [[fmt "fmt"] [os "os"] [reflect "reflect"] [sync "sync"] [ci "arbace/ci"] [coreflat "arbace/coreflat"] [crt "arbace/crt"]])
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; traps
@@ -19,6 +19,13 @@ CR3's evaluator, arbace/coreflat) called through the adapters generated from the
 
 (go/func trap "trap raises op's defined trap, its message format's.\n" [^string op ^string format & ^{:tag (slice any)} a]
   (panic (addr (lit Trap :Op op :Msg (fmt/Sprintf format (spread a))))))
+
+(go/type Internal "Internal is an internal failure crossing the boundary (§20.12): a panic out of a managed world's procedure that is
+neither the boundary's trap, the flat world's exit or fault, the end of the program, nor a non-local exit the managed world's
+glue recognizes (Escapes); never turned into a trap or a managed world's condition, the run fails with it.\n"
+  (struct ^string Op ^string World ^any R))
+
+(go/method Error ^string [^{:tag (* Internal)} e] (fmt/Sprintf "%s: an internal failure of the managed world %s: %v" (.-Op e) (.-World e) (.-R e)))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; handles (§20.5, CRS6 (a))
@@ -36,29 +43,48 @@ and the top bit set for a borrow.\n" uint64)
 
 (go/func genOf ^uint32 [^Handle h] (bit-and (conv uint32 (>> (conv uint64 h) 32)) 0x7fffffff))
 
-(go/type cell "cell is a cell of the table: its resource, kind, generation and liveness, and what it holds: a managed world's object,
-or a flat resource's address and size.\n"
-  (struct ^string res ^uint8 kind ^uint32 gen ^bool live ^any obj ^uint64 addr ^uint64 size))
+(go/type cell "cell is a cell of the table: its resource, kind, generation and liveness, what it holds (a managed world's object, or
+a flat resource's address and size), and for an own handle the calls in flight it is lent to (lends: a drop the trap while any).\n"
+  (struct ^string res ^uint8 kind ^uint32 gen ^bool live ^any obj ^uint64 addr ^uint64 size ^int lends))
 
-(go/type frame "frame is a call in flight: the borrows it lent, and what it undoes when it returns (copies freed, pins unmapped).\n"
-  (struct ^{:tag (slice Handle)} lent ^{:tag (slice (func []))} undo))
+(go/type frame "frame is a call in flight: the borrows it lent, the own handles it holds lent (their cells), and what it undoes when
+it returns (copies freed, pins unmapped).\n"
+  (struct ^{:tag (slice Handle)} lent ^{:tag (slice uint32)} owns ^{:tag (slice (func []))} undo))
 
 (go/type Lock "Lock is a lock of the boundary (§20.7): its name and order, whether it is held, its mutex.\n"
   (struct ^string Name ^int Order ^bool held ^{:tag sync/Mutex} mu))
 
 (go/type Boundary "Boundary is a boundary's state: its table of handles (cell 0 none), the free cells, the calls in flight, its locks
-in declaration order, the resources' drops and the flat resources' sizes; Ends, set by a managed world's glue, tells a panic of
-that world's that ends the program (its exit, a raise no handler takes), which may cross the flat world's frames (§20.12).\n"
+in declaration order, the resources' drops and the flat resources' sizes, the exports' calls in flight, the non-local exits it
+refused (their kinds, in order). Its recognizers of panics (§20.12): Ends, a managed world's panic that ends the program (its
+exit, a raise no handler takes), which crosses the flat world's frames; Escapes, a managed world's non-local exit (an escape),
+refused there; Longjmps, the flat world's longjmp, refused out of a call; each set by the generated unit's constructor for its
+worlds (nil: none).\n"
   (struct ^{:tag (slice cell)} cells
           ^{:tag (slice uint32)} free
           ^{:tag (slice (* frame))} frames
           ^{:tag (slice (* Lock))} locks
           ^{:tag (map string (func [uint64 any]))} drops
           ^{:tag (map string uint64)} sizes
-          ^{:tag (func [any] [bool])} Ends))
+          ^{:tag (slice (* Entry))} entries
+          ^{:tag (slice string)} refused
+          ^{:tag (func [any] [bool])} Ends
+          ^{:tag (func [any] [bool])} Escapes
+          ^{:tag (func [any] [bool])} Longjmps))
 
-(go/func NewBoundary "NewBoundary is an empty boundary.\n" ^{:tag (* Boundary)} []
-  (addr (lit Boundary :cells (make (slice cell) 1) :drops (make (map string (func [uint64 any]))) :sizes (make (map string uint64)))))
+(go/func NewBoundary "NewBoundary is an empty boundary; its Longjmps ci's (isLongjmp).\n" ^{:tag (* Boundary)} []
+  (addr (lit Boundary :cells (make (slice cell) 1) :drops (make (map string (func [uint64 any]))) :sizes (make (map string uint64))
+             :Longjmps isLongjmp)))
+
+(go/method refuse "refuse records a refused non-local exit of kind kind, then raises op's trap.\n"
+  [^{:tag (* Boundary)} b ^string op ^string kind ^string format & ^{:tag (slice any)} a]
+  (set! (.-refused b) (append (.-refused b) kind))
+  (trap op format (spread a)))
+
+(go/method Refused "Refused is the kinds of the non-local exits the boundary refused, in order (escape, longjmp, reentry): what a run's
+facts record, the two runs of a program compared on it.\n"
+  ^{:tag (slice string)} [^{:tag (* Boundary)} b]
+  (.-refused b))
 
 (go/method Resource "Resource declares the resource name and its drop (a flat resource's :drop function, a pin's unmapping; nil: none).\n"
   [^{:tag (* Boundary)} b ^string name ^{:tag (func [uint64 any])} drop]
@@ -99,6 +125,14 @@ size bytes; freed by Drop, exactly once.\n"
       (set! (.-lent f) (append (.-lent f) h))
       h)))
 
+(go/method lendOwn "lendOwn counts own cell i lent to the innermost call in flight (none: nothing), until it returns (Leave).\n"
+  [^{:tag (* Boundary)} b ^uint32 i]
+  (let [n (len (.-frames b))]
+    (when (> n 0)
+      (let [f (aget (.-frames b) (- n 1))]
+        (inc! (.-lends (addr (aget (.-cells b) i))))
+        (set! (.-owns f) (append (.-owns f) i))))))
+
 (go/method get "get is the live cell of handle h of the resource res, else op's trap.\n"
   ^{:tag (* cell)} [^{:tag (* Boundary)} b ^string op ^Handle h ^string res]
   (let [i (.Index h)]
@@ -117,19 +151,31 @@ size bytes; freed by Drop, exactly once.\n"
 (borrow R) parameter, bound.handle :lend, §20.12): a must be the address a live own handle of res holds, so the flat world lends
 only what the boundary handed out; any other word is op's trap.\n"
   ^Handle [^{:tag (* Boundary)} b ^string op ^string res ^int64 a]
-  (range [_ c (.-cells b)]
+  (range [i c (.-cells b)]
     (when (and (.-live c) (== (.-kind c) kOwn) (== (.-res c) res) (== (.-addr c) (conv uint64 a)))
-      (return (.Lend b op res nil (.-addr c) (.-size c)))))
+      (let [h (.Lend b op res nil (.-addr c) (.-size c))]
+        (.lendOwn b (conv uint32 i))
+        (return h))))
   (trap op "the flat world passed %#x as a borrow of %s: no live own handle of %s holds it" (conv uint64 a) res res)
   (return 0))
 
-(go/method Obj "Obj is the managed object handle h holds (bound.handle :get).\n" ^any [^{:tag (* Boundary)} b ^string op ^Handle h ^string res]
-  (.-obj (.get b op h res)))
+(go/method Obj "Obj is the managed object handle h holds (bound.handle :get); an own handle's is lent to the call in flight.\n"
+  ^any [^{:tag (* Boundary)} b ^string op ^Handle h ^string res]
+  (let [c (.get b op h res)]
+    (when (== (.-kind c) kOwn)
+      (.lendOwn b (.Index h)))
+    (.-obj c)))
 
-(go/method Addr "Addr is the flat address handle h holds (bound.handle :get).\n" ^uint64 [^{:tag (* Boundary)} b ^string op ^Handle h ^string res]
-  (.-addr (.get b op h res)))
+(go/method Addr "Addr is the flat address handle h holds (bound.handle :get); an own handle's is lent to the call in flight, so
+a drop while it runs is the trap.\n"
+  ^uint64 [^{:tag (* Boundary)} b ^string op ^Handle h ^string res]
+  (let [c (.get b op h res)]
+    (when (== (.-kind c) kOwn)
+      (.lendOwn b (.Index h)))
+    (.-addr c)))
 
-(go/method Drop "Drop frees the own handle h (bound.handle :drop): its resource's drop run; a second drop, or a borrow's, is the trap.\n"
+(go/method Droppable "Droppable is the trap unless h is an own handle of res that Drop may free now: live, and lent to no call in
+flight (the component model's resource.drop; a drop while lent would free what the call still reads).\n"
   [^{:tag (* Boundary)} b ^string op ^Handle h ^string res]
   (let [i (.Index h)]
     (when (.Borrow h)
@@ -138,6 +184,15 @@ only what the boundary handed out; any other word is op's trap.\n"
       (let [c (addr (aget (.-cells b) i))]
         (when (or (!= (.-gen c) (genOf h)) (not (.-live c)))
           (trap op "own handle %d (%s) freed twice" i res))))
+    (let [c (.get b op h res)]
+      (when (> (.-lends c) 0)
+        (trap op "own handle %d (%s) dropped while lent to a call in flight" i res)))))
+
+(go/method Drop "Drop frees the own handle h (bound.handle :drop): its resource's drop run; a second drop, a borrow's, or one while
+the handle is lent to a call in flight is the trap (Droppable).\n"
+  [^{:tag (* Boundary)} b ^string op ^Handle h ^string res]
+  (.Droppable b op h res)
+  (let [i (.Index h)]
     (let [c (.get b op h res)
           d (aget (.-drops b) res)
           a (.-addr c)
@@ -156,6 +211,8 @@ only what the boundary handed out; any other word is op's trap.\n"
   (let [n (len (.-frames b))
         f (aget (.-frames b) (- n 1))]
     (set! (.-frames b) (subslice (.-frames b) 0 (- n 1)))
+    (range [_ i (.-owns f)]
+      (dec! (.-lends (addr (aget (.-cells b) i)))))
     (range [_ h (.-lent f)]
       (let [c (addr (aget (.-cells b) (.Index h)))]
         (set! (.-live c) false)
@@ -346,7 +403,8 @@ evaluator (OpenUnit) or, for comparison, a node program on ci (OpenNodes), and t
           ^{:tag (* crt/Mem)} M
           ^{:tag (* ci/Thread)} T
           ^bool Core
-          ^{:tag (map string (* ci/Func))} fns))
+          ^{:tag (map string (* ci/Func))} fns
+          ^int calls))
 
 (go/func open ^{:tag (* World)} [^string name ^{:tag (* Boundary)} b ^{:tag (* ci/Prog)} p ^{:tag (* crt/Mem)} m ^bool core]
   (let [w (addr (lit World :Name name :B b :P p :M m :T (.-Main p) :Core core :fns (make (map string (* ci/Func)))))]
@@ -411,11 +469,21 @@ environment and the auxiliary vector (AT_PAGESZ, AT_RANDOM); envp and the name's
         (.Store64 m (+ envp (conv uint64 (* 8 i))) v))
       (return envp pn))))
 
-(go/method guard "guard runs f on the flat world's thread; a C fault or exit inside it is op's trap, the thread's stack restored.\n"
+(go/func isLongjmp "isLongjmp is whether r, a recovered panic, is ci's longjmp (*ci.longjmpPanic, which a setjmp's SjBody recovers),
+told by its type's package path and name: ci exports no test of it (CR8-M3 (b), ci.IsLongjmp, waits for ci's next change); the
+record's refusal line pins it.\n"
+  ^bool [^any r]
+  (let [t (reflect/TypeOf r)]
+    (and (!= t nil) (== (.Kind t) reflect/Pointer) (== (.PkgPath (.Elem t)) "arbace/ci") (== (.Name (.Elem t)) "longjmpPanic"))))
+
+(go/method guard "guard runs f on the flat world's thread; a C fault or exit inside it is op's trap, the thread's stack restored; a
+longjmp leaving it is refused (§20.12).\n"
   [^{:tag (* World)} w ^string op ^{:tag (func [])} f]
   (let [t (.-T w)
         (values sp top depth) (values (.-SP t) (.-Top t) (.-Depth t))]
+    (inc! (.-calls w))
     (defer ((fn []
+              (dec! (.-calls w))
               (when [r (recover)] (!= r nil)
                 (set! (values (.-SP t) (.-Top t) (.-Depth t)) (values sp top depth))
                 (type-switch [x r]
@@ -424,9 +492,12 @@ environment and the auxiliary vector (AT_PAGESZ, AT_RANDOM); envp and the name's
                   (case [(* crt/Fault)]
                     (trap op "the flat world %s faulted: %s at %#x (%s)" (.-Name w) (.-Msg x) (.-Addr x) (.Trace (.-P w)))))
                 ;; ci's longjmp (a panic its SjBody recovers): one that leaves the call has no frame of the call to land on
-                ;; (CR8-M3: a longjmp across another world's frames refused)
-                (when (and (strings/HasSuffix (fmt/Sprintf "%T" r) ".longjmpPanic") (not ControlPassLongjmp))
-                  (trap op "a longjmp out of the flat world %s's call would cross the frames of the world that called it: refused" (.-Name w)))
+                ;; (CR8-M3: a longjmp across another world's frames refused); out of the outermost call, no frame of the flat
+                ;; world's is live outside it, so its setjmp's frame has returned (ci's own message)
+                (when (and (!= (.-Longjmps (.-B w)) nil) ((.-Longjmps (.-B w)) r))
+                  (when (== (.-calls w) 0)
+                    (.refuse (.-B w) op "longjmp" "a longjmp to a frame that returned (no call of the flat world %s's is live outside this one): refused" (.-Name w)))
+                  (.refuse (.-B w) op "longjmp" "a longjmp out of the flat world %s's call would cross the frames of the world that called it: refused" (.-Name w)))
                 (panic r)))))
     (f)))
 
@@ -450,34 +521,56 @@ environment and the auxiliary vector (AT_PAGESZ, AT_RANDOM); envp and the name's
   [^{:tag (* World)} w ^string op ^string name ^{:tag (func [(* ci/Thread) (slice ci/Arg)] [ci/Arg])} fn]
   (set! (.-Native (.Fn w op name)) fn))
 
-(go/var ^{:tag bool :doc "ControlPassEscape turns the refusal of a managed world's non-local exit through the flat world's frames off,
-for a negative control (tools/boundrun, CORE_BOUND_CONTROL=pass-escape): the exit then crosses them.\n"} ControlPassEscape)
+(go/type Entry "Entry is an export's call in flight (Export): its operation, the flat world's name, and whether it has returned.\n"
+  (struct ^string op ^string flat ^bool live ^{:tag (* Boundary)} b))
 
-(go/var ^{:tag bool :doc "ControlPassLongjmp turns the refusal of a longjmp out of a flat world's call off, for a negative control
-(CORE_BOUND_CONTROL=pass-longjmp): the longjmp then crosses the calling world's frames.\n"} ControlPassLongjmp)
+(go/method Entry "Entry is the innermost export's call in flight (nil: none): a managed world's glue takes it when its export's
+procedure starts, and calls its Reenter wherever control would come back into the call (a managed world's re-entry, §20.12).\n"
+  ^{:tag (* Entry)} [^{:tag (* Boundary)} b]
+  (let [n (len (.-entries b))]
+    (when (== n 0)
+      (return nil))
+    (aget (.-entries b) (- n 1))))
+
+(go/method Reenter "Reenter is the trap when the export's call has returned (CR8-M2): a continuation captured under the flat world's
+frames re-entering them after they were left, refused (kind reentry).\n"
+  [^{:tag (* Entry)} e]
+  (when (not (.-live e))
+    (.refuse (.-b e) (.-op e) "reentry" "a continuation captured under the flat world %s's frames re-entered after its call returned: refused" (.-flat e))))
 
 (go/method Export "Export makes the flat world's declared function name answer by adapter, an export's adapter into the managed
-world world (bound.export): a panic out of it goes on as crossing says (CR8-M2: a non-local exit through the flat world's frames
-refused).\n"
+world world (bound.export): each call an Entry in flight until it returns; a panic out of it goes on as crossing says (CR8-M2: a
+non-local exit through the flat world's frames refused).\n"
   [^{:tag (* World)} w ^string op ^string world ^string name ^{:tag (func [(* ci/Thread) (slice ci/Arg)] [ci/Arg])} adapter]
   (.SetNative w op name (fn [^{:tag (* ci/Thread)} t ^{:tag (slice ci/Arg)} a] :results [ci/Arg]
-                          (defer ((fn []
-                                    (when [r (recover)] (!= r nil)
-                                      (panic (.crossing w op world r))))))
-                          (return (adapter t a)))))
+                          (let [b (.-B w)
+                                e (addr (lit Entry :op op :flat (.-Name w) :live true :b b))
+                                n (len (.-entries b))]
+                            (set! (.-entries b) (append (.-entries b) e))
+                            (defer ((fn []
+                                      (set! (.-live e) false)
+                                      (set! (.-entries b) (subslice (.-entries b) 0 n))
+                                      (when [r (recover)] (!= r nil)
+                                        (panic (.crossing w op world r))))))
+                            (return (adapter t a))))))
 
-(go/method crossing "crossing is r, a panic leaving an export's managed procedure, as it goes on: unchanged when it is the boundary's
-trap, the flat world's exit or fault, or a panic the boundary's Ends says ends the program; else (an escape, a raise's handler
-leaving, any other non-local exit of the managed world's) op's trap, which the flat world's frames pass to the import that
-entered them.\n"
+(go/method crossing "crossing is r, a panic leaving an export's managed procedure, as it goes on (§20.12): unchanged when it is the
+boundary's trap, the flat world's exit or fault, or a panic the boundary's Ends says ends the program; a non-local exit its
+Escapes recognizes (the managed world's escape, a raise's handler leaving) op's trap (kind escape), which the flat world's frames
+pass to the import that entered them; anything else an Internal failure, never a trap.\n"
   ^any [^{:tag (* World)} w ^string op ^string world ^any r]
   (type-switch [x r]
     (case [(* Trap)] (return x))
     (case [(* crt/Exit)] (return x))
-    (case [(* crt/Fault)] (return x)))
-  (when (or ControlPassEscape (and (!= (.-Ends (.-B w)) nil) ((.-Ends (.-B w)) r)))
-    (return r))
-  (addr (lit Trap :Op op :Msg (fmt/Sprintf "a non-local exit out of %s's procedure would cross the flat world %s's frames: refused" world (.-Name w)))))
+    (case [(* crt/Fault)] (return x))
+    (case [(* Internal)] (return x)))
+  (let [b (.-B w)]
+    (when (and (!= (.-Ends b) nil) ((.-Ends b) r))
+      (return r))
+    (when (and (!= (.-Escapes b) nil) ((.-Escapes b) r))
+      (set! (.-refused b) (append (.-refused b) "escape"))
+      (return (addr (lit Trap :Op op :Msg (fmt/Sprintf "a non-local exit out of %s's procedure would cross the flat world %s's frames: refused" world (.-Name w))))))
+    (addr (lit Internal :Op op :World world :R r))))
 
 (go/method Malloc "Malloc is the flat world's malloc(n); its failure the trap.\n" ^uint64 [^{:tag (* World)} w ^string op ^uint64 n]
   (let [r (.Call w op (.Fn w op "malloc") (lit (slice ci/Arg) (lit ci/Arg :K \i :I (conv int64 n))))]
@@ -544,12 +637,26 @@ when zero).\n"
     (.New (.-B w) res nil (conv uint64 (.-I r)) size)))
 
 (go/method Adopt "Adopt is an own handle of the flat resource res at a, which the flat world made and handed over (an import's
-(own R) result, bound.handle :adopt, §20.12): its size the resource's, freed by Drop (its :drop), exactly once; a null address is
-op's trap.\n"
+(own R) result, bound.handle :adopt, §20.12): its size the resource's, freed by Drop (its :drop), exactly once. op's trap: a res no
+FlatResource declared, a null address, an address a live own handle of res holds already (two owners would free it twice), or
+one whose size bytes the flat world's memory does not map.\n"
   ^Handle [^{:tag (* World)} w ^string op ^string res ^int64 a]
-  (when (== a 0)
-    (trap op "the flat world %s gave a null %s for an own handle" (.-Name w) res))
-  (.New (.-B w) res nil (conv uint64 a) (aget (.-sizes (.-B w)) res)))
+  (let [b (.-B w)
+        (values size ok) (aget (.-sizes b) res)]
+    (when (not ok)
+      (trap op "%s is no flat resource of the boundary" res))
+    (when (== a 0)
+      (trap op "the flat world %s gave a null %s for an own handle" (.-Name w) res))
+    (range [i c (.-cells b)]
+      (when (and (.-live c) (== (.-kind c) kOwn) (== (.-res c) res) (== (.-addr c) (conv uint64 a)))
+        (trap op "the flat world %s gave %#x for an own handle of %s, which own handle %d holds already" (.-Name w) (conv uint64 a) res i)))
+    (when (not (.mapped w (conv uint64 a) size))
+      (trap op "the flat world %s gave %#x for an own handle of %s: its %d bytes are not the flat world's memory" (.-Name w) (conv uint64 a) res size))
+    (.New b res nil (conv uint64 a) size)))
+
+(go/method mapped "mapped is whether the flat world's memory maps the n bytes at a, in one slab.\n" ^bool [^{:tag (* World)} w ^uint64 a ^uint64 n]
+  (let [sl (.Slab (.-M w) a)]
+    (and (!= sl nil) (>= (+ a n) a) (<= (+ a n) (.End sl)))))
 
 (go/method CString "CString is the NUL-terminated bytes at p (a cstring's lift), at most 1 MiB.\n"
   ^{:tag (slice byte)} [^{:tag (* World)} w ^string op ^uint64 p]

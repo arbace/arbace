@@ -21,10 +21,14 @@
 //	                                    what the core run left to a reference machine; --controls (core): then the runtime's
 //	                                    controls, a line each on stdout. CORE_BOUND_CONTROL=pass-escape, pass-longjmp or
 //	                                    pass-reentry turns one refusal off (a negative control: the output then differs);
-//	                                    fallback-c or fallback-scheme leaves one side of the core run to its reference
-//	                                    machine (counted: the row is then never equal)
+//	                                    crash-escape makes the managed world fail as it delivers an escape (an internal
+//	                                    failure: status 70, never the refusal); fallback-c or fallback-scheme leaves one
+//	                                    side of the core run to its reference machine (counted: the row is then never equal)
 //	boundrun dump-side CORE OUT         the Scheme side of boundary program CORE (its world's :side, si's core forms) dumped
 //	                                    by si's dumper (scm's DumpCore) into OUT, its imports si's primitives
+//	boundrun expect FILE DIR            the hand-written expectation FILE (test/core/bound/cross.expect: (status N), (out
+//	                                    LINE CAUSE), (err LINE CAUSE), (refused KIND ...)) written as DIR/expect.{out,err,
+//	                                    status,refused}, the texts a run's are compared with
 //
 // The exit status is 0 when every case holds and every control is refused with its message.
 package main
@@ -83,6 +87,12 @@ func main() {
 			}
 		}
 		os.Exit(runCross(os.Args[2], os.Args[3], facts, controls))
+	case "expect":
+		if len(os.Args) < 4 {
+			fmt.Fprintln(os.Stderr, "boundrun expect FILE DIR")
+			os.Exit(2)
+		}
+		ok = writeExpect(os.Args[2], os.Args[3])
 	case "dump-side":
 		if len(os.Args) < 4 {
 			fmt.Fprintln(os.Stderr, "boundrun dump-side CORE OUT")
@@ -527,7 +537,9 @@ func fromScheme(name, t string, x any) any {
 			return n
 		}
 	}
-	panic(fmt.Sprintf("%s: a %T is no %s", name, x, t))
+	// a wrong argument is the program's condition, as handleOf's (review 798 L1), never a Go panic of the driver's
+	scm.Violation(scm.CondAssertion, name, fmt.Sprintf("a %T is no %s", x, t))
+	return nil
 }
 
 func runMixed(path, via string, controls bool) bool {
@@ -696,11 +708,12 @@ func rootOf(path string) string {
 type glue struct {
 	x       *corebound.Cross
 	m       *scm.M
-	reentry bool // the re-entry refusal (CR8-M2); off: CORE_BOUND_CONTROL=pass-reentry
+	reentry bool // the re-entry refusal (CR8-M2) asked of the runtime (Entry.Reenter); off: CORE_BOUND_CONTROL=pass-reentry
+	crash   bool // CORE_BOUND_CONTROL=crash-escape: the managed world fails as an escape leaves an export's procedure
 }
 
 // call runs f, the boundary's side of a primitive: a trap of the boundary's is raised as a Scheme condition on the run as it
-// was when the primitive was called.
+// was when the primitive was called, the extents a refused exit left first (leave). Any other panic goes on unchanged.
 func (g *glue) call(m *scm.M, f func() any) (res any, done bool) {
 	g.m = m
 	saved := m.SwapRun(scm.RunState{})
@@ -708,13 +721,26 @@ func (g *glue) call(m *scm.M, f func() any) (res any, done bool) {
 	defer func() {
 		if r := recover(); r != nil {
 			if t, isTrap := r.(*corebound.Trap); isTrap {
-				m.SwapRun(saved)
+				leave(m, saved)
 				scm.Violation(scm.CondError, "", t.Error())
 			}
 			panic(r)
 		}
 	}()
 	return f(), true
+}
+
+// leave puts the machine's run back as it was at the import (saved), first leaving the Scheme extents a refused non-local exit
+// left between its point and the export (CR8-M2, review 798 M1): their after thunks run, innermost first, as control reaches
+// the export, up to the wind list of the import's call and none beyond it (the machine's WindTo, on a nested run).
+func leave(m *scm.M, saved scm.RunState) {
+	at := m.W
+	m.SwapRun(saved)
+	if target := m.W; at != target {
+		m.W = at
+		m.Call(&scm.Prim{Name: "bound-leave-extents", Ctl: func(m *scm.M, _ []any) (any, bool) { return m.WindTo(target) }})
+		m.W = target
+	}
 }
 
 func handleOf(name, t string, x any) corebound.Handle {
@@ -726,14 +752,6 @@ func handleOf(name, t string, x any) corebound.Handle {
 }
 
 func (g *glue) install(names []string, sig func(string) ([]string, []string)) {
-	b := g.x.W.B
-	b.Ends = func(r any) bool {
-		switch r.(type) {
-		case *scm.Uncaught, *scm.ExitPanic:
-			return true
-		}
-		return false
-	}
 	for _, name := range names {
 		name := name
 		ps, rs := sig(name)
@@ -765,22 +783,41 @@ func (g *glue) install(names []string, sig func(string) ([]string, []string)) {
 	g.x.X_scm_report(func(args []any) any { return g.export("scm_report", args) })
 }
 
-// export calls the Scheme procedure name with args inside a dynamic-wind whose before refuses a re-entry after the export's
-// call returned: a continuation captured under the flat world's frames cannot come back into them (CR8-M2).
+// export calls the Scheme procedure name with args inside a dynamic-wind whose before asks the runtime's entry of the export's
+// call (corebound's Entry) whether control may come back into it: a continuation captured under the flat world's frames
+// re-entering them after the call returned is the runtime's refusal (CR8-M2), raised here as a condition.
 func (g *glue) export(name string, args []any) any {
 	m := g.m
+	e := g.x.W.B.Entry()
 	proc := scm.GlobalRef(m.LocOf(scm.Intern(name)))
-	live := true
-	defer func() { live = false }()
-	op := "bound.export " + name
 	before := &scm.Prim{Name: "bound-enter", Fn: func([]any) any {
-		if !live && g.reentry {
-			scm.Violation(scm.CondError, "", op+": a continuation captured under the flat world "+g.x.W.Name+"'s frames re-entered after its call returned: refused")
+		if g.reentry && e != nil {
+			func() {
+				defer func() {
+					if r := recover(); r != nil {
+						if t, isTrap := r.(*corebound.Trap); isTrap {
+							scm.Violation(scm.CondError, "", t.Error())
+						}
+						panic(r)
+					}
+				}()
+				e.Reenter()
+			}()
 		}
 		return scm.Unspec
 	}}
 	after := &scm.Prim{Name: "bound-leave", Fn: func([]any) any { return scm.Unspec }}
 	thunk := &scm.Prim{Name: "bound-call", Ctl: func(m *scm.M, _ []any) (any, bool) { return m.Apply(proc, args) }}
+	if g.crash {
+		defer func() {
+			if r := recover(); r != nil {
+				if scm.IsEscape(r) {
+					panic(fmt.Errorf("control crash-escape: the managed world failed as it delivered an escape"))
+				}
+				panic(r)
+			}
+		}()
+	}
 	return m.Call(scm.LookupPrim("dynamic-wind"), before, thunk, after)
 }
 
@@ -831,7 +868,8 @@ func dumpSide(path, out string) bool {
 	return true
 }
 
-// runCross runs the program in mode core or composed; its status the program's (70: the driver's own failure).
+// runCross runs the program in mode core or composed; its status the program's (70: the driver's own failure, or an internal
+// failure crossing the boundary).
 func runCross(path, mode, facts string, controls bool) int {
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -845,8 +883,7 @@ func runCross(path, mode, facts string, controls bool) int {
 		return 2
 	}
 	ctl := os.Getenv("CORE_BOUND_CONTROL")
-	corebound.ControlPassEscape = ctl == "pass-escape"
-	corebound.ControlPassLongjmp = ctl == "pass-longjmp"
+	compiles0 := scm.Compiles
 	// a fallback's negative control: the core run with one side left to its reference machine (fallback-c: the node program
 	// on ci; fallback-scheme: the side's forms on si's evaluator), counted in the facts, so its row is never equal
 	coreC, coreScheme := core && ctl != "fallback-c", core && ctl != "fallback-scheme"
@@ -857,11 +894,68 @@ func runCross(path, mode, facts string, controls bool) int {
 		return 70
 	}
 	x := corebound.NewCross(w)
-	g := &glue{x: x, reentry: ctl != "pass-reentry"}
+	// a refusal turned off, for its negative control: the recognizers the generated constructor set, changed here
+	switch ctl {
+	case "pass-escape":
+		b.Ends = func(r any) bool { return scm.EndsProgram(r) || scm.IsEscape(r) }
+	case "pass-longjmp":
+		b.Longjmps = nil
+	}
+	g := &glue{x: x, reentry: ctl != "pass-reentry", crash: ctl == "crash-escape"}
 	g.install(x.Imports(), x.Sig)
 	b.Acquire("boundrun", "scheme/machine")
 	siForms := 0
-	status := 0
+	// an internal failure (corebound's Internal, or any panic no world ends the program with) fails the run: status 70, never
+	// a refusal or a condition (review 798 H1)
+	status := func() (st int) {
+		defer func() {
+			if r := recover(); r != nil {
+				scm.FlushAll()
+				fmt.Fprintf(os.Stderr, "boundrun: internal failure: %v\n", r)
+				st = 70
+			}
+		}()
+		return runSide(text, root, coreScheme, &siForms)
+	}()
+	compiles := scm.Compiles - compiles0
+	if facts != "" {
+		flat, scheme := "ci's node program", "si's evaluator"
+		if w.Core {
+			flat = "the flat unit on CR3's evaluator"
+		}
+		if coreScheme {
+			scheme = "the lowered unit on CR7's evaluator"
+		}
+		// what the core run left to a reference machine, measured (review 798 M7): the forms si's compiler compiled during the
+		// run (scm.Compiles, every machine's) and the flat world opened on ci's node program (1); the composed run is the
+		// reference, its machines the reference machines (0). CR3's control flow (calls, returns, setjmp) is ci's statement
+		// machinery (coreflat's load), not counted.
+		fb := 0
+		if core {
+			fb = compiles
+			if !w.Core {
+				fb++
+			}
+		}
+		refused := strings.Join(b.Refused(), " ")
+		if refused == "" {
+			refused = "none"
+		}
+		f := fmt.Sprintf("mode %s\nc %s\nscheme %s\nfallbacks %d\nsi-forms %d\nsi-compiles %d\nrefused %s\nhandles-live %d\nlocks-held %v\n",
+			mode, flat, scheme, fb, siForms, compiles, refused, b.Live(""), b.Held())
+		os.WriteFile(facts, []byte(f), 0o644)
+	}
+	if controls {
+		if !crossControls(x, b) {
+			return 1
+		}
+	}
+	return status
+}
+
+// runSide runs the program's Scheme side: its lowered unit on CR7's evaluator (coreScheme), else its forms on si's evaluator,
+// each counted in siForms; the program's status (70: the driver's own failure, 72: CR7's trap).
+func runSide(text, root string, coreScheme bool, siForms *int) int {
 	if coreScheme {
 		su := unitOf(text, ":scheme")
 		if su == "" {
@@ -873,11 +967,11 @@ func runCross(path, mode, facts string, controls bool) int {
 			fmt.Fprintln(os.Stderr, "boundrun: refused:", err)
 			return 3
 		}
-		status = func() (st int) {
+		return func() (st int) {
 			defer func() {
 				if r := recover(); r != nil {
-					scm.FlushAll()
 					if t, isTrap := r.(*coremanaged.Trap); isTrap {
+						scm.FlushAll()
 						fmt.Fprintf(os.Stderr, "boundrun: trap: %s\n", t.Msg)
 						st = 72
 						return
@@ -887,48 +981,20 @@ func runCross(path, mode, facts string, controls bool) int {
 			}()
 			return coremanaged.Run(u, "", nil, []string{"cross"})
 		}()
-	} else {
-		side, err := os.ReadFile(root + "/" + attrOf(text, "scheme", ":side"))
-		if err != nil {
-			fmt.Fprintln(os.Stderr, "boundrun:", err)
-			return 70
-		}
-		m := scm.NewM()
-		forms := scm.ReadAllString(string(side))
-		status = scm.Report(func() {
-			for _, f := range forms {
-				siForms++
-				m.Eval(f)
-			}
-		})
 	}
-	if facts != "" {
-		flat, scheme := "ci's node program", "si's evaluator"
-		if w.Core {
-			flat = "the flat unit on CR3's evaluator"
-		}
-		if coreScheme {
-			scheme = "the lowered unit on CR7's evaluator"
-		}
-		// what the core run left to a reference machine: the flat world on ci (1), each form si's evaluator ran; the composed
-		// run is the reference, its machines the reference machines (0)
-		fb := 0
-		if core {
-			fb = siForms
-			if !w.Core {
-				fb++
-			}
-		}
-		f := fmt.Sprintf("mode %s\nc %s\nscheme %s\nfallbacks %d\nsi-forms %d\nhandles-live %d\nlocks-held %v\n",
-			mode, flat, scheme, fb, siForms, b.Live(""), b.Held())
-		os.WriteFile(facts, []byte(f), 0o644)
+	side, err := os.ReadFile(root + "/" + attrOf(text, "scheme", ":side"))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "boundrun:", err)
+		return 70
 	}
-	if controls {
-		if !crossControls(x, b) {
-			return 1
+	m := scm.NewM()
+	forms := scm.ReadAllString(string(side))
+	return scm.Report(func() {
+		for _, f := range forms {
+			*siForms++
+			m.Eval(f)
 		}
-	}
-	return status
+	})
 }
 
 func crossControls(x *corebound.Cross, b *corebound.Boundary) bool {
@@ -947,6 +1013,26 @@ func crossControls(x *corebound.Cross, b *corebound.Boundary) bool {
 		defer b.Release("boundrun", "c/thread")
 		x.I_c_acc_add(0, 1)
 	}) && ok
+	// a longjmp with no setjmp of the flat world's live (c_bail, no c_try in flight): its frame has returned (review 798 L2)
+	ok = control("longjmp-dead", "a longjmp to a frame that returned", func() {
+		b.Acquire("boundrun", "c/thread")
+		defer b.Release("boundrun", "c/thread")
+		x.I_c_bail(3)
+	}) && ok
+	// the adoption of an address an own handle holds already, of an undeclared resource, of an address the flat world does not
+	// map (review 798 M3)
+	h := x.New_acc()
+	a := int64(b.Addr("boundrun", h, "acc"))
+	ok = control("adopt-held", "which own handle", func() { x.W.Adopt("boundrun", "acc", a) }) && ok
+	ok = control("adopt-undeclared", "nope is no flat resource of the boundary", func() { x.W.Adopt("boundrun", "nope", a) }) && ok
+	ok = control("adopt-unmapped", "are not the flat world's memory", func() { x.W.Adopt("boundrun", "acc", 0x10) }) && ok
+	// a drop outside its locks (review 798 M2): the drop enters C as an import does
+	ok = control("drop-no-lock", "called without lock scheme/machine held", func() {
+		b.Release("boundrun", "scheme/machine")
+		defer b.Acquire("boundrun", "scheme/machine")
+		x.Drop_acc(h)
+	}) && ok
+	x.Drop_acc(h)
 	if n := b.Live(""); n != 0 {
 		fmt.Printf("   FAIL leak check: %d handles live\n", n)
 		ok = false
@@ -954,4 +1040,68 @@ func crossControls(x *corebound.Cross, b *corebound.Boundary) bool {
 		fmt.Printf("   ok   leak check: no handle live after the controls; locks held %v\n", b.Held())
 	}
 	return ok
+}
+
+// writeExpect writes the hand-written expectation file's texts into dir: expect.out and expect.err (each (out LINE CAUSE) or
+// (err LINE CAUSE) a line), expect.status, expect.refused (the kinds of (refused KIND ...), none when none).
+func writeExpect(file, dir string) bool {
+	raw, err := os.ReadFile(file)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "boundrun:", err)
+		return false
+	}
+	var out, errs, status, refused strings.Builder
+	for _, f := range scm.ReadAllString(string(raw)) {
+		p, isPair := f.(*scm.Pair)
+		if !isPair {
+			fmt.Fprintf(os.Stderr, "boundrun expect: %s: a form that is no list\n", file)
+			return false
+		}
+		var xs []string
+		for r := p.Cdr; r != any(scm.Null); {
+			q, isQ := r.(*scm.Pair)
+			if !isQ {
+				fmt.Fprintf(os.Stderr, "boundrun expect: %s: an improper list\n", file)
+				return false
+			}
+			switch v := q.Car.(type) {
+			case *scm.String:
+				xs = append(xs, string(v.R))
+			case int64:
+				xs = append(xs, strconv.FormatInt(v, 10))
+			default:
+				xs = append(xs, fmt.Sprint(v))
+			}
+			r = q.Cdr
+		}
+		switch p.Car {
+		case any(scm.Intern("out")), any(scm.Intern("err")):
+			if len(xs) != 2 {
+				fmt.Fprintf(os.Stderr, "boundrun expect: %s: (out|err LINE CAUSE) with %d items\n", file, len(xs))
+				return false
+			}
+			if p.Car == any(scm.Intern("out")) {
+				out.WriteString(xs[0] + "\n")
+			} else {
+				errs.WriteString(xs[0] + "\n")
+			}
+		case any(scm.Intern("status")):
+			status.WriteString(strings.Join(xs, " ") + "\n")
+		case any(scm.Intern("refused")):
+			refused.WriteString(strings.Join(xs, " ") + "\n")
+		default:
+			fmt.Fprintf(os.Stderr, "boundrun expect: %s: no form %v\n", file, p.Car)
+			return false
+		}
+	}
+	if refused.Len() == 0 {
+		refused.WriteString("none\n")
+	}
+	for nm, t := range map[string]string{"out": out.String(), "err": errs.String(), "status": status.String(), "refused": refused.String()} {
+		if err := os.WriteFile(dir+"/expect."+nm, []byte(t), 0o644); err != nil {
+			fmt.Fprintln(os.Stderr, "boundrun:", err)
+			return false
+		}
+	}
+	return true
 }

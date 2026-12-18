@@ -67,6 +67,35 @@
 ;; C's longjmp through Scheme's frames refused, its trap caught inside the callback, which then returns
 (show (c_try (lambda (x) (show (caught (lambda () (c_bail x)))) ((primitive +) x 1)) 41))
 
+;; a refused escape leaves the Scheme extents between its point and the export: their after thunks run, innermost first, as
+;; control reaches the export, before the refusal is raised at the import; none beyond the export runs then (the outer extent
+;; is left only when this program leaves it, after the refusal was caught inside it)
+(show ((primitive call/cc)
+       (lambda (out)
+         ((primitive dynamic-wind)
+          (lambda () (show "outer in"))
+          (lambda ()
+            (show (caught (lambda ()
+                            (c_map_sum (lambda (x)
+                                         ((primitive dynamic-wind)
+                                          (lambda () (show "inner in"))
+                                          (lambda () (out 'escaped))
+                                          (lambda () (show "inner out"))))
+                                       3))))
+            'stayed)
+          (lambda () (show "outer out"))))))
+
+;; an own handle lent to a call in flight (C's c_acc_report holds acc, lent; Scheme holds the borrow C lent back): its drop
+;; refused while the call runs, and the borrow then reads the live acc; a drop inside a callback of an acc no call holds:
+;; refused by the drop's locks (it enters C as a top-level import does, the C thread already held)
+(define acc2 (c_acc_new 7))
+(set! scm_report (lambda (a)
+                   (show (caught (lambda () (drop_acc acc))))
+                   (show (caught (lambda () (drop_acc acc2))))
+                   (c_acc_total a)))
+(show (c_acc_report acc))
+(drop_acc acc2)
+
 ;; the own handle dropped (C's c_acc_free run once), then used and dropped again
 (drop_acc acc)
 (show (caught (lambda () (c_acc_add acc 1))))
