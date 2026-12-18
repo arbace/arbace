@@ -4339,7 +4339,8 @@ Built on branch `cr8-mixed-798-1218` from the core chain's 335e703a6 (the VM, ar
 §20.10's mixed program ran its Scheme side on si's runtime beside the core; here both sides are core: the C side a flat unit on
 CR3's evaluator, the Scheme side lowered by CR7 (§19.6) and run on CR7's evaluator (§19.8), the two calling each other through the
 boundary unit, handles crossing both ways, and every non-local exit that would cross the boundary refused by name. Each choice
-below carries its recommendation; none is ruled.
+below carries its recommendation; none is ruled. Queue 798c (§20.12.1) fixed what the non-author review found (three H, seven M,
+seven L) on the same branch; the text below is as fixed.
 
 **The program**, `test/core/bound/cross.*`:
 
@@ -4349,21 +4350,29 @@ below carries its recommendation; none is ruled.
 | `cross.nodes` | its node program, `CI_NO_MUSL=1 bin/ci nodes cross.c` (rebuilt identical) |
 | `cross.scm` | the Scheme side, si's core forms (doc/scheme/SPEC.md §5; each import the primitive of its name, each export the procedure of its name) |
 | `cross.dump` | si's dumper's text of it (`DumpCore`, below; `boundrun dump-side`, `bin/core-kernel bound-dump`) |
+| `cross.expect` | **the hand-written expectation** (798c, review H3): each line of stdout and stderr with its cause, the status, the kinds of the refused exits in order; written from `cross.c` and `cross.scm`, not recorded |
 | `cross.core` | **the one core program**, three units: the C side raised (`:source {:crop :c :nodes "cross"}`, 284 ids), the boundary unit `cross` (2 worlds, 2 locks, 2 resources, 9 imports, 2 exports, 8 signatures), the Scheme side lowered (`:source {:crop :scheme :dump "cross"}`, 325 operations, 4 captures); 62,674 bytes of text, 26,141 encoded (CR6) |
 | `cross-adapters.core` | its adapter unit (8 adapters) |
-| `cross.out`, `cross.err` | the program's stdout (15 lines) and stderr (1 line), recorded from the composed run; its status is 255 |
+| `cross.out`, `cross.err` | the program's stdout (24 lines) and stderr (1 line), recorded from the composed run (re-recorded at 798c, the program grown); its status is 255 |
 
 **The runs** (`tools/boundrun cross CORE MODE`): the **core run** (`core`) loads the flat unit into CR3's evaluator
 (`corebound.OpenUnit`) and the Scheme unit into CR7's (`coremanaged.Load`, `Run`); the **composed run** (`composed`) is the two
-machines joined at the same boundary: `cross.nodes` on ci (`OpenNodes`) and `cross.scm` on si's evaluator (`scm.M.Eval`), its
-environment without the core run's switch (`env -u CORE_BOUND_CONTROL`). The two runs' stdout are compared apart from their
-stderr, and their statuses; `--facts` records the machines each side ran on and the count of what the core run left to a
-reference machine (a flat call on ci's node interpreter, a form on si's evaluator): any fallback makes the row not equal, whatever
-the output. The Scheme world's glue (in boundrun, as 685's) makes each import a control primitive of si's machine and answers each
-export by the Scheme procedure of its name, inside a `dynamic-wind` whose before refuses a re-entry (CR8-M2).
+machines joined at the same boundary: `cross.nodes` on ci (`OpenNodes`) and `cross.scm` on si's evaluator (`scm.M.Eval`). Every
+run of the sample has every `CORE_BOUND_*` unset (`env -u`), a control's own value alone set. Each run is judged against
+`cross.expect` (stdout and stderr apart, the status, the refused kinds) and against the record; `--facts` records the machines
+each side ran on, the forms si's compiler compiled during the run (`scm.Compiles`, measured), what the core run left to a reference
+machine (those forms, and the flat world opened on ci's node program), the kinds of the exits the boundary refused
+(`Boundary.Refused`), the handles live at the end and the locks held: any fallback makes the row not equal, whatever the output;
+`si-compiles` and `handles-live` must be 0. CR3's own control flow (calls, returns, setjmp) is ci's statement machinery
+(`coreflat`'s load builds ci's `SjBody` and `SjStmt`), not counted as a fallback. **The two runs are not independent**: they share
+corebound (handles, locks, `guard`, `crossing`), the generated adapters, the glue's trap-to-condition step, si's machine and
+primitives (`dynamic-wind`, handlers, conditions, the `Exception:` report) and ci's setjmp natives; their agreement shows CR3 and
+CR7 run as ci and si do, it cannot judge a refusal; `cross.expect` judges the refusals. The Scheme world's glue (in boundrun, as
+685's) makes each import a control primitive of si's machine and answers each export by the Scheme procedure of its name, inside a
+`dynamic-wind` whose before asks the runtime's `Entry` of the export's call whether control may come back (CR8-M2).
 
-**The run** (`bin/core-kernel bound-sample cross`, 2026-12-18 18:09:46 UTC, under 1 s whole; each run under 10 ms, 15.6 MB the
-core run's peak, 11.1 MB the composed run's):
+**The run** (`bin/core-kernel bound-sample cross`, at 798 2026-12-18 18:09:46 UTC, again at 798c; under 1 s whole; each run under
+10 ms, 15.6 MB the core run's peak, 11.1 MB the composed run's):
 
 | what | the core run (flat unit on CR3's evaluator; lowered unit on CR7's) | the composed run (ci; si's evaluator) |
 |---|---|---|
@@ -4376,39 +4385,48 @@ core run's peak, 11.1 MB the composed run's):
 | a raise in a callback handled outside C | `caught: bound.export scm_apply1: a non-local exit out of scheme's procedure would cross the flat world c's frames: refused` | the same |
 | a continuation's escape out of a callback | the same refusal | the same |
 | `c_bail`'s longjmp out of the callback to `c_try`'s setjmp | `caught: bound.import c_bail: a longjmp out of the flat world c's call would cross the frames of the world that called it: refused`, then `c_try` gives 42 | the same |
+| 798c: an escape out of a wind inside the callback, caught inside a wind outside `c_map_sum` | `outer in`, `inner in`, `inner out` (the inner extent left as control reaches the export), the refusal, `outer out`, `stayed` | the same |
+| 798c: inside `scm_report`, `acc` (lent to `c_acc_report`'s call) dropped; `acc2` (lent to none) dropped | `caught: bound.handle :drop acc: own handle 1 (acc) dropped while lent to a call in flight`; `caught: bound.handle :drop acc: acquires lock c/thread, already held`; then 1122 (the borrow reads the live acc) | the same |
 | the own acc dropped (`drop_acc`: C's `c_acc_free` once), used, dropped again | `own handle 1 (acc) used after it was freed`, `own handle 1 (acc) freed twice` | the same |
 | a continuation captured inside a callback, re-entered after `c_map_sum` returned | 6, then on stderr `Exception: bound.export scm_apply1: a continuation captured under the flat world c's frames re-entered after its call returned: refused`, status 255 | the same |
-| fallbacks, handles live at the end, locks held | 0; 0; `[scheme/machine]` | (the reference); 0; `[scheme/machine]` |
+| fallbacks, si's compiled forms, refused kinds, handles live at the end, locks held | 0; 0; `escape escape longjmp escape reentry`; 0; `[scheme/machine]` | (the reference); 38; the same; 0; `[scheme/machine]` |
 
-stdout 15 lines and stderr 1 line, each equal apart to the other run's and to `cross.out`, `cross.err`, byte for byte.
+stdout 24 lines and stderr 1 line, each equal apart to `cross.expect`'s, to the other run's and to `cross.out`, `cross.err`, byte
+for byte.
 
-**The controls, each found** (before: the refusal off, as the 685 runtime had it; after: on):
+**The controls, each found** (before: the refusal off; after: on):
 
 | control | its check | before (refusal off) | after |
 |---|---|---|---|
-| an exit crossing unrefused: `CORE_BOUND_CONTROL=pass-escape` (`corebound.ControlPassEscape`) | the comparison with the composed run | the raise's handler and the escape cross C's frames: `caught: a raise without a message`, `escaped` | refused (the table's two lines) |
-| a longjmp crossing unrefused: `pass-longjmp` (`ControlPassLongjmp`) | the comparison | the longjmp leaves `c_bail`'s call into si's frames, which the export then refuses as a non-local exit; the program ends there (status 255) | refused at `c_bail` |
-| a re-entry unrefused: `pass-reentry` (the glue's before) | the comparison | the value 100 delivered as `c_map_sum`'s result, C's frames skipped: `100`, `not reached`, status 0 | refused, status 255 |
-| a side left to its reference machine: `fallback-c` (the node program on ci), `fallback-scheme` (the forms on si's evaluator) | the facts | 1, 33 left to a reference machine: the row not equal though the output is the same | 0 |
+| an exit crossing unrefused: `CORE_BOUND_CONTROL=pass-escape` (the driver adds si's escape to `Boundary.Ends`) | `cross.expect` (not the composed run: it shares the refusal) | the raise's handler and the escapes cross C's frames: the refusal lines gone, refused kinds `longjmp reentry` | refused (the table's lines) |
+| a longjmp crossing unrefused: `pass-longjmp` (the driver sets `Boundary.Longjmps` nil) | `cross.expect` | the longjmp leaves `c_bail`'s call into si's frames and out of the export, where it is no escape: an internal failure, status 70 | refused at `c_bail` |
+| a re-entry unrefused: `pass-reentry` (the glue's before skips `Entry.Reenter`) | `cross.expect` | the value 100 delivered as `c_map_sum`'s result, C's frames skipped: `100`, `not reached`, status 0 | refused, status 255 |
+| 798c: the managed world failing as it delivers an escape: `crash-escape` (the glue turns si's escape into a Go error as it leaves the procedure) | `cross.expect`, and status 70 with `internal failure` on stderr | at 798 every such panic became the refusal: output, stderr and status the record's (the review's injected CR7 crash, H1) | an internal failure, status 70, refused kinds `none`: never the refusal |
+| a side left to its reference machine: `fallback-c` (the node program on ci), `fallback-scheme` (the forms on si's evaluator) | the facts | 1, 38 left to a reference machine: the row not equal though the output is the same | 0 |
 | a handle crossing the wrong way: C sends a procedure's borrow back as an acc (`c_report_wrong`) | the runtime (`LendFlat`) | (none before: an export took no flat borrow) | `bound.export scm_report: the flat world passed 0x8000000300000001 as a borrow of acc: no live own handle of acc holds it` |
 | a nested import outside a callback; a top-level import inside one | the runtime's locks | | `called without lock c/thread held`; `acquires lock c/thread, already held` |
+| 798c: `c_bail` with no `c_try` in flight (a longjmp to a returned frame) | the runtime | the crossing message | `a longjmp to a frame that returned (no call of the flat world c's is live outside this one): refused` |
+| 798c: an address adopted twice; an undeclared resource adopted; `0x10` adopted | the runtime (`Adopt`) | each adopted | `which own handle 1 holds already`; `nope is no flat resource of the boundary`; `its 16 bytes are not the flat world's memory` |
+| 798c: a drop with no lock held | the runtime (`Drop_acc`'s locks) | the drop ran C | `bound.handle :drop acc: called without lock scheme/machine held` |
+| 798c: a flat resource without `:locks` | `bound` | | `a flat resource's drop enters its world: it needs :locks, as an import's` |
 | a wrong adapter: `c_acc_new`'s `:adapter imp_s64__s64` | `bin/core-kernel bound` | | `its :adapter is imp_s64__s64, its signature's imp_s64__oacc` |
 | the wrong way, statically: `c_acc_new` giving `(own "proc")` | `bound` | | `(own "proc") as an import's result: proc is a resource of the managed world scheme, which the flat world cannot hand out (a handle crossing the wrong way)` |
 | a borrow as an import's result; an own handle as an export's parameter | `bound` | | `a borrow lives for the call that lent it, which has returned`; `(own "acc") as an export's parameter: not lowered at this stage` |
 | a stale lowering: `cross.dump`'s constant 41 changed | `bound` | | its lowering is not `cross.core`'s Scheme unit |
 
-In each pass-* control the core run and the composed run still agree with each other: CR7's evaluator escapes, refuses and
-re-enters across si's barriers as si's evaluator does.
+In each pass-* control the core run and the composed run still agree with each other (both run the same corebound and glue): the
+controls are judged against `cross.expect`, never against the composed run.
 
-**Operations, attributes and names added.** Dialect `bound` at version 4 (`test/core/dialects.edn`, inside its `:versions`):
+**Operations, attributes and names added.** Dialect `bound` at version 4 (`test/core/dialects.edn`, inside its `:versions`; 5 at
+798c, below):
 - `bound.world`: `:side` (a managed world's source, its crop's forms) and `:dump` (its dumper's text, lowered into the program's
   last unit); `:keep` now also for a managed world;
 - `bound.handle`: `:op :adopt` (an own handle of the flat resource an import's `(own R)` result hands over); `:op :lend` of a
   flat resource in an export's adapter (an export's `(borrow R)` parameter);
 - `bound.foreign-call`: its doc states the refusals (no new attribute).
 The runtime (`go/arbace/corebound/bound.ae`): `World.Adopt`, `Boundary.LendFlat`, `World.Export` (the generated `X_F` now
-installs through it) and `crossing`, `Boundary.Ends`, `FlatResource` with the resource's size, the guard's longjmp refusal,
-`ControlPassEscape`, `ControlPassLongjmp`. The generator (`arbace/kernel/bound.ae`): `(own R)` import results and flat `(borrow R)`
+installs through it) and `crossing`, `Boundary.Ends`, `FlatResource` with the resource's size, the guard's longjmp refusal (798c:
+`ControlPassEscape` and `ControlPassLongjmp` removed, §20.12.1). The generator (`arbace/kernel/bound.ae`): `(own R)` import results and flat `(borrow R)`
 export parameters lowered, `Drop_R` per flat resource, the program `cross`, a managed side lowered from its dump (`lower-side`)
 and judged by CR7's judge, five controls. si (`go/arbace/scm/aot.ae`): `M.DumpCore`, core forms dumped without psyntax. The
 driver: `boundrun cross`, `boundrun dump-side`; `bin/core-kernel bound-dump`; `bin/lib/core/bound-build` holds coremanaged.
@@ -4421,11 +4439,16 @@ and mixed, mixed's `scm_apply1` now installed through `Export`), `bound-sample c
 **The gate step, designed, not added** (CR8-M8): `{:name core-bound-cross :mem-gib 1 :phase :full :cmd "bin/core-kernel
 bound-sample cross" :hosts [:stage0 :go] :inputs [core-bound's inputs]}`, after `core-bound` (which builds boundrun and whose check
 already holds cross.core: its `:inputs` gain `go/arbace/coremanaged*`, `test/core/managed.edn` and `test/core/control.edn`, since
-the build and the check now read them); `:summary ["^core.bound|^   FAIL" 14]`. Measured here: under 1 s once boundrun is built.
+the build and the check now read them; 798c: also `test/core/cstruct.edn` and `test/core/cr11.edn`, which CR7's judge reads, and
+ci's builder for the `sources` part); `:summary ["^core.bound|^   FAIL" 22]`. Measured here: under 1 s once boundrun is built.
+Until it is added, `core-bound`'s default parts hold `sources` (798c, review M6): `cross.c` built again by ci's builder against
+`cross.nodes`, `cross.scm` dumped again against `cross.dump`, so an edit of either fails the step (`bound` holds `cross.core` to
+both).
 
 **For the main host (x86_64)**: `bin/core-kernel bound && bin/core-kernel bound-sample && bin/core-kernel bound-sample cross`;
 the Scheme crop's and CR7's steps that key on `go/arbace/scm` (si's light driver and checks, `bin/core-kernel managed-sample`,
-`scheme`): `DumpCore` is a method added, nothing of si's running changed; the essential gate.
+`scheme`): `DumpCore`, `IsEscape`, `EndsProgram` and the `Compiles` counter are added, nothing of si's running changed; the
+essential gate.
 
 **Not yet**: a world of more than one thread; the aggregates; an import's `string`, `bytes` or borrow result; an export's `own`
 parameter; a raise carried across C (CR8-M2 (b)) as a declared opt-in.
@@ -4441,14 +4464,21 @@ parameter; a raise carried across C (CR8-M2 (b)) as a declared opt-in.
 
 **DECISION CR8-M2: a managed world's non-local exit at an export (an escape out of a callback through C's frames; a re-entry into
 them after they returned).**
-- (a) **Refused by name**: a panic leaving the export's procedure other than the boundary's trap, the flat world's exit or fault,
-  or the program's end (si's `exit`, a raise no handler takes: `Boundary.Ends`) is the trap `bound.export F: a non-local exit out
-  of W's procedure would cross the flat world C's frames: refused`; it passes C's frames (abandoned, their stack restored, as every
-  trap's since 685) to the import that entered them, where it reaches Scheme as a condition (CR8-M4). A re-entry is refused by the
-  export's wind's before, in the dynamic environment it would re-enter (R6RS 11.15), where only that environment's handlers are:
-  the program here ends with it.
-- (b) Carried: the same condition raised again at the import, C's frames abandoned silently (Lua's `lua_error`, C++ exceptions
-  through C compiled with `-fexceptions`): C's invariants half-updated, unseen.
+- (a) **Refused by name**: a panic leaving the export's procedure that the managed world's recognizer `Boundary.Escapes` (si's
+  `scm.IsEscape`, set by the generated constructor for a Scheme world) says is its non-local exit is the trap `bound.export F: a
+  non-local exit out of W's procedure would cross the flat world C's frames: refused` (kind `escape`); the boundary's trap, the
+  flat world's exit or fault and the program's end (`Boundary.Ends`: si's `exit`, a raise no handler takes; `scm.EndsProgram`)
+  pass unchanged; **any other panic is an internal failure** (`corebound.Internal`: the run fails, status 70, never a trap or a
+  condition; 798c, review H1). The refusal passes C's frames (abandoned, their stack restored, as every trap's since 685) to the
+  import that entered them. **The Scheme extents between the escape's point and the export are left first** (798c, review M1,
+  carried as recommended and listed for the user): their after thunks run, innermost first, as control reaches the export, then
+  the refusal is raised at the import as a condition (CR8-M4); no extent beyond the export runs then (the glue winds the machine
+  from the escape's wind list to the import's, `scm.M.WindTo`). A re-entry is refused by the runtime (`Boundary.Entry`, its
+  `Reenter`: kind `reentry`), asked by the export's wind's before, in the dynamic environment it would re-enter (R6RS 11.15), where
+  only that environment's handlers are: the program here ends with it.
+- (b) Carried: the same condition raised again at the import, C's frames abandoned as in (a): what differs from (a) is the
+  condition's identity (the program's own raise, its handler unaware C was between), not C's state, which (a) abandons too (798c,
+  review L5) (Lua's `lua_error`, C++ exceptions through C compiled with `-fexceptions`).
 - (c) JNI's pending exception: the export returns 0 to C, the condition raised when the import returns; C runs on a made-up
   result.
 - (d) The component model's trap: the instance poisoned, no later call into it.
@@ -4456,8 +4486,11 @@ them after they returned).**
 
 **DECISION CR8-M3: a flat world's longjmp across the managed world's frames.**
 - (a) **Refused at the import whose call it leaves**: `bound.import F: a longjmp out of the flat world C's call would cross the
-  frames of the world that called it: refused`; a setjmp and longjmp within one call are untouched. ci's longjmp is a panic of an
-  unexported type, recognized by its type's name.
+  frames of the world that called it: refused` (kind `longjmp`); out of the outermost call of the flat world (no call of its live
+  outside), `a longjmp to a frame that returned`, ci's own word (798c, review L2); a setjmp and longjmp within one call are
+  untouched. ci's longjmp is a panic of an unexported type, recognized by its type's package path and name (`reflect`: exactly
+  `*arbace/ci.longjmpPanic`, 798c; 798 matched a `%T` suffix), `Boundary.Longjmps`; a longjmp the guard did not recognize leaves
+  the managed world's procedure as an internal failure, never silently.
 - (b) The same refusal, recognized by an exported predicate of ci's (`ci.IsLongjmp`): exact, but a change to the C crop's
   runtime and its keys.
 - (c) Defined: the managed frames abandoned (si's barrier popped, Scheme's winds not run) and the longjmp landing.
@@ -4483,21 +4516,91 @@ them after they returned).**
 
 **DECISION CR8-M7: the composed reference.**
 - (a) **The same boundary between ci and si's evaluator**, the runs differing only in the machines; stdout and stderr apart,
-  the status, the fallbacks counted.
-- (b) Native C (gcc) and Chez joined by their FFI: host toolchains at check time (not allowed), and a longjmp through Chez's
-  frames is undefined there.
-- *Recommended: (a).* Built.
+  the status, the fallbacks counted. Not independent of what it judges (798c, review H3): it shares corebound, the adapters, the
+  glue and si's machine, so the refusals are judged by the hand-written `cross.expect`, each line with its cause.
+- (b) Native C (gcc) and Chez joined by their FFI at check time: host toolchains at check time (not allowed), and a longjmp
+  through Chez's frames is undefined there.
+- (c) **For the user (798c): an independent reference in the oracle tier** (gcc and Chez at their pins, by hand, never at check
+  time): the C side compiled by gcc, the Scheme side on Chez, joined by Chez's `foreign-procedure` and `foreign-callable`, the
+  program's lines that do not depend on a refusal recorded against `cross.expect`'s; the refusals have no counterpart there
+  (Chez crosses C's frames unchecked), so they stay the expectation's. Designed, not built.
+- *Recommended: (a) with `cross.expect`, (c) as the user decides.* Built: (a) and the expectation.
 
 **DECISION CR8-M8: the run in the gate.**
 - (a) **Its own step, `core-bound-cross` (`:full`)**, designed above, not added.
 - (b) In `core-bound`'s default parts (`bound-sample` with no argument).
 - *Recommended: (a).*
 
+**DECISION CR8-M10 (798c): a flat resource's drop.**
+- (a) **Entered as an import is**: the resource declares `:locks` (`bound.resource`, as an import's; the generator refuses a flat
+  resource without them), `Drop_R` checks the handle first (`Droppable`: live, an own handle, lent to no call in flight), then
+  takes the locks and runs the `:drop` inside a call (`Enter`, `Leave`). cross's `acc` declares the top-level import's locks, so a
+  drop inside a callback is refused by the C thread's lock; one of a handle lent to the call in flight by the lend count before.
+- (b) A drop's locks derived from its world's imports: they differ (cross: two shapes; bzip2: two), so a rule would pick one.
+- (c) A drop that takes the C thread when it is free and nests when it is held: a lock event the dialect lacks.
+- *Recommended: (a).* Built; dialect `bound` version 5.
+
+**DECISION CR8-M11 (798c): an own handle lent to a call.**
+- (a) **A lend count on the own cell**: raised by an import's `:get` of an own handle (`Addr`, `Obj`) and by an export's flat
+  borrow (`LendFlat`) for the call in flight, lowered when it returns (`Leave`); a drop while it is non-zero is the trap (the
+  component model's `resource.drop` with lends outstanding).
+- (b) Borrows only checked at their use: the drop frees what the call still reads (798's use after free, review H2).
+- *Recommended: (a).* Built.
+
 **DECISION CR8-M9: an import called back inside an export (C → Scheme → C).**
 - (a) **Declared per import**: `:held ["scheme/machine" "c/thread"]` and no events (the C thread re-entered), so the runtime
   refuses such an import outside a callback and a top-level import inside one.
 - (b) A re-entrant `c/thread`: any import anywhere, the context undeclared.
 - *Recommended: (a).* Built.
+
+### 20.12.1 The review's fixes (queue 798c)
+
+The non-author review of 798 (2026-12-18; its probes on the VM) found the row could be fooled: a crash of CR7 inside a callback
+printed the expected refusal, a drop while lent read freed memory unrefused, and both runs shared the code that refused. Fixed on
+`cr8-mixed-798-1218` (the VM, arm64, stage 0, `ulimit -v` 8 GiB, GOMEMLIMIT 6 GiB, GOMAXPROCS 4). Each fix's control fails before
+and passes after:
+
+| item | the fix | its control: before (798) | after |
+|---|---|---|---|
+| H1 | `crossing` refuses only what `Boundary.Escapes` recognizes (si's escape, `scm.IsEscape`, set by the generated constructor); any other panic out of an export's procedure is `corebound.Internal`, which boundrun ends with status 70; the refused kinds recorded (`Boundary.Refused`, the facts' `refused`) and judged in both runs | the review's CR7 crash injected where `(out 'escaped)` is delivered: stdout, stderr and status 255 the record's, 0 fallbacks; `crash-escape` (the glue fails as an escape leaves): not present | the same injection (a copy of the module, `coremanaged/run.go` patched): `boundrun: internal failure: ... review probe: CR7 crashed delivering ...`, status 70, 9 lines, refused `escape`; `crash-escape`: status 70, refused `none`, found |
+| H2 | a lend count on the own cell (`Addr`, `Obj`, `LendFlat` raise it for the call in flight, `Leave` lowers it); `Droppable`, `Drop` trap while it is non-zero (CR8-M11) | the new program on 798's binary: the drop inside `scm_report` ran (`#<void>`), `c_acc_report` gave `-8` (C read the freed acc), both runs alike | `own handle 1 (acc) dropped while lent to a call in flight`, then 1122 |
+| H3 | `cross.expect`, hand-written, each line with its cause; every run judged against it; SPEC's "its check" column and bound-sample's message name the expectation, not the composed run; the program grown to exercise H2, M1 and M2 | the composed run judged the controls, and shared the refusals | the expectation judges; an independent reference listed for the user (CR8-M7 (c)) |
+| the caller's switch | every `CORE_BOUND_*` unset for every run of bound-sample (`env -u`), a control's own value alone set; `handles-live 0` judged in the main row | `CORE_BOUND_CONTROL=pass-longjmp bin/core-kernel bound-sample cross`: the eighth run's leak check a false FAIL; `fallback-c`, `fallback-scheme`: the leak check moved to the reference machines | both settings (and `fallback-scheme`): every line of the sample as with none |
+| M1 | the glue leaves the extents a refused exit left before raising the condition (`leave`: `scm.M.WindTo` from the escape's wind list to the import's, on a nested run); none beyond the export runs (CR8-M2 (a)) | the new program on 798's binary: `inner out` missing | `outer in`, `inner in`, `inner out`, the refusal, `outer out`, `stayed` |
+| M2 | a flat resource declares `:locks` (`bound.resource`, dialect `bound` 5); `Drop_R` checks the handle, takes them, and runs the drop inside a call (CR8-M10) | `Drop_acc` with no lock held ran C (probe P3); inside a callback a drop re-entered C | `drop-no-lock`: `called without lock scheme/machine held`; in the program, `acquires lock c/thread, already held`; static `cross-drop-locks` |
+| M3 | `Adopt` refuses an undeclared resource, an address a live own handle holds, and one the flat world does not map | probe P2: each adopted | `adopt-held`, `adopt-undeclared`, `adopt-unmapped` refused |
+| M4 | the re-entry refusal moved into corebound (`Boundary.Entry`, `Entry.Reenter`, kind `reentry`), the glue's wind asking it; `Ends` and `Escapes` set by the generated constructor of a unit with a Scheme world (`scm.EndsProgram`, `scm.IsEscape`) | the refusal and `Ends` were boundrun's alone | the generated `NewCross`, `NewMixed` set them; the record's last line from the runtime |
+| M5 | core-bound's `:inputs` gain `test/core/cstruct.edn`, `test/core/cr11.edn` (and ci's builder, for M6) | an edit to either did not rerun CR7's judge of `cross.dump` | keyed |
+| M6 | `bound-sample`'s default parts hold `sources` (run by `core-bound`) | `cross.scm` or `cross.c` edited: everything passed | an edited `cross.scm`: its dump differs; an edited `cross.c` (`start + 1`): its node program differs; each the part's FAIL |
+| M7 | `scm.Compiles` counts si's compiles; the facts' `si-compiles`, `fallbacks` measured from it (and the flat world on ci); the core row requires 0 | `fallbacks` the driver's choice | core 0, composed 38, `fallback-scheme` 38 |
+| L1 | `fromScheme`'s wrong type is `scm.Violation(CondAssertion, ...)` | at top level the driver crashed, rc 2 (`p6top.scm`) | `caught: a *scm.String is no s64` (top level); inside a callback a condition, its handler's escape refused |
+| L2 | the longjmp told by its type's package path and name (`reflect`), `Boundary.Longjmps`; out of the outermost call `a longjmp to a frame that returned` | a `%T` suffix; probe P8 got the crossing message | `longjmp-dead` refused with ci's word; an unrecognized longjmp is an internal failure (`pass-longjmp`: status 70) |
+| L3 | the adapter units in `bound`'s CR6 round trip | not round-tripped | 3 rows more (32 judged) |
+| L4 | `bound-dump`'s help says it dumps cross's side | "each program" | |
+| L5 | CR8-M2 (b)'s text: the condition's identity differs, not C's state | | |
+| L6 | `ControlPassEscape`, `ControlPassLongjmp` removed; the negative controls change the boundary's recognizers in the driver | exported mutable switches | none in the runtime |
+| L7 | not touched: `cr8-b2-688-1217` (pybz2) calls the two-argument `FlatResource` and edits `corebound/bound.ae`, `SPEC.md`, `steps.edn`; regenerate on merge (its bzip2 resource now also needs `:locks`) | | |
+
+**The record's new lines** (`cross.out` re-recorded from the composed run, 15 to 24 lines; `cross.err` unchanged; both equal to
+`cross.expect`'s): `outer in`, `inner in`, `inner out`, the escape's refusal, `outer out`, `stayed`; `caught: bound.handle :drop
+acc: own handle 1 (acc) dropped while lent to a call in flight`; `caught: bound.handle :drop acc: acquires lock c/thread, already
+held`; `1122`. The facts: `refused escape escape longjmp escape reentry` in both runs.
+
+**Dialect** `bound` version 5 (`test/core/dialects.edn`, appended inside `:versions`): `bound.resource`'s `:locks` (a flat
+resource's drop), `bound.handle`'s lend of an own handle to a call, `bound.foreign-call`'s extents left and internal failure in
+their docs.
+
+**The core's checks after** (2026-12-18 18:55:20-18:57:08 UTC), all green: `check` (14 samples, 2 pairs, 46 controls), `enc` (80),
+`units` (12), `c-sample` (20), `flat-sample` (5), `attach check` (18), `bound` (32 judged), `bound-sample` (bzip2, mixed, sources),
+`bound-sample cross` (18 ok lines), `control` (11), `scheme-sample` (11), `managed-sample` (10),
+`BOUND_VIA=clib,unit,nodes bound-sample bzip2`.
+
+**For the main host (x86_64)**: as §20.12 (`bin/core-kernel bound && bin/core-kernel bound-sample && bin/core-kernel bound-sample
+cross`), the steps keyed on `go/arbace/scm` and the essential gate; the merge with `cr8-b2-688-1217` regenerates the adapters
+(L7).
+
+**For the user**: CR8-M2 (a)'s extents left up to the export (M1, carried as recommended); CR8-M7 (c), an independent gcc + Chez
+reference in the oracle tier.
 
 ## 21. CR9: Clojure onto the core (the pilot, queue 693; phase 2, queue 697; the Go-forms twin, queue 700; phase 3, queue 705; phase 4, queue 733)
 
