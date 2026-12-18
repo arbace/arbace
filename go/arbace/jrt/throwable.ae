@@ -778,13 +778,32 @@ traces.\n"
       (aset (.-A a) i (frameElement (.-cls f) (.-method f) (.-file f) (conv int32 (.-line f)))))
     a))
 
+(go/var ^{:tag (slice string)
+          :doc "coreNamespaces are the core's namespaces whose evaluated fns lie between two Java frames at core
+(doc/core/SPEC.md §24.16, CR9b-45): arbace.kernel.java's world (a Java unit's call, new and loads) and
+arbace.kernel.corejrt's evaluator (the unit's body). A closed list, not the prefix arbace.kernel.: a user's namespace
+of that name between two Java frames is the program's and stays (review 802's L1); the cut begins at the first of
+them below a Java frame, and these two are the only ones the core's call of a Java method enters first.\n"}
+  coreNamespaces (lit (slice string) "arbace.kernel.java" "arbace.kernel.corejrt"))
+
 (go/func isCoreFrame
   "isCoreFrame: whether a frame is the core's own (doc/core/SPEC.md §24, CR9b-45): an evaluated frame of a class of
-arbace.kernel's namespaces (cls: arbace.kernel.corejrt's evaluator, arbace.kernel.java's world), or a Go frame of the
-core's twin, the package arbace/corejrt (fn). The core runs a Java unit's method as interp's Meth with that machinery
-for its body, so its frames lie between two Java frames.\n"
+coreNamespaces (cls: the namespace, or a fn of it, NS$NAME), or a Go frame of the core's twin, the package
+arbace/corejrt (fn). The core runs a Java unit's method as interp's Meth with that machinery for its body, so its
+frames lie between two Java frames.\n"
   ^bool [^string fn ^string cls]
-  (or (strings/HasPrefix cls "arbace.kernel.") (strings/HasPrefix fn "arbace/corejrt.")))
+  (when (strings/HasPrefix fn "arbace/corejrt.")
+    (return true))
+  (range [_ ns coreNamespaces]
+    (when (or (== cls ns) (strings/HasPrefix cls (+ ns "$")))
+      (return true)))
+  (return false))
+
+(go/func isWorldFn
+  "isWorldFn: whether an evaluated frame's class is a fn of arbace.kernel.java's world (world-call, world-new, ...): its
+interop is the core's call of a Java method for a Java unit, the reflective call above it the program's own (CR9b-45).\n"
+  ^bool [^string cls]
+  (return (strings/HasPrefix cls "arbace.kernel.java$world_")))
 
 (go/func interopPop
   "interopPop is fs after an evaluator's interop (isEvalInterop): compiled code calls the method directly, so the
@@ -807,7 +826,7 @@ main(String[]) entered from outside the interpreter (a launch: the JVM's launche
 frames (isCoreFrame) not shown where Java frames lie on both sides of them: from the first of them after a
 Java frame (or after the top) to the next interpreted Java frame, every frame is the core's call of a Java
 method and is dropped (CR9b-45), the frames before that first one (a method the Java code called, the program's
-reflective call the core's interop made) kept; with no interpreted Java frame after them they stay (the core's
+reflective call the world's interop made) kept; with no interpreted Java frame after them they stay (the core's
 Clojure units). walk: StackWalker's frames (every frame's class looked up, the hidden ones and one frame a
 reflective call marked, the top's exception frames kept).\n"
   ^{:tag (slice jframe)} [^{:tag (slice runtime/Frame)} raw ^{:tag (* RefArray)} evals ^{:tag (slice GoiFrame)} goi
@@ -840,11 +859,12 @@ reflective call marked, the top's exception frames kept).\n"
           (let [(values e ok) (assert (* StackTraceElement) (aget ev 0))]
             (when (and ok (!= e nil) (!= (.-declaringClass e) nil))
               (set! ecls (.String (.-declaringClass e))))))
-        ;; the interop's evaluated fn (or the first frame past the evaluator's own): the core's call of a Java method keeps
-        ;; the reflective call above it (the program's m.invoke(...): HiddenFrames, t04613), another pops it
+        ;; the interop's evaluated fn (or the first frame past the evaluator's own): the world's call of a Java method
+        ;; (isWorldFn) keeps the reflective call above it (the program's m.invoke(...): HiddenFrames, t04613), another
+        ;; pops it, the core's own reflective call among them (corejrt.ae's invoke-method: review 802's M1)
         (when (and pend (or (isEvalCall (.-Function fr)) (not (isEvalInternal (.-Function fr)))))
           (set! pend false)
-          (when (not (isCoreFrame (.-Function fr) ecls))
+          (when (not (isWorldFn ecls))
             (set! (values fs stop) (interopPop fs))
             (when stop
               (break))))
