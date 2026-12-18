@@ -523,14 +523,16 @@ fail_source() {
 # (rotation_note's fail: a run of its slice that failed, its files into the subset), since the producer's own run,
 # which judges nothing (Java's levels' --save), passed
 judge_note() {
-  local n=$1 j=$logs/rotation/$1.judges re as p
+  local n=$1 j=$logs/rotation/$1.judges re as p ids
   [ -f "$j" ] && [ -f "$logs/$n.log" ] || return 0
   re=$(awk -F'\t' '$1 == "failed-re" {print $2}' "$j") as=$(awk -F'\t' '$1 == "failed-as" {print $2}' "$j"); as=${as:-\\1}
   [ -n "$re" ] || return 0
   local src; src=$(fail_source "$n")
   for p in $(awk -F'\t' '$1 == "producer" {print $2}' "$j"); do
     [ -f "$logs/rotation/$p.rot" ] || continue
-    sed -nE "s"$'\001'"$re"$'\001'"$as"$'\001''p' "$src" | grep -qFxf "$logs/rotation/$p.list" || continue
+    # the ids captured first (734: sed | grep -q under pipefail lost the match once sed wrote again after it)
+    ids=$(sed -nE "s"$'\001'"$re"$'\001'"$as"$'\001''p' "$src") || continue
+    [ -n "$ids" ] && grep -qFxf "$logs/rotation/$p.list" <<< "$ids" || continue
     rotation_note "$p" fail "$src" "$re" "$as"
     echo "   $n: failed ids of $p's list noted as its failure (judge_note)" >> "$logs/$n.log"
   done
