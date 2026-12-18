@@ -16,7 +16,9 @@
   -main judge ROOT LIST OUT     every input of LIST (lines CROP TAB ID TAB PATH [TAB FILE]) lowered and judged: OUT's rows (CROP
                                 ID VERDICT UNITS AEB TEXT MS DETAIL), OUT.keys (CROP NAME BY-NAME-KEY FORMS-KEY a unit), the
                                 totals a crop on stdout
-  -main edit ROOT CROP ID A B   inputs A and B (B one edit of A) lowered and split: the units whose by-name key moved"
+  -main edit ROOT CROP ID A B [FILE]
+                                inputs A and B (B one edit of A) lowered and split: the units whose by-name key moved, the
+                                new and the gone (FILE, Go's package file: relative, under A and B; under A, rebased under B)"
   (:require [arbace.kernel :as k]
             [arbace.kernel.c :as kc]
             [arbace.kernel.enc :as enc]
@@ -597,13 +599,45 @@
   (let [{:keys [units] lu :link} (split (canonical u))]
     (into {} (map (fn [x e] [(:name e) (enc/hex (:key e))]) (conj units lu) (:entries (aeb reg units lu))))))
 
+(defn program-keys
+  "The by-name keys of the units an input lowered to ([[ID UNIT] ...], lower-input's): {[ID NAME] KEY}, a program's link
+  under [ID [:link]], its counters' unit under [ID counters-name]."
+  [reg lowered]
+  (into {} (for [[mid u] lowered :when (map? u) [nm kk] (unit-keys reg u)] [[mid nm] kk])))
+
 (defn moved
-  "The units whose by-name key differs between two programs' units (one edit apart): {:units N :moved [NAME ...] :link
-  MOVED?}, a unit only in one of them moved."
+  "Two inputs' program-keys (one edit apart), the units' names apart from the links and the counters' units: {:units N (B's)
+  :moved [[ID NAME] ...] (in both, another key) :new [...] (in B alone) :gone [...] (in A alone) :link MOVED? :counters
+  MOVED?} (review 757 L3: a renamed unit counted twice, \"67 of 34\")."
   [ka kb]
-  (let [nms (into (sorted-set-by #(compare (k/pr-data %1) (k/pr-data %2))) (concat (keys ka) (keys kb)))
-        mv (vec (for [n nms :when (not= (get ka n) (get kb n))] n))]
-    {:units (dec (count (keys kb))) :moved (vec (remove #{[:link]} mv)) :link (boolean (some #{[:link]} mv))}))
+  (let [own? #(contains? #{[:link] counters-name} (second %))
+        srt #(vec (sort-by k/pr-data %))
+        diff? (fn [n] (not= (get ka n) (get kb n)))]
+    {:units (count (remove own? (keys kb)))
+     :moved (srt (for [n (keys kb) :when (and (not (own? n)) (contains? ka n) (diff? n))] n))
+     :new (srt (for [n (keys kb) :when (and (not (own? n)) (not (contains? ka n)))] n))
+     :gone (srt (for [n (keys ka) :when (and (not (own? n)) (not (contains? kb n)))] n))
+     :link (boolean (some #(and (= [:link] (second %)) (diff? %)) (concat (keys ka) (keys kb))))
+     :counters (boolean (some #(and (= counters-name (second %)) (diff? %)) (concat (keys ka) (keys kb))))}))
+
+(defn moved-text
+  "moved's result as a line: N moved, N new, N gone of N units by name, the names (ID apart when the input is one program)."
+  [{:keys [units moved new gone link counters]}]
+  (let [one? (>= 1 (count (distinct (map first (concat moved new gone)))))
+        nm #(k/pr-data (if one? (second %) %))
+        nms #(str "[" (str/join " " (map nm %)) "]")]
+    (str (count moved) " moved, " (count new) " new, " (count gone) " gone of " units " units by name"
+         (when (seq moved) (str " " (nms moved))) (when (seq new) (str "; new " (nms new)))
+         (when (seq gone) (str "; gone " (nms gone))) (when link ", the link too") (when counters ", the counters' unit too"))))
+
+(defn rebase-file
+  "FILE as input B takes it when input A takes it as FILE (review 757 M6): relative, under each; under A, the same place
+  under B; else the same file."
+  [^String a ^String b ^String file]
+  (cond (nil? file) [nil nil]
+        (not (.isAbsolute (File. file))) [(str a "/" file) (str b "/" file)]
+        (.startsWith file (str a "/")) [file (str b (subs file (count a)))]
+        :else [file file]))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the crops' inputs, lowered as their judges lower them
@@ -672,6 +706,10 @@
 
 (def ^:dynamic *say* println)
 
+(defn- rm-tree [^File f]
+  (when (.isDirectory f) (doseq [^File c (.listFiles f)] (rm-tree c)))
+  (.delete f))
+
 (defn- copy-tree [^File from ^File to]
   (if (.isDirectory from)
     (doseq [^File f (.listFiles from)] (copy-tree f (File. to (.getName f))))
@@ -679,9 +717,10 @@
 
 (defn- edit-input
   "The input with one edit, under the work's directory: [PATH FILE] as lower-input takes them. A directory input (Go's forms)
-  is copied whole; Clojure's source root gets the edited file alone."
+  is copied whole; Clojure's source root gets the edited file alone. The directory is emptied first (review 757 L6)."
   [crop ^String path ^String file [a b rel] ^String work]
   (let [d (File. work ^String crop)]
+    (rm-tree d)
     (cond
       (nil? rel) (let [out (File. d (.getName (File. path)))] (.mkdirs d) (spit out (swap1 (slurp path) a b)) [(str out) file])
       :else (let [src (File. path)]
@@ -689,7 +728,7 @@
               (let [f (File. d ^String rel)]
                 (.mkdirs (.getParentFile f))
                 (spit f (swap1 (slurp (File. src ^String rel)) a b))
-                [(str d) (when file (str/replace file path (str d)))])))))
+                [(str d) (second (rebase-file path (str d) file))])))))
 
 (defn check-sample
   "The samples judged per unit, the controls, the crop dialects' controls, one edit a sample: [[KIND NAME OK DETAIL] ...]."
@@ -709,17 +748,12 @@
                      (if (= v :pass) (str (:units st) " units, " (:aeb st) " bytes of .aeb for " (:text st) " of units' text; dialects " (pr-str (mapv first ds))) why)]))))
         (when edit
           (let [[p2 f2] (edit-input crop path file edit work)
-                lowered2 (lower-input root crop id p2 f2)
-                ks (fn [us] (into {} (for [[mid u] us :when (map? u) [nm kk] (unit-keys reg u)] [(cond (= nm [:link]) [:link mid] (= nm counters-name) [:counters mid] :else [mid nm]) kk])))]
+                lowered2 (lower-input root crop id p2 f2)]
             (if-let [bad (first (filter (comp vector? second) lowered2))]
               (add! [:edit (str crop " " id) false (str "the edited input not lowered: " (second (second bad)))])
-              (let [ka (ks lowered) kb (ks lowered2)
-                    own? #(#{:link :counters} (first %))
-                    mv (vec (for [n (into (set (keys ka)) (keys kb)) :when (and (not (own? n)) (not= (get ka n) (get kb n)))] (second n)))
-                    lk (some #(and (= :link (first %)) (not= (get ka %) (get kb %))) (keys kb))]
-                (add! [:edit (str crop " " id) (= 1 (count mv))
-                       (str (pr-str (first edit)) " made " (pr-str (second edit)) ": " (count mv) " of "
-                            (count (remove own? (keys kb))) " units moved by name " (pr-str mv) (when lk ", a link too"))])))))))
+              (let [m (moved (program-keys reg lowered) (program-keys reg lowered2))]
+                (add! [:edit (str crop " " id) (and (= 1 (count (:moved m))) (empty? (:new m)) (empty? (:gone m)))
+                       (str (pr-str (first edit)) " made " (pr-str (second edit)) ": " (moved-text m))])))))))
     ;; the controls on the samples that have what each changes
     (let [[_ cu] (first (lower-input root "clojure" "arbace.set" root nil))
           [_ wu] (first (lower-input root "wasm" "wasm-sample.wast" (str root "/test/core/kernel/wasm-sample.wast") nil))
@@ -850,13 +884,15 @@
              "judge" (let [[_ _ lst out] args] (judge-list root lst out))
              "edit" (let [[_ _ crop id a b file] args
                           reg (enc/registry root)
-                          ua (second (first (lower-input root crop id a file)))
-                          ub (second (first (lower-input root crop id b file)))]
-                      (if (or (vector? ua) (vector? ub))
-                        (do (println "munits edit: not lowered:" (pr-str (if (vector? ua) ua ub))) false)
-                        (let [{n :units mv :moved lk :link} (moved (unit-keys reg ua) (unit-keys reg ub))]
-                          (println (str "munits edit " crop " " id ": " (count mv) " of " n " units moved by name" (when lk ", the link too")))
-                          (doseq [m mv] (println (str "   " (k/pr-data m))))
+                          [fa fb] (rebase-file a b file)
+                          la (lower-input root crop id a fa)
+                          lb (lower-input root crop id b fb)]
+                      (if-let [bad (first (filter (comp vector? second) (concat la lb)))]
+                        (do (println "munits edit: not lowered:" (pr-str bad)) false)
+                        (let [m (moved (program-keys reg la) (program-keys reg lb))]
+                          (println (str "munits edit " crop " " id ": " (moved-text m)))
+                          (doseq [[kind xs] [["moved" (:moved m)] ["new" (:new m)] ["gone" (:gone m)]] x xs]
+                            (println (str "   " kind " " (k/pr-data x))))
                           true)))
              (do (println "usage: arbace.kernel.munits sample ROOT | judge ROOT LIST OUT | edit ROOT CROP ID A B [FILE]") false))]
     (shutdown-agents)
