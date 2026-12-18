@@ -98,8 +98,11 @@ leg 7-goi-dir-root 'test|{:module "test" :go "1.22"} |1|1|1|1|s|' bash -c 'ulimi
 # ---- python3: the gate tests' memory fixtures, ROOT's tests themselves
 leg 8-limit-test - bash -c 'env -u GOMEMLIMIT -u ARBACE_MEM_GIB "$root/test/gate/limit-test.bash" > "$0" 2>&1; echo "status $?"' "$w/limit.log"
 grep -q '^ok   mem-cap: a program over ARBACE_MEM_GIB fails alone' "$w/limit.log" || fail "8-limit-test: the mem-cap case ($w/limit.log)"
-leg 9-heavy-lock-test - bash -c '"$root/test/gate/heavy-lock-test.bash" > "$0" 2>&1; echo "status $?"' "$w/heavy-lock.log"
-grep -q '^ok   8: a job past its cap\|^skip 8:' "$w/heavy-lock.log" || fail "9-heavy-lock-test: case 8 ($w/heavy-lock.log)"
+leg 9-heavy-lock-test - bash -c '"$root/test/gate/heavy-lock-test.bash" > "$0" 2>&1; echo "status $?"' "$w/heavy-lock.log" > "$w/leg9.out"
+# review 768c, M4: where the host delegates no cgroup memory controller heavy-lock-test skips case 8, the one that ran python3:
+# the leg then tested nothing, and says so (skip), not ok
+if grep -q '^skip 8:' "$w/heavy-lock.log"; then grep -v '^ok: 9-heavy-lock-test' "$w/leg9.out"; echo "skip: 9-heavy-lock-test: its case 8 skipped here ($(grep -m1 '^skip 8:' "$w/heavy-lock.log" | cut -c1-120)): no run to watch"; skipped="${skipped:-} 9"
+else cat "$w/leg9.out"; grep -q '^ok   8: a job past its cap' "$w/heavy-lock.log" || fail "9-heavy-lock-test: case 8 ($w/heavy-lock.log)"; fi
 
 # ---- python3 and rlwrap: bin/arbace-go --gate's smoke on amd64, its helpers stubbed (the executable is never run)
 cat > "$w/go-smoke" <<'EOF'
@@ -112,5 +115,5 @@ EOF
 chmod +x "$w/go-smoke"
 leg 10-go-smoke - "$w/go-smoke"
 
-if [ "$bad" = 0 ]; then echo "host-tools-test: ok ($R)"; rm -rf "$w"; else echo "host-tools-test: FAIL ($R; $w kept)"; fi
+if [ "$bad" = 0 ]; then echo "host-tools-test: ok ($R${skipped:+; skipped:$skipped})"; rm -rf "$w"; else echo "host-tools-test: FAIL ($R; $w kept)"; fi
 exit "$bad"
