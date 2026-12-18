@@ -1993,8 +1993,9 @@ no hoisting into statements as Go needs.
   is musl's in both, so a run compares with ci's run of the C program byte for byte.
 - **Memory is Rust's (K2-Q5, taken).** Locals are Rust locals, statics Rust statics, the heap musl's `malloc`. CR4b keeps ci's
   addresses because its Go runs on ci; c2r's cannot, so a program whose output depends on an address (a printed `%p`, the order
-  of two objects' addresses, a hash of an address) differs from ci's and is classed `c2r-address`. The frames' offsets (CR4b-Q10's
-  `arbace.c.build/fn-frames`) are not needed.
+  of two objects' addresses, a hash of an address) differs from ci's and is classed `c2r-address` (built in queue 799 for
+  printed addresses, 799-D10: an output ci's once every printed address is one token; an order or a hash still differs). The
+  frames' offsets (CR4b-Q10's `arbace.c.build/fn-frames`) are not needed.
 
 ### 15.5 The judge, measured
 
@@ -2319,3 +2320,55 @@ builtins) staying refused.
 12. **K2-Q12, c2r's place.** (a) `arbace.kernel.c2r` beside `arbace.kernel.cgo` (D2's core passes), its verbs in
     `bin/core-kernel` (`c2r-sample`, `c2r`) and its records under `test/core/`; (b) KDS10 (a)'s `arbace/c2r/` and `bin/c2r`.
     *Recommended and taken: (a)*: D2 made c2r a core pass after KDS10; a `bin/c2r` for the kernel demo can be a thin alias later.
+
+### 15.11 Round 13's decisions (queue 799)
+
+Each taken on its recommended option, for the user to confirm; the classes left keep their reasons (§15.3,
+test/core/c2r-divergences.edn).
+
+1. **799-D1, a VLA's length.** (a) cstruct raises each variable size as a region of the declaration's `place.local`, its value
+   yielded, the declarator's form unchanged (no operation or attribute added; the lowering back to C forms unchanged);
+   (b) a new value operation before the `place.local` holding the length, its operand; (c) c2r reads the declarator's C form
+   itself, as cgo's `vla-size` does (names, constants, + - * / %). *Recommended and taken: (a)*: the length is any C expression
+   (an effect, a call), evaluated once where C evaluates it, and every pass after cstruct reads it as operations; (b) adds an
+   operation to the dialect for what a region holds; (c) is C again after the raising.
+2. **799-D2, a VLA's storage.** (a) `c2r_rt::vla`, one block a declaration, freed when the declaration runs again and at every
+   exit of the function; (b) alloca's list with a mark taken at each declaration and released when it runs again: a mark goes
+   stale when an earlier declaration's release frees past it (pr43220's two blocks in turn); (c) the blocks freed at the
+   function's exit only: vla-dealloc-1's million passes hold 2 GB; (d) a Rust array of a bound: no bound is known.
+   *Recommended and taken: (a)*: C's lifetime (an array dead when its declaration runs again, gcc's PR 19771) with no list.
+3. **799-D3, a VLA's sizeof.** (a) The block's header holds the bytes taken at the declaration, `c2r_rt::vla_size`, the
+   operand read from the `core.query`'s region; (b) a length local beside the pointer (two names a declaration, both hoisted
+   by the dispatch tier); (c) cstruct raising sizeof into arithmetic over the length's value: the value is the region's, out
+   of scope where a later sizeof stands. *Recommended and taken: (a).*
+4. **799-D4, a VLA's escape.** (a) Its pointer returned by its function refused `c2r-escape`, its address stored printed
+   (vla-dealloc-1, 20040811-1 and pr43220 store it into a volatile global and never read it after the scope); (b) both
+   refused, as an alloca block's (777's L6): three defined programs lost. *Recommended and taken: (a).*
+5. **799-D5, values VaList cannot read.** (a) A struct, a union, a vector or a 128-bit integer passed to the program's own
+   variadic function as its bytes in u64 words, read back word by word: both ends the crate's, they agree on rust-front's
+   route and natively; (b) x86-64 SysV's classification (an INTEGER eightbyte as u64, an SSE one as f64, MEMORY on the stack):
+   `next_arg` cannot follow it where registers run out midway (a two-eightbyte struct goes whole to the stack, later scalars
+   still take the registers left); (c) refused as before. *Recommended and taken: (a)*; an outside C caller of a printed
+   variadic function passing such a value is the only case it does not cover, which a whole program never has.
+6. **799-D6, 128-bit results of the overflow builtins.** (a) Operands of 64 bits or less computed exactly in `i128` or `u128`,
+   the overflow by the result's sign or range; a 128-bit operand not yet (no program of the corpora); (b) every 128-bit case
+   through `overflowing_*` pairs (a 129-bit sum's carry, a 256-bit product's high half): not built for want of a program.
+   *Recommended and taken: (a).*
+7. **799-D7, `_BitInt(N)` of N up to 128.** (a) Left `c2r-wide` with its reason (its N bits kept on every store and operation,
+   its overflow at N bits, its conversions from N bits); (b) printed as `i128`/`u128` masked after every operation, as CR4b's.
+   *Recommended: (a) this round*, (b) the next: its corpus (gcc-bitint-run, 90 programs, all refused) is outside te10, the
+   mirror and c2r-sample, and most of its programs hold wider ones too (11 hold no literal width above 128).
+8. **799-D8, a va_list that is no own object.** (a) Left `c2r-va` (pr64979's `va_list *` parameter, va-arg-13's struct member,
+   va-arg-14's static, va-arg-21's malloc'd lists, va-arg-trap-1's static); (b) a pointer to a VaList for a `va_list *`
+   parameter (pr64979 alone; a member or a static needs VaList's lifetime in a struct or a static, which Rust's VaList does not
+   allow). *Recommended: (a)*, (b) when a corpus asks for more than one program.
+9. **799-D9, the controls.** `vla-leak` (every block kept: c2r-vla.c's 2000 passes at 2000 addresses against ci's two) and
+   `va-words` (the words read back in reverse: c2r-va-words.c's two-word values swapped), each caught by the run.
+10. **799-D10, a run differing only in printed addresses.** cgo-frames.c (CR4b's sample, in c2r-sample's list) was refused
+    `c2r-vla` until this round; printed now, its run is ci's but for the `%p` lines of leaf and addr_param (Rust's frames are
+    not ci's, §15.4). (a) The class §15.4 names, `c2r-address`, built: the run's status and fault line ci's and its standard
+    output ci's once every `0x` and 8 or more hex digits is one token, a verdict `address` of its own, never a pass and
+    counted apart, its evidence the differing lines' count and the first pair; (b) cgo-frames.c out of c2r's list (the list is
+    cgo-sample's, shared; its other checks lost); (c) the row left differing, c2r-sample failing; (d) refused at the raise
+    when a format prints `%p` (a format is not always a constant). *Recommended and taken: (a)*; its price, a real difference
+    in a number printed as `%#lx` with 8 or more digits is classed `c2r-address` and not `differs`, still never a pass.

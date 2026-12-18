@@ -15,6 +15,8 @@
 # cgo_run and cgo_same: each program run as ci's check runs it, its corpus's way: no argument, an empty standard input). A run
 # equal to ci's in which the Rust faults (a status of 128 or more, or a fault line) is no pass but both-fault (the user,
 # 2026-12-16: binary-trees with no argument faults in atol on both sides), counted apart from the equal runs, never failing.
+# A run whose status and fault line are ci's and whose standard output is ci's once every printed address is one token
+# (c2r_unaddr) is address (SPEC §15.4, K2-Q5: Rust's memory its own), classed c2r-address, never a pass, never failing.
 # Before the front, the layout judge (test/core/c2r.ae's layout, §15.5 judge 3, c2r's own; rust-front's front evaluates the
 # lines too since G8 closed, refusing a false one as rustc's E0080):
 # each repr(C) struct's and union's layout computed from the printed members, every layout line's numbers held to it. A
@@ -26,11 +28,11 @@
 # c2r-sample: test/core/kernel/c2r-rung1.c, c2r-statics.c, c2r-pointers.c, c2r-bitfields.c, c2r-atomics.c, c2r-builtins.c,
 # c2r-compound.c, c2r-packed.c, c2r-vectors.c, c2r-dispatch.c, c2r-variadic.c, c2r-sxj.c, c2r-nested.c, c2r-nested-reentered.c, the 768b fixtures c2r-nested-global-fp.c, c2r-nested-global-table.c,
 # c2r-nested-var-name.c, c2r-nested-escape.c, c2r-nested-libc-name.c, c2r-nested-clash.c,
-# c2r-asm.c, c2r-alloca.c, and 777's c2r-block-extern.c, c2r-table-fn.c, c2r-asm-effects.c (refused c2r-asm) and c2r-names.c, 799's c2r-vla.c and c2r-va-words.c (by path), then CR4b's sample test/core/kernel/cgo-sample.txt
+# c2r-asm.c, c2r-alloca.c, and 777's c2r-block-extern.c, c2r-table-fn.c, c2r-asm-effects.c (refused c2r-asm) and c2r-names.c, 799's c2r-vla.c, c2r-va-words.c and c2r-int128.c (by path), then CR4b's sample test/core/kernel/cgo-sample.txt
 # (ids and paths, as cgo-sample takes them). --only LIST: a file of ids or checkout paths instead. A row a program:
 #   ID  S=N V=N of TOTAL (the functions main reaches printed safe, printed as unsafe fn: V and U)  unsafe=U (unsafe blocks in the
 #   functions)  raw=R (raw-pointer types in the functions and statics)  det=same|differs  rt=same|differs|error
-#   run=equal|both-fault|differs|refused|gap|n/a  census=P3/P2/P1/M rust=S/V/U/D/refused  STATUS (ok, not-yet: a function on a
+#   run=equal|both-fault|address|differs|refused|gap|n/a  census=P3/P2/P1/M rust=S/V/U/D/refused  STATUS (ok, not-yet: a function on a
 #   rung not printed yet, refused CLASS: §15.2's refusals)  layout=ok|FAIL  then the functions with their rungs, or the others
 #   with their causes
 # then the counts. Writes $work/c2r/: c2r.tsv (the raiser's rows), rows.tsv, rs/pN.rs, pN/c.nodes, judge/ (the batch's work).
@@ -119,10 +121,30 @@ c2r_lone() {
   done
 }
 
+# c2r_run_keep ID OUT CMD...: cgo_run (bin/lib/core/cgo), its line, the run's standard output also kept in OUT (the first MiB:
+# c2r-address's evidence, below)
+c2r_run_keep() {
+  local id=$1 keep=$2 rd st; shift 2
+  rd=$(mktemp -d "$TMPDIR/c2r-run.XXXXXX")
+  (cd "$rd" && /usr/bin/time -o "$rd/time" -f '%x' timeout "$(ci_budget "$id")" "$@" < /dev/null > out 2> err); st=$?
+  [ $st = 124 ] && st=timeout
+  if grep -q '^Command terminated by signal' "$rd/time" 2>/dev/null || grep -q '^fatal error: runtime: out of memory\|cannot allocate memory' "$rd/err"; then st=killed; fi
+  printf '%s\t%s\t%s\t%s\n' "$st" "$(sha256sum < "$rd/out" | cut -d' ' -f1)" "$(wc -c < "$rd/out")" \
+    "$(grep -m1 '^\(ci\(aot\|run\): \(fault\|internal\)\|fatal error: \|runtime: \|panic: \)' "$rd/err" | cut -c1-200 | tr '\t' ' ')"
+  head -c 1048576 "$rd/out" > "$keep"
+  rm -rf "$rd"
+}
+
+# c2r_unaddr: a run's output with every printed address (0x and 8 or more hex digits: musl's %p) one token
+c2r_unaddr() { sed -E 's/0x[0-9a-f]{8,}/0x@/g'; }
+
 # c2r_run_one CW N: N's Rust program (CW/judge/N/N.nodes) and its C program (CW/N/c.nodes) run as bin/ci check runs a program
 # (cgo_run: no argument, an empty standard input, ID's budget, the Rust's C2R_BUDGET_FACTOR times it); writes
 # CW/judge/N/verdict, N VERDICT DETAIL ST SUM BYTES FAULT CI (equal, both-fault: equal with the Rust run faulting, gap,
-# differs; killed: a run stopped from outside). A timeout of a test ci's record passes is run again once
+# address: the same status and fault line, the standard outputs differing and the same once every printed address is one
+# token (c2r_unaddr; SPEC §15.4, K2-Q5: Rust's objects are its own, their addresses not ci's), classed c2r-address, never a
+# pass; differs; killed: a run stopped from outside). The outputs kept beside (rust.out, ci.out, the first MiB). A timeout of
+# a test ci's record passes is run again once
 c2r_run_one() {
   local cw=$1 n=$2 bw=$1/judge id gp cr ci v d f
   id=$(awk -F'\t' -v n="$n" '$2 == n {print $1}' "$cw/c2r.tsv"); gp=$(c2r_live_gaps "$(awk -F'\t' -v n="$n" '$2 == n {print $13}' "$cw/c2r.tsv")")
@@ -130,15 +152,18 @@ c2r_run_one() {
   # optimizations (no inlining: each wrapping_* and pointer method a call of core's body under cirun; fft and bisect 15-20x).
   # 4 until slice 3: compcert/fft's Rust ran 31 s (round 3) and 40.5 s alone on the VM loaded (2026-12-16), ci's budget 10 s
   printf '{"%s" %s}\n' "$id" "$(( $(ci_budget "$id") * ${C2R_BUDGET_FACTOR:-8} ))" > "$bw/$n/budget.edn"
-  cr=$(CI_BUDGETS=$bw/$n/budget.edn cgo_run "$id" "$root/.tmp/ci/cirun" "$bw/$n/$n.nodes")
-  if [ "${cr%%$'\t'*}" = timeout ] && grep -qF "[\"$id\" :pass " "$root/test/c/check-linux-amd64.edn"; then cr=$(CI_BUDGETS=$bw/$n/budget.edn cgo_run "$id" "$root/.tmp/ci/cirun" "$bw/$n/$n.nodes"); fi
-  ci=$(cgo_run "$id" "$root/.tmp/ci/cirun" "$cw/$n/c.nodes")
+  cr=$(CI_BUDGETS=$bw/$n/budget.edn c2r_run_keep "$id" "$bw/$n/rust.out" "$root/.tmp/ci/cirun" "$bw/$n/$n.nodes")
+  if [ "${cr%%$'\t'*}" = timeout ] && grep -qF "[\"$id\" :pass " "$root/test/c/check-linux-amd64.edn"; then cr=$(CI_BUDGETS=$bw/$n/budget.edn c2r_run_keep "$id" "$bw/$n/rust.out" "$root/.tmp/ci/cirun" "$bw/$n/$n.nodes"); fi
+  ci=$(c2r_run_keep "$id" "$bw/$n/ci.out" "$root/.tmp/ci/cirun" "$cw/$n/c.nodes")
   f=$(cut -f4 <<< "$cr")
   if [ "${cr%%$'\t'*}" = killed ] || [ "${ci%%$'\t'*}" = killed ]; then v=killed d="a run stopped from outside"
   elif cgo_same "$cr" "$ci"; then
     # a run where both sides fault is not a pass (the user, 2026-12-16): no verdict, each side's evidence
     if c2r_fault "${cr%%$'\t'*}" "$f"; then v=both-fault d="both runs fault: rust status ${cr%%$'\t'*}${f:+ $f}; ci status ${ci%%$'\t'*}$(cut -f4 <<< "$ci" | sed 's/^./ &/')"
     else v=equal d="status ${ci%%$'\t'*}$([ "$gp" = - ] || echo " (the text needs $gp, not reached)")"; fi
+  elif cgo_same "$(cut -f1,4 <<< "$cr")" "$(cut -f1,4 <<< "$ci")" && ! c2r_fault "${cr%%$'\t'*}" "$f" &&
+       [ "$(c2r_unaddr < "$bw/$n/rust.out")" = "$(c2r_unaddr < "$bw/$n/ci.out")" ]; then
+    v=address d="c2r-address: status ${ci%%$'\t'*}, the outputs the same but for printed addresses: $(diff "$bw/$n/rust.out" "$bw/$n/ci.out" | grep -c '^<') lines, the first rust '$(diff "$bw/$n/rust.out" "$bw/$n/ci.out" | grep -m1 '^<' | cut -c3-80)', ci '$(diff "$bw/$n/rust.out" "$bw/$n/ci.out" | grep -m1 '^>' | cut -c3-80)'"
   else v=differs d="rust $(tr '\t' ' ' <<< "$cr" | cut -c1-120); ci $(tr '\t' ' ' <<< "$ci" | cut -c1-120)"; fi
   printf '%s\t%s\t%s\t%s\t%s\n' "$n" "$v" "$d" "$cr" "$(cut -f1 <<< "$ci") $(cut -f4 <<< "$ci")" > "$bw/$n/verdict"
 }
@@ -198,7 +223,7 @@ c2r_judge() {
     run+=("$n")
   done
   if [ ${#run[@]} -gt 0 ]; then
-    export -f c2r_run_one c2r_fault c2r_live_gaps cgo_run cgo_same ci_budget; export root TMPDIR
+    export -f c2r_run_one c2r_run_keep c2r_unaddr c2r_fault c2r_live_gaps cgo_run cgo_same ci_budget; export root TMPDIR
     printf '%s\n' "${run[@]}" | PATH=$sp xargs -P "${jobs:-${C2R_JOBS:-2}}" -I{} bash -c 'c2r_run_one "$1" "$2"' _ "$cw" {}
     for n in "${run[@]}"; do
       if [ "$(cut -f2 "$bw/$n/verdict" 2>/dev/null)" = killed ] || [ ! -s "$bw/$n/verdict" ]; then echo "$n" >> "$bw/killed.txt"
@@ -223,7 +248,7 @@ run_c2r_sample() {
   t0=$(date +%s)
   cw=$work/c2r; rm -rf "${cw:?}"; mkdir -p "$cw"
   if [ -n "$only" ]; then grep -v '^#' "$only" | grep . > "$cw/all.txt"
-  else { echo test/core/kernel/c2r-rung1.c; echo test/core/kernel/c2r-statics.c; echo test/core/kernel/c2r-pointers.c; echo test/core/kernel/c2r-bitfields.c; echo test/core/kernel/c2r-atomics.c; echo test/core/kernel/c2r-builtins.c; echo test/core/kernel/c2r-compound.c; echo test/core/kernel/c2r-packed.c; echo test/core/kernel/c2r-vectors.c; echo test/core/kernel/c2r-dispatch.c; echo test/core/kernel/c2r-variadic.c; echo test/core/kernel/c2r-sxj.c; echo test/core/kernel/c2r-nested.c; echo test/core/kernel/c2r-nested-reentered.c; for x in global-fp global-table var-name escape libc-name clash; do echo test/core/kernel/c2r-nested-$x.c; done; echo test/core/kernel/c2r-asm.c; echo test/core/kernel/c2r-alloca.c; for x in block-extern table-fn asm-effects names vla va-words; do echo test/core/kernel/c2r-$x.c; done; grep -v '^#' "$root/test/core/kernel/cgo-sample.txt" | grep .; } > "$cw/all.txt"; fi
+  else { echo test/core/kernel/c2r-rung1.c; echo test/core/kernel/c2r-statics.c; echo test/core/kernel/c2r-pointers.c; echo test/core/kernel/c2r-bitfields.c; echo test/core/kernel/c2r-atomics.c; echo test/core/kernel/c2r-builtins.c; echo test/core/kernel/c2r-compound.c; echo test/core/kernel/c2r-packed.c; echo test/core/kernel/c2r-vectors.c; echo test/core/kernel/c2r-dispatch.c; echo test/core/kernel/c2r-variadic.c; echo test/core/kernel/c2r-sxj.c; echo test/core/kernel/c2r-nested.c; echo test/core/kernel/c2r-nested-reentered.c; for x in global-fp global-table var-name escape libc-name clash; do echo test/core/kernel/c2r-nested-$x.c; done; echo test/core/kernel/c2r-asm.c; echo test/core/kernel/c2r-alloca.c; for x in block-extern table-fn asm-effects names vla va-words int128; do echo test/core/kernel/c2r-$x.c; done; grep -v '^#' "$root/test/core/kernel/cgo-sample.txt" | grep .; } > "$cw/all.txt"; fi
   grep '^test/.*\.c$' "$cw/all.txt" > "$cw/paths.txt" || true
   grep -v '^test/.*\.c$' "$cw/all.txt" > "$cw/ids.txt" || true
   : > "$cw/list.tsv"
@@ -261,8 +286,8 @@ run_c2r_sample() {
       else if ($9 ~ /^refused/) ref++; else if ($9 == "not-yet") ny++; else other++
       if ($5 == "det=differs") dd++; if ($9 == "ok" && $6 != "rt=same") rtb++
       if ($13 ~ /^layout=FAIL/) lf++
-      if ($7 == "run=equal") eq++; else if ($7 == "run=both-fault") bf++; else if ($7 == "run=gap") gap++; else if ($7 ~ /^run=(differs|refused|front-crash|killed)/) ne++ }
-    END { printf "core.kernel c2r-sample: %d programs; translated %d, not yet %d (a function on a rung not printed yet), refused %d (classed), not raised %d; of %d functions reached, S %d and V %d printed; unsafe blocks %d, raw-pointer types %d in the translated; printed twice differing %d, round trip failing %d, layout lines failing %d; run equal to ci %d, both faulting %d (no verdict: c2r-both-fault), c2r-judge-gap %d, differing or refused %d; %d s\n", n, ok, ny, ref, other, t, s, v, us, rs, dd, rtb, lf, eq, bf, gap, ne, secs }' "$cw/rows.tsv"
+      if ($7 == "run=equal") eq++; else if ($7 == "run=both-fault") bf++; else if ($7 == "run=address") ad++; else if ($7 == "run=gap") gap++; else if ($7 ~ /^run=(differs|refused|front-crash|killed)/) ne++ }
+    END { printf "core.kernel c2r-sample: %d programs; translated %d, not yet %d (a function on a rung not printed yet), refused %d (classed), not raised %d; of %d functions reached, S %d and V %d printed; unsafe blocks %d, raw-pointer types %d in the translated; printed twice differing %d, round trip failing %d, layout lines failing %d; run equal to ci %d, both faulting %d (no verdict: c2r-both-fault), differing only in printed addresses %d (c2r-address), c2r-judge-gap %d, differing or refused %d; %d s\n", n, ok, ny, ref, other, t, s, v, us, rs, dd, rtb, lf, eq, bf, ad, gap, ne, secs }' "$cw/rows.tsv"
   awk -F'\t' '$9 == "ok" && ($5 != "det=same" || $6 != "rt=same" || $7 ~ /^run=(differs|refused|front-crash|killed)/ || $13 ~ /^layout=FAIL/) { bad = 1 } $9 == "error" { bad = 1 } END { exit bad }' "$cw/rows.tsv" || rc=1
   if [ -n "$controls" ]; then run_c2r_controls || rc=1; fi
   return $rc
@@ -374,8 +399,8 @@ c2r_faults=(wrap-plain:run ptr-scale:run post-pre:run struct-ref:run static-writ
             vla-leak:run:test/core/kernel/c2r-vla.c va-words:run:test/core/kernel/c2r-va-words.c)
 c2r_fixture=test/core/kernel/c2r-controls.c
 
-# c2r_refuser CW N: the first judge of §15.5's order that refuses N (print, layout, front, run), none (its run ci's) or
-# both-fault, then its evidence
+# c2r_refuser CW N: the first judge of §15.5's order that refuses N (print, layout, front, run), none (its run ci's),
+# both-fault or address (c2r-address: no judge refused it), then its evidence
 c2r_refuser() {
   local row v lay
   row=$(awk -F'\t' -v n="$2" '$2 == n' "$1/c2r.tsv")
@@ -386,6 +411,8 @@ c2r_refuser() {
   else case $v in
          equal) echo "none $(c2r_verdict "$1" "$2" 3)" ;;
          both-fault) echo "both-fault $(c2r_verdict "$1" "$2" 3)" ;;
+         # a fault the address class would swallow is not caught: the control fails (its judge the run's, never this)
+         address) echo "address $(c2r_verdict "$1" "$2" 3)" ;;
          differs) echo "run $(c2r_verdict "$1" "$2" 3)" ;;
          *) echo "front ${v:-no verdict}: $(c2r_verdict "$1" "$2" 3 | cut -c1-200)" ;;
        esac
