@@ -48,6 +48,9 @@ case_py_logs() {
     && ok "py-logs: the own text on the evaluator is ok, its 2 code objects, the loop's 42 summed" || bad "py-logs: ok gave '$got'"
   got=$(py_logs "$d" lt dddd test_x); [ "$(cut -f6 <<< "$got")" = ok ] && [ "$(cut -f4 <<< "$got")" = 1 ] \
     && ok "py-logs: --lib-test's own text is the test module's, by its mod line" || bad "py-logs: lib-test gave '$got'"
+  printf 'mod eeee /lib/test/test_cf/test_pool.py\ncore <module> eeee\n' > "$d/ltd.log"
+  got=$(py_logs "$d" ltd dddd test.test_cf.test_pool); [ "$(cut -f6 <<< "$got")" = ok ] \
+    && ok "py-logs: a dotted module id (test.test_cf.test_pool) found by its file, test_cf/test_pool.py" || bad "py-logs: dotted gave '$got'"
 }
 
 # lib-test: W/runs.tsv (ID CORE-RC CORE-SHA CORE-ERR LOOP-RC LOOP-SHA LOOP-ERR CORE-MS LOOP-MS CORE-N PYI-N REFUSALS OWN-N LOOP-N
