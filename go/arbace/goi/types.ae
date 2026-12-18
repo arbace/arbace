@@ -736,20 +736,31 @@ fastNone, not kept).\n"
 (go/var float32RT ((inst reflect/TypeFor float32)))
 
 (go/func floatOfValue
-  "floatOfValue is reflect.Value v of a float kind as an F value, a float32 by W32 (Value.Float
-quiets a signaling NaN; Convert between float32 types keeps the bits, Go's issue 36400).\n"
+  "floatOfValue is reflect.Value v of a float kind as an F value, a float32 NaN by W32 (Value.Float
+quiets a signaling NaN): its bits through its address when it has one (a read-only field's too,
+as fieldIface), else by Convert between float32 types, which keeps them (Go's issue 36400). Every
+other value is Value.Float's, with no allocation.\n"
   ^float64 [^{:tag reflect/Value} v]
-  (when (and (== (.Kind v) reflect/Float32) (.CanInterface v))
-    (return (W32 (assert float32 (.Interface (.Convert v float32RT))))))
-  (.Float v))
+  (let [f (.Float v)]
+    (when (or (== f f) (!= (.Kind v) reflect/Float32))
+      (return f))
+    (when (.CanAddr v)
+      (return (W32 @(conv (* float32) (unsafe/Pointer (.UnsafeAddr v))))))
+    (when (.CanInterface v)
+      (return (W32 (assert float32 (.Interface (.Convert v float32RT))))))
+    f))
 
 (go/func setFloat
-  "setFloat sets settable v of a float kind to F value x, a float32 by N32 (Value.SetFloat quiets
-a signaling NaN).\n"
+  "setFloat sets settable v of a float kind to F value x, a float32 NaN by N32 (Value.SetFloat
+quiets a signaling NaN); every other value by Value.SetFloat (a float32's x is float32-exact).\n"
   [^{:tag reflect/Value} v ^float64 x]
-  (if (== (.Kind v) reflect/Float32)
-    (.Set v (.Convert (reflect/ValueOf (N32 x)) (.Type v)))
-    (.SetFloat v x)))
+  (when (or (== x x) (!= (.Kind v) reflect/Float32))
+    (.SetFloat v x)
+    (return))
+  (when (.CanSet v)
+    (set! @(conv (* float32) (unsafe/Pointer (.UnsafeAddr v))) (N32 x))
+    (return))
+  (.Set v (.Convert (reflect/ValueOf (N32 x)) (.Type v))))
 
 ;; ---------------------------------------------------------------------------------------
 ;; Values and reflect.Values by slot kind (maps, compiled calls without an invoker)
