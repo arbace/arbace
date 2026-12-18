@@ -3335,6 +3335,17 @@ its printer there.
   judge, 2026-12-18 11:15:37 UTC: names-2-10 and names-0-11 **different** (the printed outputs), names-0-3 the same; with the fix
   (11:15:40) all three the same, each attached value encoded back to its file.
 - `CROP printed back` (H1): each sample's value, in process and attached, printed back to its input byte for byte.
+- `scheme deep form` (M5): a list 20000 deep, read attached: refused with a message naming the value's depth (below).
+
+**A read's bounds (review 769b's M5, M6).** CR6's encoder recurses a level a frame, so a value nested deeper than the server's stack
+allows does not encode (Scheme's lists between 1000 and 3000 deep with `:full`, between 3000 and 5000 without, on stage 0): the
+reply then says `the reply does not encode: its value nests N deep, past what CR6's recursive encoder reaches here
+(java.lang.StackOverflowError)`, N counted without recursion, where it said nothing after the colon; the in-process read gives the
+value, so such an input is a recorded fail of the attachment, never a pass. An iterative encoder is CR6's to take, not CR10's. A
+read's deadline (`arbace.attach/read-deadline`) is `ARBACE_ATTACH_DEADLINE_MS` (120 s) plus `ARBACE_ATTACH_DEADLINE_MS_PER_MIB`
+(10 s) for each MiB of its input (the `:text`'s characters, the `:path`'s or `:jar`'s file), unless the request names
+`:deadline-ms`: a 34.4 MB Scheme text, read attached in 186 s (review 769b), now has 448 s; both variables reach `bin/core-kernel
+attach corpus`, whose reads go through `read`.
 
 #### Scheme (repr/scheme)
 
@@ -3395,7 +3406,10 @@ its printer there.
   script: every command that holds a module read as bin/repr-wasm wast reads it (`arbace.repr.wasm.wast`'s `module-of` and
   `read-items`, under the script's profile), `{:forms [COMMAND ...]}`, a command `{:k :head}` with `:kind` and `:items` (a binary
   module's `:layer` beside) or `:malformed M` or `:crash M`, and an `assert_invalid_custom`'s `:custom-invalid`; `:print`
-  `{:forms}`, the canonical text (`arbace.repr.wasm.print/module-text`). A malformed module given to `:read` or `:read-text` throws
+  `{:forms}`, the canonical text (`arbace.repr.wasm.print/module-text`). `:read` and `:read-text` take `:profile`, a testsuite
+  script's path or id (`arbace.wasm.valid/profile-of`), the rules they read under, the default rules when absent: the reader's
+  bindings (`valid/*profile*`, `text/*limits32*`) come from the request on both sides, never from the caller's (review 769b's
+  M4, CR10-A20's rule; before, a caller's binding changed the in-process read and not the attached one). A malformed module given to `:read` or `:read-text` throws
   (`{:wasm/malformed M :at N}`), both ways. A crop of several readers: the request names its verb, `arbace.attach/read` takes
   `:verb` (CR10-A21).
 - **CR10-A15 again, and its fix:** the first two samples were `=`, the same to CR6's judge and the same encoded, but their `.ae`
@@ -3562,7 +3576,9 @@ options) and the reader's recovery come from the corpus's list (a test's RUN lin
   CR10-A12 for C: the server's value never depends on a binding of the client's.
 - (b) The request carries the dialect's map itself (`{:arch :syntax :cpp ...}`, the `.ae` header's): one argument, but the
   client then computes what `arbace.repr.asm/dialect` computes.
-- *Recommended: (a).* Carried.
+- *Recommended: (a).* Carried; and for Wasm's rules (review 769b's M4): `:read` and `:read-text` take `:profile`, as `:read-wast`
+  takes its script's name, rather than a refusal of the caller's bindings (a request that cannot carry its reader's settings
+  would leave the REPL's read different in process and attached).
 
 **DECISION CR10-A21: a crop of several readers.** Wasm reads a binary module, a module's text and a testsuite script.
 - (a) **One verb a reader** (`:read`, `:read-text`, `:read-wast`), the request naming it; `arbace.attach/read` takes `:verb`, the

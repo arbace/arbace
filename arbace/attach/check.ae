@@ -271,7 +271,10 @@
           ;; review 769b's H1: a name section's local names, in index order (sample 7 the names already in CR6's order; 8 locals 2
           ;; and 10, which CR6 orders 10 first; 9 twelve names, a hash map past CR6's eight), and the script that holds them
           {:path ".tmp/attach-check/names-1.wasm" :full true} {:path ".tmp/attach-check/names-2.wasm" :full true}
-          {:path ".tmp/attach-check/names-3.wasm" :full true} {:verb :read-wast :path "test/core/kernel/wasm-names.wast"}]
+          {:path ".tmp/attach-check/names-3.wasm" :full true} {:verb :read-wast :path "test/core/kernel/wasm-names.wast"}
+          ;; review 769b's M4: the rules a request names (:profile), refused under proposals/threads/'s, read under the default
+          {:verb :read-text :text "(module (memory 1 4294967296))" :profile "proposals/threads/memory.wast"}
+          {:verb :read-text :text "(module (memory 1 4294967296))"}]
    ;; LLVM's: the tree's hand-written modules, a probe, a text, a text the reader refuses
    :llvm [{:path "test/llvm/hw/dbg.ll" :full true} {:path "test/llvm/hw/implicit.ll"} {:path "test/llvm/probes/verify/addf.ll" :full true}
          {:text "; a module\n@g = global i32 7, align 4\n\ndefine i32 @f(i32 %x) {\nentry:\n  %y = add nsw i32 %x, 1 ; one\n  ret i32 %y\n}\n" :full true}
@@ -284,6 +287,11 @@
 (defn- write-bytes [^String path ^bytes b]
   (.mkdirs (.getParentFile (java.io.File. path)))
   (java.nio.file.Files/write (.toPath (java.io.File. path)) b ^"[Ljava.nio.file.OpenOption;" (make-array java.nio.file.OpenOption 0)))
+
+(def deep-samples
+  "A read whose value nests deeper than CR6's recursive encoder reaches (review 769b's M5): read attached, refused with a message
+  naming its depth, never an empty one."
+  {:scheme {:text (str (apply str (repeat 20000 "(")) (apply str (repeat 20000 ")")))}})
 
 (def crop-prepare
   "What a crop's samples need made first: Wasm's binary modules (no .wasm module is in the tree), wasm-sample.wast's first module
@@ -420,6 +428,7 @@
         local (mapv #(outcome (fn [] (at/read-local crop %))) args)
         h (at/attach crop)
         rem (mapv #(outcome (fn [] (at/read crop %))) args)
+        deep (when-let [a (deep-samples crop)] (outcome #(at/read crop a)))
         pl (requiring-resolve (symbol (str "arbace.attach." (name crop)) "print-local"))
         prints (vec (for [[a v] (map vector args local)
                           :when (and (map? v) (seq (:forms v)) (not (and (map? (first (:forms v))) (:head (first (:forms v))))))]
@@ -443,7 +452,7 @@
     (concat
       (for [[i a l r] (map vector (range) args local rem)]
         [(str nm " sample " (inc i)) (nil? (same crop l r))
-         (str (when (:verb a) (str (:verb a) " ")) (cond (:path a) (subs (:path a) (inc (count root))) (:jar a) (str (subs (:jar a) (inc (count root))) "!" (:entry a)) :else (pr-str (:text a))) (when (:full a) " (:full)") (when (:mode a) (str " " (:mode a))) ": "
+         (str (when (:verb a) (str (:verb a) " ")) (cond (:path a) (subs (:path a) (inc (count root))) (:jar a) (str (subs (:jar a) (inc (count root))) "!" (:entry a)) :else (pr-str (:text a))) (when (:full a) " (:full)") (when (:mode a) (str " " (:mode a))) (when (:profile a) (str " (:profile " (:profile a) ")")) ": "
               (or (same crop l r) (str "the same both ways (" (if (and (map? l) (:forms l)) (str (count (:forms l)) " forms" (when (:error l) ", an error")) (pr-str l)) ")"))
               (when (zero? i) (str "; the server started in " (:start-ms h) " ms")))])
       [[(str nm " print") (every? #(and (first %) (second %)) prints)
@@ -454,6 +463,9 @@
              (when-let [bad (seq (keep (fn [[x y i]] (when-not (and x y) (str "sample " (inc i) (when-not x " in process") (when-not y " attached")))) backs))]
                (str "; not: " (str/join ", " bad))))]
        [(str nm " garbled-forms") (first ctl) (second ctl)]]
+      (when deep
+        [[(str nm " deep form") (and (vector? deep) (= :thrown (first deep)) (boolean (re-find #"^the reply does not encode: its value nests \d+ deep" (str (second deep)))))
+          (str "a list 20000 deep, attached: " (pr-str deep))]])
       (judge-rows crop args local rem))))
 
 (defn check [^String root]

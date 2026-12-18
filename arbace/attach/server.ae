@@ -17,6 +17,24 @@
 (defn- thrown-head [^Throwable e]
   {:status :thrown :message (or (.getMessage e) (str e)) :class (.getName (class e)) :data (ex-data e)})
 
+(defn- depth
+  "How deep a value nests (its collections, a map's keys and values), counted without recursion."
+  ^long [v]
+  (loop [stack (list [v 1]) deepest 0]
+    (if-let [[x d] (first stack)]
+      (let [d (long d)
+            kids (cond (map? x) (mapcat identity x) (coll? x) (seq x))]
+        (recur (into (rest stack) (map (fn [k] [k (inc d)]) kids)) (max deepest (if (coll? x) d 0))))
+      deepest)))
+
+(defn- unencodable
+  "Why a reply does not encode: a value nested past what CR6's encoder reaches (it recurses a level a frame; the stack overflowed,
+  review 769b's M5) named by its depth, else the exception's message."
+  ^String [^Throwable e v]
+  (if (instance? StackOverflowError e)
+    (str "its value nests " (depth v) " deep, past what CR6's recursive encoder reaches here (" (.getName (class e)) ")")
+    (or (.getMessage e) (str e))))
+
 (defn serve
   "The loop: the hello, then a reply to each request; returns when the input ends."
   [crop ^java.io.InputStream in ^java.io.OutputStream out]
@@ -51,7 +69,7 @@
                         (let [b (try (msg :reply (assoc h :id id) v)
                                      (catch Throwable e
                                        (msg :reply {:id id :status :thrown :class (.getName (class e))
-                                                    :message (str "the reply does not encode: " (.getMessage e)
+                                                    :message (str "the reply does not encode: " (unencodable e v)
                                                                   (when (= :thrown (:status h)) (str "; the verb threw: " (:message h))))} nil)))]
                           (at/write-frame! out b)))]
             (cond
