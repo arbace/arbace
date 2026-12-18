@@ -377,7 +377,11 @@ callee's frame, so Python's calls never deepen Go's stack (PYS7 (a)); a return p
 call from Go (a slot calling a Python function: `Function`'s `Call`) is a nested `run` of an entry frame. An exception
 at `Lasti` adds a `Traceback` entry (outermost first, `Next` inward, as CPython links them) and looks up the covering
 handler (§3.3): the stack popped to its depth, `lasti` pushed when the row says so, the exception pushed, `PC` its
-target; with no handler the frame is left and the caller's call instruction raises it, up to the entry frame.
+target; with no handler the frame is left and the caller's call instruction raises it, up to the entry frame. A row
+whose depth is above the stack the raising instruction left pops nothing and pushes on that stack, as CPython 3.14.10's
+`exception_unwind` does (`Python/bytecodes.c`; its check is a debug build's assert); a handler that then pops below the
+stack's base, undefined in CPython, raises `SystemError: pyi: value stack underflow in QUALNAME` at that instruction,
+the stack empty again, so the frame's own handlers can take it (queue 736, CR11-P4; `py_test.go`'s `TestHandlerDepth`).
 
 `step`'s switch holds the operations the loop owns (§9). Any other operation is looked up in `opImpls`, which the file
 that owns it fills from its `init` by `RegisterOp(op, impl)`: `impl(t, f, in)` pops and pushes `f`'s stack and returns
