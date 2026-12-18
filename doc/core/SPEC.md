@@ -3302,6 +3302,7 @@ one size; LLVM went first, its corpus whole on the VM, seven eighths of the JVM'
 | Wasm | test/wasm/corpora.edn's testsuite, 293 .wast scripts, their 8274 module commands (the read level's rows of test/wasm/wast-results.edn); the Go-built modules (go-wasip1, go-js) are not built here | 8274 commands | 12.3 MB | whole testsuite |
 | JVM | test/jvm/corpora.edn's: the frozen jar's 5781 class files and the essential pack's 321 (bytecode-check, java-jls, javac's samples) here; the platform (27598) and javac's classes (10564) are builds (bin/javac-vendor) | 6102 of 44264 class files | 15.9 MB (the jar) | all here |
 | LLVM | llvm-project 23.1.5's llvm/test, 44893 .ll files (bin/llvm-corpus extract), repr/llvm's lists of them, its probes and hand-written modules, and the pinned pack rt (test/llvm/ir/rt.tar.xz); the split-file sections not made here | 44893 files | 732 MB | the lists whole (2211 modules), llvm/test every 10th (4490) |
+| C++ (queue 760) | test/cpp/corpora.edn's corpora read in place from gcc 15.2.0's tarball (pp-check's lists): g++.dg 18066, g++.old-deja 3229, c-c++-common 3251, libstdc++'s testsuite 9725; and test/cpp/samples (9) | 34280 files | 45.5 MB | g++.dg, g++.old-deja and c-c++-common whole (24546 files), libstdc++'s testsuite every 40th (244), the samples |
 
 **What each attached crop adds.** `arbace/attach/CROP.ae` (its verbs: `read-local` and `print-local`, the one function both paths
 run), its entries in `arbace.attach`'s tables (`crop-dialects`, `crop-sources`, `local-readers`, `read-verbs`) and the server's
@@ -3311,7 +3312,8 @@ corpus CROP SPEC MODE`.
 
 **The judge, since 740** (`arbace.attach.check/same`, every crop): `=`; CR6's `enc/difference` (kinds and metadata at every depth);
 the two values' CR6 encodings (one unit of the crop's dialect) byte for byte (CR10-A18); and the crop's `.ae` text byte for byte
-where it has one (`ae-texts`: C's unit texts, Scheme's forms file).
+where it has one (`ae-texts`: C's unit texts, Scheme's forms file, C++'s unit text). A read that throws is judged by its message
+(an exception without one by its printed form, as the server's reply writes it: queue 760) and its `ex-data`.
 
 **The control, each crop** (`attach check`'s `CROP garbled-forms`): the server's `:garble` with `:of`, a request of the crop's
 own: the server runs its first sample's read and flips one byte near the end of the reply's frame, which lies in the forms' unit;
@@ -3445,9 +3447,91 @@ the client refuses it as `:malformed` with CR6's message (the unit's bytes do no
 - **Owed:** the platform's 27598 class files and javac's 10564 (javac-baseline, javac-jdk, javac-java.base: `bin/javac-vendor`
   builds them; javac's tool executable is a build); and the symbolic mode over the corpora (here on the samples only).
 
+#### C++ (repr/cpp's native reader, queue 760)
+
+- **The reader:** repr/cpp's native reader (`arbace.repr.cpp/read-cpp-native`, CX11: the shared preprocessor in C++ mode and the
+  native parser, no oracle), the reader of repr/cpp's own round trip (`bin/repr-cpp roundtrip --judge own`); the oracle's route
+  (`read-cpp` over tools/cxxdump's dump of clang's AST) stays out, a host toolchain's output (CR10-A24).
+- **The verbs:** `:read` `{:path :main :std :args :full}`: the file at `:path` read under the name `:main` (`__FILE__`'s, relative
+  to the directory the path ends in; absent, the path), at the standard `:std` (absent, gnu++17, as `bin/repr-cpp read`), with the
+  compiler options `:args` (`-D`, `-U`, `-I`, `-iquote` ...; absent, none), `:full` mode `:full` (each form's text and the file's
+  head kept as metadata, so that the print is the original's bytes). Its value is read-cpp-native's map, `{:ns :file-form :forms
+  :texts :native}` (`:native` the parser's declines and the preprocessor's errors), or `{:refused CLASS :message M}`; a file the
+  preprocessor cannot open throws, both ways. A path, not a text: the preprocessor opens the file and its quoted headers by name
+  (as C's `:read`). `:print` `{:file-form :forms}`: the unit's C++ text (`arbace.repr.cpp/print-cpp`: the original's bytes when the
+  file form says `:positions :full`, else mode `:lines`).
+- **The headers:** libstdc++'s, gcc's and clang's include directories are the tree `bin/lib/repr-cpp/sysroot.bash` makes from the
+  pinned gcc-15.2.0 tarball (`test/cpp/corpora.edn` `[:pins :gcc-15.2.0 :sha256]`, 438fd996...d25e24e, the one repr-c pins) and
+  the pinned llvm-project-23.1.5 tarball (`[:pins :llvmorg-23.1.5 :sha256]`, fb50b1ea...8d06a6e, clang's resource directory,
+  P20 (b)), with musl 1.2.6's headers beside: an extraction and a derivation on stage 0, no compiler. `ARBACE_C_SYSROOT` names
+  it; `bin/core-kernel attach corpus cpp` sets it (`cpp_sysroot`), and the server inherits it with the current directory, whose
+  `cpp/target/host` the reader reads (CR10-A25). The APKBUILD pin (`:alpine-clang23`) is the oracle's provenance, not read.
+- **No order to fix:** C++'s `.ae` writer is C's layout (`arbace.repr.cpp/unit-text`), maps sorted (CR10-A15 holds); the judge's
+  `.ae` text is that unit text, the forms' and the file form's metadata included through CR6's difference and encoding.
+- **The samples** (`attach check`, 11:14:35-11:15:27 UTC, its last run; CR10-A26): test/cpp/samples' `classes.cpp` (`:full`, 10 forms),
+  `decls.cpp` (17), `vexing.cpp` with `-DN=2 -iquote test/cpp/samples` (`:full`, 3) and `auto.cpp` at gnu++17 (`:full`, 4), the
+  tree's samples that include no header; a file that is not there (thrown both ways, its path); four printed both ways the same,
+  the three `:full` ones the original text byte for byte; the control refused, `:malformed`, at byte 514, in 71 ms. 62 judged, 0
+  failed (55 before).
+- **The corpora** (`bin/core-kernel attach corpus cpp cpp:LIST,... both 1`, mode `:full`: each file read as the round trip's own
+  judge reads it at level 5, under its name, its modelled options and `-iquote` its directory, a coroutines file below C++20 at
+  C++20 (CR10-A27); the lists `bin/lib/repr-cpp/pp-check --corpus C --sample N --lists-only` makes, `bin/cppi list samples`;
+  the gcc tarball's testsuites extracted by pp-check into `.tmp/cpp-gcc`; stage 0, GOMAXPROCS=4):
+
+| list (its files, bytes) | when (UTC) | files | the same both ways | in process | attached (the server's reader) | start-up | peak: server, client |
+|---|---|---:|---:|---|---|---|---|
+| test/cpp/samples (9) and gxx-dg-essential (33), 22 KB | 11:15:27-11:15:52 | 42 (212 forms) | 42 | 9.3 s, 4.5 a second | 9.8 s, 4.3 a second (9.5 s) | 2527 ms | 1960, 1959 MiB |
+| gxx-old-deja-every-10, 134 KB | 09:22:04-09:23:18 | 323 (1343 forms) | 323 | 43.1 s, 7.5 a second | 22.5 s, 14.4 a second (20.9 s) | 2964 ms | 1540, 1743 MiB |
+| c-c++-common-every-10, 462 KB | 09:23:18-09:24:19 | 326 (2954 forms) | 326 | 23.5 s, 13.9 a second | 25.9 s, 12.6 a second (22.9 s) | 3385 ms | 1266, 1272 MiB |
+| gxx-dg-every-10, 1.1 MB | 09:24:19-09:29:30 | 1807 (9810 forms) | 1807 | 184.4 s, 9.8 a second | 107.5 s, 16.8 a second (98.1 s) | 2861 ms | 3047, 3095 MiB |
+| libstdcxx-testsuite-every-40 (each test includes libstdc++'s headers), 515 KB | 09:29:30-09:59:28 | 244 (1593 forms) | 244 | 1355.5 s, 0.2 a second | 432.0 s, 0.6 a second (429.2 s) | 2407 ms | 3044, 3101 MiB |
+| gxx-old-deja whole, 1.6 MB | 09:37:09-09:54:43 | 3229 (14352 forms; 2 thrown) | 3227, then 3229 (below) | 702.0 s, 4.6 a second | 312.0 s, 10.4 a second (291.0 s) | 4311 ms | 2468, 2749 MiB |
+| c-c++-common whole, 4.8 MB | 09:54:43-10:04:12 | 3251 (28500 forms; 5 thrown) | 3251 | 241.2 s, 13.5 a second | 267.8 s, 12.1 a second (234.5 s) | 3701 ms | 2670, 2631 MiB |
+| gxx-dg whole but 3, in three parts at once, 12.6 MB | 10:47:16-11:12:05 | 18063 (107460 forms; 4 thrown) | 18063 | 1627.2 s, 11.1 a second | 1739.6 s, 10.4 a second (1582.8 s) | 2988-3280 ms | 3319, 3312 MiB |
+| gxx-dg's parse/limits-initializer1.C (a 262144-term initializer), its deadline 600 s | 11:08:25-11:14:16 | 1 (20 forms) | 1 | 154.6 s | 162.3 s (144.1 s) | 4554 ms | 3161, 3167 MiB |
+
+  **24799 files read (of the 34280), every one the same both ways (=, CR6's difference, the encodings and the `.ae` texts byte
+  for byte), but two of g++.dg on which the reader overflows its stack, the same way both ways (below).** The first five rows
+  are the own round trip's recorded lists (`test/repr/cpp/roundtrip-results/own/`: the gate's cpp-essential, cpp-roundtrip and
+  cpp-roundtrip-dg parts; gxx-modules' lists are the dg check's, not pp-check's, and not read here); the whole corpora are pp-check's `--sample 1` lists. In process is the slower side where the headers are read: each
+  file is read in process first, which fills the header-skim cache (`.tmp/repr-cpp/skim-cache`, keyed by the headers' contents)
+  that the attached read then finds (libstdcxx-testsuite's 5.6 s a file against 1.8 s); the values are the same either way, as
+  the corpus shows. From 09:37 to 09:59 two runs went at once (libstdcxx-testsuite-every-40 beside gxx-old-deja whole, then
+  c-c++-common whole): their times are not comparable with the others'.
+- **The finding, and its fix (the judge):** gxx-old-deja's whole run judged 2 files "not =", on which the reader throws a
+  NullPointerException: `g++.oliva/ctor1.C` (a dg-error's `A() : x;`, the parser's `skip-balanced!` past the last token, from
+  `fn-body`) and `g++.pt/memtemp19.C` (`template S::operator int();`, an explicit instantiation of a conversion template:
+  `arbace.repr.cpp.convert/decl-forms`'s `vary-meta` of nil). Both ways the same exception, but the judge took its message, nil
+  in process, while the server's reply writes a message-less exception by its printed form (`arbace.attach.server/thrown-head`,
+  "java.lang.NullPointerException"). `arbace.attach.check/thrown` now takes the message as the server writes it; the two files
+  then judged the same both ways (09:56:58-09:57:08). The two exceptions are repr/cpp's own, outside its recorded lists (the own
+  round trip's old-deja sampling holds neither), for repr/cpp's next task.
+- **The reader's crashes and its slowest file (gxx-dg whole):** the first whole run (10:04:12-10:24:05) ended with the client's
+  process: Go's `fatal error: stack overflow` (a goroutine's 1 GB) in an in-process read, which no handler catches. Read attached
+  alone (`attached` mode, the list in three parts, 10:27:20-10:46:08, 18066 items), the server died on two files and the client
+  refused each `:died` and attached again: `cpp0x/nsdmi-union6.C` (a union holding an array of itself; `arbace.repr.cpp.sema`'s
+  `implicit-list` and `sub-elem` without end) and `cpp2a/paren-init38.C` (a derived aggregate initialized from its base); each
+  read in a process of its own dies the same (exit status 2, `goroutine stack exceeds 1000000000-byte limit`, 10:47:24-10:47:37).
+  The same crash both ways, judged by hand: a process's death is no value to compare. A third, `parse/limits-initializer1.C`,
+  went past the attachment's deadline (120 s, `ARBACE_ATTACH_DEADLINE_MS`): it reads in 146 s in process, and both ways the same
+  under a deadline of 600 s (the row above). The gxx-dg row is the rest. The crashes are repr/cpp's (the own round trip's
+  gxx-dg-every-10 holds neither file), for its next task; `REPR_CPP_FILE_SECONDS` (300 s) is the round trip's own bound.
+- **The judge's control (C++, by hand, 11:16:01):** classes.cpp's `:full` read against itself with its forms' texts dropped
+  (`=` still) is refused by CR6's difference (`[:forms 0] "metadata on one side only"`), and with one item's text a byte longer
+  (`[:forms 0 :meta :c/text] ...`): the texts are judged, not only the forms.
+- **The VM's headers:** cpp/target/libraries.sha256 takes 26 headers from the host's packages at recorded digests; on the VM (arm64)
+  6 differ (linux-headers' asm/ and linux/types.h, linux/random.h, which libstdc++'s src/c++11/random.cc reaches) and are left
+  out of the tree, as sysroot.bash says: a file that reads them finds them absent on both paths alike; the main host (amd64) has
+  them at their digests.
+- **Owed:** libstdc++'s testsuite whole (9725 files: about 20 h both ways on one thread at the VM's 7.4 s a file, the headers'
+  reads); the two crashes and the two exceptions, again once repr/cpp's next task fixes the reader; gxx-modules' lists (the dg check's);
+  C++'s compiled server program (§17.9: `bin/heavy-lock bin/core-kernel attach build cpp`) and `attach check` and the corpora
+  against it.
+
 #### Where 740 stops, and the readers after it
 
-Seven crops are attached (C, MLIR, Scheme, assembly, Wasm, LLVM, the JVM). The others, by what each needs:
+Seven crops are attached (C, MLIR, Scheme, assembly, Wasm, LLVM, the JVM); C++ the eighth since queue 760 (§17.11's C++). The
+others, by what each needs:
 - **A native reader of a large front end, not yet tried:** Haskell's (arbace.repr.haskell's native reader; 1989 modules extracted
   on the VM), Python's (arbace.repr.python.parser; CPython 3.14.10's tarball here, not extracted), Rust's (arbace.repr.rust.native;
   its crates here as packed crates), OCaml's (its native reader to be confirmed; the 5.5.0 tarball here). Each fits the design
@@ -3455,6 +3539,9 @@ Seven crops are attached (C, MLIR, Scheme, assembly, Wasm, LLVM, the JVM). The o
   CRS19), so its slices are the next task's, each with its corpus extracted first.
 - **Data the VM lacks:** C++'s native reader (`read-cpp-native`, no oracle) reads libstdc++'s headers from the tree made from gcc
   15.2.0's tarball (bin/lib/repr-cpp/sysroot.bash), which is not here (nor are assembly's a64-libgcc files, the same tarball).
+  *Corrected by queue 760:* the tarball was on the VM by 09:00 UTC, at repr-cpp's pin (the main checkout's `.tmp/c1/gcc/`, where
+  sysroot.bash looks, sha256 438fd996...d25e24e, repr-c's pin too), and llvm-project 23.1.5's (`.tmp/llvm/`, the tree's other
+  tarball) at its pin; C++ is attached below. Assembly's a64-libgcc files are now readable here too.
 - **Java's, next with those:** repr/java's read on javac's tool executable is a build, but its read without javac
   (`--no-javac`, the native parser and provider, JN9e) runs on stage 0 and fits the design; its corpora (jdk26u's sources, the
   Java checks' tests) are here, and its reads are evaluated too.
@@ -3474,7 +3561,11 @@ bin/repr-wasm corpus build                                                      
 bin/llvm-corpus scan                                                            # the split-file sections, then llvm/test whole
 bin/core-kernel attach corpus llvm llvm:SRC:LISTS both 1
 bin/core-kernel attach corpus jvm classes:PLATFORM,JAVAC-CLASSES,... both 1     # after bin/javac-vendor
-for c in scheme asm wasm llvm jvm; do bin/heavy-lock bin/core-kernel attach build $c; done
+for c in gxx-dg gxx-old-deja c-c++-common libstdcxx-testsuite; do                # C++'s whole corpora (queue 760)
+  REPR_CPP_CHECK_WORK=.tmp/attach-cpp/$c bin/lib/repr-cpp/pp-check --corpus $c --sample 1 --lists-only
+  bin/core-kernel attach corpus cpp cpp:$PWD/.tmp/attach-cpp/$c/$c/roundtrip.list both 1
+done
+for c in scheme asm wasm llvm jvm cpp; do bin/heavy-lock bin/core-kernel attach build $c; done
 ```
 
 #### Decisions 740 adds (CR10-A14 onwards; CR10-A11 to A13 are §17.10's)
@@ -3549,6 +3640,46 @@ options) and the reader's recovery come from the corpus's list (a test's RUN lin
 - (c) A bytes tag in CR6.
 - *Recommended: (a)* (a class file is kilobytes); (b) if a printer's output is large. Carried: (a). (Wasm's printer here is the
   canonical text; its binary encoder, when attached, the same rule.)
+
+#### Decisions 760 adds (CR10-A24 onwards)
+
+**DECISION CR10-A24: C++'s reader, which route.** repr/cpp reads a file two ways: from tools/cxxdump's dump of clang's AST (the
+oracle's route, `read-cpp`) or natively (`read-cpp-native`, CX11: the shared preprocessor and the native parser, whose tree is
+clang's AST's shape, converted alike).
+- (a) **The native reader alone**: Arbace's own reader, a file in and CR6's values out, the one the round trip's own judge reads
+  with (CP243 (a)); no host toolchain at read time.
+- (b) Both, the request naming the route: the dump route's input is a host toolchain's output, so its server would convert the
+  oracle tier's dumps, not read C++ (CR10-A14 (c)).
+- *Recommended: (a).* Carried.
+
+**DECISION CR10-A25: the headers and the target a read depends on.** The native reader reads the headers' tree that
+`ARBACE_C_SYSROOT` names (repr/c's preprocessor reads the variable) and Arbace's C++ target `cpp/target/host` relative to the
+current directory (`arbace.repr.cpp.host/gxx-dir`; `REPR_CPP_HOST`, `REPR_CPP_TARGET` others), not a request's argument.
+- (a) **The server inherits them from its client** (ProcessBuilder's environment and directory, as every server does): `bin/core-
+  kernel attach corpus cpp` makes the tree (`cpp_sysroot`) and runs from the checkout's root, `attach check` too; both paths of a
+  read see one tree, so the judge compares like with like. A REPL that attaches C++ sets them as the command does.
+- (b) The request names the tree (`:sysroot`) and the server binds it: repr/c's preprocessor reads an environment variable, not a
+  binding, so this changes repr/c (a dynamic variable beside the variable), every C and C++ read's code path.
+- (c) The server makes the tree itself at its start: the tarballs then a condition of every attachment, also of one that reads no
+  header.
+- *Recommended: (a)*, the departure from CR10-A12's rule (the request names every setting) stated: the tree is the environment
+  of both paths, not a setting of one read; (b) when a client attaches C++ from another directory or with another tree than
+  its own. Carried: (a).
+
+**DECISION CR10-A26: C++'s samples in attach check.**
+- (a) **The tree's samples that include no header** (test/cpp/samples' classes, decls, vexing, auto): the gate's core-attach step
+  needs neither tarball (gcc's 101 MB, llvm-project's 179 MB) and stays seconds; the headers' reads are the corpora's proof.
+- (b) A sample with `<iostream>` (test/cpp/samples/io.cpp: 368455 tokens, 19 s, 1.9 GB on the VM), the step then needing both
+  tarballs and the tree.
+- *Recommended: (a).* Carried.
+
+**DECISION CR10-A27: C++'s corpora, which reads.**
+- (a) **Mode `:full`, as the own judge's level 5 reads** (the forms with each item's text and the file's head as metadata, which
+  the judge compares through CR6's difference and encoding): mode `:lines`' forms are the same forms (`=`) without that
+  metadata, and its file form the same less `:positions :full` (checked on classes.cpp, io.cpp and g++.dg's DRs/dr188.C), so one
+  read proves both.
+- (b) Both modes, each file twice: twice the time for no form `:full` lacks.
+- *Recommended: (a).* Carried.
 
 ## 18. The managed dialect (CR7)
 

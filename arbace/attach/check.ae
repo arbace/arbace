@@ -15,7 +15,8 @@
                         assembly's asm:ARCH:LIST (a list of bin/repr-asm --arch ARCH corpus lists), Wasm's wast:DIR (the
                         testsuite's scripts, each read whole by :read-wast; the commands read counted), LLVM's
                         llvm:SRC:LIST,... (repr/llvm's lists, llvm/test's paths under SRC), the JVM's classes:DIR,JAR,...
-                        (the class files under each directory and in each jar); every
+                        (the class files under each directory and in each jar), C++'s cpp:LIST,... (repr/cpp's round trip
+                        lists, each file read natively in mode :full as the own judge reads it); every
                         STEP-th item, or list:FILE (one {:id :args} a line, as MODE list prints them); MODE both (each read
                         both ways and judged), local or attached (one path, for its speed and memory), list (the items printed,
                         so that an attached run's process loads no crop to list them). One line a failure, then the totals:
@@ -36,10 +37,12 @@
 
 (defn- thrown
   "[:thrown MESSAGE], and the exception's data when it has any (queue 740: an assembly reader's refusal, {:at :asm/refused}),
-  without the keys the attachment adds (:attach/...)."
+  without the keys the attachment adds (:attach/...). The message as the server's reply writes it (arbace.attach.server's
+  thrown-head): an exception without one by its printed form (queue 760: C++'s reader throwing a NullPointerException, nil in
+  process, \"java.lang.NullPointerException\" through the pipe, judged \"not =\" before)."
   [^Throwable e]
   (let [d (not-empty (into {} (remove #(and (keyword? (key %)) (= "attach" (namespace (key %))))) (ex-data e)))]
-    (cond-> [:thrown (.getMessage e)] d (conj d))))
+    (cond-> [:thrown (or (.getMessage e) (str e))] d (conj d))))
 
 (defn- outcome
   "f's value, or [:thrown MESSAGE DATA?] (the thrown message and data, as the in-process reader's caller would see them)."
@@ -66,6 +69,8 @@
    :llvm (fn [a] (when (and (map? a) (:forms a))
                    (str ((requiring-resolve 'arbace.repr.llvm/module-text) "llvm.attached" (:forms a))
                         (when (:layer a) ((requiring-resolve 'arbace.repr.llvm.full/layer-text) (:layer a))))))
+   ;; C++'s: the unit's .ae text (arbace.repr.cpp/unit-text, C's layout, as bin/repr-cpp read writes it)
+   :cpp (fn [a] (when (and (map? a) (:file-form a)) ((requiring-resolve 'arbace.repr.cpp/unit-text) a)))
    ;; the JVM's: each form's layout (arbace.repr.jvm/layout)
    :jvm (fn [a] (when (and (map? a) (:forms a)) (apply str (map (requiring-resolve 'arbace.repr.jvm/layout) (:forms a)))))
    :scheme (fn [a] (when (and (map? a) (:forms a))
@@ -239,7 +244,14 @@
    ;; the JVM's: a fixture class file of the tree in each mode and in a jar, a file that is no class file
    :jvm [{:path ".tmp/attach-check/J.class"} {:path ".tmp/attach-check/J.class" :mode :symbolic} {:path ".tmp/attach-check/J.class" :mode :bare}
          {:jar ".tmp/attach-check/J.jar" :entry "J.class" :mode :symbolic}
-         {:path "test/js/own/bun-loaders2/app/data/blob.wasm"}]})
+         {:path "test/js/own/bun-loaders2/app/data/blob.wasm"}]
+   ;; C++'s (queue 760): the tree's samples that include no header (the headers' tree is the corpus's, CR10-A25), at their round
+   ;; trip's standard, with :full and without, with an option; a file that is not there (thrown both ways)
+   :cpp [{:path "test/cpp/samples/classes.cpp" :main "classes.cpp" :std "c++23" :full true}
+         {:path "test/cpp/samples/decls.cpp" :main "decls.cpp" :std "c++23"}
+         {:path "test/cpp/samples/vexing.cpp" :main "vexing.cpp" :std "c++23" :args ["-DN=2" "-iquote" "test/cpp/samples"] :full true}
+         {:path "test/cpp/samples/auto.cpp" :main "auto.cpp" :std "gnu++17" :full true}
+         {:path "test/cpp/samples/absent.cpp" :main "absent.cpp" :std "c++23"}]})
 
 (def crop-prepare
   "What a crop's samples need made first: Wasm's binary module, wasm-sample.wast's first module encoded (no .wasm module is in
@@ -282,12 +294,14 @@
         pl (requiring-resolve (symbol (str "arbace.attach." (name crop)) "print-local"))
         prints (vec (for [[a v] (map vector args local)
                           :when (and (map? v) (seq (:forms v)) (not (and (map? (first (:forms v))) (:head (first (:forms v))))))]
-                      (let [pa (cond-> (select-keys v [:forms :layer :dialect]) (not (layer-prints crop)) (dissoc :layer))
+                      (let [pa (cond-> (select-keys v [:forms :layer :dialect :file-form]) (not (layer-prints crop)) (dissoc :layer))
                             r (at/request crop (assoc pa :verb :print))]
                         [(= r (pl pa))
                          (cond (= :bare (:mode a)) true   ; the JVM's bare forms set the producer's choices aside: other bytes
                                (= crop :jvm) (= r (.formatHex (java.util.HexFormat/of) ^bytes ((requiring-resolve 'arbace.attach.jvm/class-bytes) a)))
                                (:layer pa) (= r (or (:text a) (slurp (:path a))))
+                               ;; C++'s mode :full: the file form says so, its print the original's bytes (Latin-1, one character a byte)
+                               (and (= crop :cpp) (:full a)) (= r ((requiring-resolve 'arbace.repr.cpp/latin1) (:path a)))
                                :else true)
                          (count r)])))
         _ (at/detach crop)
@@ -304,7 +318,7 @@
               (or (same crop l r) (str "the same both ways (" (if (and (map? l) (:forms l)) (str (count (:forms l)) " forms" (when (:error l) ", an error")) (pr-str l)) ")"))
               (when (zero? i) (str "; the server started in " (:start-ms h) " ms")))])
       [[(str nm " print") (every? #(and (first %) (second %)) prints)
-        (str (count prints) " printed both ways the same" (cond (layer-prints crop) "; with a layer, the original text byte for byte" (= crop :jvm) "; the class file's bytes (as hex) the original's, but the bare forms'") " ("
+        (str (count prints) " printed both ways the same" (cond (layer-prints crop) "; with a layer, the original text byte for byte" (= crop :cpp) "; with :full, the original text byte for byte" (= crop :jvm) "; the class file's bytes (as hex) the original's, but the bare forms'") " ("
              (str/join ", " (map #(str (nth % 2) " characters") prints)) ")")]
        [(str nm " garbled-forms") (first ctl) (second ctl)]])))
 
@@ -386,6 +400,31 @@
     (vec (for [[n p] rows :when (not (str/starts-with? p "split/"))]
            {:id n :args {:path (cond (str/starts-with? p "/") p (str/starts-with? p "llvm/") (str src "/" p) :else (str root "/" p)) :full true}}))))
 
+(defn- cpp-items
+  "C++'s round trip lists (comma-separated; bin/repr-cpp's gxx.list format, NAME STD G++'S-ARGS PATH MODELLED-ARGS tab-separated, as
+  bin/lib/repr-cpp/pp-check --lists-only writes LISTS/CORPUS/roundtrip.list), each file read as the round trip's own judge reads it
+  (arbace.repr.cpp.rtcheck/run, REPR_CPP_JUDGE=own): natively, under its name, the modelled options and -iquote its directory, in
+  mode :full (level 5's read, the forms with their texts); a file of g++.dg/coroutines or given -fcoroutines below C++20 at
+  C++20, as bin/lib/repr-cpp/roundtrip makes its list. The id CORPUS/NAME (the list's directory the corpus; a name already under
+  it kept, samples/x.cpp), as the round trip's records name them; a file in two lists read once."
+  [^String lists]
+  (let [seen (java.util.HashSet.)]
+    (vec (for [l (str/split lists #",")
+               :let [corpus (.getName (.getParentFile (.getAbsoluteFile (java.io.File. ^String l))))]
+               r (str/split-lines (slurp l))
+               :when (and (not (str/blank? r)) (not (str/starts-with? r "#")))
+               :let [[nm std gargs path cargs] (str/split r #"\t" -1)
+                     y (str/replace std #"^(gnu|c)\+\+" "")
+                     std (if (and (or (str/starts-with? nm "coroutines/") (str/includes? (str " " gargs " ") " -fcoroutines "))
+                                  (#{"98" "03" "11" "14" "17"} y))
+                           (if (str/starts-with? std "gnu") "gnu++20" "c++20")
+                           std)
+                     id (if (str/starts-with? nm (str corpus "/")) nm (str corpus "/" nm))]
+               :when (.add seen id)]
+           {:id id :args {:path path :main nm :std std :full true
+                          :args (into (vec (remove str/blank? (str/split (or cargs "") #"\s+")))
+                                      ["-iquote" (str (.getParent (java.io.File. ^String path)))])}}))))
+
 (defn- class-items
   "The class files of each source (comma-separated): a directory's (every .class under it, by sorted path) or a jar's (every
   .class entry, by sorted name), each read in :full (repr/jvm's round trip's mode)."
@@ -421,6 +460,7 @@
                     (str/starts-with? spec "asm:") (let [[_ arch l] (str/split spec #":" 3)] (asm-items arch l))
                     (str/starts-with? spec "wast:") (wast-items (subs spec 5))
                     (str/starts-with? spec "llvm:") (let [[_ src ls] (str/split spec #":" 3)] (llvm-items root src ls))
+                    (str/starts-with? spec "cpp:") (cpp-items (subs spec 4))
                     (str/starts-with? spec "classes:") (class-items (subs spec 8))
                     :else (throw (ex-info (str "attach corpus: no spec " spec) {})))
         items (vec (take-nth (long step) items))
