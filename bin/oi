@@ -456,6 +456,22 @@ cmd_stdlib() {
   if [ "$OI_STDLIB" = ocamlc ]; then cmd_stdlib_ocamlc; else cmd_stdlib_native; fi
 }
 
+# stdlib_locked KEY BUILD: the library built by BUILD under .tmp/oi/stdlib.lock, one build at a time, the key read again once the lock is
+# ours, removed before the build and written after it (queue 742, the review of 723: two unlocked builds, each beginning with rm -rf of
+# stdlib-native-build and LIB, failed each other's or keyed a library the other was still writing; ocaml-full's and ocaml-ppx-expect's
+# chains both run cmd_stdlib). BUILD runs as a plain statement, so errexit stops it at its first failing step; its status is checked
+# again for a caller where errexit is off. A reader of stdlib-native-build outside bin/oi (bin/repr-ocaml's rt_types) takes the lock shared.
+stdlib_current() { [ -f "$LIB/key" ] && [ "$(cat "$LIB/key")" = "$1" ]; }
+stdlib_locked() {
+  local key=$1 build=$2
+  stdlib_current "$key" && { echo "oi: stdlib up to date ($LIB)"; return 0; }
+  ( flock 9
+    stdlib_current "$key" && { echo "oi: stdlib up to date ($LIB), built by another run"; exit 0; }
+    rm -f "$LIB/key"
+    "$build"; s=$?; [ "$s" = 0 ] || exit "$s"
+    echo "$key" > "$LIB/key" ) 9> "$OI_DIR/stdlib.lock"
+}
+
 # the stdlib's sources prepared as stdlib/Makefile does (sys.ml from sys.ml.in, the module aliases of stdlib.ml and the *Labels.mli expanded)
 # in the directory B, no compiler
 stdlib_prepare() {
@@ -486,7 +502,9 @@ native_key() {
 cmd_stdlib_native() {
   mkdir -p "$OI_DIR"; need_source
   local key; key=$(native_key)
-  if [ -f "$LIB/key" ] && [ "$(cat "$LIB/key")" = "$key" ]; then echo "oi: stdlib up to date ($LIB)"; return 0; fi
+  stdlib_locked "$key" cmd_stdlib_native_locked
+}
+cmd_stdlib_native_locked() {
   local b=$OI_DIR/stdlib-native-build
   stdlib_prepare "$b"
   rm -rf "$LIB" "$TESTLIB"; mkdir -p "$LIB" "$TESTLIB"
@@ -496,14 +514,15 @@ cmd_stdlib_native() {
   typer_ns stdlib-build --debug --dir "$b" --out "$LIB" --bases "$b/bases.txt" --testing testing --testing-out "$TESTLIB" > "$OI_DIR/stdlib-build.log" || { tail -20 "$OI_DIR/stdlib-build.log" >&2; die "stdlib: native build failed"; }
   tail -1 "$OI_DIR/stdlib-build.log"
   libs_native
-  echo "$key" > "$LIB/key"
   echo "oi: stdlib: $(wc -l < "$LIB/order.txt") units, $(du -sh "$LIB" | cut -f1) of Lambda, in $LIB (native)"
 }
 
 cmd_stdlib_ocamlc() {
   mkdir -p "$OI_DIR"; need_tree
   local key; key=$(stdlib_key)
-  if [ -f "$LIB/key" ] && [ "$(cat "$LIB/key")" = "$key" ]; then echo "oi: stdlib up to date ($LIB)"; return 0; fi
+  stdlib_locked "$key" cmd_stdlib_ocamlc_locked
+}
+cmd_stdlib_ocamlc_locked() {
   local b=$OI_DIR/stdlib-build
   stdlib_prepare "$b"
   rm -rf "$LIB" "$TESTLIB"; mkdir -p "$LIB" "$TESTLIB"
@@ -550,7 +569,6 @@ cmd_stdlib_ocamlc() {
   cp "$TOP/testsuite/lib/testing.ml" "$TOP/testsuite/lib/testing.mli" "$TESTLIB/"
   (cd "$TESTLIB" && ocamlc -w -a -c testing.mli testing.ml && "$OCD" --mode lambda --simplify -I . --prefix testing --file testing.ml testing.ml > Testing.ae)
   libs_ocamlc
-  echo "$key" > "$LIB/key"
   echo "oi: stdlib: $(wc -l < "$LIB/order.txt") units, $(du -sh "$LIB" | cut -f1) of Lambda, in $LIB"
 }
 
