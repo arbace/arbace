@@ -2,14 +2,15 @@
 
 Status: survey, 2026-12-18 (06:02-06:23 UTC by `date -u`), at the user's request of 2026-12-13, started before the
 reaps-18 tag by the user's ruling of 2026-12-18 ("start now": a reading and writing task on the host's idle capacity). Design
-work with measurements, not an implementation: no file under `arbace/`, `go/`, `bin/`, `tools/` or `test/` changed; the only file
-written is this one. Nothing here is adopted. The decisions are the user's, as proposals DHS1-DHS14 (§10); the stages are DH0-DH6
+work with measurements, not an implementation: no file under `arbace/`, `go/`, `bin/` or `test/` changed; this file and the two
+measurement scripts (`tools/defhash/`) are the branch's. Nothing here is adopted. The decisions are the user's, as proposals DHS1-DHS14 (§10); the stages are DH0-DH6
 (§8).
 
 Base: branch `definition-hash-survey-1218` from `main` `039f5cc05`. The work was reading, light counting and three small
 measurement scripts on stage 0 (`target/seed/amd64/arbace`, linked from the worktree `gg5-fix-1216` by `bin/seed --link`, its pins
 main's), each run under `GOMAXPROCS=4 GOMEMLIMIT=2GiB`, at most 1.2 GiB resident and 46 s; no build, no gate, no lock, while GG5's
-fourth clean run held the host. The scripts and their outputs stay in the worktree's `.tmp/dhs/` (kept with the worktree):
+fourth clean run held the host. The scripts are `tools/defhash/census.ae` and `tools/defhash/analyze.ae`; their outputs (and the shell's) are kept outside git in
+the main checkout's `.tmp/keep/dhs-1218/` (the history's trees in its `hist/`):
 
 - `census.ae`: every top-level form of the files named, read by Arbace's reader in its own namespace (aliases from its `ns` form),
   one line each: file, namespace, ordinal, head, name, first and last line, a SHA-256 of the form printed with its metadata but
@@ -616,7 +617,7 @@ DH4 is independent and the cheapest (DHS11).
   `.tmp/gate-clean/039f5cc0565889c9b26362fb02d9bd095f507684/.tmp/gate/go-build.log` and its `target/arbace-go/` (`aot/`,
   `aot/aot.edn`, `aot/packages.edn`, `j2g.log`, `j2g/prog/`, `j2g-tests/prog/`).
 - arbace-2026's history, tag `arbace-2026-final`, read in `/root/arbace-mac.git`: the 45 sampled commits from `675ccd435` to
-  `ed9f51f55` (the list in the worktree's `.tmp/dhs/hist/commits.txt`), and this repository's `fe3ceb8ab`, `f6a3d21d3`,
+  `ed9f51f55` (the list in `.tmp/keep/dhs-1218/hist/commits.txt`), and this repository's `fe3ceb8ab`, `f6a3d21d3`,
   `23a2e5f32`, `471358935`, `056b623e4`.
 - Prior art not fetched (each marked **to verify** where cited): Unison (unison-lang.org, "The big idea"); GHC's commentary,
   "Recompilation avoidance"; the rustc dev guide, "Incremental compilation in detail"; Bazel's remote caching and Java header
