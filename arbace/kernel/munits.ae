@@ -218,14 +218,47 @@
 
 (defn top-name
   "A top-level operation's unit's name before it is made unique: [OP & PARTS], the parts its attributes' :sym, :kind, :name,
-  :module, :index, :data, :elem, :func (when atoms), its :item's or :form's head and name (a crop's forms), its :header's :file."
+  :module, :index, :data, :elem, :func (when atoms), its :item's or :form's head and name (a crop's forms), its :header's :file;
+  a Python code object's (unit.python with a :qualname) its :kind and :qualname alone, not its path of constants' indices
+  (:sym, the link's: CR6-P24, review 757 M7)."
   [op]
   (let [a (attrs-of op)]
     (mapv #(if (symbol? %) (str %) %)
-          (concat [(k/op-name op)]
-                  (keep #(let [v (get a %)] (when (atomic? v) v)) [:sym :kind :name :module :index :data :elem :func])
-                  (when-let [it (or (:item a) (:form a))] (item-name it))
-                  (when-let [f (:file (:header a))] (when (atomic? f) [f]))))))
+          (if (and (= 'unit.python (k/op-name op)) (string? (:qualname a)) (atomic? (:kind a)))
+            [(k/op-name op) (:kind a) (:qualname a)]
+            (concat [(k/op-name op)]
+                    (keep #(let [v (get a %)] (when (atomic? v) v)) [:sym :kind :name :module :index :data :elem :func])
+                    (when-let [it (or (:item a) (:form a))] (item-name it))
+                    (when-let [f (:file (:header a))] (when (atomic? f) [f])))))))
+
+(defn update-attrs "op with f applied to its :attrs." [op f]
+  (apply list (concat (take 4 op) (mapcat (fn [[kk v]] [kk (if (= kk :attrs) (f v) v)]) (k/op-pairs op)))))
+
+(defn- code-ref "A code object's path where a map holds it, :code (sym PATH), else nil." [x]
+  (when (and (seq? x) (= 'sym (first x)) (= 2 (count x)) (string? (second x))) (second x)))
+
+(defn- map-code-refs
+  "x with f applied to the path of every :code (sym PATH) its maps hold (a constant's, an obj.closure's), at every depth."
+  [f x]
+  (cond (map? x) (into {} (map (fn [[a b]] [a (if-let [r (when (= a :code) (code-ref b))] (list 'sym (f r)) (map-code-refs f b))]) x))
+        (seq? x) (apply list (map #(map-code-refs f %) x))
+        (vector? x) (mapv #(map-code-refs f %) x)
+        (set? x) (into #{} (map #(map-code-refs f %) x))
+        :else x))
+
+(defn path-out
+  "A Python code object's operation without its path of constants' indices (CR6-P24): [OP PATH], OP without :sym and every
+  :code (sym PATH.I...) it holds (its constants', its obj.closures') made (sym .I...); [op nil] when it has no :sym, or a
+  :code's path already starts with \".\" (no bijection then)."
+  [op]
+  (let [p (:sym (attrs-of op)) dot (volatile! false)]
+    (map-code-refs #(do (when (.startsWith ^String % ".") (vreset! dot true)) %) op)
+    (if (or (not= 'unit.python (k/op-name op)) (not (string? p)) @dot)
+      [op nil]
+      [(map-code-refs #(if (.startsWith ^String % (str p ".")) (subs % (count p)) %) (update-attrs op #(dissoc % :sym))) p])))
+
+(defn path-in "path-out's inverse: op with :sym PATH, every :code (sym .I...) it holds made (sym PATH.I...)." [op ^String p]
+  (map-code-refs #(if (.startsWith ^String % ".") (str p %) %) (update-attrs op #(assoc % :sym p))))
 
 (defn- region-key
   "A region's name within its operation: its method ([CLASS KEY], unit.java's :methods), else the name of the first var its
@@ -300,7 +333,8 @@
   with its ids from 1, its values from %0, the alias definitions it uses before it, its header {:next-id N :source {:crop C
   :unit NAME}}. The link unit holds the program's forms that are no operation, then (op [] unit.link [] :attrs {:header H
   :units [ENTRY ...]} :id 1): H the program's header but its :next-id; an ENTRY [:form J] (the link's J-th form), [NAME BASE]
-  (a unit and its bases {:values V :lines L}: its values' least %N, its least source line, each left out when 0 or none), [NAME BASE
+  (a unit and its bases {:values V :lines L :path P}: its values' least %N, its least source line, each left out when 0 or
+  none, a Python code object's path of constants' indices, path-out's), [NAME BASE
   [[RNAME RBASE] ...]] (a shell, the operation without its :regions, and its regions' units; an operation of region-ops
   without :regions is a unit, [NAME BASE]) or [NAME BASE [[SNAME SBASE] ...] :slices]; and, when a unit of a crop of
   counter-crops holds a process counter, :counters counters-name, the unit (the units' last) of one (op [] unit.link []
@@ -312,10 +346,11 @@
         bases (uniq (mapv top-name ops))
         counted (contains? counter-crops crop)
         mk (fn [nm op]
-             (let [vb (value-base op) cb (when counted (class-base op)) lb (line-base crop op)
+             (let [[op pb] (path-out op)
+                   vb (value-base op) cb (when counted (class-base op)) lb (line-base crop op)
                    op1 (cond-> (shift-values op (- vb)) cb (shift-classes (- (long cb))) lb (as-> o (map-lines crop o #(- (long %) (long lb)))))
                    [op2 nid] (renumber op1)]
-               [(cond-> {} (pos? vb) (assoc :values vb) cb (assoc :classes cb) lb (assoc :lines lb))
+               [(cond-> {} (pos? vb) (assoc :values vb) cb (assoc :classes cb) lb (assoc :lines lb) pb (assoc :path pb))
                 {:header {:next-id nid :source {:crop crop :unit nm}} :forms (conj (aliases-for defs op2) op2)}]))
         shell-of (fn [op] (apply list (concat (take 4 op) (mapcat identity (remove #(= :regions (first %)) (k/op-pairs op))))))
         made (mapv (fn [nm op]
@@ -379,9 +414,10 @@
         cur (volatile! 1)
         crop (:crop (:source header))
         place (fn [u b ^long skip]
-                (let [{vb :values cb :classes lb :lines} b
+                (let [{vb :values cb :classes lb :lines pb :path} b
                       cb (or cb (get cmap (:unit (:source (:header u)))))
-                      op (cond-> (shift-values (body-op u) (long (or vb 0))) cb (shift-classes cb) lb (as-> o (map-lines crop o #(+ (long %) (long lb)))))
+                      op (cond-> (shift-values (body-op u) (long (or vb 0))) cb (shift-classes cb) lb (as-> o (map-lines crop o #(+ (long %) (long lb))))
+                           pb (path-in pb))
                       base @cur
                       op (walk-op op #(+ base (long %) -1 (- skip)))]
                   (vswap! cur + (- (long (:next-id (:header u))) 1 skip))
@@ -702,6 +738,19 @@
             (add! [:control "data-edit" (and (= mv want) (> (count want) 1))
                    (str (count mv) " of " (dec (count kb)) " units moved by name, " (count want) " name the type (the shell and "
                         (dec (count want)) " bindings)" (when (not= mv want) (str "; moved " (pr-str (sort-by k/pr-data mv)))))]))))
+      ;; a Python module's constant inserted first (CR6-P24; review 757 M7): every later code object's path of constants'
+      ;; indices moves (the link's), no unit's name; the module's unit alone moves
+      (let [pp (str root "/test/core/kernel/python_sample.ir")
+            [p2] (edit-input "python-const" pp nil [":consts [0 {:tuple [\"*\"]}" ":consts [\"new\" 0 {:tuple [\"*\"]}" nil] work)
+            [[_ pu]] (lower-input root "python" "python_sample" pp nil)
+            [[_ pu2]] (lower-input root "python" "python_sample" p2 nil)]
+        (if (or (vector? pu) (vector? pu2))
+          (add! [:control "python-constant-inserted" false (str "not lowered: " (pr-str (if (vector? pu) pu pu2)))])
+          (let [ka (dissoc (unit-keys reg pu) [:link]) kb (dissoc (unit-keys reg pu2) [:link])
+                mv (vec (for [n (keys kb) :when (and (contains? ka n) (not= (get ka n) (get kb n)))] n))
+                renamed (count (remove (set (keys ka)) (keys kb)))]
+            (add! [:control "python-constant-inserted" (and (= mv [["unit.python" :module "<module>"]]) (zero? renamed))
+                   (str (count mv) " of " (count kb) " units moved " (pr-str mv) ", " renamed " renamed")]))))
       ;; a binding that uses another's value is not sliced (CR6-P19): the module stays one unit
       (let [t (swap1 (k/print-unit (canonical hu)) "unit.global-set [%1]" "unit.global-set [%0]")
             op (first (filter #(= 'unit.haskell (k/op-name %)) (filter k/op? (:forms (k/read-unit t)))))]
