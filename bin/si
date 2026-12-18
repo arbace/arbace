@@ -149,10 +149,30 @@ si_light=$light_dir/si-light
 # its auxiliary/WordBreakTest.txt (SI_UCD_DIR), and since SCS37 (a) TestNormalizationUAX15 its NormalizationTest.txt
 si_ucd=${ARBACE_SCHEME_UCD:-$root/.tmp/scheme/ucd-16.0.0}
 case $root in */.tmp/worktrees/*|*/.tmp/gate-clean/*) [ -n "${ARBACE_SCHEME_UCD:-}" ] || si_ucd=${root%%/.tmp/*}/.tmp/scheme/ucd-16.0.0 ;; esac
+# queue 723: the light driver's builds one at a time under .tmp/si/si.lock (two unlocked builds, each beginning with rm -rf
+# .tmp/si/print, failed each other's, as rv64i's in GG5's fourth clean run), kept by the key of what they read: si's runtime and
+# driver, psyntax.pp's forms, repr/go's and repr/scheme's printers, bin/build-go and Go's VERSION
+si_key() {
+  { cat "${ARBACE_GOROOT:-/root/tamago-go}/VERSION" "$root/bin/build-go" "$root/bin/repr-scheme"
+    { find "$root/go/arbace/scm.ae" "$root/go/arbace/scm" "$root/test/scheme/si-driver" "$root/scheme/psyntax/psyntax.pp.ae" -type f
+      find "$root/arbace/repr/go.ae" "$root/arbace/repr/go" "$root/arbace/repr/scheme.ae" "$root/arbace/repr/scheme" -name '*.ae' -type f
+      find "$root/bin/lib/build-go" -type f; } | LC_ALL=C sort | xargs sha256sum; } | sha256sum | cut -c1-64
+}
+si_current() { [ -x "$si_light" ] && [ -s "$light_dir/psyntax.pp.ss" ] && [ -d "$light_dir/print/mod" ] && [ "$(cat "$light_dir/si-light.key" 2>"$TMPDIR/si-key.err")" = "$1" ]; }
+# si_locked CMD...: CMD under the lock (never from under it: flock's lock is not reentrant)
+si_locked() { mkdir -p "$light_dir"; ( flock 9; "$@" ) 9> "$light_dir/si.lock"; }
+light_build() {  # KEY: psyntax.pp printed and the driver built again, the key written after (the lock held)
+  rm -f "$light_dir/si-light.key"
+  # written beside and renamed: a run of the driver reads it while bin/si light builds again
+  "$root/bin/repr-scheme" print "$root/scheme/psyntax/psyntax.pp.ae" > "$light_dir/psyntax.pp.ss.new" || return 1
+  mv -f "$light_dir/psyntax.pp.ss.new" "$light_dir/psyntax.pp.ss" && si_print_build build && echo "$1" > "$light_dir/si-light.key"
+}
+light_ensure() { si_current "$1" || light_build "$1"; }
+si_unit() { rm -f "$light_dir/si-light.key"; si_print_build test "$@"; }
+# light: the light driver built when its key is stale, the key read again once the lock is ours (bin/si light: built again)
 light() {
-  mkdir -p "$light_dir"
-  "$root/bin/repr-scheme" print "$root/scheme/psyntax/psyntax.pp.ae" > "$light_dir/psyntax.pp.ss"
-  si_print_build build
+  local key; key=$(si_key)
+  si_current "$key" || si_locked light_ensure "$key"
 }
 # si_print_build test|build ARGS: go/arbace/scm (and the driver) printed by repr/go, then go test or go build
 si_print_build() {
@@ -262,7 +282,8 @@ aot_module() {
   mkdir -p "$aot_mod/scm" "$aot_mod/scmaot" "$aot_dir/bin"
   printf 'module arbace\n\ngo 1.27\n' > "$aot_mod/go.mod"
   rm -f "$aot_mod"/scm/*.go
-  for f in "$light_dir"/print/mod/scm/*.go; do case $f in *_test.go) ;; *) cp "$f" "$aot_mod/scm/" ;; esac; done
+  # under the light driver's lock (queue 723): no build or unit rewrites the print while it is copied
+  ( flock 9; for f in "$light_dir"/print/mod/scm/*.go; do case $f in *_test.go) ;; *) cp "$f" "$aot_mod/scm/" ;; esac; done ) 9> "$light_dir/si.lock"
   si_exec --aot-boot "$aot_dir/psyntax.ir"
   local key; key=$(cat "$aot_dir/psyntax.ir" "$root/arbace/scheme/aot.ae" | sha256sum | cut -c1-16)
   local cached=$aot_dir/psyntax-$key
@@ -574,8 +595,9 @@ case $cmd in
       [ $rc != 0 ] || rm -rf "$cdir"
       exit $rc
     fi
-    si_print_build test "$@" ;;
-  light) light ;;
+    # under the light driver's lock (queue 723), the key removed: the print is made again, the driver's next use builds it again
+    si_locked si_unit "$@" ;;
+  light) key=$(si_key); si_locked light_build "$key" ;;
   interp-check) interp_check "$@" ;;
   aot)
     aot_module; : > "$light_dir/empty.in"
