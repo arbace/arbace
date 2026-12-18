@@ -12,7 +12,8 @@
                                                 env-wslots *items* *free* *exits* *defined* *poll* *callees* *label-codes* *fid*
                                                 *entry-poll* *callable* *pendable* *pending* *steps* *wregs* *f32-nan* *ret-f32*
                                                 *va-store* *bits-sign* *vla-sp* *igoto-cmp* *frame* *slow* *ffree* *fregs* *labels* *tls*
-                                                env-fflags env-round *isa-state* *x87-round* *wstride* wcount-off wconst-all *wcarry*]]
+                                                env-fflags env-round *isa-state* *x87-round* *wstride* wcount-off wconst-all *wcarry*
+                                                *x87-mode* *x87-inexact*]]
             [arbace.repr.asm.arm64.enc :as enc]
             [arbace.string :as str]))
 
@@ -856,7 +857,8 @@
 (defn- gen-qcmp
   "crt's CmpOp of the software format t (op eq ne lt le gt ge) over a and b, as 0 or 1: an operand of an exponent all ones (an
   infinity or a NaN) the slow exit (the operation's step); else each operand's sign-magnitude key (the magnitude, negated for
-  a negative value: +0 and -0 equal) compared as a signed 128-bit integer."
+  a negative value: +0 and -0 equal; x87's exponent at least 1 for a significand not 0) compared as a signed 128-bit
+  integer."
   [t op a b]
   (when-not (:float t) (refuse "native" nil "a comparison of " (:name t) ": a decimal type's (crt's)"))
   (wcheck! t false "a comparison")
@@ -871,6 +873,13 @@
                  (ins! (list 'movz (X 17) (imm 0x7fff)))
                  (ins! (list 'cmp (X 16) (X 17)))
                  (bcond! "eq" slow)
+                 ;; x87's exponent at least 1 for a significand not 0: a denormal's or a pseudo-denormal's 0 scales as 1
+                 ;; does (crt's qmag, review 775's M3)
+                 (when x87
+                   (ins! (list 'cmp (X lo) (imm 0)))
+                   (ins! (list 'cset (X 17) 'ne))
+                   (ins! (list 'cmp (X 16) (X 17)))
+                   (ins! (list 'csel (X 16) (X 16) (X 17) 'hs)))
                  (when-not x87 (ins! (list 'and (X 16) (X hi) (imm Long/MAX_VALUE))))
                  (br! pos (fn [off] (list 'tbz (X hi) (imm (if x87 15 63)) (imm off))))
                  (ins! (list 'negs (X lo) (X lo)))
@@ -958,9 +967,10 @@
   x9 the sign and exponent; b: x10, x11, its sign flipped by x4), each finite and normal (xnorm: the integer bit set, the
   exponent neither 0 nor all ones) or fail; their biased exponents in x16 and x0."
   [fail]
-  (ins! (list 'ldr (X 16) (ctx env-round)))
-  (ins! (list 'ldr (X 16) (mem (X 16) (imm 0))))
-  (cbnz! 16 fail)
+  (when *x87-mode*
+    (ins! (list 'ldr (X 16) (ctx env-round)))
+    (ins! (list 'ldr (X 16) (mem (X 16) (imm 0))))
+    (cbnz! 16 fail))
   (ins! (list 'ldr (X 8) (mem (X 1) (imm 0))))
   (ins! (list 'ldr (X 9) (mem (X 1) (imm 8))))
   (ins! (list 'ldr (X 10) (mem (X 2) (imm 0))))
@@ -1105,10 +1115,11 @@
         (ins! (list 'cmp (X 16) (X 17)))
         (bcond! "gt" fail)
         (cbz! 8 exact)
-        (ins! (list 'ldr (X 17) (ctx env-fflags)))
-        (ins! (list 'ldr (X 0) (mem (X 17) (imm 0))))
-        (ins! (list 'orr (X 0) (X 0) (imm 32)))
-        (ins! (list 'str (X 0) (mem (X 17) (imm 0))))
+        (when *x87-inexact*
+          (ins! (list 'ldr (X 17) (ctx env-fflags)))
+          (ins! (list 'ldr (X 0) (mem (X 17) (imm 0))))
+          (ins! (list 'orr (X 0) (X 0) (imm 32)))
+          (ins! (list 'str (X 0) (mem (X 17) (imm 0)))))
         (deflabel! exact)
         (ins! (list 'orr (X 16) (X 16) (X 4)))
         (ins! (list 'str (X 9) (mem (X 3) (imm 0))))

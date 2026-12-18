@@ -465,14 +465,17 @@ EOF2
     echo "   ok   edges: fill6, copy200, bits63$( [ $isa = arm64 ] && echo " and wmask127") native, no operation their step: $(cut -d';' -f1 <<< "$r" | tr '\n' ' ')"
   else echo "   FAIL edges: $(tr '\n' ' ' <<< "$r")"; bad=$((bad + 1)); fi
   # control: num.int out of the template set, with the fallback off (CR12-P6 (a)): its units refused whole (fctl's first
-  # refusal its long double addition's, a num.int the templates leave to its step, queue 692)
+  # refusal its long double addition's, a num.int the templates leave to its step, queue 692); amd64's units with a wide
+  # operation refused by it before any num.int (the wide class on amd64 is its step, CR12-A13; review 775's M1), those
+  # refusals counted and shown
   arbace_tool -m arbace.kernel.native emit "$dir/native-sample.core" "$nw/without.img" --isa $isa --without bin --no-fallback || return 1
   ev=$(nat_one 60 "$dir/native-sample.core" | cut -f1-4)
   r=$(nat_one 60 --native "$nw/without.img" --native-report "$nw/without.report" "$dir/native-sample.core" | cut -f1-4)
   why=$(awk -F'\t' '$3 == "refused" && $4 ~ /^num.int \(bin\)/' "$nw/without.img.tsv" | wc -l); n=$((n + 1))
-  if [ "$why" -gt 0 ] && [ "$r" = "$ev" ] && ! awk -F'\t' '$3 == "refused" && $4 !~ /^num.int \(w?bin\)/ { bad = 1 } END { exit !bad }' "$nw/without.img.tsv"; then
-    echo "   ok   control unsupported: num.int out of the template set: $why units refused by num.int (bin), run on the evaluator: status $(cut -f1 <<< "$r")"
-  else echo "   FAIL control unsupported: $why units refused by num.int; run $(tr '\t' ' ' <<< "$r")"; bad=$((bad + 1)); fi
+  local wcls; wcls=$( [ $isa = amd64 ] && awk -F'\t' '$3 == "refused" && $4 ~ /: the wide class on amd64 is its step \(CR12-A13/ { print $2 }' "$nw/without.img.tsv" | tr '\n' ' ')
+  if [ "$why" -gt 0 ] && [ "$r" = "$ev" ] && ! awk -F'\t' -v isa=$isa '$3 == "refused" && $4 !~ /^num.int \(w?bin\)/ && !(isa == "amd64" && $4 ~ /: the wide class on amd64 is its step \(CR12-A13/) { bad = 1 } END { exit !bad }' "$nw/without.img.tsv"; then
+    echo "   ok   control unsupported: num.int out of the template set: $why units refused by num.int (bin)$( [ -n "$wcls" ] && echo ", $(wc -w <<< "$wcls") by the wide class ($wcls)"), run on the evaluator: status $(cut -f1 <<< "$r")"
+  else echo "   FAIL control unsupported: $why units refused by num.int; run $(tr '\t' ' ' <<< "$r"); other refusals: $(awk -F'\t' '$3 == "refused" && $4 !~ /^num.int \(w?bin\)/ { print $2 ": " $4 }' "$nw/without.img.tsv" | head -3 | tr '\n' ' ')"; bad=$((bad + 1)); fi
   # P6 (b) (queue 686, §15): the same template set with the fallback: every unit native, each num.int its evaluator step
   arbace_tool -m arbace.kernel.native emit "$dir/native-sample.core" "$nw/fallback.img" --isa $isa --without bin || return 1
   r=$(nat_one 60 --native "$nw/fallback.img" --native-report "$nw/fallback.report" "$dir/native-sample.core" | cut -f1-4); n=$((n + 1))
@@ -618,6 +621,23 @@ EOF2
     else echo "   FAIL control ${ctl%%:*}: its run is the evaluator's"; bad=$((bad + 1)); fi
   done
   fi
+  # native-fenv (review 775's M5): linked with musl, long double's arithmetic under each rounding mode with FE_INEXACT read
+  # after each, natively as the evaluator; on arm64 its controls, the routines' rounding-mode test left out (emit
+  # --x87-any-mode) and their FE_INEXACT (--x87-no-inexact): the judge must reject each run
+  arbace_tool -m arbace.kernel.native emit "$dir/native-fenv.core" "$nw/native-fenv.img" --isa $isa || return 1
+  evx=$(nat_one 60 "$dir/native-fenv.core" | cut -f1-4)
+  r=$(nat_one 60 --native "$nw/native-fenv.img" --native-report "$nw/native-fenv.report" "$dir/native-fenv.core" | cut -f1-4); n=$((n + 1))
+  why=$(awk -F'\t' '$2 == "main" { print $3 ", " $4 }' "$nw/native-fenv.report")
+  if [ "$r" = "$evx" ] && grep -q '^native, ' <<< "$why"; then echo "   ok   native-fenv: main native, as the evaluator (status $(cut -f1 <<< "$r")): $(cut -c1-140 <<< "$why")"
+  else echo "   FAIL native-fenv: native $(tr '\t' ' ' <<< "$r"); the evaluator $(tr '\t' ' ' <<< "$evx"); main: $why"; bad=$((bad + 1)); fi
+  if [ $isa = arm64 ]; then
+  for ctl in x87-any-mode x87-no-inexact; do
+    arbace_tool -m arbace.kernel.native emit "$dir/native-fenv.core" "$nw/fenv-$ctl.img" --isa $isa --$ctl || return 1
+    r=$(nat_one 60 --native "$nw/fenv-$ctl.img" "$dir/native-fenv.core" | cut -f1-4); n=$((n + 1))
+    if [ "$r" != "$evx" ]; then echo "   ok   control $ctl: rejected by the judge (native-fenv: status $(cut -f1 <<< "$r"), the evaluator's $(cut -f1 <<< "$evx"))"
+    else echo "   FAIL control $ctl: its run is the evaluator's"; bad=$((bad + 1)); fi
+  done
+  fi
   # the semantic controls of queue 692 run native-sample's ctl (argument X and a letter), one template's own result,
   # not the whole run's 7-bit checksum, which a wrong value may collide with
   # controls: a word of each later template changed, its form kept (queue 686): the decoder refuses its function (stp, ldp:
@@ -723,7 +743,7 @@ run_native_decode() {
   case $isa in amd64|arm64) ;; *) echo "core-kernel native-sample --decode-only: amd64 or arm64" >&2; return 2 ;; esac
   "$root/bin/lib/core/flat-build" --ensure >&2 || return 1
   rm -rf "$nw"; mkdir -p "$nw"
-  for f in c-sample native-sample native-oob; do
+  for f in c-sample native-sample native-oob native-fenv; do
     arbace_tool -m arbace.kernel.native emit "$dir/$f.core" "$nw/$f.img" --isa $isa || return 1
     r=$("$flat_exe" --native-check "$nw/$f.img"); st=$?; n=$((n + 1))
     if [ $st = 0 ] && ! grep -q $'\trefused\t' <<< "$r"; then echo "   ok   $f: ${r##*$'\n'}"
