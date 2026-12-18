@@ -4959,6 +4959,7 @@ live-frame, and three controls of its own, each found and each moving a test's v
 |---|---|---|---|---|---|---|---|---|
 | arbace.data | 14, 0 | 9, 2 | 21 | 5,056 (4,957 + 0 + 99) | 5,056 | 1 test, 17 pass (record 1, 17, 0, 0), the same | 7 of 7, live-frame found | 3 of 3 |
 | arbace.zip | 29, 0 | 28, 0 | 28 | 6,029 (4,973 + 1,056 + 0) | 6,029 | no test file (upstream's clojure_zip.clj has no test) | 7 of 7, live-frame found | 3 of 3 |
+| arbace.edn | 2, 0 | 2, 0 | 2 | 1,315 (785 + 530 + 0) | 1,315 | no test file (upstream's edn.clj is generative, test.generative's) | 7 of 7, live-frame found | 3 of 3 |
 
 - **arbace.data** (its target `diff` in the loop probes): the two protocols' extensions (`extend` of nil and Object,
   `extend-protocol` of Set, List, Map) are the run's effects on its own protocols, probed implementation by implementation
@@ -4969,6 +4970,23 @@ live-frame, and three controls of its own, each found and each moving a test's v
   holds its zipper's fns, which each side's navigation calls): each navigation over each, each edit with a node, a vector or a
   fn. Its controls: down's and up's roots swapped (241), a path's first :l made :r (20), next's test of the end marker :end made
   :done (6).
+- **arbace.edn** (its target `read-string`): its extra probes (`edn-probes`) are 39 texts, valid and not (tags known, unknown
+  and namespaced, reader conditionals, `#=`, discards, numbers past a long, the end of the text), read by read-string and by read
+  over a fresh PushbackReader, without options and with each of six option maps (an :eof value, a tag's reader, a default).
+  `read` of no argument reads `*in*`: each probe now runs with `*in*` an empty reader of its own (CR9-42), never the process's
+  stdin. Its controls: read-string's default options {:eof nil} made {:eof :eof} (1), read's {} made {:eof nil} (2: no
+  exception at the end), read-string of nil: nil made "" (20).
+
+### 21.15 Decisions phase 4 adds (CR9-42 on), not taken: what is built carries the recommended option
+
+**DECISION CR9-42: what a probe reads from `*in*`.**
+- (a) **An empty reader of its own** (a `LineNumberingPushbackReader` over ""), bound for each probe as `*out*` and `*err*` are:
+  a read of `*in*` (arbace.edn/read of no argument, a repl's reader) ends at once, the same on both sides, whatever the run's
+  stdin (a terminal, a pipe, the gate's).
+- (b) The process's stdin: a probe could block on a terminal or consume a pipe's input meant for another, and its outcome
+  depends on how the check was started.
+- *Recommended: (a).* No outcome of the twelve earlier namespaces moves (none reads `*in*`).
+
 
 ## 22. CR11: the crops onto the core; Wasm's round trip (slice 1, queue 701) and evaluator (slice 2, queue 702)
 

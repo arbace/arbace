@@ -107,7 +107,9 @@
         counters (get tvars '*report-counters*)
         init (some-> (get tvars '*initial-report-counters*) deref)
         c (when counters (ref init))
-        r (with-bindings (cond-> {#'*out* w #'*err* w} tout (assoc tout w) counters (assoc counters c))
+        ;; *in* an empty reader of its own (CR9-42): a probe reads no stdin (arbace.edn/read of no argument reads *in*)
+        r (with-bindings (cond-> {#'*out* w #'*err* w #'*in* (arbace.lang.LineNumberingPushbackReader. (java.io.StringReader. ""))}
+                           tout (assoc tout w) counters (assoc counters c))
             (try (canon (apply f made)) (catch Throwable t (canon t))))
         o (str w)
         n (when (and c (not= @c init)) (canon @c))
@@ -306,6 +308,10 @@
    [["down-up" "down's and up's roots swapped" [":name \"arbace.zip/down\"" ":name \"arbace.zip/up\""]]
     ["lefts-rights" "a path's first :l made :r" ":datum \":l\"" ":datum \":r\""]
     ["end-test" "next's test of the end marker :end made :done" ":datum \":end\"" ":datum \":done\"" 1]]
+   "arbace.edn"
+   [["eof-value" "read-string's default options {:eof nil} made {:eof :eof}" ":datum \"{:eof nil}\"" ":datum \"{:eof :eof}\""]
+    ["read-eof" "read's default options {} made {:eof nil} (no exception at the end)" ":datum \"{}\"" ":datum \"{:eof nil}\""]
+    ["nil-text" "read-string of nil: nil made \"\"" ":datum \"nil\"" ":datum \"\\\"\\\"\""]]
    "arbace.walk"
    [["pre-post-swapped" "prewalk's and postwalk's roots swapped" [":name \"arbace.walk/prewalk\"" ":name \"arbace.walk/postwalk\""]]
     ["record-test" "walk's IRecord test made IMapEntry" "{:class \"arbace.lang.IRecord\"}" "{:class \"arbace.lang.IMapEntry\"}"]
@@ -654,8 +660,26 @@
       (for [l all] [(str z "make-node") [l '(n) [1 2]]])
       (for [t [[1 [2]] '(a (b)) {:tag :x :content []} nil 5] nm ["vector-zip" "seq-zip" "xml-zip"]] [(str z nm) [t]]))))
 
+(defn- edn-probes
+  "arbace.edn's texts, valid and not, read by read-string and read (a fresh PushbackReader over the text), without options and
+  with each option map: none, an :eof value, a reader of a tag, a default for any tag."
+  []
+  (let [e "arbace.edn/"
+        texts ["" "1" "nil" " {:a [1 2.5 \"s\" \\c]} " "#inst \"2020-01-01T00:00:00.000Z\"" "#uuid \"f81d4fae-7dec-11d0-a765-00a0c91e6bf6\""
+               "#foo 1" "#foo/bar [1]" "(a b) c" "#{1 2}" "#{1 1}" "{:a 1 :a 2}" "1N 2" "1.5M" "##NaN" "##-Inf" "#_ 1 2" "{:a}" "["
+               "#=(+ 1 2)" "'a" "@a" "^:m [1]" "#?(:clj 1)" ":a/b" "a/b/c" "1/2" "0x1F" "08" "\\u0041" "\"\\u00e9\\n\"" "#:a{:b 1}"
+               "; c\n2" "#" ":" "nil true false" "-0.0" "9223372036854775808"]
+        optss [{} {:eof :E} {:readers {'foo (fn [x] [:foo x])}} {:default (fn [t v] [:d t v])} {:eof nil :readers {}} nil]]
+    (concat
+      (for [t texts] [(str e "read-string") [t]])
+      (for [t texts o optss] [(str e "read-string") [o t]])
+      (for [t texts] [(str e "read") [(fresh (str "pushback " t) #(java.io.PushbackReader. (java.io.StringReader. t)))]])
+      (for [t texts o optss]
+        [(str e "read") [o (fresh (str "pushback " t) #(java.io.PushbackReader. (java.io.StringReader. t)))]]))))
+
 (defn- extra-probes [ns-sym]
   (case (str ns-sym)
+    "arbace.edn" (edn-probes)
     "arbace.zip" (zip-probes)
     "arbace.stacktrace" (stacktrace-probes)
     "arbace.template" (template-probes)
@@ -706,7 +730,8 @@
    "arbace.stacktrace" ["arbace.stacktrace/root-cause" (fn [t i] (.getMessage ^Throwable (t (Exception. "o" (Exception. (str "r" i))))))]
    "arbace.test" ["arbace.test/function?" (fn [t i] (t (nth '[arbace.core/map arbace.core/when no-such arbace.core/inc] i)))]
    "arbace.data" ["arbace.data/diff" (fn [t i] (t {:a i :b [i 1]} {:a 0 :b [i 2]}))]
-   "arbace.zip" ["arbace.zip/vector-zip" (fn [t i] (first (t [i [i 1]])))]})
+   "arbace.zip" ["arbace.zip/vector-zip" (fn [t i] (first (t [i [i 1]])))]
+   "arbace.edn" ["arbace.edn/read-string" (fn [t i] (t (str "[" i " {:k " i "}]")))]})
 
 (defn- loop-unit
   "The loop forms lowered in namespace ns-sym: one unit.clojure, a form each (its value the form's fn)."
