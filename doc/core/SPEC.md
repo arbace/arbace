@@ -6470,6 +6470,22 @@ then the same with `ARBACE_CORE_TWIN=off` (corejrt.ae on the twin's executable).
   is inside a synchronized method) and `monitor-method` (Handoff, Reentrant, StaticSync, ThisVsMethod).
 - *Recommended: (a);* (b) if a lowering of one ever diverges from the other's.
 
+### 24.13 The twin's review fixes (queue 744, branch twin-review-744-1218 from c1fd2f911, this host: arm64, light runs)
+
+An independent review of §24.11 (queue 744's task file) found two defects that only a run of the twin would show, and one latent;
+each is fixed by a commit of its own.
+
+**Constants are their function's** (HIGH). The twin kept every `core.const` in one map for the whole unit and refused a name
+defined twice in it, while the Java lowering numbers each method's values from `%1` and interp's `define!` puts a nest's methods
+in one unit: a class with two methods holding literals was refused (`core.const: %1 defined twice`), and worse, a constant of an
+earlier method was read for a later method's slot of the same name (its parameter, say) with no error. corejrt.ae's `core.const`
+writes a slot of its own function's frame. The twin now keeps a constant in its function's scope (`scope.consts`), and `ref` looks
+from the innermost scope out, a scope's constant or slot first: corejrt.ae's `where`, a constant being a slot there. A name is a
+constant or a slot of a scope, never both (the later definition wins, as `def-slot!` rebinds); a constant defined twice in one
+function is still refused (CR9-26 (a), now per function). A method's region starts a scope of its own, so each region's
+constants are its own, and a closure's clause sees its function's. This holds for Clojure units too, whose top-level forms
+corejrt.ae also compiles in scopes of their own.
+
 ## 25. CR11: Go's round trip (slice 1, queue 708)
 
 Go is CR11's third crop. Its first slice is the round trip (CR11-3 (a)) of the checked Go forms: each program of goi's corpus
