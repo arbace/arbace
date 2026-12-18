@@ -9,7 +9,7 @@
 (in-ns 'go.arbace.corejrt)
 
 (go/file "fn.go"
-  :imports [[os "os"] [jrt "arbace/jrt"] [lang "arbace/lang"]])
+  :imports [[os "os"] [utf8 "unicode/utf8"] [jrt "arbace/jrt"] [lang "arbace/lang"]])
 
 (go/type clause "clause is a region run as a procedure: its frame's size, its parameters' slots (self, the required, the rest;
 -1: none), its block, and for a top-level form the slot of its value.\n"
@@ -443,6 +443,58 @@ word the header jrt's objects begin with).\n"
 
 (go/func kw ^any [^string s] (.Ref (lang/Keyword_Intern_String__Keyword (jrt/Str s))))
 
+;; the unit's text (queue 744): a String of the runtime, UTF-16, in which a Java string literal may hold a lone surrogate
+;; (t04676's); jrt's String to Go would make it U+FFFD (go/arbace/jrt/string.ae), so the twin reads WTF-8, which keeps every code
+;; unit, and makes a String of a constant's text by wstr, which gives each one back
+
+(go/func unitText "unitText is unit text t (a String of the runtime) as the twin reads it: WTF-8, UTF-8 for every scalar value
+(a surrogate pair its code point's four bytes) and a lone surrogate's code unit in the three bytes UTF-8 gives a unit of its
+size, so that no code unit is lost; the reader's bytes pass a string's units through, and wstr gives them back.\n"
+  ^string [^any t]
+  (let [v (.UTF16 (jrt/ToString t))
+        b (make (slice byte) 0 (len v))]
+    (for [i 0] (< i (len v)) (inc! i)
+      (let [c (aget v i)]
+        (cond
+          (< c 0x80) (set! b (append b (conv byte c)))
+          (and (>= c 0xD800) (<= c 0xDBFF) (< (+ i 1) (len v)) (>= (aget v (+ i 1)) 0xDC00) (<= (aget v (+ i 1)) 0xDFFF))
+          (do
+            (set! b (utf8/AppendRune b (+ (<< (- (conv rune c) 0xD800) 10) (- (conv rune (aget v (+ i 1))) 0xDC00) 0x10000)))
+            (inc! i))
+          :else (set! b (appendUnit b c)))))
+    (conv string b)))
+
+(go/func appendUnit "appendUnit appends code unit c (0x80 or more, a lone surrogate too) in the bytes UTF-8 gives a unit of its
+size (WTF-8).\n"
+  ^{:tag (slice byte)} [^{:tag (slice byte)} b ^uint16 c]
+  (when (< c 0x800)
+    (return (append b (conv byte (bit-or 0xC0 (>> c 6))) (conv byte (bit-or 0x80 (bit-and c 0x3F))))))
+  (append b (conv byte (bit-or 0xE0 (>> c 12))) (conv byte (bit-or 0x80 (bit-and (>> c 6) 0x3F))) (conv byte (bit-or 0x80 (bit-and c 0x3F)))))
+
+(go/func wstr "wstr is WTF-8 text s (unitText's, the reader's strings) as a String of the runtime: a surrogate's three bytes its
+code unit, the rest as jrt.Str reads UTF-8 (an invalid byte U+FFFD).\n"
+  ^{:tag (* jrt/String)} [^string s]
+  (let [v (make (slice uint16) 0 (len s))]
+    (for [i 0] (< i (len s)) _
+      (let [c (aget s i)]
+        (cond
+          (< c 0x80)
+          (do
+            (set! v (append v (conv uint16 c)))
+            (inc! i))
+          (and (== c 0xED) (< (+ i 2) (len s)) (>= (aget s (+ i 1)) 0xA0) (<= (aget s (+ i 1)) 0xBF) (== (bit-and (aget s (+ i 2)) 0xC0) 0x80))
+          (do
+            (set! v (append v (bit-or 0xD000 (<< (bit-and (conv uint16 (aget s (+ i 1))) 0x3F) 6) (bit-and (conv uint16 (aget s (+ i 2))) 0x3F))))
+            (set! i + 3))
+          :else
+          (let [(values r n) (utf8/DecodeRuneInString (subslice s i))]
+            (set! i + n)
+            (if (< r 0x10000)
+              (set! v (append v (conv uint16 r)))
+              (let [r2 (- r 0x10000)]
+                (set! v (append v (conv uint16 (+ 0xD800 (>> r2 10))) (conv uint16 (+ 0xDC00 (bit-and r2 0x3FF)))))))))))
+    (jrt/NewStringUTF16 v)))
+
 (go/func refused "refused is the ex-info of a refusal: message msg, data {:corejrt/refused true}.\n" ^{:tag jrt/Throwable_I} [^string msg]
   (lang/ExceptionInfo_New_String_IPersistentMap (jrt/Str (+ "corejrt-go: " msg))
     (lang/RT_Map_O1__IPersistentMap (jrt/RefArrayOf jrt/Object_class (kw "corejrt/refused") (boolv true)))))
@@ -464,7 +516,7 @@ CR9-39, as ARBACE_CORE_CONTROL=live-frame makes any mode): {:name NS :forms [FN 
 arbace.kernel.corejrt/load-unit gives it; a unit refused raises the ex-info.\n"
   ^any [^{:tag (* loadFn)} b ^any self ^any t ^any mode]
   (let [m (.String (jrt/ToString mode))
-        (values u err) (Load (.String (jrt/ToString t)) (== m ":install") (or (== m ":live-frame") (== (os/Getenv "ARBACE_CORE_CONTROL") "live-frame")))]
+        (values u err) (Load (unitText t) (== m ":install") (or (== m ":live-frame") (== (os/Getenv "ARBACE_CORE_CONTROL") "live-frame")))]
     (when (!= err nil)
       (raise (refused (.Error err))))
     (let [fs (jrt/NewRefArray jrt/Object_class (conv int32 (len (.-Forms u))))

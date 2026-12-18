@@ -6486,6 +6486,18 @@ function is still refused (CR9-26 (a), now per function). A method's region star
 constants are its own, and a closure's clause sees its function's. This holds for Clojure units too, whose top-level forms
 corejrt.ae also compiles in scopes of their own.
 
+**The unit's text keeps every code unit** (HIGH). The text reached the twin as `(.String (jrt/ToString t))`, and jrt's String to Go
+turns a lone surrogate into U+FFFD; a Java string literal holding one (t04676, StringBuilder/Supplementary: 28 of its 92 string
+literals hold surrogates, 20 of them unpaired) reaches the unit as the raw code unit (`:datum (pr-str v)`, the unit printer's
+`pr-str`), so the twin's constant differed from the program's. The review offered the UTF-16 code units or WTF-8; the twin takes
+**WTF-8** (`unitText`, fn.ae): UTF-8 for every scalar value, a lone surrogate in the three bytes UTF-8 gives a unit of its size.
+The code units would need the reader, every name and every attribute of the twin rewritten over `[]uint16`, while WTF-8 equals
+UTF-8 wherever there is no lone surrogate, so the reader (which passes a string's bytes through) and every name stay as they
+were; only where a string becomes the runtime's again does the twin decode it (`wstr`: a constant's `:datum` before
+`RT.readString`, a string attribute handed to the world by `cljOf`). jrt's own `Str` and `String` are unchanged. The reader's
+`\uXXXX` escape of a surrogate writes its unit the same way, as Clojure's reader makes its char (the kernel's printer writes no
+such escape today). Both entries, `load-unit` and `load-java-unit`, take the text through `unitText`.
+
 ## 25. CR11: Go's round trip (slice 1, queue 708)
 
 Go is CR11's third crop. Its first slice is the round trip (CR11-3 (a)) of the checked Go forms: each program of goi's corpus
