@@ -18,7 +18,8 @@ wasm_scripts() {
   ts=${REPR_WASM_TREE:-$main/.tmp/wasm/tree}/$top
   [ -d "$ts" ] || { echo "core-kernel wasm: $ts missing (bin/repr-wasm corpus fetch)" >&2; return 1; }
   if [ -n "$only" ]; then
-    grep -v '^#' "$only" | sed '/^$/d'
+    # a line is a path under the testsuite: none absolute, none through .. (queue 730)
+    grep -v '^#' "$only" | sed '/^$/d' | awk '/^\// || /(^|\/)\.\.(\/|$)/ { print "core-kernel wasm: " $0 ": not under the testsuite" > "/dev/stderr"; next } 1'
   else
     { (cd "$ts" && ls *.wast); (cd "$ts" && find proposals legacy custom -name '*.wast' | LC_ALL=C sort); }
   fi | awk -v s="$step" -v f="$from" -v ts="$ts" 'NR - 1 >= f && (NR - 1 - f) % s == 0 { printf "testsuite/%s\t%s/%s\n", $0, ts, $0 }' > "$out"
@@ -55,12 +56,12 @@ wasm_twin() {
     printf '%s\t%s\t%s\n' "$name" "$plan" "$mdir" > "$w/one/plan.list"
     grep -F "/mods/$slug/" "$w/units.list" > "$w/one/units.list" || true
     t0=$(date +%s.%N); st=0
-    CORE_WASM_UNITS=$w/one/units.list CORE_WASM_LOG=$w/one/core.log GOMEMLIMIT=${WAI_GOMEMLIMIT:-1500MiB} \
-      timeout "${WAI_TIMEOUT:-1800}" "$exe" wast "$w/one/plan.list" "$w/one/rows.core" 2> "$w/one/core.err" || st=$?
+    (cd "$w/one" && CORE_WASM_UNITS=$w/one/units.list CORE_WASM_LOG=$w/one/core.log GOMEMLIMIT=${WAI_GOMEMLIMIT:-1500MiB} \
+      timeout "${WAI_TIMEOUT:-1800}" "$exe" wast "$w/one/plan.list" "$w/one/rows.core") 2> "$w/one/core.err" || st=$?
     t1=$(date +%s.%N)
     [ $st = 0 ] || printf '["testsuite/%s#0" :fail "core: the evaluator'"'"'s driver exits %s: %s"]\n' "${name#testsuite/}" "$st" \
       "$(head -c 200 "$w/one/core.err" | tr '\n"\\' '   ')" >> "$w/one/rows.core"
-    GOMEMLIMIT=${WAI_GOMEMLIMIT:-1500MiB} timeout "${WAI_TIMEOUT:-1800}" "$wai" wast "$w/one/plan.list" "$w/one/rows.wai" 2>/dev/null || true
+    (cd "$w/one" && GOMEMLIMIT=${WAI_GOMEMLIMIT:-1500MiB} timeout "${WAI_TIMEOUT:-1800}" "$wai" wast "$w/one/plan.list" "$w/one/rows.wai") 2>/dev/null || true
     t2=$(date +%s.%N)
     cat "$w/one/rows.core" >> "$w/rows.core"; cat "$w/one/rows.wai" >> "$w/rows.wai"; cat "$w/one/core.log" >> "$w/core.log" 2>/dev/null || true
     printf '%s\t%s\t%s\n' "${name#testsuite/}" "$(echo "$t0 $t1" | awk '{printf "%.3f", $2-$1}')" "$(echo "$t1 $t2" | awk '{printf "%.3f", $2-$1}')" >> "$w/time.tsv"
@@ -91,7 +92,7 @@ run_wasm_eval() {
   local t0; t0=$(date +%s)
   wasm_prepare "$w" || return 1
   echo "core.wasm run: $(wc -l < "$w/scripts.list") scripts planned, $(wc -l < "$w/units.list") of $(wc -l < "$w/units.raw") modules lowered ($(( $(date +%s) - t0 )) s)"
-  exe=${CORE_WASM_EXE:-$root/.tmp/core-wasm/waicore}
+  exe=${CORE_WASM_EXE:-$root/.tmp/core-wasm/waicore}; case $exe in /*) ;; *) exe=$root/$exe ;; esac
   [ -n "${CORE_WASM_EXE:-}" ] || "$root/bin/lib/core/wasm-build" --ensure || return 1
   wasm_twin "$w" "$exe"
   (cd "$root" && arbace_tool -m arbace.kernel.wasm judge-run "$w" "$root/test/wasm/eval-results.edn") 2> >(grep -v 'Reflection warning\|recur arg\|Auto-boxing' >&2)
@@ -106,7 +107,7 @@ run_wasm_run_sample() {
   (cd "$root" && arbace_tool -m arbace.kernel.wasm table-check "$root") 2> >(grep -v 'Reflection warning\|recur arg\|Auto-boxing' >&2) || fails=$((fails + 1))
   printf 'testsuite/wasm-run-sample.wast\t%s\n' "$root/test/core/kernel/wasm-run-sample.wast" > "$w/scripts.list"
   wasm_prepare "$w" || return 1
-  exe=${CORE_WASM_EXE:-$root/.tmp/core-wasm/waicore}
+  exe=${CORE_WASM_EXE:-$root/.tmp/core-wasm/waicore}; case $exe in /*) ;; *) exe=$root/$exe ;; esac
   [ -n "${CORE_WASM_EXE:-}" ] || "$root/bin/lib/core/wasm-build" --ensure || return 1
   wasm_twin "$w" "$exe"
   (cd "$root" && arbace_tool -m arbace.kernel.wasm judge-run "$w" -) 2> >(grep -v 'Reflection warning\|recur arg\|Auto-boxing' >&2) || fails=$((fails + 1))
@@ -119,8 +120,8 @@ run_wasm_run_sample() {
     case $nm in ''|';'*) continue ;; esac
     case $row in msg*) id="msg/wasm-run-sample.wast${row#msg}" ;; *) id="testsuite/wasm-run-sample.wast$row" ;; esac
     [ -f "$w/control/$nm/units.list" ] || { fails=$((fails + 1)); continue; }
-    CORE_WASM_UNITS=$w/control/$nm/units.list GOMEMLIMIT=${WAI_GOMEMLIMIT:-1500MiB} timeout "${WAI_TIMEOUT:-600}" \
-      "$exe" wast "$w/plans.list" "$w/control/$nm/rows" 2> "$w/control/$nm/err" || true
+    (cd "$w/control/$nm" && CORE_WASM_UNITS=$w/control/$nm/units.list GOMEMLIMIT=${WAI_GOMEMLIMIT:-1500MiB} timeout "${WAI_TIMEOUT:-600}" \
+      "$exe" wast "$w/plans.list" "$w/control/$nm/rows") 2> "$w/control/$nm/err" || true
     r=$(grep -F "[\"$id\" " "$w/control/$nm/rows" | head -1)
     case $r in
       *' :fail '*) echo "   ok   control $nm: $id fails as it must: $(echo "$r" | sed 's/^[^]]*:fail //' | cut -c1-110)" ;;
