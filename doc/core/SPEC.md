@@ -4461,7 +4461,8 @@ arbace.math, arbace.string, arbace.set and arbace.walk as c2j compiled them):
   scope, so an init naming an earlier local was refused as "a local outside its scope" (pprint's justify-clauses).
   cr9.sample's `loop-inits` holds it (b's init `(inc a)` under an outer `a` of its own, f's init a fn closing over the
   loop's a and b, called in the body); its control `loop-init-outer` makes b's init read the outer a, as an outer-scope
-  lowering would (3 probes differ). On the earlier lowering the form is refused and the control's text is not in the unit.
+  lowering would (3 probes differ). Its texts are found by the form's shape, not ids written in (the loop's first two operands,
+  the let's init): a control's FROM may be a fn of the unit's text giving [FROM TO]. On the earlier lowering the form is refused and the control's text is not in the unit.
 
 The results (2026-12-17, this host):
 

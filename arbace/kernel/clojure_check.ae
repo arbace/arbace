@@ -295,6 +295,23 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the controls: each a unit lowered wrongly, which the diffcheck must find
 
+(defn- loop-inits-outer
+  "cr9.sample's control loop-init-outer, its texts found in the unit by the form's shape, not by ids written in: in
+  loop-inits' fn (the closure of class cr9.sample$loop_inits), the loop's scf.loop has the loop's a and b inits as its first
+  two operands, and the outer a is the let's init, the fn's first Numbers/multiply after its parameter block. The control makes
+  b's init (inc a) read the outer a, as a lowering of the inits in the loop's outer scope would: [FROM TO], or nil when the
+  form is not in the unit (the control then not found)."
+  [^String t]
+  (let [e (.indexOf t ":class \"cr9.sample$loop_inits\" :clauses")
+        l (when-not (neg? e) (.lastIndexOf t "scf.loop [" (int e)))
+        [_ a0 b0] (when (and l (not (neg? l))) (re-find #"^scf\.loop \[(%\d+) (%\d+) " (subs t l)))
+        pb (when a0 (.lastIndexOf t "(block nil [[" (int l)))
+        [_ outer] (when (and pb (not (neg? pb)))
+                    (re-find #"\(op \[(%\d+)\] obj\.call \[%\d+ %\d+\] [^\n]*arbace\.lang\.Numbers/multiply" (subs t pb l)))]
+    (when outer
+      [(str "(op [" b0 "] obj.call [" a0 "] ") (str "(op [" b0 "] obj.call [" outer "] ")])))
+
+
 (def controls
   {"arbace.math"
    [["sin-as-cos" "sin's static replaced by cos's" "\"java.lang.Math/sin\"" "\"java.lang.Math/cos\""]
@@ -317,9 +334,8 @@
     ["finally-dropped" "only-finally's finally region's print made a str" "{:name \"arbace.core/print\"}" "{:name \"arbace.core/str\"}" 1]
     ["throw-non-throwable" "rethrow's ex-info made vector: a throw of a value no Throwable" "{:name \"arbace.core/ex-info\"}" "{:name \"arbace.core/vector\"}"]
     ;; the lowering before queue 733 lowered a loop's inits in its outer scope: loop-inits' (inc a) read as the outer a's
-    ["loop-init-outer" "loop-inits' b init reads the outer a (%291), not the loop's (%289): a loop's inits in the outer scope"
-     "obj.call [%289] :attrs {:desc \"(Ljava/lang/Object;)Ljava/lang/Number;\" :dispatch :static :member \"arbace.lang.Numbers/inc\"}"
-     "obj.call [%291] :attrs {:desc \"(Ljava/lang/Object;)Ljava/lang/Number;\" :dispatch :static :member \"arbace.lang.Numbers/inc\"}"]]
+    ["loop-init-outer" "loop-inits' b init reads the outer a, not the loop's: a loop's inits in the outer scope (its texts found by the form's shape)"
+     loop-inits-outer nil]]
    "arbace.core.protocols"
    [["first-as-second" "the first call of arbace.core/first (seq-reduce's) made second" "{:name \"arbace.core/first\"}" "{:name \"arbace.core/second\"}"]
     ["reduced-as-truth" "the first reduced? test (RT/isReduced) made a truth test (RT/booleanCast)" ":member \"arbace.lang.RT/isReduced\"" ":member \"arbace.lang.RT/booleanCast\""]
@@ -403,8 +419,12 @@
 
 (defn- control-text
   "The unit's text with the control's change: FROM's first occurrence (or its N-th, from 0) replaced by TO, or two texts'
-  first occurrences swapped."
-  [^String t [nm _ from to nth-occ]]
+  first occurrences swapped; FROM a fn of the unit's text gives [FROM TO], found in the unit by its shape (nil: not found)."
+  [^String t [nm d from to nth-occ]]
+  (if (fn? from)
+    (let [ft (from t)]
+      (when-not ft (refuse "control " nm ": its form is not in the unit"))
+      (recur t [nm d (first ft) (second ft) nth-occ]))
   (if (vector? from)
     (let [[a b] from ia (.indexOf t ^String a) ib (.indexOf t ^String b)]
       (when (or (neg? ia) (neg? ib)) (refuse "control " nm ": its texts are not in the unit"))
@@ -413,7 +433,7 @@
     (let [i (loop [i (.indexOf t ^String from) k (or nth-occ 0)]
               (if (or (neg? i) (zero? k)) i (recur (.indexOf t ^String from (int (inc i))) (dec k))))]
       (when (neg? i) (refuse "control " nm ": its text is not in the unit"))
-      (str (subs t 0 i) to (subs t (+ i (count from)))))))
+      (str (subs t 0 i) to (subs t (+ i (count from))))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the check
