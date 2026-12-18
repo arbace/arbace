@@ -4,11 +4,12 @@
    again from its start: the loop's counter set back to its first value, the program never ended. C11 7.13.2.1: after the
    longjmp the objects keep the values they had (a volatile one, or one not changed since setjmp), and setjmp returns
    longjmp's value. The cases: a volatile counter declared in the for's first clause, one declared before the loop, a
-   while loop, nested loops, setjmp in a for's controlling expression (its first clause run once), and a non-volatile
+   while loop, nested loops, setjmp in a for's controlling expression (its first clause run once), setjmp in a do-while's
+   (review 780's M2: entered again, ci's do loop ran its body before the rest of the condition), and a non-volatile
    local changed between setjmp and longjmp (its value indeterminate: only the run's end is checked). Checks itself: each
    case's turns against the values worked out from the standard; a difference returns 1 (on a back end that runs the
    body again, the run never ends: the check's timeout). Its output:
-     setjmp-loop: 25 jumps, as the standard says */
+     setjmp-loop: 27 jumps, as the standard says */
 #include <stdio.h>
 #include <setjmp.h>
 
@@ -84,6 +85,18 @@ static int in_condition(void) {
   return 0;
 }
 
+static int do_while(void) {
+  volatile int k = 0, c = 0;
+  do { k++; if (k == 2) jump(7); } while (setjmp(jb) < 5);
+  want("do_while k", k, 2);
+  k = 0;
+  /* continue goes to the condition; the longjmp at k 4 resumes there, setjmp 1, and the loop goes on to the break */
+  do { k++; if (k % 2) continue; c++; if (k == 4) jump(1); if (k > 9) break; } while (setjmp(jb) < 3);
+  want("do_while continue k", k, 10);
+  want("do_while continue c", c, 5);
+  return 0;
+}
+
 static int nonvolatile(void) {
   int n = 0;
   volatile int done = 0;
@@ -100,8 +113,9 @@ int main(void) {
   in_while();
   nested();
   in_condition();
+  do_while();
   nonvolatile();
-  want("jumps", jumps, 5 + 4 + 3 + 9 + 3 + 1);
+  want("jumps", jumps, 5 + 4 + 3 + 9 + 3 + 2 + 1);
   printf("setjmp-loop: %d jumps, %s\n", jumps, bad ? "differs" : "as the standard says");
   return bad != 0;
 }
