@@ -4960,6 +4960,7 @@ live-frame, and three controls of its own, each found and each moving a test's v
 | arbace.data | 14, 0 | 9, 2 | 21 | 5,056 (4,957 + 0 + 99) | 5,056 | 1 test, 17 pass (record 1, 17, 0, 0), the same | 7 of 7, live-frame found | 3 of 3 |
 | arbace.zip | 29, 0 | 28, 0 | 28 | 6,029 (4,973 + 1,056 + 0) | 6,029 | no test file (upstream's clojure_zip.clj has no test) | 7 of 7, live-frame found | 3 of 3 |
 | arbace.edn | 2, 0 | 2, 0 | 2 | 1,315 (785 + 530 + 0) | 1,315 | no test file (upstream's edn.clj is generative, test.generative's) | 7 of 7, live-frame found | 3 of 3 |
+| arbace.datafy | 4, 0 | 3, 2 | 11 | 1,069 (1,009 + 60 + 0) | 1,069 | no test file upstream | 7 of 7, live-frame found | 3 of 3 |
 
 - **arbace.data** (its target `diff` in the loop probes): the two protocols' extensions (`extend` of nil and Object,
   `extend-protocol` of Set, List, Map) are the run's effects on its own protocols, probed implementation by implementation
@@ -4976,6 +4977,12 @@ live-frame, and three controls of its own, each found and each moving a test's v
   `read` of no argument reads `*in*`: each probe now runs with `*in*` an empty reader of its own (CR9-42), never the process's
   stdin. Its controls: read-string's default options {:eof nil} made {:eof :eof} (1), read's {} made {:eof nil} (2: no
   exception at the end), read-string of nil: nil made "" (20).
+- **arbace.datafy** (its target `datafy`): its `extend-protocol` of arbace.core.protocols' Datafiable (Throwable, IRef,
+  Namespace, Class) is an effect on the runtime's protocol, put back after the run, each implementation probed. Its extra probes
+  (`datafy-probes`): throwables with data and causes (their traces set by the check), references of each kind, a namespace made
+  for the probes and arbace.edn's, classes (reflected through arbace.reflect, which it requires at run time), each datafied;
+  nav over collections, keys and values. Its controls: the metadata key ::obj made ::object (8), an IRef's deref made identity
+  (31), sortmap's sorted-map made hash-map (10).
 
 ### 21.15 Decisions phase 4 adds (CR9-42 on), not taken: what is built carries the recommended option
 
