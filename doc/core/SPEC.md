@@ -4332,7 +4332,7 @@ seven calls the generated `I_` methods, its stream an own `bz_stream`, its block
 compiled, `bin/pyi aot test/python/libtest_run.py test_bz2 SKIP`, against doc/python/PYTHON-SURVEY.md's record (97 equal, the 5
 `:pyio-size-type`), once on the node program on ci (`OpenNodes`) and once on the raised unit (`OpenUnit`).
 
-## 21. CR9: Clojure onto the core (the pilot, queue 693; phase 2, queue 697; the Go-forms twin, queue 700; phase 3, queue 705)
+## 21. CR9: Clojure onto the core (the pilot, queue 693; phase 2, queue 697; the Go-forms twin, queue 700; phase 3, queue 705; phase 4, queue 733)
 
 CR9 runs Clojure, then the Java forms, on the core: `Compiler`'s Expr trees lowered into the core's dialects, as c2j's
 successor. Its brief (queue 693, 2026-12-17) set decisions CR9-1 to CR9-13 and the pilot's P1-P3; the user ruled them all as
@@ -4945,6 +4945,24 @@ and `managed-sample` on linux-amd64.
   stage 0's); the forms' code is the closure compiler's, the namespace's code c2j's.
 - (b) The forms in the namespaces' sources, c2j-compiled: needs a stage 0 built from them (the main host's).
 - *Recommended: (a)*; (b) if the forms move into a namespace c2j compiles.
+
+### 21.14 Phase 4: the rest of Clojure's namespaces (queue 733, branch cr9-phase4-733-1218 from 0304f56c0, this host: arm64, light runs)
+
+After phase 2's four and phase 3's seven, the vendored namespaces left, one a commit, smallest and likeliest first, each by
+`bin/core-kernel clojure-sample NS` as phase 3 judges one: the unit lowered and judged, its probes (the grid, the extra ones,
+the test files' calls) equal to c2j's compiled namespace (stage 0 holds every one of them compiled: each `require` a few ms),
+its upstream test files (clojure/clojure 98d735fab, by pin `test/core/clojure/NAME-test.pin`, the record test/arbace-go-results.edn's)
+each test's verdict the same on both sides, the seven loop-closure forms (§21.12) over one of its targets and the control
+live-frame, and three controls of its own, each found and each moving a test's verdict where there is a test file.
+
+| namespace | forms (lowered, refused) | vars, effects | targets | probes (grid + extra + test files') | equal | tests, assertions | loop probes | controls found |
+|---|---|---|---|---|---|---|---|---|
+| arbace.data | 14, 0 | 9, 2 | 21 | 5,056 (4,957 + 0 + 99) | 5,056 | 1 test, 17 pass (record 1, 17, 0, 0), the same | 7 of 7, live-frame found | 3 of 3 |
+
+- **arbace.data** (its target `diff` in the loop probes): the two protocols' extensions (`extend` of nil and Object,
+  `extend-protocol` of Set, List, Map) are the run's effects on its own protocols, probed implementation by implementation
+  (NAME@CLASS#METHOD). Its controls: the Set diff's set/difference made set/intersection (147 probes), an array's equality
+  partition :sequential made :atom (1), diff-associative's merge made conj (401); each moves diff-test's verdict.
 
 ## 22. CR11: the crops onto the core; Wasm's round trip (slice 1, queue 701) and evaluator (slice 2, queue 702)
 
