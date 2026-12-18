@@ -5254,6 +5254,11 @@ Phase 4's classed namespaces (§21.14) brought on, each judged as phase 4 judges
 files' verdicts the same, the seven loop probes and the control live-frame, three controls of its own found, each moving a
 test's verdict where there is a test file), `bin/core-kernel clojure-sample --no-twin NS`.
 
+§21.14's classing of these namespaces (pprint's probes, spec.alpha's analysis, core.specs.alpha and spec.test.alpha as
+`registry-state`, the six as `outside-effects`) is resolved here: each is brought on, none is left classed. CR9-50 is carried
+narrower than its (a) proposed: no probe starts a server, a process or a browser (start-server is probed only on options
+validate-opts refuses), so nothing the probes start needs stopping.
+
 | namespace | forms (lowered, refused) | vars, effects | targets | probes (grid + extra + test files') | equal | tests | loop probes | controls found |
 |---|---|---|---|---|---|---|---|---|
 | arbace.pprint (seven loaded files) | 283, 6 (import: definterface PrettyFlush; new-instance: 5 deftypes) | 235, 2 | 274 | 107,512 (75,821 + 31,691 of the extra ones and the test files' calls; 76 grid lists left out, CR9-51; 44,512 recorded calls left out, CR9-56) | 107,512 | 57 tests, 470 pass (record 58, 474 less ns-macro-test, left out: class rename-columns), the same | 7 of 7, live-frame found | 3 of 3 |
