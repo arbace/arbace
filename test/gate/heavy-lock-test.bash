@@ -361,12 +361,13 @@ if [ -n "${HEAVY_LOCK_TEST_OLD_ALL:-}" ]; then
   [ "$r" = "0 0" ] && ok "15: the control: the version before GM-1 (b) ran all beside a holder both ways" || bad "15: control: $r"
 fi
 # on the real kernel (the test's own parent): at a floor of 3, a cap of 1 GiB; a process of the job asking 2 GiB is killed, the
-# job's shell goes on (memory.oom.group 0), and heavy-lock reports it
-if cgmem && grep -qw pids "$CGR/cgroup.subtree_control" && command -v python3 > /dev/null; then
+# job's shell goes on (memory.oom.group 0), and heavy-lock reports it. The process is dd's 2 GiB buffer, filled by its read
+# from /dev/zero as case 8's is (no host interpreter since the fourth rehearsal, queue 774; python3 before)
+if cgmem && grep -qw pids "$CGR/cgroup.subtree_control"; then
   case_dir all-real
-  ARBACE_MEM_FLOOR_GIB=3 HEAVY_MEM_GIB=all "$HL" bash -c 'g=/sys/fs/cgroup$(sed -n "s/^0:://p" /proc/self/cgroup); echo "max $(cat "$g/memory.max") $(cat "$g/memory.oom.group") $(cat "$g/pids.max")"; python3 -c "b = bytearray(2 << 30)"; echo "python $?"; echo survived' > "$D/out" 2> "$D/stderr"; s=$?
+  ARBACE_MEM_FLOOR_GIB=3 HEAVY_MEM_GIB=all "$HL" bash -c 'g=/sys/fs/cgroup$(sed -n "s/^0:://p" /proc/self/cgroup); echo "max $(cat "$g/memory.max") $(cat "$g/memory.oom.group") $(cat "$g/pids.max")"; dd if=/dev/zero of=/dev/null bs=2G count=1; echo "dd $?"; echo survived' > "$D/out" 2> "$D/stderr"; s=$?
   grep -qx "max $((G * 1024)) 0 40000" "$D/out" && ok "15: real: the group's memory.max 1 GiB (a floor of 3), oom.group 0, pids.max 40000" || bad "15: real group: $(cat "$D/out")"
-  grep -qx 'python 137' "$D/out" && grep -qx survived "$D/out" && [ "$s" = 0 ] && ok "15: real: the process past the cap killed, the job going on (status 0)" || bad "15: real kill: status $s, $(cat "$D/out")"
+  grep -qx 'dd 137' "$D/out" && grep -qx survived "$D/out" && [ "$s" = 0 ] && ok "15: real: the process past the cap killed, the job going on (status 0)" || bad "15: real kill: status $s, $(cat "$D/out")"
   grep -q 'process(es) of the job passed the cap (1 GiB' "$D/stderr" && ok "15: real: heavy-lock reported the kill" || bad "15: real report: $(cat "$D/stderr")"
   [ -z "$(ls -d "$CGR"/arbace-lock/*/ 2>/dev/null)" ] && ok "15: real: no group left" || bad "15: real: left $(ls "$CGR/arbace-lock")"
 else
