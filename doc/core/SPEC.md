@@ -6586,7 +6586,8 @@ namespaces):
 4. Then check-core.edn's rows for the whole set and a class for each non-pass the twin keeps (CR9b-43).
 5. jrt's frames for the Java units' (CR9b-42), a Go change and a build.
 6. Review 776's (§24.15): p776's probes (Deep2, Deep3, DeepShape) and t04614 at `core` on the twin and on corejrt.ae
-   (`ARBACE_CORE_TWIN=off`) and at interp, and CR9b-44 when the user rules it; test/java/core-read-test.bash.
+   (`ARBACE_CORE_TWIN=off`) and at interp, and CR9b-44 when the user rules it; test/java/core-read-test.bash and
+   test/core/java-whole/classes-test.bash, neither a gate step yet (bin/gate-tests' list and steps.edn are the main host's).
 
 ### 24.14 Decisions phase 3 adds (CR9b-36 to CR9b-44), not taken: what is built carries the recommended option
 
@@ -6699,11 +6700,15 @@ file and by the host; not by a non-class file nor by a tree of links to the same
 
 **M2: `--record` at `core` with a native read.** Fixed: refused, status 2, as `ARBACE_CORE_CONTROL` is. The control: 97af08d26's
 script ran `--levels core --record --only t99999` with `JAVA_CHECK_CORE_READ=native` to status 0 (a record written, of no test);
-5cd54804e's refuses it before any run (12:45 UTC; the check also in core-read-test.bash).
+5cd54804e's refuses it before any run (12:45 UTC). core-read-test.bash checks it on a scratch root (bin/java-check and test/java's
+records copied, every other entry linked), ROOT's records hashed before and after and restored if they moved: with 97af08d26's
+java-check put back it fails 8 of its 13 checks and the checkout stays clean (13:12 UTC).
 
 **M3: the classes by evidence.** 97af08d26's tally (a scratch final.py) classed stage 0's world and the frames by lists of ids, and
 "the record a non-pass" before every other class, so a core-only failure could hide. The classing is now by evidence
-(.tmp/r776/classify.py on this host; its rules here):
+(test/core/java-whole/classes.ae on stage 0, over the committed rows: rows.tsv, the last core row of each of the 3360 tests,
+c1's for those it reran; stage0.tsv, the 62 interp-on-stage-0 rows; flags.tsv, bin/java-check's tool and class-file flags;
+evidence.tsv, the core-only classes' members with a regex each; its rules here and in its header):
 - the record a non-pass only when the core's row is interp's (verdict and first line, masked: hash codes, the work's paths, a
   fn's number, a line of arbace.kernel.java, the bytes in use), on the record or on stage 0;
 - stage 0's world only when interp's row on stage 0 (the comparator: java-check's `core` level run without `--core`, the same
@@ -6711,8 +6716,10 @@ script ran `--levels core --record --only t99999` with `JAVA_CHECK_CORE_READ=nat
 - the core-only classes (frames, core recursion depth) only for a test whose interp row on stage 0 is a pass, whose core row bears
   the class's sign (depth: a StackOverflowError; frames: neither it nor an out of memory) and whose first line is the one its
   evidence row names; any other non-pass a GAP, and a class the rows do not bear REJECTED.
-- The control: given 97af08d26's lists (`--old-frames`), the classing rejects t04614 from frames ("the core row does not bear
-  its sign"); final.py had classed it there. With the evidence it is "core recursion depth".
+- The control: given 97af08d26's lists as the evidence (test/core/java-whole/old-frames.tsv), the classing rejects t04614 from
+  frames ("the core row does not bear its sign"); final.py had classed it there. With evidence.tsv it is "core recursion depth".
+  test/core/java-whole/classes-test.bash runs both, and checks that classes.ae's totals (`--totals`) are §24.13's table's first
+  two columns and its evidence table (`--table`) the one below, byte for byte, with no GAP and no REJECTED.
 - The evidence, one interp-on-stage-0 row for each member of stage 0's world, the frames, the depth and the record's five (i1:
   12:46–12:48 UTC, 62 tests, interp on stage 0 from the same forms; the core row is the last, c1's for those rerun):
 
@@ -6808,7 +6815,8 @@ the review's p776 probes (CloneX, FieldX, PatX, SerialX, SerialY, SerialZ, World
 (13:04:26–13:05:39): each `core` output interp's, but Deep's (H1: -1, a StackOverflowError, at depth 1000 in main, a thread and an interface default), and
 each the review's own `core` output; p776's Deep2, Deep3 and DeepShape from their committed forms, each output its file (13:00);
 `bin/core-kernel check` (14 samples, 2 pairs, 46 controls, 0 failed) and `enc` (80 checks, 0 failed), test/java/core-read-test.bash
-(12 checks, 0 failed), 13:05:53–13:05:58; fast5 at the branch's tip.
+(12 checks, 0 failed), 13:05:53–13:05:58. After the coordinator's follow-ups: core-read-test.bash on its scratch root (12 checks,
+0 failed; the control above), classes-test.bash (6 checks, 0 failed), and fast5 at the branch's tip.
 
 ## 25. CR11: Go's round trip (slice 1, queue 708)
 
