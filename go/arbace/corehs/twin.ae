@@ -66,12 +66,14 @@
 (go/method install "install is the closure's installer (hs.AOTRegister's): the evaluator's code in place of hsi's tree nd[0], or the\ntree itself on a refusal.\n" ^hs/Expr [^{:tag (* closure)} cl ^{:tag (slice hs/Expr)} nd ^{:tag (slice (* hs/Atom))} at]
   (let [(values e rf) (compileSafe cl nd at)]
     (when (!= rf nil)
-      (logLine "hsi %s %s %s" (.-key cl) (.-class rf) (strings/ReplaceAll (.-why rf) "\n" " "))
+      (logLine "hsi %s %s %s %s" (.-key cl) (.-class rf) (.-at rf) (strings/ReplaceAll (.-why rf) "\n" " "))
       (return (aget nd 0)))
     (logLine "core %s" (.-key cl))
     (return e)))
 
-(go/func compileSafe "compileSafe is the closure's code, its refusal returned.\n" [^{:tag (* closure)} cl ^{:tag (slice hs/Expr)} nd ^{:tag (slice (* hs/Atom))} at] :results [^hs/Expr e ^{:tag (* refusal)} rf]
+(go/func compileSafe "compileSafe is the closure's code, its refusal returned, the refusal's construct (queue 796) the STG construct\nbeing made (gen's: app, enter, case, let, ...), else the operation being read (lift's: lift:OP), else the closure's (closure).\n" [^{:tag (* closure)} cl ^{:tag (slice hs/Expr)} nd ^{:tag (slice (* hs/Atom))} at] :results [^hs/Expr e ^{:tag (* refusal)} rf]
+  (let [^{:tag (* lifter)} lf0 nil
+        ^{:tag (* gctx)} c0 nil]
   (defer ((fn []
            (when [r (recover)] (!= r nil)
              (if [(values x ok) (assert (* refusal) r)] ok
@@ -79,7 +81,11 @@
                (do
                  (set! rf (addr (lit refusal :class "panic" :why (fmt/Sprint r))))
                  (when verbose
-                   (set! (.-why rf) (+ (.-why rf) " " (conv string (debug/Stack)))))))))))
+                   (set! (.-why rf) (+ (.-why rf) " " (conv string (debug/Stack)))))))
+             (cond
+               (and (!= c0 nil) (!= (.-at c0) "")) (set! (.-at rf) (.-at c0))
+               (and (!= lf0 nil) (!= (.-at lf0) "")) (set! (.-at rf) (+ "lift:" (.-at lf0)))
+               :else (set! (.-at rf) "closure"))))))
   (let [md (.-md cl)]
     (when (not (.-read md))
       (.load md))
@@ -88,9 +94,11 @@
     (let [(values o ok) (aget (.-tops md) (.-name cl))]
       (when (not ok)
         (return nil (addr (lit refusal :class "unit" :why "no closure of that name in the unit"))))
-      (let [lf (addr (lit lifter :env (lit (map string envEnt))))
+      (set! lf0 (addr (lit lifter :env (lit (map string envEnt)))))
+      (set! c0 (addr (lit gctx :globals (lit (map string (* hs/Global))) :dcs (lit (map string (* hs/DataCon))))))
+      (let [lf lf0
             b (.liftRhs lf (lit (map string (* pendEnt))) o)
-            c (addr (lit gctx :globals (lit (map string (* hs/Global))) :dcs (lit (map string (* hs/DataCon)))))
+            c c0
             sc (addr (lit gscope :slots (lit (map string int)) :joins (lit (map string (* gjoin)))))]
         (when (!= (len (.-free b)) 0)
           (return nil (addr (lit refusal :class "unit" :why "a top-level closure with free variables"))))
@@ -102,7 +110,7 @@
         (let [body (.gen c (.-body b) (aget nd 0) sc)]
           (range [_ h (.-hooks c)]
             (h))
-          (return (hs/NewGoCode body (aget nd 0)) nil))))))
+          (return (hs/NewGoCode body (aget nd 0)) nil)))))))
 
 (go/func progArg "progArg is the value of hsi run's --prog, \"\" without one.\n" ^string []
   (for [i 1] (< (+ i 1) (len os/Args)) (inc! i)

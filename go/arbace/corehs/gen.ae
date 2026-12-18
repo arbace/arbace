@@ -70,11 +70,12 @@
 ;; ---------------------------------------------------------------------------------------------------------------------------
 ;; the compilation's context and scopes
 
-(go/type gctx "gctx is one top-level closure's compilation: the globals and constructors its tree names (a unit's other name resolved\namong them), and the hooks put in place once all of it compiled (a refusal leaves hsi's tree as it was).\n" (struct
+(go/type gctx "gctx is one top-level closure's compilation: the globals and constructors its tree names (a unit's other name resolved\namong them), and the hooks put in place once all of it compiled (a refusal leaves hsi's tree as it was); at the STG construct being made (a\nrefusal's, queue 796).\n" (struct
     ^{:tag (map string (* hs/Global))} globals
     ^{:tag (map string (* hs/DataCon))} dcs
     ^{:tag (slice (func []))} hooks
-    ^int nodes))
+    ^int nodes
+    ^string at))
 
 (go/type gjoin "gjoin is a join point: its arguments' slots and its body's code.\n" (struct
     ^{:tag (slice int)} slots
@@ -242,7 +243,14 @@
 ;; ---------------------------------------------------------------------------------------------------------------------------
 ;; the expressions
 
-(go/method gen "gen is expression x's code in frame sc, paired with hsi's node n.\n" ^code [^{:tag (* gctx)} c ^{:tag (* xexpr)} x ^hs/Expr n ^{:tag (* gscope)} sc]
+(go/method gen "gen is expression x's code in frame sc, paired with hsi's node n; c's at the construct while it is made (a refusal\nnames the innermost).\n" ^code [^{:tag (* gctx)} c ^{:tag (* xexpr)} x ^hs/Expr n ^{:tag (* gscope)} sc]
+  (let [prev (.-at c)]
+    (set! (.-at c) (xname x))
+    (let [r (.gen1 c x n sc)]
+      (set! (.-at c) prev)
+      (return r))))
+
+(go/method gen1 ^code [^{:tag (* gctx)} c ^{:tag (* xexpr)} x ^hs/Expr n ^{:tag (* gscope)} sc]
   (inc! (.-nodes c))
   (switch (.-k x)
     (case [xTick]
@@ -345,6 +353,10 @@
     (case [xPrim]
       (return (.genPrim c x n sc)))
     (case [xFFI]
+      ;; a Cmm primcall: hsi's node a PrimE of the label's primop (compile.go's primcall), the unit's :primcall its name
+      (when (and (!= (.attrStr (.-op x) "primcall") "") (== (kind n) "*hs.PrimE"))
+        (let [px (addr (lit xexpr :k xPrim :op (.-op x) :args (.-args x) :prim (.attrStr (.-op x) "primcall")))]
+          (return (.genPrim c px n sc))))
       (want x n "*hs.FFIE")
       (let [ha (hatoms (fld n "args"))
             as (.rds c sc (.-args x) ha)]
@@ -355,8 +367,16 @@
           (when (not (same a (aget ha i)))
             (refuse "ffi" "a foreign call's argument %d is not hsi's" i)))
         (when (== (.attrKw (.-op x) "ffi") "static")
-          (when (!= (.String (fld n "raw")) (.attrStr (.-op x) "symbol"))
-            (refuse "ffi" "a foreign call of %s, hsi's of %s" (.attrStr (.-op x) "symbol") (.String (fld n "raw")))))
+          (let [want (.attrStr (.-op x) "symbol")
+                raw (.String (fld n "raw"))]
+            (if (!= raw "")
+              (when (!= raw want)
+                (refuse "ffi" "a foreign call of %s, hsi's of %s" want raw))
+              ;; a node read from an image keeps the symbol hsi resolved, not GHC's (compile.go's cSymbol: a capi wrapper's name
+              ;; decoded; rtsSupportsBoundThreads the I/O manager's pseudo-symbol outside the modules asking about bound threads)
+              (let [sym (.String (fld n "sym"))]
+                (when (and (!= sym want) (!= sym (ffiSymbol want)) (not (and (== want "rtsSupportsBoundThreads") (== sym "rtsSupportsBoundThreads/io-manager"))))
+                  (refuse "ffi" "a foreign call of %s, hsi's of %s" want sym))))))
         (return (fn [^{:tag (* hs/Machine)} m ^{:tag (slice hs/Value)} env] :results [hs/Expr (slice hs/Value)]
                   (return (hs/Eval n m env))))))
     (case [xCase]
@@ -365,6 +385,24 @@
       (return (.genLet c x n sc))))
   (refuse "shape" "an expression of kind %d" (.-k x))
   (return nil))
+
+(go/func ffiSymbol "ffiSymbol is the C function a static target calls, as hsi's compile.go's cSymbol decodes a capi wrapper's name\n(ghczuwrapperZC23ZC...ZCread is read).\n" ^string [^string sym]
+  (when (strings/HasPrefix sym "ghczuwrapperZC")
+    (when [i (strings/LastIndex sym "ZC")] (>= i 0)
+      (let [s (subslice sym (+ i 2))
+            ^strings/Builder b (zero strings/Builder)]
+        (for [k 0] (< k (len s)) (inc! k)
+          (let [ch (aget s k)]
+            (when (and (or (== ch \z) (== ch \Z)) (< (+ k 1) (len s)))
+              (let [r (aget (lit (map string string) ["zz" "z"] ["zu" "_"] ["zi" "."] ["zm" "-"] ["zh" "#"] ["ZZ" "Z"] ["ZC" ":"]) (subslice s k (+ k 2)))]
+                (inc! k)
+                (if (!= r "")
+                  (.WriteString b r)
+                  (.WriteString b (subslice s (- k 1) (+ k 1))))
+                (continue)))
+            (.WriteByte b ch)))
+        (return (.String b)))))
+  (return sym))
 
 (go/method genApp "genApp is a call: hsi's aotApp's paths (eval/apply) on the unit's function and arguments.\n" ^code [^{:tag (* gctx)} c ^{:tag (* xexpr)} x ^hs/Expr n ^{:tag (* gscope)} sc]
   (want x n "*hs.App")
@@ -804,7 +842,29 @@
       (return (findJoin (fexpr x "body") name seen))))
   (return nil))
 
+(go/method genGroup "genGroup is a group of recursive join points (queue 796, CR11-H26): every join point of it found in hsi's tree and\nput in the frame first (its arguments' slots), then each body made (a jump to any of them, from the body or a join point's body,\ncontinues at that join point's code), then the letne's body.\n" ^code [^{:tag (* gctx)} c ^{:tag (* xexpr)} x ^hs/Expr n ^{:tag (* gscope)} sc]
+  (let [gs (make (slice (* gjoin)) (len (.-group x)))
+        hbs (make (slice hs/Expr) (len (.-group x)))]
+    (range [i m (.-group x)]
+      (let [jp (findJoin n (.-join m) (lit (map any bool)))]
+        (when (== jp nil)
+          (refuse "join" "join point %s of a group, none in hsi's tree" (.-join m)))
+        (let [j (.Interface (fld jp "j"))
+              slots (ints (fld j "slots"))]
+          (when (!= (len slots) (len (.-jvars m)))
+            (refuse "join" "join point %s of %d arguments, hsi's %d" (.-join m) (len (.-jvars m)) (len slots)))
+          (aset gs i (addr (lit gjoin :slots slots)))
+          (aset hbs i (fexpr j "body"))
+          (aset (.-joins sc) (.-join m) (aget gs i))
+          (range [k v (.-jvars m)]
+            (aset (.-slots sc) v (aget slots k))))))
+    (range [i m (.-group x)]
+      (set! (.-expr (aget gs i)) (hs/NewGoCode (.gen c (.-jbody m) (aget hbs i) sc) (aget hbs i))))
+    (return (.gen c (.-body x) n sc))))
+
 (go/method genLetne "genLetne is a join point: its arguments in the slots hsi's jumps to it assign, its body code of its own (a goCode\nthe jumps continue at), then the letne's body.\n" ^code [^{:tag (* gctx)} c ^{:tag (* xexpr)} x ^hs/Expr n ^{:tag (* gscope)} sc]
+  (when (> (len (.-group x)) 0)
+    (return (.genGroup c x n sc)))
   (let [jp (findJoin n (.-join x) (lit (map any bool)))]
     (when (!= jp nil)
       (let [j (.Interface (fld jp "j"))

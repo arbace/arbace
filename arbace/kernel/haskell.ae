@@ -17,7 +17,8 @@
     body; a box's an obj.box {:unbox K}); let a
     right-hand side's operation with :bind (a let), a rec group place.cell's written in order (§18.4's letrec); letne a
     join point, an scf.block {:label J} whose handler region is the join point's body, a jump an scf.break to it (a
-    recursive one an scf.loop {:label J} in the handler, its jumps scf.continue);
+    recursive one an scf.loop {:label J} in the handler, its jumps scf.continue; a group of recursive ones one scf.block
+    {:labels [J ...] :rec true}, a handler each, every jump an scf.break: queue 796, CR11-H26);
   - a primop its core operation where one holds its meaning (num.*, obj.array-*, place.cell*, flat.load/store/offset over
     the flat memory beside the managed heap (Addr#, CR11-15), bound.pin, conc.spawn and conc.chan (fork#, the MVar's
     take, put and make, CR11-13), obj.tag (dataToTag#), obj.eq), :primop its name; catch# a dc.prompt {:tag \"haskell\"}
@@ -486,16 +487,53 @@
                            (= mode :tail) (assoc :tail true)))]
     [(conj os sw) rs]))
 
+(declare lower-join-group lower-letne1)
+
 (defn- lower-letne
   "(letne BIND E): an scf.block {:label J} (MODE as lower-case's), its body E, its handler the join point's body; a recursive
-  join point's handler an scf.loop {:label J} over its arguments."
+  join point's handler an scf.loop {:label J} over its arguments; a group of several recursive join points lower-join-group's."
+  [env x mode]
+  (if (and (= 'rec (head-of (second x))) (> (count (second x)) 2))
+    (lower-join-group env x mode)
+    (lower-letne1 env x mode)))
+
+(defn- join-parts
+  "A join point's binding (bind [J REPS] (closure :j FREE PARAMS BODY)): [J REPS FREE PARAMS BODY]."
+  [bnd]
+  (let [[h [j reps :as jb] rhs & more2] bnd
+        _ (when-not (= 'bind h) (refuse :shape "a join point's binding: " (k/pr-data bnd)))
+        _ (check-binder jb)
+        _ (when (seq more2) (refuse :shape "a join point's binding"))
+        [hh upd free params body & more3] rhs]
+    (when-not (and (= 'closure hh) (= :j upd) (empty? more3) (vector? free) (vector? params)) (refuse :shape "a join point that is no (closure :j ...): " (k/pr-data (take 3 rhs))))
+    [j reps free params body]))
+
+(defn- lower-join-group
+  "(letne (rec B1 ... BN) E), N > 1 (CR11-H26): one scf.block {:labels [J1 ... JN] :rec true} of N + 1 regions, the body E and
+  each join point's handler (its block arguments its parameters); a jump to any of them, from the body or a handler, an scf.break
+  {:label Jk} (a handler's jump to another or itself enters that handler again: no scf.loop)."
+  [env x mode]
+  (let [[_ bind e & more] x
+        _ (when (seq more) (refuse :shape "a letne's shape"))
+        parts (mapv join-parts (rest bind))
+        js (mapv first parts)
+        envj (reduce (fn [en j] (assoc en j {:join j})) env js)
+        rmode (if (= mode :tail) :tail [:value (n-of mode)])
+        rs (if (= mode :tail) [] (fresh-n (n-of mode)))
+        body-r (mk-region [] (lower-expr envj e rmode))
+        hands (mapv (fn [[_ _ _ params body]] (let [hargs (fresh-n (count params))] (mk-region hargs (lower-expr (bind-vals envj params hargs) body rmode)))) parts)]
+    [[(mk-op rs 'scf.block [] :regions (into [body-r] hands)
+             :attrs (cond-> {:labels js :reps (mapv second parts) :free (mapv #(nth % 2) parts) :vars (mapv #(nth % 3) parts) :rec true}
+                      (= mode :tail) (assoc :tail true)))]
+     rs]))
+
+(defn- lower-letne1
   [env x mode]
   (let [[_ bind e & more] x
         _ (when (seq more) (refuse :shape "a letne's shape"))
         [rec? bnd] (case (head-of bind)
                      bind [false bind]
-                     rec (do (when-not (= 2 (count bind)) (refuse :join-group "a group of " (dec (count bind)) " recursive join points"))
-                             [true (second bind)])
+                     rec [true (second bind)]
                      (refuse :shape "a letne's binding: " (k/pr-data bind)))
         [_ [j reps :as jb] rhs & more2] bnd
         _ (check-binder jb)
@@ -818,6 +856,15 @@
             alts (mapv (fn [[kk] bb r] (list 'alt kk bb (lift-region r (with-params env' r bb) rmode))) cs bs rgs)]
         (list 'case e b alt-type (if (:default at) (into [(list 'alt :default [] (lift-region (peek rgs) env' rmode))] alts) alts)))
       scf.block
+      (if (contains? at :labels)
+        (let [js (:labels at) rmode (mode-of o) n (count js)
+              _ (when-not (and (vector? js) (> n 1) (:rec at) (= (inc n) (count rgs)) (= n (count (:reps at)) (count (:free at)) (count (:vars at))))
+                  (lift-err "a block of no group of join points"))
+              envj (reduce (fn [en j] (assoc en j {:join j})) env js)
+              e (lift-region (rgs 0) envj rmode)
+              bnds (map (fn [j reps free ps h] (list 'bind [j reps] (list 'closure :j free ps (lift-region h (with-params envj h ps) rmode))))
+                        js (:reps at) (:free at) (:vars at) (rest rgs))]
+          (list 'letne (apply list 'rec bnds) e))
       (let [[body h] rgs j (:label at) ps (:vars at) rmode (mode-of o)
             e (lift-region body (assoc env j {:join j}) rmode)
             jb (if (:rec at)
@@ -829,7 +876,7 @@
                  (lift-region h (with-params env h ps) rmode))
             bnd (list 'bind [j (:reps at)] (list 'closure :j (:free at) ps jb))]
         (when-not (= 2 (count rgs)) (lift-err "a block of no join point"))
-        (list 'letne (if (:rec at) (list 'rec bnd) bnd) e))
+        (list 'letne (if (:rec at) (list 'rec bnd) bnd) e)))
       scf.scope
       (let [rmode (mode-of o) e (lift-region (rgs 0) env rmode)]
         (cond (contains? at :tick) (list 'tick (:tick at) e)
@@ -1070,8 +1117,10 @@
 (def samples
   "The samples: GHC's -O0 STG of ghc-internal's modules (the pack haskell-stg-libs-O0-ghc-9.14.1's members): Unicode.Bits
   (Addr# reads, letne, a recursive join point, a rec group, unboxed tuples) the one whose unit is committed, Err (raise#), IO
-  (catch#, raiseIO#), MVar (the MVar's operations), Storable (Addr# writes), Debug (ffi, recursive join points)."
-  ["haskell_sample" "haskell_sample_err" "haskell_sample_io" "haskell_sample_mvar" "haskell_sample_storable" "haskell_sample_debug"])
+  (catch#, raiseIO#), MVar (the MVar's operations), Storable (Addr# writes), Debug (ffi, recursive join points); and Joins,
+  Arbace's own (queue 796): groups of two and three recursive join points, each jumping to the next (CR11-H26)."
+  ["haskell_sample" "haskell_sample_err" "haskell_sample_io" "haskell_sample_mvar" "haskell_sample_storable" "haskell_sample_debug"
+   "haskell_sample_joins"])
 
 (defn- table-problems
   "Every primop of GHC's table (arbace.repr.haskell.primops) classified: an operation with its attributes whole (no nil)."

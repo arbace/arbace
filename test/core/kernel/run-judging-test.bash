@@ -12,6 +12,9 @@
 #                refused for its shape (hsi's aotInstall, hs.AOTRefused only); a run with hscore aot failing (noaot), no
 #                index (nounits) or every closure refused for its shape (aot-shape) is not the evaluator's
 #   hs-summary   haskell-run's hs_summary counts the refusals by their class (the fourth word), not the closure's name
+#   hs-fallbacks (queue 796) haskell-run's hs_fallbacks, its census and its record: every closure a run entered and left to hsi's
+#                interpreter counted once by CLASS/CONSTRUCT (the evaluator's refusal, module/CLASS, absent/package,
+#                absent/noshape; nolog, nolist), an equal row with one refused fallback:CLASS, the record's :fallbacks
 #   records      ocaml-run's and go-run's record checks: a program the record holds equal that is now refused or timeout fails
 #   run-record   (queue 754) run-record's writer and check, python --run's and haskell --run's records: a slice's block written,
 #                another slice's kept and a slice written again in place; a row recorded equal in any block now refused, timeout
@@ -113,6 +116,35 @@ case_hs_summary() {
     && ok "hs-summary: the refusals counted by class (shape 1, lift 1)" || bad "hs-summary: $(grep refused <<< "$out" | tr '\n' ';')"
 }
 
+# hs-fallbacks (queue 796): no closure left to hsi's interpreter silent
+case_hs_fallbacks() {
+  local w=$T/hs-fallbacks x got
+  mkdir -p "$w/log" "$w/entered" "$w/idx"
+  declare -F hs_fallbacks > /dev/null && declare -F hs_fallback_census > /dev/null || { bad "hs-fallbacks: no hs_fallbacks or hs_fallback_census in $lib/haskell-run"; return; }
+  x=$w/idx/p.tsv
+  printf 'mod\tmain:Main\t/u.core\nfn\tmain:Main main\t0x11\nfn\tmain:Main f\t0x12\nmod\tbase:B\t/b.core\nfn\tbase:B g\t0x13\nfn\tbase:B h\t0x14\n' > "$x"
+  printf 'p\t%s\n' "$x" > "$w/map.tsv"; printf 'p\tmain:Main\tunit\n' > "$w/units.tsv"
+  printf 'base:B\tunit\nbase:C\trefused\tjoin-group: a group of 2 recursive join points\n' > "$w/libmods.tsv"
+  printf 'core main:Main main\nhsi main:Main f ffi ffi a foreign call\nhsi base:B g case case on an unevaluated scrutinee\ncore base:B h\n' > "$w/log/p"
+  printf 'main:Main main\nmain:Main f\nbase:B g\nbase:B h\nbase:C k\nbase:B z\ntext:T t\nmain:Main f\n' > "$w/entered/p"
+  got=$(hs_fallbacks "$w" p)
+  [ "$got" = "5 absent/noshape:1,absent/package:1,case/case:1,ffi/ffi:1,module/join-group:1" ] \
+    && ok "hs-fallbacks: a run's closures on hsi's interpreter by class and construct ($got)" || bad "hs-fallbacks: $got"
+  printf 'core main:Main main\n' > "$w/log/q"; printf 'main:Main main\nmain:Main main\n' > "$w/entered/q"; printf 'q\t%s\n' "$x" >> "$w/map.tsv"
+  got=$(hs_fallbacks "$w" q); [ "$got" = "0 -" ] && ok "hs-fallbacks: none in a run whole on the evaluator" || bad "hs-fallbacks: a clean run gave $got"
+  got=$(hs_fallbacks "$w" r); [ "$got" = "1 nolog/-:1" ] && ok "hs-fallbacks: a run with no log counted (nolog)" || bad "hs-fallbacks: no log gave $got"
+  : > "$w/log/s"; got=$(hs_fallbacks "$w" s); [ "$got" = "1 nolist/-:1" ] && ok "hs-fallbacks: a run with no list of the closures entered counted (nolist)" || bad "hs-fallbacks: no list gave $got"
+  got=$(hs_fallback_class "absent/package:1,ffi/ffi:2,module/join-group:1"); [ "$got" = ffi ] && ok "hs-fallbacks: the commonest class ($got)" || bad "hs-fallbacks: the commonest class $got"
+  printf 'a\tequal\tpass\tpass\tpass\t3\t0\t\t1\t-\t0\nb\trefused\tpass\tpass\tpass\t3\t1\tfallback:ffi 3 closures\t1\tffi/ffi:2,module/join-group:1\t3\n' > "$w/rows.tsv"
+  got=$(hs_fallback_census "$w/rows.tsv"); grep -q '3 closures on hsi.s interpreter in 1 rows' <<< "$got" && grep -q 'ffi/ffi 2' <<< "$got" && grep -q 'module/join-group 1' <<< "$got" \
+    && ok "hs-fallbacks: the census counts the rows' closures on hsi's interpreter" || bad "hs-fallbacks: census $got"
+  local r0=$root; root=$w/root; mkdir -p "$root/test/core/kernel" "$root/bin/lib/core"; cp "$lib/run-record" "$root/bin/lib/core/"
+  hs_record "$w" "samples,synthetic" 1 > /dev/null; got=$root/test/core/kernel/haskell-run-results.edn
+  grep -q '^  :fallback-rows 1 :fallbacks {"ffi ffi" 2 "module join-group" 1}$' "$got" && grep -q ':refused {"fallback:ffi" 1}$' "$got" \
+    && ok "hs-fallbacks: the record counts them (:fallback-rows, :fallbacks by class and construct)" || bad "hs-fallbacks: record $(tr '\n' ';' < "$got" 2>&1)"
+  root=$r0
+}
+
 # records: a record's :equals, rows now refused and timeout
 case_records() {
   local d=$T/records l
@@ -157,7 +189,7 @@ case_run_record() {
 }
 
 load python-run && { case_py_logs; case_lib_test; }
-load haskell-run && { case_hs_cover; case_hs_summary; }
+load haskell-run && { case_hs_cover; case_hs_summary; case_hs_fallbacks; }
 if [ -f "$lib/run-record" ]; then load run-record; fi
 case_run_record
 for f in ocaml-run go-run; do load $f; done

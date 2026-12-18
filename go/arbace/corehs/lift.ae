@@ -37,7 +37,8 @@
     ^{:tag (* xexpr)} body
     ^string join
     ^{:tag (slice string)} jvars
-    ^{:tag (* xexpr)} jbody))
+    ^{:tag (* xexpr)} jbody
+    ^{:tag (slice (* xexpr))} group))
 
 (go/type xalt "xalt is a case's alternative: its constructor's name or literal (nil: DEFAULT), its binders, its body.\n" (struct
     ^string con
@@ -70,8 +71,9 @@
     ^string fnref
     ^{:tag (slice string)} rs))
 
-(go/type lifter "lifter reads one top-level closure's regions: env what each value of the unit names (its names are unique: a case's\nbinder renames its scrutinee's value within the case, which nothing after the case uses).\n" (struct
-    ^{:tag (map string envEnt)} env))
+(go/type lifter "lifter reads one top-level closure's regions: env what each value of the unit names (its names are unique: a case's\nbinder renames its scrutinee's value within the case, which nothing after the case uses); at the operation being read (a\nrefusal's construct, queue 796).\n" (struct
+    ^{:tag (map string envEnt)} env
+    ^string at))
 
 (go/func liftErr [^string f & ^{:tag (slice any)} a]
   (refuse "lift" f (spread a)))
@@ -331,7 +333,33 @@
           (set! (.-def x) (addr (lit xalt :body (.region lf (aget rgs (len cs)) tail n)))))
         (return x)))))
 
+(go/method liftGroup "liftGroup is an scf.block {:labels [J ...] :rec true} as a group of recursive join points (letne (rec ...), queue\n796, CR11-H26): its body, then each join point, its handler the join point's body; every label in scope in the body and in every\nhandler.\n" ^{:tag (* xexpr)} [^{:tag (* lifter)} lf ^{:tag (* uop)} o]
+  (let [(values lv _) (assert vec (aget (.-attrs o) "labels"))
+        (values vv _) (assert vec (aget (.-attrs o) "vars"))
+        (values tail n) (modeOf o)
+        x (addr (lit xexpr :k xLetne :op o :rec true))]
+    (when (or (< (len lv) 2) (!= (len vv) (len lv)) (!= (len (.-regions o)) (+ (len lv) 1)) (not (.isTrue o "rec")))
+      (liftErr "a block of no group of join points"))
+    (let [js (make (slice string) (len lv))]
+      (range [i l lv]
+        (let [(values j ok) (assert string l)]
+          (when (not ok)
+            (liftErr "a join point's label %v" l))
+          (aset js i j)
+          (aset (.-env lf) (+ "\u0000join " j) (lit envEnt :join j))))
+      (set! (.-body x) (.region lf (aget (.-regions o) 0) tail n))
+      (range [i j js]
+        (let [h (aget (.-regions o) (+ i 1))
+              ps (binderNames (aget vv i))
+              m (addr (lit xexpr :k xLetne :op o :join j :jvars ps :rec true))]
+          (.withParams lf h ps)
+          (set! (.-jbody m) (.region lf h tail n))
+          (set! (.-group x) (append (.-group x) m)))))
+    (return x)))
+
 (go/method liftBlock "liftBlock is an scf.block {:label J} as a join point (letne): its body, its handler the join point's body (a\nrecursive one's an scf.loop over its arguments).\n" ^{:tag (* xexpr)} [^{:tag (* lifter)} lf ^{:tag (* uop)} o]
+  (when [(values _ ok) (aget (.-attrs o) "labels")] ok
+    (return (.liftGroup lf o)))
   (when (!= (len (.-regions o)) 2)
     (liftErr "a block of no join point"))
   (let [j (.attrStr o "label")
@@ -376,6 +404,7 @@
             vs (.-args o)
             rs (.-res o)
             last (== (+ j 1) (len ops))]
+        (set! (.-at lf) nm)
         (cond
           (.has o "bind")
           (let [rhs (.liftRhs lf pend o)]

@@ -35,6 +35,14 @@
 # now logged by hs_shapes from hsi's own list of the closures entered, HSI_AOT_MODULES; refused: every one refused by name;
 # nocore: none entered). Rows in $work/haskell-run/rows.tsv, the speed (the least of the
 # R runs of each side, the run's seconds) in time.tsv.
+# Queue 796 (SPEC §27.15): the libraries on the evaluator and no silent fallback. Every module of the library packages
+# (CORE_HASKELL_LIB_PKGS, default hs_lib_pkgs: the 20 the run corpora enter; "none" for none) is lowered once and its
+# closures' shapes made once (`hscore aot --modules`, hs_libidx), and every program's index lists them after its own. Each
+# closure the core's run entered that ran on hsi's interpreter is a fallback, counted by hs_fallbacks by CLASS/CONSTRUCT: the
+# evaluator's refusal ("hsi KEY CLASS CONSTRUCT WHY": its class and the STG construct it stopped at), module/CLASS (its module's
+# lowering refused), absent/package (its package's modules not given), absent/noshape (no shape for it), nolog or nolist (the
+# run left no log or no list of the closures it entered). The rows' tenth and eleventh columns, the census and the record count
+# them; an equal row with a fallback is refused fallback:CLASS (the commonest class), never equal (CR11-H27 (a)).
 
 hs_store=$root/.tmp/core-haskell
 # bin/hsi check's plan and run inputs (queue 732): its libraries, sourced as check sources them
@@ -47,7 +55,10 @@ hs_env() {
   "$root/bin/lib/core/haskell-build" --ensure >&2 || return 1
   HS_EXE=$hs_store/hscore
   local pins
-  pins=$("$root/bin/oracle-records" unpack "$root/test/haskell/records/haskell-stg-libs.sha256" \
+  # (queue 796) the packs unpacked by pin, no compiler wanted: bin/oracle-records' gcc-pin.bash would ask the host's gcc its
+  # version (gcc_pin_env, when ARBACE_GCC is unset and the pinned tree absent); the run names none, so none is asked
+  pins=$(ARBACE_GCC=${ARBACE_GCC:-gcc-not-at-the-pin} ARBACE_GXX=${ARBACE_GXX:-gcc-not-at-the-pin} \
+           "$root/bin/oracle-records" unpack "$root/test/haskell/records/haskell-stg-libs.sha256" \
            "$root/test/haskell/records/haskell-stg-progs.sha256") ||
     { echo "core-kernel haskell --run: the STG packs (bin/oracle-records fetch haskell-stg-libs haskell-stg-progs)" >&2; return 1; }
   HS_LIBS=$(echo "$pins" | sed -n 1p)/haskell-stg-libs
@@ -63,6 +74,61 @@ hs_env() {
 # hs_lkey: the lowering's key (its sources and the kernel's)
 hs_lkey() {
   (cd "$root" && cat arbace/kernel/haskell.ae arbace/kernel/core.ae 2>/dev/null; ls arbace/kernel/*.ae | LC_ALL=C sort | xargs cat) | sha256sum | cut -c1-16
+}
+
+# the library packages every run's index lists (queue 796): those the run corpora's programs enter (samples and synthetic: hsi's
+# lists of the closures entered, HSI_AOT_MODULES), of the 46 the libraries' pack holds
+hs_lib_pkgs="ghc-internal ghc-prim ghc-bignum base containers array bytestring deepseq directory exceptions file-io filepath mtl os-string process stm text time transformers unix"
+
+# hs_libidx W: the library index (queue 796): every module of the packages CORE_HASKELL_LIB_PKGS names in the libraries' pack,
+# lowered (the store's units, by digest and the lowering's key, never FAULT) and each closure's shape (`hscore aot --modules`, once:
+# a library closure's tree is the image's, every program's alike), kept by the lowering's key, the pack, hscore and the packages in
+# .tmp/core-haskell/lib/KEY.idx ("mod" and "fn" lines) and KEY.mods (UNIT:MODULE TAB unit|refused TAB CLASS: WHY); W/lib.idx
+# and W/libmods.tsv their copies' names (W/lib.idx empty with "none")
+hs_libidx() {
+  local w=$1 pk=${CORE_HASKELL_LIB_PKGS-$hs_lib_pkgs} lk st key f h mk p d
+  : > "$w/libmods.tsv"; rm -f "$w/lib.idx"; : > "$w/lib.idx"
+  [ "$pk" != none ] && [ -n "$pk" ] || return 0
+  lk=$(hs_lkey); st=$hs_store/units; d=$hs_store/lib; mkdir -p "$st" "$d"
+  key=$(printf '%s\n' libidx-1 "$lk" "$HS_LIBS" "$pk" "$(sha256sum < "$HS_EXE" | cut -c1-64)" | sha256sum | cut -c1-32)
+  if [ ! -f "$d/$key.idx" ] || [ ! -f "$d/$key.mods" ]; then
+    local tmp=$w/lib; rm -rf "$tmp"; mkdir -p "$tmp/lower"; : > "$tmp/todo.tsv"; : > "$tmp/all.tsv"
+    for p in $pk; do
+      [ -d "$HS_LIBS/$p" ] || { echo "core-kernel haskell --run: no package $p in $HS_LIBS (CORE_HASKELL_LIB_PKGS)" >&2; return 1; }
+      for f in "$HS_LIBS/$p"/*.stg.ae; do
+        h=$( { printf '%s\0' "$lk"; cat "$f"; } | sha256sum | cut -c1-32)
+        mk=$(sed -n '1s/^(stg\/module {:unit "\([^"]*\)" :module "\([^"]*\)".*/\1:\2/p' "$f")
+        printf '%s\t%s\n' "$mk" "$h" >> "$tmp/all.tsv"
+        [ -f "$st/$h.idx" ] || printf 'lib/%s/%s\t%s\t%s\n' "$p" "$(basename "$f" .stg.ae)" "$f" "$h" >> "$tmp/todo.tsv"
+      done
+    done
+    if [ -s "$tmp/todo.tsv" ]; then
+      cut -f1,2 "$tmp/todo.tsv" > "$tmp/list.tsv"
+      (cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-2GiB} arbace_tool -m arbace.kernel.haskell units "$tmp/lower" "$tmp/list.tsv") > "$tmp/out.tsv" 2> "$tmp/err.log" ||
+        { grep -v 'Reflection warning\|recur arg for primitive\|Auto-boxing' "$tmp/err.log" >&2; return 1; }
+      paste "$tmp/todo.tsv" "$tmp/out.tsv" | while IFS=$'\t' read -r _ f h _ kind rest; do
+        if [ "$kind" = unit ]; then mv "$rest" "$st/$h.core"; printf 'unit\n' > "$st/$h.idx"
+        else printf 'refused\t%s\n' "$rest" > "$st/$h.idx"; fi
+      done
+    fi
+    : > "$tmp/idx"; : > "$tmp/mods"
+    while IFS=$'\t' read -r mk h; do
+      printf '%s\t%s\n' "$mk" "$(cat "$st/$h.idx")" >> "$tmp/mods"
+      [ "$(cat "$st/$h.idx")" = unit ] && printf 'mod\t%s\t%s\n' "$mk" "$st/$h.core" >> "$tmp/idx"
+    done < "$tmp/all.tsv"
+    # the shapes: hsi's own generator on every closure of the modules lowered (any program's directory: the first's)
+    awk -F'\t' '$2 == "unit" {print $1}' "$tmp/mods" > "$tmp/modules"
+    if ! GOMAXPROCS=${GOMAXPROCS:-2} "${HS_AOT_EXE:-$HS_EXE}" aot --lib "$HS_LIBS" --image "$HS_IMAGE" --prog "$(cut -f2 "$w/progs.tsv" | head -1)" \
+           --modules "$tmp/modules" --out "$tmp/aot" > "$tmp/aot.log" 2>&1; then
+      echo "core-kernel haskell --run: hscore aot failed on the libraries: $(tail -1 "$tmp/aot.log")" >&2; return 1
+    fi
+    # (the libraries' closures alone: the generator compiles the program's entry, :Main.main, too)
+    find "$tmp/aot" -name '*.go' -exec grep -h 'hs.AOTRegister("' {} + |
+      sed 's/.*hs.AOTRegister("\([^"]*\)", \(0x[0-9a-f]*\),.*/fn\t\1\t\2/' |
+      awk -F'\t' -v ms="$tmp/modules" 'FILENAME == ms { m[$1] = 1; next } { split($2, k, " ") } k[1] in m' "$tmp/modules" - >> "$tmp/idx"
+    mv "$tmp/idx" "$d/$key.idx"; mv "$tmp/mods" "$d/$key.mods"; rm -rf "$tmp"
+  fi
+  ln -sf "$d/$key.idx" "$w/lib.idx"; cp "$d/$key.mods" "$w/libmods.tsv"
 }
 
 # hs_units W FAULT < LIST (ID TAB STGDIR): each program's modules lowered (one process for all) into the store, keyed by the
@@ -91,6 +157,7 @@ hs_units() {
     done
     rm -rf "$tmp"
   fi
+  [ ! -s "$w/progs.tsv" ] || hs_libidx "$w" || return 1
   while IFS=$'\t' read -r id dir; do
     local x=$w/idx/${id//\//_}; mkdir -p "$(dirname "$x")"; : > "$x.tsv"
     # the shapes: hsi's own generator on the program's STG
@@ -109,6 +176,8 @@ hs_units() {
     grep -h 'hs.AOTRegister("' "$ao"/*/*.go "$ao"/*.go 2>/dev/null |
       sed 's/.*hs.AOTRegister("\([^"]*\)", \(0x[0-9a-f]*\),.*/fn\t\1\t\2/' >> "$x.tsv"
     rm -rf "$ao"
+    # (queue 796) the libraries' modules and shapes after the program's own
+    cat "$w/lib.idx" >> "$x.tsv"
     printf '%s\t%s\n' "$id" "$x.tsv" >> "$w/map.tsv"
   done < "$w/progs.tsv"
 }
@@ -237,9 +306,53 @@ hs_shapes() {
   [ -n "$x" ] && [ -f "$x" ] && [ -f "$wk/entered/$ob" ] || return 0
   awk -F'\t' -v ix="$x" -v lg="$wk/log/$ob" 'FILENAME == ix { if ($1 == "fn") reg[$2] = 1; next }
     FILENAME == lg { n = split($0, f, " "); if (f[1] == "core" || f[1] == "hsi") done[f[2] " " f[3]] = 1; next }
-    ($0 in reg) && !($0 in done) && !seen[$0]++ { print "hsi " $0 " aot-shape its tree is not the one hsi aot compiled (aotInstall: hs.AOTRefused, its installer never called)" }' \
+    ($0 in reg) && !($0 in done) && !seen[$0]++ { print "hsi " $0 " aot-shape closure its tree is not the one hsi aot compiled (aotInstall: hs.AOTRefused, its installer never called)" }' \
     "$x" "$wk/log/$ob" "$wk/entered/$ob" > "$wk/log/$ob.shapes"
   cat "$wk/log/$ob.shapes" >> "$wk/log/$ob"; rm -f "$wk/log/$ob.shapes"
+}
+
+# hs_own W ID (queue 796): the program's own closures the core's run put on the evaluator (its log's "core" lines of its modules,
+# W/units.tsv's; the libraries' not counted)
+hs_own() {
+  awk -F'\t' -v i="$2" 'FILENAME ~ /units.tsv$/ { if ($1 == i) own[$2] = 1; next } $0 ~ /^core / { split($0, f, " "); if (f[2] in own) n++ }
+    END { print n + 0 }' "$1/units.tsv" "$1/log/${2//\//_}" 2>/dev/null || echo 0
+}
+
+# hs_fallbacks W ID (queue 796): the closures the core's run entered (W/entered/ID, hsi's own list) and left to hsi's interpreter,
+# each counted once by CLASS/CONSTRUCT: the log's "hsi KEY CLASS CONSTRUCT WHY", else its module's state: module/CLASS (the
+# program's or the library's module's lowering refused, W/units.tsv, W/libmods.tsv), absent/package (a module of no package given),
+# absent/noshape (its module given, the closure not registered); a run with no log nolog/-, with no list nolist/-. Prints "TOTAL
+# CLASS/CONSTRUCT:N,..." (the classes sorted; "0 -" none)
+hs_fallbacks() {
+  local w=$1 id=$2 ob=${2//\//_} x
+  [ -f "$w/log/$ob" ] || { echo "1 nolog/-:1"; return; }
+  [ -f "$w/entered/$ob" ] || { echo "1 nolist/-:1"; return; }
+  x=$(awk -F'\t' -v i="$id" '$1 == i { print $2; exit }' "$w/map.tsv" 2>/dev/null)
+  [ -f "$x" ] || x=/dev/null
+  local lm=$w/libmods.tsv us=$w/units.tsv; [ -f "$lm" ] || lm=/dev/null; [ -f "$us" ] || us=/dev/null
+  awk -F'\t' -v i="$id" -v ix="$x" -v us="$us" -v lm="$lm" -v lg="$w/log/$ob" '
+    FILENAME == us { if ($1 == i && $2 != "-") { st[$2] = $3; why[$2] = $4 } next }
+    FILENAME == lm { st[$1] = $2; why[$1] = $3; next }
+    FILENAME == ix { if ($1 == "fn") reg[$2] = 1; next }
+    FILENAME == lg { n = split($0, f, " "); k = f[2] " " f[3]
+                     if (f[1] == "core") core[k] = 1; else if (f[1] == "hsi" && n >= 5) fb[k] = f[4] "/" f[5]; else if (f[1] == "hsi") fb[k] = f[4] "/-"; next }
+    { if (seen[$0]++ || ($0 in core)) next
+      if ($0 in fb) c = fb[$0]
+      else { split($0, f, " "); m = f[1]
+             if (!(m in st)) c = "absent/package"
+             else if (st[m] != "unit") { c = why[m]; sub(/:.*/, "", c); c = "module/" c }
+             else if (!($0 in reg)) c = "absent/noshape"
+             else c = "absent/uninstalled" }
+      cnt[c]++; t++ }
+    END { s = ""; n = 0; for (k in cnt) ks[++n] = k
+          for (a = 1; a <= n; a++) for (b = a + 1; b <= n; b++) if (ks[b] < ks[a]) { y = ks[a]; ks[a] = ks[b]; ks[b] = y }
+          for (a = 1; a <= n; a++) s = s (a > 1 ? "," : "") ks[a] ":" cnt[ks[a]]
+          print t + 0, (s == "" ? "-" : s) }' "$us" "$lm" "$x" "$w/log/$ob" "$w/entered/$ob"
+}
+
+# hs_fallback_class FALLBACKS: the commonest class of "CLASS/CONSTRUCT:N,..." (ties: the first)
+hs_fallback_class() {
+  echo "$1" | tr ',' '\n' | awk -F'[/:]' '{c[$1] += $NF; if (!($1 in o)) o[$1] = NR} END {for (k in c) if (c[k] > b || (c[k] == b && o[k] < o[m])) {b = c[k]; m = k} print m}'
 }
 
 # hs_cover W ID (queue 743): whether the program's own closures were on the evaluator: ok, or the class of the run that was
@@ -250,7 +363,7 @@ hs_cover() {
   local w=$1 id=$2 lg=$1/log/${2//\//_}
   if awk -F'\t' -v i="$id" '$1 == i && $3 == "noaot" {f = 1} END {exit !f}' "$w/units.tsv" 2>/dev/null; then echo noaot
   elif grep -q '^nounits ' "$lg" 2>/dev/null || ! awk -F'\t' -v i="$id" '$1 == i {f = 1} END {exit !f}' "$w/map.tsv" 2>/dev/null; then echo nounits
-  elif [ "$(grep -c '^core ' "$lg" 2>/dev/null)" -gt 0 ]; then echo ok
+  elif [ "$(hs_own "$w" "$id")" -gt 0 ]; then echo ok
   elif ! awk -F'\t' -v i="$id" '$1 == i && $3 == "unit" {f = 1} END {exit !f}' "$w/units.tsv"; then echo module
   elif grep -q '^hsi [^ ]* [^ ]* aot-shape ' "$lg"; then echo aot-shape
   elif grep -q '^hsi ' "$lg"; then echo refused
@@ -274,7 +387,8 @@ hs_verdict() {
 }
 
 # hs_judge W REPS: each program of W/plan.tsv on both sides, interleaved (a program hs_prep refused: its row refused, not run);
-# W/rows.tsv (ID RESULT CORE HSI RECORD CLOSURES REFUSED DETAIL), W/time.tsv (ID CORE-SECONDS HSI-SECONDS)
+# W/rows.tsv (ID RESULT CORE HSI RECORD CLOSURES REFUSED DETAIL OWN FALLBACKS FALLBACK-TOTAL: queue 796's three, the program's
+# own closures on the evaluator and hs_fallbacks'), W/time.tsv (ID CORE-SECONDS HSI-SECONDS)
 hs_judge() {
   local w=$1 reps=${2:-1} id src main flags ropts name sin kind ex so se pe ig i k sd cst csec hst hsec
   : > "$w/rows.tsv"; : > "$w/time.tsv"; k=0
@@ -282,7 +396,7 @@ hs_judge() {
     local ob=${id//\//_} rec
     rec=$(grep -F "{:id \"$id\" " "$root/test/haskell/check-hsi.edn" | sed -n 's/.* :result :\([a-z-]*\).*/\1/p' | head -1)
     if [ -f "$w/refused/$ob" ]; then
-      printf '%s\trefused\t-\t-\t%s\t0\t0\t%s\n' "$id" "${rec:--}" "$(tr '\t' ' ' < "$w/refused/$ob")" >> "$w/rows.tsv"
+      printf '%s\trefused\t-\t-\t%s\t0\t0\t%s\t0\t-\t0\n' "$id" "${rec:--}" "$(tr '\t' ' ' < "$w/refused/$ob")" >> "$w/rows.tsv"
       echo "   refused $id: $(cut -f2 "$w/refused/$ob"); record ${rec:--}"; continue
     fi
     local units=$w
@@ -315,13 +429,17 @@ hs_judge() {
     fi
     # (queue 743) an equal run counts as the evaluator's only when the program's own closures were on it: else the run was hsi's
     # alone, refused with the class hs_cover gives (cover:noaot, nounits, module, shape, refused, nocore)
+    local own fb fbn fbs
+    own=$(hs_own "$w" "$id"); fb=$(hs_fallbacks "$w" "$id"); fbn=${fb%% *}; fbs=${fb#* }
     if [ "$res" = equal ]; then
       local cov; cov=$(hs_cover "$w" "$id")
       [ "$cov" = ok ] || { res=refused; det="cover:$cov the run hsi's alone ($nc closures on the core, $nr refused$(awk -F'\t' -v i="$id" '$1 == i && $3 == "noaot" { printf "; hscore aot: %s", $4 }' "$w/units.tsv" | cut -c1-120))"; }
+      # (queue 796, CR11-H27 (a)) a closure left to hsi's interpreter: no silent fallback, the row never equal
+      [ "$res" != equal ] || [ "$fbn" = 0 ] || { res=refused; det="fallback:$(hs_fallback_class "$fbs") $fbn closures on hsi's interpreter: $fbs"; }
     fi
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$res" "$cv" "$hv" "${rec:--}" "$nc" "$nr" "$det" >> "$w/rows.tsv"
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$res" "$cv" "$hv" "${rec:--}" "$nc" "$nr" "$det" "$own" "$fbs" "$fbn" >> "$w/rows.tsv"
     printf '%s\t%s\t%s\n' "$id" "$cbest" "$hbest" >> "$w/time.tsv"
-    echo "   $res $id: core $cv, hsi $hv, record ${rec:--}; $nc closures on the core, $nr refused$(grep -c '^hsi [^ ]* [^ ]* aot-shape ' "$lg" 2>/dev/null | sed '/^0$/d; s/.*/ (& for their shape)/')$([ "$res" != refused ] || echo "; ${det%% *}"); ${cbest}s / ${hbest}s"
+    echo "   $res $id: core $cv, hsi $hv, record ${rec:--}; $nc closures on the core ($own its own), $fbn on hsi's interpreter$([ "$fbn" = 0 ] || echo " ($fbs)"), $nr refused$(grep -c '^hsi [^ ]* [^ ]* aot-shape ' "$lg" 2>/dev/null | sed '/^0$/d; s/.*/ (& for their shape)/')$([ "$res" != refused ] || echo "; ${det%% *}"); ${cbest}s / ${hbest}s"
   done < "$w/plan.tsv"
 }
 
@@ -340,18 +458,27 @@ hs_summary() {
   echo "core.haskell --run: $(wc -l < "$w/rows.tsv") programs: $(awk -F'\t' '$2 == "equal"' "$w/rows.tsv" | wc -l) equal," \
        "$(awk -F'\t' '$2 == "different"' "$w/rows.tsv" | wc -l) different, $(awk -F'\t' '$2 == "unstable"' "$w/rows.tsv" | wc -l) unstable (hsi's own runs differ)," \
        "$(awk -F'\t' '$2 == "timeout"' "$w/rows.tsv" | wc -l) timeout," \
-       "$(awk -F'\t' '$2 == "refused" && $8 !~ /^cover:/' "$w/rows.tsv" | wc -l) refused (their inputs)," \
-       "$(awk -F'\t' '$2 == "refused" && $8 ~ /^cover:/' "$w/rows.tsv" | wc -l) refused (the run hsi's alone: no closure of theirs on the evaluator);" \
+       "$(awk -F'\t' '$2 == "refused" && $8 !~ /^(cover|fallback):/' "$w/rows.tsv" | wc -l) refused (their inputs)," \
+       "$(awk -F'\t' '$2 == "refused" && $8 ~ /^cover:/' "$w/rows.tsv" | wc -l) refused (the run hsi's alone: no closure of theirs on the evaluator)," \
+       "$(awk -F'\t' '$2 == "refused" && $8 ~ /^fallback:/' "$w/rows.tsv" | wc -l) refused (closures left to hsi's interpreter);" \
        "core verdicts vs the record: $(awk -F'\t' '$3 == $5' "$w/rows.tsv" | wc -l) equal;" \
        "closures on the core $(awk -F'\t' '{s += $6} END {print s + 0}' "$w/rows.tsv"), refused $(awk -F'\t' '{s += $7} END {print s + 0}' "$w/rows.tsv")"
   awk -F'\t' '$2 != "refused" {print $3}' "$w/rows.tsv" | sort | uniq -c | sed 's/^ */   core verdict: /'
-  awk -F'\t' '$2 == "refused" && $8 !~ /^cover:/ {print $8}' "$w/rows.tsv" | cut -d' ' -f1 | sort | uniq -c | sed 's/^ */   inputs refused: /'
+  awk -F'\t' '$2 == "refused" && $8 !~ /^(cover|fallback):/ {print $8}' "$w/rows.tsv" | cut -d' ' -f1 | sort | uniq -c | sed 's/^ */   inputs refused: /'
   awk -F'\t' '$2 == "refused" && $8 ~ /^cover:/ {print $8}' "$w/rows.tsv" | cut -d' ' -f1 | sort | uniq -c | sed 's/^ */   the run hsi'"'"'s alone: /'
+  awk -F'\t' '$2 == "refused" && $8 ~ /^fallback:/ {print $8}' "$w/rows.tsv" | cut -d' ' -f1 | sort | uniq -c | sed 's/^ */   closures left to hsi'"'"'s interpreter: /'
   awk -F'\t' '$2 != "refused" && $6 == 0 {n++} END {if (n) printf "   not refused with no closure on the evaluator (timeout, different, unstable): %d\n", n}' "$w/rows.tsv"
   # (queue 743: "hsi KEY CLASS WHY", KEY "UNIT:MODULE NAME" two words: the class the fourth; it printed the closure's name)
   cat "$w"/log/* 2>/dev/null | awk '$1 == "hsi" {print $4}' | sort | uniq -c | sort -rn | sed 's/^ */   closures refused: /'
   awk -F'\t' '$3 == "noaot" {print "   hscore aot failed (noaot): " $1 ": " substr($4, 1, 120)}' "$w/units.tsv"
+  hs_fallback_census "$w/rows.tsv"
   awk -F'\t' '$2 != "" && $3 != "" {c += $2; h += $3} END {if (h > 0) printf "   speed: core %.2fs, hsi %.2fs, ratio %.2f\n", c, h, c / h}' "$w/time.tsv"
+}
+
+# hs_fallback_census ROWS (queue 796): the closures the rows' core runs left to hsi's interpreter, by CLASS/CONSTRUCT
+hs_fallback_census() {
+  awk -F'\t' '$11 > 0 { t += $11; r++; n = split($10, p, ","); for (i = 1; i <= n; i++) { k = p[i]; sub(/:[0-9]+$/, "", k); v = p[i]; sub(/.*:/, "", v); c[k] += v } }
+    END { s = ""; for (k in c) s = s ", " k " " c[k]; printf "   fallbacks: %d closures on hsi'"'"'s interpreter in %d rows%s\n", t, r, (s == "" ? "" : ":" substr(s, 2)) }' "$1"
 }
 
 run_haskell_run() {
@@ -396,12 +523,13 @@ run_haskell_run() {
 hs_record() {
   local w=$1 rf=$root/test/core/kernel/haskell-run-results.edn
   . "$root/bin/lib/core/run-record"
-  awk -F'\t' -v OFS='\t' '{ c = $8; sub(/ .*/, "", c); print $1, $2, ($2 == "refused" ? c : "-") }' "$w/rows.tsv" > "$w/norm.tsv"
+  awk -F'\t' -v OFS='\t' '{ c = $8; sub(/ .*/, "", c); print $1, $2, ($2 == "refused" ? c : "-"), $11 + 0, ($10 == "" ? "-" : $10) }' "$w/rows.tsv" > "$w/norm.tsv"
   if [ -n "$3" ]; then
     run_record_write "$rf" "$2" "CR11's Haskell slice 2 (doc/core/SPEC.md §27.9, §27.13, §29.3; bin/core-kernel haskell --run [--corpus C,...] [--own]
 --record): each program run by the core's evaluator over hsi's machine and by hsi, judged as bin/hsi check judges it; a slice's
 block (its corpora, :own for --own): its rows' outcomes, the refused by class (their inputs' class, or queue 743's cover:CLASS:
-noaot, nounits, module, aot-shape, refused, nocore), the differing rows and the equal ones." "$w/norm.tsv"
+noaot, nounits, module, aot-shape, refused, nocore; queue 796's fallback:CLASS), the closures left to hsi's interpreter (queue
+796: :fallback-rows, :fallbacks by class and construct), the differing rows and the equal ones." "$w/norm.tsv"
     echo "core.haskell --run: recorded the $2 slice in test/core/kernel/haskell-run-results.edn"
   else
     run_record_check "$rf" "$w/norm.tsv"
@@ -433,8 +561,12 @@ run_haskell_run_sample() {
   hs_summary "$w"
   awk -F'\t' '$2 != "equal" {f = 1} END {exit !f}' "$w/rows.tsv" && bad=1
   # (queue 743) each program's own closures on the evaluator, not the sample's total
-  if awk -F'\t' '$6 == 0 {f = 1} END {exit !f}' "$w/rows.tsv"; then
-    awk -F'\t' '$6 == 0 { print "   FAIL no closure of " $1 " ran on the evaluator" }' "$w/rows.tsv"; bad=1
+  if awk -F'\t' '$9 == 0 {f = 1} END {exit !f}' "$w/rows.tsv"; then
+    awk -F'\t' '$9 == 0 { print "   FAIL no closure of " $1 " ran on the evaluator" }' "$w/rows.tsv"; bad=1
+  fi
+  # (queue 796) no closure the sample's runs entered left to hsi's interpreter
+  if awk -F'\t' '$11 > 0 {f = 1} END {exit !f}' "$w/rows.tsv"; then
+    awk -F'\t' '$11 > 0 { print "   FAIL " $11 " closures of " $1 "'"'"'s run on hsi'"'"'s interpreter: " $10 }' "$w/rows.tsv"; bad=1
   fi
   # the controls: NAME TAB PROGRAM TAB FIND TAB REPLACE TAB WHAT [TAB EXPECT]
   local name prog find repl what xp c r n=0 nf=0
@@ -467,6 +599,8 @@ run_haskell_run_sample() {
     printf '%s\t%s\n' "$prog" "$HS_PROGS/$prog/stg" > "$c/list.tsv"
     hs_prep "$c" "$prog" || { echo "   FAIL control $name: $prog refused ($(cat "$c/refused/${prog//\//_}"))"; nf=$((nf + 1)); continue; }
     if [[ $find == fault:* ]]; then hs_units "$c" "${find#fault:}" < "$c/list.tsv" || return 1
+    # (queue 796) the libraries withheld: the program's own units given, every library closure on hsi's interpreter
+    elif [ "$find" = lib:none ]; then CORE_HASKELL_LIB_PKGS=none hs_units "$c" < "$c/list.tsv" || return 1
     else
       hs_units "$c" < "$c/list.tsv" || return 1
       if [ "$find" = - ]; then : > "$c/map.tsv"
@@ -481,8 +615,10 @@ run_haskell_run_sample() {
       else
         # the unit edited: FIND's first occurrence in the program's units (a copy of the store's)
         local x f g hit=""; x=$(cut -f2 "$c/map.tsv")
+        # (queue 796) the program's own units only, never the libraries' the index lists after them
+        local ownm; ownm=$'\n'$(awk -F'\t' -v i="$prog" '$1 == i {print $2}' "$c/units.tsv")$'\n'
         while IFS=$'\t' read -r k a b; do
-          [ "$k" = mod ] || continue
+          [ "$k" = mod ] && [[ $ownm == *$'\n'"$a"$'\n'* ]] || continue
           g=$c/$(basename "$b"); cp "$b" "$g"
           if [ -z "$hit" ] && grep -qF -- "$find" "$g"; then
             FIND=$find REPL=$repl perl -0pi -e 's/\Q$ENV{FIND}\E/$ENV{REPL}/' "$g"; hit=1
@@ -515,7 +651,7 @@ run_haskell_run_sample() {
       if [ "$cv0" = pass ] && [ "$cv" != "$cv0" ] && [ "$cv" = "$hv" ] && cmp -s "$o.core.stdout" "$o.hsi.stdout"; then
         r="ok   (the whole plan's verdict $cv0; withheld: core $cv status $cst, hsi $hv status $hst)"
       else r="FAIL (the whole plan's verdict $cv0; withheld: core $cv status $cst, hsi $hv status $hst)"; nf=$((nf + 1)); fi
-    elif [ "$find" = - ] || [[ $find == cover:* ]]; then
+    elif [ "$find" = - ] || [[ $find == cover:* ]] || [ "$find" = lib:none ]; then
       # (queue 743) judged as haskell --run judges a row: the run hsi's alone, so refused with the class EXPECT names, not equal
       hs_judge "$c" 1 > "$c/judge.out" < /dev/null
       local row; row=$(awk -F'\t' -v i="$id" '$1 == i { print $2 "\t" $8 }' "$c/rows.tsv")
