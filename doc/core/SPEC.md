@@ -3723,11 +3723,14 @@ refused, where b136791a0's judge took it for the same). Its `.ae` writer
 | corpus | when (UTC) | files | the same both ways (of them GHC's messages) | thrown both ways, classed | in process | attached (the server's reader) | peak: server, client |
 |---|---|---:|---:|---:|---|---|---|
 | samples, synthetic (12369 lines) | 15:52:36-15:57:18 | 63 | 63 (0) | 0 | 50.9 s, 1.2 a second | 105.6 s, 0.6 a second (49.9 s) | 1537, 1704 MiB |
-| ghc-9.14.1, the boot libraries (338146 lines) | @@GHCWHEN@@ | 1345 | 1339 (0) | 6 | @@GHCIN@@ | @@GHCAT@@ | @@GHCPEAK@@ |
+| ghc-9.14.1, the boot libraries (338146 lines) | 16:45:54-17:01:21, at f452d373a | 1345 | 1339 (0) | 6 | 490.1 s, 2.7 a second | 912.7 s, 1.5 a second (481.8 s) | 2409, 2444 MiB |
 | nofib (110659 lines) | 16:31:58-16:41:55 | 628 | 601 (21) | 27 | 126.0 s, 5.0 a second | 228.5 s, 2.7 a second (124.9 s) | 1327, 1315 MiB |
 | testsuite (311309 lines) | 16:14:24-16:31:12 | 11227 | 10608 (336) | 619 | 717.4 s, 15.6 a second | 1146.5 s, 9.8 a second (692.2 s) | 2069, 2105 MiB |
 
-  13263 files, 12611 the same both ways, 652 thrown both ways alike, 0 different.
+  13263 files, 12611 the same both ways, 652 thrown both ways alike, 0 different. The boot libraries' row is its second run, at
+  f452d373a (the first, 16:01:49-16:13:22, before the metadata's maps were sorted: 1333 the same, the 6 above different, the 6
+  thrown; in process 368.0 s, attached 687.0 s); nofib's and the testsuite's ran with f452d373a's reader and judge before its
+  commit; samples and synthetic before the metadata's sort (none of their 63 differed).
 
   **Every read judged is the same both ways; none differs.** A read that throws, in process and attached alike (the same
   message), is not judged and is classed (the `THROWN` lines, `.tmp/787/classify.py`'s classes): the boot libraries' 6 are R5's
@@ -3749,7 +3752,7 @@ refused, where b136791a0's judge took it for the same). Its `.ae` writer
   These are the converter's and the preprocessing's limits over a corpus repr/haskell's round trip does not hold (its corpus is
   the boot libraries'), each the same in process as attached; none is CR10's. The `{:error}` values (the testsuite's 336, nofib's
   21) are modules GHC rejects under the default flags (should_fail tests; programs needing their Makefile's flags), the
-  same messages both ways. Attached is about 1.9 times the in-process time on the boot libraries (1.6 on the testsuite): the
+  same messages both ways. Attached is about 1.9 times the in-process time on the boot libraries (1.6 on the testsuite, 1.8 on nofib): the
   server's reader takes the in-process time, the rest is CR6's encoding and decoding of mode `:full`'s forms, whose metadata
   (`:hs/pos`, the tokens' places) make most of a module's values.
 - **Owed:** the compiled server (`bin/heavy-lock bin/core-kernel attach build haskell`, its src/ a copy of arbace/repr/haskell,
