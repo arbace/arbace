@@ -53,15 +53,29 @@ f2=$(fw_key testng)
 printf '%s\n' "$(fw_key junit5)" | grep -q '{:id "testng"' && bad "fw_key junit5 holds testng's entry" || ok "fw_key junit5: its own entry only"
 root=$R
 
-# M2: --record at the core level with a native read refused before any run (status 2, the reason named)
+# M2: --record at the core level with a native read refused before any run (status 2, the reason named). Run on a scratch
+# root (review 776's follow-up: a java-check without the guard wrote the checkout's check-core.edn): bin/java-check copied,
+# test/java's records copied, every other entry a link to ROOT's, so whatever the script writes under its root lands in the
+# scratch; ROOT's records hashed before and after, and restored if they changed
+S=$T/root; mkdir -p "$S/bin" "$S/test/java"
+for e in "$R"/*; do b=${e##*/}; case $b in bin|test) ;; *) [ -e "$e" ] && ln -s "$e" "$S/$b" ;; esac; done
+for e in "$R"/bin/*; do [ "${e##*/}" = java-check ] || ln -s "$e" "$S/bin/${e##*/}"; done
+cp "$R/bin/java-check" "$S/bin/java-check"
+for e in "$R"/test/*; do [ "${e##*/}" = java ] || ln -s "$e" "$S/test/${e##*/}"; done
+for e in "$R"/test/java/*; do case ${e##*/} in *.edn) cp "$e" "$S/test/java/" ;; *) ln -s "$e" "$S/test/java/${e##*/}" ;; esac; done
+[ -e "$R/VERSION" ] || : > "$S/VERSION"
+recs() { (cd "$R/test/java" && sha256sum ./*.edn); }
+recs > "$T/recs.before"; mkdir -p "$T/recs"; cp "$R"/test/java/*.edn "$T/recs/"
 mkdir -p "$T/work"
-out=$(JAVA_CHECK_WORK=$T/work JAVA_CHECK_EXE=$T/host JAVA_CHECK_CORE_READ=native \
-      "$R/bin/java-check" --levels core --record 2>&1); st=$?
+out=$(JAVA_CHECK_WORK=$T/work JAVA_CHECK_EXE=$T/host JAVA_CHECK_CORE_READ=native timeout 600 \
+      "$S/bin/java-check" --levels core --record 2>&1); st=$?
 if [ "$st" = 2 ] && printf '%s\n' "$out" | grep -q 'JAVA_CHECK_CORE_READ=native: the native read.s forms are never recorded'; then
   ok "--record with JAVA_CHECK_CORE_READ refused (status 2)"
 else bad "--record with JAVA_CHECK_CORE_READ: status $st, $(printf '%s\n' "$out" | tail -1)"; fi
-[ -z "$(cd "$R" && git status --porcelain test/java/check-core.edn 2>/dev/null)" ] && ok "check-core.edn untouched" \
-  || bad "check-core.edn changed"
+if cmp -s "$T/recs.before" <(recs); then ok "ROOT's records untouched"
+else bad "ROOT's records changed (restored): $(diff "$T/recs.before" <(recs) | grep '^>' | tr '\n' ' ')"; cp "$T"/recs/*.edn "$R/test/java/"; fi
+cmp -s "$R/test/java/check-core.edn" "$S/test/java/check-core.edn" \
+  || echo "note the scratch's check-core.edn was written (a script without the guard ran on): ROOT's was not"
 
 echo "core-read-test: $n checks, $fails failed"
 [ "$fails" = 0 ]
