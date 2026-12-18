@@ -387,6 +387,31 @@ static double cbench(int n) {
   return x;
 }
 
+/* fill6, copy200, bits63 and wmask127: the review of 714's edges (queue 745). fill6: a 6-byte zero fill, its 2-byte piece
+   amd64's movw $0 (MOV16mi). copy200: a 200-byte copy, its overlap test amd64's cmpq $199, %rax (CMP64i32, the templates'
+   test's finding). bits63: a 63-bit field stored (amd64's mask of 1 << 63) and read as u63, shifted and divided (the bodies'
+   mask (1 << 63) - 1). wmask127: an unsigned _BitInt(127) constant (its high limb's mask of 63 bits, arm64's). */
+struct S6 { short a, b, c; };
+struct S200 { char c[200]; };
+static struct S200 g200;
+struct b63 { unsigned long long a : 63; };
+static struct b63 b63s;
+static long fill6(int n) { struct S6 z = { 0 }; z.b = (short)n; return z.a + z.b * 3 + z.c; }
+static long copy200(int n) {
+  struct S200 a;
+  for (int i = 0; i < 200; i++) a.c[i] = (char)(i * n);
+  g200 = a;
+  return g200.c[7] + g200.c[199] * 3;
+}
+static long bits63(int n) {
+  b63s.a = (unsigned long long)n * 0x123456789abcdefull;
+  return (long)(b63s.a >> n) + (long)(b63s.a / (unsigned)n) + (long)(b63s.a >> 60);
+}
+static long wmask127(int n) {
+  unsigned _BitInt(127) x = (unsigned _BitInt(127))n * 0x7fffffffffffffffffffffffffffffffuwb;
+  return (long)(x >> 100) + (long)(x & 0xff);
+}
+
 int main(int argc, char **argv) {
   if (argc > 1 && argv[1][0] == 'b') return (int)(bench(2000) & 0x7f);
   if (argc > 1 && argv[1][0] == 'k') return (int)(kernel(4000) & 0x7f);
@@ -418,6 +443,7 @@ int main(int argc, char **argv) {
   s += igo(8);
   s += wbench(1) + (long)cbench(1);
   s += ctl('W', 3);
+  s += fill6(5) + copy200(3) + bits63(7) + wmask127(9);
   s += (long)vsum(3, 2, 1.5, 7ll, -3, 0.25, 1000000000000ll, 5, -2.0, -9ll);
   return (int)((s ^ (s >> 8)) & 0x7f);
 }

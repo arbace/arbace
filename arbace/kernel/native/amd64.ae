@@ -1120,10 +1120,279 @@
                   [(assoc (vec ls) j (unparse-i (assoc p :bytes bs :text (str "JMP_4 " rel)))) j])
       (refuse "native" nil "no mutation " how))))
 
+;; ---------------------------------------------------------------------------------------------------------------
+;; the templates' test (queue 745, the review of 714: a zero fill's movw $0 was not in the loader's whitelist): every
+;; instruction form this namespace can emit, enumerated from its own source, each encoded as the emitter encodes it and
+;; written as one function of an image which the loader's check (flatrun --native-check: x86i's decoder, the text, the
+;; whitelist) judges. The enumeration over-approximates: each (ins! FORM) and (br! L MAKER) of the source is evaluated with
+;; its unknowns enumerated (a register its literals and two temporaries, an immediate the values around each encoding's
+;; bounds, a width 1, 2, 4 and 8, a condition every condition), a local bound by let substituted, a parameter's values those
+;; its callers in this file pass (and any, for a function the shared half calls); a form the encoder refuses is not a template.
+
+(def ^:private tpl-regs '[r8 rdi])
+(def ^:private tpl-fregs '[xmm1])
+(def ^:private tpl-imms [0 1 -1 63 127 128 -128 -129 255 0x7fffffff -0x80000000 0xffffffff 0x100000000 -0x80000001])
+(def ^:private tpl-widths [1 2 4 8])
+(def ^:private tpl-ccs (vec (sort (keys inverse-cc))))
+(def ^:private tpl-ctors
+  "The heads a template's operand or mnemonic is built by (a let bound to one is substituted)."
+  '#{quote if when when-not or list R R32 R16 R8 XM imm M MX ctx wreg ld-dst st-mn ld-mn bin-mn fbin-mn symbol jmp-form
+     jcc-form + - * inc dec})
+
+(defn- tpl-read-all [^String src]
+  (let [r (arbace.lang.LineNumberingPushbackReader. (java.io.StringReader. src)) eof (Object.)]
+    (loop [out []] (let [x (read r false eof)] (if (identical? x eof) out (recur (conj out x)))))))
+
+(defn- tpl-syms [b] (cond (symbol? b) [b] (coll? b) (mapcat tpl-syms (if (map? b) (concat (keys b) (vals b)) b)) :else []))
+
+(defn- tpl-walk
+  "The source's sites (ins! and br!), calls and references to functions as values, into the atoms of acc."
+  [x env top ctl acc]
+  (let [ids (:ids acc)
+        bind (fn [env b v] (if (symbol? b)
+                             (assoc env b (assoc v :id (swap! ids inc)))
+                             (reduce (fn [env s] (assoc env s {:kind :opaque :from (:init v) :id (swap! ids inc)})) env (tpl-syms b))))
+        walk-all (fn [xs env] (doseq [y xs] (tpl-walk y env top ctl acc)))
+        fn-arity (fn [key params body env]
+                   (let [env (reduce (fn [env [i p]] (if (and (symbol? p) (not= '& p))
+                                                       (bind env p {:kind :param :key key :idx i})
+                                                       (bind env p {:kind :opaque})))
+                                     env (map-indexed vector params))]
+                     (walk-all body env)))
+        fn-form (fn [key more env]
+                  (let [more (if (symbol? (first more)) (rest more) more)]
+                    (if (vector? (first more))
+                      (fn-arity key (first more) (rest more) env)
+                      (doseq [a more] (fn-arity key (first a) (rest a) env)))))]
+    (cond
+      (seq? x)
+      (let [[h & as] x
+            ;; a binding form's shape (a case's constants may name one: (let loop ...))
+            h (if (or (and ('#{let loop when-let if-let doseq for} h) (not (vector? (first as))))
+                      (and ('#{defn defn-} h) (not (symbol? (first as))))
+                      (and ('#{fn fn*} h) (not (some #(or (vector? %) (seq? %)) (take 2 as)))))
+                :call h)]
+        (case h
+          quote nil
+          (ns declare) nil
+          def (do (when (empty? env) (swap! (:defs acc) assoc (first as) (last as))) (walk-all (rest as) env))
+          (defn defn-) (let [[nm & more] as
+                             more (drop-while #(or (string? %) (map? %)) more)]
+                         (fn-form [:global nm] more {}))
+          (fn fn*) (fn-form nil as env)
+          (let loop when-let if-let)
+          (let [[bs & body] as
+                env (reduce (fn [env [b e]]
+                              (if (and (= 'let h) (seq? e) ('#{fn fn*} (first e)) (symbol? b))
+                                (do (fn-form [:local top b] (rest e) env)
+                                    (bind env b {:kind :localfn :key [:local top b]}))
+                                (do (tpl-walk e env top ctl acc)
+                                    (if (= 'let h) (bind env b {:kind :let :init e :env env}) (bind env b {:kind :opaque})))))
+                            env (partition 2 bs))]
+            (walk-all body env))
+          (doseq for) (let [[bs & body] as
+                            env (reduce (fn [env [b e]] (tpl-walk e env top ctl acc)
+                                          (if (keyword? b) (bind env (if (= :let b) (vec (take-nth 2 e)) []) {:kind :opaque})
+                                              (bind env b {:kind :opaque})))
+                                        env (partition 2 bs))]
+                        (walk-all body env))
+          (let [ctl (or ctl (and ('#{when if} h) (some #{'*controls*} (tpl-syms (first as)))))]
+            (cond
+              (= 'ins! h) (swap! (:sites acc) conj {:form (first as) :env env :line (:line (meta x)) :ctl ctl})
+              (= 'br! h) (swap! (:sites acc) conj {:br (second as) :env env :line (:line (meta x)) :ctl ctl}))
+            (when (symbol? h)
+              (let [b (env h)]
+                (swap! (:calls acc) conj {:key (if (= :localfn (:kind b)) (:key b) [:global h]) :args (vec as) :env env})))
+            (doseq [y as]
+              (if (symbol? y)
+                (when-not (env y) (swap! (:refs acc) conj y))
+                (tpl-walk y env top ctl acc))))))
+      (or (vector? x) (map? x) (set? x)) (doseq [y (if (map? x) (concat (keys x) (vals x)) x)]
+                                           (if (symbol? y) (when-not (env y) (swap! (:refs acc) conj y)) (tpl-walk y env top ctl acc)))
+      :else nil)))
+
+(declare tpl-param-dom)
+
+(defn- tpl-vals
+  "The values an argument may carry to a parameter: literal registers, numbers and strings, :? any other."
+  [x env ctx]
+  (cond
+    (or (number? x) (string? x)) #{x}
+    (nil? x) #{}
+    (symbol? x) (let [b (env x)]
+                  (case (:kind b)
+                    :let (tpl-vals (:init b) (:env b) ctx)
+                    :param (tpl-param-dom ctx (:key b) (:idx b))
+                    #{:?}))
+    (and (seq? x) (= 'quote (first x)) (symbol? (second x))) #{(second x)}
+    (and (seq? x) ('#{if when when-not or} (first x)))
+    (reduce into #{} (map #(tpl-vals % env ctx) (case (first x) if (drop 2 x) (when when-not) [(last x)] (rest x))))
+    :else #{:?}))
+
+(defn- tpl-param-dom [ctx key idx]
+  (let [memo (:memo ctx) k [key idx]]
+    (if (contains? @memo k)
+      (@memo k)
+      (do (swap! memo assoc k #{:?}) ; a cycle: any
+          (let [cs (filter #(and (= key (:key %)) (> (count (:args %)) idx)) (:calls ctx))
+                d (reduce into (if (or (empty? cs) (and (= :global (first key)) ((:refs ctx) (second key)))) #{:?} #{})
+                          (for [c cs] (tpl-vals (nth (:args c) idx) (:env c) ctx)))]
+            (swap! memo assoc k d)
+            d)))))
+
+(defn- tpl-roots
+  "The bindings x's value depends on, after the lets substituted: {ID {:b BINDING :width BOOL}}."
+  [x env]
+  (let [out (atom {})]
+    (letfn [(root! [s env w]
+              (let [b (env s)]
+                (cond (nil? b) nil
+                      (= :const (:kind b)) nil
+                      (and (= :let (:kind b)) (or (not (seq? (:init b))) (tpl-ctors (first (:init b)))))
+                      (visit (:init b) (:env b) w)
+                      :else (swap! out update (:id b) (fn [o] {:b b :width (or (:width o) w)})))))
+            (visit [x env w]
+              (cond (symbol? x) (root! x env w)
+                    (and (seq? x) (= 'quote (first x))) nil
+                    (seq? x) (let [[h & as] x]
+                               (if ('#{st-mn ld-mn wreg ld-dst} h)
+                                 (do (visit (first as) env true) (doseq [a (rest as)] (visit a env w)))
+                                 (doseq [a as] (visit a env w))))
+                    (coll? x) (doseq [a (if (map? x) (vals x) x)] (visit a env w))
+                    :else nil))]
+      (visit x env false))
+    @out))
+
+(defn- tpl-cart [vs] (reduce (fn [acc v] (for [a acc x v] (conj a x))) [[]] vs))
+
+(defn- tpl-ev
+  "x's possible values with the roots assigned (asg, by binding id): a vector."
+  [x asg env]
+  (let [ev #(tpl-ev % asg env)
+        reg (fn [f v reps] (cond (= :? v) (vec (keep #(try (f %) (catch Exception _ nil)) reps))
+                                 (symbol? v) (if-let [r (try (f v) (catch Exception _ nil))] (if (nil? (second r)) [] [r]) [])
+                                 :else []))
+        num (fn [f vs reps] (vec (mapcat #(cond (= :? %) (map f reps) (number? %) [(f %)] :else []) vs)))]
+    (cond
+      (or (number? x) (string? x) (keyword? x) (nil? x) (boolean? x)) [x]
+      (symbol? x) (let [b (env x)]
+                    (cond (nil? b) [:?]
+                          (= :const (:kind b)) [(:val b)]
+                          (contains? asg (:id b)) [(asg (:id b))]
+                          (= :let (:kind b)) (tpl-ev (:init b) asg (:env b))
+                          :else [:?]))
+      (map? x) (vec (for [kvs (tpl-cart (for [[k v] x] (for [y (ev v)] [k y])))] (into {} kvs)))
+      (seq? x)
+      (let [[h & as] x]
+        (case h
+          quote [(first as)]
+          if (into (ev (second as)) (if (> (count as) 2) (ev (nth as 2)) [nil]))
+          (when when-not) (ev (last as))
+          or (vec (mapcat ev as))
+          list (vec (for [c (tpl-cart (map ev as))] (apply list c)))
+          (R R32 R16 R8) (vec (mapcat #(reg ({'R R 'R32 R32 'R16 R16 'R8 R8} h) % tpl-regs) (ev (first as))))
+          XM (vec (mapcat #(reg XM % tpl-fregs) (ev (first as))))
+          imm (num imm (ev (first as)) tpl-imms)
+          ctx (num ctx (ev (first as)) [1])
+          (M MX) (vec (for [b (ev (first as)) b (if (= :? b) tpl-regs [b])
+                            d (ev (second as)) d (if (= :? d) (if (= 'M h) [0 8] tpl-regs) [d])
+                            :when (and (symbol? b) (if (= 'M h) (number? d) (symbol? d)))]
+                        ((if (= 'M h) M MX) b d)))
+          (wreg ld-dst) (vec (for [w (ev (first as)) w (if (= :? w) tpl-widths [w]) :when (number? w)
+                                   r (ev (second as)) o (reg #((if (= 'wreg h) wreg ld-dst) w %) r tpl-regs)]
+                               o))
+          (st-mn ld-mn) (let [m ({'st-mn st-mn 'ld-mn ld-mn} h)]
+                          (vec (distinct (mapcat #(if (= :? %) (vals m) (when-let [v (m %)] [v])) (ev (first as))))))
+          (bin-mn fbin-mn) (vec (vals ({'bin-mn bin-mn 'fbin-mn fbin-mn} h)))
+          symbol (let [[_ p y] (first as)]
+                   (vec (for [v (ev y) s (if (string? v) [v] tpl-ccs)] (symbol (str p s)))))
+          jmp-form [(jmp-form (first (ev (first as))))]
+          jcc-form (vec (for [c (ev (first as)) c (if (string? c) [c] tpl-ccs) t (ev (second as))] (jcc-form c t)))
+          (+ - * inc dec) (vec (for [c (tpl-cart (map ev as))]
+                                 (if (every? number? c) (apply ({'+ + '- - '* * 'inc inc 'dec dec} h) c) :?)))
+          [:?]))
+      :else [:?])))
+
+(defn- tpl-imm-ok?
+  "Whether the form's immediates are in its instruction's range (an enumerated immediate outside it is not a template: the
+  emitter gives a shift or bt a count of 0-63, a 32-bit operation (l) an unsigned 32-bit value, mov-imm!'s movl and movq their
+  halves, any other a sign-extended 32 bits; movabsq any)."
+  [f]
+  (let [mn (name (first f)) imms (keep #(when (and (seq? %) (= 'imm (first %))) (second %)) (rest f))
+        ok (cond (= "movabsq" mn) (constantly true)
+                 (re-find #"^(sh|sa|bt)" mn) #(<= 0 % 63)
+                 (.endsWith mn "l") #(<= 0 % 0xffffffff)
+                 :else #(<= -2147483648 % 2147483647))]
+    (every? ok imms)))
+
+(defn- tpl-forms
+  "A site's forms: [[KIND FORM] ...] (:ins, or :br with T its target), and whether any is unresolved."
+  [{:keys [form br env]} ctx]
+  (let [[x env] (if form
+                  [form env]
+                  (let [f br]
+                    (cond (symbol? f) [(list f (list 'quote 'T)) env]
+                          (and (seq? f) ('#{fn fn*} (first f)))
+                          [(last f) (assoc env (first (second f)) {:kind :const :val 'T :id -1})]
+                          :else [nil env])))
+        roots (tpl-roots x env)
+        doms (for [[id {:keys [b width]}] roots]
+               (let [d (cond (= :param (:kind b)) (tpl-param-dom ctx (:key b) (:idx b))
+                             ;; destructured from a table of this file, (TABLE k): any of its values' leaves
+                             (and (seq? (:from b)) (contains? (:defs ctx) (first (:from b))))
+                             (let [t (get (:defs ctx) (first (:from b))) t (if (and (seq? t) (= 'quote (first t))) (second t) t)]
+                               (if (map? t)
+                                 (set (filter #(or (symbol? %) (string? %) (number? %)) (tree-seq coll? seq (vec (vals t)))))
+                                 #{:?}))
+                             :else #{:?})
+                     d (if width (into (disj d :?) (when (d :?) tpl-widths)) d)]
+                 (for [v (sort-by str d)] [id v])))
+        fs (when x (distinct (mapcat (fn [a] (tpl-ev x (into {} a) env)) (tpl-cart doms))))
+        ok? (fn [f] (and (seq? f) (symbol? (first f)) (every? #(and (some? %) (not= :? %)) (rest f))))
+        ;; a table's other leaves in the mnemonic's place (a condition's name, a boolean) are not instructions
+        fs (filter #(and (seq? %) (not (string? (first %))) (not (boolean? (first %)))) fs)]
+    {:forms (vec (for [f fs :when (and (ok? f) (tpl-imm-ok? f))] [(if form :ins :br) f]))
+     :unresolved (or (nil? x) (empty? fs) (some (complement ok?) fs))}))
+
+(defn- tpl-subst [x t] (cond (= 'T x) t (seq? x) (apply list (map #(tpl-subst % t) x)) (map? x) (into {} (for [[k v] x] [k (tpl-subst v t)]))
+                             (vector? x) (mapv #(tpl-subst % t) x) :else x))
+
+(defn templates
+  "The templates' image (queue 745): [IMAGE-TEXT {:sites :forms :unencodable :functions :unresolved [LINE ...]}], each form of
+  the source src its own function (named L<line>, control-L<line> under an emit control), and control-name, an instruction
+  no template emits (pushq), which the whitelist must refuse."
+  [^String src]
+  (let [acc {:ids (atom 0) :sites (atom []) :calls (atom []) :refs (atom #{}) :defs (atom {})}
+        _ (doseq [x (tpl-read-all src)] (tpl-walk x {} (when (seq? x) (second x)) false acc))
+        ctx {:calls @(:calls acc) :refs @(:refs acc) :defs @(:defs acc) :memo (atom {})}
+        sites @(:sites acc)
+        per (for [s sites] (assoc (tpl-forms s ctx) :site s))
+        forms (reduce (fn [m {:keys [forms site]}]
+                        (reduce (fn [m f] (if (contains? m f) m (assoc m f site))) m forms))
+                      (array-map) per)
+        forms (conj (vec forms) [[:ins '(pushq (reg r8))] {:name "control-name"}])
+        sb (StringBuilder. "arbace-native 2 amd64\n")
+        st (atom {:sites (count sites) :forms (dec (count forms)) :unencodable 0 :functions 0
+                  :unresolved (vec (sort (keep #(when (:unresolved %) (:line (:site %))) per)))})]
+    (doseq [[[kind f] site] forms]
+      (let [items (cond (= :br kind) [[:br :T (fn [t] (tpl-subst f t))] [:label :T] [:ins '(retq)]]
+                        (= 'jmpq (first f)) [[:ins '(addq (reg rcx) (reg rdx))] [:ins f] [:ins '(retq)]]
+                        :else [[:ins f] [:ins '(retq)]])
+            code (try (first (assemble items)) (catch arbace.lang.ExceptionInfo _ nil))]
+        (if-not code
+          (swap! st update :unencodable inc)
+          (let [fid (:functions @st)
+                nm (or (:name site) (str (when (:ctl site) "control-") "L" (:line site)))]
+            (swap! st update :functions inc)
+            (.append sb (str "fn " fid " 0 " (reduce + (map (comp count :bytes) code)) " 0 0 " nm "\n"))
+            (code-lines sb code)
+            (.append sb "end\n")))))
+    [(.toString sb) @st]))
+
 (def isa
   "amd64's table for arbace.kernel.native."
   {:name "amd64" :header "arbace-native 2 amd64" :unit "instructions" :temps temps :ftemps ftemps
    :b! b! :bcond! bcond! :cbz! cbz! :cbnz! cbnz! :mov-imm! mov-imm! :slot-ld! slot-ld! :slot-st! slot-st! :exit! exit!
    :return! return! :cmp-rr! (fn [x y] (ins! (list 'cmpq (R x) (R y))))
    :table-body! table-body! :spill-forms spill-forms :direct-call! direct-call! :igoto! igoto! :copy-f! copy-f! :copy-w! copy-w!
-   :prologue! prologue! :assemble assemble :code-lines code-lines :mutate mutate})
+   :prologue! prologue! :assemble assemble :code-lines code-lines :mutate mutate :templates templates})

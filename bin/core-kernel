@@ -113,7 +113,8 @@
 #                                         back edges without their poll); CR12-P9's probe (a GC beside a native loop, with
 #                                         the poll and without). --decode-only (amd64's, on any host, §17): the images
 #                                         checked by flatrun --native-check (x86i's decoder, the whitelist, the boundary
-#                                         set, the polls) and the polls' bytes, with the check's controls
+#                                         set, the polls) and the polls' bytes, with the check's controls; and the
+#                                         templates' test (queue 745): every form amd64.ae can emit, from its source, checked
 #        bin/core-kernel native [--only LIST] [--corpus C,...] [--cstruct]
 #                                         C's run corpora's programs built and raised as flat's (--cstruct: CR4a's lowering's,
 #                                         each program judged by cstruct's judge and its lowered node program raised by CR2),
@@ -454,6 +455,14 @@ EOF2
   n=$((n + 1)); r=$(awk -F'\t' '$2 == "aggs"' "$nw/native-sample-.report")
   if grep -q 'native.*; 1 entries, .*flat.zero 1, flat.copy 2' <<< "$r"; then echo "   ok   aggs: copies and zeroings inline, 3 steps (2 of 320 bytes, 1 overlapping): $(cut -f4 <<< "$r")"
   else echo "   FAIL aggs: $r"; bad=$((bad + 1)); fi
+  # the review of 714's edges (queue 745): fill6's 6-byte zero fill, copy200's 200-byte copy, bits63's 63-bit field and u63
+  # shift and division, wmask127's unsigned _BitInt(127) constant: native, no operation its step but the return (wmask127 on
+  # arm64 alone: amd64's wide class is its steps, CR12-A13)
+  n=$((n + 1)); r=$(awk -F'\t' '$2 == "fill6" || $2 == "copy200" || $2 == "bits63" || $2 == "wmask127" { print $2 ": " $4 }' "$nw/native-sample-.report")
+  local want=4; [ $isa = amd64 ] && want=3
+  if [ "$(grep -c '; 1 entries, 1 steps (core.return(ret) 1);' <<< "$r")" -ge $want ] && ! grep -q '^bits63: .*num\.' <<< "$r"; then
+    echo "   ok   edges: fill6, copy200, bits63$( [ $isa = arm64 ] && echo " and wmask127") native, no operation their step: $(cut -d';' -f1 <<< "$r" | tr '\n' ' ')"
+  else echo "   FAIL edges: $(tr '\n' ' ' <<< "$r")"; bad=$((bad + 1)); fi
   # control: num.int out of the template set, with the fallback off (CR12-P6 (a)): its units refused whole (fctl's first
   # refusal its long double addition's, a num.int the templates leave to its step, queue 692)
   arbace_tool -m arbace.kernel.native emit "$dir/native-sample.core" "$nw/without.img" --isa $isa --without bin --no-fallback || return 1
@@ -696,6 +705,17 @@ run_native_decode() {
     if [ "$1" -gt 0 ] && [ "$1" = "$2" ]; then echo "   ok   polls $f: $1 polls, each 49ffcd 0f85.rel32 b8.imm32 c3 ($3 of them native entries' 0f8506000000)"
     else echo "   FAIL polls $f: $1 dec r13, $2 with the poll's bytes"; bad=$((bad + 1)); fi
   done
+  # the templates' test (queue 745): every instruction form arbace/kernel/native/amd64.ae can emit, enumerated from its source
+  # (arbace.kernel.native templates), one function each, checked as an image: none refused but its controls, each by its own
+  # rule (the red-zone's and write-r14's templates by the ABI's, control-name's pushq by the whitelist's names)
+  arbace_tool -m arbace.kernel.native templates "$root/arbace/kernel/native/amd64.ae" "$nw/templates.img" > "$nw/templates.log" \
+    || { cat "$nw/templates.log"; return 1; }
+  r=$("$flat_exe" --native-check "$nw/templates.img"); n=$((n + 1))
+  why=$(awk -F'\t' '$3 == "refused" && !(($2 == "control-name" && $4 ~ /^whitelist: .*: PUSH64r is not a template.s instruction$/) || ($2 ~ /^control-L/ && $4 ~ /^whitelist: .* names (RSP|R14) /))' <<< "$r")
+  f=$(grep -c '^fn .* control-' "$nw/templates.img"); st=$(grep -c $'\tcontrol-[^\t]*\trefused\t' <<< "$r")
+  if [ -z "$why" ] && [ "$f" = 3 ] && [ "$st" = 3 ]; then
+    echo "   ok   templates: $(sed 's/^core.kernel native templates (amd64): //' "$nw/templates.log"), each decoded and in the whitelist; its 3 controls refused by their rules"
+  else echo "   FAIL templates: $(head -3 <<< "$why" | cut -f2,4 | tr '\t\n' '  ')($st of $f controls refused) $(tail -1 <<< "$r" | cut -c1-80)"; bad=$((bad + 1)); fi
   # ctl IMAGE KIND PATTERN: IMAGE's check must refuse, every refusal's reason matching PATTERN
   ctl() {
     local img=$1 kind=$2 pat=$3 out

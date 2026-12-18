@@ -1194,6 +1194,19 @@ entries without theirs (27); a store below RSP after each prologue's first instr
 of R14 there (`emit --write-r14`, 34). The semantic control (`mutate semantic`: a body's first register add made a sub,
 same length) passes the check: its rejection is the judge's, on amd64.
 
+**Queue 745** (the review of 714 at db69be517). The whitelist gains MOV16mi (a zero fill's 2-byte piece, `movw $0`) and
+CMP64i32 (the overlap test of an inline copy of 129 to 256 bytes, `cmpq $imm32, %rax`, which the matcher gives its RAX form):
+either made its function refused at its first entry. The verb's templates row checks the whitelist against every form
+amd64.ae can emit, so that a template and the list cannot drift apart again: `arbace.kernel.native templates` reads the
+namespace's own source, evaluates each `ins!` and `br!` site with its unknowns enumerated (a register its literals and two
+temporaries, a let substituted, a parameter the values its callers pass, an immediate the values around each encoding's
+bounds inside the instruction's range, a width 1 to 8, a condition each one), encodes each form as the emitter does and
+writes it as one function. The check refuses none of them except its three controls (the red-zone's and write-r14's
+templates, and a `pushq`). At 745: 253 sites, 882 forms, each name of x86Allowed among them. The masks of `1 << 63`
+(amd64's store of a 63-bit field, the bodies' static `(- (<< 1 w) 1)` for a 63-bit type, wconst-limbs's high limb of a
+127-bit type on arm64) no longer use checked arithmetic, which threw. native-sample gains fill6, copy200, bits63 and
+wmask127, with the edges row.
+
 ### 17.4 Decisions (CR12-A13 to CR12-A19; none ruled; each carried as recommended)
 
 > **CR12-A13. The wide class in amd64's first set.** (a) Every wide operation its step on amd64 (refused by its template,
