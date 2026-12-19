@@ -63,7 +63,8 @@
 #                                         (linked with musl: the node program llvmi's, byte for byte), the unit run on CR3's
 #                                         evaluator and the node program on ci, each side by llvmi's own judge against
 #                                         test/llvm/check-eval-linux-amd64.edn, and the two runs compared; a module that unwinds
-#                                         judged at the fragment level (--linked: with C++'s runtime RTLIB), its run llvmi's.
+#                                         judged at the fragment level and emitted directly (--linked: with C++'s runtime
+#                                         RTLIB, the direct emission's runs judged too), else its run llvmi's.
 #                                         CORE_KERNEL_THREADS (2), CORE_KERNEL_JOBS (4), GOMEMLIMIT (3GiB); writes $work/llvm/
 #        bin/core-kernel llvm-cpp [--corpus C,...] [--only LIST] [--linked [RUNTIME-DIR]]
 #                                         C++ on the core (CR5, SPEC.md §13.4), the composed path at the fragment level:
@@ -86,7 +87,8 @@
 #                                         function's name, linkage and arity) byte for byte with the composed path's fragment; a
 #                                         refused module counted by its class; a run that differs only by its row in
 #                                         test/core/kernel/llvm-direct-differs.edn; then the fixtures llvm-wide.ll and
-#                                         llvm-vidx.ll (SPEC.md §13.9) (bin/lib/core/llvm-direct; writes $work/llvm-direct/)
+#                                         llvm-vidx.ll (SPEC.md §13.9), the exception protocol's llvm-eh-*.ll and its two
+#                                         controls (§13.10) (bin/lib/core/llvm-direct; writes $work/llvm-direct/)
 #        bin/core-kernel llvm-sample      CR5's sample (SPEC.md §13.8): c-sample.c's fragment and c-O0.synth.decl-auto's (the C
 #                                         pack's member, by its pin in test/llvm/ir/c.tsv) composed fragment through the fragment
 #                                         unit byte for byte; the module emitted with no C, its unit judged, linked with the
@@ -336,7 +338,10 @@ run_flat_compile() {
 # llvm-eh) is judged at the fragment level (queue 800, SPEC.md §13.9): its lowered C read as bin/llvmi's eh link reads it
 # (arbace.cpp.run's reading) and judged by cstruct by its fragment and through its fragment unit (arbace.kernel.llvm.cpp judge,
 # as llvm-cpp's); with --linked RTLIB (the main host's: C++'s lowered runtime, bin/cppi runtime-ci's library) linked with the
-# runtime and musl instead. Its run stays bin/llvmi's: counted, never run or compared here.
+# runtime and musl instead. And by the direct emission (queue 820, SPEC.md §13.10: CR5-Q4 (a)'s protocol, arbace.kernel.llvm.emit
+# direct): its unit judged and its bar against the composed path's fragment; under --linked linked with RTLIB and run on ci (and
+# on CR3's evaluator below DIRECT_MAX_NODES), each run judged by llvmi's own judge against its record. Without --linked its runs
+# stay bin/llvmi's: counted, not run here.
 
 # llvm_run1 ID BUDGET EXE MODE... FILE: one run as bin/llvmi's run1 does it (an empty standard input, llvmi's fixed environment
 # for a module whose main takes it, its own verdict's arguments): ID STATUS OUT-SHA OUT-BYTES ERR-SHA ERR-BYTES FIRST-ERR-LINE
@@ -390,7 +395,43 @@ run_llvm() {
     # in 8 minutes, peak 6.3 GB (queue 800)
     (cd "$root" && arbace_tool -m arbace.kernel.llvm.cpp judge "$root" "$lw/eh" "$lw/eh.list" "${CORE_KERNEL_EH_THREADS:-1}" ${rtlib:+"$rtlib"}) > "$lw/eh.out" 2>&1 || rc=1
     grep -E "^core.kernel llvm-cpp|^   [A-Z]+ |^(runtime: |fatal error)" "$lw/eh.out" | sed "s/^core.kernel llvm-cpp:/core.kernel llvm: the modules that unwind,/"
-    echo "core.kernel llvm: $(wc -l < "$lw/eh.list") modules that unwind, their runs bin/llvmi's (C++'s lowered runtime): counted, not run here"
+    # the direct emission (queue 820): emitted with the protocol, the unit and the bar; linked and run under --linked
+    awk -F'\t' 'FILENAME == ARGV[1] { w[$1] = 1; next } ($1 in w) { print $1 "\t" $2 }' "$lw/eh.list" "$lw/modules.tsv" > "$lw/ehd.list"
+    mkdir -p "$lw/ehd"
+    (cd "$root" && arbace_tool -p "$root/test" -m arbace.kernel.llvm.emit direct "$root" "$lw/ehd" "$lw/ehd.list" "${CORE_KERNEL_EH_THREADS:-1}" \
+       ${rtlib:+"$rtlib"}) > "$lw/ehd.out" 2>&1 || rc=1
+    grep -E "^core.kernel llvm-direct|^   [A-Z]+ " "$lw/ehd.out" | sed "s/^core.kernel llvm-direct:/core.kernel llvm: the modules that unwind, emitted directly:/"
+    if [ -n "$rtlib" ]; then
+      awk -F'\t' '$2 == "pass" { print $1 }' "$lw/ehd/direct.tsv" > "$lw/ehd/passed.txt"
+      awk -F'\t' 'FILENAME == ARGV[1] { w[$1] = 1; next } ($1 in w)' "$lw/ehd/passed.txt" "$lw/modules.tsv" > "$lw/ehd/taken.tsv"
+      (cd "$root" && arbace_tool -m arbace.llvm.check run-args "$lw/ehd/taken.tsv") > "$lw/ehd/args.tsv" || return 1
+      export LLVM_ARGS=$lw/ehd/args.tsv LLVM_ENV="PATH=/usr/bin:/bin HOME=/ LANG=C GOMAXPROCS=${GOMAXPROCS:-4} GOMEMLIMIT=1500MiB"
+      export -f llvm_run1; export TMPDIR
+      for side in eval ci; do
+        mkdir -p "$lw/ehd/$side/out" "$lw/ehd/$side/c"; cp "$lw/ehd/taken.tsv" "$lw/ehd/$side/modules.tsv"; : > "$lw/ehd/$side/subset"
+        awk -F'\t' '{ print $1 "\tok\t\t" }' "$lw/ehd/taken.tsv" > "$lw/ehd/$side/c/lower.tsv"
+      done
+      # ci's run of every linked program; the evaluator's of those with a flat unit (below DIRECT_MAX_NODES); C++'s budgets
+      # (a program linked with the lowered runtime: CORE_KERNEL_EH_BUDGET, default 60 s on ci, 4 times it on the evaluator)
+      b=${CORE_KERNEL_EH_BUDGET:-60}
+      awk -F'\t' '{ print $1 "\tok\t\t" }' "$lw/ehd/taken.tsv" > "$lw/ehd/ci/build.tsv"
+      xargs -d '\n' -P "$jobs" -I{} bash -c 'LLVM_OUT=$2/ehd/ci/out LLVM_FILE=$2/ehd/nodes/$1.nodes llvm_run1 "$1" $4 "$3" --nodes' _ {} "$lw" "$flat_exe" "$b" \
+        < "$lw/ehd/passed.txt" > "$lw/ehd/ci/run.tsv"
+      for id in $(cat "$lw/ehd/passed.txt"); do [ -f "$lw/ehd/nodes/$id.core" ] && echo "$id"; done > "$lw/ehd/eval.txt"
+      awk -F'\t' 'FILENAME == ARGV[1] { w[$1] = 1; next } ($1 in w)' "$lw/ehd/eval.txt" "$lw/ehd/taken.tsv" > "$lw/ehd/eval/modules.tsv"
+      awk -F'\t' '{ print $1 "\tok\t\t" }' "$lw/ehd/eval/modules.tsv" > "$lw/ehd/eval/build.tsv"
+      echo "core.kernel llvm: the modules that unwind, linked: $(wc -l < "$lw/ehd/passed.txt") run on ci, $(wc -l < "$lw/ehd/eval.txt") on the evaluator (the others past DIRECT_MAX_NODES)"
+      xargs -d '\n' -P "$jobs" -I{} bash -c 'LLVM_OUT=$2/ehd/eval/out LLVM_FILE=$2/ehd/nodes/$1.core llvm_run1 "$1" $4 "$3"' _ {} "$lw" "$flat_exe" "$((4 * b))" \
+        < "$lw/ehd/eval.txt" > "$lw/ehd/eval/run.tsv"
+      for side in ci eval; do
+        echo "core.kernel llvm: the modules that unwind, emitted directly and linked with C++'s runtime: $side"
+        (cd "$root" && arbace_tool -m arbace.llvm.check judge "$lw/ehd/$side" eval test/llvm/ref-lli23.edn test/llvm/check-eval-linux-amd64.edn \
+           test/llvm/controls.edn) > "$lw/ehd/$side/judge.out" 2>&1 || rc=1
+        sed 's/^/   /' "$lw/ehd/$side/judge.out"
+      done
+    else
+      echo "core.kernel llvm: $(wc -l < "$lw/eh.list") modules that unwind, their runs bin/llvmi's (C++'s lowered runtime; --linked RTLIB runs the direct emission's): counted, not run here"
+    fi
   fi
   (cd "$root" && arbace_tool -p "$root/test" -m arbace.kernel.cstruct c "$root" "$lw" "$lw/build.list" "$th" --units) || rc=1
   # llvmi's judge's inputs: the build's rows (a module cstruct did not pass is a build failure), the arguments, the runs

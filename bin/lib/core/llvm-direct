@@ -7,9 +7,13 @@
 # path's fragment. Then the runs: the direct program on ci (flatrun --nodes) and its flat unit on CR3's evaluator, each judged by
 # llvmi's judge (arbace.llvm.check judge) against test/llvm/check-eval-linux-amd64.edn, and both against the composed program's
 # run on ci. A module the emitter refuses (a class :direct/CLASS) is counted and stays on the composed path; one that unwinds is
-# left to bin/llvmi (direct/unwind, SPEC.md §13.9). A run that differs from the composed path's fails unless
-# test/core/kernel/llvm-direct-differs.edn records the composed run that differs (its status and digests) with its class. Then
-# the fixtures test/core/kernel/llvm-wide.ll and llvm-vidx.ll, emitted likewise, their runs against their headers' lines.
+# emitted with CR5-Q4 (a)'s protocol (SPEC.md §13.10) and linked with arbace/cpp/rt/eh.c.ae's layer, or, when it names C++'s
+# runtime, counted as `unit` (its unit judged and its bar; its link and runs bin/core-kernel llvm --linked's). A run that
+# differs from the composed path's fails unless test/core/kernel/llvm-direct-differs.edn records the composed run that differs
+# (its status and digests) with its class. Then the fixtures test/core/kernel/llvm-wide.ll, llvm-vidx.ll and the protocol's
+# llvm-eh-catch.ll, -cleanup, -nested and -rethrow, emitted likewise, their runs against their headers' lines, and the
+# protocol's controls: a flag never tested (DIRECT_EH_MUTANT=no-flag-test) and a landing pad's cleanup dropped
+# (DIRECT_EH_MUTANT=drop-cleanup), each of whose runs must fail its fixture.
 # Usage: bin/core-kernel llvm-direct [--corpus C,...] [--only LIST]   (default: the corpora c-O0,c-O2; LIST a file of ids)
 # Environment: CORE_KERNEL_THREADS (default 1: the emission and the composed path), CORE_KERNEL_JOBS (default 4: the runs),
 # GOMEMLIMIT (default 3GiB). Writes .tmp/core-kernel/llvm-direct/.
@@ -97,11 +101,14 @@ for side in eval ci; do
 done
 # the fixtures (queue 800, doc/core/SPEC.md §13.9): llvm-wide.ll (x86_fp80, integers past 64 bits, vectors, byval) run on ci, on
 # CR3's evaluator and by the composed path; llvm-vidx.ll (a vector index past the vector: the review's M1) on ci and the
-# evaluator only (the composed path shares the fault: arbace.cpp.lower's LL5). Each run's status 0, its error output empty and
-# its output its header's lines (`;   `); a composed run that is not is held by its row in llvm-direct-differs.edn (ID
-# "FIXTURE SIDE"), its run the one recorded, and a recorded one now its own passes, named as its row to remove
+# evaluator only (the composed path shares the fault: arbace.cpp.lower's LL5); the protocol's four (queue 820, §13.10: an
+# invoke into a catch, a cleanup then resume, nested invokes, a rethrow; each module its own small Itanium ABI, linked with
+# eh.c.ae's layer) on all three. Each run's status 0, its error output empty and its output its header's lines (`;   `); a
+# composed run that is not is held by its row in llvm-direct-differs.edn (ID "FIXTURE SIDE"), its run the one recorded, and a
+# recorded one now its own passes, named as its row to remove
 fx=$lw/fixture; mkdir -p "$fx"
-for f in llvm-wide llvm-vidx; do printf '%s\t%s\n' "$f" "$root/test/core/kernel/$f.ll"; done > "$fx/list.tsv"
+ehfx="llvm-eh-catch llvm-eh-cleanup llvm-eh-nested llvm-eh-rethrow"
+for f in llvm-wide llvm-vidx $ehfx; do printf '%s\t%s\n' "$f" "$root/test/core/kernel/$f.ll"; done > "$fx/list.tsv"
 (cd "$root" && arbace_tool -p "$root/test" -m arbace.kernel.llvm.emit direct "$root" "$fx" "$fx/list.tsv" 1) > "$fx/direct.log" 2>&1 || rc=1
 fx_run() { # FIXTURE SIDE EXE ARG...: one run of a fixture, its status, output and error output each judged
   local f=$1 side=$2 st key rec; shift 2
@@ -119,13 +126,33 @@ fx_run() { # FIXTURE SIDE EXE ARG...: one run of a fixture, its status, output a
     echo "   FAIL the fixture $f.ll's run, $side: status $st, error output $(wc -c < "$o.err") bytes, output $(cmp -s "$o.out" "$want" && echo its own || echo "not its own: $(head -c 120 "$o.out" | tr '\n' '|')")${rec:+; the run recorded ${rec#*$'\t'}}"; return 1
   fi
 }
-for f in llvm-wide llvm-vidx; do
+for f in llvm-wide llvm-vidx $ehfx; do
   r=$(awk -F'\t' -v i=$f '$1 == i { print $2 "\t" $4 }' "$fx/direct.tsv" 2>/dev/null)
   echo "core.kernel llvm-direct: the fixture $f.ll: ${r:-no row}"
   [ "$r" = "$(printf 'pass\tok')" ] || { grep -v warning "$fx/direct.log" | sed 's/^/   /'; rc=1; }
   fx_run $f ci "$flat_exe" --nodes "$fx/nodes/$f.nodes" || rc=1
   fx_run $f eval "$flat_exe" "$fx/nodes/$f.core" || rc=1
 done
-fx_run llvm-wide composed "$flat_exe" --nodes "$fx/composed/llvm-wide.nodes" || rc=1
+for f in llvm-wide $ehfx; do fx_run $f composed "$flat_exe" --nodes "$fx/composed/$f.nodes" || rc=1; done
+# the protocol's controls (queue 820): each mutant's emission of its fixtures linked and run on ci and the evaluator, every run
+# failing its fixture (fx_run's verdict reversed); a mutant whose run passes, or that does not emit, fails the step
+for m in no-flag-test:llvm-eh-catch,llvm-eh-nested drop-cleanup:llvm-eh-cleanup,llvm-eh-rethrow; do
+  mu=${m%%:*} mx=$lw/mutant-$mu; mkdir -p "$mx"
+  for f in $(echo "${m#*:}" | tr , ' '); do printf '%s\t%s\n' "$f" "$root/test/core/kernel/$f.ll"; done > "$mx/list.tsv"
+  (cd "$root" && DIRECT_EH_MUTANT=$mu arbace_tool -p "$root/test" -m arbace.kernel.llvm.emit direct "$root" "$mx" "$mx/list.tsv" 1) > "$mx/direct.log" 2>&1
+  for f in $(echo "${m#*:}" | tr , ' '); do
+    if [ "$(awk -F'\t' -v i=$f '$1 == i { print $2 }' "$mx/direct.tsv" 2>/dev/null)" != pass ]; then
+      echo "   FAIL the control $mu on $f.ll: not emitted and linked ($(grep -v warning "$mx/direct.log" | tail -1))"; rc=1; continue
+    fi
+    for side in ci eval; do
+      if [ $side = ci ]; then a=(--nodes "$mx/nodes/$f.nodes"); else a=("$mx/nodes/$f.core"); fi
+      if out=$(fx=$mx fx_run $f $side "$flat_exe" "${a[@]}"); then
+        echo "   FAIL the control $mu on $f.ll, $side: its run passes the fixture ($out)"; rc=1
+      else
+        echo "   ok   the control $mu on $f.ll, $side: rejected (${out#*: })"
+      fi
+    done
+  done
+done
 echo "core.kernel llvm-direct: emission and the composed path $((t1 - t0)) s, the runs and the fixtures $(( $(date +%s) - t1 )) s"
 exit $rc

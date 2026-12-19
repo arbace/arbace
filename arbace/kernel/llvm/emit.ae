@@ -12,7 +12,10 @@
   The semantics are the lowering's (arbace.cpp.lower, llvmi's *ci*): an iN value is held zero-extended to its width, every
   operation wraps, the signed ones on the sign-extended value; undef and poison are zero; the licences are dropped. `main` is
   cx$main under a main that calls it and asks cx$pending, as the lowering writes it; llvm.global_ctors and _dtors as its
-  cx$ctor$N and cx$dtor$N. The layer (arbace/llvm/rt/none.c.ae) and musl are C's fragments, linked unchanged (Q5).
+  cx$ctor$N and cx$dtor$N. The layer (arbace/llvm/rt/none.c.ae) and musl are C's fragments, linked unchanged (Q5). A module
+  that unwinds (C++'s personality) is emitted with CR5-Q4 (a)'s protocol, the pending flag as the lowering writes it (queue 820,
+  SPEC.md §13.10: a call that may unwind tested after it, invoke, landingpad, resume), and links the protocol's layer
+  (arbace/cpp/rt/eh.c.ae, C's fragment) or C++'s lowered runtime.
   A construct not taken refuses the module: (ex-info ... {:direct/class CLASS}); the module stays on the composed path."
   (:require [arbace.string :as str]
             [arbace.kernel :as k]
@@ -736,6 +739,8 @@
         [:value (norm rw (list 'bin "sub" "u64" (c "gt") (c "lt")))])
       :else (no :wide nm " on " wd " bits"))))
 
+(declare typeid)
+
 (defn- intrinsic
   "An intrinsic call: [:value NODE] (its result), [:stmts [STMT ...]] or refused."
   [^String nm args rt]
@@ -745,6 +750,8 @@
         lib (fn [n rt as] (call-of rt (list 'fnref (lib-ref n)) as))]
     (cond
       (or (vec-t? rt) (some #(and (vector? %) (vec-t? (first %))) args)) (vector-intrinsic nm args rt)
+      ;; the lowering's: a type's number, its landing pads' selector (queue 820)
+      (re-matches #"llvm\.eh\.typeid\.for.*" nm) [:value (list 'i (typeid (peek (nth args 0))))]
       (re-matches #"llvm\.memcpy(\.inline)?\..*" nm) [:stmts [(list 'x (list 'ei (lib "memcpy" 'ptr [(list 'ai (a 0)) (list 'ai (a 1)) (list 'ai (a 2))])))]]
       (re-matches #"llvm\.memmove\..*" nm) [:stmts [(list 'x (list 'ei (lib "memmove" 'ptr [(list 'ai (a 0)) (list 'ai (a 1)) (list 'ai (a 2))])))]]
       (re-matches #"llvm\.memset(\.inline)?\..*" nm) [:stmts [(list 'x (list 'ei (lib "memset" 'ptr [(list 'ai (a 0)) (list 'ai (a 1)) (list 'ai (a 2))])))]]
@@ -826,6 +833,60 @@
       :else (no :intrinsic nm))))
 
 (defn- set-stmt [res e] (set-place (slot res) e))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the exception protocol (CR5-Q4 (a), queue 820; doc/core/SPEC.md §13.10): the pending flag as the lowering writes it
+;; (arbace.cpp.lower's call-stmts, landingpad-stmts and resume): a call that may unwind is followed by a test of cx$pending that
+;; returns at once (a dummy value, the lowering's cx$z: zero); an invoke takes its unwind edge while the flag is set; a landing
+;; pad asks the runtime (cx$exception, cx$catches, cx$spec_catches: arbace/cpp/rt/eh.c.ae, C's fragments, linked) and lowers
+;; the flag, or returns with it set when no clause matches and it has no cleanup; resume is cx$resume. Emitted only in a module
+;; that unwinds (`unwinds?`): every other module emits as before (668-direct-2's rule kept for them).
+
+(def ^:dynamic *eh* nil)        ; the module unwinds: the protocol emitted
+(def ^:dynamic *typeids* nil)   ; atom {TYPEINFO-NAME-or-:all ID}: the lowering's numbering, a clause's or typeid.for's on first use
+(def ^:dynamic *groups* nil)    ; attribute group number -> its attributes
+;; the controls' mutants (llvm-direct's eh fixtures; never bound by a check that records): :no-flag-test (no test of the flag
+;; after a call, an invoke always its normal edge), :drop-cleanup (a landing pad's cleanup clause dropped)
+(def ^:dynamic *eh-mutant* nil)
+
+(def ^:private nomatch -2147483647)
+
+(defn- typeid [cv]
+  (let [k (cond (zero-sym? cv) :all
+                (global-ref? cv) (gname cv)
+                :else (no :unwind "a type in a catch clause " (pr-str cv)))]
+    (or (get @*typeids* k) (let [n (inc (count @*typeids*))] (swap! *typeids* assoc k n) n))))
+
+(defn- may-unwind?
+  "Whether a call may unwind (the lowering's may-unwind?): not when the call or its callee says nounwind, nor an intrinsic."
+  [callee call-attrs]
+  (let [s (when (global-ref? callee) (gname callee))
+        info (when s (get *globals* s))
+        attrs (fn [as] (set (mapcat #(if (integer? %) (get *groups* %) [%]) as)))]
+    (not (or (contains? (attrs call-attrs) :nounwind)
+             (and (= :fn (:kind info)) (:form info) (contains? (attrs (:attrs (opts-of (drop 4 (:form info))))) :nounwind))
+             (and s (str/starts-with? s "llvm."))
+             (and (seq? callee) (= 'asm (first callee)))))))
+
+(defn- pending [] (list 'ld "i32" (obj-node "cx$pending" 0)))
+
+(defn- dummy-ret
+  "The statements of the lowering's dummy return (cx$z, a zero of the result's type) while the flag is set."
+  []
+  (let [rt (:rt @*fn*)]
+    (if (= rt 'void)
+      ['(ret)]
+      (case (kind rt)
+        :m (let [n (first (size-align rt))
+                 off (or (:zret @*fn*) (let [o (frame-alloc! n 16)] (swap! *fn* assoc :zret o) o))]
+             [(list 'x (list 'ei (list 'zero (list 'fp off) n))) (list 'ret (list 'retm (list 'fp off) 0 n))])
+        :f [(list 'ret (list 'retf '(f 0)))]
+        :w [(list 'ret (list 'retw (wconst (wty rt) 0)))]
+        [(list 'ret (list 'reti '(i 0)))]))))
+
+(defn- pending-test [] (list 'when (pending) (list 'do (dummy-ret))))
+
+(defn- rt-call [^String nm cn args] (list cn (list 'fnref (fn-ref nm)) args))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; vectors (CR5-Q10): a vector value in frame memory, the array of its lanes; its instructions scalarized
@@ -1059,15 +1120,56 @@
           array (recur (nth rt 2) (next is) (+ off (* i (long (first (size-align (nth rt 2)))))))
           (no :vector "a member of " (pr-str rt)))))))
 
+(defn- inst-opts
+  "An instruction's options after its operands."
+  [x]
+  (apply hash-map (drop-while #(not (and (keyword? %) (#{:count :align :addrspace :atomic :syncscope :volatile :md :to :unwind
+                                                          :fmf :cconv :ret-attrs :attrs :bundles :tail :weak} %)))
+                              (rest x))))
+
+(defn- landingpad-stmts
+  "A landing pad (the lowering's landingpad-stmts): its value's field 0 the in-flight exception (cx$exception), field 1 the
+  selector, its clauses asked in order (a catch: cx$catches, the type's number when it takes the exception; a filter: -1 unless
+  cx$spec_catches takes it for one of its types; else 0 with a cleanup, else no match: a return with the flag still set);
+  then the flag lowered."
+  [res x]
+  (let [[_ t & cls] x
+        cleanup (and (some #{:cleanup} cls) (not= *eh-mutant* :drop-cleanup))
+        clauses (remove #{:cleanup} cls)
+        rt (resolve-t t)
+        _ (when-not (and (seq? rt) (= 'struct (first rt)) (= 3 (count rt)) (ptr-t? (nth rt 1)) (= 'i32 (nth rt 2)))
+            (no :unwind "a landingpad of type " (pr-str t)))
+        [_ off] (if res (slot res) (new-place! t))
+        [o0 o1] (struct-offs (rest rt) false)
+        at (fn [o] (list 'fp (+ (long off) (long o))))
+        asked (fn [nm ti] (rt-call nm 'call [(list 'ai ti)]))
+        sel (reduce (fn [acc c]
+                      (case (first c)
+                        catch (let [[_ ct cv] c]
+                                (list 'if (asked "cx$catches" (if (= cv 'null) '(i 0) (opnd cv ct))) (list 'i (typeid cv)) acc))
+                        ;; a filter (a dynamic exception specification): -1 (the IR's ehspec.unexpected path) unless one of
+                        ;; the listed types takes the exception, each asked by cx$spec_catches in order until one does
+                        filter (let [[_ ft fv] c
+                                     tis (when (and (seq? fv) (= 'array (first fv))) (map (fn [[et ev]] (opnd ev et)) (rest fv)))]
+                                 (if (empty? tis)
+                                   (list 'i (wrap-int -1 32))
+                                   (list 'if (reduce (fn [a ti] (list 'if (asked "cx$spec_catches" ti) '(i 1) a)) '(i 0) (reverse tis))
+                                         acc (list 'i (wrap-int -1 32)))))
+                        (no :unwind "a landingpad clause " (pr-str c))))
+                    (list 'i (wrap-int (if cleanup 0 nomatch) 32))
+                    (reverse clauses))]
+    [(list 'x (list 'ei (list 'st "p" (at o0) (rt-call "cx$exception" 'call []))))
+     (list 'x (list 'ei (list 'st "u32" (at o1) sel)))
+     (list 'when (list 'cmp "eq" "u32" (list 'ld "u32" (at o1)) (list 'i (wrap-int nomatch 32))) (list 'do (dummy-ret)))
+     (list 'x (list 'ei (list 'st "i32" (obj-node "cx$pending" 0) '(i 0))))]))
+
 (defn- inst-stmts
   "An instruction's statements (not a terminator, not a phi)."
   [x]
   (let [[res x] (if (= (first x) '=) [(nth x 1) (nth x 2)] [nil x])
         h (first x)
         [fl args] (split-flags (rest x))
-        o (apply hash-map (drop-while #(not (and (keyword? %) (#{:count :align :addrspace :atomic :syncscope :volatile :md :to :unwind
-                                                                        :fmf :cconv :ret-attrs :attrs :bundles :tail :weak} %)))
-                                      (rest x)))
+        o (inst-opts x)
         setv (fn [e] [(set-stmt res e)])]
     (or
      (vector-stmts res x)
@@ -1120,7 +1222,9 @@
                  :w (setv (list 'wif (tval c) (tval a) (tval b)))
                  (setv (list 'if (tval c) (tval a) (tval b)))))
       freeze (setv (opnd (nth x 2) (second x)))
-      call (call-stmts x res)
+      ;; in a module that unwinds, a call that may unwind is followed by the flag's test (queue 820)
+      call (let [ss (call-stmts x res)]
+             (if (and *eh* (not= *eh-mutant* :no-flag-test) (may-unwind? (nth x 2) (:attrs o))) (conj (vec ss) (pending-test)) ss))
       atomicrmw (let [[op pv [vt v]] (rest x) w (int-bits vt) p (tval pv)]
                   (when-not (and w (<= w 64)) (do (cls vt) (no :atomic "atomicrmw on " (pr-str vt))))
                   (let [[mt] (mem-type vt) old (list 'ld mt p) nv (opnd v vt)
@@ -1157,10 +1261,9 @@
                                             (list 'cmp "eq" (if (ptr-t? vt) "p" (ct w)) old (opnd c vt)))))
                    (list 'when (list 'ld "u8" (list 'fp (+ (long roff) (long o1))))
                          (list 'do [(list 'x (list 'ei (list 'st mt p (opnd nv vt))))]))]))
-      landingpad (no :unwind "landingpad")
+      landingpad (landingpad-stmts res x)
       (extractelement insertelement shufflevector) (no :vector (str h))
       va_arg (no :va "va_arg")
-      (invoke resume) (no :unwind (str h))
       (no :instruction "the instruction " h)))))
 
 (defn- cl-replace
@@ -1212,7 +1315,10 @@
                        (list 'do (edge d)))))
       unreachable [(list 'x (list 'ecall (list 'fnref (lib-ref "__builtin_trap")) []))]
       indirectbr (no :indirectbr "indirectbr")
-      (invoke resume) (no :unwind (str h))
+      ;; resume (queue 820): the exception raised again (cx$resume of its field 0), then the dummy return
+      resume (let [[_ t v] x a (opnd v t) [o0] (struct-offs (rest (resolve-t t)) false)]
+               (into [(list 'x (rt-call "cx$resume" 'ecall [(list 'ai (list 'ld "p" (if (zero? (long o0)) a (list 'adds a (list 'i o0) 1))))]))]
+                     (dummy-ret)))
       callbr (no :asm "callbr")
       nil)))
 
@@ -1232,13 +1338,24 @@
       extractvalue (let [[[t] & is] (rest x)] (second (field-at t is)))
       insertvalue (first (second x))
       cmpxchg (list 'struct (first (nth x 2)) 'i1)
-      landingpad (no :unwind "landingpad")
+      landingpad (second x)
       extractelement (vec-et (first (first args)))
       insertelement (first (first args))
       shufflevector (list 'vector (vec-n (first (nth args 2))) (vec-et (first (first args))))
       va_arg (no :va "va_arg")
-      invoke (no :unwind "invoke")
+      invoke (let [t (second x)] (if (and (seq? t) (= (first t) 'fn)) (second t) t))
       (no :instruction "the result of " h))))
+
+(defn- invoke-stmts
+  "An invoke (queue 820): its call, then the unwind edge while the flag is set, else the normal edge (an invoke of a callee
+  that cannot unwind its normal edge alone, as the lowering's)."
+  [x]
+  (let [[res inst] (if (= (first x) '=) [(nth x 1) (nth x 2)] [nil x])
+        o (inst-opts inst)
+        ss (vec (call-stmts inst res))]
+    (if (and (not= *eh-mutant* :no-flag-test) (may-unwind? (nth inst 2) (:attrs o)))
+      (conj ss (list 'when (pending) (list 'do (edge (:unwind o))) (list 'do (edge (:to o)))))
+      (into ss (edge (:to o))))))
 
 (defn- dbg-free
   "A block without its debug records and its instructions without their metadata attachments (the lowering's)."
@@ -1259,9 +1376,12 @@
                                  (map dbg-free (:body o))))
         variadic (boolean (some #{'&} ps))
         params (vec (remove #{'&} ps))]
-    (binding [*fn* (atom {:ni 0 :nf 0 :slots {} :frame 0 :phis {} :labels {} :tmps {} :entry true})]
+    (binding [*fn* (atom {:ni 0 :nf 0 :slots {} :frame 0 :phis {} :labels {} :tmps {} :entry true :rt rt})]
       ;; a function that restores the stack: its chain's head, a frame place set to none at entry (the lowering's cx$dyn)
       (when (some (fn [b] (some #(re-find #"llvm\.stackrestore" (pr-str %)) (nnext b))) blocks)
+        ;; (the chain's cx$dyn_alloc and cx$dyn_restore are the personality-free layer's, none.c.ae's: neither eh.c.ae nor C++'s
+        ;; runtime defines them, so a module that unwinds refuses it; queue 820)
+        (when *eh* (no :unwind "a stack restored (llvm.stackrestore) in a module that unwinds"))
         (swap! *fn* assoc :dyn (frame-alloc! 8 8)))
       ;; an aggregate result: the caller's place's address, the first parameter (I slot 0, the builder's convention)
       (let [sret (when (and (not= rt 'void) (= :m (kind rt))) (list 'pi (new-slot! :i)))
@@ -1318,7 +1438,9 @@
                                             (set-stmt r (read-place (get-in @*fn* [:tmps r]))))
                                           (mapcat (fn [x]
                                                     (let [inst (if (= (first x) '=) (nth x 2) x)]
-                                                      (if (= 'phi (first inst)) [] (or (term-stmts inst) (inst-stmts x)))))
+                                                      (cond (= 'phi (first inst)) []
+                                                            (= 'invoke (first inst)) (invoke-stmts x)
+                                                            :else (or (term-stmts inst) (inst-stmts x)))))
                                                   is))))))))
               st @*fn*
               frame (* 8 (quot (+ (long (:frame st)) 7) 8))]
@@ -1394,6 +1516,8 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the module
 
+(declare unwinds?)
+
 (def expected-layout "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128")
 
 (def ^:private special #{"llvm.global_ctors" "llvm.global_dtors" "llvm.used" "llvm.compiler.used" "llvm.global.annotations"})
@@ -1437,8 +1561,13 @@
                                     :weak (boolean (#{:linkonce :linkonce_odr :weak :weak_odr :extern_weak} (:linkage o)))})])))
             pending {:kind :var :key "cx$pending" :size 4 :align 4}
             uncaught {:kind :fn :key "cx$uncaught" :name "cx$uncaught"}
-            globals (assoc globals "cx$pending" pending "cx$uncaught" uncaught " atexit" {:kind :fn :key "atexit" :name "atexit"})]
-        (binding [*globals* globals]
+            globals (assoc globals "cx$pending" pending "cx$uncaught" uncaught " atexit" {:kind :fn :key "atexit" :name "atexit"})
+            ;; the protocol's entry points (arbace/cpp/rt/eh.c.ae's, queue 820)
+            globals (into globals (for [s ["cx$exception" "cx$catches" "cx$spec_catches" "cx$resume"]] [s {:kind :fn :key s :name s}]))]
+        (binding [*globals* globals
+                  *eh* (boolean (unwinds? forms))
+                  *typeids* (atom {})
+                  *groups* (into {} (for [f forms :when (= (first f) 'llvm/attributes)] [(second f) (nth f 2)]))]
           (let [objs (vec (for [f forms
                                 :when (= (first f) 'llvm/global)
                                 :let [s (gname (second f)) [t init o] (global-parts f)]
@@ -1451,7 +1580,11 @@
                                 :let [o (opts-of (drop 4 f))]
                                 :when (not= :available_externally (:linkage o))]
                             (let [s (gname (second f)) {:keys [key weak]} (get globals s)]
-                              (when (:personality o) (no :unwind "a personality"))
+                              ;; C++'s personality (llvmi links C++'s runtime alone: arbace.llvm.run's cxx-personalities)
+                              (when-let [p (:personality o)]
+                                (let [g (if (vector? p) (peek p) p) pn (when (global-ref? g) (gname g))]
+                                  (when-not (#{"__gxx_personality_v0" "__gcc_personality_v0"} pn)
+                                    (no :personality "the personality " (pr-str p)))))
                               {:k key :weak weak :item (item #(code-cmd f (fn-ref s)))})))
                 pend-check (fn [] (list 'when (list 'ld "i32" (obj-node "cx$pending" 0))
                                         (list 'do [(list 'x (list 'ecall (list 'fnref (fn-ref "cx$uncaught")) []))])))
@@ -1602,41 +1735,89 @@
 
 (defn- tsv-esc ^String [x] (str/replace (str x) #"[\t\n\r]" " "))
 
+(defn- unresolved
+  "The names a module's fragment references that neither it, the layer nor musl defines (a builtin aside): a module that
+  unwinds and names C++'s runtime (__cxa_throw, a type_info) links C++'s lowered runtime (queue 820)."
+  [ctx [pd pr]]
+  (let [{:keys [lib eh-layer-defs]} ctx ^java.util.HashMap by-name (:by-name lib)]
+    (sort (for [r pr :when (not (or (contains? pd r) (contains? eh-layer-defs r) (.containsKey by-name r)
+                                    (str/starts-with? r "__builtin_") (contains? pr (str "__builtin_" r))))]
+            r))))
+
+(defn- runtime-link
+  "UNTESTED on the VM (no lowered runtime there; queue 820): the direct fragment `back` of a module that unwinds linked with
+  C++'s lowered runtime and musl as arbace.cpp.run's build-linked-prebuilt links a program's units (the libraries' closure of
+  its names, the runtime's constructors called by an _init unit, the C++ libraries' candidates pruned to what the program
+  reaches); the libraries arbace.kernel.llvm.cpp's link-libs (ctx's :rt-libs, a delay shared by the run). The node text."
+  ^String [ctx back]
+  (let [{:keys [rt-libs rt-host]} ctx
+        [pd pr] (frag-names back)
+        linked ((requiring-resolve 'arbace.cpp.run/closure) @rt-libs pd pr)
+        lib-fragment (requiring-resolve 'arbace.c.runtime/lib-fragment)
+        lfs (mapv (fn [[lib s]] (lib-fragment lib s)) linked)
+        cs (mapcat :ctors lfs)
+        init (when (seq cs) ((requiring-resolve 'arbace.cpp.run/init-unit) rt-host (map second (sort-by first cs))))
+        pre (cond-> [back] init (conj ((requiring-resolve 'arbace.c.build/unit-fragment) init)))
+        n (count pre)
+        prune (set (keep-indexed (fn [i [lib]] (when-not (:root lib) (+ n i))) linked))]
+    ((requiring-resolve 'arbace.c.build/link-text) (into pre lfs) :libc-start true :prune prune
+     :roots (concat (map second cs) ["main" "_init"]))))
+
 (defn- direct-side
   "The direct path's unit judged, lowered, linked and judged by CR2: [STATUS REASON OPERATIONS BACK] (BACK the unit's fragment
-  read back, for the bar)."
-  [ctx ^String id fr]
-  (let [{:keys [work lib layer-frag layer-defs layer-refs]} ctx
+  read back, for the bar). A module that unwinds links the protocol's layer (arbace/cpp/rt/eh.c.ae's fragment) in place of the
+  personality-free one; when it names what only C++'s lowered runtime defines (`unresolved`), it is :unit: its unit judged and
+  its bar checked, its link and runs the linked mode's (ctx's :rt-libs, C++'s lowered runtime: bin/core-kernel llvm --linked,
+  the main host's), where a program past DIRECT_MAX_NODES passes with its node program for ci's run, CR2's judge and the
+  evaluator's run not taken."
+  [ctx ^String id fr eh]
+  (let [{:keys [work lib]} ctx
+        {:keys [layer-frag layer-defs layer-refs]} (if eh {:layer-frag (:eh-layer-frag ctx) :layer-defs (:eh-layer-defs ctx)
+                                                           :layer-refs (:eh-layer-refs ctx)}
+                                                       ctx)
         [v why text] (kl/fragment-judge fr id)]
     (spit (str work "/units/" id ".frag.core") text)
     (if (not= v :pass)
       [:fail (str "unit: " why) 0 nil]
       (let [back (kl/fragment-lower (k/read-unit text))
             n (count (re-seq #"\(op " text))
-            [pd pr] (frag-names back)
-            srcs ((requiring-resolve 'arbace.c.musl/closure) lib (into pd layer-defs) (into pr layer-refs))
-            lib-fragment (requiring-resolve 'arbace.c.runtime/lib-fragment)
-            nodes (try (norm-objs ((requiring-resolve 'arbace.c.build/link-text)
-                                   (into [back layer-frag] (map #(lib-fragment lib %) srcs)) :libc-start true))
-                       (catch arbace.lang.ExceptionInfo e {:link (.getMessage e)}))]
-        (cond
-          (map? nodes) [:fail (str "link: " (:link nodes)) 0 back]
-          ;; CR2's judge on a linked program of megabytes (musl's tables) takes minutes and more than the run's memory: such
-          ;; a module is counted, not judged (DIRECT_MAX_NODES, default 2,000,000 bytes)
-          (> (count nodes) (long (or (some-> (System/getenv "DIRECT_MAX_NODES") Long/parseLong) 2000000)))
-          [:heavy (str "the linked program " (count nodes) " bytes, past DIRECT_MAX_NODES: not judged") 0 back]
-          :else
-          (let [[cv cwhy] ((requiring-resolve 'arbace.kernel.c/judge) nodes (str id ".nodes") {:crop :llvm :nodes id})]
-            (spit (str work "/nodes/" id ".nodes") nodes)
-            (if (not= cv :pass)
-              [:fail (str "flat: CR2's judge on the linked program: " cwhy) 0 back]
-              (do (spit (str work "/nodes/" id ".core") ((requiring-resolve 'arbace.kernel.cstruct/flat-text) nodes id))
-                  [:pass "" n back]))))))))
+            [pd pr :as names] (frag-names back)
+            unres (when eh (unresolved ctx names))]
+        (if (and (seq unres) (not (:rt-libs ctx)))
+          [:unit (str "the module unwinds and names C++'s runtime (" (count unres) ": " (str/join " " (take 4 unres))
+                      (when (> (count unres) 4) " ...") "): its unit judged, its link and runs bin/core-kernel llvm --linked's") n back]
+          (let [rt (and eh (:rt-libs ctx))
+                nodes (try (norm-objs
+                            (if rt
+                              (runtime-link ctx back)
+                              (let [srcs ((requiring-resolve 'arbace.c.musl/closure) lib (into pd layer-defs) (into pr layer-refs))
+                                    lib-fragment (requiring-resolve 'arbace.c.runtime/lib-fragment)]
+                                ((requiring-resolve 'arbace.c.build/link-text)
+                                 (into [back layer-frag] (map #(lib-fragment lib %) srcs)) :libc-start true))))
+                           (catch arbace.lang.ExceptionInfo e {:link (.getMessage e)}))
+                cap (long (or (some-> (System/getenv "DIRECT_MAX_NODES") Long/parseLong) 2000000))]
+          (cond
+            (map? nodes) [:fail (str "link: " (:link nodes)) 0 back]
+            (and rt (> (count nodes) cap))
+            (do (spit (str work "/nodes/" id ".nodes") nodes)
+                [:pass (str "linked with C++'s lowered runtime, " (count nodes) " bytes, past DIRECT_MAX_NODES: ci's run only") n back])
+            ;; CR2's judge on a linked program of megabytes (musl's tables) takes minutes and more than the run's memory: such
+            ;; a module is counted, not judged (DIRECT_MAX_NODES, default 2,000,000 bytes)
+            (> (count nodes) cap)
+            [:heavy (str "the linked program " (count nodes) " bytes, past DIRECT_MAX_NODES: not judged") 0 back]
+            :else
+            (let [[cv cwhy] ((requiring-resolve 'arbace.kernel.c/judge) nodes (str id ".nodes") {:crop :llvm :nodes id})]
+              (spit (str work "/nodes/" id ".nodes") nodes)
+              (if (not= cv :pass)
+                [:fail (str "flat: CR2's judge on the linked program: " cwhy) 0 back]
+                (do (spit (str work "/nodes/" id ".core") ((requiring-resolve 'arbace.kernel.cstruct/flat-text) nodes id))
+                    [:pass "" n back]))))))))))
 
 (defn- composed-side
   "The composed path (llvmi's lowering, its C read and checked, its fragment and its linked program, WORK/composed/ID.nodes):
-  the bar's problems against the direct fragment back."
-  [ctx ^String id ^String path back]
+  the bar's problems against the direct fragment back. A module that unwinds is C++'s check route's C (arbace.llvm.run's
+  lower-one), linked with the protocol's layer as a unit of its own when the direct side linked (`linked`)."
+  [ctx ^String id ^String path back eh linked]
   (let [{:keys [work lib layer layer-keys h]} ctx
         lc ((requiring-resolve 'arbace.llvm.run/lower-one) path (str id ".c") layer)
         cdir (str work "/c")
@@ -1646,45 +1827,60 @@
         [bp] (cond (nil? cf) [[(str "the composed path: " (or (:message lc) (:message tu)))]]
                    back (bar back cf layer-keys)
                    :else [nil])
-        cn (when cf ((requiring-resolve 'arbace.kernel.cstruct/linked-text) lib [(:unit tu)]))]
+        cn (when (and cf (or (not eh) linked))
+             ((requiring-resolve 'arbace.kernel.cstruct/linked-text) lib (cond-> [(:unit tu)] eh (conj (:eh-layer-unit ctx)))))]
     (when (string? cn) (spit (str work "/composed/" id ".nodes") cn))
     bp))
 
 (defn run-module
-  "One module: [STATUS REASON BAR-PROBLEMS OPERATIONS]. STATUS :eh (it unwinds: not taken), :refused (REASON its class and
-  message), :fail (the unit's judge, the link, CR2's judge), :pass (WORK/units/ID.frag.core, WORK/nodes/ID.nodes and ID.core
-  written; the composed path's node program WORK/composed/ID.nodes). The direct side runs first and its program is let go
-  before the composed side's is linked."
+  "One module: [STATUS REASON BAR-PROBLEMS OPERATIONS]. STATUS :refused (REASON its class and message), :fail (the unit's
+  judge, the link, CR2's judge), :unit (it unwinds and names C++'s runtime: its unit judged and its bar, not linked here),
+  :pass (WORK/units/ID.frag.core, WORK/nodes/ID.nodes and ID.core written; the composed path's node program
+  WORK/composed/ID.nodes). The direct side runs first and its program is let go before the composed side's is linked. ctx's
+  :mutant binds *eh-mutant* (the controls')."
   [ctx ^String id ^String path]
-  (let [fr (let [forms ((requiring-resolve 'arbace.llvm.run/normalize) ((requiring-resolve 'arbace.repr.llvm/read-ll) path))]
-             (if (unwinds? forms)
-               {:eh true}
-               (try (emit-module forms)
-                    (catch arbace.lang.ExceptionInfo e
-                      (if-let [c (:direct/class (ex-data e))] {:refused (str "direct/" (name c) ": " (.getMessage e))} (throw e))))))]
-    (cond
-      (:eh fr) [:eh "the module unwinds (C++'s runtime: bin/llvmi)" nil 0]
-      (:refused fr) [:refused (:refused fr) nil 0]
-      :else (let [[v why n back] (direct-side ctx id fr)]
-              [v why (composed-side ctx id path back) n]))))
+  (let [forms ((requiring-resolve 'arbace.llvm.run/normalize) ((requiring-resolve 'arbace.repr.llvm/read-ll) path))
+        eh (boolean (unwinds? forms))
+        fr (try (binding [*eh-mutant* (:mutant ctx)] (emit-module forms))
+                (catch arbace.lang.ExceptionInfo e
+                  (if-let [c (:direct/class (ex-data e))] {:refused (str "direct/" (name c) ": " (.getMessage e))} (throw e))))]
+    (if (:refused fr)
+      [:refused (:refused fr) nil 0]
+      (let [[v why n back] (direct-side ctx id fr eh)]
+        [v why (composed-side ctx id path back eh (and (= v :pass) (not (:rt-libs ctx)))) n]))))
 
 (defn context
   "The runs' shared context (run-module's ctx): C's host, musl's library, the layer's C text, its fragment and its keys, its
-  definitions and references for musl's closure; WORK's directories made (units, nodes, composed, c)."
-  [^String root ^String work]
+  definitions and references for musl's closure; the protocol's layer's (eh.c.ae); with RTLIB (C++'s lowered runtime, bin/cppi
+  runtime-ci's library) its libraries, a delay loaded once (:rt-libs); WORK's directories made (units, nodes, composed, c)."
+  [^String root ^String work & [rtlib]]
   (doseq [d ["units" "nodes" "composed" "c"]] (.mkdirs (java.io.File. (str work "/" d))))
   (let [h ((requiring-resolve 'arbace.repr.c.host/load-host) (str root "/test/c/host"))
         lib ((requiring-resolve 'arbace.c.runtime/library) h root)
         layer ((requiring-resolve 'arbace.cpp.lower/runtime-c) "arbace/llvm/rt/none.c.ae")
         _ (spit (str work "/c/layer.c") layer)
-        lt ((requiring-resolve 'arbace.kernel.cstruct/read-tu) h ["-std=gnu23"] (str work "/c") "layer.c")
+        read-tu (requiring-resolve 'arbace.kernel.cstruct/read-tu)
+        lt (read-tu h ["-std=gnu23"] (str work "/c") "layer.c")
         _ (when-not (= :ok (:status lt)) (throw (ex-info (str "the layer: " (:message lt)) {})))
         lf ((requiring-resolve 'arbace.c.build/unit-fragment) (:unit lt))
         unit-defs (requiring-resolve 'arbace.c.musl/unit-defs)
         mrefs (requiring-resolve 'arbace.c.musl/refs)
         lforms (:forms (:rd (:unit lt)))
-        lrefs (set (mrefs (concat lforms (mapcat :forms (vals (:units (:rd (:unit lt))))))))]
+        lrefs (set (mrefs (concat lforms (mapcat :forms (vals (:units (:rd (:unit lt))))))))
+        ;; the protocol's layer (queue 820): arbace/cpp/rt/eh.c.ae, C's fragment, for a module that unwinds
+        _ (spit (str work "/c/eh-layer.c") ((requiring-resolve 'arbace.cpp.lower/runtime-c) "arbace/cpp/rt/eh.c.ae"))
+        et (read-tu h ["-std=gnu23"] (str work "/c") "eh-layer.c")
+        _ (when-not (= :ok (:status et)) (throw (ex-info (str "the eh layer: " (:message et)) {})))
+        ef ((requiring-resolve 'arbace.c.build/unit-fragment) (:unit et))
+        eforms (:forms (:rd (:unit et)))
+        erefs (set (mrefs (concat eforms (mapcat :forms (vals (:units (:rd (:unit et))))))))]
     {:work work :lib lib :layer layer :layer-frag lf :h h
+     :mutant (some-> (System/getenv "DIRECT_EH_MUTANT") not-empty keyword)
+     :rt-host (when rtlib ((requiring-resolve 'arbace.kernel.llvm.cpp/c-host) root))
+     :rt-libs (when rtlib ((requiring-resolve 'arbace.kernel.llvm.cpp/link-libs) ((requiring-resolve 'arbace.kernel.llvm.cpp/c-host) root) root rtlib))
+     :eh-layer-frag ef :eh-layer-unit (:unit et)
+     :eh-layer-defs (set (keys (unit-defs eforms)))
+     :eh-layer-refs (into erefs (keep #(when (str/starts-with? % "__builtin_") (subs % 10)) erefs))
      :layer-defs (set (keys (unit-defs lforms)))
      :layer-refs (into lrefs (keep #(when (str/starts-with? % "__builtin_") (subs % 10)) lrefs))
      :layer-keys (set (map :k (concat (:objs lf) (:fcands lf))))}))
@@ -1692,8 +1888,8 @@
 (defn direct
   "Each module of the list (lines ID PATH ...) through run-module on `threads` workers; WORK/direct.tsv: ID STATUS REASON BAR MS
   (BAR: ok, or the first of the bar's problems and their count)."
-  [^String root ^String work lines threads]
-  (let [ctx (context root work)
+  [^String root ^String work lines threads & [rtlib]]
+  (let [ctx (context root work rtlib)
         q (java.util.concurrent.ConcurrentLinkedQueue. ^java.util.Collection (vec (map-indexed vector lines)))
         out (java.util.concurrent.ConcurrentHashMap.)
         ws (doall (for [_ (range threads)]
@@ -1713,17 +1909,18 @@
 
 (defn -main [& args]
   (case (first args)
-    ;; direct ROOT WORK LIST THREADS: WORK/direct.tsv, a line a module
-    "direct" (let [[_ root work list threads] args
+    ;; direct ROOT WORK LIST THREADS [RTLIB]: WORK/direct.tsv, a line a module (RTLIB: the modules that unwind linked with C++'s
+    ;; lowered runtime)
+    "direct" (let [[_ root work list threads rtlib] args
                    lines (vec (remove str/blank? (str/split-lines (slurp list))))
                    t0 (System/currentTimeMillis)
-                   rows (direct root work lines (Long/parseLong threads))]
+                   rows (direct root work lines (Long/parseLong threads) (not-empty rtlib))]
                (spit (str work "/direct.tsv")
                      (apply str (for [[id v why bp n ms] rows]
                                   (str id "\t" (name v) "\t" (tsv-esc why) "\t"
                                        (cond (nil? bp) "" (empty? bp) "ok" :else (tsv-esc (str (count bp) ": " (str/join " | " bp))))
                                        "\t" n "\t" ms "\n"))))
-               (doseq [[id v why] rows :when (#{:fail :throw :heavy} v)] (println (str "   " (str/upper-case (name v)) " " id ": " why)))
+               (doseq [[id v why] rows :when (#{:fail :throw :heavy :unit} v)] (println (str "   " (str/upper-case (name v)) " " id ": " why)))
                (doseq [[id v _ bp] rows :when (seq bp)] (println (str "   BAR " id ": " (count bp) ": " (first bp))))
                (println (str "core.kernel llvm-direct: " (count rows) " modules, "
                              (str/join ", " (for [[v n] (sort-by (comp str key) (frequencies (map second rows)))] (str n " " (name v))))
@@ -1732,4 +1929,4 @@
                (println (str "   refused by class: "
                              (pr-str (into (sorted-map) (frequencies (for [[_ v why] rows :when (= v :refused)] (first (str/split (str why) #":"))))))))
                (System/exit (if (some #(#{:fail :throw} (second %)) rows) 1 0)))
-    (do (println "arbace.kernel.llvm.emit: direct ROOT WORK LIST THREADS") (System/exit 2))))
+    (do (println "arbace.kernel.llvm.emit: direct ROOT WORK LIST THREADS [RTLIB]") (System/exit 2))))
