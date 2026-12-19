@@ -4541,7 +4541,7 @@ overlay, which stage 0 loads as it loads the checkout's tool sources).
 
 - **After the merge with 789's review (f09e5ec5c, merge 63f814986):** `go request keys` keeps both sides' parts (L2's rule:
   a part with no sample fails; fuse.go's forms the same both ways; no/such/pkg refused by name; unicode/... refused as a
-  pattern) and `attach check` gives 166 judged, 0 failed (02:44:10-02:46:53 UTC). M1's controls: the review's bound.list now
+  pattern) and `attach check` gives 166 judged, 0 failed (02:43:44-02:46:53 UTC). M1's controls: the review's bound.list now
   throws only no/such/pkg (a refusal, `UNRECORDED`, status 1; fuse.go reads to forms), and its mismatch.list (blank1.go's id
   reading fuse.go) throws nothing, status 0. A list whose id names a recorded row while the read throws another file's
   message (blank1.go's id reading syntax/typesw.go) and one whose thrown read has no row (helloworld.go's id reading
