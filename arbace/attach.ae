@@ -106,17 +106,24 @@
   "The base's key at root (CR10-A29, queue 813, the main session's call): the key of the shipped build's compiled namespaces,
   bin/lib/version.bash's arbace_aot_key (aot.key: the runtime key and the embedded sources; bin/lib/program.bash's aot_key, by
   which program_base takes a compiled program's base), computed by that function itself, so that the checkout keys its base one
-  way."
+  way. The client's alone (and attach_prog's at a build), never a server's (review 813, H1). Its parts checked first (review 813,
+  L1; here, not in arbace_aot_key, whose output stays as it is): the discard file it writes stderr to is writable, each of the
+  runtime key's trees holds a file, and the embedded sources are not empty; else it would hash nothing and exit 0."
   ^String [^String root]
-  (let [pb (doto (ProcessBuilder. ^java.util.List ["bash" "-c" "root=$1; . \"$root/bin/lib/version.bash\" && arbace_aot_key \"$root\"" "base-key" root])
-             (.redirectErrorStream true))
+  (let [^java.util.List cmd ["bash" "-c" (str "root=$1; . \"$root/bin/lib/version.bash\" || exit 1\n"
+                                              "d=${TMPDIR:-$root/.tmp/tmp}; mkdir -p \"$d\" && : > \"$d/version.discard\" || { echo \"TMPDIR $d is not writable\"; exit 1; }\n"
+                                              "for p in arbace/lang go overlay/jdk jdk; do [ -n \"$(cd \"$root\" && find $p -type f -print -quit 2>/dev/null)\" ] || { echo \"no file under $root/$p\"; exit 1; }; done\n"
+                                              "[ -n \"$(arbace_embedded_sources \"$root\" | head -n 1)\" ] || { echo \"no embedded sources under $root/arbace\"; exit 1; }\n"
+                                              "arbace_aot_key \"$root\"")
+                                     "base-key" root]
+        pb (doto (ProcessBuilder. cmd) (.redirectErrorStream true))
         p (.start pb)
         out (slurp (.getInputStream p))
         st (.waitFor p)
         k (last (str/split-lines out))]
     (if (and (zero? st) k (re-matches #"[0-9a-f]{64}" k))
       k
-      (throw (ex-info (str "attach: no base key at " root " (bin/lib/version.bash's arbace_aot_key: exit " st ", " (pr-str out) ")")
+      (throw (ex-info (str "attach: no base key at " root " (bin/lib/version.bash's arbace_aot_key: exit " st ", " (pr-str (str/trim out)) ")")
                       {:attach/class :start})))))
 
 (defn key-of
@@ -249,6 +256,13 @@
   ^String [crop]
   (or (System/getenv (str "ARBACE_ATTACH_" (str/upper-case (name crop)))) (self-exe)))
 
+(defn program-exe?
+  "Whether exe is a compiled crop program (CR10-A4): any executable but this process's own (self-exe), as ARBACE_ATTACH_<CROP> or
+  attach's :exe names one; the client starts it without ARBACE_PATH (CR10-A30)."
+  [^String exe]
+  (let [canon (fn [^String f] (.getCanonicalPath (java.io.File. f)))]
+    (not= (canon exe) (canon (self-exe)))))
+
 (defn- tail-buffer [] (StringBuilder.))
 
 (defn- drain-err!
@@ -332,8 +346,14 @@
    (detach crop)
    (let [reg (enc/registry (root))
          exe (or (:exe opts) (crop-exe crop))
+         ;; review 813, M1: the checkout's keys before the server starts, so that a failure starts none and is refused by class
+         [sk bk] (try [(source-key crop (root)) (base-key (root))]
+                      (catch Throwable e
+                        (refuse crop :start (str "the checkout's key is not computed, no server started: " (.getMessage e)))))
          start-ms (long (or (:start-ms opts) (default-start)))
          pb (ProcessBuilder. ^java.util.List (into [exe "-m" "arbace.attach.server" (name crop)] (:args opts)))
+         ;; CR10-A30 (review 813, L5): a compiled program is its embedded code, what its key names; it reads no overlay
+         _ (when (program-exe? exe) (.remove (.environment pb) "ARBACE_PATH"))
          _ (doseq [[kk v] (:env opts)] (.put (.environment pb) (str kk) (str v)))
          _ (.put (.environment pb) "ARBACE_ROOT" (root))
          t0 (System/nanoTime)
@@ -346,9 +366,9 @@
      (read-frames! (.getInputStream p) q)
      (swap! attachments assoc crop a)
      (let [[kind head _] (next-message a start-ms "the start-up (its hello)" {:kind :hello})
-           sk (source-key crop (root))
-           bk (base-key (root))
-           want {:protocol protocol :crop crop :root (root) :key (key-of sk bk)}
+           ;; CR10-A29: a compiled program's key names the base it was built on; any other server runs the checkout's
+           ;; sources on its own executable and sends their key alone (review 813, H1: no server computes a base)
+           want {:protocol protocol :crop crop :root (root) :key (if (= :build (:key-from head)) (key-of sk bk) sk)}
            bad (first (for [[kk v] want :when (not= v (get head kk))] kk))]
        (cond
          (not= kind :hello) (fail! a :protocol (str "its first message is a " (name kind) ", not a hello") {})

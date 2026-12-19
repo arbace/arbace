@@ -61,9 +61,14 @@ attach_prog() {
   local crop=$1 d=$2 key=$3 ns base
   attach_crop_ok "$crop" || return 2
   [[ $key =~ ^[0-9a-f]{64}$ ]] || { echo "attach: attach_prog needs the crop's key (not '$key')" >&2; return 2; }
-  # CR10-A29: the base's key, embedded beside the key (the hello's :base)
-  . "$root/bin/lib/version.bash"; base=$(arbace_aot_key "$root")
-  [[ $base =~ ^[0-9a-f]{64}$ ]] || { echo "attach: no base key (arbace_aot_key: '$base')" >&2; return 1; }
+  # CR10-A29: the base's key, embedded beside the key (the hello's :base): arbace.attach/base-key (arbace_aot_key, its parts
+  # checked, review 813's L1), and the key it makes with the crop's sources now, which must be KEY (review 813's L3: the key,
+  # the base embedded and the sources copied are of one tree)
+  local kb
+  kb=$( (cd "$root" && arbace_tool -e "(require 'arbace.attach) (let [b (arbace.attach/base-key \"$root\")] (println b (arbace.attach/crop-key :$crop \"$root\" b)))") 2>&1 | tail -n 1)
+  base=${kb% *}
+  [[ $kb =~ ^[0-9a-f]{64}\ [0-9a-f]{64}$ ]] || { echo "attach: no base key ($kb)" >&2; return 1; }
+  [ "${kb#* }" = "$key" ] || { echo "attach: the checkout moved: its key is now ${kb#* } (base $base), not $key; the program is not made" >&2; return 1; }
   ns=arbace.attach.$crop
   rm -rf "$d"; mkdir -p "$d/src/attachexe" || return 1
   # CR10-A28 (a): the files of arbace_crop_paths the server loads (the attach layer, the kernel, a crop path's reader), copied
@@ -150,7 +155,7 @@ attach_embedded() {
 }
 
 attach_build() {
-  local crop=$1 key k store d prog log t0 st
+  local crop=$1 key k k2 store d prog log t0 st
   key=$(attach_key "$crop") || return 1; k=${key:0:24}
   store=$(attach_store) || return 1; d=$store/$k
   if [ -x "$d/attach-$crop" ] && [ "$(cat "$d.key" 2>/dev/null)" = "$key" ]; then echo "$d/attach-$crop"; return 0; fi
@@ -163,6 +168,9 @@ attach_build() {
   (cd "$root" && bin/arbace-go --build-program "$prog" -o "$d/attach-$crop.new") > "$log" 2>&1; st=$?
   echo "attach: build: exit $st in $(( $(date +%s) - t0 )) s" >> "$log"
   [ $st = 0 ] && [ -x "$d/attach-$crop.new" ] || { tail -20 "$log" >&2; echo "attach: build failed ($log)" >&2; return 1; }
+  # review 813's L3: the key read again after the build; a checkout that moved during it is not stored under the first key
+  k2=$(attach_key "$crop") || return 1
+  [ "$k2" = "$key" ] || { rm -f "$d/attach-$crop.new"; echo "attach: the checkout moved during the build (key $key at its start, $k2 after): not stored" | tee -a "$log" >&2; return 1; }
   mv -f "$d/attach-$crop.new" "$d/attach-$crop" && echo "$key" > "$d.key" || return 1
   echo "$d/attach-$crop"
 }
