@@ -7249,15 +7249,45 @@ AbstractMethodError. Java calls the proxy's count: 3.
   mutants: the `dynSuper` test removed fails the super test (the marker converted as a result); the proxy branch off fails
   both.
 
-**DECISION CR9-84: where a proxy's slot fn is found for an interface's member.**
-- (a) **In addInterfaceMethod's invoker**, on a proxy whose `ByKey` lacks the key: the slot's fn, then the superclass's
-  member (built).
-- (b) `setMethod` also puts a proxy's slot fn in `ByKey`: one line, but `ByKey`'s other readers (Dyn's `Clone__O`,
-  `dynDefaultMethod`) would see the proxy's fns too, and the invoker would still need the `dynSuper` case.
+**After the review (823-review: ready with fixes; M1, L1, L4 here, L2 and L3 under 3).** The fix above (CR9-84 (a)) is
+replaced by CR9-84 (b), main's word, which also covers dyncf.ae's invoker:
+- **M1, dyncf.ae's interface invoker on a proxy** (an interface of Java forms, defclass at the REPL; it predates 823). On
+  `(proxy [Object JD] [] (count [] 3))`, JD's count a default method of body 42, the invoker answered **42**, silently: the
+  proxy's fn was in the slot alone, `ByKey` missed, and the invoker fell back to the interface's default. Java and Clojure
+  give 3 (a proxy overrides every interface method, defaults included); an abstract count threw AbstractMethodError.
+  Stage 0 shows it on the runtime (the seed's lang, `.tmp/823/probe.ae`'s M1 rows): JD's count by the hinted call,
+  Method.invoke and the Reflector all 42; JA's (abstract) AbstractMethodError, an InvocationTargetException by
+  Method.invoke. (The core's side of those rows fails a cast to JD: the unit refuses the defclass (import), and the core
+  meets another JD; not followed here, the runtime's side is the case.)
+- **The fix (CR9-84 (b))**, in lang only (arbace/j2g dyn.ae and dyncf.ae; no jrt change):
+  - `setMethod` puts a proxy's method fn in `ByKey` before the slot's early return (the slot and the member table as
+    before), so every interface invoker made at run time finds it under one rule;
+  - addInterfaceMethod's invoker calls the fn by key; dyncf's calls it before the interface's default;
+  - the proxy's fn reads the proxy's map at the call (`proxy-method-fn`): a mapped fn's result; an interface's method with
+    no mapping throws UnsupportedOperationException from the fn itself, as in Clojure, before any AbstractMethodError (the
+    base threw AbstractMethodError there; the review's L4); a superclass's method with no mapping answers `dynSuper`, and
+    then the superclass's member runs (`dynSuperMember`: the nearest superclass's instance member of the name and
+    parameters, **public or protected**, the review's L1: Clojure's generated method calls super's, a protected one too),
+    else (dyncf) the interface's default, else AbstractMethodError.
+- **ByKey's other readers**, each checked: Dyn's `Clone__O` now answers a proxy's mapped clone (Java's proxy overrides it;
+  before, CloneNotSupportedException), and an unmapped one (its fn answers `dynSuper`) CloneNotSupportedException as before;
+  `methodImpl` (both variants) answers nil for a proxy, unchanged; `dynDefaultMethod` reads the default method's declaring
+  interface's table, never a proxy class's; dyncf's `setMethod` writes `ByKey` for interpreted classes only.
+- **The mini module** (`.tmp/823/mini`, `print2.sh` and `gotest2.sh`: dyn's forms and dyncf's interface `setMethod` printed
+  from the tree, or from another dyn.ae and dyncf.ae loaded over it): 15 tests, the author's 2, the review's 8 (its
+  protected case made a check), the review's 2 Cf tests, `TestCfProxySuper` (a proxy of SJ, count 9, implementing JS whose
+  default is 42, no mapping: 9) and the two `Clone__O` tests. The fix: all 15 pass. e85d50955: 12 fail. cedb4d0f1: 5 fail
+  (the 2 Cf, CfProxySuper, CloneProxyMapped, SuperProtected). Mutants: `setMethod`'s by-key store back after the early
+  return, 12 fail; `dynSuperMember` public only, SuperProtected fails; dyncf's `dynSuper` case off, CfProxySuper fails.
+
+**DECISION CR9-84: where a proxy's slot fn is found for an interface's member.** Pending the user's word (decision 53).
+- (a) In each interface invoker, on a proxy whose `ByKey` lacks the key: the slot's fn, then the superclass's member (823's
+  first commit). It needs the same branch in dyncf.ae's invoker, a second copy of the rule.
+- (b) **`setMethod` keeps a proxy's slot fn in `ByKey` too** (built): one rule for both invokers, and any later reader of
+  `ByKey`; its other readers checked above; the `dynSuper` case is still each invoker's.
 - (c) Nothing in lang: corejrt.ae carries the rule in Clojure (the proxy's fn map by name, as CR9-80 carries jrt's), so the
   core equals Java on stage 0; the interpreter and the twin still fail until lang changes.
-- *Recommended: (a).* Known and left: dyncf.ae's invoker of an interface of Java forms looks a proxy's fn up in `ByKey`
-  alone in the same way (a proxy of such an interface, not probed here).
+- *Recommended: (b).*
 
 **2. ns-macro-test (class rename-columns, 739): the cause is the harness's.** clojure.pprint is a character longer than
 arbace.pprint, and test_pretty.clj's expected layouts align continuation lines under `[clojure.pprint :only [`. Renamed,
@@ -7305,12 +7335,27 @@ process's own, so each side and each control would have seen the others'.
 The whole check at the tip (`clojure-sample --no-twin`, the 34 namespaces but arbace.core.server, run alone above under
 the 4 GiB cap; 14:12:33-14:22:22): 34 judges, 0 failed; 140 controls found, none missed.
 
+**After the review, L2 and L3.**
+- L2: `with-bounds` refuses the test by name when a bounded thread is alive after its interrupt and a 10 s join, and does
+  not go on to the restore. The control: a mutant thread deaf to interrupts (it runs 15 s) is refused, "with-bounds:
+  clojure.test-clojure.server/test-parse-props: 1 bounded thread(s) alive 10 s after the interrupt and join" (12.0 s, exit
+  1); the bound itself passes, 38 properties before and after (2.0 s, 903 MB resident).
+- L3: `renamed` is memoized on the path and its upstream path (`renamed*`). The control (`.tmp/823/memo.ae`): renamed
+  outside `check`'s binding, then inside, gives the fixup's text inside (15,986 then 15,981 characters); on cedb4d0f1's
+  harness the first call's text stays (15,986 both).
+- `clojure-sample --no-twin arbace.core.server` again under the 4 GiB cap (14:44:47-14:44:59, 1.05 GB resident): 2 tests,
+  13 pass on both sides, the record matched, 0 failed.
+- The whole check again at the fixes' tip (the 34 namespaces but arbace.core.server, 14:45:03-14:56:57): 34 judges, 0
+  failed; 140 controls found; arbace.pprint 58 tests, 474 pass on both sides.
+
 **DECISION CR9-83: test-parse-props.**
 - (a) **Bound the thread's keys** (1024) and restore the process's properties after the test (built): the writer still
   changes the table the whole time parse-props reads it.
 - (b) Bound the thread's writes by count (it stops after N): the table changes only at first.
 - (c) Keep the class :process-state, with the measurement above.
 - *Recommended: (a).*
+
+Not 823's (after the tag): a proxy of Object implementing an interface that declares `clone()` (823-review, "Not 823's").
 
 **Owed by 801, done here.**
 - A reflective `Counted.count` (hinted, and by Method.invoke) on a deftype (5), a reify (6) and a proxy (7), on the runtime
@@ -7322,7 +7367,10 @@ the 4 GiB cap; 14:12:33-14:22:22): 34 judges, 0 failed; 140 controls found, none
 **The main host's runs** (lang changes; no jrt change):
 - the build and its checks: `bin/arbace-go --gate-build`, `bin/arbace-go --gate`, `bin/generated-check`, the suite on the
   build (suite-go), `bin/java-check` and `bin/java-check --judge`;
-- `.tmp/823/probe.ae` (k2-r9) on the built executable (`ARBACE_HOST_EXE` the build): the three item-1 rows equal;
+- `.tmp/823/probe.ae` (k2-r9; the queue's data/823 with its run.sh) on the built executable (`ARBACE_HOST_EXE` the build):
+  item 1's hinted and Method.invoke rows equal. Its unhinted row stays NOT EQUAL on any executable: the lowering refuses
+  `call-unhinted` (reflective-field), so the core never runs it. The M1 rows' runtime side gives 3 by the hinted call,
+  Method.invoke and the Reflector, for JD (a default) and JA (abstract);
 - 801's `.tmp/801/probe0.ae` on it: M3's row equal on the runtime side;
 - `bin/core-kernel corejrt-build`, then `bin/core-kernel clojure-sample arbace.pprint arbace.core.server` with the twin;
 - §24.16's and §24.17's lists.
