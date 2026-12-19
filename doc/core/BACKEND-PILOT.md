@@ -1975,6 +1975,11 @@ has no use for either, and must not take one:
   - a return may be an aggregate's (`core.return` with `{:slot S :size N}`, ci's RetM) of 1 to 256 bytes;
   - a variadic function, unless it reads ci's own list of its further arguments (`core.va-pack-len`, or a call with a
     `:pack` mark): a natively called frame has no `Frame.VArgs`.
+  - a wide parameter may be an integer type of more than two limbs (a `_BitInt(256)`'s, `[:mem OFF "s256"]`), up to the
+    ISA's `max-limbs` (arm64 16; amd64 2, its wide class its steps, CR12-A13), its size its limbs' (StoreWide then writes
+    the limbs alone). arm64's wide-arg! checks the caller's count, takes the C frame's range through the stack's window, and
+    copies each limb from the caller's area, the top one fixed by crt's rule (sbfx or ubfx). A wide return stays at most two
+    limbs (P38 (a), ruled).
 - **The call** (each ISA's `direct-call!`): the C stack's room is `(sp - frame - va - 16) &^ 15`, as ci's Call computes it;
   an aggregate goes in by `gen-move!` (flat.copy's template: both ranges inside a window, no backward overlap, else the
   call's step at its slow label, nothing changed but bytes below the C stack's pointer); a variadic integer or double by an
@@ -2014,9 +2019,10 @@ has no use for either, and must not take one:
 | fixture, run | the base (651ff818d) | this branch |
 |---|---|---|
 | native-sample, its ten runs (-, d, o, s, l, k, b, f, J, V) | `-`: core.call 90, num.int 166, num.cmp 14, num.conv 7, num.float 3, flat.load 6, flat.store 1, flat.copy 2, flat.zero 1 | every run's counts the same |
-| native-wcalls | core.call 95, core.call-indirect 70, flat.load 73, num.int 41, num.cmp 6, num.conv 2 | core.call 86, core.call-indirect 2, the rest the same |
-| native-wframes | core.call 3887, core.call-indirect 50, num.int 212, num.conv 82, flat.load 63 | core.call 3876, core.call-indirect 1, the rest the same |
-| native-wheld, native-wlimbs | core.call 10134, flat.load 10, num.int 6; core.call 55, num.int 26, num.conv 24, flat.load 6 | the same |
+| native-wcalls | core.call 95, core.call-indirect 70, flat.load 73, num.int 41, num.cmp 6, num.conv 2 | core.call 67, core.call-indirect 2, the rest the same |
+| native-wframes | core.call 3887, core.call-indirect 50, num.int 212, num.conv 82, flat.load 63 | core.call 1882, core.call-indirect 1, the rest the same |
+| native-wheld | core.call 10134, flat.load 10, num.int 6 | the same |
+| native-wlimbs | core.call 55, num.int 26, num.conv 24, flat.load 6 | core.call 44, the rest the same |
 | native-agg (new) | core.call 787, flat.load 45 | core.call 32, flat.load 45 |
 | native-fptr (new) | core.call-indirect 8585, core.call 30, flat.load 40 | core.call-indirect 26, core.call 30, flat.load 40 |
 | native-va (new) | core.call 383, flat.load 32, num.int 17, core.va-pack-len 1 | core.call 22, flat.load 32, num.int 17, core.va-pack-len 1 |
@@ -2028,6 +2034,10 @@ has no use for either, and must not take one:
   calls through pointers to vfirst's and jumpy's first entries and to __syscall3 (a native of ci); lsum's 14 `va_arg` of a
   long double (num.int: its step, §16.5, nested now) and npack (`__builtin_va_arg_pack_len`); `say`'s loads (a string in the
   read-only data, as before).
+- **The probes of §20.3 move too:** native-wcalls' pval (an aggregate of long doubles) 10 → 1 entries, apply's calls
+  through pointers (twice, third: 40 and 30 → 1), h256's `_BitInt(256)` parameter 40 → 21 (main's 19 calls native; via256's
+  20 still steps, the argument a call's result Go holds, P37); native-wframes' and native-wlimbs' parameters over 128 bits
+  likewise. native-wheld's calls are of results Go holds: unchanged.
 - **Per function** (entries from Go, base → branch): native-agg's deep 301 → 1, nest 41 → 1, pass2 10 → 1;
   native-fptr's fibp 8361 → 1, add 44 → 1, psum 10 → 1, vfirst 6 → 1; native-va's vrec 201 → 1, isum 111 → 1, lsum 13 → 1, wmix 12 → 1.
 
@@ -2062,10 +2072,13 @@ the fixture's run to differ from the evaluator's (arm64 here; amd64's owed, §21
 | `--ret-nocopy` | an aggregate return's copy left out | native-agg: 18, 45 |
 | `--va-skew` | the varargs written 8 bytes past their area's start (a wrong va_list offset) | native-va: 139 (SIGSEGV), 8 |
 | `--icall-first` | a call through a pointer always its first candidate's (the pointer's test left out) | native-fptr: 6, 27 |
+| `--wide-notop` (arm64) | a wide parameter of more than two limbs stored without its top limb (a wrong size) | native-wcalls: 2, 33 |
 
 - **The first sret control missed.** The hidden address 8 bytes off was invisible: the caller reads the result through the
   address the call returns (as rax), not through its temporary, and the shifted copy overwrote nothing live. The fixture
   gained keepsret (a local live across the call, first in its frame), and the control aims the address at the frame's base.
+- **Also new:** the row `wide parameters over 128 bits` (arm64): h256 21 entries; on the base 40 (its report at 651ff818d),
+  so the row fails there, as `control wide-notop` does (the base emitter has no such flag).
 - **No control for a register class, an HFA count, an sret register or a va_list field's offset** as such: ci's convention
   has none of them (§21.1). Their counterparts are the rows above.
 - **Failing first** (`.tmp/832/ff.sh`, on 651ff818d's emitter and flatrun): the row `aggregate, indirect and variadic calls`
@@ -2078,16 +2091,19 @@ the fixture's run to differ from the evaluator's (arm64 here; amd64's owed, §21
 
 On this branch, arm64 (this host, GOMAXPROCS 4, cores 0-3, shared with three other jobs):
 
-- `bin/core-kernel native-sample`: **105 judged, 0 failed** (21:50:12 to 21:54:20 UTC, with P41 (b); before it, at
-  4f53a1fd3, 105 and 0 from 21:39:47 to 21:43:14). The 93 rows of the base, the three
-  fixtures against their `.out`, the row `aggregate, indirect and variadic calls`, the seven controls and `path ret-step`
+- `bin/core-kernel native-sample`: **107 judged, 1 failed** at the final code (22:00:37 to 22:05:02 UTC): `probe poll`, the
+  longest GC with the poll 1.132 s against the row's 0.25 s. The host's load, not the code: by hand, this branch's runner
+  and image against 651ff818d's, interleaved (22:11:52 to 22:12:11), gave 0.250/0.149, 0.406/0.361, 0.419/0.551 and
+  0.571/0.775 s, rising and falling together. The 107: the base's 93 rows, the three fixtures against their `.out`, the row
+  `aggregate, indirect and variadic calls`, the eight controls, `wide parameters over 128 bits` and `path ret-step`
   (`emit --ret-step`: every aggregate return of a natively called frame its step, so Go's RetM runs there, the run still the
-  evaluator's: nest's 40 returns and mk8's 19 nested steps). The base (651ff818d): 93 judged, 1 failed, `probe poll` (the
-  longest GC with the poll 0.318 s against the row's 0.25 s: the shared host's load). An earlier run of this branch failed
-  `probe poll` and `leak native-wframes L 120` (live heap 29 MB at L 120, 40 MB at L 480); by hand, L 120, 480 and 960 gave
-  40/39, 26/39 and 27/40 MB over two runs each: flat, the one-sample row's noise under load.
-- `--decode-only` (21:54:20 to 21:58:13): arm64 **39 judged, 0 failed** (36 and the three fixtures' images; native-sample 50659 words against the
-  base's 50186: vsum's native entry and the calls of native-sample's variadic and aggregate callees); amd64 **44 judged, 0
+  evaluator's: nest's 40 returns and mk8's 19 nested steps). Earlier: 105 judged and 0 failed at 2c8c99734 (21:50:12 to
+  21:54:20) and at 4f53a1fd3 (21:39:47 to 21:43:14); a first run at 4f53a1fd3's code failed `probe poll` and `leak
+  native-wframes L 120` (live heap 29 MB at L 120, 40 MB at L 480; by hand L 120, 480 and 960 gave 40/39, 26/39 and 27/40 MB
+  over two runs each: flat, the one-sample row's noise under load). The base (651ff818d): 93 judged, 1 failed, `probe poll`
+  (0.318 s).
+- `--decode-only` (22:05:02 to 22:09:31): arm64 **39 judged, 0 failed** (36 and the three fixtures' images; native-sample 50782 words against the
+  base's 50186: vsum's and w256h's native entries, the calls of native-sample's variadic and aggregate callees); amd64 **44 judged, 0
   failed** (41 and the three: native-agg 24 functions and 13092 instructions, native-fptr 19 and 6230, native-va 13 and 7895,
   each function passed by `flatrun --native-check`; the templates' test 301 sites and 909 forms, the base's 284 and 904, each
   decoded and in the whitelist; arm64's whitelist still its 83 names).
