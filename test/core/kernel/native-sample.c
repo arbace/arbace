@@ -28,7 +28,10 @@
    longjmp enters sjs's code again at its capture's entry (J: sjs alone).
    dvs: division of the wide class (queue 805): long double's quotients (x87's routine, crt's xdiv), __int128's, unsigned
    __int128's, _BitInt(100)'s and _BitInt(40)'s quotients and remainders of both signs, by divisors below 2^32, of 2^32 or
-   more (a dividend below 2^64 natively, else the step) and of 2^64 or more (the step), MIN / -1 (V: dvs alone).
+   more (a dividend below 2^64 natively, else the step) and of 2^64 or more (the step), MIN / -1 (V: dvs alone). Review 805's
+   M1: dividends of 2^64 or more by 2^32-1 (the template's three udivs) and by 2^32, 2^32+1 and 2^33-1 (the step), the
+   template's threshold on both sides, signed and unsigned; every quotient and remainder whole in dvh (L1: J and V print
+   their sums and dvh through write(2), __syscall3, so the judge compares 64-bit values, not a 7-bit status).
    A trap's run calls trap twice, so that the trap is met in a natively called frame (queue 686, a native call within the
    unit: the first call of a function is Go's, which checks it). */
 static int table[64];
@@ -519,6 +522,18 @@ static long sjs(int n) {
   }
   return acc + sjlog;
 }
+long __syscall3(long, long, long, long);
+static void say(const char *tag, unsigned long v) {
+  char b[40];
+  int k = 0;
+  while (*tag) b[k++] = *tag++;
+  b[k++] = ' ';
+  for (int i = 60; i >= 0; i -= 4) b[k++] = "0123456789abcdef"[(v >> i) & 15];
+  b[k++] = '\n';
+  __syscall3(1, 1, (long)b, k);
+}
+static unsigned long dvh;
+static void dvmix(unsigned __int128 v) { dvh = (dvh * 1000003u) ^ (unsigned long)v ^ ((unsigned long)(v >> 64) * 31u); }
 static long dvs(int n) {
   long s = 0;
   long double x = 1.0L + n, y = 3.0L;
@@ -546,6 +561,20 @@ static long dvs(int n) {
   volatile int m1 = -1;
   __int128 mn = (__int128)((unsigned __int128)1 << 127);
   s += (long)((mn / m1) >> 100) + (long)(mn % m1);
+  /* the template's threshold (review 805's M1): a dividend of 2^64 or more by 2^32-1 (three udivs), by 2^32, 2^32+1 and
+     2^33-1 (the step: a divisor of 2^32 or more); n - 7 is 0 for V, a value the front end cannot fold */
+  unsigned long long bd[4] = { 0xffffffffull, 0x100000000ull, 0x100000001ull, 0x1ffffffffull };
+  unsigned __int128 top = ((unsigned __int128)~0ull << 64) | ~0ull;
+  for (int i = 0; i < 4; i++) {
+    unsigned __int128 ud = (unsigned __int128)bd[i] + (unsigned)(n - 7);
+    unsigned __int128 u1 = (unsigned __int128)~0ull * 0xffffffffull, u2 = top - (unsigned)i, u3 = ((unsigned __int128)1 << 64) + (unsigned)n;
+    __int128 sd = (__int128)ud, s1 = (__int128)u1, s3 = (__int128)u3;
+    dvmix(u1 / ud); dvmix(u1 % ud); dvmix(u2 / ud); dvmix(u2 % ud); dvmix(u3 / ud); dvmix(u3 % ud);
+    dvmix((unsigned __int128)(s1 / sd)); dvmix((unsigned __int128)(s1 % sd));
+    dvmix((unsigned __int128)(-s1 / sd)); dvmix((unsigned __int128)(-s1 % sd));
+    dvmix((unsigned __int128)(s1 / -sd)); dvmix((unsigned __int128)(-s3 % -sd));
+    s += (long)(u1 / ud) + (long)(u2 % ud) + (long)(-s1 / sd);
+  }
   return s;
 }
 int main(int argc, char **argv) {
@@ -557,8 +586,8 @@ int main(int argc, char **argv) {
   if (argc > 1 && argv[1][0] == 'c') return (int)((long)cbench(2000) & 0x7f);
   if (argc > 1 && argv[1][0] == 'B') return bitsneg();
   if (argc > 1 && argv[1][0] == 'X') return ctl(argv[1][1], 3);
-  if (argc > 1 && argv[1][0] == 'J') return (int)(sjs(6) & 0x7f);
-  if (argc > 1 && argv[1][0] == 'V') return (int)(dvs(7) & 0x7f);
+  if (argc > 1 && argv[1][0] == 'J') { long v = sjs(6); say("sjs", (unsigned long)v); say("sjlog", (unsigned long)sjlog); return (int)(v & 0x7f); }
+  if (argc > 1 && argv[1][0] == 'V') { long v = dvs(7); say("dvs", (unsigned long)v); say("dvh", dvh); return (int)(v & 0x7f); }
   if (argc > 1) { trap('x', 0); return trap(argv[1][0], 0); }
   long s = 0;
   s += fib(15);
@@ -587,5 +616,9 @@ int main(int argc, char **argv) {
   s += sjs(6);
   s += dvs(7);
   s += (long)vsum(3, 2, 1.5, 7ll, -3, 0.25, 1000000000000ll, 5, -2.0, -9ll);
+  /* both variadic functions run (the wrong-word controls of va_start's area take the image's first, which may be either),
+     and the sum printed whole, say's code run (review 805's L1) */
+  s += vsecond(2, 5, 9);
+  say("main", (unsigned long)s);
   return (int)((s ^ (s >> 8)) & 0x7f);
 }
