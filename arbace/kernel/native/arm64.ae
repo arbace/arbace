@@ -13,7 +13,7 @@
                                                 *entry-poll* *callable* *pendable* *pending* *steps* *wregs* *f32-nan* *ret-f32*
                                                 *va-store* *bits-sign* *vla-sp* *igoto-cmp* *frame* *slow* *ffree* *fregs* *labels* *tls*
                                                 env-fflags env-round *isa-state* *x87-round* *wstride* wcount-off wconst-all *wcarry*
-                                                *x87-mode* *x87-inexact* *wdiv-sign* *warea*]]
+                                                *x87-mode* *x87-inexact* *wdiv-sign* *warea* *abi-mutants*]]
             [arbace.repr.asm.arm64.enc :as enc]
             [arbace.string :as str]))
 
@@ -95,7 +95,7 @@
 
 (defn- ctx [w] (mem (X 19) (imm (* 8 w))))
 
-(declare fslot! f32-round! D x87-call! area! area-done! limb-mem)
+(declare fslot! f32-round! D x87-call! area! area-done! limb-mem gen-move!)
 
 (defn- wfar!
   "x17 the native area (the context's word 26), moved by x16 when the wide register k's words are past an ldr's reach: the
@@ -129,6 +129,23 @@
             (ins! (list 'ldr (X 0) (mem (X 17) (imm o))))
             (ins! (list 'ldr (X 1) (mem (X 17) (imm (+ o 8)))))
             (ins! (list 'ldr (X 2) (mem (X 17) (imm (+ o (wcount-off)))))))
+          ;; an aggregate's (queue 832, ci's RetM): its bytes copied to the hidden address in slot s, that address the value; a
+          ;; copy the windows do not hold inline is the return's step in this natively called frame (Go's RetM), then the return
+          (and (vector? vslot) (= :m (first vslot)))
+          (let [[_ s size v op] vslot after (label!)]
+            (when-not (:ret-nocopy *abi-mutants*)
+              (binding [n/*slow* (atom nil)]
+                ;; emit --ret-step (a path's control, not a mutant): the copy always the step, so that Go's RetM in a natively
+                ;; called frame runs (the run must stay the evaluator's)
+                (if (:ret-step *abi-mutants*)
+                  (b! (slow-label!))
+                  (let [d (alloc!) src (alloc!)]
+                    (slot-ld! d s) (slot-ld! src v)
+                    (gen-move! {:r d :own true} {:r src :own true} {:c size})))
+                (when-let [sl @n/*slow*]
+                  (b! after) (deflabel! sl) (exit! (new-exit! :step op after)))))
+            (deflabel! after)
+            (slot-ld! 0 s))
           (vector? vslot) (let [d (falloc!)]
                             (fslot! 'ldr d (second vslot))
                             (when *ret-f32* (f32-round! d))
@@ -2018,6 +2035,46 @@
       (release! hp))
     (release! lo) (when hi (release! hi))))
 
+(defn- add-imm!
+  "g = base + off (off >= 0): the immediate, or g the offset first."
+  [g base off]
+  (if (<= off 4095) (ins! (list 'add (X g) (X base) (imm off))) (do (mov-imm! g off) (ins! (list 'add (X g) (X base) (X g))))))
+
+(defn- agg-arg!
+  "An aggregate argument (queue 832, ci's Call: Move of Size bytes from its address, the operand a, into the callee's C frame at
+  t3 + off): gen-move!'s copy, the windows holding both ranges and no backward overlap, else the call's evaluator step at the
+  slow label (nothing changed but the bytes below the C stack's pointer). mut: the controls apply (a parameter's copy, not a
+  variadic argument's)."
+  [a off size t3 mut]
+  (let [m (if mut *abi-mutants* #{})
+        s (alloc!) g (alloc!)
+        off (+ off (if (:agg-off m) 8 0))
+        size (if (:agg-short m) (max 0 (- size 8)) size)]
+    (slot-ld! s (slot-of a))
+    (add-imm! g t3 off)
+    (if (:agg-byref m)
+      (let [hp (host-range! g 8 true)]
+        (ins! (list 'str (X s) (mem (X hp) (imm 0))))
+        (release! hp) (release! g) (release! s))
+      (gen-move! {:r g :own true} {:r s :own true} {:c size}))))
+
+(defn- va-store!
+  "A variadic argument of class i or f (queue 832, ci's writeVarArg: its 8 bytes, a double's bits) at t3 + off, the callee's
+  varargs area's offset off; the window's check, else the slow label."
+  [cls off a t3]
+  (let [g (alloc!)]
+    (add-imm! g t3 off)
+    (let [hp (host-range! g 8 true) r (alloc!)]
+      (release! g)
+      (if (= cls :vf)
+        (let [k (or (get *fregs* a) (refuse "native" nil "the value " a " has no float register"))]
+          (when-not (<= 0 (* 8 k) 32760) (refuse "native" nil "a float slot too far"))
+          (ins! (list 'ldr (X 17) (ctx env-fslots)))
+          (ins! (list 'ldr (X r) (mem (X 17) (imm (* 8 k))))))
+        (slot-ld! r (slot-of a)))
+      (ins! (list 'str (X r) (mem (X hp) (imm 0))))
+      (release! r) (release! hp))))
+
 (defn- direct-call!
   "A native call within the unit (§15) of the function fid, its frame c: the arena's room and the C stack's checked as ci's
   Call checks it, the arguments into the callee's parameter slots (a wide one into its C frame, queue 819), the record at the
@@ -2025,17 +2082,20 @@
   check's failure, the call's evaluator step at slow, nothing changed), the context made the callee's (its wide registers'
   area after its float slots, CR12-P36 (b)), the branch; the callee's return comes back here with the value in x0 (a wide
   one's limbs in x0 and x1, its count in x2)."
-  [{:keys [NI NF NW wstride frame params]} fid res args slow]
+  [{:keys [NI NF NW wstride frame plan va]} fid res args slow]
   (let [t1 (alloc!) t2 (alloc!) t3 (alloc!) back (label!)
-        size (* 8 (+ record-words NI NF (* NW wstride)))]
+        size (* 8 (+ record-words NI NF (* NW wstride)))
+        va (or va 0)
+        vbase (+ (bit-and-not (+ frame 15) 15) (if (:va-skew *abi-mutants*) 8 0))]
     ;; the arena: t1 the callee's top
     (if (<= size 4095) (ins! (list 'add (X t1) (X 27) (imm size))) (do (mov-imm! t1 size) (ins! (list 'add (X t1) (X 27) (X t1)))))
     (ins! (list 'ldr (X t2) (ctx env-arena-lim)))
     (ins! (list 'cmp (X t1) (X t2)))
     (bcond! "hi" slow)
-    ;; the C stack (ci's Call): t3 = (sp - frame - 16) &^ 15, at least the stack's lowest address, below sp
+    ;; the C stack (ci's Call): t3 = (sp - frame - va - 16) &^ 15 (va: a variadic callee's further arguments' area, queue
+    ;; 832), at least the stack's lowest address, below sp
     (ins! (list 'ldr (X t2) (ctx env-sp)))
-    (mov-imm! t3 (+ frame 16))
+    (mov-imm! t3 (+ frame va 16))
     (ins! (list 'subs (X t3) (X t2) (X t3)))
     (bcond! "lo" slow)
     (ins! (list 'and (X t3) (X t3) (imm -16)))
@@ -2044,15 +2104,24 @@
     (bcond! "lo" slow)
     ;; the arguments, the record (above the top: nothing changes until the branch); a float's from the caller's float slots
     ;; (the context's word 25) into the callee's, after its integer slots, rounded to a float for a float parameter
-    (doseq [[a [cls ps f32]] (map vector args params)]
+    ;; (n/call-plan's: queue 832 adds an aggregate's bytes into the C frame, the hidden result's address, a variadic callee's
+    ;; further arguments above its frame)
+    (doseq [[cls ps x a] plan]
       (case cls
         :f (let [d (falloc!)]
              (fslot! 'ldr d (or (get *fregs* a) (refuse "native" nil "the value " a " has no float register")))
-             (when f32 (f32-round! d))
+             (when x (f32-round! d))
              (ins! (list 'str (D d) (mem (X 27) (imm (* 8 (+ record-words NI ps))))))
              (frelease! d))
-        :w (binding [n/*slow* (atom slow)] (wide-arg! a ps f32 t3))
-        (let [r (alloc!)] (slot-ld! r (slot-of a)) (based! 'str r 27 (* 8 (+ record-words ps))) (release! r))))
+        :w (binding [n/*slow* (atom slow)] (wide-arg! a ps x t3))
+        :m (binding [n/*slow* (atom slow)] (agg-arg! a ps x t3 true))
+        :vm (binding [n/*slow* (atom slow)] (agg-arg! a (+ vbase ps) x t3 false))
+        (:vi :vf) (binding [n/*slow* (atom slow)] (va-store! cls (+ vbase ps) a t3))
+        :sret (let [r (alloc!)]
+                (add-imm! r 21 (if (:sret-off *abi-mutants*) 0 x))
+                (based! 'str r 27 (* 8 (+ record-words ps)))
+                (release! r))
+        :i (let [r (alloc!)] (slot-ld! r (slot-of a)) (based! 'str r 27 (* 8 (+ record-words ps))) (release! r))))
     (ins! (list 'ldr (X 17) (ctx env-fslots)))
     (ins! (list 'str (X 17) (mem (X 27) (imm 40))))
     (ins! (list 'ldr (X 17) (ctx env-wslots)))
