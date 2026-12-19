@@ -1298,6 +1298,75 @@ step 4 (2026-10-07); the others came with later work, as each says:
       A form read at `MAX_NEST` prints (`pr-str` holds to about 300,000), so the bound keeps the round trip; the others
       that end the process on a deep input are proposed as after-tag items, one each.
 
+41. **A nesting bound in the printers** (2026-12-19, queue 835, after-tag 64 and 65; branch `pr-bound-835-1219`).
+    Upstream's `pr` and `pprint` recurse once a level of the form, as on the JVM, where a deep form ends in a
+    `StackOverflowError`; compiled into Go the goroutine's stack overflow is fatal (exit 2), so on stage 0 `pr-str` of a
+    list between 300,000 and 400,000 deep, and `pprint` of one between 300,000 and 500,000 deep, ended the process (hand
+    change 40's survey). Forms that deep do not come from the reader since hand change 40, but code builds them.
+    - **`pr`** (`arbace/core_print.ae`): `print-sequential`, through which every collection prints (a list, vector, map
+      or set, a record, a Java list, map or set, a meta's map, a tagged object's map, an atom's), counts its level in
+      the private dynamic var `*print-nest*` (a thread's own binding, bound beside `*print-level*`); past
+      `print-max-nest` (100,000) it throws `print-nest-error`'s `ExceptionInfo`, "Printing nests 100001 deep, past the
+      printer's bound print-max-nest (100000)", its data `{:depth 100001 :max-nest 100000}`, the reader's keys. A form
+      nested at most 100,000 deep prints as before, byte for byte. `pr-str` returns nothing; `pr` to a stream leaves
+      what it wrote before the refusal, as any error while printing does.
+    - **`pprint`** (`arbace/pprint/pprint_base.ae`, `dispatch.ae`): `write-out`, called once for each object written,
+      binds the same `*print-nest*` one deeper, and `level-exceeded`, which every logical block asks before it opens,
+      refuses past `print-max-nest` with the same error, "Pretty printing nests ...". The count is the form's depth, as
+      `pr`'s: a map's entries, which `pprint-map` prints each in a logical block of its own, and the parts of a code
+      form are at their collection's depth whatever blocks print them (`*current-level*`, which counts blocks, would
+      count a map twice). An object `pprint` hands to `pr` (`pprint-simple-default`: a Java list, for one) goes on from
+      its own depth, so `pr` counts it once. The cost is one dynamic binding a level, about 0.8 µs on stage 0 against
+      pprint's 19 µs a level.
+    - **The time per level** (item 65): `pprint` of a list is linear in the depth on stage 0, 1.9 to 2.3 s at 100,000
+      and 5.9 to 6.6 s at 300,000 (cores 0-3, `GOMEMLIMIT` 6 GiB or none). The survey's 2 minutes at 300,000 came from
+      the memory: `pprint`'s goroutine stack holds about 12 KB a level (a peak of 1.4 GB at 100,000, 3.8 GB at 300,000),
+      and every garbage collection scans it whole, so under a memory limit below it the collector runs back to back
+      (`GOMEMLIMIT` 1 GiB: 2.6 s at 100,000, 17 s at 200,000, 30 s at 300,000; 2 GiB: 13 s at 300,000). The bound keeps
+      `pprint` at the depths where it is linear: 100,000 in 2 to 3 s, under a 1 GiB limit too. A form whose lines
+      `pprint` breaks (a map in a map, `(a (a ...))`) writes text that grows with the square of the depth, each line
+      indented to its level (4,000 deep: 8 MB in 12 to 20 s, about 1.5 µs a character, linear in the text): that is
+      `pprint`'s format, unchanged.
+    - **The value** (the user's to rule; this is the recommendation): (a) `print-max-nest` is the readers' bound,
+      100,000, so every form the reader accepts prints: reader syntax never prints deeper than it reads (a `#(` counts
+      two read levels and prints two; a syntax-quoted form's expansion is charged `SQ_LEVELS`, 5, a level and prints at
+      most 4; `#=` and the data readers' functions return any value and are outside the promise). Stage 0's compiled
+      printers print every shape of the test at 100,000 (a list, vector, map, set, a meta's map, a Java list; `pprint` a
+      list, vector, set, and a map inside lists), so the bound is 3 to 4 times below `pr`'s fatal depth (300,000 prints,
+      400,000 dies) and 3 to 5 times below `pprint`'s (300,000 prints, 500,000 dies). Alternatives: (b) twice
+      `MAX_NEST`, room for the forms `#=` and data readers build (`pprint` needs about 2.6 GB of stack at 200,000, and under a
+      memory limit is no longer linear there); (c) no bound of the printer's own, the reader's bound alone (a built form
+      still ends the process).
+    - **Where the number lives** (the user's to rule; recommended): (a) a literal in `core_print.ae`,
+      `test/clojure/print-nest.ae` checking it equals `LispReader/MAX_NEST`: the file then runs on any runtime, stage
+      0's from today's seed among them, whose `LispReader` lacks the field and analyzes
+      `arbace.lang.LispReader/MAX_NEST` as a static method call that throws on every print; so the change was tested
+      there evaluated, as it is. (b) the field itself, one place for the number: a build compiles `arbace.core` with c2j
+      on the program it first builds from the checkout's Java forms (`bin/arbace-go`, the namespaces "prepared" before
+      j2g's second run), whose `LispReader` has the field, and stage 0 never loads `arbace.core` from the checkout
+      (`RT.toolSource` covers the tools only), so it would compile; it can follow the next seed.
+    - **The refusal's kind and wording** (the user's to rule; recommended): (a) an `ExceptionInfo` as the reader's, the
+      same data keys, the message naming the printer ("Printing", "Pretty printing"), the depth and the bound.
+      Alternatives: (b) print `#` past the bound, as `*print-level*` does: no error, but a text that no longer reads
+      back as the form, silently; (c) a `StackOverflowError`, what upstream ends in on the JVM: catchable, but no data
+      and no name for the bound.
+    - **The controls.** `test/clojure/print-nest.ae`, in `bin/arbace-go`'s smoke test (go-smoke), on the built
+      executable (33 checks at its bound of 100,000): `pr-str` prints a list, vector, map and set at the bound byte for
+      byte and refuses each one level past it by name, `pprint` a list, vector and set (a map under a bound of 2,000 or
+      less, its text folded), `pprint`'s code dispatch refuses, a meta's map, an atom's and a Java list count a level (a
+      Java list within `pprint` refused by `pr`), a map inside lists prints at the bound through both, `pprint` takes
+      under a minute at the bound, `*print-level*` cuts as before, a list 1,000,000 deep is refused by both and the
+      process goes on, the bound holds on another thread and prints again after a refusal; and the bound equals
+      `LispReader/MAX_NEST`. An executable without the bound ends at the 1,000,000 case with Go's fatal stack overflow.
+      Where no build may run (the VM of 835), the changed functions were evaluated over stage 0 (`core_print.ae` loaded
+      whole; `pprint`'s `write-out`, `level-exceeded` and `pprint-simple-default`, the latter registered again in both
+      dispatch tables), the bound set to 1,000 (the evaluator's 10,000 calls stop an evaluated printer near 2,000 levels
+      of maps), and judged by the test with its bound from the environment (34 checks there: the map in `pprint` two
+      more, the bound's equality with the field left to a build): the branch passes all 34; the base, stage 0's compiled
+      printers, prints every shape at the bound, refuses none past it, and dies at 1,000,000 (exit 2), at a bound of
+      1,000 and of 100,000; eight mutants (no bound, the bound one too low or never counted, in `pr` and in `pprint`;
+      `pprint-simple-default` not giving `pr` the object's depth; `pprint` counting logical blocks) each fail it.
+
 ## Dialect divergences
 
 Where Arbace behaves differently from upstream Clojure on purpose, beyond the renaming
@@ -1314,6 +1383,9 @@ the runtime-visible renames are listed once, as repr/clojure's mechanical part.
   with an `ExceptionInfo` naming the depth and the bound (`{:depth 100001 :max-nest 100000}`), and a syntax-quoted form
   past 19,998 levels (its expansion counted 5 a level); upstream reads it while the thread's stack lasts, then throws
   `StackOverflowError`.
+- **A form nested past 100,000 levels prints by refusal** (hand change 41): `pr`, `pr-str` and `pprint` refuse it with
+  an `ExceptionInfo` naming the depth and the bound (`{:depth 100001 :max-nest 100000}`); upstream prints it while the
+  thread's stack lasts, then throws `StackOverflowError`.
 - **A multimethod's ambiguity message** (hand change 14) names two classes in the order of
   their names, not of the method table.
 - **`bean`** (hand change 15) ignores explicit `BeanInfo` classes: for `javax.swing.JLabel` it

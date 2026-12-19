@@ -45,29 +45,53 @@
    :added "1.9"}
  *print-namespace-maps* false)
 
+;; queue 835 (after-tag 64; doc/VENDOR-NOTES.md, hand change 41): the printers' nesting bound. Each collection
+;; print-sequential prints (a list, vector, map, set or record, a meta's map, a tagged object's) is one level, counted
+;; per thread in *print-nest*; past print-max-nest the printer refuses with an ExceptionInfo naming the depth and the
+;; bound, where it recursed until Go's stack overflow, which is fatal (on stage 0 between 300,000 and 400,000 levels).
+;; print-max-nest is the readers' bound, arbace.lang.LispReader/MAX_NEST, and reader syntax never prints deeper than it
+;; reads (#= and the data readers' fns aside: they return any value), so every form the reader accepts prints. A
+;; literal, not the field (a decision for the user, hand change 41): this file then runs on any runtime, stage 0's from
+;; the seed among them, whose LispReader lacks the field (there arbace.lang.LispReader/MAX_NEST analyzes as a static
+;; method call that throws); test/clojure/print-nest.ae checks the two are equal. arbace.pprint counts in the same
+;; *print-nest* (pprint_base.ae, write-out and level-exceeded).
+(def ^:private print-max-nest 100000)
+
+(def ^:dynamic ^:private *print-nest* 0)
+
+(defn- print-nest-error
+  "The printers' refusal past their nesting bound (queue 835): what (\"Printing\", \"Pretty printing\") nests depth
+  levels deep."
+  [what depth]
+  (ex-info (str what " nests " depth " deep, past the printer's bound print-max-nest (" print-max-nest ")")
+           {:depth depth :max-nest print-max-nest}))
+
 (defn- print-sequential [^String begin, print-one, ^String sep, ^String end, sequence, ^Writer w]
-  (binding [*print-level* (and (not *print-dup*) *print-level* (dec *print-level*))]
-    (if (and *print-level* (neg? *print-level*))
-      (.write w "#")
-      (do
-        (.write w begin)
-        (when-let [xs (seq sequence)]
-          (if (and (not *print-dup*) *print-length*)
-            (loop [[x & xs] xs
-                   print-length *print-length*]
-              (if (zero? print-length)
-                (.write w "...")
-                (do
-                  (print-one x w)
-                  (when xs
-                    (.write w sep)
-                    (recur xs (dec print-length))))))
-            (loop [[x & xs] xs]
-              (print-one x w)
-              (when xs
-                (.write w sep)
-                (recur xs)))))
-        (.write w end)))))
+  (let [depth (inc (long *print-nest*))]
+    (when (> depth (long print-max-nest)) (throw (print-nest-error "Printing" depth)))
+    (binding [*print-level* (and (not *print-dup*) *print-level* (dec *print-level*))
+              *print-nest* depth]
+      (if (and *print-level* (neg? *print-level*))
+        (.write w "#")
+        (do
+          (.write w begin)
+          (when-let [xs (seq sequence)]
+            (if (and (not *print-dup*) *print-length*)
+              (loop [[x & xs] xs
+                     print-length *print-length*]
+                (if (zero? print-length)
+                  (.write w "...")
+                  (do
+                    (print-one x w)
+                    (when xs
+                      (.write w sep)
+                      (recur xs (dec print-length))))))
+              (loop [[x & xs] xs]
+                (print-one x w)
+                (when xs
+                  (.write w sep)
+                  (recur xs)))))
+          (.write w end))))))
 
 (defn- print-meta [o, ^Writer w]
   (when-let [m (meta o)]

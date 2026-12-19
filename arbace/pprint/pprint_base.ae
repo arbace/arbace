@@ -161,6 +161,12 @@ radix specifier is in the form #XXr where XX is the decimal value of *print-base
        ~@body
        (.ppflush ^PrettyFlush *out*))))
 
+;; queue 835 (after-tag 65; doc/VENDOR-NOTES.md, hand change 41): the printers' nesting bound. write-out counts the
+;; depth of the object it writes in arbace.core's *print-nest*, the count pr keeps (one more than its caller's: the
+;; form's depth, a map's entries and a code form's parts the depth of their collection whatever blocks print them), and
+;; a logical block refuses to open past arbace.core's print-max-nest (level-exceeded), as pr does, where pprint recursed
+;; until Go's fatal stack overflow (on stage 0 between 300,000 and 500,000 levels). An object handed to pr goes on from
+;; its own depth (dispatch.ae, pprint-simple-default).
 ;;;TODO: if pretty print is not set, don't use pr but rather something that respects *print-base*, etc.
 (defn write-out
   "Write an object to *out* subject to the current bindings of the printer control
@@ -185,7 +191,10 @@ Normal library clients should use the standard \"write\" interface. "
         (print "...")
         (do
           (if *current-length* (set! *current-length* (inc *current-length*)))
-          (*print-pprint-dispatch* object))))
+          (push-thread-bindings {#'arbace.core/*print-nest* (inc (long @#'arbace.core/*print-nest*))})
+          (try
+            (*print-pprint-dispatch* object)
+            (finally (pop-thread-bindings))))))
     length-reached))
 
 (defn write
@@ -289,7 +298,11 @@ clojure.pprint.dispatch.clj."
             ;; TODO clean up choices string
             (str "Bad argument: " arg ". It must be one of " choices)))))
 
+;; queue 835: the bound's check, where a logical block opens (write-out, above)
 (defn- level-exceeded []
+  (let [depth (long @#'arbace.core/*print-nest*)]
+    (when (> depth (long @#'arbace.core/print-max-nest))
+      (throw (#'arbace.core/print-nest-error "Pretty printing" depth))))
   (and *print-level* (>= *current-level* *print-level*)))
 
 (defmacro pprint-logical-block
