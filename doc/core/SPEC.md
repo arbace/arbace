@@ -5446,7 +5446,7 @@ nothing. *Recommended: (a).* Built.
   bound in the reader.
 - (c) Attached for corpora the REPL does not load only (Clojure's test suite): the same losses, on a corpus whose 4 files need
   evaluation to read.
-- *Recommended: (a).* Built.
+- *Recommended: (a).* Built. **Ruled (a)** (the user, 2026-12-19, decision 45, with the counts corrected to 41/136 and 225/922).
 
 ### 17.12 The attach layer out of the executables (queue 807)
 
