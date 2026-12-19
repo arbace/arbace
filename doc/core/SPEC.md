@@ -1731,6 +1731,12 @@ no hoisting into statements as Go needs.
   native, §15.5) with the unit's `type.layout`; rustc checks the assertions in the oracle tier.
 - **Bit-fields**: one private integer field per storage unit at the checker's offset, read and written by `#[inline(always)]`
   accessors `get_NAME` and `set_NAME` that mask and sign-extend; unnamed padding explicit `_pad` fields (KDS §4.1).
+- **Anonymous members** (C11 6.7.2.1 p13; K3-S3, queue 816): a struct or union member of no name is a field `__anon_N` (N in
+  order, past any member's own name) of the anonymous type's own `#[repr(C)]` struct or union (`anonN`); a member of it is
+  reached by its path, `s.__anon_0.__anon_1.y`, found from the checker's resolution of the name (a union on the way makes the
+  access unsafe); a bit-field inside is its struct's run with its accessors. In an initializer the anonymous member is the
+  subobject in its place (braced or elided as any member), and a designator naming a member inside goes through it
+  (`.y = 1` is `.__anon_0.__anon_1.y = 1`); a positional element after such a designator is not yet.
 - **Statics**: a file-scope or block-scope static is a Rust `static` when nothing writes it and no address of it is stored where
   it could be written through and its type holds no raw pointer (a Rust `static` must be `Sync`), else `static mut`; a static's
   address is always `&raw mut S` or `&raw const S` (edition 2024 denies a reference to a `static mut`, `static_mut_refs`). An
@@ -2454,3 +2460,8 @@ digest; D7 `__func__` and anonymous members in c2r's core rules; D8 the brief's 
 keep as the declaration's `:c/type-attrs`; packed after `}` stays off the member. The fixture is test/c/run/packed-enum.c (self-
 checking, in the essential check and AOT lists; gcc's run owed to the oracle tier). c2r's layout lines read the checker's
 `:under`, so they follow.
+
+**D7, as built (queue 816):** K3-S2's `__func__` and K3-S3's anonymous members are c2r's core rules (§15.3's bullets), each with
+a fixture in c2r-sample (test/core/kernel/c2r-func.c, c2r-anon.c: run equal to ci's) and a control in c2r-controls (func-name,
+anon-path: refused by the run judge). c2r-sample went from 58 programs (46 equal, 2 both-fault, 1 c2r-address) to 60 (48 equal,
+the same others), no other row moving.

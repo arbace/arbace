@@ -367,8 +367,8 @@
 
 (defn- struct-members
   "A struct's members [{:f FIELD :r TYPE :m MEMBER}] (a struct with bit-fields: its runs and pads too, bit-runs), its repr(C)
-  layout checked against the checker's (§15.3's judge on the unit's type.layout): an unnamed member or another layout is not
-  yet. A struct whose alignment exceeds its fields' (a bit-field's declared type) is #[repr(C, align(A))] (:saligns); one
+  layout checked against the checker's (§15.3's judge on the unit's type.layout): another layout is not yet (an anonymous
+  member a field of its own, anon-names). A struct whose alignment exceeds its fields' (a bit-field's declared type) is #[repr(C, align(A))] (:saligns); one
   aligned under its fields' (gcc's packed and aligned members: strct-pack-2) #[repr(C, packed(A))] (:spacked), each field
   aligned at most A. A trailing array of no size (C's flexible member) or of size 0 is [T; 0] (member-r)."
   [k]
@@ -995,20 +995,47 @@
     ;; C2R_FAULT: the count in bytes, not scaled by the pointee's size
     (if (fault? "ptr-scale") (list 'as (list (first f) (list 'as (:e p) (ty-form {:ptr 'u8})) (nth f 2)) (ty-form (:t p))) f)))
 
+(defn- anon-path
+  "K3-S3: member nm of Rust struct type r reached through its anonymous members (anon-names): [FIELDS R2], FIELDS the anonymous
+  members' fields from r's down, R2 the struct type holding nm; nil when nm is r's own or no anonymous member holds it. The
+  checker resolved the name (its :c.res); this is its path in the printed structs. C2R_FAULT anon-path: the path's last
+  anonymous aggregate's first member of nm's type read in nm's place (the flattening wrong)."
+  [r nm]
+  (let [own? (fn [r] (some #(= nm (:name %)) (:members (get (:recs *p*) (:struct r)))))]
+    (when-not (own? r)
+      (some (fn [{:keys [m] r2 :r :as fld}]
+              (when (and (:anon m) (struct-t? r2))
+                (if (own? r2)
+                  [[fld] r2]
+                  (when-let [[fs r3] (anon-path r2 nm)] [(into [fld] fs) r3]))))
+            (struct-members (:struct r))))))
+
+(defn- dot "Field f of form x: f a symbol, or an anonymous member's path (a vector of fields, anon-path's)." [x f]
+  (if (vector? f) (reduce #(list '. %1 %2) x f) (list '. x f)))
+
 (defn- member-of
-  "A struct member's field: {:f FIELD :t C-TYPE} of the place.member or place.arrow op over Rust struct type r."
+  "A struct member's field: {:f FIELD :t C-TYPE} of the place.member or place.arrow op over Rust struct type r; FIELD a path
+  (a vector, dot's) for a member of an anonymous member (anon-path), :union when a union is on the way."
   [op r]
   (let [a (attrs op)
         nm (or (get-in a [:c.res :name]) (get-in a [:c.res :member :name]) (machine! :shape (str "a member of no name " (pr-str (:c.res a)))))
         _ (when-not (struct-t? r) (machine! :aggregate "a member of no struct"))
+        [via r] (or (anon-path r nm) [[] r])
+        nm (if (and (seq via) (fault? "anon-path"))
+             (let [ms (:members (get (:recs *p*) (:struct r))) mt (:t (first (filter #(= nm (:name %)) ms)))]
+               (or (:name (first (filter #(and (:name %) (not (:bits %)) (= (ct (:t %)) (ct mt))) ms))) nm))
+             nm)
+        pre (mapv :f via)
+        union (boolean (or (:union r) (some #(:union (:r %)) via)))
+        path (fn [f] (if (seq pre) (conj pre f) f))
         b (bit-of (:struct r) nm)]
     (if b
       ;; a bit-field: its run's field, read and written through the accessors
-      {:f (:run b) :t (or (:c.type a) (:t (first (filter #(= nm (:name %)) (:members (get (:recs *p*) (:struct r))))))) :union (:union r)
+      {:f (path (:run b)) :t (or (:c.type a) (:t (first (filter #(= nm (:name %)) (:members (get (:recs *p*) (:struct r))))))) :union union
        :bit (assoc b :get (acc-name (:name r) nm "get") :set (acc-name (:name r) nm "set"))}
       (let [m (or (first (filter #(= nm (:name (:m %))) (struct-members (:struct r)))) (machine! :shape (str "no member " nm)))]
         ;; an array member its field's type (a flexible one's [T; 0], member-r)
-        (cond-> {:f (:f m) :t (or (:c.type a) (:t (:m m))) :union (:union r)} (vector? (:r m)) (assoc :r (:r m)))))))
+        (cond-> {:f (path (:f m)) :t (or (:c.type a) (:t (:m m))) :union union} (vector? (:r m)) (assoc :r (:r m)))))))
 
 (defn- place-r "A place's Rust type: its C type's, or the pointee's where the unit gives the place no C type." [p]
   (or (:r p) (if (:t p) (rtype (:t p)) (machine! :shape "a place of no type"))))
@@ -1105,8 +1132,8 @@
                          mr (or (:r bit) mr)]
                      ;; a union's member: an unsafe read (a write too, one block an access)
                      (if (:p v)
-                       (cond-> (dissoc (assoc v :p (list '. (get (:alias @*f*) (:p v) (:p v)) f) :t t :r mr) :sbase :bit) union (assoc :unsafe true) bit (assoc :bit bit))
-                       (let [m (cond-> {:p (list '. (:e v) f) :t t :r mr :fx (:fx v) :rvalue true :unsafe union} bit (assoc :bit bit))]
+                       (cond-> (dissoc (assoc v :p (dot (get (:alias @*f*) (:p v) (:p v)) f) :t t :r mr) :sbase :bit) union (assoc :unsafe true) bit (assoc :bit bit))
+                       (let [m (cond-> {:p (dot (:e v) f) :t t :r mr :fx (:fx v) :rvalue true :unsafe union} bit (assoc :bit bit))]
                          ;; a value's member no place op consumes (`({ ..; t; }).x - 1`: cstruct loads it nowhere): read
                          (if (some place-cons (get *cons* (first (results op))))
                            m
@@ -1120,12 +1147,14 @@
                                     (when-not (ptr-t? (:t v)) (machine! :pointer "an arrow of no pointer"))
                                     (let [r (:ptr (:t v))
                                           _ (when-not (struct-t? r) (machine! :aggregate "a member of no struct"))
+                                          ;; K3-S3: a member of an anonymous member through its path (anon-path)
+                                          [via r] (or (anon-path r nm) [[] r])
                                           m (or (first (filter #(= nm (:name (:m %))) (struct-members (:struct r)))) (machine! :shape (str "no member " nm)))]
-                                      {:e (in-unsafe (list '. (list '* (:e v)) (:f m))) :t (:r m) :fx (:fx v)}))
+                                      {:e (in-unsafe (dot (list '* (:e v)) (if (seq via) (conj (mapv :f via) (:f m)) (:f m)))) :t (:r m) :fx (:fx v)}))
                                   v (butlast names))]
                     (when-not (ptr-t? (:t v)) (machine! :pointer "an arrow of no pointer"))
                     (let [{:keys [f t bit] mr :r} (member-of op (:ptr (:t v)))]  ; through the pointer: unsafe already
-                      (cond-> {:p (list '. (list '* (:e v)) f) :t t :r (or (:r bit) mr) :fx (:fx v) :unsafe true} bit (assoc :bit bit))))
+                      (cond-> {:p (dot (list '* (:e v)) f) :t t :r (or (:r bit) mr) :fx (:fx v) :unsafe true} bit (assoc :bit bit))))
     (machine! :shape (str "no place " (oname op)))))
 
 (defn- read-place [p]
@@ -2290,6 +2319,18 @@
       (when (some #(nil? (:name %)) ms) (machine! :aggregate "an initializer of an anonymous member"))
       ms)))
 
+(defn- anon-desig
+  "K3-S3: a member designator d of struct or union type u as a path of member names through its anonymous members (anon-names:
+  `.b` of b in one is `.__anon_N.b`), [d] for u's own."
+  [u d]
+  (let [ms (init-subs u)]
+    (if (or (not (string? d)) (some #(= d (:name %)) ms))
+      [d]
+      (or (some (fn [m] (when (:anon m)
+                          (let [p (anon-desig (:t m) d)] (when (or (> (count p) 1) (some #(= d (:name %)) (init-subs (:t m)))) (into [(:name m)] p)))))
+                ms)
+          [d]))))
+
 (defn- idx-range [d]
   (cond (integer? d) [d d] (and (vector? d) (= :range (first d))) [(nth d 1) (nth d 2)] :else (machine! :shape (str "an index designator " (pr-str d)))))
 
@@ -2333,9 +2374,10 @@
   (let [u (vec-arr (ct t)) d (first path)
         ps (cond (nil? cur) {} (:agg cur) (:agg cur) :else (machine! :aggregate "a designator into a value"))]
     (case (:k u)
-      (:struct :union) (let [m (or (and (string? d) (first (filter #(= d (:name %)) (init-subs u)))) (machine! :shape (str "no member " d " to designate")))
+      (:struct :union) (let [[d & more] (concat (anon-desig u d) (rest path)) ; K3-S3: through an anonymous member
+                             m (or (and (string? d) (first (filter #(= d (:name %)) (init-subs u)))) (machine! :shape (str "no member " d " to designate")))
                              ps (if (= :union (:k u)) (union-keep ps d) ps)]
-                         {:agg (sub-put ps d (:t m) (rest path) v (:bits m))})
+                         {:agg (sub-put ps d (:t m) more v (:bits m))})
       :array (let [[lo hi] (idx-range d)]
                (when (and (> (long hi) (long lo)) (fx-in? v)) (machine! :aggregate "a range designator's value with effects"))
                {:agg (reduce (fn [ps j] (sub-put ps j (:of u) (rest path) v false)) ps (range lo (inc (long hi))))})
@@ -2369,8 +2411,13 @@
             (empty? els) [{:agg ps} els]
             (:desig e) (if-not braced
                          [{:agg ps} els]
-                         (let [[d & more] (:desig e)
-                               _ (when-not (string? d) (machine! :shape "an index designator of a struct"))
+                         (let [[d0 & more0] (:desig e)
+                               _ (when-not (string? d0) (machine! :shape "an index designator of a struct"))
+                               ;; K3-S3: a member of an anonymous member designated through it (anon-desig); what follows it
+                               ;; positionally (its next subobject inside the anonymous member, C11 6.7.9 p17) is not yet
+                               [d & more] (concat (anon-desig u d0) more0)
+                               _ (when (and (not= d d0) (next els) (seq (nnext els)) (not (:desig (first (nnext els)))))
+                                   (machine! :aggregate "a positional initializer after a designator into an anonymous member"))
                                j (idx d) m (nth subs j)
                                ps (if union? (union-keep ps d) ps)]
                            (recur (nnext els) (inc (long j)) (sub-put ps d (:t m) more (second els) (:bits m)))))
@@ -3103,9 +3150,21 @@
             (recur (conj seen x) (concat (rest todo) (get edges x))))
         (filterv #(seen [:f (:name %)]) fns)))))
 
+(defn- anon-names
+  "K3-S3 (K3-D7 (a)): a record whose anonymous members (C11 6.7.2.1 p13: a struct or union member of no name, its members the
+  containing record's) are named `__anon_N` in order (N past any member's own name), marked :anon: a field of the anonymous
+  type's own struct, its members reached through it (anon-path), an initializer's subobject in its place."
+  [rec]
+  (if-not (and (map? rec) (some #(and (nil? (:name %)) (not (:bits %))) (:members rec)))
+    rec
+    (let [taken (set (keep :name (:members rec)))
+          n (atom 0)
+          nm! (fn [] (loop [] (let [b (str "__anon_" @n)] (swap! n inc) (if (contains? taken b) (recur) b))))]
+      (assoc rec :members (mapv #(if (and (nil? (:name %)) (not (:bits %))) (assoc % :name (nm!) :anon true) %) (:members rec))))))
+
 (defn- units-of [unit]
   (let [forms (:forms unit)
-        recs (into {} (for [[_ o] (k/all-ops forms) :when (= "type.layout" (oname o)) :let [a (attrs o)]] [(:c.key a) (:c.rec a)]))
+        recs (into {} (for [[_ o] (k/all-ops forms) :when (= "type.layout" (oname o)) :let [a (attrs o)]] [(:c.key a) (anon-names (:c.rec a))]))
         tus (filter #(and (k/op? %) (= "unit.tu" (oname %))) forms)
         fns (vec (for [t tus [_ o] (k/all-ops [t]) :when (= "unit.defn" (oname o))] (fn-info o)))
         ;; the file-scope objects the unit defines (an extern declaration of none is libc's data)
