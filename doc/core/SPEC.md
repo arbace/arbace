@@ -3914,7 +3914,9 @@ refused, where b136791a0's judge took it for the same). Its `.ae` writer
   directory.
 - **The verbs** (`arbace.attach.go`):
   - `:read` reads one package or one program: `{:package | :path, :with :dir :goroot :goos :goarch :full}`.
-    - `:package` is an import path of the standard library: the loader's mode `:packages`, in GOROOT/src.
+    - `:package` is an import path of the standard library: the loader's mode `:packages`, in GOROOT/src. A pattern (`...`,
+      `std`, `cmd`, `all`) is refused before any read (`{:class :request}`, 789's review, L3); before, the loader read every
+      package it matched and the count refused them after (std: 379 packages, 159 s).
     - `:path` is a Go file read as a program: mode `:files`, as `bin/repr-go` reads $GOROOT/test's programs.
       - `:with` names the program's other files, relative to the file's directory, as a test's action line names them
         (cmplxdivide.go's `// run cmplxdivide1.go`; gocmp's rule, `go-with` in the check).
@@ -3939,12 +3941,17 @@ refused, where b136791a0's judge took it for the same). Its `.ae` writer
 - **CR10-A15 (a):** the forms are read back, so their maps are the reader's (a go/package form's `:config`, and the metadata:
   `:line` and `:column`, `:go/comments`, `:go/pos` and the rest of mode `:full`). The judge's `.ae` text is the forms printed
   with their metadata, one form a line, after `go-sorted` (haskell-sorted's walk; CR10-P3 (b), CR10-G5).
-  - The control `go canon-removed`: with the sort undone, 10 of 15 samples are refused, because the `.ae` texts differ.
-  - The forms hold no double, so the judge's controls change sample 1's value 5 ways of the 6, each refused.
+  - The control `go canon-removed`: with the sort undone, 10 of 15 samples are refused, because the `.ae` texts differ (since
+    789's review, 11 of 17).
+  - The judge's controls change sample 1's value each way that applies, each refused. Sample 1 was unicode/utf8, which holds
+    no double, so they ran 5 ways of the 6. The claim that Go's forms hold no double was wrong (789's review, L1): math holds
+    200 and math/cmplx 33, the checker's constant values. Since the review, sample 1 is math/cmplx (`:full`), and all 6 ways
+    run, the double's among them.
 - **The samples** (`attach check`, 2026-12-19 01:56:27-01:59:01 UTC, 166 judged, 0 failed; 145 before):
-  - std packages: unicode/utf8 (`:full` and `:lines`), strconv (`:full`, five files), errors (`:lines`), and container/list
+  - std packages: math/cmplx (`:full`, its forms with doubles, since 789's review), unicode/utf8 (`:full` and `:lines`), strconv (`:full`, five files), errors (`:lines`), and container/list
     (`:full`) for linux/arm64;
-  - a package the loader finds nothing of (thrown both ways);
+  - a package the loader finds nothing of (thrown both ways), and since 789's review a pattern, unicode/... (refused both
+    ways before any read);
   - $GOROOT/test's programs, read from GOROOT/test unless said:
     - helloworld.go (`:full` and `:lines`);
     - cmplxdivide.go `:with ["cmplxdivide1.go"]` (mode `:lines`; its `:full` forms are the largest);
@@ -4019,22 +4026,81 @@ refused, where b136791a0's judge took it for the same). Its `.ae` writer
     pinned tree lists test's and std's 2086 items, status 0 (01:55:05-01:55:07).
   - A list of two Go reads that throw (01:55:07-01:55:09): `BOUND go allthrow` and `NOTHING JUDGED`, status 1.
   - `bin/core-kernel attach embedded` (01:55:09-01:56:15): PASS, 226 embedded namespaces, 214 loaded with them, none a crop
-    path.
+    path. For Go it shows only that the attach layer stays out of the base (789's review, L4, below).
   - `bin/core-kernel attach program go DIR` (01:56:15-01:56:26) copies the 5 files of `arbace_crop_paths` the server loads
     (arbace/attach.ae, arbace/attach/server.ae, arbace/attach/go.ae, arbace/kernel.ae, arbace/kernel/enc.ae), each under Go's
     sources. repr/go is the base's.
 - **The key** (CR10-A28 (a), CR10-G6): crop-sources' `:go` is arbace/repr/go.ae, arbace/repr/go/ and arbace/attach/go.ae, with
-  `server-sources`.
-  - These are repr/go's reader as an input: its loader, native dump, raw forms, annotator and public read, converter, layout
-    and printer. No tamago/ path is among them.
+  `server-sources`. Since 789's review (M2) it also names the checkout's other sources that shape the forms: goi's checker
+  (arbace/go/check.ae and arbace/go/check/), the loader's arbace/box/plan.ae, the dumper's Go forms
+  (go/arbace/repr/go/godump.ae and godump/) and gc's syntax driver (go/arbace/repr/go/gcsyntax.ae and gcsyntax/).
+  - The first three are repr/go's reader as an input: its loader, native dump, raw forms, annotator and public read,
+    converter, layout and printer. No tamago/ path is among them.
+  - arbace/box/plan.ae is on CLAUDE.md's entangled list. The loader requires it, and load.ae loads the checkout's copy when it
+    differs from the embedded one. Naming it in the key adds no code dependency: no code of attach's calls it.
   - The base embeds repr/go, so `attach program go` copies none of it. The program's own copies are the attach layer's.
   - A control on a copy of the sources (2026-12-19, during the first linux-errtest run, 01:05:39-01:11:59 UTC):
     - the copy's key equals the checkout's;
     - an edit to a tamago/goroot file leaves the key as it is;
     - an edit to arbace/repr/go/annotate.ae moves it, and a further edit to arbace/repr/go/load.ae moves it again.
-  - What the key does not cover: goi's checker (arbace/go/check) and the dumper's and go/parser's compiled code. Those are the
-    base's and keyed by it. The Go tree a read loads is a request's `:goroot`, data outside the checkout at its pins.
-  - Go's key at this tree: 753479cf7941b60b4f72d4982d713d8eb5b855db2e68cb5fcdafed3bd3847252.
+  - What the key does not cover (789's review, M2), each code that can change the forms:
+    - go/parser, go/ast, go/token and the standard library packages the dumper imports: tamago/goroot's forms, compiled into
+      the base through goi's table, or interpreted from ARBACE_PATH on an executable whose table lacks them;
+    - gc's syntax, go/arbace/repr/go/internal/syntax (tamago/cmd's renamed copy, kept equal to it by bin/generated-check),
+      which gcsyntax calls for the error forms' words;
+    - goi's interpreter and runtime (arbace/go/ but the checker: arbace.go.repl and what it loads), which runs the dumper and
+      gcsyntax where the executable's table does not list them compiled;
+    - the base's runtime and compiled code (jrt, the language), which every crop's forms rest on.
+    The first two are the box's trees, which the key does not name (CR10-G1); they move to golang/std and cmd with the
+    box's resolution after the re-seed. The Go tree a read loads is a request's `:goroot`, data outside the checkout at its
+    pins.
+  - The compiled program's store is looked up by the crop's key alone (`attach_build`, `attach_path`), for every crop, so a
+    change to the base that the key does not name leaves `attach path go` on the program built before it. That is the attach
+    layer's, not Go's, and is with main.
+  - Go's key at 300a229a1: 753479cf7941b60b4f72d4982d713d8eb5b855db2e68cb5fcdafed3bd3847252; at this tree, below.
+- **Fixed (review 789):** Each finding failed first at 300a229a1 and passes after (2026-12-19, stage 0, GOMAXPROCS=4;
+  logs in the worktree's .tmp/789r/).
+  - **M1, Go's thrown reads checked by name.** `corpus` now checks each thrown read of a crop that has `thrown-records`
+    (Go's: `go-thrown-records`, from test/repr/go/native-check-results.edn's `:raw-only` rows of amd64, test and
+    linux-errtest) by its id and message. The message must be exactly `attach go: KEY: the conversion failed: MESSAGE`, the
+    record's. A thrown read with no row, or with another message, prints `UNRECORDED` by name, and the run fails. The count bound
+    of test/core/attach-thrown.edn stays. A sampled run therefore allows only its own sample's recorded reads.
+    - The reviewer's bound.list (helloworld.go, codegen/fuse.go from its own directory, no/such/pkg, tagged linux-errtest):
+      at 300a229a1 two THROWN, status 0 (02:18:26); after, both `UNRECORDED` ("no recorded failure of ..."), status 1
+      (02:24:23).
+    - An id that names a recorded row while the read throws another message (linux-errtest/blank1.go reading fuse.go): status
+      0 before, `UNRECORDED` with the record's message after, status 1.
+    - blank1.go itself, a recorded row: thrown and accepted, status 0, both ways and attached alone.
+    - This holds whether or not queue 812's repr/go fixes make fuse.go and the missing package read: a throw is accepted only
+      as a recorded row.
+  - **M2, Go's key widened** (above, "The key"). The control, on a copy of the sources with one comment appended to each
+    file in turn: at 300a229a1 the key stayed 753479cf... for arbace/go/check.ae, arbace/go/check/infer.ae,
+    arbace/box/plan.ae, go/arbace/repr/go/gcsyntax.ae, gcsyntax/errors.ae and godump/dump.ae; after, it moves at each of
+    the six. An edit to tamago/goroot/go/go/parser.ae or go/arbace/repr/go/internal/syntax.ae still leaves it unmoved, as the
+    key's list of what it does not cover says. The core-attach step's inputs already hold these paths (`:tools`' arbace/,
+    `:repr-go`'s go/arbace/repr/). The store's lookup by the crop key alone (`attach_build`, `attach_path`) is left as it is,
+    with main.
+  - **L1, a sample with doubles.** math/cmplx (`:full`, 60 forms, 33 doubles) is Go's sample 1. `go judge controls` now
+    changes its value 6 ways of 6, the double's sign flipped among them (`"double bits"`), each refused.
+  - **L2, no GOROOT/test is not a pass.** The program samples are listed whether GOROOT/test is there or not, and `go request
+    keys` no longer passes a clause whose sample is missing. A new row, `go tree`, checks the samples' Go tree against both
+    pins (go-tree-check!, as the corpora do: VERSION and src/ against seed/goroot.sha256, test/ against
+    seed/goroot-test.sha256). With ARBACE_GOROOT a tree of VERSION and src/ alone: at 300a229a1 every Go row passed
+    (`go request keys` said "(no GOROOT/test here)"); after, `go request keys` fails naming five clauses false, and `go tree`
+    fails ("has none of test").
+  - **L3, a pattern refused before any read.** A `:package` holding `...`, or `std`, `cmd` or `all`, is refused
+    (`{:class :request}`). At 300a229a1 `unicode/...` was refused after reading 3 packages (3.2 s) and `std` after 379
+    (159.4 s); after, in 10 ms and 0 ms. unicode/... is a sample, refused both ways, and `go request keys` checks it.
+  - **L4, what `attach embedded` covers for Go.** It shows that no namespace of `arbace_crop_paths` is in the embedded set's
+    load closure, so for Go only that arbace/attach/go.ae and the rest of the attach layer stay out of the base. It does not
+    show that the base's embedded repr/go is the code Go's key names. On stage 0, RT.toolSource loads the checkout's
+    arbace/repr/ and arbace/go/ wherever they differ from the embedded copies, load.ae loads the checkout's arbace/box/plan.ae,
+    and gcsyntax is interpreted from ARBACE_PATH when its compiled Revision differs, so the reads are the checkout's. Whether
+    the compiled program does the same is for the main host's `attach build go` (below). No cheap check of it was added.
+  - **After the fixes:** `attach check` 169 judged, 0 failed (02:26:01-02:28:31, 150 s); go:std every 10th both ways 38 the
+    same (02:28:31-02:31:01; in process 45.2 s, attached 62.8 s); go:linux-errtest every 10th both ways, 66 reads: 59 the same
+    (6 error forms), 7 thrown both ways alike, each its recorded row, none `UNRECORDED` (02:31:01-02:32:23). Go's key at this
+    tree: 76f02be4b3202674ddf8cafba86d29b1bb692b735e3f6ecbfe81461071515d95.
 - **Owed, the main host's:**
   - `bin/heavy-lock bin/core-kernel attach build go`. Check that the program lists the dumper and go/parser in goi's table, as
     stage 0 does; one that did not would load tamago/goroot's forms from ARBACE_PATH.
@@ -4383,7 +4449,8 @@ writes files and exits. Its work, `read-corpus`, `read-job` and `checked`, is pr
 **DECISION CR10-G3: a conversion that fails** (linux-errtest's 64 programs: the converter refuses a program whose type errors
 leave an annotation missing, and the helper's conversion fails alike).
 - (a) **Thrown** (`{:class :reader}`, the message the converter's), counted and bounded per corpus. The bound is test/core/attach-thrown.edn's
-  64, which equals the record's `:raw-only`, matched file by file.
+  64, which equals the record's `:raw-only`. Since 789's review (M1) each thrown read is also checked against the record's row
+  by its id and message, so a sampled run allows only its own sample's recorded reads.
 - (b) A value, `(go/error :convert MESSAGE)`: the reader's own failure becomes a value a client might take for the program's.
 - *Recommended: (a).* Built.
 
@@ -4403,7 +4470,8 @@ leave an annotation missing, and the helper's conversion fails alike).
 
 **DECISION CR10-G6: Go's key.**
 - (a) **repr/go's sources as the reader's input**: arbace/repr/go.ae, arbace/repr/go/ and arbace/attach/go.ae, with
-  `server-sources`. A repr/go edit moves Go's key. The program copies none of them (the base embeds them), and no tamago/ path is
+  `server-sources`, and (789's review, M2) the checkout's other sources that shape the forms: goi's checker, the loader's
+  arbace.box.plan, the dumper's Go forms and gc's syntax driver. A repr/go edit moves Go's key. The program copies none of them (the base embeds them), and no tamago/ path is
   among them (CR10-G1).
 - (b) The tamago/ trees the reader loads when goi's table lacks the dumper: those are the box's, moving after the re-seed.
 - *Recommended: (a).* Built.
