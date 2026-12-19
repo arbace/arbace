@@ -4808,8 +4808,9 @@ refused, where b136791a0's judge took it for the same). Its `.ae` writer
 
 Queue 793 asked first whether attachment means anything for the REPL's own language. **It does not** (CR10-CL1 (a)): Clojure
 is read in the REPL's process by design, and every verb refuses it by name. The evidence (2026-12-19, stage 0, this VM;
-`.tmp/793/probe.ae`: each file's forms read in process twice, under `user` and under another namespace, and its forms through
-CR6's `encode` and `decode`):
+a probe, not kept: each `.clj`, `.cljc` and `.ae` file's forms read in process by `read` with `{:read-cond :allow}` from a
+line-numbering reader, twice, `*ns*` bound to `user` and to another namespace, the two compared by `=`; the first through CR6's
+`encode` and `decode`, compared by `=` and by their metadata, a regex pattern by its text):
 
 | corpus | files | not read in a fresh process | read otherwise under another `*ns*` | through CR6: no encoding | read | encode + decode |
 |---|---:|---:|---:|---:|---:|---:|
