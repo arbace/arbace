@@ -1658,7 +1658,8 @@ unchanged. The rungs, top down:
   function's or a program's several causes the first in one precedence, c2r's `refusal-order`: unraised, setjmp, asm, a frame
   builtin, a wide type, a VLA, va, a nested function's frame, an escape (c2r-escape, §15.3), never by the causes' or the
   functions' names, 768b's L1):
-  `core.form` (unraised), `mach.asm` with a non-empty template or an asm goto (an empty one, an optimization barrier, prints as
+  `core.form` (unraised), `mach.asm` with a non-empty template or an asm goto in `main` or in a function K3-S6's C shim
+  cannot take (§15.12: naming another of the unit's functions or a file-scope object; an empty one, an optimization barrier, prints as
   nothing since queue 767: the refinement §14.6 names; ci's builder's lower-asm makes one with an output, `"=` or `"+`, its
   operands' C statements within a small grammar (each input's and output place's effect once, a tied output its input's
   value), the unit's operations after it, so c2r prints those and a dropped output place with an effect as its address, its
@@ -2524,5 +2525,22 @@ struct resolved through the first: refused by the run judge).
   the print judge's names). The `[T; 0]` of an extern array is in the TU as the kernel holds it, which the judge's crate
   replaces by the definition's path: no run reaches it at check time (the round trip prints it; rustc's the oracle tier's).
 - **S4 (K3-D4 (a)):** §15.3's `__builtin_constant_p` bullet; R8 there.
+- **S6 (K3-D3 (a)), asm on the ladder:** a function holding an asm statement that runs an instruction (census's `:asm`, not
+  every one a barrier) is C's: printed by repr/c into a C shim TU beside the Rust (`pN/shim.c`, arbace.kernel.c2r's
+  `shim-text`) and called from the Rust through its wrapper `c2r_asm_NAME`, of external linkage (`T c2r_asm_NAME(PARAMS) {
+  return NAME(ARGS); }`), declared in the Rust's `unsafe extern "C"` block; its rung **C** (the functions' column `NAME:C`),
+  its class `c2r-asm` counted as the C share, never a refusal. The shim holds the unit's directives and declarations (a
+  system header's include kept, a local header's forms spliced in its include's place, so the shim reads alone), no function
+  and no object of the unit's but the shimmed ones as written (a header's inline one too) and their wrappers. **Built as
+  recommended, not ruled:** a function is shimmed when its body calls none of the unit's functions but another shimmed one
+  (in C, within the shim), names no function by address and no file-scope object, is not variadic and is not `main`; any
+  other stays refused `c2r-asm` (its objects would need the Rust's statics exported to C: K4's, or S6's next step). The
+  wrapper, not a rename, keeps the C text as written (a static inline function of a header stays one). **The judge:** the
+  shim is linked beside the Rust's lowered program in ci's batch (bin/lib/core/c2r's `ci.list`), its run judged against
+  ci's run of the C as §15.5's route; ci runs only the asm lower-asm makes C (an empty template, x87's `fsqrt` and
+  `fpatan`), so a fixture's asm is those, the kernel's (cr reads, `native_save_fl`) the oracle tier's: gcc on the shim,
+  rustc on the Rust, linked. Fixture test/core/kernel/c2r-asm-shim.c with its header c2r-asm-shim.h (an own asm, a header's
+  inline asm, a shimmed function calling another, callers in Rust); control asm-shim-args (the wrapper's arguments
+  reversed: the run).
 - **Left of S1:** the attributes of K3-BRIEF §4 (`section`, `used`, `weak`, `alias`, `noreturn`, the inline ones); the TU as a
   crate of its own with the demo's panic handler (today the TU is a module, its crate's root another's).

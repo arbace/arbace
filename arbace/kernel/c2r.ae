@@ -123,7 +123,8 @@
             [arbace.repr.rust.native :as rnat]
             [arbace.repr.rust.convert :as rcv]
             [arbace.repr.rust.write :as rwr]
-            [arbace.walk :as walk])
+            [arbace.walk :as walk]
+            [arbace.repr.c.print :as cp])
   (:import (java.util HashMap)))
 
 (set! *warn-on-reflection* true)
@@ -1506,7 +1507,8 @@
       (call-value* op args a e cname ft))))
 
 (defn- call-value* [op args a e cname ft]
-  (let [
+  (let [;; K3-S6: a shimmed function's call its C wrapper's, an extern
+        cname (get (:shims *p*) cname cname)
         own (contains? (:defined *p*) cname)
         ;; a function of no prototype: its arguments as promoted, the extern block's parameters their types
         noproto (and (false? (:proto ft)) (empty? (:params ft)) (seq args) (not own))
@@ -3685,6 +3687,16 @@
         ext-fns (if shape (set (for [f all-fns :when (= :x (:linkage f))] (:name f))) #{})
         fns (reachable fns facts tus (when shape (vec (concat [[:f "main"]] (map #(vector :f %) (sort ext-fns)) (map #(vector :v %) (sort ext-vars))))))
         defined (set (map :name all-fns))
+        ;; K3-S6 (K3-D3 (a)): a function holding an asm statement that runs an instruction is C's, printed by repr/c into a shim
+        ;; TU beside the Rust (shim-text) and called through its external wrapper c2r_asm_NAME, counted as the C share (rung :C,
+        ;; class c2r-asm), never a refusal; when its body calls none of the unit's functions but another such, names no function
+        ;; by address and no file-scope object (else the refusal it was, c2r-asm)
+        shims (loop [c (set (for [f fns :let [fc (crung (:name f))]
+                                  :when (and fc (contains? (:machine fc) :asm) (not (barrier-asms? (:op f))) (not= "main" (:name f))
+                                             (not (:variadic (:t f))) (empty? (fn-refs (:op f))) (empty? (obj-refs (:op f))))]
+                              (:name f)))]
+                (let [c2 (set (filter (fn [n] (every? #(or (c %) (not (contains? defined %))) (:callees (crung n)))) c))]
+                  (if (= c c2) (into {} (for [n (sort c)] [n (str "c2r_asm_" n)])) (recur c2))))
         rname (into {} (for [n (concat defined (keys vars))] [n (if (= n "main") 'main (rust-name n))]))
         ;; GNU's nested functions (§15.3): their captured objects statics of the module, each named by its owner
         nf (nested-frames tus all-fns facts)
@@ -3740,7 +3752,7 @@
         externs (atom {})
         statics (atom (vec (sort ext-vars)))
         rt (atom #{})]
-    (binding [*p* {:recs recs :tdnames tdnames :shape shape :ext-vars ext-vars :uchar uchar :no-builtin no-builtin :defined defined :rname rname :externs externs :vars vars :statics statics :rt rt
+    (binding [*p* {:recs recs :tdnames tdnames :shape shape :shims shims :ext-vars ext-vars :uchar uchar :no-builtin no-builtin :defined defined :rname rname :externs externs :vars vars :statics statics :rt rt
                    :snames (atom {}) :smembers (atom {}) :smut (into (static-muts unit) ext-vars) :taken (atom #{}) :bstatics (atom []) :strs (atom [])
                    :sbits (atom {}) :saligns (atom {}) :spacked (atom {}) :vtypes (atom {}) :vops (atom {})
                    :va-names (va-names unit)
@@ -3753,6 +3765,7 @@
                                                                                  (barrier-asms? (:op f)) (disj :asm)
                                                                                  (alloca-only? (:op f)) (disj :frame-builtin)))))]
                              [f (cond
+                                  (contains? shims (:name f)) {:rung :C :shim true :class "c2r-asm" :why (str "a C shim's, " (get shims (:name f)))}
                                   (nil? fc) {:rung :D :why "not in the census"}
                                   (and cr (not= :D (:rung cr))) cr
                                   ;; §15.2's D: census's causes, or labels whose regions cross (the printer's :dispatch); a
@@ -3851,7 +3864,7 @@
                             (if (vector? b)
                               (let [[_ et us] b] (list 'rs/static y [et (count us)] (mapv #(lit-form % et) us)))
                               (list 'rs/static y [(symbol "u8") (count b)] (list '* (list :bytes b))))))
-            why (into (sorted-map) (for [[f r] results :when (not (:fname r))]
+            why (into (sorted-map) (for [[f r] results :when (not (or (:fname r) (:shim r)))]
                                      [(:name f) [(or (:class r) (str (name (:rung r)) (when (:not-yet r) ", not yet"))) (:why r)]]))
             why (if (map? sforms) (assoc why "(statics)" ["S, not yet" (:static-why sforms)]) why)
             why (if (map? tforms) (assoc why "(structs)" ["S, not yet" (:struct-why tforms)]) why)
@@ -3887,6 +3900,7 @@
          ;; K3-S1: the records printed, by their C content (c-sig), for the names judge of a program of two units
          :snames (into {} (for [[k nm] @(:snames *p*)] [(c-sig k) (str nm)]))
          :exports (into ext-vars (filter printed ext-fns))
+         :shims shims
          :rungs rungs :why why :vset v-set
          :census (into {} (for [f fns] [(:name f) (:rung (crung (:name f)))]))
          :reached (mapv :name fns)
@@ -3918,6 +3932,39 @@
           [:differs (str "line " (inc i) ": " (get a i) " | " (get b i))])))
     (catch Throwable e [:error (str (.getName (class e)) ": " (.getMessage e))])))
 
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; K3-S6: the C shim
+
+(defn shim-text
+  "K3-S6 (K3-D3 (a), SPEC §15.12): the C shim TU of a program's shimmed functions (translate-program's :shims, {C name
+  wrapper}), printed by repr/c (print-unit) from the reads' forms: each unit's directives and declarations (a system header's
+  include kept, a local header's forms spliced in its place, so the shim reads alone; its types), no other function and no
+  object (a shimmed function names none), its shimmed functions as written (a header's inline one too), and each one's
+  wrapper: `T c2r_asm_NAME(PARAMS) { return NAME(ARGS); }`, of external linkage, the symbol the Rust's extern block declares.
+  nil when there is none.
+  C2R_FAULT asm-shim-args: the wrapper's arguments reversed."
+  [reads shims]
+  (when (seq shims)
+    (let [all (for [rd reads :when rd f (concat (:forms rd) (mapcat :forms (vals (:units rd))))] f)
+          defn-of (fn [n] (first (filter #(and (seq? %) (= 'c/defn (first %)) (= n (str (second %)))) all)))
+          ;; a local header's forms spliced in its include's place (the shim is printed and read elsewhere), a system one's kept
+          splice (fn splice [rd fs]
+                   (mapcat (fn [f]
+                             (let [u (when (and (seq? f) (= 'c/include (first f))) (get (:units rd) (str (nth f 3 nil))))]
+                               (if (and u (not (:system u))) (splice rd (:forms u)) [f])))
+                           fs))
+          own (for [rd reads :when rd f (splice rd (:forms rd))
+                    :when (or (not (seq? f)) (not (#{'c/defn 'c/var} (first f))) (and (= 'c/defn (first f)) (contains? shims (str (second f)))))]
+                f)
+          wraps (for [[n w] (sort shims) :let [d (defn-of n)] :when d]
+                  (let [[_ nm ps] d
+                        args (vec (remove #(= 'void %) ps))
+                        args (if (fault? "asm-shim-args") (vec (reverse args)) args)
+                        call (apply list (symbol n) (map #(with-meta % nil) args))
+                        void? (= 'void (:tag (meta ps)))]
+                    (list 'c/defn (with-meta (symbol w) (dissoc (meta nm) :static :inline :line)) ps (if void? call (list 'return call)))))]
+      (str "/* K3-S6's C shim (arbace.kernel.c2r's shim-text): printed by repr/c */\n" (cp/print-unit (concat own wraps))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the sample
@@ -3972,6 +4019,7 @@
      :rungs (merge (pre (:rungs r1)) (:rungs r2)) :why (merge (pre (:why r1)) (:why r2))
      :vset (into (set (map #(str "tu/" %) (:vset r1))) (:vset r2))
      :census (merge (pre (:census r1)) (:census r2))
+     :shims (merge (:shims r2) (:shims r1))
      :reached (vec (concat (map #(str "tu/" %) (:reached r1)) (:reached r2)))
      :unsafe (+ (long (:unsafe r1 0)) (long (:unsafe r2 0))) :raw (+ (long (:raw r1 0)) (long (:raw r2 0)))
      :names-bad bad}))
@@ -4040,6 +4088,9 @@
                                                      g (gaps text)]
                                                  (.mkdirs d)
                                                  (spit (java.io.File. d "c.nodes") (link-text lib (if tu2 [(:unit tu) (:unit tu2)] [(:unit tu)])))
+                                                 ;; K3-S6: the C shim, linked beside the Rust's lowered program by the judge
+                                                 (let [sf (java.io.File. d "shim.c")]
+                                                   (if-let [st (shim-text [(:read tu) (:read tu2)] (:shims r))] (spit sf st) (.delete sf)))
                                                  (spit f text)
                                                  ["ok" (get sv :S 0) (get sv :V 0) (count reached) (:unsafe r) (:raw r)
                                                   (cond (not= text text2) "differs"
