@@ -892,6 +892,14 @@
           (vswap! gl (fn [m] (-> m (update :n inc) (assoc-in [:consts k] n))))
           n))))
 
+(def ^:dynamic *fault*
+  "queue 828: a fault planted in codegen for c2r-controls (bin/lib/core/c2r's rf-* faults; arbace.rust.back.check/emit-mono binds
+  it from RF_FAULTS for the one program named), else nil: rf-static-first, a symbol's first static kept (a foreign item's
+  declaration over the crate's definition, after-tag 51); rf-export-internal, a no_mangle static internal (after-tag 52)"
+  nil)
+
+(defn- static-fault? [nm] (= *fault* nm))
+
 (defn module-extras
   "The globals' and declarations' forms of a module codegen made."
   [gl]
@@ -1007,13 +1015,21 @@
                                                             (and (> i start) (not= (nth sinit i) (nth sinit (dec i)))) (recur (inc i) i (conj out (run1 start i)))
                                                             :else (recur (inc i) start out)))))
                                            run (fn [from to] (let [rs (runs from to)] (if (= 1 (count rs)) (first rs) (into [:runs] rs))))
-                                           relocs (sort-by first (:relocs a))]
-                                       (when-not (get-in @gl [:statics sy])
+                                           relocs (sort-by first (:relocs a))
+                                           ;; queue 828 (after-tag 52): a static an extern indicator names (no_mangle) external,
+                                           ;; as rustc's codegen_static links an exported item; the crate's others internal
+                                           lk (if (and (:export a) (not (static-fault? "rf-export-internal"))) [] [:linkage :internal])]
+                                       ;; queue 828 (after-tag 51): a symbol's definition wins over the declaration a foreign item
+                                       ;; made of it first (the crate's `#[no_mangle] pub static mut X` and an extern block's
+                                       ;; `static mut X`: rustc's predefined global, which the foreign item's get_static finds)
+                                       (when-not (and (get-in @gl [:statics sy])
+                                                      (or (not (contains? (:static-decls @gl) sy)) (static-fault? "rf-static-first")))
+                                         (vswap! gl update :static-decls disj sy)
                                          ;; (a placeholder first: a static whose pointers lead back to it)
-                                         (vswap! gl assoc-in [:statics sy] (list 'llvm/global sy (list 'array n 'i8) 'zeroinitializer :linkage :internal :align (:align a)))
+                                         (vswap! gl assoc-in [:statics sy] (apply list 'llvm/global sy (list 'array n 'i8) 'zeroinitializer (concat lk [:align (:align a)])))
                                          (if (and (empty? relocs) (not= :runs (first (run 0 n))))
                                            (vswap! gl assoc-in [:statics sy]
-                                                   (list 'llvm/global sy (list 'array n 'i8) (second (run 0 n)) :linkage :internal :constant (not (:mutable a)) :align (:align a)))
+                                                   (apply list 'llvm/global sy (list 'array n 'i8) (second (run 0 n)) (concat lk [:constant (not (:mutable a)) :align (:align a)])))
                                            ;; RF17: a static holding pointers (`static GREETING: &str = "hi"`): codegen_static's
                                            ;; const_alloc_to_llvm, the bytes between the relocations and each pointer the
                                            ;; allocation it points at, a packed struct
@@ -1030,14 +1046,15 @@
                                                      ;; (queue 566: one pointer alone is that value, const_alloc_to_llvm's single chunk:
                                                      ;; `_rust_extern_with_linkage_getrandom = internal global ptr @getrandom`)
                                                      (if (and (= 1 (count segs)) (= :ptr (first (first segs))))
-                                                       (list 'llvm/global sy 'ptr (second (first vals))
-                                                             :linkage :internal :constant (not (:mutable a)) :align (:align a))
-                                                       (list 'llvm/global sy (apply list 'packed tys) (apply list 'packed vals)
-                                                             :linkage :internal :constant (not (:mutable a)) :align (:align a)))))))))
+                                                       (apply list 'llvm/global sy 'ptr (second (first vals))
+                                                              (concat lk [:constant (not (:mutable a)) :align (:align a)]))
+                                                       (apply list 'llvm/global sy (apply list 'packed tys) (apply list 'packed vals)
+                                                              (concat lk [:constant (not (:mutable a)) :align (:align a)])))))))))
                                    ;; RF13: another crate's static (std's WHITESPACE_MAP) declared external, as rustc's codegen unit
                                    ;; declares it; (queue 566: a foreign static with a linkage, `@getrandom = extern_weak global i8`,
                                    ;; as check_and_apply_linkage declares it)
                                    (when-not (or (:bytes a) (get-in @gl [:statics sy]))
+                                     (vswap! gl update :static-decls (fnil conj #{}) sy)
                                      (vswap! gl assoc-in [:statics sy]
                                              (if (= "extern_weak" (:linkage a))
                                                (list 'llvm/global sy 'i8 :linkage :extern_weak)
@@ -3171,6 +3188,9 @@
           (let [nm (if (zero? b) "start" (str "bb" b))]
             (llbb! b)
             (emit! nm '(unreachable)))))
+      ;; queue 828 (after-tag 51): the statics this body carries as roots (build-run's :root allocations: the crate's no_mangle
+      ;; statics, as rustc's collector roots them), defined whether or not a body names them, after the body's own uses
+      (doseq [[id a] (:alloc-data body) :when (:root a)] (alloc-sym! id))
       (let [params (if (:track-caller body) (conj params ['ptr (list :align 8) (symbol "%_loc")]) params)
             params (if (:c-variadic body) (conj params '&) params)
             params (if (indirect? (first lay)) (into [['ptr (list :sret (list 'array (:size (first lay)) 'i8)) (list :align (:align (first lay))) (symbol "%_0")]] params) params)

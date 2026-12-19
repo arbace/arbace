@@ -2522,13 +2522,16 @@ struct resolved through the first: refused by the run judge).
 - **D2 (a), the judge of the shape:** a TU fixture `X.c` with a hosted harness `X.main.c` beside it (main, the objects and
   functions the TU declares and does not define, its calls of the TU's functions through their declarations). ci runs the two
   units linked (`link-text` of both); c2r prints each in the TU shape, the harness the crate's root and the TU its module `tu`,
-  and §15.5's route runs the crate against ci's run. **The judge's crate links the units by path, not by symbol (decision
+  and §15.5's route runs the crate against ci's run. **The judge's crate linked the units by path, not by symbol (decision
   49, ruled (the user, 2026-12-19): "Confirm"):** a name one
-  unit declares and the other defines is the other's item by `use` (`use tu::tu_sum;`, `use super::table;`), and a type both
-  define (the same C content: the names judge below) is the root's, because rust-front's codegen neither joins a foreign
-  declaration to the crate's own definition of its symbol (the first one met is kept: a `static mut` the harness defines
-  under `no_mangle` is declared external and reads as address 0) nor emits a `no_mangle` static reached only through another
-  unit's declaration (rustc's collector roots it). That is rust-front's, for main's queue; the TU as the kernel holds it, its
+  unit declares and the other defines was the other's item by `use` (`use tu::tu_sum;`, `use super::table;`), and a type both
+  define (the same C content: the names judge below) is the root's, because rust-front's codegen neither joined a foreign
+  declaration to the crate's own definition of its symbol (the first one met was kept: a `static mut` the harness defines
+  under `no_mangle` was declared external and read as address 0) nor emitted a `no_mangle` static reached only through another
+  unit's declaration (rustc's collector roots it). **Queue 828 retires that workaround (§15.14; awaiting the user's word,
+  decision 49 stays the user's ruling until then):** rust-front's codegen now does both (after-tags 51 and 52), so each unit's
+  undefined names are in its own extern block and link by symbol to the other's `#[unsafe(no_mangle)] pub` items, as ci and
+  the kernel link them; the shared types alone stay the root's by `use`. The TU as the kernel holds it, its
   extern block whole and its types its own, is printed beside (`pN.tu.rs`), round-tripped by repr/rust, and compiled only by
   rustc in the oracle tier.
 - **The names judge:** a record both units define with the same C content (c-sig: tag, or kind and members, nested records by
@@ -2549,8 +2552,8 @@ struct resolved through the first: refused by the run judge).
   function pointer), c2r-tu-object.c (an extern struct object read and written, the TU's external object the harness writes,
   a division through the kernel profile). **Controls:** tu-roots (its external objects no roots: the TU's table of
   function pointers unprinted; the symbol judge refuses it first since 817's review, the front the harness's use after) and tu-key-name (the checker's key's name, L6's before:
-  the print judge's names). The `[T; 0]` of an extern array is in the TU as the kernel holds it, which the judge's crate
-  replaces by the definition's path: no run reaches it at check time (the round trip prints it; rustc's the oracle tier's).
+  the print judge's names). The `[T; 0]` of an extern array is in the TU's extern block, linked by symbol to the harness's
+  definition since queue 828 (c2r-tu-array.c's run reaches it; before, the judge's crate replaced it by the definition's path).
 - **S4 (K3-D4 (a)):** §15.3's `__builtin_constant_p` bullet; R8 there.
 - **S6 (K3-D3 (a)), asm on the ladder:** a function holding an asm statement that runs an instruction (census's `:asm`, not
   every one a barrier) is C's: printed by repr/c into a C shim TU beside the Rust, one a unit (`pN/shim.c`, a pair's TU's
@@ -2682,3 +2685,58 @@ by their reasons); torture-execute raised whole (1532 programs) ok 1376 → 1434
 990413-2's shimmed `sqrtl`), not yet 61 → 61, `c2r-va` 5 → 6 (stdarg-1 and -2 in from `c2r-wide`, pr64979 out), `c2r-vla` 8
 → 9, error 2 → 0 (ieee/fp-cmp-8l translated, 921017-1 refused `c2r-vla`), each of the 58 programs that moved to translated
 judged equal to ci's run.
+
+### 15.14 rust-front's statics across units (queue 828, after-tags 51 and 52)
+
+Each taken on its recommended option, for the user to confirm (none is ruled). rust-front's codegen (arbace/rust/back/codegen.ae's
+`alloc-sym!`) kept the first static it met for a symbol, gave every static `internal` linkage, emitted only the statics a body
+named, and build-run found a static by its name alone (`fix-static`; mono's `:statics` keyed by name, the last of a name
+kept). So a crate of two units linked by symbol read address 0: the harness's extern `tu_total` declared and never joined to
+the TU's definition (c2r-tu-object.c), a static named only in another's initializer `external global [0 x i8]` (817's review
+t4, `int *tu_px = &tu_x;`, and s1b), the kernel's `LIST_HEAD` self-reference and ops tables likewise; and two modules'
+`STR_0` became one symbol holding the first one's bytes.
+
+1. **828-D1, a symbol's definition wins over its declarations.** A static of the crate's extern block (`unsafe extern "C" {
+   static mut X: T; }`) is a declaration (`@X = external global [0 x i8]`), never defined from another static's value found by
+   its name; the crate's definition of the same symbol replaces that declaration whenever codegen meets it (rustc predefines
+   every static of the unit before any body, and a foreign item's `get_static` finds that global by its symbol). Options: (a)
+   this, in codegen, by symbol; (b) build-run resolving a foreign item to the crate's definition of its link name before
+   codegen (one place, but a second resolution beside codegen's, which meets the same symbol from std's bodies too); (c) keep
+   the first static met and keep linking by path (decision 49). *Recommended and taken: (a).* Control `rf-static-first` (the
+   first one kept: c2r-tu-object.c's `tu_total` declared, the run faults at address 0).
+2. **828-D2, every `no_mangle` static a root.** With no record (c2r's route, build-run's record-less run), every static of the
+   crate an extern indicator names (`no_mangle`, `export_name`: mono's `extern-indicator?`, as rustc's collector roots it) is
+   laid out from its own value (the run's CTFE of its body, `:static-value`) into the allocations of the crate's last body
+   (`*root-statics*`, marked `:root`), and codegen defines each after that body, so after every body has named what it names
+   (a foreign declaration of a root's symbol met first, D1's case). Options: (a) this; (b) a module-level form of roots
+   (`mir/roots`) codegen reads apart from the bodies (cleaner, but a second path through `alloc-sym!`, which lives inside a
+   body's codegen); (c) roots in a run with a record too (the record's statics carry no value for a static no body names: no
+   CTFE there). *Recommended and taken: (a)*, with no record only; a record's run keeps rustc's record as before (proposed
+   after-tag: a `no_mangle` static no body names, against rustc's IR on the main host).
+3. **828-D3, external linkage.** A static an extern indicator names is emitted `@X = global` (or `constant`), not `internal`,
+   as rustc's codegen_static links an exported item; the crate's other statics stay `internal`. With no record only (mono's
+   `:static-defs` carry `:export`); a record's run unchanged. Control `rf-export-internal` (every no_mangle static internal:
+   the run equal, the link judge refuses it).
+4. **828-D4, a static by its def path.** A built body carries each static allocation's def path (`:alloc-statics`, as
+   def_path_str writes it: `tu::tu_x`), a static's value's relocation carries it (`:path`), and build-run finds the static by
+   it before its name (mono's `:static-defs`: every static by its path, marked `:export` or `:extern-block`); an allocation's
+   text keeps its name as before (rustc's dump prints `static: tu::tu_x`: changing the text, which the rust crop's records
+   would see, is left to a round that reruns them). Options: (a) this side map; (b) the text's name the def path (closer to
+   rustc's dump, but every record's MIR text judged again); (c) names kept, a crate with two statics of one name refused.
+   *Recommended and taken: (a).*
+5. **828-D5, the link judge.** One module's run cannot see a symbol's linkage, so a new judge reads rust-front's module: each
+   `#[unsafe(no_mangle)]` static of the printed crate is a definition of external linkage in `pN.ours.ll` (bin/lib/core/c2r's
+   `c2r_link_bad`), checked after a run that passes or is classed (equal, both-fault, address); a failure is the row's
+   `run=link` (the summary's "differing or refused", the corpus judge's `c2r-front`), its evidence the statics (`tu_x internal
+   global`, `tu_seen declared only`, `tu_ops absent`). Options: (a) this; (b) a C shim of the fixture reading the Rust's static
+   by symbol, the run then seeing it (S6 refuses a shim naming an object today); (c) the symbol judge's (M4), which reads the
+   printed text only and cannot see codegen. *Recommended and taken: (a).*
+6. **The judge's crate links by symbol** (§15.12's D2): translate-pair's `use`-path imports removed; decision 49's workaround
+   retired, awaiting the user's word. Fixtures (test/core/kernel, each with its `.main.c`): c2r-tu-addr.c (817's review t4, its
+   run2/judge/p3/p3.ours.ll:19-20 shape: a static reached only through another's initializer), c2r-tu-hidden.c (s1b: a const
+   external object, an internal static whose address an external one holds, written through it), c2r-tu-listhead.c
+   (`LIST_HEAD`'s self-reference, an ops table of static functions behind an external pointer, a `no_mangle` static only the
+   harness names, the harness's counter the TU declares). Each faults at address 0 at 0376489d1 (c2r-tu-object.c too, linked
+   by symbol) and runs equal to ci at queue 828. The controls `rf-static-first` and `rf-export-internal` are rust-front's: the
+   fixture raised unfaulted, the fault planted in codegen for that program alone (`RF_FAULTS=pK=NAME`, read by
+   arbace.rust.back.check's `emit-mono`).

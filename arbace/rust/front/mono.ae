@@ -3882,6 +3882,19 @@
           statics (into {} (for [d (c/defs) :when (str/starts-with? (str (:kind d)) "Static")]
                              [(str (second (:data d))) (try-fact #(hash-map :symbol (instance-symbol {:def (:id d) :args []})
                                                                             :def (str "DefId(0:" (rustc-def-index (:id d)) " ~ " (def-path-text (:id d)) ")")))]))
+          ;; queue 828 (after-tags 51, 52): every static of the crate by its def path (`tu::tu_x`; :statics keys by name alone,
+          ;; the last of a name kept), each marked :export when an extern indicator names it (no_mangle, export_name: rustc's
+          ;; collector roots it, codegen gives it external linkage) and :extern-block for an extern block's (no initializer)
+          static-defs (into {} (for [d (c/defs) :when (str/starts-with? (str (:kind d)) "Static")
+                                     :let [e (try (let [dt (str "DefId(0:" (rustc-def-index (:id d)) " ~ " (def-path-text (:id d)) ")")]
+                                                    ;; (the path as build-run reads it from :def, the crate's segment dropped)
+                                                    [(second (re-find #" ~ [^:]+::(.*)\)$" dt))
+                                                     (cond-> {:symbol (instance-symbol {:def (:id d) :args []}) :def dt}
+                                                       (nil? (:expr (:node d))) (assoc :extern-block true)
+                                                       (and (:expr (:node d)) (extern-indicator? (:names (attrs-of (:id d))))) (assoc :export true))])
+                                                  (catch Throwable _ nil))]
+                                     :when (first e)]
+                                 e))
           eh (some #(when ((:names (attrs-of (:id %))) "lang:EhPersonality") (:id %)) fn-defs)
           langsyms (into {} (for [ln lang-names
                                   :let [d (if (= ln "eh_personality") (or eh (when-not no-std? (c/lang ln))) (c/lang ln))]
@@ -3905,7 +3918,7 @@
        :instances (into {} (for [k items :when (and (vector? k) (item-body k))] [(by-def k) [(get by-def* (first k)) (second k)]]))
        :ext-items (vec (for [x ext-items] (assoc x :symbol (try-fact #(instance-symbol x)))))
        :rec-items rec-items
-       :callees callees :fsyms fsyms :statics statics :langsyms langsyms :vtables vtables :entry entry
+       :callees callees :fsyms fsyms :statics statics :static-defs static-defs :langsyms langsyms :vtables vtables :entry entry
        ;; queue 464: the local closures' upvars and kinds by their types' texts, for the native library instances at a closure
        ;; type (build-run binds them around core-facts and the instances' layouts)
        :closure-upvars upvars :closure-kinds @*closure-kinds* :coroutine-layouts colayouts
