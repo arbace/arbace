@@ -1626,7 +1626,8 @@ check time.
   are its `unsafe extern "C"` block (an object `static mut`, an array of no size `[T; 0]`, indexed through its address as a
   flexible member is). Its `c2r_rt` is the **kernel profile**: no libc, so what C as ci runs it signals (SIGFPE, SIGSEGV) and
   `__builtin_trap`/`__builtin_abort` are `panic!()`, the crate's handler (the demo's, which calls the kernel's `panic()`); an
-  `alloca` or a variable length array needs a heap the profile has not (refused, `c2r-vla`; the kernel builds with `-Wvla`).
+  `alloca` or a variable length array needs a heap the profile has not (refused `c2r-vla` in the function using one, its
+  reason naming the construct, 817's review M3; the kernel builds with `-Wvla`; a one-dimensional VLA parameter needs none).
   A TU is printed as a module (`mod tu`) of its crate's root, which holds the crate's attributes and panic handler.
 
 ### 15.2 The tiers and the ladder
@@ -1830,12 +1831,22 @@ no hoisting into statements as Go needs.
   the lowest. `__builtin_convertvector` is not printed: repr/c's reader refuses its type argument under gnu23 (a fixture's line, round 8) and no program of the corpora uses it. No SIMD intrinsic, no
   `core::simd`: the route runs the helpers as it runs any loop. Fixture: test/core/kernel/c2r-vectors.c.
 - **`__builtin_constant_p` and `__builtin_object_size`** (K3-S4, K3-D4 (a), queue 817): the checker's fold, the constant
-  printed and the operand never evaluated. `__builtin_constant_p` is 1 only when its operand has the checker's constant value
-  (an integer constant expression, and the folds gcc's front end makes too, `1 ? 2 : x`), else 0; ci's builder answers the
-  same. **R8, a class for the oracle tier:** where gcc's inlining at `-Os` folds an inlined argument (`static inline int
-  f(int n) { return __builtin_constant_p(n) ? .. : ..; }` called with 3) gcc answers 1 and ci and c2r 0; the kernel's two arms
-  agree by contract, so only code size differs, and a program whose output shows it is classed so against gcc's run, never
-  against ci's. `__builtin_object_size` as ci's builder answers with FORTIFY off (KDS §4.7): `(size_t)-1` for types 0 and 1,
+  printed and the operand never evaluated. `__builtin_constant_p` is gcc 15.2's `fold_builtin_constant_p` at `-O0`
+  (gcc/builtins.cc:9145-9187; **decision 51, ruled (the user, 2026-12-19): "Refine as gcc folds"**, refining K3-D4 (a)): 1
+  when its operand has the checker's constant value (an integer, floating or null-pointer constant, the folds gcc's front end
+  makes too, `1 ? 2 : x`; lines 9152-9155), and 1 for a string literal's address after STRIP_NOPS (`"abc"`, `&"abc"[0]`,
+  either converted to a pointer type, or outermost to an integer of a pointer's width: lines 9156-9163; arbace.c.check's
+  `string-address?`); else 0 (a pointer expression past it, `"abc" + 1` and `&"abc"[1]`, another object's address, a side
+  effect, an aggregate: lines 9172-9178; what gcc leaves for later is 0 at `-O0`). ci's builder takes the checker's value,
+  so ci and c2r answer alike; the kernel's trace_puts and trace_printk choose their arm by a string literal this way. ci's
+  test test/c/run/constant-p-string.c checks itself. Wide strings and a string's offset or conversion to an integer inside
+  another conversion are 0 here (gcc: 1 for a wide string), outside the kernel's use. **R8, a class for the oracle tier, for
+  what only gcc's optimizer folds** (817's review, L7): at `-O1` and above gcc folds every operand inlining or constant
+  propagation proves constant (an inlined argument, `static inline int f(int n) { return __builtin_constant_p(n) ? .. : ..;
+  }` called with 3; a local whose value is known, a `static const` object, `x + 1` of a known x), where ci and c2r answer 0;
+  the kernel's two arms agree by contract, so only code size differs, and a program whose output shows it is classed so
+  against gcc's run, never against ci's. For c2r-constant-p.c gcc at `-O2`/`-Os` is expected (worked out by the review,
+  not run) to print `not 1 1 1`, `ilog2 12 3 12 calls 0`, `pick 103 105` and the objsize line of FORTIFY's class. `__builtin_object_size` as ci's builder answers with FORTIFY off (KDS §4.7): `(size_t)-1` for types 0 and 1,
   0 for 2 and 3, `__builtin_dynamic_object_size` -1 (gcc at `-O2` computes the size of a known object: that difference is
   ci's, the same class's). Fixture test/core/kernel/c2r-constant-p.c; the control constant-p-zero (always 0, D4 (b): the
   run).
@@ -2498,15 +2509,18 @@ struct resolved through the first: refused by the run judge).
 **D1, D2 and L6's rest, as built (queue 817; built as recommended, not ruled beyond K3-D1..D8):**
 - **L6's rest:** an untagged record takes the name of the typedef naming it (`typedef struct {..} T` is `T`, its anonymous
   members' types `T__anon_0`); one a named member holds its container's and the member's (`struct {..} pos;` in `dev`:
-  `dev__pos`); one no typedef or member holds (`struct {..} x;`, a cast's) takes `anon_` and 8 hex digits of a
-  hash of its C content (kind, members' names, types and widths, a member's record by its own name): mechanical, the same in
-  every unit, never the checker's key. Chosen over the declarator's name, which a record of several declarators (or none, a
-  cast's) does not have once.
+  `dev__pos`); one no typedef or member holds (`struct {..} x;`, a cast's) takes `anon_` and 8 hex digits of the sha-256 of
+  its C content (kind, members' names, qualifiers, types and widths, a member's record by its own name, its packing and
+  alignment; 817's review L2: no longer Java's 32-bit hash): mechanical, the same in every unit, never the checker's key.
+  Chosen over the declarator's name, which a record of several declarators (or none, a cast's) does not have once. A C tag
+  keeps its name: a generated name never takes another record's tag (L1); two records of one generated name still take `_`
+  by the order c2r registers them (the names judge refuses a cross-unit mismatch, never silent).
 - **D1 (a):** the TU shape, §15.1's bullet.
 - **D2 (a), the judge of the shape:** a TU fixture `X.c` with a hosted harness `X.main.c` beside it (main, the objects and
   functions the TU declares and does not define, its calls of the TU's functions through their declarations). ci runs the two
   units linked (`link-text` of both); c2r prints each in the TU shape, the harness the crate's root and the TU its module `tu`,
-  and §15.5's route runs the crate against ci's run. **The judge's crate links the units by path, not by symbol:** a name one
+  and §15.5's route runs the crate against ci's run. **The judge's crate links the units by path, not by symbol (decision
+  49, ruled (the user, 2026-12-19): "Confirm"):** a name one
   unit declares and the other defines is the other's item by `use` (`use tu::tu_sum;`, `use super::table;`), and a type both
   define (the same C content: the names judge below) is the root's, because rust-front's codegen neither joins a foreign
   declaration to the crate's own definition of its symbol (the first one met is kept: a `static mut` the harness defines
@@ -2515,32 +2529,51 @@ struct resolved through the first: refused by the run judge).
   extern block whole and its types its own, is printed beside (`pN.tu.rs`), round-tripped by repr/rust, and compiled only by
   rustc in the oracle tier.
 - **The names judge:** a record both units define with the same C content (c-sig: tag, or kind and members, nested records by
-  their content) is printed under the same Rust name in both, else the row's print judge refuses it (`det=names ...`).
+  their content, packing and alignment) is printed under the same Rust name in both, else the row's print judge refuses it
+  (`det=names ...`).
+- **The symbol judge (817's review, M4):** path linking hides the TU's external interface, so the TU as the kernel holds it
+  (`pN.tu.rs`'s forms) is compared with its C unit's external definitions: its top-level `#[unsafe(no_mangle)] pub` statics
+  and functions, with the external functions its C shim holds, against the unit's definitions of external linkage, by name
+  and kind (object or function); a difference refuses the row in the print judge (`det=symbols [:missing [:fn tu_mean]]`).
+  Control tu-nomangle (the TU's external items without `no_mangle`). The summary counts the names or symbols judge failing.
+- **Two alternatives not taken (L8):** a `const` external object is `static mut` (sound: another unit may declare it without
+  `const`), not `pub static` (read only, as gcc's .rodata; writing one is undefined in C); `__builtin_unreachable` is
+  `panic!()` in the kernel profile (§15.3 musl's abort hosted), not `core::hint::unreachable_unchecked()` (gcc's meaning:
+  undefined if reached), the checked choice while K3 runs.
 - **Fixtures** (test/core/kernel, each with its `.main.c`): c2r-tu-array.c (an extern array of no size, an extern object, a
   typedef'd struct the harness shares after a struct of its own, so the checker's keys differ), c2r-tu-initcall.c (an
   external array of function pointers the harness walks to its null, static functions reached only through it, a static of a
   function pointer), c2r-tu-object.c (an extern struct object read and written, the TU's external object the harness writes,
   a division through the kernel profile). **Controls:** tu-roots (its external objects no roots: the TU's table of
-  function pointers unprinted, the front refuses the harness's use) and tu-key-name (the checker's key's name, L6's before:
+  function pointers unprinted; the symbol judge refuses it first since 817's review, the front the harness's use after) and tu-key-name (the checker's key's name, L6's before:
   the print judge's names). The `[T; 0]` of an extern array is in the TU as the kernel holds it, which the judge's crate
   replaces by the definition's path: no run reaches it at check time (the round trip prints it; rustc's the oracle tier's).
 - **S4 (K3-D4 (a)):** §15.3's `__builtin_constant_p` bullet; R8 there.
 - **S6 (K3-D3 (a)), asm on the ladder:** a function holding an asm statement that runs an instruction (census's `:asm`, not
-  every one a barrier) is C's: printed by repr/c into a C shim TU beside the Rust (`pN/shim.c`, arbace.kernel.c2r's
-  `shim-text`) and called from the Rust through its wrapper `c2r_asm_NAME`, of external linkage (`T c2r_asm_NAME(PARAMS) {
-  return NAME(ARGS); }`), declared in the Rust's `unsafe extern "C"` block; its rung **C** (the functions' column `NAME:C`),
-  its class `c2r-asm` counted as the C share, never a refusal. The shim holds the unit's directives and declarations (a
+  every one a barrier) is C's: printed by repr/c into a C shim TU beside the Rust, one a unit (`pN/shim.c`, a pair's TU's
+  `pN/shim.tu.c`; arbace.kernel.c2r's `shim-text`), and called from the Rust through its wrapper `c2r_asm_U_NAME`, U 8 hex
+  digits of the sha-256 of the unit's path (817's review, H1: two units' static functions of one name, and a header's inline
+  one shimmed in every TU that reaches it, never one symbol), of external linkage (`T c2r_asm_U_NAME(PARAMS) { return
+  NAME(ARGS); }`), declared in the Rust's `unsafe extern "C"` block; an external function its own C symbol, no wrapper, the
+  shim keeping it external and the other unit linking it by symbol, never by path (M1). Its rung **C** (the functions'
+  column `NAME:C`, the `rust=` column S/V/U/D/C/refused and the summary's "C N", L3), its class `c2r-asm` counted as the C
+  share, never a refusal. The shim holds the unit's directives and declarations (a
   system header's include kept, a local header's forms spliced in its include's place, so the shim reads alone), no function
   and no object of the unit's but the shimmed ones as written (a header's inline one too) and their wrappers. **Built as
   recommended, not ruled:** a function is shimmed when its body calls none of the unit's functions but another shimmed one
-  (in C, within the shim), names no function by address and no file-scope object, is not variadic and is not `main`; any
-  other stays refused `c2r-asm` (its objects would need the Rust's statics exported to C: K4's, or S6's next step). The
+  (in C, within the shim), names no function by address and no file-scope object, is not variadic, takes no aggregate by
+  value (the route's extern ABI lowers such a call SysV's way while ci passes the struct: 817's review M6, the ABI main's)
+  and is not `main`, and no function or object initializer of the unit takes its address (a Rust pointer would name no
+  Rust function: M2); any other stays refused `c2r-asm`, its reason naming the condition (`asm, no C shim: it calls plain,
+  the unit's, not shimmed`; L5, fixture c2r-asm-refusals.c) (its objects would need the Rust's statics exported to C: K4's,
+  or S6's next step). The
   wrapper, not a rename, keeps the C text as written (a static inline function of a header stays one). **The judge:** the
   shim is linked beside the Rust's lowered program in ci's batch (bin/lib/core/c2r's `ci.list`), its run judged against
   ci's run of the C as §15.5's route; ci runs only the asm lower-asm makes C (an empty template, x87's `fsqrt` and
   `fpatan`), so a fixture's asm is those, the kernel's (cr reads, `native_save_fl`) the oracle tier's: gcc on the shim,
   rustc on the Rust, linked. Fixture test/core/kernel/c2r-asm-shim.c with its header c2r-asm-shim.h (an own asm, a header's
-  inline asm, a shimmed function calling another, callers in Rust); control asm-shim-args (the wrapper's arguments
-  reversed: the run).
+  inline asm, a shimmed function calling another, callers in Rust) and c2r-tu-shim.c with its .main.c (each unit's static
+  `sq`, ci's `104.000 6.000 5.000`; the TU's external `tu_sq` called from the harness); controls asm-shim-args (the
+  wrapper's arguments reversed: the run) and asm-unqualified (the wrapper named by the function alone: the run).
 - **Left of S1:** the attributes of K3-BRIEF §4 (`section`, `used`, `weak`, `alias`, `noreturn`, the inline ones); the TU as a
   crate of its own with the demo's panic handler (today the TU is a module, its crate's root another's).

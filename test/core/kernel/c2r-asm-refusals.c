@@ -1,0 +1,62 @@
+/* K3's c2r, the C shim's conditions (queue 817's review, L5, M2 and M6; doc/core/SPEC.md §15.12): each function below holds an
+   asm statement a C shim cannot take, so each stays refused c2r-asm, its reason naming the condition: a call of a function of
+   the unit not shimmed (calls_plain), its address taken (taken: by main's pointer), a function named by address (names_fn), a
+   file-scope object named (names_obj), variadic (vararg), an aggregate parameter by value (by_value: the route's extern ABI);
+   main holding one. Expected: refused c2r-asm. Arbace's own, EPL-1.0. */
+#include <stdarg.h>
+#include <stdio.h>
+
+struct pt { double x, y; };
+static double g = 2.0;
+
+static double plain(double v) { return v + 1.0; }
+
+static double calls_plain(double v) {
+  double r;
+  __asm__("fsqrt" : "=t"(r) : "0"(v));
+  return plain(r);
+}
+
+static double taken(double v) {
+  double r;
+  __asm__("fsqrt" : "=t"(r) : "0"(v));
+  return r;
+}
+
+static double names_fn(double v) {
+  double (*f)(double) = plain;
+  double r;
+  __asm__("fsqrt" : "=t"(r) : "0"(v));
+  return f(r);
+}
+
+static double names_obj(double v) {
+  double r;
+  __asm__("fsqrt" : "=t"(r) : "0"(v * g));
+  return r;
+}
+
+static double vararg(int n, ...) {
+  va_list ap;
+  va_start(ap, n);
+  double v = va_arg(ap, double), r;
+  va_end(ap);
+  __asm__("fsqrt" : "=t"(r) : "0"(v));
+  return r + n;
+}
+
+static double by_value(struct pt p) {
+  double r;
+  __asm__("fsqrt" : "=t"(r) : "0"(p.x * p.x + p.y * p.y));
+  return r;
+}
+
+int main(void) {
+  double (*fp)(double) = taken;
+  struct pt p = { 3.0, 4.0 };
+  double q = 81.0, r;
+  __asm__("fsqrt" : "=t"(r) : "0"(q));
+  printf("%.3f %.3f %.3f %.3f %.3f %.3f %.3f\n", calls_plain(16.0), fp(9.0), names_fn(4.0), names_obj(8.0), vararg(1, 25.0),
+         by_value(p), r);
+  return 0;
+}

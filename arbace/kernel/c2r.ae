@@ -162,7 +162,17 @@
 (def ^:private int-info '{i8 [8 true] u8 [8 false] i16 [16 true] u16 [16 false] i32 [32 true] u32 [32 false] i64 [64 true]
                       u64 [64 false] i128 [128 true] u128 [128 false] isize [64 true] usize [64 false]})
 (defn- int-t? [t] (contains? int-info t))
-(defn- rt! "A c2r_rt helper used: its name as a path." [h] (swap! (:rt *p*) conj h) (symbol "c2r_rt" h))
+(defn- rt!
+  "A c2r_rt helper used: its name as a path. The kernel profile (a module, K3-S1) has no heap: alloca and a variable length
+  array refused c2r-vla in the function using one (817's review, M3)."
+  [h]
+  (when (and (= :module (:shape *p*)) (#{"alloca" "vla" "vla_keep" "vla_free" "alloca_mark" "alloca_release"} h))
+    (machine! :vla (str "the kernel profile has no heap: " (if (str/starts-with? h "alloca") "alloca" "a variable length array"))))
+  (swap! (:rt *p*) conj h) (symbol "c2r_rt" h))
+
+(defn- sha256-hex ^String [^String s]
+  (let [d (.digest (java.security.MessageDigest/getInstance "SHA-256") (.getBytes s java.nio.charset.StandardCharsets/UTF_8))]
+    (apply str (map #(format "%02x" (bit-and (long %) 0xff)) d))))
 
 (defn- signed? [t] (second (int-info t)))
 
@@ -223,9 +233,13 @@
       (if (map? t) (name (:k t)) (str t)))))
 
 (defn- rec-sig
-  "An untagged record's content as text (its kind, then each member's name, type and width), whose digest names it."
+  "An untagged record's content as text (its kind, then each member's name, qualifiers, type and width, then its packing and
+  alignment), whose sha-256 names it (817's review, L2)."
   [rec]
-  (str (name (:kind rec)) "{" (str/join ";" (for [m (:members rec)] (str (:name m) ":" (type-sig (:t m)) (when (:bits m) (str ":" (:bits m)))))) "}"))
+  (str (name (:kind rec)) "{" (str/join ";" (for [m (:members rec) :let [q (:q (ct (:t m)))]]
+                                              (str (:name m) ":" (when (seq q) (str (str/join " " (sort (map name q))) " "))
+                                                   (type-sig (:t m)) (when (:bits m) (str ":" (:bits m))))))
+       "}" (pr-str (mapv #(get rec %) [:packed :align :max-align :min-align]))))
 
 (defn- struct-base
   "A record's name before Rust's spelling, from the C definition alone, the same in every unit that defines it (816's review,
@@ -240,7 +254,7 @@
       (get (:tdnames *p*) k)
       (when-let [[k0 f] (anon-parent k)]
         (str (or (some-> (get @(:snames *p*) k0) str (str/replace #"^r#" "")) (struct-base k0 (get (:recs *p*) k0))) f))
-      (format "anon_%08x" (bit-and (long (hash (rec-sig rec))) 0xffffffff))))
+      (str "anon_" (subs (sha256-hex (rec-sig rec)) 0 8))))
 
 (defn- c-sig
   "Record k's C content, independent of every name c2r gives (K3-S1's names judge): a tag, else its kind and members, a
@@ -255,13 +269,18 @@
                           (if (map? t) (name (:k t)) (str t)))))]
     (if (:tag rec)
       (str (name (:kind rec)) " " (:tag rec))
-      (str (name (:kind rec)) "{" (str/join ";" (for [m (:members rec)] (str (when-not (:anon m) (:name m)) ":" (ts (:t m)) (when (:bits m) (str ":" (:bits m)))))) "}"))))
+      (str (name (:kind rec)) "{" (str/join ";" (for [m (:members rec)] (str (when-not (:anon m) (:name m)) ":" (ts (:t m)) (when (:bits m) (str ":" (:bits m)))))) "}"
+           ;; its packing and alignment (817's review, L2: two records differing by packed alone never one)
+           (when (some #(get rec %) [:packed :align]) (pr-str (mapv #(get rec %) [:packed :align :max-align :min-align])))))))
 
 (defn- struct-name!
   "A struct's Rust name (struct-base's), registered for its definition (§15.3)."
   [k rec]
   (or (get @(:snames *p*) k)
-      (let [taken (set (concat (map str (vals (:rname *p*))) (map str (vals @(:snames *p*))) (map #(str (:name %)) (vals @(:vtypes *p*)))))
+      (let [taken (set (concat (map str (vals (:rname *p*))) (map str (vals @(:snames *p*))) (map #(str (:name %)) (vals @(:vtypes *p*)))
+                               ;; a C tag keeps its name: a generated one (an untagged record's) never takes another record's tag
+                               ;; (817's review, L1)
+                               (when-not (:tag rec) (for [[k2 r2] (:recs *p*) :when (and (not= k2 k) (:tag r2))] (str (rust-name (str (:tag r2))))))))
             base (str (rust-name (struct-base k rec)))
             nm (symbol (loop [b base] (if (contains? taken b) (recur (str b "_")) b)))]
         (swap! (:snames *p*) assoc k nm)
@@ -1507,9 +1526,10 @@
       (call-value* op args a e cname ft))))
 
 (defn- call-value* [op args a e cname ft]
-  (let [;; K3-S6: a shimmed function's call its C wrapper's, an extern
-        cname (get (:shims *p*) cname cname)
-        own (contains? (:defined *p*) cname)
+  (let [;; K3-S6: a shimmed function's call its C wrapper's (an external one's its own symbol), an extern
+        sh (get (:shims *p*) cname)
+        cname (or sh cname)
+        own (and (not sh) (contains? (:defined *p*) cname))
         ;; a function of no prototype: its arguments as promoted, the extern block's parameters their types
         noproto (and (false? (:proto ft)) (empty? (:params ft)) (seq args) (not own))
         params (if noproto nil (va-params ft (:params ft)))
@@ -3413,7 +3433,9 @@
     (if (or (contains? (:smut *p*) nm) (has-ptr? r))
       (if (contains? (:ext-vars *p*) nm)
         ;; K3-S1: a TU's external object, its C symbol, static mut (another unit may write it)
-        (list :items (list 'rs/attr 'unsafe 'no_mangle) (list 'rs/pub 'static 'mut (get (:rname *p*) nm) (ty-form r) init))
+        (if (fault? "tu-nomangle")
+          (list 'rs/pub 'static 'mut (get (:rname *p*) nm) (ty-form r) init)
+          (list :items (list 'rs/attr 'unsafe 'no_mangle) (list 'rs/pub 'static 'mut (get (:rname *p*) nm) (ty-form r) init)))
         (list 'rs/static 'mut (get (:rname *p*) nm) (ty-form r) init))
       (list 'rs/static (get (:rname *p*) nm) (ty-form r) init))))
 
@@ -3688,15 +3710,43 @@
         fns (reachable fns facts tus (when shape (vec (concat [[:f "main"]] (map #(vector :f %) (sort ext-fns)) (map #(vector :v %) (sort ext-vars))))))
         defined (set (map :name all-fns))
         ;; K3-S6 (K3-D3 (a)): a function holding an asm statement that runs an instruction is C's, printed by repr/c into a shim
-        ;; TU beside the Rust (shim-text) and called through its external wrapper c2r_asm_NAME, counted as the C share (rung :C,
-        ;; class c2r-asm), never a refusal; when its body calls none of the unit's functions but another such, names no function
-        ;; by address and no file-scope object (else the refusal it was, c2r-asm)
-        shims (loop [c (set (for [f fns :let [fc (crung (:name f))]
-                                  :when (and fc (contains? (:machine fc) :asm) (not (barrier-asms? (:op f))) (not= "main" (:name f))
-                                             (not (:variadic (:t f))) (empty? (fn-refs (:op f))) (empty? (obj-refs (:op f))))]
-                              (:name f)))]
-                (let [c2 (set (filter (fn [n] (every? #(or (c %) (not (contains? defined %))) (:callees (crung n)))) c))]
-                  (if (= c c2) (into {} (for [n (sort c)] [n (str "c2r_asm_" n)])) (recur c2))))
+        ;; TU beside the Rust (shim-text) and called through its external wrapper, counted as the C share (rung :C, class c2r-asm),
+        ;; never a refusal. Its wrapper c2r_asm_U_NAME, U 8 hex digits of the unit's path's sha-256 (817's review, H1: two units'
+        ;; static functions of one name, a header's inline one in every TU, never one symbol); an external function its own C
+        ;; symbol, no wrapper (M1). Refused c2r-asm, the reason naming what (shim-why; L5): main; variadic; an aggregate parameter
+        ;; by value (the route's extern ABI, M6); its address taken anywhere in the unit (the Rust's pointer would name no Rust
+        ;; function, M2); a function by address or a file-scope object its body names; a call of one of the unit's functions
+        ;; not shimmed
+        taken-fns (into (set (mapcat #(fn-refs (:op %)) all-fns))
+                        (mapcat fn-refs (for [t tus [o] (#'census/walk t) :when (= "unit.var" (oname o))] o)))
+        cands (set (for [f fns :let [fc (crung (:name f))]
+                         :when (and fc (contains? (:machine fc) :asm) (not (barrier-asms? (:op f))))]
+                     (:name f)))
+        why0 (into {} (for [f fns :let [n (:name f)] :when (cands n)
+                            :let [ps (:params (:t f))
+                                  agg (some #(#{:struct :union} (:k (ct %))) ps)
+                                  fr (first (sort (fn-refs (:op f)))) orr (first (sort (obj-refs (:op f))))
+                                  w (cond (= "main" n) "main holds it"
+                                          (:variadic (:t f)) "variadic"
+                                          agg "a parameter of an aggregate type by value (the route's extern ABI, 817's M6)"
+                                          (contains? taken-fns n) "its address taken (a Rust pointer would name no Rust function, 817's M2)"
+                                          fr (str "it names the function " fr " by address")
+                                          orr (str "it names the file-scope object " orr))]
+                            :when w]
+                        [n w]))
+        [shims shim-why] (loop [c (set (remove why0 cands)) w why0]
+                           (let [bad (into {} (for [n c :let [x (first (sort (remove #(or (c %) (not (contains? defined %))) (:callees (crung n)))))] :when x]
+                                                [n (str "it calls " x ", the unit's, not shimmed")]))]
+                             (if (seq bad)
+                               (recur (set (remove bad c)) (merge w bad))
+                               (let [u (subs (sha256-hex (str (or (:path link) id))) 0 8)
+                                     ext (set (for [f all-fns :when (= :x (:linkage f))] (:name f)))]
+                                 [(into {} (for [n (sort c)]
+                                             [n (cond (and (ext n) (not= "main" n)) n
+                                                      ;; C2R_FAULT asm-unqualified: the wrapper named by the function alone (H1)
+                                                      (fault? "asm-unqualified") (str "c2r_asm_" n)
+                                                      :else (str "c2r_asm_" u "_" n))]))
+                                  w]))))
         rname (into {} (for [n (concat defined (keys vars))] [n (if (= n "main") 'main (rust-name n))]))
         ;; GNU's nested functions (§15.3): their captured objects statics of the module, each named by its owner
         nf (nested-frames tus all-fns facts)
@@ -3766,6 +3816,7 @@
                                                                                  (alloca-only? (:op f)) (disj :frame-builtin)))))]
                              [f (cond
                                   (contains? shims (:name f)) {:rung :C :shim true :class "c2r-asm" :why (str "a C shim's, " (get shims (:name f)))}
+                                  (contains? shim-why (:name f)) {:rung :refused :class "c2r-asm" :why (str "asm, no C shim: " (get shim-why (:name f)))}
                                   (nil? fc) {:rung :D :why "not in the census"}
                                   (and cr (not= :D (:rung cr))) cr
                                   ;; §15.2's D: census's causes, or labels whose regions cross (the printer's :dispatch); a
@@ -3817,7 +3868,8 @@
                                           v? ['rs/unsafe 'fn (:fname r)]
                                           :else ['rs/fn (:fname r)])
                                    item (apply list (concat head [(:ps r)] tail))]
-                               [n (if (or (:main r) ext?) [(list 'rs/attr 'unsafe 'no_mangle) item] [item])])))
+                               ;; (C2R_FAULT tu-nomangle: a TU's external items without their C symbol, 817's M4)
+                               [n (if (or (:main r) (and ext? (not (fault? "tu-nomangle")))) [(list 'rs/attr 'unsafe 'no_mangle) item] [item])])))
             ;; U: census's P1, an object escaping as &raw mut; V: an unsafe fn; S: safe
             u? (fn [n] (seq (remove #{:union-object :union-value} (:p2 (crung n)))))
             rungs (into {} (for [[f r] results]
@@ -3957,7 +4009,8 @@
           own (for [rd reads :when rd f (splice rd (:forms rd))
                     :when (or (not (seq? f)) (not (#{'c/defn 'c/var} (first f))) (and (= 'c/defn (first f)) (contains? shims (str (second f)))))]
                 f)
-          wraps (for [[n w] (sort shims) :let [d (defn-of n)] :when d]
+          ;; an external function its own symbol, no wrapper (817's review, M1)
+          wraps (for [[n w] (sort shims) :when (not= n w) :let [d (defn-of n)] :when d]
                   (let [[_ nm ps] d
                         args (vec (remove #(= 'void %) ps))
                         args (if (fault? "asm-shim-args") (vec (reverse args)) args)
@@ -3972,8 +4025,10 @@
 (defn- rung-str [names m]
   (let [f (frequencies (map m names))] (str/join "/" (map #(get f % 0) [:P3 :P2 :P1 :M]))))
 
-(defn- rust-rungs [names m]
-  (let [f (frequencies (map m names))] (str/join "/" (map #(get f % 0) [:S :V :U :D :refused]))))
+(defn- rust-rungs
+  "S/V/U/D/C/refused: C the C share, K3-S6's shimmed functions (817's review, L3)."
+  [names m]
+  (let [f (frequencies (map m names))] (str/join "/" (map #(get f % 0) [:S :V :U :D :C :refused]))))
 
 (defn gaps
   "rust-front's gaps (SPEC §15.5) a printed text still needs, by its text: none today. G1 to G5 are closed (core's vocabulary,
@@ -3992,19 +4047,36 @@
   through their declarations), each raised alone and printed in the TU shape, one crate: the harness's the root, the TU's the
   module `tu` with the kernel profile of c2r_rt, linked by symbol as ci links the two units. translate-program's result, the
   TU's functions named tu/NAME; :names-bad the records both units define (the same C content, c-sig) printed under different
-  names (the names judge: a TU's types named as in every other)."
-  [tu-unit harness-unit id uchar no-builtin]
-  (let [;; each unit's external definitions, as the other's imports (the crate links them by path: rust-front's codegen does not
-        ;; join a foreign declaration to the crate's own definition of its symbol)
-        exports (fn [u] (let [{:keys [fns vars]} (units-of u)]
-                          (into (set (for [f fns :when (= :x (:linkage f))] (:name f)))
-                                (for [[nm os] vars :when (some #(= :x (get-in (attrs %) [:c.sub [1] :linkage])) os)] nm))))
-        r2 (translate-program harness-unit id uchar no-builtin :crate {:imports (exports tu-unit) :from 'tu})
-        r1 (translate-program tu-unit id uchar no-builtin :module {:imports (exports harness-unit) :from 'super :structs (:snames r2)})
+  names (the names judge: a TU's types named as in every other); :syms-bad the symbol judge's differences (817's review, M4):
+  the TU as the kernel holds it (:tu-forms) against its C unit's external definitions."
+  [tu-unit harness-unit id uchar no-builtin & [tu-path harness-path]]
+  (let [;; the TU as the kernel's crate holds it: its extern block whole, its types its own (printed and round-tripped beside)
+        rk (translate-program tu-unit id uchar no-builtin :module {:path tu-path})
+        ;; each unit's external definitions, as the other's imports (the crate links them by path: rust-front's codegen does not
+        ;; join a foreign declaration to the crate's own definition of its symbol); an external function a C shim holds is the
+        ;; shim's, linked by its symbol (817's review, M1)
+        exports (fn [u shims] (let [{:keys [fns vars]} (units-of u)]
+                                (into (set (for [f fns :when (and (= :x (:linkage f)) (not= (:name f) (get shims (:name f))))] (:name f)))
+                                      (for [[nm os] vars :when (some #(= :x (get-in (attrs %) [:c.sub [1] :linkage])) os)] nm))))
+        r2 (translate-program harness-unit id uchar no-builtin :crate {:imports (exports tu-unit (:shims rk)) :from 'tu :path harness-path})
+        r1 (translate-program tu-unit id uchar no-builtin :module {:imports (exports harness-unit (:shims r2)) :from 'super :structs (:snames r2)
+                                                                   :path tu-path})
         pre (fn [m] (into {} (for [[k v] m] [(str "tu/" k) v])))
         bad (vec (for [[sig nm] (:snames r1) :let [nm2 (get (:snames r2) sig)] :when (and nm2 (not= nm nm2))] [sig nm nm2]))
-        ;; the TU as the kernel's crate holds it: its extern block whole, its types its own (printed and round-tripped beside)
-        rk (translate-program tu-unit id uchar no-builtin :module)
+        ;; the symbol judge (M4): the TU's top-level `#[unsafe(no_mangle)] pub` statics and functions, with the external
+        ;; functions its C shim holds, against the C unit's external definitions, by name and kind
+        syms (when (:ok rk)
+               (into (set (for [[a b] (partition 2 1 (:forms rk))
+                                :when (and (= a '(rs/attr unsafe no_mangle)) (seq? b) (= 'rs/pub (first b)))
+                                :let [obj? (= 'static (second b))
+                                      nm (if obj? (nth b 3) (second (drop-while #(not= 'fn %) b)))]]
+                            [(if obj? :obj :fn) (str/replace (str nm) #"^r#" "")]))
+                     (for [[n w] (:shims rk) :when (= n w)] [:fn n])))
+        want (let [{:keys [fns vars]} (units-of tu-unit)]
+               (into (set (for [f fns :when (= :x (:linkage f))] [:fn (:name f)]))
+                     (for [[nm os] vars :when (some #(= :x (get-in (attrs %) [:c.sub [1] :linkage])) os)] [:obj nm])))
+        syms-bad (when syms (vec (concat (for [x (sort-by str want) :when (not (syms x))] [:missing x])
+                                         (for [x (sort-by str syms) :when (not (want x))] [:extra x]))))
         unq (fn [fs] (for [f fs]
                        (if (and (seq? f) (symbol? (first f)) (= "rs" (namespace (first f))))
                          (let [h (name (first f))]
@@ -4019,7 +4091,8 @@
      :rungs (merge (pre (:rungs r1)) (:rungs r2)) :why (merge (pre (:why r1)) (:why r2))
      :vset (into (set (map #(str "tu/" %) (:vset r1))) (:vset r2))
      :census (merge (pre (:census r1)) (:census r2))
-     :shims (merge (:shims r2) (:shims r1))
+     :shims (:shims r2) :shims-tu (:shims r1)
+     :syms-bad syms-bad
      :reached (vec (concat (map #(str "tu/" %) (:reached r1)) (:reached r2)))
      :unsafe (+ (long (:unsafe r1 0)) (long (:unsafe r2 0))) :raw (+ (long (:raw r1 0)) (long (:raw r2 0)))
      :names-bad bad}))
@@ -4060,8 +4133,8 @@
                                            [(name (:status tu)) "-" "-" "-" "-" "-" "-" "-" "-" "-" "-" (:message tu)]
                                            (let [tr #(binding [*wrap* wrap]
                                                        (if tu2
-                                                         (translate-pair (cs/raise [tu] "prog") (cs/raise [tu2] "prog") n uchar nob)
-                                                         (translate-program (cs/raise [tu] "prog") n uchar nob)))
+                                                         (translate-pair (cs/raise [tu] "prog") (cs/raise [tu2] "prog") n uchar nob rdn hn)
+                                                         (translate-program (cs/raise [tu] "prog") n uchar nob nil {:path rdn})))
                                                  r (tr)
                                                  reached (:reached r)
                                                  ;; the functions printed: S or V, not among the others' causes
@@ -4088,13 +4161,17 @@
                                                      g (gaps text)]
                                                  (.mkdirs d)
                                                  (spit (java.io.File. d "c.nodes") (link-text lib (if tu2 [(:unit tu) (:unit tu2)] [(:unit tu)])))
-                                                 ;; K3-S6: the C shim, linked beside the Rust's lowered program by the judge
-                                                 (let [sf (java.io.File. d "shim.c")]
-                                                   (if-let [st (shim-text [(:read tu) (:read tu2)] (:shims r))] (spit sf st) (.delete sf)))
+                                                 ;; K3-S6: the C shims, one a unit (817's review, H1), linked beside the Rust's lowered
+                                                 ;; program by the judge: shim.c the program's (a pair's harness's), shim.tu.c a TU's
+                                                 (doseq [[fname rd shims] [["shim.c" (if tu2 (:read tu2) (:read tu)) (:shims r)]
+                                                                           ["shim.tu.c" (when tu2 (:read tu)) (:shims-tu r)]]
+                                                         :let [sf (java.io.File. d ^String fname)]]
+                                                   (if-let [st (when rd (shim-text [rd] shims))] (spit sf st) (.delete sf)))
                                                  (spit f text)
                                                  ["ok" (get sv :S 0) (get sv :V 0) (count reached) (:unsafe r) (:raw r)
                                                   (cond (not= text text2) "differs"
                                                         (seq (:names-bad r)) (str "names " (pr-str (first (:names-bad r))))
+                                                        (seq (:syms-bad r)) (str "symbols " (pr-str (first (:syms-bad r))))
                                                         :else "same")
                                                   (if (= :same rt) "same" (str (name (first rt)) " " (second rt)))
                                                   census rr (if (seq g) (str/join "," g) "-")
