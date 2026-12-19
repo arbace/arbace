@@ -1531,7 +1531,7 @@ above (their attributes and positions in the item's map).
   positions) by `arbace.repr.ocaml.lambda`; there is no converter between the helper's dump and the stored forms, the dump is the
   forms (the helper writes the final vocabulary directly, OC8 (a)).
 - **S35** (queue 825) A toplevel script's hash-bang lines (§9) are held in the file form's map, `:hash-bang TEXT`, not as a
-  phrase. Recommended, built, not ruled; the alternative was a phrase form `(hash-bang TEXT)` first in the phrases' vector:
+  phrase. Ruled as built (the user, 2026-12-19); the alternative was a phrase form `(hash-bang TEXT)` first in the phrases' vector:
   `Parse.use_file` never sees the lines (the toplevel skips them before it parses), so a phrase would be a node the
   Parsetree does not have (S1, S5), and every consumer of the phrases would meet it; the map holds what the file says
   around its tree, as `:file` does, and both printers give it back.

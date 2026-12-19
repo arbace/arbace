@@ -5632,7 +5632,7 @@ cr10-error-records-815-1219 from 54c312c85; the VM, stage 0, 4 cores; logs in th
     applies it to a `:toplevel` read only (`Parse.implementation`, `Parse.interface` and `ocdump --use-file` have no skip), holds
     the lines in the file form's map, `:hash-bang TEXT`, and in mode `:full` in the layout's first gap from the file's bytes
     (`native/layout-text`'s `:hash-bang N`); the printer of mode `:lines` writes them first (doc/ocaml/SPEC.md §9, S35, a
-    decision recommended, built, not ruled). The five files (astring's, cmdliner's pkg.ml and build.ml, fmt's, uutf's) read now:
+    decision ruled as built, the user, 2026-12-19). The five files (astring's, cmdliner's pkg.ml and build.ml, fmt's, uutf's) read now:
     the ten opam corpora both ways, 540 files, 529 forms and 11 error forms, every one the same both ways, "11 error forms checked
     against the record, 0 not its", status 0 (11:16:11-11:19:43); before (the branch's base as an overlay), local, 16 error forms,
     "5 not its", status 1 (11:16:11-11:17:03). The testsuite both ways: 1862, 37 error forms, 0 not its, status 0
@@ -5658,8 +5658,8 @@ cr10-error-records-815-1219 from 54c312c85; the VM, stage 0, 4 cores; logs in th
     after such a failure. `mlir-value-errors` gives a rejection that no directive aims at its line, in a section that has
     directives, `:parse-time`: the section read again with K's checks through the hook (arbace.mlir.oracle-canonical's
     `with-parse-time`, DECISION 633-M10: a reader error after one of their failures is that failure, at its place);
-    `mlir-error-match` takes the record's rejection when a directive aims that failure at its line. Decision (recommended,
-    built, not ruled): (a) this, the judge following MLIR's parse order with the existing hook; (b) the read level making K's
+    `mlir-error-match` takes the record's rejection when a directive aims that failure at its line. Decision (ruled (a), the
+    user, 2026-12-19): (a) this, the judge following MLIR's parse order with the existing hook; (b) the read level making K's
     checks and stopping at the first failure: read-results.edn re-recorded, and the read and print cells would lose the
     sections whose IR fails a parse-time check but reads (their round trips), which 633-M10 kept; (c) the five as a recorded
     class of exceptions, by id: a list where a check can decide. Fixtures test/mlir/attach-parse-time.edn (the five sections at
