@@ -966,6 +966,14 @@
       (> v 65535) (do (err! (str "'_BitInt' argument '" v "' is larger than 'BITINT_MAXWIDTH' '65535'")) 32)
       :else v)))
 
+(def ^:dynamic *static-init*
+  "Whether the initializer of an object of static storage duration, or of a constexpr object, is being checked: gcc folds it
+  with trapping math off (gcc-15.2.0's gcc/c/c-typeck.cc:8899-8901, digest_init's require_constant TREE_STATIC (decl) ||
+  constexpr_p, and 9304, c_fully_fold's in_init; gcc/c/c-fold.cc:502-504, fold_build1_initializer_loc; gcc/fold-const.cc:
+  14085-14095, START_FOLD_INIT), so an out-of-range floating-to-integer conversion saturates there (`fix-val`; queue 814,
+  review 814's H1)."
+  false)
+
 (declare vm-type?)
 
 (def ^:dynamic *uses*
@@ -1015,7 +1023,9 @@
                 (do (type-pos-attrs! (:c/attrs (meta f)) :array) false) nil
                 (= a '*) (assoc (arr (parse-type b) nil) :vla true)
                 (= 2 (count f)) (arr (parse-type a) nil)
-                :else (let [r (ex a) n (:v r) el (parse-type b)]
+                ;; 814's second review, L1: an array's size is folded with in_init false (c-decl.cc:7361), in a static
+                ;; initializer's sizeof too
+                :else (let [r (binding [*static-init* false] (ex a)) n (:v r) el (parse-type b)]
                         (cond
                           ;; an array of a variably modified element is itself a VLA (6.7.7.3)
                           (and (integer? n) (not (:vla-expr r)) (not (vla? el))) (arr el (long n))
@@ -1328,7 +1338,9 @@
                   [nm vf] (if (vector? e) [(ident (first e)) (second e)] [(ident e) nil])
                   has-vf (and (vector? e) (>= (count e) 2)) ; `X = nullptr` has the value nil in the forms
                   _ (binding [*line* (or (:line (meta e)) *line*)] (tag-attrs! (:c/attrs (meta e)) true))
-                  rv (when has-vf (exi vf))
+                  ;; 814's second review, L1: gcc folds an enumerator's value with in_init false wherever it stands (c-decl.cc:
+                  ;; 10373-10386), a static initializer's sizeof(enum {...}) too
+                  rv (when has-vf (binding [*static-init* false] (exi vf)))
                   ;; queue 814 (review 814's H1): a floating constant out of range converted to an integer is not folded,
                   ;; so gcc refuses the enumerator (gcc/c/c-decl.cc:10373-10386, build_enumerator: c_fully_fold, then the error)
                   _ (when (and rv (nil? (:v rv)) (:fixov rv)) (err! (str "enumerator value for '" nm "' is not an integer constant")))
@@ -1532,14 +1544,6 @@
   the result keeping the type and the excess precision until a conversion rounds it."
   [t]
   (if (#{:float16 :bf16} (:k (unq t))) t-float t))
-
-(def ^:dynamic *static-init*
-  "Whether the initializer of an object of static storage duration, or of a constexpr object, is being checked: gcc folds it
-  with trapping math off (gcc-15.2.0's gcc/c/c-typeck.cc:8899-8901, digest_init's require_constant TREE_STATIC (decl) ||
-  constexpr_p, and 9304, c_fully_fold's in_init; gcc/c/c-fold.cc:502-504, fold_build1_initializer_loc; gcc/fold-const.cc:
-  14085-14095, START_FOLD_INIT), so an out-of-range floating-to-integer conversion saturates there (`fix-val`; queue 814,
-  review 814's H1)."
-  false)
 
 (defn fix-val
   "A floating constant `x` (a Double, or the exact BigDecimal of a wide one) converted to the integer type `t` (not _Bool) as
@@ -1772,13 +1776,18 @@
                        * (exact-of (.multiply ea eb) k)
                        / (when-not (zero? (.signum eb)) (quotient-of ea eb k)))))
               ld (when (and ld (not (zero? (.signum ^java.math.BigDecimal ld)))) ld)]
-          (cond-> (if ld
-                    (res t :v (.doubleValue ^java.math.BigDecimal ld) :ld ld)
-                    (res t :v (if (int-type? t) (int-op op a b t)
-                                (when (float-type? t)
-                                  (let [v (float-op op a b)]
-                                    (if v (round-to-format v (:k et)) v))))))
-            (or (:fixov ra) (:fixov rb)) (assoc :fixov true))))
+          ;; 814's second review, L3: gcc folds x * 0 to 0 for an integer x with no side effects (gcc/match.pd:303-304), so
+          ;; `(int)1e10 * 0` is the integer constant 0 (an enumerator's value, a case label), its :fixov dropped
+          (let [z? (fn [x] (and (integer? (:v x)) (zero? (:v x)) (not (:fixov x))))
+                zf (and (= op '*) (int-type? t) (or (and (:fixov ra) (z? rb)) (and (:fixov rb) (z? ra))))]
+            (cond-> (if ld
+                      (res t :v (.doubleValue ^java.math.BigDecimal ld) :ld ld)
+                      (res t :v (if (int-type? t) (int-op op a b t)
+                                  (when (float-type? t)
+                                    (let [v (float-op op a b)]
+                                      (if v (round-to-format v (:k et)) v))))))
+              zf (assoc :v 0)
+              (and (not zf) (or (:fixov ra) (:fixov rb))) (assoc :fixov true)))))
       :else
       (do (when (and (#{:struct :union} (:k ta)) (not= :invalid (:k tb))) (err! (str "invalid operands to binary " op)))
           (res (if (ptr-type? ta) ta (if (ptr-type? tb) tb t-int)))))))
@@ -2478,8 +2487,11 @@
                            (err! (str "conversion of nullptr_t to " (tstr (unq t)))))]
                    (emit! (res (unq t) :v (conv-val (if (and (:ld r) (int-type? (unq t))) (:ld r) (:v r)) t) :vla-expr (:vla-expr r)
                                ;; queue 814 (review 814's H1): a floating constant out of t's range, not folded outside a
-                               ;; static initializer: an integer constant expression's context refuses it, as gcc does
-                               :fixov (or (:fixov r) (and (not *static-init*) (fix-overflow? (if (and (:ld r) (int-type? (unq t))) (:ld r) (:v r)) t)))
+                               ;; static initializer: an integer constant expression's context refuses it, as gcc does;
+                               ;; marked in a static initializer too (814's second review, M1), whose value is saturated:
+                               ;; a constexpr object's initializer is no integer constant expression (gcc/c/c-typeck.cc:
+                               ;; 8891-8893, judged before the fold)
+                               :fixov (or (:fixov r) (fix-overflow? (if (and (:ld r) (int-type? (unq t))) (:ld r) (:v r)) t))
                                ;; CS235 (a): a long double keeps its exact value through a cast to long double (a double's or an integer's is exact);
                                ;; review 110's finding 2: through a cast to any wide kind, rounded to its format ((long double)0.1F128 is 0.1L)
                                :ld (let [k (:k (unq t))]
@@ -2892,6 +2904,11 @@
       ;; check_constexpr_init: the folded initializer an integer constant zero ((int *) 0 and a constexpr null pointer's name too)
       (when (and r (some? (:v r)) (not (and (number? (:v r)) (zero? (:v r)))) (not= :nullptr (:k (unq (:t r)))))
         (err! "'constexpr' pointer initializer is not null"))
+      ;; 814's second review, M1: an out-of-range floating constant converted to an integer type ((int)1e10, (unsigned)-1.0) is
+      ;; no integer constant expression: gcc judges int_const_expr on the initializer before it folds it (gcc/c/c-typeck.cc:
+      ;; 8891-8893), then check_constexpr_init refuses it (9172-9173)
+      (and r (:fixov r) (int-type? ut) (not= :bool (:k ut)))
+      (err! "'constexpr' integer initializer is not an integer constant expression")
       (and (int-type? ut) (not (#{:bool :enum} (:k ut))))
       (cond
         ;; (int) (double) 1.0: a cast's operand of floating type that is not a floating constant
@@ -3310,7 +3327,8 @@
                 nil)
           case (let [[a b] args
                      has-b (> (count args) 1) ; `nullptr` is nil in the forms
-                     ra (exi a) rb (when has-b (exi b))]
+                     ;; 814's second review, L1: a case label is folded with in_init false (c-typeck.cc:13043)
+                     [ra rb] (binding [*static-init* false] [(exi a) (when has-b (exi b))])]
                  ;; queue 814 (review 814's H1): not folded, gcc refuses it (gcc/c-family/c-common.cc's check_case_value,
                  ;; 2319-2330, after gcc/c/c-typeck.cc:13043, do_case's c_fully_fold under -ftrapping-math)
                  (when (some #(and % (nil? (:v %)) (:fixov %)) [ra rb]) (err! "case label does not reduce to an integer constant"))

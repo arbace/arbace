@@ -1418,23 +1418,28 @@ on (2274-2276, -ftrapping-math the default). The checker's `fix-val` (arbace/c/c
 
 | context | gcc 15.2 | Arbace |
 |---|---|---|
-| an initializer of static storage or of a constexpr object, explicit cast or implicit conversion | folded with trapping math off (c-typeck.cc:8899-8901 and 9304, c-fold.cc:502-504, fold-const.cc:14085-14095's START_FOLD_INIT): saturated, `(int)1e10` 2147483647, `(unsigned long long)1e20` 18446744073709551615, a NaN 0 | the same: the checker under `*static-init*`, the builder's `static-fix` for an implicit conversion (`static int s = 1e10;`) |
+| an initializer of static storage, explicit cast or implicit conversion | folded with trapping math off (c-typeck.cc:8899-8901 and 9304, c-fold.cc:502-504, fold-const.cc:14085-14095's START_FOLD_INIT): saturated, `(int)1e10` 2147483647, `(unsigned long long)1e20` 18446744073709551615, a NaN 0; a bit-field's to its width (its narrow type, c-decl.cc:9727-9736, c-typeck.cc:12056 and 12167: `int a:3` from 1e10 is 3) | the same: the checker under `*static-init*`, the builder's `static-fix` for an implicit conversion (`static int s = 1e10;`) of a double, q80 or q128 constant (the decimal types' not decoded: they convert as the table above), a bit-field's to its width |
+| a constexpr object's initializer | refused: "'constexpr' integer initializer is not an integer constant expression", judged before the fold (c-typeck.cc:8891-8893, check_constexpr_init 9172-9173) | the checker's same error (814's second review, M1: until then saturated as a static initializer's) |
 | an automatic object's initializer, any other expression | not folded: the conversion runs, the table above (`(int)1e10` -2147483648) | the same: no value, the conversion's node |
 | an enumerator's value | refused: "enumerator value for 'E' is not an integer constant" (c-decl.cc:10373-10386) | the checker's same error |
 | a case label | refused: "case label does not reduce to an integer constant" (c-typeck.cc:13043, c-common.cc:2319-2330) | the checker's same error |
 | a block's array size | not an integer constant: a variable-length array, its size converted at run time (c-decl.cc:7361, 7409-7416) | the same |
+| an enumerator, an array size or a case label inside a static initializer (`static int s = sizeof(enum { Q = (int)1e10 });`) | folded with in_init false, as anywhere | the same: `*static-init*` bound false there (814's second review, L1) |
 | a file-scope array's size | refused: "variably modified 'a' at file scope" (c-decl.cc:7404-7408) | refused by the builder ("size of an incomplete type"): the checker has no file-scope variably modified error |
 
-A value in range is folded in every context, a wide one from its exact value (`(long long)9223372036854775807.0L`). Until then
+A value in range is folded in every context, a wide one from its exact value (`(long long)9223372036854775807.0L`). A product
+by an integer 0 is 0 whatever the other operand (gcc/match.pd:303-304 folds `x * 0` for an x with no side effects in GENERIC):
+`enum { E = (int)1e10 * 0 }` and `case (int)1e10 * 0:` are the constant 0, gcc's -Wpedantic pedwarn apart (814's second review,
+L3; read from gcc's source, its -fsyntax-only owed to the oracle tier). Until then
 the checker folded every such constant modulo 2^w (`(int)1e10` 1410065408 everywhere), which neither gcc's fold nor its run
 gives. The controls: test/c/run/ftoi-static.c, ftoi-auto.c and ftoi-vla.c (their own verdicts, gcc's values from its source),
-and test/c/refused/ftoi-enum.c, ftoi-case.c and ftoi-file-array.c (gcc's refusals as dg-error directives, judged by bin/ci dg
+and test/c/refused/ftoi-enum.c, ftoi-case.c, ftoi-constexpr.c and ftoi-file-array.c (gcc's refusals as dg-error directives, judged by bin/ci dg
 as test/c/corpora.edn's :ci-refused, in test/c/essential-dg.txt; ftoi-file-array.c's refusal the builder's, test/c/dg-wording.edn's
-:builder-refusals; test/c/refused/README); gcc's runs and -fsyntax-only of all six are owed to the oracle tier. Other integer
+:builder-refusals; test/c/refused/README); gcc's runs and -fsyntax-only of all seven are owed to the oracle tier. Other integer
 constant expressions (a bit-field's width, `_Static_assert`, `alignas`) are not given gcc's refusal: the checker's value is
 nil there, which its own rules take.
 
-**A bit-field** converts through its declared type's column, a known difference (review 814's L1): gcc gives a bit-field
+**A bit-field** converts at run time through its declared type's column, a known difference (review 814's L1): gcc gives a bit-field
 the narrow type of its width (gcc/c/c-decl.cc:9734-9736), so `expand_fix` picks the mode of that width. `unsigned u:12`
 (HImode) from 3e9L is x87's `fistp` to 32 bits, the indefinite value's low 12 bits 0, and from the double 3e9
 `fixuns_truncdfhi2`, a 32-bit conversion, 0; `int s:5` (QImode) from 40001.0L is `fistp` to 16 bits, 0x8000, its low 5
