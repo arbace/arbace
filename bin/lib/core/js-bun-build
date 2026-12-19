@@ -1,0 +1,65 @@
+#!/bin/bash
+# The Bun driver's twin (doc/core/SPEC.md §29.16; J-S4's first slice, queue 821): the Bun driver with JavaScript's evaluator on
+# the core, as bin/lib/core/js-build makes jscore over jsi's command. The Bun driver's print (bin/lib/jsi/bun.bash's bun_build,
+# keyed by its own key), its package main as the library aotbun (as bin/lib/jsi/bun-aot.bash makes it for the AOT level's
+# programs), go/arbace/corejs printed beside them by repr/go, and a main package calling corejs.Run(aotbun.Main) with the units
+# known at build marked so (bun.AOTKnownFiles, whatwg.AOTKnown, the AOT level's) and corejs.UnitLower the Bun host's own
+# lowering (bun.AOTLower: a unit keyed as the host keys it, TypeScript stripped for a file named .ts), built by TamaGo's go
+# (CGO_ENABLED=0, the driver's overlay) into .tmp/core-js/bun/bunjs: the Bun driver's command, with the units of CORE_JS_UNITS
+# attached and code made at run time lowered then; `bunjs lower --batch LIST --out FILE` lowers as the host does, for
+# arbace.kernel.js's judge; `bunjs whatwg-source` prints the WHATWG classes' script (whatwg.Source: a strict TypeScript script
+# each realm installs). Keyed: .tmp/core-js/bun/key (the Bun driver's key, the forms, repr/go, this script); --ensure keeps
+# a build whose key is the checkout's. Usage: bin/lib/core/js-bun-build [--ensure]
+set -euo pipefail
+root=$(cd "$(dirname "$0")/../../.." && pwd)
+. "$root/bin/lib/tmpdir.bash"
+. "$root/bin/lib/repr-js/corpora.bash"
+. "$root/bin/lib/jsi/bun.bash"
+out=$root/.tmp/core-js/bun
+goroot=$(jscorp_goroot)
+mkdir -p "$out"; exec 9>"$out/build.lock"; flock 9
+key() {
+  { bun_key
+    (cd "$root" && find go/arbace/corejs.ae go/arbace/corejs bin/lib/core/js-bun-build bin/repr-go bin/lib/repr-go-host.bash \
+       arbace/repr/go.ae arbace/repr/go -type f | LC_ALL=C sort | xargs sha256sum); } | sha256sum | cut -c1-64
+}
+if [ "${1:-}" = --ensure ]; then
+  if [ -x "$out/bunjs" ] && [ "$(cat "$out/key" 2>"$TMPDIR/js-bun-build-key.err")" = "$(key)" ]; then
+    echo "kept $out/bunjs (its key the checkout's)" >&2; exit 0
+  fi
+elif [ -n "${1:-}" ]; then echo "usage: bin/lib/core/js-bun-build [--ensure]" >&2; exit 2
+fi
+k=$(key)
+rm -f "$out/key"
+( unset JSI_BUN_EXE; bun_build )
+pm=$bun_dir/print/mod
+[ -d "$pm/js/bun" ] && [ -d "$pm/jsi/bun" ] || { echo "js-bun-build: no print of the Bun driver at $pm" >&2; exit 1; }
+mod=$out/mod
+rm -rf "$mod"; mkdir -p "$mod/aotbun" "$mod/corejs" "$mod/cmd/bunjs"
+printf 'module arbace\n\ngo 1.27\n' > "$mod/go.mod"
+for d in "$pm"/*/; do
+  d=$(basename "$d"); [ "$d" = jsi ] || ln -s "$pm/$d" "$mod/$d"
+done
+for f in "$pm"/jsi/bun/*.go; do
+  sed -e '0,/^package main$/s//package aotbun/' -e 's/^func main() {$/func Main() {/' "$f" > "$mod/aotbun/$(basename "$f")"
+done
+grep -q '^func Main() {$' "$mod"/aotbun/*.go || { echo "js-bun-build: the driver's main not found in its print" >&2; exit 1; }
+ARBACE_PATH="$root" "$root/bin/repr-go" print --layout lines --no-line-directives "$root/go/arbace/corejs.ae" "$mod/corejs" \
+  > "$out/print.log" 2>&1 || { cat "$out/print.log" >&2; exit 1; }
+# the driver's //go:debug rsa1024min=0 (go/arbace/jsi/bun/godebug.ae: a package main's directive is the program's alone)
+printf '%s\n' "// The Bun driver's twin (bin/lib/core/js-bun-build): the Bun driver's command on JavaScript's evaluator on the core." \
+  "//go:debug rsa1024min=0" "package main" "" "import (" "	\"os\"" "	\"strings\"" "" "	\"arbace/aotbun\"" \
+  "	\"arbace/corejs\"" "	\"arbace/js/bun\"" "	\"arbace/js/ir\"" "	\"arbace/js/whatwg\"" ")" "" \
+  "func main() {" "	if len(os.Args) == 2 && os.Args[1] == \"whatwg-source\" {" "		os.Stdout.WriteString(whatwg.Source())" \
+  "		return" "	}" "	bun.AOTKnownFiles = true" "	whatwg.AOTKnown = true" \
+  "	corejs.UnitLower = func(path, text, goal string) (*ir.Unit, error) {" "		mode := goal" \
+  "		if goal == \"sloppy\" {" "			mode = \"script\"" "		}" \
+  "		return bun.AOTLower(text, mode, strings.HasSuffix(path, \".ts\"))" "	}" "	corejs.Run(aotbun.Main)" "}" \
+  > "$mod/cmd/bunjs/main.go"
+ovl=$(bun_go_overlay)
+(cd "$mod" && export GOROOT="$goroot" GOTOOLCHAIN=local GOFLAGS= GOWORK=off GO111MODULE=on GOPROXY=off CGO_ENABLED=0 GOENV=off \
+   GOCACHE="${JSI_BUN_GOCACHE:-$bun_dir/gocache}" GOMAXPROCS=${GOMAXPROCS:-2} &&
+   "$goroot/bin/go" build -p 2 -trimpath -buildvcs=false "$ovl" -o "$out/bunjs.new" ./cmd/bunjs)
+mv -f "$out/bunjs.new" "$out/bunjs"
+printf '%s\n' "$k" > "$out/key"
+echo "built $out/bunjs" >&2

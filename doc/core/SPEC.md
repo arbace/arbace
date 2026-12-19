@@ -8893,3 +8893,124 @@ arguments-realm.js, ThrowTypeError/distinct-cross-realm.js: `$262.createRealm`'s
 The main host's runs (owed): `bin/core-kernel js-run-sample` and `js-run --essential` on linux-amd64, expecting 17 cases, 18
 controls and the record above; jsi's checks at its key d9d67303… (§29.13's list); and J-S3, which now meets test262's whole
 eval-code with the lowering at run time.
+
+### 29.16 J-S4's first slice: the page's programs and Bun's tests on the twin (queue 821)
+
+The brief's second item (JS-BRIEF §6): the page's programs and Bun's tests on the twin, the host's APIs leaves, the event loop
+the host's (CR11-J7); the essential page and Bun rows equal to jsi's, each refused row in a recorded class; a leaf that answers
+wrongly must fail its row. `bin/core-kernel js-run-hosts [--record]` (bin/lib/core/js-hosts), its record
+test/core/kernel/js-run-hosts-results.edn.
+
+**The twins.** A host's driver with JavaScript's evaluator on the core is the driver's command wrapped by `corejs.Run(main)`
+(corejs.Main until now: jsi's `aotjsi.Main` its argument in jscore, bin/lib/core/js-build): the units of `CORE_JS_UNITS`
+registered first, code made at run time lowered then (§29.15), every function of a unit the host compiles from a file attached
+to the evaluator; the driver's own loop (the page world's frames, the Bun host's timers, I/O and jobs) runs around the core's
+code, and everything the host defines in Go (the page world's WebIDL bindings, the Bun host's modules, bun:sqlite's glue, the
+HTTP engine, the WHATWG classes' Go) is a leaf the evaluator calls as jsi's machine does.
+
+- **The page world** runs in jscore itself (`jsi page`): its program's units are the modules of the page's `app/` (each
+  `bin/js page` builds, goal module), lowered by arbace.kernel.js and judged (js_shards) like the eval rows'. jsi's page verb
+  now prints its AOT counts in an AOT program (`pageAOT`, go/arbace/jsi/page.ae: `jsi aot: interp-static N interp-dynamic N
+  unit NAME` on stderr, as `run` does; jsi alone prints nothing new), so the row can show that no function ran on jsi's machine.
+- **The Bun driver** is a build of its own (bin/lib/core/js-bun-build: the driver's print, its package main as the library
+  `aotbun` as bin/lib/jsi/bun-aot.bash makes it, corejs beside it, `.tmp/core-js/bun/bunjs`). Its units are the ones jsi's own
+  Bun driver compiles in the essential check, traced by the AOT level's `JSI_BUN_UNITS_LOG` (82 distinct: the samples', the
+  tests', Bun's layer (js/bun, TypeScript) and the glue's; 72 of them TypeScript) and the WHATWG classes' script
+  (`bunjs whatwg-source`, a strict TypeScript script of 470 KB each realm installs): 83 units, each lowered as the Bun host
+  lowers it (`corejs.UnitLower` = `bun.AOTLower`: TypeScript stripped, a module's top level in the await context, keyed as the
+  host keys it; `bunjs lower --batch` prints them for the kernel's judge), all 83 judged pass. The Bun host passes a twin's
+  `CORE_JS_UNITS`, `CORE_JS_LOG` and `CORE_JS_RUNTIME` to a child driver (go/arbace/js/bun/aotunits.ae's `aotChildEnv`, beside
+  the AOT level's variables), so a child bun runs on the evaluator too and its counts are written (`JSI_BUN_AOT_COUNTS`, a line
+  a process).
+- **The shim** (go/arbace/jsi/shim, js/hello) is a build of its own as well; its twin is not built in this slice: its row is
+  refused `driver`.
+
+**A row's verdict.** A page row is equal when its status, standard output, standard error (less the `jsi aot:` line), frames
+(`--record`, 90 frames) and IDL census (`--census`) are jsi's and the twin's counts are 0 and 0. A Bun row (an ID of
+test/js/essential-bun.txt; `test/*` the bun:test suite's 177 rows) is equal when its check rows are jsi's (`bin/jsi bun --check
+--essential`, each test judged by its own statement), the check's 49 controls held as on jsi, the units the twin compiled the
+ones traced on jsi, and every process's counts 0 and 0 (the counts are per process, not per row: a function on jsi's machine
+anywhere in the check refuses every Bun row, its class named). Otherwise different, or refused: `absent` (a unit the host marks
+known that no index entry holds), `unattached`, `run-time` (code made at run time on jsi's machine), `nocount`, a lowering's
+CLASS (its unit left to jsi's machine), `driver` (no twin). Every Bun sample runs under the check's own caps (`ulimit -v` 4 GiB,
+its timeouts) and the whole check under a timeout of 30 minutes; the page runs under `ulimit -v` 4 GiB and 10 minutes.
+
+**The controls** (each on the twin alone, its subject's jsi run the reference):
+
+| control | the change | expected |
+|---|---|---|
+| leaf-drop | `jsi page --drop GPURenderPassEncoder.setVertexBuffer` (a WebIDL binding missing) | page/scene `different` |
+| leaf-bad-call | `jsi page --bad-call GPUQueue.writeBuffer=arg` (a binding's call refused) | page/scene `different` |
+| withheld | app/main.js's unit left out of the index | page/scene `refused absent` |
+| leaf bun:sqlite | the check's `_control/sqlite-get-last` (`JSI_BUN_SQLITE_FAULT=get-last`) on the twin | held: sqlite/basics fails |
+| leaf HTTP engine | the check's `_control/wire-canonicalized-names` (`--fault canonicalize-headers`) on the twin | held: serve/wire fails |
+| leaf WHATWG streams | the check's `_control/streams-pull-before-start` (`--fault pull-before-start`) on the twin | held: web/streams fails |
+| leaf server | the check's `_control/server-chunk-boundary-dropped` (`--fault drop-chunk-boundary`) on the twin | held: app/server fails |
+| bun-withheld | the WHATWG classes' script left out of the index | `refused absent` |
+| bun-runtime-off | `CORE_JS_RUNTIME=off`: code made at run time left to jsi's machine | `refused run-time` |
+
+Failing first: with 3c477c5e2's evaluator (`CORE_JS_EXE`, the build at key d8e00f2a…) page/scene is `refused nocount` (its jsi
+printed no count) and the withheld control fails (`refused nocount`, not `absent`): rc 1; 3c477c5e2 has no Bun twin (corejs.Main
+wraps jsi's command alone; no UnitLower). On the branch: page/scene equal (3 units on the evaluator), every Bun row equal, the
+controls ok.
+
+**Measured** (2026-12-19, this host, stage 0, GOMAXPROCS 4; `bin/core-kernel js-run-hosts --record`, 12:27:17 to 12:35:18 UTC,
+rc 0): 11 rows, 10 equal, 0 different, 1 refused (js/hello, `driver`); page/scene's 3 units on the evaluator; the Bun check on
+the twin 185 rows, all jsi's (177 of them bun:test's), its 49 controls held as on jsi, the 83 units the ones traced, 49 count
+lines, every one 0 and 0; the controls above all ok (bun-withheld: 3,235 functions of the WHATWG script on jsi's machine;
+bun-runtime-off: 324 functions of code made at run time, the Bun host's CommonJS and data modules' texts among them). Each
+Bun check about 70 s; the whole verb 8 minutes, four Bun checks (jsi's, the twin's, two controls). The Bun driver's print under
+this host's day limits needs `ARBACE_PRINT_JOBS=2` (four threads filled 6 GiB of its 8 GiB cap at 11:57).
+
+**DECISION J-S4-D5: the page's counts.** *Built: (a), as recommended; not ruled.*
+- (a) **jsi's page verb prints its AOT counts in an AOT program (`pageAOT`), as `run` and `run-batch` do: jsi alone prints
+  nothing new; jsi's key moves (d9d67303… to bbf8a301c77098fa…), its records must not move (`bin/jsi check --essential`: 1,037 rows, 0 not passing, 0 differing; `bin/jsi page --check --essential`: page/scene and js/hello pass, 9 and 3 controls held; 12:37-12:38 UTC).**
+- (b) Counts in corejs (Run printing them at exit): the page verb returns through os.Exit, corejs never sees its end.
+- (c) No counts: a page row equal on its outputs alone, blind to a unit left to jsi's machine (the withheld control could not bite).
+- *Recommended: (a).*
+
+**DECISION J-S4-D6: Bun's layer.** *Built: (a), as recommended; not ruled.*
+- (a) **On the core, with the program's units: the layer's TypeScript (js/bun), the glue and the WHATWG classes' script are
+  units the host compiles from known text, lowered and attached as the AOT level of Bun's tests compiles them (JS11.2's
+  precedent); the leaves are what the host defines in Go.**
+- (b) The layer left to jsi's machine as a leaf (the brief's words "Bun's layer as leaves"): its units marked so, their
+  functions counted apart from a refusal: a third kind of count in rt, and the layer's JavaScript never on the evaluator.
+- *Recommended: (a).* Every one of the layer's units lowers and judges pass and every row is equal with it on the core; the
+  brief's "leaves" read as the host's APIs, which stay Go. Written here for the user to rule, as it reads the brief otherwise.
+
+**DECISION J-S4-D7: the Bun twin's units.** *Built: (a), as recommended; not ruled.*
+- (a) **The units jsi's own Bun driver compiles in the same check, traced by the AOT level's `JSI_BUN_UNITS_LOG`, plus the
+  WHATWG script; the twin's trace must hold the same units (else the rows are different), a unit no entry holds counted
+  `absent`.**
+- (b) A static listing (js/bun's files, the samples' trees): misses the glue's generated texts and the modules' wrappers.
+- *Recommended: (a).*
+
+**DECISION J-S4-D8: a child bun.** *Built: (a), as recommended; not ruled.*
+- (a) **The Bun host passes `CORE_JS_UNITS`, `CORE_JS_LOG` and `CORE_JS_RUNTIME` to a child driver with the AOT level's
+  variables (aotChildEnv; the Bun driver's key moves, jsi's does not: js/bun is out of jsi's key); a child is the twin as
+  well and writes its counts.**
+- (b) Children left to jsi's machine: uncounted (a child without the variables registers nothing and writes no count line),
+  so a Bun row would be equal with a child's code on jsi's machine.
+- *Recommended: (a).* The verdict cannot see a child that lost the variables (no count line is expected of it): a limit
+  recorded here.
+
+**DECISION J-S4-D9: the shim's row.** *Built: (a), as recommended; not ruled.*
+- (a) **Refused `driver` in this slice: the shim (go/arbace/jsi/shim) is a third driver build; its twin is the next slice's,
+  as corejs.Run(main) now allows.**
+- (b) Built now: a third build for one essential row.
+- *Recommended: (a).*
+
+The gate step, designed, not added: in test/gate/crops/js.edn after core-js-run, `{:name core-js-hosts :mem-gib 4 :phase
+:essential :chain core-js :essential-when-changed :js :needs [jsi-page-essential jsi-bun-essential] :cmd "bin/core-kernel
+js-run-hosts"}`, its inputs core-js-run's with bin/lib/core/js-hosts, bin/lib/core/js-bun-build, bin/lib/jsi/bun.bash,
+bin/lib/jsi/bun-check.bash, bin/lib/jsi/page.bash, go/arbace/js/bun.ae, go/arbace/js/bun, go/arbace/jsi/bun.ae,
+go/arbace/jsi/bun, js/bun, go/arbace/wai.ae, go/arbace/wai, bin/lib/jsi/go-overlay, test/js/essential-page.txt,
+test/js/essential-bun.txt, test/js/web, test/js/bun-apps, test/js/bun-node, test/js/bun-serve, test/js/bun-spawn,
+test/js/bun-io, test/js/whatwg, test/js/controls-bun.txt and test/core/kernel/js-run-hosts-results.edn; its controls the nine
+above (in `run_js_run_hosts`).
+
+The main host's runs (owed): `bin/core-kernel js-run-hosts` on linux-amd64 (the record above expected); the Bun driver's checks
+at its new key (aotChildEnv): jsi-bun-essential (`bin/jsi bun --check --essential`: run here inside the verb, 185 rows pass,
+49 controls held), jsi-bun, jsi-bun-tests, jsi-bun-aot-essential and jsi-bun-aot; jsi's checks at its new key bbf8a301… (pageAOT):
+§29.13's list.
+
