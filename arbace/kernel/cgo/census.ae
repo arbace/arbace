@@ -18,7 +18,8 @@
                                    attribute value that changes a translation's meaning (variant-universe), how often it
                                    stands inside a function the raiser made plain (CGO-TSV: bin/core-kernel cgo-sample's
                                    cgo.tsv; LIST its list.tsv), and what never does; CGO_OPS_TABLE=FILE writes the counts
-  CGO_CENSUS_FNS=FILE writes a row per function: PROGRAM FUNCTION RUNG OPERATIONS CAUSES."
+  CGO_CENSUS_FNS=FILE writes a row per function: PROGRAM FUNCTION RUNG OPERATIONS CAUSES; CGO_CENSUS_EDN=FILE the census as
+  a record (record-text; CGO_CENSUS_LISTS the lists it names), bin/core-kernel cgo-census's."
   (:require [arbace.kernel :as k]
             [arbace.kernel.cstruct :as cs]
             [arbace.c.build :as build]
@@ -455,6 +456,29 @@
                                                                      (when (= :P2 (:rung f)) (:p3 f))))))
                                "\n")))))
 
+(defn- record-text
+  "The census as a record (bin/core-kernel cgo-census --record: test/core/kernel/cgo-census.edn): the totals of summarize,
+  the programs not raised with why, and a line a program, each function with its rung and the causes that keep it from the
+  rung above (its machine causes when M)."
+  [rows ^String lists]
+  (let [ok (keep #(nth % 2) rows)
+        s (summarize ok)
+        causes (fn [f] (sort (case (:rung f) :M (:machine f) :P1 (:p2 f) :P2 (:p3 f) nil)))]
+    (str ";; CR4b's census (doc/core/SPEC.md §14.6, §14.11): the programs of C's torture lists that ci builds a node program of\n"
+         ";; (bin/ci check's enumeration, c_list), each function placed on §14.4's ladder. Written by bin/core-kernel cgo-census\n"
+         ";; --record (arbace.kernel.cgo.census), never by hand. A function: [NAME RUNG CAUSE...], the causes those that keep it\n"
+         ";; from the rung above (its machine causes when M).\n"
+         "{:lists " (pr-str (vec (str/split lists #","))) "\n"
+         " :programs " (count rows) " :not-raised " (- (count rows) (count ok)) " :functions " (:functions s) "\n"
+         (apply str (for [kk [:fn-by-rung :ops-by-rung :machine-causes :machine-sole-cause :p1-causes :p2-causes :statics
+                              :block-statics :volatile-objects-plain :libc-callees :unit-ops]]
+                      (str " " kk " " (pr-str (get s kk)) "\n")))
+         " :not-raised-programs " (pr-str (vec (for [[id st c] rows :when (nil? c)] [id st]))) "\n"
+         " :rows\n ["
+         (str/join "\n  " (for [[id _ c] rows :when c]
+                            (pr-str [id (vec (for [f (:functions c)] (into [(:name f) (:rung f)] (causes f))))])))
+         "]}\n")))
+
 (defn- run-one [h opts ^String base ^String path ^String id]
   (try
     (let [t (cs/read-tu h opts base path)]
@@ -676,5 +700,6 @@
                         (mapv #(.get out %) (range (count jobs))))
                (do (println "census: files ROOT FILE... | list ROOT LIST [THREADS]") (System/exit 2)))]
     (when-let [f (System/getenv "CGO_CENSUS_FNS")] (fn-rows! f rows))
+    (when-let [f (System/getenv "CGO_CENSUS_EDN")] (spit f (record-text rows (or (System/getenv "CGO_CENSUS_LISTS") "-"))))
     (report! rows)
     (System/exit 0)))
