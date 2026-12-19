@@ -1,6 +1,6 @@
 /* ci-run verdict: exit 0. GNU's packed enumerations (queue 816, K3-D5; doc/core/K3-BRIEF.md §3.1's gap 4): the attribute
    after `enum` and after the enumeration's `}` (the kernel's `} __packed;`), in a declaration's specifiers, a typedef, a
-   member and a type name; ranges needing 1, 2, 4 and 8 bytes, unsigned and signed; a fixed underlying type (C23), which
+   member, a type name and a function's result; ranges needing 1, 2, 4 and 8 bytes, unsigned and signed; a fixed underlying type (C23), which
    packed leaves alone; placement in structures packed and not, a union, arrays, and bit-fields of packed enumerated types.
    Expected values from gcc 15.2's source, not yet from its run (owed to the oracle tier: bin/ci record-ref --corpus ci-run
    --only packed-enum.c): c-decl.cc finish_enum (10175-10235) gives a packed enumeration without a fixed type the narrowest
@@ -8,7 +8,8 @@
    c-common.cc 2343 c_common_type_for_size); c-parser.cc 4160-4163 gives it the attributes after `}`; c-typeck.cc 1613-1628
    makes it compatible with that type; bit-fields stay inside a unit of their type's alignment unless packed (the SysV
    psABI's rule, as ms-struct.c's gcc_struct cases). The program checks itself (abort on a difference) and prints what it
-   measured. */
+   measured, its output flushed before abort keeps every FAIL line. The review of 816 added p11 (packed before the specifiers
+   stays the member's when the enumeration is packed after `}`) and ret1 (a defined function's result type). */
 #include <stdio.h>
 #include <stdlib.h>
 #include <stddef.h>
@@ -62,6 +63,7 @@ union p7 { enum u2 e; char c[3]; };
 struct p8 { char c; enum { P8A = 300 } __attribute__((packed)) m; };
 struct p9 { char c; enum __attribute__((packed)) { P9A = -5 } m; int i; };
 struct p10 { char c; enum regs r; enum plain p; };
+struct p11 { char c; __attribute__((packed)) enum { P11A = 1 << 20 } __attribute__((packed)) e; };
 /* bit-fields of packed enumerated types */
 struct b1 { enum u1 a : 3; enum u1 b : 6; };
 struct __attribute__((packed)) b2 { enum u1 a : 3; enum u1 b : 6; };
@@ -69,6 +71,8 @@ struct b3 { char c; enum u2 x : 9; };
 struct b4 { enum s1 s : 4; enum u1 u : 4; };
 struct b5 { enum { B5A, B5B } __attribute__((packed)) g : 3, h : 2; char c; };
 struct b6 { char c; enum { B6A = 300 } __attribute__((packed)) x : 9; };
+/* a function's result */
+enum { R1A = 1, R1B = 200 } __attribute__((packed)) ret1(void) { return R1B; }
 
 int main(void) {
   SZ(enum u1, 1, 1); SZ(enum u2, 2, 2); SZ(enum u2m, 2, 2); SZ(enum u4, 4, 4); SZ(enum u4m, 4, 4); SZ(enum u8, 8, 8);
@@ -98,6 +102,8 @@ int main(void) {
   SZ(struct p8, 4, 2); EQ(offsetof(struct p8, m), 2);
   SZ(struct p9, 8, 4); EQ(offsetof(struct p9, m), 1); EQ(offsetof(struct p9, i), 4);
   SZ(struct p10, 8, 4); EQ(offsetof(struct p10, r), 1); EQ(offsetof(struct p10, p), 4);
+  SZ(struct p11, 5, 1); EQ(offsetof(struct p11, e), 1);
+  printf("ret1 %zu %d\n", sizeof(ret1()), (int)ret1()); EQ(sizeof(ret1()), 1); IS(ret1(), "uchar"); EQ(ret1(), 200);
   { enum u1 arr[10]; printf("arr %zu\n", sizeof arr); EQ(sizeof arr, 10); }
   /* bit-fields */
   SZ(struct b1, 2, 1); BIT(struct b1, a, 0, 0); BIT(struct b1, b, 1, 0);
@@ -109,6 +115,7 @@ int main(void) {
   { struct b4 v = { -3, 15 }; printf("b4 %d %d\n", (int)v.s, (int)v.u); EQ(v.s, -3); EQ(v.u, 15);
     struct b1 w = { 5, 33 }; printf("b1 %d %d\n", (int)w.a, (int)w.b); EQ(w.a, 5); EQ(w.b, 33); }
   printf("packed-enum: %d failing\n", fails);
+  fflush(stdout);
   if (fails) abort();
   return 0;
 }

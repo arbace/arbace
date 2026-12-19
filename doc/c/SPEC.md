@@ -1266,8 +1266,9 @@ The SysV x86-64 psABI's, which gcc follows (cc's `abi.go` holds the same tables 
   c-decl.cc `finish_enum` with `TYPE_PACKED`): `enum { A, B = 255 } __attribute__((packed))` is `unsigned char`, size and
   alignment 1; `-1` and `128` need `short`. A fixed underlying type keeps its own; the constants stay `int`. The forms keep the
   attributes after `}` as the declaration's `:c/type-attrs`, which the checker gives the enumeration being defined there (so
-  `} const __attribute__((packed))`, which gcc gives the declaration, reads as packed too). `-fshort-enums` is not read.
-  Measured from gcc's source, its run owed: `test/c/run/packed-enum.c`.
+  `} const __attribute__((packed))`, which gcc gives the declaration, reads as packed too); a member's `packed` before the
+  specifiers stays the member's, and a defined function's result type is the enumeration so packed. `-fshort-enums` is not
+  read. Measured from gcc's source, its run owed: `test/c/run/packed-enum.c`.
 - `#pragma pack(n)`, `__attribute__((packed))`, `aligned(n)`, `alignas` change the layout as gcc does.
 - `__attribute__((ms_struct))` lays a structure out as gcc's documented Microsoft layout (x86 type attributes, `-mms-bitfields`):
   bit-fields share a unit of their type's size only while the types' sizes agree and the next one fits; a new unit at the type's
