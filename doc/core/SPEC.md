@@ -4539,6 +4539,17 @@ overlay, which stage 0 loads as it loads the checkout's tool sources).
   so test/core/attach-thrown.edn's 64 and the native-check record stand. fuse.go from test/codegen: its 2 files byte for byte
   GOROOT/test's.
 
+- **After the merge with 789's review (f09e5ec5c, merge 63f814986):** `go request keys` keeps both sides' parts (L2's rule:
+  a part with no sample fails; fuse.go's forms the same both ways; no/such/pkg refused by name; unicode/... refused as a
+  pattern) and `attach check` gives 166 judged, 0 failed (02:44:10-02:46:53 UTC). M1's controls: the review's bound.list now
+  throws only no/such/pkg (a refusal, `UNRECORDED`, status 1; fuse.go reads to forms), and its mismatch.list (blank1.go's id
+  reading fuse.go) throws nothing, status 0. A list whose id names a recorded row while the read throws another file's
+  message (blank1.go's id reading syntax/typesw.go) and one whose thrown read has no row (helloworld.go's id reading
+  typesw.go, with blank1.go and a read that converts) give status 0 with 300a229a1's attach layer and `UNRECORDED`, status
+  1, at the merge. linux-errtest whole in one process (`attach corpus go go:linux-errtest both 1`, 02:50:38-02:58:07): 659,
+  595 the same (73 error forms), 64 thrown alike, each its recorded row; the client's peak 5,423 MiB, the server's 5,245.
+  linux-errtest every 10th by `-main read --full`, f09e5ec5c against the merge: 106 files and 66 tsv rows the same.
+
 **DECISION CR10-G8: where a program's directory is fixed.**
 - (a) **The loader's header**: a program under $GOROOT/test has its `:dir` relative to it, as its key; one elsewhere keeps
   its argument's (mode `:full` looks for its text under GOROOT/test, and fails by name when what it finds is not the file).
