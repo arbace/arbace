@@ -1013,30 +1013,72 @@
 
 (defn- scheme-error-row
   "scheme error records (queue 815): probe/bad, \"(a\" (a rejection no record names), fails by name; probe/tok-0004, the same
-  text (Chez's rejection, its record's), does not; the matcher refuses tok-0004's rejection with no message or another class."
+  text (Chez's rejection, its record's), does not; the matcher refuses tok-0004's rejection with no message, another class,
+  another message (its class kept) or another offset (the review's M1), and takes srfi-1/LICENSES/MIT.txt's recorded rejection
+  (Chez's class, the reader's words and offset) but not with its message changed."
   [^String root]
   (let [it (fn [id] {:id (str "probe/" id) :corpus "probe" :args {:text "(a" :full true}})
         er (error-records :scheme) rec (when er ((:records er) root))
         e (:error (outcome #(at/read-local :scheme {:text "(a" :full true})))
         e (when (map? e) (assoc e :report nil))
         un #(when er (error-unrecorded er rec "probe" "tok-0004" %))
-        mok (boolean (and er (map? e) (nil? (un e)) (some? (un (dissoc e :message))) (some? (un (assoc e :class :bad-dot)))))]
+        mw (get-in rec ["srfi-1" "LICENSES/MIT.txt"])
+        me {:class ((requiring-resolve 'arbace.repr.scheme.check/chez-class) (str (:message (:chez mw)))) :message (:message mw) :at (:at mw)}
+        mun #(when er (error-unrecorded er rec "srfi-1" "LICENSES/MIT.txt" %))
+        mok (boolean (and er (map? e) (nil? (un e)) (some? (un (dissoc e :message))) (some? (un (assoc e :class :bad-dot)))
+                          (some? (un (assoc e :message "x"))) (some? (un (update e :at #(inc (long (or % 0))))))
+                          mw (nil? (mun me)) (some? (mun (assoc me :message (str (:message me) " (control)"))))))]
     (records-row root :scheme [(it "bad") (it "tok-0004")] "both" [["UNRECORDED ERROR probe/bad" "no recorded rejection"]]
-                 [mok (str "; tok-0004's rejection its record's, not with no message nor another class: " mok)])))
+                 [mok (str "; tok-0004's rejection its record's, not with no message, another class, message or offset, and MIT.txt's "
+                           (pr-str me) " its record's, not with its message changed: " mok)])))
+
+(defn- unchecked-row
+  "unchecked corpora (queue 815's review, M2): a run both ways of chez-mats/bad, \"(a\" (Scheme's corpus chez-mats is :unchecked,
+  its record owed), names it UNCHECKED ERROR and fails; with --owed (corpus's OWED) it names it the same and passes."
+  [^String root]
+  (let [f (str root "/.tmp/attach-check/scheme-unchecked.list")
+        _ (write-bytes f (.getBytes (str (pr-str {:id "chez-mats/bad" :corpus "chez-mats" :args {:text "(a" :full true}}) "\n") "UTF-8"))
+        run (fn [owed] (let [w (java.io.StringWriter.)
+                             ok (binding [*out* w] (try (corpus root :scheme (str "list:" f) "both" 1 owed) (catch Throwable e (println "thrown:" (.getMessage e)) :thrown)))]
+                         [ok (filter #(re-find #"^UNCHECKED ERROR chez-mats/bad: " (str/trim %)) (str/split-lines (str w)))]))
+        [ok0 l0] (run false) [ok1 l1] (run true)]
+    ["unchecked corpora" (and (false? ok0) (true? ok1) (= 1 (count l0) (count l1)))
+     (str "chez-mats/bad both ways: without --owed " (pr-str ok0) ", with " (pr-str ok1) "; " (str/trim (str (first l0))))]))
 
 (defn- mlir-error-row
   "mlir error records (queue 815): IR/bad.mlir#0, a section that uses an undeclared value (a rejection no record names), fails by
   name both ways; the matcher takes Dialect/Affine/invalid.mlir#27's recorded rejection (test/mlir/read-results.edn) and refuses it
-  with another line, another message or none."
+  with another line, another message or none; with directives (the review's M4) it takes it under one aimed at its line, or the
+  next, whose text its message holds, and refuses it under one aimed two lines off or with other words, and refuses a {:custom}."
   [^String root]
   (let [er (error-records :mlir) rec (when er ((:records er) root))
         want (get-in rec ["Dialect" "Affine/invalid.mlir#27"])
         un #(when er (error-unrecorded er rec "Dialect" "Affine/invalid.mlir#27" %))
         mok (boolean (and want (nil? (un want)) (some? (un (update want :line inc))) (some? (un (assoc want :msg "x")))
-                          (some? (un (dissoc want :msg)))))]
+                          (some? (un (dissoc want :msg)))
+                          (let [w (:msg want) l (:line want) d #(assoc want :directives %)]
+                            (and (nil? (un (d [[l (subs w 0 (min 12 (count w)))]]))) (nil? (un (d [[(dec l) w] [(+ l 5) "x"]])))
+                                 (some? (un (d [[(+ l 2) w]]))) (some? (un (d [[l "not its words"]])))))
+                          (some? (un {:custom '(x)}))))]
     (records-row root :mlir [{:id "IR/bad.mlir#0" :corpus "IR" :args {:text "func.func @f() {\n  \"foo.bar\"(%y) : (i32) -> ()\n  return\n}\n"}}]
                  "both" [["UNRECORDED ERROR IR/bad.mlir#0" "no recorded rejection"]]
                  [mok (str "; Dialect/Affine/invalid.mlir#27's recorded rejection " (pr-str want) " its record's, not with another line, message or none: " mok)])))
+
+(defn- c-max-nest-row
+  "c :max-nest (queue 815's item 31 (a)): the request's nesting bound reaches the parse: a run both ways of c-nest/deep.c, a
+  declarator nested 50 levels, read with :max-nest 10 (the parse's panic, an error form no record names: UNRECORDED ERROR
+  c-nest/deep-10) and without (its default bound, read whole); and :max-nest \"10\", 0 and 1000001 refused before the read,
+  {:class :request}."
+  [^String root]
+  (let [f (str root "/.tmp/attach-check/c-nest/deep.c")
+        _ (write-bytes f (.getBytes (str "int " (apply str (repeat 50 "(*")) "x" (apply str (repeat 50 ")")) ";\n") "UTF-8"))
+        a {:path f :std "gnu23" :opts ["-std=gnu23"]}
+        [_ ok d] (records-row root :c [{:id "c-nest/deep-10" :corpus "c-nest" :args (assoc a :max-nest 10)}
+                                       {:id "c-nest/deep" :corpus "c-nest" :args a}]
+                              "both" [["UNRECORDED ERROR c-nest/deep-10" "no record of corpus c-nest"]] [true ""])
+        bad (for [m ["10" 0 1000001]] (outcome #(at/read-local :c (assoc a :max-nest m))))
+        vok (every? #(and (vector? %) (= :thrown (first %)) (= :request (:class (nth % 2 nil)))) bad)]
+    ["c max-nest" (boolean (and ok vok)) (str d "; :max-nest \"10\", 0, 1000001 refused {:class :request}: " vok)]))
 
 (defn- c-error-row
   "c error records (queue 815): torture-execute's bad.c (a file the reader rejects, no record's) fails by name both ways; the
@@ -1050,32 +1092,65 @@
         e {:detail (:detail want)}
         un #(when er (error-unrecorded er rec "torture-execute" "20020404-1.c" %))
         mok (boolean (and want (nil? (un e)) (some? (un (assoc e :class :panic))) (some? (un (assoc e :detail "x")))
-                          (some? (un {}))))]
+                          (some? (un {}))))
+        ;; item 31: torture-compile's four :eval-limits rows, judged as an evaluated read's and as a compiled host's (a synthetic
+        ;; row: only the judge, the VM builds no compiled C server)
+        pe {:detail "panic: stack overflow" :class :panic}
+        lun #(when er (error-unrecorded er rec "torture-compile" % %2))
+        fs ["limits-declparen.c" "limits-exprparen.c" "limits-pointer.c" "limits-structnest.c"]
+        lok (boolean (and (every? #(nil? (lun % (assoc pe :evaluated true))) fs)
+                          (every? #(some? (lun % (assoc pe :evaluated false))) fs)
+                          (every? #(some? (lun % (dissoc pe :evaluated))) fs)
+                          (some? (lun "limits-blockid.c" (assoc pe :evaluated true)))
+                          (some? (un (assoc e :class :panic :evaluated true)))))]
     (records-row root :c [{:id "bad.c" :corpus "torture-execute" :args {:path "bad.c" :base d :std "gnu23" :opts ["-std=gnu23"]}}]
                  "both" [["UNRECORDED ERROR torture-execute/bad.c" "no recorded rejection"]]
-                 [mok (str "; 20020404-1.c's recorded rejection " (pr-str want) " its record's, not as a panic, with another message or none: " mok)])))
+                 [(and mok lok) (str "; 20020404-1.c's recorded rejection " (pr-str want) " its record's, not as a panic, with another message or none: " mok
+                                     "; torture-compile's four limits-*.c :eval-limits panics taken from an evaluated read, refused as a compiled host's: " lok)])))
 
 (defn- py-error-row
-  "python error records (queue 815): errors/bad.py (a file ast.parse rejects, no record's) fails by name both ways; the matcher
-  takes errors/future-braces.py's recorded rejection (test/python/corpora.edn's :rejected) and refuses it as the dumper's own
-  failure (HelperError), with another message or none."
+  "python error records (queue 815): errors/bad.py (a file ast.parse rejects, no record's) and errors/tc.py (one read only
+  without type comments, its module's :type-comments :rejected; the review's H2) fail by name both ways; the matcher takes
+  errors/future-braces.py's recorded rejection (test/python/corpora.edn's :rejected) and refuses it as the dumper's own failure
+  (HelperError), with another message or none, and refuses there the error {:type-comments :rejected}, which only lib-test's
+  :type-comments row (Lib/test/test_tarfile.py) takes, not an error form."
   [^String root]
   (let [f (str root "/.tmp/attach-check/py-bad/bad.py")
         _ (write-bytes f (.getBytes "def f(:\n    pass\n" "UTF-8"))
+        ftc (str root "/.tmp/attach-check/py-bad/tc.py")
+        _ (write-bytes ftc (.getBytes "x = 1\npass  # type: int\n" "UTF-8"))
+        tc {:type-comments :rejected}
         er (error-records :python) rec (when er ((:records er) root))
         want (get-in rec ["errors" "future-braces.py"])
         e (list 'python/error 'SyntaxError "not a chance" :pos [1 1 1 1])
         un #(when er (error-unrecorded er rec "errors" "future-braces.py" %))
         mok (boolean (and want (nil? (un e)) (some? (un (list 'python/error 'HelperError "not a chance")))
-                          (some? (un (list 'python/error 'SyntaxError "x"))) (some? (un (list 'python/error 'SyntaxError nil)))))]
-    (records-row root :python [{:id "errors/bad.py" :corpus "errors" :args {:path f :main "bad.py" :full true}}]
-                 "both" [["UNRECORDED ERROR errors/bad.py" "no recorded rejection"]]
-                 [mok (str "; future-braces.py's recorded rejection " (pr-str want) " its record's, not as a HelperError, with another message or none: " mok)])))
+                          (some? (un (list 'python/error 'SyntaxError "x"))) (some? (un (list 'python/error 'SyntaxError nil)))))
+        tw (get-in rec ["lib-test" "Lib/test/test_tarfile.py"])
+        tun #(when er (error-unrecorded er rec "lib-test" "Lib/test/test_tarfile.py" %))
+        tok (boolean (and (:type-comments tw) (nil? (tun tc)) (some? (tun (list 'python/error 'SyntaxError (:msg tw) :pos [1 1 1 1])))
+                          (some? (un tc))))]
+    (records-row root :python [{:id "errors/bad.py" :corpus "errors" :args {:path f :main "bad.py" :full true}}
+                               {:id "errors/tc.py" :corpus "errors" :args {:path ftc :main "tc.py" :full true}}]
+                 "both" [["UNRECORDED ERROR errors/bad.py" "no recorded rejection"] ["UNRECORDED ERROR errors/tc.py" "no recorded rejection"]]
+                 [(and mok tok) (str "; future-braces.py's recorded rejection " (pr-str want) " its record's, not as a HelperError, with another message or none: " mok
+                                     "; test_tarfile.py's :type-comments row takes " (pr-str tc) ", not an error form, and future-braces.py's not it: " tok)])))
+
+(def ^:private oc-toplevel-verdict
+  "An own verdict of test/ocaml/read-results.edn that the corpus reads the file as a toplevel phrase list (queue 815's review, H1)"
+  #"^own verdict: read as the (expect tool|script|toplevel) reads ")
+
+(def ^:private oc-rejection-verdict
+  "An own verdict of test/ocaml/read-results.edn that the file is rejected (a test's expected rejection), or read only as another
+  tool's output (queue 815's review, H1)"
+  #"^own verdict: (ocamlc\.byte's expected rejection|the (toplevel|script)'s expected rejection|mucppo's output |read as part of mucppo's outputs |tools/sync_stdlib_docs expands it )")
 
 (defn- oc-error-row
   "ocaml error records (queue 815): samples/bad.ml (a file the parser rejects, no record's) fails by name both ways; the matcher
   takes testsuite's parse-errors/pr7847.ml's recorded rejection (test/ocaml/attach-rejects.edn) and refuses it with another kind,
-  another message or none."
+  another message or none; read-results.edn's own verdicts sort as they must (H1): pr7847.ml's (ocamlc.byte's expected
+  rejection) a rejection, not a toplevel read; tool-toplevel/pr7060.ml's (read as the toplevel reads it) a toplevel read, not a
+  rejection."
   [^String root]
   (let [f (str root "/.tmp/attach-check/oc-bad/bad.ml")
         _ (write-bytes f (.getBytes "let x = (1 +\n" "UTF-8"))
@@ -1085,10 +1160,34 @@
         e (list 'ocaml/error (:kind want) (:msg want))
         un #(when er (error-unrecorded er rec "testsuite" k %))
         mok (boolean (and want (nil? (un e)) (some? (un (list 'ocaml/error :x (:msg want))))
-                          (some? (un (list 'ocaml/error (:kind want) "x"))) (some? (un (list 'ocaml/error (:kind want) nil)))))]
+                          (some? (un (list 'ocaml/error (:kind want) "x"))) (some? (un (list 'ocaml/error (:kind want) nil)))))
+        own (into {} (for [[id _ r] (read-string (slurp (str root "/test/ocaml/read-results.edn")))] [id (str r)]))
+        v1 (own (str "testsuite/" k)) v2 (own "testsuite/testsuite/tests/tool-toplevel/pr7060.ml")
+        vok (boolean (and v1 v2 (re-find oc-rejection-verdict v1) (not (re-find oc-toplevel-verdict v1))
+                          (re-find oc-toplevel-verdict v2) (not (re-find oc-rejection-verdict v2))))]
     (records-row root :ocaml [{:id "samples/bad.ml" :corpus "samples" :args {:path f :file "bad.ml" :full true}}]
                  "both" [["UNRECORDED ERROR samples/bad.ml" "no recorded rejection"]]
-                 [mok (str "; pr7847.ml's recorded rejection " (pr-str want) " its record's, not with another kind, message or none: " mok)])))
+                 [(and mok vok) (str "; pr7847.ml's recorded rejection " (pr-str want) " its record's, not with another kind, message or none: "
+                                     mok "; pr7847.ml's own verdict a rejection, pr7060.ml's a toplevel read: " vok)])))
+
+(defn- asm-error-row
+  "asm error records (queue 815's review, H3): a run both ways of five riscv64 texts, each holding (asm/unread ...): asm/in-if1
+  (.if 1, an assembled block, its statement refused) and asm/recover (the same statement under :recover, no test) fail by name,
+  UNRECORDED ERROR ID@2 and ID@1; asm/in-if0 (.if 0, a block left out), asm/in-else (the .else of .if 1) and asm/stated (an error
+  test whose CHECK line states the error at that line) do not."
+  [^String root]
+  (let [bad "addi a0, a1, )\n"
+        it (fn [id text & [t]] (cond-> {:id (str "asm/" id) :corpus "asm" :args {:text text :arch "riscv64" :full true :recover (boolean t)}}
+                                 t (assoc :asm-test t)))
+        [nm ok d] (records-row root :asm [(it "in-if1" (str ".if 1\n" bad ".endif\nnop\n"))
+                                          (it "recover" bad {})
+                                          (it "in-if0" (str ".if 0\n" bad ".endif\nnop\n"))
+                                          (it "in-else" (str ".if 1\nnop\n.else\n" bad ".endif\n"))
+                                          (it "stated" (str "# RUN: not llvm-mc -triple riscv64 %s 2>&1 | FileCheck %s\n# CHECK: :[[@LINE+1]]:14: error: unexpected token\n" bad)
+                                              {:error-test true})]
+                               "both" [["UNRECORDED ERROR asm/in-if1@2" "the record's rejection"]
+                                       ["UNRECORDED ERROR asm/recover@1" "the record's rejection"]] [true ""])]
+    ["asm error records" ok d]))
 
 (defn- thrown-row
   "CROP thrown records (queue 815): a read of a file that is not there, CROP/missing (it throws both ways), fails by name, UNRECORDED
@@ -1101,19 +1200,25 @@
 (defn- llvm-thrown-row
   "llvm thrown records (queue 815): attrs-p17 (a probe opt rejects with the reader's message, its record's) passes; the same
   probe's id attrs-p52 over a module the reader rejects in other words (another message) and bad (an id opt's record lacks)
-  fail by name, both ways; the matcher refuses p17's message from the reader's own refusal (\"(at ...)\") or with no line."
+  fail by name, both ways, and so does attrs-p17's id over another module (p17's text after a comment line: opt's words, at
+  another line; queue 815's review, M3: the module is not the record's); the matcher refuses p17's message from the reader's own
+  refusal (\"(at ...)\") or with no line."
   [^String root]
   (let [d (str root "/.tmp/attach-check/llvm")
         _ (write-bytes (str d "/other.ll") (.getBytes "define void @f() {\n  ret void\n\n" "UTF-8"))
+        p17 (str root "/test/llvm/probes/attrs/p17.ll")
+        _ (write-bytes (str d "/other17.ll") (.getBytes (str "; not p17\n" (slurp p17)) "UTF-8"))
         it (fn [id p] {:id id :corpus "llvm" :args {:path p :full true}})
         tr (:llvm thrown-records) rec (when (map? tr) ((:records tr) root))
         want (get-in rec ["llvm" "attrs-p17"])
         mok (boolean (and want (llvm-thrown-match want (str "llvm: line 3: " (:first want)))
                           (not (llvm-thrown-match want (str "llvm: line 3: " (:first want) " (at \"x\")")))
                           (not (llvm-thrown-match want (:first want)))))
-        [nm ok dt] (records-row root :llvm [(it "attrs-p17" (str root "/test/llvm/probes/attrs/p17.ll"))
-                                            (it "attrs-p52" (str d "/other.ll")) (it "bad" (str d "/other.ll"))]
-                                "both" [["UNRECORDED attrs-p52" "the record's message is"] ["UNRECORDED bad" "no recorded failure"]]
+        [nm ok dt] (records-row root :llvm [(it "attrs-p17" p17)
+                                            (it "attrs-p52" (str d "/other.ll")) (it "bad" (str d "/other.ll"))
+                                            (it "attrs-p17" (str d "/other17.ll"))]
+                                "both" [["UNRECORDED attrs-p52" "the record's message is"] ["UNRECORDED bad" "no recorded failure"]
+                                        ["UNRECORDED attrs-p17" "the module is not the record's"]]
                                 [mok (str "; attrs-p17's record " (pr-str want) ", not the reader's own refusal's words nor without its line: " mok)])]
     ["llvm thrown records" ok dt]))
 
@@ -1283,7 +1388,8 @@
       (when (= crop :wasm) [(wasm-error-row root)])
       (when (= crop :python) [(py-error-row root)])
       (when (= crop :ocaml) [(oc-error-row root)])
-      (when (= crop :asm) [(thrown-row root :asm {:path (str root "/.tmp/attach-check/missing.s") :arch "riscv64" :full true})])
+      (when (= crop :asm) [(thrown-row root :asm {:path (str root "/.tmp/attach-check/missing.s") :arch "riscv64" :full true})
+                           (asm-error-row root)])
       (when (= crop :llvm) [(llvm-thrown-row root)])
       (when (= crop :jvm) [(thrown-row root :jvm {:path (str root "/.tmp/attach-check/missing.class")})])
       (when (= crop :rust) (rust-rows root args local rem)))))
@@ -1291,7 +1397,7 @@
 (defn check [^String root]
   (let [rows (concat (samples root)
                      ;; the pilot crops' error records (queue 815), the crops of samples
-                     [(c-error-row root) (scheme-error-row root) (mlir-error-row root)]
+                     [(c-error-row root) (c-max-nest-row root) (scheme-error-row root) (unchecked-row root) (mlir-error-row root)]
                      (mapcat #(crop-rows root %) (keys crop-samples)) (controls))
         bad (remove second rows)]
     (doseq [[nm ok d] rows] (println (str "   " (if ok "ok  " "FAIL") " " nm ": " d)))
@@ -1302,13 +1408,14 @@
 ;; a read corpus (§17.8)
 
 (defn- torture-items
-  "A list's files (core-kernel attach lists' DIR/ID, its corpus ID the directory's name, queue 815's error records')."
+  "A list's files (core-kernel attach lists' DIR/ID, its corpus ID the directory's name, queue 815's error records'), read with the
+  round trip's nesting bound, :max-nest 20,000 (bin/lib/repr-c/roundtrip's REPR_C_MAX_NEST; queue 815's item 31)."
   [^String dir]
   (let [base (str/trim (slurp (str dir "/base.txt")))
         c (.getName (java.io.File. dir))]
     (vec (for [l (str/split-lines (slurp (str dir "/gcc.list"))) :when (not (str/blank? l))
                :let [[_ std args rdn] (str/split l #"\t" -1)]]
-           {:id rdn :corpus c :args {:path rdn :base base :std std
+           {:id rdn :corpus c :args {:path rdn :base base :std std :max-nest 20000
                            :opts (vec (cons (str "-std=" std) (remove str/blank? (str/split (or args "") #" "))))}}))))
 
 (defn- musl-items [^String root]
@@ -1345,12 +1452,21 @@
 (defn- asm-items
   "A list of bin/repr-asm --arch ARCH corpus lists (NAME<tab>PATH<tab>FLAGS a line, .tmp/repr-asm/lists/ID.list), each file's
   read as the round trip's check reads it (arbace.repr.asm's check): the syntax and lexer options of its flags, gnu/*recover*
-  for an error test, its input or a file no llvm-mc reads, mode :full."
+  for an error test, its input or a file no llvm-mc reads, mode :full. The items' corpus is asm, and :asm-test the round trip's
+  options of the file's test (:error-test, :error-input, :not-input, :main, :part; asm-unread-errors judges its refusals by
+  them, queue 815's review, H3)."
   [arch ^String list]
   (vec (for [l (str/split-lines (slurp list)) :when (not (str/blank? l))
              :let [[n p fl] (str/split l #"\t" -1)
                    fl (set (str/split (or fl "") #" "))]]
-         {:id n :args (cond-> {:path p :arch arch :full true}
+         {:id n :corpus "asm"
+          :asm-test (cond-> {}
+                      (fl "reject") (assoc :error-test true)
+                      (fl "error-input") (assoc :error-input true)
+                      (fl "not-input") (assoc :not-input true)
+                      (some #(str/starts-with? % "split=") fl) (assoc :main (some #(when (str/starts-with? % "split=") (subs % 6)) fl))
+                      (some #(str/starts-with? % "part=") fl) (assoc :part (some #(when (str/starts-with? % "part=") (subs % 5)) fl)))
+          :args (cond-> {:path p :arch arch :full true}
                         (some fl ["plan9" "apple" "intel" "dis"]) (assoc :syntax (some fl ["plan9" "apple" "intel" "dis"]))
                         (fl "masm-integers") (assoc :masm-integers true)
                         (fl "motorola-integers") (assoc :motorola-integers true)
@@ -1744,10 +1860,15 @@
   as wc -l counts them) are not attach-corpora.edn's :lines; or whose digest (sums-digest of the selection's sha256sum lines,
   \"SHA256  REL\") is not attach-corpora.edn's :digest (measured from the pins' own tarballs, the corpora file recording
   none; queue 788, CR10-O2). Each read natively in mode :full under REL, as the round trip's native
-  read --root names its files; the id CORPUS/REL, the item's :corpus CORPUS. A file in two corpora read once, under its first."
+  read --root names its files; the id CORPUS/REL, the item's :corpus CORPUS. A file in two corpora read once, under its first.
+  A file the corpus reads as a toplevel phrase list, by its own verdict in test/ocaml/read-results.edn (\"own verdict: read as
+  the expect tool|script|toplevel reads ...\", bin/repr-ocaml own-read's), is read so (:toplevel true; queue 815's review, H1)."
   [^String root ^String spec]
   (let [corpora (:corpora (read-string (slurp (str root "/test/ocaml/corpora.edn"))))
         digests (:ocaml (read-string (slurp (str root "/test/core/attach-corpora.edn"))))
+        top (set (for [[id st r] (read-string (slurp (str root "/test/ocaml/read-results.edn")))
+                       :when (and (= "pass" st) (re-find oc-toplevel-verdict (str r)))]
+                   id))
         seen (java.util.HashSet.)]
     (vec (for [c (str/split spec #",")
                :let [[id dir] (str/split c #"@" 2)
@@ -1787,17 +1908,27 @@
                r rels
                :let [path (str (.getPath base) "/" r)]
                :when (.add seen path)]
-           {:id (str id "/" r) :corpus id :args {:path path :file r :full true}}))))
+           {:id (str id "/" r) :corpus id
+            :args (cond-> {:path path :file r :full true} (contains? top (str id "/" r)) (assoc :toplevel true))}))))
 
 (defn- wast-items
   "The testsuite's scripts under DIR, as bin/repr-wasm wast lists them (the root's, then proposals/, legacy/ and custom/'s,
-  each sorted): one :read-wast a script."
-  [^String dir]
+  each sorted): one :read-wast a script. Refused before any read (queue 815's review, L5: the record keys by command ordinal) when
+  the selection's count, newlines or digest (sums-digest) is not test/core/attach-corpora.edn's :wasm testsuite row."
+  [^String root ^String dir]
   (let [rel (fn [^java.io.File f] (subs (.getPath f) (inc (count dir))))
         root-ws (sort (filter #(str/ends-with? % ".wast") (.list (java.io.File. dir))))
         sub (sort (for [d ["proposals" "legacy" "custom"] ^java.io.File f (file-seq (java.io.File. (str dir "/" d)))
-                        :when (and (.isFile f) (str/ends-with? (.getName f) ".wast"))] (rel f)))]
-    (vec (for [f (concat root-ws sub)] {:id (str "testsuite/" f) :args {:verb :read-wast :path (str dir "/" f)}}))))
+                        :when (and (.isFile f) (str/ends-with? (.getName f) ".wast"))] (rel f)))
+        fs (concat root-ws sub)
+        rec (get-in (read-string (slurp (str root "/test/core/attach-corpora.edn"))) [:wasm "testsuite"])
+        nl (reduce + 0 (for [f fs :let [^bytes b (java.nio.file.Files/readAllBytes (.toPath (java.io.File. (str dir "/" f))))]]
+                         (loop [i 0 n 0] (if (< i (alength b)) (recur (inc i) (if (== 10 (long (aget b i))) (inc n) n)) n))))]
+    (when-not (and (= (count fs) (:files rec)) (= nl (:lines rec)))
+      (throw (ex-info (str "attach corpus: testsuite under " dir " selects " (count fs) " scripts of " nl " lines, not its :files "
+                           (:files rec) " and :lines " (:lines rec) " (test/core/attach-corpora.edn)") {})))
+    (digest-check! "testsuite" dir (:digest rec) "test/core/attach-corpora.edn" (for [f fs] [f (java.io.File. (str dir "/" f))]))
+    (vec (for [f fs] {:id (str "testsuite/" f) :args {:verb :read-wast :path (str dir "/" f)}}))))
 
 (defn- go-thrown-records
   "The reads Go's corpora may find thrown, by name (queue 789's review, M1): per corpus, {KEY MESSAGE}, test/repr/go/
@@ -1811,27 +1942,42 @@
 
 (defn- llvm-thrown-records
   "The modules LLVM's lists hold that opt 23.1.5 itself rejects (queue 815): test/llvm/ref-opt23.edn's entries of :verdict :invalid
-  (bin/repr-llvm record-opt's record of opt -passes=verify, the oracle's), by name in corpus llvm: {:first MESSAGE}, opt's first
-  message as verify-check takes it."
+  (bin/repr-llvm record-opt's record of opt -passes=verify, the oracle's), by name in corpus llvm: {:first MESSAGE :ll SHA256},
+  opt's first message as verify-check takes it and the module's SHA-256 opt read (queue 815's review, M3: the name alone does
+  not say the module is the one opt judged). The record keeps no line of opt's error: record-opt would need to keep its first
+  error's line (stderr's `FILE:LINE:COL: error:`) beside :first, the main host's to re-record, for the reader's `line N` to be
+  compared too."
   [^String root]
   {"llvm" (into {} (for [l (str/split-lines (slurp (str root "/test/llvm/ref-opt23.edn"))) :when (str/starts-with? l "{:id ")
                          :let [m (read-string l)] :when (= :invalid (:verdict m))]
-                     [(:id m) {:first (:first m)}]))})
+                     [(:id m) {:first (:first m) :ll (:ll m)}]))})
+
+(defn- llvm-module-why
+  "Why the module an LLVM item read is not its record's WANT (queue 815's review, M3): its SHA-256 not the record's :ll, or nil
+  (with the thrown message M, nil too where M is not the record's: its words are the reason named)."
+  [want it & [m]]
+  (let [p (:path (:args it))
+        h (when (and p (.isFile (java.io.File. ^String p))) (enc/hex (enc/sha256 (java.nio.file.Files/readAllBytes (.toPath (java.io.File. ^String p))))))]
+    (when-not (or (and (string? (:ll want)) (= (:ll want) h)) (and m (not (llvm-thrown-match want m))))
+      (str "the module is not the record's: its sha256 " (or h "(none)") ", ref-opt23.edn's :ll " (pr-str (:ll want))))))
 
 (defn- llvm-thrown-match
   "Whether a thrown read's message M is its record's WANT (queue 815): M is LLParser's error as the reader throws it (read.ae's
   llerr: \"llvm: line N: \" and its :llvm/message, LLVM's words) and that message is opt's first, equal, as verify-check compares
-  them (verify.ae's verify-file, bin/repr-llvm's sm). The reader's own refusals (\"(at ...)\", the lexer's offsets) never match."
-  [want ^String m]
+  them (verify.ae's verify-file, bin/repr-llvm's sm). The reader's own refusals (\"(at ...)\", the lexer's offsets) never match.
+  With the item IT, its module must be the record's too (llvm-module-why)."
+  [want ^String m & [it]]
   (boolean (when-let [[_ msg] (re-find #"^llvm: line \d+: (.*)$" m)]
-             (and (string? (:first want)) (not (str/blank? (:first want))) (= (:first want) msg)))))
+             (and (string? (:first want)) (not (str/blank? (:first want))) (= (:first want) msg)
+                  (or (nil? it) (nil? (llvm-module-why want it)))))))
 
 (def thrown-records
   "The crops whose corpora's thrown reads are checked one by one against a reader's record (queue 789's review, M1), not only
   counted against test/core/attach-thrown.edn's bound: crop -> (fn [root] {CORPUS {KEY MESSAGE}}), an item's id CORPUS/KEY. A
   thrown read whose corpus has no row, whose KEY has none, or whose message is not its row's fails by name (UNRECORDED), so a
-  sampled run allows only its own sample's recorded reads. A crop's entry may be {:records F :match (fn [WANT MESSAGE])} where its
-  record is not the message itself (LLVM's, queue 815); an item's id without its corpus is its key."
+  sampled run allows only its own sample's recorded reads. A crop's entry may be {:records F :match (fn [WANT MESSAGE ITEM])} where its
+  record is not the message itself (LLVM's, queue 815; :why (fn [WANT ITEM MESSAGE]) the reason it names, else the record's message); an
+  item's id without its corpus is its key."
   {:go go-thrown-records
    ;; Rust's (queue 790): repr/rust records no read of these corpora that throws (test/rust/roundtrip-CORPUS-known.edn lists
    ;; the tree and interface levels' differences of files read, none a conversion that fails; a file rustc's parser rejects is an
@@ -1842,7 +1988,7 @@
    :asm (fn [_] {}) :jvm (fn [_] {})
    ;; LLVM's (queue 815): opt's own rejections by name, its first message (a map: :records and :match, the message not compared
    ;; whole: it carries the reader's line, which opt's record does not)
-   :llvm {:records llvm-thrown-records :match llvm-thrown-match}})
+   :llvm {:records llvm-thrown-records :match llvm-thrown-match :why llvm-module-why}})
 
 (defn- go-error-records
   "The reads Go's corpora may find rejected, an error form (queue 790's review, M1, Go's): test/repr/go/native-check-results.edn
@@ -1895,7 +2041,8 @@
 (defn- wasm-command-errors
   "The rejections a Wasm script's value holds (queue 815; the reader's own failure as a value, 790's review's M1 shape): each
   command read :malformed M (the reader's rejection) or :crash M (another exception), keyed K#N (N the command's ordinal), with its
-  head and the message the script expects (an assert_malformed's string, read from the script again)."
+  head and, for an assert_malformed or assert_malformed_custom, the message the script expects (its string, read from the script
+  again; queue 815's review, L2: no other command has one)."
   [it v k]
   (let [bad (filter #(and (map? %) (or (contains? % :malformed) (contains? % :crash))) (when (map? v) (:forms v)))]
     (when (seq bad)
@@ -1905,7 +2052,8 @@
             expect (fn [n] (let [x (nth (:xs (nth cmds (dec (long n)) nil)) 2 nil)]
                              (when (and (map? x) (bytes? (:b x))) (String. ^bytes (:b x) java.nio.charset.StandardCharsets/UTF_8))))]
         (vec (for [c bad]
-               [(str k "#" (:k c)) (cond-> (select-keys c [:head :malformed :crash]) true (assoc :expect (expect (:k c))))]))))))
+               [(str k "#" (:k c)) (cond-> (select-keys c [:head :malformed :crash])
+                                     (#{"assert_malformed" "assert_malformed_custom"} (:head c)) (assoc :expect (expect (:k c))))]))))))
 
 (defn- wasm-error-match
   "Whether rejection E is its record's WANT (queue 815): the script expects it (an assert_malformed's), the reader's own rejection
@@ -1925,9 +2073,13 @@
   test/scheme/check-read-results.edn's verdict, keyed as the corpus run's ids (CORPUS/PATH; probe/ID): {:chez ERROR (nil where Chez
   reads it) :verdict STATUS}, a probe always (its reference may be the report's grammar, SCS5 (b)), a corpus file only where Chez
   rejects it. Corpora repr/scheme's check does not read against Chez (test/scheme/corpora.edn's :check false: chez-mats, Chez's
-  dialect, and ecraven-r7rs, R7RS's) have no record here, :unchecked (Chez's dumps of them are not in the pack)."
+  dialect, and ecraven-r7rs, R7RS's) have no record here, :unchecked (Chez's dumps of them are not in the pack). Each row has
+  the reader's own :message and :at, test/scheme/attach-rejects.edn's (queue 815's review, M1), whose AT is Chez's where Chez
+  rejects the file but at a row marked :chez-at (Chez's, a recorded difference): refused otherwise, or for a row of an id the
+  record lacks."
   [^String root]
-  (let [verdict (into {} (for [[k st] (read-string (slurp (str root "/test/scheme/check-read-results.edn")))] [k st]))
+  (let [own (read-string (slurp (str root "/test/scheme/attach-rejects.edn")))
+        verdict (into {} (for [[k st] (read-string (slurp (str root "/test/scheme/check-read-results.edn")))] [k st]))
         dumps (for [^java.io.File f (sort (.listFiles (java.io.File. (str root "/test/scheme/records/essential"))))
                     d (read-string (str "[" (slurp f) "]"))]
                 d)
@@ -1938,12 +2090,23 @@
                    :when (and id (or (:error d) (str/starts-with? id "probe/")))]
                [id {:chez (:error d) :verdict (get verdict id)}])
         corpora (:corpora (read-string (slurp (str root "/test/scheme/corpora.edn"))))]
-    (merge (into {} (for [c corpora] [(name (:id c)) (if (false? (:check c)) :unchecked {})]))
-           {"probe" {}}
-           (reduce (fn [m [id w]] (let [i (.indexOf ^String id "/")] (assoc-in m [(subs id 0 i) (subs id (inc i))] w)))
-                   {} (filter (fn [[id]] (let [c (subs id 0 (.indexOf ^String id "/"))]
-                                           (not (some #(and (= c (name (:id %))) (false? (:check %))) corpora))))
-                              rows)))))
+    (let [m (merge (into {} (for [c corpora] [(name (:id c)) (if (false? (:check c)) :unchecked {})]))
+                   {"probe" {}}
+                   (reduce (fn [m [id w]] (let [i (.indexOf ^String id "/")] (assoc-in m [(subs id 0 i) (subs id (inc i))] w)))
+                           {} (filter (fn [[id]] (let [c (subs id 0 (.indexOf ^String id "/"))]
+                                                   (not (some #(and (= c (name (:id %))) (false? (:check %))) corpora))))
+                                      rows)))]
+      (reduce (fn [m [id msg at & {:keys [chez-at] :as o}]]
+                (let [i (.indexOf ^String id "/") path [(subs id 0 i) (subs id (inc i))] w (get-in m path)
+                      cat (:at (:chez w))]
+                  (when-not (and (map? w) (string? msg) (integer? at) (= (set (keys o)) (if chez-at #{:chez-at} #{}))
+                                 (if chez-at (and (some? cat) (= chez-at cat) (not= at cat)) (or (nil? (:chez w)) (= at cat))))
+                    (throw (ex-info (str "scheme error records: test/scheme/attach-rejects.edn's row " (pr-str (into [id msg at] (mapcat identity o)))
+                                         (cond (not (map? w)) " has no rejection in the record"
+                                               chez-at (str " is not a recorded difference from Chez's :at " (pr-str cat))
+                                               :else (str ": Chez's :at is " (pr-str cat)))) {})))
+                  (assoc-in m path (assoc w :message msg :at at))))
+              m own))))
 
 (defn- scheme-value-errors
   "A Scheme read's error (queue 815): [[K E]] for {:error E}, E with :report, the report's grammar's own reading of a probe's
@@ -1958,11 +2121,13 @@
 (defn- scheme-error-match
   "Whether Scheme's rejection E is its record's WANT (queue 815): bin/repr-scheme check's verdict on it :pass, a message, and
   its class the reference's: Chez's rejection's class (arbace.repr.scheme.check/chez-class of its message), or, for a probe, the
-  report's grammar's (the check's class-ok?). The offset is not compared (the check does not compare an error's)."
+  report's grammar's (the check's class-ok?); its message and offset the reader's own as recorded (test/scheme/attach-rejects.edn,
+  queue 815's review, M1)."
   [want e]
   (let [cc (requiring-resolve 'arbace.repr.scheme.check/chez-class)
         ok? (requiring-resolve 'arbace.repr.scheme.check/class-ok?)]
     (boolean (and (= :pass (:verdict want)) (string? (:message e)) (keyword? (:class e))
+                  (= (:message want) (:message e)) (some? (:at want)) (= (:at want) (:at e))
                   (or (and (:chez want) (= (:class e) (cc (str (:message (:chez want))))))
                       (and (:report e) (ok? (:report e) (:class e))))))))
 
@@ -1987,57 +2152,128 @@
                 m))
             base (read-string (slurp (str root "/test/mlir/read-results.edn"))))))
 
+(defn- mlir-directives
+  "The expected-error directives of an MLIR section's TEXT (mlir-opt -verify-diagnostics's: `expected-error {{TEXT}}`, at its own
+  line, or @+N, @-N, @below, @above): [[LINE TEXT] ...], LINE the section's (1 its first)."
+  [^String text]
+  (vec (for [[i l] (map-indexed vector (str/split-lines text))
+             [_ off t] (re-seq #"expected-error\s*(?:@\s*([+-]\d+|above|below))?\s*\{\{(.*?)\}\}" l)]
+         [(+ (inc (long i)) (long (cond (nil? off) 0 (= off "below") 1 (= off "above") -1 :else (Long/parseLong (str/replace off "+" ""))))) t])))
+
+(defn- mlir-value-errors
+  "An MLIR read's rejections (queue 815's review, M4 and L4): {:error E}, E with :directives, its section's expected-error
+  directives (mlir-directives), and a value {:custom C} (a section whose first operation is in a custom form, ML4's) as the error
+  {:custom C}, which no record row matches (read-results.edn holds no `custom:` row: none is live in the tier)."
+  [it v k]
+  (when (map? v)
+    (cond (:error v) (let [a (:args it) a (if (delay? a) @a a)]
+                       [[k (assoc (:error v) :directives (mlir-directives (str (:text a))))]])
+          (:custom v) [[k {:custom (:custom v)}]])))
+
+(defn- mlir-error-match
+  "Whether MLIR's rejection E is its record's WANT (queue 815): its line, column and message the record's, and (queue 815's review,
+  M4) the message one the section expects there: it holds the text of an expected-error directive aimed at its line, or the
+  line next to it (an operation continued on the next line, the directive's @+1 at its first), or the section has none (its
+  file's RUN line under `not`). Five recorded rejections are not (the reader's own, findings: Dialect/Arith/invalid.mlir#36,
+  Dialect/Vector/invalid.mlir#161, #162 and #234, Dialect/LLVMIR/invalid.mlir#124)."
+  [want e]
+  (boolean (and (map? e) (string? (:msg e)) (= want (select-keys e [:line :col :msg]))
+                (let [ds (:directives e)]
+                  (or (empty? ds)
+                      (some (fn [[l t]] (and (<= (Math/abs (- (long l) (long (:line e)))) 1) (str/includes? (:msg e) t))) ds))))))
+
+(def ^:private c-eval-limits
+  "C's reads an evaluated repr/c cannot finish (queue 815's item 31, main's word 2026-12-19): torture-compile's four files nesting
+  10,000 levels, which a compiled repr/c reads whole (test/repr/c/roundtrip-results.edn's \"read ok\" rows, the compiled host's).
+  Their class is test/repr/c/roundtrip-known.edn's :eval-limits (CS60, CS78), scoped to an evaluated read: the judge takes the
+  panic only from a read by an evaluated repr/c (c-value-errors's :evaluated: the in-process read, and a server that is not a
+  compiled crop program), never from a compiled one, whose read must give the file whole."
+  (let [why (str ":eval-limits (test/repr/c/roundtrip-known.edn): two limits stop the evaluated parse: the parse's nesting bound "
+                 "arbace.repr.c.parse/*max-nest* (4,000 by default; the request's :max-nest 20,000, as bin/lib/repr-c/roundtrip:73 "
+                 "exports REPR_C_MAX_NEST=20000), then the evaluator's Evaluator/MAX_DEPTH, 10,000 calls (arbace/lang/Compiler.ae): "
+                 "\"panic: stack overflow\" (parse.ae's catch) before 5,000 levels on stage 0; the files nest 10,000")]
+    {"torture-compile" (into {} (for [f ["limits-declparen.c" "limits-exprparen.c" "limits-pointer.c" "limits-structnest.c"]]
+                                  [f {:detail "panic: stack overflow" :eval-limits why}]))}))
+
 (defn- c-error-records
   "The files C's corpora may find rejected (queue 815): test/repr/c/roundtrip-results.edn's rows that pass with the reader's
   rejection (bin/repr-c roundtrip's record, `pass: read error, ..., gcc BASIS: DETAIL`), keyed as the corpus run's ids (CORPUS
   FILE): {:detail DETAIL :basis BASIS}, DETAIL the read's first error and BASIS the expectation that justifies it: both-reject
   (the reference's rejection: cc's, else gcc 15.2's recorded one, test/repr/c/parse-gcc.tsv), own-rejects (the file's dg-error
   directive at that line, in those words) or own-invalid (its recorded verdict, test/repr/c/print-own.edn). A corpus of the record
-  with no such row, and musl (read whole), have the empty record."
+  with no such row, and musl (read whole), have the empty record. Beside them c-eval-limits's rows, {:detail :eval-limits WHY}:
+  a read by an evaluated repr/c only (the class's, test/repr/c/roundtrip-known.edn's; refused when that file has no such class)."
   [^String root]
+  (when-not (get-in (read-string (slurp (str root "/test/repr/c/roundtrip-known.edn"))) [:classes :eval-limits])
+    (throw (ex-info "c error records: test/repr/c/roundtrip-known.edn has no :eval-limits class" {})))
   (reduce (fn [m [id _ r]]
             (let [[c f] (str/split (str id) #" " 2)
                   m (if (contains? m c) m (assoc m c {}))]
               (if-let [[_ b d] (re-find #"^pass: read error, l1 -, l2 -, l3 -, l4 -, gcc (both-reject|own-rejects|own-invalid)(?:, class [^:]*)?: (.*)$" (str r))]
                 (assoc-in m [c f] {:detail d :basis b})
                 m)))
-          {"musl" {}} (read-string (slurp (str root "/test/repr/c/roundtrip-results.edn")))))
+          (merge-with merge {"musl" {}} c-eval-limits) (read-string (slurp (str root "/test/repr/c/roundtrip-results.edn")))))
 
 (defn- c-value-errors
   "A C read's rejection (queue 815): {:error [MESSAGE ...]} (its first message the round trip's detail) or {:refused C :message M},
-  keyed by the item's id (a list's ids are its files', without the corpus)."
+  keyed by the item's id (a list's ids are its files', without the corpus); with :evaluated, whether the read was an evaluated
+  repr/c's (item 31): the in-process read's always (no executable embeds a crop's code, CR10-A28), the server's unless it is a
+  compiled crop program (ARBACE_ATTACH_C), by the item's :read-by (the corpus run's)."
   [it v k]
   (when (map? v)
-    (let [k (or k (str (:id it)))]
-     (cond (:error v) [[k (cond-> {:detail (first (:error v))} (:class v) (assoc :class (:class v)))]]
+    (let [k (or k (str (:id it)))
+          ev (if (= :server (:read-by it)) (not (at/program-exe? (at/crop-exe :c))) true)]
+     (cond (:error v) [[k (cond-> {:detail (first (:error v)) :evaluated ev} (:class v) (assoc :class (:class v)))]]
           (:refused v) [[k {:refused (:refused v) :detail (:message v)}]]))))
 
 (defn- py-error-records
   "The files Python's corpora hold that CPython 3.14's own parser rejects (queue 815): test/python/corpora.edn's :rejected rows
   (tools/pydump/corpus.py's, ast.parse's rejection: [REL KIND MESSAGE], KIND its exception's class, or :type-comments where only
-  ast.parse(type_comments=True) rejects it, a SyntaxError), per corpus by REL (an item's id CORPUS/REL): {:kind K :msg M}. A
-  corpus with none has the empty record."
+  ast.parse(type_comments=True) rejects it, a SyntaxError), per corpus by REL (an item's id CORPUS/REL): {:kind K :msg M}, a
+  :type-comments row {:type-comments true :kind \"SyntaxError\" :msg M}. A corpus with none has the empty record."
   [^String root]
   (into {} (for [c (:corpora (read-string (slurp (str root "/test/python/corpora.edn"))))]
              [(name (:id c)) (into {} (for [[f k m] (:rejected c)]
-                                        [f {:kind (if (= :type-comments k) "SyntaxError" (str k)) :msg m}]))])))
+                                        [f (if (= :type-comments k)
+                                             {:type-comments true :kind "SyntaxError" :msg m}
+                                             {:kind (str k) :msg m})]))])))
+
+(defn- py-value-errors
+  "A Python read's rejections (queue 815's review, H2): its {:error E}, and a module the reader reads only without type comments,
+  its map's :type-comments :rejected (the read with type comments refused, ast.parse(type_comments=True)'s SyntaxError), as the
+  error {:type-comments :rejected}."
+  [_ v k]
+  (when (map? v)
+    (cond (:error v) [[k (:error v)]]
+          (vector? (:forms v)) (for [x (:forms v)
+                                     :when (and (seq? x) (= 'python/module (first x)) (map? (last x))
+                                                (= :rejected (:type-comments (last x))))]
+                                 [k {:type-comments :rejected}]))))
 
 (defn- py-error-match
-  "Whether Python's error form E, (python/error KIND MESSAGE :pos [...]), is its record's WANT (queue 815): its kind and message
-  the record's, a string (a HelperError, the dumper's own failure, never)."
+  "Whether Python's error E is its record's WANT (queue 815): an error form (python/error KIND MESSAGE :pos [...]) its kind and
+  message the record's, a string (a HelperError, the dumper's own failure, never), against a row not :type-comments; the error
+  {:type-comments :rejected} (py-value-errors) only against a :type-comments row (the read gives no message: the kind only)."
   [want e]
-  (boolean (and (seq? e) (= 'python/error (first e)) (string? (nth e 2 nil))
-                (= (:kind want) (str (second e))) (= (:msg want) (nth e 2)))))
+  (boolean (if (:type-comments want)
+             (= {:type-comments :rejected} e)
+             (and (seq? e) (= 'python/error (first e)) (string? (nth e 2 nil))
+                  (= (:kind want) (str (second e))) (= (:msg want) (nth e 2))))))
 
 (defn- oc-error-records
   "The files OCaml's corpora hold that the native parser rejects (queue 815): test/ocaml/attach-rejects.edn's rows [ID KIND
   MESSAGE] (the error form (ocaml/error KIND MESSAGE)), per corpus by FILE (ID CORPUS/FILE), each justified by its own verdict in
-  test/ocaml/read-results.edn (a passing row whose reason is \"own verdict: ...\"); refused when a row has no such verdict or the
-  two counts differ. A corpus of corpora.edn with none has the empty record."
+  test/ocaml/read-results.edn that is a rejection (queue 815's review, H1): a test's expected one (\"own verdict: ocamlc.byte's|the
+  toplevel's|the script's expected rejection ...\"), or a file the build reads only as another tool's output (mucppo's output,
+  a part of mucppo's outputs, sync_stdlib_docs's expansion: the file itself is not OCaml). A verdict that the corpus reads the
+  file (\"read as the expect tool|script|toplevel reads ...\") is not one: oc-items reads it so. Refused when a row has no such
+  verdict or the two counts differ. A corpus of corpora.edn with none has the empty record."
   [^String root]
   (let [rows (read-string (slurp (str root "/test/ocaml/attach-rejects.edn")))
         own (set (for [[id st r] (read-string (slurp (str root "/test/ocaml/read-results.edn")))
-                       :when (and (= "pass" st) (str/starts-with? (str r) "own verdict: "))] id))
+                       :when (and (= "pass" st)
+                                  (re-find oc-rejection-verdict (str r)))]
+                   id))
         bad (remove #(contains? own (first %)) rows)]
     (when (or (seq bad) (not= (count own) (count rows)))
       (throw (ex-info (str "ocaml error records: test/ocaml/attach-rejects.edn's " (count rows) " rows against read-results.edn's "
@@ -2046,27 +2282,84 @@
             (into {} (for [c (:corpora (read-string (slurp (str root "/test/ocaml/corpora.edn"))))] [(name (:id c)) {}]))
             rows)))
 
+(defn- asm-block-assembled
+  "Whether the conditional block a directive form F opens is assembled: true or false where its condition is an integer literal
+  (.if N, .ifne N: N not 0; .ifeq N: N 0), nil where the judge does not evaluate it (a symbol's, an expression's, .ifdef's)."
+  [f]
+  (let [n (name (first f)) x (second f)]
+    (when (and (integer? x) (= 2 (count f)))
+      (case n "if" (not= 0 x) "ifne" (not= 0 x) "ifeq" (= 0 x) nil))))
+
+(defn- asm-unread-errors
+  "Assembly's rejections (queue 815's review, H3): each (asm/unread TEXT MESSAGE) a read's forms hold (a statement the reader
+  refuses, kept as its text inside a conditional block or under :recover), keyed ID@LINE, as {:unread TEXT :message M :line L}
+  with :why, the round trip's reason it is a rejection the test expects (arbace.repr.asm's check-one), or none: outside a
+  conditional block, in an error test (`not llvm-mc`) at a line its CHECK lines state an error at (error-checks) or that
+  tolerated? lets through, in an error test's input (llvm-mc refuses it), or in a file no RUN line gives llvm-mc (judged by
+  nothing); inside one, at such a line of an error test, or in a block its condition leaves out (an integer literal's: .if 0,
+  the .else of .if 1, ...; llvm-mc only lexes its statements). A refusal in an assembled block, or one whose condition the
+  judge does not evaluate, has no :why. The file is read again here for the statements' lines (the forms hold none)."
+  [it v k]
+  (when (and (map? v) (some #(and (seq? %) (= 'asm/unread (first %))) (:forms v)))
+    (let [{:keys [error-test error-input not-input main part]} (:asm-test it)
+          {:keys [path text recover]} (:args it)
+          src (or text ((requiring-resolve 'arbace.repr.asm/latin1) path))
+          items (with-bindings {(requiring-resolve 'arbace.repr.asm.gnu/*recover*) (boolean recover)}
+                  ((requiring-resolve 'arbace.repr.asm/read-items) src (:dialect v)))
+          ec (delay (when error-test ((requiring-resolve 'arbace.repr.asm/error-checks) (if (or main path) ((requiring-resolve 'arbace.repr.asm/latin1) (or main path)) src) part)))
+          stated? (fn [l] (and error-test (or (contains? (set (mapcat :stated (:checks @ec))) l)
+                                              ((requiring-resolve 'arbace.repr.asm/tolerated?) (:dialect v) src l @ec))))
+          k (or k (str (:id it)))]
+      (loop [items items stack () out []]
+        (if (empty? items)
+          out
+          (let [[f st] (first items)
+                h (when (seq? f) (first f))
+                n (when (and (symbol? h) (= "asm" (namespace h))) (name h))]
+            (cond
+              (and n (str/starts-with? n "if")) (recur (rest items) (conj stack (asm-block-assembled f)) out)
+              (and n (seq stack) (= n "else")) (recur (rest items) (conj (pop stack) (let [a (peek stack)] (when (some? a) (not a)))) out)
+              (and n (seq stack) (str/starts-with? n "else")) (recur (rest items) (conj (pop stack) nil) out)
+              (= n "endif") (recur (rest items) (if (seq stack) (pop stack) stack) out)
+              (= n "unread")
+              (let [l (inc (count (filter #(= \newline %) (subs src 0 (int st)))))
+                    why (cond (stated? l) "an error the test's CHECK lines state at its line"
+                              (some false? stack) "a statement of a block its condition leaves out (llvm-mc lexes it only)"
+                              (seq stack) nil
+                              error-input "an error test's input (llvm-mc refuses it)"
+                              not-input "a file no RUN line gives llvm-mc (the round trip judges its refusals by nothing)")]
+                (recur (rest items) stack (conj out [(str k "@" l) (cond-> {:unread (second f) :message (nth f 2 nil) :line l} why (assoc :why why))])))
+              :else (recur (rest items) stack out))))))))
+
 (def error-records
   "The crops whose corpora's error forms (a value {:error E}, a file the reader rejects) are checked one by one against a record
   (queue 790's review, M1: before, an error form was judged only by equality both ways, so the reader's own crash turned into an
   error form, or a valid file rejected, passed as the same): crop -> {:records (fn [root] {CORPUS {KEY WANT} | :unchecked})
   :match (fn [WANT E] true when E is WANT's rejection)}, an item's id CORPUS/KEY. An error form whose corpus has no row, whose
   KEY has none, or that its row does not match fails by name (UNRECORDED ERROR); a corpus :unchecked is judged by equality
-  only. Rust's: rustc's diagnostic, its message and span (an error form with no diagnostic, the native reader's own failure,
+  only, each error named (UNCHECKED ERROR) and the run failed unless --owed (queue 815's review, M2). Rust's: rustc's diagnostic, its message and span (an error form with no diagnostic, the native reader's own failure,
   never matches); Go's: linux-errtest's, gc's syntax errors (go-error-records). Since queue 815 a crop's :errors (fn [ITEM VALUE KEY] [[KEY E]
   ...]) names the errors a value holds (by default its {:error E}): Wasm's each command's, C's {:error [...]} and {:refused ...};
   the records of Wasm, C, MLIR, Scheme and Python are their own checks' (wasm-error-records, c-error-records,
   mlir-error-records, scheme-error-records, py-error-records), Go's linux-errtest's and OCaml's a record each, written from a run
-  and checked against their checks' (go-error-records, oc-error-records)."
+  and checked against their checks' (go-error-records, oc-error-records). Since queue 815's review: the ITEM :errors takes
+  carries :read-by (:local, or :server in a run attached only); a corpus's record may hold a row :* (any KEY's: assembly's,
+  whose refusals the round trip's own rules judge, asm-unread-errors); a crop's :why (fn [WANT E]) names a reason where it has
+  one (MLIR's); Python's :errors adds a module's :type-comments rejection, MLIR's the section's directives and a {:custom}."
   {:go {:records go-error-records
         :match (fn [want e] (boolean (and (seq? e) (= 'go/error (first e)) (= :syntax (second e)) (string? want) (= want (nth e 2 nil)))))}
    :wasm {:records wasm-error-records :errors wasm-command-errors :match wasm-error-match}
    :c {:records c-error-records :errors c-value-errors
-       :match (fn [want e] (boolean (and (string? (:detail e)) (nil? (:refused e)) (not= :panic (:class e)) (= (:detail want) (:detail e)))))}
-   :mlir {:records mlir-error-records
-          :match (fn [want e] (boolean (and (map? e) (string? (:msg e)) (= want (select-keys e [:line :col :msg])))))}
+       :match (fn [want e] (boolean (and (string? (:detail e)) (nil? (:refused e)) (= (:detail want) (:detail e))
+                                         (if (:eval-limits want)
+                                           (and (= :panic (:class e)) (true? (:evaluated e)))
+                                           (not= :panic (:class e))))))}
+   :mlir {:records mlir-error-records :errors mlir-value-errors :match mlir-error-match
+          :why (fn [want e] (when (and (map? e) (= want (select-keys e [:line :col :msg])))
+                              "the record's, but no expected-error directive of the section aims these words at its line (the reader's own rejection, a finding)"))}
    :scheme {:records scheme-error-records :errors scheme-value-errors :match scheme-error-match}
-   :python {:records py-error-records :match py-error-match}
+   :python {:records py-error-records :errors py-value-errors :match py-error-match}
+   :asm {:records (fn [_] {"asm" {:* "a refusal the round trip's rules justify (asm-unread-errors's :why)"}}) :errors asm-unread-errors :match (fn [_ e] (and (map? e) (string? (:why e))))}
    :ocaml {:records oc-error-records
            :match (fn [want e] (boolean (and (seq? e) (= 'ocaml/error (first e)) (string? (nth e 2 nil))
                                              (= (:kind want) (second e)) (= (:msg want) (nth e 2)))))}
@@ -2083,11 +2376,12 @@
 (defn- error-unrecorded
   "Why the error form E of an item read in corpus C under key K is not its record's (error-records' ER, its records REC), or nil."
   [er rec c k e]
-  (let [rc (get rec c) want (when (map? rc) (get rc k))]
+  (let [rc (get rec c) want (when (map? rc) (get rc k (:* rc)))]
     (cond (= :unchecked rc) nil
           (nil? rc) (str "no record of corpus " c)
           (nil? want) (str "no recorded rejection of " (pr-str k) " in corpus " c)
           ((:match er) want e) nil
+          (and (:why er) ((:why er) want e)) ((:why er) want e)
           :else (str "the record's rejection is " (pr-str (let [w (select-keys want [:error :span])] (if (seq w) w want)))))))
 
 (defn corpus
@@ -2097,8 +2391,10 @@
   in test/core/attach-thrown.edn (the crop's corpus by the item's :corpus, else its id's first name; a corpus not there, none);
   where the crop has thrown-records, on a thrown read not recorded there by its id and message (queue 789's review, M1);
   where the crop has error-records, on an error form not recorded there (queue 790's review, M1); and on a value with :misread (the reader's own check that its forms file reads back as its forms, Haskell's), named and
-  counted apart, never the same (the review's L1)."
-  [^String root crop ^String spec ^String mode step]
+  counted apart, never the same (the review's L1). An item of a corpus its crop's error-records has :unchecked (its record owed)
+  names each error form it holds, UNCHECKED ERROR, unjudged, and fails the run unless OWED (corpus's --owed: the caller states
+  the record is owed; queue 815's review, M2), so that such a run is never silently green."
+  [^String root crop ^String spec ^String mode step & [owed]]
   (let [items (cond (str/starts-with? spec "torture:") (torture-items (subs spec 8))
                     (= spec "musl") (musl-items root)
                     ;; a list written by mode list: one item a line, {:id :args}
@@ -2106,7 +2402,7 @@
                     (str/starts-with? spec "tier:") (mlir-items root (subs spec 5))
                     (= spec "scheme") (scheme-items root)
                     (str/starts-with? spec "asm:") (let [[_ arch l] (str/split spec #":" 3)] (asm-items arch l))
-                    (str/starts-with? spec "wast:") (wast-items (subs spec 5))
+                    (str/starts-with? spec "wast:") (wast-items root (subs spec 5))
                     (str/starts-with? spec "llvm:") (let [[_ src ls] (str/split spec #":" 3)] (llvm-items root src ls))
                     (str/starts-with? spec "cpp:") (cpp-items (subs spec 4))
                     (str/starts-with? spec "python:") (py-items root (subs spec 7))
@@ -2129,8 +2425,8 @@
         bounds (get (read-string (slurp (str root "/test/core/attach-thrown.edn"))) crop {})
         trec (thrown-records crop)
         records (when trec ((if (map? trec) (:records trec) trec) root)) unrecorded (atom 0)
-        tmatch (or (when (map? trec) (:match trec)) =)
-        er (error-records crop) erec (when er ((:records er) root)) nerr (atom 0) unerr (atom 0)
+        tmatch (or (when (map? trec) (:match trec)) (fn [w m _] (= w m)))
+        er (error-records crop) erec (when er ((:records er) root)) nerr (atom 0) unerr (atom 0) nunchk (atom 0) unchk-c (atom (sorted-set))
         corpus-of (fn [it] (or (:corpus it) (first (str/split (str (:id it)) #"/"))))
         attach! (fn [] (let [h (at/attach crop)] (when (nil? @start) (reset! start (:start-ms h))) h))
         ;; the in-process reader loaded before the first read, its time the in-process path's start-up (the server's is its hello)
@@ -2170,20 +2466,25 @@
               (let [c (corpus-of it) id (str (:id it))
                     k (if (str/starts-with? id (str c "/")) (subs id (inc (count c))) id)
                     want (get-in records [c k])]
-                (when-not (and (some? want) (tmatch want (str (second v))))
+                (when-not (and (some? want) (tmatch want (str (second v)) it))
                   (swap! unrecorded inc)
                   (println (str "   UNRECORDED " (:id it) ": "
                                 (cond (not (contains? records c)) (str "no record of corpus " c)
                                       (nil? want) (str "no recorded failure of " (pr-str k) " in corpus " c)
-                                      :else (str "the record's message is " (pr-str (cut want))))))))))
+                                      :else (or (when-let [w (when (map? trec) (:why trec))] (w want it (str (second v))))
+                                                (str "the record's message is " (pr-str (cut want)))))))))))
           ;; (queue 790's review, M1: a crop with error-records, each error form its own row's; queue 815: every error a value
           ;; holds, by the crop's :errors, an error form {:error E} by default)
           (when (and (not why) er)
             (let [c (corpus-of it) id (str (:id it))
                   k (when (str/starts-with? id (str c "/")) (subs id (inc (count c))))]
-              (doseq [[ek e] ((or (:errors er) value-errors) it v k)
+              (when (= :unchecked (get erec c)) (swap! unchk-c conj c))
+              (doseq [[ek e] ((or (:errors er) value-errors) (assoc it :read-by (if (and rem? (not both?)) :server :local)) v k)
                       :let [u (error-unrecorded er erec c ek e)]]
-                (when-not (= :unchecked (get erec c)) (swap! nerr inc))
+                (if (= :unchecked (get erec c))
+                  (do (swap! nunchk inc)
+                      (println (str "   UNCHECKED ERROR " (if (= ek k) (:id it) (str c "/" ek)) ": corpus " c " is :unchecked, its record owed, not judged; the read's: " (cut (pr-str e)))))
+                  (swap! nerr inc))
                 (when u
                   (swap! unerr inc)
                   (println (str "   UNRECORDED ERROR " (if (= ek k) (:id it) (str c "/" ek)) ": " u "; the read's: " (cut (pr-str e))))))))
@@ -2204,6 +2505,7 @@
                     (when-not both? (str ", " nthr " thrown"))
                     (when (pos? (long @misread)) (str ", " @misread " misread (not judged)"))
                     (when er (str ", " @nerr " error forms checked against the record, " @unerr " not its"))
+                    (when (seq @unchk-c) (str ", " @nunchk " unchecked (corpus :unchecked: " (str/join ", " @unchk-c) ")"))
                     (when loc? (str "; in process " @tl " ms (" (fps @tl) " a second), the reader's load " load-ms " ms"))
                     (when rem? (str "; attached " @tr " ms (" (fps @tr) " a second; the server's reader " (quot (long @tv) 1000)
                                     " ms of it, the rest the messages' encoding, the pipe and their decoding), the server's start-up " @start " ms, "
@@ -2218,7 +2520,11 @@
         (println (str "   UNRECORDED " (name crop) ": " @unrecorded " of " nthr " thrown reads not the reader's record's, by id and message")))
       (when (pos? (long @unerr))
         (println (str "   UNRECORDED ERROR " (name crop) ": " @unerr " of " @nerr " error forms not the reader's record's")))
-      (and (zero? (long @bad)) (pos? judged) (empty? over) (zero? (long @misread)) (zero? (long @unrecorded)) (zero? (long @unerr))))))
+      (when (and (seq @unchk-c) (not owed))
+        (println (str "   UNCHECKED " (name crop) ": corpus " (str/join ", " @unchk-c) " :unchecked, its record owed (" @nunchk
+                      " error forms not judged); --owed runs it so")))
+      (and (zero? (long @bad)) (pos? judged) (empty? over) (zero? (long @misread)) (zero? (long @unrecorded)) (zero? (long @unerr))
+           (or owed (empty? @unchk-c))))))
 
 (defn main [& args]
   (let [root (at/root)
@@ -2226,7 +2532,9 @@
              "check" (check (or (second args) root))
              ;; a crop's key (CR10-A10): the compiled program's store key, the one its hello must send
              "key" (do (println (at/crop-key (keyword (second args)) root)) true)
-             "corpus" (let [[_ crop spec mode step] args] (corpus root (keyword crop) spec (or mode "both") (Long/parseLong (or step "1"))))
-             (do (println "usage: arbace.attach check [ROOT] | key CROP | corpus CROP SPEC both|local|attached [STEP]") false))]
+             "corpus" (let [owed (some #{"--owed"} args)
+                            [_ crop spec mode step] (remove #{"--owed"} args)]
+                        (corpus root (keyword crop) spec (or mode "both") (Long/parseLong (or step "1")) (boolean owed)))
+             (do (println "usage: arbace.attach check [ROOT] | key CROP | corpus CROP SPEC both|local|attached [STEP] [--owed]") false))]
     (shutdown-agents)
     (System/exit (if ok 0 1))))

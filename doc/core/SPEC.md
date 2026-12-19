@@ -4895,8 +4895,9 @@ cr10-error-records-815-1219 from 54c312c85; the VM, stage 0, 4 cores; logs in th
   reads), with bin/repr-scheme check's verdict (test/scheme/check-read-results.edn): a probe's row always (its reference may be
   the report's grammar, SCS5 (b)), a corpus file's only where Chez rejects it. A rejection passes when its row's verdict is
   `:pass`, it has a message, and its class is the reference's: `chez-class` of Chez's message, or, for a probe, the report
-  grammar's own reading of its text (arbace.repr.scheme.report's read-all, the check's `class-ok?`). The offset is not compared:
-  the check does not compare an error's (10 of the probes' rejections are a few characters from Chez's). A corpus Chez rejects
+  grammar's own reading of its text (arbace.repr.scheme.report's read-all, the check's `class-ok?`). The message and the offset
+  were not compared at first (the check compares neither); since the review (M1, below) both are, against the reader's own
+  recorded per id. A corpus Chez rejects
   nothing of (every corpus file read whole, whimsical among them) has the empty record.
   - Left for the main host: chez-mats (Chez's own dialect, 39 rejections: `#1=` labels, `1-` symbols in `#!r6rs` mode) and
     ecraven-r7rs (R7RS, 11), corpora.edn's `:check false`, whose Chez dumps are not in the pack: `:unchecked` here until the
@@ -4946,8 +4947,11 @@ cr10-error-records-815-1219 from 54c312c85; the VM, stage 0, 4 cores; logs in th
     torture-execute-mirror 101, none (04:38:14-04:38:35); torture-compile 1791, 7 rejections, 3 their record's and **4 reader
     findings** (04:27:46-04:38:14): limits-declparen.c, limits-exprparen.c, limits-pointer.c and limits-structnest.c answer
     `panic: stack overflow` on stage 0, where the round trip's record has them read (`read ok, l1 equal, l2 equal`, gcc agree).
-    Unrecorded, they make torture-compile's run fail until repr/c reads them on stage 0 (or the attached read gets the stack
-    the round trip's has); before 815 they passed as the same panic both ways.
+    Before 815 they passed as the same panic both ways. *Corrected by the review (L1, item 31):* it is not the attached read's
+    stack. The round trip's own read on stage 0 gives the same panic; its record's "read ok" is a compiled host's. Two limits
+    stop an evaluated parse: the nesting bound `arbace.repr.c.parse/*max-nest*` (4,000 by default, where
+    bin/lib/repr-c/roundtrip:73 exports `REPR_C_MAX_NEST=20000`, which the attach path did not pass), then stage 0's
+    `Evaluator/MAX_DEPTH`, 10,000 calls (below 5,000 levels; the files nest 10,000). Their class since: below.
   - Both ways, 54c312c85's check.ae against after (samples): torture-execute every 4th (418), the same, status 0 both
     (04:38:52-04:41:40, 04:50:12-04:53:03); torture-execute-mirror whole (101), the same, status 0 both (04:46:26-04:47:13,
     04:57:57-04:58:44); musl every 10th (133), the same, status 0 both (04:47:13-04:50:12, 04:58:44-05:01:48);
@@ -4983,7 +4987,8 @@ cr10-error-records-815-1219 from 54c312c85; the VM, stage 0, 4 cores; logs in th
     its". Left for the main host: stdlib, lib-test (its five rows, test_tarfile.py's the `:type-comments` one), language-core
     and site-packages, whose trees are not on the VM (CPython's tarball is, not extracted: the user's 2026-12-07 ruling).
 - **The throwers** (asm, llvm, jvm: a rejection throws, both ways; LLVM's record since, below): their bound in test/core/attach-thrown.edn is none, 0, so a
-  thrown read already failed the run by count (`BOUND`); each now records none in `thrown-records`, so every thrown read also
+  thrown read already failed the run by count (`BOUND`; asm's refusals kept as values since the review, H3, below); each now
+  records none in `thrown-records`, so every thrown read also
   fails by name (`UNRECORDED ID: no record of corpus ...`), as Rust's do. The controls `asm thrown records`, `llvm thrown
   records` and `jvm thrown records`: a read of a file that is not there fails by name both ways; with the crop's entry removed
   it fails by count only and the row is false.
@@ -4996,7 +5001,8 @@ cr10-error-records-815-1219 from 54c312c85; the VM, stage 0, 4 cores; logs in th
   position), written from a read of every file of the 16 corpora on stage 0 (05:28:55-05:33:01: 3162 files, 80 rejected). Each
   row is justified by the file's own verdict in test/ocaml/read-results.edn (OC213 (a): a testsuite test whose reference holds
   the rejection; an opam package's or the stdlib's file its build reads otherwise), the same 80 ids; `oc-error-records` refuses a
-  row with no such verdict and a count not theirs. A rejection passes when its kind and message are the row's.
+  row with no such verdict and a count not theirs. A rejection passes when its kind and message are the row's. (30 of the 80
+  were files the corpus reads as a toplevel phrase list: the review's H1, below.)
   - The control `ocaml error records`: samples/bad.ml (`let x = (1 +`) fails by name both ways; the matcher takes pr7847.ml's
     recorded rejection and refuses it with another kind, another message or none. With OCaml's entry removed the run passes
     and the row is false.
@@ -5049,6 +5055,84 @@ cr10-error-records-815-1219 from 54c312c85; the VM, stage 0, 4 cores; logs in th
     limits, which the rule does not let a record justify: by the rule they are reader findings and ghc-9.14.1, testsuite and
     nofib go red until fixed or ruled otherwise. Owed to the main host with the user's ruling.
   - Scheme's two `:unchecked` corpora (above), and the whole corpora both ways named per crop above.
+- **815's review and its fixes** (the VM's review, 2026-12-19 06:14-06:40 UTC, "not ready": H1-H3, M1-M4, L1-L6, item 31; fixed
+  on the same branch, stage 0, logs in .tmp/815/; "before" is 93d0c6680's check.ae and attach/c.ae as an overlay, "after" the
+  fixes'):
+  - **H1, OCaml:** 30 of attach-rejects.edn's 80 rows were files the corpus reads as a toplevel phrase list (their own verdict:
+    the expect tool's 18, the toplevel's 3, the script's 3, Toploop.use_file's input 1, the ocaml command's `#!` script 5), read
+    as an implementation by `oc-items`. Now `oc-items` reads a file whose own verdict is "read as the expect tool|script|toplevel
+    reads ..." with `:toplevel true` (the 25 read whole), and `oc-error-records` accepts only a verdict that is a rejection:
+    a test's expected one (ocamlc.byte's 20, the toplevel's 15, the script's 2) or a file the build reads only as another tool's
+    output (mucppo's output 8, a part of mucppo's outputs 3, sync_stdlib_docs's expansion 2: their own verdicts in
+    read-results.edn, followed as they are, no ruling needed). The record holds those 50. **The 5 `#!` scripts** (astring's,
+    cmdliner's 2, fmt's and uutf's pkg.ml or build.ml) still fail with `:toplevel` (the reader has no `Lexer.skip_hash_bang`;
+    after-tag item 32, the printer must give the line back too): unrecorded reader findings, so **OCaml's opam corpora runs are
+    red** on them. The control `ocaml error records` also checks that pr7847.ml's verdict sorts as a rejection and pr7060.ml's
+    as a toplevel read. Local, every file of the 16 corpora: 3162, 3107 forms, "55 error forms checked, 5 not its" (the five),
+    status 1 (06:41:31-06:45:35). L3: the error form `(ocaml/error KIND MESSAGE)` carries no position (the parser has one,
+    the conversion drops it); adding it changes the crop's error form, bin/repr-ocaml read's too: not done here.
+  - **H2, Python:** a module read only without type comments holds `:type-comments :rejected` in its map, inside `{:forms}`,
+    never looked at. Python's `:errors` now yields it as the error `{:type-comments :rejected}`, matched only by a
+    `:type-comments` row (corpora.edn's lib-test test_tarfile.py; kind only, the read carries no message), an error form only by
+    a row that is not. The control `python error records` reads errors/tc.py (`x = 1` / `pass  # type: int`) beside bad.py: both
+    fail by name; the matcher takes the error under test_tarfile.py's row, not under future-braces.py's.
+  - **H3, assembly:** a refused statement inside a conditional block, or under `:recover`, is kept as `(asm/unread TEXT
+    MESSAGE)` in the forms. Assembly's `:errors` (`asm-unread-errors`) now yields each, keyed `ID@LINE` (the file read again for
+    the lines), with the round trip's own reason it is expected (arbace.repr.asm's check-one): outside a block, in an error test
+    (`not llvm-mc`) at a line its CHECK lines state an error at (error-checks, or tolerated?), in an error test's input, or in a
+    file no RUN line gives llvm-mc (the round trip judges those by nothing: its kept class); inside a block, at such a line, or in
+    a block its condition leaves out (an integer literal's `.if 0`, `.ifeq 1`, the `.else` of `.if 1`; llvm-mc lexes it only).
+    Anything else (an assembled block's refusal, a condition the judge does not evaluate) fails by name. The items' corpus is
+    `asm` (its record a row `:*`, any key's, matched by that reason). **H3's size on the VM** (its corpora as `bin/repr-asm corpus
+    lists` gives them, 2042 files: amd64 810, arm64 425 without a64-libgcc, whose gcc tree is not extracted here, riscv64 807):
+    319 `asm/unread`, every one with a reason (an error the test states 205, a file no RUN line gives llvm-mc 113, an error
+    test's input 1), none in a block left out, none unjustified. The control `asm error records`: five riscv64 texts both ways,
+    `.if 1`'s refusal and a bare `:recover` refusal fail by name; `.if 0`'s, the `.else` of `.if 1`'s and an error test's at its
+    CHECK line pass.
+  - **M1, Scheme:** the matcher compared the class only. The record test/scheme/attach-rejects.edn (new) holds the reader's own
+    message and offset of each of the 745 recorded rejections ([ID MESSAGE AT]), AT Chez's wherever Chez rejects the file, the 32
+    probes where it is not marked `:chez-at` (recorded differences: the reader places the error at another character of the same
+    datum, after Chez's in 29, before it in 3); `scheme-error-records` refuses a row whose AT is not Chez's without the mark. The
+    matcher now also requires the message and the offset. Messages are the reader's words per id (Chez's in 167 of 730). The
+    control adds: tok-0004's rejection with another message or offset refused, MIT.txt's recorded rejection taken and refused with
+    its message changed. The review's injection (msg:MIT.txt, both ways): before status 0, after status 1, `UNRECORDED ERROR
+    srfi-1/LICENSES/MIT.txt`.
+  - **M2, `:unchecked`:** an error of a corpus whose record is owed (Scheme's chez-mats 39 and ecraven-r7rs 11, the main host's)
+    is now named, `UNCHECKED ERROR ID`, counted in the summary ("N unchecked (corpus :unchecked: ...)"), and the run fails
+    unless `--owed` (`bin/core-kernel attach corpus CROP SPEC MODE [STEP] --owed`) states that the record is owed. The control
+    `unchecked corpora`: chez-mats/bad both ways fails without `--owed` and passes with it, named both times. The corpora both
+    ways: status 1 without `--owed` (50 unchecked), 0 with it.
+  - **M3, LLVM:** the record keeps ref-opt23.edn's `:ll` and the matcher (`llvm-thrown-match` with the item) requires the read
+    module's SHA-256 to be it, else `UNRECORDED ID: the module is not the record's` (after its words: another message is named as
+    such). The control adds attrs-p17's id over p17's text after a comment line (opt's words, another line): it fails by name.
+    The line is not compared: record-opt would need to keep opt's first error line (its stderr's `FILE:LINE:COL: error:`) beside
+    `:first`, the main host's to re-record.
+  - **M4, MLIR:** a recorded rejection now also needs its message to hold the text of an `expected-error` directive of its
+    section aimed at its line, or the next one (an operation continued on the next line), or the section to have none (its RUN
+    line under `not`). Five recorded rejections are not (the reader rejecting for its own reason): Dialect/Arith/invalid.mlir#36,
+    Dialect/Vector/invalid.mlir#161, #162 and #234, Dialect/LLVMIR/invalid.mlir#124; they fail by name ("no expected-error
+    directive of the section aims these words at its line"), so **MLIR's tier run is red** on them, whole (local, 9343 sections,
+    "564 checked, 5 not its", 06:52:39-06:53:26) and in any sample holding them (every 4th both ways holds none: status 0).
+  - **L1, item 31:** corrected above (C). (a) Built: `arbace.attach.c/read-local` binds the request's `:max-nest` (an integer
+    from 1 to 1,000,000, else refused `{:class :request}`; absent, the default), and torture-items pass 20,000. The control `c
+    max-nest`: a declarator nested 50 levels read with `:max-nest 10` panics (by name, both ways), without it reads; `"10"`, 0
+    and 1,000,001 refused. **The four limits-*.c files** (main's word, 2026-12-19) are recorded under test/repr/c/
+    roundtrip-known.edn's `:eval-limits` class, scoped to an evaluated read: `c-eval-limits`'s rows, their cell citing the class,
+    the nesting bound (4,000 against `REPR_C_MAX_NEST=20000`) and `Evaluator/MAX_DEPTH` (10,000); the judge takes the panic only
+    when the read was an evaluated repr/c's (`:evaluated`: the in-process read always, no executable embedding a crop's code; the
+    server unless it is a compiled crop program), never a compiled server's, which must read the file whole. The control (in `c
+    error records`, judge-only, the VM building no compiled C server): the four panics taken as an evaluated read's, refused as a
+    compiled host's, and limits-blockid.c's refused. In both ways on a compiled server the in-process side still panics, so the
+    four are judged there in mode attached. torture-compile's four both ways on stage 0: before status 1 (each `UNRECORDED
+    ERROR`), after status 0.
+  - **L2:** Wasm's `:expect` only for an `assert_malformed` or `assert_malformed_custom`. **L5:** `wast-items` checks the
+    testsuite's selection against test/core/attach-corpora.edn's new `:wasm` row (293 scripts, 194,483 lines, its digest,
+    measured from a fresh extraction of the pinned tarball): a copy with one character changed is refused before any read (before
+    it read, status 0).
+  - **L4:** MLIR's `{:custom ...}` values are now errors that no row matches (none is live in the tier). Go's `:checker-errors`
+    are not: they are goi's type checker's diagnostics on a package the reader read whole (errorcheck tests expect them), not
+    the reader's rejection, and no record names them per package (native-check counts parse rejections); a record of them is
+    the main host's.
 
 ### 17.12 The attach layer out of the executables (queue 807)
 
