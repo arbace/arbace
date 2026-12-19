@@ -818,7 +818,8 @@ read past the entries' table) was fixed first, as its own commit (§16.3). The d
 - **Exits.** An exit whose step reads a wide register (the image's `x` line's `wIN,.../OUT`) has Go make a fresh value from
   the area first (`wsyncIn`); one whose step writes one has Go copy it back after (`wsyncOut`; more than two limbs stay
   Go's, count 0). So every step is the evaluator's own, on Go's values. A natively called frame has no wide register (a
-  function with one gets no native entry), so a nested exit with wide registers is a panic, never met.
+  function with one gets no native entry), so a nested exit with wide registers is a panic, never met. (Queue 819 revises
+  this rule, CR12-P36 (b): every natively called frame has its own area, §20.1.)
 - **Templates** (kinds `w wld wst wbin wsh wneg wnot wcmp wtest i2w w2i w2w f2w w2f`), for every wide type of at most 128
   bits: constants, loads and stores (ldp/stp or ldr/str by size, then crt's fix: the top limb's bits above N sign-extended
   or cleared, sbfx/ubfx), and, or, xor, not, a floating type's negation (the sign bit) and truth; for `__int128` and
@@ -1689,3 +1690,162 @@ main.
   - check: 10 samples, 2 pairs, 46 controls (00:35:11 to 00:35:13).
 - **Owed on the main host (amd64):** `bin/core-kernel native-sample` (J's, V's and the default run's printed lines; dvs's
   new divisions are the wide class's steps there), and `--isa amd64 --decode-only`. This host ran the latter.
+
+## 20. CR12-P36 (queue 819): every natively called frame its own wide area, as built
+
+Branch `cr12-p36-819-1219` from 774eb6537 (queue 814's tip, which holds 805's 7eaa44cc2). P36 (b) is built as §19.4
+recommended it; it and the two decisions below (P37, P38) are carried as recommended, none ruled.
+
+### 20.1 The rule (§16.1 and §16.2 revised)
+
+- **Every frame has its area.** §16.1's "a natively called frame has no wide register (a function with one gets no native
+  entry)" no longer holds. A natively called frame's wide registers live in the arena after its float slots: the record,
+  the integer slots, the float slots, then NW registers of the function's stride (§18.2) each. The context's word 26 is the
+  current frame's area, as word 25 is its float slots.
+- **The record has seven words.** The caller saves its word 26 in the record's seventh word (offset 48) and sets word 26 to
+  the callee's area; the native return restores it, before the float slots' word (amd64's fixed templates before `jmp *%rcx`
+  are kept: the call's last store is still the arena's or the float slots', the return's the float slots'). `nativeFrames`
+  reads the seven words.
+- **Who gets a native entry** (`callee-frame`), besides §15's and §16.2's rules:
+  - a parameter is a slot, or a wide type's in memory (ci's Param of kind m, Wide: `[:mem OFF TYPE]`) of at most two limbs
+    and 4, 8 or 16 bytes;
+  - wide values are allowed when every wide type the function names (`fn-wlimbs`: the `:ty` and `:from` of its wide
+    operations) fits the ISA's stride (arm64 up to 16 limbs, amd64 2: its wide class is its steps, CR12-A13);
+  - a wide return only of a type known to have at most two limbs: the `:ty` of the returned value's operation, or of a value
+    operation's yields when they agree. A call's result returned as it is has no known type, so such a function keeps no
+    native entry (P38);
+  - its arena frame at most 1 MiB.
+- **The call.** A wide operand goes into the callee's C frame at its base plus OFF, as ci's Call stores it (crt's
+  `StoreWide`: the top limb fixed by crt's rule, a one-limb type of 16 bytes extended by its sign or by zero). It is taken
+  from the caller's area when the register's count is the type's limbs; otherwise the call is its evaluator step (the slow
+  path: nothing has changed then but bytes below the C stack's pointer). The store goes through the windows as any store does.
+- **The return.** A wide result's two limbs and its count (arm64: x0, x1, x2; amd64: RAX, R8, R9) go into the caller's register,
+  at the caller's stride.
+- **The image.** The `fn` line's eleventh field is NW, written when a function with a native entry has wide registers (the
+  tenth, the stride, is then always written). The loader refuses a function whose wide registers differ from the image's.
+- **Go's side** (coreflat):
+  - A nested exit whose step reads or writes wide registers takes the innermost frame's area from word 26 (WStride × NW words).
+  - It takes Go's registers of that frame from `nwide`, keyed by the area's address. `nwide` holds a value the area cannot (its
+    count 0: more limbs than the stride, a call's result of no known type) across the frame's exits (P37), as `wfr` keeps
+    the frame Go entered's.
+  - `wfr` maps the step's frame to those registers while the step runs. A wide yield's copy (§18.2) works the same way.
+  - The panics "a wide register in a natively called frame" and "a wide copy in a natively called frame" are gone.
+- **The native entry does not zero the area.** Every register is written before it is read. A count left by an earlier
+  activation at the same address is overwritten or never read: `wsyncIn` reads only the step's operands, and `nwide` matters
+  only for a count of 0 written in this activation.
+- **Varargs, function pointers, aggregates.** A variadic function still has no native entry, so its calls are their steps,
+  as 805 left them; its body runs natively from Go, `va_arg` of a long double included (a step). A call through a pointer
+  (`core.call-indirect`) is still its exit. A struct passed by value (`[:mem OFF "" SIZE]`) keeps the function without a
+  native entry; a struct by pointer is a slot.
+
+### 20.2 What it gives (native-sample, arm64)
+
+The default run's operations evaluated, by kind (`flatrun --native-report`, core.return's returns to Go left out):
+
+| | core.call | num.int | num.cmp | num.conv | num.float | flat.load | flat.store | flat.copy | flat.zero |
+|---|---|---|---|---|---|---|---|---|---|
+| 774eb6537, its sample | 435 | 146 | 5 | 7 | 3 | 4 | 1 | 2 | 1 |
+| 774eb6537, this sample | 597 | 166 | 14 | 7 | 3 | 6 | 1 | 2 | 1 |
+| this branch | 90 | 166 | 14 | 7 | 3 | 6 | 1 | 2 | 1 |
+
+- **By unit** (this sample, base → branch): ldops's core.call 218 → 1 (ldh's first call, Go's); ldround 24 → 0; dvs's 128
+  → 1 (dvmix's `unsigned __int128` parameter); ldfact 36 → 0; ldchain 71 → 1; ldcalls 36 → 3.
+  - ldh had 362 entries from Go (each call its step). Now it has 1, and the rest are native calls.
+  - V's run: core.call 132 → 6.
+- **What is left.** main's 38 first calls, sjs's 17, w256via's 18 (calls of w256mk, whose `_BitInt(256)` result has four
+  limbs, and of w256h, whose `_BitInt(256)` parameter has four), fcalls's 4 and sjthrow's 4.
+- **The new fixture `ldcalls`** (native-sample.c; the .nodes and .core regenerated, §20.6) covers:
+  - ldh's long double parameter;
+  - ldfact's long double result (recursive);
+  - ldchain's recursion through natively called frames with a long double parameter;
+  - lddiv's division by zero: xdiv's and the compares' slow paths, steps in natively called frames (18 nested);
+  - w256via, natively called, which holds a `_BitInt(256)` call result its stride-3 area cannot: Go keeps it in `nwide`
+    between the call of w256mk and the call of w256h (16 nested steps).
+
+### 20.3 The probe (queue 819's report; not in the tree)
+
+A C program of long double calls, run on ci (`flatrun --nodes`), the evaluator and natively (arm64), each printing the same
+252 bytes:
+- lfact: a long double result, recursive;
+- ldeep: a long double parameter, 1500 frames deep;
+- mix: double, long double, float, int and long double parameters, a long double result;
+- outer → middle → inner: a chain of natively called frames whose innermost steps (a division by zero, an infinity, a NaN)
+  run in natively called frames;
+- structs holding long doubles: by pointer (pnorm, native) and by value (pval, its steps);
+- calls through function pointers (twice, third: core.call-indirect, their exits);
+- vsum: `va_arg` of long double (variadic: its calls are steps);
+- `unsigned __int128` with long double parameters (h128, native), a `_BitInt(256)` parameter (h256, its steps), and a
+  `_BitInt(256)` call result held by Go (via256).
+
+Its core.call steps went from 2236 on 774eb6537 to 95.
+
+### 20.4 The controls
+
+- **Required: `emit --no-warea`**, a frame that skips its own wide area (the callee's wide registers left in its caller's
+  area). native-sample's row `control no-warea` rejects it: status 101 against the evaluator's 95, and the output differs. In
+  the probe, lfact's and outer's lines differ.
+- **`nwide` taken out.** A flatrun built from the printed module with `nestedWide`'s lookup skipped, so each exit gets fresh
+  registers (by hand, a copy, never a tracked file). native-sample's default run gives status 88 against 95; the probe's
+  `wide` line differs.
+- **Wrong words of the record's seventh word**, the call's store and the return's load (`str`/`ldr x17, [x27, #48]`): each is
+  refused by the decoder (native-sample's wrong-word rows).
+- **Failing first.** The row `wide calls` (ldh, ldfact and ldchain entered from Go once; ldchain, lddiv and w256via with
+  nested steps; ldops's core.call 1) fails on 774eb6537's emitter and flatrun with this sample: ldh 362 entries, ldfact 45,
+  ldchain 31, no nested step, ldops's core.call 218. It passes on this branch.
+- **Changed with the image.** native-sample's row `bigs` reads the stride as the tenth field, now that a function with a
+  native entry and wide registers has an eleventh.
+
+### 20.5 Decisions (CR12-P36 to CR12-P38; none ruled; each carried as recommended)
+
+> **CR12-P36** (§19.4). **Carried: (b)**, as recommended: every natively called frame has its own wide area in the arena,
+> its wide parameters stored by the caller's template, its wide result returned in registers. (c), the parameters in two
+> integer registers, would not remove the area: the callee's own wide values need one.
+
+> **CR12-P37. A wide value a natively called frame's area cannot hold** (a call's result of more limbs than the function's
+> stride). (a) No native entry for a function that may hold one. A call's result has no known type, so this excludes
+> nearly every function that calls one returning a wide value. (b) Go holds it by the area's address (`nwide`), across the
+> frame's exits, as built. (c) The stride of the widest type in the unit for every function. **Recommendation: (b)**: the
+> evaluator's semantics, at the cost of one map lookup per nested exit with wide operands. **Carried: (b).**
+
+> **CR12-P38. A wide result across a native return.** (a) Two limbs and the count in registers, for a type known to have at
+> most two limbs, as built. (b) The register's words copied whole into the caller's area, at any stride. **Recommendation:
+> (a)**: every long double, `__int128` and `_Float128` result. (b) adds a copy loop at every return for types that §18.2's
+> templates mostly leave to steps. **Carried: (a).**
+
+### 20.6 The proofs
+
+On this branch, arm64 (this host, GOMAXPROCS 4):
+
+- `bin/core-kernel native-sample`: **86 judged, 0 failed** (08:52:24 to 08:55:26 UTC; 56 of 56 units native). The 82
+  rows of 774eb6537 plus `wide calls`, `control no-warea` and the two wrong-word rows of the record's seventh word. Before,
+  on 774eb6537: 82 judged, 0 failed (08:21:52 to 08:24:25).
+- `--isa arm64 --decode-only`: 31 judged, 0 failed (08:55:26 to 08:56:30). native-sample is 50186 words in 56 functions,
+  and the templates' test has 676 sites. 774eb6537 had 43459 words in 49 functions and 649 sites. The whitelist's 83 names
+  are unchanged: no new instruction kind.
+- `--isa amd64 --decode-only`: 36 judged, 0 failed (08:56:30 to 08:58:23).
+  - native-sample's 56 functions pass the loader's amd64 check: 28402 instructions, 48 entry polls, and 286 indirect jumps,
+    all in their fixed templates. 774eb6537 had 49 functions, 23431 instructions and 33 entry polls.
+  - The templates' test has 284 sites and 904 forms (774eb6537: 253 and 882), each decoded and in the
+    whitelist. The probe's amd64 image passes the same check: 20 functions.
+- `native --cstruct --corpus ci-run` (CR4a's corpus, now 30 programs): 30 as the evaluator, 0 differ, 0 refused, 10890
+  units native (08:42 to 08:52:01; the tree then differed from the final one only in comments and a local's name in
+  native.ae).
+- check (10 samples, 2 pairs, 46 controls), enc (62), flat-sample (5), flat-compile-sample (4), c-sample (20),
+  cstruct-sample: 0 failed in each (08:45:43 to 08:46:04).
+- native-sample.c regenerates its .nodes and .core byte for byte (`CI_NO_MUSL=1 bin/ci nodes`, then
+  `arbace.kernel.cstruct/flat-text`).
+  - At 774eb6537 the .nodes did not regenerate: queue 814's a6d8da1a8 (long double constants folded in x87's format) makes
+    `ldh(1e-4930L * 1e-10L)`'s argument the denormal `0x663278e62` where the committed file had `0x0`.
+  - This regeneration takes it.
+- reap (72 cells, 0 problems) and crops-score (`--judge --strict`, 0 problems) do not move.
+
+### 20.7 What runs only on the main host (x86_64)
+
+amd64's side is built (the call's wide operands, the record's seventh word, the wide area's context word, the wide return)
+and checked here only as text, by the loader's amd64 check. Owed there:
+
+- `bin/core-kernel native-sample` on amd64: the rows `wide calls` and `control no-warea`, the default run's and V's
+  printed lines. On amd64, ldh, ldfact, ldchain and w256via keep their wide operations as steps (CR12-A13), now in
+  natively called frames.
+- `bin/core-kernel native --cstruct --corpus ci-run` on amd64.
+- As §19.5: `native --only LIST8` and `native --only TORTURE62` on both ISAs.
