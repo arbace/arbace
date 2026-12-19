@@ -3918,6 +3918,21 @@ refused, where b136791a0's judge took it for the same). Its `.ae` writer
   ghc-9.14.1 in process, 1345 files, 6 known limits, status 0 (08:06:36-08:12:30; its run both ways stopped at the kernel
   script's 1500 s timeout, status 124, the host shared with other runs: both ways, as for the testsuite's, the main host's).
   `attach check`: 217 judged, 0 failed (08:06:26-08:09:57, with the installation).
+  - **Owed reader findings among the rows (815's second review, L2).** Fourteen rows are not limits of the converter but reader
+    bugs, each owed a fix (after-tag 45): the 12 `:full-literate` rows (a literate module's unlit offsets mapped back reversed,
+    "Range [A, B) out of bounds" with B < A), T3389.hs (an index out of bounds on an empty text's range) and parsing001.hs (a
+    stack overflow). Each row carries `{:reader-bug "after-tag 45: ..."}`: still matched by id and its whole message (no
+    rejection passes silently), its `LIMIT` line naming it an owed reader finding and the summary counting them ("N known
+    limits (decision 42; R of them owed reader findings)"). parsing001.hs's row also carries `{:evaluated-only true}`: its
+    overflow is an evaluated read's (stage 0's evaluator depth, as C's `:eval-limits`), so a read of it by a compiled server
+    (`evaluated-read?`: attached only, to a compiled crop program) is not that row's and fails by name. The reader is not fixed
+    here. "LIMIT PASSES NOW" now says the read "gives a value (forms or an error form)" (L3): a recorded limit whose module now
+    gives GHC's rejection fails the same way.
+  - **Haskell's error forms (815's second review, M1).** A module the reader newly rejects is a value `{:error TEXT}`, judged by
+    equality alone while `error-records` had no `:haskell` (the review's probe: a `[d|` quote added to nofib's bernouilli,
+    "1 error ... 0 thrown", status 0, nothing named). Now `:haskell`'s record has every corpus `:unchecked` (GHC's own
+    rejections under each file's flags, the record, owed): each error form is `UNCHECKED ERROR ID` and a run without `--owed`
+    fails (no gate step runs Haskell's corpora; a run by hand passes `--owed`).
 
 #### OCaml (repr/ocaml's native reader, queue 788)
 
@@ -5478,7 +5493,8 @@ cr10-error-records-815-1219 from 54c312c85; the VM, stage 0, 4 cores; logs in th
     reader's refusals, §17.11's classes): its error forms want GHC's own rejections as a record, and its throws are converter
     limits, which the rule does not let a record justify: by the rule they are reader findings and ghc-9.14.1, testsuite and
     nofib go red until fixed or ruled otherwise. Ruled since: decision 42 (b), the throws a class of their own, known reader
-    limits (§17.11's Haskell, "Known reader limits"); its error forms' record still owed.
+    limits (§17.11's Haskell, "Known reader limits"); its error forms' record still owed, every corpus `:unchecked` since the
+    second review (M1, below).
   - Scheme's two `:unchecked` corpora (above), and the whole corpora both ways named per crop above.
 - **815's review and its fixes** (the VM's review, 2026-12-19 06:14-06:40 UTC, "not ready": H1-H3, M1-M4, L1-L6, item 31; fixed
   on the same branch, stage 0, logs in .tmp/815/; "before" is 93d0c6680's check.ae and attach/c.ae as an overlay, "after" the
@@ -5586,6 +5602,26 @@ cr10-error-records-815-1219 from 54c312c85; the VM, stage 0, 4 cores; logs in th
     every 4th, Scheme with `--owed`, Python, LLVM's hw and probes, C's execute every 4th and the four limits, assembly every
     4th, Go every 10th, OCaml's testsuite every 5th, nofib every 4th: status 0; Scheme without `--owed` status 1, its 50
     owed); Haskell's injected crash status 1 by name; fast5 clean.
+- **815's second review and its fixes** (the VM's review, 2026-12-19 10:00-10:06 UTC, "ready with fixes": M1, L1-L3; fixed on
+  8e986dc9d, stage 0, 10:10-10:25 UTC; logs in the worktree's .tmp/815/):
+  - **M1, error forms with no record:** Haskell's (above) and C++'s: `:cpp`'s record has any corpus `:unchecked` (a record's
+    corpus `:*`, `record-corpus`), its errors `{:refused CLASS :message M}` (`cpp-value-errors`; the preprocessor's errors and
+    the parser's declines a value's `:native` holds are a read's diagnostics, as Go's `:checker-errors`, not errors). And for
+    any crop with no `error-records` entry (the JVM's class files, LLVM IR and Java, whose readers throw rather than give an
+    error value), a value `{:error ...}`, `{:refused ...}` or `{:custom ...}` is `UNCHECKED ERROR ID: CROP has no error record`
+    and fails the run without `--owed`, so no error value passes by equality alone. Controls: the review's probe (hs2.list, the
+    bernouilli module with its `[d|` quote under its real id): 8e986dc9d's check.ae status 0, nothing named; now status 1,
+    `UNCHECKED ERROR nofib/imaginary/bernouilli/Main.hs`, and status 0 with `--owed`, the line printed; `attach check`'s
+    `haskell unchecked errors` row (a module GHC's parser rejects, both ways: without `--owed` false and named, with it true).
+  - **L1, assembly's `:not-input` class bounded:** test/asm/attach-not-input.edn bounds each file of the class by its id
+    (pad-for-align-debug 69 on amd64; large-instructions.test 21, riscv-vendor-relocations2.test 8, twice.ll 15 on riscv64;
+    arm64 none; measured over every file of the three arches' lists), a file not there 0; a run past a file's bound fails by
+    name (`NOT-INPUT BOUND ID: N refusals ..., more than its bound B`). Controls: pad-for-align-debug.s with `movq %rax, )`
+    prepended, under its id: 8e986dc9d's status 0 (70 counted); now status 1, 70 against 69; the copy alone 69, status 0; the
+    review's asm.list (pad.s, pad-bad.s under ids of their own): both named, bound 0.
+  - **L2 and L3:** the owed reader findings and the wording, above (§17.11's Haskell); `attach check`'s `haskell known
+    limits` row adds an `:evaluated-only` limit read as a compiled server's (fails by name) and a `:reader-bug` row (named
+    on its LIMIT line). The review's other probes (hs.list, hs3.list, hs4.list) stay red by name.
 
 #### Decisions 791 adds (CR10-J1 onwards)
 
