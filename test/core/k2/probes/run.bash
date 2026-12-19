@@ -19,7 +19,9 @@
 # then ends `control: refused, as it must` when the front refused it with WORDS, else `control: FAIL (..)`, and the exit is 1.
 # `// expect: failed WORDS` the same for the pipeline's failure (`the pipeline failed (..WORDS..`: queue 827's u14, inline
 # assembly the unsafety check passes and MIR building refuses); `// expect: ready` a positive control (queue 827's twins): the
-# front must leave it ready (`control: ready, as it must`, then run as any probe), else FAIL and the exit 1.
+# front must leave it ready (`control: ready, as it must`, then run as any probe), else FAIL and the exit 1. `// expect: line
+# WORDS`: the run-built line holds WORDS, whatever it says (queue 827's u23: an inline const the unsafety check passes and
+# codegen refuses, rust-front's const evaluation's gap).
 set -uo pipefail
 root=$(cd "$(dirname "$0")/../../../.." && pwd)
 cd "$root"
@@ -76,6 +78,12 @@ for n in "${names[@]}"; do
     got=$(grep -E "^run-built: $n: " "$bw/batch.log" | head -1)
     if [[ $got == *"the pipeline failed ("*"$exp"* ]]; then echo "$n	control: failed, as it must: ${got#run-built: $n: }"
     else echo "$n	control: FAIL (no pipeline failure with $exp: ${got:-no line})"; ctl=1; fi
+    continue
+  fi
+  if exp=$(sed -n 's|^// expect: line ||p' "${srcs[$n]}" | head -1) && [ -n "$exp" ]; then
+    got=$(grep -E "^run-built: $n: " "$bw/batch.log" | head -1)
+    if [[ $got == *"$exp"* ]]; then echo "$n	control: as it must: ${got#run-built: $n: }"
+    else echo "$n	control: FAIL (no line with $exp: ${got:-no line})"; ctl=1; fi
     continue
   fi
   if grep -q '^// expect: ready$' "${srcs[$n]}"; then

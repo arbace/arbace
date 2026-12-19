@@ -3969,7 +3969,20 @@
       (const-eval-bytes x t))))
 
 ;; queue 827 (doc/core/SPEC.md §15.5, E0133): rustc's THIR unsafety check (arbace.rust.front.unsafety) over a body's THIR before
-;; its MIR is built, in a run with no record (*refuse-unresolved*, as G10's E0425 and G15's E0617)
+;; its MIR is built, in a run with no record (*refuse-unresolved*, as G10's E0425 and G15's E0617); with RF_UNSAFETY_REPORT=FILE
+;; in every run of a program's bodies (build-check's build-program), a record's too, reporting and refusing nothing there (the fix round's M1: decision
+;; (c)'s survey)
+
+(def ^:dynamic *unsafety-unit*
+  "The program whose own bodies are being built (build-check's build-program binds its name around them, for build-check,
+  run-built and mono-check alike): RF_UNSAFETY_REPORT's lines name it; nil outside a program's bodies (no report)"
+  nil)
+
+(def ^:private unsafety-report
+  "RF_UNSAFETY_REPORT=FILE: every operation the unsafety check finds in a program's own bodies, appended to FILE a line each:
+  UNIT, FILE:L:C, KIND (union deref call static-mut extern-static asm), LEVEL (error: E0133; warn: unsafe_op_in_unsafe_fn),
+  the words, tab-separated"
+  (not-empty (System/getenv "RF_UNSAFETY_REPORT")))
 
 (defn hir-safety-at
   "The unsafety context at HIR node TARGET within the typeck root ROOT's body, as rustc checks a closure's or an inline const's
@@ -3998,13 +4011,18 @@
 (defn- check-unsafety!
   "Within a run with no record, THIR (a body's, with its PARAMS' patterns) in context CTX: the first unsafe operation rustc
   refuses (unsafety/check's :error) refuses the body with E0133's words and its place, {:refused :e0133}, which build-run
-  raises to the program's refusal; an unsafe_op_in_unsafe_fn warning is printed to the error stream with RF_UNSAFETY_TRACE"
+  raises to the program's refusal. With RF_UNSAFETY_REPORT, in a program's every run, each operation found is reported
+  (unsafety-report), and a record's run refuses nothing"
   [thir params ctx]
-  (when *refuse-unresolved*
+  (when (or *refuse-unresolved* (and unsafety-report *unsafety-unit*))
     (let [ops (unsafety/check thir params ctx *edition*)]
-      (when (System/getenv "RF_UNSAFETY_TRACE")
-        (binding [*out* *err*] (doseq [o ops] (println "unsafety:" (name (:level o)) (:words o) "-->" (span-at (:span o)) (or (:lint o) "")))))
-      (when-let [o (first (filter #(= :error (:level %)) ops))]
+      (when (and unsafety-report *unsafety-unit* (seq ops))
+        (locking unsafety-report
+          (spit unsafety-report
+                (apply str (for [o ops] (str *unsafety-unit* "\t" (span-at (:span o)) "\t" (name (first (:op o))) "\t" (name (:level o)) "\t"
+                                             (:words o) (when (:lint o) (str " (" (:lint o) ")")) "\n")))
+                :append true)))
+      (when-let [o (when (or *refuse-unresolved* (unsafety/fault? "report-refuses")) (first (filter #(= :error (:level %)) ops)))]
         (let [what (str "E0133: " (:words o) " --> " (span-at (:span o)) (when (:lint o) (str " (" (:lint o) " denied)")))]
           (throw (ex-info what {:what what :refused :e0133 :ops (count (filter #(= :error (:level %)) ops))})))))))
 
@@ -4045,7 +4063,7 @@
                                                                                ;; overflow (BodyOwnerKind::Const)
                                                                                (= kind :const)))})]
           (let [tx (mirror-expr x)]
-            (check-unsafety! tx [] :safe)   ; (queue 827: a const's or static's initializer, no fn signature: safe)
+            (when-not (unsafety/fault? "const-init") (check-unsafety! tx [] :safe))   ; (queue 827: a const's or static's initializer, no fn signature: safe)
             (start-new-block!)
             (let [bb (blk (expr-into-dest (place 0) 0 tx))]
               (terminate! bb '(return))
@@ -4106,7 +4124,7 @@
                              :scopes [] :breakables [] :if-then nil :unwind (drop-tree) :var-indices {} :unit-temp nil
                              :block-context [] :check-overflow true})]   ; (an inline const is BodyOwnerKind::Const: overflow checked)
           (let [tx (mirror-expr x)]
-            (check-unsafety! tx [] (hir-safety-at d (:hir-id e)))   ; (queue 827: its owner's context at the const block)
+            (check-unsafety! tx [] (if (unsafety/fault? "inline-const") :block (hir-safety-at d (:hir-id e))))   ; (queue 827: its owner's context at the const block)
             (start-new-block!)
             (let [bb (blk (expr-into-dest (place 0) 0 tx))]
               (terminate! bb '(return))

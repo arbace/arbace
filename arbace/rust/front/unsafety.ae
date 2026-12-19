@@ -25,9 +25,11 @@
     (check THIR PARAMS CTX EDITION)   the operations found, in visiting order: [{:level :error|:warn :op OP :span SPAN :words W}]
                                       CTX :safe, :unsafe-fn, :block (an unsafe block's), :builtin (a compiler-made unsafe block)
 
+  A call of a deprecated-safe function (std's `#[rustc_deprecated_safe_2024]`: deprecated-safe below) before edition 2024 is
+  the lint deprecated_safe_2024's (allow-by-default), never an error (emit_deprecated_safe_fn_call).
+
   Left out (rustc's rules this crate needs none of): unsafe fields (unstable), #[target_feature] calls, explicit Drop::drop
-  calls, unsafe binders, layout-constrained fields (rustc_layout_scalar_valid_range), deprecated-safe functions, and the
-  unused_unsafe lint."
+  calls, unsafe binders, layout-constrained fields (rustc_layout_scalar_valid_range), and the unused_unsafe lint."
   (:require [arbace.rust.front.collect :as c] [arbace.string :as str]))
 
 (set! *warn-on-reflection* true)
@@ -61,22 +63,37 @@
 (def ^:dynamic ^:private *found* nil)   ; atom: the operations found
 (def ^:dynamic ^:private *level* :warn)
 (def ^:dynamic ^:private *near* nil)   ; the span of the nearest enclosing expression with a place in the source
+(def ^:dynamic ^:private *edition* 2024)
+
+(def deprecated-safe
+  "The functions std marks `#[rustc_deprecated_safe_2024]` (rust-src 1.99.1's library/std/src/env.rs: set_var, remove_var;
+  library/std/src/os/unix/process.rs: CommandExt::before_exec), by the paths def-name prints"
+  #{"std::env::set_var" "std::env::remove_var" "std::os::unix::process::CommandExt::before_exec"})
 
 (defn- placed?
   "Whether span SP names a place in a source (a macro's expansion `(span \"<expansion>\" ..)`, `asm!`'s, does not)"
   [sp]
   (or (vector? sp) (and (seq? sp) (= 'span (first sp)) (string? (second sp)) (not (str/starts-with? (second sp) "<")))))
 
-(def ^:private fault
-  "RF_UNSAFETY_FAULT=KIND (call, deref, union, static-mut, extern-static, asm) plants one fault: that rule never requires
-  unsafe, the mutant queue 827's controls must catch (test/core/k2/probes' u and h probes, c2r's unsafety judge)"
-  (System/getenv "RF_UNSAFETY_FAULT"))
+(def ^:private faults (set (remove str/blank? (map str/trim (str/split (str (System/getenv "RF_UNSAFETY_FAULT")) #",")))))
+
+(defn fault?
+  "RF_UNSAFETY_FAULT=KIND[,KIND..] plants faults, each a mutant queue 827's controls must catch (test/core/k2/probes' u and h
+  probes, c2r-controls): a rule's KIND (call, deref, union, static-mut, extern-static, asm) never requires unsafe; union-pat: a
+  pattern never destructures a union; fnptr: a call through an `unsafe fn` pointer safe; deprecated-safe: no edition exemption;
+  block: an `unsafe { }` block no unsafe context (an unblocked operation planted in every block, M1's report control); and
+  build's: const-init (a const's or static's initializer unchecked), inline-const (an inline const checked as in a block),
+  report-refuses (RF_UNSAFETY_REPORT refusing in a record's run)"
+  [k]
+  (contains? faults k))
 
 (defn- requires!
   "requires_unsafe: OP at SPAN in context CTX"
   [ctx span op]
   (let [span (if (placed? span) span (or *near* span))]
-  (if (= fault (name (first op)))
+  (if (or (fault? (name (first op)))
+          ;; emit_deprecated_safe_fn_call: before 2024, the lint deprecated_safe_2024 (allow-by-default) and no error
+          (and (= :call (first op)) (contains? deprecated-safe (second op)) (< (long *edition*) 2024) (not (fault? "deprecated-safe"))))
     nil
   (case ctx
     (:builtin :block) nil
@@ -109,7 +126,7 @@
     (case (first ft)
       :fndef (let [sig (try (c/fndef-sig (second ft)) (catch Throwable _ nil))]
                (when (= :unsafe (:safety sig)) [:call (def-name (second ft))]))
-      :fnptr (let [m (second ft)] (when (and (map? m) (= :unsafe (:safety m))) [:call nil]))
+      :fnptr (let [m (second ft)] (when (and (map? m) (= :unsafe (:safety m)) (not (fault? "fnptr"))) [:call nil]))
       nil)))
 
 (defn- static-unsafety
@@ -159,7 +176,7 @@
       (if (and ud (#{:binding :constant :variant :leaf :deref :range :slice :array} (:k p)))
         (requires! ctx sp [:union])
         (case (:k p)
-          :leaf (let [u (union-ty? (:ty p))] (doseq [[_ q] (:subpatterns p)] (visit-pat q ctx (or ud u) sp)))
+          :leaf (let [u (union-ty? (:ty p))] (doseq [[_ q] (:subpatterns p)] (visit-pat q ctx (if (fault? "union-pat") ud (or ud u)) sp)))
           :variant (doseq [[_ q] (:subpatterns p)] (visit-pat q ctx ud sp))
           (:deref :binding) (visit-pat (:sub p) ctx ud sp)
           :or (doseq [q (:pats p)] (visit-pat q ctx ud sp))
@@ -213,7 +230,7 @@
   [b ctx]
   (when (map? b)
     (binding [*near* (if (placed? (:span b)) (:span b) *near*)]
-    (let [ctx (case (:safety b) :unsafe :block :unsafe-generated :builtin ctx)]
+    (let [ctx (case (:safety b) :unsafe (if (fault? "block") ctx :block) :unsafe-generated :builtin ctx)]
       (doseq [s (:stmts b)]
         (case (:k s)
           :expr (walk (:expr s) ctx nil)
@@ -228,7 +245,7 @@
   body's context CTX (:safe, :unsafe-fn, or a closure's or inline const's owner's at its expression: :block, :builtin) of
   EDITION: the operations found, in visiting order"
   [thir params ctx edition]
-  (binding [*found* (atom []) *level* (lint-level edition)]
+  (binding [*found* (atom []) *level* (lint-level edition) *edition* (or edition 2024)]
     (doseq [p params] (visit-pat (:pat p) ctx false nil))
     (walk thir ctx nil)
     @*found*))
