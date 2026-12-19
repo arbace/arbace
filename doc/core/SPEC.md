@@ -1548,7 +1548,12 @@ rules:
     drop the read; (c) cgo prints the read (`_ = vol`), more faithful than its reference, which no run can tell from ci's.
     *Recommended and taken: (a)*: `build.ae` stays as it is; no torture function moves (pr64242's `bar` reads a parameter
     `p` beside a file-scope volatile `p`: the name resolves to the parameter). Fixture `cgo-asm-volatile.c`, control
-    `asm-volatile`.
+    `asm-volatile`. After 822's review (L2): an input spelling a volatile qualifier counts too (a cast,
+    `*(volatile int *)&g`), and a name resolves to the own objects visible at the asm (a parameter, or a local whose C block
+    encloses it), so a local of a block beside the asm no longer hides the file-scope volatile the asm reads; two visible
+    own objects of a name, or a local declared after the asm in its block, err toward machine. The unit's asm carries no
+    checker entries for its operands (only its C form), so names are resolved by the blocks, not by entry. The control
+    checks every volatile shape's `:asm` and Q17's own reason where `plain-only` has no other.
 18. **CR4b-Q18, a frame's queries.** ci's builder lowers `__builtin_frame_address(N)` to its frame's base (`(fp 0)`, any N)
     and `__builtin_return_address(N)` to the constant 0 (ci's machine has no return address; gcc gives a code address, so a
     run printing it is ci's own deviation). (a) Plain as the builder lowers them: the frame's base (the function then takes
@@ -1595,7 +1600,11 @@ rules:
     *Recommended and taken: (a)*. Fixture `cgo-goto-computed.c` (`nested` stays machine), fault `label-code` (a label's
     code one off, refused by the run). Two rules came with it: a `return;` in a function of a value (K&R's implicit int,
     920302-1's `execute`) returns ci's zero, as a fall off its end does; and K2's c2r keeps its own dispatch tier for them
-    (the census's fact `:labels-taken`, read by `c2r-facts`, as `:frame-taken` for Q19).
+    (the census's fact `:labels-taken`, read by `c2r-facts`, as `:frame-taken` for Q19). **Where ci and cgo part**
+    (822's review L3): `goto *` to a value none of the function's taken labels has (another function's label, a stale
+    pointer; undefined in GNU C) makes ci's igoto find no label and leave the function (a value's 0, the caller going on),
+    while cgo's switch default panics ("goto * of no label's address", status 70): a corpus program hitting it takes
+    `test/core/cgo-divergences.edn`'s class `:cgo-goto-no-label`.
 
 ### 14.10 As built (slices 1 to 4, 2026-12-16, branch core-cr4b-1216 at e9e47827a)
 
@@ -1838,9 +1847,42 @@ every rung, against 4421b2b75) c2r's verdicts, reasons and Rust are unchanged bu
 text: an empty asm template reading a volatile object reads "census M: asm" again (`cgo-asm-volatile.c`). `cgo-lvalues.c`
 is not c2r's yet: "repr-rust print: an expression form: nil", at 4421b2b75 the same.
 
-**The main host's runs** (x86_64, owed): `bin/core-kernel cgo --jobs 4 --record` and `bin/core-kernel cgo-census --record`
-over C's run corpora (`--corpus` each of the fifteen), the record compared; the gate's steps for `cgo-sample` and `c2r-sample`;
+**The main host's runs** (x86_64, owed): `bin/core-kernel cgo --jobs 4 --record`; `bin/core-kernel cgo-census --corpus C`
+for each of C's fifteen run corpora (no `--record`: the verb records the torture lists alone and refuses `--record` with
+`--corpus`, exit 2), its numbers read off `$work/cgo-census/census.edn`; the gate's steps for `cgo-sample` and `c2r-sample`;
 `cgo-sample --controls` at the merged head.
+
+**822's review, fixed** (ready with fixes, no H; 2026-12-19):
+- **L1.** A `return;` in a function returning a struct crashed the raiser for the whole program (`(zero S)`, which repr/go's
+  printer takes only in a declaration), and so did a fall off the end of one (defined C when the caller does not use the
+  value; since 7b3f1353f). A fall off its end now returns a variable declared zero at the function's start
+  (`zero-return`); a `return;` in such a function is machine, since ci's gives its caller no struct (a caller using it faults
+  at address 0, ci's own run). A struct's call as a statement is the call alone, its result not loaded (a plain caller
+  loaded the result of a machine callee that returned none). Fixture `cgo-return-struct.c`: at 8efb61517 the raiser's
+  error, no function raised; after 4 of 5 plain (`h` machine), the run ci's; fault `zero-ret`.
+- **The guard** (main's word). `raise-fn` raises each function under a guard: any exception raising it, or a form repr/go's
+  printer refuses (its `go/func` printed alone), leaves that function machine with the reason "the raiser failed: ...", the
+  rest of the program raised. Its control (cgo-controls' `guard`): the fault `raise-throw` (the old `(zero S)` again) must
+  leave `cgo-return-struct.c`'s `fall` alone machine, by name, one plain fewer than unfaulted, the run ci's.
+- **L2.** Q17's two holes (above): `cgo-asm-volatile.c`'s `in_cast` and `in_shadow` machine (plain at 8efb61517), `in_hidden`
+  (an own local hiding the volatile) plain.
+- **L3.** Q22's difference stated (above), its class `:cgo-goto-no-label`.
+- **L4.** Each control bites through its own judge. `frame-address` plants `base + 16` (refused by the run; goi's unused
+  `base` before); `open-loop` has its fixture `cgo-goto-inner.c` (opened loops inside an outer Go loop, so a kept break
+  compiles and the run refuses it); `asm-volatile` checks every volatile shape's census `:asm` and Q17's own machine reason
+  for `in_volatile_ptr` and `in_volatile_member` (with Q17's rule emptied in the census, or in cgo's statement, the control
+  fails). Every fault must now be refused by the run against ci's: goi's checker or the build refusing one fails its
+  control.
+- **L5, a designed gate step for main to wire** (not in `test/gate/steps.edn`): `core-kernel-cgo-census`, the census
+  compared with its record (MEASURED here 161 to 171 s, three threads; its memory not measured, `:mem-gib 4` ESTIMATED):
+  `{:name core-kernel-cgo-census :mem-gib 4 :phase :full :needs [core-kernel-cstruct-sample] :start-after
+  core-kernel-cstruct-sample :cmd "bin/core-kernel cgo-census --jobs 3" :hosts [:stage0] :never-loads [arbace.j2g] :pins
+  ["test/c/corpora.edn"] :inputs [:lib-tools :tools :c "bin/core-kernel" "bin/lib/core/cgo" "arbace/kernel.ae"
+  "arbace/kernel/" "test/core/kernel/cgo-census.edn"] :summary ["^core-kernel cgo-census" 4]}` (`:c` holds `arbace/c/`,
+  build.ae; `arbace/kernel/` cstruct and the census; the torture lists by the corpora's pin).
+- **L6.** The main-host line above.
+- **The raiser's own limits** (a census P function the raiser leaves machine) add: "a loop's step of several statements", "a
+  do-while with continue", and `return;` in a function returning an aggregate (L1).
 
 ## 15. C → Rust from the structured dialect (K2, c2r)
 
