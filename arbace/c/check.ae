@@ -1329,6 +1329,9 @@
                   has-vf (and (vector? e) (>= (count e) 2)) ; `X = nullptr` has the value nil in the forms
                   _ (binding [*line* (or (:line (meta e)) *line*)] (tag-attrs! (:c/attrs (meta e)) true))
                   rv (when has-vf (exi vf))
+                  ;; queue 814 (review 814's H1): a floating constant out of range converted to an integer is not folded,
+                  ;; so gcc refuses the enumerator (gcc/c/c-decl.cc:10373-10386, build_enumerator: c_fully_fold, then the error)
+                  _ (when (and rv (nil? (:v rv)) (:fixov rv)) (err! (str "enumerator value for '" nm "' is not an integer constant")))
                   v (if has-vf (when (integer? (:v rv)) (:v rv)) nxt)
                   _ (when (and under (some? v) (integer? v) (not= :bitint (:k (unq under))) (not= (wrap v under) v))
                       (err! (if vf "enumerator value outside the range of underlying type" "overflow in enumeration values")))
@@ -1530,6 +1533,45 @@
   [t]
   (if (#{:float16 :bf16} (:k (unq t))) t-float t))
 
+(def ^:dynamic *static-init*
+  "Whether the initializer of an object of static storage duration, or of a constexpr object, is being checked: gcc folds it
+  with trapping math off (gcc-15.2.0's gcc/c/c-typeck.cc:8899-8901, digest_init's require_constant TREE_STATIC (decl) ||
+  constexpr_p, and 9304, c_fully_fold's in_init; gcc/c/c-fold.cc:502-504, fold_build1_initializer_loc; gcc/fold-const.cc:
+  14085-14095, START_FOLD_INIT), so an out-of-range floating-to-integer conversion saturates there (`fix-val`; queue 814,
+  review 814's H1)."
+  false)
+
+(defn fix-val
+  "A floating constant `x` (a Double, or the exact BigDecimal of a wide one) converted to the integer type `t` (not _Bool) as
+  gcc 15.2 folds it (gcc/fold-const.cc:2201-2276, fold_convert_const_int_from_real): truncated toward zero, the value when t
+  holds it; else (a NaN, an infinity, a value out of t's range) saturated, a NaN 0, when `sat` (*static-init*: gcc's folding
+  of a static initializer), and nil otherwise: under -ftrapping-math gcc does not fold it (fold-const.cc:2274-2276), the
+  conversion runs, x86-64's table (doc/c/SPEC.md §13.1)."
+  ([x t] (fix-val x t *static-init*))
+  ([x t sat]
+   (let [[bits signed] (int-bits t)
+         lo (if signed (.negate (.shiftLeft BigInteger/ONE (int (dec bits)))) BigInteger/ZERO)
+         hi (.subtract (.shiftLeft BigInteger/ONE (int (if signed (dec bits) bits))) BigInteger/ONE)
+         d (when (instance? Double x) (double x))
+         nan (and d (Double/isNaN d))
+         ex (cond (instance? java.math.BigDecimal x) x
+                  (and d (not nan) (not (Double/isInfinite d))) (java.math.BigDecimal. (double d)))
+         ^BigInteger tr (when ex (.toBigInteger ^java.math.BigDecimal ex))]
+     (cond
+       (and tr (<= (.compareTo lo tr) 0) (<= (.compareTo tr hi) 0)) (wrap tr t)
+       (not sat) nil
+       nan 0
+       (or (and tr (neg? (.signum tr))) (and d (= d Double/NEGATIVE_INFINITY))) (wrap lo t)
+       :else (wrap hi t)))))
+
+(defn- fix-overflow?
+  "Whether converting the floating constant x to the integer type t is out of range (a NaN, an infinity, a value t cannot
+  hold): gcc does not fold it outside a static initializer."
+  [x t]
+  (let [t (unq t)]
+    (boolean (and (int-type? t) (not= :bool (:k t)) (or (instance? Double x) (instance? java.math.BigDecimal x))
+                  (nil? (fix-val x t false))))))
+
 (defn- conv-val
   "A constant converted to type `t`."
   [v t]
@@ -1537,14 +1579,15 @@
     (cond
       (nil? v) nil
       (int-type? t) (cond (integer? v) (wrap v t)
-                          (instance? Double v) (let [d (double v)]
-                                                 (feat! :cc-float-fold)
-                                                 (cond
-                                                   ;; 6.3.1.2: to bool, 0 when the value compares equal to 0, else 1 (a NaN
-                                                   ;; and an infinity too); never truncated first ((bool)0.5 is 1, queue 173)
-                                                   (= :bool (:k t)) (if (zero? d) 0 1)
-                                                   (or (Double/isNaN d) (Double/isInfinite d)) nil
-                                                   :else (wrap (bigint (.toBigInteger (java.math.BigDecimal. d))) t)))
+                          (or (instance? Double v) (instance? java.math.BigDecimal v))
+                          (do (feat! :cc-float-fold)
+                              (cond
+                                ;; 6.3.1.2: to bool, 0 when the value compares equal to 0, else 1 (a NaN and an infinity
+                                ;; too); never truncated first ((bool)0.5 is 1, queue 173)
+                                (= :bool (:k t)) (if (instance? Double v) (if (zero? (double v)) 0 1) (if (zero? (.signum ^java.math.BigDecimal v)) 0 1))
+                                ;; queue 814 (review 814's H1): gcc's folding, saturated in a static initializer, else none
+                                ;; out of range (until then: wrapped modulo 2^w, which neither gcc's fold nor its run gives)
+                                :else (fix-val v t)))
                           :else nil)
       ;; review 057's finding 4: an integer is rounded once to float, not through a double (2^53 + 2^29 + 1)
       (and (integer? v) (#{:float :float32 :float16 :bf16} (:k t))) (round-big (java.math.BigDecimal. (biginteger v)) (:k t))
@@ -1718,12 +1761,13 @@
                        * (exact-of (.multiply ea eb) k)
                        / (when-not (zero? (.signum eb)) (quotient-of ea eb k)))))
               ld (when (and ld (not (zero? (.signum ^java.math.BigDecimal ld)))) ld)]
-          (if ld
-            (res t :v (.doubleValue ^java.math.BigDecimal ld) :ld ld)
-            (res t :v (if (int-type? t) (int-op op a b t)
-                        (when (float-type? t)
-                          (let [v (float-op op a b)]
-                            (if v (round-to-format v (:k et)) v))))))))
+          (cond-> (if ld
+                    (res t :v (.doubleValue ^java.math.BigDecimal ld) :ld ld)
+                    (res t :v (if (int-type? t) (int-op op a b t)
+                                (when (float-type? t)
+                                  (let [v (float-op op a b)]
+                                    (if v (round-to-format v (:k et)) v))))))
+            (or (:fixov ra) (:fixov rb)) (assoc :fixov true))))
       :else
       (do (when (and (#{:struct :union} (:k ta)) (not= :invalid (:k tb))) (err! (str "invalid operands to binary " op)))
           (res (if (ptr-type? ta) ta (if (ptr-type? tb) tb t-int)))))))
@@ -2356,10 +2400,10 @@
                   (err! (str "wrong type argument to unary " h)))
                 (emit! (case h
                          ;; a signaling NaN stays one under + and - (the sign alone changes; review 027's finding 8)
-                         + (res pt :v (:v r) :dec (:dec r) :snan (:snan r) :ld (:ld r))
+                         + (res pt :v (:v r) :dec (:dec r) :snan (:snan r) :ld (:ld r) :fixov (:fixov r))
                          - (res pt :v (when (some? (:v r)) (if (int-type? pt) (wrap (-' (:v r)) pt) (- (double (:v r)))))
                                 :dec (when-let [d (:dec r)] (.negate ^java.math.BigDecimal d)) :snan (:snan r)
-                                :ld (when-let [l (:ld r)] (.negate ^java.math.BigDecimal l)))
+                                :ld (when-let [l (:ld r)] (.negate ^java.math.BigDecimal l)) :fixov (:fixov r))
                          (res pt))))
               (loop [acc (ex (first args)) xs (next args)]
                 (if xs
@@ -2419,7 +2463,10 @@
                            (err! (str "conversion of " (tstr (decay (unq (:t r)))) " to nullptr_t")))
                        _ (when (and (= :nullptr (:k (decay (unq (:t r))))) (not (#{:ptr :nullptr :bool :invalid :void} (if (= :enum (:k (unq t))) (:k (enum-under (unq t))) (:k (unq t))))))
                            (err! (str "conversion of nullptr_t to " (tstr (unq t)))))]
-                   (emit! (res (unq t) :v (conv-val (:v r) t) :vla-expr (:vla-expr r)
+                   (emit! (res (unq t) :v (conv-val (if (and (:ld r) (int-type? (unq t))) (:ld r) (:v r)) t) :vla-expr (:vla-expr r)
+                               ;; queue 814 (review 814's H1): a floating constant out of t's range, not folded outside a
+                               ;; static initializer: an integer constant expression's context refuses it, as gcc does
+                               :fixov (or (:fixov r) (and (not *static-init*) (fix-overflow? (if (and (:ld r) (int-type? (unq t))) (:ld r) (:v r)) t)))
                                ;; CS235 (a): a long double keeps its exact value through a cast to long double (a double's or an integer's is exact);
                                ;; review 110's finding 2: through a cast to any wide kind, rounded to its format ((long double)0.1F128 is 0.1L)
                                :ld (let [k (:k (unq t))]
@@ -2968,7 +3015,9 @@
         (when has-init
           (let [rs (when (:constexpr m) (IdentityHashMap.))
                 r (binding [*auto-init* (if (:constexpr m) true *auto-init*) *underspec* (if (:constexpr m) n *underspec*)
-                            *init-results* (or rs *init-results*)]
+                            *init-results* (or rs *init-results*)
+                            ;; queue 814 (review 814's H1): gcc's require_constant, static storage or constexpr
+                            *static-init* (boolean (or (file-scope?) (:static m) (:thread_local m) (:constexpr m)))]
                     (if (and (seq? init) (= 'init (first init))) (do (check-init init (let [ut (unq t)]
                                                                                         (when (and (= :array (:k ut)) (let [k (:k (unq (:of ut)))] (or (int-type? (unq (:of ut))) (#{:float :double :ptr :nullptr} k))))
                                                                                           (unq (:of ut))))) nil) (ex init)))
@@ -3249,6 +3298,9 @@
           case (let [[a b] args
                      has-b (> (count args) 1) ; `nullptr` is nil in the forms
                      ra (exi a) rb (when has-b (exi b))]
+                 ;; queue 814 (review 814's H1): not folded, gcc refuses it (gcc/c-family/c-common.cc's check_case_value,
+                 ;; 2319-2330, after gcc/c/c-typeck.cc:13043, do_case's c_fully_fold under -ftrapping-math)
+                 (when (some #(and % (nil? (:v %)) (:fixov %)) [ra rb]) (err! "case label does not reduce to an integer constant"))
                  ;; a duplicate case value, ranges overlapping (gcc converts the labels to the controlling type)
                  (when-let [{:keys [t seen]} *switch*]
                    (let [iv (fn [r] (let [v (:v r)] (when (integer? v) (wrap v t))))

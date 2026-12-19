@@ -1408,6 +1408,44 @@ emits the same table: arm64's `gen-f2i` (CR12-P35) and `gen-x87-fix` (the x87 co
 significand), amd64's wide class its step (CR12-A13). This is x86-64's rule on every host; an arm64 C target would need its
 own column (A64's `fcvtzs`/`fcvtzu` saturate, a NaN 0; long double there is binary128, libgcc's `__fixtfdi`); none is made.
 
+**A constant's conversion** (decided, queue 814, review 814's H1; carried as recommended, a non-author's review to follow)
+follows gcc 15.2's folding by context, read from its source at the pin. gcc's `fold_convert_const_int_from_real`
+(gcc/fold-const.cc:2201-2276) truncates a floating constant and gives the value when the type holds it; else (a NaN, an
+infinity, a value out of range) it saturates (the bound, a NaN 0) when trapping math is off, and folds nothing when it is
+on (2274-2276, -ftrapping-math the default). The checker's `fix-val` (arbace/c/check.ae) is that rule:
+
+| context | gcc 15.2 | Arbace |
+|---|---|---|
+| an initializer of static storage or of a constexpr object, explicit cast or implicit conversion | folded with trapping math off (c-typeck.cc:8899-8901 and 9304, c-fold.cc:502-504, fold-const.cc:14085-14095's START_FOLD_INIT): saturated, `(int)1e10` 2147483647, `(unsigned long long)1e20` 18446744073709551615, a NaN 0 | the same: the checker under `*static-init*`, the builder's `static-fix` for an implicit conversion (`static int s = 1e10;`) |
+| an automatic object's initializer, any other expression | not folded: the conversion runs, the table above (`(int)1e10` -2147483648) | the same: no value, the conversion's node |
+| an enumerator's value | refused: "enumerator value for 'E' is not an integer constant" (c-decl.cc:10373-10386) | the checker's same error |
+| a case label | refused: "case label does not reduce to an integer constant" (c-typeck.cc:13043, c-common.cc:2319-2330) | the checker's same error |
+| a block's array size | not an integer constant: a variable-length array, its size converted at run time (c-decl.cc:7361, 7409-7416) | the same |
+| a file-scope array's size | refused: "variably modified 'a' at file scope" (c-decl.cc:7404-7408) | refused by the builder ("size of an incomplete type"): the checker has no file-scope variably modified error |
+
+A value in range is folded in every context, a wide one from its exact value (`(long long)9223372036854775807.0L`). Until then
+the checker folded every such constant modulo 2^w (`(int)1e10` 1410065408 everywhere), which neither gcc's fold nor its run
+gives. The controls: test/c/run/ftoi-static.c, ftoi-auto.c and ftoi-vla.c (their own verdicts, gcc's values from its source),
+and test/c/refused/ftoi-enum.c, ftoi-case.c and ftoi-file-array.c (gcc's refusals as dg-error directives; no check of the
+tree judges them, test/c/refused/README); gcc's runs and -fsyntax-only of all six are owed to the oracle tier. Other integer
+constant expressions (a bit-field's width, `_Static_assert`, `alignas`) are not given gcc's refusal: the checker's value is
+nil there, which its own rules take.
+
+**A bit-field** converts through its declared type's column, a known difference (review 814's L1): gcc gives a bit-field
+the narrow type of its width (gcc/c/c-decl.cc:9734-9736), so `expand_fix` picks the mode of that width. `unsigned u:12`
+(HImode) from 3e9L is x87's `fistp` to 32 bits, the indefinite value's low 12 bits 0, and from the double 3e9
+`fixuns_truncdfhi2`, a 32-bit conversion, 0; `int s:5` (QImode) from 40001.0L is `fistp` to 16 bits, 0x8000, its low 5
+bits 0. Arbace gives 3584, 3584 and 1 (the declared types' columns: unsigned 64 bits, int 32), only for values out of the
+narrow mode's range (review 814's p/b1.c).
+
+**`__int128` and `unsigned __int128` targets** are not modelled after gcc (review 814's L3): gcc calls libgcc's
+`__fixdfti`, `__fixunsdfti`, `__fixsfti`, `__fixxfti` and their kin, which x86-64 builds from gcc/libgcc/libgcc2.c's
+`__fixunsdfDI` and `__fixdfdi` (2135-2163: the high and low 64-bit halves each converted to `unsigned long` by the
+two-step sequence, a negative value through the magnitude), so an out-of-range value has no single rule there (by the
+source, `(__int128)1e40` would be 0 and a NaN 0x8000000000000000 in both halves; owed to the oracle tier). Arbace converts
+through crt's `f2w`, which saturates (`(__int128)1e40` 2^127-1, -1e40 -2^127, a NaN 2^127-1, `(unsigned __int128)-1.0` 0,
+1e40 2^128-1); a value in range is the same in both.
+
 ### 13.2 Undefined behaviour ci does not define
 
 Reading an uninitialized automatic object (its memory's value: §12.1), accessing outside an object's

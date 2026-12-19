@@ -455,6 +455,36 @@
 
 (declare cparts cmake complex? seq-node temp-i frame-temp new-slot!)
 
+(def ^:dynamic *static-init* false) ; building a static object's initializer (its own frame of slots)
+
+(defn- x87-value
+  "The value of a q80 constant's hex text (wty q80's: the sign and exponent above a 64-bit significand with its integer
+  bit): an exact BigDecimal, or a Double for an infinity or a NaN."
+  [^String h]
+  (let [b (BigInteger. (subs h 2) 16)
+        m (.and b (.subtract (.shiftLeft BigInteger/ONE 64) BigInteger/ONE))
+        se (.intValue (.shiftRight b 64))
+        e (bit-and se 0x7fff)
+        neg (bit-test se 15)]
+    (if (= e 0x7fff)
+      (if (= m (.shiftLeft BigInteger/ONE 63)) (if neg Double/NEGATIVE_INFINITY Double/POSITIVE_INFINITY) Double/NaN)
+      (let [k (- (max e 1) (+ 16383 63))
+            x (if (neg? k)
+                (.divide (java.math.BigDecimal. m) (java.math.BigDecimal. (.shiftLeft BigInteger/ONE (int (- k)))))
+                (java.math.BigDecimal. (.shiftLeft m (int k))))]
+        (if neg (.negate x) x)))))
+
+(defn- static-fix
+  "A floating constant node x converted to the integer type t (not _Bool) as gcc folds a static initializer (queue 814,
+  review 814's H1; chk/fix-val saturating: an implicit conversion, `static int s = 1e10;`, as a cast's), when the node is
+  built for static storage (at file scope, or a static object's initializer); else nil, the conversion's node."
+  [x t]
+  (when (and (or (nil? *f*) *static-init*) (not= :bool (:k (under t))) (seq? (:n x)))
+    (let [[h a b] (:n x)
+          v (cond (and (= 'f h) (integer? a)) (Double/longBitsToDouble (long a))
+                  (and (= 'w h) (= "q80" a) (string? b)) (x87-value b))]
+      (when (some? v) (chk/fix-val v (under t) true)))))
+
 (defn conv
   "The node x converted to type t."
   [x t]
@@ -478,12 +508,12 @@
                   {:k :i :t t :n (if (or (= a b) (#{"i64" "u64" "p"} b) (and (#{"i64" "u64" "p"} a) (#{"i64" "u64" "p"} b))) n (list 'cv b n))})
         ;; to _Float16 through the double, exact for every integer whose binary16 is finite (|x| < 65520 < 2^53)
         [:i :f] {:k :f :t t :n (if (f16? t) (list 'r16 (list 'i2f (ity ft) 0 n)) (list 'i2f (ity ft) (if (f32? t) 1 0) n))}
-        [:f :i] {:k :i :t t :n (list 'f2i (ity t) n)}
+        [:f :i] (if-some [c (static-fix x t)] {:k :i :t t :n (int-const c t)} {:k :i :t t :n (list 'f2i (ity t) n)})
         [:f :f] {:k :f :t t :n (cond (and (f16? t) (not (f16? ft))) (list 'r16 n)
                                      (and (f32? t) (not (f32? ft)) (not (f16? ft))) (list 'r32 n)
                                      :else n)}
         [:i :w] {:k :w :t t :n (list 'i2w (wty t) (ity ft) n)}
-        [:w :i] {:k :i :t t :n (list 'w2i (ity t) (wty ft) n)}
+        [:w :i] (if-some [c (static-fix x t)] {:k :i :t t :n (int-const c t)} {:k :i :t t :n (list 'w2i (ity t) (wty ft) n)})
         [:w :w] {:k :w :t t :n (if (= (wty t) (wty ft)) n (list 'w2w (wty t) (wty ft) n))}
         ;; rounded once (queue 522): mode 0 double, 1 float, 2 _Float16
         [:w :f] {:k :f :t t :n (list 'w2f (wty ft) (cond (f32? t) 1 (f16? t) 2 :else 0) n)}
@@ -1463,7 +1493,6 @@
         (seq-node (conj pre save (effect (place-store pl2 nv2)))
                   {:k k :t pt :n saved})))))
 
-(def ^:dynamic *static-init* false) ; building a static object's initializer (its own frame of slots)
 ;; building a statement expression's statements (queue 814, review 814's M2): a setjmp in one is no setjmp statement of its own
 ;; (ci's SjStmt and the evaluator find a longjmp's code among statements, never inside an expression), the enclosing statement's
 ;; (its expressions call setjmp: has-setjmp?, calls-setjmp?) taking the code, the whole statement run again on a longjmp
