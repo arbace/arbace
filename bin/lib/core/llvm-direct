@@ -18,6 +18,9 @@
 # Environment: CORE_KERNEL_THREADS (default 1: the emission and the composed path), CORE_KERNEL_JOBS (default 4: the runs),
 # GOMEMLIMIT (default 3GiB). Writes .tmp/core-kernel/llvm-direct/.
 set -uo pipefail
+# the controls' mutant is set only by the control loop below, for its own runs (820's review, L2): an exported one never reaches
+# the corpus's emission or the fixtures'
+unset DIRECT_EH_MUTANT
 root=$(cd "$(dirname "$0")/../../.." && pwd)
 . "$root/bin/lib/tmpdir.bash"
 . "$root/bin/lib/tools.bash"
@@ -101,13 +104,13 @@ for side in eval ci; do
 done
 # the fixtures (queue 800, doc/core/SPEC.md §13.9): llvm-wide.ll (x86_fp80, integers past 64 bits, vectors, byval) run on ci, on
 # CR3's evaluator and by the composed path; llvm-vidx.ll (a vector index past the vector: the review's M1) on ci and the
-# evaluator only (the composed path shares the fault: arbace.cpp.lower's LL5); the protocol's four (queue 820, §13.10: an
-# invoke into a catch, a cleanup then resume, nested invokes, a rethrow; each module its own small Itanium ABI, linked with
-# eh.c.ae's layer) on all three. Each run's status 0, its error output empty and its output its header's lines (`;   `); a
+# evaluator only (the composed path shares the fault: arbace.cpp.lower's LL5); the protocol's eight (queue 820, §13.10: an
+# invoke into a catch, a cleanup then resume, nested invokes, a rethrow; after 820's review, filters, the clauses' order, the
+# calls that may unwind, the dummy returns; each module its own small Itanium ABI, linked with eh.c.ae's layer) on all three. Each run's status 0, its error output empty and its output its header's lines (`;   `); a
 # composed run that is not is held by its row in llvm-direct-differs.edn (ID "FIXTURE SIDE"), its run the one recorded, and a
 # recorded one now its own passes, named as its row to remove
 fx=$lw/fixture; mkdir -p "$fx"
-ehfx="llvm-eh-catch llvm-eh-cleanup llvm-eh-nested llvm-eh-rethrow"
+ehfx="llvm-eh-catch llvm-eh-cleanup llvm-eh-nested llvm-eh-rethrow llvm-eh-filter llvm-eh-clauses llvm-eh-calls llvm-eh-rets"
 for f in llvm-wide llvm-vidx $ehfx; do printf '%s\t%s\n' "$f" "$root/test/core/kernel/$f.ll"; done > "$fx/list.tsv"
 (cd "$root" && arbace_tool -p "$root/test" -m arbace.kernel.llvm.emit direct "$root" "$fx" "$fx/list.tsv" 1) > "$fx/direct.log" 2>&1 || rc=1
 fx_run() { # FIXTURE SIDE EXE ARG...: one run of a fixture, its status, output and error output each judged
@@ -136,7 +139,8 @@ done
 for f in llvm-wide $ehfx; do fx_run $f composed "$flat_exe" --nodes "$fx/composed/$f.nodes" || rc=1; done
 # the protocol's controls (queue 820): each mutant's emission of its fixtures linked and run on ci and the evaluator, every run
 # failing its fixture (fx_run's verdict reversed); a mutant whose run passes, or that does not emit, fails the step
-for m in no-flag-test:llvm-eh-catch,llvm-eh-nested drop-cleanup:llvm-eh-cleanup,llvm-eh-rethrow; do
+for m in no-flag-test:llvm-eh-catch,llvm-eh-nested drop-cleanup:llvm-eh-cleanup,llvm-eh-rethrow filter-admits:llvm-eh-filter \
+         reverse-clauses:llvm-eh-clauses externals-nounwind:llvm-eh-calls,llvm-eh-catch; do
   mu=${m%%:*} mx=$lw/mutant-$mu; mkdir -p "$mx"
   for f in $(echo "${m#*:}" | tr , ' '); do printf '%s\t%s\n' "$f" "$root/test/core/kernel/$f.ll"; done > "$mx/list.tsv"
   (cd "$root" && DIRECT_EH_MUTANT=$mu arbace_tool -p "$root/test" -m arbace.kernel.llvm.emit direct "$root" "$mx" "$mx/list.tsv" 1) > "$mx/direct.log" 2>&1

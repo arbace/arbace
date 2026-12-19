@@ -846,7 +846,9 @@
 (def ^:dynamic *typeids* nil)   ; atom {TYPEINFO-NAME-or-:all ID}: the lowering's numbering, a clause's or typeid.for's on first use
 (def ^:dynamic *groups* nil)    ; attribute group number -> its attributes
 ;; the controls' mutants (llvm-direct's eh fixtures; never bound by a check that records): :no-flag-test (no test of the flag
-;; after a call, an invoke always its normal edge), :drop-cleanup (a landing pad's cleanup clause dropped)
+;; after a call, an invoke always its normal edge), :drop-cleanup (a landing pad's cleanup clause dropped); after 820's review
+;; (M1): :filter-admits (a filter never rejects), :reverse-clauses (a landing pad's clauses asked last first),
+;; :externals-nounwind (a call of a declared function taken as nounwind)
 (def ^:dynamic *eh-mutant* nil)
 
 (def ^:private nomatch -2147483647)
@@ -866,6 +868,7 @@
     (not (or (contains? (attrs call-attrs) :nounwind)
              (and (= :fn (:kind info)) (:form info) (contains? (attrs (:attrs (opts-of (drop 4 (:form info))))) :nounwind))
              (and s (str/starts-with? s "llvm."))
+             (and (= *eh-mutant* :externals-nounwind) (= :fn (:kind info)) (= 'llvm/declare (first (:form info))))
              (and (seq? callee) (= 'asm (first callee)))))))
 
 (defn- pending [] (list 'ld "i32" (obj-node "cx$pending" 0)))
@@ -1151,13 +1154,14 @@
                         ;; the listed types takes the exception, each asked by cx$spec_catches in order until one does
                         filter (let [[_ ft fv] c
                                      tis (when (and (seq? fv) (= 'array (first fv))) (map (fn [[et ev]] (opnd ev et)) (rest fv)))]
-                                 (if (empty? tis)
-                                   (list 'i (wrap-int -1 32))
-                                   (list 'if (reduce (fn [a ti] (list 'if (asked "cx$spec_catches" ti) '(i 1) a)) '(i 0) (reverse tis))
-                                         acc (list 'i (wrap-int -1 32)))))
+                                 (cond
+                                   (= *eh-mutant* :filter-admits) acc
+                                   (empty? tis) (list 'i (wrap-int -1 32))
+                                   :else (list 'if (reduce (fn [a ti] (list 'if (asked "cx$spec_catches" ti) '(i 1) a)) '(i 0) (reverse tis))
+                                               acc (list 'i (wrap-int -1 32)))))
                         (no :unwind "a landingpad clause " (pr-str c))))
                     (list 'i (wrap-int (if cleanup 0 nomatch) 32))
-                    (reverse clauses))]
+                    (if (= *eh-mutant* :reverse-clauses) clauses (reverse clauses)))]
     [(list 'x (list 'ei (list 'st "p" (at o0) (rt-call "cx$exception" 'call []))))
      (list 'x (list 'ei (list 'st "u32" (at o1) sel)))
      (list 'when (list 'cmp "eq" "u32" (list 'ld "u32" (at o1)) (list 'i (wrap-int nomatch 32))) (list 'do (dummy-ret)))
@@ -1735,6 +1739,13 @@
 
 (defn- tsv-esc ^String [x] (str/replace (str x) #"[\t\n\r]" " "))
 
+(defn- cxx-runtime-name?
+  "A name C++'s lowered runtime defines (Itanium's mangling, the ABI's __cxa_ and __gxx_ and its __dynamic_cast, the
+  unwinder's _Unwind_, C's personality): the only names a module's `unit` status may leave unresolved (820's review, L1)."
+  [^String r]
+  (or (str/starts-with? r "_Z") (str/starts-with? r "__cxa_") (str/starts-with? r "__gxx_") (str/starts-with? r "_Unwind_")
+      (contains? #{"__dynamic_cast" "__gcc_personality_v0"} r)))
+
 (defn- unresolved
   "The names a module's fragment references that neither it, the layer nor musl defines (a builtin aside): a module that
   unwinds and names C++'s runtime (__cxa_throw, a type_info) links C++'s lowered runtime (queue 820)."
@@ -1766,7 +1777,8 @@
 (defn- direct-side
   "The direct path's unit judged, lowered, linked and judged by CR2: [STATUS REASON OPERATIONS BACK] (BACK the unit's fragment
   read back, for the bar). A module that unwinds links the protocol's layer (arbace/cpp/rt/eh.c.ae's fragment) in place of the
-  personality-free one; when it names what only C++'s lowered runtime defines (`unresolved`), it is :unit: its unit judged and
+  personality-free one; when it names what only C++'s lowered runtime defines (`unresolved`, every name C++'s runtime's:
+  `cxx-runtime-name?`; any other name a :fail naming it, 820's review L1), it is :unit: its unit judged and
   its bar checked, its link and runs the linked mode's (ctx's :rt-libs, C++'s lowered runtime: bin/core-kernel llvm --linked,
   the main host's), where a program past DIRECT_MAX_NODES passes with its node program for ci's run, CR2's judge and the
   evaluator's run not taken."
@@ -1783,9 +1795,16 @@
             n (count (re-seq #"\(op " text))
             [pd pr :as names] (frag-names back)
             unres (when eh (unresolved ctx names))]
-        (if (and (seq unres) (not (:rt-libs ctx)))
+        (cond
+          ;; a name that is not C++'s runtime's (820's review, L1): the module is not `unit`, its names given
+          (and (seq unres) (not (:rt-libs ctx)) (seq (remove cxx-runtime-name? unres)))
+          (let [other (remove cxx-runtime-name? unres)]
+            [:fail (str "the module unwinds and names what neither it, the layer, musl nor C++'s runtime defines (" (count other) ": "
+                        (str/join " " (take 4 other)) (when (> (count other) 4) " ...") ")") n back])
+          (and (seq unres) (not (:rt-libs ctx)))
           [:unit (str "the module unwinds and names C++'s runtime (" (count unres) ": " (str/join " " (take 4 unres))
                       (when (> (count unres) 4) " ...") "): its unit judged, its link and runs bin/core-kernel llvm --linked's") n back]
+          :else
           (let [rt (and eh (:rt-libs ctx))
                 nodes (try (norm-objs
                             (if rt

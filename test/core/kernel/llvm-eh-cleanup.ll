@@ -14,7 +14,10 @@ target triple = "x86_64-unknown-linux-gnu"
 
 ; the fixture's own Itanium ABI, as little of it as arbace/cpp/rt/eh.c.ae's layer asks (libsupc++'s header, x86-64: the
 ; exception's type at -112 from the thrown object, the adjusted pointer at -8 and the _Unwind_Exception at -32, its class
-; "GNUCC++\0"; a type_info's first word its vtable, slot 2 __is_pointer_p, slot 4 __do_catch, here the same type alone)
+; "GNUCC++\0"; a type_info's first word its vtable, slot 2 __is_pointer_p, slot 4 __do_catch, here the same type alone).
+; __cxa_throw and __cxa_rethrow end as libsupc++'s do (gcc-15.2.0/libstdc++-v3/libsupc++/eh_throw.cc, __cxa_throw and
+; __cxa_rethrow, the pinned tarball of test/cpp/corpora.edn's :gcc-15.2.0): a raise that returns begins a catch and calls
+; std::terminate, so a call of the raise whose flag is not tested prints "terminate" (status 3)
 %ti = type { ptr }
 @vt = private constant [5 x ptr] [ptr null, ptr null, ptr @ti_is_pointer, ptr null, ptr @ti_do_catch]
 @tiA = constant %ti { ptr @vt }
@@ -53,7 +56,10 @@ define void @__cxa_throw(ptr %o, ptr %t, ptr %dtor) {
   %ue = getelementptr i8, ptr %o, i64 -32
   store i64 5138137972254386944, ptr %ue
   %r = call i32 @_Unwind_RaiseException(ptr %ue)
-  ret void
+  ; libsupc++'s __cxa_throw (eh_throw.cc): a raise that returns is an unwinding error, terminate a handler
+  %b = call ptr @__cxa_begin_catch(ptr %ue)
+  call void @_ZSt9terminatev()
+  unreachable
 }
 
 define ptr @__cxa_begin_catch(ptr %ue) nounwind {
@@ -69,8 +75,16 @@ define void @__cxa_end_catch() nounwind {
 
 define void @__cxa_rethrow() {
   %ue = load ptr, ptr @caught
+  %none = icmp eq ptr %ue, null
+  br i1 %none, label %term, label %raise
+raise:
   %r = call i32 @_Unwind_Resume_or_Rethrow(ptr %ue)
-  ret void
+  ; libsupc++'s __cxa_rethrow (eh_throw.cc): a raise that returns is an unwinding error, terminate a handler
+  %b = call ptr @__cxa_begin_catch(ptr %ue)
+  br label %term
+term:
+  call void @_ZSt9terminatev()
+  unreachable
 }
 
 define void @_ZSt9terminatev() nounwind {
