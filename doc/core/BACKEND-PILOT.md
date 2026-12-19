@@ -1829,21 +1829,21 @@ Its core.call steps went from 2236 on 774eb6537 to 95.
 - **Changed with the image.** native-sample's row `bigs` reads the stride as the tenth field, now that a function with a
   native entry and wide registers has an eleventh.
 
-### 20.5 Decisions (CR12-P36 to CR12-P38; none ruled; each carried as recommended)
+### 20.5 Decisions (CR12-P36 to CR12-P38; ruled as recommended, the user, 2026-12-19, decision 43)
 
 > **CR12-P36** (§19.4). (a) No native entry for a function with wide values: its calls stay their evaluator steps. Queue
 > 805 carried (a), and main's note on 805 records it as ruled, "steps for now". (b) Every natively called frame has its own
 > wide area in the arena, its wide parameters stored by the caller's template, its wide result returned in registers, as
 > built here. (c) The parameters in two integer registers: it would not remove the area, since the callee's own wide values
 > need one. **Recommendation: (b)**: on native-sample (§20.2) (a) costs 597 core.call steps of the default run against (b)'s
-> 90, and every call of ldh 362 entries from Go against 1. **(b) supersedes (a) only by the user's word (decision 43)**;
-> until then it is carried, as recommended, not ruled.
+> 90, and every call of ldh 362 entries from Go against 1. **(b) supersedes (a) by the user's word (decision 43,
+> 2026-12-19): ruled (b).**
 
 > **CR12-P37. A wide value a natively called frame's area cannot hold** (a call's result of more limbs than the function's
 > stride). (a) No native entry for a function that may hold one. A call's result has no known type, so this excludes
 > nearly every function that calls one returning a wide value. (b) Go holds it by the area's address (`nwide`), across the
 > frame's exits, as built. (c) The stride of the widest type in the unit for every function. **Recommendation: (b)**: the
-> evaluator's semantics, at the cost of one map lookup per nested exit with wide operands. **Carried: (b).**
+> evaluator's semantics, at the cost of one map lookup per nested exit with wide operands. **Ruled: (b)** (the user, 2026-12-19).
 
 > **CR12-P38. A wide result across a native return.** (a) Two limbs and the count in registers, for a type known to have at
 > most two limbs, as built. (b) The register's words copied whole into the caller's area, at any stride. (c) As (a), the
@@ -1851,7 +1851,7 @@ Its core.call steps went from 2236 on 774eb6537 to 95.
 > function such as native-wheld's `ldr` (`return d ? ldr(...) : x`: 120 entries, 200 steps, every recursive call a step)
 > gets a native entry (review 819's note). **Recommendation: (a)**: every long double, `__int128` and `_Float128` result.
 > (b) adds a copy loop at every return for types that §18.2's templates mostly leave to steps; (c) is (a) extended, left for
-> a later queue. **Carried: (a).**
+> a later queue. **Ruled: (a)** (the user, 2026-12-19).
 
 ### 20.6 The proofs
 
