@@ -197,12 +197,28 @@
 
 (defn- rec-of [t] (let [r (:rec t)] (when (and (seq? r) (= 'd/rec (first r))) [(second r) (get (:recs *p*) (second r))])))
 
+(defn- anon-parent
+  "The record holding record k as an anonymous member (anon-names): [KEY FIELD], or nil."
+  [k]
+  (some (fn [[k0 rec]] (some (fn [m] (when (and (:anon m) (= k (first (rec-of (ct (:t m)))))) [k0 (:name m)])) (:members rec)))
+        (sort-by key (:recs *p*))))
+
+(defn- struct-base
+  "A record's name before Rust's spelling: its tag, an anonymous member's type its container's name and field
+  (`outer__anon_0`, nested `outer__anon_0__anon_1`: from the C definition alone, the same in every unit; 816's review, L6),
+  else anonK."
+  [k rec]
+  (or (some-> (:tag rec) str)
+      (when-let [[k0 f] (anon-parent k)]
+        (str (or (some-> (get @(:snames *p*) k0) str (str/replace #"^r#" "")) (struct-base k0 (get (:recs *p*) k0))) f))
+      (str "anon" k)))
+
 (defn- struct-name!
-  "A struct's Rust name (its tag's, or anonN), registered for its definition (§15.3)."
+  "A struct's Rust name (struct-base's), registered for its definition (§15.3)."
   [k rec]
   (or (get @(:snames *p*) k)
       (let [taken (set (concat (map str (vals (:rname *p*))) (map str (vals @(:snames *p*))) (map #(str (:name %)) (vals @(:vtypes *p*)))))
-            base (str (rust-name (or (:tag rec) (str "anon" k))))
+            base (str (rust-name (struct-base k rec)))
             nm (symbol (loop [b base] (if (contains? taken b) (recur (str b "_")) b)))]
         (swap! (:snames *p*) assoc k nm)
         nm)))
@@ -999,16 +1015,41 @@
   "K3-S3: member nm of Rust struct type r reached through its anonymous members (anon-names): [FIELDS R2], FIELDS the anonymous
   members' fields from r's down, R2 the struct type holding nm; nil when nm is r's own or no anonymous member holds it. The
   checker resolved the name (its :c.res); this is its path in the printed structs. C2R_FAULT anon-path: the path's last
-  anonymous aggregate's first member of nm's type read in nm's place (the flattening wrong)."
+  anonymous aggregate's first member of nm's type read in nm's place (the flattening wrong). C2R_FAULT anon-union-sibling
+  (816's review): in a union of two anonymous structs or more, nm resolved through the first holding a member of nm's type,
+  [FIELDS R2 NAME] with that member's NAME (the walk wrong)."
   [r nm]
-  (let [own? (fn [r] (some #(= nm (:name %)) (:members (get (:recs *p*) (:struct r)))))]
+  (let [ms-of (fn [r] (:members (get (:recs *p*) (:struct r))))
+        own? (fn [r] (some #(= nm (:name %)) (ms-of r)))
+        anons (fn [r] (filter (fn [{:keys [m] r2 :r}] (and (:anon m) (struct-t? r2))) (struct-members (:struct r))))]
     (when-not (own? r)
-      (some (fn [{:keys [m] r2 :r :as fld}]
-              (when (and (:anon m) (struct-t? r2))
-                (if (own? r2)
-                  [[fld] r2]
-                  (when-let [[fs r3] (anon-path r2 nm)] [(into [fld] fs) r3]))))
-            (struct-members (:struct r))))))
+      (let [res (some (fn [{r2 :r :as fld}]
+                        (if (own? r2)
+                          [[fld] r2]
+                          (when-let [[fs r3] (anon-path r2 nm)] [(into [fld] fs) r3])))
+                      (anons r))
+            sibs (filter #(not (:union (:r %))) (anons r))]
+        (or (when (and res (fault? "anon-union-sibling") (:union r) (> (count sibs) 1))
+              (let [mt (ct (:t (first (filter #(= nm (:name %)) (ms-of (second res))))))]
+                (some (fn [fld] (when-let [m2 (first (filter #(and (:name %) (not (:anon %)) (not (:bits %)) (= mt (ct (:t %)))) (ms-of (:r fld))))]
+                                  (when-not (= fld (first (first res))) [[fld] (:r fld) (:name m2)])))
+                      sibs)))
+            res)))))
+
+(defn- c-union-member
+  "Whether member nm of C type t is reached through a union, read from the checker's records alone (C11 6.7.2.1 p13: an
+  anonymous member's members its container's): :union when t's record or an anonymous record on the way to nm is a union,
+  :plain when none is, nil when t holds no member nm. Independent of member-of's Rust path, it checks it (816's review, H1):
+  a function reading or writing such a member is no safe fn (Rust's E0133; translate-program's union check)."
+  [t nm]
+  (let [[_ rec] (when t (rec-of (ct t)))]
+    (when (and rec nm)
+      (let [u (= :union (:kind rec)) ms (:members rec)]
+        (if (some #(and (= nm (:name %)) (not (:anon %))) ms)
+          (if u :union :plain)
+          (some (fn [m] (when (and (or (nil? (:name m)) (:anon m)) (not (:bits m)))
+                          (when-let [x (c-union-member (:t m) nm)] (if u :union x))))
+                ms))))))
 
 (defn- dot "Field f of form x: f a symbol, or an anonymous member's path (a vector of fields, anon-path's)." [x f]
   (if (vector? f) (reduce #(list '. %1 %2) x f) (list '. x f)))
@@ -1020,13 +1061,16 @@
   (let [a (attrs op)
         nm (or (get-in a [:c.res :name]) (get-in a [:c.res :member :name]) (machine! :shape (str "a member of no name " (pr-str (:c.res a)))))
         _ (when-not (struct-t? r) (machine! :aggregate "a member of no struct"))
-        [via r] (or (anon-path r nm) [[] r])
+        r0 r
+        [via r nm2] (or (anon-path r nm) [[] r])
+        nm (or nm2 nm)
         nm (if (and (seq via) (fault? "anon-path"))
              (let [ms (:members (get (:recs *p*) (:struct r))) mt (:t (first (filter #(= nm (:name %)) ms)))]
                (or (:name (first (filter #(and (:name %) (not (:bits %)) (= (ct (:t %)) (ct mt))) ms))) nm))
              nm)
         pre (mapv :f via)
-        union (boolean (or (:union r) (some #(:union (:r %)) via)))
+        ;; a union anywhere on the way: the record the path starts in (816's review, H1), an anonymous one, the last
+        union (boolean (or (:union r) (and (seq via) (:union r0)) (some #(:union (:r %)) via)))
         path (fn [f] (if (seq pre) (conj pre f) f))
         b (bit-of (:struct r) nm)]
     (if b
@@ -1129,7 +1173,10 @@
                          :else (machine! :pointer "a dereference of no pointer")))
     "place.member" (let [[v] args
                          {:keys [f t union bit] mr :r} (member-of op (if (:p v) (place-r v) (:t v)))
-                         mr (or (:r bit) mr)]
+                         mr (or (:r bit) mr)
+                         ;; the C side's own reading (c-union-member): a member through a union, for the S check
+                         _ (when (= :union (c-union-member (:t v) (get-in (attrs op) [:c.res :name] (get-in (attrs op) [:c.res :member :name]))))
+                             (swap! *f* update :union-member (fnil conj []) (dot '_ f)))]
                      ;; a union's member: an unsafe read (a write too, one block an access)
                      (if (:p v)
                        (cond-> (dissoc (assoc v :p (dot (get (:alias @*f*) (:p v) (:p v)) f) :t t :r mr) :sbase :bit) union (assoc :unsafe true) bit (assoc :bit bit))
@@ -3092,7 +3139,8 @@
               ;; an empty body `{}` (no statement would print a declaration's `;`)
               stmts (if (empty? stmts) [(list :braces)] stmts)
               tail (concat (when rt ['-> (ty-form rt)]) stmts)]
-          {:main main? :fname (if main? 'main fname) :ps ps :tail tail :callees (:callees @*f*) :raw (:raw @*f*) :dispatch (boolean dispatch)})))
+          {:main main? :fname (if main? 'main fname) :ps ps :tail tail :callees (:callees @*f*) :raw (:raw @*f*) :dispatch (boolean dispatch)
+           :union-member (:union-member @*f*)})))
     (catch arbace.lang.ExceptionInfo e
       (if-let [c (:c2r/machine (ex-data e))] {:machine c :why (.getMessage e)} (throw e)))))
 
@@ -3152,19 +3200,28 @@
 
 (defn- anon-names
   "K3-S3 (K3-D7 (a)): a record whose anonymous members (C11 6.7.2.1 p13: a struct or union member of no name, its members the
-  containing record's) are named `__anon_N` in order (N past any member's own name), marked :anon: a field of the anonymous
-  type's own struct, its members reached through it (anon-path), an initializer's subobject in its place."
-  [rec]
+  containing record's) are named `__anon_N` in order (N past any name a member of the record has, its anonymous members'
+  members' too, so no name C writes for it is a generated one: 816's review, M1), marked :anon: a field of the anonymous
+  type's own struct, its members reached through it (anon-path), an initializer's subobject in its place. raw: the unit's
+  records by key, as the checker gave them."
+  [rec raw]
   (if-not (and (map? rec) (some #(and (nil? (:name %)) (not (:bits %))) (:members rec)))
     rec
-    (let [taken (set (keep :name (:members rec)))
+    (let [inner (fn [t] (let [r (:rec (ct t))] (when (and (seq? r) (= 'd/rec (first r))) (get raw (second r)))))
+          reach (fn reach [rec seen]
+                  (mapcat (fn [m] (if (and (nil? (:name m)) (not (:bits m)))
+                                    (let [r (inner (:t m))] (when (and (map? r) (not (seen r))) (reach r (conj seen r))))
+                                    [(:name m)]))
+                          (:members rec)))
+          taken (set (keep identity (reach rec #{rec})))
           n (atom 0)
           nm! (fn [] (loop [] (let [b (str "__anon_" @n)] (swap! n inc) (if (contains? taken b) (recur) b))))]
       (assoc rec :members (mapv #(if (and (nil? (:name %)) (not (:bits %))) (assoc % :name (nm!) :anon true) %) (:members rec))))))
 
 (defn- units-of [unit]
   (let [forms (:forms unit)
-        recs (into {} (for [[_ o] (k/all-ops forms) :when (= "type.layout" (oname o)) :let [a (attrs o)]] [(:c.key a) (anon-names (:c.rec a))]))
+        raw (into {} (for [[_ o] (k/all-ops forms) :when (= "type.layout" (oname o)) :let [a (attrs o)]] [(:c.key a) (:c.rec a)]))
+        recs (into {} (for [[k r] raw] [k (anon-names r raw)]))
         tus (filter #(and (k/op? %) (= "unit.tu" (oname %))) forms)
         fns (vec (for [t tus [_ o] (k/all-ops [t]) :when (= "unit.defn" (oname o))] (fn-info o)))
         ;; the file-scope objects the unit defines (an extern declaration of none is libc's data)
@@ -3642,6 +3699,11 @@
             u? (fn [n] (seq (remove #{:union-object :union-value} (:p2 (crung n)))))
             rungs (into {} (for [[f r] results]
                              [(:name f) (cond (not (:fname r)) (:rung r) (:dispatch r) :D (u? (:name f)) :U (contains? v-set (:name f)) :V :else :S)]))
+            ;; the union check (816's review, H1): a safe fn holds no unsafe block, so a union's member it reads or writes (the C
+            ;; side's reading, c-union-member) would be Rust's E0133, which no judge of Arbace's sees (rust-front checks no
+            ;; unsafety): a fault of c2r's, never a program's
+            _ (doseq [[f r] results :when (and (= :S (get rungs (:name f))) (seq (:union-member r)))]
+                (throw (ex-info (str "c2r: a union's member " (pr-str (first (:union-member r))) " in the safe fn " (:name f)) {:c2r/union-check (:name f)})))
             ;; the structs used, their members' types registering more (a pointer to another struct), to a fixpoint
             tforms (try (loop [done #{}]
                           (let [ks (remove done (keys @(:snames *p*)))]

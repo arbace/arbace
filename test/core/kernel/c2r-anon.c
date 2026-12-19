@@ -2,7 +2,10 @@
    or union member of no name whose members are the containing record's, as the kernel's struct page, task_struct and pid have
    them. A struct in a union and a union in a struct, nested two deep, with bit-fields inside and beside; read, written,
    updated, their addresses taken, through a pointer and an arrow chain; positional initializers (braced and elided) and
-   designated ones naming a member inside; copies; sizeof and offsetof. Arbace's own, EPL-1.0. */
+   designated ones naming a member inside; copies; sizeof and offsetof. The review of 816 added lo_of and set_get (a union
+   reached through an anonymous member in a function otherwise safe: an unsafe access, H1), struct gen (a member C names
+   __anon_0 inside an anonymous one, M1) and union sib (two anonymous structs in a union, the later one's member read: the
+   control anon-union-sibling). Arbace's own, EPL-1.0. */
 #include <stdio.h>
 #include <stddef.h>
 
@@ -31,8 +34,16 @@ struct bits {
   union { unsigned short half; unsigned char low; };
 };
 
+union sib { struct { int a; int b; }; struct { int pad[2]; int c; }; };
+
+struct gen { struct { int __anon_0; int pad; }; int z; };
+
 struct inner { int v; };
 struct outer { int n; union { struct inner *in; long bitsof; }; };
+
+static int lo_of(unsigned v) { union word w = { .all = v }; return w.lo; }
+
+static int set_get(int x) { union { struct { int a; }; float f; } u = { .a = x }; u.a += 1; return u.a; }
 
 static int sum_tagged(const struct tagged *t) { return t->tag + t->i + t->tail; }
 
@@ -86,5 +97,16 @@ int main(void) {
   struct outer *po = &o;
   po->in->v += 1;
   printf("outer %d %d\n", po->in->v, in.v);
+
+  printf("lo_of %x set_get %d\n", lo_of(0x12345678u), set_get(4));
+  union sib s;
+  s.pad[0] = 1;
+  s.pad[1] = 2;
+  s.c = 3;
+  printf("sib %d %d %d %zu %zu\n", s.a, s.b, s.c, sizeof s, offsetof(union sib, c));
+  struct gen g1 = { { 1, 2 }, 3 };
+  g1.__anon_0 = 5;
+  struct gen g2 = { .__anon_0 = 4, .z = 1 };
+  printf("gen %d %d %d %d %d %d\n", g1.__anon_0, g1.pad, g1.z, g2.__anon_0, g2.pad, g2.z);
   return 0;
 }

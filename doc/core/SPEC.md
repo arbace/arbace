@@ -1732,9 +1732,13 @@ no hoisting into statements as Go needs.
 - **Bit-fields**: one private integer field per storage unit at the checker's offset, read and written by `#[inline(always)]`
   accessors `get_NAME` and `set_NAME` that mask and sign-extend; unnamed padding explicit `_pad` fields (KDS §4.1).
 - **Anonymous members** (C11 6.7.2.1 p13; K3-S3, queue 816): a struct or union member of no name is a field `__anon_N` (N in
-  order, past any member's own name) of the anonymous type's own `#[repr(C)]` struct or union (`anonN`); a member of it is
-  reached by its path, `s.__anon_0.__anon_1.y`, found from the checker's resolution of the name (a union on the way makes the
-  access unsafe); a bit-field inside is its struct's run with its accessors. In an initializer the anonymous member is the
+  order, past every name C can write for a member of the record, its anonymous members' members' too) of the anonymous type's
+  own `#[repr(C)]` struct or union, named by its container and field (`outer__anon_0`, nested `outer__anon_0__anon_1`: from
+  the C definition alone, the same in every unit; an untagged record no member holds is still `anonK`, K the checker's key,
+  and a typedef's name for it is K3-S1's); a member of it is reached by its path, `s.__anon_0.__anon_1.y`, found from the
+  checker's resolution of the name; a union on the way, the record the path starts in included, makes the access unsafe, and
+  c2r checks that against the C records (`c-union-member`: a safe fn touching a union's member is c2r's error, Rust's E0133,
+  which rust-front does not check); a bit-field inside is its struct's run with its accessors. In an initializer the anonymous member is the
   subobject in its place (braced or elided as any member), and a designator naming a member inside goes through it
   (`.y = 1` is `.__anon_0.__anon_1.y = 1`); a positional element after such a designator is not yet.
 - **Statics**: a file-scope or block-scope static is a Rust `static` when nothing writes it and no address of it is stored where
@@ -1747,10 +1751,12 @@ no hoisting into statements as Go needs.
   pointer to one `&raw const STR_n as *const c_char`; a wide one (`L"..."`, `u"..."`, `U"..."`) a static of its element type,
   `[i32; N]` for wchar_t; a string literal indexed (`"abc"[i]`) through that pointer. A block-scope static's initializer is
   constant as a file-scope one's (numbers, string literals, a whole static's or a function's address, lists of them).
-- **`__func__`** (C11 6.4.2.2; K3-S2, queue 816; gcc's `__FUNCTION__` the same name): the function's C name as a string
+- **`__func__`** (C11 6.4.2.2; K3-S2, queue 816; gcc's `__FUNCTION__` and, in C, `__PRETTY_FUNCTION__` the same name, repr/c's
+  macros for it): the function's C name as a string
   literal's static, `STR_n`, so `&raw const STR_n as *mut c_char` where it decays, indexed, compared as an address, `sizeof` the
   checker's constant. It shares the static of a string literal of the same bytes: C makes `__func__` an object of its own,
   so `__func__ == "main"` in `main` is 1 here, where gcc gives 1 or 0 as its linker merges string constants or not.
+  `&__func__` (the array's address) is not yet ("an address of no place").
 - **Initializers** as ci's builder fills them (C23 6.7.11; `arbace.c.build`'s `fill`, `fill-list`, `fill-designated`): a
   list's elements, its designators among them (a member, an index, a GNU range, a path of them), put into a tree of the
   object's subobjects, braces elided taking as many elements as the subobject needs, a later initializer of a subobject
@@ -2464,4 +2470,7 @@ checking, in the essential check and AOT lists; gcc's run owed to the oracle tie
 **D7, as built (queue 816):** K3-S2's `__func__` and K3-S3's anonymous members are c2r's core rules (§15.3's bullets), each with
 a fixture in c2r-sample (test/core/kernel/c2r-func.c, c2r-anon.c: run equal to ci's) and a control in c2r-controls (func-name,
 anon-path: refused by the run judge). c2r-sample went from 58 programs (46 equal, 2 both-fault, 1 c2r-address) to 60 (48 equal,
-the same others), no other row moving.
+the same others), no other row moving. The review's fixes (reports/816-review.md): a union the path starts in makes the access
+unsafe (H1), checked by c2r against the C records; generated names past every name reachable (M1); anonymous types named by
+their container (L6); c2r-anon.c's rows for each, and the control anon-union-sibling (a member of a union's later anonymous
+struct resolved through the first: refused by the run judge).
