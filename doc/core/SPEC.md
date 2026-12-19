@@ -2642,7 +2642,8 @@ test/core/c2r-divergences.edn).
      not as a region c2r could print: a cstruct change first), a typedef's VLA (its length evaluated at the typedef, no region
      either), and a static VLA, now refused as the program's error (a constraint of C23 6.7.7.3p2, C11 6.7.6.2p2, which ci's
      checker accepts: owed to ci, not to c2r). The refusal of a VLA as a type names its constructs (a structure's member, a
-     pointer to one, a parameter's, a cast's).
+     pointer to one, a parameter's, a cast's). A VLA a GNU nested function names refuses its function's tree (921017-1, an
+     error before: the nested functions' statics typed it outside any function's refusal).
    - *c2r-va:* a va_list in a struct (va-arg-13), in a static (va-arg-14, stdarg-1's `gap`, va-arg-trap-1), in the heap
      (va-arg-21), a static `va_list *` (stdarg-1's `pap`). ci's va_list is a `void *` (8 bytes, doc/c/SPEC.md §7.9) and
      Rust's `VaList` is no such object (a lifetime, and its size the target's `va_list`'s): the options are (a) the VaList's
@@ -2679,4 +2680,5 @@ conversion, ieee/inf-1, inf-2 and pr39228; left 20031003-1 both faulting, an out
 pr64242 and pr84521 `c2r-setjmp`); c2r-sample 68 programs, 54 equal to ci → 75, 58 equal (the seven fixtures, three refused
 by their reasons); torture-execute raised whole (1532 programs) ok 1376 → 1434, `c2r-wide` 60 → 2 (pr80692's `_Decimal64`,
 990413-2's shimmed `sqrtl`), not yet 61 → 61, `c2r-va` 5 → 6 (stdarg-1 and -2 in from `c2r-wide`, pr64979 out), `c2r-vla` 8
-→ 8, error 2 → 1 (921017-1 translated), each of the 60 programs that moved to translated judged equal to ci's run.
+→ 9, error 2 → 0 (ieee/fp-cmp-8l translated, 921017-1 refused `c2r-vla`), each of the 58 programs that moved to translated
+judged equal to ci's run.
