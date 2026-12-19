@@ -3924,7 +3924,9 @@ refused, where b136791a0's judge took it for the same). Its `.ae` writer
         `bin/repr-go` reads them.
       - The forms do not name the directory (a program's namespace comes from the file's path), and since queue 812 the
         conversion does not depend on it: a program under $GOROOT/test converts from any directory to GOROOT/test's forms
-        (codegen/fuse.go threw an empty IndexOutOfBoundsException from test/codegen before; below, CR10-G8).
+        (codegen/fuse.go threw an empty IndexOutOfBoundsException from test/codegen before), and mode `:full`'s text is the
+        file the dump read, from the job's own directory, or the read fails by name (a program outside $GOROOT/test took
+        its namesake's text there before; below, CR10-G8).
     - `:goroot` defaults to ARBACE_GOROOT, else /root/tamago-go. `:goos` and `:goarch` default to tamago and amd64. `:full`
       is mode `:full`.
   - Its value is one of three:
@@ -3933,9 +3935,9 @@ refused, where b136791a0's judge took it for the same). Its `.ae` writer
     - `{:error (go/error :syntax TEXT)}` when go/parser rejects a file, TEXT gc's syntax errors as gc prints them, else
       go/parser's message;
     - a throw: a conversion that fails throws (`{:class :reader}`, CR10-G3), and so does a request the loader finds no package
-      for. A `:package` the loader cannot find is refused by name, `{:class :request}`: `attach go: read: :package
-      "no/such/pkg": cannot find package no/such/pkg` (queue 812, CR10-G9; the loader's message-less NullPointerException
-      before).
+      for. A `:package` the loader cannot find, however spelled (`./nosuch` too), is refused by name, `{:class :request}`:
+      `attach go: read: :package "no/such/pkg": cannot find package no/such/pkg` (queue 812, CR10-G9; the loader's
+      message-less NullPointerException before).
   - `:print {:forms FORMS}` gives the package's Go files, `[[NAME TEXT] ...]` in their names' order (a vector, not
     `print-forms`' sorted map, CR10-A15 (a)). In mode `:full` each text is the original; in mode `:lines` each form is on its
     recorded line, as `bin/repr-go print` lays it out.
@@ -4504,8 +4506,10 @@ overlay, which stage 0 loads as it loads the checkout's tool sources).
   no/such/pkg`, marked `:not-found`), and `annotate/read` refuses a spec whose load's `:args` name such a package before any
   job runs: `read: spec "pkgs": the load's :args name "no/such/pkg", which the loader cannot find (:mode :packages, :cwd
   ...): cannot find package no/such/pkg`, status 1 from `-main read` (`bin/repr-go read no/such/pkg`), and attach go's
-  `attach go: read: :package "no/such/pkg": cannot find package no/such/pkg` (`{:class :request}`). `check` is unchanged
-  (the helper's fail rows are its reference).
+  `attach go: read: :package "no/such/pkg": cannot find package no/such/pkg` (`{:class :request}`). `check` no longer throws
+  (before 812 it threw the same NullPointerException, from the loader): the package makes no job, the helper (failing on it
+  too) no dump, so `check` has nothing to compare for it and passes over it; it does not compare the loader's fail rows with
+  the helper's summary.
 - **The memory** (CR10-G10). Not issue13559.go's `1e10000000` (a 2^33M-bit integer, 4 MB; 1.0 GB alone before and after),
   but `1e646456992`: fixedbugs/issue13471.go's in a function's constants (the out-of-memory's trace: `local-const`, the
   message's `float-str`, `to-double`, `round64`) and issue11326.go's rounded to float64. goi's checker holds it as go/constant
@@ -4556,18 +4560,49 @@ overlay, which stage 0 loads as it loads the checkout's tool sources).
   the tree (L2); at the branch it passes (about 1.3 s). linux-errtest whole in one process (`attach corpus go go:linux-errtest both 1`, 02:50:38-02:58:07): 659,
   595 the same (73 error forms), 64 thrown alike, each its recorded row; the client's peak 5,423 MiB, the server's 5,245.
   linux-errtest every 10th by `-main read --full`, f09e5ec5c against the merge: 106 files and 66 tsv rows the same.
+- **After 812's review (ready with fixes; "before" is bbadf76df's repr/go as an ARBACE_PATH overlay):**
+  - H1, CR10-G8 (b) built with its guard (above). `attach check`'s new rows, in process, each false before (03:26:39 UTC)
+    and true after (03:26:24): `go text own directory` (two programs written into a temporary directory, helloworld.go with
+    page 1 made page 2, the same size, and a 9-line escape2.go, read in mode `:full` and printed back: before neither the
+    same bytes, escape2.go 1,468 lines for 9 and 21 semicolons more; after both the same) and `go text guard` (the same two
+    given GOROOT/test's namesakes as their text, `convert-data`'s `:text-dir`: before read silently, after refused by name,
+    `mode :full: the text of /root/tamago-go/test/helloworld.go is not the file the dump read (269 bytes as the dump's,
+    another SHA-256)` and escape2.go's `(36088 bytes, the dump's 82)`).
+  - M1: `go not found ./nosuch`, `go not found ./onlytest` (a temporary directory of test files) and `go not found :sub`
+    (no/such/pkg under `:sub`), each `annotate/read` refused by name with the argument as spelled, false before and true
+    after. `-main read` before: status 0 for each, a lone fail row; after status 1, `read: spec "nC": the load's :args name
+    "./nosuch" (/nosuch), which the loader cannot find (:mode :packages, :cwd /root/tamago-go/src): cannot find package
+    /nosuch`, and alike for ./unicode/nosuch, ./onlytest and `:sub`; ./unicode/utf8 reads as before, byte for byte.
+  - L1: `go request keys`'s `:dir` part compares the values printed with their metadata. fuse.go's forms from GOROOT/test
+    and from test/codegen: equal both ways; against the latter with every `:go/comments` replaced, `=` true and the printed
+    comparison false.
+  - No output changes (`-main read --full`, bbadf76df against the fixes, DIR.tsv but its column 5): linux-errtest whole in
+    one process (659 programs, 1,044 files; 55 s and 57 s, peak RSS 5.29 and 5.24 GB), std every 10th (38; 152 files) and
+    test every 10th (171; 340 files), each byte for byte, the 64 failed alike. `attach check` 172 judged, 0 failed
+    (03:32:13-03:35:00 UTC); goi.check-test 58 passed.
 
 **DECISION CR10-G8: where a program's directory is fixed.**
-- (a) **The loader's header**: a program under $GOROOT/test has its `:dir` relative to it, as its key; one elsewhere keeps
-  its argument's (mode `:full` looks for its text under GOROOT/test, and fails by name when what it finds is not the file).
-- (b) The converter takes the job's absolute directory (annotate's `read-job` to `convert-data`): any directory works for
-  the text, but the dump's `:dir` still disagrees with `candidate-dir` and `text-key`.
+- (a) The loader's header alone: a program under $GOROOT/test has its `:dir` relative to it, as its key; one elsewhere keeps
+  its argument's, and mode `:full` looks for its text under GOROOT/test. That fails by name only when GOROOT/test's
+  namesake is shorter than the program (fuse.go's case); a namesake as long or longer gives its text silently, at status 0
+  (812's review, H1: a copy of helloworld.go with its comment edited printed GOROOT/test's comment; a 9-line escape2.go
+  took GOROOT/test's comments and semicolons).
+- (b) **The job's own directory for the text, and a guard**: the converter takes the loader job's absolute directory
+  (`convert-data`'s `:text-dir`, from annotate's `prep` and `read-job` and raw's jobs), and the native dump records each
+  file it read (`:texts`, size and SHA-256); mode `:full`'s text that is not that file, or is missing, fails by name
+  (`mode :full: the text of DIR/NAME is not the file the dump read (...)`). The header's `:dir` stays (a), which keys the
+  dump (`candidate-dir`, `text-key`). A helper's dump (godump's, `check`'s reference, read in GOROOT/test) records no
+  texts, so the guard has nothing to check there.
 - (c) Refuse a program not read from GOROOT/test: attach go's default `:dir` would refuse every program.
-- *Recommended: (a).* Built; carried (queue 812), not the user's ruling.
+- *Recommended: (b).* Built, with (a)'s header: main's call (decisions item 35, after 812's review), carried (queue 812), not
+  the user's ruling.
 
 **DECISION CR10-G9: a package the loader cannot find.**
 - (a) **Refused by name in `annotate/read`** (status 1 from `-main read`, `{:class :request}` from attach go), the loader's
-  row godump's.
+  row godump's. The loader marks the row with the argument as spelled (`:not-found "./nosuch"` for `/nosuch`), so a relative
+  path, a load under `:sub` and a relative path outside a module (`./onlytest`, a directory of test files, which the loader
+  cannot find) are refused too; 812's first refusal matched the row's key against `:args` and let these through at status 0
+  (812's review, M1). `check` (`-main check`) does not refuse: see above.
 - (b) The summary's fail line alone, as the helper's read writes it: status 0 and no forms, a silent empty read.
 - (c) The loader throws: `check`, which compares the helper's fail rows, would throw too.
 - *Recommended: (a).* Built; carried (queue 812), not the user's ruling.

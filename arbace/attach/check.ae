@@ -853,15 +853,118 @@
      (str (if (.isDirectory (java.io.File. t)) "" (str "no GOROOT/test at " t "; "))
           (str/join "; " (for [[k v] want] (str k ": " v))))]))
 
+(defn- go-fixtures
+  "Two programs outside GOROOT/test written into a new temporary directory (812's review, H1): helloworld.go, GOROOT/test's
+  with page 1 made page 2 (the same size, another text), and escape2.go, nine lines of its own (GOROOT/test's has 1,845).
+  [dir {name path}]; the caller deletes them (go-fixtures-delete!)."
+  [^String g]
+  (let [f (java.io.File/createTempFile "go-fixtures" "")
+        _ (.delete f)
+        _ (.mkdirs f)
+        hello (str/replace (slurp (str g "/test/helloworld.go")) "page 1 of the C book" "page 2 of the C book")
+        texts {"helloworld.go" hello
+               "escape2.go" "// run\n\npackage main\n\n// hello comment\nfunc main() {\n\tx := 1 // trailing\n\t_ = x\n}\n"}]
+    (when (= hello (slurp (str g "/test/helloworld.go"))) (throw (ex-info "GOROOT/test's helloworld.go has no page 1" {})))
+    (doseq [[n t] texts] (spit (java.io.File. f ^String n) t))
+    [(.getPath f) (into {} (for [[n _] texts] [n (str (.getPath f) "/" n)]))]))
+
+(defn- go-fixtures-delete! [^String dir]
+  (doseq [^java.io.File x (reverse (file-seq (java.io.File. dir)))] (.delete x)))
+
+(defn- go-text-row
+  "go text from its own directory, H1's control (812's review; CR10-G8 (b)): the two programs of go-fixtures read through
+  read-local in mode :full and printed back, each the same bytes. Before, a program outside GOROOT/test took the text of
+  GOROOT/test's namesake: helloworld.go printed page 1, escape2.go GOROOT/test's comments and 1,460 stray semicolons."
+  []
+  (let [g ((requiring-resolve 'arbace.attach.go/goroot) {})
+        r (try
+            (let [[dir paths] (go-fixtures g)]
+              (try
+                (into (sorted-map)
+                      (for [[n p] paths]
+                        [n (try (let [v ((requiring-resolve 'arbace.attach.go/read-local) {:path p :full true})
+                                      t (second (first ((requiring-resolve 'arbace.attach.go/print-local) v)))]
+                                  (if (= t (slurp p))
+                                    true
+                                    (let [semis (fn [x] (count (filter #(= \; %) (str x))))]
+                                      (str "NOT the same bytes (" (- (semis t) (semis (slurp p))) " semicolons more, "
+                                           (count (str/split-lines (str t))) " lines for "
+                                           (count (str/split-lines (slurp p))) ")"))))
+                                (catch Throwable e (str "thrown: " (.getMessage e))))]))
+                (finally (go-fixtures-delete! dir))))
+            (catch Throwable e {"the fixtures" (str "not made (GOROOT " g "): " (.getMessage e))}))]
+    ["go text own directory" (every? true? (vals r))
+     (str "programs outside GOROOT/test with namesakes there, read in mode :full and printed back: "
+          (str/join "; " (for [[n v] r] (str n " " (if (true? v) "the same bytes" v)))))]))
+
+(defn- go-guard-row
+  "go text guard (CR10-G8 (b), queue 812): mode :full's text must be the file the native dump read (its size and SHA-256).
+  The go-fixtures programs read with the text taken from GOROOT/test instead (convert-data given :text-dir GOROOT/test, the
+  pre-812 dump-context's), each refused by name: helloworld.go another SHA-256 at the same size, escape2.go another size.
+  With the guard absent, each reads GOROOT/test's text silently and the row fails."
+  []
+  (let [g ((requiring-resolve 'arbace.attach.go/goroot) {})
+        t (str g "/test")
+        r (try
+            (let [[dir paths] (go-fixtures g)]
+              (try
+                (undone 'arbace.repr.go/convert-data
+                        (fn [f] (fn [d path rel t0 t1 opts] (f d path rel t0 t1 (assoc opts :text-dir t))))
+                        #(into (sorted-map)
+                               (for [[n p] paths]
+                                 [n (try ((requiring-resolve 'arbace.attach.go/read-local) {:path p :full true})
+                                         "NOT refused"
+                                         (catch Throwable e
+                                           (let [m (str (.getMessage e))]
+                                             (if (str/includes? m (str "mode :full: the text of " t "/" n
+                                                                       " is not the file the dump read ("))
+                                               true
+                                               (str "refused, but not by the guard: " m)))))])))
+                (finally (go-fixtures-delete! dir))))
+            (catch Throwable e {"the fixtures" (str "not made (GOROOT " g "): " (.getMessage e))}))]
+    ["go text guard" (every? true? (vals r))
+     (str "the programs outside GOROOT/test given GOROOT/test's namesakes as their text: "
+          (str/join "; " (for [[n v] r] (str n " " (if (true? v) "refused by name" v)))))]))
+
+(defn- go-not-found-row
+  "go not found ARG, M1's control (812's review; CR10-G9 (a)): repr/go's read (arbace.repr.go.annotate/read) of one :packages
+  load whose :args is [arg] (under :sub sub when given), which the loader cannot find, refused by name ({:refused :not-found},
+  the argument as spelled). ./nosuch is read in GOROOT/src, ./onlytest in a temporary directory holding onlytest/x_test.go
+  (test files only). Before, a relative path or a :sub load read nothing at rc 0."
+  [^String arg sub]
+  (let [g ((requiring-resolve 'arbace.attach.go/goroot) {})
+        tmp (when (= arg "./onlytest")
+              (let [f (java.io.File/createTempFile "go-onlytest" "")]
+                (.delete f) (.mkdirs (java.io.File. f "onlytest"))
+                (spit (java.io.File. f "onlytest/x_test.go") "package onlytest\n")
+                (.getPath f)))
+        load (cond-> {:goroot g :goos "tamago" :goarch "amd64" :mode :packages :cwd (or tmp (str g "/src")) :args [arg]}
+               sub (assoc :sub sub))
+        r (try
+            (binding [*out* (java.io.StringWriter.)]
+              ((requiring-resolve 'arbace.repr.go.annotate/read) {:name "not-found" :loads [load]} {:values false}))
+            "NOT refused: read"
+            (catch arbace.lang.ExceptionInfo e
+              (if (and (= :not-found (:refused (ex-data e))) (= [arg] (:packages (ex-data e)))
+                       (str/includes? (.getMessage e) (pr-str arg)))
+                true
+                (str "refused, not by name: " (.getMessage e))))
+            (catch Throwable e (str "thrown: " (.getName (class e)) ": " (.getMessage e)))
+            (finally (when tmp (go-fixtures-delete! tmp))))]
+    [(str "go not found " (if sub ":sub" arg)) (true? r)
+     (str ":packages " (pr-str arg) (when sub (str " under :sub " (pr-str sub))) " from "
+          (if tmp "a directory of test files" "GOROOT/src") ": " (if (true? r) "refused by name" r))]))
+
 (defn- go-rows
   "Go's own controls (queue 789): the request's keys seen crossing the pipe, each in process and attached: :goos and :goarch
   (container/list's go/package :config linux and arm64), :full (utf8's and helloworld.go's go/package :positions :full, and
   :lines without), :with (cmplxdivide.go's go/package :files two), :dir (codegen/fuse.go read from GOROOT/test forms, from its
-  own directory the same forms since queue 812), the checker's errors (assign.go's :checker-errors), gc's words (semi1.go's
-  error form), a :package pattern refused before any read (the review's L3), and a :package the loader cannot find refused
-  by name (queue 812). Each clause fails when its samples gave no value (queue 789's review, L2: no GOROOT/test, never a
+  own directory the same forms, metadata too, since queue 812), the checker's errors (assign.go's :checker-errors), gc's
+  words (semi1.go's error form), a :package pattern refused before any read (the review's L3), and a :package the loader
+  cannot find refused by name (queue 812). Each clause fails when its samples gave no value (queue 789's review, L2: no GOROOT/test, never a
   pass). go tree: the samples' Go tree at its pins, VERSION and src/ seed/goroot.sha256's and test/ seed/goroot-test.sha256's
-  (go-tree-check!, as the corpora check theirs)."
+  (go-tree-check!, as the corpora check theirs). Then, in process: go thrown unrecorded (go-unrecorded-row), go text own
+  directory (go-text-row), go text guard (go-guard-row) and go not found, three (go-not-found-row; queue 812's review)."
   [^String root args local rem]
   (let [ix (fn [pred] (first (keep-indexed (fn [i a] (when (pred a) i)) args)))
         both (fn [i ok?] (boolean (and i (ok? (nth local i)) (ok? (nth rem i)))))
@@ -877,8 +980,10 @@
         ifuse (ix #(and (some-> (:path %) (str/ends-with? "/fuse.go")) (:dir %)))
         ifuse2 (ix #(and (some-> (:path %) (str/ends-with? "/fuse.go")) (not (:dir %))))
         with-ok (both iwith #(= ["cmplxdivide.go" "cmplxdivide1.go"] (map str (opt % :files))))
+        ;; the metadata compared too (812's review, L1: = ignores it, and :go/comments, :go/space and :go/semis are metadata)
+        pm (fn [v] (binding [*print-meta* true] (pr-str v)))
         dir-ok (boolean (and (both ifuse #(boolean (seq (:forms %)))) ifuse2
-                             (= (nth local ifuse) (nth local ifuse2)) (= (nth rem ifuse) (nth rem ifuse2))))
+                             (= (pm (nth local ifuse)) (pm (nth local ifuse2))) (= (pm (nth rem ifuse)) (pm (nth rem ifuse2)))))
         inone (ix #(= "no/such/pkg" (:package %)))
         none-ok (both inone #(and (vector? %) (= :thrown (first %))
                                   (= "attach go: read: :package \"no/such/pkg\": cannot find package no/such/pkg" (second %))))
@@ -897,12 +1002,18 @@
     [["go request keys" (and cfg-ok full-ok with-ok dir-ok err-ok syn-ok pat-ok none-ok)
       (str ":goos linux :goarch arm64 the go/package :config's both ways: " cfg-ok "; :full :positions :full (utf8, helloworld.go), else :lines, both ways: "
            full-ok "; :with cmplxdivide.go's two files both ways: " with-ok
-           "; :dir codegen/fuse.go's forms from GOROOT/test, from its own directory the same, both ways: " dir-ok "; assign.go's :checker-errors both ways: " err-ok "; semi1.go a go/error in gc's words both ways: " syn-ok
+           "; :dir codegen/fuse.go's forms from GOROOT/test, from its own directory the same (metadata too), both ways: "
+           dir-ok "; assign.go's :checker-errors both ways: " err-ok "; semi1.go a go/error in gc's words both ways: " syn-ok
            "; unicode/... refused as a pattern both ways: " pat-ok
            "; :package no/such/pkg refused by name both ways: " none-ok)]
      ["go tree" (every? (comp nil? second) tree)
       (str "the samples' Go tree " g ": " (str/join "; " (for [[pin w] tree] (str pin " " (or w "its pin's")))))]
-     (go-unrecorded-row root)]))
+     (go-unrecorded-row root)
+     (go-text-row)
+     (go-guard-row)
+     (go-not-found-row "./nosuch" nil)
+     (go-not-found-row "./onlytest" nil)
+     (go-not-found-row "no/such/pkg" "sub")]))
 
 (defn- crop-rows
   "[[NAME OK DETAIL] ...] of a crop of crop-samples."

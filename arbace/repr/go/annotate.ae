@@ -144,7 +144,8 @@
         _ (phase! :native (- t1 t0))]
     (if (:error n)
       {:job j :n n :rejected (str (:file n) ": " (:error n))}
-      (let [ctx (rg/dump-context n (str (:key j) ".edn") (:goroot j))
+      (let [;; the text from the job's own directory (CR10-G8 (b), queue 812)
+            ctx (assoc (rg/dump-context n (str (:key j) ".edn") (:goroot j)) :text-dir (:dir j))
             rc (cv/convert-package n (assoc ctx :positions :full :raw true :source-text @conform-raw))
             src (raw-source rc (merge (:import-map j) more-imports))]
         (phase! :raw (- (System/nanoTime) t1))
@@ -1053,7 +1054,7 @@
                 res (try
                       (rg/convert-data ad path (str k ".edn") t0 t1
                                        (merge opts {:out (str out (when (:sub j) (str "/" (:sub j)))) :positions positions
-                                                    :goroot (:goroot j) :check true}))
+                                                    :goroot (:goroot j) :text-dir (:dir j) :check true}))
                       (catch Throwable ex
                         {:path path :fail (str (.getName (class ex)) ": " (.getMessage ex))
                          :trace (vec (take 12 (map str (.getStackTrace ex))))}))
@@ -1077,15 +1078,19 @@
   (let [t0 (System/nanoTime)
         nm (:name spec)
         loads (spec-loads spec)
-        ;; a package the load's :args name and the loader cannot find: refused by name (queue 812; it threw a
+        ;; a package the load's :args name and the loader cannot find, however spelled (the loader's :not-found, the
+        ;; argument: ./nosuch for /nosuch; a :sub load's too): refused by name (queue 812; it threw a
         ;; NullPointerException without a message), before any job runs
         _ (when-let [[[l r] :as nf] (seq (for [[l _ res] loads r res
-                                                :when (and (:not-found r) (some #{(:key r)} (:args l)))]
+                                                :when (string? (:not-found r))]
                                             [l r]))]
             (throw (ex-info (str "read: spec " (pr-str nm) ": the load's :args name "
-                                 (str/join ", " (map (comp pr-str :key second) nf))
+                                 (str/join ", " (for [[_ r] nf]
+                                                  (if (= (:not-found r) (:key r))
+                                                    (pr-str (:key r))
+                                                    (str (pr-str (:not-found r)) " (" (:key r) ")"))))
                                  ", which the loader cannot find (:mode " (:mode l) ", :cwd " (:cwd l) "): " (:msg r))
-                            {:refused :not-found :packages (mapv (comp :key second) nf) :msg (:msg r)})))
+                            {:refused :not-found :packages (mapv (comp :not-found second) nf) :msg (:msg r)})))
         work (vec (mapcat (fn [[l js]]
                             (let [[sess-of js] (load-sessions l js)]
                               (for [j js]

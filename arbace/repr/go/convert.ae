@@ -1721,6 +1721,29 @@
     (walk ast)
     (vec acc)))
 
+(defn- file-text
+  "Mode :full's text of the dump's file name: the bytes of *text-dir*/name, nil when there is none (or no *text-dir*). A
+  dump that records the files it read (the native dump's :texts) gets that file's text or a failure naming the file: a
+  text whose size or SHA-256 is not the recorded one is refused, and so is a missing one (CR10-G8 (b), queue 812: the
+  text of a program outside GOROOT/test was GOROOT/test's namesake)."
+  [^String name]
+  (let [src (when *text-dir* (java.io.File. ^String *text-dir* name))
+        ^bytes bs (when (and src (.isFile src)) (java.nio.file.Files/readAllBytes (.toPath src)))
+        want (get (:texts *dump*) name)
+        sha #(apply str (map (fn [b] (format "%02x" (bit-and b 0xff)))
+                             (.digest (java.security.MessageDigest/getInstance "SHA-256") ^bytes %)))]
+    (when (and want src (not (and bs (= (:size want) (alength bs)) (= (:sha256 want) (sha bs)))))
+      (throw (ex-info (str "mode :full: the text of " (.getPath src)
+                           (if bs
+                             (str " is not the file the dump read ("
+                                  (if (= (:size want) (alength bs))
+                                    (str (alength bs) " bytes as the dump's, another SHA-256")
+                                    (str (alength bs) " bytes, the dump's " (:size want)))
+                                  ")")
+                             " is not there (the dump read it)"))
+                      {:file (.getPath src) :text-size (when bs (alength bs)) :dump-size (:size want)})))
+    bs))
+
 (defn convert-file
   "The forms of one Go file of the dump: {:name :forms [...] :comments {line [text]}
   :unplaced [...]} (forms in order: in-ns, go/file, declarations and free-standing
@@ -1729,6 +1752,7 @@
   (let [ast (:ast fe)
         f (nf ast)
         name (:file fe)
+        src-bytes (when *full* (file-text name))
         groups (into {} (for [g (:comments fe)] [(first (first (:list g))) g]))
         pkg-pos (parse-pos (:package f))
         pkg-line (first pkg-pos)
@@ -1801,16 +1825,15 @@
                             [:imports (vec-at pkg-line imports)])))
         file-form (if-not *full*
                     file-form
-                    (let [src (when *text-dir* (java.io.File. ^String *text-dir* ^String name))
-                          st (if (and *source-text* src (.isFile src))
+                    (let [st (if (and *source-text* src-bytes)
                                ;; a failure names the file (queue 812: codegen/fuse.go's dump against GOROOT/test's fuse.go)
                                (try
-                                 (source-text (java.nio.file.Files/readAllBytes (.toPath src))
-                                              (:comments fe) (basic-lit-extents ast))
+                                 (source-text src-bytes (:comments fe) (basic-lit-extents ast))
                                  (catch Throwable ex
-                                   (throw (ex-info (str "mode :full: the text of " (.getPath src) ": "
-                                                        (or (not-empty (.getMessage ex)) (.getName (class ex))))
-                                                   {:file (.getPath src)} ex))))
+                                   (let [path (str *text-dir* "/" name)]
+                                     (throw (ex-info (str "mode :full: the text of " path ": "
+                                                          (or (not-empty (.getMessage ex)) (.getName (class ex))))
+                                                     {:file path} ex)))))
                                {:comments (vec (sort (for [g (:comments fe) [p t] (:list g)]
                                                        (let [[l c] (parse-pos p)] [l c t]))))
                                 :space [] :tail "\n"})]
@@ -1827,10 +1850,7 @@
             (doseq [d decls :when (and (= :gen-decl (nt d)) (= "import" (:tok (nf d))))] (empty-group! d)))
         decl-forms (binding [*empties* (when *full* empties)
                              *groups* groups
-                             *src* (when (and *full* *text-dir*)
-                                     (let [src (java.io.File. ^String *text-dir* ^String name)]
-                                       (when (.isFile src)
-                                         (java.nio.file.Files/readAllBytes (.toPath src)))))
+                             *src* src-bytes
                              *kept-docs* kept
                              *placed* placed
                              *fn-dirs* (:inner plan)]
