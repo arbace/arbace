@@ -48,7 +48,9 @@
 ;; CGO_FAULT=NAME plants one fault in the raiser, read once: the controls of cgo-sample's fixtures (test/core/kernel/cgo-ops-*.c)
 ;; must each see a run differ from ci's. and-or-last: an n-ary && or || loses its last operand; ptr-step: a pointer's ++ and --
 ;; step by 1; do-while-twice: a do-while's condition evaluated twice; call-args: a call's arguments evaluated left to right;
-;; conv-narrow: an integer conversion to a narrower type left out; static-crt: a Go-variable static read from crt's copy.
+;; conv-narrow: an integer conversion to a narrower type left out; static-crt: a Go-variable static read from crt's copy;
+;; (queue 822, test/core/kernel/cgo-frame.c) alloca-size: alloca's operand left out (0 bytes); frame-address: a frame's address
+;; 0; return-address: a return address 1 (ci's is 0).
 (def ^:private fault (System/getenv "CGO_FAULT"))
 (defn- fault? [nm] (= fault nm))
 
@@ -1204,6 +1206,22 @@
       (#{"__builtin_nan" "__builtin_nanl" "__builtin_nanf"} nm)
       (cond (= 'crt/Wide g) (wide-const g Double/NaN nil) (wide-g? g) (machine! nm " of a wide type") :else (lit-val Double/NaN g))
       (= nm "__builtin_constant_p") (lit-val 0 'int32)
+      ;; the frame's queries as the builder lowers them (queue 822, CR4b-Q18 (a)): a return address is ci's constant 0 (its
+      ;; machine has none), a frame's address its base, ci's (fp 0): the function then takes t and enters its frame at ci's
+      ;; address (spDown's base, or Enter's)
+      (= nm "__builtin_return_address")
+      (lit-val (if (fault? "return-address") 1 0) (or g 'int64))
+      (= nm "__builtin_frame_address")
+      (do (swap! *f* assoc :needs-base true :uses-t true)
+          (if (fault? "frame-address") (lit-val 0 'int64) {:e 'base :g 'int64 :s [] :reads #{'base}}))
+      ;; alloca (queue 822, CR4b-Q19 (a)): ci's AllocaT, n bytes of the thread's C stack below the function's frame, freed when
+      ;; the function returns (Leave's or spUp's stack pointer back), as cf2g's alloca node
+      (#{"__builtin_alloca" "__builtin_alloca_with_align" "alloca"} nm)
+      (let [[s [e]] (seqv [(conv (conv (first vs) 'uint64) 'int64)])]
+        (swap! *f* assoc :uses-t true)
+        (merge (merge-flags vs)
+               {:e (list 'ci/AllocaT 't (if (fault? "alloca-size") 0 e)) :g 'int64
+                :s (vec (concat s (mapcat expr-stmt (rest vs)))) :call? true :mem? true :memw? true}))
       (and (re-matches wide-classes nm) (seq vs) (= 'crt/Wide (:g (first vs))))
       (let [v (wide-classify nm (first vs))] (if (or (nil? g) (= g (:g v))) v (conv v g)))
       ;; the library's function or ci's native, called through ci with its arguments as the builder's arg-node passes them
