@@ -3920,9 +3920,9 @@ refused, where b136791a0's judge took it for the same). Its `.ae` writer
         (cmplxdivide.go's `// run cmplxdivide1.go`; gocmp's rule, `go-with` in the check).
       - `:dir` is the load's directory, by default the file's own. $GOROOT/test's programs are read from GOROOT/test, as
         `bin/repr-go` reads them.
-      - The forms do not name the directory (a program's namespace comes from the file's path), but the conversion can depend
-        on it. codegen/fuse.go converts from GOROOT/test (57 forms) and fails from test/codegen (an empty
-        IndexOutOfBoundsException, every time, in either order). That is repr/go's, noted for it, not 789's.
+      - The forms do not name the directory (a program's namespace comes from the file's path), and since queue 812 the
+        conversion does not depend on it: a program under $GOROOT/test converts from any directory to GOROOT/test's forms
+        (codegen/fuse.go threw an empty IndexOutOfBoundsException from test/codegen before; below, CR10-G8).
     - `:goroot` defaults to ARBACE_GOROOT, else /root/tamago-go. `:goos` and `:goarch` default to tamago and amd64. `:full`
       is mode `:full`.
   - Its value is one of three:
@@ -3931,8 +3931,9 @@ refused, where b136791a0's judge took it for the same). Its `.ae` writer
     - `{:error (go/error :syntax TEXT)}` when go/parser rejects a file, TEXT gc's syntax errors as gc prints them, else
       go/parser's message;
     - a throw: a conversion that fails throws (`{:class :reader}`, CR10-G3), and so does a request the loader finds no package
-      for. For an import path that does not exist, that is the loader's own NullPointerException, which is repr/go's
-      behaviour.
+      for. A `:package` the loader cannot find is refused by name, `{:class :request}`: `attach go: read: :package
+      "no/such/pkg": cannot find package no/such/pkg` (queue 812, CR10-G9; the loader's message-less NullPointerException
+      before).
   - `:print {:forms FORMS}` gives the package's Go files, `[[NAME TEXT] ...]` in their names' order (a vector, not
     `print-forms`' sorted map, CR10-A15 (a)). In mode `:full` each text is the original; in mode `:lines` each form is on its
     recorded line, as `bin/repr-go print` lays it out.
@@ -3944,11 +3945,12 @@ refused, where b136791a0's judge took it for the same). Its `.ae` writer
 - **The samples** (`attach check`, 2026-12-19 01:56:27-01:59:01 UTC, 166 judged, 0 failed; 145 before):
   - std packages: unicode/utf8 (`:full` and `:lines`), strconv (`:full`, five files), errors (`:lines`), and container/list
     (`:full`) for linux/arm64;
-  - a package the loader finds nothing of (thrown both ways);
+  - a package the loader finds nothing of (thrown both ways; since queue 812 refused by name both ways);
   - $GOROOT/test's programs, read from GOROOT/test unless said:
     - helloworld.go (`:full` and `:lines`);
     - cmplxdivide.go `:with ["cmplxdivide1.go"]` (mode `:lines`; its `:full` forms are the largest);
-    - codegen/fuse.go `:full`, from GOROOT/test (57 forms) and from its own directory (thrown both ways);
+    - codegen/fuse.go `:full`, from GOROOT/test (57 forms) and from its own directory (thrown both ways; since queue 812 the
+      same 57 forms);
     - syntax/semi1.go, a `go/error` in gc's words both ways;
     - assign.go, whose value carries the checker's 6 errors;
     - syntax/typesw.go, whose conversion fails (thrown both ways, `{:class :reader}`);
@@ -3961,7 +3963,8 @@ refused, where b136791a0's judge took it for the same). Its `.ae` writer
   - `go garbled-forms`, `go judge controls` and `go canon-removed` (10 of 15);
   - `go request keys`, each both ways: `:goos` and `:goarch` are the go/package's `:config`; `:full` gives `:positions
     :full`, else `:lines`; `:with` gives cmplxdivide's two files; `:dir` gives fuse.go's forms, and from its own directory a
-    throw; assign.go's `:checker-errors` and semi1.go's error form match.
+    throw (since queue 812 the same forms); assign.go's `:checker-errors` and semi1.go's error form match; since queue 812,
+    no/such/pkg refused by name.
 
   The program samples need $GOROOT/test (`crop-extra`), which every repr/go step reads. core-attach now declares Go's inputs
   (`:repr-go`), the host `:go` and the two pins seed/goroot.sha256 and seed/goroot-test.sha256. The step took 154 s, against
@@ -3988,7 +3991,9 @@ refused, where b136791a0's judge took it for the same). Its `.ae` writer
   **linux-errtest whole:** every read is the same both ways or thrown both ways alike, and none differs.
   - It was read as two lists (`list:FILE`, mode `list`'s items), split before fixedbugs/issue13559.go. A whole run in one
     process (01:29:48-01:35:57) ran out of memory: the client process, at 6.1 GB in use, needed a 256 MiB block while goi's
-    checker folded issue13559's `1e10000000` (a MutableBigInteger shifted 2^31 bits). Run alone, the second list peaks at 2
+    checker folded issue13559's `1e10000000` (a MutableBigInteger shifted 2^31 bits). (Queue 812: not issue13559's, whose
+    2^33M-bit integer is 4 MB, but fixedbugs/issue13471.go's `1e646456992` in a function's constant, and issue11326.go's,
+    rounded to float64 through a 2^31-bit integer; bounded since, CR10-G10.) Run alone, the second list peaks at 2
     GiB. The VM's limits are `ulimit -v` 8 GiB and GOMEMLIMIT 6 GiB; the main host's whole runs have room.
   - An earlier whole run, reading each program from its own directory instead of GOROOT/test (01:05:39-01:11:59, before
     `:dir`), gave the same counts: 595 the same (73 error forms) and the same 64 thrown. It was faster (9.2 reads a second in
@@ -4413,6 +4418,79 @@ leave an annotation missing, and the helper's conversion fails alike).
 - (a) **The same dialect, version 1**: no new entry (the table is append-only, and nothing new is meant).
 - (b) A new entry, `"go-repr-forms"`: a second name for one vocabulary.
 - *Recommended: (a).* Built.
+
+**Queue 812: repr/go's three findings from 789, fixed** (branch repr-go-findings-812-1219, on 789's 300a229a1; stage 0
+q620's, GOMAXPROCS=4, `ulimit -v` 8 GiB, GOMEMLIMIT 6 GiB; "before" is HEAD's repr/go, goi and attach go as an ARBACE_PATH
+overlay, which stage 0 loads as it loads the checkout's tool sources).
+- **The directory** (CR10-G8). A program's dump names its directory (the header's `:dir`) as its argument names it from the
+  load's `:cwd` (`arbace.repr.go.load`'s file jobs, as godump's fileJobs), and every reader of a program's dump takes that
+  `:dir` relative to $GOROOT/test (`arbace.repr.go/dump-context`'s text directory for mode `:full`, `candidate-dir`,
+  `text-key`). From test/codegen, fuse.go's `:dir` was `.`, so mode `:full` read GOROOT/test's own fuse.go (191 lines) as
+  codegen/fuse.go's text (418), and `source-text` indexed line 195 of it: the empty IndexOutOfBoundsException. Now a program
+  whose files lie under $GOROOT/test has its `:dir` relative to it, as its key already is (`test-dir`; unchanged when the
+  argument already names it from there, so every corpus run from GOROOT/test keeps its dumps), and `source-text`'s failure
+  names the file and the cause (`mode :full: the text of /root/tamago-go/test/./fuse.go: position 195:2 is past the text's
+  191 lines`, for a copy of codegen/fuse.go outside $GOROOT/test).
+- **The missing package** (CR10-G9). `package-jobs` took `(:dir p)` before testing `(:error p)`, and arbace.box.plan's
+  package the loader cannot find has no `:dir`: the NullPointerException. Now it is godump's fail row (`cannot find package
+  no/such/pkg`, marked `:not-found`), and `annotate/read` refuses a spec whose load's `:args` name such a package before any
+  job runs: `read: spec "pkgs": the load's :args name "no/such/pkg", which the loader cannot find (:mode :packages, :cwd
+  ...): cannot find package no/such/pkg`, status 1 from `-main read` (`bin/repr-go read no/such/pkg`), and attach go's
+  `attach go: read: :package "no/such/pkg": cannot find package no/such/pkg` (`{:class :request}`). `check` is unchanged
+  (the helper's fail rows are its reference).
+- **The memory** (CR10-G10). Not issue13559.go's `1e10000000` (a 2^33M-bit integer, 4 MB; 1.0 GB alone before and after),
+  but `1e646456992`: fixedbugs/issue13471.go's in a function's constants (the out-of-memory's trace: `local-const`, the
+  message's `float-str`, `to-double`, `round64`) and issue11326.go's rounded to float64. goi's checker holds it as go/constant
+  does, a binary float (prec 512; the literal through big.Float's SetString, value.go:326-345, since `smallFloat`'s exponent
+  is not below `maxExp = 4 << 10`, value.go:349 and 369-375), but `round-binary` rounded it to float64 through its exact
+  rational, a 2^31-bit integer and its Knuth division (the 256 MiB block). gc never does: types2 bounds only an untyped
+  integer (`constant %soverflow` past 512 bits, cmd/compile/internal/types2/const.go:40-50), go/constant's String formats a
+  float beyond float64 approximately (value.go:190-240), and math/big's Float.Float64 answers by the exponent
+  (math/big/float.go:981-1033: `e > emax` overflows to ±Inf, a precision below 0 underflows to ±0; Float32 alike from 841).
+  `round-binary` now does the same for a binary float beyond the target's range; within it the exact path stands, at most
+  1,600 bits. The messages are gc's as before (`cannot use 1E+646456992 (untyped float constant 1e+646456992) as int64 value
+  in constant declaration (truncated)`, `... as float64 value in variable declaration (overflows)`): no output changes.
+- **The controls**, each failing before and passing after:
+  - attach check's `go request keys` (the `:dir` row now wants fuse.go's forms from its own directory equal to GOROOT/test's,
+    both ways; a new part wants no/such/pkg refused by name both ways): before (02:21:25-02:24:06 UTC) 163 judged, 1 failed,
+    `:dir ... false` and `:package no/such/pkg refused by name both ways: false`; after (02:24:06-02:26:51) 163 judged, 0
+    failed (here 163, not 789's 166: haskell's samples 11-13 need pyi736's trees);
+  - test/goi/check_test.ae's `bounded-rounding` (2^2147483000 and 2^-2147483648 to float64 and float32, and the edges):
+    before 1 error (2^-2147483648: `ArithmeticException: integer overflow`, the exact rational's shift) in 1,030 ms at 2.0
+    GB; after 10 passed in 2 ms, 0.46 GB;
+  - `bin/repr-go read no/such/pkg`: before status 1 with `Execution error (NullPointerException) ... null`; after status 1
+    with the refusal above.
+- **The peaks** (`time -v`'s maximum resident set): issue13471.go alone 3.03 GB before, 1.11 GB after; issue11326.go 3.04
+  and 1.12 GB. linux-errtest whole in one process (`annotate read --full --jobs 2`, 659 programs): before, out of memory
+  after 38 s (02:17:34 UTC; `cannot allocate 268435456-byte block (6198296576 in use)` in `round-binary` under
+  `representation`, RSS 5.07 GB); after, done in 68 s (02:28:23-02:29:31), 522 forms, 73 rejected, 64 failed, RSS 5.44 GB,
+  about what its first 232 programs alone take (5.47 GB): the checker's sessions.
+- **No output changes** (`-main read --full`, before against after; DIR.tsv but its column 5): linux-errtest's 659 (1,044
+  files: the 232 and the 425 before, issue13471.go and issue11326.go alone), std every 10th of native-check's amd64 ids (38;
+  152 files) and test every 10th (171; 340 files) byte for byte. The 64 thrown are the same files with the same messages,
+  so test/core/attach-thrown.edn's 64 and the native-check record stand. fuse.go from test/codegen: its 2 files byte for byte
+  GOROOT/test's.
+
+**DECISION CR10-G8: where a program's directory is fixed.**
+- (a) **The loader's header**: a program under $GOROOT/test has its `:dir` relative to it, as its key; one elsewhere keeps
+  its argument's (mode `:full` looks for its text under GOROOT/test, and fails by name when what it finds is not the file).
+- (b) The converter takes the job's absolute directory (annotate's `read-job` to `convert-data`): any directory works for
+  the text, but the dump's `:dir` still disagrees with `candidate-dir` and `text-key`.
+- (c) Refuse a program not read from GOROOT/test: attach go's default `:dir` would refuse every program.
+- *Recommended: (a).* Built; carried (queue 812), not the user's ruling.
+
+**DECISION CR10-G9: a package the loader cannot find.**
+- (a) **Refused by name in `annotate/read`** (status 1 from `-main read`, `{:class :request}` from attach go), the loader's
+  row godump's.
+- (b) The summary's fail line alone, as the helper's read writes it: status 0 and no forms, a silent empty read.
+- (c) The loader throws: `check`, which compares the helper's fail rows, would throw too.
+- *Recommended: (a).* Built; carried (queue 812), not the user's ruling.
+
+**DECISION CR10-G10: goi's bound on a constant's rounding.**
+- (a) **math/big's**: a binary float beyond float64's or float32's range rounded by its exponent alone; the values and the
+  messages unchanged.
+- (b) A bound of its own (a refusal past some exponent): a message gc has not.
+- *Recommended: (a).* Built; carried (queue 812), not the user's ruling.
 
 ### 17.12 The attach layer out of the executables (queue 807)
 

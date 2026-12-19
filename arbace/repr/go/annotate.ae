@@ -1077,6 +1077,15 @@
   (let [t0 (System/nanoTime)
         nm (:name spec)
         loads (spec-loads spec)
+        ;; a package the load's :args name and the loader cannot find: refused by name (queue 812; it threw a
+        ;; NullPointerException without a message), before any job runs
+        _ (when-let [[[l r] :as nf] (seq (for [[l _ res] loads r res
+                                                :when (and (:not-found r) (some #{(:key r)} (:args l)))]
+                                            [l r]))]
+            (throw (ex-info (str "read: spec " (pr-str nm) ": the load's :args name "
+                                 (str/join ", " (map (comp pr-str :key second) nf))
+                                 ", which the loader cannot find (:mode " (:mode l) ", :cwd " (:cwd l) "): " (:msg r))
+                            {:refused :not-found :packages (mapv (comp :key second) nf) :msg (:msg r)})))
         work (vec (mapcat (fn [[l js]]
                             (let [[sess-of js] (load-sessions l js)]
                               (for [j js]
@@ -1233,8 +1242,14 @@
         results (->> (for [g (sort-by #(apply min (map first %)) groups)
                            :let [rs (doall (for [[i sp] g]
                                              [i (if (= cmd "read")
-                                                  (read sp (assoc (select-keys opts [:full :out :jobs :forms :print :text :text-known :quiet :report :tsv])
-                                                                  :pool pool :values false))
+                                                  (try
+                                                    (read sp (assoc (select-keys opts [:full :out :jobs :forms :print :text :text-known :quiet :report :tsv])
+                                                                    :pool pool :values false))
+                                                    ;; a package the loader cannot find: its one line, status 1 (queue 812)
+                                                    (catch arbace.lang.ExceptionInfo ex
+                                                      (when-not (:refused (ex-data ex)) (throw ex))
+                                                      (binding [*out* *err*] (println (.getMessage ex)))
+                                                      (System/exit 1)))
                                                   (check-corpus sp pool known only))]))]]
                        (do (drop-std-sessions!) (System/gc) rs))
                      (apply concat)

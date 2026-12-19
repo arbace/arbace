@@ -219,7 +219,8 @@
     (vec
       (mapcat
         (fn [p]
-          (let [dir (.getPath ^File (:dir p))
+          (let [;; nil for a package the loader cannot find (:error, :error-kind :not-found)
+                dir (some-> ^File (:dir p) .getPath)
                 lang (if (:module p) (or mod-lang pinned-lang) pinned-lang)
                 resolve (fn [i] (get (:resolved p) i))
                 job (fn [k files raw-imports opts]
@@ -236,7 +237,8 @@
             (cond
               (and (:dep-only p) (not deps)) nil
               (and prefix (not (str/starts-with? (:path p) prefix))) nil
-              (:error p) [{:key (:path p) :status "fail" :msg (:error p)}]
+              (:error p) [(cond-> {:key (:path p) :status "fail" :msg (:error p)}
+                            (= :not-found (:error-kind p)) (assoc :not-found true))]
               (not tests) [(job (:path p) (:go-files p) (:imports p) {})]
               :else
               (concat
@@ -250,6 +252,20 @@
         pkgs))))
 
 ;;; Single-file programs (godump's fileJobs)
+
+;; a program's header :dir: every reader of a program's dump takes its :dir relative to $GOROOT/test (arbace.repr.go's
+;; dump-context, the text of mode :full; candidate-dir, text-key), as the helper's and the corpora's loads, run in
+;; GOROOT/test, give it. A load in another directory (CR10's attach go, a program's own) named it from there: mode :full
+;; read GOROOT/test's fuse.go as codegen/fuse.go's text (queue 812)
+(defn- test-dir
+  "The header :dir of a program whose files are in adir (d as its argument names it from :cwd): d when it names adir
+  from $GOROOT/test, else adir relative to $GOROOT/test (\".\" or with a trailing /, as d would be) when it is
+  there, else d."
+  [c ^String d ^String adir]
+  (let [t (join (:goroot c) "test")]
+    (if (and (not (str/starts-with? d "/")) (= (abs-path t d) adir))
+      d
+      (if-let [r (rel t adir)] (if (= r ".") "." (str r "/")) d))))
 
 (defn- file-jobs
   [c {:keys [cwd args]}]
@@ -279,7 +295,7 @@
                   raw (mapcat (fn [n] (plan/types-imports (slurp (File. (str adir "/" n))))) names)]
               {:key key :dir adir :files names
                :import-map (import-map raw #(when (not= % "C") (plan/resolve-import pc % nil)))
-               :header (header c {:path "command-line-arguments" :lang pinned-lang :dir d}
+               :header (header c {:path "command-line-arguments" :lang pinned-lang :dir (test-dir c d adir)}
                                {:go-files names
                                 :imports (imports-of raw #(when (not= % "C") (plan/resolve-import pc % nil)))})})))))))
 

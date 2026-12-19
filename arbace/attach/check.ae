@@ -484,8 +484,8 @@
            {:path "test/ocaml/errors/lexer_01.ml" :full true}
            {:path "test/ocaml/samples/absent.ml"}]
    ;; Go's (queue 789): standard library packages in mode :full and :lines (one file, several), one under another configuration
-   ;; (:goos and :goarch, the go/package form's :config), one the loader finds nothing of (thrown both ways: the loader's own
-   ;; NullPointerException, repr/go's); $GOROOT/test's programs are crop-extra's
+   ;; (:goos and :goarch, the go/package form's :config), one the loader finds nothing of (refused by name both ways, {:class
+   ;; :request}: queue 812; the loader's NullPointerException before); $GOROOT/test's programs are crop-extra's
    :go [{:package "unicode/utf8" :full true}
         {:package "unicode/utf8"}
         {:package "strconv" :full true}
@@ -514,9 +514,9 @@
   {:go (fn [_]
         ;; Go's (queue 789): $GOROOT/test's programs read from GOROOT/test (the Go tree every repr/go step reads, ARBACE_GOROOT's):
         ;; one in mode :full and :lines, one of two files (:with; mode :lines, its :full forms the largest), one read from GOROOT/test and from its own directory in mode :full
-        ;; (:dir: the conversion fails from there, thrown both ways), one go/parser rejects (an error form, gc's words), one
-        ;; with the checker's type errors (:checker-errors), one whose conversion fails (thrown both ways, {:class :reader}),
-        ;; one that is not there (refused both ways, {:class :request})
+        ;; (:dir: the same forms from both since queue 812; the conversion failed from there before), one go/parser rejects
+        ;; (an error form, gc's words), one with the checker's type errors (:checker-errors), one whose conversion fails
+        ;; (thrown both ways, {:class :reader}), one that is not there (refused both ways, {:class :request})
         (let [g ((requiring-resolve 'arbace.attach.go/goroot) {})
               t (str g "/test")]
           (when (.isDirectory (java.io.File. t))
@@ -818,7 +818,8 @@
   "Go's own controls (queue 789): the request's keys seen crossing the pipe, each in process and attached: :goos and :goarch
   (container/list's go/package :config linux and arm64), :full (utf8's and helloworld.go's go/package :positions :full, and
   :lines without), :with (cmplxdivide.go's go/package :files two), :dir (codegen/fuse.go read from GOROOT/test forms, from its
-  own directory a throw), the checker's errors (assign.go's :checker-errors), and gc's words (semi1.go's error form)."
+  own directory the same forms since queue 812), the checker's errors (assign.go's :checker-errors), gc's words (semi1.go's
+  error form), and a :package the loader cannot find refused by name (queue 812)."
   [args local rem]
   (let [ix (fn [pred] (first (keep-indexed (fn [i a] (when (pred a) i)) args)))
         both (fn [i ok?] (boolean (and i (ok? (nth local i)) (ok? (nth rem i)))))
@@ -834,7 +835,12 @@
         ifuse (ix #(and (some-> (:path %) (str/ends-with? "/fuse.go")) (:dir %)))
         ifuse2 (ix #(and (some-> (:path %) (str/ends-with? "/fuse.go")) (not (:dir %))))
         with-ok (or (nil? iwith) (both iwith #(= ["cmplxdivide.go" "cmplxdivide1.go"] (map str (opt % :files)))))
-        dir-ok (or (nil? ifuse) (and (both ifuse #(boolean (seq (:forms %)))) (both ifuse2 #(and (vector? %) (= :thrown (first %))))))
+        dir-ok (or (nil? ifuse) (and (both ifuse #(boolean (seq (:forms %))))
+                                     (= (nth local ifuse) (nth local ifuse2)) (= (nth rem ifuse) (nth rem ifuse2))))
+        inone (ix #(= "no/such/pkg" (:package %)))
+        none-ok (or (nil? inone) (both inone #(and (vector? %) (= :thrown (first %))
+                                                    (= "attach go: read: :package \"no/such/pkg\": cannot find package no/such/pkg"
+                                                       (second %)))))
         isyn (ix #(some-> (:path %) (str/ends-with? "/semi1.go")))
         cfg-ok (both icfg #(= ["linux" "arm64"] ((juxt :goos :goarch) (opt % :config))))
         full-ok (and (both ifull #(= :full (opt % :positions))) (both ilines #(= :lines (opt % :positions)))
@@ -842,10 +848,11 @@
         err-ok (or (nil? ierr) (both ierr #(pos? (long (or (:checker-errors %) 0)))))
         syn-ok (or (nil? isyn) (both isyn #(and (map? %) (seq? (:error %)) (= 'go/error (first (:error %)))
                                                (str/includes? (str (nth (:error %) 2)) "syntax error"))))]
-    [["go request keys" (and cfg-ok full-ok with-ok dir-ok err-ok syn-ok)
+    [["go request keys" (and cfg-ok full-ok with-ok dir-ok err-ok syn-ok none-ok)
       (str ":goos linux :goarch arm64 the go/package :config's both ways: " cfg-ok "; :full :positions :full, else :lines, both ways: "
            full-ok (when-not ih " (no GOROOT/test here)") "; :with cmplxdivide.go's two files both ways: " with-ok
-           "; :dir codegen/fuse.go's forms from GOROOT/test, from its own directory thrown, both ways: " dir-ok "; assign.go's :checker-errors both ways: " err-ok "; semi1.go a go/error in gc's words both ways: " syn-ok)]]))
+           "; :dir codegen/fuse.go's forms from GOROOT/test, from its own directory the same, both ways: " dir-ok "; assign.go's :checker-errors both ways: " err-ok "; semi1.go a go/error in gc's words both ways: " syn-ok
+           "; :package no/such/pkg refused by name both ways: " none-ok)]]))
 
 (defn- crop-rows
   "[[NAME OK DETAIL] ...] of a crop of crop-samples."

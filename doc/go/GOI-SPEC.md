@@ -439,7 +439,13 @@ Constant values are Arbace's exact numbers, with go/constant's semantics (S15):
   a binary float of 512 bits of precision, written in `:val` as `(binary-float M E)`
   (SPEC.md §8.2), as go/constant switches from `big.Rat` to `big.Float`;
 - typed floats rounded to `float32` or `float64` at every conversion to the type (go/types'
-  `roundFloat32`, `roundFloat64`); complex as pairs;
+  `roundFloat32`, `roundFloat64`); complex as pairs. A binary float beyond the type's range is
+  rounded by its exponent alone, as math/big's `Float.Float64` does (float.go:981-1033, `Float32`
+  alike at 841: `e > emax` overflows, a precision `mbits - emin + e` below 0 underflows to 0),
+  never through its exact rational: since queue 812, before which `1e646456992` (GOROOT/test's
+  fixedbugs/issue13471.go and issue11326.go) cost a 2^31-bit integer and its division, 2 GB a
+  read and a single-process linux-errtest's out-of-memory; the messages are unchanged
+  (`const.ae`'s `round-binary`, test/goi/check_test.ae's `bounded-rounding`);
 - strings as UTF-8 byte strings (an Arbace string or `(byte-string ...)`, SPEC.md §8.1); booleans.
 
 The value is `:val`'s representation of SPEC.md §8.2, chosen by the constant's type (H4): what
