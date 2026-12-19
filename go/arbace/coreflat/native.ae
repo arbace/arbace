@@ -62,7 +62,7 @@
     ^{:tag (slice string)} Report
     ^{:tag (slice (* nativeFn))} used
     ^{:tag (slice uint64) :doc "fntab is the native entries by function index (§15): set when a function passed its checks at its first entry from Go,\n0 before (a native call to it is then its evaluator step).\n"} fntab
-    ^{:tag string :doc "ISA is the image's ISA, its header's: arm64 (arbace-native 1) or amd64 (arbace-native 2, CR12-A11 (a)).\n"} ISA
+    ^{:tag string :doc "ISA is the image's ISA, its header's: arm64 (arbace-native 3; 1 before queue 819) or amd64 (arbace-native 4; 2 before queue 819, CR12-A11 (a)).\n"} ISA
     ^{:tag int :doc "callees is the image's callees line: one more than the largest function index a native call names (queue 692's review),\n-1 when the image has none (then no native call: the table's bound unknown).\n"} callees))
 
 (go/const ^{:doc "arenaWords is the native frames' stack's size in words (§15): the calls' records and the natively called frames' slots,\n8 MiB.\n"} arenaWords (<< 1 20))
@@ -72,6 +72,8 @@
 (go/var ^{:tag int :doc "arenaTop is the arena's first free word at Go's level: an activation (a native function entered from Go) starts there.\n"} arenaTop)
 
 (go/var ^{:tag bool :doc "NativeCalls: native calls within the unit (§15; tools/flatrun --native-calls off clears it: every call its evaluator\nstep, the comparison).\n"} NativeCalls true)
+
+(go/var ^{:tag bool :doc "NativeNwide: Go's wide registers of a natively called frame kept across its exits (nwide, queue 819, CR12-P37 (b));\ntools/flatrun --native-nwide off clears it: each exit's registers fresh, a value Go holds lost (review 819's L2, the control).\n"} NativeNwide true)
 
 (go/var ^{:tag (* NativeImage) :doc "Native, when set (tools/flatrun --native), is the image whose functions replace their commands' bodies.\n"} Native)
 
@@ -86,9 +88,12 @@
         ls (strings/Split text "\n")
         ^{:tag (* nativeFn)} cur nil]
     (cond
-      (and (> (len ls) 0) (== (aget ls 0) "arbace-native 1 arm64")) (set! (.-ISA im) "arm64")
-      (and (> (len ls) 0) (== (aget ls 0) "arbace-native 2 amd64")) (set! (.-ISA im) "amd64")
-      :else (return nil (fmt/Errorf "native: not an image of arm64 (arbace-native 1) or amd64 (arbace-native 2)")))
+      (and (> (len ls) 0) (== (aget ls 0) "arbace-native 3 arm64")) (set! (.-ISA im) "arm64")
+      (and (> (len ls) 0) (== (aget ls 0) "arbace-native 4 amd64")) (set! (.-ISA im) "amd64")
+      ;; formats 1 and 2: a native call's record of 6 words, before queue 819's 7 (review 819's L1: refused by name, not misread)
+      (and (> (len ls) 0) (or (== (aget ls 0) "arbace-native 1 arm64") (== (aget ls 0) "arbace-native 2 amd64")))
+      (return nil (fmt/Errorf "native: %q: an image of an earlier format (a native call's record of 6 words, before queue 819's 7); this loader reads arbace-native 3 (arm64) or 4 (amd64)" (aget ls 0)))
+      :else (return nil (fmt/Errorf "native: not an image of arm64 (arbace-native 3) or amd64 (arbace-native 4)")))
     (range [i l (subslice ls 1)]
       (let [fs (strings/Fields l)]
         (when (== (len fs) 0)
@@ -450,7 +455,7 @@
       (panic (fmt/Sprintf "coreflat: native: function %d's wide registers in a natively called frame without its area" (.-Fn f))))
     (let [wa (unsafe/Slice (conv (* uint64) (conv unsafe/Pointer (conv uintptr a))) (* (.-WStride f) (.-NW f)))
           (values ws ok) (aget nwide a)]
-      (when (or (not ok) (!= (len ws) (.-NW f)))
+      (when (or (not ok) (!= (len ws) (.-NW f)) (not NativeNwide))
         (set! ws (make (slice crt/Wide) (.-NW f)))
         (aset nwide a ws))
       (return wa ws))))
@@ -527,10 +532,17 @@
     (aset env 27 (conv uint64 (conv uintptr (conv unsafe/Pointer (addr crt/FFlags)))))
     (aset env 28 (conv uint64 (conv uintptr (conv unsafe/Pointer (addr crt/RoundMode)))))
     (let [base arenaTop
-          ^{:tag uint64} a0 0]
+          ^{:tag uint64} a0 0
+          ;; a natively called frame's wide step's frame while it runs, its entry in wfr (queue 819)
+          ^{:tag (* ci/Frame)} wpend nil]
       ;; a step's longjmp is a Go panic that unwinds this Run past its returns' restores: the arena's top back to the
-      ;; activation's base on every way out, so the native calls' arena does not leak (review 775's M2)
+      ;; activation's base on every way out, so the native calls' arena does not leak (review 775's M2); and a natively called
+      ;; frame's wide step's entry in wfr deleted, so wfr does not grow by one a longjmp (review 819's M1)
       (defer ((fn []
+                (when (!= wpend nil)
+                  (.Lock wmu)
+                  (delete wfr wpend)
+                  (.Unlock wmu))
                 (when (!= a0 0)
                   (set! arenaTop base)))))
       (when (and NativeCalls (== (.-Sched (.-Sys p)) nil) (> (len (.-fntab im)) 0) (< base (- arenaWords 4096)))
@@ -612,7 +624,8 @@
                       (set! (values wa ws) (nestedWide (subslice env 0) cur))
                       (.Lock wmu)
                       (aset wfr sfr ws)
-                      (.Unlock wmu))
+                      (.Unlock wmu)
+                      (set! wpend sfr))
                     (set! ws (wregs fr)))
                   (wsyncIn wa ws (.-WIn x) (.-WStride cur)))
                 ;; a prompt's step (queue 805): the frame's setjmp statement the innermost capture around the operation, as SjStmt's
@@ -626,10 +639,11 @@
                 ((.-E st) sfr)
                 (when (>= (.-WOut x) 0)
                   (wsyncOut wa ws (.-WOut x) (.-WStride cur)))
-                (when (and wide nested)
+                (when (!= wpend nil)
                   (.Lock wmu)
-                  (delete wfr sfr)
-                  (.Unlock wmu))
+                  (delete wfr wpend)
+                  (.Unlock wmu)
+                  (set! wpend nil))
                 (aset env 22 (.-SP t))
                 (set! (.-Top t) fr)
                 ;; a call may have mapped memory or moved the heap: the windows again (a load's or store's step maps nothing); a

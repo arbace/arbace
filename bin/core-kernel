@@ -109,7 +109,9 @@
 #                                         x86_64; CORE_KERNEL_ISA), each instruction checked by the ISA's decoder (a64i,
 #                                         x86i), run in process by tools/flatrun --native against CR3's evaluator
 #                                         (native-sample with each trap's argument, the three benchmarks, k, b and f, and
-#                                         J and V, setjmp's sjs and the wide class's division dvs, their sums printed); the
+#                                         J and V, setjmp's sjs and the wide class's division dvs, their sums printed);
+#                                         queue 819's wide calls: native-wcalls, -wframes, -wheld and -wlimbs (review 819's
+#                                         probes, each against its .out) and native-wframes L 120's live heap; the
 #                                         controls (an operation out of the template set, a word the decoder refuses, a mul
 #                                         made an add, back edges without their poll); CR12-P9's probe (a GC beside a native loop, with
 #                                         the poll and without). --decode-only (on any host, §17): the images checked by
@@ -636,6 +638,46 @@ EOF2
   r=$(nat_one 60 --native "$nw/nowarea.img" "$dir/native-sample.core" | cut -f1-4); n=$((n + 1))
   if [ "$r" != "$ev" ]; then echo "   ok   control no-warea: rejected by the judge (status $(cut -f1 <<< "$r"), the evaluator's $(cut -f1 <<< "$ev"); its output $(cut -c1-12 <<< "$(cut -f2 <<< "$r")"), the evaluator's $(cut -c1-12 <<< "$(cut -f2 <<< "$ev")"))"
   else echo "   FAIL control no-warea: its run is the evaluator's"; bad=$((bad + 1)); fi
+  # control (review 819's L2, CR12-P37 (b)): Go's wide registers of a natively called frame fresh at each of its exits
+  # (flatrun --native-nwide off: a value Go holds lost), the default run's: the judge must reject the run
+  r=$(nat_one 60 --native-nwide off --native "$nw/native-sample.img" "$dir/native-sample.core" | cut -f1-4); n=$((n + 1))
+  if [ "$r" != "$ev" ]; then echo "   ok   control no-nwide: rejected by the judge (status $(cut -f1 <<< "$r"), the evaluator's $(cut -f1 <<< "$ev"); its output $(cut -c1-12 <<< "$(cut -f2 <<< "$r")"), the evaluator's $(cut -c1-12 <<< "$(cut -f2 <<< "$ev")"))"
+  else echo "   FAIL control no-nwide: its run is the evaluator's"; bad=$((bad + 1)); fi
+  # review 819's probes, committed (queue 819): each FILE.c's unit with ARGS on the evaluator, its status STATUS and its output
+  # FILE.out's (the evaluator's when committed), and natively as the evaluator; native-wheld's with --native-nwide off must
+  # differ (P37's control on a value Go holds across nested native calls)
+  local pa pst wev pev pnat
+  for f in native-wcalls native-wframes native-wheld native-wlimbs; do
+    arbace_tool -m arbace.kernel.native emit "$dir/$f.core" "$nw/$f.img" --isa $isa || return 1
+  done
+  while read -r f pst pa; do
+    [ "$pa" = - ] && pa=
+    pev=$(nat_one 60 "$dir/$f.core" $pa | cut -f1-4)
+    pnat=$(nat_one 60 --native "$nw/$f.img" --native-report "$nw/$f-${pa// /}.report" "$dir/$f.core" $pa | cut -f1-4); n=$((n + 1))
+    wev="$pst"$'\t'"$(sha256sum < "$dir/$f.out" | cut -d' ' -f1)"$'\t'"$(wc -c < "$dir/$f.out")"$'\t'
+    if [ "$pev" = "$wev" ] && [ "$pnat" = "$pev" ]; then echo "   ok   probe $f ${pa:--}: native as the evaluator, its $f.out: status $pst, $(cut -f3 <<< "$pev") bytes out, $(cut -c1-12 <<< "$(cut -f2 <<< "$pev")")"
+    else echo "   FAIL probe $f ${pa:--}: native $(tr '\t' ' ' <<< "$pnat"); the evaluator $(tr '\t' ' ' <<< "$pev"); $f.out's status $pst, $(wc -c < "$dir/$f.out") bytes"; bad=$((bad + 1)); fi
+  done <<'EOF3'
+native-wcalls 33 -
+native-wframes 0 -
+native-wheld 57 -
+native-wlimbs 52 -
+EOF3
+  r=$(nat_one 60 --native-nwide off --native "$nw/native-wheld.img" "$dir/native-wheld.core" | cut -f1-4); n=$((n + 1))
+  if [ "$(cut -f2 <<< "$r")" != "$(sha256sum < "$dir/native-wheld.out" | cut -d' ' -f1)" ]; then echo "   ok   control no-nwide native-wheld: rejected by the judge (status $(cut -f1 <<< "$r"), its output $(cut -c1-12 <<< "$(cut -f2 <<< "$r")"))"
+  else echo "   FAIL control no-nwide native-wheld: its output is the evaluator's"; bad=$((bad + 1)); fi
+  # a longjmp out of a natively called frame's wide step (review 819's M1: wfr kept the step's frame, one entry a longjmp):
+  # native-wframes L 120 natively as the evaluator, and its live heap after the last collection (GODEBUG=gctrace=1) at L 480
+  # within 8 MB of L 120's (before the fix, about 48 MB and 111 MB; the maximum RSS, which the collector's pacing moves by tens
+  # of MB from run to run, is printed, not judged)
+  local l120 l480 k120 k480
+  pev=$(nat_one 120 "$dir/native-wframes.core" L 120)
+  pnat=$(nat_one 120 --native "$nw/native-wframes.img" "$dir/native-wframes.core" L 120)
+  nat_live() { (cd "$nw" && GODEBUG=gctrace=1 timeout 120 "$flat_exe" --native "$nw/native-wframes.img" "$dir/native-wframes.core" L "$1" 2>&1 > /dev/null < /dev/null) | sed -n 's/^gc .* [0-9]*->[0-9]*->\([0-9]*\) MB.*/\1/p' | tail -1; }
+  l120=$(nat_live 120); l480=$(nat_live 480); n=$((n + 1))
+  if [ "$(cut -f1-4 <<< "$pnat")" = "$(cut -f1-4 <<< "$pev")" ] && [ "$(cut -f3 <<< "$pev")" -gt 0 ] && [ -n "$l120" ] && [ -n "$l480" ] && [ "$l480" -le $((l120 + 8)) ]; then
+    echo "   ok   leak native-wframes L 120: native as the evaluator ($(cut -c1-12 <<< "$(cut -f2 <<< "$pev")")); live heap L 120 ${l120} MB, L 480 ${l480} MB; max RSS native $(cut -f6 <<< "$pnat") KB, the evaluator's $(cut -f6 <<< "$pev") KB"
+  else echo "   FAIL leak native-wframes L 120: native $(cut -f1-4 <<< "$pnat" | tr '\t' ' '); the evaluator $(cut -f1-4 <<< "$pev" | tr '\t' ' '); live heap L 120 ${l120:-?} MB, L 480 ${l480:-?} MB"; bad=$((bad + 1)); fi
   # GNU's goto *e (queue 692, §16): igo native, its jumps to its labels inline
   n=$((n + 1)); r=$(awk -F'\t' '$2 == "igo" { print $3 ", " $4 }' "$nw/native-sample-.report")
   if grep -q '^native, .*; 1 entries, 1 steps (core.return(ret) 1)' <<< "$r"; then echo "   ok   igo: native, goto *e inline: $(cut -c1-160 <<< "$r")"
@@ -790,12 +832,18 @@ run_native_decode() {
   case $isa in amd64|arm64) ;; *) echo "core-kernel native-sample --decode-only: amd64 or arm64" >&2; return 2 ;; esac
   "$root/bin/lib/core/flat-build" --ensure >&2 || return 1
   rm -rf "$nw"; mkdir -p "$nw"
-  for f in c-sample native-sample native-oob native-fenv; do
+  for f in c-sample native-sample native-oob native-fenv native-wcalls native-wframes native-wheld native-wlimbs; do
     arbace_tool -m arbace.kernel.native emit "$dir/$f.core" "$nw/$f.img" --isa $isa || return 1
     r=$("$flat_exe" --native-check "$nw/$f.img"); st=$?; n=$((n + 1))
     if [ $st = 0 ] && ! grep -q $'\trefused\t' <<< "$r"; then echo "   ok   $f: ${r##*$'\n'}"
     else echo "   FAIL $f: $(grep -m3 $'\trefused\t' <<< "$r" | tr '\n' ' ')"; bad=$((bad + 1)); fi
   done
+  # control (review 819's L1): native-sample's image under its format before queue 819 (arbace-native 1 arm64, 2 amd64: a
+  # native call's record of 6 words): the loader must refuse it by name, not misread it
+  sed "1s/^arbace-native [0-9]* $isa\$/arbace-native $( [ $isa = arm64 ] && echo 1 || echo 2) $isa/" "$nw/native-sample.img" > "$nw/old-format.img"
+  r=$("$flat_exe" --native-check "$nw/old-format.img" 2>&1); st=$?; n=$((n + 1))
+  if [ $st = 70 ] && grep -q '^flatrun: internal: native: "arbace-native [12] [a-z0-9]*": an image of an earlier format' <<< "$r"; then echo "   ok   control old-format: refused by name: $(cut -c1-110 <<< "${r#flatrun: internal: native: }")"
+  else echo "   FAIL control old-format: status $st: $(head -2 <<< "$r" | cut -c1-160 | tr '\n' ' ')"; bad=$((bad + 1)); fi
   # the polls' exact bytes (CR12-A3 (a)): a back edge's dec r13 (49 ff cd), jne rel32 (0f 85), mov eax, imm32 (b8), ret (c3);
   # a native entry's the same, its jne over the yield (0f 85 06 00 00 00) (arm64's polls: checkPolls's, over the forms)
   [ $isa = amd64 ] && for f in c-sample native-sample native-oob; do
