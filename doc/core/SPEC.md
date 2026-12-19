@@ -5669,6 +5669,31 @@ cr10-error-records-815-1219 from 54c312c85; the VM, stage 0, 4 cores; logs in th
     fails, the five named `UNRECORDED ERROR`. MLIR's tier whole, local: 9343 sections, 564 error forms checked, "0 not its",
     status 0 (11:24:26-11:25:14; 815's run: "5 not its", status 1).
     Both ways: 9343 the same, 564 error forms checked, 0 not its, status 0 (11:41:42-11:46:30).
+  - **825's review and its fixes** (the VM's review, "ready with fixes", no H: M1, L1-L3; fixed on 38236fef7, stage 0, 12:12- UTC):
+    - **M1, the `ocaml hash-bang` row proved the skip there, not right:** its expected text came from `hash-bang-length`, the
+      function under test, and no sample read a `#!` file without `:toplevel`. Now each fixture's lines are a literal
+      (`ocaml-hash-bangs`, one character a byte), which the file must begin with; the row requires, for each script read with
+      `:toplevel`, the held `:hash-bang` those bytes both ways, its forms (`:hash-bang` and `:layout` apart) both ways those of
+      the same text with the lines made empty lines (a copy under .tmp/attach-check/ocaml-hb/, which has nothing to skip), its
+      `:lines` print beginning with the bytes, and the read with the skip removed an error form; and hashbang.ml and
+      hashbang3.ml read as implementations (two new samples, no `:toplevel`; hashbang3.ml's text after its lines a valid
+      implementation) the parser's error form both ways. Under the review's mutations (its overlays ov/ma-md) the row fails
+      under each: ma (print-file without the lines: the print), mb (the skip on every read kind: hashbang3.ml read as an
+      implementation), mc (blanking stops after the first line: held, forms), md (one byte too many blanked: the forms; before,
+      mb and md passed).
+    - **L3:** the held text is compared as bytes (print.ae's `text-bytes`, a byte that is not UTF-8 a byte mark), and
+      hashbang3.ml's second line carries a Latin-1 byte (0xE9): held, printed and its forms as above, both ways.
+    - **L1, MLIR:** a parse-time failure is taken only at its directive's own line (no ±1 slack, which is for a rejection of an
+      operation continued on the next line): mlir-opt -verify-diagnostics takes a diagnostic only at the line its directive
+      names. The row's negatives add the failure one line off either way; with the slack (an overlay) each of the five's checks
+      is false. What follows a parse-time failure in the section is not judged: the read level's later rejection is the
+      record's, whatever it is, and MLIR never reaches it (the review's junk-after probes, by design).
+    - **L2:** doc/ocaml/SPEC.md §9 says that `bin/repr-ocaml read` and `print` have no toplevel mode: a `#!` script is held only
+      through attach's `:toplevel`.
+    Runs (stage 0): `attach check` 292 judged (the two new samples), 0 failed (12:16:01-12:20:17); OCaml's ocaml-read-essential
+    commands rc 0 (own-read --check, 0 rows changed); MLIR's tier whole, local, 564 error forms, 0 not its, status 0
+    (12:17:55-12:18:43); the row under ma, mb, mc and md each FAIL, at the fixes' tip ok; mlir error records ok, with the slack
+    false for each of the five. Nothing re-recorded.
 
 #### Decisions 791 adds (CR10-J1 onwards)
 
