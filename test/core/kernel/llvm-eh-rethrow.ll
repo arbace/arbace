@@ -20,8 +20,8 @@ target triple = "x86_64-unknown-linux-gnu"
 ; std::terminate, so a call of the raise whose flag is not tested prints "terminate" (status 3)
 %ti = type { ptr }
 @vt = private constant [5 x ptr] [ptr null, ptr null, ptr @ti_is_pointer, ptr null, ptr @ti_do_catch]
-@tiA = constant %ti { ptr @vt }
-@tiB = constant %ti { ptr @vt }
+@ti.A = constant %ti { ptr @vt }
+@ti.B = constant %ti { ptr @vt }
 @caught = internal global ptr null
 @.terminate = private constant [10 x i8] c"terminate\00"
 
@@ -108,7 +108,7 @@ define void @thrower(ptr %t, i32 %v) {
 
 define void @handler() personality ptr @__gxx_personality_v0 {
 entry:
-  invoke void @thrower(ptr @tiA, i32 9) to label %ok unwind label %lp
+  invoke void @thrower(ptr @ti.A, i32 9) to label %ok unwind label %lp
 ok:
   ret void
 lp:
@@ -134,7 +134,7 @@ cont:
   %c0 = call i32 @puts(ptr @.notreached)
   br label %done
 lpad:
-  %p = landingpad { ptr, i32 } catch ptr @tiA
+  %p = landingpad { ptr, i32 } catch ptr @ti.A
   %x = extractvalue { ptr, i32 } %p, 0
   %obj = call ptr @__cxa_begin_catch(ptr %x)
   %v = load i32, ptr %obj

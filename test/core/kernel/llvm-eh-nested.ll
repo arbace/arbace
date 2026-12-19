@@ -22,8 +22,8 @@ target triple = "x86_64-unknown-linux-gnu"
 ; std::terminate, so a call of the raise whose flag is not tested prints "terminate" (status 3)
 %ti = type { ptr }
 @vt = private constant [5 x ptr] [ptr null, ptr null, ptr @ti_is_pointer, ptr null, ptr @ti_do_catch]
-@tiA = constant %ti { ptr @vt }
-@tiB = constant %ti { ptr @vt }
+@ti.A = constant %ti { ptr @vt }
+@ti.B = constant %ti { ptr @vt }
 @caught = internal global ptr null
 @.terminate = private constant [10 x i8] c"terminate\00"
 
@@ -109,7 +109,7 @@ define void @thrower(ptr %t, i32 %v) {
 @.mid = private constant [8 x i8] c"mid %d\0A\00"
 
 define i64 @deep() {
-  call void @thrower(ptr @tiA, i32 3)
+  call void @thrower(ptr @ti.A, i32 3)
   ret i64 99
 }
 
@@ -120,7 +120,7 @@ ok:
   %c0 = call i32 (ptr, ...) @printf(ptr @.wrongd, i64 %d)
   ret void
 lp:
-  %p = landingpad { ptr, i32 } catch ptr @tiB
+  %p = landingpad { ptr, i32 } catch ptr @ti.B
   %c1 = call i32 @puts(ptr @.wrong)
   ret void
 }
@@ -131,14 +131,14 @@ entry:
 ok:
   ret i32 1
 lp:
-  %p = landingpad { ptr, i32 } catch ptr @tiA
+  %p = landingpad { ptr, i32 } catch ptr @ti.A
   %x = extractvalue { ptr, i32 } %p, 0
   %o = call ptr @__cxa_begin_catch(ptr %x)
   %v = load i32, ptr %o
   %c0 = call i32 (ptr, ...) @printf(ptr @.cA, i32 %v)
-  invoke void @thrower(ptr @tiB, i32 4) to label %after unwind label %lp2
+  invoke void @thrower(ptr @ti.B, i32 4) to label %after unwind label %lp2
 lp2:
-  %q = landingpad { ptr, i32 } catch ptr @tiB
+  %q = landingpad { ptr, i32 } catch ptr @ti.B
   %y = extractvalue { ptr, i32 } %q, 0
   %o2 = call ptr @__cxa_begin_catch(ptr %y)
   %v2 = load i32, ptr %o2

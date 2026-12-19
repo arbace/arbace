@@ -1609,3 +1609,65 @@ their class (1). So no C-pack fragment moves, and §13.8's and §13.9's runs and
   emission's 12 linked and run;
 - `llvm-direct` over the C pack's 162 (their fragments unchanged);
 - the 39 ee and tx modules' runs.
+
+### 13.11 As built: three correctness fixes (queue 833, 2026-12-19, branch llvm-fixes-833-1219; after-tag 44, 46 and 47)
+
+Three defects found by 820 and its review, each with a fixture that fails on the base (390f780ff) and passes here, and a mutant
+of the fix that the fixture's judge catches.
+
+**44. The bar keys both sides by the builder's C name.** The direct emitter keys an external global by its asm name (`ti.A`, the
+name the link resolves), and C's builder keys it by the C name the lowering gives it (`g$ti$_A`, its asm label kept). The bar
+then saw `object "ti.A": only the direct emission's` beside `object "g$ti$_A": only the composed path's`, and a relocation to
+it differed in name only. `emit-module` gives its fragment the metadata `:c-keys`, each module name the emitter keys by its asm
+name mapped to the C name `c-name` gives it (the lowering's `c-global-name`); `direct-side` carries it to the fragment read
+back, and `bar` takes a direct key through it, in the candidates' keys and in the images' relocations. The emitter's keys, and
+so its link, are unchanged. 820's fixtures name their type infos `@ti.A` ... `@ti.Base` again (the renaming around 44 undone).
+- **The fixture:** test/core/kernel/llvm-dotted.ll, a dotted global, a dotted function and a private dotted one, with two
+  objects of relocations to them. On the base, the bar's 8 problems; here, 9 objects and 3 functions byte for byte
+  (`bin/core-kernel llvm-sample`'s row), and its runs on ci, the evaluator and the composed path its header's
+  (`bin/core-kernel llvm-direct`).
+- **The control** (llvm-sample's `dotted-c-keys`): the fragment's `:c-keys` dropped, the bar refuses
+  (`object "ti.A": only the direct emission's`, ...).
+
+**46. An invoke that cannot unwind takes its normal edge on the composed path.** arbace/cpp/lower.ae's `call-stmts` returned
+an intrinsic's statements, and nothing for an empty asm, before an `invoke`'s edges, so `invoke void @llvm.donothing() to label
+%ok unwind label %lp` fell into the next block. Both branches now end with the normal edge (its phi copies, then the goto), as
+the direct emission's `invoke-stmts` does. The lowering is llvmi's, cppi's, rsi's and the MLIR runner's: no module of llvmi's
+562, nor of cppi's 78 IR files on the VM, invokes an intrinsic or an asm, so no record moves.
+- **The fixture:** test/core/kernel/llvm-donothing.ll, an invoke of `llvm.donothing` and one of an empty asm, each with a phi
+  on its normal block, which is not the next. On the base the composed run faults in `cx$match` (status 139); here it prints its
+  header on all three sides.
+
+**47. The direct emission's link refuses a function nothing defines.** C's link gives an undefined function an id that faults
+only when called, so CR2's judge held such a program. `direct-side` now asks, for a module that does not unwind, which of its
+functions neither it, its layer, musl nor ci's natives define (ci's natives: the lowering's `builtin-externals`,
+`__atomic_is_lock_free`), and refuses the module by their names: `direct/unresolved: the link: N functions that neither the
+module, the layer, musl nor ci's natives define (NAMES)`. A module that unwinds keeps §13.10's rule (`unit` or a `fail`, 820-eh-3
+(c)).
+- **The fixture:** test/core/kernel/llvm-undef.ll, main calling `not_defined_anywhere` on a path its run never takes, and an
+  extern_weak function behind a test of its address. The base passes it (its runs fault at the weak call); here
+  `bin/core-kernel llvm-sample` requires the refusal naming both.
+- **The corpora:** of llvmi's 562 modules, the 536 the emitter takes, the 524 that do not unwind name three such functions, in four modules. `__atomic_is_lock_free`
+  (c-O0 and c-O2's run.builtin-lockfree) is ci's native, so it resolves. `link_error` (tx-O0.ieee.fp-cmp-7, gcc's torture idiom
+  at -O0) is now refused, as lli refuses it (its recorded run: "JIT session error: Symbols not found: [ link_error ]").
+  `__muldc3` (c-O0.synth.decl-complex, compiler-rt's complex multiply, reached only when an inline product is NaN) is recorded
+  in test/core/kernel/llvm-direct-unresolved.edn with its class and evidence, and the module still links and runs.
+
+**Decisions** (built as recommended, for the user; not ruled):
+- **833-1. Where 44's one key lives.** (a) The bar maps the direct side's asm-name keys to the builder's C names, the emitter's
+  link names unchanged. (b) The emitter keys by the C name, as the composed program does: the bar is then equal by
+  construction, but the direct program's link names stop being LLVM's (a name the lowering escapes, `__atomic_*` or one
+  starting `cx`, would no longer meet musl's or ci's definition). Built: (a).
+- **833-2. What the link does with a function nothing defines.** (a) The module is refused by its class, `direct/unresolved`,
+  with the names, and stays on the composed path, counted: LLVM's own link refuses it. (b) A `fail` of the step, as 820-eh-3
+  (c)'s names in a module that unwinds. (c) A refusal in C's `link-text` itself, for every crop: it would move C's records
+  (gcc's torture programs that name `link_error` and other functions their runs never call). Built: (a). An extern_weak
+  function is refused too: C's link gives it an id, not the null address LLVM gives it (both paths' runs fault at its call;
+  proposed as an after-tag item).
+- **833-3. A function the platform's compiler runtime defines, never called.** (a) Recorded per module in
+  test/core/kernel/llvm-direct-unresolved.edn, `[ID NAME CLASS EVIDENCE]`; the module links and its runs are judged as before.
+  (b) Refused like any other (c-O0.synth.decl-complex leaves the 162's passes). (c) compiler-rt's complex arithmetic
+  (`__muldc3`, `__divdc3`, ...) defined in the layer, by gcc's formulas. Built: (a); (c) would retire the row.
+- **833-4. ci's natives in the link's view.** (a) The lowering's `builtin-externals` (made public), the one set of declared
+  functions the lowering already routes to ci's natives. (b) ci's whole native table (go/arbace/ci/builtins.ae), which no
+  tool reads today. Built: (a).

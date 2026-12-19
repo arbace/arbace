@@ -19,11 +19,11 @@ target triple = "x86_64-unknown-linux-gnu"
 %ti = type { ptr }
 @vt = private constant [5 x ptr] [ptr null, ptr null, ptr @ti_is_pointer, ptr null, ptr @ti_do_catch]
 @vtBase = private constant [5 x ptr] [ptr null, ptr null, ptr @ti_is_pointer, ptr null, ptr @ti_do_catch_base]
-@tiA = constant %ti { ptr @vt }
-@tiB = constant %ti { ptr @vt }
-@tiC = constant %ti { ptr @vt }
-@tiD = constant %ti { ptr @vt }
-@tiBase = constant %ti { ptr @vtBase }
+@ti.A = constant %ti { ptr @vt }
+@ti.B = constant %ti { ptr @vt }
+@ti.C = constant %ti { ptr @vt }
+@ti.D = constant %ti { ptr @vt }
+@ti.Base = constant %ti { ptr @vtBase }
 @caught = internal global ptr null
 @.terminate = private constant [10 x i8] c"terminate\00"
 
@@ -47,7 +47,7 @@ define internal zeroext i1 @ti_do_catch(ptr %t, ptr %thrown, ptr %pp, i32 %outer
 
 define internal zeroext i1 @ti_do_catch_base(ptr %t, ptr %thrown, ptr %pp, i32 %outer) nounwind {
   %eq = icmp eq ptr %t, %thrown
-  %isa = icmp eq ptr %thrown, @tiA
+  %isa = icmp eq ptr %thrown, @ti.A
   %r = or i1 %eq, %isa
   ret i1 %r
 }
@@ -125,10 +125,10 @@ define void @noop() {
 ; report NAME SEL: the selector's class (LLVM's: <0 a filter, 0 a cleanup, else the type's llvm.eh.typeid.for)
 define void @report(ptr %name, i32 %sel, i32 %v) nounwind {
 entry:
-  %ia = call i32 @llvm.eh.typeid.for.p0(ptr @tiA)
-  %ib = call i32 @llvm.eh.typeid.for.p0(ptr @tiB)
-  %ic = call i32 @llvm.eh.typeid.for.p0(ptr @tiC)
-  %ibase = call i32 @llvm.eh.typeid.for.p0(ptr @tiBase)
+  %ia = call i32 @llvm.eh.typeid.for.p0(ptr @ti.A)
+  %ib = call i32 @llvm.eh.typeid.for.p0(ptr @ti.B)
+  %ic = call i32 @llvm.eh.typeid.for.p0(ptr @ti.C)
+  %ibase = call i32 @llvm.eh.typeid.for.p0(ptr @ti.Base)
   %neg = icmp slt i32 %sel, 0
   %z = icmp eq i32 %sel, 0
   %a = icmp eq i32 %sel, %ia
@@ -157,47 +157,47 @@ define i32 @valof(ptr %x) nounwind {
 %small = type { i32, i8 }
 
 define %big @rs() {
-  call void @thrower(ptr @tiA, i32 1)
+  call void @thrower(ptr @ti.A, i32 1)
   ret %big { i64 7, i64 8, i64 9 }
 }
 define %small @rsm() {
-  call void @thrower(ptr @tiA, i32 1)
+  call void @thrower(ptr @ti.A, i32 1)
   ret %small { i32 7, i8 8 }
 }
 define [3 x i32] @ra() {
-  call void @thrower(ptr @tiA, i32 1)
+  call void @thrower(ptr @ti.A, i32 1)
   ret [3 x i32] [i32 7, i32 8, i32 9]
 }
 define i128 @r128() {
-  call void @thrower(ptr @tiA, i32 1)
+  call void @thrower(ptr @ti.A, i32 1)
   ret i128 123456789012345678901234567
 }
 define i256 @r256() {
-  call void @thrower(ptr @tiA, i32 1)
+  call void @thrower(ptr @ti.A, i32 1)
   ret i256 123456789012345678901234567890123456789
 }
 define double @rd() {
-  call void @thrower(ptr @tiA, i32 1)
+  call void @thrower(ptr @ti.A, i32 1)
   ret double 2.5
 }
 define float @rf() {
-  call void @thrower(ptr @tiA, i32 1)
+  call void @thrower(ptr @ti.A, i32 1)
   ret float 2.5
 }
 define ptr @rp() {
-  call void @thrower(ptr @tiA, i32 1)
-  ret ptr @tiA
+  call void @thrower(ptr @ti.A, i32 1)
+  ret ptr @ti.A
 }
 define x86_fp80 @r80() {
-  call void @thrower(ptr @tiA, i32 1)
+  call void @thrower(ptr @ti.A, i32 1)
   ret x86_fp80 0xK4000A000000000000000
 }
 define i1 @r1() {
-  call void @thrower(ptr @tiA, i32 1)
+  call void @thrower(ptr @ti.A, i32 1)
   ret i1 true
 }
 define i16 @r16() {
-  call void @thrower(ptr @tiA, i32 1)
+  call void @thrower(ptr @ti.A, i32 1)
   ret i16 77
 }
 
@@ -218,7 +218,7 @@ ok:
   %w = call i32 @puts(ptr @.wrong)
   ret void
 lp:
-  %p = landingpad { ptr, i32 } catch ptr @tiA
+  %p = landingpad { ptr, i32 } catch ptr @ti.A
   %x = extractvalue { ptr, i32 } %p, 0
   %v = call i32 @valof(ptr %x)
   %r = call i32 (ptr, ...) @printf(ptr @.c, i32 %v)

@@ -20,8 +20,8 @@ target triple = "x86_64-unknown-linux-gnu"
 ; std::terminate, so a call of the raise whose flag is not tested prints "terminate" (status 3)
 %ti = type { ptr }
 @vt = private constant [5 x ptr] [ptr null, ptr null, ptr @ti_is_pointer, ptr null, ptr @ti_do_catch]
-@tiA = constant %ti { ptr @vt }
-@tiB = constant %ti { ptr @vt }
+@ti.A = constant %ti { ptr @vt }
+@ti.B = constant %ti { ptr @vt }
 @caught = internal global ptr null
 @.terminate = private constant [10 x i8] c"terminate\00"
 
@@ -110,13 +110,13 @@ define void @middle(i32 %v) personality ptr @__gxx_personality_v0 {
 entry:
   %buf = alloca i32
   store i32 %v, ptr %buf
-  invoke void @thrower(ptr @tiA, i32 %v) to label %ok unwind label %cl
+  invoke void @thrower(ptr @ti.A, i32 %v) to label %ok unwind label %cl
 ok:
   ret void
 cl:
-  %p = landingpad { ptr, i32 } cleanup catch ptr @tiB
+  %p = landingpad { ptr, i32 } cleanup catch ptr @ti.B
   %sel = extractvalue { ptr, i32 } %p, 1
-  %idb = call i32 @llvm.eh.typeid.for.p0(ptr @tiB)
+  %idb = call i32 @llvm.eh.typeid.for.p0(ptr @ti.B)
   %isb = icmp eq i32 %sel, %idb
   br i1 %isb, label %gotB, label %clean
 gotB:
@@ -138,7 +138,7 @@ cont:
   %c0 = call i32 @puts(ptr @.notreached)
   br label %done
 lpad:
-  %p = landingpad { ptr, i32 } catch ptr @tiA
+  %p = landingpad { ptr, i32 } catch ptr @ti.A
   %x = extractvalue { ptr, i32 } %p, 0
   %obj = call ptr @__cxa_begin_catch(ptr %x)
   %v = load i32, ptr %obj

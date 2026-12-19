@@ -1622,8 +1622,15 @@
                                                                           [(list 'x (list 'ei (list 'is 3 (list 'cv "i32" (list 'call (list 'fnref (fn-ref "main")) args)))))
                                                                            (pend-check)
                                                                            '(ret (reti (il 3)))]))))))}))]
-            {:fns (vec (:fns *fr*)) :sts (vec (:sts *fr*)) :objs objs
-             :fcands (vec (concat defs ctor-defs dtor-defs (when main-def [main-def])))}))))))
+            ;; the metadata's :c-keys: each external name the fragment keys by its asm name, to the builder's C name the
+            ;; lowering gives it (`c-name`: g$ and its escape, the asm label kept) for the bar, which keys both sides by the
+            ;; builder's (after-tag 44, queue 833)
+            (with-meta
+              {:fns (vec (:fns *fr*)) :sts (vec (:sts *fr*)) :objs objs
+               :fcands (vec (concat defs ctor-defs dtor-defs (when main-def [main-def])))}
+              {:c-keys (into {} (for [[s {:keys [key form]}] globals
+                                      :when (and form (= key s) (second (c-name s)))]
+                                  [key (first (c-name s))]))})))))))
 
 (defn unwinds?
   "Whether the module uses the exception machinery (arbace.llvm.run's test)."
@@ -1637,14 +1644,16 @@
 
 (defn- image
   "An object's initializer as data: {OFFSET BYTE-or-[:reloc TARGET ADDEND]} from its init command's stores, or {:unknown NODE}.
-  sts: the fragment's statics (?sL's specs), fns its functions, self the object's own placeholder."
-  [cmd sts fns]
+  sts: the fragment's statics (?sL's specs), fns its functions, self the object's own placeholder; kf (default identity)
+  each target's key as the bar keys it."
+  [cmd sts fns & [kf]]
   (let [m (java.util.TreeMap.) bad (atom nil)
+        kf (or kf identity)
         target (fn [x]
                  (let [x (str x)]
                    (if (str/starts-with? x "?s")
-                     (let [sp (nth sts (Long/parseLong (subs x 2)))] (if (= :obj (first sp)) [:obj (second sp)] sp))
-                     [:fn (first (nth fns (Long/parseLong (subs x 2))))])))
+                     (let [sp (nth sts (Long/parseLong (subs x 2)))] (if (= :obj (first sp)) [:obj (kf (second sp))] sp))
+                     [:fn (kf (first (nth fns (Long/parseLong (subs x 2)))))])))
         addr (fn addr [a]
                (cond (and (seq? a) (= 'g (first a))) [(target (second a)) 0]
                      (and (seq? a) (= 'adds (first a)) (seq? (nth a 2)) (= 'i (first (nth a 2))))
@@ -1701,14 +1710,18 @@
 
 (defn bar
   "The bar's comparison of the direct fragment `df` with the composed path's `cf`, the layer's keys (`layer-keys`, the composed
-  fragment's own copy of the layer) left out: [PROBLEMS COUNTS]."
+  fragment's own copy of the layer) left out: [PROBLEMS COUNTS]. Both sides keyed by the builder's C name: a key of df its
+  metadata's :c-keys names (an external name the emitter keys by its asm name, `emit-module`) is taken as its C name, in the
+  candidates' keys and in the images' relocations (after-tag 44, queue 833)."
   [df cf layer-keys]
-  (let [objs (fn [fr] (into {} (for [o (:objs fr) :when (not (layer-keys (:k o)))]
-                                 [(:k o) (assoc (select-keys o [:size :align :ro :init :def])
-                                                :bytes (when-let [it (:item o)] (image (read1 (:text it)) (:sts fr) (:fns fr))))])))
-        fns (fn [fr] (into {} (for [c (:fcands fr) :when (not (layer-keys (:k c)))]
-                                [(:k c) (merge {:weak (:weak c) :alias (:alias c)} (when-let [it (:item c)] (code-shape (:text it))))])))
-        od (objs df) oc (objs cf) fd (fns df) fc (fns cf)
+  (let [ck (or (:c-keys (meta df)) {})
+        dk (fn [k] (if (string? k) (get ck k k) k))
+        objs (fn [fr kf] (into {} (for [o (:objs fr) :when (not (layer-keys (:k o)))]
+                                    [(kf (:k o)) (assoc (select-keys o [:size :align :ro :init :def])
+                                                        :bytes (when-let [it (:item o)] (image (read1 (:text it)) (:sts fr) (:fns fr) kf)))])))
+        fns (fn [fr kf] (into {} (for [c (:fcands fr) :when (not (layer-keys (:k c)))]
+                                   [(kf (:k c)) (merge {:weak (:weak c) :alias (:alias c)} (when-let [it (:item c)] (code-shape (:text it))))])))
+        od (objs df dk) oc (objs cf identity) fd (fns df dk) fc (fns cf identity)
         probs (concat
                (for [kk (sort-by pr-str (distinct (concat (keys od) (keys oc))))
                      :let [a (get od kk) b (get oc kk)] :when (not= a b)]
@@ -1747,11 +1760,13 @@
       (contains? #{"__dynamic_cast" "__gcc_personality_v0"} r)))
 
 (defn- unresolved
-  "The names a module's fragment references that neither it, the layer nor musl defines (a builtin aside): a module that
-  unwinds and names C++'s runtime (__cxa_throw, a type_info) links C++'s lowered runtime (queue 820)."
-  [ctx [pd pr]]
-  (let [{:keys [lib eh-layer-defs]} ctx ^java.util.HashMap by-name (:by-name lib)]
-    (sort (for [r pr :when (not (or (contains? pd r) (contains? eh-layer-defs r) (.containsKey by-name r)
+  "The names a module's fragment references that neither it, the layer (its definitions layer-defs), musl nor ci's natives
+  define (a builtin aside; of ci's natives the lowering's builtin-externals, the libatomic entry points it calls as ci's
+  builtins): a module that unwinds and names C++'s runtime (__cxa_throw, a type_info) links C++'s lowered runtime (queue 820);
+  any other module's function so named is refused by the link (after-tag 47, queue 833)."
+  [ctx [pd pr] layer-defs]
+  (let [{:keys [lib]} ctx ^java.util.HashMap by-name (:by-name lib) natives @(requiring-resolve 'arbace.cpp.lower/builtin-externals)]
+    (sort (for [r pr :when (not (or (contains? pd r) (contains? layer-defs r) (.containsKey by-name r) (contains? natives r)
                                     (str/starts-with? r "__builtin_") (contains? pr (str "__builtin_" r))))]
             r))))
 
@@ -1791,17 +1806,29 @@
     (spit (str work "/units/" id ".frag.core") text)
     (if (not= v :pass)
       [:fail (str "unit: " why) 0 nil]
-      (let [back (kl/fragment-lower (k/read-unit text))
+      (let [back (with-meta (kl/fragment-lower (k/read-unit text)) (meta fr))
             n (count (re-seq #"\(op " text))
             [pd pr :as names] (frag-names back)
-            unres (when eh (unresolved ctx names))]
+            unres (unresolved ctx names layer-defs)
+            ;; a function no fragment of the link defines (after-tag 47, queue 833): C's link would give it an id that faults
+            ;; only when called, and CR2's judge would hold the program. An extern_weak one too: C's link gives it that id,
+            ;; not the null address LLVM gives it. A name test/core/kernel/llvm-direct-unresolved.edn records for the module,
+            ;; its class and evidence, is taken
+            ufns (let [fks (set (keep #(when (string? (first %)) (first %)) (:fns back))) known (:unresolved-ok ctx #{})]
+                   (filter #(and (fks %) (not (known [id %]))) unres))]
         (cond
+          ;; a module that does not unwind: the link refuses a function nothing defines, by name (833-2: a refusal, the module's
+          ;; class direct/unresolved, as LLVM's own link refuses it: lli's "Symbols not found")
+          (and (not eh) (seq ufns))
+          [:refused (str "direct/unresolved: the link: " (count ufns) " function" (when (> (count ufns) 1) "s")
+                         " that neither the module, the layer, musl nor ci's natives define (" (str/join " " (take 4 ufns))
+                         (when (> (count ufns) 4) " ...") ")") 0 back]
           ;; a name that is not C++'s runtime's (820's review, L1): the module is not `unit`, its names given
-          (and (seq unres) (not (:rt-libs ctx)) (seq (remove cxx-runtime-name? unres)))
+          (and eh (seq unres) (not (:rt-libs ctx)) (seq (remove cxx-runtime-name? unres)))
           (let [other (remove cxx-runtime-name? unres)]
             [:fail (str "the module unwinds and names what neither it, the layer, musl nor C++'s runtime defines (" (count other) ": "
                         (str/join " " (take 4 other)) (when (> (count other) 4) " ...") ")") n back])
-          (and (seq unres) (not (:rt-libs ctx)))
+          (and eh (seq unres) (not (:rt-libs ctx)))
           [:unit (str "the module unwinds and names C++'s runtime (" (count unres) ": " (str/join " " (take 4 unres))
                       (when (> (count unres) 4) " ...") "): its unit judged, its link and runs bin/core-kernel llvm --linked's") n back]
           :else
@@ -1852,7 +1879,8 @@
     bp))
 
 (defn run-module
-  "One module: [STATUS REASON BAR-PROBLEMS OPERATIONS]. STATUS :refused (REASON its class and message), :fail (the unit's
+  "One module: [STATUS REASON BAR-PROBLEMS OPERATIONS]. STATUS :refused (REASON its class and message: the emitter's, or the
+  link's direct/unresolved, a function nothing defines), :fail (the unit's
   judge, the link, CR2's judge), :unit (it unwinds and names C++'s runtime: its unit judged and its bar, not linked here),
   :pass (WORK/units/ID.frag.core, WORK/nodes/ID.nodes and ID.core written; the composed path's node program
   WORK/composed/ID.nodes). The direct side runs first and its program is let go before the composed side's is linked. ctx's
@@ -1902,7 +1930,9 @@
      :eh-layer-refs (into erefs (keep #(when (str/starts-with? % "__builtin_") (subs % 10)) erefs))
      :layer-defs (set (keys (unit-defs lforms)))
      :layer-refs (into lrefs (keep #(when (str/starts-with? % "__builtin_") (subs % 10)) lrefs))
-     :layer-keys (set (map :k (concat (:objs lf) (:fcands lf))))}))
+     :layer-keys (set (map :k (concat (:objs lf) (:fcands lf))))
+     ;; the functions a module may leave unresolved, by its record (after-tag 47, queue 833): #{[ID NAME]}
+     :unresolved-ok (set (for [[mid nm] (read-string (slurp (str root "/test/core/kernel/llvm-direct-unresolved.edn")))] [mid nm]))}))
 
 (defn direct
   "Each module of the list (lines ID PATH ...) through run-module on `threads` workers; WORK/direct.tsv: ID STATUS REASON BAR MS

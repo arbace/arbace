@@ -23,11 +23,11 @@ target triple = "x86_64-unknown-linux-gnu"
 %ti = type { ptr }
 @vt = private constant [5 x ptr] [ptr null, ptr null, ptr @ti_is_pointer, ptr null, ptr @ti_do_catch]
 @vtBase = private constant [5 x ptr] [ptr null, ptr null, ptr @ti_is_pointer, ptr null, ptr @ti_do_catch_base]
-@tiA = constant %ti { ptr @vt }
-@tiB = constant %ti { ptr @vt }
-@tiC = constant %ti { ptr @vt }
-@tiD = constant %ti { ptr @vt }
-@tiBase = constant %ti { ptr @vtBase }
+@ti.A = constant %ti { ptr @vt }
+@ti.B = constant %ti { ptr @vt }
+@ti.C = constant %ti { ptr @vt }
+@ti.D = constant %ti { ptr @vt }
+@ti.Base = constant %ti { ptr @vtBase }
 @caught = internal global ptr null
 @.terminate = private constant [10 x i8] c"terminate\00"
 
@@ -51,7 +51,7 @@ define internal zeroext i1 @ti_do_catch(ptr %t, ptr %thrown, ptr %pp, i32 %outer
 
 define internal zeroext i1 @ti_do_catch_base(ptr %t, ptr %thrown, ptr %pp, i32 %outer) nounwind {
   %eq = icmp eq ptr %t, %thrown
-  %isa = icmp eq ptr %thrown, @tiA
+  %isa = icmp eq ptr %thrown, @ti.A
   %r = or i1 %eq, %isa
   ret i1 %r
 }
@@ -129,10 +129,10 @@ define void @noop() {
 ; report NAME SEL: the selector's class (LLVM's: <0 a filter, 0 a cleanup, else the type's llvm.eh.typeid.for)
 define void @report(ptr %name, i32 %sel, i32 %v) nounwind {
 entry:
-  %ia = call i32 @llvm.eh.typeid.for.p0(ptr @tiA)
-  %ib = call i32 @llvm.eh.typeid.for.p0(ptr @tiB)
-  %ic = call i32 @llvm.eh.typeid.for.p0(ptr @tiC)
-  %ibase = call i32 @llvm.eh.typeid.for.p0(ptr @tiBase)
+  %ia = call i32 @llvm.eh.typeid.for.p0(ptr @ti.A)
+  %ib = call i32 @llvm.eh.typeid.for.p0(ptr @ti.B)
+  %ic = call i32 @llvm.eh.typeid.for.p0(ptr @ti.C)
+  %ibase = call i32 @llvm.eh.typeid.for.p0(ptr @ti.Base)
   %neg = icmp slt i32 %sel, 0
   %z = icmp eq i32 %sel, 0
   %a = icmp eq i32 %sel, %ia
@@ -167,11 +167,11 @@ define i32 @valof(ptr %x) nounwind {
 
 define void @f1() personality ptr @__gxx_personality_v0 {
 entry:
-  invoke void @thrower(ptr @tiA, i32 1) to label %ok unwind label %lp
+  invoke void @thrower(ptr @ti.A, i32 1) to label %ok unwind label %lp
 ok:
   ret void
 lp:
-  %p = landingpad { ptr, i32 } filter [1 x ptr] [ptr @tiB]
+  %p = landingpad { ptr, i32 } filter [1 x ptr] [ptr @ti.B]
   %s = extractvalue { ptr, i32 } %p, 1
   %x = extractvalue { ptr, i32 } %p, 0
   %v = call i32 @valof(ptr %x)
@@ -181,11 +181,11 @@ lp:
 
 define void @f2() personality ptr @__gxx_personality_v0 {
 entry:
-  invoke void @thrower(ptr @tiA, i32 2) to label %ok unwind label %lp
+  invoke void @thrower(ptr @ti.A, i32 2) to label %ok unwind label %lp
 ok:
   ret void
 lp:
-  %p = landingpad { ptr, i32 } cleanup filter [2 x ptr] [ptr @tiB, ptr @tiA]
+  %p = landingpad { ptr, i32 } cleanup filter [2 x ptr] [ptr @ti.B, ptr @ti.A]
   %s = extractvalue { ptr, i32 } %p, 1
   %x = extractvalue { ptr, i32 } %p, 0
   %v = call i32 @valof(ptr %x)
@@ -195,11 +195,11 @@ lp:
 
 define void @f3() personality ptr @__gxx_personality_v0 {
 entry:
-  invoke void @thrower(ptr @tiA, i32 3) to label %ok unwind label %lp
+  invoke void @thrower(ptr @ti.A, i32 3) to label %ok unwind label %lp
 ok:
   ret void
 lp:
-  %p = landingpad { ptr, i32 } filter [1 x ptr] [ptr @tiA] catch ptr @tiA
+  %p = landingpad { ptr, i32 } filter [1 x ptr] [ptr @ti.A] catch ptr @ti.A
   %s = extractvalue { ptr, i32 } %p, 1
   %x = extractvalue { ptr, i32 } %p, 0
   %v = call i32 @valof(ptr %x)
@@ -209,7 +209,7 @@ lp:
 
 define void @f4() personality ptr @__gxx_personality_v0 {
 entry:
-  invoke void @thrower(ptr @tiA, i32 4) to label %ok unwind label %lp
+  invoke void @thrower(ptr @ti.A, i32 4) to label %ok unwind label %lp
 ok:
   ret void
 lp:
@@ -224,11 +224,11 @@ lp:
 ; a catch that misses, then a filter that rejects (the filter after a catch)
 define void @f5() personality ptr @__gxx_personality_v0 {
 entry:
-  invoke void @thrower(ptr @tiA, i32 5) to label %ok unwind label %lp
+  invoke void @thrower(ptr @ti.A, i32 5) to label %ok unwind label %lp
 ok:
   ret void
 lp:
-  %p = landingpad { ptr, i32 } catch ptr @tiB filter [2 x ptr] [ptr @tiB, ptr @tiC]
+  %p = landingpad { ptr, i32 } catch ptr @ti.B filter [2 x ptr] [ptr @ti.B, ptr @ti.C]
   %s = extractvalue { ptr, i32 } %p, 1
   %x = extractvalue { ptr, i32 } %p, 0
   %v = call i32 @valof(ptr %x)
@@ -239,11 +239,11 @@ lp:
 ; a filter that admits A and no other clause, no cleanup: no match, the exception goes on to the caller
 define void @f6() personality ptr @__gxx_personality_v0 {
 entry:
-  invoke void @thrower(ptr @tiA, i32 6) to label %ok unwind label %lp
+  invoke void @thrower(ptr @ti.A, i32 6) to label %ok unwind label %lp
 ok:
   ret void
 lp:
-  %p = landingpad { ptr, i32 } filter [1 x ptr] [ptr @tiA]
+  %p = landingpad { ptr, i32 } filter [1 x ptr] [ptr @ti.A]
   %c = call i32 @puts(ptr @.wrong)
   ret void
 }

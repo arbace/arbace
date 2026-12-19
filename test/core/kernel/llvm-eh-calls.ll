@@ -27,11 +27,11 @@ target triple = "x86_64-unknown-linux-gnu"
 %ti = type { ptr }
 @vt = private constant [5 x ptr] [ptr null, ptr null, ptr @ti_is_pointer, ptr null, ptr @ti_do_catch]
 @vtBase = private constant [5 x ptr] [ptr null, ptr null, ptr @ti_is_pointer, ptr null, ptr @ti_do_catch_base]
-@tiA = constant %ti { ptr @vt }
-@tiB = constant %ti { ptr @vt }
-@tiC = constant %ti { ptr @vt }
-@tiD = constant %ti { ptr @vt }
-@tiBase = constant %ti { ptr @vtBase }
+@ti.A = constant %ti { ptr @vt }
+@ti.B = constant %ti { ptr @vt }
+@ti.C = constant %ti { ptr @vt }
+@ti.D = constant %ti { ptr @vt }
+@ti.Base = constant %ti { ptr @vtBase }
 @caught = internal global ptr null
 @.terminate = private constant [10 x i8] c"terminate\00"
 
@@ -55,7 +55,7 @@ define internal zeroext i1 @ti_do_catch(ptr %t, ptr %thrown, ptr %pp, i32 %outer
 
 define internal zeroext i1 @ti_do_catch_base(ptr %t, ptr %thrown, ptr %pp, i32 %outer) nounwind {
   %eq = icmp eq ptr %t, %thrown
-  %isa = icmp eq ptr %thrown, @tiA
+  %isa = icmp eq ptr %thrown, @ti.A
   %r = or i1 %eq, %isa
   ret i1 %r
 }
@@ -133,10 +133,10 @@ define void @noop() {
 ; report NAME SEL: the selector's class (LLVM's: <0 a filter, 0 a cleanup, else the type's llvm.eh.typeid.for)
 define void @report(ptr %name, i32 %sel, i32 %v) nounwind {
 entry:
-  %ia = call i32 @llvm.eh.typeid.for.p0(ptr @tiA)
-  %ib = call i32 @llvm.eh.typeid.for.p0(ptr @tiB)
-  %ic = call i32 @llvm.eh.typeid.for.p0(ptr @tiC)
-  %ibase = call i32 @llvm.eh.typeid.for.p0(ptr @tiBase)
+  %ia = call i32 @llvm.eh.typeid.for.p0(ptr @ti.A)
+  %ib = call i32 @llvm.eh.typeid.for.p0(ptr @ti.B)
+  %ic = call i32 @llvm.eh.typeid.for.p0(ptr @ti.C)
+  %ibase = call i32 @llvm.eh.typeid.for.p0(ptr @ti.Base)
   %neg = icmp slt i32 %sel, 0
   %z = icmp eq i32 %sel, 0
   %a = icmp eq i32 %sel, %ia
@@ -176,12 +176,12 @@ attributes #1 = { nounwind uwtable }
 
 ; nounwind by a group, but it throws (UB in LLVM; the protocol: no test after a call of it)
 define i32 @liar() #1 {
-  call void @thrower(ptr @tiA, i32 1)
+  call void @thrower(ptr @ti.A, i32 1)
   ret i32 7
 }
 
 define i32 @five() {
-  call void @thrower(ptr @tiA, i32 2)
+  call void @thrower(ptr @ti.A, i32 2)
   ret i32 5
 }
 
@@ -206,7 +206,7 @@ lp:
 
 define void @viafp(i32 %v) {
   %f = load ptr, ptr @fp
-  call void %f(ptr @tiA, i32 %v)
+  call void %f(ptr @ti.A, i32 %v)
   call void asm sideeffect "", ""()
   %w = call i32 @puts(ptr @.wrong)
   ret void
@@ -217,7 +217,7 @@ define void @raise(i32 %v) {
   %o = call ptr @__cxa_allocate_exception(i64 4)
   store i32 %v, ptr %o
   %h = getelementptr i8, ptr %o, i64 -112
-  store ptr @tiA, ptr %h
+  store ptr @ti.A, ptr %h
   %ue = getelementptr i8, ptr %o, i64 -32
   store i64 5138137972254386944, ptr %ue
   %r = call i32 @_Unwind_RaiseException(ptr %ue)
@@ -240,21 +240,21 @@ n1:
   %pn = call i32 @puts(ptr @.nn)
   call void @clear(i32 3)
   %f = load ptr, ptr @fp
-  invoke void %f(ptr @tiA, i32 4) to label %bad2 unwind label %lp1
+  invoke void %f(ptr @ti.A, i32 4) to label %bad2 unwind label %lp1
 lp1:
-  %p1 = landingpad { ptr, i32 } catch ptr @tiA
+  %p1 = landingpad { ptr, i32 } catch ptr @ti.A
   %x1 = extractvalue { ptr, i32 } %p1, 0
   %v1 = call i32 @valof(ptr %x1)
   %r1 = call i32 (ptr, ...) @printf(ptr @.ic, i32 %v1)
   invoke void @viafp(i32 5) to label %bad2 unwind label %lp2
 lp2:
-  %p2 = landingpad { ptr, i32 } catch ptr @tiA
+  %p2 = landingpad { ptr, i32 } catch ptr @ti.A
   %x2 = extractvalue { ptr, i32 } %p2, 0
   %v2 = call i32 @valof(ptr %x2)
   %r2 = call i32 (ptr, ...) @printf(ptr @.icc, i32 %v2)
   invoke void @raise(i32 6) to label %bad2 unwind label %lp3
 lp3:
-  %p3 = landingpad { ptr, i32 } catch ptr @tiA
+  %p3 = landingpad { ptr, i32 } catch ptr @ti.A
   %x3 = extractvalue { ptr, i32 } %p3, 0
   %v3 = call i32 @valof(ptr %x3)
   %r3 = call i32 (ptr, ...) @printf(ptr @.rc, i32 %v3)

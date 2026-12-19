@@ -20,8 +20,8 @@ target triple = "x86_64-unknown-linux-gnu"
 ; std::terminate, so a call of the raise whose flag is not tested prints "terminate" (status 3)
 %ti = type { ptr }
 @vt = private constant [5 x ptr] [ptr null, ptr null, ptr @ti_is_pointer, ptr null, ptr @ti_do_catch]
-@tiA = constant %ti { ptr @vt }
-@tiB = constant %ti { ptr @vt }
+@ti.A = constant %ti { ptr @vt }
+@ti.B = constant %ti { ptr @vt }
 @caught = internal global ptr null
 @.terminate = private constant [10 x i8] c"terminate\00"
 
@@ -117,15 +117,15 @@ entry:
 next:
   %r2 = phi i32 [ %r, %entry ]
   %c0 = call i32 (ptr, ...) @printf(ptr @.normal, i32 %r2)
-  invoke void @thrower(ptr @tiA, i32 7) to label %cont unwind label %lpad
+  invoke void @thrower(ptr @ti.A, i32 7) to label %cont unwind label %lpad
 cont:
   %c1 = call i32 @puts(ptr @.notreached)
   br label %done
 lpad:
   %from = phi i32 [ 1, %entry ], [ 2, %next ]
-  %p = landingpad { ptr, i32 } catch ptr @tiB catch ptr @tiA
+  %p = landingpad { ptr, i32 } catch ptr @ti.B catch ptr @ti.A
   %sel = extractvalue { ptr, i32 } %p, 1
-  %ida = call i32 @llvm.eh.typeid.for.p0(ptr @tiA)
+  %ida = call i32 @llvm.eh.typeid.for.p0(ptr @ti.A)
   %isa = icmp eq i32 %sel, %ida
   br i1 %isa, label %catchA, label %other
 catchA:

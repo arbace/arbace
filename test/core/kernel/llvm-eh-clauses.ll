@@ -25,11 +25,11 @@ target triple = "x86_64-unknown-linux-gnu"
 %ti = type { ptr }
 @vt = private constant [5 x ptr] [ptr null, ptr null, ptr @ti_is_pointer, ptr null, ptr @ti_do_catch]
 @vtBase = private constant [5 x ptr] [ptr null, ptr null, ptr @ti_is_pointer, ptr null, ptr @ti_do_catch_base]
-@tiA = constant %ti { ptr @vt }
-@tiB = constant %ti { ptr @vt }
-@tiC = constant %ti { ptr @vt }
-@tiD = constant %ti { ptr @vt }
-@tiBase = constant %ti { ptr @vtBase }
+@ti.A = constant %ti { ptr @vt }
+@ti.B = constant %ti { ptr @vt }
+@ti.C = constant %ti { ptr @vt }
+@ti.D = constant %ti { ptr @vt }
+@ti.Base = constant %ti { ptr @vtBase }
 @caught = internal global ptr null
 @.terminate = private constant [10 x i8] c"terminate\00"
 
@@ -53,7 +53,7 @@ define internal zeroext i1 @ti_do_catch(ptr %t, ptr %thrown, ptr %pp, i32 %outer
 
 define internal zeroext i1 @ti_do_catch_base(ptr %t, ptr %thrown, ptr %pp, i32 %outer) nounwind {
   %eq = icmp eq ptr %t, %thrown
-  %isa = icmp eq ptr %thrown, @tiA
+  %isa = icmp eq ptr %thrown, @ti.A
   %r = or i1 %eq, %isa
   ret i1 %r
 }
@@ -131,10 +131,10 @@ define void @noop() {
 ; report NAME SEL: the selector's class (LLVM's: <0 a filter, 0 a cleanup, else the type's llvm.eh.typeid.for)
 define void @report(ptr %name, i32 %sel, i32 %v) nounwind {
 entry:
-  %ia = call i32 @llvm.eh.typeid.for.p0(ptr @tiA)
-  %ib = call i32 @llvm.eh.typeid.for.p0(ptr @tiB)
-  %ic = call i32 @llvm.eh.typeid.for.p0(ptr @tiC)
-  %ibase = call i32 @llvm.eh.typeid.for.p0(ptr @tiBase)
+  %ia = call i32 @llvm.eh.typeid.for.p0(ptr @ti.A)
+  %ib = call i32 @llvm.eh.typeid.for.p0(ptr @ti.B)
+  %ic = call i32 @llvm.eh.typeid.for.p0(ptr @ti.C)
+  %ibase = call i32 @llvm.eh.typeid.for.p0(ptr @ti.Base)
   %neg = icmp slt i32 %sel, 0
   %z = icmp eq i32 %sel, 0
   %a = icmp eq i32 %sel, %ia
@@ -174,7 +174,7 @@ define i32 @valof(ptr %x) nounwind {
 
 ; asked first, before any landing pad names D: its number on first use
 define i32 @early() {
-  %d = call i32 @llvm.eh.typeid.for.p0(ptr @tiD)
+  %d = call i32 @llvm.eh.typeid.for.p0(ptr @ti.D)
   ret i32 %d
 }
 
@@ -184,7 +184,7 @@ entry:
 ok:
   ret void
 lp:
-  %p = landingpad { ptr, i32 } cleanup catch ptr @tiBase catch ptr @tiB catch ptr @tiC catch ptr @tiA
+  %p = landingpad { ptr, i32 } cleanup catch ptr @ti.Base catch ptr @ti.B catch ptr @ti.C catch ptr @ti.A
   %s = extractvalue { ptr, i32 } %p, 1
   %x = extractvalue { ptr, i32 } %p, 0
   %w = call i32 @valof(ptr %x)
@@ -198,7 +198,7 @@ entry:
 ok:
   ret void
 lp:
-  %p = landingpad { ptr, i32 } catch ptr @tiA catch ptr @tiBase
+  %p = landingpad { ptr, i32 } catch ptr @ti.A catch ptr @ti.Base
   %s = extractvalue { ptr, i32 } %p, 1
   %x = extractvalue { ptr, i32 } %p, 0
   %w = call i32 @valof(ptr %x)
@@ -212,7 +212,7 @@ entry:
 ok:
   ret void
 lp:
-  %p = landingpad { ptr, i32 } catch ptr @tiBase catch ptr @tiA
+  %p = landingpad { ptr, i32 } catch ptr @ti.Base catch ptr @ti.A
   %s = extractvalue { ptr, i32 } %p, 1
   %x = extractvalue { ptr, i32 } %p, 0
   %w = call i32 @valof(ptr %x)
@@ -222,11 +222,11 @@ lp:
 
 define void @g3() personality ptr @__gxx_personality_v0 {
 entry:
-  invoke void @thrower(ptr @tiD, i32 7) to label %ok unwind label %lp
+  invoke void @thrower(ptr @ti.D, i32 7) to label %ok unwind label %lp
 ok:
   ret void
 lp:
-  %p = landingpad { ptr, i32 } cleanup catch ptr @tiA catch ptr @tiB
+  %p = landingpad { ptr, i32 } cleanup catch ptr @ti.A catch ptr @ti.B
   %s = extractvalue { ptr, i32 } %p, 1
   %r = call i32 (ptr, ...) @printf(ptr @.cl, ptr @.f3n, i32 %s)
   resume { ptr, i32 } %p
@@ -252,17 +252,17 @@ define i32 @g1() {
 define i32 @main() personality ptr @__gxx_personality_v0 {
 entry:
   %e = call i32 @early()
-  call void @m(ptr @.nm, ptr @tiA, i32 1)
-  call void @m(ptr @.nmc, ptr @tiC, i32 2)
-  call void @m(ptr @.nmd, ptr @tiD, i32 3)
-  call void @mo(ptr @.no1, ptr @tiA, i32 4)
-  call void @mo2(ptr @.no2, ptr @tiA, i32 5)
+  call void @m(ptr @.nm, ptr @ti.A, i32 1)
+  call void @m(ptr @.nmc, ptr @ti.C, i32 2)
+  call void @m(ptr @.nmd, ptr @ti.D, i32 3)
+  call void @mo(ptr @.no1, ptr @ti.A, i32 4)
+  call void @mo2(ptr @.no2, ptr @ti.A, i32 5)
   %g = invoke i32 @g1() to label %no unwind label %lp
 no:
   %w = call i32 @puts(ptr @.wrong)
   br label %done
 lp:
-  %p = landingpad { ptr, i32 } catch ptr @tiB catch ptr @tiD
+  %p = landingpad { ptr, i32 } catch ptr @ti.B catch ptr @ti.D
   %s = extractvalue { ptr, i32 } %p, 1
   %isd = icmp eq i32 %s, %e
   %sn = select i1 %isd, ptr @.dn, ptr @.xn
