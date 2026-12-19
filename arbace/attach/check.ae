@@ -1644,13 +1644,27 @@
   "The crops read in process by design (arbace.attach/in-process; queue 793, CR10-CL1: Clojure), never silently skipped: every
   crop of test/crops/crops.edn attached (crop-sources) or there, none both; an attachment, a read (attached and
   in process), a key, a corpus and a server started for one each refused by name (:in-process, the message naming CR10-CL1), a
-  crop of neither refused as no crop; the REPL's reader reading Clojure in process."
+  crop of neither refused as no crop; the REPL's reader reading Clojure in process; the shell's own list refusing it too
+  (bin/core-kernel attach key clojure: exit 2, the by-design line alone, no tool started); crops.edn's three asm-* ids exactly,
+  before attach's one :asm (review 793, L2 and L3)."
   [^String root]
-  (let [;; the crops' ids, the three assembly crops (asm-amd64, asm-arm64, asm-riscv64) attach's one :asm
-        ids (set (for [{:keys [id]} (:crops (read-string (slurp (str root "/test/crops/crops.edn"))))]
-                   (if (str/starts-with? (name id) "asm-") :asm id)))
+  (let [;; the crops' ids, the three assembly crops (asm-amd64, asm-arm64, asm-riscv64) attach's one :asm: exactly those three
+        ;; before they are one (review 793, L2)
+        raw (set (map :id (:crops (read-string (slurp (str root "/test/crops/crops.edn"))))))
+        asm-ok (= #{:asm-amd64 :asm-arm64 :asm-riscv64} (set (filter #(str/starts-with? (name %) "asm-") raw)))
+        ids (set (for [id raw] (if (str/starts-with? (name id) "asm-") :asm id)))
         attached (set (keys at/crop-sources*)) inp (set (keys at/in-process))
-        table-ok (and (= ids (into attached inp)) (empty? (filter inp attached)))
+        table-ok (and asm-ok (= ids (into attached inp)) (empty? (filter inp attached)))
+        ;; the shell's own list (bin/lib/attach/program.bash's attach_crop_ok, review 793's L3): bin/core-kernel attach key clojure
+        ;; refused by design, exit 2, with ARBACE_HOST_EXE naming nothing, so that a refusal by a tool started (no key) shows
+        shell (let [pb (doto (ProcessBuilder. ^java.util.List ["bash" (str root "/bin/core-kernel") "attach" "key" "clojure"])
+                         (.redirectInput (java.io.File. "/dev/null")) (.redirectErrorStream true))
+                    _ (.put (.environment pb) "ARBACE_HOST_EXE" "/nonexistent/arbace")
+                    p (.start pb)
+                    o (String. (.readAllBytes (.getInputStream p)) "UTF-8")]
+                [(.waitFor p) (str/trim o)])
+        shell-ok (and (= 2 (first shell)) (str/starts-with? (second shell) "attach: clojure is read in the REPL's own process by design (CR10-CL1")
+                      (= 1 (count (str/split-lines (second shell)))))
         cl (fn [f] (try (f) [:value] (catch Throwable e [(:attach/class (ex-data e)) (.getMessage e)])))
         by-design? (fn [[c m]] (and (= :in-process c) (str/includes? (str m) "by design (CR10-CL1")))
         tries [["attach" #(at/attach :clojure)] ["read" #(at/read :clojure {:text "(a)"})] ["read-local" #(at/read-local :clojure {:text "(a)"})]
@@ -1668,12 +1682,14 @@
         foo (cl #(at/attach :nosuchcrop))
         forms (read-string (str "[" "(ns probe.x (:require [arbace.string :as s])) (defn f [x] `(g ~x)) #\"a+\" ::k" "]"))
         local-ok (and (= 4 (count forms)) (instance? java.util.regex.Pattern (nth forms 2)))]
-    [["clojure in process by design" (and table-ok (every? (comp by-design? second) got) server-ok (= :unknown-crop (first foo)) local-ok)
-      (str "test/crops/crops.edn's crops (" (count ids) " ids, the three assembly crops one): " (count attached) " attached, " (count inp) " in process by design ("
+    [["clojure in process by design" (and table-ok (every? (comp by-design? second) got) server-ok (= :unknown-crop (first foo)) local-ok shell-ok)
+      (str "test/crops/crops.edn's crops (" (count ids) " ids, the three assembly crops one" (when-not asm-ok ": NOT the three asm-* ids") "): "
+           (count attached) " attached, " (count inp) " in process by design ("
            (str/join ", " (map name (sort inp))) ")" (when-not table-ok " NOT each one or the other") "; "
            (str/join "; " (for [[nm r] got] (str nm (if (by-design? r) " refused by name" (str " NOT refused by design: " (pr-str r))))))
            "; the server: " (if server-ok (str "exit " st " before any hello, refused by name") (str "NOT refused: exit " st " " (pr-str (subs err 0 (min 200 (count err))))))
-           "; a crop of neither: " (pr-str (first foo)) "; the REPL's reader in process: " (if local-ok "4 forms, a regex pattern among them" "NOT read"))]]))
+           "; a crop of neither: " (pr-str (first foo)) "; the REPL's reader in process: " (if local-ok "4 forms, a regex pattern among them" "NOT read")
+           "; bin/core-kernel attach key clojure: " (if shell-ok "exit 2, refused by design, no tool started" (str "NOT: exit " (first shell) " " (pr-str (second shell)))))]]))
 
 (defn check [^String root]
   (let [rows (concat (samples root) (mapcat #(crop-rows root %) (keys crop-samples)) (controls) (in-process-rows root))
