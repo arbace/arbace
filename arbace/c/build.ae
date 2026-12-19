@@ -474,16 +474,55 @@
                 (java.math.BigDecimal. (.shiftLeft m (int k))))]
         (if neg (.negate x) x)))))
 
+(defn- q128-value
+  "The value of a q128 constant's hex text (binary128's bits: the sign, 15 exponent bits, a 112-bit fraction): an exact
+  BigDecimal, or a Double for an infinity or a NaN (814's second review, M2)."
+  [^String h]
+  (let [b (BigInteger. (subs h 2) 16)
+        f (.and b (.subtract (.shiftLeft BigInteger/ONE 112) BigInteger/ONE))
+        se (.intValue (.shiftRight b 112))
+        e (bit-and se 0x7fff)
+        neg (bit-test se 15)]
+    (if (= e 0x7fff)
+      (if (zero? (.signum f)) (if neg Double/NEGATIVE_INFINITY Double/POSITIVE_INFINITY) Double/NaN)
+      (let [m (if (zero? e) f (.setBit f 112))
+            k (- (max e 1) (+ 16383 112))
+            x (if (neg? k)
+                (.divide (java.math.BigDecimal. m) (java.math.BigDecimal. (.shiftLeft BigInteger/ONE (int (- k)))))
+                (java.math.BigDecimal. (.shiftLeft m (int k))))]
+        (if neg (.negate x) x)))))
+
+(defn- const-float
+  "A floating constant node's value: a double's (f), a q80's or q128's (w), through a conversion that keeps it exactly (a
+  double or a q80 widened, f2w and w2w to q128; a double rounded to float, r32); else nil."
+  [n]
+  (when (seq? n)
+    (let [[h a b c] n]
+      (cond (and (= 'f h) (integer? a)) (Double/longBitsToDouble (long a))
+            (and (= 'w h) (= "q80" a) (string? b)) (x87-value b)
+            (and (= 'w h) (= "q128" a) (string? b)) (q128-value b)
+            (and (= 'f2w h) (#{"q80" "q128"} a)) (let [v (const-float b)] (when (instance? Double v) v))
+            (and (= 'w2w h) (= "q128" a) (= "q80" b)) (const-float c)
+            (= 'r32 h) (let [v (const-float a)] (when (instance? Double v) (double (float (double v)))))
+            :else nil))))
+
+(def ^:dynamic *fix-bits*
+  "The width of the bit-field whose initializer is being converted (814's second review, L2): gcc converts it to the
+  field's narrow type (gcc/c/c-decl.cc:9727-9736; c-typeck.cc:12056, 12167), so static-fix saturates to that width."
+  nil)
+
 (defn- static-fix
   "A floating constant node x converted to the integer type t (not _Bool) as gcc folds a static initializer (queue 814,
   review 814's H1; chk/fix-val saturating: an implicit conversion, `static int s = 1e10;`, as a cast's), when the node is
-  built for static storage (at file scope, or a static object's initializer); else nil, the conversion's node."
+  built for static storage (at file scope, or a static object's initializer); else nil, the conversion's node. The constant's
+  value: a double's, a q80's or a q128's (814's second review, M2: q80's alone until then, `static int a = 1e10F128;`
+  wrapped), the decimal types' not decoded; a bit-field's to its width (*fix-bits*, L2)."
   [x t]
   (when (and (or (nil? *f*) *static-init*) (not= :bool (:k (under t))) (seq? (:n x)))
-    (let [[h a b] (:n x)
-          v (cond (and (= 'f h) (integer? a)) (Double/longBitsToDouble (long a))
-                  (and (= 'w h) (= "q80" a) (string? b)) (x87-value b))]
-      (when (some? v) (chk/fix-val v (under t) true)))))
+    (let [v (const-float (:n x))
+          ut (under t)]
+      (when (some? v)
+        (with-types (chk/fix-val v (if *fix-bits* {:k :bitint :n (long *fix-bits*) :u (not (second (chk/int-bits ut)))} ut) true))))))
 
 (defn conv
   "The node x converted to type t."
@@ -2468,7 +2507,9 @@
   (let [pl (if (:bits mm)
              (member-place {:mode :mem :a a} mm t)
              {:mode :mem :a a :t t})]
-    [(effect (place-store pl (conv (let [v (ex x)] (if (and (= :array (:k (unq (:t v)))) (not= :array (:k (unq t)))) (assoc v :k :i :t (chk/decay (unq (:t v)))) v)) (:t pl))))]))
+    [(effect (place-store pl (let [v (ex x) v (if (and (= :array (:k (unq (:t v)))) (not= :array (:k (unq t)))) (assoc v :k :i :t (chk/decay (unq (:t v)))) v)]
+                               ;; 814's second review, L2: a bit-field's static initializer saturated to its width
+                               (binding [*fix-bits* (:bits mm)] (conv v (:t pl))))))]))
 
 (defn- addr+ [a off] (if (zero? (long off)) a (list 'adds a '(i 1) (long off))))
 

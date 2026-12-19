@@ -5,7 +5,9 @@
    (gcc/fold-const.cc:2201-2276) saturates: a value past the type's range its bound, a NaN 0, a value in range truncated.
    An explicit cast and an implicit conversion alike, at file scope and in a block's static object. The expected values are
    read from gcc's source at its pin (gcc-15.2.0.tar.xz, test/c/corpora.edn's :gcc-15.2.0), not measured: gcc's run of this
-   program is owed to the oracle tier. Checks itself: a difference prints BAD and returns 1. */
+   program is owed to the oracle tier. Checks itself: a difference prints BAD and returns 1. 814's second review: a _Float128
+   constant's implicit conversion (M2: the builder decoded q80 constants alone, so it wrapped) and a bit-field's, saturated to
+   the field's width (L2: gcc converts to the field's narrow type, gcc/c/c-decl.cc:9727-9736, c-typeck.cc:12056 and 12167). */
 #include <stdio.h>
 static int bad;
 static void row(const char *what, long long got, long long want) {
@@ -38,6 +40,10 @@ static unsigned s_u_in = (unsigned)4294967295.5;
 static int s_impl = 1e10;
 static unsigned char s_impl_uc = 1000.0;
 static long long s_impl_ld = -1e19L;
+static int s_q_impl = 1e10F128;
+static int s_q_cast = (_Float128)1e10;
+static unsigned s_q_neg = -1.0F128;
+static struct { int a:3; unsigned b:4; int c:3; unsigned d:4; } s_bf = { 1e10, -1.0, -1e10, 1e10 };
 int main(void) {
   static int b_i = (int)1e10;
   static unsigned short b_us = 70000.0L;
@@ -63,6 +69,13 @@ int main(void) {
   row("int = 1e10", s_impl, 2147483647);
   row("unsigned char = 1000.0", s_impl_uc, 255);
   row("long long = -1e19L", s_impl_ld, -9223372036854775807ll - 1);
+  row("int = 1e10F128", s_q_impl, 2147483647);
+  row("int = (_Float128)1e10", s_q_cast, 2147483647);
+  urow("unsigned = -1.0F128", s_q_neg, 0);
+  row("int :3 = 1e10", s_bf.a, 3);
+  urow("unsigned :4 = -1.0", s_bf.b, 0);
+  row("int :3 = -1e10", s_bf.c, -4);
+  urow("unsigned :4 = 1e10", s_bf.d, 15);
   row("block static (int)1e10", b_i, 2147483647);
   row("block static unsigned short = 70000.0L", b_us, 65535);
   return bad ? 1 : 0;
