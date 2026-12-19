@@ -2664,11 +2664,19 @@ test/core/c2r-divergences.edn).
    (c) leave it refused. *Recommended and taken: (a).* Fixture test/core/kernel/c2r-va-pointer.c (refused c2r-va at
    6646f82b4, equal to ci now); control `va-ptr-copy` (va_arg through the pointer a clone's, the caller's list never
    advanced: the run differs).
+6. **818-D6, `__builtin_classify_type`.** The three programs long double freed (20040709-1, -2, -3) ask gcc's type class of
+   an operand. (a) The operand's C type, from the operation producing it, classed as ci's builder classes it (build.ae's
+   `__builtin_classify_type`: the type decayed, an enum its underlying integer's class 1, `_Bool` 4, a floating type 8, a
+   complex 9, a pointer 5, a structure 12, a union 13, anything else -1), the operand never evaluated (one with an effect
+   refused, not dropped); (b) the class from the operand's Rust type, which cannot tell `_Bool` from `unsigned char` (both
+   `u8`) nor an enum from its integer; (c) leave it not yet. *Recommended and taken: (a).* An enum's class may differ from
+   gcc's, which has an enumeral class of its own (gcc/typeclass.h): ci's answer, the oracle tier's gcc to show it. Fixture
+   test/core/kernel/c2r-classify.c (not yet at 2b7922ce3, equal to ci now); control `classify-bool` (`_Bool` an integer's 1).
 
 Round 14's counts (queue 818, from 720bd68e3): torture-execute's te10 148 → 150 of 154 (complex-6 and 20030914-1; left
 20020412-1 `c2r-vla`, bitfld-5 not yet, frame-address and va-arg-pack-1 `c2r-frame`); the mirror 91 → 96 of 100 (complex-6,
 conversion, ieee/inf-1, inf-2 and pr39228; left 20031003-1 both faulting, an out-of-range conversion, pr51447 `c2r-unraised`,
-pr64242 and pr84521 `c2r-setjmp`); c2r-sample 68 programs, 54 equal to ci → 74, 57 equal (the six fixtures, three refused by
-their reasons); torture-execute raised whole (1532 programs) ok 1376 → 1431, `c2r-wide` 60 → 2, not yet 61 → 64
-(20040709-1, -2, -3: `__builtin_classify_type`), `c2r-va` 5 → 6 (stdarg-1 and -2 in from `c2r-wide`, pr64979 out), each of
-the 57 programs that moved to translated judged equal to ci's run.
+pr64242 and pr84521 `c2r-setjmp`); c2r-sample 68 programs, 54 equal to ci → 75, 58 equal (the seven fixtures, three refused
+by their reasons); torture-execute raised whole (1532 programs) ok 1376 → 1434, `c2r-wide` 60 → 2 (pr80692's `_Decimal64`,
+990413-2's shimmed `sqrtl`), not yet 61 → 61, `c2r-va` 5 → 6 (stdarg-1 and -2 in from `c2r-wide`, pr64979 out), `c2r-vla` 8
+→ 8, error 2 → 1 (921017-1 translated), each of the 60 programs that moved to translated judged equal to ci's run.

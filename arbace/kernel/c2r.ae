@@ -151,6 +151,7 @@
 (def ^:dynamic *f* nil)   ; the function's (an atom): :names {place-value sym} :mut #{place-value} :n :labels :used #{label} :unsafe
 (def ^:dynamic *uses* nil) ; value -> number of uses (HashMap), over the function
 (def ^:dynamic *cons* nil) ; value -> [[consumer-op-name operand-position] ...], over the function
+(def ^:dynamic *prod* nil) ; value -> the operation producing it, over the function (818: __builtin_classify_type's C type)
 ;; C2R_FAULT=NAME plants one fault in the raiser, read once: the controls of bin/core-kernel c2r-controls, each raised into
 ;; test/core/kernel/c2r-controls.c and refused by the judge it names (bin/lib/core/c2r's c2r_faults)
 (def ^:private fault (System/getenv "C2R_FAULT"))
@@ -2070,6 +2071,23 @@
       ;; K3-S4 (K3-D4 (a)): the checker's fold, 1 only for an operand that is an integer constant expression in C (its
       ;; :value; ci's builder the same), else 0, the operand never evaluated; where gcc's inlining folds an inlined argument
       ;; to 1 (KDS R8) the answer is 0 (§15.12). C2R_FAULT constant-p-zero: always 0 (gcc's -O0 answer, D4 (b))
+      ;; 818-D6: gcc's type class of the operand's C type, as ci's builder answers it (build.ae's __builtin_classify_type: the
+      ;; type decayed, an enum its underlying type), the operand never evaluated (one with an effect refused, not dropped).
+      ;; C2R_FAULT classify-bool: _Bool an integer's 1 (818-D6)
+      "__builtin_classify_type"
+      (let [a (first (operands op))
+            o (or (get *prod* a) (machine! :builtin "__builtin_classify_type of an operand of no operation"))
+            _ (when (some :fx args) (machine! :builtin "__builtin_classify_type of an operand with an effect"))
+            t (ct (:c.type (attrs o)))
+            t (if (#{:array :fn} (:k t)) {:k :ptr} t)
+            t (if (= :enum (:k t)) (let [[_ rec] (rec-of t)] (ct (or (:under rec) {:k :uint}))) t)]
+        (lit (case (:k t)
+               :void 0
+               :bool (if (fault? "classify-bool") 1 4)
+               (:char :schar :uchar :short :ushort :int :uint :long :ulong :llong :ullong :int128 :uint128) 1
+               :bitint 18 :ptr 5 (:float :double :ldouble :float32 :float64) 8 :complex 9 :struct 12 :union 13
+               -1)
+             'i32))
       "__builtin_constant_p"
       (let [v (:value (attrs op))] (lit (if (and (number? v) (not (fault? "constant-p-zero"))) (long v) 0) 'i32))
       ;; ci's builder's answer (FORTIFY off: gcc's "unknown", KDS §4.7): (size_t)-1 for the maximum's types 0 and 1, 0 for
@@ -3437,6 +3455,11 @@
       (.put m v (conj (or (.get m v) []) [(oname o) i])))
     (into {} m)))
 
+(defn- producers [op]
+  (let [m (HashMap.)]
+    (doseq [[_ o] (k/all-ops [op]) v (results o)] (.put m v o))
+    (into {} m)))
+
 (defn- function-uses ^HashMap [op]
   (let [m (HashMap.)]
     (doseq [[_ o] (k/all-ops [op]) v (operands o)]
@@ -3523,6 +3546,7 @@
                             dispatch (merge {:dispatch true :dcases {} :dnames #{'st}} (d-plan op))))
                 *uses* (function-uses op)
                 *cons* (consumers op)
+                *prod* (producers op)
                 *env* (atom {})
                 *frames* []]
         (let [ops (body-ops op)
@@ -3770,6 +3794,7 @@
                (binding [*f* (atom {:names {} :mut #{} :n 0 :labels 0 :used #{} :unsafe 0 :raw 0 :decls {} :callees #{} :slocals #{} :folds (fold-heads v)})
                          *uses* (function-uses v)
                          *cons* (consumers v)
+                         *prod* (producers v)
                          *env* (atom {})
                          *frames* []]
                  (let [[stmts x] (value-of-region (first (regions v)))]
