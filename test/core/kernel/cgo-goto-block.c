@@ -2,9 +2,9 @@
    run must equal ci's. Go's goto cannot enter a block; C's can. The census's next machine class over C's torture lists after
    the frame builtins (:goto-into-block, 17 functions, 16 by it alone). The raiser opens each if's or plain block between the
    label and the innermost statement list enclosing both into that list (cgo.ae's flatten-into-blocks): `if (e) A else B` as
-   `if !e { goto else }`, A, `goto end`, `else:`, B, `end:`. A loop's body or a switch's case on the way stays machine
-   (into_loop). The torture tests' shapes: 20030909-1 (into else blocks), pr17078-1 (into if (0)'s body), pr43269 (back into an
-   if's body from a loop), vla-dealloc-1. Machine before 822 (census :goto-into-block), plain after but into_loop.
+   `if !e { goto else }`, A, `goto end`, `else:`, B, `end:`. A switch's block on the way stays machine (into_switch; a loop's
+   body, cgo-goto-loop.c, CR4b-Q21). The torture tests' shapes: 20030909-1 (into else blocks), pr17078-1 (into if (0)'s body),
+   pr43269 (back into an if's body from a loop). Machine before 822 (census :goto-into-block), plain after but into_switch.
    The raiser's fault open-else (cgo-controls: the opened then falling into its else) breaks it. */
 #include <stdio.h>
 
@@ -98,15 +98,19 @@ static int in_loop_body(int n) {
   return s;
 }
 
-/* into a loop's body: stays machine */
-static int into_loop(int n) {
+/* into a switch's block: stays machine */
+static int into_switch(int n) {
   int s = 0;
-  goto mid;
-  while (n > 0) {
+  if (n > 5)
+    goto mid;
+  switch (n) {
+  case 1:
     s += 1;
   mid:
     s += 10;
-    n--;
+    break;
+  default:
+    s += 100;
   }
   return s;
 }
@@ -115,6 +119,6 @@ int main(void) {
   printf("into_else %d %d\n", into_else(1, 1), into_else(1, 2));
   printf("into_dead %d back_in %d %d\n", into_dead(), back_in(0), back_in(1));
   printf("into_plain %d %d %d %d trace %d\n", into_plain(0), into_plain(4), into_plain(6), into_plain(2), trace);
-  printf("in_loop_body %d into_loop %d\n", in_loop_body(5), into_loop(3));
+  printf("in_loop_body %d into_switch %d %d %d\n", in_loop_body(5), into_switch(1), into_switch(2), into_switch(7));
   return 0;
 }

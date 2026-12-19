@@ -194,20 +194,25 @@
 (defn- goto-into-block?
   "A cf.br whose label stands in a C block not enclosing the jump that the raiser cannot open (Go's goto cannot enter a block;
   the raiser hoists every declaration and splices let scopes, so only a real C block counts: §14.4). Since queue 822
-  (CR4b-Q20 (a)) an if's branch or a plain block is opened into the list enclosing both (cgo's flatten-into-blocks): only a
-  loop's body, a switch's, a statement expression's or another region on the way is the cause."
+  (CR4b-Q20 (a)) an if's branch or a plain block is opened into the list enclosing both (cgo's flatten-into-blocks), and a
+  loop whose init declares nothing (CR4b-Q21 (a)): only a switch's block, a statement expression's, such a loop's or another
+  region on the way is the cause."
   [ops]
-  (let [openable #{"scf.if" "scf.scope"}
+  (let [;; a loop opens too (CR4b-Q21 (a)) unless its init declares (a Go for's own variable)
+        openable? (fn [p] (or (#{"scf.if" "scf.scope"} (oname p))
+                              (and (= "scf.for" (oname p))
+                                   (not (some (fn [b] (and (seq? b) (some #(and (k/op? %) (= "place.local" (oname %))) (k/block-ops b))))
+                                              (rest (first (regions p))))))))
         labels (into {} (for [[o ps bs] ops :when (= "cf.label" (oname o))]
                           [(second (un (:c.form (attrs o))))
                            (vec (for [[p b] (map vector ps bs) :when (not (and (= "scf.scope" (oname p)) (= 'let (un (:c.head (attrs p))))))]
-                                  [(oname p) b]))]))]
+                                  [p b]))]))]
     (boolean (some (fn [[o ps bs]]
                      (and (= "cf.br" (oname o))
                           (let [lbs (get labels (second (un (:c.form (attrs o)))))
                                 jb (set (c-blocks ps bs))]
                             (or (nil? lbs)
-                                (some (fn [[pn b]] (and (not (jb b)) (not (openable pn)) (not= "unit.defn" pn))) lbs)))))
+                                (some (fn [[p b]] (and (not (jb b)) (not (openable? p)) (not= "unit.defn" (oname p)))) lbs)))))
                    ops))))
 
 (defn- jump-out-of-stmt-expr? [ops]

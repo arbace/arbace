@@ -51,7 +51,8 @@
 ;; conv-narrow: an integer conversion to a narrower type left out; static-crt: a Go-variable static read from crt's copy;
 ;; (queue 822, test/core/kernel/cgo-frame.c) alloca-size: alloca's operand left out (0 bytes); frame-address: a frame's address
 ;; 0; return-address: a return address 1 (ci's is 0); (test/core/kernel/cgo-goto-block.c) open-else: an if opened for a goto into
-;; its block falls from its then into its else.
+;; its block falls from its then into its else; (test/core/kernel/cgo-goto-loop.c) open-loop: a loop opened for a goto into its
+;; body keeps its breaks (Go's own: of no loop then).
 (def ^:private fault (System/getenv "CGO_FAULT"))
 (defn- fault? [nm] (= fault nm))
 
@@ -2208,7 +2209,46 @@
                        skip? (not (or (jumps? as) (fault? "open-else")))]
                    (vec (concat [(list 'when (neg e) (list 'goto els))] as (when skip? [(list 'goto end)])
                                 [(list 'label els)] (stmts-of b) (when skip? [(list 'label end)]))))
-                 :else (machine! "a goto into a block (a loop's or a switch's)")))]
+                 ;; a loop (queue 822, CR4b-Q21 (a)): `for init; c; step { S }` as init, `top: if !c { goto brk }`, S (its own
+                 ;; breaks `goto brk`, its continues `goto cont`), `cont: step`, `goto top`, `brk:`; a while's the same, a
+                 ;; do-while's its while true's
+                 (and (seq? c) (#{'for 'while} (first c)))
+                 (let [[iv cnd step body] (if (= 'for (first c))
+                                            (let [[_ iv cnd step & body] c] [iv cnd step body])
+                                            (let [[_ cnd & body] c] [[] cnd '_ body]))
+                       _ (when (and (seq iv) (not (and (= 1 (count iv)) (seq? (first iv)))))
+                           (machine! "a goto into a loop that declares its variable"))
+                       top (keyword (str (fresh-name "top")))
+                       cont (keyword (str (fresh-name "cont")))
+                       brk (keyword (str (fresh-name "brk")))
+                       used (atom #{})
+                       own (fn own [x]
+                             (cond
+                               (not (seq? x)) x
+                               (and (= '(break) x) (not (fault? "open-loop"))) (do (swap! used conj brk) (list 'goto brk))
+                               (= '(continue) x) (do (swap! used conj cont) (list 'goto cont))
+                               ;; a nested loop's break and continue are its own; a switch's break is its own
+                               (#{'for 'while} (first x)) x
+                               (= 'switch (first x)) (let [kont (fn kont [y]
+                                                                    (cond (not (seq? y)) y
+                                                                          (= '(continue) y) (do (swap! used conj cont) (list 'goto cont))
+                                                                          (#{'for 'while} (first y)) y
+                                                                          :else (with-meta (apply list (map kont y)) (meta y))))]
+                                                       (with-meta (apply list (map kont x)) (meta x)))
+                               :else (with-meta (apply list (map own x)) (meta x))))
+                       ss (mapv own body)
+                       test? (not (or (= '_ cnd) (true? cnd)))]
+                   (vec (concat (vec iv)
+                                [(list 'label top)]
+                                (when test? [(list 'when (neg cnd) (list 'goto brk))])
+                                ss
+                                ;; the step and the jump back, unless the body ends in a jump and no continue reaches them
+                                (when (or (@used cont) (not (jumps? ss)))
+                                  (concat (when (@used cont) [(list 'label cont)])
+                                          (when (not= '_ step) [step])
+                                          [(list 'goto top)]))
+                                (when (or test? (@used brk)) [(list 'label brk)]))))
+                 :else (machine! "a goto into a block (a switch's)")))]
     (loop [body body n 0]
       (when (> n 200) (machine! "a goto into a block: too many blocks to open"))
       (let [labels (HashMap.) gotos (java.util.ArrayList.)]
