@@ -89,6 +89,10 @@ These are the user's rules that still govern the work, beyond what CLAUDE.md sta
 - **Gates.** No `bin/gate` without the user's word, but for the milestone gates the user decided. A consolidation gate never holds
   main: pass or fail, main fast-forwards and the faults are fixed in the next cycle. Day merges go to next or to an integration
   branch first.
+- **The pre-flight** (F4-3 (a), the user, 2026-12-18): before any clean run, and after every merge of a line, run every essential
+  step that needs no build: makefile, markers, claude-md, records-check, provenance, caches-table, reap, crops-score (`--judge
+  --strict`), repr-java-closure, jrt-derive and arm64-host (about a minute). GG5's fourth run lost a step to a stale provenance hash
+  that the 11-second provenance step would have shown before it started.
 - **No redundant or unnecessary tests** (the user, many times; last 2026-12-14): before a run, ask what it proves that a planned run does
   not.
 - **Runs by hand** go through a cgroup with a memory and a process limit (since 2026-12-14, after a sample started itself without end).
