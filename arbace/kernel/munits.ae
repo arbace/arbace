@@ -68,19 +68,29 @@
   only places c2j's class names, and so their counters, stand (queue 763, review 757 H1)."
   #{:class :member :desc})
 
-;; a counter of c2j's class names: in a segment after a $ (ns$name$fn__N, ns$name$local__N, ...), each __N that ends the
-;; segment or is followed by __: the compiler's own (fn__N) and a gensym's the segment is named by (defprotocol's method
-;; builder, ns$fn__N$G__M__K: G__M is gensym's, RT's nextID as the compiler's are; CR6-P29, queue 806); and the reader's gensym
-;; of a syntax-quote, NAME__N__auto__ (a macro's quoted forms in a :datum's text)
+;; a counter of c2j's class names: in a segment after a $ (ns$name$fn__N, ns$name$local__N, ...), the shapes RT makes and
+;; no other (review 806 M1: a user's h__3 in ns$g$h__3__6118 is none): a __N that ends the segment (the compiler's fn__N,
+;; NAME__N), a gensym's G__N that starts it (defprotocol's method builder, ns$fn__N$G__M__K: G__M is gensym's, RT's nextID
+;; as the compiler's are; CR6-P29, queue 806), the reader's gensym of a syntax-quote NAME__N__auto__; and in a :datum's text
+;; (a macro's quoted forms) the reader's gensyms
 (def ^:private cre #"\$[^$/;]*")
-(def ^:private sre #"__(0|[1-9][0-9]*)(?=$|__)")
+(def ^:private sre #"^(\$G)__(0|[1-9][0-9]*)|__(0|[1-9][0-9]*)__auto__|__(0|[1-9][0-9]*)$")
 (def ^:private gre #"__(0|[1-9][0-9]*)__auto__")
 
-(defn- class-counters "The counters of a class name's segments (cre, sre)." [^String s]
-  (for [seg (re-seq cre s) [_ n] (re-seq sre seg)] (Long/parseLong n)))
+;; the counters' two families, each with its own base (review 806 M2): :classes, what the compiler numbers as it compiles a
+;; unit (fn__N, NAME__N, G__N), and :gensyms, what the reader numbered as it read the unit's source (NAME__N__auto__); a
+;; unit's two are numbered at two times, so that what a process does between its reading and its compiling moves one and
+;; not the other
 
-(defn- shift-class "A class name with every counter of its segments made N+d." ^String [^String s ^long d]
-  (str/replace s cre (fn [seg] (str/replace seg sre (fn [[_ n]] (str "__" (+ (Long/parseLong n) d)))))))
+(defn- class-counters "The counters of a class name's segments (cre, sre): [FAMILY N] each." [^String s]
+  (for [seg (re-seq cre s) [_ _ g a f] (re-seq sre seg)]
+    (if a [:gensyms (Long/parseLong a)] [:classes (Long/parseLong (or g f))])))
+
+(defn- shift-class "A class name with every counter of its segments made N+(d FAMILY)." ^String [^String s d]
+  (str/replace s cre (fn [seg] (str/replace seg sre (fn [[_ p g a f]]
+                                                      (cond p (str p "__" (+ (Long/parseLong g) (long (d :classes))))
+                                                            a (str "__" (+ (Long/parseLong a) (long (d :gensyms))) "__auto__")
+                                                            :else (str "__" (+ (Long/parseLong f) (long (d :classes))))))))))
 
 (defn- walk-counters
   "forms with f applied to every string that may hold a process counter, (f RE TEXT): a string of class-keys with cre, a
@@ -95,24 +105,26 @@
         (set? x) (into #{} (map #(walk-counters f %) x))
         :else x))
 
-(defn- counters-of "The counters of a string walk-counters gives: a class name's (cre), a :datum's gensyms' (gre)." [re ^String s]
-  (if (= re cre) (class-counters s) (map #(Long/parseLong (nth % 1)) (re-seq gre s))))
+(defn- counters-of "The counters of a string walk-counters gives, [FAMILY N] each: a class name's (cre), a :datum's gensyms' (gre)." [re ^String s]
+  (if (= re cre) (class-counters s) (map #(vector :gensyms (Long/parseLong (nth % 1))) (re-seq gre s))))
 
 (defn class-base
-  "The least N of the process counters in forms (CR6-P17): c2j's class names' __N (class-keys) and the reader's gensyms'
-  NAME__N__auto__ (a :datum's text), both RT's nextID; nil when none."
+  "The least N of each family of process counters in forms (CR6-P17, review 806 M2): {:classes C :gensyms G}, c2j's class
+  names' counters (class-keys) the compiler's and the reader's, a :datum's text's the reader's, both RT's nextID; a family
+  with none left out; nil when none."
   [forms]
-  (let [m (volatile! nil)]
-    (walk-counters (fn [re s] (doseq [n (counters-of re s)] (vswap! m #(if % (min (long %) (long n)) n))) s) forms)
-    @m))
+  (let [m (volatile! {})]
+    (walk-counters (fn [re s] (doseq [[fam n] (counters-of re s)] (vswap! m update fam #(if % (min (long %) (long n)) n))) s) forms)
+    (not-empty @m)))
 
-(defn shift-classes "forms with every process counter class-base reads made N+d." [forms ^long d]
-  (if (zero? d)
-    forms
-    (walk-counters (fn [re s] (if (= re cre)
-                                (shift-class s d)
-                                (str/replace s gre (fn [x] (str "__" (+ (Long/parseLong (nth x 1)) d) "__auto__")))))
-                   forms)))
+(defn shift-classes "forms with every process counter class-base reads made N+(d FAMILY), d a map (a family missing: 0)." [forms d]
+  (let [d {:classes (long (get d :classes 0)) :gensyms (long (get d :gensyms 0))}]
+    (if (every? zero? (vals d))
+      forms
+      (walk-counters (fn [re s] (if (= re cre)
+                                  (shift-class s d)
+                                  (str/replace s gre (fn [x] (str "__" (+ (Long/parseLong (nth x 1)) (long (d :gensyms))) "__auto__")))))
+                     forms))))
 
 (defn- long? [x] (instance? Long x))
 
@@ -345,7 +357,8 @@
 
 (def counters-name
   "The name of the unit that holds the bases of a program's process counters (CR6-P25; review 757 M3): its one operation, a
-  unit.link, has :classes [[NAME C] ...], each unit's least counter (class-base). The link holds none, so that its key is the program's,
+  unit.link, has :classes [[NAME C] ...] and :gensyms [[NAME G] ...] (the second when a unit holds the reader's), each unit's
+  least counter of the family (class-base; review 806 M2). The link holds none, so that its key is the program's,
   not the process's: a lowering numbers on from wherever its process stands, and what the process loads between two of
   a program's forms numbers too, so no base relative to the program's least is the program's alone."
   [:counters])
@@ -376,7 +389,8 @@
   [[RNAME RBASE] ...]] (a shell, the operation without its :regions, and its regions' units; an operation of region-ops
   without :regions is a unit, [NAME BASE]) or [NAME BASE [[SNAME SBASE] ...] :slices]; and, when a unit of a crop of
   counter-crops holds a process counter, :counters counters-name, the unit (the units' last) of one (op [] unit.link []
-  :attrs {:classes [[NAME C] ...]} :id 1), each such unit's least counter (class-base, CR6-P17, CR6-P25)."
+  :attrs {:classes [[NAME C] ...] :gensyms [[NAME G] ...]} :id 1), each such unit's least counter of each family (class-base,
+  CR6-P17, CR6-P25; review 806 M2)."
   [{:keys [header forms]}]
   (let [crop (:crop (:source header))
         defs (vec (remove k/op? forms))
@@ -386,9 +400,9 @@
         mk (fn [nm op]
              (let [[op pb] (path-out op)
                    vb (value-base op) cb (when counted (class-base op)) lb (line-base crop op)
-                   op1 (cond-> (shift-values op (- vb)) cb (shift-classes (- (long cb))) lb (as-> o (map-lines crop o #(- (long %) (long lb)))))
+                   op1 (cond-> (shift-values op (- vb)) cb (shift-classes (update-vals cb -)) lb (as-> o (map-lines crop o #(- (long %) (long lb)))))
                    [op2 nid] (renumber op1)]
-               [(cond-> {} (pos? vb) (assoc :values vb) cb (assoc :classes cb) lb (assoc :lines lb) pb (assoc :path pb))
+               [(cond-> {} (pos? vb) (assoc :values vb) cb (merge cb) lb (assoc :lines lb) pb (assoc :path pb))
                 {:header {:next-id nid :source {:crop crop :unit nm}} :forms (conj (aliases-for defs op2) op2)}]))
         shell-of (fn [op] (apply list (concat (take 4 op) (mapcat identity (remove #(= :regions (first %)) (k/op-pairs op))))))
         made (mapv (fn [nm op]
@@ -418,12 +432,13 @@
         entries (mapv (fn [x] (if (k/op? x) (:entry (nth made (vswap! oi inc))) [:form (vswap! di inc)])) forms)
         ;; the process counters' bases out of the link, in a unit of their own (CR6-P25): the link the program's alone
         cbs (vec (keep (fn [[nm b]] (when-let [c (:classes b)] [nm c])) (entry-named-bases entries)))
-        entries (map-entry-bases entries #(dissoc % :classes))]
+        gbs (vec (keep (fn [[nm b]] (when-let [g (:gensyms b)] [nm g])) (entry-named-bases entries)))
+        entries (map-entry-bases entries #(dissoc % :classes :gensyms))]
     {:units (cond-> (vec (mapcat :units made))
-              (seq cbs) (conj {:header {:next-id 2 :source {:crop crop :unit counters-name}}
-                               :forms [(kc/mk-op [] 'unit.link [] :attrs {:classes cbs} :id 1)]}))
+              (or (seq cbs) (seq gbs)) (conj {:header {:next-id 2 :source {:crop crop :unit counters-name}}
+                                              :forms [(kc/mk-op [] 'unit.link [] :attrs (cond-> {:classes cbs} (seq gbs) (assoc :gensyms gbs)) :id 1)]}))
      :link {:header {:next-id 2 :source {:crop crop :link (source-label header)}}
-            :forms (conj defs (kc/mk-op [] 'unit.link [] :attrs (cond-> {:header (dissoc header :next-id) :units entries} (seq cbs) (assoc :counters counters-name)) :id 1))}}))
+            :forms (conj defs (kc/mk-op [] 'unit.link [] :attrs (cond-> {:header (dissoc header :next-id) :units entries} (or (seq cbs) (seq gbs)) (assoc :counters counters-name)) :id 1))}}))
 
 (defn- body-op "A unit's operation: its last form, after the alias definitions it uses." [u]
   (let [op (peek (vec (:forms u)))] (when-not (k/op? op) (refuse "link: unit " (k/pr-data (:unit (:source (:header u)))) " holds no operation")) op))
@@ -443,18 +458,23 @@
             (refuse "link: the link names " (k/pr-data d) " twice"))
         named (set all-named)
         _ (when-let [m (first (remove named (keys by)))] (refuse "link: unit " (k/pr-data m) " is not in the link"))
-        cmap (when counters
-               (let [cs (:classes (attrs-of (body-op (get-u counters))))]
-                 (when-not (and (vector? cs) (every? #(and (vector? %) (= 2 (count %)) (integer? (second %)) (not (neg? (long (second %))))) cs))
-                   (refuse "link: the counters' unit holds no :classes [[NAME C] ...]"))
-                 (when-let [m (first (remove named (map first cs)))] (refuse "link: the counters name " (k/pr-data m) ", which the link does not"))
-                 (into {} cs)))
+        cmaps (when counters
+                (let [at (attrs-of (body-op (get-u counters)))
+                      bases (fn [kk req]
+                              (let [cs (get at kk)]
+                                (when-not (or (and (nil? cs) (not req))
+                                              (and (vector? cs) (every? #(and (vector? %) (= 2 (count %)) (integer? (second %)) (not (neg? (long (second %))))) cs)))
+                                  (refuse "link: the counters' unit holds no " kk " [[NAME C] ...]"))
+                                (when-let [m (first (remove named (map first cs)))] (refuse "link: the counters name " (k/pr-data m) ", which the link does not"))
+                                (into {} cs)))]
+                  {:classes (bases :classes true) :gensyms (bases :gensyms false)}))
         cur (volatile! 1)
         crop (:crop (:source header))
         place (fn [u b ^long skip]
-                (let [{vb :values cb :classes lb :lines pb :path} b
-                      cb (or cb (get cmap (:unit (:source (:header u)))))
-                      op (cond-> (shift-values (body-op u) (long (or vb 0))) cb (shift-classes cb) lb (as-> o (map-lines crop o #(+ (long %) (long lb))))
+                (let [{vb :values lb :lines pb :path} b
+                      nm (:unit (:source (:header u)))
+                      cb (into {} (for [fam [:classes :gensyms] :let [c (or (get b fam) (get-in cmaps [fam nm]))] :when c] [fam c]))
+                      op (cond-> (shift-values (body-op u) (long (or vb 0))) (seq cb) (shift-classes cb) lb (as-> o (map-lines crop o #(+ (long %) (long lb))))
                            pb (path-in pb))
                       base @cur
                       op (walk-op op #(+ base (long %) -1 (- skip)))]
@@ -796,6 +816,19 @@
             (add! [:control "counters-relowered" (and (empty? mv) kept (not= (k/print-unit u1) (k/print-unit u2)))
                    (str (count ka) " units lowered twice (the program's text " (if (= (k/print-unit u1) (k/print-unit u2)) "the same" "other")
                         "): " (count mv) " moved " (pr-str mv) "; \"tag__1\" " (if kept "kept" "rewritten"))]))))
+      ;; the same for arbace.test (review 806 M2): its assert-expr methods each hold the reader's gensyms (e__N__auto__, numbered
+      ;; when the namespace was read) and the compiler's classes (fn__N, numbered as it lowers), 300 fns evaluated between
+      (let [low #(second (first (lower-input root "clojure" "arbace.test" root nil)))
+            u1 (low)
+            _ (dotimes [i 300] (eval (list 'fn [] (list 'inc i))))
+            u2 (low)]
+        (if (or (vector? u1) (vector? u2))
+          (add! [:control "counters-arbace-test" false (str "not lowered: " (pr-str (if (vector? u1) u1 u2)))])
+          (let [ka (dissoc (unit-keys reg u1) counters-name) kb (dissoc (unit-keys reg u2) counters-name)
+                mv (vec (sort-by pr-str (for [n (into (set (keys ka)) (keys kb)) :when (not= (get ka n) (get kb n))] n)))]
+            (add! [:control "counters-arbace-test" (and (empty? mv) (not= (k/print-unit u1) (k/print-unit u2)))
+                   (str (count ka) " units lowered twice (the program's text " (if (= (k/print-unit u1) (k/print-unit u2)) "the same" "other")
+                        "): " (count mv) " moved " (pr-str mv))]))))
       ;; a stg/data edited (CR6-P27; review 757 M5): its constructor made strict, the shell and every binding that builds or
       ;; matches it move (each holds the :data it names), no other
       (let [hp (str root "/test/core/kernel/haskell_sample.stg.ae")
