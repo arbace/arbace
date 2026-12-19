@@ -50,6 +50,7 @@
     ^{:tag int :doc "NEntry is the native entry's offset (a native call's callee starts there, BACKEND-PILOT.md §15), -1 for none.\n"} NEntry
     ^{:tag int :doc "NF is the float slots of a natively called frame (queue 692: after its integer slots in the arena), -1 for none given.\n"} NF
     ^{:tag int :doc "WStride is the words a wide register takes in the native area (queue 737: its limbs, as many as the function's largest\nwide type has, then their count): the fn line's tenth field, 3 when it has none.\n"} WStride
+    ^{:tag int :doc "NW is a natively called frame's wide registers (queue 819, CR12-P36 (b): their area in the arena after its float slots,\nWStride words each): the fn line's eleventh field, 0 when it has none.\n"} NW
     ^{:tag (* nativeBody) :doc "body is the function's attached body: its exits' evaluator steps.\n"} body
     ^{:tag int64 :doc "Nested counts the function's exits from a natively called frame (§15).\n"} Nested
     ^{:tag int64 :doc "SjEntries counts the longjmps that entered the code again at a capture's entry (queue 805, CR12-P32).\n"} SjEntries
@@ -110,7 +111,12 @@
                 (let [(values ws err) (strconv/Atoi (aget fs 9))]
                   (when (or (!= err nil) (< ws 3) (> ws 65))
                     (return nil (fmt/Errorf "native: line %d: fn's wide stride" (+ i 2))))
-                  (set! (.-WStride cur) ws)))))
+                  (set! (.-WStride cur) ws)))
+              (when (>= (len fs) 11)
+                (let [(values nw err) (strconv/Atoi (aget fs 10))]
+                  (when (or (!= err nil) (< nw 0) (> nw (<< 1 20)))
+                    (return nil (fmt/Errorf "native: line %d: fn's wide registers" (+ i 2))))
+                  (set! (.-NW cur) nw)))))
           (case ["i"]
             ;; an amd64 instruction (CR12-A11 (a)): i OFF HEX FORM | TEXT
             (let [bar (strings/Index l " | ")]
@@ -318,10 +324,11 @@
   (return out))
 
 (go/method attach "attach gives the code command o, whose body the evaluator's steps rec built, its native function f when the image\nhas one and its registers and exits agree; else the evaluator's body s stays.\n" ^ci/Stmt [^{:tag (* NativeImage)} im ^{:tag (* cmd)} c ^{:tag (* Op)} o ^{:tag (* nativeFn)} f ^ci/Stmt s]
-  ;; its integer registers must be the image's; with a native entry (§15) no wide register (§16: only the frame Go entered has
-  ;; them) and its float slots the image's (queue 692: a natively called frame's are in the arena after its integer slots)
-  (when (or (!= (.-nI c) (.-NI f)) (and (>= (.-NEntry f) 0) (or (!= (+ (.-nf c) (.-nF c)) (.-NF f)) (!= (.-nW c) 0))))
-    (.refuse im f (fmt/Sprintf "registers: the loader's %d i, %d+%d f, %d w; the image's %d i, %d f" (.-nI c) (.-nf c) (.-nF c) (.-nW c) (.-NI f) (.-NF f)))
+  ;; its integer registers must be the image's; with a native entry (§15) its float slots the image's (queue 692: a natively
+  ;; called frame's are in the arena after its integer slots) and its wide registers too (queue 819, CR12-P36 (b): their area
+  ;; after its float slots)
+  (when (or (!= (.-nI c) (.-NI f)) (and (>= (.-NEntry f) 0) (or (!= (+ (.-nf c) (.-nF c)) (.-NF f)) (!= (.-nW c) (.-NW f)))))
+    (.refuse im f (fmt/Sprintf "registers: the loader's %d i, %d+%d f, %d w; the image's %d i, %d f, %d w" (.-nI c) (.-nf c) (.-nF c) (.-nW c) (.-NI f) (.-NF f) (.-NW f)))
     (return s))
   (let [pre (preorder (.-Regions o) nil)
         steps (make (slice step) (len pre))
@@ -407,7 +414,7 @@
 
 (go/func addrOf ^uint64 [^{:tag (* uint64)} p] (return (conv uint64 (conv uintptr (conv unsafe/Pointer p)))))
 
-(go/func nativeFrames "nativeFrames is the frames of a native call chain (§15) as the evaluator's steps need them: from the innermost (the\ncontext's words 17-19) through each call's record (its caller's slots, base and function) to the frame Go entered, fr,\ninnermost first, each one's Caller the next; their slots (integer, then float) are the arena's, their bases and varargs\nareas ci's Call's.\n" ^{:tag (* ci/Frame)} [^{:tag (slice uint64)} env ^{:tag (* ci/Frame)} fr]
+(go/func nativeFrames "nativeFrames is the frames of a native call chain (§15) as the evaluator's steps need them: from the innermost (the\ncontext's words 17-19) through each call's record (its caller's slots, base and function; seven words, queue 819) to the\nframe Go entered, fr, innermost first, each one's Caller the next; their slots (integer, then float) are the arena's, their\nbases and varargs areas ci's Call's.\n" ^{:tag (* ci/Frame)} [^{:tag (slice uint64)} env ^{:tag (* ci/Frame)} fr]
   (let [p (.-P (.-T fr))
         slots (aget env 17)
         base (aget env 18)
@@ -417,7 +424,7 @@
     (while (!= slots (aget env 0))
       (let [cf (aget (.-Funcs p) (conv int fid))
             nfr (addr (lit ci/Frame :Fn cf :T (.-T fr) :Base base :VA (+ base (bit-and-not (+ (.-FrameSize (.-Code cf)) 15) 15))))
-            rec (conv (* (array 6 uint64)) (conv unsafe/Pointer (conv uintptr (- slots 48))))]
+            rec (conv (* (array 7 uint64)) (conv unsafe/Pointer (conv uintptr (- slots 56))))]
         (when (> (.-NI (.-Code cf)) 0)
           (set! (.-I nfr) (unsafe/Slice (conv (* int64) (conv unsafe/Pointer (conv uintptr slots))) (.-NI (.-Code cf)))))
         ;; its float slots after its integer slots (queue 692)
@@ -434,6 +441,19 @@
       (return fr))
     (set! (.-Caller last) fr)
     (return top)))
+
+(go/var ^{:tag (map uint64 (slice crt/Wide)) :doc "nwide holds Go's wide registers of the natively called frames (queue 819, CR12-P36 (b)) by their area's address in\nthe arena: a value the area cannot hold (more limbs than its stride: its count 0) stays here across the frame's exits, as\nwfr keeps the frame Go entered's. An activation at the same address later writes a register before it reads it. The main\nthread's only, as the arena.\n"} nwide (lit (map uint64 (slice crt/Wide))))
+
+(go/func nestedWide "nestedWide is the innermost natively called frame's wide area (the context's word 26, set by its caller's native call:\nWStride words for each of its NW registers, queue 819) and Go's registers of it (nwide).\n" [^{:tag (slice uint64)} env ^{:tag (* nativeFn)} f] :results [(slice uint64) (slice crt/Wide)]
+  (let [a (aget env 26)]
+    (when (or (== a 0) (<= (.-NW f) 0))
+      (panic (fmt/Sprintf "coreflat: native: function %d's wide registers in a natively called frame without its area" (.-Fn f))))
+    (let [wa (unsafe/Slice (conv (* uint64) (conv unsafe/Pointer (conv uintptr a))) (* (.-WStride f) (.-NW f)))
+          (values ws ok) (aget nwide a)]
+      (when (or (not ok) (!= (len ws) (.-NW f)))
+        (set! ws (make (slice crt/Wide) (.-NW f)))
+        (aset nwide a ws))
+      (return wa ws))))
 
 (go/method Run ^ci/Ctl [^{:tag (* nativeBody)} b ^{:tag (* ci/Frame)} fr]
   (let [f (.-f b)
@@ -551,23 +571,28 @@
                 (aset env 15 (.-Resume x))
                 (continue))
               ;; a wide yield's copy (queue 737, CR12-P23 (b)): Go's value of the yield's register (made from the area when it
-              ;; holds it) copied into the result's, and that into the area (only the frame Go entered has wide registers)
+              ;; holds it) copied into the result's, and that into the area; a natively called frame's area and Go's registers of
+              ;; it its own (queue 819)
               (when (.-WCopy x)
-                (when nested
-                  (panic "coreflat: native: a wide copy in a natively called frame"))
                 (inc! (.-Steps cur))
                 (inc! (aget (.-counts cur) (- (conv int code) 2)))
-                (let [ws (wregs fr)]
-                  (wsyncIn wl ws (.-WIn x) (.-WStride cur))
+                (let [wa wl
+                      ws (wregs fr)]
+                  (when nested
+                    (set! (values wa ws) (nestedWide (subslice env 0) cur)))
+                  (wsyncIn wa ws (.-WIn x) (.-WStride cur))
                   (aset ws (.-WOut x) (append (lit crt/Wide) (spread (aget ws (aget (.-WIn x) 0)))))
-                  (wsyncOut wl ws (.-WOut x) (.-WStride cur)))
+                  (wsyncOut wa ws (.-WOut x) (.-WStride cur)))
                 (aset env 15 (.-Resume x))
                 (continue))
               ;; a capture's entry is where Go enters the code, never an exit the code takes (queue 805)
               (when (.-Sj x)
                 (panic (fmt/Sprintf "coreflat: native: function %d took exit %d, a capture's entry" (.-Fn cur) code)))
               (let [st (aget (.-steps (.-body cur)) (.-Op x))
-                    sfr fr]
+                    sfr fr
+                    ^{:tag (slice uint64)} wa wl
+                    ^{:tag (slice crt/Wide)} ws nil
+                    wide (or (> (len (.-WIn x)) 0) (>= (.-WOut x) 0))]
                 (when nested
                   (set! sfr (nativeFrames (subslice env 0) fr))
                   (inc! (.-Nested cur)))
@@ -579,11 +604,17 @@
                 (set! (.-SP t) (aget env 22))
                 (when (!= a0 0)
                   (set! arenaTop (conv int (/ (- (aget env 20) a0) 8))))
-                ;; the step's wide operands from the native area (§16): only the frame Go entered has wide registers
-                (when (or (> (len (.-WIn x)) 0) (>= (.-WOut x) 0))
-                  (when nested
-                    (panic "coreflat: native: a wide register in a natively called frame"))
-                  (wsyncIn wl (wregs fr) (.-WIn x) (.-WStride cur)))
+                ;; the step's wide operands from the native area (§16): the frame Go entered's, or a natively called frame's own
+                ;; (queue 819, CR12-P36 (b)), its Go registers the step's frame's while it runs
+                (when wide
+                  (if nested
+                    (do
+                      (set! (values wa ws) (nestedWide (subslice env 0) cur))
+                      (.Lock wmu)
+                      (aset wfr sfr ws)
+                      (.Unlock wmu))
+                    (set! ws (wregs fr)))
+                  (wsyncIn wa ws (.-WIn x) (.-WStride cur)))
                 ;; a prompt's step (queue 805): the frame's setjmp statement the innermost capture around the operation, as SjStmt's
                 ;; Run sets it around its region (setjmp's native records it); a natively called frame has no prompt
                 (when (and (not nested) (!= (.-sjOf (.-body cur)) nil))
@@ -594,7 +625,11 @@
                   (return (.Run (.-S st) fr)))
                 ((.-E st) sfr)
                 (when (>= (.-WOut x) 0)
-                  (wsyncOut wl (wregs fr) (.-WOut x) (.-WStride cur)))
+                  (wsyncOut wa ws (.-WOut x) (.-WStride cur)))
+                (when (and wide nested)
+                  (.Lock wmu)
+                  (delete wfr sfr)
+                  (.Unlock wmu))
                 (aset env 22 (.-SP t))
                 (set! (.-Top t) fr)
                 ;; a call may have mapped memory or moved the heap: the windows again (a load's or store's step maps nothing); a

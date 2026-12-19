@@ -13,7 +13,7 @@
   half calls (`isa`): arbace.kernel.native.arm64 (A64, the pilot's) and arbace.kernel.native.amd64 (x86-64, CR12-A1..A10).
 
   -main emit UNIT IMAGE [--isa arm64|amd64] [--without KIND,...] [--no-poll] [--no-entry-poll] [--no-ncall] [--no-fallback]
-                         [--no-regs] [--no-spill] [--no-wsync] [--f32-fcvt] [--refuse F,...] [--no-ycopy]
+                         [--no-regs] [--no-spill] [--no-wsync] [--no-warea] [--f32-fcvt] [--refuse F,...] [--no-ycopy]
                          [--no-va-store] [--bits-unsigned] [--no-vla-sp] [--igoto-first] [--x87-trunc] [--wide-nocarry]
                          [--x87-any-mode] [--x87-no-inexact] [--sj-after] [--wdiv-nosign]
                          [--red-zone] [--write-r14]
@@ -30,9 +30,11 @@
                           then, spilled to its slot before any exit (P7 (b)); --no-spill leaves out the spill before an exit
                           (a control: the judge must reject the run); --no-wsync leaves out the exits' wide registers (§16:
                           Go makes the step's wide operands from the native area before it, and copies its wide result back
-                          after; a control: the judge must reject the run); --f32-fcvt rounds a float parameter or result of
-                          a native call by the conversions alone (queue 692: fcvt and cvtsd2ss quiet a signaling NaN, crt
-                          keeps it signaling; a control: the judge must reject the run); --refuse F,... refuses the
+                          after; a control: the judge must reject the run); --no-warea leaves a natively called frame's wide
+                          registers in its caller's area (queue 819, CR12-P36 (b): the frame skips its own area after its
+                          float slots; a control: the judge must reject the run); --f32-fcvt rounds a float parameter or
+                          result of a native call by the conversions alone (queue 692: fcvt and cvtsd2ss quiet a signaling
+                          NaN, crt keeps it signaling; a control: the judge must reject the run); --refuse F,... refuses the
                           functions named whole, after the native calls' callees were decided (a control: a call to one
                           takes its slow path, the queue's review); --no-ycopy leaves out the copies of a yield of class f or
                           w into its control's result (a control: the result stale, the judge must reject the run);
@@ -144,8 +146,9 @@
 (def env-round 28)
 (def record-words
   "A native call's record at the arena's top, below the callee's slots: the return address, the caller's slots, base,
-  function and C stack pointer, and its float slots (the context's word 25, queue 692)."
-  6)
+  function and C stack pointer, its float slots (the context's word 25, queue 692) and its wide registers' native area (the
+  context's word 26, queue 819, CR12-P36 (b))."
+  7)
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; a function's emission: its state
@@ -181,6 +184,8 @@
 (def ^:dynamic *steps* nil)     ; an atom: the reasons of the operations run as their steps by the fallback, one a operation
 (def ^:dynamic *wregs* {})     ; value name -> its wide register (coreflat's assign: pre-order, class w's counter), §16
 (def ^:dynamic *wsync* true)   ; the exits' wide lists (false: emit --no-wsync, a control: the steps read stale wide registers)
+(def ^:dynamic *warea* true)   ; a native call's callee its own wide area (false: emit --no-warea, a control of queue 819: the
+                               ; callee's wide registers in its caller's area, the frame skipping its own)
 (def ^:dynamic *f32-nan* true) ; f32-round!'s NaN path (false: emit --f32-fcvt, a control: the conversions quiet a signaling NaN)
 (def ^:dynamic *ret-f32* false) ; the function being emitted rounds its float result to a float (ci's Code.RetF32)
 (def ^:dynamic *va-store* true) ; va_arg's store of the advanced va_list (false: emit --no-va-store, a control)
@@ -361,19 +366,23 @@
                                                 (bit-and x (unsigned-bit-shift-right -1 (- 64 r))))))]
     (update ls (dec (count ls)) fix)))
 
+(defn fn-wlimbs
+  "The most limbs of a wide type the code command's operations ops name (:ty of a wide result or of an operation over wide
+  operands, :from of a wide operand), at least 2."
+  [ops]
+  (reduce max 2 (for [o ops
+                      :let [opts (k/op-opts o) [oc rc] (op-sig opts) as (:attrs opts)]
+                      :when (or (= :w rc) (some #{:w} oc))
+                      kk [:ty :from]
+                      :let [v (get as kk)]
+                      :when (and v (re-matches #"[suqd][0-9]+" (nm v)))]
+                  (:limbs (wtype v)))))
+
 (defn fn-wstride
   "The stride of the code command op's wide registers (*wstride*): one more than the most limbs of a wide type its operations
-  name (:ty of a wide result or of an operation over wide operands, :from of a wide operand), at least 3, at most one more
-  than the ISA's :max-limbs (2 when it has none)."
+  name (fn-wlimbs), at least 3, at most one more than the ISA's :max-limbs (2 when it has none)."
   [ops max-limbs]
-  (let [ls (for [o ops
-                 :let [opts (k/op-opts o) [oc rc] (op-sig opts) as (:attrs opts)]
-                 :when (or (= :w rc) (some #{:w} oc))
-                 kk [:ty :from]
-                 :let [v (get as kk)]
-                 :when (and v (re-matches #"[suqd][0-9]+" (nm v)))]
-             (:limbs (wtype v)))]
-    (inc (min max-limbs (reduce max 2 ls)))))
+  (inc (min max-limbs (fn-wlimbs ops))))
 
 (def wide-heads
   '#{.LoadWide .Norm .Add .Sub .Mul .And .Or .Xor .Neg .Not .Shl .Shr .Conv crt/WFromInt64 crt/WFromUint64 crt/WFromFloat64
@@ -601,8 +610,9 @@
     (when (and res (= :w rcls) (:ty as) *wtys*) (swap! *wtys* assoc res (:ty as)))
     (if-let [fw (or (some #{:f :w} ocls) (#{:f :w} rcls))]
       ;; a value of class f (step 4 of queue 686) or w (§16): a table operation's templates, with the fallback its step when they
-      ;; refuse; calls and returns as class i's (queue 692: a function with a wide value has no native entry); control as class
-      ;; i's, its yield copied (queue 692), but scf.elvis's
+      ;; refuse; calls and returns as class i's (queue 819, CR12-P36 (b): a natively called frame has its own wide area, so a
+      ;; function with a wide value may have a native entry); control as class i's, its yield copied (queue 692), but
+      ;; scf.elvis's
       (cond
         (and (not (special-ops opname)) (empty? rs))
         (if *fallback* (table-or-step! op opts) (table-op! op opts))
@@ -613,6 +623,10 @@
         (and (= 'core.return opname) (not *callable*) (empty? as)) (exit! (new-exit! :ret op nil))
         (and (= 'core.return opname) *callable* (empty? as) (= [:f] ocls) (get *fregs* (first args)))
         (return! (new-exit! :ret op nil) [:f (get *fregs* (first args))])
+        ;; to a native caller (queue 819, CR12-P36 (b)) a wide value's two limbs and count from the area (callee-frame: a type
+        ;; known of at most two limbs)
+        (and (= 'core.return opname) *callable* (empty? as) (= [:w] ocls) (contains? *wregs* (first args)))
+        (return! (new-exit! :ret op nil) [:w (get *wregs* (first args))])
         ;; control of class f or w (queue 692): its yields copied
         (and (#{'scf.if 'scf.seq 'scf.stmt-expr} opname) res (#{:f :w} rcls) (every? #{:i} ocls) (= (if (= 'scf.if opname) 2 1) (count rs)))
         (value-op! opname rs res args)
@@ -718,16 +732,19 @@
 
 (defn- call-op!
   "A call: a native call (§15) when its callee has a native entry, its operands the classes of the callee's parameters and its
-  result's the callee's returns' (queue 692: class f too), the call's exit its slow path; else the call's exit (Go's ci.Call,
-  not counted as a step: the callee runs its own native code when it has some)."
+  result's the callee's returns' (queue 692: class f too; queue 819, CR12-P36 (b): class w, a wide operand from the caller's
+  area into the callee's C frame, a wide result into the caller's area), the call's exit its slow path; else the call's exit
+  (Go's ci.Call, not counted as a step: the callee runs its own native code when it has some)."
   [op opname as res args ocls rcls]
   (let [end (label!)
         callee (when (and *ncall* (= opname 'core.call) (= #{:fn} (set (keys as))))
                  (when-let [c (get *callees* (lng (:fn as)))]
                    (when (and (>= (count args) (count (:params c)))
-                              (every? #{:i :f} ocls)
+                              (every? #{:i :f :w} ocls)
                               (= (mapv first (:params c)) (subvec (vec ocls) 0 (count (:params c))))
-                              (or (nil? res) (and (#{:i :f} rcls) (every? #{rcls} (:rets c)))))
+                              (every? (fn [[a k]] (or (not= :w k) (contains? *wregs* a))) (map vector args ocls))
+                              (or (nil? res) (and (#{:i :f :w} rcls) (every? #{rcls} (:rets c))
+                                                  (or (not= :w rcls) (contains? *wregs* res)))))
                      c)))]
     (if callee
       (let [slow (label!)]
@@ -759,29 +776,66 @@
       (walk rs))
     @out))
 
+(defn- wide-value-type
+  "The wide type of the value v of a code command (prod: a value's operation): its operation's :ty, or a value operation's
+  (scf.if, scf.seq, scf.stmt-expr) when its yields' types agree; nil when unknown (a call's result)."
+  [prod v depth]
+  (when (pos? depth)
+    (when-let [o (prod v)]
+      (let [opts (k/op-opts o) ty (:ty (:attrs opts))]
+        (cond
+          (and ty (re-matches #"[suqd][0-9]+" (nm ty))) (wtype ty)
+          ('#{scf.if scf.seq scf.stmt-expr} (k/op-name o))
+          (let [ts (for [r (:regions opts) y (region-ops r) :when (= 'scf.yield (k/op-name y))]
+                     (wide-value-type prod (first (nth y 3)) (dec depth)))]
+            (when (and (seq ts) (every? some? ts) (apply = ts)) (first ts))))))))
+
+(defn- wide-param
+  "A parameter in memory of a wide type (ci's Param of K m, Wide: [:mem OFF TYPE]) the caller's template stores (queue 819,
+  CR12-P36 (b)): [:w OFF TYPE], at most two limbs and of 4, 8 or 16 bytes; else nil."
+  [p]
+  (when (and (= 3 (count p)) (= :mem (first p)) (re-matches #"[suqd][0-9]+" (nm (nth p 2))))
+    (let [t (wtype (nth p 2))]
+      (when (and (<= (:limbs t) 2) (#{4 8 16} (:size t)))
+        [:w (lng (second p)) t]))))
+
 (defn callee-frame
-  "A code command's frame when it can be called natively (§15): every parameter a slot, integer or float (queue 692), not
-  variadic, no value of class w, no aggregate's return; {:NI :ni :NF :nf :frame :params [[CLASS SLOT F32] ...] :rets #{CLASS}
-  :ret-f32 BOOL} (its integer slots, then its float slots, in the arena), else nil."
+  "A code command's frame when it can be called natively (§15): every parameter a slot, integer or float (queue 692), or a wide
+  type's in memory of at most two limbs (queue 819, CR12-P36 (b): the caller stores it in the callee's C frame), not variadic,
+  no aggregate's return, a wide return only of a type known of at most two limbs, every wide type it names within the ISA's
+  stride (its wide registers' native area in the arena, after its float slots); {:NI :ni :NF :nf :NW :wstride :frame :params
+  [[CLASS SLOT-OR-OFF F32-OR-TYPE] ...] :rets #{CLASS} :ret-f32 BOOL} (its integer slots, then its float slots, then its wide
+  registers, in the arena), else nil."
   [op]
   (let [as (:attrs (k/op-opts op))
         ops (walk-ops (:regions (k/op-opts op)))
         cnt (fn [c] (count (filter (fn [o] (let [[r] (nth o 1) [_ rc] (op-sig (k/op-opts o))] (and r (= c rc)))) ops)))
-        NI (+ (lng (:ni as)) (cnt :i)) NF (+ (lng (:nf as 0)) (cnt :f))
+        NI (+ (lng (:ni as)) (cnt :i)) NF (+ (lng (:nf as 0)) (cnt :f)) NW (cnt :w)
+        max-limbs (get *isa* :max-limbs 2)
+        stride (fn-wstride ops max-limbs)
         ps (:params as)
+        prod (into {} (for [o ops :let [[r] (nth o 1)] :when r] [r o]))
+        wrets (for [o ops :when (= 'core.return (k/op-name o)) :let [[oc] (op-sig (k/op-opts o))] :when (= [:w] (vec oc))]
+                (wide-value-type prod (first (nth o 3)) 16))
         rets (set (for [o ops :when (= 'core.return (k/op-name o)) :let [[oc] (op-sig (k/op-opts o))] :when (seq oc)] (first oc)))]
     (when (and (zero? (lng (:variadic as 0)))
-               (every? (fn [p] (and (#{2 3} (count p)) (= :slot (first p)))) ps)
-               (not-any? (fn [o] (let [[oc rc] (op-sig (k/op-opts o))] (or (some #{:w} oc) (= :w rc)))) ops)
+               (every? (fn [p] (or (and (#{2 3} (count p)) (= :slot (first p))) (wide-param p))) ps)
+               (<= (fn-wlimbs ops) max-limbs)
+               (every? (fn [t] (and t (<= (:limbs t) 2))) wrets)
                (not-any? (fn [o] (and (= 'core.return (k/op-name o)) (seq (:attrs (k/op-opts o))))) ops)
                (not-any? (fn [o] (= 'cf.indirect-br (k/op-name o))) ops)
                ;; setjmp's prompt (CR12-P32): Go runs its activation under ci.SjRun, so it is entered from Go only
                (not-any? (fn [o] ('#{dc.prompt dc.capture} (k/op-name o))) ops)
-               (every? #{:i :f} rets)
-               (<= (* 8 (+ record-words NI NF)) 32760))
-      {:NI NI :ni (lng (:ni as)) :NF NF :nf (lng (:nf as 0)) :frame (lng (:frame as 0)) :rets rets
+               (every? #{:i :f :w} rets)
+               (<= (* 8 (+ record-words NI NF)) 32760)
+               (<= (* 8 (+ record-words NI NF (* NW stride))) 1048576))
+      {:NI NI :ni (lng (:ni as)) :NF NF :nf (lng (:nf as 0)) :NW NW :wstride stride :frame (lng (:frame as 0)) :rets rets
        :ret-f32 (not (zero? (lng (:ret-f32 as 0))))
-       :params (mapv (fn [p] (if (= 3 (count p)) [:f (lng (second p)) (not (zero? (lng (nth p 2))))] [:i (lng (second p)) false])) ps)})))
+       :params (mapv (fn [p] (or (wide-param p)
+                                 (if (= 3 (count p))
+                                   [:f (lng (second p)) (not (zero? (lng (nth p 2))))]
+                                   [:i (lng (second p)) false])))
+                     ps)})))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; a code command: its registers (coreflat's assign: pre-order, a counter per class), its operations' pre-order indices,
@@ -843,7 +897,7 @@
           (when-let [m (seq (remove defs used))] (refuse "cf.br" nil "a jump to the label " (first m) " not in the unit")))
         (let [[code offs] ((isa :assemble) @*items*)]
           {:fn (lng (:fn as)) :ni ni :nI @nI :body (offs body) :nentry (if me (offs :nentry) -1) :NF (if me (:NF me) -1)
-           :wstride *wstride*
+           :wstride *wstride* :NW (if me (:NW me) 0)
            :code code
            :exits (mapv (fn [x] (assoc x :resume (when (:resume x) (offs (:resume x))))) @*exits*)})))))
 
@@ -880,7 +934,11 @@
             (let [f (binding [*steps* (atom [])]
                       (let [f (emit-code x)] (assoc f :steps @*steps*)))]
               (.append sb (str "fn " fid " " (:nI f) " " (count (:code f)) " " (:body f) " " (count (:exits f)) " " fname " " (:nentry f)
-                               " " (:NF f) (when (not= 3 (:wstride f)) (str " " (:wstride f))) "\n"))
+                               " " (:NF f)
+                               ;; the wide stride (queue 737), then a natively called frame's wide registers (queue 819)
+                               (cond (pos? (:NW f)) (str " " (:wstride f) " " (:NW f))
+                                     (not= 3 (:wstride f)) (str " " (:wstride f)))
+                               "\n"))
               ((isa :code-lines) sb (:code f))
               (doseq [[i {:keys [kind op resume win wout] xname :name}] (map-indexed vector (:exits f))]
                 (.append sb (str "x " (+ 2 i) " " (name kind) " " op " " (or resume -1) " " xname
@@ -928,6 +986,7 @@
                               *ncall* (not (some #{"--no-ncall"} more)) *fallback* (not (some #{"--no-fallback"} more))
                               *regvals* (not (some #{"--no-regs"} more)) *spill* (not (some #{"--no-spill"} more))
                               *wsync* (not (some #{"--no-wsync"} more)) *f32-nan* (not (some #{"--f32-fcvt"} more))
+                              *warea* (not (some #{"--no-warea"} more))
                               *ycopy* (not (some #{"--no-ycopy"} more)) *va-store* (not (some #{"--no-va-store"} more))
                               *bits-sign* (not (some #{"--bits-unsigned"} more)) *vla-sp* (not (some #{"--no-vla-sp"} more))
                               *igoto-cmp* (not (some #{"--igoto-first"} more)) *x87-round* (not (some #{"--x87-trunc"} more))
@@ -973,5 +1032,5 @@
                   (when (:names st) (println (str "names: " (str/join " " (:names st)))))
                   (flush)
                   (System/exit (if (seq (:unresolved st)) 1 0)))
-    (do (println "usage: arbace.kernel.native emit UNIT IMAGE [--isa arm64|amd64] [--without KIND,...] [--no-poll] [--no-entry-poll] [--no-ncall] [--no-fallback] [--no-regs] [--no-spill] [--no-wsync] [--f32-fcvt] [--refuse F,...] [--no-ycopy] [--no-va-store] [--bits-unsigned] [--no-vla-sp] [--igoto-first] [--x87-trunc] [--wide-nocarry] [--x87-any-mode] [--x87-no-inexact] [--sj-after] [--wdiv-nosign] [--red-zone] [--write-r14] | emit-list DIR LIST [--isa arm64|amd64] | mutate HOW IMAGE OUT | templates SOURCE IMAGE [--isa arm64|amd64]")
+    (do (println "usage: arbace.kernel.native emit UNIT IMAGE [--isa arm64|amd64] [--without KIND,...] [--no-poll] [--no-entry-poll] [--no-ncall] [--no-fallback] [--no-regs] [--no-spill] [--no-wsync] [--no-warea] [--f32-fcvt] [--refuse F,...] [--no-ycopy] [--no-va-store] [--bits-unsigned] [--no-vla-sp] [--igoto-first] [--x87-trunc] [--wide-nocarry] [--x87-any-mode] [--x87-no-inexact] [--sj-after] [--wdiv-nosign] [--red-zone] [--write-r14] | emit-list DIR LIST [--isa arm64|amd64] | mutate HOW IMAGE OUT | templates SOURCE IMAGE [--isa arm64|amd64]")
         (System/exit 2))))

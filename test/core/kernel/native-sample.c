@@ -32,6 +32,11 @@
    M1: dividends of 2^64 or more by 2^32-1 (the template's three udivs) and by 2^32, 2^32+1 and 2^33-1 (the step), the
    template's threshold on both sides, signed and unsigned; every quotient and remainder whole in dvh (L1: J and V print
    their sums and dvh through write(2), __syscall3, so the judge compares 64-bit values, not a 7-bit status).
+   ldcalls: calls of a function with a wide value (queue 819, CR12-P36 (b): each natively called frame its own wide area in
+   the arena): ldh's long double parameter and ldfact's long double result natively, ldchain's recursion through natively
+   called frames with a long double parameter, lddiv's division by zero (xdiv's slow path, its step in a natively called
+   frame), and w256via's _BitInt(256) call result, too wide for its frame's area (its stride 3), held by Go across its frame's
+   exits (coreflat's nwide).
    A trap's run calls trap twice, so that the trap is met in a natively called frame (queue 686, a native call within the
    unit: the first call of a function is Go's, which checks it). */
 static int table[64];
@@ -577,6 +582,21 @@ static long dvs(int n) {
   }
   return s;
 }
+/* ldcalls (queue 819, CR12-P36 (b)): calls of functions with wide values natively */
+static long double ldfact(int n) { return n <= 1 ? 1.0L : n * ldfact(n - 1); }
+static long double lddiv(long double v, long double w) { long double q = v / w; return q != q ? -1.0L : q; }
+static long ldchain(long double v, int n) {
+  if (n == 0) return ldh(lddiv(v, 3.0L) + lddiv(v, 0.0L));
+  return ldchain(v * 1.5L - 0.25L, n - 1) ^ ldh(v);
+}
+static _BitInt(256) w256mk(int i) { return ((_BitInt(256))(i + 3) << 150) - i; }
+static long w256h(_BitInt(256) v) { return (long)v ^ (long)(v >> 150) ^ (long)(v >> 200); }
+static long w256via(int i) { return w256h(w256mk(i)) + i; }
+static long ldcalls(int n) {
+  long s = 0;
+  for (int i = 0; i < n; i++) s = s * 31 + ldh(ldfact(i + 1)) + ldchain(0.5L * i, i % 7) + w256via(i);
+  return s;
+}
 int main(int argc, char **argv) {
   if (argc > 1 && argv[1][0] == 'b') return (int)(bench(2000) & 0x7f);
   if (argc > 1 && argv[1][0] == 'k') return (int)(kernel(4000) & 0x7f);
@@ -615,6 +635,7 @@ int main(int argc, char **argv) {
   s += bigs(5) + bigq(4);
   s += sjs(6);
   s += dvs(7);
+  s += ldcalls(9);
   s += (long)vsum(3, 2, 1.5, 7ll, -3, 0.25, 1000000000000ll, 5, -2.0, -9ll);
   /* both variadic functions run (the wrong-word controls of va_start's area take the image's first, which may be either),
      and the sum printed whole, say's code run (review 805's L1) */

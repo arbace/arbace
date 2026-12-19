@@ -13,7 +13,7 @@
                                                 *entry-poll* *callable* *pendable* *pending* *steps* *wregs* *f32-nan* *ret-f32*
                                                 *va-store* *bits-sign* *vla-sp* *igoto-cmp* *frame* *slow* *ffree* *fregs* *labels* *tls*
                                                 env-fflags env-round *isa-state* *x87-round* *wstride* wcount-off wconst-all *wcarry*
-                                                *x87-mode* *x87-inexact* *wdiv-sign*]]
+                                                *x87-mode* *x87-inexact* *wdiv-sign* *warea*]]
             [arbace.repr.asm.arm64.enc :as enc]
             [arbace.string :as str]))
 
@@ -97,11 +97,22 @@
 
 (declare fslot! f32-round! D x87-call! area! area-done! limb-mem)
 
+(defn- wfar!
+  "x17 the native area (the context's word 26), moved by x16 when the wide register k's words are past an ldr's reach: the
+  offset of k's first limb from x17 (queue 819)."
+  [k]
+  (let [off (wslot-off k)]
+    (ins! (list 'ldr (X 17) (ctx env-wslots)))
+    (if (<= (+ off (wcount-off)) 32760)
+      off
+      (do (mov-imm! 16 off) (ins! (list 'add (X 17) (X 17) (X 16))) 0))))
+
 (defn- return!
   "A return: to Go when the frame is the one Go entered (the context's word 0 is its slots), by how (:next the body's end,
   :void a return of no value, or the exit code of the return's evaluator step); else (a native call's callee, §15) to the
   caller natively, the value's slot (or nil; [:f K] a float slot's bits, rounded to a float as ci's Call rounds a function's
-  of RetF32, queue 692) in x0, the caller's frame back from the call's record, its float slots too."
+  of RetF32, queue 692; [:w K] a wide register's two limbs in x0 and x1 and its count in x2, queue 819) in x0, the caller's
+  frame back from the call's record, its float slots and its wide area too."
   [how vslot]
   (let [go-exit (fn [] (case how :next (exit! 0) :void (exit! 1) (exit! how)))]
     (if-not *callable*
@@ -113,6 +124,11 @@
         (go-exit)
         (deflabel! native)
         (cond
+          (and (vector? vslot) (= :w (first vslot)))
+          (let [o (wfar! (second vslot))]
+            (ins! (list 'ldr (X 0) (mem (X 17) (imm o))))
+            (ins! (list 'ldr (X 1) (mem (X 17) (imm (+ o 8)))))
+            (ins! (list 'ldr (X 2) (mem (X 17) (imm (+ o (wcount-off)))))))
           (vector? vslot) (let [d (falloc!)]
                             (fslot! 'ldr d (second vslot))
                             (when *ret-f32* (f32-round! d))
@@ -133,6 +149,8 @@
         (ins! (list 'str (X 27) (ctx env-arena)))
         (ins! (list 'ldr (X 17) (mem (X 27) (imm 40))))
         (ins! (list 'str (X 17) (ctx env-fslots)))
+        (ins! (list 'ldr (X 17) (mem (X 27) (imm 48))))
+        (ins! (list 'str (X 17) (ctx env-wslots)))
         (ins! (list 'br (X 16)))))))
 
 (defn- back-edge!
@@ -1974,15 +1992,42 @@
     (ins! (list 'ldr (X r) (mem (X base) (imm off))))
     (do (mov-imm! 17 off) (ins! (list 'ldr (X r) (mem (X base) (X 17)))))))
 
+(defn- wide-arg!
+  "The wide operand a, of the parameter's type t, into the callee's C frame at t3 + off (queue 819, CR12-P36 (b)): crt's
+  StoreWide as ci's Call runs it (the value normalized, the bytes above its limbs its extension), from the caller's area when
+  it holds the value (its count t's limbs), else the call's evaluator step at the slow label (nothing changed but the bytes
+  below the C stack's pointer)."
+  [a off t t3]
+  (let [k (or (get *wregs* a) (refuse "native" nil "the value " a " has no wide register"))
+        lo (alloc!) hi (when (= 2 (:limbs t)) (alloc!)) g (alloc!)
+        o (wfar! k)]
+    (ins! (list 'ldr (X 16) (mem (X 17) (imm (+ o (wcount-off))))))
+    (ins! (list 'cmp (X 16) (imm (:limbs t))))
+    (bcond! "ne" (slow-label!))
+    (ins! (list 'ldr (X lo) (mem (X 17) (imm o))))
+    (when hi (ins! (list 'ldr (X hi) (mem (X 17) (imm (+ o 8))))))
+    (fix! t [lo hi])
+    (if (<= off 4095) (ins! (list 'add (X g) (X t3) (imm off))) (do (mov-imm! g off) (ins! (list 'add (X g) (X t3) (X g)))))
+    (let [hp (host-range! g (:size t) true)]
+      (release! g)
+      (cond hi (ins! (list 'stp (X lo) (X hi) (mem (X hp) (imm 0))))
+            (= 16 (:size t)) (do (if (:signed t) (ins! (list 'asr (X 16) (X lo) (imm 63))) (ins! (list 'movz (X 16) (imm 0))))
+                                 (ins! (list 'stp (X lo) (X 16) (mem (X hp) (imm 0)))))
+            (= 8 (:size t)) (ins! (list 'str (X lo) (mem (X hp) (imm 0))))
+            :else (ins! (list 'str (Wr lo) (mem (X hp) (imm 0)))))
+      (release! hp))
+    (release! lo) (when hi (release! hi))))
+
 (defn- direct-call!
   "A native call within the unit (§15) of the function fid, its frame c: the arena's room and the C stack's checked as ci's
-  Call checks it, the arguments into the callee's parameter slots, the record at the arena's top, the callee's native entry
-  from the context's table (0 until Go checked it at its first entry: then, as on any check's failure, the call's evaluator
-  step at slow, nothing changed), the context made the callee's, the branch; the callee's return comes back here with the
-  value in x0."
-  [{:keys [NI NF frame params]} fid res args slow]
+  Call checks it, the arguments into the callee's parameter slots (a wide one into its C frame, queue 819), the record at the
+  arena's top, the callee's native entry from the context's table (0 until Go checked it at its first entry: then, as on any
+  check's failure, the call's evaluator step at slow, nothing changed), the context made the callee's (its wide registers'
+  area after its float slots, CR12-P36 (b)), the branch; the callee's return comes back here with the value in x0 (a wide
+  one's limbs in x0 and x1, its count in x2)."
+  [{:keys [NI NF NW wstride frame params]} fid res args slow]
   (let [t1 (alloc!) t2 (alloc!) t3 (alloc!) back (label!)
-        size (* 8 (+ record-words NI NF))]
+        size (* 8 (+ record-words NI NF (* NW wstride)))]
     ;; the arena: t1 the callee's top
     (if (<= size 4095) (ins! (list 'add (X t1) (X 27) (imm size))) (do (mov-imm! t1 size) (ins! (list 'add (X t1) (X 27) (X t1)))))
     (ins! (list 'ldr (X t2) (ctx env-arena-lim)))
@@ -2000,15 +2045,18 @@
     ;; the arguments, the record (above the top: nothing changes until the branch); a float's from the caller's float slots
     ;; (the context's word 25) into the callee's, after its integer slots, rounded to a float for a float parameter
     (doseq [[a [cls ps f32]] (map vector args params)]
-      (if (= :f cls)
-        (let [d (falloc!)]
-          (fslot! 'ldr d (or (get *fregs* a) (refuse "native" nil "the value " a " has no float register")))
-          (when f32 (f32-round! d))
-          (ins! (list 'str (D d) (mem (X 27) (imm (* 8 (+ record-words NI ps))))))
-          (frelease! d))
+      (case cls
+        :f (let [d (falloc!)]
+             (fslot! 'ldr d (or (get *fregs* a) (refuse "native" nil "the value " a " has no float register")))
+             (when f32 (f32-round! d))
+             (ins! (list 'str (D d) (mem (X 27) (imm (* 8 (+ record-words NI ps))))))
+             (frelease! d))
+        :w (binding [n/*slow* (atom slow)] (wide-arg! a ps f32 t3))
         (let [r (alloc!)] (slot-ld! r (slot-of a)) (based! 'str r 27 (* 8 (+ record-words ps))) (release! r))))
     (ins! (list 'ldr (X 17) (ctx env-fslots)))
     (ins! (list 'str (X 17) (mem (X 27) (imm 40))))
+    (ins! (list 'ldr (X 17) (ctx env-wslots)))
+    (ins! (list 'str (X 17) (mem (X 27) (imm 48))))
     (let [r (alloc!)]
       (br! back (fn [off] (list 'adr (X r) (imm off))))
       (ins! (list 'str (X r) (mem (X 27) (imm 0))))
@@ -2036,16 +2084,27 @@
           (ins! (list 'add (X 17) (X 20) (imm (* 8 NI))))
           (do (mov-imm! 17 (* 8 NI)) (ins! (list 'add (X 17) (X 20) (X 17)))))
         (ins! (list 'str (X 17) (ctx env-fslots))))
+      ;; its wide registers' area after its float slots (queue 819, CR12-P36 (b)); emit --no-warea leaves the caller's (a control)
+      (when (and (pos? NW) *warea*)
+        (if (<= (* 8 (+ NI NF)) 4095)
+          (ins! (list 'add (X 17) (X 20) (imm (* 8 (+ NI NF)))))
+          (do (mov-imm! 17 (* 8 (+ NI NF))) (ins! (list 'add (X 17) (X 20) (X 17)))))
+        (ins! (list 'str (X 17) (ctx env-wslots))))
       (release! r))
     (release! t1) (release! t2) (release! t3)
     (ins! (list 'br (X 16)))
     (deflabel! back)
     (when-let [[cls v] res]
-      (if (= :f cls)
-        (let [k (or (get *fregs* v) (refuse "native" nil "the value " v " has no float register"))]
-          (when-not (<= 0 (* 8 k) 32760) (refuse "native" nil "a float slot too far"))
-          (ins! (list 'ldr (X 17) (ctx env-fslots)))
-          (ins! (list 'str (X 0) (mem (X 17) (imm (* 8 k))))))
+      (case cls
+        :f (let [k (or (get *fregs* v) (refuse "native" nil "the value " v " has no float register"))]
+             (when-not (<= 0 (* 8 k) 32760) (refuse "native" nil "a float slot too far"))
+             (ins! (list 'ldr (X 17) (ctx env-fslots)))
+             (ins! (list 'str (X 0) (mem (X 17) (imm (* 8 k))))))
+        ;; a wide result (queue 819): its limbs and count into the caller's register, at the caller's stride
+        :w (let [o (wfar! (or (get *wregs* v) (refuse "native" nil "the value " v " has no wide register")))]
+             (ins! (list 'str (X 0) (mem (X 17) (imm o))))
+             (ins! (list 'str (X 1) (mem (X 17) (imm (+ o 8)))))
+             (ins! (list 'str (X 2) (mem (X 17) (imm (+ o (wcount-off)))))))
         (slot-st! 0 (slot-of v))))))
 
 (def ^:private ^java.util.concurrent.ConcurrentHashMap enc-cache (java.util.concurrent.ConcurrentHashMap.))
