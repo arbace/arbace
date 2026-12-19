@@ -1828,6 +1828,16 @@ no hoisting into statements as Go needs.
   lane all ones (`f64::from_bits(u64::MAX)`) or `0.0`, and `movmskpd`/`movmskps` the lanes' sign bits by `to_bits`, lane 0
   the lowest. `__builtin_convertvector` is not printed: repr/c's reader refuses its type argument under gnu23 (a fixture's line, round 8) and no program of the corpora uses it. No SIMD intrinsic, no
   `core::simd`: the route runs the helpers as it runs any loop. Fixture: test/core/kernel/c2r-vectors.c.
+- **`__builtin_constant_p` and `__builtin_object_size`** (K3-S4, K3-D4 (a), queue 817): the checker's fold, the constant
+  printed and the operand never evaluated. `__builtin_constant_p` is 1 only when its operand has the checker's constant value
+  (an integer constant expression, and the folds gcc's front end makes too, `1 ? 2 : x`), else 0; ci's builder answers the
+  same. **R8, a class for the oracle tier:** where gcc's inlining at `-Os` folds an inlined argument (`static inline int
+  f(int n) { return __builtin_constant_p(n) ? .. : ..; }` called with 3) gcc answers 1 and ci and c2r 0; the kernel's two arms
+  agree by contract, so only code size differs, and a program whose output shows it is classed so against gcc's run, never
+  against ci's. `__builtin_object_size` as ci's builder answers with FORTIFY off (KDS §4.7): `(size_t)-1` for types 0 and 1,
+  0 for 2 and 3, `__builtin_dynamic_object_size` -1 (gcc at `-O2` computes the size of a known object: that difference is
+  ci's, the same class's). Fixture test/core/kernel/c2r-constant-p.c; the control constant-p-zero (always 0, D4 (b): the
+  run).
 - **Builtins**: `__builtin_expect` dropped; `clz`, `ctz`, `popcount`, `bswap`, `ffs` the integer methods (`leading_zeros`, ...);
   `memcpy`, `memset`, `memmove`, `memcmp`, `strlen` calls of musl's, as C calls them; `__builtin_unreachable` and `__builtin_trap`
   musl's `abort`; NaN and infinity constants by their bits (`f64::from_bits`); atomics through `AtomicT::from_ptr` (stable
@@ -2513,5 +2523,6 @@ struct resolved through the first: refused by the run judge).
   function pointers unprinted, the front refuses the harness's use) and tu-key-name (the checker's key's name, L6's before:
   the print judge's names). The `[T; 0]` of an extern array is in the TU as the kernel holds it, which the judge's crate
   replaces by the definition's path: no run reaches it at check time (the round trip prints it; rustc's the oracle tier's).
+- **S4 (K3-D4 (a)):** §15.3's `__builtin_constant_p` bullet; R8 there.
 - **Left of S1:** the attributes of K3-BRIEF §4 (`section`, `used`, `weak`, `alias`, `noreturn`, the inline ones); the TU as a
   crate of its own with the demo's panic handler (today the TU is a module, its crate's root another's).
