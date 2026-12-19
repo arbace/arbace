@@ -1437,8 +1437,9 @@ fragment unit 13 of 13 (237,831 operations, 139 s), at one thread (at two, cpp.r
 bin/cppi runtime-ci's library, 10 to 20 minutes and 11 GiB to build). Their runs stay bin/llvmi's (its eh link with that
 runtime), counted and not run here; their direct emission stays refused (CR5-Q4's protocol is not emitted).
 
-**Decisions.** 800-wide-1, 800-f80-1, 800-vec-1 and 800-eh-1: ruled (the user, 2026-12-18), as recommended. 800-vec-2 and
-800-ld-1's run recorded: the main session's ruling on the review (2026-12-18).
+**Decisions.** 800-wide-1, 800-f80-1, 800-vec-1 and 800-eh-1: ruled (the user, 2026-12-18), as recommended. 800-vec-2: the
+main session's ruling on the review (2026-12-18). 800-ld-1: carried (the main session, 2026-12-18): retired at the merge with
+f6a3d21d3 (the merge's mechanics, not a design choice).
 - **800-wide-1. Integers past 64 bits.** (a) crt's Wide at the lowering's container type, in frame memory, by crt's `w*`
   nodes; (b) 64-bit limbs in I slots, the carries and products written by the emitter; (c) stay refused. Recommended and
   built: (a), the arithmetic the composed program's node program runs, so the two runs compare one arithmetic.
