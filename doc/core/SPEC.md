@@ -5623,6 +5623,53 @@ cr10-error-records-815-1219 from 54c312c85; the VM, stage 0, 4 cores; logs in th
     limits` row adds an `:evaluated-only` limit read as a compiled server's (fails by name) and a `:reader-bug` row (named
     on its LIMIT line). The review's other probes (hs.list, hs3.list, hs4.list) stay red by name.
 
+- **825: OCaml's hash-bang and MLIR's five** (the VM, 2026-12-19 11:12- UTC, cr10-red-825-1219 from f5007eb46; stage 0, logs in
+  the worktree's .tmp/825/):
+  - **OCaml's `#!` scripts (after-tag 32).** The reader now reads a toplevel script as toploop.ml's `use_lexbuf` does: lexer.mll's
+    `skip_hash_bang` (parsing/lexer.mll:905-910 of the pinned 5.5.0: the three lines `#!...`, `...`, `!#` when they match, else
+    the one line `#!...\n`, else nothing), then `Parse.use_file`. `arbace.repr.ocaml.lex`'s `hash-bang-length` and
+    `blank-hash-bang` port it (prep.ae's own-read script read now calls them, the same bytes); `arbace.attach.ocaml/read-local`
+    applies it to a `:toplevel` read only (`Parse.implementation`, `Parse.interface` and `ocdump --use-file` have no skip), holds
+    the lines in the file form's map, `:hash-bang TEXT`, and in mode `:full` in the layout's first gap from the file's bytes
+    (`native/layout-text`'s `:hash-bang N`); the printer of mode `:lines` writes them first (doc/ocaml/SPEC.md §9, S35, a
+    decision recommended, built, not ruled). The five files (astring's, cmdliner's pkg.ml and build.ml, fmt's, uutf's) read now:
+    the ten opam corpora both ways, 540 files, 529 forms and 11 error forms, every one the same both ways, "11 error forms checked
+    against the record, 0 not its", status 0 (11:16:11-11:19:43); before (the branch's base as an overlay), local, 16 error forms,
+    "5 not its", status 1 (11:16:11-11:17:03). The testsuite both ways: 1862, 37 error forms, 0 not its, status 0
+    (11:24:34-11:29:30); the stdlib, the compiler's sources and backend, whiml and the samples both ways: 760, 2 error forms,
+    0 not its, status 0 (11:30:03-11:40:01): the 16 corpora's 3162 files, 50 error forms, each its record's. test/ocaml/read-results.edn does not move: the round trip reads the five as implementations
+    (natively and by ocdump, neither skipping) and passes them by their own verdict, the toplevel's script read, whose skip is
+    the same. Fixtures test/ocaml/scripts/hashbang.ml (one line, mode `:full`) and hashbang3.ml (three lines, mode `:lines`)
+    among `attach check`'s OCaml samples; the control `ocaml hash-bang`: each held both ways, its print beginning with the lines
+    (`:full`'s the file's bytes, the print judge's), and its read with the skip removed (`hash-bang-length` 0) the parser's
+    error form. With the base's arbace/attach/ocaml.ae as an overlay the row fails (both read as `(ocaml/error :syntax "Syntax
+    error")`, nothing held).
+  - **MLIR's five (815's review M4).** Not the reader's own rejections: each section is ill-formed past the construct its test
+    targets (Arith/invalid#36's function is never closed before the next `// -----`; Vector/invalid#161 and #162 write `into
+    vector<1xi32>` after maskedstore's last type; #234 uses `%b : i32` where from_elements resolves `f32`; LLVMIR/invalid#124
+    defines `llvm.metadata`, an op LLVM 23.1.5 does not have), and the read level rejects it there, as mlir-opt's parser would
+    with its parse-time checks off. mlir-opt stops earlier, at a parse-time ODS check of the generated parser
+    (OpFormatGen.cpp:1631-1643, verifyInherentAttrs on the attr-dict: maskedstore's `alignment`, cmpxchg's `access_groups`;
+    :1700-1727, genParserTypeResolution: cmpi's `'lhs' must be ...`, from_elements' `'dest' must be ...`), which is what the
+    directive names. The read level (bin/repr-mlir roundtrip, ML3) makes none of those checks: they are track K's
+    (arbace.mlir.verify-ods), made through the reader's `g/op-parsed-hook` by the diag level, where all five pass
+    (test/mlir/diag-results.edn), and by the oracle judges, where mlir-opt and ours reject each at the same line and column
+    (test/mlir/oracle-results.edn). So the reader is not changed, nor its record: the judge now also takes a recorded rejection
+    after such a failure. `mlir-value-errors` gives a rejection that no directive aims at its line, in a section that has
+    directives, `:parse-time`: the section read again with K's checks through the hook (arbace.mlir.oracle-canonical's
+    `with-parse-time`, DECISION 633-M10: a reader error after one of their failures is that failure, at its place);
+    `mlir-error-match` takes the record's rejection when a directive aims that failure at its line. Decision (recommended,
+    built, not ruled): (a) this, the judge following MLIR's parse order with the existing hook; (b) the read level making K's
+    checks and stopping at the first failure: read-results.edn re-recorded, and the read and print cells would lose the
+    sections whose IR fails a parse-time check but reads (their round trips), which 633-M10 kept; (c) the five as a recorded
+    class of exceptions, by id: a list where a check can decide. Fixtures test/mlir/attach-parse-time.edn (the five sections at
+    the tier's offsets, each with its expected `:parse-time`), read in `mlir error records`' run under their tier ids, not named;
+    the row also checks that each one's `:parse-time` is the fixture's and that the matcher refuses the rejection without it,
+    with its message changed or two lines off. With the judge before 825 (the `:parse-time` clause removed, an overlay) the row
+    fails, the five named `UNRECORDED ERROR`. MLIR's tier whole, local: 9343 sections, 564 error forms checked, "0 not its",
+    status 0 (11:24:26-11:25:14; 815's run: "5 not its", status 1).
+    Both ways: 9343 the same, 564 error forms checked, 0 not its, status 0 (11:41:42-11:46:30).
+
 #### Decisions 791 adds (CR10-J1 onwards)
 
 **DECISION CR10-J1: which read of Java is attached.**

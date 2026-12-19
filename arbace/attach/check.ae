@@ -1249,9 +1249,25 @@
   "mlir error records (queue 815): IR/bad.mlir#0, a section that uses an undeclared value (a rejection no record names), fails by
   name both ways; the matcher takes Dialect/Affine/invalid.mlir#27's recorded rejection (test/mlir/read-results.edn) and refuses it
   with another line, another message or none; with directives (the review's M4) it takes it under one aimed at its line, or the
-  next, whose text its message holds, and refuses it under one aimed two lines off or with other words, and refuses a {:custom}."
+  next, whose text its message holds, and refuses it under one aimed two lines off or with other words, and refuses a {:custom}.
+  The parse-time failures (queue 825): test/mlir/attach-parse-time.edn's five sections, read in the same run under their tier
+  ids, are not named (their recorded rejection taken with the failure a directive aims at its line); each one's :parse-time is
+  the fixture's, and the matcher refuses its rejection without it (the judge before 825), with its message changed or with its
+  line two lines off."
   [^String root]
   (let [er (error-records :mlir) rec (when er ((:records er) root))
+        fx (read-string (slurp (str root "/test/mlir/attach-parse-time.edn")))
+        pts (for [{:keys [id text parse-time]} fx
+                  :let [i (.indexOf ^String id "/") c (subs id 0 i) k (subs id (inc i))
+                        it {:id id :corpus c :args {:text text}}
+                        v (outcome #(at/read-local :mlir {:text text}))
+                        [[_ e]] (when er ((:errors er) it v k))
+                        unp #(error-unrecorded er rec c k %)]]
+              [id (boolean (and (map? e) (= parse-time (:parse-time e)) (nil? (unp e))
+                                (some? (unp (dissoc e :parse-time)))
+                                (some? (unp (assoc-in e [:parse-time :msg] "x")))
+                                (some? (unp (update-in e [:parse-time :line] + 2)))))])
+        pok (boolean (and (= 5 (count pts)) (every? second pts)))
         want (get-in rec ["Dialect" "Affine/invalid.mlir#27"])
         un #(when er (error-unrecorded er rec "Dialect" "Affine/invalid.mlir#27" %))
         mok (boolean (and want (nil? (un want)) (some? (un (update want :line inc))) (some? (un (assoc want :msg "x")))
@@ -1260,9 +1276,12 @@
                             (and (nil? (un (d [[l (subs w 0 (min 12 (count w)))]]))) (nil? (un (d [[(dec l) w] [(+ l 5) "x"]])))
                                  (some? (un (d [[(+ l 2) w]]))) (some? (un (d [[l "not its words"]])))))
                           (some? (un {:custom '(x)}))))]
-    (records-row root :mlir [{:id "IR/bad.mlir#0" :corpus "IR" :args {:text "func.func @f() {\n  \"foo.bar\"(%y) : (i32) -> ()\n  return\n}\n"}}]
+    (records-row root :mlir (into [{:id "IR/bad.mlir#0" :corpus "IR" :args {:text "func.func @f() {\n  \"foo.bar\"(%y) : (i32) -> ()\n  return\n}\n"}}]
+                                  (for [{:keys [id text]} fx] {:id id :corpus (subs id 0 (.indexOf ^String id "/")) :args {:text text}}))
                  "both" [["UNRECORDED ERROR IR/bad.mlir#0" "no recorded rejection"]]
-                 [mok (str "; Dialect/Affine/invalid.mlir#27's recorded rejection " (pr-str want) " its record's, not with another line, message or none: " mok)])))
+                 [(and mok pok) (str "; Dialect/Affine/invalid.mlir#27's recorded rejection " (pr-str want) " its record's, not with another line, message or none: " mok
+                                     "; the parse-time failures (test/mlir/attach-parse-time.edn), each its fixture's, its record's with it, not without it, with "
+                                     "another message or two lines off: " (str/join ", " (for [[id ok] pts] (str id " " ok))))])))
 
 (defn- c-max-nest-row
   "c :max-nest (queue 815's item 31 (a)): the request's nesting bound reaches the parse: a run both ways of c-nest/deep.c, a
@@ -3138,27 +3157,52 @@
              [_ off t] (re-seq #"expected-error\s*(?:@\s*([+-]\d+|above|below))?\s*\{\{(.*?)\}\}" l)]
          [(+ (inc (long i)) (long (cond (nil? off) 0 (= off "below") 1 (= off "above") -1 :else (Long/parseLong (str/replace off "+" ""))))) t])))
 
+(defn- mlir-aimed?
+  "Whether the directives DS aim the message MSG at the line L: one aimed at L, or the line next to it (an operation continued on the
+  next line, the directive's @+1 at its first), whose text MSG holds."
+  [ds l msg]
+  (boolean (some (fn [[dl t]] (and (<= (Math/abs (- (long dl) (long l))) 1) (str/includes? (str msg) t))) ds)))
+
+(defn- mlir-parse-time
+  "The rejection of the section TEXT read with the parse-time ODS checks MLIR's parser makes (queue 825): the checks of a generated
+  parser (OpFormatGen.cpp:1631-1643's verifyInherentAttrs on the attr-dict it reads, :1700-1727's genParserTypeResolution) and
+  Parser.cpp's setPropertiesFromAttribute, track K's ports (arbace.mlir.verify-ods) made through the reader's g/op-parsed-hook, a
+  reader error after one of their failures that failure at its place, where mlir-opt's parse stops (arbace.mlir.oracle-canonical's
+  with-parse-time, DECISION 633-M10): {:line :col :msg}, the section's line, or nil (the read reads, or stops before any)."
+  [^String text]
+  (:error ((requiring-resolve 'arbace.mlir.oracle-canonical/with-parse-time)
+           text #((requiring-resolve 'arbace.repr.mlir/read-section) text))))
+
 (defn- mlir-value-errors
   "An MLIR read's rejections (queue 815's review, M4 and L4): {:error E}, E with :directives, its section's expected-error
   directives (mlir-directives), and a value {:custom C} (a section whose first operation is in a custom form, ML4's) as the error
-  {:custom C}, which no record row matches (read-results.edn holds no `custom:` row: none is live in the tier)."
+  {:custom C}, which no record row matches (read-results.edn holds no `custom:` row: none is live in the tier). A rejection no
+  directive aims at its line, in a section that has some, also carries :parse-time, the section's rejection with MLIR's parse-time
+  ODS checks made (mlir-parse-time; queue 825)."
   [it v k]
   (when (map? v)
-    (cond (:error v) (let [a (:args it) a (if (delay? a) @a a)]
-                       [[k (assoc (:error v) :directives (mlir-directives (str (:text a))))]])
+    (cond (:error v) (let [a (:args it) a (if (delay? a) @a a)
+                           e (:error v) ds (mlir-directives (str (:text a)))]
+                       [[k (cond-> (assoc e :directives ds)
+                             (and (seq ds) (map? e) (not (mlir-aimed? ds (:line e) (:msg e))))
+                             (assoc :parse-time (mlir-parse-time (str (:text a)))))]])
           (:custom v) [[k {:custom (:custom v)}]])))
 
 (defn- mlir-error-match
   "Whether MLIR's rejection E is its record's WANT (queue 815): its line, column and message the record's, and (queue 815's review,
   M4) the message one the section expects there: it holds the text of an expected-error directive aimed at its line, or the
   line next to it (an operation continued on the next line, the directive's @+1 at its first), or the section has none (its
-  file's RUN line under `not`). Five recorded rejections are not (the reader's own, findings: Dialect/Arith/invalid.mlir#36,
-  Dialect/Vector/invalid.mlir#161, #162 and #234, Dialect/LLVMIR/invalid.mlir#124)."
+  file's RUN line under `not`). Or (queue 825) the read level's rejection comes after a parse-time ODS check's failure (E's
+  :parse-time, mlir-parse-time's) that a directive aims at its line so: MLIR's parser stops at that failure, which the read level
+  (bin/repr-mlir roundtrip's, ML3: the syntax; the ODS checks track K's, made through the reader's hook) does not make, so the
+  record holds the syntax's later rejection (Dialect/Arith/invalid.mlir#36, Dialect/Vector/invalid.mlir#161, #162 and #234,
+  Dialect/LLVMIR/invalid.mlir#124: doc/core/SPEC.md, queue 825)."
   [want e]
   (boolean (and (map? e) (string? (:msg e)) (= want (select-keys e [:line :col :msg]))
-                (let [ds (:directives e)]
+                (let [ds (:directives e) pt (:parse-time e)]
                   (or (empty? ds)
-                      (some (fn [[l t]] (and (<= (Math/abs (- (long l) (long (:line e)))) 1) (str/includes? (:msg e) t))) ds))))))
+                      (mlir-aimed? ds (:line e) (:msg e))
+                      (and (map? pt) (string? (:msg pt)) (mlir-aimed? ds (:line pt) (:msg pt))))))))
 
 (def ^:private c-eval-limits
   "C's reads an evaluated repr/c cannot finish (queue 815's item 31, main's word 2026-12-19): torture-compile's four files nesting
@@ -3361,7 +3405,9 @@
                                            (not= :panic (:class e))))))}
    :mlir {:records mlir-error-records :errors mlir-value-errors :match mlir-error-match
           :why (fn [want e] (when (and (map? e) (= want (select-keys e [:line :col :msg])))
-                              "the record's, but no expected-error directive of the section aims these words at its line (the reader's own rejection, a finding)"))}
+                              (str "the record's, but no expected-error directive of the section aims these words at its line"
+                                   (when-let [pt (:parse-time e)] (str ", nor its parse-time ODS failure's, " (pr-str pt)))
+                                   " (the reader's own rejection, a finding)")))}
    :scheme {:records scheme-error-records :errors scheme-value-errors :match scheme-error-match}
    :python {:records py-error-records :errors py-value-errors :match py-error-match}
    :asm {:records (fn [_] {"asm" {:* "a refusal the round trip's rules judge (asm-unread-errors's :why; its :not-input class counted apart)"}}) :errors asm-unread-errors :match (fn [_ e] (and (map? e) (string? (:why e))))}
