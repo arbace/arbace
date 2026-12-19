@@ -4303,13 +4303,11 @@ refused, where b136791a0's judge took it for the same). Its `.ae` writer
     tree (its first file not there). The pinned tree lists rustc-1.99.1's and the library's 2976 files, status 0.
   - A list of two reads that throw (a file not there, a directory): `UNRECORDED` both, `BOUND`, `NOTHING JUDGED`, status 1. A
     list of one read that gives forms and one that throws: `UNRECORDED` and `BOUND`, status 1.
-  - `attach_copy rust DIR` (bin/lib/attach/program.bash's, sourced, unchanged): 16 files of `arbace_crop_paths` copied, each
-    under Rust's sources: the attach layer, the kernel and repr/rust's 11 namespaces. Not copied: arbace/repr/rust/parse/expr.ae,
-    pat.ae and item.ae, which parse.ae loads with `load` (not namespaces, which attach_copy follows). Rust is the first attached
-    crop with such files; whether `attach build rust` finds them (from ARBACE_PATH) is the main host's to see, and a fix, if any,
-    program.bash's.
-  - `attach_crop_ok` in program.bash does not list rust, so `bin/core-kernel attach build|path|program rust` refuse it: queue
-    813 changes that file, and its crop list gains rust with or after it (main's).
+  - `attach_copy rust DIR` (bin/lib/attach/program.bash's, sourced, as 5acbf9b6c left it): 16 files of `arbace_crop_paths`
+    copied, each under Rust's sources: the attach layer, the kernel and repr/rust's 11 namespaces. Not copied:
+    arbace/repr/rust/parse/expr.ae, pat.ae and item.ae, which parse.ae loads with `load` (not namespaces, which attach_copy
+    followed). Rust is the first attached crop with such files. And `attach_crop_ok` did not list rust. Both are closed below
+    ("program.bash's two gaps").
 - **The key** (CR10-R6): crop-sources' `:rust` is arbace/repr/rust.ae, arbace/repr/rust/ (the native reader's lexer, parser and
   dump, the converter, the writer, the full layout, the printer), arbace/attach/rust.ae, tools/rsdump/RUSTC_VERSION (the rustc
   the reader ports, the rs/file form's `:config`) and the five corpus files of test/rust/ (a `:corpus` read's crate, kind,
@@ -4320,13 +4318,36 @@ refused, where b136791a0's judge took it for the same). Its `.ae` writer
     arbace/string.ae.
   - What the key does not cover: arbace.string, the language and the base's runtime, which every crop's forms rest on; the file
     a read loads, a request's, data outside the checkout (a corpus's tree, at its row's digest).
-  - Rust's key at this tree: 42bcee2f61e145ece86f67119557852db5b34f53c19a026eb09dd262f462593b.
+  - Rust's source key at 5acbf9b6c: 42bcee2f61e145ece86f67119557852db5b34f53c19a026eb09dd262f462593b. Since 813's merge the
+    store's key names the base too (CR10-A29): `arbace.attach key rust` at this tree gives
+    ac0ddb2843929870a9fe6f77814c178115fd71d094bf359004ee55d1bf7c6bb9.
 - **The whole check** (`attach check`, 03:01:01-03:03:51 UTC): 191 judged, 0 failed (169 before; Rust's 22 rows). `bin/core-kernel
   attach embedded` (to 03:04:57): PASS, 226 embedded namespaces, none a crop path (arbace/attach/rust.ae and repr/rust stay out
   of the base).
+- **program.bash's two gaps, closed** (main's word, after merging 813's tip 4ea63d787; 2026-12-19, stage 0; logs in the
+  worktree's .tmp/790b/):
+  - `attach_crop_ok` lists rust. At the merge, `bin/core-kernel attach program rust DIR` was refused ("attach: no crop rust",
+    status 2, 03:12:59).
+  - `attach_copy` follows the files the server's loads read with `load`, generically: `attach_loads` runs with RT.load's
+    ARBACE_LOADED_LOG, and each logged file of `arbace_crop_paths` that is no namespace already copied is copied too, under the
+    crop's sources as a namespace's file must be, or the program is refused. `attach_loads` itself, and so `attach embedded`,
+    is unchanged.
+  - The control, failing first. With `attach_crop_ok` alone (the old attach_copy, 03:14:35), rust's src/ holds 16 files of
+    `arbace_crop_paths` and not parse/expr.ae, pat.ae or item.ae. Stage 0 standing in for the compiled program with ARBACE_PATH
+    its src/ alone (no checkout, as CR10-A30 starts a compiled program; ARBACE_ROOT the checkout, as the client sets it),
+    `read-local` of shapes.rs `:full` fails: "Could not locate arbace/repr/rust/parse/expr__init.class,
+    arbace/repr/rust/parse/expr.ae, ..." at parse.ae:1932, status 1 (03:14:51). After (03:16:36), src/ holds the 3 more
+    ("16 files of arbace_crop_paths copied into src/, and 3 files they load"), and the same stand-in reads shapes.rs: 16
+    forms, status 0 (03:16:49).
+  - No other crop moves: `attach program CROP DIR` for c, mlir, scheme, asm, wasm, llvm, jvm, cpp, python, haskell, ocaml and
+    go, before and after, gives src/ with the same file lists and SHA-256s, every copied file byte for byte (6 to 107 files).
+    attachexe/main.ae differs only in its `(def key ...)` line: program.bash is among every crop's sources (`server-sources`),
+    so its edit moves every crop's key, as it must. No `attach build` ran.
+  - After them (2026-12-19 UTC): `attach check` 195 judged, 0 failed (03:17:13-03:20:13; 813's controls `other-base-same-key`
+    and `no-base-key` among them, Rust's 22 rows passing); `attach embedded` PASS (to 03:21:19); rustc-1.99.1 every 10th both
+    ways, 108 the same, 0 thrown (03:21:19-03:23:53; in process 31.9 s, attached 59.1 s).
 - **Owed, the main host's:**
-  - queue 813's program.bash with rust in `attach_crop_ok`, then `bin/heavy-lock bin/core-kernel attach build rust`; check that
-    the build finds parse/expr.ae, pat.ae and item.ae.
+  - `bin/heavy-lock bin/core-kernel attach build rust`.
   - `attach check` and the corpora against the compiled program (`ARBACE_ATTACH_RUST=$(bin/core-kernel attach path rust)`).
   - The whole corpora both ways: `bin/core-kernel attach corpus rust rust:rustc-1.99.1 both 1` (about 28 minutes here, from
     the sample's 166 s) and rustc-1.99.1-library (about 2.2 hours here, from 775 s), with rust-src extracted

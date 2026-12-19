@@ -6,8 +6,9 @@
 # §17.12): arbace/attach.ae and arbace/attach/ are arbace_crop_paths', as the kernel they load is, and so are the readers of
 # MLIR, assembly, Wasm, the JVM and Haskell (repr/mlir and arbace/mlir, repr/asm, repr/wasm and arbace/wasm, repr/jvm,
 # repr/haskell). So src/ holds a copy of every file of arbace_crop_paths that the server's namespaces load (attach_loads over
-# arbace.main, arbace.attach, arbace.attach.server and arbace.attach.CROP, loaded as host_compile loads the embedded ones), as
-# RF14a copies the Rust front; each such file must lie under one of the crop's arbace.attach/crop-sources, the key, or the program
+# arbace.main, arbace.attach, arbace.attach.server and arbace.attach.CROP, loaded as host_compile loads the embedded ones), and
+# every file of arbace_crop_paths those loads read with `load` (RT.load's ARBACE_LOADED_LOG: repr/rust's parse.ae loads
+# parse/expr, pat and item; queue 790), as RF14a copies the Rust front; each such file must lie under one of the crop's arbace.attach/crop-sources, the key, or the program
 # is refused (a reader's edit then always moves the program's key). The base's namespaces among them (repr/c, repr/scheme,
 # repr/llvm, repr/cpp, repr/python: embedded, keyed by the base) are not copied; the key names the base (CR10-A29, below), so an
 # edit of theirs moves it too. Nothing keyed changes: bin/arbace-go and bin/lib/program.bash are called, not edited. Sourced by
@@ -40,7 +41,7 @@
 . "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 
 attach_crop_ok() {
-  case $1 in c|mlir|scheme|asm|wasm|llvm|jvm|cpp|python|haskell|ocaml|go) return 0 ;; *) echo "attach: no crop $1 (c, mlir, scheme, asm, wasm, llvm, jvm, cpp, python, haskell, ocaml, go)" >&2; return 2 ;; esac
+  case $1 in c|mlir|scheme|asm|wasm|llvm|jvm|cpp|python|haskell|ocaml|go|rust) return 0 ;; *) echo "attach: no crop $1 (c, mlir, scheme, asm, wasm, llvm, jvm, cpp, python, haskell, ocaml, go, rust)" >&2; return 2 ;; esac
 }
 
 attach_key() {
@@ -95,10 +96,13 @@ EOS
 
 # attach_copy CROP DIR: the server's files of arbace_crop_paths copied into DIR/src/, at their paths (see the header)
 attach_copy() {
-  local crop=$1 d=$2 t srcs step ns p cp s n=0 bad=0
+  local crop=$1 d=$2 t srcs step ns p cp s g sb n=0 m=0 bad=0
   t=$(mktemp -d "${TMPDIR:-$root/.tmp/tmp}/attach-copy.XXXXXX") || return 1
   printf '%s\n' arbace.main arbace.attach arbace.attach.server "arbace.attach.$crop" > "$t/nss"
-  attach_loads "$t/nss" > "$t/loads" || { rm -rf "$t"; return 1; }
+  # every file the loads read, namespaces and the files a namespace loads with `load` alike (RT.load's ARBACE_LOADED_LOG:
+  # repr/rust's parse.ae loads parse/expr, pat and item; queue 790)
+  : > "$t/loaded"
+  ARBACE_LOADED_LOG=$t/loaded attach_loads "$t/nss" > "$t/loads" || { rm -rf "$t"; return 1; }
   srcs=$( (cd "$root" && arbace_tool -e "(require 'arbace.attach) (doseq [p (arbace.attach/crop-sources :$crop)] (println p))") | grep -v '^Reflection\|^Auto-boxing\|recur arg') \
     || { rm -rf "$t"; echo "attach: the sources of $crop not read" >&2; return 1; }
   while read -r step ns p cp; do
@@ -109,9 +113,21 @@ attach_copy() {
     mkdir -p "$d/src/${p%/*}" && cp -a "$root/$p" "$d/src/$p" || bad=1
     n=$((n + 1))
   done < "$t/loads"
+  # the loaded files that are no namespace of the loads (a `load`ed part of one), of arbace_crop_paths, each under the crop's
+  # sources as a namespace's file must be, or the program refused (queue 790)
+  while read -r sb; do
+    p=$sb.ae
+    [[ $p == arbace/* && -f $root/$p && ! -e $d/src/$p ]] || continue
+    cp=-; for g in "${arbace_crop_paths[@]}"; do [[ $p == $g ]] && { cp=$g; break; }; done
+    [ "$cp" != - ] || continue
+    s=$(while read -r e; do case $p in "$e"|"$e"/*) echo "$e"; break ;; esac; done <<< "$srcs")
+    [ -n "$s" ] || { echo "attach: $crop's server loads the file $p (of arbace_crop_paths' $cp), which none of its sources (arbace.attach/crop-sources, the key) holds" >&2; bad=1; continue; }
+    mkdir -p "$d/src/${p%/*}" && cp -a "$root/$p" "$d/src/$p" || bad=1
+    m=$((m + 1))
+  done < <(LC_ALL=C sort -u "$t/loaded")
   rm -rf "$t"
   [ $bad = 0 ] || { echo "attach: the program of $crop refused (CR10-A28 (a))" >&2; return 1; }
-  echo "attach: $crop's program: $n files of arbace_crop_paths copied into src/" >&2
+  echo "attach: $crop's program: $n files of arbace_crop_paths copied into src/$( [ $m = 0 ] || echo ", and $m files they load")" >&2
 }
 
 attach_loads() {
