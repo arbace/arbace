@@ -4246,8 +4246,9 @@ refused, where b136791a0's judge took it for the same). Its `.ae` writer
       test/rust/roundtrip-rejects.edn);
     - `{:misread DIFF}` when the forms file does not read back as the forms (read-dump's own check; a corpus run fails on it);
     - a throw: a conversion that fails otherwise (`{:class :reader}`), or a request refused before any read (`{:class
-      :request}`): no `:path`, a path that is not a file (a directory: a whole tree is no request), a path not under `:dir`, a
-      corpus test/rust/ does not have, a file no crate of the corpus holds.
+      :request}`): no `:path`, a path that is not a file (a directory: a whole tree is no request), a path not under `:dir` (by
+      its first segment), a key `:read` does not take, an `:edition` not the integer 2015, 2018, 2021 or 2024, a corpus not one
+      of the key's five, a file the corpus does not list, `:corpus` with `:expr` (review 790's L1 to L4, below).
   - `:print {:forms FORMS}` gives the file's Rust text: mode `:full`'s the original (`print-full`), mode `:lines`' the
     printer's layout (`print-file`).
 - **CR10-A15 (a):** the forms are read back, so their maps are the reader's (the rs/file form's `:config`, attributes' maps, the
@@ -4264,7 +4265,9 @@ refused, where b136791a0's judge took it for the same). Its `.ae` writer
   - attrs.rs copied where rustc-1.99.1's corpus has core's root (`.tmp/attach-check/rust/corpus/core/src/lib.rs`, `:corpus`:
     crate core, kind `:root`, the config's `:corpus`; the copy made by `crop-prepare`, the tree the checkout's own);
   - bad.rs, an unclosed delimiter (`crop-prepare`'s): an `rs/error` both ways;
-  - refused both ways before any read: test/rust/sample (a directory), absent.rs, `:corpus "absent"`.
+  - refused both ways before any read: test/rust/sample (a directory), absent.rs, `:corpus "absent"`; since review 790,
+    shapes.rs with `:edition "2021"`, `:edition 1999` and `:editon 2015`, core/src/lib.rs with `:corpus` and `:expr`, and
+    attrs.rs as core/src/notlisted.rs (a file rustc-1.99.1 does not list); and read, attrs.rs as `..x.rs` under `:dir`.
 
   The rows: 16 samples the same both ways; `rust print` (11 printed both ways the same, the `:full` ones the original text);
   `rust printed back` (4); `rust garbled-forms`; `rust judge controls` (6 of 6); `rust canon-removed` (10 of 16 refused);
@@ -4319,8 +4322,10 @@ refused, where b136791a0's judge took it for the same). Its `.ae` writer
   - What the key does not cover: arbace.string, the language and the base's runtime, which every crop's forms rest on; the file
     a read loads, a request's, data outside the checkout (a corpus's tree, at its row's digest).
   - Rust's source key at 5acbf9b6c: 42bcee2f61e145ece86f67119557852db5b34f53c19a026eb09dd262f462593b. Since 813's merge the
-    store's key names the base too (CR10-A29): `arbace.attach key rust` at this tree gives
-    ac0ddb2843929870a9fe6f77814c178115fd71d094bf359004ee55d1bf7c6bb9.
+    store's key names the base too (CR10-A29): `arbace.attach key rust` at this tree gave
+    ac0ddb2843929870a9fe6f77814c178115fd71d094bf359004ee55d1bf7c6bb9, and after review 790's fixes (attach/rust.ae)
+    b1c8dfcd72e55fba30b32d6a3f545c1a1564ed801d4053145a11b186d1f4ee05 (Go's, attach/go.ae edited too,
+    6b30ee9d248f4e79b881ebb6e209a543061776d6a1ca8079ae93f804ceb483a1).
 - **The whole check** (`attach check`, 03:01:01-03:03:51 UTC): 191 judged, 0 failed (169 before; Rust's 22 rows). `bin/core-kernel
   attach embedded` (to 03:04:57): PASS, 226 embedded namespaces, none a crop path (arbace/attach/rust.ae and repr/rust stay out
   of the base).
@@ -4346,6 +4351,62 @@ refused, where b136791a0's judge took it for the same). Its `.ae` writer
   - After them (2026-12-19 UTC): `attach check` 195 judged, 0 failed (03:17:13-03:20:13; 813's controls `other-base-same-key`
     and `no-base-key` among them, Rust's 22 rows passing); `attach embedded` PASS (to 03:21:19); rustc-1.99.1 every 10th both
     ways, 108 the same, 0 thrown (03:21:19-03:23:53; in process 31.9 s, attached 59.1 s).
+- **Fixed (review 790):** one M and five L (2026-12-19, stage 0, 4 cores; logs in the worktree's .tmp/790c/).
+  - **M1, error forms checked against a record** (CR10-R8). Before, `corpus` counted a `{:error E}` value as judged and the same
+    when both ways agreed, against no record. dump-forms turns any throw of the native lexer or parser into `rsdump/error
+    "native reader failed: ..."`, so the reader's own crash, or a valid file rejected, passed. Now `error-records` (check.ae,
+    beside `thrown-records`) gives a crop's error forms a record. In a corpus run, each error form of corpus C under id C/KEY
+    must match its row, or fail by name (`UNRECORDED ERROR ID: ...`, the run's status 1).
+    - Rust's record is test/rust/roundtrip-rejects.edn's entries of the files each corpus lists (today one, crates-2026-10-18's
+      erased-serde-0.4.10/src/features_check/error.rs). The match is the message (`error: ` cut, as
+      arbace.repr.rust's rejection-message cuts it) and the span. An error form with no diagnostic never matches.
+    - Go's: test/repr/go/native-check-results.edn counts the files go/parser rejects (`:rejected`) and names none. So std
+      and test, whose counts are 0, have the empty record: every error form fails by name. linux-errtest's 73 stay judged by
+      equality alone (`:unchecked`). Before this, Go's error forms, those 73 among them, were judged only by equality both
+      ways, never by record.
+    - Failing first: the reviewer's overlay of native.ae (an NPE on INJECT_NPE, a diagnostic on INJECT_DIAG) and its three-item
+      list. At 0474bed33: "3 the same both ways", status 0 (03:31:04). After: `UNRECORDED ERROR rustc-1.99.1/npe.rs` (no
+      diagnostic) and `.../diag.rs`, "2 error forms checked against the record, 2 not its", status 1 (03:35:26).
+    - The durable controls, rows `rust error records` and `go error records` of `attach check`, each one corpus run both
+      ways:
+      - Rust's reads bad.rs under id rustc-1.99.1/bad (not in the record), which must fail by name, and erased-serde's file
+        under crates-2026-10-18/ (its text, one string literal, made by crop-prepare), which must match its record. The matcher
+        must also refuse that rejection with its message changed or its diagnostic dropped.
+      - Go's reads semi1.go under test/bad (it must fail by name) and under linux-errtest/bad (unchecked, it must not).
+      - The same two lists under 0474bed33's check.ae (an ARBACE_PATH overlay) give status 0, "2 the same" (03:38:49,
+        03:38:52), so both rows fail there.
+  - **L1:** `:read` refuses a key it does not take (`:editon`), and an `:edition` that is not the integer 2015, 2018, 2021 or
+    2024 (`"2021"` threw a ClassCastException with no ex-data; 1999 was read). Go's `:read` refuses an unknown key too
+    (`request-keys`; the sample `{:package "errors" :gooss "linux"}`, `go request keys`).
+  - **L2:** `:corpus` with `:expr` is refused (the corpus gives the file's kind).
+  - **L3:** a `:corpus` read of a file the corpus does not list is refused before crate-of (whose longest-directory fallback
+    took any file under a crate's directory), as this section said.
+  - **L4:** "under `:dir`" is the relative path's first segment not `..`, so `..x.rs` directly under `:dir` is read. Go's
+    `:path` had the same string test and has the same fix.
+  - **L5:**
+    - A corpus file is parsed once while its path, size and modification time stay (`corpus-of`), and the same map goes to
+      crate-of, whose memo then hashes nothing again. Measured in process: rustc-1.99.1-ui's first read 118 ms, the next 100
+      0 ms, against 364 ms for 3 reads the old way; crates-2026-10-18's, 37 ms and 0 ms, against 103 ms.
+    - A server killed mid-read leaves its temporary directory. Each is now named `attach-rust-PID-...`, and when the namespace
+      loads it removes those whose PID is not running. A probe: a directory of PID 999999 was removed, one of PID 1 kept.
+    - The reviewer's note on the key: `:corpus` takes only the five corpora the key names (`corpora`), so a sixth file under
+      test/rust/ cannot shape forms outside the key.
+  - After them: `attach check` 204 judged, 0 failed (03:35:34-03:38:35; Rust's rows 22 samples, `rust error records`, and
+    `go error records`; core-attach's inputs gain the four other corpus files and roundtrip-rejects.edn, which the rows and a
+    `:corpus` read now read). rustc-1.99.1 every 10th both ways from a fresh extraction of rust-src-1.99.1-r0.apk (its SHA-256
+    checked): 108 the same, 0 error forms, 0 thrown (03:39:13-03:42:04; in process 35.4 s, attached 65.4 s).
+  - **M1 across CR10** (main's word: one CR10 task for the rest). How each attached crop's error forms are judged in a corpus
+    run:
+    - Against a record: Rust (roundtrip-rejects.edn) and Go (std's and test's, the empty record), both since this fix.
+    - By equality both ways alone, where a reader gives error values: C (`{:error [...]}`), MLIR (`{:error {:line :col
+      :msg}}`), Scheme (a value with `:error`), Wasm (a script's command with `:malformed M`, or `:crash M`, another exception's message:
+      the reader's own failure as a value, as Rust's was), Python (`{:error (python/error ...)}`),
+      Haskell (`{:error TEXT}`), OCaml (`{:error (ocaml/error ...)}`), and Go's linux-errtest.
+    - No error value (a rejection throws, judged as thrown): assembly, LLVM, the JVM, C++.
+    - None of them is one table line. Python has a record keyed by file with messages (test/python/corpora.edn's `:rejected`
+      rows), but its rows hold `:type-comments` rejections a default read does not give, and its messages need a matcher of
+      `python/error`. OCaml's corpora.edn names one corpus's `:ocdump-rejects` files without messages, and counts another's
+      61. The others have no record of rejected files keyed by id.
 - **Owed, the main host's:**
   - `bin/heavy-lock bin/core-kernel attach build rust`.
   - `attach check` and the corpora against the compiled program (`ARBACE_ATTACH_RUST=$(bin/core-kernel attach path rust)`).
@@ -4771,6 +4832,23 @@ which writes the forms file and checks it reads back).
 **DECISION CR10-R7: Rust's forms dialect.** test/core/dialects.edn had no Rust entry.
 - (a) **A new entry, `"rust-forms"`, version 1** (appended, as `"ocaml-forms"` was): the forms file repr/rust writes, read back.
 - (b) None: CR6 refuses a unit of a dialect it does not know.
+- *Recommended: (a).* Built.
+
+**DECISION CR10-R8: a corpus run's error forms (review 790's M1).** An error form judged the same both ways said nothing of
+whether the file is one the reader should reject.
+- (a) **Checked against a record, per crop** (`error-records`, as `thrown-records` checks throws): each error form must match
+  its file's row, or fail by name. A corpus whose record only counts is `:unchecked`.
+- (b) A bound per corpus, as attach-thrown.edn's: it counts, so one wrong rejection could hide behind another right one's
+  absence.
+- (c) Equality only, as before: the reader's own crash passes as a value.
+- *Recommended: (a).* Built for Rust and Go; the other crops listed (§17.11's Rust, "Fixed (review 790)").
+
+**DECISION CR10-R9: a killed Rust server's temporary directory (review 790's L5).**
+- (a) **Named by the server's PID and removed when the namespace next loads, if that PID is not running**: no run of its own,
+  no directory of a live server touched.
+- (b) Left to the system's temporary directory cleaning: TMPDIR is the checkout's .tmp/tmp under bin/, which nothing cleans.
+- (c) The dump kept in memory: read-dump takes a dump file and writes a forms file, and CR10-R1 (a) changes nothing in
+  repr/rust.
 - *Recommended: (a).* Built.
 
 ### 17.12 The attach layer out of the executables (queue 807)

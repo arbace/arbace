@@ -18,8 +18,9 @@
   file (rustc's first error of the parse, as the dump's rsdump/error and rsdump/diagnostic give it; the round trip's own
   verdict, test/rust/roundtrip-rejects.edn), or {:misread DIFF} when the forms file does not read back as the forms (the
   converter's own check, read-dump's :misread). A conversion that fails otherwise throws ({:class :reader}); a request that
-  names no file, a directory, a corpus not there or a file no crate of it holds is refused before any read ({:class
-  :request}). :print {:forms FORMS} is the file's Rust text: mode :full's the original (print-full), mode :lines' the printer's
+  names no file, a directory, a file not under :dir, a key it does not take, an edition not 2015, 2018, 2021 or 2024, a corpus
+  not one of the key's five, a file the corpus does not list, or :corpus with :expr, :edition, :crate, :crate-type or :ns-root is
+  refused before any read ({:class :request}; queue 790's review, L1-L4). :print {:forms FORMS} is the file's Rust text: mode :full's the original (print-full), mode :lines' the printer's
   layout (print-file). No sorted map or set and no record: the forms are the forms file's read back (CR10-A15 (a))."
   (:require [arbace.repr.rust :as rr]
             [arbace.repr.rust.native :as nv]
@@ -43,21 +44,61 @@
   (when (.isDirectory f) (doseq [c (.listFiles f)] (delete-tree c)))
   (.delete f))
 
+(def request-keys
+  "The keys a :read takes; any other is refused (queue 790's review, L1: a misspelt key was ignored)."
+  #{:path :dir :corpus :edition :expr :full :crate :crate-type :ns-root})
+
+(def editions "The editions a :read takes (rustc 1.99.1's; queue 790's review, L1)." #{2015 2018 2021 2024})
+
+(def corpora
+  "The corpora a :corpus read takes: test/rust/corpus-NAME.edn of these names, the files Rust's key names (arbace.attach's
+  crop-sources; queue 790's review: another corpus file would shape forms outside the key)."
+  #{"rustc-1.99.1" "rustc-1.99.1-library" "rustc-1.99.1-compiler" "crates-2026-10-18" "rustc-1.99.1-ui"})
+
+(def ^:private corpus-cache
+  "{NAME [IDENTITY CORPUS FILES]}: a corpus file parsed once while its path, size and modification time stay (queue 790's review,
+  L5: each read parsed and hashed it again, 114 ms a read for the UI suite's), FILES the set of every crate's :files."
+  (atom {}))
+
+(defn- corpus-of
+  "The corpus NAME's map and the set of its files, from the checkout's test/rust/corpus-NAME.edn; refused when NAME is not one
+  of corpora or its file is not there."
+  [corpus]
+  (when-not (and (string? corpus) (contains? corpora corpus))
+    (refuse (str ":corpus is one of " (str/join ", " (sort corpora)) ", not " (pr-str corpus))))
+  (let [cf (java.io.File. (str (root) "/test/rust/corpus-" corpus ".edn"))
+        _ (when-not (.isFile cf) (refuse (str ":corpus " corpus ": no test/rust/corpus-" corpus ".edn")))
+        id [(.getPath cf) (.length cf) (.lastModified cf)]
+        [i c fs] (get @corpus-cache corpus)]
+    (if (= i id)
+      [c fs]
+      (let [c (read-string (slurp cf))
+            fs (set (for [k (:crates c) f (:files k)] f))]
+        (swap! corpus-cache assoc corpus [id c fs])
+        [c fs]))))
+
 (defn request
   "A read's file, its name and its configuration: {:file ABS :rel NAME :edition E :expr X :corpus C}, C the corpus's map; refused
   before any read."
   [{:keys [path dir corpus edition expr] :as args}]
+  (when-let [k (first (remove request-keys (keys args)))]
+    (refuse (str "a :read takes " (str/join " " (sort request-keys)) ", not " (pr-str k))))
   (when-not (string? path) (refuse ":path names one Rust file, a string"))
+  (when (and (some? edition) (not (and (integer? edition) (contains? editions (long edition)))))
+    (refuse (str ":edition is one of " (str/join ", " (sort editions)) ", an integer, not " (pr-str edition))))
+  (when (and corpus expr)
+    (refuse ":corpus gives the file's kind (its :include-expr-files are expressions); :expr goes without it"))
   (let [f (.getAbsoluteFile (java.io.File. ^String path))
         _ (when-not (.isFile f) (refuse (str ":path " path " is not a file")))
         d (.getAbsoluteFile (java.io.File. (str (or dir (.getParent f)))))
-        rel (str (.relativize (.toPath d) (.toPath f)))
-        _ (when (or (str/starts-with? rel "..") (.isAbsolute (java.io.File. rel))) (refuse (str ":path " path " is not under :dir " dir)))
-        c (when corpus
-            (when-not (and (string? corpus) (re-matches #"[A-Za-z0-9._-]+" corpus)) (refuse ":corpus is a corpus's name, a string"))
-            (let [cf (java.io.File. (str (root) "/test/rust/corpus-" corpus ".edn"))]
-              (when-not (.isFile cf) (refuse (str ":corpus " corpus ": no test/rust/corpus-" corpus ".edn")))
-              (read-string (slurp cf))))
+        rp (.normalize (.relativize (.toPath d) (.toPath f)))
+        ;; a name relative to :dir, its first segment not .. (queue 790's review, L4: a file named ..x.rs is under it)
+        _ (when (or (.isAbsolute rp) (zero? (.getNameCount rp)) (= ".." (str (.getName rp 0))))
+            (refuse (str ":path " path " is not under :dir " dir)))
+        rel (str rp)
+        [c fs] (when corpus (corpus-of corpus))
+        ;; a file the corpus lists (queue 790's review, L3: crate-of's longest-directory fallback took any file under a crate)
+        _ (when (and c (not (contains? fs rel))) (refuse (str ":corpus " corpus " does not list " rel)))
         crate (when c (or (rr/crate-of c rel) (refuse (str ":corpus " corpus " has no crate holding " rel))))]
     (when (and c (or edition (:crate args) (:crate-type args) (:ns-root args)))
       (refuse ":corpus gives the crate and the edition; :edition, :crate, :crate-type and :ns-root go without it"))
@@ -80,7 +121,8 @@
         diag (some #(when (and (seq? %) (= 'rsdump/diagnostic (first %))) (second %)) dump)]
     (if err
       {:error (list 'rs/error err diag)}
-      (let [tmp (.toFile (java.nio.file.Files/createTempDirectory "attach-rust" (make-array java.nio.file.attribute.FileAttribute 0)))]
+      (let [tmp (.toFile (java.nio.file.Files/createTempDirectory (str "attach-rust-" (.pid (java.lang.ProcessHandle/current)) "-")
+                                                                   (make-array java.nio.file.attribute.FileAttribute 0)))]
         (try
           (let [df (java.io.File. tmp "dump.edn")
                 _ (spit df (str (str/join "\n" (binding [*print-meta* false] (mapv pr-str dump))) "\n"))
@@ -96,6 +138,22 @@
               :misread {:misread (:error r)}
               (throw (ex-info (str "attach rust: " rel ": the conversion failed: " (:error r)) {:class :reader}))))
           (finally (delete-tree tmp)))))))
+
+(defn- clean-stale!
+  "Removes the temporary directories of servers no longer running (attach-rust-PID-..., PID not alive): a server killed mid-read
+  (a deadline, a detach) leaves its dump behind, as `finally` does not run on a kill (queue 790's review, L5). Run once, when the
+  namespace loads; a running process's directories are left."
+  []
+  (try
+    (let [d (java.io.File. (System/getProperty "java.io.tmpdir"))]
+      (doseq [^java.io.File x (or (.listFiles d) [])
+              :let [m (re-matches #"attach-rust-(\d+)-.*" (.getName x))]
+              :when (and m (.isDirectory x)
+                         (not (.isPresent (java.lang.ProcessHandle/of (Long/parseLong (second m))))))]
+        (delete-tree x)))
+    (catch Throwable _ nil)))
+
+(clean-stale!)
 
 (defn print-local
   "repr/rust's print of {:forms FORMS}: the file's Rust text, mode :full's the original, mode :lines' the printer's layout."

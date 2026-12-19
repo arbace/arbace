@@ -35,9 +35,15 @@
   ^String [args]
   (or (:goroot args) (System/getenv "ARBACE_GOROOT") "/root/tamago-go"))
 
+(def request-keys
+  "The keys a :read takes; any other is refused (queue 790's review, L1: a misspelt key was ignored, Go's as Rust's)."
+  #{:package :path :with :dir :goroot :goos :goarch :full})
+
 (defn spec
   "The corpus spec of a request: one load, the package's in GOROOT/src or the program's in its :dir."
   [{:keys [package path with dir goos goarch] :as args}]
+  (when-let [k (first (remove request-keys (keys args)))]
+    (refuse (str "a :read takes " (str/join " " (sort request-keys)) ", not " (pr-str k))))
   (let [g (goroot args)
         cfg {:goroot g :goos (or goos "tamago") :goarch (or goarch "amd64")}]
     (when-not (= 1 (count (filter some? [package path])))
@@ -52,9 +58,12 @@
                    (assoc cfg :mode :packages :cwd (str g "/src") :args [package]))
                (let [f (.getAbsoluteFile (java.io.File. (str path)))
                      d (.getAbsoluteFile (java.io.File. (str (or dir (.getParent f)))))
-                     rel (str (.relativize (.toPath d) (.toPath f)))]
+                     rp (.normalize (.relativize (.toPath d) (.toPath f)))
+                     rel (str rp)]
                  (when-not (.isFile f) (refuse (str ":path " path " is not a file")))
-                 (when (str/starts-with? rel "..") (refuse (str ":path " path " is not under :dir " dir)))
+                 ;; its first segment not .. (queue 790's review, L4, Go's as Rust's: a file named ..x.go is under :dir)
+                 (when (or (.isAbsolute rp) (zero? (.getNameCount rp)) (= ".." (str (.getName rp 0))))
+                   (refuse (str ":path " path " is not under :dir " dir)))
                  (when-not (and (sequential? (or with [])) (every? string? with))
                    (refuse ":with is the program's other files, a vector of strings"))
                  (assoc cfg :mode :files :cwd (.getPath d) :args [(str/join "," (cons rel with))])))]}))
