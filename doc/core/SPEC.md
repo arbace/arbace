@@ -8687,7 +8687,7 @@ In test/gate/crops/js.edn, after §29.5's core-js:
           "arbace/kernel.ae" "arbace/kernel/js.ae" "arbace/kernel/control.ae" "arbace/js/dialect.ae" "test/js/dialect.edn"
           "test/js/essential-eval.txt" "test/js/features.edn" "test/js/jsi/run" "test/core/kernel/js_sample.js"
           "test/core/kernel/js_sample_strict.js" "test/core/kernel/js_sample_module.js" "test/core/kernel/js_sample_wind.js"
-          "test/core/kernel/js_sample_lone.js"
+          "test/core/kernel/js_sample_lone.js" "test/core/kernel/js_sample_runtime.js"
           "test/core/kernel/js-run-results.edn" "test/core/flat.edn" "test/core/cstruct.edn" "test/core/managed.edn"
           "test/core/control.edn" "test/core/cr11.edn" "test/core/dialects.edn"]
  :summary ["^core.js run|^   FAIL|^   DIFF|^   refused |^   fallback " 30]}
@@ -8790,3 +8790,106 @@ equal, 0 different, 130 refused (no-unit 42, run-time 88), steps jsi's in 1,037 
 judged, 0 failed; `js --essential` 1,107 units, 1,065 printed back byte for byte, 42 refused, 119,104 operations.
 
 The main host's runs: §29.13's, with the sample's 16 cases and 14 controls; the record expected unchanged.
+
+### 29.15 J-S4's first part: code made at run time on the core (queue 821)
+
+Built on branch core-js-s4-821-1219 from 3c477c5e2 (J-S2 with its review's fixes), this host (arm64, stage 0, light runs,
+GOMAXPROCS 4). The brief's first item: the 88 rows J-S2 refused `run-time` (a direct eval's code 74; a Function's body, an
+indirect eval's code and `$262.evalScript`'s script 14) lowered on the core through jsi's front end at run time, each unit's key
+holding its goal and strictness, never a silent fallback. No operation, attribute or dialect version is added
+(test/core/dialects.edn unchanged); arbace.kernel.js and its judge are unchanged.
+
+**The lowering at run time** (go/arbace/corejs/lower.ae):
+
+- **Where the unit comes from.** jsi's front end makes the unit as the run goes (rt's evalCompile, dynCompile, the host's
+  evalScript: parsed and lowered to jsi's IR with the caller's context). Its functions run on jsi's machine only through
+  `FuncCode.Body()`, the one compile site; in a program with registered units, the first entry of a function of a unit no
+  registration names and its host did not mark known (`AOTKnown`, a file's) asks `rt.AOTRunTime` once for the unit's bodies
+  (go/arbace/js/rt/aotattach.ae, its call in machine.ae's Body: one line changed, a field and two functions added; J-S4-D2).
+- **The lowering.** corejs's `runTime` lowers each `js.func` of the live unit into the operations the evaluator compiles (the
+  forms `parseOp` makes of the kernel's text), as arbace.kernel.js lowers one ahead: its table (§29.2, the same 123 ops and
+  the core's attributes), its try (a prompt, a wind, a wind holding the prompt), its suspensions (one-shot captures), its winds
+  (iterator-guard, dispose-scope), the control ops' `:id` and `:target` as `:label`, a double `(float "TEXT" f64)` by jsi's own
+  `ir.Double` (Java's Double.toString), a string as the reader makes it (a lone surrogate its generalized UTF-8). Then the
+  functions are compiled (`comp.region`, each held to its frame's register count) and attached: every function of the unit runs
+  on the evaluator, none counted interp-dynamic. A refusal (an op with no core operation, a collision, a shape) leaves the
+  unit to jsi's machine, its functions counted interp-dynamic as at J-S2, so the row is refused `run-time` (J-S2-D3), and the log
+  names it (`jsi-run-time GOAL STRICTNESS CLASS OP KEY`).
+- **The key** (J-S4-D3): `rt.AOTUnitKey` of the live unit, MakeUnitKey of its text with its goal (`eval` for an eval's code,
+  `script` for a Function's and evalScript's) and its strictness; logged `run-time GOAL STRICTNESS KEY N`. A unit is lowered
+  from its live IR, never looked up by its key: a direct eval's text in another context (its function, method, derived, field
+  and private names, jsi's evalGoal) lowers otherwise, and jsi's own eval cache is keyed by that context.
+- **Held to the kernel's lowering, two ways.** (1) `jscore lower-check INDEX`: every unit the essential run lowers ahead,
+  lowered again here from jsi's unit and compared with the kernel's kept text operation for operation (`canon`: name, results,
+  operands, location, attributes by key, a double by its bits, regions; ids, which the evaluator never reads, left out):
+  1,048 of 1,048 the same. (2) Each unit made at run time is dumped (`CORE_JS_DUMP`: its IR as jsi prints it, its text, its goal,
+  strictness and key, this lowering's canonical text); after the run, the distinct ones are judged by J-S1's judge
+  (arbace.kernel.js judge: the round trip, the lift, the flow, the table, the header's `:key` jsi's key of the text at its goal
+  and strictness) and the kernel's lowering of each held to this one's (`jscore core-canon`): 641 units made at run time, 640
+  distinct, 640 judged pass, 640 of 640 the kernel's.
+- **`CORE_JS_RUNTIME=off`**: J-S2's behavior (the code made at run time left to jsi's machine), the control runtime-off.
+  `CORE_JS_LOWER_FAULT` (swap-args, drop-finally, drop-op, refuse): the faulty lowering at run time, the controls' (the driver
+  passes `JS_RUN_LOWER_FAULT` for the by-hand control of the essential run).
+
+**The sample's new case and controls** (§29.10's table gains four rows): js_sample_runtime.js (direct evals sloppy and strict,
+in a function, nested, under a with; indirect evals; Function's bodies with parameters, a generator, a class, a try; for-of,
+destructuring and a template in eval's code; an async function made at run time; `$262.evalScript`), equal, its steps and
+printed output jsi's, and the log must show its units made at run time lowered (`run-time` lines) and none left
+(`jsi-run-time`); js_sample (its direct eval) equal, as well, no longer refused.
+
+| control | the change | expected |
+|---|---|---|
+| runtime-off | `CORE_JS_RUNTIME=off` (J-S2's evaluator) | `refused:run-time/core.eval` |
+| runtime-swap | the lowering at run time with a call's arguments reversed | `different:`, `printed: jsi "…123/xyz…"` (the evaluator 321/zyx) |
+| runtime-finally | the lowering at run time with a finally's region emptied | `different:`, the printed loop without its finally's `f` |
+| runtime-refused | the lowering at run time refusing every unit | `refused:run-time/core.eval`, and the log's `jsi-run-time … op js.func` line |
+
+Failing first: with 3c477c5e2's evaluator (`CORE_JS_EXE`, its build at key d8e00f2a…) the new sample gives js_sample and
+js_sample_runtime `refused run-time/core.eval` (FAIL), runtime-swap and runtime-finally `refused:run-time/core.eval` (FAIL),
+runtime-refused unnamed (FAIL): rc 1. On the branch: 17 cases, 18 controls, ok. The essential run's by-hand mutants
+(`JS_RUN_LOWER_FAULT`): drop-op gives lower-check 83 of 1,048 the same, 49 rows different, 20 STEPS rows, the run-time units the
+kernel's in 150 of 221: rc 1; swap-args gives lower-check 192 of 1,048: rc 1 (no unit made at run time in the essential set
+calls with more than one argument or holds a try: the sample's runtime-swap and runtime-finally catch those).
+
+**The 88 rows, before and after** (`js-run --essential`): each of the 88 moves from `refused run-time` to `equal`, its steps
+jsi's, with no fallback: QuickJS's test_builtin.js's test_eval, test_function and test_string, test_closure.js and
+test_language.js; test262's and test262-strict's operator tests under language/expressions (addition to void: their
+S11.*_A1 tests evaluate the operator in an eval), language/eval-code (direct and indirect), annexB/language/eval-code,
+language/types/reference, language/statements/variable and function, language/comments/hashbang/eval-indirect.js, and the
+built-ins' cross-realm tests (Function/internals/Call/class-ctor-realm.js, Proxy/apply and Proxy/construct's
+arguments-realm.js, ThrowTypeError/distinct-cross-realm.js: `$262.createRealm`'s evalScript). The record moves: `{:runs 1037
+:equal 995 :different 0 :refused {:no-unit 42} :fallbacks {}}` (J-S2's 907, 88 run-time); no other row moved.
+
+**DECISION J-S4-D1: where code made at run time is lowered.** *Built: (a), as recommended; not ruled.*
+- (a) **In Go, in corejs, as the run goes: a second lowering beside arbace.kernel.js's, held to it operation for operation on
+  every unit lowered ahead and on every unit made at run time, each of those judged by J-S1's judge after the run.**
+- (b) Two passes: the units made at run time dumped by a first run, lowered by the kernel, a second run attaching them by key: one
+  lowering, but every run twice, and a direct eval's unit keyed by its text alone where its IR depends on its context.
+- (c) The kernel's lowering called at run time (stage 0 a process a unit): seconds a unit, the tools' host inside a run.
+- (d) Left refused (J-S2-D3 (a)): 88 essential rows refused, and test262's eval-code and every Function test with them.
+- *Recommended: (a).* J-S2-D3 named (c) of its own as the later step; the brief's ruling asks for it now.
+
+**DECISION J-S4-D2: the hook in jsi.** *Built: (a), as recommended; not ruled.*
+- (a) **`rt.AOTRunTime`, a second export beside `rt.AOTStep`: asked once a unit made at run time, from `FuncCode.Body()`;
+  nil in jsi and in js2g's programs, so their behavior is unchanged. jsi's key moves again (a156d5cb… to d9d67303…), its
+  records must not move, and its checks are owed at the new key (§29.13's list).**
+- (b) No hook: corejs cannot see a unit made at run time (aotAttach consults the registry by key only), so (d) of J-S2-D3.
+- (c) The evaluator inside package rt (CR11-J8 (c)).
+- *Recommended: (a).* CR11-J8 (a) ruled "jsi unchanged" with CR11-J9's one export; this is a second export the brief's first
+  item needs (it names the jsi checks the key move owes), written here for the user to rule.
+
+**DECISION J-S4-D3: a unit made at run time's key.** *Built: (a), as recommended; not ruled.*
+- (a) **`rt.AOTUnitKey` of the live unit (its text, goal and strictness), logged and in its header for the judge; the unit
+  lowered from its live IR, never looked up by key.**
+- (b) jsi's eval cache key (the goal with the caller's context, evalGoal): exact for a direct eval, but rt's, not exported.
+- *Recommended: (a).*
+
+**DECISION J-S4-D4: what the record holds.** *Built: (a), as recommended; not ruled.*
+- (a) **The shared shape unchanged: the 88 rows equal, no fallback; the units made at run time printed (their count, distinct,
+  judged, the kernel's) and held by the run (rc 1 on any not judged pass or not the kernel's), not recorded.**
+- (b) A `:run-time-units` count in the record: one crop's field in the shape every crop shares.
+- *Recommended: (a).*
+
+The main host's runs (owed): `bin/core-kernel js-run-sample` and `js-run --essential` on linux-amd64, expecting 17 cases, 18
+controls and the record above; jsi's checks at its key d9d67303… (§29.13's list); and J-S3, which now meets test262's whole
+eval-code with the lowering at run time.

@@ -1,0 +1,659 @@
+;; corejs: the lowering at run time (doc/core/SPEC.md §29.15; queue 821): a unit made at run time (a direct eval's code, an
+;; indirect eval's, a Function's body, $262.evalScript's: jsi's front end makes it as the run goes) lowered onto the core here,
+;; in Go, as arbace.kernel.js lowers a unit ahead (§29.1-§29.2: its table, its try, its suspensions and its winds), into the
+;; operations the evaluator compiles (the reader's, parseOp's), and attached through rt.AOTRunTime. The lowering ahead stays
+;; the one J-S1's judge holds; this one is held to it operation for operation on every unit the essential run lowers ahead
+;; (CORE_JS_LOWER_CHECK, canon) and on every unit it makes at run time (CORE_JS_DUMP, judged by J-S1's judge after the run).
+(in-ns 'go.arbace.corejs) (go/file "lower.go" :doc "corejs: the lowering at run time (doc/core/SPEC.md §29.15; queue 821): a unit made at run time (a direct eval's code, an\nindirect eval's, a Function's body, $262.evalScript's: jsi's front end makes it as the run goes) lowered onto the core here,\nin Go, as arbace.kernel.js lowers a unit ahead (§29.1-§29.2: its table, its try, its suspensions and its winds), into the\noperations the evaluator compiles (the reader's, parseOp's), and attached through rt.AOTRunTime. The lowering ahead stays\nthe one J-S1's judge holds; this one is held to it operation for operation on every unit the essential run lowers ahead\n(CORE_JS_LOWER_CHECK, canon) and on every unit it makes at run time (CORE_JS_DUMP, judged by J-S1's judge after the run).\n" :imports [
+
+
+    ^{:line 10} [fmt "fmt"]
+    ^{:line 11} [math "math"]
+    ^{:line 12} [os "os"]
+    ^{:line 13} [sort "sort"]
+    ^{:line 14} [strconv "strconv"]
+    ^{:line 15} [strings "strings"]
+    ^{:line 16} [utf8 "unicode/utf8"]
+
+    ^{:line 18} [ir "arbace/js/ir"]
+    ^{:line 19} [rt "arbace/js/rt"]])
+
+
+
+(go/type coreOp "coreOp is a js op's core operation and the attributes that are the core's (arbace.kernel.js's table, SPEC §29.2)\n" (struct
+    ^{:line 24 :tag string} name
+    ^{:line 25 :tag kmap} fixed))
+
+
+(go/var lowerTable (lit (map string coreOp)
+    ^{:line 29} ["const" (lit _ "core.const" (lit kmap))]
+    ^{:line 30} ["regexp" (lit _ "obj.new" (lit kmap (conv kw "class") "RegExp"))]
+    ^{:line 31} ["template-object" (lit _ "obj.new" (lit kmap (conv kw "class") "TemplateObject" (conv kw "once") (conv kw "site")))]
+    ^{:line 32} ["concat" (lit _ "str.concat" (lit kmap))]
+    ^{:line 33} ["get-local" (lit _ "place.get" (lit kmap))]
+    ^{:line 34} ["set-local" (lit _ "place.set" (lit kmap))]
+    ^{:line 35} ["init-local" (lit _ "place.set" (lit kmap (conv kw "init") true))]
+    ^{:line 36} ["new-cell" (lit _ "place.cell" (lit kmap (conv kw "unassigned") true))]
+    ^{:line 37} ["get-cell" (lit _ "place.cell-get" (lit kmap))]
+    ^{:line 38} ["set-cell" (lit _ "place.cell-set" (lit kmap))]
+    ^{:line 39} ["init-cell" (lit _ "place.cell-set" (lit kmap (conv kw "init") true))]
+    ^{:line 40} ["get-captured" (lit _ "place.cell-get" (lit kmap (conv kw "captured") true))]
+    ^{:line 41} ["set-captured" (lit _ "place.cell-set" (lit kmap (conv kw "captured") true))]
+    ^{:line 42} ["global-declare" (lit _ "unit.global-declare" (lit kmap))]
+    ^{:line 43} ["global-get" (lit _ "unit.global-get" (lit kmap))]
+    ^{:line 44} ["global-set" (lit _ "unit.global-set" (lit kmap))]
+    ^{:line 45} ["global-typeof" (lit _ "unit.global-get" (lit kmap (conv kw "typeof") true))]
+    ^{:line 46} ["global-init" (lit _ "unit.global-set" (lit kmap (conv kw "init") true))]
+    ^{:line 47} ["scope-record" (lit _ "scf.scope" (lit kmap (conv kw "record") (conv kw "declarative")))]
+    ^{:line 48} ["with" (lit _ "scf.scope" (lit kmap (conv kw "record") (conv kw "object")))]
+    ^{:line 49} ["name-get" (lit _ "place.lookup" (lit kmap))]
+    ^{:line 50} ["name-set" (lit _ "place.lookup" (lit kmap (conv kw "write") true))]
+    ^{:line 51} ["name-init" (lit _ "place.lookup" (lit kmap (conv kw "write") true (conv kw "init") true))]
+    ^{:line 52} ["name-typeof" (lit _ "place.lookup" (lit kmap (conv kw "typeof") true))]
+    ^{:line 53} ["name-delete" (lit _ "place.lookup" (lit kmap (conv kw "delete") true))]
+    ^{:line 54} ["name-callee" (lit _ "place.lookup" (lit kmap (conv kw "callee") true))]
+    ^{:line 55} ["name-ref" (lit _ "place.lookup" (lit kmap (conv kw "ref") true))]
+    ^{:line 56} ["ref-get" (lit _ "place.lookup" (lit kmap (conv kw "deref") true))]
+    ^{:line 57} ["ref-set" (lit _ "place.lookup" (lit kmap (conv kw "deref") true (conv kw "write") true))]
+    ^{:line 58} ["var-set" (lit _ "place.lookup" (lit kmap (conv kw "write") true (conv kw "var") true))]
+    ^{:line 59} ["eval-declare" (lit _ "core.eval" (lit kmap (conv kw "declare") true))]
+    ^{:line 60} ["annexb-set" (lit _ "place.lookup" (lit kmap (conv kw "write") true (conv kw "annexb") true))]
+    ^{:line 61} ["binary" (lit _ "obj.send" (lit kmap))]
+    ^{:line 62} ["unary" (lit _ "obj.send" (lit kmap))]
+    ^{:line 63} ["typeof" (lit _ "obj.tag" (lit kmap))]
+    ^{:line 64} ["to-numeric" (lit _ "obj.send" (lit kmap))]
+    ^{:line 65} ["inc" (lit _ "num.generic" (lit kmap (conv kw "op") "inc"))]
+    ^{:line 66} ["dec" (lit _ "num.generic" (lit kmap (conv kw "op") "dec"))]
+    ^{:line 67} ["to-property-key" (lit _ "obj.send" (lit kmap))]
+    ^{:line 68} ["to-string" (lit _ "obj.send" (lit kmap))]
+    ^{:line 69} ["require-object-coercible" (lit _ "obj.send" (lit kmap))]
+    ^{:line 70} ["and" (lit _ "scf.and" (lit kmap (conv kw "truth") (conv kw "js")))]
+    ^{:line 71} ["or" (lit _ "scf.or" (lit kmap (conv kw "truth") (conv kw "js")))]
+    ^{:line 72} ["coalesce" (lit _ "scf.elvis" (lit kmap (conv kw "on") (conv kw "nullish")))]
+    ^{:line 73} ["cond" (lit _ "scf.if" (lit kmap (conv kw "truth") (conv kw "js")))]
+    ^{:line 74} ["default" (lit _ "scf.elvis" (lit kmap (conv kw "on") (conv kw "undefined")))]
+    ^{:line 75} ["optional" (lit _ "scf.elvis" (lit kmap (conv kw "on") (conv kw "nullish") (conv kw "chain") true))]
+    ^{:line 76} ["get-named" (lit _ "obj.send" (lit kmap))]
+    ^{:line 77} ["get" (lit _ "obj.send" (lit kmap))]
+    ^{:line 78} ["set-named" (lit _ "obj.send" (lit kmap))]
+    ^{:line 79} ["set" (lit _ "obj.send" (lit kmap))]
+    ^{:line 80} ["delete-named" (lit _ "obj.send" (lit kmap))]
+    ^{:line 81} ["delete" (lit _ "obj.send" (lit kmap))]
+    ^{:line 82} ["super-base" (lit _ "obj.proto" (lit kmap (conv kw "home") true))]
+    ^{:line 83} ["super-get-named" (lit _ "obj.send" (lit kmap (conv kw "super") true))]
+    ^{:line 84} ["super-get" (lit _ "obj.send" (lit kmap (conv kw "super") true))]
+    ^{:line 85} ["super-set-named" (lit _ "obj.send" (lit kmap (conv kw "super") true))]
+    ^{:line 86} ["super-set" (lit _ "obj.send" (lit kmap (conv kw "super") true))]
+    ^{:line 87} ["object" (lit _ "obj.new" (lit kmap (conv kw "class") "Object"))]
+    ^{:line 88} ["define-field" (lit _ "obj.property" (lit kmap (conv kw "define") (conv kw "data")))]
+    ^{:line 89} ["define-method" (lit _ "obj.property" (lit kmap (conv kw "define") (conv kw "method")))]
+    ^{:line 90} ["set-prototype" (lit _ "obj.proto" (lit kmap (conv kw "set") true))]
+    ^{:line 91} ["copy-data-properties" (lit _ "obj.send" (lit kmap))]
+    ^{:line 92} ["object-rest" (lit _ "obj.send" (lit kmap))]
+    ^{:line 93} ["array" (lit _ "obj.new" (lit kmap (conv kw "class") "Array"))]
+    ^{:line 94} ["array-append" (lit _ "obj.send" (lit kmap))]
+    ^{:line 95} ["array-spread" (lit _ "obj.send" (lit kmap))]
+    ^{:line 96} ["array-hole" (lit _ "obj.send" (lit kmap))]
+    ^{:line 97} ["get-iterator" (lit _ "obj.send" (lit kmap))]
+    ^{:line 98} ["iterator-step" (lit _ "obj.send" (lit kmap))]
+    ^{:line 99} ["iterator-rest" (lit _ "obj.send" (lit kmap))]
+    ^{:line 100} ["iterator-close" (lit _ "obj.send" (lit kmap))]
+    ^{:line 101} ["iterator-guard" (lit _ "dc.wind" (lit kmap (conv kw "close") (conv kw "iterator")))]
+    ^{:line 102} ["if" (lit _ "scf.if" (lit kmap (conv kw "truth") (conv kw "js")))]
+    ^{:line 103} ["loop" (lit _ "scf.loop" (lit kmap))]
+    ^{:line 104} ["for-in" (lit _ "scf.loop" (lit kmap (conv kw "over") (conv kw "keys")))]
+    ^{:line 105} ["for-of" (lit _ "scf.loop" (lit kmap (conv kw "over") (conv kw "iterator")))]
+    ^{:line 106} ["switch" (lit _ "scf.switch" (lit kmap (conv kw "match") (conv kw "strict-equal")))]
+    ^{:line 107} ["label" (lit _ "scf.block" (lit kmap))]
+    ^{:line 108} ["break" (lit _ "scf.break" (lit kmap))]
+    ^{:line 109} ["continue" (lit _ "scf.continue" (lit kmap))]
+    ^{:line 110} ["block" (lit _ "scf.scope" (lit kmap))]
+    ^{:line 111} ["dispose-scope" (lit _ "dc.wind" (lit kmap (conv kw "dispose") true))]
+    ^{:line 112} ["using" (lit _ "obj.send" (lit kmap))]
+    ^{:line 113} ["throw" (lit _ "dc.abort" (lit kmap (conv kw "tag") "js"))]
+    ^{:line 114} ["throw-error" (lit _ "dc.abort" (lit kmap (conv kw "tag") "js" (conv kw "new") true))]
+    ^{:line 115} ["return" (lit _ "core.return" (lit kmap))]
+    ^{:line 116} ["derived-return" (lit _ "core.return" (lit kmap (conv kw "derived") true))]
+    ^{:line 117} ["result" (lit _ "scf.yield" (lit kmap))]
+    ^{:line 118} ["completion" (lit _ "place.set" (lit kmap (conv kw "completion") true))]
+    ^{:line 119} ["debugger" (lit _ "core.hint" (lit kmap))]
+    ^{:line 120} ["closure" (lit _ "obj.closure" (lit kmap (conv kw "apply") (conv kw "js")))]
+    ^{:line 121} ["method" (lit _ "obj.closure" (lit kmap (conv kw "apply") (conv kw "js") (conv kw "home") true))]
+    ^{:line 122} ["set-function-name" (lit _ "obj.property" (lit kmap (conv kw "define") (conv kw "name")))]
+    ^{:line 123} ["call" (lit _ "core.call-indirect" (lit kmap (conv kw "apply") (conv kw "js")))]
+    ^{:line 124} ["new" (lit _ "core.call-indirect" (lit kmap (conv kw "apply") (conv kw "js") (conv kw "construct") true))]
+    ^{:line 125} ["super-constructor" (lit _ "obj.proto" (lit kmap (conv kw "constructor") true))]
+    ^{:line 126} ["super-call" (lit _ "core.call-indirect" (lit kmap (conv kw "apply") (conv kw "js") (conv kw "construct") true (conv kw "super") true))]
+    ^{:line 127} ["init-fields" (lit _ "obj.send" (lit kmap))]
+    ^{:line 128} ["this" (lit _ "place.get" (lit kmap (conv kw "frame") (conv kw "this")))]
+    ^{:line 129} ["new-target" (lit _ "place.get" (lit kmap (conv kw "frame") (conv kw "new-target")))]
+    ^{:line 130} ["callee" (lit _ "place.get" (lit kmap (conv kw "frame") (conv kw "callee")))]
+    ^{:line 131} ["arguments" (lit _ "obj.new" (lit kmap (conv kw "class") "Arguments"))]
+    ^{:line 132} ["param" (lit _ "place.get" (lit kmap (conv kw "frame") (conv kw "param")))]
+    ^{:line 133} ["rest" (lit _ "place.get" (lit kmap (conv kw "frame") (conv kw "rest")))]
+    ^{:line 134} ["eval" (lit _ "core.eval" (lit kmap (conv kw "apply") (conv kw "js")))]
+    ^{:line 135} ["class" (lit _ "obj.class" (lit kmap))]
+    ^{:line 136} ["class-extends" (lit _ "obj.class" (lit kmap (conv kw "extends") true))]
+    ^{:line 137} ["class-fields" (lit _ "obj.property" (lit kmap (conv kw "define") (conv kw "fields")))]
+    ^{:line 138} ["private-name" (lit _ "obj.new" (lit kmap (conv kw "class") "PrivateName"))]
+    ^{:line 139} ["private-get" (lit _ "obj.get" (lit kmap (conv kw "private") true))]
+    ^{:line 140} ["private-set" (lit _ "obj.set" (lit kmap (conv kw "private") true))]
+    ^{:line 141} ["private-in" (lit _ "obj.send" (lit kmap (conv kw "private") true))]
+    ^{:line 142} ["private-field-add" (lit _ "obj.set" (lit kmap (conv kw "private") true (conv kw "add") (conv kw "field")))]
+    ^{:line 143} ["private-method-add" (lit _ "obj.set" (lit kmap (conv kw "private") true (conv kw "add") (conv kw "method")))]
+    ^{:line 144} ["private-accessor-add" (lit _ "obj.set" (lit kmap (conv kw "private") true (conv kw "add") (conv kw "accessor")))]
+    ^{:line 145} ["import-call" (lit _ "unit.import" (lit kmap (conv kw "dynamic") true))]
+    ^{:line 146} ["import-meta" (lit _ "unit.import" (lit kmap (conv kw "meta") true))]
+    ^{:line 147} ["module-body" (lit _ "unit.init" (lit kmap))]
+    ^{:line 148} ["generator-start" (lit _ "dc.capture" (lit kmap (conv kw "shots") (conv kw "one") (conv kw "tag") "js-gen"))]
+    ^{:line 149} ["yield" (lit _ "dc.capture" (lit kmap (conv kw "shots") (conv kw "one") (conv kw "tag") "js-gen"))]
+    ^{:line 150} ["await" (lit _ "dc.capture" (lit kmap (conv kw "shots") (conv kw "one") (conv kw "tag") "js-async"))]
+    ^{:line 151} ["pending" (lit _ "core.trap" (lit kmap))]))
+
+
+
+(go/var ^{:doc "suspendClass is a suspension's packed value's class (arbace.kernel.js's suspends)\n"} suspendClass (lit (map string string) ["generator-start" "js-start"] ["yield" "js-yield"] ["await" "js-await"]))
+
+
+
+
+(go/var ^{:doc "lowerFault is the faulty lowering's, for the controls (CORE_JS_LOWER_FAULT, as arbace.kernel.js's *fault*): swap-args (a\ncall's arguments reversed), drop-finally (a finally's region emptied), drop-op (each function's first obj.send left out),\nrefuse (every unit refused); \"\" none\n"} lowerFault (os/Getenv "CORE_JS_LOWER_FAULT"))
+
+
+(go/var ^{:tag bool :doc "dropped is drop-op's: the function being lowered has had its obj.send left out (a control's, never a run's state)\n"} dropped)
+
+
+
+^{:go/end 179} (go/func strOf "strOf is a JavaScript string as the reader makes it from the kernel's text: UTF-8, a lone surrogate its three bytes of\ngeneralized UTF-8 (writeUnit's), which ir.S takes back\n" ^string [^ir/Str u]
+  (let [^strings/Builder b (zero strings/Builder)]
+    (for [i 0] (< i (len u)) (inc! i)
+      (let [c (conv rune (aget u i))]
+        (when (and (>= c 55296) (<= c 56319) (< (+ i 1) (len u)) (>= (aget u (+ i 1)) 56320) (<= (aget u (+ i 1)) 57343))
+          (.WriteRune b (- (+ 65536 (<< (- c 55296) 10) (conv rune (aget u (+ i 1)))) 56320))
+          (inc! i)
+          (continue))
+
+        (writeUnit (addr b) c)))
+
+    (.String b)))
+
+
+
+^{:go/end 228} (go/func dataOf "dataOf is an IR attribute's value as the reader makes it from the kernel's text (to-data: a double (float \"TEXT\" f64))\n" ^any [^any v]
+  (type-switch [x v]
+    (case [int]
+      (return (conv int64 x)))
+    (case [bool]
+      (return x))
+    (case [float64]
+      (return (lit list (conv sym "float") (ir/Double x) (conv sym "f64"))))
+    (case [ir/Str]
+      (return (strOf x)))
+    (case [ir/Kw]
+      (return (conv kw (conv string x))))
+    (case [ir/BigInt]
+      (return (lit kmap (conv kw "bigint") (conv string x))))
+    (case [string]
+      (return (strOf (ir/S x))))
+    (case [(slice ir/Str)]
+      (let [^vec xs (zero vec)]
+        (range [_ s x]
+          (if (== s nil)
+            (set! xs (append xs nil))
+
+            (set! xs (append xs (strOf s)))))
+
+
+        (return xs)))
+    (case [(slice int)]
+      (let [^vec xs (zero vec)]
+        (range [_ n x]
+          (set! xs (append xs (conv int64 n))))
+
+        (return xs)))
+    (case [(slice ir/Capture)]
+      (let [^vec xs (zero vec)]
+        (range [_ c x]
+          (let [k (conv kw "cell")]
+            (when (.-Captured c)
+              (set! k (conv kw "captured")))
+
+            (set! xs (append xs (lit vec k (conv int64 (.-Index c)))))))
+
+        (return xs)))
+    (case [ir/Range]
+      (return (lit vec (conv int64 (aget x 0)) (conv int64 (aget x 1))))))
+
+  (panic (lit refusal :class "lower" :why (fmt/Sprintf "an attribute of Go type %T" v))))
+
+
+
+^{:go/end 245} (go/func ownAttrs "ownAttrs are the js op's attributes as the kernel's lowering keeps them: in the table's order, present ones, renamed by ren\n" ^kmap [^{:tag (* ir/Op)} o ^{:tag (map string string)} ren]
+  (let [^kmap m (zero kmap)]
+    (range [_ as (.-Attrs (aget ir/Table (.-Code o)))]
+      (let [v (.Attr o (.-Key as))]
+        (when (== v nil)
+          (continue))
+
+        (let [k (.-Key as)]
+          (when [(values r ok) (aget ren k)] ok
+            (set! k r))
+
+          (set! m (append m (conv kw k) (dataOf v))))))
+
+    ^{:line 244} m))
+
+
+^{:go/breaks [[4 253]] :go/end 254} (go/method has ^bool [^kmap m ^string k]
+  (for [i 0] (< (+ i 1) (len m)) (set! i + 2)
+    (when (== (aget m i) (conv kw k))
+      (return true)))
+
+
+  false)
+
+
+
+^{:go/end 267} (go/func attrsOf "attrsOf is fixed, :js NAME, then own; an own attribute the core's is a collision (the kernel's refusal)\n" ^kmap [^kmap fixed ^string name ^kmap own]
+  (let [m (append (lit kmap) (spread fixed))]
+    (set! m (append m (conv kw "js") (conv kw name)))
+    (for [i 0] (< (+ i 1) (len own)) (set! i + 2)
+      (let [k (conv string (assert kw (aget own i)))]
+        (when (or (.has fixed k) (== k "js"))
+          (panic (lit refusal :class "collision" :why (+ "js." name "'s attribute :" k " is the core's"))))))
+
+
+    (append m (spread own))))
+
+
+^{:go/end 274} (go/func locOf ^vec [^{:tag (* ir/Op)} o]
+  (when (< (.-Start o) 0)
+    (return nil))
+
+  (lit vec (conv kw "js") (conv int64 (.-Start o)) (conv int64 (.-End o))))
+
+
+^{:go/end 282} (go/func ints ^{:tag (slice int)} [^{:tag (slice ir/Value)} vs]
+  (let [ns (lit (slice int))]
+    (range [_ v vs]
+      (set! ns (append ns (conv int v))))
+
+    ^{:line 281} ns))
+
+
+^{:go/end 299} (go/func lowerRegion ^block [^{:tag (* ir/Region)} r]
+  (when (!= (len (.-Blocks r)) 1)
+    (panic (lit refusal :class "shape" :why (+ "a region of " (strconv/Itoa (len (.-Blocks r))) " blocks"))))
+
+  (let [b (aget (.-Blocks r) 0)
+      ^{:line 289} blk (lit block :args (ints (.-Args b)))]
+    (range [_ o (.-Ops b)]
+      (let [co (lowerOp o)]
+        (when (and (== lowerFault "drop-op") (== (.-name co) "obj.send") (not dropped))
+          (set! dropped true)
+          (continue))
+
+        (set! (.-ops blk) (append (.-ops blk) co))))
+
+    ^{:line 298} blk))
+
+
+(go/var labelRename (lit (map string (map string string)) ["label" (lit _ ["id" "label"])] ["loop" (lit _ ["id" "label"])] ["for-in" (lit _ ["id" "label"])]
+    ^{:line 302} ["for-of" (lit _ ["id" "label"])] ["switch" (lit _ ["id" "label"])] ["break" (lit _ ["target" "label"])] ["continue" (lit _ ["target" "label"])]))
+
+
+^{:go/end 341} (go/func lowerOp "lowerOp is a js op's core operation (arbace.kernel.js's lower-op), as parseOp makes it from the kernel's text\n" ^{:tag (* op)} [^{:tag (* ir/Op)} o]
+  (let [full (.-Name (aget ir/Table (.-Code o)))]
+    (when (not (strings/HasPrefix full "js."))
+      (panic (lit refusal :class "op" :why (+ "not a js op: " full))))
+
+    (let [s (subslice full 3)]
+      (switch
+        (case [(== s "try")]
+          (return (lowerTry o)))
+        (case [(!= (aget suspendClass s) "")]
+          (let [t (aget lowerTable s)]
+            (return (addr (lit op :res (ints (.-Res o)) :name (.-name t) :args (ints (.-Args o)) :attrs (attrsOf (.-fixed t) s (ownAttrs o nil)) :loc (locOf o)))))))
+
+      (let [(values t ok) (aget lowerTable s)]
+        (when (not ok)
+          (panic (lit refusal :class "op" :op full :why (+ "no core operation for " full))))
+
+        (let [args (ints (.-Args o))]
+          (when (and (== lowerFault "swap-args") (== s "call") (> (len args) 3))
+            (let [r (append (lit (slice int)) (spread (subslice args _ 2)))]
+              (for [i (- (len args) 1)] (>= i 2) (dec! i)
+                (set! r (append r (aget args i))))
+
+              (set! args r)))
+
+          (let [co (addr (lit op :res (ints (.-Res o)) :name (.-name t) :args args :attrs (attrsOf (.-fixed t) s (ownAttrs o (aget labelRename s))) :loc (locOf o)))]
+            (range [_ r (.-Regions o)]
+              (set! (.-regs co) (append (.-regs co) (lowerRegion r))))
+
+            (when (or (== s "iterator-guard") (== s "dispose-scope"))
+              (when (!= (len (.-regs co)) 1)
+                (panic (lit refusal :class "shape" :why (+ full " with " (strconv/Itoa (len (.-regs co))) " regions"))))
+
+              (set! (.-regs co) (lit (slice block) (lit _ :args (lit (slice int))) (aget (.-regs co) 0) (lit _ :args (lit (slice int))))))
+
+            ^{:line 340} co))))))
+
+
+
+
+^{:go/end 367} (go/func lowerTry "lowerTry is js.try as the control dialect (CR11-J5, the kernel's lower-try): a catch a prompt tagged \"js\" with its handler,\na finally a dc.wind, both a wind whose body is the prompt alone\n" ^{:tag (* op)} [^{:tag (* ir/Op)} o]
+  (when (!= (len (.-Regions o)) 3)
+    (panic (lit refusal :class "shape" :why (+ "a js.try of " (strconv/Itoa (len (.-Regions o))) " regions"))))
+
+  (let [(values body handler fin) (values (lowerRegion (aget (.-Regions o) 0)) (lowerRegion (aget (.-Regions o) 1)) (lowerRegion (aget (.-Regions o) 2)))
+      (values catch finally) (values (.Bool o "catch") (.Bool o "finally"))]
+    (when (and (== lowerFault "drop-finally") finally)
+      (set! fin (lit block :args (lit (slice int)))))
+
+    (let [a (lit kmap (conv kw "js") (conv kw "try") (conv kw "tag") "js")]
+      (set! a (append a (spread (ownAttrs o nil))))
+      (let [none (lit block :args (lit (slice int)))]
+        (switch
+          (case [(and catch finally)]
+            (let [p (addr (lit op :res (lit (slice int)) :name "dc.prompt" :args (lit (slice int)) :regs (lit (slice block) body handler) :attrs (lit kmap (conv kw "js") (conv kw "try-catch") (conv kw "tag") "js")))]
+              (return (addr (lit op :res (lit (slice int)) :name "dc.wind" :args (lit (slice int)) :regs (lit (slice block) none (lit _ :args (lit (slice int)) :ops (lit (slice (* op)) p)) fin) :attrs a :loc (locOf o))))))
+          (case [catch]
+            (return (addr (lit op :res (lit (slice int)) :name "dc.prompt" :args (lit (slice int)) :regs (lit (slice block) body handler) :attrs a :loc (locOf o)))))
+          (case [finally]
+            (return (addr (lit op :res (lit (slice int)) :name "dc.wind" :args (lit (slice int)) :regs (lit (slice block) none body fin) :attrs a :loc (locOf o))))))
+
+        (panic (lit refusal :class "shape" :why "a js.try without catch or finally"))))))
+
+
+
+^{:go/end 380} (go/func lowerFunc "lowerFunc is a js.func's unit.js (the kernel's lower-func)\n" ^{:tag (* op)} [^{:tag (* ir/Op)} fn]
+  (when (== lowerFault "refuse")
+    (panic (lit refusal :class "op" :op "js.func" :why "a control: the lowering at run time refuses")))
+
+  (set! dropped false)
+  (let [co (addr (lit op :res (lit (slice int)) :name "unit.js" :args (lit (slice int)) :attrs (ownAttrs fn nil) :loc (locOf fn)))]
+    (range [_ r (.-Regions fn)]
+      (set! (.-regs co) (append (.-regs co) (lowerRegion r))))
+
+    ^{:line 379} co))
+
+
+
+
+^{:go/end 407} (go/func canon "canon is an operation's canonical text, for holding two of them equal: its name, results, operands, location, attributes\nin key order, a float by its bits, regions; ids, which the evaluator never reads, are not in it\n" [^{:tag (* strings/Builder)} b ^{:tag (* op)} o ^int depth]
+  (.WriteString b (strings/Repeat " " depth))
+  (fmt/Fprintf b "%s %v %v" (.-name o) (.-res o) (.-args o))
+  (when (!= (.-loc o) nil)
+    (.WriteString b " @")
+    (canonVal b (.-loc o)))
+
+  (let [ks (make (slice int) 0 (/ (len (.-attrs o)) 2))]
+    (for [i 0] (< (+ i 1) (len (.-attrs o))) (set! i + 2)
+      (set! ks (append ks i)))
+
+    (sort/SliceStable ks ^{:go/end 395} (fn ^bool [^int i ^int j] (< (assert kw (aget (.-attrs o) (aget ks i))) (assert kw (aget (.-attrs o) (aget ks j))))))
+    (range [_ i ks]
+      (.WriteString b (+ " :" (conv string (assert kw (aget (.-attrs o) i))) " "))
+      (canonVal b (aget (.-attrs o) (+ i 1))))
+
+    (.WriteByte b \newline)
+    (range [_ r (.-regs o)]
+      (fmt/Fprintf b "%s region %v\n" (strings/Repeat " " (+ depth 1)) (.-args r))
+      (range [_ x (.-ops r)]
+        (canon b x (+ depth 2))))))
+
+
+
+
+^{:go/end 468} (go/func canonVal [^{:tag (* strings/Builder)} b ^any v]
+  (type-switch [x v]
+    (case [nil]
+      (.WriteString b "nil"))
+    (case [string]
+      (if (utf8/ValidString x)
+        (.WriteString b (strconv/Quote x))
+
+        (fmt/Fprintf b "%q" (conv (slice byte) x))))
+
+    (case [list]
+      (when (and (== (len x) 3) (== (aget x 0) (conv sym "float")))
+        (let [(values t _) (assert string (aget x 1))
+            ^{:line 422} f (aget (lit (map string float64) ["##NaN" (math/NaN)] ["##Inf" (math/Inf 1)] ["##-Inf" (math/Inf -1)]) t)]
+          (when [(values _ ok) (aget (lit (map string bool) ["##NaN" true] ["##Inf" true] ["##-Inf" true]) t)] (not ok)
+            (let [^error err (zero error)]
+              (when [(set! (values f err) (strconv/ParseFloat t 64))] (!= err nil)
+                (.WriteString b (+ "badfloat:" t))
+                (return))))
+
+
+          (fmt/Fprintf b "f%x" (math/Float64bits f))
+          (return)))
+
+      (.WriteByte b \()
+      (range [i y x]
+        (when (> i 0)
+          (.WriteByte b \space))
+
+        (canonVal b y))
+
+      (.WriteByte b \)))
+    (case [vec]
+      (.WriteByte b \[)
+      (range [i y x]
+        (when (> i 0)
+          (.WriteByte b \space))
+
+        (canonVal b y))
+
+      (.WriteByte b \]))
+    (case [kmap]
+      (.WriteByte b \{)
+      (for [i 0] (< (+ i 1) (len x)) (set! i + 2)
+        (when (> i 0)
+          (.WriteByte b \space))
+
+        (canonVal b (aget x i))
+        (.WriteByte b \space)
+        (canonVal b (aget x (+ i 1))))
+
+      (.WriteByte b \}))
+    (case [kw]
+      (.WriteString b (+ ":" (conv string x))))
+    (case [sym]
+      (.WriteString b (conv string x)))
+    (default
+      (fmt/Fprintf b "%T:%v" v v))))
+
+
+
+
+^{:go/end 477} (go/func canonText "canonText is the canonical text of a unit's functions\n" ^string [^{:tag (slice (* op))} fs]
+  (let [^strings/Builder b (zero strings/Builder)]
+    (range [_ f fs]
+      (canon (addr b) f 0))
+
+    (.String b)))
+
+
+
+(go/var ^{:tag int :doc "runTimeN numbers the units made at run time, for their dumps\n"} runTimeN)
+
+
+
+
+^{:go/end 542} (go/func runTime "runTime is rt.AOTRunTime: a unit made at run time lowered here and its functions compiled, each its body the dispatch; nil\n(its functions left to jsi's machine, counted interp-dynamic) on a refusal, logged \"jsi-run-time CLASS OP KEY WHY\". Its log\nline \"run-time GOAL STRICTNESS KEY N\": the unit's key (rt.AOTUnitKey: MakeUnitKey of its text, its goal and strictness)\n" [^{:tag (* rt/UnitCode)} uc] :results [^{:tag (slice rt/Region)} bodies]
+  (let [u (.-Unit uc)
+      ^{:line 487} key (rt/AOTKeyText (rt/AOTUnitKey u (.-Src uc)))
+      ^{:line 488} strictness "sloppy"]
+    (when (.-Strict u)
+      (set! strictness "strict"))
+
+    (defer (^{:go/end 505} (fn []
+          (when [r (recover)] (!= r nil)
+            (let [(values rf ok) (assert refusal r)]
+              (when (not ok)
+                (set! rf (lit refusal :class "fault" :why (fmt/Sprint r))))
+
+              (let [op (.-op rf)]
+                (when (== op "")
+                  (set! op "-"))
+
+                (logf "jsi-run-time %s %s %s %s %s" (.-Goal u) strictness (.-class rf) op key)
+                (set! bodies nil)))))))
+
+
+    (let [^{:tag (slice (* op))} fs (zero (slice (* op)))]
+      (range [_ fn (.-Funcs u)]
+        (set! fs (append fs (lowerFunc fn))))
+
+      (.Lock mu)
+      (inc! runTimeN)
+      (let [n runTimeN]
+        (.Unlock mu)
+        (when (!= dumpDir "")
+          (let [p (fmt/Sprintf "%s/rt%d-%d" dumpDir (os/Getpid) n)]
+            (os/WriteFile (+ p ".ir") (conv (slice byte) (ir/Print u)) 420)
+            (os/WriteFile (+ p ".src") (conv (slice byte) (.-Src uc)) 420)
+            (os/WriteFile (+ p ".canon") (conv (slice byte) (canonText fs)) 420)
+            (os/WriteFile (+ p ".goal") (conv (slice byte) (+ (.-Goal u) " " strictness " " key "\n")) 420)))
+
+        (let [name (+ "run-time " (.-Goal u) " " strictness " " key)
+            ^{:line 522} cores (make (slice (* fnCore)) (len fs))]
+          (range [i fn (.-Funcs u)]
+            (let [c (addr (lit comp))
+                ^{:line 525} body (.region c (aget (.-regs (aget fs i)) 0))]
+              (when (> (.-nregs c) (.Int fn "regs" 0))
+                (panic (lit refusal :class "shape" :op "unit.js" :why (fmt/Sprintf "%s uses %d values, its frame holds %d" (symOf fn) (.-nregs c) (.Int fn "regs" 0)))))
+
+              (aset cores i (addr (lit fnCore :body body :nregs (.-nregs c) :unit name)))))
+
+          (.Lock mu)
+          (range [i fc (.-Funcs uc)]
+            (aset byCode fc (aget cores i)))
+
+          (.Unlock mu)
+          (logf "run-time %s %s %s %d" (.-Goal u) strictness key (len fs))
+          (set! bodies (make (slice rt/Region) (len fs)))
+          (range [i bodies]
+            (aset bodies i dispatch))
+
+          ^{:line 541} bodies)))))
+
+
+
+
+(go/var ^{:doc "dumpDir is CORE_JS_DUMP: each unit made at run time written there (its IR, its text, its goal, strictness and key, its\nlowering's canonical text) for J-S1's judge after the run\n"} dumpDir (os/Getenv "CORE_JS_DUMP"))
+
+
+
+^{:go/end 554} (go/func runtimeOn "runtimeOn sets rt.AOTRunTime to runTime unless CORE_JS_RUNTIME is off (J-S2's behavior: code made at run time left to jsi's\nmachine, the control runtime-off)\n" []
+  (when (!= (os/Getenv "CORE_JS_RUNTIME") "off")
+    (set! rt/AOTRunTime runTime)))
+
+
+
+
+^{:go/end 570} (go/func coreFuncs "coreFuncs are the unit.js operations of a core unit's text, as register parses them\n" ^{:tag (slice (* op))} [^string text]
+  (let [r (addr (lit reader :s text))
+      ^{:line 559 :tag (slice (* op))} fs (zero (slice (* op)))]
+    (while true
+      (.ws r)
+      (when (>= (.-i r) (len (.-s r)))
+        (return fs))
+
+      (let [x (.read r)]
+        (when [(values l ok) (assert list x)] (and ok (> (len l) 0) (== (aget l 0) (conv sym "op")))
+          (set! fs (append fs (parseOp x))))))))
+
+
+
+
+
+
+
+
+
+
+^{:go/breaks [[6 618]] :go/end 619} (go/func verb "verb runs corejs's own verbs, whether one ran (then the process exits by its status):\n\n\tcore-canon FILE...       each core unit's canonical text (canon), after a line \";; FILE\"\n\tlower-check INDEX        each unit of the index with a core text (CORE_JS_UNITS's lines) lowered here from jsi's unit and\n\t                         held to the kernel's text operation for operation: a line \"same SOURCE GOAL N\" or \"differ SOURCE\n\t                         GOAL LINE: KERNEL | HERE\" (the first canonical line that differs); 1 when any differs\n" ^bool []
+  (when (< (len os/Args) 2)
+    (return false))
+
+  (switch (aget os/Args 1)
+    (case ["core-canon"]
+      (let [rc 0]
+        (range [_ p (subslice os/Args 2)]
+          (let [(values t err) (os/ReadFile p)]
+            (when (!= err nil)
+              (fmt/Fprintln os/Stderr "corejs:" err)
+              (set! rc 1)
+              (continue))
+
+            (fmt/Printf ";; %s\n%s" p (canonText (coreFuncs (conv string t))))))
+
+        (os/Exit rc)))
+    (case ["lower-check"]
+      (when (!= (len os/Args) 3)
+        (fmt/Fprintln os/Stderr "usage: jscore lower-check INDEX")
+        (os/Exit 2))
+
+      (let [(values t err) (os/ReadFile (aget os/Args 2))]
+        (when (!= err nil)
+          (fmt/Fprintln os/Stderr "corejs:" err)
+          (os/Exit 1))
+
+        (let [rc 0]
+          (range [_ line (strings/Split (conv string t) "\n")]
+            (let [fs (strings/Split line "\t")]
+              (when (or (!= (len fs) 3) (== (aget fs 2) "-"))
+                (continue))
+
+              (when [d (lowerCheck (aget fs 0) (aget fs 1) (aget fs 2))] (!= d "")
+                (fmt/Printf "differ %s %s %s\n" (aget fs 0) (aget fs 1) d)
+                (set! rc 1))))
+
+
+          (os/Exit rc)))))
+
+  false)
+
+
+
+
+^{:go/end 660} (go/func lowerCheck "lowerCheck holds this lowering of src's unit at goal to the kernel's text at corePath: \"\" when every operation is the same,\nelse where they first differ\n" [^string src ^string goal ^string corePath] :results [^string diff]
+  (defer (^{:go/end 628} (fn []
+        (when [r (recover)] (!= r nil)
+          (set! diff (fmt/Sprintf "refused: %v" r))))))
+
+
+  (let [(values _ u err) (unitText src goal)]
+    (when (!= err nil)
+      (return (+ "front: " (.Error err))))
+
+    (let [(values ct ^:assign err) (os/ReadFile corePath)]
+      (when (!= err nil)
+        (return (+ "read: " (.Error err))))
+
+      (let [^{:tag (slice (* op))} here (zero (slice (* op)))]
+        (range [_ fn (.-Funcs u)]
+          (set! here (append here (lowerFunc fn))))
+
+        (let [(values a b) (values (canonText (coreFuncs (conv string ct))) (canonText here))]
+          (when (== a b)
+            (fmt/Printf "same %s %s %d\n" src goal (len here))
+            (return ""))
+
+          ^{:go/breaks [[3 659]]} (let [(values al bl) (values (strings/Split a "\n") (strings/Split b "\n"))]
+            (for [i 0] (or (< i (len al)) (< i (len bl))) (inc! i)
+              (let [(values x y) (values "" "")]
+                (when (< i (len al))
+                  (set! x (aget al i)))
+
+                (when (< i (len bl))
+                  (set! y (aget bl i)))
+
+                (when (!= x y)
+                  (return (fmt/Sprintf "%d: %s | %s" (+ i 1) (oneLine (strings/TrimSpace x)) (oneLine (strings/TrimSpace y)))))))
+
+
+            "lengths"))))))
