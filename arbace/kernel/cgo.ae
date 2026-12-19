@@ -72,6 +72,16 @@
   [ops]
   (mapcat (fn [op] (cons op (mapcat #(ops-of (region-ops %)) (regions op)))) ops))
 
+(defn- own-ops-of
+  "ops-of without a nested function's operations (its labels and cases are its own code command's)."
+  [ops]
+  (mapcat (fn [op] (cons op (when-not (= 'unit.defn (op-nm op)) (mapcat #(own-ops-of (region-ops %)) (regions op))))) ops))
+
+(defn- lab-codes
+  "A code command's body's (lab N) codes in order (build.ae's label, case and default; label-code! and fresh-code!)."
+  [body]
+  (vec (keep (fn [x] (when (and (seq? x) (= 'lab (first x)) (number? (second x))) (long (second x)))) (tree-seq coll? seq body))))
+
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; types: the checker's type maps (§11.8) as Go's
 
@@ -264,7 +274,9 @@
             :else (machine! "a wide value converted to " g))]
     (-> v (dissoc :c :wc) (assoc :e e :g g :fmul nil))))
 
-(declare seqv merge-flags conv)
+(declare seqv merge-flags conv label-of)
+
+(def ^:private label-base 6291456) ; ci's labelBase, crt.LabelBase (labels as values, CR4b-Q22)
 
 (defn- wide-binary
   "C's operator h on wide values a and b (a shift's count b its own type): crt's Add, Sub, Mul, And, Or, Xor, Shl, Shr, ci's
@@ -1338,6 +1350,8 @@
                        :ct ct :g (place-g ct)}))
       core.init-list {:init-list (vec vs) :ct ct :designated (designated? a)}
       core.builtin (builtin-value a ct vs)
+      core.label-addr (let [c (or (get (:lcodes @*f*) (label-of op)) (machine! "the address of a label of no code"))]
+                        (lit-val (+ label-base (long c) (if (fault? "label-code") 1 0)) (value-g ct)))
       num.arith (let [g (gtype ct) h (:c.head a)
                       h (if (= 'core.form h) h h)]
                   (when-not (and (symbol? h) ('#{+ - * / % << >> bit-and bit-or bit-xor} h)) (machine! "an operator " (pr-str h)))
@@ -1930,7 +1944,10 @@
       core.return (if-let [v (first vs)]
                     (let [g (:ret-g @*f*) v (rounded (conv v g)) [s [e]] (seqv [v])]
                       (conj s (list 'return e)))
-                    ['(return)])
+                    ;; return; in a function of a value (K&R's implicit int: 920302-1): ci's zero, as at its end (plain-fn)
+                    (if-let [g (:ret-g @*f*)]
+                      [(list 'return (cond (float-g? g) 0.0 (int-g? g) 0 :else (zero-of g)))]
+                      ['(return)]))
       scf.scope (let [ops (region-ops (first (regions op)))
                       st (block-stmts ops (HashMap.) (uses-of ops))]
                   ;; a let scope continues its C block (a declaration after statements): hoist-decls splices it back
@@ -1960,6 +1977,17 @@
       ;; C's goto and labels as Go's (§14.4): a label no goto names is left out (Go refuses one unused); goto-pass checks the
       ;; rest
       cf.br [(list 'goto (label-kw (label-of op)))]
+      ;; goto *e (CR4b-Q22 (a)): a switch on e over the address-taken labels' addresses
+      cf.indirect-br (let [[s [e]] (seqv [(conv (first vs) 'int64)])]
+                       (conj (vec s)
+                             ;; ::computed: a jump to goto-pass's flatten-into-blocks and drop-after-goto
+                             (with-meta
+                               (apply list 'switch e
+                                    (concat (for [l (:ltaken @*f*)]
+                                              (list 'case [(:e (lit-val (+ label-base (long (get (:lcodes @*f*) l))) 'int64))]
+                                                    (list 'goto (label-kw l))))
+                                            [(list 'default (list 'panic "goto * of no label's address"))]))
+                               {::computed true})))
       cf.label (if (contains? (:goto-targets @*f*) (label-of op))
                  (do (swap! *f* assoc :label-seen true) [(list 'label (label-kw (label-of op)))])
                  [])
@@ -2193,7 +2221,7 @@
         neg (fn [e] (cond (and (seq? e) (= 'not (first e)) (= 2 (count e))) (second e)
                           (and (seq? e) (#{'== '!=} (first e)) (= 3 (count e))) (apply list ('{== != != ==} (first e)) (rest e))
                           :else (list 'not e)))
-        jumps? (fn [ss] (let [x (last ss)] (and (seq? x) (#{'goto 'return 'break 'continue 'panic} (first x)))))
+        jumps? (fn [ss] (let [x (last ss)] (and (seq? x) (or (#{'goto 'return 'break 'continue 'panic} (first x)) (::computed (meta x))))))
         open (fn [c]
                (cond
                  (and (seq? c) (= 'do (first c))) (vec (rest c))
@@ -2295,7 +2323,7 @@
                               (cond
                                 (label? c) (recur more (conj out (walk c)) false)
                                 (and dead (not (has-label? c))) (recur more out true)
-                                :else (recur more (conj out (walk c)) (and (seq? c) (= 'goto (first c)))))
+                                :else (recur more (conj out (walk c)) (and (seq? c) (or (= 'goto (first c)) (::computed (meta c))))))
                               out))]
                    (if (vector? x) (with-meta (vec xs) (meta x)) (with-meta (apply list xs) (meta x))))
                  :else x))
@@ -2375,6 +2403,26 @@
                  :else x))]
     (vec (remove #{::drop} (map walk body)))))
 
+;; GNU's labels as values (queue 822, CR4b-Q22 (a)): a label's address is ci's, crt.LabelBase plus the code the builder gave
+;; it (label-code!, read off the linked program's code command: its (lab N) in order beside the unit's labels and cases), and
+;; goto *e a Go switch on e over the function's address-taken labels, each case a goto (goto-pass's then), its default a panic
+;; (ci's igoto of no label's code is no jump of the function's either). Fault (test/core/kernel/cgo-goto-computed.c):
+;; label-code, a label's code one off.
+
+
+(defn- computed-goto!
+  "A function taking a label's address or holding goto *: its labels' codes and goto *'s targets in *f*, or machine."
+  [name ops all]
+  (when (some #(= 'unit.defn (op-nm %)) all) (machine! "a computed goto beside a nested function"))
+  (let [codes (or (get (:label-codes *ctx*) (get (:fn-ids *ctx*) name)) (machine! "a label's code out of reach (no linked program)"))
+        labs (filterv #(#{'cf.label 'scf.case 'scf.default} (op-nm %)) (own-ops-of ops))
+        _ (when (not= (count codes) (count labs)) (machine! "a label's code out of reach (the builder's labels and the unit's differ)"))
+        lcodes (into {} (for [[o c] (map vector labs codes) :when (= 'cf.label (op-nm o))] [(label-of o) c]))
+        taken (set (for [o all :when (= 'core.label-addr (op-nm o))] (label-of o)))]
+    (doseq [l taken] (when-not (contains? lcodes l) (machine! "the address of a label not the function's own")))
+    (swap! *f* assoc :lcodes lcodes :ltaken (vec (sort-by lcodes taken)))
+    (swap! *f* update :goto-targets into taken)))
+
 (defn plain-fn
   "The Go function of a unit.defn under the plain tier: [go/func-form info] or throws {:cgo/machine}."
   [op]
@@ -2437,6 +2485,7 @@
             _ (swap! *f* assoc :bdepth 0
                      :top-depth (if (and (= 1 (count body-ops)) (= 'scf.scope (op-nm (first body-ops)))) 2 1))
             _ (swap! *f* assoc :goto-targets (set (for [o all :when (= 'cf.br (op-nm o))] (label-of o))))
+            _ (when (some #(#{'core.label-addr 'cf.indirect-br} (op-nm %)) all) (computed-goto! name ops all))
             body (block-stmts body-ops (HashMap.) (uses-of body-ops))
             body (if (and (= 1 (count body)) (seq? (first body)) (= 'do (ffirst body))) (vec (rest (first body))) body)
             body (if (seq (:goto-targets @*f*)) (goto-pass body) body)
@@ -2670,6 +2719,8 @@
              :frame-sizes (into {} (for [[nm id] fn-ids :when (contains? frames id)] [nm (get frames id)])) :statics statics :strings strings
              :compiled compiled :tls tls :gname gname :ftypes ftypes
              :fn-frames fn-frames :centries (checker-entries u) :aggs (atom {}) :asm-volatile (census/asm-volatile-ops unit)
+             :label-codes (into {} (for [c cmds :when (and (= 'code (first c)) (number? (second c)) (> (count c) 8))]
+                                     [(long (second c)) (lab-codes (nth c 8))]))
              :snames (agg-names recs (concat (vals gname) (map go-name own))) :wide (atom {:consts {}})}
         cands (binding [*ctx* ctx] (gvar-candidates unit own))
         refs (into {} (for [d defns] [(:name d) (static-refs (:op d))]))

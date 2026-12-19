@@ -208,11 +208,16 @@
                            (vec (for [[p b] (map vector ps bs) :when (not (and (= "scf.scope" (oname p)) (= 'let (un (:c.head (attrs p))))))]
                                   [p b]))]))]
     (boolean (some (fn [[o ps bs]]
-                     (and (= "cf.br" (oname o))
-                          (let [lbs (get labels (second (un (:c.form (attrs o)))))
-                                jb (set (c-blocks ps bs))]
-                            (or (nil? lbs)
-                                (some (fn [[p b]] (and (not (jb b)) (not (openable? p)) (not= "unit.defn" (oname p)))) lbs)))))
+                     (some (fn [l]
+                             (let [lbs (get labels l)
+                                   jb (set (c-blocks ps bs))]
+                               (or (nil? lbs)
+                                   (some (fn [[p b]] (and (not (jb b)) (not (openable? p)) (not= "unit.defn" (oname p)))) lbs))))
+                           (case (oname o)
+                             "cf.br" [(second (un (:c.form (attrs o))))]
+                             ;; goto * (CR4b-Q22 (a)): a goto to each label whose address is taken
+                             "cf.indirect-br" (for [[a] ops :when (= "core.label-addr" (oname a))] (second (un (:c.form (attrs a)))))
+                             nil)))
                    ops))))
 
 (defn- jump-out-of-stmt-expr? [ops]
@@ -247,7 +252,15 @@
                                        (or (not (build/empty-asm? (cs/undatum (:c.form (attrs o))))) (contains? vasm o))))
                         ops)
                   (conj :asm)
-                  (or (has "cf.indirect-br") (has "core.label-addr")) (conj :computed-goto)
+                  ;; labels as values (queue 822, CR4b-Q22 (a)): the raiser takes them (ci's addresses, goto * a switch) but
+                  ;; beside a nested function or for a label not the function's own
+                  (and (or (has "cf.indirect-br") (has "core.label-addr"))
+                       (or (some (fn [[o ps]] (and (= "unit.defn" (oname o)) (seq ps))) ops)
+                           (let [own (set (for [[o ps] ops :when (and (= "cf.label" (oname o))
+                                                                      (not (some #(= "unit.defn" (oname %)) (rest ps))))]
+                                            (second (un (:c.form (attrs o))))))]
+                             (some (fn [[o]] (and (= "core.label-addr" (oname o)) (not (own (second (un (:c.form (attrs o)))))))) ops))))
+                  (conj :computed-goto)
                   (some (fn [[_ c]] (setjmp-names c)) calls) (conj :setjmp)
                   (some (fn [[n c]] (and (= n "core.builtin") (frame-builtins c))) calls) (conj :frame-builtin)
                   (some (fn [[o ps]] (and (#{"scf.case" "scf.default"} (oname o)) (not= "scf.switch" (oname (peek ps))))) ops)
@@ -317,6 +330,8 @@
      :frame-taken (boolean (some (fn [[n c]] (and (= n "core.builtin")
                                                   (or (alloca-builtins c) (#{"__builtin_frame_address" "__builtin_return_address"} c))))
                                  calls))
+     ;; labels as values cgo takes (no cause since queue 822, CR4b-Q22): c2r's dispatch tier (§15.2's D) is its own still
+     :labels-taken (boolean (or (has "cf.indirect-br") (has "core.label-addr")))
      :callees (set (keep (fn [[n c]] (when (= n "core.call") c)) calls))
      :statics (set (map first srefs)) :static-fates srefs
      :params params :helpers helpers
