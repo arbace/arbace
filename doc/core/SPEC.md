@@ -4804,6 +4804,53 @@ refused, where b136791a0's judge took it for the same). Its `.ae` writer
   - QuickJS's tests, Bun's test files and TypeScript's cases (the crop's other corpora): not attached here (Bun's TypeScript
     reads take tsc's options, `strict` and `force`, which `:read` does not; TypeScript's cases are units jsi splits).
 
+#### Clojure (queue 793): in the REPL's own process, by design
+
+Queue 793 asked first whether attachment means anything for the REPL's own language. **It does not** (CR10-CL1 (a)): Clojure
+is read in the REPL's process by design, and every verb refuses it by name. The evidence (2026-12-19, stage 0, this VM;
+`.tmp/793/probe.ae`: each file's forms read in process twice, under `user` and under another namespace, and its forms through
+CR6's `encode` and `decode`):
+
+| corpus | files | not read in a fresh process | read otherwise under another `*ns*` | through CR6: no encoding | read | encode + decode |
+|---|---:|---:|---:|---:|---:|---:|
+| clojure/clojure at 98d735fab (bin/clojure-tests' pin), src/ and test/ | 140 | 4 | 83 of 136 | 39 of 136 (37 a regex pattern, 2 a UUID) | 242 ms | 1100 ms |
+| `arbace/`, Arbace's own sources | 937 | 15 | 661 of 922 | 444 of 922 (regex patterns) | 6154 ms | 18042 ms |
+
+- **Nothing to attach:** the reader is the runtime's (`arbace.lang.LispReader`, `RT.read`, `read-string`), compiled into every
+  executable as the runtime, and repr/clojure (`arbace.repr.clojure` and its rules, a text to text translation) is embedded
+  and compiled in every base (arbace/j2g/embed.ae). A server would run the same code as the REPL; a compiled Clojure
+  program would be any base with nothing of its own to carry (no src/, no key of its own), and every server loads its own
+  src/ through this reader. Judged both ways, the reader would be judged against itself: what moves is CR6, whose text and
+  binary round trip is §16.12's (11,802 files).
+- **A read is not a function of the text alone:** syntax-quote resolves symbols, and `::k` names a keyword, in the reading
+  namespace (83 of Clojure's 136 files and 661 of Arbace's 922 read otherwise under another `*ns*`); `::alias/k` needs the
+  aliases the file's `ns` form made, and a record literal the class an earlier form defined: 4 of Clojure's files
+  (compilation.clj, protocols.clj, reader.cljc, special.clj) and 15 of Arbace's (`::e/unsupported`, `::f/m`, ...) do not read
+  at all without the evaluation that loading interleaves. A server has its own `*ns*`, aliases and data readers; carrying
+  them means loading the code, which is evaluation, not reading.
+- **The wire loses values:** CR6 has no encoding for a regex pattern, a UUID or an instant, which the reader makes (`#"..."`,
+  `#uuid`, `#inst`): 39 of Clojure's files and 444 of Arbace's would be refused as replies (§16.5's grammar). The other
+  files cross intact (two differ by `=` only: `##NaN`).
+- **The cost:** encoding and decoding take 4.5 times (Clojure's files) and 2.9 times (Arbace's) the read itself, before the
+  pipe.
+- **What it would add:** isolation. A list nested 1,000,000 deep read in process ends the process (Go's `fatal error: stack
+  overflow`, exit 2, not an exception; 100,000 deep reads in 243 ms); a server's death would be classed `:died`. That is the
+  reader's own robustness, for every caller of `read` (the loader first), not an attachment's: after-tag, a nesting bound in
+  `LispReader` refusing by name as CR6's encoder does (§17.11's `deep form`).
+- **The tables say so** (`arbace.attach/in-process`, `crop!`): `(attach :clojure)`, `(read :clojure ...)`, `read-local`, the
+  key (`arbace.attach key clojure`), `attach corpus clojure`, and a server started as `-m arbace.attach.server clojure` (exit
+  1 before any hello) are refused by name, `:attach/class :in-process`, the message naming CR10-CL1; `bin/core-kernel attach
+  key|program|build|path clojure` likewise (`attach_crop_ok`, exit 2, no build); any other name `:unknown-crop`. Before: the
+  server died at its start-up ("Not a qualified symbol"), a later read `:detached`, the key computed over no sources.
+- **The judge's row** (`attach check`, `clojure in process by design`): every crop of test/crops/crops.edn attached
+  (`crop-sources`) or in process by design, none both (16 ids, assembly's three one `:asm`: 15 attached, Clojure); each
+  refusal above by name; the server's exit before any hello; another name `:unknown-crop`; the REPL's reader reading Clojure
+  in process. Its controls, failing first (one row): `in-process` without Clojure (each refusal `:unknown-crop`, the table not
+  each one or the other); `crop!` out of `read` and `read-local` ("Not a qualified symbol"); `crop!` out of the server (its
+  start-up's other death).
+- **The main host's runs:** none of its own. No program is built (`attach build clojure` refuses before any build); the row
+  runs in `attach check`, the main host's included.
+
 #### Restarting a server (ARBACE_ATTACH_RECYCLE)
 
 `corpus` restarts a crop's server after N completed reads (review 791's M3), N `ARBACE_ATTACH_RECYCLE`, else the crop's own
@@ -4812,6 +4859,7 @@ default, `arbace.attach.check/recycle-reads`, which names only a crop whose serv
 - **JavaScript: 0, never** (queue 792, measured: the server's peak 1208 MiB over 19849 reads unrestarted, 1229 MiB restarted
   every 1000; JavaScript's part above);
 - **every other crop: 0, never**, unless measured otherwise (a restart costs a start-up, 0.6 to 2 s, for nothing).
+- **Clojure: none**, no server (queue 793, CR10-CL1).
 
 #### Where 740 stops, and the readers after it
 
@@ -4836,7 +4884,7 @@ others, by what each needs:
   JVM's absent corpora (bin/javac-vendor), Wasm's Go-built modules; and every crop's compiled server program (§17.9).
 - **Not by this design:** Go's native reader (entangled, CR10-A8 (b); *attached by queue 789 through repr/go's public
   `arbace.repr.go.annotate/read`, CR10-G1, §17.11's Go*); the helper-dump readers' oracle routes (CR10-A14 (c));
-  Clojure's, the core's own reader, in the REPL's process (CRS19 (b)).
+  Clojure's, the core's own reader, in the REPL's process (CRS19 (b); *by design, queue 793*, §17.11's Clojure, CR10-CL1).
 
 The main host's runs, beside §17.9's (each crop's program built and `attach check` against it):
 
@@ -5370,6 +5418,22 @@ them, the `js/` symbols); (b) none: the forms would cross the pipe under no decl
 **DECISION CR10-JS8: restarting the JS server.** (a) **Never by default (`recycle-reads` names Java alone): the server's memory
 measured, flat (1208 MiB over 19849 reads, 1229 MiB restarted every 1000)**; (b) every 100 reads, as Java: a start-up for
 nothing. *Recommended: (a).* Built.
+
+#### Decisions 793 adds (CR10-CL1)
+
+**DECISION CR10-CL1: Clojure and attachment.**
+- (a) **In the REPL's own process by design**: no server, no program, no corpus attached; every verb refuses Clojure by name
+  (`arbace.attach/in-process`), and the judge's row holds the table to test/crops/crops.edn. The reader is every
+  executable's runtime; a read depends on the namespace and on the evaluation loading interleaves (83 of 136 and 661 of 922
+  files read otherwise under another `*ns*`; 4 and 15 not read at all without it); CR6 encodes no regex pattern, UUID or
+  instant (39 and 444 files); encoding costs 2.9 to 4.5 times the read.
+- (b) Attached, the request carrying the reading context (the namespace, its aliases, the data readers, the features), CR6
+  given patterns, UUIDs and instants: a new CR6 grammar version and a context that needs the code loaded, to judge the
+  reader against itself; it would add isolation from a fatal read (a 1,000,000-deep list), which (a) leaves to a nesting
+  bound in the reader.
+- (c) Attached for corpora the REPL does not load only (Clojure's test suite): the same losses, on a corpus whose 4 files need
+  evaluation to read.
+- *Recommended: (a).* Built.
 
 ### 17.12 The attach layer out of the executables (queue 807)
 

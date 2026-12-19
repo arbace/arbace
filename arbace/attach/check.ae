@@ -1640,8 +1640,43 @@
       (when (= crop :java) (java-rows root args local rem))
       (when (= crop :js) (js-rows root args local rem)))))
 
+(defn- in-process-rows
+  "The crops read in process by design (arbace.attach/in-process; queue 793, CR10-CL1: Clojure), never silently skipped: every
+  crop of test/crops/crops.edn attached (crop-sources) or there, none both; an attachment, a read (attached and
+  in process), a key, a corpus and a server started for one each refused by name (:in-process, the message naming CR10-CL1), a
+  crop of neither refused as no crop; the REPL's reader reading Clojure in process."
+  [^String root]
+  (let [;; the crops' ids, the three assembly crops (asm-amd64, asm-arm64, asm-riscv64) attach's one :asm
+        ids (set (for [{:keys [id]} (:crops (read-string (slurp (str root "/test/crops/crops.edn"))))]
+                   (if (str/starts-with? (name id) "asm-") :asm id)))
+        attached (set (keys at/crop-sources*)) inp (set (keys at/in-process))
+        table-ok (and (= ids (into attached inp)) (empty? (filter inp attached)))
+        cl (fn [f] (try (f) [:value] (catch Throwable e [(:attach/class (ex-data e)) (.getMessage e)])))
+        by-design? (fn [[c m]] (and (= :in-process c) (str/includes? (str m) "by design (CR10-CL1")))
+        tries [["attach" #(at/attach :clojure)] ["read" #(at/read :clojure {:text "(a)"})] ["read-local" #(at/read-local :clojure {:text "(a)"})]
+               ["key" #(at/source-key :clojure root)] ["corpus" #(corpus root :clojure "clojure:x" "both" 1)]]
+        got (for [[nm f] tries] [nm (cl f)])
+        ;; the server itself, started as attach would start it: refused before any hello, its message on stderr
+        pb (doto (ProcessBuilder. ^java.util.List [(at/self-exe) "-m" "arbace.attach.server" "clojure"])
+             (.redirectInput (java.io.File. "/dev/null")))
+        _ (.put (.environment pb) "ARBACE_ROOT" root)
+        p (.start pb)
+        out (String. (.readAllBytes (.getInputStream p)) "UTF-8")
+        err (String. (.readAllBytes (.getErrorStream p)) "UTF-8")
+        st (.waitFor p)
+        server-ok (and (not (zero? st)) (= "" out) (str/includes? err "by design (CR10-CL1"))
+        foo (cl #(at/attach :nosuchcrop))
+        forms (read-string (str "[" "(ns probe.x (:require [arbace.string :as s])) (defn f [x] `(g ~x)) #\"a+\" ::k" "]"))
+        local-ok (and (= 4 (count forms)) (instance? java.util.regex.Pattern (nth forms 2)))]
+    [["clojure in process by design" (and table-ok (every? (comp by-design? second) got) server-ok (= :unknown-crop (first foo)) local-ok)
+      (str "test/crops/crops.edn's crops (" (count ids) " ids, the three assembly crops one): " (count attached) " attached, " (count inp) " in process by design ("
+           (str/join ", " (map name (sort inp))) ")" (when-not table-ok " NOT each one or the other") "; "
+           (str/join "; " (for [[nm r] got] (str nm (if (by-design? r) " refused by name" (str " NOT refused by design: " (pr-str r))))))
+           "; the server: " (if server-ok (str "exit " st " before any hello, refused by name") (str "NOT refused: exit " st " " (pr-str (subs err 0 (min 200 (count err))))))
+           "; a crop of neither: " (pr-str (first foo)) "; the REPL's reader in process: " (if local-ok "4 forms, a regex pattern among them" "NOT read"))]]))
+
 (defn check [^String root]
-  (let [rows (concat (samples root) (mapcat #(crop-rows root %) (keys crop-samples)) (controls))
+  (let [rows (concat (samples root) (mapcat #(crop-rows root %) (keys crop-samples)) (controls) (in-process-rows root))
         bad (remove second rows)]
     (doseq [[nm ok d] rows] (println (str "   " (if ok "ok  " "FAIL") " " nm ": " d)))
     (println (str "core.attach: " (count rows) " judged, " (count bad) " failed"))
@@ -2589,6 +2624,7 @@
   a read to forms the record requires rejected (review 792, M1); and on a value with :misread (the reader's own check that its forms file reads back as its forms, Haskell's), named and
   counted apart, never the same (the review's L1)."
   [^String root crop ^String spec ^String mode step]
+  (at/crop! crop) ; a crop read in process by design (Clojure, CR10-CL1) refused by name, before any item (queue 793)
   (let [items (cond (str/starts-with? spec "torture:") (torture-items (subs spec 8))
                     (= spec "musl") (musl-items root)
                     ;; a list written by mode list: one item a line, {:id :args}
