@@ -1580,7 +1580,7 @@ in the same process against this branch's): the 549 modules that do not unwind e
 form (their items' command texts included), and the 25 refusals keep their classes. The 13 now emit (12) or are refused by
 their class (1). So no C-pack fragment moves, and §13.8's and §13.9's runs and bars stand.
 
-**Decisions** (built as recommended; for the user, not ruled):
+**Decisions** (ruled as built, the user, 2026-12-19: 820-eh-1..7 as recommended, 820-eh-3 with (c)):
 - **820-eh-1. Where the protocol is emitted.** (a) Only in a module that unwinds. (b) In every module, as the lowering writes
   it: a test after every call that may unwind, which would move every C module's fragment and 668-direct-2's ruling. Built:
   (a). A module that does not unwind never raises the flag, so its tests are never taken.
