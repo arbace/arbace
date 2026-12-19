@@ -4416,6 +4416,153 @@ refused, where b136791a0's judge took it for the same). Its `.ae` writer
     test/core/attach-corpora.edn, measured from their pins.
   - The corpora in mode `:lines`.
 
+#### Java (repr/java's read without javac, queue 791)
+
+- **The entry** (CR10-J1): `bin/repr-java read --no-javac` runs `arbace.repr.java/convert-units-nojavac` (the native parser,
+  the native model's registry, each unit converted with the native provider's answers, JFS111 (b), "As built: JN9e") and
+  `arbace.repr.java/write-output`; attach java calls the same two, unchanged, on stage 0. A unit whose read needs javac's
+  answers falls back to javac's tool there, which this host has not (building it is the main host's): on stage 0 the fallback
+  is a failure naming its reason (`:javac-needed`), as the shipped program's read gives it (JN10 part 3, JFS132 (a)).
+  - The platform is the pack alone, `jdk/platform/java.base.decls` (`pf/default-platform` with no REPR_JAVA_PLATFORM, JFS131
+    (b)): java.base's declarations. This host has no `.tmp/repr-java-platform` (javac's tool makes it), so a read naming a
+    type of another module fails, by name (CR10-J6).
+  - Nothing of repr/java changed. `cv/line-numbers` (a global atom) is set for the read and restored after; `rj/*full*` and
+    `cv/*parameters*` are bound.
+  - **Proof:** `read-local` of test/repr/java/java's 26 files (2026-12-19): 23 converted, 3 needing javac (BindingField,
+    BindingField2: "a conditional's binding hiding a field, a local or a static import"; BindingImport: "a conditional's arm
+    calling with its binding"), as test/repr/java/nojavac-check-known.edn's samples' 3 fallbacks. Each converted file's forms
+    are javac's (test/repr/java/expected/java's, read back) and `bin/repr-java read --no-javac`'s output byte for byte apart
+    from line 1's origin header; mode `:full`'s print gives each Java file byte for byte (23).
+- **The verbs** (`arbace.attach.java`):
+  - `:read` reads a source set: `{:root :paths :module :full :line-numbers :parameters}`.
+    - `:root` is javac's source path (`-sourcepath`), `:paths` the files read, relative to it (CR10-J2). Names are per package
+      (repr/java's naming over the units read), so a read keeps a package whole: jdk26u's package, a test's files.
+    - `:module "java.base"` reads the files as a patch of java.base (`--patch-module java.base=DIR -implicit:none
+      --enable-preview -source 26`, read-jdk's options), copied into a temporary directory of its own; no other module (the
+      pack holds java.base alone).
+    - `:full` is mode `:full` (the original text recorded, `:java/file`, `:java/at`), `:line-numbers` repr/java's
+      `--line-numbers` (`:java/line`), `:parameters` javac's `-parameters`.
+  - Its value is `{:forms [(java/file PATH {:radix [TOKEN ...] :origin REL} FORM ...) ...]}` (CR10-J3): each written file's
+    forms read back (`arbace.repr.java.print/read-all`), PATH the written file's (`sample/Shape.ae`, the package's namespace
+    file `sample.ae` with no `:origin`), `:radix` the source's literal tokens the forms do not keep (`0x7f`, which read back is
+    127: the printer's `radix-map`), `:origin` the Java file.
+  - A throw: a read that needs javac (`{:class :reader :files {REL REASON}}`, its message "attach java: javac's tool needed:
+    REASON N; ..." with the reasons counted and sorted, java-check's "no javac:" form), or a request refused before any read
+    (`{:class :request}`): a key `:read` does not take, a `:root` that is not a directory, `:paths` not a non-empty vector of
+    strings, a path twice, a path out of `:root` (absolute, or its first segment `..`; `..Q.java` under `:root` is read, 790's
+    L4), a path that is not a `.java` file there, a `:module` other than java.base.
+  - `:print {:forms FORMS}` gives the Java files, `[[PATH TEXT] ...]` (bin/repr-java print's layout, `print-units`): each
+    file form's unit rebuilt (package, imports, mode `:full`'s record from the in-ns's metadata, `:radix`), its maps sorted
+    first (`sorted-forms`): the Java forms hold a declaration's annotations, and an annotation's elements, in maps, which the
+    printer writes in the map's order, and CR6's decoding keeps its own. Found by sample 2's print: the attached value printed
+    `@Target(...) @Retention(...)` where the one in process printed `@Retention(...) @Target(...)`. Mode `:full`'s record is
+    hashed with maps sorted (arbace.repr.java.full/canon!), so its text is the original's either way.
+- **CR10-A15 (a):** the judge's `.ae` text is each file form printed with its metadata, one form a line, after `java-sorted`
+  (haskell-sorted's walk).
+- **The samples** (`attach check`'s Java rows, every one passing, 24 rows): test/repr/java/java's
+  - Features, Shape, Circle and Square in mode `:full` (sample 1: doubles, longs, strings, keywords and metadata, so the
+    judge's controls change it each of their 6 ways, each refused) and without;
+  - the 23 files read without javac (`java javac's forms`: each file's forms equal javac's, test/repr/java/expected/java's
+    read back, 23 in process, 23 attached; sample.ae set apart: javac's loads BindingField, BindingField2 and BindingImport
+    too);
+  - Features with `:line-numbers` and with `:parameters`;
+  - jdk26u's jdk/internal/access/foreign (MappedMemoryUtilsProxy.java, UnmapperProxy.java) with `:module "java.base"`, mode
+    `:full`, from the tree at the pin (`java tree`);
+  - BindingField.java, thrown both ways by its reason;
+  - refused both ways before any read: no file, a directory, a path out of `:root`, a `:root` not there, a file not there,
+    `:module "java.desktop"`, `:pathz`; and read, `p/..Q.java` under a root of crop-prepare's.
+
+  The rows: 15 samples the same both ways; `java print` (7 printed both ways the same, the `:full` ones the original text);
+  `java printed back` (2); `java garbled-forms`; `java judge controls` (6 of 6); `java canon-removed` (7 of 15 refused);
+  `java request keys` (each key above both ways, each clause failing when its sample gave no value); `java javac's forms`;
+  `java tree`; `java thrown records` (below). core-attach's inputs gain repr/java's sources, the pack, the samples and javac's
+  forms of them, and the corpora's records (check-nread.edn, sources.edn, ref-jdk26.edn, attach-pack-only.edn); its pins
+  jdk/javac/platform.sha256 (jdk26u's commit, the tree the corpora read).
+- **The corpora** (`bin/core-kernel attach corpus java java:CORPUS[@ROOT],... MODE`, stage 0, GOMAXPROCS=4; ROOT a jdk26u
+  tree, by default the store's at jdk/javac/platform.sha256's commit, its `.verified` stamp naming it; CR10-J4):
+  - jdk26u-java.base: src/java.base/share/classes, one read a package (190), `:module "java.base"`, as read-jdk reads it;
+    3088 files, 1157230 lines.
+  - java-tests: test/java/check-nread.edn's 3323 tests, each its files as test/java/sources.edn renames them (`package ID;`
+    before an unnamed file), written under the checkout's .tmp/attach-check/java-tests/ID, `:line-numbers`, and
+    `:parameters` where test/java/ref-jdk26.edn's javac options have it; 3639 files, 525773 lines.
+  - Refused before any read: a selection whose count, newline count or digest is not test/core/attach-corpora.edn's, a tree
+    not there. The rows were measured from the store's tree (git HEAD baf63fbe..., tree 6620560f..., status clean, as
+    bin/lib/jdk26u.bash pins them) and confirmed by find, sort and sha256sum.
+
+| corpus | when (UTC) | reads | the same both ways | thrown | in process | attached (the server's reader) | peak: server, client |
+|---|---|---:|---:|---:|---|---|---|
+| java-tests, every 10th | 04:46:55-04:49:12 | 333 | 302 | 31 (each its record's) | 52.7 s, 6.3 a second | 57.6 s, 5.8 a second (52.5 s) | 2854, 2921 MiB |
+| jdk26u-java.base, every 10th package | 04:49:15-04:50:57 | 19 (321 files) | 19 | 0 | 36.8 s | 40.5 s (36.1 s) | 1835, 1972 MiB |
+| jdk26u-java.base, whole, in process | 04:51:09-05:02:12 | 190 (3088 files) | | 0 | 657.0 s, 4.7 files a second | | 5929 MiB |
+| java-tests, whole, in process, in four parts | 04:21:02-04:43:08 | 3323 | | 312 (each its record's) | 469.0 s (117.5, 132.4, 115.9, 103.2) | | 5408-5725 MiB |
+
+  Attached costs about 10% over in process (Rust's mode `:full`, every token's position encoded, 1.8 times).
+  - **javac's forms of the tests** (05:05:21-05:05:57): test/java/forms holds javac's forms of 428 tests (880 files, java-check
+    `--forms`, the javac-attributed read). The read here gives 864 of them equal, read back both; the 16 others are the 8
+    tests whose read needs javac, each a check-nread fallback. So no file is read here to forms other than javac's, on the
+    samples or the tests: a read without javac either equals javac's or throws by reason (repr/java's own invariant,
+    nojavac-check's). Were one to differ, the judge would class it as repr/java's defect, not the crop's: nojavac-check refuses
+    it (the "native = javac" check), and a package's namespace file differing only by the loads of the files that throw (as
+    sample.ae) is that throw's consequence.
+  - **Thrown reads, by name** (CR10-J6): `thrown-records`' java-tests are check-nread's 39 fallbacks, the reasons sorted, and
+    test/java/attach-pack-only.edn's 274 tests, each a class with its evidence, their messages over check-nread's:
+    - `:pack` (273): the test names a package of a jdk26u module other than java.base (an import or a qualified name, comments
+      and strings left out), the module and packages recorded: java.management 100, jdk.compiler 39, java.logging 37, java.xml
+      36, java.rmi 34, java.naming 24, ... (a test may name several). No test read to forms names one.
+    - `:reason` (1): t04829 (AccessControlTest), recorded "failed :types/operator: ... no type BiFunction 1", throws here
+      "arbace.lang.ExceptionInfo at arbace.repr.java.decls$type_of_tree.invoke 1": the same throw (type-of-tree's "no type"),
+      raised outside a converter frame (decls' import scope) where check-nread's run had the platform's 68 modules. The
+      files' order is not the cause (sources.edn's order gives the same).
+    - The bound is 312 (38 fallbacks as recorded, 1 `:reason`, 273 `:pack`), jdk26u-java.base's 0. The 312 read again
+      as a list (05:19:29): each its record's, no `UNRECORDED`.
+  - **Memory** (CR10-J7): repr/java's read without javac keeps about 2 MiB a read in a process. A probe of
+    `convert-units-nojavac` alone, the first 200 tests read twice: 762, 969, 1172, 1376 MiB every 100 reads after a GC; the
+    parser alone stays at 730 MiB. The whole java-tests list in one process ran out of memory at 6.3 GB in use (GOMEMLIMIT
+    6GiB, `ulimit -v` 8 GiB) at its 2347th test (04:10:41), so the whole runs here were in four parts. Clearing repr/java's
+    process-wide maps keyed by a run (decls' member-clones, expr's array-clones, sig-poly-cache and op-cache, resolve's
+    nregistries) after each read changed nothing (2409 against 2450 MiB after 800 reads), so attach java does not; the cause
+    is not found.
+- **The controls (2026-12-19 UTC):**
+  - A server that drops `:full`, `:line-numbers`, `:parameters` and `:module` (an ARBACE_PATH overlay of server.ae, Java's
+    rows, 05:06:12-05:06:43): samples 1, 4, 5, 6 and 13 fail ("metadata on one side only", "map sizes", "count 35 against
+    33", "kind :vector against :map"), and so do `java printed back` and `java request keys`.
+  - The trees, each refused before any read, status 1 (a copy of java.base's share/classes, 05:06:57-05:07:06): one line added
+    to java/lang/Void.java (1157231 lines), one byte changed (the digest), a tree not there; the copy as it is lists 190
+    items, status 0.
+  - A list of three (05:07:15): BindingField.java's read under t99999 ("no recorded failure") and under t05172 ("the
+    record's message is ..."), each `UNRECORDED`, and one read to forms; status 1. The durable control is the row `java
+    thrown records`, the same run: with Java's entry taken out of `thrown-records` (an overlay of check.ae) the row fails.
+  - Print, found first: sample 2's attached print differed from the one in process by annotation order (above), fixed by
+    `sorted-forms`.
+- **The program** (`attach program java DIR`): 5 files of `arbace_crop_paths` (the attach layer and the kernel); repr/java is
+  not among them (it is no crop path: the build compiles it from the checkout, keyed by `crop-sources`). And the pack: a
+  compiled program runs with no ARBACE_PATH (CR10-A30), and no executable embeds jdk/platform/ (bin/lib/version.bash), so
+  `attach_copy` now copies `attach_resources`' files into src/, which the build embeds (`--resources`): Java's pack.
+  - Failing first: stage 0 with ARBACE_PATH src/ and the checkout's arbace/ alone (a stand-in for the compiled program's
+    embedded code without the pack): "repr/java: no platform: REPR_JAVA_PLATFORM unset and no pack
+    jdk/platform/java.base.decls" (05:10:36); with the pack copied, 5 forms (05:11:05).
+  - No other crop moves: `attach program CROP DIR` for the 13 others, at HEAD's tree and after (05:11:15-05:14:39), give
+    src/ with the same file lists; the files that differ are arbace/attach.ae and arbace/attach/server.ae (this task's, in
+    every crop's program) and attachexe/main.ae's `(def key ...)` line.
+- **The key** (CR10-J8): crop-sources' `:java` is arbace/repr/java.ae, arbace/repr/java/ (the reader, the converter and
+  printer, and javac's half, which the read without javac loads when it can), arbace/attach/java.ae and the pack, with
+  `server-sources`. An edit moves it at repr/java/print.ae, decls.ae, repr/java.ae, attach/java.ae, the pack and server.ae;
+  it stays at attach-pack-only.edn, check-nread.edn and expected/java's Shape.ae (records the judge reads, not the reader).
+  `arbace.attach key java` at this tree: aa4f2afaeb150de2dc707ce054614831310618f4b6e24e5b370ed2eb90db959c.
+- **The whole check** (`attach check`, 05:14:48-05:18:36 UTC): 228 judged, 0 failed (Java's 24 rows). `attach embedded`
+  (05:20:20-05:21:25): PASS, 226 embedded namespaces, none a crop path.
+- **Owed, the main host's:**
+  - `bin/heavy-lock bin/core-kernel attach build java`, and `attach check` and the corpora against it
+    (`ARBACE_ATTACH_JAVA=$(bin/core-kernel attach path java)`): the pack embedded from src/ is this task's reading of
+    `--resources`, unproved by a build.
+  - The javac-attributed read (CR10-J1 (b)): `:read` on javac's tool executable, its fallbacks javac's, against check-read.edn.
+  - The platform's other modules (`.tmp/repr-java-platform`, javac's tool's): then the 273 `:pack` tests read, and their record
+    retired.
+  - The whole corpora both ways: `bin/core-kernel attach corpus java java:java-tests both 1` and `java:jdk26u-java.base both
+    1` (here about 16 and 23 minutes, from the parts and the whole in process), with memory for repr/java's 2 MiB a read
+    (CR10-J7) or the list in parts.
+  - CR10-J7's cause, in repr/java.
+
 #### Where 740 stops, and the readers after it
 
 Seven crops are attached (C, MLIR, Scheme, assembly, Wasm, LLVM, the JVM); C++ the eighth since queue 760 (§17.11's C++). The
@@ -4433,7 +4580,7 @@ others, by what each needs:
   tarball) at its pin; C++ is attached below. Assembly's a64-libgcc files are now readable here too.
 - **Java's, next with those:** repr/java's read on javac's tool executable is a build, but its read without javac
   (`--no-javac`, the native parser and provider, JN9e) runs on stage 0 and fits the design; its corpora (jdk26u's sources, the
-  Java checks' tests) are here, and its reads are evaluated too.
+  Java checks' tests) are here, and its reads are evaluated too. *Attached by queue 791* (§17.11's Java, CR10-J1).
 - **A build:** JavaScript's (jsi's front end, `bin/repr-js build`), the
   JVM's absent corpora (bin/javac-vendor), Wasm's Go-built modules; and every crop's compiled server program (§17.9).
 - **Not by this design:** Go's native reader (entangled, CR10-A8 (b); *attached by queue 789 through repr/go's public
@@ -4850,6 +4997,60 @@ whether the file is one the reader should reject.
 - (c) The dump kept in memory: read-dump takes a dump file and writes a forms file, and CR10-R1 (a) changes nothing in
   repr/rust.
 - *Recommended: (a).* Built.
+
+#### Decisions 791 adds (CR10-J1 onwards)
+
+**DECISION CR10-J1: which read of Java is attached.**
+- (a) **repr/java's read without javac on stage 0** (`convert-units-nojavac`, the platform the java.base pack alone): a unit
+  that needs javac throws by reason, as the shipped program's read gives it.
+- (b) The javac-attributed read (`bin/repr-java read`, javac's trees) on javac's tool executable: a build (bin/javac-vendor),
+  not this host's; the main host's, owed.
+- (c) (a) with the platform's 68 modules (REPR_JAVA_PLATFORM): javac's tool makes that platform, so a build too.
+- *Recommended: (a), the main session's call, carried.* Built. Where both exist, their forms are equal on every file compared
+  (the 23 samples, 864 test files); a file only javac reads throws here by reason.
+
+**DECISION CR10-J2: the unit of a Java read.**
+- (a) **A source set: `:root` (javac's source path) and the files read**, a package whole (jdk26u's, one a read, as read-jdk's
+  `--patch-module`) or a test's files: repr/java names per package over the units read, so a file's forms depend on its
+  package's files read with it.
+- (b) One file a request: its names would depend on what else was read before, not on the request.
+- *Recommended: (a).* Built.
+
+**DECISION CR10-J3: the value.**
+- (a) **The files `bin/repr-java read --no-javac` writes, read back, each a `java/file` form** with the literal tokens the forms
+  do not keep (`:radix`) and the Java file (`:origin`); `:print` rebuilds the units and prints them, maps sorted.
+- (b) The units in memory (the converter's maps, its trees): not forms, and not what the reader writes.
+- (c) The text written: no forms to judge.
+- *Recommended: (a).* Built.
+
+**DECISION CR10-J4: the identity of Java's corpora.** (a) **A row of test/core/attach-corpora.edn each** (count, newlines,
+digest), jdk26u's tree at jdk/javac/platform.sha256's commit, its store's stamp naming it, checked before any read, as Rust's
+(CR10-R4); (b) the commit alone: the files read are the tree's, which the commit names only through the stamp. *Recommended:
+(a).* Built for both corpora.
+
+**DECISION CR10-J5: the dialect.** (a) **test/core/dialects.edn's "java-forms" v1** (the Java forms, doc/classes/SPEC.md),
+already there: the value's forms are exactly those; (b) a new entry for the `java/file` wrapper: it is the attach layer's
+envelope, as other crops' file forms are theirs. *Recommended: (a).* No entry added.
+
+**DECISION CR10-J6: tests that name a module the pack lacks.**
+- (a) **Each recorded with its class and evidence** (test/java/attach-pack-only.edn: `:pack` with the modules and packages
+  named; `:reason` with check-nread's recorded reason), its message checked by id, the bound the count; the record retired
+  when the platform's other modules are read.
+- (b) A rule judged at run time (a test naming another module's package passes whatever it throws): a message would go
+  unchecked.
+- (c) Such tests left out of the corpus: the corpus would no longer be check-nread's.
+- *Recommended: (a).* Built (274 rows).
+
+**DECISION CR10-J7: repr/java's memory over many reads.**
+- (a) **Measured and named, the whole runs here in parts, the fix repr/java's** (owed): a change to the reader's tools is not
+  this task's, and clearing its known caches did not help.
+- (b) The server re-attached every N reads: the client's machinery for one reader's defect.
+- *Recommended: (a).*
+
+**DECISION CR10-J8: Java's key and program.** (a) **crop-sources: repr/java whole (its javac half too, which the read loads
+when it can), attach/java.ae and the pack**; `attach_copy` copies the pack into src/ (`attach_resources`), the program
+embedding it as the stage-0 read finds it; (b) the pack left to the program's environment: a compiled program has none
+(CR10-A30). *Recommended: (a).* Built; the build that proves it is owed.
 
 ### 17.12 The attach layer out of the executables (queue 807)
 

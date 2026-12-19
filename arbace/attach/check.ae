@@ -116,6 +116,14 @@
   [x]
   (haskell-sorted x))
 
+(defn java-sorted
+  "Java's forms with every map's entries sorted by their keys' printed forms (haskell-sorted's walk), the maps of their
+  metadata too, for the judge's .ae text (queue 791, CR10-P3 (b)): a java/file form's map, the forms' metadata (:line and
+  :column as the forms file's reader gives them, :java/line, mode :full's :java/file records), whose order CR6's decoding
+  does not keep."
+  [x]
+  (haskell-sorted x))
+
 (defn- rust-file
   "A Rust read's rs/file form's options, {:path :crate :edition :kind :positions :config ...}, or nil."
   [v]
@@ -195,6 +203,12 @@
                                             (apply str (map #(str (pr-str %) "\n") (rust-sorted (:forms a)))))
                          (:error a) (binding [*print-meta* true] (pr-str (rust-sorted (:error a))))
                          (:misread a) (pr-str (:misread a)))))
+   ;; Java's (queue 791, CR10-J3): the forms as the reader prints them with their metadata, a form a line, of java-sorted's value
+   ;; (each java/file form a converted file's forms read back; repr/java's writer writes the converter's forms, not forms read
+   ;; back)
+   :java (fn [a] (when (and (map? a) (seq (:forms a)))
+                   (binding [*print-meta* true *print-length* nil *print-level* nil]
+                     (apply str (map #(str (pr-str %) "\n") (java-sorted (:forms a)))))))
    ;; the JVM's: each form's layout (arbace.repr.jvm/layout)
    :jvm (fn [a] (when (and (map? a) (:forms a)) (apply str (map (requiring-resolve 'arbace.repr.jvm/layout) (:forms a)))))
    :scheme (fn [a] (when (and (map? a) (:forms a))
@@ -259,7 +273,10 @@
                  (printing #((requiring-resolve 'arbace.attach.go/print-local) (select-keys v [:forms])))))
    ;; Rust's :print (queue 790): mode :full's the original text, mode :lines's the printer's layout
    :rust (fn [v] (when (and (map? v) (seq (:forms v)))
-                   (printing #((requiring-resolve 'arbace.attach.rust/print-local) (select-keys v [:forms])))))})
+                   (printing #((requiring-resolve 'arbace.attach.rust/print-local) (select-keys v [:forms])))))
+   ;; Java's :print (queue 791): the Java files, mode :full's the original text, else the printer's layout
+   :java (fn [v] (when (and (map? v) (seq (:forms v)))
+                   (printing #((requiring-resolve 'arbace.attach.java/print-local) (select-keys v [:forms])))))})
 
 (defn kind-refused
   "The first sorted map, sorted set or record in x, its metadata included, as why the judge refuses it, or nil (CR10-A15 (a),
@@ -581,7 +598,9 @@
           {:path "test/rust/sample/space.rs" :corpus "absent"}
           {:path "test/rust/sample/shapes.rs" :edition "2021"}
           {:path "test/rust/sample/shapes.rs" :edition 1999}
-          {:path "test/rust/sample/shapes.rs" :editon 2015}]})
+          {:path "test/rust/sample/shapes.rs" :editon 2015}]
+   ;; Java's (queue 791): crop-extra's, each :root absolute
+   :java []})
 
 (defn- hs-installation
   "The GHC installation Haskell's reads use (queue 787c, the review's H1): ARBACE_HASKELL_INST, else the checkout's
@@ -595,13 +614,51 @@
           (not (.isFile ^java.io.File st)) [nil (str "the GHC installation " inst " has no settings, " (.getPath ^java.io.File st))]
           :else [(.getCanonicalPath (java.io.File. ^String inst)) nil])))
 
+(declare jdk26u-tree)
+
+(def java-sample-files
+  "test/repr/java/java's sample package less the three files whose read needs javac (test/repr/java/nojavac-check-known.edn's
+  samples' fallbacks): the files a read without javac converts, each equal to javac's (test/repr/java/expected/java)."
+  ["sample/BindingCast.java" "sample/Circle.java" "sample/Features.java" "sample/MrefVoid.java" "sample/NewTypeArgs.java"
+   "sample/NilCanonical.java" "sample/NilNames.java" "sample/OnceElse.java" "sample/Pins.java" "sample/PrintSyntax.java"
+   "sample/QualifiedCall.java" "sample/RecvLambda.java" "sample/Shape.java" "sample/Shapes.java" "sample/Square.java"
+   "sample/StarBase.java" "sample/StarImports.java" "sample/StarImportsBase.java" "sample/StarSub.java" "sample/TypeAnns.java"
+   "sample/TypeUseA.java" "sample/TypeUseB.java" "sample/TypeUseC.java"])
+
 (def crop-extra
   "Samples a crop adds where what they need is here (queue 787c, the review's L4), each with its paths absolute. Haskell's, with
   the GHC installation (hs-installation; none in the gate's checkout, the trade doc/core/SPEC.md §17.11 states): a module CPP
   turns on (test/haskell/cpp/Trad.hs: #include, #define, #if) read with :inst, the same without (refused both ways, {:class
   :request}), and an .hsc module's hsc2hs output with its record (the installation's hsc/ghci/GHCi/Utils.hs, ghci's flags)
   read with :inst and :hspp: a server that drops :inst or :hspp reads other values."
-  {:rust (fn [^String root]
+  {:java (fn [^String root]
+          ;; Java's (queue 791): test/repr/java/java's samples (javac's source path its root): four files in mode :full (sample 1:
+          ;; doubles, longs, strings, keywords and metadata for the judge's six mutations, radix literals for the printer) and
+          ;; without; the package's 23 files a read without javac converts (their forms against javac's, java javac's forms); one
+          ;; with :line-numbers and one with :parameters; a java.base package of jdk26u at the pin read as read-jdk reads it
+          ;; (:module, mode :full); a file that needs javac (thrown, {:class :reader}, by name); refused before any read, {:class
+          ;; :request}: no file, a directory, a path out of :root, a :root not there, a file not there, another module, a key :read
+          ;; does not take; and crop-prepare's ..Q.java under :root (read: a name, not a path out of it)
+          (let [r (str root "/test/repr/java/java")
+                four ["sample/Features.java" "sample/Shape.java" "sample/Circle.java" "sample/Square.java"]
+                jb (some-> (jdk26u-tree root nil) (str "/src/java.base/share/classes"))]
+            [{:root r :paths four :full true}
+             {:root r :paths four}
+             {:root r :paths java-sample-files}
+             {:root r :paths ["sample/Features.java"] :line-numbers true}
+             {:root r :paths ["sample/Features.java"] :parameters true}
+             {:root (or jb (str root "/.tmp/attach-check/java/no-jdk26u-tree")) :module "java.base" :full true
+              :paths ["jdk/internal/access/foreign/MappedMemoryUtilsProxy.java" "jdk/internal/access/foreign/UnmapperProxy.java"]}
+             {:root r :paths ["sample/BindingField.java"]}
+             {:root r :paths []}
+             {:root r :paths ["sample"]}
+             {:root r :paths ["../java/sample/Circle.java"]}
+             {:root (str r "/absent") :paths ["sample/Circle.java"]}
+             {:root r :paths ["sample/Absent.java"]}
+             {:root r :paths ["sample/Circle.java"] :module "java.desktop"}
+             {:root r :paths ["sample/Circle.java"] :pathz true}
+             {:root (str root "/.tmp/attach-check/java") :paths ["p/..Q.java"]}]))
+   :rust (fn [^String root]
           ;; Rust's (queue 790): a file read under its name relative to :dir (the rs/file form's :path), one read as
           ;; rustc-1.99.1's core/src/lib.rs (:corpus: crate core, its kind :root, the config's :corpus), one the parser rejects
           ;; (crop-prepare's)
@@ -672,7 +729,10 @@
   and kind, the tree the checkout's own); for 790's review, attrs.rs as rust/corpus/core/src/notlisted.rs (a file the corpus
   does not list, L3) and as rust/..x.rs (a name beginning with .., L4), and erased-serde's file rustc rejects
   (test/rust/roundtrip-rejects.edn's, its text one string literal, as the crate has it) under rust/crates/ (M1)."
-  {:rust (fn [^String root]
+  {:java (fn [^String root]
+           ;; Java's (queue 791): a package's file whose name begins with .. (a path's first segment, as 790's L4)
+           (write-bytes (str root "/.tmp/attach-check/java/p/..Q.java") (.getBytes "package p;\n\nclass Q {\n    int q() { return 1; }\n}\n" "UTF-8")))
+   :rust (fn [^String root]
            (let [d (str root "/.tmp/attach-check/rust")
                  attrs (java.nio.file.Files/readAllBytes (.toPath (java.io.File. (str root "/test/rust/sample/attrs.rs"))))]
              (write-bytes (str d "/bad.rs") (.getBytes "fn f( {\n" "UTF-8"))
@@ -738,6 +798,10 @@
         ;; Rust's mode :full read printed against the file's text (queue 790)
         (= crop :rust) (when (and (:full a) (= :full (:positions (rust-file v))))
                          [(p #((requiring-resolve 'arbace.attach.rust/print-local) {:forms (:forms v)})) (slurp (:path a))])
+        ;; Java's mode :full read printed against its files' text (queue 791): each printed file the one under :root at its path
+        (= crop :java) (when (:full a)
+                         (let [pv (p #((requiring-resolve 'arbace.attach.java/print-local) {:forms (:forms v)}))]
+                           [pv (if (string? pv) "" (vec (for [[q _] pv] [q (slurp (java.io.File. (str (:root a)) ^String q))])))]))
         (= crop :haskell) (when (:full a)
                             (when-let [o (hs-original a v)]
                               [(p #((requiring-resolve 'arbace.attach.haskell/print-local) {:forms (:forms v)})) o]))
@@ -808,7 +872,8 @@
      :haskell ['arbace.attach.check/haskell-sorted (fn [_] identity)]
      :ocaml ['arbace.attach.check/ocaml-sorted (fn [_] identity)]
      :go ['arbace.attach.check/go-sorted (fn [_] identity)]
-     :rust ['arbace.attach.check/rust-sorted (fn [_] identity)]}))
+     :rust ['arbace.attach.check/rust-sorted (fn [_] identity)]
+     :java ['arbace.attach.check/java-sorted (fn [_] identity)]}))
 
 (defn- undone
   "f called with the var sym names bound to (make its-function) (with-redefs-fn): a fix undone, for a control."
@@ -1067,6 +1132,92 @@
                         {:path (str d "/bad.rs") :full true}
                         [rel {:path (str d "/crates/" rel) :dir (str d "/crates") :corpus "crates-2026-10-18" :full true}])]))
 
+(defn- java-rows
+  "Java's own controls (queue 791): the request's keys seen crossing the pipe, each in process and attached: :full (a top-level
+  form's :java/file record, none without), :line-numbers (a form's :java/line), :parameters (a defclass's :parameters), :module (the
+  java.base package's forms, its files named relative to :root), a file whose read needs javac (thrown by name), the refusals
+  before any read, and ..Q.java read; java javac's forms: the sample package's 23 files read without javac, each converted file's
+  forms equal to javac's (test/repr/java/expected/java's, read back; the package's namespace file loads the three files that
+  need javac there, and is set apart); java tree: jdk26u's tree at the pin (the module sample's). Each clause fails when its
+  sample gave no value."
+  [^String root args local rem]
+  (let [ix (fn [pred] (first (keep-indexed (fn [i a] (when (pred a) i)) args)))
+        both (fn [i ok?] (boolean (and i (ok? (nth local i)) (ok? (nth rem i)))))
+        files (fn [v] (when (and (map? v) (vector? (:forms v))) (:forms v)))
+        walk-some (fn [pred x] (some pred (tree-seq coll? seq x)))
+        metas (fn [v] (for [f (files v) x (tree-seq coll? seq f) :when (meta x)] (meta x)))
+        ;; mode :full's record of the Java text: a top-level form's :java/file (the file's first declaration, or its in-ns)
+        in-ns-record (fn [v] (some (fn [[_ _ _ & fs]] (some #(:java/file (meta %)) fs)) (files v)))
+        thrown? (fn [cls re] (fn [v] (and (vector? v) (= :thrown (first v)) (= cls (:class (nth v 2 nil))) (boolean (re-find re (str (second v)))))))
+        four? #(= 4 (count (:paths %)))
+        full-ok (and (both (ix #(and (four? %) (:full %))) #(some? (in-ns-record %)))
+                     (both (ix #(and (four? %) (not (:full %)))) #(and (seq (files %)) (nil? (in-ns-record %)))))
+        ln-ok (and (both (ix :line-numbers) #(boolean (some :java/line (metas %))))
+                   (both (ix #(= 23 (count (:paths %)))) #(and (seq (files %)) (not (some :java/line (metas %))))))
+        par-ok (both (ix :parameters) #(boolean (walk-some (fn [x] (= :parameters x)) (files %))))
+        mod-ok (both (ix :module) #(let [fs (files %)]
+                                     (and (= 3 (count fs))
+                                          (= #{"jdk/internal/access/foreign/MappedMemoryUtilsProxy.java" "jdk/internal/access/foreign/UnmapperProxy.java"}
+                                             (set (keep (fn [[_ _ m]] (:origin m)) fs)))
+                                          (some? (in-ns-record %)))))
+        javac-ok (both (ix #(= ["sample/BindingField.java"] (:paths %)))
+                       (thrown? :reader #"^attach java: javac's tool needed: declined :types/expr: a conditional's binding hiding a field"))
+        req (fn [pred re] (both (ix pred) (thrown? :request re)))
+        refused-ok (and (req #(= [] (:paths %)) #":paths names the Java files read")
+                        (req #(= ["sample"] (:paths %)) #"is not a \.java file")
+                        (req #(= ["../java/sample/Circle.java"] (:paths %)) #"is not under :root")
+                        (req #(some-> (:root %) (str/ends-with? "/absent")) #"is not a directory")
+                        (req #(= ["sample/Absent.java"] (:paths %)) #"is not a file under :root")
+                        (req #(= "java.desktop" (:module %)) #":module is java.base")
+                        (req :pathz #"a :read takes .*not :pathz"))
+        dots-ok (both (ix #(= ["p/..Q.java"] (:paths %))) #(= "p/..Q.java" (some (fn [[_ _ m]] (:origin m)) (files %))))
+        ;; javac's forms (test/repr/java/expected/java), read back as the attached and in-process values are
+        i23 (ix #(= 23 (count (:paths %))))
+        exp (str root "/test/repr/java/expected/java")
+        cmp (fn [v] (for [[_ p _ & fs] (files v)]
+                      (let [f (java.io.File. exp ^String p)]
+                        [p (cond (= p "sample.ae") :package
+                                 (not (.isFile f)) :absent
+                                 (= (pr-str fs) (pr-str (seq ((requiring-resolve 'arbace.repr.java.print/read-all) (slurp f))))) :equal
+                                 :else :differs)])))
+        jl (when i23 (cmp (nth local i23))) jr (when i23 (cmp (nth rem i23)))
+        javac-forms-ok (boolean (and (= 23 (count (filter #(= :equal (second %)) jl))) (= jl jr)
+                                     (every? #(#{:equal :package} (second %)) jl)))
+        jb (jdk26u-tree root nil)
+        ;; java thrown records: thrown-records' durable control, one corpus run both ways of a list (a read that throws, under
+        ;; an id the record lacks and under one whose recorded message is another; a read that gives forms), each thrown read
+        ;; failing by name
+        bad (when-let [i (ix #(= ["sample/BindingField.java"] (:paths %)))] (nth args i))
+        [tr-ok tr-detail]
+        (if-not bad
+          [false "no sample reads sample/BindingField.java"]
+          (let [f (str root "/.tmp/attach-check/java-thrown.list")
+                good (nth args (ix #(and (four? %) (not (:full %)))))
+                items [{:id "java-tests/t99999" :corpus "java-tests" :args bad} {:id "java-tests/t05172" :corpus "java-tests" :args bad}
+                       {:id "java-tests/t03208" :corpus "java-tests" :args good}]
+                _ (write-bytes f (.getBytes (str (str/join "\n" (map pr-str items)) "\n") "UTF-8"))
+                w (java.io.StringWriter.)
+                ok (binding [*out* w] (try (corpus root :java (str "list:" f) "both" 1) (catch Throwable e (println "thrown:" (.getMessage e)) :thrown)))
+                lines (filter #(re-find #"^UNRECORDED java-tests/" (str/trim %)) (str/split-lines (str w)))]
+            [(and (false? ok) (= 2 (count lines))
+                  (str/includes? (first lines) "UNRECORDED java-tests/t99999: no recorded failure")
+                  (str/includes? (second lines) "UNRECORDED java-tests/t05172: the record's message is"))
+             (str "a run of t99999 and t05172 (BindingField.java's read, thrown) and t03208 (forms) both ways: " (pr-str ok) ", "
+                  (str/join " | " (map #(let [t (str/trim %)] (subs t 0 (min 120 (count t)))) lines)))]))]
+    [["java thrown records" tr-ok tr-detail]
+     ["java request keys" (and full-ok ln-ok par-ok mod-ok javac-ok refused-ok dots-ok)
+      (str ":full a top-level form's :java/file record, none without, both ways: " full-ok "; :line-numbers :java/line, none without, both ways: " ln-ok
+           "; :parameters a defclass's :parameters both ways: " par-ok "; :module java.base's jdk/internal/access/foreign, its two files by name, both ways: " mod-ok
+           "; sample/BindingField.java thrown, javac's tool needed, by its reason, both ways: " javac-ok
+           "; no file, a directory, out of :root, :root not there, a file not there, java.desktop, :pathz refused both ways: " refused-ok
+           "; p/..Q.java read both ways: " dots-ok)]
+     ["java javac's forms" javac-forms-ok
+      (str "the sample package's 23 files read without javac, against javac's forms (test/repr/java/expected/java, read back): "
+           (count (filter #(= :equal (second %)) jl)) " equal in process, " (count (filter #(= :equal (second %)) jr)) " attached"
+           (when-let [d (seq (remove #(#{:equal :package} (second %)) jl))] (str "; not: " (pr-str d)))
+           "; sample.ae, the package's namespace file, set apart (javac's loads BindingField, BindingField2 and BindingImport too)")]
+     ["java tree" (some? jb) (str "jdk26u's tree at jdk/javac/platform.sha256's commit: " (or jb "none (bin/jdk26u fetch)"))]]))
+
 (defn- crop-rows
   "[[NAME OK DETAIL] ...] of a crop of crop-samples."
   [^String root crop]
@@ -1098,6 +1249,8 @@
                                (and (= crop :go) (:full a)) (= r (go-original a v))
                                ;; Rust's mode :full: the file's text (queue 790)
                                (and (= crop :rust) (:full a)) (= r (slurp (:path a)))
+                               ;; Java's mode :full: each file's text under :root (queue 791)
+                               (and (= crop :java) (:full a)) (= r (vec (for [[q _] r] [q (slurp (java.io.File. (str (:root a)) ^String q))])))
                                :else true)
                          (if (string? r) (count r) (reduce + 0 (map (comp count second) r)))])))
         backs (vec (keep (fn [[i a l r]] (when-let [[pl o] (printed-back crop a l)] [(= pl o) (= (first (printed-back crop a r)) o) i]))
@@ -1112,13 +1265,13 @@
     (concat
       (for [[i a l r] (map vector (range) args local rem)]
         [(str nm " sample " (inc i)) (nil? (same crop l r))
-         (str (when (:verb a) (str (:verb a) " ")) (cond (:package a) (str "package " (:package a)) (:path a) (let [^String q (:path a)] (if (str/starts-with? q (str root "/")) (subs q (inc (count root))) q)) (:jar a) (str (subs (:jar a) (inc (count root))) "!" (:entry a)) :else (pr-str (:text a))) (when (:full a) " (:full)") (when (:file a) (str " (:file " (pr-str (:file a)) ")")) (when (:toplevel a) " (:toplevel)") (when (:with a) (str " (:with " (pr-str (:with a)) ")")) (when (:dir a) (str " (:dir " (pr-str (:dir a)) ")")) (when (:goos a) (str " (:goos " (:goos a) ")")) (when (:goarch a) (str " (:goarch " (:goarch a) ")")) (when (:edition a) (str " (:edition " (:edition a) ")")) (when (:expr a) " (:expr)") (when (:crate a) (str " (:crate " (:crate a) " :crate-type " (:crate-type a) ")")) (when (:ns-root a) (str " (:ns-root " (:ns-root a) ")")) (when (:corpus a) (str " (:corpus " (pr-str (:corpus a)) ")")) (when (:inst a) " (:inst)") (when (:hspp a) " (:hspp)") (when (:minor a) (str " (:minor " (:minor a) ")")) (when (:mode a) (str " " (:mode a))) (when (:profile a) (str " (:profile " (:profile a) ")")) ": "
+         (str (when (:verb a) (str (:verb a) " ")) (cond (:package a) (str "package " (:package a)) (:root a) (let [^String q (:root a)] (str (if (str/starts-with? q (str root "/")) (subs q (inc (count root))) q) " " (pr-str (:paths a)))) (:path a) (let [^String q (:path a)] (if (str/starts-with? q (str root "/")) (subs q (inc (count root))) q)) (:jar a) (str (subs (:jar a) (inc (count root))) "!" (:entry a)) :else (pr-str (:text a))) (when (:full a) " (:full)") (when (:file a) (str " (:file " (pr-str (:file a)) ")")) (when (:toplevel a) " (:toplevel)") (when (:with a) (str " (:with " (pr-str (:with a)) ")")) (when (:dir a) (str " (:dir " (pr-str (:dir a)) ")")) (when (:goos a) (str " (:goos " (:goos a) ")")) (when (:goarch a) (str " (:goarch " (:goarch a) ")")) (when (:edition a) (str " (:edition " (:edition a) ")")) (when (:expr a) " (:expr)") (when (:crate a) (str " (:crate " (:crate a) " :crate-type " (:crate-type a) ")")) (when (:ns-root a) (str " (:ns-root " (:ns-root a) ")")) (when (:corpus a) (str " (:corpus " (pr-str (:corpus a)) ")")) (when (:module a) (str " (:module " (pr-str (:module a)) ")")) (when (:line-numbers a) " (:line-numbers)") (when (:parameters a) " (:parameters)") (when (:inst a) " (:inst)") (when (:hspp a) " (:hspp)") (when (:minor a) (str " (:minor " (:minor a) ")")) (when (:mode a) (str " " (:mode a))) (when (:profile a) (str " (:profile " (:profile a) ")")) ": "
               (or (same crop l r) (str "the same both ways (" (if (and (map? l) (:forms l)) (str (count (:forms l)) " forms" (when (:error l) ", an error")) (pr-str l)) ")"))
               (when (zero? i) (str "; the server started in " (:start-ms h) " ms")))])
       [[(str nm " print") (every? #(and (first %) (second %)) prints)
-        (str (count prints) " printed both ways the same" (cond (layer-prints crop) "; with a layer, the original text byte for byte" (#{:cpp :python :haskell :ocaml :go :rust} crop) "; with :full, the original text byte for byte" (= crop :jvm) "; the class file's bytes (as hex) the original's, but the bare forms'") " ("
+        (str (count prints) " printed both ways the same" (cond (layer-prints crop) "; with a layer, the original text byte for byte" (#{:cpp :python :haskell :ocaml :go :rust :java} crop) "; with :full, the original text byte for byte" (= crop :jvm) "; the class file's bytes (as hex) the original's, but the bare forms'") " ("
              (str/join ", " (map #(str (nth % 2) " characters") prints)) ")")]]
-      (when (or (#{:wasm :jvm :cpp :python :haskell :ocaml :go :rust} crop) (layer-prints crop))
+      (when (or (#{:wasm :jvm :cpp :python :haskell :ocaml :go :rust :java} crop) (layer-prints crop))
        [[(str nm " printed back") (and (seq backs) (every? #(and (first %) (second %)) backs))
         (str (count backs) " samples printed back to their input byte for byte from the value read in process and from the attached one"
              (when-let [bad (seq (keep (fn [[x y i]] (when-not (and x y) (str "sample " (inc i) (when-not x " in process") (when-not y " attached")))) backs))]
@@ -1132,7 +1285,8 @@
       (when (= crop :haskell) (haskell-rows root args local rem))
       (when (= crop :ocaml) (ocaml-rows args local rem))
       (when (= crop :go) (go-rows root args local rem))
-      (when (= crop :rust) (rust-rows root args local rem)))))
+      (when (= crop :rust) (rust-rows root args local rem))
+      (when (= crop :java) (java-rows root args local rem)))))
 
 (defn check [^String root]
   (let [rows (concat (samples root) (mapcat #(crop-rows root %) (keys crop-samples)) (controls))
@@ -1639,6 +1793,110 @@
                         :when (and (.isFile f) (str/ends-with? (.getName f) ".wast"))] (rel f)))]
     (vec (for [f (concat root-ws sub)] {:id (str "testsuite/" f) :args {:verb :read-wast :path (str dir "/" f)}}))))
 
+(defn- jdk26u-commit
+  "jdk26u's pinned commit, jdk/javac/platform.sha256's \"# jdk26u at COMMIT,\" (bin/lib/jdk26u.bash's jdk26u_platform_commit)."
+  ^String [^String root]
+  (some #(second (re-find #"^# jdk26u at ([0-9a-f]{40})," %)) (str/split-lines (slurp (str root "/jdk/javac/platform.sha256")))))
+
+(defn- jdk26u-tree
+  "The jdk26u tree Java's corpora read (queue 791): DIR when given, else JDK's, else the fetched tree at the pin in the store of
+  the checkout or the main checkout it is a worktree of (.tmp/jdk26u/COMMIT, its stamp COMMIT.verified naming the commit, as
+  bin/jdk26u fetch and check write it; bin/lib/jdk26u.bash's jdk26u_store and jdk26u_stamped), else nil."
+  [^String root dir]
+  (or dir (not-empty (System/getenv "JDK"))
+      (let [c (jdk26u-commit root)]
+        (first (for [k (checkouts root)
+                     :let [d (str k "/.tmp/jdk26u/" c) s (java.io.File. (str d ".verified"))]
+                     :when (and c (.isDirectory (java.io.File. d)) (.isFile s) (str/starts-with? (slurp s) (str c " ")))]
+                 d)))))
+
+(defn- java-lines
+  "The newline bytes of the files (as wc -l counts them)."
+  ^long [files]
+  (reduce + 0 (for [^java.io.File f files :let [^bytes b (java.nio.file.Files/readAllBytes (.toPath f))]]
+                (loop [i 0 n 0] (if (< i (alength b)) (recur (inc i) (if (== 10 (long (aget b i))) (inc n) n)) n)))))
+
+(defn- java-row-check!
+  "Refuses a Java corpus's selection, PAIRS [[NAME FILE] ...], whose count, lines or digest is not its row's in
+  test/core/attach-corpora.edn (:java CORPUS)."
+  [^String root ^String id ^String where pairs]
+  (let [rec (or (get-in (read-string (slurp (str root "/test/core/attach-corpora.edn"))) [:java id])
+                (throw (ex-info (str "attach corpus: " id " has no row in test/core/attach-corpora.edn") {})))
+        nl (java-lines (map second pairs))]
+    (when-not (= (count pairs) (:files rec))
+      (throw (ex-info (str "attach corpus: " id " under " where " selects " (count pairs) " files, not its :files " (:files rec) " (test/core/attach-corpora.edn)") {})))
+    (when-not (= nl (:lines rec))
+      (throw (ex-info (str "attach corpus: " id " under " where ": its files hold " nl " lines, not its :lines " (:lines rec) " (test/core/attach-corpora.edn)") {})))
+    (digest-check! id where (:digest rec) "test/core/attach-corpora.edn" pairs)))
+
+(defn- java-items
+  "Java's corpora (queue 791), comma-separated CORPUS or CORPUS@ROOT, ROOT a jdk26u tree (default jdk26u-tree's, the store's at
+  the pin):
+  - jdk26u-java.base: java.base's sources, ROOT/src/java.base/share/classes's .java files but module-info.java and
+    snippet-files/'s (as bin/repr-java read-jdk takes them, front-check's jdk26u corpus), a read a package (its directory's
+    files, :module java.base: read-jdk's chunk keeps a package whole, and the forms' names are a package's), in the order of the
+    directories' names; the id jdk26u-java.base/DIR.
+  - java-tests: the Java checks' tests, test/java/check-nread.edn's ids (the tests bin/java-check's nread level judges), each
+    test's source set (test/java/sources.edn's :files, from its directory test/java/ref-jdk26.edn's :dir under ROOT/test or the
+    checkout's, ROOT: the checkout's runner) renamed as bin/java-check renames it (\"package ID; \" before an :unnamed file's
+    first line, JCS4 (a)) into the checkout's .tmp/attach-check/java-tests/ID when the item is read, read as java-check's read
+    levels read it (:line-numbers, :parameters for javac's -parameters); the id java-tests/ID.
+  Refused before any read: a tree that is not a directory, a file not there, a selection whose count, lines or digest is not
+  test/core/attach-corpora.edn's (the digest of \"SHA256  NAME\" lines in the corpus's order; CR10-J4). Each item names its
+  :corpus."
+  [^String root ^String spec]
+  (vec (mapcat
+         (fn [c]
+           (let [[id dir] (str/split c #"@" 2)
+                 tree (or (jdk26u-tree root dir) (throw (ex-info (str "attach corpus: " id ": no jdk26u tree at the pin (bin/jdk26u fetch, or " id "@ROOT)") {})))]
+             (case id
+               "jdk26u-java.base"
+               (let [src (str tree "/src/java.base/share/classes")
+                     base (java.io.File. src)
+                     _ (when-not (.isDirectory base) (throw (ex-info (str "attach corpus: " id "'s tree " src " is not a directory") {})))
+                     rels (sort utf8-order (for [^java.io.File f (file-seq base)
+                                                 :let [p (.getPath f)]
+                                                 :when (and (.isFile f) (str/ends-with? p ".java") (not (str/includes? p "/snippet-files/"))
+                                                            (not= "module-info.java" (.getName f)))]
+                                             (subs p (inc (count src)))))
+                     _ (java-row-check! root id src (for [r rels] [r (java.io.File. src ^String r)]))
+                     by-dir (group-by #(or (.getParent (java.io.File. ^String %)) "") rels)]
+                 (for [d (sort utf8-order (keys by-dir))]
+                   {:id (str id "/" d) :corpus id :args {:root src :paths (vec (get by-dir d)) :module "java.base"}}))
+               "java-tests"
+               (let [ld #(read-string (slurp (str root "/" %)))
+                     ids (map first (ld "test/java/check-nread.edn"))
+                     refs (into {} (for [r (ld "test/java/ref-jdk26.edn")] [(:id r) r]))
+                     srcs (into {} (ld "test/java/sources.edn"))
+                     tdir (str tree "/test")
+                     _ (when-not (.isDirectory (java.io.File. tdir)) (throw (ex-info (str "attach corpus: " id "'s tree " tdir " is not a directory") {})))
+                     tests (vec (for [t ids
+                                      :let [r (or (refs t) (throw (ex-info (str "attach corpus: " id ": " t " has no row in test/java/ref-jdk26.edn") {})))
+                                            s (or (srcs t) (throw (ex-info (str "attach corpus: " id ": " t " has no row in test/java/sources.edn") {})))
+                                            d (if (= :checkout (:root r)) (str root "/" (:dir r)) (str tdir "/" (:dir r)))]]
+                                  [t r s (vec (for [[rel dest] (:files s)]
+                                                [dest (if (str/starts-with? rel "ROOT:") (java.io.File. root ^String (subs rel 5)) (java.io.File. ^String d ^String rel))]))]))
+                     pairs (for [[t _ _ fs] tests [dest f] fs] [(str t "/" dest) f])
+                     _ (when-let [[n ^java.io.File f] (first (remove #(.isFile ^java.io.File (second %)) pairs))]
+                         (throw (ex-info (str "attach corpus: " id ": " n "'s file " (.getPath f) " is not there") {})))
+                     _ (java-row-check! root id tdir pairs)]
+                 (for [[t r s fs] tests]
+                   {:id (str id "/" t) :corpus id
+                    :args (delay
+                            (let [prep (str root "/.tmp/attach-check/java-tests/" t)
+                                  unnamed (set (:unnamed s))]
+                              (doseq [[dest ^java.io.File f] fs]
+                                (write-bytes (str prep "/" dest)
+                                             (let [b (java.nio.file.Files/readAllBytes (.toPath f))]
+                                               (if (unnamed dest)
+                                                 (let [p (.getBytes (str "package " t "; ") "UTF-8") o (byte-array (+ (alength p) (alength b)))]
+                                                   (System/arraycopy p 0 o 0 (alength p)) (System/arraycopy b 0 o (alength p) (alength b)) o)
+                                                 b))))
+                              (cond-> {:root prep :paths (mapv first fs) :line-numbers true}
+                                (some #{"-parameters"} (:javac r)) (assoc :parameters true))))}))
+               (throw (ex-info (str "attach corpus: no Java corpus " id " (jdk26u-java.base, java-tests)") {})))))
+         (str/split spec #","))))
+
 (defn- go-thrown-records
   "The reads Go's corpora may find thrown, by name (queue 789's review, M1): per corpus, {KEY MESSAGE}, test/repr/go/
   native-check-results.edn's :raw-only rows of the corpus native-check names it by (std's amd64, test's test, linux-errtest's
@@ -1658,7 +1916,20 @@
    ;; Rust's (queue 790): repr/rust records no read of these corpora that throws (test/rust/roundtrip-CORPUS-known.edn lists
    ;; the tree and interface levels' differences of files read, none a conversion that fails; a file rustc's parser rejects is an
    ;; error form, a value: test/rust/roundtrip-rejects.edn), so every thrown read fails by name
-   :rust (fn [_] (into {} (for [c ["rustc-1.99.1" "rustc-1.99.1-library" "rustc-1.99.1-compiler" "crates-2026-10-18" "rustc-1.99.1-ui"]] [c {}])))})
+   :rust (fn [_] (into {} (for [c ["rustc-1.99.1" "rustc-1.99.1-library" "rustc-1.99.1-compiler" "crates-2026-10-18" "rustc-1.99.1-ui"]] [c {}])))
+   ;; Java's (queue 791): java-tests' test/java/check-nread.edn, bin/java-check's nread level (the read without javac on javac's tool,
+   ;; the platform's 68 modules): a test whose read fell back to javac (:fallback \"REASON N; ...\") throws here, with no javac,
+   ;; arbace.attach.java's \"attach java: javac's tool needed: REASON N; ...\", the reasons sorted; and the tests that throw here
+   ;; alone, each in a class with its evidence (test/java/attach-pack-only.edn: :pack, a test naming another module's package,
+   ;; the pack holding java.base alone, CR10-J6; :reason, a recorded fallback thrown with another reason), their messages over
+   ;; check-nread's; jdk26u-java.base none (test/repr/java/nojavac-check-known.edn: no fallback in jdk26u)
+   :java (fn [^String root]
+           (let [norm (fn [^String r] (str/join "; " (sort (for [part (str/split r #"; ")] (str/trim part)))))
+                 pack (read-string (slurp (str root "/test/java/attach-pack-only.edn")))]
+             {"jdk26u-java.base" {}
+              "java-tests" (merge (into {} (for [[id _ v why] (read-string (slurp (str root "/test/java/check-nread.edn"))) :when (= :fallback v)]
+                                             [id (str "attach java: javac's tool needed: " (norm why))]))
+                                  (into {} (for [[id {:keys [message]}] pack] [id message])))}))})
 
 (defn- go-error-records
   "The reads Go's corpora may find rejected, an error form (queue 790's review, M1, Go's): test/repr/go/native-check-results.edn
@@ -1737,6 +2008,7 @@
                     (str/starts-with? spec "ocaml:") (oc-items root (subs spec 6))
                     (str/starts-with? spec "go:") (go-items root (subs spec 3))
                     (str/starts-with? spec "rust:") (rust-items root (subs spec 5))
+                    (str/starts-with? spec "java:") (java-items root (subs spec 5))
                     (str/starts-with? spec "classes:") (class-items (subs spec 8))
                     :else (throw (ex-info (str "attach corpus: no spec " spec) {})))
         items (vec (take-nth (long step) items))

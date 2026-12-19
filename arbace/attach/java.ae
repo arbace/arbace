@@ -1,0 +1,172 @@
+(ns arbace.attach.java
+  "CR10's Java reader (doc/core/SPEC.md §17.11, queue 791): repr/java's read without javac (bin/repr-java read --no-javac, \"As
+  built: JN9e\": the native parser's trees, the native provider's answers alone, against the java.base pack
+  jdk/platform/java.base.decls, the shipped program's platform, JFS131 (b)) through its public entries,
+  arbace.repr.java/convert-units-nojavac and write-output, the forms files read back; and its printer (arbace.repr.java.print),
+  as the attached server's verbs, and `read-local`, the same function in process (CR10-J1). javac's attributed read (bin/repr-java
+  read on javac's tool executable) is the main host's.
+
+  :read is one source set {:root :paths :module :full :line-numbers :parameters} (CR10-J2): the Java files `:paths` (a vector of
+  names relative to `:root`, each a .java file under it) read together, `:root` javac's source path as bin/repr-java read gives
+  it (read OUT ROOT PATH...); with `:module \"java.base\"`, a module's package as bin/repr-java read-jdk reads its chunk (the
+  files copied into a patch directory, --patch-module java.base=DIR; the pack holds java.base alone, so no other module is
+  read here); `:full` mode :full (read --full), `:line-numbers` (read --line-numbers, the Java checks' reads), `:parameters`
+  (javac -parameters, the forms' :parameters). Its value {:forms FILES}, FILES each converted file of the set in write-output's
+  order, `(java/file PATH {:origin O :radix [TOKEN ...]} FORM ...)`: PATH the forms file's path as read writes it under OUT,
+  O the Java file's name relative to :root (the converted file's header names its source), the tokens of the integer literals
+  it writes in another radix (arbace.repr.java.print/radix-map's values; the reader reads 0x7f back as 127), and its forms read
+  back (CR10-A15 (a)). A file that meets what only javac answers is no value: the read throws ({:class :reader}, \"attach java:
+  javac's tool needed: REASON N; ...\", its reasons counted and sorted, as bin/java-check's nread level records a read's
+  fallbacks; the data's :files each such file by name), as the read without javac on a program without javac's classes fails
+  it (JFS132 (a)). Refused before any read ({:class :request}): a key :read does not take, no :root or a
+  :root that is not a directory, no :paths, a path that is not a .java file under :root (by its first segment), a :module but
+  java.base. :print {:forms FILES} is the Java files, [[PATH TEXT] ...] in FILES' order, as bin/repr-java print gives them
+  (the full layout, a file of mode :full printing its Java text again)."
+  (:require [arbace.repr.java :as rj]
+            [arbace.repr.java.convert :as cv]
+            [arbace.repr.java.print :as jp]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(defn- refuse [^String msg] (throw (ex-info (str "attach java: " msg) {:class :request})))
+
+(def request-keys "The keys a :read takes; any other is refused (as queue 790's review, L1)." #{:root :paths :module :full :line-numbers :parameters})
+
+(def modules "The modules a :module read takes: the pack's (jdk/platform/java.base.decls holds java.base alone)." #{"java.base"})
+
+(defn request
+  "A read's files and options: {:root ABS :files [ABS ...] :rels [REL ...]}; refused before any read."
+  [{:keys [root paths module] :as args}]
+  (when-let [k (first (remove request-keys (keys args)))]
+    (refuse (str "a :read takes " (str/join " " (sort request-keys)) ", not " (pr-str k))))
+  (when-not (string? root) (refuse ":root names the source path, a directory, a string"))
+  (let [r (.getAbsoluteFile (java.io.File. ^String root))]
+    (when-not (.isDirectory r) (refuse (str ":root " root " is not a directory")))
+    (when-not (and (vector? paths) (seq paths) (every? string? paths))
+      (refuse ":paths names the Java files read, a vector of strings relative to :root"))
+    (when (and (some? module) (not (contains? modules module)))
+      (refuse (str ":module is java.base (the platform's pack holds it alone), not " (pr-str module))))
+    (when-not (= (count paths) (count (distinct paths))) (refuse ":paths names a file twice"))
+    (let [rels (vec (for [p paths
+                          :let [rp (.normalize (.toPath (java.io.File. ^String p)))
+                                f (.getAbsoluteFile (java.io.File. r ^String p))]]
+                      (do (when (or (.isAbsolute rp) (zero? (.getNameCount rp)) (= ".." (str (.getName rp 0))))
+                            (refuse (str ":paths' " p " is not under :root " root)))
+                          (when-not (str/ends-with? (str rp) ".java") (refuse (str ":paths' " p " is not a .java file")))
+                          (when-not (.isFile f) (refuse (str ":paths' " p " is not a file under :root " root)))
+                          (str rp))))]
+      {:root (.getPath r) :rels rels :files (mapv #(.getPath (java.io.File. r ^String %)) rels)})))
+
+(defn- delete-tree [^java.io.File f]
+  (when (.isDirectory f) (doseq [c (.listFiles f)] (delete-tree c)))
+  (.delete f))
+
+(defn- temp-dir ^java.io.File [^String what]
+  (.toFile (java.nio.file.Files/createTempDirectory (str "attach-java-" (.pid (java.lang.ProcessHandle/current)) "-" what "-")
+                                                    (make-array java.nio.file.attribute.FileAttribute 0))))
+
+(defn- clean-stale!
+  "Removes the temporary directories of servers no longer running (attach-java-PID-..., PID not alive), as arbace.attach.rust's
+  (CR10-R9 (a)); run once, when the namespace loads."
+  []
+  (try
+    (doseq [^java.io.File x (or (.listFiles (java.io.File. (System/getProperty "java.io.tmpdir"))) [])
+            :let [m (re-matches #"attach-java-(\d+)-.*" (.getName x))]
+            :when (and m (.isDirectory x) (not (.isPresent (java.lang.ProcessHandle/of (Long/parseLong (second m))))))]
+      (delete-tree x))
+    (catch Throwable _ nil)))
+
+(clean-stale!)
+
+(defn read-local
+  "repr/java's read without javac of {:root :paths :module :full :line-numbers :parameters}: {:forms FILES}."
+  [{:keys [module full parameters] :as args}]
+  (let [{:keys [root rels files]} (request args)
+        tmp (temp-dir "read")
+        ln? (boolean (:line-numbers args))
+        ln0 @cv/line-numbers]
+    (try
+      (let [;; a module's set as read-jdk reads a chunk: its files copied under a patch directory (their names kept)
+            [srcs jopts] (if module
+                           (let [patch (java.io.File. tmp "patch")]
+                             [(vec (for [rel rels :let [c (java.io.File. patch ^String rel)]]
+                                     (do (.mkdirs (.getParentFile c))
+                                         (java.nio.file.Files/copy (.toPath (java.io.File. ^String root ^String rel)) (.toPath c)
+                                                                   ^"[Ljava.nio.file.CopyOption;" (make-array java.nio.file.CopyOption 0))
+                                         (.getPath c))))
+                              ["--patch-module" (str module "=" (.getCanonicalPath patch)) "-implicit:none" "--enable-preview" "-source" "26"]])
+                           [files ["-sourcepath" root]])
+            origin (zipmap (map #(.getCanonicalPath (java.io.File. ^String %)) srcs) rels)
+            _ (reset! cv/line-numbers ln?)
+            r (binding [rj/*full* (boolean full) cv/*parameters* (boolean parameters)]
+                (rj/convert-units-nojavac srcs jopts {} (boolean full) false))
+            bad (sort-by first (for [f (concat (:failures r) (:errors r))]
+                                 [(get origin (.getCanonicalPath (java.io.File. (str (:source f)))) (str (:source f)))
+                                  (str (or (:javac-needed f) (:error f) f))]))
+            ;; the reasons counted, sorted, \"REASON N; ...\" (bin/java-check's nread record writes a read's fallbacks so, from its
+            ;; \"no javac:\" line), the files by name in the data
+            _ (when (seq bad)
+                (throw (ex-info (str "attach java: javac's tool needed: "
+                                     (str/join "; " (sort (for [[why n] (frequencies (map second bad))] (str why " " n)))))
+                                {:class :reader :files (into {} bad)})))
+            units (vec (for [u (:units r)] (assoc u :origin (get origin (.getCanonicalPath (java.io.File. (str (:source u)))) (:source u)))))
+            out (java.io.File. tmp "out")
+            written (binding [rj/*full* (boolean full)] (rj/write-output (.getPath out) units))]
+        {:forms (vec (for [{:keys [path text]} written
+                           :let [o (when-let [[_ o] (re-find #"^;; Converted from (.*?) by arbace\.repr\.java" text)] o)]]
+                       (apply list 'java/file path (cond-> {:radix (vec (sort (vals (jp/radix-map text))))} o (assoc :origin o))
+                              (jp/read-all text))))})
+      (finally
+        (reset! cv/line-numbers ln0)
+        (delete-tree tmp)))))
+
+(defn- is? [x s] (and (seq? x) (symbol? (first x)) (= s (symbol (name (first x))))))
+
+(defn unit-of
+  "A converted file's unit for the printer, from its java/file form: arbace.repr.java.print/unit's map ({:path :origin :pkg
+  :imports :forms :radix :file-record}) built from the forms read back, the header's origin and the radix tokens the form
+  carries, as unit builds it from the file's text; nil for a package's namespace file."
+  [[_ path {:keys [origin radix]} & forms]]
+  (let [pkg (some (fn [f] (when (is? f 'in-ns) (str (let [x (second f)] (if (is? x 'quote) (second x) x))))) forms)
+        file-record (some (fn [f] (when (is? f 'in-ns) (:java/file (meta f)))) forms)
+        imports (into {} (for [f forms :when (is? f 'import) g (rest f)
+                               :let [[p & cs] (if (is? g 'quote) (second g) g)]
+                               c cs]
+                           [(str c) (str p "." c)]))
+        body (vec (remove #(or (is? % 'in-ns) (is? % 'import) (is? % 'ns) (is? % 'load)) forms))
+        body (vec (mapcat #(if (is? % 'defclasses) (rest %) [%]) body))]
+    (when (or (seq body) (and pkg (some-> origin (str/includes? ".java"))))
+      (cond-> {:path path :origin origin :pkg (or pkg "") :imports imports :forms body
+               :radix (jp/radix-map (str/join " " radix))}
+        file-record (assoc :file-record file-record)))))
+
+(defn sorted-forms
+  "x with every map's entries sorted by their keys' printed forms (array maps), the maps of its metadata too (CR10-J3): the Java
+  forms hold a declaration's annotations, and an annotation's elements, in maps, and repr/java's printer writes them in the
+  map's order; a map's order is not the value's (CR6's decoding gives its own), so :print prints the value with its maps
+  sorted, the same Java text in process and attached. Mode :full's records are hashed with their maps sorted
+  (arbace.repr.java.full/canon!), so a recorded declaration stays intact."
+  [x]
+  (let [m (meta x)
+        y (cond (map? x) (apply array-map (mapcat (fn [[k v]] [(sorted-forms k) (sorted-forms v)]) (sort-by #(pr-str (key %)) x)))
+                (vector? x) (mapv sorted-forms x)
+                (seq? x) (apply list (map sorted-forms x))
+                :else x)]
+    (if (and m (instance? arbace.lang.IObj y)) (with-meta y (sorted-forms m)) y)))
+
+(defn print-local
+  "repr/java's print of {:forms FILES}: the Java files, [[PATH TEXT] ...] (bin/repr-java print's full layout), of the value with
+  its maps sorted (sorted-forms): a declaration's annotations, and an annotation's elements, in their names' order where the
+  print is anew."
+  [{:keys [forms]}]
+  (let [units (vec (keep unit-of (sorted-forms forms)))
+        tmp (temp-dir "print")]
+    (try
+      (let [{:keys [failed]} (jp/print-units units [] (.getPath tmp) :quiet true)]
+        (when (seq failed)
+          (throw (ex-info (str "attach java: the print failed: " (str/join "; " (for [[p m] failed] (str p " (" m ")")))) {:class :reader})))
+        (vec (for [u units :let [p (jp/out-path u)]] [p (slurp (java.io.File. tmp ^String p))])))
+      (finally (delete-tree tmp)))))
+
+(def verbs {:read read-local :print print-local})

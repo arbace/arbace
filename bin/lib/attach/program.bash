@@ -29,6 +29,7 @@
 #                          checkout's compiled namespaces are not at hand, then c2j, a whole-program j2g run, Go's build; the
 #                          main host's, under bin/heavy-lock), its path printed
 #   attach_path CROP       the store's program at the checkout's key, printed; 1 with the message when the store has none
+#   attach_resources CROP  the files CROP's reader opens as resources (Java's pack), copied into src/ by attach_copy
 #   attach_loads LIST      the namespaces LIST's (a file, one a line) load, required in order on the tools' host as host_compile
 #                          requires the embedded ones (ARBACE_PATH_FIRST, no compiled loader, no image): `STEP NS PATH CROP`,
 #                          one a namespace loaded, PATH its file under the checkout (- when none), CROP the arbace_crop_paths
@@ -41,7 +42,7 @@
 . "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 
 attach_crop_ok() {
-  case $1 in c|mlir|scheme|asm|wasm|llvm|jvm|cpp|python|haskell|ocaml|go|rust) return 0 ;; *) echo "attach: no crop $1 (c, mlir, scheme, asm, wasm, llvm, jvm, cpp, python, haskell, ocaml, go, rust)" >&2; return 2 ;; esac
+  case $1 in c|mlir|scheme|asm|wasm|llvm|jvm|cpp|python|haskell|ocaml|go|rust|java) return 0 ;; *) echo "attach: no crop $1 (c, mlir, scheme, asm, wasm, llvm, jvm, cpp, python, haskell, ocaml, go, rust, java)" >&2; return 2 ;; esac
 }
 
 attach_key() {
@@ -125,9 +126,25 @@ attach_copy() {
     mkdir -p "$d/src/${p%/*}" && cp -a "$root/$p" "$d/src/$p" || bad=1
     m=$((m + 1))
   done < <(LC_ALL=C sort -u "$t/loaded")
+  # the data its reader opens as a resource (attach_resources), copied into src/, which the build embeds (a compiled program
+  # runs with no ARBACE_PATH, CR10-A30), each under the crop's sources (queue 791)
+  local r=0
+  for p in $(attach_resources "$crop"); do
+    s=$(while read -r e; do case $p in "$e"|"$e"/*) echo "$e"; break ;; esac; done <<< "$srcs")
+    [ -n "$s" ] && [ -f "$root/$p" ] || { echo "attach: $crop's resource $p is not a file under its sources (arbace.attach/crop-sources, the key)" >&2; bad=1; continue; }
+    mkdir -p "$d/src/${p%/*}" && cp -a "$root/$p" "$d/src/$p" || bad=1
+    r=$((r + 1))
+  done
   rm -rf "$t"
   [ $bad = 0 ] || { echo "attach: the program of $crop refused (CR10-A28 (a))" >&2; return 1; }
-  echo "attach: $crop's program: $n files of arbace_crop_paths copied into src/$( [ $m = 0 ] || echo ", and $m files they load")" >&2
+  echo "attach: $crop's program: $n files of arbace_crop_paths copied into src/$( [ $m = 0 ] || echo ", and $m files they load")$( [ $r = 0 ] || echo ", and $r resource files")" >&2
+}
+
+# attach_resources CROP: the files CROP's reader opens as resources (RT's baseLoader), one a line, under the checkout: Java's,
+# the java.base pack repr/java's read without javac takes its platform from (arbace.repr.java.platform's pack-resource; no
+# executable embeds it, bin/lib/version.bash's jdk/platform/ note)
+attach_resources() {
+  case $1 in java) echo jdk/platform/java.base.decls ;; esac
 }
 
 attach_loads() {
