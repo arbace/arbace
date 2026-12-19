@@ -80,7 +80,9 @@
       declared type's name: va_list and the typedefs of __builtin_va_list) a core::ffi::VaList, declared with no value; va_start
       `ap = c2r_va.clone()`, va_copy `aq = ap.clone()`, va_end nothing (the drop), va_arg `ap.next_arg::<T>()` of a type
       VaList reads (i32, u32, i64, u64, f64, a raw pointer), a va_list read as a value its clone (ci's va_list is one pointer,
-      copied); a va_list parameter (own or libc's: vprintf) a VaList; any other use refused, classed c2r-va;
+      copied); a va_list parameter (own or libc's: vprintf) a VaList; a `va_list *` parameter or local a *mut VaList (818-D5:
+      va_arg and a read through it, a va_list's address or another pointer converted to it); any other use refused, classed
+      c2r-va;
     - GNU's nested functions (queue 753, §15.3; nested-frames): a nested function a function of the module, the objects of
       its enclosing functions it names statics of the module (set where C initializes them, a parameter at its function's
       head) when their owner is never active twice by the unit's call graph (an address taken in a file-scope initializer
@@ -196,6 +198,13 @@
   (cond (and (seq? x) (= 'd/meta (first x))) (if-let [tg (:tag (nth x 2 nil))] (recur tg) (recur (second x)))
         (symbol? x) (contains? (:va-names *p*) x)
         :else false))
+(defn- va-ptr-tag?
+  "Whether a declaration's type as written names a pointer to a va_list (`va_list *`, 818-D5): a *mut VaList."
+  [x]
+  (cond (and (seq? x) (= 'd/meta (first x))) (if-let [tg (:tag (nth x 2 nil))] (recur tg) (recur (second x)))
+        (and (seq? x) (= 2 (count x)) (= '* (first x))) (va-tag? (second x))
+        :else false))
+(def ^:private va-ptr-t "A pointer to a va_list's Rust type, *mut core::ffi::VaList (818-D5)." {:ptr va-t})
 (defn- va-proto
   "A function type's parameters as written (its :proto; none for a function of no prototype, whose :proto is false)."
   [ft]
@@ -322,8 +331,9 @@
       (:float128 :float128x :dec32 :dec64 :dec128 :dec64x :bitint :ubitint)
       (machine! :wide (str "type " (name (:k t))))
       :enum (let [[_ rec] (rec-of t)] (rtype (or (:under rec) {:k :uint})))
-      :array (cond ;; a variable length array: refused until c2r_rt has a scoped allocator (§15.2, c2r-vla)
-                   (:vla t) (machine! :vla "a variable length array")
+      :array (cond ;; a variable length array as a type: a declared one's storage is c2r_rt's (vla-decl), any other refused
+                   ;; c2r-vla by its construct (818-D4: a structure's member, a pointer to one, a parameter's, a cast's)
+                   (:vla t) (machine! :vla "a variable length array as a type (a structure's member, a pointer to one, a parameter's, a cast's: its stride or offsets a run-time value no Rust type holds)")
                    (and (integer? (:n t)) (pos? (long (:n t)))) [:array (rtype (:of t)) (long (:n t))]
                    :else (machine! :type "an array of no size"))
       :ptr (let [to (ct (:to t))]
@@ -1376,6 +1386,7 @@
                         ;; (vla-decl): only decayed or sizeof's operand
                         (cond-> {:p n :t (:c.type (attrs op)) :local pv}
                           (contains? (:va @*f*) pv) (assoc :r va-t)
+                          (contains? (:vap @*f*) pv) (assoc :r va-ptr-t)
                           (contains? (:vla-pvs @*f*) pv) (assoc :vla (get (:vla-pvs @*f*) pv)))))
                     :else
                     (case (:kind e)
@@ -1398,7 +1409,7 @@
                                 ft (ct (or (:t e) (:c.type (attrs op))))
                                 own (contains? (:defined *p*) nm)]
                             (when (:variadic ft) (machine! :fn-pointer "a variadic function's address"))
-                            (when (some va-tag? (va-proto ft)) (machine! :va "the address of a function with a va_list parameter"))
+                            (when (some #(or (va-tag? %) (va-ptr-tag? %)) (va-proto ft)) (machine! :va "the address of a function with a va_list or va_list pointer parameter"))
                             (if own
                               (swap! (:taken *p*) conj nm)
                               (swap! (:externs *p*) assoc nm {:t ft :noreturn (boolean (:noreturn (:m e)))}))
@@ -1488,7 +1499,7 @@
   (let [t (place-r p)]
     (when (vector? t) (machine! :aggregate "an array value"))
     (cond-> {:e (cond ;; a va_list read as a value: its clone, as ci copies its pointer (§15.3's variadics)
-                      (va-t? t) (list '.clone (:p p))
+                      (va-t? t) (cond-> (list '.clone (:p p)) (:unsafe p) in-unsafe)
                       ;; a static mut read whole through its raw pointer's read() (§15.3, G1's vocabulary)
                       (:sbase p) (in-unsafe (list '.read (list '&raw 'const (:sbase p))))
                       ;; a bit-field: its getter on its run's bytes (a copy)
@@ -1622,7 +1633,10 @@
   "A callee's parameter types with each va_list's (by its prototype's name, va-tag?) :valist (§15.3's variadics)."
   [ft params]
   (let [pr (va-proto ft)]
-    (vec (map-indexed (fn [i p] (if (va-tag? (get pr i)) :valist p)) params))))
+    (vec (map-indexed (fn [i p] (cond (va-tag? (get pr i)) :valist
+                                      (and (not (fault? "va-ptr")) (va-ptr-tag? (get pr i))) :valistp
+                                      :else p))
+                      params))))
 
 (defn- va-words?
   "Whether a value of Rust type r goes through `...` as words (799's va: a type VaList cannot read, VaArgSafe's i32, u32, i64,
@@ -1650,6 +1664,11 @@
     (and (nil? pt) own (va-words? (:t v))) (typed-lit v)
     ;; a va_list parameter (:valist, va-params; §15.3's variadics): a va_list's clone, as ci passes its pointer
     (= :valist pt) (if (va-t? (:t v)) (:e v) (machine! :va "a va_list parameter given no va_list"))
+    ;; a `va_list *` parameter (818-D5): a va_list's address as it stands, another pointer (C's `va_list *` is ci's `void **`)
+    ;; cast to *mut VaList, as C converts it
+    (= :valistp pt) (cond (= va-ptr-t (:t v)) (:e v)
+                          (ptr-t? (:t v)) (list 'as (:e v) (ty-form va-ptr-t))
+                          :else (machine! :va "a va_list pointer parameter given no pointer"))
     (and (nil? pt) (va-t? (:t v))) (machine! :va "a va_list passed to a variadic function's ...")
     ;; 818-D1: a long double through a C function's ... (printf's %Lf) is x87's in memory, which no Rust type passes
     (and (nil? pt) (f80-t? (:t v))) (machine! :wide "a long double through a C function's ...")
@@ -2014,10 +2033,12 @@
   undefined), an aggregate, a function pointer, or a va_list not an own object (behind a pointer, in a struct, a static) is
   refused, classed c2r-va."
   [op v]
-  (let [p (or (:vaplace v) (machine! :va "va_arg of a va_list not an own object (behind a pointer, in a struct, a static)"))
+  (let [p (or (:vaplace v) (machine! :va "va_arg of a va_list not an own object or behind a `va_list *` (in a struct, a static, behind another pointer)"))
         t (:c.type (attrs op))
         r (rtype t)
-        next (fn [r] (list (list :turbofish '.next_arg (ty-form r)) (:p p)))]
+        ;; C2R_FAULT va-ptr-copy: through a `va_list *` (818-D5) a clone's next_arg, the pointee never advanced
+        next (fn [r] (list (list :turbofish '.next_arg (ty-form r))
+                           (if (and (not (:local p)) (fault? "va-ptr-copy")) (list '.clone (:p p)) (:p p))))]
     (mark-mut! p)
     (cond
       (or (contains? '#{i32 u32 i64 u64 f64} r) (ptr-t? r))
@@ -2097,11 +2118,15 @@
       ("__builtin_va_start" "__builtin_c23_va_start")
       (let [p (or (:vaplace (first args)) (machine! :va "va_start of a va_list not an own object"))]
         (when-not (:variadic @*f*) (machine! :va "va_start outside a variadic definition"))
+        ;; 818-D5: through a `va_list *` only va_arg, va_end and a read (an assignment through the pointer drops the VaList
+        ;; there, which may hold none)
+        (when-not (:local p) (machine! :va "va_start of a va_list behind a pointer"))
         (mark-mut! p)
         {:stmt (set-form p (list '.clone 'c2r_va))})
       "__builtin_va_copy"
       (let [[d x] args
-            p (or (:vaplace d) (machine! :va "va_copy to a va_list not an own object"))]
+            p (or (:vaplace d) (machine! :va "va_copy to a va_list not an own object"))
+            _ (when-not (:local p) (machine! :va "va_copy to a va_list behind a pointer"))]
         (when-not (va-t? (:t x)) (machine! :va "va_copy of no va_list"))
         (mark-mut! p)
         {:stmt (set-form p (:e x))})
@@ -2332,7 +2357,7 @@
                                      (when-let [l (:local p)] (swap! *f* update :mut conj l))
                                      (let [f (list '&raw 'mut (or (:sbase p) (:p p)))]
                                        ;; a whole static's address: constant, a static's initializer may hold it (§15.3)
-                                       (cond-> {:e (if (:unsafe p) (in-unsafe f) f) :t (rtype (:c.type a)) :fx (:fx p)}
+                                       (cond-> {:e (if (:unsafe p) (in-unsafe f) f) :t (if (va-t? (:r p)) va-ptr-t (rtype (:c.type a))) :fx (:fx p)}
                                          (and (:sbase p) (:static p) (not (:fx p))) (assoc :caddr true))))
                           :else (machine! :pointer "an address of no place")))
       "flat.offset" (let [[x y] args
@@ -2686,6 +2711,8 @@
         (swap! *f* update :names assoc pv s)
         ;; a va_list local (§15.3's variadics): a VaList, mut (va_start and va_copy assign it, va_arg advances it)
         (when (va-tag? (get-in a [:c.res :m :tag])) (swap! *f* update :va (fnil conj #{}) pv) (swap! *f* update :mut conj pv))
+        ;; a pointer to a va_list local (818-D5): a *mut VaList
+        (when (and (not (fault? "va-ptr")) (va-ptr-tag? (get-in a [:c.res :m :tag]))) (swap! *f* update :vap (fnil conj #{}) pv))
         s))))
 
 (defn- decl-stmt
@@ -2693,7 +2720,7 @@
   [op init]
   (let [t (:c.type (attrs op))
         pv (first (results op))
-        r (if (contains? (:va @*f*) pv) va-t (rtype t))
+        r (cond (contains? (:va @*f*) pv) va-t (contains? (:vap @*f*) pv) va-ptr-t :else (rtype t))
         s (get (:names @*f*) pv)
         v (init-value t r init)]
     {:pv pv :sym s :type r :init v :noinit (nil? init)}))
@@ -3145,7 +3172,7 @@
   [op]
   (let [a (attrs op) t (ct (:c.type a)) pv (first (results op))
         rs (regions op)]
-    (when (get-in a [:c.res :m :static]) (machine! :vla "a static variable length array"))
+    (when (get-in a [:c.res :m :static]) (machine! :vla "a static variable length array: the program's error, a constraint of C23 6.7.7.3p2 (C11 6.7.6.2p2) ci's checker does not diagnose"))
     (when (contains? (:frames @*f*) pv) (machine! :vla "a variable length array a nested function names"))
     (when (empty? rs) (machine! :vla "a variable length array whose length cstruct did not raise (a typedef's)"))
     (when (or (> (count rs) 1) (some :vla (take-while map? (iterate #(some-> (:of %) ct) (some-> (:of t) ct)))))
@@ -3505,6 +3532,9 @@
               _ (swap! *f* assoc :variadic (boolean (:variadic t)))
               _ (doseq [[i p] (map-indexed vector params) :when (va-tag? (get (va-proto t) i))]
                   (swap! *f* update :va (fnil conj #{}) (first (results p))))
+              ;; a `va_list *` parameter (818-D5): a *mut VaList
+              _ (doseq [[i p] (map-indexed vector params) :when (and (not (fault? "va-ptr")) (va-ptr-tag? (get (va-proto t) i)))]
+                  (swap! *f* update :vap (fnil conj #{}) (first (results p))))
               stmts (block-stmts (remove #(= "place.param" (oname %)) ops))
               ;; a function body that is one block: its statements
               stmts (if (and (= 1 (count stmts)) (seq? (first stmts)) (= 'do (ffirst stmts))

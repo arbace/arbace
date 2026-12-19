@@ -2594,21 +2594,21 @@ test/core/c2r-divergences.edn).
    and rounded once beyond, the binary formats' conversions rounded once (no double rounding through f64), a conversion to an
    integer the low bits of its value truncated toward zero (ci's W2I: crt's Uint64 of qtrunc, a NaN or an infinity 0), a
    constant's bits ci's builder's (arbace.c.build's q128-hex of the checker's exact decimal), an operation of two constants
-   folded the same way where no special value takes part and its result is no zero (a static's initializer: complex-7's
-   `1.1L + 2.2iL`), gcc's classification builtins of a long double inline as ci's builder's wide case (`__builtin_isnanl`,
-   `isinfl`, `finitel`, `signbitl`, `fabsl`), musl's `fabsl` and `copysignl` as their bit operations on the sign; (b) `f64` (CS35's old rule, which
-   ci left at queue 522: every line printing more than 53 bits differs from ci); (c) a `#[repr(C, align(16))]` struct of
-   `[u8; 16]` with the same functions (the same layout, a name instead of `u128`, and a derive on every program); (d) C shims
-   (rung C, ci's own arithmetic: no Rust in the program's arithmetic at all); (e) Rust's `f128` (binary128: not x87's format,
-   and rust-front's back end stubs it). *Recommended and taken: (a).* What it does not cover is refused `c2r-wide` by its
-   construct: a long double through a C function's `...` (printf's `%Lf`: x87's class passes it in memory, no Rust type's
+   folded the same way where no special value takes part and its result is no zero (a static's initializer: complex-7's `1.1L +
+   2.2iL`), gcc's classification builtins of a long double inline as ci's builder's wide case (`__builtin_isnanl`, `isinfl`,
+   `finitel`, `signbitl`, `fabsl`), musl's `fabsl` and `copysignl` as their bit operations on the sign; (b) `f64` (CS35's old
+   rule, which ci left at queue 522: every line printing more than 53 bits differs from ci); (c) a `#[repr(C, align(16))]`
+   struct of `[u8; 16]` with the same functions (the same layout, a name instead of `u128`, and a derive on every program); (d)
+   C shims (rung C, ci's own arithmetic: no Rust in the program's arithmetic at all); (e) Rust's `f128` (binary128: not x87's
+   format, and rust-front's back end stubs it). *Recommended and taken: (a).* What it does not cover is refused `c2r-wide` by
+   its construct: a long double through a C function's `...` (printf's `%Lf`: x87's class passes it in memory, no Rust type's
    does), a C function's long double parameter or result (musl's `sqrtl`), a conversion to a 128-bit integer, `_Float128`
-   (binary128: a second format of the same port, not built: no program of te10, the mirror or c2r-sample holds one alone).
-   The `...` case is the one the sample meets (mir/lacc's long-double-load.c and cgo-ops-builtins.c print through `%Lf`):
-   (f) a call of a C variadic function holding a long double made a per-unit C shim (K3-S6's, rung C: `printf (fmt, x)` with
-   x's bits copied into a `long double`), the C share growing by each such call, is the alternative for the user, not built.
-   Fixtures: test/core/kernel/c2r-ldouble.c (equal to ci), c2r-ldouble-refusals.c (each refusal by name); controls
-   `f80-round` (a tie rounded up: c2r-ldouble.c's `even` line) and `f80-fold` (below).
+   (binary128: a second format of the same port, not built: no program of te10, the mirror or c2r-sample holds one alone). The
+   `...` case is the one the sample meets (mir/lacc's long-double-load.c and cgo-ops-builtins.c print through `%Lf`): (f) a call
+   of a C variadic function holding a long double made a per-unit C shim (K3-S6's, rung C: `printf (fmt, x)` with x's bits
+   copied into a `long double`), the C share growing by each such call, is the alternative for the user, not built. Fixtures:
+   test/core/kernel/c2r-ldouble.c (equal to ci), c2r-ldouble-refusals.c (each refusal by name); controls `f80-round` (a tie
+   rounded up: c2r-ldouble.c's `even` line) and `f80-fold` (below).
 2. **818-D2, `_Complex`.** (a) `#[repr(C)] #[derive(Clone, Copy)] struct CplxT { re: T, im: T }`, one a part type (`CplxF64`,
    `CplxF32`, `CplxLd` of 818-D1's parts, `CplxI32` and the other integer parts of GNU's complex integer types, CS105), its
    operators ci's builder's (carith, icarith, wcarith: + and - by parts, * as (ac - bd) + (ad + bc)i, / of floating parts as
@@ -2632,17 +2632,43 @@ test/core/c2r-divergences.edn).
    a change. Control `f80-fold` ((b): c2r-ldouble.c's `third` and `t*3==1` lines differ from ci's).
 4. **818-D4, the classes left this round.** `_BitInt` stays `c2r-wide` (799-D7); `_Float128` and the decimal types stay
    `c2r-wide` with their reasons (torture-execute's only one left besides 990413-2's shimmed `sqrtl` is pr80692's `_Decimal64`).
-   c2r-vla's rest and c2r-va's rest are round 15's, each refusal naming its construct as before:
-   - *c2r-vla:* a VLA in a struct (GNU's: 20020412-1, 20040308-1, 20070919-1, align-nest, pr82210; its members' offsets
-     computed at run time, ci's `dyn-member`, which a `#[repr(C)]` struct cannot hold: the options are a byte buffer with
-     computed offsets, or a struct per evaluation), a pointer to a VLA (pr22061-1, -3, -4: its stride the VLA's size, a value
-     beside the pointer), a typedef's, and a static one (C refuses it, 6.7.6.2p2: the class names the program's error).
-   - *c2r-va:* a va_list behind a pointer (pr64979, stdarg-1's `pap`), in a struct (va-arg-13), in a static (va-arg-14,
-     stdarg-1's `gap`, va-arg-trap-1), in the heap (va-arg-21). ci's va_list is a `void *` (8 bytes, doc/c/SPEC.md §7.9) and Rust's
-     `VaList` is no such object (a lifetime, and its size the target's `va_list`'s): (a) a pointer to the VaList for the
-     pointer case alone, (b) the VaList's bytes copied into the object (a struct's, a static's) and read back through a
-     pointer, which needs VaList's layout pinned. *Recommended: (a) next round for pr64979*, (b) only once the layout is
-     known. The promotions-undefined types (`va_arg (ap, char)`, `short`, `float`) appear in no program of te10, the mirror or
-     c2r-sample: ci reads the slot's low bytes (build.ae's va-arg: a place of the type at the slot), gcc 15.2 traps
-     (`if this code is reached, the program will abort`), so a rule would follow ci against gcc; left refused until a program
-     asks.
+   c2r-vla's rest and c2r-va's rest but 818-D5's are round 15's, each refusal naming its construct (fixtures
+   test/core/kernel/c2r-vla-refusals.c and c2r-va-refusals.c, refused by their reasons):
+   - *c2r-vla* (the hosted profile; the kernel profile refuses every VLA and alloca, 817's rule, unchanged): a VLA member of a
+     structure (GNU's: 20020412-1, 20040308-1, 20070919-1, align-nest, pr82210; its members' offsets computed where the
+     definition stands, ci's dynamic members, which a `#[repr(C)]` struct cannot hold: the options are a byte buffer with
+     offsets computed at run time, or no Rust struct at all), a pointer to a VLA and a VLA parameter (pr22061-1, -3, -4: its
+     stride the VLA's size, a value computed at the function's entry; cstruct keeps its length only in the declaration's tag,
+     not as a region c2r could print: a cstruct change first), a typedef's VLA (its length evaluated at the typedef, no region
+     either), and a static VLA, now refused as the program's error (a constraint of C23 6.7.7.3p2, C11 6.7.6.2p2, which ci's
+     checker accepts: owed to ci, not to c2r). The refusal of a VLA as a type names its constructs (a structure's member, a
+     pointer to one, a parameter's, a cast's).
+   - *c2r-va:* a va_list in a struct (va-arg-13), in a static (va-arg-14, stdarg-1's `gap`, va-arg-trap-1), in the heap
+     (va-arg-21), a static `va_list *` (stdarg-1's `pap`). ci's va_list is a `void *` (8 bytes, doc/c/SPEC.md §7.9) and
+     Rust's `VaList` is no such object (a lifetime, and its size the target's `va_list`'s): the options are (a) the VaList's
+     bytes kept in the object (a struct's, a static's) and read back through a pointer, which needs VaList's layout pinned,
+     or (b) a struct's va_list member a VaList member (the struct no longer ci's layout, its layout line refused). Round 15's,
+     *(a) recommended* once the layout is known. The promotions-undefined types (`va_arg (ap, char)`, `short`, `float`)
+     appear in no program of te10, the mirror or c2r-sample: ci reads the slot's low bytes (build.ae's va-arg: a place of the
+     type at the slot), gcc's build of the same call traps when reached (gcc/gimplify.cc's gimplify_va_arg_expr), so a rule
+     would follow ci against gcc; left
+     refused until a program asks.
+5. **818-D5, a va_list behind a pointer.** A `va_list *` parameter or local (by its declared type as written, `(* va_list)`,
+   as 799's va_list objects) is a `*mut core::ffi::VaList`; a va_list's address `&raw mut ap`; va_arg through it the
+   pointee's `next_arg` (the caller's list advanced by its callee's reads, as C shares it: pr64979); a read through it the
+   pointee's clone; another pointer given to a `va_list *` parameter cast to it, as C converts it (pr64979's
+   `(va_list *) (void *) &ap`, a null pointer tested). Refused c2r-va: va_start and va_copy through the pointer (an
+   assignment through a raw pointer drops the VaList there, which may hold none), a function with a `va_list *` parameter
+   taken as a value (its pointer type would not be the definition's). Options: (a) this; (b) the va_list object's bytes
+   behind a `*mut *mut c_void`, the callee rebuilding a VaList from them, which needs VaList's layout pinned (D4's (a));
+   (c) leave it refused. *Recommended and taken: (a).* Fixture test/core/kernel/c2r-va-pointer.c (refused c2r-va at
+   6646f82b4, equal to ci now); control `va-ptr-copy` (va_arg through the pointer a clone's, the caller's list never
+   advanced: the run differs).
+
+Round 14's counts (queue 818, from 720bd68e3): torture-execute's te10 148 → 150 of 154 (complex-6 and 20030914-1; left
+20020412-1 `c2r-vla`, bitfld-5 not yet, frame-address and va-arg-pack-1 `c2r-frame`); the mirror 91 → 96 of 100 (complex-6,
+conversion, ieee/inf-1, inf-2 and pr39228; left 20031003-1 both faulting, an out-of-range conversion, pr51447 `c2r-unraised`,
+pr64242 and pr84521 `c2r-setjmp`); c2r-sample 68 programs, 54 equal to ci → 74, 57 equal (the six fixtures, three refused by
+their reasons); torture-execute raised whole (1532 programs) ok 1376 → 1431, `c2r-wide` 60 → 2, not yet 61 → 64
+(20040709-1, -2, -3: `__builtin_classify_type`), `c2r-va` 5 → 6 (stdarg-1 and -2 in from `c2r-wide`, pr64979 out), each of
+the 57 programs that moved to translated judged equal to ci's run.

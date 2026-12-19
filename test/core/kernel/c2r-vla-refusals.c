@@ -1,0 +1,29 @@
+/* What c2r still refuses of variable length arrays in the hosted profile (queue 818, 818-D4), each function classed c2r-vla by
+   its construct: a VLA member of a structure (GNU's: its members' offsets computed where the definition stands), a parameter
+   of a pointer to a VLA (its stride a length cstruct keeps only in the declaration's tag), a typedef's VLA (its length
+   evaluated at the typedef, not raised), and a static VLA (the program's error: C gives a VLA automatic storage only). */
+#include <stdio.h>
+
+static int member(int n) {
+  struct S { int a[n]; int z; } s;
+  s.z = 3;
+  return (int)sizeof s + s.z;
+}
+static int stride(int n, char a[2][n]) { a[1][0] = 9; return (int)sizeof a[0]; }
+static int typedefd(int n) {
+  typedef int T[n];
+  T a;
+  for (int i = 0; i < n; i++) a[i] = i;
+  return a[n - 1] + (int)sizeof(T);
+}
+static int fixed(int n) {
+  static int a[n];
+  return (int)sizeof a;
+}
+
+int main(void) {
+  char x[8] = {0};
+  int r = stride(4, (char (*)[4])x);
+  printf("%d %d %d %d %d\n", member(2), r, x[4], typedefd(3), fixed(3));
+  return 0;
+}
