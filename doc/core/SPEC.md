@@ -4851,6 +4851,33 @@ whether the file is one the reader should reject.
   repr/rust.
 - *Recommended: (a).* Built.
 
+**Queue 815: every attached crop's failures judged against a record** (CR10-R10; 790's review's M1 across CR10; branch
+cr10-error-records-815-1219 from 54c312c85; the VM, stage 0, 4 cores; logs in the worktree's .tmp/815/).
+- **The rule, every crop and corpus:** a read's failure, an error form or a throw, passes a corpus run only when a record names it
+  by its id with its message (and its span where the crop gives one); a corpus expected to read whole has the empty record (any
+  failure fails); a nil message never matches. A record's row is justified by the corpus's own expectation (an expected-error
+  file or section, a test the corpus marks invalid, the native toolchain's own rejection in the oracle records), cited in the
+  record. A failure with no such justification is not recorded: it is a finding of the reader, and the corpus run it occurs
+  in fails until it is fixed. Mechanics: `error-records` (each crop's `:records`, `:match`, and `:errors`, the error forms a
+  value holds: `{:error E}` by default) and `thrown-records`; an unmatched error is `UNRECORDED ERROR ID`, a throw `UNRECORDED
+  ID` (or over its bound, `BOUND`), each failing the run.
+- **Wasm** (the testsuite, `wast:`): a script's value holds each command's rejection as a value (`:malformed M`, the reader's;
+  `:crash M`, another exception's, 790's M1 shape), keyed FILE#K. The record is test/wasm/wast-results.edn: a rejection passes
+  only on a command the script expects rejected (an `assert_malformed`'s, its main row `testsuite/FILE#K` passing) with the
+  message the script expects (its msg row: M starts with the script's string, the reference runner's rule, WAS8 (a); or, where
+  the msg row is a recorded `:fail`, its recorded message, binary.wast#82 and its proposal's copy). A `:crash` never passes, nor
+  a rejection of a command the script expects read. Throws: no bound, so any fails (as before).
+  - The control `wasm error records` (`attach check`): testsuite/bad.wast (a module the reader rejects, then an
+    `assert_malformed` whose message is not the script's) fails with bad.wast#1 and bad.wast#2 by name, and binary.wast#82's
+    rejection matches its record but not as a `:crash` nor with another message; with Wasm's entry removed (54c312c85's
+    behavior) the run passes, "1 the same", and the row is false.
+  - Injected (an overlay of arbace/repr/wasm/wast.ae whose read-items throws an NPE on INJECT_NPE), a script of two modules:
+    with 54c312c85's check.ae, status 0, "1 the same both ways" (03:54:35); after, status 1, `UNRECORDED ERROR
+    testsuite/inj.wast#1: ... {:head "module", :crash "injected fault"}` (03:54:37).
+  - The testsuite whole both ways, 54c312c85's check.ae against after: 293 scripts, 8274 commands, 293 the same both ways,
+    status 0 both (03:54:44-03:55:36, 03:55:36-03:56:32); after, "2306 error forms checked against the record, 0 not its".
+    No reader finding.
+
 ### 17.12 The attach layer out of the executables (queue 807)
 
 Review 787's M1: `arbace/attach/haskell.ae` was embedded (none of `arbace/j2g/embed.ae`'s `excluded`), and its namespace

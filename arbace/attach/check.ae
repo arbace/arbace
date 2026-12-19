@@ -971,6 +971,29 @@
          (str "a run of " c "/bad (a rejection its record lacks) and " (if rel (str u "/" rel " (its record's)") (str u "/bad (" u " unchecked)"))
               " both ways: " (pr-str ok) ", " (str/join " | " (map str/trim lines)) mdetail)]))))
 
+(defn- wasm-error-row
+  "wasm error records (queue 815): a corpus run both ways of one script, testsuite/bad.wast (a text: a module the reader rejects,
+  then an assert_malformed rejected with a message not the script's), must fail with each rejection UNRECORDED ERROR by name
+  (bad.wast#1 a module the script expects read, bad.wast#2 not the script's message); and the matcher must take binary.wast#82's
+  rejection as its record's (the msg row's recorded message, wast-results.edn) and refuse it as a :crash or with another message."
+  [^String root]
+  (let [f (str root "/.tmp/attach-check/wasm-errors.list")
+        text "(module (func (result i32) (i32.const)))\n(assert_malformed (module quote \"(func (result i32) (i32.const))\") \"no such message\")\n"
+        _ (write-bytes f (.getBytes (str (pr-str {:id "testsuite/bad.wast" :corpus "testsuite" :args {:verb :read-wast :name "bad.wast" :text text}}) "\n") "UTF-8"))
+        w (java.io.StringWriter.)
+        ok (binding [*out* w] (try (corpus root :wasm (str "list:" f) "both" 1) (catch Throwable e (println "thrown:" (.getMessage e)) :thrown)))
+        lines (filter #(re-find #"^UNRECORDED ERROR testsuite/" (str/trim %)) (str/split-lines (str w)))
+        has (fn [k why] (boolean (some #(and (str/includes? % (str "UNRECORDED ERROR testsuite/" k ":")) (str/includes? % why)) lines)))
+        er (error-records :wasm)
+        rec (when er ((:records er) root))
+        e {:head "assert_malformed" :malformed "unexpected end of section or function" :expect "malformed limits flags"}
+        un #(when er (error-unrecorded er rec "testsuite" "binary.wast#82" %))
+        mok (and er (nil? (un e)) (some? (un (assoc e :crash "x"))) (some? (un (assoc e :malformed "unexpected end"))))]
+    ["wasm error records" (boolean (and (false? ok) (= 2 (count lines)) (has "bad.wast#1" "no recorded rejection")
+                                        (has "bad.wast#2" "no recorded rejection") mok))
+     (str "testsuite/bad.wast both ways: " (pr-str ok) ", " (str/join " | " (map str/trim lines))
+          "; binary.wast#82's rejection its record's, not as a :crash nor with another message: " (boolean mok))]))
+
 (defn- go-rows
   "Go's own controls (queue 789): the request's keys seen crossing the pipe, each in process and attached: :goos and :goarch
   (container/list's go/package :config linux and arm64), :full (utf8's and helloworld.go's go/package :positions :full, and
@@ -1132,6 +1155,7 @@
       (when (= crop :haskell) (haskell-rows root args local rem))
       (when (= crop :ocaml) (ocaml-rows args local rem))
       (when (= crop :go) (go-rows root args local rem))
+      (when (= crop :wasm) [(wasm-error-row root)])
       (when (= crop :rust) (rust-rows root args local rem)))))
 
 (defn check [^String root]
@@ -1689,6 +1713,45 @@
   [s]
   (some-> s str (str/replace #"^(error: |native parser: )" "") str/trim))
 
+(defn- wasm-error-records
+  "The commands Wasm's testsuite may find rejected (queue 815): test/wasm/wast-results.edn's rows of the testsuite's commands
+  that the script itself expects rejected (each an assert_malformed's, judged at the read level by its own assertion: its main row
+  testsuite/FILE#K and its message's msg/FILE#K, the reference runner's rule, WAS8 (a)), keyed FILE#K: {:row STATUS :msg [STATUS
+  REASON]}. A command the script expects read (a module, an assert_invalid's, ...) has no row: its rejection fails by name."
+  [^String root]
+  (let [rows (read-string (slurp (str root "/test/wasm/wast-results.edn")))
+        main (into {} (for [[id st] rows :when (str/starts-with? id "testsuite/")] [(subs id 10) st]))]
+    {"testsuite" (into {} (for [[id st r] rows :when (str/starts-with? id "msg/")
+                                :let [k (subs id 4)]]
+                            [k {:row (get main k) :msg [st r]}]))}))
+
+(defn- wasm-command-errors
+  "The rejections a Wasm script's value holds (queue 815; the reader's own failure as a value, 790's review's M1 shape): each
+  command read :malformed M (the reader's rejection) or :crash M (another exception), keyed K#N (N the command's ordinal), with its
+  head and the message the script expects (an assert_malformed's string, read from the script again)."
+  [it v k]
+  (let [bad (filter #(and (map? %) (or (contains? % :malformed) (contains? % :crash))) (when (map? v) (:forms v)))]
+    (when (seq bad)
+      (let [a (:args it) a (if (delay? a) @a a)
+            text (or (:text a) (slurp (:path a)))
+            cmds (vec ((requiring-resolve 'arbace.repr.wasm.lex/read-sexps) text))
+            expect (fn [n] (let [x (nth (:xs (nth cmds (dec (long n)) nil)) 2 nil)]
+                             (when (and (map? x) (bytes? (:b x))) (String. ^bytes (:b x) java.nio.charset.StandardCharsets/UTF_8))))]
+        (vec (for [c bad]
+               [(str k "#" (:k c)) (cond-> (select-keys c [:head :malformed :crash]) true (assoc :expect (expect (:k c))))]))))))
+
+(defn- wasm-error-match
+  "Whether rejection E is its record's WANT (queue 815): the script expects it (an assert_malformed's), the reader's own rejection
+  (:malformed, never a :crash), its main row passing, and its message the record's: starting with the script's (a passing msg row,
+  the reference runner's rule), else the msg row's recorded got message."
+  [want e]
+  (let [m (:malformed e) [st r] (:msg want)]
+    (boolean (and (#{"assert_malformed" "assert_malformed_custom"} (:head e)) (string? m) (not (contains? e :crash))
+                  (= :pass (:row want))
+                  (if (= :pass st)
+                    (and (string? (:expect e)) (str/starts-with? m (:expect e)))
+                    (str/ends-with? (str r) (str "got '" m "'")))))))
+
 (def error-records
   "The crops whose corpora's error forms (a value {:error E}, a file the reader rejects) are checked one by one against a record
   (queue 790's review, M1: before, an error form was judged only by equality both ways, so the reader's own crash turned into an
@@ -1698,10 +1761,16 @@
   only. Rust's: rustc's diagnostic, its message and span (an error form with no diagnostic, the native reader's own failure,
   never matches); Go's: none recorded by name (go-error-records)."
   {:go {:records go-error-records :match (fn [_ _] false)}
+   :wasm {:records wasm-error-records :errors wasm-command-errors :match wasm-error-match}
    :rust {:records rust-error-records
           :match (fn [want e]
                    (boolean (and (seq? e) (= 'rs/error (first e)) (map? (nth e 2 nil))
                                  (= (:span want) (:span (nth e 2))) (= (:error want) (rust-rejection-message (second e))))))}})
+
+(defn- value-errors
+  "The error forms of an item's value V read under key K: [[K E]] for {:error E}, else none (error-records' default :errors)."
+  [_ v k]
+  (when (and (map? v) (:error v)) [[k (:error v)]]))
 
 (defn- error-unrecorded
   "Why the error form E of an item read in corpus C under key K is not its record's (error-records' ER, its records REC), or nil."
@@ -1797,15 +1866,17 @@
                                 (cond (not (contains? records c)) (str "no record of corpus " c)
                                       (nil? want) (str "no recorded failure of " (pr-str k) " in corpus " c)
                                       :else (str "the record's message is " (pr-str (cut want))))))))))
-          ;; (queue 790's review, M1: a crop with error-records, each error form its own row's)
-          (when (and (not why) er (map? v) (:error v))
+          ;; (queue 790's review, M1: a crop with error-records, each error form its own row's; queue 815: every error a value
+          ;; holds, by the crop's :errors, an error form {:error E} by default)
+          (when (and (not why) er)
             (let [c (corpus-of it) id (str (:id it))
-                  k (when (str/starts-with? id (str c "/")) (subs id (inc (count c))))
-                  u (error-unrecorded er erec c k (:error v))]
-              (when-not (= :unchecked (get erec c)) (swap! nerr inc))
-              (when u
-                (swap! unerr inc)
-                (println (str "   UNRECORDED ERROR " (:id it) ": " u "; the read's: " (cut (pr-str (:error v))))))))
+                  k (when (str/starts-with? id (str c "/")) (subs id (inc (count c))))]
+              (doseq [[ek e] ((or (:errors er) value-errors) it v k)
+                      :let [u (error-unrecorded er erec c ek e)]]
+                (when-not (= :unchecked (get erec c)) (swap! nerr inc))
+                (when u
+                  (swap! unerr inc)
+                  (println (str "   UNRECORDED ERROR " (if (= ek k) (:id it) (str c "/" ek)) ": " u "; the read's: " (cut (pr-str e))))))))
           ;; (queue 787c, the review's L1: a value whose forms file does not read back as its forms, named, counted apart)
           (when (and (not why) (map? v) (:misread v))
             (swap! misread inc)
