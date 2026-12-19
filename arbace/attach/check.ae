@@ -955,6 +955,46 @@
      (str ":packages " (pr-str arg) (when sub (str " under :sub " (pr-str sub))) " from "
           (if tmp "a directory of test files" "GOROOT/src") ": " (if (true? r) "refused by name" r))]))
 
+(defn- go-check-not-found-row
+  "go check not found (queue 812, main's word: a check that judges nothing must not pass): repr/go's check
+  (arbace.repr.go.annotate's check-corpus, -main check's) of one :packages load the loader cannot find, refused by name as
+  read refuses it ({:refused :not-found}, the argument as spelled), each of no/such/pkg, ./nosuch, ./unicode/nosuch (from
+  GOROOT/src), ./onlytest (a temporary directory holding onlytest/x_test.go) and no/such/pkg under :sub. Before, check
+  judged nothing and returned."
+  []
+  (let [g ((requiring-resolve 'arbace.attach.go/goroot) {})
+        mk (fn [^String prefix]
+             (let [f (java.io.File/createTempFile prefix "")] (.delete f) (.mkdirs f) f))
+        tmp (mk "go-check-nf")
+        _ (.mkdirs (java.io.File. tmp "onlytest"))
+        _ (spit (java.io.File. tmp "onlytest/x_test.go") "package onlytest\n")
+        dumps (mk "go-check-dumps")
+        check (requiring-resolve 'arbace.repr.go.annotate/check-corpus)
+        pool (java.util.concurrent.Executors/newFixedThreadPool 1)
+        cases [["no/such/pkg" nil nil] ["./nosuch" nil nil] ["./unicode/nosuch" nil nil] ["./onlytest" (.getPath tmp) nil]
+               ["no/such/pkg" nil "sub"]]
+        r (try
+            (vec (for [[arg cwd sub] cases]
+                   (let [load (cond-> {:goroot g :goos "tamago" :goarch "amd64" :mode :packages :cwd (or cwd (str g "/src"))
+                                       :args [arg]}
+                                sub (assoc :sub sub))
+                         nm (str arg (when sub (str " under :sub " sub)))]
+                     [nm (try
+                           (let [res (binding [*out* (java.io.StringWriter.)]
+                                       (check {:name "check-not-found" :dumps (.getPath dumps) :loads [load]} pool nil nil))]
+                             (str "NOT refused: checked " (:dumps res) " dumps"))
+                           (catch arbace.lang.ExceptionInfo e
+                             (if (and (= :not-found (:refused (ex-data e))) (= [arg] (:packages (ex-data e)))
+                                      (str/starts-with? (.getMessage e) "check: spec ")
+                                      (str/includes? (.getMessage e) (pr-str arg)))
+                               true
+                               (str "refused, not by name: " (.getMessage e))))
+                           (catch Throwable e (str "thrown: " (.getName (class e)) ": " (.getMessage e))))])))
+            (finally (.shutdownNow pool) (go-fixtures-delete! (.getPath tmp)) (go-fixtures-delete! (.getPath dumps))))]
+    ["go check not found" (every? (comp true? second) r)
+     (str "repr/go's check of a :packages load the loader cannot find: "
+          (str/join "; " (for [[nm v] r] (str nm " " (if (true? v) "refused by name" v)))))]))
+
 (defn- go-rows
   "Go's own controls (queue 789): the request's keys seen crossing the pipe, each in process and attached: :goos and :goarch
   (container/list's go/package :config linux and arm64), :full (utf8's and helloworld.go's go/package :positions :full, and
@@ -964,7 +1004,8 @@
   cannot find refused by name (queue 812). Each clause fails when its samples gave no value (queue 789's review, L2: no GOROOT/test, never a
   pass). go tree: the samples' Go tree at its pins, VERSION and src/ seed/goroot.sha256's and test/ seed/goroot-test.sha256's
   (go-tree-check!, as the corpora check theirs). Then, in process: go thrown unrecorded (go-unrecorded-row), go text own
-  directory (go-text-row), go text guard (go-guard-row) and go not found, three (go-not-found-row; queue 812's review)."
+  directory (go-text-row), go text guard (go-guard-row), go not found, three (go-not-found-row; queue 812's review), and go
+  check not found (go-check-not-found-row)."
   [^String root args local rem]
   (let [ix (fn [pred] (first (keep-indexed (fn [i a] (when (pred a) i)) args)))
         both (fn [i ok?] (boolean (and i (ok? (nth local i)) (ok? (nth rem i)))))
@@ -1013,7 +1054,8 @@
      (go-guard-row)
      (go-not-found-row "./nosuch" nil)
      (go-not-found-row "./onlytest" nil)
-     (go-not-found-row "no/such/pkg" "sub")]))
+     (go-not-found-row "no/such/pkg" "sub")
+     (go-check-not-found-row)]))
 
 (defn- crop-rows
   "[[NAME OK DETAIL] ...] of a crop of crop-samples."

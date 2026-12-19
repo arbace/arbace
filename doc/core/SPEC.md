@@ -4506,10 +4506,9 @@ overlay, which stage 0 loads as it loads the checkout's tool sources).
   no/such/pkg`, marked `:not-found`), and `annotate/read` refuses a spec whose load's `:args` name such a package before any
   job runs: `read: spec "pkgs": the load's :args name "no/such/pkg", which the loader cannot find (:mode :packages, :cwd
   ...): cannot find package no/such/pkg`, status 1 from `-main read` (`bin/repr-go read no/such/pkg`), and attach go's
-  `attach go: read: :package "no/such/pkg": cannot find package no/such/pkg` (`{:class :request}`). `check` no longer throws
-  (before 812 it threw the same NullPointerException, from the loader): the package makes no job, the helper (failing on it
-  too) no dump, so `check` has nothing to compare for it and passes over it; it does not compare the loader's fail rows with
-  the helper's summary.
+  `attach go: read: :package "no/such/pkg": cannot find package no/such/pkg` (`{:class :request}`). `check` (`-main check`,
+  `check-corpus`) refuses it as `read` does, by the same function (`refuse-not-found!`, `check: spec ...`, status 1): before
+  812 it threw the same NullPointerException, from the loader, and a check that judges nothing must not pass.
 - **The memory** (CR10-G10). Not issue13559.go's `1e10000000` (a 2^33M-bit integer, 4 MB; 1.0 GB alone before and after),
   but `1e646456992`: fixedbugs/issue13471.go's in a function's constants (the out-of-memory's trace: `local-const`, the
   message's `float-str`, `to-double`, `round64`) and issue11326.go's rounded to float64. goi's checker holds it as go/constant
@@ -4580,6 +4579,15 @@ overlay, which stage 0 loads as it loads the checkout's tool sources).
     one process (659 programs, 1,044 files; 55 s and 57 s, peak RSS 5.29 and 5.24 GB), std every 10th (38; 152 files) and
     test every 10th (171; 340 files), each byte for byte, the 64 failed alike. `attach check` 172 judged, 0 failed
     (03:32:13-03:35:00 UTC); goi.check-test 58 passed.
+  - `check` refuses a not-found argument as `read` does (main's word: a check that judges nothing must never pass).
+    `attach check`'s `go check not found` (`check-corpus` in process on no/such/pkg, ./nosuch, ./unicode/nosuch, ./onlytest
+    and no/such/pkg under `:sub`): with 1a3706ece's repr/go as an overlay each `NOT refused: checked 0 dumps` (03:39:14
+    UTC), after each refused by name (03:39:16). `-main check` of ./nosuch: before status 0, `E-tree 0 of 0 dumps equal`;
+    after status 1, `check: spec "cnf": the load's :args name "./nosuch" (/nosuch), which the loader cannot find ...`.
+    No report moves (`-main check`, 1a3706ece against the change, reports equal but their timings, the same status):
+    linux-errtest every 10th against the helper's dumps (66 programs, `--only`: E-tree 60 of 60, E-forms 53 of 53, status
+    0 both), std every 10th (38 packages) and test every 10th (171 programs), these two with no helper's dumps here (every
+    job extra, status 1 both). `attach check` 173 judged, 0 failed (03:45:01-03:47:56 UTC).
 
 **DECISION CR10-G8: where a program's directory is fixed.**
 - (a) The loader's header alone: a program under $GOROOT/test has its `:dir` relative to it, as its key; one elsewhere keeps
@@ -4602,7 +4610,7 @@ overlay, which stage 0 loads as it loads the checkout's tool sources).
   row godump's. The loader marks the row with the argument as spelled (`:not-found "./nosuch"` for `/nosuch`), so a relative
   path, a load under `:sub` and a relative path outside a module (`./onlytest`, a directory of test files, which the loader
   cannot find) are refused too; 812's first refusal matched the row's key against `:args` and let these through at status 0
-  (812's review, M1). `check` (`-main check`) does not refuse: see above.
+  (812's review, M1). `check` (`-main check`) refuses alike (main's word after the review).
 - (b) The summary's fail line alone, as the helper's read writes it: status 0 and no forms, a silent empty read.
 - (c) The loader throws: `check`, which compares the helper's fail rows, would throw too.
 - *Recommended: (a).* Built; carried (queue 812), not the user's ruling.
