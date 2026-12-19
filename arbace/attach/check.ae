@@ -567,7 +567,9 @@
    ;; OCaml's (queue 788): the tree's samples in mode :full and :lines, an interface, a file read under a :file of its own (the
    ;; file form's :file), a file read as a toplevel script (:toplevel, ocaml/toplevel), a file the lexer rejects (an error form
    ;; both ways), a file that is not there (thrown both ways); two scripts that begin with a hash-bang (queue 825), read as the
-   ;; toplevel reads them, one line in mode :full, three lines (`#!...`, `exec ...`, `!#`) in mode :lines
+   ;; toplevel reads them, one line in mode :full, three lines (`#!...`, `exec ...`, `!#`, a Latin-1 byte in the second) in mode
+   ;; :lines, and both read as implementations (Parse.implementation has no skip: the parser's error form both ways, the second's
+   ;; text after its lines a valid implementation, so that a skip made on every read kind reads it)
    :ocaml [{:path "test/ocaml/samples/core.ml" :full true}
            {:path "test/ocaml/samples/core.ml"}
            {:path "test/ocaml/samples/core.mli" :full true}
@@ -578,6 +580,8 @@
            {:path "test/ocaml/samples/types.ml" :toplevel true}
            {:path "test/ocaml/scripts/hashbang.ml" :toplevel true :full true}
            {:path "test/ocaml/scripts/hashbang3.ml" :toplevel true}
+           {:path "test/ocaml/scripts/hashbang.ml" :full true}
+           {:path "test/ocaml/scripts/hashbang3.ml"}
            {:path "test/ocaml/errors/lexer_01.ml" :full true}
            {:path "test/ocaml/samples/absent.ml"}]
    ;; Go's (queue 789): standard library packages in mode :full and :lines (one file, several), the first one whose forms hold
@@ -1096,43 +1100,70 @@
              "; GHCi/Utils.hsc with :hspp its hsc2hs record (its options' :hsc2hs) both ways: " (:hsc2hs inst-ok))
         (str "not run: " why " (the gate's checkout has none, doc/core/SPEC.md §17.11)"))]]))
 
+(def ^:private ocaml-hash-bangs
+  "The hash-bang lines of test/ocaml/scripts/'s fixtures, literally (queue 825's review, M1 and L3): each a string of one character a
+  byte (ISO-8859-1), the bytes lexer.mll's skip_hash_bang consumes at the file's head."
+  {"test/ocaml/scripts/hashbang.ml" "#!/usr/bin/env ocaml\n"
+   "test/ocaml/scripts/hashbang3.ml" "#!/bin/sh\nexec ocaml \"$0\" \"$@\" # the toplevel skips these three lines, caf\u00e9 included\n!#\n"})
+
 (defn- ocaml-rows
   "OCaml's own controls (queue 788): the request's keys seen crossing the pipe: ops.ml read under :file \"attach/ops.ml\" (the file
   form's :file both ways) and types.ml read with :toplevel (an ocaml/toplevel form both ways, each in process and attached). The
-  hash-bang (queue 825): each script that begins with one (test/ocaml/scripts/) holds its lines in the file form's :hash-bang
-  both ways, its print begins with them (mode :full: the file's bytes, the judge's), and read with the skip removed
-  (lex/hash-bang-length 0, as before) it is the parser's error form."
-  [args local rem]
+  hash-bang (queue 825; its review's M1 and L3): each script of ocaml-hash-bangs read with :toplevel begins with the lines given
+  there, holds them in the file form's :hash-bang both ways (compared as bytes: arbace.repr.ocaml.print's text-bytes of the held
+  text, a byte that is not UTF-8 a byte mark), its forms (:hash-bang and :layout apart) are both ways those of the same text with
+  the lines made empty lines (a copy under .tmp/attach-check/ocaml-hb/, read with :toplevel: no hash-bang to skip), its :lines
+  print begins with the lines' bytes, and read with the skip removed (lex/hash-bang-length 0) it is the parser's error form; a
+  script read as an implementation (no :toplevel) is the parser's error form both ways, each of the two (hashbang3.ml's text after
+  its lines a valid implementation: a skip made for every read kind reads it)."
+  [^String root args local rem]
   (let [ix (fn [pred] (first (keep-indexed (fn [i a] (when (pred a) i)) args)))
         both (fn [i ok?] (boolean (and i (ok? (nth local i)) (ok? (nth rem i)))))
         top (fn [v] (when (and (map? v) (seq? (first (:forms v)))) (first (:forms v))))
+        err? (fn [v] (boolean (and (map? v) (seq? (:error v)) (= 'ocaml/error (first (:error v))))))
         ifile (ix :file)
         itop (ix :toplevel)
         file-ok (both ifile #(= (:file (nth args ifile)) (:file (last (top %)))))
         top-ok (both itop #(= 'ocaml/toplevel (first (top %))))
-        hbs (keep-indexed (fn [i a] (when (str/includes? (str (:path a)) "/scripts/hashbang") i)) args)
-        hb-of (fn [i] (let [b (java.nio.file.Files/readAllBytes (.toPath (java.io.File. ^String (:path (nth args i)))))
-                            n ((requiring-resolve 'arbace.repr.ocaml.lex/hash-bang-length) b)]
-                        (when (pos? (long n)) (String. b 0 (int n) "ISO-8859-1"))))
-        hb-ok (map (fn [i] (let [h (hb-of i)
-                                 held (both i #(and h (= h (:hash-bang (last (top %))))))
-                                 printed (let [v (nth local i)]
-                                           (boolean (and h (top v)
-                                                         (str/starts-with? (str ((requiring-resolve 'arbace.attach.ocaml/print-local) (select-keys v [:forms]))) h))))
-                                 off (with-redefs-fn {(requiring-resolve 'arbace.repr.ocaml.lex/hash-bang-length) (fn [_] 0)}
-                                       #(at/read-local :ocaml (nth args i)))
-                                 refused (boolean (and (map? off) (seq? (:error off)) (= 'ocaml/error (first (:error off)))))]
-                             [(:path (nth args i)) (and held printed refused) held printed refused]))
+        text-bytes (requiring-resolve 'arbace.repr.ocaml.print/text-bytes)
+        print-file (requiring-resolve 'arbace.repr.ocaml.print/print-file)
+        strip (fn [x] (let [m (last x)] (if (map? m) (apply list (concat (butlast x) [(dissoc m :hash-bang :layout)])) x)))
+        ;; a sample's fixture by its path (the samples' paths are the checkout's, absolute)
+        fx (fn [a] (first (keep (fn [[k v]] (when (str/ends-with? (str (:path a)) (str "/" k)) [k v])) ocaml-hash-bangs)))
+        hbs (keep-indexed (fn [i a] (when (and (:toplevel a) (fx a)) i)) args)
+        hb-ok (map (fn [i]
+                     (let [a (nth args i)
+                           [k w] (fx a)
+                           want (.getBytes ^String w "ISO-8859-1")
+                           b (java.nio.file.Files/readAllBytes (.toPath (java.io.File. (str root "/" k))))
+                           n (alength want)
+                           head (and (>= (alength b) n) (= (vec want) (vec (take n b))))
+                           ;; the same text with the hash-bang lines empty: only their newlines kept
+                           q (str root "/.tmp/attach-check/ocaml-hb/" (.getName (java.io.File. ^String (:path a))))
+                           _ (write-bytes q (byte-array (concat (filter #(= 10 %) (take n b)) (drop n b))))
+                           ref (top (outcome #(at/read-local :ocaml (assoc a :path q))))
+                           held (both i #(when-let [h (:hash-bang (last (top %)))] (= (vec want) (vec (text-bytes h)))))
+                           forms (both i #(and ref (top %) (= (strip ref) (strip (top %)))))
+                           printed (boolean (when-let [x (top (nth local i))]
+                                              (= (vec want) (vec (take n (text-bytes (print-file x)))))))
+                           off (with-redefs-fn {(requiring-resolve 'arbace.repr.ocaml.lex/hash-bang-length) (fn [_] 0)}
+                                 #(outcome (fn [] (at/read-local :ocaml a))))
+                           refused (err? off)]
+                       [k (and head held forms printed refused) head held forms printed refused]))
                    hbs)
-        hb-all (boolean (and (= 2 (count hb-ok)) (every? second hb-ok)))]
+        impl (keep-indexed (fn [i a] (when (and (not (:toplevel a)) (fx a)) i)) args)
+        impl-ok (boolean (and (= 2 (count impl)) (every? #(both % err?) impl)))
+        hb-all (boolean (and (= 2 (count hb-ok)) (every? second hb-ok) impl-ok))]
     [["ocaml request keys" (and file-ok top-ok)
       (str ":file " (pr-str (:file (nth args ifile))) " the file form's :file both ways: " file-ok
            "; :toplevel an ocaml/toplevel form both ways: " top-ok)]
      ["ocaml hash-bang" hb-all
-      (str (str/join "; " (for [[p ok h pr r] hb-ok]
-                            (str (subs p (inc (.lastIndexOf ^String p "/"))) ": held both ways " h ", printed first " pr
-                                 ", the skip removed an error form " r)))
-           (when-not (= 2 (count hb-ok)) (str "; " (count hb-ok) " scripts among the samples, not 2")))]]))
+      (str (str/join "; " (for [[p ok hd h f pr r] hb-ok]
+                            (str (subs p (inc (.lastIndexOf ^String p "/"))) ": the file's head the literal lines " hd
+                                 ", held both ways " h ", the forms those of the lines made empty both ways " f
+                                 ", the :lines print first " pr ", the skip removed an error form " r)))
+           "; read as an implementation, an error form both ways: " impl-ok
+           (when-not (= 2 (count hb-ok)) (str "; " (count hb-ok) " scripts read with :toplevel among the samples, not 2")))]]))
 
 (declare go-tree-check! corpus error-records error-unrecorded thrown-records llvm-thrown-match known-limits not-input-bounds evaluated-read?)
 
@@ -2000,7 +2031,7 @@
       (judge-rows crop args local rem)
       (when (= crop :python) (python-rows args local rem))
       (when (= crop :haskell) (haskell-rows root args local rem))
-      (when (= crop :ocaml) (ocaml-rows args local rem))
+      (when (= crop :ocaml) (ocaml-rows root args local rem))
       (when (= crop :go) (go-rows root args local rem))
       (when (= crop :wasm) [(wasm-error-row root)])
       (when (= crop :python) [(py-error-row root)])

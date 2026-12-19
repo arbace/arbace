@@ -1227,7 +1227,9 @@ layout's first gap holds them too, from the file's bytes (§11.1). The printer o
 the phrases; mode `:full`'s print is the file's bytes. Only a toplevel read (`ocaml/toplevel`, attach's `:toplevel`) skips:
 `Parse.implementation` and `Parse.interface` have no skip, and neither has `ocdump --use-file` (`Parse.use_file` alone), so
 a `.ml` read as an implementation that begins with `#!` stays the parser's syntax error, as ocamlc's (arbace.repr.ocaml.lex's
-`hash-bang-length` and `blank-hash-bang`; bin/repr-ocaml own-read's script read uses them, unchanged).
+`hash-bang-length` and `blank-hash-bang`; bin/repr-ocaml own-read's script read uses them, unchanged). `bin/repr-ocaml read` and
+`print` (the REAP cells' path) have no toplevel mode, so a `#!` script is held only through attach's `:toplevel` read
+(`bin/core-kernel attach`; queue 825's review, L2).
 
 A file the compiler's parser rejects is `(ocaml/error KIND MESSAGE {:loc ...})` instead of the file form, with
 `KIND` `:syntax` (`Syntaxerr.Error`), `:lexer` (`Lexer.Error`), `:other` (any other located error) or
