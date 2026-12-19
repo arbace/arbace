@@ -811,6 +811,15 @@ A compound literal is an lvalue with storage (6.5.3.6), not a constant: `lit` (ย
 - A label's scope is the function (6.2.1); GNU's `__label__` narrows it to a block.
 - **`setjmp`/`longjmp`** are library functions (7.13) with the usual restrictions on where `setjmp`
   may be called; their forms are calls. ci implements them as natives (the survey's ยง6.5).
+- **A longjmp resumes at its setjmp's statement** (the node program's `sj`, entered again by its code), never at the
+  function's start. Decided (queue 814, review 805's P1; carried as recommended, a non-author's review to follow): a
+  declaration whose initializer calls setjmp (`int r = setjmp(b);`, signal-sync.c's `sigsetjmp`; outside 7.13.1.1's
+  contexts, but gcc and the corpora accept it) is such a statement itself, each declarator of its own, so the block's
+  earlier declarations are not run again and their objects keep their values (C11 7.13.2.1: the values at the longjmp for
+  the volatile ones; a non-volatile one changed after setjmp is indeterminate). Until then such a declaration had no `sj`
+  of its own and the whole body ran again from its start, every initializer before it with it (p/sj3.c's `a` looped
+  forever). One change in the builder (arbace.c.build's local-decl) serves ci, cf2g's compiled programs and the core's
+  evaluator, which all run the node program; test/c/run/setjmp-decl.c is the control.
 
 ### 7.9 Builtins and GNU expression forms
 
