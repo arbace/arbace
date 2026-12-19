@@ -1893,8 +1893,12 @@
       place.local nil
       place.init (let [[p v] vs] v)
       ;; an empty asm template (queue 803): the builder emits nothing for it (build/empty-asm?, the only asm it takes), and
-      ;; the statements lower-asm made of its operands stand beside it in the unit
-      mach.asm (if (build/empty-asm? (cs/undatum (:c.form a))) [] (machine! "an asm statement of a template"))
+      ;; the statements lower-asm made of its operands stand beside it in the unit; one whose input reads a volatile object
+      ;; stays machine (queue 822, CR4b-Q17 (a): the builder evaluates no input, gcc reads the object)
+      mach.asm (cond (not (build/empty-asm? (cs/undatum (:c.form a)))) (machine! "an asm statement of a template")
+                     (contains? (:asm-volatile *ctx*) op)
+                     (machine! "an empty asm template reading a volatile object (CR4b-Q17)")
+                     :else [])
       core.return (if-let [v (first vs)]
                     (let [g (:ret-g @*f*) v (rounded (conv v g)) [s [e]] (seqv [v])]
                       (conj s (list 'return e)))
@@ -1938,12 +1942,16 @@
 (defn- unused-stmts
   "The statements of a value no operation uses: expr-stmt's; a place's (an lvalue as a statement, `*f();`, lower-asm's
   read-write operand) evaluated as the builder's effect evaluates it, its address computed and a scalar in crt memory read
-  (queue 803: the place's effects had been dropped)."
+  (queue 803: the place's effects had been dropped); a part of a Go value (an element, a member) read into _ after its
+  indices' effects (queue 822, review 803's L1: Go's declared and not used, and a member's index effects lost), and a
+  volatile scalar Go variable read into _ (CR4b-Q16 (a): every access of a volatile object kept)."
   [v]
   (if (:place v)
     (case (:place v)
       :mem (if (:g v) (let [r (place-read v)] (conj (vec (:s r)) (list 'set! '_ (:e r)))) (expr-stmt (:addr v)))
-      :gelem (vec (mapcat expr-stmt (:idxs v)))
+      (:gelem :gv) (let [[s es] (seqv (place-vals v))] (conj (vec s) (list 'set! '_ (place-expr (place-with v es)))))
+      ;; a volatile Go variable read alone (CR4b-Q16 (a)); another's read is no access a run can tell, printed as nothing
+      :local (if (and (:g v) (contains? (chk/quals (:ct v)) :volatile)) [(list 'set! '_ (:e (place-read v)))] [])
       [])
     (expr-stmt v)))
 
@@ -2495,7 +2503,7 @@
         ctx {:recs recs :unsigned-char (boolean (:unsigned-char u)) :no-builtin (boolean (:no-builtin u)) :fn-ids fn-ids
              :frame-sizes (into {} (for [[nm id] fn-ids :when (contains? frames id)] [nm (get frames id)])) :statics statics :strings strings
              :compiled compiled :tls tls :gname gname :ftypes ftypes
-             :fn-frames fn-frames :centries (checker-entries u) :aggs (atom {})
+             :fn-frames fn-frames :centries (checker-entries u) :aggs (atom {}) :asm-volatile (census/asm-volatile-ops unit)
              :snames (agg-names recs (concat (vals gname) (map go-name own))) :wide (atom {:consts {}})}
         cands (binding [*ctx* ctx] (gvar-candidates unit own))
         refs (into {} (for [d defns] [(:name d) (static-refs (:op d))]))
@@ -2580,7 +2588,8 @@
         ctx {:recs recs :unsigned-char (boolean (:unsigned-char (:unit tu))) :fn-ids (zipmap names (range))
              :statics {} :strings {} :compiled #{} :tls #{} :gname gname
              :ftypes (into {} (for [d defns] [(:name d) (:t d)])) :plain (set names) :needs-t #{}
-             :fn-frames fn-frames :centries (checker-entries (:unit tu)) :aggs (atom {}) :snames (agg-names recs (vals gname)) :wide (atom {:consts {}})}
+             :fn-frames fn-frames :centries (checker-entries (:unit tu)) :aggs (atom {}) :asm-volatile (census/asm-volatile-ops unit)
+             :snames (agg-names recs (vals gname)) :wide (atom {:consts {}})}
         r (binding [*ctx* ctx]
             (into {} (for [d defns] [(:name d) (try (plain-fn (:op d))
                                                     (catch arbace.lang.ExceptionInfo e
