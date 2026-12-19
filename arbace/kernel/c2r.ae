@@ -122,7 +122,8 @@
             [arbace.repr.rust.print :as rpr]
             [arbace.repr.rust.native :as rnat]
             [arbace.repr.rust.convert :as rcv]
-            [arbace.repr.rust.write :as rwr])
+            [arbace.repr.rust.write :as rwr]
+            [arbace.walk :as walk])
   (:import (java.util HashMap)))
 
 (set! *warn-on-reflection* true)
@@ -198,20 +199,62 @@
 (defn- rec-of [t] (let [r (:rec t)] (when (and (seq? r) (= 'd/rec (first r))) [(second r) (get (:recs *p*) (second r))])))
 
 (defn- anon-parent
-  "The record holding record k as an anonymous member (anon-names): [KEY FIELD], or nil."
+  "The record holding record k as a member: [KEY SUFFIX], an anonymous member's its name (anon-names: `__anon_0`), a named
+  member's `__` and its name (`struct {..} pos;` in dev: `dev__pos`, 817), or nil."
   [k]
-  (some (fn [[k0 rec]] (some (fn [m] (when (and (:anon m) (= k (first (rec-of (ct (:t m)))))) [k0 (:name m)])) (:members rec)))
+  (some (fn [[k0 rec]] (some (fn [m] (when (= k (first (rec-of (ct (:t m))))) [k0 (if (:anon m) (:name m) (str "__" (:name m)))]))
+                             (:members rec)))
         (sort-by key (:recs *p*))))
 
+(declare rec-sig)
+
+(defn- type-sig
+  "A C type's text for rec-sig: a record by its tag or its content, never its key."
+  [t]
+  (let [t (ct t)]
+    (case (:k t)
+      :ptr (str "*" (type-sig (:to t)))
+      :array (str "[" (:n t) "]" (type-sig (:of t)))
+      ;; (a tag, else the content: an untagged record names no other, its anonymous members' names its container's)
+      (:struct :union) (let [[_ rec] (rec-of t)] (str (name (:k t)) " " (cond (:tag rec) (:tag rec) rec (rec-sig rec) :else "?")))
+      :enum (let [[_ rec] (rec-of t)] (str "enum " (or (:tag rec) (pr-str (sort (keys (:consts rec)))))))
+      :fn (str "fn(" (str/join "," (map type-sig (va-proto t))) ")" (type-sig (:ret t)))
+      (if (map? t) (name (:k t)) (str t)))))
+
+(defn- rec-sig
+  "An untagged record's content as text (its kind, then each member's name, type and width), whose digest names it."
+  [rec]
+  (str (name (:kind rec)) "{" (str/join ";" (for [m (:members rec)] (str (:name m) ":" (type-sig (:t m)) (when (:bits m) (str ":" (:bits m)))))) "}"))
+
 (defn- struct-base
-  "A record's name before Rust's spelling: its tag, an anonymous member's type its container's name and field
-  (`outer__anon_0`, nested `outer__anon_0__anon_1`: from the C definition alone, the same in every unit; 816's review, L6),
-  else anonK."
+  "A record's name before Rust's spelling, from the C definition alone, the same in every unit that defines it (816's review,
+  L6; K3-S1's TUs share their headers' types): its tag; else the typedef naming it (`typedef struct {..} T` is T); else a
+  member's type its container's name and field (`outer__anon_0`, nested `outer__anon_0__anon_1`, a named member's
+  `dev__pos`); else (an untagged record no typedef or member holds: `struct {..} x;`, a cast's) anon_ and 8 hex digits of its
+  content's hash (rec-sig), never the checker's key, which counts the records the unit read before."
   [k rec]
   (or (some-> (:tag rec) str)
+      ;; C2R_FAULT tu-key-name: the checker's key's name (anonK), as before L6
+      (when (fault? "tu-key-name") (str "anon" k))
+      (get (:tdnames *p*) k)
       (when-let [[k0 f] (anon-parent k)]
         (str (or (some-> (get @(:snames *p*) k0) str (str/replace #"^r#" "")) (struct-base k0 (get (:recs *p*) k0))) f))
-      (str "anon" k)))
+      (format "anon_%08x" (bit-and (long (hash (rec-sig rec))) 0xffffffff))))
+
+(defn- c-sig
+  "Record k's C content, independent of every name c2r gives (K3-S1's names judge): a tag, else its kind and members, a
+  member's record by its own c-sig."
+  [k]
+  (let [rec (get (:recs *p*) k)
+        ts (fn ts [t] (let [t (ct t)]
+                        (case (:k t)
+                          :ptr (str "*" (let [to (ct (:to t))] (if (#{:struct :union} (:k to)) (str (name (:k to)) " " (or (:tag (second (rec-of to))) "?")) (ts to))))
+                          :array (str "[" (:n t) "]" (ts (:of t)))
+                          (:struct :union) (let [[k2] (rec-of t)] (c-sig k2))
+                          (if (map? t) (name (:k t)) (str t)))))]
+    (if (:tag rec)
+      (str (name (:kind rec)) " " (:tag rec))
+      (str (name (:kind rec)) "{" (str/join ";" (for [m (:members rec)] (str (when-not (:anon m) (:name m)) ":" (ts (:t m)) (when (:bits m) (str ":" (:bits m)))))) "}"))))
 
 (defn- struct-name!
   "A struct's Rust name (struct-base's), registered for its definition (§15.3)."
@@ -1116,14 +1159,19 @@
                     (case (:kind e)
                       :obj (let [nm (:name e) v (get (:vars *p*) nm)]
                              (when-not (or (:file-scope e) (extern-obj? e)) (machine! :static (str "the block-scope static " nm)))
+                             (let [t (ct (or (:t e) (:c.type (attrs op))))
+                                   ;; K3-S1: an extern array of no size (`extern T a[];`, another unit's) a [T; 0], indexed through
+                                   ;; its address as a flexible member is (place.index)
+                                   r0 (when (and (not v) (= :array (:k t)) (not (and (integer? (:n t)) (pos? (long (:n t))))) (not (:vla t)))
+                                        [:array (rtype (:of t)) 0])]
                              (when-not v
-                               (let [t (or (:t e) (:c.type (attrs op)))]
-                                 (swap! (:externs *p*) assoc nm {:static (rtype t)})))
+                               (swap! (:externs *p*) assoc nm {:static (or r0 (rtype t))}))
                              (when v (swap! (:statics *p*) conj nm))
                              (if (or (not v) (contains? (:smut *p*) nm))
                                (let [y (or (get (:rname *p*) nm) (symbol nm))]
-                                 {:p (list '* (list '&raw 'mut y)) :sbase y :t (:c.type (attrs op)) :static nm :unsafe true :smut true})
-                               {:p (get (:rname *p*) nm) :t (:c.type (attrs op)) :static nm}))
+                                 (cond-> {:p (list '* (list '&raw 'mut y)) :sbase y :t (:c.type (attrs op)) :static nm :unsafe true :smut true}
+                                   r0 (assoc :r r0)))
+                               {:p (get (:rname *p*) nm) :t (:c.type (attrs op)) :static nm})))
                       :fn (let [nm (:name e)
                                 ft (ct (or (:t e) (:c.type (attrs op))))
                                 own (contains? (:defined *p*) nm)]
@@ -1756,9 +1804,12 @@
         (swap! *f* assoc :alloca true)
         {:e (list 'as (list (rt! "alloca") (:e n)) (ty-form t)) :t t :fx true})
       ("__builtin_abort" "__builtin_trap" "__builtin_unreachable")
+      (if (= :module (:shape *p*))
+        ;; K3-S1's kernel profile (kernel-profile): no libc abort, the crate's panic handler
+        {:e '(panic!) :t 'unit :fx true :void true}
       (do (swap! (:externs *p*) assoc "abort" {:t {:k :fn :params [] :ret {:k :void}} :noreturn true})
           (swap! *f* update :unsafe inc)
-          {:e (list 'unsafe (list 'abort)) :t 'unit :fx true :void true})
+          {:e (list 'unsafe (list 'abort)) :t 'unit :fx true :void true}))
       ("__builtin_add_overflow" "__builtin_sub_overflow" "__builtin_mul_overflow") (overflow-value b args)
       ;; §15.3's variadics: va_start the definition's `...` cloned into the va_list, va_copy the source's clone (its read),
       ;; va_end nothing (VaList's drop is va_end)
@@ -3161,6 +3212,14 @@
                                             (= :void (:k (ct r))) []
                                             :else ['-> (ext-type r)])))))))]))
 
+(defn- link-forms
+  "The extern block of the names declared and not defined, but for those link imports (K3-S1's judge, translate-pair: another
+  unit's definition, used by its path in the crate, :from's)."
+  [externs link]
+  (let [im (filter #(contains? externs %) (sort (:imports link)))]
+    (concat (extern-forms (apply dissoc externs im))
+            (for [n im] (list 'rs/use (symbol (str (:from link)) (str (rust-name n))))))))
+
 (defn- fn-refs
   "The functions a function names by address (a place.ref of a function not called), none under sizeof's or alignof's
   unevaluated operand (a core.query: 777's L1)."
@@ -3182,7 +3241,7 @@
 (defn- reachable
   "The functions main reaches by direct calls (the census's callees), by address, and through the file-scope objects they
   name, an object's initializer naming functions and objects (a command table's: 777's M3), in the unit's order."
-  [fns facts tus]
+  [fns facts tus & [roots]]
   (let [vops (for [t tus [o] (#'census/walk t) :when (= "unit.var" (oname o))] o)
         edges (merge-with into
                           (into {} (for [f facts] [[:f (:name f)] (set (map #(vector :f %) (:callees f)))]))
@@ -3192,7 +3251,7 @@
                                  (for [o vops :let [n (get-in (attrs o) [:c.sub [1] :name])] :when n]
                                    {[:v n] (into (set (map #(vector :f %) (fn-refs o))) (map #(vector :v %) (obj-refs o)))})))
         defined (set (map :name fns))]
-    (loop [seen #{} todo [[:f "main"]]]
+    (loop [seen #{} todo (or roots [[:f "main"]])]
       (if-let [[k n :as x] (first todo)]
         (if (or (seen x) (and (= :f k) (not (defined n)))) (recur seen (rest todo))
             (recur (conj seen x) (concat (rest todo) (get edges x))))
@@ -3222,6 +3281,15 @@
   (let [forms (:forms unit)
         raw (into {} (for [[_ o] (k/all-ops forms) :when (= "type.layout" (oname o)) :let [a (attrs o)]] [(:c.key a) (:c.rec a)]))
         recs (into {} (for [[k r] raw] [k (anon-names r raw)]))
+        ;; L6: an untagged record's typedef, the first in the unit's order (struct-base)
+        tdnames (reduce (fn [m o] (let [a (attrs o) t (ct (un (get-in a [:c.sub [1] :t])))
+                                        r (:rec t) f (un (:c.form a))
+                                        n (or (get-in a [:c.sub [1] :name]) (when (and (seq? f) (symbol? (un (second f)))) (str (un (second f)))))]
+                                    (if (and (#{:struct :union} (:k t)) (seq? r) (= 'd/rec (first r)) n
+                                             (not (:tag (get raw (second r)))) (not (contains? m (second r))))
+                                      (assoc m (second r) (str n))
+                                      m)))
+                        {} (for [[_ o] (k/all-ops forms) :when (= "type.typedef" (oname o))] o))
         tus (filter #(and (k/op? %) (= "unit.tu" (oname %))) forms)
         fns (vec (for [t tus [_ o] (k/all-ops [t]) :when (= "unit.defn" (oname o))] (fn-info o)))
         ;; the file-scope objects the unit defines (an extern declaration of none is libc's data)
@@ -3229,7 +3297,7 @@
         vars (into {} (for [[nm os] (group-by #(get-in (attrs %) [:c.sub [1] :name]) vs)
                             :when (some #(or (seq (regions %)) (not (get-in (attrs %) [:c.sub [1] :m :extern]))) os)]
                         [nm os]))]
-    {:recs recs :fns fns :vars vars :tus tus}))
+    {:recs recs :fns fns :vars vars :tus tus :tdnames tdnames}))
 
 (defn- count-raw [forms]
   (count (filter #(and (seq? %) (#{'*const '*mut} (first %))) (tree-seq coll? seq forms))))
@@ -3331,7 +3399,10 @@
                (init-value t r nil))]
     ;; a static mut when written or its address let out, or when it holds a pointer (a Rust static must be Sync)
     (if (or (contains? (:smut *p*) nm) (has-ptr? r))
-      (list 'rs/static 'mut (get (:rname *p*) nm) (ty-form r) init)
+      (if (contains? (:ext-vars *p*) nm)
+        ;; K3-S1: a TU's external object, its C symbol, static mut (another unit may write it)
+        (list :items (list 'rs/attr 'unsafe 'no_mangle) (list 'rs/pub 'static 'mut (get (:rname *p*) nm) (ty-form r) init))
+        (list 'rs/static 'mut (get (:rname *p*) nm) (ty-form r) init))
       (list 'rs/static (get (:rname *p*) nm) (ty-form r) init))))
 
 (def ^:private rt-ints '[i8 u8 i16 u16 i32 u32 i64 u64])
@@ -3356,13 +3427,28 @@
         (list 'pub 'fn (symbol h) ['x 'f64] '-> t
               (list 'if (list '|| '(!= x x) (list '>= 'x lim) (list '< 'x (- lim))) (mn t) (list 'else (list 'as 'x t))))))))
 
+(defn- kernel-profile
+  "K3-S1: c2r_rt's kernel profile, a TU module's (no libc: raise and abort do not exist): a fault C as ci runs it signals
+  (SIGFPE, SIGSEGV) is a panic, the crate's handler's (the demo's, which calls the kernel's panic(); the hosted harness's,
+  abort); alloca's and a variable length array's heap are not (-Wvla; their helpers refused)."
+  [x]
+  (walk/prewalk #(cond (and (seq? %) (= 'unsafe (first %)) (= '(abort) (last %)) (every? (fn [y] (and (seq? y) ('#{raise abort} (first y)))) (rest %)))
+                       '(panic!)
+                       (= '(abort) %) '(panic!)
+                       :else %)
+                x))
+
 (defn- rt-module [hs]
   (when (seq hs)
-    (let [hs (sort (into (set hs) (for [h hs :let [[_ t] (re-matches #"f2i_(u32|u64)" h)] :when t] "f2i_i64")))]
-      [(apply list 'rs/mod 'c2r_rt
+    (when (and (= :module (:shape *p*)) (some #{"alloca" "vla" "vla_keep" "vla_free"} hs))
+      (machine! :vla "the kernel profile's heap (alloca, a variable length array)"))
+    (let [hs (sort (into (set hs) (for [h hs :let [[_ t] (re-matches #"f2i_(u32|u64)" h)] :when t] "f2i_i64")))
+          kp (if (= :module (:shape *p*)) kernel-profile identity)]
+      [((fn [hs kp] (kp hs)) (apply list 'rs/mod 'c2r_rt
               (concat
-               [(apply list (concat '(unsafe extern "C" (fn raise [_ i32] -> i32) (fn abort [] -> !))
-                                    (when (some #{"alloca" "vla" "vla_keep" "vla_free"} hs) ['(fn malloc [_ usize] -> (*mut u8)) '(fn free [_ (*mut u8)])])))]
+               (when-not (= :module (:shape *p*))
+                [(apply list (concat '(unsafe extern "C" (fn raise [_ i32] -> i32) (fn abort [] -> !))
+                                    (when (some #{"alloca" "vla" "vla_keep" "vla_free"} hs) ['(fn malloc [_ usize] -> (*mut u8)) '(fn free [_ (*mut u8)])])))])
                ;; alloca's blocks (queue 767): a list through each block's first word, newest first, its head a static
                (when (some #{"alloca"} hs) [(list 'static 'mut 'ALLOCA '(*mut u8) (null-form {:ptr 'u8}))])
                (for [h hs]
@@ -3426,7 +3512,8 @@
                    "f2i_u64" '(pub fn f2i_u64 [x f64] -> u64
                                 (if (>= x 9.223372036854776E18) (bit-xor (as (f2i_i64 (- x 9.223372036854776E18)) u64) (:lit 9223372036854775808 u64))
                                   (else (as (f2i_i64 x) u64))))
-                   (rt-helper h)))))])))
+                   (rt-helper h)))))
+       kp)])))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; GNU's nested functions (§15.3, queue 753): a nested function is a function of the module; an object of an enclosing function
@@ -3573,13 +3660,20 @@
 (defn translate-program
   "A raised unit's Rust file: {:forms :ok bool :rungs {name :S|:V|:U|:D|:refused} :why {name [class why]} :census {name rung}
   :reached [names] :unsafe N :raw N}."
-  [unit id uchar & [no-builtin]]
-  (let [{:keys [recs fns vars tus]} (units-of unit)
+  [unit id uchar & [no-builtin shape link]]
+  (let [{:keys [recs fns vars tus tdnames]} (units-of unit)
         c (census/census unit)
         facts (:functions c)
         crung (into {} (for [f facts] [(:name f) f]))
         all-fns fns
-        fns (reachable fns facts tus)
+        ;; K3-S1 (K3-D1 (a)): the TU shape (shape :crate, a crate's root; :module, a module of another's crate): its roots its
+        ;; definitions of external linkage (main's too, when it has one), each printed under its C name (no_mangle), its objects
+        ;; static mut (another unit may write them), the names it declares and does not define extern
+        ext-vars (if shape (set (for [[nm os] vars :when (some #(= :x (get-in (attrs %) [:c.sub [1] :linkage])) os)] nm)) #{})
+        ;; (C2R_FAULT tu-roots: its external objects no roots, printed only when a function of its own reads one)
+        ext-vars (if (fault? "tu-roots") (set (filter #(some (fn [f] (contains? (obj-refs (:op f)) %)) fns) ext-vars)) ext-vars)
+        ext-fns (if shape (set (for [f all-fns :when (= :x (:linkage f))] (:name f))) #{})
+        fns (reachable fns facts tus (when shape (vec (concat [[:f "main"]] (map #(vector :f %) (sort ext-fns)) (map #(vector :v %) (sort ext-vars))))))
         defined (set (map :name all-fns))
         rname (into {} (for [n (concat defined (keys vars))] [n (if (= n "main") 'main (rust-name n))]))
         ;; GNU's nested functions (§15.3): their captured objects statics of the module, each named by its owner
@@ -3634,10 +3728,10 @@
                                        y (loop [b base] (if (contains? @used b) (recur (str b "_")) b))]]
                              (do (swap! used conj y) [(first (results o)) (symbol y)]))))
         externs (atom {})
-        statics (atom [])
+        statics (atom (vec (sort ext-vars)))
         rt (atom #{})]
-    (binding [*p* {:recs recs :uchar uchar :no-builtin no-builtin :defined defined :rname rname :externs externs :vars vars :statics statics :rt rt
-                   :snames (atom {}) :smembers (atom {}) :smut (static-muts unit) :taken (atom #{}) :bstatics (atom []) :strs (atom [])
+    (binding [*p* {:recs recs :tdnames tdnames :shape shape :ext-vars ext-vars :uchar uchar :no-builtin no-builtin :defined defined :rname rname :externs externs :vars vars :statics statics :rt rt
+                   :snames (atom {}) :smembers (atom {}) :smut (into (static-muts unit) ext-vars) :taken (atom #{}) :bstatics (atom []) :strs (atom [])
                    :sbits (atom {}) :saligns (atom {}) :spacked (atom {}) :vtypes (atom {}) :vops (atom {})
                    :va-names (va-names unit)
                    :ftop (:ftop nf) :fcaps fcaps :fbad (:fbad nf) :ndup ndup :fesc fesc :bsnames bsnames}]
@@ -3672,7 +3766,8 @@
                           (let [nms (remove seen (distinct @statics))]
                             (if (empty? nms)
                               done
-                              (recur (into done (for [nm nms] (static-form nm (get vars nm)))) (into seen nms)))))
+                              (recur (into done (mapcat (fn [nm] (let [x (static-form nm (get vars nm))] (if (= :items (first x)) (rest x) [x]))) nms))
+                                     (into seen nms)))))
                         (catch arbace.lang.ExceptionInfo e
                           (if (:c2r/machine (ex-data e)) {:static-why (.getMessage e)} (throw e))))
             ;; V: an unsafe block of its own, or a callee of V (the fixpoint over the call graph, §15.2)
@@ -3687,14 +3782,19 @@
             items (into {} (for [[n r] printed]
                              (let [tail (resolve-calls (:tail r) #(contains? v-set (some (fn [[cn rn]] (when (= rn %) cn)) rname)))
                                    v? (contains? v-set n)
+                                   ext? (and (contains? ext-fns n) (not (:main r)))
+                                   _ (when (and ext? (not= n (str/replace (str (:fname r)) #"^r#" "")))
+                                       (throw (ex-info (str "c2r: the external function " n " renamed " (:fname r)) {})))
                                    head (cond
                                           (:main r) (if v? ['rs/pub 'unsafe 'extern "C" 'fn 'main] ['rs/pub 'extern "C" 'fn 'main])
+                                          ;; K3-S1: a TU's external function, its C symbol
+                                          ext? (if v? ['rs/pub 'unsafe 'extern "C" 'fn (:fname r)] ['rs/pub 'extern "C" 'fn (:fname r)])
                                           (contains? @(:taken *p*) n) ['rs/unsafe 'extern "C" 'fn (:fname r)]
                                           (contains? vdefs n) ['rs/unsafe 'extern "C" 'fn (:fname r)]
                                           v? ['rs/unsafe 'fn (:fname r)]
                                           :else ['rs/fn (:fname r)])
                                    item (apply list (concat head [(:ps r)] tail))]
-                               [n (if (:main r) [(list 'rs/attr 'unsafe 'no_mangle) item] [item])])))
+                               [n (if (or (:main r) ext?) [(list 'rs/attr 'unsafe 'no_mangle) item] [item])])))
             ;; U: census's P1, an object escaping as &raw mut; V: an unsafe fn; S: safe
             u? (fn [n] (seq (remove #{:union-object :union-value} (:p2 (crung n)))))
             rungs (into {} (for [[f r] results]
@@ -3705,22 +3805,26 @@
             _ (doseq [[f r] results :when (and (= :S (get rungs (:name f))) (seq (:union-member r)))]
                 (throw (ex-info (str "c2r: a union's member " (pr-str (first (:union-member r))) " in the safe fn " (:name f)) {:c2r/union-check (:name f)})))
             ;; the structs used, their members' types registering more (a pointer to another struct), to a fixpoint
+            shared? (fn [k] (and (:structs link) (= (get (:structs link) (c-sig k)) (str (get @(:snames *p*) k)))))
             tforms (try (loop [done #{}]
                           (let [ks (remove done (keys @(:snames *p*)))]
                             (if (seq ks) (do (run! struct-members ks) (recur (into done ks)))
-                                (vec (mapcat (fn [k] [(if-let [al (get @(:saligns *p*) k)] (list 'rs/attr 'repr 'C (list 'align al))
+                                (vec (mapcat (fn [k] (if (shared? k)
+                                                       ;; K3-S1's judge (translate-pair): a type both units define, the root's
+                                                       [(list 'rs/use (symbol (str (:from link)) (str (get @(:snames *p*) k))))]
+                                                       [(if-let [al (get @(:saligns *p*) k)] (list 'rs/attr 'repr 'C (list 'align al))
                                                         (if-let [pk (get @(:spacked *p*) k)] (list 'rs/attr 'repr 'C (list 'packed pk)) (list 'rs/attr 'repr 'C)))
                                                       (list 'rs/attr 'derive 'Clone 'Copy)
                                                       (list (if (= :union (:kind (get recs k))) 'rs/union 'rs/struct) (get @(:snames *p*) k)
                                                             (apply list :braces (mapcat (fn [{:keys [f r]}] [(keyword (str f)) (ty-form r)]) (struct-members k))))
-                                                      (layout-assert k)])
+                                                      (layout-assert k)]))
                                              (sort (keys @(:snames *p*))))))))
                         (catch arbace.lang.ExceptionInfo e
                           (if (:c2r/machine (ex-data e)) {:struct-why (.getMessage e)} (throw e))))
             ;; the bit-fields' accessors, by struct then member in the record's order
             aforms (if (vector? tforms)
                      (vec (for [k (sort (keys @(:sbits *p*)))
-                                :when (contains? @(:snames *p*) k)
+                                :when (and (contains? @(:snames *p*) k) (not (shared? k)))
                                 m (:members (get recs k))
                                 :let [b (get-in @(:sbits *p*) [k (:name m)])]
                                 :when b
@@ -3741,18 +3845,24 @@
                                      [(:name f) [(or (:class r) (str (name (:rung r)) (when (:not-yet r) ", not yet"))) (:why r)]]))
             why (if (map? sforms) (assoc why "(statics)" ["S, not yet" (:static-why sforms)]) why)
             why (if (map? tforms) (assoc why "(structs)" ["S, not yet" (:struct-why tforms)]) why)
-            ok (and (seq fns) (empty? why) (some #(= "main" (:name %)) fns))
-            _ (when-not (contains? @externs "abort")
+            ok (and (seq fns) (empty? why) (or shape (some #(= "main" (:name %)) fns)))
+            ;; abort: the panic handler's (a module's crate has its own)
+            _ (when-not (or (= :module shape) (contains? @externs "abort"))
                 (swap! externs assoc "abort" {:t {:k :fn :params [] :ret {:k :void}} :noreturn true}))
             fn-forms (vec (concat (mapcat (fn [f] (when-not (= "main" (:name f)) (items (:name f)))) fns)
                                   (items "main")))
             forms (when ok
                     (vec (concat
+                          (when (= :module shape)
+                            ;; K3-S1: a TU as a module, its crate's root another's (the hosted harness's, K3-D2; the kernel's)
+                            (concat (link-forms @externs link) (rt-module @rt) (vector-items) tforms aforms strforms sforms bforms fn-forms))
+                          (when-not (= :module shape)
+                           (concat
                           [(list 'ns (symbol (str "rs.main." id)) (list :require ['arbace.rust :as 'rs]))
                            (list 'rs/file :path (str id ".rs") :crate (symbol id) :edition 2024 :positions :lines)
                            (list 'rs/attr! 'no_std)
                            (list 'rs/attr! 'no_main)]
-                          (extern-forms @externs)
+                          (link-forms @externs link)
                           [(list 'rs/attr 'panic_handler)
                            (list 'rs/fn 'c2r_panic ['_ (list '& 'core.panic/PanicInfo)] '-> '! (list 'unsafe (list 'abort)))]
                           (rt-module @rt)
@@ -3762,8 +3872,11 @@
                           strforms
                           sforms
                           bforms
-                          fn-forms)))]
+                          fn-forms)))))]
         {:forms forms :ok (boolean ok)
+         ;; K3-S1: the records printed, by their C content (c-sig), for the names judge of a program of two units
+         :snames (into {} (for [[k nm] @(:snames *p*)] [(c-sig k) (str nm)]))
+         :exports (into ext-vars (filter printed ext-fns))
          :rungs rungs :why why :vset v-set
          :census (into {} (for [f fns] [(:name f) (:rung (crung (:name f)))]))
          :reached (mapv :name fns)
@@ -3816,6 +3929,43 @@
 
 (defn- clean [s] (str/replace (str s) #"[\t\n\r]" " "))
 
+(defn translate-pair
+  "K3-S1 (K3-D2 (a)): a TU (the kernel's shape: no main, its external definitions under their C names, what it does not define
+  extern) and its hosted harness (X.main.c beside X.c: main, the externs the TU names defined, its calls of the TU's functions
+  through their declarations), each raised alone and printed in the TU shape, one crate: the harness's the root, the TU's the
+  module `tu` with the kernel profile of c2r_rt, linked by symbol as ci links the two units. translate-program's result, the
+  TU's functions named tu/NAME; :names-bad the records both units define (the same C content, c-sig) printed under different
+  names (the names judge: a TU's types named as in every other)."
+  [tu-unit harness-unit id uchar no-builtin]
+  (let [;; each unit's external definitions, as the other's imports (the crate links them by path: rust-front's codegen does not
+        ;; join a foreign declaration to the crate's own definition of its symbol)
+        exports (fn [u] (let [{:keys [fns vars]} (units-of u)]
+                          (into (set (for [f fns :when (= :x (:linkage f))] (:name f)))
+                                (for [[nm os] vars :when (some #(= :x (get-in (attrs %) [:c.sub [1] :linkage])) os)] nm))))
+        r2 (translate-program harness-unit id uchar no-builtin :crate {:imports (exports tu-unit) :from 'tu})
+        r1 (translate-program tu-unit id uchar no-builtin :module {:imports (exports harness-unit) :from 'super :structs (:snames r2)})
+        pre (fn [m] (into {} (for [[k v] m] [(str "tu/" k) v])))
+        bad (vec (for [[sig nm] (:snames r1) :let [nm2 (get (:snames r2) sig)] :when (and nm2 (not= nm nm2))] [sig nm nm2]))
+        ;; the TU as the kernel's crate holds it: its extern block whole, its types its own (printed and round-tripped beside)
+        rk (translate-program tu-unit id uchar no-builtin :module)
+        unq (fn [fs] (for [f fs]
+                       (if (and (seq? f) (symbol? (first f)) (= "rs" (namespace (first f))))
+                         (let [h (name (first f))]
+                           ;; an attribute unqualified a keyword (:attr)
+                           (apply list (if (#{"attr" "attr!" "doc" "doc!"} h) (keyword h) (symbol h)) (rest f)))
+                         f)))]
+    {:forms (when (and (:ok r1) (:ok r2))
+              ;; a module's items unqualified (the printer's: rs/ only on a file's top level)
+              (conj (:forms r2) (apply list 'rs/mod 'tu (unq (:forms r1)))))
+     :tu-forms (when (:ok rk) [(apply list 'rs/mod 'tu (unq (:forms rk)))])
+     :ok (boolean (and (:ok r1) (:ok r2)))
+     :rungs (merge (pre (:rungs r1)) (:rungs r2)) :why (merge (pre (:why r1)) (:why r2))
+     :vset (into (set (map #(str "tu/" %) (:vset r1))) (:vset r2))
+     :census (merge (pre (:census r1)) (:census r2))
+     :reached (vec (concat (map #(str "tu/" %) (:reached r1)) (:reached r2)))
+     :unsafe (+ (long (:unsafe r1 0)) (long (:unsafe r2 0))) :raw (+ (long (:raw r1 0)) (long (:raw r2 0)))
+     :names-bad bad}))
+
 (defn -main [& args]
   (case (first args)
     "sample"
@@ -3842,11 +3992,18 @@
                                  nob (boolean (some #{"-fno-builtin" "-ffreestanding"} opts))
                                  t0 (System/currentTimeMillis)
                                  row (try
-                                       (let [tu (cs/read-tu h opts base rdn)]
+                                       (let [tu (cs/read-tu h opts base rdn)
+                                             ;; K3-S1: X.c with X.main.c beside it, a TU and its hosted harness (translate-pair)
+                                             hn (str/replace rdn #"\.c$" ".main.c")
+                                             tu2 (when (and (not= hn rdn) (.exists (java.io.File. (str base "/" hn)))) (cs/read-tu h opts base hn))
+                                             tu (if (and tu2 (not= :ok (:status tu2))) tu2 tu)]
                                          ;; ID N STATUS S V TOTAL UNSAFE RAW DET RT CENSUS RUNGS GAPS DETAIL
                                          (if (not= :ok (:status tu))
                                            [(name (:status tu)) "-" "-" "-" "-" "-" "-" "-" "-" "-" "-" (:message tu)]
-                                           (let [tr #(binding [*wrap* wrap] (translate-program (cs/raise [tu] "prog") n uchar nob))
+                                           (let [tr #(binding [*wrap* wrap]
+                                                       (if tu2
+                                                         (translate-pair (cs/raise [tu] "prog") (cs/raise [tu2] "prog") n uchar nob)
+                                                         (translate-program (cs/raise [tu] "prog") n uchar nob)))
                                                  r (tr)
                                                  reached (:reached r)
                                                  ;; the functions printed: S or V, not among the others' causes
@@ -3865,13 +4022,19 @@
                                                      text2 (rust-text (:forms (tr)))
                                                      f (str out "/rs/" n ".rs")
                                                      rt (round-trip text f root)
+                                                     ;; K3-S1: the TU as the kernel's crate holds it, its own file beside (pN.tu.rs)
+                                                     rt (if-let [tf (:tu-forms r)]
+                                                          (let [rt2 (round-trip (rust-text tf) (str out "/rs/" n ".tu.rs") root)] (if (= :same rt) rt2 rt))
+                                                          rt)
                                                      d (java.io.File. (str out "/" n))
                                                      g (gaps text)]
                                                  (.mkdirs d)
-                                                 (spit (java.io.File. d "c.nodes") (link-text lib [(:unit tu)]))
+                                                 (spit (java.io.File. d "c.nodes") (link-text lib (if tu2 [(:unit tu) (:unit tu2)] [(:unit tu)])))
                                                  (spit f text)
                                                  ["ok" (get sv :S 0) (get sv :V 0) (count reached) (:unsafe r) (:raw r)
-                                                  (if (= text text2) "same" "differs")
+                                                  (cond (not= text text2) "differs"
+                                                        (seq (:names-bad r)) (str "names " (pr-str (first (:names-bad r))))
+                                                        :else "same")
                                                   (if (= :same rt) "same" (str (name (first rt)) " " (second rt)))
                                                   census rr (if (seq g) (str/join "," g) "-")
                                                   (str "functions: " (str/join " " (for [x reached] (str x ":" (name (get (:rungs r) x))))))])))))

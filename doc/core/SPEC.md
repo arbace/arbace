@@ -1619,6 +1619,15 @@ check time.
 - **A runtime module printed into the crate, `c2r_rt`**, in Rust source, no crate dependency: the few helpers where C as ci
   runs it and Rust differ (§15.3): integer division and remainder, float to integer, the null function pointer call, a
   bit-field's store. It grows only by rule, each helper with its probe (§15.5's harness).
+- **The TU shape (K3-S1, K3-D1 (a), queue 817)**, the second program shape beside the hosted one: a translation unit as the
+  kernel holds it, no `main` needed. Its roots are its definitions of external linkage (and `main` when it has one), each
+  printed under its C name, `#[unsafe(no_mangle)] pub` (`unsafe extern "C" fn`, or `extern "C" fn` when safe); its external
+  objects are `#[unsafe(no_mangle)] pub static mut` (another unit may write one); the names it declares and does not define
+  are its `unsafe extern "C"` block (an object `static mut`, an array of no size `[T; 0]`, indexed through its address as a
+  flexible member is). Its `c2r_rt` is the **kernel profile**: no libc, so what C as ci runs it signals (SIGFPE, SIGSEGV) and
+  `__builtin_trap`/`__builtin_abort` are `panic!()`, the crate's handler (the demo's, which calls the kernel's `panic()`); an
+  `alloca` or a variable length array needs a heap the profile has not (refused, `c2r-vla`; the kernel builds with `-Wvla`).
+  A TU is printed as a module (`mod tu`) of its crate's root, which holds the crate's attributes and panic handler.
 
 ### 15.2 The tiers and the ladder
 
@@ -1734,8 +1743,8 @@ no hoisting into statements as Go needs.
 - **Anonymous members** (C11 6.7.2.1 p13; K3-S3, queue 816): a struct or union member of no name is a field `__anon_N` (N in
   order, past every name C can write for a member of the record, its anonymous members' members' too) of the anonymous type's
   own `#[repr(C)]` struct or union, named by its container and field (`outer__anon_0`, nested `outer__anon_0__anon_1`: from
-  the C definition alone, the same in every unit; an untagged record no member holds is still `anonK`, K the checker's key,
-  and a typedef's name for it is K3-S1's); a member of it is reached by its path, `s.__anon_0.__anon_1.y`, found from the
+  the C definition alone, the same in every unit; an untagged record a named member holds `dev__pos`, one no member holds its
+  typedef's name, else `anon_` and its content's hash: §15.12's L6); a member of it is reached by its path, `s.__anon_0.__anon_1.y`, found from the
   checker's resolution of the name; a union on the way, the record the path starts in included, makes the access unsafe, and
   c2r checks that against the C records (`c-union-member`: a safe fn touching a union's member is c2r's error, Rust's E0133,
   which rust-front does not check); a bit-field inside is its struct's run with its accessors. In an initializer the anonymous member is the
@@ -2474,3 +2483,35 @@ the same others), no other row moving. The review's fixes (reports/816-review.md
 unsafe (H1), checked by c2r against the C records; generated names past every name reachable (M1); anonymous types named by
 their container (L6); c2r-anon.c's rows for each, and the control anon-union-sibling (a member of a union's later anonymous
 struct resolved through the first: refused by the run judge).
+
+**D1, D2 and L6's rest, as built (queue 817; built as recommended, not ruled beyond K3-D1..D8):**
+- **L6's rest:** an untagged record takes the name of the typedef naming it (`typedef struct {..} T` is `T`, its anonymous
+  members' types `T__anon_0`); one a named member holds its container's and the member's (`struct {..} pos;` in `dev`:
+  `dev__pos`); one no typedef or member holds (`struct {..} x;`, a cast's) takes `anon_` and 8 hex digits of a
+  hash of its C content (kind, members' names, types and widths, a member's record by its own name): mechanical, the same in
+  every unit, never the checker's key. Chosen over the declarator's name, which a record of several declarators (or none, a
+  cast's) does not have once.
+- **D1 (a):** the TU shape, §15.1's bullet.
+- **D2 (a), the judge of the shape:** a TU fixture `X.c` with a hosted harness `X.main.c` beside it (main, the objects and
+  functions the TU declares and does not define, its calls of the TU's functions through their declarations). ci runs the two
+  units linked (`link-text` of both); c2r prints each in the TU shape, the harness the crate's root and the TU its module `tu`,
+  and §15.5's route runs the crate against ci's run. **The judge's crate links the units by path, not by symbol:** a name one
+  unit declares and the other defines is the other's item by `use` (`use tu::tu_sum;`, `use super::table;`), and a type both
+  define (the same C content: the names judge below) is the root's, because rust-front's codegen neither joins a foreign
+  declaration to the crate's own definition of its symbol (the first one met is kept: a `static mut` the harness defines
+  under `no_mangle` is declared external and reads as address 0) nor emits a `no_mangle` static reached only through another
+  unit's declaration (rustc's collector roots it). That is rust-front's, for main's queue; the TU as the kernel holds it, its
+  extern block whole and its types its own, is printed beside (`pN.tu.rs`), round-tripped by repr/rust, and compiled only by
+  rustc in the oracle tier.
+- **The names judge:** a record both units define with the same C content (c-sig: tag, or kind and members, nested records by
+  their content) is printed under the same Rust name in both, else the row's print judge refuses it (`det=names ...`).
+- **Fixtures** (test/core/kernel, each with its `.main.c`): c2r-tu-array.c (an extern array of no size, an extern object, a
+  typedef'd struct the harness shares after a struct of its own, so the checker's keys differ), c2r-tu-initcall.c (an
+  external array of function pointers the harness walks to its null, static functions reached only through it, a static of a
+  function pointer), c2r-tu-object.c (an extern struct object read and written, the TU's external object the harness writes,
+  a division through the kernel profile). **Controls:** tu-roots (its external objects no roots: the TU's table of
+  function pointers unprinted, the front refuses the harness's use) and tu-key-name (the checker's key's name, L6's before:
+  the print judge's names). The `[T; 0]` of an extern array is in the TU as the kernel holds it, which the judge's crate
+  replaces by the definition's path: no run reaches it at check time (the round trip prints it; rustc's the oracle tier's).
+- **Left of S1:** the attributes of K3-BRIEF §4 (`section`, `used`, `weak`, `alias`, `noreturn`, the inline ones); the TU as a
+  crate of its own with the demo's panic handler (today the TU is a module, its crate's root another's).
