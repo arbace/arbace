@@ -654,7 +654,7 @@ gives `.a.c` 2, `{ [1][2] = 3, 4 }` gives `[1][3]` 4, and past the subobject's e
 12 }` of `struct { int B; short C[2]; }` fills element 2). The next designator starts again at the braces' level (gcc pops the
 implicit levels). The builder (`fill-list`'s `:path`) and the checker's count of an incomplete array's elements (`init-count`)
 walk the same way; AOT takes the builder's stores. Before, ci went on at the braces' level (`[1].x` 5), so gcc.dg/c99-init-1.c
-aborted. Two choices, carried as recommended, not ruled:
+aborted. Two choices, ruled (the user, 2026-12-19: (a) both, D2 as restated with F2's converse and F3's union exception):
 
 > **Q826-D1. A GNU range followed by a path and more elements** (`{ [0 ... 2].x = 7, 8 }`). (a) The value goes to each element
 > of the range and the elements after go on in the range's last (8 is `[2].y`), as gcc's `process_init_element` keeps the
