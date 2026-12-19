@@ -17,7 +17,7 @@
                          [--no-va-store] [--bits-unsigned] [--no-vla-sp] [--igoto-first] [--x87-trunc] [--wide-nocarry]
                          [--x87-any-mode] [--x87-no-inexact] [--sj-after] [--wdiv-nosign]
                          [--red-zone] [--write-r14] [--agg-off] [--agg-byref] [--agg-short] [--sret-off] [--ret-nocopy]
-                         [--va-skew] [--icall-first] [--ret-step]
+                         [--va-skew] [--icall-first] [--ret-step] [--wide-notop]
                           the unit's code commands emitted into the native image IMAGE for the ISA (arm64 by default: its
                           words, each with its form; amd64: its instructions, each with its offset, bytes, form and the
                           matcher's MCInst text, CR12-A8), the exit tables, the refusals; --without takes kinds out of the
@@ -60,7 +60,8 @@
                           left out (a wrong size), --sret-off the hidden result's address the caller's frame's base, not its
                           temporary's (a wrong place), --ret-nocopy an aggregate
                           return's copy left out, --va-skew the variadic arguments written 8 bytes past their area's start (a
-                          wrong va_list offset), --icall-first a call through a pointer always its first candidate's;
+                          wrong va_list offset), --icall-first a call through a pointer always its first candidate's,
+                          --wide-notop (arm64's) a wide parameter of more than two limbs stored without its top limb;
                           --ret-step (a path's control: the run must stay the evaluator's) an aggregate return's copy in a
                           natively called frame always its step (Go's RetM there, then the native return)
   -main emit-list DIR LIST [--isa arm64|amd64]
@@ -890,11 +891,13 @@
 
 (defn- wide-param
   "A parameter in memory of a wide type (ci's Param of K m, Wide: [:mem OFF TYPE]) the caller's template stores (queue 819,
-  CR12-P36 (b)): [:w OFF TYPE], at most two limbs and of 4, 8 or 16 bytes; else nil."
-  [p]
+  CR12-P36 (b)): [:w OFF TYPE], at most two limbs and of 4, 8 or 16 bytes, or (queue 832) an integer type of more limbs,
+  up to the ISA's max-limbs, its size its limbs' (a _BitInt(256)'s 32 bytes); else nil."
+  [p max-limbs]
   (when (and (= 3 (count p)) (= :mem (first p)) (re-matches #"[suqd][0-9]+" (nm (nth p 2))))
     (let [t (wtype (nth p 2))]
-      (when (and (<= (:limbs t) 2) (#{4 8 16} (:size t)))
+      (when (or (and (<= (:limbs t) 2) (#{4 8 16} (:size t)))
+                (and (< 2 (:limbs t) (inc max-limbs)) (wint? t) (= (:size t) (* 8 (:limbs t)))))
         [:w (lng (second p)) t]))))
 
 (defn- agg-param
@@ -937,7 +940,7 @@
                (not-any? (fn [o] (or (= 'core.va-pack-len (k/op-name o))
                                      (some #{:pack} (:args (:attrs (k/op-opts o))))))
                          ops)
-               (every? (fn [p] (or (and (#{2 3} (count p)) (= :slot (first p))) (wide-param p) (agg-param p))) ps)
+               (every? (fn [p] (or (and (#{2 3} (count p)) (= :slot (first p))) (wide-param p max-limbs) (agg-param p))) ps)
                (<= (fn-wlimbs ops) max-limbs)
                (every? (fn [t] (and t (<= (:limbs t) 2))) wrets)
                (every? (fn [o] (or (not= 'core.return (k/op-name o)) (empty? (:attrs (k/op-opts o))) (agg-ret? o))) ops)
@@ -949,7 +952,7 @@
                (<= (* 8 (+ record-words NI NF (* NW stride))) 1048576))
       {:NI NI :ni (lng (:ni as)) :NF NF :nf (lng (:nf as 0)) :NW NW :wstride stride :frame (lng (:frame as 0)) :rets rets
        :ret-f32 (not (zero? (lng (:ret-f32 as 0)))) :variadic (not (zero? (lng (:variadic as 0))))
-       :params (mapv (fn [p] (or (wide-param p) (agg-param p)
+       :params (mapv (fn [p] (or (wide-param p max-limbs) (agg-param p)
                                  (if (= 3 (count p))
                                    [:f (lng (second p)) (not (zero? (lng (nth p 2))))]
                                    [:i (lng (second p)) false])))
@@ -1116,7 +1119,8 @@
                               *controls* (set (keep {"--red-zone" :red-zone "--write-r14" :write-r14} more))
                               *abi-mutants* (set (keep {"--agg-off" :agg-off "--agg-byref" :agg-byref "--agg-short" :agg-short
                                                         "--sret-off" :sret-off "--ret-nocopy" :ret-nocopy "--va-skew" :va-skew
-                                                        "--icall-first" :icall-first "--ret-step" :ret-step} more))
+                                                        "--icall-first" :icall-first "--ret-step" :ret-step
+                                                        "--wide-notop" :wide-notop} more))
                               *refuse-fns* (set (some-> (opt more "--refuse") (str/split #",")))]
                       (summary (write-image! unit image without)))]
              (println (str "core.kernel native: " st "; " (quot (- (System/nanoTime) t0) 1000000) " ms")))
@@ -1155,5 +1159,5 @@
                   (when (:names st) (println (str "names: " (str/join " " (:names st)))))
                   (flush)
                   (System/exit (if (seq (:unresolved st)) 1 0)))
-    (do (println "usage: arbace.kernel.native emit UNIT IMAGE [--isa arm64|amd64] [--without KIND,...] [--no-poll] [--no-entry-poll] [--no-ncall] [--no-fallback] [--no-regs] [--no-spill] [--no-wsync] [--no-warea] [--f32-fcvt] [--refuse F,...] [--no-ycopy] [--no-va-store] [--bits-unsigned] [--no-vla-sp] [--igoto-first] [--x87-trunc] [--wide-nocarry] [--x87-any-mode] [--x87-no-inexact] [--sj-after] [--wdiv-nosign] [--red-zone] [--write-r14] [--agg-off] [--agg-byref] [--agg-short] [--sret-off] [--ret-nocopy] [--va-skew] [--icall-first] [--ret-step] | emit-list DIR LIST [--isa arm64|amd64] | mutate HOW IMAGE OUT | templates SOURCE IMAGE [--isa arm64|amd64]")
+    (do (println "usage: arbace.kernel.native emit UNIT IMAGE [--isa arm64|amd64] [--without KIND,...] [--no-poll] [--no-entry-poll] [--no-ncall] [--no-fallback] [--no-regs] [--no-spill] [--no-wsync] [--no-warea] [--f32-fcvt] [--refuse F,...] [--no-ycopy] [--no-va-store] [--bits-unsigned] [--no-vla-sp] [--igoto-first] [--x87-trunc] [--wide-nocarry] [--x87-any-mode] [--x87-no-inexact] [--sj-after] [--wdiv-nosign] [--red-zone] [--write-r14] [--agg-off] [--agg-byref] [--agg-short] [--sret-off] [--ret-nocopy] [--va-skew] [--icall-first] [--ret-step] [--wide-notop] | emit-list DIR LIST [--isa arm64|amd64] | mutate HOW IMAGE OUT | templates SOURCE IMAGE [--isa arm64|amd64]")
         (System/exit 2))))
