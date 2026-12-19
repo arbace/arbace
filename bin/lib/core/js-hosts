@@ -1,0 +1,119 @@
+# CR11's JavaScript evaluator on the core with the hosts' worlds (J-S4's first slice, queue 821; doc/core/SPEC.md §29.16),
+# sourced by bin/core-kernel after bin/lib/core/js and bin/lib/core/js-run for `bin/core-kernel js-run-hosts [--record]`.
+#
+# The essential page rows (test/js/essential-page.txt) and Bun rows (test/js/essential-bun.txt) on the evaluator: each program
+# run by its host's driver twice, on jsi (the oracle) and on the twin (the driver with corejs: jscore for jsi's page world), the
+# host's APIs leaves (the page world's WebIDL bindings, Go), the event loop the host's (CR11-J7: the page's frames, timers and
+# jobs run by the driver around the core's code), every unit the program's host compiles from its files lowered by
+# arbace.kernel.js and attached, code made at run time lowered then (§29.15). A row is equal when everything the run writes
+# (its status, its output, its errors, its frames and its IDL census) is jsi's and no function ran on jsi's machine (the
+# driver's `jsi aot:` counts 0 and 0); different when anything differs; refused, in a class, when a unit or a function was left
+# to jsi's machine (CLASS/OP, absent/-, unattached/-, run-time/-, nocount/-) or when the row's driver has no twin yet
+# (driver/NAME: the shim's and the Bun driver's builds of their own). The controls: a leaf answering wrongly (a binding dropped,
+# a binding's call refused) and a unit withheld, each run on the twin alone, must fail the row. Rows in
+# $work/js-run-hosts/rows.tsv (ID RESULT CLASS DETAIL); the record test/core/kernel/js-run-hosts-results.edn ({:rows {"ID"
+# "RESULT[ CLASS]"}}): --record writes it after a run with no difference, else the run is held to it. 1 on a difference, a
+# failed control or the record.
+
+js_hosts_page_run() { # OUT EXE PAGE [INDEX] -- ARGS...: one run of the page verb, OUT/{status,out,err,frames.edn,census.tsv}
+  local o=$1 exe=$2 pg=$3 idx=${4:-} st=0; shift 4; [ "${1:-}" = -- ] && shift
+  rm -rf "$o"; mkdir -p "$o"
+  ( ulimit -v 4194304; js_run_clean; [ -z "$idx" ] || export CORE_JS_UNITS=$idx CORE_JS_LOG=$o/units.log
+    exec timeout -s KILL 600 "$exe" page --record "$o/frames.edn" --census "$o/census.tsv" "$@" "$pg" ) > "$o/out" 2> "$o/err.all" < /dev/null || st=$?
+  echo "$st" > "$o/status"
+  grep -v '^jsi aot: ' "$o/err.all" > "$o/err" || true
+  sed -n 's/^jsi aot: interp-static \([0-9]*\) interp-dynamic \([0-9]*\) unit \(.*\)$/\1\t\2\t\3/p' "$o/err.all" | tail -1 > "$o/counts"
+}
+
+js_hosts_verdict() { # JSI CORE: a row's RESULT CLASS DETAIL from two runs' directories (js_hosts_page_run's)
+  local j=$1 c=$2 f st dy u
+  for f in status out err frames.edn census.tsv; do
+    cmp -s "$j/$f" "$c/$f" || { printf 'different\t-\t%s differs: %s\n' "$f" "$(diff "$j/$f" "$c/$f" | grep -m1 '^[<>]' | cut -c1-120)"; return; }
+  done
+  [ -s "$c/counts" ] || { printf 'refused\tnocount\tno count (the twin registered nothing)\n'; return; }
+  IFS=$'\t' read -r st dy u < "$c/counts"
+  if [ "$st" -gt 0 ]; then
+    case $u in
+      "jsi "*) set -- $u; printf 'refused\t%s\t%s functions on jsi'"'"'s machine, %s/%s\n' "$2" "$st" "$2" "$3" ;;
+      "a unit not registered") printf 'refused\tabsent\t%s functions of a unit no index entry holds\n' "$st" ;;
+      *) printf 'refused\tunattached\t%s functions of %s\n' "$st" "$u" ;;
+    esac; return
+  fi
+  [ "$dy" -gt 0 ] && { printf 'refused\trun-time\t%s functions of code made at run time on jsi'"'"'s machine\n' "$dy"; return; }
+  printf 'equal\t-\t%s units on the evaluator\n' "$(grep -c '^core ' "$c/units.log" 2>/dev/null || echo 0)"
+}
+
+run_js_run_hosts() {
+  local record= w exe core rc=0 rec=$root/test/core/kernel/js-run-hosts-results.edn id app got n list
+  local -a args apps=()
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --record) record=1; shift ;;
+      *) echo "core-kernel js-run-hosts: [--record]" >&2; return 2 ;;
+    esac
+  done
+  . "$root/bin/lib/repr-js/corpora.bash"
+  . "$root/bin/lib/repr-js/build.bash"
+  . "$root/bin/lib/jsi/page.bash"
+  jsi_build || return 1; exe=$(jsi_exe)
+  if [ -n "${CORE_JS_EXE:-}" ]; then core=$CORE_JS_EXE; else "$root/bin/lib/core/js-build" --ensure || return 1; core=$root/.tmp/core-js/jscore; fi
+  w=$work/js-run-hosts; rm -rf "${w:?}"; mkdir -p "$w/s" "$w/build" "$w/runs"
+  list=$root/test/js/essential-page.txt
+  mapfile -t apps < <(awk '$1 ~ /^page\// { sub(/^page\//, "", $1); print $1 }' "$list")
+  # the pages (bin/js page), their units: every module of the page's app/ (the page world compiles each it imports, goal module)
+  : > "$w/units0.tsv"
+  for app in "${apps[@]}"; do
+    jsi_page_build "$root/test/js/web/$app" "$w/build/$app" || return 1
+    find "$w/build/$app/app" -name '*.js' | LC_ALL=C sort | while read -r f; do printf 'page/%s\tmodule\t%s\n' "$app" "$f"; done >> "$w/units0.tsv"
+  done
+  cut -f2,3 "$w/units0.tsv" | LC_ALL=C sort -u | awk -F'\t' '{ print "u" NR "\t" $1 "\t" $2 }' > "$w/units.tsv"
+  js_shards "$w" 2 "$w/core" || return 1
+  js_run_index "$w"
+  echo "core.js hosts: $(wc -l < "$w/units.tsv") units of ${#apps[@]} pages: $(grep -c $'\t-\t' "$w/index.tsv" || true) left to jsi's machine by the lowering"
+  : > "$w/rows.tsv"
+  for app in "${apps[@]}"; do
+    mapfile -t args < <(jsi_page_args "$app")
+    js_hosts_page_run "$w/runs/page-$app.jsi" "$exe" "$w/build/$app" "" -- ${args[@]+"${args[@]}"}
+    js_hosts_page_run "$w/runs/page-$app.core" "$core" "$w/build/$app" "$w/index.tsv" -- ${args[@]+"${args[@]}"}
+    printf 'page/%s\t%s\n' "$app" "$(js_hosts_verdict "$w/runs/page-$app.jsi" "$w/runs/page-$app.core")" >> "$w/rows.tsv"
+  done
+  # the shim's rows (js/NAME): the shim's driver (go/arbace/jsi/shim) is a build of its own, its twin not built yet
+  awk '$1 ~ /^js\// { printf "%s\trefused\tdriver\tthe shim'"'"'s driver, a build of its own: its twin with the evaluator not built (J-S4'"'"'s next slice)\n", $1 }' "$list" >> "$w/rows.tsv"
+  # Bun's rows: the Bun driver (go/arbace/jsi/bun) is a build of its own, its twin not built yet
+  grep -v '^#' "$root/test/js/essential-bun.txt" | awk 'NF { printf "bun/%s\trefused\tdriver\tthe Bun driver, a build of its own: its twin with the evaluator not built (J-S4'"'"'s next slice)\n", $1 }' >> "$w/rows.tsv"
+  awk -F'\t' '{ printf "   %s %s%s: %s\n", $2, $1, ($3 == "-" ? "" : " (" $3 ")"), $4 }' "$w/rows.tsv"
+  # the controls (each on the twin alone, its subject's jsi run the reference): a leaf that answers wrongly fails its row (the
+  # page world's binding dropped, a binding's call refused), and a unit withheld is found
+  local name subj how expect res
+  while IFS='|' read -r name subj how expect; do
+    app=${subj#page/}; mapfile -t args < <(jsi_page_args "$app")
+    case $how in
+      withheld) awk -F'\t' '$1 !~ /\/app\/main\.js$/' "$w/index.tsv" > "$w/withheld.idx"
+                js_hosts_page_run "$w/runs/ctl-$name" "$core" "$w/build/$app" "$w/withheld.idx" -- ${args[@]+"${args[@]}"} ;;
+      *) read -r -a extra <<< "$how"
+         js_hosts_page_run "$w/runs/ctl-$name" "$core" "$w/build/$app" "$w/index.tsv" -- ${args[@]+"${args[@]}"} "${extra[@]}" ;;
+    esac
+    res=$(js_hosts_verdict "$w/runs/page-$app.jsi" "$w/runs/ctl-$name" | tr '\t' ' ')
+    if [ "${res#"$expect"}" != "$res" ]; then printf '   ok   control %s: %s [%s]\n' "$name" "$res" "$expect"
+    else printf '   FAIL control %s: %s [%s]\n' "$name" "$res" "$expect"; rc=1; fi
+  done <<'CONTROLS'
+leaf-drop|page/scene|--drop GPURenderPassEncoder.setVertexBuffer|different
+leaf-bad-call|page/scene|--bad-call GPUQueue.writeBuffer=arg|different
+withheld|page/scene|withheld|refused absent
+CONTROLS
+  n=$(wc -l < "$w/rows.tsv")
+  echo "core.js hosts: $n rows: $(grep -c $'\tequal\t' "$w/rows.tsv") equal, $(grep -c $'\tdifferent\t' "$w/rows.tsv") different, $(grep -c $'\trefused\t' "$w/rows.tsv") refused"
+  grep -q $'\tdifferent\t' "$w/rows.tsv" && rc=1
+  got=$(awk -F'\t' 'BEGIN { printf "{:rows {" } { printf "%s\n  \"%s\" \"%s%s\"", (NR > 1 ? "" : ""), $1, $2, ($3 == "-" ? "" : " " $3) } END { print "}}" }' "$w/rows.tsv")
+  if [ -n "$record" ]; then
+    [ $rc = 0 ] || { echo "core.kernel js-run-hosts: not recorded: the run failed"; return 1; }
+    { printf '%s\n' ";; CR11's JavaScript evaluator on the core with the hosts' worlds (doc/core/SPEC.md §29.16; bin/core-kernel js-run-hosts" \
+        ";; --record): the essential page and Bun rows, each run by its host's driver on jsi and on the twin, judged by jsi's run;" \
+        ";; generated: each row's result, and a refused row's class."
+      echo "$got"; } > "$rec"
+    echo "core.kernel js-run-hosts: recorded test/core/kernel/js-run-hosts-results.edn"
+  else
+    js_run_record_hold "$got" "$rec" || rc=1
+  fi
+  return $rc
+}
