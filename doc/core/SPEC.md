@@ -4602,7 +4602,8 @@ refused, where b136791a0's judge took it for the same). Its `.ae` writer
     messages follow: 226 of the 274 rows and check-nread's 16 "failed" fallbacks are "the reader failed"; a crash under a
     recorded id still fails by name unless its message is the row's.
   - **M3, the attached server restarted.** `corpus` restarts the server between two reads after N completed reads
-    (ARBACE_ATTACH_RECYCLE=N for any crop, 0 never; Java's default 100), reported ("N restarted"). A read that kills its
+    (ARBACE_ATTACH_RECYCLE=N for any crop, 0 never; Java's default 100, each crop's below, "Restarting a server"), reported
+    ("N restarted"). A read that kills its
     server stays that read's failure: a read that exhausts memory on purpose (an overlay of java.ae, mode attached, N 2)
     fails by name, "FAIL java-tests/t03209: attachment: ... the server died during request 2 (read) (exit status 2)", and
     the next reads go to a fresh server, each judged. The in-process side is not restarted: a whole run in process still
@@ -4631,6 +4632,143 @@ refused, where b136791a0's judge took it for the same). Its `.ae` writer
     (CR10-J7) or the list in parts.
   - CR10-J7's cause, in repr/java.
 
+#### JavaScript (repr/js, jsi's read, queue 792)
+
+- **The entry** (CR10-JS1): `bin/repr-js read` runs jsi (`jsi dump`, the front end go/arbace/js: ECMA-262's lexer, parser and
+  early errors, TypeScript's too) and `arbace.repr.js ae` (the dump read, written as `.ae` text, `ae-text`); attach js runs the
+  same two, unchanged: jsi as bin/repr-js read runs it (its goal option, `--lines` unless mode `:full`), its dump read by
+  `arbace.repr.js/read-dump`, written by `ae-text`, and that text read back (`read-ae`): the value is the `.ae` text
+  bin/repr-js read writes, as Arbace's reader reads it (CR10-A15 (a)). Nothing of repr/js or jsi changed.
+- **What the read needs** (CR10-JS2): **jsi's built executable, and stage 0.** jsi is not in stage 0 nor in any base: its Go
+  forms are built by Go's toolchain into an executable of their own (`bin/repr-js build`, the crop's light build: about 40 s
+  and 1 GB cold, kept by `jsi_key`, the SHA-256 of its forms and Go's VERSION). arbace.repr.js (and arbace.repr.js.print) run
+  on stage 0; no base embeds them (arbace.j2g.embed/excluded). The server finds jsi once, at its start (`locate`):
+  - a compiled program's: the resources `arbace/attach/js/jsi` and `arbace/attach/js/jsi.edn` (`{:key JSI-KEY :sha256 S}`),
+    extracted into a directory of the server's own (`attach-js-PID-jsi-*`, removed when a later server finds its process
+    gone), its bytes checked against `:sha256`; on a checkout (no build key) its `:key` against the checkout's `jsi_key` too;
+  - else the checkout's `.tmp/repr-js/jsi/jsi`, whose key file must name the checkout's `jsi_key` (computed by
+    bin/lib/repr-js/build.bash, as bin/repr-js build keys it);
+  - else the read and the server's start are refused, by name ("no jsi at ... (bin/repr-js build)", "is at key K, the
+    checkout's jsi key is K2"). `bin/core-kernel attach check` and `attach corpus js` build jsi first (`jsi_build`, nothing
+    when current).
+  jsi runs with an empty environment, stdin /dev/null, its stdout read on a daemon thread of its own (not the agent pool, which
+  kept a probe's process alive 60 s past its end), killed past 300 s.
+- **What the compiled program must carry:** src/ with the attach layer, `arbace/attach/js.ae`, `arbace/repr/js.ae` and
+  `arbace/repr/js/print.ae` (no base embeds repr/js: 791's rule, `attach_unembedded`), and jsi at the checkout's key as a
+  resource with its record (`attach_built`, new in bin/lib/attach/program.bash: jsi built by `jsi_build`, copied into
+  `src/arbace/attach/js/`, its SHA-256 and key written beside). `attach program js DIR` gives 11 files (program.edn, 10 in
+  src/, jsi among them, 11 MB); every other crop's set is unchanged (c 7, mlir 108, scheme 7, asm 17, wasm 14, llvm 7, jvm 12,
+  cpp 7, python 7, haskell 27, ocaml 18, go 7, rust 21, java 32, as after 791). crop-sources (the key): repr/js, attach/js.ae,
+  jsi's Go forms (go/arbace/js, go/arbace/jsi) and its key's scripts (bin/lib/repr-js/build.bash, corpora.bash), so an edit of
+  jsi's forms moves the program's key as it moves jsi's.
+- **The src/-only stand-in** (ARBACE_PATH DIR/src alone, ARBACE_PATH_FIRST=1, ARBACE_ROOT the checkout, from DIR): jsi found
+  as the program's (`:from :program`), arbace.repr.js loaded from src/, four reads (mode `:full`, `:strict`, `:ts`, a
+  rejection) the same in process and attached, templates.js printed back byte for byte. Its controls: src/ without
+  `arbace/repr/js/print.ae` does not load (FileNotFoundException); jsi with one byte changed is refused ("has SHA-256 ...,
+  not its record's"); jsi.edn at another key is refused on a checkout ("is at key 11ba..., the checkout's jsi key is
+  00ba..."; *the control failed first*: `locate` read `@(requiring-resolve 'arbace.attach/build-key)`, the atom, always true,
+  and took the stand-in for a program; now `@@`), and accepted under `attachexe.main` (a program trusts its record, its
+  key the program's).
+- **The verbs** (`arbace.attach.js`):
+  - `:read` reads one file (CR10-JS3): `{:root :path :goal :full}`, `:path` relative to `:root` (absolute), `:goal` jsi's goal
+    (`:script` by default, `:strict`, `:module`, `:ts`, `:dts`: bin/repr-js read's options), `:full` mode `:full` (the
+    positions and the layer, every token's text, in the metadata).
+  - Its value `{:forms [PROGRAM]}`, the `js/Program` read back, or `{:error (js/error CONSTRUCTOR MESSAGE :pos [START END])}`,
+    jsi's rejection (a SyntaxError of the grammar or an early error; a TypeScript code), a value.
+  - A throw (CR10-JS5): a request refused before any read (`{:class :request}`): a key `:read` does not take, `:full` not a
+    boolean, a goal not jsi's, a `:root` not absolute or not a directory, a `:path` not a string, empty, absolute, with a first
+    segment `..`, not a file under `:root`, or whose real path leads out of it (a link); a read that fails otherwise
+    (`{:class :reader :crash true}`, "attach js: the reader failed: ...": jsi's exit and its first line on stderr, a dump that
+    does not read, a dump that is no program, jsi past its deadline), never a value. One file a request: "a file twice once
+    normalized" does not arise.
+  - `:print {:forms [PROGRAM]}` is the program's text: mode `:full`'s layer (the original, byte for byte) when the program has
+    one, else mode `:lines`' layout (bin/repr-js print and print --full).
+  - The environment (CR10-JS4): JSI_EXE (which bin/repr-js read follows) refuses the read and the server's start, by name.
+- **CR10-A15 (a):** the judge's `.ae` text is `ae-text` of `js-sorted`'s value (haskell-sorted's walk), with the metadata when
+  the program has a layer. JavaScript's forms hold no map CR6 reorders (their maps are the metadata's, {:pos} and {:pos
+  :tokens}), so the generic canon-removed control has nothing to see (0 of 24 samples); `js canon-removed` changes sample 1's
+  metadata's order itself: judged the same, and with js-sorted undone refused (the `.ae` texts differ).
+- **The samples** (`attach check`'s JS rows, 40, every one passing): test/js's templates.js in mode `:full` and `:lines`
+  (sample 1: doubles, strings, keywords and metadata: 5 of the 6 mutations apply, no long in the forms), classes.js in
+  `:strict`, await-using-in-case.js as a module (an error form: a using declaration in a case clause), web/tiny/main.ts in
+  `:ts`, dt.d.ts in `:dts`; crop-prepare's files under .tmp/attach-check/js: a grammar error, an early error (a redeclared
+  let), a module's import in the script goal and as a module, a lone surrogate (`'\uD800'`: its string carried both ways, and
+  printed back), a Latin-1 file (jsi: "invalid UTF-8 in the source text", an error form both ways), `..x.js`, a with
+  statement (forms in the script goal, rejected in `:strict`), a type annotation (forms in `:ts`, rejected as a script); and
+  the eleven refusals. Rows: `js print` (10 printed both ways the same, mode `:full`'s byte for byte), `js printed back`,
+  `js garbled-forms`, `js judge controls`, `js request keys`, `js reader failures` (jsi stood in for by scripts, in process:
+  a panic, a cut dump, a dump not a program, each thrown with `:crash`), `js environment` (a server started with JSI_EXE
+  refused at its start, the client's message carrying the server's line), `js jsi` (the checkout's jsi at its key; the
+  checkout's key made another, refused), `js canon-removed`, `js lines round trip` (the attached `:lines` value printed and
+  read again, the same forms: the crop's own round trip), `js front matter` (block lists, flow lists over lines, a negative's
+  block and flow map, as the crop's lister reads them), `js error records` (below: .tmp/attach-check/js-t262, written afresh,
+  a parse negative, a fixture whose importer is a resolution negative, a fixture a directory below a test that catches its
+  SyntaxError of `import()`, a valid file; a runtime negative and a test with none, UNRECORDED ERROR; a file not there,
+  UNRECORDED, thrown).
+- **The controls failing first**, each under a mutation of the code in an overlay (`attach check`'s JS rows, one failing
+  each): JSI_EXE not checked: `js environment` ("NOT refused"); a jsi exit and an unreadable dump made error forms:
+  `js reader failures` ({:error (js/error Crash "jsi exit 2")}); the goal not passed to jsi: `js request keys` (:goal false);
+  the real path not checked: `js request keys` (the link out of `:root` read); a runtime negative accepted as a justification:
+  `js error records` (one UNRECORDED ERROR, not two); the importers searched in the fixture's directory alone, or the caught
+  SyntaxError of `import()` not taken as evidence: `js error records` (the fixture below, UNRECORDED ERROR).
+- **The corpus** (CR10-JS7): `attach corpus js js:test262[@ROOT]`, test262 at its pin (test/js/corpora.edn's
+  3cd87557, the js-corpora store's stamp naming its commit and tree), test/ and harness/'s .js files as the crop's lister takes
+  them (54330, test/core/attach-corpora.edn's count, newlines and digest checked before any read):
+  - each test in the goals its flags give, as bin/lib/repr-js/test262-list.awk reads them (flow lists and block lists,
+    `- noStrict`: `js-front-matter`; the goals of every test the lister's, compared file by file, the same but for
+    line-terminator-normalisation-CR.js, whose lines end in CR alone: the lister sees no front matter there (its
+    test262.bad.tsv), `js-front-matter` reads it, no flags, both goals); a test naming a feature test/js/features.edn puts out
+    of scope (stage 3, JSS7 (a)) classed apart, not read (2597), as the crop's own check classes it; harness/'s in the
+    script goal; a fixture as a module (a module its tests import), one whose every importer is out of scope classed with
+    them (86 of 294); 98971 reads;
+  - every read in mode `:full`, under its id `test262/PATH#GOAL`;
+  - **error forms judged by test262's own expectation** (`error-records`, `js-error-records`): a test's negative (front
+    matter), its constructor the error's, in phase parse or resolution alone (the coordinator's rule: a runtime negative
+    justifies no rejection), and a message (nil or empty never matches); a fixture's, its importer's (a test of its directory
+    or the one above naming it, directly or through another fixture): a parse or resolution negative, or a dynamic import's
+    caught SyntaxError (`error.name, 'SyntaxError'` in the catch of `import()` of it: the fixture's own parse as a module
+    fails, as script-code_FIXTURE.js's redeclared `smoosh`). Any other error form is UNRECORDED ERROR by name: a reader finding;
+  - thrown reads: none recorded (`thrown-records` `{"test262" {}}`, the bound 0): each fails by name, a crash above all.
+- **The runs** (2026-12-19 UTC, stage 0, the VM; jsi 00ba2ddaf1989b2e at jsi_key):
+  - every 5th both ways (06:32:42-06:57:29, the selection before the fixes below): 19849 reads, all the same both ways, 1719
+    error forms, 1703 their record's; the 16 others were the judge's selection, not the reader: 10 staging/sm tests whose
+    `flags:` is a block list (`- noStrict`, `- module`), read in a goal they do not take (the strict goal's "'with' in strict
+    mode", a module's import as a script), and 6 fixtures: 5 imported only by out-of-scope tests (import-defer,
+    source-phase-imports), and dynamic-import's script-code_FIXTURE.js, its importers' evidence not yet read. Fixed:
+    `js-front-matter`, the fixtures' importers one directory up and through fixtures, the out-of-scope fixtures classed.
+    Then every fixture (208 read) both ways: all the same, 9 error forms, each its record's (8 resolution negatives of
+    module-code/instn-resolve-*, script-code's dynamic import).
+  - every 7th both ways (06:57:51-07:16:24, the selection as built): 14139 reads, all the same both ways, 1203 error forms,
+    every one its record's, 0 thrown; in process 79.3 s (178 a second), attached 411.7 s (34.3 a second, the server's reader
+    81.2 s of it), the server's start 692 ms, its peak 1222 MiB, the client's 1494 MiB, 1100.7 s in all.
+  - every 7th attached alone, the server restarted every 1000 reads (ARBACE_ATTACH_RECYCLE=1000, 06:57:51-07:05:02): 14139
+    reads, 1203 error forms each its record's, 14 restarts, the server's peak 1229 MiB.
+  - `attach check` whole (07:06:42-07:10:32): 276 judged, 0 failed, JavaScript's 40 rows among them; `attach embedded`
+    (07:12:15-07:13:26): PASS, 226 embedded namespaces, no crop's in their closure.
+- **Speed:** in process about 200 reads a second (jsi's dump about 5 ms of it), attached about 36 (the server's reader the
+  same 5 ms; the rest CR6's encoding of mode `:full`'s values, the layer's tokens with them, the pipe and the decoding).
+- **Memory, and the server's restart:** the server's peak does not grow with its reads: 806 MiB over 497 reads (every 200th),
+  1229 MiB restarted every 1000 reads (every 7th attached, 14139 reads, 14 restarts, 06:57:51-07:05:02), 1208 MiB over
+  19849 reads unrestarted (every 5th): Go's heap settling at its target, not a leak (jsi runs in a process of its own, a read
+  at a time). JavaScript's default is 0, never (CR10-JS8).
+- **Owed, the main host's:**
+  - `bin/heavy-lock bin/core-kernel attach build js` (jsi carried as a resource: this task's reading of `--resources` for an
+    11 MB executable, unproved by a build), and `attach check` and the corpus against it (`ARBACE_ATTACH_JS=$(bin/core-kernel
+    attach path js)`).
+  - The whole corpus both ways: `bin/core-kernel attach corpus js js:test262 both 1` (98971 reads; here about 2 hours from the
+    sampled rates).
+  - QuickJS's tests, Bun's test files and TypeScript's cases (the crop's other corpora): not attached here (Bun's TypeScript
+    reads take tsc's options, `strict` and `force`, which `:read` does not; TypeScript's cases are units jsi splits).
+
+#### Restarting a server (ARBACE_ATTACH_RECYCLE)
+
+`corpus` restarts a crop's server after N completed reads (review 791's M3), N `ARBACE_ATTACH_RECYCLE`, else the crop's own
+default, `arbace.attach.check/recycle-reads`, which names only a crop whose server was measured growing with its reads:
+- **Java: 100** (repr/java keeps about 2 MiB a read, CR10-J7);
+- **JavaScript: 0, never** (queue 792, measured: the server's peak 1208 MiB over 19849 reads unrestarted, 1229 MiB restarted
+  every 1000; JavaScript's part above);
+- **every other crop: 0, never**, unless measured otherwise (a restart costs a start-up, 0.6 to 2 s, for nothing).
+
 #### Where 740 stops, and the readers after it
 
 Seven crops are attached (C, MLIR, Scheme, assembly, Wasm, LLVM, the JVM); C++ the eighth since queue 760 (§17.11's C++). The
@@ -4649,7 +4787,8 @@ others, by what each needs:
 - **Java's, next with those:** repr/java's read on javac's tool executable is a build, but its read without javac
   (`--no-javac`, the native parser and provider, JN9e) runs on stage 0 and fits the design; its corpora (jdk26u's sources, the
   Java checks' tests) are here, and its reads are evaluated too. *Attached by queue 791* (§17.11's Java, CR10-J1).
-- **A build:** JavaScript's (jsi's front end, `bin/repr-js build`), the
+- **A build:** JavaScript's (jsi's front end, `bin/repr-js build`; *attached by queue 792*, §17.11's JavaScript, CR10-JS2:
+  jsi built and carried, its reader stage 0's), the
   JVM's absent corpora (bin/javac-vendor), Wasm's Go-built modules; and every crop's compiled server program (§17.9).
 - **Not by this design:** Go's native reader (entangled, CR10-A8 (b); *attached by queue 789 through repr/go's public
   `arbace.repr.go.annotate/read`, CR10-G1, §17.11's Go*); the helper-dump readers' oracle routes (CR10-A14 (c));
@@ -5129,6 +5268,57 @@ build compiles repr/java from the checkout; it does not, so `attach_copy` carrie
   and the record would need one per platform.
 - (c) The environment followed, as `bin/repr-java` follows it: the forms change with a variable no key names.
 - *Recommended: (a).* Built.
+
+#### Decisions 792 adds (CR10-JS1 onwards)
+
+**DECISION CR10-JS1: which read of JavaScript is attached.**
+- (a) **bin/repr-js read's: jsi's dump, read and written by arbace.repr.js, the `.ae` text read back**: the crop's own read,
+  unchanged.
+- (b) jsi's front end evaluated on stage 0 (goi over go/arbace/js's forms): no build, but an interpreter of a large front end
+  at the evaluator's rates, and not the reader the crop runs.
+- (c) jsi's front end compiled into a base: a base build, and repr/js is out of every base (arbace.j2g.embed/excluded).
+- *Recommended: (a).* Built.
+
+**DECISION CR10-JS2: where the server finds jsi.**
+- (a) **The checkout's `.tmp/repr-js/jsi/jsi` at the checkout's jsi_key, or a compiled program's own as a resource with its
+  SHA-256 and key, refused otherwise; `attach check` and `attach corpus js` build it first** (the crop's light build, kept by
+  key).
+- (b) Whatever `bin/repr-js build` left, or JSI_EXE: a stale jsi would read the forms of other sources than the key's.
+- (c) jsi beside the program in the store (`.tmp/attach-exe/KEY24/jsi`): `attach build` would carry a second file, and the
+  src/-only stand-in could not find it.
+- *Recommended: (a).* Built; the program's half (the resource extracted at its start) proved by the stand-in on stage 0,
+  its build the main host's.
+
+**DECISION CR10-JS3: the unit and the value of a JavaScript read.** (a) **One file, `{:root :path :goal :full}`, its value
+`{:forms [PROGRAM]}` or `{:error (js/error ...)}`, the program the `.ae` text bin/repr-js read writes, read back; `:print` the
+layer's text when the program has one, else mode `:lines`'**; (b) several files a request: jsi reads one file at a time, and a
+program's forms do not depend on another file. *Recommended: (a).* Built.
+
+**DECISION CR10-JS4: the environment.** (a) **JSI_EXE refused, by name, at each read and at the server's start; jsi run with
+an empty environment**; (b) JSI_EXE followed as bin/repr-js follows it: another executable, which no key names. *Recommended:
+(a).* Built.
+
+**DECISION CR10-JS5: a reader's failure.** (a) **Thrown, `{:class :reader :crash true}`, "attach js: the reader failed: ..."
+(jsi's exit and first stderr line, a dump that does not read or is no program, the deadline)**, apart from a rejection, which is
+jsi's own error form, a value; (b) every failure an error form: a crash would pass as a rejection where a record allows one.
+*Recommended: (a).* Built; `js reader failures` and its mutated control.
+
+**DECISION CR10-JS6: the dialect.** (a) **test/core/dialects.edn's new "js-forms" v1** (JavaScript's forms, TypeScript's among
+them, the `js/` symbols); (b) none: the forms would cross the pipe under no declared dialect. *Recommended: (a).* Added
+(appended, nothing else changed).
+
+**DECISION CR10-JS7: test262, its selection and its records.**
+- (a) **test262 at its pin, its identity a row of test/core/attach-corpora.edn; each test in its flags' goals as the crop's
+  lister reads them, the out-of-scope tests (and fixtures only they import) classed apart as the crop's check classes them;
+  a fixture read as a module; an error form judged by test262's own expectation (a parse or resolution negative of the test,
+  or of a fixture's importer, or the importer's caught SyntaxError of `import()`), any other a reader finding, by name.**
+- (b) A record of jsi's messages, by id, from a run: 8000 and more rows the reader wrote itself, no expectation of the corpus's.
+- (c) Every file in both goals, a rejection in one justified by a read in the other: the reader justifying the reader.
+- *Recommended: (a).* Built. The other corpora of the crop (QuickJS, Bun, TypeScript's cases) not attached (above).
+
+**DECISION CR10-JS8: restarting the JS server.** (a) **Never by default (`recycle-reads` names Java alone): the server's memory
+measured, flat (1208 MiB over 19849 reads, 1229 MiB restarted every 1000)**; (b) every 100 reads, as Java: a start-up for
+nothing. *Recommended: (a).* Built.
 
 ### 17.12 The attach layer out of the executables (queue 807)
 

@@ -31,6 +31,7 @@
 #                          main host's, under bin/heavy-lock), its path printed
 #   attach_path CROP       the store's program at the checkout's key, printed; 1 with the message when the store has none
 #   attach_resources CROP  the files CROP's reader opens as resources (Java's pack), copied into src/ by attach_copy
+#   attach_built CROP DIR  the executables CROP's reader runs, built at their keys (JavaScript's jsi), into DIR/src/ as resources
 #   attach_loads LIST      the namespaces LIST's (a file, one a line) load, required in order on the tools' host as host_compile
 #                          requires the embedded ones (ARBACE_PATH_FIRST, no compiled loader, no image): `STEP NS PATH CROP`,
 #                          one a namespace loaded, PATH its file under the checkout (- when none), CROP the arbace_crop_paths
@@ -43,7 +44,7 @@
 . "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 
 attach_crop_ok() {
-  case $1 in c|mlir|scheme|asm|wasm|llvm|jvm|cpp|python|haskell|ocaml|go|rust|java) return 0 ;; *) echo "attach: no crop $1 (c, mlir, scheme, asm, wasm, llvm, jvm, cpp, python, haskell, ocaml, go, rust, java)" >&2; return 2 ;; esac
+  case $1 in c|mlir|scheme|asm|wasm|llvm|jvm|cpp|python|haskell|ocaml|go|rust|java|js) return 0 ;; *) echo "attach: no crop $1 (c, mlir, scheme, asm, wasm, llvm, jvm, cpp, python, haskell, ocaml, go, rust, java, js)" >&2; return 2 ;; esac
 }
 
 attach_key() {
@@ -145,8 +146,33 @@ attach_copy() {
     r=$((r + 1))
   done
   rm -rf "$t"
+  # the executables its reader runs, built at their keys (attach_built: JavaScript's jsi, queue 792)
+  local x=0
+  if [ $bad = 0 ]; then x=$(attach_built "$crop" "$d") || bad=1; fi
   [ $bad = 0 ] || { echo "attach: the program of $crop refused (CR10-A28 (a))" >&2; return 1; }
-  echo "attach: $crop's program: $n files of arbace_crop_paths or of no base copied into src/$( [ $m = 0 ] || echo ", and $m files they load")$( [ $r = 0 ] || echo ", and $r resource files")" >&2
+  echo "attach: $crop's program: $n files of arbace_crop_paths or of no base copied into src/$( [ $m = 0 ] || echo ", and $m files they load")$( [ $r = 0 ] || echo ", and $r resource files")$( [ "${x:-0}" = 0 ] || echo ", and $x executables its reader runs")" >&2
+}
+
+# attach_built CROP DIR: the executables CROP's reader runs, which no base embeds and the checkout builds (queue 792, CR10-JS2),
+# copied into DIR/src/ as resources with their records; prints how many. JavaScript's: jsi, built at its key by the crop's own
+# light build (bin/lib/repr-js/build.bash's jsi_build: nothing when its key is unchanged), as src/arbace/attach/js/jsi, and
+# src/arbace/attach/js/jsi.edn {:key JSI-KEY :sha256 ITS-SHA-256}, which arbace.attach.js/locate checks before it runs it (the
+# key the checkout's, the crop's sources holding jsi's forms, so the program's key moves with them)
+attach_built() {
+  case $1 in
+    js) local k e s
+        ( . "$root/bin/lib/repr-js/corpora.bash" && . "$root/bin/lib/repr-js/build.bash" && JSI_EXE= jsi_build ) >&2 \
+          || { echo "attach: js's jsi not built (bin/repr-js build)" >&2; return 1; }
+        k=$(. "$root/bin/lib/repr-js/corpora.bash" && . "$root/bin/lib/repr-js/build.bash" && jsi_key) || return 1
+        e=$root/.tmp/repr-js/jsi/jsi
+        [ -x "$e" ] && [ "$(cat "$root/.tmp/repr-js/jsi/key" 2>/dev/null)" = "$k" ] \
+          || { echo "attach: js's jsi $e is not at the checkout's jsi key $k (bin/repr-js build)" >&2; return 1; }
+        mkdir -p "$2/src/arbace/attach/js" && cp "$e" "$2/src/arbace/attach/js/jsi" || return 1
+        s=$(sha256sum < "$2/src/arbace/attach/js/jsi" | cut -c1-64)
+        printf '{:key "%s" :sha256 "%s"}\n' "$k" "$s" > "$2/src/arbace/attach/js/jsi.edn"
+        echo 1 ;;
+    *) echo 0 ;;
+  esac
 }
 
 # attach_unembedded PATH EXCLUDED: "no base's PREFIX" when PATH lies under one of EXCLUDED's prefixes (one a line, the paths
