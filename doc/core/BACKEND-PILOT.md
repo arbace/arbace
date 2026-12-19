@@ -2107,11 +2107,14 @@ On this branch, arm64 (this host, GOMAXPROCS 4, cores 0-3, shared with three oth
   failed** (41 and the three: native-agg 24 functions and 13092 instructions, native-fptr 19 and 6230, native-va 13 and 7895,
   each function passed by `flatrun --native-check`; the templates' test 301 sites and 909 forms, the base's 284 and 904, each
   decoded and in the whitelist; arm64's whitelist still its 83 names).
-- `native --cstruct --corpus ci-run` (CORE_KERNEL_THREADS=2, at 4f53a1fd3's code): 30 programs, 30 as the evaluator, 0
-  differ, 10890 units native, 0 refused (21:21 to 21:37:27).
+- `native --cstruct --corpus ci-run` (CORE_KERNEL_THREADS=2) at the final code: 30 programs, 30 as the evaluator, 0 differ,
+  10890 units native, 0 refused (22:12:42 to 22:26:57; at 4f53a1fd3's code the same, 21:21 to 21:37:27). Its units' wide
+  parameters: 2245 of `q80` (long double, two limbs, as before) and 18 of `u575` (nine limbs, builtin-bitg's and builtin-stdc's:
+  within arm64's max-limbs of 16, so their calls may take the new path; the runs equal either way, how many of them did is
+  not counted); 42 variadic functions, 291 calls through pointers.
 - check (17 samples: the three fixtures' `.core` read and printed back), enc (69), flat-sample (5), flat-compile-sample (4),
-  c-sample (20), cstruct-sample: 0 failed in each (21:37:27 to 21:37:59).
-- fast5 at the tip's tree: 11 of 11.
+  c-sample (20), cstruct-sample: 0 failed in each (22:26:57 to 22:27:25).
+- fast5 at 0c3b1cafd: 11 of 11 (22:27:39 to 22:28:50).
 - Failing first (§21.5): `.tmp/832/ff.sh` on 651ff818d's emitter and flatrun.
 
 ### 21.7 What runs only on the main host (x86_64)
