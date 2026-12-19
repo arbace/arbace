@@ -3744,7 +3744,11 @@
                                        :let [rv (nth st 2 nil)]
                                        :when (and (seq? rv) (= 'cast (first rv)) (str/starts-with? (str (second rv)) "PointerCoercion(ReifyFnPointer"))
                                        :let [o (nth rv 2) ft (when (and (seq? o) (= 'const (first o))) (:tc (meta (nth o 2 nil))))]
-                                       :when (and (vector? ft) (= :fndef (first ft)) (number? (second ft)) (empty? (filter type-arg? (nth ft 2))))]
+                                       :when (and (vector? ft) (= :fndef (first ft)) (number? (second ft)) (empty? (filter type-arg? (nth ft 2))))
+                                       ;; (queue 828, H1: an extern block's function is no mono item, as the walk below drops it
+                                       ;; (should_codegen_locally is false for a foreign item): its pointer is a function
+                                       ;; allocation by its link symbol, never a root without a body, `:order`'s nil name)
+                                       :when (not (:foreign (:node (c/def-of (second ft)))))]
                                    (second ft)))
           ;; the collector: from the roots through the calls of our bodies (core's bodies' own uses are the pack's)
           items (loop [todo (vec (concat roots std-roots static-roots)) seen #{} acc []]
@@ -3883,15 +3887,17 @@
                              [(str (second (:data d))) (try-fact #(hash-map :symbol (instance-symbol {:def (:id d) :args []})
                                                                             :def (str "DefId(0:" (rustc-def-index (:id d)) " ~ " (def-path-text (:id d)) ")")))]))
           ;; queue 828 (after-tags 51, 52): every static of the crate by its def path (`tu::tu_x`; :statics keys by name alone,
-          ;; the last of a name kept), each marked :export when an extern indicator names it (no_mangle, export_name: rustc's
-          ;; collector roots it, codegen gives it external linkage) and :extern-block for an extern block's (no initializer)
+          ;; the last of a name kept), each marked :extern-block for an extern block's (no initializer) and :export when an
+          ;; extern indicator names it (no_mangle: rustc's codegen gives it external linkage, static_visibility) or #[used]
+          ;; (828's fix round, M3: reachable.rs' has_custom_linkage makes it reachable, so never internalized; 831's `used`)
           static-defs (into {} (for [d (c/defs) :when (str/starts-with? (str (:kind d)) "Static")
                                      :let [e (try (let [dt (str "DefId(0:" (rustc-def-index (:id d)) " ~ " (def-path-text (:id d)) ")")]
                                                     ;; (the path as build-run reads it from :def, the crate's segment dropped)
                                                     [(second (re-find #" ~ [^:]+::(.*)\)$" dt))
                                                      (cond-> {:symbol (instance-symbol {:def (:id d) :args []}) :def dt}
                                                        (nil? (:expr (:node d))) (assoc :extern-block true)
-                                                       (and (:expr (:node d)) (extern-indicator? (:names (attrs-of (:id d))))) (assoc :export true))])
+                                                       (and (:expr (:node d)) (let [nm (:names (attrs-of (:id d)))] (or (extern-indicator? nm) (nm "used"))))
+                                                       (assoc :export true))])
                                                   (catch Throwable _ nil))]
                                      :when (first e)]
                                  e))

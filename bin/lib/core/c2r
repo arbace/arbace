@@ -34,7 +34,7 @@
 # (refused c2r-asm, each reason named) and c2r-tu-heap.c (with .main.c, refused c2r-vla), 818's c2r-ldouble.c,
 # c2r-complex.c, c2r-va-pointer.c and c2r-classify.c, c2r-ldouble-refusals.c, c2r-va-refusals.c and c2r-vla-refusals.c (refused c2r-wide,
 # c2r-va and c2r-vla, each reason named), 828's c2r-tu-addr.c, c2r-tu-hidden.c and c2r-tu-listhead.c (each with its .main.c, linked
-# by symbol: statics across units, after-tags 51 and 52) (by path), then CR4b's sample test/core/kernel/cgo-sample.txt
+# by symbol: statics across units, after-tags 51 and 52) and its fix round's c2r-tu-fnptr.c and c2r-tu-samename.c (by path), then CR4b's sample test/core/kernel/cgo-sample.txt
 # (ids and paths, as cgo-sample takes them). --only LIST: a file of ids or checkout paths instead. A row a program:
 #   ID  S=N V=N of TOTAL (the functions main reaches printed safe, printed as unsafe fn: V and U)  unsafe=U (unsafe blocks in the
 #   functions)  raw=R (raw-pointer types in the functions and statics)  det=same|differs  rt=same|differs|error
@@ -192,18 +192,21 @@ c2r_run_one() {
 # RS (its root's and its modules') a definition of external linkage in rust-front's module LL (`@NAME = global|constant`), as
 # rustc's collector roots it and its codegen links it, so that another unit (a C shim, the kernel's) finds it by its symbol;
 # prints the statics that are not (NAME and its linkage words, `tu_x internal global`; NAME declared only; NAME absent), comma-
-# separated, nothing when every one is
+# separated, nothing when every one is. (828's fix round: the attribute's static found past other attributes, `#[used]`, and
+# with any visibility, `pub(crate)` (M4); `@"NAME"` and rustc's `dso_local` read as LLVM writes them (L2))
 c2r_link_bad() {
-  local nm l bad=()
+  local nm l bad=() out x
   [ -f "$1" ] && [ -f "$2" ] || return 0
   while IFS= read -r nm; do
-    l=$(grep -m1 -E "^@$nm = " "$2")
+    l=$(grep -m1 -E "^@(\"$nm\"|$nm) = " "$2")
     if [ -z "$l" ]; then bad+=("$nm absent")
-    elif [[ $l =~ ^@[^\ ]+\ =\ (global|constant)\  ]]; then :
+    elif [[ $l =~ ^@[^\ ]+\ =\ (dso_local\ )?(global|constant)\  ]]; then :
     elif [[ $l == *" = external "* ]]; then bad+=("$nm declared only")
     else bad+=("$nm $(awk '{ for (i = 3; i <= NF; i++) if ($i ~ /^(private|internal|external|extern_weak|weak|weak_odr|linkonce|linkonce_odr|common|available_externally|dso_local|thread_local|unnamed_addr|local_unnamed_addr|global|constant)$/) printf "%s%s", (i > 3 ? " " : ""), $i; else exit }' <<< "$l")"); fi
-  done < <(awk '/#\[unsafe\(no_mangle\)\]/ { m = 1; next } m && match($0, /^[ \t]*pub static (mut )?(r#)?[A-Za-z_][A-Za-z0-9_]*:/) { s = substr($0, RSTART, RLENGTH); sub(/:$/, "", s); sub(/.* /, "", s); sub(/^r#/, "", s); print s } { m = 0 }' "$1")
-  [ ${#bad[@]} -eq 0 ] || { printf '%s' "${bad[0]}"; printf ', %s' "${bad[@]:1}"; echo; }
+  done < <(awk '/^[ \t]*#\[unsafe\(no_mangle\)\][ \t]*$/ { m = 1; next } m && /^[ \t]*#\[/ { next }
+                m && match($0, /^[ \t]*(pub(\([a-z]+\))? )?static (mut )?(r#)?[A-Za-z_][A-Za-z0-9_]*:/) { s = substr($0, RSTART, RLENGTH); sub(/:$/, "", s); sub(/.* /, "", s); sub(/^r#/, "", s); print s } { m = 0 }' "$1")
+  [ ${#bad[@]} -eq 0 ] && return 0
+  out=${bad[0]}; for x in "${bad[@]:1}"; do out+=", $x"; done; echo "$out"
 }
 
 # c2r_judge CW N...: §15.5's judges 3 and 4 over the translated programs N (CW/rs/N.rs, CW/N/c.nodes, CW/c2r.tsv's rows): the
@@ -292,7 +295,7 @@ run_c2r_sample() {
   t0=$(date +%s)
   cw=$work/c2r; rm -rf "${cw:?}"; mkdir -p "$cw"
   if [ -n "$only" ]; then grep -v '^#' "$only" | grep . > "$cw/all.txt"
-  else { echo test/core/kernel/c2r-rung1.c; echo test/core/kernel/c2r-statics.c; echo test/core/kernel/c2r-pointers.c; echo test/core/kernel/c2r-bitfields.c; echo test/core/kernel/c2r-atomics.c; echo test/core/kernel/c2r-builtins.c; echo test/core/kernel/c2r-compound.c; echo test/core/kernel/c2r-packed.c; echo test/core/kernel/c2r-vectors.c; echo test/core/kernel/c2r-dispatch.c; echo test/core/kernel/c2r-variadic.c; echo test/core/kernel/c2r-sxj.c; echo test/core/kernel/c2r-nested.c; echo test/core/kernel/c2r-nested-reentered.c; for x in global-fp global-table var-name escape libc-name clash; do echo test/core/kernel/c2r-nested-$x.c; done; echo test/core/kernel/c2r-asm.c; echo test/core/kernel/c2r-alloca.c; for x in block-extern table-fn asm-effects names vla va-words int128 func anon tu-array tu-initcall tu-object constant-p asm-shim tu-shim asm-refusals tu-heap ldouble ldouble-refusals complex va-pointer va-refusals vla-refusals classify tu-addr tu-hidden tu-listhead; do echo test/core/kernel/c2r-$x.c; done; grep -v '^#' "$root/test/core/kernel/cgo-sample.txt" | grep .; } > "$cw/all.txt"; fi
+  else { echo test/core/kernel/c2r-rung1.c; echo test/core/kernel/c2r-statics.c; echo test/core/kernel/c2r-pointers.c; echo test/core/kernel/c2r-bitfields.c; echo test/core/kernel/c2r-atomics.c; echo test/core/kernel/c2r-builtins.c; echo test/core/kernel/c2r-compound.c; echo test/core/kernel/c2r-packed.c; echo test/core/kernel/c2r-vectors.c; echo test/core/kernel/c2r-dispatch.c; echo test/core/kernel/c2r-variadic.c; echo test/core/kernel/c2r-sxj.c; echo test/core/kernel/c2r-nested.c; echo test/core/kernel/c2r-nested-reentered.c; for x in global-fp global-table var-name escape libc-name clash; do echo test/core/kernel/c2r-nested-$x.c; done; echo test/core/kernel/c2r-asm.c; echo test/core/kernel/c2r-alloca.c; for x in block-extern table-fn asm-effects names vla va-words int128 func anon tu-array tu-initcall tu-object constant-p asm-shim tu-shim asm-refusals tu-heap ldouble ldouble-refusals complex va-pointer va-refusals vla-refusals classify tu-addr tu-hidden tu-listhead tu-fnptr tu-samename; do echo test/core/kernel/c2r-$x.c; done; grep -v '^#' "$root/test/core/kernel/cgo-sample.txt" | grep .; } > "$cw/all.txt"; fi
   grep '^test/.*\.c$' "$cw/all.txt" > "$cw/paths.txt" || true
   grep -v '^test/.*\.c$' "$cw/all.txt" > "$cw/ids.txt" || true
   : > "$cw/list.tsv"
@@ -471,8 +474,18 @@ run_c2r() {
 #                  the crate's definition (828, after-tag 51)
 #   rf-export-internal rust-front's codegen giving a no_mangle      the link judge (c2r-tu-listhead.c: every TU static
 #                  static internal linkage (828, after-tag 52)     internal, the run still equal)
-# An rf-* fault is rust-front's, not the raiser's: its fixture raised unfaulted, the fault planted in codegen for that
-# program alone (RF_FAULTS=pK=NAME, arbace.rust.back.check/emit-mono).
+#   rf-static-novalue rust-front's build-run losing every crate     the front (c2r-tu-object.c: "no value for static ...",
+#                  static's value (828's fix round, H2)           never declared [0 x i8] and read at address 0, the run's)
+#   rf-static-name rust-front's build-run looking a static up by  the run (c2r-tu-samename.c: the TU's `q`, `cnt` or `nm`
+#                  its bare name, its def path ignored (828's      the harness's, or the reverse)
+#                  fix round, M2: §15.14 D4)
+#   is-dup-def     no fault: two definitions of one symbol (the   the front (c2r-tu-dupdef.c: "symbol g already defined",
+#                  TU's `g` and the harness's) (828's fix round,  as rustc's; merged, the run would differ)
+#                  M1)
+# An rf-* fault is rust-front's, not the raiser's: its fixture raised unfaulted, the fault planted in codegen or build-run for
+# that program alone (RF_FAULTS=pK=NAME, arbace.rust.back.check/emit-mono, arbace.rust.front.build-run/batch-main). An is-*
+# control plants nothing: its fixture as it is, refused by the judge it names (a rule refusing an input; c2r-sample's list
+# leaves it out).
 # A fault NAME:JUDGE:PATH raises PATH, a fixture refused unfaulted (its refusal the control's subject), not c2r-controls.c.
 c2r_faults=(wrap-plain:run ptr-scale:run post-pre:run struct-ref:run static-write:run call-order:run loop-false:run layout-offset:layout dispatch-state:run va-promote:front dispatch-addr:run
             alloca-release-first:run alloca-leak:run nested-reenter:run:test/core/kernel/c2r-nested-reentered.c escape:run:test/core/kernel/c2r-nested-escape.c
@@ -484,7 +497,9 @@ c2r_faults=(wrap-plain:run ptr-scale:run post-pre:run struct-ref:run static-writ
             asm-unqualified:run:test/core/kernel/c2r-tu-shim.c tu-nomangle:print:test/core/kernel/c2r-tu-object.c
             f80-round:run:test/core/kernel/c2r-ldouble.c f80-fold:run:test/core/kernel/c2r-ldouble.c
             cplx-mul:run:test/core/kernel/c2r-complex.c
-            rf-static-first:run:test/core/kernel/c2r-tu-object.c rf-export-internal:link:test/core/kernel/c2r-tu-listhead.c)
+            rf-static-first:run:test/core/kernel/c2r-tu-object.c rf-export-internal:link:test/core/kernel/c2r-tu-listhead.c
+            rf-static-novalue:front:test/core/kernel/c2r-tu-object.c rf-static-name:run:test/core/kernel/c2r-tu-samename.c
+            is-dup-def:front:test/core/kernel/c2r-tu-dupdef.c)
 c2r_fixture=test/core/kernel/c2r-controls.c
 
 # c2r_refuser CW N: the first judge of §15.5's order that refuses N (print, layout, front, run), none (its run ci's),
@@ -533,6 +548,27 @@ c2r_address_controls() {
   done
 }
 
+# c2r_link_controls CC: the link judge (c2r_link_bad) on a planted crate and module, CC's scratch (828's fix round, the review's
+# jt/b.rs): a no_mangle static past `#[used]` and a `pub(crate)` one found (M4), `@"Q"` and `dso_local` passing (L2), a raw
+# identifier's, and one finding with no trailing comma (L1)
+c2r_link_controls() {
+  local d=$1/link r want
+  mkdir -p "$d"
+  printf '%s\n' '#[unsafe(no_mangle)]' 'pub static K: i32 = 1;' '#[unsafe(no_mangle)]' 'pub static mut D: i32 = 1;' '#[unsafe(no_mangle)]' \
+    'pub static mut Q: i32 = 1;' '#[unsafe(no_mangle)]' '#[used]' 'pub static mut U: i32 = 1;' '#[unsafe(no_mangle)]' 'pub(crate) static mut PC: i32 = 1;' \
+    'static mut NOT_EXPORTED: i32 = 1;' 'mod tu {' '    #[unsafe(no_mangle)]' '    pub static mut r#type: i32 = 1;' '    #[unsafe(no_mangle)]' '    pub static mut tu_d: i32 = 1;' \
+    '    #[unsafe(no_mangle)]' '    pub static mut tu_gone: i32 = 1;' '}' > "$d/b.rs"
+  printf '%s\n' '@K = constant [4 x i8] c"\01\00\00\00", align 4' '@D = dso_local global [4 x i8] c"\01\00\00\00", align 4' \
+    '@"Q" = global [4 x i8] c"\01\00\00\00", align 4' '@U = internal global [4 x i8] c"\01\00\00\00", align 4' \
+    '@PC = internal global [4 x i8] c"\01\00\00\00", align 4' '@NOT_EXPORTED = internal global [4 x i8] c"\01\00\00\00", align 4' \
+    '@type = internal unnamed_addr global [4 x i8] c"\01\00\00\00", align 4' '@tu_d = external global [0 x i8], align 1' > "$d/b.ll"
+  printf '%s\n' '#[unsafe(no_mangle)]' 'pub static mut X: i32 = 1;' > "$d/c.rs"; printf '%s\n' '@X = internal global [4 x i8] zeroinitializer, align 4' > "$d/c.ll"
+  for r in "b|U internal global, PC internal global, type internal unnamed_addr global, tu_d declared only, tu_gone absent" "c|X internal global"; do
+    want=${r#*|}; r=$(c2r_link_bad "$d/${r%%|*}.rs" "$d/${r%%|*}.ll")
+    if [ "$r" = "$want" ]; then echo "   ok   control link ${want%%,*}...: $r"; else echo "   FAIL control link: '$r', not '$want'"; fi
+  done
+}
+
 run_c2r_controls() {
   local cc=$work/c2r-controls t0 x f k=0 pids=() bad=0 st row n r want jobs=${C2R_JOBS:-2} tr=() rff
   t0=$(date +%s)
@@ -545,7 +581,7 @@ run_c2r_controls() {
   for x in base "${c2r_faults[@]}"; do
     f=${x%%:*} fx=$c2r_fixture; [ "${x#*:*:}" != "$x" ] && fx=${x#*:*:}
     ( d=$cc/raise-$f; mkdir -p "$d"; printf '%s\t%s\tgnu23\t\t%s\n' "$fx" "$root" "$fx" > "$d/list.tsv"
-      unset C2R_FAULT; case $f in base|rf-*) ;; *) export C2R_FAULT=$f ;; esac
+      unset C2R_FAULT; case $f in base|rf-*|is-*) ;; *) export C2R_FAULT=$f ;; esac
       c2r_raise "$d" 1 ) &
     pids+=($!); if [ ${#pids[@]} -ge 3 ]; then wait "${pids[0]}"; pids=("${pids[@]:1}"); fi
   done
@@ -577,7 +613,8 @@ run_c2r_controls() {
     else echo "   FAIL control fault $f: refused by the ${r%% *} judge, not by the $want judge it names (${r#* })"; bad=$((bad + 1)); fi
   done | tee "$cc/controls.txt"
   c2r_address_controls "$cc" | tee -a "$cc/controls.txt"
+  c2r_link_controls "$cc" | tee -a "$cc/controls.txt"
   bad=$(grep -c '^   FAIL' "$cc/controls.txt")
-  echo "core.kernel c2r-controls: ${#c2r_faults[@]} faults (the raiser's, rust-front's rf-*) and their base (${c2r_fixture##*/}), the address rule's $(grep -c '^   [a-zA-Z]* *control address ' "$cc/controls.txt") planted pairs; $bad not refused by their judge or failing; $(( $(date +%s) - t0 )) s"
+  echo "core.kernel c2r-controls: ${#c2r_faults[@]} faults (the raiser's, rust-front's rf-*, and is-* fixtures as they are) and their base (${c2r_fixture##*/}), the address rule's $(grep -c '^   [a-zA-Z]* *control address ' "$cc/controls.txt") planted pairs, the link judge's $(grep -c '^   [a-zA-Z]* *control link' "$cc/controls.txt"); $bad not refused by their judge or failing; $(( $(date +%s) - t0 )) s"
   [ "$bad" = 0 ]
 }

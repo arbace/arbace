@@ -2232,7 +2232,8 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   P: *mut i32 = (&raw mut A as *mut i32).wrapping_add(2);`, a const fn's call, which rustc accepts since 1.61) faults at
   0x0 in both modes. c2r prints no such initializer today (numbers, `&raw` of a static, a function's `Some`, a label's
   state number), so no c2r row depends on it. A run whose static the CTFE refused judges nothing: as G10's E0425, the
-  refusal should refuse the program.
+  refusal should refuse the program. (Queue 828's fix round, §15.14 item 7's H2: it does now, by name, "no value for static
+  P", in the record-less mode; s17's line is that refusal. The CTFE of the const fn's call stays open.)
 
 **The judges, a program at a time, in order (K2-Q1, taken):**
 1. the structured unit raised and its judges (§11.5) pass;
@@ -2531,7 +2532,11 @@ struct resolved through the first: refused by the run judge).
   unit's declaration (rustc's collector roots it). **Queue 828 retires that workaround (§15.14; awaiting the user's word,
   decision 49 stays the user's ruling until then):** rust-front's codegen now does both (after-tags 51 and 52), so each unit's
   undefined names are in its own extern block and link by symbol to the other's `#[unsafe(no_mangle)] pub` items, as ci and
-  the kernel link them; the shared types alone stay the root's by `use`. The TU as the kernel holds it, its
+  the kernel link them; the shared types alone stay the root's by `use`. What the retirement cost: at 828's first commit,
+  one shape the `use` paths ran equal was refused, a TU static initialized with a pointer to a function the harness defines
+  (`int (*tu_fp)(int) = h_fn;`, an ops table naming another unit's function: "no body for", mono rooting the extern block's
+  function as an item of the crate); 828's fix round lays that pointer out as a function allocation by its link symbol
+  (§15.14 item 7, H1; c2r-tu-fnptr.c), after which no shape is known that the `use` paths ran and the symbol linking does not. The TU as the kernel holds it, its
   extern block whole and its types its own, is printed beside (`pN.tu.rs`), round-tripped by repr/rust, and compiled only by
   rustc in the oracle tier.
 - **The names judge:** a record both units define with the same C content (c-sig: tag, or kind and members, nested records by
@@ -2704,19 +2709,39 @@ t4, `int *tu_px = &tu_x;`, and s1b), the kernel's `LIST_HEAD` self-reference and
    codegen (one place, but a second resolution beside codegen's, which meets the same symbol from std's bodies too); (c) keep
    the first static met and keep linking by path (decision 49). *Recommended and taken: (a).* Control `rf-static-first` (the
    first one kept: c2r-tu-object.c's `tu_total` declared, the run faults at address 0).
-2. **828-D2, every `no_mangle` static a root.** With no record (c2r's route, build-run's record-less run), every static of the
-   crate an extern indicator names (`no_mangle`, `export_name`: mono's `extern-indicator?`, as rustc's collector roots it) is
-   laid out from its own value (the run's CTFE of its body, `:static-value`) into the allocations of the crate's last body
+2. **828-D2, every static a root.** rustc's collector roots every static of the crate, whatever its visibility or attributes
+   (rust-src 1.99.1, compiler/rustc_monomorphize/src/collector.rs:1650-1654, RootCollector::process_item: each
+   `DefKind::Static` a `MonoItem::Static`); a static with an extern indicator or `#[used]` is reachable
+   (compiler/rustc_passes/src/reachable.rs:433-456, has_custom_linkage), so static_visibility never internalizes it
+   (compiler/rustc_monomorphize/src/partitioning.rs:779-800). (828's first commit rooted only the statics an extern indicator
+   names and said that was the collector's rule; it was narrower, and a `#[used]` static nothing names was dropped: the
+   review's M3.) With no record (c2r's route, build-run's record-less run), every static of the crate but an extern block's
+   is laid out from its own value (the run's CTFE of its body, `:static-value`) into the allocations of the crate's last body
    (`*root-statics*`, marked `:root`), and codegen defines each after that body, so after every body has named what it names
-   (a foreign declaration of a root's symbol met first, D1's case). Options: (a) this; (b) a module-level form of roots
-   (`mir/roots`) codegen reads apart from the bodies (cleaner, but a second path through `alloc-sym!`, which lives inside a
-   body's codegen); (c) roots in a run with a record too (the record's statics carry no value for a static no body names: no
-   CTFE there). *Recommended and taken: (a)*, with no record only; a record's run keeps rustc's record as before (proposed
-   after-tag: a `no_mangle` static no body names, against rustc's IR on the main host).
-3. **828-D3, external linkage.** A static an extern indicator names is emitted `@X = global` (or `constant`), not `internal`,
-   as rustc's codegen_static links an exported item; the crate's other statics stay `internal`. With no record only (mono's
-   `:static-defs` carry `:export`); a record's run unchanged. Control `rf-export-internal` (every no_mangle static internal:
-   the run equal, the link judge refuses it).
+   (a foreign declaration of a root's symbol met first, D1's case); a root neither exported nor `#[used]` whose value the CTFE
+   cannot give is left out (internal and named by nothing, it is unobservable; rustc would evaluate it, and its E0080 is
+   not Arbace's to invent), an exported one so is refused by name (item 7, H2). Options: (a) rustc's whole rule, as now; (b)
+   828's first rule, extern indicators alone (smaller, but 831's `#[used]` and `#[link_section]` statics, which only a section
+   names, would be dropped); (c) a module-level form of roots (`mir/roots`) codegen reads apart from the bodies, so that the
+   roots do not ride the last body of `:order` (the review's L9: if that body ever dropped out of the module the roots would go
+   with it; with no record a refused body refuses the module, so it cannot happen today, but a record's run would meet it);
+   (d) roots in a run with a record too (the record's statics carry no value for a static no body names: no CTFE there, and
+   build-run's `:static-value` is the record-less run's; large, proposed for filing). *Recommended and taken: (a)*, with no
+   record only, the carrier the last body (c) left for when a record's run roots.
+3. **828-D3, external linkage.** A static `no_mangle` names, or `#[used]`, is emitted `@X = global`, not `internal`, as
+   rustc's static_visibility leaves a reachable static uninternalized (partitioning.rs:779-800; reachable.rs:433-456); the
+   crate's other statics stay `internal` (rustc's Visibility::Hidden, then internalized). Mono's `:static-defs` carry
+   `:export`, in both modes since the fix round (item 7, main's (b)). Not as rustc: an immutable static is `global`, never
+   `constant` (rustc's codegen_static marks a non-mut Freeze static constant; build-run's record-less values carry no
+   mutability, which predates 828, and c2r prints every external object `static mut`: the review's L3, for main);
+   `dso_local` is not printed (rustc's should_assume_dso_local for an executable's own statics, mono_item.rs; check.ae's
+   comparison drops linkage); `export_name` gives no external name (the symbol stays the mangled one, which predates 828; c2r
+   never prints `export_name`: the review's L4, for main). Options: (a) this, exported or `#[used]` external and every other
+   static internal; (b) every crate static external and hidden (simpler, a C unit could then bind a symbol rustc keeps
+   internal, which hides a missing `no_mangle`); (c) rustc's whole rule, `constant`, `dso_local` and `export_name`'s name
+   included (L3 and L4: the values' mutability and the symbol's name, beyond this round). *Recommended and taken: (a)*, (c)'s
+   parts proposed for filing. Control `rf-export-internal` (every no_mangle static internal: the run equal, the link judge
+   refuses it).
 4. **828-D4, a static by its def path.** A built body carries each static allocation's def path (`:alloc-statics`, as
    def_path_str writes it: `tu::tu_x`), a static's value's relocation carries it (`:path`), and build-run finds the static by
    it before its name (mono's `:static-defs`: every static by its path, marked `:export` or `:extern-block`); an allocation's
@@ -2739,4 +2764,45 @@ t4, `int *tu_px = &tu_x;`, and s1b), the kernel's `LIST_HEAD` self-reference and
    harness names, the harness's counter the TU declares). Each faults at address 0 at 0376489d1 (c2r-tu-object.c too, linked
    by symbol) and runs equal to ci at queue 828. The controls `rf-static-first` and `rf-export-internal` are rust-front's: the
    fixture raised unfaulted, the fault planted in codegen for that program alone (`RF_FAULTS=pK=NAME`, read by
-   arbace.rust.back.check's `emit-mono`).
+   arbace.rust.back.check's `emit-mono`, and since the fix round by build-run's `batch-main` too).
+7. **828's fix round (its review: ready with fixes).** None of these is ruled either.
+   - **H1, a foreign function's pointer in a static's value.** Mono rooted every function a static's initializer reifies,
+     an extern block's function too, which has no body: its name nil in `:order`, build-run's "no body for " with nothing
+     after it (arbace/rust/front/build_run.ae's `body-form`). The extern block's function is no mono item (rustc's
+     should_codegen_locally is false for a foreign item, collector.rs:1075-1080), as mono's walk of the bodies already drops
+     it; its pointer in a static's value is CTFE's function allocation by its link symbol (`fn-ptr-symbol`), which codegen's
+     `:fn` allocation declares when the module lacks it. Fixture c2r-tu-fnptr.c (the review's q3: `110 5 5 5`, `112 102`),
+     refused at 828's first commit; the review's r8m, r8a and r8b at rust-front's base too.
+   - **H2, a crate static with no value.** With every local static in mono's `:static-defs`, build-run found one whose value
+     the CTFE could not give and codegen declared it `external global [0 x i8]`: a read of address 0, where the base refused
+     by name ("no static a::D in the record"; the review's r5b, `&dyn T` statics, and r9). Now a static of the crate (its
+     allocation's `:crate-static`, its path) that no body's allocation defines by the module's end is refused, "no value for
+     static a::D" (codegen's `static-refusal`, emit-mono's), never declared as another unit's: rustc's CTFE evaluates every
+     static and never declares one of its own crate. Options: (a) this, at the module's end (a static declared by one body and
+     defined by another stays right); (b) build-run throwing in `fix-static` when a static has no bytes and no CTFE value
+     (earlier, but a record's run whose body lacks a static's bytes another body defines would be refused wrongly); (c)
+     codegen refusing each `:static` allocation of the crate without bytes (the same as (b)). *Recommended and taken: (a).*
+     Control `rf-static-novalue` (build-run losing every crate static's value: refused by the front by name; without the
+     rule, the run's address-0 fault).
+   - **M1 and L5, two definitions of one symbol.** Codegen kept the first definition and dropped a second silently (two
+     modules' `#[no_mangle] static G`: both read the first's value; a TU's `int g = 1;` and the harness's `int g = 2;`). Now a
+     static's definition meeting another static's definition of its symbol (another `:def`), or a function the module
+     defines of that symbol, is refused, "symbol G already defined", as rustc's predefine_static fails define_global
+     (rustc_codegen_llvm/src/mono_item.rs:27-45, SymbolAlreadyDefined); the same static met again stays one. Control
+     `is-dup-def` (c2r-tu-dupdef.c, the review's q1, as it is: refused by the front; merged, the run would differ). ci's
+     side, which links the two units' `g` (after-tag 87), is not this rule's.
+   - **M2, D4's control.** c2r-tu-samename.c (the review's q2 and q8: internal objects and string literals whose names the
+     harness's share, and a root whose initializer names one of them) runs equal; control `rf-static-name` (the def path
+     ignored when a name is known, the review's mutant MC: the run differs).
+   - **Main's (b) and (d), one rule for both modes.** With a record, build-run's statics were the record's by their last
+     segment and mono's `:statics` by name, the last of a name kept: two modules' statics of one name became one, and a
+     `no_mangle` static was `internal`. Now mono's `:static-defs` by def path join the statics in both modes, so a record's run
+     finds a static by its path first and gives an exported one external linkage, as the record-less run does. Roots stay the
+     record-less run's (item 2's (d), large: proposed for filing).
+   - **The link judge** (item 5) finds a `no_mangle` static past other attributes (`#[used]`) and of any visibility
+     (`pub(crate)`) (M4), reads `@"NAME"` and `dso_local` as LLVM writes them (L2) and prints its findings with no trailing
+     comma (L1); c2r-controls plants its inputs (c2r_link_controls: each of those found or passed).
+   - **D1 and D2 depend on each other (L6).** A declaration met after the crate's definition of its symbol would replace it
+     (the review's mutant MA) were the roots not defined after the last body: a root defines over the declaration again, so
+     codegen's guard against a declaration replacing a definition is untested and redundant today, kept for a module whose
+     roots do not come last (item 2's (c)).
