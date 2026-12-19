@@ -8964,7 +8964,9 @@ this host's day limits needs `ARBACE_PRINT_JOBS=2` (four threads filled 6 GiB of
 
 **DECISION J-S4-D5: the page's counts.** *Built: (a), as recommended; not ruled.*
 - (a) **jsi's page verb prints its AOT counts in an AOT program (`pageAOT`), as `run` and `run-batch` do: jsi alone prints
-  nothing new; jsi's key moves (d9d67303… to bbf8a301c77098fa…), its records must not move (`bin/jsi check --essential`: 1,037 rows, 0 not passing, 0 differing; `bin/jsi page --check --essential`: page/scene and js/hello pass, 9 and 3 controls held; 12:37-12:38 UTC).**
+  nothing new; jsi's key moves (d9d67303… to bbf8a301c77098fa…), its records must not move (`bin/jsi check --essential`:
+  1,037 rows, 0 not passing, 0 differing; `bin/jsi page --check --essential`: page/scene and js/hello pass, 9 and 3
+  controls held; 12:37-12:38 UTC).**
 - (b) Counts in corejs (Run printing them at exit): the page verb returns through os.Exit, corejs never sees its end.
 - (c) No counts: a page row equal on its outputs alone, blind to a unit left to jsi's machine (the withheld control could not bite).
 - *Recommended: (a).*
