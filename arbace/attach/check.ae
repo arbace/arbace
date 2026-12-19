@@ -24,9 +24,8 @@
                         haskell:CORPUS[@ROOT],... (repr/haskell's ghc-9.14.1 plan or test/haskell/eval-corpora.edn's corpora,
                         each module read natively in mode :full with the installation ARBACE_HASKELL_INST names), OCaml's
                         ocaml:CORPUS[@ROOT],... (test/ocaml/corpora.edn's corpora, each file read natively in mode :full under
-                        its path relative to the corpus's base, the selection's count and digest test/core/attach-corpora.edn's);
-                        every
-                        STEP-th item, or list:FILE (one {:id :args} a line, as MODE list prints them); MODE both (each read
+                        its path relative to the corpus's base: the selection's count test/ocaml/corpora.edn's :files and
+                        test/core/attach-corpora.edn's, its lines and digest attach-corpora.edn's); every STEP-th item, or list:FILE (one {:id :args} a line, as MODE list prints them); MODE both (each read
                         both ways and judged), local or attached (one path, for its speed and memory), list (the items printed,
                         so that an attached run's process loads no crop to list them). One line a failure, one a read thrown both ways alike, then the totals:
                         items, judged the same, thrown both ways alike (not judged), files a second each way, the server's start-up, the processes' peak memory"
@@ -785,7 +784,7 @@
     (concat
       (for [[i a l r] (map vector (range) args local rem)]
         [(str nm " sample " (inc i)) (nil? (same crop l r))
-         (str (when (:verb a) (str (:verb a) " ")) (cond (:path a) (let [^String q (:path a)] (if (str/starts-with? q (str root "/")) (subs q (inc (count root))) q)) (:jar a) (str (subs (:jar a) (inc (count root))) "!" (:entry a)) :else (pr-str (:text a))) (when (:full a) " (:full)") (when (:inst a) " (:inst)") (when (:hspp a) " (:hspp)") (when (:minor a) (str " (:minor " (:minor a) ")")) (when (:mode a) (str " " (:mode a))) (when (:profile a) (str " (:profile " (:profile a) ")")) ": "
+         (str (when (:verb a) (str (:verb a) " ")) (cond (:path a) (let [^String q (:path a)] (if (str/starts-with? q (str root "/")) (subs q (inc (count root))) q)) (:jar a) (str (subs (:jar a) (inc (count root))) "!" (:entry a)) :else (pr-str (:text a))) (when (:full a) " (:full)") (when (:file a) (str " (:file " (pr-str (:file a)) ")")) (when (:toplevel a) " (:toplevel)") (when (:inst a) " (:inst)") (when (:hspp a) " (:hspp)") (when (:minor a) (str " (:minor " (:minor a) ")")) (when (:mode a) (str " " (:mode a))) (when (:profile a) (str " (:profile " (:profile a) ")")) ": "
               (or (same crop l r) (str "the same both ways (" (if (and (map? l) (:forms l)) (str (count (:forms l)) " forms" (when (:error l) ", an error")) (pr-str l)) ")"))
               (when (zero? i) (str "; the server started in " (:start-ms h) " ms")))])
       [[(str nm " print") (every? #(and (first %) (second %)) prints)
@@ -1141,10 +1140,12 @@
   .mli files under its :where's paths under its base, as bin/repr-ocaml's corpus_list selects them (C locale order of the path
   relative to the base): the tarball's tree (:ocaml-5.5.0; default the checkout's .tmp/repr-ocaml/ocaml-5.5.0), an opam
   package's (:opam-*; the base .tmp/repr-ocaml/opam, the package's directory under it), go-whim's tree (:go-whim, ROOT the
-  tree bin/go-whim resolves, needed) or the checkout's (:root, no @ROOT). Refused before any read: a base that is not a
-  directory, a selection whose count is not the corpus's :files, or whose digest (sums-digest of the selection's sha256sum
-  lines, \"SHA256  REL\") is not the one test/core/attach-corpora.edn records for it (measured from the pins' own tarballs,
-  the corpora file recording none; queue 788, CR10-O2). Each read natively in mode :full under REL, as the round trip's native
+  tree bin/go-whim resolves, needed) or the checkout's (:root, no @ROOT). Refused before any read, in this order: a base that
+  is not a directory; a selection whose count is not the corpus's :files in test/ocaml/corpora.edn, or not its :files in
+  test/core/attach-corpora.edn (so that the two tables cannot drift apart; queue 788's review, L1); whose lines (newline bytes,
+  as wc -l counts them) are not attach-corpora.edn's :lines; or whose digest (sums-digest of the selection's sha256sum lines,
+  \"SHA256  REL\") is not attach-corpora.edn's :digest (measured from the pins' own tarballs, the corpora file recording
+  none; queue 788, CR10-O2). Each read natively in mode :full under REL, as the round trip's native
   read --root names its files; the id CORPUS/REL, the item's :corpus CORPUS. A file in two corpora read once, under its first."
   [^String root ^String spec]
   (let [corpora (:corpora (read-string (slurp (str root "/test/ocaml/corpora.edn"))))
@@ -1174,6 +1175,15 @@
                      _ (when-not (= (count rels) (:files cp))
                          (throw (ex-info (str "attach corpus: " id " under " bdir " selects " (count rels) " files, not its :files "
                                               (:files cp) " (test/ocaml/corpora.edn)") {})))
+                     rec (or (get digests id) (throw (ex-info (str "attach corpus: " id " has no row in test/core/attach-corpora.edn") {})))
+                     _ (when-not (= (count rels) (:files rec))
+                         (throw (ex-info (str "attach corpus: " id " under " bdir " selects " (count rels) " files, not its :files "
+                                              (:files rec) " (test/core/attach-corpora.edn)") {})))
+                     nl (reduce + 0 (for [r rels :let [^bytes b (java.nio.file.Files/readAllBytes (.toPath (java.io.File. base ^String r)))]]
+                                      (loop [i 0 n 0] (if (< i (alength b)) (recur (inc i) (if (== 10 (long (aget b i))) (inc n) n)) n))))
+                     _ (when-not (= nl (:lines rec))
+                         (throw (ex-info (str "attach corpus: " id " under " bdir ": its files hold " nl " lines, not its :lines "
+                                              (:lines rec) " (test/core/attach-corpora.edn)") {})))
                      _ (digest-check! id bdir (get-in digests [id :digest]) "test/core/attach-corpora.edn"
                                       (for [r rels] [r (java.io.File. base ^String r)]))]
                r rels

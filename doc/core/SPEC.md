@@ -3809,7 +3809,10 @@ refused, where b136791a0's judge took it for the same). Its `.ae` writer
   `.mli`, an implementation otherwise). Its value `{:forms [FILE]}`, FILE the `(ocaml/impl ...)`, `(ocaml/intf ...)` or
   `(ocaml/toplevel ...)` form, or `{:error ERROR}`, the `(ocaml/error KIND MESSAGE)` form of a file the parser (in mode
   `:full`, or the layout's lexer) rejects. `:print` `{:forms [FILE]}`: mode `:full`'s the file's bytes (`full-text`, a byte
-  mark its byte) as Latin-1 characters, one a byte; else the printer's text (`print-file`).
+  mark its byte) as Latin-1 characters, one a byte; else the printer's text (`print-file`). The contract, for a client: the
+  string's encoding follows the file form's `:mode`. When it is `:full`, encode the string as ISO-8859-1 to get the file's
+  bytes (as UTF-8 it would double every non-ASCII byte); otherwise it is decoded text, written as UTF-8. Python's crop
+  (786) has the same rule (queue 788's review, L3).
 - **CR10-A15 (a):** the forms' maps are the reader's, plain; the writer writes a map's entries in their order (the file form's
   `{:file :ocaml :mode :layout}`, a node's attributes), which CR6 does not keep, so the judge's printer sorts (`ocaml-sorted`,
   CR10-P3 (b), CR10-O4); the control `ocaml canon-removed` (the sort undone: 5 of 10 samples refused, the `.ae` texts differ).
@@ -4052,6 +4055,7 @@ order, so a value read back from CR6 (its map entries in the kernel printer's or
 - (c) The judge leaves Python's `.ae` text out: the writer's own text unproved, as CR10-A15 (b).
 - (d) CR6 keeps an array map's order: the encoder is queue 784's, not this one's.
 - *Recommended: (b).* Built by queue 786's fast-forward (main's word, 2026-12-18), listed for the user.
+- *Ruled (the user, 2026-12-18): (b).*
 
 **DECISION CR10-P4: Python's corpora, which reads.**
 - (a) **Mode `:full`, the round trip's level 4 read** (each node's `:pos`, the tokens, the encoding): mode `:lines`' forms are
@@ -4122,6 +4126,7 @@ pass).
 - *Recommended: (a).* Built: Haskell's ghc-9.14.1 6, testsuite 619, nofib 27, samples and synthetic 0; Python's corpora 0
   (786's runs); other crops' corpora none, so a thrown read there now fails the run until its bound is recorded (C++'s
   gxx-old-deja's 2 NullPointerExceptions of §17.11's C++ part, fixed by queue 771 on its branch, among them).
+- *Ruled (the user, 2026-12-18): (a).*
 
 **DECISION CR10-H7: the installation's keys, in the request and in the gate** (queue 787c, the review's L4 and L6).
 - (a) **`:inst` and `:hspp` absolute, a relative one refused** (the server's directory is not the client's, and the read runs in
@@ -4133,6 +4138,7 @@ pass).
 - (b) Relative paths resolved against the module's directory: a request's meaning then depends on `:file`.
 - (c) The gate derives the installation (8 s, the corpus's tarball fetched, about 34 MB): the gate's step would fetch.
 - *Recommended: (a).* Built.
+- *Ruled (the user, 2026-12-18): (a).*
 
 #### Decisions 788 adds (CR10-O1 onwards)
 
@@ -4158,7 +4164,8 @@ an opam package's an empty `.extracted`.
   path relative to the base, a file's kind by its extension.
 - (b) Both modes: twice the reads for no form `:full` lacks (`:lines`' forms are `:full`'s less the layout).
 - (c) The files the record passes by a toplevel's read (`own verdict: read as the toplevel reads ...`) read with `:toplevel`
-  too: a second read of 17 files, whose plain read the record classes already.
+  too: a second read of the 9 files the record passes so (12 with the 3 it passes "as the script reads it"), whose plain
+  read the record classes already.
 - *Recommended: (a).* Carried; (b) owed as a run.
 
 **DECISION CR10-O4: CR10-A15 (a) for OCaml's `.ae` text.** `write-forms` writes a map's entries in their order.
@@ -4211,6 +4218,7 @@ the embedded set's load closure; 740 added the assembly's, Wasm's and the JVM's 
   so an edit to any of them rebuilds the executables and reruns the steps on them; the crops' readers would ship ahead of their
   re-seed windows.
 - *Recommended: (a).* Carried; for the user.
+- *Ruled (the user, 2026-12-18): (a).*
 
 **The control** (`bin/core-kernel attach embedded`, `attach_embedded` in bin/lib/attach/program.bash; the full tier's step
 core-attach-embedded): the embedded namespaces loaded as `host_compile` loads them, status 1 when a file of
