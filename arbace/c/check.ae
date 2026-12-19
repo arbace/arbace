@@ -846,6 +846,34 @@
 ;; Type forms (§5)
 
 (def ^:dynamic *base* nil) ; c/base: a c/group's shared type
+(def ^:dynamic *base-form* nil) ; a member c/group's shared type form (K3-D5's *enum-post*)
+
+(def ^:dynamic *enum-post*
+  "K3-D5: the GNU attributes written after the type specifiers of the declaration whose base type form is being parsed,
+  {:form F :attrs V}. gcc's c-parser.cc c_parser_enum_specifier takes the attributes after an enumeration's `}` as the
+  type's (its postfix_attrs, 4160-4163, given to finish_enum); repr/c's forms keep them as the declaration's :c/decl-attrs and
+  :c/type-attrs (cc's grammar has no place after the enumeration's body), so check-enum takes :c/type-attrs' when F is its
+  own form, a definition. `enum e {...} const __attribute__((packed))` reads the same, though gcc gives that one to the
+  declaration." nil)
+
+(defn- spec-base
+  "A declarator's type form down to its base type form (the specifiers' type)."
+  [f]
+  (loop [f f] (if (and (seq? f) (contains? '#{* array fn const volatile restrict atomic _Nonnull __seg_gs __seg_fs} (first f))) (recur (last f)) f)))
+
+(defn- enum-def-form? [f] (and (seq? f) (= 'enum (first f)) (vector? (last f))))
+
+(defn- decl-post
+  "The binding of *enum-post* for a declaration's base type form `tf` and the metadata `m` of a declarator."
+  [tf m]
+  (let [b (spec-base tf)]
+    (when (and (enum-def-form? b) (seq (:c/type-attrs m))) {:form b :attrs (:c/type-attrs m)})))
+
+(defmacro ^:private with-post
+  "`body` with *enum-post* bound for the declaration's base type form `tf` and a declarator's metadata `m`."
+  [tf m & body]
+  `(binding [*enum-post* (decl-post ~tf ~m)] ~@body))
+
 
 (def ^:dynamic *auto-init*
   "Whether the initializer of a C23 `auto` object is being checked: a tag it declares is an error (CS152)."
@@ -992,11 +1020,21 @@
      (when (~vm? v#) (doseq [n# u#] (note-use! n#)))
      v#))
 
+(declare parse-type*)
+
 (defn parse-type
   "A type form's type (§5.1); struct, union and enum definitions in it defined where they stand,
   their annotations and their expressions' written."
   [f]
-  (when-let [sp (and (instance? arbace.lang.IMeta f) (:c/spec (meta f)))] (type-pos-attrs! (:c/type-attrs sp) :type))
+  (let [sp (and (instance? arbace.lang.IMeta f) (:c/spec (meta f)))]
+    (when sp (type-pos-attrs! (:c/type-attrs sp) :type))
+    ;; K3-D5: a type name's specifiers (sizeof, a cast, a compound literal): an enumeration's `}` attributes
+    (if-let [p (when sp (decl-post f sp))]
+      (binding [*enum-post* p] (parse-type* f))
+      (parse-type* f))))
+
+(defn- parse-type*
+  [f]
   (cond
     (nil? f) t-int
     (symbol? f)
@@ -1039,7 +1077,7 @@
                                   (let [pm (meta p)
                                         nm (ident p)
                                         t (cond (and nm (not (seq? p)) (or (:tag pm) (and kr (:c/implicit-int pm))))
-                                                (parse-type (or (:tag pm) 'int))
+                                                (with-post (:tag pm) pm (parse-type (or (:tag pm) 'int)))
                                                 (and nm (seq? p) (= 'c/id (first p)))
                                                 (parse-type (:tag pm))
                                                 kr t-int
@@ -1096,24 +1134,28 @@
              (let [[_ t w] m tt (parse-type t) wv (:v (binding [*line* (or (:line (meta m)) *line*)] (exi w)))]
                [{:name nil :t tt :bits (long (or wv 0))}])
              (and (seq? m) (= 'c/group (first m)))
-             (let [bt (parse-type (second m))]
-               (binding [*base* bt] (member-forms (drop 2 m))))
+             (let [bt (with-post (second m) (meta (first (drop 2 m))) (parse-type (second m)))]
+               (binding [*base* bt *base-form* (second m)] (member-forms (drop 2 m))))
              (and (seq? m) ('#{struct union} (first m)))
              (let [t (parse-type m)] [{:name nil :t t :align (some #(when (= "aligned" (first %)) (aligned-value (second %))) (attrs-of (meta m) :c/after-attrs))}])
              (ident m)
              (let [mm (meta m)
                    _ (attr-args! mm)
-                   t (vectorize (parse-type (:tag mm)) mm)
+                   t (vectorize (with-post (:tag mm) mm (parse-type (:tag mm))) mm)
                    _ (binding [*line* (or (:line mm) *line*)] (decl-position-attrs! mm :member t))
                    bits (when (contains? mm :c/bits) (:v (binding [*line* (or (:line mm) *line*)] (exi (:c/bits mm)))))
                    as (attrs-of mm :c/attrs :c/after-attrs :c/decl-attrs)
+                   ;; K3-D5: packed after an enumeration's `}` is the enumeration's (*enum-post*), not the member's
+                   ep (and (enum-def-form? (spec-base (if (= 'c/base (:tag mm)) *base-form* (:tag mm))))
+                           (some #(= "packed" (first %)) (attr-items (:c/type-attrs mm))))
+                   mpacked (some #(= "packed" (first %)) (if ep (attrs-of mm :c/attrs :c/after-attrs) as))
                    al (some #(when (= "aligned" (first %)) (aligned-value (second %))) as)
                    al (if-let [x (:c/alignas mm)] (max (long (or al 1)) (long (or (:v (exi x)) 1))) al)
                    al (if-let [x (:c/alignas-type mm)] (max (long (or al 1)) (align-of (parse-type x))) al)]
                [(cond-> {:name (ident m) :t t}
                   (some? bits) (assoc :bits (long bits))
                   al (assoc :align al)
-                  (some #(= "packed" (first %)) as) (assoc :mpacked true))])
+                  mpacked (assoc :mpacked true))])
              :else (let [t (parse-type m)] [{:name nil :t t}])))
          ms)))
 
@@ -1254,6 +1296,24 @@
       (not neg) t-ulong
       :else t-long)))
 
+(defn- enum-packed-type
+  "gcc's compatible type of a packed enumeration (K3-D5; gcc 15.2's c-decl.cc finish_enum, 10175-10235, under TYPE_PACKED, 10201):
+  signed when its least value is negative, the precision its least and greatest values need in that signedness (tree.cc's
+  tree_int_cst_min_precision, 6634: a negative value's complement's bits, one more when signed, 1 for 0 and -1), and the
+  narrowest integer type of that precision (c-common.cc's c_common_type_for_size, 2343: QI, HI, SI, DI and TI's modes, whose
+  type ENUM_UNDERLYING_TYPE names by their precision again: signed or unsigned char, short, int, long, __int128)."
+  [vals]
+  (let [vals (if (seq vals) vals [0])
+        signed (boolean (some neg? vals))
+        prec (fn [v] (let [^BigInteger b (biginteger (if (neg? v) (-' -1 v) v))]
+                       (if (zero? (.signum b)) 1 (+ (.bitLength b) (if signed 1 0)))))
+        p (long (reduce max (map prec vals)))]
+    (cond (<= p 8) (if signed {:k :schar} {:k :uchar})
+          (<= p 16) (if signed {:k :short} {:k :ushort})
+          (<= p 32) (if signed t-int t-uint)
+          (<= p 64) (if signed t-long t-ulong)
+          :else (if signed {:k :int128} {:k :uint128}))))
+
 (def ^:dynamic *enum-decl*
   "Whether the enum being checked is a declaration's whole specifiers (`enum e : T;`, where an underlying type may stand
   without the list)." false)
@@ -1279,6 +1339,12 @@
         body (first (filter vector? args))
         pre0 (when tag (.get ^HashMap (:tags (top-scope)) tag))
         under (when-let [u (:c/underlying (meta f))] (parse-type u))
+        ;; K3-D5: GNU's packed on the definition (finish_enum's decl_attributes, c-decl.cc 10153): after `enum` (:c/attrs), after
+        ;; its `}` in an empty declaration (:c/type-attrs) or in a declarator's specifiers (*enum-post*); a fixed underlying type
+        ;; keeps its own (finish_enum's TYPE_PACKED block is for an enumeration without one, 10184)
+        packed (and body (some #(= "packed" (first %))
+                               (concat (attrs-of (meta f) :c/attrs :c/type-attrs)
+                                       (when (and *enum-post* (identical? f (:form *enum-post*))) (attr-items (:attrs *enum-post*))))))
         ;; CS174 (a): the underlying type's own text defined this enumeration (`enum f : typeof (sizeof (enum f : T { B })) { B }`)
         nested-under (boolean (and tag body under
                                    (let [^HashMap now (.get ^HashMap (:tags (top-scope)) tag)]
@@ -1365,7 +1431,8 @@
                   (binding [*line* line0] (err! (str "redeclaration of enumerator '" nm "'"))))
                 (declare! nm {:kind :enumconst :t ct :v v}))
               (recur (next es) (when (some? v) (+' v 1)) ct (if (some? v) (conj vals v) vals) (conj names nm)))
-            (do (when-not under (.put r :under (if (seq vals) (enum-type-of vals) t-uint)))
+            (do (when-not under (.put r :under (cond packed (enum-packed-type vals) (seq vals) (enum-type-of vals) :else t-uint)))
+                (when (and packed (not under)) (.put r :packed true))
                 (.put r :complete true)
                 (.remove r :defining)
                 (when redef (.remove redef :redefining))
@@ -2892,7 +2959,7 @@
                   (when (and (not (file-scope?)) (:extern (:m prev)))
                     (err! (str "declaration of '" n "' with no linkage follows extern declaration")))))
             t (binding [*tag-context* (if cx? "underspecified object declaration" *tag-context*)]
-                (vectorize (parse-type (or (:tag m) 'int)) m))
+                (vectorize (with-post (:tag m) m (parse-type (or (:tag m) 'int))) m))
             _ (when cx? (constexpr-object-check! t))
             ;; the alignment specifiers' alignment (6.7.6; 0 none), kept in the entry's :m for the builder's layout (queue 173:
             ;; it laid every object out at its type's alignment)
@@ -2956,7 +3023,7 @@
         named (vec (keep (fn [p]
                            (let [pm (meta p) nm (ident p)]
                              (if (and nm (or (:tag pm) (:c/implicit-int pm) (seq? p) kr))
-                               (let [t (parse-type (or (:tag pm) 'int))]
+                               (let [t (with-post (:tag pm) pm (parse-type (or (:tag pm) 'int)))]
                                  (declare! nm {:kind :obj :t (case (:k (unq t)) :array (ptr (:of (unq t))) :fn (ptr t) t) :linkage :n})
                                  [nm t pm p])
                                (let [t (parse-type p)]
@@ -3036,14 +3103,14 @@
       (let [t (parse-type (list 'fn ps (or (:tag (meta ps)) 'int)))]
         (when (:thread_local m) (err! "storage class specifier '_Thread_local' in a function declaration"))
         (record! nm (declare-object! n t m :fn nil false)))
-      (let [t (parse-type (:tag m))]
+      (let [t (with-post (:tag m) m (parse-type (:tag m)))]
         (record! nm (declare-object! n t m :fn nil false))))))
 
 (defn- check-typedef [f]
   (let [[_ nm tf] f
         n (ident nm)
         m (meta nm)
-        t (vectorize (parse-type tf) m)
+        t (vectorize (with-post tf m (parse-type tf)) m)
         t (if-let [al (some #(when (= "aligned" (first %)) (aligned-value (second %))) (attrs-of m :c/attrs :c/after-attrs :c/decl-attrs))]
             (assoc t :talign al) t)
         ;; transparent_union on a typedef: a transparent copy of a complete union (c-attribs.cc)
@@ -3084,7 +3151,7 @@
       c/group (let [[_ tf & ds] f
                     bt (binding [*tag-context* (if (some #(and (seq? %) (:constexpr (meta (second %)))) ds)
                                                  "underspecified object declaration" *tag-context*)]
-                         (parse-type tf))]
+                         (with-post tf (let [d (first ds)] (when (and (seq? d) (next d)) (meta (second d)))) (parse-type tf)))]
                 (binding [*base* bt] (doseq [d ds] (check-decl d))))
       c/static-assert (let [[_ e] f r (exi e)]
                         (if (and (integer? (:v r)) (zero? (:v r)) (not= :nullptr (:k (unq (:t r)))) (not (cx :exec-charset))) (err! "static assertion failed")))

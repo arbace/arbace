@@ -1261,6 +1261,13 @@ The SysV x86-64 psABI's, which gcc follows (cc's `abi.go` holds the same tables 
   `unsigned int` when none is negative and all fit, `int` when some is negative and all fit, else
   `unsigned long` or `long` (measured: `enum { A0, A1 }` is `unsigned`, its constants `int`;
   `enum { X = 1, Y = 0x100000000 }` is `unsigned long`, C23's constants of the enumerated type).
+  **Packed** (GNU's `packed` after `enum` or after the list's `}`, queue 816, K3-D5): without a fixed underlying type, the
+  narrowest of `signed`/`unsigned char`, `short`, `int`, `long` holding the values, signed when one is negative (gcc 15.2's
+  c-decl.cc `finish_enum` with `TYPE_PACKED`): `enum { A, B = 255 } __attribute__((packed))` is `unsigned char`, size and
+  alignment 1; `-1` and `128` need `short`. A fixed underlying type keeps its own; the constants stay `int`. The forms keep the
+  attributes after `}` as the declaration's `:c/type-attrs`, which the checker gives the enumeration being defined there (so
+  `} const __attribute__((packed))`, which gcc gives the declaration, reads as packed too). `-fshort-enums` is not read.
+  Measured from gcc's source, its run owed: `test/c/run/packed-enum.c`.
 - `#pragma pack(n)`, `__attribute__((packed))`, `aligned(n)`, `alignas` change the layout as gcc does.
 - `__attribute__((ms_struct))` lays a structure out as gcc's documented Microsoft layout (x86 type attributes, `-mms-bitfields`):
   bit-fields share a unit of their type's size only while the types' sizes agree and the next one fits; a new unit at the type's

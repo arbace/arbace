@@ -2437,3 +2437,16 @@ The measurement found four gaps in Arbace's general GNU C:
 - one in the checker: a packed enum's size is 4, not gcc's 1. This is a layout bug that c2r's layout lines would carry.
 
 The note's §3.1 has their places.
+
+**The user's ruling (2026-12-19, about 07:25 UTC, relayed by main for queue 816):** "K3-D1..D8 all as recommended": D1 to D8 (a),
+with D3 (b) as K4's first slice. So: D1 a second program shape in c2r, the TU; D2 each TU-shaped fixture judged hosted by a
+harness against ci; D3 asm in C shims printed by repr/c for K3, K4 opening with `asm!` for register-operand asm; D4
+`__builtin_constant_p` by the checker's integer-constant-expression rule, classed where gcc's inlining folds otherwise; D5 the
+checker's packed enum fixed as general GNU C; D6 K3's reads from gcc's `-E` on the demo's host, regenerated and checked by
+digest; D7 `__func__` and anonymous members in c2r's core rules; D8 the brief's §5 ten, reordered by the executed set.
+
+**D5, as built (queue 816):** arbace.c.check gives a packed enumeration without a fixed underlying type gcc's narrowest type
+(doc/c/SPEC.md §12.3; gcc 15.2's c-decl.cc `finish_enum`), for the attribute after `enum` and after `}`, which repr/c's forms
+keep as the declaration's `:c/type-attrs`; packed after `}` stays off the member. The fixture is test/c/run/packed-enum.c (self-
+checking, in the essential check and AOT lists; gcc's run owed to the oracle tier). c2r's layout lines read the checker's
+`:under`, so they follow.
