@@ -260,15 +260,20 @@
   "A test file's upstream path, its pin's :path, by the test file's path (check binds it): the key of suite-fixups."
   {})
 
-(def ^:private renamed
+(def ^:private renamed*
+  "renamed's text of test file test, its upstream path up: memoized by both (queue 823's review, L3)."
+  (memoize (fn [^String test up]
+             (let [s (rn/rename (String. (java.nio.file.Files/readAllBytes (.toPath (java.io.File. test))) "UTF-8"))
+                   fix (get suite-fixups up)]
+               (if fix (fix s) s)))))
+
+(defn- renamed
   "A test file's text renamed as bin/clojure-tests renames the suite (arbace.repr.clojure.rename: the vendored Clojure's names,
   its resource paths, not the suite's own clojure.test-clojure.*) (CR9-34), then its renaming artifacts fixed as the suite fixes
-  them (suite-fixups, by *upstream*'s path, CR9-82); read once, before any control, through no var of the namespace checked (a
-  control's reader made a writer would truncate the file)."
-  (memoize (fn [^String test]
-             (let [s (rn/rename (String. (java.nio.file.Files/readAllBytes (.toPath (java.io.File. test))) "UTF-8"))
-                   fix (get suite-fixups (get *upstream* test))]
-               (if fix (fix s) s)))))
+  them (suite-fixups, by *upstream*'s path, CR9-82); read once (for the path and its upstream path), before any control, through
+  no var of the namespace checked (a control's reader made a writer would truncate the file)."
+  [^String test]
+  (renamed* test (get *upstream* test)))
 
 (def test-resources
   "The test files loaded as a source on the path (bin/lib/core/clojure-sample's NS/path, ARBACE_PATH), not by load-string: a
@@ -334,7 +339,13 @@
         (with-redefs-fn (into {} (for [[vn g] b] [(or (find-var (symbol vn)) (refuse (str "no var " vn " to bound"))) g])) f)
         (finally
           (doseq [^Thread t @bound-threads] (.interrupt t) (.join t 10000))
-          (reset! bound-threads [])
+          ;; a thread alive after its join would write after the restore: the test refused by name, the properties
+          ;; left as they are (queue 823's review, L2)
+          (let [alive (filter #(.isAlive ^Thread %) @bound-threads)]
+            (reset! bound-threads [])
+            (when (seq alive)
+              (refuse "with-bounds: " tn ": " (count alive) " bounded thread(s) alive 10 s after the interrupt and join; "
+                      "the process's properties not restored")))
           ;; by System's setters: getProperties is a copy on this runtime (jrt's), Java's the table itself
           (let [now (props)]
             (doseq [k (keys now) :when (not (contains? saved k))] (System/clearProperty k))
