@@ -1126,6 +1126,40 @@
     (is (= :not-judged (dg/control-result w dgs rds (assoc c :reference "g/z.c"))))
     (is (= :left (dg/control-result w (dissoc dgs "g") rds c)))))
 
+;; Queue 814: test/c/refused/'s programs. The control _control/ftoi-enum-mutated's rule on the real file and its real read: ftoi-enum's
+;; read passes against its own directives and fails, by its message, against them with one word changed; a FROM not once in the text
+;; is no mutation. The builder's refusals (test/c/dg-wording.edn's :builder-refusals): the refusal in the entry's words passes, a build
+;; not refused or refused in other words fails, and a checker's error on the line makes the entry stale.
+
+(deftest refused-mutated-message
+  (let [refused (str (System/getProperty "user.dir") "/test/c/refused")
+        h (host/load-host "test/c/host")
+        text (slurp (str refused "/ftoi-enum.c"))
+        d (dg/analyze text)
+        r (dg/read-file h refused {:name "ftoi-enum.c" :read (str refused "/ftoi-enum.c") :fc (host/file-config [] "gnu23")} :compile)
+        w (dg/load-wording)
+        md (dg/mutated-directives text ["is not an integer constant" "is not an integral constant"])]
+    (is (= [:pass] (dg/verdict d r)))
+    (is (nil? (dg/message-verdict w "ci-refused/ftoi-enum.c" d r)))
+    (is (= [:pass] (dg/verdict md r)))
+    (is (= :message (first (dg/message-verdict w "ci-refused/ftoi-enum.c" md r))))
+    (is (nil? (dg/mutated-directives text ["is not an octal constant" "is not an integral constant"])))
+    (is (nil? (dg/mutated-directives "a x a" ["a" "b"])))))
+
+(deftest builder-refusals
+  (let [d (dg/analyze "/* { dg-do compile } */\nint a[n]; /* { dg-error \"variably modified\" } */\nint b;\n")
+        e {:lines [2] :builder "^size of an incomplete type "}
+        refused {:status :refused :class :incomplete :message "size of an incomplete type [*]int"}]
+    (is (= [:pass "refused by the builder: size of an incomplete type [*]int"] (dg/builder-verdict e d (assoc (ok {}) :build refused))))
+    (is (= :builder (second (dg/builder-verdict e d (assoc (ok {}) :build {:status :built})))))
+    (is (= :builder (second (dg/builder-verdict e d (ok {})))))
+    (is (= :builder (second (dg/builder-verdict e d (assoc (ok {}) :build (assoc refused :message "an incomplete type"))))))
+    (is (= :stale (second (dg/builder-verdict e d (assoc (ok {2 1}) :texts {2 "2: variably modified 'a' at file scope"} :build refused)))))
+    ;; an error on a line no directive expects still fails
+    (is (= :extra (second (dg/builder-verdict e d (assoc (ok {3 1}) :texts {3 "3: e"} :build refused)))))
+    ;; a read that failed is judged as any file's
+    (is (= :crash (second (dg/builder-verdict e d nil))))))
+
 (deftest run-controls
   (let [dir (java.io.File. (str (System/getProperty "user.dir") "/.tmp/ci-judge-test-controls/c"))
         _ (.mkdirs dir)

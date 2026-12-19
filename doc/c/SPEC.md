@@ -1428,8 +1428,9 @@ on (2274-2276, -ftrapping-math the default). The checker's `fix-val` (arbace/c/c
 A value in range is folded in every context, a wide one from its exact value (`(long long)9223372036854775807.0L`). Until then
 the checker folded every such constant modulo 2^w (`(int)1e10` 1410065408 everywhere), which neither gcc's fold nor its run
 gives. The controls: test/c/run/ftoi-static.c, ftoi-auto.c and ftoi-vla.c (their own verdicts, gcc's values from its source),
-and test/c/refused/ftoi-enum.c, ftoi-case.c and ftoi-file-array.c (gcc's refusals as dg-error directives; no check of the
-tree judges them, test/c/refused/README); gcc's runs and -fsyntax-only of all six are owed to the oracle tier. Other integer
+and test/c/refused/ftoi-enum.c, ftoi-case.c and ftoi-file-array.c (gcc's refusals as dg-error directives, judged by bin/ci dg
+as test/c/corpora.edn's :ci-refused, in test/c/essential-dg.txt; ftoi-file-array.c's refusal the builder's, test/c/dg-wording.edn's
+:builder-refusals; test/c/refused/README); gcc's runs and -fsyntax-only of all six are owed to the oracle tier. Other integer
 constant expressions (a bit-field's width, `_Static_assert`, `alignas`) are not given gcc's refusal: the checker's value is
 nil there, which its own rules take.
 
