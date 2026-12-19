@@ -1238,7 +1238,38 @@ step 4 (2026-10-07); the others came with later work, as each says:
       (doc/scheme/SPEC.md §8, an Arbace refusal with no class of Chez's).
     - **The survey** of every in-process recursive reader and printer, and whether each has a bound today:
 
-SURVEY-TABLE
+      the probes ran on stage 0 (the seed's compiled code; a namespace `arbace/j2g/embed.ae` excludes loads from the
+      checkout, evaluated), each a child process under an 8 GiB address limit, a text nested 100,000 and 1,000,000 deep;
+      "fatal" is Go's stack overflow (exit 2), "caught" the evaluator's `StackOverflowError` (its 10,000 evaluated calls).
+      Run through `bin/`, an embedded namespace whose source differs from the executable's copy is evaluated
+      (`RT.toolSource`) until the next build.
+
+      | reader or printer | runs | bound today | deep input |
+      |---|---|---|---|
+      | `LispReader` (`read`, `read-string`, the loader) | compiled | `MAX_NEST` 100,000 (this change) | fatal past about 320,000 before it |
+      | `EdnReader` (`arbace.edn`) | compiled | `MAX_NEST` (this change) | fatal past 1 to 3 million before it |
+      | repr/scheme `read-all` (and attach's `read-local` over it) | compiled | `max-nest` 10,000 (this change) | fatal past about 92,000 before it |
+      | repr/c's parser (`arbace/repr/c/parse.ae`) | compiled | `*max-nest*` 4,000 (`StackOverflowError`, a `:panic` value) | refused |
+      | repr/python (`native/parse-text`, `astjson/read-forms`) | compiled | the tokenizer's 200 brackets, the parser's `MAXSTACK` 6,000 | refused |
+      | repr/go (`parse/parse-file`, go/parser) | compiled | go/parser's 100,000 | refused; the converter and printer not probed |
+      | `pr`, `pr-str` (`arbace/core_print.ae`) | compiled | `*print-level*` (nil by default) | a list 300,000 deep prints; fatal from about 400,000 |
+      | `arbace.pprint/pprint` | compiled | none | fatal at 1,000,000 (300,000 takes about 2 minutes) |
+      | `hash`, `=` | compiled | none needed | 1,000,000 deep: fine |
+      | j2g's `arbace.j2g.meta/read-json` | compiled | none | fatal at 1,000,000 |
+      | repr/llvm `read-module` (`parse-type`, `parse-value`, `parse-md-value`) | compiled | none | fatal from 200,000 |
+      | repr/llvm's type printer (`print/type-str`) | compiled | none | 100,000: over 200 s (quadratic) |
+      | repr/cpp's native parser (`parse-cast-expr`) | compiled | none (sema's `max-analyze-depth` 4,000 after it) | fatal from 300,000; parentheses 100,000: over 300 s |
+      | repr/clojure's `text/form-end`, `resolve-conditionals` | compiled | none | fatal from 300,000; `#?(` 100,000: over 200 s |
+      | repr/rust's native parser | evaluated, `ensure-sufficient-stack` | none: each red zone a new thread | 20,000 parentheses: over 240 s |
+      | repr/haskell `native/read-text` (and after-tag 45's parsing001.hs) | evaluated | the evaluator's | caught |
+      | repr/java's parser | evaluated on stage 0; compiled in javac's tool executable | the evaluator's on stage 0, none compiled | caught on stage 0; not probed compiled |
+      | repr/mlir `generic`, repr/wasm `text`, cargo's `read-json` | evaluated | the evaluator's | caught |
+      | repr/ocaml (menhir's tables), repr/asm, repr/jvm, `arbace.tablegen` | evaluated | an explicit stack, lines, the class file's size | not probed |
+      | repr/js | jsi, a separate program; its dump read by `read-string` | `MAX_NEST` | covered |
+      | the printers of repr/c, cpp, python, go, haskell, wasm, mlir, jvm | compiled (c, cpp, python, go) or evaluated | none | not probed: their input is bounded by their readers or by `MAX_NEST` |
+
+      A form read at `MAX_NEST` prints (`pr-str` holds to about 300,000), so the bound keeps the round trip; the others
+      that end the process on a deep input are proposed as after-tag items, one each.
 
 ## Dialect divergences
 
