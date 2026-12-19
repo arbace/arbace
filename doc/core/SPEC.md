@@ -1507,6 +1507,9 @@ personality-free layer is: C's fragment, CR5-Q5 (a)), in place of `none.c.ae`, w
 - **When it names what only C++'s lowered runtime defines** (a name neither the module, the layer nor musl defines:
   `__cxa_throw`, a `type_info`, libstdc++'s), it is `unit` (820-eh-3): its fragment unit is judged and its bar checked against
   the composed path's fragment (C++'s check route, `*ci*` false, as llvmi lowers a module that unwinds), and it is counted.
+  Only C++'s runtime's names may stay unresolved: Itanium's mangled names (`_Z`), `__cxa_`, `__gxx_`, `_Unwind_`,
+  `__dynamic_cast` (libsupc++'s dyncast.cc; cpp.runtime.hello names it) and `__gcc_personality_v0`. A module
+  that leaves any other name unresolved `fail`s, with the names given (820's review, L1; 820-eh-3 (c)).
 - **Its link and runs are `bin/core-kernel llvm --linked RTLIB`'s:**
   - the fragment is linked with C++'s lowered runtime and musl as `arbace.cpp.run`'s build-linked-prebuilt links a program
     (the libraries' closure, the runtime's constructors called by an `_init` unit, the C++ libraries pruned);
@@ -1517,30 +1520,53 @@ personality-free layer is: C's fragment, CR5-Q5 (a)), in place of `none.c.ae`, w
 - **The composed run** of a module that links the layer (the fixtures): its C, C++'s check route, linked with the layer as a
   unit of its own and musl.
 
-**The fixtures** `test/core/kernel/llvm-eh-catch.ll`, `-cleanup.ll`, `-nested.ll` and `-rethrow.ll` (Arbace's own IR, one
-construct each). Each module carries a small Itanium ABI in IR, as little as eh.c.ae's layer asks (820-eh-4):
+**The fixtures** `test/core/kernel/llvm-eh-catch.ll`, `-cleanup.ll`, `-nested.ll` and `-rethrow.ll`, and after 820's review
+`-filter.ll`, `-clauses.ll`, `-calls.ll` and `-rets.ll` (the review's probes, adopted). They are Arbace's own IR. Each module
+carries a small Itanium ABI in IR, as little as eh.c.ae's layer asks (820-eh-4):
 - `__cxa_allocate_exception` and `__cxa_throw` (libsupc++'s header layout, the class `GNUCC++\0`, `_Unwind_RaiseException`);
 - `__cxa_begin_catch`, `__cxa_end_catch`, and `__cxa_rethrow` (`_Unwind_Resume_or_Rethrow`);
-- `std::terminate`, and two `type_info`s whose vtable's slot 4, `__do_catch`, takes its own type alone.
+- `std::terminate`, and `type_info`s whose vtable's slot 4, `__do_catch`, takes its own type alone (and in the four adopted,
+  a Base that also takes A).
+- `__cxa_throw` and `__cxa_rethrow` end as libsupc++'s do: gcc-15.2.0/libstdc++-v3/libsupc++/eh_throw.cc, functions
+  `__cxa_throw` and `__cxa_rethrow`, from test/cpp/corpora.edn's pinned `:gcc-15.2.0` tarball. A raise that returns begins a
+  catch and calls `std::terminate`. The C++ runtime's own throw relies on the test after the raise, so a missing test there
+  prints `terminate` (status 3), as it would with libsupc++. Before the review they returned instead, which hid it (820's
+  review, M2).
 
-The four constructs:
+The constructs:
 - **catch:** an invoke whose callee returns, then one that throws, into a landing pad whose first clause misses and whose
   second takes it; phis on both edges, and the selector against `llvm.eh.typeid.for`.
 - **cleanup:** a cleanup with a catch clause that misses (selector 0), then resume of a value rebuilt by insertvalue (clang's
   shape).
-- **nested:** a plain call's dummy return (0, not the callee's 99), a landing pad that does not take the exception passing it
-  on, and an invoke inside a handler caught by a second landing pad.
+- **nested:** a plain call that returns at the flag's test (its dummy unseen here), a landing pad that does not take the
+  exception passing it on, and an invoke inside a handler caught by a second landing pad.
 - **rethrow:** `catch (...)`, `__cxa_rethrow` invoked into a cleanup pad that ends the catch and resumes.
+- **filter:** filters that reject, admit with a cleanup, admit before a catch, are empty, follow a missing catch, and admit
+  with no cleanup (the exception passed on).
+- **clauses:** a cleanup with several catches, the clauses' order (two that take the exception: the first wins), an upcast
+  (Base takes A), a typeid asked before any landing pad names its type, and three frames with cleanups in two.
+- **calls:** `may-unwind?`'s cases: a callee or a call site nounwind by an attribute group, indirect invokes and calls, an
+  invoke of a nounwind callee while the flag is set, an empty inline asm, and a throw whose raise is an external call.
+- **rets:** the dummy return of every result class (a struct, a small struct, an array, i128, i256, double, float, ptr,
+  x86_fp80, i1, i16), each seen through a call site marked nounwind.
 
 How they are run and judged:
 - `llvm-direct` runs each on ci, on CR3's evaluator and by the composed path. Each run's status is 0, its error output empty,
   and its output its header's lines.
-- The base, e5d00a606, refuses all four (`direct/unwind`: a personality).
+- The base, e5d00a606, refuses all eight: the first four `direct/unwind` (a personality), the four adopted
+  `direct/intrinsic` (`llvm.eh.typeid.for`, met before any personality).
 - **The controls** (`DIRECT_EH_MUTANT`, the emitter's `*eh-mutant*`, 820-eh-5), each run on ci and the evaluator, each
   required to fail:
-  - `no-flag-test` (no test after a call; an invoke always takes its normal edge) on catch and nested: status 132, the
-    `unreachable` after the thrower reached;
-  - `drop-cleanup` (a landing pad's cleanup clause dropped) on cleanup and rethrow: the cleanup's line is missing.
+  - `no-flag-test` (no test after a call; an invoke always takes its normal edge) on catch and nested: status 3, `terminate`
+    (the raise's return reaches libsupc++'s tail; before the tails, status 132, the `unreachable` after the thrower reached);
+  - `drop-cleanup` (a landing pad's cleanup clause dropped) on cleanup and rethrow: the cleanup's line is missing;
+  - after 820's review (M1), `filter-admits` (a filter never rejects) on filter: status 3, `terminate` (f-reject's exception admitted, passed on and never caught);
+  - `reverse-clauses` (a landing pad's clauses asked last first) on clauses: status 0, but `m(A): type A` for `type Base` and `m-order(A): type Base` for `type A`;
+  - `externals-nounwind` (a call of a function the module only declares taken as nounwind) on calls and catch:
+    status 3, `terminate`, on both. With the fixtures' former `__cxa_throw` (a `ret void` after the raise), catch and nested
+    passed this mutant on all three sides (rerun here), which is what M2 named.
+- Only the control loop sets `DIRECT_EH_MUTANT`. llvm-direct and `bin/core-kernel llvm` unset it first, so an exported one
+  never reaches the corpus's emission or the fixtures' (820's review, L2).
 
 **The 13 that unwind.** Emitted, their units judged and their bars checked (`bin/core-kernel llvm --only` the 13, the VM,
 one thread): 12 `unit`, each unit judged byte for byte (62,589 operations in all; cpp.runtime.hello's 22,113 the largest, 21
@@ -1561,7 +1587,10 @@ their class (1). So no C-pack fragment moves, and §13.8's and §13.9's runs and
 - **820-eh-2. The layer of a module that unwinds.** (a) eh.c.ae's fragment, linked whole in place of none.c.ae when the module
   links without C++'s runtime; C++'s runtime's own copy when it links with it. (b) eh.c.ae for every module. Built: (a).
 - **820-eh-3. A module that names C++'s runtime, with no runtime.** (a) `unit`: its unit is judged and its bar checked, and
-  it is counted, not linked. (b) Linked anyway with the names undefined, so its run fails at the first call. Built: (a).
+  it is counted, not linked. (b) Linked anyway with the names undefined, so its run fails at the first call. Built: (a). Added
+  after 820's review (L1): (c) `unit` only when every name left unresolved is C++'s runtime's (`_Z`, `__cxa_`, `__gxx_`,
+  `_Unwind_`, `__dynamic_cast`, `__gcc_personality_v0`), any other `fail` with its names. Built: (a) with (c). Without (c), a module's own missing function would pass as
+  "names C++'s runtime".
 - **820-eh-4. The fixtures' runtime.** (a) Each fixture carries a small Itanium ABI in IR, so the protocol runs on the VM
   with eh.c.ae and musl alone. (b) Fixtures linked with C++'s lowered runtime only (the main host's). Built: (a).
 - **820-eh-5. The controls' mutants.** (a) A dynamic var of the emitter (`*eh-mutant*`), bound by the verb from
