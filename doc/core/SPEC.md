@@ -3892,6 +3892,32 @@ refused, where b136791a0's judge took it for the same). Its `.ae` writer
 - **Owed:** the compiled server (`bin/heavy-lock bin/core-kernel attach build haskell`, its src/ a copy of arbace/repr/haskell,
   a crop path) and `attach check` and the corpora against it; mode `:lines` over the corpora; the testsuite and nofib under
   their tests' own flags (all.T's, the Makefiles').
+- **Known reader limits (decision 42, (b), the user 2026-12-19, relayed by main).** The 652 thrown reads above are neither a
+  justified rejection (no corpus expects them to fail; queue 815's rule lets a record justify only those) nor left as unjudged
+  counts: they are a class of their own, the reader's known limits, recorded with their evidence and an upper bound, apart from
+  the justified rejections, so that a new crash still fails by name. test/haskell/attach-limits.edn holds each as `[ID CLASS
+  MESSAGE]`, CLASS one of its `:classes`, each with its `:evidence` (which limit, and where): `:full-include` 6 (the boot
+  libraries' R5 modules), `:full-layout` 236, `:full-literate` 12, `:converter-not-a-name` 36 (mode `:full` only, above),
+  `:converter-construct` 332, `:converter-ann` 16, `:forms-escape` 2, `:cpp-include` 7, `:cpp-directive` 3, `:reader-crash` 2
+  (in both modes): ghc-9.14.1 6, testsuite 619, nofib 27, each corpus's count its bound in test/core/attach-thrown.edn, which
+  stays the class's upper bound. Written from a read in process on stage 0 of every file of the three corpora (2026-12-19
+  07:15:46-07:28:01 UTC: 1345, 11227 and 628 files, the derived installation of queue 787's worktree), each message classed by
+  queue 787's patterns, the 652 the 787 run's (by class, the same counts). `arbace.attach.check/known-limits` (Haskell's
+  `hs-known-limits`, which refuses a row of no class or no message, an id twice, and a corpus whose rows are not its bound): a
+  corpus run counts a thrown read whose id and message are a row's (`LIMIT ID: CLASS`, the summary's "N known limits"), fails by
+  name on any other (`UNRECORDED ID: not a recorded limit`, or the record's message where the id is a row's), and fails on a
+  recorded limit whose read now gives a value (`LIMIT PASSES NOW ID`, as Java's records judge a known failure that passes: the
+  row removed and the bound lowered with the fix). C's `:eval-limits` (item 31: stage 0's evaluated read past its stack) stays its
+  own class, a host's limit, not merged. Controls: `attach check`'s `haskell known limits` row (with a stand-in record: a thrown
+  read recorded, under its bound, passes both ways; over a bound of 0 it fails by BOUND; recorded with another message it fails
+  by name; a recorded limit whose file reads fails as passing now; and the real record loads, 652 rows); an injected crash
+  (an overlay of arbace/attach/haskell.ae throwing on nofib's imaginary/ programs; nofib every 5th, mode local): 017e1e4a0's
+  check.ae status 0 (6 thrown, within 27), this tree's status 1, the 3 injected `UNRECORDED` by name and the 3 recorded
+  `LIMIT`. Whole runs here: nofib both ways, 628 files, 601 the same, 27 known limits, status 0 (017e1e4a0's: status 0, by its
+  bound only; 07:29:02-07:39:11 UTC); the testsuite in process, 11227 files, 619 known limits, status 0 (07:41:26-07:51:28);
+  ghc-9.14.1 in process, 1345 files, 6 known limits, status 0 (08:06:36-08:12:30; its run both ways stopped at the kernel
+  script's 1500 s timeout, status 124, the host shared with other runs: both ways, as for the testsuite's, the main host's).
+  `attach check`: 217 judged, 0 failed (08:06:26-08:09:57, with the installation).
 
 #### OCaml (repr/ocaml's native reader, queue 788)
 
@@ -5053,7 +5079,8 @@ cr10-error-records-815-1219 from 54c312c85; the VM, stage 0, 4 cores; logs in th
   - **Haskell** (`{:error TEXT}`, GHC's rejection, judged by equality; throws counted within bounds of 6, 619 and 27, the native
     reader's refusals, §17.11's classes): its error forms want GHC's own rejections as a record, and its throws are converter
     limits, which the rule does not let a record justify: by the rule they are reader findings and ghc-9.14.1, testsuite and
-    nofib go red until fixed or ruled otherwise. Owed to the main host with the user's ruling.
+    nofib go red until fixed or ruled otherwise. Ruled since: decision 42 (b), the throws a class of their own, known reader
+    limits (§17.11's Haskell, "Known reader limits"); its error forms' record still owed.
   - Scheme's two `:unchecked` corpora (above), and the whole corpora both ways named per crop above.
 - **815's review and its fixes** (the VM's review, 2026-12-19 06:14-06:40 UTC, "not ready": H1-H3, M1-M4, L1-L6, item 31; fixed
   on the same branch, stage 0, logs in .tmp/815/; "before" is 93d0c6680's check.ae and attach/c.ae as an overlay, "after" the

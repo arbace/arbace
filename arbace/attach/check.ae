@@ -934,7 +934,7 @@
       (str ":file " (pr-str (:file (nth args ifile))) " the file form's :file both ways: " file-ok
            "; :toplevel an ocaml/toplevel form both ways: " top-ok)]]))
 
-(declare go-tree-check! corpus error-records error-unrecorded thrown-records llvm-thrown-match)
+(declare go-tree-check! corpus error-records error-unrecorded thrown-records llvm-thrown-match known-limits)
 
 (defn- error-records-row
   "CROP error records, the durable control of error-records (queue 790's review, M1): one corpus run both ways over a list of
@@ -1189,6 +1189,40 @@
                                        ["UNRECORDED ERROR asm/recover@1" "the record's rejection"]] [true ""])]
     ["asm error records" ok d]))
 
+(defn- hs-limits-row
+  "haskell known limits (decision 42 (b)): with a stand-in record (known-limits redefined: the corpora are not every host's), a
+  thrown read (synthetic/missing.hs, a file not there) recorded as a limit with its message: in nofib (bound 27), beside the
+  sample Shape.hs read whole, it passes both ways, counted (LIMIT); in synthetic (bound 0) it fails by its bound (BOUND), not by name; recorded with another message it
+  fails by name (UNRECORDED: not a recorded limit); and a recorded limit whose read gives forms (the sample Shape.hs) fails
+  (LIMIT PASSES NOW). And the real record loads (hs-known-limits: its classes, ids and counts its bounds')."
+  [^String root]
+  (let [f (str root "/.tmp/attach-check/haskell-limits.list")
+        miss (str root "/.tmp/attach-check/missing.hs")
+        shape (str root "/test/haskell/sample/Shape.hs")
+        a (fn [p] {:path p :flags ["-haddock"] :full true})
+        m (let [v (outcome #(at/read-local :haskell (a miss)))] (when (and (vector? v) (= :thrown (first v))) (str (second v))))
+        run (fn [items rec mode]
+              (write-bytes f (.getBytes (str (str/join "\n" (map pr-str items)) "\n") "UTF-8"))
+              (let [w (java.io.StringWriter.)
+                    ok (with-redefs [known-limits {:haskell (fn [_] rec)}]
+                         (binding [*out* w] (try (corpus root :haskell (str "list:" f) mode 1) (catch Throwable e (println "thrown:" (.getMessage e)) :thrown))))]
+                [ok (filter #(re-find #"^(LIMIT|UNRECORDED|BOUND) " (str/trim %)) (str/split-lines (str w)))]))
+        has (fn [ls pre] (boolean (some #(str/starts-with? (str/trim %) pre) ls)))
+        lim {:class :stand-in :message m}
+        [o1 l1] (run [{:id "nofib/missing.hs" :corpus "nofib" :args (a miss)} {:id "nofib/Shape.hs" :corpus "nofib" :args (a shape)}]
+                     {"nofib" {"missing.hs" lim}} "both")
+        [o2 l2] (run [{:id "synthetic/missing.hs" :corpus "synthetic" :args (a miss)}] {"synthetic" {"missing.hs" lim}} "local")
+        [o3 l3] (run [{:id "nofib/missing.hs" :corpus "nofib" :args (a miss)}] {"nofib" {"missing.hs" (assoc lim :message "another")}} "local")
+        [o4 l4] (run [{:id "nofib/Shape.hs" :corpus "nofib" :args (a shape)}] {"nofib" {"Shape.hs" lim}} "local")
+        real (try (count (mapcat val ((:haskell known-limits) root))) (catch Throwable e (str "refused: " (.getMessage e))))
+        ok (and m (true? o1) (has l1 "LIMIT nofib/missing.hs") (not (has l1 "UNRECORDED"))
+                (false? o2) (has l2 "BOUND haskell synthetic") (not (has l2 "UNRECORDED"))
+                (false? o3) (has l3 "UNRECORDED nofib/missing.hs: not a recorded limit")
+                (false? o4) (has l4 "LIMIT PASSES NOW nofib/Shape.hs") (integer? real))]
+    ["haskell known limits" (boolean ok)
+     (str "recorded, under its bound, both ways: " (pr-str o1) "; over the bound: " (pr-str o2) " " (pr-str (vec (map str/trim l2)))
+          "; another message: " (pr-str o3) "; a recorded limit read: " (pr-str o4) "; test/haskell/attach-limits.edn: " real " limits")]))
+
 (defn- thrown-row
   "CROP thrown records (queue 815): a read of a file that is not there, CROP/missing (it throws both ways), fails by name, UNRECORDED
   (the crop's thrown-records: none recorded), not only over its bound."
@@ -1387,6 +1421,7 @@
       (when (= crop :go) (go-rows root args local rem))
       (when (= crop :wasm) [(wasm-error-row root)])
       (when (= crop :python) [(py-error-row root)])
+      (when (= crop :haskell) [(hs-limits-row root)])
       (when (= crop :ocaml) [(oc-error-row root)])
       (when (= crop :asm) [(thrown-row root :asm {:path (str root "/.tmp/attach-check/missing.s") :arch "riscv64" :full true})
                            (asm-error-row root)])
@@ -1971,6 +2006,40 @@
              (and (string? (:first want)) (not (str/blank? (:first want))) (= (:first want) msg)
                   (or (nil? it) (nil? (llvm-module-why want it)))))))
 
+(defn- hs-known-limits
+  "Haskell's known reader limits (decision 42 (b), the user 2026-12-19; doc/core/SPEC.md §17.11): test/haskell/attach-limits.edn's
+  rows [ID CLASS MESSAGE], each a read that throws a limit of the converter or the preprocessing (CLASS one of the file's
+  :classes, its evidence: which limit, and where), MESSAGE the thrown read's message; per corpus by KEY (ID CORPUS/KEY, or the
+  id itself where it does not start with its corpus: ghc-9.14.1's PKG/FILE): {:class :message}. Refused when a row's class is
+  not the file's, its message is blank, an id appears twice, or a corpus's count is not its bound in
+  test/core/attach-thrown.edn (the class's upper bound: the limits recorded, no more)."
+  [^String root]
+  (let [{:keys [classes limits]} (read-string (slurp (str root "/test/haskell/attach-limits.edn")))
+        bounds (:haskell (read-string (slurp (str root "/test/core/attach-thrown.edn"))))
+        ids (map first limits)
+        corpora (into #{} (keys bounds))
+        c-of (fn [^String id] (let [c (subs id 0 (max 0 (.indexOf id "/")))] (if (contains? corpora c) c "ghc-9.14.1")))]
+    (doseq [[id c m :as r] limits]
+      (when-not (and (string? id) (contains? classes c) (string? (:evidence (get classes c))) (string? m) (not (str/blank? m)))
+        (throw (ex-info (str "haskell known limits: test/haskell/attach-limits.edn's row " (pr-str r) " has no class of :classes or no message") {}))))
+    (when-not (= (count ids) (count (distinct ids)))
+      (throw (ex-info "haskell known limits: test/haskell/attach-limits.edn names an id twice" {})))
+    (let [m (reduce (fn [m [id c msg]] (let [k (c-of id)]
+                                         (assoc-in m [k (if (str/starts-with? id (str k "/")) (subs id (inc (count k))) id)] {:class c :message msg})))
+                    (into {} (for [k corpora] [k {}])) limits)]
+      (doseq [[k b] bounds :when (not= (count (get m k)) b)]
+        (throw (ex-info (str "haskell known limits: corpus " k " has " (count (get m k)) " recorded limits, not its bound " b
+                             " (test/core/attach-thrown.edn)") {})))
+      m)))
+
+(def known-limits
+  "The crops whose thrown reads include known reader limits (decision 42 (b), the user 2026-12-19): crop -> (fn [root] {CORPUS
+  {KEY {:class :message}}}). A class of its own, apart from a justified rejection (error-records, thrown-records): a limit of
+  the reader, recorded with its evidence and counted against the corpus's bound (test/core/attach-thrown.edn, the limits'
+  count). In a corpus run a thrown read whose id and message are a row's is that limit (LIMIT ID: CLASS); any other thrown read
+  fails by name (UNRECORDED ID: not a recorded limit), and a row whose read now gives a value fails (LIMIT PASSES NOW ID)."
+  {:haskell hs-known-limits})
+
 (def thrown-records
   "The crops whose corpora's thrown reads are checked one by one against a reader's record (queue 789's review, M1), not only
   counted against test/core/attach-thrown.edn's bound: crop -> (fn [root] {CORPUS {KEY MESSAGE}}), an item's id CORPUS/KEY. A
@@ -2390,7 +2459,8 @@
   thrown, or none selected); when a corpus's reads thrown (both ways alike, or on the one side read) are more than its bound
   in test/core/attach-thrown.edn (the crop's corpus by the item's :corpus, else its id's first name; a corpus not there, none);
   where the crop has thrown-records, on a thrown read not recorded there by its id and message (queue 789's review, M1);
-  where the crop has error-records, on an error form not recorded there (queue 790's review, M1); and on a value with :misread (the reader's own check that its forms file reads back as its forms, Haskell's), named and
+  where the crop has known-limits, on a thrown read not a recorded limit by its id and message, and on a recorded limit whose
+  read gives a value (LIMIT PASSES NOW; decision 42 (b)); where the crop has error-records, on an error form not recorded there (queue 790's review, M1); and on a value with :misread (the reader's own check that its forms file reads back as its forms, Haskell's), named and
   counted apart, never the same (the review's L1). An item of a corpus its crop's error-records has :unchecked (its record owed)
   names each error form it holds, UNCHECKED ERROR, unjudged, and fails the run unless OWED (corpus's --owed: the caller states
   the record is owed; queue 815's review, M2), so that such a run is never silently green."
@@ -2427,6 +2497,7 @@
         records (when trec ((if (map? trec) (:records trec) trec) root)) unrecorded (atom 0)
         tmatch (or (when (map? trec) (:match trec)) (fn [w m _] (= w m)))
         er (error-records crop) erec (when er ((:records er) root)) nerr (atom 0) unerr (atom 0) nunchk (atom 0) unchk-c (atom (sorted-set))
+        klim (when-let [f (known-limits crop)] (f root)) nlimit (atom 0) passes-now (atom 0)
         corpus-of (fn [it] (or (:corpus it) (first (str/split (str (:id it)) #"/"))))
         attach! (fn [] (let [h (at/attach crop)] (when (nil? @start) (reset! start (:start-ms h))) h))
         ;; the in-process reader loaded before the first read, its time the in-process path's start-up (the server's is its hello)
@@ -2461,6 +2532,16 @@
             (swap! nthrown update (corpus-of it) (fnil inc 0))
             ;; (queue 787: each named with its message, the evidence of its class)
             (println (str "   THROWN " (:id it) ": " (cut (second v))))
+            ;; (decision 42 (b): a crop with known limits, each thrown read a recorded limit by id and message, else by name)
+            (when klim
+              (let [c (corpus-of it) id (str (:id it))
+                    k (if (str/starts-with? id (str c "/")) (subs id (inc (count c))) id)
+                    want (get-in klim [c k])]
+                (if (and want (= (:message want) (str (second v))))
+                  (do (swap! nlimit inc) (println (str "   LIMIT " (:id it) ": " (name (:class want)))))
+                  (do (swap! unrecorded inc)
+                      (println (str "   UNRECORDED " (:id it) ": not a recorded limit"
+                                    (if want (str ", the record's message is " (pr-str (cut (:message want)))) (str " of corpus " c))))))))
             ;; (queue 789's review, M1: a crop with a record, each thrown read its own row's, by id and message)
             (when records
               (let [c (corpus-of it) id (str (:id it))
@@ -2473,6 +2554,13 @@
                                       (nil? want) (str "no recorded failure of " (pr-str k) " in corpus " c)
                                       :else (or (when-let [w (when (map? trec) (:why trec))] (w want it (str (second v))))
                                                 (str "the record's message is " (pr-str (cut want)))))))))))
+          ;; (decision 42 (b): a recorded limit whose read gives a value, not thrown, fails: its row is stale)
+          (when (and klim (not why) (not (and (vector? v) (= :thrown (first v)))))
+            (let [c (corpus-of it) id (str (:id it))
+                  k (if (str/starts-with? id (str c "/")) (subs id (inc (count c))) id)]
+              (when-let [want (get-in klim [c k])]
+                (swap! passes-now inc)
+                (println (str "   LIMIT PASSES NOW " (:id it) ": the recorded limit (" (name (:class want)) ") reads now; its row is stale")))))
           ;; (queue 790's review, M1: a crop with error-records, each error form its own row's; queue 815: every error a value
           ;; holds, by the crop's :errors, an error form {:error E} by default)
           (when (and (not why) er)
@@ -2506,6 +2594,7 @@
                     (when (pos? (long @misread)) (str ", " @misread " misread (not judged)"))
                     (when er (str ", " @nerr " error forms checked against the record, " @unerr " not its"))
                     (when (seq @unchk-c) (str ", " @nunchk " unchecked (corpus :unchecked: " (str/join ", " @unchk-c) ")"))
+                    (when klim (str ", " @nlimit " known limits (decision 42), " @passes-now " passing now"))
                     (when loc? (str "; in process " @tl " ms (" (fps @tl) " a second), the reader's load " load-ms " ms"))
                     (when rem? (str "; attached " @tr " ms (" (fps @tr) " a second; the server's reader " (quot (long @tv) 1000)
                                     " ms of it, the rest the messages' encoding, the pipe and their decoding), the server's start-up " @start " ms, "
@@ -2523,8 +2612,10 @@
       (when (and (seq @unchk-c) (not owed))
         (println (str "   UNCHECKED " (name crop) ": corpus " (str/join ", " @unchk-c) " :unchecked, its record owed (" @nunchk
                       " error forms not judged); --owed runs it so")))
+      (when (pos? (long @passes-now))
+        (println (str "   LIMIT PASSES NOW " (name crop) ": " @passes-now " recorded limits read now (test/haskell/attach-limits.edn's rows stale)")))
       (and (zero? (long @bad)) (pos? judged) (empty? over) (zero? (long @misread)) (zero? (long @unrecorded)) (zero? (long @unerr))
-           (or owed (empty? @unchk-c))))))
+           (zero? (long @passes-now)) (or owed (empty? @unchk-c))))))
 
 (defn main [& args]
   (let [root (at/root)
