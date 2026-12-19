@@ -674,7 +674,7 @@ aborted. Two choices, ruled (the user, 2026-12-19: (a) both, D2 as restated with
 
 **One walker** (queue 830, after-tags 49 and 50). The checker's count of an unsized array's elements (`init-count`) and ci's
 builder walk an initializer with the same code, `arbace.c.check`'s `init-walk`: the current object, designators and their
-continuation (above), brace elision (6.7.9p20), a union's first named member unless a designator names another (p16), a
+continuation (above), brace elision (6.7.9p20), a union's first named member unless a designator names another (p17), a
 GNU vector as the array of its lanes (CS320 (a)). The walk yields the stores as events at byte offsets (a scalar's, a
 bit-field's, a whole aggregate's copy, a string's, a subobject zeroed), an overwritten subobject's dropped; the builder turns
 them into its stores, the count is the outermost array's highest index plus one, 6.7.9p22's "largest indexed element".

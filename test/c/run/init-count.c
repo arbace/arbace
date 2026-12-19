@@ -4,7 +4,7 @@
    (50: `union U c[] = { [0].s.a = 1, 2, 3 }` 3 where gcc gives 2). Now one walker serves both, so the count is the builder's
    highest index plus one. Expected values: C23 6.7.11 (C11 6.7.9) p17 (the elements after a designator go on after the
    subobject it names), p20 (brace elision: an aggregate's member takes as many values as it has scalars), p22 (an array of
-   unknown size has as many elements as its largest indexed element plus one) and p16 (a union's initializer without a
+   unknown size has as many elements as its largest indexed element plus one) and p17 again (a union's initializer without a
    designator is its first named member's); a vector takes brace elision lane by lane (gcc 15.2's c-typeck.cc,
    process_init_element pushing into a vector, as 826's review p9 read it). Each case a positional and a designated variant.
    gcc's run is owed to the oracle tier (bin/ci record-ref --corpus ci-run --only init-count.c). The program checks itself
@@ -28,7 +28,7 @@ int main(void) {
   EQ(N(v2), 2); EQ(v2[0].v[0], 1); EQ(v2[0].z, 5); EQ(v2[1].k, 6);
   struct SV v3[] = { [0].k = 9, 1, 2, 3, 4, 5 };
   EQ(N(v3), 1); EQ(v3[0].v[3], 4); EQ(v3[0].z, 5);
-  /* 50: a union takes its first named member (p16), a structure of two: s.a, s.b, then the next element */
+  /* 50: a union takes its first named member (p17), a structure of two: s.a, s.b, then the next element */
   static union U u1[] = { 1, 2, 3 };
   EQ(N(u1), 2); EQ(u1[0].s.b, 2); EQ(u1[1].s.a, 3);
   static union U u2[] = { [0].s.a = 1, 2, 3 };
