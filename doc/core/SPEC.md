@@ -2623,13 +2623,20 @@ test/core/c2r-divergences.edn).
    method, an integer division with a zero test of its own: not built), a part type wider than 64 bits other than
    long double's. Fixture: test/core/kernel/c2r-complex.c.
 3. **818-D3, a constant expression of long double.** ci's builder emits the checker's value for any expression the checker
-   folds (build.ae's `const-node` of `:v`), and the checker keeps an exact value (`:ld`) for a literal, a sign and a conversion
-   only: `1.0L / 3` is the double 1/3 widened, where gcc folds in x87's precision (`(1.0L / 3) * 3 == 1.0L` is 1 under gcc,
-   0 under ci). (a) c2r follows ci (the operation's `:value` as the constant, as the builder takes it), the run equal to ci's;
-   (b) c2r computes it at run time, exact to 64 bits, gcc's answer, ci's run differing; (c) the checker keeps exact values
-   through + - * / of long double, ci and c2r both gcc's (a checker change, out of this round). *Recommended and taken: (a)*,
-   with (c) owed to ci: the oracle tier's gcc will show it, and the fix belongs to the checker, where c2r then follows without
-   a change. Control `f80-fold` ((b): c2r-ldouble.c's `third` and `t*3==1` lines differ from ci's).
+   folds (build.ae's `const-node` of `:v`, build.ae:1574-1575), and the checker keeps an exact value (`:ld`) for a literal, a
+   sign and a conversion to long double only: an operation of long double constants, a comparison of them (check.ae:1702-1717)
+   and a conversion of one to another type (check.ae:2470) are folded through double. `static long double third = 1.0L / 3;`
+   holds the double 1/3 widened, where gcc folds in x87's precision (`third * 3 == 1.0L` is 1 under gcc, 0 under ci), and
+   `(long long) 1e30L` is the double's conversion. (a) c2r follows ci: the operation's `:value` as the constant, as the
+   builder takes it, for an arithmetic operation, a comparison, a conversion and `!` whose operand is a long double (the
+   review's H1: the comparisons and conversions first used the exact value); the run equal to ci's; (b) c2r computes it at
+   run time, exact to 64 bits, gcc's answer, ci's run differing; (c) the checker keeps exact values through the operations of
+   long double, ci and c2r both gcc's (a checker change, out of this round). *Recommended and taken: (a)*, with (c) owed to ci:
+   the oracle tier's gcc will show it, and the fix belongs to the checker. When after-tag 58 moves ci's constants to f80, c2r
+   moves with it: it takes the checker's value wherever ci's builder does, so the exact value is read where `:value` is now
+   (f80-folded and num.arith's fold, as a literal's exact decimal is). Controls
+   `f80-fold` (an arithmetic operation at run time: c2r-ldouble.c's `third` and `t*3==1` lines differ from ci's) and
+   `f80-fold-cmp` (a comparison, a conversion or `!` at run time: its `c cmp` and `c int` lines differ).
 4. **818-D4, the classes left this round.** `_BitInt` stays `c2r-wide` (799-D7); `_Float128` and the decimal types stay
    `c2r-wide` with their reasons (torture-execute's only one left besides 990413-2's shimmed `sqrtl` is pr80692's `_Decimal64`).
    c2r-vla's rest and c2r-va's rest but 818-D5's are round 15's, each refusal naming its construct (fixtures
@@ -2659,20 +2666,43 @@ test/core/c2r-divergences.edn).
    pointee's `next_arg` (the caller's list advanced by its callee's reads, as C shares it: pr64979); a read through it the
    pointee's clone; another pointer given to a `va_list *` parameter cast to it, as C converts it (pr64979's
    `(va_list *) (void *) &ap`, a null pointer tested). Refused c2r-va: va_start and va_copy through the pointer (an
-   assignment through a raw pointer drops the VaList there, which may hold none), a function with a `va_list *` parameter
+   assignment through a raw pointer drops the VaList there, which may hold none; va_copy is parse.ae's `dst = src`, so the
+   refusal is the store's: a VaList stored into a place that is no own va_list object, the review's M1, and one stored into
+   an object holding no VaList, an array of va_list's element, L6), a function with a `va_list *` parameter
    taken as a value (its pointer type would not be the definition's). Options: (a) this; (b) the va_list object's bytes
    behind a `*mut *mut c_void`, the callee rebuilding a VaList from them, which needs VaList's layout pinned (D4's (a));
    (c) leave it refused. *Recommended and taken: (a).* Fixture test/core/kernel/c2r-va-pointer.c (refused c2r-va at
    6646f82b4, equal to ci now); control `va-ptr-copy` (va_arg through the pointer a clone's, the caller's list never
    advanced: the run differs).
 6. **818-D6, `__builtin_classify_type`.** The three programs long double freed (20040709-1, -2, -3) ask gcc's type class of
-   an operand. (a) The operand's C type, from the operation producing it, classed as ci's builder classes it (build.ae's
-   `__builtin_classify_type`: the type decayed, an enum its underlying integer's class 1, `_Bool` 4, a floating type 8, a
-   complex 9, a pointer 5, a structure 12, a union 13, anything else -1), the operand never evaluated (one with an effect
-   refused, not dropped); (b) the class from the operand's Rust type, which cannot tell `_Bool` from `unsigned char` (both
-   `u8`) nor an enum from its integer; (c) leave it not yet. *Recommended and taken: (a).* An enum's class may differ from
-   gcc's, which has an enumeral class of its own (gcc/typeclass.h): ci's answer, the oracle tier's gcc to show it. Fixture
-   test/core/kernel/c2r-classify.c (not yet at 2b7922ce3, equal to ci now); control `classify-bool` (`_Bool` an integer's 1).
+   an operand. (a) The operand's C type, from the operation producing it (a literal's its `:c.lit-type`, the review's H2; an
+   operand of no C type refused by name), classed as ci's builder classes it (build.ae's `__builtin_classify_type`: the type
+   decayed, an enum its underlying integer's class 1, `_Bool` 4, a floating type 8, a complex 9, a pointer 5, a structure 12,
+   a union 13, anything else -1), the operand never evaluated (one with an effect refused, not dropped); (b) the class from
+   the operand's Rust type, which cannot tell `_Bool` from `unsigned char` (both `u8`) nor an enum from its integer; (c) leave
+   it not yet. *Recommended and taken: (a).* gcc promotes an expression operand as an argument of `...` (its manual, Other
+   Builtins): an enum and `_Bool` are int, class 1. So `_Bool`'s 4 is ci's difference from gcc (build.ae:2037), owed to ci's
+   builder and shown by the oracle tier's gcc (c2r-classify.c's first line reads `1 1 1 1 8` under gcc, `4 1 1 1 8` under
+   ci); an enum agrees. Fixture test/core/kernel/c2r-classify.c (not yet at 2b7922ce3, equal to ci now); control
+   `classify-bool` (`_Bool` an integer's 1: gcc's answer, which the run judge against ci refuses).
+7. **Left for the oracle tier and later rounds (the review's L1, L2).** A refusal's reason is keyed by the function's C name:
+   two trees' nested functions of one name (p3/vla-nest4.c's `size`) share one row, and such a program is not translated
+   before 818 either (the name defined twice, not yet). A va_list's address taken where va_start does not dominate it
+   (`va_list *p = &ap; va_start (ap, n);`) prints `&raw mut` of an unassigned VaList: rust-front runs it, rustc refuses it
+   (E0381); refusing it needs a dominance test c2r does not have, so it is owed to the oracle tier's rustc. The refusal
+   fixtures pin each refused function's reason (`c2r-expect:` lines c2r-sample checks, with a planted negative control: the
+   review's M2).
+8. **The runs owed to the main host** (the oracle tier, at its pins), at this round's tip:
+   - rustc (the pinned 1.99.1 with `RUSTC_BOOTSTRAP=1` for c_variadic, the pinned musl target, a debug build with overflow
+     checks and a release one): `bin/core-kernel c2r-sample --only LIST`, LIST c2r-ldouble.c, c2r-complex.c,
+     c2r-va-pointer.c, c2r-classify.c and the 58 programs that moved (the counts below), then for each printed crate
+     `rustc --edition 2024 --crate-type bin --target x86_64-unknown-linux-musl -C panic=abort .tmp/core-kernel/c2r/rs/pN.rs`,
+     its run compared with ci's (`judge/pN/ci.out`); and the review's p2/va-uninit.c, expected E0381.
+   - gcc (the oracle tier's x86-64 gcc), `gcc -std=gnu23 -O0 F.c -lm` and the same at `-O2`, each run compared with ci's:
+     c2r-ldouble.c (the `third`, `t*3==1`, `c cmp`, `c int`, `c dbl`, tie and `fabs nz` lines: D3), c2r-complex.c (the
+     `1/0` line, libgcc's `__divdc3`), c2r-classify.c (`_Bool`'s 1: D6), c2r-vla-refusals.c (an error at `static int a[n]`),
+     and the torture rows complex-6, complex-7, conversion, ieee/inf-1, inf-2, pr39228, 20030914-1, ieee/copysign1, -2 and
+     ieee/fp-cmp-8l.
 
 Round 14's counts (queue 818, from 720bd68e3): torture-execute's te10 148 → 150 of 154 (complex-6 and 20030914-1; left
 20020412-1 `c2r-vla`, bitfld-5 not yet, frame-address and va-arg-pack-1 `c2r-frame`); the mirror 91 → 96 of 100 (complex-6,

@@ -1550,6 +1550,12 @@
   (let [t (:t p)
         rt (place-r p)
         _ (when (vector? rt) (machine! :aggregate "an array stored whole"))
+        ;; a VaList stored (va_copy is parse.ae's `dst = src`, a store): only into a va_list object of the function's own (818's
+        ;; review, M1 and L6); through a `va_list *` the assignment drops the VaList there, which may hold none (818-D5)
+        _ (when (and (va-t? rt) (not (:local p)))
+            (machine! :va "a va_list stored behind a pointer (va_copy into `*p`, an assignment through a `va_list *`)"))
+        _ (when (and (va-t? (:t v)) (not (va-t? rt)))
+            (machine! :va "a va_list stored into an object that holds no VaList (an array of va_list's element, a member, a static)"))
         v (conv v rt (and t (bool-c? t)))
         ;; C2R_FAULT: a struct copied by reference (the copy's members are the original's)
         _ (when (and (fault? "struct-ref") (struct-t? rt) (symbol? (:p p)) (symbol? (:e v))) (swap! *f* assoc-in [:alias (:p p)] (:e v)))]
@@ -1635,7 +1641,7 @@
   [ft params]
   (let [pr (va-proto ft)]
     (vec (map-indexed (fn [i p] (cond (va-tag? (get pr i)) :valist
-                                      (and (not (fault? "va-ptr")) (va-ptr-tag? (get pr i))) :valistp
+                                      (va-ptr-tag? (get pr i)) :valistp
                                       :else p))
                       params))))
 
@@ -2078,7 +2084,9 @@
       (let [a (first (operands op))
             o (or (get *prod* a) (machine! :builtin "__builtin_classify_type of an operand of no operation"))
             _ (when (some :fx args) (machine! :builtin "__builtin_classify_type of an operand with an effect"))
-            t (ct (:c.type (attrs o)))
+            ;; a literal's type its :c.lit-type (core.lit's, the review's H2)
+            t (ct (or (:c.type (attrs o)) (:c.lit-type (attrs o))))
+            _ (when-not (:k t) (machine! :builtin (str "__builtin_classify_type of an operand of no C type (" (oname o) ")")))
             t (if (#{:array :fn} (:k t)) {:k :ptr} t)
             t (if (= :enum (:k t)) (let [[_ rec] (rec-of t)] (ct (or (:under rec) {:k :uint}))) t)]
         (lit (case (:k t)
@@ -2141,6 +2149,8 @@
         (when-not (:local p) (machine! :va "va_start of a va_list behind a pointer"))
         (mark-mut! p)
         {:stmt (set-form p (list '.clone 'c2r_va))})
+      ;; never reached from C: parse.ae predefines va_copy as `dst = src`, a store (store's rule); kept for a unit whose
+      ;; front end calls the builtin
       "__builtin_va_copy"
       (let [[d x] args
             p (or (:vaplace d) (machine! :va "va_copy to a va_list not an own object"))
@@ -2301,6 +2311,19 @@
   (let [a (attrs op) v (:value a)]
     (if (number? v) v (lit-number (cs/undatum (:c.form a))))))
 
+(defn- f80-folded
+  "818-D3 (the review's H1): an operation of a long double operand the checker folded (a comparison, a conversion, `!`: its
+  :value, computed through double), the checker's value as a constant of the operation's type, as ci's builder's const-node
+  takes it; nil where it holds none or a long double takes no part. C2R_FAULT f80-fold-cmp: the exact value at run time."
+  [a args]
+  (let [v (cs/undatum (:value a))]
+    (when (and (number? v) (some #(f80-t? (:t %)) args) (not (fault? "f80-fold-cmp")))
+      (let [t (scalar-t (:c.type a))]
+        (cond (f80-t? t) (f80-of v nil)
+              (float-t? t) (lit (double v) t)
+              (and (int-t? t) (integer? v)) (lit (wrap-n v t) t)
+              :else nil)))))
+
 (defn- cmp-value [h x y a]
   (let [ot (scalar-t (or (:c.op-type a) (:c.type a)))
         x (to-int x ot) y (to-int y ot)]
@@ -2404,6 +2427,7 @@
                           :else (machine! :pointer "a load of no place")))
       "num.conv" (let [v (first args)]
                    (cond
+                     (f80-folded a args) (f80-folded a args)
                      ;; a cast to void: cstruct holds its expression in a region, no operand; computed for its effects
                      (= :void (:k (ct (:c.type a))))
                      (if (seq (regions op)) {:stmts (vec (mapcat effect-region (regions op))) :void true} {:stmts [] :void true})
@@ -2434,6 +2458,7 @@
                       (machine! :operator (str "unary " h)))))
       "num.not" (let [[x] args]
                   (cond
+                    (f80-folded a args) (f80-folded a args)
                     (f80-t? (:t x)) (f80-rel '== x f80-zero)
                     (some? (:c x)) (lit (if (zero? (double (:c x))) 1 0) 'i32)
                     :else
@@ -2442,6 +2467,7 @@
       "num.cmp" (let [[x y] args h (un (:c.head a))
                       _ (when-not (#{'< '> '<= '>= '== '!=} h) (machine! :operator (str h)))]
                   (cond
+                    (f80-folded a args) (f80-folded a args)
                     (or (vec-t? (:t x)) (vec-t? (:t y))) (vec-compare h x y)
                     ;; function pointers: only against the null pointer
                     (or (fnp-t? (:t x)) (fnp-t? (:t y)) (:fnval x) (:fnval y))
@@ -2730,7 +2756,7 @@
         ;; a va_list local (§15.3's variadics): a VaList, mut (va_start and va_copy assign it, va_arg advances it)
         (when (va-tag? (get-in a [:c.res :m :tag])) (swap! *f* update :va (fnil conj #{}) pv) (swap! *f* update :mut conj pv))
         ;; a pointer to a va_list local (818-D5): a *mut VaList
-        (when (and (not (fault? "va-ptr")) (va-ptr-tag? (get-in a [:c.res :m :tag]))) (swap! *f* update :vap (fnil conj #{}) pv))
+        (when (va-ptr-tag? (get-in a [:c.res :m :tag])) (swap! *f* update :vap (fnil conj #{}) pv))
         s))))
 
 (defn- decl-stmt
@@ -3557,7 +3583,7 @@
               _ (doseq [[i p] (map-indexed vector params) :when (va-tag? (get (va-proto t) i))]
                   (swap! *f* update :va (fnil conj #{}) (first (results p))))
               ;; a `va_list *` parameter (818-D5): a *mut VaList
-              _ (doseq [[i p] (map-indexed vector params) :when (and (not (fault? "va-ptr")) (va-ptr-tag? (get (va-proto t) i)))]
+              _ (doseq [[i p] (map-indexed vector params) :when (va-ptr-tag? (get (va-proto t) i))]
                   (swap! *f* update :vap (fnil conj #{}) (first (results p))))
               stmts (block-stmts (remove #(= "place.param" (oname %)) ops))
               ;; a function body that is one block: its statements

@@ -33,7 +33,7 @@
 # c2r-asm-shim.c (K3-S6, its C shim linked beside), and the review's c2r-tu-shim.c (with .main.c), c2r-asm-refusals.c
 # (refused c2r-asm, each reason named) and c2r-tu-heap.c (with .main.c, refused c2r-vla), 818's c2r-ldouble.c,
 # c2r-complex.c, c2r-va-pointer.c and c2r-classify.c, c2r-ldouble-refusals.c, c2r-va-refusals.c and c2r-vla-refusals.c (refused c2r-wide,
-# c2r-va and c2r-vla, each reason named) (by path), then CR4b's sample test/core/kernel/cgo-sample.txt
+# c2r-va and c2r-vla, each function's reason pinned by its `c2r-expect:` lines, c2r_expect) (by path), then CR4b's sample test/core/kernel/cgo-sample.txt
 # (ids and paths, as cgo-sample takes them). --only LIST: a file of ids or checkout paths instead. A row a program:
 #   ID  S=N V=N of TOTAL (the functions main reaches printed safe, printed as unsafe fn: V and U)  unsafe=U (unsafe blocks in the
 #   functions)  raw=R (raw-pointer types in the functions and statics)  det=same|differs  rt=same|differs|error
@@ -254,6 +254,17 @@ c2r_judge() {
   echo "   stub calls: $(wc -l < "$cw/stubs/stubs.log")"
 }
 
+# c2r_expect FILE DETAIL: 0 when every `c2r-expect: FUNCTION CLASS REASON` line of FILE (a refusal fixture's comment, 818's
+# review M2) is in the row's DETAIL as `"FUNCTION" "CLASS (REASON...`: each refused function's own reason pinned, so a program
+# kept refused by its other functions cannot hide one that is no longer refused; else each missing one on a line, 1
+c2r_expect() {
+  local fn cls why bad=0
+  while read -r fn cls why; do
+    grep -qF "\"$fn\" \"$cls ($why" <<< "$2" || { echo "$fn: not $cls ($why"; bad=1; }
+  done < <(sed -n 's/^ *c2r-expect: //p' "$1" | sed 's/ *\*\/ *$//')
+  return $bad
+}
+
 # c2r_verdict CW N FIELD: field FIELD (cut's) of N's verdict line, else empty
 c2r_verdict() { awk -F'\t' -v n="$2" '$1 == n' "$1/judge/verdict.tsv" | head -1 | cut -f"$3"; }
 
@@ -311,6 +322,16 @@ run_c2r_sample() {
       if ($13 ~ /^layout=FAIL/) lf++
       if ($7 == "run=equal") eq++; else if ($7 == "run=both-fault") bf++; else if ($7 == "run=address") ad++; else if ($7 == "run=gap") gap++; else if ($7 ~ /^run=(differs|refused|front-crash|killed)/) ne++ }
     END { printf "core.kernel c2r-sample: %d programs; translated %d, not yet %d (a function on a rung not printed yet), refused %d (classed), not raised %d; of %d functions reached, S %d and V %d printed, C %d (the C share, K3-S6); unsafe blocks %d, raw-pointer types %d in the translated; printed twice differing %d, the names or symbols judge failing %d, round trip failing %d, layout lines failing %d; run equal to ci %d, both faulting %d (no verdict: c2r-both-fault), differing only in printed addresses %d (c2r-address), c2r-judge-gap %d, differing or refused %d; %d s\n", n, ok, ny, ref, other, t, s, v, cs, us, rs, dd, nj, rtb, lf, eq, bf, ad, gap, ne, secs }' "$cw/rows.tsv"
+  # the refusal fixtures' pinned reasons (c2r_expect), and its negative control: the first pinned function's reason planted
+  # away must fail the check
+  while IFS=$'\t' read -r id _ _ _ _ _ _ _ _ detail _; do
+    [ -f "$root/$id" ] && grep -q '^ *c2r-expect: ' "$root/$id" || continue
+    if l=$(c2r_expect "$root/$id" "$detail"); then echo "   ok   expect $id: $(grep -c '^ *c2r-expect: ' "$root/$id") functions' reasons as pinned"
+    else echo "   FAIL expect $id: $(tr '\n' ';' <<< "$l")"; rc=1; fi
+    n=$(sed -n 's/^ *c2r-expect: \([^ ]*\) .*/\1/p' "$root/$id" | head -1)
+    if c2r_expect "$root/$id" "${detail//\"$n\" \"/\"$n\" \"planted }" > /dev/null; then echo "   FAIL control expect $id: a planted reason for $n passes"; rc=1
+    else echo "   ok   control expect $id: a planted reason for $n refused"; fi
+  done < "$cw/rows.tsv"
   awk -F'\t' '$9 == "ok" && ($5 != "det=same" || $6 != "rt=same" || $7 ~ /^run=(differs|refused|front-crash|killed)/ || $13 ~ /^layout=FAIL/) { bad = 1 } $9 == "error" { bad = 1 } END { exit bad }' "$cw/rows.tsv" || rc=1
   if [ -n "$controls" ]; then run_c2r_controls || rc=1; fi
   return $rc
@@ -438,6 +459,8 @@ run_c2r() {
 #                  magnitude, not to even (818-D1)
 #   f80-fold       a long double constant expression computed     the run (c2r-ldouble.c: ci folds it through a double)
 #                  at run time in full (818-D3)
+#   f80-fold-cmp   a comparison, conversion or `!` of long double  the run (c2r-ldouble.c: its `c cmp` and `c int` lines)
+#                  constants at run time in full (818-D3, H1)
 #   cplx-mul       a complex product's real part ac + bd (818-D2) the run (c2r-complex.c)
 #   va-ptr-copy    va_arg through a `va_list *` a clone's, the    the run (c2r-va-pointer.c: the caller's list never
 #                  pointee never advanced (818-D5)                advanced by its callee's reads)
@@ -452,7 +475,7 @@ c2r_faults=(wrap-plain:run ptr-scale:run post-pre:run struct-ref:run static-writ
             tu-roots:print:test/core/kernel/c2r-tu-initcall.c tu-key-name:print:test/core/kernel/c2r-tu-array.c
             constant-p-zero:run:test/core/kernel/c2r-constant-p.c asm-shim-args:run:test/core/kernel/c2r-asm-shim.c
             asm-unqualified:run:test/core/kernel/c2r-tu-shim.c tu-nomangle:print:test/core/kernel/c2r-tu-object.c
-            f80-round:run:test/core/kernel/c2r-ldouble.c f80-fold:run:test/core/kernel/c2r-ldouble.c
+            f80-round:run:test/core/kernel/c2r-ldouble.c f80-fold:run:test/core/kernel/c2r-ldouble.c f80-fold-cmp:run:test/core/kernel/c2r-ldouble.c
             cplx-mul:run:test/core/kernel/c2r-complex.c)
 c2r_fixture=test/core/kernel/c2r-controls.c
 
