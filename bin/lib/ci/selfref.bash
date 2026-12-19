@@ -7,7 +7,9 @@
 c_run_ref() {
   if [ "${ARBACE_C_JUDGE:-self}" = gcc ]; then echo test/c/ref-gcc15.edn; return 0; fi
   local k out modcache gccroot
-  k=$( (cd "$root" && sha256sum test/c/ref-gcc15.edn test/c/selfref.ae test/c/selfref-exceptions.edn test/c/selfref-derived.edn test/c/selfref-out.edn test/c/benchspec.edn test/c/corpora.edn test/c/synth/*.expect) | sha256sum | cut -c1-16)
+  # test/c/run/*.c too (queue 814): their first lines are verdicts ("ci-run verdict: exit N."), and two trees with the same
+  # corpora.edn but other run programs (a branch's control against another's) shared a key, the other's verdicts judging
+  k=$( (cd "$root" && sha256sum test/c/ref-gcc15.edn test/c/selfref.ae test/c/selfref-exceptions.edn test/c/selfref-derived.edn test/c/selfref-out.edn test/c/benchspec.edn test/c/corpora.edn test/c/synth/*.expect test/c/run/*.c) | sha256sum | cut -c1-16)
   out=$root/.tmp/ci-selfref/$k.edn
   if [ ! -s "$out" ]; then
     mkdir -p "$root/.tmp/ci-selfref"

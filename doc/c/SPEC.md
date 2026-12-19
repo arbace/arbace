@@ -1344,8 +1344,42 @@ undefined behaviour is a class `ub` (by design).
 | `abort()`, an `assert` failure | `SIGABRT`: status 134 (musl's `abort`) | status 134 |
 | stack exhaustion | `SIGSEGV` at 8 MiB | |
 | floating division by zero, overflow, invalid | IEEE results (Annex F: not undefined) | |
-| a floating value out of a signed integer type's range converted to it | the "integer indefinite" value (`INT_MIN` for `int`, `LONG_MIN` for `long`), as `cvttsd2si` | `(int)1e20` is `INT_MIN` |
-| the same to an unsigned type | as gcc's `-O0` sequence gives (`(unsigned)1e20` and `(unsigned long)1e20` are 0; clang 23 gives `9223372036854775808` for the latter): the classes take what the corpora show | |
+| a floating value out of a signed integer type's range converted to it | the "integer indefinite" value of the conversion's width (`INT_MIN` for `int`, `LONG_MIN` for `long`; `SHRT_MIN` for a `long double` to `short`), as `cvttsd2si` and `fistp`: the table below | `(int)1e20` is `INT_MIN` |
+| the same to an unsigned type | as gcc's `-O0` sequence gives (`(unsigned)1e20` and `(unsigned long)1e20` are 0; clang 23 gives `9223372036854775808` for the latter): the table below | |
+
+**Floating to integer conversions** (decided, queue 814, review 805's P2; carried as recommended, a non-author's review to
+follow). Every source type (float, double, long double) to every integer type follows one table, x86-64's as gcc 15.2's `-O0`
+code makes it: gcc/optabs.cc's `expand_fix` over i386.md's patterns (read at gcc-15.2.0.tar.xz's pin, test/c/corpora.edn's
+`:gcc-15.2.0`) takes, for a target type, the narrowest signed conversion the source's unit has at least the target's width
+(for an unsigned target, wider than it), the target's value its low bits; an unsigned 64-bit target takes the two-step
+sequence `x >= 2^63 ? conv(x - 2^63) ^ 2^63 : conv(x)` (an unordered compare, a NaN, takes the second). SSE (float, double)
+has `cvttss2si`/`cvttsd2si` to 32 and 64 bits, x87 (long double) `fistp` to 16, 32 and 64. A NaN, an infinity or a value
+whose truncation is out of the conversion's range gives its integer indefinite value, -2^(w-1) (Intel's SDM). Its one place
+is ci's `fixWidth` (go/arbace/ci/expr.ae), read by ci's `f2i` (float, double) and `X87Fix` (long double, over crt's `Fist`
+and `FistU64`), which cf2g's programs, the core's evaluator (the flat table's `w2i`) and cgo's Go call:
+
+| target | float, double (SSE) | long double (x87) |
+|---|---|---|
+| `long long`, `long` | 64 | 64 |
+| `unsigned long long`, `unsigned long` | the two-step sequence | the two-step sequence |
+| `int` | 32 | 32 |
+| `unsigned` | 64, its low 32 bits | 64, its low 32 bits |
+| `short` | 32, its low 16 bits | 16 |
+| `unsigned short` | 32, its low 16 bits | 32, its low 16 bits |
+| `signed char`, `unsigned char` | 32, its low 8 bits | 16, its low 8 bits |
+| `_Bool` | `x != 0` | `x != 0` |
+
+So `(short)40000.0L` is -32768 where `(short)40000.0` is -25536, `(long long)-9223372036854775809.0L` and `(long long)1e4000L`
+are `LONG_MIN`, `(int)9223372036854774784.0L` is `INT_MIN`. Until then a long double's conversion was crt's `Uint64` (the
+truncated value modulo 2^64, a NaN or an infinity 0), where float and double were x86's already (test/c/run/nan-to-unsigned.c,
+gcc's run recorded). The oracle tier's C records (test/c/ref-gcc15.edn: gcc's runs, their status, output digest and
+first line) hold no run of a program made to show a long double's conversion out of range, so the long double column is
+read from gcc's source, not its output; its run is owed to the oracle tier (test/c/run/ftoi-x86.c under gcc 15.2 -O0).
+`_Float128` and the decimal types keep crt's `Uint64` (gcc calls libgcc's `__fixtf*` and `__bid_fix*` for them, not
+modelled), and a narrow `_BitInt` (outside gcc's table) converts as `int` does. The native pilot (doc/core/BACKEND-PILOT.md)
+emits the same table: arm64's `gen-f2i` (CR12-P35) and `gen-x87-fix` (the x87 column, from the value's exponent and
+significand), amd64's wide class its step (CR12-A13). This is x86-64's rule on every host; an arm64 C target would need its
+own column (A64's `fcvtzs`/`fcvtzu` saturate, a NaN 0; long double there is binary128, libgcc's `__fixtfdi`); none is made.
 
 ### 13.2 Undefined behaviour ci does not define
 

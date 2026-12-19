@@ -642,23 +642,51 @@
   (conv int64 (conv int32 x)))
 
 
-^{:go/end 633} (go/func f2i ^int64 [^string t ^float64 x]
+(go/func fixWidth "fixWidth is x86-64's table of a floating value's conversion to the integer type t as gcc 15.2's -O0 code makes it\n(gcc/optabs.cc's expand_fix over i386.md's patterns; doc/c/SPEC.md §13.1, queue 814): the width of the signed conversion\nwhose low bits are t's value, the narrowest the source's unit has at least t's width (an unsigned t's wider than t's), or 0\nfor the unsigned 64-bit sequence (x >= 2^63 ? the conversion of x - 2^63 xor 2^63 : the conversion of x; an unordered\ncompare takes the second). SSE (float, double; x87 false) converts to 32 or 64 bits (cvttss2si, cvttsd2si), x87 (long\ndouble) to 16, 32 or 64 (fistp). Out of the conversion's range, or a NaN, its integer indefinite value -2^(w-1).\n  t       SSE  x87\n  i64     64   64\n  u64 p   0    0\n  i32     32   32\n  u32     64   64\n  i16     32   16\n  u16     32   32\n  i8 u8   32   16\n(b is a comparison with 0, never a conversion; a narrow _BitInt's sN or uN, outside gcc's table, as i32.)\n" ^int [^string t ^bool x87]
   (switch t
-    (case ["b"]
-      (when (!= x 0)
-        (return 1))
-
-      (return 0))
     (case ["u64" "p"]
+      (return 0))
+    (case ["u32" "i64"]
+      (return 64))
+    (case ["i16" "i8" "u8"]
+      (when x87
+        (return 16))))
+
+  32)
+
+
+(go/func f2i "f2i is a float's or a double's conversion to the integer type t by fixWidth's table (SSE's column).\n" ^int64 [^string t ^float64 x]
+  (when (== t "b")
+    (when (!= x 0)
+      (return 1))
+
+    (return 0))
+
+  (switch (fixWidth t false)
+    (case [0]
       ;; gcc's comisd 2^63; jnb: an unordered compare (a NaN) takes the plain cvttsd2si, 0x8000000000000000
       (when (not (>= x 9223372036854775808.0M))
         (return (cvtt64 x)))
 
       (return (bit-xor (cvtt64 (- x 9223372036854775808.0M)) math/MinInt64)))
-    (case ["u32" "i64"]
+    (case [64]
       (return (cvtt64 x))))
 
   (cvtt32 x))
+
+
+(go/func X87Fix "X87Fix converts a long double (from: x87's extended format) to the integer type t by fixWidth's table (x87's\ncolumn: fistp to 16, 32 or 64 bits, crt's Fist; the unsigned 64-bit sequence, crt's FistU64), then t's Norm: W2I's node\nof an x87 value (queue 814, review 805's P2).\n" ^int64 [^string t ^crt/WType from ^crt/Wide w]
+  (when (== t "b")
+    (when (.IsZero from w)
+      (return 0))
+
+    (return 1))
+
+  (let [n (fixWidth t true)]
+    (when (== n 0)
+      (return (Norm t (conv int64 (.FistU64 from w)))))
+
+    (Norm t (.Fist from w n))))
 
 
 ^{:go/end 642} (go/func FIf ^F [^I c ^F a ^F b]
@@ -812,8 +840,11 @@
 
 
 
-^{:go/end 769} (go/func W2I "W2I converts a wide value to the integer type t (its low bits).\n" ^I [^string t ^crt/WType from ^W e]
-  ^{:go/end 768} (fn ^int64 [^{:tag (* Frame)} fr] (Norm t (conv int64 (.Uint64 from (e fr))))))
+(go/func W2I "W2I converts a wide value to the integer type t: a long double by X87Fix (x86-64's rule), any other its low bits (an\ninteger's; a _Float128's or a decimal's truncated toward zero first, crt's Uint64).\n" ^I [^string t ^crt/WType from ^W e]
+  (when (.X87 from)
+    (return (fn ^int64 [^{:tag (* Frame)} fr] (X87Fix t from (e fr)))))
+
+  (fn ^int64 [^{:tag (* Frame)} fr] (Norm t (conv int64 (.Uint64 from (e fr))))))
 
 
 ^{:go/end 773} (go/func W2W ^W [^crt/WType t ^crt/WType from ^W e]

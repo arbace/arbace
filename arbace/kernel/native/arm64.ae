@@ -1035,6 +1035,69 @@
     (wdone! v)
     {:r d :t :u64 :own true}))
 
+(defn- gen-x87-fix
+  "ci's X87Fix of an x87 value (queue 814): x86-64's rule for a long double to the integer type t (ci's fixWidth, x87's column:
+  fistp to 64 bits for i64 and u32, 32 for i32 and u16, 16 for i16, i8 and u8; u64 and p gcc's two steps), then t's fix.
+  The magnitude M is the significand shifted right by -e (e = ex - 16446, the exponent of its last bit: below -63 M is 0;
+  above 0 M is 2^64 or more); a negative value is -M when M <= 2^(w-1), a positive one M when M < 2^(w-1) (u64: any M below
+  2^64), anything else (a NaN, an infinity, out of range) the integer indefinite value -2^(w-1); to u64 a positive value of
+  2^64 or more, and +infinity, 0 (2^63 subtracted, still out of range, its top bit flipped back). No flag: crt's Fist and
+  FistU64 raise none."
+  [t tw w]
+  (let [bits (case t ("i64" "u32") 64 ("i32" "u16") 32 ("i16" "i8" "u8") 16 ("u64" "p") 0
+                 (refuse "native" nil "a long double's conversion to " t))
+        u64 (zero? bits)
+        v (wreg! w tw) [lo hi] (:w v) d (alloc!)
+        special (label!) over (label!) zero (label!) neg (label!) ind (label!) done (label!)
+        lim! (fn [] (mov-imm! 17 (bit-shift-left 1 (dec (if u64 64 bits)))))]
+    (ins! (list 'and (X 16) (X hi) (imm 0x7fff)))
+    (ins! (list 'movz (X 17) (imm 0x7fff)))
+    (ins! (list 'cmp (X 16) (X 17)))
+    (bcond! "eq" special)
+    (ins! (list 'movz (X 17) (imm 16446)))
+    (ins! (list 'sub (X 16) (X 16) (X 17)))
+    (ins! (list 'cmn (X 16) (imm 63)))
+    (bcond! "lt" zero)
+    (ins! (list 'cmp (X 16) (imm 0)))
+    (bcond! "gt" over)
+    (ins! (list 'neg (X 17) (X 16)))
+    (ins! (list 'lsr (X d) (X lo) (X 17)))
+    (br! neg (fn [off] (list 'tbnz (X hi) (imm 15) (imm off))))
+    ;; positive: M when M < 2^(w-1) (u64: any)
+    (when-not u64
+      (lim!)
+      (ins! (list 'cmp (X d) (X 17)))
+      (bcond! "hs" ind))
+    (b! done)
+    ;; negative: -M when M <= 2^(w-1)
+    (deflabel! neg)
+    (lim!)
+    (ins! (list 'cmp (X d) (X 17)))
+    (bcond! "hi" ind)
+    (ins! (list 'neg (X d) (X d)))
+    (b! done)
+    ;; an infinity (the significand 2^63) or a NaN: the indefinite value; u64's +infinity 0
+    (deflabel! special)
+    (if u64
+      (do (mov-imm! 17 Long/MIN_VALUE)
+          (ins! (list 'cmp (X lo) (X 17)))
+          (bcond! "ne" ind)
+          (br! ind (fn [off] (list 'tbnz (X hi) (imm 15) (imm off))))
+          (b! zero))
+      (b! ind))
+    ;; 2^64 or more: the indefinite value; u64's positive one 0
+    (deflabel! over)
+    (when u64 (br! zero (fn [off] (list 'tbz (X hi) (imm 15) (imm off)))))
+    (deflabel! ind)
+    (mov-imm! d (bit-shift-left -1 (dec (if u64 64 bits))))
+    (b! done)
+    (deflabel! zero)
+    (ins! (list 'movz (X d) (imm 0)))
+    (deflabel! done)
+    (wdone! v)
+    (when-let [k ({"u32" :u32 "i32" :i32 "u16" :u16 "i16" :i16 "i8" :i8 "u8" :u8} t)] (canon! k d))
+    {:r d :t :i64 :own true}))
+
 ;; the runtime's x87 routines (crt's xadd, xmul, xdiv and xround as A64): x1 and x2 the operands' registers in the native area, x3
 ;; the result's, x15 the return address; they may change x0-x4, x8-x11, x16 and x17 (a wide operation's site holds nothing in
 ;; them: every held value is spilled before an operation with an exit, P7 (b)), and branch forward only (no loop, no poll).
@@ -1670,6 +1733,9 @@
         (= h 'ci/F2IConv)
         (let [[th xv] as]
           (gen-f2i (if (flat/hole? th) (hole-attr (:as e) th) th) (gen xv e env)))
+        (= h 'ci/X87Fix)
+        (let [[th tx w] as]
+          (gen-x87-fix (if (flat/hole? th) (hole-attr (:as e) th) th) (wt tx e env) (gen w e env)))
         (and (= h '-) (= 1 (count as)) (fexpr? (first as) env))
         (let [[r own] (freg! (gen (first as) e env)) d (if own r (falloc!))]
           (ins! (list 'fneg (D d) (D r)))
