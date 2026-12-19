@@ -2075,6 +2075,25 @@
       (ins! (list 'str (X r) (mem (X hp) (imm 0))))
       (release! r) (release! hp))))
 
+(defn- va-wide!
+  "A wide variadic argument (CR12-P41 (b), ci's writeVarArg: its limbs' words) of the known type t at t3 + off: from the
+  caller's area when it holds the value with t's limbs (else the slow label), each limb as the area holds it."
+  [off t a t3]
+  (let [k (or (get *wregs* a) (refuse "native" nil "the value " a " has no wide register"))
+        lo (alloc!) hi (when (= 2 (:limbs t)) (alloc!)) g (alloc!)
+        o (wfar! k)]
+    (ins! (list 'ldr (X 16) (mem (X 17) (imm (+ o (wcount-off))))))
+    (ins! (list 'cmp (X 16) (imm (:limbs t))))
+    (bcond! "ne" (slow-label!))
+    (ins! (list 'ldr (X lo) (mem (X 17) (imm o))))
+    (when hi (ins! (list 'ldr (X hi) (mem (X 17) (imm (+ o 8))))))
+    (add-imm! g t3 off)
+    (let [hp (host-range! g (* 8 (:limbs t)) true)]
+      (release! g)
+      (if hi (ins! (list 'stp (X lo) (X hi) (mem (X hp) (imm 0)))) (ins! (list 'str (X lo) (mem (X hp) (imm 0)))))
+      (release! hp))
+    (release! lo) (when hi (release! hi))))
+
 (defn- direct-call!
   "A native call within the unit (§15) of the function fid, its frame c: the arena's room and the C stack's checked as ci's
   Call checks it, the arguments into the callee's parameter slots (a wide one into its C frame, queue 819), the record at the
@@ -2117,6 +2136,7 @@
         :m (binding [n/*slow* (atom slow)] (agg-arg! a ps x t3 true))
         :vm (binding [n/*slow* (atom slow)] (agg-arg! a (+ vbase ps) x t3 false))
         (:vi :vf) (binding [n/*slow* (atom slow)] (va-store! cls (+ vbase ps) a t3))
+        :vw (binding [n/*slow* (atom slow)] (va-wide! (+ vbase ps) x a t3))
         :sret (let [r (alloc!)]
                 (add-imm! r 21 (if (:sret-off *abi-mutants*) 0 x))
                 (based! 'str r 27 (* 8 (+ record-words ps)))

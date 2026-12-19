@@ -4,7 +4,8 @@
    callee's frame, 8 bytes each (an aggregate its size rounded to 8), the va_list a pointer to the next one (SPEC §7.9's
    __builtin_va_list). Integer, pointer and double arguments, an aggregate's, many of them (more than any register set),
    va_copy, a va_list passed down to a function that reads on, variadic recursion, a variadic function calling another,
-   long double arguments (va_arg's step), and __builtin_va_arg_pack_len (a function needing ci's own list of them: no native
+   long double and unsigned __int128 arguments (their limbs' words; va_arg of a long double its step), and
+   __builtin_va_arg_pack_len (a function needing ci's own list of them: no native
    entry). bin/core-kernel native-sample runs it on the evaluator, against native-va.out (its output and status), and natively,
    against the evaluator's run. */
 long __syscall3(long, long, long, long);
@@ -78,6 +79,19 @@ static long double lsum(int n, ...) {
   __builtin_va_end(ap);
   return s;
 }
+/* wide arguments (CR12-P41 (b)): unsigned __int128 and long double mixed with long */
+static unsigned long wmix(int n, ...) {
+  __builtin_va_list ap; __builtin_va_start(ap, n);
+  unsigned long h = 0;
+  for (int i = 0; i < n; i++) {
+    unsigned __int128 q = __builtin_va_arg(ap, unsigned __int128);
+    long k = __builtin_va_arg(ap, long);
+    long double d = __builtin_va_arg(ap, long double);
+    h = h * 31 + (unsigned long)(q >> 64) * 7 + (unsigned long)q + (unsigned long)k + (unsigned long)(long)(d * 1000);
+  }
+  __builtin_va_end(ap);
+  return h;
+}
 /* __builtin_va_arg_pack_len: ci's own list of the arguments (no native entry) */
 static inline __attribute__((always_inline)) int npack(int n, ...) { return n + __builtin_va_arg_pack_len(); }
 
@@ -101,6 +115,13 @@ int main(void) {
   union { long double l; unsigned long m[2]; } u;
   u.m[1] = 0; u.l = lsum(3, 1.0L, 2.5L, -0.125L);
   say("lsum", u.m[0] ^ (u.m[1] & 0xffff));
+  h = 0;
+  for (int i = 0; i < 12; i++) {
+    unsigned __int128 q = ((unsigned __int128)(i + 3) << 80) | (unsigned)(i * 977);
+    u.l = lsum(2, i * 0.5L, -1.25L);
+    h = h * 31 + (u.m[0] ^ (u.m[1] & 0xffff)) + wmix(2, q, (long)i, i * 0.75L, q + 1, -7L, 2.5L);
+  }
+  say("wide", h);
   say("pack", (unsigned long)npack(1, 2, 3, 4));
   return (int)(h & 0x3f);
 }
