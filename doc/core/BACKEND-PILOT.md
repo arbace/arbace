@@ -2184,6 +2184,13 @@ On this branch, arm64 (this host, GOMAXPROCS 4, cores 0-3, shared with three oth
     the ticker's longest gap 0.005 to 0.014 s in all ten. Without the poll the GC took 2.0 to 2.6 s, but the ticker's gap
     was 0.009 s in one of the ten (base's fourth): the ticker alone does not tell a run without the poll, so the row is
     left as it is, for after-tag 105 (judging the GC's stop-the-world pauses from gctrace, or several samples).
+- **At aec763a03** (this round's code and SPEC; the code f88e094b3's):
+  - `native-sample` again (23:37:50 to 23:42:18, load 4.5 to 6.4): 114 judged, the same two failed (leak 29 and 43 MB;
+    poll 0.321 s, the ticker's gap 0.010 s), every other row as at f88e094b3.
+  - `native --cstruct --corpus ci-run` (CORE_KERNEL_THREADS=2; disk 12 GB free): 30 programs, 30 as the evaluator, 0
+    differ, 10890 units native, 0 refused (23:22:19 to 23:37:03).
+  - check (18 samples: native-shape's `.core` read and printed back), enc (70), flat-sample (5), flat-compile-sample (4),
+    c-sample (20), cstruct-sample: 0 failed in each (23:37:03 to 23:37:31).
 
 ### 21.7 What runs only on the main host (x86_64)
 
