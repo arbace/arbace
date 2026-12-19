@@ -832,6 +832,21 @@
 
 (defn- lane-at [base ^long i ^long ls] (if (zero? (* i ls)) base (list 'adds base (list 'i (* i ls)) 1)))
 
+(defn- lane-index
+  "The address of lane idx (a constant or a local of type it) of the n-lane vector at base, lanes ls bytes: an index past the
+  vector (LLVM's poison: an extract any value, an insert a poison vector) clamped into it, so that no byte outside the vector's
+  place is read or written (as LLVM's own backend clamps, clampDynamicVectorIndex): a constant to lane n-1, a variable by
+  `and n-1` when n is a power of two, else to n-1 when not below n (the index unsigned, held zero-extended; queue 800's M1)."
+  [base idx it ^long n ^long ls]
+  (if (integer? idx)
+    (lane-at base (if (and (<= 0 (long idx)) (< (long idx) n)) (long idx) (dec n)) ls)
+    (let [w (int-bits it) x (ival idx it)]
+      (when-not (and w (<= (long w) 64)) (no :vector "a vector index of type " (pr-str it)))
+      (list 'adds base (if (zero? (bit-and n (dec n)))
+                         (list 'bin "and" "u64" x (list 'i (dec n)))
+                         (list 'if (list 'cmp "lt" "u64" x (list 'i n)) x (list 'i (dec n))))
+            ls))))
+
 (defn- lane-read
   "The node of the lane at a of element type et."
   [et a]
@@ -958,11 +973,11 @@
       insertelement (let [[[t v] [et e] [it idx]] args]
                       (let [[pa an] (if (zero-sym? v) [[] nil] (vec-src v t))
                             ls (lane-size et)
-                            at (if (integer? idx) (lane-at dst idx ls) (list 'adds dst (sx (int-bits it) (ival idx it)) ls))]
+                            at (lane-index dst idx it (vec-n t) ls)]
                         (vec (concat pa [(if an (set-stmt res an) (list 'x (list 'ei (list 'zero dst (vsize t)))))
                                          (list 'x (lane-enode et at (opnd e et)))]))))
       extractelement (let [[[t v] [it idx]] args et (vec-et t) ls (lane-size et) [pa an] (vec-src v t)
-                           at (if (integer? idx) (lane-at an idx ls) (list 'adds an (sx (int-bits it) (ival idx it)) ls))]
+                           at (lane-index an idx it (vec-n t) ls)]
                        (conj pa (set-stmt res (lane-read et at))))
       shufflevector (let [[[t a] [_ b] [mt m]] args n (vec-n t) k (vec-n mt) et (vec-et t)
                           [pa an] (vec-src a t) [pb bn] (vec-src b t)
@@ -1256,10 +1271,21 @@
                                 bt (byval-type p)]
                             (if bt
                               ;; byval (queue 800): the caller's copy as an aggregate parameter in the frame, the
-                              ;; parameter's value its address
-                              (let [[n a] (size-align bt) off (frame-alloc! n (min 16 (max 8 (long a)))) k (new-slot! :i)]
+                              ;; parameter's value its address, aligned at the type's alignment or the attribute's
+                              ;; `align N`, the larger (queue 800's review, L1); past the frame base's 16 (an alloca's
+                              ;; rule) the copy copied again to an address rounded up within al more bytes
+                              (let [[n a] (size-align bt)
+                                    pa (some #(when (and (seq? %) (= :align (first %))) (second %)) p)
+                                    al (max 8 (long a) (long (or pa 1)))
+                                    off (frame-alloc! n (min 16 al)) k (new-slot! :i)]
+                                (when (> al 4096) (no :align "a byval parameter aligned at " al))
                                 (when (local? nm) (swap! *fn* assoc-in [:slots nm] [:i k]))
-                                (swap! byvals conj (list 'x (list 'ei (list 'is k (list 'fp off)))))
+                                (if (<= al 16)
+                                  (swap! byvals conj (list 'x (list 'ei (list 'is k (list 'fp off)))))
+                                  (let [o2 (frame-alloc! (+ n al) 16)]
+                                    (swap! byvals conj
+                                           (list 'x (list 'ei (list 'is k (list 'bin "and" "u64" (list 'bin "add" "u64" (list 'fp o2) (list 'i (dec al))) (list 'i (- al))))))
+                                           (list 'x (list 'ei (list 'copy (list 'il k) (list 'fp off) n))))))
                                 (list 'pm off "" n))
                               (let [[c kk n :as pl] (new-place! t)]
                                 (when (local? nm) (swap! *fn* assoc-in [:slots nm] pl))

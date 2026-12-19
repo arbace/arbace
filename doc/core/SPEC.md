@@ -1383,11 +1383,18 @@ llvm-direct's corpora: the main host's to run).
   math intrinsics by musl's `l` functions, conversions by `f2w`, `w2f`, `w2i` and `i2w`.
 - **Vectors** are arrays of lanes in frame memory, laid out as the IR's memory (each lane its element's store size, an i1
   vector of at most 64 lanes packed into bits), each operation scalarized lane by lane as the lowering's LL5 does:
-  arithmetic, comparisons, casts, bitcasts, select, insertelement, extractelement, shufflevector (an undefined lane zero),
-  loads and stores, vector constants and splats, the reductions (add, mul, and, or, xor, smax, smin, umax, umin) and
-  `llvm.experimental.cttz.elts`. A vector returned by a function stays refused (`direct/vector`; none in the corpora).
+  arithmetic, comparisons, casts, bitcasts, select, insertelement, extractelement, shufflevector (an undefined lane of the
+  mask taken as lane 0 of the first operand, as the lowering's shuffle-indices: poison, so any value), loads and stores,
+  vector constants and splats, the reductions (add, mul, and, or, xor, smax, smin, umax, umin) and
+  `llvm.experimental.cttz.elts`. A vector returned by a function stays refused (`direct/vector`; none in the corpora). An
+  index past the vector (800-vec-2, the review's M1) is clamped into it, as LLVM's backend clamps
+  (`clampDynamicVectorIndex`): a constant to lane n-1, a variable by `and n-1` when n is a power of two, else to n-1 when not
+  below n; the result is poison either way (an extract any lane's value, an insert a poison vector), and no byte outside
+  the vector's place is read or written.
 - **byval parameters**: the caller passes `(am PTR SIZE)`, the callee copies it into its frame (`pm`) and its pointer is the
-  copy's.
+  copy's, aligned at the type's alignment or the attribute's `align N`, the larger (the review's L1: past the frame base's
+  16, the copy copied again to an address rounded up, as an over-aligned alloca is; the review's byv2.ll now prints
+  `al32_ 0` on ci and the evaluator, the composed path still 16).
 - **The bar** reads a static whose initializer the C builder writes as a Wide constant's store (`wst TY ADDR (w TY TEXT)`:
   the value's bytes, wrapped to N bits, sign-filled for `sN`), as the composed path writes a long double's or an i128's.
 
@@ -1396,8 +1403,14 @@ slice): the base's emitter refuses it (`direct/wide`). `llvm-sample` gains three
 its direct unit judged and linked, the bar on its 7 objects and 9 functions) and two controls (`wide-static-byte`: the
 x86_fp80 static's exponent changed in the emitted fragment, refused by the bar; `wide-image`: the composed fragment's long
 double initializer changed, refused by the bar's reading of `wst`): 11 rows before, 16 after, 41 s. `llvm-direct` runs it on
-ci and on CR3's evaluator, each run's output its header's four lines (LLVM's semantics) with an empty error output, and the
-composed program's run its own line (below).
+ci, on CR3's evaluator and by the composed path, each run's output its header's four lines (LLVM's semantics) with an empty
+error output; the composed run's `2.625 0 1` (below) held by its row in `llvm-direct-differs.edn` with its run recorded.
+`test/core/kernel/llvm-vidx.ll` (the review's M1: indices past the vector, a variable one at -1, 4, 5 and 10^9 over 4 and 3
+lanes, constant ones at 5 and 7, in-range ones beside them) prints only what LLVM defines: the unrelated vectors beside the
+poisoned ones, the in-range lanes and a guard's select that drops a speculated extract. `llvm-direct` runs it on ci and the
+evaluator only: the composed path faults on it the same way (arbace.cpp.lower's LL5 indexes unclamped: main's after-tag
+item 10). On 39eebd08d's emitter both runs fail (status 139, `keep 1 2 3 99` first: lane 3 of the unrelated vector
+written); after, both print its header's seven lines.
 
 **The composed path's x86_fp80 store** (evidence for c-O0.synth.decl-type-specifiers, one of §13.8's 5): the direct
 emission's run prints lli's recorded output (`test/llvm/ref-lli23.edn`: stdout 5bfda48d, 202 bytes), the composed program's
@@ -1405,8 +1418,10 @@ another (d76c1c0f, 200 bytes): its line 20 `(double)ld = 0` for `3.5`. The cause
 under `*ci*` (small-tails, 2026-11-21): it writes the long double and then two zero bytes at offset 8, a rule written for
 CS35's binary64 long double; ci's long double is x87's in 16 bytes (`c/target/abi.edn`, LDBL p 64), its sign and exponent in
 bytes 8 and 9, which the rule zeroes. The fixture shows it alone: a stored 3.5 read back prints 0 on the composed path.
-llvm-direct counts this difference by its class (`test/core/kernel/llvm-direct-differs.edn`, `:composed-fp80-store`) and
-fails on any other. The x86_64 record passes this module, so the main host's composed run is to be confirmed (it may run
+llvm-direct counts this difference by its class and the composed run recorded (`test/core/kernel/llvm-direct-differs.edn`,
+`:composed-fp80-store`, the composed run's status and digests: `0 d76c1c0f… 200`, the review's L2) and fails on any other,
+another composed run of the module included; a recorded module or fixture whose runs are now equal passes, named "FIXED
+UPSTREAM", its row to remove. The x86_64 record passes this module, so the main host's composed run is to be confirmed (it may run
 another C target or predate the x87 long double).
 **Already fixed on main** (the main session, 2026-12-18): queue 671's f6a3d21d3 (2026-12-16, "llvmi's x86_fp80 store and
 bitcast for ci's q80 long double") replaced the rule: main's `arbace/cpp/lower.ae` writes an x86_fp80's 10 bytes by
@@ -1422,7 +1437,8 @@ fragment unit 13 of 13 (237,831 operations, 139 s), at one thread (at two, cpp.r
 bin/cppi runtime-ci's library, 10 to 20 minutes and 11 GiB to build). Their runs stay bin/llvmi's (its eh link with that
 runtime), counted and not run here; their direct emission stays refused (CR5-Q4's protocol is not emitted).
 
-**Decisions (proposed, built as recommended; for the user's ruling).**
+**Decisions.** 800-wide-1, 800-f80-1, 800-vec-1 and 800-eh-1: ruled (the user, 2026-12-18), as recommended. 800-vec-2 and
+800-ld-1's run recorded: the main session's ruling on the review (2026-12-18).
 - **800-wide-1. Integers past 64 bits.** (a) crt's Wide at the lowering's container type, in frame memory, by crt's `w*`
   nodes; (b) 64-bit limbs in I slots, the carries and products written by the emitter; (c) stay refused. Recommended and
   built: (a), the arithmetic the composed program's node program runs, so the two runs compare one arithmetic.
@@ -1430,12 +1446,18 @@ runtime), counted and not run here; their direct emission stays refused (CR5-Q4'
   losing the 11 bits and lli's output. Built: (a).
 - **800-vec-1. Vectors.** (a) arrays of lanes in frame memory, scalarized, no dialect change; (b) vector types and operations
   in the flat dialect (dialects append-only: new ops, their lowering to ci). Built: (a); (b) when a target wants SIMD.
+- **800-vec-2. An index past the vector** (the review's M1). LLVM's result is poison and nothing is written: (a) the index
+  clamped into the vector (`and n-1`, else the smaller of the index and n-1; a constant to n-1), every access inside the
+  vector's place, the result poison anyway; (b) a bounds test choosing between the lane's access and a poison value (zero),
+  a branch or select per access; (c) recorded as a divergence by its class. Built: (a), LLVM's backend's own choice and the
+  cheapest; the composed path's same fault is main's (after-tag item 10).
 - **800-eh-1. The 13 that unwind.** (a) judged at the fragment level from llvmi's own lowered C, linked with C++'s runtime
   under `--linked`, their runs llvmi's; (b) the direct emission of CR5-Q4's protocol, linked with C++'s lowered runtime
   (the main host's build); (c) counted only, as before. Built: (a); (b) the next slice's, with C++ and Rust in the direct
   emission.
-- **800-ld-1. A run that differs by the composed path's own failure.** (a) recorded with its class and evidence in
-  `test/core/kernel/llvm-direct-differs.edn`, any other difference failing the step; (b) the lowering's store fixed (drop the
+- **800-ld-1. A run that differs by the composed path's own failure.** (a) recorded with its class, the composed run (status
+  and digests) and evidence in `test/core/kernel/llvm-direct-differs.edn`, any other difference failing the step, a recorded
+  one now equal passing as "FIXED UPSTREAM" (the fixture's header holds LLVM's value, so the merge breaks nothing); (b) the lowering's store fixed (drop the
   two zero bytes at offset 8 under `*ci*`), which changes llvmi's lowering and so its records per test, outside this slice.
   Built: (a), until the merge with main: (b) is already main's, queue 671's f6a3d21d3 (above), so the row is retired at the
   merge and nothing is owed to llvmi's crop.
@@ -1443,4 +1465,6 @@ runtime), counted and not run here; their direct emission stays refused (CR5-Q4'
 **For the main host**: llvm-direct over the C pack's 162 (154 emit as before; the 8 measured here on the VM), llvm over all
 of llvmi's corpora (the 13 at the fragment level, and `--linked` with C++'s runtime), the 39 newly emitted ee and tx modules
 through the direct emission's runs (outside llvm-direct's corpora today), and the x86_64 confirmation of decl-type-specifiers'
-composed run.
+composed run. The review's fixes (800-vec-2's clamp, byval's alignment) move no module's fragment: the C pack's 162 and the
+39 emit the same fragments as 39eebd08d's emitter, printed form for printed form (no variable or out-of-range vector index,
+no byval aligned past 16 among them), so their runs stand; only the fixtures moved.

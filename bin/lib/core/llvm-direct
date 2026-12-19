@@ -7,8 +7,9 @@
 # path's fragment. Then the runs: the direct program on ci (flatrun --nodes) and its flat unit on CR3's evaluator, each judged by
 # llvmi's judge (arbace.llvm.check judge) against test/llvm/check-eval-linux-amd64.edn, and both against the composed program's
 # run on ci. A module the emitter refuses (a class :direct/CLASS) is counted and stays on the composed path; one that unwinds is
-# left to bin/llvmi (direct/unwind, SPEC.md §13.9). Then the fixture test/core/kernel/llvm-wide.ll, emitted and run likewise, its
-# runs against its header's lines.
+# left to bin/llvmi (direct/unwind, SPEC.md §13.9). A run that differs from the composed path's fails unless
+# test/core/kernel/llvm-direct-differs.edn records the composed run that differs (its status and digests) with its class. Then
+# the fixtures test/core/kernel/llvm-wide.ll and llvm-vidx.ll, emitted likewise, their runs against their headers' lines.
 # Usage: bin/core-kernel llvm-direct [--corpus C,...] [--only LIST]   (default: the corpora c-O0,c-O2; LIST a file of ids)
 # Environment: CORE_KERNEL_THREADS (default 1: the emission and the composed path), CORE_KERNEL_JOBS (default 4: the runs),
 # GOMEMLIMIT (default 3GiB). Writes .tmp/core-kernel/llvm-direct/.
@@ -78,38 +79,53 @@ for side in eval ci; do
      test/llvm/controls.edn) > "$lw/$side/judge.out" 2>&1 || rc=1
   sed 's/^/   /' "$lw/$side/judge.out"
 done
-# each side's run against the composed path's: equal status, output and error output; a module that differs fails the step unless
-# test/core/kernel/llvm-direct-differs.edn names it with its class (the composed path's own failure: its evidence there)
+# each side's run against the composed path's: equal status, output and error output. A module that differs fails the step unless
+# test/core/kernel/llvm-direct-differs.edn records it, [ID CLASS COMPOSED-RUN EVIDENCE], and its composed run is the one recorded
+# (status, output's sha256 and size, error output's sha256 and size): the composed path's own failure, by its class. A recorded
+# module whose runs are now equal passes and is named, its row to remove (fixed upstream: queue 800's review, L2 and L3).
 differs=$root/test/core/kernel/llvm-direct-differs.edn
+differs_awk='FILENAME == ARGV[1] { if ($0 ~ /^\["/) { split($0, f, "\""); c = f[3]; gsub(/[ :]/, "", c); cl[f[2]] = c; v = f[4]; gsub(/ /, "\t", v); rr[f[2]] = v }; next }'
 for side in eval ci; do
-  awk -F'\t' -v s=$side 'FILENAME == ARGV[1] { if (match($0, /^\["[^"]*" :[a-z0-9-]+/)) { split(substr($0, 3, RLENGTH - 2), a, "\" :"); cl[a[1]] = a[2] }; next }
+  awk -F'\t' -v s=$side "$differs_awk"'
        FILENAME == ARGV[2] { r[$1] = $2 "\t" $3 "\t" $4 "\t" $5 "\t" $6; next }
        { n++; k = $2 "\t" $3 "\t" $4 "\t" $5 "\t" $6
-         if (r[$1] == k) e++
-         else if ($1 in cl) { c++; print "   DIFFERS (" cl[$1] ", llvm-direct-differs.edn) " $1 ": " s " " k " | composed " r[$1] }
-         else { d++; print "   DIFFERS " $1 ": " s " " k " | composed " r[$1] } }
-       END { printf "core.kernel llvm-direct: %s'"'"'s run is the composed path'"'"'s for %d of %d modules, %d differ by a recorded class\n", s, e, n, c; exit d > 0 }' \
+         if (r[$1] == k) { e++; if ($1 in cl) { u++; print "   FIXED UPSTREAM (" cl[$1] ") " $1 ": " s "'"'"'s run is the composed path'"'"'s: llvm-direct-differs.edn'"'"'s row to remove" } }
+         else if (($1 in cl) && r[$1] == rr[$1]) { c++; print "   DIFFERS (" cl[$1] ", llvm-direct-differs.edn: the composed run recorded) " $1 ": " s " " k " | composed " r[$1] }
+         else { d++; print "   DIFFERS " $1 ": " s " " k " | composed " r[$1] (($1 in cl) ? " | the composed run recorded " rr[$1] : "") } }
+       END { printf "core.kernel llvm-direct: %s'"'"'s run is the composed path'"'"'s for %d of %d modules, %d differ by a recorded class and run, %d recorded and now equal\n", s, e, n, c, u; exit d > 0 }' \
     "$differs" "$lw/composed/run.tsv" "$lw/$side/run.tsv" || rc=1
 done
-# the fixture test/core/kernel/llvm-wide.ll (queue 800, doc/core/SPEC.md §13.9: x86_fp80, integers past 64 bits, vectors,
-# byval): emitted and set beside the composed path as a module is, then run on ci and on CR3's evaluator, each run's status 0,
-# its error output empty and its output the fixture's header's lines; the composed program's run its own (the header's first
-# line for it, the lowering's x86_fp80 store)
-fx=$lw/fixture; mkdir -p "$fx"; fll=$root/test/core/kernel/llvm-wide.ll
-printf 'llvm-wide\t%s\n' "$fll" > "$fx/list.tsv"
+# the fixtures (queue 800, doc/core/SPEC.md §13.9): llvm-wide.ll (x86_fp80, integers past 64 bits, vectors, byval) run on ci, on
+# CR3's evaluator and by the composed path; llvm-vidx.ll (a vector index past the vector: the review's M1) on ci and the
+# evaluator only (the composed path shares the fault: arbace.cpp.lower's LL5). Each run's status 0, its error output empty and
+# its output its header's lines (`;   `); a composed run that is not is held by its row in llvm-direct-differs.edn (ID
+# "FIXTURE SIDE"), its run the one recorded, and a recorded one now its own passes, named as its row to remove
+fx=$lw/fixture; mkdir -p "$fx"
+for f in llvm-wide llvm-vidx; do printf '%s\t%s\n' "$f" "$root/test/core/kernel/$f.ll"; done > "$fx/list.tsv"
 (cd "$root" && arbace_tool -p "$root/test" -m arbace.kernel.llvm.emit direct "$root" "$fx" "$fx/list.tsv" 1) > "$fx/direct.log" 2>&1 || rc=1
-sed -n 's/^;   //p' "$fll" > "$fx/want"
-{ sed -n 's/^;;  //p' "$fll"; sed -n '2,$p' "$fx/want"; } > "$fx/want-composed"
-fx_run() { # NAME WANT EXE ARG...: one run of the fixture, its status, output and error output each judged
-  local nm=$1 want=$2 st; shift 2
-  (cd "$fx" && timeout 60 "$@" > "$fx/$nm.out" 2> "$fx/$nm.err"); st=$?
-  if [ $st = 0 ] && [ ! -s "$fx/$nm.err" ] && cmp -s "$fx/$nm.out" "$want"; then echo "   ok   the fixture's run, $nm: $(wc -l < "$fx/$nm.out") lines, its own"
-  else echo "   FAIL the fixture's run, $nm: status $st, error output $(wc -c < "$fx/$nm.err") bytes, output $(cmp -s "$fx/$nm.out" "$want" && echo its own || echo "not its own: $(head -c 120 "$fx/$nm.out" | tr '\n' '|')")"; return 1; fi
+fx_run() { # FIXTURE SIDE EXE ARG...: one run of a fixture, its status, output and error output each judged
+  local f=$1 side=$2 st key rec; shift 2
+  local o=$fx/$f.$side want=$fx/$f.want
+  sed -n 's/^;   //p' "$root/test/core/kernel/$f.ll" > "$want"
+  (cd "$fx" && timeout 60 "$@" > "$o.out" 2> "$o.err" < /dev/null); st=$?
+  key=$(printf '%s\t%s\t%s\t%s\t%s' "$st" "$(sha256sum < "$o.out" | cut -d' ' -f1)" "$(wc -c < "$o.out")" "$(sha256sum < "$o.err" | cut -d' ' -f1)" "$(wc -c < "$o.err")")
+  rec=$(awk -F'\t' -v id="$f.ll $side" "$differs_awk"' END { if (id in cl) print cl[id] "\t" rr[id] }' "$differs")
+  if [ $st = 0 ] && [ ! -s "$o.err" ] && cmp -s "$o.out" "$want"; then
+    echo "   ok   the fixture $f.ll's run, $side: $(wc -l < "$o.out") lines, its own"
+    [ -z "$rec" ] || echo "   FIXED UPSTREAM (${rec%%$'\t'*}) $f.ll $side: its run now its own: llvm-direct-differs.edn's row to remove"
+  elif [ -n "$rec" ] && [ "${rec#*$'\t'}" = "$key" ]; then
+    echo "   ok   the fixture $f.ll's run, $side: differs by its recorded class and run (${rec%%$'\t'*}, llvm-direct-differs.edn)"
+  else
+    echo "   FAIL the fixture $f.ll's run, $side: status $st, error output $(wc -c < "$o.err") bytes, output $(cmp -s "$o.out" "$want" && echo its own || echo "not its own: $(head -c 120 "$o.out" | tr '\n' '|')")${rec:+; the run recorded ${rec#*$'\t'}}"; return 1
+  fi
 }
-echo "core.kernel llvm-direct: the fixture llvm-wide.ll: $(cut -f2 "$fx/direct.tsv" 2>/dev/null || echo "no row"), the bar $(cut -f4 "$fx/direct.tsv" 2>/dev/null)"
-[ "$(cut -f2,4 "$fx/direct.tsv" 2>/dev/null)" = "$(printf 'pass\tok')" ] || { grep -v warning "$fx/direct.log" | sed 's/^/   /'; rc=1; }
-fx_run ci "$fx/want" "$flat_exe" --nodes "$fx/nodes/llvm-wide.nodes" || rc=1
-fx_run eval "$fx/want" "$flat_exe" "$fx/nodes/llvm-wide.core" || rc=1
-fx_run composed "$fx/want-composed" "$flat_exe" --nodes "$fx/composed/llvm-wide.nodes" || rc=1
-echo "core.kernel llvm-direct: emission and the composed path $((t1 - t0)) s, the runs and the fixture $(( $(date +%s) - t1 )) s"
+for f in llvm-wide llvm-vidx; do
+  r=$(awk -F'\t' -v i=$f '$1 == i { print $2 "\t" $4 }' "$fx/direct.tsv" 2>/dev/null)
+  echo "core.kernel llvm-direct: the fixture $f.ll: ${r:-no row}"
+  [ "$r" = "$(printf 'pass\tok')" ] || { grep -v warning "$fx/direct.log" | sed 's/^/   /'; rc=1; }
+  fx_run $f ci "$flat_exe" --nodes "$fx/nodes/$f.nodes" || rc=1
+  fx_run $f eval "$flat_exe" "$fx/nodes/$f.core" || rc=1
+done
+fx_run llvm-wide composed "$flat_exe" --nodes "$fx/composed/llvm-wide.nodes" || rc=1
+echo "core.kernel llvm-direct: emission and the composed path $((t1 - t0)) s, the runs and the fixtures $(( $(date +%s) - t1 )) s"
 exit $rc

@@ -2,15 +2,14 @@
 ; whose every function uses x86_fp80 (crt's Wide, q80), integers past 64 bits (i128, i129, i200, i256: Wide's u128 and uN),
 ; vectors (scalarized lane by lane, <4 x i1> bit-packed in memory) or byval. bin/core-kernel llvm-sample emits it with no C,
 ; judges its unit, links it with the layer's and musl's fragments, judges the linked program by CR2 and sets it beside the
-; composed path's fragment by the bar; the base's emitter refused it (direct/wide). bin/core-kernel llvm-direct runs it: the direct emission's run (LLVM's semantics,
-; on ci and on CR3's evaluator) prints
+; composed path's fragment by the bar; the base's emitter refused it (direct/wide). bin/core-kernel llvm-direct runs it on ci,
+; on CR3's evaluator and by the composed path (llvmi's lowering, on ci), each run's output (LLVM's semantics)
 ;   2.625 1 1
 ;   1 -2 1 129 128 200 1 -2 -1 5
 ;   4 99 136 2 272 198 4
 ;   42 40
-; and the composed path's (llvmi's lowering, on ci) the same but for its first line
-;;  2.625 0 1
-; (the stored x86_fp80 read back is not the value: the lowering's x86_fp80 store, SPEC.md §13.9).
+; The composed run before main's f6a3d21d3 prints 2.625 0 1 first (the lowering's x86_fp80 store, SPEC.md §13.9): held by its
+; row in llvm-direct-differs.edn, its run recorded, until the CR5 line takes main.
 target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
 target triple = "x86_64-unknown-linux-gnu"
 
