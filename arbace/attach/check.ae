@@ -994,6 +994,66 @@
      (str "testsuite/bad.wast both ways: " (pr-str ok) ", " (str/join " | " (map str/trim lines))
           "; binary.wast#82's rejection its record's, not as a :crash nor with another message: " (boolean mok))]))
 
+(defn- records-row
+  "CROP error records (queue 815), a crop's durable control of its records: one corpus run of ITEMS (each {:id :corpus :args})
+  in MODE (both, or local where the crop's reads need a tree the server is not given) must fail with exactly the lines WANT names
+  (each an id after \"UNRECORDED ERROR \" or \"UNRECORDED \", with the reason's text), and the matcher's own checks MOK [ok
+  detail] hold."
+  [^String root crop items mode want [mok mdetail]]
+  (let [nm (name crop)
+        f (str root "/.tmp/attach-check/" nm "-records.list")
+        _ (write-bytes f (.getBytes (str (str/join "\n" (map pr-str items)) "\n") "UTF-8"))
+        w (java.io.StringWriter.)
+        ok (binding [*out* w] (try (corpus root crop (str "list:" f) mode 1) (catch Throwable e (println "thrown:" (.getMessage e)) :thrown)))
+        lines (filter #(re-find #"^UNRECORDED (ERROR )?[^ :]+/[^ ]*:" (str/trim %)) (str/split-lines (str w)))
+        has (fn [[pre why]] (boolean (some #(and (str/starts-with? (str/trim %) (str pre ":")) (str/includes? % why)) lines)))]
+    [(str nm " error records") (boolean (and (false? ok) (= (count want) (count lines)) (every? has want) mok))
+     (str (count items) " reads " mode ": " (pr-str ok) ", " (str/join " | " (map str/trim lines)) mdetail)]))
+
+(defn- scheme-error-row
+  "scheme error records (queue 815): probe/bad, \"(a\" (a rejection no record names), fails by name; probe/tok-0004, the same
+  text (Chez's rejection, its record's), does not; the matcher refuses tok-0004's rejection with no message or another class."
+  [^String root]
+  (let [it (fn [id] {:id (str "probe/" id) :corpus "probe" :args {:text "(a" :full true}})
+        er (error-records :scheme) rec (when er ((:records er) root))
+        e (:error (outcome #(at/read-local :scheme {:text "(a" :full true})))
+        e (when (map? e) (assoc e :report nil))
+        un #(when er (error-unrecorded er rec "probe" "tok-0004" %))
+        mok (boolean (and er (map? e) (nil? (un e)) (some? (un (dissoc e :message))) (some? (un (assoc e :class :bad-dot)))))]
+    (records-row root :scheme [(it "bad") (it "tok-0004")] "both" [["UNRECORDED ERROR probe/bad" "no recorded rejection"]]
+                 [mok (str "; tok-0004's rejection its record's, not with no message nor another class: " mok)])))
+
+(defn- mlir-error-row
+  "mlir error records (queue 815): IR/bad.mlir#0, a section that uses an undeclared value (a rejection no record names), fails by
+  name both ways; the matcher takes Dialect/Affine/invalid.mlir#27's recorded rejection (test/mlir/read-results.edn) and refuses it
+  with another line, another message or none."
+  [^String root]
+  (let [er (error-records :mlir) rec (when er ((:records er) root))
+        want (get-in rec ["Dialect" "Affine/invalid.mlir#27"])
+        un #(when er (error-unrecorded er rec "Dialect" "Affine/invalid.mlir#27" %))
+        mok (boolean (and want (nil? (un want)) (some? (un (update want :line inc))) (some? (un (assoc want :msg "x")))
+                          (some? (un (dissoc want :msg)))))]
+    (records-row root :mlir [{:id "IR/bad.mlir#0" :corpus "IR" :args {:text "func.func @f() {\n  \"foo.bar\"(%y) : (i32) -> ()\n  return\n}\n"}}]
+                 "both" [["UNRECORDED ERROR IR/bad.mlir#0" "no recorded rejection"]]
+                 [mok (str "; Dialect/Affine/invalid.mlir#27's recorded rejection " (pr-str want) " its record's, not with another line, message or none: " mok)])))
+
+(defn- c-error-row
+  "c error records (queue 815): torture-execute's bad.c (a file the reader rejects, no record's) fails by name both ways; the
+  matcher takes 20020404-1.c's recorded rejection (test/repr/c/roundtrip-results.edn) and refuses it as a panic, another message
+  or none."
+  [^String root]
+  (let [d (str root "/.tmp/attach-check/c-bad")
+        _ (write-bytes (str d "/bad.c") (.getBytes "int f(void) { return 1 +; }\n" "UTF-8"))
+        er (error-records :c) rec (when er ((:records er) root))
+        want (get-in rec ["torture-execute" "20020404-1.c"])
+        e {:detail (:detail want)}
+        un #(when er (error-unrecorded er rec "torture-execute" "20020404-1.c" %))
+        mok (boolean (and want (nil? (un e)) (some? (un (assoc e :class :panic))) (some? (un (assoc e :detail "x")))
+                          (some? (un {}))))]
+    (records-row root :c [{:id "bad.c" :corpus "torture-execute" :args {:path "bad.c" :base d :std "gnu23" :opts ["-std=gnu23"]}}]
+                 "both" [["UNRECORDED ERROR torture-execute/bad.c" "no recorded rejection"]]
+                 [mok (str "; 20020404-1.c's recorded rejection " (pr-str want) " its record's, not as a panic, with another message or none: " mok)])))
+
 (defn- go-rows
   "Go's own controls (queue 789): the request's keys seen crossing the pipe, each in process and attached: :goos and :goarch
   (container/list's go/package :config linux and arm64), :full (utf8's and helloworld.go's go/package :positions :full, and
@@ -1159,7 +1219,10 @@
       (when (= crop :rust) (rust-rows root args local rem)))))
 
 (defn check [^String root]
-  (let [rows (concat (samples root) (mapcat #(crop-rows root %) (keys crop-samples)) (controls))
+  (let [rows (concat (samples root)
+                     ;; the pilot crops' error records (queue 815), the crops of samples
+                     [(c-error-row root) (scheme-error-row root) (mlir-error-row root)]
+                     (mapcat #(crop-rows root %) (keys crop-samples)) (controls))
         bad (remove second rows)]
     (doseq [[nm ok d] rows] (println (str "   " (if ok "ok  " "FAIL") " " nm ": " d)))
     (println (str "core.attach: " (count rows) " judged, " (count bad) " failed"))
@@ -1168,16 +1231,19 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; a read corpus (§17.8)
 
-(defn- torture-items [^String dir]
-  (let [base (str/trim (slurp (str dir "/base.txt")))]
+(defn- torture-items
+  "A list's files (core-kernel attach lists' DIR/ID, its corpus ID the directory's name, queue 815's error records')."
+  [^String dir]
+  (let [base (str/trim (slurp (str dir "/base.txt")))
+        c (.getName (java.io.File. dir))]
     (vec (for [l (str/split-lines (slurp (str dir "/gcc.list"))) :when (not (str/blank? l))
                :let [[_ std args rdn] (str/split l #"\t" -1)]]
-           {:id rdn :args {:path rdn :base base :std std
+           {:id rdn :corpus c :args {:path rdn :base base :std std
                            :opts (vec (cons (str "-std=" std) (remove str/blank? (str/split (or args "") #" "))))}}))))
 
 (defn- musl-items [^String root]
   (vec (for [src ((requiring-resolve 'arbace.c.musl/sources) root)]
-         {:id src :args {:path src :musl true :include-inside true}})))
+         {:id src :corpus "musl" :args {:path src :musl true :include-inside true}})))
 
 (defn- mlir-items [^String root ^String src]
   (let [rows (rest (str/split-lines (slurp (str root "/test/mlir/corpus-tier.tsv"))))
@@ -1752,6 +1818,99 @@
                     (and (string? (:expect e)) (str/starts-with? m (:expect e)))
                     (str/ends-with? (str r) (str "got '" m "'")))))))
 
+(defn- scheme-error-records
+  "The reads Scheme's corpora may find rejected (queue 815): Chez 10.3.0's own rejections in its dumps (the oracle pack
+  scheme-chez-dumps' committed subset, test/scheme/records/essential, read in #!r6rs mode as repr/scheme reads) and
+  test/scheme/check-read-results.edn's verdict, keyed as the corpus run's ids (CORPUS/PATH; probe/ID): {:chez ERROR (nil where Chez
+  reads it) :verdict STATUS}, a probe always (its reference may be the report's grammar, SCS5 (b)), a corpus file only where Chez
+  rejects it. Corpora repr/scheme's check does not read against Chez (test/scheme/corpora.edn's :check false: chez-mats, Chez's
+  dialect, and ecraven-r7rs, R7RS's) have no record here, :unchecked (Chez's dumps of them are not in the pack)."
+  [^String root]
+  (let [verdict (into {} (for [[k st] (read-string (slurp (str root "/test/scheme/check-read-results.edn")))] [k st]))
+        dumps (for [^java.io.File f (sort (.listFiles (java.io.File. (str root "/test/scheme/records/essential"))))
+                    d (read-string (str "[" (slurp f) "]"))]
+                d)
+        rows (for [d dumps
+                   :let [f (:file d)
+                         id (cond (str/starts-with? f "@corpora/") (subs f 9)
+                                  (str/starts-with? f "@probes/") (str "probe/" (str/replace (subs f 8) #"\.ss$" "")))]
+                   :when (and id (or (:error d) (str/starts-with? id "probe/")))]
+               [id {:chez (:error d) :verdict (get verdict id)}])
+        corpora (:corpora (read-string (slurp (str root "/test/scheme/corpora.edn"))))]
+    (merge (into {} (for [c corpora] [(name (:id c)) (if (false? (:check c)) :unchecked {})]))
+           {"probe" {}}
+           (reduce (fn [m [id w]] (let [i (.indexOf ^String id "/")] (assoc-in m [(subs id 0 i) (subs id (inc i))] w)))
+                   {} (filter (fn [[id]] (let [c (subs id 0 (.indexOf ^String id "/"))]
+                                           (not (some #(and (= c (name (:id %))) (false? (:check %))) corpora))))
+                              rows)))))
+
+(defn- scheme-value-errors
+  "A Scheme read's error (queue 815): [[K E]] for {:error E}, E with :report, the report's grammar's own reading of a probe's
+  text (arbace.repr.scheme.report/read-all's :error, nil when it reads or does not decide), the probes' reference where it
+  decides (SCS5 (b))."
+  [it v k]
+  (when (and (map? v) (:error v))
+    (let [a (:args it) a (if (delay? a) @a a)
+          r (when (:text a) ((requiring-resolve 'arbace.repr.scheme.report/read-all) (:text a)))]
+      [[k (assoc (:error v) :report (when-not (:undecided r) (:error r)))]])))
+
+(defn- scheme-error-match
+  "Whether Scheme's rejection E is its record's WANT (queue 815): bin/repr-scheme check's verdict on it :pass, a message, and
+  its class the reference's: Chez's rejection's class (arbace.repr.scheme.check/chez-class of its message), or, for a probe, the
+  report's grammar's (the check's class-ok?). The offset is not compared (the check does not compare an error's)."
+  [want e]
+  (let [cc (requiring-resolve 'arbace.repr.scheme.check/chez-class)
+        ok? (requiring-resolve 'arbace.repr.scheme.check/class-ok?)]
+    (boolean (and (= :pass (:verdict want)) (string? (:message e)) (keyword? (:class e))
+                  (or (and (:chez want) (= (:class e) (cc (str (:message (:chez want))))))
+                      (and (:report e) (ok? (:report e) (:class e))))))))
+
+(defn- mlir-error-records
+  "The sections MLIR's core tier may find rejected (queue 815): test/mlir/read-results.edn's rows whose reason is the reader's
+  rejection, `read error at line L:C: MESSAGE (the section expects errors)` (bin/repr-mlir roundtrip's record; the section an
+  invalid case of llvm-project's mlir/test: an expected-error in it, or its file's RUN line under `not`, arbace.repr.mlir's
+  expects-errors?), keyed as the corpus run's ids (FILE#SECTION, its corpus FILE's first directory): {:line :col :msg}, the line the section's own (the file's less the section's
+  first line's, corpus-tier.tsv's). A rejection the record holds without `(the section expects errors)` is the reader's own, not
+  recorded (a finding). Every directory of the tier has a record, empty where none holds a rejection."
+  [^String root]
+  (let [start (into {} (for [l (rest (str/split-lines (slurp (str root "/test/mlir/corpus-tier.tsv"))))
+                             :let [[f sec line] (str/split l #"\t" -1)]]
+                         [(str f "#" sec) (Long/parseLong line)]))
+        base (into {} (for [id (keys start)] [(subs id 0 (.indexOf ^String id "/")) {}]))]
+    (reduce (fn [m [id _ r]]
+              (if-let [[_ l c msg] (and (contains? start id)
+                                        (re-find #"^read error at line (\d+):(\d+): (.*) \(the section expects errors\)$" (str r)))]
+                (let [i (.indexOf ^String id "/")]
+                  (assoc-in m [(subs id 0 i) (subs id (inc i))]
+                            {:line (inc (- (Long/parseLong l) (long (get start id)))) :col (Long/parseLong c) :msg msg}))
+                m))
+            base (read-string (slurp (str root "/test/mlir/read-results.edn"))))))
+
+(defn- c-error-records
+  "The files C's corpora may find rejected (queue 815): test/repr/c/roundtrip-results.edn's rows that pass with the reader's
+  rejection (bin/repr-c roundtrip's record, `pass: read error, ..., gcc BASIS: DETAIL`), keyed as the corpus run's ids (CORPUS
+  FILE): {:detail DETAIL :basis BASIS}, DETAIL the read's first error and BASIS the expectation that justifies it: both-reject
+  (the reference's rejection: cc's, else gcc 15.2's recorded one, test/repr/c/parse-gcc.tsv), own-rejects (the file's dg-error
+  directive at that line, in those words) or own-invalid (its recorded verdict, test/repr/c/print-own.edn). A corpus of the record
+  with no such row, and musl (read whole), have the empty record."
+  [^String root]
+  (reduce (fn [m [id _ r]]
+            (let [[c f] (str/split (str id) #" " 2)
+                  m (if (contains? m c) m (assoc m c {}))]
+              (if-let [[_ b d] (re-find #"^pass: read error, l1 -, l2 -, l3 -, l4 -, gcc (both-reject|own-rejects|own-invalid)(?:, class [^:]*)?: (.*)$" (str r))]
+                (assoc-in m [c f] {:detail d :basis b})
+                m)))
+          {"musl" {}} (read-string (slurp (str root "/test/repr/c/roundtrip-results.edn")))))
+
+(defn- c-value-errors
+  "A C read's rejection (queue 815): {:error [MESSAGE ...]} (its first message the round trip's detail) or {:refused C :message M},
+  keyed by the item's id (a list's ids are its files', without the corpus)."
+  [it v k]
+  (when (map? v)
+    (let [k (or k (str (:id it)))]
+     (cond (:error v) [[k (cond-> {:detail (first (:error v))} (:class v) (assoc :class (:class v)))]]
+          (:refused v) [[k {:refused (:refused v) :detail (:message v)}]]))))
+
 (def error-records
   "The crops whose corpora's error forms (a value {:error E}, a file the reader rejects) are checked one by one against a record
   (queue 790's review, M1: before, an error form was judged only by equality both ways, so the reader's own crash turned into an
@@ -1759,9 +1918,17 @@
   :match (fn [WANT E] true when E is WANT's rejection)}, an item's id CORPUS/KEY. An error form whose corpus has no row, whose
   KEY has none, or that its row does not match fails by name (UNRECORDED ERROR); a corpus :unchecked is judged by equality
   only. Rust's: rustc's diagnostic, its message and span (an error form with no diagnostic, the native reader's own failure,
-  never matches); Go's: none recorded by name (go-error-records)."
+  never matches); Go's: none recorded by name (go-error-records). Since queue 815 a crop's :errors (fn [ITEM VALUE KEY] [[KEY E]
+  ...]) names the errors a value holds (by default its {:error E}): Wasm's each command's, C's {:error [...]} and {:refused ...};
+  the records of Wasm, C, MLIR and Scheme are their own checks' (wasm-error-records, c-error-records, mlir-error-records,
+  scheme-error-records)."
   {:go {:records go-error-records :match (fn [_ _] false)}
    :wasm {:records wasm-error-records :errors wasm-command-errors :match wasm-error-match}
+   :c {:records c-error-records :errors c-value-errors
+       :match (fn [want e] (boolean (and (string? (:detail e)) (nil? (:refused e)) (not= :panic (:class e)) (= (:detail want) (:detail e)))))}
+   :mlir {:records mlir-error-records
+          :match (fn [want e] (boolean (and (map? e) (string? (:msg e)) (= want (select-keys e [:line :col :msg])))))}
+   :scheme {:records scheme-error-records :errors scheme-value-errors :match scheme-error-match}
    :rust {:records rust-error-records
           :match (fn [want e]
                    (boolean (and (seq? e) (= 'rs/error (first e)) (map? (nth e 2 nil))
@@ -1780,7 +1947,7 @@
           (nil? rc) (str "no record of corpus " c)
           (nil? want) (str "no recorded rejection of " (pr-str k) " in corpus " c)
           ((:match er) want e) nil
-          :else (str "the record's rejection is " (pr-str (select-keys want [:error :span]))))))
+          :else (str "the record's rejection is " (pr-str (let [w (select-keys want [:error :span])] (if (seq w) w want)))))))
 
 (defn corpus
   "A read corpus run (§17.8): each item read in process, attached or both ways, judged (both) by same. It fails (queue 787c, the

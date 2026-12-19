@@ -4877,6 +4877,71 @@ cr10-error-records-815-1219 from 54c312c85; the VM, stage 0, 4 cores; logs in th
   - The testsuite whole both ways, 54c312c85's check.ae against after: 293 scripts, 8274 commands, 293 the same both ways,
     status 0 both (03:54:44-03:55:36, 03:55:36-03:56:32); after, "2306 error forms checked against the record, 0 not its".
     No reader finding.
+- **Scheme** (`scheme`: the corpora of test/scheme/corpora.edn that are here, whimsical by go-whim's tree, and the probes): a
+  read's `{:error {:class :message :at}}`. The record is Chez Scheme 10.3.0's own rejections, its dumps' committed subset
+  (test/scheme/records/essential, the pack scheme-chez-dumps' probes and essential corpora, read in `#!r6rs` mode as repr/scheme
+  reads), with bin/repr-scheme check's verdict (test/scheme/check-read-results.edn): a probe's row always (its reference may be
+  the report's grammar, SCS5 (b)), a corpus file's only where Chez rejects it. A rejection passes when its row's verdict is
+  `:pass`, it has a message, and its class is the reference's: `chez-class` of Chez's message, or, for a probe, the report
+  grammar's own reading of its text (arbace.repr.scheme.report's read-all, the check's `class-ok?`). The offset is not compared:
+  the check does not compare an error's (10 of the probes' rejections are a few characters from Chez's). A corpus Chez rejects
+  nothing of (every corpus file read whole, whimsical among them) has the empty record.
+  - Left for the main host: chez-mats (Chez's own dialect, 39 rejections: `#1=` labels, `1-` symbols in `#!r6rs` mode) and
+    ecraven-r7rs (R7RS, 11), corpora.edn's `:check false`, whose Chez dumps are not in the pack: `:unchecked` here until the
+    oracle tier records Chez's reads of them (the oracle toolchain, never on the VM).
+  - The control `scheme error records`: probe/bad, `(a`, fails by name both ways ("no recorded rejection"); probe/tok-0004, the
+    same text, is Chez's rejection and its record's; the matcher refuses that rejection with no message or another class. With
+    Scheme's entry removed (54c312c85's behavior) the run passes and the row is false.
+  - Injected (an overlay of arbace/repr/scheme/full.ae whose read-full answers `{:class :other :message nil}` on INJECT_REJECT),
+    probe/inj and srfi-1/inj.scm: with 54c312c85's check.ae, status 0, "2 the same both ways" (04:00:14); after, status 1, both
+    `UNRECORDED ERROR` (04:00:15).
+  - The corpora and probes whole both ways (1583 items, 795 rejections), 54c312c85's check.ae against after: 1583 the same both
+    ways, status 0 both (04:00:20-04:03:01, 04:03:01-04:05:55); after, "745 error forms checked against the record, 0 not its"
+    (690 Chez's class, 45 the report's). No reader finding.
+- **MLIR** (`tier:`, the core tier's sections, test/mlir/corpus-tier.tsv): a read's `{:error {:line :col :msg}}`, the line the
+  section's. The record is test/mlir/read-results.edn (bin/repr-mlir roundtrip's): its rows whose reason is the reader's
+  rejection of a section that expects errors, `read error at line L:C: MESSAGE (the section expects errors)` (an
+  `expected-error` in the section, or its file's RUN line under `not`: arbace.repr.mlir's `expects-errors?`, the corpus's own
+  expectation), keyed FILE#SECTION in the corpus of its first directory, the line made the section's by the tier's first line.
+  A rejection passes when its line, column and message are the record's. A rejection of a section that does not expect errors
+  is not recorded (read-results' one such row, samples/read-samples.mlir#9, is no tier section); a directory with none has the
+  empty record.
+  - The control `mlir error records`: IR/bad.mlir#0 (a use of an undeclared value) fails by name both ways; the matcher takes
+    Dialect/Affine/invalid.mlir#27's recorded rejection and refuses it with another line, another message or none. With MLIR's
+    entry removed the run passes and the row is false.
+  - Injected (an overlay of arbace/repr/mlir.ae whose read-section rejects a section holding INJECT_REJECT), IR/inj.mlir#0 and
+    Dialect/Affine/invalid.mlir#27: with 54c312c85's check.ae, status 0, "2 the same both ways" (04:07:44); after, status 1,
+    `UNRECORDED ERROR IR/inj.mlir#0: no recorded rejection` and `UNRECORDED ERROR Dialect/Affine/invalid.mlir#27: the record's
+    rejection is {:line 6, :col 78, ...}` (04:07:59).
+  - The tier whole both ways (9343 sections, 564 rejections), 54c312c85's check.ae against after: 9343 the same both ways,
+    status 0 both (04:08:44-04:14:22, 04:14:22-04:20:02); after, "564 error forms checked against the record, 0 not its". No
+    reader finding.
+- **C** (`torture:DIR`, core-kernel attach lists' torture-execute, torture-compile and torture-execute-mirror, the item's corpus
+  now the list directory's name; `musl`, corpus musl): a read's `{:error [MESSAGE ...]}` (`:class :panic` for the reader's own
+  crash) or `{:refused CLASS :message M}`. The record is test/repr/c/roundtrip-results.edn (bin/repr-c roundtrip's): its rows
+  that pass with the reader's rejection, `pass: read error, ..., gcc BASIS: DETAIL`, DETAIL the read's first error and BASIS the
+  expectation that justifies it, `both-reject` (the reference rejects it too: cc's, else gcc 15.2's recorded status,
+  test/repr/c/parse-gcc.tsv), `own-rejects` (its dg-error directive at that line, in those words) or `own-invalid` (its recorded
+  verdict, test/repr/c/print-own.edn). A rejection passes when its first message is the row's DETAIL; a panic or a refusal never
+  does. musl, read whole, has the empty record.
+  - The control `c error records`: torture-execute's bad.c (`return 1 +;`) fails by name both ways; the matcher takes
+    20020404-1.c's recorded rejection (both-reject) and refuses it as a panic, with another message or none. With C's entry
+    removed the run passes and the row is false.
+  - Injected (an overlay of arbace/attach/c.ae whose read-local answers `{:error ["panic: injected fault"] :class :panic}` for a
+    path holding INJECT), INJECT.c and 20020404-1.c in torture-execute: with 54c312c85's check.ae, status 0, "2 the same both
+    ways" (04:38:42); after, status 1, both `UNRECORDED ERROR`, 20020404-1.c's with its recorded detail (04:38:45).
+  - Local, every file (after): torture-execute 1672 files, 7 rejections, each its record's (04:23:00-04:27:46);
+    torture-execute-mirror 101, none (04:38:14-04:38:35); torture-compile 1791, 7 rejections, 3 their record's and **4 reader
+    findings** (04:27:46-04:38:14): limits-declparen.c, limits-exprparen.c, limits-pointer.c and limits-structnest.c answer
+    `panic: stack overflow` on stage 0, where the round trip's record has them read (`read ok, l1 equal, l2 equal`, gcc agree).
+    Unrecorded, they make torture-compile's run fail until repr/c reads them on stage 0 (or the attached read gets the stack
+    the round trip's has); before 815 they passed as the same panic both ways.
+  - Both ways, 54c312c85's check.ae against after (samples): torture-execute every 4th (418), the same, status 0 both
+    (04:38:52-04:41:40, 04:50:12-04:53:03); torture-execute-mirror whole (101), the same, status 0 both (04:46:26-04:47:13,
+    04:57:57-04:58:44); musl every 10th (133), the same, status 0 both (04:47:13-04:50:12, 04:58:44-05:01:48);
+    torture-compile every 8th (224), status 1 both: limits-externdecl.c past the attachment's deadline (120 s) both times, as
+    before 815, and after, the new failure only, `UNRECORDED ERROR torture-compile/limits-structnest.c` (the finding above)
+    (04:41:40-04:46:26, 04:53:03-04:57:57). The whole lists both ways are the main host's.
 
 ### 17.12 The attach layer out of the executables (queue 807)
 
