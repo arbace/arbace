@@ -979,6 +979,8 @@
   function pointer's by its bits (reinterp)."
   [v]
   (cond (ptr-t? (:t v)) (list 'as (:e v) 'usize)
+        ;; a string literal's (or __func__'s, K3-S2) static compared: its pointer's
+        (:str v) (list 'as (:e (str-ptr v (str-type v))) 'usize)
         (fnp-t? (:t v)) (reinterp (:e v) (:t v) 'usize)
         (some? (:c v)) (list :lit (:c v) 'usize)
         :else (machine! :pointer "an address of no pointer")))
@@ -1022,7 +1024,13 @@
   [op args]
   (case (oname op)
     "place.ref" (let [e (entry-of op)]
-                  (if (and (seq (operands op)) (not (extern-obj? e)))
+                  (cond
+                    ;; K3-S2 (K3-D7 (a)): __func__ (C11 6.4.2.2, `static const char __func__[] = "name";` at the function's
+                    ;; brace; gcc's __FUNCTION__ the same) the function's C name as a string literal's static (str-ptr); C2R_FAULT
+                    ;; func-name: another function's, main's in every function and main's own empty
+                    (and (nil? e) (empty? (operands op)) (= '__func__ (cs/undatum (:c.form (attrs op)))))
+                    {:str (if (fault? "func-name") (if (= "main" (:cname @*f*)) "" "main") (:cname @*f*))}
+                    (and (seq (operands op)) (not (extern-obj? e)))
                     (let [pv (first (operands op))
                           n (get (:names @*f*) pv)]
                       (when-not n (machine! :shape (str "no name for " pv)))
@@ -1033,6 +1041,7 @@
                         (cond-> {:p n :t (:c.type (attrs op)) :local pv}
                           (contains? (:va @*f*) pv) (assoc :r va-t)
                           (contains? (:vla-pvs @*f*) pv) (assoc :vla (get (:vla-pvs @*f*) pv)))))
+                    :else
                     (case (:kind e)
                       :obj (let [nm (:name e) v (get (:vars *p*) nm)]
                              (when-not (or (:file-scope e) (extern-obj? e)) (machine! :static (str "the block-scope static " nm)))
@@ -2987,7 +2996,7 @@
           _ (when (contains? (:ndup *p*) name) (machine! :shape (str "the nested function " name "'s name defined twice, or another file-scope name's")))]
       (binding [*f* (atom (cond-> {:names (into {} (for [[v cp] caps] [v (:sym cp)])) :mut #{} :n 0 :labels 0 :used #{} :unsafe 0 :raw 0
                                    :decls {} :callees #{} :slocals (set (keys caps)) :frames (set (keys caps))
-                                   :fname (str (get (:rname *p*) name))
+                                   :fname (str (get (:rname *p*) name)) :cname name
                                    :folds (fold-heads op) :ret rt :ret-bool (and (not void?) (bool-c? ret))}
                             dispatch (merge {:dispatch true :dcases {} :dnames #{'st}} (d-plan op))))
                 *uses* (function-uses op)
