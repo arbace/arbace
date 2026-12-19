@@ -48,11 +48,15 @@
 ;; CGO_FAULT=NAME plants one fault in the raiser, read once: the controls of cgo-sample's fixtures (test/core/kernel/cgo-ops-*.c)
 ;; must each see a run differ from ci's. and-or-last: an n-ary && or || loses its last operand; ptr-step: a pointer's ++ and --
 ;; step by 1; do-while-twice: a do-while's condition evaluated twice; call-args: a call's arguments evaluated left to right;
-;; conv-narrow: an integer conversion to a narrower type left out; static-crt: a Go-variable static read from crt's copy;
-;; (queue 822, test/core/kernel/cgo-frame.c) alloca-size: alloca's operand left out (0 bytes); frame-address: a frame's address
-;; 0; return-address: a return address 1 (ci's is 0); (test/core/kernel/cgo-goto-block.c) open-else: an if opened for a goto into
-;; its block falls from its then into its else; (test/core/kernel/cgo-goto-loop.c) open-loop: a loop opened for a goto into its
-;; body keeps its breaks (Go's own: of no loop then).
+;; conv-narrow: an integer conversion to a narrower type left out; static-crt: a Go-variable static read from crt's copy; (queue
+;; 822, test/core/kernel/cgo-frame.c) alloca-size: alloca's operand left out (0 bytes); frame-address: a frame's address 16 bytes
+;; above its base (base used: refused by the run, not goi's unused variable, queue 822's review L4); return-address: a return
+;; address 1 (ci's is 0); (test/core/kernel/cgo-goto-block.c) open-else: an if opened for a goto into its block falls from its
+;; then into its else; (test/core/kernel/cgo-goto-inner.c) open-loop: a loop opened for a goto into its body keeps its breaks (the
+;; outer Go loop's then); (test/core/kernel/cgo-goto-computed.c) label-code: a label's code one off;
+;; (test/core/kernel/cgo-return-struct.c, queue 822's review) zero-ret: return; in a function of an integer returns 1;
+;; raise-throw: a struct's zero return spelled (zero S), which repr/go's printer refuses (raise-fn's guard must leave that
+;; function machine by name, the rest raised).
 (def ^:private fault (System/getenv "CGO_FAULT"))
 (defn- fault? [nm] (= fault nm))
 
@@ -274,7 +278,7 @@
             :else (machine! "a wide value converted to " g))]
     (-> v (dissoc :c :wc) (assoc :e e :g g :fmul nil))))
 
-(declare seqv merge-flags conv label-of)
+(declare seqv merge-flags conv label-of zero-return)
 
 (def ^:private label-base 6291456) ; ci's labelBase, crt.LabelBase (labels as values, CR4b-Q22)
 
@@ -914,7 +918,9 @@
                     (float-g? ret-g) (if (= ret-g 'float64) (list '.-F call) (list 'conv 'float32 (list '.-F call)))
                     (= 'int64 ret-g) (list '.-I call)
                     :else (list 'conv ret-g (list '.-I call)))]
-        (merge fl {:e e :g ret-g :s s :call? true :memw? true})))))
+        ;; :raw-call: a struct's call as a statement is the call alone, its result not loaded (a callee falling off its end
+        ;; returns no address: queue 822's review)
+        (merge fl {:e e :g ret-g :s s :call? true :memw? true} (when sret {:raw-call call}))))))
 
 (defn- string-static
   "A string literal's static index (the builder's string-static key), nil when the link has none: the builder made no
@@ -955,7 +961,7 @@
       (and (symbol? (:e v)) (::tmp (meta (:e v)))
            (>= 1 (count (filter #(= (:e v) %) (tree-seq coll? seq (:s v))))))
       (conj (list 'set! '_ (:e v))))
-    (let [e (loop [e (:e v)] (if (and (seq? e) (#{'conv '.-I '.-F '.-W} (first e))) (recur (last e)) e))]
+    (let [e (or (:raw-call v) (loop [e (:e v)] (if (and (seq? e) (#{'conv '.-I '.-F '.-W} (first e))) (recur (last e)) e)))]
       (conj (vec (:s v))
             (if (and (seq? e) (symbol? (first e))
                      (not (#{'+ '- '* '/ '% '<< '>> 'bit-and 'bit-or 'bit-xor 'bit-not '== '!= '< '> '<= '>= 'and 'or 'not 'b2i
@@ -1237,7 +1243,7 @@
       (lit-val (if (fault? "return-address") 1 0) (or g 'int64))
       (= nm "__builtin_frame_address")
       (do (swap! *f* assoc :needs-base true :uses-t true)
-          (if (fault? "frame-address") (lit-val 0 'int64) {:e 'base :g 'int64 :s [] :reads #{'base}}))
+          {:e (if (fault? "frame-address") (list '+ 'base 16) 'base) :g 'int64 :s [] :reads #{'base}})
       ;; alloca (queue 822, CR4b-Q19 (a))
       (#{"__builtin_alloca" "__builtin_alloca_with_align" "alloca"} nm) (alloca-value vs)
       (and (re-matches wide-classes nm) (seq vs) (= 'crt/Wide (:g (first vs))))
@@ -1945,9 +1951,12 @@
                     (let [g (:ret-g @*f*) v (rounded (conv v g)) [s [e]] (seqv [v])]
                       (conj s (list 'return e)))
                     ;; return; in a function of a value (K&R's implicit int: 920302-1): ci's zero, as at its end (plain-fn)
-                    (if-let [g (:ret-g @*f*)]
-                      [(list 'return (cond (float-g? g) 0.0 (int-g? g) 0 :else (zero-of g)))]
-                      ['(return)]))
+                    ;; in a function returning an aggregate, machine: ci's return gives no struct, and its caller reads one at
+                    ;; address 0 (a segmentation fault, cgo-return-struct.c's h): queue 822's review L1
+                    (cond (nil? (:ret-g @*f*)) ['(return)]
+                          (agg-named (:ret-g @*f*))
+                          (machine! "return; in a function returning an aggregate (ci's caller reads it at address 0)")
+                          :else [(zero-return)]))
       scf.scope (let [ops (region-ops (first (regions op)))
                       st (block-stmts ops (HashMap.) (uses-of ops))]
                   ;; a let scope continues its C block (a declaration after statements): hoist-decls splices it back
@@ -2403,10 +2412,26 @@
                  :else x))]
     (vec (remove #{::drop} (map walk body)))))
 
+(defn- zero-return
+  "A return with no value in a function of one (return; or a fall off its end, C's value then never used): ci's zero. A
+  scalar's a constant; an aggregate's a variable declared zero at the function's start (Go's zero value of a struct is no
+  expression of the forms: queue 822's review L1), returned."
+  []
+  (let [g (:ret-g @*f*)]
+    (cond
+      (float-g? g) (list 'return 0.0)
+      (int-g? g) (list 'return (if (fault? "zero-ret") 1 0))
+      (wide-g? g) (list 'return (zero-of g))
+      (fault? "raise-throw") (list 'return (list 'zero g))
+      :else (let [z (or (:zret @*f*) (let [z (fresh-name "zr")] (swap! *f* assoc :zret z) z))]
+              (list 'return z)))))
+
 ;; GNU's labels as values (queue 822, CR4b-Q22 (a)): a label's address is ci's, crt.LabelBase plus the code the builder gave
 ;; it (label-code!, read off the linked program's code command: its (lab N) in order beside the unit's labels and cases), and
-;; goto *e a Go switch on e over the function's address-taken labels, each case a goto (goto-pass's then), its default a panic
-;; (ci's igoto of no label's code is no jump of the function's either). Fault (test/core/kernel/cgo-goto-computed.c):
+;; goto *e a Go switch on e over the function's address-taken labels, each case a goto (goto-pass's then), its default a panic.
+;; Where ci and cgo part (queue 822's review L3): goto * to a value none of the taken labels has (another function's label:
+;; undefined in GNU C) makes ci's igoto find no label and leave the function (a value's 0, the caller going on), cgo's default
+;; panic (status 70; test/core/cgo-divergences.edn's :cgo-goto-no-label). Fault (test/core/kernel/cgo-goto-computed.c):
 ;; label-code, a label's code one off.
 
 
@@ -2513,10 +2538,10 @@
                    :else body)
             body (if (terminating? body)
                    body
-                   (conj (vec body) (if ret-g
-                                      (list 'return (cond (float-g? ret-g) 0.0 (int-g? ret-g) 0 :else (zero-of ret-g)))
-                                      '(return))))
+                   (conj (vec body) (if ret-g (zero-return) '(return))))
             body (if (and (nil? ret-g) (= '(return) (last body))) (vec (butlast body)) body)
+            ;; zero-return's variable, declared first
+            body (if-let [z (:zret @*f*)] (into [(list ::decl (with-meta z {:tag ret-g}) (zero-of ret-g))] body) body)
             body (nest body)
             _ (when (some #(= ::no-static %) (tree-seq coll? seq body)) (machine! "a string literal with no static"))
             _ (when (and (System/getenv "CGO_DEBUG") (some #(= ::decl %) (tree-seq coll? seq body)))
@@ -2686,6 +2711,23 @@
                 :when (and r (<= (count withi) 1))]
             [nm r]))))
 
+(defn- raise-fn
+  "plain-fn guarded (queue 822's review, main's word): {:machine REASON} for a function the plain tier leaves, the raiser's own
+  failure included: any other exception raising it, or a form repr/go's printer refuses (its go/func printed alone), is that
+  function's reason, \"the raiser failed: ...\", and the rest of the program is raised. Fault (cgo-controls' guard, in
+  test/core/kernel/cgo-return-struct.c): raise-throw, zero-return's struct zero spelled (zero S) again (the crash L1 found)."
+  [d needs-t?]
+  (try (let [x (plain-fn (:op d))]
+         (try (cf2g/go-text ['(ns go.guard (:require [arbace.go :as go])) '(go/package guard :path "guard" :files ["g.go"])
+                              '(in-ns (quote go.guard)) '(go/file "g.go") (go-func x needs-t? (get (:gname *ctx*) (:name d)))])
+              (catch Exception e (throw (ex-info (str "the raiser failed: " (.getMessage e)) {:cgo/guard true}))))
+         x)
+       (catch arbace.lang.ExceptionInfo e
+         (if (or (:cgo/machine (ex-data e)) (:cgo/guard (ex-data e)))
+           {:machine (.getMessage e)}
+           {:machine (str "the raiser failed: " (.getMessage e))}))
+       (catch Exception e {:machine (str "the raiser failed: " (.getName (class e)) ": " (.getMessage e))})))
+
 (defn translate-program
   "A program's Go forms, cf2g's package with the plain tier's functions: {:forms :plain [names] :machine {name reason}
   :total n}. tu: cstruct's read-tu; lib: arbace.c.runtime's library (nil: no musl)."
@@ -2728,10 +2770,7 @@
               (let [ctx (assoc ctx :gvars gvars)
                     try-all (fn [plain needs-t]
                               (binding [*ctx* (assoc ctx :plain plain :needs-t needs-t)]
-                                (into {} (for [d defns]
-                                           [(:name d) (try (plain-fn (:op d))
-                                                           (catch arbace.lang.ExceptionInfo e
-                                                             (if (:cgo/machine (ex-data e)) {:machine (.getMessage e)} (throw e))))]))))
+                                (into {} (for [d defns] [(:name d) (raise-fn d (contains? needs-t (:name d)))]))))
                     ;; a varargs definition is plain since queue 803, called through ci by every caller (call-value)
                     plain (loop [plain (set names) i 0]
                             (let [r (try-all plain plain)
@@ -2808,9 +2847,7 @@
              :fn-frames fn-frames :centries (checker-entries (:unit tu)) :aggs (atom {}) :asm-volatile (census/asm-volatile-ops unit)
              :snames (agg-names recs (vals gname)) :wide (atom {:consts {}})}
         r (binding [*ctx* ctx]
-            (into {} (for [d defns] [(:name d) (try (plain-fn (:op d))
-                                                    (catch arbace.lang.ExceptionInfo e
-                                                      (if (:cgo/machine (ex-data e)) {:machine (.getMessage e)} (throw e))))])))]
+            (into {} (for [d defns] [(:name d) (raise-fn d false)])))]
     {:plain (vec (remove #(:machine (r %)) names)) :total (count names)
      :rungs (let [crung (into {} (for [f (:functions (census/census unit))] [(:name f) (:rung f)]))]
               (into {} (for [n names] [n (if (:machine (r n)) :M (get crung n :P1))])))

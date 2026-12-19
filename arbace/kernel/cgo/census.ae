@@ -351,12 +351,23 @@
         ins (when (seq? f) (second (drop-while #(not= :inputs %) f)))]
     (set (for [x (tree-seq coll? seq ins) :when (and (symbol? x) (nil? (namespace x)))] (name x)))))
 
+(defn- asm-input-volatile?
+  "Whether an asm statement's input operands spell a volatile qualifier themselves (a cast, *(volatile int *)&g: queue 822's
+  review L2 (a))."
+  [form]
+  (let [f (cs/undatum form)
+        ins (when (seq? f) (second (drop-while #(not= :inputs %) f)))]
+    (boolean (some #(or (= 'volatile %) (= :volatile %)) (tree-seq coll? seq ins)))))
+
 (defn asm-volatile-ops
   "The unit's empty-template asm statements (build/empty-asm?'s barriers) whose input operands name an object of a volatile
-  type, or holding one (an element, a member, a pointer's target): the builder evaluates no such operand, gcc reads the
-  volatile object (queue 822, review 803's L2, CR4b-Q17 (a)). A name resolves to the function's own objects of that name
-  (every one: a block's shadowing errs toward machine), else to the unit's file-scope ones. A set of the operations, as the
-  unit holds them."
+  type, or holding one (an element, a member, a pointer's target), or spell a volatile qualifier (a cast): the builder
+  evaluates no such operand, gcc reads the volatile object (queue 822, review 803's L2, CR4b-Q17 (a)). A name resolves to
+  the function's own objects of that name visible at the asm (a parameter, or a local whose C block encloses the asm: a
+  local of a block beside it does not hide a file-scope object, queue 822's review L2 (b)), else to the unit's file-scope
+  ones; two visible own objects of a name (an inner block's and an outer's) err toward machine: either volatile counts. A
+  local declared after the asm in its own block counts as visible (toward machine). A set of the operations, as the unit
+  holds them."
   [u]
   (let [forms (:forms u)
         recs (into {} (for [[_ o] (k/all-ops forms) :when (= "type.layout" (oname o)) :let [a (attrs o)]] [(:c.key a) (:c.rec a)]))
@@ -367,16 +378,20 @@
         vol? (fn [types nm] (some #(volatile-in? recs %) (get types nm)))]
     (set (for [d tops :when (= "unit.defn" (oname d))
                :let [ops (walk d)
-                     own (reduce (fn [m [o]]
-                                   (let [a (attrs o)
-                                         nm (if (= "place.param" (oname o)) (some-> (:c.name a) str) (:name (:c.res a)))]
-                                     (cond-> m nm (update nm conj (:c.type a)))))
-                                 {} (filter (fn [[o]] (#{"place.local" "place.param"} (oname o))) ops))
-                     types (merge file-types own)]
-               [o] ops
+                     ;; [NAME TYPE BLOCK]: BLOCK the local's innermost C block, nil for a parameter (seen everywhere)
+                     objs (for [[o ps bs] ops :when (#{"place.local" "place.param"} (oname o))
+                                :let [a (attrs o)
+                                      par (= "place.param" (oname o))
+                                      nm (if par (some-> (:c.name a) str) (:name (:c.res a)))]
+                                :when nm]
+                            [nm (:c.type a) (when-not par (peek (c-blocks ps bs)))])]
+               [o ps bs] ops
                :when (and (= "mach.asm" (oname o))
                           (build/empty-asm? (cs/undatum (:c.form (attrs o))))
-                          (some #(vol? types %) (asm-input-names (:c.form (attrs o)))))]
+                          (or (asm-input-volatile? (:c.form (attrs o)))
+                              (let [jb (set (c-blocks ps bs))
+                                    own (reduce (fn [m [nm t b]] (if (or (nil? b) (jb b)) (update m nm conj t) m)) {} objs)]
+                                (some #(vol? (merge file-types own) %) (asm-input-names (:c.form (attrs o)))))))]
            o))))
 
 (defn census
