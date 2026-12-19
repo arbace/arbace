@@ -566,7 +566,8 @@
              {:path "test/haskell/sample/Absent.hs"}]
    ;; OCaml's (queue 788): the tree's samples in mode :full and :lines, an interface, a file read under a :file of its own (the
    ;; file form's :file), a file read as a toplevel script (:toplevel, ocaml/toplevel), a file the lexer rejects (an error form
-   ;; both ways), a file that is not there (thrown both ways)
+   ;; both ways), a file that is not there (thrown both ways); two scripts that begin with a hash-bang (queue 825), read as the
+   ;; toplevel reads them, one line in mode :full, three lines (`#!...`, `exec ...`, `!#`) in mode :lines
    :ocaml [{:path "test/ocaml/samples/core.ml" :full true}
            {:path "test/ocaml/samples/core.ml"}
            {:path "test/ocaml/samples/core.mli" :full true}
@@ -575,6 +576,8 @@
            {:path "test/ocaml/samples/modules.ml"}
            {:path "test/ocaml/samples/ops.ml" :file "attach/ops.ml" :full true}
            {:path "test/ocaml/samples/types.ml" :toplevel true}
+           {:path "test/ocaml/scripts/hashbang.ml" :toplevel true :full true}
+           {:path "test/ocaml/scripts/hashbang3.ml" :toplevel true}
            {:path "test/ocaml/errors/lexer_01.ml" :full true}
            {:path "test/ocaml/samples/absent.ml"}]
    ;; Go's (queue 789): standard library packages in mode :full and :lines (one file, several), the first one whose forms hold
@@ -1095,7 +1098,10 @@
 
 (defn- ocaml-rows
   "OCaml's own controls (queue 788): the request's keys seen crossing the pipe: ops.ml read under :file \"attach/ops.ml\" (the file
-  form's :file both ways) and types.ml read with :toplevel (an ocaml/toplevel form both ways, each in process and attached)."
+  form's :file both ways) and types.ml read with :toplevel (an ocaml/toplevel form both ways, each in process and attached). The
+  hash-bang (queue 825): each script that begins with one (test/ocaml/scripts/) holds its lines in the file form's :hash-bang
+  both ways, its print begins with them (mode :full: the file's bytes, the judge's), and read with the skip removed
+  (lex/hash-bang-length 0, as before) it is the parser's error form."
   [args local rem]
   (let [ix (fn [pred] (first (keep-indexed (fn [i a] (when (pred a) i)) args)))
         both (fn [i ok?] (boolean (and i (ok? (nth local i)) (ok? (nth rem i)))))
@@ -1103,10 +1109,30 @@
         ifile (ix :file)
         itop (ix :toplevel)
         file-ok (both ifile #(= (:file (nth args ifile)) (:file (last (top %)))))
-        top-ok (both itop #(= 'ocaml/toplevel (first (top %))))]
+        top-ok (both itop #(= 'ocaml/toplevel (first (top %))))
+        hbs (keep-indexed (fn [i a] (when (str/includes? (str (:path a)) "/scripts/hashbang") i)) args)
+        hb-of (fn [i] (let [b (java.nio.file.Files/readAllBytes (.toPath (java.io.File. ^String (:path (nth args i)))))
+                            n ((requiring-resolve 'arbace.repr.ocaml.lex/hash-bang-length) b)]
+                        (when (pos? (long n)) (String. b 0 (int n) "ISO-8859-1"))))
+        hb-ok (map (fn [i] (let [h (hb-of i)
+                                 held (both i #(and h (= h (:hash-bang (last (top %))))))
+                                 printed (let [v (nth local i)]
+                                           (boolean (and h (top v)
+                                                         (str/starts-with? (str ((requiring-resolve 'arbace.attach.ocaml/print-local) (select-keys v [:forms]))) h))))
+                                 off (with-redefs-fn {(requiring-resolve 'arbace.repr.ocaml.lex/hash-bang-length) (fn [_] 0)}
+                                       #(at/read-local :ocaml (nth args i)))
+                                 refused (boolean (and (map? off) (seq? (:error off)) (= 'ocaml/error (first (:error off)))))]
+                             [(:path (nth args i)) (and held printed refused) held printed refused]))
+                   hbs)
+        hb-all (boolean (and (= 2 (count hb-ok)) (every? second hb-ok)))]
     [["ocaml request keys" (and file-ok top-ok)
       (str ":file " (pr-str (:file (nth args ifile))) " the file form's :file both ways: " file-ok
-           "; :toplevel an ocaml/toplevel form both ways: " top-ok)]]))
+           "; :toplevel an ocaml/toplevel form both ways: " top-ok)]
+     ["ocaml hash-bang" hb-all
+      (str (str/join "; " (for [[p ok h pr r] hb-ok]
+                            (str (subs p (inc (.lastIndexOf ^String p "/"))) ": held both ways " h ", printed first " pr
+                                 ", the skip removed an error form " r)))
+           (when-not (= 2 (count hb-ok)) (str "; " (count hb-ok) " scripts among the samples, not 2")))]]))
 
 (declare go-tree-check! corpus error-records error-unrecorded thrown-records llvm-thrown-match known-limits not-input-bounds evaluated-read?)
 

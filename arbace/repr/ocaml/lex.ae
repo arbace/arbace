@@ -1199,3 +1199,38 @@
           (do (when-not (identical? (nth docs 0) :initial)
                 (attach-docs lines docs (Pos. @(:fname lb) pl pb pc) (start-p lb)))
               t))))))
+
+;; ---------------------------------------------------------------------------------------------
+;; lexer.mll's skip_hash_bang, which toploop.ml's use_lexbuf runs before Parse.use_file (the toplevel's read of a script, and of
+;; nothing else: Parse.implementation, Parse.interface and ocdump --use-file have no skip):
+;;   | "#!" [^ '\n']* '\n' [^ '\n']* "\n!#\n"   { update_loc lexbuf None 3 false 0 }
+;;   | "#!" [^ '\n']* '\n'                        { update_loc lexbuf None 1 false 0 }
+;;   | "" { () }
+;; ocamllex's longest match takes the three lines when both match; a "#!" line with no '\n' after it matches neither.
+
+(defn hash-bang-length
+  "The bytes of B's head the toplevel's skip_hash_bang consumes: the three lines `#!...\\n...\\n!#\\n`, else the line `#!...\\n`,
+  else 0"
+  ^long [^bytes b]
+  (let [n (alength b)
+        nl (fn [i] (loop [i (long i)] (cond (>= i n) -1 (= 10 (aget b i)) i :else (recur (inc i)))))]
+    (if (and (> n 1) (= 35 (aget b 0)) (= 33 (aget b 1)))
+      (let [e1 (long (nl 0))]
+        (if (neg? e1)
+          0
+          (let [e2 (long (nl (inc e1)))]
+            (if (and (>= e2 0) (<= (+ e2 4) n)
+                     (= 33 (aget b (+ e2 1))) (= 35 (aget b (+ e2 2))) (= 10 (aget b (+ e2 3))))
+              (+ e2 4)
+              (inc e1)))))
+      0)))
+
+(defn blank-hash-bang
+  "B with its first N bytes but their newlines made spaces (a copy; B itself when N is 0): the toplevel's positions after
+  skip_hash_bang (update_loc counts the lines it skips; the offsets are the file's) are the lexer's over the copy"
+  ^bytes [^bytes b n]
+  (if (zero? (long n))
+    b
+    (let [c (aclone b)]
+      (dotimes [i n] (when-not (= 10 (aget c i)) (aset-byte c i 32)))
+      c)))
