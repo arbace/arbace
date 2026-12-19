@@ -4861,6 +4861,17 @@ cr10-error-records-815-1219 from 54c312c85; the VM, stage 0, 4 cores; logs in th
   in fails until it is fixed. Mechanics: `error-records` (each crop's `:records`, `:match`, and `:errors`, the error forms a
   value holds: `{:error E}` by default) and `thrown-records`; an unmatched error is `UNRECORDED ERROR ID`, a throw `UNRECORDED
   ID` (or over its bound, `BOUND`), each failing the run.
+
+**DECISION CR10-R10: which record judges a crop's failures (queue 815, CR10-R8 (a) across CR10).**
+- (a) **The crop's own check's record where it names the rejection with its message** (Wasm's wast-results.edn, C's round
+  trip, MLIR's read-results.edn, Scheme's Chez dumps, Python's corpora.edn; LLVM's ref-opt23.edn, owed), a new record only where
+  none names it (Go's linux-errtest-rejects.edn), written from a run and each row justified by the corpus's expectation; a
+  record's row the crop's check does not pass (its verdict not `:pass`) never matches.
+- (b) A record of the attach layer's own for every crop (test/core/attach-errors.edn), written from a run: one place, but a
+  second copy of each crop's verdicts that can drift from its check's.
+- (c) Bounds only (attach-thrown.edn's shape, for error forms too): counts, CR10-R8 (b)'s weakness.
+- *Recommended: (a).* Built for Wasm, C, MLIR, Scheme, Go and Python, with Rust's (790); the throwers record none (below).
+  `:unchecked` is left only where a record is owed by the main host (Scheme's chez-mats and ecraven-r7rs).
 - **Wasm** (the testsuite, `wast:`): a script's value holds each command's rejection as a value (`:malformed M`, the reader's;
   `:crash M`, another exception's, 790's M1 shape), keyed FILE#K. The record is test/wasm/wast-results.edn: a rejection passes
   only on a command the script expects rejected (an `assert_malformed`'s, its main row `testsuite/FILE#K` passing) with the
@@ -4979,6 +4990,36 @@ cr10-error-records-815-1219 from 54c312c85; the VM, stage 0, 4 cores; logs in th
     ways alike, status 1 both, `BOUND` for each of the five (05:14:59-05:15:03, 05:21:12-05:21:16); after, each also
     `UNRECORDED` by name. The five are probes opt 23.1.5 rejects with the same first message (test/llvm/ref-opt23.edn,
     `:verdict :invalid`): justified rejections that fail by count since 787c, for an LLVM record (below, left).
+- **OCaml** (`ocaml:`; its 80 error forms judged by equality only before): the record is test/ocaml/attach-rejects.edn, new,
+  [ID KIND MESSAGE] for each file the native parser rejects (`(ocaml/error KIND MESSAGE)`: the lexer's or the parser's words, no
+  position), written from a read of every file of the 16 corpora on stage 0 (05:28:55-05:33:01: 3162 files, 80 rejected). Each
+  row is justified by the file's own verdict in test/ocaml/read-results.edn (OC213 (a): a testsuite test whose reference holds
+  the rejection; an opam package's or the stdlib's file its build reads otherwise), the same 80 ids; `oc-error-records` refuses a
+  row with no such verdict and a count not theirs. A rejection passes when its kind and message are the row's.
+  - The control `ocaml error records`: samples/bad.ml (`let x = (1 +`) fails by name both ways; the matcher takes pr7847.ml's
+    recorded rejection and refuses it with another kind, another message or none. With OCaml's entry removed the run passes
+    and the row is false.
+  - Injected (an overlay of arbace/attach/ocaml.ae whose read-local answers `(ocaml/error :syntax nil)` for a path holding
+    INJECT), samples/INJECT.ml and pr7847.ml's text under its testsuite id: with 54c312c85's check.ae, status 0, "2 the same
+    both ways" (05:35:54); after, status 1, both `UNRECORDED ERROR`, pr7847.ml's with its recorded rejection (05:35:57).
+  - Local, every file of the 16 corpora (after): 3162, "80 error forms checked against the record, 0 not its", status 0
+    (05:36:12-05:40:17). Both ways every 5th, 54c312c85's check.ae against after: the testsuite's 373 (13 rejected) the same,
+    status 0 both (05:40:17-05:41:23, 05:43:47-05:44:48); the other 15 corpora's 260 (7 rejected) the same, status 0 both
+    (05:41:23-05:43:47, 05:44:48-05:47:00); after, every rejection its record's. No reader finding. The whole corpora both ways
+    are the main host's.
+- **Left** (not built in 815; the rule holds where a run fails, not where it passes by equality):
+  - **LLVM's record:** ref-opt23.edn's `:verdict :invalid` entries (opt 23.1.5's own rejection, `:first` its first message)
+    would name each thrown read (`llvm: line N: MESSAGE`, MESSAGE opt's first), with a thrown-records matcher (thrown-records
+    compares messages exactly), the items' corpus set (an llvm item's id has no corpus) and a bound for the reject lists'
+    corpus; until then the reject lists (reject, reject-av, reject-other, reject-opt) and probes.list fail by count and by name.
+  - **C++** (`{:refused CLASS :message M}` values judged by equality only, throws by count): its round trip's own records
+    (test/repr/cpp/roundtrip-results/own/) and the gcc testsuite's dg-error lines are the justification to read; the corpora
+    (pp-check's lists, .tmp/cpp-gcc) are not on the VM: the main host's.
+  - **Haskell** (`{:error TEXT}`, GHC's rejection, judged by equality; throws counted within bounds of 6, 619 and 27, the native
+    reader's refusals, §17.11's classes): its error forms want GHC's own rejections as a record, and its throws are converter
+    limits, which the rule does not let a record justify: by the rule they are reader findings and ghc-9.14.1, testsuite and
+    nofib go red until fixed or ruled otherwise. Owed to the main host with the user's ruling.
+  - Scheme's two `:unchecked` corpora (above), and the whole corpora both ways named per crop above.
 
 ### 17.12 The attach layer out of the executables (queue 807)
 

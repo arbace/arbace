@@ -1071,6 +1071,24 @@
                  "both" [["UNRECORDED ERROR errors/bad.py" "no recorded rejection"]]
                  [mok (str "; future-braces.py's recorded rejection " (pr-str want) " its record's, not as a HelperError, with another message or none: " mok)])))
 
+(defn- oc-error-row
+  "ocaml error records (queue 815): samples/bad.ml (a file the parser rejects, no record's) fails by name both ways; the matcher
+  takes testsuite's parse-errors/pr7847.ml's recorded rejection (test/ocaml/attach-rejects.edn) and refuses it with another kind,
+  another message or none."
+  [^String root]
+  (let [f (str root "/.tmp/attach-check/oc-bad/bad.ml")
+        _ (write-bytes f (.getBytes "let x = (1 +\n" "UTF-8"))
+        er (error-records :ocaml) rec (when er (try ((:records er) root) (catch Throwable _ nil)))
+        k "testsuite/tests/parse-errors/pr7847.ml"
+        want (get-in rec ["testsuite" k])
+        e (list 'ocaml/error (:kind want) (:msg want))
+        un #(when er (error-unrecorded er rec "testsuite" k %))
+        mok (boolean (and want (nil? (un e)) (some? (un (list 'ocaml/error :x (:msg want))))
+                          (some? (un (list 'ocaml/error (:kind want) "x"))) (some? (un (list 'ocaml/error (:kind want) nil)))))]
+    (records-row root :ocaml [{:id "samples/bad.ml" :corpus "samples" :args {:path f :file "bad.ml" :full true}}]
+                 "both" [["UNRECORDED ERROR samples/bad.ml" "no recorded rejection"]]
+                 [mok (str "; pr7847.ml's recorded rejection " (pr-str want) " its record's, not with another kind, message or none: " mok)])))
+
 (defn- thrown-row
   "CROP thrown records (queue 815): a read of a file that is not there, CROP/missing (it throws both ways), fails by name, UNRECORDED
   (the crop's thrown-records: none recorded), not only over its bound."
@@ -1244,6 +1262,7 @@
       (when (= crop :go) (go-rows root args local rem))
       (when (= crop :wasm) [(wasm-error-row root)])
       (when (= crop :python) [(py-error-row root)])
+      (when (= crop :ocaml) [(oc-error-row root)])
       (when (= crop :asm) [(thrown-row root :asm {:path (str root "/.tmp/attach-check/missing.s") :arch "riscv64" :full true})])
       (when (= crop :llvm) [(thrown-row root :llvm {:path (str root "/.tmp/attach-check/missing.ll") :full true})])
       (when (= crop :jvm) [(thrown-row root :jvm {:path (str root "/.tmp/attach-check/missing.class")})])
@@ -1969,6 +1988,23 @@
   (boolean (and (seq? e) (= 'python/error (first e)) (string? (nth e 2 nil))
                 (= (:kind want) (str (second e))) (= (:msg want) (nth e 2)))))
 
+(defn- oc-error-records
+  "The files OCaml's corpora hold that the native parser rejects (queue 815): test/ocaml/attach-rejects.edn's rows [ID KIND
+  MESSAGE] (the error form (ocaml/error KIND MESSAGE)), per corpus by FILE (ID CORPUS/FILE), each justified by its own verdict in
+  test/ocaml/read-results.edn (a passing row whose reason is \"own verdict: ...\"); refused when a row has no such verdict or the
+  two counts differ. A corpus of corpora.edn with none has the empty record."
+  [^String root]
+  (let [rows (read-string (slurp (str root "/test/ocaml/attach-rejects.edn")))
+        own (set (for [[id st r] (read-string (slurp (str root "/test/ocaml/read-results.edn")))
+                       :when (and (= "pass" st) (str/starts-with? (str r) "own verdict: "))] id))
+        bad (remove #(contains? own (first %)) rows)]
+    (when (or (seq bad) (not= (count own) (count rows)))
+      (throw (ex-info (str "ocaml error records: test/ocaml/attach-rejects.edn's " (count rows) " rows against read-results.edn's "
+                           (count own) " own verdicts" (when (seq bad) (str "; none for " (ffirst bad)))) {})))
+    (reduce (fn [m [id k msg]] (let [i (.indexOf ^String id "/")] (assoc-in m [(subs id 0 i) (subs id (inc i))] {:kind k :msg msg})))
+            (into {} (for [c (:corpora (read-string (slurp (str root "/test/ocaml/corpora.edn"))))] [(name (:id c)) {}]))
+            rows)))
+
 (def error-records
   "The crops whose corpora's error forms (a value {:error E}, a file the reader rejects) are checked one by one against a record
   (queue 790's review, M1: before, an error form was judged only by equality both ways, so the reader's own crash turned into an
@@ -1978,8 +2014,9 @@
   only. Rust's: rustc's diagnostic, its message and span (an error form with no diagnostic, the native reader's own failure,
   never matches); Go's: linux-errtest's, gc's syntax errors (go-error-records). Since queue 815 a crop's :errors (fn [ITEM VALUE KEY] [[KEY E]
   ...]) names the errors a value holds (by default its {:error E}): Wasm's each command's, C's {:error [...]} and {:refused ...};
-  the records of Wasm, C, MLIR and Scheme are their own checks' (wasm-error-records, c-error-records, mlir-error-records,
-  scheme-error-records)."
+  the records of Wasm, C, MLIR, Scheme and Python are their own checks' (wasm-error-records, c-error-records,
+  mlir-error-records, scheme-error-records, py-error-records), Go's linux-errtest's and OCaml's a record each, written from a run
+  and checked against their checks' (go-error-records, oc-error-records)."
   {:go {:records go-error-records
         :match (fn [want e] (boolean (and (seq? e) (= 'go/error (first e)) (= :syntax (second e)) (string? want) (= want (nth e 2 nil)))))}
    :wasm {:records wasm-error-records :errors wasm-command-errors :match wasm-error-match}
@@ -1989,6 +2026,9 @@
           :match (fn [want e] (boolean (and (map? e) (string? (:msg e)) (= want (select-keys e [:line :col :msg])))))}
    :scheme {:records scheme-error-records :errors scheme-value-errors :match scheme-error-match}
    :python {:records py-error-records :match py-error-match}
+   :ocaml {:records oc-error-records
+           :match (fn [want e] (boolean (and (seq? e) (= 'ocaml/error (first e)) (string? (nth e 2 nil))
+                                             (= (:kind want) (second e)) (= (:msg want) (nth e 2)))))}
    :rust {:records rust-error-records
           :match (fn [want e]
                    (boolean (and (seq? e) (= 'rs/error (first e)) (map? (nth e 2 nil))
