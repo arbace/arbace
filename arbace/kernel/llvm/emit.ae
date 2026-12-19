@@ -1811,18 +1811,28 @@
             [pd pr :as names] (frag-names back)
             unres (unresolved ctx names layer-defs)
             ;; a function no fragment of the link defines (after-tag 47, queue 833): C's link would give it an id that faults
-            ;; only when called, and CR2's judge would hold the program. An extern_weak one too: C's link gives it that id,
-            ;; not the null address LLVM gives it. A name test/core/kernel/llvm-direct-unresolved.edn records for the module,
-            ;; its class and evidence, is taken
-            ufns (let [fks (set (keep #(when (string? (first %)) (first %)) (:fns back))) known (:unresolved-ok ctx #{})]
-                   (filter #(and (fks %) (not (known [id %]))) unres))]
+            ;; only when called, and CR2's judge would hold the program. An extern_weak one too (833-5): C's link gives it that
+            ;; id, not the null address LLVM gives it. Functions only: an undefined object links as a zero static (after-tag 76).
+            ;; test/core/kernel/llvm-direct-unresolved.edn's rows for the module (`unresolved-table`): a name of class :refused
+            ;; is an expected refusal, of any other class taken; a row whose function the module does not leave unresolved is
+            ;; stale (ctx's :stale, the verb names it as the row to remove)
+            fns (let [fks (set (keep #(when (string? (first %)) (first %)) (:fns back)))] (filter fks unres))
+            rec (into {} (for [[[mid nm] cls] (:unresolved ctx) :when (= mid id)] [nm cls]))
+            _ (doseq [[nm] rec :when (not (some #{nm} fns))] (swap! (:stale ctx) conj [id nm]))
+            ufns (remove #(let [c (rec %)] (and c (not= c :refused))) fns)
+            expected (set (for [[nm c] rec :when (= c :refused)] nm))
+            names-of (fn [xs] (str (str/join " " (take 4 xs)) (when (> (count xs) 4) " ...")))]
         (cond
           ;; a module that does not unwind: the link refuses a function nothing defines, by name (833-2: a refusal, the module's
-          ;; class direct/unresolved, as LLVM's own link refuses it: lli's "Symbols not found")
-          (and (not eh) (seq ufns))
+          ;; class direct/unresolved; lli's "Symbols not found"), and only as recorded: a refusal the table does not expect is
+          ;; a :fail of the step (833's review, M1: a rule that over-refuses, a native or a musl name lost, is caught)
+          (and (not eh) (seq ufns) (= (set ufns) expected))
           [:refused (str "direct/unresolved: the link: " (count ufns) " function" (when (> (count ufns) 1) "s")
-                         " that neither the module, the layer, musl nor ci's natives define (" (str/join " " (take 4 ufns))
-                         (when (> (count ufns) 4) " ...") ")") 0 back]
+                         " that neither the module, the layer, musl nor ci's natives define (" (names-of ufns) ")") 0 back]
+          (and (not eh) (seq ufns))
+          [:fail (str "direct/unresolved, not as test/core/kernel/llvm-direct-unresolved.edn records: the link: " (count ufns)
+                      " function" (when (> (count ufns) 1) "s") " that neither the module, the layer, musl nor ci's natives define ("
+                      (names-of ufns) "); recorded as refused: " (if (seq expected) (names-of (sort expected)) "none")) 0 back]
           ;; a name that is not C++'s runtime's (820's review, L1): the module is not `unit`, its names given
           (and eh (seq unres) (not (:rt-libs ctx)) (seq (remove cxx-runtime-name? unres)))
           (let [other (remove cxx-runtime-name? unres)]
@@ -1896,6 +1906,20 @@
       (let [[v why n back] (direct-side ctx id fr eh)]
         [v why (composed-side ctx id path back eh (and (= v :pass) (not (:rt-libs ctx)))) n]))))
 
+(defn- unresolved-table
+  "test/core/kernel/llvm-direct-unresolved.edn read strictly (833's review, L1): {[ID NAME] CLASS}, each row [ID NAME CLASS
+  EVIDENCE] of three strings and a keyword, its evidence not blank, no two rows of one ID and NAME; any other row throws."
+  [^String path]
+  (let [rows (read-string (slurp path))]
+    (when-not (vector? rows) (throw (ex-info (str path ": not a vector of rows") {})))
+    (reduce (fn [m r]
+              (when-not (and (vector? r) (= 4 (count r)) (string? (r 0)) (string? (r 1)) (keyword? (r 2)) (string? (r 3))
+                             (not (str/blank? (r 3))))
+                (throw (ex-info (str path ": a row not [ID NAME CLASS EVIDENCE]: " (pr-str r)) {})))
+              (when (contains? m [(r 0) (r 1)]) (throw (ex-info (str path ": two rows of " (pr-str [(r 0) (r 1)])) {})))
+              (assoc m [(r 0) (r 1)] (r 2)))
+            {} rows)))
+
 (defn context
   "The runs' shared context (run-module's ctx): C's host, musl's library, the layer's C text, its fragment and its keys, its
   definitions and references for musl's closure; the protocol's layer's (eh.c.ae); with RTLIB (C++'s lowered runtime, bin/cppi
@@ -1931,12 +1955,15 @@
      :layer-defs (set (keys (unit-defs lforms)))
      :layer-refs (into lrefs (keep #(when (str/starts-with? % "__builtin_") (subs % 10)) lrefs))
      :layer-keys (set (map :k (concat (:objs lf) (:fcands lf))))
-     ;; the functions a module may leave unresolved, by its record (after-tag 47, queue 833): #{[ID NAME]}
-     :unresolved-ok (set (for [[mid nm] (read-string (slurp (str root "/test/core/kernel/llvm-direct-unresolved.edn")))] [mid nm]))}))
+     ;; the functions a module leaves unresolved, by its record (after-tag 47, queue 833): {[ID NAME] CLASS}; the stale rows
+     ;; found by the run
+     :unresolved (unresolved-table (str root "/test/core/kernel/llvm-direct-unresolved.edn"))
+     :stale (atom [])}))
 
 (defn direct
   "Each module of the list (lines ID PATH ...) through run-module on `threads` workers; WORK/direct.tsv: ID STATUS REASON BAR MS
-  (BAR: ok, or the first of the bar's problems and their count)."
+  (BAR: ok, or the first of the bar's problems and their count). The rows' metadata :stale, llvm-direct-unresolved.edn's stale
+  rows [ID NAME]."
   [^String root ^String work lines threads & [rtlib]]
   (let [ctx (context root work rtlib)
         q (java.util.concurrent.ConcurrentLinkedQueue. ^java.util.Collection (vec (map-indexed vector lines)))
@@ -1954,7 +1981,7 @@
                               (binding [*out* *err*] (println (str "direct: " id " " (name v) " " (- (System/currentTimeMillis) t0) " ms")) (flush))))
                           (recur))))))]
     (doseq [w ws] @w)
-    (mapv #(.get out %) (range (count lines)))))
+    (with-meta (mapv #(.get out %) (range (count lines))) {:stale @(:stale ctx)})))
 
 (defn -main [& args]
   (case (first args)
@@ -1975,6 +2002,9 @@
                              (str/join ", " (for [[v n] (sort-by (comp str key) (frequencies (map second rows)))] (str n " " (name v))))
                              "; the bar: " (count (filter #(= [] (nth % 3)) rows)) " byte for byte, " (count (filter #(seq (nth % 3)) rows)) " not; "
                              (reduce + 0 (map #(nth % 4) rows)) " operations; " (quot (- (System/currentTimeMillis) t0) 1000) " s"))
+               ;; llvm-direct-unresolved.edn's stale rows (833's review, L1): named, as llvm-direct-differs.edn's are, not failing
+               (doseq [[id nm] (sort (:stale (meta rows)))]
+                 (println (str "   STALE " id " " nm ": the module leaves no such function unresolved: llvm-direct-unresolved.edn's row to remove")))
                (println (str "   refused by class: "
                              (pr-str (into (sorted-map) (frequencies (for [[_ v why] rows :when (= v :refused)] (first (str/split (str why) #":"))))))))
                (System/exit (if (some #(#{:fail :throw} (second %)) rows) 1 0)))

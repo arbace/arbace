@@ -1633,7 +1633,8 @@ so its link, are unchanged. 820's fixtures name their type infos `@ti.A` ... `@t
 an intrinsic's statements, and nothing for an empty asm, before an `invoke`'s edges, so `invoke void @llvm.donothing() to label
 %ok unwind label %lp` fell into the next block. Both branches now end with the normal edge (its phi copies, then the goto), as
 the direct emission's `invoke-stmts` does. The lowering is llvmi's, cppi's, rsi's and the MLIR runner's: no module of llvmi's
-562, nor of cppi's 78 IR files on the VM, invokes an intrinsic or an asm, so no record moves.
+562, of cppi's 78 IR files on the VM, nor of rsi's 120 (/root/arbace-mac/.tmp/rsi/std-sgn/ir/, whose 12 invokes are all of
+non-empty inline asm, refused `:inline-asm` before and after) invokes an intrinsic or an empty asm, so no record moves.
 - **The fixture:** test/core/kernel/llvm-donothing.ll, an invoke of `llvm.donothing` and one of an empty asm, each with a phi
   on its normal block, which is not the next. On the base the composed run faults in `cx$match` (status 139); here it prints its
   header on all three sides.
@@ -1644,30 +1645,56 @@ functions neither it, its layer, musl nor ci's natives define (ci's natives: the
 `__atomic_is_lock_free`), and refuses the module by their names: `direct/unresolved: the link: N functions that neither the
 module, the layer, musl nor ci's natives define (NAMES)`. A module that unwinds keeps §13.10's rule (`unit` or a `fail`, 820-eh-3
 (c)).
-- **The fixture:** test/core/kernel/llvm-undef.ll, main calling `not_defined_anywhere` on a path its run never takes, and an
-  extern_weak function behind a test of its address. The base passes it (its runs fault at the weak call); here
-  `bin/core-kernel llvm-sample` requires the refusal naming both.
-- **The corpora:** of llvmi's 562 modules, the 536 the emitter takes, the 524 that do not unwind name three such functions, in four modules. `__atomic_is_lock_free`
-  (c-O0 and c-O2's run.builtin-lockfree) is ci's native, so it resolves. `link_error` (tx-O0.ieee.fp-cmp-7, gcc's torture idiom
-  at -O0) is now refused, as lli refuses it (its recorded run: "JIT session error: Symbols not found: [ link_error ]").
-  `__muldc3` (c-O0.synth.decl-complex, compiler-rt's complex multiply, reached only when an inline product is NaN) is recorded
-  in test/core/kernel/llvm-direct-unresolved.edn with its class and evidence, and the module still links and runs.
+- **Functions only.** An undefined external object still links as a zero static of its type's size (833's review, L2: a load of
+  it reads 0, where lli refuses the module). No module of llvmi's 562 has one. That is after-tag 76, not fixed here.
+- **The record,** test/core/kernel/llvm-direct-unresolved.edn, `[ID NAME CLASS EVIDENCE]`, read strictly: a row of another shape,
+  a blank evidence or two rows of one ID and NAME stop the run (833's review, L1).
+  - A row of class `:refused` expects the refusal. A module is refused only when its unresolved functions are exactly its
+    `:refused` rows' names; any other set is a `fail` of the step, `direct/unresolved, not as ... records`, naming the
+    functions and the rows (833's review, M1: a rule that refuses too much, ci's natives or a musl name lost, or a row dropped,
+    turned passing modules into refusals and left the step green).
+  - A row of any other class takes its function: the module links and runs.
+  - A row whose module ran and left no such function unresolved is stale: the verb names it, `STALE ID NAME: ... row to
+    remove`, as llvm-direct-differs.edn's rows are named when fixed upstream (after-tag 78, retired here).
+- **The fixture:** test/core/kernel/llvm-undef.ll, main calling `not_defined_anywhere`, `__atomic_is_lock_free` and `puts` on a
+  path its run never takes, and an extern_weak function behind a test of its address. The base passes it (its runs fault at the
+  weak call). Here `bin/core-kernel llvm-sample` requires the refusal naming exactly `not_defined_anywhere weak_absent`, its two
+  `:refused` rows: a native or a musl function named too fails the row.
+- **The corpora:** of llvmi's 562 modules, the 536 the emitter takes, the 524 that do not unwind name three such functions, in
+  four modules. `__atomic_is_lock_free` (c-O0 and c-O2's run.builtin-lockfree) is ci's native, so it resolves. `link_error`
+  (tx-O0.ieee.fp-cmp-7, gcc's torture idiom at -O0) is refused, recorded `:refused`, as lli refuses it (its recorded run: "JIT
+  session error: Symbols not found: [ link_error ]"). `__muldc3` (c-O0.synth.decl-complex, compiler-rt's complex multiply,
+  reached only when an inline product is NaN) is recorded `:compiler-rt-uncalled`, and the module still links and runs.
 
 **Decisions** (built as recommended, for the user; not ruled):
 - **833-1. Where 44's one key lives.** (a) The bar maps the direct side's asm-name keys to the builder's C names, the emitter's
   link names unchanged. (b) The emitter keys by the C name, as the composed program does: the bar is then equal by
   construction, but the direct program's link names stop being LLVM's (a name the lowering escapes, `__atomic_*` or one
-  starting `cx`, would no longer meet musl's or ci's definition). Built: (a).
+  starting `cx`, would no longer meet musl's or ci's definition). **Recommended and built: (a).**
 - **833-2. What the link does with a function nothing defines.** (a) The module is refused by its class, `direct/unresolved`,
-  with the names, and stays on the composed path, counted: LLVM's own link refuses it. (b) A `fail` of the step, as 820-eh-3
-  (c)'s names in a module that unwinds. (c) A refusal in C's `link-text` itself, for every crop: it would move C's records
-  (gcc's torture programs that name `link_error` and other functions their runs never call). Built: (a). An extern_weak
-  function is refused too: C's link gives it an id, not the null address LLVM gives it (both paths' runs fault at its call;
-  proposed as an after-tag item).
+  with the names, and stays on the composed path, counted, as recorded (`:refused` rows; any other refusal fails the step):
+  LLVM's own link refuses it. (b) A `fail` of the step for every such module, as 820-eh-3 (c)'s names in a module that unwinds.
+  (c) A refusal in C's `link-text` itself, for every crop: it would move C's records (gcc's torture programs that name
+  `link_error` and other functions their runs never call). **Recommended and built: (a).**
 - **833-3. A function the platform's compiler runtime defines, never called.** (a) Recorded per module in
   test/core/kernel/llvm-direct-unresolved.edn, `[ID NAME CLASS EVIDENCE]`; the module links and its runs are judged as before.
   (b) Refused like any other (c-O0.synth.decl-complex leaves the 162's passes). (c) compiler-rt's complex arithmetic
-  (`__muldc3`, `__divdc3`, ...) defined in the layer, by gcc's formulas. Built: (a); (c) would retire the row.
+  (`__muldc3`, `__divdc3`, ...) defined in the layer, by gcc's formulas. **Recommended and built: (a)**; (c) would retire the
+  row.
 - **833-4. ci's natives in the link's view.** (a) The lowering's `builtin-externals` (made public), the one set of declared
   functions the lowering already routes to ci's natives. (b) ci's whole native table (go/arbace/ci/builtins.ae), which no
-  tool reads today. Built: (a).
+  tool reads today. **Recommended and built: (a).**
+- **833-5. An unresolved extern_weak function** (833's review, L3). LLVM links it as null and runs: a test of its address skips
+  the call. C's link gives it a callable id, so on both paths the test passes and the call faults (`undefined function`).
+  (a) Refused with the other names, `direct/unresolved`, recorded like them. (b) Linked as null in the direct link, as LLVM
+  does, and run (after-tag 75): the program then passes. **Recommended and built: (a)** until (b) is built; (b) is the faithful
+  one.
+
+**For the main host:**
+- `bin/core-kernel llvm` over all corpora;
+- `bin/core-kernel llvm-direct` over the C pack's 162 (decl-complex still passes; nothing else moves) and `--corpus
+  ee,tx-O0,tx-O2 --only` the 39 (tx-O0.ieee.fp-cmp-7, if among them, refused as recorded);
+- lower.ae is shared: `bin/llvmi check`, `bin/cppi check`, `bin/rsi check` (or `bin/core-kernel llvm-cpp` and `llvm-rust`);
+- the oracle tier: lli on llvm-dotted.ll and llvm-donothing.ll (their headers' lines); lli on llvm-undef.ll and 833's review's
+  addr47.ll and obj47.ll ("Symbols not found" for not_defined_anywhere, only_addr and ext_obj, none for weak_absent); `llvm-as`
+  or `opt -passes=verify` on the three new fixtures.
