@@ -1,0 +1,150 @@
+/* ci-run verdict: exit 0. The positional initializers after a designator (queue 826, after-tag 40): they go on with the
+   next subobject after the one the designator names, at its innermost level (C11 6.7.9p17: "Initialization then continues
+   forward in order, beginning with the next subobject after that described by the designator"), a designator's value for
+   an aggregate starting its brace elision (6.7.9p20), a later designator starting again at the braces' level, a value
+   given to an element already written writing only the subobject it reaches (6.7.9p19). ci went on at the outer level:
+   `struct Q arr[2] = { [0].x = 1, 5 }` gave arr[1].x 5, where gcc gives arr[0].y 5.
+   Expected values: C11 6.7.9's EXAMPLE 3, 5, 6, 9, 10, 11 and 12; the cases of gcc 15.2's gcc.dg/c99-init-1.c, restated
+   (Jakub Jelinek's test, which aborted under bin/ci run --std gnu99); and gcc 15.2's c-typeck.cc read for the rest
+   (set_designator pushes an implicit level for each component of a path but the last and pops them at the next designator;
+   push_init_level's find_init_member keeps a subobject's earlier value for an implicit level; process_init_element keeps
+   the levels of a range's last index, so a GNU range `[0 ... 3].x = 7, 8` goes on in element 3). gcc's run is owed to the
+   oracle tier (bin/ci record-ref --corpus ci-run --only desig-continue.c). Each case is checked twice, static and
+   automatic, against a fully braced initializer of the same values; the program checks itself (abort on a difference), its
+   output flushed before abort keeps every FAIL line. */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <wchar.h>
+static int fails;
+static void same(const char *what, const void *got, const void *want, size_t n, size_t ngot, size_t nwant) {
+  if (ngot != nwant) { printf("FAIL %s: sizeof %zu, want %zu\n", what, ngot, nwant); fails++; return; }
+  if (memcmp(got, want, n)) {
+    const unsigned char *g = got, *w = want;
+    size_t i = 0;
+    while (g[i] == w[i]) i++;
+    printf("FAIL %s: byte %zu is %u, want %u\n", what, i, g[i], w[i]);
+    fails++;
+  }
+}
+/* a case: its type, the initializer under test and the fully braced one, checked static and automatic */
+#define CASE(name, T, dims, init, want) do { \
+    static T s_##name dims = init; T a_##name dims = init; static T w_##name dims = want; \
+    same(#name " (static)", s_##name, w_##name, sizeof w_##name, sizeof s_##name, sizeof w_##name); \
+    same(#name " (automatic)", a_##name, w_##name, sizeof w_##name, sizeof a_##name, sizeof w_##name); \
+  } while (0)
+#define L(...) { __VA_ARGS__ }
+#define EQ(x, v) do { if ((long long)(x) != (long long)(v)) { printf("FAIL %s: %lld, want %lld\n", #x, (long long)(x), (long long)(v)); fails++; } } while (0)
+
+struct Q { int x, y, z; };
+struct SA { int a[3]; int b; };
+struct O { struct I { int b, c; } a; int d; };
+struct AI { int B; int C[2]; };
+struct P { struct { int x; int y; }; int z; };
+struct R { struct P p; int w; };
+struct BF { struct { int a : 3, b : 5; } p; int c; };
+struct W { int a[3], b; };
+/* gcc.dg/c99-init-1.c's types */
+struct A { int B; short C[2]; };
+union D { int E; double F; struct A G; };
+struct H { char I[6]; int J; };
+struct K { wchar_t L[6]; int M; };
+enum { member_one, member_two };
+
+int main(void) {
+  /* arrays of structs: the value after [0].x is [0].y's (the reported case), and past the element the next one's */
+  CASE(q1, struct Q, [2], L([0].x = 1, 5), L({ 1, 5, 0 }, { 0, 0, 0 }));
+  CASE(q2, struct Q, [3], L([0].z = 1, 2, 3), L({ 0, 0, 1 }, { 2, 3, 0 }, { 0, 0, 0 }));
+  /* structs of arrays */
+  CASE(sa1, struct SA, [1], L([0].a[1] = 7, 8, 9), L({ { 0, 7, 8 }, 9 }));
+  CASE(sa2, struct SA, [2], L([0].a = 4, 5, 6, 7, 8), L({ { 4, 5, 6 }, 7 }, { { 8, 0, 0 }, 0 }));
+  /* nested member designators */
+  CASE(o1, struct O, [1], L([0].a.b = 1, 2, 3), L({ { 1, 2 }, 3 }));
+  CASE(o2, struct O, [2], L([0].a.c = 4, 5, 6), L({ { 0, 4 }, 5 }, { { 6, 0 }, 0 }));
+  /* nested index designators */
+  CASE(m1, int, [3][4], L([1][2] = 3, 4, 5), L({ 0 }, { 0, 0, 3, 4 }, { 5 }));
+  /* a designator, then braces: they initialize the next subobject; a designator's own braces a whole subobject */
+  CASE(b1, struct AI, [3], L([1].C = { 5 }, 6), L({ 0, { 0, 0 } }, { 0, { 5, 0 } }, { 6, { 0, 0 } }));
+  CASE(b2, struct AI, [2], L([0] = { 1, { 2, 3 } }, 4), L({ 1, { 2, 3 } }, { 4, { 0, 0 } }));
+  CASE(b3, struct AI, [2], L([0].B = 1, { 2, 3 }, 4), L({ 1, { 2, 3 } }, { 4, { 0, 0 } }));
+  /* GNU's range designators: the value to each element, the elements after going on in the range's last */
+  CASE(r1, int, [6], L([0 ... 3] = 1, 2), L(1, 1, 1, 1, 2, 0));
+  CASE(r2, struct Q, [4], L([0 ... 2].x = 7, 8), L({ 7, 0, 0 }, { 7, 0, 0 }, { 7, 8, 0 }, { 0, 0, 0 }));
+  CASE(r3, int, [3][3], L([0 ... 1][1] = 9, 10), L({ 0, 9, 0 }, { 0, 9, 10 }, { 0 }));
+  CASE(r4, struct Q, [3], L([0 ... 1] = 4, 5), L({ 4, 0, 0 }, { 4, 5, 0 }, { 0, 0, 0 }));
+  /* an anonymous structure's members (review 816's q3 and q4) */
+  CASE(an1, struct P, [2], L([0].x = 1, 5), L({ { 1, 5 }, 0 }, { { 0, 0 }, 0 }));
+  CASE(an2, struct R, [1], L([0].p.x = 1, 5, 6), L({ { { 1, 5 }, 6 }, 0 }));
+  /* bit-fields */
+  CASE(bf1, struct BF, [1], L([0].p.a = 1, 2, 3), L({ { 1, 2 }, 3 }));
+  /* a later designator starts again at the braces' level */
+  CASE(d1, struct Q, [3], L([0].y = 1, 2, [2].x = 3, 4), L({ 0, 1, 2 }, { 0, 0, 0 }, { 3, 4, 0 }));
+  /* a value given to an element written before writes only what it reaches (6.7.9p19; gcc's find_init_member) */
+  CASE(w1, struct Q, [1], L({ 1, 2, 3 }, [0].y = 9), L({ 1, 9, 3 }));
+  CASE(w2, struct AI, [1], L({ 1, { 2, 3 } }, [0] = 9), L({ 9, { 2, 3 } }));
+  CASE(w3, struct AI, [1], L({ 1, { 2, 3 } }, [0] = { 9 }), L({ 9, { 0, 0 } }));
+  /* incomplete arrays: their size from where the elements end */
+  { static struct Q t1[] = { [0].x = 1, 5 }; EQ(sizeof t1 / sizeof *t1, 1); EQ(t1[0].y, 5);
+    static struct Q t2[] = { [1].y = 1, 2, 3 }; EQ(sizeof t2 / sizeof *t2, 3); EQ(t2[1].z, 2); EQ(t2[2].x, 3);
+    static struct Q t3[] = { [1].z = 1 }; EQ(sizeof t3 / sizeof *t3, 2);
+    struct AI t4[] = { [1].C = { 5 }, 6 }; EQ(sizeof t4 / sizeof *t4, 3); EQ(t4[2].B, 6);
+    struct AI t5[] = { [1].C[0] = 5, 6, 7 }; EQ(sizeof t5 / sizeof *t5, 3); EQ(t5[1].C[1], 6); EQ(t5[2].B, 7);
+    int t6[][3] = { [1][1] = 1, 2, 3 }; EQ(sizeof t6 / sizeof *t6, 3); EQ(t6[1][2], 2); EQ(t6[2][0], 3); }
+
+  /* C11 6.7.9, EXAMPLE 3: elided braces */
+  CASE(ex3, int, [4][3], L(1, 3, 5, 2, 4, 6, 3, 5, 7), L({ 1, 3, 5 }, { 2, 4, 6 }, { 3, 5, 7 }));
+  /* EXAMPLE 5 and EXAMPLE 11: the same array, by braces and by designators */
+  { static struct W w5[] = { { 1 }, 2 }; static struct W w11[] = { [0].a = { 1 }, [1].a[0] = 2 };
+    static struct W ww[] = { { { 1, 0, 0 }, 0 }, { { 2, 0, 0 }, 0 } };
+    same("EXAMPLE 5", w5, ww, sizeof ww, sizeof w5, sizeof ww);
+    same("EXAMPLE 11", w11, ww, sizeof ww, sizeof w11, sizeof ww); }
+  /* EXAMPLE 6: three forms of one array */
+  { static short q1[4][3][2] = { { 1 }, { 2, 3 }, { 4, 5, 6 } };
+    static short q2[4][3][2] = { 1, 0, 0, 0, 0, 0, 2, 3, 0, 0, 0, 0, 4, 5, 6 };
+    static short q3[4][3][2] = { { { 1 } }, { { 2, 3 } }, { { 4, 5 }, { 6 } } };
+    same("EXAMPLE 6 (flat)", q2, q1, sizeof q1, sizeof q2, sizeof q1);
+    same("EXAMPLE 6 (braced)", q3, q1, sizeof q1, sizeof q3, sizeof q1); }
+  /* EXAMPLE 9 and EXAMPLE 10 */
+  { const char *nm[] = { [member_two] = "member two", [member_one] = "member one" };
+    EQ(sizeof nm / sizeof *nm, 2); EQ(strcmp(nm[0], "member one"), 0); EQ(strcmp(nm[1], "member two"), 0);
+    struct { int quot, rem; } answer = { .quot = 2, .rem = -1 }; EQ(answer.quot, 2); EQ(answer.rem, -1); }
+  /* EXAMPLE 12, MAX 10 and MAX 7 (the later values overriding) */
+  CASE(ex12a, int, [10], L(1, 3, 5, 7, 9, [10 - 5] = 8, 6, 4, 2, 0), L(1, 3, 5, 7, 9, 8, 6, 4, 2, 0));
+  CASE(ex12b, int, [7], L(1, 3, 5, 7, 9, [7 - 5] = 8, 6, 4, 2, 0), L(1, 3, 8, 6, 4, 2, 0));
+
+  /* gcc.dg/c99-init-1.c's cases */
+  CASE(c99b, int, [10], L(10, [4] = 15, [2] = 12, [4] = 14, [7] = 17), L(10, 0, 12, 0, 14, 0, 0, 17, 0, 0));
+  CASE(c99c, int, [10], L(10, [4] = 15, [2] = 12, [3] = 13, 14, [7] = 17), L(10, 0, 12, 13, 14, 0, 0, 17, 0, 0));
+  { static struct A d[] = { { 0, { 1, 2 } }, { 0, { 0, 0 } }, { 10, { 11, 12 } } };
+    static struct A e[] = { 0, 1, 2, [2] = 10, 11, 12 };
+    static struct A f[] = { 0, 1, 2, [2].C = 11, 12, 13 };
+    static struct A g[] = { 0, 1, 2, [2].C[1] = 12, 13, 14 };
+    static struct A h[] = { 0, 1, 2, [2] = { .C[1] = 12 }, 13, 14 };
+    static struct A i[] = { 0, 1, 2, [2] = { .C = { [1] = 12 } }, 13, 14 };
+    static struct A wf[] = { { 0, { 1, 2 } }, { 0, { 0, 0 } }, { 0, { 11, 12 } }, { 13, { 0, 0 } } };
+    static struct A wg[] = { { 0, { 1, 2 } }, { 0, { 0, 0 } }, { 0, { 0, 12 } }, { 13, { 14, 0 } } };
+    same("c99-init-1 e", e, d, sizeof d, sizeof e, sizeof d);
+    same("c99-init-1 f", f, wf, sizeof wf, sizeof f, sizeof wf);
+    same("c99-init-1 g", g, wg, sizeof wg, sizeof g, sizeof wg);
+    same("c99-init-1 h", h, wg, sizeof wg, sizeof h, sizeof wg);
+    same("c99-init-1 i", i, wg, sizeof wg, sizeof i, sizeof wg); }
+  { static union D j[] = { [4] = 1, [4].F = 1.0, [1].G.C[1] = 4 };
+    EQ(sizeof j / sizeof *j, 5); EQ(j[0].E, 0); EQ(j[1].G.B, 0); EQ(j[1].G.C[0], 0); EQ(j[1].G.C[1], 4);
+    EQ(j[2].E, 0); EQ(j[3].E, 0); EQ(j[4].F == 1.0, 1); }
+  { static struct H k[] = { { { "foo" }, 1 }, [0].I[0] = 'b' };
+    static struct K l[] = { { { L"foo" }, 1 }, [0].L[2] = L'x', [0].L[4] = L'y' };
+    static struct H m[] = { { { "foo" }, 1 }, [0] = { .I[0] = 'b' } };
+    static struct H n[] = { { { "foo" }, 1 }, [0].I = { "a" }, [0].J = 2 };
+    struct H na[] = { { { "foo" }, 1 }, [0].I = { "a" }, [0].J = 2 };
+    EQ(memcmp(k[0].I, "boo\0\0", 6), 0); EQ(k[0].J, 1);
+    EQ(memcmp(l[0].L, L"fox\0y", 6 * sizeof (wchar_t)), 0); EQ(l[0].M, 1);
+    EQ(memcmp(m[0].I, "b\0\0\0\0", 6), 0); EQ(m[0].J, 0);
+    /* a string's braces write the whole array, its rest zero over "foo" */
+    EQ(memcmp(n[0].I, "a\0\0\0\0", 6), 0); EQ(n[0].J, 2);
+    EQ(memcmp(na[0].I, "a\0\0\0\0", 6), 0); EQ(na[0].J, 2); }
+
+  printf("desig-continue: %d failing\n", fails);
+  fflush(stdout);
+  if (fails) abort();
+  return 0;
+}

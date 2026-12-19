@@ -646,6 +646,27 @@ Elements keep source order; brace elision is written as the source elides (the c
 aggregate as 6.7.11 says). `(c/embed ...)` may stand among the elements (§9.3), and directives (§9.2: an `#include`
 inside a table, the `#define` and `#undef` around it, CS329 (a)).
 
+**After a designator** (queue 826, after-tag 40; `test/c/run/desig-continue.c`). The elements after `(at D1 ... Dn) v` go on
+with the next subobject after the one the path names, at the path's innermost level (C11 6.7.9p17), as gcc's `set_designator`
+pushes an implicit level for each component but the last (c-typeck.cc): `{ [0].x = 1, 5 }` gives `[0].y` 5, `{ .a.b = 1, 2 }`
+gives `.a.c` 2, `{ [1][2] = 3, 4 }` gives `[1][3]` 4, and past the subobject's end they go on in the enclosing ones (`{
+[0].z = 1, 2 }` gives `[1].x` 2). A designator's value for an aggregate starts its brace elision (6.7.9p20: `{ [2] = 10, 11,
+12 }` of `struct { int B; short C[2]; }` fills element 2). The next designator starts again at the braces' level (gcc pops the
+implicit levels). The builder (`fill-list`'s `:path`) and the checker's count of an incomplete array's elements (`init-count`)
+walk the same way; AOT takes the builder's stores. Before, ci went on at the braces' level (`[1].x` 5), so gcc.dg/c99-init-1.c
+aborted. Two choices, carried as recommended, not ruled:
+
+> **Q826-D1. A GNU range followed by a path and more elements** (`{ [0 ... 2].x = 7, 8 }`). (a) The value goes to each element
+> of the range and the elements after go on in the range's last (8 is `[2].y`), as gcc's `process_init_element` keeps the
+> levels of the range's last index; built. (b) They go on after the range at the braces' level (8 is `[3].x`), ci's before.
+> **Recommendation: (a)**, gcc's (C has no ranges).
+
+> **Q826-D2. A designated value reaching an element already written by brace elision** (`{ { 1, { 2, 3 } }, [0] = 9 }`). (a)
+> It writes only the subobjects it reaches, the element's other earlier values kept (`{ 9, { 2, 3 } }`): 6.7.9p19 overrides
+> "the same subobject", and gcc's `push_init_level` takes the subobject's earlier value for an implicit level
+> (`find_init_member`); built, and a string's braces write the whole array, its rest zeroed (`[0].I = { "a" }` over `"foo"`,
+> c99-init-1's `n`). (b) The whole element replaced (`{ 9, { 0, 0 } }`), ci's before. **Recommendation: (a)**.
+
 ## 7. Code
 
 ### 7.1 C context

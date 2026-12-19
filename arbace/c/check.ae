@@ -2145,7 +2145,30 @@
                             :struct (let [^HashMap r (:rec t)] (max 1 (reduce + (map #(if (and (:bits %) (nil? (:name %))) 0 (per (:t %))) (.get r :members)))))
                             :union 1
                             1))
-          ps (long (per (unq et)))]
+          ps (long (per (unq et)))
+          ;; a designator path's rest within an element: [its subobject's first scalar's position among the element's, the
+          ;; subobject's type], or nil (an anonymous member's members found through it; a range's last index)
+          leaf-at (fn leaf-at [t ds]
+                    (let [t (unq t) d (first ds)]
+                      (cond
+                        (empty? ds) [0 t]
+                        (keyword? d)
+                        (when (#{:struct :union} (:k t))
+                          (loop [ms (seq (.get ^HashMap (:rec t) :members)) off 0]
+                            (when-let [m (first ms)]
+                              (let [anon (and (nil? (:name m)) (not (:bits m)) (#{:struct :union} (:k (unq (:t m))))
+                                              (leaf-at (:t m) ds))
+                                    hit (if (= (name d) (:name m)) (leaf-at (:t m) (rest ds)) anon)]
+                                (if hit
+                                  [(+ off (long (first hit))) (second hit)]
+                                  (recur (next ms) (if (= :union (:k t)) 0
+                                                     (+ off (if (and (:bits m) (nil? (:name m))) 0 (long (per (unq (:t m)))))))))))))
+                        :else
+                        (when (= :array (:k t))
+                          (let [i (cond (integer? d) d (vector? d) (const-int (second d)) :else (const-int d))]
+                            (when (integer? i)
+                              (when-let [[o st] (leaf-at (:of t) (rest ds))]
+                                [(+ (* (long i) (long (per (unq (:of t))))) (long o)) st])))))))]
       (loop [els (seq els) idx 0 sub 0 mx 0]
         (if-not els
           (max mx (if (pos? sub) (inc idx) idx))
@@ -2157,10 +2180,18 @@
                             (vector? d) (const-int (second d))
                             (keyword? d) nil
                             :else (const-int d))
-                    lo (if (vector? d) (const-int (first d)) i)]
-                (if (integer? i)
-                  (recur (nnext els) (inc (long i)) 0 (max mx (inc (long i))))
-                  (recur (nnext els) (inc idx) 0 (max mx (inc idx)))))
+                    lo (if (vector? d) (const-int (first d)) i)
+                    ;; the elements after go on after the subobject the path names (6.7.9p17, queue 826): a value for an
+                    ;; aggregate's first scalar leaves the element's next scalars to them (brace elision, p20)
+                    v (second els)
+                    [o st] (when (integer? i) (leaf-at et (nnext e)))
+                    s (when o (+ (long o) (long (if (or (and (seq? v) (= 'init (first v))) (string? v)
+                                                         (and (seq? v) (= 'byte-string (first v))))
+                                                   (per (unq st)) 1))))]
+                (cond
+                  (and s (< (long s) ps)) (recur (nnext els) (long i) (long s) (max mx (inc (long i))))
+                  (integer? i) (recur (nnext els) (inc (long i)) 0 (max mx (inc (long i))))
+                  :else (recur (nnext els) (inc idx) 0 (max mx (inc idx)))))
               (keyword? e) (recur (nnext els) (inc idx) 0 (max mx (inc idx)))
               (or (and (seq? e) (= 'init (first e)))
                   (= 1 ps)
