@@ -295,6 +295,52 @@
     (dosync (commute @#'arbace.core/*loaded-libs* conj tns))
     tns))
 
+;; CR9-83 (queue 823): a test whose upstream form grows without a bound on this runtime, run as the test intends with its
+;; growth bounded, its verdict its own
+(def ^:private bound-threads
+  "The threads bounded-random-thread made, joined before the process's properties are restored (with-bounds)."
+  (atom []))
+
+(defn- bounded-random-thread
+  "server.clj's create-random-thread with its keys bounded: a thread setting random system properties until interrupted, as
+  upstream's, its keys of 1024 (Integer/toString of (.nextInt random 1024)), not of every int. test-parse-props asks
+  parse-props to read the properties while they change; upstream's
+  thread adds a new key at nearly every call, about 1.4 to 1.9 million a second on stage 0 (138,631 in 100 ms, 475,661 in
+  250 ms), and parse-props reads them all, System/getProperties' copy and stringPropertyNames' set (stage 0: out of memory at
+  the 4 GiB cap in 5 s, 2.2 GB resident, in Properties.stringPropertyNames). Bounded, the table changes the whole time and
+  holds at most 1024 of them."
+  []
+  (let [t (Thread.
+            (fn []
+              (let [random (java.util.Random.)]
+                (while (not (.isInterrupted (Thread/currentThread)))
+                  (System/setProperty (Integer/toString (.nextInt random 1024)) (Integer/toString (.nextInt random)))))))]
+    (swap! bound-threads conj t)
+    t))
+
+(def test-bounds
+  "By test (NS/NAME): the test file's vars redefined while it runs (with-bounds), each a bounded form of upstream's (CR9-83)."
+  {"clojure.test-clojure.server/test-parse-props" {"clojure.test-clojure.server/create-random-thread" bounded-random-thread}})
+
+(defn with-bounds
+  "f run as test tn runs: with test-bounds' vars of tn redefined, and the process's system properties as they were before
+  restored after it (the threads it made joined first), the test's changes the process's own state (class :process-state
+  before CR9-83); f alone for any other test."
+  [tn f]
+  (if-let [b (get test-bounds tn)]
+    (let [props (fn [] (let [p (System/getProperties)] (into {} (for [k (.stringPropertyNames p)] [k (.getProperty p k)]))))
+          saved (props)]
+      (try
+        (with-redefs-fn (into {} (for [[vn g] b] [(or (find-var (symbol vn)) (refuse (str "no var " vn " to bound"))) g])) f)
+        (finally
+          (doseq [^Thread t @bound-threads] (.interrupt t) (.join t 10000))
+          (reset! bound-threads [])
+          ;; by System's setters: getProperties is a copy on this runtime (jrt's), Java's the table itself
+          (let [now (props)]
+            (doseq [k (keys now) :when (not (contains? saved k))] (System/clearProperty k))
+            (doseq [[k v] saved :when (not= v (get now k))] (System/setProperty k v))))))
+    (f)))
+
 (def ^:dynamic *left-out*
   "The tests a pin leaves out by name ({NS/NAME {:class :record}}, the pin's :left-out, CR9-44): neither side runs them."
   {})
@@ -320,7 +366,7 @@
                     (try (doseq [o others] (alter-meta! o dissoc :test))
                          (hook)
                          (finally (doseq [[o m] (map vector others saved)] (reset-meta! o m)))))
-                  (t-vars [v])))
+                  (with-bounds (str tns "/" s) #(t-vars [v]))))
               [(str tns "/" s) (select-keys @c [:test :pass :fail :error])])))))
 
 (defn- clear-cwd!
