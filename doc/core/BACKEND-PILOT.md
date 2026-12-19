@@ -1924,8 +1924,10 @@ has no use for either, and must not take one:
 
 - **A native call is a call between two of ci's frames.** The caller writes the callee's integer and float slots in the
   arena and its memory parameters in its C frame on ci's C stack (§15.2, §20.1), as ci's Call (go/arbace/ci/prog.ae) and
-  Enter (aot.ae) lay them out. No native code calls code another compiler built, and none is called by it, so no
-  register convention is ever met at a boundary.
+  Enter (aot.ae) lay them out. No native code calls code another compiler built, and none is called by it. The one
+  foreign convention met is Go's ABIInternal, at the entry from Go: `entryAt` (coreflat/native_linux.ae) calls the image
+  through a Go function value, the context's address in R0 (RAX), the exit code back in R0 (RAX), x18, x28 to x30 and sp
+  (RSP, RBP, R14 and X15) kept. It is Go's, not C's, and no argument crosses it: the parameters are in ci's frames.
 - **The evaluator's steps read the same frames.** Any step in a natively called frame (Go's `nativeFrames` builds ci.Frames
   over the arena and the C stack) and every function entered from Go read parameters where ci's Call put them: an
   aggregate's bytes at its Param's Off, the hidden result's address in integer slot 0, the varargs in the area above the
@@ -1997,14 +1999,35 @@ has no use for either, and must not take one:
   call's exit (ci's FuncAt and Call: a native of ci, a function without a native entry, a bad pointer's SIGSEGV). The
   candidates: the unit's functions with a native entry whose address the unit takes (`core.fn-ref`, in a body or in
   `unit.init`'s static initializers) and whose plan takes the call, at most 8 (`max-icands`), by index.
+- **A call's shape** (queue 832's review, M1 and M2; `call-op!`'s `fit`): a used result only from a callee that returns
+  one of its class (a void callee returns with x0 or RAX zeroed alone, ci's zero Arg for classes i and f, but a wide
+  result's high limb and count would be the registers' stale values); a call through a pointer only to a callee of its
+  shape: its argument count the callee's parameter count (at least it, for a variadic callee) and the hidden result's
+  address exactly when the callee returns an aggregate. A call of another shape (UB in C, but ci runs it) is its step:
+  ci's Call, whatever it does with it. Before, call-plan mapped the arguments over the parameters pairwise (extras
+  ignored) and the hidden address fit any first integer parameter, so twelve address-taken `long (*)(long)` functions
+  filled the 8 slots of a `struct S3 (*)(long)` call, and a void callee through an `__int128 (*)(long)` pointer panicked
+  (a count out of range) or, its registers left by an earlier wide call, gave a wrong value silently.
+- **Two rules defensive, with no control** (the review's L1): a wide variadic argument's count checked against its type's
+  limbs (`va-wide!`), and a wide parameter of more than two limbs' top limb fixed (`wide-arg!`). The area's values are
+  already normalized: native code writes a register's count as its type's limbs and fixes its top limb after each
+  operation; Go writes one back by `wsyncOut`, its count `len(W)` and its limbs W's, and crt's Wide is "len = (N+63)/64,
+  always normalized: the bits above N sign-extended (signed) or zero (unsigned)" (go/arbace/crt/wide.ae, its type's doc). So the check never fails and the fix changes nothing on any input built: the review's mutants removing
+  each ran equal on every fixture and probe (its wb2 and wb3 set padding bits through a union, the callee reading its
+  parameter's raw words: equal). They stay as the guard of an assumption (a Wide of another length from Go would step,
+  not be stored with a wrong count), and as ci's StoreWide, which fixes on every store.
 
 > **CR12-P39. A call through a pointer.** (a) Compare the pointer with the candidates' addresses (as built): no table, no new
 > context word, the targets' frames known at emission as a direct call's; a pointer to anything else steps. (b) A
 > descriptor per function (its frame's sizes and parameter kinds) in a table the call reads at run time, one generic
 > template for every target: no candidate limit, but a template that writes arguments by a descriptor's kinds (a loop or a
 > dispatch per argument) and a new context word, each ISA's. (c) Leave them their steps (as 819). **Recommendation: (a)**:
-> native-fptr's call-indirect steps go from 8585 to 26 with the existing direct-call template; a unit with more than 8
-> address-taken functions of one signature keeps the rest as steps (none in the fixtures). Built; not ruled.
+> native-fptr's call-indirect steps go from 8585 to 26 with the existing direct-call template. Its limit: a call's
+> candidates are the unit's address-taken functions of the call's shape (its argument count, the hidden result's address,
+> its result's class; since the review's M2) whose plan takes it, the 8 of lowest index; a pointer to any other steps,
+> however it is called. A unit with more than 8 address-taken functions of one shape keeps the rest as steps: native-shape's
+> f8 to f11 (12 of `long (*)(long)`); before M2's fix functions of other prototypes counted too, so its mk3 and twist,
+> taken after the twelve, stepped on every call (6 entries each, now 1). Built; not ruled.
 
 > **CR12-P41. Variadic calls.** (a) A native entry for a variadic function that does not read ci's `Frame.VArgs`, its
 > callers writing the varargs area; a wide variadic argument (long double, `__int128`) keeps the call its step. (b) As (a),
@@ -2026,6 +2049,13 @@ has no use for either, and must not take one:
 | native-agg (new) | core.call 787, flat.load 45 | core.call 32, flat.load 45 |
 | native-fptr (new) | core.call-indirect 8585, core.call 30, flat.load 40 | core.call-indirect 26, core.call 30, flat.load 40 |
 | native-va (new) | core.call 383, flat.load 32, num.int 17, core.va-pack-len 1 | core.call 22, flat.load 32, num.int 17, core.va-pack-len 1 |
+| native-shape (the review's) | 59e085180: an internal panic at `wvoid` (no report) | core.call 55, core.call-indirect 37, flat.load 24, core.va-pack-len 10 |
+
+The review's shape rules (M1, M2) move none of the other fixtures' counts: each row above is the same at f88e094b3 as at
+59e085180. native-shape's steps left: f8 to f11's calls (the candidates' limit), vw's and vvoid's (a void callee for a
+used result, M1: 11 calls), fwd's and fwd2's (no native entry, and fwd3's `core.va-pack-len`), main's first calls. The
+review's fp1 on its own: mk3 and twist 6 entries each at 59e085180, 1 at f88e094b3; its vsum 4, now 1 (callmany's call,
+its candidates no longer filled by three-parameter functions of other shapes); call-indirect 71 steps, now 58.
 
 - **native-sample does not move.** It passes no aggregate by value and makes no call through a pointer, and vsum (variadic)
   is called once, from main: a callee's first entry is always Go's.
@@ -2041,7 +2071,7 @@ has no use for either, and must not take one:
 - **Per function** (entries from Go, base → branch): native-agg's deep 301 → 1, nest 41 → 1, pass2 10 → 1;
   native-fptr's fibp 8361 → 1, add 44 → 1, psum 10 → 1, vfirst 6 → 1; native-va's vrec 201 → 1, isum 111 → 1, lsum 13 → 1, wmix 12 → 1.
 
-### 21.4 The fixtures (test/core/kernel/native-agg, -fptr, -va)
+### 21.4 The fixtures (test/core/kernel/native-agg, -fptr, -va, -shape)
 
 Each `.c` (built `CI_NO_MUSL=1 bin/ci nodes`, raised by `arbace.kernel.cstruct/flat-text`), `.nodes`, `.core` and `.out` (the
 evaluator's output). ci (`flatrun --nodes`), the evaluator and native arm64 give the same bytes and status on each, on the
@@ -2053,10 +2083,18 @@ base and on this branch:
   across an aggregate call; objects in the statics and on the stack.
 - **native-fptr** (status 27, 186 bytes): a table of four functions in the read-only statics, called by index and passed
   to fold; double, float (f32 rounding) and long double targets; fibp's recursion through a pointer (18 deep); an
-  aggregate through a pointer; a variadic target, a setjmp prompt's (no native entry) and __syscall3 (ci's native).
+  aggregate through a pointer; a variadic target (vfirst: a native entry since this slice), a setjmp prompt's (none) and
+  __syscall3 (ci's native).
 - **native-va** (status 8, 222 bytes): integer, pointer and double varargs; aggregates (16 bytes) as varargs; 24
   arguments; va_copy and a va_list passed down; variadic recursion 200 deep; a variadic function calling another; long double
   and `unsigned __int128` varargs mixed with long ones (P41 (b)); `__builtin_va_arg_pack_len` (no native entry).
+- **native-shape** (status 7, 158 bytes; the review's probes fp1, vs, va1 and pk1 in one, and a sret probe of its own):
+  twelve address-taken `long (*)(long)` functions before mk3 and twist (aggregate results) called through pointers (M2);
+  wmk (a wide result) and two void functions through `__int128 (*)(long)` pointers, vw's return right after a wide call
+  (its registers' count in range: M1's silent half, the line `stale`) and vvoid's (`wvoid`, the count out of range: M1's
+  panic); aggregates of 3, 5 and 13 bytes as varargs between scalars (`odd`); fwd, fwd2 and fwd3 (`__builtin_va_arg_pack`
+  and its length at top level, in a nested block and in a loop) called from main, a natively called frame (`pack`);
+  vcall, a variadic caller whose aggregate result's temporary ends where its own varargs begin (`vcall`).
 
 ### 21.5 The controls
 
@@ -2073,12 +2111,29 @@ the fixture's run to differ from the evaluator's (arm64 here; amd64's owed, §21
 | `--va-skew` | the varargs written 8 bytes past their area's start (a wrong va_list offset) | native-va: 139 (SIGSEGV), 8 |
 | `--icall-first` | a call through a pointer always its first candidate's (the pointer's test left out) | native-fptr: 6, 27 |
 | `--wide-notop` (arm64) | a wide parameter of more than two limbs stored without its top limb (a wrong size) | native-wcalls: 2, 33 |
+| `--rets-any` (review M1) | a used result taken from a callee returning nothing (the result register's class) | native-shape: `stale` wrong (status 70 at `wvoid` after it) |
+| `--shape-any` (review M2) | a call through a pointer's candidates whatever their prototype | native-shape: mk3, twist 6 entries |
+| `--va-noround` (review L1) | a variadic aggregate's size not rounded to 8 (the next argument's offset) | native-shape: `odd` wrong |
+| `--vargs-any` (review L1) | a reader of ci's list of its further arguments called natively (no `Frame.VArgs`) | native-shape: `pack` wrong |
+| `--sret-skew` (review L1) | the hidden result's address 8 bytes past its temporary | native-shape: `vcall` wrong (status 5, 7) |
+
+The review's five are judged by their own line of native-shape's output (or, `--shape-any`, by mk3's and twist's entries),
+so each catches its rule and not another's: `--rets-any`'s `stale` line is the silent wrong value, before `wvoid`'s panic.
+`--sret-skew` is caught only where the 8 bytes past the temporary are live: a temporary is the last of its caller's frame,
+and the caller reads its result through the returned address, so the overrun lands in the 16 bytes ci's Call leaves between
+frames, unless the caller is variadic and the temporary ends at its own varargs (vcall: `long pad[1]` puts it there).
 
 - **The first sret control missed.** The hidden address 8 bytes off was invisible: the caller reads the result through the
   address the call returns (as rax), not through its temporary, and the shifted copy overwrote nothing live. The fixture
   gained keepsret (a local live across the call, first in its frame), and the control aims the address at the frame's base.
 - **Also new:** the row `wide parameters over 128 bits` (arm64): h256 21 entries; on the base 40 (its report at 651ff818d),
   so the row fails there, as `control wide-notop` does (the base emitter has no such flag).
+- **Failing first, the review's** (on 59e085180's emitter, `.tmp/832b/basetree`; flatrun unchanged since): native-shape's
+  native run is an internal panic (status 70, "slice bounds out of range [:30]", wvoid's line), so its probe row fails, its
+  `stale` line already wrong (the silent half: the same lines alone give status 20 against 62 there, equal at the tip),
+  and the shape row finds no report; the review's fp1 gives mk3 and twist 6 entries each on the base, 1 at the tip. The
+  five controls' flags are unknown to the base emitter, which ignores unknown flags (for main: it should refuse them), so
+  on the base they run the base's code: that shows only that the rules do not exist there, as for the seven.
 - **No control for a register class, an HFA count, an sret register or a va_list field's offset** as such: ci's convention
   has none of them (§21.1). Their counterparts are the rows above.
 - **Failing first** (`.tmp/832/ff.sh`, on 651ff818d's emitter and flatrun): the row `aggregate, indirect and variadic calls`
@@ -2116,6 +2171,19 @@ On this branch, arm64 (this host, GOMAXPROCS 4, cores 0-3, shared with three oth
   c-sample (20), cstruct-sample: 0 failed in each (22:26:57 to 22:27:25).
 - fast5 at 0c3b1cafd: 11 of 11 (22:27:39 to 22:28:50).
 - Failing first (§21.5): `.tmp/832/ff.sh` on 651ff818d's emitter and flatrun.
+- **The review's round, at f88e094b3** (the code and native-shape; load 6 to 7.5 on this host):
+  - `bin/core-kernel native-sample`: **114 judged, 2 failed** (23:10:43 to 23:15:34): native-shape's probe, its row `a
+    call's shape` and its five controls pass; the two failures are the load-sensitive rows (L2): `leak native-wframes L
+    120` (live heap 39 MB at L 120, 48 MB at L 480, the row's margin 8 MB) and `probe poll` (the longest GC with the poll
+    0.533 s; the ticker's longest gap 0.011 s). The other fixtures' counts are 4f53a1fd3's to 0c3b1cafd's (§21.3).
+  - `--decode-only` (23:15:34 to 23:20:39): arm64 **40 judged, 0 failed**, amd64 **45 judged, 0 failed** (native-shape's
+    amd64 image: 30 functions, 8167 instructions, each passed by `--native-check`; the templates' test 301 sites, 909
+    forms, as before).
+  - The poll row (L2), ten samples interleaved by hand (`.tmp/832b/poll.sh`, 23:20:50 to 23:21:36, load 5.8 to 6.7),
+    the longest GC with the poll, tip/base images: 0.298/0.168, 0.217/0.199, 0.411/0.666, 0.190/0.488 and 1.112/0.447 s;
+    the ticker's longest gap 0.005 to 0.014 s in all ten. Without the poll the GC took 2.0 to 2.6 s, but the ticker's gap
+    was 0.009 s in one of the ten (base's fourth): the ticker alone does not tell a run without the poll, so the row is
+    left as it is, for after-tag 105 (judging the GC's stop-the-world pauses from gctrace, or several samples).
 
 ### 21.7 What runs only on the main host (x86_64)
 
@@ -2127,3 +2195,7 @@ as text, by the loader's amd64 check. Owed there:
   ret-step`; with §20.7's rows still owed.
 - `bin/core-kernel native --cstruct --corpus ci-run` on amd64.
 - As §19.5: `native --only LIST8` and `native --only TORTURE62` on both ISAs.
+- The review's: native-shape, its row `a call's shape` and its five controls (in native-sample on amd64; M1 applies there
+  too, a void return leaving R8 and R9), and the review's probes (fp1, fp2, ag1, va1, pk1, vs, wb, wb2, wb3: data/832 of
+  the queue), each emitted `--isa amd64` and run natively against `flatrun X.core`; their amd64 images pass
+  `--native-check` here.
