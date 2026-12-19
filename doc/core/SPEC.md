@@ -1469,3 +1469,114 @@ through the direct emission's runs (outside llvm-direct's corpora today), and th
 composed run. The review's fixes (800-vec-2's clamp, byval's alignment) move no module's fragment: the C pack's 162 and the
 39 emit the same fragments as 39eebd08d's emitter, printed form for printed form (no variable or out-of-range vector index,
 no byval aligned past 16 among them), so their runs stand; only the fixtures moved.
+
+### 13.10 As built: the exception protocol in the direct emission (queue 820, 2026-12-19, branch cr5-eh-820-1219)
+
+CR5-Q4 (a), as ruled (the user, 2026-12-16): the pending-flag protocol emitted as the lowering writes it, so that the modules
+that unwind (800-eh-1 (b)) are emitted directly too. Numbers are the VM's (stage 0, arm64).
+
+**What is emitted** (`arbace.kernel.llvm.emit`), only in a module that unwinds (`unwinds?`, arbace.llvm.run's test: a
+personality, or an invoke, a landingpad or a resume anywhere): every other module emits as before (820-eh-1).
+- **A call that may unwind** (the lowering's `may-unwind?`: neither the call's attributes nor its callee's, their groups
+  resolved, say `nounwind`; not an intrinsic, not inline assembly) is followed by the flag's test, `(when (ld "i32" cx$pending)
+  (do DUMMY))`. DUMMY is the lowering's `cx$z` return, a zero of the result's class: `(ret)`, `(reti (i 0))`, `(retf (f 0))`,
+  `(retw (w TY "0"))`, or an aggregate's zeroed frame place returned by `retm`.
+- **invoke** is its call, then `(when PENDING (do UNWIND-EDGE) (do NORMAL-EDGE))`, each edge with its phis' copies (a phi on a
+  landing pad's edges included). An invoke of a callee that cannot unwind takes its normal edge alone, as the lowering's.
+- **landingpad** writes its value's two fields (its type must be `{ptr, i32}`, else `direct/unwind`):
+  - field 0 is `cx$exception()`;
+  - field 1 is the selector. Its clauses are asked in order and lazily, as an `if` chain:
+    - a catch asks `cx$catches(TI)` (null for `catch (...)`), giving the type's number;
+    - a filter gives -1 unless `cx$spec_catches` takes one of its types (each asked in order until one does);
+    - when nothing matches, the value is 0 with a cleanup, else no match (-2147483647), which returns the dummy at once with
+      the flag still set.
+  - Then the flag is lowered.
+  - The type numbers are the lowering's: per module, on first use, a landing pad's clauses last first. `llvm.eh.typeid.for`
+    is the type's number.
+- **resume** is `cx$resume(field 0)`, then the dummy return.
+- **The personality:** C++'s (`__gxx_personality_v0`, `__gcc_personality_v0`) is taken and emits no code (the matching is the
+  runtime's). Any other is refused `direct/personality`, as llvmi links C++'s runtime alone.
+- **A function that restores the stack** (`llvm.stackrestore`) is refused `direct/unwind` in a module that unwinds. Its
+  chain's `cx$dyn_alloc` belongs to the personality-free layer, which neither eh.c.ae nor C++'s runtime defines. None of the
+  13 has one.
+- **The rest is as before:** the C `main` and the constructors' wrappers already test the flag (`cx$uncaught`), and
+  `pthread_create`, `atexit`, `at_quick_exit` and `__cxa_atexit` are renamed to the layer's.
+
+**The link.** A module that unwinds links the protocol's layer, `arbace/cpp/rt/eh.c.ae` (its C read and built as the
+personality-free layer is: C's fragment, CR5-Q5 (a)), in place of `none.c.ae`, with musl (820-eh-2).
+- **When it names what only C++'s lowered runtime defines** (a name neither the module, the layer nor musl defines:
+  `__cxa_throw`, a `type_info`, libstdc++'s), it is `unit` (820-eh-3): its fragment unit is judged and its bar checked against
+  the composed path's fragment (C++'s check route, `*ci*` false, as llvmi lowers a module that unwinds), and it is counted.
+- **Its link and runs are `bin/core-kernel llvm --linked RTLIB`'s:**
+  - the fragment is linked with C++'s lowered runtime and musl as `arbace.cpp.run`'s build-linked-prebuilt links a program
+    (the libraries' closure, the runtime's constructors called by an `_init` unit, the C++ libraries pruned);
+  - CR2's judge and the flat unit run only below `DIRECT_MAX_NODES` (820-eh-6);
+  - it is run on ci, and on CR3's evaluator where it has a flat unit, each run through llvmi's judge against
+    `test/llvm/check-eval-linux-amd64.edn`;
+  - this mode is UNTESTED on the VM, which has no lowered runtime.
+- **The composed run** of a module that links the layer (the fixtures): its C, C++'s check route, linked with the layer as a
+  unit of its own and musl.
+
+**The fixtures** `test/core/kernel/llvm-eh-catch.ll`, `-cleanup.ll`, `-nested.ll` and `-rethrow.ll` (Arbace's own IR, one
+construct each). Each module carries a small Itanium ABI in IR, as little as eh.c.ae's layer asks (820-eh-4):
+- `__cxa_allocate_exception` and `__cxa_throw` (libsupc++'s header layout, the class `GNUCC++\0`, `_Unwind_RaiseException`);
+- `__cxa_begin_catch`, `__cxa_end_catch`, and `__cxa_rethrow` (`_Unwind_Resume_or_Rethrow`);
+- `std::terminate`, and two `type_info`s whose vtable's slot 4, `__do_catch`, takes its own type alone.
+
+The four constructs:
+- **catch:** an invoke whose callee returns, then one that throws, into a landing pad whose first clause misses and whose
+  second takes it; phis on both edges, and the selector against `llvm.eh.typeid.for`.
+- **cleanup:** a cleanup with a catch clause that misses (selector 0), then resume of a value rebuilt by insertvalue (clang's
+  shape).
+- **nested:** a plain call's dummy return (0, not the callee's 99), a landing pad that does not take the exception passing it
+  on, and an invoke inside a handler caught by a second landing pad.
+- **rethrow:** `catch (...)`, `__cxa_rethrow` invoked into a cleanup pad that ends the catch and resumes.
+
+How they are run and judged:
+- `llvm-direct` runs each on ci, on CR3's evaluator and by the composed path. Each run's status is 0, its error output empty,
+  and its output its header's lines.
+- The base, e5d00a606, refuses all four (`direct/unwind`: a personality).
+- **The controls** (`DIRECT_EH_MUTANT`, the emitter's `*eh-mutant*`, 820-eh-5), each run on ci and the evaluator, each
+  required to fail:
+  - `no-flag-test` (no test after a call; an invoke always takes its normal edge) on catch and nested: status 132, the
+    `unreachable` after the thrower reached;
+  - `drop-cleanup` (a landing pad's cleanup clause dropped) on cleanup and rethrow: the cleanup's line is missing.
+
+**The 13 that unwind.** Emitted, their units judged and their bars checked (`bin/core-kernel llvm --only` the 13, the VM,
+one thread): 12 `unit`, each unit judged byte for byte (62,589 operations in all; cpp.runtime.hello's 22,113 the largest, 21
+s) and each bar byte for byte against the composed path's fragment; 62 s. Beside them, at the fragment level, cstruct passed
+13 of 13 and the fragment units 13 of 13, as in §13.9. cpp.runtime.library is refused `direct/intrinsic`: `llvm.frexp` and `llvm.is.fpclass` on float, double and x86_fp80. These
+are intrinsics outside Q4 (a) that the lowering has and the emitter does not yet (820-eh-7). It stays on the composed path.
+Their runs are the main host's (`--linked`).
+
+**Nothing else moved.** Proved by the emission alone (`emit-module` over all 562 of llvmi's modules, the base's emitter loaded
+in the same process against this branch's): the 549 modules that do not unwind emit the same fragment, printed form for printed
+form (their items' command texts included), and the 25 refusals keep their classes. The 13 now emit (12) or are refused by
+their class (1). So no C-pack fragment moves, and §13.8's and §13.9's runs and bars stand.
+
+**Decisions** (built as recommended; for the user, not ruled):
+- **820-eh-1. Where the protocol is emitted.** (a) Only in a module that unwinds. (b) In every module, as the lowering writes
+  it: a test after every call that may unwind, which would move every C module's fragment and 668-direct-2's ruling. Built:
+  (a). A module that does not unwind never raises the flag, so its tests are never taken.
+- **820-eh-2. The layer of a module that unwinds.** (a) eh.c.ae's fragment, linked whole in place of none.c.ae when the module
+  links without C++'s runtime; C++'s runtime's own copy when it links with it. (b) eh.c.ae for every module. Built: (a).
+- **820-eh-3. A module that names C++'s runtime, with no runtime.** (a) `unit`: its unit is judged and its bar checked, and
+  it is counted, not linked. (b) Linked anyway with the names undefined, so its run fails at the first call. Built: (a).
+- **820-eh-4. The fixtures' runtime.** (a) Each fixture carries a small Itanium ABI in IR, so the protocol runs on the VM
+  with eh.c.ae and musl alone. (b) Fixtures linked with C++'s lowered runtime only (the main host's). Built: (a).
+- **820-eh-5. The controls' mutants.** (a) A dynamic var of the emitter (`*eh-mutant*`), bound by the verb from
+  `DIRECT_EH_MUTANT` and never by a check that records. (b) The emitted text edited after emission. Built: (a), because the
+  mutant is the rule's own code path.
+- **820-eh-6. A program linked with C++'s runtime past `DIRECT_MAX_NODES`.** (a) It passes with its node program: ci's run
+  only, CR2's judge and the evaluator's run not taken, named in its reason. (b) It is `heavy` and not run, as a C program
+  past the cap is. Built: (a), so that every linked module has a run.
+- **820-eh-7. cpp.runtime.library's intrinsics.** (a) Refused by their class, the module left on the composed path. (b)
+  `llvm.frexp` and `llvm.is.fpclass` emitted (the latter on x86_fp80 by q80's bits). Built: (a); (b) is the direct emission's
+  next intrinsics, outside Q4 (a).
+
+**For the main host:**
+- `bin/core-kernel llvm` over all corpora;
+- `bin/core-kernel llvm --linked RTLIB`, with C++'s lowered runtime: the 13's composed fragments linked, and the direct
+  emission's 12 linked and run;
+- `llvm-direct` over the C pack's 162 (their fragments unchanged);
+- the 39 ee and tx modules' runs.
