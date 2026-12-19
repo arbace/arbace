@@ -4942,6 +4942,43 @@ cr10-error-records-815-1219 from 54c312c85; the VM, stage 0, 4 cores; logs in th
     torture-compile every 8th (224), status 1 both: limits-externdecl.c past the attachment's deadline (120 s) both times, as
     before 815, and after, the new failure only, `UNRECORDED ERROR torture-compile/limits-structnest.c` (the finding above)
     (04:41:40-04:46:26, 04:53:03-04:57:57). The whole lists both ways are the main host's.
+- **Go's linux-errtest** (`go:linux-errtest`; 790's review had left it `:unchecked`, its error forms judged by equality only):
+  the record is test/repr/go/linux-errtest-rejects.edn, new, [KEY TEXT] for each of the 73 programs go/parser rejects, TEXT gc's
+  syntax errors as the read gives them (`(go/error :syntax TEXT)`), written from a read of every program on stage 0
+  (05:03:11-05:04:25: 659 programs, 73 rejected). Each row is justified by the program's own header (`// errorcheck`, 71;
+  `// errorcheck -d=panic`, 2: the test expects gc to reject it) and by native-check's record of gc's own rejection with the same
+  errors (test/repr/go/native-check-results.edn, `:rejected 73 :rejected-agree 73`); `go-error-records` refuses the record when
+  its count is not both. A rejection passes when it is `(go/error :syntax TEXT)` with its row's TEXT. `:unchecked` is gone.
+  - The control `go error records` now reads semi1.go under linux-errtest/syntax/semi1.go (its record's) beside test/bad (no
+    record's): exactly test/bad fails by name, and the matcher refuses semi1.go's rejection with no text or another kind. With
+    54c312c85's Go entry (linux-errtest `:unchecked`, no row matching) the row is false.
+  - linux-errtest whole, local (both ways whole runs out of the 8 GiB limit on stage 0, at 54c312c85 as after: `fatal error:
+    out of memory` in a BigInteger division, 05:09:00-05:14:41 and 05:15:03-05:20:53), 54c312c85's check.ae against after: 659
+    programs (73 rejected, 64 thrown within their bound), status 0 both (05:22:17-05:23:37, 05:24:48-05:26:21); before "0 error
+    forms checked", after "73 error forms checked against the record, 0 not its". Both ways every 10th (66): 59 the same, 7
+    thrown alike, status 0 both (05:23:37-05:24:48, 05:26:21-05:27:45); after, 6 checked, 0 not its. No reader finding. The
+    whole both ways is the main host's (its memory).
+- **Python** (`python:`; corpora.edn's :rejected had no reader): the record is test/python/corpora.edn's `:rejected` rows,
+  [REL KIND MESSAGE], tools/pydump/corpus.py's record of CPython 3.14.10's ast.parse rejecting the file (KIND its exception's
+  class; `:type-comments` where only ast.parse(type_comments=True) rejects it, a SyntaxError), per corpus by REL. A rejection
+  passes when its form `(python/error KIND MESSAGE ...)` has the row's kind and message (a HelperError, the dumper's own
+  failure, never). A corpus with no row has the empty record.
+  - The control `python error records`: errors/bad.py (`def f(:`) fails by name both ways; the matcher takes
+    errors/future-braces.py's recorded rejection (`SyntaxError "not a chance"`) and refuses it as a HelperError, with another
+    message or none. With Python's entry removed the run passes and the row is false.
+  - errors, samples and synthetic (the checkout's, 226 files, 2 rejections) both ways, 54c312c85's check.ae against after: 226
+    the same, status 0 both (05:14:41-05:14:59, 05:20:53-05:21:12); after, "2 error forms checked against the record, 0 not
+    its". Left for the main host: stdlib, lib-test (its five rows, test_tarfile.py's the `:type-comments` one), language-core
+    and site-packages, whose trees are not on the VM (CPython's tarball is, not extracted: the user's 2026-12-07 ruling).
+- **The throwers** (asm, llvm, jvm: a rejection throws, both ways): their bound in test/core/attach-thrown.edn is none, 0, so a
+  thrown read already failed the run by count (`BOUND`); each now records none in `thrown-records`, so every thrown read also
+  fails by name (`UNRECORDED ID: no record of corpus ...`), as Rust's do. The controls `asm thrown records`, `llvm thrown
+  records` and `jvm thrown records`: a read of a file that is not there fails by name both ways; with the crop's entry removed
+  it fails by count only and the row is false.
+  - test/llvm's hw.list and probes.list both ways (482 modules), 54c312c85's check.ae against after: 477 the same, 5 thrown both
+    ways alike, status 1 both, `BOUND` for each of the five (05:14:59-05:15:03, 05:21:12-05:21:16); after, each also
+    `UNRECORDED` by name. The five are probes opt 23.1.5 rejects with the same first message (test/llvm/ref-opt23.edn,
+    `:verdict :invalid`): justified rejections that fail by count since 787c, for an LLVM record (below, left).
 
 ### 17.12 The attach layer out of the executables (queue 807)
 

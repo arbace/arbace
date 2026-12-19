@@ -1054,6 +1054,31 @@
                  "both" [["UNRECORDED ERROR torture-execute/bad.c" "no recorded rejection"]]
                  [mok (str "; 20020404-1.c's recorded rejection " (pr-str want) " its record's, not as a panic, with another message or none: " mok)])))
 
+(defn- py-error-row
+  "python error records (queue 815): errors/bad.py (a file ast.parse rejects, no record's) fails by name both ways; the matcher
+  takes errors/future-braces.py's recorded rejection (test/python/corpora.edn's :rejected) and refuses it as the dumper's own
+  failure (HelperError), with another message or none."
+  [^String root]
+  (let [f (str root "/.tmp/attach-check/py-bad/bad.py")
+        _ (write-bytes f (.getBytes "def f(:\n    pass\n" "UTF-8"))
+        er (error-records :python) rec (when er ((:records er) root))
+        want (get-in rec ["errors" "future-braces.py"])
+        e (list 'python/error 'SyntaxError "not a chance" :pos [1 1 1 1])
+        un #(when er (error-unrecorded er rec "errors" "future-braces.py" %))
+        mok (boolean (and want (nil? (un e)) (some? (un (list 'python/error 'HelperError "not a chance")))
+                          (some? (un (list 'python/error 'SyntaxError "x"))) (some? (un (list 'python/error 'SyntaxError nil)))))]
+    (records-row root :python [{:id "errors/bad.py" :corpus "errors" :args {:path f :main "bad.py" :full true}}]
+                 "both" [["UNRECORDED ERROR errors/bad.py" "no recorded rejection"]]
+                 [mok (str "; future-braces.py's recorded rejection " (pr-str want) " its record's, not as a HelperError, with another message or none: " mok)])))
+
+(defn- thrown-row
+  "CROP thrown records (queue 815): a read of a file that is not there, CROP/missing (it throws both ways), fails by name, UNRECORDED
+  (the crop's thrown-records: none recorded), not only over its bound."
+  [^String root crop args]
+  (let [[nm ok d] (records-row root crop [{:id (str (name crop) "/missing") :corpus (name crop) :args args}] "both"
+                               [[(str "UNRECORDED " (name crop) "/missing") "no record"]] [true ""])]
+    [(str (name crop) " thrown records") ok d]))
+
 (defn- go-rows
   "Go's own controls (queue 789): the request's keys seen crossing the pipe, each in process and attached: :goos and :goarch
   (container/list's go/package :config linux and arm64), :full (utf8's and helloworld.go's go/package :positions :full, and
@@ -1097,7 +1122,9 @@
            full-ok "; :with cmplxdivide.go's two files both ways: " with-ok
            "; :dir codegen/fuse.go's forms from GOROOT/test, from its own directory thrown, both ways: " dir-ok "; assign.go's :checker-errors both ways: " err-ok "; semi1.go a go/error in gc's words both ways: " syn-ok
            "; unicode/... refused as a pattern both ways: " pat-ok "; :gooss, a key the read does not take, refused both ways: " key-ok)]
-     (error-records-row root :go "test" "linux-errtest" (some #(when (some-> (:path %) (str/ends-with? "/semi1.go")) %) args))
+     ;; (queue 815: linux-errtest recorded, semi1.go its record's)
+     (let [semi1 (some #(when (some-> (:path %) (str/ends-with? "/semi1.go")) %) args)]
+       (error-records-row root :go "test" "linux-errtest" semi1 ["syntax/semi1.go" (dissoc semi1 :value)]))
      ["go tree" (every? (comp nil? second) tree)
       (str "the samples' Go tree " g ": " (str/join "; " (for [[pin w] tree] (str pin " " (or w "its pin's")))))]]))
 
@@ -1216,6 +1243,10 @@
       (when (= crop :ocaml) (ocaml-rows args local rem))
       (when (= crop :go) (go-rows root args local rem))
       (when (= crop :wasm) [(wasm-error-row root)])
+      (when (= crop :python) [(py-error-row root)])
+      (when (= crop :asm) [(thrown-row root :asm {:path (str root "/.tmp/attach-check/missing.s") :arch "riscv64" :full true})])
+      (when (= crop :llvm) [(thrown-row root :llvm {:path (str root "/.tmp/attach-check/missing.ll") :full true})])
+      (when (= crop :jvm) [(thrown-row root :jvm {:path (str root "/.tmp/attach-check/missing.class")})])
       (when (= crop :rust) (rust-rows root args local rem)))))
 
 (defn check [^String root]
@@ -1748,17 +1779,27 @@
    ;; Rust's (queue 790): repr/rust records no read of these corpora that throws (test/rust/roundtrip-CORPUS-known.edn lists
    ;; the tree and interface levels' differences of files read, none a conversion that fails; a file rustc's parser rejects is an
    ;; error form, a value: test/rust/roundtrip-rejects.edn), so every thrown read fails by name
-   :rust (fn [_] (into {} (for [c ["rustc-1.99.1" "rustc-1.99.1-library" "rustc-1.99.1-compiler" "crates-2026-10-18" "rustc-1.99.1-ui"]] [c {}])))})
+   :rust (fn [_] (into {} (for [c ["rustc-1.99.1" "rustc-1.99.1-library" "rustc-1.99.1-compiler" "crates-2026-10-18" "rustc-1.99.1-ui"]] [c {}])))
+   ;; queue 815: the crops whose rejections throw (asm, llvm, jvm) record none, so every thrown read fails by name (its corpus
+   ;; has no record), as their bound of 0 already fails it by count
+   :asm (fn [_] {}) :llvm (fn [_] {}) :jvm (fn [_] {})})
 
 (defn- go-error-records
   "The reads Go's corpora may find rejected, an error form (queue 790's review, M1, Go's): test/repr/go/native-check-results.edn
-  counts the files go/parser rejects per corpus (:rejected) but names none of them, so a corpus whose count is 0 (std's amd64,
-  test's test) has the record {} (every error form fails by name), and one whose count is not (linux-errtest's 73) is :unchecked
-  (its error forms judged by equality both ways only, as before)."
+  counts the files go/parser rejects per corpus (:rejected, with :rejected-agree those whose errors are gc's own) but names none
+  of them, so a corpus whose count is 0 (std's amd64, test's test) has the record {} (every error form fails by name), and
+  linux-errtest's 73 are named by test/repr/go/linux-errtest-rejects.edn (queue 815: KEY -> gc's syntax errors, each program an
+  errorcheck test), whose count must be native-check's :rejected and :rejected-agree (else refused: the two records disagree)."
   [^String root]
-  (let [n (into {} (for [c (:corpora (read-string (slurp (str root "/test/repr/go/native-check-results.edn"))))] [(:corpus c) (:rejected c)]))]
-    (into {} (for [[id nc] [["std" "amd64"] ["test" "test"] ["linux-errtest" "linux-errtest"]]]
-               [id (if (= 0 (get n nc)) {} :unchecked)]))))
+  (let [cs (into {} (for [c (:corpora (read-string (slurp (str root "/test/repr/go/native-check-results.edn"))))] [(:corpus c) c]))
+        rows (read-string (slurp (str root "/test/repr/go/linux-errtest-rejects.edn")))
+        le (get cs "linux-errtest")]
+    (when-not (= (count rows) (count (into {} rows)) (:rejected le) (:rejected-agree le))
+      (throw (ex-info (str "go error records: test/repr/go/linux-errtest-rejects.edn names " (count rows) " rejections, native-check "
+                           (:rejected le) " (" (:rejected-agree le) " gc's own)") {})))
+    (into {"linux-errtest" (into {} rows)}
+          (for [[id nc] [["std" "amd64"] ["test" "test"]]]
+            [id (if (= 0 (:rejected (get cs nc))) {} :unchecked)]))))
 
 (def ^:private rust-corpora ["rustc-1.99.1" "rustc-1.99.1-library" "rustc-1.99.1-compiler" "crates-2026-10-18" "rustc-1.99.1-ui"])
 
@@ -1911,6 +1952,23 @@
      (cond (:error v) [[k (cond-> {:detail (first (:error v))} (:class v) (assoc :class (:class v)))]]
           (:refused v) [[k {:refused (:refused v) :detail (:message v)}]]))))
 
+(defn- py-error-records
+  "The files Python's corpora hold that CPython 3.14's own parser rejects (queue 815): test/python/corpora.edn's :rejected rows
+  (tools/pydump/corpus.py's, ast.parse's rejection: [REL KIND MESSAGE], KIND its exception's class, or :type-comments where only
+  ast.parse(type_comments=True) rejects it, a SyntaxError), per corpus by REL (an item's id CORPUS/REL): {:kind K :msg M}. A
+  corpus with none has the empty record."
+  [^String root]
+  (into {} (for [c (:corpora (read-string (slurp (str root "/test/python/corpora.edn"))))]
+             [(name (:id c)) (into {} (for [[f k m] (:rejected c)]
+                                        [f {:kind (if (= :type-comments k) "SyntaxError" (str k)) :msg m}]))])))
+
+(defn- py-error-match
+  "Whether Python's error form E, (python/error KIND MESSAGE :pos [...]), is its record's WANT (queue 815): its kind and message
+  the record's, a string (a HelperError, the dumper's own failure, never)."
+  [want e]
+  (boolean (and (seq? e) (= 'python/error (first e)) (string? (nth e 2 nil))
+                (= (:kind want) (str (second e))) (= (:msg want) (nth e 2)))))
+
 (def error-records
   "The crops whose corpora's error forms (a value {:error E}, a file the reader rejects) are checked one by one against a record
   (queue 790's review, M1: before, an error form was judged only by equality both ways, so the reader's own crash turned into an
@@ -1918,17 +1976,19 @@
   :match (fn [WANT E] true when E is WANT's rejection)}, an item's id CORPUS/KEY. An error form whose corpus has no row, whose
   KEY has none, or that its row does not match fails by name (UNRECORDED ERROR); a corpus :unchecked is judged by equality
   only. Rust's: rustc's diagnostic, its message and span (an error form with no diagnostic, the native reader's own failure,
-  never matches); Go's: none recorded by name (go-error-records). Since queue 815 a crop's :errors (fn [ITEM VALUE KEY] [[KEY E]
+  never matches); Go's: linux-errtest's, gc's syntax errors (go-error-records). Since queue 815 a crop's :errors (fn [ITEM VALUE KEY] [[KEY E]
   ...]) names the errors a value holds (by default its {:error E}): Wasm's each command's, C's {:error [...]} and {:refused ...};
   the records of Wasm, C, MLIR and Scheme are their own checks' (wasm-error-records, c-error-records, mlir-error-records,
   scheme-error-records)."
-  {:go {:records go-error-records :match (fn [_ _] false)}
+  {:go {:records go-error-records
+        :match (fn [want e] (boolean (and (seq? e) (= 'go/error (first e)) (= :syntax (second e)) (string? want) (= want (nth e 2 nil)))))}
    :wasm {:records wasm-error-records :errors wasm-command-errors :match wasm-error-match}
    :c {:records c-error-records :errors c-value-errors
        :match (fn [want e] (boolean (and (string? (:detail e)) (nil? (:refused e)) (not= :panic (:class e)) (= (:detail want) (:detail e)))))}
    :mlir {:records mlir-error-records
           :match (fn [want e] (boolean (and (map? e) (string? (:msg e)) (= want (select-keys e [:line :col :msg])))))}
    :scheme {:records scheme-error-records :errors scheme-value-errors :match scheme-error-match}
+   :python {:records py-error-records :match py-error-match}
    :rust {:records rust-error-records
           :match (fn [want e]
                    (boolean (and (seq? e) (= 'rs/error (first e)) (map? (nth e 2 nil))
