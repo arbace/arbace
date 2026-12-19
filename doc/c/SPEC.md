@@ -1441,6 +1441,35 @@ ABI has it, musl read in the same configuration; x87's `fsqrt` and `fpatan` temp
 the wide integer conversions; float and double arithmetic raises FE_INVALID for a NaN result of an invalid operation or a
 signaling operand, nothing else (no FE_INEXACT, FE_OVERFLOW, and round to nearest only, for the hardware formats).
 
+**Constant expressions of the wide types fold in their own format** (queue 836, after-tag 58 and its addendum). gcc folds a
+`long double` constant expression in x87's format (real.cc at XFmode, at -O0 as at -O2); ci's checker folded it through a
+double, so `1.0L / 3` was the double 1/3 widened (its low 11 significand bits 0), `(long double)18446744073709551615ULL - 1`
+was 2^64 (gcc 2^64 - 2) and `0x1p-16440L * 2` was 0 (gcc the denormal 2^-16439). The checker's result keeps the exact value
+(`:ld`, a BigDecimal on the format's grid) beside its double (`:v`, the nearest) through `+ - * /` (rounded once, half to
+even, the quotient from the integers' ratio, denormals at the quantum 2^-16445, past the range an infinity), unary `-`, `?:`
+(either form), the comma, `__builtin_assoc_barrier`, `_Generic` (the chosen operand's result) and a constexpr object's uses;
+a comparison takes the exact values (an infinity beyond every finite value, a NaN unordered); a conversion from one, cast or
+implicit in `?:` or a constexpr object, rounds the exact value once (to `float`, `double`, `_Float16`, `__bf16`: not through
+the double; to an integer truncated, as before for a double; to `bool` 1 unless 0); `!`, `&&`, `||` and `?:`'s condition take
+its truth from the exact value (a denormal below double's range is true); `__builtin_isinfl`, `isnanl` and `finitel` of one
+are finite (`1e4000L`'s double is infinite). The builder takes `:ld` as before (const-node's q80 and q128 constants), so the
+static, automatic and constexpr objects and every folded use carry the 64 (113) bits. Not folded at the format, as before:
+complex `long double` arithmetic (its parts through double), a conversion to a decimal type, `__builtin_fabsl` and
+`copysignl` (built as run-time operations on the exact constant), and a NaN's or an infinity's arithmetic (the double's,
+which agrees). ci-run's ldouble-fold.c holds the cases, each against its bits derived from the format and against the same
+operation at run time on volatile operands. Two choices, built as recommended, **not ruled**:
+
+> **Q836-D1. Where the exact value lives.** (a) Beside the double: `:ld` on every result of a wide type, `:v` its nearest double
+> for the readers of doubles, the readers of truth, comparison and conversion taught `:ld`; built. (b) `:v` itself a BigDecimal
+> for the wide types, every reader of `:v` (the builder, the annotations, the constexpr rules, c2r's `:value`) taught it.
+> **Recommendation: (a)**: the checker had `:ld` already for literals and casts (CS235, review 110), and (b) changes every
+> consumer of `:value` at once.
+
+> **Q836-D2. `_Float128` and `_Float64x` too.** (a) Every kind of `wide-formats` folds in its format: `long double` and
+> `_Float64x` at x87's 64 bits, `_Float128` at binary128's 113 (`1.0F128 / 3` is 0x3ffd5555...5555); built. (b) `long double`
+> alone, `_Float128` still through double. **Recommendation: (a)**: gcc folds `_Float128` in its format too, and the
+> code is one path.
+
 ## 15. Coverage
 
 These tables check the spec against cc's productions (what the port parses) and N3220's syntax summary.
