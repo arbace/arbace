@@ -307,24 +307,35 @@
     (when *full* (set-node! ["" :q (subs s i (+ i len)) (got)]))
     (list sym d)))
 
+(def max-nest
+  "The nesting bound (queue 829, after-tag 39; doc/VENDOR-NOTES.md, hand change 40): a datum nested deeper is refused,
+  :nest-limit, where the compiled reader recursed until Go's fatal stack overflow (a list about 92,000 deep on stage 0)."
+  10000)
+
 (defn- read-datum
   "The datum at the state's position, the position after it left in the state; in :full mode its layer node in
-  *full*'s :out."
+  *full*'s :out. The state's slot 3 counts the data being read around it (max-nest)."
   [^String s ^longs st mode in-comment]
-  (if-let [full *full*]
-    (let [p0 (aget st 0)
-          _ (skip-atmosphere s st mode)
-          pre (atm-text s p0 st)
-          i (aget st 0)
-          _ (vreset! (:out full) ::none)
-          form (read-datum* s st mode in-comment)
-          o (got)]
-      (set-node! (if (identical? o ::none)
-                   (let [raw (subs s i (aget st 0))]
-                     [pre (when-not (= raw ((:canon full) form)) raw)])
-                   (with-pre pre o)))
-      form)
-    (read-datum* s st mode in-comment)))
+  (let [d (inc (aget st 3))]
+    (when (> d (long max-nest))
+      (fail :nest-limit (str "datum nested " d " deep, past the reader's bound max-nest (" max-nest ")") (aget st 0)))
+    (aset st 3 d)
+    (let [form (if-let [full *full*]
+                 (let [p0 (aget st 0)
+                       _ (skip-atmosphere s st mode)
+                       pre (atm-text s p0 st)
+                       i (aget st 0)
+                       _ (vreset! (:out full) ::none)
+                       form (read-datum* s st mode in-comment)
+                       o (got)]
+                   (set-node! (if (identical? o ::none)
+                                (let [raw (subs s i (aget st 0))]
+                                  [pre (when-not (= raw ((:canon full) form)) raw)])
+                                (with-pre pre o)))
+                   form)
+                 (read-datum* s st mode in-comment))]
+      (aset st 3 (dec d))
+      form)))
 
 (defn- read-datum*
   "The datum at the state's position (after the atmosphere is skipped here), the position after it left in the
@@ -421,7 +432,7 @@
   :end text} (the nodes of *full*'s description, one a datum, and the text after the last datum, which holds
   what follows an error), data and text then rebuilt by arbace.repr.scheme.full."
   [^String s opts]
-  (let [st (long-array [0 0 (if (= (:mode opts :r6rs) :r6rs) 1 0)])
+  (let [st (long-array [0 0 (if (= (:mode opts :r6rs) :r6rs) 1 0) 0])
         mode (:mode opts :r6rs)
         off (offsets s)
         n (.length s)

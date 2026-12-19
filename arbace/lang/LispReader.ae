@@ -206,6 +206,31 @@
                      (LispReader/ensurePending pendingForms)
                      (cast Resolver (.deref RT/READER_RESOLVER))))
 
+  ;; queue 829 (after-tag 39; doc/VENDOR-NOTES.md, hand change 40): the nesting bound. Each macro reader read
+  ;; dispatches to (a list, vector, map or set, a quote, a meta, a #) nests one level; past MAX_NEST levels on one
+  ;; thread the reader refuses with an ExceptionInfo naming the depth and the bound, where it recursed until Go's
+  ;; stack overflow, which is fatal (exit 2; J2G-SPEC §10.5). EdnReader counts its own levels against the same bound.
+  (field ^:public ^:static ^:final ^int MAX_NEST 100000)
+
+  (field ^:static ^:final ^ThreadLocal NEST (ThreadLocal.))
+
+  (method ^:public ^:static nestError ^RuntimeException [^int depth]
+    (ExceptionInfo. (java-str "Reading nests " depth " deep, past the reader's bound MAX_NEST (" MAX_NEST ")")
+                    (^[Object/1] RT/map (Keyword/intern nil "depth") depth
+                                        (Keyword/intern nil "max-nest") MAX_NEST)))
+
+  ;; macroFn's form, one level deeper (the thread's count in NEST: an int/1)
+  (method ^:private ^:static nested [^IFn macroFn ^PushbackReader r ^char ch opts pendingForms]
+    (let [^:mutable ^int/1 n (cast int/1 (.get NEST))]
+      (when (nil? n)
+        (set! n (new int/1 1))
+        (.set NEST n))
+      (let [d (aget n 0)]
+        (when (>= d MAX_NEST) (throw (LispReader/nestError (unchecked-inc-int d))))
+        (aset n 0 (unchecked-inc-int d))
+        (try (.invoke macroFn r ch opts pendingForms)
+             (finally (aset n 0 d))))))
+
   (method ^:private ^:static ensurePending [pendingForms]
     (if (nil? pendingForms) (LinkedList.) pendingForms))
 
@@ -240,7 +265,7 @@
             (let [n (LispReader/readNumber r (unchecked-char ch))] (return n)))
           (let [macroFn (LispReader/getMacro ch)]
             (when (some? macroFn)
-              (let [ret (.invoke macroFn r (unchecked-char ch) opts pendingForms)]
+              (let [ret (LispReader/nested macroFn r (unchecked-char ch) opts pendingForms)]
                 (when (identical? ret r) (continue))
                 (return ret)))
             (when (or (== ch \+) (== ch \-))

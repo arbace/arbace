@@ -1201,6 +1201,45 @@ step 4 (2026-10-07); the others came with later work, as each says:
     up to 32 elements) and `cons`, `asTransient` and `pop` treat `EMPTY_NODE` as they treat the copy; no behaviour
     changes.
 
+40. **A nesting bound in the readers** (2026-12-19, queue 829, after-tag 39; branch `reader-bounds-829-1219`). Upstream's
+    `LispReader` and `EdnReader` recurse once a nesting level, as on the JVM, where a deep text ends in a
+    `StackOverflowError`; compiled into Go a goroutine's stack overflow is fatal (exit 2, nothing to catch; doc/go/J2G-SPEC.md
+    §10.5), so `read-string` of a list 1,000,000 deep ended the process, the loader's and any REPL's fed such a text.
+    `arbace/lang/LispReader.ae`: each macro reader `read` dispatches to (a list, vector, map or set, a quote, a deref, a
+    meta, a `#` dispatch, a comment) is one level, counted per thread (`LispReader.NEST`, a `ThreadLocal` holding an
+    `int[1]`, restored in a `finally`); past `LispReader/MAX_NEST` (100,000) levels the reader throws
+    `LispReader/nestError`'s `ExceptionInfo`, "Reading nests 100001 deep, past the reader's bound MAX_NEST (100000)",
+    its data `{:depth 100001 :max-nest 100000}` (with a `LineNumberingPushbackReader`, the loader's, wrapped as every
+    reader error in a `ReaderException` with the line and column). `arbace/lang/EdnReader.ae`: the same count at its
+    two dispatch sites (`read` and `readDelimitedList`, which dispatches to the collection readers without `read`),
+    against the same bound and error. A text nested at most 100,000 deep reads as before; the round trip holds
+    (printed back byte for byte at the bound).
+    - **The value** (the user's to rule; this is the recommendation). The deepest form the repository holds nests 499
+      (`tamago/goroot/go/crypto/internal/fips140/nistec/fiat/p521_fiat64.ae`; next `jdk/forms/jdk/internal/util/regex/IndicConjunctBreak.ae`,
+      461), the deepest the stores of `.tmp` hold that the tools read 3,706 (GHC's STG dump of
+      `haskell-stg-progs/synthetic/primops-word` in the oracle packs; Cabal-syntax's 1,506); measured over every tracked
+      `.ae`, `.edn`, `.clj`, `.cljc`, `.cljs`, `.row` and `.meta` file (19,027) and every `.ae`, `.edn`, `.clj` and
+      `.cljc` file of the main checkout's `.tmp/shared`, `oracle-packs`, `ci-aot-lib`, `ci-musl`, `mine-wf`,
+      `mlir-oracle` and `go-whim` (12,673) by a lexer counting the reader's levels as above (brackets and the prefix
+      readers, strings, comments and characters skipped). Stage 0's compiled reader (the seed's, no bound) dies at about
+      500,000 nested lists, 450,000 metas or sets, 400,000 namespaced maps, 320,000 `#?(` conditionals and 205,000
+      `#?@(... [` splices (410,000 levels), the stack's 1 GB limit; `EdnReader` at 1 to 3 million. 100,000 is 27 times
+      the deepest text read and 3.2 times below the costliest path's fatal depth (the conditional).
+      Alternatives: 10,000 (the evaluator's `MAX_DEPTH`, the Scheme reader's bound below; only 2.7 times GHC's deepest
+      dump, which grows with a program's size); a bound on the stack itself, as `arbace.repr.rust.stack`
+      reads past a red zone on a new thread: compiled code has no measure of its Go stack (`ensure-sufficient-stack`
+      reads the evaluator's count of evaluated calls, which a compiled reader does not make), and a reader that grows
+      past the stack reads a 1,000,000-deep text into a form that every recursive consumer after it (the printer, the
+      compiler, `=` and `hash`) overflows on again, fatally; a bound refuses it at the door, one `ThreadLocal` read a
+      level.
+    - **repr/scheme's reader** (`arbace/repr/scheme/read.ae`, compiled into the executable since W2): the same failure
+      at about 92,000 nested lists (its `read-all`, attach's in-process `read-local`); `max-nest` (10,000: the corpora's
+      deepest text nests 49 deep), counted in `read-datum`'s state slot 3, refuses past it with the class `:nest-limit`
+      (doc/scheme/SPEC.md §8, an Arbace refusal with no class of Chez's).
+    - **The survey** of every in-process recursive reader and printer, and whether each has a bound today:
+
+SURVEY-TABLE
+
 ## Dialect divergences
 
 Where Arbace behaves differently from upstream Clojure on purpose, beyond the renaming
@@ -1213,6 +1252,9 @@ the runtime-visible renames are listed once, as repr/clojure's mechanical part.
   `arbace-for-java-26` from v4, hand change 17): Arbace reduces it, seeded with the first item;
   upstream throws `ClassCastException` by design, or, for `eduction`, works or throws depending
   on the JVM's class archive (CLJ-2656).
+- **A text nested past 100,000 levels** (hand change 40): `read`, `read-string` and `arbace.edn`'s readers refuse it
+  with an `ExceptionInfo` naming the depth and the bound (`{:depth 100001 :max-nest 100000}`); upstream reads it while
+  the thread's stack lasts, then throws `StackOverflowError`.
 - **A multimethod's ambiguity message** (hand change 14) names two classes in the order of
   their names, not of the method table.
 - **`bean`** (hand change 15) ignores explicit `BeanInfo` classes: for `javax.swing.JLabel` it

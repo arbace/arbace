@@ -1,0 +1,64 @@
+;; The readers' nesting bound (doc/VENDOR-NOTES.md, hand change 40; queue 829, after-tag 39): run by bin/arbace-go's
+;; smoke test on the built executable. A text nested to LispReader/MAX_NEST reads, and prints back byte for byte; one
+;; level more is refused by name (an ExceptionInfo whose data names the depth and the bound), by read-string and by
+;; arbace.edn's reader; a list 1,000,000 deep is refused the same way and the process goes on (an executable without
+;; the bound ends here with Go's fatal stack overflow, exit 2). The last line: "reader-nest: N passed, M failed".
+
+(require 'arbace.edn)
+
+(def bound arbace.lang.LispReader/MAX_NEST)
+
+(defn- nest [n open close inner] (str (apply str (repeat n open)) inner (apply str (repeat n close))))
+
+;; each shape's text n levels deep: one macro reader a level
+(def shapes
+  {:list   (fn [n] (nest n "(" ")" ""))
+   :vector (fn [n] (nest n "[" "]" "x"))
+   :map    (fn [n] (nest n "{:a " "}" "1"))
+   :set    (fn [n] (nest n "#{" "}" ""))
+   :quote  (fn [n] (nest n "'" "" "x"))
+   :meta   (fn [n] (nest n "^:a " "" "x"))
+   :cond   (fn [n] (nest n "#?(:clj " ")" "1"))})
+
+(def readers
+  {:read-string [(fn [s] (read-string {:read-cond :allow} s)) (keys shapes)]
+   :edn         [(fn [s] (arbace.edn/read-string s)) [:list :vector :map :set]]})
+
+(def passed (atom 0))
+(def failed (atom 0))
+
+(defn- check [ok what]
+  (swap! (if ok passed failed) inc)
+  (when-not ok (println "FAIL" what)))
+
+(defn- attempt [rd s]
+  (try [:read (rd s)] (catch Throwable t [:refused t])))
+
+(defn- refused-by-name? [[st t] depth]
+  (and (= st :refused)
+       (= {:depth depth :max-nest bound} (ex-data t))
+       (.contains (str (.getMessage ^Throwable t)) (str "MAX_NEST (" bound ")"))))
+
+(doseq [[rname [rd ks]] (sort readers)
+        k (sort ks)
+        :let [f (shapes k)]]
+  (check (= :read (first (attempt rd (f bound)))) [rname k "reads at the bound"])
+  (check (refused-by-name? (attempt rd (f (inc bound))) (inc bound)) [rname k "refused by name one level past"]))
+
+(doseq [k [:list :vector :map :set]
+        :let [s ((shapes k) bound) [st v] (attempt read-string s)]]
+  (check (and (= st :read) (= s (pr-str v))) [k "printed back byte for byte at the bound"]))
+
+(doseq [[rname [rd _]] (sort readers)]
+  (check (refused-by-name? (attempt rd ((shapes :list) 1000000)) (inc bound)) [rname "1,000,000 deep refused by name"]))
+
+;; the loader's reader: the refusal in a ReaderException with its line
+(let [r (arbace.lang.LineNumberingPushbackReader. (java.io.StringReader. (str "\n\n" ((shapes :list) (inc bound)))))
+      t (try (read r) nil (catch Throwable t t))]
+  (check (and (instance? arbace.lang.LispReader$ReaderException t) (= 3 (:arbace.error/line (ex-data t)))
+              (= {:depth (inc bound) :max-nest bound} (ex-data (.getCause ^Throwable t))))
+         ["the loader's reader: a ReaderException at line 3"]))
+
+(check (= :read (first (attempt read-string ((shapes :list) bound)))) ["the bound's depth reads again after a refusal"])
+
+(println (str "reader-nest: " @passed " passed, " @failed " failed"))
