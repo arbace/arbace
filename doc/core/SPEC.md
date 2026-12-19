@@ -4111,13 +4111,135 @@ refused, where b136791a0's judge took it for the same). Its `.ae` writer
     5.5 GiB, and issue13559.go's constants need more beside.
   - The corpora in mode `:lines`.
 
+#### Rust (repr/rust's native reader through `dump-forms` and `read-dump`, queue 790)
+
+- **The entry** (CR10-R1): repr/rust is a crop's tool, evaluated from the checkout and embedded in no executable (it is in
+  `arbace_crop_paths`). `bin/repr-rust read` (`--reader native`, its default) runs two public functions, and attach rust calls
+  the same two, unchanged:
+  - `arbace.repr.rust.native/dump-forms`: the native reader (ports of rustc 1.99.1's lexer and parser, no rustc), a file's dump
+    as the helper's forms. `bin/repr-rust`'s dump verb writes them one a line, `pr-str`, from the file's directory, so the
+    dump's `:file` is the name rustc is given. attach rust calls it with the absolute path and sets the configuration's `:file`
+    to that name, as the dump verb's working directory would.
+  - `arbace.repr.rust/read-dump`: the converter of one dump file, which writes the forms file, reads it back and compares (its
+    `:misread`). attach rust writes the dump and the forms file into a temporary directory of its own, removed after.
+  - Nothing of repr/rust is private to this path and nothing in repr/rust changed. The pin `tools/rsdump/RUSTC_VERSION` is read
+    as the dump verb reads it (KEY VALUE lines).
+  - **Proof:** `bin/repr-rust read -o DIR` of test/rust/sample's shapes.rs, constructs.rs, attrs.rs, space.rs and lowered.rs,
+    and `read --full` of shapes.rs and constructs.rs (02:39:23-02:39:27 UTC): each forms file read back
+    (`arbace.repr.rust.write/read-all`) equals `read-local`'s forms, metadata included (`*print-meta*`; 1095 to 30753
+    characters).
+- **The verbs** (`arbace.attach.rust`):
+  - `:read` reads one file: `{:path :dir :corpus :edition :expr :full :crate :crate-type :ns-root}`.
+    - `:dir` is the directory the file's name is relative to (the name rustc is given, every span's and the rs/file form's
+      `:path`), by default the file's own. A corpus's tree is its `:dir`.
+    - `:corpus` names a corpus of test/rust/ (test/rust/corpus-NAME.edn in the reader's checkout). Its crate that holds the
+      file gives the crate, crate type, kind, edition and namespace, as `bin/repr-rust read --corpus` converts it
+      (`arbace.repr.rust/crate-of`). Without it, `:crate` (default main), `:crate-type`, `:ns-root` and `:edition` (default
+      2024), as `bin/repr-rust read FILE.rs`. Both together are refused.
+    - `:expr` reads an expression file of include! (RR6); a corpus's `:include-expr-files` are so without it. `:full` is mode
+      `:full`.
+  - Its value is one of four:
+    - `{:forms FORMS}`, the forms file's forms read back;
+    - `{:error (rs/error MESSAGE {:message :code :span})}` when the native reader rejects the file: rustc's first error of the
+      parse, as the dump's `rsdump/error` and `rsdump/diagnostic` give it (the round trip's own verdict for such a file,
+      test/rust/roundtrip-rejects.edn);
+    - `{:misread DIFF}` when the forms file does not read back as the forms (read-dump's own check; a corpus run fails on it);
+    - a throw: a conversion that fails otherwise (`{:class :reader}`), or a request refused before any read (`{:class
+      :request}`): no `:path`, a path that is not a file (a directory: a whole tree is no request), a path not under `:dir`, a
+      corpus test/rust/ does not have, a file no crate of the corpus holds.
+  - `:print {:forms FORMS}` gives the file's Rust text: mode `:full`'s the original (`print-full`), mode `:lines`' the
+    printer's layout (`print-file`).
+- **CR10-A15 (a):** the forms are read back, so their maps are the reader's (the rs/file form's `:config`, attributes' maps, the
+  metadata). The judge's `.ae` text is the forms printed with their metadata, one form a line, after `rust-sorted`
+  (haskell-sorted's walk; CR10-R5). repr/rust's writer (`forms-text`) writes the converter's forms (Lits and comments), not forms
+  read back.
+- **The samples** (`attach check`'s Rust rows; Rust's alone, 02:41:46-02:41:56 UTC, every row passing): test/rust/sample's
+  - shapes.rs `:full` (sample 1: its forms hold doubles, 5, and a character, so the judge's controls change its value each of
+    their 6 ways, the double's sign among them, each refused) and `:lines`;
+  - constructs.rs `:full`, attrs.rs, edition2015.rs `:full` `:edition 2015`, behaviour.rs `:edition 2021`;
+  - lowered_table.rs with `:expr` (its forms, `:kind :include-expr`) and without (an error form in rustc's words);
+  - space.rs under a crate of its own (`:crate`, `:crate-type`), under a namespace root (`:ns-root`), and under its name
+    relative to test/rust (`:dir`, `:path "sample/space.rs"`);
+  - attrs.rs copied where rustc-1.99.1's corpus has core's root (`.tmp/attach-check/rust/corpus/core/src/lib.rs`, `:corpus`:
+    crate core, kind `:root`, the config's `:corpus`; the copy made by `crop-prepare`, the tree the checkout's own);
+  - bad.rs, an unclosed delimiter (`crop-prepare`'s): an `rs/error` both ways;
+  - refused both ways before any read: test/rust/sample (a directory), absent.rs, `:corpus "absent"`.
+
+  The rows: 16 samples the same both ways; `rust print` (11 printed both ways the same, the `:full` ones the original text);
+  `rust printed back` (4); `rust garbled-forms`; `rust judge controls` (6 of 6); `rust canon-removed` (10 of 16 refused);
+  `rust request keys` (each key above both ways, each clause failing when its sample gave no value). Every input is in the
+  checkout or made from it, so no row depends on a tree that may be missing. core-attach's inputs gain repr/rust's sources,
+  tools/rsdump/RUSTC_VERSION, test/rust/sample/ and the corpus file the `:corpus` sample names (not the `:rust` group: rsi, the
+  IR and LLVM's pins are not the reader's).
+- **The corpora** (`bin/core-kernel attach corpus rust rust:CORPUS[@ROOT],... both`, mode `:full`, stage 0, GOMAXPROCS=4):
+  test/rust/corpus-CORPUS.edn's files, each read with `:corpus` and `:dir` the tree, as `bin/repr-rust read --corpus` converts
+  them. Refused before any read (CR10-R4): a tree that is not a directory, a file of the corpus not there, and a selection
+  whose count, newline count or digest is not test/core/attach-corpora.edn's. The rows of rustc-1.99.1 and
+  rustc-1.99.1-library were measured from a fresh extraction of rust-src-1.99.1-r0.apk, its SHA-256 checked against
+  tools/rsdump/apks.sha256 first. rustc-1.99.1-compiler, crates-2026-10-18 and rustc-1.99.1-ui have no row: their pins (rustc-dev's
+  apk, the crate set, the UI suite's tarball) are not on this host, so a run of them is refused until the main host measures
+  them.
+
+| corpus | when (UTC) | reads | the same both ways (of them error forms) | thrown | in process | attached (the server's reader) | peak: server, client |
+|---|---|---:|---:|---:|---|---|---|
+| rustc-1.99.1, every 10th file | 02:43:33-02:46:22 | 108 | 108 (0) | 0 | 34.8 s, 3.1 a second | 64.8 s, 1.7 a second (35.1 s) | 1339, 1330 MiB |
+| rustc-1.99.1-library, every 10th file | 02:46:22-02:59:22 | 191 | 191 (0) | 0 | 173.6 s, 1.1 a second | 308.3 s, 0.6 a second (172.0 s) | 3600, 3343 MiB |
+
+  Attached takes about 1.8 times the in-process time: CR6 encodes mode `:full`'s metadata (every token's position). The
+  library's sample holds stdarch's generated intrinsics, whose files are the largest.
+  - **Thrown reads, by name** (789's review, M1, applied from the start): `thrown-records` has Rust's corpora, each with no
+    recorded failure. repr/rust records no read of them that throws: test/rust/roundtrip-CORPUS-known.edn lists the tree and
+    interface levels' differences of files read, none a conversion that fails, and a file rustc's parser rejects is an error
+    form, a value (test/rust/roundtrip-rejects.edn). So every thrown read fails by name, and the bounds in
+    test/core/attach-thrown.edn are 0.
+- **The controls (queue 790, 2026-12-19 UTC):**
+  - A server that drops `:edition`, `:expr`, `:full`, `:corpus`, `:dir`, `:crate`, `:crate-type` and `:ns-root` (an ARBACE_PATH
+    overlay of server.ae; Rust's rows, 02:42:21-02:42:29): samples 1, 3, 5, 6, 7, 9, 10, 13, 14 and 15 fail (`":full against
+    :lines"`, `"2021 against 2024"`, `"rs.attached.space against rs.main.space"`, `"rs.core against rs.main.lib"`, ...), and so
+    do `rust printed back` and `rust request keys` (every clause but bad.rs's).
+  - The trees, each refused before any read, status 1: rustc-1.99.1 with one line added to core/src/any.rs (its lines), the same
+    file with one byte changed and no line added (its digest), a tree that is not there, and rustc-1.99.1-ui at the library's
+    tree (its first file not there). The pinned tree lists rustc-1.99.1's and the library's 2976 files, status 0.
+  - A list of two reads that throw (a file not there, a directory): `UNRECORDED` both, `BOUND`, `NOTHING JUDGED`, status 1. A
+    list of one read that gives forms and one that throws: `UNRECORDED` and `BOUND`, status 1.
+  - `attach_copy rust DIR` (bin/lib/attach/program.bash's, sourced, unchanged): 16 files of `arbace_crop_paths` copied, each
+    under Rust's sources: the attach layer, the kernel and repr/rust's 11 namespaces. Not copied: arbace/repr/rust/parse/expr.ae,
+    pat.ae and item.ae, which parse.ae loads with `load` (not namespaces, which attach_copy follows). Rust is the first attached
+    crop with such files; whether `attach build rust` finds them (from ARBACE_PATH) is the main host's to see, and a fix, if any,
+    program.bash's.
+  - `attach_crop_ok` in program.bash does not list rust, so `bin/core-kernel attach build|path|program rust` refuse it: queue
+    813 changes that file, and its crop list gains rust with or after it (main's).
+- **The key** (CR10-R6): crop-sources' `:rust` is arbace/repr/rust.ae, arbace/repr/rust/ (the native reader's lexer, parser and
+  dump, the converter, the writer, the full layout, the printer), arbace/attach/rust.ae, tools/rsdump/RUSTC_VERSION (the rustc
+  the reader ports, the rs/file form's `:config`) and the five corpus files of test/rust/ (a `:corpus` read's crate, kind,
+  edition and namespace), with `server-sources`.
+  - A control on a copy of the sources (02:43 UTC): the copy's key equals the checkout's, and an edit moves it at each of
+    native.ae, parse/expr.ae, convert.ae, write.ae, rust.ae, attach/rust.ae, RUSTC_VERSION, corpus-rustc-1.99.1.edn and
+    server.ae. It stays at test/rust/roundtrip-rejects.edn (a record, not read), arbace/rust/check.ae (rsi's) and
+    arbace/string.ae.
+  - What the key does not cover: arbace.string, the language and the base's runtime, which every crop's forms rest on; the file
+    a read loads, a request's, data outside the checkout (a corpus's tree, at its row's digest).
+  - Rust's key at this tree: 42bcee2f61e145ece86f67119557852db5b34f53c19a026eb09dd262f462593b.
+- **The whole check** (`attach check`, 03:01:01-03:03:51 UTC): 191 judged, 0 failed (169 before; Rust's 22 rows). `bin/core-kernel
+  attach embedded` (to 03:04:57): PASS, 226 embedded namespaces, none a crop path (arbace/attach/rust.ae and repr/rust stay out
+  of the base).
+- **Owed, the main host's:**
+  - queue 813's program.bash with rust in `attach_crop_ok`, then `bin/heavy-lock bin/core-kernel attach build rust`; check that
+    the build finds parse/expr.ae, pat.ae and item.ae.
+  - `attach check` and the corpora against the compiled program (`ARBACE_ATTACH_RUST=$(bin/core-kernel attach path rust)`).
+  - The whole corpora both ways: `bin/core-kernel attach corpus rust rust:rustc-1.99.1 both 1` (about 28 minutes here, from
+    the sample's 166 s) and rustc-1.99.1-library (about 2.2 hours here, from 775 s), with rust-src extracted
+    (`bin/repr-rust src-take`); rustc-1.99.1-compiler, crates-2026-10-18 and rustc-1.99.1-ui after their rows in
+    test/core/attach-corpora.edn, measured from their pins.
+  - The corpora in mode `:lines`.
+
 #### Where 740 stops, and the readers after it
 
 Seven crops are attached (C, MLIR, Scheme, assembly, Wasm, LLVM, the JVM); C++ the eighth since queue 760 (§17.11's C++). The
 others, by what each needs:
 - **A native reader of a large front end, not yet tried:** Haskell's (arbace.repr.haskell's native reader; 1989 modules extracted
   on the VM; *attached by queue 787*, §17.11's Haskell), Python's (arbace.repr.python.parser; CPython 3.14.10's tarball here, not extracted; *attached by queue 786*, §17.11's Python), Rust's (arbace.repr.rust.native;
-  its crates here as packed crates), OCaml's (its native reader to be confirmed; the 5.5.0 tarball here; *attached by queue 788*,
+  its crates here as packed crates; *attached by queue 790*, §17.11's Rust), OCaml's (its native reader to be confirmed; the 5.5.0 tarball here; *attached by queue 788*,
   §17.11's OCaml). Each fits the design
   (Arbace's own reader, text in) but is evaluated on stage 0 at the front ends' rates (the Rust front's 81% in the evaluator,
   CRS19), so its slices are the next task's, each with its corpus extracted first.
@@ -4480,6 +4602,53 @@ leave an annotation missing, and the helper's conversion fails alike).
 (doc/go/GOI-SPEC.md), tamago/"), the vocabulary repr/go writes (tamago/goroot's forms are its conversions).
 - (a) **The same dialect, version 1**: no new entry (the table is append-only, and nothing new is meant).
 - (b) A new entry, `"go-repr-forms"`: a second name for one vocabulary.
+- *Recommended: (a).* Built.
+
+#### Decisions 790 adds (CR10-R1 onwards)
+
+**DECISION CR10-R1: how attach rust reaches repr/rust's reader.** `bin/repr-rust read` runs two public functions:
+`arbace.repr.rust.native/dump-forms` (the native reader's dump) and `arbace.repr.rust/read-dump` (the converter of a dump file,
+which writes the forms file and checks it reads back).
+- (a) **The same two, through files of its own**: the dump written as the dump verb writes it, read-dump into a temporary
+  directory, the forms file read back; nothing in repr/rust changes. The value is what `bin/repr-rust read` writes, byte for byte.
+- (b) A new public `read` in arbace.repr.rust returning forms (as 789's `annotate/read`): a change to repr/rust for an entry
+  its two functions already give.
+- (c) The converter's pieces (`convert-file`, `forms-text`, `with-comments`, `check`) called in memory: it duplicates
+  read-dump's configuration (crate-of, the namespace root, the source's lines), which would drift.
+- *Recommended: (a).* Built.
+
+**DECISION CR10-R2: the unit of a Rust read and its value.**
+- (a) **One file a request**, with its corpus's crate (`:corpus`, `:dir`) or a crate of its own, its value the forms file read
+  back; a file rustc's parser rejects an `rs/error` form with rustc's diagnostic; a misread a `:misread` value.
+- (b) A crate a request: a value of many files, with no per-file verdict, and a crate is not a unit of the reader.
+- *Recommended: (a).* Built.
+
+**DECISION CR10-R3: a conversion that fails.**
+- (a) **Thrown** (`{:class :reader}`), and checked by name against repr/rust's record (`thrown-records`): no read of the
+  corpora is recorded thrown, so each fails by name, bounds 0.
+- (b) A value: the reader's failure becomes a value a client might take for the file's.
+- *Recommended: (a).* Built.
+
+**DECISION CR10-R4: the identity of Rust's corpora.**
+- (a) **test/rust/corpus-CORPUS.edn's files and a row of test/core/attach-corpora.edn** (count, newlines, digest, measured from
+  the pin's extraction), checked before any read, as OCaml's (CR10-O2).
+- (b) The apk's or tarball's SHA-256 alone: the extracted tree is what is read, and the pin does not name it.
+- *Recommended: (a).* Built for rustc-1.99.1 and rustc-1.99.1-library; the other three rows owed by the main host.
+
+**DECISION CR10-R5: CR10-A15 (a) for Rust's `.ae` text.**
+- (a) **The judge's own text**: the forms printed with their metadata, one a line, of `rust-sorted`'s value (CR10-P3 (b)).
+- (b) repr/rust's writer (`forms-text`): it writes the converter's forms (Lits, comments), not forms read back.
+- *Recommended: (a).* Built.
+
+**DECISION CR10-R6: Rust's key.**
+- (a) **repr/rust's sources and what the reader reads from the checkout**: arbace/repr/rust.ae, arbace/repr/rust/,
+  arbace/attach/rust.ae, tools/rsdump/RUSTC_VERSION and the five corpus files of test/rust/, with `server-sources`.
+- (b) repr/rust's sources alone: a pin or corpus edit would change the forms (the `:config`, a crate) with the key unmoved.
+- *Recommended: (a).* Built.
+
+**DECISION CR10-R7: Rust's forms dialect.** test/core/dialects.edn had no Rust entry.
+- (a) **A new entry, `"rust-forms"`, version 1** (appended, as `"ocaml-forms"` was): the forms file repr/rust writes, read back.
+- (b) None: CR6 refuses a unit of a dialect it does not know.
 - *Recommended: (a).* Built.
 
 ### 17.12 The attach layer out of the executables (queue 807)

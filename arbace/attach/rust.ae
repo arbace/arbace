@@ -1,0 +1,107 @@
+(ns arbace.attach.rust
+  "CR10's Rust reader (doc/core/SPEC.md §17.11, queue 790): repr/rust's native reader through its public entries, the two that
+  bin/repr-rust read runs (--reader native, its default): arbace.repr.rust.native/dump-forms (the native reader, ports of rustc
+  1.99.1's lexer and parser, no rustc: the helper's dump of a file) and arbace.repr.rust/read-dump (the converter, the forms
+  file written as bin/repr-rust read writes it, read back and compared), the dump and the forms file in a directory of their
+  own, removed after; and repr/rust's printer (arbace.repr.rust.print), as the attached server's verbs, and `read-local`, the
+  same function in process (CR10-R1).
+
+  :read is one file {:path :dir :corpus :edition :expr :full :crate :crate-type :ns-root}: `:path` the Rust file; `:dir` the
+  directory its name is relative to (the name rustc is given, every span's and the rs/file form's :path: bin/repr-rust's
+  working directory, a corpus's root), default the file's own; `:corpus` a corpus of test/rust/ (its name, test/rust/
+  corpus-NAME.edn of the checkout the reader runs from) whose crate holds the file by that name: its crate, crate type, kind,
+  edition and namespace, as bin/repr-rust read --corpus converts it; without, the crate :crate (default main), :crate-type,
+  :ns-root and :edition (default 2024), as bin/repr-rust read FILE.rs converts one; `:expr` an expression file of include!
+  (RR6; a corpus's :include-expr-files are so without it); `:full` mode :full (every position of the text, SPEC §9.2:
+  bin/repr-rust read --full). Its value {:forms FORMS}, FORMS the forms file's forms as Arbace's reader reads them back
+  (arbace.repr.rust.write/read-all), or {:error (rs/error MESSAGE {:message :code :span})} when the native reader rejects the
+  file (rustc's first error of the parse, as the dump's rsdump/error and rsdump/diagnostic give it; the round trip's own
+  verdict, test/rust/roundtrip-rejects.edn), or {:misread DIFF} when the forms file does not read back as the forms (the
+  converter's own check, read-dump's :misread). A conversion that fails otherwise throws ({:class :reader}); a request that
+  names no file, a directory, a corpus not there or a file no crate of it holds is refused before any read ({:class
+  :request}). :print {:forms FORMS} is the file's Rust text: mode :full's the original (print-full), mode :lines' the printer's
+  layout (print-file). No sorted map or set and no record: the forms are the forms file's read back (CR10-A15 (a))."
+  (:require [arbace.repr.rust :as rr]
+            [arbace.repr.rust.native :as nv]
+            [arbace.repr.rust.print :as pr]
+            [arbace.repr.rust.write :as wr]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(defn- refuse [^String msg] (throw (ex-info (str "attach rust: " msg) {:class :request})))
+
+(defn- root ^String [] (or (System/getenv "ARBACE_ROOT") (System/getProperty "user.dir")))
+
+(defn- pin
+  "tools/rsdump/RUSTC_VERSION's lines KEY VALUE, the rustc the native reader ports (its dump's configuration), as
+  arbace.repr.rust.native's dump reads them."
+  [^String f]
+  (into {} (for [l (str/split-lines (slurp f)) :let [[k v] (str/split (str/trim l) #"\s+" 2)] :when v] [k v])))
+
+(defn- delete-tree [^java.io.File f]
+  (when (.isDirectory f) (doseq [c (.listFiles f)] (delete-tree c)))
+  (.delete f))
+
+(defn request
+  "A read's file, its name and its configuration: {:file ABS :rel NAME :edition E :expr X :corpus C}, C the corpus's map; refused
+  before any read."
+  [{:keys [path dir corpus edition expr] :as args}]
+  (when-not (string? path) (refuse ":path names one Rust file, a string"))
+  (let [f (.getAbsoluteFile (java.io.File. ^String path))
+        _ (when-not (.isFile f) (refuse (str ":path " path " is not a file")))
+        d (.getAbsoluteFile (java.io.File. (str (or dir (.getParent f)))))
+        rel (str (.relativize (.toPath d) (.toPath f)))
+        _ (when (or (str/starts-with? rel "..") (.isAbsolute (java.io.File. rel))) (refuse (str ":path " path " is not under :dir " dir)))
+        c (when corpus
+            (when-not (and (string? corpus) (re-matches #"[A-Za-z0-9._-]+" corpus)) (refuse ":corpus is a corpus's name, a string"))
+            (let [cf (java.io.File. (str (root) "/test/rust/corpus-" corpus ".edn"))]
+              (when-not (.isFile cf) (refuse (str ":corpus " corpus ": no test/rust/corpus-" corpus ".edn")))
+              (read-string (slurp cf))))
+        crate (when c (or (rr/crate-of c rel) (refuse (str ":corpus " corpus " has no crate holding " rel))))]
+    (when (and c (or edition (:crate args) (:crate-type args) (:ns-root args)))
+      (refuse ":corpus gives the crate and the edition; :edition, :crate, :crate-type and :ns-root go without it"))
+    {:file (.getPath f) :rel rel :corpus c
+     :edition (long (or (:edition crate) edition 2024))
+     :expr (boolean (or expr (= :include-expr (:kind crate))))}))
+
+(defn read-local
+  "repr/rust's native read of {:path :dir :corpus :edition :expr :full :crate :crate-type :ns-root}: {:forms FORMS}, {:error ERROR}
+  or {:misread DIFF}."
+  [args]
+  (let [{:keys [file rel corpus edition expr]} (request args)
+        pf (str (root) "/tools/rsdump/RUSTC_VERSION")
+        full (boolean (:full args))
+        ;; the dump as bin/repr-rust's native dump writes it from the file's directory: the configuration's :file the name
+        ;; the file is read under, :abs its canonical path
+        dump (let [[cfg & more] (nv/dump-forms file edition full (pin pf) expr)]
+               (vec (cons (list (first cfg) (assoc (second cfg) :file rel)) more)))
+        err (some #(when (and (seq? %) (= 'rsdump/error (first %))) (second %)) dump)
+        diag (some #(when (and (seq? %) (= 'rsdump/diagnostic (first %))) (second %)) dump)]
+    (if err
+      {:error (list 'rs/error err diag)}
+      (let [tmp (.toFile (java.nio.file.Files/createTempDirectory "attach-rust" (make-array java.nio.file.attribute.FileAttribute 0)))]
+        (try
+          (let [df (java.io.File. tmp "dump.edn")
+                _ (spit df (str (str/join "\n" (binding [*print-meta* false] (mapv pr-str dump))) "\n"))
+                opts (cond-> {"--pin" pf}
+                       full (assoc "--full" true)
+                       (:crate args) (assoc "--crate" (str (:crate args)))
+                       (:crate-type args) (assoc "--crate-type" (str (:crate-type args)))
+                       (:ns-root args) (assoc "--ns-root" (str (:ns-root args))))
+                out (str (.getPath tmp) "/forms.ae")
+                r (rr/read-dump (.getPath df) (fn [_] out) corpus opts)]
+            (case (:status r)
+              :ok {:forms (wr/read-all (slurp out))}
+              :misread {:misread (:error r)}
+              (throw (ex-info (str "attach rust: " rel ": the conversion failed: " (:error r)) {:class :reader}))))
+          (finally (delete-tree tmp)))))))
+
+(defn print-local
+  "repr/rust's print of {:forms FORMS}: the file's Rust text, mode :full's the original, mode :lines' the printer's layout."
+  ^String [{:keys [forms]}]
+  (let [ff (first (filter #(and (seq? %) (= 'rs/file (first %))) forms))
+        full? (= :full (get (apply hash-map (rest ff)) :positions))]
+    (:text (binding [pr/*warnings* (atom {})] ((if full? pr/print-full pr/print-file) forms)))))
+
+(def verbs {:read read-local :print print-local})
