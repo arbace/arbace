@@ -3245,11 +3245,11 @@ build's, not copied, so a key of the crop's sources alone served a program built
 
 | what a crop's compiled server runs | where | in the key |
 |---|---|---|
-| its reader and printer, the attach layer, the kernel and CR6's encoding, the program's maker | `arbace.attach/crop-sources` (copied into `src/` when of `arbace_crop_paths`, CR10-A28 (a)) | `source-key` |
+| its reader and printer, the attach layer, the kernel and CR6's encoding, the program's maker; Go's also the sources that shape its forms beside repr/go (789's review, M2: goi's checker arbace/go/check, `arbace.box.plan`, the dumper's Go forms godump, gc's syntax driver gcsyntax), in both parts of the key | `arbace.attach/crop-sources` (copied into `src/` when of `arbace_crop_paths`, CR10-A28 (a)) | `source-key` |
 | the base's namespaces: every namespace the base embeds (repr/c, repr/scheme, repr/llvm, repr/cpp, repr/python, repr/go, goi's checker arbace/go/check, `arbace.box.plan`, c2j, j2g, ...) | `arbace_embedded_sources`: arbace/ less repr/java and `arbace_crop_paths` | the base key |
-| the runtime: the compiler's classes, jrt, goi's back end, repr/go's Go forms (the dumper go/arbace/repr/go/godump, gc's syntax gcsyntax and internal/), the JDK's forms and data | `arbace_runtime_key`: arbace/lang, go/, overlay/jdk, jdk/ less `arbace_crop_paths`, `arbace_runtime_not` and javac's | the base key |
+| the runtime: the compiler's classes, jrt, goi's interpreter's back end, repr/go's Go forms (the dumper go/arbace/repr/go/godump, gc's syntax gcsyntax and internal/syntax, tamago/cmd's renamed copy), the JDK's forms and data | `arbace_runtime_key`: arbace/lang, go/, overlay/jdk, jdk/ less `arbace_crop_paths`, `arbace_runtime_not` and javac's | the base key |
 | **not covered:** the embedded crops' Go forms the program build copies (`arbace_runtime_not`: oi, scm, scminterp, py, libm, clib, pyctypes, pybz2, pylzma, pyzstd, pytls; Python's name table go/arbace/py/builtins_unicodedata_table.ae is in Python's sources) | go/ | no (c2j never reads them) |
-| **not covered:** goi's table as the program build makes it from tamago/goroot (go/parser, go/scanner, go/ast, go/token) and tools/godump; si's psyntax.pp (`arbace_embedded_resources`) | tamago/goroot, tools/godump, scheme/psyntax | no (`gate_key` holds them; not the base's aot/) |
+| **not covered:** goi's table's packages as the program build compiles them from tamago/goroot (go/parser, go/scanner, go/ast, go/token and the standard library the dumper imports) and tools/godump; si's psyntax.pp (`arbace_embedded_resources`) | tamago/goroot, tools/godump, scheme/psyntax | no (`gate_key` holds them; not the base's aot/) |
 | **not covered:** the build's tools and pins: bin/arbace-go, bin/j2g, bin/build-go, bin/lib/program.bash, x509roots, jdk/edge.edn, Go's toolchain (seed/goroot.sha256) | bin/, seed/ | no (bin/arbace-go's `program_key` keys its own cache by them, not the store) |
 | **not covered:** a request's data outside the checkout (Go's `:goroot`, Haskell's `:inst`, the musl tree, the corpora) | outside | no (at their pins) |
 
@@ -4110,7 +4110,9 @@ refused, where b136791a0's judge took it for the same). Its `.ae` writer
     pins.
   - The compiled program's store is looked up by the crop's key alone (`attach_build`, `attach_path`), for every crop, so a
     change to the base that the key does not name leaves `attach path go` on the program built before it. That is the attach
-    layer's, not Go's, and is with main.
+    layer's, not Go's, and is with main. Since CR10-A29 (queue 813, §17.9) the key names the base: of the four above, gc's
+    syntax (internal/syntax), goi's interpreter and runtime and the base's runtime are in the base's key; tamago/goroot's
+    go/parser, go/ast, go/token and standard library stay outside both parts.
   - Go's key at 300a229a1: 753479cf7941b60b4f72d4982d713d8eb5b855db2e68cb5fcdafed3bd3847252; at this tree, below.
 - **Fixed (review 789):** Each finding failed first at 300a229a1 and passes after (2026-12-19, stage 0, GOMAXPROCS=4;
   logs in the worktree's .tmp/789r/).
