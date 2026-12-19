@@ -34,7 +34,7 @@
 # (refused c2r-asm, each reason named) and c2r-tu-heap.c (with .main.c, refused c2r-vla), 818's c2r-ldouble.c,
 # c2r-complex.c, c2r-va-pointer.c and c2r-classify.c, c2r-ldouble-refusals.c, c2r-va-refusals.c and c2r-vla-refusals.c (refused c2r-wide,
 # c2r-va and c2r-vla, each reason named), 828's c2r-tu-addr.c, c2r-tu-hidden.c and c2r-tu-listhead.c (each with its .main.c, linked
-# by symbol: statics across units, after-tags 51 and 52) and its fix round's c2r-tu-fnptr.c and c2r-tu-samename.c (by path), then CR4b's sample test/core/kernel/cgo-sample.txt
+# by symbol: statics across units, after-tags 51 and 52) and its fix round's c2r-tu-fnptr.c and c2r-tu-samename.c, 831's c2r-attrs.c and c2r-tu-panic.c (K3-S5's attributes and the demo's panic handler, each with its .main.c) (by path), then CR4b's sample test/core/kernel/cgo-sample.txt
 # (ids and paths, as cgo-sample takes them). --only LIST: a file of ids or checkout paths instead. A row a program:
 #   ID  S=N V=N of TOTAL (the functions main reaches printed safe, printed as unsafe fn: V and U)  unsafe=U (unsafe blocks in the
 #   functions)  raw=R (raw-pointer types in the functions and statics)  det=same|differs  rt=same|differs|error
@@ -139,6 +139,8 @@ c2r_run_keep() {
   printf '%s\t%s\t%s\t%s\n' "$st" "$(sha256sum < "$rd/out" | cut -d' ' -f1)" "$(wc -c < "$rd/out")" \
     "$(grep -m1 '^\(ci\(aot\|run\): \(fault\|internal\)\|fatal error: \|runtime: \|panic: \)' "$rd/err" | cut -c1-200 | tr '\t' ' ')"
   head -c 1048576 "$rd/out" > "$keep"
+  # (queue 831: its standard error's first 64 KiB, the handler judge's evidence)
+  head -c 65536 "$rd/err" > "$keep.err"
   c2r_unaddr < "$rd/out" | sha256sum | cut -d' ' -f1 > "$keep.unaddr"
   rm -rf "$rd"
 }
@@ -209,6 +211,89 @@ c2r_link_bad() {
   out=${bad[0]}; for x in "${bad[@]:1}"; do out+=", $x"; done; echo "$out"
 }
 
+# c2r_attrs_skeleton LL: the object rust-front's module LL makes as far as its symbols go (queue 831, K3-S5; SPEC §15.15 D2),
+# as assembly for Arbace's assembler: each definition (`define`, `@NAME = ... global|constant`, `@NAME = alias`) a label of
+# one byte in its section (`section "S"`, else .text or .data), `.globl` unless internal or private, `.weak` when weak, an
+# alias `.set` to its aliasee, and the module's `module asm` lines as they are (an assembler's input, as LLVM's object
+# streamer takes them). No instruction of a body: the symbols, their sections and bindings are the judged facts
+c2r_attrs_skeleton() {
+  awk '
+    function unq(s) { gsub(/\\22/, "\"", s); gsub(/\\5C/, "\\", s); return s }
+    function nm(s) { sub(/^@/, "", s); gsub(/"/, "", s); return s }
+    function bind(words, n) {
+      if (words ~ /(^| )(internal|private)( |$)/) return ""
+      if (words ~ /(^| )(weak|weak_odr|linkonce|linkonce_odr|extern_weak)( |$)/) return "\t.weak\t" n "\n"
+      return "\t.globl\t" n "\n"
+    }
+    /^module asm "/ { l = $0; sub(/^module asm "/, "", l); sub(/"$/, "", l); asm = asm unq(l) "\n"; next }
+    /^define / {
+      if (!match($0, /@("[^"]+"|[A-Za-z0-9_.$]+)\(/)) next
+      n = nm(substr($0, RSTART, RLENGTH - 1)); head = substr($0, 1, RSTART - 1)
+      sec = ".text"; if (match($0, /\) [^{]*section "[^"]+"/)) { t = substr($0, RSTART, RLENGTH); sub(/.*section "/, "", t); sub(/"$/, "", t); sec = t }
+      printf "\t.section\t%s,\"ax\",@progbits\n%s%s:\n\tret\n", sec, bind(head, n), n; next }
+    /^@[^ ]+ = .*alias / {
+      n = nm($1); t = $0; sub(/.*, ptr /, "", t); sub(/[ ,].*/, "", t)
+      printf "%s\t.set\t%s, %s\n", bind($0, n), n, nm(t); next }
+    /^@[^ ]+ = / {
+      if ($0 ~ / = (dso_local )?external / || $0 ~ / = extern_weak /) next
+      if (!match($0, / (global|constant) /)) next
+      n = nm($1); head = substr($0, 1, RSTART)
+      sec = (head ~ /unnamed_addr/ || $0 ~ / constant /) ? ".rodata" : ".data"
+      if (match($0, /, section "[^"]+"/)) { t = substr($0, RSTART, RLENGTH); sub(/.*section "/, "", t); sub(/"$/, "", t); sec = t }
+      printf "\t.section\t%s,\"aw\",@progbits\n%s%s:\n\t.byte\t0\n", sec, bind(head, n), n; next }
+    END { printf "%s", asm }' "$1"
+}
+
+# c2r_attrs_bad CW N: the attributes judge (queue 831, K3-S5; SPEC §15.15): each fact of CW/N/attrs.tsv (c2r's, from the C's
+# GNU attributes, translate-program's :attr-facts) met by the program's object (c2r_attrs_skeleton of rust-front's module,
+# assembled by Arbace's assembler, read back by arbace.asm.elf; no host tool) and module: `section` the symbol's section,
+# `used` the symbol present, `weak` its binding STB_WEAK, `alias A T` A global at T's section and value, `fnattr` the
+# definition's LLVM attribute (noinline, alwaysinline, cold: rustc's from_fn_attrs; no object carries them), `noreturn` the
+# printed function's `-> !`. A fact's symbol `=S` is S, `~N` a Rust item's mangled symbol (`<len>N` its last identifier,
+# `~tu::N` the TU module's). Prints the facts not met, `; `-separated, nothing when every one is (or no attrs.tsv)
+c2r_attrs_bad() {
+  local cw=$1 n=$2 bw=$1/judge f ll rs d k cn y a s bad=() row tr ta
+  f=$cw/$n/attrs.tsv ll=$bw/$n/$n.ours.ll rs=$cw/rs/$n.rs d=$bw/$n/obj
+  [ -s "$f" ] || return 0
+  [ -f "$ll" ] || { echo "no module"; return 0; }
+  mkdir -p "$d"
+  c2r_attrs_skeleton "$ll" > "$d/skel.s"
+  if ! (cd "$root" && "$root/bin/repr-asm" object "$d/skel.s" "$d/skel.o") > "$d/object.log" 2>&1; then
+    echo "the skeleton not assembled: $(grep -v '^Reflection warning' "$d/object.log" | head -1 | cut -c1-160)"; return 0
+  fi
+  (cd "$root" && "$root/bin/repr-asm" object-dump "$d/skel.o") 2> "$d/dump.log" | sed -n 's/^symbols \[//p' | sed 's/\]$//' |
+    awk '{ n = $1; gsub(/"/, "", n); s = $5; gsub(/"/, "", s); print n "\t" $2 "\t" s "\t" $6 }' > "$d/syms.tsv"
+  # a fact's symbol's row of syms.tsv (NAME BIND SECTION VALUE)
+  c2r_attrs_sym() {
+    local y=$1 id pre
+    case $y in
+      =*) awk -F'\t' -v s="${y#=}" '$1 == s' "$d/syms.tsv" | head -1 ;;
+      "~tu::"*) id=${y#\~tu::}; awk -F'\t' -v x="2tu${#id}$id" -v u="2tu${#id}_$id" '$1 ~ /^_R/ && (substr($1, length($1) - length(x) + 1) == x || substr($1, length($1) - length(u) + 1) == u)' "$d/syms.tsv" | head -1 ;;
+      "~"*) id=${y#\~}; awk -F'\t' -v x="${#id}$id" -v u="${#id}_$id" -v t="2tu${#id}$id" '$1 ~ /^_R/ && (substr($1, length($1) - length(x) + 1) == x || substr($1, length($1) - length(u) + 1) == u) && substr($1, length($1) - length(t) + 1) != t' "$d/syms.tsv" | head -1 ;;
+    esac
+  }
+  while IFS=$'\t' read -r k cn y a; do
+    row=$(c2r_attrs_sym "$y")
+    case $k in
+      section) if [ -z "$row" ]; then bad+=("section $cn: no symbol"); elif [ "$(cut -f3 <<< "$row")" != "$a" ]; then bad+=("section $cn: in $(cut -f3 <<< "$row"), not $a"); fi ;;
+      used) [ -n "$row" ] || bad+=("used $cn: no symbol") ;;
+      weak) if [ -z "$row" ]; then bad+=("weak $cn: no symbol"); elif [ "$(cut -f2 <<< "$row")" != 2 ]; then bad+=("weak $cn: binding $(cut -f2 <<< "$row"), not STB_WEAK"); fi ;;
+      alias) tr=$(c2r_attrs_sym "$a")
+             if [ -z "$row" ]; then bad+=("alias $cn: no symbol")
+             elif [ -z "$tr" ]; then bad+=("alias $cn: no target ${a#=}")
+             elif [ "$(cut -f2 <<< "$row")" != 1 ] || [ "$(cut -f3,4 <<< "$row")" != "$(cut -f3,4 <<< "$tr")" ]; then
+               bad+=("alias $cn: binding $(cut -f2 <<< "$row") at $(cut -f3,4 <<< "$row" | tr '\t' +), not global at ${a#=}'s $(cut -f3,4 <<< "$tr" | tr '\t' +)"); fi ;;
+      fnattr) s=$(c2r_attrs_sym "$y" | cut -f1)
+              if [ -z "$s" ]; then bad+=("$a $cn: no symbol")
+              elif ! grep -E "^define [^@]*@(\"$s\"|$s)\(" "$ll" | head -1 | grep -qE "\) ([^{]* )?$a( |\$)"; then bad+=("$a $cn: not on its definition"); fi ;;
+      noreturn) ta=${y#=}; ta=${ta#\~}; ta=${ta#tu::}
+                grep -qE "fn (r#)?$ta\(.*\) -> ! \{\$" "$rs" || bad+=("noreturn $cn: no \`-> !\`") ;;
+    esac
+  done < "$f"
+  [ ${#bad[@]} -eq 0 ] && return 0
+  local out=${bad[0]} x; for x in "${bad[@]:1}"; do out+="; $x"; done; echo "$out"
+}
+
 # c2r_judge CW N...: §15.5's judges 3 and 4 over the translated programs N (CW/rs/N.rs, CW/N/c.nodes, CW/c2r.tsv's rows): the
 # layout judge (test/core/c2r.ae's layout: CW/judge/layout.tsv, N ok COUNT or N FAIL WHY), rust-front's batch, ci's build of
 # the lowered programs, the runs (--jobs, the caller's jobs, else C2R_JOBS, default 2, at once). Writes CW/judge/verdict.tsv:
@@ -274,6 +359,14 @@ c2r_judge() {
       elif lk=$(c2r_link_bad "$cw/rs/$n.rs" "$bw/$n/$n.ours.ll") && [ -n "$lk" ] && [[ $(cut -f2 "$bw/$n/verdict") =~ ^(equal|both-fault|address)$ ]]; then
         # a run that passes (or is classed) and a crate symbol rustc's link would not find: the link judge's
         printf '%s\tlink\tthe link judge: %s (the run: %s)\t%s\n' "$n" "$lk" "$(cut -f2,3 "$bw/$n/verdict" | tr '\t' ' ' | cut -c1-120)" "$(cut -f4- "$bw/$n/verdict")" >> "$bw/verdict.tsv"
+      elif [ -s "$cw/$n/handler.txt" ] && [ "$(cut -f4 "$bw/$n/verdict")" = 134 ] && ! grep -qF -- "$(head -1 "$cw/$n/handler.txt")" "$bw/$n/rust.out.err"; then
+        # queue 831 (K3-S5): the handler judge: a TU-shaped crate whose handler is the demo's (calling panic(), CW/N/handler.txt
+        # its argument, which the harness's stand-in writes to standard error) aborting without reaching it: the Rust run's
+        # abort another's (libc's, a handler not the one named)
+        printf '%s\thandler\tthe handler judge: the Rust run aborted, its standard error without "%s" (the run: %s)\t%s\n' "$n" "$(head -1 "$cw/$n/handler.txt")" "$(cut -f2,3 "$bw/$n/verdict" | tr '\t' ' ' | cut -c1-120)" "$(cut -f4- "$bw/$n/verdict")" >> "$bw/verdict.tsv"
+      elif [[ $(cut -f2 "$bw/$n/verdict") =~ ^(equal|both-fault|address)$ ]] && lk=$(c2r_attrs_bad "$cw" "$n") && [ -n "$lk" ]; then
+        # queue 831 (K3-S5): a run that passes (or is classed) and a GNU attribute the object does not carry: the attributes judge's
+        printf '%s\tattrs\tthe attributes judge: %s (the run: %s)\t%s\n' "$n" "$lk" "$(cut -f2,3 "$bw/$n/verdict" | tr '\t' ' ' | cut -c1-120)" "$(cut -f4- "$bw/$n/verdict")" >> "$bw/verdict.tsv"
       else cat "$bw/$n/verdict" >> "$bw/verdict.tsv"; fi
     done
   fi
@@ -295,7 +388,7 @@ run_c2r_sample() {
   t0=$(date +%s)
   cw=$work/c2r; rm -rf "${cw:?}"; mkdir -p "$cw"
   if [ -n "$only" ]; then grep -v '^#' "$only" | grep . > "$cw/all.txt"
-  else { echo test/core/kernel/c2r-rung1.c; echo test/core/kernel/c2r-statics.c; echo test/core/kernel/c2r-pointers.c; echo test/core/kernel/c2r-bitfields.c; echo test/core/kernel/c2r-atomics.c; echo test/core/kernel/c2r-builtins.c; echo test/core/kernel/c2r-compound.c; echo test/core/kernel/c2r-packed.c; echo test/core/kernel/c2r-vectors.c; echo test/core/kernel/c2r-dispatch.c; echo test/core/kernel/c2r-variadic.c; echo test/core/kernel/c2r-sxj.c; echo test/core/kernel/c2r-nested.c; echo test/core/kernel/c2r-nested-reentered.c; for x in global-fp global-table var-name escape libc-name clash; do echo test/core/kernel/c2r-nested-$x.c; done; echo test/core/kernel/c2r-asm.c; echo test/core/kernel/c2r-alloca.c; for x in block-extern table-fn asm-effects names vla va-words int128 func anon tu-array tu-initcall tu-object constant-p asm-shim tu-shim asm-refusals tu-heap ldouble ldouble-refusals complex va-pointer va-refusals vla-refusals classify tu-addr tu-hidden tu-listhead tu-fnptr tu-samename; do echo test/core/kernel/c2r-$x.c; done; grep -v '^#' "$root/test/core/kernel/cgo-sample.txt" | grep .; } > "$cw/all.txt"; fi
+  else { echo test/core/kernel/c2r-rung1.c; echo test/core/kernel/c2r-statics.c; echo test/core/kernel/c2r-pointers.c; echo test/core/kernel/c2r-bitfields.c; echo test/core/kernel/c2r-atomics.c; echo test/core/kernel/c2r-builtins.c; echo test/core/kernel/c2r-compound.c; echo test/core/kernel/c2r-packed.c; echo test/core/kernel/c2r-vectors.c; echo test/core/kernel/c2r-dispatch.c; echo test/core/kernel/c2r-variadic.c; echo test/core/kernel/c2r-sxj.c; echo test/core/kernel/c2r-nested.c; echo test/core/kernel/c2r-nested-reentered.c; for x in global-fp global-table var-name escape libc-name clash; do echo test/core/kernel/c2r-nested-$x.c; done; echo test/core/kernel/c2r-asm.c; echo test/core/kernel/c2r-alloca.c; for x in block-extern table-fn asm-effects names vla va-words int128 func anon tu-array tu-initcall tu-object constant-p asm-shim tu-shim asm-refusals tu-heap ldouble ldouble-refusals complex va-pointer va-refusals vla-refusals classify tu-addr tu-hidden tu-listhead tu-fnptr tu-samename attrs tu-panic; do echo test/core/kernel/c2r-$x.c; done; grep -v '^#' "$root/test/core/kernel/cgo-sample.txt" | grep .; } > "$cw/all.txt"; fi
   grep '^test/.*\.c$' "$cw/all.txt" > "$cw/paths.txt" || true
   grep -v '^test/.*\.c$' "$cw/all.txt" > "$cw/ids.txt" || true
   : > "$cw/list.tsv"
@@ -335,9 +428,9 @@ run_c2r_sample() {
       else if ($9 ~ /^refused/) ref++; else if ($9 == "not-yet") ny++; else other++
       if ($5 == "det=differs") dd++; if ($9 == "ok" && $6 != "rt=same") rtb++
       if ($13 ~ /^layout=FAIL/) lf++
-      if ($7 == "run=equal") eq++; else if ($7 == "run=both-fault") bf++; else if ($7 == "run=address") ad++; else if ($7 == "run=gap") gap++; else if ($7 ~ /^run=(differs|refused|front-crash|killed|link)/) ne++ }
+      if ($7 == "run=equal") eq++; else if ($7 == "run=both-fault") bf++; else if ($7 == "run=address") ad++; else if ($7 == "run=gap") gap++; else if ($7 ~ /^run=(differs|refused|front-crash|killed|link|attrs|handler)/) ne++ }
     END { printf "core.kernel c2r-sample: %d programs; translated %d, not yet %d (a function on a rung not printed yet), refused %d (classed), not raised %d; of %d functions reached, S %d and V %d printed, C %d (the C share, K3-S6); unsafe blocks %d, raw-pointer types %d in the translated; printed twice differing %d, the names or symbols judge failing %d, round trip failing %d, layout lines failing %d; run equal to ci %d, both faulting %d (no verdict: c2r-both-fault), differing only in printed addresses %d (c2r-address), c2r-judge-gap %d, differing or refused %d; %d s\n", n, ok, ny, ref, other, t, s, v, cs, us, rs, dd, nj, rtb, lf, eq, bf, ad, gap, ne, secs }' "$cw/rows.tsv"
-  awk -F'\t' '$9 == "ok" && ($5 != "det=same" || $6 != "rt=same" || $7 ~ /^run=(differs|refused|front-crash|killed|link)/ || $13 ~ /^layout=FAIL/) { bad = 1 } $9 == "error" { bad = 1 } END { exit bad }' "$cw/rows.tsv" || rc=1
+  awk -F'\t' '$9 == "ok" && ($5 != "det=same" || $6 != "rt=same" || $7 ~ /^run=(differs|refused|front-crash|killed|link|attrs|handler)/ || $13 ~ /^layout=FAIL/) { bad = 1 } $9 == "error" { bad = 1 } END { exit bad }' "$cw/rows.tsv" || rc=1
   if [ -n "$controls" ]; then run_c2r_controls || rc=1; fi
   return $rc
 }
@@ -482,6 +575,23 @@ run_c2r() {
 #   is-dup-def     no fault: two definitions of one symbol (the   the front (c2r-tu-dupdef.c: "symbol g already defined",
 #                  TU's `g` and the harness's) (828's fix round,  as rustc's; merged, the run would differ)
 #                  M1)
+#   attr-section   no section attribute printed (831, K3-S5)    the attributes judge (c2r-attrs.c: init_fn in .text,
+#                                                                boot_level in .data, tu_initcall's .initcall6.init)
+#   attr-used      no `used`: neither #[used] nor a root (831)    the attributes judge (c2r-attrs.c: keep_me absent)
+#   attr-noinline, attr-always-inline, attr-cold  no inline hint  the attributes judge (c2r-attrs.c: slow_add's noinline,
+#                  or #[cold] printed (831)                      quick's alwaysinline, rare's cold not on its definition)
+#   attr-weak      no `.weak` (831)                               the attributes judge (c2r-attrs.c: hook STB_GLOBAL)
+#   attr-alias     no `.set` of an alias (831)                    the run (c2r-attrs.c: the harness's hook_alias defined
+#                                                                nowhere, cirun's undefined function)
+#   attr-noreturn  a noreturn function's `-> !` dropped (831)     the attributes judge (c2r-attrs.c: tu_stop)
+#   tu-panic-abort the TU shape's crate root's panic handler      the handler judge (c2r-tu-panic.c: the TU's abort a Rust
+#                  musl's abort, not the demo's panic() (831)    panic, the run aborting without the stand-in's line)
+#   rf-section     rust-front's codegen dropping #[link_section]  the attributes judge (c2r-attrs.c: the sections)
+#                  (831)
+#   rf-fn-attrs    rust-front's codegen dropping noinline,        the attributes judge (c2r-attrs.c)
+#                  alwaysinline and cold (831)
+#   rf-module-asm  rust-front's codegen dropping `module asm`     the run (c2r-attrs.c: hook_alias undefined, cirun's fault)
+#                  (831)
 # An rf-* fault is rust-front's, not the raiser's: its fixture raised unfaulted, the fault planted in codegen or build-run for
 # that program alone (RF_FAULTS=pK=NAME, arbace.rust.back.check/emit-mono, arbace.rust.front.build-run/batch-main). An is-*
 # control plants nothing: its fixture as it is, refused by the judge it names (a rule refusing an input; c2r-sample's list
@@ -499,7 +609,13 @@ c2r_faults=(wrap-plain:run ptr-scale:run post-pre:run struct-ref:run static-writ
             cplx-mul:run:test/core/kernel/c2r-complex.c
             rf-static-first:run:test/core/kernel/c2r-tu-object.c rf-export-internal:link:test/core/kernel/c2r-tu-listhead.c
             rf-static-novalue:front:test/core/kernel/c2r-tu-object.c rf-static-name:run:test/core/kernel/c2r-tu-samename.c
-            is-dup-def:front:test/core/kernel/c2r-tu-dupdef.c)
+            is-dup-def:front:test/core/kernel/c2r-tu-dupdef.c
+            attr-section:attrs:test/core/kernel/c2r-attrs.c attr-used:attrs:test/core/kernel/c2r-attrs.c
+            attr-noinline:attrs:test/core/kernel/c2r-attrs.c attr-always-inline:attrs:test/core/kernel/c2r-attrs.c
+            attr-cold:attrs:test/core/kernel/c2r-attrs.c attr-weak:attrs:test/core/kernel/c2r-attrs.c
+            attr-alias:run:test/core/kernel/c2r-attrs.c attr-noreturn:attrs:test/core/kernel/c2r-attrs.c
+            rf-section:attrs:test/core/kernel/c2r-attrs.c rf-fn-attrs:attrs:test/core/kernel/c2r-attrs.c
+            rf-module-asm:run:test/core/kernel/c2r-attrs.c tu-panic-abort:handler:test/core/kernel/c2r-tu-panic.c)
 c2r_fixture=test/core/kernel/c2r-controls.c
 
 # c2r_refuser CW N: the first judge of §15.5's order that refuses N (print, layout, front, run), none (its run ci's),
@@ -518,6 +634,8 @@ c2r_refuser() {
          address) echo "address $(c2r_verdict "$1" "$2" 3)" ;;
          differs) echo "run $(c2r_verdict "$1" "$2" 3)" ;;
          link) echo "link $(c2r_verdict "$1" "$2" 3)" ;;
+         attrs) echo "attrs $(c2r_verdict "$1" "$2" 3)" ;;
+         handler) echo "handler $(c2r_verdict "$1" "$2" 3)" ;;
          *) echo "front ${v:-no verdict}: $(c2r_verdict "$1" "$2" 3 | cut -c1-200)" ;;
        esac
   fi

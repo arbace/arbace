@@ -1646,10 +1646,39 @@
          (every? same? (concat (keys types) @aggs))
          (every? same-size? @strides))))
 
+(defn- module-asm-symbols
+  "queue 831 (K3-S5): a module's `module asm` lines when each is a symbol directive an assembler applies to the module's own
+  definitions (c2r's weak and alias, KDS §4.7, through Rust's global_asm!): `.weak X` X's definition weak linkage, `.globl A`
+  with `.set A, T` an alias A of the function T (llvm/alias, lowered as C's alias attribute), A's declaration dropped; the
+  forms without the module asm. Any other line, or a symbol the module does not define, still refused (\"module asm\")"
+  [forms]
+  (let [lines (vec (for [f forms :when (= (first f) 'llvm/module-asm)] (str/trim (str (second f)))))]
+    (if (empty? lines)
+      forms
+      (let [defined (into {} (for [f forms :when (#{'llvm/define 'llvm/global} (first f))] [(gname-str (second f)) (first f)]))
+            dirs (vec (for [l lines]
+                        (if-let [[_ d a b] (re-matches #"\.(weak|globl|set)\s+([A-Za-z_.$][A-Za-z0-9_.$]*)(?:\s*,\s*([A-Za-z_.$][A-Za-z0-9_.$]*))?" l)]
+                          [d a b]
+                          (refuse :inline-asm "module asm"))))
+            weak (set (for [[d a] dirs :when (= d "weak")] (if (defined a) a (refuse :inline-asm "module asm: .weak of " a ", not defined here"))))
+            sets (into {} (for [[d a b] dirs :when (= d "set")]
+                            (if (= 'llvm/define (defined b)) [a b] (refuse :inline-asm "module asm: .set " a " to " b ", no function defined here"))))
+            _ (doseq [[d a b] dirs] (when (or (and (= d "set") (nil? b)) (and (not= d "set") b) (and (= d "globl") (not (sets a)) (not (defined a))))
+                                     (refuse :inline-asm "module asm: " d " " a)))]
+        (vec (concat
+              (for [f forms
+                    :when (not= (first f) 'llvm/module-asm)
+                    :when (not (and (= (first f) 'llvm/declare) (sets (gname-str (second f)))))]
+                (if (and (#{'llvm/define 'llvm/global} (first f)) (weak (gname-str (second f))))
+                  (concat f [:linkage :weak])
+                  f))
+              (for [[a b] (sort sets)] (list 'llvm/alias (symbol "g" a) '(fn) ['ptr (symbol "g" b)]))))))))
+
 (defn lower-module
   "The C forms of a module's LLVM forms: [file-form forms]."
   [forms ^String c-name]
   (let [forms (if *ci* (mapv target-types-out forms) forms)
+        forms (module-asm-symbols forms)
         types (into {} (for [f forms :when (= (first f) 'llvm/type)] [(second f) (nth f 2)]))
         groups (into {} (for [f forms :when (= (first f) 'llvm/attributes)] [(second f) (nth f 2)]))
         dl (some #(when (= (first %) 'llvm/datalayout) (second %)) forms)

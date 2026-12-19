@@ -141,6 +141,25 @@
 (defn- oname ^String [op] (str (k/op-name op)))
 (defn- region-ops [r] (if-let [b (second r)] (filterv k/op? (k/block-ops b)) []))
 (defn- un [x] (if (and (seq? x) (= 'd/meta (first x))) (recur (second x)) x))
+
+(def ^:private gnu-attr-keys [:c/attrs :c/decl-attrs :c/after-attrs :c/list-attrs :c/decl-end-attrs :c/def-attrs :c/end-attrs :c/gnu-attrs])
+
+(defn- gnu-attrs
+  "K3-S5 (queue 831): the GNU attributes `__attribute__((...))` of a declaration's metadata M (the checker's entry's :m, every
+  place it keeps them, as arbace.c.check's attr-items reads them), {NAME [ARGS]}, the name without its `__`s, the first of a
+  name kept"
+  [m]
+  (reduce (fn [acc a]
+            (let [[n args] (cond (vector? a) [(first a) (vec (rest a))] (symbol? a) [a []] :else nil)
+                  k (when (symbol? n) (str/replace (name n) #"^__|__$" ""))]
+              (if (and k (not (contains? acc k))) (assoc acc k args) acc)))
+          {} (for [k gnu-attr-keys v (get (cs/undatum m) k) :when (and (seq? v) (= '__attribute__ (first v))) a (rest v)] a)))
+(defn- noreturn-m?
+  "Whether a declaration's metadata M says it never returns: C11's _Noreturn (:noreturn), or (K3-S5, queue 831) GNU's
+  `__attribute__((noreturn))`"
+  [m]
+  (boolean (or (:noreturn m) (contains? (gnu-attrs m) "noreturn"))))
+
 (defn- ct "A checker's type without its qualifiers." [t] (let [t (un t)] (if (map? t) (dissoc t :q) t)))
 
 (def ^:dynamic *cur* nil)   ; the operation being translated (its id names it in a machine cause's text)
@@ -1197,7 +1216,7 @@
 
 (defn- noreturn-call? [op]
   (and (= "core.call" (oname op))
-       (let [e (get-in (attrs op) [:c.sub [0] :entry])] (and (not (contains? (:defined *p*) (:name e))) (:noreturn (:m e))))))
+       (let [e (get-in (attrs op) [:c.sub [0] :entry])] (and (not (contains? (:defined *p*) (:name e))) (noreturn-m? (:m e))))))
 
 (defn- entry-of [op] (get-in (attrs op) [:c.res :entry]))
 
@@ -1413,7 +1432,7 @@
                             (when (some #(or (va-tag? %) (va-ptr-tag? %)) (va-proto ft)) (machine! :va "the address of a function with a va_list or va_list pointer parameter"))
                             (if own
                               (swap! (:taken *p*) conj nm)
-                              (swap! (:externs *p*) assoc nm {:t ft :noreturn (boolean (:noreturn (:m e)))}))
+                              (swap! (:externs *p*) assoc nm {:t ft :noreturn (noreturn-m? (:m e))}))
                             ;; a function's address: constant, a static's initializer may hold it (930608-1's table)
                             {:fnval true :caddr true :e (list 'Some (if own (get (:rname *p*) nm) (symbol nm))) :t {:fnp ft}})
                       (machine! :shape (str "a reference to " (:name e))))))
@@ -1804,7 +1823,7 @@
         f (if own (get (:rname *p*) cname) (symbol cname))
         _ (when own (swap! *f* update :callees conj cname))
         _ (when-not own
-            (swap! (:externs *p*) assoc cname (cond-> {:t ft :noreturn (boolean (:noreturn (:m e)))}
+            (swap! (:externs *p*) assoc cname (cond-> {:t ft :noreturn (noreturn-m? (:m e))}
                                                 noproto (assoc :rparams (mapv #(cond (:str %) (str-type %)
                                                                                      (= 'bool (:t %)) 'i32
                                                                                      :else (:t %)) args)))))
@@ -3533,6 +3552,10 @@
           _ (nbit-check! op)
           ;; C's main returns int to musl's crt, a void main's status 0 (§15.1)
           rt (if void? (when main? 'i32) (scalar-t ret))
+          ;; K3-S5 (queue 831): a void function noreturn (GNU's attribute, C11's _Noreturn) `-> !` (C2R_FAULT attr-noreturn: not)
+          noret (and void? (not main?)
+                     (let [m (get-in (attrs op) [:c.sub [1] :m])]
+                       (or (:noreturn (cs/undatum m)) (contains? (get (:gattrs *p*) name) "noreturn"))))
           ;; GNU's nested functions (§15.3): the objects of the top-level function's tree a nested function names, statics
           top (get (:ftop *p*) (:id (k/op-opts op)))
           caps (get (:fcaps *p*) top)
@@ -3572,6 +3595,12 @@
               falls (not (or dispatch (terminates? lastf) (noreturn-form? lastf)))
               ;; C: reaching main's end returns 0; another function's value there is undefined (0 here)
               stmts (if (and rt falls) (conj stmts (zero-form rt)) stmts)
+              ;; K3-S5: a noreturn function whose end c2r finds reachable, or with a return statement (C: undefined, gcc
+              ;; warns), or §15.2's dispatch, printed as before, no `-> !` (rustc's E0308 otherwise), and no fact for the
+              ;; attributes judge (:noreturn false)
+              noret-c (boolean (and noret (not falls) (not dispatch)
+                                    (not-any? (fn [[o]] (= "core.return" (oname o))) (#'census/walk op))))
+              noret (and noret-c (not (fault? "attr-noreturn")))
               ;; a trailing return of a value: the tail
               stmts (if (and rt (seq? (last stmts)) (= 'return (first (last stmts))) (= 2 (count (last stmts))))
                       (conj (vec (butlast stmts)) (second (last stmts)))
@@ -3593,9 +3622,9 @@
               ps (if (:variadic t) (conj ps 'c2r_va '...) ps)
               ;; an empty body `{}` (no statement would print a declaration's `;`)
               stmts (if (empty? stmts) [(list :braces)] stmts)
-              tail (concat (when rt ['-> (ty-form rt)]) stmts)]
+              tail (concat (cond rt ['-> (ty-form rt)] noret ['-> '!]) stmts)]
           {:main main? :fname (if main? 'main fname) :ps ps :tail tail :callees (:callees @*f*) :raw (:raw @*f*) :dispatch (boolean dispatch)
-           :union-member (:union-member @*f*)})))
+           :union-member (:union-member @*f*) :noreturn noret-c})))
     (catch arbace.lang.ExceptionInfo e
       (if-let [c (:c2r/machine (ex-data e))] {:machine c :why (.getMessage e)} (throw e)))))
 
@@ -3783,6 +3812,32 @@
         (:caddr x) (update x :e strip-unsafe)
         :else x))
 
+(defn- attr-forms
+  "K3-S5 (queue 831; K3-BRIEF §4, KDS §4.6-§4.7): the Rust attributes of an item from its C declaration's GNU attributes GA
+  (gnu-attrs, every declaration of the name merged), KIND :obj or :fn: `section(\"S\")` #[unsafe(link_section = \"S\")],
+  `used` (an object) #[used], `noinline` #[inline(never)], `always_inline` #[inline(always)], `cold` #[cold]. `weak`, `alias`
+  and `noreturn` are not attributes in Rust: global-asm-forms and translate-fn's `-> !`. Each one C2R_FAULT attr-NAME drops
+  (attr-section, attr-used, attr-noinline, attr-always-inline, attr-cold), the controls'"
+  [ga kind]
+  (let [on? (fn [k] (and (contains? ga k) (not (fault? (str "attr-" (str/replace k "_" "-"))))))]
+    (concat
+     (when (on? "section")
+       (let [[sec] (get ga "section")]
+         (when-not (string? sec) (machine! :shape (str "a section attribute whose argument is no string: " (pr-str (get ga "section")))))
+         [(list 'rs/attr 'unsafe 'link_section '= sec)]))
+     (when (and (= :obj kind) (on? "used")) [(list 'rs/attr 'used)])
+     (when (= :fn kind)
+       (concat (cond (on? "always_inline") [(list 'rs/attr 'inline 'always)]
+                     (on? "noinline") [(list 'rs/attr 'inline 'never)])
+               (when (on? "cold") [(list 'rs/attr 'cold)]))))))
+
+(defn- with-attrs
+  "An item form X (or an (:items ...) of several) with the attribute forms AS before it"
+  [as x]
+  (cond (empty? as) x
+        (= :items (first x)) (apply list :items (concat as (rest x)))
+        :else (apply list :items (concat as [x]))))
+
 (defn- static-form
   "A file-scope static's item, never written (a Rust static, §15.3): its initializer constant."
   [nm vs]
@@ -3802,6 +3857,8 @@
                    (when-not (const-init? x) (machine! :static (str "the static " nm "'s initializer not constant")))
                    (init-value t r (bare-addrs x))))
                (init-value t r nil))]
+    ;; K3-S5 (queue 831): its section and `used` (attr-forms), before the item
+    (with-attrs (attr-forms (get (:gattrs *p*) nm) :obj)
     ;; a static mut when written or its address let out, or when it holds a pointer (a Rust static must be Sync)
     (if (or (contains? (:smut *p*) nm) (has-ptr? r))
       (if (contains? (:ext-vars *p*) nm)
@@ -3810,7 +3867,7 @@
           (list 'rs/pub 'static 'mut (get (:rname *p*) nm) (ty-form r) init)
           (list :items (list 'rs/attr 'unsafe 'no_mangle) (list 'rs/pub 'static 'mut (get (:rname *p*) nm) (ty-form r) init)))
         (list 'rs/static 'mut (get (:rname *p*) nm) (ty-form r) init))
-      (list 'rs/static (get (:rname *p*) nm) (ty-form r) init))))
+      (list 'rs/static (get (:rname *p*) nm) (ty-form r) init)))))
 
 (def ^:private rt-ints '[i8 u8 i16 u16 i32 u32 i64 u64])
 
@@ -4245,6 +4302,10 @@
      :fbad (into {} (for [{:keys [top bad]} per :when bad] [top bad]))
      :tlocals (into {} (for [{:keys [top tlocals]} per] [top tlocals]))}))
 
+(def ^:private panic-marker
+  "K3-S5 (queue 831): the demo's panic handler's argument to panic(), what the handler judge finds in a Rust run's output"
+  "c2r: a Rust panic")
+
 (defn translate-program
   "A raised unit's Rust file: {:forms :ok bool :rungs {name :S|:V|:U|:D|:refused} :why {name [class why]} :census {name rung}
   :reached [names] :unsafe N :raw N}."
@@ -4261,7 +4322,20 @@
         ;; (C2R_FAULT tu-roots: its external objects no roots, printed only when a function of its own reads one)
         ext-vars (if (fault? "tu-roots") (set (filter #(some (fn [f] (contains? (obj-refs (:op f)) %)) fns) ext-vars)) ext-vars)
         ext-fns (if shape (set (for [f all-fns :when (= :x (:linkage f))] (:name f))) #{})
-        fns (reachable fns facts tus (when shape (vec (concat [[:f "main"]] (map #(vector :f %) (sort ext-fns)) (map #(vector :v %) (sort ext-vars))))))
+        ;; K3-S5 (queue 831): each file-scope name's GNU attributes, its declarations' and definition's merged (gcc's
+        ;; duplicate_decls), and the declarations with `alias` (no definition of their own)
+        gattrs (reduce (fn [acc [nm m]] (update acc nm #(merge (gnu-attrs m) %))) {}
+                       (for [t tus [_ o] (k/all-ops [t]) :when (#{"unit.defn" "unit.var" "unit.declare"} (oname o))
+                             :let [e (get-in (attrs o) [:c.sub [1]])] :when (:name e)]
+                         [(:name e) (:m e)]))
+        aliases (into (sorted-map) (for [t tus [_ o] (k/all-ops [t]) :when (= "unit.declare" (oname o))
+                                         :let [e (get-in (attrs o) [:c.sub [1]]) [target] (get (gnu-attrs (:m e)) "alias")]
+                                         :when (and target (= :x (:linkage e)) (not (fault? "attr-alias")))]
+                                     [(:name e) target]))
+        ;; an object `used` is a root as an external one is (gcc keeps it, nothing naming it; C2R_FAULT attr-used: not)
+        used-vars (set (for [[nm _] vars :when (and (contains? (get gattrs nm) "used") (not (fault? "attr-used")))] nm))
+        fns (reachable fns facts tus (when (or shape (seq used-vars))
+                                       (vec (concat [[:f "main"]] (map #(vector :f %) (sort ext-fns)) (map #(vector :v %) (sort (into ext-vars used-vars)))))))
         defined (set (map :name all-fns))
         ;; K3-S6 (K3-D3 (a)): a function holding an asm statement that runs an instruction is C's, printed by repr/c into a shim
         ;; TU beside the Rust (shim-text) and called through its external wrapper, counted as the C share (rung :C, class c2r-asm),
@@ -4354,9 +4428,9 @@
                                        y (loop [b base] (if (contains? @used b) (recur (str b "_")) b))]]
                              (do (swap! used conj y) [(first (results o)) (symbol y)]))))
         externs (atom {})
-        statics (atom (vec (sort ext-vars)))
+        statics (atom (vec (concat (sort ext-vars) (sort (remove ext-vars used-vars)))))
         rt (atom #{})]
-    (binding [*p* {:recs recs :tdnames tdnames :shape shape :shims shims :ext-vars ext-vars :uchar uchar :no-builtin no-builtin :defined defined :rname rname :externs externs :vars vars :statics statics :rt rt
+    (binding [*p* {:gattrs gattrs :recs recs :tdnames tdnames :shape shape :shims shims :ext-vars ext-vars :uchar uchar :no-builtin no-builtin :defined defined :rname rname :externs externs :vars vars :statics statics :rt rt
                    :snames (atom {}) :smembers (atom {}) :smut (into (static-muts unit) ext-vars) :taken (atom #{}) :bstatics (atom []) :strs (atom [])
                    :sbits (atom {}) :saligns (atom {}) :spacked (atom {}) :vtypes (atom {}) :vops (atom {})
                    :va-names (va-names unit)
@@ -4423,7 +4497,9 @@
                                           :else ['rs/fn (:fname r)])
                                    item (apply list (concat head [(:ps r)] tail))]
                                ;; (C2R_FAULT tu-nomangle: a TU's external items without their C symbol, 817's M4)
-                               [n (if (or (:main r) (and ext? (not (fault? "tu-nomangle")))) [(list 'rs/attr 'unsafe 'no_mangle) item] [item])])))
+                               ;; K3-S5 (queue 831): its section and inline hints (attr-forms) first
+                               [n (into (vec (attr-forms (get gattrs n) :fn))
+                                        (if (or (:main r) (and ext? (not (fault? "tu-nomangle")))) [(list 'rs/attr 'unsafe 'no_mangle) item] [item]))])))
             ;; U: census's P1, an object escaping as &raw mut; V: an unsafe fn; S: safe
             u? (fn [n] (seq (remove #{:union-object :union-value} (:p2 (crung n)))))
             rungs (into {} (for [[f r] results]
@@ -4472,13 +4548,44 @@
                             (if (vector? b)
                               (let [[_ et us] b] (list 'rs/static y [et (count us)] (mapv #(lit-form % et) us)))
                               (list 'rs/static y [(symbol "u8") (count b)] (list '* (list :bytes b))))))
+            ;; K3-S5 (queue 831; KDS §4.7): `weak` and `alias` through global_asm!, as Rust has no attribute for either: a weak
+            ;; definition `.weak NAME`, an alias's declaration `.globl NAME` and `.set NAME, TARGET`, each NAME and TARGET a
+            ;; symbol the unit defines under its C name (no_mangle); one of internal linkage (a mangled Rust symbol) not yet. A
+            ;; hosted program's weak definition is its symbol's only one, as one unit's: nothing to print (a TU's alone)
+            asm-lines (try (vec (concat
+                            (for [[n r] (sort-by key printed) :when (and shape (contains? (get gattrs n) "weak") (not (fault? "attr-weak")))]
+                              (if (and (contains? ext-fns n) (not (:main r)))
+                                (str ".weak " n)
+                                (machine! :shape (str "the weak function " n " not external (its symbol mangled)"))))
+                            (for [[nm _] (sort-by key vars) :when (and shape (contains? (get gattrs nm) "weak") (not (fault? "attr-weak")))]
+                              (if (contains? ext-vars nm)
+                                (str ".weak " nm)
+                                (machine! :shape (str "the weak object " nm " not external (its symbol mangled)"))))
+                            ;; (a hosted program's alias no function of it calls: its one unit never names it, nothing printed)
+                            (mapcat (fn [[a target]]
+                                      (cond
+                                        (and (not shape) (not (contains? @externs a))) nil
+                                        (or (and (contains? ext-fns target) (contains? printed target)) (contains? ext-vars target))
+                                        [(str ".globl " a) (str ".set " a ", " target)]
+                                        :else (machine! :shape (str "the alias " a " of " target ", which the unit does not define external"))))
+                                    aliases)))
+                           (catch arbace.lang.ExceptionInfo e (if (:c2r/machine (ex-data e)) {:asm-why (.getMessage e)} (throw e))))
+            asm-forms (when (and (vector? asm-lines) (seq asm-lines)) [(apply list 'rs/macro-call 'core.arch/global_asm! asm-lines)])
             why (into (sorted-map) (for [[f r] results :when (not (or (:fname r) (:shim r)))]
                                      [(:name f) [(or (:class r) (str (name (:rung r)) (when (:not-yet r) ", not yet"))) (:why r)]]))
             why (if (map? sforms) (assoc why "(statics)" ["S, not yet" (:static-why sforms)]) why)
             why (if (map? tforms) (assoc why "(structs)" ["S, not yet" (:struct-why tforms)]) why)
+            why (if (map? asm-lines) (assoc why "(attributes)" ["S, not yet" (:asm-why asm-lines)]) why)
             ok (and (seq fns) (empty? why) (or shape (some #(= "main" (:name %)) fns)))
+            ;; K3-S5 (queue 831): a crate root of the TU shape whose units name the kernel's panic() (defined, the hosted
+            ;; harness's stand-in, or declared): the panic handler calls it, the demo's (KDS §6.1); else musl's abort
+            ;; (C2R_FAULT tu-panic-abort: always abort)
+            demo-panic-c (when (= :crate shape)
+                           (cond (contains? printed "panic") (get rname "panic")
+                                 (contains? @externs "panic") (rust-name "panic")))
+            demo-panic (when-not (fault? "tu-panic-abort") demo-panic-c)
             ;; abort: the panic handler's (a module's crate has its own)
-            _ (when-not (or (= :module shape) (contains? @externs "abort"))
+            _ (when-not (or (= :module shape) demo-panic (contains? @externs "abort"))
                 (swap! externs assoc "abort" {:t {:k :fn :params [] :ret {:k :void}} :noreturn true}))
             fn-forms (vec (concat (mapcat (fn [f] (when-not (= "main" (:name f)) (items (:name f)))) fns)
                                   (items "main")))
@@ -4486,7 +4593,7 @@
                     (vec (concat
                           (when (= :module shape)
                             ;; K3-S1: a TU as a module, its crate's root another's (the hosted harness's, K3-D2; the kernel's)
-                            (concat (link-forms @externs link) (rt-module @rt) (vector-items) tforms aforms strforms sforms bforms fn-forms))
+                            (concat (link-forms @externs link) (rt-module @rt) (vector-items) tforms aforms strforms sforms bforms fn-forms asm-forms))
                           (when-not (= :module shape)
                            (concat
                           [(list 'ns (symbol (str "rs.main." id)) (list :require ['arbace.rust :as 'rs]))
@@ -4495,7 +4602,12 @@
                            (list 'rs/attr! 'no_main)]
                           (link-forms @externs link)
                           [(list 'rs/attr 'panic_handler)
-                           (list 'rs/fn 'c2r_panic ['_ (list '& 'core.panic/PanicInfo)] '-> '! (list 'unsafe (list 'abort)))]
+                           (list 'rs/fn 'c2r_panic ['_ (list '& 'core.panic/PanicInfo)] '-> '!
+                                 (if demo-panic
+                                   ;; K3-S5 (queue 831; KDS §6.1): the TU shape's handler, the demo's, calling the kernel's
+                                   ;; panic() (here the hosted harness's stand-in), its argument naming it (the handler judge's)
+                                   (list 'unsafe (list demo-panic (list 'as (list '.as_ptr (list :bytes (str panic-marker "\u0000"))) '(*const _))))
+                                   (list 'unsafe (list 'abort))))]
                           (rt-module @rt)
                           (vector-items)
                           tforms
@@ -4503,11 +4615,40 @@
                           strforms
                           sforms
                           bforms
-                          fn-forms)))))]
+                          fn-forms
+                          asm-forms)))))]
         {:forms forms :ok (boolean ok)
          ;; K3-S1: the records printed, by their C content (c-sig), for the names judge of a program of two units
          :snames (into {} (for [[k nm] @(:snames *p*)] [(c-sig k) (str nm)]))
          :exports (into ext-vars (filter printed ext-fns))
+         ;; K3-S5: the demo's handler selected by the shape (the handler judge's marker, pN/handler.txt), whatever the printing
+         :handler (when demo-panic-c panic-marker)
+         ;; K3-S5 (queue 831): what each GNU attribute must make of the object (the attributes judge's, bin/lib/core/c2r's
+         ;; c2r_attrs_bad), from the C alone, whatever the printing (a fault's): [KIND C-NAME SYM ARG], SYM `=S` a symbol S or
+         ;; `~N` the Rust item N's mangled symbol (internal linkage)
+         :attr-facts
+         (let [sym (fn [nm ext?] (str (if ext? "=" "~") (if ext? nm (str/replace (str (get rname nm nm)) #"^r#" ""))))
+               pstatics (set (when (vector? sforms) @statics))]
+           (vec (concat
+                 (for [[n r] (sort-by key printed) :let [ga (get gattrs n) ext? (or (:main r) (contains? ext-fns n)) y (sym n ext?)]
+                       f (concat (when-let [[sec] (get ga "section")] [["section" n y sec]])
+                                 (cond (contains? ga "always_inline") [["fnattr" n y "alwaysinline"]]
+                                       (contains? ga "noinline") [["fnattr" n y "noinline"]])
+                                 (when (contains? ga "cold") [["fnattr" n y "cold"]])
+                                 (when (and shape (contains? ga "weak")) [["weak" n y "-"]])
+                                 (when (:noreturn r) [["noreturn" n y "-"]]))]
+                   f)
+                 (for [[nm _] (sort-by key vars) :let [ga (get gattrs nm)]
+                       :when (or (contains? pstatics nm) (contains? ga "used"))
+                       :let [y (sym nm (contains? ext-vars nm))]
+                       f (concat (when-let [[sec] (get ga "section")] [["section" nm y sec]])
+                                 (when (contains? ga "used") [["used" nm y "-"]])
+                                 (when (and shape (contains? ga "weak")) [["weak" nm y "-"]]))]
+                   f)
+                 (for [t tus [_ o] (k/all-ops [t]) :when (= "unit.declare" (oname o))
+                       :let [e (get-in (attrs o) [:c.sub [1]]) [target] (get (gnu-attrs (:m e)) "alias")]
+                       :when (and target shape (= :x (:linkage e)))]
+                   ["alias" (:name e) (str "=" (:name e)) (str "=" target)]))))
          :shims shims
          :rungs rungs :why why :vset v-set
          :census (into {} (for [f fns] [(:name f) (:rung (crung (:name f)))]))
@@ -4632,18 +4773,31 @@
         unq (fn [fs] (for [f fs]
                        (if (and (seq? f) (symbol? (first f)) (= "rs" (namespace (first f))))
                          (let [h (name (first f))]
+                           (if (= h "macro-call")
+                             ;; an item macro call in a body: the call itself (K3-S5's global_asm!)
+                             (rest f)
                            ;; an attribute unqualified a keyword (:attr)
-                           (apply list (if (#{"attr" "attr!" "doc" "doc!"} h) (keyword h) (symbol h)) (rest f)))
+                           (apply list (if (#{"attr" "attr!" "doc" "doc!"} h) (keyword h) (symbol h)) (rest f))))
                          f)))]
     {:forms (when (and (:ok r1) (:ok r2))
               ;; a module's items unqualified (the printer's: rs/ only on a file's top level)
               (conj (:forms r2) (apply list 'rs/mod 'tu (unq (:forms r1)))))
-     :tu-forms (when (:ok rk) [(apply list 'rs/mod 'tu (unq (:forms rk)))])
+     ;; K3-S5 (queue 831): the TU as its own crate, as the kernel's build holds each TU (KDS §6.1): a library `#![no_std]`,
+     ;; the kernel profile of c2r_rt, its symbols its C names; no panic handler of its own (the demo's object holds the one
+     ;; every TU's crate links with, its `panic_handler` calling panic(): the crate root's handler here)
+     :tu-forms (when (:ok rk)
+                 (vec (concat [(list 'ns (symbol (str "rs.tu." id)) (list :require ['arbace.rust :as 'rs]))
+                               (list 'rs/file :path (str id ".tu.rs") :crate 'tu :edition 2024 :positions :lines)
+                               (list 'rs/attr! 'no_std)]
+                              (:forms rk))))
+     :handler (:handler r2)
      :ok (boolean (and (:ok r1) (:ok r2)))
      :rungs (merge (pre (:rungs r1)) (:rungs r2)) :why (merge (pre (:why r1)) (:why r2))
      :vset (into (set (map #(str "tu/" %) (:vset r1))) (:vset r2))
      :census (merge (pre (:census r1)) (:census r2))
      :shims (:shims r2) :shims-tu (:shims r1)
+     ;; K3-S5: the attributes judge's facts, the TU's internal symbols in its module (`~tu::N`)
+     :attr-facts (vec (concat (for [[k n y a] (:attr-facts r1)] [k n (str/replace y #"^~" "~tu::") a]) (:attr-facts r2)))
      :syms-bad syms-bad
      :reached (vec (concat (map #(str "tu/" %) (:reached r1)) (:reached r2)))
      :unsafe (+ (long (:unsafe r1 0)) (long (:unsafe r2 0))) :raw (+ (long (:raw r1 0)) (long (:raw r2 0)))
@@ -4719,6 +4873,14 @@
                                                                            ["shim.tu.c" (when tu2 (:read tu)) (:shims-tu r)]]
                                                          :let [sf (java.io.File. d ^String fname)]]
                                                    (if-let [st (when rd (shim-text [rd] shims))] (spit sf st) (.delete sf)))
+                                                 ;; K3-S5 (queue 831): the handler judge's marker (handler.txt), the demo's handler's
+                                                 (let [hf (java.io.File. d "handler.txt")]
+                                                   (if-let [m (:handler r)] (spit hf (str m "\n")) (.delete hf)))
+                                                 ;; K3-S5 (queue 831): the attributes judge's facts (attrs.tsv), when the C has any
+                                                 (let [af (java.io.File. d "attrs.tsv")]
+                                                   (if (seq (:attr-facts r))
+                                                     (spit af (apply str (for [x (:attr-facts r)] (str (str/join "\t" x) "\n"))))
+                                                     (.delete af)))
                                                  (spit f text)
                                                  ["ok" (get sv :S 0) (get sv :V 0) (count reached) (:unsafe r) (:raw r)
                                                   (cond (not= text text2) "differs"

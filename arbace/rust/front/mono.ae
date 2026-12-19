@@ -2185,6 +2185,10 @@
                  (cond (= p "Inline(Never)") "inline(never)" (= p "Inline(Always)") "inline(always)" (= p "Inline(Hint)") "inline"
                        (= p "NoMangle") "no_mangle" (= p "Cold") "cold"
                        (and p (str/starts-with? p "Lang(")) (str "lang:" (subs p 5 (dec (count p))))
+                       ;; queue 831 (K3-S5): `#[unsafe(link_section = "S")]` and `export_name`'s `link_section=S`,
+                       ;; `export_name=S` (the literal lower keeps, :eq-str)
+                       (and u (:eq-str a) (#{"link_section" "export_name"} (first (str/split u #"[ (=]"))))
+                       (str (first (str/split u #"[ (=]")) "=" (:eq-str a))
                        u (first (str/split u #"[ (=]"))
                        :else nil)))
              (:attrs (:node (c/def-of id))))))
@@ -2390,6 +2394,8 @@
           ;; internal mangling above: std's __rust_panic_cleanup)
           (and (not shim) (foreign-link-name def)) (foreign-link-name def)
           (names "no_mangle") (item-name-of def)
+          ;; queue 831 (828's review, L4): an `export_name` item's symbol the name it gives, as rustc's symbol_name
+          (some #(str/starts-with? % "export_name=") names) (some #(when (str/starts-with? % "export_name=") (subs % 12)) names)
           ;; (queue 600: a constructor too, DefKind::Ctor among is_globally_shared_function's kinds: std's
           ;; `FnOnce::call_once` of `Metadata` calls `_RNc...8Metadata0B5_`, a dependency's gimli `DwUt0` with std's crate)
           :else (v0-mangle def args (or (non-erasable? args) (and (or (#{"Fn" "AssocFn" "Closure"} (def-kind def))
@@ -3860,9 +3866,17 @@
                                  (for [[_ vs] vtables [_ v] vs :when (and (map? v) (not (error? v)) (:glue v)) g (drop-glues (:glue v))] g)))
           ext-items (concat ext-items (for [t glue] {:def (c/lang "drop_glue") :args [t] :shim :drop-glue}))
           item-fact (fn [k] (let [[d args] (if (vector? k) k [k []]) nm (:names (attrs-of d))]
-                              (try-fact #(cond-> {:def (print-path d) :def-id (def-id-text d) :instance (str "Item(" (def-id-text d) ")")
+                              (try-fact (fn [] (cond-> {:def (print-path d) :def-id (def-id-text d) :instance (str "Item(" (def-id-text d) ")")
                                                   :symbol (instance-symbol {:def d :args args}) :name (by-def k) :kind :fn}
-                                           (nm "track_caller") (assoc :track-caller true)))))
+                                           (nm "track_caller") (assoc :track-caller true)
+                                           ;; queue 831 (K3-S5): #[link_section] the function's section, #[inline(never)],
+                                           ;; #[inline(always)] and #[cold] its LLVM attributes, as rustc_codegen_llvm's
+                                           ;; from_fn_attrs (noinline, alwaysinline, cold)
+                                           (some #(str/starts-with? % "link_section=") nm)
+                                           (assoc :section (some #(when (str/starts-with? % "link_section=") (subs % 13)) nm))
+                                           (some #{"inline(never)" "inline(always)" "cold"} nm)
+                                           (assoc :fn-attrs (vec (concat (cond (nm "inline(always)") [:alwaysinline] (nm "inline(never)") [:noinline])
+                                                                         (when (nm "cold") [:cold])))))))))
           callees (into {} (for [d items :let [b (item-body d)] :when b blk (:blocks b) :let [t (:term blk) ft (call-fndef t)] :when ft]
                              [(second (second t)) (try-fact #(callee-fact ft))]))
           fsyms (into {} (for [d items :let [b (item-body d)] :when b blk (:blocks b) :let [t (:term blk) ft (call-fndef t)] :when ft
@@ -3895,6 +3909,9 @@
                                                     ;; (the path as build-run reads it from :def, the crate's segment dropped)
                                                     [(second (re-find #" ~ [^:]+::(.*)\)$" dt))
                                                      (cond-> {:symbol (instance-symbol {:def (:id d) :args []}) :def dt}
+                                                       ;; (queue 831, K3-S5: its #[link_section], codegen's global's section)
+                                                       (some #(str/starts-with? % "link_section=") (:names (attrs-of (:id d))))
+                                                       (assoc :section (some #(when (str/starts-with? % "link_section=") (subs % 13)) (:names (attrs-of (:id d)))))
                                                        (nil? (:expr (:node d))) (assoc :extern-block true)
                                                        (and (:expr (:node d)) (let [nm (:names (attrs-of (:id d)))] (or (extern-indicator? nm) (nm "used"))))
                                                        (assoc :export true))])
@@ -3925,6 +3942,12 @@
        :ext-items (vec (for [x ext-items] (assoc x :symbol (try-fact #(instance-symbol x)))))
        :rec-items rec-items
        :callees callees :fsyms fsyms :statics statics :static-defs static-defs :langsyms langsyms :vtables vtables :entry entry
+       ;; queue 831 (K3-S5): the root file's global_asm! templates' lines (expand leaves no item of them), the module's
+       ;; `module asm`, in order (codegen_global_asm's)
+       :global-asm (vec (for [[_ body] (re-seq #"(?s)global_asm!\s*\((.*?)\)\s*;" (root-source))
+                              [_ t] (re-seq #"\"((?:[^\"\\]|\\.)*)\"" body)
+                              line (str/split (str/replace t #"\\n" "\n") #"\n")]
+                          (str/replace line #"\\(.)" "$1")))
        ;; queue 464: the local closures' upvars and kinds by their types' texts, for the native library instances at a closure
        ;; type (build-run binds them around core-facts and the instances' layouts)
        :closure-upvars upvars :closure-kinds @*closure-kinds* :coroutine-layouts colayouts

@@ -2806,3 +2806,83 @@ t4, `int *tu_px = &tu_x;`, and s1b), the kernel's `LIST_HEAD` self-reference and
      (the review's mutant MA) were the roots not defined after the last body: a root defines over the declaration again, so
      codegen's guard against a declaration replacing a definition is untested and redundant today, kept for a module whose
      roots do not come last (item 2's (c)).
+
+### 15.15 K3-S5: the attributes and the unit as its own crate (queue 831)
+
+None of these is ruled: each is taken on its recommended option, for the user to confirm. Before 831 c2r printed no GNU
+attribute: c2r-attrs.c's Rust at 828's tip carries no section, no `#[used]` (keep_me and tu_initcall, which no function reads,
+were not printed at all), no inline hint, no `-> !` (tu_stop), and nothing for `weak` or `alias` (hook_alias absent).
+rust-front's expander refused `global_asm!` ("expand: no macro global_asm"), its codegen gave no section and no function
+attribute, and `export_name` kept the mangled symbol (828's review, L4).
+
+1. **The attributes, as c2r prints them** (K3-BRIEF §4, KDS §4.6-§4.7). c2r reads every place the checker keeps a declaration's
+   GNU attributes (`:c/attrs`, `:c/decl-attrs`, `:c/after-attrs`, ... as arbace.c.check's attr-items), each name's
+   declarations merged (gcc's duplicate_decls): `section("S")` `#[unsafe(link_section = "S")]` on a static or a function;
+   `used` on an object `#[used]`, and the object a root as an external one is (gcc keeps it though nothing names it);
+   `noinline` `#[inline(never)]`, `always_inline` `#[inline(always)]`, `cold` `#[cold]`; `noreturn` (or C11's `_Noreturn`) on
+   a void definition `-> !`, but for one whose end c2r finds reachable, with a return statement, or printed as §15.2's
+   dispatch (C: undefined, gcc warns), printed as before without it (831-D6 below); `weak` and `alias`
+   through one `global_asm!` item of the unit (item 2). External definitions keep `#[unsafe(no_mangle)]` (K3-S1).
+   `export_name` is never printed: c2r prints an external item under its C name, and an asm label (`int x asm("y")`) is not
+   in the checker's entries c2r reads (left for filing). A function's `used` (rust has `#[used]` for statics only) is not
+   printed.
+2. **831-D1, weak and alias through `global_asm!`.** A weak definition is `.weak NAME`, an alias's declaration `.globl A` and
+   `.set A, T`, all in one `core::arch::global_asm!(...)` at the unit's end, each NAME and T a symbol the unit defines under
+   its C name (no_mangle); one of internal linkage (a mangled symbol) is not yet, the program's `(attributes)` cause. A hosted
+   program (one unit) prints no `.weak` (its weak definition is its symbol's only one) and no alias that none of its
+   functions calls. Options: (a) this; (b) `#[linkage = "weak"]` (unstable, feature `linkage`; the kernel's Rust does not use
+   it); (c) an alias as a Rust function calling its target (another address and another symbol: code comparing the two
+   addresses, or a table of them, sees two). *Recommended and taken: (a)*, KDS §4.7's.
+3. **831-D2, the attributes judge.** One run cannot see a section or a binding, so a judge reads what the link would: c2r
+   writes each attribute's fact from the C alone (pN/attrs.tsv: section, used, weak, alias, fnattr, noreturn; what the
+   printing did not matter, so a fault dropping one is seen), and bin/lib/core/c2r's `c2r_attrs_bad` checks them after a run
+   that passes or is classed: the object's facts in a skeleton of rust-front's module (`c2r_attrs_skeleton`: each definition
+   a label of one byte in its section, `.globl` or `.weak` by its linkage, an alias `.set`, the module's `module asm` lines
+   as they are), assembled by Arbace's assembler (`bin/repr-asm object`) and read back by arbace.asm.elf (`object-dump`):
+   a symbol's section, its binding (STB_WEAK), an alias global at its target's section and value; the function attributes
+   on the module's `define` (no object carries them); `-> !` in the printed text. A failure is the row's `run=attrs` (the
+   corpus judge's `c2r-front`). No host tool. Options: (a) this; (b) an object of the whole module (Arbace has no LLVM code
+   generator to x86 machine code; large); (c) the printed text alone (cannot see codegen: rust-front's faults would pass).
+   *Recommended and taken: (a)*; the main host owes the oracle's view (item 9).
+4. **831-D3, `global_asm!` in rust-front.** The expander leaves no item for it (rustc's `ItemKind::GlobalAsm`, which the
+   MIR does not hold); mono reads the root file's `global_asm!` string templates in order (`:global-asm`: operands, `sym`
+   and `const`, and a call a macro writes are not read), build-run passes them (`mir/module-asm`) and codegen writes them
+   as `module asm` (rustc_codegen_ssa's codegen_global_asm). ci's lowering (arbace.cpp.lower's `module-asm-symbols`)
+   applies the symbol directives an assembler would: `.weak X` X's definition weak, `.globl A` with `.set A, T` an alias of
+   the function T (an `llvm/alias`, lowered to C's alias attribute); any other line is refused as before ("module asm").
+   Options: (a) this; (b) the template parsed into an item carried through lowering and HIR (rustc's own path; the front's
+   HIR records would then hold GlobalAsm items). *Recommended and taken: (a)*, (b) proposed for filing.
+5. **831-D4, rust-front's attributes.** `#[unsafe(link_section = "S")]` and `#[unsafe(export_name = "S")]` keep their
+   string (mono's local-attrs, `link_section=S`, `export_name=S`, from the literal lowering keeps); a static's and a
+   function's section is codegen's `section "S"`; `#[inline(never)]`, `#[inline(always)]` and `#[cold]` codegen's
+   `noinline`, `alwaysinline` and `cold` (rustc_codegen_llvm's from_fn_attrs); an `export_name` item's symbol is its name
+   (rustc's symbol_name; 828's review L4). Not as rustc: no `noreturn` on a `-> !` definition, `inlinehint` for `#[inline]`
+   never emitted (rustc's at opt-level 0 too), and a `#[used]` static stays external as 828-D3 made it (rustc: reachable,
+   hidden visibility). Options: (a) this; (b) also the attributes rustc derives (noreturn, inlinehint, nounwind; codegen's
+   comparisons with rustc's IR drop attributes today). *Recommended and taken: (a).*
+6. **831-D5, the unit as its own crate.** A pair's `pN.tu.rs` (`:tu-forms`, K3-S1's "the TU as the kernel's crate holds
+   it") is now a crate, not a module: a library `#![no_std]`, the TU's items at its root with the kernel profile of c2r_rt,
+   no panic handler (KDS §6.1: one hand-written demo object holds it for every TU). The judge's crate (the harness's root
+   with `mod tu`) selects its handler by the TU shape: when its units name `panic` (the kernel's panic(), defined as the
+   harness's stand-in or declared), the handler is the demo's, `panic(b"c2r: a Rust panic\0".as_ptr() as *const _)`; else
+   musl's abort as before. Options: (a) this; (b) each TU's crate its own handler (one crate links, two do not: rustc's
+   duplicate lang item, and vmlinux would hold several); (c) the handler in the TU crate behind a cfg. *Recommended and
+   taken: (a).* The handler judge: a crate with the demo's handler (pN/handler.txt, its argument) whose Rust run aborts
+   (status 134) without that text in its standard error (c2r_run_keep keeps it now) is `run=handler`. Fixture
+   c2r-tu-panic.c with its harness's stand-in writing its argument to standard error: ci's run aborts in the TU, the Rust's
+   in the stand-in, both alike (c2r-both-fault); 828's handler (musl's abort, what the control tu-panic-abort prints)
+   never reaches the stand-in, the run's status the same.
+7. **831-D6, a noreturn function that may return.** Options: (a) printed without `-> !` and no fact (the corpus's programs
+   whose noreturn function c2r cannot prove diverging stay translated); (b) not yet, the function's cause (stricter, but a
+   hosted program's run would no longer judge it); (c) `-> !` with an `unreachable_unchecked()` at the end (C's undefined
+   behavior made Rust's). *Recommended and taken: (a).*
+8. **Fixtures and controls.** c2r-attrs.c (with c2r-attrs.main.c: `4 40 9 12`, the alias called by its own symbol) and
+   c2r-tu-panic.c join c2r-sample's list. Controls, each the fixture faulted and caught: attr-section, attr-used,
+   attr-noinline, attr-always-inline, attr-cold, attr-weak and attr-noreturn (c2r's, the attributes judge), attr-alias (the
+   run: the harness's hook_alias defined nowhere, cirun's "undefined function hook_alias"), rf-section and rf-fn-attrs
+   (rust-front's codegen, the attributes judge), rf-module-asm (rust-front's, the run likewise), tu-panic-abort (the handler
+   judge).
+9. **Owed by the main host (the oracle tier).** rustc at the pinned toolchain on c2r-attrs.c's printed Rust (pN.rs and
+   pN.tu.rs, `--emit obj`, edition 2024) and on c2r-tu-panic.c's, then `readelf -sS` and `nm` on the objects: the sections
+   (.init.text, .init.data, .initcall6.init), keep_me and tu_initcall kept, hook STB_WEAK, hook_alias at hook's value, against
+   the attributes judge's skeleton; and rustc's IR for the function attributes.
