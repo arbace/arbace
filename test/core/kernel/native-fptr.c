@@ -2,9 +2,9 @@
    without musl (CI_NO_MUSL=1 bin/ci nodes) into native-fptr.nodes, raised into native-fptr.core (arbace.kernel.cstruct/
    flat-text, unit name native-fptr); its output through write(2). core.call-indirect to functions with a native entry
    (integer, double, float and long double ones, an aggregate's), chosen at run time from a table in the statics and from
-   parameters; recursion through a pointer; targets with no native entry (a variadic function's, a setjmp's prompt's) and a
-   native of ci (__syscall3) through pointers, their calls the evaluator's steps. bin/core-kernel native-sample runs it on the
-   evaluator, against native-fptr.out (its output and status), and natively, against the evaluator's run. */
+   parameters; recursion through a pointer; a variadic target (a native entry since queue 832); a setjmp's prompt (none)
+   and a native of ci (__syscall3) through pointers, their calls the evaluator's steps. bin/core-kernel native-sample runs
+   it on the evaluator, against native-fptr.out (its output and status), and natively, against the evaluator's run. */
 long __syscall3(long, long, long, long);
 typedef long sjbuf[8];
 int setjmp(sjbuf);
@@ -43,7 +43,7 @@ static long fibp(void *self, long n) {
 struct P { long a, b, c; };
 static long psum(struct P p, long k) { return p.a * k + p.b - p.c; }
 
-/* targets with no native entry: a variadic function, a setjmp's prompt; ci's own native */
+/* a variadic target (a native entry), a setjmp's prompt (none); ci's own native */
 static long vfirst(long n, ...) { return n * 5; }
 static sjbuf jb;
 static long jumpy(long a, long b) { if (setjmp(jb) == 0) return a + b + 1; return -1; }

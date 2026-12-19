@@ -113,7 +113,8 @@
 #                                         queue 819's wide calls: native-wcalls, -wframes, -wheld and -wlimbs (review 819's
 #                                         probes, each against its .out) and native-wframes L 120's live heap; queue
 #                                         832's native-agg, -fptr and -va (aggregates by value, calls through pointers,
-#                                         variadic calls, each against its .out) and their seven controls; the
+#                                         variadic calls, each against its .out) and their seven controls, and its
+#                                         review's native-shape (a call's shape, against its .out) and its five; the
 #                                         controls (an operation out of the template set, a word the decoder refuses, a mul
 #                                         made an add, back edges without their poll); CR12-P9's probe (a GC beside a native loop, with
 #                                         the poll and without). --decode-only (on any host, §17): the images checked by
@@ -649,7 +650,7 @@ EOF2
   # FILE.out's (the evaluator's when committed), and natively as the evaluator; native-wheld's with --native-nwide off must
   # differ (P37's control on a value Go holds across nested native calls)
   local pa pst wev pev pnat
-  for f in native-wcalls native-wframes native-wheld native-wlimbs native-agg native-fptr native-va; do
+  for f in native-wcalls native-wframes native-wheld native-wlimbs native-agg native-fptr native-va native-shape; do
     arbace_tool -m arbace.kernel.native emit "$dir/$f.core" "$nw/$f.img" --isa $isa || return 1
   done
   while read -r f pst pa; do
@@ -667,6 +668,7 @@ native-wlimbs 52 -
 native-agg 45 -
 native-fptr 27 -
 native-va 8 -
+native-shape 7 -
 EOF3
   # queue 832 (BACKEND-PILOT.md §21, ci's convention): aggregates by value and returned (native-agg: deep's recursion with an
   # aggregate parameter, nest's with an aggregate result, keepsret's and pass2's calls), calls through pointers (native-fptr:
@@ -702,6 +704,40 @@ ret-nocopy native-agg
 va-skew native-va
 icall-first native-fptr
 EOF4
+  # queue 832's review (BACKEND-PILOT.md §21.5): native-shape's calls through pointers by their shape: mk3's and twist's
+  # (aggregate results) and wmk's (a wide one) entered from Go once each, the twelve long(long) functions taken before them
+  # not crowding them out of the candidates, and vw and vvoid (void, called through a pointer typed to return __int128)
+  # never called natively there; its five controls, each rule broken changing its own line of the output (rets-any: stale,
+  # a void callee's stale result registers, a count in range, taken as its result: the silent half of M1, before wvoid's
+  # count out of range; va-noround: odd, an aggregate vararg's size not rounded; vargs-any: pack, a reader of ci's list of
+  # its further arguments called natively; sret-skew: vcall, the hidden result's address 8 bytes on, over the variadic
+  # caller's own first argument), and shape-any (the candidates whatever their prototype) crowding mk3 and twist out again
+  n=$((n + 1)); r=$(awk -F'\t' '$2 ~ /^(mk3|twist|wmk|vw|vvoid)$/ { print $2 ": " $3 ", " $4 }' "$nw/native-shape-.report")
+  if [ "$(grep -c '^\(mk3\|twist\|wmk\): native, .*; 1 entries, ' <<< "$r")" = 3 ] && [ "$(grep -c '^\(vw\|vvoid\): native, .*; [2-9] entries, ' <<< "$r")" = 2 ]; then
+    echo "   ok   a call's shape: mk3, twist and wmk entered from Go once each beside twelve long(long) candidates; $(grep '^\(vw\|vvoid\): ' <<< "$r" | sed 's/: native, [^;]*; \([0-9]* entries\).*/: \1/' | tr '\n' ' ')"
+  else echo "   FAIL a call's shape: $(tr '\n' ' ' <<< "$r" | cut -c1-400)"; bad=$((bad + 1)); fi
+  local cl ol nl rd
+  while read -r cm cl; do
+    arbace_tool -m arbace.kernel.native emit "$dir/native-shape.core" "$nw/native-shape-$cm.img" --isa $isa --$cm || return 1
+    rd=$(mktemp -d "$TMPDIR/nat.XXXXXX"); n=$((n + 1))
+    (cd "$rd" && timeout 60 "$flat_exe" --native "$nw/native-shape-$cm.img" --native-report "$rd/report" "$dir/native-shape.core" < /dev/null > out 2> err)
+    if [ "$cl" = - ]; then
+      r=$(awk -F'\t' '$2 ~ /^(mk3|twist)$/ { sub(/^[^;]*; /, "", $4); split($4, a, ","); print $2 ": " a[1] }' "$rd/report" | tr '\n' ' ')
+      if [ -s "$rd/report" ] && ! grep -q ': 1 entries' <<< "$r"; then echo "   ok   control $cm: native-shape's mk3 and twist crowded out (${r% })"
+      else echo "   FAIL control $cm: native-shape's mk3 and twist still called natively (${r% })"; bad=$((bad + 1)); fi
+    else
+      ol=$(grep "^$cl " "$dir/native-shape.out"); nl=$(grep "^$cl " "$rd/out")
+      if [ "$ol" != "$nl" ]; then echo "   ok   control $cm: native-shape's $cl line rejected by the judge (${nl:-none}, the evaluator's ${ol#$cl })"
+      else echo "   FAIL control $cm: native-shape's $cl line is the evaluator's"; bad=$((bad + 1)); fi
+    fi
+    rm -rf "$rd"
+  done <<'EOF5'
+rets-any stale
+va-noround odd
+vargs-any pack
+sret-skew vcall
+shape-any -
+EOF5
   # a wide parameter of more than two limbs (queue 832, arm64's: its stride up to 16 limbs; amd64's wide class is its steps,
   # CR12-A13): native-wcalls' h256 (a _BitInt(256) parameter) called natively from main (19 calls), its 20 calls from via256
   # steps (the argument a call's result Go holds: P37); the control: the top limb's store left out (emit --wide-notop)
@@ -893,7 +929,7 @@ run_native_decode() {
   case $isa in amd64|arm64) ;; *) echo "core-kernel native-sample --decode-only: amd64 or arm64" >&2; return 2 ;; esac
   "$root/bin/lib/core/flat-build" --ensure >&2 || return 1
   rm -rf "$nw"; mkdir -p "$nw"
-  for f in c-sample native-sample native-oob native-fenv native-wcalls native-wframes native-wheld native-wlimbs native-agg native-fptr native-va; do
+  for f in c-sample native-sample native-oob native-fenv native-wcalls native-wframes native-wheld native-wlimbs native-agg native-fptr native-va native-shape; do
     arbace_tool -m arbace.kernel.native emit "$dir/$f.core" "$nw/$f.img" --isa $isa || return 1
     r=$("$flat_exe" --native-check "$nw/$f.img"); st=$?; n=$((n + 1))
     if [ $st = 0 ] && ! grep -q $'\trefused\t' <<< "$r"; then echo "   ok   $f: ${r##*$'\n'}"

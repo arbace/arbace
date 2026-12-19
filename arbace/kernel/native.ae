@@ -17,7 +17,8 @@
                          [--no-va-store] [--bits-unsigned] [--no-vla-sp] [--igoto-first] [--x87-trunc] [--wide-nocarry]
                          [--x87-any-mode] [--x87-no-inexact] [--sj-after] [--wdiv-nosign]
                          [--red-zone] [--write-r14] [--agg-off] [--agg-byref] [--agg-short] [--sret-off] [--ret-nocopy]
-                         [--va-skew] [--icall-first] [--ret-step] [--wide-notop]
+                         [--va-skew] [--icall-first] [--ret-step] [--wide-notop] [--rets-any] [--shape-any] [--va-noround]
+                         [--vargs-any] [--sret-skew]
                           the unit's code commands emitted into the native image IMAGE for the ISA (arm64 by default: its
                           words, each with its form; amd64: its instructions, each with its offset, bytes, form and the
                           matcher's MCInst text, CR12-A8), the exit tables, the refusals; --without takes kinds out of the
@@ -61,7 +62,12 @@
                           temporary's (a wrong place), --ret-nocopy an aggregate
                           return's copy left out, --va-skew the variadic arguments written 8 bytes past their area's start (a
                           wrong va_list offset), --icall-first a call through a pointer always its first candidate's,
-                          --wide-notop (arm64's) a wide parameter of more than two limbs stored without its top limb;
+                          --wide-notop (arm64's) a wide parameter of more than two limbs stored without its top limb,
+                          --rets-any a used result taken from a callee returning nothing (a wrong result's class),
+                          --shape-any a call through a pointer's candidates whatever their prototype (the target crowded
+                          out), --va-noround a variadic aggregate's size not rounded to 8, --vargs-any a function reading
+                          ci's list of its further arguments called natively, --sret-skew the hidden result's address 8
+                          bytes past its temporary;
                           --ret-step (a path's control: the run must stay the evaluator's) an aggregate return's copy in a
                           natively called frame always its step (Go's RetM there, then the native return)
   -main emit-list DIR LIST [--isa arm64|amd64]
@@ -221,7 +227,8 @@
 (def ^:dynamic *fnrefs* #{})   ; the functions whose address the unit takes (its core.fn-ref operations): an indirect call's
                                ; candidates (queue 832, CR12-P39)
 (def ^:dynamic *abi-mutants* #{}) ; queue 832's controls of ci's convention (emit --agg-off, --agg-byref, --agg-short,
-                               ; --sret-off, --ret-nocopy, --va-skew, --icall-first): each a rule broken, the judge must reject
+                               ; --sret-off, --ret-nocopy, --va-skew, --icall-first, --wide-notop, and the review's: --rets-any,
+                               ; --shape-any, --va-noround, --vargs-any, --sret-skew): each a rule broken, the judge must reject
 (def max-icands
   "The most candidates an indirect call compares its pointer with (queue 832, CR12-P39): more, and the rest are its step."
   8)
@@ -757,7 +764,8 @@
 (defn- argsize
   "ci's argSize of a variadic argument of class k (an aggregate's mark [:m SIZE]): 8, or the aggregate's size rounded to 8."
   [k m]
-  (if (vector? m) (bit-and-not (+ (lng (second m)) 7) 7) 8))
+  ;; emit --va-noround leaves the rounding out (a control: the next argument at the aggregate's end)
+  (if (vector? m) (if (:va-noround *abi-mutants*) (lng (second m)) (bit-and-not (+ (lng (second m)) 7) 7)) 8))
 
 (defn call-plan
   "A call's arguments as the callee c's frame takes them natively, ci's Call's convention (queue 832, BACKEND-PILOT.md §21):
@@ -817,10 +825,22 @@
         fpk (when indirect (first ocls))
         [fp args ocls] (if indirect [(first args) (vec (rest args)) (vec (rest ocls))] [nil args ocls])
         known #{:fn :args :sret}
+        sret? (boolean (when-let [[sv] (:sret as)] (not (zero? (lng sv)))))
+        nx (+ (count args) (if sret? 1 0))
+        ;; the call's shape (the review of 832, M1 and M2): a result used only from a callee that returns one of its class
+        ;; (a void callee's return sets x0 or RAX alone, a wide result's high limb and count stale; emit --rets-any, a
+        ;; control, takes it as before); a call through a pointer only to a callee whose prototype takes it: as many
+        ;; arguments as its parameters (at least, when variadic) and the hidden result's address exactly when it returns an
+        ;; aggregate (emit --shape-any, a control, admits every callee its plan takes, crowding the candidates)
         fit (fn [c]
               (when (and (every? known (keys as))
-                         (or (nil? res) (and (#{:i :f :w} rcls) (every? #{rcls} (:rets c))
-                                             (or (not= :w rcls) (contains? *wregs* res)))))
+                         (or (nil? res) (and (#{:i :f :w} rcls)
+                                             (or (seq (:rets c)) (:rets-any *abi-mutants*))
+                                             (every? #{rcls} (:rets c))
+                                             (or (not= :w rcls) (contains? *wregs* res))))
+                         (or (not indirect) (:shape-any *abi-mutants*)
+                             (and (if (:variadic c) (>= nx (count (:params c))) (= nx (count (:params c))))
+                                  (= sret? (boolean (:ret-agg c))))))
                 (call-plan c as args ocls)))
         cands (when *ncall*
                 (if indirect
@@ -920,7 +940,7 @@
   aggregate's of at most max-inline bytes (queue 832: the caller copies it into the C frame); variadic or not (queue 832: not
   reading ci's own list of its further arguments); an aggregate's return of at most max-inline bytes (queue 832, ci's RetM), a wide return only of a type known of at most two limbs, every wide type it names within the ISA's
   stride (its wide registers' native area in the arena, after its float slots); {:NI :ni :NF :nf :NW :wstride :frame :params
-  [[CLASS SLOT-OR-OFF F32-OR-TYPE] ...] :rets #{CLASS} :ret-f32 BOOL} (its integer slots, then its float slots, then its wide
+  [[CLASS SLOT-OR-OFF F32-OR-TYPE] ...] :rets #{CLASS} :ret-agg BOOL :ret-f32 BOOL} (its integer slots, then its float slots, then its wide
   registers, in the arena), else nil."
   [op]
   (let [as (:attrs (k/op-opts op))
@@ -937,9 +957,11 @@
     (when (and ;; a variadic function (queue 832): its further arguments in memory above its frame, as ci's Call writes them;
                ;; not one reading ci's own list of them (Frame.VArgs: __builtin_va_arg_pack and its length), which a natively
                ;; called frame has not
-               (not-any? (fn [o] (or (= 'core.va-pack-len (k/op-name o))
-                                     (some #{:pack} (:args (:attrs (k/op-opts o))))))
-                         ops)
+               ;; (emit --vargs-any, a control, leaves the test out)
+               (or (:vargs-any *abi-mutants*)
+                   (not-any? (fn [o] (or (= 'core.va-pack-len (k/op-name o))
+                                         (some #{:pack} (:args (:attrs (k/op-opts o))))))
+                             ops))
                (every? (fn [p] (or (and (#{2 3} (count p)) (= :slot (first p))) (wide-param p max-limbs) (agg-param p))) ps)
                (<= (fn-wlimbs ops) max-limbs)
                (every? (fn [t] (and t (<= (:limbs t) 2))) wrets)
@@ -951,6 +973,7 @@
                (<= (* 8 (+ record-words NI NF)) 32760)
                (<= (* 8 (+ record-words NI NF (* NW stride))) 1048576))
       {:NI NI :ni (lng (:ni as)) :NF NF :nf (lng (:nf as 0)) :NW NW :wstride stride :frame (lng (:frame as 0)) :rets rets
+       :ret-agg (boolean (some (fn [o] (and (= 'core.return (k/op-name o)) (agg-ret? o))) ops))
        :ret-f32 (not (zero? (lng (:ret-f32 as 0)))) :variadic (not (zero? (lng (:variadic as 0))))
        :params (mapv (fn [p] (or (wide-param p max-limbs) (agg-param p)
                                  (if (= 3 (count p))
@@ -1120,7 +1143,9 @@
                               *abi-mutants* (set (keep {"--agg-off" :agg-off "--agg-byref" :agg-byref "--agg-short" :agg-short
                                                         "--sret-off" :sret-off "--ret-nocopy" :ret-nocopy "--va-skew" :va-skew
                                                         "--icall-first" :icall-first "--ret-step" :ret-step
-                                                        "--wide-notop" :wide-notop} more))
+                                                        "--wide-notop" :wide-notop "--rets-any" :rets-any
+                                                        "--shape-any" :shape-any "--va-noround" :va-noround
+                                                        "--vargs-any" :vargs-any "--sret-skew" :sret-skew} more))
                               *refuse-fns* (set (some-> (opt more "--refuse") (str/split #",")))]
                       (summary (write-image! unit image without)))]
              (println (str "core.kernel native: " st "; " (quot (- (System/nanoTime) t0) 1000000) " ms")))
@@ -1159,5 +1184,5 @@
                   (when (:names st) (println (str "names: " (str/join " " (:names st)))))
                   (flush)
                   (System/exit (if (seq (:unresolved st)) 1 0)))
-    (do (println "usage: arbace.kernel.native emit UNIT IMAGE [--isa arm64|amd64] [--without KIND,...] [--no-poll] [--no-entry-poll] [--no-ncall] [--no-fallback] [--no-regs] [--no-spill] [--no-wsync] [--no-warea] [--f32-fcvt] [--refuse F,...] [--no-ycopy] [--no-va-store] [--bits-unsigned] [--no-vla-sp] [--igoto-first] [--x87-trunc] [--wide-nocarry] [--x87-any-mode] [--x87-no-inexact] [--sj-after] [--wdiv-nosign] [--red-zone] [--write-r14] [--agg-off] [--agg-byref] [--agg-short] [--sret-off] [--ret-nocopy] [--va-skew] [--icall-first] [--ret-step] [--wide-notop] | emit-list DIR LIST [--isa arm64|amd64] | mutate HOW IMAGE OUT | templates SOURCE IMAGE [--isa arm64|amd64]")
+    (do (println "usage: arbace.kernel.native emit UNIT IMAGE [--isa arm64|amd64] [--without KIND,...] [--no-poll] [--no-entry-poll] [--no-ncall] [--no-fallback] [--no-regs] [--no-spill] [--no-wsync] [--no-warea] [--f32-fcvt] [--refuse F,...] [--no-ycopy] [--no-va-store] [--bits-unsigned] [--no-vla-sp] [--igoto-first] [--x87-trunc] [--wide-nocarry] [--x87-any-mode] [--x87-no-inexact] [--sj-after] [--wdiv-nosign] [--red-zone] [--write-r14] [--agg-off] [--agg-byref] [--agg-short] [--sret-off] [--ret-nocopy] [--va-skew] [--icall-first] [--ret-step] [--wide-notop] [--rets-any] [--shape-any] [--va-noround] [--vargs-any] [--sret-skew] | emit-list DIR LIST [--isa arm64|amd64] | mutate HOW IMAGE OUT | templates SOURCE IMAGE [--isa arm64|amd64]")
         (System/exit 2))))
