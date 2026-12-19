@@ -1801,11 +1801,14 @@ no hoisting into statements as Go needs.
   `c2r_rt`'s division), passed through `...` as words (the variadics below); gcc's `__builtin_add_overflow`, `_sub_` and `_mul_`
   storing into one (queue 799, pr84169) compute the exact result of operands of 64 bits or less in `i128` (`u128` for two
   unsigned 64-bit factors), its overflow a negative value into `u128` or a value above `i128::MAX` into `i128`, none in the
-  result's own type; a 128-bit operand of theirs is not yet. `_BitInt(N)` of any N, `long double` (x87's 80 bits), `_Float128`,
-  the decimal types and `_Complex` are classed `c2r-wide`: a `_BitInt(N)` of N up to 128 needs its N bits kept on every store
-  and operation (masked as CR4b's, its overflow at N bits, its conversions from N bits), not printed yet (queue 799 left it:
-  the corpus holding them, gcc-bitint-run, is outside te10, the mirror and c2r-sample, and most of its programs hold wider
-  ones too); the others a `c2r_rt` port of crt's `Wide` (go/arbace/crt) as a later rung. Fixture: test/core/kernel/c2r-int128.c.
+  result's own type; a 128-bit operand of theirs is not yet. `long double` (and `_Float64x`) is x87's 80 bits in a `u128`, its
+  arithmetic `c2r_rt`'s `f80_*`, a port of crt's (queue 818, 818-D1), and `_Complex` a `#[repr(C)]` struct of its two parts,
+  its operators ci's builder's (818-D2); both refused `c2r-wide` by name where no Rust type passes them (§15.13).
+  `_BitInt(N)` of any N, `_Float128` and the decimal types are classed `c2r-wide`: a `_BitInt(N)` of N up to 128 needs its N
+  bits kept on every store and operation (masked as CR4b's, its overflow at N bits, its conversions from N bits), not printed
+  yet (queue 799 left it: the corpus holding them, gcc-bitint-run, is outside te10, the mirror and c2r-sample, and most of its
+  programs hold wider ones too); `_Float128` a second format of the same port (binary128). Fixtures:
+  test/core/kernel/c2r-int128.c, c2r-ldouble.c, c2r-ldouble-refusals.c, c2r-complex.c.
 - **GNU vectors** (round 8; ci's builder's CS320 (a): `vec-binary`, `vec-unary`, `vec-shuffle`, `vec-as-array`). A vector
   type is `#[repr(C, align(N))] #[derive(Clone, Copy)] struct VecT { v: [T; L] }` (`VecI32x4`, one a lane type and count), N the
   checker's size and its alignment (GCC's: a vector is aligned to its size), held by its layout line `size_of == N &&
@@ -2577,3 +2580,69 @@ struct resolved through the first: refused by the run judge).
   wrapper's arguments reversed: the run) and asm-unqualified (the wrapper named by the function alone: the run).
 - **Left of S1:** the attributes of K3-BRIEF §4 (`section`, `used`, `weak`, `alias`, `noreturn`, the inline ones); the TU as a
   crate of its own with the demo's panic handler (today the TU is a module, its crate's root another's).
+
+### 15.13 Round 14's decisions (queue 818)
+
+Each taken on its recommended option, for the user to confirm (none is ruled); the classes left keep their reasons (§15.3,
+test/core/c2r-divergences.edn).
+
+1. **818-D1, `long double`.** ci's is x87's 80-bit extended in software (crt's `Wide` of N 80, wty `q80`, queue 522's CR3 (a)),
+   16 bytes aligned 16 as the psABI lays it out. (a) A `u128` holding its bits (the 64-bit significand with its integer bit in
+   bits 0-63, the sign and exponent in 64-79, the rest 0: x87's bytes in memory), its arithmetic `c2r_rt`'s `f80_*`, a port of
+   crt's exact paths (fpack, qun, qAddSub, qMul, qDiv, qCmp, qtrunc, fbits, WFromFloat64): each result the exact one rounded
+   once to nearest even, a NaN operand giving x87's default NaN (negative, quiet), the integers' conversions exact up to 64 bits
+   and rounded once beyond, the binary formats' conversions rounded once (no double rounding through f64), a conversion to an
+   integer the low bits of its value truncated toward zero (ci's W2I: crt's Uint64 of qtrunc, a NaN or an infinity 0), a
+   constant's bits ci's builder's (arbace.c.build's q128-hex of the checker's exact decimal), an operation of two constants
+   folded the same way where no special value takes part and its result is no zero (a static's initializer: complex-7's
+   `1.1L + 2.2iL`), gcc's classification builtins of a long double inline as ci's builder's wide case (`__builtin_isnanl`,
+   `isinfl`, `finitel`, `signbitl`, `fabsl`), musl's `fabsl` and `copysignl` as their bit operations on the sign; (b) `f64` (CS35's old rule, which
+   ci left at queue 522: every line printing more than 53 bits differs from ci); (c) a `#[repr(C, align(16))]` struct of
+   `[u8; 16]` with the same functions (the same layout, a name instead of `u128`, and a derive on every program); (d) C shims
+   (rung C, ci's own arithmetic: no Rust in the program's arithmetic at all); (e) Rust's `f128` (binary128: not x87's format,
+   and rust-front's back end stubs it). *Recommended and taken: (a).* What it does not cover is refused `c2r-wide` by its
+   construct: a long double through a C function's `...` (printf's `%Lf`: x87's class passes it in memory, no Rust type's
+   does), a C function's long double parameter or result (musl's `sqrtl`), a conversion to a 128-bit integer, `_Float128`
+   (binary128: a second format of the same port, not built: no program of te10, the mirror or c2r-sample holds one alone).
+   The `...` case is the one the sample meets (mir/lacc's long-double-load.c and cgo-ops-builtins.c print through `%Lf`):
+   (f) a call of a C variadic function holding a long double made a per-unit C shim (K3-S6's, rung C: `printf (fmt, x)` with
+   x's bits copied into a `long double`), the C share growing by each such call, is the alternative for the user, not built.
+   Fixtures: test/core/kernel/c2r-ldouble.c (equal to ci), c2r-ldouble-refusals.c (each refusal by name); controls
+   `f80-round` (a tie rounded up: c2r-ldouble.c's `even` line) and `f80-fold` (below).
+2. **818-D2, `_Complex`.** (a) `#[repr(C)] #[derive(Clone, Copy)] struct CplxT { re: T, im: T }`, one a part type (`CplxF64`,
+   `CplxF32`, `CplxLd` of 818-D1's parts, `CplxI32` and the other integer parts of GNU's complex integer types, CS105), its
+   operators ci's builder's (carith, icarith, wcarith: + and - by parts, * as (ac - bd) + (ad + bc)i, / of floating parts as
+   ((ac + bd) + (bc - ad)i) / (cc + dd), gcc -O0's formulas without __muldc3's and __divdc3's care for infinities, SPEC §13's
+   complex-edge class on ci's side), each part's arithmetic its type's (float's in f32, an integer part's wrapping), == and !=
+   by parts, `~` the conjugate, GNU's `__real__` and `__imag__` the struct's fields (lvalues too), a conversion by parts (a real
+   value the real part, the imaginary 0; to a real type the real part; to _Bool either part nonzero), musl's creal, cimag and
+   conj (and their f, l and `__builtin_` spellings) inline as the part, the part and the negated imaginary part, its operands
+   bound once in order; (b) `[T; 2]` (no field names, the same layout, `__real__` an index); (c) rung C shims for every
+   operator. *Recommended and taken: (a).* Refused `c2r-wide` by name: a complex value through a C function's `...` or to or
+   from a C function (their SSE and x87 classes are no struct's in every case), a division of complex integers (gcc's wide
+   method, an integer division with a zero test of its own: not built), a part type wider than 64 bits other than
+   long double's. Fixture: test/core/kernel/c2r-complex.c.
+3. **818-D3, a constant expression of long double.** ci's builder emits the checker's value for any expression the checker
+   folds (build.ae's `const-node` of `:v`), and the checker keeps an exact value (`:ld`) for a literal, a sign and a conversion
+   only: `1.0L / 3` is the double 1/3 widened, where gcc folds in x87's precision (`(1.0L / 3) * 3 == 1.0L` is 1 under gcc,
+   0 under ci). (a) c2r follows ci (the operation's `:value` as the constant, as the builder takes it), the run equal to ci's;
+   (b) c2r computes it at run time, exact to 64 bits, gcc's answer, ci's run differing; (c) the checker keeps exact values
+   through + - * / of long double, ci and c2r both gcc's (a checker change, out of this round). *Recommended and taken: (a)*,
+   with (c) owed to ci: the oracle tier's gcc will show it, and the fix belongs to the checker, where c2r then follows without
+   a change. Control `f80-fold` ((b): c2r-ldouble.c's `third` and `t*3==1` lines differ from ci's).
+4. **818-D4, the classes left this round.** `_BitInt` stays `c2r-wide` (799-D7); `_Float128` and the decimal types stay
+   `c2r-wide` with their reasons (torture-execute's only one left besides 990413-2's shimmed `sqrtl` is pr80692's `_Decimal64`).
+   c2r-vla's rest and c2r-va's rest are round 15's, each refusal naming its construct as before:
+   - *c2r-vla:* a VLA in a struct (GNU's: 20020412-1, 20040308-1, 20070919-1, align-nest, pr82210; its members' offsets
+     computed at run time, ci's `dyn-member`, which a `#[repr(C)]` struct cannot hold: the options are a byte buffer with
+     computed offsets, or a struct per evaluation), a pointer to a VLA (pr22061-1, -3, -4: its stride the VLA's size, a value
+     beside the pointer), a typedef's, and a static one (C refuses it, 6.7.6.2p2: the class names the program's error).
+   - *c2r-va:* a va_list behind a pointer (pr64979, stdarg-1's `pap`), in a struct (va-arg-13), in a static (va-arg-14,
+     stdarg-1's `gap`, va-arg-trap-1), in the heap (va-arg-21). ci's va_list is a `void *` (8 bytes, doc/c/SPEC.md §7.9) and Rust's
+     `VaList` is no such object (a lifetime, and its size the target's `va_list`'s): (a) a pointer to the VaList for the
+     pointer case alone, (b) the VaList's bytes copied into the object (a struct's, a static's) and read back through a
+     pointer, which needs VaList's layout pinned. *Recommended: (a) next round for pr64979*, (b) only once the layout is
+     known. The promotions-undefined types (`va_arg (ap, char)`, `short`, `float`) appear in no program of te10, the mirror or
+     c2r-sample: ci reads the slot's low bytes (build.ae's va-arg: a place of the type at the slot), gcc 15.2 traps
+     (`if this code is reached, the program will abort`), so a rule would follow ci against gcc; left refused until a program
+     asks.

@@ -170,6 +170,8 @@
     (machine! :vla (str "the kernel profile has no heap: " (if (str/starts-with? h "alloca") "alloca" "a variable length array"))))
   (swap! (:rt *p*) conj h) (symbol "c2r_rt" h))
 
+(declare f80-items)
+
 (defn- sha256-hex ^String [^String s]
   (let [d (.digest (java.security.MessageDigest/getInstance "SHA-256") (.getBytes s java.nio.charset.StandardCharsets/UTF_8))]
     (apply str (map #(format "%02x" (bit-and (long %) 0xff)) d))))
@@ -177,6 +179,8 @@
 (defn- signed? [t] (second (int-info t)))
 
 (defn- float-t? [t] (contains? '#{f32 f64} t))
+(defn- cplx-t? "A complex type's Rust type ({:cplx PART :name S}, cplx-type!: 818-D2)." [t] (and (map? t) (contains? t :cplx)))
+(defn- f80-t? "long double's Rust type (818-D1): x87's 80 bits in a u128, c2r_rt's f80_* its arithmetic." [t] (= 'f80 t))
 
 (declare conv-ptr conv-vec str-ptr in-unsafe rust-name lit-form to-int binary negate conv fresh! str-type zero-form)
 (defn- ptr-t? [t] (and (map? t) (contains? t :ptr)))
@@ -286,7 +290,7 @@
         (swap! (:snames *p*) assoc k nm)
         nm)))
 
-(declare rtype vec-type!)
+(declare rtype vec-type! cplx-type!)
 
 (defn- pointee
   "A pointer's pointee as Rust's: void and an incomplete struct u8 (an opaque byte, never read)."
@@ -310,8 +314,12 @@
       (:ulong :ullong) 'u64
       :float 'f32 :double 'f64
       :int128 'i128 :uint128 'u128
+      ;; long double and _Float64x (818-D1): x87's extended in software, ci's q80, its bits a u128 (c2r_rt's f80_*)
+      (:ldouble :float64x) 'f80
       ;; the wide types Rust lacks (§15.3): classed c2r-wide
-      (:ldouble :float64x :float128 :float128x :dec32 :dec64 :dec128 :dec64x :complex :bitint :ubitint)
+      ;; _Complex (818-D2): a #[repr(C)] struct of its two parts (cplx-type!)
+      :complex (cplx-type! t)
+      (:float128 :float128x :dec32 :dec64 :dec128 :dec64x :bitint :ubitint)
       (machine! :wide (str "type " (name (:k t))))
       :enum (let [[_ rec] (rec-of t)] (rtype (or (:under rec) {:k :uint})))
       :array (cond ;; a variable length array: refused until c2r_rt has a scoped allocator (§15.2, c2r-vla)
@@ -347,7 +355,9 @@
         (fnp-t? r) (list 'Option (fn-sig (:fnp r)))
         (struct-t? r) (:name r)
         (vec-t? r) (:name r)
+        (cplx-t? r) (:name r)
         (va-t? r) 'core.ffi/VaList
+        (f80-t? r) 'u128
         :else r))
 
 (declare struct-members member-r)
@@ -355,6 +365,8 @@
   (cond (vector? r) (ralign (second r))
         (vec-t? r) (:size r)
         (or (ptr-t? r) (fnp-t? r)) 8
+        (f80-t? r) 16
+        (cplx-t? r) (ralign (:cplx r))
         (struct-t? r) (let [ms (struct-members (:struct r))]
                         (or (get @(:saligns *p*) (:struct r)) (get @(:spacked *p*) (:struct r)) (reduce max 1 (map #(ralign (:r %)) ms))))
         (float-t? r) (if (= r 'f32) 4 8)
@@ -364,6 +376,8 @@
   (cond (vector? r) (* (long (rsize (second r))) (long (nth r 2)))
         (vec-t? r) (:size r)
         (or (ptr-t? r) (fnp-t? r)) 8
+        (f80-t? r) 16
+        (cplx-t? r) (* 2 (long (rsize (:cplx r))))
         (struct-t? r) (:size (get (:recs *p*) (:struct r)))
         (float-t? r) (if (= r 'f32) 4 8)
         :else (quot (long (first (get int-info r [8]))) 8)))
@@ -384,6 +398,24 @@
               taken (set (concat (map str (vals (:rname *p*))) (map str (vals @(:snames *p*))) (map #(str (:name %)) (vals @(:vtypes *p*)))))
               nm (symbol (loop [b (str "Vec" (str/upper-case (subs stem 0 1)) (subs stem 1))] (if (contains? taken b) (recur (str b "_")) b)))
               v {:vec elt :lanes lanes :size n :name nm :stem stem}]
+          (swap! (:vtypes *p*) assoc k v)
+          v))))
+
+(defn- cplx-type!
+  "A complex type's Rust type (818-D2; ci's builder's: its real part, then its imaginary part, C23 6.2.5): `#[repr(C)]
+  #[derive(Clone, Copy)] struct CplxT { re: T, im: T }`, T its part's (a floating type, long double's f80, or GNU's integer
+  of at most 64 bits, CS105), registered for its definition (vector-items)."
+  [t]
+  (let [pt (ct (:of t))
+        part (rtype pt)
+        _ (when-not (or (float-t? part) (f80-t? part) (and (int-t? part) (<= (long (first (int-info part))) 64)))
+            (machine! :wide (str "a complex type of parts " (pr-str (ty-form part)))))
+        k [:cplx part]]
+    (or (get @(:vtypes *p*) k)
+        (let [stem (if (f80-t? part) "Ld" (str (str/upper-case (subs (str part) 0 1)) (subs (str part) 1)))
+              taken (set (concat (map str (vals (:rname *p*))) (map str (vals @(:snames *p*))) (map #(str (:name %)) (vals @(:vtypes *p*)))))
+              nm (symbol (loop [b (str "Cplx" stem)] (if (contains? taken b) (recur (str b "_")) b)))
+              v {:cplx part :name nm}]
           (swap! (:vtypes *p*) assoc k v)
           v))))
 
@@ -580,11 +612,55 @@
             :else (list :lit m t)))
     (:e v)))
 
+;; long double (818-D1): a value of Rust type f80 is its x87 bits in a u128; a constant {:c80 BITS} (no :c: no fold of C's
+;; but negation's), its bits ci's builder's (arbace.c.build's q128-hex: the exact decimal, else the value, rounded once)
+(defn- f80-lit [^BigInteger bits] {:e (list :lit (bigint bits) 'u128) :t 'f80 :c80 bits})
+
+(defn- f80-of
+  "The f80 constant of the number c (exact; a double the decimal Double/toString gives, as the checker's :ld when the reader
+  wrote one) or of the exact decimal ld."
+  [c ld]
+  (let [ld (or ld (cond (instance? java.math.BigDecimal c) c
+                        (integer? c) (java.math.BigDecimal. (biginteger c))
+                        :else nil))
+        ^String h (build/q128-hex (if (integer? c) (double c) c) (when-not (ratio? c) ld) {:k :ldouble})]
+    (f80-lit (BigInteger. (subs h 2) 16))))
+
+(def ^:private f80-zero (f80-lit BigInteger/ZERO))
+
+(defn- f80-ratio
+  "An f80 constant's exact value (a rational: a zero 0, its sign dropped), nil for an infinity or a NaN."
+  [^BigInteger bits]
+  (let [se (.longValue (.shiftRight bits 64))
+        m (biginteger (.and bits (.subtract (.shiftLeft BigInteger/ONE 64) BigInteger/ONE)))
+        ex (bit-and se 0x7fff)
+        e (if (zero? ex) -16445 (- ex 16446))]
+    (when-not (= ex 0x7fff)
+      (cond-> (* (bigint m) (if (neg? e) (/ 1 (.pow (biginteger 2) (int (- e)))) (bigint (.pow (biginteger 2) (int e)))))
+        (bit-test se 15) -))))
+
+(defn- f80-fold
+  "h of two f80 constants at compile time, as c2r_rt computes it (the exact result rounded once: q128-hex), or nil where a
+  special value takes part or the result is a zero (its sign the operands', left to the run)."
+  [h a b]
+  (let [x (f80-ratio (:c80 a)) y (f80-ratio (:c80 b))]
+    (when (and x y)
+      (let [r (case h + (+ x y) - (- x y) * (* x y) / (when-not (zero? y) (/ x y)) nil)]
+        (when (and r (not (zero? r))) (f80-of r nil))))))
+
+(defn- f80-rel
+  "A comparison of two f80 values, as ci's wcmp (crt's CmpOp: false but != when unordered)."
+  [h x y]
+  {:e (list (rt! "f80_rel") (:e x) (:e y) (list :lit (case h == 0 != 1 < 2 <= 3 > 4 >= 5) 'u32)) :t 'bool :fx (boolean (or (:fx x) (:fx y)))})
+
+(declare cplx-truth)
 (defn- cnd "v as a Rust bool." [v]
   (cond
     (= 'bool (:t v)) (:e v)
     (vec-t? (:t v)) (machine! :vector "a vector as a condition")
     (va-t? (:t v)) (machine! :va "a va_list as a condition")
+    (f80-t? (:t v)) (list '! (:e (f80-rel '== v f80-zero)))
+    (cplx-t? (:t v)) (:e (cplx-truth v))
     (ptr-t? (:t v)) (list '!= (list 'as (:e v) 'usize) 0)
     (fnp-t? (:t v)) (list 'match (:e v) (list '=> 'None false) (list '=> '_ true))
     (some? (:c v)) (if (zero? (double (:c v))) false true)
@@ -592,6 +668,110 @@
     :else (list '!= (:e v) 0)))
 
 (defn- const-of [v] (:c v))
+
+(declare conv binary negate)
+
+;; _Complex (818-D2): a value of a complex type is its struct (cplx-type!), its operators ci's builder's (carith, icarith,
+;; wcarith: gcc -O0's formulas, the parts in their type; a part of an integer type wrapping), its operands bound once in order
+(defn- cplx-lit
+  "A complex value of Rust type r from its parts' values (in order: the real part first)."
+  [r re im]
+  (cond-> {:e (list (:name r) (list :braces :re (:e re) :im (:e im))) :t r :fx (boolean (or (:fx re) (:fx im)))}
+    ;; a constant's parts kept: an operator of constants folds (a static's initializer, `3 + 4i`)
+    (and (or (some? (:c re)) (:c80 re)) (or (some? (:c im)) (:c80 im))) (assoc :cconst true :parts [re im])))
+
+(defn- cplx-parts [sym r] [{:e (list '. sym 're) :t (:cplx r)} {:e (list '. sym 'im) :t (:cplx r)}])
+
+(defn- cplx-bound
+  "The forms of a value of complex values vs bound in order (`let a = x;`) and body's value of their parts' values."
+  [vs body]
+  (if (every? :cconst vs)
+    (apply body (mapcat :parts vs))
+  (let [syms (vec (repeatedly (count vs) #(fresh! "z")))
+        v (apply body (mapcat (fn [y x] (cplx-parts y (:t x))) syms vs))]
+    (-> (assoc v :e (apply list 'do (concat (map (fn [y x] (list 'let y (:e x))) syms vs) [(:e v)])) :fx (boolean (or (:fx v) (some :fx vs))))
+        (dissoc :cconst :parts)))))
+
+(defn- cplx-truth "Whether the complex v is nonzero: either part (ci's truth of each: a NaN part true)." [v]
+  (cplx-bound [v] (fn [A B] {:e (list '|| (cnd A) (cnd B)) :t 'bool})))
+
+(defn- part-eq [a b] (if (f80-t? (:t a)) (:e (f80-rel '== a b)) (list '== (:e a) (:e b))))
+
+(defn- cplx-bin
+  "A complex operator h over x and y at the complex Rust type r (ci's carith): + and - by parts; * as (ac - bd) + (ad + bc)i;
+  / of floating parts as ((ac + bd) + (bc - ad)i) / (cc + dd); an integer part's / (gcc's wide method) not yet."
+  [h x y r]
+  (let [P (:cplx r)
+        bn (fn [o p q] (binary o p q P))]
+    (cplx-bound [(conv x r) (conv y r)]
+      (fn [A B C D]
+        (let [[re im] (case h
+                        + [(bn '+ A C) (bn '+ B D)]
+                        - [(bn '- A C) (bn '- B D)]
+                        ;; C2R_FAULT cplx-mul: the real part ac + bd
+                        * [(bn (if (fault? "cplx-mul") '+ '-) (bn '* A C) (bn '* B D)) (bn '+ (bn '* A D) (bn '* B C))]
+                        / (if (int-t? P)
+                            (machine! :wide "a division of complex integers")
+                            (let [den (bn '+ (bn '* C C) (bn '* D D))]
+                              [(bn '/ (bn '+ (bn '* A C) (bn '* B D)) den) (bn '/ (bn '- (bn '* B C) (bn '* A D)) den)]))
+                        (machine! :wide (str "the operator " h " on complex operands")))]
+          (cplx-lit r re im))))))
+
+(defn- cplx-unary
+  "- (both parts negated), ~ (GNU's conjugate: the imaginary part negated) or + of the complex x of Rust type r."
+  [h x r]
+  (case h
+    + x
+    (cplx-bound [x] (fn [A B] (cplx-lit r (if (= h '-) (negate A (:cplx r)) A) (negate B (:cplx r)))))))
+
+(defn- cplx-cmp
+  "== or != of two complex values at Rust type r: both parts equal (ci's part-eq: a NaN part unequal)."
+  [h x y r]
+  (cplx-bound [(conv x r) (conv y r)]
+    (fn [A B C D]
+      (let [eq (list '&& (part-eq A C) (part-eq B D))]
+        (case h
+          == {:e eq :t 'bool}
+          != {:e (list '! eq) :t 'bool}
+          (machine! :wide (str "the comparison " h " of complex operands")))))))
+
+(defn- conv-cplx
+  "A conversion where a complex type takes part (ci's builder's conv): to another complex type by parts, a real one to the real
+  part (the imaginary 0), a complex to a real type its real part, to _Bool whether either part is nonzero."
+  [v s t bool-target]
+  (cond
+    (= s t) v
+    (and (cplx-t? s) (cplx-t? t) (= (:name s) (:name t))) (assoc v :t t)
+    (cplx-t? s) (if bool-target
+                  (let [b (cplx-truth v)] {:e (list 'as (:e b) 'u8) :t 'u8 :fx (:fx b)})
+                  (if (cplx-t? t)
+                    (cplx-bound [v] (fn [A B] (cplx-lit t (conv A (:cplx t)) (conv B (:cplx t)))))
+                    (conv {:e (list '. (:e v) 're) :t (:cplx s) :fx (:fx v)} t)))
+    :else (cplx-lit t (conv v (:cplx t)) (conv (lit 0 'i32) (:cplx t)))))
+
+(declare conv)
+(defn- conv-f80
+  "A conversion where long double takes part (818-D1, ci's builder's conv and crt's): an integer or a float to it exact (a
+  constant at compile time), rounded once from a 128-bit integer; to double or float rounded once (f80_narrow), to an integer
+  of 64 bits or less the low bits of its value truncated toward zero (W2I: crt's Uint64 of qtrunc, a NaN or an infinity 0),
+  to _Bool its comparison with zero (a NaN true). A 128-bit integer from one is not yet."
+  [v s t bool-target]
+  (cond
+    (= s t) v
+    bool-target {:e (list 'as (list '! (:e (f80-rel '== v f80-zero))) 'u8) :t 'u8 :fx (:fx v)}
+    (f80-t? t)
+    (cond (= 'bool s) (conv-f80 (conv v 'i32) 'i32 t false)
+          (and (some? (:c v)) (or (int-t? s) (float-t? s)))
+          (f80-of (if (= s 'f32) (double (unchecked-float (double (:c v)))) (:c v)) (:ld v))
+          (= 'u128 s) {:e (list (rt! "f80_from_u128") (:e v)) :t t :fx (:fx v)}
+          (int-t? s) {:e (list (rt! "f80_from_i128") (if (= 'i128 s) (:e v) (list 'as (:e v) 'i128))) :t t :fx (:fx v)}
+          (float-t? s) {:e (list (rt! "f80_from_f64") (if (= 'f32 s) (list 'as (:e v) 'f64) (:e v))) :t t :fx (:fx v)}
+          :else (machine! :wide (str "a conversion from " (pr-str (ty-form s)) " to long double")))
+    (= 'f64 t) {:e (list (rt! "f80_to_f64") (:e v)) :t t :fx (:fx v)}
+    (= 'f32 t) {:e (list (rt! "f80_to_f32") (:e v)) :t t :fx (:fx v)}
+    (contains? '#{i128 u128} t) (machine! :wide "a long double converted to a 128-bit integer")
+    (int-t? t) (let [e (list (rt! "f80_to_u64") (:e v))] {:e (if (= 'u64 t) e (list 'as e t)) :t t :fx (:fx v)})
+    :else (machine! :wide (str "a conversion from long double to " (pr-str (ty-form t))))))
 
 (defn- conv
   "v converted to Rust type t as C converts (to _Bool when bool-target)."
@@ -603,6 +783,8 @@
        (or (va-t? s) (va-t? t)) (if (= s t) v (machine! :va "a va_list converted"))
        (:str v) (if (ptr-t? t) (str-ptr v t) (machine! :pointer "a string converted to no pointer"))
        (or (vec-t? s) (vec-t? t)) (conv-vec v s t)
+       (or (cplx-t? s) (cplx-t? t)) (conv-cplx v s t bool-target)
+       (or (f80-t? s) (f80-t? t)) (conv-f80 v s t bool-target)
        (and bool-target (or (ptr-t? s) (fnp-t? s))) {:e (list 'as (cnd v) 'u8) :t 'u8 :fx (:fx v)}
        (or (ptr-t? t) (ptr-t? s) (fnp-t? t) (fnp-t? s) (struct-t? t) (struct-t? s)) (conv-ptr v s t)
        bool-target (if (some? c) (lit (if (zero? (double c)) 0 1) 'u8) {:e (list 'as (cnd v) 'u8) :t 'u8 :fx (:fx v)})
@@ -742,6 +924,12 @@
         a (to-int a t)
         b (if shift? (to-int b (if (int-t? (:t b)) (:t b) 'i32)) (to-int b t))]
     (cond
+      (cplx-t? t) (cplx-bin h a b t)
+      ;; long double (818-D1): c2r_rt's x87 arithmetic, each result rounded once as crt's (no fold)
+      (and (f80-t? t) (:c80 a) (:c80 b) (f80-fold h a b)) (f80-fold h a b)
+      (f80-t? t) (let [f (case h + (rt! "f80_addsub") - (rt! "f80_addsub") * (rt! "f80_mul") / (rt! "f80_div")
+                               (machine! :operator (str h " on long double")))]
+                   {:e (apply list f (:e a) (:e b) (case h + ['false] - ['true] [])) :t t :fx (fx a b)})
       (and (some? (:c a)) (some? (:c b)) (int-t? t)) (lit (wrap-n (fold-int h (:c a) (:c b) t) t) t)
       (and (some? (:c a)) (some? (:c b)) (float-t? t))
       (let [x (double (:c a)) y (double (:c b))
@@ -766,6 +954,9 @@
 
 (defn- negate [v t]
   (cond
+    ;; long double: its sign flipped (crt's Neg), a constant's at compile time
+    (and (f80-t? t) (:c80 v)) (f80-lit (.flipBit ^BigInteger (:c80 v) 79))
+    (f80-t? t) {:e (list (rt! "f80_neg") (:e v)) :t t :fx (:fx v)}
     (some? (:c v)) (if (float-t? t) (lit (- (double (:c v))) t) (lit (wrap-n (- (biginteger (:c v))) t) t))
     (float-t? t) {:e (list '- (:e v)) :t t :fx (:fx v)}
     (= :method *wrap*) {:e (list '.wrapping_neg (typed-lit v)) :t t :fx (:fx v)}
@@ -929,7 +1120,18 @@
                          (list 'assert! (list '&& (list '== (list (list :turbofish 'core.mem/size_of name)) size)
                                               (list '== (list (list :turbofish 'core.mem/align_of name)) size)
                                               (list '== (list 'core.mem/offset_of! name 'v) 0))))])
-                (sort-by #(str (:name %)) (vals @(:vtypes *p*))))
+                (sort-by #(str (:name %)) (remove cplx-t? (vals @(:vtypes *p*)))))
+        ;; 818-D2: the complex types, each `#[repr(C)] #[derive(Clone, Copy)] struct CplxT { re: T, im: T }`
+        (mapcat (fn [{:keys [cplx name]}]
+                  [(list 'rs/attr 'repr 'C)
+                   (list 'rs/attr 'derive 'Clone 'Copy)
+                   (list 'rs/struct name (list :braces :re (ty-form cplx) :im (ty-form cplx)))
+                   ;; its layout line: the checker's (a complex type twice its part's size, its part's alignment, C23 6.2.5)
+                   (list 'rs/const '_ '()
+                         (list 'assert! (list '&& (list '== (list (list :turbofish 'core.mem/size_of name)) (* 2 (long (rsize cplx))))
+                                              (list '== (list (list :turbofish 'core.mem/align_of name)) (ralign cplx))
+                                              (list '== (list 'core.mem/offset_of! name 'im) (rsize cplx)))))])
+                (sort-by #(str (:name %)) (filter cplx-t? (vals @(:vtypes *p*)))))
         (map :form (sort-by #(str (:name %)) (vals @(:vops *p*)))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -1270,6 +1472,15 @@
                     (when-not (ptr-t? (:t v)) (machine! :pointer "an arrow of no pointer"))
                     (let [{:keys [f t bit] mr :r} (member-of op (:ptr (:t v)))]  ; through the pointer: unsafe already
                       (cond-> {:p (dot (list '* (:e v)) f) :t t :r (or (:r bit) mr) :fx (:fx v) :unsafe true} bit (assoc :bit bit))))
+    ;; GNU's __real__ and __imag__ (818-D2): the complex place's or value's part (ci's builder's, the real part first)
+    "num.part" (let [[v] args
+                     r (if (:p v) (place-r v) (:t v))
+                     _ (when-not (cplx-t? r) (machine! :wide "__real__ or __imag__ of a real operand"))
+                     f (if (= 'real (un (:c.head (attrs op)))) 're 'im)]
+                 (if (:p v)
+                   (dissoc (assoc v :p (dot (get (:alias @*f*) (:p v) (:p v)) f) :t (:c.type (attrs op)) :r (:cplx r)) :sbase :bit)
+                   (let [m {:p (dot (:e v) f) :t (:c.type (attrs op)) :r (:cplx r) :fx (:fx v) :rvalue true}]
+                     (if (some place-cons (get *cons* (first (results op)))) m (read-place m)))))
     (machine! :shape (str "no place " (oname op)))))
 
 (defn- read-place [p]
@@ -1374,8 +1585,8 @@
               ;; a vector's compound assignment (v op= x): lane by lane, a scalar broadcast (vec-binary)
               (vec-t? rt) (vec-binary oh cur (or v (lit 1 'i32)) rt)
               :else
-              (let [ot (if (:c.op-type a) (scalar-t (:c.op-type a)) (if (float-t? rt) rt (if (< (long (first (int-info rt))) 32) 'i32 rt)))
-                    one (lit (if (float-t? ot) 1.0 1) ot)
+              (let [ot (if (:c.op-type a) (scalar-t (:c.op-type a)) (if (or (float-t? rt) (f80-t? rt)) rt (if (< (long (first (int-info rt))) 32) 'i32 rt)))
+                    one (if (f80-t? ot) (f80-of 1 nil) (lit (if (float-t? ot) 1.0 1) ot))
                     v (if v (if (#{'<< '>>} oh) v (conv v ot)) one)]
                 (conv (binary oh (conv cur ot) v ot) rt)))
         post? (and (#{'inc! 'dec!} h) (not (fault? "post-pre")))]   ; C2R_FAULT: p++ printed as ++p
@@ -1419,7 +1630,7 @@
   ceil(size/8) u64 words (c2r_rt::va_word) and read back by va_arg word by word (c2r_rt::va_put), when the callee is the
   program's own."
   [r]
-  (boolean (or (struct-t? r) (vec-t? r) (contains? '#{i128 u128} r))))
+  (boolean (or (struct-t? r) (vec-t? r) (cplx-t? r) (contains? '#{i128 u128 f80} r))))
 
 (defn- va-word-forms
   "The u64 words of the value bound to sym, of Rust type r (va-words?): c2r_rt::va_word over its bytes, 8 at a time."
@@ -1440,6 +1651,9 @@
     ;; a va_list parameter (:valist, va-params; §15.3's variadics): a va_list's clone, as ci passes its pointer
     (= :valist pt) (if (va-t? (:t v)) (:e v) (machine! :va "a va_list parameter given no va_list"))
     (and (nil? pt) (va-t? (:t v))) (machine! :va "a va_list passed to a variadic function's ...")
+    ;; 818-D1: a long double through a C function's ... (printf's %Lf) is x87's in memory, which no Rust type passes
+    (and (nil? pt) (f80-t? (:t v))) (machine! :wide "a long double through a C function's ...")
+    (and (nil? pt) (cplx-t? (:t v))) (machine! :wide "a complex value through a C function's ...")
     (and (:str v) (nil? pt)) (:e (str-ptr v (str-type v)))
     (:fnval v) (:e (conv (dissoc v :fnval) (if pt (scalar-t pt) (:t v))))
     (and (nil? pt) (struct-t? (:t v))) (machine! :aggregate "a struct passed to a variadic function")
@@ -1525,7 +1739,34 @@
       (abs-value (first args) (scalar-t (:c.type a)))
       (call-value* op args a e cname ft))))
 
+(def ^:private cplx-lib
+  "musl's complex parts functions c2r inlines (818-D2: musl's creal, cimag and conj are the part, the part, the imaginary part
+  negated; their float and long double spellings and gcc's __builtin_ ones the same)."
+  (into {} (for [[f k] [["creal" :re] ["cimag" :im] ["conj" :conj]] sfx ["" "f" "l"] pre ["" "__builtin_"]] [(str pre f sfx) k])))
+
+(def ^:private f80-lib
+  "musl's long double functions c2r inlines (818-D1): fabsl and copysignl are bit operations on x87's sign (musl's x86_64
+  fabsl is x87's fabs; its copysignl the generic ldshape one)."
+  {"fabsl" :fabs "copysignl" :copysign})
+
 (defn- call-value* [op args a e cname ft]
+  (if-let [k (let [k (get f80-lib cname)]
+              (when (and k (not (contains? (:defined *p*) cname)) (= (if (= k :fabs) 1 2) (count args))) k))]
+    (let [[x y] (map #(conv % 'f80) args)
+          sign (list :lit (bigint (.shiftLeft BigInteger/ONE 79)) 'u128)]
+      (if (= k :fabs)
+        {:e (list '& (:e x) (list '! sign)) :t 'f80 :fx (:fx x)}
+        (let [a (fresh! "x") b (fresh! "y")]
+          ;; right to left, as ci evaluates a call's arguments (CS31 (a))
+          {:e (list 'do (list 'let b (:e y)) (list 'let a (:e x))
+                    (list (symbol "|") (list '& a (list '! sign)) (list '& b sign)))
+           :t 'f80 :fx (boolean (or (:fx x) (:fx y)))})))
+  (if-let [k (and (not (contains? (:defined *p*) cname)) (= 1 (count args)) (cplx-t? (:t (first args))) (get cplx-lib cname))]
+    (let [x (first args) r (:t x)]
+      (case k
+        :re (conv {:e (list '. (:e x) 're) :t (:cplx r) :fx (:fx x)} (scalar-t (:ret ft)))
+        :im (conv {:e (list '. (:e x) 'im) :t (:cplx r) :fx (:fx x)} (scalar-t (:ret ft)))
+        :conj (conv (cplx-unary 'bit-not x r) (scalar-t (:ret ft)))))
   (let [;; K3-S6: a shimmed function's call its C wrapper's (an external one's its own symbol), an extern
         sh (get (:shims *p*) cname)
         cname (or sh cname)
@@ -1536,6 +1777,9 @@
         var? (or (:variadic ft) noproto)
         _ (when (and (not var?) (not= (count params) (count args))) (machine! :call (str "a call of " cname " with " (count args) " arguments")))
         _ (when (and (not own) (= cname "main")) (machine! :call "main called"))
+        ;; 818-D1: a C function's long double parameter or result is x87's in the psABI's classes, no Rust type's
+        _ (when (and (not own) (some #(#{:ldouble :float64x :complex} (:k (ct %))) (cons (:ret ft) (:params ft))))
+            (machine! :wide (str "a long double or complex value to or from the C function " cname)))
         [forms binds bound] (bound-args args params nil own)
         f (if own (get (:rname *p*) cname) (symbol cname))
         _ (when own (swap! *f* update :callees conj cname))
@@ -1549,7 +1793,7 @@
         call (if (seq binds) (apply list 'do (concat (for [[i s] binds] (list 'let s (nth forms i))) [call])) call)
         rt (:ret ft)
         void? (= :void (:k (ct rt)))]
-    {:e call :t (if void? 'unit (scalar-t rt)) :fx true :void void?}))
+    {:e call :t (if void? 'unit (scalar-t rt)) :fx true :void void?}))))
 
 (defn- atomic-plain
   "An __atomic_* or __sync_* builtin as ci's builder lowers it (arbace.c.build's atomic-call, CR4b's LD3): ci runs one thread,
@@ -1794,7 +2038,7 @@
       :else
       (machine! :va (str "va_arg of " (pr-str (ty-form r)) " (VaList's next_arg reads i32, u32, i64, u64, f64 and pointers; a narrower type undefined after C's promotions)")))))
 
-(declare overflow-value float-class)
+(declare overflow-value float-class f80-class)
 (defn- builtin-value [op args]
   (let [b (or (get-in (attrs op) [:c.sub [0] :builtin]) (some-> (un (:c.head (attrs op))) name))]
     (case b
@@ -1828,7 +2072,12 @@
             nan? (str/includes? b "nan")
             _ (when (and nan? (not (and (:str (first args)) (= "" (:str (first args)))))) (machine! :builtin (str b " of a payload")))
             bits (if f? (if nan? 0x7fc00000 0x7f800000) (if nan? 0x7ff8000000000000 0x7ff0000000000000))]
-        {:e (list (symbol (str t) "from_bits") (list :lit bits (if f? 'u32 'u64))) :t t})
+        ;; their value kept (818: a static's initializer, `-__builtin_inff ()`)
+        {:e (list (symbol (str t) "from_bits") (list :lit bits (if f? 'u32 'u64))) :t t :c (if nan? Double/NaN Double/POSITIVE_INFINITY)})
+      ;; 818-D1: long double's infinity and quiet NaN, ci's constants' bits (q128-hex)
+      ("__builtin_infl" "__builtin_huge_vall" "__builtin_nanl")
+      (do (when (and (= b "__builtin_nanl") (not (and (:str (first args)) (= "" (:str (first args)))))) (machine! :builtin (str b " of a payload")))
+          (f80-of (if (= b "__builtin_nanl") Double/NaN Double/POSITIVE_INFINITY) nil))
       ;; alloca (§15.3, queue 767): c2r_rt's scoped allocator, the block 16-aligned and freed at the function's exit, as the
       ;; frame's in C
       "__builtin_alloca"
@@ -1863,9 +2112,14 @@
       (vec-sse b args (rtype (:c.type (attrs op))))
       ;; its arguments evaluated for their effects, nothing else (ci's builder: a nop)
       "__builtin_prefetch" {:stmts (vec (for [v args :when (:fx v)] (list :semi (:e v)))) :void true}
+      ;; 818-D1: fabs and the classifications of a long double operand inline, as ci's builder's builtin-call (its wide case)
+      ("__builtin_fabsl" "__builtin_fabsf64x" "__builtin_isnanl" "__builtin_isinfl" "__builtin_finitel" "__builtin_signbitl")
+      (f80-class b (first args))
+      ("__builtin_isnan" "__builtin_isinf" "__builtin_isfinite" "__builtin_finite" "__builtin_signbit")
+      (if (f80-t? (:t (first args))) (f80-class b (first args)) (float-class b args))
       ;; the classifications as ci's natives (go/arbace/ci/builtins.ae): the operand as a double, 1 or 0
-      ("__builtin_isnan" "__builtin_isnanf" "__builtin_isinf" "__builtin_isinff" "__builtin_isfinite" "__builtin_finite"
-       "__builtin_finitef" "__builtin_isnormal" "__builtin_signbit" "__builtin_signbitf" "__builtin_isunordered"
+      ("__builtin_isnanf" "__builtin_isinff"
+       "__builtin_finitef" "__builtin_isnormal" "__builtin_signbitf" "__builtin_isunordered"
        "__builtin_isgreater" "__builtin_isgreaterequal" "__builtin_isless" "__builtin_islessequal" "__builtin_islessgreater")
       (float-class b args)
       (cond
@@ -1883,11 +2137,36 @@
             (call-value* op args a {:name lib :t ft} lib ft)))
         :else (machine! :builtin (str b))))))
 
+(defn- f80-class
+  "fabs or a classification of a long double x as ci's builder's builtin-call inlines a wide operand's: NaN x != x, infinite
+  equal to either infinity, finite neither, the sign x < 0 or x == 0 and 1/x < 0, fabs x < 0's negation (a NaN and -0 kept);
+  x bound once."
+  [b x]
+  (let [_ (when-not (f80-t? (:t x)) (machine! :builtin (str b " of no long double operand")))
+        s (fresh! "x")
+        X {:e s :t 'f80}
+        rel (fn [h y] (:e (f80-rel h X y)))
+        nan (rel '!= X)
+        inf (list '|| (rel '== (f80-of Double/POSITIVE_INFINITY nil)) (rel '== (f80-of Double/NEGATIVE_INFINITY nil)))
+        k (str/replace b #"(l|f64x)$" "")]
+    (if (= k "__builtin_fabs")
+      {:e (list 'do (list 'let s (:e x)) (list 'if (rel '< f80-zero) (list (rt! "f80_neg") s) (list 'else s))) :t 'f80 :fx (:fx x)}
+      {:e (list 'do (list 'let s (:e x))
+                (case k
+                  "__builtin_isnan" nan
+                  "__builtin_isinf" inf
+                  ("__builtin_isfinite" "__builtin_finite") (list '&& (list '! nan) (list '! inf))
+                  "__builtin_signbit" (list '|| (rel '< f80-zero)
+                                            (list '&& (rel '== f80-zero)
+                                                  (:e (f80-rel '< {:e (list (rt! "f80_div") (:e (f80-of 1 nil)) s) :t 'f80} f80-zero))))))
+       :t 'bool :fx (:fx x)})))
+
 (defn- float-class
   "A float classification or quiet comparison builtin as ci runs it: each operand converted to f64 (exact from f32), bound once
   in order, then compared (Rust's float comparisons are ordered and quiet, as fcmp's); infinity by its bits, the sign by to_bits."
   [b args]
-  (let [[x y] (mapv #(if (float-t? (:t %)) % (if (= 'bool (:t %)) (conv % 'i32) %)) args)
+  (let [[x y] (mapv #(if (or (float-t? (:t %)) (f80-t? (:t %))) % (if (= 'bool (:t %)) (conv % 'i32) %)) args)
+        float-t? (fn [t] (or (float-t? t) (f80-t? t)))
         two? (contains? #{"__builtin_isunordered" "__builtin_isgreater" "__builtin_isgreaterequal" "__builtin_isless"
                           "__builtin_islessequal" "__builtin_islessgreater"} b)
         _ (when-not (and x (if two? (and y (or (float-t? (:t x)) (float-t? (:t y)))) (float-t? (:t x))))
@@ -1963,6 +2242,18 @@
     (and (seq? x) (= 'lit (first x))) (recur (nth x 2 nil))
     :else (machine! :literal (pr-str x))))
 
+(defn- lit-decimal
+  "A floating literal's exact decimal in its C form (the reader's (d/bigdec S), or (d/double S) as Double/toString gives it, as
+  the checker's constants), or nil."
+  [form]
+  (let [x (first (filter #(and (seq? %) (#{'d/bigdec 'd/double} (first %)) (string? (second %))) (tree-seq coll? seq form)))]
+    (when x
+      (try (if (= 'd/bigdec (first x))
+             (java.math.BigDecimal. ^String (second x))
+             (let [d (Double/parseDouble (second x))]
+               (when-not (or (Double/isNaN d) (Double/isInfinite d)) (java.math.BigDecimal. (Double/toString d)))))
+           (catch Exception _ nil)))))
+
 (defn- lit-const [op]
   (let [a (attrs op) v (:value a)]
     (if (number? v) v (lit-number (cs/undatum (:c.form a))))))
@@ -1970,10 +2261,14 @@
 (defn- cmp-value [h x y a]
   (let [ot (scalar-t (or (:c.op-type a) (:c.type a)))
         x (to-int x ot) y (to-int y ot)]
+    (cond
+      (cplx-t? ot) (cplx-cmp h x y ot)
+      (f80-t? ot) (f80-rel h (conv x ot) (conv y ot))
+      :else
     (if (and (some? (:c x)) (some? (:c y)) (not (some #(and (float? %) (Double/isNaN (double %))) [(:c x) (:c y)])))
       (let [r (compare (:c x) (:c y))]
         (lit (if (case h < (neg? r) > (pos? r) <= (<= r 0) >= (>= r 0) == (zero? r) != (not (zero? r))) 1 0) 'i32))
-      {:e (list h (:e x) (:e y)) :t 'bool :fx (fx x y)})))
+      {:e (list h (:e x) (:e y)) :t 'bool :fx (fx x y)}))))
 
 (defn- vla-sizeof
   "sizeof of a variable length array (queue 799): its operand's region a reference to one (vla-decl), decayed or not: the
@@ -1993,14 +2288,26 @@
   (let [n (oname op) a (attrs op) args (if (= n "place.ref") [] (mapv take-val (operands op)))]
     (case n
       "core.lit" (let [t (:c.type a) t (if (and (map? (un t)) (:k (un t))) t (:c.lit-type a))
-                       c (lit-const op)]
-                   (conv (lit c (if (float? c) 'f64 'i64)) (scalar-t t) (bool-c? t)))
+                       c (when-not (cplx-t? (scalar-t t)) (lit-const op))]
+                   (cond
+                     ;; 818-D2: an imaginary constant (2.0i, 2.0fi), ci's: the real part 0, the imaginary its value (a double)
+                     (cplx-t? (scalar-t t))
+                     (let [f (cs/undatum (:c.form a))
+                           x (when (and (seq? f) (= 'imaginary (first f))) (second f))
+                           x (if (and (seq? x) (= 'lit (first x))) (nth x 2) x)
+                           r (scalar-t t)]
+                       (when-not (number? x) (machine! :wide (str "a complex constant " (pr-str f))))
+                       (cplx-lit r (conv (lit 0.0 'f64) (:cplx r)) (conv (lit (double x) 'f64) (:cplx r))))
+                     (f80-t? (scalar-t t))
+                     ;; 818-D1: a long double constant from its decimal, as the checker's :ld (exact-of's input)
+                     (f80-of c (lit-decimal (:c.form a)))
+                     :else (conv (lit c (if (float? c) 'f64 'i64)) (scalar-t t) (bool-c? t))))
       ("core.enum-ref" "core.query") (let [v (:value a)]
                                        (if-let [vs (when-not (number? v) (vla-sizeof op))]
                                          (conv vs (scalar-t (:c.type a)))
                                          (do (when-not (number? v) (machine! :query (str n " of no constant")))
                                              (conv (lit v 'i64) (scalar-t (:c.type a))))))
-      ("place.ref" "place.index" "flat.deref" "place.member" "place.arrow") (place-of op args)
+      ("place.ref" "place.index" "flat.deref" "place.member" "place.arrow" "num.part") (place-of op args)
       "flat.decay" (let [p (first args)]
                      (cond (:str p) p
                            (:fnval p) p
@@ -2066,17 +2373,27 @@
       "num.arith" (let [[x y] args
                         h (or (un (:c.head a)) (get (:folds @*f*) (:id (k/op-opts op))) (machine! :shape "a fold's step of no operator"))
                         t (scalar-t (:c.type a))]
-                    (if (vec-t? t) (vec-binary h x y t) (binary h x y t)))
+                    (cond (vec-t? t) (vec-binary h x y t)
+                          ;; 818-D1: a long double constant expression the checker's value (a double: its arithmetic keeps no
+                          ;; exact value), as ci's builder's const-node takes it
+                          ;; C2R_FAULT f80-fold: computed at run time, exact to 64 bits (gcc's fold, not ci's)
+                          (and (f80-t? t) (number? (cs/undatum (:value a))) (not (fault? "f80-fold"))) (f80-of (cs/undatum (:value a)) nil)
+                          :else (binary h x y t)))
       "num.unary" (let [[x] args h (un (:c.head a)) t (scalar-t (:c.type a))]
+                    (if (cplx-t? t)
+                      (cplx-unary h (conv x t) t)
                     (case (if (vec-t? t) [:vec h] h)
                       ([:vec -] [:vec bit-not]) (vec-unary h (vec-operand x t))
                       [:vec +] (vec-operand x t)
                       - (negate (to-int x t) t)
                       + x
                       bit-not (if (some? (:c x)) (lit (wrap-n (.not (biginteger (:c x))) t) t) {:e (list '! (:e (to-int x t))) :t t :fx (:fx x)})
-                      (machine! :operator (str "unary " h))))
+                      (machine! :operator (str "unary " h)))))
       "num.not" (let [[x] args]
-                  (if (some? (:c x)) (lit (if (zero? (double (:c x))) 1 0) 'i32)
+                  (cond
+                    (f80-t? (:t x)) (f80-rel '== x f80-zero)
+                    (some? (:c x)) (lit (if (zero? (double (:c x))) 1 0) 'i32)
+                    :else
                       {:e (if (or (= 'bool (:t x)) (ptr-t? (:t x)) (fnp-t? (:t x))) (list '! (cnd x)) (list '== (:e x) (if (float-t? (:t x)) 0.0 0)))
                        :t 'bool :fx (:fx x)}))
       "num.cmp" (let [[x y] args h (un (:c.head a))
@@ -2390,6 +2707,7 @@
         (vector? r) (list :repeat (zero-form (second r)) (nth r 2))
         (or (ptr-t? r) (fnp-t? r)) (null-form r)
         (vec-t? r) (list (:name r) (list :braces :v (list :repeat (zero-form (:vec r)) (:lanes r))))
+        (cplx-t? r) (list (:name r) (list :braces :re (zero-form (:cplx r)) :im (zero-form (:cplx r))))
         (:union r) (let [m (first (struct-members (:struct r)))] (list (:name r) (list :braces (keyword (str (:f m))) (zero-form (:r m)))))
         (struct-t? r) (list (:name r) (apply list :braces (mapcat (fn [{:keys [f r]}] [(keyword (str f)) (zero-form r)]) (struct-members (:struct r)))))
         (float-t? r) 0.0
@@ -3388,7 +3706,7 @@
                (when-let [o (prod v)]
                  (case (oname o)
                    "place.ref" (let [e (entry-of o)] (when (or (and (empty? (operands o)) (= :obj (:kind e)) (:file-scope e)) (extern-obj? e)) (:name e)))
-                   ("place.index" "place.member" "flat.decay") (root (first (operands o)))
+                   ("place.index" "place.member" "flat.decay" "num.part") (root (first (operands o)))
                    nil)))]
     (set (keep identity
                (for [o ops]
@@ -3401,7 +3719,7 @@
                           (struct-t? r) (some #(has-ptr? (:r %)) (struct-members (:struct r))) :else false))
 
 (defn- const-init? "An initializer's value constant: numbers, string literals, a whole static's address, lists of them." [x]
-  (cond (:init-list x) (every? const-init? (:init-list x)) (:str x) true (:caddr x) true :else (some? (:c x))))
+  (cond (:init-list x) (every? const-init? (:init-list x)) (:str x) true (:caddr x) true (:c80 x) true (:cconst x) true :else (some? (:c x))))
 
 (defn- bare-addrs
   "An initializer's static addresses out of their unsafe blocks (`&raw mut S` is safe, edition 2024; a static's initializer is
@@ -3440,6 +3758,178 @@
       (list 'rs/static (get (:rname *p*) nm) (ty-form r) init))))
 
 (def ^:private rt-ints '[i8 u8 i16 u16 i32 u32 i64 u64])
+
+;; queue 818 (818-D1): long double as x87's 80-bit extended in software, ci's q80 (crt's wide.ae: fpack, qun, qAddSub, qMul,
+;; qDiv, qCmp, qtrunc, fbits, WFromFloat64), its bits a u128 (the significand with its integer bit in bits 0-63, the sign and
+;; exponent in bits 64-79, the rest 0: x87's memory layout, 16 bytes aligned 16 as the psABI's); to nearest even
+(def ^:private f80-items
+  (walk/postwalk
+   #(if (= 'BOR %) (symbol "|") %)
+   '[(pub fn f80_fpack [neg bool m u128 e i32 p i32 emax i32 ebits i32] -> u128
+       (let sb (if neg (<< (:lit 1 u128) (as (- (+ ebits p) 1) u32)) (else (:lit 0 u128))))
+       (if (== m 0) (return sb))
+       (let bl (- 128 (as (.leading_zeros m) i32)))
+       (let (:has (mut q) i32) (+ (- (- (+ e bl) 1) p) 1))
+       (let qmin (+ (- (- 1 emax) p) 1))
+       (if (< q qmin) (= q qmin))
+       (let s (- q e))
+       (let (:has (mut mm) u128) 0)
+       (if (> s 0)
+         (if (< s 128)
+           (= mm (>> m (as s u32)))
+           (let rem (- m (<< mm (as s u32))))
+           (let half (<< (:lit 1 u128) (as (- s 1) u32)))
+           (if (BOR (> rem half) (&& (== rem half) (== (& mm 1) 1))) (= mm (+ mm 1)))
+           (else (if (&& (== s 128) (> m (<< (:lit 1 u128) 127))) (= mm 1))))
+         (else (= mm (<< m (as (- 0 s) u32)))))
+       (if (> (- 128 (as (.leading_zeros mm) i32)) p) (= mm (>> mm 1)) (= q (+ q 1)))
+       (let (:has (mut ef) u128) 0)
+       (if (== (- 128 (as (.leading_zeros mm) i32)) p)
+         (let e2 (- (+ q p) 1))
+         (if (> e2 emax)
+           (= mm 0) (= ef (as (+ (* 2 emax) 1) u128))
+           (else (= ef (as (+ e2 emax) u128)) (= mm (& mm (! (<< (:lit 1 u128) (as (- p 1) u32))))))))
+       (BOR (BOR sb (<< ef (as (- p 1) u32))) mm))
+     (pub fn f80_pk [neg bool m u128 e i32] -> u128
+       (let b (f80_fpack neg m e 64 16383 15))
+       (let ex (& (>> b 63) 0x7fff))
+       (let (:has (mut r) u128) (& b 0x7fffffffffffffff))
+       (if (!= ex 0) (= r (BOR r (:lit 9223372036854775808 u128))))
+       (BOR (BOR r (<< ex 64)) (<< (& (>> b 78) 1) 79)))
+     (pub fn f80_cls [x u128] -> u32
+       (let ex (& (as (>> x 64) u32) 0x7fff))
+       (if (== ex 0x7fff) (if (== (<< (as x u64) 1) 0) 1 (else 2)) (else 0)))
+     (pub fn f80_sgn [x u128] -> bool (== (& (>> x 79) 1) 1))
+     (pub fn f80_ex [x u128] -> i32
+       (let ex (as (& (as (>> x 64) u32) 0x7fff) i32))
+       (if (== ex 0) -16445 (else (- ex 16446))))
+     (pub fn f80_nan [] -> u128 (BOR (<< (:lit 65535 u128) 64) (:lit 13835058055282163712 u128)))
+     (pub fn f80_inf [neg bool] -> u128
+       (let r (BOR (<< (:lit 32767 u128) 64) (:lit 9223372036854775808 u128)))
+       (if neg (BOR r (<< (:lit 1 u128) 79)) (else r)))
+     (pub fn f80_addsub [a u128 b u128 sub bool] -> u128
+       (let ac (f80_cls a))
+       (let bc (f80_cls b))
+       (let (:has (mut an) bool) (f80_sgn a))
+       (let (:has (mut bn) bool) (f80_sgn b))
+       (if sub (= bn (! bn)))
+       (if (BOR (== ac 2) (== bc 2)) (return (f80_nan)))
+       (if (== ac 1) (if (&& (== bc 1) (!= an bn)) (return (f80_nan))) (return (f80_inf an)))
+       (if (== bc 1) (return (f80_inf bn)))
+       (let (:has (mut am) u64) (as a u64))
+       (let (:has (mut bm) u64) (as b u64))
+       (let (:has (mut ae) i32) (f80_ex a))
+       (let (:has (mut be) i32) (f80_ex b))
+       (if (&& (== am 0) (== bm 0)) (return (f80_pk (&& an bn) 0 0)))
+       (if (== am 0) (return (f80_pk bn (as bm u128) be)))
+       (if (== bm 0) (return (f80_pk an (as am u128) ae)))
+       (let la (.leading_zeros am))
+       (= am (<< am la))
+       (= ae (- ae (as la i32)))
+       (let lb (.leading_zeros bm))
+       (= bm (<< bm lb))
+       (= be (- be (as lb i32)))
+       (if (BOR (> be ae) (&& (== be ae) (> bm am)))
+         (let tm am) (= am bm) (= bm tm)
+         (let te ae) (= ae be) (= be te)
+         (let tn an) (= an bn) (= bn tn))
+       (let d (- ae be))
+       (let x (<< (as am u128) 62))
+       (let y0 (<< (as bm u128) 62))
+       (let (:has (mut y) u128) 1)
+       (if (< d 126)
+         (= y (>> y0 (as d u32)))
+         (if (!= (<< y (as d u32)) y0) (= y (BOR y 1))))
+       (let r (if (== an bn) (+ x y) (else (- x y))))
+       (if (== r 0) (return (f80_pk false 0 0)))
+       (f80_pk an r (- ae 62)))
+     (pub fn f80_mul [a u128 b u128] -> u128
+       (let ac (f80_cls a))
+       (let bc (f80_cls b))
+       (let neg (!= (f80_sgn a) (f80_sgn b)))
+       (let am (as a u64))
+       (let bm (as b u64))
+       (if (BOR (== ac 2) (== bc 2)) (return (f80_nan)))
+       (if (BOR (== ac 1) (== bc 1))
+         (if (BOR (&& (== ac 0) (== am 0)) (&& (== bc 0) (== bm 0))) (return (f80_nan)))
+         (return (f80_inf neg)))
+       (f80_pk neg (* (as am u128) (as bm u128)) (+ (f80_ex a) (f80_ex b))))
+     (pub fn f80_div [a u128 b u128] -> u128
+       (let ac (f80_cls a))
+       (let bc (f80_cls b))
+       (let neg (!= (f80_sgn a) (f80_sgn b)))
+       (let (:has (mut am) u64) (as a u64))
+       (let (:has (mut bm) u64) (as b u64))
+       (if (BOR (== ac 2) (== bc 2)) (return (f80_nan)))
+       (if (== ac 1) (if (== bc 1) (return (f80_nan))) (return (f80_inf neg)))
+       (if (== bc 1) (return (f80_pk neg 0 0)))
+       (if (== bm 0) (if (== am 0) (return (f80_nan))) (return (f80_inf neg)))
+       (if (== am 0) (return (f80_pk neg 0 0)))
+       (let la (.leading_zeros am))
+       (= am (<< am la))
+       (let lb (.leading_zeros bm))
+       (= bm (<< bm lb))
+       (let bw (as bm u128))
+       (let n (<< (as am u128) 64))
+       (let (:has (mut q) u128) (/ n bw))
+       (let (:has (mut r) u128) (- n (* q bw)))
+       (= r (<< r 1)) (= q (<< q 1))
+       (if (>= r bw) (= q (BOR q 1)) (= r (- r bw)))
+       (= r (<< r 1)) (= q (<< q 1))
+       (if (>= r bw) (= q (BOR q 1)) (= r (- r bw)))
+       (= q (<< q 1))
+       (if (!= r 0) (= q (BOR q 1)))
+       (f80_pk neg q (- (- (- (- (f80_ex a) (as la i32)) (- (f80_ex b) (as lb i32))) 64) 3)))
+     (pub fn f80_cmp [a u128 b u128] -> i32
+       (if (BOR (== (f80_cls a) 2) (== (f80_cls b) 2)) (return 2))
+       (let mask (- (<< (:lit 1 u128) 79) 1))
+       (let xm (& a mask))
+       (let ym (& b mask))
+       (if (&& (== xm 0) (== ym 0)) (return 0))
+       (let an (f80_sgn a))
+       (if (!= an (f80_sgn b)) (return (if an -1 (else 1))))
+       (if (== xm ym) (return 0))
+       (if (!= (< xm ym) an) -1 (else 1)))
+     (pub fn f80_rel [a u128 b u128 op u32] -> bool
+       (let c (f80_cmp a b))
+       (if (== c 2) (return (== op 1)))
+       (if (== op 0) (== c 0)
+         (else (if (== op 1) (!= c 0)
+                 (else (if (== op 2) (< c 0)
+                         (else (if (== op 3) (<= c 0)
+                                 (else (if (== op 4) (> c 0) (else (>= c 0))))))))))))
+     (pub fn f80_neg [x u128] -> u128 (bit-xor x (<< (:lit 1 u128) 79)))
+     (pub fn f80_from_f64 [d f64] -> u128
+       (let b (.to_bits d))
+       (let neg (== (>> b 63) 1))
+       (let ex (as (& (>> b 52) 0x7ff) i32))
+       (let f (& b 0xfffffffffffff))
+       (if (== ex 0x7ff)
+         (if (== f 0) (return (f80_inf neg)))
+         (let r (BOR (BOR (<< (:lit 32767 u128) 64) (:lit 13835058055282163712 u128)) (<< (as f u128) 11)))
+         (return (if neg (BOR r (<< (:lit 1 u128) 79)) (else r))))
+       (if (== ex 0) (return (f80_pk neg (as f u128) -1074)))
+       (f80_pk neg (as (BOR f (<< (:lit 1 u64) 52)) u128) (- ex 1075)))
+     (pub fn f80_from_i128 [v i128] -> u128
+       (if (< v 0) (f80_pk true (.wrapping_sub (:lit 0 u128) (as v u128)) 0) (else (f80_pk false (as v u128) 0))))
+     (pub fn f80_from_u128 [v u128] -> u128 (f80_pk false v 0))
+     (pub fn f80_narrow [x u128 p i32 emax i32 ebits i32] -> u64
+       (let c (f80_cls x))
+       (let m (as x u64))
+       (let sb (if (f80_sgn x) (<< (:lit 1 u64) (as (- (+ ebits p) 1) u32)) (else (:lit 0 u64))))
+       (let top (<< (as (+ (* 2 emax) 1) u64) (as (- p 1) u32)))
+       (if (== c 2) (return (BOR (BOR (BOR sb top) (<< (:lit 1 u64) (as (- p 2) u32))) (>> (& m 0x7fffffffffffffff) (as (- 64 p) u32)))))
+       (if (== c 1) (return (BOR sb top)))
+       (as (f80_fpack (f80_sgn x) (as m u128) (f80_ex x) p emax ebits) u64))
+     (pub fn f80_to_f64 [x u128] -> f64 (f64/from_bits (f80_narrow x 53 1023 11)))
+     (pub fn f80_to_f32 [x u128] -> f32 (f32/from_bits (as (f80_narrow x 24 127 8) u32)))
+     (pub fn f80_to_u64 [x u128] -> u64
+       (if (!= (f80_cls x) 0) (return 0))
+       (let m (as x u64))
+       (let e (f80_ex x))
+       (let (:has (mut v) u64) 0)
+       (if (>= e 0) (if (< e 64) (= v (<< m (as e u32)))) (else (if (> e -64) (= v (>> m (as (- 0 e) u32))))))
+       (if (f80_sgn x) (.wrapping_neg v) (else v)))]))
 
 (defn- rt-helper
   "c2r_rt's helper H's item (§15.1: where C as ci runs it and Rust differ)."
@@ -3485,7 +3975,13 @@
                                     (when (some #{"alloca" "vla" "vla_keep" "vla_free"} hs) ['(fn malloc [_ usize] -> (*mut u8)) '(fn free [_ (*mut u8)])])))])
                ;; alloca's blocks (queue 767): a list through each block's first word, newest first, its head a static
                (when (some #{"alloca"} hs) [(list 'static 'mut 'ALLOCA '(*mut u8) (null-form {:ptr 'u8}))])
-               (for [h hs]
+               ;; 818-D1: long double's x87 arithmetic, one block (its functions call one another)
+               ;; C2R_FAULT f80-round: a tie rounded up, not to even
+               (when (some #(str/starts-with? % "f80_") hs)
+                 (if (fault? "f80-round")
+                   (walk/postwalk #(if (= % '(&& (== rem half) (== (& mm 1) 1))) '(== rem half) %) f80-items)
+                   f80-items))
+               (for [h hs :when (not (str/starts-with? h "f80_"))]
                  (case h
                    ;; a call through a null function pointer: SIGSEGV, as ci's fault (§15.3)
                    "null_call" '(pub fn null_call [] -> ! (unsafe (raise 11) (abort)))
@@ -3574,7 +4070,7 @@
         root (fn root [v] (when-let [o (prod v)]
                             (case (oname o)
                               "place.ref" (when (and (seq (operands o)) (not (extern-obj? (entry-of o)))) (first (operands o)))
-                              ("place.index" "place.member" "flat.decay") (root (first (operands o)))
+                              ("place.index" "place.member" "flat.decay" "num.part") (root (first (operands o)))
                               nil)))
         ;; vs: a value's [TAG :v] (the tagged value itself) or [TAG :c] (a place or pointer holding one: a local, its element)
         step (fn [st]
