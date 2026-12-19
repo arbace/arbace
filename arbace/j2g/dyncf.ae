@@ -533,12 +533,26 @@ or CF$FnObj, whose getClass is their class).\n"
                                                  (when (!= w nil)
                                                    (return ((.-Invoke w) this args))))))
                                            (let [d (dynOf this)
-                                                 f (aget (.-ByKey (.DynClassOf d)) key)]
-                                             (when (!= (bit-and flags jrt/AccPrivate) 0) (set! f impl))
-                                             (when (== f nil) (set! f impl))
+                                                 dc (.DynClassOf d)
+                                                 f (aget (.-ByKey dc) key)
+                                                 own false]
+                                             (when (!= (bit-and flags jrt/AccPrivate) 0) (set! f impl) (set! own true))
+                                             (when (== f nil) (set! f impl) (set! own true))
                                              (when (== f nil)
                                                (panic (dynAbstract d (+ "'" (.String name) "' of " (.-Name (.Info c))))))
-                                             (dynConvert ret (dynCall f d args))))))))))
+                                             ;; queue 823: a proxy's fn by key (dyn's setMethod, CR9-84 (b)), before the
+                                             ;; interface's default, as a proxy overrides every interface method; its
+                                             ;; dynSuper (a superclass's method with no mapping) runs the superclass's
+                                             ;; member, else the default, else AbstractMethodError
+                                             (let [r (dynCall f d args)]
+                                               (when (and (== r dynSuper) (.-Proxy dc) (not own))
+                                                 (let [w (dynSuperMember (.-Super (.Info (.-Cls dc))) (.String name) ps)]
+                                                   (when (!= w nil)
+                                                     (return ((.-Invoke w) this args))))
+                                                 (when (== impl nil)
+                                                   (panic (dynAbstract d (+ "'" (.String name) "' of " (.-Name (.Info c))))))
+                                                 (return (dynConvert ret (dynCall impl d args))))
+                                               (dynConvert ret r))))))))))
    (list 'go/func (native-name "addCtor" "(Ljava/lang/Class;[Ljava/lang/Class;ILarbace/lang/IFn;)V")
          [(tag 'c '(* jrt/Class)) (tag 'params '(* jrt/RefArray)) (tag 'flags 'int32) (tag 'impl 'IFn)]
          '(let [info (.Info c)]
