@@ -213,8 +213,9 @@ The pilot is commit dbe2ca87a's (on cr12-pilot-682-1217); its parts:
 - **The emitter**, `arbace/kernel/native.ae` (`arbace.kernel.native`, the tools' host). For each `core.code` command of a unit it
   reads CR3's resolved bodies (`flat/expand`, `flat/resolve-statics`: the third reading of CR12-P3) and compiles them as typed
   expression trees into A64 forms. The forms are encoded by the asm crop's `arbace.repr.asm.arm64.enc/encode` ahead of time
-  (CR12-P4). The image is text: a header `arbace-native 1 arm64`, then a function's `fn FID nI NWORDS BODYOFF NEXITS NAME`, its
-  words `w HEX FORM` and its exits `x CODE KIND OPIDX RESUME OPNAME`. A refused unit is written `refused FID NAME WHY`.
+  (CR12-P4). The image is text: a header `arbace-native 1 arm64` (3 since queue 819, §20.1), then a function's `fn FID nI
+  NWORDS BODYOFF NEXITS NAME`, its words `w HEX FORM` and its exits `x CODE KIND OPIDX RESUME OPNAME`. A refused unit is
+  written `refused FID NAME WHY`.
   `IMAGE.tsv` holds a row a unit: native, or refused with its operation and reason. Verbs: `emit UNIT IMAGE [--without
   KIND,...]`, `emit-list DIR LIST`, and `mutate word|semantic IMAGE OUT` (the controls).
 - **The loader and runner**, `go/arbace/coreflat/native.ae` (platform-neutral) with `native_linux_arm64.ae` (mmap, mprotect and
@@ -1156,7 +1157,7 @@ commit went through with the staged rename alone), b91a334d7 the content.
   a fixup this namespace patches from its own one-pass layout (each size known before any offset). A fixup in any other
   instruction is refused.
 - **A8, the check** (§17.3): each instruction's line is `i OFF HEX FORM | TEXT`, TEXT the matcher's MCInst as x86i's
-  `Inst.Text` writes it; the header `arbace-native 2 amd64`.
+  `Inst.Text` writes it; the header `arbace-native 2 amd64` (4 since queue 819, §20.1).
 - **A9, the boundary set** (§17.3).
 - **A10.** One `native_linux.go` for both ISAs; amd64's functions each at a 16-byte boundary, the gaps and the region's rest
   `cc`.
@@ -1723,12 +1724,25 @@ recommended it; it and the two decisions below (P37, P38) are carried as recomme
   at the caller's stride.
 - **The image.** The `fn` line's eleventh field is NW, written when a function with a native entry has wide registers (the
   tenth, the stride, is then always written). The loader refuses a function whose wide registers differ from the image's.
+- **The image's format** (review 819's L1). The header is `arbace-native 3 arm64` or `arbace-native 4 amd64` (1 and 2
+  before: a native call's record of six words). The loader refuses an image of format 1 or 2 by name ("an image of an
+  earlier format"), where it misread the six-word records before (an index out of range). An older flatrun refuses a new
+  image by its header in the same way ("not an image of arm64 (arbace-native 1) or amd64 (arbace-native 2)").
 - **Go's side** (coreflat):
   - A nested exit whose step reads or writes wide registers takes the innermost frame's area from word 26 (WStride × NW words).
   - It takes Go's registers of that frame from `nwide`, keyed by the area's address. `nwide` holds a value the area cannot (its
     count 0: more limbs than the stride, a call's result of no known type) across the frame's exits (P37), as `wfr` keeps
     the frame Go entered's.
   - `wfr` maps the step's frame to those registers while the step runs. A wide yield's copy (§18.2) works the same way.
+  - That entry is deleted on every way out of the step (review 819's M1). A longjmp is a Go panic: it unwound past the
+    delete after the step, and `wfr` kept one entry a longjmp (native-wframes L 480: a live heap of 121 MB against 27). The
+    pending frame is now a local of the activation, deleted by its deferred cleanup (the one that restores the arena's top)
+    as well as after the step. A core.return's step (`Ret`) is never nested: the native return takes that exit only in the
+    frame Go entered, so it held no entry.
+  - `nwide`'s entries are not deleted when the frame returns. They are bounded by the arena's addresses (at most one an area,
+    each NW values), and a native return does not pass through Go: deleting them would need a walk of the map at each
+    activation's end. Review 819's reuse probe (native-wheld at three sizes) kept the maximum RSS between 53 and 58 MB, and
+    native-wframes R and L leave the live heap flat. Kept as built.
   - The panics "a wide register in a natively called frame" and "a wide copy in a natively called frame" are gone.
 - **The native entry does not zero the area.** Every register is written before it is read. A count left by an earlier
   activation at the same address is overwritten or never read: `wsyncIn` reads only the step's operands, and `nwide` matters
@@ -1762,10 +1776,23 @@ The default run's operations evaluated, by kind (`flatrun --native-report`, core
   - w256via, natively called, which holds a `_BitInt(256)` call result its stride-3 area cannot: Go keeps it in `nwide`
     between the call of w256mk and the call of w256h (16 nested steps).
 
-### 20.3 The probe (queue 819's report; not in the tree)
+### 20.3 The probes (test/core/kernel/native-w*.c, committed after review 819)
 
-A C program of long double calls, run on ci (`flatrun --nodes`), the evaluator and natively (arm64), each printing the same
-252 bytes:
+Queue 819's probe and three of review 819's are fixtures (each `.c`, `.nodes`, `.core`, and `.out`, the evaluator's output),
+run by native-sample on the evaluator (against the `.out` and its status) and natively (against the evaluator):
+
+- native-wcalls (queue 819's probe, below; status 33);
+- native-wframes (review 819's p2, C17): wide parameters and results of every kind (long double, `__float128`,
+  `_BitInt(128)`, signed `_BitInt(100)`, `_BitInt(129)` stepped, `__int128` with long double), wide returns (r100, r128,
+  rsel and rdiv; r256, rll and rcall without a native entry), 25 mixed parameters, unprototyped calls, and a longjmp out of
+  natively called frames (status 0); `L N` is M1's leak loop, `R N` the reuse loop;
+- native-wheld (review 819's p4): a `_BitInt(256)` call result Go holds in frames of stride 3 across nested native calls at
+  reused addresses, 1500 deep; ldr, a call's result returned (no native entry, P38's note) (status 57);
+- native-wlimbs (review 819's p5, C17): the limb-count rule, k65's and ku's slow paths, kq's four 2-limb types native
+  (status 52).
+
+native-wcalls is a C program of long double calls, run on ci (`flatrun --nodes`), the evaluator and natively (arm64), each
+printing the same 252 bytes:
 - lfact: a long double result, recursive;
 - ldeep: a long double parameter, 1500 frames deep;
 - mix: double, long double, float, int and long double parameters, a long double result;
@@ -1784,9 +1811,16 @@ Its core.call steps went from 2236 on 774eb6537 to 95.
 - **Required: `emit --no-warea`**, a frame that skips its own wide area (the callee's wide registers left in its caller's
   area). native-sample's row `control no-warea` rejects it: status 101 against the evaluator's 95, and the output differs. In
   the probe, lfact's and outer's lines differ.
-- **`nwide` taken out.** A flatrun built from the printed module with `nestedWide`'s lookup skipped, so each exit gets fresh
-  registers (by hand, a copy, never a tracked file). native-sample's default run gives status 88 against 95; the probe's
-  `wide` line differs.
+- **`nwide` taken out** (review 819's L2, committed): `flatrun --native-nwide off` (coreflat's `NativeNwide`) gives each exit
+  fresh registers, so a value Go holds is lost. native-sample's rows: `control no-nwide`, the default run's (status 88,
+  output 598f82e1e77b, against 95 and 29f792cd7dc9), and `control no-nwide native-wheld` (both lines differ).
+- **The leak** (review 819's M1): the row `leak native-wframes L 120` wants the run as the evaluator's and the live heap after
+  the last collection (`GODEBUG=gctrace=1`) at L 480 within 8 MB of L 120's. Before the fix: 48 MB and 121 MB; after: 27 and
+  26. The maximum RSS, which the collector's pacing moves by tens of MB from run to run (57.7 to 97.5 MB at L 480 after the
+  fix, over three runs), is printed, not judged.
+- **An image of the earlier format** (review 819's L1): decode-only's row `control old-format` gives native-sample's image the
+  header of format 1 (arm64) or 2 (amd64); `flatrun --native-check` must refuse it by name (status 70). 000124dae's flatrun
+  takes it (status 0); images of 774eb6537's emitter (review 819's ldc and p4) are refused by name.
 - **Wrong words of the record's seventh word**, the call's store and the return's load (`str`/`ldr x17, [x27, #48]`): each is
   refused by the decoder (native-sample's wrong-word rows).
 - **Failing first.** The row `wide calls` (ldh, ldfact and ldchain entered from Go once; ldchain, lddiv and w256via with
@@ -1797,9 +1831,13 @@ Its core.call steps went from 2236 on 774eb6537 to 95.
 
 ### 20.5 Decisions (CR12-P36 to CR12-P38; none ruled; each carried as recommended)
 
-> **CR12-P36** (§19.4). **Carried: (b)**, as recommended: every natively called frame has its own wide area in the arena,
-> its wide parameters stored by the caller's template, its wide result returned in registers. (c), the parameters in two
-> integer registers, would not remove the area: the callee's own wide values need one.
+> **CR12-P36** (§19.4). (a) No native entry for a function with wide values: its calls stay their evaluator steps. Queue
+> 805 carried (a), and main's note on 805 records it as ruled, "steps for now". (b) Every natively called frame has its own
+> wide area in the arena, its wide parameters stored by the caller's template, its wide result returned in registers, as
+> built here. (c) The parameters in two integer registers: it would not remove the area, since the callee's own wide values
+> need one. **Recommendation: (b)**: on native-sample (§20.2) (a) costs 597 core.call steps of the default run against (b)'s
+> 90, and every call of ldh 362 entries from Go against 1. **(b) supersedes (a) only by the user's word (decision 43)**;
+> until then it is carried, as recommended, not ruled.
 
 > **CR12-P37. A wide value a natively called frame's area cannot hold** (a call's result of more limbs than the function's
 > stride). (a) No native entry for a function that may hold one. A call's result has no known type, so this excludes
@@ -1808,9 +1846,12 @@ Its core.call steps went from 2236 on 774eb6537 to 95.
 > evaluator's semantics, at the cost of one map lookup per nested exit with wide operands. **Carried: (b).**
 
 > **CR12-P38. A wide result across a native return.** (a) Two limbs and the count in registers, for a type known to have at
-> most two limbs, as built. (b) The register's words copied whole into the caller's area, at any stride. **Recommendation:
-> (a)**: every long double, `__int128` and `_Float128` result. (b) adds a copy loop at every return for types that §18.2's
-> templates mostly leave to steps. **Carried: (a).**
+> most two limbs, as built. (b) The register's words copied whole into the caller's area, at any stride. (c) As (a), the
+> type of a call's result returned as it is taken from the callee's own declared return type (its `wrets`), so that a
+> function such as native-wheld's `ldr` (`return d ? ldr(...) : x`: 120 entries, 200 steps, every recursive call a step)
+> gets a native entry (review 819's note). **Recommendation: (a)**: every long double, `__int128` and `_Float128` result.
+> (b) adds a copy loop at every return for types that §18.2's templates mostly leave to steps; (c) is (a) extended, left for
+> a later queue. **Carried: (a).**
 
 ### 20.6 The proofs
 
@@ -1839,13 +1880,33 @@ On this branch, arm64 (this host, GOMAXPROCS 4):
   - This regeneration takes it.
 - reap (72 cells, 0 problems) and crops-score (`--judge --strict`, 0 problems) do not move.
 
+After review 819's fixes (M1, L1, L2, L3 and the probes committed), arm64:
+
+- `bin/core-kernel native-sample`: **93 judged, 0 failed** (09:46:22 to 09:49:19 UTC): the 86 above, `control no-nwide`, the
+  four probes against their `.out`, `control no-nwide native-wheld` and `leak native-wframes L 120` (live heap 27 MB at L
+  120 and at L 480).
+- `--decode-only`: arm64 36 judged, 0 failed (09:49:43 to 09:50:55); amd64 41 judged, 0 failed (09:50:55 to 09:53:05). Each
+  adds the four probes' images checked by `flatrun --native-check` (amd64: native-wcalls 5849 instructions, native-wframes
+  7546, native-wheld 2282, native-wlimbs 2139, all passed) and `control old-format`.
+- Failing first, on 000124dae's flatrun: the leak row's live heap 48 MB at L 120 and 121 MB at L 480; `control old-format`'s
+  image taken (status 0, 28 functions passed). The two no-nwide rows fail with `--native-nwide on` (each run the
+  evaluator's).
+- `native --cstruct --corpus ci-run` (CORE_KERNEL_THREADS=3): 30 programs, 30 as the evaluator, 0 differ, 10890 units
+  native, 0 refused (09:53:21 to 10:02:31; no file it reads edited meanwhile).
+- check (14 samples: the four probes' `.core` read and printed back byte for byte), enc (66), flat-sample (5),
+  flat-compile-sample (4), c-sample (20), cstruct-sample: 0 failed in each (09:53:21 to 09:53:44).
+
 ### 20.7 What runs only on the main host (x86_64)
 
 amd64's side is built (the call's wide operands, the record's seventh word, the wide area's context word, the wide return)
 and checked here only as text, by the loader's amd64 check. Owed there:
 
-- `bin/core-kernel native-sample` on amd64: the rows `wide calls` and `control no-warea`, the default run's and V's
-  printed lines. On amd64, ldh, ldfact, ldchain and w256via keep their wide operations as steps (CR12-A13), now in
-  natively called frames.
+- `bin/core-kernel native-sample` on amd64: the rows `wide calls`, `control no-warea` and `control no-nwide`, the default
+  run's and V's printed lines. On amd64, ldh, ldfact, ldchain and w256via keep their wide operations as steps (CR12-A13), now
+  in natively called frames.
+- The same command's probe rows: native-wcalls, native-wframes, native-wheld and native-wlimbs (test/core/kernel/, each
+  against its `.out` and natively against the evaluator), `control no-nwide native-wheld`, and `leak native-wframes L 120`
+  (by hand: `flatrun --native IMG test/core/kernel/native-wframes.core L 120` against the evaluator's run, IMG emitted by
+  `arbace.kernel.native emit test/core/kernel/native-wframes.core IMG --isa amd64`).
 - `bin/core-kernel native --cstruct --corpus ci-run` on amd64.
 - As §19.5: `native --only LIST8` and `native --only TORTURE62` on both ISAs.
