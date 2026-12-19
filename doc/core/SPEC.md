@@ -3864,6 +3864,187 @@ refused, where b136791a0's judge took it for the same). Its `.ae` writer
 - **Owed, the main host's:** `bin/heavy-lock bin/core-kernel attach build ocaml`, then `attach check` and the corpora against
   the compiled program (`ARBACE_ATTACH_OCAML=$(bin/core-kernel attach path ocaml)`); the corpora in mode `:lines`.
 
+#### Go (repr/go's native reader through `arbace.repr.go.annotate/read`, queue 789)
+
+- **The entry** (CR10-G1, main's call, carried: the main session, 2026-12-19): attach go reaches repr/go's reader only through
+  `arbace.repr.go.annotate/read`, a public function that does not exit. It is new in queue 789; `-main read`, what
+  `bin/repr-go read` runs, is now a thin wrapper over it.
+  - `read` takes one corpus spec (a map, as `-main read` reads its SPEC file) and returns data: `read-corpus`'s
+    `{:status :corpus :dumps}`, with `:jobs`, one map per job in the spec's order. Each job map holds `:key`, `:package`,
+    `:status` (`ok`, `errors` or `fail`), `:tsv` (the job's summary line, as `DIR.tsv` holds it), `:errors` (the count of the
+    checker's errors), and `:fail`, `:rejected` and `:syntax-errors` when they apply.
+  - A converted job (no `:fail`, no `:rejected`) also has `:forms`: the package file's forms but its `load` forms, then the forms
+    of each file it loads, in order. Each file is read as `arbace.repr.go/read-all` reads it, so the forms keep their lines.
+  - `read` writes into DIR only when asked (`:out`). Without `:out`, the forms files go into a temporary directory, which is
+    removed before `read` returns.
+  - `-main read` passes `:out`, its pool and `:values false` (no forms read back), so it writes the same files and `DIR.tsv` as
+    before and exits as before.
+  - The diff to annotate.ae is three changes: the new `read` (with `(:refer-clojure :exclude [read])` in the `ns` form);
+    `read-corpus` returning its results as `:results`, which its docstring already promised; and `-main`'s read branch calling
+    `read`. No other function is renamed or reformatted, and every private function stays private.
+- **Why not a path of tamago/ or go/arbace/repr/go/internal/:** these are on CLAUDE.md's entangled list today: tamago/goroot's
+  go/parser forms, the dumper generated from them, gc's syntax for its error words, and `arbace.box.plan` in the loader. The
+  box's resolution (BX1-BX10 (a), ruled 2026-12-17) moves what repr/go reads there to golang/std and cmd after the tag and
+  the re-seed.
+  - Through the public entry, attach go names none of these. It does not pass even `:forms`; repr/go's own default stands.
+  - So the dependency moves with repr/go when the box is resolved, and attach go does not change.
+- **Stage 0 evaluates annotate.ae from the checkout.** repr/go is embedded in the base, and the checkout's annotate.ae now
+  differs from stage 0's copy. So RT.toolSource loads the checkout's file and evaluates it, until the next re-seed compiles
+  it again.
+  - Only that file is affected. The loader, the converter, the layout, goi's checker, and the dumper and go/parser of goi's
+    table stay compiled.
+  - The cost is not seen: `-main read` of the six packages below took 9.9 s before and 10.4 s after.
+- **Proof of no change** (2026-12-19 00:53-00:55 UTC): `-main read --full` was run with 650406526's annotate.ae (an
+  ARBACE_PATH overlay) and with this tree's, on two specs:
+  - six std packages for tamago/amd64 (unicode/utf8, strconv, errors, sort, container/list, encoding/hex);
+  - twelve of $GOROOT/test's programs for linux/amd64. Five of them go/parser rejects (syntax/semi1, semi3, chan1, vareq,
+    import), so their summary lines say `fail` in gc's words. syntax/typesw.go's conversion fails. Three programs have the
+    checker's errors (alias2, assign, append1), and three are plain (235, 64bit, helloworld).
+
+  In both runs, every file under DIR is the same byte for byte (22 files, and 12). `DIR.tsv` is the same byte for byte
+  apart from its column of milliseconds. The logs are the same apart from times, and the exit statuses are the same (0, and 1
+  for typesw's FAIL).
+
+  strconv was read twice in one process (`read`, no `:out`, mode `:full` and `:lines`), with fmt, net/url and encoding/json read
+  between. Its forms were the same both times, metadata included (200115 and 61705 characters printed with `*print-meta*`).
+  The job maps differ only in `:tsv`'s milliseconds, so no state of the warm sessions leaks into a later read. The first read
+  took 6.7 s and the second 0.4 s.
+
+  `read` with `:out` wrote `go/strconv.ae` and returned the same forms. Without `:out`, it left nothing in the temporary
+  directory.
+- **The verbs** (`arbace.attach.go`):
+  - `:read` reads one package or one program: `{:package | :path, :with :dir :goroot :goos :goarch :full}`.
+    - `:package` is an import path of the standard library: the loader's mode `:packages`, in GOROOT/src.
+    - `:path` is a Go file read as a program: mode `:files`, as `bin/repr-go` reads $GOROOT/test's programs.
+      - `:with` names the program's other files, relative to the file's directory, as a test's action line names them
+        (cmplxdivide.go's `// run cmplxdivide1.go`; gocmp's rule, `go-with` in the check).
+      - `:dir` is the load's directory, by default the file's own. $GOROOT/test's programs are read from GOROOT/test, as
+        `bin/repr-go` reads them.
+      - The forms do not name the directory (a program's namespace comes from the file's path), but the conversion can depend
+        on it. codegen/fuse.go converts from GOROOT/test (57 forms) and fails from test/codegen (an empty
+        IndexOutOfBoundsException, every time, in either order). That is repr/go's, noted for it, not 789's.
+    - `:goroot` defaults to ARBACE_GOROOT, else /root/tamago-go. `:goos` and `:goarch` default to tamago and amd64. `:full`
+      is mode `:full`.
+  - Its value is one of three:
+    - `{:forms FORMS}`, with `:checker-errors N` and `:first-error MESSAGE` when goi's checker reports type errors, as the
+      summary line gives them;
+    - `{:error (go/error :syntax TEXT)}` when go/parser rejects a file, TEXT gc's syntax errors as gc prints them, else
+      go/parser's message;
+    - a throw: a conversion that fails throws (`{:class :reader}`, CR10-G3), and so does a request the loader finds no package
+      for. For an import path that does not exist, that is the loader's own NullPointerException, which is repr/go's
+      behaviour.
+  - `:print {:forms FORMS}` gives the package's Go files, `[[NAME TEXT] ...]` in their names' order (a vector, not
+    `print-forms`' sorted map, CR10-A15 (a)). In mode `:full` each text is the original; in mode `:lines` each form is on its
+    recorded line, as `bin/repr-go print` lays it out.
+- **CR10-A15 (a):** the forms are read back, so their maps are the reader's (a go/package form's `:config`, and the metadata:
+  `:line` and `:column`, `:go/comments`, `:go/pos` and the rest of mode `:full`). The judge's `.ae` text is the forms printed
+  with their metadata, one form a line, after `go-sorted` (haskell-sorted's walk; CR10-P3 (b), CR10-G5).
+  - The control `go canon-removed`: with the sort undone, 10 of 15 samples are refused, because the `.ae` texts differ.
+  - The forms hold no double, so the judge's controls change sample 1's value 5 ways of the 6, each refused.
+- **The samples** (`attach check`, 2026-12-19 01:56:27-01:59:01 UTC, 166 judged, 0 failed; 145 before):
+  - std packages: unicode/utf8 (`:full` and `:lines`), strconv (`:full`, five files), errors (`:lines`), and container/list
+    (`:full`) for linux/arm64;
+  - a package the loader finds nothing of (thrown both ways);
+  - $GOROOT/test's programs, read from GOROOT/test unless said:
+    - helloworld.go (`:full` and `:lines`);
+    - cmplxdivide.go `:with ["cmplxdivide1.go"]` (mode `:lines`; its `:full` forms are the largest);
+    - codegen/fuse.go `:full`, from GOROOT/test (57 forms) and from its own directory (thrown both ways);
+    - syntax/semi1.go, a `go/error` in gc's words both ways;
+    - assign.go, whose value carries the checker's 6 errors;
+    - syntax/typesw.go, whose conversion fails (thrown both ways, `{:class :reader}`);
+    - a file that is not there (refused both ways, `{:class :request}`).
+
+  The rows:
+  - `go print`: 10 printed both ways the same, the `:full` ones the original text;
+  - `go printed back`: 5 samples printed back to their files byte for byte, from the value read in process and from the
+    attached one;
+  - `go garbled-forms`, `go judge controls` and `go canon-removed` (10 of 15);
+  - `go request keys`, each both ways: `:goos` and `:goarch` are the go/package's `:config`; `:full` gives `:positions
+    :full`, else `:lines`; `:with` gives cmplxdivide's two files; `:dir` gives fuse.go's forms, and from its own directory a
+    throw; assign.go's `:checker-errors` and semi1.go's error form match.
+
+  The program samples need $GOROOT/test (`crop-extra`), which every repr/go step reads. core-attach now declares Go's inputs
+  (`:repr-go`), the host `:go` and the two pins seed/goroot.sha256 and seed/goroot-test.sha256. The step took 154 s, against
+  63 s without Go. Go's share is about 26 s of reads in process (strconv's `:full` 6.1 s cold, assign.go's 7.9 s for linux's
+  std session), the same attached, and the judge's texts.
+- **The corpora** (`bin/core-kernel attach corpus go go:CORPUS[@GOROOT],... both`, mode `:full`, stage 0, GOMAXPROCS=4, one
+  run at a time):
+  - std: the standard library's packages for tamago/amd64.
+  - test: $GOROOT/test's programs for tamago/amd64.
+  - linux-errtest: its error tests of one program for linux/amd64.
+
+  Each corpus is test/repr/go/native-check-ids.edn's ids: bin/repr-go native-check's denominator, which needs no gocmp.
+
+  Refused before any read: a GOROOT whose VERSION and src/ do not hash to seed/goroot.sha256's pin (std), or whose test/ does
+  not hash to seed/goroot-test.sha256's (test, linux-errtest). The hash is computed as bin/lib/seed-go.bash computes it, in
+  about a second here (CR10-G4).
+
+| corpus | when (UTC) | reads | the same both ways (of them error forms) | thrown | in process | attached (the server's reader) | peak: server, client |
+|---|---|---:|---:|---:|---|---|---|
+| std, every 10th package | 01:14:34-01:16:45 | 38 | 38 (0) | 0 | 37.8 s, 1.0 a second | 54.9 s, 0.7 a second (37.7 s) | 1977, 2034 MiB |
+| test, every 10th program | 01:28:05-01:29:48 | 171 | 171 (0) | 0 | 24.7 s, 6.9 a second | 41.3 s, 4.1 a second (24.8 s) | 2171, 2012 MiB |
+| linux-errtest, every program, in two lists (234, 425) | 01:38:04-01:46:10 | 659 | 595 (73) | 64 | 114.2 s, 5.8 a second | 196.5 s, 3.4 a second (114.4 s) | 5218, 5462 MiB |
+
+  **linux-errtest whole:** every read is the same both ways or thrown both ways alike, and none differs.
+  - It was read as two lists (`list:FILE`, mode `list`'s items), split before fixedbugs/issue13559.go. A whole run in one
+    process (01:29:48-01:35:57) ran out of memory: the client process, at 6.1 GB in use, needed a 256 MiB block while goi's
+    checker folded issue13559's `1e10000000` (a MutableBigInteger shifted 2^31 bits). Run alone, the second list peaks at 2
+    GiB. The VM's limits are `ulimit -v` 8 GiB and GOMEMLIMIT 6 GiB; the main host's whole runs have room.
+  - An earlier whole run, reading each program from its own directory instead of GOROOT/test (01:05:39-01:11:59, before
+    `:dir`), gave the same counts: 595 the same (73 error forms) and the same 64 thrown. It was faster (9.2 reads a second in
+    process), because a program at a directory's top reads no others; the run here is the one as bin/repr-go reads.
+  - The 73 error forms are the record's 73 rejected files (`:rejected 73 :rejected-agree 73`: gc's words from the native
+    reader equal to gc's own).
+  - The 64 thrown reads are test/repr/go/native-check-results.edn's linux-errtest `:raw-only` rows. Checked file by file, the
+    same 64 files have the same messages, each `:same`: the helper's conversion fails alike. These are the converter's refusals
+    of programs whose type errors leave an annotation missing ("selector: :selector-expr at ...", "not a numeric value: nil",
+    "no conversion to symbol").
+  - linux-errtest's bound in test/core/attach-thrown.edn is 64; std's and test's are 0 (their `:raw-only` is empty).
+
+  std and test were run sampled, every 10th read (the whole runs are the main host's, below). std was run before `:with` and
+  `:dir`, which a package's read does not use. The first sampled test run (01:18:51-01:19:44, before them) threw two reads
+  both ways: cmplxdivide.go without its cmplxdivide1.go, and codegen/fuse.go from its own directory. With `:with` and `:dir`,
+  as bin/repr-go reads them, the 171 are all forms. Attached took about 1.5 to 2 times the in-process time, because CR6
+  encodes mode `:full`'s metadata.
+
+  Both processes hold the checker's sessions for the reads' configurations, which is where the peaks come from (each about 5
+  GiB on linux-errtest).
+- **The controls (queue 789):**
+  - A server that drops `:goos`, `:goarch` and `:full` (an ARBACE_PATH overlay of server.ae, 01:53:12-01:55:03 UTC): `attach
+    check` gives 166 judged, 52 failed. Go's nine failures are samples 1, 3, 5, 7, 10, 11 and 13 (`[:forms 1 11] ":full against
+    :lines"`, `[:forms 1 5 :goos] "\"linux\" against \"tamago\""`, fuse.go's throw become forms: `kind :vector against
+    :map`), `go printed back` and `go request keys`. Every other crop's `:full` samples fail too.
+  - The trees, each refused by its digest, status 1, before any read (01:55:03-01:55:05): GOROOT/test copied with one byte
+    added to helloworld.go (`go:test@ALT`), and the same copy as a GOROOT for std, whose src/ it lacks (`go:std@ALT`). The
+    pinned tree lists test's and std's 2086 items, status 0 (01:55:05-01:55:07).
+  - A list of two Go reads that throw (01:55:07-01:55:09): `BOUND go allthrow` and `NOTHING JUDGED`, status 1.
+  - `bin/core-kernel attach embedded` (01:55:09-01:56:15): PASS, 226 embedded namespaces, 214 loaded with them, none a crop
+    path.
+  - `bin/core-kernel attach program go DIR` (01:56:15-01:56:26) copies the 5 files of `arbace_crop_paths` the server loads
+    (arbace/attach.ae, arbace/attach/server.ae, arbace/attach/go.ae, arbace/kernel.ae, arbace/kernel/enc.ae), each under Go's
+    sources. repr/go is the base's.
+- **The key** (CR10-A28 (a), CR10-G6): crop-sources' `:go` is arbace/repr/go.ae, arbace/repr/go/ and arbace/attach/go.ae, with
+  `server-sources`.
+  - These are repr/go's reader as an input: its loader, native dump, raw forms, annotator and public read, converter, layout
+    and printer. No tamago/ path is among them.
+  - The base embeds repr/go, so `attach program go` copies none of it. The program's own copies are the attach layer's.
+  - A control on a copy of the sources (2026-12-19, during the first linux-errtest run, 01:05:39-01:11:59 UTC):
+    - the copy's key equals the checkout's;
+    - an edit to a tamago/goroot file leaves the key as it is;
+    - an edit to arbace/repr/go/annotate.ae moves it, and a further edit to arbace/repr/go/load.ae moves it again.
+  - What the key does not cover: goi's checker (arbace/go/check) and the dumper's and go/parser's compiled code. Those are the
+    base's and keyed by it. The Go tree a read loads is a request's `:goroot`, data outside the checkout at its pins.
+  - Go's key at this tree: 753479cf7941b60b4f72d4982d713d8eb5b855db2e68cb5fcdafed3bd3847252.
+- **Owed, the main host's:**
+  - `bin/heavy-lock bin/core-kernel attach build go`. Check that the program lists the dumper and go/parser in goi's table, as
+    stage 0 does; one that did not would load tamago/goroot's forms from ARBACE_PATH.
+  - Then `attach check` and the corpora against the compiled program (`ARBACE_ATTACH_GO=$(bin/core-kernel attach path go)`).
+  - The whole std and test both ways (`bin/core-kernel attach corpus go go:std both 1`, and the same for `go:test`), and
+    linux-errtest whole in one process (`go:linux-errtest`). The sampled std run of 38 packages took 129 s both ways, so std
+    whole is about 20 minutes here; test's every-10th took 103 s, so test whole is about 17 minutes. Each process peaks at about
+    5.5 GiB, and issue13559.go's constants need more beside.
+  - The corpora in mode `:lines`.
+
 #### Where 740 stops, and the readers after it
 
 Seven crops are attached (C, MLIR, Scheme, assembly, Wasm, LLVM, the JVM); C++ the eighth since queue 760 (§17.11's C++). The
@@ -3884,7 +4065,8 @@ others, by what each needs:
   Java checks' tests) are here, and its reads are evaluated too.
 - **A build:** JavaScript's (jsi's front end, `bin/repr-js build`), the
   JVM's absent corpora (bin/javac-vendor), Wasm's Go-built modules; and every crop's compiled server program (§17.9).
-- **Not by this design:** Go's native reader (entangled, CR10-A8 (b)); the helper-dump readers' oracle routes (CR10-A14 (c));
+- **Not by this design:** Go's native reader (entangled, CR10-A8 (b); *attached by queue 789 through repr/go's public
+  `arbace.repr.go.annotate/read`, CR10-G1, §17.11's Go*); the helper-dump readers' oracle routes (CR10-A14 (c));
   Clojure's, the core's own reader, in the REPL's process (CRS19 (b)).
 
 The main host's runs, beside §17.9's (each crop's program built and `attach check` against it):
@@ -4171,6 +4353,65 @@ an opam package's an empty `.extracted`.
 **DECISION CR10-O4: CR10-A15 (a) for OCaml's `.ae` text.** `write-forms` writes a map's entries in their order.
 - (a) **The judge's printer sorts** (`ocaml-sorted`, haskell-sorted's walk), the writer as it is: CR10-P3 (b).
 - (b) The writer sorts: repr/ocaml's forms files change (its round trip's records read them).
+- *Recommended: (a).* Built.
+
+#### Decisions 789 adds (CR10-G1 onwards)
+
+**DECISION CR10-G1: how attach go reaches repr/go's reader.** `bin/repr-go read`'s entry, `arbace.repr.go.annotate -main read`,
+writes files and exits. Its work, `read-corpus`, `read-job` and `checked`, is private.
+- (a) **A public `read` in annotate.ae, non-exiting**: one spec in, data out (each job's outcome, its forms, its summary line),
+  DIR written only when asked. `-main read` becomes a thin wrapper over it, its files and `DIR.tsv` the same. attach go calls
+  `read` alone, never a tamago/ or internal/ path.
+  - The cost: annotate.ae is embedded, so the base's key moves, and stage 0 evaluates the file from the checkout until the
+    re-seed.
+- (b) The private functions through their vars: this reaches past the entry.
+- (c) The read rebuilt from public pieces (`ld/jobs`, `load-sessions`, `annotate`, `rg/convert-data`): it still needs the
+  private `checked`, and it duplicates `read-job`.
+- (d) A process per request (`bin/repr-go read`): every read cold (no warm session: strconv 6.7 s cold, 0.4 s warm), and the
+  speed both ways means nothing.
+- *Recommended: (a).* Main's call (the main session, 2026-12-19), carried, not the user's ruling; built.
+
+**DECISION CR10-G2: the unit of a Go read and its value.**
+- (a) **One package or one program a request** (a program with the files its action line names, `:with`, read from its `:dir`,
+  GOROOT/test for $GOROOT/test's, as bin/repr-go reads them), its value the forms files `read` writes, read back: the package file's forms
+  but its `load` forms, then each file's, in a flat `:forms` vector that `print`'s `collect-forms` takes as it is. Type errors
+  ride along as `:checker-errors` and `:first-error`; a file go/parser rejects is a `go/error` form in gc's words.
+- (b) A whole spec a request (several jobs): a value of several packages, with no per-package verdict.
+- (c) A file a request: the forms need the package's types (the annotations), so a file is not a unit of the reader.
+- *Recommended: (a).* Built.
+
+**DECISION CR10-G3: a conversion that fails** (linux-errtest's 64 programs: the converter refuses a program whose type errors
+leave an annotation missing, and the helper's conversion fails alike).
+- (a) **Thrown** (`{:class :reader}`, the message the converter's), counted and bounded per corpus. The bound is test/core/attach-thrown.edn's
+  64, which equals the record's `:raw-only`, matched file by file.
+- (b) A value, `(go/error :convert MESSAGE)`: the reader's own failure becomes a value a client might take for the program's.
+- *Recommended: (a).* Built.
+
+**DECISION CR10-G4: the identity of Go's corpora.**
+- (a) **native-check's ids and the pins.** The ids come from test/repr/go/native-check-ids.edn (repr/go's denominator,
+  committed, so no gocmp builds a list). The tree is checked against seed/goroot.sha256 (VERSION and src/) and
+  seed/goroot-test.sha256 (test/), each hashed as bin/lib/seed-go.bash hashes it, before any read.
+- (b) A digest per corpus in test/core/attach-corpora.edn (OCaml's CR10-O2): the pins already name the trees whole.
+- (c) bin/repr-go's corpus lists (gocmp's): a build, and a TamaGo go run, for a list the ids already hold.
+- *Recommended: (a).* Built.
+
+**DECISION CR10-G5: CR10-A15 (a) for Go's `.ae` text.**
+- (a) **The judge's own text**: the forms printed with their metadata, one a line, of `go-sorted`'s value (CR10-P3 (b)).
+  repr/go's writer (`arbace.repr.go.layout`) lays out the converter's forms with their comments, not forms read back.
+- (b) repr/go's layout writer made to take forms read back: a change to repr/go for the judge alone.
+- *Recommended: (a).* Built.
+
+**DECISION CR10-G6: Go's key.**
+- (a) **repr/go's sources as the reader's input**: arbace/repr/go.ae, arbace/repr/go/ and arbace/attach/go.ae, with
+  `server-sources`. A repr/go edit moves Go's key. The program copies none of them (the base embeds them), and no tamago/ path is
+  among them (CR10-G1).
+- (b) The tamago/ trees the reader loads when goi's table lacks the dumper: those are the box's, moving after the re-seed.
+- *Recommended: (a).* Built.
+
+**DECISION CR10-G7: Go's forms dialect.** test/core/dialects.edn has `"go-forms"` (version 1, "the Go forms
+(doc/go/GOI-SPEC.md), tamago/"), the vocabulary repr/go writes (tamago/goroot's forms are its conversions).
+- (a) **The same dialect, version 1**: no new entry (the table is append-only, and nothing new is meant).
+- (b) A new entry, `"go-repr-forms"`: a second name for one vocabulary.
 - *Recommended: (a).* Built.
 
 ### 17.12 The attach layer out of the executables (queue 807)
