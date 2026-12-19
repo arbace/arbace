@@ -1750,7 +1750,8 @@ recommended it; it and the two decisions below (P37, P38) are carried as recomme
 - **Varargs, function pointers, aggregates.** A variadic function still has no native entry, so its calls are their steps,
   as 805 left them; its body runs natively from Go, `va_arg` of a long double included (a step). A call through a pointer
   (`core.call-indirect`) is still its exit. A struct passed by value (`[:mem OFF "" SIZE]`) keeps the function without a
-  native entry; a struct by pointer is a slot.
+  native entry; a struct by pointer is a slot. (Queue 832 makes each a native call when the callee has a native entry, by
+  ci's convention: §21.)
 
 ### 20.2 What it gives (native-sample, arm64)
 
@@ -1908,5 +1909,194 @@ and checked here only as text, by the loader's amd64 check. Owed there:
   against its `.out` and natively against the evaluator), `control no-nwide native-wheld`, and `leak native-wframes L 120`
   (by hand: `flatrun --native IMG test/core/kernel/native-wframes.core L 120` against the evaluator's run, IMG emitted by
   `arbace.kernel.native emit test/core/kernel/native-wframes.core IMG --isa amd64`).
+- `bin/core-kernel native --cstruct --corpus ci-run` on amd64.
+- As §19.5: `native --only LIST8` and `native --only TORTURE62` on both ISAs.
+
+## 21. CR12's next slice (queue 832): structs by value, calls through pointers and variadic calls on the native path, as built
+
+Branch `cr12-next-832-1219` from 651ff818d (queue 819's tip with its review's fixes and §20.5's rulings). The three kinds 819
+left stepping (§20.1, "Varargs, function pointers, aggregates") are native calls now when the callee has a native entry.
+
+### 21.1 Which convention: ci's, not the platform's (CR12-P40)
+
+The brief asked for each ISA's C ABI: SysV amd64's classification and AAPCS64's composites, HFAs and va_list. The native path
+has no use for either, and must not take one:
+
+- **A native call is a call between two of ci's frames.** The caller writes the callee's integer and float slots in the
+  arena and its memory parameters in its C frame on ci's C stack (§15.2, §20.1), as ci's Call (go/arbace/ci/prog.ae) and
+  Enter (aot.ae) lay them out. No native code calls code another compiler built, and none is called by it, so no
+  register convention is ever met at a boundary.
+- **The evaluator's steps read the same frames.** Any step in a natively called frame (Go's `nativeFrames` builds ci.Frames
+  over the arena and the C stack) and every function entered from Go read parameters where ci's Call put them: an
+  aggregate's bytes at its Param's Off, the hidden result's address in integer slot 0, the varargs in the area above the
+  frame, the va_list as a pointer to the next one. A native call that placed them by the psABI's or AAPCS64's rules would
+  give the steps another layout than they read; every run must equal ci's.
+- **So the rules built are ci's.** Each platform rule the brief named has its ci counterpart, which is what the templates
+  implement and the controls (§21.5) break:
+
+| the platform's rule (cited) | ci's rule (built) |
+|---|---|
+| SysV psABI (gitlab.com/x86-psABIs/x86-64-ABI, the edition doc/cpp/CODEGEN.md cites), §3.2.3 "Parameter Passing": each eightbyte of an aggregate classified INTEGER, SSE or MEMORY, MEMORY when it is larger than two eightbytes (16 bytes); INTEGER eightbytes in rdi, rsi, rdx, rcx, r8, r9, SSE in xmm0-xmm7 | ci's `Param{K: 'm', T: "", Off, Size}`: every aggregate, whatever its size and members, copied whole (`Mem.Move`) into the callee's C frame at Off. No class, no register: `agg-arg!` copies Size bytes from the operand's address to the callee's base + Off |
+| psABI §3.2.3, "Returning of Values": a MEMORY-class result's storage provided by the caller, its address passed in %rdi as a hidden first argument and returned in %rax | ci's `CallSpec{SRet, SOff}`: the caller's frame base + SOff passed as the hidden first argument (the callee's integer slot 0, `RetM`'s `slot`), the result copied there by `RetM`, which returns that address (as rax); built as the plan's `:sret` entry and `return!`'s `[:m ...]` |
+| AAPCS64 (github.com/ARM-software/abi-aa, aapcs64.rst, release 2026Q3), §6.8.2 "Parameter passing rules": B.3 an HFA or HVA used unmodified; B.4 a composite larger than 16 bytes copied to memory and replaced by a pointer; C.2 an HFA/HVA in v registers when NSRN + its members ≤ 8; C.12 a composite in consecutive x registers when its double-words fit 8 - NGRN; §5.10.5 "Homogeneous Aggregates" (at most four members) | the same `Param{K: 'm'}` copy: no HFA count, no x/v registers, no copy-and-pointer for large ones (ci copies any size into the frame) |
+| AAPCS64 §6.9 "Result return": the address of the result's memory passed in x8 (§6.1.1, Table 2: r8, the indirect result location register) | ci's hidden first argument in integer slot 0, as on amd64 |
+| psABI §3.5.7 "Variable Argument Lists": va_list a structure of gp_offset, fp_offset, overflow_arg_area and reg_save_area over the register save area | ci's `__builtin_va_list` a pointer to the next argument (doc/c/SPEC.md §7.9; ci's `VaArg`, `VaStart`): the arguments past the parameters written by `writeVarArg` above the callee's frame (VA = base + the frame's size rounded to 16), 8 bytes each (an integer's, a double's bits, a wide value's limbs), an aggregate its size rounded to 8 |
+| AAPCS64 §6.8.1 "Variadic subroutines" and §14 "APPENDIX Variable argument lists" (§14.1 "Register save areas", §14.2 "The va_list type"; §10.1.5 "Definition of va_list": `__stack`, `__gr_top`, `__vr_top`, `__gr_offs`, `__vr_offs`) | the same pointer and area as on amd64 |
+
+- **Which arm64.** The native path runs on Linux only (coreflat's native_other.ae: "native code needs linux on arm64 or
+  amd64"), so its arm64 is AAPCS64's Linux variant, not Apple's (whose va_list is a plain pointer to 8-byte stack slots,
+  by Apple's "Writing ARM64 code for Apple platforms"; not re-read for this slice: the page did not render to the
+  fetcher). ci's own va_list happens to have Apple's shape on both ISAs.
+- **The citations** of AAPCS64 were read in aapcs64.rst at release 2026Q3 (its section numbers as GitHub renders them). The
+  psABI's §3.2.3 and §3.5.7 are the numbers doc/cpp/CODEGEN.md already cites for that document; its text was not re-read
+  here (the fetcher reached only the repository's front page).
+
+> **CR12-P40. The native path's calling convention for aggregates, hidden results and varargs.** (a) ci's, as built: the
+> evaluator's frames, so a step or an entry from Go reads what a native call wrote. (b) Each ISA's C ABI (psABI §3.2.3,
+> §3.5.7; AAPCS64 §6.8.2, §6.9, §14): aggregates classified into registers, the result's address in rdi or x8, va_list the
+> platform's structure. It would need a second layout that every step's frame (nativeFrames) and every entry from Go
+> translates, for no caller outside ci; it would matter only if native code called or were called by another compiler's
+> code (the C target's objects, c/README.md), which no queue plans for this path. **Recommendation: (a).** Built; not ruled.
+
+### 21.2 What was built
+
+- **The plan** (`arbace.kernel.native/call-plan`, ISA-neutral): a call's arguments as the callee's frame takes them, ci's
+  Call's convention: `[:sret SLOT OFF]` (the hidden result's address, the caller's base + OFF, from the call's `:sret [1
+  OFF]`), `[:i SLOT]`, `[:f SLOT F32]`, `[:w OFF TYPE]` (§20), `[:m OFF SIZE]` (an aggregate: the operand marked `[:m SIZE]`
+  in the call's `:args` holds its address), and a variadic callee's further arguments `[:vi OFF]`, `[:vf OFF]`, `[:vm OFF
+  SIZE]` at their offsets in the varargs area (each ci's argSize: 8, or the aggregate's size rounded to 8), with the area's
+  size `:va`. No plan (the call its exit, as before) when a mark is `:pack` (`__builtin_va_arg_pack`), a parameter's kind
+  is not its argument's, a variadic argument is wide (its size is its value's limbs, known only at run time), or the
+  varargs area exceeds max-inline (256 bytes).
+- **Who gets a native entry** (`callee-frame`), §20.1's rules extended:
+  - a parameter may be an aggregate (`[:mem OFF "" SIZE]`) of 1 to 256 bytes (the copy inline, no loop to poll);
+  - a return may be an aggregate's (`core.return` with `{:slot S :size N}`, ci's RetM) of 1 to 256 bytes;
+  - a variadic function, unless it reads ci's own list of its further arguments (`core.va-pack-len`, or a call with a
+    `:pack` mark): a natively called frame has no `Frame.VArgs`.
+- **The call** (each ISA's `direct-call!`): the C stack's room is `(sp - frame - va - 16) &^ 15`, as ci's Call computes it;
+  an aggregate goes in by `gen-move!` (flat.copy's template: both ranges inside a window, no backward overlap, else the
+  call's step at its slow label, nothing changed but bytes below the C stack's pointer); a variadic integer or double by an
+  8-byte store through the stack's window; the hidden address by an add to the caller's base (arm64: x21; amd64: the
+  context's word 18).
+- **The aggregate's return** (`return!`, `[:m S SIZE V OP]`): to Go, its evaluator step as before; to a native caller, the
+  result's bytes copied (`gen-move!`) to the address in slot S, that address the value in x0 (RAX). A copy the windows do not
+  hold is the return's statement run as a step in the natively called frame (Go's RetM), then the native return: coreflat's
+  `attach` takes a step exit of a `core.return` (its step a statement), and `run` runs that statement where it ran an
+  expression.
+- **Calls through pointers** (CR12-P39): `call-op!` compares the pointer with each candidate's address, crt.Text + 16 × its
+  index (ci's FuncAt), the first equal's native call (its own slow path when Go has not yet checked it); none equal, the
+  call's exit (ci's FuncAt and Call: a native of ci, a function without a native entry, a bad pointer's SIGSEGV). The
+  candidates: the unit's functions with a native entry whose address the unit takes (`core.fn-ref`, in a body or in
+  `unit.init`'s static initializers) and whose plan takes the call, at most 8 (`max-icands`), by index.
+
+> **CR12-P39. A call through a pointer.** (a) Compare the pointer with the candidates' addresses (as built): no table, no new
+> context word, the targets' frames known at emission as a direct call's; a pointer to anything else steps. (b) A
+> descriptor per function (its frame's sizes and parameter kinds) in a table the call reads at run time, one generic
+> template for every target: no candidate limit, but a template that writes arguments by a descriptor's kinds (a loop or a
+> dispatch per argument) and a new context word, each ISA's. (c) Leave them their steps (as 819). **Recommendation: (a)**:
+> native-fptr's call-indirect steps go from 8585 to 26 with the existing direct-call template; a unit with more than 8
+> address-taken functions of one signature keeps the rest as steps (none in the fixtures). Built; not ruled.
+
+> **CR12-P41. Variadic calls.** (a) A native entry for a variadic function that does not read ci's `Frame.VArgs`, its
+> callers writing the varargs area; a wide variadic argument (long double, `__int128`) keeps the call its step (as built).
+> (b) Also wide variadic arguments, the area's size computed at run time from each wide register's count (a variable
+> `sub` from sp, its count checked against the type's limbs as wide-arg! does). (c) `Frame.VArgs` kept in Go for natively
+> called frames (a map by base, as `nwide`), so a pack-reading function could be native too. **Recommendation: (a)** now;
+> (b) is small and next (native-wcalls' vsum and native-va's lsum are its cases); (c) is not worth its Go state for
+> `__builtin_va_arg_pack`, an always_inline GNU builtin. Built: (a); not ruled.
+
+### 21.3 What it gives: the census (arm64, `flatrun --native-report`, core.return's returns to Go left out)
+
+| fixture, run | the base (651ff818d) | this branch |
+|---|---|---|
+| native-sample, its ten runs (-, d, o, s, l, k, b, f, J, V) | `-`: core.call 90, num.int 166, num.cmp 14, num.conv 7, num.float 3, flat.load 6, flat.store 1, flat.copy 2, flat.zero 1 | every run's counts the same |
+| native-wcalls | core.call 95, core.call-indirect 70, flat.load 73, num.int 41, num.cmp 6, num.conv 2 | core.call 86, core.call-indirect 2, the rest the same |
+| native-wframes | core.call 3887, core.call-indirect 50, num.int 212, num.conv 82, flat.load 63 | core.call 3876, core.call-indirect 1, the rest the same |
+| native-wheld, native-wlimbs | core.call 10134, flat.load 10, num.int 6; core.call 55, num.int 26, num.conv 24, flat.load 6 | the same |
+| native-agg (new) | core.call 787, flat.load 45 | core.call 32, flat.load 45 |
+| native-fptr (new) | core.call-indirect 8585, core.call 30, flat.load 40 | core.call-indirect 26, core.call 30, flat.load 40 |
+| native-va (new) | core.call 358, flat.load 27, core.va-pack-len 1, num.int 1 | core.call 20, flat.load 27, core.va-pack-len 1, num.int 1 |
+
+- **native-sample does not move.** It passes no aggregate by value and makes no call through a pointer, and vsum (variadic)
+  is called once, from main: a callee's first entry is always Go's.
+- **What is left** in the new fixtures: main's first calls (each callee's first entry is Go's, §15.2); h300's 300-byte
+  aggregate (over 256 bytes: no native entry); fold's 9 calls of jumpy (a setjmp's prompt: no native entry, §19.1), main's
+  calls through pointers to vfirst's and jumpy's first entries and to __syscall3 (a native of ci); lsum's long double
+  varargs (P41 (a)) and npack (`__builtin_va_arg_pack_len`); `say`'s loads (a string in the read-only data, as before).
+- **Per function** (entries from Go, base → branch): native-agg's deep 301 → 1, nest 41 → 1, pass2 10 → 1;
+  native-fptr's fibp 8361 → 1, add 44 → 1, psum 10 → 1, vfirst 6 → 1; native-va's vrec 201 → 1, isum 111 → 1.
+
+### 21.4 The fixtures (test/core/kernel/native-agg, -fptr, -va)
+
+Each `.c` (built `CI_NO_MUSL=1 bin/ci nodes`, raised by `arbace.kernel.cstruct/flat-text`), `.nodes`, `.core` and `.out` (the
+evaluator's output). ci (`flatrun --nodes`), the evaluator and native arm64 give the same bytes and status on each, on the
+base and on this branch:
+
+- **native-agg** (status 45, 200 bytes): aggregates of 1, 3, 8, 12, 16 (four floats; two doubles), 24, 64 and 300 bytes by
+  value, mixed with integer and double parameters; a callee writing its copy; a chain passing a parameter on; recursion 300
+  deep with an aggregate parameter; aggregates of 8, 16, 24 and 64 bytes returned, nest's recursively; keepsret's local live
+  across an aggregate call; objects in the statics and on the stack.
+- **native-fptr** (status 27, 186 bytes): a table of four functions in the read-only statics, called by index and passed
+  to fold; double, float (f32 rounding) and long double targets; fibp's recursion through a pointer (18 deep); an
+  aggregate through a pointer; a variadic target, a setjmp prompt's (no native entry) and __syscall3 (ci's native).
+- **native-va** (status 53, 200 bytes): integer, pointer and double varargs; aggregates (16 bytes) as varargs; 24
+  arguments; va_copy and a va_list passed down; variadic recursion 200 deep; a variadic function calling another; long double
+  varargs (their calls steps, P41 (a)); `__builtin_va_arg_pack_len` (no native entry).
+
+### 21.5 The controls
+
+`emit --FLAG`, each breaking one rule of §21.1's table in both ISAs' templates; native-sample's rows `control FLAG` require
+the fixture's run to differ from the evaluator's (arm64 here; amd64's owed, §21.7):
+
+| flag | the rule broken (its platform counterpart) | fixture: status, the evaluator's |
+|---|---|---|
+| `--agg-off` | an aggregate copied 8 bytes past its parameter's offset (a wrong stack slot) | native-agg: 16, 45 |
+| `--agg-byref` | its address stored in place of its bytes (a wrong class: by reference, as AAPCS64's B.4 or the psABI's MEMORY would pass a large one) | native-agg: 49, 45 |
+| `--agg-short` | its last 8 bytes left out (a wrong size: an eightbyte, or an HFA member, too few) | native-agg: 49, 45 |
+| `--sret-off` | the hidden result's address the caller's base, not its temporary's (the hidden pointer in the wrong place: rdi or x8 wrong) | native-agg: 30, 45 (keepsret's line) |
+| `--ret-nocopy` | an aggregate return's copy left out | native-agg: 18, 45 |
+| `--va-skew` | the varargs written 8 bytes past their area's start (a wrong va_list offset) | native-va: 139 (SIGSEGV), 53 |
+| `--icall-first` | a call through a pointer always its first candidate's (the pointer's test left out) | native-fptr: 6, 27 |
+
+- **The first sret control missed.** The hidden address 8 bytes off was invisible: the caller reads the result through the
+  address the call returns (as rax), not through its temporary, and the shifted copy overwrote nothing live. The fixture
+  gained keepsret (a local live across the call, first in its frame), and the control aims the address at the frame's base.
+- **No control for a register class, an HFA count, an sret register or a va_list field's offset** as such: ci's convention
+  has none of them (§21.1). Their counterparts are the rows above.
+- **Failing first** (`.tmp/832/ff.sh`, on 651ff818d's emitter and flatrun): the row `aggregate, indirect and variadic calls`
+  finds 3 of its 12 functions entered from Go once (deep 301 entries, fibp 8361, vrec 201, ...); each control's run is the
+  evaluator's (the base emitter has no such flag).
+
+### 21.6 The proofs
+
+On this branch, arm64 (this host, GOMAXPROCS 4, cores 0-3, shared with three other jobs):
+
+- `bin/core-kernel native-sample`: **105 judged, 0 failed** (21:39:47 to 21:43:14 UTC). The 93 rows of the base, the three
+  fixtures against their `.out`, the row `aggregate, indirect and variadic calls`, the seven controls and `path ret-step`
+  (`emit --ret-step`: every aggregate return of a natively called frame its step, so Go's RetM runs there, the run still the
+  evaluator's: nest's 40 returns and mk8's 19 nested steps). The base (651ff818d): 93 judged, 1 failed, `probe poll` (the
+  longest GC with the poll 0.318 s against the row's 0.25 s: the shared host's load). An earlier run of this branch failed
+  `probe poll` and `leak native-wframes L 120` (live heap 29 MB at L 120, 40 MB at L 480); by hand, L 120, 480 and 960 gave
+  40/39, 26/39 and 27/40 MB over two runs each: flat, the one-sample row's noise under load.
+- `--decode-only`: arm64 **39 judged, 0 failed** (36 and the three fixtures' images; native-sample 50659 words against the
+  base's 50186: vsum's native entry and the calls of native-sample's variadic and aggregate callees); amd64 **44 judged, 0
+  failed** (41 and the three: native-agg 24 functions and 13092 instructions, native-fptr 19 and 6230, native-va 12 and 6734,
+  each function passed by `flatrun --native-check`; the templates' test 293 sites and 909 forms, the base's 284 and 904, each
+  decoded and in the whitelist; arm64's whitelist still its 83 names).
+- `native --cstruct --corpus ci-run` (CORE_KERNEL_THREADS=2): 30 programs, 30 as the evaluator, 0 differ, 10890 units native,
+  0 refused (21:21 to 21:37:27).
+- check (17 samples: the three fixtures' `.core` read and printed back), enc (69), flat-sample (5), flat-compile-sample (4),
+  c-sample (20), cstruct-sample: 0 failed in each (21:37:27 to 21:37:59).
+- fast5 at the tip's tree: 11 of 11.
+- Failing first (§21.5): `.tmp/832/ff.sh` on 651ff818d's emitter and flatrun.
+
+### 21.7 What runs only on the main host (x86_64)
+
+amd64's side (the plan's stores and copies, the aggregate return, the candidates' compares) is built and checked here only
+as text, by the loader's amd64 check. Owed there:
+
+- `bin/core-kernel native-sample` on amd64: the probes native-agg, native-fptr and native-va, the row `aggregate, indirect and
+  variadic calls`, the seven controls (agg-off, agg-byref, agg-short, sret-off, ret-nocopy, va-skew, icall-first) and `path
+  ret-step`; with §20.7's rows still owed.
 - `bin/core-kernel native --cstruct --corpus ci-run` on amd64.
 - As §19.5: `native --only LIST8` and `native --only TORTURE62` on both ISAs.
