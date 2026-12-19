@@ -820,7 +820,7 @@
 ;; ---------------------------------------------------------------------------------------------
 ;; Places: {:mode :slot-i|:slot-f|:mem, :k slot, :a address-node, :t type, :bits field}
 
-(declare ex ex-as build-stmt build-init-stores call-node member-place arrow-place ex-neg seq-node-eff fill-designated anon-members compound-lit-place)
+(declare ex ex-as build-stmt build-init-stores call-node member-place arrow-place ex-neg seq-node-eff compound-lit-place)
 
 (defn- place-load [{:keys [mode k a t bits bitoff unit]}]
   (case mode
@@ -2419,16 +2419,6 @@
   (cond (integer? x) (long x) (char? x) (long (int (char x)))
         :else (let [r (res-of x)] (if (integer? (:v r)) (long (:v r)) (refuse :checker "a designator that is not constant")))))
 
-(defn- subobjects
-  "An aggregate's subobjects: [[key type offset member] ...] (an array's by index: lazily, by n)."
-  [t]
-  (let [t (unq t)]
-    (case (:k t)
-      (:struct :union) (let [^HashMap rec (:rec t)
-                             ms (remove #(and (:bits %) (nil? (:name %))) (.get rec :members))]
-                         (vec (for [m ms] [(keyword (or (:name m) "")) (:t m) (:off m) m])))
-      nil)))
-
 (defn- elem-store
   "The stores of a scalar or aggregate value x (a form) into the object of type t at a."
   [t a x mm]
@@ -2438,8 +2428,6 @@
     [(effect (place-store pl (conv (let [v (ex x)] (if (and (= :array (:k (unq (:t v)))) (not= :array (:k (unq t)))) (assoc v :k :i :t (chk/decay (unq (:t v)))) v)) (:t pl))))]))
 
 (defn- addr+ [a off] (if (zero? (long off)) a (list 'adds a '(i 1) (long off))))
-
-(declare fill)
 
 (defn- char-array? [t]
   (and (= :array (:k (unq t))) (#{:char :schar :uchar :short :ushort :int :uint :long :ulong :bool} (:k (under (:of (unq t)))))))
@@ -2457,236 +2445,38 @@
     (cond-> [(list 'ei (list 'copy a (list 'g (string-static bs esize)) (alength bs)))]
       (pos? rest-n) (conj (list 'ei (list 'zero (addr+ a (alength bs)) rest-n))))))
 
-;; queue 826's review (F2, F3): set by build-init-stores for an initializer that holds a designator, where a subobject can be
-;; written twice: *desig-init* makes a braced value zero its subobject first, and *union-last* holds each union's last member
-(def ^:dynamic *desig-init* false)
-(def ^:dynamic *union-last* nil)
-
-(defn- desig-in?
-  "Whether the initializer form x holds a designator."
-  [x]
-  (and (seq? x) (= 'init (first x))
-       (boolean (some #(or (keyword? %) (and (seq? %) (= 'at (first %))) (desig-in? %)) (rest x)))))
-
-(defn- union-member!
-  "The stores a write of member j of the union of type t at a takes first: when an earlier write of this initializer chose
-  another member, the union zeroed (gcc's find_init_member keeps the earlier value only for the same member, c-typeck.cc;
-  6.7.9p19), and j recorded as its member."
-  [t a j]
-  (if-let [^HashMap m *union-last*]
-    (let [k [a (System/identityHashCode (:rec (unq t)))]
-          old (.get m k)]
-      (.put m k j)
-      (if (and (some? old) (not= old j)) [(list 'ei (list 'zero a (size-of t)))] []))
-    []))
-
-(defn- whole-init?
-  "Whether the initializer v given the subobject of type t (a designator's) writes all of it: a scalar's, a braced list's, a
-  string's for a character array. An expression for an aggregate's first scalar (brace elision) writes a part, as gcc's
-  push_init_level takes the subobject's earlier value for an implicit level (c-typeck.cc, find_init_member)."
-  [t v]
-  (let [t (unq t)]
-    (or (not= :m (kind t)) (complex? t) (and (seq? v) (= 'init (first v))) (and (char-array? t) (string-form? v)))))
-
-(defn- fill-list
-  "The stores of a braced list els into the object of type t at a: [stores rest]. braced: the list is
-  this object's own braces (designators apply here); :path, a designator path's rest (its first element a designator,
-  `(at D ...)`, then elided); :anon, an anonymous member's (its members' designators apply); else elided (a designator ends
-  it).
-  After a designator the elements go on with the next subobject after the one it names, at its innermost level (C11 6.7.9p17,
-  the same in C23's 6.7.11: `{ [0].x = 1, 5 }` gives [0].y 5; a designator's value for an aggregate starts its brace elision,
-  6.7.9p20), as gcc's set_designator pushes an implicit level for each component of the path but the last (c-typeck.cc); the
-  next designator returns to the braces' level (set_designator pops the implicit ones). Of a range's elements the last goes on
-  (gcc's process_init_element keeps the levels of the range's last index). Queue 826, after-tag 40."
-  [t a els braced]
-  (let [t (vec-as-array (unq t))
-        ;; each subobject's stores as one entry [key stores] (key: the element's index, the member's, a union's 0; nil for a
-        ;; write into a part of it): a later whole write of the same subobject drops the earlier entry, its side effects
-        ;; with it, as gcc's c-typeck.cc does (output_init_element's "initialized field with side-effects overwritten";
-        ;; C23 6.7.11p20 leaves unspecified whether they occur; embed-12)
-        ^ArrayList ents (ArrayList.)
-        ^HashMap at (HashMap.)
-        put! (fn [k st]
-               (let [k (if (number? k) (long k) k)]
-               (when (some? k)
-                 (when-let [x (.get at k)] (.set ents (int x) [nil []]))
-                 (.put at k (.size ents)))
-               (.add ents [k st])))
-        out (fn [] (vec (mapcat second ents)))]
-    (case (:k t)
-      :array
-      (let [et (:of t) es (size-of et) n (:n t)]
-        (loop [els els i 0 bd braced]
-          (cond
-            (empty? els) [(out) els]
-            (and n (>= i n) (not (and bd (or (keyword? (first els)) (and (seq? (first els)) (= 'at (first (first els)))))))) [(out) els]
-            :else
-            (let [e (first els)]
-              (if (and (seq? e) (= 'at (first e)))
-                (if-not bd
-                  [(out) els]
-                  (let [[d & more] (rest e)
-                        v (second els)
-                        [lo hi] (if (vector? d) [(int-of (first d)) (int-of (second d))] [(int-of d) (int-of d)])
-                        _ (when (and n (>= hi (long n))) (refuse :builder "initializer element past the counted size"))
-                        bd2 (if (= bd :path) false bd)]
-                    (if (seq more)
-                      ;; the range's elements but the last given the value alone; the last's path goes on in it
-                      (do (doseq [j (range lo hi)]
-                            (put! nil (first (fill-designated et (addr+ a (* j es)) more v))))
-                          (let [[st rst] (fill-list et (addr+ a (* hi es)) (cons (cons 'at more) (next els)) :path)]
-                            (put! nil st)
-                            (recur rst (inc hi) bd2)))
-                      (let [w (whole-init? et v)]
-                        (doseq [j (range lo hi)]
-                          (put! (when w j) (first (fill et (addr+ a (* j es)) [v] true))))
-                        (let [[st rst] (fill et (addr+ a (* hi es)) (next els) false)]
-                          (put! (when w hi) st)
-                          (recur rst (inc hi) bd2))))))
-                (let [[st rst] (fill et (addr+ a (* i es)) els false)]
-                  (put! i st)
-                  (recur rst (inc i) bd)))))))
-      (:struct :union)
-      (let [subs (subobjects t)
-            union? (= :union (:k t))]
-        (loop [els els i 0 bd braced]
-          (cond
-            (empty? els) [(out) els]
-            :else
-            (let [e (first els)
-                  desig (cond (keyword? e) [e] (and (seq? e) (= 'at (first e))) (vec (rest e)))
-                  bd2 (if (= bd :path) false bd)]
-              (cond
-                (and desig (not bd)) [(out) els]
-                (and desig (= bd :anon)
-                     (not (some #(= (first %) (first desig)) (anon-members t)))) [(out) els]
-                desig (let [k (first desig)
-                            j (first (keep-indexed (fn [j s] (when (= (first s) k) j)) subs))
-                            ;; a member of an anonymous member (6.7.11: its members are the struct's)
-                            anon (when-not j
-                                   (first (keep-indexed (fn [j s] (when (and (= (first s) (keyword ""))
-                                                                             (some #(= (first %) k) (anon-members (second s))))
-                                                                    j))
-                                                        subs)))
-                            _ (when-not (or j anon) (refuse :builder "no member " k " to designate"))
-                            v (second els)]
-                        (if anon
-                          ;; the elements after go on in the anonymous member (gcc: {.b = 1, 2} gives c 2)
-                          (let [[_ st off] (nth subs anon)
-                                uz (if union? (union-member! t a anon) [])
-                                [st2 rst] (fill-list st (addr+ a off) els :anon)]
-                            (put! nil (into uz st2))
-                            (recur rst (if union? (count subs) (inc anon)) bd2))
-                          (let [[_ st off mm] (nth subs j)
-                                sa (addr+ a off)
-                                uz (if union? (union-member! t a j) [])
-                                rst (cond
-                                      ;; the path's rest: it goes on in the member (6.7.9p17)
-                                      (> (count desig) 1)
-                                      (let [[st2 rst] (fill-list st sa (cons (cons 'at (rest desig)) (next els)) :path)]
-                                        (put! nil (into uz st2))
-                                        rst)
-                                      (:bits mm) (do (put! (if union? 0 j) (into uz (elem-store st a v mm))) (nnext els))
-                                      ;; the value, and for an aggregate's first scalar its brace elision's next ones (p20)
-                                      :else (let [[st2 rst] (fill st sa (next els) false)]
-                                              (put! (when (whole-init? st v) (if union? 0 j)) (into uz st2))
-                                              rst))]
-                            (recur rst (inc j) bd2))))
-                (or (>= i (count subs)) (and union? (pos? i))) [(out) els]
-                :else (let [[_ st off mm] (nth subs i)
-                            uz (if union? (union-member! t a i) [])]
-                        (if (:bits mm)
-                          (let [x (first els)
-                                x (if (and (seq? x) (= 'init (first x))) (second x) x)]
-                            (put! (if union? 0 i) (into uz (elem-store st a x mm)))
-                            (recur (next els) (inc i) bd))
-                          (let [[st2 rst] (fill st (addr+ a off) els false)]
-                            (put! (if union? 0 i) (into uz st2))
-                            (recur rst (inc i) bd)))))))))
-      ;; a scalar in braces: its first element
-      (let [[st rst] (fill t a els false)] [st rst]))))
-
 ;; CS320 (a): a vector's initializer is its lanes', as an array's
 (defn- vec-as-array [t] (if (vec-type? t) (let [[et _ n] (vec-shape t)] {:k :array :of et :n n}) t))
 
-(defn- anon-members
-  "A record type's members, an anonymous member's own members among them."
-  [t]
-  (let [t (unq t)]
-    (when (#{:struct :union} (:k t))
-      (mapcat (fn [s] (if (= (first s) (keyword "")) (cons s (anon-members (second s))) [s])) (subobjects t)))))
-
-(defn- fill-designated
-  "A designator path's rest `ds` into the object of type t at a, given the value v: [stores]."
-  [t a ds v]
-  (let [d (first ds) t (vec-as-array (unq t))]
-    (cond
-      (empty? ds) (fill t a [v] true)
-      (keyword? d) (let [subs (subobjects t)
-                         direct (first (filter #(= (first %) d) subs))
-                         anon (when-not direct (first (filter #(and (= (first %) (keyword "")) (some (fn [x] (= (first x) d)) (anon-members (second %)))) subs)))
-                         [_ st off mm] (or direct anon (refuse :builder "no member " d))]
-                     (if anon
-                       (fill-designated st (addr+ a off) ds v)
-                     (if (and (:bits mm) (= 1 (count ds)))
-                       [(elem-store st a v mm)]
-                       (fill-designated st (addr+ a off) (rest ds) v))))
-      :else (let [es (size-of (:of t))
-                  [lo hi] (if (vector? d) [(int-of (first d)) (int-of (second d))] [(int-of d) (int-of d)])]
-              [(vec (mapcat (fn [j] (first (fill-designated (:of t) (addr+ a (* j es)) (rest ds) v))) (range lo (inc hi))))]))))
-
-(defn- fill
-  "The stores of the initializer elements els (their first, or for an aggregate as many as it takes)
-  into the object of type t at a: [stores rest]."
-  [t a els braced]
-  (let [x (first els)
-        t (unq t)
-        k (kind t)]
-    (cond
-      (and (seq? x) (= 'init (first x)) (= 2 (count x)) (char-array? t) (string-form? (second x)))
-      [(string-stores t a (second x)) (rest els)]
-      (and (seq? x) (= 'init (first x)))
-      (if (= :m k)
-        ;; explicit braces take no earlier value of the subobject (gcc's push_init_level calls find_init_member only for an
-        ;; implicit level, c-typeck.cc; 6.7.9p19): zeroed first where a designator may have written it (queue 826's review, F2)
-        [(cond->> (first (fill-list t a (rest x) true))
-           *desig-init* (into [(list 'ei (list 'zero a (size-of t)))]))
-         (rest els)]
-        [(if (next x) (first (fill t a (rest x) true)) []) (rest els)])
-      (and (char-array? t) (string-form? x)) [(string-stores t a x) (rest els)]
-      (and (seq? x) (= 'c/embed (first x))) (refuse :embed "#embed in an initializer (CS75)")
-      (complex? t) [(elem-store t a x nil) (rest els)]
-      (= :m k)
-      (let [rx (res-of x)
-            xt (unq (:t rx))]
-        (if (or (and (#{:struct :union} (:k xt)) (with-types (chk/compatible? (unq xt) t)))
-                ;; a vector from a vector expression (CS320 (a)): its bits
-                (and (vec-type? t) (vec-type? xt)))
-          [[(list 'ei (list 'copy a (:n (ex-as x :i)) (size-of t)))] (rest els)]
-          (fill-list t a els false)))
-      :else [(elem-store t a x nil) (rest els)])))
-
 (defn build-init-stores
   "The effects that initialize the object of type t at the address node a from the initializer form
-  init; zero: the object zeroed first (an automatic one; static storage is zero already)."
+  init; zero: the object zeroed first (an automatic one; static storage is zero already). The stores are the events of the
+  checker's initializer walker (arbace.c.check's init-walk, queue 830), the walk that counts an unsized array's elements."
   [t a init zero]
-  (let [t (unq t)
+  (let [t0 t
+        t (unq t)
         init (if (and (complex? t) (seq? init) (= 'init (first init))) (second init) init)
         ;; { "abc" } for a character array is "abc" (6.7.11)
         init (if (and (seq? init) (= 'init (first init)) (= 2 (count init)) (char-array? t) (string-form? (second init)))
                (second init) init)
-        counted (:c/counted (meta t))
-        stores (binding [*desig-init* (desig-in? init)
-                         *union-last* (when (desig-in? init) (HashMap.))]
-                 (if (and (seq? init) (= 'init (first init)))
-                   (if (and (= :m (kind t)) (not (complex? t)))
-                     (let [[st rst] (fill-list t a (rest init) true)]
-                       ;; an unsized array's elements beyond the checker's count (init-count) refused, never written (queue
-                       ;; 826's review: the two walks' disagreement, until one walker serves both, after-tag 49)
-                       (when (and counted (seq rst)) (refuse :builder "initializer element past the counted size"))
-                       st)
-                     (first (fill t a (rest init) true)))
-                   (first (fill t a [init] true))))]
+        [evs rst] (with-types
+                    (chk/init-walk t init {:vtype (fn [x] (:t (res-of x)))
+                                           :ival int-of
+                                           :refuse (fn [& msg] (apply refuse :builder msg))}))
+        ;; an unsized array's elements past the checker's count refused, never written (queue 826's review): the count reads
+        ;; a value's type from its form (chk/probe-type), the builder from its check, and an expression the form does not
+        ;; type is counted whole
+        _ (when (and (:c/counted (meta t0)) (seq rst)) (refuse :builder "initializer element past the counted size"))
+        stores (vec (mapcat (fn [[k off x y m]]
+                              (let [at (addr+ a off)]
+                                (case k
+                                  :store (elem-store x at y nil)
+                                  :bits (elem-store x at y m)
+                                  :copy [(list 'ei (list 'copy at (:n (ex-as y :i)) (size-of x)))]
+                                  :string (string-stores x at y)
+                                  :zero [(list 'ei (list 'zero at x))]
+                                  :embed (refuse :embed "#embed in an initializer (CS75)"))))
+                            evs))]
     (if (and zero (= :m (kind t)))
       (into [(list 'ei (list 'zero a (size-of t)))] stores)
       (vec stores))))
