@@ -228,6 +228,28 @@ case_hs_libidx() {
     || bad "hs-libidx: short, empty, kept, said: $got (want 1 1 0 1 1)"
 }
 
+# hs-cix (review 810): the closure index of a crafted unit. M1: a unit hs_cix cannot index (a ; comment holding a bracket) gets
+# no index, hs_cix fails, and the libraries' index lists it without a fourth field (corehs reads it whole); M2: an index another
+# maker wrote is made again, not kept; L3: a unit without a final newline is indexed at its own size
+case_hs_cix() {
+  local d=$T/cix got a b c x
+  rm -rf "$d"; mkdir -p "$d"
+  { printf '(core/unit {:next-id 9 :source {:crop :haskell :unit "lib/p/A"}})\n(type-alias-def "any" (dialect-type "obj" "any" {}))\n'
+    printf '(op [] unit.haskell [] :regions [\n(region\n(block nil [] :id 2\n'
+    printf '(op [%%0] lazy.thunk [] :regions [\n(region\n(block nil [] :id 4\n(op [%%1] unit.global-get [] :attrs {:name "p:A/x(]"} :id 5)\n(op [] core.return [%%1] :id 6)\n)\n)\n] :attrs {:free [] :update true} :id 3)\n'
+    printf '(op [] unit.global-set [%%0] :attrs {:name "p:A/f" :reps :L} :id 7)\n)\n)\n] :id 1)\n'; } > "$d/u.core"
+  { sed -n 1,3p "$d/u.core"; printf ';; a comment with a ( in it\n'; sed -n '4,$p' "$d/u.core"; } > "$d/c.core"
+  head -c -1 "$d/u.core" > "$d/n.core"
+  hs_cix "$d/c.core"; a=$?
+  [ "$a" != 0 ] && [ ! -e "$d/c.cix" ] && ok "hs-cix: a unit it cannot index (a ; comment with a bracket) fails, no index (M1)" || bad "hs-cix: the unindexable unit gave rc $a, index $(ls "$d"/c.cix* 2>&1 | tr '\n' ' ')"
+  hs_cix "$d/u.core"; b=$(head -1 "$d/u.cix" 2>/dev/null); x=$(sed -n 2p "$d/u.cix" 2>/dev/null)
+  printf 'cix 1 %s\np:A/f\t0\t9\t0\t9\n' "$(wc -c < "$d/u.core")" > "$d/u.cix"
+  hs_cix "$d/u.core"; c=$(sed -n 2p "$d/u.cix")
+  [ -n "$x" ] && [ "$c" = "$x" ] && ok "hs-cix: an index another maker wrote is made again, not kept (M2)" || bad "hs-cix: the planted index kept: [$c] where [$x]"
+  hs_cix "$d/n.core"; got=$(head -1 "$d/n.cix" 2>/dev/null | cut -d' ' -f1-3)
+  [ "$got" = "cix 1 $(wc -c < "$d/n.core")" ] && ok "hs-cix: a unit without a final newline indexed at its size ($got) (L3)" || bad "hs-cix: no final newline: header [$got], the unit $(wc -c < "$d/n.core") bytes"
+}
+
 # hs-judge (queue 796c, L6): CR11-H27 end to end, hs_judge on a fake hscore whose two sides print alike and whose core side left a
 # closure to hsi's interpreter: the row is refused fallback:CLASS, never equal
 case_hs_judge() {
@@ -281,6 +303,10 @@ case_run_record() {
     ok "run-record: a row recorded equal in either slice now timeout or refused fails; a row of no block does not"
   else bad "run-record: the check: $(tr '\n' ';' <<< "$out")"; fi
   run_record_check "$d/r.edn" "$d/n1" > /dev/null && ok "run-record: the recorded rows again pass" || bad "run-record: the recorded rows fail their own record"
+  # (review 810) no record: nothing judged, failed by name, never passed
+  if out=$(run_record_check "$d/absent.edn" "$d/n1"); then bad "run-record: no record passed ($out)"
+  elif grep -q "NOTHING JUDGED: no record $d/absent.edn (run with --record)" <<< "$out"; then ok "run-record: no record fails by name (NOTHING JUDGED)"
+  else bad "run-record: no record failed without its name: $out"; fi
   # py_record and hs_record: the rows normalized
   mkdir -p "$d/py" "$d/hs"
   printf 'p/a\trefused\tx\tx\tx\tx\tx\t0\t0\t\t0\t-\tnounit:control\n' > "$d/py/rows.tsv"
@@ -294,7 +320,7 @@ case_run_record() {
 }
 
 load python-run && { case_py_logs; case_lib_test; }
-load haskell-run && { case_hs_cover; case_hs_summary; case_hs_fallbacks; case_hs_judge; case_hs_lkey; case_hs_libidx; }
+load haskell-run && { case_hs_cover; case_hs_summary; case_hs_fallbacks; case_hs_judge; case_hs_lkey; case_hs_libidx; case_hs_cix; }
 if [ -f "$lib/run-record" ]; then load run-record; fi
 case_run_record
 for f in ocaml-run go-run; do load $f; done

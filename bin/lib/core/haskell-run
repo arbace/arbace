@@ -114,20 +114,34 @@ hs_unit_store() {
   mkdir -p "$hs_ust/lib"
 }
 
-# hs_cix UNIT: the unit's closure index (queue 810, CR11-H39 (a)) beside it, UNIT's .cix: "cix 1 SIZE" (the unit's bytes), then
-# NAME TAB OFF TAB LEN TAB SOFF TAB SLEN a top-level closure or thunk: its operation's bytes and its unit.global-set's, found by
-# the printer's lines (an operation of the unit's block starts a line, its brackets counted outside strings, a string's lines
-# carried). corehs reads a library closure's two spans alone and refuses it (class index, by name) unless they are that
-# closure's; a unit it cannot index (no block, brackets unbalanced, a name with a tab) has none and is read whole
+# hs_cix UNIT: the unit's closure index (queue 810, CR11-H39 (a)) beside it, UNIT's .cix: "cix 1 SIZE MAKER" (the unit's bytes,
+# the digest of this function's text, hs_cix_maker), then NAME TAB OFF TAB LEN TAB SOFF TAB SLEN a top-level closure or thunk: its
+# operation's bytes and its unit.global-set's, found by the printer's lines (an operation of the unit's block starts a line, its
+# brackets counted outside strings, a string's lines carried). corehs reads a library closure's two spans alone and refuses it
+# (class index, by name) unless they are that closure's. Returns 1, and leaves no index, for a unit it cannot index (no block,
+# brackets unbalanced, two operations on a line, a ; or a CR outside a string, a name with a tab or an escape other than \\ and \"): the caller's mod line
+# then has no fourth field and corehs reads that unit whole (review 810, M1). An index another maker made, or for another size,
+# is made again (review 810, M2: the index keyed by the code that makes it, not by the store's history)
+# hs_modline MK UNIT: a library module's mod line: with its closure index's file when hs_cix makes one, else none (read whole)
+hs_modline() {
+  if hs_cix "$2"; then printf 'mod\t%s\t%s\t%s\n' "$1" "$2" "${2%.core}.cix"; else printf 'mod\t%s\t%s\n' "$1" "$2"; fi
+}
+hs_cix_maker() { declare -f hs_cix | sha256sum | cut -c1-16; }
 hs_cix() {
-  local u=$1 x=${1%.core}.cix
-  [ -f "$x" ] && return 0
-  LC_ALL=C awk '
+  local u=$1 x=${1%.core}.cix sz t mk
+  sz=$(wc -c < "$u") || return 1; mk=$(hs_cix_maker)
+  [ -f "$x" ] && [ "$(head -1 "$x")" = "cix 1 $sz $mk" ] && return 0
+  rm -f "$x"
+  # (review 810, L5: the temporary file mktemp's, never shared by two subshells of one shell; L3: SIZE the unit's bytes, wc's,
+  # a last line without a newline counted right)
+  t=$(mktemp "$x.XXXXXX") || return 1
+  if ! LC_ALL=C awk -v sz="$sz" -v mk="$mk" '
     BEGIN { d = 0; td = -1; off = 0 }
     { ls = off; off += length($0) + 1
       i0 = ins; s = (ins ? "\"" : "") $0; gsub(/\\./, "", s); q = s; ins = gsub(/"/, "", q) % 2
       gsub(/"[^"]*"/, "", s); sub(/"[^"]*$/, "", s); o = s; c = s
       no = gsub(/[[({]/, "", o); nc = gsub(/[])}]/, "", c)
+      p2 = s; if (s ~ /;/ || $0 ~ /\r/ || gsub(/\(op /, "", p2) > 1) bad = 1
       d0 = d; d += no - nc
       if (td < 0) { if ($0 ~ /^\(block nil \[\] :id [0-9]+$/ && unit) td = d; if ($0 ~ /^\(op \[\] unit\.haskell /) unit = 1; next }
       if (!i0 && d0 == td && $0 ~ /^\(op \[/) {
@@ -136,12 +150,17 @@ hs_cix() {
         else if ($0 ~ /^\(op \[\] unit\.global-set \[%[0-9]+\] /) {
           r = $0; sub(/^\(op \[\] unit\.global-set \[/, "", r); sub(/\].*/, "", r)
           if ((r in st) && match($0, /:name "([^"\\]|\\.)*"/)) {
-            n = substr($0, RSTART + 7, RLENGTH - 8); gsub(/\\\\/, "\001", n); gsub(/\\"/, "\"", n); gsub(/\001/, "\\", n)
+            n = substr($0, RSTART + 7, RLENGTH - 8); gsub(/\\\\/, "\001", n); gsub(/\\"/, "\002", n)
+            if (n ~ /\\/) bad = 1
+            gsub(/\002/, "\"", n); gsub(/\001/, "\\", n)
             if (n ~ /\t/) bad = 1
             out[++k] = n "\t" st[r] "\t" ln[r] "\t" ls "\t" (off - ls) } } }
       if (cur != "" && d == td) { st[cur] = cs; ln[cur] = off - cs; cur = "" } }
-    END { if (td < 0 || d != 0 || ins || bad) exit 1; print "cix 1 " off; for (i = 1; i <= k; i++) print out[i] }' "$u" > "$x.$$" &&
-    mv "$x.$$" "$x" || rm -f "$x.$$"
+    END { if (td < 0 || d != 0 || ins || bad || off < sz || off > sz + 1) exit 1
+          print "cix 1 " sz " " mk; for (i = 1; i <= k; i++) print out[i] }' "$u" > "$t"; then
+    rm -f "$t"; return 1
+  fi
+  mv "$t" "$x"
 }
 
 # hs_lower OUT LIST FAULT: LIST's modules (ID TAB PATH) lowered by one process into OUT (arbace.kernel.haskell units), its lines
@@ -179,7 +198,8 @@ hs_libidx() {
   pk=$(printf '%s\n' $pk | LC_ALL=C sort -u | tr '\n' ' '); pk=${pk% }
   hs_unit_store || return 1; lk=$HS_LKEY; st=$hs_ust; d=$hs_ust/lib
   # (the shapes made by hscore itself, HS_EXE, never HS_AOT_EXE, a control's generator for the program's: its digest the key's)
-  key=$(printf '%s\n' libidx-3 "$lk" "$HS_LIBS" "$pk" "$(sha256sum < "$HS_EXE" | cut -c1-64)" | sha256sum | cut -c1-32)
+  # (review 810, M2: the closure indexes' maker, hs_cix's text, keys the index that lists them)
+  key=$(printf '%s\n' libidx-3 "$lk" "$HS_LIBS" "$pk" "$(sha256sum < "$HS_EXE" | cut -c1-64)" "$(hs_cix_maker)" | sha256sum | cut -c1-32)
   if [ ! -f "$d/$key.idx" ] || [ ! -f "$d/$key.mods" ]; then
     local tmp=$w/lib; rm -rf "$tmp"; mkdir -p "$tmp/lower"; : > "$tmp/todo.tsv"; : > "$tmp/all.tsv"
     for p in $pk; do
@@ -204,8 +224,7 @@ hs_libidx() {
     while IFS=$'\t' read -r mk h; do
       printf '%s\t%s\n' "$mk" "$(cat "$st/$h.idx")" >> "$tmp/mods"
       [ "$(cat "$st/$h.idx")" = unit ] || continue
-      if hs_cix "$st/$h.core"; then printf 'mod\t%s\t%s\t%s\n' "$mk" "$st/$h.core" "$st/$h.cix" >> "$tmp/idx"
-      else printf 'mod\t%s\t%s\n' "$mk" "$st/$h.core" >> "$tmp/idx"; fi
+      hs_modline "$mk" "$st/$h.core" >> "$tmp/idx"
     done < "$tmp/all.tsv"
     # the shapes: hsi's own generator on every closure of the modules lowered (any program's directory: the first's)
     awk -F'\t' '$2 == "unit" {print $1}' "$tmp/mods" > "$tmp/modules"
@@ -751,9 +770,15 @@ run_haskell_run_sample() {
                       cmp -s "$c/ix.swap" "$c/ix.cix" && { echo "   FAIL control $name: no $ma and $mb in $mk's index"; nf=$((nf + 1)); continue; }
                       mv "$c/ix.swap" "$c/ix.cix" ;;
           index:stale) printf ';; a line the index does not know\n' >> "$c/ix.core" ;;
+          # (review 810, M1) a copy of MODULE's unit hs_cix cannot index (a ; comment holding a bracket after its header): listed
+          # without an index (hs_modline), read whole by corehs, the run alike and the module's closures on the evaluator
+          index:uncix) { head -1 "$c/ix.core"; printf ';; a ( the index cannot follow\n'; tail -n +2 "$c/ix.core"; } > "$c/ix.un"
+                       mv "$c/ix.un" "$c/ix.core"; rm -f "$c/ix.cix"
+                       ml=$(hs_modline "$mk" "$c/ix.core") ;;
           *) echo "   FAIL control $name: no index control $find"; nf=$((nf + 1)); continue ;;
         esac
-        awk -F'\t' -v OFS='\t' -v m="$mk" -v u="$c/ix.core" -v i="$c/ix.cix" '$1 == "mod" && $2 == m { $3 = u; $4 = i } { print }' "$x" > "$x.new" && mv "$x.new" "$x"
+        if [ "$find" = index:uncix ]; then awk -F'\t' -v m="$mk" -v l="$ml" '$1 == "mod" && $2 == m { print l; next } { print }' "$x" > "$x.new" && mv "$x.new" "$x"
+        else awk -F'\t' -v OFS='\t' -v m="$mk" -v u="$c/ix.core" -v i="$c/ix.cix" '$1 == "mod" && $2 == m { $3 = u; $4 = i } { print }' "$x" > "$x.new" && mv "$x.new" "$x"; fi
       else
         # the unit edited: FIND's first occurrence in the program's units (a copy of the store's)
         local x f g hit=""; x=$(cut -f2 "$c/map.tsv")
@@ -799,6 +824,12 @@ run_haskell_run_sample() {
       local row; row=$(awk -F'\t' -v i="$id" '$1 == i { print $2 "\t" $8 }' "$c/rows.tsv")
       if [ "${row%%$'\t'*}" = refused ] && [[ ${row#*$'\t'} == "$xp "* ]]; then r="ok   (the run hsi's alone, judged refused: $(echo "${row#*$'\t'}" | cut -c1-110))"
       else r="FAIL (judged $(echo "$row" | tr '\t' ' ' | cut -c1-120), not refused $xp)"; nf=$((nf + 1)); fi
+    elif [ "$find" = index:uncix ]; then
+      # (review 810, M1) the unit read whole: both sides alike, no fallback, the module's closures on the evaluator (EXPECT: one)
+      local fbx; fbx=$(hs_fallbacks "$c" "$id")
+      if [ "$cv" = "$hv" ] && [ "$cst" = "$hst" ] && cmp -s "$o.core.stdout" "$o.hsi.stdout" && cmp -s "$o.core.stderr" "$o.hsi.stderr" && [ "${fbx%% *}" = 0 ] &&
+         grep -qx "core ${repl%% *} $xp" "$lg"; then r="ok   (read whole: core $cv, hsi $hv, no fallback, $xp on the evaluator)"
+      else r="FAIL (core $cv status $cst, hsi $hv status $hst, fallbacks $fbx, $(grep -c "^core ${repl%% *} " "$lg") of the module's closures on the evaluator)"; nf=$((nf + 1)); fi
     elif [[ $find == index:* ]]; then
       # (queue 810) a wrong index caught by name alone: the closure EXPECT names refused with class index (its construct closure);
       # a difference, or any other refusal, is the index served unchecked

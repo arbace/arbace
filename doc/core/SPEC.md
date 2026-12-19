@@ -8129,7 +8129,7 @@ compilation; timed in a build with timing lines (not kept), samples/Classes's co
 largest 50 ms) and 42 ms registering its index's 46,000 lines, of its 0.42 s (hsi 0.26 s).
 
 **The closure index** (CR11-H39 (a)). Each library unit gets `UNIT.cix` beside it in the store (haskell-run's `hs_cix`, made
-when the libraries' index is made, kept by the unit's name): `cix 1 SIZE` (the unit's bytes), then `NAME TAB OFF TAB LEN TAB
+when the libraries' index is made, kept by the unit's name): `cix 1 SIZE MAKER` (the unit's bytes; MAKER since the review, below), then `NAME TAB OFF TAB LEN TAB
 SOFF TAB SLEN` a top-level closure or thunk, its operation's bytes and its `unit.global-set`'s, found from the printer's lines
 (an operation of the unit's block starts a line; brackets counted outside strings, a string's lines carried). The libraries'
 index lists it as the `mod` line's fourth field (its key's prefix `libidx-3`); a unit it cannot index has none and is read
@@ -8176,7 +8176,8 @@ What remains of the fixed cost is mostly the registration of the index's 46,000 
 
 **DECISION CR11-H40: the index's guard.**
 - (a) **Every served closure checked (the unit's size, one closure operation, its `unit.global-set` naming it), else refused
-  `index` by name, a fallback**: a wrong offset or a stale index never runs.
+  `index` by name, a fallback**: a wrong closure never runs (review 810, L6: a stale index whose spans still hold their own
+  closures, a +1 byte shift of same size, runs them, rightly; a span that holds another is refused).
 - (b) A digest of the unit in the index, checked at the module's first closure: catches every change, but reads the whole unit
   again (the cost back).
 - (c) None, trusting the store's content addressing: a planted or stale index runs another closure silently (index-swap,
@@ -8194,6 +8195,52 @@ What remains of the fixed cost is mostly the registration of the index's 46,000 
   faster parse (no Sscanf) or the libraries' lines registered from a binary table**; no program over the factor now.
 - (b) Done here: a further change to corehs's registration with no program over the factor to show for it.
 - *Recommended: (a).*
+
+**Fixed (review)** (review 810, 2026-12-19, on cr11-haskell-lazy-810-1218 after 7b47fd8bf; each failing first at 7b47fd8bf):
+- **M1, a unit hs_cix cannot index was refused whole, not read whole.** hs_cix ended `awk ... && mv ... || rm -f ...`, whose
+  status is rm's 0, so the libraries' index named a `.cix` that was never made and corehs refused every closure of the module
+  (`index: open ...: no such file`). hs_cix now returns 1 and leaves no index for a unit it cannot index (no block, brackets
+  unbalanced, two operations on a line, a `;` or a CR outside a string, a name with a tab or an escape other than `\\` and
+  `\"`: review L1 and L2's inputs, now read whole), and `hs_modline` lists such a module without a fourth field. Controls:
+  run-judging-test's `hs-cix` (a crafted unit with a `;` comment holding a bracket: 7b47fd8bf's hs_cix returns 0 with no index,
+  FAIL; now rc 1, no index) and haskell-run-sample's **index-uncix** (FIND `index:uncix`: GHC.Internal.System.IO's unit copied
+  with such a comment; the run must be alike, no fallback, `print` on the evaluator): with 7b47fd8bf's hs_cix, FAIL (`fallbacks
+  2 index/closure:2`, 0 of the module's closures on the evaluator); now ok, read whole.
+- **M2, the index keyed by nothing but its unit.** The header is now `cix 1 SIZE MAKER`, MAKER the digest of hs_cix's own text
+  (`hs_cix_maker`, `declare -f hs_cix`); hs_cix keeps an index only when its header is the unit's size and this maker's, else
+  makes it again, and the libraries' index's key holds the maker, so a changed hs_cix remakes every index on its next run, not
+  after a hand wipe. corehs takes `cix 1 SIZE` and `cix 1 SIZE MAKER` alike. Control: run-judging-test's `hs-cix`, a wrong index
+  planted beside a unit: 7b47fd8bf keeps it (FAIL), now it is made again. The real store gained the new indexes in place of the
+  old (the same names; 850 headers with maker 964043ddf5353a9c) and one more library index (its key moved).
+- **L3**: SIZE is the unit's bytes (`wc -c`), so a unit without a final newline is indexed at its own size (7b47fd8bf: one byte
+  more, every closure refused stale); run-judging-test's `hs-cix`. **L5**: the temporary file is mktemp's. **L4**: loadIndex
+  refuses a span beyond the unit's size before any allocation of its length. **L6**: CR11-H40 (a) reworded.
+- **No record, nothing judged** (main's addition): run-record's check returned 0 with no record, so `haskell --run` judged
+  nothing and passed even with a refused row. Its first lines are now, word for word (for the OCaml and Python lines' merge):
+
+```bash
+# run_record_check FILE NORM [SLICE]: each row NORM judges that a block of FILE records equal must be equal; prints one FAIL line
+# a row and returns 1 on one (a recorded equal now refused, timeout, lost, different or unstable: queue 743's rule); a block with
+# two :fallbacks keys fails (queue 795c, M3: the reader would refuse the map); with SLICE, each row's fallbacks against SLICE's
+# block alone (queue 795c, L3), the lines run_record_write's comment names printed. No FILE: nothing judged, said by name and
+# returns 1 (review 810, the no-silent rule: a check that passes on nothing is none; --record's path, run_record_write, never
+# asks)
+run_record_check() {
+  [ -f "$1" ] || { echo "   NOTHING JUDGED: no record $1 (run with --record)"; return 1; }
+```
+
+  the rest unchanged. Control: run-judging-test's `run-record` (a missing scratch record: 7b47fd8bf passes, now `NOTHING JUDGED`).
+  Its callers: `hs_record` (bin/lib/core/haskell-run, `haskell --run` without `--record`) and `py_record` (bin/lib/core/python-run,
+  `python --run` without `--record`); OCaml's and Go's runs have checks of their own (`ocaml_run_record_check`,
+  `go_run_record_check`), not this one. No gate step runs `haskell --run` or `python --run`, and haskell-run-sample does not call
+  hs_record; it passes. With no test/core/kernel/haskell-run-results.edn or python-run-results.edn on this line (none of the
+  `*-run-results.edn` is, nor on any local branch), every `haskell --run` and `python --run` without `--record` now fails by name
+  until main records them. Haskell's record is not ISA-independent as shown: its outcomes hold Loop's timeout at the memory cap
+  (host-bound) and hsi's floating point on Go may fuse multiply-adds on arm64 and not on amd64; it is main's to write, after the
+  tag, on its host.
+- After: haskell-run-sample 9 programs equal, 0 fallbacks, 24 controls, 0 failed, Nfib 1.01x (00:19:36-00:22:58 UTC, the
+  libraries' index made again); the reviewer's cixcheck.py (an independent reader) over the store's 850 library units' new
+  indexes: 44,960 entries, 0 bad; run-judging-test 40 ok.
 
 ## 28. CR11: Go's evaluator over goi's machine (slice 2, queue 716)
 
