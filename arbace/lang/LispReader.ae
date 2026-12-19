@@ -207,10 +207,16 @@
                      (cast Resolver (.deref RT/READER_RESOLVER))))
 
   ;; queue 829 (after-tag 39; doc/VENDOR-NOTES.md, hand change 40): the nesting bound. Each macro reader read
-  ;; dispatches to (a list, vector, map or set, a quote, a meta, a #) nests one level; past MAX_NEST levels on one
-  ;; thread the reader refuses with an ExceptionInfo naming the depth and the bound, where it recursed until Go's
-  ;; stack overflow, which is fatal (exit 2; J2G-SPEC §10.5). EdnReader counts its own levels against the same bound.
+  ;; dispatches to (every macro character: a list, vector, map or set, a string, a character, a quote, a deref, a
+  ;; meta, a syntax-quote, an unquote, a %, a comment, a #) nests one level; past MAX_NEST levels on one thread the
+  ;; reader refuses with an ExceptionInfo naming the depth and the bound, where it recursed until Go's stack
+  ;; overflow, which is fatal (exit 2; J2G-SPEC §10.5). EdnReader counts its own levels against the same bound.
   (field ^:public ^:static ^:final ^int MAX_NEST 100000)
+
+  ;; syntax-quote's expansion (the review of 829, M1): a level of the form becomes up to SQ_LEVELS levels of the
+  ;; expanded form, (with-meta (apply vector (seq (concat (list X)))) M), so each level syntaxQuote expands counts
+  ;; SQ_LEVELS against MAX_NEST: the expanded form nests at most about MAX_NEST deep, as a form read plain does
+  (field ^:public ^:static ^:final ^int SQ_LEVELS 5)
 
   (field ^:static ^:final ^ThreadLocal NEST (ThreadLocal.))
 
@@ -219,12 +225,17 @@
                     (^[Object/1] RT/map (Keyword/intern nil "depth") depth
                                         (Keyword/intern nil "max-nest") MAX_NEST)))
 
-  ;; macroFn's form, one level deeper (the thread's count in NEST: an int/1)
-  (method ^:private ^:static nested [^IFn macroFn ^PushbackReader r ^char ch opts pendingForms]
+  ;; the thread's count of levels (an int/1 in NEST)
+  (method ^:static nestCell ^int/1 []
     (let [^:mutable ^int/1 n (cast int/1 (.get NEST))]
       (when (nil? n)
         (set! n (new int/1 1))
         (.set NEST n))
+      n))
+
+  ;; macroFn's form, one level deeper
+  (method ^:private ^:static nested [^IFn macroFn ^PushbackReader r ^char ch opts pendingForms]
+    (let [n (LispReader/nestCell)]
       (let [d (aget n 0)]
         (when (>= d MAX_NEST) (throw (LispReader/nestError (unchecked-inc-int d))))
         (aset n 0 (unchecked-inc-int d))
@@ -783,7 +794,17 @@
             (SyntaxQuoteReader/syntaxQuote form))
           (finally (Var/popThreadBindings)))))
 
+    ;; form's expansion, SQ_LEVELS levels deeper (queue 829's review, M1)
     (method ^:static syntaxQuote [form]
+      (let [n (LispReader/nestCell)
+            d (aget n 0)
+            e (unchecked-add-int d SQ_LEVELS)]
+        (when (> e MAX_NEST) (throw (LispReader/nestError e)))
+        (aset n 0 e)
+        (try (SyntaxQuoteReader/syntaxQuoteForm form)
+             (finally (aset n 0 d)))))
+
+    (method ^:static syntaxQuoteForm [form]
       (let [^:mutable ^Object ret nil]
         (cond
           (arbace.lang.Compiler/isSpecial form) (set! ret (RT/list arbace.lang.Compiler/QUOTE form))

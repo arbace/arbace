@@ -2,7 +2,9 @@
 ;; smoke test on the built executable. A text nested to LispReader/MAX_NEST reads, and prints back byte for byte; one
 ;; level more is refused by name (an ExceptionInfo whose data names the depth and the bound), by read-string and by
 ;; arbace.edn's reader; a list 1,000,000 deep is refused the same way and the process goes on (an executable without
-;; the bound ends here with Go's fatal stack overflow, exit 2). The last line: "reader-nest: N passed, M failed".
+;; the bound ends here with Go's fatal stack overflow, exit 2). A syntax-quoted vector, map and list just inside the
+;; bound (its expansion counted, LispReader/SQ_LEVELS a level) read, print and evaluate; one level more is refused.
+;; The last line: "reader-nest: N passed, M failed".
 
 (require 'arbace.edn)
 
@@ -51,6 +53,21 @@
 
 (doseq [[rname [rd _]] (sort readers)]
   (check (refused-by-name? (attempt rd ((shapes :list) 1000000)) (inc bound)) [rname "1,000,000 deep refused by name"]))
+
+;; syntax-quote (the review of 829, M1): each level it expands counts SQ_LEVELS, so a syntax-quoted vector, map or list
+;; just inside the bound (the ` one level, N collections and the leaf N + 1 expanded ones) reads, and its expansion prints
+;; and evaluates; one level more is refused by name
+(def sq-inside (dec (quot (dec bound) arbace.lang.LispReader/SQ_LEVELS)))
+
+(doseq [[k open close] [[:sq-vector "[" "]"] [:sq-map "{:a " "}"] [:sq-list "(" ")"]]
+        :let [text (fn [n] (str "`" (nest n open close "x")))
+              [st form] (attempt read-string (text sq-inside))]]
+  (check (= st :read) [k sq-inside "deep reads"])
+  (check (and (= st :read) (pos? (count (pr-str form)))) [k "its expansion prints"])
+  (check (and (= st :read) (= :read (first (attempt eval form)))) [k "its expansion evaluates"])
+  (let [[st2 t] (attempt read-string (text (inc sq-inside)))]
+    (check (and (= st2 :refused) (= bound (:max-nest (ex-data t))) (> (:depth (ex-data t)) bound))
+           [k (inc sq-inside) "deep refused by name"])))
 
 ;; the loader's reader: the refusal in a ReaderException with its line
 (let [r (arbace.lang.LineNumberingPushbackReader. (java.io.StringReader. (str "\n\n" ((shapes :list) (inc bound)))))
