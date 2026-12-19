@@ -2985,7 +2985,7 @@ CR6's rule (each with its keys) and a reader can decode one without the others (
 
 | message | from | units |
 |---|---|---|
-| hello | server, once, first | `[:hello]` `{:protocol 1 :crop :c :verbs [:read :print] :pid N :root ROOT :key K}` |
+| hello | server, once, first | `[:hello]` `{:protocol 1 :crop :c :verbs [:read :print] :pid N :root ROOT :key K :base B :key-from F}` |
 | request | client | `[:request]` `{:id N :verb V ...arguments}`, then the arguments' units (§17.4) |
 | reply | server | `[:reply]` `{:id N :status S ...}`, then the value's units (§17.4) |
 
@@ -2995,12 +2995,18 @@ CR6's rule (each with its keys) and a reader can decode one without the others (
   `{:error {:line :col :msg}}`, `{:custom ...}`) is a value like its forms, given as the in-process reader gives it.
   `:status :thrown`: the verb threw; `{:message M :class C :data D}`, D the exception's data when it encodes, and the client
   throws `ex-info` with M and D (CR10-A3 for what follows). `:status :unknown-verb`.
-- `:key` is the SHA-256 of the crop's reader's and printer's sources (`arbace.attach/crop-sources`: the crop's reader,
-  `arbace/attach*`, `bin/lib/attach/program.bash`; each file's path and bytes, in path order), and `:key-from` says whose:
-  `:build`, a compiled program's own key, embedded when it was built (CR10-A10 (a)); `:checkout`, computed at start from the
-  checkout the server reads (`:root`), by any other executable. The client computes the checkout's key and refuses at the
-  hello, as a version mismatch, a server whose key or root differs (CR10-A9); a `:build` key that differs is a stale program,
-  refused with both keys and the command that builds the current one.
+- `:key` is the crop's key (`arbace.attach/crop-key`, CR10-A29): one SHA-256 of the crop's sources' key (`source-key`: the
+  crop's reader's and printer's sources, `arbace.attach/crop-sources`: the crop's reader, `arbace/attach*`,
+  `bin/lib/attach/program.bash`; each file's path and bytes, in path order) and the base's key `:base` (`base-key`,
+  bin/lib/version.bash's `arbace_aot_key`, §17.9). `:key-from` says whose: `:build`, a compiled program's own key and base,
+  embedded when it was built (CR10-A10 (a)); `:checkout`, any other executable's: the sources' key alone, computed at start from
+  the checkout the server reads (`:root`), with no `:base` (no server computes a base: review 813, H1; such a server runs the
+  checkout's sources on its own executable, whose base no key names). The client computes the checkout's keys before it starts
+  the server (a failure starts none and is refused `:start`, review 813, M1) and refuses at the hello, as a version mismatch, a
+  server whose key or root differs (CR10-A9); a `:build` key that differs, or a `:build` hello with no `:base` or another one, is a stale
+  program, refused with both keys and both bases (none, for a program built before CR10-A29) and the command that builds the
+  current one. `:base` is a key the hello's map gained, the dialect `attach` staying at version 1: an older client ignores it,
+  and refuses such a program's key anyway.
 
 ### 17.4 A value as units
 
@@ -3209,8 +3215,8 @@ base embeds (repr/c, repr/scheme, repr/llvm, repr/cpp, repr/python) are the ship
 `ARBACE_ATTACH_<CROP>` naming it (CR10-A4). Not built on the VM (a base build, c2j, j2g and Go's build are heavy).
 
 **Stored by key** (CR10-A10 (a), the user 2026-12-17), as RF14a stores the Rust front (`rf_exe_store`, `rf_exe_build`,
-`rf_exe_path`): the key is the crop's `arbace.attach/source-key` (`bin/core-kernel attach key CROP`), the one a server's hello
-compares; `attach build CROP` builds into the main checkout's `.tmp/attach-exe/KEY24/attach-CROP`, with `KEY24.key` (the whole
+`rf_exe_path`): the key is the crop's `arbace.attach/crop-key` (`bin/core-kernel attach key CROP`; its sources' `source-key`
+and, since CR10-A29, the base's key, below), the one a server's hello compares; `attach build CROP` builds into the main checkout's `.tmp/attach-exe/KEY24/attach-CROP`, with `KEY24.key` (the whole
 key) and `KEY24.build.log` beside, and keeps a program already there at the checkout's key; `attach path CROP` prints the
 store's program at the checkout's key, or fails naming the build command. The key is embedded: the program's
 `src/attachexe/main.ae` holds it and sets `arbace.attach/build-key` before the server starts, so its hello sends `:key K
@@ -3219,6 +3225,99 @@ directory's entry was run evaluated on stage 0 (`-p DIR/src -m attachexe.main -m
 key it attached and read; at a key of zeros it was refused, `version mismatch: a stale program, EXE: built from sources at key
 000...0, the checkout's are at key 1aa514... (bin/core-kernel attach build c)`. The gate's control forges the build key
 (`ARBACE_ATTACH_FORGE_BUILD_KEY`): stale refused, current attached (§17.8's table).
+
+**The base in the key** (CR10-A29, queue 813, 2026-12-19; the main session's call, carried, not the user's ruling: it completes
+CR10-A10 (a)'s "the client refuses a stale one"; 789's review, M2 general). A compiled program runs the base it was built on: the
+namespaces the base embeds (repr/c, repr/scheme, repr/llvm, repr/cpp, repr/python, repr/go, goi's checker...) are the shipped
+build's, not copied, so a key of the crop's sources alone served a program built before an edit of theirs, and its hello passed.
+- **The base's key is the one the checkout already gives the base build:** bin/lib/version.bash's `arbace_aot_key`
+  (version.bash:208), the key of a build's compiled namespaces (`aot.key`), which bin/lib/program.bash's `aot_key` (:32) wraps,
+  `program_aot_current` (:171) compares and `program_base` (:142) takes a program's base by (its executable's runtime key, a part
+  of it, compared too). Not the seed's pin (the base's code changes under a fixed seed), and no second keying: the client alone
+  runs that function itself (`arbace.attach/base-key`: `bash -c '. bin/lib/version.bash && arbace_aot_key ROOT'`, about
+  0.15-0.3 s, once an `attach`), and `attach_prog` at a build; a server never does (review 813, H1: a compiled program needs no
+  bash, find or sha256sum at run time). `base-key` checks the function's parts first (review 813, L1), as `arbace_aot_key`
+  itself does not and stays byte for byte: the discard file it writes stderr to is writable, each of arbace/lang, go/,
+  overlay/jdk and jdk/ holds a file, and the embedded sources are not empty; else `:start`, naming the part.
+- **One digest:** `crop-key` = SHA-256 of `arbace.attach/crop-key 1\nsources S\nbase B\n` (`key-of`), S the crop's
+  `source-key`, B the base key. It is the store's key (`KEY24`, `KEY24.key`), the build key the program embeds
+  (`attachexe.main`'s `key`, with `base` beside: `arbace.attach/build-key`, `build-base`) and the hello's `:key` (with `:base`).
+  `attach_prog` takes the base and the key it makes with the crop's sources in one evaluation and refuses a program whose key is
+  not the one asked for; `attach_build` reads the key again after the build and stores nothing when it moved (review 813, L3).
+- **The client** refuses a `:build` hello whose `:key` is not the checkout's, or that lacks `:base` or names another, naming
+  both keys and both bases: `version mismatch: a stale program, EXE: built at key K (base B | none: its hello names no base, a
+  program built before CR10-A29), the checkout's key is K' (its sources' S', the base's B') (bin/core-kernel attach build CROP)`.
+  `attach_path` refuses naming the checkout's key, the base's, and the store's programs of the crop at other keys.
+- **What the key covers, one table for every crop** (a crop's server is its sources plus the base, whatever the crop):
+
+| what a crop's compiled server runs | where | in the key |
+|---|---|---|
+| its reader and printer, the attach layer, the kernel and CR6's encoding, the program's maker; Go's also the sources that shape its forms beside repr/go (789's review, M2: goi's checker arbace/go/check, `arbace.box.plan`, the dumper's Go forms godump, gc's syntax driver gcsyntax), in both parts of the key | `arbace.attach/crop-sources` (copied into `src/` when of `arbace_crop_paths`, CR10-A28 (a)) | `source-key` |
+| the base's namespaces: every namespace the base embeds (repr/c, repr/scheme, repr/llvm, repr/cpp, repr/python, repr/go, goi's checker arbace/go/check, `arbace.box.plan`, c2j, j2g, ...) | `arbace_embedded_sources`: arbace/ less repr/java and `arbace_crop_paths` | the base key |
+| the runtime: the compiler's classes, jrt, goi's interpreter's back end, repr/go's Go forms (the dumper go/arbace/repr/go/godump, gc's syntax gcsyntax and internal/syntax, tamago/cmd's renamed copy), the JDK's forms and data | `arbace_runtime_key`: arbace/lang, go/, overlay/jdk, jdk/ less `arbace_crop_paths`, `arbace_runtime_not` and javac's | the base key |
+| **not covered:** the embedded crops' Go forms the program build copies (`arbace_runtime_not`: oi, scm, scminterp, py, libm, clib, pyctypes, pybz2, pylzma, pyzstd, pytls; Python's name table go/arbace/py/builtins_unicodedata_table.ae is in Python's sources) | go/ | no (c2j never reads them) |
+| **not covered:** goi's table's packages as the program build compiles them from tamago/goroot (go/parser, go/scanner, go/ast, go/token and the standard library the dumper imports) and tools/godump; si's psyntax.pp (`arbace_embedded_resources`) | tamago/goroot, tools/godump, scheme/psyntax | no (`gate_key` holds them; not the base's aot/) |
+| **not covered:** Go's runtime as Arbace patches it, overlay/go (`program_overlay`, compiled into every program; the runtime key holds overlay/jdk alone) | overlay/go | no (`gate_key` holds overlay/) |
+| **not covered:** the build's tools and pins: bin/arbace-go, bin/j2g, bin/build-go, bin/lib/program.bash, x509roots, jdk/edge.edn, Go's toolchain (seed/goroot.sha256) | bin/, seed/ | no (bin/arbace-go's `program_key` keys its own cache by them, not the store) |
+| **never read by a compiled program:** an ARBACE_PATH overlay (CR10-A30, below) | the client's ARBACE_PATH | not needed: the client starts the program without it |
+| **not covered:** a request's data outside the checkout (Go's `:goroot`, Haskell's `:inst`, the musl tree, the corpora) | outside | no (at their pins) |
+
+- **Controls** (the VM, stage 0, 2026-12-19, each failing first at 300a229a1):
+  - a comment appended to arbace/repr/c/print.ae (embedded) moved the base key (d0bcba67... to 61e3de54...); before, it moved the
+    keys of C and C++ alone (their sources hold arbace/repr/c), the other ten crops' stayed and `attach_path` still served their
+    programs (a scratch store, `attach_store` overridden in the shell); after, all twelve keys moved and `attach_path` refused
+    C's, MLIR's, Go's and Python's, naming the checkout's key, the base's and the store's program at the old key;
+  - a program directory made before the change (`attach program mlir|c DIR`, its entry run on stage 0 standing in for the
+    compiled program: `ARBACE_PATH=DIR/src:ROOT arbace -m attachexe.main -m arbace.attach.server CROP`): before, the old client
+    attached MLIR's with the base changed; after, the client refuses both, `base none: its hello names no base`; a program
+    directory made after the change attached on the clean tree and, with the repr/c comment, was refused naming base d0bcba67...
+    and the checkout's 61e3de54...;
+  - a comment appended to doc/AGENDA.md (neither the base's nor a crop's) moved no key, before and after;
+  - `attach check`'s controls gained `pre-base-program` (a forged build key of the sources alone, no `:base`:
+    `ARBACE_ATTACH_FORGE_BUILD_BASE` empty) and `other-base-program` (a forged base); `stale-program` and `current-program`
+    compare the base too.
+- **DECISION CR10-A30: a compiled program reads no overlay** (queue 813, review 813's L5; the main session's call, carried,
+  decisions item 36). The key names the checkout's files, but an executable given ARBACE_PATH loads a tool source there that
+  differs from its embedded one (RT.ae's `toolSource`) and the files of `arbace_crop_paths` from its first entry, and a compiled
+  program inherited the client's environment: with ARBACE_PATH=OVERLAY:ROOT its namespaces were the overlay's, which no key
+  names. So the client starts a compiled program (`program-exe?`: any executable but its own, as `ARBACE_ATTACH_<CROP>` or
+  `:exe` names one) with ARBACE_PATH removed from the child's environment: it is its embedded code, what its key claims, and
+  it embeds its crop's sources (`attach_prog`), so it needs none; with no ARBACE_PATH, jrt's `ResourceOrPath` finds embedded
+  resources alone. Stage 0 and every `:checkout` server keep ARBACE_PATH, how the tools run the checkout's code; RT.ae is
+  unchanged. Whether the other compiled executables (pyi, jsi, the C programs) should ignore ARBACE_PATH is after-tag item 23.
+- **Fixed (review 813)** (2026-12-19, the VM, stage 0, each failing first at 8dfae66cf; logs in the worktree's .tmp/813r/):
+  - **H1, the server computed its base.** The server's `:base` is `build-base`, embedded by the build, alone: a forged build
+    key keeps it unless `ARBACE_ATTACH_FORGE_BUILD_BASE` forges one, and a `:checkout` server sends none. The reviewer's input
+    (a c program directory embedding d0bcba67..., stage 0 standing in, a comment in arbace/repr/c/print.ae, base 61e3de54...):
+    at 8dfae66cf `current-program`'s logic passed with `hello :base 61e3de54...` while the same program attached plainly was
+    refused; after, it is refused (`hello :base` the embedded d0bcba67...), as the plain attach. `current-program` forges only
+    the key on a compiled program, so its `:base` is the program's own; on stage 0, which embeds none, it forges the base too.
+  - **M1, a failed key left a server attached.** The client computes both keys before it starts the server. The reviewer's
+    input (the client with PATH=/nonexistent, a forged stale server): at 8dfae66cf a raw IOException (`:attach/class` nil), the
+    server still in `attached`, `:ping` answered `:pong`, `:read` by the stale server; after, refused `:start` ("the checkout's
+    key is not computed, no server started"), `attached` empty, requests refused "not attached". New control `no-base-key`: a
+    client process without bash on its PATH.
+  - **L1, a key made from nothing.** At 8dfae66cf, with TMPDIR unusable, `base-key` gave 2108ee07... and a `:checkout` server
+    of the same environment attached; at a root with no tree, 0f2e976c...; after, both refused, naming the part.
+    `arbace_aot_key` is unchanged (version.bash untouched).
+  - **L2, no control reached the base's comparison.** New control `other-base-same-key`: the checkout's own key with another
+    base; with the comparison removed (an ARBACE_PATH overlay of attach.ae) it is the one row that fails, "not refused".
+  - **L3:** `attach_prog` refuses a key that is not the checkout's now (shown with a key of ones: "the checkout moved ... the
+    program is not made"); `attach_build`'s re-read after the build is shown by reading (no `attach build` on the VM).
+  - **L4:** overlay/go in the table; the reflection warning `base-key` added is gone (`^java.util.List` on a local).
+  - **L5 (CR10-A30):** the client with ARBACE_PATH=OVERLAY:ROOT (OVERLAY a changed copy of arbace/repr/c/print.ae) and
+    `ARBACE_ATTACH_C` naming a stand-in that logs the environment it is given before running the program directory's entry
+    (with an ARBACE_PATH of its own, DIR/src:ROOT, so that the stand-in still loads `attachexe.main`): at 8dfae66cf the program
+    was given OVERLAY:ROOT; after, no ARBACE_PATH; stage 0 as a `:checkout` server is still given OVERLAY:ROOT. The stand-in
+    shows the child's environment as the client builds it, not that a compiled program then loads only its image: the main
+    host's real program shows that.
+- **The main host's, after the tag:** every crop's compiled program is at a new key, so each is built again (heavy):
+  `bin/heavy-lock bin/core-kernel attach build CROP` for each of c, mlir, scheme, asm, wasm, llvm, jvm, cpp, python, haskell,
+  ocaml, go, then `attach check` with `ARBACE_ATTACH_<CROP>=$(bin/core-kernel attach path CROP)`: its attachments without a
+  forged key pass only when the compiled program's embedded key and `:base` are the checkout's. On the VM no compiled program is
+  built: the stand-in runs the program directory's own copies of the attach layer and its `attachexe.main` on stage 0, so it
+  shows the hello and its refusals, not the compiled program's embedding, nor that its base is the one `program_base` took, nor
+  that, started without ARBACE_PATH (CR10-A30), it loads its tool namespaces from its image alone.
 
 The main host's runs (x86_64; each from the checkout, the musl tree by `bin/ci musl ensure`, MLIR's by `bin/repr-mlir corpus
 src`):
@@ -4056,7 +4155,9 @@ refused, where b136791a0's judge took it for the same). Its `.ae` writer
     pins.
   - The compiled program's store is looked up by the crop's key alone (`attach_build`, `attach_path`), for every crop, so a
     change to the base that the key does not name leaves `attach path go` on the program built before it. That is the attach
-    layer's, not Go's, and is with main.
+    layer's, not Go's, and is with main. Since CR10-A29 (queue 813, §17.9) the key names the base: of the four above, gc's
+    syntax (internal/syntax), goi's interpreter and runtime and the base's runtime are in the base's key; tamago/goroot's
+    go/parser, go/ast, go/token and standard library stay outside both parts.
   - Go's key at 300a229a1: 753479cf7941b60b4f72d4982d713d8eb5b855db2e68cb5fcdafed3bd3847252; at this tree, below.
 - **Fixed (review 789):** Each finding failed first at 300a229a1 and passes after (2026-12-19, stage 0, GOMAXPROCS=4;
   logs in the worktree's .tmp/789r/).

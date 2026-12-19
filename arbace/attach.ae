@@ -85,9 +85,13 @@
   (into {} (for [[crop ps] crop-sources*] [crop (into ps server-sources)])))
 
 (def build-key
-  "A compiled crop program's key (CR10-A10 (a), the user 2026-12-17): its sources' source-key when it was built, set by the
-  program's entry (bin/lib/attach/program.bash's attachexe.main) before the server starts; nil on any other executable, whose
-  server computes the key from the checkout it reads."
+  "A compiled crop program's key (CR10-A10 (a), the user 2026-12-17): its crop-key when it was built (its sources' and its base's,
+  CR10-A29), set by the program's entry (bin/lib/attach/program.bash's attachexe.main) before the server starts; nil on any other
+  executable, whose server computes the key from the checkout it reads."
+  (atom nil))
+
+(def build-base
+  "A compiled crop program's base key (CR10-A29, queue 813): the base-key it was built on, set with build-key; its hello's :base."
   (atom nil))
 
 (defn root ^String [] (or (System/getenv "ARBACE_ROOT") (System/getProperty "user.dir")))
@@ -106,6 +110,41 @@
     (enc/hex (apply enc/sha256 (mapcat (fn [[p ^java.io.File f]]
                                          [(str p "\n") (java.nio.file.Files/readAllBytes (.toPath f))])
                                        fs)))))
+
+(defn base-key
+  "The base's key at root (CR10-A29, queue 813, the main session's call): the key of the shipped build's compiled namespaces,
+  bin/lib/version.bash's arbace_aot_key (aot.key: the runtime key and the embedded sources; bin/lib/program.bash's aot_key, by
+  which program_base takes a compiled program's base), computed by that function itself, so that the checkout keys its base one
+  way. The client's alone (and attach_prog's at a build), never a server's (review 813, H1). Its parts checked first (review 813,
+  L1; here, not in arbace_aot_key, whose output stays as it is): the discard file it writes stderr to is writable, each of the
+  runtime key's trees holds a file, and the embedded sources are not empty; else it would hash nothing and exit 0."
+  ^String [^String root]
+  (let [^java.util.List cmd ["bash" "-c" (str "root=$1; . \"$root/bin/lib/version.bash\" || exit 1\n"
+                                              "d=${TMPDIR:-$root/.tmp/tmp}; mkdir -p \"$d\" && : > \"$d/version.discard\" || { echo \"TMPDIR $d is not writable\"; exit 1; }\n"
+                                              "for p in arbace/lang go overlay/jdk jdk; do [ -n \"$(cd \"$root\" && find $p -type f -print -quit 2>/dev/null)\" ] || { echo \"no file under $root/$p\"; exit 1; }; done\n"
+                                              "[ -n \"$(arbace_embedded_sources \"$root\" | head -n 1)\" ] || { echo \"no embedded sources under $root/arbace\"; exit 1; }\n"
+                                              "arbace_aot_key \"$root\"")
+                                     "base-key" root]
+        pb (doto (ProcessBuilder. cmd) (.redirectErrorStream true))
+        p (.start pb)
+        out (slurp (.getInputStream p))
+        st (.waitFor p)
+        k (last (str/split-lines out))]
+    (if (and (zero? st) k (re-matches #"[0-9a-f]{64}" k))
+      k
+      (throw (ex-info (str "attach: no base key at " root " (bin/lib/version.bash's arbace_aot_key: exit " st ", " (pr-str (str/trim out)) ")")
+                      {:attach/class :start})))))
+
+(defn key-of
+  "The key of a crop's sources' key and a base key (CR10-A29): the SHA-256 (hex) of both, named."
+  ^String [^String source ^String base]
+  (enc/hex (enc/sha256 (str "arbace.attach/crop-key 1\nsources " source "\nbase " base "\n"))))
+
+(defn crop-key
+  "A crop's key at root (CR10-A10 (a), CR10-A29): key-of its source-key and the base-key, the hello's :key, a compiled program's
+  store key and build key. With base, that base key in place of the checkout's."
+  (^String [crop ^String root] (crop-key crop root (base-key root)))
+  (^String [crop ^String root ^String base] (key-of (source-key crop root) base)))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; failures (§17.5)
@@ -226,6 +265,13 @@
   ^String [crop]
   (or (System/getenv (str "ARBACE_ATTACH_" (str/upper-case (name crop)))) (self-exe)))
 
+(defn program-exe?
+  "Whether exe is a compiled crop program (CR10-A4): any executable but this process's own (self-exe), as ARBACE_ATTACH_<CROP> or
+  attach's :exe names one; the client starts it without ARBACE_PATH (CR10-A30)."
+  [^String exe]
+  (let [canon (fn [^String f] (.getCanonicalPath (java.io.File. f)))]
+    (not= (canon exe) (canon (self-exe)))))
+
 (defn- tail-buffer [] (StringBuilder.))
 
 (defn- drain-err!
@@ -309,8 +355,14 @@
    (detach crop)
    (let [reg (enc/registry (root))
          exe (or (:exe opts) (crop-exe crop))
+         ;; review 813, M1: the checkout's keys before the server starts, so that a failure starts none and is refused by class
+         [sk bk] (try [(source-key crop (root)) (base-key (root))]
+                      (catch Throwable e
+                        (refuse crop :start (str "the checkout's key is not computed, no server started: " (.getMessage e)))))
          start-ms (long (or (:start-ms opts) (default-start)))
          pb (ProcessBuilder. ^java.util.List (into [exe "-m" "arbace.attach.server" (name crop)] (:args opts)))
+         ;; CR10-A30 (review 813, L5): a compiled program is its embedded code, what its key names; it reads no overlay
+         _ (when (program-exe? exe) (.remove (.environment pb) "ARBACE_PATH"))
          _ (doseq [[kk v] (:env opts)] (.put (.environment pb) (str kk) (str v)))
          _ (.put (.environment pb) "ARBACE_ROOT" (root))
          t0 (System/nanoTime)
@@ -323,15 +375,19 @@
      (read-frames! (.getInputStream p) q)
      (swap! attachments assoc crop a)
      (let [[kind head _] (next-message a start-ms "the start-up (its hello)" {:kind :hello})
-           want {:protocol protocol :crop crop :root (root) :key (source-key crop (root))}
+           ;; CR10-A29: a compiled program's key names the base it was built on; any other server runs the checkout's
+           ;; sources on its own executable and sends their key alone (review 813, H1: no server computes a base)
+           want {:protocol protocol :crop crop :root (root) :key (if (= :build (:key-from head)) (key-of sk bk) sk)}
            bad (first (for [[kk v] want :when (not= v (get head kk))] kk))]
        (cond
          (not= kind :hello) (fail! a :protocol (str "its first message is a " (name kind) ", not a hello") {})
-         ;; CR10-A10 (a): a compiled program's key is its build's; another than the checkout's is a stale program
-         (and (= bad :key) (= :build (:key-from head)))
-           (fail! a :version (str "version mismatch: a stale program, " exe ": built from sources at key " (:key head)
-                                  ", the checkout's are at key " (:key want) " (bin/core-kernel attach build " (name crop) ")")
-                  {:attach/stale {:build (:key head) :checkout (:key want)}})
+         ;; CR10-A10 (a): a compiled program's key is its build's; another than the checkout's is a stale program. CR10-A29: its
+         ;; key names its base, sent as :base too; a hello without one is a program built before (its key its sources' alone)
+         (and (= :build (:key-from head)) (or (= bad :key) (and (nil? bad) (not= bk (:base head)))))
+           (fail! a :version (str "version mismatch: a stale program, " exe ": built at key " (:key head) " (base "
+                                  (or (:base head) "none: its hello names no base, a program built before CR10-A29") "), the checkout's key is "
+                                  (:key want) " (its sources' " sk ", the base's " bk ") (bin/core-kernel attach build " (name crop) ")")
+                  {:attach/stale {:build (:key head) :build-base (:base head) :checkout (:key want) :checkout-sources sk :checkout-base bk}})
          bad (fail! a :version (str "version mismatch: the server's " (name bad) " is " (pr-str (get head bad)) ", this client's " (pr-str (get want bad))) {})
          :else (let [ms (quot (- (System/nanoTime) t0) 1000000)]
                  (swap! attachments assoc-in [crop :start-ms] ms)
