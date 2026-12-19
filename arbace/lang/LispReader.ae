@@ -215,7 +215,10 @@
 
   ;; syntax-quote's expansion (the review of 829, M1): a level of the form becomes up to SQ_LEVELS levels of the
   ;; expanded form, (with-meta (apply vector (seq (concat (list X)))) M), so each level syntaxQuote expands counts
-  ;; SQ_LEVELS against MAX_NEST: the expanded form nests at most about MAX_NEST deep, as a form read plain does
+  ;; SQ_LEVELS against MAX_NEST: the expanded form nests at most about MAX_NEST deep, as a form read plain does. An
+  ;; unquote's form is not expanded but sits as deep as the levels expanded around it: each level read inside a
+  ;; syntax-quote, outside its unquotes, costs SQ_LEVELS too (queue 835's review, M1), so the unquoted form's own levels
+  ;; count from there
   (field ^:public ^:static ^:final ^int SQ_LEVELS 5)
 
   (field ^:static ^:final ^ThreadLocal NEST (ThreadLocal.))
@@ -225,22 +228,33 @@
                     (^[Object/1] RT/map (Keyword/intern nil "depth") depth
                                         (Keyword/intern nil "max-nest") MAX_NEST)))
 
-  ;; the thread's count of levels (an int/1 in NEST)
+  ;; the thread's count of levels (an int/1 in NEST): [0] the levels, [1] what a level costs, 1, or SQ_LEVELS inside a
+  ;; syntax-quote outside its unquotes (queue 835's review, M1: SyntaxQuoteReader and UnquoteReader)
   (method ^:static nestCell ^int/1 []
     (let [^:mutable ^int/1 n (cast int/1 (.get NEST))]
       (when (nil? n)
-        (set! n (new int/1 1))
+        (set! n (new int/1 2))
+        (aset n 1 1)
         (.set NEST n))
       n))
 
   ;; macroFn's form, one level deeper
   (method ^:private ^:static nested [^IFn macroFn ^PushbackReader r ^char ch opts pendingForms]
     (let [n (LispReader/nestCell)]
-      (let [d (aget n 0)]
-        (when (>= d MAX_NEST) (throw (LispReader/nestError (unchecked-inc-int d))))
-        (aset n 0 (unchecked-inc-int d))
+      (let [d (aget n 0)
+            e (unchecked-add-int d (aget n 1))]
+        (when (> e MAX_NEST) (throw (LispReader/nestError e)))
+        (aset n 0 e)
         (try (.invoke macroFn r ch opts pendingForms)
              (finally (aset n 0 d))))))
+
+  ;; read's form, each level within it costing c, the cost restored after (queue 835's review, M1)
+  (method ^:static readCosting [^int c ^PushbackReader r opts pendingForms]
+    (let [n (LispReader/nestCell)
+          s (aget n 1)]
+      (aset n 1 c)
+      (try (LispReader/read r true nil true opts pendingForms)
+           (finally (aset n 1 s)))))
 
   (method ^:private ^:static ensurePending [pendingForms]
     (if (nil? pendingForms) (LinkedList.) pendingForms))
@@ -790,7 +804,10 @@
       (let [r (cast PushbackReader reader)]
         (try
           (Var/pushThreadBindings (^[Object/1] RT/map GENSYM_ENV PersistentHashMap/EMPTY))
-          (let [form (LispReader/read r true nil true opts (LispReader/ensurePending pendingForms))]
+          ;; each level read inside costs SQ_LEVELS (queue 835's review, M1): an unquote's form, which syntaxQuote does
+          ;; not expand, is read SQ_LEVELS a level deeper than the syntax-quote, so its depth counts with the levels the
+          ;; syntax-quote expands around it
+          (let [form (LispReader/readCosting SQ_LEVELS r opts (LispReader/ensurePending pendingForms))]
             (SyntaxQuoteReader/syntaxQuote form))
           (finally (Var/popThreadBindings)))))
 
@@ -958,12 +975,13 @@
             ch (LispReader/read1 r)]
         (when (== ch -1) (throw (Util/runtimeException "EOF while reading character")))
         (set! pendingForms (LispReader/ensurePending pendingForms))
+        ;; the unquoted form is not expanded: its levels cost 1 each again (queue 835's review, M1)
         (if (== ch \@)
-            (let [o (LispReader/read r true nil true opts pendingForms)]
+            (let [o (LispReader/readCosting 1 r opts pendingForms)]
               (RT/list UNQUOTE_SPLICING o))
             (do
               (LispReader/unread r ch)
-              (let [o (LispReader/read r true nil true opts pendingForms)] (RT/list UNQUOTE o)))))))
+              (let [o (LispReader/readCosting 1 r opts pendingForms)] (RT/list UNQUOTE o)))))))
 
   (defclass ^:public ^:static CharacterReader
     :extends AFn

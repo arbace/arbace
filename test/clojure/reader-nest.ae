@@ -4,6 +4,8 @@
 ;; arbace.edn's reader; a list 1,000,000 deep is refused the same way and the process goes on (an executable without
 ;; the bound ends here with Go's fatal stack overflow, exit 2). A syntax-quoted vector, map and list just inside the
 ;; bound (its expansion counted, LispReader/SQ_LEVELS a level) read, print and evaluate; one level more is refused.
+;; Syntax-quote with unquote (queue 835's review, M1): what reads expands within the bound; the review's text, whose
+;; form ended stage 0's eval, is refused by name.
 ;; The last line: "reader-nest: N passed, M failed".
 
 (require 'arbace.edn)
@@ -75,6 +77,45 @@
   (check (and (instance? arbace.lang.LispReader$ReaderException t) (= 3 (:arbace.error/line (ex-data t)))
               (= {:depth (inc bound) :max-nest bound} (ex-data (.getCause ^Throwable t))))
          ["the loader's reader: a ReaderException at line 3"]))
+
+;; syntax-quote with unquote (the review of 835, M1): an unquoted form is not expanded but sits as deep as the levels
+;; expanded around it, so each level read inside a syntax-quote costs SQ_LEVELS, an unquote's form 1 a level again.
+;; Sections of ` and ten [ and ~: the largest number read (found by halving) expands to a form within the bound, and
+;; evaluates; one more is refused by name. The review's text, 8,329 sections (99,948 levels by 829's count, its form
+;; 333,160 deep: Go's fatal stack overflow when evaluated), is refused by name through read-string and the loader. An
+;; unquoted plain list still reads to within a tenth of the bound.
+(defn- rep [n s] (apply str (repeat n s)))
+(defn- sections [m] (str (rep m (str "`" (rep 10 "[") "~")) "1" (rep m (rep 10 "]"))))
+(defn- form-depth [x] ; iterative, the form may be deep
+  (loop [st (list [x 1]) mx 0]
+    (if-let [[f d] (first st)]
+      (let [kids (cond (map? f) (mapcat identity f) (coll? f) (seq f) :else nil)]
+        (recur (into (rest st) (map (fn [k] [k (inc d)]) kids)) (if (coll? f) (max mx d) mx)))
+      mx)))
+(defn- past-bound? [[st t]] ; refused by name, the reader's error itself or the cause of the loader's
+  (and (= st :refused)
+       (some (fn [^Throwable e]
+               (let [d (ex-data e)]
+                 (and (= bound (:max-nest d)) (> (:depth d) bound)
+                      (.contains (str (.getMessage e)) (str "MAX_NEST (" bound ")")))))
+             (take-while some? (iterate #(.getCause ^Throwable %) t)))))
+(defn- largest-read [text hi] ; the largest n in [0, hi) whose text reads
+  (loop [lo 0 hi hi]
+    (if (< (inc lo) hi)
+      (let [mid (quot (+ lo hi) 2)]
+        (if (= :read (first (attempt read-string (text mid)))) (recur mid hi) (recur lo mid)))
+      lo)))
+(let [m (largest-read sections (quot bound 10))
+      form (read-string (sections m))]
+  (check (and (pos? m) (<= (form-depth form) bound)) [:sq-unquote m "sections read, their form within the bound"])
+  (check (= :read (first (attempt eval form))) [:sq-unquote m "sections evaluate"])
+  (check (past-bound? (attempt read-string (sections (inc m)))) [:sq-unquote (inc m) "sections refused by name"]))
+(let [t (sections (quot (* 8329 bound) 100000))]
+  (check (past-bound? (attempt read-string t)) [:sq-unquote "the review's text refused by read-string"])
+  (check (past-bound? (attempt load-string t)) [:sq-unquote "the review's text refused by the loader"]))
+(let [one (fn [k] (str "`" (rep 10 "[") "~" (rep k "(") "1" (rep k ")") (rep 10 "]")))
+      k (largest-read one bound)]
+  (check (> k (* 0.9 bound)) [:sq-unquote "an unquoted list reads" k "deep, within a tenth of the bound"]))
 
 (check (= :read (first (attempt read-string ((shapes :list) bound)))) ["the bound's depth reads again after a refusal"])
 
