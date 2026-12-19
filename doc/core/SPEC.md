@@ -4446,12 +4446,17 @@ refused, where b136791a0's judge took it for the same). Its `.ae` writer
     forms read back (`arbace.repr.java.print/read-all`), PATH the written file's (`sample/Shape.ae`, the package's namespace
     file `sample.ae` with no `:origin`), `:radix` the source's literal tokens the forms do not keep (`0x7f`, which read back is
     127: the printer's `radix-map`), `:origin` the Java file.
-  - A throw: a read that needs javac (`{:class :reader :files {REL REASON}}`, its message "attach java: javac's tool needed:
-    REASON N; ..." with the reasons counted and sorted, java-check's "no javac:" form), or a request refused before any read
-    (`{:class :request}`): a key `:read` does not take, a `:root` that is not a directory, `:paths` not a non-empty vector of
-    strings, a path twice, a path out of `:root` (absolute, or its first segment `..`; `..Q.java` under `:root` is read, 790's
-    L4), a path that is not a `.java` file there, a `:module` other than java.base.
-  - `:print {:forms FORMS}` gives the Java files, `[[PATH TEXT] ...]` (bin/repr-java print's layout, `print-units`): each
+  - A throw: a read the reader does not convert (`{:class :reader :files {REL REASON}}`, the reasons counted and sorted,
+    java-check's "no javac:" form): "attach java: javac's tool needed: REASON N; ..." when each reason is repr/java's call for
+    javac (a decline, a lean on javac's choice), "attach java: the reader failed: ..." with `:crash true` when one is an
+    exception (since review 791's M2, below); or a request refused before any read (`{:class :request}`): a key `:read` does
+    not take, a `:root` that is not a directory, `:paths` not a non-empty vector of strings, a path twice, a path out of
+    `:root` (absolute, or its first segment `..`; `..Q.java` under `:root` is read, 790's L4), a path that is not a `.java`
+    file there, a `:module` other than java.base; since review 791's L1 also a boolean key not a boolean, a `:root` not
+    absolute, a path twice once normalized, a link out of `:root`, a module-info.java.
+  - `:print {:forms FORMS}` gives the Java files, `[[PATH TEXT] ...]`, repr/java's printer (`print-units`, bin/repr-java
+    print's layout) of the value with its maps sorted, which is not bin/repr-java print of the forms as written where a file
+    is not in mode `:full`: there annotations, and an annotation's elements, print in their names' order (review 791, L2): each
     file form's unit rebuilt (package, imports, mode `:full`'s record from the in-ns's metadata, `:radix`), its maps sorted
     first (`sorted-forms`): the Java forms hold a declaration's annotations, and an annotation's elements, in maps, which the
     printer writes in the map's order, and CR6's decoding keeps its own. Found by sample 2's print: the attached value printed
@@ -4507,8 +4512,9 @@ refused, where b136791a0's judge took it for the same). Its `.ae` writer
   - **Thrown reads, by name** (CR10-J6): `thrown-records`' java-tests are check-nread's 39 fallbacks, the reasons sorted, and
     test/java/attach-pack-only.edn's 274 tests, each a class with its evidence, their messages over check-nread's:
     - `:pack` (273): the test names a package of a jdk26u module other than java.base (an import or a qualified name, comments
-      and strings left out), the module and packages recorded: java.management 100, jdk.compiler 39, java.logging 37, java.xml
-      36, java.rmi 34, java.naming 24, ... (a test may name several). No test read to forms names one.
+      and strings left out), the module and packages recorded. By tests (a test may name several modules): java.management 72,
+      java.logging 37, jdk.compiler 35, java.rmi 19, java.security.jgss 16, java.xml 15, ... (corrected by review 791's L4:
+      the figures first given here, java.management 100 and the rest, counted packages). No test read to forms names one.
     - `:reason` (1): t04829 (AccessControlTest), recorded "failed :types/operator: ... no type BiFunction 1", throws here
       "arbace.lang.ExceptionInfo at arbace.repr.java.decls$type_of_tree.invoke 1": the same throw (type-of-tree's "no type"),
       raised outside a converter frame (decls' import scope) where check-nread's run had the platform's 68 modules. The
@@ -4534,8 +4540,10 @@ refused, where b136791a0's judge took it for the same). Its `.ae` writer
     thrown records`, the same run: with Java's entry taken out of `thrown-records` (an overlay of check.ae) the row fails.
   - Print, found first: sample 2's attached print differed from the one in process by annotation order (above), fixed by
     `sorted-forms`.
-- **The program** (`attach program java DIR`): 5 files of `arbace_crop_paths` (the attach layer and the kernel); repr/java is
-  not among them (it is no crop path: the build compiles it from the checkout, keyed by `crop-sources`). And the pack: a
+- **The program** (`attach program java DIR`): 5 files of `arbace_crop_paths` (the attach layer and the kernel); repr/java was
+  not among them (it is no crop path). *Wrong, corrected by review 791's H1 (below):* this said "the build compiles it from the
+  checkout"; `--build-program` compiles with `ARBACE_PATH=$ssrc:$src` (bin/arbace-go), no checkout, and no base embeds
+  repr/java (arbace.j2g.embed/excluded), so the program could not load its reader. And the pack: a
   compiled program runs with no ARBACE_PATH (CR10-A30), and no executable embeds jdk/platform/ (bin/lib/version.bash), so
   `attach_copy` now copies `attach_resources`' files into src/, which the build embeds (`--resources`): Java's pack.
   - Failing first: stage 0 with ARBACE_PATH src/ and the checkout's arbace/ alone (a stand-in for the compiled program's
@@ -4551,6 +4559,66 @@ refused, where b136791a0's judge took it for the same). Its `.ae` writer
   `arbace.attach key java` at this tree: aa4f2afaeb150de2dc707ce054614831310618f4b6e24e5b370ed2eb90db959c.
 - **The whole check** (`attach check`, 05:14:48-05:18:36 UTC): 228 judged, 0 failed (Java's 24 rows). `attach embedded`
   (05:20:20-05:21:25): PASS, 226 embedded namespaces, none a crop path.
+- **Fixed (review 791):** one H, three M and four L (2026-12-19, stage 0, 4 cores; logs in the worktree's .tmp/791r/). Each
+  control failed first, at 394a35afa (its java.ae and check.ae as an ARBACE_PATH overlay, or its tree).
+  - **H1, the program had no repr/java.** `attach_copy` carries every loaded file under a path no base embeds
+    (arbace.j2g.embed/excluded, less arbace/lang/, the runtime), as a file of `arbace_crop_paths`: it must lie under the
+    crop's sources, or the program is refused by name ("which none of its sources holds: neither the base nor src/ would hold
+    it"). Generic, for any crop.
+    - Stand-ins with ARBACE_PATH src/ alone (ARBACE_PATH_FIRST, ARBACE_ROOT the checkout, no checkout on the path; 06:04-06:05):
+      Java's program at 394a35afa fails, "Could not locate arbace/repr/java__init.class, arbace/repr/java.ae ..."; after, it
+      reads Features, Shape, Circle and Square, 5 forms. Rust's reads shapes.rs, 16 forms, before and after.
+    - The refusal: a tree whose crop-sources `:java` lacks repr/java's two entries refuses `attach program java`, status 1,
+      naming each of repr/java's 24 namespaces.
+    - Each crop's src/ before (394a35afa's tree) and after (06:00:18-06:04:01): c 7, mlir 108, scheme 7, asm 17, wasm 14,
+      llvm 7, jvm 12, cpp 7, python 7, haskell 27, ocaml 18, go 7, rust 21 files, each list the same; the files that differ
+      are arbace/attach.ae and arbace/attach/server.ae (this review's, in every program) and attachexe/main.ae's `(def key
+      ...)` line. Java's 8 become 32: repr/java.ae and the 23 files of arbace/repr/java/ its server loads. No other crop's
+      server loads a file no base embeds outside `arbace_crop_paths`.
+    - Whether the no-javac path compiles into a program without javac's classes: its 24 namespaces load on stage 0, which has
+      no javac class; repr/java's read closure names none (bin/repr-java closure-check, an essential gate step, passing);
+      javac's half (javac-read, javac-tree, javac-model) loads only when `Class/forName` finds javac's JCTree
+      (javac-hook/try-load-javac-half!). That c2j and j2g compile the 24 is the main host's build to show.
+  - **M1, the platform pinned** (CR10-J9).
+    - arbace.attach.java reads against the pack alone: REPR_JAVA_PLATFORM or REPR_JAVA_PACK in its environment (which
+      `default-platform` would follow) refuses each read in process and the server's start, by name, before its hello (the
+      verbs' `:start`; the client's start failure now carries the server's last "attach CROP: ..." line of stderr). Each
+      variable set, in process and attached: "attach java: the platform is the java.base pack alone (jdk/platform/java.base.decls,
+      CR10-J9); REPR_JAVA_PLATFORM=... in the environment would choose another: refused", status 1.
+    - test/java/attach-pack-only.edn names its platform (`:platform`: the pack, its SHA-256, its modules), and
+      `java-pack-record` refuses the record before a run when the checkout's pack differs from it or from
+      jdk/platform/provenance.edn, when its modules differ, or when a `:pack` row names a module the pack holds (three
+      changed copies, each refused).
+    - Java's records are exact (`exact-records`): a read under a recorded id that gives forms fails by name, `PASSES NOW`.
+      The control (main's): the record's 72 java.management tests with java.management linked into a platform (the
+      reviewer's). At 394a35afa, 58 read to forms and passed silently; with the pin, the run is refused at the server's start;
+      with the pin taken out (an overlay), 58 `PASSES NOW`, status 1.
+  - **M2, messages without generated names, and a reader's failure apart.** A reason's generated class-name parts (`__N`)
+    are left out (`plain-reason`), and `thrown-message` says "the reader failed" (`:crash true`) when a reason is an exception
+    ("failed FRAME: ...", "CLASS at FRAME", the native parser's). A file with a byte order mark (crop-prepare's p/Bom.java):
+    at 394a35afa "...$iter__15579__15583$fn__15584$fn__15585.invoke 1" against "...$iter__13207__13211$fn__13212$fn__13213...",
+    judged not the same; now "attach java: the reader failed: java.lang.IllegalArgumentException at
+    arbace.repr.java.convert$convert_unit$iter$fn$fn.invoke 1" both ways (row `java reader failures`). The record's
+    messages follow: 226 of the 274 rows and check-nread's 16 "failed" fallbacks are "the reader failed"; a crash under a
+    recorded id still fails by name unless its message is the row's.
+  - **M3, the attached server restarted.** `corpus` restarts the server between two reads after N completed reads
+    (ARBACE_ATTACH_RECYCLE=N for any crop, 0 never; Java's default 100), reported ("N restarted"). A read that kills its
+    server stays that read's failure: a read that exhausts memory on purpose (an overlay of java.ae, mode attached, N 2)
+    fails by name, "FAIL java-tests/t03209: attachment: ... the server died during request 2 (read) (exit status 2)", and
+    the next reads go to a fresh server, each judged. The in-process side is not restarted: a whole run in process still
+    goes in parts (after-tag item 30).
+  - **L1:** the five refusals above (samples 16 to 20 of `attach check`, each read at 394a35afa: forms 2, 2, 2, 2, 1).
+    module-info.java is refused (read-jdk reads none).
+  - **L2:** `:print`'s docstring and this section say what it prints (above).
+  - **L3:** row `java unit-of`: `unit-of` of `file-form`'s form against `arbace.repr.java.print/unit` of the written text, on
+    the samples' 29 written files (5 in mode `:full`, 24 without), each equal.
+  - **L4:** the per-module figures (above).
+  - After them (2026-12-19 UTC): `attach check` 236 judged, 0 failed (06:06:07-06:10:08; Java's 32 rows: 21 samples, `java
+    thrown records`, `java reader failures`, `java unit-of` among them); `attach embedded` PASS (06:15:23-06:16:22); every
+    10th both ways: java-tests (06:11:30-06:13:40) 333 reads, 302 the same, 31 thrown, each its record's, in process 44.3 s,
+    attached 49.9 s, 3 restarts, the server's peak 1822 MiB (2854 MiB before, unrestarted); jdk26u-java.base (to 06:15:08)
+    19 the same, 0 thrown, in process 32.0 s, attached 35.1 s. `arbace.attach key java`:
+    ff71eb499451685929ded363c32f436b9a6dc4fe8ef93b8596df8c4a937fc819. fast5 passes.
 - **Owed, the main host's:**
   - `bin/heavy-lock bin/core-kernel attach build java`, and `attach check` and the corpora against it
     (`ARBACE_ATTACH_JAVA=$(bin/core-kernel attach path java)`): the pack embedded from src/ is this task's reading of
@@ -5045,12 +5113,22 @@ envelope, as other crops' file forms are theirs. *Recommended: (a).* No entry ad
 - (a) **Measured and named, the whole runs here in parts, the fix repr/java's** (owed): a change to the reader's tools is not
   this task's, and clearing its known caches did not help.
 - (b) The server re-attached every N reads: the client's machinery for one reader's defect.
-- *Recommended: (a).*
+- *Recommended: (a).* Since review 791's M3, (a) and (b) for the attached side: `corpus` restarts a server between reads
+  (generic, Java's default every 100 reads); the in-process side stays in parts.
 
 **DECISION CR10-J8: Java's key and program.** (a) **crop-sources: repr/java whole (its javac half too, which the read loads
 when it can), attach/java.ae and the pack**; `attach_copy` copies the pack into src/ (`attach_resources`), the program
 embedding it as the stage-0 read finds it; (b) the pack left to the program's environment: a compiled program has none
-(CR10-A30). *Recommended: (a).* Built; the build that proves it is owed.
+(CR10-A30). *Recommended: (a).* Built; the build that proves it is owed. *Corrected by review 791's H1:* (a) said the
+build compiles repr/java from the checkout; it does not, so `attach_copy` carries repr/java's loaded files too.
+
+**DECISION CR10-J9: the platform of a Java read** (review 791's M1).
+- (a) **The pack alone, pinned:** REPR_JAVA_PLATFORM or REPR_JAVA_PACK in the reader's environment refuses its reads and the
+  server's start; the thrown record names the pack (SHA-256, modules) and is refused against another.
+- (b) The platform a request key and part of the key: a second platform's reads are the main host's (javac's tool makes it),
+  and the record would need one per platform.
+- (c) The environment followed, as `bin/repr-java` follows it: the forms change with a variable no key names.
+- *Recommended: (a).* Built.
 
 ### 17.12 The attach layer out of the executables (queue 807)
 

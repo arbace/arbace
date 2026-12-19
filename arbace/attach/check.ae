@@ -657,7 +657,15 @@
              {:root r :paths ["sample/Absent.java"]}
              {:root r :paths ["sample/Circle.java"] :module "java.desktop"}
              {:root r :paths ["sample/Circle.java"] :pathz true}
-             {:root (str root "/.tmp/attach-check/java") :paths ["p/..Q.java"]}]))
+             {:root (str root "/.tmp/attach-check/java") :paths ["p/..Q.java"]}
+             ;; review 791: a boolean key not a boolean, a relative :root, a file twice once normalized, a link out of :root, a
+             ;; module's declaration (L1); a file whose read fails (a byte order mark, M2)
+             {:root r :paths ["sample/Circle.java"] :full "no"}
+             {:root "test/repr/java/java" :paths ["sample/Circle.java"]}
+             {:root r :paths ["sample/Circle.java" "sample/./Circle.java"]}
+             {:root (str root "/.tmp/attach-check/java") :paths ["p/Out.java"]}
+             {:root (str root "/.tmp/attach-check/java") :paths ["module-info.java"]}
+             {:root (str root "/.tmp/attach-check/java") :paths ["p/Bom.java"]}]))
    :rust (fn [^String root]
           ;; Rust's (queue 790): a file read under its name relative to :dir (the rs/file form's :path), one read as
           ;; rustc-1.99.1's core/src/lib.rs (:corpus: crate core, its kind :root, the config's :corpus), one the parser rejects
@@ -730,8 +738,18 @@
   does not list, L3) and as rust/..x.rs (a name beginning with .., L4), and erased-serde's file rustc rejects
   (test/rust/roundtrip-rejects.edn's, its text one string literal, as the crate has it) under rust/crates/ (M1)."
   {:java (fn [^String root]
-           ;; Java's (queue 791): a package's file whose name begins with .. (a path's first segment, as 790's L4)
-           (write-bytes (str root "/.tmp/attach-check/java/p/..Q.java") (.getBytes "package p;\n\nclass Q {\n    int q() { return 1; }\n}\n" "UTF-8")))
+           ;; Java's (queue 791): a package's file whose name begins with .. (a path's first segment, as 790's L4); review 791's:
+           ;; a file with a UTF-8 byte order mark (M2: the reader's failure, the same message both ways), a module-info.java, and
+           ;; p/Out.java a link to a file out of the root (L1)
+           (let [d (str root "/.tmp/attach-check/java")]
+             (write-bytes (str d "/p/..Q.java") (.getBytes "package p;\n\nclass Q {\n    int q() { return 1; }\n}\n" "UTF-8"))
+             (write-bytes (str d "/p/Bom.java") (.getBytes "\ufeffpackage p;\n\nclass Bom {\n}\n" "UTF-8"))
+             (write-bytes (str d "/module-info.java") (.getBytes "module m {\n}\n" "UTF-8"))
+             (write-bytes (str root "/.tmp/attach-check/java-out/Out.java") (.getBytes "package p;\n\nclass Out {\n}\n" "UTF-8"))
+             (let [l (.toPath (java.io.File. (str d "/p/Out.java")))]
+               (java.nio.file.Files/deleteIfExists l)
+               (java.nio.file.Files/createSymbolicLink l (.toPath (java.io.File. "../../java-out/Out.java"))
+                                                       (make-array java.nio.file.attribute.FileAttribute 0)))))
    :rust (fn [^String root]
            (let [d (str root "/.tmp/attach-check/rust")
                  attrs (java.nio.file.Files/readAllBytes (.toPath (java.io.File. (str root "/test/rust/sample/attrs.rs"))))]
@@ -799,7 +817,7 @@
         (= crop :rust) (when (and (:full a) (= :full (:positions (rust-file v))))
                          [(p #((requiring-resolve 'arbace.attach.rust/print-local) {:forms (:forms v)})) (slurp (:path a))])
         ;; Java's mode :full read printed against its files' text (queue 791): each printed file the one under :root at its path
-        (= crop :java) (when (:full a)
+        (= crop :java) (when (true? (:full a))
                          (let [pv (p #((requiring-resolve 'arbace.attach.java/print-local) {:forms (:forms v)}))]
                            [pv (if (string? pv) "" (vec (for [[q _] pv] [q (slurp (java.io.File. (str (:root a)) ^String q))])))]))
         (= crop :haskell) (when (:full a)
@@ -1132,6 +1150,33 @@
                         {:path (str d "/bad.rs") :full true}
                         [rel {:path (str d "/crates/" rel) :dir (str d "/crates") :corpus "crates-2026-10-18" :full true}])]))
 
+(defn- java-unit-of-check
+  "review 791, L3: arbace.attach.java/unit-of copies arbace.repr.java.print/unit's logic; on test/repr/java/java's samples
+  (Features, Shape, Circle, Square, in mode :full and without, and the 23 files read without javac), each written file's unit by
+  unit-of from the value's form (file-form) against unit's from the file's text: [ok detail]."
+  [^String root]
+  (let [r (str root "/test/repr/java/java")
+        conv @(requiring-resolve 'arbace.repr.java/convert-units-nojavac)
+        wout @(requiring-resolve 'arbace.repr.java/write-output)
+        full-var (requiring-resolve 'arbace.repr.java/*full*)
+        unit @(requiring-resolve 'arbace.repr.java.print/unit)
+        unit-of @(requiring-resolve 'arbace.attach.java/unit-of)
+        file-form @(requiring-resolve 'arbace.attach.java/file-form)
+        sets [[["sample/Features.java" "sample/Shape.java" "sample/Circle.java" "sample/Square.java"] true]
+              [java-sample-files false]]
+        res (vec (for [[ps full] sets
+                       :let [tmp (.toFile (java.nio.file.Files/createTempDirectory "attach-java-unitof-" (make-array java.nio.file.attribute.FileAttribute 0)))
+                             written (try (with-bindings {full-var full}
+                                            (let [u (conv (mapv #(str r "/" %) ps) ["-sourcepath" r] {} full false)]
+                                              (wout (.getPath tmp) (:units u))))
+                                          (finally (doseq [^java.io.File f (reverse (file-seq tmp))] (.delete f))))]
+                       {:keys [path text]} written]
+                   [path full (= (unit path text) (unit-of (file-form path text)))]))
+        bad (remove #(nth % 2) res)]
+    [(boolean (and (= 29 (count res)) (empty? bad)))
+     (str (count res) " written files (5 in mode :full, 24 without, the package's namespace file among them), unit-of's against unit's: "
+          (count (filter #(nth % 2) res)) " equal" (when (seq bad) (str "; not: " (pr-str (map first bad)))))]))
+
 (defn- java-rows
   "Java's own controls (queue 791): the request's keys seen crossing the pipe, each in process and attached: :full (a top-level
   form's :java/file record, none without), :line-numbers (a form's :java/line), :parameters (a defclass's :parameters), :module (the
@@ -1169,7 +1214,17 @@
                         (req #(some-> (:root %) (str/ends-with? "/absent")) #"is not a directory")
                         (req #(= ["sample/Absent.java"] (:paths %)) #"is not a file under :root")
                         (req #(= "java.desktop" (:module %)) #":module is java.base")
-                        (req :pathz #"a :read takes .*not :pathz"))
+                        (req :pathz #"a :read takes .*not :pathz")
+                        (req #(= "no" (:full %)) #":full is true or false, not \"no\"")
+                        (req #(= "test/repr/java/java" (:root %)) #"is not an absolute path")
+                        (req #(= ["sample/Circle.java" "sample/./Circle.java"] (:paths %)) #":paths names a file twice")
+                        (req #(= ["p/Out.java"] (:paths %)) #"leads out of :root")
+                        (req #(= ["module-info.java"] (:paths %)) #"is a module's declaration"))
+        ;; review 791, M2: the reader's failure, not javac's call, with one message both ways (no generated class names)
+        crash-ok (both (ix #(= ["p/Bom.java"] (:paths %)))
+                       #(and ((thrown? :reader #"^attach java: the reader failed: java\.lang\.IllegalArgumentException at ") %)
+                             (true? (:crash (nth % 2 nil))) (not (re-find #"__\d" (str (second %))))))
+        crash-same (let [i (ix #(= ["p/Bom.java"] (:paths %)))] (boolean (and i (= (second (nth local i)) (second (nth rem i))))))
         dots-ok (both (ix #(= ["p/..Q.java"] (:paths %))) #(= "p/..Q.java" (some (fn [[_ _ m]] (:origin m)) (files %))))
         ;; javac's forms (test/repr/java/expected/java), read back as the attached and in-process values are
         i23 (ix #(= 23 (count (:paths %))))
@@ -1205,11 +1260,16 @@
              (str "a run of t99999 and t05172 (BindingField.java's read, thrown) and t03208 (forms) both ways: " (pr-str ok) ", "
                   (str/join " | " (map #(let [t (str/trim %)] (subs t 0 (min 120 (count t)))) lines)))]))]
     [["java thrown records" tr-ok tr-detail]
+     ["java reader failures" (and crash-ok crash-same)
+      (str "p/Bom.java (a byte order mark) thrown both ways as the reader's failure (:crash), no generated name: " crash-ok
+           "; the same message both ways: " crash-same)]
+     (into ["java unit-of"] (java-unit-of-check root))
      ["java request keys" (and full-ok ln-ok par-ok mod-ok javac-ok refused-ok dots-ok)
       (str ":full a top-level form's :java/file record, none without, both ways: " full-ok "; :line-numbers :java/line, none without, both ways: " ln-ok
            "; :parameters a defclass's :parameters both ways: " par-ok "; :module java.base's jdk/internal/access/foreign, its two files by name, both ways: " mod-ok
            "; sample/BindingField.java thrown, javac's tool needed, by its reason, both ways: " javac-ok
-           "; no file, a directory, out of :root, :root not there, a file not there, java.desktop, :pathz refused both ways: " refused-ok
+           "; no file, a directory, out of :root, :root not there, a file not there, java.desktop, :pathz, :full \"no\", a relative :root, "
+           "a file twice normalized, a link out of :root, module-info.java refused both ways: " refused-ok
            "; p/..Q.java read both ways: " dots-ok)]
      ["java javac's forms" javac-forms-ok
       (str "the sample package's 23 files read without javac, against javac's forms (test/repr/java/expected/java, read back): "
@@ -1250,7 +1310,7 @@
                                ;; Rust's mode :full: the file's text (queue 790)
                                (and (= crop :rust) (:full a)) (= r (slurp (:path a)))
                                ;; Java's mode :full: each file's text under :root (queue 791)
-                               (and (= crop :java) (:full a)) (= r (vec (for [[q _] r] [q (slurp (java.io.File. (str (:root a)) ^String q))])))
+                               (and (= crop :java) (true? (:full a))) (= r (vec (for [[q _] r] [q (slurp (java.io.File. (str (:root a)) ^String q))])))
                                :else true)
                          (if (string? r) (count r) (reduce + 0 (map (comp count second) r)))])))
         backs (vec (keep (fn [[i a l r]] (when-let [[pl o] (printed-back crop a l)] [(= pl o) (= (first (printed-back crop a r)) o) i]))
@@ -1907,6 +1967,30 @@
                        [(:corpus c) (into {} (for [[k m] (:raw-only c)] [k (str "attach go: " k ": the conversion failed: " m)]))]))]
     {"std" (get rec "amd64" {}) "test" (get rec "test" {}) "linux-errtest" (get rec "linux-errtest" {})}))
 
+(defn- sha256-file ^String [^String f]
+  (let [md (java.security.MessageDigest/getInstance "SHA-256")]
+    (.update md (java.nio.file.Files/readAllBytes (.toPath (java.io.File. f))))
+    (apply str (map #(format "%02x" (bit-and (long %) 0xff)) (.digest md)))))
+
+(defn java-pack-record
+  "test/java/attach-pack-only.edn checked against the platform it names (review 791, M1), else refused: its :platform's pack is
+  the checkout's (jdk/platform/java.base.decls, its SHA-256 the record's and jdk/platform/provenance.edn's), its modules the
+  pack's, and no :pack row names a module the pack holds (a row whose module the platform gained is stale). The record's rows."
+  [^String root]
+  (let [rec (read-string (slurp (str root "/test/java/attach-pack-only.edn")))
+        {:keys [pack sha256 modules]} (:platform rec)
+        f (str root "/" pack)
+        prov (:sha256 (read-string (slurp (str root "/jdk/platform/provenance.edn"))))
+        refuse (fn [m] (throw (ex-info (str "attach corpus: test/java/attach-pack-only.edn: " m) {})))
+        _ (when-not (= "jdk/platform/java.base.decls" pack) (refuse (str "its platform is not the pack: " (pr-str (:platform rec)))))
+        actual (sha256-file f)
+        _ (when-not (= sha256 actual prov) (refuse (str "made against the pack at " sha256 ", the checkout's is " actual " (provenance.edn's " prov ")")))
+        pm ((requiring-resolve 'arbace.repr.java.platform/modules) ((requiring-resolve 'arbace.repr.java.platform/file-pack) f))
+        _ (when-not (= (vec modules) (vec pm)) (refuse (str "made against the modules " (pr-str modules) ", the pack holds " (pr-str pm))))
+        held (for [[id {:keys [class] :as row}] rec :when (= :pack class) m (keys (:modules row)) :when (some #{m} pm)] [id m])]
+    (when (seq held) (refuse (str "its :pack rows name modules the platform holds: " (pr-str (take 5 held)))))
+    rec))
+
 (def thrown-records
   "The crops whose corpora's thrown reads are checked one by one against a reader's record (queue 789's review, M1), not only
   counted against test/core/attach-thrown.edn's bound: crop -> (fn [root] {CORPUS {KEY MESSAGE}}), an item's id CORPUS/KEY. A
@@ -1923,13 +2007,24 @@
    ;; alone, each in a class with its evidence (test/java/attach-pack-only.edn: :pack, a test naming another module's package,
    ;; the pack holding java.base alone, CR10-J6; :reason, a recorded fallback thrown with another reason), their messages over
    ;; check-nread's; jdk26u-java.base none (test/repr/java/nojavac-check-known.edn: no fallback in jdk26u)
+   ;; Since review 791: the messages arbace.attach.java/thrown-message makes of the reasons (\"the reader failed: ...\" when one is
+   ;; an exception, M2); the record checked against the platform it names first (java-pack-record, M1); and Java's records are
+   ;; exact (exact-records): a recorded read that gives forms fails too
    :java (fn [^String root]
-           (let [norm (fn [^String r] (str/join "; " (sort (for [part (str/split r #"; ")] (str/trim part)))))
-                 pack (read-string (slurp (str root "/test/java/attach-pack-only.edn")))]
+           (let [msg @(requiring-resolve 'arbace.attach.java/thrown-message)
+                 norm (fn [^String r] (sort (for [part (str/split r #"; ")] (str/trim part))))
+                 pack (java-pack-record root)]
              {"jdk26u-java.base" {}
               "java-tests" (merge (into {} (for [[id _ v why] (read-string (slurp (str root "/test/java/check-nread.edn"))) :when (= :fallback v)]
-                                             [id (str "attach java: javac's tool needed: " (norm why))]))
-                                  (into {} (for [[id {:keys [message]}] pack] [id message])))}))})
+                                             [id (msg (norm why))]))
+                                  (into {} (for [[id {:keys [message]}] pack :when (string? id)] [id message])))}))})
+
+(def exact-records
+  "The crops whose thrown-records are exact (review 791, M1): a read under a recorded id that gives a value fails by name (PASSES
+  NOW: the record is stale), not only a thrown read the record lacks. Java's: its record names the reads that throw against the
+  pinned platform, so one that reads is a row to retire. (Go's and Rust's records stay one-sided until their runs show them
+  exact.)"
+  #{:java})
 
 (defn- go-error-records
   "The reads Go's corpora may find rejected, an error form (queue 790's review, M1, Go's): test/repr/go/native-check-results.edn
@@ -2022,7 +2117,12 @@
                               (and (map? v) (:custom v)) :custom (vector? v) (first v) :else :other))
         thrown-both (atom 0) nthrown (atom {}) misread (atom 0) nforms (atom 0) tl (atom 0) tr (atom 0) tv (atom 0) bad (atom 0) restarts (atom 0) start (atom nil) server-hwm (atom 0) bytes (atom 0)
         bounds (get (read-string (slurp (str root "/test/core/attach-thrown.edn"))) crop {})
-        records (when-let [f (thrown-records crop)] (f root)) unrecorded (atom 0)
+        records (when-let [f (thrown-records crop)] (f root)) unrecorded (atom 0) stale (atom 0)
+        ;; review 791, M3: a server that grows with its reads (repr/java's, CR10-J7) restarted after N reads, between two reads
+        ;; (ARBACE_ATTACH_RECYCLE=N for any crop, 0 never; Java's default 100); a read that kills its server stays that read's
+        ;; failure, by name, as before (the re-attach below), and only a completed read counts toward N
+        recycle (long (or (some-> (System/getenv "ARBACE_ATTACH_RECYCLE") not-empty Long/parseLong) (get {:java 100} crop 0)))
+        since (atom 0) recycled (atom 0)
         er (error-records crop) erec (when er ((:records er) root)) nerr (atom 0) unerr (atom 0)
         corpus-of (fn [it] (or (:corpus it) (first (str/split (str (:id it)) #"/"))))
         attach! (fn [] (let [h (at/attach crop)] (when (nil? @start) (reset! start (:start-ms h))) h))
@@ -2039,10 +2139,13 @@
                                         (if (#{:start :version :died :truncated :malformed :protocol :deadline :detached} (:attach/class (ex-data e)))
                                           (do (swap! restarts inc)
                                               (when-let [p (:pid (get @at/attachments crop))] (swap! server-hwm max (or (vm-hwm p) 0)))
-                                              (attach!) [:attach (:attach/class (ex-data e)) (.getMessage e)])
+                                              (attach!) (reset! since 0) [:attach (:attach/class (ex-data e)) (.getMessage e)])
                                           (thrown e))))]
                            (swap! tr + (ms t0))
                            (swap! tv + (long (or (:verb-us (:last (get @at/attachments crop))) 0)))
+                           (when (and (pos? recycle) (not (and (vector? v) (= :attach (first v)))) (>= (long (swap! since inc)) recycle))
+                             (when-let [p (:pid (get @at/attachments crop))] (swap! server-hwm max (or (vm-hwm p) 0)))
+                             (at/detach crop) (attach!) (reset! since 0) (swap! recycled inc))
                            v))
             _ (swap! kinds update (kind-of (if rem? b a)) (fnil inc 0))
             _ (let [v (if rem? b a)] (when (and (map? v) (vector? (:forms v))) (swap! nforms + (count (:forms v)))))
@@ -2069,6 +2172,14 @@
                                 (cond (not (contains? records c)) (str "no record of corpus " c)
                                       (nil? want) (str "no recorded failure of " (pr-str k) " in corpus " c)
                                       :else (str "the record's message is " (pr-str (cut want))))))))))
+          ;; (review 791, M1: an exact record's row that reads now, by name)
+          (when (and (not why) records (exact-records crop) (map? v))
+            (let [c (corpus-of it) id (str (:id it))
+                  k (when (str/starts-with? id (str c "/")) (subs id (inc (count c))))
+                  want (get-in records [c k])]
+              (when want
+                (swap! stale inc)
+                (println (str "   PASSES NOW " (:id it) ": recorded thrown (" (cut want) "), read to a value: the row is stale")))))
           ;; (queue 790's review, M1: a crop with error-records, each error form its own row's)
           (when (and (not why) er (map? v) (:error v))
             (let [c (corpus-of it) id (str (:id it))
@@ -2098,7 +2209,8 @@
                     (when loc? (str "; in process " @tl " ms (" (fps @tl) " a second), the reader's load " load-ms " ms"))
                     (when rem? (str "; attached " @tr " ms (" (fps @tr) " a second; the server's reader " (quot (long @tv) 1000)
                                     " ms of it, the rest the messages' encoding, the pipe and their decoding), the server's start-up " @start " ms, "
-                                    @restarts " re-attached, the server's peak " (quot (long @server-hwm) 1024) " MiB"))
+                                    @restarts " re-attached, " @recycled " restarted (every " recycle " reads), the server's peak "
+                                    (quot (long @server-hwm) 1024) " MiB"))
                     "; this process's peak " (quot (long (or (vm-hwm "self") 0)) 1024) " MiB; " wall " ms"))
       ;; (queue 787c, the review's H1: a run that judges nothing, or whose thrown reads pass their bound, fails)
       (doseq [[k c b] over]
@@ -2109,7 +2221,10 @@
         (println (str "   UNRECORDED " (name crop) ": " @unrecorded " of " nthr " thrown reads not the reader's record's, by id and message")))
       (when (pos? (long @unerr))
         (println (str "   UNRECORDED ERROR " (name crop) ": " @unerr " of " @nerr " error forms not the reader's record's")))
-      (and (zero? (long @bad)) (pos? judged) (empty? over) (zero? (long @misread)) (zero? (long @unrecorded)) (zero? (long @unerr))))))
+      (when (pos? (long @stale))
+        (println (str "   PASSES NOW " (name crop) ": " @stale " reads recorded thrown gave a value (stale rows)")))
+      (and (zero? (long @bad)) (pos? judged) (empty? over) (zero? (long @misread)) (zero? (long @unrecorded)) (zero? (long @unerr))
+           (zero? (long @stale))))))
 
 (defn main [& args]
   (let [root (at/root)

@@ -15,13 +15,22 @@
   order, `(java/file PATH {:origin O :radix [TOKEN ...]} FORM ...)`: PATH the forms file's path as read writes it under OUT,
   O the Java file's name relative to :root (the converted file's header names its source), the tokens of the integer literals
   it writes in another radix (arbace.repr.java.print/radix-map's values; the reader reads 0x7f back as 127), and its forms read
-  back (CR10-A15 (a)). A file that meets what only javac answers is no value: the read throws ({:class :reader}, \"attach java:
-  javac's tool needed: REASON N; ...\", its reasons counted and sorted, as bin/java-check's nread level records a read's
-  fallbacks; the data's :files each such file by name), as the read without javac on a program without javac's classes fails
-  it (JFS132 (a)). Refused before any read ({:class :request}): a key :read does not take, no :root or a
-  :root that is not a directory, no :paths, a path that is not a .java file under :root (by its first segment), a :module but
-  java.base. :print {:forms FILES} is the Java files, [[PATH TEXT] ...] in FILES' order, as bin/repr-java print gives them
-  (the full layout, a file of mode :full printing its Java text again)."
+  back (CR10-A15 (a)). A file the read does not convert is no value: the read throws ({:class :reader}, its reasons counted and sorted, \"REASON N;
+  ...\", as bin/java-check's nread level records a read's fallbacks; the data's :files each such file by name), as the read
+  without javac on a program without javac's classes fails it (JFS132 (a)): \"attach java: javac's tool needed: ...\" when
+  every reason is repr/java's own call for javac (a decline, a lean on javac's choice), \"attach java: the reader failed: ...\"
+  with :crash true when one is an exception (a converter frame's \"failed ...\", one raised outside any frame, the native
+  parser's), the generated parts of a frame's class name (__N) left out, so a message is the same in every process (review
+  791, M2). Refused before any read ({:class :request}): a key :read does not take; :full, :line-numbers or :parameters not a
+  boolean; a :root not an absolute path of a directory; no :paths; a path that is not a .java file under :root (normalized,
+  then by its first segment, and by its real path: a link out of :root is refused); a path twice (normalized); a
+  module-info.java (a module's declaration, which read-jdk does not read either); a :module but java.base. The platform is the
+  pack alone, pinned (CR10-J9): REPR_JAVA_PLATFORM or REPR_JAVA_PACK in the environment (arbace.repr.java.platform's
+  default-platform would read another) refuses every read, and the server's start (the verbs' :start). :print {:forms FILES}
+  is the Java files, [[PATH TEXT] ...] in FILES' order, repr/java's printer (bin/repr-java print's full layout) of the value
+  with its maps sorted (sorted-forms): a file of mode :full prints its Java text again; one not in mode :full prints its
+  annotations, and an annotation's elements, in their names' order, where bin/repr-java print of the forms as written keeps
+  the source's order (review 791, L2)."
   (:require [arbace.repr.java :as rj]
             [arbace.repr.java.convert :as cv]
             [arbace.repr.java.print :as jp]
@@ -35,27 +44,53 @@
 
 (def modules "The modules a :module read takes: the pack's (jdk/platform/java.base.decls holds java.base alone)." #{"java.base"})
 
+(def platform-vars
+  "The environment variables arbace.repr.java.platform/default-platform reads, each choosing another platform than the pack."
+  ["REPR_JAVA_PLATFORM" "REPR_JAVA_PACK"])
+
+(defn check-platform!
+  "The platform pinned (CR10-J9, review 791's M1): the java.base pack alone, as the shipped program's read; any of
+  platform-vars set refuses, by name, the read in process and the server's start (a server would else inherit the client's)."
+  []
+  (when-let [set-vars (seq (for [v platform-vars :let [x (System/getenv v)] :when (seq x)] (str v "=" x)))]
+    (throw (ex-info (str "attach java: the platform is the java.base pack alone (jdk/platform/java.base.decls, CR10-J9); "
+                         (str/join " " set-vars) " in the environment would choose another: refused")
+                    {:class :request :platform-env (vec set-vars)})))
+  nil)
+
+(defn- bool-key [args k]
+  (let [v (get args k)]
+    (when-not (or (nil? v) (boolean? v)) (refuse (str k " is true or false, not " (pr-str v))))
+    (true? v)))
+
 (defn request
   "A read's files and options: {:root ABS :files [ABS ...] :rels [REL ...]}; refused before any read."
   [{:keys [root paths module] :as args}]
   (when-let [k (first (remove request-keys (keys args)))]
     (refuse (str "a :read takes " (str/join " " (sort request-keys)) ", not " (pr-str k))))
   (when-not (string? root) (refuse ":root names the source path, a directory, a string"))
+  (doseq [k [:full :line-numbers :parameters]] (bool-key args k))
+  (when-not (.isAbsolute (java.io.File. ^String root)) (refuse (str ":root " (pr-str root) " is not an absolute path")))
   (let [r (.getAbsoluteFile (java.io.File. ^String root))]
     (when-not (.isDirectory r) (refuse (str ":root " root " is not a directory")))
     (when-not (and (vector? paths) (seq paths) (every? string? paths))
       (refuse ":paths names the Java files read, a vector of strings relative to :root"))
     (when (and (some? module) (not (contains? modules module)))
       (refuse (str ":module is java.base (the platform's pack holds it alone), not " (pr-str module))))
-    (when-not (= (count paths) (count (distinct paths))) (refuse ":paths names a file twice"))
-    (let [rels (vec (for [p paths
+    (let [real-root (.toRealPath (.toPath r) (make-array java.nio.file.LinkOption 0))
+          rels (vec (for [p paths
                           :let [rp (.normalize (.toPath (java.io.File. ^String p)))
                                 f (.getAbsoluteFile (java.io.File. r ^String p))]]
                       (do (when (or (.isAbsolute rp) (zero? (.getNameCount rp)) (= ".." (str (.getName rp 0))))
                             (refuse (str ":paths' " p " is not under :root " root)))
                           (when-not (str/ends-with? (str rp) ".java") (refuse (str ":paths' " p " is not a .java file")))
                           (when-not (.isFile f) (refuse (str ":paths' " p " is not a file under :root " root)))
+                          (when-not (.startsWith (.toRealPath (.toPath f) (make-array java.nio.file.LinkOption 0)) real-root)
+                            (refuse (str ":paths' " p " leads out of :root " root " (a link)")))
+                          (when (= "module-info.java" (str (.getFileName rp)))
+                            (refuse (str ":paths' " p " is a module's declaration (read-jdk reads none)")))
                           (str rp))))]
+      (when-not (= (count rels) (count (distinct rels))) (refuse ":paths names a file twice"))
       {:root (.getPath r) :rels rels :files (mapv #(.getPath (java.io.File. r ^String %)) rels)})))
 
 (defn- delete-tree [^java.io.File f]
@@ -79,9 +114,36 @@
 
 (clean-stale!)
 
+(defn plain-reason
+  "A fallback's reason without the generated parts of a class name (fn__15584, iter__15579__15583: a process's own numbering,
+  another in each process and in a compiled program), so a thrown read's message is the same both ways (review 791, M2)."
+  [^String r]
+  (str/replace r #"(__\d+)+" ""))
+
+(defn failure-reason?
+  "Is reason `r` (\"REASON\" or \"REASON N\") an exception rather than repr/java's call for javac: a converter frame's
+  \"failed FRAME: ...\", one raised outside any frame (\"CLASS at FRAME\", arbace.repr.java.decls/javac-needed-reason's), or
+  the native parser's?"
+  [^String r]
+  (boolean (re-find #"^(failed |the native parser: |[A-Za-z_$][A-Za-z0-9_$.]* at )" r)))
+
+(defn thrown-message
+  "A thrown read's message from its reasons, each \"REASON N\" (sorted): \"attach java: javac's tool needed: ...\" when each is
+  repr/java's call for javac, else \"attach java: the reader failed: ...\" (review 791, M2)."
+  [reasons]
+  (str "attach java: " (if (some failure-reason? reasons) "the reader failed: " "javac's tool needed: ") (str/join "; " reasons)))
+
+(defn file-form
+  "A written forms file (PATH, its TEXT) as the value's java/file form: its forms read back, the header's origin, the radix tokens."
+  [path ^String text]
+  (let [o (when-let [[_ o] (re-find #"^;; Converted from (.*?) by arbace\.repr\.java" text)] o)]
+    (apply list 'java/file path (cond-> {:radix (vec (sort (vals (jp/radix-map text))))} o (assoc :origin o))
+           (jp/read-all text))))
+
 (defn read-local
   "repr/java's read without javac of {:root :paths :module :full :line-numbers :parameters}: {:forms FILES}."
   [{:keys [module full parameters] :as args}]
+  (check-platform!)
   (let [{:keys [root rels files]} (request args)
         tmp (temp-dir "read")
         ln? (boolean (:line-numbers args))
@@ -103,20 +165,17 @@
                 (rj/convert-units-nojavac srcs jopts {} (boolean full) false))
             bad (sort-by first (for [f (concat (:failures r) (:errors r))]
                                  [(get origin (.getCanonicalPath (java.io.File. (str (:source f)))) (str (:source f)))
-                                  (str (or (:javac-needed f) (:error f) f))]))
+                                  (plain-reason (str (or (:javac-needed f) (:error f) f)))]))
             ;; the reasons counted, sorted, \"REASON N; ...\" (bin/java-check's nread record writes a read's fallbacks so, from its
             ;; \"no javac:\" line), the files by name in the data
             _ (when (seq bad)
-                (throw (ex-info (str "attach java: javac's tool needed: "
-                                     (str/join "; " (sort (for [[why n] (frequencies (map second bad))] (str why " " n)))))
-                                {:class :reader :files (into {} bad)})))
+                (let [reasons (sort (for [[why n] (frequencies (map second bad))] (str why " " n)))]
+                  (throw (ex-info (thrown-message reasons)
+                                  {:class :reader :crash (boolean (some failure-reason? reasons)) :files (into {} bad)}))))
             units (vec (for [u (:units r)] (assoc u :origin (get origin (.getCanonicalPath (java.io.File. (str (:source u)))) (:source u)))))
             out (java.io.File. tmp "out")
             written (binding [rj/*full* (boolean full)] (rj/write-output (.getPath out) units))]
-        {:forms (vec (for [{:keys [path text]} written
-                           :let [o (when-let [[_ o] (re-find #"^;; Converted from (.*?) by arbace\.repr\.java" text)] o)]]
-                       (apply list 'java/file path (cond-> {:radix (vec (sort (vals (jp/radix-map text))))} o (assoc :origin o))
-                              (jp/read-all text))))})
+        {:forms (mapv (fn [{:keys [path text]}] (file-form path text)) written)})
       (finally
         (reset! cv/line-numbers ln0)
         (delete-tree tmp)))))
@@ -126,7 +185,10 @@
 (defn unit-of
   "A converted file's unit for the printer, from its java/file form: arbace.repr.java.print/unit's map ({:path :origin :pkg
   :imports :forms :radix :file-record}) built from the forms read back, the header's origin and the radix tokens the form
-  carries, as unit builds it from the file's text; nil for a package's namespace file."
+  carries, as unit builds it from the file's text; nil for a package's namespace file. A copy of unit's logic (unit reads the
+  text, which the value does not hold: its decimal and radix spellings of one literal are the text's alone), so attach check's
+  row `java unit-of` compares the two on the samples' files: unit-of of file-form's form against unit of the text (review 791,
+  L3)."
   [[_ path {:keys [origin radix]} & forms]]
   (let [pkg (some (fn [f] (when (is? f 'in-ns) (str (let [x (second f)] (if (is? x 'quote) (second x) x))))) forms)
         file-record (some (fn [f] (when (is? f 'in-ns) (:java/file (meta f)))) forms)
@@ -169,4 +231,6 @@
         (vec (for [u units :let [p (jp/out-path u)]] [p (slurp (java.io.File. tmp ^String p))])))
       (finally (delete-tree tmp)))))
 
-(def verbs {:read read-local :print print-local})
+(def verbs
+  "The server's verbs; :start in the metadata, run by the server before its hello (the platform pinned, CR10-J9)."
+  (with-meta {:read read-local :print print-local} {:start check-platform!}))
