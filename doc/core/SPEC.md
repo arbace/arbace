@@ -2234,10 +2234,66 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   state number), so no c2r row depends on it. A run whose static the CTFE refused judges nothing: as G10's E0425, the
   refusal should refuse the program.
 
+- **E0133, the unsafety check, closed** (queue 827, after-tag 43; found by 816's review, H1 and P4: c2r printed safe functions
+  reading a union's member through an anonymous member, and every Arbace judge passed them, rustc alone refusing). A front that
+  accepts an unsafe operation outside `unsafe` judges nothing of c2r's placement of `unsafe`. The pass,
+  arbace.rust.front.unsafety, ports rustc 1.99.1's THIR unsafety check (rust-lang/rust at
+  58cf8f9c35b355199727627d07ae34a4e2846d67, compiler/rustc_mir_build/src/check_unsafety.rs, its words from diagnostics.rs) over
+  the THIR build's mirror makes, after name resolution and typeck and before MIR is built, as rustc runs it before mir_built.
+  **Its rules:** E0133 for a call of an `unsafe fn` (a function item whose signature is unsafe: an `unsafe fn`, an extern
+  block's function not marked `safe`, std's unsafe functions by the interface) or through an `unsafe fn` pointer; a raw
+  pointer's dereference (`&raw const *p` is safe); a union field's read (an assignment to one is safe, `&raw const u.f` too, a
+  pattern destructuring a union reads); a use of a `static mut` or of an extern block's static not marked `safe` (`&raw mut S`
+  is no use); and `asm!` (rust-front builds no inline assembly: MIR building refuses it next). Each outside an `unsafe` block or
+  an `unsafe fn`'s body is refused with rustc's words and the operation's place (`E0133: access to union field is unsafe and
+  requires unsafe block --> FILE:L:C`, the program refused as G10's E0425 is); a block a macro made unsafe
+  (`UnsafeSource::CompilerGenerated`) is a builtin unsafe context; a closure's and an inline const's body take their owner's
+  context at their expression (visit_inner_body). Rust 2024's rules where the edition says so: an `unsafe extern` block's items
+  marked `safe` are safe to call and read, and **unsafe_op_in_unsafe_fn** is warn-by-default from 2024 (allow before, where the
+  words say "requires unsafe function or block"): an unsafe operation in an `unsafe fn`'s body outside a block is no error by
+  default, a warning (RF_UNSAFETY_TRACE prints it), and an error with RF_DENY_LINTS=unsafe_op_in_unsafe_fn, rustc's `-D
+  unsafe_op_in_unsafe_fn`. **Left out:** `unsafe` attributes (2024's `#[no_mangle]` without `unsafe(..)`, an error of rustc's
+  attribute parsing, not E0133), `unsafe impl` and `unsafe trait` (E0199/E0200, coherence's), extern blocks without `unsafe`
+  (2024's error is the parser's), unsafe fields (unstable), `#[target_feature]` calls, explicit `Drop::drop` calls, unsafe
+  binders, layout-constrained fields, deprecated-safe functions, the unused_unsafe lint, lint attributes
+  (`#[allow(unsafe_op_in_unsafe_fn)]`: the level is the edition's or RF_DENY_LINTS's), and an `asm!`'s operands (the expansion
+  keeps none, so an unsafe operation in one is not seen). A callee whose signature collect cannot give is taken as safe: no
+  false refusal, a missed one possible. **Where it runs:** only in a run with no record (build's `*refuse-unresolved*`, as G10
+  and G15): a record's run takes rustc's MIR for programs rustc built, and its bodies' refusals would change classes outside K2.
+  Controls: probes u01-u17 (test/core/k2/probes, `// expect:` lines: each rule refused outside `unsafe` and ready inside, the
+  2024 `safe` items, a closure in and out of a block, unsafe_op_in_unsafe_fn warn-only by default, `asm!` passed by the check
+  and refused by MIR building), h1 (816's H1 input), h2 (its fixed output) and h3 (c2r-tu-initcall.c's shape below), run by
+  c2r-controls (c2r_unsafety_controls: the u probes at rustc's defaults, the h probes as c2r's judge runs them, std-linked with
+  the lint denied); on the base (2b335ef89) every negative one was `ready` but u13, whose `asm!` failed MIR building unchecked
+  ("an expression :err"), and h1 ran equal to ci. The pass's mutant, RF_UNSAFETY_FAULT=KIND (one rule never requiring unsafe),
+  is caught by its probe (`union`: u01 and h1 ready, the other rules still refusing). **In c2r's judge** the front runs with
+  unsafe_op_in_unsafe_fn denied (c2r_route): §15.2's V rung promises each unsafe operation a block of its own, so its absence is
+  c2r's fault even where rustc only warns. A program the front refuses with E0133 is the verdict `unsafety` (`run=unsafety`, the
+  class `c2r-unsafety`, a failure), never a gap nor a plain refusal; c2r-controls' fault unsafe-bare (an unsafe place's read
+  printed outside its block) is refused by it, and 816's H1 input (a9.c printed by 0d4424a8b's c2r: `fn lo_of` safe,
+  `w.__anon_0.lo` bare), which ran equal, is refused by it. **Its first finding** (c2r-sample's first run with it, 2026-12-19):
+  c2r-tu-initcall.c run=unsafety, `match late { .. }` in `unsafe extern "C" fn tu_late`: a static never written but holding a
+  pointer is printed `static mut` (static-form: a Rust static must be Sync) and was read bare, as a never-written one (place-of
+  read it as `static mut` only when written or external). rustc warns there (2024) and refuses the same read in a safe fn; c2r
+  now reads it as any `static mut`, `(&raw const late).read()` in its block (probe h3 keeps the shape). c2r-sample's 75
+  programs: 58 equal to ci before (818's, §15.13) and after, the unsafety judge failing 0 (1 before c2r's fix). **Decisions for
+  the user (built on the recommendation, not ruled):** (a) the pass is THIR-level, a port of rustc's own check over build's
+  mirror, before MIR building; the alternatives were a walk of typeck's HIR (the adjustments re-derived by hand, which the
+  mirror already applies) or a MIR-level check over source scopes' safety (rustc's pre-1.78 check_unsafety in
+  rustc_mir_transform, removed upstream; MIR loses the places' THIR shapes, `&raw const *p`'s rule among them). (b) c2r's judge
+  denies unsafe_op_in_unsafe_fn (the alternative: rustc's 2024 default, a warning, which would let a V function's unblocked
+  operation pass every judge). (c) Record runs keep the pass off until the main host's whole rust-front suites have shown no
+  false positive with it on (proposed as an after-tag item). The oracle tier's check: rustc 1.99.1 (edition 2024) on u01-u17 and
+  h1-h3, E0133 exactly where the front refuses (rustc with `-D unsafe_op_in_unsafe_fn` for c2r's texts).
+- **E0381, open** (after-tag 63; 818's review L2 and M1): the same class of judge gap. rust-front has no borrow checker
+  (§15.2, RFS5 (a)), so a read or drop of a possibly-uninitialized place, which rustc's borrowck refuses (E0381), runs. Not
+  queue 827's: its fix is a MIR-level initialization check (rustc_borrowck's MaybeUninitializedPlaces), not THIR's.
+
 **The judges, a program at a time, in order (K2-Q1, taken):**
 1. the structured unit raised and its judges (§11.5) pass;
 2. c2r's Rust forms printed by repr/rust's printer, read back, printed again: the same bytes;
-3. **rust-front's front** accepts the text: expanded, resolved, lowered, collected, typechecked and built to MIR with no error
+3. **rust-front's front** accepts the text: expanded, resolved, lowered, collected, typechecked, its unsafety checked (E0133,
+   unsafe_op_in_unsafe_fn denied: queue 827's verdict `unsafety`) and built to MIR with no error
    (goi's checker's counterpart in CR4b; there is no borrow checker, §15.2), and each `#[repr(C)]` type's layout by rust-front's
    mono equal to the unit's `type.layout`;
 4. **run by rust-front's route** with no record, std-linked, overflow checks on (build-run's `:overflow-checks`), panic abort, the

@@ -30,7 +30,8 @@
 
     (build-body DEF OPTS)    within collect/with-crate: a body map of MIR forms (:name :kind :args :ret :locals :scopes
                              :debug :blocks); OPTS {:overflow-checks bool :edition N}"
-  (:require [arbace.rust.front.collect :as c] [arbace.rust.front.typeck :as tc] [arbace.rust.front.mir :as mir] [arbace.string :as str]))
+  (:require [arbace.rust.front.collect :as c] [arbace.rust.front.typeck :as tc] [arbace.rust.front.mir :as mir] [arbace.string :as str]
+            [arbace.rust.front.unsafety :as unsafety]))
 
 (set! *warn-on-reflection* true)
 
@@ -1003,6 +1004,9 @@
                      :fake-reads (vec (for [[pl cause] (:fake-reads info)]
                                         [(capture-upvar e {:var (second (:base pl)) :base-ty (:base-ty pl) :proj (:proj pl) :cap :by-value})
                                          (str cause "(Some(" (closure-def-id-text (:hir-id e)) "))")]))))
+      ;; queue 827: ExprKind::InlineAsm (`asm!`, its operands not kept by the expansion): the unsafety check's operation; MIR
+      ;; building refuses it (category)
+      :inline-asm (mk e :inline-asm ty)
       (unsupported "an expression" (:kind e)))))
 
 (defn- pointer-cast-kind [k]
@@ -1087,6 +1091,8 @@
 (defn- mirror-block* [b]
   {:region [(:hir-id b) :node] :span (:span b) :hir-id (:hir-id b)
    :targeted-by-break (boolean (:targeted-by-break b))
+   ;; queue 827: BlockSafety (an `unsafe { }` block :unsafe, a compiler-made one :unsafe-generated), the unsafety check's
+   :safety (:rules b)
    :stmts (vec (keep-indexed
                 (fn [i s]
                   (case (:kind s)
@@ -2027,7 +2033,8 @@
     (:field :deref :index :var-ref :upvar-ref :value-type-ascription) :place
     (:logical :match :if :let :never-to-any :use :adt :borrow :raw-borrow :call :loop :block :break :continue :return :yield) :into
     (:array :tuple :closure :unary :binary :cast :pointer-coercion :repeat :assign :assign-op :thread-local-ref) :rvalue
-    (:literal :zst-literal :named-const :static-ref :const-op :const-param) :constant))
+    (:literal :zst-literal :named-const :static-ref :const-op :const-param) :constant
+    :inline-asm (unsupported "inline assembly")))
 
 (declare lower-let-expr in-if-then-scope ast-block-stmts primary-bindings then-else-break-default as-operand as-temp as-place as-rvalue stmt-expr then-else-break match-expr expr-into-pattern declare-bindings
          storage-live-binding! schedule-drop-for-binding!)
@@ -3961,6 +3968,46 @@
       (type-id-bytes tt)
       (const-eval-bytes x t))))
 
+;; queue 827 (doc/core/SPEC.md §15.5, E0133): rustc's THIR unsafety check (arbace.rust.front.unsafety) over a body's THIR before
+;; its MIR is built, in a run with no record (*refuse-unresolved*, as G10's E0425 and G15's E0617)
+
+(defn hir-safety-at
+  "The unsafety context at HIR node TARGET within the typeck root ROOT's body, as rustc checks a closure's or an inline const's
+  body with its owner's (visit_inner_body): the innermost enclosing block's (an `unsafe { }` :block, a compiler-made one
+  :builtin), else the root's (an `unsafe fn`'s :unsafe-fn), else :safe"
+  [root target]
+  (let [n (:node root)
+        base (if (= :unsafe (get-in n [:header :safety])) :unsafe-fn :safe)
+        found (atom nil)]
+    (letfn [(w [x ctx]
+              (when-not @found
+                (cond (map? x) (if (= target (:hir-id x))
+                                 (reset! found ctx)
+                                 (let [ctx (if (= :block (:node x)) (case (:rules x) :unsafe :block :unsafe-generated :builtin ctx) ctx)]
+                                   (doseq [v (vals x)] (w v ctx))))
+                      (sequential? x) (doseq [v x] (w v ctx))
+                      :else nil)))]
+      (w (or (:body n) (:expr n)) base)
+      (or @found base))))
+
+(defn- span-at
+  "A span's start as rustc's `-->` names it, FILE:LINE:COL"
+  [sp]
+  (let [t (span-text sp)] (if-let [i (str/index-of t ": ")] (subs t 0 i) t)))
+
+(defn- check-unsafety!
+  "Within a run with no record, THIR (a body's, with its PARAMS' patterns) in context CTX: the first unsafe operation rustc
+  refuses (unsafety/check's :error) refuses the body with E0133's words and its place, {:refused :e0133}, which build-run
+  raises to the program's refusal; an unsafe_op_in_unsafe_fn warning is printed to the error stream with RF_UNSAFETY_TRACE"
+  [thir params ctx]
+  (when *refuse-unresolved*
+    (let [ops (unsafety/check thir params ctx *edition*)]
+      (when (System/getenv "RF_UNSAFETY_TRACE")
+        (binding [*out* *err*] (doseq [o ops] (println "unsafety:" (name (:level o)) (:words o) "-->" (span-at (:span o)) (or (:lint o) "")))))
+      (when-let [o (first (filter #(= :error (:level %)) ops))]
+        (let [what (str "E0133: " (:words o) " --> " (span-at (:span o)) (when (:lint o) (str " (" (:lint o) " denied)")))]
+          (throw (ex-info what {:what what :refused :e0133 :ops (count (filter #(= :error (:level %)) ops))})))))))
+
 (defn build-const
   "construct_const: a constant's or a static's body (its initializer into the return place), its temporaries without a
   scope (the region tree's var_parent none: they live as long as the value)"
@@ -3998,6 +4045,7 @@
                                                                                ;; overflow (BodyOwnerKind::Const)
                                                                                (= kind :const)))})]
           (let [tx (mirror-expr x)]
+            (check-unsafety! tx [] :safe)   ; (queue 827: a const's or static's initializer, no fn signature: safe)
             (start-new-block!)
             (let [bb (blk (expr-into-dest (place 0) 0 tx))]
               (terminate! bb '(return))
@@ -4058,6 +4106,7 @@
                              :scopes [] :breakables [] :if-then nil :unwind (drop-tree) :var-indices {} :unit-temp nil
                              :block-context [] :check-overflow true})]   ; (an inline const is BodyOwnerKind::Const: overflow checked)
           (let [tx (mirror-expr x)]
+            (check-unsafety! tx [] (hir-safety-at d (:hir-id e)))   ; (queue 827: its owner's context at the const block)
             (start-new-block!)
             (let [bb (blk (expr-into-dest (place 0) 0 tx))]
               (terminate! bb '(return))
@@ -4148,6 +4197,8 @@
                 _ (when-let [sp (first (filter #(= "self" (:name (:pat %))) params))] (set! *self-var* (:var (:pat sp))))
                 _ (doseq [p params :when (:pat p)] (bind-names! (:pat p)))
                 thir-body (if closure? (mirror-expr body-expr) (mirror-expr (assoc-in body-expr [:block :hir-id] (:hir-id (:body n)))))]
+            ;; queue 827: the unsafety check, a fn in its signature's context, a closure in its owner's at the closure
+            (check-unsafety! thir-body params (if closure? (hir-safety-at root (:hir-id n)) (if (= :unsafe (get-in n [:header :safety])) :unsafe-fn :safe)))
             (start-new-block!)
             (upd! update :source-scopes conj [nil nil])
             (let [call-site [(:hir-id body-expr) :call-site]

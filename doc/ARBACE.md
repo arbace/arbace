@@ -407,6 +407,9 @@ code. Three kinds of things live here:
   shim after `rustc_codegen_llvm/src/allocator.rs` and the allocator CGU's name after `rustc_middle/src/mir/mono.rs` and
   `rustc_data_structures/src/base_n.rs`, rustc 1.99.1, the same revision, held to rustc's 73 recorded shims (the compiler's
   sources not on the host that day); LICENSE.md names it (MIT OR Apache-2.0).
+  `arbace/rust/front/unsafety.ae` (queue 827, 2026-12-19) ports rustc 1.99.1's THIR unsafety check,
+  `compiler/rustc_mir_build/src/check_unsafety.rs` and its E0133 words in `diagnostics.rs` (rust-lang/rust at 58cf8f9c3, the same
+  sources), by hand; LICENSE.md names it (MIT OR Apache-2.0); doc/core/SPEC.md §15.5 (E0133) its rules.
   `arbace/rust/front/build.ae` (THIR and MIR building after `rustc_mir_build/src/{thir,builder}/`, the region scope tree after
   `rustc_hir_analysis/src/check/region.rs`) and `build_run.ae` (CleanupPostBorrowck's changes, the layouts of scalars and scalar pairs
   after `rustc_abi`) port rustc 1.99.1, the same revision and sources, by hand on 2026-11-08 (RF10's first slice,

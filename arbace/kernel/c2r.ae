@@ -185,7 +185,7 @@
 (defn- cplx-t? "A complex type's Rust type ({:cplx PART :name S}, cplx-type!: 818-D2)." [t] (and (map? t) (contains? t :cplx)))
 (defn- f80-t? "long double's Rust type (818-D1): x87's 80 bits in a u128, c2r_rt's f80_* its arithmetic." [t] (= 'f80 t))
 
-(declare conv-ptr conv-vec str-ptr in-unsafe rust-name lit-form to-int binary negate conv fresh! str-type zero-form)
+(declare conv-ptr conv-vec str-ptr in-unsafe rust-name lit-form to-int binary negate conv fresh! str-type zero-form has-ptr?)
 (defn- ptr-t? [t] (and (map? t) (contains? t :ptr)))
 (defn- fnp-t? [t] (and (map? t) (contains? t :fnp)))
 (defn- struct-t? [t] (and (map? t) (contains? t :struct)))
@@ -1401,7 +1401,10 @@
                              (when-not v
                                (swap! (:externs *p*) assoc nm {:static (or r0 (rtype t))}))
                              (when v (swap! (:statics *p*) conj nm))
-                             (if (or (not v) (contains? (:smut *p*) nm))
+                             ;; (queue 827: a static static-form prints `static mut` for holding a pointer, never written, read as
+                             ;; one too: its bare read was rustc's E0133, use of mutable static, which the front's unsafety check found
+                             ;; in c2r-tu-initcall.c's `match late { .. }`)
+                             (if (or (not v) (contains? (:smut *p*) nm) (has-ptr? (rtype t)))
                                (let [y (or (get (:rname *p*) nm) (symbol nm))]
                                  (cond-> {:p (list '* (list '&raw 'mut y)) :sbase y :t (:c.type (attrs op)) :static nm :unsafe true :smut true}
                                    r0 (assoc :r r0)))
@@ -1505,7 +1508,8 @@
                       (:sbase p) (in-unsafe (list '.read (list '&raw 'const (:sbase p))))
                       ;; a bit-field: its getter on its run's bytes (a copy)
                       (:bit p) (let [f (list (:get (:bit p)) (:p p))] (if (:unsafe p) (in-unsafe f) f))
-                      (:unsafe p) (in-unsafe (:p p))
+                      ;; (C2R_FAULT unsafe-bare, queue 827: an unsafe place read outside its unsafe block, rustc's E0133)
+                      (:unsafe p) (if (fault? "unsafe-bare") (:p p) (in-unsafe (:p p)))
                       :else (:p p))
              :t t :fx (:fx p)}
       ;; its place kept for va_start, va_copy and va_arg

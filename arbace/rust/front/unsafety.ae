@@ -1,0 +1,234 @@
+;; Ported from rustc 1.99.1 (https://github.com/rust-lang/rust at 58cf8f9c35b355199727627d07ae34a4e2846d67, the sources of
+;; Alpine's rust-src-1.99.1-r0, pinned by tools/rsdump/apks.sha256): compiler/rustc_mir_build/src/check_unsafety.rs
+;; (UnsafetyVisitor: requires_unsafe, visit_block, visit_pat's union destructuring, visit_expr's Call, RawBorrow, Deref,
+;; InlineAsm, Field, Assign; check_unsafety's safety context of a body) and the words of its errors and of the
+;; unsafe_op_in_unsafe_fn lint, compiler/rustc_mir_build/src/diagnostics.rs (code E0133); queue 827 (after-tag 43).
+;; rustc is dual-licensed MIT OR Apache-2.0 (LICENSE.md, "Rust (rustc 1.99.1)").
+
+(ns arbace.rust.front.unsafety
+  "Queue 827 (doc/core/SPEC.md §15.5, E0133): rustc's THIR unsafety check over a body as build's mirror leaves it (THIR's
+  forms, arbace.rust.front.build's mirror-expr), before MIR is built, as rustc runs check_unsafety on THIR before
+  mir_built. An unsafe operation outside an unsafe block or an `unsafe fn`'s body is E0133:
+
+    a call of an `unsafe fn` (a function item whose signature is unsafe: an `unsafe fn`, a function of an `unsafe extern`
+      block not marked `safe`, std's unsafe functions by their interface) or through an `unsafe fn` pointer,
+    a dereference of a raw pointer (`&raw const *p` excepted: a raw borrow of a dereference is safe),
+    a read of a union's field (an assignment to one is safe, `&raw const u.f` too; a pattern destructuring a union reads),
+    a use of a `static mut` or of a static of an extern block not marked `safe` (`&raw mut S` excepted: no use),
+    inline assembly (`asm!`).
+
+  In an `unsafe fn`'s body outside an unsafe block, the operation is the lint unsafe_op_in_unsafe_fn's: allow-by-default
+  before edition 2024, warn-by-default from 2024 (no error), deny when RF_DENY_LINTS names it (rustc's `-D
+  unsafe_op_in_unsafe_fn`, c2r's judge). A closure's and an inline const's body are checked in their owner's context at their
+  expression (visit_inner_body): the caller passes it.
+
+    (check THIR PARAMS CTX EDITION)   the operations found, in visiting order: [{:level :error|:warn :op OP :span SPAN :words W}]
+                                      CTX :safe, :unsafe-fn, :block (an unsafe block's), :builtin (a compiler-made unsafe block)
+
+  Left out (rustc's rules this crate needs none of): unsafe fields (unstable), #[target_feature] calls, explicit Drop::drop
+  calls, unsafe binders, layout-constrained fields (rustc_layout_scalar_valid_range), deprecated-safe functions, and the
+  unused_unsafe lint."
+  (:require [arbace.rust.front.collect :as c] [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(def ^:private deny-lints
+  (delay (set (map str/trim (str/split (str (System/getenv "RF_DENY_LINTS")) #",")))))
+
+(defn lint-level
+  "unsafe_op_in_unsafe_fn's level for EDITION: :deny when RF_DENY_LINTS names it, :warn from 2024 (rustc_lint_defs'
+  `@edition Edition2024 => Warn`), else :allow"
+  [edition]
+  (cond (contains? @deny-lints "unsafe_op_in_unsafe_fn") :deny
+        (>= (long (or edition 2024)) 2024) :warn
+        :else :allow))
+
+(defn- op-what [[op nm]]
+  (case op
+    :call (if nm (str "call to unsafe function `" nm "`") "call to unsafe function")
+    :asm "use of inline assembly"
+    :static-mut "use of mutable static"
+    :extern-static "use of extern static"
+    :deref "dereference of raw pointer"
+    :union "access to union field"))
+
+(defn words
+  "The E0133 words of OP ([KIND NAME]): `X is unsafe and requires unsafe block`, `.. unsafe function or block` where
+  unsafe_op_in_unsafe_fn is allowed (the *UnsafeOpInUnsafeFnAllowed diagnostics)"
+  [op allowed?]
+  (str (op-what op) " is unsafe and requires unsafe " (if allowed? "function or block" "block")))
+
+(def ^:dynamic ^:private *found* nil)   ; atom: the operations found
+(def ^:dynamic ^:private *level* :warn)
+(def ^:dynamic ^:private *near* nil)   ; the span of the nearest enclosing expression with a place in the source
+
+(defn- placed?
+  "Whether span SP names a place in a source (a macro's expansion `(span \"<expansion>\" ..)`, `asm!`'s, does not)"
+  [sp]
+  (or (vector? sp) (and (seq? sp) (= 'span (first sp)) (string? (second sp)) (not (str/starts-with? (second sp) "<")))))
+
+(def ^:private fault
+  "RF_UNSAFETY_FAULT=KIND (call, deref, union, static-mut, extern-static, asm) plants one fault: that rule never requires
+  unsafe, the mutant queue 827's controls must catch (test/core/k2/probes' u and h probes, c2r's unsafety judge)"
+  (System/getenv "RF_UNSAFETY_FAULT"))
+
+(defn- requires!
+  "requires_unsafe: OP at SPAN in context CTX"
+  [ctx span op]
+  (let [span (if (placed? span) span (or *near* span))]
+  (if (= fault (name (first op)))
+    nil
+  (case ctx
+    (:builtin :block) nil
+    :unsafe-fn (case *level*
+                 :allow nil
+                 :warn (swap! *found* conj {:level :warn :op op :span span :lint "unsafe_op_in_unsafe_fn" :words (words op false)})
+                 :deny (swap! *found* conj {:level :error :op op :span span :lint "unsafe_op_in_unsafe_fn" :words (words op false)}))
+    :safe (swap! *found* conj {:level :error :op op :span span :words (words op (= :allow *level*))})))))
+
+(defn union-ty?
+  "Whether type T is a union (a local `union`, or std's by its interface)"
+  [t]
+  (boolean
+   (and (vector? t) (= :adt (first t))
+        (let [d (second t)]
+          (cond (number? d) (= "Union" (str (:kind (c/def-of d))))
+                (string? d) (= "Union" (str (:kind (get (:adts c/*si*) d))))
+                :else false)))))
+
+(defn- def-name
+  "def_path_str of a function item D: a local one's path in its crate (no crate name), another crate's path"
+  [d]
+  (try (binding [c/*in-value* true] (c/print-def-path d [])) (catch Throwable _ (str d))))
+
+(defn- callee-unsafety
+  "Of a callee's type FT: [:call NAME] when the call is unsafe (a function item whose signature is unsafe, NAME its path; an
+  unsafe fn pointer, NAME nil), else nil. A signature collect cannot give is taken as safe (never a false refusal)."
+  [ft]
+  (when (vector? ft)
+    (case (first ft)
+      :fndef (let [sig (try (c/fndef-sig (second ft)) (catch Throwable _ nil))]
+               (when (= :unsafe (:safety sig)) [:call (def-name (second ft))]))
+      :fnptr (let [m (second ft)] (when (and (map? m) (= :unsafe (:safety m))) [:call nil]))
+      nil)))
+
+(defn- static-unsafety
+  "Of a StaticRef's (or a ThreadLocalRef's) node X: [:static-mut] for a mutable static (is_mutable_static), [:extern-static]
+  for an extern block's static not marked `safe` (is_foreign_item), else nil"
+  [x]
+  (let [d (:def x)
+        n (when (number? d) (:node (c/def-of d)))]
+    (cond (or (:mut x) (and n (:mutbl n))) [:static-mut]
+          (and n (:foreign n) (not= :safe (:safety n))) [:extern-static]
+          :else nil)))
+
+(defn- children
+  "The THIR expressions X's walk visits (thir::visit::walk_expr), its patterns and blocks apart"
+  [x]
+  (case (:k x)
+    :scope [(:value x)]
+    (:deref :raw-borrow :borrow :unary) [(:arg x)]
+    :field [(:lhs x)]
+    :index [(:lhs x) (:index x)]
+    (:binary :logical :assign :assign-op) [(:lhs x) (:rhs x)]
+    (:cast :use :pointer-coercion :never-to-any :value-type-ascription) [(:source x)]
+    :call (into [(:fun x)] (:args x))
+    :adt (cond-> (mapv second (:fields x)) (:base x) (conj (:base x)))
+    (:tuple :array) (vec (:fields x))
+    :repeat [(:value x)]
+    :if [(:cond x) (:then x) (:else x)]
+    :loop [(:body x)]
+    (:break :return :yield) [(:value x)]
+    :let [(:expr x)]
+    :match [(:scrutinee x)]
+    (:block :closure :inline-asm :literal :zst-literal :named-const :const-op :const-param :var-ref :upvar-ref :static-ref
+     :thread-local-ref :continue) []
+    ;; a kind not named here: every expression it holds
+    (vec (for [v (vals x) y (if (sequential? v) v [v]) :when (and (map? y) (:k y) (contains? y :ty))] y))))
+
+(declare walk walk-block)
+
+(def ^:private keeps-assign #{:field :var-ref :upvar-ref :scope :cast})
+
+(defn- visit-pat
+  "visit_pat: P in CTX, UD whether a union is being destructured (in_union_destructure), SPAN the enclosing statement's or
+  arm's (THIR's patterns here carry few)"
+  [p ctx ud span]
+  (when (map? p)
+    (let [sp (or (:span p) span)]
+      (if (and ud (#{:binding :constant :variant :leaf :deref :range :slice :array} (:k p)))
+        (requires! ctx sp [:union])
+        (case (:k p)
+          :leaf (let [u (union-ty? (:ty p))] (doseq [[_ q] (:subpatterns p)] (visit-pat q ctx (or ud u) sp)))
+          :variant (doseq [[_ q] (:subpatterns p)] (visit-pat q ctx ud sp))
+          (:deref :binding) (visit-pat (:sub p) ctx ud sp)
+          :or (doseq [q (:pats p)] (visit-pat q ctx ud sp))
+          (:array :slice) (doseq [q (concat (:prefix p) [(:slice p)] (:suffix p))] (visit-pat q ctx ud sp))
+          nil)))))
+
+(defn- walk-children [x ctx assign]
+  (let [a (when (keeps-assign (:k x)) assign)]
+    (doseq [y (children x)] (walk y ctx a))
+    (case (:k x)
+      :block (walk-block (:block x) ctx)
+      :let (visit-pat (:pat x) ctx false (:span x))
+      :match (doseq [arm (:arms x)]
+               (visit-pat (:pat arm) ctx false (:span arm))
+               (walk (:guard arm) ctx nil)
+               (walk (:body arm) ctx nil))
+      nil)))
+
+(defn walk
+  "visit_expr: X in safety context CTX, ASSIGN the type of an assignment's left side being visited (assignment_info)"
+  [x ctx assign]
+  (when (map? x)
+    (binding [*near* (if (placed? (:span x)) (:span x) *near*)]
+    (let [assign (when (keeps-assign (:k x)) assign)]
+      (case (:k x)
+        :call (do (when-let [op (callee-unsafety (:ty (:fun x)))] (requires! ctx (:span x) op))
+                  (walk-children x ctx assign))
+        ;; a raw borrow of a dereference is safe (its pointer's expression still checked); of a union's field too, the union's
+        ;; side checked
+        :raw-borrow (let [arg (:arg x)]
+                      (if (and (= :scope (:k arg)) (= :deref (:k (:value arg))))
+                        (walk-children (:arg (:value arg)) ctx nil)
+                        (let [peeled (loop [p arg]
+                                       (let [v (:value p)]
+                                         (if (and (= :scope (:k p)) (= :field (:k v)) (union-ty? (:ty (:lhs v)))) (recur (:lhs v)) p)))]
+                          (walk-children peeled ctx nil))))
+        :deref (let [arg (:arg x)]
+                 (if (#{:static-ref :thread-local-ref} (:k arg))
+                   (when-let [op (static-unsafety arg)] (requires! ctx (:span x) op))
+                   (when (and (vector? (:ty arg)) (= :ptr (first (:ty arg)))) (requires! ctx (:span x) [:deref])))
+                 (walk-children x ctx assign))
+        :inline-asm (requires! ctx (:span x) [:asm])
+        :field (do (when (and (union-ty? (:ty (:lhs x))) (nil? assign)) (requires! ctx (:span x) [:union]))
+                   (walk-children x ctx assign))
+        :assign (do (walk (:lhs x) ctx (or (:ty (:lhs x)) [:unknown]))
+                    (walk (:rhs x) ctx nil))
+        (walk-children x ctx assign))))))
+
+(defn walk-block
+  "visit_block: an unsafe block (`unsafe { }`) the block's context, a compiler-made one (a macro's) builtin, else CTX"
+  [b ctx]
+  (when (map? b)
+    (binding [*near* (if (placed? (:span b)) (:span b) *near*)]
+    (let [ctx (case (:safety b) :unsafe :block :unsafe-generated :builtin ctx)]
+      (doseq [s (:stmts b)]
+        (case (:k s)
+          :expr (walk (:expr s) ctx nil)
+          :let (do (walk (:init s) ctx nil)
+                   (visit-pat (:pattern s) ctx false (:span s))
+                   (walk-block (:else s) ctx))
+          nil))
+      (walk (:expr b) ctx nil)))))
+
+(defn check
+  "check_unsafety over THIR (a body's expression as build's mirror makes it) and its PARAMS' patterns ([{:pat P}]) in the
+  body's context CTX (:safe, :unsafe-fn, or a closure's or inline const's owner's at its expression: :block, :builtin) of
+  EDITION: the operations found, in visiting order"
+  [thir params ctx edition]
+  (binding [*found* (atom []) *level* (lint-level edition)]
+    (doseq [p params] (visit-pat (:pat p) ctx false nil))
+    (walk thir ctx nil)
+    @*found*))
