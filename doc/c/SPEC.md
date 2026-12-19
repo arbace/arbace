@@ -951,7 +951,9 @@ line (the value is 0 of type T); the printer writes the spelling back.
   test/c/run/ldfold-q80.c compares each folded constant, in a function and in a static initializer, with the same
   operation at run time. Until then such a constant was folded in double and rounded to the wide format after. An operand
   with no exact value, a division by zero, a zero result (its sign the double's) and a result past the format's range keep
-  the double's folding (an infinity or a NaN there is the same). The rounding is to nearest whatever `<fenv.h>`'s mode, as
+  the double's folding (an infinity or a NaN there is the same). A constant conditional, `c ? a : b` and GNU's `a ?: b`,
+  keeps its chosen arm's exact value, converted to the result's type as a cast converts it (review 814's M3: until then
+  only the double, so `1 ? 2.0L/3.0L : 0.0L` was 0xaaaaaaaaaaaaa800 and `1 ? 0.1L : 0.2L` 0xccccccccccccd000). The rounding is to nearest whatever `<fenv.h>`'s mode, as
   gcc's folding without `-frounding-math`. This is x86-64's rule on every host; an arm64 C target, whose `long double` is
   binary128, would need the checker's `wide-formats` entry for it made binary128's (113 bits, as `_Float128`'s); none is
   made.

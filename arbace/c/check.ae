@@ -1572,6 +1572,17 @@
     (boolean (and (int-type? t) (not= :bool (:k t)) (or (instance? Double x) (instance? java.math.BigDecimal x))
                   (nil? (fix-val x t false))))))
 
+(defn- cond-arm
+  "A constant conditional's result r (its type t) with the chosen arm's exact value (queue 814, review 814's M3): a wide
+  type's (:ld) as a cast rounds it (`wide-exact`: the arm's own, a double's or an integer's), a decimal type's (:dec) when
+  the arm has t's decimal type; until then only the double (:v) was kept, so `1 ? 2.0L/3.0L : 0.0L` had the double's
+  significand."
+  [r arm]
+  (let [k (:k (unq (:t r)))]
+    (cond-> r
+      (and arm (wide-formats k)) (assoc :ld (wide-exact arm k))
+      (and arm (:dec arm) (= k (:k (unq (:t arm))))) (assoc :dec (:dec arm)))))
+
 (defn- conv-val
   "A constant converted to type `t`."
   [v t]
@@ -2429,9 +2440,11 @@
             ? (if (= 3 n)
                 (let [c (ex (first args)) a (ex (second args)) b (ex (nth args 2)) cv (:v c)
                       t (cond-type a b)]
-                  (emit! (res t :v (when (number? cv) (conv-val (:v (if (zero? cv) b a)) (eval-type t))))))
-                (let [a (ex (first args)) b (ex (second args))]
-                  (emit! (res (cond-type a b) :v (when (number? (:v a)) (if (zero? (:v a)) (:v b) (:v a)))))))
+                  (emit! (cond-arm (res t :v (when (number? cv) (conv-val (:v (if (zero? cv) b a)) (eval-type t))))
+                                   (when (number? cv) (if (zero? cv) b a)))))
+                (let [a (ex (first args)) b (ex (second args)) t (cond-type a b)]
+                  (emit! (cond-arm (res t :v (when (number? (:v a)) (if (zero? (:v a)) (:v b) (:v a))))
+                                   (when (number? (:v a)) (if (zero? (:v a)) b a))))))
             comma (let [rs (mapv ex args) l (peek rs)]
                     ;; cc gives a comma the value of its last operand when that is constant (:av)
                     (emit! (res (decay (unq (:t l))) :v (when (every? #(some? (:v %)) rs) (:v l)) :av (or (:v l) (:av l)))))
