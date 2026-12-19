@@ -1354,9 +1354,16 @@
                            (or (nil? v) (<= -2147483648 v 2147483647)) t-int
                            vf (let [et (unq (:t rv))] (if (int-type? et) (promote et) (enum-type-of [v])))
                            :else (let [[bits signed] (int-bits pt)]
-                                   ;; the previous constant plus one overflowing a 64-bit (or wider) type (gcc: an error)
-                                   (when (and (>= (long bits) 64) (not= (wrap v pt) v)) (err! "overflow in enumeration values"))
-                                   (cond (= (wrap v pt) v) pt signed t-long :else t-ulong)))]
+                                   ;; the previous constant plus one past its type: gcc's build_enumerator (c-decl.cc
+                                   ;; 10506-10530) takes long or unsigned long, else the widest literal type of the same
+                                   ;; signedness (__int128, queue 826's review, p5b); past 128 bits an error (10402)
+                                   (cond (= (wrap v pt) v) pt
+                                         (< (long bits) 64) (if signed t-long t-ulong)
+                                         ;; a type wider than intmax_t: gcc's pedwarn (10437-10456; c23-enum-2)
+                                         (< (long bits) 128) (do (pedwarn! (str "enumerator value outside the range of '"
+                                                                                (if signed "intmax_t" "uintmax_t") "'"))
+                                                                 (if signed {:k :int128} {:k :uint128}))
+                                         :else (do (err! "overflow in enumeration values") pt))))]
               (ann! (str "n " nm " " (if (some? v) v "?")))
               ;; a constant a repeated definition repeats is the same declaration (C23 6.7.3.3)
               (when-not (and redef (not nested-under) (not (.get r :nested-seen)) (let [oc (.get redef :consts)] (and (contains? oc nm) (= (get oc nm) v))))

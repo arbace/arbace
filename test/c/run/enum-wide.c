@@ -5,7 +5,9 @@
    (10175-10176; tree.cc 6634 tree_int_cst_min_precision), and for one wider than int c-common.cc 2343's
    c_common_type_for_size (10205): long or unsigned long up to 64 bits, __int128 or unsigned __int128 up to 128; the
    enumeration's compatible type is that type (10233-10234). The program checks sizeof, _Alignof and the type _Generic finds,
-   then values through the type; it checks itself (abort on a difference), its output flushed first. */
+   then values through the type; it checks itself (abort on a difference), its output flushed first. An implicit value past
+   a 64-bit predecessor's type (the review's p5b): build_enumerator (10506-10530) adds one in the widest literal type of the
+   predecessor's signedness, where ci refused "overflow in enumeration values". */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -22,6 +24,9 @@ enum u65 { U65A = (unsigned __int128)1 << 64 };                /* unsigned preci
 enum u100 { U100A = 0, U100B = (unsigned __int128)1 << 100 };  /* unsigned precision 101 */
 enum s128 { S128A = -((__int128)1 << 126), S128B = 5 };        /* signed precision 127 */
 enum u128 { U128A = ~(unsigned __int128)0 };                   /* unsigned precision 128 */
+enum n1 { N1A = 0x7fffffffffffffff, N1B };                      /* N1B 2^63: unsigned precision 64, unsigned long */
+enum n2 { N2A = 0xffffffffffffffff, N2B };                      /* N2B 2^64: unsigned precision 65 */
+enum n3 { N3A = 0x7fffffffffffffff, N3B, N3C = -1 };            /* signed precision 65 */
 int main(void) {
   printf("sizes %zu %zu %zu %zu %zu %zu %zu %zu\n", sizeof(enum s64), sizeof(enum u64), sizeof(enum s65), sizeof(enum s65n),
          sizeof(enum u65), sizeof(enum u100), sizeof(enum s128), sizeof(enum u128));
@@ -43,6 +48,9 @@ int main(void) {
   { enum u100 b = U100B; EQ((int)(b >> 100), 1); EQ((unsigned long)b, 0); }
   { enum s128 c = S128A; EQ(c < 0, 1); EQ((long)(c >> 120), -64); }
   { enum u128 d = U128A; EQ((unsigned long)(d >> 64), 0xffffffffffffffff); EQ(d + 1 == 0, 1); }
+  { enum n1 a = N1B; IS(a, "ulong"); EQ(N1B == 0x8000000000000000, 1); }
+  { enum n2 a = N2B; IS(a, "u128"); EQ((unsigned long)(N2B >> 64), 1); EQ((unsigned long)N2B, 0); }
+  { enum n3 a = N3B; IS(a, "i128"); EQ(N3B > 0, 1); EQ(N3C < 0, 1); EQ(sizeof(enum n3), 16); }
   printf("enum-wide: %d failing\n", fails);
   fflush(stdout);
   if (fails) abort();
