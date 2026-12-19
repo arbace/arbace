@@ -8,7 +8,8 @@
 # repr/haskell). So src/ holds a copy of every file of arbace_crop_paths that the server's namespaces load (attach_loads over
 # arbace.main, arbace.attach, arbace.attach.server and arbace.attach.CROP, loaded as host_compile loads the embedded ones), and
 # every file of arbace_crop_paths those loads read with `load` (RT.load's ARBACE_LOADED_LOG: repr/rust's parse.ae loads
-# parse/expr, pat and item; queue 790), as RF14a copies the Rust front; each such file must lie under one of the crop's arbace.attach/crop-sources, the key, or the program
+# parse/expr, pat and item; queue 790), and every loaded file under a path no base embeds (arbace.j2g.embed/excluded, less
+# arbace/lang/: repr/java's reader, which only javac's tool embeds; review 791's H1), as RF14a copies the Rust front; each such file must lie under one of the crop's arbace.attach/crop-sources, the key, or the program
 # is refused (a reader's edit then always moves the program's key). The base's namespaces among them (repr/c, repr/scheme,
 # repr/llvm, repr/cpp, repr/python: embedded, keyed by the base) are not copied; the key names the base (CR10-A29, below), so an
 # edit of theirs moves it too. Nothing keyed changes: bin/arbace-go and bin/lib/program.bash are called, not edited. Sourced by
@@ -29,6 +30,8 @@
 #                          checkout's compiled namespaces are not at hand, then c2j, a whole-program j2g run, Go's build; the
 #                          main host's, under bin/heavy-lock), its path printed
 #   attach_path CROP       the store's program at the checkout's key, printed; 1 with the message when the store has none
+#   attach_resources CROP  the files CROP's reader opens as resources (Java's pack), copied into src/ by attach_copy
+#   attach_built CROP DIR  the executables CROP's reader runs, built at their keys (JavaScript's jsi), into DIR/src/ as resources
 #   attach_loads LIST      the namespaces LIST's (a file, one a line) load, required in order on the tools' host as host_compile
 #                          requires the embedded ones (ARBACE_PATH_FIRST, no compiled loader, no image): `STEP NS PATH CROP`,
 #                          one a namespace loaded, PATH its file under the checkout (- when none), CROP the arbace_crop_paths
@@ -41,7 +44,7 @@
 . "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 
 attach_crop_ok() {
-  case $1 in c|mlir|scheme|asm|wasm|llvm|jvm|cpp|python|haskell|ocaml|go|rust) return 0 ;; *) echo "attach: no crop $1 (c, mlir, scheme, asm, wasm, llvm, jvm, cpp, python, haskell, ocaml, go, rust)" >&2; return 2 ;; esac
+  case $1 in c|mlir|scheme|asm|wasm|llvm|jvm|cpp|python|haskell|ocaml|go|rust|java|js) return 0 ;; *) echo "attach: no crop $1 (c, mlir, scheme, asm, wasm, llvm, jvm, cpp, python, haskell, ocaml, go, rust, java, js)" >&2; return 2 ;; esac
 }
 
 attach_key() {
@@ -94,9 +97,10 @@ attach_prog() {
 EOS
 }
 
-# attach_copy CROP DIR: the server's files of arbace_crop_paths copied into DIR/src/, at their paths (see the header)
+# attach_copy CROP DIR: the server's files of arbace_crop_paths and of no base copied into DIR/src/, at their paths (see the
+# header), and its resources
 attach_copy() {
-  local crop=$1 d=$2 t srcs step ns p cp s g sb n=0 m=0 bad=0
+  local crop=$1 d=$2 t srcs ex step ns p cp s g sb n=0 m=0 bad=0
   t=$(mktemp -d "${TMPDIR:-$root/.tmp/tmp}/attach-copy.XXXXXX") || return 1
   printf '%s\n' arbace.main arbace.attach arbace.attach.server "arbace.attach.$crop" > "$t/nss"
   # every file the loads read, namespaces and the files a namespace loads with `load` alike (RT.load's ARBACE_LOADED_LOG:
@@ -105,11 +109,17 @@ attach_copy() {
   ARBACE_LOADED_LOG=$t/loaded attach_loads "$t/nss" > "$t/loads" || { rm -rf "$t"; return 1; }
   srcs=$( (cd "$root" && arbace_tool -e "(require 'arbace.attach) (doseq [p (arbace.attach/crop-sources :$crop)] (println p))") | grep -v '^Reflection\|^Auto-boxing\|recur arg') \
     || { rm -rf "$t"; echo "attach: the sources of $crop not read" >&2; return 1; }
+  # review 791's H1: the paths no base embeds (arbace.j2g.embed/excluded, less arbace/lang/, the runtime compiled with it): a
+  # loaded file there is the program's to carry, as a file of arbace_crop_paths is (repr/java's reader, which javac's tool
+  # embeds and no base does)
+  ex=$( (cd "$root" && arbace_tool -e "(require 'arbace.j2g.embed) (doseq [p arbace.j2g.embed/excluded] (println p))") | grep '^arbace/' | grep -v '^arbace/lang/') \
+    || { rm -rf "$t"; echo "attach: the base's excluded paths (arbace.j2g.embed/excluded) not read" >&2; return 1; }
   while read -r step ns p cp; do
     [ "$step" != NOTLOADED ] || { echo "attach: $crop's server: $ns does not load: $p $cp" >&2; bad=1; continue; }
+    if [ "$cp" = - ] && [ "$p" != - ]; then cp=$(attach_unembedded "$p" "$ex"); fi
     [ "$cp" != - ] || continue
     s=$(while read -r e; do case $p in "$e"|"$e"/*) echo "$e"; break ;; esac; done <<< "$srcs")
-    [ -n "$s" ] || { echo "attach: $crop's server loads $p ($ns, of arbace_crop_paths' $cp), which none of its sources (arbace.attach/crop-sources, the key) holds" >&2; bad=1; continue; }
+    [ -n "$s" ] || { echo "attach: $crop's server loads $p ($ns, of $cp), which none of its sources (arbace.attach/crop-sources, the key) holds: neither the base nor src/ would hold it" >&2; bad=1; continue; }
     mkdir -p "$d/src/${p%/*}" && cp -a "$root/$p" "$d/src/$p" || bad=1
     n=$((n + 1))
   done < "$t/loads"
@@ -119,15 +129,65 @@ attach_copy() {
     p=$sb.ae
     [[ $p == arbace/* && -f $root/$p && ! -e $d/src/$p ]] || continue
     cp=-; for g in "${arbace_crop_paths[@]}"; do [[ $p == $g ]] && { cp=$g; break; }; done
+    [ "$cp" != - ] || cp=$(attach_unembedded "$p" "$ex")
     [ "$cp" != - ] || continue
     s=$(while read -r e; do case $p in "$e"|"$e"/*) echo "$e"; break ;; esac; done <<< "$srcs")
-    [ -n "$s" ] || { echo "attach: $crop's server loads the file $p (of arbace_crop_paths' $cp), which none of its sources (arbace.attach/crop-sources, the key) holds" >&2; bad=1; continue; }
+    [ -n "$s" ] || { echo "attach: $crop's server loads the file $p (of $cp), which none of its sources (arbace.attach/crop-sources, the key) holds" >&2; bad=1; continue; }
     mkdir -p "$d/src/${p%/*}" && cp -a "$root/$p" "$d/src/$p" || bad=1
     m=$((m + 1))
   done < <(LC_ALL=C sort -u "$t/loaded")
+  # the data its reader opens as a resource (attach_resources), copied into src/, which the build embeds (a compiled program
+  # runs with no ARBACE_PATH, CR10-A30), each under the crop's sources (queue 791)
+  local r=0
+  for p in $(attach_resources "$crop"); do
+    s=$(while read -r e; do case $p in "$e"|"$e"/*) echo "$e"; break ;; esac; done <<< "$srcs")
+    [ -n "$s" ] && [ -f "$root/$p" ] || { echo "attach: $crop's resource $p is not a file under its sources (arbace.attach/crop-sources, the key)" >&2; bad=1; continue; }
+    mkdir -p "$d/src/${p%/*}" && cp -a "$root/$p" "$d/src/$p" || bad=1
+    r=$((r + 1))
+  done
   rm -rf "$t"
+  # the executables its reader runs, built at their keys (attach_built: JavaScript's jsi, queue 792)
+  local x=0
+  if [ $bad = 0 ]; then x=$(attach_built "$crop" "$d") || bad=1; fi
   [ $bad = 0 ] || { echo "attach: the program of $crop refused (CR10-A28 (a))" >&2; return 1; }
-  echo "attach: $crop's program: $n files of arbace_crop_paths copied into src/$( [ $m = 0 ] || echo ", and $m files they load")" >&2
+  echo "attach: $crop's program: $n files of arbace_crop_paths or of no base copied into src/$( [ $m = 0 ] || echo ", and $m files they load")$( [ $r = 0 ] || echo ", and $r resource files")$( [ "${x:-0}" = 0 ] || echo ", and $x executables its reader runs")" >&2
+}
+
+# attach_built CROP DIR: the executables CROP's reader runs, which no base embeds and the checkout builds (queue 792, CR10-JS2),
+# copied into DIR/src/ as resources with their records; prints how many. JavaScript's: jsi, built at its key by the crop's own
+# light build (bin/lib/repr-js/build.bash's jsi_build: nothing when its key is unchanged), as src/arbace/attach/js/jsi, and
+# src/arbace/attach/js/jsi.edn {:key JSI-KEY :sha256 ITS-SHA-256}, which arbace.attach.js/locate checks before it runs it (the
+# key the checkout's, the crop's sources holding jsi's forms, so the program's key moves with them)
+attach_built() {
+  case $1 in
+    js) local k e s
+        ( . "$root/bin/lib/repr-js/corpora.bash" && . "$root/bin/lib/repr-js/build.bash" && JSI_EXE= jsi_build ) >&2 \
+          || { echo "attach: js's jsi not built (bin/repr-js build)" >&2; return 1; }
+        k=$(. "$root/bin/lib/repr-js/corpora.bash" && . "$root/bin/lib/repr-js/build.bash" && jsi_key) || return 1
+        e=$root/.tmp/repr-js/jsi/jsi
+        [ -x "$e" ] && [ "$(cat "$root/.tmp/repr-js/jsi/key" 2>/dev/null)" = "$k" ] \
+          || { echo "attach: js's jsi $e is not at the checkout's jsi key $k (bin/repr-js build)" >&2; return 1; }
+        mkdir -p "$2/src/arbace/attach/js" && cp "$e" "$2/src/arbace/attach/js/jsi" || return 1
+        s=$(sha256sum < "$2/src/arbace/attach/js/jsi" | cut -c1-64)
+        printf '{:key "%s" :sha256 "%s"}\n' "$k" "$s" > "$2/src/arbace/attach/js/jsi.edn"
+        echo 1 ;;
+    *) echo 0 ;;
+  esac
+}
+
+# attach_unembedded PATH EXCLUDED: "no base's PREFIX" when PATH lies under one of EXCLUDED's prefixes (one a line, the paths
+# arbace.j2g.embed leaves out of every base), else - (review 791's H1)
+attach_unembedded() {
+  local e
+  while read -r e; do [ -n "$e" ] && [[ $1 == "$e"* ]] && { echo "no base's $e"; return 0; }; done <<< "$2"
+  echo -
+}
+
+# attach_resources CROP: the files CROP's reader opens as resources (RT's baseLoader), one a line, under the checkout: Java's,
+# the java.base pack repr/java's read without javac takes its platform from (arbace.repr.java.platform's pack-resource; no
+# executable embeds it, bin/lib/version.bash's jdk/platform/ note)
+attach_resources() {
+  case $1 in java) echo jdk/platform/java.base.decls ;; esac
 }
 
 attach_loads() {

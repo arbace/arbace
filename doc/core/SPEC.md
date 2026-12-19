@@ -4442,6 +4442,403 @@ refused, where b136791a0's judge took it for the same). Its `.ae` writer
     test/core/attach-corpora.edn, measured from their pins.
   - The corpora in mode `:lines`.
 
+#### Java (repr/java's read without javac, queue 791)
+
+- **The entry** (CR10-J1): `bin/repr-java read --no-javac` runs `arbace.repr.java/convert-units-nojavac` (the native parser,
+  the native model's registry, each unit converted with the native provider's answers, JFS111 (b), "As built: JN9e") and
+  `arbace.repr.java/write-output`; attach java calls the same two, unchanged, on stage 0. A unit whose read needs javac's
+  answers falls back to javac's tool there, which this host has not (building it is the main host's): on stage 0 the fallback
+  is a failure naming its reason (`:javac-needed`), as the shipped program's read gives it (JN10 part 3, JFS132 (a)).
+  - The platform is the pack alone, `jdk/platform/java.base.decls` (`pf/default-platform` with no REPR_JAVA_PLATFORM, JFS131
+    (b)): java.base's declarations. This host has no `.tmp/repr-java-platform` (javac's tool makes it), so a read naming a
+    type of another module fails, by name (CR10-J6).
+  - Nothing of repr/java changed. `cv/line-numbers` (a global atom) is set for the read and restored after; `rj/*full*` and
+    `cv/*parameters*` are bound.
+  - **Proof:** `read-local` of test/repr/java/java's 26 files (2026-12-19): 23 converted, 3 needing javac (BindingField,
+    BindingField2: "a conditional's binding hiding a field, a local or a static import"; BindingImport: "a conditional's arm
+    calling with its binding"), as test/repr/java/nojavac-check-known.edn's samples' 3 fallbacks. Each converted file's forms
+    are javac's (test/repr/java/expected/java's, read back) and `bin/repr-java read --no-javac`'s output byte for byte apart
+    from line 1's origin header; mode `:full`'s print gives each Java file byte for byte (23).
+- **The verbs** (`arbace.attach.java`):
+  - `:read` reads a source set: `{:root :paths :module :full :line-numbers :parameters}`.
+    - `:root` is javac's source path (`-sourcepath`), `:paths` the files read, relative to it (CR10-J2). Names are per package
+      (repr/java's naming over the units read), so a read keeps a package whole: jdk26u's package, a test's files.
+    - `:module "java.base"` reads the files as a patch of java.base (`--patch-module java.base=DIR -implicit:none
+      --enable-preview -source 26`, read-jdk's options), copied into a temporary directory of its own; no other module (the
+      pack holds java.base alone).
+    - `:full` is mode `:full` (the original text recorded, `:java/file`, `:java/at`), `:line-numbers` repr/java's
+      `--line-numbers` (`:java/line`), `:parameters` javac's `-parameters`.
+  - Its value is `{:forms [(java/file PATH {:radix [TOKEN ...] :origin REL} FORM ...) ...]}` (CR10-J3): each written file's
+    forms read back (`arbace.repr.java.print/read-all`), PATH the written file's (`sample/Shape.ae`, the package's namespace
+    file `sample.ae` with no `:origin`), `:radix` the source's literal tokens the forms do not keep (`0x7f`, which read back is
+    127: the printer's `radix-map`), `:origin` the Java file.
+  - A throw: a read the reader does not convert (`{:class :reader :files {REL REASON}}`, the reasons counted and sorted,
+    java-check's "no javac:" form): "attach java: javac's tool needed: REASON N; ..." when each reason is repr/java's call for
+    javac (a decline, a lean on javac's choice), "attach java: the reader failed: ..." with `:crash true` when one is an
+    exception (since review 791's M2, below); or a request refused before any read (`{:class :request}`): a key `:read` does
+    not take, a `:root` that is not a directory, `:paths` not a non-empty vector of strings, a path twice, a path out of
+    `:root` (absolute, or its first segment `..`; `..Q.java` under `:root` is read, 790's L4), a path that is not a `.java`
+    file there, a `:module` other than java.base; since review 791's L1 also a boolean key not a boolean, a `:root` not
+    absolute, a path twice once normalized, a link out of `:root`, a module-info.java.
+  - `:print {:forms FORMS}` gives the Java files, `[[PATH TEXT] ...]`, repr/java's printer (`print-units`, bin/repr-java
+    print's layout) of the value with its maps sorted, which is not bin/repr-java print of the forms as written where a file
+    is not in mode `:full`: there annotations, and an annotation's elements, print in their names' order (review 791, L2): each
+    file form's unit rebuilt (package, imports, mode `:full`'s record from the in-ns's metadata, `:radix`), its maps sorted
+    first (`sorted-forms`): the Java forms hold a declaration's annotations, and an annotation's elements, in maps, which the
+    printer writes in the map's order, and CR6's decoding keeps its own. Found by sample 2's print: the attached value printed
+    `@Target(...) @Retention(...)` where the one in process printed `@Retention(...) @Target(...)`. Mode `:full`'s record is
+    hashed with maps sorted (arbace.repr.java.full/canon!), so its text is the original's either way.
+- **CR10-A15 (a):** the judge's `.ae` text is each file form printed with its metadata, one form a line, after `java-sorted`
+  (haskell-sorted's walk).
+- **The samples** (`attach check`'s Java rows, every one passing, 24 rows): test/repr/java/java's
+  - Features, Shape, Circle and Square in mode `:full` (sample 1: doubles, longs, strings, keywords and metadata, so the
+    judge's controls change it each of their 6 ways, each refused) and without;
+  - the 23 files read without javac (`java javac's forms`: each file's forms equal javac's, test/repr/java/expected/java's
+    read back, 23 in process, 23 attached; sample.ae set apart: javac's loads BindingField, BindingField2 and BindingImport
+    too);
+  - Features with `:line-numbers` and with `:parameters`;
+  - jdk26u's jdk/internal/access/foreign (MappedMemoryUtilsProxy.java, UnmapperProxy.java) with `:module "java.base"`, mode
+    `:full`, from the tree at the pin (`java tree`);
+  - BindingField.java, thrown both ways by its reason;
+  - refused both ways before any read: no file, a directory, a path out of `:root`, a `:root` not there, a file not there,
+    `:module "java.desktop"`, `:pathz`; and read, `p/..Q.java` under a root of crop-prepare's.
+
+  The rows: 15 samples the same both ways; `java print` (7 printed both ways the same, the `:full` ones the original text);
+  `java printed back` (2); `java garbled-forms`; `java judge controls` (6 of 6); `java canon-removed` (7 of 15 refused);
+  `java request keys` (each key above both ways, each clause failing when its sample gave no value); `java javac's forms`;
+  `java tree`; `java thrown records` (below). core-attach's inputs gain repr/java's sources, the pack, the samples and javac's
+  forms of them, and the corpora's records (check-nread.edn, sources.edn, ref-jdk26.edn, attach-pack-only.edn); its pins
+  jdk/javac/platform.sha256 (jdk26u's commit, the tree the corpora read).
+- **The corpora** (`bin/core-kernel attach corpus java java:CORPUS[@ROOT],... MODE`, stage 0, GOMAXPROCS=4; ROOT a jdk26u
+  tree, by default the store's at jdk/javac/platform.sha256's commit, its `.verified` stamp naming it; CR10-J4):
+  - jdk26u-java.base: src/java.base/share/classes, one read a package (190), `:module "java.base"`, as read-jdk reads it;
+    3088 files, 1157230 lines.
+  - java-tests: test/java/check-nread.edn's 3323 tests, each its files as test/java/sources.edn renames them (`package ID;`
+    before an unnamed file), written under the checkout's .tmp/attach-check/java-tests/ID, `:line-numbers`, and
+    `:parameters` where test/java/ref-jdk26.edn's javac options have it; 3639 files, 525773 lines.
+  - Refused before any read: a selection whose count, newline count or digest is not test/core/attach-corpora.edn's, a tree
+    not there. The rows were measured from the store's tree (git HEAD baf63fbe..., tree 6620560f..., status clean, as
+    bin/lib/jdk26u.bash pins them) and confirmed by find, sort and sha256sum.
+
+| corpus | when (UTC) | reads | the same both ways | thrown | in process | attached (the server's reader) | peak: server, client |
+|---|---|---:|---:|---:|---|---|---|
+| java-tests, every 10th | 04:46:55-04:49:12 | 333 | 302 | 31 (each its record's) | 52.7 s, 6.3 a second | 57.6 s, 5.8 a second (52.5 s) | 2854, 2921 MiB |
+| jdk26u-java.base, every 10th package | 04:49:15-04:50:57 | 19 (321 files) | 19 | 0 | 36.8 s | 40.5 s (36.1 s) | 1835, 1972 MiB |
+| jdk26u-java.base, whole, in process | 04:51:09-05:02:12 | 190 (3088 files) | | 0 | 657.0 s, 4.7 files a second | | 5929 MiB |
+| java-tests, whole, in process, in four parts | 04:21:02-04:43:08 | 3323 | | 312 (each its record's) | 469.0 s (117.5, 132.4, 115.9, 103.2) | | 5408-5725 MiB |
+
+  Attached costs about 10% over in process (Rust's mode `:full`, every token's position encoded, 1.8 times).
+  - **javac's forms of the tests** (05:05:21-05:05:57): test/java/forms holds javac's forms of 428 tests (880 files, java-check
+    `--forms`, the javac-attributed read). The read here gives 864 of them equal, read back both; the 16 others are the 8
+    tests whose read needs javac, each a check-nread fallback. So no file is read here to forms other than javac's, on the
+    samples or the tests: a read without javac either equals javac's or throws by reason (repr/java's own invariant,
+    nojavac-check's). Were one to differ, the judge would class it as repr/java's defect, not the crop's: nojavac-check refuses
+    it (the "native = javac" check), and a package's namespace file differing only by the loads of the files that throw (as
+    sample.ae) is that throw's consequence.
+  - **Thrown reads, by name** (CR10-J6): `thrown-records`' java-tests are check-nread's 39 fallbacks, the reasons sorted, and
+    test/java/attach-pack-only.edn's 274 tests, each a class with its evidence, their messages over check-nread's:
+    - `:pack` (273): the test names a package of a jdk26u module other than java.base (an import or a qualified name, comments
+      and strings left out), the module and packages recorded. By tests (a test may name several modules): java.management 72,
+      java.logging 37, jdk.compiler 35, java.rmi 19, java.security.jgss 16, java.xml 15, ... (corrected by review 791's L4:
+      the figures first given here, java.management 100 and the rest, counted packages). No test read to forms names one.
+    - `:reason` (1): t04829 (AccessControlTest), recorded "failed :types/operator: ... no type BiFunction 1", throws here
+      "arbace.lang.ExceptionInfo at arbace.repr.java.decls$type_of_tree.invoke 1": the same throw (type-of-tree's "no type"),
+      raised outside a converter frame (decls' import scope) where check-nread's run had the platform's 68 modules. The
+      files' order is not the cause (sources.edn's order gives the same).
+    - The bound is 312 (38 fallbacks as recorded, 1 `:reason`, 273 `:pack`), jdk26u-java.base's 0. The 312 read again
+      as a list (05:19:29): each its record's, no `UNRECORDED`.
+  - **Memory** (CR10-J7): repr/java's read without javac keeps about 2 MiB a read in a process. A probe of
+    `convert-units-nojavac` alone, the first 200 tests read twice: 762, 969, 1172, 1376 MiB every 100 reads after a GC; the
+    parser alone stays at 730 MiB. The whole java-tests list in one process ran out of memory at 6.3 GB in use (GOMEMLIMIT
+    6GiB, `ulimit -v` 8 GiB) at its 2347th test (04:10:41), so the whole runs here were in four parts. Clearing repr/java's
+    process-wide maps keyed by a run (decls' member-clones, expr's array-clones, sig-poly-cache and op-cache, resolve's
+    nregistries) after each read changed nothing (2409 against 2450 MiB after 800 reads), so attach java does not; the cause
+    is not found.
+- **The controls (2026-12-19 UTC):**
+  - A server that drops `:full`, `:line-numbers`, `:parameters` and `:module` (an ARBACE_PATH overlay of server.ae, Java's
+    rows, 05:06:12-05:06:43): samples 1, 4, 5, 6 and 13 fail ("metadata on one side only", "map sizes", "count 35 against
+    33", "kind :vector against :map"), and so do `java printed back` and `java request keys`.
+  - The trees, each refused before any read, status 1 (a copy of java.base's share/classes, 05:06:57-05:07:06): one line added
+    to java/lang/Void.java (1157231 lines), one byte changed (the digest), a tree not there; the copy as it is lists 190
+    items, status 0.
+  - A list of three (05:07:15): BindingField.java's read under t99999 ("no recorded failure") and under t05172 ("the
+    record's message is ..."), each `UNRECORDED`, and one read to forms; status 1. The durable control is the row `java
+    thrown records`, the same run: with Java's entry taken out of `thrown-records` (an overlay of check.ae) the row fails.
+  - Print, found first: sample 2's attached print differed from the one in process by annotation order (above), fixed by
+    `sorted-forms`.
+- **The program** (`attach program java DIR`): 5 files of `arbace_crop_paths` (the attach layer and the kernel); repr/java was
+  not among them (it is no crop path). *Wrong, corrected by review 791's H1 (below):* this said "the build compiles it from the
+  checkout"; `--build-program` compiles with `ARBACE_PATH=$ssrc:$src` (bin/arbace-go), no checkout, and no base embeds
+  repr/java (arbace.j2g.embed/excluded), so the program could not load its reader. And the pack: a
+  compiled program runs with no ARBACE_PATH (CR10-A30), and no executable embeds jdk/platform/ (bin/lib/version.bash), so
+  `attach_copy` now copies `attach_resources`' files into src/, which the build embeds (`--resources`): Java's pack.
+  - Failing first: stage 0 with ARBACE_PATH src/ and the checkout's arbace/ alone (a stand-in for the compiled program's
+    embedded code without the pack): "repr/java: no platform: REPR_JAVA_PLATFORM unset and no pack
+    jdk/platform/java.base.decls" (05:10:36); with the pack copied, 5 forms (05:11:05).
+  - No other crop moves: `attach program CROP DIR` for the 13 others, at HEAD's tree and after (05:11:15-05:14:39), give
+    src/ with the same file lists; the files that differ are arbace/attach.ae and arbace/attach/server.ae (this task's, in
+    every crop's program) and attachexe/main.ae's `(def key ...)` line.
+- **The key** (CR10-J8): crop-sources' `:java` is arbace/repr/java.ae, arbace/repr/java/ (the reader, the converter and
+  printer, and javac's half, which the read without javac loads when it can), arbace/attach/java.ae and the pack, with
+  `server-sources`. An edit moves it at repr/java/print.ae, decls.ae, repr/java.ae, attach/java.ae, the pack and server.ae;
+  it stays at attach-pack-only.edn, check-nread.edn and expected/java's Shape.ae (records the judge reads, not the reader).
+  `arbace.attach key java` at this tree: aa4f2afaeb150de2dc707ce054614831310618f4b6e24e5b370ed2eb90db959c.
+- **The whole check** (`attach check`, 05:14:48-05:18:36 UTC): 228 judged, 0 failed (Java's 24 rows). `attach embedded`
+  (05:20:20-05:21:25): PASS, 226 embedded namespaces, none a crop path.
+- **Fixed (review 791):** one H, three M and four L (2026-12-19, stage 0, 4 cores; logs in the worktree's .tmp/791r/). Each
+  control failed first, at 394a35afa (its java.ae and check.ae as an ARBACE_PATH overlay, or its tree).
+  - **H1, the program had no repr/java.** `attach_copy` carries every loaded file under a path no base embeds
+    (arbace.j2g.embed/excluded, less arbace/lang/, the runtime), as a file of `arbace_crop_paths`: it must lie under the
+    crop's sources, or the program is refused by name ("which none of its sources holds: neither the base nor src/ would hold
+    it"). Generic, for any crop.
+    - Stand-ins with ARBACE_PATH src/ alone (ARBACE_PATH_FIRST, ARBACE_ROOT the checkout, no checkout on the path; 06:04-06:05):
+      Java's program at 394a35afa fails, "Could not locate arbace/repr/java__init.class, arbace/repr/java.ae ..."; after, it
+      reads Features, Shape, Circle and Square, 5 forms. Rust's reads shapes.rs, 16 forms, before and after.
+    - The refusal: a tree whose crop-sources `:java` lacks repr/java's two entries refuses `attach program java`, status 1,
+      naming each of repr/java's 24 namespaces.
+    - Each crop's src/ before (394a35afa's tree) and after (06:00:18-06:04:01): c 7, mlir 108, scheme 7, asm 17, wasm 14,
+      llvm 7, jvm 12, cpp 7, python 7, haskell 27, ocaml 18, go 7, rust 21 files, each list the same; the files that differ
+      are arbace/attach.ae and arbace/attach/server.ae (this review's, in every program) and attachexe/main.ae's `(def key
+      ...)` line. Java's 8 become 32: repr/java.ae and the 23 files of arbace/repr/java/ its server loads. No other crop's
+      server loads a file no base embeds outside `arbace_crop_paths`.
+    - Whether the no-javac path compiles into a program without javac's classes: its 24 namespaces load on stage 0, which has
+      no javac class; repr/java's read closure names none (bin/repr-java closure-check, an essential gate step, passing);
+      javac's half (javac-read, javac-tree, javac-model) loads only when `Class/forName` finds javac's JCTree
+      (javac-hook/try-load-javac-half!). That c2j and j2g compile the 24 is the main host's build to show.
+  - **M1, the platform pinned** (CR10-J9).
+    - arbace.attach.java reads against the pack alone: REPR_JAVA_PLATFORM or REPR_JAVA_PACK in its environment (which
+      `default-platform` would follow) refuses each read in process and the server's start, by name, before its hello (the
+      verbs' `:start`; the client's start failure now carries the server's last "attach CROP: ..." line of stderr). Each
+      variable set, in process and attached: "attach java: the platform is the java.base pack alone (jdk/platform/java.base.decls,
+      CR10-J9); REPR_JAVA_PLATFORM=... in the environment would choose another: refused", status 1.
+    - test/java/attach-pack-only.edn names its platform (`:platform`: the pack, its SHA-256, its modules), and
+      `java-pack-record` refuses the record before a run when the checkout's pack differs from it or from
+      jdk/platform/provenance.edn, when its modules differ, or when a `:pack` row names a module the pack holds (three
+      changed copies, each refused).
+    - Java's records are exact (`exact-records`): a read under a recorded id that gives forms fails by name, `PASSES NOW`.
+      The control (main's): the record's 72 java.management tests with java.management linked into a platform (the
+      reviewer's). At 394a35afa, 58 read to forms and passed silently; with the pin, the run is refused at the server's start;
+      with the pin taken out (an overlay), 58 `PASSES NOW`, status 1.
+  - **M2, messages without generated names, and a reader's failure apart.** A reason's generated class-name parts (`__N`)
+    are left out (`plain-reason`), and `thrown-message` says "the reader failed" (`:crash true`) when a reason is an exception
+    ("failed FRAME: ...", "CLASS at FRAME", the native parser's). A file with a byte order mark (crop-prepare's p/Bom.java):
+    at 394a35afa "...$iter__15579__15583$fn__15584$fn__15585.invoke 1" against "...$iter__13207__13211$fn__13212$fn__13213...",
+    judged not the same; now "attach java: the reader failed: java.lang.IllegalArgumentException at
+    arbace.repr.java.convert$convert_unit$iter$fn$fn.invoke 1" both ways (row `java reader failures`). The record's
+    messages follow: 226 of the 274 rows and check-nread's 16 "failed" fallbacks are "the reader failed"; a crash under a
+    recorded id still fails by name unless its message is the row's.
+  - **M3, the attached server restarted.** `corpus` restarts the server between two reads after N completed reads
+    (ARBACE_ATTACH_RECYCLE=N for any crop, 0 never; Java's default 100, each crop's below, "Restarting a server"), reported
+    ("N restarted"). A read that kills its
+    server stays that read's failure: a read that exhausts memory on purpose (an overlay of java.ae, mode attached, N 2)
+    fails by name, "FAIL java-tests/t03209: attachment: ... the server died during request 2 (read) (exit status 2)", and
+    the next reads go to a fresh server, each judged. The in-process side is not restarted: a whole run in process still
+    goes in parts (after-tag item 30).
+  - **L1:** the five refusals above (samples 16 to 20 of `attach check`, each read at 394a35afa: forms 2, 2, 2, 2, 1).
+    module-info.java is refused (read-jdk reads none).
+  - **L2:** `:print`'s docstring and this section say what it prints (above).
+  - **L3:** row `java unit-of`: `unit-of` of `file-form`'s form against `arbace.repr.java.print/unit` of the written text, on
+    the samples' 29 written files (5 in mode `:full`, 24 without), each equal.
+  - **L4:** the per-module figures (above).
+  - After them (2026-12-19 UTC): `attach check` 236 judged, 0 failed (06:06:07-06:10:08; Java's 32 rows: 21 samples, `java
+    thrown records`, `java reader failures`, `java unit-of` among them); `attach embedded` PASS (06:15:23-06:16:22); every
+    10th both ways: java-tests (06:11:30-06:13:40) 333 reads, 302 the same, 31 thrown, each its record's, in process 44.3 s,
+    attached 49.9 s, 3 restarts, the server's peak 1822 MiB (2854 MiB before, unrestarted); jdk26u-java.base (to 06:15:08)
+    19 the same, 0 thrown, in process 32.0 s, attached 35.1 s. `arbace.attach key java`:
+    ff71eb499451685929ded363c32f436b9a6dc4fe8ef93b8596df8c4a937fc819. fast5 passes.
+- **Owed, the main host's:**
+  - `bin/heavy-lock bin/core-kernel attach build java`, and `attach check` and the corpora against it
+    (`ARBACE_ATTACH_JAVA=$(bin/core-kernel attach path java)`): the pack embedded from src/ is this task's reading of
+    `--resources`, unproved by a build.
+  - The javac-attributed read (CR10-J1 (b)): `:read` on javac's tool executable, its fallbacks javac's, against check-read.edn.
+  - The platform's other modules (`.tmp/repr-java-platform`, javac's tool's): then the 273 `:pack` tests read, and their record
+    retired.
+  - The whole corpora both ways: `bin/core-kernel attach corpus java java:java-tests both 1` and `java:jdk26u-java.base both
+    1` (here about 16 and 23 minutes, from the parts and the whole in process), with memory for repr/java's 2 MiB a read
+    (CR10-J7) or the list in parts.
+  - CR10-J7's cause, in repr/java.
+
+#### JavaScript (repr/js, jsi's read, queue 792)
+
+- **The entry** (CR10-JS1): `bin/repr-js read` runs jsi (`jsi dump`, the front end go/arbace/js: ECMA-262's lexer, parser and
+  early errors, TypeScript's too) and `arbace.repr.js ae` (the dump read, written as `.ae` text, `ae-text`); attach js runs the
+  same two, unchanged: jsi as bin/repr-js read runs it (its goal option, `--lines` unless mode `:full`), its dump read by
+  `arbace.repr.js/read-dump`, written by `ae-text`, and that text read back (`read-ae`): the value is the `.ae` text
+  bin/repr-js read writes, as Arbace's reader reads it (CR10-A15 (a)). Nothing of repr/js or jsi changed.
+- **What the read needs** (CR10-JS2): **jsi's built executable, and stage 0.** jsi is not in stage 0 nor in any base: its Go
+  forms are built by Go's toolchain into an executable of their own (`bin/repr-js build`, the crop's light build: about 40 s
+  and 1 GB cold, kept by `jsi_key`, the SHA-256 of its forms and Go's VERSION). arbace.repr.js (and arbace.repr.js.print) run
+  on stage 0; no base embeds them (arbace.j2g.embed/excluded). The server finds jsi once, at its start (`locate`):
+  - a compiled program's: the resources `arbace/attach/js/jsi` and `arbace/attach/js/jsi.edn` (`{:key JSI-KEY :sha256 S}`),
+    extracted into a directory of the server's own (`attach-js-PID-jsi-*`, removed when a later server finds its process
+    gone), its bytes checked against `:sha256`; on a checkout (no build key) its `:key` against the checkout's `jsi_key` too;
+  - else the checkout's `.tmp/repr-js/jsi/jsi`, whose key file must name the checkout's `jsi_key` (computed by
+    bin/lib/repr-js/build.bash, as bin/repr-js build keys it) before and after its bytes are read, copied into a directory
+    of the server's own as a program's is, and run from there, its SHA-256 in `locate`'s value (review 792's L2: before, the
+    server ran the checkout's path, which jsi_build's `mv -f` replaces under it);
+  - else the read and the server's start are refused, by name ("no jsi at ... (bin/repr-js build)", "is at key K, the
+    checkout's jsi key is K2"). `bin/core-kernel attach check` and `attach corpus js` build jsi first (`jsi_build`, nothing
+    when current).
+  jsi runs with an empty environment, stdin /dev/null, its stdout read on a daemon thread of its own (not the agent pool, which
+  kept a probe's process alive 60 s past its end), killed past 300 s.
+- **What the compiled program must carry:** src/ with the attach layer, `arbace/attach/js.ae`, `arbace/repr/js.ae` and
+  `arbace/repr/js/print.ae` (no base embeds repr/js: 791's rule, `attach_unembedded`), and jsi at the checkout's key as a
+  resource with its record (`attach_built`, new in bin/lib/attach/program.bash: jsi built by `jsi_build`, copied into
+  `src/arbace/attach/js/`, its SHA-256 and key written beside). `attach program js DIR` gives 11 files (program.edn, 10 in
+  src/, jsi among them, 11 MB); every other crop's set is unchanged (c 7, mlir 108, scheme 7, asm 17, wasm 14, llvm 7, jvm 12,
+  cpp 7, python 7, haskell 27, ocaml 18, go 7, rust 21, java 32, as after 791). crop-sources (the key): repr/js, attach/js.ae,
+  jsi's Go forms (go/arbace/js, go/arbace/jsi) and its key's scripts (bin/lib/repr-js/build.bash, corpora.bash), so an edit of
+  jsi's forms moves the program's key as it moves jsi's.
+- **The src/-only stand-in** (ARBACE_PATH DIR/src alone, ARBACE_PATH_FIRST=1, ARBACE_ROOT the checkout, from DIR): jsi found
+  as the program's (`:from :program`), arbace.repr.js loaded from src/, four reads (mode `:full`, `:strict`, `:ts`, a
+  rejection) the same in process and attached, templates.js printed back byte for byte. Its controls: src/ without
+  `arbace/repr/js/print.ae` does not load (FileNotFoundException); jsi with one byte changed is refused ("has SHA-256 ...,
+  not its record's"); jsi.edn at another key is refused on a checkout ("is at key 11ba..., the checkout's jsi key is
+  00ba..."; *the control failed first*: `locate` read `@(requiring-resolve 'arbace.attach/build-key)`, the atom, always true,
+  and took the stand-in for a program; now `@@`), and accepted under `attachexe.main` (a program trusts its record, its
+  key the program's).
+- **The verbs** (`arbace.attach.js`):
+  - `:read` reads one file (CR10-JS3): `{:root :path :goal :full}`, `:path` relative to `:root` (absolute), `:goal` jsi's goal
+    (`:script` by default, `:strict`, `:module`, `:ts`, `:dts`: bin/repr-js read's options), `:full` mode `:full` (the
+    positions and the layer, every token's text, in the metadata).
+  - Its value `{:forms [PROGRAM]}`, the `js/Program` read back, or `{:error (js/error CONSTRUCTOR MESSAGE :pos [START END])}`,
+    jsi's rejection (a SyntaxError of the grammar or an early error; a TypeScript code), a value. With `:full`, the crop's
+    round-trip checks run on the read (review 792's L1; arbace.repr.js's `round-trip-checks`, the `.ae` text's read-back
+    shared): the layer woven, its text the file's byte for byte, the `.ae` text read back the same forms with their
+    metadata; a failure is `:misread` in the value (`"full: the :full print differs from the original"`), which the corpus
+    counts apart and never judges the same.
+  - A throw (CR10-JS5): a request refused before any read (`{:class :request}`): a key `:read` does not take, `:full` not a
+    boolean, a goal not jsi's, a `:root` not absolute or not a directory, a `:path` not a string, empty, absolute, with a first
+    segment `..`, not a file under `:root`, or whose real path leads out of it (a link); a read that fails otherwise
+    (`{:class :reader :crash true}`, "attach js: the reader failed: ...": jsi's exit and its first line on stderr, a dump that
+    does not read, a dump that is no program, jsi past its deadline), never a value. One file a request: "a file twice once
+    normalized" does not arise.
+  - `:print {:forms [PROGRAM]}` is the program's text: mode `:full`'s layer (the original, byte for byte) when the program has
+    one, else mode `:lines`' layout (bin/repr-js print and print --full).
+  - The environment (CR10-JS4): JSI_EXE (which bin/repr-js read follows) refuses the read and the server's start, by name.
+- **CR10-A15 (a):** the judge's `.ae` text is `ae-text` of `js-sorted`'s value (haskell-sorted's walk), with the metadata when
+  the program has a layer. JavaScript's forms hold no map CR6 reorders (their maps are the metadata's, {:pos} and {:pos
+  :tokens}), so the generic canon-removed control has nothing to see (0 of 24 samples); `js canon-removed` changes sample 1's
+  metadata's order itself: judged the same, and with js-sorted undone refused (the `.ae` texts differ).
+- **The samples** (`attach check`'s JS rows, 40, every one passing): test/js's templates.js in mode `:full` and `:lines`
+  (sample 1: doubles, strings, keywords and metadata: 5 of the 6 mutations apply, no long in the forms), classes.js in
+  `:strict`, await-using-in-case.js as a module (an error form: a using declaration in a case clause), web/tiny/main.ts in
+  `:ts`, dt.d.ts in `:dts`; crop-prepare's files under .tmp/attach-check/js: a grammar error, an early error (a redeclared
+  let), a module's import in the script goal and as a module, a lone surrogate (`'\uD800'`: its string carried both ways, and
+  printed back), a Latin-1 file (jsi: "invalid UTF-8 in the source text", an error form both ways), `..x.js`, a with
+  statement (forms in the script goal, rejected in `:strict`), a type annotation (forms in `:ts`, rejected as a script); and
+  the eleven refusals. Rows: `js print` (10 printed both ways the same, mode `:full`'s byte for byte), `js printed back`,
+  `js garbled-forms`, `js judge controls`, `js request keys`, `js reader failures` (jsi stood in for by scripts, in process:
+  a panic, a cut dump, a dump not a program, each thrown with `:crash`; a program with an empty layer, `:misread`),
+  `js environment` (a server started with JSI_EXE refused at its start, the client's message carrying the server's line),
+  `js jsi` (the checkout's jsi at its key, run from a copy of the server's own with the checkout's bytes; the checkout's key
+  made another, refused), `js canon-removed`, `js lines round trip` (the attached `:lines` value printed and
+  read again, the same forms: the crop's own round trip), `js front matter` (block lists, flow lists over lines, a negative's
+  block and flow map, as the crop's lister reads them), `js error records` (below: .tmp/attach-check/js-t262, written afresh,
+  with a fixtures' record of its own: a parse negative rejected, two recorded fixtures rejected with their messages, a valid
+  file, all passing; rejected and UNRECORDED ERROR: a runtime negative, a resolution negative, a test with none, a fixture
+  whose importer is a parse negative; ACCEPTED NEGATIVE: a parse negative read to forms; PASSES NOW: a recorded fixture that
+  reads; UNRECORDED, thrown: a file not there).
+- **The controls failing first**, each under a mutation of the code in an overlay (`attach check`'s JS rows, one failing
+  each): JSI_EXE not checked: `js environment` ("NOT refused"); a jsi exit and an unreadable dump made error forms:
+  `js reader failures` ({:error (js/error Crash "jsi exit 2")}); the goal not passed to jsi: `js request keys` (:goal false);
+  the real path not checked: `js request keys` (the link out of `:root` read); a runtime negative accepted as a justification:
+  `js error records` (one UNRECORDED ERROR, not two). Review 792's fixes, each failing `js error records` alone: a test's
+  resolution negative accepted; a fixture's rejection inferred (every fixture not in the record taken as a parse negative's);
+  a read to forms the record requires rejected not named (`:expected` off); `js reader failures` with the round-trip checks
+  off (the empty layer read as forms); `js jsi` with the checkout's jsi run from its own path.
+- **The corpus** (CR10-JS7): `attach corpus js js:test262[@ROOT]`, test262 at its pin (test/js/corpora.edn's
+  3cd87557, the js-corpora store's stamp naming its commit and tree), test/ and harness/'s .js files as the crop's lister takes
+  them (54330, test/core/attach-corpora.edn's count, newlines and digest checked before any read):
+  - each test in the goals its flags give, as bin/lib/repr-js/test262-list.awk reads them (flow lists and block lists,
+    `- noStrict`: `js-front-matter`; the goals of every test the lister's, compared file by file, the same but for
+    line-terminator-normalisation-CR.js, whose lines end in CR alone: the lister sees no front matter there (its
+    test262.bad.tsv), `js-front-matter` reads it, no flags, both goals); a test naming a feature test/js/features.edn puts out
+    of scope (stage 3, JSS7 (a)) classed apart, not read (2597), as the crop's own check classes it; harness/'s in the
+    script goal;
+  - **the fixtures, a classing of attach's own** (review 792's L3): the crop's check reads each of the 294 in either goal
+    (`"either"`) and classes the 30 that read in neither; attach reads a fixture as a module alone (a module a test imports),
+    and classes apart a fixture every test reaching it is out of scope, by the specifiers' paths (`js-imports`: each string
+    literal of a file naming a `_FIXTURE.js` by `./` or `../`, resolved against its directory; through the fixtures importing
+    it): 87 classed, 207 read; a fixture whose specifier is built at run time has no importer found and is read. 98970 reads;
+  - every read in mode `:full`, under its id `test262/PATH#GOAL`;
+  - **error forms judged by test262's own expectation** (`error-records`, `js-error-records`; review 792's H1), both ways:
+    - a test's rejection is justified by its own negative in **phase parse alone**, its constructor the error's, and a
+      message (nil or empty never matches). A resolution negative fails at link, after the file parsed (the crop's own plan
+      expects those 34 tests to read: arbace.repr.js.check/plan's `(if (= ph "parse") ty "ok")`), a runtime one later: the
+      file's rejection is UNRECORDED ERROR, the phase named;
+    - a fixture's rejection by its row of **test/js/attach-fixture-rejects.edn**, an explicit record: the 9 in-scope fixtures
+      jsi rejects as modules (8 module-code/instn-resolve-*, whose importers' resolution negatives fail on the fixture's own
+      early error, `0++;` or `break;`; dynamic-import/catch/script-code_FIXTURE.js, `var smoosh; function smoosh() {}`, which
+      its 16 importers catch as a SyntaxError of `import()`), each with jsi's message (exact), the importer, the import naming
+      it and why its text cannot parse. No importer is inferred: a fixture not there must read;
+    - **required too** (`:expected`, review 792's M1): a test with a parse negative read to forms fails by name (ACCEPTED
+      NEGATIVE: a reader finding), in every goal it is read in (test262 runs a negative test in each mode its flags allow, and
+      expects the error in each; a negative of one mode alone is flagged onlyStrict or noStrict, so read in that goal alone);
+      a recorded fixture read to forms fails (PASSES NOW: the row is stale). The summary counts them ("N read to forms where
+      the record requires a rejection").
+    Any other error form is UNRECORDED ERROR by name: a reader finding, never a row;
+  - thrown reads: none recorded (`thrown-records` `{"test262" {}}`, the bound 0): each fails by name, a crash above all.
+- **The runs** (2026-12-19 UTC, stage 0, the VM; jsi 00ba2ddaf1989b2e at jsi_key):
+  - every 5th both ways (06:32:42-06:57:29, the selection before the fixes below): 19849 reads, all the same both ways, 1719
+    error forms, 1703 their record's; the 16 others were the judge's selection, not the reader: 10 staging/sm tests whose
+    `flags:` is a block list (`- noStrict`, `- module`), read in a goal they do not take (the strict goal's "'with' in strict
+    mode", a module's import as a script), and 6 fixtures: 5 imported only by out-of-scope tests (import-defer,
+    source-phase-imports), and dynamic-import's script-code_FIXTURE.js, its importers' evidence not yet read. Fixed:
+    `js-front-matter`, the fixtures' importers one directory up and through fixtures, the out-of-scope fixtures classed.
+    Then every fixture (208 read) both ways: all the same, 9 error forms, each its record's (8 resolution negatives of
+    module-code/instn-resolve-*, script-code's dynamic import).
+  - every 7th both ways (06:57:51-07:16:24, the selection as built): 14139 reads, all the same both ways, 1203 error forms,
+    every one its record's, 0 thrown; in process 79.3 s (178 a second), attached 411.7 s (34.3 a second, the server's reader
+    81.2 s of it), the server's start 692 ms, its peak 1222 MiB, the client's 1494 MiB, 1100.7 s in all.
+  - every 7th attached alone, the server restarted every 1000 reads (ARBACE_ATTACH_RECYCLE=1000, 06:57:51-07:05:02): 14139
+    reads, 1203 error forms each its record's, 14 restarts, the server's peak 1229 MiB.
+  - `attach check` whole (07:06:42-07:10:32): 276 judged, 0 failed, JavaScript's 40 rows among them; `attach embedded`
+    (07:12:15-07:13:26): PASS, 226 embedded namespaces, no crop's in their closure.
+  - **After review 792's fixes** (H1, M1, L1, L2, L3):
+    - the review's probes, as overlays of the new js.ae: seven wrong rejections injected (`list:inj7.list both 1`) each
+      UNRECORDED ERROR by name, rc 1 (before: rc 0, "7 error forms checked against the record, 0 not its"; the two resolution
+      tests named with their phase); S12.8_A1_T1.js, a parse negative, read to an empty program: ACCEPTED NEGATIVE in both
+      goals, and MISREAD (before: rc 0, "2 the same"); instn-iee-bndng-cls.js read to an empty layer: MISREAD (before: "1 the
+      same");
+    - the whole corpus in process (`local 1`, 07:54:09-08:03:59): 98970 reads, 8500 error forms (8491 reads of parse
+      negatives, the crop's own pass/rejected count, and the 9 recorded fixtures), every one its record's, **0
+      parse negatives read to forms** (jsi accepts no read of an in-scope parse negative), 0 misread, 0
+      thrown; 192.2 reads a second (the round-trip checks with it), the process's peak 3158 MiB;
+    - every 7th both ways (07:54:09-08:15:45): 14139 reads, all the same both ways, 1202 error forms each its record's, 0 read
+      to forms where the record requires a rejection, 0 misread; in process 91.8 s (153.9 a second: the round-trip checks
+      cost about 14%), attached 475.8 s (29.7 a second, the server's reader 97.9 s); one item fewer classed as read (the
+      fixtures' classing by specifier: dynamic-import/catch/empty_FIXTURE.js is reached only by source-phase-imports tests),
+      so the 7th's selection shifts after it: 1202 error forms, not 1203, no new failure;
+    - its server's peak 5075 MiB, its client's 5494: one file, test/staging/sm/String/string-upper-lower-mapping.js (3.2 MB,
+      selected now, not before), read both ways alone: the server's peak 5135 MiB, 153 s attached for its two reads (27 s in
+      process); the same file with 4de7646f6's js.ae, 4996 MiB and 145 s: CR6's encoding of a 3.2 MB mode `:full` value, not
+      the round-trip checks and not growth with the reads (every 200th 801 MiB, every 50th 1119 MiB);
+    - `attach check` whole (08:05:03-08:08:53): 276 judged, 0 failed, JavaScript's 40 rows among them.
+- **Speed:** in process about 200 reads a second (jsi's dump about 5 ms of it), attached about 36 (the server's reader the
+  same 5 ms; the rest CR6's encoding of mode `:full`'s values, the layer's tokens with them, the pipe and the decoding).
+- **Memory, and the server's restart:** the server's peak does not grow with its reads: 806 MiB over 497 reads (every 200th),
+  1229 MiB restarted every 1000 reads (every 7th attached, 14139 reads, 14 restarts, 06:57:51-07:05:02), 1208 MiB over
+  19849 reads unrestarted (every 5th): Go's heap settling at its target, not a leak (jsi runs in a process of its own, a read
+  at a time). JavaScript's default is 0, never (CR10-JS8).
+- **Owed, the main host's:**
+  - `bin/heavy-lock bin/core-kernel attach build js` (jsi carried as a resource: this task's reading of `--resources` for an
+    11 MB executable, unproved by a build), and `attach check` and the corpus against it (`ARBACE_ATTACH_JS=$(bin/core-kernel
+    attach path js)`).
+  - The whole corpus both ways: `bin/core-kernel attach corpus js js:test262 both 1` (98970 reads; here about 2 hours from the
+    sampled rates).
+  - QuickJS's tests, Bun's test files and TypeScript's cases (the crop's other corpora): not attached here (Bun's TypeScript
+    reads take tsc's options, `strict` and `force`, which `:read` does not; TypeScript's cases are units jsi splits).
+
+#### Restarting a server (ARBACE_ATTACH_RECYCLE)
+
+`corpus` restarts a crop's server after N completed reads (review 791's M3), N `ARBACE_ATTACH_RECYCLE`, else the crop's own
+default, `arbace.attach.check/recycle-reads`, which names only a crop whose server was measured growing with its reads:
+- **Java: 100** (repr/java keeps about 2 MiB a read, CR10-J7);
+- **JavaScript: 0, never** (queue 792, measured: the server's peak 1208 MiB over 19849 reads unrestarted, 1229 MiB restarted
+  every 1000; JavaScript's part above);
+- **every other crop: 0, never**, unless measured otherwise (a restart costs a start-up, 0.6 to 2 s, for nothing).
+
 #### Where 740 stops, and the readers after it
 
 Seven crops are attached (C, MLIR, Scheme, assembly, Wasm, LLVM, the JVM); C++ the eighth since queue 760 (§17.11's C++). The
@@ -4459,8 +4856,9 @@ others, by what each needs:
   tarball) at its pin; C++ is attached below. Assembly's a64-libgcc files are now readable here too.
 - **Java's, next with those:** repr/java's read on javac's tool executable is a build, but its read without javac
   (`--no-javac`, the native parser and provider, JN9e) runs on stage 0 and fits the design; its corpora (jdk26u's sources, the
-  Java checks' tests) are here, and its reads are evaluated too.
-- **A build:** JavaScript's (jsi's front end, `bin/repr-js build`), the
+  Java checks' tests) are here, and its reads are evaluated too. *Attached by queue 791* (§17.11's Java, CR10-J1).
+- **A build:** JavaScript's (jsi's front end, `bin/repr-js build`; *attached by queue 792*, §17.11's JavaScript, CR10-JS2:
+  jsi built and carried, its reader stage 0's), the
   JVM's absent corpora (bin/javac-vendor), Wasm's Go-built modules; and every crop's compiled server program (§17.9).
 - **Not by this design:** Go's native reader (entangled, CR10-A8 (b); *attached by queue 789 through repr/go's public
   `arbace.repr.go.annotate/read`, CR10-G1, §17.11's Go*); the helper-dump readers' oracle routes (CR10-A14 (c));
@@ -5160,6 +5558,157 @@ cr10-error-records-815-1219 from 54c312c85; the VM, stage 0, 4 cores; logs in th
     are not: they are goi's type checker's diagnostics on a package the reader read whole (errorcheck tests expect them), not
     the reader's rejection, and no record names them per package (native-check counts parse rejections); a record of them is
     the main host's.
+  - **L3, OCaml's bare "Syntax error":** not tightened here. The error form is repr/ocaml's `(ocaml/error KIND MESSAGE)`, the
+    shape ocdump's dumps and the round trip compare; the parser's generic error (arbace.repr.ocaml.actions' `syntax-error`, the
+    escape of Menhir's error state) carries no location into the form, and read-results.edn records none for a rejection. A
+    position needs repr/ocaml's error form changed (a crop path, the reader's change, not the attach layer's) and the oracle's
+    dumps of the rejections re-recorded with it (the oracle tier's): owed. Until then 21 of the 50 rows match by id, kind and
+    the bare message "Syntax error", which a rejection moving within its file still passes.
+  - **Assembly's `:not-input` class** (main's word at the merge of 791 and 792, below): the 113 refusals in files no RUN line
+    gives llvm-mc are not justified by any expectation of the corpus; the round trip keeps them as its `:not-input` class.
+    `asm-unread-errors` marks them `:record-class :not-input`; they are recorded and do not fail, and the corpus run's summary
+    counts them apart from the justified rejections ("N error forms checked against the record (J justified rejections, K the
+    round trip's :not-input class: recorded, judged by no expectation, not failing), U not its"), so neither count hides the
+    other.
+    Every file of the three arches in process (09:07, the merged tree): amd64 118 (49 justified, 69 `:not-input`), arm64 93
+    (all justified), riscv64 108 (64 justified, 44 `:not-input`): 206 and 113, as H3 counted, 0 not their record's.
+  - **The merge of 791 and 792** (main's word: 815 moved onto the CR10 line's tip, cr10-js-792-1218 at 43710a2c9, by a merge
+    commit). Both sides kept: 792's `record-want` (a record's corpus a map, its row `:*` any key's, or a function, Java's and
+    JS's) serves `error-unrecorded` and the corpus run's `:expected` path (ACCEPTED NEGATIVE, PASSES NOW, NOT REJECTED); JS's
+    entry takes the default `:errors` (`value-errors`, its `{:error (js/error ...)}`); Java's `thrown-records` and
+    `exact-records` (PASSES NOW) and `recycle-reads` (`{:java 100}`) as 791 made them, beside 815's map entries (LLVM's
+    `:records`/`:match`/`:why`) and decision 42's known limits. On the merged tree (stage 0, 2026-12-19 08:49-09:07 UTC):
+    `attach check` 289 judged, 0 failed (791 and 792's rows among them; JS's jsi the checkout's key's, 00ba2dda...); JS every
+    97th both ways, 1021 reads, 83 error forms checked, status 0; 792's review's injections, ported onto the merged
+    arbace/attach/js.ae, red by name: inj7 (7 `UNRECORDED ERROR`, the 5 fixtures and the 2 resolution negatives) and neg (2
+    `ACCEPTED NEGATIVE`, `NOT REJECTED`); Java's jdk26u-java.base every 10th (19 packages) and java-tests every 40th (84
+    tests, 9 thrown, each recorded) both ways, status 0; the crops' samples both ways as before the merge (Wasm whole, MLIR
+    every 4th, Scheme with `--owed`, Python, LLVM's hw and probes, C's execute every 4th and the four limits, assembly every
+    4th, Go every 10th, OCaml's testsuite every 5th, nofib every 4th: status 0; Scheme without `--owed` status 1, its 50
+    owed); Haskell's injected crash status 1 by name; fast5 clean.
+
+#### Decisions 791 adds (CR10-J1 onwards)
+
+**DECISION CR10-J1: which read of Java is attached.**
+- (a) **repr/java's read without javac on stage 0** (`convert-units-nojavac`, the platform the java.base pack alone): a unit
+  that needs javac throws by reason, as the shipped program's read gives it.
+- (b) The javac-attributed read (`bin/repr-java read`, javac's trees) on javac's tool executable: a build (bin/javac-vendor),
+  not this host's; the main host's, owed.
+- (c) (a) with the platform's 68 modules (REPR_JAVA_PLATFORM): javac's tool makes that platform, so a build too.
+- *Recommended: (a), the main session's call, carried.* Built. Where both exist, their forms are equal on every file compared
+  (the 23 samples, 864 test files); a file only javac reads throws here by reason.
+
+**DECISION CR10-J2: the unit of a Java read.**
+- (a) **A source set: `:root` (javac's source path) and the files read**, a package whole (jdk26u's, one a read, as read-jdk's
+  `--patch-module`) or a test's files: repr/java names per package over the units read, so a file's forms depend on its
+  package's files read with it.
+- (b) One file a request: its names would depend on what else was read before, not on the request.
+- *Recommended: (a).* Built.
+
+**DECISION CR10-J3: the value.**
+- (a) **The files `bin/repr-java read --no-javac` writes, read back, each a `java/file` form** with the literal tokens the forms
+  do not keep (`:radix`) and the Java file (`:origin`); `:print` rebuilds the units and prints them, maps sorted.
+- (b) The units in memory (the converter's maps, its trees): not forms, and not what the reader writes.
+- (c) The text written: no forms to judge.
+- *Recommended: (a).* Built.
+
+**DECISION CR10-J4: the identity of Java's corpora.** (a) **A row of test/core/attach-corpora.edn each** (count, newlines,
+digest), jdk26u's tree at jdk/javac/platform.sha256's commit, its store's stamp naming it, checked before any read, as Rust's
+(CR10-R4); (b) the commit alone: the files read are the tree's, which the commit names only through the stamp. *Recommended:
+(a).* Built for both corpora.
+
+**DECISION CR10-J5: the dialect.** (a) **test/core/dialects.edn's "java-forms" v1** (the Java forms, doc/classes/SPEC.md),
+already there: the value's forms are exactly those; (b) a new entry for the `java/file` wrapper: it is the attach layer's
+envelope, as other crops' file forms are theirs. *Recommended: (a).* No entry added.
+
+**DECISION CR10-J6: tests that name a module the pack lacks.**
+- (a) **Each recorded with its class and evidence** (test/java/attach-pack-only.edn: `:pack` with the modules and packages
+  named; `:reason` with check-nread's recorded reason), its message checked by id, the bound the count; the record retired
+  when the platform's other modules are read.
+- (b) A rule judged at run time (a test naming another module's package passes whatever it throws): a message would go
+  unchecked.
+- (c) Such tests left out of the corpus: the corpus would no longer be check-nread's.
+- *Recommended: (a).* Built (274 rows).
+
+**DECISION CR10-J7: repr/java's memory over many reads.**
+- (a) **Measured and named, the whole runs here in parts, the fix repr/java's** (owed): a change to the reader's tools is not
+  this task's, and clearing its known caches did not help.
+- (b) The server re-attached every N reads: the client's machinery for one reader's defect.
+- *Recommended: (a).* Since review 791's M3, (a) and (b) for the attached side: `corpus` restarts a server between reads
+  (generic, Java's default every 100 reads); the in-process side stays in parts.
+
+**DECISION CR10-J8: Java's key and program.** (a) **crop-sources: repr/java whole (its javac half too, which the read loads
+when it can), attach/java.ae and the pack**; `attach_copy` copies the pack into src/ (`attach_resources`), the program
+embedding it as the stage-0 read finds it; (b) the pack left to the program's environment: a compiled program has none
+(CR10-A30). *Recommended: (a).* Built; the build that proves it is owed. *Corrected by review 791's H1:* (a) said the
+build compiles repr/java from the checkout; it does not, so `attach_copy` carries repr/java's loaded files too.
+
+**DECISION CR10-J9: the platform of a Java read** (review 791's M1).
+- (a) **The pack alone, pinned:** REPR_JAVA_PLATFORM or REPR_JAVA_PACK in the reader's environment refuses its reads and the
+  server's start; the thrown record names the pack (SHA-256, modules) and is refused against another.
+- (b) The platform a request key and part of the key: a second platform's reads are the main host's (javac's tool makes it),
+  and the record would need one per platform.
+- (c) The environment followed, as `bin/repr-java` follows it: the forms change with a variable no key names.
+- *Recommended: (a).* Built.
+
+#### Decisions 792 adds (CR10-JS1 onwards)
+
+**DECISION CR10-JS1: which read of JavaScript is attached.**
+- (a) **bin/repr-js read's: jsi's dump, read and written by arbace.repr.js, the `.ae` text read back**: the crop's own read,
+  unchanged.
+- (b) jsi's front end evaluated on stage 0 (goi over go/arbace/js's forms): no build, but an interpreter of a large front end
+  at the evaluator's rates, and not the reader the crop runs.
+- (c) jsi's front end compiled into a base: a base build, and repr/js is out of every base (arbace.j2g.embed/excluded).
+- *Recommended: (a).* Built.
+
+**DECISION CR10-JS2: where the server finds jsi.**
+- (a) **The checkout's `.tmp/repr-js/jsi/jsi` at the checkout's jsi_key, or a compiled program's own as a resource with its
+  SHA-256 and key, refused otherwise; `attach check` and `attach corpus js` build it first** (the crop's light build, kept by
+  key).
+- (b) Whatever `bin/repr-js build` left, or JSI_EXE: a stale jsi would read the forms of other sources than the key's.
+- (c) jsi beside the program in the store (`.tmp/attach-exe/KEY24/jsi`): `attach build` would carry a second file, and the
+  src/-only stand-in could not find it.
+- *Recommended: (a).* Built; the program's half (the resource extracted at its start) proved by the stand-in on stage 0,
+  its build the main host's.
+
+**DECISION CR10-JS3: the unit and the value of a JavaScript read.** (a) **One file, `{:root :path :goal :full}`, its value
+`{:forms [PROGRAM]}` or `{:error (js/error ...)}`, the program the `.ae` text bin/repr-js read writes, read back; `:print` the
+layer's text when the program has one, else mode `:lines`'**; (b) several files a request: jsi reads one file at a time, and a
+program's forms do not depend on another file. *Recommended: (a).* Built.
+
+**DECISION CR10-JS4: the environment.** (a) **JSI_EXE refused, by name, at each read and at the server's start; jsi run with
+an empty environment**; (b) JSI_EXE followed as bin/repr-js follows it: another executable, which no key names. *Recommended:
+(a).* Built.
+
+**DECISION CR10-JS5: a reader's failure.** (a) **Thrown, `{:class :reader :crash true}`, "attach js: the reader failed: ..."
+(jsi's exit and first stderr line, a dump that does not read or is no program, the deadline)**, apart from a rejection, which is
+jsi's own error form, a value; (b) every failure an error form: a crash would pass as a rejection where a record allows one.
+*Recommended: (a).* Built; `js reader failures` and its mutated control.
+
+**DECISION CR10-JS6: the dialect.** (a) **test/core/dialects.edn's new "js-forms" v1** (JavaScript's forms, TypeScript's among
+them, the `js/` symbols); (b) none: the forms would cross the pipe under no declared dialect. *Recommended: (a).* Added
+(appended, nothing else changed).
+
+**DECISION CR10-JS7: test262, its selection and its records** (as review 792 corrected it, H1, M1, L3).
+- (a) **test262 at its pin, its identity a row of test/core/attach-corpora.edn; each test in its flags' goals as the crop's
+  lister reads them, the out-of-scope tests classed apart as the crop's check classes them, and the fixtures every test
+  reaching them (by the specifiers' paths) is out of scope classed apart by attach's own rule; a fixture read as a module.
+  A test's rejection justified by its own negative in phase parse alone (a resolution negative fails at link, after the
+  parse; a runtime one later); a fixture's by an explicit row of test/js/attach-fixture-rejects.edn (jsi's message, the
+  importer, the import, why its text cannot parse), no importer inferred. Both required: a parse negative read to forms
+  fails (ACCEPTED NEGATIVE), a recorded fixture read to forms fails (PASSES NOW). Any other error form a reader finding, by
+  name.**
+- (b) As 4de7646f6 built it: a test's parse or resolution negative, a fixture's importer's (by its base name, two
+  directories) or a caught SyntaxError of `import()` in an importer's text: seven wrong rejections passed (review 792's
+  probe), and a parse negative read to forms passed silently.
+- (c) A record of jsi's messages, by id, from a run: 8000 and more rows the reader wrote itself, no expectation of the corpus's.
+- (d) Every file in both goals, a rejection in one justified by a read in the other: the reader justifying the reader.
+- *Recommended: (a).* Built. The other corpora of the crop (QuickJS, Bun, TypeScript's cases) not attached (above).
+
+**DECISION CR10-JS8: restarting the JS server.** (a) **Never by default (`recycle-reads` names Java alone): the server's memory
+measured, flat (1208 MiB over 19849 reads, 1229 MiB restarted every 1000)**; (b) every 100 reads, as Java: a start-up for
+nothing. *Recommended: (a).* Built.
+
 
 ### 17.12 The attach layer out of the executables (queue 807)
 

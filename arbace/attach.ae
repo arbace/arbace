@@ -20,7 +20,11 @@
 (def crop-dialects
   "Each crop's forms dialect, in test/core/dialects.edn."
   {:c "c-forms" :mlir "mlir" :scheme "scheme-forms" :asm "asm-forms" :wasm "wasm-forms" :llvm "llvm-forms" :jvm "jvm-forms" :cpp "cpp-forms" :python "python-forms"
-   :haskell "haskell-forms" :ocaml "ocaml-forms" :go "go-forms" :rust "rust-forms"})
+   :haskell "haskell-forms" :ocaml "ocaml-forms" :go "go-forms" :rust "rust-forms"
+   ;; queue 791: the Java forms' own dialect (doc/classes/SPEC.md), test/core/dialects.edn's "java-forms" (CR10-J5)
+   :java "java-forms"
+   ;; queue 792: the JS forms' own dialect (doc/js/SPEC.md), test/core/dialects.edn's "js-forms" (CR10-JS6)
+   :js "js-forms"})
 
 (def server-sources
   "The sources every crop's server loads besides its reader (CR10-A28 (a), queue 807): the client and server (arbace/attach.ae,
@@ -78,7 +82,22 @@
    ;; checkout (a corpus's tree at its pin, test/core/attach-corpora.edn's digest)
    :rust ["arbace/repr/rust.ae" "arbace/repr/rust" "arbace/attach/rust.ae" "tools/rsdump/RUSTC_VERSION"
           "test/rust/corpus-rustc-1.99.1.edn" "test/rust/corpus-rustc-1.99.1-library.edn" "test/rust/corpus-rustc-1.99.1-compiler.edn"
-          "test/rust/corpus-crates-2026-10-18.edn" "test/rust/corpus-rustc-1.99.1-ui.edn"]})
+          "test/rust/corpus-crates-2026-10-18.edn" "test/rust/corpus-rustc-1.99.1-ui.edn"]
+   ;; queue 791: repr/java's namespaces (the native parser, the native provider and its platform reader, the converter, the
+   ;; forms' writer, the full layout and the printer; javac's half, which a read without javac does not load, with them), and the
+   ;; platform the native provider answers from, the java.base pack jdk/platform/java.base.decls (CR10-J1). No base embeds
+   ;; repr/java (arbace.j2g.embed/excluded: javac's tool alone embeds it), so a program carries its loaded files in src/, as
+   ;; it carries the pack (attach_copy, review 791's H1; CR10-J8). Not in it: the language and the
+   ;; base's runtime; the files a read reads are a request's, data outside the checkout (jdk26u's tree at its pin)
+   :java ["arbace/repr/java.ae" "arbace/repr/java" "arbace/attach/java.ae" "jdk/platform/java.base.decls"]
+   ;; queue 792: repr/js's namespaces (the dump's reader and .ae writer, the printer), and the reader they run, jsi (CR10-JS2): its
+   ;; Go forms, the front end go/arbace/js and the command go/arbace/jsi, and its key's definition (bin/lib/repr-js/build.bash's
+   ;; jsi_key, with corpora.bash's goroot), so that an edit of jsi's forms moves the key as it moves jsi's own. No base embeds
+   ;; repr/js (arbace.j2g.embed/excluded) nor jsi: a program carries the namespaces in src/ and jsi, built at its key, as a
+   ;; resource (bin/lib/attach/program.bash's attach_built). Not in it: Go's toolchain that builds jsi (seed/goroot.sha256's,
+   ;; VERSION in jsi's key); the file a read reads is a request's, data outside the checkout
+   :js ["arbace/repr/js.ae" "arbace/repr/js" "arbace/attach/js.ae" "go/arbace/js.ae" "go/arbace/js" "go/arbace/jsi.ae" "go/arbace/jsi"
+        "bin/lib/repr-js/build.bash" "bin/lib/repr-js/corpora.bash"]})
 
 (def crop-sources
   "crop-sources* with server-sources: each crop's sources, the key's (CR10-A9, CR10-A10)."
@@ -251,6 +270,9 @@
   ^long [args]
   (let [n (cond (string? (:text args)) (count (:text args))
                 (:path args) (.length (java.io.File. (str (:path args))))
+                ;; Java's source set (queue 791): its :paths' files under :root
+                (and (string? (:root args)) (sequential? (:paths args)))
+                (reduce + 0 (for [p (:paths args)] (.length (java.io.File. ^String (:root args) (str p)))))
                 (:jar args) (.length (java.io.File. (str (:jar args))))
                 :else 0)]
     (+ (default-deadline) (quot (* (env-long "ARBACE_ATTACH_DEADLINE_MS_PER_MIB" 10000) (long n)) 1048576))))
@@ -326,7 +348,14 @@
         f (.poll q ms TimeUnit/MILLISECONDS)]
     (cond
       (nil? f) (fail! a :deadline (str what " past its deadline of " ms " ms: the server stopped") data)
-      (= :eof f) (fail! a :died (str "the server died during " what " (exit status " (exit-status a) ")") data)
+      (= :eof f) (let [st (exit-status a)
+                       ;; review 791 (CR10-J9): a server that refuses to start says why on stderr, its last line \"attach CROP: ...\",
+                       ;; carried into the refusal's message (the drain given up to a second to read it)
+                       why (when (= :hello (:kind data))
+                             (loop [k 0]
+                               (let [w (last (filter #(re-find #"^attach [a-z0-9]+: " %) (str/split-lines (err-tail a))))]
+                                 (if (or w (>= k 10)) w (do (Thread/sleep 100) (recur (inc k)))))))]
+                   (fail! a :died (str "the server died during " what " (exit status " st ")" (when why (str ": " (str/trim why)))) data))
       (bytes? f) (try (decode-message (:reg a) f)
                       (catch arbace.lang.ExceptionInfo e
                         (if (:attach/class (ex-data e))
@@ -430,9 +459,10 @@
    :asm 'arbace.attach.asm/read-local :wasm 'arbace.attach.wasm/read-local
    :llvm 'arbace.attach.llvm/read-local :jvm 'arbace.attach.jvm/read-local :cpp 'arbace.attach.cpp/read-local
    :python 'arbace.attach.python/read-local :haskell 'arbace.attach.haskell/read-local :ocaml 'arbace.attach.ocaml/read-local
-   :go 'arbace.attach.go/read-local :rust 'arbace.attach.rust/read-local})
+   :go 'arbace.attach.go/read-local :rust 'arbace.attach.rust/read-local :java 'arbace.attach.java/read-local
+   :js 'arbace.attach.js/read-local})
 
-(def read-verbs "Each crop's read verb (§17.4's table)." {:c :read :mlir :read-section :scheme :read :asm :read :wasm :read :llvm :read :jvm :read :cpp :read :python :read :haskell :read :ocaml :read :go :read :rust :read})
+(def read-verbs "Each crop's read verb (§17.4's table)." {:c :read :mlir :read-section :scheme :read :asm :read :wasm :read :llvm :read :jvm :read :cpp :read :python :read :haskell :read :ocaml :read :go :read :rust :read :java :read :js :read})
 
 (defn read-local
   "A crop's read in process: the server's own function, its read verb's (read-verbs), or the one args' :verb names (a crop of
