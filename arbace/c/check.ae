@@ -2016,7 +2016,7 @@
     ;; c-tails: a builtin's result marked (:builtin-call): the checker types the builtins it does not know as int, whose conversions to
     ;; a pointer gcc (which knows them) does not diagnose (torture-execute's builtins/mempcpy-chk.c, __builtin___mempcpy_chk)
     (let [b (or (:builtin rf) (when (and known fname (str/starts-with? fname "__builtin_")) fname))
-          r (or (when b (call-builtin b ras ft)) (res (if ft (:ret ft) t-int)))]
+          r (or (when b (call-builtin b ras ft args)) (res (if ft (:ret ft) t-int)))]
       (if (and b (map? r)) (assoc r :builtin-call true) r))))
 
 (defn- atomic-res
@@ -2033,12 +2033,29 @@
           (res v)
           (#{"load" "store" "store_n" "exchange" "clear" "thread_fence" "signal_fence" "lock_release" "synchronize"} short) (res t-void))))))
 
-(defn- call-builtin [^String b ras ft]
+(defn- string-address?
+  "__builtin_constant_p's operand a string literal's address, which gcc folds to 1 at every level, -O0 too (gcc 15.2's
+  fold_builtin_constant_p, gcc/builtins.cc:9145-9187: after STRIP_NOPS, an ADDR_EXPR of a STRING_CST or of an ARRAY_REF of one
+  at index zero, lines 9156-9163): `\"abc\"` (its decay), `&\"abc\"[0]`, either converted to a pointer type (a conversion
+  STRIP_NOPS removes) or, outermost, to an integer of a pointer's width; `\"abc\" + 1` and `&\"abc\"[1]` are a pointer
+  expression, 0 (lines 9172-9174). Queue 817's review, M5: decision 51, ruled (the user, 2026-12-19: \"Refine as gcc folds\"),
+  refining K3-D4 (a) (doc/core/SPEC.md §15.3). f the operand's form, t its type."
+  [f t]
+  (letfn [(ptr-form? [tf] (and (seq? tf) (= '* (first tf))))
+          (lit? [f] (cond (string? f) true
+                          (and (seq? f) (= 'conv (first f)) (ptr-form? (second f))) (lit? (nth f 2 nil))
+                          (and (seq? f) (= 'addr (first f)))
+                          (let [a (second f)] (and (seq? a) (= 'aget (first a)) (string? (second a)) (= 0 (nth a 2 nil))))
+                          :else false))]
+    (boolean (lit? (if (and (seq? f) (= 'conv (first f)) (#{:long :ulong :llong :ullong} (:k t))) (nth f 2 nil) f)))))
+
+(defn- call-builtin [^String b ras ft & [args]]
   (when (#{"__builtin_constant_p" "__builtin_choose_expr" "__builtin_expect" "__builtin_inf" "__builtin_huge_val" "__builtin_inff"
            "__builtin_huge_valf" "__builtin_infl" "__builtin_huge_vall"} b)
     (feat! :cc-builtin-fold))
   (case b
-    "__builtin_constant_p" (res t-int :v (if (some? (:v (first ras))) 1 0))
+    ;; 1 for a constant (the checker's value), or a string literal's address (string-address?: gcc's -O0 meaning, queue 817's M5)
+    "__builtin_constant_p" (res t-int :v (if (or (some? (:v (first ras))) (string-address? (first args) (:t (first ras)))) 1 0))
     "__builtin_choose_expr" (let [c (:v (first ras))] (if (and (number? c) (not (zero? c))) (second ras) (nth ras 2 (res t-int))))
     "__builtin_expect" (res t-long :v (:v (first ras)))
     ;; CS174 (b): a signaling NaN of the call's type (its kind in :snan: a conversion to another type is not exact), and a

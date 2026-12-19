@@ -4,7 +4,9 @@
    variable, a const-qualified object, an inlined parameter), the operand never evaluated. Where gcc's inlining at -Os folds
    an inlined argument to 1 (KDS R8: pick's `__builtin_constant_p(n)` called with 3) ci and c2r answer 0: the kernel's two
    arms agree by contract, so only code size differs. __builtin_object_size as ci's builder answers with FORTIFY off: -1 for
-   types 0 and 1, 0 for 2 and 3. Arbace's own, EPL-1.0. */
+   types 0 and 1, 0 for 2 and 3. A string literal's address is 1 too, gcc's front end's fold at every level (queue 817's
+   review, M5: gcc 15.2's fold_builtin_constant_p, gcc/builtins.cc:9156-9163; decision 51, ruled by the user 2026-12-19,
+   refining K3-D4 (a)). Arbace's own, EPL-1.0. */
 #include <stdio.h>
 #include <stddef.h>
 
@@ -34,6 +36,10 @@ int main(void) {
          __builtin_constant_p((char)300), __builtin_constant_p(1 ? 2 : x), __builtin_constant_p(-LARGE));
   printf("not %d %d %d\n", __builtin_constant_p(x), __builtin_constant_p(limit), __builtin_constant_p(x + 1));
   printf("unevaluated %d y %d\n", __builtin_constant_p(bump(&y)), y);
+  /* a string literal's address: 1, gcc's -O0 meaning (builtins.cc:9156-9163, 817's M5), through a conversion to a pointer;
+     another object's address 0 */
+  printf("string %d %d %d %d %d\n", __builtin_constant_p("abc"), __builtin_constant_p(&"abc"[0]), __builtin_constant_p((char *)"abc"),
+         __builtin_constant_p((const void *)"abc"), __builtin_constant_p(&y));
   int l1 = ilog2(LARGE), l2 = ilog2(SMALL), l3 = ilog2(x * 1000);
   printf("ilog2 %d %d %d calls %d\n", l1, l2, l3, calls);
   printf("pick %d %d\n", pick(3), pick(x));
