@@ -9,14 +9,17 @@
 # arbace.main, arbace.attach, arbace.attach.server and arbace.attach.CROP, loaded as host_compile loads the embedded ones), as
 # RF14a copies the Rust front; each such file must lie under one of the crop's arbace.attach/crop-sources, the key, or the program
 # is refused (a reader's edit then always moves the program's key). The base's namespaces among them (repr/c, repr/scheme,
-# repr/llvm, repr/cpp, repr/python: embedded, keyed by the base) are not copied. Nothing keyed changes: bin/arbace-go and
-# bin/lib/program.bash are called, not edited. Sourced by bin/core-kernel with $root set and arbace_tool defined.
+# repr/llvm, repr/cpp, repr/python: embedded, keyed by the base) are not copied; the key names the base (CR10-A29, below), so an
+# edit of theirs moves it too. Nothing keyed changes: bin/arbace-go and bin/lib/program.bash are called, not edited. Sourced by
+# bin/core-kernel with $root set and arbace_tool defined.
 #
 # Stored by key (CR10-A10 (a), the user 2026-12-17), as RF14a stores the Rust front (rf_exe_store, rf_exe_build): the key is
-# the crop's source-key (arbace.attach/source-key: its reader's sources, arbace/attach*'s and this file, by path and content;
-# the one the server's hello sends), the program built into the main checkout's .tmp/attach-exe/KEY24/attach-CROP with
-# KEY24.key (the whole key) and KEY24.build.log beside, and the key embedded: attachexe.main sets arbace.attach/build-key, so
-# the program's hello sends its build's key (:key-from :build) and the client refuses a stale one.
+# the crop's arbace.attach/crop-key, one digest of its source-key (its reader's sources, arbace/attach*'s and this file, by path
+# and content) and the base's key (CR10-A29, queue 813: bin/lib/version.bash's arbace_aot_key, the key of the compiled namespaces
+# program_base takes as the program's base, bin/lib/program.bash's aot_key; doc/core/SPEC.md §17.9's table), the one the
+# server's hello sends; the program built into the main checkout's .tmp/attach-exe/KEY24/attach-CROP with KEY24.key (the whole
+# key) and KEY24.build.log beside, and the key embedded: attachexe.main sets arbace.attach/build-key and build-base, so the
+# program's hello sends its build's key and base (:key-from :build) and the client refuses a stale one, or one with no base.
 #
 #   attach_key CROP        the crop's key at the checkout (arbace.attach key CROP)
 #   attach_store           the store's directory, the main checkout's .tmp/attach-exe (shared by the worktrees)
@@ -55,9 +58,12 @@ attach_store() {
 }
 
 attach_prog() {
-  local crop=$1 d=$2 key=$3 ns
+  local crop=$1 d=$2 key=$3 ns base
   attach_crop_ok "$crop" || return 2
   [[ $key =~ ^[0-9a-f]{64}$ ]] || { echo "attach: attach_prog needs the crop's key (not '$key')" >&2; return 2; }
+  # CR10-A29: the base's key, embedded beside the key (the hello's :base)
+  . "$root/bin/lib/version.bash"; base=$(arbace_aot_key "$root")
+  [[ $base =~ ^[0-9a-f]{64}$ ]] || { echo "attach: no base key (arbace_aot_key: '$base')" >&2; return 1; }
   ns=arbace.attach.$crop
   rm -rf "$d"; mkdir -p "$d/src/attachexe" || return 1
   # CR10-A28 (a): the files of arbace_crop_paths the server loads (the attach layer, the kernel, a crop path's reader), copied
@@ -68,13 +74,16 @@ attach_prog() {
 (ns attachexe.main
   "CR10: the attached crop $crop's compiled server program (bin/lib/attach/program.bash). Its command line is arbace.main's, as
   the arbace executable's, so that arbace.attach's client runs it as \`PROGRAM -m arbace.attach.server $crop\`; its build key
-  (CR10-A10 (a)) is set before, so that its hello sends it."
+  (CR10-A10 (a)) and its base's key (CR10-A29) are set before, so that its hello sends them."
   (:require arbace.main arbace.attach arbace.attach.server $ns))
 
 (def key "$key")
 
+(def base "$base")
+
 (defn -main [& args]
   (reset! arbace.attach/build-key key)
+  (reset! arbace.attach/build-base base)
   (apply arbace.main/main args))
 EOS
 }
@@ -159,10 +168,13 @@ attach_build() {
 }
 
 attach_path() {
-  local crop=$1 key k store e
+  local crop=$1 key k store e base others
   key=$(attach_key "$crop") || return 1; k=${key:0:24}
   store=$(attach_store) || return 1; e=$store/$k/attach-$crop
   if [ -x "$e" ] && [ "$(cat "$store/$k.key" 2>/dev/null)" = "$key" ]; then echo "$e"; return 0; fi
-  echo "attach: no compiled $crop program at the checkout's key $k in $store (bin/heavy-lock bin/core-kernel attach build $crop)" >&2
+  # CR10-A29: the key names the base, so a program built before an edit of the crop's sources or of the base is at another key
+  . "$root/bin/lib/version.bash"; base=$(arbace_aot_key "$root")
+  others=$(cd "$store" 2>/dev/null && for f in */attach-"$crop"; do [ -x "$f" ] && echo "${f%%/*}"; done | tr '\n' ' ')
+  echo "attach: no compiled $crop program at the checkout's key $k (of its sources and the base at ${base:0:24}, CR10-A29) in $store${others:+; its $crop programs there are at other keys: ${others% }} (bin/heavy-lock bin/core-kernel attach build $crop)" >&2
   return 1
 }

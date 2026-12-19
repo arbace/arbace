@@ -70,9 +70,13 @@
   (into {} (for [[crop ps] crop-sources*] [crop (into ps server-sources)])))
 
 (def build-key
-  "A compiled crop program's key (CR10-A10 (a), the user 2026-12-17): its sources' source-key when it was built, set by the
-  program's entry (bin/lib/attach/program.bash's attachexe.main) before the server starts; nil on any other executable, whose
-  server computes the key from the checkout it reads."
+  "A compiled crop program's key (CR10-A10 (a), the user 2026-12-17): its crop-key when it was built (its sources' and its base's,
+  CR10-A29), set by the program's entry (bin/lib/attach/program.bash's attachexe.main) before the server starts; nil on any other
+  executable, whose server computes the key from the checkout it reads."
+  (atom nil))
+
+(def build-base
+  "A compiled crop program's base key (CR10-A29, queue 813): the base-key it was built on, set with build-key; its hello's :base."
   (atom nil))
 
 (defn root ^String [] (or (System/getenv "ARBACE_ROOT") (System/getProperty "user.dir")))
@@ -91,6 +95,34 @@
     (enc/hex (apply enc/sha256 (mapcat (fn [[p ^java.io.File f]]
                                          [(str p "\n") (java.nio.file.Files/readAllBytes (.toPath f))])
                                        fs)))))
+
+(defn base-key
+  "The base's key at root (CR10-A29, queue 813, the main session's call): the key of the shipped build's compiled namespaces,
+  bin/lib/version.bash's arbace_aot_key (aot.key: the runtime key and the embedded sources; bin/lib/program.bash's aot_key, by
+  which program_base takes a compiled program's base), computed by that function itself, so that the checkout keys its base one
+  way."
+  ^String [^String root]
+  (let [pb (doto (ProcessBuilder. ^java.util.List ["bash" "-c" "root=$1; . \"$root/bin/lib/version.bash\" && arbace_aot_key \"$root\"" "base-key" root])
+             (.redirectErrorStream true))
+        p (.start pb)
+        out (slurp (.getInputStream p))
+        st (.waitFor p)
+        k (last (str/split-lines out))]
+    (if (and (zero? st) k (re-matches #"[0-9a-f]{64}" k))
+      k
+      (throw (ex-info (str "attach: no base key at " root " (bin/lib/version.bash's arbace_aot_key: exit " st ", " (pr-str out) ")")
+                      {:attach/class :start})))))
+
+(defn key-of
+  "The key of a crop's sources' key and a base key (CR10-A29): the SHA-256 (hex) of both, named."
+  ^String [^String source ^String base]
+  (enc/hex (enc/sha256 (str "arbace.attach/crop-key 1\nsources " source "\nbase " base "\n"))))
+
+(defn crop-key
+  "A crop's key at root (CR10-A10 (a), CR10-A29): key-of its source-key and the base-key, the hello's :key, a compiled program's
+  store key and build key. With base, that base key in place of the checkout's."
+  (^String [crop ^String root] (crop-key crop root (base-key root)))
+  (^String [crop ^String root ^String base] (key-of (source-key crop root) base)))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; failures (§17.5)
@@ -308,15 +340,19 @@
      (read-frames! (.getInputStream p) q)
      (swap! attachments assoc crop a)
      (let [[kind head _] (next-message a start-ms "the start-up (its hello)" {:kind :hello})
-           want {:protocol protocol :crop crop :root (root) :key (source-key crop (root))}
+           sk (source-key crop (root))
+           bk (base-key (root))
+           want {:protocol protocol :crop crop :root (root) :key (key-of sk bk)}
            bad (first (for [[kk v] want :when (not= v (get head kk))] kk))]
        (cond
          (not= kind :hello) (fail! a :protocol (str "its first message is a " (name kind) ", not a hello") {})
-         ;; CR10-A10 (a): a compiled program's key is its build's; another than the checkout's is a stale program
-         (and (= bad :key) (= :build (:key-from head)))
-           (fail! a :version (str "version mismatch: a stale program, " exe ": built from sources at key " (:key head)
-                                  ", the checkout's are at key " (:key want) " (bin/core-kernel attach build " (name crop) ")")
-                  {:attach/stale {:build (:key head) :checkout (:key want)}})
+         ;; CR10-A10 (a): a compiled program's key is its build's; another than the checkout's is a stale program. CR10-A29: its
+         ;; key names its base, sent as :base too; a hello without one is a program built before (its key its sources' alone)
+         (and (= :build (:key-from head)) (or (= bad :key) (and (nil? bad) (not= bk (:base head)))))
+           (fail! a :version (str "version mismatch: a stale program, " exe ": built at key " (:key head) " (base "
+                                  (or (:base head) "none: its hello names no base, a program built before CR10-A29") "), the checkout's key is "
+                                  (:key want) " (its sources' " sk ", the base's " bk ") (bin/core-kernel attach build " (name crop) ")")
+                  {:attach/stale {:build (:key head) :build-base (:base head) :checkout (:key want) :checkout-sources sk :checkout-base bk}})
          bad (fail! a :version (str "version mismatch: the server's " (name bad) " is " (pr-str (get head bad)) ", this client's " (pr-str (get want bad))) {})
          :else (let [ms (quot (- (System/nanoTime) t0) 1000000)]
                  (swap! attachments assoc-in [crop :start-ms] ms)

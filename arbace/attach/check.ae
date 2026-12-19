@@ -6,10 +6,12 @@
                         byte for byte: same); the printers both ways, and each value printed back to its input; an error both
                         ways the same; C's REPL reading its header through the attachment; the judge's controls (a real value
                         mutated, a writer's map order undone, Wasm's H1); the negative controls (a killed server, a
-                        truncated reply, a version mismatch, a stale program and a current one, a stale server, a request past
+                        truncated reply, a version mismatch, a stale program and a current one, a program built before
+                        CR10-A29 (no base in its hello) and one on another base, a stale server, a request past
                         its deadline, a garbled reply, a server that exits mid-request, a request after a failure, a control
                         verb with the controls off), each refused with its class and message within its bound
-  key CROP              the crop's key (CR10-A10): its sources' SHA-256, a compiled program's store key and build key
+  key CROP              the crop's key (CR10-A10, CR10-A29): its sources' SHA-256 and the base's key, one digest
+                        (arbace.attach/crop-key), a compiled program's store key and build key
   corpus CROP SPEC MODE [STEP]
                         a read corpus: C's torture:DIR (bin/repr-c's ppcheck lists: DIR/base.txt, DIR/gcc.list) or musl
                         (arbace.c.musl/sources), MLIR's tier:SRC (test/mlir/corpus-tier.tsv's sections under SRC), Scheme's
@@ -303,14 +305,28 @@
      (row "version-mismatch"
           (refusal #(at/attach :c {:env (assoc ctl-env "ARBACE_ATTACH_FORGE_VERSION" "2")}))
           :version "version mismatch: the start-up (its hello): enc: dialect attach version 2: this reader is built for version 1" 60000)
-     (row "stale-program"
-          (refusal #(at/attach :c {:env (assoc ctl-env "ARBACE_ATTACH_FORGE_BUILD_KEY" "1111")}))
-          :version (str "version mismatch: a stale program, " (at/crop-exe :c) ": built from sources at key 1111, the checkout's are at key "
-                        (at/source-key :c (at/root)) " (bin/core-kernel attach build c)") 60000)
-     (let [k (at/source-key :c (at/root))
+     (let [sk (at/source-key :c (at/root)) bk (at/base-key (at/root))
+           tail (str "the checkout's key is " (at/key-of sk bk) " (its sources' " sk ", the base's " bk ") (bin/core-kernel attach build c)")]
+       (row "stale-program"
+            (refusal #(at/attach :c {:env (assoc ctl-env "ARBACE_ATTACH_FORGE_BUILD_KEY" "1111")}))
+            :version (str "version mismatch: a stale program, " (at/crop-exe :c) ": built at key 1111 (base " bk "), " tail) 60000))
+     ;; CR10-A29 (queue 813): a program built before the key named the base (its key the sources' alone, no :base), and one
+     ;; built on another base (its key of the checkout's sources and that base)
+     (let [sk (at/source-key :c (at/root)) bk (at/base-key (at/root))
+           tail (str "the checkout's key is " (at/key-of sk bk) " (its sources' " sk ", the base's " bk ") (bin/core-kernel attach build c)")]
+       (row "pre-base-program"
+            (refusal #(at/attach :c {:env (assoc ctl-env "ARBACE_ATTACH_FORGE_BUILD_KEY" sk "ARBACE_ATTACH_FORGE_BUILD_BASE" "")}))
+            :version (str "version mismatch: a stale program, " (at/crop-exe :c) ": built at key " sk
+                          " (base none: its hello names no base, a program built before CR10-A29), " tail) 60000))
+     (let [sk (at/source-key :c (at/root)) bk (at/base-key (at/root)) ob (apply str (repeat 64 "2"))
+           tail (str "the checkout's key is " (at/key-of sk bk) " (its sources' " sk ", the base's " bk ") (bin/core-kernel attach build c)")]
+       (row "other-base-program"
+            (refusal #(at/attach :c {:env (assoc ctl-env "ARBACE_ATTACH_FORGE_BUILD_KEY" (at/key-of sk ob) "ARBACE_ATTACH_FORGE_BUILD_BASE" ob)}))
+            :version (str "version mismatch: a stale program, " (at/crop-exe :c) ": built at key " (at/key-of sk ob) " (base " ob "), " tail) 60000))
+     (let [k (at/crop-key :c (at/root))
            [cls v t] (refusal #(at/attach :c {:env (assoc ctl-env "ARBACE_ATTACH_FORGE_BUILD_KEY" k)}))]
        (at/detach :c)
-       ["current-program" (and (nil? cls) (= :build (:key-from v)) (= k (:key v)))
+       ["current-program" (and (nil? cls) (= :build (:key-from v)) (= k (:key v)) (= (at/base-key (at/root)) (:base v)))
         (str "a program whose build key is the checkout's: attached, " (if cls (str (name cls) ": " v) (str ":key-from " (:key-from v))) " (" t " ms)")])
      (row "stale-server"
           (refusal #(at/attach :c {:env (assoc ctl-env "ARBACE_ATTACH_FORGE_KEY" "0000")}))
@@ -1474,7 +1490,7 @@
         ok (case (first args)
              "check" (check (or (second args) root))
              ;; a crop's key (CR10-A10): the compiled program's store key, the one its hello must send
-             "key" (do (println (at/source-key (keyword (second args)) root)) true)
+             "key" (do (println (at/crop-key (keyword (second args)) root)) true)
              "corpus" (let [[_ crop spec mode step] args] (corpus root (keyword crop) spec (or mode "both") (Long/parseLong (or step "1"))))
              (do (println "usage: arbace.attach check [ROOT] | key CROP | corpus CROP SPEC both|local|attached [STEP]") false))]
     (shutdown-agents)
