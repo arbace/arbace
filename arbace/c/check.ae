@@ -2133,6 +2133,57 @@
     (when a (record! a :chosen))
     r))
 
+(defn- probe-type-form
+  "A type name's type when it is a base type, a pointer, a typedef or a struct or union named by its tag, read without
+  checking it (no definition made, no diagnostic); nil otherwise."
+  [tf]
+  (cond
+    (symbol? tf) (if-let [k (base-syms tf)]
+                   (if (= k :char) t-char {:k k})
+                   (let [e (lookup (name tf))] (when (and e (= :typedef (:kind e))) (:t e))))
+    (and (seq? tf) (= '* (first tf))) {:k :ptr :to t-int}
+    (and (seq? tf) ('#{struct union} (first tf)) (= 2 (count tf)) (not (vector? (second tf))))
+    (when-let [r (lookup-tag (ident (second tf)))] {:k (keyword (name (first tf))) :rec r})
+    :else nil))
+
+(defn- probe-type
+  "An initializer value's type as init-count needs it, read without checking the form (no diagnostic, no record, no
+  definition): a type, :string (a string literal of any prefix), :braced, or nil when the form does not tell (queue 826,
+  review's F1: a struct-typed expression or a compound literal writes a whole subobject, 6.7.9p13)."
+  [f]
+  (let [rec-t (fn [x] (let [t (probe-type x)] (when (map? t) (unq t))))
+        mem (fn [t m] (let [t (when t (unq t))]
+                        (when (and (#{:struct :union} (:k t)) (.get ^HashMap (:rec t) :complete))
+                          (:t (member t m)))))]
+    (cond
+      (or (number? f) (char? f) (boolean? f) (nil? f)) t-int
+      (string? f) :string
+      (symbol? f) (let [e (lookup (name f))] (when (and e (not= :typedef (:kind e))) (:t e)))
+      (not (seq? f)) nil
+      :else
+      (let [h (first f)]
+        (cond
+          (= 'init h) :braced
+          (= 'byte-string h) :string
+          (= 'lit h) (let [v (nth f 2 nil)] (if (or (string? v) (seq? v)) :string t-int))
+          ('#{+ - * / % << >> bit-and bit-or bit-xor bit-not and or not == != < <= > >= addr inc! dec! pre-inc! pre-dec!
+              sizeof sizeof-type alignof alignof-type label-addr real imag} h) t-int
+          ('#{conv compound-lit} h) (probe-type-form (second f))
+          (= 'aget h) (let [a (rec-t (second f)) i (rec-t (nth f 2 nil))
+                            t (if (#{:array :ptr} (:k a)) a i)]
+                        (case (:k t) :array (:of t) :ptr (:to t) nil))
+          (= 'arbace.core/deref h) (let [t (rec-t (second f))] (case (:k t) :ptr (:to t) :array (:of t) nil))
+          (= '-> h) (let [p (rec-t (second f))]
+                      (reduce (fn [t m] (mem t (ident m))) (when (= :ptr (:k p)) (:to p)) (nnext f)))
+          (and (symbol? h) (.startsWith (name h) ".-")) (mem (rec-t (second f)) (subs (name h) 2))
+          ('#{? comma stmt-expr} h) (probe-type (last f))
+          (= 'set! h) (probe-type (second f))
+          (or (symbol? h) (seq? h) (= 'c/call h))
+          (let [ft (if (= 'c/call h) (rec-t (second f)) (rec-t h))
+                ft (if (= :ptr (:k ft)) (unq (:to ft)) ft)]
+            (when (= :fn (:k ft)) (:ret ft)))
+          :else nil)))))
+
 (defn- init-count
   "The number of elements an initializer gives an array of element type `et` (6.7.11)."
   [et init]
@@ -2175,7 +2226,37 @@
                           (let [i (cond (integer? d) d (vector? d) (const-int (second d)) :else (const-int d))]
                             (when (integer? i)
                               (when-let [[o st] (leaf-at (:of t) (rest ds))]
-                                [(+ (* (long i) (long (per (unq (:of t))))) (long o)) st])))))))]
+                                [(+ (* (long i) (long (per (unq (:of t))))) (long o)) st])))))))
+          ;; the aggregates that begin at scalar position pos of an object of type t, outermost first (t's own when pos is 0)
+          agg-chain (fn agg-chain [t pos]
+                      (let [t (unq t) pos (long pos)]
+                        (concat (when (and (zero? pos) (#{:struct :union :array} (:k t))) [t])
+                                (case (:k t)
+                                  :array (let [pe (long (per (unq (:of t))))] (when (pos? pe) (agg-chain (:of t) (mod pos pe))))
+                                  :struct (loop [ms (seq (.get ^HashMap (:rec t) :members)) off 0]
+                                            (when-let [m (first ms)]
+                                              (if (and (:bits m) (nil? (:name m)))
+                                                (recur (next ms) off)
+                                                (let [w (long (per (unq (:t m))))]
+                                                  (if (< pos (+ off w)) (agg-chain (:t m) (- pos off)) (recur (next ms) (+ off w)))))))
+                                  nil))))
+          ;; the scalars a value that is not braced takes at scalar position pos of an object of type t (6.7.9p13, p20): a
+          ;; string the outermost character array beginning there; an expression of a struct or union type the outermost
+          ;; compatible aggregate; a scalar one; a value whose type the form does not tell the outermost aggregate (counting
+          ;; high, never low: the builder refuses an element past the count)
+          char-arr? (fn [a] (and (= :array (:k a)) (#{:char :schar :uchar :short :ushort :int :uint :long :ulong} (:k (unq (:of a))))))
+          take-at (fn [t pos v]
+                    (let [ch (agg-chain t pos)
+                          vt (probe-type v)
+                          vt (if (map? vt) (unq vt) vt)]
+                      (long
+                        (cond
+                          (empty? ch) 1
+                          (= vt :string) (if-let [a (first (filter char-arr? ch))] (per a) 1)
+                          (map? vt) (if (#{:struct :union} (:k vt))
+                                      (if-let [a (first (filter #(compatible? (unq %) vt) ch))] (per a) 1)
+                                      1)
+                          :else (per (first ch))))))]
       (loop [els (seq els) idx 0 sub 0 mx 0]
         (if-not els
           (max mx (if (pos? sub) (inc idx) idx))
@@ -2192,21 +2273,16 @@
                     ;; aggregate's first scalar leaves the element's next scalars to them (brace elision, p20)
                     v (second els)
                     [o st] (when (integer? i) (leaf-at et (nnext e)))
-                    s (when o (+ (long o) (long (if (or (and (seq? v) (= 'init (first v))) (string? v)
-                                                         (and (seq? v) (= 'byte-string (first v))))
-                                                   (per (unq st)) 1))))]
+                    s (when o (+ (long o) (long (if (and (seq? v) (= 'init (first v))) (per (unq st)) (take-at st 0 v)))))]
                 (cond
                   (and s (< (long s) ps)) (recur (nnext els) (long i) (long s) (max mx (inc (long i))))
                   (integer? i) (recur (nnext els) (inc (long i)) 0 (max mx (inc (long i))))
                   :else (recur (nnext els) (inc idx) 0 (max mx (inc idx)))))
               (keyword? e) (recur (nnext els) (inc idx) 0 (max mx (inc idx)))
-              (or (and (seq? e) (= 'init (first e)))
-                  (= 1 ps)
-                  (and (string? e) (= :array (:k (unq et))))
-                  (and (seq? e) ('#{compound-lit} (first e))))
+              (or (and (seq? e) (= 'init (first e))) (= 1 ps))
               (let [i (if (pos? sub) (inc idx) idx)] (recur (next els) (inc i) 0 (max mx (inc i))))
               :else
-              (let [s (inc sub)]
+              (let [s (+ sub (take-at et sub e))]
                 (if (>= s ps) (recur (next els) (inc idx) 0 (max mx (inc idx))) (recur (next els) idx s mx))))))))
     (and (seq? init) (= 'lit (first init)) (or (string? (nth init 2)) (seq? (nth init 2))))
     (inc (code-unit-count (unq (parse-type (second init))) (nth init 2)))
@@ -2442,7 +2518,7 @@
                                _ (when (and (empty? els) (= :array (:k t)) (nil? (:n t)) (not (:vla t)))
                                    (err! "array of unknown size with empty initializer"))
                                t (if (and (= :array (:k t)) (nil? (:n t)))
-                                   (assoc t :n (init-count (:of t) (apply list 'init els))) t)
+                                   (vary-meta (assoc t :n (init-count (:of t) (apply list 'init els))) assoc :c/counted true) t)
                                ;; CS174 (b): a single plain element's result, for the constexpr check
                                one (when (and (= 1 (count els)) (not (keyword? (first els)))
                                               (not (and (seq? (first els)) ('#{init at c/embed} (first (first els))))))
@@ -2557,7 +2633,7 @@
 
 (defn- complete-array [t init]
   (if (and (= :array (:k (unq t))) (nil? (:n t)) (not (:vla t)) (some? init))
-    (if-let [n (init-count (:of t) init)] (assoc t :n (long n)) t)
+    (if-let [n (init-count (:of t) init)] (vary-meta (assoc t :n (long n)) assoc :c/counted true) t)
     t))
 
 (defn- composite

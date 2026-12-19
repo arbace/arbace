@@ -2457,6 +2457,29 @@
     (cond-> [(list 'ei (list 'copy a (list 'g (string-static bs esize)) (alength bs)))]
       (pos? rest-n) (conj (list 'ei (list 'zero (addr+ a (alength bs)) rest-n))))))
 
+;; queue 826's review (F2, F3): set by build-init-stores for an initializer that holds a designator, where a subobject can be
+;; written twice: *desig-init* makes a braced value zero its subobject first, and *union-last* holds each union's last member
+(def ^:dynamic *desig-init* false)
+(def ^:dynamic *union-last* nil)
+
+(defn- desig-in?
+  "Whether the initializer form x holds a designator."
+  [x]
+  (and (seq? x) (= 'init (first x))
+       (boolean (some #(or (keyword? %) (and (seq? %) (= 'at (first %))) (desig-in? %)) (rest x)))))
+
+(defn- union-member!
+  "The stores a write of member j of the union of type t at a takes first: when an earlier write of this initializer chose
+  another member, the union zeroed (gcc's find_init_member keeps the earlier value only for the same member, c-typeck.cc;
+  6.7.9p19), and j recorded as its member."
+  [t a j]
+  (if-let [^HashMap m *union-last*]
+    (let [k [a (System/identityHashCode (:rec (unq t)))]
+          old (.get m k)]
+      (.put m k j)
+      (if (and (some? old) (not= old j)) [(list 'ei (list 'zero a (size-of t)))] []))
+    []))
+
 (defn- whole-init?
   "Whether the initializer v given the subobject of type t (a designator's) writes all of it: a scalar's, a braced list's, a
   string's for a character array. An expression for an aggregate's first scalar (brace elision) writes a part, as gcc's
@@ -2505,6 +2528,7 @@
                   (let [[d & more] (rest e)
                         v (second els)
                         [lo hi] (if (vector? d) [(int-of (first d)) (int-of (second d))] [(int-of d) (int-of d)])
+                        _ (when (and n (>= hi (long n))) (refuse :builder "initializer element past the counted size"))
                         bd2 (if (= bd :path) false bd)]
                     (if (seq more)
                       ;; the range's elements but the last given the value alone; the last's path goes on in it
@@ -2549,32 +2573,35 @@
                         (if anon
                           ;; the elements after go on in the anonymous member (gcc: {.b = 1, 2} gives c 2)
                           (let [[_ st off] (nth subs anon)
+                                uz (if union? (union-member! t a anon) [])
                                 [st2 rst] (fill-list st (addr+ a off) els :anon)]
-                            (put! nil st2)
+                            (put! nil (into uz st2))
                             (recur rst (if union? (count subs) (inc anon)) bd2))
                           (let [[_ st off mm] (nth subs j)
                                 sa (addr+ a off)
+                                uz (if union? (union-member! t a j) [])
                                 rst (cond
                                       ;; the path's rest: it goes on in the member (6.7.9p17)
                                       (> (count desig) 1)
                                       (let [[st2 rst] (fill-list st sa (cons (cons 'at (rest desig)) (next els)) :path)]
-                                        (put! nil st2)
+                                        (put! nil (into uz st2))
                                         rst)
-                                      (:bits mm) (do (put! (if union? 0 j) (elem-store st a v mm)) (nnext els))
+                                      (:bits mm) (do (put! (if union? 0 j) (into uz (elem-store st a v mm))) (nnext els))
                                       ;; the value, and for an aggregate's first scalar its brace elision's next ones (p20)
                                       :else (let [[st2 rst] (fill st sa (next els) false)]
-                                              (put! (when (whole-init? st v) (if union? 0 j)) st2)
+                                              (put! (when (whole-init? st v) (if union? 0 j)) (into uz st2))
                                               rst))]
                             (recur rst (inc j) bd2))))
                 (or (>= i (count subs)) (and union? (pos? i))) [(out) els]
-                :else (let [[_ st off mm] (nth subs i)]
+                :else (let [[_ st off mm] (nth subs i)
+                            uz (if union? (union-member! t a i) [])]
                         (if (:bits mm)
                           (let [x (first els)
                                 x (if (and (seq? x) (= 'init (first x))) (second x) x)]
-                            (put! (if union? 0 i) (elem-store st a x mm))
+                            (put! (if union? 0 i) (into uz (elem-store st a x mm)))
                             (recur (next els) (inc i) bd))
                           (let [[st2 rst] (fill st (addr+ a off) els false)]
-                            (put! (if union? 0 i) st2)
+                            (put! (if union? 0 i) (into uz st2))
                             (recur rst (inc i) bd)))))))))
       ;; a scalar in braces: its first element
       (let [[st rst] (fill t a els false)] [st rst]))))
@@ -2620,7 +2647,11 @@
       [(string-stores t a (second x)) (rest els)]
       (and (seq? x) (= 'init (first x)))
       (if (= :m k)
-        [(first (fill-list t a (rest x) true)) (rest els)]
+        ;; explicit braces take no earlier value of the subobject (gcc's push_init_level calls find_init_member only for an
+        ;; implicit level, c-typeck.cc; 6.7.9p19): zeroed first where a designator may have written it (queue 826's review, F2)
+        [(cond->> (first (fill-list t a (rest x) true))
+           *desig-init* (into [(list 'ei (list 'zero a (size-of t)))]))
+         (rest els)]
         [(if (next x) (first (fill t a (rest x) true)) []) (rest els)])
       (and (char-array? t) (string-form? x)) [(string-stores t a x) (rest els)]
       (and (seq? x) (= 'c/embed (first x))) (refuse :embed "#embed in an initializer (CS75)")
@@ -2644,9 +2675,18 @@
         ;; { "abc" } for a character array is "abc" (6.7.11)
         init (if (and (seq? init) (= 'init (first init)) (= 2 (count init)) (char-array? t) (string-form? (second init)))
                (second init) init)
-        stores (if (and (seq? init) (= 'init (first init)))
-                 (if (and (= :m (kind t)) (not (complex? t))) (first (fill-list t a (rest init) true)) (first (fill t a (rest init) true)))
-                 (first (fill t a [init] true)))]
+        counted (:c/counted (meta t))
+        stores (binding [*desig-init* (desig-in? init)
+                         *union-last* (when (desig-in? init) (HashMap.))]
+                 (if (and (seq? init) (= 'init (first init)))
+                   (if (and (= :m (kind t)) (not (complex? t)))
+                     (let [[st rst] (fill-list t a (rest init) true)]
+                       ;; an unsized array's elements beyond the checker's count (init-count) refused, never written (queue
+                       ;; 826's review: the two walks' disagreement, until one walker serves both, after-tag 49)
+                       (when (and counted (seq rst)) (refuse :builder "initializer element past the counted size"))
+                       st)
+                     (first (fill t a (rest init) true)))
+                   (first (fill t a [init] true))))]
     (if (and zero (= :m (kind t)))
       (into [(list 'ei (list 'zero a (size-of t)))] stores)
       (vec stores))))

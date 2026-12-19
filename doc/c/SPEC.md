@@ -665,7 +665,20 @@ aborted. Two choices, carried as recommended, not ruled:
 > It writes only the subobjects it reaches, the element's other earlier values kept (`{ 9, { 2, 3 } }`): 6.7.9p19 overrides
 > "the same subobject", and gcc's `push_init_level` takes the subobject's earlier value for an implicit level
 > (`find_init_member`); built, and a string's braces write the whole array, its rest zeroed (`[0].I = { "a" }` over `"foo"`,
-> c99-init-1's `n`). (b) The whole element replaced (`{ 9, { 0, 0 } }`), ci's before. **Recommendation: (a)**.
+> c99-init-1's `n`). Two limits, both gcc's and built (queue 826's review, F2 and F3): **explicit braces take no earlier value**
+> (gcc calls `find_init_member` for an implicit level only): `{ [0].y = 9, [0] = { 1 } }` gives `{ 1, 0, 0 }`, the braced
+> value's subobject zeroed first; and **a union keeps an earlier value only for the same member** (`find_init_member`'s union
+> case): `{ [0].c = 5, [0].s.b = 7 }` of `union { struct { int a, b; } s; int c; }` gives `s.a` 0, the union zeroed when a
+> path or an element chooses another member than the initializer's last write of it (`{ [0].s.a = 1, [0].s.b = 7 }` keeps
+> `s.a`). (b) The whole element replaced (`{ 9, { 0, 0 } }`), ci's before. **Recommendation: (a)**.
+
+The checker's count of an unsized array's elements (`init-count`) reads a value that is not braced by its form, unchecked: a
+string, an expression of struct or union type (a name, a call, a member, a subscript, a compound literal or cast of a named
+type) writes the outermost subobject it can whole (6.7.9p13, p14), a scalar one; a value whose type the form does not tell
+counts the outermost aggregate beginning there, high and never low (queue 826's review, F1). The builder refuses an element
+past that count by name, "initializer element past the counted size", and never writes it; one walker for both is
+after-tag 49. Still counted high (F4): a union counts as one scalar, so `union { struct { int a, b; } s; int c; } c[] = {
+[0].s.a = 1, 2, 3 }` gets 3 elements where gcc gives 2.
 
 ## 7. Code
 

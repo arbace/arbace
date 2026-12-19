@@ -49,6 +49,12 @@ struct A { int B; short C[2]; };
 union D { int E; double F; struct A G; };
 struct H { char I[6]; int J; };
 struct K { wchar_t L[6]; int M; };
+union U { struct { int a, b; } s; int c; };
+struct UW { union U u; int z, z2; };
+struct Q2 { int x, y; };
+struct P2 { int a; struct Q2 p; };
+struct K2 { int z; wchar_t L[4]; };
+static struct Q2 mk(void) { struct Q2 q = { 3, 4 }; return q; }
 enum { member_one, member_two };
 
 int main(void) {
@@ -83,6 +89,16 @@ int main(void) {
   CASE(w1, struct Q, [1], L({ 1, 2, 3 }, [0].y = 9), L({ 1, 9, 3 }));
   CASE(w2, struct AI, [1], L({ 1, { 2, 3 } }, [0] = 9), L({ 9, { 2, 3 } }));
   CASE(w3, struct AI, [1], L({ 1, { 2, 3 } }, [0] = { 9 }), L({ 9, { 0, 0 } }));
+  /* explicit braces take no earlier value (gcc's push_init_level calls find_init_member for an implicit level only,
+     c-typeck.cc; 6.7.9p19): queue 826's review, w2, w5 and w6 */
+  CASE(rw2, struct Q, [1], L([0].y = 9, [0] = { 1 }), L({ 1, 0, 0 }));
+  CASE(rw5, struct Q, [2], L([0] = 9, 8, [0] = { 1 }), L({ 1, 0, 0 }, { 0 }));
+  CASE(rw6, struct Q, [1], L({ 1, 2, 3 }, [0].y = 9, [0] = { 4 }), L({ 4, 0, 0 }));
+  /* a union's other member: the earlier one not kept (find_init_member keeps a union's earlier value for the same member
+     only): the review's w7 and w8; the same member kept */
+  CASE(rw7, union U, [1], L([0].c = 5, [0].s.b = 7), L({ .s = { 0, 7 } }));
+  CASE(rw8, struct UW, [1], L([0].u.c = 5, [0].u.s.b = 7), L({ { .s = { 0, 7 } }, 0, 0 }));
+  CASE(rw9, union U, [1], L([0].s.a = 1, [0].s.b = 7), L({ .s = { 1, 7 } }));
   /* incomplete arrays: their size from where the elements end */
   { static struct Q t1[] = { [0].x = 1, 5 }; EQ(sizeof t1 / sizeof *t1, 1); EQ(t1[0].y, 5);
     static struct Q t2[] = { [1].y = 1, 2, 3 }; EQ(sizeof t2 / sizeof *t2, 3); EQ(t2[1].z, 2); EQ(t2[2].x, 3);
@@ -90,6 +106,18 @@ int main(void) {
     struct AI t4[] = { [1].C = { 5 }, 6 }; EQ(sizeof t4 / sizeof *t4, 3); EQ(t4[2].B, 6);
     struct AI t5[] = { [1].C[0] = 5, 6, 7 }; EQ(sizeof t5 / sizeof *t5, 3); EQ(t5[1].C[1], 6); EQ(t5[2].B, 7);
     int t6[][3] = { [1][1] = 1, 2, 3 }; EQ(sizeof t6 / sizeof *t6, 3); EQ(t6[1][2], 2); EQ(t6[2][0], 3); }
+  /* incomplete arrays given whole values for aggregates: an expression of the member's struct type, a compound literal, a
+     prefixed string write the whole member (6.7.9p13, p14), and the elements after go on after it (p17): the review's F1,
+     where ci counted one element and dropped the 5 */
+  { static const struct Q2 q0 = { 1, 2 };
+    struct P2 c1[] = { [0].p = q0, 5 }; EQ(sizeof c1 / sizeof *c1, 2); EQ(c1[0].p.y, 2); EQ(c1[1].a, 5);
+    static struct P2 c1c[] = { [0].p = (struct Q2){ 1, 2 }, 5 }; EQ(sizeof c1c / sizeof *c1c, 2); EQ(c1c[0].p.y, 2); EQ(c1c[1].a, 5);
+    struct P2 c1a[] = { [0].p = (struct Q2){ 1, 2 }, 5 }; EQ(sizeof c1a / sizeof *c1a, 2); EQ(c1a[1].a, 5);
+    static struct K2 c2[] = { [0].L = L"ab", 5 }; EQ(sizeof c2 / sizeof *c2, 2); EQ(c2[0].L[1], L'b'); EQ(c2[1].z, 5);
+    struct P2 c3[] = { 1, q0, 2, q0, 3, q0 }; EQ(sizeof c3 / sizeof *c3, 3); EQ(c3[2].a, 3); EQ(c3[2].p.y, 2);
+    static struct H c4[] = { "ab", 1, "cd", 2 }; EQ(sizeof c4 / sizeof *c4, 2); EQ(c4[1].I[1], 'd'); EQ(c4[1].J, 2);
+    struct P2 c5[] = { [0].p = mk(), 5, 6 }; EQ(sizeof c5 / sizeof *c5, 2); EQ(c5[1].a, 5); EQ(c5[1].p.x, 6);
+    EQ(c5[1].p.y, 0); struct P2 c6[] = { [1].p = mk(), 7 }; EQ(sizeof c6 / sizeof *c6, 3); EQ(c6[2].a, 7); }
 
   /* C11 6.7.9, EXAMPLE 3: elided braces */
   CASE(ex3, int, [4][3], L(1, 3, 5, 2, 4, 6, 3, 5, 7), L({ 1, 3, 5 }, { 2, 4, 6 }, { 3, 5, 7 }));
