@@ -1369,7 +1369,7 @@
            "; sample.ae, the package's namespace file, set apart (javac's loads BindingField, BindingField2 and BindingImport too)")]
      ["java tree" (some? jb) (str "jdk26u's tree at jdk/javac/platform.sha256's commit: " (or jb "none (bin/jdk26u fetch)"))]]))
 
-(declare js-error-records js-tree js-front-matter)
+(declare js-error-records js-tree js-front-matter js-fixture-rejects sha256-file)
 
 (defn- js-rows
   "JavaScript's own controls (queue 792): the request's keys seen crossing the pipe, each in process and attached: :goal (the
@@ -1439,6 +1439,11 @@
                   [nm (and (vector? v) (= :thrown (first v)) (= :reader (:class (nth v 2 nil))) (true? (:crash (nth v 2 nil)))
                            (boolean (re-find re (str (second v)))))
                    v]))
+        ;; (review 792, L1) a dump that is a program but not the file's (its layer empty): :misread, the crop's round-trip checks
+        mis (let [e (fake "misread" "printf '^{:pos [0 0] :tokens []}\\n(js/Program :script [])'")]
+              (with-redefs-fn {(requiring-resolve 'arbace.attach.js/locate) (fn [] {:exe e :key "-" :from :fake})}
+                #(outcome (fn [] ((requiring-resolve 'arbace.attach.js/read-local) a1)))))
+        mis-ok (and (map? mis) (string? (:misread mis)) (str/starts-with? (:misread mis) "full: "))
         ;; the environment: a server started with JSI_EXE refused at its start
         [ecls emsg] (refusal #(at/attach :js {:env {"JSI_EXE" "/bin/false"}}))
         _ (at/detach :js)
@@ -1453,7 +1458,11 @@
                 (try (with-redefs-fn {(requiring-resolve 'arbace.attach.js/jsi-key) (fn [_] (apply str (repeat 64 "0")))}
                        #(outcome loc))
                      (finally (reset! latom old))))
-        jsi-ok (and (map? here) (= :checkout (:from here)) (= key-now (:key here))
+        ;; (review 792, L2) the checkout's jsi run from a copy of the server's own, its bytes the checkout's
+        co (str root "/.tmp/repr-js/jsi/jsi")
+        copied (and (map? here) (not= co (:exe here)) (.isFile (java.io.File. ^String (:exe here)))
+                    (= (:sha256 here) (sha256-file co)) (= (:sha256 here) (sha256-file (:exe here))))
+        jsi-ok (and (map? here) (= :checkout (:from here)) (= key-now (:key here)) copied
                     ((thrown? #"is at key [0-9a-f]{64}, the checkout's jsi key is 0{64} \(bin/repr-js build\)") stale))
         ;; canon-removed: sample 1's program, its metadata's entries in the other order
         v1 (nth local (ix (p? "jsi/run/templates.js" {:full true})))
@@ -1478,30 +1487,52 @@
         neg (fn [phase] (str "/*---\ndescription: a control\nnegative:\n  phase: " phase "\n  type: SyntaxError\n---*/\n"))
         _ (doseq [[n t] [["test/a/parse.js" (str (neg "parse") "$DONOTEVALUATE();\nvar = 1;\n")]
                          ["test/a/runtime.js" (str (neg "runtime") "var = 1;\n")]
+                         ;; (review 792, H1) a resolution negative's own text rejected: no justification
+                         ["test/a/res.js" (str "/*---\ndescription: a resolution negative\nnegative:\n  phase: resolution\n  type: SyntaxError\nflags: [module]\n---*/\n"
+                                              "var = 1;\n")]
                          ["test/a/none.js" "/*---\ndescription: no negative\n---*/\nvar = 1;\n"]
                          ["test/a/good.js" "/*---\ndescription: valid\n---*/\nvar x = 1.5;\n"]
+                         ;; (review 792, M1) a parse negative read to forms
+                         ["test/a/acc.js" (str (neg "parse") "var x = 1;\n")]
                          ["test/a/imp_FIXTURE.js" "export var = 1;\n"]
                          ["test/a/imp.js" (str "/*---\ndescription: imports its fixture\nnegative:\n  phase: resolution\n  type: SyntaxError\nflags: [module]\n---*/\n"
                                               "$DONOTEVALUATE();\nimport './imp_FIXTURE.js';\n")]
+                         ;; (review 792, H1) a fixture rejected whose importer is a parse negative, not in the record
+                         ["test/a/pneg_FIXTURE.js" "export var = 1;\n"]
+                         ["test/a/pneg.js" (str (neg "parse") "flags: [module]\n$DONOTEVALUATE();\nimport './pneg_FIXTURE.js';\nvar = 1;\n")]
+                         ;; a row of the record that reads: stale
+                         ["test/a/stale_FIXTURE.js" "export var x = 1;\n"]
                          ["test/a/b/dyn_FIXTURE.js" "let x;\nlet x;\n"]
                          ["test/a/dyn.js" (str "/*---\ndescription: catches its fixture's SyntaxError\nflags: [module, async]\n---*/\n"
                                                 "import('./b/dyn_FIXTURE.js').catch(error => {\n  assert.sameValue(error.name, 'SyntaxError');\n}).then($DONE, $DONE);\n")]]]
             (write-bytes (str td "/" n) (.getBytes ^String t "UTF-8")))
-        items (for [[r g] [["test/a/parse.js" :script] ["test/a/runtime.js" :script] ["test/a/none.js" :strict] ["test/a/good.js" :script]
-                           ["test/a/imp_FIXTURE.js" :module] ["test/a/b/dyn_FIXTURE.js" :module] ["test/a/absent.js" :script]]]
+        ;; the fixtures' record of this tree (test/js/attach-fixture-rejects.edn's form)
+        fx-rec {"test/a/imp_FIXTURE.js" {:error "Unexpected token" :by "test/a/imp.js" :phase "resolution"}
+                "test/a/b/dyn_FIXTURE.js" {:error "Identifier 'x' has already been declared" :by "test/a/dyn.js" :phase "parse"}
+                "test/a/stale_FIXTURE.js" {:error "Unexpected token" :by "nothing" :phase "parse"}}
+        items (for [[r g] [["test/a/parse.js" :script] ["test/a/runtime.js" :script] ["test/a/res.js" :module] ["test/a/none.js" :strict]
+                           ["test/a/good.js" :script] ["test/a/acc.js" :strict] ["test/a/imp_FIXTURE.js" :module] ["test/a/pneg_FIXTURE.js" :module]
+                           ["test/a/stale_FIXTURE.js" :module] ["test/a/b/dyn_FIXTURE.js" :module] ["test/a/absent.js" :script]]]
                 {:id (str "test262/" r "#" (name g)) :corpus "test262" :args {:root td :path r :goal g :full true}})
         lf (str root "/.tmp/attach-check/js-errors.list")
         _ (write-bytes lf (.getBytes (str (str/join "\n" (map pr-str items)) "\n") "UTF-8"))
         w (java.io.StringWriter.)
         ok (binding [*out* w]
-             (with-redefs-fn {#'js-tree (fn [_ _ _] td)}
+             (with-redefs-fn {#'js-tree (fn [_ _ _] td) #'js-fixture-rejects (fn [_] fx-rec)}
                #(try (corpus root :js (str "list:" lf) "both" 1) (catch Throwable e (println "thrown:" (.getMessage e)) :thrown))))
-        ulines (filter #(re-find #"^UNRECORDED ERROR test262/" (str/trim %)) (str/split-lines (str w)))
-        tlines (filter #(re-find #"^UNRECORDED test262/" (str/trim %)) (str/split-lines (str w)))
-        er-ok (and (false? ok) (= 2 (count ulines)) (= 1 (count tlines))
-                   (str/includes? (first tlines) "UNRECORDED test262/test/a/absent.js#script: no recorded failure")
-                   (str/includes? (first ulines) "UNRECORDED ERROR test262/test/a/runtime.js#script: the record's rejection is {:phase \"runtime\"")
-                   (str/includes? (second ulines) "UNRECORDED ERROR test262/test/a/none.js#strict: no recorded rejection"))
+        olines (map str/trim (str/split-lines (str w)))
+        named (fn [re] (filter #(re-find re %) olines))
+        ulines (named #"^UNRECORDED ERROR test262/") tlines (named #"^UNRECORDED test262/")
+        alines (named #"^ACCEPTED NEGATIVE test262/") plines (named #"^PASSES NOW test262/")
+        want-u ["UNRECORDED ERROR test262/test/a/runtime.js#script: the record's rejection is {:phase \"runtime\""
+                "UNRECORDED ERROR test262/test/a/res.js#module: the record's rejection is {:phase \"resolution\""
+                "UNRECORDED ERROR test262/test/a/none.js#strict: no recorded rejection"
+                "UNRECORDED ERROR test262/test/a/pneg_FIXTURE.js#module: no recorded rejection"]
+        er-ok (and (false? ok) (= 4 (count ulines)) (= 1 (count tlines)) (= 1 (count alines)) (= 1 (count plines))
+                   (every? true? (map str/starts-with? ulines want-u))
+                   (str/starts-with? (first tlines) "UNRECORDED test262/test/a/absent.js#script: no recorded failure")
+                   (str/starts-with? (first alines) "ACCEPTED NEGATIVE test262/test/a/acc.js#strict: its negative is phase parse")
+                   (str/starts-with? (first plines) "PASSES NOW test262/test/a/stale_FIXTURE.js#module: recorded rejected"))
         fm-cases [["/*---\nflags:\n  - noStrict\n  - module # c\nfeatures: [a,\n  b]\nnegative:\n  phase: parse\n  type: SyntaxError\n---*/"
                    {:flags #{"noStrict" "module"} :features #{"a" "b"} :phase "parse" :type "SyntaxError"}]
                   ["/*---\ndescription: |\n  flags: [raw]\nflags: [onlyStrict]\nnegative: {phase: resolution, type: SyntaxError}\n---*/"
@@ -1517,20 +1548,24 @@
            "; jsi's rejections error forms in its words (grammar, early error, a module's syntax in a script, not UTF-8) both ways: " err-ok
            "; a lone surrogate's string both ways: " lone-ok "; :pathz, :full \"no\", :goal :jsx, a relative :root, a :root not there, an empty :path, out of :root, "
            "an absolute :path, a directory, a file not there, a link out of :root refused both ways: " refused-ok "; ..x.js read both ways: " dots-ok)]
-     ["js reader failures" (every? second fails)
-      (str "jsi stood in for, in process: " (str/join "; " (for [[nm ok v] fails] (str nm " " (if ok "thrown as the reader's (:crash)" (str "NOT: " (pr-str v)))))))]
+     ["js reader failures" (and (every? second fails) mis-ok)
+      (str "jsi stood in for, in process: " (str/join "; " (for [[nm ok v] fails] (str nm " " (if ok "thrown as the reader's (:crash)" (str "NOT: " (pr-str v))))))
+           "; a program with an empty layer for templates.js (:full): " (if mis-ok (str ":misread " (pr-str (:misread mis))) (str "NOT a misread: " (pr-str mis))))]
      ["js environment" env-ok (str "a server started with JSI_EXE=/bin/false: " (if ecls (str (name ecls) ": " emsg) (str "NOT refused: " (pr-str emsg))))]
      ["js jsi" (boolean jsi-ok)
-      (str "the reader: " (pr-str here) " (the checkout's jsi key " key-now "); with the checkout's key another: " (pr-str stale))]
+      (str "the reader: " (pr-str here) " (the checkout's jsi key " key-now "), run from a copy of its own, the checkout's bytes: " copied
+           "; with the checkout's key another: " (pr-str stale))]
      ["js canon-removed" (and reordered (nil? c-sorted) (some? c-undone))
       (str "sample 1's program, its metadata's entries in the other order: " (or c-sorted "the same") "; with js-sorted undone: " (or c-undone "NOT refused"))]
      ["js lines round trip" (boolean (first relines))
       (str "templates.js's attached :lines value printed (" (second relines) " characters) and read again in process: "
            (if (first relines) "the same forms" "NOT the same forms"))]
      ["js error records" (boolean er-ok)
-      (str "a run of .tmp/attach-check/js-t262 both ways (a parse negative, a fixture whose importer is a resolution negative, a fixture a directory below "
-           "whose importer catches its SyntaxError of import(), a valid file; a runtime "
-           "negative and a test with none, rejected; a file not there, thrown): " (pr-str ok) ", " (str/join " | " (map #(let [t (str/trim %)] (subs t 0 (min 160 (count t)))) (concat ulines tlines))))]]))
+      (str "a run of .tmp/attach-check/js-t262 both ways with its own fixtures' record (a parse negative rejected; recorded fixtures "
+           "rejected with their messages; a valid file; rejected, unrecorded: a runtime negative, a resolution negative, a test with "
+           "none, a fixture whose importer is a parse negative; a parse negative read to forms; a recorded fixture that reads; a file "
+           "not there, thrown): " (pr-str ok) ", "
+           (str/join " | " (map #(subs % 0 (min 120 (count %))) (concat ulines tlines alines plines))))]]))
 
 (defn- crop-rows
   "[[NAME OK DETAIL] ...] of a crop of crop-samples."
@@ -2282,51 +2317,24 @@
   (let [fm (js-front-matter ((requiring-resolve 'arbace.repr.js/slurp-text) file))]
     (when (:phase fm) (select-keys fm [:phase :type]))))
 
-(defn- js-fixture-importers
-  "The tests that import a test262 fixture (queue 792): the tests of its directory and of the one above it (a test imports a
-  fixture of a subdirectory: import-defer's), by path (C locale order), whose text names the fixture's file, or names a fixture
-  there that names it (a chain of fixtures, as namespace-import-source-and-export's): [[PATH TEXT] ...], PATH relative to the
-  tree."
-  [^String tree ^String rel]
-  (let [dir (or (.getParent (java.io.File. rel)) "")
-        dirs (distinct (remove nil? [dir (.getParent (java.io.File. dir))]))
-        slurp-text @(requiring-resolve 'arbace.repr.js/slurp-text)
-        files (sort utf8-order (for [dd dirs ^String n (or (.list (java.io.File. tree ^String dd)) [])
-                                     :when (and (str/ends-with? n ".js") (.isFile (java.io.File. tree (str dd "/" n))))]
-                                 (str dd "/" n)))
-        text (into {} (for [p files] [p (slurp-text (str tree "/" p))]))
-        base #(.getName (java.io.File. ^String %))
-        fixtures (filter #(str/ends-with? % "_FIXTURE.js") files)
-        ;; the fixture's name and every fixture's that names one of the names so far
-        names (loop [ns #{(base rel)}]
-                (let [more (into ns (for [x fixtures :when (some #(str/includes? (text x) %) ns)] (base x)))]
-                  (if (= more ns) ns (recur more))))]
-    (for [p files :when (and (not (str/ends-with? p "_FIXTURE.js")) (some #(str/includes? (text p) %) names))]
-      [p (text p)])))
-
-(defn- js-fixture-negative
-  "The expectation that justifies a test262 fixture's rejection in the module goal (queue 792, CR10-JS7), from its importers
-  (js-fixture-importers): the first negative in phase parse or resolution, {:phase :type :by TEST} (the fixture is the module
-  that test imports, which must not parse); else the first that imports it with import() and asserts its SyntaxError
-  (\"error.name, 'SyntaxError'\" in the catch: the fixture's own parse as a module fails, observed by the importer), {:phase
-  \"parse\" :type \"SyntaxError\" :by TEST :asserted ...}; else the first importer's negative (or none) with :by, which justifies
-  nothing; nil when no test imports it."
-  [^String tree ^String rel]
-  (let [ims (for [[t txt] (js-fixture-importers tree rel)]
-              [t txt (let [fm (js-front-matter txt)] (when (:phase fm) (select-keys fm [:phase :type])))])]
-    (or (some (fn [[t _ n]] (when (#{"parse" "resolution"} (:phase n)) (assoc n :by t))) ims)
-        (some (fn [[t ^String txt _]] (when (and (str/includes? txt "import(") (str/includes? txt "error.name, 'SyntaxError'"))
-                                        {:phase "parse" :type "SyntaxError" :by t
-                                         :asserted "import() of the fixture caught, error.name SyntaxError"}))
-              ims)
-        (when-let [[t _ n] (first ims)] (assoc (or n {}) :by t)))))
+(defn- js-imports
+  "The fixtures a test262 file imports (queue 792's review, H1): each string literal of its text naming a _FIXTURE.js by a path
+  relative to the file (./ or ../), resolved against the file's directory: a set of paths relative to the tree. (A specifier
+  built at run time names nothing here: its fixture has no importer, and is read.)"
+  [^String rel ^String text]
+  (let [dir (.getParent (java.nio.file.Paths/get rel (make-array String 0)))]
+    (set (for [[_ sp] (re-seq #"['\"](\.\.?/[^'\"\n]*_FIXTURE\.js)['\"]" text)
+               :let [p (.normalize (if dir (.resolve dir ^String sp) (java.nio.file.Paths/get ^String sp (make-array String 0))))
+                     ps (str p)]
+               :when (not (str/starts-with? ps ".."))]
+           ps))))
 
 (defn- js-items
   "JavaScript's corpus (queue 792), test262[@ROOT]: test262 at its pin (js-tree's), its files as bin/repr-js check plans them
   (arbace.repr.js.check's plan; bin/lib/repr-js/corpus.bash's lister, test/ and harness/'s .js files): harness/'s in the
   script goal; each _FIXTURE.js in the
-  module goal (a module a test imports, CR10-JS7), one whose every importer (js-fixture-importers) is out of scope classed apart
-  with them; each test in the goals its flags give (module, raw and noStrict the script
+  module goal (a module a test imports, CR10-JS7), one every test reaching it (js-imports: by the specifiers' paths, through
+  the fixtures that import it) is out of scope classed apart with them; each test in the goals its flags give (module, raw and noStrict the script
   goal, onlyStrict strict, else script and strict), a test naming a feature test/js/features.edn puts out of scope (JSS7 (a),
   stage 3) classed apart, not read (counted on the standard error), as the crop's own check classes it. Each read in mode
   :full, under :root the tree; the id test262/PATH#GOAL, the item's :corpus test262. Refused before any read: a tree that is
@@ -2360,16 +2368,28 @@
                  slurp-text @(requiring-resolve 'arbace.repr.js/slurp-text)
                  classed (atom 0) classed-fixtures (atom 0)
                  item (fn [r g] {:id (str id "/" r "#" (name g)) :corpus id :args {:root tree :path r :goal g :full true}})
+                 ;; each test's and fixture's front matter and imports, read once (review 792, H1: importers by the specifier's path)
+                 info (into {} (for [^String r rels :when (not (str/starts-with? r "harness/"))
+                                     :let [t (slurp-text (str tree "/" r))]]
+                                 [r {:fm (fm t) :imports (js-imports r t)}]))
+                 importers (reduce-kv (fn [m r {:keys [imports]}] (reduce #(update %1 %2 (fnil conj []) r) m imports)) {} info)
+                 ;; the tests that reach a fixture, through the fixtures that import it
+                 tests-of (fn tests-of [fx seen]
+                            (set (mapcat (fn [i] (cond (not (str/ends-with? i "_FIXTURE.js")) [i]
+                                                       (seen i) []
+                                                       :else (tests-of i (conj seen i))))
+                                         (get importers fx))))
                  its (vec (mapcat
                             (fn [^String r]
                               (cond (str/starts-with? r "harness/") [(item r :script)]
-                                    ;; a fixture whose every importer is out of scope is too (classed apart, CR10-JS7)
+                                    ;; a fixture every test reaching it out of scope is too (classed apart, CR10-JS7); one no test
+                                    ;; reaches is read
                                     (str/ends-with? r "_FIXTURE.js")
-                                    (let [ims (js-fixture-importers tree r)]
-                                      (if (and (seq ims) (every? (fn [[_ txt]] (some oos (:features (fm txt)))) ims))
+                                    (let [ts (tests-of r #{r})]
+                                      (if (and (seq ts) (every? #(some oos (:features (:fm (info %)))) ts))
                                         (do (swap! classed-fixtures inc) [])
                                         [(item r :module)]))
-                                    :else (let [m (fm (slurp-text (str tree "/" r)))
+                                    :else (let [m (:fm (info r))
                                                 fl (or (:flags m) #{})]
                                             (if (some oos (:features m))
                                               (do (swap! classed inc) [])
@@ -2379,26 +2399,29 @@
              (binding [*out* *err*]
                (println (str "attach corpus js: " id ": " (count rels) " files, " (count its) " reads; " @classed
                              " tests out of scope classed apart, not read (test/js/features.edn, JSS7 (a)), and " @classed-fixtures
-                             " fixtures every test importing them out of scope")))
+                             " fixtures every test reaching them (by their specifiers' paths) out of scope")))
              its))
          (str/split spec #","))))
 
-(defn- js-error-records
-  "The reads test262 may find rejected, an error form (queue 792, CR10-JS7): its own expectations, by id (PATH#GOAL), read from
-  the file when a read is rejected: a test's negative (front matter), {:phase :type}; a fixture's, the negative of the test of
-  its directory that names it (js-fixture-negative, :by that test); nil for a file test262 does not expect rejected. Only
-  phases parse and resolution justify a rejection (error-records' :match): a runtime negative, or none, makes it a reader
-  finding, UNRECORDED ERROR by name."
+(defn- js-fixture-rejects
+  "test/js/attach-fixture-rejects.edn: {FIXTURE {:error :by :phase :import :why}}."
   [^String root]
-  (let [tree (js-tree root "test262" nil)]
+  (read-string (slurp (str root "/test/js/attach-fixture-rejects.edn"))))
+
+(defn- js-error-records
+  "The reads test262 requires rejected, and the evidence by which (queue 792, CR10-JS7; its review's H1 and M1), by id
+  (PATH#GOAL): a test's negative, its front matter's {:phase :type} (the phase named in every row: only phase parse justifies the
+  test's own rejection, and requires it: a resolution negative fails at link, after the file parsed, a runtime one later); a
+  fixture's, its row of test/js/attach-fixture-rejects.edn (:fixture true: jsi's message, the importer and the import requiring
+  it), exact both ways; nil for any other file, harness/'s and a fixture not there, which must read."
+  [^String root]
+  (let [tree (js-tree root "test262" nil)
+        fx (js-fixture-rejects root)]
     {"test262" (fn [^String k]
-                 (when tree
-                   (let [rel (subs k 0 (max 0 (.lastIndexOf k "#")))
-                         f (str tree "/" rel)]
-                     (when (.isFile (java.io.File. f))
-                       (if (str/ends-with? rel "_FIXTURE.js")
-                         (js-fixture-negative tree rel)
-                         (js-negative f))))))}))
+                 (let [rel (subs k 0 (max 0 (.lastIndexOf k "#")))]
+                   (cond (str/ends-with? rel "_FIXTURE.js") (some-> (get fx rel) (assoc :fixture true))
+                         (str/starts-with? rel "harness/") nil
+                         tree (let [f (str tree "/" rel)] (when (.isFile (java.io.File. f)) (js-negative f))))))}))
 
 (defn- go-thrown-records
   "The reads Go's corpora may find thrown, by name (queue 789's review, M1): per corpus, {KEY MESSAGE}, test/repr/go/
@@ -2507,24 +2530,42 @@
   error form, or a valid file rejected, passed as the same): crop -> {:records (fn [root] {CORPUS {KEY WANT} | :unchecked})
   :match (fn [WANT E] true when E is WANT's rejection)}, an item's id CORPUS/KEY. An error form whose corpus has no row, whose
   KEY has none, or that its row does not match fails by name (UNRECORDED ERROR); a corpus :unchecked is judged by equality
-  only. Rust's: rustc's diagnostic, its message and span (an error form with no diagnostic, the native reader's own failure,
-  never matches); Go's: none recorded by name (go-error-records)."
+  only. With :expected (fn [WANT] [LABEL MESSAGE] or nil, review 792's M1), the record requires its rows rejected too: a read
+  to forms under a key whose row it names fails by name (LABEL), counted apart. Rust's: rustc's diagnostic, its message and span
+  (an error form with no diagnostic, the native reader's own failure, never matches); Go's: none recorded by name
+  (go-error-records); JavaScript's: test262's parse negatives and test/js/attach-fixture-rejects.edn, both required."
   {:go {:records go-error-records :match (fn [_ _] false)}
    ;; JavaScript's (queue 792, CR10-JS7): test262's own expectation (js-error-records), the constructor its negative's type, in
- ;; phase parse or resolution alone (a runtime negative justifies no rejection), and a message (a nil or empty one never matches)
- :js {:records js-error-records
-      :match (fn [want e]
-               (boolean (and (map? want) (#{"parse" "resolution"} (:phase want)) (seq? e) (= 'js/error (first e))
-                             (= (str (:type want)) (str (second e))) (string? (nth e 2 nil)) (seq (nth e 2 nil)))))}
- :rust {:records rust-error-records
+   ;; phase parse alone (its review's H1: a resolution or runtime negative justifies no rejection of the test's own text), and a
+   ;; message (a nil or empty one never matches); a fixture its row's, a SyntaxError with jsi's message. Both are required
+   ;; (:expected, its review's M1): a read to forms that the record expects rejected fails by name
+   :js {:records js-error-records
+        :match (fn [want e]
+                 (boolean (and (map? want) (seq? e) (= 'js/error (first e)) (string? (nth e 2 nil)) (seq (nth e 2 nil))
+                               (if (:fixture want)
+                                 (and (= 'SyntaxError (second e)) (= (:error want) (nth e 2)))
+                                 (and (= "parse" (:phase want)) (= (str (:type want)) (str (second e))))))))
+        :expected (fn [want]
+                    (cond (:fixture want)
+                          ["PASSES NOW" (str "recorded rejected (test/js/attach-fixture-rejects.edn: " (pr-str (:error want)) ", by "
+                                             (:by want) "), read to forms: the row is stale")]
+                          (= "parse" (:phase want))
+                          ["ACCEPTED NEGATIVE" (str "its negative is phase parse, type " (:type want)
+                                                    " (test262's front matter), read to forms: a reader finding")]))}
+   :rust {:records rust-error-records
           :match (fn [want e]
                    (boolean (and (seq? e) (= 'rs/error (first e)) (map? (nth e 2 nil))
                                  (= (:span want) (:span (nth e 2))) (= (:error want) (rust-rejection-message (second e))))))}})
 
+(defn- record-want
+  "The row of key K in corpus C of an error record REC (error-records'), or nil."
+  [rec c k]
+  (let [rc (get rec c)] (cond (map? rc) (get rc k) (fn? rc) (rc k))))
+
 (defn- error-unrecorded
   "Why the error form E of an item read in corpus C under key K is not its record's (error-records' ER, its records REC), or nil."
   [er rec c k e]
-  (let [rc (get rec c) want (cond (map? rc) (get rc k) (fn? rc) (rc k))]
+  (let [rc (get rec c) want (record-want rec c k)]
     (cond (= :unchecked rc) nil
           (nil? rc) (str "no record of corpus " c)
           (nil? want) (str "no recorded rejection of " (pr-str k) " in corpus " c)
@@ -2544,7 +2585,8 @@
   thrown, or none selected); when a corpus's reads thrown (both ways alike, or on the one side read) are more than its bound
   in test/core/attach-thrown.edn (the crop's corpus by the item's :corpus, else its id's first name; a corpus not there, none);
   where the crop has thrown-records, on a thrown read not recorded there by its id and message (queue 789's review, M1);
-  where the crop has error-records, on an error form not recorded there (queue 790's review, M1); and on a value with :misread (the reader's own check that its forms file reads back as its forms, Haskell's), named and
+  where the crop has error-records, on an error form not recorded there (queue 790's review, M1), and with its :expected on
+  a read to forms the record requires rejected (review 792, M1); and on a value with :misread (the reader's own check that its forms file reads back as its forms, Haskell's), named and
   counted apart, never the same (the review's L1)."
   [^String root crop ^String spec ^String mode step]
   (let [items (cond (str/starts-with? spec "torture:") (torture-items (subs spec 8))
@@ -2583,7 +2625,7 @@
         ;; failure, by name, as before (the re-attach below), and only a completed read counts toward N
         recycle (long (or (some-> (System/getenv "ARBACE_ATTACH_RECYCLE") not-empty Long/parseLong) (get recycle-reads crop 0)))
         since (atom 0) recycled (atom 0)
-        er (error-records crop) erec (when er ((:records er) root)) nerr (atom 0) unerr (atom 0)
+        er (error-records crop) erec (when er ((:records er) root)) nerr (atom 0) unerr (atom 0) accepted (atom 0)
         corpus-of (fn [it] (or (:corpus it) (first (str/split (str (:id it)) #"/"))))
         attach! (fn [] (let [h (at/attach crop)] (when (nil? @start) (reset! start (:start-ms h))) h))
         ;; the in-process reader loaded before the first read, its time the in-process path's start-up (the server's is its hello)
@@ -2649,6 +2691,14 @@
               (when u
                 (swap! unerr inc)
                 (println (str "   UNRECORDED ERROR " (:id it) ": " u "; the read's: " (cut (pr-str (:error v))))))))
+          ;; (review 792, M1: a crop whose record requires rejections (:expected), a read to forms the record expects rejected, by
+          ;; name: a reader finding, or a stale row)
+          (when (and (not why) er (:expected er) (map? v) (:forms v) (not (:error v)))
+            (let [c (corpus-of it) id (str (:id it))
+                  k (when (str/starts-with? id (str c "/")) (subs id (inc (count c))))]
+              (when-let [[label msg] (when-let [w (record-want erec c k)] ((:expected er) w))]
+                (swap! accepted inc)
+                (println (str "   " label " " (:id it) ": " msg)))))
           ;; (queue 787c, the review's L1: a value whose forms file does not read back as its forms, named, counted apart)
           (when (and (not why) (map? v) (:misread v))
             (swap! misread inc)
@@ -2666,6 +2716,7 @@
                     (when-not both? (str ", " nthr " thrown"))
                     (when (pos? (long @misread)) (str ", " @misread " misread (not judged)"))
                     (when er (str ", " @nerr " error forms checked against the record, " @unerr " not its"))
+                    (when (and er (:expected er)) (str ", " @accepted " read to forms where the record requires a rejection"))
                     (when loc? (str "; in process " @tl " ms (" (fps @tl) " a second), the reader's load " load-ms " ms"))
                     (when rem? (str "; attached " @tr " ms (" (fps @tr) " a second; the server's reader " (quot (long @tv) 1000)
                                     " ms of it, the rest the messages' encoding, the pipe and their decoding), the server's start-up " @start " ms, "
@@ -2681,10 +2732,12 @@
         (println (str "   UNRECORDED " (name crop) ": " @unrecorded " of " nthr " thrown reads not the reader's record's, by id and message")))
       (when (pos? (long @unerr))
         (println (str "   UNRECORDED ERROR " (name crop) ": " @unerr " of " @nerr " error forms not the reader's record's")))
+      (when (pos? (long @accepted))
+        (println (str "   NOT REJECTED " (name crop) ": " @accepted " reads to forms the record requires rejected")))
       (when (pos? (long @stale))
         (println (str "   PASSES NOW " (name crop) ": " @stale " reads recorded thrown gave a value (stale rows)")))
       (and (zero? (long @bad)) (pos? judged) (empty? over) (zero? (long @misread)) (zero? (long @unrecorded)) (zero? (long @unerr))
-           (zero? (long @stale))))))
+           (zero? (long @stale)) (zero? (long @accepted))))))
 
 (defn main [& args]
   (let [root (at/root)

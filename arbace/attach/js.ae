@@ -123,7 +123,8 @@
 (clean-stale!)
 
 (defn- extract!
-  "The program's jsi (its bytes B, its record REC) written into a directory of this process's, executable; its path."
+  "jsi's bytes B (a program's, its record REC; the checkout's, nil) written into a directory of this process's, executable; its
+  path."
   ^String [^bytes b rec]
   (let [d (.toFile (java.nio.file.Files/createTempDirectory (str "attach-js-" (.pid (java.lang.ProcessHandle/current)) "-jsi-")
                                                            (make-array java.nio.file.attribute.FileAttribute 0)))
@@ -135,9 +136,11 @@
 (def ^:private located (atom nil))
 
 (defn locate
-  "jsi's executable for this process, found once (CR10-JS2): {:exe PATH :key KEY :from :program|:checkout}. A compiled program's
-  (the resource, its bytes its record's :sha256; not in a program, its :key the checkout's key too), else the checkout's
-  .tmp/repr-js/jsi/jsi whose key file names the checkout's key; else refused, by name."
+  "jsi's executable for this process, found once (CR10-JS2): {:exe PATH :key KEY :sha256 S :from :program|:checkout}. A compiled
+  program's (the resource, its bytes its record's :sha256; not in a program, its :key the checkout's key too), else the
+  checkout's .tmp/repr-js/jsi/jsi whose key file names the checkout's key before and after its bytes are read; else refused, by
+  name. Either is copied into a directory of this process's own (extract!) and run from there, :sha256 its bytes' (review 792,
+  L2)."
   []
   (or @located
       (let [r (root)
@@ -153,7 +156,7 @@
                     (let [k (jsi-key r)]
                       (when-not (= k (:key rec))
                         (refuse (str "the jsi on the path (" program-resource ") is at key " (:key rec) ", the checkout's jsi key is " k)))))
-                  {:exe (extract! b rec) :key (:key rec) :from :program})
+                  {:exe (extract! b rec) :key (:key rec) :sha256 s :from :program})
                 (let [k (jsi-key r)
                       d (java.io.File. r ".tmp/repr-js/jsi")
                       exe (java.io.File. d "jsi")
@@ -161,7 +164,14 @@
                       have (when (.isFile kf) (str/trim (slurp kf)))]
                   (cond (not (.canExecute exe)) (refuse (str "no jsi at " (.getPath exe) " (bin/repr-js build)"))
                         (not= k have) (refuse (str "the jsi at " (.getPath exe) " is at key " (or have "none") ", the checkout's jsi key is " k " (bin/repr-js build)"))
-                        :else {:exe (.getPath exe) :key k :from :checkout})))]
+                        ;; (review 792, L2) the checkout's jsi copied into this process's own directory, as a program's, and
+                        ;; hashed there: a rebuild (jsi_build's mv -f) under a running server no longer switches its binary;
+                        ;; the key file read again after the copy, so the bytes copied are the key's
+                        :else (let [^bytes b (java.nio.file.Files/readAllBytes (.toPath exe))
+                                    again (when (.isFile kf) (str/trim (slurp kf)))]
+                                (when-not (= k again)
+                                  (refuse (str "the jsi at " (.getPath exe) " changed while copied (its key file " (or again "gone") ", was " k ")")))
+                                {:exe (extract! b nil) :key k :sha256 (sha256-bytes b) :from :checkout}))))]
         (reset! located v))))
 
 (defn start!
@@ -201,7 +211,8 @@
       (finally (.delete err)))))
 
 (defn read-local
-  "repr/js's read of {:root :path :goal :full}: {:forms [PROGRAM]} or {:error (js/error ...)}."
+  "repr/js's read of {:root :path :goal :full}: {:forms [PROGRAM]} or {:error (js/error ...)}; with :full, :misread too when the
+  crop's round-trip checks fail (review 792, L1: the corpus counts it apart, never the same)."
   [args]
   (check-env!)
   (let [{:keys [full] :as req} (request args)
@@ -210,8 +221,15 @@
         f (try (js/read-dump out) (catch Throwable x (crash (str "the dump does not read: " (or (.getMessage x) x)))))]
     (cond (js/error? f) {:error f}
           (and (seq? f) (= 'js/Program (first f)))
-          (let [t (js/ae-text f full)]
-            {:forms [(try (js/read-ae t) (catch Throwable x (crash (str "the .ae text does not read back: " (or (.getMessage x) x)))))]})
+          (let [t (js/ae-text f full)
+                back (try (js/read-ae t) (catch Throwable x (crash (str "the .ae text does not read back: " (or (.getMessage x) x)))))
+                ;; (review 792, L1) mode :full's checks, the crop's own (round-trip-checks): the layer woven, its text the
+                ;; file's byte for byte, the .ae text read back the same forms with their metadata; a failure a :misread
+                why (when full
+                      (or (when-let [w (js/weave f)] ["weave" w])
+                          (when (not= (js/full-text f) (js/slurp-text (:file req))) ["full" "the :full print differs from the original"])
+                          (when-not (js/same-meta? back f) ["ae" "the .ae text does not read back to the same forms"])))]
+            (cond-> {:forms [back]} why (assoc :misread (str (first why) ": " (second why)))))
           :else (crash (str "the dump is not a program: " (let [s (pr-str f)] (subs s 0 (min 200 (count s)))))))))
 
 (defn print-local

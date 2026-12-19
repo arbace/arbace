@@ -4647,7 +4647,9 @@ refused, where b136791a0's judge took it for the same). Its `.ae` writer
     extracted into a directory of the server's own (`attach-js-PID-jsi-*`, removed when a later server finds its process
     gone), its bytes checked against `:sha256`; on a checkout (no build key) its `:key` against the checkout's `jsi_key` too;
   - else the checkout's `.tmp/repr-js/jsi/jsi`, whose key file must name the checkout's `jsi_key` (computed by
-    bin/lib/repr-js/build.bash, as bin/repr-js build keys it);
+    bin/lib/repr-js/build.bash, as bin/repr-js build keys it) before and after its bytes are read, copied into a directory
+    of the server's own as a program's is, and run from there, its SHA-256 in `locate`'s value (review 792's L2: before, the
+    server ran the checkout's path, which jsi_build's `mv -f` replaces under it);
   - else the read and the server's start are refused, by name ("no jsi at ... (bin/repr-js build)", "is at key K, the
     checkout's jsi key is K2"). `bin/core-kernel attach check` and `attach corpus js` build jsi first (`jsi_build`, nothing
     when current).
@@ -4674,7 +4676,11 @@ refused, where b136791a0's judge took it for the same). Its `.ae` writer
     (`:script` by default, `:strict`, `:module`, `:ts`, `:dts`: bin/repr-js read's options), `:full` mode `:full` (the
     positions and the layer, every token's text, in the metadata).
   - Its value `{:forms [PROGRAM]}`, the `js/Program` read back, or `{:error (js/error CONSTRUCTOR MESSAGE :pos [START END])}`,
-    jsi's rejection (a SyntaxError of the grammar or an early error; a TypeScript code), a value.
+    jsi's rejection (a SyntaxError of the grammar or an early error; a TypeScript code), a value. With `:full`, the crop's
+    round-trip checks run on the read (review 792's L1; arbace.repr.js's `round-trip-checks`, the `.ae` text's read-back
+    shared): the layer woven, its text the file's byte for byte, the `.ae` text read back the same forms with their
+    metadata; a failure is `:misread` in the value (`"full: the :full print differs from the original"`), which the corpus
+    counts apart and never judges the same.
   - A throw (CR10-JS5): a request refused before any read (`{:class :request}`): a key `:read` does not take, `:full` not a
     boolean, a goal not jsi's, a `:root` not absolute or not a directory, a `:path` not a string, empty, absolute, with a first
     segment `..`, not a file under `:root`, or whose real path leads out of it (a link); a read that fails otherwise
@@ -4697,20 +4703,24 @@ refused, where b136791a0's judge took it for the same). Its `.ae` writer
   statement (forms in the script goal, rejected in `:strict`), a type annotation (forms in `:ts`, rejected as a script); and
   the eleven refusals. Rows: `js print` (10 printed both ways the same, mode `:full`'s byte for byte), `js printed back`,
   `js garbled-forms`, `js judge controls`, `js request keys`, `js reader failures` (jsi stood in for by scripts, in process:
-  a panic, a cut dump, a dump not a program, each thrown with `:crash`), `js environment` (a server started with JSI_EXE
-  refused at its start, the client's message carrying the server's line), `js jsi` (the checkout's jsi at its key; the
-  checkout's key made another, refused), `js canon-removed`, `js lines round trip` (the attached `:lines` value printed and
+  a panic, a cut dump, a dump not a program, each thrown with `:crash`; a program with an empty layer, `:misread`),
+  `js environment` (a server started with JSI_EXE refused at its start, the client's message carrying the server's line),
+  `js jsi` (the checkout's jsi at its key, run from a copy of the server's own with the checkout's bytes; the checkout's key
+  made another, refused), `js canon-removed`, `js lines round trip` (the attached `:lines` value printed and
   read again, the same forms: the crop's own round trip), `js front matter` (block lists, flow lists over lines, a negative's
   block and flow map, as the crop's lister reads them), `js error records` (below: .tmp/attach-check/js-t262, written afresh,
-  a parse negative, a fixture whose importer is a resolution negative, a fixture a directory below a test that catches its
-  SyntaxError of `import()`, a valid file; a runtime negative and a test with none, UNRECORDED ERROR; a file not there,
-  UNRECORDED, thrown).
+  with a fixtures' record of its own: a parse negative rejected, two recorded fixtures rejected with their messages, a valid
+  file, all passing; rejected and UNRECORDED ERROR: a runtime negative, a resolution negative, a test with none, a fixture
+  whose importer is a parse negative; ACCEPTED NEGATIVE: a parse negative read to forms; PASSES NOW: a recorded fixture that
+  reads; UNRECORDED, thrown: a file not there).
 - **The controls failing first**, each under a mutation of the code in an overlay (`attach check`'s JS rows, one failing
   each): JSI_EXE not checked: `js environment` ("NOT refused"); a jsi exit and an unreadable dump made error forms:
   `js reader failures` ({:error (js/error Crash "jsi exit 2")}); the goal not passed to jsi: `js request keys` (:goal false);
   the real path not checked: `js request keys` (the link out of `:root` read); a runtime negative accepted as a justification:
-  `js error records` (one UNRECORDED ERROR, not two); the importers searched in the fixture's directory alone, or the caught
-  SyntaxError of `import()` not taken as evidence: `js error records` (the fixture below, UNRECORDED ERROR).
+  `js error records` (one UNRECORDED ERROR, not two). Review 792's fixes, each failing `js error records` alone: a test's
+  resolution negative accepted; a fixture's rejection inferred (every fixture not in the record taken as a parse negative's);
+  a read to forms the record requires rejected not named (`:expected` off); `js reader failures` with the round-trip checks
+  off (the empty layer read as forms); `js jsi` with the checkout's jsi run from its own path.
 - **The corpus** (CR10-JS7): `attach corpus js js:test262[@ROOT]`, test262 at its pin (test/js/corpora.edn's
   3cd87557, the js-corpora store's stamp naming its commit and tree), test/ and harness/'s .js files as the crop's lister takes
   them (54330, test/core/attach-corpora.edn's count, newlines and digest checked before any read):
@@ -4719,15 +4729,29 @@ refused, where b136791a0's judge took it for the same). Its `.ae` writer
     line-terminator-normalisation-CR.js, whose lines end in CR alone: the lister sees no front matter there (its
     test262.bad.tsv), `js-front-matter` reads it, no flags, both goals); a test naming a feature test/js/features.edn puts out
     of scope (stage 3, JSS7 (a)) classed apart, not read (2597), as the crop's own check classes it; harness/'s in the
-    script goal; a fixture as a module (a module its tests import), one whose every importer is out of scope classed with
-    them (86 of 294); 98971 reads;
+    script goal;
+  - **the fixtures, a classing of attach's own** (review 792's L3): the crop's check reads each of the 294 in either goal
+    (`"either"`) and classes the 30 that read in neither; attach reads a fixture as a module alone (a module a test imports),
+    and classes apart a fixture every test reaching it is out of scope, by the specifiers' paths (`js-imports`: each string
+    literal of a file naming a `_FIXTURE.js` by `./` or `../`, resolved against its directory; through the fixtures importing
+    it): 87 classed, 207 read; a fixture whose specifier is built at run time has no importer found and is read. 98970 reads;
   - every read in mode `:full`, under its id `test262/PATH#GOAL`;
-  - **error forms judged by test262's own expectation** (`error-records`, `js-error-records`): a test's negative (front
-    matter), its constructor the error's, in phase parse or resolution alone (the coordinator's rule: a runtime negative
-    justifies no rejection), and a message (nil or empty never matches); a fixture's, its importer's (a test of its directory
-    or the one above naming it, directly or through another fixture): a parse or resolution negative, or a dynamic import's
-    caught SyntaxError (`error.name, 'SyntaxError'` in the catch of `import()` of it: the fixture's own parse as a module
-    fails, as script-code_FIXTURE.js's redeclared `smoosh`). Any other error form is UNRECORDED ERROR by name: a reader finding;
+  - **error forms judged by test262's own expectation** (`error-records`, `js-error-records`; review 792's H1), both ways:
+    - a test's rejection is justified by its own negative in **phase parse alone**, its constructor the error's, and a
+      message (nil or empty never matches). A resolution negative fails at link, after the file parsed (the crop's own plan
+      expects those 34 tests to read: arbace.repr.js.check/plan's `(if (= ph "parse") ty "ok")`), a runtime one later: the
+      file's rejection is UNRECORDED ERROR, the phase named;
+    - a fixture's rejection by its row of **test/js/attach-fixture-rejects.edn**, an explicit record: the 9 in-scope fixtures
+      jsi rejects as modules (8 module-code/instn-resolve-*, whose importers' resolution negatives fail on the fixture's own
+      early error, `0++;` or `break;`; dynamic-import/catch/script-code_FIXTURE.js, `var smoosh; function smoosh() {}`, which
+      its 16 importers catch as a SyntaxError of `import()`), each with jsi's message (exact), the importer, the import naming
+      it and why its text cannot parse. No importer is inferred: a fixture not there must read;
+    - **required too** (`:expected`, review 792's M1): a test with a parse negative read to forms fails by name (ACCEPTED
+      NEGATIVE: a reader finding), in every goal it is read in (test262 runs a negative test in each mode its flags allow, and
+      expects the error in each; a negative of one mode alone is flagged onlyStrict or noStrict, so read in that goal alone);
+      a recorded fixture read to forms fails (PASSES NOW: the row is stale). The summary counts them ("N read to forms where
+      the record requires a rejection").
+    Any other error form is UNRECORDED ERROR by name: a reader finding, never a row;
   - thrown reads: none recorded (`thrown-records` `{"test262" {}}`, the bound 0): each fails by name, a crash above all.
 - **The runs** (2026-12-19 UTC, stage 0, the VM; jsi 00ba2ddaf1989b2e at jsi_key):
   - every 5th both ways (06:32:42-06:57:29, the selection before the fixes below): 19849 reads, all the same both ways, 1719
@@ -4745,6 +4769,26 @@ refused, where b136791a0's judge took it for the same). Its `.ae` writer
     reads, 1203 error forms each its record's, 14 restarts, the server's peak 1229 MiB.
   - `attach check` whole (07:06:42-07:10:32): 276 judged, 0 failed, JavaScript's 40 rows among them; `attach embedded`
     (07:12:15-07:13:26): PASS, 226 embedded namespaces, no crop's in their closure.
+  - **After review 792's fixes** (H1, M1, L1, L2, L3):
+    - the review's probes, as overlays of the new js.ae: seven wrong rejections injected (`list:inj7.list both 1`) each
+      UNRECORDED ERROR by name, rc 1 (before: rc 0, "7 error forms checked against the record, 0 not its"; the two resolution
+      tests named with their phase); S12.8_A1_T1.js, a parse negative, read to an empty program: ACCEPTED NEGATIVE in both
+      goals, and MISREAD (before: rc 0, "2 the same"); instn-iee-bndng-cls.js read to an empty layer: MISREAD (before: "1 the
+      same");
+    - the whole corpus in process (`local 1`, 07:54:09-08:03:59): 98970 reads, 8500 error forms (8491 reads of parse
+      negatives, the crop's own pass/rejected count, and the 9 recorded fixtures), every one its record's, **0
+      parse negatives read to forms** (jsi accepts no read of an in-scope parse negative), 0 misread, 0
+      thrown; 192.2 reads a second (the round-trip checks with it), the process's peak 3158 MiB;
+    - every 7th both ways (07:54:09-08:15:45): 14139 reads, all the same both ways, 1202 error forms each its record's, 0 read
+      to forms where the record requires a rejection, 0 misread; in process 91.8 s (153.9 a second: the round-trip checks
+      cost about 14%), attached 475.8 s (29.7 a second, the server's reader 97.9 s); one item fewer classed as read (the
+      fixtures' classing by specifier: dynamic-import/catch/empty_FIXTURE.js is reached only by source-phase-imports tests),
+      so the 7th's selection shifts after it: 1202 error forms, not 1203, no new failure;
+    - its server's peak 5075 MiB, its client's 5494: one file, test/staging/sm/String/string-upper-lower-mapping.js (3.2 MB,
+      selected now, not before), read both ways alone: the server's peak 5135 MiB, 153 s attached for its two reads (27 s in
+      process); the same file with 4de7646f6's js.ae, 4996 MiB and 145 s: CR6's encoding of a 3.2 MB mode `:full` value, not
+      the round-trip checks and not growth with the reads (every 200th 801 MiB, every 50th 1119 MiB);
+    - `attach check` whole (08:05:03-08:08:53): 276 judged, 0 failed, JavaScript's 40 rows among them.
 - **Speed:** in process about 200 reads a second (jsi's dump about 5 ms of it), attached about 36 (the server's reader the
   same 5 ms; the rest CR6's encoding of mode `:full`'s values, the layer's tokens with them, the pipe and the decoding).
 - **Memory, and the server's restart:** the server's peak does not grow with its reads: 806 MiB over 497 reads (every 200th),
@@ -4755,7 +4799,7 @@ refused, where b136791a0's judge took it for the same). Its `.ae` writer
   - `bin/heavy-lock bin/core-kernel attach build js` (jsi carried as a resource: this task's reading of `--resources` for an
     11 MB executable, unproved by a build), and `attach check` and the corpus against it (`ARBACE_ATTACH_JS=$(bin/core-kernel
     attach path js)`).
-  - The whole corpus both ways: `bin/core-kernel attach corpus js js:test262 both 1` (98971 reads; here about 2 hours from the
+  - The whole corpus both ways: `bin/core-kernel attach corpus js js:test262 both 1` (98970 reads; here about 2 hours from the
     sampled rates).
   - QuickJS's tests, Bun's test files and TypeScript's cases (the crop's other corpora): not attached here (Bun's TypeScript
     reads take tsc's options, `strict` and `force`, which `:read` does not; TypeScript's cases are units jsi splits).
@@ -5307,13 +5351,20 @@ jsi's own error form, a value; (b) every failure an error form: a crash would pa
 them, the `js/` symbols); (b) none: the forms would cross the pipe under no declared dialect. *Recommended: (a).* Added
 (appended, nothing else changed).
 
-**DECISION CR10-JS7: test262, its selection and its records.**
+**DECISION CR10-JS7: test262, its selection and its records** (as review 792 corrected it, H1, M1, L3).
 - (a) **test262 at its pin, its identity a row of test/core/attach-corpora.edn; each test in its flags' goals as the crop's
-  lister reads them, the out-of-scope tests (and fixtures only they import) classed apart as the crop's check classes them;
-  a fixture read as a module; an error form judged by test262's own expectation (a parse or resolution negative of the test,
-  or of a fixture's importer, or the importer's caught SyntaxError of `import()`), any other a reader finding, by name.**
-- (b) A record of jsi's messages, by id, from a run: 8000 and more rows the reader wrote itself, no expectation of the corpus's.
-- (c) Every file in both goals, a rejection in one justified by a read in the other: the reader justifying the reader.
+  lister reads them, the out-of-scope tests classed apart as the crop's check classes them, and the fixtures every test
+  reaching them (by the specifiers' paths) is out of scope classed apart by attach's own rule; a fixture read as a module.
+  A test's rejection justified by its own negative in phase parse alone (a resolution negative fails at link, after the
+  parse; a runtime one later); a fixture's by an explicit row of test/js/attach-fixture-rejects.edn (jsi's message, the
+  importer, the import, why its text cannot parse), no importer inferred. Both required: a parse negative read to forms
+  fails (ACCEPTED NEGATIVE), a recorded fixture read to forms fails (PASSES NOW). Any other error form a reader finding, by
+  name.**
+- (b) As 4de7646f6 built it: a test's parse or resolution negative, a fixture's importer's (by its base name, two
+  directories) or a caught SyntaxError of `import()` in an importer's text: seven wrong rejections passed (review 792's
+  probe), and a parse negative read to forms passed silently.
+- (c) A record of jsi's messages, by id, from a run: 8000 and more rows the reader wrote itself, no expectation of the corpus's.
+- (d) Every file in both goals, a rejection in one justified by a read in the other: the reader justifying the reader.
 - *Recommended: (a).* Built. The other corpora of the crop (QuickJS, Bun, TypeScript's cases) not attached (above).
 
 **DECISION CR10-JS8: restarting the JS server.** (a) **Never by default (`recycle-reads` names Java alone): the server's memory
