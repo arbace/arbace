@@ -50,7 +50,8 @@
 ;; step by 1; do-while-twice: a do-while's condition evaluated twice; call-args: a call's arguments evaluated left to right;
 ;; conv-narrow: an integer conversion to a narrower type left out; static-crt: a Go-variable static read from crt's copy;
 ;; (queue 822, test/core/kernel/cgo-frame.c) alloca-size: alloca's operand left out (0 bytes); frame-address: a frame's address
-;; 0; return-address: a return address 1 (ci's is 0).
+;; 0; return-address: a return address 1 (ci's is 0); (test/core/kernel/cgo-goto-block.c) open-else: an if opened for a goto into
+;; its block falls from its then into its else.
 (def ^:private fault (System/getenv "CGO_FAULT"))
 (defn- fault? [nm] (= fault nm))
 
@@ -1183,6 +1184,16 @@
       (let [old (bind (assoc (place-read p) :reads #{}))]
         (assoc old :s (conj (vec (:s old)) (place-write p (list '+ (:e old) step))) :writes #{(place-name p)} :memw? true :mem? true)))))
 
+(defn- alloca-value
+  "alloca (queue 822, CR4b-Q19 (a)): ci's AllocaT, n bytes of the thread's C stack below the function's frame, freed when the
+  function returns (Leave's or spUp's stack pointer back), as cf2g's alloca node; its other operands (an alignment) evaluated."
+  [vs]
+  (let [[s [e]] (seqv [(conv (conv (first vs) 'uint64) 'int64)])]
+    (swap! *f* assoc :uses-t true)
+    (merge (merge-flags vs)
+           {:e (list 'ci/AllocaT 't (if (fault? "alloca-size") 0 e)) :g 'int64
+            :s (vec (concat s (mapcat expr-stmt (rest vs)))) :call? true :mem? true :memw? true})))
+
 (defn- builtin-value
   "A core.builtin's value, as the builder lowers the builtin; machine for one the plain tier does not take."
   [a ct vs]
@@ -1214,14 +1225,8 @@
       (= nm "__builtin_frame_address")
       (do (swap! *f* assoc :needs-base true :uses-t true)
           (if (fault? "frame-address") (lit-val 0 'int64) {:e 'base :g 'int64 :s [] :reads #{'base}}))
-      ;; alloca (queue 822, CR4b-Q19 (a)): ci's AllocaT, n bytes of the thread's C stack below the function's frame, freed when
-      ;; the function returns (Leave's or spUp's stack pointer back), as cf2g's alloca node
-      (#{"__builtin_alloca" "__builtin_alloca_with_align" "alloca"} nm)
-      (let [[s [e]] (seqv [(conv (conv (first vs) 'uint64) 'int64)])]
-        (swap! *f* assoc :uses-t true)
-        (merge (merge-flags vs)
-               {:e (list 'ci/AllocaT 't (if (fault? "alloca-size") 0 e)) :g 'int64
-                :s (vec (concat s (mapcat expr-stmt (rest vs)))) :call? true :mem? true :memw? true}))
+      ;; alloca (queue 822, CR4b-Q19 (a))
+      (#{"__builtin_alloca" "__builtin_alloca_with_align" "alloca"} nm) (alloca-value vs)
       (and (re-matches wide-classes nm) (seq vs) (= 'crt/Wide (:g (first vs))))
       (let [v (wide-classify nm (first vs))] (if (or (nil? g) (= g (:g v))) v (conv v g)))
       ;; the library's function or ci's native, called through ci with its arguments as the builder's arg-node passes them
@@ -1420,13 +1425,17 @@
                       ft (or (get (:ftypes *ctx*) nm) (:t (:entry (get (:c.sub a) [0]))) (:t (get (:c.sub a) [0])))
                       ret (if ft (:ret ft) (or ct {:k :void}))
                       rg (when-not (= :void (:k (chk/unq ret))) (value-g ret))]
-                  (if (and (not (:no-builtin *ctx*)) (= 1 (count vs))
+                  (cond
+                    ;; alloca declared (alloca.h, a prototype): the builder's builtin all the same (build.ae's call-node)
+                    (= nm "alloca") (alloca-value vs)
+                    (and (not (:no-builtin *ctx*)) (= 1 (count vs))
                            (= (get {"abs" :int "labs" :long "llabs" :llong "imaxabs" :long} nm) (:k (ctype ct))))
                     ;; the builder expands abs and its kin as gcc's builtins, even where the program defines them (queue 522)
                     (let [x (bind (assoc (conv (first vs) (gtype ct)) :fresh true))
                           x (if (go-const? x) (bind (dissoc (assoc x :e (list 'conv (:g x) (:e x))) :c)) x)
                           t (:e x)]
                       (merge x {:s (conj (vec (:s x)) (list 'when (list '< t 0) (list 'set! t (list '- t))))}))
+                    :else
                     (do
                   (when (and (contains? (:plain *ctx*) nm) (not (:variadic ft)) (not= (count vs) (count (:params ft))))
                     (machine! "a call of " nm " with another number of arguments"))
@@ -2168,12 +2177,111 @@
         body (walk (vec body))]
     [(vec (for [[sym g] vars] (list ::decl (with-meta sym {:tag g}) (zero-of g)))) body]))
 
+(defn- flatten-into-blocks
+  "A goto into a block (queue 822, CR4b-Q20 (a)): Go's goto cannot enter a block, C's can. Each block between a goto's label
+  and the innermost statement list enclosing both is opened into that list, outermost first, until every label stands in a
+  list enclosing each of its gotos: a block's statements spliced; `when e S...` as `if !e { goto end }`, S..., `end:`; `if e
+  A else B` as `if !e { goto else }`, A, `goto end` (unless A ends in a jump), `else:`, B, `end:` (each condition evaluated
+  once, where it was). Any other block on the way (a loop's body, a switch's case) stays machine. The body's declarations
+  are hoisted first (hoist-decls), so no jump passes one."
+  [body]
+  (let [label? (fn [c] (and (seq? c) (= 'label (first c))))
+        goto? (fn [c] (and (seq? c) (= 'goto (first c))))
+        if? (fn [x] (and (seq? x) (= 'if (first x))))
+        stmts-of (fn [b] (if (and (seq? b) (= 'do (first b))) (vec (rest b)) [b]))
+        neg (fn [e] (cond (and (seq? e) (= 'not (first e)) (= 2 (count e))) (second e)
+                          (and (seq? e) (#{'== '!=} (first e)) (= 3 (count e))) (apply list ('{== != != ==} (first e)) (rest e))
+                          :else (list 'not e)))
+        jumps? (fn [ss] (let [x (last ss)] (and (seq? x) (#{'goto 'return 'break 'continue 'panic} (first x)))))
+        open (fn [c]
+               (cond
+                 (and (seq? c) (= 'do (first c))) (vec (rest c))
+                 (and (seq? c) (= 'when (first c)))
+                 (let [end (keyword (str (fresh-name "skip")))]
+                   (vec (concat [(list 'when (neg (second c)) (list 'goto end))] (drop 2 c) [(list 'label end)])))
+                 (and (if? c) (= 4 (count c)))
+                 (let [[_ e a b] c
+                       els (keyword (str (fresh-name "orelse")))
+                       end (keyword (str (fresh-name "endif")))
+                       as (stmts-of a)
+                       ;; fault open-else: A falls into B
+                       skip? (not (or (jumps? as) (fault? "open-else")))]
+                   (vec (concat [(list 'when (neg e) (list 'goto els))] as (when skip? [(list 'goto end)])
+                                [(list 'label els)] (stmts-of b) (when skip? [(list 'label end)]))))
+                 :else (machine! "a goto into a block (a loop's or a switch's)")))]
+    (loop [body body n 0]
+      (when (> n 200) (machine! "a goto into a block: too many blocks to open"))
+      (let [labels (HashMap.) gotos (java.util.ArrayList.)]
+        (letfn [(scan [x path]
+                  (when (or (seq? x) (vector? x))
+                    (doseq [c x]
+                      (when (label? c) (.put labels (second c) (cons x path)))
+                      (when (goto? c) (.add gotos [(second c) (cons x path)]))
+                      (scan c (cons x path)))))]
+          (scan body nil))
+        ;; the first goto whose label's list does not enclose it: the block to open is the label's ancestor right below the
+        ;; innermost one the goto shares (an if's branch opens its if)
+        (if-let [[a c] (first (for [[l ganc] gotos
+                                    :let [lanc (.get labels l)]
+                                    :when (and lanc (not (some #(identical? (first lanc) %) ganc)))
+                                    :let [chain (vec (reverse lanc)) ; the top first, the label's list last
+                                          i (count (take-while (fn [x] (some #(identical? x %) ganc)) chain))
+                                          i (loop [i i] (if (and (> i 1) (if? (nth chain (dec i)))) (recur (dec i)) i))]]
+                                [(nth chain (dec i)) (nth chain i)]))]
+          (let [opened (open c)
+                rw (fn rw [x]
+                     (cond
+                       (identical? x a) (let [xs (mapcat (fn [y] (if (identical? y c) opened [(rw y)])) x)]
+                                          (if (vector? x) (with-meta (vec xs) (meta x)) (with-meta (apply list xs) (meta x))))
+                       (seq? x) (with-meta (apply list (map rw x)) (meta x))
+                       (vector? x) (with-meta (vec (map rw x)) (meta x))
+                       :else x))]
+            (recur (rw body) (inc n)))
+          body)))))
+
+(defn- drop-after-goto
+  "The statements after a goto up to the next label of its list, when none holds a label: never reached (C's `goto l; if (0)
+  { l: ... }`, pr17078-1, once its block is opened), and vet's unreachable code in Go (queue 822, CR4b-Q20 (a))."
+  [body]
+  (let [label? (fn [c] (and (seq? c) (= 'label (first c))))
+        has-label? (fn [c] (some label? (tree-seq coll? seq c)))
+        walk (fn walk [x]
+               (cond
+                 ;; an if's branches are no statement list
+                 (and (seq? x) (= 'if (first x))) (with-meta (apply list (map walk x)) (meta x))
+                 (or (seq? x) (vector? x))
+                 (let [xs (loop [xs (seq x) out [] dead false]
+                            (if-let [[c & more] xs]
+                              (cond
+                                (label? c) (recur more (conj out (walk c)) false)
+                                (and dead (not (has-label? c))) (recur more out true)
+                                :else (recur more (conj out (walk c)) (and (seq? c) (= 'goto (first c)))))
+                              out))]
+                   (if (vector? x) (with-meta (vec xs) (meta x)) (with-meta (apply list xs) (meta x))))
+                 :else x))
+        ;; a label whose every goto was left out goes too (Go refuses a label not used), and then what it labelled, when a
+        ;; goto stands before it
+        prune (fn prune [used x]
+                (cond
+                  (and (seq? x) (= 'if (first x))) (with-meta (apply list (map #(prune used %) x)) (meta x))
+                  (or (seq? x) (vector? x))
+                  (let [xs (for [c x :when (not (and (label? c) (= 2 (count c)) (not (used (second c)))))] (prune used c))]
+                    (if (vector? x) (with-meta (vec xs) (meta x)) (with-meta (apply list xs) (meta x))))
+                  :else x))]
+    (loop [body body]
+      (let [b (walk body)
+            used (set (for [x (tree-seq coll? seq b) :when (and (seq? x) (= 'goto (first x)))] (second x)))
+            b (prune used b)]
+        (if (= b body) b (recur b))))))
+
 (defn- goto-pass
   "C's gotos as Go's (§14.4): the function's variables hoisted (hoist-decls); each goto's label in a block enclosing it (Go
-  cannot jump into a block; C can, which stays machine), no label twice, no statement after a goto but a label (Go's vet
-  would find it unreachable); each label then labels the statement after it."
+  cannot jump into a block; C can: flatten-into-blocks opens an if's or a plain block, CR4b-Q20), no label twice, no
+  statement after a goto but a label (Go's vet would find it unreachable: drop-after-goto leaves out one holding no label);
+  each label then labels the statement after it."
   [body]
   (let [[decls body] (hoist-decls body)
+        body (drop-after-goto (flatten-into-blocks body))
         parents (HashMap.)
         gotos (java.util.ArrayList.)
         stmt-list? (fn [x] (or (vector? x) (and (seq? x) (not= 'if (first x)))))

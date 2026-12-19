@@ -192,14 +192,22 @@
   (vec (for [[p b] (map vector ps bs) :when (not (and (= "scf.scope" (oname p)) (= 'let (un (:c.head (attrs p))))))] b)))
 
 (defn- goto-into-block?
-  "A cf.br whose label stands in no C block enclosing the jump (Go's goto cannot enter a block; the raiser hoists every
-  declaration and splices let scopes, so only a real C block counts: §14.4)."
+  "A cf.br whose label stands in a C block not enclosing the jump that the raiser cannot open (Go's goto cannot enter a block;
+  the raiser hoists every declaration and splices let scopes, so only a real C block counts: §14.4). Since queue 822
+  (CR4b-Q20 (a)) an if's branch or a plain block is opened into the list enclosing both (cgo's flatten-into-blocks): only a
+  loop's body, a switch's, a statement expression's or another region on the way is the cause."
   [ops]
-  (let [labels (into {} (for [[o ps bs] ops :when (= "cf.label" (oname o))] [(second (un (:c.form (attrs o)))) (peek (c-blocks ps bs))]))]
+  (let [openable #{"scf.if" "scf.scope"}
+        labels (into {} (for [[o ps bs] ops :when (= "cf.label" (oname o))]
+                          [(second (un (:c.form (attrs o))))
+                           (vec (for [[p b] (map vector ps bs) :when (not (and (= "scf.scope" (oname p)) (= 'let (un (:c.head (attrs p))))))]
+                                  [(oname p) b]))]))]
     (boolean (some (fn [[o ps bs]]
                      (and (= "cf.br" (oname o))
-                          (let [lb (get labels (second (un (:c.form (attrs o)))))]
-                            (or (nil? lb) (not (some #(= lb %) (c-blocks ps bs)))))))
+                          (let [lbs (get labels (second (un (:c.form (attrs o)))))
+                                jb (set (c-blocks ps bs))]
+                            (or (nil? lbs)
+                                (some (fn [[pn b]] (and (not (jb b)) (not (openable pn)) (not= "unit.defn" pn))) lbs)))))
                    ops))))
 
 (defn- jump-out-of-stmt-expr? [ops]
@@ -248,7 +256,9 @@
              ;; a varargs definition's frame holds its arguments past its parameters (ci's VA area): P1 (queue 803; machine
              ;; before)
              (:variadic ftype) (conj :variadic-definition)
-             (some (fn [[n c]] (and (= n "core.builtin") (alloca-builtins c))) calls) (conj :alloca)
+             ;; alloca declared is a core.call of it: the builder's builtin all the same (build.ae's call-node)
+             (some (fn [[n c]] (or (and (= n "core.builtin") (alloca-builtins c)) (and (= n "core.call") (= c "alloca")))) calls)
+             (conj :alloca)
              (some (fn [[n c]] (and (= n "core.builtin") (= "__builtin_frame_address" c))) calls) (conj :frame-address)
              (some (fn [[_ _ t]] (has-union? recs t)) own) (conj :union-object)
              (some (fn [[o]] (and (not (#{"place.local" "place.param"} (oname o)))
@@ -297,6 +307,11 @@
     {:name fname :ops (inc (count ops)) :machine machine :p2 p2 :p3 p3
      ;; an asm statement of an empty template (no cause since queue 803; c2r refuses one still, K2's c2r-asm)
      :asm-barrier (boolean (some (fn [[o]] (and (= "mach.asm" (oname o)) (build/empty-asm? (cs/undatum (:c.form (attrs o)))))) ops))
+     ;; a frame builtin cgo takes (alloca, a frame's or a return address: no cause since queue 822, CR4b-Q18 and Q19; c2r refuses
+     ;; one still, K2's c2r-frame)
+     :frame-taken (boolean (some (fn [[n c]] (and (= n "core.builtin")
+                                                  (or (alloca-builtins c) (#{"__builtin_frame_address" "__builtin_return_address"} c))))
+                                 calls))
      :callees (set (keep (fn [[n c]] (when (= n "core.call") c)) calls))
      :statics (set (map first srefs)) :static-fates srefs
      :params params :helpers helpers

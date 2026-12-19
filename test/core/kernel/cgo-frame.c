@@ -5,8 +5,9 @@
    freed when the function returns), so the frames below are at ci's addresses; __builtin_frame_address is the frame's base,
    ci's (fp 0); __builtin_return_address is ci's constant 0 (ci's machine has no return address; gcc gives a code address:
    ci's own deviation, a run of ci's prints 0). Machine before 822 (census :frame-builtin), P1 after (:alloca,
-   :frame-address). The torture tests' shapes: alloca-1, pr36321, pr86528, 20070824-1, frame-address,
-   20010122-1, 20030811-1, pr17377. test/core/cgo.ae's faults alloca-size, frame-address and return-address break it. */
+   :frame-address). The torture tests' shapes: alloca-1, pr36321, pr86528, 20070824-1, frame-address, 20010122-1 (alloca
+   declared: a call of it the builtin all the same), 20030811-1, pr17377. The raiser's faults alloca-size, frame-address and
+   return-address (cgo-controls) break it. */
 #include <stdio.h>
 #include <string.h>
 
@@ -53,6 +54,14 @@ static long looped(int k) {
   return (long)(first - last);
 }
 
+/* alloca declared (20010122-1's prototype): a call of it is the builder's builtin all the same */
+void *alloca(__SIZE_TYPE__);
+static long declared(int n) {
+  char *p = alloca(n);
+  char *q = alloca(8);
+  return (long)(p - q);
+}
+
 /* the frame's address against a local's (frame-address.c's check) */
 static long frame_of(void) {
   int local = 7;
@@ -76,7 +85,7 @@ static long return_only(void) {
 
 int main(void) {
   printf("two_blocks %ld %ld\n", two_blocks(40), two_blocks(3));
-  printf("below %ld in_block %d looped %ld\n", below(), in_block(5), looped(4));
+  printf("below %ld in_block %d looped %ld declared %ld\n", below(), in_block(5), looped(4), declared(20));
   printf("frame_of %ld nested %ld return_only %ld\n", frame_of(), nested_frames(), return_only());
   return 0;
 }
