@@ -4541,12 +4541,19 @@ overlay, which stage 0 loads as it loads the checkout's tool sources).
 
 - **After the merge with 789's review (f09e5ec5c, merge 63f814986):** `go request keys` keeps both sides' parts (L2's rule:
   a part with no sample fails; fuse.go's forms the same both ways; no/such/pkg refused by name; unicode/... refused as a
-  pattern) and `attach check` gives 166 judged, 0 failed (02:43:44-02:46:53 UTC). M1's controls: the review's bound.list now
-  throws only no/such/pkg (a refusal, `UNRECORDED`, status 1; fuse.go reads to forms), and its mismatch.list (blank1.go's id
-  reading fuse.go) throws nothing, status 0. A list whose id names a recorded row while the read throws another file's
-  message (blank1.go's id reading syntax/typesw.go) and one whose thrown read has no row (helloworld.go's id reading
-  typesw.go, with blank1.go and a read that converts) give status 0 with 300a229a1's attach layer and `UNRECORDED`, status
-  1, at the merge. linux-errtest whole in one process (`attach corpus go go:linux-errtest both 1`, 02:50:38-02:58:07): 659,
+  pattern) and `attach check` gives 166 judged, 0 failed (02:43:44-02:46:53 UTC). M1's controls: after 812 the review's
+  lists no longer show what they did. Its bound.list throws only no/such/pkg (a refusal, `UNRECORDED`, status 1; fuse.go
+  reads to forms), and its mismatch.list (blank1.go's id reading fuse.go) throws nothing, status 0. Two scratch lists took
+  their place: mismatch2, an id that names a recorded row while the read throws another file's message (blank1.go's id
+  reading syntax/typesw.go), and bound3, a thrown read with no row (helloworld.go's id reading typesw.go) beside blank1.go's
+  recorded throw and a read that converts. Each gives status 0 with 300a229a1's attach layer and `UNRECORDED`, status 1, at
+  the merge.
+- **M1's durable control, `go thrown unrecorded`** (an `attach check` row, queue 812, from mismatch2 and bound3): `corpus`
+  itself, in process, on four reads of GOROOT/test under linux-errtest's ids: syntax/typesw.go's id reading blank1.go (the
+  record's message) and assign.go's reading syntax/typesw.go (no row) must each be `UNRECORDED` by name and the run fail
+  (`UNRECORDED go: 2 of 3`); blank1.go's own read is accepted and helloworld.go converts. With `corpus`'s record check undone
+  (an overlay of check.ae, `records nil`) the row fails, every part but blank1.go's false; without GOROOT/test it fails naming
+  the tree (L2); at the branch it passes (about 1.3 s). linux-errtest whole in one process (`attach corpus go go:linux-errtest both 1`, 02:50:38-02:58:07): 659,
   595 the same (73 error forms), 64 thrown alike, each its recorded row; the client's peak 5,423 MiB, the server's 5,245.
   linux-errtest every 10th by `-main read --full`, f09e5ec5c against the merge: 106 files and 66 tsv rows the same.
 
