@@ -819,7 +819,18 @@ A compound literal is an lvalue with storage (6.5.3.6), not a constant: `lit` (Â
   the volatile ones; a non-volatile one changed after setjmp is indeterminate). Until then such a declaration had no `sj`
   of its own and the whole body ran again from its start, every initializer before it with it (p/sj3.c's `a` looped
   forever). One change in the builder (arbace.c.build's local-decl) serves ci, cf2g's compiled programs and the core's
-  evaluator, which all run the node program; test/c/run/setjmp-decl.c is the control.
+  evaluator, which all run the node program; test/c/run/setjmp-decl.c is the control. Every declarator whose initializer
+  calls setjmp is wrapped, the first, the only and the last of a block alike (the builder tests the initializer's
+  presence, `(seq more)`, and the call). The `sj` statement runs again whole on a longjmp: a setjmp outside 7.13.1.1's
+  contexts (`int r = (side++, setjmp(b));`, `x = f() + setjmp(b);`) has the rest of its statement's expression evaluated
+  again (side++ twice), where gcc resumes at the call; that call is undefined (7.13.1.1p5), so this is the model's rule,
+  not a divergence classed.
+- **A setjmp inside a statement expression** (queue 814, review 814's M2) is no `sj` of its own: ci's SjStmt and the
+  evaluator find a longjmp's code among statements, never inside an expression, so the statement enclosing the
+  statement expression (a declaration or an expression statement, whose expressions call setjmp) is the setjmp statement,
+  run again whole (the builder's `*in-sx*`; a nested function defined there builds its own statements). Until then a
+  declaration in it was wrapped (since queue 814's item 11: ci and the evaluator fell off the body's end, "0" where AOT gave
+  32), and so was an expression statement in it (before 814 too). test/c/run/setjmp-sx.c is the control.
 
 ### 7.9 Builtins and GNU expression forms
 
