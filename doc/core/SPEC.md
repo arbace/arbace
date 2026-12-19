@@ -8826,7 +8826,12 @@ holding its goal and strictness, never a silent fallback. No operation, attribut
   strictness and key, this lowering's canonical text); after the run, the distinct ones are judged by J-S1's judge
   (arbace.kernel.js judge: the round trip, the lift, the flow, the table, the header's `:key` jsi's key of the text at its goal
   and strictness) and the kernel's lowering of each held to this one's (`jscore core-canon`): 641 units made at run time, 640
-  distinct, 640 judged pass, 640 of 640 the kernel's.
+  distinct, 640 judged pass, 640 of 640 the kernel's. Every verb that runs the evaluator dumps and judges so since queue 821's review (M1):
+  `js-run` (its shards), `js-run-sample` (its run-batch run) and `js-run-hosts` (the page's run and the Bun check's on the
+  twin, a child's units too: the Bun host passes `CORE_JS_DUMP` and `CORE_JS_LOWER_FAULT` to a child), each rc 1 on a unit
+  not judged pass or not the kernel's. The judge's list gives a unit made at run time its goal: `module` for a module (the Bun
+  host's CommonJS and data modules' texts), else its strictness (until the review, its strictness alone: a module failed the
+  judge's goal check, latent in js-run, whose essential set makes no module at run time).
 - **`CORE_JS_RUNTIME=off`**: J-S2's behavior (the code made at run time left to jsi's machine), the control runtime-off.
   `CORE_JS_LOWER_FAULT` (swap-args, drop-finally, drop-op, refuse): the faulty lowering at run time, the controls' (the driver
   passes `JS_RUN_LOWER_FAULT` for the by-hand control of the essential run).
@@ -8869,19 +8874,38 @@ arguments-realm.js, ThrowTypeError/distinct-cross-realm.js: `$262.createRealm`'s
 - (d) Left refused (J-S2-D3 (a)): 88 essential rows refused, and test262's eval-code and every Function test with them.
 - *Recommended: (a).* J-S2-D3 named (c) of its own as the later step; the brief's ruling asks for it now.
 
-**DECISION J-S4-D2: the hook in jsi.** *Built: (a), as recommended; not ruled.*
+**DECISION J-S4-D2: the hook in jsi.** *Ruled: (a) (the user, 2026-12-19: "Accept as built").*
 - (a) **`rt.AOTRunTime`, a second export beside `rt.AOTStep`: asked once a unit made at run time, from `FuncCode.Body()`;
   nil in jsi and in js2g's programs, so their behavior is unchanged. jsi's key moves again (a156d5cb… to d9d67303…), its
   records must not move, and its checks are owed at the new key (§29.13's list).**
-- (b) No hook: corejs cannot see a unit made at run time (aotAttach consults the registry by key only), so (d) of J-S2-D3.
-- (c) The evaluator inside package rt (CR11-J8 (c)).
+  Its cost: rt changed exactly so far (machine.ae's `Body()` gains one condition; aotattach.ae gains `aotUnitInfo.runTime`,
+  `aotMachineBody` counts a runTime unit as dynamic, `AOTRunTime` and `aotRunTime` are added); with `AOTRunTime` nil,
+  `aotRunTime` returns before it touches the unit (jsi check --essential: 0 differing).
+- (b) No new export, CR11-J8 (a) kept (queue 821's review, L1): corejs pre-registers a direct eval's unit through the exported
+  `rt.AOTRegister` and `AOTRegisterShape` from its own `core.eval` op: before calling `rt.AOTCase_eval`, when the argument is a
+  string and the callee the realm's %eval%, it parses and lowers the text as rt's evalCompile does (`js.Parse` with
+  `js.EvalContext`, `lower.Lower` with `lower.EvalContext`, from the op's attributes: function, method, derived, field,
+  privates, strictness), lowers that unit onto the core and registers it under `rt.AOTUnitKey(u, text)` with a shape a
+  function, for rt's own evalCompile, NewUnitCode and aotAttach to attach. Its costs: 74 of the 88 rows only (a Function's
+  body, an indirect eval's code and `$262.evalScript`'s script are made inside rt's built-ins, where corejs never sees them: 14
+  rows and every such test262 file stay refused `run-time/-`); every direct eval parsed and lowered twice; the registry, a Go
+  map rt reads without a lock, written at run time (a data race under `$262.agent`'s workers); a registered key matching a later
+  unit of the same text in another context (shapes are checked: at worst a static count).
+- (c) No hook at all: the 88 rows stay refused, (d) of J-S2-D3.
+- (d) The evaluator inside package rt (CR11-J8 (c)).
 - *Recommended: (a).* CR11-J8 (a) ruled "jsi unchanged" with CR11-J9's one export; this is a second export the brief's first
-  item needs (it names the jsi checks the key move owes), written here for the user to rule.
+  item needs (it names the jsi checks the key move owes); (b), considered, keeps J8 (a) at the cost above. The user ruled (a):
+  `rt.AOTRunTime` stays beside CR11-J9's `rt.AOTStep`.
 
 **DECISION J-S4-D3: a unit made at run time's key.** *Built: (a), as recommended; not ruled.*
 - (a) **`rt.AOTUnitKey` of the live unit (its text, goal and strictness), logged and in its header for the judge; the unit
   lowered from its live IR, never looked up by key.**
 - (b) jsi's eval cache key (the goal with the caller's context, evalGoal): exact for a direct eval, but rt's, not exported.
+- What (a) does not hold (queue 821's review, L3): the eval's context. `rt.AOTUnitKey` is MakeUnitKey(text, u.Goal,
+  u.Strict), u.Goal `eval` for a direct and an indirect eval alike and `script` for a Function's body: `typeof loc` evaluated
+  directly and indirectly logs one key for two units. Harmless here, since a unit is never looked up by its key and a unit made
+  at run time is lowered once a UnitCode (reuse is jsi's UnitCache, keyed by strictness and evalGoal); over the review's and
+  the essential run's dumps, 720 (key, IR) pairs, no key had two IRs. Holding the context would take rt exporting evalGoal.
 - *Recommended: (a).*
 
 **DECISION J-S4-D4: what the record holds.** *Built: (a), as recommended; not ruled.*
@@ -8933,7 +8957,9 @@ ones traced on jsi, and every process's counts 0 and 0 (the counts are per proce
 anywhere in the check refuses every Bun row, its class named). Otherwise different, or refused: `absent` (a unit the host marks
 known that no index entry holds), `unattached`, `run-time` (code made at run time on jsi's machine), `nocount`, a lowering's
 CLASS (its unit left to jsi's machine), `driver` (no twin). Every Bun sample runs under the check's own caps (`ulimit -v` 4 GiB,
-its timeouts) and the whole check under a timeout of 30 minutes; the page runs under `ulimit -v` 4 GiB and 10 minutes.
+its timeouts) and each Bun check (the verb runs four: jsi's, the twin's, two controls; about 70 s each here) under the verb's
+own `ulimit -v` 8 GiB, a cap a process (four jobs and their children may together pass it: bun-check.bash's design), and a
+timeout of 30 minutes; the page runs under `ulimit -v` 4 GiB and 10 minutes.
 
 **The controls** (each on the twin alone, its subject's jsi run the reference):
 
@@ -8948,6 +8974,7 @@ its timeouts) and the whole check under a timeout of 30 minutes; the page runs u
 | leaf server | the check's `_control/server-chunk-boundary-dropped` (`--fault drop-chunk-boundary`) on the twin | held: app/server fails |
 | bun-withheld | the WHATWG classes' script left out of the index | `refused absent` |
 | bun-runtime-off | `CORE_JS_RUNTIME=off`: code made at run time left to jsi's machine | `refused run-time` |
+| bun-child-lost | the twin's run with a child in the spawn log that no line of the twin's log holds (queue 821's review, L2) | `refused child` |
 
 Failing first: with 3c477c5e2's evaluator (`CORE_JS_EXE`, the build at key d8e00f2a…) page/scene is `refused nocount` (its jsi
 printed no count) and the withheld control fails (`refused nocount`, not `absent`): rc 1; 3c477c5e2 has no Bun twin (corejs.Main
@@ -8971,14 +8998,17 @@ this host's day limits needs `ARBACE_PRINT_JOBS=2` (four threads filled 6 GiB of
 - (c) No counts: a page row equal on its outputs alone, blind to a unit left to jsi's machine (the withheld control could not bite).
 - *Recommended: (a).*
 
-**DECISION J-S4-D6: Bun's layer.** *Built: (a), as recommended; not ruled.*
+**DECISION J-S4-D6: Bun's layer.** *Ruled: (a) (the user, 2026-12-19: "Yes, as built"): the leaves are the host's Go APIs.*
 - (a) **On the core, with the program's units: the layer's TypeScript (js/bun), the glue and the WHATWG classes' script are
   units the host compiles from known text, lowered and attached as the AOT level of Bun's tests compiles them (JS11.2's
   precedent); the leaves are what the host defines in Go.**
+  Its cost: the layer's TypeScript (AOTLower's stripping) must lower and judge, which it does (83 of 83); the Bun rows test
+  the evaluator more widely than the program's own code.
 - (b) The layer left to jsi's machine as a leaf (the brief's words "Bun's layer as leaves"): its units marked so, their
-  functions counted apart from a refusal: a third kind of count in rt, and the layer's JavaScript never on the evaluator.
+  functions counted apart from a refusal. Its cost: a third count class in rt (or counts a unit), another jsi change, and the
+  WHATWG script's 3,235 functions and more with the layer's off the evaluator.
 - *Recommended: (a).* Every one of the layer's units lowers and judges pass and every row is equal with it on the core; the
-  brief's "leaves" read as the host's APIs, which stay Go. Written here for the user to rule, as it reads the brief otherwise.
+  brief's "leaves" read as the host's APIs, which stay Go. The user ruled (a), that reading included.
 
 **DECISION J-S4-D7: the Bun twin's units.** *Built: (a), as recommended; not ruled.*
 - (a) **The units jsi's own Bun driver compiles in the same check, traced by the AOT level's `JSI_BUN_UNITS_LOG`, plus the
@@ -8993,8 +9023,13 @@ this host's day limits needs `ARBACE_PRINT_JOBS=2` (four threads filled 6 GiB of
   well and writes its counts.**
 - (b) Children left to jsi's machine: uncounted (a child without the variables registers nothing and writes no count line),
   so a Bun row would be equal with a child's code on jsi's machine.
-- *Recommended: (a).* The verdict cannot see a child that lost the variables (no count line is expected of it): a limit
-  recorded here.
+- *Recommended: (a).* A child that lost the variables is found since queue 821's review (L2): the Bun host logs every child
+  it starts and ends (`JSI_BUN_SPAWN_LOG`: `PARENT CHILD start`, and `PARENT CHILD end CODE SIGNAL` from exitInfo;
+  go/arbace/js/bun/spawn.ae's `aotSpawned` and `aotSpawnLog`) and the twin logs `process PID PPID` when its log opens; a child
+  with no such line that no signal ended refuses every Bun row `child` (the control bun-child-lost). A child a signal ended
+  before its log opened is allowed: spawn/refusals' sleeper (`bun -e "await Bun.sleep(100000)"`, killed at once), once in each
+  of the three runs of that sample. Not checked yet: that a child which ran code wrote a count (a killed child or one ending
+  before its agent writes none), nor what a killed child ran before its log opened.
 
 **DECISION J-S4-D9: the shim's row.** *Built: (a), as recommended; not ruled.*
 - (a) **Refused `driver` in this slice: the shim (go/arbace/jsi/shim) is a third driver build; its twin is the next slice's,
@@ -9002,9 +9037,10 @@ this host's day limits needs `ARBACE_PRINT_JOBS=2` (four threads filled 6 GiB of
 - (b) Built now: a third build for one essential row.
 - *Recommended: (a).*
 
-The gate step, designed, not added: in test/gate/crops/js.edn after core-js-run, `{:name core-js-hosts :mem-gib 4 :phase
+The gate step, designed, not added: in test/gate/crops/js.edn after core-js-run, `{:name core-js-hosts :mem-gib 6 :phase
 :essential :chain core-js :essential-when-changed :js :needs [jsi-page-essential jsi-bun-essential] :cmd "bin/core-kernel
-js-run-hosts"}`, its inputs core-js-run's with bin/lib/core/js-hosts, bin/lib/core/js-bun-build, bin/lib/jsi/bun.bash,
+js-run-hosts"}` (its memory: the Bun driver's and the twin's build when their key moved, 5.0 and 5.8 GB at the
+peak in two builds with js-bun-build's ARBACE_PRINT_JOBS=2, 13:10:42-13:11:36 and 13:22:32-13:23:39 UTC; the checks' processes 4 GiB each, four jobs), its inputs core-js-run's with bin/lib/core/js-hosts, bin/lib/core/js-bun-build, bin/lib/jsi/bun.bash,
 bin/lib/jsi/bun-check.bash, bin/lib/jsi/page.bash, go/arbace/js/bun.ae, go/arbace/js/bun, go/arbace/jsi/bun.ae,
 go/arbace/jsi/bun, js/bun, go/arbace/wai.ae, go/arbace/wai, bin/lib/jsi/go-overlay, test/js/essential-page.txt,
 test/js/essential-bun.txt, test/js/web, test/js/bun-apps, test/js/bun-node, test/js/bun-serve, test/js/bun-spawn,
@@ -9015,4 +9051,15 @@ The main host's runs (owed): `bin/core-kernel js-run-hosts` on linux-amd64 (the 
 at its new key (aotChildEnv): jsi-bun-essential (`bin/jsi bun --check --essential`: run here inside the verb, 185 rows pass,
 49 controls held), jsi-bun, jsi-bun-tests, jsi-bun-aot-essential and jsi-bun-aot; jsi's checks at its new key bbf8a301… (pageAOT):
 §29.13's list.
+
+**The review's fixes (queue 821's review: M1, L1-L5).** M1: every verb dumps and judges the units it makes at run time
+(§29.15), js-run-hosts after the page's run and the twin's Bun check: page/scene makes none; the Bun check 303, 11 distinct
+(`module strict`, the host's CommonJS and data modules' texts), 11 judged pass, 11 of 11 the kernel's (until the fix the
+judge's list gave them `strict` and failed all 11: the review's bundump.sh). Its control: `CORE_JS_LOWER_FAULT=shift-loc`
+(every location a character on: a lowering that runs as the right one does), passed as `JS_RUN_LOWER_FAULT`: js-run-sample's 17
+cases and 18 controls stay ok and the run-time judge fails 16 of 16 (rc 1); js-run-hosts' rows stay equal and the judge fails
+the Bun check's 11 (rc 1). L1: D2's (b) above. L2: D8's spawn log and the control bun-child-lost; the hosts' run: 67 processes
+on the twin, 21 children its host spawned, 18 with the twin's variables, 3 killed before their log opened, 0 lost, 49 count
+lines at 13:24-13:32 UTC and 50 at 13:33-13:42 (a child that ends before its agent writes none, as the sleeper's kill races
+its start). L3: under D3. L4: js-bun-build's print at `ARBACE_PRINT_JOBS=2`, the step's `:mem-gib 6`. L5: the caps above.
 

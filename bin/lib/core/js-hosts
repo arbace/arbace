@@ -8,11 +8,13 @@
 # and jobs run by the driver around the core's code), every unit the program's host compiles from its files lowered by
 # arbace.kernel.js and attached (Bun's: the units jsi's Bun driver compiles in the essential check, traced by its AOT level's
 # JSI_BUN_UNITS_LOG, TypeScript and Bun's layer with them, and the WHATWG classes' script; lowered as the Bun host lowers them),
-# code made at run time lowered then (§29.15). A page row is equal when everything the run writes (its status, its output, its
+# code made at run time lowered then (§29.15), dumped (CORE_JS_DUMP, a child's too) and judged after the twin's runs by J-S1's judge
+# and the kernel's lowering (js-run's js_run_runtime; 1 on a failure; JS_RUN_LOWER_FAULT the by-hand mutant's). A page row is equal when everything the run writes (its status, its output, its
 # errors, its frames and its IDL census) is jsi's and no function ran on jsi's machine (the driver's `jsi aot:` counts 0 and
 # 0); a Bun row (an ID of the list: test/* the bun:test suite's rows) when its check rows are jsi's, the check's controls held
-# as on jsi, the units the twin compiled the ones traced on jsi and the twin's processes' counts (JSI_BUN_AOT_COUNTS, a line a
-# process, children included) 0 and 0; different when anything differs; refused, in a class, when a unit or a function was left
+# as on jsi, the units the twin compiled the ones traced on jsi, every child the host spawned a twin with its variables (its
+# line in the twin's log, unless a signal ended it before: JSI_BUN_SPAWN_LOG; else refused child) and the twin's processes'
+# counts (JSI_BUN_AOT_COUNTS, a line a process, children included) 0 and 0; different when anything differs; refused, in a class, when a unit or a function was left
 # to jsi's machine (CLASS/OP, absent/-, unattached/-, run-time/-, nocount/-) or when the row's driver has no twin yet
 # (driver/NAME: the shim's, a build of its own). The controls: a leaf answering wrongly (the page: a binding dropped, a
 # binding's call refused; Bun: the check's own controls of a leaf's deliberate fault, run on the twin and held), a unit
@@ -24,8 +26,8 @@
 
 js_hosts_page_run() { # OUT EXE PAGE [INDEX] -- ARGS...: one run of the page verb, OUT/{status,out,err,frames.edn,census.tsv}
   local o=$1 exe=$2 pg=$3 idx=${4:-} st=0; shift 4; [ "${1:-}" = -- ] && shift
-  rm -rf "$o"; mkdir -p "$o"
-  ( ulimit -v 4194304; js_run_clean; [ -z "$idx" ] || export CORE_JS_UNITS=$idx CORE_JS_LOG=$o/units.log
+  rm -rf "$o"; mkdir -p "$o/rt"
+  ( ulimit -v 4194304; js_run_clean; [ -z "$idx" ] || { export CORE_JS_UNITS=$idx CORE_JS_LOG=$o/units.log; JS_RUN_DUMP=$o/rt js_run_dump_env; }
     exec timeout -s KILL 600 "$exe" page --record "$o/frames.edn" --census "$o/census.tsv" "$@" "$pg" ) > "$o/out" 2> "$o/err.all" < /dev/null || st=$?
   echo "$st" > "$o/status"
   grep -v '^jsi aot: ' "$o/err.all" > "$o/err" || true
@@ -51,11 +53,14 @@ js_hosts_verdict() { # JSI CORE: a row's RESULT CLASS DETAIL from two runs' dire
 }
 
 js_hosts_bun_check() { # OUT EXE INDEX [VAR=VALUE...]: the essential Bun check on EXE (INDEX: the twin's units, else jsi's own
-  # run with its units traced): OUT/work (rows.tsv, controls.tsv), OUT/counts, OUT/core.log, OUT/trace.log; OUT/status
+  # run with its units traced): OUT/work (rows.tsv, controls.tsv), OUT/counts, OUT/core.log, OUT/trace.log, OUT/rt (the units
+  # made at run time, CORE_JS_DUMP's, a child's too); OUT/status. The check under the verb's own cap (ulimit -v 8 GiB: a process
+  # of its own, each sample's 4 GiB of bun-check.bash within it) and a timeout of 30 minutes
   local o=$1 exe=$2 idx=$3 st=0; shift 3
-  rm -rf "$o"; mkdir -p "$o/store"
-  ( js_run_clean; export JSI_BUN_EXE="$exe" JSI_BUN_UNITS_LOG="$o/trace.log" JSI_BUN_UNITS_STORE="$o/store"
-    [ -z "$idx" ] || export CORE_JS_UNITS="$idx" CORE_JS_LOG="$o/core.log" JSI_BUN_AOT_COUNTS="$o/counts"
+  rm -rf "$o"; mkdir -p "$o/store" "$o/rt"
+  ( ulimit -v 8388608; js_run_clean; export JSI_BUN_EXE="$exe" JSI_BUN_UNITS_LOG="$o/trace.log" JSI_BUN_UNITS_STORE="$o/store"
+    [ -z "$idx" ] || { export CORE_JS_UNITS="$idx" CORE_JS_LOG="$o/core.log" JSI_BUN_AOT_COUNTS="$o/counts" JSI_BUN_SPAWN_LOG="$o/spawned"
+                       JS_RUN_DUMP=$o/rt js_run_dump_env; }
     [ $# = 0 ] || export "$@"
     exec timeout -s KILL 1800 "$root/bin/jsi" bun --check --essential --work "$o/work" ) > "$o/log" 2>&1 < /dev/null || st=$?
   echo "$st" > "$o/status"
@@ -72,6 +77,11 @@ js_hosts_bun_verdict() { # JSI CORE ROW: a Bun row's RESULT CLASS DETAIL (ROW an
   cmp -s <(cut -f1 "$j/trace.log" | LC_ALL=C sort -u) <(cut -f1 "$c/trace.log" | LC_ALL=C sort -u) ||
     { printf 'different\t-\tthe twin compiled other units than jsi\n'; return; }
   [ -s "$c/counts" ] || { printf 'refused\tnocount\tno count (the twin registered nothing)\n'; return; }
+  # every child the host spawned (JSI_BUN_SPAWN_LOG's "PARENT CHILD start") is a twin with its variables: its "process PID PPID"
+  # line in the twin's log (queue 821's review, L2), unless a signal ended it before its log opened (its "end CODE SIGNAL" line);
+  # a child with neither ran its code, if any, on jsi's machine uncounted
+  s=$(js_hosts_children "$c" | awk '$2 == "lost"' | wc -l)
+  [ "$s" = 0 ] || { printf 'refused\tchild\t%s children spawned with no line in the twin'"'"'s log (the twin'"'"'s variables lost)\n' "$s"; return; }
   read -r s d < <(awk -F'\t' '{ s += $2; d += $3 } END { print s + 0, d + 0 }' "$c/counts")
   u=$(awk -F'\t' '$2 > 0 && $4 != "" { print $4; exit }' "$c/counts")
   if [ "$s" -gt 0 ]; then
@@ -85,9 +95,16 @@ js_hosts_bun_verdict() { # JSI CORE ROW: a Bun row's RESULT CLASS DETAIL (ROW an
   printf 'equal\t-\t%s rows jsi'"'"'s, %s processes counted 0 and 0\n' "$(grep -c "$pat" "$c/work/rows.tsv")" "$(wc -l < "$c/counts")"
 }
 
+js_hosts_children() { # OUT: each child a twin's Bun check spawned, CHILD twin (its line in the twin's log), killed (a signal
+  # ended it before its log opened) or lost
+  awk 'NR == FNR { if ($1 == "process") reg[$2] = 1; next }
+       $3 == "start" { kids[$2] = 1 } $3 == "end" && $5 != "" { sig[$2] = 1 }
+       END { for (k in kids) print k, (k in reg ? "twin" : k in sig ? "killed" : "lost") }' "$1/core.log" "$1/spawned" 2>/dev/null
+}
+
 js_hosts_bun() { # W: the Bun rows into W/rows.tsv and the Bun controls; 1 on a failed control or step
   local w=$1 b=$1/bun bunjs k m l rc=0 row name how expect res
-  ( unset JSI_BUN_EXE; bun_build ) || return 1
+  ( unset JSI_BUN_EXE; export ARBACE_PRINT_JOBS=${ARBACE_PRINT_JOBS:-2}; bun_build ) || return 1
   "$root/bin/lib/core/js-bun-build" --ensure || return 1
   bunjs=$root/.tmp/core-js/bun/bunjs
   mkdir -p "$b/u" "$b/s"
@@ -102,6 +119,14 @@ js_hosts_bun() { # W: the Bun rows into W/rows.tsv and the Bun controls; 1 on a 
   js_run_index "$b"
   echo "core.js hosts: Bun: $(wc -l < "$b/units.tsv") units ($(grep -c '\.ts$' "$b/units.tsv") TypeScript), $(grep -c $'\t-\t' "$b/index.tsv" || true) left to jsi's machine by the lowering"
   js_hosts_bun_check "$b/twin" "$bunjs" "$b/index.tsv"
+  # the units the twin made at run time (the Bun host's CommonJS and data modules' texts, a child's too), each distinct one judged
+  # by J-S1's judge and held to the kernel's lowering (queue 821's review, M1)
+  # the processes (L2 of 821's review): the twin's, its children's, the count lines (a process that ends before its agent does,
+  # a refused command line or a killed child, writes none: a child that ran code and wrote no count is not checked yet)
+  js_hosts_children "$b/twin" > "$b/twin/children.txt"
+  echo "core.js hosts: Bun: $(grep -c '^process ' "$b/twin/core.log") processes on the twin; $(wc -l < "$b/twin/children.txt") children its host spawned: $(grep -c ' twin$' "$b/twin/children.txt") with the twin's variables, $(grep -c ' killed$' "$b/twin/children.txt") killed before their log opened, $(grep -c ' lost$' "$b/twin/children.txt") lost; $(wc -l < "$b/twin/counts") count lines"
+  js_run_runtime "$b/twin" "$bunjs" > "$b/twin/runtime.txt" || rc=1
+  sed 's/^core\.js run: /core.js hosts: Bun: /' "$b/twin/runtime.txt"
   while read -r row; do
     printf 'bun/%s\t%s\n' "$row" "$(js_hosts_bun_verdict "$b/jsi" "$b/twin" "$row")" >> "$w/rows.tsv"
   done < <(grep -v '^#' "$root/test/js/essential-bun.txt" | awk 'NF { print $1 }')
@@ -113,6 +138,11 @@ js_hosts_bun() { # W: the Bun rows into W/rows.tsv and the Bun controls; 1 on a 
     case $res in held:*) printf '   ok   control leaf %s on the twin: %s\n' "$name" "$res" ;;
       *) printf '   FAIL control leaf %s on the twin: %s\n' "$name" "${res:-not run}"; rc=1 ;; esac
   done
+  # a child that lost the twin's variables (the verdict's rule, L2 of 821's review): the twin's run with a child no log line holds
+  rm -rf "$b/ctl-child"; cp -r "$b/twin" "$b/ctl-child"; printf '%s 999999999 start\n%s 999999999 end 0 \n' "$$" "$$" >> "$b/ctl-child/spawned"
+  res=$(js_hosts_bun_verdict "$b/jsi" "$b/ctl-child" spawn/refusals | tr '\t' ' ')
+  case $res in "refused child "*) printf '   ok   control bun-child-lost: %s [refused child]\n' "$res" ;;
+    *) printf '   FAIL control bun-child-lost: %s [refused child]\n' "$res"; rc=1 ;; esac
   # a unit withheld (the WHATWG classes' script) and code made at run time left to jsi's machine: the subject's row refused
   while IFS='|' read -r name row how expect; do
     case $how in
@@ -162,6 +192,8 @@ run_js_run_hosts() {
     mapfile -t args < <(jsi_page_args "$app")
     js_hosts_page_run "$w/runs/page-$app.jsi" "$exe" "$w/build/$app" "" -- ${args[@]+"${args[@]}"}
     js_hosts_page_run "$w/runs/page-$app.core" "$core" "$w/build/$app" "$w/index.tsv" -- ${args[@]+"${args[@]}"}
+    js_run_runtime "$w/runs/page-$app.core" "$core" > "$w/runs/page-$app.core/runtime.txt" || rc=1
+    sed "s|^core\.js run: |core.js hosts: page/$app: |" "$w/runs/page-$app.core/runtime.txt"
     printf 'page/%s\t%s\n' "$app" "$(js_hosts_verdict "$w/runs/page-$app.jsi" "$w/runs/page-$app.core")" >> "$w/rows.tsv"
   done
   # the shim's rows (js/NAME): the shim's driver (go/arbace/jsi/shim) is a build of its own, its twin not built yet
