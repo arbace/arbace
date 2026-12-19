@@ -4864,13 +4864,14 @@ cr10-error-records-815-1219 from 54c312c85; the VM, stage 0, 4 cores; logs in th
 
 **DECISION CR10-R10: which record judges a crop's failures (queue 815, CR10-R8 (a) across CR10).**
 - (a) **The crop's own check's record where it names the rejection with its message** (Wasm's wast-results.edn, C's round
-  trip, MLIR's read-results.edn, Scheme's Chez dumps, Python's corpora.edn; LLVM's ref-opt23.edn, owed), a new record only where
+  trip, MLIR's read-results.edn, Scheme's Chez dumps, Python's corpora.edn, LLVM's ref-opt23.edn), a new record only where
   none names it (Go's linux-errtest-rejects.edn), written from a run and each row justified by the corpus's expectation; a
   record's row the crop's check does not pass (its verdict not `:pass`) never matches.
 - (b) A record of the attach layer's own for every crop (test/core/attach-errors.edn), written from a run: one place, but a
   second copy of each crop's verdicts that can drift from its check's.
 - (c) Bounds only (attach-thrown.edn's shape, for error forms too): counts, CR10-R8 (b)'s weakness.
-- *Recommended: (a).* Built for Wasm, C, MLIR, Scheme, Go and Python, with Rust's (790); the throwers record none (below).
+- *Recommended: (a).* Built for Wasm, C, MLIR, Scheme, Go, Python, OCaml and LLVM, with Rust's (790); asm and jvm record no
+  throw (below).
   `:unchecked` is left only where a record is owed by the main host (Scheme's chez-mats and ecraven-r7rs).
 - **Wasm** (the testsuite, `wast:`): a script's value holds each command's rejection as a value (`:malformed M`, the reader's;
   `:crash M`, another exception's, 790's M1 shape), keyed FILE#K. The record is test/wasm/wast-results.edn: a rejection passes
@@ -4981,7 +4982,7 @@ cr10-error-records-815-1219 from 54c312c85; the VM, stage 0, 4 cores; logs in th
     the same, status 0 both (05:14:41-05:14:59, 05:20:53-05:21:12); after, "2 error forms checked against the record, 0 not
     its". Left for the main host: stdlib, lib-test (its five rows, test_tarfile.py's the `:type-comments` one), language-core
     and site-packages, whose trees are not on the VM (CPython's tarball is, not extracted: the user's 2026-12-07 ruling).
-- **The throwers** (asm, llvm, jvm: a rejection throws, both ways): their bound in test/core/attach-thrown.edn is none, 0, so a
+- **The throwers** (asm, llvm, jvm: a rejection throws, both ways; LLVM's record since, below): their bound in test/core/attach-thrown.edn is none, 0, so a
   thrown read already failed the run by count (`BOUND`); each now records none in `thrown-records`, so every thrown read also
   fails by name (`UNRECORDED ID: no record of corpus ...`), as Rust's do. The controls `asm thrown records`, `llvm thrown
   records` and `jvm thrown records`: a read of a file that is not there fails by name both ways; with the crop's entry removed
@@ -4989,7 +4990,7 @@ cr10-error-records-815-1219 from 54c312c85; the VM, stage 0, 4 cores; logs in th
   - test/llvm's hw.list and probes.list both ways (482 modules), 54c312c85's check.ae against after: 477 the same, 5 thrown both
     ways alike, status 1 both, `BOUND` for each of the five (05:14:59-05:15:03, 05:21:12-05:21:16); after, each also
     `UNRECORDED` by name. The five are probes opt 23.1.5 rejects with the same first message (test/llvm/ref-opt23.edn,
-    `:verdict :invalid`): justified rejections that fail by count since 787c, for an LLVM record (below, left).
+    `:verdict :invalid`): justified rejections that fail by count since 787c, LLVM's record's since (below).
 - **OCaml** (`ocaml:`; its 80 error forms judged by equality only before): the record is test/ocaml/attach-rejects.edn, new,
   [ID KIND MESSAGE] for each file the native parser rejects (`(ocaml/error KIND MESSAGE)`: the lexer's or the parser's words, no
   position), written from a read of every file of the 16 corpora on stage 0 (05:28:55-05:33:01: 3162 files, 80 rejected). Each
@@ -5007,11 +5008,39 @@ cr10-error-records-815-1219 from 54c312c85; the VM, stage 0, 4 cores; logs in th
     status 0 both (05:40:17-05:41:23, 05:43:47-05:44:48); the other 15 corpora's 260 (7 rejected) the same, status 0 both
     (05:41:23-05:43:47, 05:44:48-05:47:00); after, every rejection its record's. No reader finding. The whole corpora both ways
     are the main host's.
+- **LLVM** (`llvm:SRC:LISTS`; a rejection throws; at 7ed50bf85 every throw failed by count and by name, its corpus the id):
+  the record is test/llvm/ref-opt23.edn (bin/repr-llvm record-opt's record of opt 23.1.5 -passes=verify, the oracle's): its
+  `:verdict :invalid` entries, opt's own rejection, by name, with `:first`, opt's first message as verify-check takes it. The
+  items' corpus is now `llvm` (one record, by the lists' names), `thrown-records` takes a map `{:records :match}` (and an id
+  without its corpus is its own key), and the bound is `:llvm {"llvm" 100}` in test/core/attach-thrown.edn.
+  - **The matcher, and why not equality:** the reader throws LLParser's error as `llvm: line N: MESSAGE` (read.ae's `llerr`:
+    the line, then `:llvm/message`, LLVM's words); opt's record holds the message without its line. A throw passes when it has
+    that shape and MESSAGE equals opt's `:first` exactly: the comparison bin/repr-llvm verify-check itself makes (verify.ae's
+    verify-file takes `:llvm/message` as the first message; `sm` is `m == $3`), the line being the reader's wrapping, not a
+    normalization of the words. The reader's own refusals (`refuse`'s `(at "...")`, the lexer's `unexpected character ... at
+    offset N`) never match: they are not LLVM's words.
+  - The control `llvm thrown records` (replacing 815's missing-file row): attrs-p17 (opt's rejection, the reader's message) passes;
+    attrs-p52's id over a module the reader rejects in other words fails (`the record's message is ...`), and bad, an id opt's
+    record lacks, fails (`no recorded failure`), both ways; the matcher refuses p17's message with the reader's `(at ...)` or
+    without its line. With LLVM's entry removed (or 7ed50bf85's empty record) the row is false.
+  - Both ways, 7ed50bf85's check.ae against after: hw.list and probes.list (482, 5 thrown): status 1 before (`BOUND` and
+    `UNRECORDED` for each of the five), **status 0 after** (06:02:25-06:02:29, 06:02:38-06:02:42); llvm-test-reject.list (200,
+    46 thrown): status 1 both, before every throw, after 3 (06:02:29-06:02:32, 06:02:42-06:02:45); llvm-test-reject-opt.list
+    (446, 99 thrown): status 1 both, before every throw, after 4 (06:02:32-06:02:38, 06:02:45-06:02:51).
+  - Every list but the split sections, local, after (hw, probes, essential, valid, valid-wide, reject, reject-opt, reject-other,
+    reject-av: 1959 modules, 06:02:51-06:02:54): 166 thrown, 100 their record's (the bound), 66 by name:
+    - **4 reader findings**, a rejection in other words than opt's: Assembler-getelementptr_invalid_ptr (`expected instruction
+      opcode`; opt `base of getelementptr must be a pointer`), Bitcode-blockaddress-addrspace (`expected top-level entity`; opt a
+      constant expression's type mismatch), CodeGen-X86-GC-badwriteproto (the reader's own `expected a value (at "}")`; opt
+      `invalid cast opcode ...`) and Assembler-invalid-inline-constraint (the lexer's `unexpected character "~"`; opt `failed to
+      parse constraints`). They keep reject, reject-opt, reject-av and reject-other red until fixed.
+    - **56 owed to the oracle tier:** reject-av's 39 and reject-other's 17 modules opt rejects (their verify records say
+      invalid) with no entry in ref-opt23.edn, so no first message to name; `bin/repr-llvm record-opt` over those lists (opt at its
+      pin, the main host) adds them, and the bound then rises to the count recorded.
+    - **6 of valid-wide, reader findings or the item's:** five CodeGen-RISCV-rvv modules are templates their RUN lines pass
+      through `sed 's/iXLen/i32/g'` (the read takes the file as written, `expected type`), and tools-llubi-divrem_ub3 (`expected
+      instruction opcode`), which verify-check records valid both ways.
 - **Left** (not built in 815; the rule holds where a run fails, not where it passes by equality):
-  - **LLVM's record:** ref-opt23.edn's `:verdict :invalid` entries (opt 23.1.5's own rejection, `:first` its first message)
-    would name each thrown read (`llvm: line N: MESSAGE`, MESSAGE opt's first), with a thrown-records matcher (thrown-records
-    compares messages exactly), the items' corpus set (an llvm item's id has no corpus) and a bound for the reject lists'
-    corpus; until then the reject lists (reject, reject-av, reject-other, reject-opt) and probes.list fail by count and by name.
   - **C++** (`{:refused CLASS :message M}` values judged by equality only, throws by count): its round trip's own records
     (test/repr/cpp/roundtrip-results/own/) and the gcc testsuite's dg-error lines are the justification to read; the corpora
     (pp-check's lists, .tmp/cpp-gcc) are not on the VM: the main host's.

@@ -934,7 +934,7 @@
       (str ":file " (pr-str (:file (nth args ifile))) " the file form's :file both ways: " file-ok
            "; :toplevel an ocaml/toplevel form both ways: " top-ok)]]))
 
-(declare go-tree-check! corpus error-records error-unrecorded)
+(declare go-tree-check! corpus error-records error-unrecorded thrown-records llvm-thrown-match)
 
 (defn- error-records-row
   "CROP error records, the durable control of error-records (queue 790's review, M1): one corpus run both ways over a list of
@@ -997,7 +997,7 @@
 (defn- records-row
   "CROP error records (queue 815), a crop's durable control of its records: one corpus run of ITEMS (each {:id :corpus :args})
   in MODE (both, or local where the crop's reads need a tree the server is not given) must fail with exactly the lines WANT names
-  (each an id after \"UNRECORDED ERROR \" or \"UNRECORDED \", with the reason's text), and the matcher's own checks MOK [ok
+  (each an id after \"UNRECORDED ERROR \" or \"UNRECORDED \", with the reason's text; the run's summary line apart), and the matcher's own checks MOK [ok
   detail] hold."
   [^String root crop items mode want [mok mdetail]]
   (let [nm (name crop)
@@ -1005,7 +1005,8 @@
         _ (write-bytes f (.getBytes (str (str/join "\n" (map pr-str items)) "\n") "UTF-8"))
         w (java.io.StringWriter.)
         ok (binding [*out* w] (try (corpus root crop (str "list:" f) mode 1) (catch Throwable e (println "thrown:" (.getMessage e)) :thrown)))
-        lines (filter #(re-find #"^UNRECORDED (ERROR )?[^ :]+/[^ ]*:" (str/trim %)) (str/split-lines (str w)))
+        lines (filter #(and (re-find #"^UNRECORDED (ERROR )?[^ :]+:" (str/trim %)) (not (re-find #"^UNRECORDED (ERROR )?[^ :]+: \d+ of \d+ " (str/trim %))))
+                      (str/split-lines (str w)))
         has (fn [[pre why]] (boolean (some #(and (str/starts-with? (str/trim %) (str pre ":")) (str/includes? % why)) lines)))]
     [(str nm " error records") (boolean (and (false? ok) (= (count want) (count lines)) (every? has want) mok))
      (str (count items) " reads " mode ": " (pr-str ok) ", " (str/join " | " (map str/trim lines)) mdetail)]))
@@ -1096,6 +1097,25 @@
   (let [[nm ok d] (records-row root crop [{:id (str (name crop) "/missing") :corpus (name crop) :args args}] "both"
                                [[(str "UNRECORDED " (name crop) "/missing") "no record"]] [true ""])]
     [(str (name crop) " thrown records") ok d]))
+
+(defn- llvm-thrown-row
+  "llvm thrown records (queue 815): attrs-p17 (a probe opt rejects with the reader's message, its record's) passes; the same
+  probe's id attrs-p52 over a module the reader rejects in other words (another message) and bad (an id opt's record lacks)
+  fail by name, both ways; the matcher refuses p17's message from the reader's own refusal (\"(at ...)\") or with no line."
+  [^String root]
+  (let [d (str root "/.tmp/attach-check/llvm")
+        _ (write-bytes (str d "/other.ll") (.getBytes "define void @f() {\n  ret void\n\n" "UTF-8"))
+        it (fn [id p] {:id id :corpus "llvm" :args {:path p :full true}})
+        tr (:llvm thrown-records) rec (when (map? tr) ((:records tr) root))
+        want (get-in rec ["llvm" "attrs-p17"])
+        mok (boolean (and want (llvm-thrown-match want (str "llvm: line 3: " (:first want)))
+                          (not (llvm-thrown-match want (str "llvm: line 3: " (:first want) " (at \"x\")")))
+                          (not (llvm-thrown-match want (:first want)))))
+        [nm ok dt] (records-row root :llvm [(it "attrs-p17" (str root "/test/llvm/probes/attrs/p17.ll"))
+                                            (it "attrs-p52" (str d "/other.ll")) (it "bad" (str d "/other.ll"))]
+                                "both" [["UNRECORDED attrs-p52" "the record's message is"] ["UNRECORDED bad" "no recorded failure"]]
+                                [mok (str "; attrs-p17's record " (pr-str want) ", not the reader's own refusal's words nor without its line: " mok)])]
+    ["llvm thrown records" ok dt]))
 
 (defn- go-rows
   "Go's own controls (queue 789): the request's keys seen crossing the pipe, each in process and attached: :goos and :goarch
@@ -1264,7 +1284,7 @@
       (when (= crop :python) [(py-error-row root)])
       (when (= crop :ocaml) [(oc-error-row root)])
       (when (= crop :asm) [(thrown-row root :asm {:path (str root "/.tmp/attach-check/missing.s") :arch "riscv64" :full true})])
-      (when (= crop :llvm) [(thrown-row root :llvm {:path (str root "/.tmp/attach-check/missing.ll") :full true})])
+      (when (= crop :llvm) [(llvm-thrown-row root)])
       (when (= crop :jvm) [(thrown-row root :jvm {:path (str root "/.tmp/attach-check/missing.class")})])
       (when (= crop :rust) (rust-rows root args local rem)))))
 
@@ -1340,7 +1360,7 @@
   "repr/llvm's lists (NAME<tab>PATH a line, comma-separated), each module read in :full (the text family's mode): a path
   llvm/test/... under SRC (the pinned tarball's extraction, bin/llvm-corpus extract), test/... the checkout's, an absolute one as
   it is; split/... (the split-file sections, which the pin's split-file makes) left out and counted on the standard error; a
-  module in two lists read once."
+  module in two lists read once. The items' corpus is llvm (queue 815: one record, test/llvm/ref-opt23.edn, by the lists' names)."
   [^String root ^String src ^String lists]
   (let [rows (for [l (str/split lists #",") r (str/split-lines (slurp l)) :when (not (str/blank? r))
                    :let [[n p] (str/split r #"\t" -1)]] [n p])
@@ -1350,7 +1370,7 @@
     (when (seq split)
       (binding [*out* *err*] (println (str "attach corpus llvm: " (count split) " split-file sections left out (the pin's split-file makes them)"))))
     (vec (for [[n p] rows :when (not (str/starts-with? p "split/"))]
-           {:id n :args {:path (cond (str/starts-with? p "/") p (str/starts-with? p "llvm/") (str src "/" p) :else (str root "/" p)) :full true}}))))
+           {:id n :corpus "llvm" :args {:path (cond (str/starts-with? p "/") p (str/starts-with? p "llvm/") (str src "/" p) :else (str root "/" p)) :full true}}))))
 
 (defn- cpp-items
   "C++'s round trip lists (comma-separated; bin/repr-cpp's gxx.list format, NAME STD G++'S-ARGS PATH MODELLED-ARGS tab-separated, as
@@ -1789,11 +1809,29 @@
                        [(:corpus c) (into {} (for [[k m] (:raw-only c)] [k (str "attach go: " k ": the conversion failed: " m)]))]))]
     {"std" (get rec "amd64" {}) "test" (get rec "test" {}) "linux-errtest" (get rec "linux-errtest" {})}))
 
+(defn- llvm-thrown-records
+  "The modules LLVM's lists hold that opt 23.1.5 itself rejects (queue 815): test/llvm/ref-opt23.edn's entries of :verdict :invalid
+  (bin/repr-llvm record-opt's record of opt -passes=verify, the oracle's), by name in corpus llvm: {:first MESSAGE}, opt's first
+  message as verify-check takes it."
+  [^String root]
+  {"llvm" (into {} (for [l (str/split-lines (slurp (str root "/test/llvm/ref-opt23.edn"))) :when (str/starts-with? l "{:id ")
+                         :let [m (read-string l)] :when (= :invalid (:verdict m))]
+                     [(:id m) {:first (:first m)}]))})
+
+(defn- llvm-thrown-match
+  "Whether a thrown read's message M is its record's WANT (queue 815): M is LLParser's error as the reader throws it (read.ae's
+  llerr: \"llvm: line N: \" and its :llvm/message, LLVM's words) and that message is opt's first, equal, as verify-check compares
+  them (verify.ae's verify-file, bin/repr-llvm's sm). The reader's own refusals (\"(at ...)\", the lexer's offsets) never match."
+  [want ^String m]
+  (boolean (when-let [[_ msg] (re-find #"^llvm: line \d+: (.*)$" m)]
+             (and (string? (:first want)) (not (str/blank? (:first want))) (= (:first want) msg)))))
+
 (def thrown-records
   "The crops whose corpora's thrown reads are checked one by one against a reader's record (queue 789's review, M1), not only
   counted against test/core/attach-thrown.edn's bound: crop -> (fn [root] {CORPUS {KEY MESSAGE}}), an item's id CORPUS/KEY. A
   thrown read whose corpus has no row, whose KEY has none, or whose message is not its row's fails by name (UNRECORDED), so a
-  sampled run allows only its own sample's recorded reads."
+  sampled run allows only its own sample's recorded reads. A crop's entry may be {:records F :match (fn [WANT MESSAGE])} where its
+  record is not the message itself (LLVM's, queue 815); an item's id without its corpus is its key."
   {:go go-thrown-records
    ;; Rust's (queue 790): repr/rust records no read of these corpora that throws (test/rust/roundtrip-CORPUS-known.edn lists
    ;; the tree and interface levels' differences of files read, none a conversion that fails; a file rustc's parser rejects is an
@@ -1801,7 +1839,10 @@
    :rust (fn [_] (into {} (for [c ["rustc-1.99.1" "rustc-1.99.1-library" "rustc-1.99.1-compiler" "crates-2026-10-18" "rustc-1.99.1-ui"]] [c {}])))
    ;; queue 815: the crops whose rejections throw (asm, llvm, jvm) record none, so every thrown read fails by name (its corpus
    ;; has no record), as their bound of 0 already fails it by count
-   :asm (fn [_] {}) :llvm (fn [_] {}) :jvm (fn [_] {})})
+   :asm (fn [_] {}) :jvm (fn [_] {})
+   ;; LLVM's (queue 815): opt's own rejections by name, its first message (a map: :records and :match, the message not compared
+   ;; whole: it carries the reader's line, which opt's record does not)
+   :llvm {:records llvm-thrown-records :match llvm-thrown-match}})
 
 (defn- go-error-records
   "The reads Go's corpora may find rejected, an error form (queue 790's review, M1, Go's): test/repr/go/native-check-results.edn
@@ -2086,7 +2127,9 @@
                               (and (map? v) (:custom v)) :custom (vector? v) (first v) :else :other))
         thrown-both (atom 0) nthrown (atom {}) misread (atom 0) nforms (atom 0) tl (atom 0) tr (atom 0) tv (atom 0) bad (atom 0) restarts (atom 0) start (atom nil) server-hwm (atom 0) bytes (atom 0)
         bounds (get (read-string (slurp (str root "/test/core/attach-thrown.edn"))) crop {})
-        records (when-let [f (thrown-records crop)] (f root)) unrecorded (atom 0)
+        trec (thrown-records crop)
+        records (when trec ((if (map? trec) (:records trec) trec) root)) unrecorded (atom 0)
+        tmatch (or (when (map? trec) (:match trec)) =)
         er (error-records crop) erec (when er ((:records er) root)) nerr (atom 0) unerr (atom 0)
         corpus-of (fn [it] (or (:corpus it) (first (str/split (str (:id it)) #"/"))))
         attach! (fn [] (let [h (at/attach crop)] (when (nil? @start) (reset! start (:start-ms h))) h))
@@ -2125,9 +2168,9 @@
             ;; (queue 789's review, M1: a crop with a record, each thrown read its own row's, by id and message)
             (when records
               (let [c (corpus-of it) id (str (:id it))
-                    k (when (str/starts-with? id (str c "/")) (subs id (inc (count c))))
+                    k (if (str/starts-with? id (str c "/")) (subs id (inc (count c))) id)
                     want (get-in records [c k])]
-                (when-not (= want (str (second v)))
+                (when-not (and (some? want) (tmatch want (str (second v))))
                   (swap! unrecorded inc)
                   (println (str "   UNRECORDED " (:id it) ": "
                                 (cond (not (contains? records c)) (str "no record of corpus " c)
