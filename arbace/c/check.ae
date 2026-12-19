@@ -2140,18 +2140,37 @@
     (when a (record! a :chosen))
     r))
 
+(declare probe-type probe-let)
+
 (defn- probe-type-form
-  "A type name's type when it is a base type, a pointer, a typedef or a struct or union named by its tag, read without
-  checking it (no definition made, no diagnostic); nil otherwise."
+  "A type name's type when it is a base type, a pointer, a typedef, a struct or union named by its tag, an enumeration, a
+  qualified one of these or a typeof, read without checking it (no definition made, no diagnostic); nil otherwise (queue
+  830's review, M1: `(const int)1`, `(enum E)1`, `(typeof(1))1` were untold, counted whole)."
   [tf]
   (cond
     (symbol? tf) (if-let [k (base-syms tf)]
                    (if (= k :char) t-char {:k k})
                    (let [e (lookup (name tf))] (when (and e (= :typedef (:kind e))) (:t e))))
     (and (seq? tf) (= '* (first tf))) {:k :ptr :to t-int}
+    (and (seq? tf) ('#{const volatile restrict atomic} (first tf)) (= 2 (count tf))) (probe-type-form (second tf))
+    (and (seq? tf) (= 'enum (first tf))) t-int
+    (and (seq? tf) ('#{typeof typeof-unqual} (first tf))) (let [t (probe-type (second tf))] (when (map? t) t))
+    (and (seq? tf) ('#{typeof-type typeof-unqual-type} (first tf))) (probe-type-form (second tf))
     (and (seq? tf) ('#{struct union} (first tf)) (= 2 (count tf)) (not (vector? (second tf))))
     (when-let [r (lookup-tag (ident (second tf)))] {:k (keyword (name (first tf))) :rec r})
     :else nil))
+
+(defn- probe-let
+  "A block's (`let`'s) value's type for probe-type: its last form's, a name the block or an enclosing one of the statement
+  expression declares typed by that declaration (own: name -> its symbol), a form using such a name otherwise untold."
+  [f own]
+  (let [own (merge own (into {} (for [[s _] (partition 2 (second f)) :when (symbol? s)] [(name s) s])))
+        l (last (nnext f))]
+    (cond
+      (symbol? l) (if-let [s (get own (name l))] (probe-type-form (:tag (meta s))) (probe-type l))
+      (and (seq? l) (= 'let (first l))) (probe-let l own)
+      (some #(and (symbol? %) (contains? own (name %))) (tree-seq seq? seq l)) nil
+      :else (probe-type l))))
 
 (defn- probe-type
   "An initializer value's type as init-count needs it, read without checking the form (no diagnostic, no record, no
@@ -2174,7 +2193,7 @@
           (= 'byte-string h) :string
           (= 'lit h) (let [v (nth f 2 nil)] (if (or (string? v) (seq? v)) :string t-int))
           ('#{+ - * / % << >> bit-and bit-or bit-xor bit-not and or not == != < <= > >= addr inc! dec! pre-inc! pre-dec!
-              sizeof sizeof-type alignof alignof-type label-addr real imag} h) t-int
+              sizeof sizeof-type alignof alignof-type label-addr real imag offsetof} h) t-int
           ('#{conv compound-lit} h) (probe-type-form (second f))
           (= 'aget h) (let [a (rec-t (second f)) i (rec-t (nth f 2 nil))
                             t (if (#{:array :ptr} (:k a)) a i)]
@@ -2183,8 +2202,16 @@
           (= '-> h) (let [p (rec-t (second f))]
                       (reduce (fn [t m] (mem t (ident m))) (when (= :ptr (:k p)) (:to p)) (nnext f)))
           (and (symbol? h) (.startsWith (name h) ".-")) (mem (rec-t (second f)) (subs (name h) 2))
-          ('#{? comma stmt-expr} h) (probe-type (last f))
+          ('#{? comma} h) (probe-type (last f))
+          ;; a statement expression's value: its last form's, a name it declares typed by its declaration (its block's
+          ;; `let`), never by the enclosing scope's same name (queue 830's review, H2: `({ int gq = 5; gq; })` with a file
+          ;; scope `struct P gq`); a form that uses a name it declares otherwise untold
+          (= 'stmt-expr h) (probe-type (last f))
+          (= 'let h) (probe-let f {})
           (= 'set! h) (probe-type (second f))
+          ;; gcc's builtins not declared in scope: their values are scalars but for the vector ones (M1: __builtin_expect)
+          (and (symbol? h) (.startsWith (name h) "__builtin_") (nil? (lookup (name h))))
+          (when-not (#{"__builtin_shufflevector" "__builtin_shuffle" "__builtin_convertvector"} (name h)) t-int)
           (or (symbol? h) (seq? h) (= 'c/call h))
           (let [ft (if (= 'c/call h) (rec-t (second f)) (rec-t h))
                 ft (if (= :ptr (:k ft)) (unq (:to ft)) ft)]
@@ -2329,7 +2356,8 @@
                           (recur rst (inc hi) bd2))))))
                 (let [[evs rst] (iw-fill et (+ off (* i es)) els false)]
                   (seen! i)
-                  (put! i evs)
+                  ;; a value that only starts its element's brace elision writes a part (queue 830's review, M2)
+                  (put! (when (iw-whole? et e) i) evs)
                   (recur rst (inc i) bd)))))))
       (:struct :union)
       (let [subs (iw-subs t)
@@ -2386,7 +2414,7 @@
                             (put! (if union? 0 i) (conj uz [:bits off st x mm]))
                             (recur (next els) (inc i) bd))
                           (let [[evs rst] (iw-fill st (+ off (long moff)) els false)]
-                            (put! (if union? 0 i) (into uz evs))
+                            (put! (when (iw-whole? st (first els)) (if union? 0 i)) (into uz evs))
                             (recur rst (inc i) bd)))))))))
       ;; a scalar in braces: its first element
       (iw-fill t off els false))))
@@ -2435,7 +2463,9 @@
         (if (or (and (#{:struct :union} (:k xt)) (compatible? xt t))
                 ;; a vector from a vector expression (CS320 (a)): its bits
                 (and (= :vector (:k t)) (= :vector (:k xt)))
-                (and (nil? xt) (:untold-whole *iw*)))
+                ;; a string literal never writes a structure, union or vector whole: it starts its brace elision (6.7.9p20;
+                ;; queue 830's review, H1)
+                (and (nil? xt) (:untold-whole *iw*) (not (iw-string? x))))
           [[[:copy off t x]] (rest els)]
           (iw-list t off els false false)))
       :else [[[:store off t x]] (rest els)])))

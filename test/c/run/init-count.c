@@ -11,11 +11,20 @@
    (abort on a difference), its output flushed first. */
 #include <stdio.h>
 #include <stdlib.h>
+#include <stddef.h>
 typedef int v4si __attribute__((vector_size(16)));
 struct SV { int k; v4si v; int z; };
 union U { struct { int a, b; } s; int c; };
 struct V { union U u; int z; };
 struct UV { union { v4si v; int c; } u; int z; };
+/* queue 830's review: H1 (a string starting a structure's brace elision), H2 (a statement expression's own name), M1 (casts
+   to qualified, enumerated and typeof types, offsetof, a builtin): each a scalar for the element's first member */
+struct T { const char *name; int v; };
+struct H { char I[6]; int J; };
+struct P { int a, b; };
+struct Q4 { int a, b, c, d; };
+enum E { E0, E1 };
+struct P gq;
 static int fails;
 #define EQ(x, v) do { long long g_ = (long long)(x), w_ = (long long)(v); \
     printf("%s: %lld\n", #x, g_); if (g_ != w_) { printf("FAIL %s: %lld, want %lld\n", #x, g_, w_); fails++; } } while (0)
@@ -48,6 +57,35 @@ int main(void) {
   EQ(N(w1), 2); EQ(w1[0].u.v[3], 4); EQ(w1[0].z, 5); EQ(w1[1].u.v[0], 6);
   static struct UV w2[] = { [0].u.c = 1, 2, 3 };
   EQ(N(w2), 2); EQ(w2[0].z, 2); EQ(w2[1].u.v[0], 3);
+  /* H1: "a" is the pointer member name, "ab" the array I (6.7.9p14 under p20): one element per two values */
+  static struct T t1[] = { "a", 1, "b", 2 };
+  EQ(N(t1), 2); EQ(t1[1].v, 2); EQ(t1[1].name[0], 'b');
+  struct T t2[] = { "a", 1, "b", 2 };
+  EQ(N(t2), 2); EQ(t2[1].v, 2);
+  static struct T t3[] = { [0].name = "a", 1, "b", 2 };
+  EQ(N(t3), 2); EQ(t3[1].v, 2);
+  static struct H h1[] = { "ab", 1 };
+  EQ(N(h1), 1); EQ(h1[0].J, 1); EQ(h1[0].I[1], 'b');
+  static struct H h2[] = { "ab", 1, "cd", 2, "ef", 3 };
+  EQ(N(h2), 3); EQ(h2[2].J, 3); EQ(h2[2].I[0], 'e');
+  static struct H h3[] = { [0].I = "ab", 1, "cd", 2 };
+  EQ(N(h3), 2); EQ(h3[1].J, 2);
+  /* H2: the statement expression's gq is its own int, not the file's struct P */
+  struct P c5[] = { ({ int gq = 5; gq; }), 6 };
+  EQ(N(c5), 1); EQ(c5[0].a, 5); EQ(c5[0].b, 6);
+  /* M1: scalars by their casts' types */
+  static struct P c1[] = { (enum E)1, 2 };
+  EQ(N(c1), 1); EQ(c1[0].b, 2);
+  static struct P c3[] = { (const int)1, 2 };
+  EQ(N(c3), 1); EQ(c3[0].b, 2);
+  static struct P c4[] = { offsetof(struct P, b), 2 };
+  EQ(N(c4), 1); EQ(c4[0].a, 4);
+  struct P c7[] = { __builtin_expect(1, 1), 2 };
+  EQ(N(c7), 1); EQ(c7[0].b, 2);
+  struct P c9[] = { (typeof(1))1, 2 };
+  EQ(N(c9), 1); EQ(c9[0].b, 2);
+  static struct Q4 c14[] = { (const int)1, (const int)2, (const int)3, (const int)4 };
+  EQ(N(c14), 1); EQ(c14[0].d, 4);
   printf("init-count: %d failing\n", fails);
   fflush(stdout);
   if (fails) abort();

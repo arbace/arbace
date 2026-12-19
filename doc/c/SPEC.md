@@ -684,17 +684,25 @@ b; } s; int c; } c[] = { [0].s.a = 1, 2, 3 }`: 3 where gcc gives 2); `test/c/run
 
 The walks differ in one input, the type of a value that is not braced, which decides whether an expression writes an
 aggregate whole (6.7.9p13) or starts its brace elision: the builder takes it from the checked expression, the count, which
-the checker needs before it checks the initializer against the completed type, from the form (`probe-type`: names, calls,
-members, subscripts, casts and compound literals of named types, strings of any prefix), a form it cannot type taken whole.
-So the builder still refuses an element left past the count, "initializer element past the counted size", never writing it
-(queue 826's review, F1): that guard covers a value `probe-type` types otherwise than the check (none known).
+the checker needs before it checks the initializer against the completed type, from the form (`probe-type`): names, calls,
+members, subscripts, `?:` and comma, casts and compound literals of base, typedef, tagged, enumerated, qualified and
+`typeof` types, `offsetof`, gcc's builtins not declared (scalars, but for the vector ones), a statement expression's last
+form (a name it declares typed by its declaration), and strings of any prefix, which never write a structure, union or
+vector whole (6.7.9p14 under p20: `{ "a", 1, "b", 2 }` of `struct { const char *name; int v; }` is two elements). A form it
+cannot type is taken whole (Q830-D1). A positional value that only starts its element's brace elision writes a part, as a
+designated one does, so a later return to that element keeps its earlier values (`int a[][2] = { 1, 2, 7, 8, [0] = 0, 9, 5
+}` keeps `a[1][1]` 8; queue 830's review, M2). The builder still refuses an element left past the count, "initializer
+element past the counted size", never writing it (queue 826's review, F1): that guard covers a value `probe-type` types as a
+scalar where the check finds an aggregate, the count low; a value it takes whole where the check elides makes the array
+silently longer instead (Q830-D1).
 
 > **Q830-D1. A value whose type the count cannot read from its form, for an aggregate** (a `_Generic` selection, a statement
-> expression, a call through an expression `probe-type` does not follow). (a) Taken whole: the count errs high, the array
-> one element longer than gcc's at worst, nothing written past it; built. (b) Taken as the first scalar of its brace elision:
-> the count errs low, and the builder's guard refuses the program by name. (c) Check the initializer's expressions before
-> the count (a second check of each, or the checker reordered). **Recommendation: (a)**, as queue 826's review asked
-> ("count high, never low"); (c) if a corpus shows one.
+> expression whose value uses a name it declares, a call through an expression `probe-type` does not follow, a vector
+> builtin). (a) Taken whole: the count errs high by up to one element for each such value (four `_Generic` scalars for a
+> structure of four ints give four elements where gcc gives one), nothing written past it; built. (b) Taken as the first
+> scalar of its brace elision: the count errs low, and the builder's guard refuses the program by name. (c) Check the
+> initializer's expressions before the count (a second check of each, or the checker reordered; after-tag 85).
+> **Recommendation: (a)** for now, as queue 826's review asked ("count high, never low"), and (c) to end the class.
 
 ## 7. Code
 
