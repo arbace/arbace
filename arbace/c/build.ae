@@ -2724,17 +2724,44 @@
 
 (declare asm-operands)
 
+(def ^:private asm-type-words
+  "The keywords a cast's type name may begin with: a parenthesis of them and `*` is a cast, `(unsigned long)(x)` no call."
+  #{"void" "char" "short" "int" "long" "float" "double" "signed" "unsigned" "__signed__" "_Bool" "bool" "const" "volatile"
+    "__volatile__" "struct" "union" "enum" "__int128" "_Float16" "__fp16" "_Complex" "__complex__"})
+
+(defn- asm-callee?
+  "Whether the token ts[j], before a `(`, ends a call's callee: an identifier (sizeof's and its kin's aside), a `]` (an index,
+  `fa[0]()`), or a `)` closing anything but a cast to a type of keywords (`(*fp)()`, `((fn_t) p)()`, `f()()`). A cast to a
+  typedef's name, `(T)(x)`, counts as a call: a harmless asm refused, never an effect dropped (review 803's M1)."
+  [ts j]
+  (let [x (nth ts j)]
+    (cond
+      (re-matches #"[A-Za-z_]\w*" x) (not (#{"sizeof" "_Alignof" "alignof" "__alignof__" "typeof" "__typeof__"} x))
+      (= "]" x) true
+      (= ")" x) (let [k (loop [k (dec j) d 0]
+                          (cond (neg? k) nil
+                                (= ")" (nth ts k)) (recur (dec k) (inc d))
+                                (= "(" (nth ts k)) (if (zero? d) k (recur (dec k) (dec d)))
+                                :else (recur (dec k) d)))
+                      g (when k (subvec ts (inc k) j))]
+                  (not (and (seq g) (asm-type-words (first g))
+                            (every? #(or (= "*" %) (re-matches #"[A-Za-z_]\w*" %)) g))))
+      :else false)))
+
 (defn- asm-effects?
-  "Whether an asm statement's operands (its text's) have an effect: ++, --, an assignment or a call (777's M2, queue 767)."
+  "Whether an asm statement's operands (its text's) may have an effect: ++, --, an assignment or a call, any call expression
+  whatever its callee's spelling (asm-callee?; 777's M2, queue 767; review 803's M1). Operands asm-operands cannot parse (a
+  statement expression printed over lines, a character outside its tokens) count as an effect: such an asm is no barrier,
+  refused (review 803's M2)."
   [^String t]
-  (boolean
-   (when-let [{:keys [outputs inputs]} (asm-operands t)]
+  (if-let [{:keys [outputs inputs]} (asm-operands t)]
+    (boolean
      (some (fn [{:keys [ts]}]
-             (or (some #{"++" "--" "="} ts)
-                 (some (fn [[a b]] (and (= "(" b) (re-matches #"[A-Za-z_]\w*" a)
-                                        (not (#{"sizeof" "_Alignof" "alignof" "__alignof__" "typeof" "__typeof__"} a))))
-                       (partition 2 1 ts))))
-           (concat outputs inputs)))))
+             (let [ts (vec ts)]
+               (or (some #{"++" "--" "="} ts)
+                   (some #(and (= "(" (nth ts %)) (asm-callee? ts (dec %))) (range 1 (count ts))))))
+           (concat outputs inputs)))
+    true))
 
 (defn empty-asm?
   "An asm statement whose template is empty (a compiler barrier: __asm__(\"\" : \"+r\"(x) : : \"memory\")), or one

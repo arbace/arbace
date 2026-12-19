@@ -1509,7 +1509,10 @@ Raised by queue 803 (the machine-only functions, §14.11), taken as recommended 
     for word (no C record moves: 777's scan of every C corpus), so ci's builder refuses such a statement, the census ranks its
     function M (`:asm`) and cgo leaves it machine, on both sides of the K2 merge. Its case is `cgo-asm-effect.c`'s `in_effect`,
     outside the sample (ci builds no node program of it), judged by cgo-controls' `asm-effect`; `cgo-asm.c`'s `in_only` keeps
-    operands of no effect.
+    operands of no effect. **Fixed (review 803's M1 and M2, 2026-12-18):** the rule is any call expression, whatever its
+    callee's spelling (`asm-callee?`: an identifier, a `]` or a `)` before the `(`, a cast to a type of keywords aside), and
+    operands `asm-operands` cannot parse (a statement expression printed over lines) count as an effect. It was fixed once on
+    the K2 line (k2-round13-799-1218, 685ef3627, with ci's judge test `asm-effects`) and taken here word for word.
 
 ### 14.10 As built (slices 1 to 4, 2026-12-16, branch core-cr4b-1216 at e9e47827a)
 
@@ -1676,7 +1679,7 @@ to cf2g with the reason it recorded (its own limits beside the ladder's).
   `z++`, pr85156, a goi error before 803 too) is given to `_`.
 - **The runs.** cgo-sample (`--controls`): 33 programs, 306 of 309 functions plain, every run ci's (cstruct-cases.c none);
   gofmt 0, goi 0, unreachable code 0; on the 31 vet 202 against cf2g's 231 and the own functions' 0 against 29, as before;
-  `cgo-vet-machine` 0 before and after; the 7 controls and the 6 raiser faults refused, their 6 bases passed. The plain-finding control's machine function is now
+  `cgo-vet-machine` 0 before and after; the 8 controls (with `asm-effect`) and the 6 raiser faults refused, their 6 bases passed. The plain-finding control's machine function is now
   `sum`'s adapter (a `cfN` of the package's own, which the driver counts with the machine functions): c-sample.c has no
   machine function left. The light list with the fixtures (47 programs): before 45 of 199 functions plain, 46 runs ci's and
   pr85156 a goi error, `cgo-vet-machine` 10; after 174 of 199, every run ci's, goi 0, `cgo-vet-machine` 6.
