@@ -928,6 +928,22 @@ line (the value is 0 of type T); the printer writes the spelling back.
   80 characters (Go forms' rule). For `long double` "its type" is the reference's (x87, a 64-bit
   significand), so the `:lines` print gives gcc the constant it read; a consumer rounds the value once
   to `double`, which is `long double` in Arbace (§12.5, CS35).
+- **A wide type's constant expressions fold in its own format** (decided, queue 814, review 805's P3; carried as
+  recommended, a non-author's review to follow). `+`, `-`, `*` and `/` whose evaluation type is `long double` or
+  `_Float64x` (x87's extended format on x86-64: a 64-bit significand, exponents to ±16383) or `_Float128` (binary128), on
+  operands that have exact values (a constant, a cast of one, a double or an integer converted, an earlier such result),
+  fold to the exact result rounded once to that format, to nearest even at the smallest exponent too (subnormals), as gcc
+  15.2 folds them (gcc/real.cc: the operation on a 160-bit significand with a sticky bit, then rounded to the mode's
+  format; read at the tarball's pin) and as the program computes them at run time; the result
+  keeps its exact value (the checker's `:ld`), which the builder emits. So `2.0L/3.0L` has the significand
+  0xaaaaaaaaaaaaaaab (the double's 0xaaaaaaaaaaaaa800) and `1.0L + 0x1p-63L` is 1 + 2^-63 (the double's 1); the control
+  test/c/run/ldfold-q80.c compares each folded constant, in a function and in a static initializer, with the same
+  operation at run time. Until then such a constant was folded in double and rounded to the wide format after. An operand
+  with no exact value, a division by zero, a zero result (its sign the double's) and a result past the format's range keep
+  the double's folding (an infinity or a NaN there is the same). The rounding is to nearest whatever `<fenv.h>`'s mode, as
+  gcc's folding without `-frounding-math`. This is x86-64's rule on every host; an arm64 C target, whose `long double` is
+  binary128, would need the checker's `wide-formats` entry for it made binary128's (113 bits, as `_Float128`'s); none is
+  made.
 - An integral value keeps a decimal point or exponent (`1.0`, `16.0`), so its kind stays floating.
 - C has no literal for an infinity or a NaN: `INFINITY` and `NAN` are calls of `__builtin_inff` and
   `__builtin_nanf("")` with their macro recorded (§9.4).
