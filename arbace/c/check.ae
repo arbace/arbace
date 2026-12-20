@@ -511,7 +511,32 @@
                :else []))
            v)))
 
-(defn- attrs-of [m & ks] (mapcat #(attr-items (get m %)) ks))
+;; queue 873: an attribute after a declarator's `(` (:c/paren-attrs on the type's form there, a function's on its name too) is the
+;; type's in that place (gcc's manual, "Attribute Syntax": the attribute specifier list is put on the type the nested declarator is
+;; applied to). These are type attributes (parse-type applies them); any other, where no pointer stands between it and the
+;; declared name (gcc's ATTR_FLAG_DECL_NEXT, _FUNCTION_NEXT, _ARRAY_NEXT), is passed on to the declaration: its own.
+(def ^:private paren-type-attrs #{"aligned" "vector_size" "mode"})
+
+(defn paren-decl-attrs
+  "The attribute forms of a declared name's metadata `m` that stood after a `(` and are the declaration's."
+  [m]
+  (concat (apply concat (:c/paren-attrs m))
+          (loop [t (:tag m) out []]
+            (let [out (into out (apply concat (when (instance? arbace.lang.IMeta t) (:c/paren-attrs (meta t)))))]
+              (if (seq? t)
+                (case (first t)
+                  array (recur (last t) out)
+                  fn (recur (if (> (count t) 2) (nth t 2) (:tag (meta (second t)))) out)
+                  out)
+                out)))))
+
+(defn- attrs-of [m & ks]
+  (mapcat #(if (= % :c/attrs)
+             (concat (attr-items (:c/attrs m))
+                     (when (or (:c/paren-attrs m) (:tag m))
+                       (remove (fn [a] (contains? paren-type-attrs (first a))) (attr-items (paren-decl-attrs m)))))
+             (attr-items (get m %)))
+          ks))
 
 (def ^:private all-attr-keys [:c/attrs :c/decl-attrs :c/after-attrs :c/list-attrs :c/decl-end-attrs :c/def-attrs :c/end-attrs :c/gnu-attrs])
 
@@ -632,7 +657,7 @@
   out of eval and AOT by design, doc/c/SPEC.md §14)."
   [t m]
   (let [as (apply attrs-of m all-attr-keys)
-        t (if-let [[_ args] (first (filter #(= "mode" (first %)) as))]
+        t (if-let [[_ args] (when-not (#{:ptr :array :fn} (:k (unq t))) (first (filter #(= "mode" (first %)) as)))] ; queue 873: a pointer keeps its type
             ;; GNU's mode(QI|HI|SI|DI|TI|SF|DF): the integer or floating type of that width
             (let [md (str/replace (str (first args)) #"^__|__$" "")
                   [_ signed] (if (int-type? (unq t)) (int-bits (unq t)) [0 true])]
@@ -653,7 +678,10 @@
         (cond
           ;; CS150: gcc has no vector of _BitInt
           (= :bitint (:k (unq t))) (do (err! "invalid vector type for attribute 'vector_size'") t)
-          (integer? n) {:k :vector :of (unq t) :n (long n)}
+          ;; queue 873: of a pointer, an array or a function the innermost type (gcc's handle_vector_size_attribute, its
+          ;; reconstruct_complex_type): `int *p __attribute__((vector_size(16)))` points to a vector
+          (integer? n) ((fn in [t] (if-let [k (get {:ptr :to :array :of :fn :ret} (:k t))] (assoc t k (in (get t k))) {:k :vector :of (unq t) :n (long n)}))
+                        t)
           :else t))
       t)))
 
@@ -984,8 +1012,37 @@
      (when (~vm? v#) (doseq [n# u#] (note-use! n#)))
      v#))
 
+(declare parse-type* vectorize aligned-value exi)
+
+(defn- more-alignas
+  "queue 873: the strictest of a declaration's alignment specifiers after its first (:c/alignas-more), nil when it has none."
+  [m]
+  (when-let [as (:c/alignas-more m)]
+    (reduce max 0 (map (fn [[k x]] (if (= k :type) (align-of (parse-type x)) (or (:v (exi x)) 0))) as))))
+
+(defn- param-vectorize
+  "queue 873: a parameter's type `t` with its own attributes that change it (mode, vector_size; vectorize), wherever the parameter
+  `p` stands: they were read and not applied, so `int (*)(int (*)(int a __attribute__((mode(DI)))))` took an int."
+  [t p]
+  (let [m (meta p)]
+    (if (and (or (symbol? p) (and (seq? p) (= 'c/id (first p)))) (:tag m))
+      (vectorize t m)
+      (if-let [as (seq (mapcat #(get (:c/spec m) %) [:c/decl-attrs :c/type-attrs]))] (vectorize t {:c/gnu-attrs (vec as)}) t))))
+
 (defn parse-type
-  "A type form's type (§5.1); struct, union and enum definitions in it defined where they stand,
+  "A type form's type (§5.1), with the type attributes of its parentheses (:c/paren-attrs, queue 873)."
+  [f]
+  (if-let [pas (when (instance? arbace.lang.IMeta f) (:c/paren-attrs (meta f)))]
+    (reduce (fn [t as]
+              (let [m {:c/gnu-attrs as}
+                    t (vectorize t m)
+                    al (some #(when (= "aligned" (first %)) (aligned-value (second %))) (attr-items as))]
+                (if al (assoc t :talign al) t)))
+            (parse-type* f) pas)
+    (parse-type* f)))
+
+(defn- parse-type*
+  "A type form's type; struct, union and enum definitions in it defined where they stand,
   their annotations and their expressions' written."
   [f]
   (when-let [sp (and (instance? arbace.lang.IMeta f) (:c/spec (meta f)))] (type-pos-attrs! (:c/type-attrs sp) :type))
@@ -1038,6 +1095,7 @@
                                                 :else (do (when-let [sp (and (instance? arbace.lang.IMeta p) (:c/spec (meta p)))]
                                                             (type-pos-attrs! (:c/decl-attrs sp) :type)) ; CS160: `int g ([[x]] int);`
                                                           (parse-type p)))
+                                        t (param-vectorize t p)
                                         _ (when (and nm pm) (binding [*line* (or (:line pm) *line*)] (decl-position-attrs! pm :param t)))
                                         ;; c-tails: c-decl.cc's grokdeclarator, a parameter's storage class other than register
                                         _ (when (and pm (some #(or (get pm %) (get (:c/spec pm) %)) [:auto :static :extern :thread_local :constexpr :typedef]))
@@ -1101,7 +1159,8 @@
                    as (attrs-of mm :c/attrs :c/after-attrs :c/decl-attrs)
                    al (some #(when (= "aligned" (first %)) (aligned-value (second %))) as)
                    al (if-let [x (:c/alignas mm)] (max (long (or al 1)) (long (or (:v (exi x)) 1))) al)
-                   al (if-let [x (:c/alignas-type mm)] (max (long (or al 1)) (align-of (parse-type x))) al)]
+                   al (if-let [x (:c/alignas-type mm)] (max (long (or al 1)) (align-of (parse-type x))) al)
+                   al (if-let [x (more-alignas mm)] (max (long (or al 1)) (long x)) al)]
                [(cond-> {:name (ident m) :t t}
                   (some? bits) (assoc :bits (long bits))
                   al (assoc :align al)
@@ -2888,6 +2947,7 @@
             ;; it laid every object out at its type's alignment)
             alv (when (contains? m :c/alignas) (:v (exi (:c/alignas m))))
             alt (when-let [at (:c/alignas-type m)] (align-of (parse-type at)))
+            alt (if-let [x (more-alignas m)] (max (long (or alt 0)) (long x)) alt)
             m (if (or (integer? alv) alt) (assoc m :c/declared-align (max (long (if (integer? alv) alv 0)) (long (or alt 0)))) m)
             empty-init (and (seq? init) (= '(init) init))
             ;; C23: `{}` gives an array of unknown size none (gcc: the zero-size diagnostic), a variable-length array only `{}`
@@ -2946,10 +3006,10 @@
         named (vec (keep (fn [p]
                            (let [pm (meta p) nm (ident p)]
                              (if (and nm (or (:tag pm) (:c/implicit-int pm) (seq? p) kr))
-                               (let [t (parse-type (or (:tag pm) 'int))]
+                               (let [t (param-vectorize (parse-type (or (:tag pm) 'int)) p)]
                                  (declare! nm {:kind :obj :t (case (:k (unq t)) :array (ptr (:of (unq t))) :fn (ptr t) t) :linkage :n})
                                  [nm t pm p])
-                               (let [t (parse-type p)]
+                               (let [t (param-vectorize (parse-type p) p)]
                                  (when-not (and (= :void (:k t)) (= 1 (count ps))) [nil t pm])))))
                          ps))
         adj (fn [t] (case (:k (unq t)) :array (ptr (:of (unq t))) :fn (ptr t) t))]
@@ -3032,7 +3092,7 @@
 (defn- check-typedef [f]
   (let [[_ nm tf] f
         n (ident nm)
-        m (meta nm)
+        m (assoc (meta nm) :tag tf)
         t (vectorize (parse-type tf) m)
         t (if-let [al (some #(when (= "aligned" (first %)) (aligned-value (second %))) (attrs-of m :c/attrs :c/after-attrs :c/decl-attrs))]
             (assoc t :talign al) t)

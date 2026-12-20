@@ -880,9 +880,13 @@
         :DeclarationSpecifiersFunc (.put m (if (= (cs (g e :FunctionSpecifier)) :FunctionSpecifierNoreturn) :noreturn :inline) true)
         (:DeclarationSpecifiersAlignSpec :SpecifierQualifierListAlignSpec)
         (let [a (g e :AlignmentSpecifier)]
-          (if (= (cs a) :AlignmentSpecifierType)
-            (.put m :c/alignas-type (type-name-form (g a :TypeName)))
-            (.put m :c/alignas (value (expr (g a :ConstantExpression))))))
+          ;; queue 873: the strictest counts (6.7.6), and which it is the checker knows: the first in its key, the others in order in
+          ;; :c/alignas-more (the last replaced the others: `_Alignas(16) _Alignas(8) int x;` was aligned to 8)
+          (let [type? (= (cs a) :AlignmentSpecifierType)
+                x (if type? (type-name-form (g a :TypeName)) (value (expr (g a :ConstantExpression))))]
+            (if (or (.containsKey m :c/alignas) (.containsKey m :c/alignas-type))
+              (.put m :c/alignas-more (conj (or (.get m :c/alignas-more) []) [(if type? :type :value) x]))
+              (.put m (if type? :c/alignas-type :c/alignas) x))))
         :DeclarationSpecifiersAttr (add-attrs (attrs (g e :AttributeSpecifierList)))
         nil)))
     (let [b (base-type (vec tspecs) ds)
@@ -926,6 +930,21 @@
 
 (declare params-vector)
 
+(defn- paren-type
+  "queue 873: the type `t` a parenthesized declarator (the node `dd`) is applied to, with the GNU attributes that stood after the
+  `(`: `void (__attribute__((ms_abi)) *r)(int)`, the function type's. They are metadata on the type's form, :c/paren-attrs, a
+  vector of attribute vectors, one a pair of parentheses, the outermost first (`int (A (B x))`)."
+  [t dd]
+  (if-let [a (attrs (g dd :ParenAttributes))]
+    (addm t {:c/paren-attrs (conj (or (:c/paren-attrs (meta t)) []) a)})
+    t))
+
+(defn- name-fn-attrs
+  "queue 873: a declared or defined function's name's metadata `m` with the parentheses' attributes of its type `t`, whose form
+  c/declare and c/defn take apart."
+  [m t]
+  (if-let [a (:c/paren-attrs (meta t))] (assoc m :c/paren-attrs a) m))
+
 (defn- array-type [t dd size-field]
   (let [[qs as] (type-quals (g dd :TypeQualifiers))
         size (when-let [e (g dd size-field)] (expr e))
@@ -935,7 +954,7 @@
         a (cond star (list 'array '* t)
                 size (L 'array size t)
                 :else (list 'array t))]
-    (addm a (cond-> {} (seq qs) (assoc :c/quals qs) st (assoc :c/static true)
+    (addm a (cond-> {} (seq qs) (assoc :c/quals qs) (seq as) (assoc :c/index-attrs as) st (assoc :c/static true)
                     (g dd :AttributeSpecifierList) (assoc :c/attrs (attrs (g dd :AttributeSpecifierList)))))))
 
 (defn- fn-type [params t dd]
@@ -958,7 +977,7 @@
     (case (cs dd)
       :DirectDeclaratorIdent [(g dd :Token) t (attrs (g dd :AttributeSpecifierList))]
       :DirectDeclaratorDecl (let [d2 (g dd :Declarator)]
-                              (recur (pointer-type t (g d2 :Pointer)) (g d2 :DirectDeclarator) out-attrs))
+                              (recur (pointer-type (paren-type t dd) (g d2 :Pointer)) (g d2 :DirectDeclarator) out-attrs))
       (:DirectDeclaratorArr :DirectDeclaratorStaticArr :DirectDeclaratorArrStatic :DirectDeclaratorStar)
       (recur (array-type t dd :AssignmentExpression) (g dd :DirectDeclarator) out-attrs)
       :DirectDeclaratorFuncParam (recur (fn-type (params-vector (g dd :ParameterTypeList)) t dd) (g dd :DirectDeclarator) out-attrs)
@@ -978,7 +997,7 @@
         (case (cs dad)
           :DirectAbstractDeclaratorDecl (let [a2 (g dad :AbstractDeclarator)]
                                           (if a2
-                                            (recur (pointer-type t (g a2 :Pointer)) (g a2 :DirectAbstractDeclarator))
+                                            (recur (pointer-type (paren-type t dad) (g a2 :Pointer)) (g a2 :DirectAbstractDeclarator))
                                             t))
           (:DirectAbstractDeclaratorArr :DirectAbstractDeclaratorStaticArr :DirectAbstractDeclaratorArrStar)
           (recur (array-type t dad :AssignmentExpression) (g dad :DirectAbstractDeclarator))
@@ -1003,8 +1022,10 @@
 (defn params-vector
   "A ParameterTypeList as a parameter vector (§5.3)."
   [ptl]
-  (if (nil? ptl)
-    []
+  (cond
+    (nil? ptl) []
+    (= (cs ptl) :ParameterTypeListLone) (with-meta [] {:c/lone-attrs (attrs (g ptl :LoneAttributes))}) ; queue 873: `f(__attribute__((x)))`
+    :else
     (let [ps (mapv (fn [pl]
                      (let [pd (g pl :ParameterDeclaration)
                            {type :type sm :meta implicit-int :implicit-int} (specifiers (g pd :DeclarationSpecifiers))
@@ -1041,17 +1062,24 @@
                      base (if group 'c/base type)
                      forms (mapv (fn [sdl]
                                    (let [sdr (g sdl :StructDeclarator)
+                                         ;; queue 873: a comma's and a declarator's own attributes among several
+                                         pre (attrs (g sdl :MemberAttributes)) own (attrs (g sdr :MemberAttributes))
+                                         mattrs (fn [nm d]
+                                                  (cond-> nm
+                                                    pre (addm (if group {:c/list-attrs pre} {:c/decl-attrs (into (or (:c/decl-attrs sm) []) pre)}))
+                                                    own (addm {:c/after-attrs own})
+                                                    (and own (trailing-pos d)) (addm {:c/after-at (trailing-pos d)})))
                                          bits (when (= (cs sdr) :StructDeclaratorBitField) (expr (g sdr :ConstantExpression)))]
                                      (if-let [d (g sdr :Declarator)]
                                        (let [[nt t as] (declarator base d)
                                              m (cond-> sm as (assoc :c/attrs as))
-                                             nm (at d (name-with nt t m))]
+                                             nm (mattrs (at d (name-with nt t m)) d)]
                                          (if (some? bits)
                                            (if (instance? Lit bits)
                                              (addm nm {:c/bits (value bits) :c/bits-meta (.-m ^Lit bits)})
                                              (addm nm {:c/bits bits}))
                                            nm))
-                                       (at sdr (L 'c/bits base bits)))))
+                                       (mattrs (at sdr (L 'c/bits base bits)) nil))))
                                  decls)
                      forms (if (and (seq after) (seq forms))
                              (conj (pop forms) (addm (peek forms)
@@ -1458,7 +1486,7 @@
       ;; builtins/memops-asm.c and strstr-asm.c: the print's object called memcpy, the class :objects)
       (fn-type? t)
       (let [[_ ps r] t
-            m (if asm (assoc m :c/asm-label asm) m)]
+            m (name-fn-attrs (if asm (assoc m :c/asm-label asm) m) t)]
         (L 'c/declare (if (seq? nm) (addm nm m) (with-meta nm m)) (addm ps {:tag r})))
       (typedef-fn? t)
       (L 'c/declare (let [x (name-with nt t m)] (if asm (addm x {:c/asm-label asm}) x)))
@@ -1620,7 +1648,10 @@
                                ;; GNU's attributes before a declarator after a comma appertain to it alone: the declaration of
                                ;; it alone (its form, printed alone) has them as its leading attributes, after the shared ones
                                ;; (CS83's class: :c/list-attrs, printed at the head, read again as such, differed)
-                               m (if-let [a (attrs (g idl :AttributeSpecifierList))] (update m :c/decl-attrs (fnil into []) a) m)
+                               m (if-let [a (attrs (g idl :AttributeSpecifierList))]
+                                   ;; queue 873: in a group (one printed declaration), :c/list-attrs, before its own declarator
+                                   (if shared (assoc m :c/list-attrs a) (update m :c/decl-attrs (fnil into []) a))
+                                   m)
                                init (if (= (cs id) :InitDeclaratorInit) (initializer (g id :Initializer)) ::none)
                                f (decl-form spec nt t m init (when-let [a (g id :Asm)] (tokens-text (node-tokens a))))]
                            ;; c-tails: under the dg check's recovering read (*soft-errors*), an initializer that holds no line of
@@ -1901,6 +1932,7 @@
                                  :LabeledStatementRange (L 'case (expr (g ls :ConstantExpression)) (expr (g ls :ConstantExpression2)))
                                  :LabeledStatementDefault (list 'default)))
                     lbl (with-attrs lbl :c/attrs (g st :AttributeSpecifierList))
+                    lbl (with-attrs lbl :c/attrs (g ls :LabelAttributes)) ; queue 873: GNU's after the colon, the label's
                     inner (g ls :Statement)
                     lbl (if (and inner (= (cs inner) :StatementExpr)) ; GNU attributes after the label before `}` (CS144)
                           (with-attrs lbl :c/attrs (g (g inner :ExpressionStatement) :LabelAttributeSpecifierList))
@@ -1917,7 +1949,7 @@
           :StatementCompound [(at st (Lv (cons 'do (compound-items (g st :CompoundStatement)))))]
           :StatementExpr
           (let [es (g st :ExpressionStatement)
-                as (concat (attrs (g st :AttributeSpecifierList)) (attrs (g es :AttributeSpecifierList))
+                as (concat (attrs (g st :AttributeSpecifierList)) (attrs (g es :AttributeSpecifierList)) (attrs (g es :StatementAttributes))
                            (when-let [ds (g es :declarationSpecifiers)] (get-in (specifiers ds) [:meta :c/decl-attrs])))]
             (cond
               (g es :ExpressionList) (let [it (at st (expr-stmt (g es :ExpressionList)))] ; CS140: the attributes the statement stood with
@@ -2006,14 +2038,15 @@
                                         :let [f (value f)]
                                         :when (and (seq? f) (#{'c/var 'c/declare} (first f)))]
                                     (let [x (second f)
-                                          x (if (= (first f) 'c/declare) (with-meta x (assoc (meta x) :tag (list 'fn (nth f 2) (:tag (meta (nth f 2)))))) x)]
+                                          x (if (= (first f) 'c/declare) (with-meta x (assoc (dissoc (meta x) :c/paren-attrs) :tag (cond-> (list 'fn (nth f 2) (:tag (meta (nth f 2))))
+                                                                                                                                (:c/paren-attrs (meta x)) (with-meta {:c/paren-attrs (:c/paren-attrs (meta x))})))) x)]
                                       [(name x) x])))]
                (with-meta (mapv (fn [p] (or (when-let [x (get decls (name p))] (vary-meta x dissoc :c/grouped))
                                             (with-meta p {:tag 'int :c/implicit-int true})))
                                 ps)
                  {:c/kr true}))
              ps)
-        m (cond-> sm as (assoc :c/attrs as) def-attrs (assoc :c/def-attrs def-attrs)
+        m (cond-> (name-fn-attrs sm t) as (assoc :c/attrs as) def-attrs (assoc :c/def-attrs def-attrs)
             ;; CS160, CS172 (a): a definition's diagnostics are at the declarator's line, not the definition's first (`void` on a line of its own)
             (and (instance? PTok nt) (has-main? node)) (assoc :line (line-of (.-po ^PTok nt))))
         nm (ident-tok nt)

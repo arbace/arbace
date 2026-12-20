@@ -14,6 +14,7 @@
             [arbace.c.check :as chk]
             [arbace.repr.c.host :as host]
             [arbace.repr.c.layout :as layout]
+            [arbace.repr.c.lex :as lex]
             [arbace.repr.c.rtcheck :as rt]
             [arbace.repr.c.results :as results]
             [arbace.string :as str]))
@@ -1981,3 +1982,64 @@
       (is (re-find #"3:1: '#embed' not supported in traditional C" (first (get ts 3)))))
     (let [r (rd "trad2.c" "#if __has_embed(__FILE__ limit(6))\n#endif\n" [] :preprocess)]
       (is (= :ok (:status r)) "C23's __has_embed without -traditional-cpp"))))
+
+;; queue 873: attributes inside a declarator, test/c/judge/paren-attrs/, a whole program a position (its main returns 0): after the
+;; `(` of a parenthesized declarator (:c/paren-attrs), among an array's qualifiers (:c/index-attrs), alone between the parentheses of
+;; a parameter list (:c/lone-attrs), after a label, in an attribute statement, on a member or a declarator of several; and after-tag
+;; 221's static_assert in a for's first clause. Judged by the tokens of the print against the source's (two reads that lose the
+;; same attribute agree); each program's control: read without its first attribute, it must print other tokens
+(defn- c-tokens [^String s]
+  (let [[ts _] (lex/tokens (lex/new-file "t" (.getBytes s "ISO-8859-1")))]
+    (vec (remove #{"" "\n"} (map (fn [t] (str/trim (.-src ^arbace.repr.c.lex.Tok t))) ts)))))
+
+(deftest paren-attributes
+  (let [dir "test/c/judge/paren-attrs"
+        h (host/load-host "test/c/host")
+        fc (host/file-config ["-std=gnu23"] "gnu23")
+        w (str (System/getProperty "user.dir") "/.tmp/ci-judge-test-paren-attrs")
+        printed (fn [d n] (let [r (rc/read-c (host/config h fc d) fc n false)]
+                            (if (or (:error r) (:refused r)) [:not-read (or (first (:error r)) (:message r))]
+                              (try (rc/print-c (:file-form r) (:forms r)) (catch Throwable e [:not-printed (.getMessage e)])))))
+        names (sort (filter #(str/ends-with? % ".c") (map #(.getName ^java.io.File %) (.listFiles (java.io.File. dir)))))]
+    (is (= 111 (count names)))
+    (doseq [n names]
+      (let [src (slurp (str dir "/" n))
+            p (printed dir n)
+            ;; the control's cut: the first attribute, else the _Static_assert, a later bit-field's width, a declaration's `*t = &s`
+            cut (some (fn [re] (when (re-find re src) (str/replace-first src re "")))
+                      [#"__attribute__\(\((?:[^()]|\([^()]*\))*\)\) ?" #"\[\[[a-z_]+\]\] ?" #"_Static_assert\([^;]*\)(?=;)" #" : 4" #"_Alignas\(16\) " #", \*t = &s"])]
+        (is (string? p) (str n ": " p))
+        (when (string? p)
+          (is (= (c-tokens src) (c-tokens p)) (str n ": the print's tokens are the source's"))
+          (put-files w {n cut})
+          (let [q (printed w n)]
+            (is (and (not= src cut) (or (not (string? q)) (not= (c-tokens src) (c-tokens q)))) (str n ": the control"))))))))
+
+;; queue 873: ci has the target's one calling convention (x86_64's System V): ms_abi is refused by name wherever it stands, also
+;; where it was read and kept before, and ignored; the 32-bit ones are ignored, as gcc on x86_64 does. The other attributes after
+;; a `(` mean there what gcc's "Attribute Syntax" says: test/c/judge/paren-attrs/semantics.c, run by the back end
+(deftest paren-attributes-ci
+  (let [h (host/load-host "test/c/host")
+        w (str (System/getProperty "user.dir") "/.tmp/ci-judge-test-paren-ci")
+        nodes (fn [f] (let [u (run/read-unit h ["-std=gnu23"] "." f)] (if (= :ok (:status u)) (run/nodes [u]) u)))
+        text (fn [s] (put-files w {"t.c" (str "int sub(int a, int b) { return a - b; }\n" s)}) (nodes (str w "/t.c")))
+        ms #(and (= :refused (:status %)) (= :by-design (:class %)) (= "the calling convention ms_abi (SPEC §14)" (:message %)))]
+    (doseq [n ["ptr-init" "defn" "member" "typedef-ptr" "param-named" "param-unnamed" "cast" "sizeof" "typeof" "complit" "generic" "defn-kr" "proto" "at"]]
+      (let [r (nodes (str "test/c/judge/paren-attrs/" n ".c"))] (is (ms r) (str n ": " (:status r) " " (:message r)))))
+    (doseq [s ["int __attribute__((ms_abi)) f(int a) { return a; }\nint main(void) { return f(0); }\n"
+               "int (*p)(int, int) __attribute__((ms_abi));\nint main(void) { return p != 0; }\n"
+               "__attribute__((__ms_abi__)) int f(int a) { return a; }\nint main(void) { return f(0); }\n"
+               "int f [[gnu::ms_abi]] (int a) { return a; }\nint main(void) { return f(0); }\n"
+               "int main(void) { int (*p)(int, int) __attribute__((ms_abi)) = 0; return p != 0; }\n"
+               "typedef int f_t(int) __attribute__((unused, ms_abi));\nint main(void) { return 0; }\n"]]
+      (let [r (text s)] (is (ms r) (str s (:status r) " " (:message r)))))
+    (doseq [s ["int ms_abi;\nint main(void) { return ms_abi; }\n" "int x __attribute__((section(\"ms_abi\")));\nint main(void) { return x; }\n"
+               "int (__attribute__((stdcall)) *p)(int, int) = sub;\nint (__attribute__((regparm(3), fastcall, cdecl, sysv_abi)) *q)(int, int) = sub;\nint main(void) { return p(2, 2) + q(1, 1); }\n"]]
+      (let [r (text s)] (is (= :ok (:status r)) (str s (:status r) " " (:message r)))))
+    (when-not (System/getenv "CIRUN") (sh-status {} "bin/ci" "cirun-build" "--ensure"))
+    (doseq [n ["semantics" "types" "alignas" "par"] ; par: the first parameter of a function without a name, mode(DI)
+            :let [r (nodes (str "test/c/judge/paren-attrs/" n ".c"))]]
+      (is (= :ok (:status r)) (str n ": " (:status r) " " (:message r)))
+      (when (= :ok (:status r))
+        (put-files w {(str n ".nodes") (:text r)})
+        (is (= 0 (sh-status {} (or (System/getenv "CIRUN") ".tmp/ci/cirun") (str w "/" n ".nodes"))) n)))))

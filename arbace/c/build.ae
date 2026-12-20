@@ -3348,7 +3348,8 @@
                 (seq? x) (doseq [y x] (walk y))
                 :else nil))]
       (doseq [k [:c/attrs :c/after-attrs :c/decl-attrs :c/gnu-attrs :c/def-attrs :c/end-attrs :c/decl-end-attrs]]
-        (walk (get m k))))
+        (walk (get m k)))
+      (doseq [a (chk/paren-decl-attrs m)] (walk a))) ; queue 873: after a declarator's `(`
     [(contains? names "weak") @alias]))
 
 (defn- ex-res-name
@@ -3506,6 +3507,36 @@
                  "")]
     (list 'mcode (if e (fn-id (global-key e) (:name e)) (fn-id name name)) name hex off ret params)))
 
+;; queue 873: the calling conventions of the C target (x86_64, System V) that ci does not have: every call of ci's is of one
+;; convention, so a function declared with another would be called wrongly by what is not ci's (a callback of UEFI's, an asm
+;; statement's). Refused by name wherever the attribute stands. gcc on x86_64 ignores the 32-bit ones (cdecl, stdcall,
+;; fastcall, thiscall, regparm, sseregparm: gcc's manual, "x86 Function Attributes"), with a warning, and sysv_abi is the target's own: so does ci.
+(def ^:private foreign-conventions #{"ms_abi" "preserve_none"})
+
+(defn- foreign-convention
+  "The first attribute of `forms` or of their metadata that names a foreign convention, or nil (an explicit stack: forms nest deep)."
+  [forms]
+  (let [stack (java.util.ArrayDeque.)
+        push (fn [x] (when (some? x) (.push stack x)))
+        named (fn [a] (let [a (if (vector? a) (first a) a)]
+                        (when (symbol? a)
+                          (let [n (str/replace (name a) #"^__|__$" "")] (when (contains? foreign-conventions n) n)))))
+        attr-key? (fn [k] (and (keyword? k) (= "c" (namespace k)) (.endsWith ^String (name k) "attrs")))]
+    (letfn [(in-attrs [v] (some (fn [a] (cond (and (seq? a) (= '__attribute__ (first a))) (some named (rest a))
+                                              (and (vector? a) (or (seq? (first a)) (vector? (first a)))) (in-attrs a)
+                                              (and (vector? a) (symbol? (first a)) (not= "gnu" (namespace (first a)))) nil
+                                              (and (symbol? a) (not= "gnu" (namespace a))) nil
+                                              :else (named a)))
+                                v))]
+      (doseq [f forms] (push f))
+      (loop []
+        (when-not (.isEmpty stack)
+          (let [x (.pop stack)
+                m (when (instance? arbace.lang.IMeta x) (meta x))]
+            (or (some (fn [[k v]] (if (attr-key? k) (in-attrs v) (do (when (coll? v) (push v)) (when (symbol? v) (push v)) nil))) m)
+                (do (when (coll? x) (doseq [y (if (map? x) (concat (keys x) (vals x)) x)] (push y)) nil)
+                    (recur)))))))))
+
 (defn unit-fragment
   "A checked unit {:rd :results :std :unsigned-char} built alone: {:fns [[KEY NAME] ...] :sts [SPEC ...] :objs [CANDIDATE ...]
   :fcands [CANDIDATE ...]}, plain data (printed and read back by arbace.c.musl's cache). A key of internal linkage is
@@ -3513,6 +3544,7 @@
   [u]
   (binding [*p* (new-frag)]
     (let [u (assoc u :idx :self :forms (unit-forms (:rd u)))
+          _ (when-let [n (foreign-convention (:forms u))] (refuse :by-design "the calling convention " n " (SPEC §14)"))
           ucfg (assoc *cfg* :unsigned-char (:unsigned-char u) :no-builtin (:no-builtin u))
           decls (fn [] (for [f (:forms u)
                              :when (seq? f)

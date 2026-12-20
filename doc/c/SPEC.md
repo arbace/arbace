@@ -490,6 +490,40 @@ union or enum (on the type form), a member, an enumerator, a parameter, a label 
 statement (on the statement form). An attribute declaration is `(c/attr-decl attribute...)`:
 `[[fallthrough]];` is `(c/attr-decl fallthrough)` (6.7.1). `[[__nodiscard__]]` is `nodiscard` (N2).
 
+**The keys as built** (each a vector of attributes; GNU's are kept as `(__attribute__ attribute...)` items in it, and print as they
+stood). The place decides the key, so the print puts each back where it stood:
+
+| where it stood | key, and what it is metadata on |
+|---|---|
+| before a declaration's specifiers; after them (`struct s [[x]] v`) | `:c/decl-attrs`, `:c/type-attrs`, on the name (a parameter without a name: on its `:c/spec`) |
+| after the declared name; after a `*`; after an array's `]` or a function's `)` (C23) | `:c/attrs`, on the name; on the `*` form; on the `array` or `fn` form |
+| after the whole declarator | `:c/after-attrs` on the name (`:c/after-at` `:array` or `:function`: what C23's appertains to) |
+| **after a parenthesized declarator's `(`** (queue 873): `void (__attribute__((ms_abi)) *r)(int)` | **`:c/paren-attrs`**, on the type form the parenthesized declarator is applied to (here the `fn` form); on the name in `c/declare` and `c/defn`, whose function type is taken apart. A vector of attribute vectors, one a pair of parentheses that has some, the outermost first. GNU's only: C23 has no `[[...]]` there |
+| among an array's qualifiers (queue 873): `int a[static const __attribute__((x)) 3]` | `:c/index-attrs`, on the `array` form; printed after `static`, before the qualifiers (as a `*`'s are) |
+| alone in a parameter list (queue 873): `int f(__attribute__((x)));` | `:c/lone-attrs`, on the parameter vector `[]`: no parameter (gcc ignores them) |
+| after the comma before a later declarator | `:c/list-attrs` on its name where the declarators stay one declaration (`c/group`), else it is that declaration's `:c/decl-attrs` |
+| before a label; after its `:` | `:c/attrs`, on the `label` form: C23's print before it, GNU's after the colon (GNU's there are the label's, whatever follows; before `case`'s and `default`'s statements only an attribute statement, below) |
+| an attribute and a `;` where a statement stands | the statement `(c/attr-decl attribute...)`, also `__attribute__((fallthrough));`; GNU's before an expression statement that is no block item is refused (gcc reads a null statement there and leaves the expression outside the `if`) |
+| the first parameter of a function without a name: `int (__attribute__((x)) int a)` | the parameter's own, `:c/decl-attrs` (queue 873: it was dropped) |
+
+`(c/var ^{:tag (* ^{:c/paren-attrs [[(__attribute__ ms_abi)]]} (fn [int] void))} r)` is the example; the fixtures of every place are
+`test/c/judge/paren-attrs/`, one program a place. What a nested declarator's attribute means is gcc's "Attribute Syntax": a type attribute
+(`aligned`, `mode`, `vector_size`) is the type's at that point (`char (__attribute__((aligned(16))) *p)` points to an aligned char, `p` itself is not
+aligned); any other (`weak`, `alias`, `packed`, `unused`) is the declaration's when no `*` stands between it and the name. `vector_size` on a pointer,
+an array or a function is its innermost type's, and a pointer keeps its type under `mode`. A parameter's `mode` and `vector_size` count in its
+function's type in every place (queue 873).
+
+**Calling conventions** (queue 873). ci has one, the C target's own, x86_64's System V. `ms_abi` and `preserve_none` are refused by name
+(`by-design`, "the calling convention ms_abi (SPEC §14)") wherever the attribute stands, in the program's forms or its headers', also in a cast or
+a `sizeof`; until then they were read and ignored. `cdecl`, `stdcall`, `fastcall`, `thiscall`, `regparm` and `sseregparm` are i386's: gcc
+ignores them on x86_64, with a warning, and so does ci; `sysv_abi` is the default itself.
+
+**Dropped on purpose,** the meaning unchanged: `__extension__` before a declaration or inside a declarator (it silences pedantic warnings only);
+parentheses in a
+declarator that change nothing and hold no attribute (`int (*(*f))(int)` prints `int (**f)(int)`); the `;` of a null statement after a label that has a
+statement after it. Not dropped: several `_Alignas` on one declaration (6.7.6: the strictest counts, §6.1), of which the last alone was kept until
+queue 873, also when it was the weaker.
+
 Which attributes mean something to a consumer: `[[deprecated]]`, `[[nodiscard]]`, `[[maybe_unused]]`,
 `[[fallthrough]]` are diagnostics only; `[[noreturn]]`, `[[unsequenced]]`, `[[reproducible]]` are
 promises (their violation is undefined, §13); GNU's `packed`, `aligned`, `mode`, `vector_size`,
@@ -504,8 +538,9 @@ Metadata on the declared name: `^:static`, `^:extern`, `^:thread_local` (also `_
 `__thread`, N2), `^:register`, `^:auto`, `^:constexpr` (6.7.2), the function specifiers `^:inline` and
 `^:noreturn` (`_Noreturn`; C23's `[[noreturn]]` is an attribute, §5.6), and `:c/alignas` (an integer
 constant expression) or `:c/alignas-type` (a type): `alignas(16) char buf[64]` is
-`(c/var ^{:c/alignas 16 :tag (array 64 char)} buf)`. GNU's `__extension__` before a declaration is
-`^:c/extension` (it silences pedantic warnings only).
+`(c/var ^{:c/alignas 16 :tag (array 64 char)} buf)`; the specifiers after the first are, in order,
+`:c/alignas-more`, a vector of `[:value E]` and `[:type T]` (queue 873). GNU's
+`__extension__` before a declaration is dropped (it silences pedantic warnings only; §5.6).
 
 `^:auto` with a `:tag` is the storage class `auto`; `^:auto` without one is C23's type inference
 (6.7.10): `auto x = 1.5;` is `(c/var ^:auto x 1.5)`, and the checker infers `double`.
@@ -1383,6 +1418,7 @@ CS3 (a): what the reader reads and the printer prints, but ci and cf2g refuse by
 |---|---|
 | ~~GNU nested functions (`c/defn` in a block)~~ | in since 2026-11-17 (CS321 (a), the user; doc/C23-SURVEY.md, "As built: GNU nested functions"): a command of their own, a static chain through a global per nested function, the enclosing locals in frame memory, a non-local goto as a longjmp to a jmp_buf set at the enclosing function's entry |
 | ~~`__real__`, `__imag__` (`real`, `imag`)~~ | in since 2026-11-17 (h-c-run, doc/C23-SURVEY.md, "As built: h-c-run"): a complex operand's part, an lvalue of a complex object's |
+| a function of another calling convention (`ms_abi`, `preserve_none`) | ci calls by the target's one convention; refused wherever the attribute stands since queue 873 (§5.6, "Calling conventions") |
 | inline assembly (`c/asm` in a function, extended `asm`) with a template | the target's instructions; musl's are natives in `crt`. An empty template is in (h-c-run, 2026-11-17): its operands parsed from the text, a tied output given its input's value converted, the operands' side effects evaluated. A file-scope basic `asm` is in (queue 522c, the user's decision of 2026-11-22): its templates assembled by repr/asm and arbace.asm's amd64 assembler, each `.text` label a function of machine code (`(mcode ...)`), run on x86i over ci's memory by the System V ABI (go/arbace/cix86; tools/cirun's and cf2g's programs, not the executable's embedded ci); not yet relocations or data sections. `__builtin_apply_args` and `__builtin_apply` are in too, over ci's arguments in gcc's x86-64 block layout (no machine runs them) |
 | ~~GNU vector types (`vector_size`, `__builtin_shufflevector`, `__builtin_convertvector`)~~ | in since 2026-11-17 (CS320 (a), the user; doc/C23-SURVEY.md, "As built: GNU vector types"): lanes in memory, element-wise operators, comparisons, subscripts, broadcast, the shuffles, `convertvector`, SSE2's `cmp*pd` and `movmskp[ds]`; the `_mm_*` functions of Arbace's headers still declared only |
 | `__int128` beyond `+ - * / % << >> & \| ^ ~`, comparisons and conversions | the survey's CS3 (a): `__int128` arithmetic is in, its library (`printf` has none) and atomics out |
