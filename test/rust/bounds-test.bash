@@ -50,5 +50,34 @@ forms body.rs the macro call's dump made as forms
 trees nested.rs the 3,000-deep tree text made as one string
 CONTROLS
 echo "bounds-test: the memory's 4 cases and 3 controls, $memfail failing"
-fail=$((fail + memfail))
+# a write that fails (861's review, F1 and F2): under a file-size limit (its signal ignored, so the write gives an error) the verb fails,
+# the output of an earlier run stays as it was and nothing is left beside it: the dump's file refused, one of its side files (the macro
+# arguments' forms, 13 KB, past the limit before the tree's 8 KB)
+awk 'BEGIN { printf "fn s() { m!(a"; for (i = 0; i < 59; i++) printf "+a"; print "); }" }' > "$mem/side.rs"
+limfail=0
+limited() { # VERB LIMIT OUT: the verb on side.rs into OUT, each file it writes at most LIMIT KiB
+  (trap '' XFSZ; ulimit -f "$2"; arbace_tool -m arbace.repr.rust.native "$1" --pin "$src/tools/rsdump/RUSTC_VERSION" -o "$3" --edition 2024 "$mem/side.rs") 2>&1 | head -c 4000 > "$mem/log"
+  return "${PIPESTATUS[0]}"
+}
+while read -r v lim files what; do
+  o=$mem/lim-$v-$lim; d=$o$mem; mkdir -p "$d"
+  for f in ${files//,/ }; do echo earlier > "$d/side.rs.$f"; done
+  limited "$v" "$lim" "$o"; r=$?
+  ok=1; [ "$(ls "$d" | wc -l)" = "$(wc -w <<< "${files//,/ }")" ] || ok=0
+  if [ "$what" = whole ]; then
+    [ "$r" = 0 ] || ok=0
+    for f in ${files//,/ }; do [ -s "$d/side.rs.$f" ] && ! grep -qx earlier "$d/side.rs.$f" || ok=0; done
+  else
+    [ "$r" != 0 ] && grep -q 'IOException' "$mem/log" || ok=0
+    for f in ${files//,/ }; do [ "$(cat "$d/side.rs.$f")" = earlier ] || ok=0; done
+  fi
+  if [ $ok = 1 ]; then echo "ok   the $v verb under a file-size limit of $lim KiB: $what"
+  else echo "FAIL the $v verb under a file-size limit of $lim KiB: $what: rc $r, $(wc -c "$d"/* | awk '{ n = split($2, a, "/"); printf "%s %s, ", a[n], $1 }')"; limfail=$((limfail + 1)); fi
+done <<'CASES'
+dump 4 edn its file refused, the earlier dump stays
+dump 12 edn a side file refused, the earlier dump stays
+dump 64 edn whole
+CASES
+echo "bounds-test: the failed writes' 2 cases and 1 control, $limfail failing"
+fail=$((fail + memfail + limfail))
 [ "$rc" = 0 ] && [ "$fail" = 0 ]
