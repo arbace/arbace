@@ -1,7 +1,8 @@
 /* ci-run verdict: exit 0. gcc's sign builtins of the _FloatN and decimal types (queue 854, after-tag 151): ci's checker
    took each as an undeclared builtin and the run faulted on "undefined function" at its first call. gcc's are bit
    operations on every value (gcc 15.2's builtins.def: copysignf128, fabsf32, fabsf64, fabsf32x of the _FloatN types,
-   signbitf128 and signbitd32/64/128 of their operand's sign bit): copysign takes the magnitude's bits with the sign's
+   signbitd32/64/128 of their operand's sign bit; gcc 15.2 has no signbitf128, 879's review: its generic signbit takes a
+   _Float128): copysign takes the magnitude's bits with the sign's
    sign bit, a NaN's payload kept; fabs clears the sign bit (of -0 and of a negative NaN too). _Float32 is float,
    _Float64 and _Float32x double on x86-64. gcc 15.2's run is owed to the oracle tier (bin/ci record-ref --corpus ci-run
    --only builtin-sign-names.c). The program checks itself (abort on a difference), its output flushed before abort keeps
@@ -55,13 +56,6 @@ main (void)
   qbits("copysignf128 (-nan, 1)", __builtin_copysignf128 (nann, one), 0x7fff800000005678ULL, 0);
   qbits("copysignf128 (2, -nan)", __builtin_copysignf128 (two, nann), 0xc000000000000000ULL, 0);
   qbits("copysignf128 (int, dbl)", __builtin_copysignf128 (3, -0.0), 0xc000800000000000ULL, 0);
-  flag("signbitf128 (-1)", !!__builtin_signbitf128 (mone), 1);
-  flag("signbitf128 (1)", !!__builtin_signbitf128 (one), 0);
-  flag("signbitf128 (-0)", !!__builtin_signbitf128 (mzero), 1);
-  flag("signbitf128 (0)", !!__builtin_signbitf128 (zero), 0);
-  flag("signbitf128 (-nan)", !!__builtin_signbitf128 (nann), 1);
-  flag("signbitf128 (nan)", !!__builtin_signbitf128 (nanp), 0);
-  flag("signbitf128 (-3.0)", !!__builtin_signbitf128 (-3.0), 1);
 
   volatile _Decimal32 d32n = -1.5DF, d32p = 2.5DF;
   volatile _Decimal64 d64n = -0.0DD, d64p = 7.0DD;
