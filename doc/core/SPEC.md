@@ -1698,3 +1698,112 @@ module, the layer, musl nor ci's natives define (NAMES)`. A module that unwinds 
 - the oracle tier: lli on llvm-dotted.ll and llvm-donothing.ll (their headers' lines); lli on llvm-undef.ll and 833's review's
   addr47.ll and obj47.ll ("Symbols not found" for not_defined_anywhere, only_addr and ext_obj, none for weak_absent); `llvm-as`
   or `opt -passes=verify` on the three new fixtures.
+
+### 13.12 As built: the direct emission's last refusals (queue 867, 2026-12-20, branch cr5-refusals-867-1220)
+
+After 800, 820 and 833 the direct emission still refused 26 of llvmi's 562 modules (`emit-module` over all of them, base
+e7ee0d0b3): §13.9's 25, and cpp.runtime.library, refused `direct/intrinsic` since 820 (820-eh-7). Every one of the 26 passes
+llvmi's composed path (test/llvm/check-eval-linux-amd64.edn), so each class has a lowering there; each is now emitted as
+arbace.cpp.lower lowers it for ci (llvmi's `*ci*`), its node program the same computation the composed program runs.
+
+| class | modules | what it needed | taken as |
+|---|---|---|---|
+| `direct/va` 12 | tx-O0 and tx-O2 20071213-1, 931004-12, user-printf, va-arg-17, va-arg-4; tx-O2.20041214-1; ee.Interpreter.test-interp-variable-arguments | llvm.va_start, va_end, va_copy, the va_arg instruction, a va_list given to vprintf | the lowering's LL6: the IR's SysV va_list kept |
+| `direct/intrinsic` 6 | tx-O0 and tx-O2 20010122-1, 20030811-1 (llvm.returnaddress); tx-O2.pr80421 (llvm.usub.sat); cpp.runtime.library (llvm.frexp, llvm.is.fpclass) | the four intrinsics | below |
+| `direct/const` 3 | ee.MCJIT 2003-10-18-PHINode-ConstantExpr-CondCode-Failure, test-common-symbols-alignment, test-constantexpr | an address truncated by ptrtoint to i32 or i1 in a constant expression | computed where it is used |
+| `direct/alias` 1 | ee.Interpreter.alias | a function's alias | the builder's alias candidate |
+| `direct/datalayout` 1 | ee.MCJIT.2008-06-05-APInt-OverAShr | i686's layout, observed nowhere | the lowering's `layout-neutral?` |
+| `direct/indirectbr` 1 | tx-O0.20041214-1 | blockaddress, indirectbr | a token per block |
+| `direct/odd-int-mem` 1 | cpp.samples.bitfields | i24 and i40 in memory | their store size's bytes |
+| `direct/type` 1 | ee.Interpreter.test-interp-target-ext-type | `target("spirv.Event")` | its layout type, `ptr` |
+
+**What is emitted** (`arbace.kernel.llvm.emit`; no new node kind, no dialect change):
+- **The intrinsics.** `llvm.frexp.{f32,f64,f80}.i32`: libm's `frexpf`, `frexp`, `frexpl` (musl's), the result's fraction in
+  field 0 and the exponent written by the call at field 1, zeroed first (LangRef leaves it unspecified for an infinity or a NaN,
+  where musl does not write it). `llvm.is.fpclass`: the value's bits stored in a frame temporary in its own format (a float as a
+  float: 2^-149 is a float's subnormal, not a double's normal one), its sign, exponent and fraction read from them and the mask's
+  ten classes asked by `and` and `or`; an x86_fp80 as LLVM's APFloat reads x87's encoding (a pseudo-denormal normal, an unnormal
+  a NaN, a NaN's quiet bit the significand's bit 62). `llvm.returnaddress`: 0, ci's answer to the builder's
+  `__builtin_return_address`, the composed program's at every level. `llvm.{u,s}{add,sub}.sat` up to 64 bits: the wrapped result
+  or the bound the exact one passed (unsigned: the maximum for add, 0 for sub; signed: by the first operand's sign), the
+  lowering's LL6 rule.
+- **Variadic functions.** `llvm.va_start` writes the IR's SysV va_list (`{ i32, i32, ptr, ptr }`) as the lowering keeps it for
+  ci: gp_offset 48 and fp_offset 176 (every register used, so clang's inline va_arg code takes the overflow path),
+  overflow_arg_area ci's own va_list (`vastart` at offset 8: the frame's first variadic slot) and reg_save_area none;
+  `llvm.va_copy` copies its 24 bytes; `llvm.va_end` is nothing. The `va_arg` instruction is `vaarg` at the overflow area (the
+  next slot, the area advanced by the size rounded to 8). A va_list given to libc's v* functions (the lowering's
+  `va-list-args`) is passed as its overflow area, ci's va_list. A place given to va_start or va_copy takes at least 24 bytes
+  aligned 8 (the lowering's small-tails: IR written for lli's interpreter allocates one pointer).
+- **blockaddress and indirectbr.** A block's address is a token, a small integer distinct for each (function, block) of the
+  module, numbered from 1 over the globals then the defines in the module's order (the composed path's order in 20041214-1,
+  whose table of addresses the bar compares byte for byte); `indirectbr` jumps to the destination whose token it is, else traps
+  (LangRef: undefined).
+- **An alias of a function** is the builder's candidate for a declaration with the alias attribute (`{:k :weak :alias :fn :e
+  :te}`, C's link's `fnalias`), its calls by its own name. An alias of a variable or an expression stays refused
+  `direct/alias`, as the lowering refuses it.
+- **An integer constant expression that folds to no static value** (an address truncated by `ptrtoint` to fewer than 64 bits,
+  and the casts and operators over it) is computed where an instruction uses it, as the lowering's C expression is. In a
+  global's initializer it stays refused (`direct/const`).
+- **An integer whose store size is not its container's** (i20 and i24 in 4 bytes, i40 to i56 in 8) is loaded and stored by its
+  store size's bytes through a frame temporary (the lowering's `store-bytes`), a load wrapped to its width.
+- **A target extension type** is its layout type (the lowering's `target-types-out`), and another data layout is taken when
+  the lowering's `layout-neutral?` holds (every aggregate, stride and pointer use laid out alike), else refused as before.
+
+**The scan** (scan.ae: `emit-module` over the 562, the base's emitter overlaid, then the tip's): base 536 emitted, 26 refused; tip
+562 emitted. The 536 give the same printed fragment, byte for byte (md5 of each); exactly the 26 differ.
+
+**The 26 run** (the direct verb on 25 of them, 2026-12-20 21:29-21:33 UTC on the VM): 25 pass, the bar 25 of 25 byte for byte
+(10,446 operations), each run on ci, the evaluator and the composed path status 0 with the same output.
+cpp.runtime.library is `unit` (§13.10: it names 115 of C++'s runtime's functions), its unit judged (99,078 operations) and its
+bar byte for byte; its link with C++'s lowered runtime and its runs are `--linked`'s, the main host's (no lowered runtime on
+the VM). `bin/core-kernel llvm-direct --corpus ee,cpp,tx-O0,tx-O2 --only` the 26 (2026-12-20 22:22-22:37 UTC, the VM, rc 0):
+25 pass and 1 unit, the bar 26 of 26 byte for byte (109,524 operations), llvmi's judge 25 of 25 on the evaluator and on ci,
+each side's run the composed path's for 25 of 25; the fixtures' 47 checks pass and the 33 controls' runs are rejected (820's
+16, 867's 17).
+
+**The fixtures** (test/core/kernel/, each refused by the base's emitter): llvm-intrin.ll (frexp on the three types,
+is.fpclass's ten classes and four unions over 27 values of the three formats, returnaddress from one call site, the saturating
+add and sub at 8, 16, 32 and 64 bits; on ci and the evaluator: the composed path's C builder has no `__builtin_frexpf`, its run
+faults), llvm-va.ll (va_arg in a loop, va_copy, vprintf), llvm-misc.ll (a table of block addresses, a select of two, an alias
+called, ptrtoint truncated in constant expressions, i20, i24 and i40 in memory, a target extension type) and llvm-dl32.ll (i686's
+layout) on the three sides, each its header's lines; llvm-dl32-ptr.ll (i686's layout and a pointer stored) refused
+`direct/datalayout`. Their headers are LLVM's semantics written by hand, lli's confirmation the main host's.
+
+**The controls** (`*eh-mutant*`, set by `DIRECT_EH_MUTANT` in llvm-direct's control loop, 820-eh-5): `fpclass-quiet` (a NaN's
+quiet bit read inverted), `frexp-no-exp` (the exponent written over the fraction's field), `sat-wraps` (uadd.sat not
+saturated) on llvm-intrin.ll; `va-overflow-at-0` (ci's va_list written at the va_list's start), `vlist-struct` (vprintf given
+the va_list's address) on llvm-va.ll; `indirectbr-next` (each destination's token one off), `ptrtoint-whole` (the truncation
+dropped: caught by a zext of a truncated address, every other use wrapping it again), `odd-container` (an i24's store writing its container's 4 bytes) on llvm-misc.ll: each run must fail its fixture on ci
+and on the evaluator; `layout-any` (another layout taken whatever the module observes): llvm-dl32-ptr.ll must then be emitted.
+The rules without a control of their own: returnaddress (0 at every call site compares equal, as LLVM's same site does: the
+torture modules, judged by llvmi's judge, are its check), the target type's layout (a mutant that drops it refuses the fixture),
+the va_list's 24 bytes (ee.Interpreter.test-interp-variable-arguments's run).
+
+**Known limits, not fixed here.** A float's signaling NaN is quieted by ci's widened float (a float held as a double: the
+store as f32 converts it), so `is.fpclass` on a float sees a quiet NaN where LLVM sees a signaling one; no corpus module asks
+it (cpp.runtime.library asks 504, the finite classes). An alias's address differs from its function's on both paths (C's link
+gives the alias an id of its own; gcc and LLVM give one address): llvm-misc.ll does not compare them.
+
+**Decisions** (built as recommended, for the user; not ruled):
+- **867-1. is.fpclass.** (a) The value's bits in its own format, x86_fp80 as APFloat reads x87's. (b) The composed path's:
+  the builder's `__builtin_fpclassify` and `__builtin_signbit`, natives on a double (a float's subnormal a double's normal, an
+  x86_fp80 past a double's range an infinity). **Recommended and built: (a)**, LangRef's classes; the two agree on every module
+  of the corpora.
+- **867-2. frexp's exponent for an infinity or a NaN.** (a) Zeroed before the call. (b) Left as musl leaves it (the frame's
+  previous bytes). **Recommended and built: (a)**: LLVM leaves it unspecified, (a) makes the run reproducible.
+- **867-3. returnaddress.** (a) 0, ci's and the composed path's answer. (b) Refused, `direct/intrinsic`, as before. **Recommended
+  and built: (a)**: the four torture modules pass llvmi's judge with it.
+- **867-4. The va_list.** (a) The IR's SysV va_list kept, ci's va_list its overflow area (the lowering's LL6 for ci). (b) ci's
+  one-pointer va_list in place of the IR's, clang's inline va_arg code rewritten. **Recommended and built: (a)**: the IR is run as
+  written, and the composed program runs the same.
+- **867-5. The block tokens' order.** (a) Over the globals, then the defines, in the module's order. (b) In the order the
+  emitter meets them. **Recommended and built: (a)**: the bar compares a table of addresses byte for byte with the composed
+  program's.
+- **867-6. A constant over a truncated address.** (a) Computed where it is used. (b) Refused, `direct/const`, as before.
+  **Recommended and built: (a)**, in an instruction's operand only; a global's initializer cannot hold it (it stays refused).
+- **867-7. The controls' variable.** (a) 820's `*eh-mutant*` (`DIRECT_EH_MUTANT`), its values widened beyond the exception
+  protocol. (b) A variable of its own. **Recommended and built: (a)**: one control loop, one variable unset at llvm-direct's top.
+
+**For the main host:** `bin/core-kernel llvm-direct --corpus ee,cpp,tx-O0,tx-O2 --only` the 26 on amd64 (cpp.runtime.library
+`unit`), and `bin/core-kernel llvm --linked RTLIB` with C++'s lowered runtime: cpp.runtime.library linked and run directly (step 3
+of the queue's task); the oracle tier: lli on the four new fixtures (their headers' lines), `opt -passes=verify` on the five.
