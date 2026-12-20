@@ -2366,7 +2366,7 @@ arm64, 2026-12-20, times UTC; the branch's base is bbfbfa673.
 | check | at | result |
 |---|---|---|
 | `native-sample --isa arm64`, the base | 09:40 to 09:45 | 114 judged, 0 failed |
-| `native-sample --isa arm64`, the tip | pending | not yet run whole at 4289c50c4; at fda9c51ce 131 of 132 passed, below |
+| `native-sample --isa arm64`, the tip | 12:20 to 12:27 | 132 judged, 0 failed |
 | LIST8, TORTURE62, ci-run at 52281a119 (`bin/core-kernel native`) | 09:46 to 10:10 | 8, 62 and 30 programs as the evaluator, 0 refused |
 | LIST8, TORTURE62, ci-run at 4289c50c4 (the same units, emitted again) | 11:16 to 11:43 | 8, 62 and 30 programs as the evaluator |
 | `native-sample --decode-only`, arm64 and amd64 | 11:43 to 11:51 | 45 and 50 judged, 0 failed; templates among them |
@@ -2379,7 +2379,7 @@ limit of 64 took away; 4289c50c4 gives the control its old limit.
 
 amd64's side is checked here as text alone, by the loader's amd64 check. Owed there:
 
-- `bin/core-kernel native-sample` on amd64: 132 rows on arm64; on amd64 the arm64-only rows are left out, the
+- `bin/core-kernel native-sample` on amd64: 132 judged, 0 failed on arm64; on amd64 the arm64-only rows are left out, the
   five fixtures' probes, their seven controls, `path no-wrets`, `poll-off`, `wfree` and h256's row and `wide-notop` are new.
 - `bin/core-kernel native --cstruct --corpus ci-run` on amd64: 30 programs, 30 as the evaluator, 0 differ.
 - `native --only LIST8` and `native --only TORTURE62` on amd64 (§19.5): 8 and 62 as the evaluator, 0 differ. On arm64 they
