@@ -1,0 +1,92 @@
+(ns rust.front.json-bounds-test
+  "cargo-meta's read-json nesting bound (queue 847, after-tag 74 and 152; doc/rust/FRONTEND-SURVEY.md, \"As built: C6-2\"):
+  seconds, evaluated, no cargo or rustc. Run by `bin/rust-front json-bounds`, which rust-front-essential's
+  `bin/rust-front essential` runs.
+  - The bound given as 50: arrays, objects, and the two in turn, 50 deep read, 51 refused by name (the depth and the bound
+    in the ex-info); 600 of each side by side, 3 deep (1,801 opened), read whole (a depth never given back refuses them).
+  - The default bound, 1,000: 1,000 deep read; 1,000,000 deep refused by name, the process alive.
+  - A unit graph as Cargo writes it (`cargo build --unit-graph`'s shape, 5 deep) read to its value.
+  - REPR_RUST_JSON_MAX_NEST: ten invalid values refused naming the variable, four valid ones taken; through the
+    environment (bin/rust-front json-bounds, the argument `bound`): abc and 0 refused at the namespace's load, 20 taken.
+  - The negative control: the bound lifted, the 51-deep texts read (the refusal's judge fails).
+  Prints \"json-bounds: N cases, M controls, F failing\"; exits 1 on a failure."
+  (:require [arbace.rust.front.cargo-meta]
+            [arbace.string :as str]))
+
+;; resolved at run time, so that the cases run (and fail by name) on a cargo-meta without the bound
+(defn- read-json ([s] (@(resolve 'arbace.rust.front.cargo-meta/read-json) s)) ([s b] (@(resolve 'arbace.rust.front.cargo-meta/read-json) s b)))
+(defn- max-nest-of [v] (if-let [f (resolve 'arbace.rust.front.cargo-meta/max-nest-of)] (@f v) (throw (Exception. "no max-nest-of"))))
+(defn- default-bound [] (some-> (resolve 'arbace.rust.front.cargo-meta/*json-max-nest*) deref))
+
+(defn- rep ^String [^String s ^long n] (let [b (StringBuilder.)] (dotimes [_ n] (.append b s)) (str b)))
+
+(def ^:private kinds
+  "KIND -> (fn [n] a text n levels deep around 1)."
+  {"arrays" (fn [n] (str (rep "[" n) "1" (rep "]" n)))
+   "objects" (fn [n] (str (rep "{\"a\":" n) "1" (rep "}" n)))
+   "arrays and objects in turn" (fn [n] (str (apply str (map #(if (even? %) "[" "{\"a\":") (range n))) "1"
+                                             (apply str (map #(if (even? %) "]" "}") (reverse (range n))))))})
+
+(defn- depth-of [v] (loop [v v k 0] (cond (vector? v) (recur (first v) (inc k)) (map? v) (recur (:a v) (inc k)) :else k)))
+
+(defn- verdict
+  "[:read value] or [:refused data message] or [:throw class]: read-json on text under bound."
+  [^String text bound]
+  (try [:read (read-json text bound)]
+       (catch Throwable e (if (ex-data e) [:refused (ex-data e) (.getMessage e)] [:throw (.getName (class e))]))))
+
+(defn- refused-at? [[v d msg] depth bound]
+  (and (= v :refused) (= depth (:depth d)) (= bound (:max-nest d)) (str/includes? (str msg) "past read-json's bound max-nest")))
+
+(defn -main [& args]
+  (when (= ["bound"] args)
+    ;; bin/rust-front json-bounds's environment cases: the bound REPR_RUST_JSON_MAX_NEST gave at the namespace's load
+    (println (str "json-bounds: the bound " (default-bound)))
+    (System/exit 0))
+  (let [fails (atom 0) n (atom 0) nc (atom 0)
+        check (fn [ok what & [detail]] (swap! n inc)
+                (if ok (println "ok  " what) (do (swap! fails inc) (println "FAIL" what (if detail (str "\n     " detail) "")))))
+        control (fn [ok what] (swap! nc inc)
+                  (if ok (do (swap! fails inc) (println "FAIL control passes:" what)) (println "control" what "fails as it must")))]
+    (check (= 1000 (default-bound))
+           (str "the default bound is 1,000 (" (default-bound) ")"))
+    (doseq [[k mk] (sort kinds)]
+      (let [v (verdict (mk 50) 50)]
+        (check (and (= :read (first v)) (= 50 (depth-of (second v)))) (str k " 50 deep read under a bound of 50") (pr-str (take 2 v))))
+      (let [v (verdict (mk 51) 50)]
+        (check (refused-at? v 51 50) (str k " 51 deep refused by name under a bound of 50") (pr-str v)))
+      (control (refused-at? (verdict (mk 51) 1000000000) 51 50) (str "the bound lifted, " k " 51 deep")))
+    ;; the balance: many side by side, never more than 3 deep
+    (let [v (verdict (str "[" (str/join "," (repeat 600 "[[1]]")) "]") 50)]
+      (check (= [:read (vec (repeat 600 [[1]]))] v) "600 arrays [[1]] side by side (1,801 opened, 3 deep) read whole under a bound of 50"
+             (pr-str (take 2 v))))
+    (let [v (verdict (str "{" (str/join "," (map #(str "\"k" % "\":{\"a\":{\"a\":1}}") (range 600))) "}") 50)]
+      (check (= [:read (into {} (map #(vector (keyword (str "k" %)) {:a {:a 1}}) (range 600)))] v)
+             "600 objects {\"a\":{\"a\":1}} side by side (1,801 opened, 3 deep) read whole under a bound of 50"
+             (pr-str (if (= :read (first v)) (count (second v)) v))))
+    ;; the default bound
+    (let [v (verdict ((kinds "arrays") 1000) (default-bound))]
+      (check (and (= :read (first v)) (= 1000 (depth-of (second v)))) "arrays 1,000 deep read under the default bound" (pr-str (take 2 v))))
+    (let [v (try [:read (read-json ((kinds "arrays") 1000000))] (catch Throwable e (if (ex-data e) [:refused (ex-data e) (.getMessage e)] [:throw (.getName (class e))])))]
+      (check (refused-at? v 1001 1000) "arrays 1,000,000 deep refused by name under the default bound, the process alive" (pr-str v)))
+    ;; a unit graph in Cargo's shape
+    (let [g (str "{\"version\":1,\"units\":[{\"pkg_id\":\"core 0.0.0 (path+file:///l/core)\",\"target\":{\"kind\":[\"lib\"],"
+                 "\"crate_types\":[\"lib\"],\"name\":\"core\",\"src_path\":\"/l/core/src/lib.rs\",\"edition\":\"2024\",\"test\":true,"
+                 "\"doctest\":true},\"profile\":{\"name\":\"release\",\"opt_level\":\"3\",\"lto\":\"false\",\"codegen_units\":null,"
+                 "\"debuginfo\":0,\"panic\":\"unwind\"},\"platform\":null,\"mode\":\"build\",\"features\":[],\"dependencies\":"
+                 "[{\"index\":1,\"extern_crate_name\":\"x\",\"public\":false,\"noprelude\":true}]}],\"roots\":[0]}")
+          v (verdict g 1000)]
+      (check (and (= :read (first v)) (= ["lib"] (get-in (second v) [:units 0 :target :kind]))
+                  (= 1 (get-in (second v) [:units 0 :dependencies 0 :index])) (nil? (get-in (second v) [:units 0 :platform])))
+             "a unit graph in Cargo's shape (5 deep) read to its value" (pr-str (take 2 v))))
+    ;; the override variable
+    (doseq [x ["abc" "" "1e3" " 1000" "1000 " "+5" "99999999999999999999" "0" "-5" "00"]]
+      (let [r (try [:taken (max-nest-of x)] (catch Throwable e [:refused (.getMessage e) (ex-data e)]))]
+        (check (and (= :refused (first r)) (= :max-nest (:cargo-meta/refused (nth r 2)))
+                    (str/includes? (second r) "REPR_RUST_JSON_MAX_NEST must be a positive integer"))
+               (str "REPR_RUST_JSON_MAX_NEST=" (pr-str x) " refused naming the variable") (pr-str r))))
+    (doseq [[x want] [["1" 1] ["20" 20] ["0050" 50] ["9223372036854775807" 9223372036854775807]]]
+      (check (= want (try (max-nest-of x) (catch Throwable e (.getMessage e)))) (str "REPR_RUST_JSON_MAX_NEST=" (pr-str x) " taken as " want)))
+    (println (str "json-bounds: " @n " cases, " @nc " controls, " @fails " failing"))
+    (shutdown-agents)
+    (System/exit (if (pos? @fails) 1 0))))
