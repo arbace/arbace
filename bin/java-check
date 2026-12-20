@@ -806,7 +806,9 @@ tool_test() {
   local k rel dst pre
   while IFS=$'\t' read -r k rel dst pre; do
     [ "$k" = file ] || continue
-    grep -vE '^[[:space:]]*(\*|//|/\*)' "$(src_of "$dir" "$rel")" 2>/dev/null | grep -qE "$tool_re" && return 0
+    # (grep -c reads to the end: grep -q's early exit broke the pipe under pipefail when the source ran past one buffer, and
+    # 141 dropped the test from javac.list at random)
+    [ "$(grep -vE '^[[:space:]]*(\*|//|/\*)' "$(src_of "$dir" "$rel")" 2>/dev/null | grep -cE "$tool_re")" != 0 ] && return 0
   done < "$p/plan.tsv"
   return 1
 }
@@ -1507,7 +1509,7 @@ compiled_level() {
   while read -r id; do
     # queue 485: a test whose plan is missing or cut: an error, unless a shard's results hold its row (run_actions')
     if why=$(plan_bad "$work/run/$id"); then
-      cat "$work"/j2g/s*/results.tsv 2>/dev/null | grep -q "^$id	" || printf '%s\tcompiled\terror\t%s\n' "$id" "$why" | sed -e "s|$root|.|g"
+      grep -qs "^$id	" "$work"/j2g/s*/results.tsv || printf '%s\tcompiled\terror\t%s\n' "$id" "$why" | sed -e "s|$root|.|g"
       continue
     fi
     grep -q '^kind	diagnostics' "$work/run/$id/plan.tsv" && continue
@@ -2061,7 +2063,7 @@ forms_cmd() {
     if [ -z "$key" ] || [ ! -d "$formsc/${key:0:2}/$key" ]; then
       # the read did not reach the test: say why (javac's tool missing or stale, the read's own failure)
       echo "java-check --forms: $id was not read (the read level exited $rst; ${key:+$formsc/${key:0:2}/$key.log, }$work/forms-read.txt):" >&2
-      grep -E 'java-check|repr_java_host|rebuild|error|no javac tool' "$work/forms-read.txt" | head -5 >&2
+      grep -m 5 -E 'java-check|repr_java_host|rebuild|error|no javac tool' "$work/forms-read.txt" >&2
       return 1
     fi
     cp -r "$formsc/${key:0:2}/$key" "$work/forms-new/$id"
@@ -2080,7 +2082,8 @@ forms_cmd() {
     origin=$(awk -F'\t' -v d="$dst" '$1=="root"{r=$2} $1=="dir"{dir=$2} $1=="file" && $3==d {f=$2} END{print (r=="checkout" ? "" : "jdk26u test/") dir "/" f}' "$work/run/$t/plan.tsv")
     sed -i "1s|^;; Converted from .* by arbace\.repr\.java\.|;; Converted from $origin (the test $t, renamed: $dst) by arbace.repr.java.|" "$f1"
   done < "$work/forms-new.list"
-  if grep -rlF "$root" "$work/forms-new" | head -3 | grep .; then echo "java-check --forms: the forms above name the checkout" >&2; return 1; fi
+  # (sed -n, not head: head's early exit could break grep -rl's pipe under pipefail and pass forms that name the checkout)
+  if grep -rlF "$root" "$work/forms-new" | sed -n '1,3p' | grep .; then echo "java-check --forms: the forms above name the checkout" >&2; return 1; fi
   {
     echo ";; The provenance of test/java/forms/ (bin/java-check --forms): the essential tests' forms"
     echo ";; (test/java/essential.txt), read by repr/java from jdk26u's tests renamed (JCS4 (a))."

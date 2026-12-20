@@ -717,7 +717,9 @@ cmd_record_ref() {
     esac
   done
   # queue 256: the universe follows Lib/test's references (written afresh after a lib-test corpus is recorded)
-  if [ -z "$check" ] && printf '%s\n' "${ids[@]}" | grep -q '^\(language-core\|lib-test-.*\)$'; then cmd_universe || rc=1; fi
+  # (the ids by a here-string, not `printf | grep -q`: bash's printf writes once per id, and grep -q's exit on the first match broke
+  # the pipe under pipefail when a later id was still to be written: the universe was then skipped)
+  if [ -z "$check" ] && grep -q '^\(language-core\|lib-test-.*\)$' <<< "$(printf '%s\n' "${ids[@]}")"; then cmd_universe || rc=1; fi
   return $rc
 }
 
@@ -1982,7 +1984,7 @@ cmd_divergences() {
   local args=() f
   while [ $# -gt 0 ]; do case $1 in --table|--methods) args+=("$1"); shift ;;
     --results) f=$(cd "$caller_pwd" && realpath "$2"); args+=(--results "$f"); shift 2 ;; *) die "divergences: unknown option $1" ;; esac; done
-  if [ ! -f "$CHECK_RECORD" ] && ! printf '%s\n' "${args[@]+"${args[@]}"}" | grep -q -- --results; then
+  if [ ! -f "$CHECK_RECORD" ] && ! grep -q -- --results <<< "$(printf '%s\n' "${args[@]+"${args[@]}"}")"; then
     echo "pyi divergences: no record yet ($CHECK_RECORD: bin/pyi check --record on the main host)"; return 0
   fi
   "$(arbace_exe)" "$root/test/python/libtest_judge.ae" --name pyi --divergences --classes "$DIV" --record "$CHECK_RECORD" "${args[@]+"${args[@]}"}"
@@ -2780,7 +2782,7 @@ wheels_check() {
   else echo "  layout: pip's not known: $(tail -1 "$W/layout.pip")"; bad=1; fi
   # each pin's sample, and its console script, by pyi and by CPython with the same site
   while IFS=$'\t' read -r file url sha bytes sample script; do
-    if [ ${#only[@]} -gt 0 ] && ! printf '%s\n' "${only[@]}" | grep -qx "${file%%-*}"; then continue; fi
+    if [ ${#only[@]} -gt 0 ] && ! grep -qx "${file%%-*}" <<< "$(printf '%s\n' "${only[@]}")"; then continue; fi
     if [ "$sample" != - ]; then
       n=$((n + 1)); local r="$W/runs/${sample%.py}" c="$W/runs/${sample%.py}.cpython" t0=$SECONDS
       mkdir -p "$r.d" "$c.d"
@@ -3084,13 +3086,13 @@ cmd_records() {
   echo "== bin/reap --record${slice:+ (the overlay $tree)}"
   local reap_ok=1; "$tree/bin/reap" --record > "$dir/reap.log" 2>&1 || { rc=1; reap_ok=""; }
   # the Python cells and their sources (not each class's line), then the summary and its problems
-  awk '/^\| Python / {print} /^[^ |].* (read|eval|AOT|print): / {py = /^Python /} /^reap: [0-9]/ {py = 0; tail = 1} (py && !/^ +[0-9,]+ /) || tail' "$dir/reap.log" | head -60
+  awk '/^\| Python / {print} /^[^ |].* (read|eval|AOT|print): / {py = /^Python /} /^reap: [0-9]/ {py = 0; tail = 1} (py && !/^ +[0-9,]+ /) || tail' "$dir/reap.log" | sed -n '1,60p'
   if [ -z "$reap_ok" ]; then echo "== bin/crops-score: not run (reap's problems: test/reap/matrix.edn not written)"
   elif [ -x "$tree/bin/crops-score" ]; then
     if [ -n "$slice" ]; then echo "== bin/crops-score --crop python"; else echo "== bin/crops-score --record"; fi
     if [ -n "$slice" ]; then "$tree/bin/crops-score" --crop python > "$dir/crops-score.log" 2>&1 || rc=1
     else "$tree/bin/crops-score" --record > "$dir/crops-score.log" 2>&1 || rc=1; fi
-    grep -i 'python' "$dir/crops-score.log" | head -20
+    grep -m 20 -i 'python' "$dir/crops-score.log"
   fi
   echo "records: the steps' wall and peak:"
   local st
