@@ -7,7 +7,8 @@ src=$(cd "$(dirname "$0")/../.." && pwd)
 export TMPDIR=${TMPDIR:-$src/.tmp/tmp}; mkdir -p "$TMPDIR"
 root=$src; . "$src/bin/lib/tools.bash"
 arbace_tool -p "$src/test" -m rust.bounds-test; rc=$?
-# the read path's cases, a process of their own: run after the cases above in one process, the last ones took 5 to 30 times longer
+# the read path's cases, a process of their own (harmless: the 5 to 30 times slower one-process run was the machine's load,
+# about 19; 851's review, at 7 to 10, saw none)
 arbace_tool -p "$src/test" -m rust.bounds-test read-path || rc=1
 fail=0
 for v in abc 0; do

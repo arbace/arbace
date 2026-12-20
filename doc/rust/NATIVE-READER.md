@@ -385,8 +385,10 @@ This is the review's proposed item (after-tag 164).
   parenthesis log is not empty), casts to 9,990 `&` and 9,990 `*const` types (`ty-trailing-brace-mac?`) and 9,990 calls
   of a call (`write-flat`); a meta list 9,990 deep (`meta-inner`); the walks over forms (the writer's `data-of` and
   `form-text-flat`, the full layout's `decorate`, the converter's `close-last`, the check verb's `first-diff`) on forms
-  20,000 deep; these in a process of their own (`rust.bounds-test read-path`), about 4 minutes: run after the other cases in one process, the last ones
-  took 5 to 30 times longer (not explained here);
+  20,000 deep; these in a process of their own (`rust.bounds-test read-path`), about 4 minutes. The author's run of them
+  after the other cases in one process, at a load of about 19, took 5 to 30 times longer; the review's, at a load of 7 to
+  10, ran at the usual speed (casts 8.5 s, assignments 8.2 s, binary operators 26.1 s after 845's 61 cases), so no
+  slowdown reproduces and the separate process is kept only as harmless;
 - three negative controls (the bound lifted).
 
 ## Checks (2026-11-04)
