@@ -332,6 +332,32 @@
                      row)]
            (if (= :pass (second row)) row (conj row (classify classes row)))))))
 
+(defn count-refusal
+  "after-tag 156 (queue 852, 840's review M2): nil when CORPUS's :count (test/c/corpora.edn) is the number of its FILES (its
+  files by :select, :select-regex or :files, arbace.repr.c.ppcheck/corpus-files), else the refusal naming the corpus and both
+  numbers. A :count nil (the gcc-*-run groups, their :like corpus's run files) is not counted. Three branches that each made
+  the same edit of ci-run's count (26 to 27) merged it once, silently, at 27 for 29 files: the count is the files', checked."
+  [corpus files]
+  (let [n (:count corpus)]
+    (when (and (some? n) (not= n (count files)))
+      (str "corpus " (name (:id corpus)) ": test/c/corpora.edn's :count is " (pr-str n) ", its files " (count files)
+           " (by " (cond (:files corpus) ":files" (:select-regex corpus) ":select-regex" :else (str ":select " (pr-str (:select corpus))))
+           " under " (:path (:where corpus)) "): set :count to " (count files)))))
+
+(defn count-refusals
+  "count-refusal of each corpus id of IDS in the manifest MAN (test/c/corpora.edn's forms), its directory under ROOTS (a :root
+  of :where to its directory, as bin/lib/ci/check gives arbace.repr.c.ppcheck's lists): the refusals."
+  [man roots ids]
+  (let [files (requiring-resolve 'arbace.repr.c.ppcheck/corpus-files)]
+    (vec (for [id ids
+               :let [c (or (first (filter #(= (:id %) (keyword id)) (:corpora man)))
+                           (throw (ex-info (str "no corpus " id) {})))
+                     c (if-let [l (:like c)] (merge (first (filter #(= (:id %) l) (:corpora man))) c) c)
+                     dir (str/replace (str (get roots (:root (:where c))) "/" (:path (:where c))) #"/$" "")
+                     m (count-refusal c (files c dir))]
+               :when m]
+           m))))
+
 (defn- judge
   "judge WORK REF DIVERGENCES [--record] CORPUS...: each program's result against gcc's run and the classes, and against
   the committed record (compare-record; a recorded refusal that now passes is stale, refusal?)."
@@ -426,6 +452,13 @@
       (spit (str work "/nodes.tsv") (str (str/join "\n" (sort (vals out))) "\n"))
       (System/exit 0))
     "judge" (judge args)
+    "corpus-counts"
+    ;; corpus-counts ROOTS ID...: each corpus's :count against its files (count-refusal), the refusals printed; exit 1 on any
+    ;; (bin/ci check and check --aot, after the lists)
+    (let [[roots & ids] args
+          ms (count-refusals (read-string (slurp "test/c/corpora.edn")) (read-string roots) ids)]
+      (doseq [m ms] (binding [*out* *err*] (println (str "ci check: " m))))
+      (System/exit (if (seq ms) 1 0)))
     "divergences"
     ;; divergences RESULTS CLASSES: the recorded check's non-passes, each in a class or listed
     (let [[resf divf] args

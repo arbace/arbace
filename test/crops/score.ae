@@ -1027,8 +1027,9 @@
 
 (defn- judge-check
   "--judge: the checkout's matrix judged afresh by reap.main (its readers and judging), against
-  test/reap/matrix.edn; the differences."
-  []
+  test/reap/matrix.edn; the differences. With `keep?`, only the cells [LANG LEVEL] it keeps."
+  ([] (judge-check (constantly true)))
+  ([keep?]
   (require 'reap.main)
   (let [spec (read-file "test/reap/cells.edn")
         judge @(ns-resolve 'reap.main 'judge-cell)
@@ -1037,11 +1038,24 @@
     (with-bindings {(ns-resolve (quote reap.main) (quote *root*)) *root*}
       (doall
        (for [[k c] (:cells spec)
+             :when (keep? k)
              :let [r (record k (judge c)) o (old k)]
              :when (not= (select-keys r [:checked :pass :design :deferred :pending])
                          (select-keys o [:checked :pass :design :deferred :pending]))]
          (str (pr-str k) ": judged " (pr-str (select-keys r [:pass :design :deferred :pending]))
-              ", recorded " (pr-str (select-keys o [:pass :design :deferred :pending]))))))))
+              ", recorded " (pr-str (select-keys o [:pass :design :deferred :pending])))))))))
+
+(defn row-judge-problems
+  "after-tag 156 (queue 852, 840's review M2): the cells of each crop of CFGS with :judge-row (test/crops/crops.edn) judged
+  afresh by reap.main from the checks' records on every run of the checkout, as bin/reap judges them, not only under --judge:
+  a cell of test/reap/matrix.edn (and so the score cell test/crops/scores.edn takes from it) that is not its records' fails by
+  name. Three branches each made the same edit of C's matrix and score cells (2358 to 2359), which git merged once: matrix and
+  scores agreed with each other, wrong, and only bin/reap saw the records differ."
+  [cfgs]
+  (let [rows (set (map :id (filter :judge-row cfgs)))]
+    (when (seq rows)
+      (map #(str "test/reap/matrix.edn: " % " (the crop's :judge-row: its cells judged from the records, as bin/reap does)")
+           (judge-check (fn [[lang _]] (contains? rows lang)))))))
 
 ;; ---- the record (CSP1 (b)): test/crops/scores.edn, the checkout's scores; any difference fails until --record writes it
 
@@ -1727,8 +1741,11 @@
           own? (and (nil? (:ref o)) (not (:newest o)) (empty? (:inputs o)))
           _ (when (and (:record o) (not (and own? (nil? (:crop o)))))
               (throw (ex-info "crops-score: --record records the checkout's scores of every crop (no --ref, --newest, --input, --crop)" {})))
-          judged (when (:judge o) (concat (map #(str "test/reap/matrix.edn: " %) (judge-check))
-                                          (map #(str "self-test: " %) (self-test))))
+          judged (if (:judge o)
+                   (concat (map #(str "test/reap/matrix.edn: " %) (judge-check))
+                           (map #(str "self-test: " %) (self-test)))
+                   ;; after-tag 156: a :judge-row crop's cells judged on every run of the checkout (--judge judges them all)
+                   (when own? (row-judge-problems cfgs)))
           na (for [s scores p (:na-problems s)] (str "n/a rules (OC222 (a), D625-2 (a)): " p))
           diffs (when (and own? (not (:record o))) (record-diffs scores))
           problems (concat judged na (when (:strict o) refuted) diffs)]
