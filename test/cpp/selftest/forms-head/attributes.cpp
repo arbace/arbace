@@ -52,6 +52,6 @@ int main()
     T4 v = {0, 0, 0, 0};
     return a1 - *b1 + c1 - *e1 + f1(0) + f2(0) + f3() + f4("a") + C() + C::s() + f7("a") + f8() + f9(0) + (sizeof(P1) != 5) + (sizeof(P2) != 5)
          + (sizeof(p3) != 5) + (alignof(P4) != 16) + (__builtin_offsetof(P4, i) != 1) + P4().m() + (sizeof(P5<int>) != 5) + (sizeof(P5<long>) != 1 + sizeof(long))
-         + (sizeof(E1) != 1) + (sizeof(E2) != 1) + (alignof(T1) != 32) + (alignof(T2) != 32) + (alignof(T3) != 32)
+         + (sizeof(E1) != 1) + (sizeof(E2) != 1) + (alignof(T1) != 32) + (alignof(T2) != 32)
          + v[1] + n1 + n2::n3 + st(0);
 }

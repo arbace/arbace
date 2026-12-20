@@ -2350,7 +2350,7 @@
     "shared_trylock_function" "assert_capability" "assert_shared_capability" "assert_exclusive_lock" "assert_shared_lock" "lock_returned"
     "locks_excluded" "no_thread_safety_analysis"
     ;; clang's lifetime and typestate analyses
-    "lifetimebound" "lifetime_capture_by" "Owner" "Pointer" "consumable" "callable_when" "param_typestate" "return_typestate" "set_typestate"
+    "lifetimebound" "lifetime_capture_by" "consumable" "callable_when" "param_typestate" "return_typestate" "set_typestate"
     "test_typestate"})
 
 (defn- bare-word [x] (if-let [[_ w] (when (string? x) (re-matches #"__([A-Za-z].*?)__" x))] w x))
@@ -2374,7 +2374,7 @@
 
 (defn- pull-attrs
   "[attributes items]: the meant attributes of the declared entity (before the specifiers or just after its name; GNU's anywhere but after a *
-  or &) and the items without them; an attribute elsewhere stays in its place, [:at text*]."
+  or &, and but an address space) and the items without them; an attribute elsewhere stays in its place, [:at text*]."
   [items nm param?]
   (loop [i 0 as [] out []]
     (let [x (get items i) n (get items (inc i)) p (peek out)
@@ -2382,7 +2382,8 @@
       (cond (nil? x) [(vec (sort as)) out]
             (and (= "__attribute__" x) (vector? n))
             (let [ts (meant (attr-items (second (or (first (filter vector? (second n))) [:p []])) "gnu"))]
-              (if (#{"*" "&" "&&"} p) (recur (+ i 2) as (if (seq ts) (conj out (into [:at] ts)) out)) (recur (+ i 2) (into as ts) out)))
+              (if (or (#{"*" "&" "&&"} p) (some #(str/starts-with? % "gnu::address_space") ts)) ; before a *, what it points to
+                (recur (+ i 2) as (if (seq ts) (conj out (into [:at] ts)) out)) (recur (+ i 2) (into as ts) out)))
             std?
             (let [ts (meant (attr-items (second (first (second x))) nil))]
               (if (or (nil? p) (and (string? p) (or (= nm p) (str/starts-with? p "operator"))) (and param? (nil? n)))
@@ -2674,6 +2675,20 @@
           (contains? #{"]" ")"} (tk (dec i))) (if-let [a (attr-group-before i)] (recur (long a)) i)
           :else i)))
 
+(defn- declarators-begin
+  "For a class or an enumeration whose declaration goes on with declarators (`[[a]] struct {...} x;`): the index after the attributes at `b`
+  before its key, which are the declarators' (their own heads hold them); else `b`."
+  ^long [n ^long b]
+  (if-let [e (when (or (contains? record-kinds (kind n)) (= "EnumDecl" (kind n))) (when-let [e (decl-end n)] (when (= "}" (tk (dec (long e)))) e)))]
+    (let [past (fn [i] (loop [i (long i)] (if-let [j (if (#{"__attribute__" "__attribute"} (tk i)) (past-group tk (inc i)) (when (and (= "[" (tk i)) (= "[" (tk (inc i)))) (past-group tk i)))] (recur (long j)) i)))]
+      (if (= ";" (tk (past e))) b (past b)))
+    b))
+
+(defn- print-of
+  "The print of the forms `fs`, or nil when the printer has none for them."
+  [fs]
+  (try (print/print-unit fs) (catch Exception _ nil)))
+
 (defn- head-accounted [n covered fs]
   (let [inner (loop [d n] (if (or (contains? template-kinds (kind d)) (= "FriendDecl" (kind d)))
                             (if-let [k (first (remove #(or (tparam-kinds (kind %)) (.endsWith ^String (kind %) "Attr")) (kids d)))] (recur k) d)
@@ -2695,7 +2710,7 @@
      (when (and stops (not covered) (not *in-macro*) (= 1 (count fs)) (not (and (seq? f) (= 'cpp/text (first f)))))
       (when-let [g (head-of f)]
         (when-let [bs (seq (keep decl-begin [n inner]))]
-          (let [b (lead-begin (header-begin (or (anonymous-head n) (apply min bs))))
+          (let [b (declarators-begin inner (lead-begin (header-begin (or (anonymous-head n) (apply min bs)))))
                 ni (when-not (or (contains? record-kinds k) (#{"EnumDecl" "DecompositionDecl" "FriendDecl"} k)) (name-ix inner))
                 [src e] (head-tokens inner k b ni stops)
                 ;; a class declared in another declaration's type (`struct S *p;`) ends with its name
@@ -2705,7 +2720,7 @@
                 o {:nm nm :keep? fn? :implicit-int? (#{"FunctionDecl" "CXXMethodDecl"} k) :canon (cond (contains? record-kinds k) :record (= "EnumDecl" k) :enum)}
                 invs (delay (invocations b e))
                 printed (fn [g]
-                          (let [pr (try (print/print-unit [g]) (catch arbace.lang.ExceptionInfo x (gap :unaccounted (str "no print: " (ex-message x)))))
+                          (let [pr (or (print-of [g]) (gap :unaccounted "no print"))
                                 pv (expand-print (mapv #(nth % 1) (ty/tokens pr)) @invs)]
                             (subvec pv 0 (min (count pv) (long (head-end #(get pv %) 0 stops))))))
                 pt (printed g)]
@@ -2733,14 +2748,14 @@
   [n fs d0]
   (let [b (decl-begin n) e (decl-end n)]
     (when (and b e (seq (:attrs *toks*)))
-      (let [b (lead-begin (header-begin (or (anonymous-head n) b)))
+      (let [b (declarators-begin n (lead-begin (header-begin (or (anonymous-head n) b))))
             ;; GNU's after a class's }
-            e (long (if (contains? fn-kinds (kind n)) e (loop [i (long e)] (if (#{"__attribute__" "__attribute"} (tk i)) (recur (long (or (past-group tk (inc i)) (inc i)))) i))))
+            e (long (if (or (ends-body? n) (contains? #{";" ":"} (tk (dec (long e))))) e (loop [i (long e)] (if (#{"__attribute__" "__attribute"} (tk i)) (recur (long (or (past-group tk (inc i)) (inc i)))) i))))
             is (vec (subseq (:attrs *toks*) >= b < e))]
         (when (seq is)
           (let [text? (every? #(and (seq? %) (= 'cpp/text (first %))) fs)
                 src (attrs-at tk is)
-                pv (when-not text? (expand-print (mapv #(nth % 1) (ty/tokens (print/print-unit fs))) (invocations b e)))
+                pv (when-not text? (expand-print (mapv #(nth % 1) (ty/tokens (or (print-of fs) (gap :attribute "no print")))) (invocations b e)))
                 pr (if text? src (let [f #(get pv %)] (attrs-at f (attr-starts f 0 (count pv)))))
                 fp (frequencies (map second pr)) fs* (frequencies (map second src))]
             (doseq [[nm t] src]
@@ -3028,6 +3043,11 @@
              fs)))
        (catch arbace.lang.ExceptionInfo e (if (:cpp/gap (ex-data e)) nil (throw e)))))
 
+(defn- one-line?
+  "False for a cpp/decls or a cpp/group `f` whose declarators have attributes that one line cannot write for them."
+  [f]
+  (not (and (some #(some (or (and (seq? %) (meta (second %))) {}) [:cpp/attrs :c/gnu-attrs :cpp/alignas]) (rest f)) (nil? (print-of [f])))))
+
 (defn- group-of
   "A DeclStmt's declarations `ds` (a class or enum definition and the declarators of its type) as one (cpp/group head declarator*), or nil."
   [ds ctx]
@@ -3037,7 +3057,8 @@
       (let [hs (decl-forms rn ctx)
             names (grp-names rn ds)
             gs (map #(group-with names % ctx) (rest ds))]
-        (when (and (= 1 (count hs)) (seq? (first hs)) (not= (ffirst hs) 'cpp/text) (not (:cpp/macro (meta (first hs)))) (every? some? gs))
+        (when (and (= 1 (count hs)) (seq? (first hs)) (not= (ffirst hs) 'cpp/text) (not (:cpp/macro (meta (first hs)))) (every? some? gs)
+                   (one-line? (apply list 'cpp/group (first hs) (apply concat gs))))
           (when *texts* (swap! *texts* update :group (fnil inc 0)))
           (apply list 'cpp/group (first hs) (apply concat gs)))))))
 
@@ -3062,7 +3083,10 @@
         (do (when *texts* (uncount! t0 t1)) [g])
       (if (or (some #(#{"CXXRecordDecl" "EnumDecl"} (kind %)) ds) (some #(or (and (seq? %) (= (first %) 'cpp/text)) (:cpp/macro (meta %))) fs))
         (do (when *texts* (uncount! t0 @*texts*)) [(text-form (specs-from n true) "DeclStmt/record" true)])
-        [(apply list 'cpp/decls fs)]))
+        ;; declarators with attributes of their own (`int c, d __attribute__((unused));`) are not one line's
+        (if-not (one-line? (apply list 'cpp/decls fs))
+          (do (when *texts* (uncount! t0 @*texts*)) [(text-form (specs-from n true) "DeclStmt/attribute" true)])
+          [(apply list 'cpp/decls fs)])))
       :else fs)))
 
 ;; ---------------------------------------------------------------------------------------------
@@ -3087,7 +3111,10 @@
               prev (peek out)
               gfs (when (and prev e (:e prev) (:rn prev) (not (:text? prev)) (< (long (first e)) (long (second (:e prev))))
                              (#{"VarDecl" "TypedefDecl" "FieldDecl"} (kind n)) (not (macro-node? n)))
-                    (group-with (:names prev) n ctx))]
+                    (group-with (:names prev) n ctx))
+              apart? (and gfs (let [g (first (:fs prev))] (not (one-line? (apply list (concat (if (:group? prev) g (list 'cpp/group g)) gfs))))))
+              fs (if apart? [(text-form (specs-from n false) (str (kind n) "/attribute") true)] fs)
+              gfs (when-not apart? gfs)]
           (cond
            gfs ; CP75 (b): the class and the declarators of its type, one group
            (let [b (min (long (first (:e prev))) (long (first e))) en (semi-end (max (long (second (:e prev))) (long (second e))))
