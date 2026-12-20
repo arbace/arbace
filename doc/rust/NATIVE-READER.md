@@ -383,8 +383,8 @@ This is the review's proposed item (after-tag 164).
   (`print-block`), 9,990 `&` types and 9,990 `!` each beside one parenthesis (`rewrite`, which runs only when the
   parenthesis log is not empty), casts to 9,990 `&` and 9,990 `*const` types (`ty-trailing-brace-mac?`) and 9,990 calls
   of a call (`write-flat`); a meta list 9,990 deep (`meta-inner`); the walks over forms (the writer's `data-of` and
-  `form-text-flat`, the full layout's `decorate`, the converter's `close-last`) on forms 20,000 deep; these in a process
-  of their own (`rust.bounds-test read-path`), about 4 minutes: run after the other cases in one process, the last ones
+  `form-text-flat`, the full layout's `decorate`, the converter's `close-last`, the check verb's `first-diff`) on forms
+  20,000 deep; these in a process of their own (`rust.bounds-test read-path`), about 4 minutes: run after the other cases in one process, the last ones
   took 5 to 30 times longer (not explained here);
 - three negative controls (the bound lifted).
 
