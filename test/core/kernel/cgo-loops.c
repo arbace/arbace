@@ -17,6 +17,13 @@ static int cross(const int *p, int n) {
   return s * 10 + i - j;
 }
 
+static int strided(int n) {
+  int i, j, s = 0;
+  for (i = 0, j = 100; i < n; i += 2, j -= 3)
+    s = s * 3 + i * j;
+  return s + i + j;
+}
+
 /* dependent: j reads the new i */
 static int chained(int n) {
   int i, j, s = 0;
@@ -80,6 +87,6 @@ static int twice_in(int n) {
 int main(void) {
   int a[6] = {1, 2, 3, 4, 5, 6};
   printf("%d %d %d %d\n", cross(a, 6), chained(4), stepped(3), beside(6));
-  printf("%d %d\n", odd(7), twice_in(8));
+  printf("%d %d %d\n", odd(7), twice_in(8), strided(7));
   return 0;
 }

@@ -103,7 +103,8 @@ static int addressed(int k) {
 
 int main(void) {
   printf("%d %d %d %d\n", designated(4), elided(5), strings(1), unions(6));
-  printf("%d %d %d %d\n", anonymous(3), framed(7), order(2), trace);
+  printf("%d %d %d\n", anonymous(3), framed(7), order(2));
+  printf("%d\n", trace); /* 12345: the calls in the list's order */
   printf("%d %d\n", literals(5), addressed(8));
   return 0;
 }
