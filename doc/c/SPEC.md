@@ -514,7 +514,13 @@ aligned); any other (`weak`, `alias`, `unused`) is the declaration's when no `*`
 gcc 15.2 ignores it with a warning (`int (__attribute__((packed)) c);` is aligned as ever), where clang packs the member; after the declarator or before
 the specifiers it packs in both. `vector_size` on a pointer is the pointed-to type's, on an array its element's, on a function its return type's, down to
 the innermost. A pointer keeps its type under `mode`; an array or a function in parentheses under it is an error. A parameter's `mode` and `vector_size` count in its
-function's type in every place (queue 873).
+function's type in every place (queue 873). GNU's type attributes after a `*` (`int *__attribute__((aligned(16))) p`) are the pointer's, as in parentheses there.
+Of several `aligned` in one parenthesis the last counts, of nested parentheses the inner one (gcc 15.2).
+
+**Kept and printed, but ignored by ci without a word:** `aligned`, `mode` and `vector_size` on a bare type name (`sizeof(int __attribute__((mode(DI))))` is 4 in ci, 8 in
+gcc); `aligned` on a nameless bit-field (gcc moves the next member past it); an attribute of the declaration (`weak`, `alias`) after a `*` (`extern int *__attribute__((alias("x"))) p;`)
+or in parentheses that hold a function's parameter list too (`int (__attribute__((alias("g"))) f(void));`): the name stays undefined. ci also accepts two programs gcc refuses:
+an array element aligned past its size, and `mode` on an array outside parentheses.
 
 **Calling conventions** (queue 873). ci has one, the C target's own, x86_64's System V. `ms_abi`, and `preserve_none`, which gcc 15.2 does not know and ignores (ci is the stricter there), are refused by name
 (`by-design`, "the calling convention ms_abi (SPEC §14)") wherever the attribute stands, in the program's forms or its headers', also in a cast or
