@@ -17,6 +17,7 @@
             [arbace.repr.cpp.scope :as sc]
             [arbace.repr.cpp.sema :as sema]
             [arbace.repr.cpp.skim :as skim]
+            [arbace.repr.cpp.stack :as stk]
             [arbace.string :as str]
             [arbace.cpp.nfc :as nfc] [arbace.cpp.uname :as uname])
   (:import [arbace.repr.c.lex Tok CFile]
@@ -243,9 +244,12 @@
     (st! p DEPTH (Long/valueOf d))))
 (defn- unnest! [^P p] (st! p DEPTH (Long/valueOf (dec (long (stv p DEPTH))))))
 (defmacro ^:private nested
-  "body one level deeper (nest!), the level closed however it ends"
+  "body one level deeper (nest!), the level closed however it ends; evaluated, under the red zone (queue 855, after-tag 170:
+  arbace.repr.cpp.stack, so that the evaluator's own limit, about 10,000 evaluated calls a thread, never comes before the
+  bound: nested classes, namespaces, template argument lists, function-pointer parameters, if-statements and braced linkage
+  specifications reached it first, 1,990 to 2,100 deep)"
   [p & body]
-  `(do (nest! ~p) (try ~@body (finally (unnest! ~p)))))
+  `(do (nest! ~p) (try (stk/ensure-sufficient-stack ~@body) (finally (unnest! ~p)))))
 
 (defn- ix ^long [^P p] (aget ^longs (.-ix p) 0))
 (defn- seek! [^P p ^long i] (aset ^longs (.-ix p) 0 i))
@@ -605,8 +609,10 @@
 (defn- strip-restrict [t] (dissoc t :r))
 
 (defn qt*
-  "The text of type `t` around the declarator text `inner`."
+  "The text of type `t` around the declarator text `inner` (under the red zone, queue 855: a function-pointer parameter's type
+  nests as its declarator does)."
   ^String [t ^String inner]
+  (stk/ensure-sufficient-stack
   (let [cv (cvs t)]
     (case (:t t)
       (:b :n :elab :tn :dt :auto :dta :unnamed :tt)
@@ -633,7 +639,7 @@
              (str "auto " inner "(" ps ")" q " -> " (qt* (:r t) ""))
              (qt* (:r t) (str inner "(" ps ")" q))))
       :pk (str (qt* (:of t) inner) "...")
-      (throw (ex-info (str "cpp native: a type " (pr-str t)) {:cpp/parse true})))))
+      (throw (ex-info (str "cpp native: a type " (pr-str t)) {:cpp/parse true}))))))
 
 (defn qt ^String [t] (qt* t ""))
 
@@ -5060,6 +5066,7 @@
   in a function's body) as clang's tree has them: a MemberExpr through the implicit `this`."
   [nodes]
   (letfn [(walk [n]
+            (stk/ensure-sufficient-stack
             (if-not (map? n)
               n
               (let [n (if-let [in (:inner n)] (assoc n :inner (mapv walk in)) n)
@@ -5073,7 +5080,7 @@
                     (-> n (dissoc :referencedDecl :_this)
                         (assoc :kind "MemberExpr" :name nm :isArrow true
                                :inner [{:kind "CXXThisExpr" :implicit true :range r :inner []}])))
-                  :else n))))]
+                  :else n)))))]
     (mapv walk nodes)))
 
 (defn- tok-text-this
