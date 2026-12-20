@@ -1214,7 +1214,7 @@ CX4b (the fix round after CX4, survey "As built: CX4b, CX5a") adds:
   A `#pragma` that clang reads as a loop hint is the directive, not an attribute of the statement.
 - A dependent construction `T(a)` / `T{a}` is `(cpp/construct T a)` / `(cpp/brace T a)`.
 
-### 18.4 The parse's nesting bound (queue 843, 2026-12-20; a decision for the user, built as recommended, not ruled)
+### 18.4 The parse's nesting bound (queue 843, 2026-12-20; the bound the user confirmed, 2026-12-20)
 
 After-tag 69 (829's survey): the native parser (`arbace.repr.cpp.parse`, the round trip's reader and the front end's) recursed
 without a bound. The compiled parse on stage 0 died of Go's stack overflow (the process ended: rc 2, "fatal error: stack
@@ -1223,16 +1223,25 @@ nested parentheses: 0.19 s for 1,000, 2.70 s for 4,000, 17.3 s for 10,000, over 
 threw the evaluator's StackOverflowError near 2,000 parentheses, after 7.9 s.
 
 **The bound.** As repr/c's parse (`arbace.repr.c.parse/*max-nest*`, MAX-NEST) has one:
-- `arbace.repr.cpp.parse/*max-nest*`, **2,000 levels**; `REPR_CPP_MAX_NEST` names another.
+- `arbace.repr.cpp.parse/*max-nest*`, **2,000 levels**; `REPR_CPP_MAX_NEST` names another: decimal digits naming 1 to
+  2^63-1, else the namespace does not load, the refusal `:max-nest` naming the variable (`max-nest-of`, as repr/llvm's; 843's
+  review, L3: `abc` was a NumberFormatException that named nothing, `0` and `-5` refused every file).
 - Each recursion on the input's nesting is one level: a cast-expression (and so each prefix operator and cast), an
   assignment-expression (and so each parenthesis, conditional and assignment), a statement, a braced list, a declarator, a
-  template argument list, a class specifier, a namespace. A parenthesis is therefore two levels (its assignment-expression and its
+  template argument list, a class specifier, a namespace; since 843's review (H1) also a template parameter list (a template
+  template parameter's list in it), a template declaration (each of stacked template headers), a linkage specification (braced or
+  not) and a decline's recovery over a nested group (`skip-rec!`), the four recursions the review found uncounted, whose depth
+  reached the evaluator's StackOverflowError at 100,000. A parenthesis is two levels (its assignment-expression and its
   cast-expression).
 - Past the bound the parse throws a StackOverflowError "repr/cpp: the parse nests beyond *max-nest* (N levels,
   REPR_CPP_MAX_NEST)". It is an Error, as the evaluated parse's own is, so the parser's tentative parses and declines (which catch
   ExceptionInfo) let it through.
 - `arbace.repr.cpp/read-cpp-native` refuses the file by name, `{:refused :nest-limit}`: the round trip's "refused" with that class.
-  Another StackOverflowError (the evaluator's own) stays one.
+  Another StackOverflowError (the evaluator's own, which has no message) stays one. The other callers of the native parse class
+  it by the same function, `arbace.repr.cpp.parse/nest-refusal` (843's review, M1, where each classed it a crash): the dg check's
+  own front end (`arbace.repr.cpp.diag/diagnose`: status `:refused`, "nest-limit: ..."), the tree check
+  (`arbace.repr.cpp.tcheck/compare-file`: `native-refused`) and cppi's code generator (`arbace.cpp.codegen/gen-file`: the refusal
+  `:nest-limit`, gen.refused's class).
 
 **Why 2,000:**
 - *Real inputs need far less.* The deepest the parser reaches on real inputs is **49 levels**: whim++'s `editor.cpp`; then 38 in
@@ -1245,10 +1254,27 @@ threw the evaluator's StackOverflowError near 2,000 parentheses, after 7.9 s.
   `-fbracket-depth` is 256.
 - *It stops the compiled parse before Go's stack does* on every path stage 0 could measure at the base: nested classes died
   between 2,000 and 3,000.
-- *It stops the evaluated parse before the evaluator's own limit* for the two paths of the item: 999 parentheses read and 1,000
-  are refused, where the evaluator stops between 1,500 and 2,000. The evaluated parse's deeper limits on other paths still come
-  first and stay its StackOverflowError: nested blocks and braced lists near 5,000, lambdas from about 670 (between 500 and
-  1,000), namespaces below 2,000.
+- *Evaluated, it is the first limit only on some paths.* 999 parentheses read and 1,000 are refused, where the evaluator stops
+  between 1,500 and 2,000; on other paths the evaluator's StackOverflowError comes first, a catchable crash, each caller classing
+  the file as before (below).
+
+**What the bound promises** (843's review, M2; measured on the VM's stage 0 at the default bound, 1,990 and 2,100 deep, the
+review's w/deflt-tip.log, w/where.log, and .tmp/843b/logs/deflt.log for the four paths H1 added):
+- *Compiled* (the gate's executables): every path stops at the bound before Go's stack, the 1 GB that ended the process; nested
+  classes, the first to die at the base, died between 2,000 and 3,000. The tip's compiled parse at 2,000 on each path is owed to
+  the main host.
+- *Evaluated, refused by name past the bound* (the parse reaches the bound before the evaluator's limit, the converter not
+  reached): parentheses, prefix operators, lambdas, enum values, lambda parameters, template template parameter lists, template
+  headers, linkage specifications without braces, a decline's recovery over parentheses or braces.
+- *Evaluated, the parse overflows the evaluator below the bound* (its StackOverflowError, no message): nested classes and
+  namespaces (1,990 and 2,100), template argument lists (1,990, after 31 s), function-pointer parameter lists
+  (`void f(void (*)(void (*)(...)))`, 1,990), nested if-statements (1,990 and 2,100, after 41-44 s), braced linkage
+  specifications (2,100: `extern "C" {` costs the evaluator more frames a level than the others).
+- *Evaluated, the parse reads below the bound and the converter overflows the evaluator* (`read-cpp-native`'s StackOverflowError,
+  the parse `:ok` in 0.1-0.6 s): blocks, braced lists, conditionals, assignments, prefix operators (1,990), template template
+  parameter lists and linkage specifications, braced or not (1,990).
+- Counting those paths so that the evaluated read refuses them by name too (a weight per kind, as repr/llvm's) is an item of its
+  own, not this one.
 
 **Alternatives:**
 - 4,000, repr/c's. Then the evaluated parse stops by its own StackOverflowError before the bound on parentheses.
@@ -1273,9 +1299,25 @@ nesting at every level. Now:
 **The check** (`arbace.repr.cpp.rtcheck/nest-test`, run with the round trip's negative controls, so by the cpp crop's essential
 gate step's `roundtrip-corpus ... --judge own`):
 - at a bound of 40: 38 prefix operators read and 39 are refused by name; 19 parentheses read and 20 are refused; each other
-  counted path reads 3 deep and is refused 120 deep; a file reads after the refusals;
-- at the bound itself: 300,000 prefix operators and 100,000 parentheses are refused by name within 60 s (2.6-6.7 s on the
-  VM's stage 0, evaluated).
+  counted path reads 3 deep and is refused 120 deep; the four paths of 843's review at their edges (template template parameter
+  lists and template headers 38 read, 39 refused; linkage specifications 40 and 41, without braces 39 and 40; a decline's recovery
+  over parentheses or braces 40 and 41); the parse's refusal a StackOverflowError (an ex-info, which the tentative parses' catches
+  would take for a wrong disambiguation, fails); 300 declines in one file read (a level a decline throws out of is given back: the
+  `nested` macro's `finally`); a file reads after the refusals;
+- at the bound itself: 300,000 prefix operators and 100,000 parentheses are refused by name within 60 s (2.6-6.9 s on the
+  VM's stage 0, evaluated; the late read's future cancelled);
+- 1,990 prefix operators, under the bound: read (compiled) or the evaluator's own StackOverflowError (evaluated), never
+  `:nest-limit` (the review's L2: a mapping of every StackOverflowError to the bound's class fails it);
+- `nest-refusal` on the bound's StackOverflowError, the evaluator's (no message), another message and an Exception with the bound's
+  message; `max-nest-of` on `abc`, `0`, `-5`, the empty string and `2000x` (refused by name) and `40`;
+- the fold guard (`ellipses-between`): folds in parentheses (cpp1z/fold-mangle.C's four, a function template's, a generic
+  lambda's) read with no decline. The round trip's verdicts do not see the guard: with it always off the seven fold files whose
+  forms change (fold-mangle.C's declines 0 to 4) still pass levels 1 and 5, so no essential file would; this check fails (2
+  declines).
+
+`test/cpp/selftest/nest-refusal.sh` (`bin/cppi selftest`, the full tier's cpp-selftest) holds the three other callers to the
+refusal by name under `REPR_CPP_MAX_NEST=40`: 39 prefix operators refused by diag, tcheck and cppi's code generator, 38 read by
+each.
 
 ## 19. Sources
 

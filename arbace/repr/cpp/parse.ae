@@ -204,16 +204,37 @@
 
 ;; queue 843 (after-tag 69; doc/cpp/SPEC.md, "The parse's nesting bound"): as repr/c's parse (arbace.repr.c.parse/*max-nest*), the
 ;; levels of the recursive descent counted where it recurses on the input's nesting (casts and prefix operators, assignment-expressions
-;; and so parentheses, statements, braced lists, declarators, template argument lists, class bodies, namespaces); past *max-nest*
+;; and so parentheses, statements, braced lists, declarators, template argument lists, class bodies, namespaces; since 843's review,
+;; H1, template parameter lists, template declarations, linkage specifications and a decline's recovery, skip-rec!); past *max-nest*
 ;; the parse stops with a StackOverflowError naming the bound (an Error, as the evaluated parse's own, which the parser's tentative
 ;; parses and declines, catching ExceptionInfo, let through), where the compiled parse recursed until Go's 1 GB stack ended the
 ;; process; arbace.repr.cpp/read-cpp-native refuses the file by name (:nest-limit)
+(defn max-nest-of
+  "REPR_CPP_MAX_NEST's value as the bound: decimal digits naming 1 to 2^63-1, else the refusal :max-nest naming the variable
+  (843's review, L3, as repr/llvm's, queue 842's review L2: no NumberFormatException that names nothing, no bound under 1
+  refusing every file)."
+  ^long [^String v]
+  (let [n (when (re-matches #"[0-9]{1,19}" v) (try (Long/parseLong v) (catch NumberFormatException _ nil)))]
+    (if (and n (pos? (long n)))
+      (long n)
+      (throw (ex-info (str "repr/cpp: REPR_CPP_MAX_NEST must be a positive integer (decimal digits, 1 to 2^63-1), not " (pr-str v))
+                      {:cpp/gap :max-nest})))))
+
 (def ^:dynamic *max-nest*
   "The parse's nesting bound in levels (a parenthesis is two: its assignment-expression and its cast-expression), 2,000 unless
-  REPR_CPP_MAX_NEST names another."
-  (if-let [v (System/getenv "REPR_CPP_MAX_NEST")] (Long/parseLong v) 2000))
+  REPR_CPP_MAX_NEST names another (max-nest-of)."
+  (if-let [v (System/getenv "REPR_CPP_MAX_NEST")] (max-nest-of v) 2000))
 
 (def nest-message "repr/cpp: the parse nests beyond *max-nest*")
+
+(defn nest-refusal
+  "843's review, M1: the refusal {:refused :nest-limit :message m} when `t` is the bound's StackOverflowError (nest!'s, its
+  message nest-message's), else nil: another StackOverflowError (the evaluator's own, which has no message) stays one. Each
+  caller of the native parse classes the bound by it: arbace.repr.cpp/read-cpp-native, arbace.repr.cpp.diag/diagnose,
+  arbace.repr.cpp.tcheck/compare-file and arbace.cpp.codegen/gen-file."
+  [^Throwable t]
+  (when (and (instance? StackOverflowError t) (str/starts-with? (str (.getMessage t)) nest-message))
+    {:refused :nest-limit :message (.getMessage t)}))
 
 (defn- nest! [^P p]
   (let [d (inc (long (or (stv p DEPTH) 0)))]
@@ -3438,6 +3459,7 @@
   closer of its level (and before a ; there unless `semis`: a statement's for, if or switch header holds them), an unclosed {
   at the end; true when its closer was consumed."
   [^P p semis]
+  (nested p
   (let [open (ts (cur p))
         close ({"(" ")" "[" "]" "{" "}"} open)
         brace? (= open "{")]
@@ -3453,7 +3475,7 @@
           ;; requires its } there and the declaration goes on)
           (and brace? (= semis :init) (t= t ";")) false
           (or (t= t "(") (t= t "[") (t= t "{")) (do (skip-rec! p (if (= semis :init) true semis)) (recur))
-          :else (do (adv! p) (recur)))))))
+          :else (do (adv! p) (recur))))))))
 
 (defn- skip-statement!
   "The cursor from a statement's first token `b` to after its end: its ; at depth 0, or the } closing a block it opened
@@ -8356,6 +8378,7 @@
 (defn- parse-template-params
   "A template-parameter-list after its < (the > not consumed): [nodes names], each parameter declared."
   [^P p]
+  (nested p
   (if (is? p ">")
     [[] []]
     (loop [ns [] names [] nreq nil]
@@ -8627,7 +8650,7 @@
                         (let [i (first (filter #(main-tok? p %) [(long (or (:_b n) -1))]))]
                           (when (and i (>= (long i) 0))
                             (soft-diag! p (long i) (str "parameter pack '" (or (:name n) "") "' must be at the end of the template parameter list"))))))))
-                [(with-meta ns {:nreq (or nreq (count ns))}) names])))))))
+                [(with-meta ns {:nreq (or nreq (count ns))}) names]))))))))
 
 (defn- fold-const
   "An integral constant expression's value (a specialization's template argument), or nil."
@@ -8749,6 +8772,7 @@
   "A template declaration, an explicit specialization or an explicit instantiation at the cursor (`template`, or
   `extern template`): its nodes. `ob` the outermost header's first token, `depth` this header's place."
   [^P p ctx ^long ob ^long depth]
+  (nested p
   (let [hb (ix p)
         ext (accept! p "extern")]
     ;; (cpp-read, 2026-11-24: [temp.mem]/2, a local class has no member template: GCC's "invalid declaration of member template in
@@ -8997,7 +9021,7 @@
                                        ns)]
                       (when-not (qualified-at? p (long (:_b d)) (long (get-in d [:loc :offset])))
                         (soft-diag! p (long (:_b d)) "too many template-parameter-lists"))))
-                  (if @drop-spec [] ws)))))))))
+                  (if @drop-spec [] ws))))))))))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Namespaces, linkage, using, static_assert, export
@@ -9143,6 +9167,7 @@
       lang)))
 
 (defn- parse-linkage [^P p]
+  (nested p
   (let [b (ix p)]
     (adv! p)
     ;; (h-cpp-read: a string-literal with a ud-suffix is a user-defined-string-literal, not a linkage spec's string-literal
@@ -9177,7 +9202,7 @@
                           (soft-diag! p j (str "invalid use of '" (.-s t) "' in linkage specification"))
                           (recur (inc j) (inc k)))))))
               ns (parse-external-decl p :top)]
-          [(node p "LinkageSpecDecl" b (if (seq ns) (ne (peek ns)) (last-ix p)) {:language lang :inner ns})]))))))
+          [(node p "LinkageSpecDecl" b (if (seq ns) (ne (peek ns)) (last-ix p)) {:language lang :inner ns})])))))))
 
 (defn- dependent-type? [t]
   (case (:t t)
