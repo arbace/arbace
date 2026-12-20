@@ -222,23 +222,26 @@ equal, no judge differs and one judge is `same`.
     tokens plus that lookahead before the bad escape always comes first; closer, either may (853's review, F4: the
     exception first at 1 and 3,001 tokens after a refusal at token 2; the refusal first at 4,001 to 4,101 tokens after one
     at token 8,192, and at 4,091 after one at token 5,002). Inside a summary entry the skip asks for every token up to
-    the entry's closing parenthesis, or since after-tag 186 up to its parenthesis that nests past the bound, before the
+    the entry's closing parenthesis, or since after-tag 186 up to its `(` or `[` that nests past the bound, before the
     parse reads the entry, so a bad escape up to there comes before any refusal in the entry, as at the base (853's
     fix-round review, L1: `^0 = gv: (zork: %bad, `, then `1, ` 3,000 times, then `x: @"a\zz")` gives the escape's
     NumberFormatException, the same text with a good escape `expected a summary value (at "bad")`; with 1,000 more
     parentheses opened after `%bad, ` the skip stops at the 1,001st, 6,000 tokens before the escape, and the refusal
     comes first, where the base gave the exception). With no refusal before it, the exception comes as before.
   - A summary entry's skip (LLParser's `skipModuleSummaryEntry`, which scans to the entry's closing parenthesis before the
-    parse reads it) counts the depth (after-tag 186, queue 860): past `*max-nest*` parentheses it stops and hands the
-    entry to the parse, which nests at least as deep (each `(` a value one level deeper, `[` too) and so gives its
-    refusal, `:nest` at that parenthesis at the latest or its error before it, with no token asked past it. A `gv:` tuple
-    5M parentheses deep (10 MB) is refused by name in 0.04 s, 0.69 GB, 4,097 tokens lexed (853: 50.0 s, 2.79 GB,
-    10,000,009 tokens; 842: 5.8 GB). An entry that closes reads as before at any depth, apart from the escape above: the
-    readings (read-module, read-module-items partial: forms, spans, errors) of the 52 files of llvm/test with a summary
-    entry, whole and cut (40 cuts at random a file and 6 in each summary line; 4,010 readings), are the base's at the
-    bounds of 1,000 and 2, and 3,754 of them at 3. One order changes: an entry that never closes, deeper than the bound,
-    was the end of file's error (`found end of file while parsing summary entry`) and is now the parse's refusal, `:nest`
-    or an error before it (the 256 cuts that differ at a bound of 3, each such; their forms and spans the base's).
+    parse reads it) counts the depth (after-tag 186, queue 860), the open parentheses and the open brackets apart: only a
+    parenthesis ends the entry, both nest in the parse (each `(` or `[` a value one level deeper), and a `]` that closes
+    nothing, the parse's error, takes nothing off. Past `*max-nest*` of the two together it stops and hands the entry to
+    the parse, at least as deep there, which so gives its refusal, `:nest` at that token at the latest or its error before
+    it, with no token asked past it. A `gv:` tuple 5M parentheses deep (10 MB) is refused by name in 0.04 s, 0.69 GB,
+    4,097 tokens lexed (853: 50.0 s, 2.79 GB, 10,000,009 tokens; 842: 5.8 GB), and 5M brackets deep in 0.05 s, 0.69 GB,
+    4,097 tokens (860's review, M1: 55.1 s, 2.77 GB, 10,000,006 tokens while the skip counted parentheses alone). An entry
+    that closes reads as before at any depth, apart from the escape above: the readings (read-module, read-module-items
+    partial: forms, spans, errors) of the 52 files of llvm/test with a summary entry, whole and cut (40 cuts at random a
+    file and 6 in each summary line; 4,010 readings), are the base's at the bounds of 1,000 and 2, and 3,754 of them at 3.
+    One order changes: an entry that never closes, deeper than the bound (parentheses and brackets together), was the end
+    of file's error (`found end of file while parsing summary entry`) and is now the parse's refusal, `:nest` or an error
+    before it (the 256 cuts that differ at a bound of 3, each such; their forms and spans the base's).
   - Memory follows where the depth sits, not the bound alone (853's review, F5): the parse keeps every token it has asked
     for (it looks back and backtracks) and the forms of what it has read, so the bound acts before the rest of the text
     is lexed, not before the text before the deep part. Evaluated, peak RSS under `ulimit -v` 8 GiB, a 32 MB text made
@@ -297,7 +300,11 @@ llvm-essential step:
 - the summary's skip (queue 860): a summary 5,000,000 deep (10 MB) and one 100,000 deep refused by name with under 10,000
   tokens lexed; under a bound of 50, an entry that never closes 50 parentheses deep (its innermost tuple empty) and one of
   60 empty tuples side by side are the end of file's error, one that never closes 51 deep and one that closes 51 deep are
-  refused by name, and an error before 60 parentheses in an entry that closes is that error;
+  refused by name, and an error before 60 parentheses in an entry that closes is that error; with brackets (860's review,
+  M1): 100,000 of them refused by name with under 10,000 tokens lexed, and under the bound of 50, parentheses and brackets
+  by turns 50 deep read when they close and are the end of file's error when they do not, 51 deep they are refused by name,
+  60 empty ranges side by side or a `]` that closes nothing are the end of file's error, and that `]` takes nothing off
+  the depth of the parentheses after it;
 - a bad escape in a summary entry (853's fix-round review, L1): 6,000 tokens after a refusal at the entry's start, the
   escape's exception first (with a good escape, the refusal); after 1,000 more parentheses, the refusal first;
 - type-str's cases and a type 200,000 deep printed within 10 s, its text the expected one;
