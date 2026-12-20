@@ -899,6 +899,11 @@ block holds, its own return type's class), `__builtin_LINE` (the call's source l
 `__builtin__Exit` (musl's `_Exit`), `__builtin_complex` (the complex value of its parts). One is not: `__builtin_has_attribute`
 (gcc answers 1; its second operand is an attribute, which ci's checker does not evaluate): refused. A name has.tsv does not hold
 answers 0 (ci builds or refuses it; test/c/run/has-builtin-agrees.c).
+Since queue 870 (after-tag 202) every library builtin has its prototype (`lib-builtin-fns`: gcc 15.2's builtin-types.def,
+checked against musl 1.2.6's headers): 29 of `builtin-aliases` had none, so their result was an `int` (`__builtin_strnlen`,
+`fwrite`, `index`, `mempcpy`, `strdup`, `atol` and the like) and their arguments were not converted (`__builtin__exit (3.9)`);
+test/c/run/builtin-lib-types.c. `__builtin_printf_unlocked` and `__builtin_fprintf_unlocked` call the program's own function;
+musl defines neither, so a program without one is refused by name, as gcc's link refuses it (`builtin-unlocked`).
 
 **A wide fabs and signbit are bit operations** (queue 840, after-tag 61). `__builtin_fabsl`, `fabsf128`, `fabsf64x` and the
 decimal `fabsd32`, `fabsd64`, `fabsd128`, `fabsd64x` of a long double (x87's 80 bits, `q80`), `_Float128` or decimal operand
