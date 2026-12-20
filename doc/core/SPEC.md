@@ -8511,7 +8511,9 @@ unchanged); arbace.kernel.js's lowering unchanged (§29.1-§29.3).
 - **The judge per run** (J-S2-D8): jsi's verdict (the outcome, the missing column, QuickJS's caller or an async test's last
   line) and the evaluator's equal. A row is:
   - `different` when they differ;
-  - `refused no-unit` when jsi's front end rejects the run's file (a syntax-negative test: nothing runs on either side);
+  - `refused no-unit` when jsi's front end rejects the run's file (a syntax-negative test: nothing runs on either side); since
+    queue 866 only when its test expects that error, else `refused rejected` or `refused unexpected`, which fail the run
+    (§29.17, J-S4-D10);
   - `refused CLASS` when any unit or function of the run was left to jsi's machine (J-S2-D3, as CR11-O23 (a)): never equal;
   - `equal` otherwise.
   - The step count is held as well (797d): a row whose steps are not jsi's fails the run (`   STEPS ID: ...`), so the record is
@@ -9101,16 +9103,22 @@ them, and only the count in the record would have moved.
 **DECISION J-S4-D10: a run without a unit is held to its test's expectation.** *Built: (a), as recommended; not ruled. It
 narrows J-S2-D7 (a), whose alternatives stay the user's.*
 - (a) **`refused no-unit` only when the test expects the rejection: its plan line's negative phase is parse and its type the
-  error's (`expect.tsv`, from jsi's plan, test262's frontmatter); any other run the front end rejects is `refused rejected`,
-  which fails the run. The census prints each cause (the error's message) with its rows; the record's shape and its 42 stay.**
+  error's (`expect.tsv`, from jsi's plan, test262's frontmatter); any other run whose own file the front end rejects is
+  `refused rejected`; and a test262 run whose outcome, the same on both sides, is not the one its plan line says (a harness
+  file or an imported module rejected, a negative test accepted) is `refused unexpected`, where it was `equal`. Both fail the
+  run. The second half holds test262's runs to their own verdict in the judge's awk: J-S2-D8 (b) without its stage 0 judge, for
+  those runs; the review of 866 asked for it (F2). The census prints each cause (the error's message) with its rows; the record's shape and its 42 stay.**
 - (b) The 42 equal: the verdict of each is jsi's and its test's, and no function ran on jsi's machine; but the core decided
   nothing, the count of 995 would read 1,037 without one more program run on it. This is J-S2-D7 (b).
 - (c) The causes in the record, a row each: the record says what the plan and jsi's check record (test/js/check-eval.edn)
   already say.
 - *Recommended: (a).*
 
-Its control (js-run-sample's four `rejected` rows): `var x = ;` run on both sides as a test that expects a SyntaxError at parse
-(`refused no-unit`), that expects nothing, a ReferenceError, or a SyntaxError at run time (each `refused rejected`).
+Its controls (js-run-sample's six `rejected` rows): `var x = ;` run on both sides as a test that expects a SyntaxError at parse
+(`refused no-unit`), that expects nothing, a ReferenceError, or a SyntaxError at run time or at resolution (each `refused
+rejected`); and `var x = 1;` with a harness file that does not parse (`refused unexpected`). Failing first: at 99a4bf570 that
+last run is `equal`, and a judge that takes every phase but run time for parse passes the four controls it had; the resolution
+row fails it. The essential run's 1,037 rows, judged again from its outputs by this rule, are the same byte for byte.
 
 **The shim's twin.** js/hello is a Go js/wasm program run as Node runs one: the shim's driver (go/arbace/jsi/shim) evaluates
 Go's own wasm_exec_node.js, which requires wasm_exec.js, on jsi's page world, and WebAssembly's JavaScript API over wai runs the
@@ -9145,13 +9153,13 @@ judge of the program's eval.
 **Measured** (2026-12-20, this host, stage 0, GOMAXPROCS 4, another heavy job beside part of it): `bin/core-kernel js-run-hosts
 --record`, 11:17:35 to 11:32:53 UTC, rc 0: 11 rows, 11 equal, 0 different, 0 refused, every control ok; js/hello's 2 units on
 the evaluator (88 functions), its eval lowered at run time (1 unit, judged pass, the kernel's). js-run-sample: 17 cases, 22
-controls ok. js-run --essential: 1,037 runs, 995 equal, 0 different, 42 refused no-unit, each row's result and steps as before.
+controls ok (24 since the review). js-run --essential: 1,037 runs, 995 equal, 0 different, 42 refused no-unit, each row's result and steps as before.
 At the shim's new key (96f40338…): `bin/jsi page --check --essential` (page 1 of 1, 9 controls; shim 1 of 1, 3 controls) and
 `bin/jsi shim --check` (45 rows pass, 12 controls held). jsi's key is unchanged, bbf8a301….
 
 The gate step designed in §29.16 takes these inputs too: bin/lib/core/js-shim-build, bin/lib/jsi/shim.bash, go/arbace/jsi/shim.ae,
 go/arbace/jsi/shim, test/wasm/js/hello; its controls three more. Not added.
 
-The main host's runs (owed), on linux-amd64, with §29.16's: `bin/core-kernel js-run-sample` (17 cases, 22 controls),
+The main host's runs (owed), on linux-amd64, with §29.16's: `bin/core-kernel js-run-sample` (17 cases, 24 controls),
 `bin/core-kernel js-run --essential` (the record: 995 equal, 42 refused no-unit), `bin/core-kernel js-run-hosts` (11 equal), and
 `bin/jsi shim --check` at the shim's new key (45 pass, 12 controls held).

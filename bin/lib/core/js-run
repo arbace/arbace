@@ -15,7 +15,9 @@
 # count), the functions jsi's machine ran counted (run-batch's interp-static and interp-dynamic), and a row with any is
 # refused, its class the first one's, never equal; a run whose file jsi's front end rejects has no unit: refused no-unit when
 # its test expects that rejection (its plan line's negative phase parse, its type the error's: W/expect.tsv, queue 866,
-# J-S4-D10), its cause the error, counted by message; else refused rejected, which fails the run. Code made at
+# J-S4-D10), its cause the error, counted by message; else refused rejected, which fails the run. A test262 run whose outcome is
+# not the one its plan line says (a harness file or an imported module rejected, a negative test accepted) is refused
+# unexpected, which fails the run too: both sides alike, yet jsi no oracle for it. Code made at
 # run time (a direct eval's, an indirect eval's, a Function's body, $262.evalScript's) is lowered onto the core then, by corejs's
 # lowering at run time (queue 821, §29.15), and run by the evaluator; that lowering is held to arbace.kernel.js's on every unit
 # lowered ahead (jscore lower-check) and on every unit made at run time (CORE_JS_DUMP's units judged by J-S1's judge after the
@@ -143,6 +145,9 @@ js_run_judge() { # W: W/rows.tsv from W/jsi.out and W/core.out (run-batch's rows
   local w=$1
   [ -f "$w/expect.tsv" ] || : > "$w/expect.tsv"
   awk -F'\t' -v OFS='\t' '
+    function expected(i, o,   w) { # the outcome the plan says of run I: none of an error, completed (as arbace.js.check judges it)
+      w = (ep[i] == "parse") ? "rejected " et[i] : (ep[i] == "runtime") ? "threw " et[i] : (ep[i] == "resolution") ? "unresolved " et[i] : ""
+      return w == "" ? o == "completed" : (o == w || index(o, w ":") == 1) }
     FILENAME ~ /expect.tsv$/ { ep[$1] = $2; et[$1] = $3; next }
     FILENAME ~ /units.tsv$/ && FILENAME !~ /run-units/ { g = ($2 == "sloppy") ? "script" : $2; uid[g "\t" $3] = $1; next }
     FILENAME ~ /units.log$/ { if ($0 ~ /^jsi /) { split($0, a, " "); left[uid[a[3] "\t" a[2]]] = a[4] "/" a[5] } ; next }
@@ -170,6 +175,9 @@ js_run_judge() { # W: W/rows.tsv from W/jsi.out and W/core.out (run-batch's rows
         # nothing to lower: the rejection the test expects (at phase parse, of its type; a failed link is "unresolved") or one it does not
         t = jo[id]; sub(/^rejected /, "", t); sub(/:.*/, "", t)
         r = "refused"; c = (ep[id] == "parse" && et[id] == t) ? "no-unit" : "rejected" }
+      # a test262 run whose outcome on both sides is not the one its test expects (a harness file or an imported module the front
+      # end rejects, a negative test it accepts): jsi is no oracle for it, never equal
+      else if (id ~ /^test262/ && !expected(id, jo[id])) { r = "refused"; c = "unexpected" }
       else if (list != "") { r = "refused"; split(list, l1, ","); split(l1[1], l2, "/"); c = l2[1] }
       else { r = "equal"; c = "-" }
       steps = (js[id] == $4) ? "=" : js[id] "/" $4
@@ -177,11 +185,11 @@ js_run_judge() { # W: W/rows.tsv from W/jsi.out and W/core.out (run-batch's rows
     "$w/expect.tsv" "$w/units.tsv" "$w/units.log" "$w/eval-units.txt" "$w/run-units.tsv" "$w/jsi.out" "$w/core.out" | LC_ALL=C sort > "$w/rows.tsv"
 }
 
-js_run_census() { # W WHICH: the counts of W/rows.tsv on stdout, the classes (a row without a unit by its error's message too) and
+js_run_census() { # W WHICH: the counts of W/rows.tsv on stdout, the classes (a row without a unit or with an unexpected outcome by its message too) and
   # fallbacks under their lines
   awk -F'\t' -v which="$2" '
     { n++; r[$2]++; if ($2 == "refused") c[$3]++; if ($4 > 0 || $5 != "-") fr++
-      if ($3 == "no-unit" || $3 == "rejected") { t = $9; sub(/^rejected /, "", t); w[$3 ", " t]++ }
+      if ($3 == "no-unit" || $3 == "rejected" || $3 == "unexpected") { t = $9; sub(/^rejected /, "", t); w[$3 ", " t]++ }
       if ($5 != "-") { k = split($5, l, ","); delete seen; for (i = 1; i <= k; i++) if (!(l[i] in seen)) { seen[l[i]] = 1; fb[l[i]]++ } }
       if ($6 == "=") se++; ju += $7; cu += $8 }
     END { printf "0\tcore.js run: %d runs (%s): %d equal, %d different, %d refused; steps jsi'"'"'s in %d of %d; jsi %d us, the evaluator %d us summed\n", n, which, r["equal"], r["different"], r["refused"], se, n, ju, cu
@@ -322,8 +330,8 @@ run_js_run() {
   [ $lrc = 0 ] || rc=1
   echo "core.js run: $n runs ($which, $jobs jobs), $(( $(date -u +%s) - t0 )) s"
   awk -F'\t' '$2 == "different" { e = 1 } END { exit e }' "$w/rows.tsv" || rc=1
-  # a run jsi's front end rejects that its test does not expect rejected: nothing ran, so no verdict (queue 866)
-  awk -F'\t' '$3 == "rejected" { print "   FAIL " $1 ": " $9 ", which its test does not expect"; e = 1 } END { exit e }' "$w/rows.tsv" || rc=1
+  # a run whose outcome on both sides its test does not expect, its file rejected or (test262's) any other: no verdict (queue 866)
+  awk -F'\t' '$3 == "rejected" || $3 == "unexpected" { print "   FAIL " $1 ": " $9 ", which its test does not expect"; e = 1 } END { exit e }' "$w/rows.tsv" || rc=1
   # the steps held (queue 797d, M2 of 797's review): every row's step count jsi's, else the run fails (the record is written only
   # after a run that holds them all)
   awk -F'\t' '$6 != "=" { split($6, p, "/"); print "   STEPS " $1 ": jsi " p[1] " steps, the evaluator " p[2] }' "$w/rows.tsv" | head -20
@@ -387,11 +395,16 @@ js_run_one() { # W SUB CASE INDEX [ENV=V...] [-- ARGS...]: CASE's run (a line of
 }
 
 js_run_rejected() { # W: the rule of a run without a unit (queue 866, J-S4-D10), on both sides: one program the front end rejects,
-  # listed as the test that expects it (refused no-unit), as one that expects nothing, another type or the error at run time (each
-  # refused rejected); 1 when a row is classed otherwise
+  # listed as the test that expects it (refused no-unit), as one that expects nothing, another type or the error at run time or at
+  # resolution (each refused rejected), and a program it takes whose harness file it rejects (refused unexpected); 1 when a row is
+  # classed otherwise
   local c=$1/c-rejected rc=0 id phase type want got e
   rm -rf "$c"; mkdir -p "$c"; printf 'var x = ;\nprint("never");\n' > "$c/rejected.js"
   : > "$c/runs.tsv"; : > "$c/expect.tsv"; : > "$c/eval-units.txt"; : > "$c/units.tsv"; : > "$c/run-units.tsv"; : > "$c/want.tsv"
+  # a harness whose file the front end rejects, for a program it takes: nothing of the test runs, on either side
+  mkdir -p "$c/t262/harness"; cp "$t262/harness/assert.js" "$t262/harness/sta.js" "$c/t262/harness/"
+  printf 'function broken( {\n' > "$c/t262/harness/broken.js"; printf 'var x = 1;\n' > "$c/valid.js"
+  printf 'test262:harness\tsloppy\t%s\tbroken.js\n' "$c/valid.js" >> "$c/runs.tsv"; printf 'test262:harness\tunexpected\n' >> "$c/want.tsv"
   while read -r id phase type want; do
     printf '%s\traw\t%s\t-\n' "$id" "$c/rejected.js" >> "$c/runs.tsv"; printf '%s\t%s\n' "$id" "$want" >> "$c/want.tsv"
     [ "$phase" = - ] || printf '%s\t%s\t%s\n' "$id" "$phase" "$type" >> "$c/expect.tsv"
@@ -400,10 +413,11 @@ expected parse SyntaxError no-unit
 expected-nothing - - rejected
 expected-type parse ReferenceError rejected
 expected-phase runtime SyntaxError rejected
+expected-resolution resolution SyntaxError rejected
 REJECTED
   : > "$c/index.tsv"
-  js_run_batch "$exe" "$c/runs.tsv" "$c/jsi.out" "$t262" || return 1
-  js_run_batch "$core" "$c/runs.tsv" "$c/core.out" "$t262" "$c/index.tsv" "$c/units.log" || return 1
+  js_run_batch "$exe" "$c/runs.tsv" "$c/jsi.out" "$c/t262" || return 1
+  js_run_batch "$core" "$c/runs.tsv" "$c/core.out" "$c/t262" "$c/index.tsv" "$c/units.log" || return 1
   touch "$c/units.log"; js_run_judge "$c"
   while IFS=$'\t' read -r id want; do
     got=$(awk -F'\t' -v id="$id" '$1 == id { print $2 " " $3 }' "$c/rows.tsv"); e="refused $want"
@@ -567,6 +581,6 @@ runtime-finally|js_sample_runtime|different:|printed: jsi "21,20,1-2,function|un
 runtime-refused|js_sample_runtime|refused:run-time/core.eval|
 CONTROLS
   js_run_rejected "$w" || rc=1
-  echo "core.js run sample: $(wc -l < "$w/rows.tsv") cases, 22 controls: $([ $rc = 0 ] && echo ok || echo FAIL)"
+  echo "core.js run sample: $(wc -l < "$w/rows.tsv") cases, 24 controls: $([ $rc = 0 ] && echo ok || echo FAIL)"
   return $rc
 }
