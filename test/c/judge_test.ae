@@ -2108,3 +2108,61 @@
     (refused-as (build "i.c" (str "int z (int x) { return __builtin_zeta (x); }\n"
                                   "int main (void) { return __builtin_alpha (1); }\n"))
                 "__builtin_alpha" "main")))
+
+(deftest cdtor-arrays-over-units
+  ;; queue 870 (after-tag 201): the .init_array and .fini_array ci's link makes of several units' constructors and destructors:
+  ;; by priority, then the units in link order, then gcc -O0's order in the unit (gcc 15.2, varasm.cc:8877, final.cc:4290;
+  ;; ld's SORT_BY_INIT_PRIORITY). The order in one unit is run by test/c/run/ctor-dtor-order.c. Both links, as above.
+  (let [w (str (System/getProperty "user.dir") "/.tmp/ci-judge-test-cdtors")
+        h (host/load-host "test/c/host")
+        b #(deref (ns-resolve 'arbace.c.build %))
+        build (fn [& files]
+                (put-files w (apply hash-map files))
+                (let [us (mapv #(run/read-unit h ["-std=gnu23"] w %) (take-nth 2 files))
+                      _ (is (every? #(= :ok (:status %)) us) (pr-str (map :message us)))
+                      ;; as linked with musl, whose start code runs the arrays
+                      a ((b 'link-text) (mapv (b 'unit-fragment) us) :libc-start true)]
+                  (is (= a ((b 'program-text) ((b 'build-program-direct) us :libc-start true))) "the two links differ")
+                  a))
+        ;; the functions an array holds, [name id] each, nil when the program has no such array
+        array (fn [^String text start]
+                (let [cs (map read-string (str/split-lines text))
+                      ix (some (fn [c] (when (and (= 'static (first c)) (= start (last c))) (second c))) cs)
+                      nm (into {} (for [c cs :when (= 'fn (first c))] [(second c) (nth c 2)]))]
+                  (when ix
+                    (vec (for [c cs :when (= 'init (first c))
+                               [st _ [ad g _ _] [fa id]] (filter #(and (seq? %) (= 'st (first %)) (seq? (nth % 2)) (seq? (nth % 3 nil))) (tree-seq coll? seq c))
+                               :when (and (= 'adds ad) (= (list 'g ix) g) (= 'fa fa))]
+                           [(nm id) id])))))
+        names #(map first %)
+        text (build "a.c" (str "__attribute__ ((constructor)) static void s (void) { }\n"
+                               "__attribute__ ((constructor (300), destructor (300))) void a3 (void) { }\n"
+                               "__attribute__ ((constructor (200))) void a2 (void) { }\n"
+                               "__attribute__ ((weak, constructor (250))) void w (void) { }\n"
+                               "__attribute__ ((destructor)) static void e (void) { }\n"
+                               "int main (void) { return 0; }\n")
+                    "b.c" (str "__attribute__ ((constructor)) static void s (void) { }\n"
+                               "__attribute__ ((constructor (200))) void b2 (void) { }\n"
+                               "__attribute__ ((constructor (101))) void b1 (void) { }\n"
+                               "__attribute__ ((constructor (251))) void w (void) { }\n"
+                               "__attribute__ ((destructor (300))) void b3 (void) { }\n"
+                               "void a2 (void);\n"))
+        in (array text "__init_array_start")
+        fin (array text "__fini_array_start")]
+    ;; w twice: each unit's entry names the symbol, b.c's strong definition
+    (is (= ["b1" "a2" "b2" "w" "w" "a3" "s" "s"] (names in)))
+    (is (= 1 (count (set (filter #(= "w" (first %)) in)))))
+    ;; two units' static functions of one name are two
+    (is (= 2 (count (set (filter #(= "s" (first %)) in)))))
+    (is (= ["a3" "b3" "e"] (names fin)))
+    ;; a program of none has no array: musl's bounds stay undefined, at address 0
+    (is (nil? (array (build "c.c" "int main (void) { return 0; }\n") "__fini_array_start")))
+    ;; what a constructor calls counts (queue 854's unimplemented-builtin), static though it is and referred to by nothing
+    (put-files w {"d.c" "__attribute__ ((constructor)) static void c (void) { __builtin_frobnicate (); }\nint main (void) { return 0; }\n"})
+    (let [us [(run/read-unit h ["-std=gnu23"] w "d.c")]
+          msg (fn [f] (try (f) nil (catch arbace.lang.ExceptionInfo x [(:ci/refused (ex-data x)) (.getMessage x)])))
+          want [:builtin "c: the builtin __builtin_frobnicate (not implemented by ci)"]]
+      (is (= want (msg #((b 'link-text) (mapv (b 'unit-fragment) us) :libc-start true))))
+      (is (= want (msg #((b 'build-program-direct) us :libc-start true))))
+      ;; without musl's start code nothing would run the arrays: refused by name
+      (is (= [:no-libc "the constructor c without musl's start code"] ((juxt :class :message) (run/nodes us)))))))

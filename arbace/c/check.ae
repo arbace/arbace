@@ -627,6 +627,56 @@
   [t]
   (assoc t :attr-mode true))
 
+(def cdtors-key
+  "The key of a check's :results under which check-unit leaves the unit's constructors and destructors: [[NAME {:ctor PRIORITY
+  :dtor PRIORITY}] ...], the functions the unit defines, in the order gcc -O0 emits them (note-fn-decl!)." :arbace.c.check/cdtors)
+
+(declare ex int-type?)
+
+(defn- cdtor-priority
+  "The priority a constructor or destructor attribute gives (gcc 15.2's get_priority, c-family/c-attribs.cc:2217): 65535, the
+  default, without an argument or with an invalid one, whose error this gives. A bare identifier is invalid, an enumeration
+  constant too: gcc's parser keeps an attribute's first identifier as a name, (E) in parentheses is the constant."
+  [^String n args am]
+  (if (empty? args)
+    65535
+    (let [a (first args)
+          r (when-not (and (symbol? a) (not (:c/paren (meta a))))
+              (binding [*cx* (assoc *cx* :annotating (atom false))] (ex a)))
+          v (:v r)]
+      (if (and r (integer? v) (int-type? (unq (:t r))) (<= 0 v 65535))
+        (long v)
+        (do (err! (str n " priorities must be integers from 0 to 65535 inclusive")) 65535)))))
+
+(defn- note-fn-decl!
+  "A function declared (queue 870): its constructor and destructor attributes as gcc 15.2 keeps them over its declarations. The
+  flags are merged (c-decl.cc:2901); a priority counts from the first declaration alone, which makes the function's symbol
+  table node: one a redeclaration gives goes with the redeclaration's own node (duplicate_decls, c-decl.cc:3199), so the
+  priority is the default's. :node is the node's place in gcc -O0's output (cgraphunit.cc's output_in_order, by the node's
+  order): made by the first declaration when it gives a priority other than the default (tree.cc's decl_init_priority_insert),
+  by any that names a section (set_decl_section_name), else by the definition (note-fn-def!). Not for a nested function
+  (c-attribs.cc:2285, the attribute ignored)."
+  [^String n m]
+  (when-let [tab (cx :fn-attrs)]
+    (let [as (apply attrs-of m [:c/attrs :c/after-attrs :c/list-attrs :c/decl-end-attrs :c/end-attrs :c/gnu-attrs :c/def-attrs :c/decl-attrs])
+          prio (fn [nm] (when-let [[_ args _ _ _ am] (last (filter #(= nm (first %)) as))] (cdtor-priority nm args am)))
+          c (prio "constructor") d (prio "destructor")
+          {:keys [i fns]} @tab
+          old (get fns n)
+          own (fn [p] (boolean (and p (not= p 65535))))]
+      (swap! tab assoc :i (inc (long i)) :fns
+             (assoc fns n {:def (:def old)
+                           :ctor (if old (or (:ctor old) (when c 65535)) c)
+                           :dtor (if old (or (:dtor old) (when d 65535)) d)
+                           :node (or (:node old)
+                                     (when (or (some #(= "section" (first %)) as) (and (nil? old) (or (own c) (own d)))) i))})))))
+
+(defn- note-fn-def!
+  "A file-scope function defined: its node made when no declaration made it (note-fn-decl!)."
+  [^String n]
+  (when-let [tab (cx :fn-attrs)]
+    (swap! tab (fn [{:keys [i fns]}] {:i (inc (long i)) :fns (update fns n #(assoc % :def true :node (or (:node %) i)))}))))
+
 (defn- vectorize
   "A type whose attributes in `m` hold GNU's vector_size(N): the vector type of N bytes (read and checked,
   out of eval and AOT by design, doc/c/SPEC.md §14)."
@@ -2806,6 +2856,7 @@
         e {:kind kind :t t :linkage lk :v (when (and (:constexpr m) (some? init)) (:v init)) :m m :feats (cx :feats)
            :id (Object.) :file-scope (file-scope?) :name n :dalign (when (pos? dal) dal)}]
     (attr-args! m)
+    (when (and fn? (not param) (not (:c/nested m)) (not (and (:auto m) (not (file-scope?))))) (note-fn-decl! n m))
     (when (and fn? (not param) (or (not (:inline m)) (:extern m)) (or (file-scope?) (:extern m)))
       (.add ^HashSet (cx :fn-extdef) n))
     (when (and fn? (not param) (= :i lk) (file-scope?) (not (.containsKey ^HashMap (cx :fn-decl-at) n)))
@@ -3205,8 +3256,8 @@
     (with-scope ;; the parameters' scope (the body's block shares it)
       (let [[named ft] (params-of ps ret)]
         (pop-scope!) ;; the function itself is declared in the enclosing scope
-        (let [fe (record! nm (declare-object! n ft m :fn nil false))]
-          (when (file-scope?) (.add ^HashSet (cx :fn-defined) n))
+        (let [fe (record! nm (declare-object! n ft (if (file-scope?) m (assoc m :c/nested true)) :fn nil false))]
+          (when (file-scope?) (.add ^HashSet (cx :fn-defined) n) (note-fn-def! n))
           (push-scope!)
           (vreset! inline-ext (when (and (:inline m) (= :x (:linkage fe)) (c99?) (not (#{:gnu89} (cx :std)))) n)))
         ;; CS294 (a): an identifier list's parameter no declaration names defaults to int, an error of gcc's since C99 (a
@@ -3552,7 +3603,7 @@
 (defn- new-cx [std opts]
   {:std std :scopes (ArrayList.) :errors (ArrayList.) :annot nil :annotating (atom false)
    :done-units (HashSet.) :defs (IdentityHashMap.) :inline-statics (ArrayList.) :fn-extdef (HashSet.)
-   :used-fns (HashSet.) :fn-defined (HashSet.) :fn-decl-at (HashMap.) :units {} :pack-state (atom {}) :ldouble-size (:ldouble-size opts 16)
+   :fn-attrs (when (:results opts) (atom {:i 0 :fns {}})) :used-fns (HashSet.) :fn-defined (HashSet.) :fn-decl-at (HashMap.) :units {} :pack-state (atom {}) :ldouble-size (:ldouble-size opts 16)
    :unsigned-char (:unsigned-char opts) :pedantic (:pedantic opts) :ext-lines (:ext-lines opts) :sys-dirs (:sys-dirs opts) :base (:base opts)
    :permissive (:permissive opts) :no-implicit-int (:no-implicit-int opts) :no-c2y-compat (:no-c2y-compat opts) :no-c23-compat (:no-c23-compat opts) :exec-charset (:exec-charset opts)})
 
@@ -3562,7 +3613,7 @@
   items when `annotate`)."
   [rd std builtins & {:keys [annotate ldouble-size unsigned-char results pedantic ext-lines sys-dirs base notes no-c2y-compat no-c23-compat exec-charset permissive no-implicit-int compile]}]
   (let [c (assoc (new-cx std {:ldouble-size (or ldouble-size 16) :unsigned-char unsigned-char :pedantic pedantic :ext-lines ext-lines :sys-dirs sys-dirs :base base
-                                      :permissive permissive :no-implicit-int no-implicit-int :no-c2y-compat no-c2y-compat :no-c23-compat no-c23-compat :exec-charset exec-charset})
+                                      :permissive permissive :no-implicit-int no-implicit-int :no-c2y-compat no-c2y-compat :no-c23-compat no-c23-compat :exec-charset exec-charset :results results})
                  :units (into {} (for [[k u] (:units rd)] [(str k) u]))
                  :results (when results (IdentityHashMap.)))
         items (ArrayList.)]
@@ -3594,5 +3645,9 @@
       ;; the lexical pedantic notes (arbace.repr.c.pedantic), errors under -pedantic-errors
       (doseq [[ln msg always] notes]
         (when (or always (not (contains? (or ext-lines #{}) ln))) (.add ^ArrayList (cx :errors) (str ln ": " msg))))
+      (when results
+        (when-let [cs (seq (filter (fn [[_ {:keys [def ctor dtor]}]] (and def (or ctor dtor))) (:fns @(cx :fn-attrs))))]
+          (.put ^IdentityHashMap (cx :results) cdtors-key
+                (vec (for [[n x] (sort-by #(:node (second %)) cs)] [n (select-keys x [:ctor :dtor])])))))
       (cond-> {:errors (vec (cx :errors)) :items (vec items)}
         results (assoc :results (cx :results))))))

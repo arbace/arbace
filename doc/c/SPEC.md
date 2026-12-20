@@ -905,6 +905,26 @@ checked against musl 1.2.6's headers): 29 of `builtin-aliases` had none, so thei
 test/c/run/builtin-lib-types.c. `__builtin_printf_unlocked` and `__builtin_fprintf_unlocked` call the program's own function;
 musl defines neither, so a program without one is refused by name, as gcc's link refuses it (`builtin-unlocked`).
 
+**Constructors and destructors** (queue 870, after-tag 201). The functions a `constructor` or `destructor` attribute names run
+as gcc 15.2 -O0's do on x86-64 with musl. The link (`link-text` and `build-program-direct` alike, `cdtor-arrays!`) makes the
+program's `.init_array` and `.fini_array` as two objects under the names of their bounds (`__init_array_start`,
+`__init_array_end`, and fini's), and musl's own code runs them: `libc_start_init` first to last before `main`, `libc_exit_fini`
+last to first when `exit` runs, after the `atexit` functions and before stdio's flush; `_exit` and `abort` run none. A program
+of neither is the text it was. The arrays' order: by priority, the default (65535, what an attribute without one has) last, as
+ld sorts gcc's `.init_array.PPPPP` (varasm.cc:8877); then the units in link order; then the order gcc -O0 writes the unit's
+functions in (final.cc:4290; cgraphunit.cc's `output_in_order`), which is that of their definitions, but for a function whose
+first declaration gives a priority: its place is that declaration's (tree.cc:5957 makes its node there), and one a declaration
+puts in a section, likewise. A redeclaration adds the attribute (c/c-decl.cc:2901), after the definition too, but a priority it
+gives is lost and the default's (c-decl.cc:3199 drops the node that held it). An entry is the symbol: a weak definition another
+unit's overrides keeps its entry, which then calls the other. An inline definition gcc emits no body of and a nested function
+(c-attribs.cc:2285) are no constructors. A priority that is no integer constant from 0 to 65535 is gcc's error, a bare
+identifier too (`constructor (E)`; `((E))` is the constant). The checker keeps the attributes over a function's declarations
+(`note-fn-decl!`, `cdtors-key`), a fragment holds the unit's (`:cdtors`; the fragments' format 3), and a constructor counts as
+called for the unimplemented builtins above. A program linked without musl (no start code) is refused, class `no-libc`.
+arbace.cpp.run and arbace.rust.run still run their lowered `llvm.global_ctors` by a `_init` of their own, before the array.
+test/c/run/ctor-dtor-order.c, ctor-exit.c and dtor-none-exit.c, and judge_test's `cdtor-arrays-over-units`. The order's two
+quirks are read from gcc's source, not ruled, and owed to the oracle tier's run.
+
 **A wide fabs and signbit are bit operations** (queue 840, after-tag 61). `__builtin_fabsl`, `fabsf128`, `fabsf64x` and the
 decimal `fabsd32`, `fabsd64`, `fabsd128`, `fabsd64x` of a long double (x87's 80 bits, `q80`), `_Float128` or decimal operand
 clear the operand's sign bit, and `__builtin_signbit` and `signbitl` of one read it, on every value as gcc's do (IEEE 754's
@@ -1481,7 +1501,8 @@ CS3 (a): what the reader reads and the printer prints, but ci and cf2g refuse by
 | ~~`_Decimal32/64/128` arithmetic and conversions~~ | in since queue 522 (CR3 (a), the user's decision of 2026-11-22): BID in software (crt's WType Dec), musl's `printf` still prints none |
 | ~~`_Float16`, `_Float128`~~ `__bf16`, `_Float128x` arithmetic | `_Float16` and `_Float128` in since queue 522 (CR3 (a)): binary16 kept in a double, rounded once at loads, stores and conversions; binary128 in software (crt's WType Float), each operation rounded once; `_Float32x` is `double`, `_Float64x` `long double` (x87's extended, below) |
 | `__declspec`, address spaces (`__seg_fs`), `_Nonnull` | other targets' and other compilers' |
-| the `cleanup`, `constructor`, `destructor` attributes | run order outside `main`: deferred to C5's list (a class `deferred` if a corpus file needs one) |
+| ~~the `constructor`, `destructor` attributes~~ | in since queue 870 ("Constructors and destructors", below): ci ignored them without a word |
+| the `cleanup` attribute | run order outside `main`: deferred to C5's list (a class `deferred` if a corpus file needs one) |
 | `#pragma` other than §9.2's | the layer's only |
 
 CS35 (decided 2026-10-28): `__int128` and `_BitInt` beyond 64 bits are in (as 64-bit limbs in `crt`);

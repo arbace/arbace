@@ -3623,8 +3623,9 @@
 
 (def fragment-version
   "The fragments' format: in the prebuilt runtime's key (arbace.c.musl/runtime-key). 2 since queue 854's fix round: an item's
-  [:b NAME], an unimplemented builtin it calls (builtin-ref!)."
-  2)
+  [:b NAME], an unimplemented builtin it calls (builtin-ref!). 3 since queue 870: :cdtors, the unit's constructors and
+  destructors (unit-cdtors)."
+  3)
 
 (defn- ex-of
   "An exception as a fragment records it: [:refused CLASS MESSAGE] for a builder's refusal, else [:error MESSAGE]."
@@ -3739,6 +3740,44 @@
                  "")]
     (list 'mcode (if e (fn-id (global-key e) (:name e)) (fn-id name name)) name hex off ret params)))
 
+;; Constructors and destructors (queue 870): gcc -O0 on x86-64 ELF puts the address of each function it emits with the attribute
+;; into .init_array or .fini_array, .init_array.PPPPP for a priority other than the default 65535 (gcc 15.2,
+;; varasm.cc's default_elf_init_array_asm_out_constructor), and ld lays the numbered sections out by priority, then the plain
+;; one, each in link order. The entry is the symbol: a weak definition another unit's overrides still has its entry, which is
+;; then the other's function. musl's libc_start_init calls the array's functions first to last before main, its exit's
+;; libc_exit_fini the other's last to first after the atexit functions: so ci's link makes the two arrays and musl runs them.
+
+(defn- unit-cdtors
+  "The constructors and destructors unit u's definitions put in the arrays (arbace.c.check's cdtors-key), in gcc -O0's order:
+  [[NAME {:ctor PRIORITY :dtor PRIORITY} ENTRY] ...], but a definition gcc emits no body of (`inl`, inline-only's)."
+  [u inl]
+  (vec (for [[n x] (when-let [^IdentityHashMap m (:results u)] (.get m chk/cdtors-key))
+             :let [e (ex-res-name u n)]
+             :when (and e (not (contains? inl (global-key e))))]
+         [n x e])))
+
+(defn- cdtor-arrays!
+  "The program's .init_array and .fini_array from its constructors and destructors `cs`, [[KEY NAME {:ctor P :dtor P}] ...] in
+  link order: each array's object and init command; nothing for an empty one (musl's bounds are then undefined, address 0).
+  They are made before the functions are, whose references to the bounds are then to them."
+  [cs libc-start]
+  (when (and (seq cs) (not libc-start))
+    (refuse :no-libc "the " (if (:ctor (nth (first cs) 2)) "constructor " "destructor ") (second (first cs)) " without musl's start code"))
+  (doseq [[w start end] [[:ctor "__init_array_start" "__init_array_end"] [:dtor "__fini_array_start" "__fini_array_end"]]]
+    (when-let [xs (seq (sort-by #(get (nth % 2) w) (filter #(get (nth % 2) w) cs)))]
+      (let [size (* 8 (count xs))
+            a (static-idx [:obj start] size 8 false)
+            z (static-idx [:obj end] 8 8 false)]
+        (.add ^ArrayList (:aliases *p*) (list 'alias z a size))
+        (.add ^ArrayList (:inits *p*)
+              (init-cmd nil (map-indexed (fn [i [k nm]] (list 'ei (list 'st "p" (list 'adds (list 'g a) (list 'i i) 8) (list 'fa (fn-id k nm)))))
+                                         xs)))))))
+
+(defn- cdtor-refs
+  "The arrays' references as unimplemented-builtin's candidates: the runtime calls each function."
+  [cs]
+  (for [[k] cs] {:k [:cdtor k] :obj true :refs [[:f k]]}))
+
 (defn unit-fragment
   "A checked unit {:rd :results :std :unsigned-char} built alone: {:fns [[KEY NAME] ...] :sts [SPEC ...] :objs [CANDIDATE ...]
   :fcands [CANDIDATE ...]}, plain data (printed and read back by arbace.c.musl's cache). A key of internal linkage is
@@ -3782,6 +3821,7 @@
                                                                      (build-init-stores t (list 'g (sph l)) (nth f 2) false))]
                                                         (init-cmd fs stores)))))))))
             inl (binding [*u* u] (inline-only (decls) (:std u)))
+            cdtors (binding [*u* u] (mapv (fn [[n x e]] [(global-key e) n x]) (unit-cdtors u inl)))
             fcands (binding [*u* u *cfg* ucfg]
                      (vec (for [d (decls)
                                 :let [e (ex-res (second d))
@@ -3800,7 +3840,8 @@
                      (vec (for [af (file-asm-funcs (:forms u))
                                 :let [e (let [x (.get entries [:self (:name af)])] (when (= :fn (:kind x)) x))]]
                             {:k (if e (global-key e) (:name af)) :weak (:weak af) :item (frag-item #(mcode-cmd af e))})))]
-        {:fns (vec (:fns *p*)) :sts (vec (:sts *p*)) :objs objs :fcands (into fcands acands)}))))
+        (cond-> {:fns (vec (:fns *p*)) :sts (vec (:sts *p*)) :objs objs :fcands (into fcands acands)}
+          (seq cdtors) (assoc :cdtors cdtors))))))
 
 (defn- reached
   "The keys a program reaches (a linker's --gc-sections at link-text's level): from the names `roots` and every candidate of
@@ -3825,6 +3866,8 @@
             c (concat (:objs (frags i)) (:fcands (frags i)))]
       (let [k (rk i (:k c))] (.put by k (conj (or (.get by k) []) [i c]))))
     (doseq [r roots] (reach! r))
+    ;; a pruned library's constructors and destructors too (ld's KEEP of .init_array)
+    (doseq [i (range (count frags)) [k] (:cdtors (frags i))] (reach! (rk i k)))
     (doseq [i (range (count frags)) :when (not (contains? prune i))
             c (concat (:objs (frags i)) (:fcands (frags i)))]
       (reach! (rk i (:k c)))
@@ -3932,7 +3975,8 @@
           tr-items (HashMap.)         ; *link-trace*'s: line -> [frag kind j]
           tr-inits (ArrayList.)       ; [index-in-inits frag :o j]
           kept (when (seq prune) (reached frags prune roots rk))
-          keep? (fn [i c] (or (nil? kept) (not (contains? prune i)) (.contains ^java.util.HashSet kept (rk i (:k c)))))]
+          keep? (fn [i c] (or (nil? kept) (not (contains? prune i)) (.contains ^java.util.HashSet kept (rk i (:k c)))))
+          cdtors (vec (for [i (range (count frags)) [k n x] (:cdtors (frags i))] [(rk i k) n x]))]
       ;; the objects: each external one's defining declaration, allocated first, then their initializers
       (doseq [i (range (count frags)) [j c] (map-indexed vector (:objs (frags i))) :when (keep? i c)]
         (let [k (rk i (:k c)) old (.get defs k) has-init (:init c)]
@@ -3943,6 +3987,7 @@
       (doseq [[k c] defs]
         (when-let [x (:ex c)] (throw-ex x))
         (static-idx [:obj k] (:size c) (:align c) (:ro c)))
+      (cdtor-arrays! cdtors libc-start)
       (doseq [[k c] defs]
         (when (:init c)
           (let [text (replay (:u c) (:item c))]
@@ -3983,7 +4028,8 @@
         (reset! *link-trace* {:items (into {} tr-items) :fmaps (mapv vec fmaps) :smaps (mapv vec smaps)}))
       ;; queue 854's fix round: an unimplemented builtin the program can reach, refused by name (build-program-direct's the same)
       (unimplemented-builtin
-       (concat (for [[k c] defs :when (:item c)]
+       (concat (cdtor-refs cdtors)
+               (for [[k c] defs :when (:item c)]
                  {:k k :obj true :refs (item-refs frags rk (:u c) (:item c))})
                (for [[k c] chosen]
                  {:k k :inline (:inline c)
@@ -4040,6 +4086,7 @@
             (when (map? e)
               (let [k [(:idx u) (:name e)] old (.get ^HashMap (:entries *p*) k)]
                 (when (or (nil? old) (= 'c/defn (first d))) (.put ^HashMap (:entries *p*) k e)))))))
+      (let [cdtors (vec (for [u units [n x e] (binding [*u* u] (unit-cdtors u (nth inl (:idx u))))] [(binding [*u* u] (global-key e)) n x]))]
       ;; the objects: each external one's defining declaration (its complete type), allocated first
       (doseq [u units]
         (binding [*u* u *cfg* (assoc *cfg* :unsigned-char (:unsigned-char u) :no-builtin (:no-builtin u))]
@@ -4059,6 +4106,8 @@
                 ro (let [c (and (contains? (chk/quals t) :const) init)]
                      (if (and (:thread_local (meta (second f))) (not c)) :tls c))]
             (static-idx [:obj k] (max 1 (+ (size-of t) (flex-extra t (when init (nth f 2))))) (obj-align e t) ro))))
+      (cdtor-arrays! cdtors libc-start)
+      (.addAll dcands ^java.util.Collection (vec (cdtor-refs cdtors)))
       (doseq [[k {:keys [e f init def u]}] defs]
         (binding [*u* u *cfg* (assoc *cfg* :unsigned-char (:unsigned-char u) :no-builtin (:no-builtin u))]
           (let [t (:t e)
@@ -4123,7 +4172,7 @@
         (emit! (if libc-start
                  (list 'start (fn-id "__libc_start_main" "__libc_start_main") main)
                  (list 'entry main))))
-      (vec (:out *p*)))))
+      (vec (:out *p*))))))
 
 (defn program-text
   "A node program as text, a command a line (go/arbace/ci's Parse reads it)."
