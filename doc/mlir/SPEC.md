@@ -153,7 +153,7 @@ The custom forms' recursions and the aliases (queue 857, after-tag 166):
 - names/canon, which compares a type through its aliases (a function type's alias checked against its use), charges each list,
   vector and map of the form it expands 1: a chain of N aliases each wrapping the last (`!tK = tuple<!tK-1>`), which overflowed
   at 20,000, nests N + 2 and is refused at the bound.
-- An alias whose value is another alias (`!t2 = !t1`) is followed in a loop (names' resolve-alias, ops/common's), up to
+- An alias whose value is another alias (`!t2 = !t1`) is followed in a loop (names' resolve-alias, ops/common's resolve-type-alias), up to
   `lex/*max-nest*` links; past that, the refusal by name "L:C: an alias chain of more than MAX-NEST (M) links (!NAME)", ex-data
   `{:mlir/refused :alias-chain :links N :max-nest M :at P :line L :col C}`. The chain stopped at 64 links before, silently, so
   that a valid text of 128 such links had a wrong error ("use of value '%0' expects different type than prior uses: '!t0' vs
