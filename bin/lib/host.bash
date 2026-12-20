@@ -34,7 +34,7 @@ arbace_host_exe() {
   [ -n "$seed" ] && case $seed in /*) ;; *) seed=$root/$seed ;; esac
   [ -n "$seed" ] && [ -f "$seed.sha256" ] && pin=$seed.sha256
   [ -n "${ARBACE_SEED_PIN:-}" ] && case $ARBACE_SEED_PIN in /*) pin=$ARBACE_SEED_PIN ;; *) pin=$root/$ARBACE_SEED_PIN ;; esac
-  want=$([ -f "$pin" ] && awk '!/^#/ && NF {print $1; exit}' "$pin")
+  want=$([ -f "$pin" ] && grep -v '^#' "$pin" | awk 'NF {print $1; exit}')
   have=$([ -f "$root/target/seed/seed.sha256" ] && cat "$root/target/seed/seed.sha256")
   # GTS82 (a), review 001's fixes: in a linked worktree (git's common dir another checkout's .git) the
   # stage 0 is the one bin/seed --kept accepts (the gate's identity: the whole pins line), its own, else the
