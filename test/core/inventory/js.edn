@@ -1,0 +1,404 @@
+;; CR0.4's JavaScript inventory (doc/core/PLAN.md §2.3). Read by test/core/inventory.ae; the format is its docstring's.
+;;
+;; Nine levels, all from the crop's own sources. The crop's code is in go/arbace/js (the front end, lower, the IR's table, the
+;; machine rt), go/arbace/jsi holding only the drivers (jsi's verbs: run.ae, lower.ae) and js2g.ae the AOT's driver; the AOT
+;; (go/arbace/js/aot) compiles the same IR the machine runs, so it adds no level.
+;;  - :forms, the ESTree-like node kinds (doc/js/SPEC.md §2): the producer's dispatch, the front end's dumper (go/arbace/js/dump.ae's
+;;    node, its switch on the node's type: every kind a parse can write), plus the Program it writes outside that switch. The printer
+;;    (arbace/repr/js/print.ae) reads the sub-nodes (SwitchCase, CatchClause, the specifiers) positionally, so its cases are not exact.
+;;  - :typescript, TypeScript's node kinds (§9.2) from the dumper's tsNode: every one :front, since the strip (§9.5) erases the types
+;;    and lowers enums, namespaces, parameter properties and legacy decorators into JavaScript before lower sees the unit.
+;;  - :ir, the js dialect (§11.2): the op table go/arbace/js/ir/table.ae (each op's (lit _ :Name ...)), which test/js/dialect.edn
+;;    prints and rt/nodes.ae's node table consumes one to one. test/js/inventory.edn classified the same ops in a vocabulary of its
+;;    own (managed.*, control.*, cell.*, env.*); this level restates it in candidates.edn's.
+;;  - :operators, js.binary's operators as the machine decides them (rt/ops_oper.ae's const block): ==, === and + differ in kind.
+;;  - :completions, the machine's completion kinds (rt/machine.ae's Ctl): the channel abrupt completions take (§11.4.2).
+;;  - :values, the language types (rt/value.ae's Type, ECMA-262 §6.1).
+;;  - :object-protocol, the essential internal methods (§6.1.7.2, Tables 4 and 5): rt/object.ae's Object, Callable and Constructor
+;;    interfaces, an explicit list (the interface's method specs are lists headed by their own names: no extractor shape takes them).
+;;  - :jobs, the job kinds of the agent's queue (rt/jobs.ae): the event loop's unit of work.
+;;  - :intrinsics, a realm's intrinsic objects (rt/intrinsics.ae's Intrinsic, ECMA-262 §6.1.7.4): the meta-object protocol (Object,
+;;    Reflect, Proxy, Symbol), functions and generators, promises, the byte arrays and Atomics :core; the rest :library.
+;; Not levels: WGSL (arbace/repr/js/wgsl.ae, go/arbace/js/wgsl): read and printed, never executed (JSS67 (a)); a shader is a string
+;; the program hands to the host's GPUDevice, run by the GPU, so its semantics are no core's until a crop executes it (then
+;; conc/kernel's). The host's APIs (go/arbace/jsi/host.ae, idl.ae: WebIDL-generated WebGPU and DOM bindings; Bun's layer
+;; go/arbace/js/bun) are :library by nature: calls into the host, their events entering the same job queue.
+;;
+;; How JavaScript lands on the candidates. Property access is obj/send (by name, through the prototype chain, accessors and Proxy
+;; traps run user code), never obj/get (a fixed field: only private names, #x, are fields, brand-checked); the descriptor model
+;; (data and accessor properties, attributes, extensibility, own keys in order) is a proposed obj/property, and the prototype link
+;; a proposed obj/proto (delegation, replaceable at run time). Scopes are static slots and cells (place/*), but with and sloppy
+;; direct eval make some names a run-time lookup through a chain of records: a proposed place/lookup. Generators and async
+;; functions are dc/prompt with dc/suspend and dc/resume; promises' reactions are jobs: a proposed conc/job (one thread, run to
+;; completion, the queue drained when the stack empties); SharedArrayBuffer and Atomics are the only shared memory (conc/atomic,
+;; ECMA-262's memory model, close to C11's). Numbers are IEEE doubles and BigInts by the operands (num/generic), strings UTF-16
+;; code units. The event loop is :concurrency :event-loop and TypeScript's erased types :typing :erased-gradual, the values
+;; D1 added (the user, 2026-12-15; CR0.4 had used :single-thread and :structural).
+
+{:crop :js
+ :levels
+ [{:level :forms
+   :doc "JavaScript's forms: the node kinds jsi's front end writes (go/arbace/js/dump.ae's node), and the Program around them"
+   :universe [{:switch "go/arbace/js/dump.ae" :fn node :on [(.-Type n)]}
+              {:list ["Program"] :reason "Dump writes the Program form itself, outside node's switch on the node's type"}]
+   :entries
+   [["Program" :core [unit/module unit/init] {:linking :executed-imports}
+     "a script or a module (its goal); a script's top level shares the global record, a module's is its own and runs once linked"]
+    ["Identifier" :front "resolved by lower's scope analysis to a slot, a cell, a capture, a global or a lookup by name (the :ir level)"]
+    ["PrivateIdentifier" :front "resolved to the enclosing class's Private Name (js.private-name)"]
+    ["Literal" :core [core/const str/const num/big obj/new] {:state :value :strings :utf-16 :numerics #{:ieee :arbitrary-precision}}
+     "a string (UTF-16 code units), a double, a BigInt, a boolean, null; a regular expression literal makes a new RegExp object each evaluation"]
+    ["ExpressionStatement" :syntax "an expression for its effect; where a script's or eval's completion value is observable, lower adds js.completion"]
+    ["BlockStatement" :core [scf/scope] {:control :structured} "its let, const and class bindings in the TDZ until initialized; captured ones fresh cells"]
+    ["StaticBlock" :core [core/func core/call] "a class's static initializer, run once while the class is defined, this the constructor"]
+    ["ClassBody" :syntax "the elements of a class"]
+    ["ArrayExpression" :core [obj/array-new obj/array-set] {:memory :managed} "holes and spread (the iteration protocol)"]
+    ["ObjectExpression" :core [obj/new obj/property] {:memory :managed} "data properties defined, not assigned; __proto__: sets the prototype"]
+    ["ObjectPattern" :front "destructuring: desugared by lower into property reads (js.get-named, js.object-rest)"]
+    ["ArrayPattern" :front "destructuring: desugared by lower into the iteration protocol (js.get-iterator, js.iterator-step, js.iterator-close)"]
+    ["SequenceExpression" :core [scf/seq] {:evaluation :order-specified}]
+    ["EmptyStatement" :syntax]
+    ["DebuggerStatement" :core [core/hint] "a breakpoint when a debugger is attached; jsi has none"]
+    ["ThisExpression" :core [place/get] {:state :place-read}
+     "this is bound by the call, not the definition (OrdinaryCallBindThis: the receiver of a member call, undefined or the global object in a plain call), lexical in an arrow; a derived constructor's this is in the TDZ until super()"]
+    ["Super" :front "super.x and super(...) resolved against the method's home object (js.super-*)"]
+    ["ReturnStatement" :core [core/return]]
+    ["BreakStatement" :core [scf/break] {:control :structured} "of a loop, a switch or any labelled statement"]
+    ["ContinueStatement" :core [scf/continue] {:control :structured}]
+    ["YieldExpression" :core [dc/suspend dc/resume] {:control :generators} "yield* delegates to an inner iterator, forwarding next, throw and return"]
+    ["WithStatement" :core [scf/scope place/lookup] {:dispatch :by-name}
+     "sloppy mode only: the object's properties become bindings looked up by name at run time (and @@unscopables excluded)"]
+    ["LabeledStatement" :core [scf/block] {:control :structured}]
+    ["WhileStatement" :core [scf/loop] {:control :structured}]
+    ["DoWhileStatement" :core [scf/loop] {:control :structured}]
+    ["AssignmentPattern" :front "a default value: js.default, run when the value is undefined"]
+    ["TaggedTemplateExpression" :core [core/call-indirect core/const] "the tag called with the template object, one per site and realm (frozen, cached)"]
+    ["ImportAttribute" :core [unit/import] {:linking :executed-imports} "with { type: \"json\" }: the import's module type"]
+    ["MetaProperty" :core [place/get] "new.target (the constructor new was applied to, a hidden parameter) and import.meta (the module's object)"]
+    ["ExportSpecifier" :core [unit/export] {:linking :executed-imports} "an export by name: the binding itself is shared (a live binding), not its value"]
+    ["ImportSpecifier" :core [unit/import] {:linking :executed-imports} "a live binding of the exporter's; reading it before the exporter's body ran is a TDZ error"]
+    ["ImportDefaultSpecifier" :core [unit/import] {:linking :executed-imports}]
+    ["ImportNamespaceSpecifier" :core [unit/import obj/new] {:linking :executed-imports} "the module namespace object, an exotic object whose properties are the live exports"]
+    ["IfStatement" :core [scf/if] {:control :structured} "truthiness: false, 0, -0, NaN, 0n, \"\", null, undefined (and document.all) are false"]
+    ["SwitchStatement" :core [scf/switch obj/equal] {:control :structured} "the cases compared in order by ===, the default wherever it stands; fall-through"]
+    ["SwitchCase" :syntax "a clause of its SwitchStatement"]
+    ["ThrowStatement" :core [dc/throw] {:control :exceptions} "any value may be thrown"]
+    ["SpreadElement" :core [core/varargs core/call-indirect] "in a call or an array: the iteration protocol; in an object: its own enumerable properties copied"]
+    ["RestElement" :core [core/params core/varargs] "a rest parameter; in a pattern, desugared by lower (js.iterator-rest, js.object-rest)"]
+    ["AwaitExpression" :core [dc/suspend conc/job] {:control :generators :concurrency :event-loop}
+     "the async function suspended; resumed by a promise reaction job"]
+    ["ChainExpression" :core [scf/if] "an optional chain: the rest of the chain skipped when ?. meets null or undefined"]
+    ["ParenthesizedExpression" :syntax "kept for the printer (the round trip); no semantics but the assignment target it forbids"]
+    ["ExportDefaultDeclaration" :core [unit/export] {:linking :executed-imports}]
+    ["TryStatement" :core [dc/try dc/finally] {:control #{:exceptions :defer}} "catch takes any value; finally runs on every completion and may override it"]
+    ["CatchClause" :syntax "the handler of its TryStatement"]
+    ["ConditionalExpression" :core [scf/if]]
+    ["ForStatement" :core [scf/loop place/cell] {:control :structured} "a let in the head is copied into a fresh cell each iteration (CreatePerIterationEnvironment)"]
+    ["ForInStatement" :core [scf/loop obj/property obj/proto] {:dispatch :by-name}
+     "the enumerable string keys of the object and its prototypes, each once, those deleted before their visit skipped"]
+    ["ForOfStatement" :core [scf/loop core/call-indirect dc/finally] {:dispatch :by-name}
+     "the iteration protocol (@@iterator, next), the iterator closed (return) on an abrupt exit; for await suspends at each step"]
+    ["FunctionDeclaration" :core [core/func obj/closure] {:memory :managed}
+     "hoisted: its binding initialized at the scope's entry (the front's instantiation), before any statement; in sloppy blocks Annex B's double binding"]
+    ["FunctionExpression" :core [core/func obj/closure] {:memory :managed} "a named one binds its own name, immutable, in a scope of its own"]
+    ["ArrowFunctionExpression" :core [core/func obj/closure] {:memory :managed} "this, arguments, super and new.target lexical; not a constructor"]
+    ["VariableDeclaration" :core [place/cell place/set dc/finally] {:state :place-write}
+     "var: hoisted to the function, undefined at entry; let and const: in the TDZ until their declaration runs, const read-only; using and await using: disposed at the scope's exit (dc/finally)"]
+    ["VariableDeclarator" :syntax "one binding of its VariableDeclaration"]
+    ["Property" :core [obj/property obj/closure] "a data property defined, or an accessor (get, set), or a method with its home object"]
+    ["MethodDefinition" :core [obj/property obj/closure] "a class's method or accessor on the prototype (or the constructor), non-enumerable"]
+    ["PropertyDefinition" :core [obj/property] "a class field: defined (not assigned) on each instance as the constructor runs, after super() in a derived class"]
+    ["UnaryExpression" :core [num/generic obj/tag obj/property] {:typing :dynamic}
+     "- + ~ ! void (js.unary), typeof (js.typeof: a string tag; an unresolvable name is \"undefined\"), delete (a property, js.delete)"]
+    ["UpdateExpression" :core [place/get place/set num/generic] {:state :place-rmw :numerics #{:ieee :arbitrary-precision}} "not atomic"]
+    ["BinaryExpression" :core [num/generic obj/equal str/concat str/compare obj/is] {:typing :dynamic} "the operators level classifies each"]
+    ["LogicalExpression" :core [scf/if] "&&, || and ?? short-circuit, their value an operand's"]
+    ["AssignmentExpression" :core [place/set obj/send] {:state #{:place-write :place-rmw}}
+     "= to a name, a property (obj/send: setters and Proxy traps run) or a pattern; compound and logical (&&=, ||=, ??=) forms read first"]
+    ["CallExpression" :core [core/call-indirect obj/send] {:dispatch #{:indirect :by-name}}
+     "a member call passes the object as this (dynamic this); a direct eval(...) is core/eval; super(...) constructs the parent"]
+    ["NewExpression" :core [obj/new core/call-indirect] "[[Construct]]: the object made from new.target's prototype, or by the base class in a derived one"]
+    ["MemberExpression" :core [obj/send] {:dispatch :by-name :state :place-read}
+     "[[Get]] by a string or symbol key through the prototype chain; a primitive's methods found on its wrapper's prototype; ?. a short-circuit"]
+    ["TemplateLiteral" :core [str/concat] {:strings :utf-16} "its substitutions converted by ToString (user code may run)"]
+    ["TemplateElement" :core [str/const] {:strings :utf-16} "cooked and raw texts"]
+    ["ClassDeclaration" :core [obj/class obj/closure obj/proto] {:memory :managed}
+     "a constructor function, its prototype object and the heritage's chain; desugared by lower into js.class ops; strict, in the TDZ until defined"]
+    ["ClassExpression" :core [obj/class obj/closure obj/proto] {:memory :managed}]
+    ["ImportExpression" :core [unit/import unit/init conc/job] {:linking :executed-imports} "import(): the module loaded, linked and run, a promise of its namespace"]
+    ["ImportDeclaration" :core [unit/import] {:linking :executed-imports}
+     "static: the module graph linked before any body runs, then the bodies in post-order, each once (top-level await suspends a body)"]
+    ["ExportNamedDeclaration" :core [unit/export] {:linking :executed-imports}]
+    ["ExportAllDeclaration" :core [unit/export] {:linking :executed-imports} "export * re-exports every name but default; ambiguous names are dropped"]]}
+
+  {:level :typescript
+   :doc "TypeScript's node kinds (doc/js/SPEC.md §9.2): the dumper's tsNode; every one stripped or lowered to JavaScript before lower (§9.5)"
+   :universe {:switch "go/arbace/js/dumpts.ae" :fn tsNode :on [(.-Type n)]}
+   :entries
+   [[#"TS(Any|Unknown|String|Number|BigInt|Symbol|Boolean|Undefined|Never|Object|Void|Intrinsic)Keyword|TSThisType|TSJSDoc(All|Nullable|NonNullable)Type"
+     :front {:typing :erased-gradual} "the primitive and special types: erased"]
+    [#"TS(Array|Optional|Rest|Parenthesized|Infer|Literal|Indexed(Access)?|Tuple|Union|Intersection|Function|Constructor|Mapped|Conditional|Import|TemplateLiteral)Type|TSTypeLiteral|TSTypeReference|TSTypeQuery|TSTypeOperator|TSTypePredicate|TSNamedTupleMember|TSQualifiedName"
+     :front {:typing :erased-gradual} "the type expressions: structural types, erased"]
+    [#"TSType(Annotation|Parameter|ParameterDeclaration|ParameterInstantiation)|TSInterface(Declaration|Body|Heritage)|TSClassImplements|TSHeritageClause|TSTypeAliasDeclaration"
+     :front {:typing :erased-gradual} "annotations, generics and type declarations: erased"]
+    [#"TS(CallSignature|ConstructSignature|Property|Method)Signature|TSCallSignatureDeclaration|TSConstructSignatureDeclaration|TSIndexSignature"
+     :front {:typing :erased-gradual} "an interface's or a type literal's members: erased"]
+    [#"TS(As|Satisfies|NonNull|Instantiation)Expression|TSTypeAssertion" :front "assertions: removed, the expression kept (parenthesized where its head would read otherwise)"]
+    [#"TSEnum(Declaration|Body|Member)" :front "lowered by the strip to an object filled by a function (numeric members with their reverse mapping), const enum as esbuild's"]
+    [#"TSModuleDeclaration|TSModuleBlock" :front "a namespace with values lowered to an object filled by a function; one with none removed"]
+    ["TSParameterProperty" :front "lowered to a field and an assignment in the constructor, after super()"]
+    ["Decorator" :front "legacy decorators lowered to tslib's __decorate calls after the class"]
+    [#"TSImportEqualsDeclaration|TSExternalModuleReference|TSExportAssignment" :front "import x = require(...) and export =: lowered to CommonJS's require and module.exports"]
+    ["TSNamespaceExportDeclaration" :front "export as namespace: a declaration file's, removed"]
+    [#"TSDeclareFunction|TSEmptyBodyFunctionExpression" :front "overloads and declare'd functions: removed"]
+    [#"TSAbstract(Method|Property)Definition|TSAbstractAccessorProperty" :front "abstract members: removed"]
+    ["AccessorProperty" :front "an auto-accessor (accessor x): the strip rejects it (a StripError), JS1 does not read it"]
+    ["Import" :front "the import keyword of an import type or an import call with type arguments: import<T>(\"m\") becomes import(\"m\")"]]}
+
+  {:level :ir
+   :doc "jsi's IR, the js dialect (doc/js/SPEC.md §11.2): the op table go/arbace/js/ir/table.ae; rt/nodes.ae gives each its case"
+   :universe {:fields ["go/arbace/js/ir/table.ae"] :lit _ :key :Name}
+   :entries
+   [;; constants
+    ["js.const" :core [core/const] {:state :value} "a number (a double), a string (UTF-16 code units), a boolean, undefined, null, a BigInt"]
+    ["js.regexp" :core [obj/new] {:memory :managed} "a new RegExp object each evaluation"]
+    ["js.template-object" :core [core/const obj/new] {:state :value} "one frozen object per site and realm ([[TemplateMap]])"]
+    ["js.concat" :core [str/concat] {:strings :utf-16 :state :value}]
+    ;; static bindings: frame slots and cells
+    [#"js\.(get-local|get-cell|get-captured)" :core [place/get] {:state :place-read}
+     "a slot, a captured binding's cell, or the closure's cell; :tdz: a ReferenceError on the hole (the TDZ of let, const and class)"]
+    [#"js\.(set-local|set-cell|set-captured)" :core [place/set] {:state :place-write}
+     "the same places written; :const: a TypeError; :bind-this: a derived constructor's this bound once"]
+    [#"js\.init-(local|cell)" :core [place/set] {:state :place-write} "InitializeBinding: the hole replaced, the TDZ over"]
+    ["js.new-cell" :core [place/cell] {:state :place-write} "a captured binding's fresh cell, holding the hole"]
+    ;; dynamic bindings
+    ["js.global-declare" :core [unit/var place/cell] {:linking :late-bound}
+     "GlobalDeclarationInstantiation: a script's var and function names become properties of the global object, let and const the global declarative record; the conflicts checked first (a SyntaxError) and all scripts share them"]
+    [#"js\.global-(get|set|init)" :core [unit/var place/get place/set] {:linking :late-bound :dispatch :by-name}
+     "a global binding: the declarative record's, else a property of the global object (a getter may run); an unresolvable get is a ReferenceError, an unresolvable sloppy set creates a property"]
+    ["js.global-typeof" :core [unit/var obj/tag] {:linking :late-bound} "typeof of a global name: \"undefined\" when unresolvable, no ReferenceError"]
+    ["js.scope-record" :core [scf/scope place/lookup] {:dispatch :by-name} "a declarative environment record around a region: a scope a direct eval may extend with var"]
+    ["js.with" :core [scf/scope place/lookup] {:dispatch :by-name} "an object environment record around a region: the object's properties are bindings"]
+    [#"js\.name-(get|set|init|typeof|delete|callee|ref)" :core [place/lookup] {:dispatch :by-name}
+     "a binding resolved at run time through the records (with, an eval's scope, the global); name-callee gives the with-object as this; name-ref holds a Reference for a later get or set"]
+    [#"js\.ref-(get|set)" :core [place/lookup] {:dispatch :by-name} "a Reference's get or set, after its operands' evaluation (the order ECMA-262 fixes)"]
+    ["js.var-set" :core [place/lookup] {:dispatch :by-name} "B.3.2.1's copy of a block function into its var binding"]
+    ["js.eval-declare" :core [place/lookup core/eval] {:linking :run-time-code} "EvalDeclarationInstantiation: a sloppy direct eval's var and function declarations added to the caller's variable environment"]
+    ["js.annexb-set" :core [place/set] {:state :place-write} "Annex B.3.2.2 and B.3.2.3: a block function's value copied into the var binding of the same name"]
+    ;; operators
+    ["js.binary" :core [num/generic obj/equal str/concat str/compare obj/is obj/send] {:typing :dynamic}
+     "every binary operator but the short-circuit ones; the operators level classifies each"]
+    ["js.unary" :core [num/generic num/int] {:typing :dynamic :numerics #{:ieee :arbitrary-precision :wrap}}
+     "- + ~ ! void: + is ToNumber (a TypeError on a BigInt), ~ ToInt32 then the complement for a Number, ! truthiness"]
+    ["js.typeof" :core [obj/tag] {:typing :dynamic} "a string: undefined, object (null too), boolean, number, bigint, string, symbol, function"]
+    ["js.to-numeric" :core [num/conv obj/send] {:typing :dynamic} "ToNumeric: ToPrimitive (@@toPrimitive, valueOf, toString: user code), then a Number or a BigInt"]
+    [#"js\.(inc|dec)" :core [num/generic] {:numerics #{:ieee :arbitrary-precision}} "a Number's or a BigInt's increment, after js.to-numeric"]
+    ["js.to-property-key" :core [num/conv obj/send] {:typing :dynamic} "ToPropertyKey: ToPrimitive then a string or a symbol"]
+    ["js.to-string" :core [num/conv obj/send] {:strings :utf-16} "ToString of a template's substitution: a symbol throws"]
+    ["js.require-object-coercible" :core [obj/is dc/throw] "a TypeError on undefined and null"]
+    ;; short-circuit and choice
+    [#"js\.(and|or|coalesce|cond|default|optional)" :core [scf/if] {:control :structured}
+     "a region run or not: truthiness (and, or, cond), nullishness (coalesce, optional), undefined (default: parameters' and patterns' defaults)"]
+    ;; properties
+    [#"js\.get(-named)?" :core [obj/send] {:dispatch :by-name :state :place-read}
+     "[[Get]]: the own property, else up the prototype chain; a getter called with the receiver; a Proxy's get trap; a primitive's wrapper prototype"]
+    [#"js\.set(-named)?" :core [obj/send] {:dispatch :by-name :state :place-write}
+     "[[Set]]: a setter on the chain called, a read-only one refused (a TypeError in strict code), else an own data property created or written"]
+    [#"js\.delete(-named)?" :core [obj/property] {:state :place-write} "[[Delete]]: false (a TypeError in strict code) for a non-configurable property"]
+    ["js.super-base" :core [obj/proto] "the home object's prototype: super's base, read when the reference is evaluated"]
+    [#"js\.super-(get|set)(-named)?" :core [obj/send obj/proto] {:dispatch :by-name} "a lookup starting at the home object's prototype, this the receiver"]
+    ;; literals
+    ["js.object" :core [obj/new] {:memory :managed} "an ordinary object, %Object.prototype% its prototype"]
+    ["js.define-field" :core [obj/property] {:state :place-write} "CreateDataPropertyOrThrow: defined, never through a setter"]
+    ["js.define-method" :core [obj/property obj/closure] "a method or an accessor defined, its enumerability the literal's (true) or the class's (false)"]
+    ["js.set-prototype" :core [obj/proto] "a literal's __proto__: value"]
+    ["js.copy-data-properties" :core [obj/property obj/send] "spread in an object literal: the own enumerable properties, in key order, read by [[Get]]"]
+    ["js.object-rest" :core [obj/new obj/property obj/send] "a pattern's rest: the remaining own enumerable properties"]
+    ["js.array" :core [obj/array-new] {:memory :managed} "an Array exotic object: its length tracks its greatest index"]
+    ["js.array-append" :core [obj/array-set] {:state :place-write}]
+    ["js.array-spread" :core [core/call-indirect obj/array-set] "the iteration protocol"]
+    ["js.array-hole" :core [obj/array-set] "a hole: the length advanced, no property defined"]
+    ;; iteration
+    ["js.get-iterator" :core [obj/send core/call-indirect] {:dispatch :by-name}
+     "@@iterator (or @@asyncIterator, else an async-from-sync wrapper) called, the record (iterator, next) kept in a slot"]
+    ["js.iterator-step" :core [core/call-indirect obj/send] {:dispatch :by-name} "next() called, its result's done and value read"]
+    ["js.iterator-rest" :core [obj/array-new core/call-indirect] "the remaining values into an array"]
+    ["js.iterator-close" :core [core/call-indirect] "return() called, its result checked to be an object"]
+    ["js.iterator-guard" :core [dc/finally core/call-indirect] {:control :defer} "the iterator closed when its region completes abruptly, the original completion kept"]
+    ;; control
+    ["js.if" :core [scf/if] {:control :structured}]
+    ["js.loop" :core [scf/loop place/cell] {:control :structured} "while, do-while, for; :per-iteration copies the head's captured let cells each iteration"]
+    ["js.for-in" :core [scf/loop obj/property obj/proto] {:control :structured} "EnumerateObjectProperties: own then inherited enumerable string keys"]
+    ["js.for-of" :core [scf/loop core/call-indirect dc/finally] {:control #{:structured :defer}} "its step region, the iterator closed on an abrupt exit"]
+    ["js.switch" :core [scf/switch obj/equal] {:control :structured} "the tests by === in order; fall-through"]
+    ["js.label" :core [scf/block] {:control :structured}]
+    ["js.break" :core [scf/break] {:control :structured}]
+    ["js.continue" :core [scf/continue] {:control :structured}]
+    ["js.block" :core [scf/scope place/cell] {:control :structured} "a block's lexical slots set to the hole, its captured bindings fresh cells"]
+    ["js.try" :core [dc/try dc/finally] {:control #{:exceptions :defer}}
+     "regions body, catch (any thrown value) and finally (on every completion, an abrupt one replacing the pending)"]
+    ["js.dispose-scope" :core [dc/finally] {:control :defer}
+     "explicit resource management: the using declarations' resources disposed in reverse at the scope's exit, errors gathered into a SuppressedError; await using suspends"]
+    ["js.using" :core [obj/send dc/finally] {:control :defer} "a resource added to its scope: @@dispose (or @@asyncDispose) read now, called at the exit"]
+    ["js.throw" :core [dc/throw] {:control :exceptions}]
+    ["js.throw-error" :core [obj/new dc/throw] {:control :exceptions} "an error lower places (an early error at run time, a TDZ fault): a new error object of a constructor, thrown"]
+    ["js.return" :core [core/return]]
+    ["js.derived-return" :core [core/return obj/is dc/throw] "a derived constructor's return: an object, or undefined and this initialized, else a TypeError"]
+    ["js.result" :syntax "a value region's yield (scf.yield's role): the machine's own, no step of JavaScript"]
+    ["js.completion" :core [place/set] {:state :place-write} "a statement's value made a script's or eval's completion value (UpdateEmpty)"]
+    ["js.debugger" :core [core/hint]]
+    ;; functions
+    ["js.func" :core [core/func] "a function of the unit: its kind (normal, arrow, method, generator, async...), its strictness, its this mode, its frame's slots"]
+    ["js.closure" :core [obj/closure] {:memory :managed} "a function object: its cells captured, its prototype property made when it is a constructor"]
+    ["js.method" :core [obj/closure] {:memory :managed} "a closure with a home object (for super)"]
+    ["js.set-function-name" :core [obj/property] "SetFunctionName: an anonymous function's name property, from a computed key"]
+    ["js.call" :core [core/call-indirect core/tail-call] {:dispatch :indirect :control :tail-calls}
+     "[[Call]] with an explicit this (the receiver of a member call); :tail: a strict-mode call in tail position replaces the frame (ES2015's proper tail calls, which jsi keeps)"]
+    ["js.new" :core [obj/new core/call-indirect] "[[Construct]] with new.target"]
+    ["js.super-constructor" :core [obj/proto] "GetSuperConstructor: the active function's prototype, before the arguments"]
+    ["js.super-call" :core [obj/new core/call-indirect] "super(...): the parent constructs this, then the fields are initialized"]
+    ["js.init-fields" :core [core/call-indirect obj/property] "the class's field initializer run on the new this"]
+    [#"js\.(this|new-target|callee)" :core [place/get] {:state :place-read} "the frame's this (bound by the call; lexical in an arrow), new.target, the active function"]
+    ["js.arguments" :core [obj/new place/ref] {:memory :managed} "the arguments object; a sloppy simple function's is mapped: its elements alias the parameters' places"]
+    ["js.param" :core [core/params] "a parameter's value: missing ones undefined, extra ones only in arguments"]
+    ["js.rest" :core [core/params core/varargs obj/array-new] "a rest parameter's array"]
+    ["js.eval" :core [core/eval core/call-indirect] {:linking :run-time-code}
+     "a call that is a direct eval when the callee is %eval%: the code lowered and run in the caller's scope (its strictness, this, the enclosing classes' private names), else a call"]
+    ["js.class" :core [obj/class obj/closure] {:memory :managed} "the constructor and its prototype object (two results)"]
+    ["js.class-extends" :core [obj/class obj/proto] "a derived class: the heritage checked to be a constructor or null, the two prototype chains set"]
+    ["js.class-fields" :core [obj/closure obj/property] "the instance fields' initializer attached to the constructor"]
+    ;; private names
+    ["js.private-name" :core [obj/new] "a new Private Name: a unique key, each evaluation of a class body its own"]
+    [#"js\.private-(get|set)" :core [obj/get obj/set obj/is] {:state #{:place-read :place-write}}
+     "PrivateGet and PrivateSet: a field by its Private Name, never on the prototype chain, never trapped by a Proxy; a TypeError when the object lacks it (the brand check)"]
+    ["js.private-in" :core [obj/is] "#x in o: the brand check as a boolean"]
+    [#"js\.private-(field|method|accessor)-add" :core [obj/set obj/is] {:state :place-write} "the brand added to the object as the constructor runs; a TypeError when present already"]
+    ;; modules and suspension
+    ["js.import-call" :core [unit/import unit/init conc/job] {:linking :executed-imports} "import(): a promise of the namespace, the module loaded, linked and evaluated"]
+    ["js.import-meta" :core [unit/module obj/new] "the module's import.meta object, made on first use"]
+    ["js.module-body" :core [unit/init dc/prompt] {:linking :executed-imports}
+     "a module's body, run once after linking, in the graph's post-order; top-level await makes it an async body its importers wait for"]
+    ["js.generator-start" :core [dc/prompt dc/suspend] {:control :generators} "a generator's or async function's entry: its object made, the body suspended before its first step"]
+    ["js.yield" :core [dc/suspend dc/resume] {:control :generators} "its operand out; resumed by next, throw or return (a return a completion that runs the finally blocks)"]
+    ["js.await" :core [dc/suspend conc/job] {:control :generators :concurrency :event-loop} "the operand made a promise; resumed by its reaction job"]
+    ["js.pending" :core [core/trap] {:control :trap} "a construct of a later milestone: the run aborted when reached"]]}
+
+  {:level :operators
+   :doc "js.binary's operators as the machine decides them (go/arbace/js/rt/ops_oper.ae)"
+   :universe {:consts "go/arbace/js/rt/ops_oper.ae" :mentions opAdd}
+   :entries
+   [["opAdd" :core [num/generic str/concat] {:typing :dynamic :strings :utf-16}
+     "ToPrimitive on both (user code), then a string concatenation when either is a string, else Number or BigInt addition (mixing them a TypeError)"]
+    [#"op(Sub|Mul|Div|Rem|Exp)" :core [num/generic] {:numerics #{:ieee :arbitrary-precision}}
+     "IEEE doubles (division by zero Infinity, NaN) or BigInts (division by zero a RangeError, truncating); mixed a TypeError"]
+    [#"op(Shl|Sar|And|Or|Xor)" :core [num/generic num/int] {:numerics #{:wrap :arbitrary-precision}}
+     "a Number converted by ToInt32, the result a 32-bit integer as a double; a BigInt at arbitrary precision"]
+    ["opShr" :core [num/int num/conv] {:numerics :wrap} ">>>: ToUint32, the result unsigned; a TypeError on BigInts"]
+    [#"op(Eq|Ne)" :core [obj/equal num/generic] {:typing :dynamic}
+     "IsLooselyEqual: null == undefined, numbers, strings, BigInts and booleans compared after coercion, an object by ToPrimitive (user code) against a primitive, objects by identity"]
+    [#"op(Seq|Sne)" :core [obj/equal] {:state :value}
+     "IsStrictlyEqual: no coercion; NaN unequal to itself, +0 equal to -0, objects by identity, strings by code units (SameValue and SameValueZero are the built-ins' variants)"]
+    [#"op(Lt|Gt|Le|Ge)" :core [num/generic str/compare] {:typing :dynamic :strings :utf-16}
+     "IsLessThan: two strings by UTF-16 code units, else numeric (a BigInt against a Number exactly); NaN makes every comparison false"]
+    ["opIn" :core [obj/property obj/proto] {:dispatch :by-name} "[[HasProperty]] up the chain (a Proxy's has trap); a TypeError on a primitive"]
+    ["opInstanceof" :core [obj/is obj/send obj/proto] {:dispatch :by-name}
+     "@@hasInstance when defined, else the prototype chain searched for the constructor's prototype (a bound function's target's)"]]}
+
+  {:level :completions
+   :doc "the machine's completion kinds (go/arbace/js/rt/machine.ae's Ctl): how an op ends, abrupt completions a channel (§11.4.2)"
+   :universe {:consts "go/arbace/js/rt/machine.ae" :mentions CtlNormal}
+   :entries
+   [["CtlNormal" :syntax "the next op runs"]
+    ["CtlBreak" :core [scf/break] {:control :structured}]
+    ["CtlContinue" :core [scf/continue] {:control :structured}]
+    ["CtlReturn" :core [core/return]]
+    ["CtlThrow" :core [dc/throw] {:control :exceptions} "the value in the agent's register: unwinding without host unwinding, checked after each op"]
+    ["CtlTail" :core [core/tail-call] {:control :tail-calls}]
+    ["ctlResult" :syntax "a value region's result, taken by its runner"]]}
+
+  {:level :values
+   :doc "the language types (go/arbace/js/rt/value.ae's Type; ECMA-262 §6.1)"
+   :universe {:consts "go/arbace/js/rt/value.ae" :mentions TypeUndefined}
+   :entries
+   [[#"Type(Undefined|Null|Boolean)" :core [core/const type/any] {:typing :dynamic :state :value}]
+    ["TypeString" :core [str/const type/any] {:strings :utf-16 :state :value} "immutable sequences of UTF-16 code units, lone surrogates allowed"]
+    ["TypeSymbol" :core [obj/new type/any] {:state :value} "a primitive with identity: a unique property key, a description; the registry's are shared by key"]
+    ["TypeNumber" :core [num/float type/any] {:numerics :ieee} "IEEE 754 binary64; integers exact to 2^53, -0 and NaN observable"]
+    ["TypeBigInt" :core [num/big type/any] {:numerics :arbitrary-precision}]
+    ["TypeObject" :core [type/ref type/any] {:memory :managed} "ordinary or exotic (arrays, functions, proxies, typed arrays, the module namespace, arguments, strings' wrappers)"]]}
+
+  {:level :object-protocol
+   :doc "the essential internal methods every object has (ECMA-262 §6.1.7.2, Tables 4 and 5; go/arbace/js/rt/object.ae)"
+   :universe {:list ["GetPrototypeOf" "SetPrototypeOf" "IsExtensible" "PreventExtensions" "GetOwnProperty" "DefineOwnProperty" "HasProperty"
+                     "Get" "Set" "Delete" "OwnPropertyKeys" "Call" "Construct"]
+              :reason "rt/object.ae's Object, Callable and Constructor interfaces: their method specs are lists headed by the methods' own names, which no extractor shape enumerates"}
+   :entries
+   [[#"(Get|Set)PrototypeOf" :core [obj/proto] "the prototype link read or replaced: refused for a non-extensible object, a cycle, an immutable prototype exotic object"]
+    [#"IsExtensible|PreventExtensions" :core [obj/property] "extensibility: no property added once prevented (seal and freeze build on it)"]
+    [#"GetOwnProperty|DefineOwnProperty|Delete|OwnPropertyKeys" :core [obj/property]
+     "the descriptor model: data and accessor properties, writable, enumerable, configurable; keys in order (integer indices ascending, strings by creation, symbols by creation)"]
+    ["HasProperty" :core [obj/property obj/proto] {:dispatch :by-name} "own, else the prototype's"]
+    [#"Get|Set" :core [obj/send] {:dispatch :by-name} "the chain walked, accessors called with the receiver; a Proxy's trap"]
+    ["Call" :core [core/call-indirect] {:dispatch :indirect} "a function object; a Proxy's apply trap; a bound function's target"]
+    ["Construct" :core [obj/new core/call-indirect] "a constructor, new.target passed for the prototype"]]}
+
+  {:level :jobs
+   :doc "the job kinds of the agent's queue (go/arbace/js/rt/jobs.ae), drained after each script or module evaluation"
+   :universe {:consts "go/arbace/js/rt/jobs.ae" :mentions jobReaction}
+   :entries
+   [["jobReaction" :core [conc/job] {:concurrency :event-loop} "a promise reaction: a then or await callback run with the settled value"]
+    ["jobThenable" :core [conc/job] {:concurrency :event-loop} "NewPromiseResolveThenableJob: a thenable's then called later, not at resolution"]
+    ["jobCleanup" :core [obj/finalize conc/job] {:memory :finalization} "a FinalizationRegistry's cleanup callback for collected targets"]]}
+
+  {:level :intrinsics
+   :doc "a realm's intrinsic objects (go/arbace/js/rt/intrinsics.ae's Intrinsic; ECMA-262 §6.1.7.4)"
+   :universe {:consts "go/arbace/js/rt/intrinsics.ae" :mentions IntrinsicAggregateError}
+   :entries
+   [;; the meta-object protocol
+    ["IntrinsicObject" :core [obj/new obj/property obj/proto] "Object: defineProperty, getOwnPropertyDescriptor, keys, freeze, getPrototypeOf, setPrototypeOf, is (SameValue)"]
+    ["IntrinsicObjectPrototype" :core [obj/property obj/proto] "the root of ordinary chains: hasOwnProperty, isPrototypeOf, propertyIsEnumerable, __proto__'s accessor; an immutable prototype exotic object"]
+    ["IntrinsicReflect" :core [obj/send obj/property obj/proto core/call-indirect] {:dispatch :by-name} "the internal methods as functions, one to one"]
+    ["IntrinsicProxy" :core [obj/send] {:dispatch :by-name}
+     "an exotic object whose thirteen internal methods are the handler's traps, their results checked against the target's invariants (non-configurable, non-extensible); revocable"]
+    [#"IntrinsicSymbol(Prototype)?" :core [obj/new] {:dispatch :by-name}
+     "symbols, and the well-known ones that are the protocol's hooks: @@iterator, @@asyncIterator, @@hasInstance, @@toPrimitive, @@toStringTag, @@species, @@isConcatSpreadable, @@unscopables, @@match..., @@dispose"]
+    ;; functions, generators, the evaluator
+    ["IntrinsicFunction" :core [core/eval] {:linking :run-time-code} "Function(...): CreateDynamicFunction, a new function from source text, at global scope"]
+    ["IntrinsicFunctionPrototype" :core [core/call-indirect obj/closure] "call, apply (this given), bind (a bound function exotic object), toString (the source text)"]
+    ["IntrinsicEval" :core [core/eval] {:linking :run-time-code} "%eval%: an indirect eval at global scope; a direct one is js.eval"]
+    ["IntrinsicThrowTypeError" :core [dc/throw] {:control :exceptions} "the poison accessor of strict arguments' callee"]
+    [#"Intrinsic(GeneratorFunction|AsyncFunction|AsyncGeneratorFunction)(Prototype)?" :core [core/eval dc/prompt] {:control :generators}
+     "the constructors (dynamic functions of their kind) and the prototypes of generator and async functions"]
+    [#"Intrinsic(Generator|AsyncGenerator)Prototype" :core [dc/resume] {:control :generators} "next, throw and return: the suspended body resumed with a completion"]
+    [#"Intrinsic(Iterator|AsyncIterator|AsyncFromSyncIterator|ForInIterator)Prototype" :core [obj/send] {:dispatch :by-name}
+     "the iteration protocol's roots: @@iterator returning this, the async wrapper of a sync iterator, for-in's iterator"]
+    ;; promises and jobs
+    [#"IntrinsicPromise(Prototype)?" :core [conc/job] {:concurrency :event-loop}
+     "a promise's state and reactions; then, resolve, all, race, withResolvers: settlement enqueues reaction jobs, never runs them at once"]
+    ;; byte arrays and shared memory
+    [#"Intrinsic(ArrayBuffer|DataView)(Prototype)?" :core [obj/bytes-get obj/bytes-set obj/array-new] {:memory :managed}
+     "a byte array (resizable, transferable, detachable) and its views read at byte offsets in either byte order"]
+    [#"IntrinsicTypedArray(Prototype)?|Intrinsic(Big)?(Int|Uint|Float)\d+(Clamped)?Array(Prototype)?" :core [obj/bytes-get obj/bytes-set] {:memory :managed}
+     "integer-indexed exotic objects over a buffer: elements converted on access (wrapping, clamping, Float16's rounding); the WebGPU boundary's data"]
+    [#"IntrinsicSharedArrayBuffer(Prototype)?" :core [obj/bytes-get obj/bytes-set conc/atomic] {:concurrency :c11}
+     "memory shared between agents (workers), under ECMA-262's memory model (§29: sequentially consistent atomics, unordered plain accesses)"]
+    ["IntrinsicAtomics" :core [conc/atomic conc/wait] {:concurrency :c11} "atomic loads, stores and read-modify-writes on integer typed arrays, wait and notify (a futex)"]
+    ;; numbers, strings, collections
+    [#"IntrinsicBigInt(Prototype)?" :core [num/big] {:numerics :arbitrary-precision} "asIntN and asUintN wrap to a width"]
+    ["IntrinsicMath" :core [num/math num/transcendental num/float] {:numerics :ieee} "the functions IEEE defines exactly (num/math) and the transcendental ones, implementation-approximated (num/transcendental, D1)"]
+    [#"Intrinsic(Number|Boolean)(Prototype)?" :library {:numerics :ieee} "the wrappers and their methods (toString's radix, toFixed); Number.isInteger and the constants"]
+    [#"IntrinsicString(Prototype)?" :library {:strings :utf-16} "String's methods over code units (and code points for iteration and codePointAt)"]
+    [#"Intrinsic(Array|ArrayPrototype|ArrayPrototypeValues)" :library "Array's constructor and methods; the Array exotic object itself is js.array's"]
+    [#"Intrinsic(Map|Set)(Prototype)?" :core [obj/map] {:memory :managed} "keyed by SameValueZero, iterated in insertion order (live: entries added during the iteration visited)"]
+    [#"IntrinsicWeak(Map|Set)(Prototype)?" :core [obj/map obj/weak] {:memory :finalization} "ephemerons: a key held weakly, its value alive while the key is"]
+    [#"IntrinsicWeakRef(Prototype)?" :core [obj/weak] {:memory :finalization} "deref kept alive until the current job ends (KeepDuringJob)"]
+    [#"IntrinsicFinalizationRegistry(Prototype)?" :core [obj/finalize conc/job] {:memory :finalization}]
+    [#"Intrinsic(Async)?DisposableStack(Prototype)?" :core [dc/finally] {:control :defer} "explicit resource management's stacks of disposers"]
+    ;; libraries
+    [#"Intrinsic(Aggregate|Eval|Range|Reference|Syntax|Type|URI|Suppressed)?Error(Prototype)?" :library {:control :exceptions} "error objects: any value can be thrown; these carry a message, a cause and (jsi's) a stack"]
+    [#"Intrinsic(Array|Map|Set|String|RegExpString)IteratorPrototype|IntrinsicIterator|IntrinsicIteratorHelperPrototype|IntrinsicWrapForValidIteratorPrototype"
+     :library "the built-in iterators and the iterator helpers (map, filter, take...), over the protocol"]
+    ["IntrinsicRegExp" :library {:strings :utf-16} "a backtracking matcher over code units or code points (u, v), Annex B's syntax; its own prototype"]
+    [#"IntrinsicJSON|IntrinsicDate(Prototype)?|IntrinsicTemporal.*" :library "JSON, Date (the clock an effect) and Temporal"]
+    [#"Intrinsic(Decode|Encode)URI(Component)?|IntrinsicIs(Finite|NaN)|IntrinsicParse(Float|Int)" :library "the global functions"]
+    ["numIntrinsics" :syntax "the count, the array's size: no intrinsic"]]}]}

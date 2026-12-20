@@ -1,0 +1,133 @@
+;; The flat dialect's definitions (doc/core/PLAN.md, CR2; doc/core/SPEC.md §7's shape, §10): every operation arbace.kernel.c's
+;; raising emits from C's node program, its family and effects (D1: values pure, places with declared effects). Read with the
+;; Clojure reader by arbace.kernel.c (bin/core-kernel c-sample checks it against the raising's table and against the node kinds
+;; of ci's loader, test/core/inventory/c.edn's :nodes level).
+;;
+;; :types       the representation types (CRS8 (b)): the node classes. A value's C type (i8 ... u64, p, f32, a wide type's
+;;              s128, q80, d64 ...) is an attribute of each operation that reads or makes it (:ty), as ci's nodes carry it
+;; :ops         one definition an operation:
+;;   :name        the operation's name, DIALECT.OP, its dialect a candidate's (test/core/candidates.edn)
+;;   :candidates  the ruled vocabulary's operations it realises ([] for a region's terminator and the no-op, which the
+;;                inventory classes :syntax)
+;;   :kinds       the node kinds of ci's loader it comes from (a kind of each class where the class is the result's type)
+;;   :family      :value or :place (SPEC.md §7)
+;;   :effects     a place operation's: :unknown, or [[KIND RESOURCE ON] ...] with KIND :read :write :alloc :free; RESOURCE
+;;                :default (ci's one flat memory), :frame (the function's slots, ci's Frame.I and Frame.F), :stack (the C stack's
+;;                pointer, alloca's and the VLAs'); ON :op or [:operand I], I the operand's position (no operation here has
+;;                a variadic group before an operand an effect names, so the group is the position); every effect partial,
+;;                the kernel's default (SPEC.md §7): none :full, since a flat address names no whole object (a store of 4
+;;                bytes does not kill one of 8 at the same address), and an extent rule (the size attribute) waits for a
+;;                pass that reads it
+;;   :recursive   true: its regions' effects are its own, and it has none besides
+;;   :speculatable true: a value operation that never traps
+;;   :definition  true: a top-level command the loader acts on before the program runs; it runs nothing where it stands
+;;   :overflow    an integer operation's behaviour on overflow (CRS9 (b)): :wrap, ci's normalisation to the operation's :ty
+;;   :doc         one line
+{:types {i64 "class I: an integer or an address, ci's int64 (its C type each operation's :ty)"
+         f64 "class F: a floating value, ci's float64 (a float's held widened; r32 and r16 round)"
+         (dialect-type "flat" "wide" {}) "class W: a wide value, crt's Wide (__int128, _BitInt above 64, long double's x87 extended, _Float128, the decimal types), its type each operation's :ty"}
+ :ops
+ [;; the commands
+  {:name core.func :candidates [core/func] :kinds [fn native] :family :place :effects :unknown :definition true
+   :doc "a function's id and symbol; with :native, bound to ci's Go implementation of that name"}
+  {:name core.code :candidates [core/func] :kinds [code pi pf pm pw] :family :place :effects :unknown :definition true
+   :doc "a function's code: its frame (slots, memory), its parameters as the entry block's arguments and their bindings, its body"}
+  {:name mach.fetch :candidates [mach/fetch] :kinds [mcode] :family :place :effects :unknown :definition true
+   :doc "a function of x86-64 machine code (a file-scope asm's label), run on x86i over ci's memory"}
+  {:name flat.static :candidates [flat/global] :kinds [static] :family :place :effects :unknown :definition true
+   :doc "a static object's storage: size, alignment, read-only (1), thread-local (2) or writable (0)"}
+  {:name flat.static-alias :candidates [flat/global flat/offset] :kinds [alias] :family :place :effects :unknown :definition true
+   :doc "a static that is another's address plus an offset"}
+  {:name flat.static-at :candidates [flat/global] :kinds [at] :family :place :effects :unknown :definition true
+   :doc "a static at a fixed address (an undefined weak object at 0)"}
+  {:name unit.fn-alias :candidates [unit/symbol] :kinds [fnalias] :family :place :effects :unknown :definition true
+   :doc "a function that is another's code"}
+  {:name flat.data :candidates [core/const flat/copy] :kinds [data] :family :place :effects [[:write :default :op]] :definition true
+   :doc "a static's initial bytes"}
+  {:name unit.init :candidates [unit/init] :kinds [init] :family :place :effects :unknown :definition true
+   :doc "a static initializer with its frame's slots: its effects run at the program's start, after every command has loaded, in the order of the init commands (ci's Prog.Inits)"}
+  {:name unit.entry :candidates [unit/init] :kinds [entry start] :family :place :effects :unknown :definition true
+   :doc "the program's entry (main), with :start the C library's start that calls it"}
+  ;; values
+  {:name core.const :candidates [core/const] :kinds [i f w] :family :value :speculatable true
+   :doc "a constant: an integer (:value), a float's bits (:bits), a wide value's text in its type (:ty :value)"}
+  {:name core.fn-ref :candidates [core/fn-ref flat/global] :kinds [fa] :family :value :speculatable true :doc "a function's address"}
+  {:name core.label-addr :candidates [core/const] :kinds [labaddr] :family :value :speculatable true :doc "a label's address, for goto *"}
+  {:name flat.global :candidates [flat/global] :kinds [g] :family :value :speculatable true
+   :doc "a static's address (a thread-local one's in the running thread's block)"}
+  {:name flat.frame :candidates [flat/stack-alloc] :kinds [fp] :family :value :speculatable true
+   :doc "an address in the frame's memory: a local whose address is taken"}
+  {:name flat.offset :candidates [flat/offset] :kinds [adds] :family :value :speculatable true :doc "an address plus an index times :scale"}
+  {:name flat.ptr-diff :candidates [flat/ptr-int num/int] :kinds [pdiff] :family :value :doc "two addresses' difference in elements of :size"}
+  {:name num.int :candidates [num/int] :kinds [bin wbin wsh neg bnot wneg wnot] :family :value :overflow :wrap
+   :doc "integer arithmetic and bitwise operations by :op at the type :ty (one or two operands); division by zero traps (SIGFPE)"}
+  {:name num.float :candidates [num/float] :kinds [fbin fneg] :family :value :speculatable true
+   :doc "floating arithmetic by :op (:f32: the result rounded to float)"}
+  {:name num.conv :candidates [num/conv] :kinds [cv f2i i2f r32 r16 w2i w2f i2w w2w f2w] :family :value :speculatable true
+   :doc "a conversion, its direction the classes of its operand and result, the types :ty and :from (r32, r16: :round)"}
+  {:name num.cmp :candidates [num/cmp] :kinds [cmp wcmp fcmp] :family :value :speculatable true :doc "a comparison by :op: 1 or 0"}
+  {:name num.not :candidates [num/cmp] :kinds [lnot] :family :value :speculatable true :doc "!e of an integer or address: 1 or 0"}
+  {:name num.truth :candidates [num/cmp] :kinds [ftest wtest] :family :value :speculatable true :doc "a float or wide value as a condition: 1 when nonzero"}
+  {:name core.va-addr :candidates [core/varargs] :kinds [va] :family :value :speculatable true :doc "the frame's variadic area's address"}
+  {:name core.va-pack-len :candidates [core/varargs] :kinds [vplen] :family :value :speculatable true :doc "__builtin_va_arg_pack_len ()"}
+  {:name core.trap :candidates [core/trap] :kinds [trap] :family :place :effects :unknown
+   :doc "a trap (SIGILL) with its message; unknown effects until a control mark (D4, CRS7), so that nothing moves across it or removes it"}
+  ;; places
+  {:name place.get :candidates [place/get] :kinds [il fl] :family :place :effects [[:read :frame :op]] :doc "a frame slot read"}
+  {:name place.set :candidates [place/set] :kinds [is fs] :family :place :effects [[:write :frame :op]] :doc "a frame slot written; its value the result"}
+  {:name flat.load :candidates [flat/load] :kinds [ld fld wld] :family :place :effects [[:read :default [:operand 0]]]
+   :doc "memory read at an address as the type :ty"}
+  {:name flat.store :candidates [flat/store] :kinds [st fst wst] :family :place :effects [[:write :default [:operand 0]]]
+   :doc "memory written at an address as the type :ty; the value stored the result"}
+  {:name flat.load-bits :candidates [flat/load] :kinds [bld wbld] :family :place :effects [[:read :default [:operand 0]]]
+   :doc "a bit-field read: :width bits at bit :offset of the unit of type :ty"}
+  {:name flat.store-bits :candidates [flat/store] :kinds [bst wbst] :family :place
+   :effects [[:read :default [:operand 0]] [:write :default [:operand 0]]]
+   :doc "a bit-field written: the unit read, the bits replaced, written back"}
+  {:name flat.copy :candidates [flat/copy] :kinds [copy] :family :place :effects [[:read :default [:operand 1]] [:write :default [:operand 0]]]
+   :doc ":size bytes copied (an aggregate's assignment); the destination the result"}
+  {:name flat.zero :candidates [flat/copy] :kinds [zero] :family :place :effects [[:write :default [:operand 0]]]
+   :doc ":size bytes set to zero; the destination the result"}
+  {:name flat.stack-alloc :candidates [flat/stack-alloc] :kinds [alloca] :family :place :effects [[:alloc :stack :op]]
+   :doc "alloca: bytes on the C stack until the function returns (a stack overflow traps)"}
+  {:name flat.vla-mark :candidates [flat/stack-alloc] :kinds [vlamark] :family :place
+   :effects [[:read :frame :op] [:write :frame :op] [:free :stack :op]] :doc "a block's entry that declares VLAs: their storage freed when entered again"}
+  {:name flat.vla-alloc :candidates [flat/stack-alloc] :kinds [vlalloc] :family :place
+   :effects [[:read :frame :op] [:write :frame :op] [:alloc :stack :op]] :doc "a VLA's storage on the C stack"}
+  {:name flat.vla-restore :candidates [flat/stack-alloc] :kinds [vlarestore] :family :place
+   :effects [[:read :frame :op] [:free :stack :op]] :doc "the stack pointer restored at a VLA block's exit"}
+  {:name core.va-arg :candidates [core/varargs] :kinds [vaarg] :family :place
+   :effects [[:read :default [:operand 0]] [:write :default [:operand 0]]] :doc "the next variadic argument's slot address; the va_list advanced"}
+  {:name core.va-start :candidates [core/varargs] :kinds [vastart] :family :place :effects [[:write :default [:operand 0]]]
+   :doc "a va_list set to the frame's first variadic argument (an effect)"}
+  {:name core.call :candidates [core/call] :kinds [call fcall wcall ecall ai af aw am apack] :family :place :effects :unknown
+   :doc "a call of a function by its id; the arguments' operands by class, :args marking an aggregate by value ([:m SIZE]) and the variadic pack (:pack), :sret the hidden result's frame offset"}
+  {:name core.call-indirect :candidates [core/call-indirect] :kinds [call fcall wcall ecall ai af aw am apack] :family :place :effects :unknown
+   :doc "a call through an address, the callee the first operand"}
+  {:name dc.capture :candidates [dc/capture] :kinds [sj] :family :place :effects :unknown
+   :doc "setjmp's statement: the point a longjmp to a jmp_buf it set enters again, labelled"}
+  {:name dc.prompt :candidates [dc/prompt] :kinds [sjbody] :family :place :effects :unknown
+   :doc "a body that calls setjmp: it catches a longjmp to its frame and re-enters at the capture's label"}
+  ;; control
+  ;; the control operations stand mid-block (a label, a jump, a return in a statement's place): unknown effects until §7 has a
+  ;; control mark (D4, CRS7), so that no store moves across them and none is removed as an unused value operation
+  {:name core.return :candidates [core/return] :kinds [ret reti retf retw retm] :family :place :effects :unknown
+   :doc "the function's return, of a value of its class; with :slot :size an aggregate copied to the caller's place"}
+  {:name core.nop :candidates [] :kinds [nop] :family :value :speculatable true :doc "an effect that does nothing"}
+  {:name cf.label :candidates [cf/br] :kinds [lab] :family :place :effects :unknown :doc "a label's place, by its code in the function (no block)"}
+  {:name cf.br :candidates [cf/br] :kinds [jmp] :family :place :effects :unknown :doc "a jump to a label of the function, by its code"}
+  {:name cf.indirect-br :candidates [cf/indirect-br] :kinds [igoto] :family :place :effects :unknown :doc "goto * a label's address"}
+  {:name scf.scope :candidates [scf/scope] :kinds [do x] :family :value :recursive true :doc "statements in order (a statement of an effect, ci's x, is the effect)"}
+  {:name scf.if :candidates [scf/if core/select] :kinds [if fif wif when] :family :value :recursive true
+   :doc "a branch: with a result, two value regions; without, a statement and an optional else (an empty region for ci's nil)"}
+  {:name scf.and :candidates [scf/if] :kinds [and] :family :value :recursive true :doc "a && b: the region evaluated when the operand is nonzero"}
+  {:name scf.or :candidates [scf/if] :kinds [or] :family :value :recursive true :doc "a || b"}
+  {:name scf.elvis :candidates [scf/if core/select] :kinds [elvis] :family :value :recursive true :doc "GNU's a ?: b"}
+  {:name scf.seq :candidates [scf/seq] :kinds [seq fseq wseq ei ef ew] :family :value :recursive true
+   :doc "effects in order then a value; an effect of a class (ci's ei, ef, ew) is its operation's result unused"}
+  {:name scf.stmt-expr :candidates [scf/seq scf/scope] :kinds [sx fsx] :family :value :recursive true :doc "a statement then a value (GNU's statement expression)"}
+  {:name scf.loop :candidates [scf/loop] :kinds [loop] :family :value :recursive true
+   :doc "a loop: its condition (an empty region: none), its step (an effect, or none), its body; :post 1 tests after the body"}
+  {:name scf.switch :candidates [scf/switch] :kinds [sw] :family :value :recursive true
+   :doc "a multiway jump on the operand to the body's labels by :cases [[LO HI CODE] ...], else :default"}
+  {:name scf.yield :candidates [] :kinds [] :family :value :speculatable true :doc "a value region's value: its terminator"}]}

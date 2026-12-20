@@ -1,0 +1,351 @@
+;; CR0.4: OCaml's inventory (doc/core/PLAN.md §2). Read by test/core/inventory.ae; the format is its docstring's.
+;;
+;; Nine levels, cut where the crop's own consumers dispatch:
+;;  - the Parsetree's forms, six levels by syntactic category: expressions, patterns, types, modules (module expressions and
+;;    module types, with the constraints of `with`), classes (class expressions and class types, with their fields), items
+;;    (structure and signature items). The universe of each is the printer's dispatch, the `case (hd x)` of print.ae's ex*,
+;;    pat*, ty*, mt* and me* and with-doc, ce* and ct* and cfield-doc and ctfield-doc, item-doc: the exact set the printer takes,
+;;    split by category because one name is several heads (tuple is an expression, a pattern and a type, functor a module
+;;    expression and a module type). convert.ae's known-heads is the union of every category plus the leaves (names, constants,
+;;    attributes, bindings, cases), one flat set that cannot tell them apart, so it is not the universe. The leaves inside the
+;;    categories (const-text's int, char, string, float; body-doc's, param-doc's and cstr-doc's shapes; kind-doc's type kinds)
+;;    are fields of these heads, classified with them.
+;;  - lambda: Lambda's constructors as oi compiles them (go/arbace/oi/compile.ae's expr, `switch h`); the same 21 heads as
+;;    arbace/repr/ocaml/lambda.ae's checker `lam`. This is where OCaml's semantics are exact: the typer (typer/typecore.ae,
+;;    typemod.ae, typeclass.ae), pattern compilation (typer/matching.ae, parmatch.ae), the module system (translmod.ae), the
+;;    classes (translclass.ae) and TMC (tmc.ae) are all resolved before it, so modules, functors and classes reach the core only
+;;    as blocks, closures and calls of CamlinternalOO and CamlinternalMod (OCaml code, the stdlib's).
+;;  - primitives: Lprim's primitives as oi implements them, by the names Printlambda prints (translcore.ae maps the
+;;    %-primitives of `external` declarations to them): the switches of go/arbace/oi/prim.ae (primOp, prim, intOp, floatOp,
+;;    arrayOp, stringOp, bintOp) and the control primitives compile.ae's expr takes first, plus the families prim.ae recognises
+;;    by a prefix or a suffix (the strings of its strings/HasPrefix and strings/HasSuffix calls: "setglobal ", "Int32." ...).
+;;    bintOp's switch names the boxed integers' operations without their prefix (add is Int32.add, Int64.add, Nativeint.add),
+;;    so a name shared with the int operations (mod, and, lsl, == ...) is one head for both. Any other name is a C external's
+;;    (Pccall), handed to the next level or to the library.
+;;  - externals: the C externals of the interpreter's core, registered in go/arbace/oi/compare.ae, hash.ae, ext.ae and
+;;    ext_domain.ae: polymorphic comparison and hashing, Obj, lazy values, recursive values' dummies, effects' stacks,
+;;    domains, DLS and atomics, where the language's semantics sit outside Lambda. The other ext_*.ae files (arrays, numbers
+;;    and their formatting, strings, I/O channels, Sys and Gc, weak tables and ephemerons, finalisers, backtraces, signals,
+;;    Marshal, Digest, Bigarray, the lexer's and parser's engines, threads, runtime events, Str and Unix; about 450
+;;    externals) are :library as a whole and have no level: the stdlib's runtime, called through Pccall, no operation of the
+;;    language. Its finalisers (Gc.finalise) and weak tables (Weak, Ephemeron) are obj/finalize and obj/weak behind library
+;;    calls.
+;;
+;; Decided once, for the whole crop:
+;;  - Uniform representation: a value is an immediate (a 63-bit int, a constant constructor, unit, false and true, a
+;;    polymorphic variant without an argument: its label's hash) or a block with a tag (a tuple, a record, a constructor with
+;;    arguments, a closure, a lazy, an object, a module, an exception, a float array, a string). Lambda's switch tests the
+;;    immediates and the blocks' tags separately (isint, then the tag): obj/tag and obj/is over one representation, and Obj
+;;    exposes it to the program (:memory :manual-in-managed).
+;;  - Pattern matching is :front in its analysis (exhaustiveness, the decision tree: matching.ae) and the core in its tests:
+;;    a pattern's head lists what it lowers to (a tag test, a field read, a constant compared), not the match's structure.
+;;  - Exceptions are values (blocks of the extensible type exn) raised and caught flat: Ltrywith is dc/try, raise dc/throw;
+;;    a try's handler is a pattern match that reraises on a miss. Static exceptions (Lstaticraise and Lstaticcatch: a
+;;    match's shared failure, an exit) are local jumps, not exceptions: scf/block and scf/break.
+;;  - Effects (OCaml 5) are supported: a match with effect cases makes a stack (caml_alloc_stack) with three handlers and runs
+;;    the body on it (runstack: dc/prompt); perform is dc/perform, the continuation one-shot (resume, continue and
+;;    discontinue: dc/resume, a second use an exception), reperform forwards an unhandled effect to the next handler.
+;;  - Modules: :linking :functors. A structure is a block of its components, a functor a closure, an application a call,
+;;    a first-class module the same block as a value, a compilation unit a global (global, setglobal). No module operation
+;;    reaches the core beyond unit/ and obj/.
+;;  - Equality: == is physical (obj/eq; on immediates, value equality), = and compare are polymorphic and structural over the
+;;    representation (caml_equal, caml_compare: obj/equal and the proposed obj/compare), specialised by translcore when the
+;;    type is known (caml_int_compare, caml_string_equal: the library's).
+;;  - Concurrency: OCaml 5's model (local data-race freedom, atomics sequentially consistent), :ocaml5, a value D1 added (the
+;;    user, 2026-12-15; CR0.4 had used :global-lock); oi runs the domains as goroutines under its interpreter lock (thread.ae,
+;;    ext_domain.ae).
+;;  - Numerics: int is 63-bit wrapping (:wrap), division by zero raises; Int32, Int64 and Nativeint are boxed; float :ieee.
+;;    Strings are bytes (:strings :bytes). No undefined behaviour but through Obj and the unsafe primitives (:undefined :no-ub).
+;;  - Evaluation is strict, an application's and a constructor's arguments right to left (:order-unspecified), with lazy as
+;;    explicit laziness; tail calls are proper (:control :tail-calls), TMC (tmc.ae) a rewrite of Lambda into destination
+;;    passing style before oi (blocks made with a hole, filled by setfield), :front.
+
+{:crop :ocaml
+ :levels
+ [{:level :expressions
+   :doc "the Parsetree's expressions (Pexp_*): the heads print.ae's ex* dispatches on"
+   :universe {:case "arbace/repr/ocaml/print.ae" :fn ex* :on [(hd e)]}
+   :entries
+   [["ident" :core [scf/scope obj/get unit/import] {:state :value}
+     "a value bound by let, fun or a pattern (Lambda's var, or mutvar for a let mutable the simplifier made), a component of a module (a field of its block) or of another unit (its global)"]
+    ["constant" :core [core/const str/const] {:state :value :strings :bytes} "an int, char, string, float or boxed integer; a string literal is an immutable block of bytes"]
+    ["let" :core [scf/scope obj/closure] {:evaluation :strict}
+     "let binds by patterns; let rec of functions makes mutually recursive closures, of values a block allocated first and filled after (caml_alloc_dummy, caml_update_dummy: valuerec.ae)"]
+    ["function" :core [core/func obj/closure core/params scf/switch] {:memory :managed}
+     "fun and function: curried, labelled and optional parameters (an optional's default bound in the body); function's cases a match on the last parameter"]
+    ["apply" :core [core/call-indirect core/params core/tail-call] {:evaluation :order-unspecified :control :tail-calls :dispatch :indirect}
+     "curried: an application with fewer arguments than the closure's arity makes a closure, with more applies the result again; labels and optional arguments resolved by the typer; the arguments evaluated right to left"]
+    ["match" :core [scf/switch obj/is obj/get dc/try dc/prompt] {:control #{:structured :exceptions :one-shot}}
+     "compiled by matching.ae into a decision tree of tag and constant tests sharing exits; exception cases make it a try around the scrutinee, effect cases a handler (translcore's transl_handler)"]
+    ["try" :core [dc/try] {:control :exceptions} "a handler over the body; its cases a match on the exception, a miss reraised"]
+    ["tuple" :core [obj/new] {:memory :managed :state :value} "an immutable block of tag 0"]
+    ["construct" :core [obj/new core/const] {:state :value}
+     "a constant constructor is an immediate (its index among the constant ones), one with arguments a block tagged by its index among those; an extension constructor's (exn's) block holds its identity"]
+    ["variant" :core [obj/new core/const] {:state :value} "a polymorphic variant: its label's hash as an immediate, or a block of the hash and the argument"]
+    ["record" :core [obj/new obj/get] {:state :value}
+     "a block of the fields in their declaration order (a float record a flat float array); with: a copy (duprecord) and the fields replaced"]
+    ["field" :core [obj/get] {:state :place-read}]
+    ["setfield" :core [obj/set] {:state :place-write} "a mutable field"]
+    ["array" :core [obj/array-new] {:memory :managed} "a float array unboxed when its elements are floats (the representation decided at run time when the type is polymorphic)"]
+    ["ifthenelse" :core [scf/if] {:control :structured}]
+    ["sequence" :core [scf/seq] {:evaluation :order-specified}]
+    ["while" :core [scf/loop] {:control :structured}]
+    ["for" :core [scf/loop num/int] {:control :structured} "an int counter to or downto an end evaluated once"]
+    ["constraint" :front {:typing :hindley-milner} "a type annotation"]
+    ["coerce" :front {:typing :hindley-milner} "a subtyping coercion (objects, polymorphic variants): no run-time effect"]
+    ["send" :core [obj/send] {:dispatch :method-table}
+     "a method call: Lambda's send, the method looked up by its label's hash in the object's method table (public), by its index (self) or through a cache"]
+    ["new" :core [core/call-indirect obj/new] {:dispatch :method-table} "a class's object constructor called (CamlinternalOO's create_object and the initialisers)"]
+    ["setinstvar" :core [obj/set] {:state :place-write} "an instance variable of self"]
+    ["override" :core [obj/new obj/set] "{< x = e >}: a copy of self with instance variables replaced"]
+    ["struct-item" :core [scf/scope unit/init obj/new]
+     "let module, let open and let exception inside an expression: a local module evaluated (a block), a scope opened, a fresh exception constructor made"]
+    ["assert" :core [scf/if dc/throw] {:control :exceptions} "Assert_failure with the position; assert false always raises"]
+    ["lazy" :core [lazy/thunk] {:evaluation :explicit-laziness} "a block of tag Lazy holding the closure; a value already computed is made a forward block, or itself"]
+    ["poly" :front {:typing :hindley-milner} "a polymorphic method's type"]
+    ["object" :core [obj/class obj/new] {:dispatch :method-table} "an immediate object: a class made once (its table) and instantiated"]
+    ["newtype" :front {:typing :hindley-milner} "fun (type t): a locally abstract type"]
+    ["pack" :core [obj/new] {:linking :functors} "(module M : S): the module's block as a value, rebuilt by the coercion when S drops or reorders components"]
+    ["letop" :front "let* and and*: calls of the binding operators the typer makes"]
+    ["extension" :front "[%ext ...]: a ppx's to rewrite; the compiler rejects one left"]
+    ["unreachable" :core [core/trap] {:control :trap} "a refutation case (.): the typer proves it unreachable"]]}
+
+  {:level :patterns
+   :doc "the Parsetree's patterns (Ppat_*): the heads print.ae's pat* dispatches on; matching.ae compiles them to tests"
+   :universe {:case "arbace/repr/ocaml/print.ae" :fn pat* :on [(hd p)]}
+   :entries
+   [["any" :syntax "the wildcard: tests nothing, binds nothing"]
+    ["var" :core [scf/scope] {:state :value}]
+    ["alias" :core [scf/scope] {:state :value}]
+    ["constant" :core [num/cmp str/compare] {:state :value} "an int or char by a switch, a string by a string switch (Lambda's stringswitch), a float by comparison"]
+    ["interval" :core [num/cmp] "a character range: isout's bound check"]
+    ["tuple" :core [obj/get] {:state :place-read} "no test: the type fixes the shape"]
+    ["construct" :core [obj/is obj/tag obj/get] {:state :place-read} "isint, then the immediate's value or the block's tag (Lambda's switch); an extension constructor by its identity (==)"]
+    ["variant" :core [obj/is obj/get num/cmp] "a polymorphic variant by its label's hash"]
+    ["record" :core [obj/get] {:state :place-read}]
+    ["array" :core [obj/array-len obj/array-get] "by its length, then the elements"]
+    ["or" :front "alternatives sharing one action: matching.ae's split, the action reached by a static exit"]
+    ["constraint" :front {:typing :hindley-milner}]
+    ["type" :front "#t: the or-pattern of a polymorphic variant type's tags"]
+    ["lazy" :core [lazy/force] {:evaluation :explicit-laziness} "the matching forces the value (Lazy.force inlined: the tag tested, caml_lazy_* when unforced)"]
+    ["unpack" :core [scf/scope] {:linking :functors} "(module M): a first-class module bound"]
+    ["exception" :core [dc/try] {:control :exceptions} "a match's exception case"]
+    ["effect" :core [dc/prompt dc/capture] {:control :one-shot} "effect E, k: the match's effect handler, k the one-shot continuation"]
+    ["extension" :front]
+    ["open" :front "M.(p): a scope for the names"]]}
+
+  {:level :types
+   :doc "the Parsetree's type expressions (Ptyp_*): the heads print.ae's ty* dispatches on; the typer's alone"
+   :universe {:case "arbace/repr/ocaml/print.ae" :fn ty* :on [(hd t)]}
+   :entries
+   [[#"any|var|arrow|tuple|constr|object|class|alias|variant|poly|package|open|extension|functor" :front {:typing :hindley-milner}
+     "types are erased: the typer's (typer/typecore.ae, types.ae); a type's only run-time trace is the representation it chose (a float record or array unboxed, a constant constructor immediate)"]]}
+
+  {:level :modules
+   :doc "the Parsetree's module expressions (Pmod_*) and module types (Pmty_*), and the constraints of `with`: print.ae's me*, mt* and with-doc"
+   :universe [{:case "arbace/repr/ocaml/print.ae" :fn [mt* me*] :on [(hd m)]}
+              {:case "arbace/repr/ocaml/print.ae" :fn with-doc :on [(hd c)]}]
+   :entries
+   [["ident" :core [obj/get unit/import] {:linking :functors}
+     "a module path: another unit's global, or a component of a module's block; as a module type, the typer's"]
+    ["structure" :core [obj/new unit/init unit/module] {:linking :functors}
+     "struct ... end: its items run in order, its components gathered in a block (translmod.ae); a unit's top structure is the unit"]
+    ["functor" :core [core/func obj/closure] {:linking :functors}
+     "a functor is a closure from a module's block to a module's block; as a module type (functor (X : S) -> T), the typer's"]
+    [#"apply|apply-unit" :core [core/call-indirect unit/init] {:linking :functors} "a functor applied: a call, whose body runs the result's items"]
+    ["constraint" :core [obj/new obj/get] {:linking :functors}
+     "(M : S): when S drops or reorders components, translmod's coercion builds a new block of the kept fields; else the typing alone"]
+    ["unpack" :front {:linking :functors} "(val e): the first-class module's block used as a module, no run-time effect"]
+    [#"signature|with|typeof|alias|type|typesubst|module|modsubst|modtype|modtypesubst" :front {:typing :hindley-milner :linking :functors}
+     "module types and their constraints: the typer's (typer/typemod.ae)"]
+    ["extension" :front]]}
+
+  {:level :classes
+   :doc "the Parsetree's class expressions (Pcl_*) and class types (Pcty_*) with their fields (Pcf_*, Pctf_*): print.ae's ce*, ct*, cfield-doc, ctfield-doc"
+   :universe [{:case "arbace/repr/ocaml/print.ae" :fn [ce* ct*] :on [(hd c)]}
+              {:case "arbace/repr/ocaml/print.ae" :fn [cfield-doc ctfield-doc] :on [(hd fd)]}]
+   :entries
+   [["constr" :core [obj/class] {:dispatch :method-table} "a class by its path; as a class type, the typer's"]
+    ["structure" :core [obj/class obj/new] {:dispatch :method-table}
+     "object ... end: translclass.ae builds the class's table (CamlinternalOO's create_table, set_methods, init_class) once and an object constructor"]
+    ["fun" :core [core/func obj/closure] "a class with parameters: its constructor a function"]
+    ["apply" :core [core/call-indirect]]
+    ["let" :core [scf/scope] "bindings evaluated when an object is made"]
+    ["inherit" :core [obj/class disp/table] {:dispatch :method-table} "the parent's methods and variables copied into the table; super's methods taken from it"]
+    ["val" :core [obj/class obj/get obj/set] {:state #{:place-read :place-write}} "an instance variable: a slot of the object, initialised by the constructor; as a class type's field, the typer's"]
+    ["method" :core [obj/class disp/table] {:dispatch :method-table} "a method in the table under its label's hash (public) or index (private); as a class type's field, the typer's"]
+    ["initializer" :core [unit/init] "code run when an object is made, after its variables"]
+    [#"constraint|open|extension|signature|arrow" :front {:typing :hindley-milner}]
+    ["attribute" :syntax]]}
+
+  {:level :items
+   :doc "the Parsetree's structure and signature items (Pstr_*, Psig_*): the heads print.ae's item-doc dispatches on"
+   :universe {:case "arbace/repr/ocaml/print.ae" :fn item-doc :on [(hd it)]}
+   :entries
+   [["eval" :core [unit/init] {:linking :functors} "a top-level expression, run when the module's items run"]
+    ["value" :core [unit/init unit/export scf/scope] {:linking :functors}
+     "let at the top: run in order, bound as a component of the module's block; in a signature (val), the typer's"]
+    ["primitive" :front
+     "external: a name for a primitive; its uses become Lprim (the primitives and externals levels classify each), as a value it is eta-expanded into a closure"]
+    [#"type|typesubst|modsubst|modtype|modtypesubst|class-type" :front {:typing :hindley-milner}]
+    ["typext" :core [obj/new] "type t += A: an extension constructor made, a block of its name and a fresh identity (caml_fresh_oo_id)"]
+    ["exception" :core [obj/new] {:control :exceptions} "an exception constructor: exn's extension constructor, made when the item runs (a functor's body makes a new one each time)"]
+    ["module" :core [unit/init unit/export] {:linking :functors} "a module bound as a component; in a signature, the typer's"]
+    ["recmodule" :core [unit/init obj/new obj/set] {:linking :functors}
+     "module rec: each module's block allocated with its shape first (CamlinternalMod.init_mod), then filled (update_mod)"]
+    ["open" :front "a scope; open struct ... end also runs the structure (a block)"]
+    ["include" :core [obj/get unit/export] {:linking :functors} "the included module's components copied into this one's"]
+    ["class" :core [obj/class] {:dispatch :method-table} "class definitions (translclass.ae); in a signature, the typer's"]
+    ["attribute" :syntax]
+    ["extension" :front]]}
+
+  {:level :lambda
+   :doc "Lambda (lambda/lambda.mli's constructors, doc/ocaml/SPEC.md §11.2): the heads oi's compiler takes (go/arbace/oi/compile.ae's expr)"
+   :universe {:switch "go/arbace/oi/compile.ae" :fn expr :on [h]}
+   :entries
+   [["var" :core [scf/scope] {:state :value} "an immutable variable: a frame slot, or captured by value into a closure's environment"]
+    ["mutvar" :core [place/get] {:state :place-read} "a let mutable's variable: a Cell when captured"]
+    ["const" :core [core/const str/const] {:state :value} "a structured constant: an int, a char, a string, a float, a boxed integer, a block of constants, a float array"]
+    ["apply" :core [core/call-indirect core/params core/tail-call] {:evaluation :order-unspecified :control :tail-calls :dispatch :indirect}
+     "an application of a closure to its arguments, right to left then the function (bytegen's comp_args); a different count than the arity partially applies or applies the result again; in tail position, a tail call"]
+    ["function" :core [core/func obj/closure] {:memory :managed} "curried or tupled; the free variables captured by value (a mutable one as its Cell)"]
+    ["let" :core [scf/scope] {:evaluation :strict} "strict, alias or strictopt: the kind an optimisation hint"]
+    ["mutlet" :core [scf/scope place/cell] {:state :place-write}]
+    ["letrec" :core [scf/scope obj/closure] "recursive functions; recursive values are compiled to dummies before (valuerec.ae)"]
+    ["prim" :syntax "the wrapper of a primitive and its arguments: the primitives level classifies each name, a C external the externals level or the library"]
+    ["switch" :core [scf/switch obj/is obj/tag] {:control :structured}
+     "by the immediate's value (numconsts cases) and by the block's tag (numblocks cases), isint deciding between them: the uniform representation"]
+    ["stringswitch" :core [scf/switch str/compare] {:strings :bytes}]
+    ["staticraise" :core [scf/break] {:control :structured} "an exit to an enclosing staticcatch with values: a match's shared failure, a loop's exit"]
+    ["staticcatch" :core [scf/block] {:control :structured} "a block with a handler for its exit's values"]
+    ["trywith" :core [dc/try] {:control :exceptions} "the handler binds the exception; a match on it reraises on a miss"]
+    ["ifthenelse" :core [scf/if] {:control :structured} "a value is false when it is the immediate 0"]
+    ["sequence" :core [scf/seq] {:evaluation :order-specified}]
+    ["while" :core [scf/loop] {:control :structured}]
+    ["for" :core [scf/loop num/int] {:control :structured}]
+    ["assign" :core [place/set] {:state :place-write} "a mutable variable written"]
+    ["send" :core [obj/send disp/table] {:dispatch :method-table}
+     "a method: public by its label's hash (a lookup in the object's sorted table), self by its index, cached at the site"]
+    ["event" :syntax "a debugging event around a node (the backtrace's slots); no semantics"]
+    ["ifused" :syntax "a binding kept only when its variable is used: the simplifier's"]]}
+
+  {:level :primitives
+   :doc "Lprim's primitives as oi implements them (go/arbace/oi/prim.ae's switches and prefix families, compile.ae's control primitives), by the names Printlambda prints"
+   :universe [{:switch "go/arbace/oi/prim.ae" :fn [primOp arrayOp] :on [word]}
+              {:switch "go/arbace/oi/prim.ae" :fn [prim primOp intOp floatOp stringOp] :on [name]}
+              {:switch "go/arbace/oi/prim.ae" :fn bintOp :on [op]}
+              {:switch "go/arbace/oi/compile.ae" :fn expr :on [(assert string (aget a 0))]}
+              {:calls ["go/arbace/oi/prim.ae"] :heads [strings/HasPrefix strings/HasSuffix] :arg 2 :skip [external bigarrayPrim]}]
+   :entries
+   [;; blocks: the uniform representation
+    [#"makeblock|makemutable" :core [obj/new] {:memory :managed} "a block of a tag and its fields (a float array's tag: unboxed floats); an allocation is a poll point (signals, finalisers)"]
+    ["makelazyblock" :core [lazy/thunk] {:evaluation :explicit-laziness}]
+    ["makeforwardblock" :core [lazy/thunk] {:evaluation :explicit-laziness} "a lazy value already computed: a forward block to it"]
+    [#"field_imm|field_mut|field_int|field_computed" :core [obj/get] {:state :place-read} "field N of a block (of a closure: its environment), or a computed index"]
+    ["floatfield" :core [obj/get] {:numerics :ieee} "a float record's field, unboxed"]
+    ["setfield_" :core [obj/set] {:state :place-write} "setfield_imm N and setfield_ptr N (the prefix family)"]
+    ["_computed" :core [obj/set] {:state :place-write} "setfield_ptr_computed: the index a value"]
+    ["setfloatfield" :core [obj/set] {:numerics :ieee}]
+    ["duprecord" :core [obj/new obj/get] "a shallow copy of a record's block"]
+    ["isint" :core [obj/is] {:state :value} "an immediate or a block: the uniform representation's one test"]
+    ["==" :core [obj/eq num/cmp] {:state :value} "physical equality; on immediates the value's (also Int32.== and the like on boxed integers: their values)"]
+    ["!=" :core [obj/eq num/cmp] {:state :value}]
+    ["int_as_pointer" :core [flat/int-ptr] {:memory :manual-in-managed} "an int seen as a naked pointer: the value unchanged"]
+    ["opaque" :core [core/hint] "Sys.opaque_identity: an optimisation barrier"]
+    ["ignore" :syntax "the argument evaluated, unit returned"]
+    [#"bytes_to_string|bytes_of_string" :front {:strings :bytes} "the unsafe conversions: the same block, a type's change"]
+    ;; control
+    [#"raise|reraise|raise_notrace" :core [dc/throw] {:control :exceptions} "the backtrace kept, extended or not recorded"]
+    [#"&&|\|\|" :core [scf/if] {:control :structured} "the second operand evaluated only when needed, in tail position"]
+    ["not" :core [scf/if num/int] {:state :value}]
+    ["runstack" :core [dc/prompt] {:control :one-shot} "a function run on a fresh stack (caml_alloc_stack's) with its value, exception and effect handlers"]
+    ["perform" :core [dc/perform dc/capture] {:control :one-shot} "an effect performed: the stack up to the handler captured as a one-shot continuation"]
+    ["resume" :core [dc/resume] {:control :one-shot} "continue or discontinue: the continuation's stack run again under its handler"]
+    ["reperform" :core [dc/perform] {:control :one-shot} "an effect a handler does not match, forwarded to the next handler with the continuation extended"]
+    ["poll" :core [conc/yield] "a poll point: pending signals, finalisers, another thread's turn"]
+    ["atomic_load" :core [conc/atomic] {:concurrency :ocaml5 :state :place-read}]
+    ["dls_get" :core [conc/thread-local] "the domain's local storage"]
+    ;; units
+    ["global " :core [unit/import] {:linking :functors} "another unit's global (its module block), or a predefined exception"]
+    ["setglobal " :core [unit/export] {:linking :functors} "the unit's module block given its global, at the end of its initialisation"]
+    ["sys.constant_" :core [core/const] "Sys's constants: word_size, int_size, big_endian, ostype, backend_type ..."]
+    ;; int: 63 bits, wrapping
+    [#"~|\+|-|\*|/|/u|mod|mod_unsafe|and|or|xor|lsl|lsr|asr" :core [num/int] {:numerics :wrap :state :value}
+     "63-bit arithmetic, wrapping; / and mod raise Division_by_zero (the _unsafe forms proven nonzero); + also names the offset N+ (succ, pred); shared with the boxed integers' operations of the same names (bintOp)"]
+    [#"<|<=|>|>=|compare_ints|isout" :core [num/cmp] {:state :value} "isout: an unsigned bound check (a switch's range, an interval pattern)"]
+    ["+:=" :core [place/get place/set num/int] {:state :place-rmw :numerics :wrap} "offsetref: incr and decr on a ref's field"]
+    [#"bswap16|bswap" :core [num/bits]]
+    [#"int_of_float|float_of_int|of_int|to_int" :core [num/conv] "int_of_float truncates, out of range unspecified (0 here, as amd64's native code)"]
+    ;; boxed integers
+    [#"Int32\.|Int64\.|Nativeint\." :core [num/int obj/box] {:numerics :wrap}
+     "the boxed integers' families: 32 and 64 bits wrapping, each value a custom block; their operations are this level's names without the prefix"]
+    [#"neg|add|sub|mul|div|div_unsafe" :core [num/int obj/box] {:numerics :wrap} "a boxed integer's arithmetic"]
+    ["compare_bints " :core [num/cmp obj/box]]
+    ;; float
+    [#"~\.|abs\.|\+\.|-\.|\*\.|/\." :core [num/float] {:numerics :ieee :state :value} "each result a boxed float"]
+    [#"==\.|!=\.|<\.|!<\.|<=\.|!<=\.|>\.|!>\.|>=\.|!>=\.|compare_floats" :core [num/cmp] {:numerics :ieee}
+     "the negated forms keep NaN's unordered answer; compare_floats orders NaN below every float"]
+    ;; arrays
+    ["array.length" :core [obj/array-len]]
+    [#"makearray|makearray_imm" :core [obj/array-new] {:memory :managed} "of a kind (gen, int, addr, float): a float array unboxed"]
+    [#"duparray|duparray_imm" :core [obj/array-new obj/array-copy]]
+    [#"array\.get|array\.unsafe_get" :core [obj/array-get] {:state :place-read} "the checked form raises Invalid_argument out of bounds"]
+    [#"array\.set|array\.unsafe_set" :core [obj/array-set] {:state :place-write}]
+    ;; strings and bytes: bytes
+    [#"string\.length|bytes\.length" :core [str/length] {:strings :bytes}]
+    [#"string\.get|string\.unsafe_get" :core [str/index] {:strings :bytes} "a byte as a char (an int)"]
+    [#"bytes\.get|bytes\.unsafe_get" :core [obj/bytes-get] {:strings :bytes :state :place-read} "a byte of a mutable byte array"]
+    [#"bytes\.set|bytes\.unsafe_set" :core [obj/bytes-set] {:strings :bytes :state :place-write}]
+    [#"(string|bytes)\.(unsafe_)?get(16|32|64)" :core [obj/bytes-get] {:strings :bytes} "a little-endian 16, 32 or 64-bit integer at a byte offset"]
+    [#"bytes\.(unsafe_)?set(16|32|64)" :core [obj/bytes-set] {:strings :bytes :state :place-write}]
+    ;; the library behind a prefix
+    [#"Bigarray\.|bigarray\." :library {:memory :managed} "Bigarray's primitives, handed to the caml_ba_* externals (ext_digest.ae, ext_bigstring.ae)"]]}
+
+  {:level :externals
+   :doc "the C externals of the interpreter's core (go/arbace/oi/compare.ae, hash.ae, ext.ae, ext_domain.ae): the language's semantics outside Lambda; the other ext_*.ae files are :library as a whole"
+   :universe {:calls ["go/arbace/oi/compare.ae" "go/arbace/oi/hash.ae" "go/arbace/oi/ext.ae" "go/arbace/oi/ext_domain.ae"] :heads [r RegisterExt] :arg 1}
+   :entries
+   [;; polymorphic comparison and hashing
+    [#"caml_equal|caml_notequal" :core [obj/equal] {:state :value}
+     "structural equality over the representation: immediates by value, blocks by tag, size and fields, floats by IEEE (nan <> nan), strings by bytes, custom blocks by their operations; a closure raises Invalid_argument; == is obj/eq"]
+    [#"caml_compare|caml_lessthan|caml_lessequal|caml_greaterthan|caml_greaterequal" :core [obj/compare] {:state :value}
+     "the polymorphic total order over the representation (compare: nan equal to itself and below every float); the operators' nan answers are IEEE's"]
+    [#"caml_hash|caml_string_hash" :core [obj/hash] {:state :value} "Hashtbl.hash: a bounded traversal of the structure, consistent with caml_equal"]
+    ["caml_register_named_value" :library "Callback.register"]
+    [#"caml_oi_dynlink_.*" :core [core/eval unit/init] {:linking :run-time-code} "Dynlink on oi: a unit's Lambda text read, compiled and run at run time (OC220 (a))"]
+    ;; Obj
+    ["caml_obj_tag" :core [obj/tag] {:memory :manual-in-managed :state :value} "Obj.tag: an immediate's, a block's, a string's, a float's tag as an int"]
+    ["caml_obj_size" :core [obj/array-len] {:memory :manual-in-managed}]
+    [#"caml_obj_block|caml_obj_with_tag|caml_obj_dup" :core [obj/new] {:memory :manual-in-managed}]
+    ["caml_obj_set_tag" :core [obj/set] {:memory :manual-in-managed} "a block's tag changed in place"]
+    ["caml_obj_raw_field" :core [obj/get] {:memory :manual-in-managed}]
+    ["caml_obj_set_raw_field" :core [obj/set] {:memory :manual-in-managed}]
+    ["caml_obj_add_offset" :core [flat/offset] {:memory :manual-in-managed} "an infix pointer into a block"]
+    [#"caml_obj_reachable_words|caml_obj_is_shared" :library {:memory :managed} "the heap's own questions"]
+    ["caml_obj_compare_and_swap" :core [place/cas conc/atomic] {:state :place-rmw}]
+    [#"caml_fresh_oo_id|caml_set_oo_id" :core [obj/identity-hash] "an object's or an extension constructor's identity, from a counter"]
+    ["caml_get_public_method" :core [obj/send] {:dispatch :method-table} "a method by its label's hash"]
+    ;; lazy values
+    ["caml_lazy_make_forward" :core [lazy/thunk]]
+    [#"caml_lazy_update_to_forcing|caml_lazy_update_to_forward|caml_lazy_reset_to_lazy" :core [lazy/force] {:evaluation :explicit-laziness}
+     "Lazy.force's states: a lazy block marked forcing (a recursive or concurrent force raises Lazy.Undefined), then made a forward to its value, or reset when the computation raised"]
+    ;; recursive values
+    [#"caml_alloc_dummy|caml_alloc_dummy_function|caml_alloc_dummy_float|caml_alloc_dummy_lazy" :core [obj/new] "let rec of values: a block of the final size allocated before the values exist"]
+    [#"caml_update_dummy|caml_update_dummy_lazy" :core [obj/set] {:state :place-write} "the dummy filled with the computed value's fields"]
+    ;; effects
+    ["caml_alloc_stack" :core [dc/prompt] {:control :one-shot} "a fiber with its three handlers, run by runstack"]
+    [#"caml_continuation_use_noexc|caml_continuation_use_and_update_handler_noexc" :core [dc/resume] {:control :one-shot}
+     "a continuation taken for its one use (a second use raises Continuation_already_resumed); the second rebinds its handlers (reperform)"]
+    ["caml_get_continuation_callstack" :library]
+    ;; domains
+    ["caml_domain_spawn" :core [conc/spawn] {:control :threads :concurrency :ocaml5} "a domain as a goroutine under oi's interpreter lock"]
+    [#"caml_domain_dls_set|caml_domain_dls_get" :core [conc/thread-local]]
+    ["caml_domain_dls_compare_and_set" :core [conc/thread-local place/cas] {:state :place-rmw}]
+    ["caml_atomic_load_field" :core [conc/atomic] {:state :place-read :concurrency :ocaml5}]
+    ["caml_atomic_exchange_field" :core [conc/atomic place/swap] {:state :place-rmw :concurrency :ocaml5}]
+    ["caml_atomic_cas_field" :core [conc/atomic place/cas] {:state :place-rmw :concurrency :ocaml5}]
+    ["caml_atomic_fetch_add_field" :core [conc/atomic num/int] {:state :place-rmw :concurrency :ocaml5}]
+    ["caml_atomic_make_contended" :core [obj/new] "an atomic's block padded against false sharing"]
+    ["caml_process_pending_actions_with_root" :core [conc/yield] "signals' handlers and finalisers run"]
+    [#"caml_ml_mutex_.*|caml_ml_condition_.*" :library {:concurrency :ocaml5}
+     "Mutex and Condition: the stdlib's, waiting on the interpreter lock's condition (as Go's sync is Go's library)"]]}]}

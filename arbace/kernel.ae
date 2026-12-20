@@ -1,0 +1,505 @@
+(ns arbace.kernel
+  "The core's kernel (doc/core/SPEC.md; doc/core/PLAN.md, CR1; doc/CORE-SURVEY.md, CRS1 (c), CRS2 (b) and D1): a unit's text
+  read into forms and printed back canonically, its shape and its operations' identity checked. The forms are the MLIR crop's
+  (doc/mlir/SPEC.md §2-§5) with a unit's header and every operation's and block's stable id and superseded ids (SPEC.md §6);
+  nothing here knows a dialect.
+
+  A unit is {:header H :forms [FORM ...]}: H the header's map ({:next-id N :source S}), the forms the top-level operations and
+  MLIR's top-level forms (attr-alias-def, type-alias-def, file-metadata).
+
+  -main read FILE...     each unit read and checked: its problems, one a line; exit 1 on a problem
+  -main print FILE       the unit's canonical text on stdout
+  -main succession OLD NEW
+                         NEW judged as a later version of OLD (each read with no problem, then succession-problems); exit 1 on
+                         a problem
+  -main check ROOT       the samples test/core/kernel/*.core (read, no problem, printed back byte for byte), the pairs of
+                         test/core/kernel/succession.edn (OLD NEW: NEW a later version of OLD) and the negative controls
+                         test/core/kernel/controls.edn; exit 1 when a sample or a pair fails or a control passes"
+  (:require [arbace.string :as str]
+            [arbace.walk :as walk]))
+
+(set! *warn-on-reflection* true)
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the forms
+
+(def op-keys
+  "The keys after an operation's operands, in the order they are written (SPEC.md §3)."
+  [:succ :props :regions :attrs :type :loc :id :from])
+
+(def ^:private key-rank (zipmap op-keys (range)))
+
+(def top-heads
+  "The heads of MLIR's top-level forms a unit may hold beside its operations (doc/mlir/SPEC.md §5)."
+  #{'attr-alias-def 'type-alias-def 'file-metadata})
+
+(defn op? [x] (and (seq? x) (= 'op (first x))))
+
+(defn op-pairs "An operation's keys after the operands with their values: [[K V] ...], as written." [op]
+  (mapv vec (partition 2 (drop 4 op))))
+
+(defn op-opts "An operation's keys after the operands as a map." [op] (into {} (op-pairs op)))
+
+(defn op-name [op] (nth op 2 nil))
+
+(defn- rebuild [op pairs] (apply list (concat (take 4 op) (apply concat pairs))))
+
+(def block-keys
+  "The keys after a block's arguments, before its operations, in the order they are written (SPEC.md §4)."
+  [:id :from])
+
+(def ^:private block-key-rank (zipmap block-keys (range)))
+
+(defn block-pairs "A block's keys after its arguments with their values: [[K V] ...], as written." [b]
+  (loop [xs (drop 3 b) out []]
+    (if (and (keyword? (first xs)) (next xs)) (recur (nnext xs) (conj out [(first xs) (second xs)])) out)))
+
+(defn block-opts "A block's keys after its arguments as a map." [b] (into {} (block-pairs b)))
+
+(defn block-ops "A block's operations, after its arguments and its keys." [b] (drop (+ 3 (* 2 (count (block-pairs b)))) b))
+
+(defn- rebuild-block [b pairs ops] (apply list (concat (take 3 b) (apply concat pairs) ops)))
+
+(defn map-ops
+  "FORMS with f applied to every operation and g (when given) to every block, in creation order (SPEC.md §6): an operation
+  before its regions' blocks, a block before its operations (f sees an operation with its regions as they were, g a block with
+  its operations as they were; they are then rebuilt from f's and g's results). Eager, so that f and g may count."
+  ([f forms] (map-ops f identity forms))
+  ([f g forms]
+  (letfn [(walk [op]
+            (let [op (f op)]
+              (if-not (some #(= :regions (first %)) (op-pairs op))
+                op
+                (rebuild op (mapv (fn [[k v]]
+                                    (if (= k :regions)
+                                      [k (mapv (fn [r]
+                                                 (apply list 'region
+                                                        (mapv (fn [b] (let [b (g b)] (rebuild-block b (block-pairs b) (mapv walk (block-ops b)))))
+                                                              (rest r))))
+                                               v)]
+                                      [k v]))
+                                  (op-pairs op))))))]
+    (mapv #(if (op? %) (walk %) %) forms))))
+
+(defn all-ops
+  "Every operation of FORMS with its path, in the text's order: [[PATH OP] ...], PATH a string naming where it is."
+  [forms]
+  (let [out (transient [])]
+    (letfn [(walk [path op]
+              (conj! out [path op])
+              (doseq [[ri r] (map-indexed vector (:regions (op-opts op)))
+                      [bi b] (map-indexed vector (when (seq? r) (rest r)))
+                      [oi o] (map-indexed vector (when (seq? b) (block-ops b)))
+                      :when (op? o)]
+                (walk (str path ", region " ri ", block " bi (when (seq? b) (str " " (pr-str (second b)))) ", op " oi " (" (op-name o) ")") o)))]
+      (doseq [[i x] (map-indexed vector forms) :when (op? x)]
+        (walk (str "form " i " (" (op-name x) ")") x)))
+    (persistent! out)))
+
+(defn id-items
+  "Every operation and block of FORMS with its path, in creation order (SPEC.md §6: an operation, then each of its regions'
+  blocks followed by the block's operations): [[PATH NODE] ...], NODE an operation or a block, PATH a string naming where it is."
+  [forms]
+  (let [out (transient [])]
+    (letfn [(walk [path op]
+              (conj! out [path op])
+              (doseq [[ri r] (map-indexed vector (:regions (op-opts op)))
+                      [bi b] (map-indexed vector (when (seq? r) (rest r)))
+                      :when (seq? b)
+                      :let [bp (str path ", region " ri ", block " bi " " (pr-str (second b)))]]
+                (conj! out [bp b])
+                (doseq [[oi o] (map-indexed vector (block-ops b)) :when (op? o)]
+                  (walk (str bp ", op " oi " (" (op-name o) ")") o))))]
+      (doseq [[i x] (map-indexed vector forms) :when (op? x)]
+        (walk (str "form " i " (" (op-name x) ")") x)))
+    (persistent! out)))
+
+(defn node-opts "An operation's or a block's keys as a map." [x] (if (op? x) (op-opts x) (block-opts x)))
+
+(defn assign-ids
+  "FORMS with every operation and block that has no id given the next one, in creation order (SPEC.md §6: an operation, then its
+  regions' blocks, each before its own operations): [FORMS NEXT-ID]."
+  [forms next-id]
+  (let [n (volatile! next-id)
+        give (fn [ps rank] (when-not (some #(= :id (first %)) ps)
+                             (let [i @n] (vswap! n inc) (sort-by #(rank (first %) 99) (conj ps [:id i])))))
+        fs (map-ops (fn [op] (if-let [ps (give (op-pairs op) key-rank)] (rebuild op ps) op))
+                    (fn [b] (if-let [ps (give (block-pairs b) block-key-rank)] (rebuild-block b ps (block-ops b)) b))
+                    forms)]
+    [fs @n]))
+
+(defn strip-ids
+  "FORMS without the kernel's identity (the operations' and the blocks' :id and :from): MLIR's forms again."
+  [forms]
+  (map-ops (fn [op] (rebuild op (filterv #(not (#{:id :from} (first %))) (op-pairs op))))
+           (fn [b] (rebuild-block b [] (block-ops b)))
+           forms))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the printer (SPEC.md §2's layout)
+
+(declare pr-into)
+
+(defn pr-data "A value's canonical text: maps and sets in the order of their members' printed text, no commas." ^String [x]
+  (let [sb (StringBuilder.)] (pr-into sb x) (.toString sb)))
+
+(defn- pr-items [^StringBuilder sb ^String open ^String close xs]
+  (.append sb open)
+  (loop [xs (seq xs) first? true]
+    (when xs
+      (when-not first? (.append sb " "))
+      (pr-into sb (first xs))
+      (recur (next xs) false)))
+  (.append sb close))
+
+(defn- pr-into [^StringBuilder sb x]
+  (cond
+    (seq? x) (pr-items sb "(" ")" x)
+    (vector? x) (pr-items sb "[" "]" x)
+    (map? x) (pr-items sb "{" "}" (mapcat (fn [[_ k v]] [k v]) (sort-by first (map (fn [[k v]] [(pr-data k) k v]) x))))
+    (set? x) (pr-items sb "#{" "}" (map second (sort-by first (map (fn [m] [(pr-data m) m]) x))))
+    :else (.append sb (pr-str x))))
+
+(defn- indent ^String [^long d] (apply str (repeat (* 2 d) \space)))
+
+(defn- emit-op [^StringBuilder sb op ^long depth]
+  (let [ps (op-pairs op)
+        kv (fn [[k v]] (.append sb " ") (.append sb (str k)) (.append sb " ") (pr-into sb v))]
+    (.append sb (indent depth))
+    (.append sb "(op ") (pr-into sb (nth op 1)) (.append sb " ") (pr-into sb (nth op 2)) (.append sb " ") (pr-into sb (nth op 3))
+    (if-not (some #(= :regions (first %)) ps)
+      (do (run! kv ps) (.append sb ")\n"))
+      (let [[before [[_ rs] & after]] (split-with #(not= :regions (first %)) ps)]
+        (run! kv before)
+        (.append sb " :regions [\n")
+        (doseq [r rs]
+          (.append sb (indent (inc depth))) (.append sb "(region\n")
+          (doseq [b (rest r)]
+            (.append sb (indent (+ depth 2))) (.append sb "(block ") (pr-into sb (nth b 1)) (.append sb " ") (pr-into sb (nth b 2))
+            (run! kv (block-pairs b))
+            (.append sb "\n")
+            (doseq [o (block-ops b)] (emit-op sb o (+ depth 3)))
+            (.append sb (indent (+ depth 2))) (.append sb ")\n"))
+          (.append sb (indent (inc depth))) (.append sb ")\n"))
+        (.append sb (indent depth)) (.append sb "]")
+        (run! kv after)
+        (.append sb ")\n")))))
+
+(defn print-unit "A unit's canonical text." ^String [{:keys [header forms]}]
+  (let [sb (StringBuilder.)]
+    (.append sb "(core/unit ") (pr-into sb header) (.append sb ")\n")
+    (doseq [x forms]
+      (if (op? x) (emit-op sb x 0) (do (pr-into sb x) (.append sb "\n"))))
+    (.toString sb)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the reader and its checks
+
+(defn read-forms "Every form of a text, by the Clojure reader (no evaluation)." [^String s]
+  (let [r (java.io.PushbackReader. (java.io.StringReader. s))
+        eof (Object.)]
+    (binding [*read-eval* false]
+      (loop [out []] (let [x (read r false eof)] (if (identical? x eof) out (recur (conj out x))))))))
+
+(defn- value-name? [x] (and (symbol? x) (nil? (namespace x)) (str/starts-with? (name x) "%") (> (count (name x)) 1)))
+(defn- block-name? [x] (or (string? x) (and (symbol? x) (not (value-name? x)))))
+(defn- pos-integer? [x] (and (integer? x) (pos? x)))
+
+(def ^:private readable-names
+  "Each symbol and keyword met: whether its printed text reads back to it (a cache: a name is judged once; cleared past
+  readable-names-max names, so that a long REPL session does not grow it without bound)."
+  (java.util.concurrent.ConcurrentHashMap.))
+
+(def ^:private readable-names-max 200000)
+
+(defn- readable-name? [x]
+  (let [^java.util.concurrent.ConcurrentHashMap m readable-names
+        c (.get m x)]
+    (if (some? c)
+      c
+      (let [ok (boolean (try (= x (binding [*read-eval* false] (read-string (pr-str x)))) (catch Exception _ false)))]
+        (when (>= (.size m) (long readable-names-max)) (.clear m))
+        (.put m x ok)
+        ok))))
+
+(defn- not-data
+  "The first value of X that is not plain data (SPEC.md §1), or nil: [VALUE WHY]. Numbers are integers only; a symbol or a
+  keyword must read back to itself."
+  [x]
+  (cond
+    (or (nil? x) (boolean? x) (integer? x) (string? x)) nil
+    (or (symbol? x) (keyword? x)) (when-not (readable-name? x) [x "a name whose text does not read back to it"])
+    (map? x) (some (fn [[k v]] (or (not-data k) (not-data v))) x)
+    (or (seq? x) (vector? x) (set? x)) (some not-data x)
+    :else [x (.getName ^Class (class x))]))
+
+(declare op-problems)
+
+(defn- id-key-problems
+  "The problems of an :id's or a :from's value (SPEC.md §3, §4), at PATH; nil for another key."
+  [path k v]
+  (case k
+    :id (when-not (pos-integer? v) [(str path ": :id is a positive integer: " (pr-data v))])
+    :from (when-not (and (vector? v) (seq v) (every? pos-integer? v) (apply < v))
+            [(str path ": :from is a vector of positive integers, ascending, without repeats: " (pr-data v))])
+    nil))
+
+(defn- region-problems [path r]
+  (if-not (and (seq? r) (= 'region (first r)))
+    [(str path ": a region is not (region BLOCK ...): " (pr-data r))]
+    (vec (for [[bi b] (map-indexed vector (rest r))
+               p (let [bp (str path ", block " bi)]
+                   (if-not (and (seq? b) (= 'block (first b)) (>= (count b) 3))
+                     [(str bp ": a block is not (block NAME [ARG ...] :id N :from [N ...] OP ...): " (pr-data b))]
+                     (let [[_ n args] b
+                           kps (block-pairs b)
+                           ops (block-ops b)]
+                       (concat
+                         (when-not (or (block-name? n) (and (nil? n) (zero? bi)))
+                           [(str bp ": a block's name is a symbol or a string (nil only for the entry block): " (pr-data n))])
+                         (if-not (vector? args)
+                           [(str bp ": a block's arguments are a vector: " (pr-data args))]
+                           (for [a args
+                                 :when (not (and (vector? a) (<= 2 (count a) 3) (value-name? (first a))))]
+                             (str bp ": a block argument is [%NAME TYPE] or [%NAME TYPE LOC]: " (pr-data a))))
+                         (for [[k _] kps :when (not (contains? block-key-rank k))] (str bp ": unknown block key " (pr-data k)))
+                         (for [[[a _] [c _]] (partition 2 1 kps)
+                               :when (and (contains? block-key-rank a) (contains? block-key-rank c)
+                                          (>= (long (block-key-rank a)) (long (block-key-rank c))))]
+                           (str bp ": block key " c " after " a " (the order is " (str/join " " block-keys) ")"))
+                         (for [[k v] kps p (id-key-problems bp k v)] p)
+                         (for [[oi o] (map-indexed vector ops)
+                               p (if (op? o)
+                                   (op-problems (str bp ", op " oi " (" (op-name o) ")") o)
+                                   [(str bp ", op " oi ": not an operation: " (pr-data o))])]
+                           p)))))]
+           p))))
+
+(defn- op-problems [path op]
+  (if (< (count op) 4)
+    [(str path ": an operation is (op [RESULTS] NAME [OPERANDS] KEY VALUE ...)")]
+    (let [[_ results nm operands & kvs] op
+          ps (partition 2 2 nil kvs)]
+      (vec
+        (concat
+          (when-not (and (vector? results) (every? value-name? results))
+            [(str path ": the results are a vector of value names: " (pr-data results))])
+          (when-not (or (string? nm) (and (symbol? nm) (nil? (namespace nm)) (not (value-name? nm))))
+            [(str path ": an operation's name is a symbol or a string: " (pr-data nm))])
+          (when-not (and (vector? operands) (every? value-name? operands))
+            [(str path ": the operands are a vector of value names: " (pr-data operands))])
+          (when (odd? (count kvs)) [(str path ": a key without its value")])
+          (for [[k _] ps :when (not (contains? key-rank k))] (str path ": unknown key " (pr-data k)))
+          (for [[[a _] [b _]] (partition 2 1 ps)
+                :when (and (contains? key-rank a) (contains? key-rank b) (>= (long (key-rank a)) (long (key-rank b))))]
+            (str path ": key " b " after " a " (the order is " (str/join " " op-keys) ")"))
+          (for [[k v] ps
+                p (case k
+                    :succ (when-not (and (vector? v) (seq v) (every? block-name? v)) [(str path ": :succ is a non-empty vector of block names")])
+                    :regions (if (and (vector? v) (seq v))
+                               (mapcat (fn [i r] (region-problems (str path ", region " i) r)) (range) v)
+                               [(str path ": :regions is a non-empty vector of regions")])
+                    :attrs (when-not (and (map? v) (seq v)) [(str path ": :attrs is a non-empty map")])
+                    (id-key-problems path k v))]
+            p))))))
+
+(defn- source-problems
+  "The problems of a header's :source (SPEC.md §2), WHAT naming it: a map, :crop a keyword, the crop's names for the place
+  strings, integers, keywords or vectors of them. :parent is refused: no unit is split before D3 (SPEC.md §6)."
+  [what s]
+  (if-not (map? s)
+    [(str what " is a map: " (pr-data s))]
+    (concat
+      (when-not (keyword? (:crop s)) [(str what "'s :crop is a keyword naming a crop: " (pr-data (:crop s)))])
+      (for [[k v] s
+            p (cond
+                (not (keyword? k)) [(str what "'s key " (pr-data k) " is not a keyword")]
+                (= k :parent) [(str what "'s :parent: a unit is not split before D3 (CRS21 decides a unit's granularity, its keys and"
+                                    " a split's ids together)")]
+                (not (let [atom? #(or (string? %) (integer? %) (keyword? %))] (or (atom? v) (and (vector? v) (every? atom? v)))))
+                [(str what "'s " k " is a string, an integer, a keyword or a vector of them: " (pr-data v))])]
+        p))))
+
+(defn- header-problems [h]
+  (if-not (map? h)
+    ["the header is (core/unit {:next-id N ...})"]
+    (concat
+      (when-not (pos-integer? (:next-id h)) ["the header's :next-id is a positive integer"])
+      (for [k (keys h) :when (not (#{:next-id :source} k))] (str "the header's key " (pr-data k) " is not :next-id or :source"))
+      (when (contains? h :source) (source-problems "the header's :source" (:source h))))))
+
+(defn identity-problems
+  "The identity rules of SPEC.md §6 over a unit whose shape holds: operations and blocks share the unit's ids."
+  [{:keys [header forms]}]
+  (let [next-id (:next-id header)
+        ops (id-items forms)
+        live (reduce (fn [m [path x]] (if-let [i (:id (node-opts x))] (if (contains? m i) m (assoc m i path)) m)) {} ops)]
+    (vec
+      (concat
+        (for [[path op] ops
+              :let [{:keys [id from]} (node-opts op)]
+              p (concat
+                  (cond (nil? id) [(str path ": no id")]
+                        (not= path (live id)) [(str path ": id " id " given twice (first at " (live id) ")")])
+                  (when (and id (pos-integer? next-id) (>= id next-id)) [(str path ": id " id " is not below :next-id " next-id)])
+                  (for [f from
+                        p (concat (when (and (pos-integer? next-id) (>= f next-id))
+                                    [(str path ": supersedes " f ", not below :next-id " next-id)])
+                                  (when (contains? live f) [(str path ": supersedes " f ", which is live (" (live f) ")")]))]
+                    p))]
+          p)))))
+
+(defn unit-problems
+  "Every problem of a unit: its header, each top-level form's shape, plain data, then (when the shape holds) its identity."
+  [{:keys [header forms] :as u}]
+  (let [shape (vec (concat
+                     (header-problems header)
+                     (for [[i x] (map-indexed vector forms)
+                           p (cond (op? x) (op-problems (str "form " i " (" (op-name x) ")") x)
+                                   (and (seq? x) (top-heads (first x))) nil
+                                   :else [(str "form " i ": not an operation nor " (str/join ", " (sort (map str top-heads)))
+                                               ": " (pr-data x))])]
+                       p)
+                     (when-let [[v why] (not-data (cons header forms))]
+                       [(str "not plain data: " (pr-str v) " (" why ")")])))]
+    (if (seq shape) shape (identity-problems u))))
+
+(defn succession-problems
+  "NEW judged as a later version of OLD (SPEC.md §6, a unit's versions share one id space), both units whose shape and identity
+  hold: NEW's :next-id not below OLD's; every id live in NEW live in OLD or new (at or above OLD's :next-id), never given again
+  nor resurrected, and of the same kind (an operation or a block) when live in both; every id in NEW's :from given by OLD
+  (below its :next-id), live there or already superseded there."
+  [old new]
+  (let [ids (fn [u] (into {} (for [[path x] (id-items (:forms u)) :let [i (:id (node-opts x))] :when i] [i path])))
+        froms (fn [u] (into {} (for [[path x] (id-items (:forms u)) f (:from (node-opts x))] [f path])))
+        on (:next-id (:header old))
+        nn (:next-id (:header new))
+        old-live (ids old)
+        old-from (froms old)
+        old-kind (into {} (for [[_ x] (id-items (:forms old)) :let [i (:id (node-opts x))] :when i] [i (if (op? x) "an operation" "a block")]))]
+    (vec
+      (concat
+        (when (< (long nn) (long on)) [(str "the new :next-id " nn " is below the old :next-id " on)])
+        (for [[path x] (id-items (:forms new))
+              :let [{:keys [id from]} (node-opts x)]
+              p (concat
+                  (let [kind (if (op? x) "an operation" "a block")]
+                    (when (and id (contains? old-kind id) (not= kind (old-kind id)))
+                      [(str path ": id " id " is " kind " here and " (old-kind id) " in the old version (" (old-live id) ")")]))
+                  (when (and id (< (long id) (long on)) (not (contains? old-live id)))
+                    (if (contains? old-from id)
+                      [(str path ": id " id " resurrected: the old version superseded it (" (old-from id) ")")]
+                      [(str path ": id " id " given again: below the old :next-id " on " and not live in the old version")]))
+                  (for [f from
+                        p (cond (>= (long f) (long on))
+                                [(str path ": supersedes " f ", which the old version never gave (its :next-id " on ")")]
+                                (not (or (contains? old-live f) (contains? old-from f)))
+                                [(str path ": supersedes " f ", neither live nor superseded in the old version")])]
+                    p))]
+          p)))))
+
+(defn read-unit
+  "A unit's text read: {:header H :forms [...] :problems [...]} (no problem: the unit holds)."
+  [^String s]
+  (let [xs (try (read-forms s) (catch Exception e {:error (or (.getMessage e) (str (class e)))}))]
+    (if (map? xs)
+      {:header nil :forms [] :problems [(str "read: " (:error xs))]}
+      (let [[h & forms] xs]
+        (if-not (and (seq? h) (= 'core/unit (first h)) (= 2 (count h)))
+          {:header nil :forms (vec forms) :problems ["the first form is not the header (core/unit {:next-id N ...})"]}
+          (let [u {:header (second h) :forms (vec forms)}]
+            (assoc u :problems (unit-problems u))))))))
+
+(defn check-text
+  "A unit's text judged: its problems, and the judge's own when it holds but does not print back byte for byte."
+  [^String s]
+  (let [{:keys [problems] :as u} (read-unit s)]
+    (if (seq problems)
+      problems
+      (let [t (print-unit u)]
+        (if (= t s)
+          []
+          [(str "printed back differs at char " (first (filter #(not= (get t %) (get s %)) (range (inc (max (count s) (count t)))))))])))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the samples and the negative controls
+
+(defn- samples [root]
+  (let [d (java.io.File. (str root "/test/core/kernel"))]
+    (sort (for [^java.io.File f (.listFiles d) :when (str/ends-with? (.getName f) ".core")] (.getName f)))))
+
+(defn- apply-edit [^String s [op a b :as e]]
+  (case op
+    :replace (let [i (.indexOf s ^String a)]
+               (when (neg? i) (throw (ex-info (str "the control's text is not in the sample: " a) {})))
+               (str (subs s 0 i) b (subs s (+ i (count a)))))
+    :append (str s a)
+    :prepend (str a s)
+    :each (reduce apply-edit s (rest e))))
+
+(defn check-succession
+  "Two units' texts judged as versions: each read with no problem, then NEW as a later version of OLD; the problems."
+  [^String old ^String new]
+  (let [o (read-unit old) n (read-unit new)]
+    (if (or (seq (:problems o)) (seq (:problems n)))
+      (concat (map #(str "old: " %) (:problems o)) (map #(str "new: " %) (:problems n)))
+      (succession-problems o n))))
+
+(defn- in-memory
+  "A unit's text read and changed in memory, not through its text: every occurrence of the form OLD's text reads to replaced by
+  the symbol or the keyword NAME (a name no text can write); its problems."
+  [^String s [_ old kind nm]]
+  (let [u (read-unit s)
+        x (first (read-forms old))
+        y (if (= kind :keyword) (keyword nm) (symbol nm))
+        u2 (update u :forms #(walk/postwalk-replace {x y} %))]
+    (when (= (:forms u) (:forms u2)) (throw (ex-info (str "the control's form is not in the sample: " old) {})))
+    (unit-problems u2)))
+
+(defn check
+  "The samples, the pairs and the controls: [[KIND NAME OK DETAIL] ...]. A control changes a sample's text (:edit), a pair's
+  older or newer text (:pair with :edit-old or :edit-new), or a sample's unit in memory (:edit [:in-memory OLD KIND NAME])."
+  [root]
+  (let [dir (str root "/test/core/kernel/")
+        text #(slurp (str dir %))
+        ss (for [f (samples root)]
+             (let [ps (check-text (text f))]
+               [:sample f (empty? ps) (if (seq ps) (str/join "; " ps) "read, printed back byte for byte")]))
+        prs (for [[o n] (first (read-forms (text "succession.edn")))]
+              (let [ps (check-succession (text o) (text n))]
+                [:pair (str o " -> " n) (empty? ps) (if (seq ps) (str/join "; " ps) "a later version: no id given again, lowered or resurrected")]))
+        cs (for [{:keys [name sample edit pair edit-old edit-new expect]} (first (read-forms (text "controls.edn")))]
+             (let [ps (try (cond
+                             pair (let [[o n] pair]
+                                    (check-succession (cond-> (text o) edit-old (apply-edit edit-old))
+                                                      (cond-> (text n) edit-new (apply-edit edit-new))))
+                             (= :in-memory (first edit)) (in-memory (text sample) edit)
+                             :else (check-text (apply-edit (text sample) edit)))
+                           (catch Exception e [(str "control: " (.getMessage e))]))
+                   hit (some #(when (str/includes? % expect) %) ps)]
+               [:control name (boolean hit) (if hit (str "rejected: " hit) (str "not rejected as named (" expect "): " (pr-str ps)))]))]
+    (vec (concat ss prs cs))))
+
+(defn -main [& args]
+  (case (first args)
+    "read" (let [bad (atom 0)]
+             (doseq [f (rest args)]
+               (let [ps (:problems (read-unit (slurp f)))]
+                 (doseq [p ps] (println (str f ": " p)))
+                 (when (seq ps) (swap! bad inc))))
+             (when (pos? (long @bad)) (System/exit 1)))
+    "print" (let [u (read-unit (slurp (second args)))]
+              (if (seq (:problems u))
+                (do (doseq [p (:problems u)] (binding [*out* *err*] (println p))) (System/exit 1))
+                (do (print (print-unit u)) (flush))))
+    "succession" (let [ps (check-succession (slurp (nth args 1)) (slurp (nth args 2)))]
+                   (doseq [p ps] (println (str (nth args 2) ": " p)))
+                   (when (seq ps) (System/exit 1)))
+    "check" (let [rs (check (second args))
+                  bad (remove #(nth % 2) rs)]
+              (doseq [[k n ok d] rs] (println (str "   " (if ok "ok  " "FAIL") " " (name k) " " n ": " d)))
+              (println (str "core.kernel: " (count (filter #(= :sample (first %)) rs)) " sample(s), "
+                            (count (filter #(= :pair (first %)) rs)) " pair(s), "
+                            (count (filter #(= :control (first %)) rs)) " control(s), " (count bad) " failed"))
+              (when (seq bad) (System/exit 1)))
+    (do (println "usage: arbace.kernel read FILE... | print FILE | succession OLD NEW | check ROOT") (System/exit 2))))

@@ -131,6 +131,11 @@ file layer's.
 
 `bin/repr-mlir print --generic` (the default) prints the forms without the layer; `--full` with it.
 
+Metadata is no part of the forms. The reader marks the operations it builds in their forms' metadata (`:mlir/form`, which
+`asm/op-flags` reads into the layer's `:ops`), but a printer asks the flags (`asm/written-as`), never the metadata: forms read back
+from text (the `.ae` text; the core's units, doc/core/SPEC.md) have none, and must print as the reader's forms do (CR1 found
+`linalg.map`'s and `linalg.reduce`'s short forms chosen by metadata, doc/core/SPEC.md §9).
+
 ## 7. The levels and their verdicts
 
 Each section of a corpus is a case `FILE#N` (test/mlir/corpus-tier.tsv's file and 0-based index; the samples
