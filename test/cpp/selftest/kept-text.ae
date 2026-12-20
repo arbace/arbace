@@ -1,0 +1,43 @@
+;; queue 872 (doc/cpp/SPEC.md §3.4): a declaration kept as its text is printed whole and once, wherever it stands. Each program of
+;; test/cpp/selftest/forms-kept/*.cpp is read once for each of its declarations with that one alone kept (arbace.repr.cpp.convert/*keep-text*),
+;; and the print's tokens must be the source's: no specifier, attribute, label or ; lost or doubled, nothing that does not print. A
+;; parameter, a catch clause's declaration and a lambda's parameter have no text of their own: what they stand in is kept.
+(ns cpp-selftest-kept-text (:require [arbace.repr.cpp :as rc] [arbace.repr.cpp.convert :as cv] [arbace.repr.cpp.types :as ty] [arbace.string :as str]))
+
+(defn toks [s]
+  (let [ts (mapv second (ty/tokens s))]
+    (vec (map-indexed (fn [i t] (if (and (= t "class") (pos? i) (#{"<" ","} (ts (dec i)))) "typename" t)) ts))))
+
+(defn differs [a b]
+  (let [i (loop [i 0] (if (and (< i (count a)) (< i (count b)) (= (a i) (b i))) (recur (inc i)) i))]
+    (when-not (= i (count a) (count b))
+      (let [at (fn [v] (str/join " " (subvec v (max 0 (- i 6)) (min (count v) (+ i 10)))))] (str "source: " (at a) " | print: " (at b))))))
+
+(def bad (atom 0))
+(defn check [ok nm msg] (when-not ok (swap! bad inc) (println "BAD " nm msg)))
+
+(doseq [f (sort *command-line-args*)]
+  (let [src (slurp f) nm (.getName (java.io.File. ^String f)) std (or (second (re-find #"(?m)^// std: (\S+)" src)) "gnu++20")
+        want (toks src)
+        ;; the print with the declarations `keep?` says kept, and how many the rule reads
+        run (fn [keep?]
+              (let [seen (java.util.IdentityHashMap.) kept (atom [])
+                    p (binding [cv/*keep-text* (fn [n] (when-not (.containsKey seen n) (.put seen n (.size seen)))
+                                                 (let [k (keep? (.get seen n))] (when k (swap! kept conj (str (:kind n) " " (:name n)))) k))]
+                        (let [r (rc/read-cpp-native f nm std [])] (if (:refused r) (str "refused " (:message r)) (rc/print-cpp (:file-form r) (:forms r)))))]
+                [p (.size seen) (distinct @kept)]))
+        [p0 n] (run (constantly false))
+        d0 (differs want (toks p0))]
+    (check (nil? d0) nm (str "with none kept: " d0))
+    (doseq [i (range n)]
+      (let [[p _ kept] (try (run #(= i %)) (catch Throwable x [nil 0 [(str "crash " x)]]))
+            d (if p (differs want (toks p)) "no print")]
+        (check (nil? d) nm (str (str/join ", " kept) " kept: " d))))
+    (check (pos? (long n)) nm "no declaration read")
+    (println (if (zero? (long @bad)) "ok  " "BAD ") nm n "declarations, each kept alone")))
+;; the judge itself
+(check (some? (differs (toks "for (int i;;)") (toks "for (int i;;;)"))) "control" "a second ; is not seen")
+(check (some? (differs (toks "[[a]] int i;") (toks "int i;"))) "control" "a lost attribute is not seen")
+(println "kept-text:" (count *command-line-args*) "programs," @bad "failing")
+(shutdown-agents)
+(System/exit (if (zero? (long @bad)) 0 1))

@@ -5,7 +5,10 @@
 ;; prints as `typename`, and `__inline` and `__inline__`, as `inline`. Each
 ;; is whole and its `main` returns 0, so a compiler can run it and its print. `// std: S` on the first line names the standard
 ;; (gnu++20 without); `// text: {KIND N}` the items the reader keeps as their text, by
-;; the last part of the read's :texts kinds (checked: a text is never silent, and a form gained or lost is a change to look at). With --print DIR the prints are written there. Read with the Clojure reader.
+;; the last part of the read's :texts kinds (checked: a text is never silent, and a form gained or lost is a change to look at). With --print DIR the prints are written there.
+;; A program that is not written as the printer writes (macros, several declarators, elided spelling: test/cpp/selftest/forms-head/)
+;; has its print beside it, NAME.print, read and compiled once; --record writes one that is not there, and never changes one. Read with
+;; the Clojure reader.
 (ns cpp-selftest-forms-loss (:require [arbace.repr.cpp :as rc] [arbace.repr.cpp.types :as ty] [arbace.string :as str]))
 
 (defn toks [s]
@@ -21,7 +24,15 @@
       (let [at (fn [v] (str/join " " (subvec v (max 0 (- i 4)) (min (count v) (+ i 8)))))]
         (str "source: " (at a) " | print: " (at b))))))
 
+(defn head? [^String f] (str/includes? f "/forms-head/"))
+(defn gold ^java.io.File [^String f] (java.io.File. (str/replace f #"\.cpp$" ".print")))
+
+(defn reread [^String p nm std]
+  (let [t (java.io.File/createTempFile "forms" ".cpp")]
+    (try (spit t p) (rc/read-cpp-native (str t) nm std []) (finally (.delete t)))))
+
 (let [[dir files] (if (= "--print" (first *command-line-args*)) [(second *command-line-args*) (nnext *command-line-args*)] [nil *command-line-args*])
+      [record? files] (if (= "--record" (first files)) [true (next files)] [false files])
       bad (atom 0)
       check (fn [ok nm msg] (when-not ok (swap! bad inc)) (println (if ok "ok  " "BAD ") nm (or msg "")))]
   (doseq [f (sort files)]
@@ -33,10 +44,18 @@
                                [nil (str "refused: " (:message r))]
                                (let [p (rc/print-cpp (:file-form r) (:forms r))]
                                  (when dir (spit (str dir "/" nm) p))
+                                 (when (and record? (head? f) (not (.exists (gold f)))) (spit (gold f) p))
                                  [(reduce-kv (fn [m k v] (if (#{:macro-form :group} k) m (update m (keyword (name k)) (fnil + 0) v))) {} (:texts r))
-                                  (or (lost src p) (when (pos? (long (:declines (:native r)))) (str "declines " (:reasons (:native r)))))])))
+                                  (or (if (head? f)
+                                        (cond (not (.exists (gold f))) "no .print beside it"
+                                              (not= p (slurp (gold f))) (str "not its .print: " (or (lost (slurp (gold f)) p) "the layout"))
+                                              (not= (rc/unit-text r) (rc/unit-text (reread p nm std))) "its second read differs")
+                                        (lost src p))
+                                      (when (seq (:pp-errors (:native r))) (str "preprocessing " (:pp-errors (:native r))))
+                                      (when (pos? (long (:declines (:native r)))) (str "declines " (:reasons (:native r)))))])))
                            (catch Throwable x [nil (str "crash: " x)]))]
       (check (nil? msg) nm msg)
+      (when (and record? (nil? msg) (not= want texts)) (println "     text to state:" (pr-str texts)))
       (when (nil? msg) (check (= want texts) nm (str "items kept as text: " texts)))))
   ;; the judge itself: a token lost, gained or changed is a difference, the spelling it allows is not
   (check (some? (lost "auto &f();" "auto f();")) "control" "a lost & is seen")

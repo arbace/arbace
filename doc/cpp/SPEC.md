@@ -198,7 +198,32 @@ behaviour, `long double`) are classes of the run levels, not of the read.
 
 Two reads by one reader agree on what both lose, so level 1 does not see a loss, and mode `:full` prints the kept text. What the forms
 have no place for is kept as its text (`cpp/text`, counted in the read's `:texts`), never dropped. Held by
-`test/cpp/selftest/forms-loss.sh`: whole programs (`test/cpp/selftest/forms/`), one a kind, whose print's tokens are the source's.
+`test/cpp/selftest/forms-loss.sh`: whole programs, one a kind, whose print's tokens are the source's (`test/cpp/selftest/forms/`), or whose
+print stands beside them where the printer's spelling is another (`test/cpp/selftest/forms-head/`).
+
+**The accounting rule.** What stands in the source between a declaration's first token and its name, and between its declarator and its end,
+the form accounts for, or the declaration is its text. The reader compares the tokens of the declaration's head, the parser's (macros
+expanded, no comment, no directive), with the tokens of the form's print, its own macros expanded: every specifier, the type in its order, the
+declarator, the parameters, what follows them, a template's headers, a class's bases, an enumeration's type. A token on one side alone is a
+difference in both directions. The two kinds it counts: `requires`, a requires-clause the form has no place for (after a header, after a
+declarator), and `unaccounted`, anything else. The rule reads namespace members, class members, local declarations and the declaration of a
+range-for. A class or an enumeration defined inside a declaration's type is compared by itself; a deduction guide and a concept are always
+text; a lambda's form keeps the whole lambda as text when its head has more than `mutable` and a return type.
+
+What it lets differ, and nothing else (`head-norms`; `test/cpp/selftest/head-rule.sh` shows each where it holds and where it must not):
+`:spelling` (`__inline__`, `1U`), `:order` (of the specifiers in one run, of `override final`), `:cv-order` (`int const`, `const volatile`,
+in one run: never across a `*` or the parameters), `:int` (`unsigned int`), `:key` (`struct S *p`, `class` in a header), `:parens` (around the
+declared name alone, or a whole declarator with nothing behind it), `:param-names` (a type's or a nested declarator's, when no other
+parameter uses the name), `:void` (`(void)`), `:enum-int` (a scoped enumeration's `: int`), `:constexpr-const` (the variable's own `const`
+that `constexpr` gives), `:this` (`this->` the print alone writes), `:implicit-int`, and `:attr`, the attributes but `alignas`.
+
+Outside the rule: initializers, default member initializers, function bodies and a constructor's member initializers, which are compared with
+nothing: what the reader loses there it does not find.
+
+**Where a kept text stands.** A declaration's text is whole, from its first attribute or template header to its `;`, and prints once: in an
+init part (`for`, `if`, `switch`) with no second `;`, as a condition `(cpp/decl "P p{1}")`. A parameter's, a catch clause's and a lambda's
+have no text of their own: what they stand in is kept. `test/cpp/selftest/kept-text.sh` keeps each declaration of its programs in turn, at
+every place one can stand.
 
 Forms: a function declared through a typedef of its type (`F f;`, `virtual F p = 0;`, `friend F q;`) is a `c/var` of that type, `(c/var ^F f)`;
 a class with no name and no declarator has its specifiers as metadata, `^:const (cpp/union [] ...)`; an asm label is the name's
@@ -351,7 +376,7 @@ C's §5.3 holds, with these additions:
 
 ### 6.1 Specifiers
 
-C's metadata (`^:static ^:extern ^:thread_local ^:inline ^:constexpr ^:noreturn`) holds; `^:constexpr`, `^:consteval`
+C's metadata (`^:static ^:extern ^:thread_local ^:inline ^:constexpr ^:noreturn`) holds, GNU's `__thread` as `^{:thread_local "__thread"}`; `^:constexpr`, `^:consteval`
 and `^:constinit` are C++'s three, `^:inline` on a variable is C++17's, `^:mutable` on a member, `^:explicit` and
 `{:explicit expr}` for `explicit(e)`, `^:virtual`, `^:friend` (in §7), `^:register` is gone in C++17 and read in
 earlier standards. A declaration's attributes are C's §5.6 (`:c/attrs`, `:c/gnu-attrs`), with the C++ namespaces
