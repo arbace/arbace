@@ -340,12 +340,36 @@ included.
 the bound: 9,990 unary operators, 3,330 parentheses, 9,990 `&` patterns, 9,990 function pointer types, use trees or
 modules. Each is reported as the file's error (`java.lang.StackOverflowError`), the process alive, and unary operators fail
 the same way at the base. A macro call's arguments are parsed again by `mac-args` with a parser of their own; past the
-bound they are refused by name.
+bound they are refused by name (their total, the re-parse budget below).
 
-**The bound does not cover nested macro calls' argument re-parses.** `mac-args` starts each call's parser at level 0, and
-the dump writes every nested call's arguments again (`rsdump/mac-exprs`). The work therefore grows with the square of the
-macro nesting, and no count spans it: a 6 KB file of 2,000-deep `m!(` exhausts 6.2 GB (Go's fatal out of memory, rc 2).
-This is the review's proposed item (after-tag 164).
+**Nested macro calls: a re-parse budget, not the bound (queue 850, after-tag 164).** The dump's facts (`facts`, the
+helper's Facts visitor) parse every macro call's arguments again with a parser of their own (`mac-args`, at level 0),
+a nested call's inside its caller's. `rsdump/mac-exprs` then writes each call's arguments whole, nested calls' token
+streams included, as the helper does. So the output grows with the square of the macro nesting, while the parse and the
+bound see one level a call. Before 850, at b88f4294c, evaluated, with every form printed:
+
+| `m!(` nested | Time | Printed | Peak RSS | Result |
+|---|---|---|---|---|
+| 250 | 1.3 s | 8.4 M characters | 1.3 GB | read |
+| 500 | 5.0 s | 34 M characters | 2.8 GB | read |
+| 1,000 | 21 s | 137 M characters | 6.3 GB | read |
+| 1,500 | | | | Go's fatal out of memory under 8 GiB, rc 2 |
+| 2,000 (6 KB) | | | | Go's fatal out of memory under 8 GiB, rc 2 |
+
+A level count carried into the re-parse would not have bounded it: 2,000 calls are a few thousand levels, within the
+bound. Instead, the walk sums the tokens of every argument stream it parses again (a nested call's tokens counted at
+each call that holds them). Past the budget, before the next re-parse, the file is refused by name: `the macro calls'
+arguments are parsed again past the budget (100000 tokens)` (`arbace.repr.rust.native/*mac-budget*`, data
+`:rust-mac-budget`).
+- **The budget** is 100,000 tokens or four times the file's tokens, the larger.
+- **The deepest real inputs** (the 5,172 files of the bound's scan still on disk: rust-src's library/, hashbrown, libc,
+  test/rust/, the K2 line's c2r output) re-parse at most 29,437 tokens (stdarch's aarch64 neon/generated.rs) and at most
+  1.12 times their own tokens (std/tests/seq-compare.rs).
+- **The cost at the edge:** `m!(` nested 220 deep reads in 2.7 s and 1.1 GB peak RSS, everything printed. The 2,000-deep
+  and 9,990-deep files are refused in 0.2 s, at the 0.77 GB peak RSS of any small file on stage 0, under
+  `ulimit -v 3 GiB`; stage 0 does not start under 2 GiB.
+- The trees verb parses no macro arguments again. At 2,000 deep it reads in 2.4 s and 1.6 GB peak RSS; its text is
+  quadratic in the depth, as for any nesting.
 
 **The checks.** test/rust/bounds-test.bash (test/rust/bounds_test.ae) is run by rust-read-essential:
 - the edges under a bound of 50: 50 open delimiters read and 51 are refused; an else-if chain 50 levels deep reads and
@@ -364,8 +388,12 @@ This is the review's proposed item (after-tag 164).
 - every parser refusal's level one past the bound (the bound checked before the descent);
 - the trees verb names the parser's refusal as the dump verb does: `rsdump/error error: the parse nests beyond MAX-NEST
   (10000)`;
+- the macro calls' re-parse budget: the dumps of `m!(` and `vec![` nested 2,000 deep and `m!(` 9,990 deep refused by
+  name within 60 s; under a budget of 99, a call of 99 argument tokens reads and of 101 is refused, and under 98, the 99
+  are refused; under 300, `m!(` nested 20 deep is refused (each call's arguments under 300, their sum past it); a
+  negative control with the budget lifted;
 - `REPR_RUST_MAX_NEST`'s values, and in the environment `abc`, `0` and `20`;
-- three negative controls (the bound lifted).
+- four negative controls (the bound lifted, the budget lifted).
 
 ## Checks (2026-11-04)
 

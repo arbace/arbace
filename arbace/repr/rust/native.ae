@@ -275,10 +275,28 @@
 ;; The facts (the helper's Facts visitor): every macro call's arguments parsed as expressions, every
 ;; normal attribute's meta item, in rustc_ast::visit's order
 
+;; The macro calls' re-parse budget (queue 850, after-tag 164): every macro call's arguments are parsed again here, a
+;; nested call's inside its caller's, and the dump writes each call's arguments whole (rsdump/mac-exprs, as the helper
+;; does), so the facts grow with the square of the macro nesting while the parse and its bound see one level a call
+;; (845's review, M1: 6 KB of 2,000-deep `m!(` past 6 GB). The tokens of every argument stream parsed again are summed
+;; as the walk goes, and past the budget the file is refused by name before the next re-parse.
+
+(def ^:dynamic *mac-budget*
+  "The macro calls' re-parse budget, in tokens of the argument streams parsed again (each counted at every call it is
+  inside): 100,000 or four times the file's tokens, the larger (a function of the file's token count), or a number (a
+  test's). Past it, the file is refused by name. The deepest real inputs (5,172 files: rust-src's library/, hashbrown,
+  libc, test/rust, the K2 line's c2r output; doc/rust/NATIVE-READER.md) re-parse at most 29,437 tokens and 1.12 times
+  their own."
+  (fn ^long [^long ntoks] (max 100000 (* 4 ntoks))))
+
+(defn- mac-budget ^long [^long ntoks]
+  (let [b *mac-budget*] (long (if (number? b) b (b ntoks)))))
+
 (defn- facts
-  "[mac-exprs meta] of a tree, internal values"
+  "[mac-exprs meta re-parsed] of a tree, internal values (re-parsed: the argument tokens the macro calls parsed again)"
   [tree ^Src src ^objects toks ^ints mt ^long ed]
-  (let [macs (java.util.ArrayList.) metas (java.util.ArrayList.)]
+  (let [macs (java.util.ArrayList.) metas (java.util.ArrayList.)
+        budget (mac-budget (alength toks)) spent (long-array 1)]
     (letfn [(walk [x]
               (cond
                 (seq? x)
@@ -295,6 +313,12 @@
                                delim (ps/fget d :delim)
                                ^TS ts (ps/fget d :tokens)]
                            (when (and (contains? #{'Parenthesis 'Bracket} delim) (instance? TS ts))
+                             (let [k (+ (aget ^longs spent 0) (- (long (.-to ts)) (long (.-from ts))))]
+                               (aset ^longs spent 0 k)
+                               (when (> k budget)
+                                 (let [msg (str "the macro calls' arguments are parsed again past the budget (" budget " tokens)")
+                                       ^Tok o (aget toks (int (dec (.-from ts))))]
+                                   (throw (ex-info msg {:rust-mac-budget budget :diag {:msg msg :lo (.-lo o) :hi (.-hi o) :code nil}})))))
                              (when-let [[kind es] (ps/mac-args src toks mt ed (.-from ts) (.-to ts) (= delim 'Bracket))]
                                (.add macs [(ps/fget (ps/fget d :dspan) :open) kind es])
                                (doseq [e es] (walk e))))))
@@ -305,7 +329,7 @@
                 (vector? x) (stk/ensure-sufficient-stack (doseq [c x] (walk c)))
                 :else nil))]
       (walk tree))
-    [(vec macs) (vec metas)]))
+    [(vec macs) (vec metas) (aget ^longs spent 0)]))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; The dump
