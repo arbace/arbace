@@ -170,6 +170,28 @@ The custom forms' recursions and the aliases (queue 857, after-tag 166):
   read. The walks that apply a whole section's definitions go by it too (the `resolve-aliases` of asmprinter, bytecode_write and
   ops/verify_util, and arbace.mlir.verify's, which stopped at 64): they recursed a link at a time and died of the evaluator's stack between
   4,000 and 12,000 links.
+- Where a type or an attribute is looked at, it is seen through its aliases (task 876; 193's review, findings 1 to 6, and the places
+  the task lists); the forms keep the alias as written. The aliases in scope are the parser's while a section is read
+  (`lex/*alias-scope*`, bound by generic's `parse-section`), and the section's definitions while its forms are walked or verified
+  (asm's `section-items` and `verify-result`). `lex/seen` sees one form through its chain (a check of a kind, a width, a shape);
+  `lex/seen-all` sees the whole form (two types compared as MLIR's uniqued objects compare, `ops/common/same-type?`). An opaque
+  dialect body's `!name` and `#name` are expanded by the section walks (`print/opaque-aliases-expanded`; MLIR's dialect parser
+  sees the aliases' values), not in the forms. Proposed by the author, not ruled: the scope as a dynamic binding rather than an
+  argument through every check (the checks' signatures unchanged); the judge's PRINT differences of `emitc.load : !w` and
+  `async.runtime.store : !v` are the judge's substitution, not the reader's (MLIR prints the alias where the forms keep it).
+- One expansion for every walk (after-tag 194, 219, 220; proposed, not ruled): `lex/expand-aliases` expands each alias once a call
+  and shares it, counts the levels inside the aliases' expansions and refuses past `lex/*max-nest*` by name
+  (`{:mlir/refused :nest}`), a memo's hit charged its height. names/canon keeps its own walk, its expansions memoized in the
+  parser's state (slot 17, `lex/alias-memo`) with their heights: `!tN = tuple<!tN-1, !tN-1>`, which doubled at every alias (16
+  in 1.6 s, 22 in about 100 s at 2b57210ca), reads 40 in 28 ms. asmprinter's, verify_util's, bytecode_write's and
+  arbace.mlir.verify's walks, and arbace.mlir.llvm's, verify-ods's, held-ir's and def-invariants' resolvers go by it (the last
+  three stopped at 64 links or levels, a cycle or `::unresolved` for a valid text).
+- The bytecode reader's regions (after-tag 198; proposed, not ruled) are charged as the text reader charges a region's body, 2
+  against `lex/*max-nest*`, so that the bytecode of every text the reader reads reads back (mlir-opt's module around 499
+  nested regions is the 500th, 1,000 charged); past it, "repr/mlir bytecode: the regions nest D deep, past MAX-NEST (M)",
+  ex-data `{:mlir/refused :nest :depth D :max-nest M :at BYTE :bc/refuse {:what :nest ...}}`. They recursed uncounted and died
+  of StackOverflowError between 1,600 and 1,800 nested regions (3.2 to 3.6 times the bound). A lazily loaded op's regions are
+  read at its depth. MLIR's reader keeps its own stack and has no bound.
 
 Every section of mlir/test reads to the same forms, errors and messages with these as before them (21,126 sections). Held by
 `bin/repr-mlir bounds`
