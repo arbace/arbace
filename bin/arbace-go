@@ -105,6 +105,7 @@
 #        bin/arbace-go --gate-key      prints gate_key (bin/gate's host :gate)
 #        bin/arbace-go --gate-rest-key prints gate_rest_key (the rest of bin/gate's program host :prog:
 #                                      gate_key's files less those the program's units hold, GT5)
+#        bin/arbace-go --first-key     prints first_key, the key of the first build (DH4, below)
 #        bin/arbace-go --compile-aot HOST OUT
 #                                      the checkout's namespaces compiled by HOST (an executable
 #                                      of the checkout's runtime) into OUT/aot, with OUT/aot.key
@@ -127,6 +128,14 @@
 #                     host when its runtime is the checkout's (one j2g run), else by a first
 #                     build of the program (two); 0: the namespaces evaluated (the image of
 #                     prepared namespaces), as before S6
+#   ARBACE_FIRST_BUILD  cache (default), fresh or off: the first build (DH4, doc/DEFINITION-HASH-SURVEY.md §8;
+#                     doc/go/BUILD.md, "The first build by its key"), a program of the checkout's runtime without
+#                     compiled namespaces made when the host's runtime is not the checkout's, to compile them: kept
+#                     by its key (first_key: the runtime and the build's scripts, not the namespaces) in
+#                     ARBACE_GATE_EXES/first-KEY20 and reused at that key (cache); built again and kept (fresh);
+#                     or the build before DH4, the first program built in target/arbace-go and the namespaces
+#                     compiled by its own prepare (off). The shipped build alone (not --build-tests' nor
+#                     --build-java's, which keep their own first builds)
 #   ARBACE_AOT_BASE   a directory holding aot/ and aot.key (the gate's ARBACE_GATE_EXES/KEY20/amd64):
 #                     the compiled namespaces a test or javac's tool build reuses when their key is
 #                     the checkout's (default target/arbace-go; bin/javac-vendor tool's, GT3)
@@ -175,6 +184,11 @@ go_env() { # go_env ARCH [GOOS]
 
 # the seconds since $1 (date +%s)
 since() { echo "$(( $(date +%s) - $1 )) s"; }
+
+case ${ARBACE_FIRST_BUILD:-cache} in
+  cache|fresh|off) ;;
+  *) echo "arbace-go: ARBACE_FIRST_BUILD=$ARBACE_FIRST_BUILD: cache, fresh or off" >&2; exit 2 ;;
+esac
 
 # what a build makes: the shipped executable (the defaults), or the test build (--build-tests:
 # its own j2g output, work modules, executables and logs, beside the shipped one's)
@@ -230,6 +244,18 @@ build() {
       return 1
     fi
     aot_key_write "$dir/aot$variant"
+  elif [ "${ARBACE_AOT:-1}" = 1 ] && [ -z "${aot_phase2:-}" ] && first_cacheable "$hostexe"; then
+    # DH4 (doc/DEFINITION-HASH-SURVEY.md §8, DHS11 (a); doc/go/BUILD.md, "The first build by its key"): the host's runtime
+    # is not the checkout's, so a first build of the checkout's runtime compiles the namespaces. That build is kept by
+    # its key (first_key: the runtime and the build's scripts, not the namespaces) and compiles them as a one-run
+    # build's host does (host_compile: the checkout's sources, ARBACE_PATH_FIRST), so that a change of namespaces alone
+    # reuses it; then one j2g run on the host, as above
+    onepass=1
+    first_host "$hostexe" || return 1
+    rm -rf "$dir/aot$variant" "$dir/aot$variant.key"
+    host_compile "$first_exe" "$dir/aot$variant" || return 1
+    aot_key_write "$dir/aot$variant"
+    j2g_args+=(--input "$dir/aot$variant")
   fi
   if [ -n "$j2g_pid" ]; then
     wait "$j2g_pid" \
@@ -269,6 +295,8 @@ build() {
     fi
   done
   [ $st = 0 ] || return 1
+  # the first build (first_host) ends here: its executable, no image
+  [ -z "${first_only:-}" ] || return 0
   if [ -n "$onepass" ]; then j2g_args=("${saved1[@]}"); fi
   if [ "${ARBACE_AOT:-1}" = 1 ] && [ -z "${aot_phase2:-}" ] && [ -z "$onepass" ]; then
     # standalone S6: the program just built prepares its namespaces and compiles them to class
@@ -315,6 +343,93 @@ aot_reusable() {
     aot_base=$dir aot_tree=aot$variant
   fi
   [ "$(env -u ARBACE_NO_AOT "$1" -e '(print (some? (try (.getField arbace.lang.RT "ID_SPACE") (catch Throwable _ nil))))' 2>"$discard")" = true ]
+}
+
+# first_key: the key of the first build (DH4, doc/DEFINITION-HASH-SURVEY.md §8, DHS11 (a)), the program of the checkout's
+# runtime without compiled namespaces that compiles them when the host's runtime is not the checkout's: what its executable
+# is made from less the namespaces, which it reads from the checkout when it compiles them (host_compile's
+# ARBACE_PATH_FIRST, SA144): the runtime key (bin/lib/version.bash: arbace/lang, go, overlay/jdk, jdk, the crops' Go forms
+# left out), gate_rest_key (the build's scripts, bin/lib, overlay/go, x509roots, the pins, the host executable when named,
+# Go's version), the program's generated resources (arbace_embedded_resources: embedded, read by no RT.load) and what goi's
+# table is made from beside its namespaces (tamago/goroot, tools/godump), and the architecture. Not the translators'
+# namespaces (j2g, the Java forms' front end, repr/go, goi's generator): SA147 (a) keeps them out of the runtime key, for
+# the same reason (the compiling analyzes the runtime's classes; a translation that changed how the compiler behaves
+# shows in the next build and the fixpoint). HOST: the executable the first build's j2g and repr/go run on, by its bytes (stage
+# 0, or J2G_GO_EXE: the fixpoint's copy of stage 0 keys as stage 0 does)
+first_key() {
+  local host=$1
+  [ -f "$host" ] || { echo "arbace-go: first_key: no host executable $host" >&2; return 1; }
+  { echo "first-key: DH4, the first build (c2j's host) by the runtime and the build's scripts"
+    echo "arch $(host_arch)"
+    echo "host $(sha256sum < "$host" | cut -c1-64)"
+    echo "runtime $(arbace_runtime_key "$root")"
+    echo "rest $(gate_rest_key)"
+    (cd "$root" && { arbace_embedded_resources "$root"; find tamago/goroot tools/godump -type f; } | LC_ALL=C sort | xargs -d '\n' sha256sum)
+  } | sha256sum | cut -c1-64
+}
+
+# first_cacheable HOST: does the first build of this build come from first_host? Not with ARBACE_FIRST_BUILD=off, not for a
+# variant (the test build's and javac's tool's first builds translate their own inputs with the runtime), and not when HOST
+# has no id spaces (a program older than S6: the second j2g run would then be the first program's, SA151)
+first_cacheable() {
+  [ "${ARBACE_FIRST_BUILD:-cache}" != off ] && [ -z "$variant" ] && [ ${#j2g_args[@]} = 0 ] \
+    && [ "$(env -u ARBACE_NO_AOT "$1" -e '(print (some? (try (.getField arbace.lang.RT "ID_SPACE") (catch Throwable _ nil))))' 2>"$discard")" = true ]
+}
+
+# first_made DIR KEY ARCH: DIR holds a first build of KEY: its key file, and ARCH/arbace whose SHA-256 is the one recorded
+# beside it when it was kept (a store entry is verified on read: a damaged one is built again, never used)
+first_made() {
+  [ -x "$1/$3/arbace" ] && [ "$(cat "$1/key" 2>"$discard")" = "$2" ] \
+    && [ "$(sha256sum < "$1/$3/arbace" | cut -c1-64)" = "$(cat "$1/$3/arbace.sha256" 2>"$discard")" ]
+}
+
+# first_host HOST: the first build's executable at first_key HOST (sets first_exe): ARBACE_GATE_EXES/first-KEY20/ARCH/arbace when it is
+# there and verifies (ARBACE_FIRST_BUILD=cache), else built (build with first_only: j2g with no compiled namespaces and
+# build-go, the host's architecture alone) and kept there (KEY20.tmp.PID renamed into place; the newest 3 kept by bin/gate
+# --prune, as javac's tools). One build of a key at a time (its lock, .first-KEY20.lock). When the key changed during the
+# build (a source edited meanwhile) the executable is used from target/arbace-go/first-host and not kept
+first_host() {
+  local key store a
+  a=$(host_arch)
+  key=$(first_key "$1") || return 1
+  store=$(arbace_gate_exes "$root")/first-${key:0:20}
+  mkdir -p "$(dirname "$store")" || return 1
+  first_host_locked "$1" "$key" "$store" "$a" 7> "$(dirname "$store")/.$(basename "$store").lock"
+}
+
+first_host_locked() {
+  local host=$1 key=$2 store=$3 a=$4 t0 out
+  flock 7 || return 1
+  if [ "${ARBACE_FIRST_BUILD:-cache}" = cache ] && [ -e "$store" ]; then
+    if first_made "$store" "$key" "$a"; then
+      echo "== the first build: cached ($store, key ${key:0:12}: the runtime and the build's scripts unchanged)" >&2
+      touch "$store"
+      first_exe=$store/$a/arbace
+      return 0
+    fi
+    echo "== the first build at $store does not verify (its key or its executable's SHA-256): built again" >&2
+  fi
+  t0=$(date +%s)
+  echo "== the first build (key ${key:0:12}; ARBACE_FIRST_BUILD=${ARBACE_FIRST_BUILD:-cache}): the checkout's runtime, no compiled namespaces" >&2
+  (first_only=1 aot_phase2=1 arches=$a build) || return 1
+  echo "   the first build: $(since "$t0")" >&2
+  cp "$dir/$a/arbace" "$dir/first-host" || return 1
+  out=$store.tmp.$$
+  rm -rf "${out:?}"
+  if [ "$(first_key "$host")" != "$key" ]; then
+    echo "arbace-go: warning: the first build's inputs changed during the build: not kept (used from $dir/first-host)" >&2
+  elif mkdir -p "$out/$a" && cp "$dir/first-host" "$out/$a/arbace" \
+       && sha256sum < "$out/$a/arbace" | cut -c1-64 > "$out/$a/arbace.sha256" \
+       && arbace_runtime_key "$root" > "$out/runtime" && echo "$key" > "$out/key" \
+       && rm -rf "${store:?}" && mv -T "$out" "$store"; then
+    first_exe=$store/$a/arbace
+    echo "   the first build kept: $store" >&2
+    return 0
+  else
+    echo "arbace-go: warning: the first build could not be kept in $store (used from $dir/first-host)" >&2
+  fi
+  rm -rf "${out:?}"
+  first_exe=$dir/first-host
 }
 
 # pgo_build: the training run of the host's executable with a CPU profile, then each
@@ -1311,7 +1426,7 @@ gate_build() {
     # Refused before anything is built or removed: the executables' root, its parents, javac's tool's directory
     # and any other directory an ARBACE_GATE_CACHE can name
     b=$(basename "$cache")
-    if [ -e "$cache" ] && [ "$b" != "${key:0:20}" ] && { ! gate_made "$cache" || [[ $b == javac-* || $b == cover-* || $b =~ ^[0-9a-f]{20}$ ]]; }; then
+    if [ -e "$cache" ] && [ "$b" != "${key:0:20}" ] && { ! gate_made "$cache" || [[ $b == javac-* || $b == cover-* || $b == first-* || $b =~ ^[0-9a-f]{20}$ ]]; }; then
       echo "arbace-go: $cache is not this key's directory (the checkout's is ${key:0:20}) nor a gate build: not removed; unset ARBACE_GATE_CACHE or name another directory" >&2
       return 1
     fi
@@ -1551,6 +1666,7 @@ case ${1:-} in
   --gate-key) gate_key ;;
   --cover-key) cover_key "$(gate_key)" ;;
   --gate-rest-key) gate_rest_key ;;
+  --first-key) first_key "${J2G_GO_EXE:-$(. "$root/bin/lib/host.bash" && arbace_host_exe)}" ;;
   --build) [ "${2:-}" = --pgo ] && pgo=1; build ;;
   --build-tests) build_tests "${2:-}" ;;
   --build-java) shift; build_java "$@" ;;

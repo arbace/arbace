@@ -180,6 +180,43 @@ program of Go forms pulling `runtime.arbace_getLocal` with `//go:linkname` fails
 without the overlay (`relocation target runtime.arbace_getLocal not defined`) and builds and
 runs with it, for amd64 and for arm64 under `qemu-aarch64`.
 
+## The first build by its key (DH4, 2026-12-20, write-ahead: branch `dh4-1220`, after the reaps-18 tag)
+
+The definition-hash survey's DH4 (doc/DEFINITION-HASH-SURVEY.md §2.1, §2.7, §8; DHS11 (a), the user 2026-12-18). When the
+host's runtime is not the checkout's (stage 0 after any runtime change since the seed: every gate build), the namespaces are
+compiled by a **first build**, a program of the checkout's runtime with no compiled namespaces, and j2g then runs again with
+c2j's tree (SA144). That first build took 2,018 of the 5,125 s of GG5's fourth clean run's `go-build` (j2g 1,134 s, the print
+and `go build` 884 s), and it was made again on every change of `gate_key`, a namespace's included, though what it does there
+depends on the runtime and not on the namespaces.
+
+- **Its key**, `bin/arbace-go --first-key` (`first_key`): the host's bytes (stage 0, or `J2G_GO_EXE`), the runtime key
+  (`arbace_runtime_key`), `gate_rest_key` (the build's scripts, `bin/lib`, `overlay/go`, `x509roots`, the pins, Go's version),
+  the program's generated resources (`arbace_embedded_resources`), what goi's table is made from beside its namespaces
+  (`tamago/goroot`, `tools/godump`) and the architecture. Not the namespaces, the translators' among them (j2g, the Java
+  forms' front end, repr/go, goi's generator) nor `jdk/edge.edn`: SA147 (a) keeps them out of the runtime key for the same
+  reason.
+- **Its store**: `ARBACE_GATE_EXES/first-KEY20/` (the main checkout's `.tmp/gate-exe`, shared by the worktrees): `key`,
+  `runtime`, `ARCH/arbace` and `ARCH/arbace.sha256`, verified on every read (a damaged entry is built again, never used), one
+  build of a key at a time (`.first-KEY20.lock`), the newest 3 kept by `bin/gate --prune` as a kind of their own. A key that
+  moved while the first build ran keeps nothing (the executable is used from `target/arbace-go/first-host`).
+- **Its use**: the namespaces are compiled on it as on a host of the checkout's runtime (`host_compile`: the checkout's sources,
+  `ARBACE_PATH_FIRST`, no compiled loader, no image), then one j2g run on the host. Before DH4 the first program compiled them by
+  its own `prepare` from the sources embedded in it; SA144 (a) holds the two ways to the same tree. The shipped build alone:
+  `--build-tests` and `--build-java` keep their own first builds (their j2g inputs are not the runtime's alone), and so does a
+  host without id spaces.
+- `ARBACE_FIRST_BUILD`: `cache` (the default), `fresh` (built again and kept), `off` (the build before DH4). The clean run's
+  clone starts with an empty store, so its first build is always cold: the periodic cold comparison.
+
+Owed before it lands (a build each; not while a clean run holds the host): the gate's executable built at a commit with
+`ARBACE_FIRST_BUILD=fresh` equal byte for byte to the one built after a namespace-only commit reused the first build, both
+against a cold build at that commit (its aot/ and j2g/ trees `diff -r` equal), and `ARBACE_FIRST_BUILD=off` against `fresh`
+at one commit (SA144's claim, measured again). Measured without a build (2026-12-20): computing the key takes about 2 s (the
+host's 849 MB read once); on `main`'s 104 non-merge commits after the trim, 7 moved `gate_key` and none `first_key`; on
+arbace-2026's 1,260 commits from 2026-12-06 to its final tag that touched the keys' paths, 124 moved `gate_key`, 90 of them
+`first_key` too (73 by the runtime's own work of those days: jrt, the bytecode loader, `jdk/`; 17 by scripts alone, mostly
+`bin/lib` files no build reads, such as `frozen.bash`, `gate-run.bash` and the crop list in `version.bash`), 34 would have
+reused the first build.
+
 ## The build in bounded steps (2026-11-20, write-ahead)
 
 The user (2026-11-20): javac's tool build is a real bottleneck; split it into digestible chunks.
