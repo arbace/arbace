@@ -220,6 +220,22 @@
                              nil)))
                    ops))))
 
+(defn form-head "The head of an operation's C form, nil for an atom's." [op]
+  (let [f (un (cs/undatum (:c.form (attrs op))))] (when (seq? f) (first f))))
+
+(defn- local-labels? "A walk's entry of a __label__ declaration, held as its C form." [[o]]
+  (and (= "core.form" (oname o)) (= 'c/local-labels (form-head o))))
+
+(defn- local-label-jump?
+  "Whether a nested function of these operations (a function's walk) jumps to one of the function's own labels or takes its
+  address (ci's longjmp out of the nested function's frame), or two blocks of the function label one name (Go's labels are the
+  function's)."
+  [ops]
+  (let [lbl (fn [o] (second (un (:c.form (attrs o))))) nested? (fn [ps] (some #(= "unit.defn" (oname %)) (rest ps)))
+        own (for [[o ps] ops :when (and (= "cf.label" (oname o)) (not (nested? ps)))] (lbl o))]
+    (boolean (or (and (seq own) (not (apply distinct? own)))
+                 (some (fn [[o ps]] (and (#{"cf.br" "core.label-addr"} (oname o)) (nested? ps) (some #{(lbl o)} own))) ops)))))
+
 (defn- jump-out-of-stmt-expr? [ops]
   (boolean
     (some (fn [[o ps]]
@@ -244,7 +260,11 @@
         has (fn [n] (pos? (long (get names n 0))))
         calls (vec (for [[o] ops :when (#{"core.call" "core.builtin"} (oname o))] [(oname o) (callee o)]))
         machine (cond-> #{}
-                  (has "core.form") (conj :unraised)
+                  ;; a form cstruct keeps as C's; a __label__ declaration is no cause (queue 863, CR4b-Q28 (a): it emits
+                  ;; nothing) but when a nested function jumps to one of the function's labels, or two of its blocks label one
+                  ;; name: :local-label
+                  (some (fn [[o]] (and (= "core.form" (oname o)) (not= 'c/local-labels (form-head o)))) ops) (conj :unraised)
+                  (and (some local-labels? ops) (local-label-jump? ops)) (conj :local-label)
                   ;; an asm statement but an empty template's (queue 803: the builder emits nothing for one, build/empty-asm?)
                   ;; or an empty one reading a volatile object in an input operand, which the builder does not evaluate
                   ;; (queue 822, CR4b-Q17 (a): left machine, ci's own deviation from gcc)
@@ -332,6 +352,8 @@
                                  calls))
      ;; labels as values cgo takes (no cause since queue 822, CR4b-Q22): c2r's dispatch tier (§15.2's D) is its own still
      :labels-taken (boolean (or (has "cf.indirect-br") (has "core.label-addr")))
+     ;; a __label__ declaration (no cause by itself since queue 863, CR4b-Q28): c2r refuses cstruct's core.form still
+     :local-labels (boolean (some local-labels? ops))
      :callees (set (keep (fn [[n c]] (when (= n "core.call") c)) calls))
      :statics (set (map first srefs)) :static-fates srefs
      :params params :helpers helpers
