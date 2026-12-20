@@ -451,6 +451,20 @@ are derived from libffi 3.8.0's pinned release tarball (`test/haskell/target/lib
 and named in the tree's `BORROWED` (none once `target hsc` has run: `bin/repr-haskell target hsc` makes DerivedConstants.h and the
 90 modules, 46 minutes of ci on this host, one process, under 2 GiB; the night's or `haskell-roundtrip`'s first run).
 
+**ci's outputs by asking (after-tag 192, 2026-12-20; built on the VM's recommendation, for the user's ruling).** Until then
+`target_derive` copied `target hsc`'s outputs into the derived tree in place whenever they were there at their key, so the files a
+step read (haskell-read-essential's, hsi-essential's, haskell-lib-check's, haskell-target-probe's) depended on whether
+`haskell-roundtrip` had run before it in the same checkout, and the audit saw `hsc2hs.ae` read by steps that do not declare it. Now
+the derived tree is never changed: it keeps the borrowed DerivedConstants.h and `.hsc` modules (`BORROWED`), and
+`REPR_HASKELL_HSC=ci` gives a copy of its own, `.tmp/repr-haskell/target/derived-ci`, with ci's in their place (kept by the tree's
+and the outputs' keys; refused when `target hsc` has not made them). The steps that run `target hsc` ask for it:
+`haskell-roundtrip` (`REPR_HASKELL_HSC=ci` in its command) and `target compare` (always, haskell-target-oracle's). The item's other
+way, every deriving step keying the hsc tree and declaring it, was not taken: the steps' outputs would still depend on the order, only
+their keys would see it. A tree an earlier `bin/repr-haskell` changed in place (no `derived.pristine`, or `derived.hsc-made`) is
+derived again. `target hsc`'s own programs read the derived tree's DerivedConstants.h (the pack's) on every run, where before a
+rerun read ci's (equal bytes: the comparison above). `test/haskell/target-order-test.bash` holds the rule, ci's outputs stood in by
+marked files at their key.
+
 ## Messages
 
 A module GHC rejects gets, from the native reader, the text `ghc -fno-code` prints for it on standard
