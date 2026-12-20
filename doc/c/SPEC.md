@@ -1552,9 +1552,14 @@ The SysV x86-64 psABI's, which gcc follows (cc's `abi.go` holds the same tables 
   initializer sets it (GNU) is as large as the initializer, designated, braced or not (after-tag 264; build.ae's `flex-extra`).
   An automatic one whose initializer gives the member an element is refused, gcc 15.2's error "non-static initialization of a
   flexible array member" (after-tag 271; main's run of `struct X x = { 1, { 2, 3, 4 } };` in a function; check.ae's
-  `flex-init-bytes`, the walker's count): the elements would lie past the object's storage. The checker refuses it designated,
+  `flex-init`, the walker's count): the elements would lie past the object's storage. The checker refuses it designated,
   in elided braces and as a string too, and takes a `constexpr` one and a compound literal; gcc's answers for those are owed
-  (the branch's .tmp/for-main/271-flex/).
+  (the branch's .tmp/for-main/271-flex/). Of any object, a flexible array member given an element below the object's own
+  members (a union's member's, a structure member's, an array element's) is refused, gcc 15.2's "initialization of flexible
+  array member in a nested context" (879's review 6 (a): main's run of fx1.c; c-typeck.cc's pop_init_level, constructor_depth
+  above 2), and a string for one in an array's element (process_init_element's in_array_p); a string for one in a union's
+  member is taken (check.ae's `flex-init`, the walker's `*iw-levels*`). Beyond fx1.c these follow gcc's source; its runs are
+  owed (the branch's .tmp/for-main/271-nested/).
 - **Enumerated types**: with a fixed underlying type, that type; else gcc's choice from the values (values needing 65 to 128
   bits: `unsigned __int128`, or `__int128` when one is negative, gcc 15.2's c-decl.cc finish_enum 10175-10205 with
   c-common.cc's c_common_type_for_size; queue 826, after-tag 42, `test/c/run/enum-wide.c`: `enum { A = -1, B =

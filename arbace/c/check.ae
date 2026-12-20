@@ -2688,6 +2688,9 @@
 ;; whole: the count's, high rather than low).
 
 (def ^:dynamic *iw* nil)
+(def ^:dynamic *iw-levels*
+  "The kinds of the walker's levels around the one it walks, the object's first (gcc's constructor_depth less one; after-tag 271)."
+  [])
 
 (defn- iw-under [t] (let [t (unq t)] (if (= :enum (:k t)) (unq (enum-under t)) t)))
 (defn- iw-agg? [t] (#{:struct :union :array :vector} (:k (unq t))))
@@ -2760,6 +2763,7 @@
   (gcc's process_init_element keeps the levels of the range's last index). A union takes one member, its first named one
   unless a designator names another. Queue 826, after-tag 40; queue 830."
   [t off els braced top]
+  (binding [*iw-levels* (conj *iw-levels* (:k (iw-as-array t)))]
   (let [t (iw-as-array t)
         off (long off)
         ;; each subobject's events as one entry [key events] (key: the element's index, the member's, a union's 0; nil for a
@@ -2777,7 +2781,11 @@
         seen! (fn [i]
                 (when top (swap! (:top *iw*) max (inc (long i))))
                 (when-let [fx (and (not top) (= :array (:k t)) (nil? (:n t)) (:flex *iw*))]
-                  (swap! fx max (* (inc (long i)) (iw-size (:of t))))))
+                  (swap! fx max (* (inc (long i)) (iw-size (:of t)))))
+                ;; a flexible array member given an element below the object's own members (gcc's pop_init_level,
+                ;; constructor_depth > 2)
+                (when-let [nx (and (not top) (= :array (:k t)) (nil? (:n t)) (> (count *iw-levels*) 2) (:flex-nested *iw*))]
+                  (reset! nx true)))
         out (fn [] (vec (mapcat second ents)))]
     (case (:k t)
       :array
@@ -2873,7 +2881,7 @@
                             (put! (when (iw-whole? st (first els)) (if union? 0 i)) (into uz evs))
                             (recur rst (inc i) bd)))))))))
       ;; a scalar in braces: its first element
-      (iw-fill t off els false))))
+      (iw-fill t off els false)))))
 
 (defn- iw-designated
   "A designator path's rest ds into the object of type t at off, given the value v: [events]."
@@ -2904,6 +2912,9 @@
         s (when (iw-char-array? t) (if (and (iw-init? x) (= 2 (count x))) (second x) x))]
     (when-let [fx (and s (nil? (:n t)) (iw-string? s) (:flex *iw*))]
       (swap! fx max (* (long (or (init-count (:of t) s) 0)) (iw-size (:of t)))))
+    ;; a string for a flexible array member of a structure in an array (gcc's process_init_element, in_array_p)
+    (when-let [nx (and s (nil? (:n t)) (iw-string? s) (some #{:array} *iw-levels*) (:flex-nested *iw*))]
+      (reset! nx true))
     (cond
       (and (iw-init? x) (= 2 (count x)) (iw-char-array? t) (iw-string? (second x))) [[[:string off t (second x)]] (rest els)]
       (iw-init? x)
@@ -2975,27 +2986,33 @@
 
 (declare ptr-conv!)
 
-(defn- flex-init-bytes
-  "The bytes a braced initializer init gives the flexible array member of a structure of type t (its last member, or a
-  structure's last member's, GNU), by the walker: 0 when t has none or the walk cannot follow init (after-tag 271)."
-  ^long [t init]
+(defn- flex-init
+  "What a braced initializer init gives the flexible array members of an object of type t (a structure's last member, or a
+  structure's last member's, GNU; in a union's members and an array's elements), by the walker: {:bytes the most bytes one is
+  given, :nested one given an element below the object's own members, or a string in an array}; nil when t has none or the
+  walk cannot follow init (after-tag 271; gcc 15.2's c-typeck.cc, \"non-static initialization of a flexible array member\",
+  \"initialization of flexible array member in a nested context\")."
+  [t init]
   (letfn [(flex? [t]
             (let [t (unq t)]
               (case (:k t)
-                :array (and (nil? (:n t)) (not (:vla t)))
-                :struct (let [ms (when (:rec t) (.get ^HashMap (:rec t) :members))] (boolean (some #(flex? (:t %)) (take-last 1 ms))))
+                :array (or (and (nil? (:n t)) (not (:vla t))) (flex? (:of t)))
+                :struct (let [ms (when (:rec t) (.get ^HashMap (:rec t) :members))] (boolean (some #(flex? (:t %)) ms)))
+                :union (let [ms (when (:rec t) (.get ^HashMap (:rec t) :members))] (boolean (some #(flex? (:t %)) ms)))
                 false)))]
-    (if (and (= :struct (:k (unq t))) (seq? init) (= 'init (first init)) (flex? t))
+    (when (and (#{:struct :union :array} (:k (unq t))) (seq? init) (= 'init (first init))
+               (let [ut (unq t)] (if (= :array (:k ut)) (flex? (:of ut)) (flex? ut))))
       (let [n (atom 0)
+            nx (atom false)
             rs (cx :results)]
         (try
           (init-walk (unq t) init {:vtype (fn [x] (when rs (:t (.get ^IdentityHashMap rs x))))
                                    :ival (fn [x] (let [v (:v (exi x))] (when (integer? v) v)))
                                    :flex n
+                                   :flex-nested nx
                                    :refuse (fn [& msg] (throw (ex-info (apply str msg) {:c/iw true})))})
-          (catch Exception _ nil))
-        (long @n))
-      0)))
+          {:bytes (long @n) :nested @nx}
+          (catch Exception _ nil))))))
 
 (defn- check-init
   "An initializer's expressions checked (its values' types are the object's, converted). `et`, the element type of a
@@ -3810,11 +3827,14 @@
                                                                                           (unq (:of ut))))) nil) (ex init)))
                 _ (when r (binding [*line* (or (and (seq? init) (:line (meta init))) (:c/init-line (meta f)) *line*)] (ptr-conv! t r "initialization")))
                 ;; after-tag 271: an automatic object's initializer gives its flexible array member no element (gcc 15.2, main's
-                ;; run: `struct X x = { 1, { 2, 3, 4 } };` in a function)
-                _ (when (and (not (file-scope?)) (not (:static m)) (not (:extern m)) (not (:thread_local m)) (not (:constexpr m))
-                             (pos? (flex-init-bytes t init)))
-                    (binding [*line* (or (and (seq? init) (:line (meta init))) (:c/init-line (meta f)) *line*)]
-                      (err! "non-static initialization of a flexible array member")))
+                ;; run: `struct X x = { 1, { 2, 3, 4 } };` in a function), nor any object's one below its own members (879's
+                ;; review 6 (a), fx1.c: a union's member's)
+                fi (flex-init t init)
+                _ (binding [*line* (or (and (seq? init) (:line (meta init))) (:c/init-line (meta f)) *line*)]
+                    (cond (and (not (file-scope?)) (not (:static m)) (not (:extern m)) (not (:thread_local m)) (not (:constexpr m))
+                               (pos? (long (or (:bytes fi) 0))))
+                          (err! "non-static initialization of a flexible array member")
+                          (:nested fi) (err! "initialization of flexible array member in a nested context")))
                 _ (when (:constexpr m) (constexpr-check! t init r))
                 _ (when rs (when r (.put rs init r)) (constexpr-walk! t init rs))
                 ;; c-tails: a constexpr union's initialized member, the only one a constant expression may read
