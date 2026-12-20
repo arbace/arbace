@@ -218,7 +218,8 @@ parameter uses the name), `:void` (`(void)`), `:enum-int` (a scoped enumeration'
 that `constexpr` gives), `:this` (`this->` the print alone writes), `:implicit-int`, and `:attr`, the attributes but `alignas`.
 
 Outside the rule: initializers, default member initializers, function bodies and a constructor's member initializers, which are compared with
-nothing: what the reader loses there it does not find.
+nothing. There a braced list's elements are counted against the source's at each level (a level or element of the tree alone is left out or
+the list is text; `{}` is always an empty list); an expression's lost parts are not found by the reader.
 
 **Where a kept text stands.** A declaration's text is whole, from its first attribute or template header to its `;`, and prints once: in an
 init part (`for`, `if`, `switch`) with no second `;`, as a condition `(cpp/decl "P p{1}")`. A parameter's, a catch clause's and a lambda's
@@ -233,7 +234,8 @@ specification, an export block or a conditional group is its `(cpp/import a)`. `
 
 Text, for want of a piece in the parser's tree, each counted in the read's `:texts` under its own kind (a declaration's as
 `:VarDecl/designator`): `designator`, a braced list with a designator at its level other than `.x = value` (`[2] =`, `.a.b =`,
-`.x{1}`, GNU's `x:`), with an element that has none, out of the members' order, or with a directive in it; `explicit`, the condition of
+`.x{1}`, GNU's `x:`), with an element that has none, out of the members' order, with a directive in it, or written by a macro together
+with its value (`SET(b, 1)`); `explicit`, the condition of
 `explicit(e)` (`^{:explicit (cpp/text "e")}`); `template-args`, a friend operator's (`operator==<>`); `global-name`, a declared name
 written `(::f)`; `binding-pack`, `auto [a, ...b]`; `register`, an unnamed parameter's; `restrict`, a member function's after its
 parameters; `qualified-name`, one whose qualifier or arguments do not read as a name (`decltype(s)::v`).

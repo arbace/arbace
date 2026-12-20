@@ -1,5 +1,5 @@
 // std: gnu++20
-// text: {:designator 4}
+// text: {:designator 3}
 union U { int a; float b; };
 struct X { int x; int y; };
 struct Y { int z; };

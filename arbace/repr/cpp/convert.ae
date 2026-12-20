@@ -491,6 +491,19 @@
           (let [t (str/trim (text-at (tok-off i) (tok-off j)))] (when-not (re-find #"[\n#]|/[/*]" t) t)))
         (join-toks (map tk (range i j))))))
 
+(defn- directive-within?
+  "True when a directive stands between the tokens `i` and `j` of the main file: between two neighbours only space, comments and directives
+  with what they leave out stand."
+  [i j]
+  (loop [k (long i)]
+    (cond (>= k (long j)) false
+          (and (not (tok-mac? k)) (not (tok-mac? (inc k)))
+               (let [a (+ (tok-off k) (count (tk k))) b (tok-off (inc k))]
+                 (and (< a b) (let [t (text-at a b)]
+                                (and t (str/includes? t "#") (re-find #"(?m)^[ \t]*#" (str/replace t #"(?s)/\*.*?\*/|//[^\n]*" " ")))))))
+          true
+          :else (recur (inc k)))))
+
 (defn- skip-headers
   "The index past the template headers at `i`."
   [f i]
@@ -763,7 +776,9 @@
   "A construction's written arguments; a list-initialization through std::initializer_list written with one pair of
   braces (v{1, 2}: the list's braces are the construction's) has the list's elements as its own."
   [n]
-  (let [as (args-of (kids n))
+  (let [e (when (:list n) (decl-end n))
+        ;; queue 872: `bar b {};` with an inherited constructor has an argument in the tree (`bar b{{}};` is another one's call)
+        as (if (and e (= "}" (tk (dec (long e)))) (= "{" (tk (- (long e) 2)))) [] (args-of (kids n)))
         a (first as)
         s (when a (strip a))]
     (if (and (:list n) (= 1 (count as)) (= (kind s) "InitListExpr")
@@ -832,86 +847,72 @@
 
 (declare ^:dynamic *directives*)
 
-(defn- holes?
-  "An InitListExpr with a value-initialized or default-initialized member before a written one, here or in a list
-  without braces of its own inside it."
+(defn- list-elements
+  "Queue 872: the elements written in a braced list, each [first-token past-its-last], split at the commas outside every bracket and template
+  argument list; nil for a list the source writes no braces for (an aggregate's in an elided level). Read from the parser's tokens, so that
+  a level in a level costs its own tokens."
   [n]
-  (let [ks (loop [ks (vec (or (seq (kids n)) (rest (:array_filler n))))]
-             (if (and (seq ks) (#{"ImplicitValueInitExpr" "CXXDefaultInitExpr"} (kind (peek ks)))) (recur (pop ks)) ks))]
-    (boolean (some (fn [k] (or (#{"ImplicitValueInitExpr" "CXXDefaultInitExpr"} (kind k))
-                               (and (= "InitListExpr" (kind k)) (not (some-> (ntext k) ^String (str/trim) (.startsWith "{"))) (holes? k))))
-                   ks))))
+  (when-let [b (decl-begin n)]
+    (when (= "{" (tk b))
+      (loop [i (inc (long b)) s i out []]
+        (let [x (tk i)]
+          (cond
+            (nil? x) nil
+            (= "}" x) (if (< s i) (conj out [s i]) out)
+            (= "," x) (recur (inc i) (inc i) (conj out [s i]))
+            (#{"(" "[" "{"} x) (when-let [e (past-group tk i)] (recur (long e) s out))
+            (and (= "<" x) (word? (tk (dec i)))) (recur (long (or (past-angle tk i) (inc i))) s out)
+            (#{")" "]"} x) nil
+            :else (recur (inc i) s out)))))))
 
-(defn- designated?
-  "A braced list's source text with an element written with a designator (`.x =`, `[2] =`, GNU's `x:`), at its own level; a directive's line in it is no element."
-  [^String t]
-  (and (re-find #"\.\s*[A-Za-z_]|\[|:" t)
-       (let [ts (ty/tokens (str/replace t #"(?m)^[ \t]*#[^\n]*" "")) n (count ts) x (fn [i] (nth (get ts i) 1 nil))]
-         (loop [i 0 d 0]
-           (when (< i n)
-             (let [a (x i)]
-               (cond
-                 (and (= d 1) (#{"{" ","} (x (dec i)))
-                      (or (and (= a ".") (= :id (nth (get ts (inc i)) 0 nil)))
-                          (and (= a "[") (= "=" (x (loop [j i d 0] (cond (>= j n) j
-                                                                         (= "[" (x j)) (recur (inc j) (inc d))
-                                                                         (= "]" (x j)) (if (= d 1) (inc j) (recur (inc j) (dec d)))
-                                                                         :else (recur (inc j) d))))))
-                          (and (= :id (nth (ts i) 0)) (= ":" (x (inc i))) (not= ":" (x (+ i 2))))))
-                 true
-                 (#{"(" "[" "{"} a) (recur (inc i) (inc d))
-                 (#{")" "]" "}"} a) (recur (inc i) (dec d))
-                 :else (recur (inc i) d))))))))
+(defn- designation
+  "How many tokens the designator at the front of a list's element has: 3 for a field's (`.x =`), -1 for another one (`[2] =`, `.a.b =`, `.x{1}`,
+  GNU's `x:`), 0 for none."
+  ^long [[b e]]
+  (let [b (long b) e (long e) x (tk b)]
+    (cond (and (= "." x) (word? (tk (inc b)))) (if (and (= "=" (tk (+ b 2))) (< (+ b 3) e)) 3 -1)
+          (= "[" x) (let [j (long (or (past-group tk b) e))] (if (or (#{"=" "[" "."} (tk j)) (and (< j e) (not (#{"(" "{" "mutable" "->" "<"} (tk j))))) -1 0))
+          (and (word? x) (= ":" (tk (inc b)))) -1
+          :else 0)))
 
-(defn- field-designations
-  "A braced list's source text whose every element is written `.x = value`, as [[:x value-begin value-end] ...] (offsets in the text), or
-  nil: a list with another element or designator (`[2] =`, `.a.b =`, `.x{1}`, `x:`) has none."
-  [^String t]
-  (let [ts (ty/tokens t) n (count ts) x (fn [i] (nth (get ts i) 1 nil))
-        begin (fn [i] (long (nth (ts i) 2))) end (fn [i] (long (nth (ts i) 3)))]
-    (when (= "{" (x 0))
-      (loop [i 1 out []]
-        (cond
-          (and (= "}" (x i)) (= i (dec n)) (seq out)) out
-          (and (= "." (x i)) (= :id (nth (get ts (inc i)) 0 nil)) (= "=" (x (+ i 2))) (< (+ i 3) n))
-          (let [e (loop [j (+ i 3) d 0]
-                    (let [a (x j)]
-                      (cond (nil? a) nil
-                            (and (zero? d) (#{"," "}"} a)) j
-                            (#{"(" "[" "{"} a) (recur (inc j) (inc d))
-                            (#{")" "]" "}"} a) (recur (inc j) (dec d))
-                            :else (recur (inc j) d))))]
-            (when e
-              (recur (long (if (= "," (x e)) (inc (long e)) e))
-                     (conj out [(keyword (utf8 (x (inc i)))) (begin (+ i 3)) (end (dec (long e)))]))))
-          :else nil)))))
+(defn- list-kids
+  "A list's element nodes, those of a level the source writes no braces for in its place (`int a[2][2] = {1, 2, 3, 4}`)."
+  [n]
+  (let [ks (vec (or (seq (kids n)) (rest (:array_filler n)))) ; with an array filler, clang's JSON writes the filler and then the elements under :array_filler
+        implicit #{"ImplicitValueInitExpr" "CXXDefaultInitExpr"}
+        ks (loop [ks ks] (if (and (seq ks) (implicit (kind (peek ks)))) (recur (pop ks)) ks))]
+    (if (some #(and (= "InitListExpr" (kind %)) (not= "{" (some-> (decl-begin %) tk))) ks)
+      (vec (mapcat #(if (and (= "InitListExpr" (kind %)) (not= "{" (some-> (decl-begin %) tk))) (list-kids %) [%]) ks))
+      ks)))
 
 (defn- designated-list
   "An InitListExpr's elements with their designators as keywords, `:x 1 :y 2` (SPEC §6.2), C's shape, when every one is a field's; else a
-  gap, the list's text. The tree's elements less the members the designators skip must be the source's values, one for one by place (a
-  comma in a template's arguments, an out-of-order designator or an invocation writing several elements leaves the text)."
-  [n t]
-  (let [[b e] (rng n)
-        ds (field-designations t)
-        ks (vec (remove #(#{"ImplicitValueInitExpr" "CXXDefaultInitExpr"} (kind %)) (or (seq (kids n)) (rest (:array_filler n)))))]
-    (when-not (and ds (= (count ds) (count ks))
-                   (every? true? (map (fn [[_ vb ve] k] (let [[kb ke] (extent k)] (and kb (= (+ (long b) (long vb)) (long kb)) (= (+ (long b) (long ve)) (long ke))))) ds ks))
-                   (not-any? (fn [d] (< (long b) (long (:off d)) (long e))) *directives*))
+  gap, the list's text. The tree's elements less the members the designators skip must be the source's values, one for one by place (an
+  out-of-order designator, or a level the source does not write, leaves the text)."
+  [n els]
+  (let [ks (vec (remove #(#{"ImplicitValueInitExpr" "CXXDefaultInitExpr"} (kind %)) (or (seq (kids n)) (rest (:array_filler n)))))
+        [b e] (extent n)]
+    (when-not (and (every? #(= 3 (designation %)) els) (= (count els) (count ks))
+                   (every? true? (map (fn [[eb ee] k] (and (= (+ (long eb) 3) (decl-begin k)) (= ee (decl-end k))
+                                                           (or (not= "InitListExpr" (kind k)) (= "{" (tk (decl-begin k))))))
+                                      els ks))
+                   (not-any? (fn [d] (< (long b) (long (:off d)) (long e))) *directives*)
+                   ;; a macro that writes a designator and its value (`#define SET(f, v) .f = v`): the value alone has no spelling
+                   (not-any? (fn [[eb]] (let [eb (long eb)] (and (tok-mac? eb) (tok-mac? (+ eb 3)) (= (tok-off eb) (tok-off (+ eb 3)))))) els)
+                   (not (directive-within? (decl-begin n) (dec (long (decl-end n))))))
       (gap :designator "designators"))
-    (vec (interleave (map first ds) (exs ks)))))
+    (vec (interleave (map (fn [[eb]] (keyword (utf8 (tk (inc (long eb)))))) els) (exs ks)))))
 
-(defn- init-list* [n]
+(defn- init-list* [n els]
   ;; an InitListExpr's written elements (the trailing value-initialized ones are the oracle's)
-  (let [;; with an array filler, clang's JSON writes the filler and then the elements under :array_filler
-        ks (vec (or (seq (kids n)) (rest (:array_filler n))))
-        ks (loop [ks ks] (if (and (seq ks) (#{"ImplicitValueInitExpr" "CXXDefaultInitExpr"} (kind (peek ks)))) (recur (pop ks)) ks))]
+  (let [ks (list-kids n)]
     ;; a member a designator skips, value-initialized or by its default member initializer, in the list or in a list
     ;; clang makes of a nested designator's (.a.y = 2: no braces of its own): the designators are not in the semantic
     ;; form, so the list is its text
     (when (some #(#{"ImplicitValueInitExpr" "CXXDefaultInitExpr"} (kind %)) ks) (gap :init "value-initialized elements inside a list"))
-    (when (some (fn [k] (and (= "InitListExpr" (kind k)) (not (some-> (ntext k) ^String (str/trim) (.startsWith "{"))) (holes? k))) ks)
-      (gap :init "value-initialized elements inside a list"))
     (when (:array_filler n) (when (some #(= (kind %) "DesignatedInitExpr") ks) (gap :designator "designators")))
+    ;; queue 872: as many as the source writes, or the text
+    (when (and els (not= (count els) (count ks))) (gap :init "elements the source does not write"))
     (let [fs (exs ks)]
       (if (seq *directives*)
         (let [[b e] (extent n)
@@ -934,8 +935,8 @@
   "Queue 872: a list written with designators has them (clang's list is the semantic one, the native parser's tree has them in part):
   before, `{[B] = \"b\", [A] = \"a\"}` was `{\"b\", \"a\"}`, another array, and `f({.y = 1})` `f({1})`, another overload."
   [n]
-  (let [t (ntext n)]
-    (if (and t (designated? t)) (designated-list n t) (init-list* n))))
+  (let [els (list-elements n)]
+    (if (some #(not= 0 (designation %)) els) (designated-list n els) (init-list* n els))))
 
 (defn- callee-form [f args] (apply mk (if (or (symbol? f) (seq? f)) f (list 'c/call f)) args))
 
