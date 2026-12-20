@@ -2282,8 +2282,8 @@ the long double conversions and comparisons that 737's routines leave.
   832 ran natively; on amd64 they were 566,480 instructions and a minute's emission. The candidates are now taken, by index,
   while their estimates' sum is at most 4096 instructions: 48 a candidate, a quarter of its aggregates' bytes, four a limb of
   its wide arguments. The estimate beside the emitter's numbers is in `site-cost`'s docstring. Without aggregates and wide
-  values all 64 still fit (3072). The corpora's largest such call is 211 words (arm64), 192 instructions (amd64): no unit of
-  theirs changed by a byte.
+  values all 64 still fit (3072). The corpora's largest such call is 211 words (arm64), 192 instructions (amd64), and the
+  units compared did not change by a byte (§22.5).
 - **What a call leaves out, by name** (the review). A call some of whose candidates are left out, by either limit, has a row
   `cut` of `IMAGE.tsv` (how many of how many, the instructions estimated and emitted) and its exit's line a last field
   `cutLEFT/ALL`; `flatrun --native-report` and `--native-census` then name its steps `core.call-indirect(cut:LEFT/ALL)`, the
@@ -2333,8 +2333,8 @@ output or status.
 | native-many (e) | core.call-indirect 314 | core.call-indirect 114: 102 of two functions with no native entry (goto \*e), 12 first entries | icall-near: the leaf's equality test left out |
 | native-smem (f) | core.call 309 | core.call 42 (30 of them a NaN to a float parameter) | scalar-half: half the parameter's width stored |
 
-The review of queue 862 added (its counts at the fix round's tip; the base and 512972b11 pass none of the three controls'
-runs, their fixtures having no such line):
+The review of queue 862 added the following (its counts at the fix round's tip). At 512972b11 the rule each of the last three
+controls breaks could be broken with every row passing:
 
 | fixture | what it adds | its steps | controls |
 |---|---|---|---|
@@ -2400,12 +2400,26 @@ arm64, 2026-12-20, times UTC; the branch's base is bbfbfa673.
 A first whole run at fda9c51ce (11:06 to 11:13) had one failure of 132: `shape-any`, whose crowding of 8 candidates the new
 limit of 64 took away; 4289c50c4 gives the control its old limit.
 
+The review's fix round, at a0bc26459 (arm64, the same day, under the big-job lock):
+
+| check | at | result |
+|---|---|---|
+| `native-sample --isa arm64` | 14:57 to 15:06 | 146 judged, 0 failed |
+| native-sample's amd64 rows on arm64, the images run by x86i in process (a scratch runner, not of the tree: queue 877) | 15:06 to 15:18 | 128 judged, 0 failed; left out: `k`, `probe poll` and `poll-off` |
+| LIST8 | 15:18 to 15:20 | 8 programs as the evaluator, no call cut |
+| images of 512972b11's emitter and the tip's: LIST8 and ci-run's fnptr-result-width and thread-abort on arm64, fnptr-result-width and atomic-gcc on amd64 | 15:20 to 15:25 | 12 images, byte for byte the same |
+| `native-sample --decode-only`, arm64 and amd64 | 15:25 to 15:30 | 47 and 52 judged, 0 failed |
+| check, enc, flat-sample, flat-compile-sample, c-sample, cstruct-sample | 15:30 | 0 failed |
+
 ### 22.6 What runs only on the main host (x86_64)
 
 amd64's side is checked here as text alone, by the loader's amd64 check. Owed there:
 
-- `bin/core-kernel native-sample` on amd64: 132 judged, 0 failed on arm64; on amd64 the arm64-only rows are left out, the
-  five fixtures' probes, their seven controls, `path no-wrets`, `poll-off`, `wfree` and h256's row and `wide-notop` are new.
+- `bin/core-kernel native-sample` on amd64: **expected, until it ran there**, `131 judged, 0 failed` (arm64's 146 less its
+  own rows; 128 of them judged on x86i here, the other three `k`, `probe poll` and `poll-off`). New since 832: the seven
+  fixtures' probes, `calls cut`, the ten controls of their table, `path no-wrets` twice, `path shape-any`, `poll-off`,
+  `wfree`, h256's row and `wide-notop`.
 - `bin/core-kernel native --cstruct --corpus ci-run` on amd64: 30 programs, 30 as the evaluator, 0 differ.
 - `native --only LIST8` and `native --only TORTURE62` on amd64 (§19.5): 8 and 62 as the evaluator, 0 differ. On arm64 they
-  ran here at the base and at the tip.
+  ran here at the base and at 4289c50c4, LIST8 at the fix round's tip too.
+- Each of the three is to print `calls through pointers with candidates left out: 0`.
