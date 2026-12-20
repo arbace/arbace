@@ -45,6 +45,12 @@ static int stepped(int n) {
   return k * 100 + calls;
 }
 
+/* a function of a value ending in a loop left by its condition's statements (950906-1) */
+static int ends(int n) {
+  while (({ n--; }))
+    calls++;
+}
+
 static int beside(int n) {
   int i, k = 1, s = 0;
   for (i = 0; i < n; i = tick(i), k += i) {
@@ -88,5 +94,7 @@ int main(void) {
   int a[6] = {1, 2, 3, 4, 5, 6};
   printf("%d %d %d %d\n", cross(a, 6), chained(4), stepped(3), beside(6));
   printf("%d %d %d\n", odd(7), twice_in(8), strided(7));
+  ends(4);
+  printf("%d\n", calls);
   return 0;
 }
