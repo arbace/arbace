@@ -1,11 +1,17 @@
 #!/bin/bash
-# javac on Arbace's operands (overlay/jdk/javac/jdk.compiler/jdk/internal/jrt/javac/Main.java; the user's ruling of 2026-12-18,
-# test/java/divergences.edn's :javac-operand-directory retired by it): an operand that is neither a .java file nor a class name
-# (javac's Option.SOURCEFILE) is javac's invalid flag, a .java operand that is no regular file javac's "not a file", each
-# reported as javac's Arguments reports a bad command line (the error, then javac's usage: status 2, nothing compiled), on
-# javac's tool executable (bin/repr-java javac, REPR_JAVA_EXE). Its failing-first control is the tool before the ruling: "//"
-# reached the file manager, whose PathFileObject refused the directory with an uncaught IllegalArgumentException ("directories
-# not supported", status 1). Run by bin/repr-java check (bin/lib/repr-java/check, step 6); writes only under TMPDIR.
+# javac on Arbace's command line (overlay/jdk/javac/jdk.compiler/jdk/internal/jrt/javac/Main.java; the user's ruling of
+# 2026-12-18, test/java/divergences.edn's :javac-operand-directory retired by it), on javac's tool executable (bin/repr-java
+# javac, REPR_JAVA_EXE):
+# - an operand that is neither a .java file nor a class name (javac's Option.SOURCEFILE) is javac's invalid flag, a .java
+#   operand that is no regular file javac's "not a file", each reported as javac's Arguments reports a bad command line
+#   (the error, then javac's usage: status 2, nothing compiled);
+# - an option's value is never an operand (java-javac-1220's second round: the wrapper's option sets are javac's Option
+#   table's 45 names that take the next argument, a --NAME also as --NAME=VALUE, none left javac's req.arg): -h and -s
+#   served, javac's file manager's options the wrapper does not serve (-processorpath, -bootclasspath, ...) refused as
+#   "unsupported on Arbace", javac's other options (--module) handed to javac with their value.
+# Its failing-first control is the tool before the ruling: "//" reached the file manager, whose PathFileObject refused the
+# directory with an uncaught IllegalArgumentException ("directories not supported", status 1), and before the second round
+# -h DIR's DIR was an operand. Run by bin/repr-java check (bin/lib/repr-java/check, step 6); writes only under TMPDIR.
 # Usage: test/repr/java/javac-operands.bash   (exit 0 when every case passes)
 set -u
 src=$(cd "$(dirname "$0")/../../.." && pwd)
@@ -13,8 +19,11 @@ mkdir -p "${TMPDIR:-$src/.tmp/tmp}"
 t=$(mktemp -d "${TMPDIR:-$src/.tmp/tmp}/javac-operands.XXXXXX") || exit 2
 [ -n "${KEEP:-}" ] || trap 'rm -rf "$t"' EXIT
 cd "$t" || exit 2
-mkdir -p dir.java out
+mkdir -p dir.java out lib
 printf 'class T { }\n' > T.java
+printf 'class N { native void f(); }\n' > N.java
+printf 'public class L { }\n' > L.java
+printf 'class UsesL { L l; }\n' > UsesL.java
 printf 'notes\n' > my-notes.txt
 n=0 bad=0
 ok() { n=$((n + 1)); echo "ok   $*"; }
@@ -26,7 +35,7 @@ use --help for a list of possible options'
 # case NAME WANT-STATUS WANT-STDERR ARGS...: javac's run in $t, its status and stderr (every line) as javac's command line gives
 case_() {
   local name=$1 want=$2 err=$3 st; shift 3
-  rm -rf out; mkdir out
+  rm -rf out hdr gen; mkdir out
   "$src/bin/repr-java" javac -d out "$@" > "$name.out" 2> "$name.err"; st=$?
   if [ "$st" = "$want" ] && [ "$(cat "$name.err")" = "$err" ]; then ok "$name: status $st"
   else no "$name: status $st (want $want), stderr: $(head -3 "$name.err" | tr '\n' '|')"; fi
@@ -42,6 +51,31 @@ case_ directory 2 "error: not a file: dir.java
 $usage" dir.java
 case_ source 0 "" T.java
 [ -f out/T.class ] && ok "source: out/T.class" || no "source: no out/T.class"
+
+# the options' values (javac's Option table): -h DIR and -s DIR served (no header for a class without native methods, one
+# for N's), never an operand
+case_ header-dir 0 "" -h hdr T.java
+[ -f out/T.class ] && [ ! -e hdr/T.h ] && ok "header-dir: out/T.class, no header" || no "header-dir: $(ls -R out hdr 2>&1 | tr '\n' ' ')"
+case_ header-native 0 "" -h hdr N.java
+[ -f hdr/N.h ] && grep -q 'Java_N_f' hdr/N.h && ok "header-native: hdr/N.h declares Java_N_f" || no "header-native: no hdr/N.h with Java_N_f"
+case_ source-dir 0 "" -s gen T.java
+[ -f out/T.class ] && ok "source-dir: out/T.class" || no "source-dir: no out/T.class"
+# javac's file manager's options the wrapper does not serve: refused, the value with them
+case_ processorpath 2 "error: unsupported on Arbace: -processorpath pp" -processorpath pp T.java
+case_ bootclasspath 2 "error: unsupported on Arbace: -bootclasspath bcp" -bootclasspath bcp T.java
+case_ processor-path-eq 2 "error: unsupported on Arbace: --processor-path pp" --processor-path=pp T.java
+# --NAME=VALUE of an option the wrapper parses: the class path lib (L compiled into it first)
+"$src/bin/repr-java" javac -d lib L.java > lib.out 2>&1 && [ -f lib/L.class ] || no "class-path-eq: L.java not compiled into lib: $(head -2 lib.out | tr '\n' '|')"
+case_ class-path-eq 0 "" --class-path=lib UsesL.java
+# javac's --module with its value, handed to javac: javac's own check of -m (the API's status, 1 and its count, where javac's
+# command line exits 2: the first line judged)
+rm -rf out; mkdir out
+"$src/bin/repr-java" javac -d out --module m T.java > module.out 2> module.err; st=$?
+if [ "$st" != 0 ] && [ "$(head -1 module.err)" = "error: module source path must be specified if -m option is used" ] && ! grep -q 'invalid flag' module.err
+then ok "module: status $st, javac's -m check"; else no "module: status $st, stderr: $(head -3 module.err | tr '\n' '|')"; fi
+# an option's value missing (javac's req.arg, its primary name)
+case_ no-value 2 "error: --class-path requires an argument
+$usage" T.java -cp
 
 echo "javac-operands: $((n - bad)) of $n passed"
 [ "$bad" = 0 ]

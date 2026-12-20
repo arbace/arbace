@@ -55,16 +55,44 @@ import jdk.internal.opt.CommandLine;
  * (jdk.internal.opt.CommandLine). A file named twice (by any spelling of its path) is compiled once,
  * under its first name, as by javac's command line. An operand that is neither a .java file nor a class name
  * (Option.SOURCEFILE's), the empty one among them, is javac's invalid flag, and a .java operand that is no regular file
- * javac's "not a file", each reported as javac's Arguments reports it, its usage after (the user's ruling of
- * 2026-12-18). The exit status is javac's: 0 when the compilation succeeds, 1 when it reports errors, 2 for a bad
+ * javac's "not a file", each reported as javac's Arguments reports it, its usage after (the user's ruling of 2026-12-18); an option's value is never an operand (OWN, UNSERVED, WITH_ARG:
+ * javac's Option table); -s and -h are the file manager's source and header outputs, and javac's file manager's options
+ * this command line does not serve are refused (unsupported on Arbace). The exit status is javac's: 0 when the compilation succeeds, 1 when it reports errors, 2 for a bad
  * command line.
  */
 public final class Main {
-    /** javac's options that take an argument (the API's, the file manager's are parsed here). */
+    /*
+     * javac's options whose value is the next argument, every name of jdk26u's Option (baf63fb) whose ArgKind is
+     * REQUIRED and whose name ends in neither ':' nor '=' (45 names; a --NAME also takes its value as --NAME=VALUE,
+     * Option.matches), in three sets: those parsed here (OWN, the file manager's this command line serves), those of
+     * javac's file manager it does not serve (UNSERVED), and the rest (WITH_ARG), handed to javac's API with their
+     * value (-encoding among them: the file manager's, handed to it by the API). Until java-javac-1220's second round a
+     * value of an option missing from WITH_ARG was read as an operand (-h ./hdr: "invalid flag: ./hdr").
+     */
+    static final Set<String> OWN = Set.of("-d", "-s", "-h", "-sourcepath", "--source-path", "-cp", "-classpath",
+            "--class-path", "--module-source-path", "--system", "--module-path", "-p", "--patch-module", "--platform");
+    static final Set<String> UNSERVED = Set.of("--processor-path", "-processorpath",
+            "--processor-module-path", "--boot-class-path", "-bootclasspath", "-extdirs", "-endorseddirs",
+            "--upgrade-module-path", "--multi-release");
     static final Set<String> WITH_ARG = Set.of("-source", "--source", "-target", "--target", "--release",
-            "-encoding", "-Xmaxerrs", "-Xmaxwarns", "--add-exports", "--add-reads", "--add-modules",
-            "--limit-modules", "--module-version", "-processor", "--default-module-for-created-files",
-            "-profile");
+            "-encoding", "-Xmaxerrs", "-Xmaxwarns", "-Xstdout", "--add-exports", "--add-opens", "--add-reads",
+            "--add-modules", "--limit-modules", "--module-version", "--module", "-m", "-processor",
+            "--default-module-for-created-files", "-profile", "--debug", "--should-stop", "--diags");
+
+    /** Option's primary name of an option's spelling, as javac's req.arg names it. */
+    static String primary(String a) {
+        return switch (a) {
+            case "-sourcepath" -> "--source-path";
+            case "-cp", "-classpath" -> "--class-path";
+            case "-p" -> "--module-path";
+            case "-processorpath" -> "--processor-path";
+            case "-bootclasspath" -> "--boot-class-path";
+            case "-source" -> "--source";
+            case "-target" -> "--target";
+            case "-m" -> "--module";
+            default -> a;
+        };
+    }
 
     static List<File> path(String p) {
         List<File> fs = new ArrayList<>();
@@ -140,6 +168,8 @@ public final class Main {
         List<File> sourcePath = null;
         List<File> classPath = null;
         File out = null;
+        File sourceOut = null;
+        File headerOut = null;
         List<String[]> patches = new ArrayList<>();
         String moduleSourcePath = null;
         String modulePath = null;
@@ -148,16 +178,37 @@ public final class Main {
         for (int i = 0; i < args.size(); i++) {
             String a = args.get(i);
             boolean more = i + 1 < args.size();
+            // an option parsed here or refused here: its value, --NAME=VALUE's or the next argument (javac's
+            // Option.handleOption: none left is req.arg)
+            String v = null;
+            int eq = a.startsWith("--") ? a.indexOf('=') : -1;
+            if (eq > 0 && (OWN.contains(a.substring(0, eq)) || UNSERVED.contains(a.substring(0, eq)))) {
+                v = a.substring(eq + 1);
+                a = a.substring(0, eq);
+            } else if (OWN.contains(a) || UNSERVED.contains(a)) {
+                if (!more) {
+                    return usage(err, primary(a) + " requires an argument");
+                }
+                v = args.get(++i);
+            }
+            if (UNSERVED.contains(a)) {
+                // javac's file manager's options this command line does not serve (no processor, boot or upgrade path,
+                // no multi-release): refused as --system's and --module-path's are, never read as operands
+                err.println("error: unsupported on Arbace: " + a + " " + v);
+                err.flush();
+                return 2;
+            }
             switch (a) {
-                case "--platform" -> platforms.add(new File(args.get(++i)));
-                case "-d" -> out = new File(args.get(++i));
-                case "-sourcepath", "--source-path" -> sourcePath = path(args.get(++i));
-                case "-cp", "-classpath", "--class-path" -> classPath = path(args.get(++i));
-                case "--module-source-path" -> moduleSourcePath = args.get(++i);
-                case "--system", "--module-path" -> {
-                    String v = args.get(++i);
+                case "--platform" -> platforms.add(new File(v));
+                case "-d" -> out = new File(v);
+                case "-s" -> sourceOut = new File(v);
+                case "-h" -> headerOut = new File(v);
+                case "-sourcepath", "--source-path" -> sourcePath = path(v);
+                case "-cp", "-classpath", "--class-path" -> classPath = path(v);
+                case "--module-source-path" -> moduleSourcePath = v;
+                case "--system", "--module-path", "-p" -> {
                     boolean as = a.equals("--system") ? v.equals("none") : v.isEmpty() || missingOnly(v);
-                    if (as && a.equals("--module-path") && !v.isEmpty()) {
+                    if (as && !a.equals("--system") && !v.isEmpty()) {
                         modulePath = v;
                     }
                     if (!as) {
@@ -167,19 +218,21 @@ public final class Main {
                     }
                 }
                 case "--patch-module" -> {
-                    String p = args.get(++i);
-                    int eq = p.indexOf('=');
-                    if (eq <= 0) {
-                        err.println("error: bad value for --patch-module: " + p);
+                    int peq = v.indexOf('=');
+                    if (peq <= 0) {
+                        err.println("error: bad value for --patch-module: " + v);
                         err.flush();
                         return 2;
                     }
-                    patches.add(new String[] {p.substring(0, eq), p.substring(eq + 1)});
+                    patches.add(new String[] {v.substring(0, peq), v.substring(peq + 1)});
                 }
                 default -> {
                     if (a.startsWith("-")) {
+                        if (WITH_ARG.contains(a) && !more) {
+                            return usage(err, primary(a) + " requires an argument");
+                        }
                         opts.add(a);
-                        if (WITH_ARG.contains(a) && more) {
+                        if (WITH_ARG.contains(a)) {
                             opts.add(args.get(++i));
                         }
                     } else if (a.endsWith(".java") || className(a)) {
@@ -205,6 +258,14 @@ public final class Main {
         if (moduleSourcePath != null) {
             fm.setModuleSourcePath(moduleSourcePath);
         }
+        // -s and -h: one directory each (javac's per module ones under --module-source-path are not served)
+        if (moduleSourcePath != null && (sourceOut != null || headerOut != null)) {
+            err.println("error: unsupported on Arbace: " + (sourceOut != null ? "-s" : "-h") + " with --module-source-path");
+            err.flush();
+            return 2;
+        }
+        fm.setSourceOutput(sourceOut);
+        fm.setHeaderOutput(headerOut);
         // a file named twice, by any spelling, compiled once under its first name, as javac's command
         // line: Arguments keeps its files in a set, made file objects whose equality is the canonical
         // path (JavacFileManager.getJavaFileObjectsFromPaths, FSInfo.getCanonicalFile) in a set too;
