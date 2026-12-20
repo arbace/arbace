@@ -9,15 +9,18 @@
 ;; HotSpot's (a sub-level, reported, not counted). A corpus run passes when its entry is the record's (a recorded pass that
 ;; fails, a new non-pass, a non-pass that passes now: each a failure, named), every non-pass is in a class of
 ;; test/jvm/divergences-eval.edn (goi's format: the first class whose :tests names the case or whose :match finds
-;; "RESULT REASON"; :corpora limits a class to those corpora; a java case not passing with the result its Java forms' run has
-;; in Java's interp level's record is in that level's class, :as-forms) and every negative control failed as it must: the java corpus's
+;; "RESULT REASON"; :corpora limits a class to those corpora, :results to those results; a java case not passing with the result
+;; its Java forms' run has in Java's interp level's record, or with another non-pass Java's interp classes put in the class of
+;; the forms' row, is in that level's class, :as-forms, the same-class rule of the user's ruling of 2026-12-19), a row an
+;; :unstable class holds (its :tests, :results and :held-reasons, the user's ruling of 2026-12-19) no failure against the record
+;; whatever it holds, and every negative control failed as it must: the java corpus's
 ;; (test/java/controls.edn's subjects judged against another test's verdict, rows c00001...), the frozen corpus's (a namespace
 ;; the executable holds loaded parent-first: its fns none of the class files', row control/frozen/NS), the format corpus's (each mutant's
 ;; verdict against another class's stated one: test/jvm/eval_cases.ae's rows carry the verdict seen) and bytecode's (each passing
 ;; mutant's verdict judged against the wrong verdict, the other of ok and VerifyError than the one stated: none may pass). --record writes the run's corpora's entries (the others kept). On the tools'
 ;; host:
 ;;
-;;   EXE test/jvm/eval.ae [--record] [--corpora C,...] RESULTS...
+;;   EXE test/jvm/eval.ae [--record] [--partial] [--corpora C,...] RESULTS...
 ;;
 ;; Copyright (c) the Arbace authors; Eclipse Public License 1.0.
 (ns jvm.eval
@@ -39,11 +42,14 @@
 ;; every case 1 (JVS13 (a): the 900 mutants' verdicts the JVMS's, reviewed; 0.5 a case while HotSpot's recorded ones judged them)
 (defn- weight [^String id] 1.0)
 
-;; a reason as recorded: what varies from run to run masked (an allocation's sizes, an identity hash code)
+;; a reason as recorded: what varies from run to run masked (an allocation's sizes, an identity hash code) and java.home's
+;; directory, JAVA_HOME (go/arbace/jrt/javahome.ae: $XDG_CACHE_HOME/arbace/java-home/KEY, else $HOME/.cache/...; KEY the
+;; embedded data's, so it moves with the executable and a record would hold a host path), as test/java/check.ae's mask-java-home
 (defn- stable ^String [why]
   (-> (str why)
       (str/replace #"cannot allocate \d+-byte block \(\d+ in use\)" "cannot allocate N-byte block (N in use)")
-      (str/replace #"@[0-9a-f]{5,8}\b" "@HASH")))
+      (str/replace #"@[0-9a-f]{5,8}\b" "@HASH")
+      (str/replace #"(?:/[^\s\"'/]+)*/arbace/java-home/[0-9a-f]{20}" "JAVA_HOME")))
 
 (defn- entry [rows]
   (let [pass (sort (for [[id _ r] rows :when (= r "pass")] id))]
@@ -64,13 +70,64 @@
   {:id :as-forms :kind :forms
    :title "not passing from its Java forms either, with the same result: Java's interp level's class (test/java/divergences.edn)"})
 
+;; Java's interp-level class of a row (test/java/check.ae's classify, at the level interp: a class of that :level or :levels, or
+;; of neither; its :results when it has them; its :tests or its :match over "RESULT REASON")
+(def java-classes (delay (read-string (slurp "test/java/divergences.edn"))))
+
+(defn- java-class [id r why]
+  (let [s (str (name r) " " why)]
+    (first (filter (fn [c] (and (cond (:level c) (= :interp (:level c)) (:levels c) (boolean (some #{:interp} (:levels c))) :else true)
+                                (or (nil? (:results c)) (some #{r} (:results c)))
+                                (or (some #{id} (:tests c)) (some #(re-find % s) (:match c)))))
+                   @java-classes))))
+
+;; a java case's :as-forms: not passing from its class files with the result its Java forms' run has in Java's interp level's
+;; record, or (the same gap in another shape: a class's resolution at its first use, JVMS 5.4.3, where the forms' analysis
+;; resolves at load) with another non-pass whose row Java's interp classes give the class the forms' row has
+(defn- as-forms? [id r why]
+  (when-let [[ir iwhy] (get @interp id)]
+    (or (= r ir)
+        (let [a (java-class id ir iwhy)]
+          (boolean (and a (= (:id a) (:id (java-class id r why)))))))))
+
+;; a class's :results, when it has them, limit the results it takes (test/reap/main.ae's jvm-classify reads them alike)
 (defn- class-of [classes corpus [id r why]]
-  (or (first (filter (fn [{:keys [tests match corpora]}]
+  (or (first (filter (fn [{:keys [tests match corpora results]}]
                        (and (or (nil? corpora) (contains? (set corpora) corpus))
+                            (or (nil? results) (some #{(keyword r)} (map keyword results)))
                             (or (contains? (set tests) id)
                                 (some #(re-find % (str (name r) " " why)) match))))
                      classes))
-      (when (and (= corpus "java") (= r (first (get @interp id)))) as-forms)))
+      (when (and (= corpus "java") (as-forms? id r why)) as-forms)))
+
+;; an :unstable class (JSS89 (a)'s form: a row whose result depends on the host's load, listed with its measure) holds its tests'
+;; rows from run to run, whatever the record holds for them: a row of one of its :tests passing, or with one of its :results whose
+;; "RESULT REASON" one of its :held-reasons finds; any other row of the test is judged as every row. It names no :match (a pattern
+;; would hold any test) and keeps the rows seen with their measures, :seen {ID [{:row "RESULT REASON" :run RUN ...} ...]}, each
+;; of which its hold must take (the listed control _check/unstable-seen-rows)
+(defn- held? [classes id r why]
+  (let [s (str (name r) " " why)]
+    (boolean (some (fn [c] (and (:unstable c) (some #{id} (:tests c))
+                                (or (= r :pass)
+                                    (and (some #{r} (map keyword (:results c)))
+                                         (some #(re-find % s) (:held-reasons c))))))
+                   classes))))
+
+;; the :unstable classes' own problems: each names its :tests, :results, :held-reasons and a :seen row for each test, no :match
+(defn- unstable-problems [classes]
+  (for [c classes :when (:unstable c)
+        p (concat [(when (empty? (:tests c)) "names no :tests") (when (empty? (:results c)) "names no :results")
+                   (when (empty? (:held-reasons c)) "names no :held-reasons")
+                   (when (seq (:match c)) "has a :match (an :unstable class holds the tests it names, no pattern's)")]
+                  (for [id (:tests c) :when (empty? (get (:seen c) id))] (str "has no :seen row of " id)))
+        :when p]
+    (str "unstable class " (:id c) " " p)))
+
+;; the :seen rows of the :unstable classes: [ID RESULT REASON]
+(defn- seen-rows [classes]
+  (for [c classes :when (:unstable c) [id ss] (:seen c) s ss
+        :let [[_ r why] (re-matches #"(?s)(\S+) ?(.*)" (str (if (map? s) (:row s) s)))]]
+    [id (keyword r) why]))
 
 (defn- write-records [f m]
   (spit f (str ";; jvmi's eval cases (bin/jvmi check --record; doc/classes/CLASSFILE-CROP-SURVEY.md §7.3, \"As built: JV4\"): per corpus,\n"
@@ -101,6 +158,7 @@
   ;; queue 651: a judgment of no corpus, or of a named corpus (--corpora) with no case, fails: an absent corpus or an empty
   ;; list (--list, --only, a night's slice) judged on nothing would pass, --partial or not, and hide a lost corpus
   (when (empty? corpora) (fail "no corpus judged (no result rows)"))
+  (doseq [p (unstable-problems classes)] (fail classes-file ":" p))
   (doseq [c (sort corpora)
           :let [k (keyword c) rs (get by c []) e (entry rs) old (get rec k)]]
     (when (empty? rs) (fail c "no case judged (an absent corpus or an empty list)"))
@@ -115,9 +173,13 @@
     (when (and (not record?) old)
       (let [was (into {} (map (fn [[id r why]] [id [r why]]) (:non-pass old)))
             now (into {} (map (fn [[id r why]] [id [r why]]) (:non-pass e)))]
-        (doseq [[id [r why]] (sort now) :when (not= (get was id) [r why])]
+        (let [held (sort (concat (for [[id [r why]] now :when (and (not= (get was id) [r why]) (held? classes id r why))] id)
+                                 (for [[id] was :when (and (not (contains? now id)) (some #(= id (first %)) rs) (held? classes id :pass ""))] id)))]
+          (when (seq held)
+            (println "jvmi eval:" (count held) "rows not as recorded, held by an :unstable class (its :tests, :results, :held-reasons):" (str/join " " held))))
+        (doseq [[id [r why]] (sort now) :when (and (not= (get was id) [r why]) (not (held? classes id r why)))]
           (fail c id "now" (name r) why (if-let [[r0] (get was id)] (str "(recorded " (name r0) ")") "(recorded a pass)")))
-        (doseq [[id [r]] (sort was) :when (and (not (contains? now id)) (some #(= id (first %)) rs))]
+        (doseq [[id [r]] (sort was) :when (and (not (contains? now id)) (some #(= id (first %)) rs) (not (held? classes id :pass "")))]
           (fail c id "passes now (recorded" (str (name r) "): --record")))
         (when (and (not partial?) (not= (:cases old) (:cases e))) (fail c "cases" (:cases e) "recorded" (:cases old)))))
     (when (and (not record?) (nil? old)) (fail c "no record in" records-file "(bin/jvmi check --record)")))
@@ -151,6 +213,23 @@
                                                  [(if (some true? judged) "pass" "fail")
                                                   (str (count judged) " passing cases' verdicts against another class's, "
                                                        (count (filter true? judged)) " the same")])
+                                  ;; the :unstable hold judged on rows made for it: each :unstable class's tests with a result
+                                  ;; outside its :results (error), and with its first result and a reason none of its
+                                  ;; :held-reasons finds, which no hold may take (negative); its :seen rows, which it must take
+                                  ;; (positive): the hold is the class's list, not any row of its tests
+                                  :unstable-outside (let [us (filter :unstable classes)
+                                                          js (for [u us id (:tests u)
+                                                                   [r why] [[:error "control"]
+                                                                            [(keyword (first (:results u))) "control: a reason no hold names"]]]
+                                                               (held? classes id r why))]
+                                                      (when (and (seq us) (some #(= "java" (second %)) rows))
+                                                        [(if (some true? js) "pass" "fail")
+                                                         (str (count js) " rows of :unstable tests outside their class's :results or :held-reasons, "
+                                                              (count (filter true? js)) " held")]))
+                                  :unstable-own (let [js (for [[id r why] (seen-rows classes)] (held? classes id r why))]
+                                                  (when (and (seq js) (some #(= "java" (second %)) rows))
+                                                    [(if (every? true? js) "pass" "fail")
+                                                     (str (count js) " :seen rows of :unstable classes, " (count (filter true? js)) " held")]))
                                   :bytecode-wrong (when (seq mut-judged)
                                                     [(if (some true? mut-judged) "pass" "fail")
                                                      (str (count mut-judged) " passing mutants' verdicts against the wrong verdict, "
