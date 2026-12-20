@@ -234,6 +234,12 @@
   "The most candidates an indirect call compares its pointer with (queue 832, CR12-P39): more, and the rest are its step."
   8)
 
+(def max-tcands
+  "The most candidates a call through a pointer finds by halving (queue 862, CR12-P42 (e)): over max-icands, a tree of
+  comparisons over their addresses (a function's address rises with its index), each leaf's equality test then its native
+  call; the further ones (by index) the call's slow path."
+  64)
+
 (defn ins! [f] (swap! *items* conj [:ins f]))
 (defn label! [] (keyword (str "L" (swap! *nlab* inc))))
 (defn deflabel! [l] (swap! *defined* conj l) (swap! *items* conj [:label l]))
@@ -828,7 +834,8 @@
   ci.Call, not counted as a step: the callee runs its own native code when it has some). A call through a pointer
   (core.call-indirect, queue 832, CR12-P39): the pointer compared at run time with each candidate's address (a function of
   the unit with a native entry whose address the unit takes and whose plan takes the call), the first equal's native call;
-  none equal, the call's exit (its evaluator step: ci's FuncAt and Call)."
+  none equal, the call's exit (its evaluator step: ci's FuncAt and Call). More than max-icands candidates are found by
+  halving (queue 862, CR12-P42 (e)), up to max-tcands."
   [op opname as res args ocls rcls]
   (let [end (label!)
         indirect (= opname 'core.call-indirect)
@@ -856,7 +863,7 @@
         cands (when *ncall*
                 (if indirect
                   (when (= :i fpk)
-                    (vec (take max-icands (for [fid (sort *fnrefs*) :let [c (get *callees* fid)] :when c
+                    (vec (take (if (:icall-max8 *abi-mutants*) max-icands max-tcands) (for [fid (sort *fnrefs*) :let [c (get *callees* fid)] :when c
                                                 :let [pl (fit c)] :when pl]
                                             [fid (merge c pl)]))))
                   (when (number? (:fn as))
@@ -866,6 +873,28 @@
         slow (label!)]
     (if (seq cands)
       (do
+        (if (> (count cands) max-icands)
+          (let [r (alloc!) t (alloc!) at #(+ 0x400000 (* 16 (long %)))
+                leaves (mapv (fn [cand] [(label!) cand]) cands)]
+            (slot-ld! r (slot-of fp))
+            (letfn [(search [ls]
+                      (if (= 1 (count ls))
+                        (let [[l [fid]] (first ls)]
+                          ;; emit --icall-near leaves the leaf's test out (a control: an address of no candidate calls one)
+                          (when-not (:icall-near *abi-mutants*)
+                            (mov-imm! t (at fid)) ((isa :cmp-rr!) r t) (bcond! "ne" slow))
+                          (b! l))
+                        (let [m (quot (count ls) 2) lower (label!)]
+                          (mov-imm! t (at (first (second (nth ls m))))) ((isa :cmp-rr!) r t) (bcond! "lo" lower)
+                          (search (subvec ls m))
+                          (deflabel! lower)
+                          (search (subvec ls 0 m)))))]
+              (search leaves))
+            (release! t) (release! r)
+            (doseq [[l [fid c]] leaves]
+              (deflabel! l)
+              ((isa :direct-call!) c fid (when res [rcls res]) args slow)
+              (b! end)))
         (doseq [[i [fid c]] (map-indexed vector cands)]
           (let [nxt (label!)]
             ;; the pointer against the candidate's address, crt.Text + 16 * its index (ci's FuncAt); emit --icall-first leaves
@@ -879,7 +908,7 @@
                 (bcond! "ne" nxt)))
             ((isa :direct-call!) c fid (when res [rcls res]) args slow)
             (b! end)
-            (deflabel! nxt)))
+            (deflabel! nxt))))
         (deflabel! slow)
         (exit! (new-exit! :step op end)))
       (exit! (new-exit! :step op end)))
@@ -1193,7 +1222,8 @@
                                                         "--wide-notop" :wide-notop "--rets-any" :rets-any
                                                         "--shape-any" :shape-any "--va-noround" :va-noround
                                                         "--vargs-any" :vargs-any "--sret-skew" :sret-skew
-                                                        "--ro-any" :ro-any "--no-wrets" :no-wrets "--range-first" :range-first "--wret-short" :wret-short
+                                                        "--ro-any" :ro-any "--no-wrets" :no-wrets "--range-first" :range-first "--icall-near" :icall-near
+                                                        "--icall-max8" :icall-max8 "--wret-short" :wret-short
                                                         "--vwide-short" :vwide-short} more))
                               *refuse-fns* (set (some-> (opt more "--refuse") (str/split #",")))]
                       (summary (write-image! unit image without)))]
