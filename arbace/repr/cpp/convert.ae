@@ -147,6 +147,11 @@
   ^long [^long e]
   (let [s ^String *src*
         j (loop [j e] (if (and (< j (.length s)) (Character/isWhitespace (.charAt s (int j)))) (recur (inc j)) j))
+        ;; queue 872: a pack expansion's `...` too (`using T::f...;`): without it and the ; the text was no declaration
+        j (if (.startsWith s "..." (int j))
+            (let [k (loop [k (+ (long j) 3)] (if (and (< k (.length s)) (Character/isWhitespace (.charAt s (int k)))) (recur (inc k)) k))]
+              (if (and (< k (.length s)) (#{\; \,} (.charAt s (int k)))) k j))
+            j)
         ;; cpp-compl: the ; after comments too (`for (...) // { dg-error ... }` then `;` on the next line: g++.dg
         ;; cpp0x/range-for8.C, cpp2a/typename7.C, the native parser's declines of the statement ending at its `)`)
         jc (loop [j (long j)]
@@ -364,22 +369,25 @@
 ;; The text around a declaration
 
 (defn- prefix-tokens
-  "The tokens of a declaration's text before its name (its specifiers and type, as written)."
-  [n]
+  "The tokens of a declaration's text before its name (its specifiers and type, as written). `words?`: without those in braces inside
+  parentheses (`decltype(auto{0})`, a lambda in a decltype), which are the type's but no specifiers."
+  [n & [words?]]
   (let [r (:range n) b (plain (:begin r)) l (plain (:loc n))]
     (when (and b l (<= (long (:offset b)) (long (:offset l))))
       ;; CP76 (b): the braces' contents are not specifiers: a variable declared with its class (`struct L { explicit L(); } l;`) has the
       ;; class' text in its prefix
-      (loop [ts (seq (ty/tokens (text-at (:offset b) (:offset l)))) d 0 out []]
+      (loop [ts (seq (ty/tokens (text-at (:offset b) (:offset l)))) d 0 pd 0 out []]
         (if-let [t (first ts)]
           (let [x (nth t 1)]
-            (cond (= x "{") (recur (next ts) (inc d) out)
-                  (= x "}") (recur (next ts) (max 0 (dec d)) out)
-                  (pos? d) (recur (next ts) d out)
-                  :else (recur (next ts) d (conj out t))))
+            (cond (and (not words?) (zero? d) (pos? pd)) ; queue 872: inside parentheses everything is the type's
+                  (recur (next ts) d (cond (#{"(" "{"} x) (inc pd) (#{")" "}"} x) (dec pd) :else pd) (conj out t))
+                  (= x "{") (recur (next ts) (inc d) pd out)
+                  (= x "}") (recur (next ts) (max 0 (dec d)) pd out)
+                  (pos? d) (recur (next ts) d pd out)
+                  :else (recur (next ts) d (if (= x "(") (inc pd) pd) (conj out t))))
           out)))))
 
-(defn- prefix-words [n] (set (keep (fn [[k t]] (when (= k :id) t)) (prefix-tokens n))))
+(defn- prefix-words [n] (set (keep (fn [[k t]] (when (= k :id) t)) (prefix-tokens n true))))
 
 (def ^:private qualifier-keywords
   #{"struct" "class" "union" "enum" "typename" "friend" "template" "using" "namespace" "return" "new" "delete" "operator" "void" "bool"
@@ -410,7 +418,7 @@
               (and k (< k j2)) (recur k k)
               ;; queue 872: the global :: after a declarator's & * or ( (`friend T &::f();`, `friend void (::f)(S *);`): it was dropped,
               ;; another function in a namespace. In parentheses they may be needed (`friend S (::f)()`): the text
-              (and (pos? j) (= \( (.charAt s (int (dec j))))) (gap :name "a parenthesized global name")
+              (and (pos? j) (= \( (.charAt s (int (dec j))))) (gap :global-name "a parenthesized global name")
               :else (str/replace (subs s (int (- i 2)) (int (:offset l))) #"\s+" "")))
           (when start (str/replace (subs s (int start) (int (:offset l))) #"\s+" "")))))))
 
@@ -570,6 +578,8 @@
   [n]
   (let [t (ntext n)]
     (or (when t (name-of t))
+        ;; queue 872: a qualifier or arguments that do not read (`decltype(s)::v`) are not dropped
+        (when (and t (or (str/includes? t "::") (and (str/includes? t "<") (not (str/includes? t "operator"))))) (gap :qualified-name t))
         (when-let [nm (or (get-in n [:referencedDecl :name]) (:name n))]
           (if (re-matches #"[A-Za-z_$][A-Za-z0-9_$]*" nm) (ident nm) (or (name-of nm) (gap :name nm))))
         (gap :name "a name"))))
@@ -694,7 +704,7 @@
 (defn- init-list [n]
   ;; queue 872: the forms have no designator (clang's list is the semantic one, the native parser's has them in part): the list is its
   ;; text. `{[B] = "b", [A] = "a"}` was `{"b", "a"}`, another array, and `f({.y = 1})` `f({1})`, another overload
-  (when-let [t (ntext n)] (when (designated? t) (gap :init "designators")))
+  (when-let [t (ntext n)] (when (designated? t) (gap :designator "designators")))
   ;; an InitListExpr's written elements (the trailing value-initialized ones are the oracle's)
   (let [;; with an array filler, clang's JSON writes the filler and then the elements under :array_filler
         ks (vec (or (seq (kids n)) (rest (:array_filler n))))
@@ -705,7 +715,7 @@
     (when (some #(#{"ImplicitValueInitExpr" "CXXDefaultInitExpr"} (kind %)) ks) (gap :init "value-initialized elements inside a list"))
     (when (some (fn [k] (and (= "InitListExpr" (kind k)) (not (some-> (ntext k) ^String (str/trim) (.startsWith "{"))) (holes? k))) ks)
       (gap :init "value-initialized elements inside a list"))
-    (when (:array_filler n) (when (some #(= (kind %) "DesignatedInitExpr") ks) (gap :init "designators")))
+    (when (:array_filler n) (when (some #(= (kind %) "DesignatedInitExpr") ks) (gap :designator "designators")))
     (let [fs (exs ks)]
       (if (seq *directives*)
         (let [[b e] (extent n)
@@ -954,7 +964,7 @@
                 ks (vec (kids n))
                 ;; CP131 (b): `new A` with `typedef int A[10]` has an implicit array size, an IntegerLiteral whose range is the
                 ;; type name's token (its text is not a number): not an array new as written, the type is the source text's
-                sk (when (:isArray n) (new-size-kind n (first ks)))
+                sk (when (:isArray n) (if (:sizeOmitted n) :omitted (new-size-kind n (first ks)))) ; (the native parser's `new T[]{...}`: no child)
                 implicit (= sk :implicit)
                 t (if implicit (new-type-text n) (second pt))
                 ;; `new T[]{...}` (:empty) keeps its array: no size written
@@ -1272,7 +1282,8 @@
 
 (def ^:private decl-specifiers
   "The words a declaration's specifiers hold beside its type."
-  #{"static" "extern" "inline" "constexpr" "constinit" "consteval" "thread_local" "mutable" "register" "virtual" "explicit" "friend" "typedef"})
+  #{"static" "extern" "inline" "constexpr" "constinit" "consteval" "thread_local" "mutable" "register" "virtual" "explicit" "friend" "typedef"
+    "__inline" "__inline__" "__extension__" "__thread"})
 
 (defn- written-type-tokens
   "The tokens `ts` before a declaration's name less its specifiers and attributes: the type as written."
@@ -1424,6 +1435,17 @@
        (when-let [ts (seq (declarator-tail n))]
          (contains? #{nil "=" "asm" "__asm" "__asm__" "__attribute__" "__attribute"} (nth (second ts) 1 nil)))))
 
+(defn- restrict-member?
+  "A member function with __restrict after its parameters, which no form and no node has."
+  [n]
+  (loop [ts (seq (declarator-tail n)) d 0]
+    (when ts
+      (let [x (nth (first ts) 1)]
+        (cond (and (zero? d) (#{"__restrict" "__restrict__"} x)) true
+              (#{"(" "["} x) (recur (next ts) (inc d))
+              (#{")" "]"} x) (recur (next ts) (dec d))
+              :else (recur (next ts) d))))))
+
 (defn- spec-meta [n]
   (let [ws (prefix-words n)]
     (cond-> {}
@@ -1497,7 +1519,7 @@
             ;; the specifiers a declaration holds beside its type
             t (str/replace t #"^((static|extern|inline|constexpr|constinit|thread_local|mutable|register)\s+)+" "")
             [ty nm] (or (ty/parse-decl (utf8 t)) [nil nil])]
-        (when (and ty (= nm (:name p)) (not (re-find #"\bauto\b" t)))
+        (when (and ty (= nm (:name p)) (or (not (re-find #"\bauto\b" t)) (and (seq? ty) (= 'fn (first ty))))) ; `auto fp()`, not `auto fp`
           (esc-name ty))))))
 
 (defn params-of
@@ -1510,7 +1532,7 @@
                                 (first (remove #(.endsWith ^String (kind %) "Attr") (kids p))))
                           t (or (written-param-type p dflt) (type-for p))
                           m (cond-> (merge {:tag t} (attrs-of p)) (contains? (prefix-words p) "register") (assoc :register true) dflt (assoc :cpp/default (ex dflt)))]
-                      (cond->> (if (:name p) (addm (ident (:name p)) m) (if (or dflt (:register m)) (gap :param "an unnamed parameter with a default or a register") t))
+                      (cond->> (if (:name p) (addm (ident (:name p)) m) (cond dflt (gap :param "an unnamed parameter with a default") (:register m) (gap :register "an unnamed register parameter") :else t))
                         ;; (an explicit object parameter, C++23's `this S& self`: (cpp/this PARAM))
                         (:isExplicitObjectParameter p) (list 'cpp/this))))
                   ps)
@@ -1524,6 +1546,14 @@
   (let [x (first (kids i))
         s (when x (strip x))
         who (cond (:anyInit i) (ident (get-in i [:anyInit :name]))
+                  ;; queue 872: a decltype names the base: the native parser's type is the word alone
+                  (= "decltype" (get-in i [:baseInit :qualType]))
+                  (let [t (if-let [b (get-in i [:_range :begin :offset])] (text-at b (min (count *src*) (+ (long b) 400))) (gap :init "a decltype"))
+                        ts (ty/tokens t)
+                        e (loop [k 1 d 0] (case (nth (get ts k) 1 nil)
+                                            nil (gap :init "a decltype") "(" (recur (inc k) (inc d))
+                                            ")" (if (= d 1) (inc k) (recur (inc k) (dec d))) (recur (inc k) d)))]
+                    (type-of (str/join " " (map #(nth % 1) (subvec ts 0 e)))))
                   (:baseInit i) (type-of (get-in i [:baseInit :qualType]))
                   (:delegatingInit i) (type-of (get-in i [:delegatingInit :qualType]))
                   :else (gap :init "an initializer"))]
@@ -1545,7 +1575,9 @@
         x (first (kids i))
         pack (when (and r x)
                (when-let [[_ e] (rng x)]
-                 (re-find #"^\s*\.\.\." (subs ^String *src* e (min (count ^String *src*) (+ e 8))))))]
+                 (re-find #"^\s*\.\.\." (subs ^String *src* e (min (count ^String *src*) (+ e 8))))))
+        ;; `B()...` (no argument whose end says so): the native parser's range ends with the ellipsis
+        pack (or pack (when-let [e (get-in i [:_range :end])] (= "..." (text-at (:offset e) (+ (long (:offset e)) (long (:tokLen e)))))))]
     (if (and r pack) (vary-meta r assoc :pack true) r)))
 
 (defn- fn-body [n]
@@ -1597,7 +1629,7 @@
         ;; an operator's (`friend bool operator==<>(S, S);`) is the text
         (when-let [[_ op] (re-matches #"operator\s*([^A-Za-z_\s\"].*)" nm)]
           (let [a (str/join "" (map #(nth % 1) (take 8 (ty/tokens (subs s (int o) (int (min (count s) (+ o 80))))))))]
-            (when (str/starts-with? a (str "operator" op "<")) (gap :name "an operator's template arguments"))))
+            (when (str/starts-with? a (str "operator" op "<")) (gap :template-args "an operator's template arguments"))))
         (when (and (re-matches #"[A-Za-z_][A-Za-z0-9_]*" nm) (<= e (count s)) (= nm (subs s (int o) (int e))))
           (let [i (loop [i e] (if (and (< i (count s)) (Character/isWhitespace (.charAt s (int i)))) (recur (inc i)) i))]
             (when (and (< i (count s)) (= \< (.charAt s (int i))))
@@ -1668,7 +1700,8 @@
                 :else r)
         m (merge (spec-meta n) (attrs-of n) (fn-meta ft))
         body (fn-body n)
-        declare? (nil? body)]
+        declare? (nil? body)
+        _ (when (and (= k "CXXMethodDecl") (restrict-member? n)) (gap :restrict "a restrict-qualified member function"))]
     (case k
       "CXXConstructorDecl"
       (let [inits (vec (keep meminit (filter #(= (kind %) "CXXCtorInitializer") (kids n))))
@@ -1768,7 +1801,7 @@
           c (when constrained
               (let [ts (prefix-tokens p)
                     ts (if (= "..." (nth (last ts) 1 nil)) (butlast ts) ts)]
-                (or (name-of (str/join "" (map #(nth % 1) ts))) (gap :template "a constraint"))))]
+                (or (name-of (str/join " " (map #(nth % 1) ts))) (gap :template "a constraint"))))]
       (cond-> (list 'typename (if (:name p) (ident (:name p)) '_))
         (:isParameterPack p) (concat [:pack true])
         c (concat [:constraint c])
@@ -1991,7 +2024,12 @@
                 ;; skip attributes between the keyword and the name
                 ni (loop [j (inc ki)]
                      (cond (= "[" (tt ts j)) (let [e (loop [k j d 0] (let [x (tt ts k)] (cond (nil? x) k (= x "[") (recur (inc k) (inc d)) (= x "]") (if (= d 1) (inc k) (recur (inc k) (dec d))) :else (recur (inc k) d))))] (recur e))
-                           (= "alignas" (tt ts j)) (recur (+ j 4))
+                           (and (#{"alignas" "_Alignas" "__attribute__" "__attribute"} (tt ts j)) (= "(" (tt ts (inc j))))
+                           (recur (long (loop [k (inc j) d 0]
+                                          (cond (nil? (tt ts k)) k
+                                                (= "(" (tt ts k)) (recur (inc k) (inc d))
+                                                (= ")" (tt ts k)) (if (= d 1) (inc k) (recur (inc k) (dec d)))
+                                                :else (recur (inc k) d)))))
                            :else j))
                 [nm _] (or (ty/parse-name* ts ni) (gap :template "a partial specialization's name"))
                 nm (esc-name nm)]
@@ -2008,7 +2046,7 @@
                 x (first (remove #(or (= (kind %) "BindingDecl") (.endsWith ^String (kind %) "Attr")) ks))
                 _ (when (or (nil? x) (empty? bs)) (gap :decomposition "no initializer"))
                 ;; queue 872: C++26's pack (`auto [a, ...b] = e;`), which the parser's tree reads as a plain name
-                _ (when (some #(= "..." (nth % 1)) (ty/tokens (or (some->> (ntext n) (re-find #"^[^=;{(]*")) ""))) (gap :decomposition "a pack"))
+                _ (when (some #(= "..." (nth % 1)) (ty/tokens (or (some->> (ntext n) (re-find #"^[^=;{(]*")) ""))) (gap :binding-pack "a pack"))
                 names (mapv #(if (:name %) (ident (:name %)) '_) bs)
                 m (merge {:tag (type-for n)} (spec-meta n))
                 init (init-form n x)]

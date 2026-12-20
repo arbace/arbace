@@ -1,5 +1,5 @@
 // std: gnu++20
-// text: 4
+// text: {:explicit 4}
 struct E {
     int n;
     explicit(false) E(int x) : n(x) {}

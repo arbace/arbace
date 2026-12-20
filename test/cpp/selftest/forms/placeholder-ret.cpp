@@ -1,5 +1,5 @@
 // std: gnu++20
-// text: 13
+// text: {:ConceptDecl 1, :empty 12}
 int g = 0;
 template <typename T, typename U> struct Same { static constexpr const bool value = false; };
 template <typename T> struct Same<T, T> { static constexpr const bool value = true; };

@@ -1,7 +1,7 @@
 // std: gnu++17
-// text: 4
-template <typename T> struct Const { static constexpr const bool value = false; };
-template <typename T> struct Const<const T &> { static constexpr const bool value = true; };
+// text: {:member 2}
+// g++ and clang give an anonymous union's or struct's members their own types, its `const` or `volatile` aside (`decltype((s.a))` is
+// `int &`), so no program's meaning shows these two lost: the tokens do. The `static` a union at namespace scope must have.
 struct S {
     const union { int a; float b; };
     volatile struct { int c; };
@@ -11,8 +11,5 @@ static union { int z; };
 int main() {
     S s;
     z = 4;
-    const union { int l = 6; };
-    static_assert(Const<decltype((s.a))>::value, "const");
-    static_assert(Const<decltype((l))>::value, "const");
-    return s.a == 1 && s.c == 2 && z == 4 && l == 6 ? 0 : 1;
+    return s.a == 1 && s.c == 2 && z == 4 ? 0 : 1;
 }

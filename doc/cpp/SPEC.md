@@ -206,9 +206,11 @@ a class with no name and no declarator has its specifiers as metadata, `^:const 
 specification, an export block or a conditional group is its `(cpp/import a)`. `__inline` and `__inline__` are `inline` (N2), and
 `__extension__` before a declaration, which changes diagnostics alone, is not kept.
 
-Text, for want of a piece in the parser's tree: a braced list with a designator at its level (§6.2's `:a 1` is not built), the
-condition of `explicit(e)` (`^{:explicit (cpp/text "e")}`), a friend operator's template arguments (`operator==<>`), a declared name
-written `(::f)`, a structured binding with a pack.
+Text, for want of a piece in the parser's tree, each counted in the read's `:texts` under its own kind (a declaration's as
+`:VarDecl/designator`): `designator`, a braced list with a designator at its level (§6.2's `:a 1` is not built); `explicit`, the condition of
+`explicit(e)` (`^{:explicit (cpp/text "e")}`); `template-args`, a friend operator's (`operator==<>`); `global-name`, a declared name
+written `(::f)`; `binding-pack`, `auto [a, ...b]`; `register`, an unnamed parameter's; `restrict`, a member function's after its
+parameters; `qualified-name`, one whose qualifier or arguments do not read as a name (`decltype(s)::v`).
 
 ## 4. Units, files, namespaces, names
 

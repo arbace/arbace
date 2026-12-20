@@ -1,5 +1,5 @@
 // std: gnu++17
-// text: 2
+// text: {:template-args 1, :global-name 1}
 namespace N { struct S; }
 int bar(N::S *p);
 int &ref(N::S *p);
