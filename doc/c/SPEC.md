@@ -946,7 +946,7 @@ reach once the conditions are folded:
 
 Only these forms were asked of gcc; a form outside the table keeps its references until gcc's answer for it is in the table: a
 condition after an operand with side effects (`f () && 0`, `(f (), 0)`), `n * 0`, the address of an object the unit only declares,
-`_Exit` and `_exit` (the programs are .tmp/for-main/880-*.c of the branch's author, for the main host). Anything the walk does not
+`_Exit` and `_exit` (twelve programs for the main host, x01 to x12, in the branch author's .tmp/for-main/880-dead/). Anything the walk does not
 expect leaves the function's references as they were (every one counts). clang's answers for the 92 are not recorded.
 
 ### 7.9 Builtins and GNU expression forms
