@@ -1243,6 +1243,33 @@
 
 (declare written-param-type)
 
+(def ^:private decl-specifiers
+  "The words a declaration's specifiers hold beside its type."
+  #{"static" "extern" "inline" "constexpr" "constinit" "consteval" "thread_local" "mutable" "register" "virtual" "explicit" "friend" "typedef"})
+
+(defn- written-type-tokens
+  "The tokens `ts` before a declaration's name less its specifiers and attributes: the type as written."
+  [ts]
+  (let [ts (vec (remove #(contains? decl-specifiers (nth % 1)) ts))]
+    ;; cpp-compl: the attributes written before the type (`__attribute__((unused)) auto ke = ...`, libstdc++'s
+    ;; 23_containers/unordered_multimap/observers.cc as printed) are the declaration's (attrs-of), not the type's
+    (loop [i 0 out []]
+      (if (>= i (count ts))
+        out
+        (let [x (nth (nth ts i) 1)
+              group-end (fn [open close j]
+                          (loop [k j d 0]
+                            (cond (>= k (count ts)) k
+                                  (= open (nth (nth ts k) 1)) (recur (inc k) (inc d))
+                                  (= close (nth (nth ts k) 1)) (if (= d 1) (inc k) (recur (inc k) (dec d)))
+                                  :else (recur (inc k) d))))]
+          (cond
+            (and (#{"__attribute__" "__attribute" "alignas" "_Alignas"} x) (= "(" (some-> (get ts (inc i)) (nth 1))))
+            (recur (long (group-end "(" ")" (inc i))) out)
+            (and (= "[" x) (= "[" (some-> (get ts (inc i)) (nth 1))))
+            (recur (long (group-end "[" "]" i)) out)
+            :else (recur (inc i) (conj out (nth ts i)))))))))
+
 (defn type-for
   "A declaration's type: clang's printed type read back, or the written `auto` (deduced types print as what
   they deduced); an array's type as written (clang prints its bound's value, not the name that gave it)."
@@ -1256,26 +1283,7 @@
       (or (contains? ws "auto") (and t (re-find #"\((lambda|unnamed|anonymous) " t)))
       (let [ts (vec (prefix-tokens n))
             ;; the written type: the prefix less its specifiers
-            spec #{"static" "extern" "inline" "constexpr" "constinit" "consteval" "thread_local" "mutable" "register" "virtual" "explicit" "friend" "typedef"}
-            ts (vec (remove #(contains? spec (nth % 1)) ts))
-            ;; cpp-compl: the attributes written before the type (`__attribute__((unused)) auto ke = ...`, libstdc++'s
-            ;; 23_containers/unordered_multimap/observers.cc as printed) are the declaration's (attrs-of), not the type's
-            ts (loop [i 0 out []]
-                 (if (>= i (count ts))
-                   out
-                   (let [x (nth (nth ts i) 1)
-                         group-end (fn [open close j]
-                                     (loop [k j d 0]
-                                       (cond (>= k (count ts)) k
-                                             (= open (nth (nth ts k) 1)) (recur (inc k) (inc d))
-                                             (= close (nth (nth ts k) 1)) (if (= d 1) (inc k) (recur (inc k) (dec d)))
-                                             :else (recur (inc k) d))))]
-                     (cond
-                       (and (#{"__attribute__" "__attribute" "alignas" "_Alignas"} x) (= "(" (some-> (get ts (inc i)) (nth 1))))
-                       (recur (long (group-end "(" ")" (inc i))) out)
-                       (and (= "[" x) (= "[" (some-> (get ts (inc i)) (nth 1))))
-                       (recur (long (group-end "[" "]" i)) out)
-                       :else (recur (inc i) (conj out (nth ts i)))))))
+            ts (written-type-tokens ts)
             s (str/join " " (map #(nth % 1) ts))]
         (if (and (contains? ws "auto") (seq ts))
           (esc-name (ty/parse-type s))
@@ -1498,6 +1506,45 @@
                                        :else (recur (inc j) d)))))]
                 (name-of (str (qualifier n) (subs s (int o) (int j))))))))))))
 
+(defn- plain-placeholder
+  "A function's return type has its placeholder as the symbol `auto` or `decltype-auto` (SPEC §5.1, §5.2), not esc-name's (c/id \"auto\")."
+  [t]
+  (cond (= t '(c/id "auto")) 'auto
+        (= t '(c/id "decltype-auto")) 'decltype-auto
+        (and (seq? t) ('#{& && * const volatile restrict constrained} (first t)))
+        (with-meta (apply list (concat (butlast t) [(plain-placeholder (last t))])) (meta t))
+        :else t))
+
+(defn- placeholder? [t]
+  (or (= t '(c/id "auto")) (= t '(c/id "decltype-auto"))
+      (and (seq? t) (contains? '#{& && * const volatile restrict constrained array fn} (first t)) (placeholder? (last t)))))
+
+(defn- placeholder-ret
+  "Queue 872: a return type written with a placeholder, as written ([dcl.spec.auto.general]): `auto`, `(& auto)`, `(const auto)`,
+  `decltype-auto`, `(constrained C auto)`. The native parser's type `r` has it; clang's holds what it deduced, so there the words
+  before the name are read: the type less the template headers, the specifiers, the attributes and the name's qualifier. Before,
+  `auto &`, `const auto *`, `decltype(auto)` and `C auto` all became `auto`, another function. Words that do not read (`auto (*f())()`)
+  are a gap: the declaration's text."
+  [n r]
+  (if (placeholder? r)
+  (plain-placeholder r)
+  (let [ts (vec (prefix-tokens n))
+        ;; an out-of-line member's headers (with-headers), which the node's range begins with
+        ts (loop [ts ts]
+             (if (and (= "template" (nth (get ts 0) 1 nil)) (= "<" (nth (get ts 1) 1 nil)))
+               (recur (loop [j 2 d 1 p 0]
+                        (let [x (nth (get ts j) 1 nil)]
+                          (cond (nil? x) (gap :template "a template header")
+                                (#{"(" "[" "{"} x) (recur (inc j) d (inc p))
+                                (#{")" "]" "}"} x) (recur (inc j) d (dec p))
+                                (pos? p) (recur (inc j) d p)
+                                (= x "<") (recur (inc j) (inc d) p)
+                                (= x ">") (if (= d 1) (subvec ts (inc j)) (recur (inc j) (dec d) p))
+                                :else (recur (inc j) d p)))))
+               ts))
+        ts (if-let [q (qualifier n)] (subvec ts 0 (max 0 (- (count ts) (count (ty/tokens q))))) ts)]
+    (plain-placeholder (esc-name (ty/parse-type (utf8 (str/join " " (map #(nth % 1) (written-type-tokens ts))))))))))
+
 (defn fn-form [n]
   (let [k (kind n)
         ft (type-of (qt n))
@@ -1505,8 +1552,10 @@
         ps (params-of n)
         written (prefix-words n)
         r (nth ft 2)
-        r (if (and (contains? written "auto") (not (:cpp/trailing (meta ft)))) 'auto r)
-        r (if (and r (not (:cpp/trailing (meta ft))) (not= r 'auto)) (written-ret n r) r)
+        r (cond (:cpp/trailing (meta ft)) r
+                (contains? written "auto") (placeholder-ret n r)
+                (and r (not= r 'auto)) (written-ret n r)
+                :else r)
         m (merge (spec-meta n) (attrs-of n) (fn-meta ft))
         body (fn-body n)
         declare? (nil? body)]

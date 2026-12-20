@@ -194,6 +194,12 @@ diagnostics for Sema, survey §4.2); error tests are judged on rejection and the
 g++'s. Differences the oracle and the judge legitimately have (survey §5.6: argument evaluation order, undefined
 behaviour, `long double`) are classes of the run levels, not of the read.
 
+### 3.4 Nothing lost silently (queue 872)
+
+Two reads by one reader agree on what both lose, so level 1 does not see a loss, and mode `:full` prints the kept text. What the forms
+have no place for is kept as its text (`cpp/text`, counted in the read's `:texts`), never dropped. Held by
+`test/cpp/selftest/forms-loss.sh`: whole programs (`test/cpp/selftest/forms/`), one a kind, whose print's tokens are the source's.
+
 ## 4. Units, files, namespaces, names
 
 ### 4.1 Namespaces and layout
@@ -312,7 +318,10 @@ deduced), the first argument of heads that take a type (`conv`, `cpp/new`, `cpp/
 inside type forms. The **trailing return type** `auto f(int) -> int` is `(c/defn ^{:cpp/trailing true} f ^int [^int x] ...)`:
 the tag is `int`, the metadata says it was written after the parameters; `auto f() -> decltype(x)` has the tag
 `(decltype x)`. A deduced return type has no tag (`^auto` in the tag is `auto f()`; no tag is `auto f()` in a lambda
-or a `constexpr auto`: the tag is `auto` in a function, absent in a lambda, §9.5).
+or a `constexpr auto`: the tag is `auto` in a function, absent in a lambda, §9.5). The placeholder is written whole (queue 872):
+`auto &at()` has the tag `(& auto)`, `const auto *p()` `(* (const auto))`, `decltype(auto) f()` `decltype-auto`, `C auto g()`
+`(constrained C auto)`. The native parser's type has it; clang's holds what was deduced, so on its route the source's words are read,
+and a declarator they do not read (`auto (*f())()`) keeps the declaration as its text. Until then each was `auto`, a function of another type.
 
 ### 5.3 Function types and parameters
 

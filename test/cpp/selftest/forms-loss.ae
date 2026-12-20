@@ -1,0 +1,46 @@
+;; queue 872 (doc/cpp/SPEC.md §3.4): what the source says the print says. Each program of test/cpp/selftest/forms/*.cpp is read by the
+;; native reader and printed from its forms (mode :lines), and the print's tokens must be the source's, in order: two reads
+;; of one reader agree on what both lose, so level 1 cannot see a loss. The programs are written as the printer writes (one
+;; declarator a declaration, no spelling it normalizes), but for `class` in a template header, which prints as `typename`. Each
+;; is whole and its `main` returns 0, so a compiler can run it and its print. `// std: S` on the first line names the standard
+;; (gnu++20 without); `// text: N` the items the reader keeps as their text (checked: a form gained or lost is a change to look
+;; at). With --print DIR the prints are written there. Read with the Clojure reader.
+(ns cpp-selftest-forms-loss (:require [arbace.repr.cpp :as rc] [arbace.repr.cpp.types :as ty] [arbace.string :as str]))
+
+(defn toks [s]
+  (let [ts (mapv second (ty/tokens s))]
+    (vec (map-indexed (fn [i t] (if (and (= t "class") (pos? i) (#{"<" ","} (ts (dec i)))) "typename" t)) ts))))
+
+(defn lost
+  "The first place the print's tokens leave the source's, or nil."
+  [src pr1]
+  (let [a (toks src) b (toks pr1)
+        i (loop [i 0] (if (and (< i (count a)) (< i (count b)) (= (a i) (b i))) (recur (inc i)) i))]
+    (when-not (and (= i (count a)) (= i (count b)))
+      (let [at (fn [v] (str/join " " (subvec v (max 0 (- i 4)) (min (count v) (+ i 8)))))]
+        (str "source: " (at a) " | print: " (at b))))))
+
+(let [[dir files] (if (= "--print" (first *command-line-args*)) [(second *command-line-args*) (nnext *command-line-args*)] [nil *command-line-args*])
+      bad (atom 0)
+      check (fn [ok nm msg] (when-not ok (swap! bad inc)) (println (if ok "ok  " "BAD ") nm (or msg "")))]
+  (doseq [f (sort files)]
+    (let [src (slurp f) nm (.getName (java.io.File. ^String f))
+          std (or (second (re-find #"(?m)^// std: (\S+)" src)) "gnu++20")
+          want (Long/parseLong (or (second (re-find #"(?m)^// text: (\d+)" src)) "0"))
+          [texts msg] (try (let [r (rc/read-cpp-native f nm std [])]
+                             (if (:refused r)
+                               [nil (str "refused: " (:message r))]
+                               (let [p (rc/print-cpp (:file-form r) (:forms r))]
+                                 (when dir (spit (str dir "/" nm) p))
+                                 [(reduce + 0 (vals (:texts r)))
+                                  (or (lost src p) (when (pos? (long (:declines (:native r)))) (str "declines " (:reasons (:native r)))))])))
+                           (catch Throwable x [nil (str "crash: " x)]))]
+      (check (nil? msg) nm msg)
+      (when (nil? msg) (check (= want texts) nm (str "items kept as text: " texts)))))
+  ;; the judge itself: a token lost, gained or changed is a difference, the spelling it allows is not
+  (check (some? (lost "auto &f();" "auto f();")) "control" "a lost & is seen")
+  (check (some? (lost "int f();" "int f() const;")) "control" "a gained word is seen")
+  (check (nil? (lost "template <class T> int f(); // c" "template <typename T>\nint f();")) "control" "class in a header is typename")
+  (println "forms-loss:" (count files) "programs," @bad "failing")
+  (shutdown-agents)
+  (System/exit (if (zero? @bad) 0 1)))
