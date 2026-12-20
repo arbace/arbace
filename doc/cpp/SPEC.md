@@ -1288,7 +1288,34 @@ review's w/deflt-tip.log, w/where.log, and .tmp/843b/logs/deflt.log for the four
     specifications, braced or not (1,990);
   - the printer overflowed on braced lists, try blocks, blocks with a declaration and template argument lists (1,990, queue
     855's probes).
-  Each now reads 1,990 deep, converted and printed, and is refused by name 2,010 deep (the check below).
+  Each now reads 1,990 levels deep, converted and printed, and is refused by name 2,010 deep (the check below; a level of
+  function-pointer parameter lists is half a `void (*)(` since 855's review, its pointer counted).
+- The promise is *read, converted and printed*, by `arbace.repr.cpp/read-cpp-native` and `print-cpp`, and no more (855's review, L5).
+  The other callers of the parse walk its tree with walks of their own, under no red zone: evaluated, the dg check's own front end
+  overflows on 1,990 prefix operators or blocks (`arbace.repr.cpp.diag`'s walk-flat), and cppi's code generator classes 1,990
+  blocks a crash; both take 900.
+- *The .ae text* (`arbace.repr.c.layout`, shared with repr/c, asm and LLVM, under no red zone) is not promised to the bound for every
+  shape. Evaluated, it costs about 4 calls a nested list of the form, so it writes about 2,490 nested lists on a fresh thread, more
+  than the bound's 2,000 levels when a level is one list. Two counted kinds are more, of the 65 shapes whose writer calls a level were
+  measured (855's review):
+  - a pointer, or a pointer to member, with a cv-qualifier is two lists: `int *const *const ... x` reads and prints 1,990 deep and is
+    written 1,248 deep;
+  - a function pointer's parameter list inside a type, `int (*x)(int (*)(...))`, is three lists for two levels: 999 read, 800 are
+    written and 860 are not.
+  Past that the writer throws the evaluator's StackOverflowError, catchable. After-tag 209 is the cure, a stack helper the four crops
+  share. The read verb itself calls the writer 6 evaluated calls deep, so it loses no more than a level. Functions returning function pointers and trailing return types are two lists and two
+  levels, so the bound refuses them first: each is written at the 999 units it admits (855's review, M3).
+
+**Not counted** (855's review). What does not nest, or nests but reads at any depth tried. The depths were measured evaluated on
+the VM's stage 0, not compiled:
+- nested names (`typename T::a::a::...`), `decltype(`, parentheses in a requires-clause and statement attributes (`[[likely]] [[likely]]
+  ...`) round trip at 100,000, in 15.5, 30.5, 4.3 and 21.8 s;
+- flat operator chains (`1 + 1 + ...`, `&&`, the comma), which real code has long: they read and round trip at 2,010, and at 100,000
+  the converter overflows the evaluator (its StackOverflowError, no message, catchable). Chains of subscripts (`a[0][0]...`) and
+  of calls (`g()()...`) are the same;
+- function suffixes one after the other, `int x()()...`, an error in C++: 100,000 read, in 41.6 s and 5.8 GB;
+- `typename T::template a<int>::...`, 1,990 read and printed, 2,010 not printed; 1,240 written, 1,260 not (after-tag 204, with the
+  mixes of an uncounted chain in counted nesting).
 
 **The red zone** (queue 855). `arbace.repr.cpp.stack/ensure-sufficient-stack` is a copy of repr/rust's (queue 845, rustc's
 ensure_sufficient_stack) and of repr/haskell's (847's review). It reads the evaluator's depth on the thread, one field. Past
@@ -1305,7 +1332,10 @@ wraps:
 - in the printer, `expr-str` (braced lists), `stmt!` (try blocks, blocks with a declaration) and `type-name` (template argument
   lists).
 
-Each wrap is held by a mutant that removes it: nest-test or nest-deep.sh fails without it. The converter's `ex`,
+Each wrap but one is held by a mutant that removes it: nest-test or nest-deep.sh fails without it. The one is `qt*`'s: 1,990
+function-pointer parameter lists held it, two levels a unit since the pointers count (855's review, M4), and no shape the bound admits
+was found to need it since (pointers, function pointers' parameters and returns in 600 to 1,600 blocks, a chain of 4,000 `auto x = &y`).
+The converter's `ex`,
 `compound-forms`, `type-for`, `members` and `items-of` and the printer's `item!` and `name-str` are not wrapped: no shape tried
 reached the limit in them. Beyond the check's shapes, these were read, converted and printed at the deepest the bound takes
 (.tmp/855/probe/mixed.ae): parentheses, binary operators in parentheses, calls, casts, subscripts, declarators, template headers,
