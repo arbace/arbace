@@ -1,9 +1,16 @@
 // std: gnu++20
-// queue 872: lines of a block comment that look like conditionals are the comment's, at the top level and in a body
+// queue 872: lines of a block comment that look like conditionals are the comment's, at the top level, in a body, behind a
+// directive
 /*
 #if 0
 */
-int a = 1;
+#define ONE 1 /* see
+#if 0
+*/
+#define Q '"' // not /*
+#define T "/*" /*
+#else */
+int a = ONE;
 int b /*
 #else
 */ = 2;
@@ -35,7 +42,7 @@ int main()
     */
     S s;
     const char *c = "/*";
-    int k = c[1] - '*';
+    int k = c[1] - '*' + (Q - '"') + (T[0] - '/');
     /* R"( */
     return (a != 1) + (b != 2) + (s.m != 3) + (s.n != 4) + f(0) + k;
 }

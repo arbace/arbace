@@ -172,7 +172,7 @@
          e2]))))
 (defn- ntext ^String [n] (when-let [[b e] (rng n)] (text-at b e)))
 
-(declare decl-end)
+(declare decl-begin decl-end tk)
 (defn- ends-body?
   "True for a node whose last token is the } of a function's or a statement's body, or of a namespace's or a linkage specification's
   members: what follows is another declaration's, whatever it begins with."
@@ -182,7 +182,8 @@
       ("CompoundStmt" "CXXTryStmt" "NamespaceDecl") true
       ("LinkageSpecDecl") (boolean (or (:hasBraces n) (some-> l ends-body?)))
       ("IfStmt" "ForStmt" "WhileStmt" "CXXForRangeStmt" "SwitchStmt" "LabelStmt" "CaseStmt" "DefaultStmt" "AttributedStmt" "CXXCatchStmt"
-       "FriendDecl" "ExportDecl") (boolean (some-> l ends-body?))
+       "FriendDecl") (boolean (some-> l ends-body?))
+      "ExportDecl" (boolean (or (= "{" (some-> (decl-begin n) inc tk)) (some-> l ends-body?))) ; `export {...}` ends at its }
       ("FunctionDecl" "CXXMethodDecl" "CXXConstructorDecl" "CXXDestructorDecl" "CXXConversionDecl") (boolean (or (some #(#{"CompoundStmt" "CXXTryStmt"} (kind %)) ks)
                                                                                                                                  (and (not (macro-node? n)) (= "}" (some-> (decl-end n) dec tk)))))
       ;; the instantiations follow the declaration itself
@@ -1620,6 +1621,13 @@
 (defn- lead-node [n]
   (let [b (when (plain (:begin (:range n))) (decl-begin n)) h (when b (lead-begin b))] (if (and h (< (long h) (long b))) (assoc-in n [:range :begin :offset] (tok-off h)) n)))
 
+(defn- within-any
+  "A function of an offset, true where it is inside one of the extents `es` ([begin end], or nil)."
+  [es]
+  (let [m (loop [es (sort-by first (remove nil? es)) far -1 m (sorted-map)] ; the farthest end of those that begin here or before
+            (if-let [[b e] (first es)] (let [far (max far (long e))] (recur (next es) far (assoc m (long b) far))) m))]
+    (fn [o] (let [x (first (rsubseq m <= (long o)))] (boolean (and x (< (long o) (long (val x)))))))))
+
 (defn compound-forms
   "A compound statement's items, the directives that stand inside it between its statements among them (CP45)."
   [n]
@@ -1632,8 +1640,8 @@
                 (when (or (nil? ks) xb)
                   (when (between pos (if ks xb (tok-off (dec (long (decl-end n)))))) (gap :unplaced "tokens between two statements")))
                 (when ks (recur (next ks) (if xe (max pos (long xe)) pos))))))
-        within (fn [d it] (when-let [[x y] (full-extent it)] (and (<= (long x) (long (:off d))) (< (long (:off d)) (long y)))))
-        ds (when b (vec (sort-by :off (remove (fn [d] (some #(within d %) ks)) (filter #(< (long b) (long (:off %)) (long e)) *directives*)))))]
+        ds (when b (seq (filter #(< (long b) (long (:off %)) (long e)) *directives*)))
+        ds (when ds (let [in? (within-any (map full-extent ks))] (vec (sort-by :off (remove #(in? (:off %)) ds)))))]
     (if (seq ds)
       (binding [*pending* (atom ds)]
         (let [fs (block-forms ks)]
@@ -3010,8 +3018,8 @@
   item's: its members place it, or it is left out): [[offset form] ...], the offset of the item's (or the directive's)
   first byte on its first form, nil on the item's other forms and on an item with no extent (`:full`'s cuts)."
   [items]
-  (let [within (fn [d it] (when-let [[b e] (:e it)] (and (<= (long b) (long (:off d))) (< (long (:off d)) (long e)))))
-        mine (remove (fn [d] (some #(within d %) items)) *directives*)
+  (let [in? (within-any (map :e items))
+        mine (remove #(in? (:off %)) *directives*)
         item-pairs (fn [it] (map-indexed (fn [i f] [(when (zero? i) (some-> (:e it) first)) f]) (:fs it)))]
     (loop [its (seq items) ds (seq (sort-by :off mine)) out []]
       (cond
@@ -3075,6 +3083,15 @@
                   (= q (.charAt s j)) (inc j)
                   :else (recur (inc j))))))))
 
+(defn- line-end
+  "The end of the line of `s` that `i` is in, its continuations with it."
+  ^long [^String s ^long i]
+  (let [n (.length s)]
+    (loop [j i] (cond (>= j n) j
+                      (and (= \\ (.charAt s j)) (< (inc j) n) (= \newline (.charAt s (inc j)))) (recur (+ j 2))
+                      (= \newline (.charAt s j)) j
+                      :else (recur (inc j))))))
+
 (defn directive-lines
   "The main file's directive lines: [{:off :end :text :depth}], `depth` the conditional nesting it stands at
   (0: outside every #if group). A line inside a comment or a raw string is none."
@@ -3089,13 +3106,15 @@
                         (recur (inc i) (if (= c \newline) bol bol) true depth out))
             (and (= c \/) (< (inc i) n) (= \* (.charAt s (inc i)))) (recur (+ i 2) bol true depth out)
             (and (= c \/) (< (inc i) n) (= \/ (.charAt s (inc i))))
-            (let [e (loop [j i] (cond (>= j n) j (and (= \\ (.charAt s j)) (< (inc j) n) (= \newline (.charAt s (inc j)))) (recur (+ j 2)) (= \newline (.charAt s j)) j :else (recur (inc j))))]
-              (recur e bol false depth out))
+            (recur (line-end s i) bol false depth out)
             (= c \newline) (recur (inc i) true false depth out)
             (and bol (or (= c \space) (= c \tab) (= c \return) (= c \formfeed))) (recur (inc i) true false depth out)
             (and bol (or (= c \#) (and (= c \%) (< (inc i) n) (= \: (.charAt s (inc i))))))
             (let [e (loop [j i] (cond (>= j n) j
-                                      (and (= \" (.charAt s j)) (raw-end s j)) (recur (long (raw-end s j)))
+                                      ;; a block comment may go on over the next lines, and a line comment's /* opens none
+                                      (and (= \/ (.charAt s j)) (< (inc j) n) (= \* (.charAt s (inc j)))) (let [z (.indexOf s "*/" (int (+ j 2)))] (recur (if (neg? z) n (+ z 2))))
+                                      (and (= \/ (.charAt s j)) (< (inc j) n) (= \/ (.charAt s (inc j)))) (recur (line-end s j))
+                                      (or (= \" (.charAt s j)) (= \' (.charAt s j))) (recur (long (or (literal-end s j) (inc j))))
                                       (and (= \\ (.charAt s j)) (< (inc j) n) (= \newline (.charAt s (inc j)))) (recur (+ j 2))
                                       (and (= \\ (.charAt s j)) (< (+ j 2) n) (= \return (.charAt s (inc j))) (= \newline (.charAt s (+ j 2)))) (recur (+ j 3))
                                       (= \newline (.charAt s j)) j :else (recur (inc j))))
