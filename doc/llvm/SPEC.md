@@ -228,17 +228,17 @@ equal, no judge differs and one judge is `same`.
     NumberFormatException, the same text with a good escape `expected a summary value (at "bad")`; with 1,000 more
     parentheses opened after `%bad, ` the skip stops at the 1,001st, 6,000 tokens before the escape, and the refusal
     comes first, where the base gave the exception). With no refusal before it, the exception comes as before.
-  - A summary entry's skip (LLParser's `skipModuleSummaryEntry`, which scans to the entry's closing parenthesis before
-    the parse reads it) counts the depth (after-tag 186, queue 860): past `*max-nest*` parentheses it stops and hands the
+  - A summary entry's skip (LLParser's `skipModuleSummaryEntry`, which scans to the entry's closing parenthesis before the
+    parse reads it) counts the depth (after-tag 186, queue 860): past `*max-nest*` parentheses it stops and hands the
     entry to the parse, which nests at least as deep (each `(` a value one level deeper, `[` too) and so gives its
-    refusal, `:nest` at that parenthesis at the latest or its error before it, with no token lexed past it. A `gv:`
-    tuple 5M parentheses deep (10 MB) is refused by name in 0.04 s, 0.69 GB, 4,097 tokens lexed (853: 50.0 s, 2.79 GB,
-    10,000,009 tokens; 842: 5.8 GB). An entry that closes reads as before at any depth: the readings (read-module,
-    read-module-items partial: forms, spans, errors) of the 52 files of llvm/test with a summary entry, whole and cut at
-    4,010 places (40 at random a file and 6 inside each summary line), are the base's at the bound of 1,000, at 2 and at
-    3. One order changes: an entry that never closes, deeper than the bound, was the end of file's error (`found end of
-    file while parsing summary entry`) and is now the parse's refusal, `:nest` or an error before it (the 256 cuts that
-    differ at a bound of 3, each such; their forms and spans the base's).
+    refusal, `:nest` at that parenthesis at the latest or its error before it, with no token asked past it. A `gv:` tuple
+    5M parentheses deep (10 MB) is refused by name in 0.04 s, 0.69 GB, 4,097 tokens lexed (853: 50.0 s, 2.79 GB,
+    10,000,009 tokens; 842: 5.8 GB). An entry that closes reads as before at any depth, apart from the escape above: the
+    readings (read-module, read-module-items partial: forms, spans, errors) of the 52 files of llvm/test with a summary
+    entry, whole and cut (40 cuts at random a file and 6 in each summary line; 4,010 readings), are the base's at the
+    bounds of 1,000 and 2, and 3,754 of them at 3. One order changes: an entry that never closes, deeper than the bound,
+    was the end of file's error (`found end of file while parsing summary entry`) and is now the parse's refusal, `:nest`
+    or an error before it (the 256 cuts that differ at a bound of 3, each such; their forms and spans the base's).
   - Memory follows where the depth sits, not the bound alone (853's review, F5): the parse keeps every token it has asked
     for (it looks back and backtracks) and the forms of what it has read, so the bound acts before the rest of the text
     is lexed, not before the text before the deep part. Evaluated, peak RSS under `ulimit -v` 8 GiB, a 32 MB text made
@@ -277,7 +277,7 @@ any depth.
 - `(fp X)` and `(int X)` at the top give X itself, as before.
 - **The summary printer (after-tag 187, queue 860).** `sum-str` prints a summary value from the same work list (a job
   `:sum`): a tuple's items, a key's name before its value, a range's. The recursive printer it replaces overflowed the
-  evaluated stack before 100,000 levels; now a summary value 100,000 deep prints in under a second, evaluated. Its texts
+  evaluated stack at 20,000 levels; now a summary value 100,000 deep prints in 0.80 s, evaluated. Its texts
   are the base's byte for byte, each part in the base's order: the hand forms of the test; the 127 summary values and
   print-module of the 48 modules read of the 52 llvm/test files with a summary entry; and 20,000 random summary forms to
   depth 7 with malformed parts (2,137 of them refused, each refusal the base's, its class and message).
