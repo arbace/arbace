@@ -200,6 +200,16 @@ Two reads by one reader agree on what both lose, so level 1 does not see a loss,
 have no place for is kept as its text (`cpp/text`, counted in the read's `:texts`), never dropped. Held by
 `test/cpp/selftest/forms-loss.sh`: whole programs (`test/cpp/selftest/forms/`), one a kind, whose print's tokens are the source's.
 
+Forms: a function declared through a typedef of its type (`F f;`, `virtual F p = 0;`, `friend F q;`) is a `c/var` of that type, `(c/var ^F f)`;
+a class with no name and no declarator has its specifiers as metadata, `^:const (cpp/union [] ...)`; an asm label is the name's
+`:c/asm-label`, its text, as C's; `^:register` is a variable's or a parameter's; `s[5, 2]` is `(aget s 5 2)`; an import inside a linkage
+specification, an export block or a conditional group is its `(cpp/import a)`. `__inline` and `__inline__` are `inline` (N2), and
+`__extension__` before a declaration, which changes diagnostics alone, is not kept.
+
+Text, for want of a piece in the parser's tree: a braced list with a designator at its level (§6.2's `:a 1` is not built), the
+condition of `explicit(e)` (`^{:explicit (cpp/text "e")}`), a friend operator's template arguments (`operator==<>`), a declared name
+written `(::f)`, a structured binding with a pack.
+
 ## 4. Units, files, namespaces, names
 
 ### 4.1 Namespaces and layout

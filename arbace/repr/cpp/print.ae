@@ -398,7 +398,7 @@
                      (and (or (symbol? p) (and (seq? p) (= (first p) 'c/id))) (contains? (meta p) :tag))
                      (let [m (meta p)
                            [s d] (split-type (:tag m) (name-str p))]
-                       (str (join-sp (attrs-head m) s d) (when (contains? m :cpp/default) (str " = " (expr-str (:cpp/default m) 16)))))
+                       (str (join-sp (attrs-head m) (when (:register m) "register") s d) (when (contains? m :cpp/default) (str " = " (expr-str (:cpp/default m) 16)))))
                      :else (type-name p)))
                  ps)))
 
@@ -424,7 +424,8 @@
 (defn- decl-head ^String [m]
   (join-sp (attrs-head m) (when (:friend m) "friend") (when (:typedef m) "typedef")
            (when (:extern m) "extern") (when (:static m) "static") (when (:thread_local m) "thread_local")
-           (when (:mutable m) "mutable") (when (:inline m) "inline") (when (:virtual m) "virtual") (when (:explicit m) "explicit")
+           (when (:register m) "register") (when (:mutable m) "mutable") (when (:inline m) "inline") (when (:virtual m) "virtual")
+           (when-let [e (:explicit m)] (if (true? e) "explicit" (str "explicit(" (expr-str e 17) ")")))
            (when (:constexpr m) "constexpr") (when (:consteval m) "consteval") (when (:constinit m) "constinit")))
 
 (defn- init-str
@@ -444,7 +445,7 @@
         m (meta x)
         [s d] (split-type (:tag m) (name-str x))
         bits (when (contains? m :c/bits) (str " : " (expr-str (:c/bits m) 16)))]
-    [(join-sp (decl-head m) s) (str d bits (when (seq init) (init-str (first init))))]))
+    [(join-sp (decl-head m) s) (str d bits (when-let [a (:c/asm-label m)] (str " " a)) (when (seq init) (init-str (first init))))]))
 
 (defn- fn-declarator
   "A function's [specifiers declarator] from its name and parameter vector (the name's metadata holds the
@@ -510,7 +511,8 @@
   (let [m (meta f)
         kw (subs (name (first f)) 0)
         [nm bases] (if (vector? (second f)) [nil (second f)] [(second f) (nth f 2 nil)])]
-    (str (join-sp kw (attrs-head m) (when nm (name-str nm)) (when (:final m) "final"))
+    (str (join-sp (when-not nm (join-sp (decl-head (dissoc m :cpp/attrs :c/gnu-attrs :cpp/alignas)) (when (:const m) "const") (when (:volatile m) "volatile")))
+                  kw (attrs-head m) (when nm (name-str nm)) (when (:final m) "final"))
          (when (seq bases)
            (str " : " (str/join ", " (map (fn [bt] (let [bm (meta bt)]
                                                      (join-sp (when (:virtual bm) "virtual")
@@ -531,7 +533,7 @@
   (let [[h x ps] f
         m (meta x)
         [s d] (fn-declarator x ps true)]
-    (str (join-sp s d) (when (:pure m) " = 0") ";")))
+    (str (join-sp s d (:c/asm-label m)) (when (:pure m) " = 0") ";")))
 
 ;; queue 540: a text form whose text begins with `#` (or `%:`) is no directive (a directive is c/directive): a stray `#` the
 ;; original wrote after code on its line (g++.old-deja's g++.other/crash41.C, `int a; #// ...`). At a line's start the reread would
@@ -679,7 +681,7 @@
                        (and (seq? x) (= (first x) 'cpp/text) (str/starts-with? (second x) "friend"))
                        (line b (if (.endsWith ^String (second x) ";") (second x) (str (second x) ";")))
                        :else
-                       (if (and (seq? x) ('#{c/declare c/defn cpp/ctor cpp/dtor} (first x)))
+                       (if (and (seq? x) ('#{c/declare c/defn cpp/ctor cpp/dtor c/var} (first x)))
                        (let [ib (StringBuilder.)]
                          (binding [*indent* 0] (item! ib x))
                          (.append b (str (pad) "friend " (str ib))))

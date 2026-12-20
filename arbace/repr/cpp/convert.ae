@@ -408,7 +408,10 @@
               ;; a keyword before the :: is no qualifier: the :: is the global one (`friend struct ::X`, CX9's modules part)
               (and k (< k j2) (= j2 j) (qualifier-keywords (subs s (int k) (int j2)))) (str/replace (subs s (int (- i 2)) (int (:offset l))) #"\s+" "")
               (and k (< k j2)) (recur k k)
-              :else (when start (str/replace (subs s (int start) (int (:offset l))) #"\s+" ""))))
+              ;; queue 872: the global :: after a declarator's & * or ( (`friend T &::f();`, `friend void (::f)(S *);`): it was dropped,
+              ;; another function in a namespace. In parentheses they may be needed (`friend S (::f)()`): the text
+              (and (pos? j) (= \( (.charAt s (int (dec j))))) (gap :name "a parenthesized global name")
+              :else (str/replace (subs s (int (- i 2)) (int (:offset l))) #"\s+" "")))
           (when start (str/replace (subs s (int start) (int (:offset l))) #"\s+" "")))))))
 
 (defn- decl-name
@@ -667,7 +670,31 @@
                                (and (= "InitListExpr" (kind k)) (not (some-> (ntext k) ^String (str/trim) (.startsWith "{"))) (holes? k))))
                    ks))))
 
+(defn- designated?
+  "A braced list's source text with an element written with a designator (`.x =`, `[2] =`, GNU's `x:`), at its own level."
+  [^String t]
+  (and (re-find #"\.\s*[A-Za-z_]|\[|:" t)
+       (let [ts (ty/tokens t) n (count ts) x (fn [i] (nth (get ts i) 1 nil))]
+         (loop [i 0 d 0]
+           (when (< i n)
+             (let [a (x i)]
+               (cond
+                 (and (= d 1) (#{"{" ","} (x (dec i)))
+                      (or (and (= a ".") (= :id (nth (get ts (inc i)) 0 nil)))
+                          (and (= a "[") (= "=" (x (loop [j i d 0] (cond (>= j n) j
+                                                                         (= "[" (x j)) (recur (inc j) (inc d))
+                                                                         (= "]" (x j)) (if (= d 1) (inc j) (recur (inc j) (dec d)))
+                                                                         :else (recur (inc j) d))))))
+                          (and (= :id (nth (ts i) 0)) (= ":" (x (inc i))) (not= ":" (x (+ i 2))))))
+                 true
+                 (#{"(" "[" "{"} a) (recur (inc i) (inc d))
+                 (#{")" "]" "}"} a) (recur (inc i) (dec d))
+                 :else (recur (inc i) d))))))))
+
 (defn- init-list [n]
+  ;; queue 872: the forms have no designator (clang's list is the semantic one, the native parser's has them in part): the list is its
+  ;; text. `{[B] = "b", [A] = "a"}` was `{"b", "a"}`, another array, and `f({.y = 1})` `f({1})`, another overload
+  (when-let [t (ntext n)] (when (designated? t) (gap :init "designators")))
   ;; an InitListExpr's written elements (the trailing value-initialized ones are the oracle's)
   (let [;; with an array filler, clang's JSON writes the filler and then the elements under :array_filler
         ks (vec (or (seq (kids n)) (rest (:array_filler n))))
@@ -885,7 +912,7 @@
           (let [[l r] (kids n) op ^String (:opcode n)]
             (mk 'set! (ex l) (or (binops (subs op 0 (dec (count op)))) (gap :operator op)) (ex r)))
           "ConditionalOperator" (let [[c a b] (kids n)] (mk '? (ex c) (ex a) (ex b)))
-          "ArraySubscriptExpr" (let [[a i] (kids n)] (mk 'aget (ex a) (ex i)))
+          "ArraySubscriptExpr" (let [[a & is] (kids n)] (apply mk 'aget (ex a) (map ex is))) ; C++23's s[5, 2] has several
           "CStyleCastExpr" (if (when-let [[b e] (and (not (macro-node? n)) (rng n))]
                                  (re-find #"^\(\s*(?:enum|struct|union|class)\b[^()]*\{" (text-at b e)))
                              ;; (cpp-read, 2026-11-22: a cast whose type-id defines a class or enumeration, an error ([dcl.type.general]/3)
@@ -1331,20 +1358,90 @@
 (defn- has-attrs? [n]
   (some #(and (.endsWith ^String (kind %) "Attr") (not (implicit? %)) (not (:inherited %))) (kids n)))
 
+(defn- explicit-cond
+  "`explicit(e)`'s condition, its text (the parser's tree has no node for it), or nil."
+  [n]
+  (let [ts (vec (prefix-tokens n))
+        x (fn [i] (nth (get ts i) 1 nil))
+        i (first (filter #(= "explicit" (x %)) (range (count ts))))]
+    (when (= "(" (x (inc (long i))))
+      (let [j (loop [j (+ 2 (long i)) d 1] (cond (nil? (x j)) (gap :explicit "a condition")
+                                                 (= "(" (x j)) (recur (inc j) (inc d))
+                                                 (= ")" (x j)) (if (= d 1) j (recur (inc j) (dec d)))
+                                                 :else (recur (inc j) d)))]
+        (when *texts* (swap! *texts* update :explicit (fnil inc 0)))
+        (let [b (long (:offset (plain (:begin (:range n)))))
+              raw (text-at (+ b (long (nth (ts (+ 2 (long i))) 2 0))) (+ b (long (nth (ts j) 2))))]
+          (list 'cpp/text (utf8 (if (re-find #"[\n/]" raw) (str/join " " (map #(nth % 1) (subvec ts (+ 2 (long i)) j))) (str/trim raw)))))))))
+
+(defn- declarator-tail
+  "The source from a declaration's name to the end of its declarator, at the first comma, ; or { outside parentheses and brackets, as
+  tokens (the name's first), or nil: what a declarator has after its name."
+  [n]
+  (when-let [l (plain (:loc n))]
+    (let [^String s *src* b (long (:offset l)) e (.length s)
+          skip (fn [i] ; past a comment or literal at i, or i
+                 (let [c (.charAt s (int i)) c2 (if (< (inc i) e) (.charAt s (int (inc i))) \space)]
+                   (cond (and (= c \/) (= c2 \/)) (let [k (.indexOf s "\n" (int i))] (if (neg? k) e k))
+                         (and (= c \/) (= c2 \*)) (let [k (.indexOf s "*/" (int (+ i 2)))] (if (neg? k) e (+ k 2)))
+                         (= c \") (loop [j (inc i)] (cond (>= j e) e (= \\ (.charAt s (int j))) (recur (+ j 2)) (= \" (.charAt s (int j))) (inc j) :else (recur (inc j))))
+                         :else i)))
+          end (loop [i b d 0]
+                (if (>= i e) e
+                    (let [k (long (skip i))]
+                      (if (not= k i) (recur k d)
+                          (let [c (.charAt s (int i))]
+                            (cond (#{\( \[} c) (recur (inc i) (inc d))
+                                  (#{\) \]} c) (if (zero? d) (inc i) (recur (inc i) (dec d)))
+                                  (and (zero? d) (#{\; \, \{} c)) i
+                                  :else (recur (inc i) d)))))))]
+      (ty/tokens (subs s (int b) (int end))))))
+
+(def ^:dynamic *asm?* "the main file holds the word asm, so a declarator may have a label" true)
+
+(defn- asm-label
+  "The asm label written after a declarator (`int x asm(\"y\");`), its text, or nil: another symbol. The parser's tree has none."
+  [n]
+  (when *asm?*
+    (let [ts (vec (declarator-tail n)) x (fn [i] (nth (get ts i) 1 nil))]
+      (loop [i 1 d 0]
+        (when-let [a (x i)]
+          (cond
+            (and (zero? d) (#{"asm" "__asm" "__asm__"} a) (= "(" (x (inc i))))
+            (let [j (loop [j (inc i) d 0] (cond (nil? (x j)) (gap :asm "a label")
+                                                (= "(" (x j)) (recur (inc j) (inc d))
+                                                (= ")" (x j)) (if (= d 1) (inc j) (recur (inc j) (dec d)))
+                                                :else (recur (inc j) d)))]
+              (utf8 (str a "(" (str/join " " (map #(nth % 1) (subvec ts (+ i 2) (dec (long j))))) ")")))
+            (#{"(" "[" "{"} a) (recur (inc i) (inc d))
+            (#{")" "]" "}"} a) (recur (inc i) (dec d))
+            :else (recur (inc i) d)))))))
+
+(defn- typedef-fn?
+  "A function declared through a typedef of its type (`F f;`): no parameter list after its name."
+  [n]
+  (and (re-matches #"[A-Za-z_][A-Za-z0-9_]*" (str (:name n)))
+       (when-let [ts (seq (declarator-tail n))]
+         (contains? #{nil "=" "asm" "__asm" "__asm__" "__attribute__" "__attribute"} (nth (second ts) 1 nil)))))
+
 (defn- spec-meta [n]
   (let [ws (prefix-words n)]
     (cond-> {}
       (= (:storageClass n) "static") (assoc :static true)
       (= (:storageClass n) "extern") (assoc :extern true)
       (:tls n) (assoc :thread_local true)
-      (and (:inline n) (contains? ws "inline")) (assoc :inline true)
+      (and (= "VarDecl" (kind n)) (contains? ws "register")) (assoc :register true)
+      (and (:inline n) (some ws ["inline" "__inline" "__inline__"])) (assoc :inline true)
       (and (:constexpr n) (contains? ws "constexpr")) (assoc :constexpr true)
       (contains? ws "consteval") (assoc :consteval true)
       (contains? ws "constinit") (assoc :constinit true)
       (and (:virtual n) (contains? ws "virtual")) (assoc :virtual true)
-      (contains? ws "explicit") (assoc :explicit true)
+      (contains? ws "explicit") (assoc :explicit (or (explicit-cond n) true))
       (:mutable n) (assoc :mutable true)
-      (:pure n) (assoc :pure true))))
+      (:pure n) (assoc :pure true)
+      ;; a pure virtual function declared through a typedef (`virtual F p = 0;`), which the parser reads as a member
+      (and (= "FieldDecl" (kind n)) (contains? ws "virtual") (not-any? ws ["struct" "class" "union"])) (assoc :virtual true)
+      (and (#{"VarDecl" "FieldDecl" "FunctionDecl" "CXXMethodDecl"} (kind n))) (merge (when-let [a (asm-label n)] {:c/asm-label a})))))
 
 (defn- init-form
   "A variable's initializer as the declaration writes it: [form] for =, (cpp/paren ...) or (cpp/brace ...)."
@@ -1368,10 +1465,12 @@
                :else (mk 'cpp/brace (ex x)))
       (gap :init (str "init " (:init n))))))
 
+(declare spec-fn-name module-lines)
+
 (defn var-form
   "A VarDecl or FieldDecl: [(c/var ^T x init?)]."
   [n ctx & [no-init]]
-  (let [nm (or (decl-name n) (gap :decl "an unnamed member"))
+  (let [nm (or (when (:_args n) (spec-fn-name n)) (decl-name n) (gap :decl "an unnamed member"))
         m (merge {:tag (type-for n)} (spec-meta n) (attrs-of n))
         ks (remove #(.endsWith ^String (kind %) "Attr") (kids n))
         [bits ks] (if (:isBitfield n) [(ex (first ks)) (rest ks)] [nil ks])
@@ -1410,8 +1509,8 @@
                     (let [dflt (when (and (:init p) (let [t (ntext p)] (or (nil? t) (str/includes? t "=")))) ; not one inherited from the declaration in the class (a template's out-of-class member)
                                 (first (remove #(.endsWith ^String (kind %) "Attr") (kids p))))
                           t (or (written-param-type p dflt) (type-for p))
-                          m (cond-> (merge {:tag t} (attrs-of p)) dflt (assoc :cpp/default (ex dflt)))]
-                      (cond->> (if (:name p) (addm (ident (:name p)) m) (if dflt (gap :param "an unnamed parameter with a default") t))
+                          m (cond-> (merge {:tag t} (attrs-of p)) (contains? (prefix-words p) "register") (assoc :register true) dflt (assoc :cpp/default (ex dflt)))]
+                      (cond->> (if (:name p) (addm (ident (:name p)) m) (if (or dflt (:register m)) (gap :param "an unnamed parameter with a default or a register") t))
                         ;; (an explicit object parameter, C++23's `this S& self`: (cpp/this PARAM))
                         (:isExplicitObjectParameter p) (list 'cpp/this))))
                   ps)
@@ -1486,14 +1585,19 @@
       r)))
 
 ;; CX9's modules part: an explicit specialization's written template arguments (`template <> void f<int>() {}`: no parameter
-;; deduces T), the template-id read from the text after the name
+;; deduces T), the template-id read from the text after the name. Queue 872: with no argument in the tree too (`friend void f<>(int);`,
+;; a variable's `template <> int v<long>;`): without its `<>` each is another declaration
 (defn- spec-fn-name [n]
-  (when (some #(= (kind %) "TemplateArgument") (kids n))
+  (do
     (when-let [l (plain (:loc n))]
       (let [s ^String *src*
             nm ^String (:name n)
             o (long (:offset l))
             e (+ o (count nm))]
+        ;; an operator's (`friend bool operator==<>(S, S);`) is the text
+        (when-let [[_ op] (re-matches #"operator\s*([^A-Za-z_\s\"].*)" nm)]
+          (let [a (str/join "" (map #(nth % 1) (take 8 (ty/tokens (subs s (int o) (int (min (count s) (+ o 80))))))))]
+            (when (str/starts-with? a (str "operator" op "<")) (gap :name "an operator's template arguments"))))
         (when (and (re-matches #"[A-Za-z_][A-Za-z0-9_]*" nm) (<= e (count s)) (= nm (subs s (int o) (int e))))
           (let [i (loop [i e] (if (and (< i (count s)) (Character/isWhitespace (.charAt s (int i)))) (recur (inc i)) i))]
             (when (and (< i (count s)) (= \< (.charAt s (int i))))
@@ -1519,15 +1623,10 @@
   (or (= t '(c/id "auto")) (= t '(c/id "decltype-auto"))
       (and (seq? t) (contains? '#{& && * const volatile restrict constrained array fn} (first t)) (placeholder? (last t)))))
 
-(defn- placeholder-ret
-  "Queue 872: a return type written with a placeholder, as written ([dcl.spec.auto.general]): `auto`, `(& auto)`, `(const auto)`,
-  `decltype-auto`, `(constrained C auto)`. The native parser's type `r` has it; clang's holds what it deduced, so there the words
-  before the name are read: the type less the template headers, the specifiers, the attributes and the name's qualifier. Before,
-  `auto &`, `const auto *`, `decltype(auto)` and `C auto` all became `auto`, another function. Words that do not read (`auto (*f())()`)
-  are a gap: the declaration's text."
-  [n r]
-  (if (placeholder? r)
-  (plain-placeholder r)
+(defn- written-type
+  "The type the words before a declaration's name write: those words less the template headers, the specifiers, the attributes and
+  the name's qualifier; a gap when they do not read as a type."
+  [n]
   (let [ts (vec (prefix-tokens n))
         ;; an out-of-line member's headers (with-headers), which the node's range begins with
         ts (loop [ts ts]
@@ -1543,9 +1642,20 @@
                                 :else (recur (inc j) d p)))))
                ts))
         ts (if-let [q (qualifier n)] (subvec ts 0 (max 0 (- (count ts) (count (ty/tokens q))))) ts)]
-    (plain-placeholder (esc-name (ty/parse-type (utf8 (str/join " " (map #(nth % 1) (written-type-tokens ts))))))))))
+    (esc-name (ty/parse-type (utf8 (str/join " " (map #(nth % 1) (written-type-tokens ts))))))))
+
+(defn- placeholder-ret
+  "Queue 872: a return type written with a placeholder, as written ([dcl.spec.auto.general]): `auto`, `(& auto)`, `(const auto)`,
+  `decltype-auto`, `(constrained C auto)`. The native parser's type `r` has it; clang's holds what it deduced, so there the words
+  before the name are read (written-type). Before, `auto &`, `const auto *`, `decltype(auto)` and `C auto` all became `auto`, another function. Words that do not read (`auto (*f())()`)
+  are a gap: the declaration's text."
+  [n r]
+  (if (placeholder? r) (plain-placeholder r) (plain-placeholder (written-type n))))
 
 (defn fn-form [n]
+  (if (typedef-fn? n)
+  ;; queue 872: `F f;` with F a function type stays that (it was `void f()`, the parameters lost)
+  (list 'c/var (addm (or (decl-name n) (gap :fn "a name")) (merge {:tag (written-type n)} (spec-meta n) (when (contains? (prefix-words n) "virtual") {:virtual true}) (attrs-of n))))
   (let [k (kind n)
         ft (type-of (qt n))
         _ (when-not (and (seq? ft) (= (first ft) 'fn)) (gap :fn "a function type"))
@@ -1588,7 +1698,7 @@
             x (addm nm m)]
         (if declare?
           (list 'c/declare x ps)
-          (apply list 'c/defn x ps body))))))
+          (apply list 'c/defn x ps body)))))))
 
 (defn- base-form [b]
   (let [t (type-of (get-in b [:type :qualType]))
@@ -1600,10 +1710,28 @@
 
 (declare members items-of)
 
+(defn- anonymous-specs
+  "Queue 872: the specifiers written before a class with no name and no declarator (`const union { int a; };`, `static union { int b; };`),
+  as metadata: they are the members', and no declarator's form has them."
+  [n]
+  (when (and (:completeDefinition n) (empty? (:name n)))
+    (when-let [[b e] (extent n)]
+      (let [^String s *src*
+            ws? (fn [i] (Character/isWhitespace (.charAt s (int i))))
+            nx (loop [i (long e)] (if (and (< i (.length s)) (ws? i)) (recur (inc i)) i))]
+        (when (and (< nx (.length s)) (= \; (.charAt s (int nx))))
+          (loop [i (long b) m nil]
+            (let [j (loop [j i] (if (and (pos? j) (ws? (dec j))) (recur (dec j)) j))
+                  k (loop [k j] (if (and (pos? k) (let [c (.charAt s (int (dec k)))] (or (Character/isLetterOrDigit c) (= c \_)))) (recur (dec k)) k))
+                  w ({"const" :const "__const" :const "volatile" :volatile "__volatile__" :volatile "static" :static "extern" :extern "inline" :inline
+                      "constexpr" :constexpr "constinit" :constinit "mutable" :mutable "thread_local" :thread_local "typedef" :typedef}
+                     (subs s (int k) (int j)))]
+              (if w (recur k (assoc m w true)) m))))))))
+
 (defn record-form [n ctx]
   (let [tag (symbol (str "cpp/" (:tagUsed n)))
         nm (when (seq (:name n)) (decl-name n))
-        m (attrs-of n)]
+        m (merge (attrs-of n) (anonymous-specs n))]
     (if-not (:completeDefinition n)
       (addm (if nm (list tag nm) (gap :record "an unnamed declaration")) m)
       (addm (apply list tag (concat (when nm [nm]) [(mapv base-form (:bases n))] (members n)))
@@ -1765,7 +1893,10 @@
       :else
       (try
         (case k
-          "VarDecl" (with-headers n outer? #(var-form n ctx))
+          ;; queue 872: a friend function declared through a typedef (`friend F q;`), which the parser reads as a variable
+          "VarDecl" (if (contains? (prefix-words n) "friend")
+                      (mapv #(list 'cpp/friend %) (var-form n ctx))
+                      (with-headers n outer? #(var-form n ctx)))
           "FieldDecl" (var-form n ctx)
           ("FunctionDecl" "CXXMethodDecl" "CXXConstructorDecl" "CXXDestructorDecl" "CXXConversionDecl") (with-headers n outer? #(vector (fn-form n)))
           "CXXRecordDecl" [(record-form n ctx)]
@@ -1876,6 +2007,8 @@
                 bs (filter #(= (kind %) "BindingDecl") ks)
                 x (first (remove #(or (= (kind %) "BindingDecl") (.endsWith ^String (kind %) "Attr")) ks))
                 _ (when (or (nil? x) (empty? bs)) (gap :decomposition "no initializer"))
+                ;; queue 872: C++26's pack (`auto [a, ...b] = e;`), which the parser's tree reads as a plain name
+                _ (when (some #(= "..." (nth % 1)) (ty/tokens (or (some->> (ntext n) (re-find #"^[^=;{(]*")) ""))) (gap :decomposition "a pack"))
                 names (mapv #(if (:name %) (ident (:name %)) '_) bs)
                 m (merge {:tag (type-for n)} (spec-meta n))
                 init (init-form n x)]
@@ -1918,7 +2051,12 @@
               ;; the members as items, so that `export typedef struct {...} T;` keeps the class and its declarator one group (CP75 (b))
               (let [fs (vec (mapcat :fs (items-of (kids n) ctx)))]
                 (if (seq fs) (assoc fs 0 (vary-meta (first fs) assoc :export true)) (gap :module "an empty export")))))
-          "ImportDecl" []
+          ;; (queue 872: but one that module-lines did not place, inside a declaration or a conditional group, is its form)
+          "ImportDecl" (let [b (first (extent n))]
+                         (if (or (nil? b) (some #(and (:module %) (<= (long (:off %)) (long b)) (< (long b) (long (:end %)))) *directives*))
+                           []
+                           (let [[b e] (rng n)]
+                             [(or (when b (:form (first (module-lines (text-at b (semi-end e)))))) (text-form n k true))])))
           [(text-form n k true)])
         (catch arbace.lang.ExceptionInfo e
           (if (:cpp/gap (ex-data e)) [(text-form n (str k "/" (name (:cpp/gap (ex-data e)))) true)] (throw e))))))))
@@ -2061,7 +2199,9 @@
   "The forms of a declaration context's members, with its directives."
   [n]
   (let [ctx (if (= (kind n) "CXXRecordDecl") :member :top)
-        its (items-of (remove #(and (= (kind %) "CXXRecordDecl") (implicit? %)) (kids n)) ctx)
+        ;; queue 872: an import's node in one (`extern "C" { import a; }`, `export { import a; }`) is its form: no line places it there
+        its (binding [*directives* (remove :module *directives*)]
+              (items-of (remove #(and (= (kind %) "CXXRecordDecl") (implicit? %)) (kids n)) ctx))
         [b e] (extent n)]
     ;; a module declaration or import is a top-level line (CX9): none inside a declaration context
     (binding [*directives* (filter (fn [d] (and b (not (:module d)) (< (long b) (long (:off d)) (long e)))) *directives*)]
@@ -2204,7 +2344,7 @@
   conditional are kept)."
   [nodes ^String src ^String main executed]
   (let [texts (atom {})]
-    (binding [*src* src *main* main *texts* texts
+    (binding [*src* src *main* main *texts* texts *asm?* (boolean (re-find #"\b(?:asm|__asm|__asm__)\b" src))
               *directives* (vec (sort-by :off (concat (active-directives src executed) (module-lines src))))
               *line-dirs* (vec (for [d (directive-lines src) :when (and (= "line" (:verb d)) (zero? (long (:depth d))))
                                      :let [m (re-find #"^#\s*line\s+(\d[\d']*)" (:text d))] :when m]
