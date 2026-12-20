@@ -180,6 +180,47 @@ A judge is `same`, `differs` (the outputs differ, or the print does not build wh
 original does not build: a back end that cannot lower the module, `ptrauth` on x86-64); a file passes when its forms are
 equal, no judge differs and one judge is `same`.
 
+### 6.0 The nesting bound and the type printer (queue 842, after-tag 67 and 68, 2026-12-20)
+
+**The nesting bound.**
+- The reader's recursive descent (`parse-type`, `parse-value`, `parse-md-value`, `parse-summary-value`) counts its
+  levels in the cursor's second slot. Past `arbace.repr.llvm.read/*max-nest*` it refuses the module by name, class `:nest`:
+  `llvm: line N: the parse nests beyond MAX-NEST (1000) (at "[")`. The form follows repr/c's `*max-nest*` (4,000,
+  `REPR_C_MAX_NEST`); `REPR_LLVM_MAX_NEST` names another bound.
+- A level is one call of the four. A type of n nested arrays, a value of n nested constant getelementptrs, n nested
+  metadata tuples, or n nested summary parentheses inside a `gv:` tuple takes n + 1 levels.
+- **The bound is 1,000.**
+  - **Where the readers die** (stage 0, 2026-12-20). The evaluated reader, the checkout's source, gives the
+    evaluator's catchable StackOverflowError at 2,000 to 5,000 levels. The compiled reader, stage 0's own, dies of Go's
+    fatal stack overflow: types and values from 200,000, metadata from 1,000,000. 1,000 is under both, so each path
+    refuses by name.
+  - **The deepest real modules** nest 12 levels of brackets: llvm/test's Bitcode/bitcode-parseconstant-delay-select.ll.
+    The count was a scan of the brackets outside strings and comments over 57,089 modules: llvm-project 23.1.5's
+    llvm/test, llvmi's packs (test/llvm/ir: c, rt, tx), the worktree's lowered modules, test/ (the kernel's fixtures,
+    the probes, the essential copies) and rsi's IR packs (test/rust/ir). So the bound is 83 times the deepest module.
+  - The alternative is 10,000, which is above the evaluated reader's death.
+- **A refusal ends the reading.** In mode :full's partial reading, the refusal ends the reading as an LLParser error does.
+  The level is not given back on a throw.
+- **Not bounded.** The printers of values and metadata (`value-str`, `typed-str`, `md-str`) and the walkers over forms
+  (the verifier, mode :full, the mutator) still recurse. On forms the reader gives they stay within its 1,000 levels;
+  forms another tool builds deeper reach the evaluator's or Go's stack.
+
+**The type printer.** `arbace.repr.llvm.print/type-str` builds the text once, in one StringBuilder from a work list, with
+no recursion, so its time is linear in the type's size.
+- The recursive concatenation it replaces was quadratic. On stage 0's compiled code it took 0.86 s at 20,000 levels and
+  25 s at 100,000, and Go's stack overflow killed it at 200,000. Evaluated, it overflowed from 20,000.
+- Now, evaluated: 0.10 s at 100,000 nested arrays, 0.46 s at 100,000 nested function types.
+- Its texts are the base's byte for byte: every case on hand forms, and the nested arrays, structs, function types,
+  pointers and a mix of all seven kinds at 1,000 and 20,000 levels (and the arrays at 100,000 against stage 0's compiled
+  base).
+
+**The checks.** test/repr/llvm/bounds-test.bash (test/repr/llvm/bounds_test.ae), run by controls-test.bash in the
+llvm-essential step:
+- the four kinds at 49 levels read under a bound of 50, and at 50 are refused by name;
+- at the default bound, a type 999 deep reads, and one 100,000 deep is refused by name with the process alive;
+- type-str's cases and a type 200,000 deep printed within 10 s, its text the expected one;
+- its controls, the bound lifted and the recursive printer, each failing.
+
 ### 6.1 Mode `:full` (LLS18 (a), LL8)
 
 `bin/repr-llvm read --full FILE.ll [-o OUT.ae]` reads a module with its text's layer, `print --full FILE.ae [-o OUT.ll]`

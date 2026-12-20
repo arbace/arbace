@@ -1,0 +1,95 @@
+(ns repr.llvm.bounds-test
+  "The nesting bound of arbace.repr.llvm.read (after-tag 67) and the linear type printer of arbace.repr.llvm.print (after-tag
+  68), queue 842 (doc/llvm/SPEC.md, \"The nesting bound\"): seconds, on stage 0, no LLVM tool.
+  - The bound, *max-nest* bound to 50: a type, a value (constant getelementptrs), metadata and a summary value nested 49 deep
+    read; 50 deep refused by name (:nest, \"the parse nests beyond MAX-NEST (50)\"); at the default bound a type 999 deep
+    reads and one 100,000 deep is refused by name, the process alive (the evaluated parse's StackOverflowError comes from
+    2,000 to 5,000 levels, the compiled one's fatal stack overflow near 200,000).
+  - The printer: every case of type-str on hand forms printed as the recursive printer printed them (its texts at the base,
+    e7ee0d0b3); a type 200,000 deep printed within 10 s, its text the expected one (about 0.2 s here, evaluated; the
+    quadratic printer took 25 s at 100,000 on stage 0's compiled code, so about 100 s at 200,000, and overflowed the
+    evaluated stack from 20,000).
+  - The negative controls, each by the same judge: the bound lifted, the 50-deep modules read (the refusal's judge fails); the
+    recursive printer (the base's, kept here) on the 200,000-deep type (the printer's judge fails).
+  Run: test/repr/llvm/bounds-test.bash."
+  (:require [arbace.repr.llvm.read :as rd]
+            [arbace.repr.llvm.print :as pr]
+            [arbace.string :as str]))
+
+(defn- rep ^String [^String s ^long n] (let [b (StringBuilder.)] (dotimes [_ n] (.append b s)) (str b)))
+
+(def ^:private modules
+  "KIND -> (fn [n] a module whose KIND nests n deep: n levels around its innermost item, n + 1 levels of the parse (the
+  summary's gv tuple one of them)."
+  {"type" (fn [n] (str "@g = global " (rep "[1 x " n) "i8" (rep "]" n) " zeroinitializer\n"))
+   "value" (fn [n] (str "@h = global i8 0\n@g = global ptr " (rep "getelementptr (i8, ptr " n) "@h" (rep ", i64 1)" n) "\n"))
+   "metadata" (fn [n] (str "!0 = " (rep "!{" n) "!\"x\"" (rep "}" n) "\n"))
+   "summary" (fn [n] (str "^0 = gv: (name: \"f\", summaries: " (rep "(" (dec n)) "1" (rep ")" (dec n)) ")\n"))})
+
+(defn- read-verdict
+  "[:read] or [:refused MESSAGE CLASS] or [:throw CLASS]: read-module on text."
+  [^String text]
+  (try (rd/read-module text) [:read]
+       (catch arbace.lang.ExceptionInfo e [:refused (.getMessage e) (:llvm/refused (ex-data e))])
+       (catch Throwable e [:throw (str (class e))])))
+
+(defn- refused-by-name? [[v msg cls] bound]
+  (and (= v :refused) (= cls :nest) (str/includes? (str msg) (str "the parse nests beyond MAX-NEST (" bound ")"))))
+
+(defn- quadratic-type-str
+  "The base's printer (print.ae at e7ee0d0b3), recursive and concatenating: the printer control's subject."
+  ^String [t]
+  (cond
+    (symbol? t) (name t)
+    (and (seq? t) (= 'array (first t))) (str "[" (nth t 1) " x " (quadratic-type-str (nth t 2)) "]")
+    :else (throw (ex-info "not a type of the control" {}))))
+
+(defn- prints-deep?
+  "The printer's judge: `f` prints the type `depth` deep within `secs` seconds, its text the expected one."
+  [f ^long depth ^long secs]
+  (let [t (reduce (fn [t _] (list 'array 1 t)) 'i8 (range depth))
+        want (str (rep "[1 x " depth) "i8" (rep "]" depth))
+        fut (future (try (f t) (catch Throwable e e)))
+        r (deref fut (* 1000 secs) ::late)]
+    (when (= r ::late) (future-cancel fut))
+    (= r want)))
+
+(def ^:private cases
+  "Every case of type-str: the form and the text the recursive printer gave at e7ee0d0b3."
+  '[[i32 "i32"] [%T "%T"] [(% "a b") "%\"a b\""] [ptr "ptr"] [(ptr 1) "ptr addrspace(1)"] [(ptr "sym") "ptr addrspace(\"sym\")"]
+    [(* i8) "i8*"] [(* i8 2) "i8 addrspace(2)*"] [(* (* (* i32 1))) "i32 addrspace(1)***"] [(array 4 i8) "[4 x i8]"]
+    [(vector 4 float) "<4 x float>"] [(vscale 2 i64) "<vscale x 2 x i64>"] [(struct) "{}"] [(struct i8) "{ i8 }"]
+    [(struct i8 (struct) (packed i8 i16)) "{ i8, {}, <{ i8, i16 }> }"] [(packed) "<{}>"] [(packed i8) "<{ i8 }>"]
+    [(fn void []) "void ()"] [(fn i32 [i8 &]) "i32 (i8, ...)"] [(fn void [&]) "void (...)"]
+    [(fn (* (fn void [])) [(array 2 (vector 2 double)) %T]) "void ()* ([2 x <2 x double>], %T)"]
+    [(target "spirv.Image") "target(\"spirv.Image\")"] [(target "x" 1 i8 2) "target(\"x\", 1, i8, 2)"]
+    [(target "y" (struct i8) 3) "target(\"y\", { i8 }, 3)"]
+    [(array 3 (struct (array 2 (* i8)) (fn void [i1]))) "[3 x { [2 x i8*], void (i1) }]"]
+    [nil "THROW llvm print: type: nil"] [(bogus 1) "THROW llvm print: type: (bogus 1)"]
+    [(array 1 (struct i8 "s")) "THROW llvm print: type: \"s\""]])
+
+(defn -main [& _]
+  (let [fails (atom 0) n (atom 0)
+        check (fn [ok what] (swap! n inc) (if ok (println "ok  " what) (do (swap! fails inc) (println "FAIL" what))))
+        control (fn [ok what] (if ok (do (swap! fails inc) (println "FAIL control passes:" what)) (println "control" what "fails as it must")))]
+    ;; the bound, bound to 50
+    (doseq [[k mk] (sort modules)]
+      (binding [rd/*max-nest* 50]
+        (check (= [:read] (read-verdict (mk 49))) (str k " nested 49 deep reads under a bound of 50"))
+        (let [v (read-verdict (mk 50))]
+          (check (refused-by-name? v 50) (str k " nested 50 deep refused by name: " (second v)))))
+      (binding [rd/*max-nest* 1000000000]
+        (control (refused-by-name? (read-verdict (mk 50)) 50) (str "the bound lifted, " k " nested 50 deep"))))
+    ;; the default bound
+    (check (= [:read] (read-verdict ((modules "type") 999))) (str "a type 999 deep reads under the default bound (" rd/*max-nest* ")"))
+    (let [v (read-verdict ((modules "type") 100000))]
+      (check (refused-by-name? v rd/*max-nest*) (str "a type 100,000 deep refused by name, the process alive: " (first v) " " (second v))))
+    ;; the printer
+    (doseq [[t want] cases]
+      (let [got (try (pr/type-str t) (catch Exception e (str "THROW " (.getMessage e))))]
+        (check (= got want) (str "type-str " (pr-str t) " => " got))))
+    (check (prints-deep? pr/type-str 200000 10) "type-str prints a type 200,000 deep within 10 s, its text the expected one")
+    (control (prints-deep? quadratic-type-str 200000 10) "the recursive printer, a type 200,000 deep within 10 s")
+    (println (str "bounds-test: " @n " cases, 6 controls, " @fails " failing"))
+    (shutdown-agents)
+    (System/exit (if (pos? @fails) 1 0))))

@@ -53,23 +53,42 @@
 ;; ---------------------------------------------------------------------------------------------
 ;; Types
 
-(defn type-str ^String [t]
-  (cond
-    (local? t) (local-str t)
-    (symbol? t) (name t)
-    (seq? t)
-    (case (first t)
-      ptr (str "ptr addrspace(" (as-str (second t)) ")")
-      * (if (next (next t)) (str (type-str (nth t 1)) " addrspace(" (as-str (nth t 2)) ")*") (str (type-str (nth t 1)) "*"))
-      array (str "[" (nth t 1) " x " (type-str (nth t 2)) "]")
-      vector (str "<" (nth t 1) " x " (type-str (nth t 2)) ">")
-      vscale (str "<vscale x " (nth t 1) " x " (type-str (nth t 2)) ">")
-      struct (if (next t) (str "{ " (str/join ", " (map type-str (rest t))) " }") "{}")
-      packed (if (next t) (str "<{ " (str/join ", " (map type-str (rest t))) " }>") "<{}>")
-      fn (let [[_ r ps] t] (str (type-str r) " (" (str/join ", " (map #(if (= % '&) "..." (type-str %)) ps)) ")"))
-      target (str "target(" (qstr (second t)) (apply str (map #(str ", " (if (integer? %) % (type-str %))) (nnext t))) ")")
-      (fail "type" t))
-    :else (fail "type" t)))
+(deftype ^:private Lit [^String s])   ; type-str's work list: text to append, apart from the types still to print
+
+(defn type-str
+  "A type's text, built once in one StringBuilder from a work list (after-tag 68, queue 842): linear in the type's size
+  and depth, and no recursion, so a type of any depth the forms hold prints (the recursive concatenation it replaces was
+  quadratic: over 200 s at 100,000 deep)."
+  ^String [t]
+  (let [sb (StringBuilder.)
+        ^java.util.ArrayList todo (java.util.ArrayList.)   ; a stack (nil a type too)
+        lit! (fn [^String x] (.add todo (Lit. x)))
+        ;; xs pushed so that they print in order, sep between them, each printed by f's item (a type or a Lit)
+        each! (fn [xs ^String sep f] (doseq [[i x] (reverse (map-indexed vector xs))] (.add todo (f x)) (when (pos? i) (lit! sep))))]
+    (.add todo t)
+    (while (not (.isEmpty todo))
+      (let [t (.remove todo (int (dec (.size todo))))]
+        (cond
+          (instance? Lit t) (.append sb (.-s ^Lit t))
+          (local? t) (.append sb (local-str t))
+          (symbol? t) (.append sb (name t))
+          (seq? t)
+          (case (first t)
+            ptr (.append sb (str "ptr addrspace(" (as-str (second t)) ")"))
+            * (do (lit! (if (next (next t)) (str " addrspace(" (as-str (nth t 2)) ")*") "*")) (.add todo (nth t 1)))
+            array (do (.append sb (str "[" (nth t 1) " x ")) (lit! "]") (.add todo (nth t 2)))
+            vector (do (.append sb (str "<" (nth t 1) " x ")) (lit! ">") (.add todo (nth t 2)))
+            vscale (do (.append sb (str "<vscale x " (nth t 1) " x ")) (lit! ">") (.add todo (nth t 2)))
+            struct (if (next t) (do (.append sb "{ ") (lit! " }") (each! (rest t) ", " identity)) (.append sb "{}"))
+            packed (if (next t) (do (.append sb "<{ ") (lit! " }>") (each! (rest t) ", " identity)) (.append sb "<{}>"))
+            fn (let [[_ r ps] t]
+                 (lit! ")") (each! ps ", " #(if (= % '&) (Lit. "...") %)) (lit! " (") (.add todo r))
+            target (do (.append sb (str "target(" (qstr (second t))))
+                       (lit! ")")
+                       (doseq [x (reverse (nnext t))] (.add todo (if (integer? x) (Lit. (str x)) x)) (lit! ", ")))
+            (fail "type" t))
+          :else (fail "type" t))))
+    (str sb)))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Attributes

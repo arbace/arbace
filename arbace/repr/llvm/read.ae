@@ -82,7 +82,8 @@
               :else (add :punct (.group m 22) i e))
             (recur e)))))
     (add :eof "" n n)
-    (Toks. (.toArray ks) (.toArray ts) (int-array ss) (int-array es) src (int-array 1))))
+    ;; pos: the cursor, and the parse's nesting (nest!)
+    (Toks. (.toArray ks) (.toArray ts) (int-array ss) (int-array es) src (int-array 2))))
 
 (defn token-arrays
   "[kinds starts ends] of `lex`'s tokens, for the namespaces that read them (arbace.repr.llvm.diag) without the Toks class."
@@ -147,6 +148,30 @@
       (throw (if (str/starts-with? (text) "/*")
                (ex-info (str "llvm: line " (line-of off) ": unterminated comment") {:llvm/refused :llparser :llvm/message "unterminated comment" :llvm/offset off})
                (ex-info (str "llvm: unexpected character " (pr-str (subs (text) 0 1)) " at offset " off) {:llvm/refused :lex :llvm/offset off}))))))
+
+(def ^:dynamic *max-nest*
+  "The parse's nesting bound (after-tag 67, queue 842): types, values (constants, constant expressions), metadata and
+  summary values nested deeper than MAX-NEST's 1,000 are refused by name, class :nest, unless REPR_LLVM_MAX_NEST names
+  another bound. As repr/c's (arbace.repr.c.parse/*max-nest*): the evaluated parse gives its StackOverflowError from 2,000
+  to 5,000 levels, and the compiled one (stage 0) dies of Go's stack overflow near 200,000; the deepest module of llvm/test,
+  llvmi's packs, rsi's and the kernel's fixtures nests 12 (doc/llvm/SPEC.md, \"The nesting bound\")."
+  (if-let [v (System/getenv "REPR_LLVM_MAX_NEST")] (Long/parseLong v) 1000))
+
+(defn- nest!
+  "One level deeper (the cursor's slot 1): past *max-nest*, the refusal :nest."
+  []
+  (let [^ints a (.pos *t*) d (inc (aget a 1))]
+    (when (> d (long *max-nest*))
+      (refuse :nest (str "the parse nests beyond MAX-NEST (" *max-nest* ")")))
+    (aset a 1 d)
+    nil))
+
+(defn- unnest! [] (let [^ints a (.pos *t*)] (aset a 1 (dec (aget a 1)))) nil)
+
+(defmacro ^:private nested
+  "body one level deeper (nest!); a refusal inside it ends the reading, so the level is not given back on a throw."
+  [& body]
+  `(do (nest!) (let [r# (do ~@body)] (unnest!) r#)))
 
 (defn- punct? [^String s] (and (= (kind) :punct) (= (text) s)))
 (defn- punct-at? [^long d ^String s] (and (= (kind d) :punct) (= (text d) s)))
@@ -311,6 +336,7 @@
   "A type; a function type `R (P...)` as (fn R [P...]); a typed pointer (LLParser reads `T*` as ptr) as (* T), with
   its address space (* T N)."
   []
+  (nested
   (loop [t (parse-base-type)]
     (cond
       (punct? "(") (do (adv!)
@@ -322,7 +348,7 @@
                          (recur (list 'fn t ps))))
       (punct? "*") (do (when (or (= t 'ptr) (and (seq? t) (= 'ptr (first t)))) (llerr "ptr* is invalid - use ptr instead")) (adv!) (recur (list '* t)))
       (typed-pointer-addrspace?) (let [a (parse-addrspace)] (adv!) (recur (list '* t a)))
-      :else t)))
+      :else t))))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Attributes
@@ -587,6 +613,7 @@
 (defn parse-value
   "A value of type `t` (nil when the caller does not know it)."
   [t]
+  (nested
   (case (kind)
     :lname (let [n (local-name (text))] (adv!) n)
     :gname (let [n (global-name (text))] (adv!) n)
@@ -616,7 +643,7 @@
                                    a (unescape (text)) _ (adv!) _ (expect! ",") c (unescape (text))]
                                (adv!) (apply list 'asm a c fl)))
             (parse-const-expr))
-    (refuse "expected a value")))
+    (refuse "expected a value"))))
 
 (defn parse-typed
   "T v as [T v]."
@@ -632,6 +659,7 @@
   "A metadata operand: !N or !name (a symbol), !\"s\" as (! \"s\"), !{...} as (! [...]), a specialized node as
   (!DIName :field value ...) or (!DIName operand ...) (parse-di-node), a typed constant as [T v], null."
   []
+  (nested
   (case (kind)
     :meta (let [s (symbol (str "!" (text)))] (adv!) s)
     :mstr (let [s (unescape (text))] (adv!) (list '! s))
@@ -648,7 +676,7 @@
                 (word? "metadata") (llerr "invalid metadata-value-metadata roundtrip")
                 :else (parse-typed))
     :eof (llerr "expected metadata operand")
-    (parse-typed)))
+    (parse-typed))))
 
 (defn- md-list-start?
   "`{` at the cursor opening a field's list of metadata (GenericDINode's operands: {!1, null}), not a struct type."
@@ -1160,6 +1188,7 @@
   "A summary value: an integer, a string, a word (a symbol), ^N as (summary N) (readonly ^N as (summary N :readonly)),
   (...) as a vector of its items, [a, b] (a parameter access's offsets) as (range a b)."
   []
+  (nested
   (case (kind)
     :int (take-num!)
     :str (take-str!)
@@ -1172,7 +1201,7 @@
              (accept! "(") (parse-summary-items ")")
              (accept! "[") (apply list 'range (parse-summary-items "]"))
              :else (refuse "expected a summary value"))
-    (refuse "expected a summary value")))
+    (refuse "expected a summary value"))))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Top level
