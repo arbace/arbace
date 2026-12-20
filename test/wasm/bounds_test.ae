@@ -2,8 +2,9 @@
   "repr/wasm's text reader's nesting bound (queue 847, after-tag 74; doc/wasm/SPEC.md §7): seconds, evaluated, no corpus.
   Run by `bin/repr-wasm bounds`, which the step wasm-essential runs.
   - The bound bound to 50: the lists (read-sexps), and the instructions per kind (flat block, loop, if, try_table and the
-    legacy try; folded operands around a folded block holding flat ones), each 50 deep read and 51 refused by name (ex-data
-    :wasm/refused :nest, the depth and the bound).
+    legacy try; folded operands, and folded if conditions, around a folded block holding flat ones), each 50 deep read and
+    51 refused by name (ex-data :wasm/refused :nest, the depth and the bound).
+  - The wast tool: a refusal rows \"refused: ...\" (a module's, an assert_malformed's), never a crash or a rejection.
   - The balance: 600 of each side by side under a bound of 50 (lists, flat blocks, folded blocks, folded operands) read
     whole: a level never given back refuses them.
   - The default bound, 1,000: 1,000 lists and 1,000 flat blocks read; 1,000,000 lists and 10,000 flat blocks refused by
@@ -14,6 +15,7 @@
   Prints \"repr-wasm bounds: N cases, M controls, F failing\"; exits 1 on a failure."
   (:require [arbace.repr.wasm.lex :as lex]
             [arbace.repr.wasm.text :as text]
+            [arbace.repr.wasm.wast :as wast]
             [arbace.string :as str]))
 
 ;; resolved at run time, so that the cases run (and fail by name) on a reader without the bound
@@ -49,7 +51,11 @@
    ;; 20 folded operands (19 levels below the outermost), a folded block (its operand level and its label), then n - 21
    ;; flat blocks
    "folded operands around flat blocks" (fn [n] (module (str (rep "(i32.eqz " 20) "(block " (rep "block " (- n 21)) "nop"
-                                                             (rep " end" (- n 21)) ")" (rep ")" 20))))})
+                                                             (rep " end" (- n 21)) ")" (rep ")" 20))))
+   ;; the review's L2: a folded if's condition is an operand level of its own (20 ifs, each the next one's condition, the
+   ;; innermost's a folded block holding n - 21 flat ones)
+   "folded if conditions around flat blocks" (fn [n] (module (str (rep "(if " 20) "(block " (rep "block " (- n 21)) "nop"
+                                                            (rep " end" (- n 21)) ")" (rep " (then))" 20))))})
 
 (defn- read-module [s] (fn [] (text/read-module s)))
 (defn- read-sexps [s] (fn [] (lex/read-sexps s)))
@@ -99,6 +105,14 @@
     ;; (1,000,000 flat blocks: refused alike in about 40 s evaluated, the passes before the instructions' linear; by hand)
     (let [v (verdict 1000 (read-module ((instr-kinds "flat block") 10000)))]
       (check (refused-at? v "the instructions" 1001 1000) "flat blocks 10,000 deep refused by name under the default bound, the process alive" (pr-str v)))
+    ;; the wast tool (the review's L3): a refusal is a row of its own, "refused: ...", never a crash nor a malformed module's
+    ;; rejection
+    (let [deep (str "(func " (rep "block " 51) "nop" (rep " end" 51) ")")
+          rows (try (under 50 #(wast/script-rows "bounds.wast" (str "(module " deep ")\n(assert_malformed (module " deep ") \"x\")\n")))
+                    (catch Throwable e [[:threw (str e)]]))
+          want "refused: wasm: the instructions nest 51 deep"]
+      (check (and (= 2 (count rows)) (every? #(and (= :fail (second %)) (str/starts-with? (str (nth % 2)) want)) rows))
+             "the wast tool: a module and an assert_malformed's module 51 deep under a bound of 50 rows \"refused: ...\"" (pr-str rows)))
     ;; the override variable
     (doseq [x ["abc" "" "1e3" " 1000" "1000 " "+5" "99999999999999999999" "0" "-5" "00"]]
       (let [r (try [:taken (max-nest-of x)] (catch Throwable e [:refused (.getMessage e) (ex-data e)]))]

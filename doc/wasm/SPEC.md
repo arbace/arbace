@@ -143,7 +143,9 @@ the instructions' levels (a block, loop, if, try or try_table, flat or folded, a
 instructions"), ex-data `{:wasm/refused :nest :depth D :max-nest M :at P}`, never a malformed text's message. `REPR_WASM_MAX_NEST`
 names another bound: decimal digits naming 1 to 2^63-1, anything else refused naming the variable at the namespace's load. The
 testsuite nests 43 lists and 40 labels deep at most (loop.wast; 82 the two together), a margin of 12 times or more. The binary
-decoder's blocks are not bounded here. Held by `bin/repr-wasm bounds` (test/wasm/bounds_test.ae), which wasm-essential runs.
+decoder's blocks are not bounded here. The wast tool rows a refusal as `refused: ...`, neither a crash nor a malformed
+module's rejection. Against the evaluated stack: 999 flat blocks pass the whole wast judge (read, validate, binary round trip,
+print and read back; 847's review). Held by `bin/repr-wasm bounds` (test/wasm/bounds_test.ae), which wasm-essential runs.
 
 `arbace.repr.wasm.print/module-text` prints items as canonical text: flat, numeric indices, explicit `(type N)` uses, every memarg's
 `offset=` and `align=`, floats in hexadecimal (exact), data as one string with `\hh` escapes. Custom sections, names and the data
