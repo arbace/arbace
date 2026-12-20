@@ -680,8 +680,7 @@ designator = :member | index-expr | [lo hi]
 ```
 
 Elements keep source order; brace elision is written as the source elides (the checker fills the
-aggregate as 6.7.11 says). The elements after a designator go on with the subobject after the designated one, inside the aggregate its
-path leads to (`{.lo.x = 1, 9}` gives `lo.y` 9; queue 874), and then after that aggregate. `(c/embed ...)` may stand among the elements (§9.3), and directives (§9.2: an `#include`
+aggregate as 6.7.11 says). `(c/embed ...)` may stand among the elements (§9.3), and directives (§9.2: an `#include`
 inside a table, the `#define` and `#undef` around it, CS329 (a)).
 
 ## 7. Code
