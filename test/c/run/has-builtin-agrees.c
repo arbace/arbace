@@ -1,18 +1,19 @@
 /* ci-run verdict: exit 0. __has_builtin agrees with ci's builder (queue 854's fix round): a program that tests
-   __has_builtin (NAME) before calling NAME takes the call where ci answers 1 and the fallback where it answers 0, and ci
-   never answers 1 for a builtin its builder refuses (the program would be refused). ci's answers are gcc 15.2's (c/target/has.tsv, which bin/repr-c target
-   oracle found equal to gcc's; gcc's names_builtin_p, gcc/c/c-decl.cc: 1 for every builtin function gcc declares), so the
-   builder builds the builtins gcc answers 1 for: __builtin_extract_return_addr and __builtin_frob_return_addr (the address
-   unchanged on x86-64), __builtin_ia32_pause (no effect on the program's state), __builtin_LINE (the call's line), __builtin__Exit
-   (musl's _Exit); __builtin_return too (the value __builtin_apply's block holds; not here: gnu23's __builtin_apply takes a
-   void (*)(...), which ci's __builtin_apply does not build, SPEC §14). The names ci refuses
-   answer 0 and take the fallback: one gcc has no builtin of (__builtin_frobnicate), and builtins ci has no implementation
-   of (__builtin_roundeven: musl 1.2.6 has no roundeven; __builtin___memcpy_chk: musl has no __memcpy_chk), which gcc
-   answers 1 for (has.tsv holds only the names the corpora probe, 0 for the rest): their fallbacks compute what the
-   builtin does, so gcc's output is ci's. Not here:
-   __builtin_has_attribute (gcc answers 1; its operand is an attribute, ci does not evaluate it: refused). gcc 15.2's run is
-   owed to the oracle tier (bin/ci record-ref --corpus ci-run --only has-builtin-agrees.c). The program checks itself
-   (abort on a difference), its output flushed before abort keeps every FAIL line. */
+   __has_builtin (NAME) before calling NAME takes the call where ci answers 1 and the fallback where it answers 0, and
+   ci never answers 1 for a builtin its builder refuses (the program would be refused). ci's answers are gcc 15.2's
+   (c/target/has.tsv, which bin/repr-c target oracle found equal to gcc's; gcc's names_builtin_p, gcc/c/c-decl.cc: 1 for
+   every builtin function gcc declares), so the builder builds the builtins gcc answers 1 for:
+   __builtin_extract_return_addr and __builtin_frob_return_addr (the address unchanged on x86-64), __builtin_ia32_pause
+   (no effect on the program's state), __builtin_LINE (the call's line), __builtin__Exit (musl's _Exit);
+   __builtin_complex (unguarded: gcc's keyword, which __has_builtin answers 0 for); __builtin_return too (the value
+   __builtin_apply's block holds; not here: gnu23's __builtin_apply takes a void (*)(...), which ci's __builtin_apply
+   does not build, SPEC §14). The names ci refuses answer 0 and take the fallback: one gcc has no builtin of
+   (__builtin_frobnicate), and builtins ci has no implementation of (__builtin_roundeven: musl 1.2.6 has no roundeven;
+   __builtin___memcpy_chk: musl has no __memcpy_chk), which gcc answers 1 for (has.tsv holds only the names the corpora
+   probe, 0 for the rest): their fallbacks compute what the builtin does, so gcc's output is ci's. Not here:
+   __builtin_has_attribute (gcc answers 1; its operand is an attribute, ci does not evaluate it: refused). gcc 15.2's
+   run is owed to the oracle tier (bin/ci record-ref --corpus ci-run --only has-builtin-agrees.c). The program checks
+   itself (abort on a difference), its output flushed before abort keeps every FAIL line. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -73,6 +74,15 @@ main (void)
   memcpy (d, s, 4);
 #endif
   flag ("memcpy_chk's copy", strcmp (d, "abc"), 0);
+
+  /* __builtin_complex (C11's CMPLX; arbace.cpp.lower writes it for a long double complex), refused by the builder before
+     854's fix round; a keyword in gcc (RID_BUILTIN_COMPLEX), which names_builtin_p answers 0 for: unguarded */
+  volatile long double re1 = 1.5L, im1 = -2.25L;
+  _Complex long double z = __builtin_complex (re1, im1);
+  flag ("complex: real 1.5 * 4", (long) (__real__ z * 4), 6);
+  flag ("complex: imag -2.25 * 4", (long) (__imag__ z * 4), -9);
+  _Complex double zd = __builtin_complex ((double) 3, (double) -0.5);
+  flag ("complex double: imag -0.5 * 2", (long) (__imag__ zd * 2), -1);
 
   printf ("has-builtin-agrees: %d failing\n", fails);
   fflush (stdout);
