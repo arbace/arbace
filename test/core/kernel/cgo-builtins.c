@@ -65,6 +65,18 @@ static int declared(void) {
   return yes == true ? later(shared++) : 0;
 }
 
+/* a constant that decides nothing left out of a || (vet's redundant or); all ones stored in a bit-field */
+struct M { unsigned long lo : 35, hi : 29; };
+static struct M mask;
+static int masks(int k) {
+  if (sizeof(int) != 4 || sizeof(short) != 2 || k > 8)
+    return 0;
+  struct M *p = &mask;
+  p->hi = -1ULL;
+  unsigned long hi = p->hi, lo = p->lo;
+  return hi == 0x1fffffff && sizeof(long) == 8 && lo == 0;
+}
+
 int later(int v) { return v * 2 + shared; }
 
 int main(void) {
@@ -72,6 +84,7 @@ int main(void) {
   struct S s = {1};
   printf("%d %d\n", classes(3, 'c', 2.5, 1.5f, "p", s), quiet(2.0, 1.5f, nan));
   printf("%d %d %s %d\n", wide(1.5L, nan), wide(2.0L, 0), named(), declared());
+  printf("%d %d\n", masks(3), masks(9));
   printf("%d %d %d\n", plain_extern(), shared, itself(9));
   return 0;
 }

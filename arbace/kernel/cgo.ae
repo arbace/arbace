@@ -63,7 +63,8 @@
 ;; raise-throw: a struct's zero return spelled (zero S), which repr/go's printer refuses (raise-fn's guard must leave that
 ;; function machine by name, the rest raised). Queue 863's, each at its rule: init-designator, literal-room (cgo-inits.c),
 ;; opaque-store (cgo-agg-whole.c), overflow-narrow (cgo-overflow.c), vec-lane (cgo-vectors.c), block-static
-;; (cgo-block-statics.c), do-continue, step-parallel (cgo-loops.c), classify-float, block-extern (cgo-builtins.c),
+;; (cgo-block-statics.c), do-continue, step-parallel (cgo-loops.c), classify-float, block-extern (cgo-builtins.c), arrow-step
+;; (cgo-arrows.c),
 ;; reserved-head (cgo-names.c, the guard's).
 (def ^:private fault (System/getenv "CGO_FAULT"))
 (defn- fault? [nm] (= fault nm))
@@ -647,7 +648,7 @@
   [g bits a e]
   (cond
     bits (let [{:keys [unit pos n signed]} (bit-unit bits)]
-           (list 'ci/BitStore 'M unit (addr-u a) (if (= 'int64 g) e (list 'conv 'int64 e)) pos n signed))
+           (list 'ci/BitStore 'M unit (addr-u a) (cond (= 'int64 g) e (integer? e) (wrap-int e 'int64) :else (list 'conv 'int64 e)) pos n signed))
     ;; a long double: the value normalized, then its 16 bytes (cf2g's wst)
     (wide-g? g) (list '.StoreWide 'M (addr-u a) (wt-of g) (list '.Norm (wt-of g) e))
     ;; a constant converted by its value (a negative one to an unsigned word wraps)
@@ -1522,6 +1523,29 @@
             (merge (merge-flags vs) (assoc b :s (vec (concat (:s b) (mapcat expr-stmt more))))))))
       :else (machine! "a builtin " nm))))
 
+(defn- arrow-steps
+  "p->a->b is one operation, (-> p a b), its result the last member's: the pointer value its last step goes through, from p's
+  value v, each member before the last loaded from its struct (the builder's arrow-place; queue 863's find: the raiser took
+  b at p). Fault (test/core/kernel/cgo-arrows.c): arrow-step, the first of them not loaded."
+  [a v]
+  (let [d (:c.data a)
+        names (mapv #(let [x (cs/undatum (get d %))] (if (or (symbol? x) (keyword? x)) (name x) (machine! "an arrow's step of no name"))) (sort (filter #(<= 2 (long %)) (keys d))))
+        member (fn member [t nm]
+                 (let [ms (:members (or (rec-of (chk/unq t)) (machine! "an arrow's step through no struct")))]
+                   (or (some #(when (= nm (:name %)) %) ms)
+                       (some (fn [m] (when (and (nil? (:name m)) (#{:struct :union} (:k (chk/unq (:t m)))))
+                                       (when-let [x (member (:t m) nm)] (update x :off + (:off m))))) ms))))
+        steps (butlast names)]
+    (when (empty? names) (machine! "an arrow of no member"))
+    (reduce (fn [v nm]
+              (let [t (or (:to (ctype (or (:ct v) (machine! "an arrow through a value of no type")))) (machine! "an arrow through no pointer"))
+                    m (or (member t nm) (machine! "no member " nm " to go through"))
+                    q (member-place {:place :mem :addr v} {:member m} (:t m))]
+                (if (= :array (:k (chk/unq (:t m))))
+                  (assoc (:addr q) :g 'int64 :ct {:k :ptr :to (:of (chk/unq (:t m)))})
+                  (assoc (place-read q) :ct (:t m)))))
+            v (if (and (seq steps) (fault? "arrow-step")) (rest steps) steps))))
+
 (defn- member-of-value
   "Member result m, of type ct, of an aggregate value v (a call's result, f().x; queue 863): a Go struct's field; else the
   value stored in the frame (scratch!) and the member read there (an array's left there as its place, decayed)."
@@ -1651,7 +1675,7 @@
                          :s (case (:place p)
                               :mem (let [a (:addr p)] (conj (vec (:s a)) (list 'ci/VaArgAt 'M (:e a) size)))
                               [(place-write p (list '+ (:e (place-read p)) (bit-and-not (+ (long size) 7) 7)))])})))
-      place.arrow (member-place {:place :mem :addr (first vs)} (:c.res a) ct)
+      place.arrow (member-place {:place :mem :addr (arrow-steps a (first vs))} (:c.res a) ct)
       place.member (if (and (nil? (:place (first vs))) (agg-named (:g (first vs))))
                      (member-of-value (first vs) (:c.res a) ct)
                      (member-place (first vs) (:c.res a) ct))
@@ -1662,7 +1686,9 @@
                     (if (vec-of x) (vec-lane-place x i)
                     (if-let [p (:arrplace x)]
                       (let [iv (conv i (if (int-g? (:g i)) (:g i) 'int64))
-                            g (place-g ct)]
+                            g (place-g ct) n (:n (chk/unq (:ct p)))]
+                        ;; a constant past the end (pr86990's a[7] of 7, never reached): Go refuses it, ci reads the bytes there
+                        (when (and (go-const? iv) (integer? n) (not (<= 0 (long (:c iv)) (dec (long n))))) (machine! "a constant index past its array's end"))
                         (case (:place p)
                           :garr {:place :gelem :arr (:name p) :idxs [iv] :ct ct :g g}
                           :gelem (assoc p :idxs (conj (:idxs p) iv) :ct ct :g g)
@@ -1859,7 +1885,12 @@
       (let [x (first vs)
             rvs (mapv (comp first value-region) (regions op))
             rvs (if (and (fault? "and-or-last") (> (count rvs) 1)) (pop rvs) rvs)
-            andp (= nm 'scf.and)]
+            andp (= nm 'scf.and)
+            ;; a constant that decides nothing (sizeof (int) != 4 || ...) left out: Go's vet finds 0 != 0 || 0 != 0 (queue 863)
+            idle? (fn [v] (and (go-const? v) (empty? (:s v)) (number? (:c v)) (= andp (not (zero? (double (:c v)))))))
+            [x & rvs] (or (seq (remove idle? (cons x rvs))) [(assoc (lit-val (if andp 1 0) 'int32) :idle true)])
+            rvs (vec rvs)]
+        (if (:idle x) (dissoc x :idle)
         (if (every? #(empty? (:s %)) rvs)
           (let [[s [ex]] (seqv [x])]
             (merge (merge-flags (cons x rvs))
@@ -1868,7 +1899,7 @@
                 t (:e b)]
             (merge (merge-flags (cons x rvs))
                    {:e t :g :bool :reads #{t}
-                    :s (into (vec (:s b)) (for [rv rvs] (list 'when (if andp t (list 'not t)) (apply list 'do (nest (conj (vec (:s rv)) (list 'set! t (cnd rv))))))))}))))
+                    :s (into (vec (:s b)) (for [rv rvs] (list 'when (if andp t (list 'not t)) (apply list 'do (nest (conj (vec (:s rv)) (list 'set! t (cnd rv))))))))})))))
       scf.if
       (if-let [[k] (const-branch (first vs) (first (regions op)) (second (regions op)))]
         (let [[a] (value-region k)] (conv a (value-g ct)))
