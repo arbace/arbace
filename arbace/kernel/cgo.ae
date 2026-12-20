@@ -63,7 +63,7 @@
 ;; raise-throw: a struct's zero return spelled (zero S), which repr/go's printer refuses (raise-fn's guard must leave that
 ;; function machine by name, the rest raised). Queue 863's, each at its rule: init-designator, literal-room (cgo-inits.c),
 ;; opaque-store (cgo-agg-whole.c), overflow-narrow (cgo-overflow.c), vec-lane (cgo-vectors.c), block-static
-;; (cgo-block-statics.c), reserved-head (cgo-names.c, the guard's).
+;; (cgo-block-statics.c), do-continue, step-parallel (cgo-loops.c), reserved-head (cgo-names.c, the guard's).
 (def ^:private fault (System/getenv "CGO_FAULT"))
 (defn- fault? [nm] (= fault nm))
 
@@ -2360,24 +2360,55 @@
                                   (machine! "a case of " (count rs) " parts"))]
                          (with-meta (apply list 'case es st) (when (has-break? st #{'break}) {::breaks true}))))))))))
 
+(defn- parallel-step
+  "A for's step statements as one of Go's (i, j = i+1, j-1): each ++, -- or assignment to a plain variable of its own, none
+  reading one written before it; nil when they are not so. Fault (test/core/kernel/cgo-loops.c): step-parallel, one that reads
+  a variable written before it taken all the same."
+  [step]
+  (let [xs (mapv (fn [x] (when (and (seq? x) (symbol? (second x)))
+                           (let [[h v a b] x]
+                             (case h
+                               inc! [v (list '+ v 1)] dec! [v (list '- v 1)]
+                               set! (cond (= '_ v) nil (= 3 (count x)) [v a] :else [v (list a v b)])
+                               nil)))) step)]
+    (when (and (every? some? xs) (apply distinct? (map first xs))
+               (or (fault? "step-parallel") (every? (fn [i] (let [[_ e] (xs i) before (set (map first (subvec xs 0 i)))] (not-any? before (tree-seq coll? seq e)))) (range (count xs))))
+               (not-any? (fn [[_ e]] (some #(and (seq? %) (symbol? (first %)) (not (#{'+ '- '* 'bit-and 'bit-or 'bit-xor 'conv '<< '>>} (first %)))) (tree-seq coll? seq e))) xs))
+      (list 'set! (apply list 'values (map first xs)) (apply list 'values (map second xs))))))
+
 (defn- loop-stmts [op]
   (let [a (attrs op) h (:c.head a) [ri rc rs rb] (regions op)
         init-ops (region-ops ri)
         init (block-stmts init-ops (HashMap.) (uses-of init-ops))
         [cv] (when (seq (region-ops rc)) (value-region rc))
-        step-ops (region-ops rs)
-        step (block-stmts step-ops (HashMap.) (uses-of step-ops))
+        step (effect-region rs)
         body (body-of rb)
         conts (has-break? body #{'continue})
         brk (has-break? body #{'break})]
-    (when (> (count step) 1) (machine! "a loop's step of several statements"))
-    (when (and (= 'do-while h) conts) (machine! "a do-while with continue"))
     (let [csimple (or (nil? cv) (empty? (:s cv)))
+          ;; a step of several statements (queue 863): Go's one parallel assignment when they are independent, else the body's
+          ;; last statements when no continue passes them
+          one (when (> (count step) 1) (parallel-step step))
+          step (if one [one] step)
+          ;; a continue that must pass statements (the step's, a do-while's condition's): they stand at the body's head, passed
+          ;; the first time: for first := true; ; first = false { if !first { ... } ... }
+          head (cond (not conts) nil (= 'do-while h) (when-not csimple (conj (vec (:s cv)) (list 'when (list 'not (cnd cv)) '(break))))
+                     (> (count step) 1) step)
+          tail (when (and (not head) (> (count step) 1)) step)
+          step (if (or head tail) [] step)
+          body (if (and tail (not (terminating? body)) (not= '(break) (last body))) (nest (into (vec body) tail)) body)
           body0 body
           ;; a condition's statements before its test, their declarations nested (a do-while's after the body)
           body (if (or csimple (= 'do-while h)) body (nest (into (conj (vec (:s cv)) (list 'when (list 'not (cnd cv)) '(break))) body)))
           loop-form
           (cond
+            head (let [fst (fresh-name "first")]
+                   (list ::first fst (apply list 'for [fst true] '_ (list 'set! fst false) (apply list 'when (list 'not fst) (nest head))
+                                            ;; a for's condition after its step
+                                            (if (and csimple cv (not= 'do-while h)) (cons (list 'when (list 'not (cnd cv)) '(break)) body) body))))
+            ;; continue goes to the condition: for ok := true; ok; ok = cond (§14.2; queue 863). Fault
+            ;; (test/core/kernel/cgo-loops.c): do-continue, the loop ended by its first continue
+            (and (= 'do-while h) conts) (let [ok (fresh-name "ok")] (apply list 'for [ok true] ok (list 'set! ok (if (fault? "do-continue") (list 'and (cnd cv) false) (cnd cv))) body0))
             (= 'do-while h) (apply list 'while true (nest (conj (into (cond-> (vec body0) (fault? "do-while-twice") (into (:s cv))) (:s cv))
                                                                 (list 'when (list 'not (cnd cv)) '(break)))))
             (and (empty? init) (empty? step)) (if (and csimple cv) (apply list 'while (cnd cv) body) (apply list 'while true body))
@@ -2395,8 +2426,10 @@
           loop-form (if (= ::wrap loop-form)
                       (apply list 'for [] (if (and csimple cv) (cnd cv) '_) (if (seq step) (first step) '_) body)
                       loop-form)
-          loop-form (with-meta loop-form (when brk {::breaks true}))]
-      (if (and (seq init) (= 'for (first loop-form)) (= [] (second loop-form)))
+          first? (= ::first (first loop-form))
+          loop-form (if first? (last loop-form) loop-form)
+          loop-form (with-meta loop-form (when (or brk first?) {::breaks true}))]
+      (if (and (seq init) (= 'for (first loop-form)) (or first? (= [] (second loop-form))))
         [(apply list 'do (nest (conj (vec init) loop-form)))]
         (if (and (= 'while (first loop-form)) (seq init))
           [(apply list 'do (nest (conj (vec init) loop-form)))]
@@ -2532,6 +2565,8 @@
           (let [v (binding [*used* true] (op-value op vs))]
             (.put vals r v)
             (.put ^HashMap (:last-vals @*f*) r v))
+          ;; a comma whose value nothing uses: each part for its effects
+          (and r (= nm 'scf.comma)) (doseq [s (mapcat effect-region (regions op))] (.add out s))
           r (let [v (op-value op vs)] (doseq [s (unused-stmts v)] (.add out s)))
           :else (doseq [s (stmt-of op vs vals)] (.add out s)))
         ;; a C statement ended (no value waits for its use): what crossed into ci in it is copied or read
