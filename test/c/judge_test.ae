@@ -2166,3 +2166,57 @@
       (is (= want (msg #((b 'build-program-direct) us :libc-start true))))
       ;; without musl's start code nothing would run the arrays: refused by name
       (is (= [:no-libc "the constructor c without musl's start code"] ((juxt :class :message) (run/nodes us)))))))
+
+(deftest cleanup-diagnostics
+  ;; queue 870: gcc 15.2's gcc.dg/cleanup-1.c, each declaration alone: its errors (c-family/c-attribs.cc:5950, c/c-decl.cc:6127; the
+  ;; call is checked as one written there, so an incompatible pointer (its f6, f9) goes unreported as it does in any call of
+  ;; ci's), and where the attribute is ignored
+  (let [w (str (System/getProperty "user.dir") "/.tmp/ci-judge-test-cleanup")
+        h (host/load-host "test/c/host")
+        pre (str "#define C(x) __attribute__ ((cleanup (x)))\n"
+                 "static int f1 (void *x) { return 0; }\nstatic void f3 (void) { }\nstatic void f5 (int *x) { }\nstatic void f6 (double *x) { }\n"
+                 "static void f7 (const int *x) { }\nstatic void f8 (const int *x, int y) { }\nstatic void f9 (int x) { }\n")
+        go (fn [text] (put-files w {"t.c" (str pre text "\n")}) (let [u (run/read-unit h ["-std=gnu23"] w "t.c")] [(:status u) (str (:message u))]))
+        in (fn [d] (go (str "int main (void) { " d " return 0; }")))]
+    (doseq [d ["int o C (f1);" "int o C (f5);" "int o C (f7);" "static int o C (f6);" "static int o C (undef);"
+               "typedef int o C (f5);" "int o; struct { int o C (f6); } s;"]]
+      (is (= :ok (first (in d))) (str d " " (in d))))
+    (is (= :ok (first (go "int o C (undef);\nint t (int p C (undef)) { return p; }\nint main (void) { return 0; }"))))
+    (doseq [[d msg] [["int o C (f3);" "too many arguments"] ["int o C (f8);" "too few arguments"]
+                     ["int o C (undef);" "cleanup argument not a function"] ["int p = 0, o C (p);" "cleanup argument not a function"]
+                     ["int o C (\"f1\");" "cleanup argument not an identifier"] ["int o C ((f1));" "cleanup argument not an identifier"]
+                     ["int f1 = 0, o C (f1);" "cleanup argument not a function"]
+                     ["int o __attribute__ ((cleanup));" "wrong number of arguments"]]
+            :let [[st m] (in d)]]
+      (is (not= :ok st) d)
+      (is (str/includes? m msg) (str d ": " m)))))
+
+(deftest cleanup-before-a-jump-out-of-a-statement-expression
+  ;; queue 870: the handlers' calls come before the jump, the innermost first, when a statement expression's return, break or goto
+  ;; leaves their scopes: read from the nodes, because ci's eval drops such a jump until queue 680's fix is merged
+  (let [w (str (System/getProperty "user.dir") "/.tmp/ci-judge-test-cleanup")
+        h (host/load-host "test/c/host")
+        _ (put-files w {"j.c" (str "#define V(n) char n __attribute__ ((cleanup (h_##n))) = 0\n"
+                                   "void h_a (char *p) { }\nvoid h_b (char *p) { }\nvoid h_c (char *p) { }\n"
+                                   "int ret (int n) { V (a); int r = n + ({ V (b); if (n) return n + 4; 1; }); return r; }\n"
+                                   "int brk (int n) { V (a); for (;;) { V (b); int w = ({ V (c); if (n) break; 1; }); n += w; } return n; }\n"
+                                   "int go (int n) { V (a); { V (b); int w = ({ V (c); if (n) goto l; 1; }); n += w; } l: return n; }\n"
+                                   "int main (void) { return ret (0) + brk (1) + go (1); }\n")})
+        a (run/nodes [(run/read-unit h ["-std=gnu23"] w "j.c")])
+        cs (map read-string (str/split-lines (:text a)))
+        nm (into {} (for [c cs :when (= 'fn (first c))] [(second c) (nth c 2)]))
+        ;; a function's handler calls and jumps, in the text's order
+        trace (fn [f] (vec (for [c cs :when (and (= 'code (first c)) (= f (nm (second c))))
+                                 x (tree-seq coll? seq (last c))
+                                 :let [t (when (seq? x) (case (first x)
+                                                          fnref (when (str/starts-with? (str (nm (second x))) "h_") (subs (nm (second x)) 2))
+                                                          jmp (if (= 2 (second x)) 'break 'goto)
+                                                          ret 'ret
+                                                          nil))]
+                                 :when t]
+                             t)))]
+    (is (= :ok (:status a)) (:message a))
+    ;; the last ret of each is the function's end, never reached
+    (is (= '["b" "a" ret "b" "a" ret] (vec (take 6 (trace "ret")))))
+    (is (= '["c" "b" break "c" "b" "a" ret] (vec (take 7 (trace "brk")))))
+    (is (= '["c" "b" goto "c" "b" "a" ret] (vec (take 7 (trace "go")))))))

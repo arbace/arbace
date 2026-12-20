@@ -2835,6 +2835,99 @@
 (def ^:dynamic *vla-brk* 0)     ; the depth of *vla-stack* at the innermost break's target (a loop or switch)
 (def ^:dynamic *vla-cont* 0)    ; at the innermost continue's (a loop)
 
+;; The cleanup attribute (queue 870; gcc 15.2, c/c-typeck.cc:13480 push_cleanup): what follows a variable's declaration in its
+;; block is a TRY_FINALLY whose finally calls the handler (arbace.c.check's cleanup!, the declarator's :cleanup). The call is built
+;; on every way out of that region: at its end, and before a break, continue, return or goto that leaves it, the innermost
+;; first; a computed goto, a nested function's goto out (tree-eh.cc:626) and a longjmp run none.
+(def ^:dynamic *cleanups* [])   ; the handlers' calls of the regions the statement being built is in, outermost first: [DECLARATOR CALL]
+(def ^:dynamic *cl-brk* 0)      ; their number at the innermost break's target
+(def ^:dynamic *cl-cont* 0)     ; at the innermost continue's
+
+(defn- cleanups? [] (boolean (when-let [^IdentityHashMap m (:results *u*)] (.get m chk/cleanups-key))))
+
+(defn- decl-cleanup
+  "A declaration's cleanup as *cleanups* holds it, or nil."
+  [d]
+  (when (and (seq? d) (= 'c/var (first d)))
+    (when-let [c (:cleanup (ex-res (second d)))] [(second d) c])))
+
+(defn- split-groups
+  "A block's declarations with each group's own apart, so that a region starts in the middle of one."
+  [ds]
+  (mapcat (fn [d] (if (and (seq? d) (= 'c/group (first d)) (some decl-cleanup (drop 2 d)))
+                    (cons (with-meta (list 'c/group (second d)) (meta d)) (drop 2 d))
+                    [d]))
+          ds))
+
+(defn- let-decls
+  "A let's or for's binding vector as declarations."
+  [bv]
+  (loop [xs (seq bv) out []]
+    (if-not xs
+      out
+      (let [x (first xs)]
+        (if (decl-head? x)
+          (recur (next xs) (conj out x))
+          (recur (nnext xs) (conj out (with-meta (list 'c/var x (second xs)) (meta x)))))))))
+
+(defn- cleanup-call [[_ call]] (list 'x (effect (ex call))))
+
+(defn- cl-leave
+  "The handlers' calls of the regions beyond the outermost `depth`, the innermost first, before `node`."
+  [depth node]
+  (if (> (count *cleanups*) (long depth))
+    (list 'do (conj (mapv cleanup-call (rseq (subvec *cleanups* depth))) node))
+    node))
+
+(defn- in-regions
+  "The nodes of a sequence of `items` (build-item: an item's nodes, a vector) and then (after)'s, each cleanup's region what
+  follows its declaration, its handler's call at the end."
+  [items build-item after]
+  (loop [xs (seq items) out []]
+    (if-not xs
+      (into out (after))
+      (let [d (first xs) ss (build-item d)]
+        (if-let [c (decl-cleanup d)]
+          (conj (into (into out ss)
+                      (binding [*cleanups* (conj *cleanups* c)] (in-regions (next xs) build-item after)))
+                (cleanup-call c))
+          (recur (next xs) (into out ss)))))))
+
+(defn- cleanup-regions
+  "A function body's labels, each with the declarators whose regions it is in, outermost first, and the names of the variables
+  with a handler: {:labels {LABEL [DECLARATOR ...]} :names #{NAME ...}}; the same regions as in-regions builds."
+  [body]
+  (let [labels (HashMap.) names (java.util.HashSet.)]
+    (letfn [(items [xs path]
+              (reduce (fn [path d]
+                        (walk d path)
+                        (if-let [[nm] (decl-cleanup d)]
+                          (do (.add names (:name (ex-res nm))) (conj path nm))
+                          path))
+                      path (split-groups xs)))
+            (walk [x path]
+              (cond
+                (vector? x) (doseq [y x] (walk y path))
+                (not (seq? x)) nil
+                (= 'c/defn (first x)) nil
+                (= 'label (first x)) (do (.put labels (second x) path) (doseq [y (rest x)] (walk y path)))
+                (= 'let (first x)) (items (drop 2 x) (items (let-decls (second x)) path))
+                (= 'for (first x)) (let [[_ init c step & b] x
+                                         path (if (and (= 1 (count init)) (not (decl-head? (first init)))) (do (walk init path) path) (items (let-decls init) path))]
+                                     (walk c path) (walk step path) (items b path))
+                :else (items (rest x) path)))]
+      (items body []))
+    {:labels (into {} labels) :names (set names)}))
+
+(defn- goto-leave
+  "A goto to a label of this function: the handlers of the regions it leaves, those the label is not in."
+  [l jmp]
+  (if (empty? *cleanups*)
+    jmp
+    (let [to (get (:cleanup-labels @*f*) l [])
+          n (count (take-while true? (map (fn [[nm] t] (identical? nm t)) *cleanups* to)))]
+      (cl-leave n jmp))))
+
 (defn- vla-leave
   "A break or continue: the stack pointer restored to the outermost VLA block it leaves (CS106)."
   [depth jmp]
@@ -3145,7 +3238,11 @@
                           :else false))]
     (boolean (some walk body))))
 
-(defn- stmts [items] (vec (mapcat (fn [s] (let [x (build-stmt s)] (if (vector? x) x [x]))) items)))
+(defn- stmts [items]
+  (let [st (fn [s] (let [x (build-stmt s)] (if (vector? x) x [x])))]
+    (if (and (cleanups?) (some decl-cleanup (split-groups items)))
+      (in-regions (split-groups items) st (constantly []))
+      (vec (mapcat st items)))))
 
 (defn- do-node [items] (list 'do (stmts items)))
 
@@ -3193,6 +3290,31 @@
       (= 'for (first f)) (let [[_ init c step] f] (or (in-expr c) (in-expr step) (in-expr init)))
       :else (in-expr f))))
 
+(defn- loop-body
+  "A loop's body, the target of its breaks and continues."
+  [body]
+  (binding [*vla-brk* (count *vla-stack*) *vla-cont* (count *vla-stack*) *cl-brk* (count *cleanups*) *cl-cont* (count *cleanups*)]
+    (do-node body)))
+
+(defn- held-copy
+  "An aggregate's value copied to a temporary of the frame: its address node."
+  [x t]
+  (let [tmp (frame-temp t)] (list 'seq [(list 'ei (list 'copy tmp (:n x) (size-of t)))] tmp)))
+
+(defn- return-held
+  "A return out of cleanups' regions: the value computed and converted first, then the handlers' calls, then the return of it."
+  [v]
+  (let [rt (:fn-ret @*f*)
+        x (ex v)
+        out (fn [save ret] (list 'do [(list 'x save) (cl-leave 0 ret)]))]
+    (case (kind rt)
+      :v (out (effect x) '(ret))
+      :i (let [k (new-slot! :i)] (out (list 'ei (list 'is k (:n (conv x rt)))) (list 'ret (list 'reti (list 'il k)))))
+      :f (let [k (new-slot! :f)] (out (list 'ef (list 'fs k (:n (conv x rt)))) (list 'ret (list 'retf (list 'fl k)))))
+      :w (let [a (frame-temp rt)] (out (list 'ew (list 'wst (wty rt) a (:n (conv x rt)))) (list 'ret (list 'retw (list 'wld (wty rt) a)))))
+      :m (let [a (frame-temp rt)]
+           (out (list 'ei (list 'copy a (:n (if (complex? rt) (conv x rt) x)) (size-of rt))) (list 'ret (list 'retm a 0 (size-of rt))))))))
+
 (defn- stmt*
   [s]
   (cond
@@ -3202,6 +3324,15 @@
         do (do-node args)
         let (binding [*vla-block* (atom nil) *vm-typedefs* (atom (if *vm-typedefs* @*vm-typedefs* {}))]
              (let [[bv & body] args
+                  ds (when (cleanups?) (split-groups (let-decls bv)))]
+              (if (some decl-cleanup ds)
+                ;; a cleanup's region starts in the bindings: the rest of them, then the body (in-regions)
+                (let [ss (in-regions ds local-decl
+                                     #(if-let [[m] @*vla-block*] (binding [*vla-stack* (conj *vla-stack* m)] (stmts body)) (stmts body)))]
+                  (list 'do (if-let [[m l] @*vla-block*]
+                              (-> [(list 'x (list 'ei (list 'vlamark m l)))] (into ss) (conj (list 'x (list 'ei (list 'vlarestore m)))))
+                              ss)))
+                (let [
                   decls (loop [xs (seq bv) out []]
                           (if-not xs
                             out
@@ -3214,29 +3345,36 @@
                   (list 'do (-> [(list 'x (list 'ei (list 'vlamark m l)))]
                                 (into ss)
                                 (conj (list 'x (list 'ei (list 'vlarestore m)))))))
-                (list 'do (into decls (stmts body))))))
+                (list 'do (into decls (stmts body))))))))
         when (list 'when (truth (ex (first args))) (do-node (rest args)))
         if (let [[c a b] args] (list 'when (truth (ex c)) (do-node [a]) (do-node [b])))
         cond (let [pairs (partition 2 args)]
                (reduce (fn [else [c st]]
                          (if (= c :else) (do-node [st]) (list 'when (truth (ex c)) (do-node [st]) else)))
                        nil (reverse pairs)))
-        while (list 'loop (truth (ex (first args))) 'nil (binding [*vla-brk* (count *vla-stack*) *vla-cont* (count *vla-stack*)] (do-node (rest args))) 0)
-        do-while (list 'loop (truth (ex (first args))) 'nil (binding [*vla-brk* (count *vla-stack*) *vla-cont* (count *vla-stack*)] (do-node (rest args))) 1)
+        while (list 'loop (truth (ex (first args))) 'nil (loop-body (rest args)) 0)
+        do-while (list 'loop (truth (ex (first args))) 'nil (loop-body (rest args)) 1)
         for (let [[init c step & body] args
+                  ds (when (and (cleanups?) (not (and (= 1 (count init)) (not (decl-head? (first init)))))) (split-groups (let-decls init)))]
+              (if (some decl-cleanup ds)
+                (list 'do (in-regions ds local-decl
+                                      #(let [cn (if (= c '_) 'nil (truth (ex c)))
+                                             sn (if (= step '_) 'nil (effect (ex step)))]
+                                         [(list 'loop cn sn (loop-body body) 0)])))
+                (let [
                   pre (cond
                         (empty? init) []
                         (and (= 1 (count init)) (not (decl-head? (first init)))) [(list 'x (effect (ex (first init))))]
                         :else (:pre (let [x (stmt* (list 'let init))] {:pre (second x)})))
                   cn (if (= c '_) 'nil (truth (ex c)))
                   sn (if (= step '_) 'nil (effect (ex step)))]
-              (list 'do (conj (vec pre) (list 'loop cn sn (binding [*vla-brk* (count *vla-stack*) *vla-cont* (count *vla-stack*)] (do-node body)) 0))))
+              (list 'do (conj (vec pre) (list 'loop cn sn (loop-body body) 0))))))
         switch (let [[e & body] args
                      x (ex e)
                      pt (promoted (res-of e))
                      xv (conv x pt)
                      cases (atom {:cases [] :default 0})
-                     b (binding [*switch* {:cases cases :t pt} *vla-brk* (count *vla-stack*)] (do-node body))]
+                     b (binding [*switch* {:cases cases :t pt} *vla-brk* (count *vla-stack*) *cl-brk* (count *cleanups*)] (do-node body))]
                  (if (= :w (kind pt))
                    ;; a wide controlling expression (queue 164): its value stored once in a temporary of the frame,
                    ;; the cases tested in order by wide comparisons into the case's index, the switch over that
@@ -3268,7 +3406,7 @@
         label (list 'lab (label-code! (first args)))
         goto (let [l (first args)]
                (if (or (empty? *outer*) (contains? (:own-labels @*f*) l))
-                 (list 'jmp (label-code! l))
+                 (goto-leave l (list 'jmp (label-code! l)))
                  ;; a nested function's goto to an enclosing function's label (CS321 (a)): a longjmp to the jmp_buf that
                  ;; function set at its entry for the label
                  (or (first (keep (fn [d]
@@ -3279,10 +3417,12 @@
                                   (reverse (range (count *outer*)))))
                      (list 'jmp (label-code! l)))))
         goto* (list 'igoto (:n (conv (ex (first args)) chk/t-ulong)))
-        break (vla-leave *vla-brk* '(jmp 2))
-        continue (vla-leave *vla-cont* '(jmp 3))
-        return (if (empty? args)
-                 '(ret)
+        break (cl-leave *cl-brk* (vla-leave *vla-brk* '(jmp 2)))
+        continue (cl-leave *cl-cont* (vla-leave *vla-cont* '(jmp 3)))
+        return (cond
+                 (empty? args) (cl-leave 0 '(ret))
+                 (seq *cleanups*) (return-held (first args))
+                 :else
                  (let [rt (:fn-ret @*f*)
                        x (ex (first args))]
                    (case (kind rt)
@@ -3298,7 +3438,8 @@
         c/effect (list 'x (first args))
         c/stmt-value (let [[sl k t e] args
                            x (conv (ex e) t)]
-                       (list 'x (case k :f (list 'ef (list 'fs sl (:n x))) :w (list 'ew (list 'wst (wty t) sl (:n x))) (list 'ei (list 'is sl (:n x))))))
+                       (list 'x (case k :m (list 'ei (list 'is sl (if (empty? *cleanups*) (:n x) (held-copy x t)))) ; before a handler changes it
+                                        :f (list 'ef (list 'fs sl (:n x))) :w (list 'ew (list 'wst (wty t) sl (:n x))) (list 'ei (list 'is sl (:n x))))))
         (cond
           (decl-head? s) (list 'do (local-decl s))
           (builtin-return? s) (builtin-return (second s))
@@ -3416,7 +3557,8 @@
   (let [e (or (ex-res (second d)) (refuse :checker "no entry for the nested function " (second d)))
         nf (or (nested-of e) (refuse :builder "an unregistered nested function " (:name e)))]
     (binding [*outer* (conj *outer* *f*)
-              *switch* nil *vla-block* nil *vla-stack* [] *vla-brk* 0 *vla-cont* 0 *static-init* false]
+              *switch* nil *vla-block* nil *vla-stack* [] *vla-brk* 0 *vla-cont* 0 *static-init* false
+              *cleanups* [] *cl-brk* 0 *cl-cont* 0]
       (build-code d nf))))
 
 (defn build-fn
@@ -3438,14 +3580,15 @@
         ft (unq (:t e))
         rt (:ret ft)
         id (if nf (fn-id (:key nf) (:name nf)) (fn-ref e))
-        kr (:c/kr (meta ps))]
+        kr (:c/kr (meta ps))
+        cl (when (cleanups?) (cleanup-regions body))]
     (if (asm-body? body)
       (if (asm-natives (:name e))
         (list 'native id (:name e) (:name e))
         (refuse :by-design (:name e) ": inline assembly (SPEC §14)"))
     (try
     (binding [*f* (atom {:ni 0 :nf 0 :frame 0 :labels {} :locals {} :fn-ret rt :fn-name (:name e)
-                         :addressed (into (addressed-names body) (nested-names body)) :rtts (IdentityHashMap.) :vmrecs (IdentityHashMap.)})
+                         :addressed (-> (addressed-names body) (into (nested-names body)) (into (:names cl))) :cleanup-labels (:labels cl) :rtts (IdentityHashMap.) :vmrecs (IdentityHashMap.)})
               *vm-typedefs* (atom {})]
       (let [;; a nested function keeps its static chain (its parent's frame base, set by the caller in its global) in its frame
             chain-pro (when nf

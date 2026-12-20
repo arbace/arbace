@@ -3112,7 +3112,48 @@
       (when (some #(not (contains? gs %)) ls)
         (binding [*line* ln] (err! "jump into scope of identifier with variably modified type"))))))
 
+(def cleanups-key
+  "The key of a check's :results that is true when a declaration of the unit has a cleanup handler (cleanup!)."
+  :arbace.c.check/cleanups)
+
+(defn- cleanup!
+  "Queue 870: an automatic variable's cleanup attribute, gcc 15.2's handle_cleanup_attribute (c-family/c-attribs.cc:5940) and
+  finish_decl (c/c-decl.cc:6127): the handler, a function in scope here named without parentheses, called with the variable's
+  address when its scope is left. The call is checked as written here, after the initializer, and its form kept in the declarator's
+  record (:cleanup) for the builder. gcc ignores the attribute (a warning) on a file-scope or static variable; of several the
+  last applied is the handler (decl_attributes puts each in front, lookup_attribute takes the first), the declarator's before
+  the specifiers'."
+  [nm ^String n m]
+  (when-not (or (file-scope?) (:static m) (:thread_local m))
+    (when-let [[_ args _ _ _ am] (last (filter #(= "cleanup" (first %))
+                                               (attrs-of m :c/attrs :c/after-attrs :c/list-attrs :c/decl-end-attrs :c/end-attrs :c/gnu-attrs :c/def-attrs :c/decl-attrs)))]
+      (let [a (first args)
+            named (and (= 1 (count args)) (or (symbol? a) (and (seq? a) (= 'c/id (first a)))) (not (:c/paren (meta a))))
+            h (when named (lookup (ident a)))
+            ^IdentityHashMap rs (cx :results)]
+        (cond
+          (not= 1 (count args)) (err! "wrong number of arguments specified for 'cleanup' attribute")
+          (not named) (err! "cleanup argument not an identifier")
+          (not= :fn (:kind h)) (err! "cleanup argument not a function")
+          :else
+          (let [at {:line (or (:line m) *line*)}
+                id (fn [s] (with-meta (if (re-matches #"[A-Za-z_]\w*" s) (symbol s) (list 'c/id s)) at))
+                call (with-meta (list (id (ident a)) (with-meta (list 'addr (id n)) at)) at)]
+            (binding [*cx* (assoc *cx* :annotating (atom false))] (ex call))
+            (when rs
+              (.put rs cleanups-key true)
+              (record! nm (assoc (.get rs nm) :cleanup call)))))))))
+
+(declare check-var*)
+
 (defn- check-var
+  "(c/var name init?), its cleanup handler after its initializer."
+  [f]
+  (let [e (check-var* f) nm (second f)]
+    (cleanup! nm (ident nm) (meta nm))
+    e))
+
+(defn- check-var*
   "(c/var name init?)."
   [f]
   (let [[_ nm & more] f

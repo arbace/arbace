@@ -925,6 +925,24 @@ arbace.cpp.run and arbace.rust.run still run their lowered `llvm.global_ctors` b
 test/c/run/ctor-dtor-order.c, ctor-exit.c and dtor-none-exit.c, and judge_test's `cdtor-arrays-over-units`. The order's two
 quirks are read from gcc's source, not ruled, and owed to the oracle tier's run.
 
+**The cleanup attribute** (queue 870, after-tag 201; doc/extend.texi:7216 of gcc 15.2). `cleanup (f)` on an automatic variable
+calls `f (&v)` when `v`'s scope is left. What follows the declaration in its block is the region (c/c-typeck.cc:13480 puts it
+in a TRY_FINALLY), so several variables' handlers run the last defined first, and a declaration's own initializer isn't in its
+region. The checker checks the call where the declaration ends (`cleanup!`: the argument is an identifier without parentheses
+that names a function in scope there; c-family/c-attribs.cc:5950, c/c-decl.cc:6127) and keeps it in the declarator's record;
+the builder puts it on every way out (`*cleanups*`, `in-regions`): the region's end; `break` and `continue`, out to the loop's
+or the switch's own scope; a `goto`, for the regions its label isn't in (`cleanup-regions`), so one back over the declaration
+runs the handler and one within the region doesn't; `return`, whose value is computed, converted and held first, an aggregate's
+too (gimplify.cc:1863). A `for`'s own variable is left once, after the loop; a statement expression's value is held before its
+handlers run (c-typeck.cc:13417); a handler runs before its scope's VLAs are released. None runs for a computed or a non-local
+goto (tree-eh.cc:626), `longjmp` or `exit`. The attribute is ignored, gcc's warning, on a static or file-scope variable, a
+parameter, a typedef and a field; of several on one variable the last applied is the handler, the declarator's before the
+specifiers'. No new node: eval and AOT run the same calls. A handler only the attribute names is a reference (arbace.c.musl's
+`refs`). Not ruled, read from gcc's source and owed to the oracle tier's run. A jump taken out of a statement expression runs
+the handlers at AOT; ci's eval drops the jump itself, cleanup or not, until queue 680's fix is merged: no fixture takes one,
+judge_test's `cleanup-before-a-jump-out-of-a-statement-expression` reads the nodes. test/c/run/cleanup-scope.c and
+cleanup-exit.c; judge_test's `cleanup-diagnostics`.
+
 **A wide fabs and signbit are bit operations** (queue 840, after-tag 61). `__builtin_fabsl`, `fabsf128`, `fabsf64x` and the
 decimal `fabsd32`, `fabsd64`, `fabsd128`, `fabsd64x` of a long double (x87's 80 bits, `q80`), `_Float128` or decimal operand
 clear the operand's sign bit, and `__builtin_signbit` and `signbitl` of one read it, on every value as gcc's do (IEEE 754's
@@ -1502,7 +1520,7 @@ CS3 (a): what the reader reads and the printer prints, but ci and cf2g refuse by
 | ~~`_Float16`, `_Float128`~~ `__bf16`, `_Float128x` arithmetic | `_Float16` and `_Float128` in since queue 522 (CR3 (a)): binary16 kept in a double, rounded once at loads, stores and conversions; binary128 in software (crt's WType Float), each operation rounded once; `_Float32x` is `double`, `_Float64x` `long double` (x87's extended, below) |
 | `__declspec`, address spaces (`__seg_fs`), `_Nonnull` | other targets' and other compilers' |
 | ~~the `constructor`, `destructor` attributes~~ | in since queue 870 ("Constructors and destructors", below): ci ignored them without a word |
-| the `cleanup` attribute | run order outside `main`: deferred to C5's list (a class `deferred` if a corpus file needs one) |
+| ~~the `cleanup` attribute~~ | in since queue 870 ("The cleanup attribute", below): ci ignored it without a word |
 | `#pragma` other than §9.2's | the layer's only |
 
 CS35 (decided 2026-10-28): `__int128` and `_BitInt` beyond 64 bits are in (as 64-bit limbs in `crt`);
