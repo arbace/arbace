@@ -6,6 +6,7 @@
             [arbace.repr.clojure.rename :as rename]
             [arbace.repr.clojure.rules :as rules]
             [arbace.repr.clojure :as main]
+            [repr.clojure.conditionals-gen :as gen]
             [arbace.java.io :as io]
             [arbace.string :as str])
   (:import [java.io File]
@@ -74,13 +75,17 @@
       (is (= s (rules/print-text t {:kind :clj :to-ae true :features #{:clj}}))))))
 
 ;; queue 844 (after-tag 70 and 71): the lexical reader's nesting bound, LispReader's (text/max-nest, set small here
-;; by with-redefs: the evaluated scanner's own stack holds a few thousand levels), and resolve-conditionals' linear work
+;; by with-redefs: the evaluated scanner's own stack holds a few thousand levels), resolve-conditionals' and
+;; list-spans' linear work, and the answers of the memo that makes them linear (844's review: M1, L1, L2, L4)
 
 (def ^:private nest-shapes
-  "One nesting level each, as [before after]: n of them around x nest n levels deep."
-  {:list ["(" ")"] :vector ["[" "]"] :map ["{:k " "}"] :set ["#{" "}"] :fn ["#(" ")"] :quote ["'" ""]
-   :syntax-quote ["`" ""] :meta ["^:m " ""] :deref ["@" ""] :unquote ["~" ""] :unquote-splicing ["~@" ""]
-   :var ["#'" ""] :cond ["#?(:clj " ")"] :tagged ["#t " ""] :ns-map ["#:a{:b " "}"]})
+  "[before after levels]: n of them around x nest n times levels deep (the scanner's count)."
+  {:list ["(" ")" 1] :vector ["[" "]" 1] :map ["{:k " "}" 1] :set ["#{" "}" 1] :fn ["#(" ")" 1] :quote ["'" "" 1]
+   :syntax-quote ["`" "" 1] :meta ["^:m " "" 1] :deref ["@" "" 1] :unquote ["~" "" 1] :unquote-splicing ["~@" "" 1]
+   :var ["#'" "" 1] :cond ["#?(:clj " ")" 1] :tagged ["#t " "" 1] :ns-map ["#:a{:b " "}" 1]
+   :hash-meta ["#^:m " "" 1] :eval ["#=" "" 1]
+   ;; a discarded form in a collection: the vector's level and the #_'s, so coll-end's skip-ws counts from the vector's
+   :vector-discard ["[#_ " " y]" 2]})
 
 (defn- nested [[o c] n] (str (str/join (repeat n o)) "x" (str/join (repeat n c))))
 
@@ -95,13 +100,18 @@
 (deftest nest-bound
   (is (= 100000 text/max-nest) "LispReader's MAX_NEST (hand change 40)")
   (with-redefs [text/max-nest 50]
-    (doseq [[k sh] nest-shapes]
-      (let [s (nested sh 50)]
+    (doseq [[k [_ _ lv :as sh]] nest-shapes
+            :let [n (quot 50 lv)]]
+      (let [s (nested sh n)]
         (is (= (count s) (text/form-end s 0)) (str k " at the bound")))
-      (is (refused-at? #(text/form-end (nested sh 51) 0) 51 50) (str k " one past the bound")))
+      (is (refused-at? #(text/form-end (nested sh (inc n)) 0) 51 50) (str k " one past the bound")))
     (let [disc (fn [n] (str (str/join (repeat n "#_ ")) (str/join (repeat n "x ")) "z"))]
       (is (= (dec (count (disc 50))) (text/skip-ws (disc 50) 0)) "discarded forms at the bound")
       (is (refused-at? #(text/skip-ws (disc 51) 0) 51 50) "discarded forms one past the bound"))
+    ;; a discarded form scanned from its #_ (form-end called at it, not past it by skip-ws, ending past the form after
+    ;; it): the #_ a level
+    (is (= 104 (text/form-end (str "#_ " (nested (:list nest-shapes) 49) " y") 0)) "#_ and 49 lists: at the bound")
+    (is (refused-at? #(text/form-end (str "#_ " (nested (:list nest-shapes) 50) " y") 0) 51 50) "#_ and 50 lists")
     (testing "1,000,000 deep refused by name, each entry point, the bound read again after"
       (let [deep (nested (:list nest-shapes) 1000000)
             cdeep (nested (:cond nest-shapes) 1000000)]
@@ -114,18 +124,81 @@
         (is (= {:text "x" :conditionals [{:at 0 :length 1 :text (nested (:cond nest-shapes) 50)}]}
                (text/record-conditionals (nested (:cond nest-shapes) 50) #{:clj})))))))
 
+(defn- form-end-calls
+  "f's calls of form-end* (memo hits included)."
+  [f]
+  (let [k (atom 0)
+        orig @#'arbace.repr.clojure.text/form-end*]
+    (with-redefs-fn {#'arbace.repr.clojure.text/form-end* (fn [s i d] (swap! k inc) (orig s i d))} f)
+    @k))
+
 (deftest resolve-conditionals-linear
-  ;; the scanner's work counted (form-end*'s calls), not timed: conditionals nested n deep cost 5n calls, each form's end
-  ;; scanned once; scanning each nested branch again at each level cost about n^2/2
-  (let [calls (fn [n]
-                (let [k (atom 0)
-                      orig @#'arbace.repr.clojure.text/form-end*
-                      s (nested (:cond nest-shapes) n)]
-                  (with-redefs-fn {#'arbace.repr.clojure.text/form-end* (fn [s i d] (swap! k inc) (orig s i d))}
-                    #(is (= "x" (text/resolve-conditionals s))))
-                  @k))]
+  ;; the scanner's work counted (form-end*'s calls), not timed: this shape, a #? the only branch of a #?, nested n deep,
+  ;; costs 5n calls, each form's end scanned once (other shapes other multiples of n, 6n to 15n in 844's review, linear
+  ;; all); scanning each nested branch again at each level cost about n^2/2
+  (let [calls (fn [n] (form-end-calls #(is (= "x" (text/resolve-conditionals (nested (:cond nest-shapes) n))))))]
     (is (= 5000 (calls 1000)))
     (is (= 10000 (calls 2000)))))
+
+(deftest list-spans-linear
+  ;; 844's review, L1: a list whose head is past a discarded form, (#_ (#_ ... x y) y), n deep; at each ( the head is
+  ;; found past the discarded form, its end memoized (*ends*), so 3n-2 calls; scanned again at each level it was about n^2/2
+  ;; (evaluated, 1,000 deep in 1.02 s, 2,000 in 4.08 s)
+  (let [calls (fn [n] (form-end-calls #(is (= [] (text/list-spans (nested ["(#_ " " y)"] n) #{"a"})))))]
+    (is (= 1498 (calls 500)))
+    (is (= 2998 (calls 1000)))))
+
+(defn- answers
+  "What the scanner answers for t at each entry point the memo serves, an error as [:error message]."
+  [^String t]
+  (let [try* (fn [f] (try (f) (catch Exception e [:error (.getMessage e)])))
+        rec (try* #(text/record-conditionals t #{:clj}))]
+    {:clj (try* #(text/resolve-conditionals t #{:clj}))
+     :cljs (try* #(text/resolve-conditionals t #{:cljs}))
+     :none (try* #(text/resolve-conditionals t #{}))
+     :record rec
+     :restored (if (map? rec) (try* #(text/restore-conditionals (:text rec) (:conditionals rec) #{:clj})) rec)
+     :ends (try* #(loop [i (text/skip-ws t 0) out []]
+                    (if (>= i (count t)) out (let [e (text/form-end t i)] (recur (text/skip-ws t e) (conj out e))))))
+     :spans (try* #(text/list-spans t (constantly true)))}))
+
+(def ^:private adjacent-texts
+  "Forms next to each other, at both parities: a memo keyed by anything but the index answers one for the other."
+  ["(a)(b)" "'x'y" "#?(:clj[1]:cljs[2])[3]" "[#?@(:clj[a b]:default(c))]" "\"a\"\"b\"#?(:clj\"c\")"
+   "#?(:clj(a)(b))#?(:cljs(c):clj(d))" "[#?(:clj#?(:clj x))#?(:clj y)]" "(#?(:clj a)#_(b)c)"])
+
+(deftest conditionals-memo
+  ;; 844's review, M1: the memo's answers, against the same scan with it off (*ends* unbound in every call), over texts
+  ;; with adjacent forms and a fixed generated corpus (repr.clojure.conditionals-gen); every answer equal, the restore
+  ;; the text again. The memo's scan is capped (form-end*'s calls, 50 a character and 1,000), so a memo answering
+  ;; wrongly into a loop fails as a wrong answer, not a stall
+  (let [orig @#'arbace.repr.clojure.text/form-end*
+        off (fn [s i d] (with-bindings {#'arbace.repr.clojure.text/*ends* nil} (orig s i d)))]
+    (doseq [[k t] (map-indexed vector (concat adjacent-texts gen/texts))]
+      (let [want (with-redefs-fn {#'arbace.repr.clojure.text/form-end* off} #(answers t))
+            cap (+ 1000 (* 50 (count t)))
+            n (atom 0)
+            capped (fn [s i d]
+                     (when (> (swap! n inc) cap)
+                       (throw (ex-info (str "form-end* past its cap, " cap " calls") {})))
+                     (orig s i d))
+            got (with-redefs-fn {#'arbace.repr.clojure.text/form-end* capped} #(answers t))]
+        (is (= want got) (str "text " k ": " (pr-str t)))
+        (when (map? (:record got))
+          (is (= t (:restored got)) (str "text " k " restored")))))
+    (is (= 68 (+ (count adjacent-texts) (count gen/texts))))))
+
+(deftest memo-level
+  ;; 844's review, L4: a form's end kept at a level answers there or shallower, and is scanned again deeper, so a hit
+  ;; never hides the bound
+  (with-redefs [text/max-nest 50]
+    (let [fe @#'arbace.repr.clojure.text/form-end*
+          s (nested (:list nest-shapes) 10)]
+      (with-bindings {#'arbace.repr.clojure.text/*ends* (java.util.HashMap.)}
+        (is (= (count s) (fe s 0 0)))
+        (is (= (count s) (fe s 0 40)) "40 + 10 levels: at the bound")
+        (is (refused-at? #(fe s 0 41) 51 50) "41 + 10: past it, though kept at 40")
+        (is (= (count s) (fe s 0 3)) "shallower: kept")))))
 
 (deftest rename
   (are [from to] (= to (rename/rename from))
@@ -211,6 +284,26 @@
   (let [d (io/file (System/getProperty "repr.clojure.work" ".tmp/repr-clojure-check"))]
     (.mkdirs d)
     (.toFile (Files/createTempDirectory (.toPath d) "unit" (make-array FileAttribute 0)))))
+
+(deftest deep-file
+  ;; 844's review, M2: a file nested deeper than the scanner's stack holds (20,000 levels: evaluated, as
+  ;; bin/repr-clojure loads text.ae, a StackOverflowError from a few thousand; compiled, past the bound's 100,000 too,
+  ;; the bound's refusal) is that file's error, and the files after it are translated, in run and in the round trip
+  (let [d (temp-dir) src (io/file d "src") out (io/file d "out")
+        put (fn [path s] (let [f (io/file src path)] (io/make-parents f) (spit f s)))
+        why #"StackOverflowError|Reading nests"]
+    (put "a.cljc" "(ns a)\n(def x #?(:clj 1 :cljs 2))\n")
+    (put "m.cljc" (str "(ns m)\n#?(:clj " (str/join (repeat 20000 "(")) "x" (str/join (repeat 20000 ")")) ")\n"))
+    (put "z.cljc" "(ns z)\n(def y #?(:clj :z :cljs :w))\n")
+    (let [err (java.io.StringWriter.)
+          stats (binding [*err* err] (main/run [(str src)] (str out) {:text []}))]
+      (is (= {:translated 2 :to-ae 2 :copied 0 :skipped 0 :unchanged 0 :errors 1} stats))
+      (is (re-find why (str err)) "m.cljc's error named")
+      (is (.exists (io/file out "z.ae")) "the file after it translated"))
+    (let [r (main/roundtrip [(str src)] {})]
+      (is (= :error (get-in r [:differ "m.cljc" :why])))
+      (is (re-find why (str (get-in r [:differ "m.cljc" :at]))))
+      (is (= 2 (:equal r)) "a.cljc and z.cljc back"))))
 
 (deftest trees
   (let [d (temp-dir) src (io/file d "src") out (io/file d "out")

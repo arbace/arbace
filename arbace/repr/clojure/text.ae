@@ -15,9 +15,10 @@
   - `code-tokens`: the spans of the tokens outside strings, comments and character literals,
     for rules that rewrite symbols; `list-spans`: the spans of the lists a token heads.
 
-  Nesting is bounded as the reader's is (queue 844, after-tag 70 and 71): past `max-nest` levels
-  the scanner refuses by name, as LispReader does past its MAX_NEST (doc/VENDOR-NOTES.md, hand
-  change 40); resolve-conditionals is linear in the text."
+  Nesting is bounded by the reader's bound (queue 844, after-tag 70 and 71): past `max-nest`
+  levels the scanner refuses by name, as LispReader does past its MAX_NEST (doc/VENDOR-NOTES.md,
+  hand change 40), counting at most as the reader does (`max-nest`); resolve-conditionals and
+  list-spans are linear in the text."
   (:require [arbace.string :as str])
   (:import [java.util HashMap]))
 
@@ -29,8 +30,11 @@
   "The bound on the scanner's nesting (queue 844): LispReader's MAX_NEST (queue 829's hand change
   40 in doc/VENDOR-NOTES.md), 100,000 levels, each collection, quoting macro (`'` `` ` `` `@` `~`
   `~@`), metadata (`^`), dispatch macro (`#` with what follows it: `#{`, `#(`, `#_`, `#?(`,
-  `#:a{`, a tagged literal) or reader conditional one level, as the reader counts them (a
-  syntax-quote one, where the reader counts its expansion's). Past it form-end, skip-ws, and so
+  `#:a{`, a tagged literal) or reader conditional one level, as the reader counts them. The
+  reader counts more in three places, so the scanner is the more lenient (844's review, L3): a
+  leaf macro (a string, `\\c`, `#\"`, `##`, `%`) is a level of the reader's and none here; `#(` is
+  two of the reader's and one here; syntax-quote is one here and five a level of the form it
+  quotes in the reader (829's SQ_LEVELS). Past it form-end, skip-ws, and so
   resolve-conditionals and list-spans, refuse: \"Reading nests N deep, past the reader's bound
   MAX_NEST (B)\", data {:depth N :max-nest B :index :line}. A text the reader reads is scanned.
   A var, so a test sets it small (with-redefs), as repr/scheme's max-nest; the value is
@@ -49,9 +53,12 @@
     (when (> d (long max-nest)) (nest-error s i d))
     d))
 
-;; resolve-conditionals' memo of form-end: the end of each form already scanned, by its index, so
-;; a conditional nested in a conditional's branch is not scanned again at each level (the
-;; quadratic part, after-tag 71); nil outside it
+;; resolve-conditionals' and list-spans' memo of form-end: the end of each form already scanned, by
+;; its index, with the level it was scanned at, so a form nested in a conditional's branch (or in a
+;; discarded form a list's head is found past) is not scanned again at each level (the quadratic
+;; part, after-tag 71); nil outside them. An entry answers a call at its level or shallower only
+;; (844's review, L4): a form scanned within the bound at level d0 is within it at any d <= d0, and
+;; one met deeper is scanned again, so a hit never hides a refusal
 (def ^:private ^:dynamic *ends* nil)
 
 (defn- ws? [c] (or (Character/isWhitespace (char c)) (= c \,)))
@@ -137,9 +144,9 @@
   [^String s i d]
   (let [^HashMap m *ends*
         k (long i)
-        e (when m (.get m k))]
-    (if (some? e)
-      e
+        hit (when m (.get m k))]
+    (if (and (some? hit) (<= (long d) (long (nth hit 1))))
+      (nth hit 0)
       (let [c (at s i)
             e (case c
                 nil (fail s i "EOF while reading")
@@ -170,7 +177,7 @@
                            ;; a tagged literal: the tag, then its form
                            (next-form-end s (token-end s (inc i)) d)))))
                 (token-end s i))]
-        (when m (.put m k e))
+        (when m (.put m k [e d]))
         e))))
 
 (defn form-end
@@ -327,24 +334,26 @@
             :else (let [e (token-end s i)] (recur e (conj! out [i e])))))))))
 
 (defn list-spans
-  "The [start end] spans of the lists of s whose head token satisfies pred."
+  "The [start end] spans of the lists of s whose head token satisfies pred. Linear: *ends* bound,
+  a list's head is found past discarded forms (`(#_ (#_ ...`) scanned once (844's review, L1)."
   [^String s pred]
-  (let [n (count s)]
-    (loop [i 0 out []]
-      (if (>= i n)
-        out
-        (let [c (.charAt s (int i))]
-          (cond
-            (= c \") (recur (string-end s i) out)
-            (= c \;) (recur (line-end s i) out)
-            (= c \\) (recur (char-end s i) out)
-            (and (= c \#) (= \" (at s (inc i)))) (recur (string-end s (inc i)) out)
-            (and (= c \#) (= \! (at s (inc i)))) (recur (line-end s i) out)
-            (= c \()
-            (let [h (skip-ws s (inc i))
-                  head (when (and (< h n) (not (terminating? (.charAt s (int h)))))
-                         (subs s h (token-end s h)))]
-              (if (and head (pred head))
-                (let [e (form-end s i)] (recur e (conj out [i e])))
-                (recur (inc i) out)))
-            :else (recur (inc i) out)))))))
+  (binding [*ends* (HashMap.)]
+    (let [n (count s)]
+      (loop [i 0 out []]
+        (if (>= i n)
+          out
+          (let [c (.charAt s (int i))]
+            (cond
+              (= c \") (recur (string-end s i) out)
+              (= c \;) (recur (line-end s i) out)
+              (= c \\) (recur (char-end s i) out)
+              (and (= c \#) (= \" (at s (inc i)))) (recur (string-end s (inc i)) out)
+              (and (= c \#) (= \! (at s (inc i)))) (recur (line-end s i) out)
+              (= c \()
+              (let [h (skip-ws s (inc i))
+                    head (when (and (< h n) (not (terminating? (.charAt s (int h)))))
+                           (subs s h (token-end s h)))]
+                (if (and head (pred head))
+                  (let [e (form-end s i)] (recur e (conj out [i e])))
+                  (recur (inc i) out)))
+              :else (recur (inc i) out))))))))
