@@ -1950,12 +1950,15 @@
           k (Compiler$CF$Klass. (java-str (.getName (.-cls owner)) "$$Lambda/0x" (Integer/toHexString n)))
           ik (Bytecode/klassOf iface)
           extra (java.util.ArrayList.)
-          bridges (java.util.ArrayList.)]
+          bridges (java.util.ArrayList.)
+          ^:mutable ^boolean serializable false]
       ;; altMetafactory's flags: serializable, markers, bridges
       (when alt
         (let [flags (.intValue (cast Integer (.bsmArg code (aget e 4))))
               ^:mutable ^int j 5]
-          (when (not (== 0 (bit-and-int flags 1))) (.add extra java.io.Serializable))
+          (when (not (== 0 (bit-and-int flags 1)))
+            (set! serializable true)
+            (.add extra java.io.Serializable))
           (when (not (== 0 (bit-and-int flags 2)))
             (let [mc (.intValue (cast Integer (.bsmArg code (aget e j))))]
               (set! j (unchecked-inc-int j))
@@ -2042,6 +2045,7 @@
         ;; DECISION 2)
         (Compiler$CFGo/setDefiningLoader c (.-loader owner))
         ;; @dev-strip-end
+        (when serializable (BytecodeCode/serialLambda k c owner iface name samDesc impl e))
         (Bytecode/vtable k)
         (let [seen (java.util.HashSet.)
               it (.iterator (.entrySet (.-vtable k)))]
@@ -2052,6 +2056,43 @@
                 (Bytecode/lambdaClasses (.-loader owner) m)
                 (.method h k (if (identical? (.-k m) k) m (Bytecode/dispatchOnly m))))))))
       k))
+
+  ;; a serializable lambda's class k (altMetafactory's FLAG_SERIALIZABLE; c its class, owner the capturing class's, fi the
+  ;; functional interface), as the forms' interpreter makes one (arbace.classes.interp's serial-lambda!, JCS169 (a)): its site
+  ;; registered with jrt's SerialLambdas as javac's $deserializeLambda$ would find it (the capturing class, the functional
+  ;; interface's class, method and erased signature, the implementation method's kind, class, name and signature, the
+  ;; instantiated method type: the constant pool's, as InnerClassLambdaMetafactory's SerializedLambda holds them), its factory
+  ;; making an object of k from captured values, and k's writeReplace (private final, as InnerClassLambdaMetafactory's class
+  ;; has it) answering the SerializedLambda of an object's fields; SerializedLambda's readResolve (jrt's variant) makes the
+  ;; lambda again by the site's factory. Before jv-loader-1220 ObjectOutputStream wrote the lambda's own class, which no
+  ;; serialization constructor reads back (eval's :serializable-lambda)
+  (method ^:private ^:static serialLambda ^void [^Compiler$CF$Klass k ^Class c ^BytecodeClass owner ^Class fi ^String name
+                                                ^String samDesc ^int/1 impl ^int/1 e]
+    (let [cf (.-cf owner)
+          h (Bytecode/host)
+          site (jdk.internal.jrt.SerialLambdas/register
+                 (.-cls owner) (.replace (.getName fi) \. \/) name samDesc (aget impl 0)
+                 (.refClass cf (aget impl 1)) (.refName cf (aget impl 1)) (.refDesc cf (aget impl 1))
+                 (.utf8 cf (.intValue (cast Integer (aget (.-vals cf) (aget e 3)))))
+                 (anon jdk.internal.jrt.SerialLambdas$Factory []
+                   (method ^:public make [this ^Object/1 caps]
+                     (.init k)
+                     (let [o (.alloc h k)]
+                       (loop [^int j 0]
+                         (when (< j (alength caps))
+                           (.setField h o j (aget caps j))
+                           (recur (unchecked-inc-int j))))
+                       o))))]
+      (Compiler$CFGo/setMethod c "writeReplace" (new Class/1 0) Object 0x12
+                               (anon AFn []
+                                 (method ^:public invoke [this o]
+                                   (let [n (.-nfields k)
+                                         vs (new Object/1 n)]
+                                     (loop [^int j 0]
+                                       (when (< j n)
+                                         (aset vs j (.field h o j))
+                                         (recur (unchecked-inc-int j))))
+                                     (jdk.internal.jrt.SerialLambdas/replace (jdk.internal.jrt.SerialLambdas/instance site vs))))))))
 
   ;; a lambda's method: the captured values (the object's fields) and the arguments to the implementation method,
   ;; converted as LambdaMetafactory adapts them (boxing, unboxing, widening by Meth.invoke and reflection)
