@@ -2025,13 +2025,13 @@ each run ci's unless said:
 |---|---|---|---|
 | `cgo-agg-whole.c` | 0 / 11 | 11 / 11 | `opaque-store` |
 | `cgo-inits.c` | 7 / 16, the run wrong | 16 / 16 | `init-designator`, `literal-room` |
-| `cgo-overflow.c` | 2 / 8 | 8 / 8 | `overflow-narrow` |
+| `cgo-overflow.c` | 2 / 9 | 9 / 9 | `overflow-narrow` |
 | `cgo-vectors.c` | 0 / 13 | 13 / 13 | `vec-lane` |
 | `cgo-block-statics.c` | 2 / 8 | 8 / 8 | `block-static` |
 | `cgo-names.c` | not raised | 10 / 10 | `reserved-head` (the guard's) |
 | `cgo-loops.c` | 5 / 13 (3 vet findings) | 13 / 13 | `do-continue`, `step-parallel`, `dead-tail` |
 | `cgo-local-labels.c` | 1 / 4 | 3 / 4 (`outer` by name) | `label-decl` |
-| `cgo-builtins.c` | 4 / 10, the run wrong | 11 / 11 | `classify-float`, `block-extern` |
+| `cgo-builtins.c` | 8 / 14, not built (`plain_extern` alone: the run wrong) | 14 / 14 | `classify-float`, `block-extern` |
 | `cgo-arrows.c` | 8 / 9, the run endless | 9 / 9 | `arrow-step` |
 
 **Mutants of the rules**, beside the planted faults, each refused on its fixture: the positional element after a
@@ -2042,11 +2042,13 @@ one on, `float`'s Java range (machine), the loop's condition lost beside a `cont
 a struct's class a union's, `<>` as `!=` beside a NaN, the block's extern a local again, a step's compound assignment read as
 plain. "Machine": the run stays ci's and the fixture's count of plain functions falls.
 
-**Built and run of the 291 programs whose Go changed** (arm64, the pinned Go, `bin/core-kernel cgo --only`): 106, each
-ci's outcome after the fixes: the first 77 found the arrow chain, the three programs that did not build and the array index, the
-next 10 the statement expression, the next 20 a loop's end (950906-1, "missing return": the raiser's own `break` on a condition
-with statements was not counted as one). The other 185 are the corpus record's. 20020529-1's `foo`, plain at 64c03b27c too, holds
-one vet finding: C's own `return d;` after an endless loop (open: a rule leaving it out, or a class).
+**Built and run of the programs whose Go changed** (arm64, the pinned Go, `bin/core-kernel cgo --only`): all 316, each ci's
+outcome after the fixes, no finding in a plain function. What they found, each a defect until fixed: the arrow chain, three
+programs that did not build and the array index (the first 77), the statement expression (the next 10), a loop's end (950906-1,
+"missing return": the raiser's own `break` on a condition with statements was not counted as one), and in the last round an object
+only `sizeof` names (bswap-1), an argument of a definition without a prototype (920501-2, and the programs like it), a
+conditional as a statement (strlen-5, strlen-6), a shift by a truth value (pr91635). Of these bswap-1, 920501-2 and the strlen
+pair did not build at 64c03b27c either. 20020529-1's `foo` (plain at 64c03b27c too) held the one vet finding: CR4b-Q29.
 
 **The main host's runs** (x86_64, owed, at the merged head): `bin/core-kernel cgo-sample --controls`; `bin/core-kernel cgo --jobs 4
 --record`.
