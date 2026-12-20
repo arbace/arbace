@@ -463,6 +463,12 @@ file is now `{:refused :pp-stopped :message ...}`, the error with its place (`ar
 place, gives the last directive's). An `#error` does not stop the preprocessor and refuses nothing. `test/cpp/selftest/pp-stop.sh`
 holds both.
 
+With 872 and 878 merged, nine recorded passes of the round trip change (2026-12-20, the whole lists run at 47a6da9ef): eight rows are
+`native-refused` for a header that is not there (seven files: g++.dg's mangle-arm-crypto.C, arm-neon-1.C, asan_mem_test.cc and
+comment_plugin.cc, target-aarch64-1_a.C and _1_b.C, the latter in two lists, and c-c++-common's alloca_instruments_all_paddings.c), and
+c-c++-common/cpp/embed-12.c is `forms-differ`: its last `#embed` line, outside any initializer, is cut in the print, as before 878, when
+the embedded file was not found. The lists: 3,881 of 3,890 recorded files pass.
+
 Two causes of the stops were the round trip's own and are gone: the files of gcc.dg that tests of g++.dg and c-c++-common include
 were not extracted (`test/cpp/gcc-dg-files.txt`, extracted by `pp-check`), and a file that embeds itself (`#embed __FILE__`) has a name
 relative to its corpus, where nothing looked for it (`rtcheck/self-embed-args`: the corpus's directory as an `--embed-dir`, so that
