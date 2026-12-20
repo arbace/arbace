@@ -6,6 +6,7 @@
 // --mutate names one of coreflat's negative controls (coreflat.Mutate): the evaluator's definitions changed one way.
 // --native IMAGE (CR12's pilot, doc/core/BACKEND-PILOT.md): the image's functions (arbace.kernel.native's) checked by a64i's decoder,
 // mapped and run as their code commands' bodies, the rest evaluated; --native-report FILE writes each function's verdict and runs.
+// --native-census FILE (queue 862) writes the steps run by exit, for arbace.kernel.native.census.
 // CR12-P9's probe (BACKEND-PILOT.md §14): --gc-probe runs, beside the program, a goroutine calling runtime.GC() every 20 ms and
 // one ticking every millisecond, and writes on the standard error their longest wait; --native-poll-budget N sets the back
 // edges' countdown (coreflat.PollBudget; a huge one disables the poll, the control), --native-yield return a yield without
@@ -45,7 +46,7 @@ func internal(out *bufio.Writer, format string, a ...any) {
 func main() {
 	args := os.Args[1:]
 	nodes, env := false, false
-	native, report := "", ""
+	native, report, census := "", "", ""
 	gcProbe := false
 	if len(args) == 2 && args[0] == "--native-check" {
 		itext, err := os.ReadFile(args[1])
@@ -63,7 +64,7 @@ func main() {
 		}
 		os.Exit(0)
 	}
-	for len(args) > 0 && (args[0] == "--nodes" || args[0] == "--env" || args[0] == "--mutate" || args[0] == "--native" || args[0] == "--native-report" ||
+	for len(args) > 0 && (args[0] == "--nodes" || args[0] == "--env" || args[0] == "--mutate" || args[0] == "--native" || args[0] == "--native-report" || args[0] == "--native-census" ||
 		args[0] == "--gc-probe" || args[0] == "--native-poll-budget" || args[0] == "--native-yield" || args[0] == "--native-calls" || args[0] == "--native-nwide") {
 		switch args[0] {
 		case "--gc-probe":
@@ -100,13 +101,16 @@ func main() {
 			nodes = true
 		case "--env":
 			env = true
-		case "--native", "--native-report":
+		case "--native", "--native-report", "--native-census":
 			if len(args) < 2 {
 				internal(nil, "%s: no file", args[0])
 			}
-			if args[0] == "--native" {
+			switch args[0] {
+			case "--native":
 				native = args[1]
-			} else {
+			case "--native-census":
+				census = args[1]
+			default:
 				report = args[1]
 			}
 			args = args[1:]
@@ -120,7 +124,7 @@ func main() {
 		args = args[1:]
 	}
 	if len(args) < 1 {
-		internal(nil, "usage: flatrun [--nodes] [--env] [--mutate M] [--native IMAGE [--native-report FILE] [--native-poll-budget N] [--native-yield return|gosched] [--native-calls on|off] [--native-nwide on|off]] [--gc-probe] FILE [ARG...]")
+		internal(nil, "usage: flatrun [--nodes] [--env] [--mutate M] [--native IMAGE [--native-report FILE] [--native-census FILE] [--native-poll-budget N] [--native-yield return|gosched] [--native-calls on|off] [--native-nwide on|off]] [--gc-probe] FILE [ARG...]")
 	}
 	text, err := os.ReadFile(args[0])
 	if err != nil {
@@ -207,6 +211,9 @@ func main() {
 	}
 	if report != "" && coreflat.Native != nil {
 		os.WriteFile(report, []byte(coreflat.Native.ReportText()), 0o644)
+	}
+	if census != "" && coreflat.Native != nil {
+		os.WriteFile(census, []byte(coreflat.Native.CensusText()), 0o644)
 	}
 	if fault != nil {
 		fmt.Fprintln(os.Stderr, "flatrun: fault:", fault)
