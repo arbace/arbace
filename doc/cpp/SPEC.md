@@ -1300,11 +1300,12 @@ review's w/deflt-tip.log, w/where.log, and .tmp/843b/logs/deflt.log for the four
   measured (855's review):
   - a pointer, or a pointer to member, with a cv-qualifier is two lists: `int *const *const ... x` reads and prints 1,990 deep and is
     written 1,248 deep;
-  - a function pointer's parameter list inside a type, `int (*x)(int (*)(...))`, is three lists for two levels: 999 read, 800 are
-    written and 860 are not.
+  - a function pointer's parameter list inside a type, `int (*x)(int (*)(...))`, is three lists for two levels: 860 read, 800
+    are written and 860 are not.
   Past that the writer throws the evaluator's StackOverflowError, catchable. After-tag 209 is the cure, a stack helper the four crops
-  share. The read verb itself calls the writer 6 evaluated calls deep, so it loses no more than a level. Functions returning function pointers and trailing return types are two lists and two
-  levels, so the bound refuses them first: each is written at the 999 units it admits (855's review, M3).
+  share. The read verb itself calls the writer 6 evaluated calls deep, so it loses no more than a level. Functions returning function
+  pointers and trailing return types are two lists and two levels, so the bound refuses them first: each is written at the 999 units
+  it admits (855's review, M3).
 
 **Not counted** (855's review). What does not nest, or nests but reads at any depth tried. The depths were measured evaluated on
 the VM's stage 0, not compiled:
