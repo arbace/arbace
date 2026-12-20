@@ -475,6 +475,19 @@ text of directive lines alone is no item (the directives are placed as forms), t
 begins with a directive begins its own line in the print (`^:cpp/directive-first`). `test/cpp/selftest/embed-line.sh` holds it;
 c-c++-common/cpp/embed-12.c passes again.
 
+The eight `native-refused` rows (2026-12-20, cpp-print-1220): none of their headers is one the reader's target should provide and does
+not, so they stay. `arm_neon.h` (mangle-arm-crypto.C, arm-neon-1.C) and `arm_sve.h` (target-aarch64-1_a.C, _1_b.C) are AArch64's: g++'s
+include directory for x86_64 has neither; clang's installed resource directory has both, but as TableGen products (NeonEmitter,
+SveEmitter: `cpp/target/clang.edn`'s `:not-made`), which the tree from the llvm-project tarball cannot make without clang-tblgen (the
+tests are ARM's and AArch64's: `arm_neon_ok`, `arm_crypto_ok`, `target aarch64*-*-*`). `gtest/gtest.h` (asan_mem_test.cc) is googletest's, no compiler's. `c-family/c-pragma.h`
+(comment_plugin.cc, first of seven: gcc-plugin.h, config.h, ...) is GCC's plugin headers, on no compiler's search list (the plugin
+tests add `-I` the plugin directory). `sanitizer/asan_interface.h` (alloca_instruments_all_paddings.c) is in gcc's own include
+directory, which the target tree has (`cpp/target/libstdcxx.edn`'s `:compiler-include`), but the native reader searches clang's list,
+and clang's resource directory has it only with compiler-rt, which the pins do not hold (`tools/llvm/llvm-apks.sha256`: clang23-headers,
+no compiler-rt): clang at the pin refuses the file too. To bring it back is the user's choice: compiler-rt's public headers in the
+tree's resource directory (from the pinned tarball's `compiler-rt/include/sanitizer`, as Alpine's compiler-rt package installs them),
+and compiler-rt among the oracle's pins.
+
 Two causes of the stops were the round trip's own and are gone: the files of gcc.dg that tests of g++.dg and c-c++-common include
 were not extracted (`test/cpp/gcc-dg-files.txt`, extracted by `pp-check`), and a file that embeds itself (`#embed __FILE__`) has a name
 relative to its corpus, where nothing looked for it (`rtcheck/self-embed-args`: the corpus's directory as an `--embed-dir`, so that

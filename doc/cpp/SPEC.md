@@ -411,7 +411,12 @@ and a declarator they do not read (`auto (*f())()`) keeps the declaration as its
 
 C's §5.3 holds, with these additions:
 
-- **Default arguments** are metadata on the parameter's name: `^{:tag int :cpp/default 4} n`.
+- **Default arguments** are metadata on the parameter's name: `^{:tag int :cpp/default 4} n`; a literal's parentheses, which it cannot
+  hold, are a count beside it: `int n = (4)` is `^{:tag int :cpp/default 4 :cpp/default-paren 1} n` (after-tag 255; a variable's
+  literal initializer has its declaration's `:c/aparen`, as in C).
+- **Spellings that are C++11's keywords' older names** stay as written (after-tag 269): GNU's `__decltype(e)` is
+  `^{:spelling "__decltype"} (decltype ...)`, C11's `_Static_assert` is `^{:spelling "_Static_assert"} (c/static-assert ...)`: below
+  C++11, where `decltype` and `static_assert` are no keywords, g++ and clang take `__decltype`, and clang `_Static_assert`.
 - **A parameter pack** is `^{:tag (pack-expand Ts)} ts`; **an explicit object parameter** (C++23's deducing this) is
   `^{:tag (& Self) :cpp/this true} self`.
 - **No parameters** is `[]` in a C++ unit (`f()` and `f(void)` are the same C++ declaration; the converter writes `[]`
