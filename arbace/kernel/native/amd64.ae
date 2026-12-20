@@ -328,6 +328,26 @@
 (defn- wreg [w r] (case (long w) 1 (R8 r) 2 (R16 r) 4 (R32 r) 8 (R r)))
 (defn- ld-dst [w r] (if (= 8 w) (R r) (R32 r)))
 
+(defn- ro-test!
+  "The read-only window's test of the w bytes (w <= 8) at the guest address register a (the context's words 12, its base, and
+  13, its length less 7; RAX the offset): within, or (queue 862, CR12-P42 (a)) in its last seven bytes, where an access of
+  fewer than 8 bytes still ends inside; else the slow label. emit --ro-any: a control, as arm64's."
+  [a w slow]
+  (ins! (list 'movq (R 'rax) (R a)))
+  (ins! (list 'subq (R 'rax) (ctx 12)))
+  (ins! (list 'cmpq (R 'rax) (ctx 13)))
+  (if (>= w 8)
+    (jcc! "ae" slow)
+    (let [ok (label!)]
+      (jcc! "b" ok)
+      (ins! (list 'subq (R 'rax) (ctx 13)))
+      (ins! (list 'cmpq (R 'rax) (imm (if (:ro-any *abi-mutants*) 7 (- 8 w)))))
+      (jcc! "ae" slow)
+      ;; an empty window: its limit 0
+      (ins! (list 'movq (R 'rax) (ctx 13)))
+      (cbz! 'rax slow)
+      (deflabel! ok))))
+
 (defn- mem-access!
   "A load (v nil) or store of width bytes at the address register a: each window's test (RAX the offset in the window), the
   access at a + the window's delta (RAX), the read-only window for a load, else the slow exit. A load's result in a; with fx
@@ -357,7 +377,7 @@
          (deflabel! nxt)))
      (if v
        (b! slow)
-       (do (test! 12 13 slow)
+       (do (ro-test! a width slow)
            (ins! (list 'movq (R 'rax) (ctx 14)))
            (acc!)))
      (deflabel! done))))
@@ -380,7 +400,9 @@
                (ins! (list 'addq (R h) (ctx delta))))]
     (doseq [[g lim delta] windows]
       (let [nxt (label!)] (win! g lim delta nxt) (b! ok) (deflabel! nxt)))
-    (if write (b! slow) (win! 12 13 14 slow))
+    (cond write (b! slow)
+          (> n 8) (win! 12 13 14 slow)
+          :else (do (ro-test! a n slow) (ins! (list 'movq (R h) (R a))) (ins! (list 'addq (R h) (ctx 14)))))
     (deflabel! ok)
     h))
 

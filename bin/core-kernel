@@ -114,7 +114,9 @@
 #                                         probes, each against its .out) and native-wframes L 120's live heap; queue
 #                                         832's native-agg, -fptr and -va (aggregates by value, calls through pointers,
 #                                         variadic calls, each against its .out) and their seven controls, and its
-#                                         review's native-shape (a call's shape, against its .out) and its five; the
+#                                         review's native-shape (a call's shape, against its .out) and its five; queue
+#                                         862's (what stepped after 832: a fixture a kind, its steps bounded, a control
+#                                         each); the
 #                                         controls (an operation out of the template set, a word the decoder refuses, a mul
 #                                         made an add, back edges without their poll); CR12-P9's probe (a GC beside a native loop, with
 #                                         the poll and without). --decode-only (on any host, §17): the images checked by
@@ -398,6 +400,13 @@ nat_one() {
     "$(grep -m1 '^flatrun: \(fault\|internal\)\|^fatal error: \|^runtime: \|^panic: \|^unexpected \|^SIGILL\|^SIGSEGV' "$rd/err" | cut -c1-200 | tr '\t' ' ')" \
     "$(tail -1 "$rd/time" | cut -d' ' -f1)" "$(tail -1 "$rd/time" | cut -d' ' -f2)"
   rm -rf "$rd"
+}
+
+# nat_steps REPORT KIND: the evaluator steps of the operation KIND a native run took (--native-report's), the returns to Go
+# (core.return(ret)) not counted
+nat_steps() {
+  awk -F'\t' -v k="$2" '$3 == "native" { s = $4; sub(/^.*steps \(/, "", s); sub(/\);.*$/, "", s); n = split(s, a, ", ")
+    for (i = 1; i <= n; i++) { split(a[i], kv, " "); if (kv[1] == k) t += kv[2] } } END { print t + 0 }' "$1"
 }
 
 # run_native_sample: test/core/kernel/c-sample.core and native-sample.core emitted, each run natively against the evaluator (the
@@ -763,6 +772,36 @@ EOF5
   r=$(nat_one 60 --native-nwide off --native "$nw/native-wheld.img" "$dir/native-wheld.core" | cut -f1-4); n=$((n + 1))
   if [ "$(cut -f2 <<< "$r")" != "$(sha256sum < "$dir/native-wheld.out" | cut -d' ' -f1)" ]; then echo "   ok   control no-nwide native-wheld: rejected by the judge (status $(cut -f1 <<< "$r"), its output $(cut -c1-12 <<< "$(cut -f2 <<< "$r")"))"
   else echo "   FAIL control no-nwide native-wheld: its output is the evaluator's"; bad=$((bad + 1)); fi
+  # queue 862 (BACKEND-PILOT.md §22, CR12-P42): what stepped natively after queue 832, a fixture a kind. Each run natively as
+  # the evaluator, its status the table's (with no argument its output FILE.out), its steps of each kind at most the table's
+  # (KIND:MOST; at queue 862's base many more: §22.3), so that a template lost shows here, not only in a census
+  local pk kd km why862
+  while read -r f pst pk pa; do
+    [ -f "$nw/$f.img" ] || arbace_tool -m arbace.kernel.native emit "$dir/$f.core" "$nw/$f.img" --isa $isa || return 1
+    [ "$pa" = - ] && pa=
+    pev=$(nat_one 60 "$dir/$f.core" $pa | cut -f1-4)
+    pnat=$(nat_one 60 --native "$nw/$f.img" --native-report "$nw/$f-$pa.report" "$dir/$f.core" $pa | cut -f1-4); n=$((n + 1)); why862=
+    [ "$pnat" = "$pev" ] && [ "$(cut -f1 <<< "$pev")" = "$pst" ] || why862="native $(tr '\t' ' ' <<< "$pnat"); the evaluator $(tr '\t' ' ' <<< "$pev"), its status to be $pst"
+    [ -n "$pa" ] || [ "$(cut -f2 <<< "$pev")" = "$(sha256sum < "$dir/$f.out" | cut -d' ' -f1)" ] || why862="$why862; not $f.out"
+    r=
+    [ "$pk" = - ] || for kd in ${pk//,/ }; do km=${kd#*:}; kd=${kd%%:*}; cm=$(nat_steps "$nw/$f-$pa.report" "$kd"); r="$r, $kd $cm"; [ "$cm" -le "$km" ] || why862="$why862; $kd stepped $cm times, over $km"; done
+    if [ -z "$why862" ]; then echo "   ok   probe $f ${pa:--}: native as the evaluator: status $pst, $(cut -c1-12 <<< "$(cut -f2 <<< "$pev")")$( [ -n "$r" ] && echo "; steps: ${r#, }")"
+    else echo "   FAIL probe $f ${pa:--}: ${why862#; }"; bad=$((bad + 1)); fi
+  done <<'EOF6'
+native-ro 53 flat.load:10 -
+native-ro 139 - 13
+EOF6
+  # their controls (on both ISAs): a rule broken, the judge must reject the fixture's run with the argument
+  while read -r cm cf pa; do
+    [ "$pa" = - ] && pa=
+    arbace_tool -m arbace.kernel.native emit "$dir/$cf.core" "$nw/$cf-$cm.img" --isa $isa --$cm || return 1
+    r=$(nat_one 60 --native "$nw/$cf-$cm.img" "$dir/$cf.core" $pa | cut -f1-4); n=$((n + 1))
+    cev="$(nat_one 60 "$dir/$cf.core" $pa | cut -f1-4)"
+    if [ "$r" != "$cev" ]; then echo "   ok   control $cm: rejected by the judge ($cf ${pa:--}: status $(cut -f1 <<< "$r"), the evaluator's $(cut -f1 <<< "$cev"); its output $(cut -c1-12 <<< "$(cut -f2 <<< "$r")"), the evaluator's $(cut -c1-12 <<< "$(cut -f2 <<< "$cev")"))"
+    else echo "   FAIL control $cm: $cf's run is the evaluator's"; bad=$((bad + 1)); fi
+  done <<'EOF7'
+ro-any native-ro 13
+EOF7
   # a longjmp out of a natively called frame's wide step (review 819's M1: wfr kept the step's frame, one entry a longjmp):
   # native-wframes L 120 natively as the evaluator, and its live heap after the last collection (GODEBUG=gctrace=1) at L 480
   # within 8 MB of L 120's (before the fix, about 48 MB and 111 MB; the maximum RSS, which the collector's pacing moves by tens
@@ -929,7 +968,7 @@ run_native_decode() {
   case $isa in amd64|arm64) ;; *) echo "core-kernel native-sample --decode-only: amd64 or arm64" >&2; return 2 ;; esac
   "$root/bin/lib/core/flat-build" --ensure >&2 || return 1
   rm -rf "$nw"; mkdir -p "$nw"
-  for f in c-sample native-sample native-oob native-fenv native-wcalls native-wframes native-wheld native-wlimbs native-agg native-fptr native-va native-shape; do
+  for f in c-sample native-sample native-oob native-fenv native-wcalls native-wframes native-wheld native-wlimbs native-agg native-fptr native-va native-shape native-ro; do
     arbace_tool -m arbace.kernel.native emit "$dir/$f.core" "$nw/$f.img" --isa $isa || return 1
     r=$("$flat_exe" --native-check "$nw/$f.img"); st=$?; n=$((n + 1))
     if [ $st = 0 ] && ! grep -q $'\trefused\t' <<< "$r"; then echo "   ok   $f: ${r##*$'\n'}"

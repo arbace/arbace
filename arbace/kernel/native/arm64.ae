@@ -367,6 +367,25 @@
 ;; the memory windows (BACKEND-PILOT.md §5): [GBASE LIMIT DELTA] registers, then the read-only window from the context
 (def ^:private windows [[23 24 25] [12 13 14] [5 6 7]])
 
+(defn- ro-test!
+  "The read-only window's test of the w bytes (w <= 8) at the guest address register a (the context's words 12, its base, and
+  13, its length less 7): within, or (queue 862, CR12-P42 (a)) in its last seven bytes, where an access of fewer than 8 bytes
+  still ends inside; else the slow label. emit --ro-any takes the last bytes for 8 whatever w (a control: a load past the end)."
+  [a w slow]
+  (ins! (list 'ldr (X 17) (mem (X 19) (imm 96))))
+  (ins! (list 'sub (X 16) (X a) (X 17)))
+  (ins! (list 'ldr (X 17) (mem (X 19) (imm 104))))
+  (ins! (list 'cmp (X 16) (X 17)))
+  (if (>= w 8)
+    (bcond! "hs" slow)
+    (let [ok (label!)]
+      (bcond! "lo" ok)
+      (cbz! 17 slow)
+      (ins! (list 'sub (X 16) (X 16) (X 17)))
+      (ins! (list 'cmp (X 16) (imm (if (:ro-any *abi-mutants*) 7 (- 8 w)))))
+      (bcond! "hs" slow)
+      (deflabel! ok))))
+
 (defn- mem-access!
   "A load (v nil) or store of width bytes at the address register a: each window's test, the access with the window's delta,
   the read-only window for a load, else the slow exit. A load's result in a; with fr (a float register's form, step 4 of
@@ -389,11 +408,7 @@
         (deflabel! nxt)))
     (if v
       (b! slow)
-      (do (ins! (list 'ldr (X 17) (mem (X 19) (imm 96))))
-          (ins! (list 'sub (X 16) (X a) (X 17)))
-          (ins! (list 'ldr (X 17) (mem (X 19) (imm 104))))
-          (ins! (list 'cmp (X 16) (X 17)))
-          (bcond! "hs" slow)
+      (do (ro-test! a width slow)
           (ins! (list 'ldr (X 17) (mem (X 19) (imm 112))))
           (ins! (list ld (vr a) (mem (X a) (X 17))))))
     (deflabel! done))))
@@ -417,11 +432,7 @@
         (deflabel! nxt)))
     (if write
       (b! slow)
-      (do (ins! (list 'ldr (X 17) (mem (X 19) (imm 96))))
-          (ins! (list 'sub (X 16) (X a) (X 17)))
-          (ins! (list 'ldr (X 17) (mem (X 19) (imm 104))))
-          (ins! (list 'cmp (X 16) (X 17)))
-          (bcond! "hs" slow)
+      (do (ro-test! a n slow)
           (when (> n 8)
             (ins! (list 'add (X 16) (X 16) (imm (- n 8))))
             (ins! (list 'cmp (X 16) (X 17)))
