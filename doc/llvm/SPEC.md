@@ -186,7 +186,10 @@ equal, no judge differs and one judge is `same`.
 - The reader's recursive descent (`parse-type`, `parse-value`, `parse-md-value`, `parse-summary-value`) counts its
   levels in the cursor's second slot. Past `arbace.repr.llvm.read/*max-nest*` it refuses the module by name, class `:nest`:
   `llvm: line N: the parse nests beyond MAX-NEST (1000) (at "[")`. The form follows repr/c's `*max-nest*` (4,000,
-  `REPR_C_MAX_NEST`); `REPR_LLVM_MAX_NEST` names another bound.
+  `REPR_C_MAX_NEST`); `REPR_LLVM_MAX_NEST` names another bound: decimal digits naming 1 to 2^63-1. Any other value
+  (`abc`, empty, `1e3`, `" 1000"`, 20 digits, 0, -5) is refused by name when the namespace loads: `llvm:
+  REPR_LLVM_MAX_NEST must be a positive integer (decimal digits, 1 to 2^63-1), not "abc"`, class `:max-nest` (842's
+  review, L2). repr/c's `REPR_C_MAX_NEST` still takes any `Long/parseLong` value (after-tag 159).
 - A level is one call of the four. A type of n nested arrays, a value of n nested constant getelementptrs, n nested
   metadata tuples, or n nested summary parentheses inside a `gv:` tuple takes n + 1 levels.
 - **The bound is 1,000.**
@@ -202,6 +205,10 @@ equal, no judge differs and one judge is `same`.
     take at most 10 levels: Bitcode/shuffle.ll and MC/MachO/cstexpr-gotpcrel-64.ll are refused at 9. The essential round
     trip (43 modules) and llvmi's essential subset (10) pass at a bound of 16.
   - The alternative is 10,000, which is above the evaluated reader's death.
+- **Refusal by name holds while the tokens fit in memory.** The lexer holds every token of the module before the parse
+  counts a level, about 400 bytes a token. So a 15 MB metadata input (`!{` 5M times) or a 30 MB type input (`[1 x ` 5M
+  times) runs out of memory before the bound: Go's "fatal error: out of memory", rc 2, under `ulimit -v` 8 GiB (842's
+  review, L3). At 1M levels each kind is still refused by name. The lexer's memory is after-tag 158.
 - **A refusal ends the reading.** In mode :full's partial reading, the refusal ends the reading as an LLParser error does.
   The level is not given back on a throw.
 - **Not bounded.** The printers of values and metadata (`value-str`, `typed-str`, `md-str`) and the walkers over forms
@@ -220,9 +227,14 @@ no recursion, so its time is linear in the type's size.
 **The checks.** test/repr/llvm/bounds-test.bash (test/repr/llvm/bounds_test.ae), run by controls-test.bash in the
 llvm-essential step:
 - the four kinds at 49 levels read under a bound of 50, and at 50 are refused by name;
+- the balance of the levels: under the bound of 50, each kind 200 times side by side, at one or two levels, reads (a
+  struct of 200 fields, 200 constant getelementptrs in an array, 200 metadata lines, 200 summary lines); a level not
+  given back in any of the four functions adds up past the bound (842's review, M1);
 - at the default bound, a type 999 deep reads, and one 100,000 deep is refused by name with the process alive;
+- `REPR_LLVM_MAX_NEST`'s values: ten invalid ones refused by name, four valid ones the bound; in the environment, `abc`
+  and `0` refused at the load and `20` the bound;
 - type-str's cases and a type 200,000 deep printed within 10 s, its text the expected one;
-- its controls, the bound lifted and the recursive printer, each failing.
+- its five controls, the bound lifted for each kind and the recursive printer, each failing.
 
 ### 6.1 Mode `:full` (LLS18 (a), LL8)
 

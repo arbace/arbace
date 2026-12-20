@@ -9,6 +9,11 @@
     e7ee0d0b3); a type 200,000 deep printed within 10 s, its text the expected one (about 0.2 s here, evaluated; the
     quadratic printer took 25 s at 100,000 on stage 0's compiled code, so about 100 s at 200,000, and overflowed the
     evaluated stack from 20,000).
+  - The balance (842's review, M1): under the bound of 50, each kind 200 times side by side at one or two levels
+    reads (a struct of 200 fields, 200 constant getelementptrs in an array, 200 metadata lines, 200 summary lines): a
+    level not given back adds up past the bound.
+  - REPR_LLVM_MAX_NEST (842's review, L2): a value not decimal digits naming 1 to 2^63-1 refused by name, the variable
+    named (here max-nest-of on each; bounds-test.bash runs the namespace with abc, 0 and 20 in the environment).
   - The negative controls, each by the same judge: the bound lifted, the 50-deep modules read (the refusal's judge fails); the
     recursive printer (the base's, kept here) on the 200,000-deep type (the printer's judge fails).
   Run: test/repr/llvm/bounds-test.bash."
@@ -25,6 +30,14 @@
    "value" (fn [n] (str "@h = global i8 0\n@g = global ptr " (rep "getelementptr (i8, ptr " n) "@h" (rep ", i64 1)" n) "\n"))
    "metadata" (fn [n] (str "!0 = " (rep "!{" n) "!\"x\"" (rep "}" n) "\n"))
    "summary" (fn [n] (str "^0 = gv: (name: \"f\", summaries: " (rep "(" (dec n)) "1" (rep ")" (dec n)) ")\n"))})
+
+(def ^:private siblings
+  "KIND -> a module of 200 KINDs side by side, one or two levels each."
+  {"type" (str "@g = global { " (str/join ", " (repeat 200 "i8")) " } zeroinitializer\n")
+   "value" (str "@h = global i8 0\n@g = global [200 x ptr] ["
+                (str/join ", " (repeat 200 "ptr getelementptr (i8, ptr @h, i64 1)")) "]\n")
+   "metadata" (str/join "" (map #(str "!" % " = !{!\"x" % "\"}\n") (range 200)))
+   "summary" (str/join "" (map #(str "^" % " = gv: (name: \"f" % "\", summaries: ((1)))\n") (range 200)))})
 
 (defn- read-verdict
   "[:read] or [:refused MESSAGE CLASS] or [:throw CLASS]: read-module on text."
@@ -68,10 +81,32 @@
     [nil "THROW llvm print: type: nil"] [(bogus 1) "THROW llvm print: type: (bogus 1)"]
     [(array 1 (struct i8 "s")) "THROW llvm print: type: \"s\""]])
 
-(defn -main [& _]
-  (let [fails (atom 0) n (atom 0)
+(defn- max-nest-verdict [v]
+  (try [:bound (#'rd/max-nest-of v)]
+       (catch arbace.lang.ExceptionInfo e [:refused (.getMessage e) (:llvm/refused (ex-data e))])
+       (catch Throwable e [:throw (str (class e) ": " (.getMessage e))])))
+
+(defn -main [& [mode]]
+  (when (= mode "env")
+    ;; bounds-test.bash's: the bound as REPR_LLVM_MAX_NEST gave it (an invalid one never loads this namespace)
+    (println (str "max-nest " rd/*max-nest*))
+    (System/exit 0))
+  (let [fails (atom 0) n (atom 0) nc (atom 0)
         check (fn [ok what] (swap! n inc) (if ok (println "ok  " what) (do (swap! fails inc) (println "FAIL" what))))
-        control (fn [ok what] (if ok (do (swap! fails inc) (println "FAIL control passes:" what)) (println "control" what "fails as it must")))]
+        control (fn [ok what] (swap! nc inc)
+                  (if ok (do (swap! fails inc) (println "FAIL control passes:" what)) (println "control" what "fails as it must")))]
+    ;; the balance: siblings under the bound of 50
+    (doseq [[k text] (sort siblings)]
+      (binding [rd/*max-nest* 50]
+        (let [v (read-verdict text)]
+          (check (= [:read] v) (str "200 " k "s side by side read under a bound of 50" (when (second v) (str ": " (second v))))))))
+    ;; REPR_LLVM_MAX_NEST's values
+    (doseq [v ["abc" "" "1e3" " 1000" "1000 " "+5" "99999999999999999999" "0" "-5" "00"]]
+      (let [[r msg cls] (max-nest-verdict v)]
+        (check (and (= r :refused) (= cls :max-nest) (str/includes? (str msg) "REPR_LLVM_MAX_NEST") (str/includes? (str msg) (pr-str v)))
+               (str "REPR_LLVM_MAX_NEST=" (pr-str v) " refused by name: " msg))))
+    (doseq [[v want] [["1" 1] ["20" 20] ["0050" 50] ["9223372036854775807" Long/MAX_VALUE]]]
+      (check (= [:bound want] (max-nest-verdict v)) (str "REPR_LLVM_MAX_NEST=" (pr-str v) " gives the bound " want)))
     ;; the bound, bound to 50
     (doseq [[k mk] (sort modules)]
       (binding [rd/*max-nest* 50]
@@ -90,6 +125,6 @@
         (check (= got want) (str "type-str " (pr-str t) " => " got))))
     (check (prints-deep? pr/type-str 200000 10) "type-str prints a type 200,000 deep within 10 s, its text the expected one")
     (control (prints-deep? quadratic-type-str 200000 10) "the recursive printer, a type 200,000 deep within 10 s")
-    (println (str "bounds-test: " @n " cases, 6 controls, " @fails " failing"))
+    (println (str "bounds-test: " @n " cases, " @nc " controls, " @fails " failing"))
     (shutdown-agents)
     (System/exit (if (pos? @fails) 1 0))))
