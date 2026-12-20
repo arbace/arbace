@@ -487,7 +487,7 @@ hung over the message, its hints (`Suggested fix:`), the caret lines and a blank
   keyword's text, a string (after-tag 174); a document made at parse time held its unions' lazy
   alternatives as `Delay` objects, which the message's data printed by their addresses.
   `test/haskell/messages_test.ae` (`bin/repr-haskell test`'s case 10) holds the rule: one module a kind
-  (`test/haskell/messages/cases.edn`: the 19 kinds of a command's, the 4 of a pattern's, the record's two
+  (`test/haskell/messages/cases.edn`: the 20 kinds of a command's (a forall's since 858), the 4 of a pattern's, the record's two
   forms, the qualified do), each read twice, its messages equal, holding no document, `Delay` or fn,
   their text pinned and ghc's line (the testsuite's `.stderr`) in it, or, where ours is not ghc's yet, the
   item that would make it so.
