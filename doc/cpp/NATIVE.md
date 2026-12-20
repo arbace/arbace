@@ -453,3 +453,39 @@ position, and `\n` as `\012` in a string from a macro: the converter reads the e
 
 Every list passes the judgment (the files' classes are in the known file). Forms level, unchanged by the fixes: samples 9 of 9, native 1 of
 1, gxx-a 62 of 62, gxx-26 38 of 38, gxx-mod 109 of 109, gxx-b 162 of 163 (1 known), the 977-file sample 976 of 977 (1 known), 0 declines.
+
+## A file the preprocessor leaves before its end (queue 876, 2026-12-20)
+
+A missing header ends the preprocessor's stream (clang's fatal error), and so do a missing `#embed` resource, an `#include` without a
+header name and a panic. `read-cpp-native` gave the forms of what came before, with the error only in `:native :pp-errors`, which no
+one read: 41 recorded passes of the round trip were files read in part, their rests lost on both sides of every comparison. Such a
+file is now `{:refused :pp-stopped :message ...}`, the error with its place (`arbace.repr.cpp.native/pp-stop`; a panic, which has no
+place, gives the last directive's). An `#error` does not stop the preprocessor and refuses nothing. `test/cpp/selftest/pp-stop.sh`
+holds both.
+
+Two causes of the stops were the round trip's own and are gone: the files of gcc.dg that tests of g++.dg and c-c++-common include
+were not extracted (`test/cpp/gcc-dg-files.txt`, extracted by `pp-check`), and a file that embeds itself (`#embed __FILE__`) has a name
+relative to its corpus, where nothing looked for it (`rtcheck/self-embed-args`: the corpus's directory as an `--embed-dir`, so that
+`__FILE__` stays relative and no form holds a path of the checkout).
+
+Queue 878: a test may expect the very error the file is refused for. Each test is judged by its own verdict (the user, 2026-11-07),
+so the round trip counts such a refusal as a pass, its read cell `own-rejects` as C's round trip has it (`:own-rejects` in the
+summary): `rtcheck/expected-stop?`, the directives read as the dg check reads them (the standard, the selectors). Either a
+`dg-error` of the error's own line whose regexp finds the message (a column in it held to the error's), or a `dg-regexp` that finds
+the whole diagnostic as GCC prints it, file, line, column and words. Another place or other words, and the file stays refused. Of
+the recorded lists only `c-c++-common/cpp/eof-2.c` is such a file. An unterminated macro call now has GCC's place and words, the end
+of the file it is in and the macro's name (`native/unterminated-call`). What the pass means there: the reader refused the file for
+the reason the test states; nothing was read or printed, so it says nothing of a round trip. The checks: `pp-stop.sh`'s `expects/`,
+where each `-other.cpp` is a directive of another line, column, place, target or wording. The namespaces that read the directives
+are loaded only when a file is refused so.
+
+Whether the preprocessor stopped is the stream's answer, not a message's (the review of 878): where there is an error, the file is
+preprocessed once more with another source of two tokens after it, and both must come (`native/whole?`; two, as a stop in the last
+line still hands out the token after it). An `#error` may say "include file not found", and did refuse a file that was read whole.
+The messages only name the stop. A comment that the main file does not end takes the rest of the file, and the stream goes on after
+it: refused too (`native/open-comment`), as C's reader refuses it, by the preprocessor's own error where its place is in the main
+file, and where a `#line` renames the places by the lexer's, run with the file's features. A raw string without its end and an `#if`
+without its `#endif` lose nothing, and are read. An unended comment of a header is not a stop: the main file is read to its end.
+
+`pp-check` unpacks the gcc.dg files into a directory of its own and moves each into place, and copies `g++.dg/pch`'s NAME.Hs to the
+NAME.H its tests include, as GCC's driver does: `pch/pr98343.C` and `pch/main-file-warnings.C` are read whole.

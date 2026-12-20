@@ -6,6 +6,7 @@
   parser's tree, arbace.repr.cpp.native, converted alike). `-main` is bin/repr-cpp read and print."
   (:require [arbace.repr.cpp.convert :as convert]
             [arbace.repr.cpp.native :as native]
+            [arbace.repr.cpp.parse :as ps]
             [arbace.repr.cpp.print :as print]
             [arbace.repr.c.layout :as layout]
             [arbace.string :as str]))
@@ -71,19 +72,34 @@
         {:refused g :message (ex-message e)}
         (throw e))))))
 
+(defn- expanded-index
+  "The parser's tokens `toks`, macros expanded, by its own indices (a node's :_b and :_e), `main` the main file's name in locations: {:s their spellings
+  :o their offsets (a macro's tokens at its invocation) :m true for a macro's :mi the indices of the main file's} (arbace.repr.cpp.convert/*expanded*)."
+  [^objects toks main]
+  (let [n (dec (alength toks)) ss (object-array n) os (long-array n) ms (boolean-array n) mi (java.util.ArrayList.)]
+    (dotimes [i n]
+      (let [x (aget toks i)]
+        (aset ss i (ps/token-s x)) (aset os i (long (ps/token-o x))) (aset ms i (some? (ps/token-mac x)))
+        (when (= main (ps/token-f x)) (.add mi (int i)))))
+    {:s ss :o os :m ms :mi (int-array mi) :native? true}))
+
 (defn read-cpp-native
   "The forms of the C++ file at `src-path` read by the native parser (CX11), with no oracle: `main` its name, `std`
   its standard, `args` its compiler options (-D, -U, -I); the map of read-cpp, with :native (the parser's declines and
-  the preprocessor's errors). `full`: mode :full."
+  the preprocessor's errors). `full`: mode :full. A file the preprocessor left before its end (a header not found; native/pp-stop) is
+  {:refused :pp-stopped :message the error, with its place} (queue 876), as C's read gives its errors: never the forms of its beginning."
   ([src-path main std args] (read-cpp-native src-path main std args false))
   ([^String src-path ^String main ^String std args full]
   (try
-    (let [u (native/parse-file src-path main std args)
-          src (latin1 src-path)
-          c (convert/convert (:nodes u) src main (:executed u))
-          ff (list 'cpp/file main :std (keyword std))
-          c (if full (with-full c src ff) (assoc c :file-form ff))]
-      (assoc c :ns (ns-name-of main) :native (select-keys u [:declines :reasons :pp-errors])))
+    (let [u (binding [native/*spellings* true] (native/parse-file src-path main std args)) ; its tokens kept
+          stop (:pp-stop u)]
+      (if stop
+        {:refused :pp-stopped :message stop}
+        (let [src (latin1 src-path)
+              c (binding [convert/*expanded* (expanded-index (:toks u) main)] (convert/convert (:nodes u) src main (:executed u)))
+              ff (list 'cpp/file main :std (keyword std))
+              c (if full (with-full c src ff) (assoc c :file-form ff))]
+          (assoc c :ns (ns-name-of main) :native (select-keys u [:declines :reasons :pp-errors])))))
     (catch arbace.lang.ExceptionInfo e
       (if-let [g (:cpp/gap (ex-data e))]
         {:refused g :message (ex-message e)}
