@@ -351,6 +351,16 @@
 
 (declare module-items* instrs folded)
 
+(defn- nest
+  "env one instruction level deeper (x's): past lex/*max-nest*, the refusal :nest (queue 847, after-tag 74)."
+  [env x]
+  (assoc env :nest (lex/nest-deeper (long (:nest env 0)) "the instructions" (:p x))))
+
+(defn- push-label
+  "env inside a block, loop, if, try or try_table (x) labelled lbl: one level deeper."
+  [env lbl x]
+  (assoc (nest env x) :labels (cons lbl (:labels env))))
+
 (defn- label-of
   "The label of a block: an optional $id at the head of xs: [label rest]."
   [xs] (if (= :id (:t (first xs))) [(:s (first xs)) (rest xs)] [nil xs]))
@@ -525,7 +535,7 @@
             ("block" "loop")
             (let [[lbl ys] (label-of (rest xs))
                   [bt ys] (blocktype ctx ys)
-                  env2 (assoc env :labels (cons lbl (:labels env)))
+                  env2 (push-label env lbl x)
                   [body ys] (instrs ctx env2 ys #{"end"})]
               (when-not (lex/kw? (first ys) "end") (malformed "unexpected end of input" x))
               (let [ys (rest ys) ys (if (= :id (:t (first ys))) (do (end-label! lbl (first ys)) (rest ys)) ys)]
@@ -533,7 +543,7 @@
             "if"
             (let [[lbl ys] (label-of (rest xs))
                   [bt ys] (blocktype ctx ys)
-                  env2 (assoc env :labels (cons lbl (:labels env)))
+                  env2 (push-label env lbl x)
                   [then ys] (instrs ctx env2 ys #{"else" "end"})]
               (if (lex/kw? (first ys) "else")
                 (let [ys (rest ys) ys (if (= :id (:t (first ys))) (do (end-label! lbl (first ys)) (rest ys)) ys)
@@ -550,7 +560,7 @@
                   cs (take-while #(catch-clause ctx env %) ys)
                   catches (vec (mapcat #(catch-clause ctx env %) cs))
                   ys (drop (count cs) ys)
-                  env2 (assoc env :labels (cons lbl (:labels env)))
+                  env2 (push-label env lbl x)
                   [body ys] (instrs ctx env2 ys #{"end"})]
               (when-not (lex/kw? (first ys) "end") (malformed "unexpected end of input" x))
               (let [ys (rest ys) ys (if (= :id (:t (first ys))) (do (end-label! lbl (first ys)) (rest ys)) ys)]
@@ -559,7 +569,7 @@
             ;; the legacy exceptions (WA8): try ... (catch TAG ...)* (catch_all ...)? end, try ... delegate L
             (let [[lbl ys] (label-of (rest xs))
                   [bt ys] (blocktype ctx ys)
-                  env2 (assoc env :labels (cons lbl (:labels env)))
+                  env2 (push-label env lbl x)
                   [body ys] (instrs ctx env2 ys #{"catch" "catch_all" "delegate" "end"})]
               (if (lex/kw? (first ys) "delegate")
                 (recur (drop 2 ys) (conj! out (list 'try bt body (list 'delegate (label-idx env (second ys))))))
@@ -591,7 +601,7 @@
       ("block" "loop")
       (let [[lbl ys] (label-of xs)
             [bt ys] (blocktype ctx ys)
-            [body more] (instrs ctx (assoc env :labels (cons lbl (:labels env))) ys #{})]
+            [body more] (instrs ctx (push-label env lbl x) ys #{})]
         (when (seq more) (malformed "unexpected token" (first more)))
         [(list (symbol nm) bt body)])
       "if"
@@ -601,10 +611,10 @@
             ys (drop (count conds) ys)
             [th & ys] ys
             [el & ys] ys
-            env2 (assoc env :labels (cons lbl (:labels env)))]
+            env2 (push-label env lbl x)]
         (when-not (lex/list-of? th "then") (malformed "unexpected token" (or th x)))
         (when (or (seq ys) (and el (not (lex/list-of? el "else")))) (malformed "unexpected token" (or (first ys) el)))
-        (let [pre (vec (mapcat #(folded ctx env %) conds))
+        (let [pre (vec (mapcat #(folded ctx (nest env %) %) conds))
               [then more] (instrs ctx env2 (rest (:xs th)) #{})
               _ (when (seq more) (malformed "unexpected token" (first more)))
               els (when el (let [[e more] (instrs ctx env2 (rest (:xs el)) #{})] (when (seq more) (malformed "unexpected token" (first more))) e))]
@@ -614,7 +624,7 @@
             [bt ys] (blocktype ctx ys)
             cs (take-while #(catch-clause ctx env %) ys)
             catches (vec (mapcat #(catch-clause ctx env %) cs))
-            [body more] (instrs ctx (assoc env :labels (cons lbl (:labels env))) (drop (count cs) ys) #{})]
+            [body more] (instrs ctx (push-label env lbl x) (drop (count cs) ys) #{})]
         (when (seq more) (malformed "unexpected token" (first more)))
         [(list 'try_table bt catches body)])
       "try"
@@ -622,7 +632,7 @@
       (let [[lbl ys] (label-of xs)
             [bt ys] (blocktype ctx ys)
             [d & ys] ys
-            env2 (assoc env :labels (cons lbl (:labels env)))
+            env2 (push-label env lbl x)
             seq-of (fn [y] (let [[es more] (instrs ctx env2 y #{})] (when (seq more) (malformed "unexpected token" (first more))) es))]
         (when-not (lex/list-of? d "do") (malformed "unexpected token" (or d x)))
         (let [body (seq-of (rest (:xs d)))]
@@ -641,11 +651,11 @@
                   (recur (rest ys) (conj hs (list 'catch_all (seq-of (rest (:xs y))))))
                   :else (malformed "unexpected token" y)))))))
       "rethrow" (let [[l & ys] xs
-                      pre (vec (mapcat (fn [y] (if (= :list (:t y)) (folded ctx env y) (malformed "unexpected token" y))) ys))]
+                      pre (vec (mapcat (fn [y] (if (= :list (:t y)) (folded ctx (nest env y) y) (malformed "unexpected token" y))) ys))]
                   (conj pre (list 'rethrow (label-idx env l))))
       ("catch" "catch_all" "delegate" "do") (malformed "unexpected token" x)
       (let [[f ys] (plain ctx env nm (first (:xs x)) xs)
-            pre (vec (mapcat (fn [y] (if (= :list (:t y)) (folded ctx env y) (malformed "unexpected token" y))) ys))]
+            pre (vec (mapcat (fn [y] (if (= :list (:t y)) (folded ctx (nest env y) y) (malformed "unexpected token" y))) ys))]
         (conj pre f)))))
 
 (defn- expr
@@ -1049,7 +1059,10 @@
 (defn- name-start
   "The index of xs where a binding's @name goes: after its keyword at k and its identifier, when it has one."
   [xs ^long k]
-  (let [j (first (keep-indexed (fn [i y] (when (and (> (long i) k) (not (annot? y))) i)) xs))]
+  ;; the first index past k that is not an annotation, scanned from k (queue 847: from 0 it made a function's labels
+  ;; quadratic, 10,000 flat blocks 6 s before the nesting bound could refuse them)
+  (let [xs (vec xs) n (count xs)
+        j (loop [i (inc k)] (cond (>= i n) nil (annot? (nth xs i)) (recur (inc i)) :else i))]
     (if (and j (= :id (:t (nth xs j)))) (inc (long j)) (inc k))))
 
 (defn- binding-kind
