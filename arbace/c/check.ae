@@ -1162,6 +1162,16 @@
   [ret m]
   (:ret (paren-typed (vectorize {:k :fn :ret ret} m) (:c/paren-attrs m))))
 
+(def ^:dynamic *param-type*
+  "A parameter's own type form while it is parsed: its array declarator alone may carry static, qualifiers or attributes in its
+  brackets (after-tag 271's q5.c; gcc 15.2's grokdeclarator, c-decl.cc:7220 and 7583)"
+  nil)
+
+(defn- param-type
+  "A parameter's type form's type (*param-type*)."
+  [tf]
+  (binding [*param-type* tf] (parse-type tf)))
+
 (defn parse-type
   "A type form's type (§5.1), with the type attributes of its parentheses (:c/paren-attrs) and after its `*` (queue 873)."
   [f]
@@ -1201,6 +1211,12 @@
         atomic (qual (parse-type a) :atomic)
         array (cond
                 (do (type-pos-attrs! (:c/attrs (meta f)) :array) false) nil
+                ;; `[static 3]`, `[const 3]`, `[__attribute__((x)) 3]` outside a parameter's own array declarator (gcc 15.2's
+                ;; c-decl.cc:7220 and 7583; after-tag 271, 879's review 6 (b))
+                (let [am (meta f)]
+                  (when (and (or (seq (:c/quals am)) (seq (:c/index-attrs am)) (:c/static am)) (not (identical? f *param-type*)))
+                    (err! "static or type qualifiers in non-parameter array declarator"))
+                  false) nil
                 (= a '*) (assoc (arr (parse-type b) nil) :vla true)
                 (= 2 (count f)) (arr (parse-type a) nil)
                 :else (let [r (ex a) n (:v r) el (parse-type b)]
@@ -1219,13 +1235,13 @@
                                   (let [pm (meta p)
                                         nm (ident p)
                                         t (cond (and nm (not (seq? p)) (or (:tag pm) (and kr (:c/implicit-int pm))))
-                                                (parse-type (or (:tag pm) 'int))
+                                                (param-type (or (:tag pm) 'int))
                                                 (and nm (seq? p) (= 'c/id (first p)))
-                                                (parse-type (:tag pm))
+                                                (param-type (:tag pm))
                                                 kr t-int
                                                 :else (do (when-let [sp (and (instance? arbace.lang.IMeta p) (:c/spec (meta p)))]
                                                             (type-pos-attrs! (:c/decl-attrs sp) :type)) ; CS160: `int g ([[x]] int);`
-                                                          (parse-type p)))
+                                                          (param-type p)))
                                         t (param-vectorize t p)
                                         _ (when (and nm pm) (binding [*line* (or (:line pm) *line*)] (decl-position-attrs! pm :param t)))
                                         ;; c-tails: c-decl.cc's grokdeclarator, a parameter's storage class other than register
@@ -3822,10 +3838,10 @@
         named (vec (keep (fn [p]
                            (let [pm (meta p) nm (ident p)]
                              (if (and nm (or (:tag pm) (:c/implicit-int pm) (seq? p) kr))
-                               (let [t (param-vectorize (parse-type (or (:tag pm) 'int)) p)]
+                               (let [t (param-vectorize (param-type (or (:tag pm) 'int)) p)]
                                  (declare! nm {:kind :obj :t (case (:k (unq t)) :array (ptr (:of (unq t))) :fn (ptr t) t) :linkage :n})
                                  [nm t pm p])
-                               (let [t (param-vectorize (parse-type p) p)]
+                               (let [t (param-vectorize (param-type p) p)]
                                  (when-not (and (= :void (:k t)) (= 1 (count ps))) [nil t pm])))))
                          ps))
         adj (fn [t] (case (:k (unq t)) :array (ptr (:of (unq t))) :fn (ptr t) t))]
