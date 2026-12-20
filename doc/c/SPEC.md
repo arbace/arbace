@@ -1021,6 +1021,8 @@ The reader preprocesses as the reference does for the file's `:std` and `:args`:
 - **`__DATE__`, `__TIME__`, `__TIMESTAMP__`**: from one fixed epoch, the reference's runs recorded with
   the same `SOURCE_DATE_EPOCH` (CS43), so a read is reproducible.
 - `__FILE__`, `__LINE__`, `__COUNTER__`, `__BASE_FILE__`, `__INCLUDE_LEVEL__`: as the text gives them.
+- A file's last line that ends in a backslash: with a new-line after it the line is kept (gcc warns); without one the backslash is a
+  stray token, `stray '\' in program` where it is read (gcc, g++ and clang; after-tag 247).
 - `#error` (active) makes the read fail with its message; `#warning` (C23) is a read warning, recorded in
   the read's report.
 

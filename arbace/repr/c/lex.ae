@@ -30,11 +30,15 @@
 (deftype CFile [^String name ^bytes buf ^long size ^java.util.ArrayList lines ^java.util.ArrayList infos])
 
 (defn new-file
-  "A source file of `bytes`, a new-line appended when it does not end in one (5.1.1.2, 2)."
+  "A source file of `bytes`, a new-line appended when it does not end in one (5.1.1.2, 2). Arbace (after-tag 247): after a
+  backslash a space too, so that the new-line the file lacks is not spliced: the backslash stays, a stray token, as in gcc."
   ^CFile [^String name ^bytes bs]
   (let [n (alength bs)
         bs (if (and (pos? n) (not= (aget bs (dec n)) (byte 10)))
-             (let [b (java.util.Arrays/copyOf bs (inc n))] (aset b n (byte 10)) b)
+             (let [bsl? (= (aget bs (dec n)) (byte 92)) b (java.util.Arrays/copyOf bs (if bsl? (+ n 2) (inc n)))]
+               (when bsl? (aset b n (byte 32)))
+               (aset b (dec (alength b)) (byte 10))
+               b)
              bs)
         lines (java.util.ArrayList.)]
     (.add lines (long 0))
@@ -345,6 +349,8 @@
           (do (st! s JOINED 1) (st! s TRI 1) (st! s OFF (+ (st s OFF) 4)) (add-line (.-f s) (st s OFF)))
           (and (= (peek-byte s 3) 13) (= (peek-byte s 4) 10))
           (do (st! s JOINED 1) (st! s TRI 1) (st! s OFF (+ (st s OFF) 5)) (add-line (.-f s) (st s OFF)))))
+      (if (>= (st s OFF) (.-len s)) ; Arbace (after-tag 247): a splice ended the file
+      (do (st! s CLOSED 1) EOF)
       (let [off (st s OFF)
             buf ^bytes (.-buf s)
             b0 (if (< off (.-len s)) (bit-and (long (aget buf off)) 0xff) -1)
@@ -356,7 +362,7 @@
           (do (st! s CH b0) (st! s CHSIZE 1) b0)
           :else
           (let [[r n] (decode-rune buf off (.-len s))]
-            (st! s CH r) (st! s CHSIZE n) (long r)))))))
+            (st! s CH r) (st! s CHSIZE n) (long r))))))))
 
 (defn shift
   "scanner.shift: past the rune, the next rune (-1 at the end)."
@@ -895,6 +901,8 @@
           ;; Arbace (queue 496): in C a universal character name of a character no identifier begins with is one token
           (and (= c 92) (pos? (ucn-length s))) (stray-ucn s)
           (and (>= c 48) (<= c 57)) (ppnumber s)
+          ;; Arbace (after-tag 247): a file's last byte (new-file's space and new-line after it)
+          (and (= c 92) (= p1 32) (= p2 10) (= (+ (st s OFF) 3) (.-len s))) (do (shift s) (new-token s :OTHER))
           :else (do (shift s) (new-token s (ch-of c))))))))
 
 (defn- header-name

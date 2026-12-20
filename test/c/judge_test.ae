@@ -2049,6 +2049,29 @@
   (when-not (System/getenv "CIRUN") (sh-status {} "bin/ci" "cirun-build" "--ensure"))
   (programs-run "designated" 12 ["-std=gnu23"]))
 
+;; after-tag 247: a file's last line that ends in a backslash, in C and in C++ (one preprocessor). With a new-line after it the line
+;; is kept (b1, b3; a header's #define in h1; a CRLF); without one the backslash is a stray token, an error where it is read (stray,
+;; h2 used), none in a directive nobody uses (b2)
+(deftest last-line-backslash
+  (let [native (do (require 'arbace.repr.cpp) (resolve 'arbace.repr.cpp/read-cpp-native))
+        h (host/load-host "c/target")
+        w (str (System/getProperty "user.dir") "/.tmp/ci-judge-test-last-line")
+        fc (host/file-config ["-std=gnu23"] "gnu23")
+        c (fn [n] (let [r (rc/read-c (host/config h fc w) fc n false)] (or (some-> (:error r) first) (pr-str (:forms r)))))
+        cxx (fn [n] (native (str w "/" n) n "c++20" []))
+        stray (fn [n at] (is (= (str n at ": stray '\\' in program") (c n)))
+                (is (= [(str n at ": stray '\\' in program")] (:pp-errors (:native (cxx n)))) (str n ": C++")))
+        kept (fn [n form] (is (str/includes? (c n) form) n)
+               (let [r (cxx n)] (is (str/includes? (pr-str (:forms r)) form) (str n ": C++"))
+                 (is (and (= 0 (:declines (:native r))) (= [] (:pp-errors (:native r)))) (str n ": C++"))))]
+    (put-files w {"b1.c" "int a = 1;\nint b = 3;\\\n" "b3.c" "int a = 1;\nint b = 4; // note \\\n" "cr.c" "int b = 5;\\\r\n" "endif.c" "#if 1\nint b = 6;\n#endif\\\n"
+                  "note.c" "int b = 7; // note \\" "b2.c" "int b = 8;\n#define X 1\\" "stray.c" "int a = 1;\nint b;\\"
+                  "h1.h" "#define X 9\\\n" "h1.c" "#include \"h1.h\"\nint b = X;\n" "h2.h" "#define X 1\\" "h2.c" "#include \"h2.h\"\nint b = X;\n"})
+    (kept "b1.c" "b 3") (kept "b3.c" "b 4") (kept "cr.c" "b 5") (kept "endif.c" "b 6") (kept "note.c" "b 7") (kept "b2.c" "b 8")
+    (kept "h1.c" "9")
+    (stray "stray.c" ":2:7")
+    (stray "h2.c" ":2:9")))
+
 ;; c-rows (2026-11-21): the read cell's dg rows. gcc's recovery in the dg check's read (arbace.repr.c.parse's *recover*): a
 ;; missing `;` reported after the last token when the next stands on a later line, the tokens skipped to the `;`, the stray
 ;; token of an unterminated literal a recovery error; a recovery error hides no later error of its line (c23-bool-errors-3);
