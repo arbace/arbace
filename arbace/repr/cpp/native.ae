@@ -66,11 +66,11 @@
 (defn- unterminated-call
   "Queue 878: where the file at PATH (called SHOWN) ends inside a call, GCC's place and words for an unterminated macro invocation
   (\"FILE:LINE:COL: unterminated argument list invoking macro 'NAME'\"), or nil: its outermost parenthesis still open, the name before it
-  one that TEXTS define as a function-like macro."
-  [^String path ^String shown texts]
+  one that TEXTS define as a function-like macro. FEATS: the lexer's features (raw strings among them)."
+  [^String path ^String shown texts feats]
   (when (.exists (java.io.File. path))
     (let [f (lex/new-file shown (java.nio.file.Files/readAllBytes (.toPath (java.io.File. path))))
-          ts (remove #(contains? #{\space \newline} (lex/tok-kind %)) (first (lex/tokens f)))
+          ts (remove #(contains? #{\space \newline} (lex/tok-kind %)) (first (lex/tokens f feats)))
           open (loop [ts ts prev nil st []]
                  (if-let [t (first ts)]
                    (recur (next ts) t (case (lex/tok-kind t) \( (conj st prev) \) (if (seq st) (pop st) st) st))
@@ -96,11 +96,20 @@
       (catch Exception e (if (:panic (ex-data e)) false (throw e))))))
 
 (defn- open-comment
-  "Queue 878: the error of a comment that the text at PATH (called SHOWN) does not end, nil when there is none: the lexer's own over the
-  file, not a message's words."
-  [^String path ^String shown]
-  (let [f (lex/new-file shown (java.nio.file.Files/readAllBytes (.toPath (java.io.File. path))))]
-    (first (filter #(str/ends-with? % ": comment not terminated") (map str (second (lex/tokens f)))))))
+  "Queue 878: the error of a comment that the main file (its text at PATH, called SHOWN) does not end, nil when there is none; a header's
+  is not the main file's. The preprocessor's own error has the place, and the main file's / stands there (an #error may have the words).
+  Where a #line or a linemarker renames places, the lexer is asked instead, with the file's own features (CFG's: raw strings)."
+  [r cfg ^String path ^String shown]
+  (let [words ": comment not terminated"
+        at (fn [e] (when-let [[_ f l c] (re-matches #"(?s)(.*):(\d+):(\d+): comment not terminated" e)] [f (Long/parseLong l) (Long/parseLong c)]))
+        bytes (fn [] (java.nio.file.Files/readAllBytes (.toPath (java.io.File. path))))]
+    (when (some #(str/ends-with? (str %) words) (:errors r))
+      (if (some #(re-matches #"line|\d+" (str (:directive %))) (:layer r))
+        (first (filter #(str/ends-with? % words) (map str (second (lex/tokens (lex/new-file shown (bytes)) (:trigraphs cfg))))))
+        (let [lines (str/split (latin1 path) #"\n" -1)]
+          (first (filter (fn [e] (when-let [[f l c] (at e)]
+                                   (and (= f shown) (<= l (count lines)) (str/starts-with? (subs (nth lines (dec l)) (min (dec c) (count (nth lines (dec l))))) "/"))))
+                         (map str (:errors r)))))))))
 
 (defn pp-stop
   "Queue 876: the error at which the preprocessor left the main file, nil when it read it to its end (R, its result; CFG, its
@@ -125,13 +134,13 @@
                               f (when in (if (and base (not (str/starts-with? in "/"))) (str base "/" in) in))
                               files (cond->> [[path shown]] (and f (.exists (java.io.File. ^String f))) (cons [f in]))
                               texts (map #(latin1 (first %)) files)]
-                          (first (keep (fn [[p nm]] (unterminated-call p nm texts)) files))))
+                          (first (keep (fn [[p nm]] (unterminated-call p nm texts (:trigraphs cfg))) files))))
                       (str (when file (str file ":" line ":" col ": after this directive, ")) why))))]
     (cond (:panic r) (panic)
           (and (empty? (:errors r)) (not (:closed-token r))) nil
           ;; the last of them: an `#include ""_x` the preprocessor drops and reads on has a stop's words too
           (not (whole? cfg shown)) (or (last (filter #(re-find stop %) es)) (last es) "the preprocessor stopped")
-          (some #(str/ends-with? % ": comment not terminated") es) (open-comment path shown))))
+          :else (open-comment r cfg path shown))))
 
 (def ^:dynamic *spellings*
   "queue 577: true keeps the tokens and their spellings in parse-file's result (:toks, :spell), for the front end's checks of

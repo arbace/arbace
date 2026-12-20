@@ -480,11 +480,12 @@ where each `-other.cpp` is a directive of another line, column, place, target or
 are loaded only when a file is refused so.
 
 Whether the preprocessor stopped is the stream's answer, not a message's (the review of 878): where there is an error, the file is
-preprocessed once more with another source of two tokens after it, and both must come (`native/whole?`; two, as a stop in the last line
-still hands out the token after it). An `#error` may say "include file not found", and did refuse a file that was read whole. The
-messages only name the stop. A comment that the main file does not end takes the rest of the file, and the stream goes on after it, so
-the lexer is asked for that one (`native/open-comment`): refused too, as C's reader refuses it. A raw string without its end and an
-`#if` without its `#endif` lose nothing, and are read. An unended comment of a header is not a stop: the main file is read to its end.
+preprocessed once more with another source of two tokens after it, and both must come (`native/whole?`; two, as a stop in the last
+line still hands out the token after it). An `#error` may say "include file not found", and did refuse a file that was read whole.
+The messages only name the stop. A comment that the main file does not end takes the rest of the file, and the stream goes on after
+it: refused too (`native/open-comment`), as C's reader refuses it, by the preprocessor's own error where its place is in the main
+file, and where a `#line` renames the places by the lexer's, run with the file's features. A raw string without its end and an `#if`
+without its `#endif` lose nothing, and are read. An unended comment of a header is not a stop: the main file is read to its end.
 
 `pp-check` unpacks the gcc.dg files into a directory of its own and moves each into place, and copies `g++.dg/pch`'s NAME.Hs to the
 NAME.H its tests include, as GCC's driver does: `pch/pr98343.C` and `pch/main-file-warnings.C` are read whole.
