@@ -638,6 +638,105 @@
          (is (thrown? arbace.lang.ExceptionInfo (run/read-classes (.getPath f))))
          (finally (.delete f)))))
 
+;; after-tag 132 (queue 852): a recorded refusal that now passes is stale (C's judges: refusal?, any :refused or :read-refused
+;; row; 837's link-refusal? for C++'s and Rust's), failing the check until re-recorded. The control on real builds: ci's
+;; nodes-list (C's link under the program's id) and tools/cirun on test/c/judge/link-stale.c, recorded as the link's refusal
+;; (link_error undefined) and the read's (-I-), then made to pass (link_error defined, no -I-)
+
+(defn- nodes-list-run
+  "WORK/judge-zz's nodes.tsv and run.tsv for LINES (ID ARGS of test/c/judge/link-stale.c), as bin/lib/ci/check makes them:
+  arbace.c.run's nodes-list, each node program run by tools/cirun."
+  [^java.io.File work lines]
+  (let [root (System/getProperty "user.dir")
+        d (doto (java.io.File. work "judge-zz") (.mkdirs))
+        lst (java.io.File. work "todo.tsv")
+        cirun (or (System/getenv "CIRUN") (str root "/.tmp/ci/cirun"))]
+    (when-not (.exists (java.io.File. ^String cirun)) (sh-status {} "bin/ci" "cirun-build" "--ensure"))
+    (spit lst (apply str (for [[id args] lines] (str id "\t" judge-dir "\tgnu23\t" args "\tlink-stale.c\n"))))
+    (spit (java.io.File. d "list.tsv") (slurp lst))
+    (is (= 0 (sh-status {"root" root} "bash" "-c"
+                        (str ". bin/lib/tools.bash && . bin/lib/crops/musl-hold.bash && ci_musl_hold"
+                             " && arbace_tool -m arbace.c.run test/c/host nodes-list \"$0\" \"$1\" 1")
+                        (.getPath work) (.getPath lst))))
+    (let [nodes (slurp (java.io.File. work "nodes.tsv"))]
+      (spit (java.io.File. d "nodes.tsv") nodes)
+      (spit (java.io.File. d "run.tsv")
+            (apply str (for [[id st] (map #(str/split % #"\t" -1) (remove str/blank? (str/split-lines nodes)))
+                             :when (= "ok" st)]
+                         (let [pb (doto (ProcessBuilder. ^java.util.List [cirun (str (.getPath work) "/" id ".nodes")])
+                                    (.redirectErrorStream false))
+                               p (.start pb)
+                               out (.readAllBytes (.getInputStream p))
+                               s (.waitFor p)
+                               dg (.digest (java.security.MessageDigest/getInstance "SHA-256") out)]
+                           (str id "\t" s "\t" (apply str (map #(format "%02x" (bit-and (long %) 0xff)) dg)) "\t" (alength out) "\t\n"))))))))
+
+(deftest recorded-refusal-now-passing-is-stale
+  (let [root (System/getProperty "user.dir")
+        work (doto (java.io.File. (str root "/.tmp/judge-test-stale-852")) (.mkdirs))
+        recf (java.io.File. work "rec.edn")
+        sum "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        refs {"judge-zz/link.c" {:status 0 :stdout sum} "judge-zz/option.c" {:status 0 :stdout sum}}
+        classes (run/read-classes "test/c/divergences.edn")
+        rows (fn [] (run/judge-rows (.getPath work) refs classes {} ["judge-zz"]))]
+    (try
+      ;; recorded: the link refuses link_error, the read -I-; each in its committed class
+      (nodes-list-run work [["judge-zz/link.c" ""] ["judge-zz/option.c" "-I- -DLINK_STALE_DEFINED"]])
+      (let [rec (rows)]
+        (is (= [:refused :read-refused] (mapv second rec)))
+        (is (re-find #"^link-unresolved: .*\(link_error\)$" (nth (first rec) 2)))
+        (is (= :refused-option (nth (second rec) 3)))
+        (spit recf (pr-str (mapv #(subvec % 0 3) rec))))
+      ;; made to pass: link_error defined, no -I-
+      (nodes-list-run work [["judge-zz/link.c" "-DLINK_STALE_DEFINED"] ["judge-zz/option.c" "-DLINK_STALE_DEFINED"]])
+      (let [now (rows)
+            c (run/compare-record now (.getPath recf) ["judge-zz"] run/refusal?)
+            c837 (run/compare-record now (.getPath recf) ["judge-zz"])]
+        (is (= [:pass :pass] (mapv second now)))
+        (is (= ["judge-zz/link.c" "judge-zz/option.c"] (mapv first (:stale c))))
+        (is (every? #(str/starts-with? (second %) "now passes, recorded a refusal (") (:stale c)))
+        (is (= [[] []] [(:regressions c) (:improved c)]))
+        ;; failing until re-recorded: report-record's rows, none once the run's --record wrote them
+        (is (= ["judge-zz/link.c" "judge-zz/option.c"] (mapv first (binding [*out* (java.io.StringWriter.)] (doall (run/report-record c))))))
+        (is (empty? (binding [*out* (java.io.StringWriter.)] (doall (run/report-record c true)))))
+        ;; 837's rule (C++'s and Rust's judges): the link's refusal stale, the read's an improvement
+        (is (= [["judge-zz/link.c"] ["judge-zz/option.c"]] [(mapv first (:stale c837)) (:improved c837)])))
+      (finally (doseq [f (reverse (file-seq work))] (.delete ^java.io.File f))))))
+
+;; both of C's judges on the committed records (bin/ci check --judge and check --aot --judge, a made-up work directory): a row
+;; each records refused by the link (torture-execute/medce-1.c) that now passes is STALE and fails the check; 837's rule had
+;; it a regression, every other refusal an improvement
+
+(deftest stale-refusal-in-both-judges
+  (let [root (System/getProperty "user.dir")
+        work (doto (java.io.File. (str root "/.tmp/judge-test-stale-judges-852")) (.mkdirs))
+        d (doto (java.io.File. work "torture-execute") (.mkdirs))
+        id "torture-execute/medce-1.c"
+        recs ["test/c/check-linux-amd64.edn" "test/c/check-aot-linux-amd64.edn"]
+        before (mapv slurp recs)
+        run (fn [env & cmd]
+              (let [log (java.io.File/createTempFile "judge-stale" ".log" work)
+                    pb (doto (ProcessBuilder. ^java.util.List (vec cmd))
+                         (.directory (java.io.File. ^String root)) (.redirectErrorStream true) (.redirectOutput log))]
+                (doseq [[k v] env] (.put (.environment pb) k v))
+                (let [st (.waitFor (.start pb))] [st (slurp log)])))]
+    (try
+      (doseq [recf recs] (is (re-find (re-pattern (str "\\[\"" id "\" :refused \"link-unresolved: ")) (slurp recf))))
+      (spit (java.io.File. d "list.tsv") (str id "\t.\tgnu23\t\tmedce-1.c\n"))
+      (spit (java.io.File. d "nodes.tsv") (str id "\tok\t\t\t\n"))
+      (spit (java.io.File. d "run.tsv") (str id "\t0\te3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\t0\t\n"))
+      (spit (java.io.File. d "subset") "ids.txt\n")
+      (let [[st out] (run {"CI_CHECK_WORK" (.getPath work)} "bin/ci" "check" "--judge" "--corpus" "torture-execute")]
+        (is (= 1 st))
+        (is (str/includes? out (str "STALE " id " now passes, recorded a refusal (refused link-unresolved: ")) out))
+      (let [[st out] (run {"CI_AOT_WORK" (.getPath work) "CI_INTERP" (.getPath work)} "bin/ci" "check" "--aot" "--judge" "--corpus" "torture-execute")]
+        (is (= 1 st))
+        (is (str/includes? out (str "STALE " id " now passes, recorded a refusal (refused link-unresolved: ")) out))
+      (is (= before (mapv slurp recs)))
+      (finally
+        (doseq [[f s] (map vector recs before)] (when (not= s (slurp f)) (spit f s)))
+        (doseq [f (reverse (file-seq work))] (.delete ^java.io.File f))))))
+
 (deftest aot-interpreted-side-needs-its-run
   ;; CS214 (R3): without CI_AOT_NODES and CI_INTERP the compiled runs are not compared with scratch of another state
   (let [root (System/getProperty "user.dir")

@@ -211,41 +211,54 @@
   [r reason]
   (and (= :refused r) (str/starts-with? (str reason) "link-unresolved:")))
 
+(defn refusal?
+  "after-tag 132 (queue 852): a record's row that is a refusal, of any class: refused by the builder or the link (:refused,
+  the link's rule included) or by the read (:read-refused). C's judges count such a row that now passes as stale."
+  [r _reason]
+  (contains? #{:refused :read-refused} r))
+
 (defn compare-record
   "A judge's rows against its committed record (review 006, finding 3), for the corpora judged: {:regressions [[id why]]
-  (a row the record passes that does not pass now, whatever its class; a known row whose reason changed; a row the link's
-  rule refused that now passes, link-refusal?), :absent [id] (the record's rows of these corpora the run does not hold)}."
-  [rows ^String recf corpora]
-  (let [old (let [f (java.io.File. recf)] (if (.exists f) (read-string (slurp f)) []))
-        in? (fn [^String id] (some #(str/starts-with? id (str % "/")) corpora))
-        now (into {} (map (juxt first identity) rows))
-        old-in (filter #(in? (first %)) old)]
-    {:regressions (vec (for [[id r reason] old-in
-                             :let [n (get now id)]
-                             :when n
-                             :when (or (and (= :pass r) (not= :pass (second n)))
-                                       (and (str/starts-with? (str reason) "known ") (not= :pass (second n)) (not= reason (nth n 2)))
-                                       ;; 837's review, M1 (after-tag 132's rule): a recorded refusal of the link's rule
-                                       ;; (:link-unresolved) that now passes is the rule lost, not an improvement
-                                       (and (link-refusal? r reason) (= :pass (second n))))]
-                         [id (str "recorded " (name r) (when (not= :pass r) (str " " reason)) ", now " (name (second n)) " " (nth n 2))]))
-     ;; CS212 (R2): a known row that now passes is an improvement, not a regression: re-record
-     :improved (vec (for [[id r reason] old-in
-                          :let [n (get now id)]
-                          :when (and n (not= :pass r) (= :pass (second n)) (not (link-refusal? r reason)))]
-                      id))
-     :absent (vec (for [[id] old-in :when (not (contains? now id))] id))}))
+  (a row the record passes that does not pass now, whatever its class; a known row whose reason changed), :stale [[id why]]
+  (a row recorded as a refusal, `stale?` of its result and reason, that now passes: the record no longer says what the
+  judge does, so it fails until re-recorded; after-tag 132, generalizing 837's review M1), :improved [id] (another recorded
+  non-pass that now passes, CS212 (R2)), :absent [id] (the record's rows of these corpora the run does not hold)}.
+  `stale?` is link-refusal? by default (837's rule, as C++'s and Rust's judges take it), refusal? for C's own judges."
+  ([rows recf corpora] (compare-record rows recf corpora link-refusal?))
+  ([rows ^String recf corpora stale?]
+   (let [old (let [f (java.io.File. recf)] (if (.exists f) (read-string (slurp f)) []))
+         in? (fn [^String id] (some #(str/starts-with? id (str % "/")) corpora))
+         now (into {} (map (juxt first identity) rows))
+         old-in (filter #(in? (first %)) old)
+         passes? (fn [id] (= :pass (second (get now id))))]
+     {:regressions (vec (for [[id r reason] old-in
+                              :let [n (get now id)]
+                              :when n
+                              :when (or (and (= :pass r) (not= :pass (second n)))
+                                        (and (str/starts-with? (str reason) "known ") (not= :pass (second n)) (not= reason (nth n 2))))]
+                          [id (str "recorded " (name r) (when (not= :pass r) (str " " reason)) ", now " (name (second n)) " " (nth n 2))]))
+      :stale (vec (for [[id r reason] old-in
+                        :when (and (not= :pass r) (passes? id) (stale? r reason))]
+                    [id (str "now passes, recorded a refusal (" (name r) " " reason ")")]))
+      ;; CS212 (R2): a known row that now passes is an improvement, not a regression: re-record
+      :improved (vec (for [[id r reason] old-in
+                           :when (and (not= :pass r) (passes? id) (not (stale? r reason)))]
+                       id))
+      :absent (vec (for [[id] old-in :when (not (contains? now id))] id))})))
 
 (defn report-record
   "Prints compare-record's result; the rows that fail because of it (absent rows only when the run is not a subset:
-  CI_SUBSET, set by --only and --sample)."
-  [{:keys [regressions absent improved]}]
-  (doseq [[id why] (take 40 regressions)] (println "REGRESSION" id why))
-  (when (seq improved) (println (count improved) "recorded failures now pass (an improvement, not a failure; re-record):" (pr-str (vec (take 10 improved)))))
-  (when (seq absent)
-    (println (count absent) "recorded rows absent from the run" (if (System/getenv "CI_SUBSET") "(a subset run)" "") (pr-str (vec (take 10 absent)))))
-  (concat (map (fn [[id why]] [id :fail (str "regression: " why)]) regressions)
-          (when-not (System/getenv "CI_SUBSET") (map (fn [id] [id :fail "absent from the run"]) absent))))
+  CI_SUBSET, set by --only and --sample; stale rows unless `recorded`, the run's --record having written them again)."
+  ([cmp] (report-record cmp false))
+  ([{:keys [regressions stale absent improved]} recorded]
+   (doseq [[id why] (take 40 regressions)] (println "REGRESSION" id why))
+   (doseq [[id why] (take 40 stale)] (println "STALE" id why (if recorded "(re-recorded)" "(re-record)")))
+   (when (seq improved) (println (count improved) "recorded failures now pass (an improvement, not a failure; re-record):" (pr-str (vec (take 10 improved)))))
+   (when (seq absent)
+     (println (count absent) "recorded rows absent from the run" (if (System/getenv "CI_SUBSET") "(a subset run)" "") (pr-str (vec (take 10 absent)))))
+   (concat (map (fn [[id why]] [id :fail (str "regression: " why)]) regressions)
+           (when-not recorded (map (fn [[id why]] [id :fail why]) stale))
+           (when-not (System/getenv "CI_SUBSET") (map (fn [id] [id :fail "absent from the run"]) absent)))))
 
 (defn subset-record-refusal
   "Review 027, finding 3: the message refusing --record when the run judged is a subset (CI_SUBSET, or a corpus's
@@ -321,7 +334,7 @@
 
 (defn- judge
   "judge WORK REF DIVERGENCES [--record] CORPUS...: each program's result against gcc's run and the classes, and against
-  the committed record (compare-record)."
+  the committed record (compare-record; a recorded refusal that now passes is stale, refusal?)."
   [[work reff divf & more]]
   (let [record (some #{"--record"} more)
         corpora (remove #{"--record" ""} more)
@@ -331,7 +344,7 @@
         classes (classes-or-exit "ci judge" divf)
         known (let [f (java.io.File. "test/c/check-known.edn")] (if (.exists f) (read-string (slurp f)) {}))
         rows (judge-rows work refs classes known corpora)
-        cmp (compare-record rows "test/c/check-linux-amd64.edn" corpora)
+        cmp (compare-record rows "test/c/check-linux-amd64.edn" corpora refusal?)
         failing (filter #(and (not= :pass (second %)) (nil? (nth % 3 nil))) rows)]
     (spit (str work "/results.edn") (str "[\n" (str/join "\n" (map pr-str rows)) "\n]\n"))
     (doseq [c corpora]
@@ -348,7 +361,7 @@
                      (str/join "\n" (map pr-str all)) "\n]\n"))
         (println "recorded" f)))
     (let [fids (set (map first failing))
-          failing (concat failing (remove #(fids (first %)) (report-record cmp))
+          failing (concat failing (remove #(fids (first %)) (report-record cmp (boolean record)))
                           ;; GTS81 (a): the negative controls (test/c/controls.edn, :run), no row of the results or the record
                           (controls-failing "ci judge" work refs corpora))]
       (report-failing failing)
