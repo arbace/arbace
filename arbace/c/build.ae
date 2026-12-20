@@ -1964,7 +1964,7 @@
 ;; (f, args, size) loads each of f's parameters from the same places and calls f, its result stored in a block laid out as gcc's
 ;; apply_result (rax at 0, xmm0 at 16), whose address it gives. The program holds no instruction, so no machine runs it: the
 ;; registers are the psABI's mapping of ci's arguments (doc/c/SPEC.md §14). Not built: aggregate, wide, long double and _Float16
-;; parameters or results, a variadic or unprototyped callee or caller, __builtin_return.
+;; parameters or results, a variadic or unprototyped callee or caller (__builtin_return since queue 854's fix round: builtin-return).
 
 (def ^:private apply-int-offs [40 32 16 24 176 184])
 
@@ -2033,6 +2033,25 @@
                  :i (list 'ei (list 'st (ity rt) (list 'fp res) (list 'call callee argns)))
                  :f (list 'ef (list 'fst (fty rt) (list 'fp (+ res 16)) (list 'fcall callee argns)))))]
     (seq-node (vec (concat fes bes [call])) {:k :i :t t :n (list 'fp res)})))
+
+(defn- builtin-return?
+  "Whether the statement s is a call of __builtin_return (one argument)."
+  [s]
+  (and (seq? s) (= 2 (count s))
+       (= "__builtin_return" (let [h (first s)] (cond (symbol? h) (name h) (and (seq? h) (= 'c/id (first h))) (second h))))))
+
+(defn- builtin-return
+  "__builtin_return (result) as a statement (queue 854's fix round: gcc's __has_builtin answers 1): the function returns the
+  value __builtin_apply's result block holds (builtin-apply's layout: an INTEGER result at 0, an SSE one at 16), of the
+  function's own return type; nothing for a void function."
+  [a]
+  (let [rt (:fn-ret @*f*)
+        bx (ex-as a :i)]
+    (if (= :v (kind rt))
+      (list 'do [(list 'x (effect bx)) '(ret)])
+      (let [c (apply-class rt "__builtin_return's result")
+            v (place-load {:mode :mem :a (apply-at (:n bx) (if (= :i c) 0 16)) :t rt})]
+        (if (= :i c) (list 'ret (list 'reti (:n v))) (list 'ret (list 'retf (:n v))))))))
 
 (defn- held-sign-byte
   "The operand node x held in a frame temporary (held): [effects node sign-byte-address], the sign the top bit of its last
@@ -2446,6 +2465,9 @@
     (cond
       ;; the number of the calling frame's variadic arguments (CS277)
       (= nm "__builtin_va_arg_pack_len") {:k :i :t t :n '(vplen)}
+      ;; queue 854's fix round (has.tsv: gcc's __has_builtin answers 1): the call's line, as __LINE__ there (gcc's
+      ;; fold_builtin_LINE: the call's location's line)
+      (and (= nm "__builtin_LINE") (empty? args) (:line (meta f))) {:k :i :t t :n (list 'i (long (:line (meta f))))}
       b b
       ;; queue 522: abs, labs, llabs and imaxabs expanded as gcc's builtins are, even at -O0 and even where the program
       ;; defines the function (20021127-1.c), unless the unit is built with -fno-builtin or -ffreestanding
@@ -3258,9 +3280,10 @@
         c/stmt-value (let [[sl k t e] args
                            x (conv (ex e) t)]
                        (list 'x (case k :f (list 'ef (list 'fs sl (:n x))) :w (list 'ew (list 'wst (wty t) sl (:n x))) (list 'ei (list 'is sl (:n x))))))
-        (if (decl-head? s)
-          (list 'do (local-decl s))
-          (list 'x (effect (ex s))))))
+        (cond
+          (decl-head? s) (list 'do (local-decl s))
+          (builtin-return? s) (builtin-return (second s))
+          :else (list 'x (effect (ex s))))))
     :else (list 'x (effect (ex s)))))
 
 (defn- calls-setjmp?
