@@ -245,7 +245,12 @@ clauses and local declarations. GNU's attributes belong to the declared entity w
 namespace's attributes are metadata on its form. The one exception is `warning-only-attrs`, a fixed list of names (`unused`, `maybe_unused`,
 `deprecated`, `nodiscard`, `warn_unused_result`, `fallthrough`, `format`, `format_arg`, `fd_arg*`, and clang's thread-safety, lifetime and
 typestate annotations, without a namespace or with `gnu::` or `clang::`): a form may leave these out, and the read counts each by name in
-`:dropped`. A program can still ask whether a declaration has one (`__builtin_has_attribute`).
+`:dropped`. A program can still ask whether a declaration has one (`__builtin_has_attribute`), and gcc at -O0 may keep a local's stack
+slot because of `unused`.
+
+Declarators of one declaration that have attributes of their own (`int c, d __attribute__((unused));`, or behind a class defined there) have
+no form for it: the declaration is text. An attribute before such a class or behind its one declarator is that declarator's, and prints
+before the class. A form that the printer refuses is a text too, never the end of the read.
 
 **Directives.** A directive keeps its place among the statements, the members and the declarations, by its line. Those that count are the
 ones the preprocessor acted on in the main file: `#define`, `#undef`, `#include`, `#pragma`, `#line`, `#error`, `#warning`, `#ident`, also in

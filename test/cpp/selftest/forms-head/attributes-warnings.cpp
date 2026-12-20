@@ -7,8 +7,8 @@ int f(int x [[maybe_unused]], int) __attribute__((warn_unused_result));
 int f(int, int) { return 0; }
 int main()
 {
-    int n = 0;
-    for ([[maybe_unused]] int i : {1, 2})
+    int n = 0, two[] = {1, 2};
+    for ([[maybe_unused]] int i : two)
         n++;
     try { n -= 2; } catch ([[maybe_unused]] int e) { }
     goto L;
