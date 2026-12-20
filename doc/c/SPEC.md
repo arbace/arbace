@@ -1464,6 +1464,15 @@ NaN, negative in both: x87's indefinite and soft-fp's `_FP_NANSIGN_Q` 1 (`_Float
 converted between the two keeps its sign and the top of its payload, quieted, as soft-fp's FP_TRUNC and FP_EXTEND (the
 fraction shifted by 49). test/c/run/wide-nan-prop.c, wide-nan-rules.c, f128-nan-to-ld.c and wide-nan-conv.c check them by
 bits.
+**An invalid operation's NaN has gcc -O0's sign at each stage, on every host** (queue 854, after-tag 126; the host's default
+NaN is negative on x86, positive on arm64, and both the checker's folds and crt's double arithmetic took it). The checker
+folds a NaN operand to itself, quieted, its sign and payload kept (fold-const.cc's const_binop); an operation of no NaN
+operand whose result is a NaN only in the initializer of an object of static storage, of a constexpr object or of a
+file-scope, static or constexpr compound literal (gcc's `in_init`, folding with `flag_trapping_math` off), there real.cc's
+canonical NaN: positive for `inf - inf`, the operands' signs' xor for `0 * inf`, `0 / 0` and `inf / inf`. Elsewhere it is
+not a constant (gcc -O0 computes it), and crt's double arithmetic gives x86's: a NaN operand quieted, the left one's
+first (SSE's first source), else the default NaN 0xfff8000000000000 (float 0xffc00000 by its rounding), as long double's
+and `_Float128`'s defaults above. test/c/run/nan-fold-sign.c checks both stages by bits.
 
 ## 15. Coverage
 

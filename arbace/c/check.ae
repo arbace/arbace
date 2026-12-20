@@ -853,6 +853,12 @@
   initializer list's elements), or nil."
   nil)
 
+(def ^:dynamic *in-init*
+  "Queue 854 (after-tag 126): whether the initializer of an object of static storage duration, of a constexpr object or of a
+  file-scope, static or constexpr compound literal is being checked: gcc's in_init (c-parser.cc's start_init, c-fold.cc),
+  where it folds with flag_trapping_math off (fold-const.cc's START_FOLD_INIT), so an invalid operation's NaN too."
+  false)
+
 (def ^:dynamic *underspec*
   "c-tails: the name of the underspecified object (C23 auto, constexpr) whose initializer is being checked: c-typeck.cc's
   \"underspecified 'X' referenced in its initializer\" for a use of it there, whatever an outer scope declares."
@@ -1582,10 +1588,33 @@
         bit-xor (wrap (.xor a b) t)
         nil))))
 
-(defn- float-op [op a b]
+(defn- nan-quiet
+  "The double NaN x with its quiet bit set (its sign and payload kept)."
+  [x]
+  (Double/longBitsToDouble (bit-or (Double/doubleToRawLongBits (double x)) 0x0008000000000000)))
+
+(defn- float-op
+  "A floating operator's value of the constants a and b, as gcc 15.2's fold has it, never the host's NaN (queue 854, after-tag
+  126; the host's default NaN is negative on x86, positive on arm64): a NaN operand is the value, quieted, its sign and payload
+  kept, a's before b's (fold-const.cc's const_binop returns it before real_arithmetic; a - NaN keeps the NaN's sign); an
+  invalid operation of no NaN operand is folded only in a static initializer (*in-init*: const_binop declines under
+  flag_trapping_math, gcc -O0 computes it at run time, crt's x86 default NaN), there real.cc's canonical NaN: positive for
+  inf - inf (do_add), the operands' signs' xor for 0 * inf, 0 / 0 and inf / inf (do_multiply, do_divide); nil, not a
+  constant, elsewhere."
+  [op a b]
   (when (and (number? a) (number? b))
     (let [a (double a) b (double b)]
-      (case op + (+ a b) - (- a b) * (* a b) / (/ a b) nil))))
+      (cond
+        (Double/isNaN a) (when (#{'+ '- '* '/} op) (nan-quiet a))
+        (Double/isNaN b) (when (#{'+ '- '* '/} op) (nan-quiet b))
+        :else
+        (let [r (case op + (+ a b) - (- a b) * (* a b) / (/ a b) nil)]
+          (cond
+            (not (and r (Double/isNaN r))) r
+            *in-init* (let [neg (and (#{'* '/} op)
+                                     (not= (neg? (Double/doubleToRawLongBits a)) (neg? (Double/doubleToRawLongBits b))))]
+                        (Double/longBitsToDouble (if neg (unchecked-long 0xfff8000000000000) 0x7ff8000000000000)))
+            :else nil))))))
 
 (defn- cmp-val [op a b]
   (when (and (number? a) (number? b))
@@ -2530,7 +2559,9 @@
                                one (when (and (= 1 (count els)) (not (keyword? (first els)))
                                               (not (and (seq? (first els)) ('#{init at c/embed} (first (first els))))))
                                      (first els))
-                               r1 (binding [*auto-init* (if cx? true *auto-init*) *init-results* (or rs *init-results*)]
+                               ;; queue 854: c-parser.cc's start_init of a compound literal (global_bindings_p (), static or constexpr)
+                               r1 (binding [*auto-init* (if cx? true *auto-init*) *init-results* (or rs *init-results*)
+                                            *in-init* (boolean (or (file-scope?) (:static (meta f)) cx?))]
                                     (if one (check-init one) (do (check-init (apply list 'init els)) nil)))
                                _ (when rs (when (and one r1) (.put rs one r1)) (constexpr-walk! t (apply list 'init els) rs))]
                            (when (vla? t) (err! "compound literal has variable size"))
@@ -3040,7 +3071,9 @@
         (when has-init
           (let [rs (when (:constexpr m) (IdentityHashMap.))
                 r (binding [*auto-init* (if (:constexpr m) true *auto-init*) *underspec* (if (:constexpr m) n *underspec*)
-                            *init-results* (or rs *init-results*)]
+                            *init-results* (or rs *init-results*)
+                            ;; queue 854: c-parser.cc's start_init (TREE_STATIC (d) || constexpr): gcc's in_init
+                            *in-init* (boolean (or (file-scope?) (:static m) (:constexpr m)))]
                     (if (and (seq? init) (= 'init (first init))) (do (check-init init (let [ut (unq t)]
                                                                                         (when (and (= :array (:k ut)) (let [k (:k (unq (:of ut)))] (or (int-type? (unq (:of ut))) (#{:float :double :ptr :nullptr} k))))
                                                                                           (unq (:of ut))))) nil) (ex init)))
