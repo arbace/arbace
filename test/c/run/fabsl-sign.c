@@ -5,9 +5,10 @@
    1/x < 0)`, which gave 0 for a negative NaN. Each long double result is checked against its bits derived by hand from
    x87's 80-bit format (the low 64 bits, then the sign and the 15-bit exponent; fabs keeps both but the sign), for a
    constant operand and for a volatile one, through the builtin and through <math.h>'s fabsl; signbit of each operand and of
-   each result; _Float128's and _Decimal64's fabs against the operand's own bits with the top bit cleared. Every value is
-   printed by its bits for gcc's run, owed to the oracle tier (bin/ci record-ref --corpus ci-run --only fabsl-sign.c). The
-   program checks itself (abort on a difference), its output flushed before abort keeps every FAIL line. */
+   each result; _Float64x's, _Float128's and the decimal types' (_Decimal32, _Decimal64, _Decimal128, _Decimal64x: their sign
+   bytes differ) of -0, -1.5 and a negative NaN, each operand's bytes and each result's against their hex text by hand.
+   Every value is printed by its bits for gcc's run, owed to the oracle tier (bin/ci record-ref --corpus ci-run --only
+   fabsl-sign.c). The program checks itself (abort on a difference), its output flushed before abort keeps every FAIL line. */
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -49,17 +50,22 @@ static void flag(const char *what, int got, int want) {
 /* a long double through a function's argument: neither folded nor a volatile load */
 static __attribute__((noinline)) long double arg_fabsl(long double x) { return __builtin_fabsl(x); }
 
-/* _Float128 and _Decimal64: the fabs is the operand's bits with the top bit cleared */
-static void wide_bits(const char *what, const void *got, const void *x, int n) {
-  unsigned char g[16], w[16];
-  __builtin_memcpy(g, got, n);
-  __builtin_memcpy(w, x, n);
-  w[n - 1] &= 0x7f;
-  printf("%-24s", what);
-  for (int i = n - 1; i >= 0; i--) printf("%02x", g[i]);
-  printf("\n");
-  if (__builtin_memcmp(g, w, n)) { printf("FAIL %s: want the operand with its top bit cleared\n", what); fails++; }
+/* _Float128 and the decimal types: an object's bytes (most significant first) against the wanted hex text */
+static void wbits(const char *what, const void *p, int n, const char *want) {
+  const unsigned char *b = p;
+  char got[33];
+  for (int i = 0; i < n; i++) snprintf(got + 2 * i, 3, "%02x", b[n - 1 - i]);
+  printf("%-24s %s\n", what, got);
+  if (__builtin_strcmp(got, want)) { printf("FAIL %s: want %s\n", what, want); fails++; }
 }
+/* the operand X of type T (its bytes XW) through FABS, volatile and constant, the result's bytes RW */
+#define WCASE(T, FABS, name, X, XW, RW) do { \
+    volatile T v_ = (X); \
+    T x_ = v_, r_ = FABS (v_), c_ = FABS (X); \
+    wbits("x " name, &x_, sizeof (T), XW); \
+    wbits("fabs v " name, &r_, sizeof (T), RW); \
+    wbits("fabs c " name, &c_, sizeof (T), RW); \
+  } while (0)
 
 /* folded into static objects (gcc folds the builtins of a constant) */
 static long double s_neg0 = __builtin_fabsl (-0.0L);
@@ -97,26 +103,49 @@ main (void)
   bits("arg fabsl -0", arg_fabsl (-0.0L), 0, 0);
   bits("arg fabsl -1.5", arg_fabsl (-1.5L), 0xc000000000000000ULL, 0x3fff);
 
-  /* _Float128: -0 and a negative NaN */
+  /* _Float64x is long double: x87's -0 */
   {
-    volatile _Float128 z = -0.0F128, q = -__builtin_nanf128 ("");
-    _Float128 fz = __builtin_fabsf128 (z), fq = __builtin_fabsf128 (q), x;
-    x = z; wide_bits("fabsf128 -0", &fz, &x, 16);
-    x = q; wide_bits("fabsf128 -nan", &fq, &x, 16);
+    volatile _Float64x v = -0.0F64x;
+    bits("x f64x -0", v, 0, 0x8000);
+    bits("fabsf64x v -0", __builtin_fabsf64x (v), 0, 0);
+    bits("fabsf64x c -0", __builtin_fabsf64x (-0.0F64x), 0, 0);
+  }
+
+  /* _Float128 (binary128: the sign, a 15-bit exponent biased by 16383, 112 fraction bits): -0, -1.5, a negative NaN */
+  WCASE(_Float128, __builtin_fabsf128, "f128 -0", -0.0F128,
+        "80000000000000000000000000000000", "00000000000000000000000000000000");
+  WCASE(_Float128, __builtin_fabsf128, "f128 -1.5", -1.5F128,
+        "bfff8000000000000000000000000000", "3fff8000000000000000000000000000");
+  WCASE(_Float128, __builtin_fabsf128, "f128 -nan", -__builtin_nanf128 (""),
+        "ffff8000000000000000000000000000", "7fff8000000000000000000000000000");
+  {
     /* __builtin_signbit, not <math.h>'s signbit: musl's macro takes a _Float128 as a long double, and ci's conversion of a
        binary128 NaN to x87's gives x87's default NaN, its sign set (crt's wide.ae Conv, queue 840's report: owed) */
-    flag("signbit fabsf128 -0", !!__builtin_signbit (fz), 0);
-    flag("signbit fabsf128 -nan", !!__builtin_signbit (fq), 0);
+    volatile _Float128 q = -__builtin_nanf128 ("");
     flag("signbit x f128 -nan", !!__builtin_signbit (q), 1);
-    _Float128 cz = __builtin_fabsf128 (-0.0F128);
-    x = -0.0F128; wide_bits("fabsf128 c -0", &cz, &x, 16);
+    flag("signbit fabsf128 -nan", !!__builtin_signbit (__builtin_fabsf128 (q)), 0);
   }
-  /* _Decimal64: -0 */
-  {
-    volatile _Decimal64 d = -0.0DD;
-    _Decimal64 fd = __builtin_fabsd64 (d), x = d;
-    wide_bits("fabsd64 -0", &fd, &x, 8);
-  }
+
+  /* the decimal types, BID as gcc's x86-64 (the sign, then the exponent biased by 101, 398 or 6176, the coefficient): -1.5
+     is 15 times 10^-1, -0.0 is 0 times 10^-1, a NaN 0x7c in its top byte; _Decimal64x is _Decimal128's format */
+  WCASE(_Decimal32, __builtin_fabsd32, "d32 -1.5", -1.5DF, "b200000f", "3200000f");
+  WCASE(_Decimal32, __builtin_fabsd32, "d32 -0", -0.0DF, "b2000000", "32000000");
+  WCASE(_Decimal32, __builtin_fabsd32, "d32 -nan", -__builtin_nand32 (""), "fc000000", "7c000000");
+  WCASE(_Decimal64, __builtin_fabsd64, "d64 -1.5", -1.5DD, "b1a000000000000f", "31a000000000000f");
+  WCASE(_Decimal64, __builtin_fabsd64, "d64 -0", -0.0DD, "b1a0000000000000", "31a0000000000000");
+  WCASE(_Decimal64, __builtin_fabsd64, "d64 -nan", -__builtin_nand64 (""), "fc00000000000000", "7c00000000000000");
+  WCASE(_Decimal128, __builtin_fabsd128, "d128 -1.5", -1.5DL,
+        "b03e000000000000000000000000000f", "303e000000000000000000000000000f");
+  WCASE(_Decimal128, __builtin_fabsd128, "d128 -0", -0.0DL,
+        "b03e0000000000000000000000000000", "303e0000000000000000000000000000");
+  WCASE(_Decimal128, __builtin_fabsd128, "d128 -nan", -__builtin_nand128 (""),
+        "fc000000000000000000000000000000", "7c000000000000000000000000000000");
+  WCASE(_Decimal64x, __builtin_fabsd64x, "d64x -1.5", -1.5D64x,
+        "b03e000000000000000000000000000f", "303e000000000000000000000000000f");
+  WCASE(_Decimal64x, __builtin_fabsd64x, "d64x -0", -0.0D64x,
+        "b03e0000000000000000000000000000", "303e0000000000000000000000000000");
+  WCASE(_Decimal64x, __builtin_fabsd64x, "d64x -nan", -__builtin_nand64x (""),
+        "fc000000000000000000000000000000", "7c000000000000000000000000000000");
 
   printf("fabsl-sign: %d failing\n", fails);
   fflush(stdout);
