@@ -761,15 +761,19 @@
 
 ;; both of C's judges on the committed records (bin/ci check --judge and check --aot --judge, a made-up work directory): a row
 ;; each records refused by the link (torture-execute/medce-1.c) that now passes is STALE and fails the check; 837's rule had
-;; it a regression, every other refusal an improvement
+;; it a regression, every other refusal an improvement. 852's review F2: a read's refusal too (20000113-1.c, planted in both
+;; records as :read-refused for the test, the records restored after), which 837's link rule took as an improvement: at AOT
+;; (cf2g's judge) as at eval
 
 (deftest stale-refusal-in-both-judges
   (let [root (System/getProperty "user.dir")
         work (doto (java.io.File. (str root "/.tmp/judge-test-stale-judges-852")) (.mkdirs))
         d (doto (java.io.File. work "torture-execute") (.mkdirs))
         id "torture-execute/medce-1.c"
+        id2 "torture-execute/20000113-1.c"
         recs ["test/c/check-linux-amd64.edn" "test/c/check-aot-linux-amd64.edn"]
         before (mapv slurp recs)
+        planted (mapv #(str/replace % (str "[\"" id2 "\" :pass \"\"]") (str "[\"" id2 "\" :read-refused \"refused-option: planted by the judge test\"]")) before)
         run (fn [env & cmd]
               (let [log (java.io.File/createTempFile "judge-stale" ".log" work)
                     pb (doto (ProcessBuilder. ^java.util.List (vec cmd))
@@ -778,19 +782,95 @@
                 (let [st (.waitFor (.start pb))] [st (slurp log)])))]
     (try
       (doseq [recf recs] (is (re-find (re-pattern (str "\\[\"" id "\" :refused \"link-unresolved: ")) (slurp recf))))
-      (spit (java.io.File. d "list.tsv") (str id "\t.\tgnu23\t\tmedce-1.c\n"))
-      (spit (java.io.File. d "nodes.tsv") (str id "\tok\t\t\t\n"))
-      (spit (java.io.File. d "run.tsv") (str id "\t0\te3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\t0\t\n"))
+      (is (= [true true] (mapv not= before planted)))
+      (doseq [[f t] (map vector recs planted)] (spit f t))
+      (spit (java.io.File. d "list.tsv") (str id "\t.\tgnu23\t\tmedce-1.c\n" id2 "\t.\tgnu23\t\t20000113-1.c\n"))
+      (spit (java.io.File. d "nodes.tsv") (str id "\tok\t\t\t\n" id2 "\tok\t\t\t\n"))
+      (spit (java.io.File. d "run.tsv") (str id "\t0\te3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\t0\t\n"
+                                             id2 "\t0\te3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\t0\t\n"))
       (spit (java.io.File. d "subset") "ids.txt\n")
       (let [[st out] (run {"CI_CHECK_WORK" (.getPath work)} "bin/ci" "check" "--judge" "--corpus" "torture-execute")]
         (is (= 1 st))
-        (is (str/includes? out (str "STALE " id " now passes, recorded a refusal (refused link-unresolved: ")) out))
+        (is (str/includes? out (str "STALE " id " now passes, recorded a refusal (refused link-unresolved: ")) out)
+        (is (str/includes? out (str "STALE " id2 " now passes, recorded a refusal (read-refused refused-option: planted by the judge test)")) out))
       (let [[st out] (run {"CI_AOT_WORK" (.getPath work) "CI_INTERP" (.getPath work)} "bin/ci" "check" "--aot" "--judge" "--corpus" "torture-execute")]
         (is (= 1 st))
-        (is (str/includes? out (str "STALE " id " now passes, recorded a refusal (refused link-unresolved: ")) out))
-      (is (= before (mapv slurp recs)))
+        (is (str/includes? out (str "STALE " id " now passes, recorded a refusal (refused link-unresolved: ")) out)
+        (is (str/includes? out (str "STALE " id2 " now passes, recorded a refusal (read-refused refused-option: planted by the judge test)")) out))
+      (is (= planted (mapv slurp recs)))
       (finally
         (doseq [[f s] (map vector recs before)] (when (not= s (slurp f)) (spit f s)))
+        (doseq [f (reverse (file-seq work))] (.delete ^java.io.File f))))))
+
+;; 852's review F2: the divergences verb (bin/ci divergences: the recorded check against the classes) classifies as the judges do
+;; (:tests, :match and :programs) and refuses a classes file by name; the dg judge refuses a key it does not read (:tests) by
+;; name, exit 2; the run judge's --record re-records a stale refusal and passes (the STALE row "(re-recorded)"), the record
+;; planted with a judge-zz row recorded refused and restored after
+
+(defn- tool-run
+  "arbace_tool ARGS... run in the checkout (bin/lib/tools.bash): its exit status and output."
+  [^java.io.File work & args]
+  (apply judge-run work {"root" (System/getProperty "user.dir")} "bash" "-c" ". bin/lib/tools.bash && arbace_tool \"$@\"" "x" args))
+
+(deftest divergences-verb-and-dg-judge-read-classes
+  (let [work (doto (java.io.File. (str (System/getProperty "user.dir") "/.tmp/judge-test-verbs-852")) (.mkdirs))
+        res (java.io.File. work "results.edn")
+        cls (java.io.File. work "classes.edn")
+        bad (java.io.File. work "bad.edn")]
+    (try
+      (spit res (pr-str [["x/a.c" :fail "r1"] ["x/b.c" :fail "r2"] ["x/c.c" :pass ""]]))
+      (spit cls (pr-str [(class-of :by-tests :na :match [] :tests ["x/a.c"])
+                         (class-of :by-programs :na :match [#"^fail r2"] :programs ["x/c.c"])]))
+      (spit bad (pr-str [(class-of :t :design :match [#"x"] :levels [:eval])]))
+      ;; a.c by :tests alone; b.c's reason is :by-programs' :match, but b.c is not one of its :programs: unclassed
+      (let [[st out] (tool-run work "-m" "arbace.c.run" "test/c/host" "divergences" (.getPath res) (.getPath cls))]
+        (is (= 1 st) out)
+        (is (re-find #"by-tests +1 " out) out)
+        (is (re-find #"by-programs +0 " out) out)
+        (is (str/includes? out "UNCLASSED [\"x/b.c\" :fail \"r2\"]") out)
+        (is (not (str/includes? out "UNCLASSED [\"x/a.c\"")) out))
+      (let [[st out] (tool-run work "-m" "arbace.c.run" "test/c/host" "divergences" (.getPath res) (.getPath bad))]
+        (is (= 2 st) out)
+        (is (str/includes? out "ci divergences: ") out)
+        (is (str/includes? out "class :t carries :levels, a key the judge does not read") out))
+      ;; the dg judge: :match alone, a class with :tests refused by name before any group is read
+      (spit bad (pr-str [(class-of :t :design :match [#"x"] :tests ["g/a.c"])]))
+      (let [[st out] (tool-run work "-m" "arbace.c.dg" "judge" (.getPath work) (.getPath bad) "judge-zz")]
+        (is (= 2 st) out)
+        (is (str/includes? out "ci dg judge: ") out)
+        (is (str/includes? out "class :t carries :tests, a key the judge does not read") out))
+      (finally (doseq [f (reverse (file-seq work))] (.delete ^java.io.File f))))))
+
+(deftest stale-refusal-re-recorded
+  (let [root (System/getProperty "user.dir")
+        work (doto (java.io.File. (str root "/.tmp/judge-test-rerecord-852")) (.mkdirs))
+        d (doto (java.io.File. work "judge-zz") (.mkdirs))
+        ref (java.io.File. work "ref.edn")
+        recf "test/c/check-linux-amd64.edn"
+        before (slurp recf)
+        row "[\"judge-zz/a.c\" :read-refused \"refused-option: planted by the judge test\"]"
+        planted (str/replace before #"\n\]\n$" (str "\n" row "\n]\n"))
+        sum "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        judge (fn [& more] (apply tool-run work "-m" "arbace.c.run" "test/c/host" "judge" (.getPath work) (.getPath ref) "test/c/divergences.edn" more))]
+    (try
+      (is (not= before planted))
+      (spit ref (pr-str {:id "judge-zz/a.c" :status 0 :stdout sum}))
+      (spit (java.io.File. d "list.tsv") "judge-zz/a.c\t.\tgnu23\t\ta.c\n")
+      (spit (java.io.File. d "nodes.tsv") "judge-zz/a.c\tok\t\t\t\n")
+      (spit (java.io.File. d "run.tsv") (str "judge-zz/a.c\t0\t" sum "\t0\t\n"))
+      (spit recf planted)
+      ;; judged alone: stale, failing until re-recorded
+      (let [[st out] (judge "judge-zz")]
+        (is (= 1 st) out)
+        (is (str/includes? out "STALE judge-zz/a.c now passes, recorded a refusal (read-refused refused-option: planted by the judge test) (re-record)") out))
+      (is (= planted (slurp recf)))
+      ;; --record: re-recorded, the run passes, the row a pass in the record
+      (let [[st out] (judge "--record" "judge-zz")]
+        (is (= 0 st) out)
+        (is (str/includes? out "STALE judge-zz/a.c now passes, recorded a refusal (read-refused refused-option: planted by the judge test) (re-recorded)") out))
+      (is (str/includes? (slurp recf) "[\"judge-zz/a.c\" :pass \"\"]"))
+      (finally
+        (spit recf before)
         (doseq [f (reverse (file-seq work))] (.delete ^java.io.File f))))))
 
 ;; after-tag 156 (queue 852, 840's review M2): a corpus's :count that is not its files' refused by name (bin/ci check and
@@ -805,6 +885,9 @@
     (is (empty? (run/count-refusals man roots ["ci-run" "synth-c23"])))
     (is (= [(str "corpus ci-run: test/c/corpora.edn's :count is " (+ n 2) ", its files " n " (by :select [\"*.c\"] under test/c/run/): set :count to " n)]
            (run/count-refusals wrong roots ["ci-run" "synth-c23"])))
+    ;; 852's review F2: an under-count too (the merge M2 shows: 27 for 29)
+    (is (= [(str "corpus ci-run: test/c/corpora.edn's :count is " (- n 2) ", its files " n " (by :select [\"*.c\"] under test/c/run/): set :count to " n)]
+           (run/count-refusals (update man :corpora (fn [cs] (mapv #(if (= :ci-run (:id %)) (update % :count - 2) %) cs))) roots ["ci-run" "synth-c23"])))
     (is (nil? (run/count-refusal {:id :x :count nil :select ["*.c"]} ["a.c"])))))
 
 (deftest aot-interpreted-side-needs-its-run
