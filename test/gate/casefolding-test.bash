@@ -36,14 +36,15 @@ cat > "$t/unit.ae" <<'EOF'
 EOF
 o=$(CF_ROOT=$root ARBACE_PATH=$root "$exe" "$t/unit.ae" 2>&1)
 # foldingToLong as Java computes it: the second mapping at bit 16, the third at 32, the mappings' count at bit 48
-echo "$o" | grep -qx 'long1 0x0000000000061' && ok "foldingToLong: one mapping is the mapping" || no "long1: $o"
-echo "$o" | grep -qx 'long3 0x2000000730073' && ok "foldingToLong: two mappings, the count in bits 48" || no "long3: $o"
-echo "$o" | grep -qx 'long4 0x3030103b91f00' && ok "foldingToLong: three mappings at shifts 16 and 32, the count 3" || no "long4: $o"
-echo "$o" | grep -qx 'longsupp 0x0000000010428' && ok "foldingToLong: a supplementary code point keeps its first mapping alone" || no "longsupp: $o"
-echo "$o" | grep -qx 'kept-sharp true' && ok "regex part: 1E9E -> 00DF kept (00DF's simple uppercase is not 1E9E)" || no "kept-sharp: $o"
-echo "$o" | grep -qx 'dropped-a true' && ok "regex part: 0041 -> 0061 dropped (0061 maps back to 0041)" || no "dropped-a: $o"
-echo "$o" | grep -qx 'kept-fab true' && ok "regex part: 00C5 -> 0061 kept" || no "kept-fab: $o"
-echo "$o" | grep -qx 'cps true' && ok "the [CF] array's layout" || no "cps: $o"
+# (here-strings, not `echo | grep -qx`: grep -q's early exit is safe under pipefail only while the output is one write)
+grep -qx 'long1 0x0000000000061' <<< "$o" && ok "foldingToLong: one mapping is the mapping" || no "long1: $o"
+grep -qx 'long3 0x2000000730073' <<< "$o" && ok "foldingToLong: two mappings, the count in bits 48" || no "long3: $o"
+grep -qx 'long4 0x3030103b91f00' <<< "$o" && ok "foldingToLong: three mappings at shifts 16 and 32, the count 3" || no "long4: $o"
+grep -qx 'longsupp 0x0000000010428' <<< "$o" && ok "foldingToLong: a supplementary code point keeps its first mapping alone" || no "longsupp: $o"
+grep -qx 'kept-sharp true' <<< "$o" && ok "regex part: 1E9E -> 00DF kept (00DF's simple uppercase is not 1E9E)" || no "kept-sharp: $o"
+grep -qx 'dropped-a true' <<< "$o" && ok "regex part: 0041 -> 0061 dropped (0061 maps back to 0041)" || no "dropped-a: $o"
+grep -qx 'kept-fab true' <<< "$o" && ok "regex part: 00C5 -> 0061 kept" || no "kept-fab: $o"
+grep -qx 'cps true' <<< "$o" && ok "the [CF] array's layout" || no "cps: $o"
 
 # 2. the recorded copy from the pinned UCD 16.0.0, and the control (Unicode 17's mappings)
 main=$(git -C "$root" worktree list --porcelain | sed -n '1s/^worktree //p')

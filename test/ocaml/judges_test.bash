@@ -183,7 +183,7 @@ out=$(cd "$root" && OI_PINS_ATTESTED=$W/pins.tampered bin/oi suite divergences 2
 h=$(head -1 "$root/test/ocaml/pins-attested.tsv")
 case $h in '# attested '*', keys of the runs: '*) ;; *) echo "FAIL pins-attested.tsv has no header with the commit and the runs' keys"; bad=1 ;; esac
 for lv in $(awk -F'\t' '$0 !~ /^#/ { print $1 }' "$root/test/ocaml/pins-attested.tsv" | sort -u); do
-  printf '%s\n' "$h" | grep -q " $lv-\(program\|suite\)=[0-9a-f]\{12\}" || { echo "FAIL pins-attested.tsv's header names no key of a $lv run, and the file has $lv rows"; bad=1; }
+  grep -q " $lv-\(program\|suite\)=[0-9a-f]\{12\}" <<< "$h" || { echo "FAIL pins-attested.tsv's header names no key of a $lv run, and the file has $lv rows"; bad=1; }
 done
 # --attest takes only rows of a run whose key file is the current key (re-review 072's finding 1: the runs are fabricated here, in $W, with a fake current
 # key: the case reads nothing of .tmp, so a fresh checkout runs it): current runs are attested and equal the committed rows, a stale one is skipped,

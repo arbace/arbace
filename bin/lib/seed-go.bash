@@ -405,7 +405,7 @@ seed_go_build() {
 # release tag replaced by SHA's, else the default places (the Mac's mirror, the release of arbace/arbace, of arbace-2026)
 seed_go_url_write() {
   local sha=$1 f=$2 old
-  if [ -f "$f" ] && old=$(seed_go_places "$f" | grep -o '[0-9a-f]\{64\}' | head -1) && [ -n "$old" ]; then
+  if [ -f "$f" ] && old=$(seed_go_places "$f" | grep -o '[0-9a-f]\{64\}' | sed -n 1p) && [ -n "$old" ]; then
     sed -e "s/$old/$sha/g" -e "s|/seed-${old:0:8}/|/seed-${sha:0:8}/|g" "$f" > "$f.new" && mv "$f.new" "$f"; return
   fi
   cat > "$f" <<EOT

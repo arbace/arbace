@@ -116,9 +116,9 @@ page_mutate() {
   local kind=$1 dir=$2 f
   case $kind in
     ts) # the slider's const (page.edn's :const) is not the control's: its values are the slider's
-        local own; own=$(sed -n 's/.*:const *"\([^"]*\)".*/\1/p' "$dir/page.edn" | head -1)
+        local own; own=$(sed -n 's/.*:const *"\([^"]*\)".*/\1/p' "$dir/page.edn" | sed -n 1p)
         for f in $(cd "$dir" && find . -name '*.ts' ! -name '*.d.ts' | LC_ALL=C sort); do
-          if grep -E '^(export )?const [A-Za-z_$][A-Za-z0-9_$]* *(: *number *)?= *[0-9]+;' "$dir/$f" | grep -qvE "const ${own:-^} "; then
+          if [ "$(grep -E '^(export )?const [A-Za-z_$][A-Za-z0-9_$]* *(: *number *)?= *[0-9]+;' "$dir/$f" | grep -cvE "const ${own:-^} ")" != 0 ]; then
             awk -v own="${own:-^}" 'done != 1 && $0 !~ ("const " own " ") && match($0, /^(export )?const [A-Za-z_$][A-Za-z0-9_$]* *(: *number *)?= *[0-9]+;/) {
                    s = substr($0, RSTART, RLENGTH); if (match(s, /[0-9]+;$/)) {
                      n = substr(s, RSTART, RLENGTH - 1); print "ts: " FILENAME ": " substr(s, 1, RSTART - 1) n " -> " n + 1 > "/dev/stderr"
@@ -126,7 +126,7 @@ page_mutate() {
             mv "$dir/$f.new" "$dir/$f"; sed "s|$dir/||" "$dir.what"; return 0
           fi
         done ;;
-    wgsl) f=$(cd "$dir" && find . -name '*.wgsl' | LC_ALL=C sort | head -1)
+    wgsl) f=$(cd "$dir" && find . -name '*.wgsl' | LC_ALL=C sort | sed -n 1p)
           if [ -n "$f" ]; then
             awk 'done != 1 && match($0, /[0-9]/) { d = substr($0, RSTART, 1); e = (d + 1) % 10
                    print "wgsl: " FILENAME ": line " NR ": " d " -> " e > "/dev/stderr"
@@ -181,7 +181,7 @@ page_check_app() {
                 <(sed -n 's/.*:path "\([^"]*\)".*:sha256 "\([^"]*\)".*/\1 \2/p' "$ctl/out/manifest.edn") | grep -c '^>') files changed)"; fi
   done
   # JS7.6: a .wgsl file the grammar rejects (its first file with a stray '@' at its end) stops the build with the parser's message
-  f=$(cd "$dir" && find . -name '*.wgsl' | LC_ALL=C sort | head -1)
+  f=$(cd "$dir" && find . -name '*.wgsl' | LC_ALL=C sort | sed -n 1p)
   if [ -n "$f" ]; then
     ctl=$w/control-wgsl-reject; mkdir -p "$ctl"; cp -r "$dir" "$ctl/$name"; printf '@\n' >> "$ctl/$name/$f"
     if page_build "$ctl/$name" "$ctl/out" "$ctl/work" > "$ctl.log" 2>&1; then bad "control wgsl-reject (${f#./}): the build did not stop"

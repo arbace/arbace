@@ -371,10 +371,10 @@ jscorp_npm_entry() {
   d=$(jscorp_npm_dir "$1") || return 1
   pj=$d/package.json
   # package.json's top-level fields, each on its own line at two spaces' indent (as the four packages write them)
-  m=$(sed -n 's/^  "module": *"\([^"]*\)".*/\1/p' "$pj" | head -1)
+  m=$(sed -n 's/^  "module": *"\([^"]*\)".*/\1/p' "$pj" | sed -n 1p)
   if [ -n "$m" ]; then echo "$m esm"; return 0; fi
-  m=$(sed -n 's/^  "main": *"\([^"]*\)".*/\1/p' "$pj" | head -1)
-  t=$(sed -n 's/^  "type": *"\([^"]*\)".*/\1/p' "$pj" | head -1)
+  m=$(sed -n 's/^  "main": *"\([^"]*\)".*/\1/p' "$pj" | sed -n 1p)
+  t=$(sed -n 's/^  "type": *"\([^"]*\)".*/\1/p' "$pj" | sed -n 1p)
   [ -n "$m" ] || { jscorp_die "npm-$1: $pj names no module and no main"; return 1; }
   if [ "$t" = module ]; then echo "$m esm"; else echo "$m cjs"; fi
 }

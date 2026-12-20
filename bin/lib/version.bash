@@ -151,7 +151,7 @@ arbace_version() {
       # a version map given (bin/seed --verify: the seed's own, so that a clone with other tags prints the
       # same seed; queue 037, finding 1, CS255 (a)): honoured only for this commit, clean, of this runtime
       local want="{:describe \"[^\"]*\" :commit \"$c\" :dirty false :runtime \"$(arbace_runtime_key "$r")\"}"
-      if [ "$dirty" = true ] || ! printf '%s\n' "$ARBACE_VERSION" | grep -qx -- "$want"; then
+      if [ "$dirty" = true ] || ! grep -qx -- "$want" <<< "$ARBACE_VERSION"; then
         echo "arbace_version: ARBACE_VERSION $ARBACE_VERSION is not a version map of $r (commit $c, dirty $dirty, its runtime key)" >&2
         return 1
       fi
