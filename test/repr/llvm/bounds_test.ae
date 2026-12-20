@@ -15,6 +15,10 @@
     texts the expected ones, and at 1,000 and 2,000 those of the recursive printer kept here (the evaluated recursive
     printer overflows from about 20,000; stage 0's compiled one dies of Go's stack overflow at 100,000 for the constant
     expression and 1,000,000 for metadata, and took 28 s for the tuple at 100,000).
+  - The summary printer (after-tag 187, queue 860): sum-str of hand forms printed as the recursive printer printed them
+    (its texts at 83e62fac3, refusals included, in its order); a summary value 100,000 deep (a key's tuple of a bare
+    tuple, by turns) printed within 10 s, its text the expected one, and at 1,000 and 2,000 that of the recursive printer
+    kept here (which overflows the evaluated stack before 100,000).
   - The balance (842's review, M1): under the bound of 50, each kind 200 times side by side at one or two levels
     reads (a struct of 200 fields, 200 constant getelementptrs in an array, 200 metadata lines, 200 summary lines): a
     level not given back adds up past the bound.
@@ -39,7 +43,8 @@
   - The negative controls, each by the same judge: the bound lifted, the 50-deep modules read (the refusal's judge fails); the
     recursive printer (the base's, kept here) on the 200,000-deep type (the printer's judge fails); the whole text lexed
     first, as the base's lexer did, the 100,000-deep type (the lexer's judge fails); the recursive value and metadata
-    printers (the base's, kept here) on the 100,000-deep constant expression and tuple (the printers' judge fails).
+    printers (the base's, kept here) on the 100,000-deep constant expression and tuple (the printers' judge fails); the
+    recursive summary printer on the 100,000-deep summary value.
   Run: test/repr/llvm/bounds-test.bash."
   (:require [arbace.repr.llvm.read :as rd]
             [arbace.repr.llvm.print :as pr]
@@ -150,13 +155,30 @@
     (and (seq? m) (= '!DIFoo (first m))) (str "!DIFoo(scope: " (recursive-md-str (nth m 2)) ")")
     :else (throw (ex-info "not metadata of the control" {}))))
 
+(defn- recursive-sum-str
+  "The base's sum-str (print.ae at 83e62fac3), recursive: the summary printer's control."
+  ^String [v]
+  (letfn [(items [xs] (loop [xs (seq xs) out []]
+                        (cond
+                          (empty? xs) out
+                          (keyword? (first xs)) (recur (nnext xs) (conj out (str (name (first xs)) ": " (recursive-sum-str (second xs)))))
+                          :else (recur (next xs) (conj out (recursive-sum-str (first xs)))))))]
+    (cond
+      (vector? v) (str "(" (str/join ", " (items v)) ")")
+      (and (seq? v) (= (first v) 'summary)) (str (when-let [f (nth v 2 nil)] (str (name f) " ")) "^" (second v))
+      (and (seq? v) (= (first v) 'range)) (str "[" (str/join ", " (items (rest v))) "]")
+      (integer? v) (str v)
+      (symbol? v) (name v)
+      :else (throw (ex-info "not a summary value of the control" {})))))
+
 (def ^:private deep-forms
   "KIND -> [the printer's name, (fn [n] [a form KIND n deep, its text])]."
   {"constant expression" ['value-str (fn [n] [(reduce (fn [v _] (list 'addrspacecast 'ptr v 'ptr)) 'g/h (range n))
                                                (str (rep "addrspacecast (ptr " n) "@h" (rep " to ptr)" n))])]
    "metadata tuple" ['md-str (fn [n] [(reduce (fn [x _] (list '! [x])) '(! "x") (range n)) (str (rep "!{" n) "!\"x\"" (rep "}" n))])]
    "specialized node's field" ['md-str (fn [n] [(reduce (fn [x _] (list '!DIFoo :scope x)) 'null (range n))
-                                                (str (rep "!DIFoo(scope: " n) "null" (rep ")" n))])]})
+                                                (str (rep "!DIFoo(scope: " n) "null" (rep ")" n))])]
+   "summary value" ['sum-str (fn [n] [(reduce (fn [x _] [:k [x]]) 1 (range (quot n 2))) (str (rep "(k: (" (quot n 2)) "1" (rep "))" (quot n 2)))])]})
 
 (defn- prints-within?
   "The value and metadata printers' judge: `f` prints `x` within `secs` seconds, its text `want`."
@@ -225,6 +247,25 @@
     [:v (blockaddress (bogus)) "THROW llvm print: value: (bogus)"]
     [:v (addrspacecast ptr (bogus 1) :k) "THROW llvm print: value: (bogus 1)"]
     [:m (!DILocation :line (bogus) 5 2) "THROW llvm print: metadata: (bogus)"]])
+
+(def ^:private sum-cases
+  "sum-str of hand forms: the form and the text the recursive printer gave at 83e62fac3 (THROW and its message: its
+  refusal, the first it met: a key's value and a bare value deferred alike)."
+  '[[1 "1"] [-5 "-5"] ["a\"b\\c" "\"a\\22b\\\\c\""] ["" "\"\""] [foo "foo"] [(summary 3) "^3"]
+    [(summary 3 :readonly) "readonly ^3"] [(summary 3 writeonly) "writeonly ^3"] [(summary) "^"] [(summary 1 nil) "^1"]
+    [(range 0 8) "[0, 8]"] [(range) "[]"] [(range :a 1) "[a: 1]"] [[] "()"] [[1] "(1)"]
+    [[:name "f" :summaries [[1]]] "(name: \"f\", summaries: ((1)))"]
+    [[:a [:b [:c (range 1 2)]] :d (summary 9 :readonly)] "(a: (b: (c: [1, 2])), d: readonly ^9)"]
+    [[[] [[]]] "((), (()))"] [[:k "x" 7 sym] "(k: \"x\", 7, sym)"]
+    [nil "THROW llvm print: summary value: nil"] [[nil] "THROW llvm print: summary value: nil"]
+    [[1 (bogus)] "THROW llvm print: summary value: (bogus)"]
+    [[(bogus 1) :k (bogus 2)] "THROW llvm print: summary value: (bogus 1)"]
+    [[:k (bogus 1) (bogus 2)] "THROW llvm print: summary value: (bogus 1)"]
+    [(range (bogus 1) [:k (bogus 2)]) "THROW llvm print: summary value: (bogus 1)"]
+    [[:k] "THROW llvm print: summary value: nil"] [[:a :b] "THROW llvm print: summary value: :b"]
+    [{:a 1} "THROW llvm print: summary value: {:a 1}"] [[1.5] "THROW llvm print: summary value: 1.5"]
+    [[:k [1 :j]] "THROW llvm print: summary value: nil"] [[[[[(bogus 4)]] (bogus 5)]] "THROW llvm print: summary value: (bogus 4)"]
+    [(range [:a] (bogus 6)) "THROW llvm print: summary value: nil"] [true "THROW llvm print: summary value: true"]])
 
 (def ^:private cases
   "Every case of type-str: the form and the text the recursive printer gave at e7ee0d0b3."
@@ -315,9 +356,12 @@
       (let [f ({:v pr/value-str :t pr/typed-str :m pr/md-str} k)
             got (try (f x) (catch Exception e (str "THROW " (.getMessage e))))]
         (check (= got want) (str ({:v "value-str " :t "typed-str " :m "md-str "} k) (pr-str x) " => " got))))
+    (doseq [[x want] sum-cases]
+      (let [got (try (#'pr/sum-str x) (catch Exception e (str "THROW " (.getMessage e))))]
+        (check (= got want) (str "sum-str " (pr-str x) " => " got))))
     (doseq [[what [fname mk]] (sort deep-forms)]
-      (let [f ({'value-str pr/value-str 'md-str pr/md-str} fname)
-            rf ({'value-str recursive-value-str 'md-str recursive-md-str} fname)]
+      (let [f ({'value-str pr/value-str 'md-str pr/md-str 'sum-str #'pr/sum-str} fname)
+            rf ({'value-str recursive-value-str 'md-str recursive-md-str 'sum-str recursive-sum-str} fname)]
         (doseq [n [1000 2000]]
           (let [[x want] (mk n)]
             (check (and (= want (rf x)) (prints-within? f x want 10)) (str fname ", a " what " " n " deep: the recursive printer's text"))))

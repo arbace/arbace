@@ -241,9 +241,8 @@ equal, no judge differs and one judge is `same`.
   - `read-tokens` reads from a cursor `lex` gave, `tokens-lexed` tells how far it lexed (bounds-test's judge).
 - **A refusal ends the reading.** In mode :full's partial reading, the refusal ends the reading as an LLParser error does.
   The level is not given back on a throw.
-- **Not bounded.** The walkers over forms (the verifier, mode :full, the mutator) and the summary printer (`sum-str`) still
-  recurse. On forms the reader gives they stay within its 1,000 levels; forms another tool builds deeper reach the
-  evaluator's or Go's stack. The printers of values and metadata no longer recurse (below).
+- **Not bounded.** The walkers over forms (the verifier, mode :full, the mutator) still recurse. On forms the reader gives they stay within its 1,000 levels; forms another tool builds deeper reach the
+  evaluator's or Go's stack. The printers of values, metadata and summary values no longer recurse (below).
 
 **The type printer.** `arbace.repr.llvm.print/type-str` builds the text once, in one StringBuilder from a work list, with
 no recursion, so its time is linear in the type's size.
@@ -268,6 +267,12 @@ any depth.
   (80,000, their refusals compared);
   the nested forms at 1,000 and 2,000 levels, and the tuple at 100,000 against stage 0's compiled base.
 - `(fp X)` and `(int X)` at the top give X itself, as before.
+- **The summary printer (after-tag 187, queue 860).** `sum-str` prints a summary value from the same work list (a job
+  `:sum`): a tuple's items, a key's name before its value, a range's. The recursive printer it replaces overflowed the
+  evaluated stack before 100,000 levels; now a summary value 100,000 deep prints in under a second, evaluated. Its texts
+  are the base's byte for byte, each part in the base's order: the hand forms of the test; the 127 summary values and
+  print-module of the 48 modules read of the 52 llvm/test files with a summary entry; and 20,000 random summary forms to
+  depth 7 with malformed parts (2,137 of them refused, each refusal the base's, its class and message).
 
 **The checks.** test/repr/llvm/bounds-test.bash (test/repr/llvm/bounds_test.ae), run by controls-test.bash in the
 llvm-essential step:
@@ -295,8 +300,11 @@ llvm-essential step:
   malformed key, each refused as the base refused it, 853's review F2); a constant expression, a metadata
   tuple and a specialized node's field 100,000 deep printed within 10 s, their texts the expected ones, and at 1,000 and
   2,000 those of the recursive printer kept in the test; typed-str of the constant expression at 100,000;
-- its ten controls, the bound lifted for each kind, the whole text lexed first (a type, a summary) and the recursive
-  printers (a type, a constant expression, a tuple, a field), each failing.
+- sum-str's cases (33 hand forms, 14 of them refusals: a key's value and a bare value each refused in the base's order)
+  and a summary value 100,000 deep (a key's tuple of a bare tuple, by turns) printed within 10 s, its text the expected
+  one, and at 1,000 and 2,000 that of the recursive printer kept in the test;
+- its eleven controls, the bound lifted for each kind, the whole text lexed first (a type, a summary) and the recursive
+  printers (a type, a constant expression, a tuple, a field, a summary value), each failing.
 
 ### 6.1 Mode `:full` (LLS18 (a), LL8)
 

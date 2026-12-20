@@ -121,11 +121,12 @@
   (str/join "" (map #(if (seq? %) (str (name (first %)) "(" (second %) ") ") (str (name %) " ")) fl)))
 
 ;; value-str, typed-str and md-str (with a specialized node's fields) print from one work list into one StringBuilder
-;; (after-tag 155, queue 853), as type-str does: no recursion, so forms nested deeper than the reader's bound (c2r's, a
+;; (after-tag 155, queue 853), and the summary values with them (after-tag 187, queue 860), as type-str does: no recursion, so forms nested deeper than the reader's bound (c2r's, a
 ;; lowering's, an emitter's) print, and the text is the recursive printer's, each part in its order (a malformed form's
 ;; refusal the first one the recursive printer met).
 (deftype ^:private Job [k x])   ; a value (:value), a typed pair (:typed), metadata (:md), a field's value (:field), a
-                                ; type (:type), a value at (nth form i) (:nth, x [form i]) or a key's name (:name)
+                                ; type (:type), a value at (nth form i) (:nth, x [form i]), a key's name (:name) or a
+                                ; summary value (:sum)
 
 (defn- joined
   "The parts of `items` (each a part or a vector of parts) in order, `sep` between them."
@@ -219,6 +220,28 @@
     (seq? v) [(Job. :md v)]
     :else (fail "a field's value" v)))
 
+(defn- sum-items
+  "A summary tuple's items in order: key: value (a part and a job) or a bare value (a job) each."
+  [xs]
+  (loop [xs (seq xs) out []]
+    (cond
+      (empty? xs) out
+      (keyword? (first xs)) (recur (nnext xs) (conj out [(str (name (first xs)) ": ") (Job. :sum (second xs))]))
+      :else (recur (next xs) (conj out (Job. :sum (first xs)))))))
+
+(defn- sum-parts
+  "A summary value's text, or its parts in order: a vector is a tuple (key: value or a bare value each), (summary N) ^N,
+  (range a b) [a, b]."
+  [v]
+  (cond
+    (vector? v) (concat ["("] (joined (sum-items v) ", ") [")"])
+    (and (seq? v) (= (first v) 'summary)) (str (when-let [f (nth v 2 nil)] (str (name f) " ")) "^" (second v))
+    (and (seq? v) (= (first v) 'range)) (concat ["["] (joined (sum-items (rest v)) ", ") ["]"])
+    (string? v) (qstr v)
+    (integer? v) (str v)
+    (symbol? v) (name v)
+    :else (fail "summary value" v)))
+
 (defn- print-parts
   "The text of `parts` (strings and jobs) in order: one StringBuilder, a stack of the parts still to print."
   ^String [parts]
@@ -237,7 +260,8 @@
                      :field (field-parts y)
                      :type (type-str y)
                      :nth (let [[f i] y] [(Job. :value (nth f i))])
-                     :name (name y))]
+                     :name (name y)
+                     :sum (sum-parts y))]
             (if (string? ps) (.append sb ^String ps) (push! ps)))
           (.append sb ^String x))))
     (str sb)))
@@ -387,21 +411,9 @@
 ;; Module summaries
 
 (defn- sum-str
-  "A summary value's text: a vector is a tuple (key: value or a bare value each), (summary N) ^N, (range a b) [a, b]."
+  "A summary value's text (sum-parts, from the work list: no recursion)."
   ^String [v]
-  (letfn [(items [xs] (loop [xs (seq xs) out []]
-                        (cond
-                          (empty? xs) out
-                          (keyword? (first xs)) (recur (nnext xs) (conj out (str (name (first xs)) ": " (sum-str (second xs)))))
-                          :else (recur (next xs) (conj out (sum-str (first xs)))))))]
-    (cond
-      (vector? v) (str "(" (str/join ", " (items v)) ")")
-      (and (seq? v) (= (first v) 'summary)) (str (when-let [f (nth v 2 nil)] (str (name f) " ")) "^" (second v))
-      (and (seq? v) (= (first v) 'range)) (str "[" (str/join ", " (items (rest v))) "]")
-      (string? v) (qstr v)
-      (integer? v) (str v)
-      (symbol? v) (name v)
-      :else (fail "summary value" v))))
+  (print-parts [(Job. :sum v)]))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Top level
