@@ -251,9 +251,16 @@
 (defn- lines-eq? [ol cl]
   (and (= (count ol) (count cl)) (every? true? (map line-eq? ol cl))))
 
+(defn- no-text?
+  "No line of a tree's or lines' text, or no file: a whole one has at least the crate's and its spans'"
+  [ls]
+  (every? str/blank? ls))
+
 (defn compare-file
   "The tree level of one file: {:status :ok} or {:level :tree|:lines :status ...}; without
-  lines (the pretty layout's, which has its own), the trees alone"
+  lines (the pretty layout's, which has its own), the trees alone. A tree or lines with no text is no
+  reading (a process that died as it wrote them) and equal to nothing, the other side's included:
+  :original-empty, :printed-empty (861's review, F1)"
   [orig-tree cand-tree orig-lines cand-lines & [no-lines]]
   (let [ot (some-> (read-lines-file orig-tree) vec)
         ct (some-> (read-lines-file cand-tree) vec)
@@ -264,8 +271,12 @@
       (str/starts-with? (or (first ot) "") "rsdump/error") {:level :tree :status :original-fails-to-parse :detail (first ot)}
       (nil? ct) {:level :tree :status :not-printed}
       (str/starts-with? (or (first ct) "") "rsdump/error") {:level :tree :status :printed-fails-to-parse :detail (first ct)}
+      (no-text? ot) {:level :tree :status :original-empty}
+      (no-text? ct) {:level :tree :status :printed-empty}
       (not= ot ct) (let [[i a b] (first-line-diff ot ct)]
                      {:level :tree :status :differs :at i :detail (context-of ot i) :cand (context-of ct i)})
+      (and (not no-lines) (no-text? ol)) {:level :lines :status :original-empty}
+      (and (not no-lines) (no-text? cl)) {:level :lines :status :printed-empty}
       (not (lines-eq? ol cl)) (let [[i a b] (first-line-diff ol cl)
                          n (count (filter (fn [[x y]] (not (line-eq? x y))) (map vector ol cl)))]
                      {:level :lines :status :differs :at i :orig a :cand b :count n})
@@ -581,7 +592,8 @@
 
 (defn compare-crate
   "The interface level of one crate: ORIG/C/C.json against CAND/C/C.json (rustdoc's logs
-  C.log beside them), spans removed; with C2 (a negative control, GT9) the candidate is crate C2's"
+  C.log beside them), spans removed; with C2 (a negative control, GT9) the candidate is crate C2's.
+  An empty JSON is no interface, equal to nothing (861's review, F1)"
   [orig cand c & [c2]]
   (let [c2 (or c2 c)
         jf (fn [d c] (File. (str d "/" c "/" c ".json")))
@@ -591,6 +603,8 @@
     (cond
       (not (.exists o)) {:status :original-fails :detail (log orig c)}
       (not (.exists k)) {:status :printed-fails :detail (log cand c2)}
+      (zero? (.length o)) {:status :original-empty :detail (log orig c)}
+      (zero? (.length k)) {:status :printed-empty :detail (log cand c2)}
       :else
       (let [a (strip-spans (slurp o))
             b (strip-spans (slurp k))]

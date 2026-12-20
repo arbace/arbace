@@ -52,7 +52,7 @@ CONTROLS
 echo "bounds-test: the memory's 4 cases and 3 controls, $memfail failing"
 # a write that fails (861's review, F1 and F2): under a file-size limit (its signal ignored, so the write gives an error) the verb fails,
 # the output of an earlier run stays as it was and nothing is left beside it: the dump's file refused, one of its side files (the macro
-# arguments' forms, 13 KB, past the limit before the tree's 8 KB)
+# arguments' forms, 13 KB, past the limit before the tree's 8 KB), the tree's text
 awk 'BEGIN { printf "fn s() { m!(a"; for (i = 0; i < 59; i++) printf "+a"; print "); }" }' > "$mem/side.rs"
 limfail=0
 limited() { # VERB LIMIT OUT: the verb on side.rs into OUT, each file it writes at most LIMIT KiB
@@ -77,7 +77,9 @@ done <<'CASES'
 dump 4 edn its file refused, the earlier dump stays
 dump 12 edn a side file refused, the earlier dump stays
 dump 64 edn whole
+tree 1 tree,lines its text refused, the earlier trees stay
+tree 64 tree,lines whole
 CASES
-echo "bounds-test: the failed writes' 2 cases and 1 control, $limfail failing"
+echo "bounds-test: the failed writes' 3 cases and 2 controls, $limfail failing"
 fail=$((fail + memfail + limfail))
 [ "$rc" = 0 ] && [ "$fail" = 0 ]

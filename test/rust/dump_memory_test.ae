@@ -11,6 +11,8 @@
     Crate's :items are [].
   - The trees verb's two texts (write-file-trees) are the expected ones for a hand file, in both formats, an indentation
     past the writer's 4,096-blank piece included.
+  - The round trip's judges do not take two files a dead process left empty for equal (861's review, F1): compare-file
+    refuses an empty tree or empty lines on either side, compare-crate an empty JSON, each by a status of its own.
   - Four jobs dumping one file at once all succeed, and the files a killed job left beside a dump are removed by the next job,
     a living process's are not (861's review, F3). A write that fails is bounds-test.bash's, under a file-size limit.
   Modes, run under `ulimit -v 3 GiB` by bounds-test.bash, the negative controls of its memory cases: forms FILE, the
@@ -20,6 +22,7 @@
   (:require [arbace.repr.rust.parse :as ps]
             [arbace.repr.rust.lex :as lx]
             [arbace.repr.rust.native :as nat]
+            [arbace.repr.rust :as rr]
             [arbace.string :as str])
   (:import [java.io File]))
 
@@ -111,6 +114,25 @@
                                      (str sb)))]
         (check (and (= t (spaces td)) (= l ld) (some #(> (count (re-find #"^ *" %)) 4096) (str/split-lines t)))
                (str "`m!(` nested 1,500 deep: the indented text (" (count t) " characters, past 4,096 blanks a line) is the depths text's"))))
+    ;; the judges against what a dead process leaves (861's review, F1)
+    (in-dir (fn [^File d]
+              (let [file (fn [nm text] (let [f (str d "/" nm)] (.mkdirs (.getParentFile (File. f))) (spit f text) f))
+                    t (file "t" "(Crate :attrs \n [])\n") l (file "l" "1 ModSpans.inner_span\n") e (file "e" "") none (str d "/none")]
+                (doseq [[what args want] [["equal trees and lines" [t t l l] {:status :ok :spans 1}]
+                                          ["equal trees, the lines not asked for" [t t none none true] :ok]
+                                          ["two empty trees" [e e e e] {:level :tree :status :original-empty}]
+                                          ["an empty original tree" [e t l l] {:level :tree :status :original-empty}]
+                                          ["an empty printed tree" [t e l l] {:level :tree :status :printed-empty}]
+                                          ["equal trees, both lines empty" [t t e e] {:level :lines :status :original-empty}]
+                                          ["equal trees, the printed lines missing" [t t l none] {:level :lines :status :printed-empty}]
+                                          ["equal trees, neither lines there" [t t none none] {:level :lines :status :original-empty}]
+                                          ["no original" [none t l l] {:level :tree :status :no-original}]]]
+                  (let [r (try (apply rr/compare-file args) (catch Throwable x {:status (str x)}))]
+                    (check (if (keyword? want) (= want (:status r)) (= want r)) (str "compare-file, " what ": " (pr-str r)))))
+                (file "o/c/c.json" "") (file "k/c/c.json" "") (file "o/d/d.json" "{\"a\":1}") (file "k/d/d.json" "")
+                (doseq [[what c want] [["two empty files" "c" :original-empty] ["an empty printed file" "d" :printed-empty]]]
+                  (let [r (rr/compare-crate (str d "/o") (str d "/k") c)]
+                    (check (= want (:status r)) (str "compare-crate, " what ": " (:status r))))))))
     ;; jobs on one file, and a killed job's leftovers (861's review, F3)
     (in-dir (fn [^File d]
               (let [f (str d "/a.rs") out (str d "/out") o (str out "/" f ".edn")
