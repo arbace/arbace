@@ -1730,7 +1730,10 @@ the same table, so the two paths agree.
     takes only the rows whose class is not `:refused`, and only under the program's id (`arbace.c.runtime/*link-id*`). It
     refuses every other name. Its refusals show in the crops' records, not in the table.
   - **A module that unwinds.** On the direct path, §13.10 still applies. On the composed side, the module is linked with musl
-    alone only when its direct side passed (the fixtures). llvmi's check links such modules through C++'s link
+    alone only when its direct side passed (the fixtures), with the protocol's layer (arbace/cpp/rt/eh.c.ae) as a unit of its
+    own. To C's link that unit is a library's (`:link-layer`): its references to C++'s runtime, which no fixture's run reaches,
+    are not asked, as the direct path asks only the module's. Without that mark the eight eh fixtures and llvm-donothing.ll
+    were refused on the composed side (`_ZSt10unexpectedv`, `__cxa_throw`, ...). llvmi's check links such modules through C++'s link
     (`arbace.cpp.run`), which does not ask yet; nor does Rust's (proposed as an after-tag item).
 
 **The one rule, table and natives:**
@@ -1748,7 +1751,7 @@ the same table, so the two paths agree.
   once a process, by its id.
 - **C's link:** `arbace.c.runtime/check-unresolved` runs on the node program's text after `link-text` (both builders: the
   fragments' link and CI_PREBUILT=0's direct build, so CI_LINK_CHECK=1 compares equal refusals) and after `link-traced` (AOT,
-  cf2g's compile-list). A refusal reads `:link-unresolved`, `the link: N functions that neither the program, musl nor ci's natives
+  cf2g's compile-list), on the references of the program's own units (a unit marked `:link-layer` excepted). A refusal reads `:link-unresolved`, `the link: N functions that neither the program, musl nor ci's natives
   define (NAMES)`. `*link-id*` is bound by arbace.c.run's nodes-list, cf2g's compile-list, arbace.kernel.c's run-list and controls,
   arbace.kernel.flat's units, and the emitter's composed side. Unbound, as with `bin/ci`'s nodes verb, a program has no exception.
 
