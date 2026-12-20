@@ -22,6 +22,11 @@ static int nested(int k) {
   return *({ ({ fn(a); &a; }); }) + ({ ({ a + 1; }); });
 }
 
+/* its value an object's name, read there: 7 is stored after */
+static int kept(int *p) {
+  return *p ? ({ int *h = p; { int z = 1; *h += z; } ({ int *o = h; int v; v = *o; *o = 7; v; }); }) : 3;
+}
+
 struct Node { int v; struct Node *row[2]; };
 struct Hold { struct Node *at; };
 static int through(struct Hold *h) { return (*h->at->row)->v * 10 + h->at->row[1]->row[0]->v; }
@@ -31,6 +36,8 @@ int main(void) {
   printf("%d %d %d %d\n", when(0), when(5), infinite(1.5f, 1e39), nested(6));
   struct Node a = {1, {0, 0}}, b = {2, {&a, 0}}, c = {3, {&b, &b}};
   struct Hold h = {&c};
-  printf("%d\n", through(&h));
+  int k = 4, z = 0;
+  printf("%d %d %d\n", through(&h), kept(&k), kept(&z));
+  printf("%d\n", k);
   return 0;
 }

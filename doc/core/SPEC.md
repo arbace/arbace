@@ -2002,7 +2002,8 @@ width (§14.11's reason); a case label inside a block.
 
 **Refused or changed by those runs**: a constant index past its array's end (20180921-1's `a[7]` of seven, never reached: Go
 refuses it, ci reads the bytes there) is machine by name; a negative 64-bit constant stored in a bit-field is written as one
-(20040709-1 to -3 did not build); a constant that decides nothing in a `&&` or `||` is left out (vet's redundant or).
+(20040709-1 to -3 did not build); a constant that decides nothing in a `&&` or `||` is left out (vet's redundant or); a statement expression that
+ends in an object's name is read there (20001203-2 did not build: the unit gives the place).
 
 **Where ci and gcc part, found beside this** (not changed, `build.ae`'s): an element after a nested designator (`{.hi.x = 1, 9}`)
 goes on at the outer aggregate's next member, where C (6.7.11) goes on inside `hi`.
@@ -2017,7 +2018,7 @@ each run ci's unless said:
 | `cgo-overflow.c` | 2 / 8 | 8 / 8 | `overflow-narrow` |
 | `cgo-vectors.c` | 0 / 13 | 13 / 13 | `vec-lane` |
 | `cgo-block-statics.c` | 2 / 8 | 8 / 8 | `block-static` |
-| `cgo-names.c` | not raised | 9 / 9 | `reserved-head` (the guard's) |
+| `cgo-names.c` | not raised | 10 / 10 | `reserved-head` (the guard's) |
 | `cgo-loops.c` | 2 / 9 | 9 / 9 | `do-continue`, `step-parallel` |
 | `cgo-local-labels.c` | 1 / 4 | 3 / 4 (`outer` by name) | (a mutant below) |
 | `cgo-builtins.c` | 4 / 10, the run wrong | 11 / 11 | `classify-float`, `block-extern` |
@@ -2030,6 +2031,11 @@ prefetch's operands dropped, a comparison's lanes 0 or 1, a lane written in a co
 one on, `float`'s Java range (machine), the loop's condition lost beside a `continue`, a group's first declaration alone (machine),
 a struct's class a union's, `<>` as `!=` beside a NaN, the block's extern a local again, a step's compound assignment read as
 plain. "Machine": the run stays ci's and the fixture's count of plain functions falls.
+
+**Built and run of the 291 programs whose Go changed** (arm64, the pinned Go, `bin/core-kernel cgo --only`): 86, each ci's
+outcome; the first 77 found the arrow chain, the three programs that did not build and the array index, the next 10 the
+statement expression. The other 205 and the mirror's are the corpus record's. 20020529-1's `foo`, plain at 64c03b27c too, holds
+one vet finding: C's own `return d;` after an endless loop (open: a rule leaving it out, or a class).
 
 **The main host's runs** (x86_64, owed, at the merged head): `bin/core-kernel cgo-sample --controls`; `bin/core-kernel cgo --jobs 4
 --record`.
