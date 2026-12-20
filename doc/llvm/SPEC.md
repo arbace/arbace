@@ -205,10 +205,21 @@ equal, no judge differs and one judge is `same`.
     take at most 10 levels: Bitcode/shuffle.ll and MC/MachO/cstexpr-gotpcrel-64.ll are refused at 9. The essential round
     trip (43 modules) and llvmi's essential subset (10) pass at a bound of 16.
   - The alternative is 10,000, which is above the evaluated reader's death.
-- **Refusal by name holds while the tokens fit in memory.** The lexer holds every token of the module before the parse
-  counts a level, about 400 bytes a token. So a 15 MB metadata input (`!{` 5M times) or a 30 MB type input (`[1 x ` 5M
-  times) runs out of memory before the bound: Go's "fatal error: out of memory", rc 2, under `ulimit -v` 8 GiB (842's
-  review, L3). At 1M levels each kind is still refused by name. The lexer's memory is after-tag 158.
+- **The lexer lexes as the parse asks (after-tag 158, queue 853).** The lexer of 842 held every token of the module before
+  the parse counted a level, about 400 bytes a token, so a 15 MB metadata input (`!{` 5M times) or a 30 MB type input
+  (`[1 x ` 5M times) ran out of memory before the bound: Go's "fatal error: out of memory", rc 2, under `ulimit -v` 8 GiB
+  (842's review, L3; the 30 MB type: 56 s, 6.2 GB, evaluated). Now `lex` gives a cursor over the text and `lex-to!` lexes
+  on as the parse asks for a token, 4,096 tokens a batch, into arrays that double (a punctuation's text one shared
+  string). The tokens and their order are one pass's over the whole text: the forms, the refusals and mode :full's spans
+  are the base's (`read-module`, `read-module-items` partial and `token-arrays`, the base's read.ae beside the new one) on
+  42,702 of the 44,893 `.ll` files of llvm-project 23.1.5's llvm/test, every one up to 50 KB and 250 of the 2,441 larger
+  (42,054 read), and the essential round trip is unchanged. The 30 MB type and the 15 MB metadata are refused by name in 0.05 s, 0.6 GB.
+  - One order changes: an exception of the lexer itself (a quoted name's malformed `\XX` escape, which `unescape` does
+    not read) came before any refusal; now it comes when the lexer reaches it, so a refusal more than 4,096 tokens
+    before it comes first.
+  - A summary entry's skip (LLParser's `skipModuleSummaryEntry`) still lexes to its closing parenthesis: a `gv:` tuple
+    5M parentheses deep (10 MB) is refused by name after lexing all of it, in 2.7 GB (the base: 5.8 GB).
+  - `read-tokens` reads from a cursor `lex` gave, `tokens-lexed` tells how far it lexed (bounds-test's judge).
 - **A refusal ends the reading.** In mode :full's partial reading, the refusal ends the reading as an LLParser error does.
   The level is not given back on a throw.
 - **Not bounded.** The printers of values and metadata (`value-str`, `typed-str`, `md-str`) and the walkers over forms
@@ -233,8 +244,11 @@ llvm-essential step:
 - at the default bound, a type 999 deep reads, and one 100,000 deep is refused by name with the process alive;
 - `REPR_LLVM_MAX_NEST`'s values: ten invalid ones refused by name, four valid ones the bound; in the environment, `abc`
   and `0` refused at the load and `20` the bound;
+- the lexer (queue 853): a type 100,000 deep refused by name with under 10,000 of its 400,006 tokens lexed, a type and
+  metadata 5,000,000 deep (30 MB, 15 MB) refused by name, and the forms of the tokens lexed as asked those of all of them
+  lexed first (the side-by-side modules, each kind 40 deep);
 - type-str's cases and a type 200,000 deep printed within 10 s, its text the expected one;
-- its five controls, the bound lifted for each kind and the recursive printer, each failing.
+- its six controls, the bound lifted for each kind, the whole text lexed first and the recursive printer, each failing.
 
 ### 6.1 Mode `:full` (LLS18 (a), LL8)
 

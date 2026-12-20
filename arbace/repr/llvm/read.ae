@@ -38,67 +38,143 @@
 
 (declare unescape)
 
-(deftype Toks [^objects kinds ^objects texts ^ints starts ^ints ends ^String src ^ints pos])
+;; The tokens, lexed as the parse asks for them (after-tag 158, queue 853): the lexer held every token of the text before
+;; the parse began, about 400 B a token, so a module tens of MB deep ran out of memory before the nesting bound saw it (a
+;; 30 MB type, 15 MB of metadata: Go's "fatal error: out of memory" under 8 GiB). The tokens lexed are kept (the parse
+;; looks back and backtracks), in arrays that double, a punctuation's text the table's one string.
+;; bufs: [kinds texts starts ends]; st: [cursor nesting count offset done] (the cursor and the nesting are the parse's:
+;; nest!; count the tokens lexed, offset the text's next character, done 1 once the :eof is in).
+(deftype Toks [^objects bufs ^String src ^ints st ^java.util.regex.Matcher m])
+
+(def ^:private punct-text
+  "A punctuation's text, one string each (group 22's and `...`)."
+  (into {} (map (juxt identity identity) ["=" "," "*" "(" ")" "[" "]" "{" "}" "<" ">" "|" "!" ":" "..."])))
 
 (declare token-arrays)
 
+(defn- add-tok!
+  "One token at the end of `t`'s arrays, doubling them when full."
+  [^Toks t k ^String x ^long s ^long e]
+  (let [^objects b (.bufs t) ^ints st (.st t) i (aget st 2)]
+    (when (= i (alength ^objects (aget b 0)))
+      (let [n (* 2 i)
+            grow (fn [a ^objects na] (System/arraycopy a 0 na 0 i) na)]
+        (aset b 0 (grow (aget b 0) (object-array n)))
+        (aset b 1 (grow (aget b 1) (object-array n)))
+        (let [ns (int-array n) ne (int-array n)]
+          (System/arraycopy (aget b 2) 0 ns 0 i) (System/arraycopy (aget b 3) 0 ne 0 i)
+          (aset b 2 ns) (aset b 3 ne))))
+    (aset ^objects (aget b 0) i k)
+    (aset ^objects (aget b 1) i x)
+    (aset ^ints (aget b 2) i (int s))
+    (aset ^ints (aget b 3) i (int e))
+    (aset st 2 (inc i))
+    nil))
+
+(defn- lex-to!
+  "Lexes `t` on until its token `i` is in, and 4,096 more (a batch: the parse asks a token at a time), or its :eof: the tokens
+  and their order those of one pass over the whole text."
+  [^Toks t ^long i]
+  (let [^ints st (.st t)]
+    (when (and (>= i (aget st 2)) (zero? (aget st 4)))
+      (let [i (max i (+ (aget st 2) 4096))
+            ^String src (.src t) ^java.util.regex.Matcher m (.m t) n (count src)
+            ^objects b (.bufs t)
+            add (fn [k x s e] (add-tok! t k x s e))]
+        (loop []
+          (when (and (>= i (aget st 2)) (zero? (aget st 4)))
+            (let [c (aget st 2)
+                  i0 (long (aget st 3))]
+              (if (or (>= i0 n) (and (pos? c) (#{:bad :nul} (aget ^objects (aget b 0) (dec c)))))
+                (do (add :eof "" n n) (aset st 4 1))
+                (do
+                  (.region m (int i0) (int n))
+                  (if-not (.lookingAt m)
+                    ;; a character LLLexer would refuse: one :bad token to the end, the parser refuses when it reaches it
+                    ;; (LLParser reports the first error in the text's order)
+                    (do (add :bad (subs src (int i0)) i0 n) (aset st 3 (int n)))
+                    (let [e (long (.end m))]
+                      (cond
+                        (.group m 1) nil
+                        (.group m 2) (add :mspec (.group m 2) i0 e)
+                        (.group m 3) (add :dbgrec (.group m 3) i0 e)
+                        (.group m 4) (add :sumid (.group m 4) i0 e)
+                        (and (or (.group m 5) (.group m 8)) (not= "!" (.group m 5)) (str/includes? (unescape (or (.group m 6) (.group m 8))) "\u0000"))
+                        (add :nul "" i0 n)   ; LLLexer: NUL character is not allowed in names
+                        (.group m 5) (add ({"%" :lname "@" :gname "$" :comdat "!" :mstr} (.group m 5)) (if (= (.group m 5) "!") (.group m 6) (unescape (.group m 6))) i0 e)
+                        (.group m 7) (add :cstr (.group m 7) i0 e)
+                        (.group m 8) (add :qlabel (.group m 8) i0 e)
+                        (.group m 9) (add :str (.group m 9) i0 e)
+                        (.group m 10) (add (if (= (.group m 10) "%") :lname :gname) (.group m 11) i0 e)
+                        (.group m 12) (add :comdat (.group m 12) i0 e)
+                        (.group m 13) (add :meta (.group m 13) i0 e)
+                        (.group m 14) (add :attrgrp (.group m 14) i0 e)
+                        (.group m 15) (add :label (.group m 15) i0 e)
+                        (.group m 16) (add :hexfp (.group m 16) i0 e)
+                        (.group m 17) (add :hexint (.group m 17) i0 e)
+                        (.group m 18) (add :float (.group m 18) i0 e)
+                        (.group m 19) (add :int (.group m 19) i0 e)
+                        (.group m 20) (add :word (.group m 20) i0 e)
+                        (.group m 21) (add :punct "..." i0 e)
+                        :else (let [g (.group m 22)] (add :punct (get punct-text g g) i0 e)))
+                      (aset st 3 (int e))))))
+              (recur))))))
+    nil))
+
 (defn lex
-  "The tokens of an IR text."
+  "The tokens of an IR text, lexed as they are asked for (`lex-to!`)."
   ^Toks [^String src]
-  (let [m (re-matcher tok-re src)
-        ks (java.util.ArrayList.) ts (java.util.ArrayList.) ss (java.util.ArrayList.) es (java.util.ArrayList.)
-        add (fn [k t s e] (.add ks k) (.add ts t) (.add ss (int s)) (.add es (int e)))
-        n (count src)]
-    (loop [i (long 0)]
-      (when (and (< i n) (not (#{:bad :nul} (when (pos? (.size ks)) (.get ks (dec (.size ks)))))))
-        (.region m (int i) (int n))
-        (if-not (.lookingAt m)
-          ;; a character LLLexer would refuse: one :bad token to the end, the parser refuses when it reaches it (LLParser
-          ;; reports the first error in the text's order)
-          (do (add :bad (subs src (int i)) i n) (.region m (int n) (int n)))
-          (let [e (long (.end m))]
-            (cond
-              (.group m 1) nil
-              (.group m 2) (add :mspec (.group m 2) i e)
-              (.group m 3) (add :dbgrec (.group m 3) i e)
-              (.group m 4) (add :sumid (.group m 4) i e)
-              (and (or (.group m 5) (.group m 8)) (not= "!" (.group m 5)) (str/includes? (unescape (or (.group m 6) (.group m 8))) "\u0000"))
-              (do (add :nul "" i n) (.region m (int n) (int n)))   ; LLLexer: NUL character is not allowed in names
-              (.group m 5) (add ({"%" :lname "@" :gname "$" :comdat "!" :mstr} (.group m 5)) (if (= (.group m 5) "!") (.group m 6) (unescape (.group m 6))) i e)
-              (.group m 7) (add :cstr (.group m 7) i e)
-              (.group m 8) (add :qlabel (.group m 8) i e)
-              (.group m 9) (add :str (.group m 9) i e)
-              (.group m 10) (add (if (= (.group m 10) "%") :lname :gname) (.group m 11) i e)
-              (.group m 12) (add :comdat (.group m 12) i e)
-              (.group m 13) (add :meta (.group m 13) i e)
-              (.group m 14) (add :attrgrp (.group m 14) i e)
-              (.group m 15) (add :label (.group m 15) i e)
-              (.group m 16) (add :hexfp (.group m 16) i e)
-              (.group m 17) (add :hexint (.group m 17) i e)
-              (.group m 18) (add :float (.group m 18) i e)
-              (.group m 19) (add :int (.group m 19) i e)
-              (.group m 20) (add :word (.group m 20) i e)
-              (.group m 21) (add :punct "..." i e)
-              :else (add :punct (.group m 22) i e))
-            (recur e)))))
-    (add :eof "" n n)
-    ;; pos: the cursor, and the parse's nesting (nest!)
-    (Toks. (.toArray ks) (.toArray ts) (int-array ss) (int-array es) src (int-array 2))))
+  (Toks. (object-array [(object-array 64) (object-array 64) (int-array 64) (int-array 64)]) src (int-array 5) (re-matcher tok-re src)))
+
+(defn tokens-lexed
+  "The number of `t`'s tokens lexed so far (the :eof one of them once in)."
+  ^long [^Toks t]
+  (aget ^ints (.st t) 2))
 
 (defn token-arrays
-  "[kinds starts ends] of `lex`'s tokens, for the namespaces that read them (arbace.repr.llvm.diag) without the Toks class."
+  "[kinds starts ends] of `lex`'s tokens, all of them to the :eof, for the namespaces that read them (arbace.repr.llvm.diag)
+  without the Toks class."
   [^Toks t]
-  [(.kinds t) (.starts t) (.ends t)])
+  (lex-to! t Long/MAX_VALUE)
+  (let [^objects b (.bufs t) n (aget ^ints (.st t) 2)]
+    [(java.util.Arrays/copyOf ^objects (aget b 0) (int n)) (java.util.Arrays/copyOf ^ints (aget b 2) (int n)) (java.util.Arrays/copyOf ^ints (aget b 3) (int n))]))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; The cursor
 
 (def ^:dynamic ^Toks *t* nil)
 
-(defn- p ^long [] (aget ^ints (.pos *t*) 0))
-(defn- kind ([] (aget ^objects (.kinds *t*) (p))) ([^long d] (aget ^objects (.kinds *t*) (min (+ (p) d) (dec (alength ^objects (.kinds *t*)))))))
-(defn- text ^String ([] (aget ^objects (.texts *t*) (p))) ([^long d] (aget ^objects (.texts *t*) (min (+ (p) d) (dec (alength ^objects (.texts *t*)))))))
-(defn- adv! [] (aset ^ints (.pos *t*) 0 (inc (p))) nil)
+(defn- p ^long [] (aget ^ints (.st *t*) 0))
+(defn- tok
+  "The index of the token `d` after the cursor, lexed; past the end the :eof's (the lookahead's clamp)."
+  ^long [^long d]
+  (let [i (+ (p) d)]
+    (lex-to! *t* i)
+    (min i (dec (aget ^ints (.st *t*) 2)))))
+(defn- tok!
+  "The index of the token `d` from the cursor, lexed; outside the tokens the ArrayIndexOutOfBoundsException the arrays of
+  the whole text gave (no clamp: a loop past the :eof ends as it did)."
+  ^long [^long d]
+  (let [i (+ (p) d)]
+    (lex-to! *t* i)
+    (let [n (aget ^ints (.st *t*) 2)]
+      (when-not (and (>= i 0) (< i n)) (aget ^ints (int-array n) i))
+      i)))
+;; each the token lexed already at once (the parse's every step), else `tok`/`tok!` first: lexing on may replace the arrays
+(defn- buf [^long j] (aget ^objects (.bufs *t*) j))
+(defn- kind
+  ([] (let [^Toks t *t* ^ints st (.st t) i (aget st 0)]
+        (if (< i (aget st 2)) (aget ^objects (aget ^objects (.bufs t) 0) i) (let [i (tok! 0)] (aget ^objects (buf 0) i)))))
+  ([^long d] (let [^Toks t *t* ^ints st (.st t) i (+ (aget st 0) d)]
+               (if (< i (aget st 2)) (aget ^objects (aget ^objects (.bufs t) 0) i) (let [i (tok d)] (aget ^objects (buf 0) i))))))
+(defn- text
+  ^String ([] (let [^Toks t *t* ^ints st (.st t) i (aget st 0)]
+                (if (< i (aget st 2)) (aget ^objects (aget ^objects (.bufs t) 1) i) (let [i (tok! 0)] (aget ^objects (buf 1) i)))))
+  ([^long d] (let [^Toks t *t* ^ints st (.st t) i (+ (aget st 0) d)]
+               (if (< i (aget st 2)) (aget ^objects (aget ^objects (.bufs t) 1) i) (let [i (tok d)] (aget ^objects (buf 1) i))))))
+(defn- start-at ^long [^long d] (let [i (tok d)] (aget ^ints (buf 2) i)))
+(defn- tok-start ^long [] (let [i (tok! 0)] (aget ^ints (buf 2) i)))
+(defn- adv! [] (aset ^ints (.st *t*) 0 (inc (p))) nil)
 
 ;; Mode :full's item spans (arbace.repr.llvm.full): when bound, each item's [start end] offsets in the text's order (a
 ;; top-level form, or a definition's header up to `{`, its labels, instructions, debug records, use-list orders and `}`).
@@ -112,8 +188,7 @@
 (def ^:dynamic *pending* nil)   ; when bound (a volatile), an LLParser error inside a function body ends the reading there
 (def ^:dynamic ^"[J" *top* nil)
 
-(defn- tok-start ^long [] (aget ^ints (.starts *t*) (p)))
-(defn- item! [^long s] (when *items* (.add *items* [s (long (aget ^ints (.ends *t*) (dec (p))))])) nil)
+(defn- item! [^long s] (when *items* (let [i (tok! -1)] (.add *items* [s (long (aget ^ints (buf 3) i))]))) nil)
 
 (defn- line-of ^long [^long off]
   (let [^String s (.src *t*)]
@@ -125,13 +200,13 @@
   ([msg] (refuse :parse msg))
   ([cls msg]
    (bad-token!)
-   (throw (ex-info (str "llvm: line " (line-of (aget ^ints (.starts *t*) (p))) ": " msg " (at " (pr-str (text)) ")")
-                   {:llvm/refused cls :llvm/offset (aget ^ints (.starts *t*) (p))}))))
+   (throw (ex-info (str "llvm: line " (line-of (tok-start)) ": " msg " (at " (pr-str (text)) ")")
+                   {:llvm/refused cls :llvm/offset (tok-start)}))))
 
 (defn- llerr
   "LLParser's error at the offset `off` (the cursor's token by default): its message in LLVM's words, the reader's
   refusal (verify prints it as opt does: arbace.repr.llvm.verify/verify-file)."
-  ([msg] (llerr msg (aget ^ints (.starts *t*) (p))))
+  ([msg] (llerr msg (tok-start)))
   ([msg off]
    (bad-token!)
    (throw (ex-info (str "llvm: line " (line-of off) ": " msg) {:llvm/refused :llparser :llvm/message msg :llvm/offset off}))))
@@ -140,11 +215,11 @@
   "At a character LLLexer refuses (the :bad token): its error. `/*` without `*/` is LLLexer's unterminated comment."
   []
   (when (= (kind) :nul)
-    (let [off (aget ^ints (.starts *t*) (p))]
+    (let [off (tok-start)]
       (throw (ex-info (str "llvm: line " (line-of off) ": NUL character is not allowed in names")
                       {:llvm/refused :llparser :llvm/message "NUL character is not allowed in names" :llvm/offset off}))))
   (when (= (kind) :bad)
-    (let [off (aget ^ints (.starts *t*) (p))]
+    (let [off (tok-start)]
       (throw (if (str/starts-with? (text) "/*")
                (ex-info (str "llvm: line " (line-of off) ": unterminated comment") {:llvm/refused :llparser :llvm/message "unterminated comment" :llvm/offset off})
                (ex-info (str "llvm: unexpected character " (pr-str (subs (text) 0 1)) " at offset " off) {:llvm/refused :lex :llvm/offset off}))))))
@@ -170,13 +245,13 @@
 (defn- nest!
   "One level deeper (the cursor's slot 1): past *max-nest*, the refusal :nest."
   []
-  (let [^ints a (.pos *t*) d (inc (aget a 1))]
+  (let [^ints a (.st *t*) d (inc (aget a 1))]
     (when (> d (long *max-nest*))
       (refuse :nest (str "the parse nests beyond MAX-NEST (" *max-nest* ")")))
     (aset a 1 d)
     nil))
 
-(defn- unnest! [] (let [^ints a (.pos *t*)] (aset a 1 (dec (aget a 1)))) nil)
+(defn- unnest! [] (let [^ints a (.st *t*)] (aset a 1 (dec (aget a 1)))) nil)
 
 (defmacro ^:private nested
   "body one level deeper (nest!); a refusal inside it ends the reading, so the level is not given back on a throw."
@@ -267,7 +342,7 @@
   (expect! "addrspace") (expect! "(")
   (when-not (#{:str :int} (kind)) (llerr "expected integer or string constant"))
   (when (and (= (kind) :int) (>= (bigint (text)) 16777216)) (llerr "invalid address space, must be a 24-bit integer"))
-  (let [off (aget ^ints (.starts *t*) (p))
+  (let [off (tok-start)
         n (if (= (kind) :str) (take-str!) (take-num!))]
     (when (and (string? n) *dl* (not (#{"A" "G" "P"} n)) (not (dl-named-as? @*dl* n)))
       (llerr (str "invalid symbolic addrspace '" n "'") off))
@@ -386,13 +461,13 @@
   "The text between ( and its ), the cursor after the )."
   ^String []
   (expect! "(")
-  (let [s0 (aget ^ints (.starts *t*) (p))]
+  (let [s0 (tok-start)]
     (loop [depth 1]
       (cond
         (= (kind) :eof) (refuse "unbalanced (")
         (punct? "(") (do (adv!) (recur (inc depth)))
         (punct? ")") (if (= depth 1)
-                       (let [e (aget ^ints (.starts *t*) (p))] (adv!) (subs (.src *t*) (int s0) (int e)))
+                       (let [e (tok-start)] (adv!) (subs (.src *t*) (int s0) (int e)))
                        (do (adv!) (recur (dec depth))))
         :else (do (adv!) (recur depth))))))
 
@@ -419,7 +494,7 @@
           (punct? ")") nil
           (punct? ",") (do (adv!) (recur ret? true nothing))
           :else (llerr "expected ',' or ')'"))))
-    (aset ^ints (.pos *t*) 0 (int p0))))
+    (aset ^ints (.st *t*) 0 (int p0))))
 
 (defn- check-initializes!
   "LLParser::parseInitializesAttr's errors over the tokens after `initializes` (LL6), the cursor left where it was: `(`, then
@@ -436,7 +511,7 @@
         (tok! ")" "expected ')'"))
       (when (punct? ",") (adv!) (recur)))
     (tok! ")" "expected ')'")
-    (aset ^ints (.pos *t*) 0 (int p0))))
+    (aset ^ints (.st *t*) 0 (int p0))))
 
 (defn- check-memory!
   "LLParser::parseMemoryAttr's errors over the tokens after `memory` (queue 335), the cursor left where it was: `(`, then
@@ -465,7 +540,7 @@
           (punct? ")") nil
           (punct? ",") (do (adv!) (recur (or seen-loc (some? loc)) seen-target))
           :else (llerr "unterminated memory attribute"))))
-    (aset ^ints (.pos *t*) 0 (int p0))))
+    (aset ^ints (.st *t*) 0 (int p0))))
 
 (def ^:private fn-attr-words
   "The words LLParser::parseFnAttributeValuePairs takes (queue 335): Attributes.td's names (LLVM 23.1.5; a parameter's in a
@@ -1382,18 +1457,23 @@
                (loop [d 2 n 1]
                  (when (pos? n)
                    (case (kind d)
-                     :eof (llerr "found end of file while parsing summary entry" (aget ^ints (.starts *t*) (min (+ (p) d) (dec (alength ^ints (.starts *t*))))))
+                     :eof (llerr "found end of file while parsing summary entry" (start-at d))
                      :punct (recur (inc d) (case (text d) "(" (inc n) ")" (dec n) n))
                      (recur (inc d) n)))))
              (let [k (keyword (text))] (adv!) (list 'llvm/summary n k (parse-summary-value))))
     (llerr "expected top-level entity")))
 
+(defn read-tokens
+  "read-module on the tokens `t` (`lex`'s), lexed as the parse asks for them: `tokens-lexed` tells how far."
+  [^Toks t]
+  (binding [*t* t]
+    (loop [out []]
+      (if (= (kind) :eof) out (recur (conj out (parse-top)))))))
+
 (defn read-module
   "The LLVM forms of an IR text: a vector of top-level forms in the text's order."
   [^String src]
-  (binding [*t* (lex src)]
-    (loop [out []]
-      (if (= (kind) :eof) out (recur (conj out (parse-top)))))))
+  (read-tokens (lex src)))
 
 (defn read-module-items
   "Mode :full's reading: [forms spans], spans a vector per top-level form of its items' [start end] offsets."

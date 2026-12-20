@@ -12,10 +12,16 @@
   - The balance (842's review, M1): under the bound of 50, each kind 200 times side by side at one or two levels
     reads (a struct of 200 fields, 200 constant getelementptrs in an array, 200 metadata lines, 200 summary lines): a
     level not given back adds up past the bound.
+  - The lexer (after-tag 158, queue 853): the tokens lexed as the parse asks for them, so the bound acts before the text is
+    lexed: a type 100,000 deep refused by name with under 10,000 tokens lexed (the lexer of 842's base held all 400,006
+    first, about 400 B each, and a 30 MB type or 15 MB of metadata ran out of memory under 8 GiB); a type 5,000,000 deep
+    (30 MB) and metadata 5,000,000 deep (15 MB) refused by name; the forms read from the tokens lexed as asked the forms
+    read from all of them lexed first.
   - REPR_LLVM_MAX_NEST (842's review, L2): a value not decimal digits naming 1 to 2^63-1 refused by name, the variable
     named (here max-nest-of on each; bounds-test.bash runs the namespace with abc, 0 and 20 in the environment).
   - The negative controls, each by the same judge: the bound lifted, the 50-deep modules read (the refusal's judge fails); the
-    recursive printer (the base's, kept here) on the 200,000-deep type (the printer's judge fails).
+    recursive printer (the base's, kept here) on the 200,000-deep type (the printer's judge fails); the whole text lexed
+    first, as the base's lexer did, the 100,000-deep type (the lexer's judge fails).
   Run: test/repr/llvm/bounds-test.bash."
   (:require [arbace.repr.llvm.read :as rd]
             [arbace.repr.llvm.print :as pr]
@@ -48,6 +54,22 @@
 
 (defn- refused-by-name? [[v msg cls] bound]
   (and (= v :refused) (= cls :nest) (str/includes? (str msg) (str "the parse nests beyond MAX-NEST (" bound ")"))))
+
+(defn- lexed-at-end
+  "[verdict tokens-lexed]: read-tokens on the tokens of `text` (all of them lexed first when `eager`), the tokens lexed when
+  the reading ended."
+  [^String text eager]
+  (let [t (rd/lex text)]
+    (when eager (rd/token-arrays t))
+    [(try (rd/read-tokens t) [:read]
+          (catch arbace.lang.ExceptionInfo e [:refused (.getMessage e) (:llvm/refused (ex-data e))])
+          (catch Throwable e [:throw (str (class e))]))
+     (rd/tokens-lexed t)]))
+
+(defn- lexes-as-asked?
+  "The lexer's judge: `text` refused by name (the default bound) with fewer than 10,000 tokens lexed."
+  [text eager]
+  (let [[v n] (lexed-at-end text eager)] (and (refused-by-name? v rd/*max-nest*) (< (long n) 10000))))
 
 (defn- quadratic-type-str
   "The base's printer (print.ae at e7ee0d0b3), recursive and concatenating: the printer control's subject."
@@ -119,6 +141,19 @@
     (check (= [:read] (read-verdict ((modules "type") 999))) (str "a type 999 deep reads under the default bound (" rd/*max-nest* ")"))
     (let [v (read-verdict ((modules "type") 100000))]
       (check (refused-by-name? v rd/*max-nest*) (str "a type 100,000 deep refused by name, the process alive: " (first v) " " (second v))))
+    ;; the lexer: tokens lexed as asked
+    (let [text ((modules "type") 100000)]
+      (check (lexes-as-asked? text false)
+             (str "a type 100,000 deep refused by name, " (second (lexed-at-end text false)) " tokens lexed of "
+                  (second (lexed-at-end text true))))
+      (control (lexes-as-asked? text true) "the whole text lexed first, a type 100,000 deep"))
+    (doseq [k ["type" "metadata"]]
+      (let [text ((modules k) 5000000) v (read-verdict text)]
+        (check (refused-by-name? v rd/*max-nest*) (str k " nested 5,000,000 deep (" (count text) " chars) refused by name: " (second v)))))
+    (doseq [[what text] (concat (sort siblings) (map (fn [[k mk]] [(str k " 40 deep") (mk 40)]) (sort modules)))]
+      (let [as-asked (rd/read-module text)
+            all-first (let [t (rd/lex text)] (rd/token-arrays t) (rd/read-tokens t))]
+        (check (and (seq as-asked) (= as-asked all-first)) (str what ": the forms of the tokens lexed as asked those of all lexed first"))))
     ;; the printer
     (doseq [[t want] cases]
       (let [got (try (pr/type-str t) (catch Exception e (str "THROW " (.getMessage e))))]
