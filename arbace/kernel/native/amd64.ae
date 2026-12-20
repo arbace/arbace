@@ -998,6 +998,27 @@
         (release! hp) (release! s))
       (gen-move! {:r 'rdx :own false} {:r s :own true} {:c size}))))
 
+(defn- scalar-arg!
+  "A scalar argument of a parameter in memory (queue 862, ci's storeArg) at t3 + off, as arm64's: a NaN as a float the slow
+  path's; emit --scalar-half a control."
+  [a off {:keys [w f]} t3]
+  (let [w2 (if (and (:scalar-half *abi-mutants*) (> w 1)) (quot w 2) w)]
+    (ins! (list 'leaq (R 'rdx) (M t3 off)))
+    (let [hp (host-range! 'rdx w2 true)]
+      (if f
+        (let [d (falloc!)]
+          (fslot! :ld d (or (get *fregs* a) (refuse "native" nil "the value " a " has no float register")))
+          (if (= 4 w)
+            (do (ins! (list 'ucomisd (XM d) (XM d)))
+                (jcc! "p" (slow-label!))
+                (ins! (list 'cvtsd2ss (XM d) (XM d)))
+                (ins! (list 'movss (M hp 0) (XM d))))
+            (ins! (list 'movsd (M hp 0) (XM d))))
+          (frelease! d))
+        (do (slot-ld! 'rax (slot-of a))
+            (ins! (list (st-mn w2) (M hp 0) (wreg w2 'rax)))))
+      (release! hp))))
+
 (defn- va-store!
   "A variadic argument of class i or f (queue 832, ci's writeVarArg: its 8 bytes, a double's bits) at t3 + off, the callee's
   varargs area's offset off; the window's check, else the slow label."
@@ -1068,6 +1089,7 @@
              (ins! (list 'movsd (M 'r12 (* 8 (+ record-words NI ps))) (XM d)))
              (frelease! d))
         :w (binding [n/*slow* (atom slow)] (wide-arg! a ps x t3))
+        :s (binding [n/*slow* (atom slow)] (scalar-arg! a ps x t3))
         :m (binding [n/*slow* (atom slow)] (agg-arg! a ps x t3 true))
         :vm (binding [n/*slow* (atom slow)] (agg-arg! a (+ vbase ps) x t3 false))
         (:vi :vf) (binding [n/*slow* (atom slow)] (va-store! cls (+ vbase ps) a t3))
