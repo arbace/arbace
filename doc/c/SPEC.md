@@ -540,6 +540,8 @@ words (c-decl.cc):
 - `object with variably modified type must have no linkage`: a block-scope `extern` one;
 - finish_decl's `storage size of 'x' isn't constant`: a block-scope `static` or thread-local object of variable size (a
   VLA, an array of them, a structure with a VLA member: GNU's).
+- grokdeclarator's `size of array has non-integer type` (gcc names the array): a size whose type is not integral
+  (6.7.7.3p1), its size then 1 as gcc's, not a VLA, so no "variably modified" follows it (gcc.dg/pr93573-2.c's dg-bogus).
 
 A block-scope `static` pointer to a VLA, an automatic VLA and a parameter's VLA stay as they were. Before, the checker
 let these declarations through: the builder refused a static VLA ("size of an incomplete type"), and a pointer, a typedef

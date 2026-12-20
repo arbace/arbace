@@ -43,3 +43,12 @@ main (void)
   bp = &auto_vla;
   return (*bp)[0] + auto_td[0] + auto_sm.m[0] + v[0];
 }
+
+/* A size of a type not integral: grokdeclarator's "size of array 'x' has non-integer type", its size 1, not a VLA, so no
+   "variably modified" after it (gcc.dg/pr93573-2.c's dg-bogus). */
+int fnonint[100.0];			/* { dg-error "has non-integer type" } */
+void
+nonint (void)
+{
+  static int bnonint[1.5];		/* { dg-error "has non-integer type" } */
+}
