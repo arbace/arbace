@@ -186,7 +186,7 @@
 
 (defn- builtin-ref!
   "A call of the __builtin_ name nm no builder path implements, recorded in the item (or the direct build's candidate) that
-  makes it: the link refuses it by name when what gcc -O0 keeps calls it and the program defines no function of that name
+  makes it: the link refuses it by name when the program can reach the call and defines no function of that name
   (unimplemented-builtin)."
   [^String nm]
   (if (:frag *p*)
@@ -2472,8 +2472,8 @@
     (cond
       ;; the number of the calling frame's variadic arguments (CS277)
       (= nm "__builtin_va_arg_pack_len") {:k :i :t t :n '(vplen)}
-      ;; queue 854's fix round (has.tsv: gcc's __has_builtin answers 1): the call's line, as __LINE__ there (gcc's
-      ;; fold_builtin_LINE: the call's location's line)
+      ;; queue 854's fix round (has.tsv: gcc's __has_builtin answers 1): the call's line (gcc's
+      ;; fold_builtin_LINE: the call's location's line); the form's :line is the source line, so a #line before it is not seen
       (and (= nm "__builtin_LINE") (empty? args) (:line (meta f))) {:k :i :t t :n (list 'i (long (:line (meta f))))}
       b b
       ;; queue 522: abs, labs, llabs and imaxabs expanded as gcc's builtins are, even at -O0 and even where the program
@@ -2493,8 +2493,8 @@
             lib (when (and nm (str/starts-with? nm "__builtin_") (not own)) (subs nm 10))
             ;; queue 854 (after-tag 151; SPEC §14): a builtin ci has no implementation of is refused by name before the run, class
             ;; builtin, not called as an undefined function (cirun's fault at its first call); its fix round (F0, F2): at the
-            ;; link, where the program's own definitions (test/rust/runtime/ci/builtins.c's __builtin_powi) and what gcc -O0
-            ;; keeps are known (unimplemented-builtin), not here; the call is built as a call of the name
+            ;; link, where the program's own definitions (test/rust/runtime/ci/builtins.c's __builtin_powi) and what refers to
+            ;; the caller are known (unimplemented-builtin), not here; the call is built as a call of the name
             _ (when (and lib (not (builtin-aliases lib)) (not (builtin-renames lib)) (not (builtin-natives nm)) (not (builtin-machine nm)))
                 (builtin-ref! nm))
             nm (cond
@@ -3834,12 +3834,14 @@
 
 (defn- unimplemented-builtin
   "Queue 854's fix round (F0, F2): the unimplemented builtins of a link (builtin-ref!'s, a call no builder path implements),
-  refused by name, class builtin, when what gcc -O0 keeps calls one the program does not define: `cands` [{:k KEY :obj
-  BOOL :refs [[:f KEY] [:b NAME] ...]} ...] (the link's objects and chosen functions, a static function's KEY a vector),
-  `defined?` whether a function of the name is in the link. gcc -O0 keeps every object and function of external linkage,
-  and the static functions those reach (a call, an address taken, an alias's target); it emits no unreferenced static
-  function, so a call in one is no reference (837's kept-refs, its review M2). A program's own definition of a __builtin_
-  name (test/rust/runtime/ci/builtins.c's __builtin_powi) is the call's function. The first refusal by name, then caller."
+  refused by name, class builtin, when a function or object that counts calls one the program does not define: `cands`
+  [{:k KEY :obj BOOL :inline BOOL :refs [[:f KEY] [:b NAME] ...]} ...] (the link's objects and chosen functions, a static
+  function's KEY a vector, :inline a definition gcc emits no body of, inline-only's), `defined?` whether a function of the name
+  is in the link. Every object and function of external linkage counts, and each static function or inline definition those reach
+  (a call, an address taken, an alias's target). One nothing reaches does not: no run can get to its call. That is ci's reason,
+  not gcc's: gcc -O0 emits an unreferenced static function unless it is inline, always_inline or nested (gcc 15.2,
+  gcc/cgraphunit.cc:488-501, finalize_function), and its link then misses the builtin's function. A program's own definition of a
+  __builtin_ name (test/rust/runtime/ci/builtins.c's __builtin_powi) is the call's function. The first refusal by name, then caller."
   [cands defined?]
   (let [lazy? (fn [c] (and (not (:obj c)) (or (vector? (:k c)) (:inline c))))
         lazies (group-by :k (filter lazy? cands))]
@@ -3969,7 +3971,7 @@
       (doseq [x inits] (emit! x))
       (when *link-trace*
         (reset! *link-trace* {:items (into {} tr-items) :fmaps (mapv vec fmaps) :smaps (mapv vec smaps)}))
-      ;; queue 854's fix round: an unimplemented builtin gcc -O0's code calls, refused by name (build-program-direct's the same)
+      ;; queue 854's fix round: an unimplemented builtin the program can reach, refused by name (build-program-direct's the same)
       (unimplemented-builtin
        (concat (for [[k c] defs :when (:item c)]
                  {:k k :obj true :refs (item-refs frags rk (:u c) (:item c))})
@@ -4100,7 +4102,7 @@
                 (.add dcands {:k k :refs (vec rs) :inline (contains? (nth inl (:idx u)) k)})
                 (emit! cmd)
                 (doseq [x (:ci/extra (meta cmd))] (emit! x)))))))
-        ;; queue 854's fix round: an unimplemented builtin gcc -O0's code calls, refused by name (link-text's the same)
+        ;; queue 854's fix round: an unimplemented builtin the program can reach, refused by name (link-text's the same)
         (unimplemented-builtin (vec dcands) #(.containsKey chosen %)))
       ;; the undefined weak objects are at address 0
       (doseq [a (:undefined *p*)] (emit! a))
