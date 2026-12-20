@@ -2843,7 +2843,7 @@ attribute, and `export_name` kept the mangled symbol (828's review, L4).
    on the module's `define` (no object carries them); `-> !` in the printed text. A failure is the row's `run=attrs` (the
    corpus judge's `c2r-front`). No host tool. Options: (a) this; (b) an object of the whole module (Arbace has no LLVM code
    generator to x86 machine code; large); (c) the printed text alone (cannot see codegen: rust-front's faults would pass).
-   *Recommended and taken: (a)*; the main host owes the oracle's view (item 9).
+   *Recommended and taken: (a)*; the main host owes the oracle's view (item 10).
 4. **831-D3, `global_asm!` in rust-front.** The expander leaves no item for it (rustc's `ItemKind::GlobalAsm`, which the
    MIR does not hold); mono reads the root file's `global_asm!` string templates in order (`:global-asm`: operands, `sym`
    and `const`, and a call a macro writes are not read), build-run passes them (`mir/module-asm`) and codegen writes them
@@ -2876,13 +2876,22 @@ attribute, and `export_name` kept the mangled symbol (828's review, L4).
    whose noreturn function c2r cannot prove diverging stay translated); (b) not yet, the function's cause (stricter, but a
    hosted program's run would no longer judge it); (c) `-> !` with an `unreachable_unchecked()` at the end (C's undefined
    behavior made Rust's). *Recommended and taken: (a).*
-8. **Fixtures and controls.** c2r-attrs.c (with c2r-attrs.main.c: `4 40 9 12`, the alias called by its own symbol) and
-   c2r-tu-panic.c join c2r-sample's list. Controls, each the fixture faulted and caught: attr-section, attr-used,
+8. **831-D7, a shim naming an external object** (K3-S6, main's note on 828's (e)). A function held in C (an asm statement
+   that runs an instruction) was refused when it named any file-scope object ("it names the file-scope object X"). Since
+   828 a TU-shaped unit's external object is the Rust's `#[unsafe(no_mangle)] pub static mut`, so the shim declares it
+   `extern` (its definition's form, no initializer; shim-text's OBJS) and links it by symbol: one object for the shim's
+   asm, the Rust and the harness. An internal object, or any object of a hosted program (its statics mangled), is still
+   refused. Options: (a) this; (b) the object passed to the shim's wrapper by address (no symbol needed, internal objects
+   too, but the function's C text changed); (c) keep the refusal. *Recommended and taken: (a)*, (b) for internal objects
+   later. Fixture c2r-tu-shim-obj.c (refused at 831's first commit, `3.000 7.000 49.000 4.000` now); control
+   shim-obj-static (the shim's object a static of its own: the run differs).
+9. **Fixtures and controls.** c2r-attrs.c (with c2r-attrs.main.c: `4 40 9 12`, the alias called by its own symbol) and
+   c2r-tu-panic.c join c2r-sample's list (and item 8's c2r-tu-shim-obj.c). Controls, each the fixture faulted and caught: attr-section, attr-used,
    attr-noinline, attr-always-inline, attr-cold, attr-weak and attr-noreturn (c2r's, the attributes judge), attr-alias (the
    run: the harness's hook_alias defined nowhere, cirun's "undefined function hook_alias"), rf-section and rf-fn-attrs
    (rust-front's codegen, the attributes judge), rf-module-asm (rust-front's, the run likewise), tu-panic-abort (the handler
    judge).
-9. **Owed by the main host (the oracle tier).** rustc at the pinned toolchain on c2r-attrs.c's printed Rust (pN.rs and
+10. **Owed by the main host (the oracle tier).** rustc at the pinned toolchain on c2r-attrs.c's printed Rust (pN.rs and
    pN.tu.rs, `--emit obj`, edition 2024) and on c2r-tu-panic.c's, then `readelf -sS` and `nm` on the objects: the sections
    (.init.text, .init.data, .initcall6.init), keep_me and tu_initcall kept, hook STB_WEAK, hook_alias at hook's value, against
    the attributes judge's skeleton; and rustc's IR for the function attributes.

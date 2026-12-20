@@ -4353,7 +4353,10 @@
         why0 (into {} (for [f fns :let [n (:name f)] :when (cands n)
                             :let [ps (:params (:t f))
                                   agg (some #(#{:struct :union} (:k (ct %))) ps)
-                                  fr (first (sort (fn-refs (:op f)))) orr (first (sort (obj-refs (:op f))))
+                                  fr (first (sort (fn-refs (:op f))))
+                                  ;; (queue 831, main's note on 828's (e): an external object of a TU-shaped unit is the Rust's
+                                  ;; no_mangle static since 828, the shim's extern declaration links it by symbol: no refusal)
+                                  orr (first (sort (remove #(and shape (contains? ext-vars %)) (obj-refs (:op f)))))
                                   w (cond (= "main" n) "main holds it"
                                           (:variadic (:t f)) "variadic"
                                           agg "a parameter of an aggregate type by value (the route's extern ABI, 817's M6)"
@@ -4650,6 +4653,8 @@
                        :when (and target shape (= :x (:linkage e)))]
                    ["alias" (:name e) (str "=" (:name e)) (str "=" target)]))))
          :shims shims
+         ;; queue 831: the external objects the shimmed functions name, each declared extern in the shim (shim-text)
+         :shim-objs (set (for [f all-fns :when (contains? shims (:name f)) o (obj-refs (:op f)) :when (contains? ext-vars o)] o))
          :rungs rungs :why why :vset v-set
          :census (into {} (for [f fns] [(:name f) (:rung (crung (:name f)))]))
          :reached (mapv :name fns)
@@ -4691,9 +4696,11 @@
   include kept, a local header's forms spliced in its place, so the shim reads alone; its types), no other function and no
   object (a shimmed function names none), its shimmed functions as written (a header's inline one too), and each one's
   wrapper: `T c2r_asm_NAME(PARAMS) { return NAME(ARGS); }`, of external linkage, the symbol the Rust's extern block declares.
-  nil when there is none.
-  C2R_FAULT asm-shim-args: the wrapper's arguments reversed."
-  [reads shims]
+  nil when there is none. OBJS (queue 831): the external objects a shimmed function names, each the Rust's no_mangle static,
+  declared `extern` here (its definition's form without its initializer), linked by symbol.
+  C2R_FAULT asm-shim-args: the wrapper's arguments reversed; shim-obj-static: an object a static of the shim's own (its
+  definition's type, no initializer: another object, zero)."
+  [reads shims & [objs]]
   (when (seq shims)
     (let [all (for [rd reads :when rd f (concat (:forms rd) (mapcat :forms (vals (:units rd))))] f)
           defn-of (fn [n] (first (filter #(and (seq? %) (= 'c/defn (first %)) (= n (str (second %)))) all)))
@@ -4703,9 +4710,20 @@
                              (let [u (when (and (seq? f) (= 'c/include (first f))) (get (:units rd) (str (nth f 3 nil))))]
                                (if (and u (not (:system u))) (splice rd (:forms u)) [f])))
                            fs))
+          objs (set objs)
           own (for [rd reads :when rd f (splice rd (:forms rd))
-                    :when (or (not (seq? f)) (not (#{'c/defn 'c/var} (first f))) (and (= 'c/defn (first f)) (contains? shims (str (second f)))))]
-                f)
+                    :when (or (not (seq? f)) (not (#{'c/defn 'c/var} (first f))) (and (= 'c/defn (first f)) (contains? shims (str (second f))))
+                              (and (= 'c/var (first f)) (symbol? (second f)) (contains? objs (str (second f)))))]
+                (if (and (seq? f) (= 'c/var (first f)))
+                  (list 'c/var (vary-meta (second f) #(if (fault? "shim-obj-static")
+                                                         (-> % (dissoc :extern) (assoc :static true))
+                                                         (-> % (dissoc :static) (assoc :extern true)))))
+                  f))
+          ;; an object defined and declared more than once (a tentative definition, an earlier extern): its first declaration
+          own (let [seen (atom #{})]
+                (filter #(or (not (and (seq? %) (= 'c/var (first %))))
+                             (let [k (str (second %))] (when-not (@seen k) (swap! seen conj k) true)))
+                        own))
           ;; an external function its own symbol, no wrapper (817's review, M1)
           wraps (for [[n w] (sort shims) :when (not= n w) :let [d (defn-of n)] :when d]
                   (let [[_ nm ps] d
@@ -4795,7 +4813,7 @@
      :rungs (merge (pre (:rungs r1)) (:rungs r2)) :why (merge (pre (:why r1)) (:why r2))
      :vset (into (set (map #(str "tu/" %) (:vset r1))) (:vset r2))
      :census (merge (pre (:census r1)) (:census r2))
-     :shims (:shims r2) :shims-tu (:shims r1)
+     :shims (:shims r2) :shims-tu (:shims r1) :shim-objs (:shim-objs r2) :shim-objs-tu (:shim-objs r1)
      ;; K3-S5: the attributes judge's facts, the TU's internal symbols in its module (`~tu::N`)
      :attr-facts (vec (concat (for [[k n y a] (:attr-facts r1)] [k n (str/replace y #"^~" "~tu::") a]) (:attr-facts r2)))
      :syms-bad syms-bad
@@ -4869,10 +4887,10 @@
                                                  (spit (java.io.File. d "c.nodes") (link-text lib (if tu2 [(:unit tu) (:unit tu2)] [(:unit tu)])))
                                                  ;; K3-S6: the C shims, one a unit (817's review, H1), linked beside the Rust's lowered
                                                  ;; program by the judge: shim.c the program's (a pair's harness's), shim.tu.c a TU's
-                                                 (doseq [[fname rd shims] [["shim.c" (if tu2 (:read tu2) (:read tu)) (:shims r)]
-                                                                           ["shim.tu.c" (when tu2 (:read tu)) (:shims-tu r)]]
+                                                 (doseq [[fname rd shims objs] [["shim.c" (if tu2 (:read tu2) (:read tu)) (:shims r) (:shim-objs r)]
+                                                                                ["shim.tu.c" (when tu2 (:read tu)) (:shims-tu r) (:shim-objs-tu r)]]
                                                          :let [sf (java.io.File. d ^String fname)]]
-                                                   (if-let [st (when rd (shim-text [rd] shims))] (spit sf st) (.delete sf)))
+                                                   (if-let [st (when rd (shim-text [rd] shims objs))] (spit sf st) (.delete sf)))
                                                  ;; K3-S5 (queue 831): the handler judge's marker (handler.txt), the demo's handler's
                                                  (let [hf (java.io.File. d "handler.txt")]
                                                    (if-let [m (:handler r)] (spit hf (str m "\n")) (.delete hf)))
