@@ -867,6 +867,21 @@ knows gcc's builtins the corpora and musl's headers use (122 distinct in c-tortu
 of their builtins. The rest of the builtins in scope for eval and AOT is C5's list (the corpora's and
 musl's); a builtin outside it is a class `builtin` (deferred).
 
+**A wide fabs and signbit are bit operations** (queue 840, after-tag 61). `__builtin_fabsl`, `fabsf128`, `fabsf64x` and the
+decimal `fabsd32`, `fabsd64`, `fabsd128`, `fabsd64x` of a long double (x87's 80 bits, `q80`), `_Float128` or decimal operand
+clear the operand's sign bit, and `__builtin_signbit` and `signbitl` of one read it, on every value as gcc's do (IEEE 754's
+`abs`): fabs of -0 is +0, of a NaN with its sign set that NaN with its sign clear, its payload kept; signbit of a negative NaN
+is 1. The builder holds the operand in a frame temporary (as before) and clears or reads the top bit of its sign byte there
+(q80's byte 9, binary128's and a decimal's last), on every path that reaches the inline lowering: run time, a static's
+initializer, eval and AOT alike. It was `x < 0 ? -x : x` and `x < 0 || (x == 0 && 1/x < 0)`, which kept -0's sign and a
+negative NaN's and read a negative NaN's as 0. test/c/run/fabsl-sign.c checks it. A choice, built as recommended, **not
+ruled**:
+
+> **Q840-D1. Where a wide fabs clears the sign.** (a) In the builder, a byte of the operand's frame temporary (`st` and `ld`
+> of `u8`, nodes every back end has); built. (b) A wide node of its own (`wabs`, crt's wide.ae and cf2g), its sign cleared in
+> the limbs. **Recommendation: (a)**: no new node for the back ends to keep in step, no cirun rebuild; the cost is a store
+> and a load of the operand, which held already paid.
+
 **Inline assembly** (GNU, `asm`): `(c/asm "template")` for a basic `asm`; extended `asm` is
 `(c/asm ^:volatile "template" :outputs [["=r" x]] :inputs [["r" y]] :clobbers ["memory"] :goto [:L])`,
 each operand `[constraint expr]` or `[[name] constraint expr]` for a symbolic name. Read and printed;
