@@ -122,9 +122,17 @@ chain 1,999 deep read and then died in the converter (`type-form`, `StackOverflo
 job with them. At 2,000 every kind of the bound's test, as deep as the bound takes, now reads in
 mode :full and prints back byte for byte through the real tool; at a bound of 6,000 the walks after
 the parse hold as well, but the parse's own post-processing (`post/check-pat`, `check-lpat`: 2,999
-nested constructor patterns, 5,900 parentheses in a pattern) does not. `bin/repr-haskell bounds` holds it (test/haskell/bounds_test.ae, the
-walks on trees 12,000 levels deep made by test/haskell/walks_test.ae, the real tool on the 999 cases
-and 1,000 lambdas, and the 2,000 control; the step `haskell-read-essential`).
+nested constructor patterns, 5,900 parentheses in a pattern) does not. One recursion inside the bound
+is not under the red zone: the messages' printer (`pprhs` and `doc`), when a rejected module's message
+prints a deep tree (`type (a -> ... 3,900 times) = b` dies of `StackOverflowError` in `doc`, the job
+with it); the red zone alone does not cure it, since `doc` makes the whole layout, whose size grows
+with the square of the depth (6,000,000 characters at 2,000 arrows).
+`bin/repr-haskell bounds` holds the bound (the step `haskell-read-essential`):
+test/haskell/bounds_test.ae; test/haskell/walks_test.ae, the walks on trees 12,000 levels deep and the
+red zone's own properties, the exception it passes on and its headroom; the real tool on the 999 cases
+and 1,000 lambdas; and in mode :full, at 1,000, four modules read and printed back (lambdas with a
+LINE pragma, the `-haddock` forall chain and arrows, constructor patterns). `bin/repr-haskell bounds
+--at-2000` is the 2,000 control, the step `haskell-bounds-2000` of the full tier.
 
 ## CPP, unlit, hsc2hs
 
