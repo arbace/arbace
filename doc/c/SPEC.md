@@ -1545,6 +1545,11 @@ The SysV x86-64 psABI's, which gcc follows (cc's `abi.go` holds the same tables 
   bit-fields are signed. Measured: `struct { char a; int b : 3; char c; }` has size 4, `c` at 2.
 - A **flexible array member** adds no size beyond the alignment it imposes. An object of static storage whose
   initializer sets it (GNU) is as large as the initializer, designated, braced or not (after-tag 264; build.ae's `flex-extra`).
+  An automatic one whose initializer gives the member an element is refused, gcc 15.2's error "non-static initialization of a
+  flexible array member" (after-tag 271; main's run of `struct X x = { 1, { 2, 3, 4 } };` in a function; check.ae's
+  `flex-init-bytes`, the walker's count): the elements would lie past the object's storage. The checker refuses it designated,
+  in elided braces and as a string too, and takes a `constexpr` one and a compound literal; gcc's answers for those are owed
+  (the branch's .tmp/for-main/271-flex/).
 - **Enumerated types**: with a fixed underlying type, that type; else gcc's choice from the values (values needing 65 to 128
   bits: `unsigned __int128`, or `__int128` when one is negative, gcc 15.2's c-decl.cc finish_enum 10175-10205 with
   c-common.cc's c_common_type_for_size; queue 826, after-tag 42, `test/c/run/enum-wide.c`: `enum { A = -1, B =
