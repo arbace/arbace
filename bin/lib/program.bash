@@ -102,17 +102,39 @@ host_compile() {
   (doseq [[s m] (:failed r)] (println "aot: not compiled:" s m))
   (when (seq (:failed r)) (shutdown-agents) (System/exit 1)))
 ' "$nss" "$out"     > "$dir/host-compile$variant.ae"
-  local mem; mem=$(compile_memlimit)
+  local mem unsourced; mem=$(compile_memlimit)
+  rm -f "$dir/host-compile$variant.loads"
   (cd "$root" && { [ -z "$mem" ] || export "$mem"; } && GOGC=${GOGC:-400} ARBACE_COMPILE=1 ARBACE_NO_AOT=1 ARBACE_NO_IMAGE=1 ARBACE_PATH_FIRST=1 \
      ARBACE_PATH=${HOST_COMPILE_PATH:+$HOST_COMPILE_PATH:}$root ARBACE_AOT_ROOT=$root ARBACE_PREPARE=$dir/host-compile$variant.image \
-     "$host" "$dir/host-compile$variant.ae") > "$dir/host-compile$variant.log" 2>&1 \
+     ARBACE_LOADED_LOG=$dir/host-compile$variant.loads "$host" "$dir/host-compile$variant.ae") > "$dir/host-compile$variant.log" 2>&1 \
     || { tail -20 "$dir/host-compile$variant.log" >&2; echo "arbace-go: the host's compilation failed" >&2; return 2; }
+  # every namespace loaded from a source of ARBACE_PATH (review dh4-1220, M2's sibling): one the checkout has no source of was
+  # read from the host's embedded copy, which a first build kept by its key (DH4) may hold from older sources, where a
+  # build from scratch fails
+  unsourced=$(host_compile_unsourced "$dir/host-compile$variant.loads" ${HOST_COMPILE_PATH:+"$HOST_COMPILE_PATH"} "$root")
+  if [ -n "$unsourced" ]; then
+    echo "arbace-go: the host's compilation loaded namespaces no source of ARBACE_PATH has (the host's embedded copies): $(echo $unsourced)" >&2
+    return 2
+  fi
   grep '^aot:' "$dir/host-compile$variant.log" >&2
   if grep -q '^image: not prepared:\|^aot: not compiled:' "$dir/host-compile$variant.log"; then
     echo "arbace-go: the host's compilation failed: a namespace not prepared or not compiled ($dir/host-compile$variant.log)" >&2; return 2
   fi
   [ -f "$out/packages.edn" ] || { echo "arbace-go: the host compiled nothing ($dir/host-compile$variant.log)" >&2; return 2; }
   echo "   compiled: $(since "$t0")" >&2
+}
+
+# host_compile_unsourced LOG DIR...: the scriptbases RT.load logged in LOG (ARBACE_LOADED_LOG) that none of the directories DIR
+# has a source of (.ae, .clj or .cljc), one a line
+host_compile_unsourced() {
+  local log=$1 s d e found; shift
+  [ -f "$log" ] || return 0
+  LC_ALL=C sort -u "$log" | while IFS= read -r s; do
+    [ -n "$s" ] || continue
+    found=
+    for d in "$@"; do for e in .ae .clj .cljc; do [ -f "$d/$s$e" ] && { found=1; break 2; }; done; done
+    [ -n "$found" ] || echo "$s"
+  done
 }
 
 # compile_memlimit: GOMEMLIMIT=... for the build's Arbace processes that prepare and compile the namespaces
