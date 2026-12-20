@@ -3177,6 +3177,25 @@
                                     (str/starts-with? r "__builtin_") (contains? refs (str "__builtin_" r))))]
                  r)))))
 
+(defn kept-refs
+  "The function names a unit's fragment (unit-fragment's) references from what gcc -O0 keeps of the unit (queue 837's review,
+  M2): its functions of external linkage, its objects (their initializers) and the static functions those reach, a call or an
+  address taken; an unreferenced static function's own references are not the program's (gcc emits no such function; ci's
+  link keeps it, never called). An alias's target is a reference (L1: `f` aliased to an undefined `g`). Code a constant
+  condition or a return leaves dead in a kept function still references (SPEC.md §13.12, \"Where they differ\")."
+  [fr]
+  (let [fns (:fns fr)
+        static? (fn [k] (and (vector? k) (= :self (first k))))
+        statics (group-by :k (filter #(static? (:k %)) (:fcands fr)))
+        refs-of (fn [c] (concat (for [ev (:ev (:item c)) :when (= :f (first ev))] (first (fns (second ev))))
+                                (when (and (:alias c) (:fn c)) [(if-let [te (:te c)] (:k te) (:alias c))])))]
+    (loop [todo (into (vec (:objs fr)) (remove #(static? (:k %)) (:fcands fr))) seen #{} refs #{}]
+      (if-let [c (peek todo)]
+        (let [rs (refs-of c)
+              ss (remove seen (filter static? rs))]
+          (recur (into (pop todo) (mapcat statics (distinct ss))) (into seen ss) (into refs (filter string? rs))))
+        refs))))
+
 (defn- nested-defns
   "The c/defn forms of a function body's blocks, not those inside them (CS321 (a))."
   [body]

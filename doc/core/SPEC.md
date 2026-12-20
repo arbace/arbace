@@ -1712,23 +1712,33 @@ the same table, so the two paths agree.
   name (call, invoke), an address taken (a `ptr @f` operand, or one in an initializer), and an extern_weak function's address test
   and call. A declaration no instruction uses names nothing. A call through a pointer names nothing. Only the module's own
   references are asked: not the layer's, not musl's.
-- **C's link** (the composed path, `bin/ci check`, llvmi's check, the kernel's C runs): the names in the function references of
-  the program's own units' fragments. These are the builder's `fn-id`s: a call by name, an address taken, a weak declaration's
-  reference, in code and in initializers. A declaration nothing uses names nothing; a call through a pointer names nothing.
-  musl's own references are not asked. musl leaves some functions undefined (`__libc_calloc`, which atexit.c calls past 32
+- **C's link** (the composed path, `bin/ci check`, llvmi's check, the kernel's C runs: a program linked under its id): the
+  names in the function references of what gcc -O0 keeps of the program's own units (`arbace.c.build/kept-refs`, 837's review,
+  M2): each unit's functions of external linkage, its objects' initializers, and the static functions those reach. These are
+  the builder's `fn-id`s: a call by name, an address taken, a weak declaration's reference, an alias's target. A static
+  function nothing references names nothing (gcc does not emit it; ci's link keeps it, never called). A declaration nothing
+  uses names nothing; a call through a pointer names nothing. musl's own references are not asked. musl leaves some functions undefined (`__libc_calloc`, which atexit.c calls past 32
   handlers), and only paths these programs never take call them.
 - **Where they differ:**
   - **What each path folds.** Each path names what its own code still calls. C's builder folds some constant conditions: of the
     nine torture programs gcc links that name `link_error`, ci's builder keeps the call in two. clang -O0 folds others. The rule
-    is the same; the code it reads is each path's.
+    is the same; the code it reads is each path's. Inside a kept function, C's link still counts a call gcc -O0 drops as dead
+    code: `if (0) nowhere();` and a call after `return` are refused (837's review, M2, the probes dead-if0.c and
+    dead-after-return.c, which the base linked). gcc's verdicts on them are owed to the oracle tier. Folding them is 837-2 (c).
+  - **The unreferenced static function** (837's review, M2): the direct path counts every function of the module's fragment;
+    C's link only what kept-refs reaches. A module's internal function nothing calls is LLVM's to drop (clang -O0 does not
+    emit an unused static), so no llvmi module has been seen to differ.
   - **"Defined".** The direct path asks musl's index by name (`:by-name`). C's link asks the linked program's text: a `code`,
-    `native`, `fnalias` or `mcode` command for the name's id. This is the same set, since musl's closure links each name the
-    index holds.
+    `native` or `mcode` command for the name's id, or a `fnalias` whose chain of targets ends at one (837's review, L1: an
+    alias of an undefined function linked and faulted with 139, where gcc refuses it at compile time). This is the same set,
+    since musl's closure links each name the index holds.
   - **The lowered C** may name what the IR does not: the lowering's helpers, libm's functions for intrinsics. The layer or musl
     defines each of them.
   - **The exceptions.** The direct path reads the module's rows itself: the `:refused` rows exactly, the others taken. C's link
     takes only the rows whose class is not `:refused`, and only under the program's id (`arbace.c.runtime/*link-id*`). It
-    refuses every other name. Its refusals show in the crops' records, not in the table.
+    refuses every other name. Its refusals show in the crops' records, not in the table. A row is stale when its program does
+    not leave its function unresolved: C's link refuses the program naming the row, and llvm-direct fails naming it (`STALE`;
+    837's review, L2), so each judge that links a row's program catches it.
   - **A module that unwinds.** On the direct path, §13.10 still applies. On the composed side, the module is linked with musl
     alone only when its direct side passed (the fixtures), with the protocol's layer (arbace/cpp/rt/eh.c.ae) as a unit of its
     own. To C's link that unit is a library's (`:link-layer`): its references to C++'s runtime, which no fixture's run reaches,
@@ -1744,16 +1754,24 @@ the same table, so the two paths agree.
 - **The natives:** `arbace.c.build/ci-natives`, the 51 names go/arbace/ci's natives table holds that are not spelled
   `__builtin_`: setjmp's and longjmp's names, the syscalls, `__atomic_is_lock_free`, musl's arch helpers and the others. They
   replace 833-4's `builtin-externals` (a program that calls `setjmp` would have been refused). `bin/core-kernel llvm-sample`'s
-  row `ci-natives` requires the set to equal the names ci's sources register, `(aset Natives "X" ...)`, `(aset n "X" ...)` and
-  the `(range [_ n (lit (slice string) ...)])` lists; its control drops `setjmp` and must fail.
+  row `ci-natives` requires the set to equal the names ci's sources register: `(aset Natives "X" ...)`, `(aset S "X" ...)` for
+  each S a file binds to the table (`[S Natives]`), and the `(range [_ n (lit (slice string) ...)])` lists. Every other mention of
+  `Natives` must be a read (`(aget Natives ...)`), the table's definition or its doc, else the row fails naming the file (837's
+  review, L3). Its controls: `setjmp` dropped; a native registered through `(let [tbl Natives] (aset tbl ...))`; the table
+  passed to a function. Each must fail.
 - **The table:** test/c/link-unresolved.edn, moved from test/core/kernel/llvm-direct-unresolved.edn. It is in `:c` now (`test/c/`),
-  so every C step keys on it. `arbace.c.runtime/unresolved-table` reads it strictly (moved from the emitter). C's link reads it
-  once a process, by its id.
+  so every C step keys on it. `arbace.c.runtime/unresolved-table` reads it strictly (moved from the emitter): a row's class
+  must be one of `link-classes`, `:refused` or `:compiler-rt-uncalled` (837's review, L2: a misspelt `:refuse` exempted). C's
+  link reads it once a process, by its id.
 - **C's link:** `arbace.c.runtime/check-unresolved` runs on the node program's text after `link-text` (both builders: the
   fragments' link and CI_PREBUILT=0's direct build, so CI_LINK_CHECK=1 compares equal refusals) and after `link-traced` (AOT,
   cf2g's compile-list), on the references of the program's own units (a unit marked `:link-layer` excepted). A refusal reads `:link-unresolved`, `the link: N functions that neither the program, musl nor ci's natives
   define (NAMES)`. `*link-id*` is bound by arbace.c.run's nodes-list, cf2g's compile-list, arbace.kernel.c's run-list and controls,
-  arbace.kernel.flat's units, and the emitter's composed side. Unbound, as with `bin/ci`'s nodes verb, a program has no exception.
+  arbace.kernel.flat's units, and the emitter's composed side. **Unbound, C's link applies no rule** (837's review, H1; 837-1):
+  `bin/ci nodes`, and the other crops' C that `link-text` links, whose functions their own Go registers in ci's natives table
+  at run time: OCaml's stubs (test/ocaml/capi/cnodes.ae: `__oi_*`, `caml_raise`, ...), Haskell's C (test/haskell/eval/cnodes.ae:
+  `hs_init`, `hs_exit`, the program's foreign exports), pyi's C libraries (bin/pyi-clib: `pysqlite_func`, ...), Bun's
+  (bin/lib/jsi/ccomp.bash) and the MLIR runner's (bin/lib/repr-mlir/runner.bash), the last three through `bin/ci nodes`.
 
 **The controls** (each failing at the base, e7ee0d0b3):
 - llvm-undef.ll on the composed path. At the base, C's link takes it, and its run faults at the weak call. Now it is refused by
@@ -1764,15 +1782,39 @@ the same table, so the two paths agree.
 - Torture's `link_error` programs. Fifteen files of gcc 9.1's torture tree name it. builtins/lib/main.c is a helper, and the
   four builtins/ tests gcc cannot link (no main), so the corpus does not run them. Nine gcc links at -O0, and C's builder already
   folds seven of their calls. Refused by C's link: ieee/fp-cmp-7.c (gcc: "undefined reference to `link_error'", not in C's
-  records), 20030330-1.c and medce-1.c. Refused by the direct path: tx-O0.ieee.fp-cmp-7 (§13.11), now by llvmi's composed path too.
+  records), 20030330-1.c (linked again since the fix round: its call is in a static function nothing references) and
+  medce-1.c. Refused by the direct path: tx-O0.ieee.fp-cmp-7 (§13.11), now by llvmi's composed path too.
 - The mutant: `check-unresolved` returning the text unchecked (the id kept for an unresolved name). llvm-sample's `llvm-undef.ll
   C's link` row and its `llvm-uncalled.ll both links` row catch it.
+
+**837's review, the fix round** (each control failing at 3f35a4251, each mutant an overlay of arbace/c/runtime.ae, caught by
+llvm-sample, now 30 rows):
+- H1, the scope: `llvm-uncalled.ll both links` now requires C's link with no id to link it, and refuses it under an id with no
+  row. The probes (837's review's): OCaml's one-line stub as `bin/oi` links stubs, GHC's ffi002_c.c as `bin/hsi cnodes` links
+  it, and a C file taking `pysqlite_func`'s address through `bin/ci nodes` with the checkout's builder: each refused at
+  3f35a4251 (16, 3 and 1 names), each linked now as at the base. Mutant: the check unscoped.
+- M1: `llvm-undef.ll C's AOT link`, link-traced refusing as link-text does (mutant: link-traced unchecked). And C's judge
+  (`arbace.c.run/compare-record`): a row recorded refused `link-unresolved: ...` that now passes is a regression, no longer an
+  improvement (after-tag 132's rule, scoped to the link's refusals).
+- M2, L1, L4: test/core/kernel/c-unresolved.c, refused naming exactly `addr_code addr_init alias_name alias_target`: two
+  address-only functions (code and an initializer), an alias of an undefined function, and not `dead_static_only`, which only
+  an unreferenced static function calls. test/core/kernel/llvm-addronly.ll: two address-only functions on the composed path.
+  Mutants: every fragment reference counted; a fnalias counted as defined; calls alone counted.
+- L2: `link-unresolved.edn's classes` (a `:refuse` row refused by the reader; mutant: the class unchecked) and
+  `link-unresolved.edn's stale row` (a row added for llvm-uncalled, `*link-table*` a control's copy: refused naming it;
+  mutant: no stale refusal). llvm-direct's verb exits 1 on a stale row.
+- L3: the controls `ci-natives-other-local` and `ci-natives-unknown-form`.
+- The C probes moved (837's review's p/c, by nodes-list under their ids): static-uncalled.c links again (as at the base); alias.c
+  and alias2.c are refused (`f g`), at the base linked, alias2.c then faulting with 139. The others as at 3f35a4251.
+- The caches the review found (H1): OCaml's cstubs key (bin/oi's cstubs_nodes) takes arbace/c, and Haskell's C node program
+  (bin/lib/hsi/check's c.ok) holds arbace/c's hash. Before, a reused checkout's warm caches served node programs an older C link
+  made.
 
 **The rows that moved** (each from `:pass` to the link's refusal, at eval and AOT alike: C's rows `:refused "link-unresolved:
 the link: ..."`, llvmi's `:build "refused link-unresolved: the link: ..."`):
 - C (test/c/check-linux-amd64.edn and check-aot-linux-amd64.edn; the whole run corpora's 2,359 programs built by the tip's link,
-  these four refused):
-  - torture-execute/20030330-1.c and medce-1.c (`link_error`), gcc-c23-run/gcc.dg/c23-unreachable-1.c (`not_defined`, after
+  these three refused; 20030330-1.c, refused at 3f35a4251, links again since 837-6):
+  - torture-execute/medce-1.c (`link_error`), gcc-c23-run/gcc.dg/c23-unreachable-1.c (`not_defined`, after
     `unreachable ()`): class `:link-test`, gcc's link tests whose call gcc folds and ci's builder keeps;
   - benchmarksgame/nbody-4.c, seven `_mm_` functions: class `:intrinsics-declared`. Arbace's <xmmintrin.h> and <emmintrin.h>
     declare them only, and "a call does not link" (c/include/). Its gcc run and the base's run faulted on `atoi(argv[1])` before
@@ -1784,13 +1826,23 @@ the link: ..."`, llvmi's `:build "refused link-unresolved: the link: ..."`):
 - The essential subsets gain medce-1.c and nbody-4.c (eval) and medce-1.c (AOT): one program of each new class.
 
 **Decisions** (built as recommended, for the user; not ruled):
-- **837-1. Where C's check lives.** (a) In arbace.c.runtime, after the link, on the node program's text: C's link alone, both
-  builders, the composed path's and the C crop's. (b) Inside arbace.c.build/link-text, given which fragments are the program's:
-  C++'s and Rust's links too, whose records would move, and CI_PREBUILT=0's direct build would need its own. **Recommended and
-  built: (a)**; C++'s and Rust's links are proposed as an after-tag item.
-- **837-2. A call the reference compiler folds and ci's builder keeps** (gcc's link tests, 20030330-1.c, medce-1.c,
-  c23-unreachable-1.c). (a) Refused: the test's own verdict is its link, and ci's builder does not fold the call, so the test fails
-  as its author meant. Class `:link-test`, three C rows move. (b) Recorded as uncalled in test/c/link-unresolved.edn, so the
+- **837-1. Where C's check lives, and for whom.** Where: (a) in arbace.c.runtime, after the link, on the node program's text,
+  both builders; (b) inside arbace.c.build/link-text, given which fragments are the program's: C++'s and Rust's links too, whose
+  records would move, and CI_PREBUILT=0's direct build would need its own. **Recommended and built: (a)**; C++'s and Rust's
+  links are proposed as an after-tag item. For whom: `arbace.c.runtime/link-text` is not C's link alone (837's review, H1): OCaml's
+  stubs, Haskell's C, pyi's and Bun's C libraries and the MLIR runner link through it, and their functions are natives their own
+  Go registers at run time. (i) Every caller, as 3f35a4251 built: it refused every OCaml program with C stubs, GHC's ffi002 and
+  pyi's sqlite. (ii) Only a program linked under its id (`*link-id*` bound: C's lists, llvmi, the kernel's). (iii) Every
+  caller, each passing its crop's natives, read from its sources as `ci-natives` is. **Built: (ii)**, the smaller; main
+  prefers (iii), filed as after-tag 133's addendum. (iii) is larger: five callers' plumbing (two cnodes.ae, and `bin/ci nodes`
+  for pyi-clib, Bun's ccomp and the MLIR runner) and a reader per crop, of forms (ii) does not need: OCaml's table is a Go
+  method's map (go/arbace/oicapi/capi.ae, about 27 names, and hostNatives), pyctypes registers through four computed sites,
+  pysqlite3 11 literal names, Bun's sqlite 7; and Haskell's are open: hsi's RTS table (ffiTable) and each program's foreign
+  exports, known only after its dump, so bin/lib/hsi/check would pass them to cnodes. Each crop's records would be re-run
+  cold.
+- **837-2. A call the reference compiler folds and ci's builder keeps** (gcc's link tests medce-1.c and c23-unreachable-1.c;
+  20030330-1.c until 837-6). (a) Refused: the test's own verdict is its link, and ci's builder does not fold the call, so the test fails
+  as its author meant. Class `:link-test`, two C rows move. (b) Recorded as uncalled in test/c/link-unresolved.edn, so the
   passes stay. (c) ci's builder folds what gcc -O0 folds (`__builtin_constant_p` of a parameter, an `if (0)` body entered by a
   label). **Recommended and built: (a)**; (c) would win them back.
 - **837-3. ci's natives.** (a) The builder's table `ci-natives`, kept equal to ci's sources by llvm-sample's row. (b) Read from
@@ -1799,11 +1851,25 @@ the link: ..."`, llvmi's `:build "refused link-unresolved: the link: ..."`):
   header says, class `:intrinsics-declared`. (b) Exempted until ci has SIMD. **Recommended and built: (a).**
 - **837-5. An unresolved extern_weak function on C's link.** It is refused like the others, as 833-5 (a) on the direct path.
   Linking it as null on both paths is after-tag 75's.
+- **837-6. A call gcc -O0 does not emit** (837's review, M2). (a) Count what gcc -O0 keeps of each unit: the external
+  functions, the objects and the static functions they reach (kept-refs), so an unreferenced static helper links again; dead
+  code inside a kept function still counts (stated under "Where they differ"). (b) Count every reference and record the static
+  case as a class. **Recommended and built: (a)**. It moves one row back to `:pass`, eval and AOT:
+  torture-execute/20030330-1.c, whose `link_error` call is in `usb_hub_port_wait_reset`, a static function nothing calls (as
+  at the base). The C run corpora's 2,359 programs linked under their ids: 2,356 linked, 3 refused (medce-1.c,
+  c23-unreachable-1.c, nbody-4.c); llvmi's 549 modules that do not unwind as at 3f35a4251 (only tx-O0.ieee.fp-cmp-7 refused).
+- **837-7. A stale row of test/c/link-unresolved.edn** (837's review, L2). (a) C's link refuses the program under its id naming
+  the row, and llvm-direct fails on it. (b) Printed only, as 833 built. **Recommended and built: (a)**: a table of exceptions
+  that no judge can find stale would let a row outlive its reason.
 
 **For the main host:**
-- `bin/ci check` whole and `bin/ci check --aot` whole (`--record` should change only the four rows above);
+- `bin/ci check` whole and `bin/ci check --aot` whole (`--record` should change only the three rows above);
 - `bin/llvmi check` and `bin/llvmi check --aot` whole (only tx-O0.ieee.fp-cmp-7 moves), and `bin/llvmi check --essential`;
 - `bin/core-kernel llvm-direct` whole (llvm-uncalled.ll among its fixtures), `bin/core-kernel llvm`, `bin/core-kernel c` and the
   flat steps (they bind `*link-id*` now);
 - `bin/reap` and `bin/crops-score` after the records (C's eval and AOT cells, LLVM's);
-- the oracle tier: lli on llvm-uncalled.ll (status 0, its header's line); `opt -passes=verify` on it.
+- the oracle tier: lli on llvm-uncalled.ll (status 0, its header's line); `opt -passes=verify` on it; gcc -O0 on 837's review's
+  probes dead-if0.c, dead-after-return.c and static-uncalled.c (the review expects each to link and exit 0), and on alias.c and
+  alias2.c (expected refused at compile time) and weak.c (expected to link and exit 0);
+- with cold caches: `bin/oi check`'s rows with C stubs and `bin/hsi check`'s FFI programs (ffi002, T5402), and `bin/pyi-clib
+  verify sqlite`, which the keys now rebuild.

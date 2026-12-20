@@ -139,10 +139,15 @@
           :else [id :fail (str (if same-status "differ stdout" (str "differ status " (if (keyword? st) (name st) st) " (gcc " (if (keyword? want) (name want) want) ")"))
                                (when (seq fault) (str " " fault)) ld)])))))
 
+(defn- link-refusal?
+  "A record's row refused by C's link's rule of an unresolved function (check-unresolved's :link-unresolved, queue 837)."
+  [r reason]
+  (and (= :refused r) (str/starts-with? (str reason) "link-unresolved:")))
+
 (defn compare-record
   "A judge's rows against its committed record (review 006, finding 3), for the corpora judged: {:regressions [[id why]]
-  (a row the record passes that does not pass now, whatever its class; a known row whose reason changed), :absent [id]
-  (the record's rows of these corpora the run does not hold)}."
+  (a row the record passes that does not pass now, whatever its class; a known row whose reason changed; a row the link's
+  rule refused that now passes, link-refusal?), :absent [id] (the record's rows of these corpora the run does not hold)}."
   [rows ^String recf corpora]
   (let [old (let [f (java.io.File. recf)] (if (.exists f) (read-string (slurp f)) []))
         in? (fn [^String id] (some #(str/starts-with? id (str % "/")) corpora))
@@ -152,12 +157,15 @@
                              :let [n (get now id)]
                              :when n
                              :when (or (and (= :pass r) (not= :pass (second n)))
-                                       (and (str/starts-with? (str reason) "known ") (not= :pass (second n)) (not= reason (nth n 2))))]
+                                       (and (str/starts-with? (str reason) "known ") (not= :pass (second n)) (not= reason (nth n 2)))
+                                       ;; 837's review, M1 (after-tag 132's rule): a recorded refusal of the link's rule
+                                       ;; (:link-unresolved) that now passes is the rule lost, not an improvement
+                                       (and (link-refusal? r reason) (= :pass (second n))))]
                          [id (str "recorded " (name r) (when (not= :pass r) (str " " reason)) ", now " (name (second n)) " " (nth n 2))]))
      ;; CS212 (R2): a known row that now passes is an improvement, not a regression: re-record
      :improved (vec (for [[id r reason] old-in
                           :let [n (get now id)]
-                          :when (and n (not= :pass r) (= :pass (second n)))]
+                          :when (and n (not= :pass r) (= :pass (second n)) (not (link-refusal? r reason)))]
                       id))
      :absent (vec (for [[id] old-in :when (not (contains? now id))] id))}))
 
