@@ -874,6 +874,25 @@ fabs and signbit below (the operand converted to the builtin's type, the sign bi
 `__builtin_fabsf32`, `fabsf64` and `fabsf32x` the library's `fabsf` and `fabs`, each with gcc's prototype in the checker.
 test/c/run/builtin-sign-names.c checks them; the judge test `unknown-builtin-is-refused` the refusal.
 
+**Where the refusal is made** (854's fix round, its review's F0 and F2). Not at the call: the builder records each call of an
+unimplemented `__builtin_` name in the item that makes it (`[:b NAME]` beside the item's references; the fragments' format 2),
+and the link (`link-text` and `build-program-direct` alike, `unimplemented-builtin`) refuses the program by the first such name,
+`refused builtin: CALLER: the builtin NAME (not implemented by ci)`, only when (1) what gcc -O0 keeps makes the call: a
+function of external linkage, an object's initializer, or a static function those reach by a call, an address taken or an
+alias (gcc -O0 emits no unreferenced static function; 837's `kept-refs` rule), and (2) the link defines no function of that
+name: a program's own `__builtin_X` (test/rust/runtime/ci/builtins.c's `__builtin_powi`, `__builtin_ldexpl`, which
+arbace.cpp.lower's C calls) is the call's function. A library builtin whose function musl 1.2.6 defines and whose prototype
+the checker has (repr/c's parser prelude, `math-builtin-fns`, `sign-builtin-fns`) is musl's call, as gcc -O0 makes it
+(`builtin-aliases`: the lowering's f and l math names, `frexpf`, `ldexpl`, `powl`, and the review's 42 musl-defined names
+but `siglongjmp`). `__builtin_fabsf128`, `fabsf64x` and `fabsd32/64/128/64x` convert their operand to the builtin's type, as
+`copysignf128` does. `__has_builtin` agrees with the builder: c/target/has.tsv is gcc 15.2's answers (gcc's
+`names_builtin_p`, gcc/c/c-decl.cc: 1 for every builtin function gcc declares), so the builder builds the builtins that answer
+1: `__builtin_extract_return_addr` and `__builtin_frob_return_addr` (the address unchanged, x86-64), `__builtin_ia32_pause`
+(no effect), `__builtin_return` (the function returns the value its `__builtin_apply` block holds, its own return type's
+class), `__builtin_LINE` (the call's line), `__builtin__Exit` (musl's `_Exit`), `__builtin_complex` (the complex value of its
+parts). One is not: `__builtin_has_attribute` (gcc answers 1; its second operand is an attribute, which ci's checker does not
+evaluate): refused. A name has.tsv does not hold answers 0 (ci builds or refuses it; test/c/run/has-builtin-agrees.c).
+
 **A wide fabs and signbit are bit operations** (queue 840, after-tag 61). `__builtin_fabsl`, `fabsf128`, `fabsf64x` and the
 decimal `fabsd32`, `fabsd64`, `fabsd128`, `fabsd64x` of a long double (x87's 80 bits, `q80`), `_Float128` or decimal operand
 clear the operand's sign bit, and `__builtin_signbit` and `signbitl` of one read it, on every value as gcc's do (IEEE 754's

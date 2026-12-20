@@ -89,6 +89,25 @@ main (void)
   flag("sizeof fabsf32 (1)", (int) sizeof (__builtin_fabsf32 (1)), 4);
   flag("sizeof fabsf64 (1)", (int) sizeof (__builtin_fabsf64 (1)), 8);
 
+  /* 854's fix round (F3): the wide and decimal fabs of an operand of another type, converted to the builtin's type as gcc
+     converts a prototyped builtin's argument (builtins.def's fabsf128, fabsf64x, fabsd32, fabsd64, fabsd128, fabsd64x) */
+  volatile double dh = -1.5;
+  qbits("fabsf128 (dbl -1.5)", __builtin_fabsf128 (dh), 0x3fff800000000000ULL, 0);
+  qbits("fabsf128 (dbl -0)", __builtin_fabsf128 (dz), 0, 0);
+  qbits("fabsf128 (int -3)", __builtin_fabsf128 (-3), 0x4000800000000000ULL, 0);
+  flag("sizeof fabsf128 (1.0)", (int) sizeof (__builtin_fabsf128 (1.0)), 16);
+  flag("fabsf64x (dbl -2) == 2", __builtin_fabsf64x (dm) == 2.0L, 1);
+  flag("signbitl fabsf64x (dbl -0)", !!__builtin_signbitl (__builtin_fabsf64x (dz)), 0);
+  flag("sizeof fabsf64x (1.0)", (int) sizeof (__builtin_fabsf64x (1.0)), 16);
+  flag("fabsd32 (dbl -2) == 2", __builtin_fabsd32 (dm) == 2.0DF, 1);
+  flag("fabsd64 (dbl -2) == 2", __builtin_fabsd64 (dm) == 2.0DD, 1);
+  flag("fabsd128 (dbl -2) == 2", __builtin_fabsd128 (dm) == 2.0DL, 1);
+  flag("fabsd64x (int -7) == 7", __builtin_fabsd64x (-7) == 7.0DL, 1);
+  flag("signbitd64 fabsd64 (dbl -0)", !!__builtin_signbitd64 (__builtin_fabsd64 (dz)), 0);
+  flag("sizeof fabsd32 (1.0)", (int) sizeof (__builtin_fabsd32 (1.0)), 4);
+  flag("sizeof fabsd64 (1.0)", (int) sizeof (__builtin_fabsd64 (1.0)), 8);
+  flag("sizeof fabsd128 (1.0)", (int) sizeof (__builtin_fabsd128 (1.0)), 16);
+
   printf("builtin-sign-names: %d failing\n", fails);
   fflush(stdout);
   if (fails) abort();

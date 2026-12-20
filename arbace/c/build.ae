@@ -1842,7 +1842,11 @@
   ;; queue 854 (after-tag 151): gcc's sign builtins of one _Float128 or decimal type (builtins.def), inline as signbit and fabs
   ;; are since queue 840: the operand converted to the builtin's type
   {"__builtin_signbitf128" {:k :float128} "__builtin_copysignf128" {:k :float128}
-   "__builtin_signbitd32" {:k :dec32} "__builtin_signbitd64" {:k :dec64} "__builtin_signbitd128" {:k :dec128}})
+   "__builtin_signbitd32" {:k :dec32} "__builtin_signbitd64" {:k :dec64} "__builtin_signbitd128" {:k :dec128}
+   ;; its fix round (F3): fabs of a _Float128, _Float64x or decimal type, the operand converted to it as gcc does (840's
+   ;; inline fabs took only an operand already of a wide type)
+   "__builtin_fabsf128" {:k :float128} "__builtin_fabsf64x" {:k :float64x} "__builtin_fabsd32" {:k :dec32}
+   "__builtin_fabsd64" {:k :dec64} "__builtin_fabsd128" {:k :dec128} "__builtin_fabsd64x" {:k :dec64x}})
 
 (defn- callee-type [r]
   (let [t (unq (:t r))]
@@ -2071,13 +2075,16 @@
     (if-let [wt (and (= (count args) (if (= nm "__builtin_copysignf128") 2 1)) (wide-sign-builtins nm))]
       ;; queue 854 (after-tag 151): signbitf128, signbitd32/64/128 read the sign bit, copysignf128 sets x's from y's
       (let [[es n sb] (held-sign-byte (conv (ex (first args)) wt))]
-        (if (= nm "__builtin_copysignf128")
+        (cond
+          (str/starts-with? nm "__builtin_fabs")
+          {:k :w :t wt :n (list 'wseq (conj (vec es) (list 'ei (list 'st "u8" sb (list 'bin "and" "u8" (list 'ld "u8" sb) (list 'i 0x7f))))) n)}
+          (= nm "__builtin_copysignf128")
           (let [[es2 _ sb2] (held-sign-byte (conv (ex (second args)) wt))]
             {:k :w :t wt :n (list 'wseq (conj (vec (concat es es2))
                                               (list 'ei (list 'st "u8" sb (list 'bin "or" "u8" (list 'bin "and" "u8" (list 'ld "u8" sb) (list 'i 0x7f))
                                                                                 (list 'bin "and" "u8" (list 'ld "u8" sb2) (list 'i 0x80))))))
                                   n)})
-          {:k :i :t chk/t-int :n (list 'seq es (list 'bin "shr" "u8" (list 'ld "u8" sb) (list 'i 7)))}))
+          :else {:k :i :t chk/t-int :n (list 'seq es (list 'bin "shr" "u8" (list 'ld "u8" sb) (list 'i 7)))}))
     (if-let [[_ w] (re-matches #"__builtin_(inf|huge_val|nan|nans)(?:f16|f32|f64|f128|f32x|f64x|d32|d64|d128|d64x)" nm)]
       ;; queue 522: the _FloatN and decimal builtins' infinity and NaN, at the call's type (a q128 or dN constant)
       {:k (kind t) :t t :n (cond (#{"inf" "huge_val"} w) (const-node Double/POSITIVE_INFINITY t)
