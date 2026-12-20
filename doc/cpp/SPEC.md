@@ -194,6 +194,96 @@ diagnostics for Sema, survey §4.2); error tests are judged on rejection and the
 g++'s. Differences the oracle and the judge legitimately have (survey §5.6: argument evaluation order, undefined
 behaviour, `long double`) are classes of the run levels, not of the read.
 
+### 3.4 Nothing lost silently (queue 872)
+
+Two reads by one reader agree on what both lose, so level 1 does not see a loss, and mode `:full` prints the kept text. What the forms
+have no place for is kept as its text (`cpp/text`, counted in the read's `:texts`), never dropped. Held by
+`test/cpp/selftest/forms-loss.sh`: whole programs, one a kind, whose print's tokens are the source's (`test/cpp/selftest/forms/`), or whose
+print stands beside them where the printer's spelling is another (`test/cpp/selftest/forms-head/`).
+
+**The accounting rule.** What stands in the source between a declaration's first token and its name, and between its declarator and its end,
+the form accounts for, or the declaration is its text. The reader compares the tokens of the declaration's head, the parser's (macros
+expanded, no comment, no directive), with the tokens of the form's print, its own macros expanded: every specifier, the type in its order, the
+declarator, the parameters, what follows them, a template's headers, a class's bases, an enumeration's type. A token on one side alone is a
+difference in both directions. The two kinds it counts: `requires`, a requires-clause the form has no place for (after a header, after a
+declarator), and `unaccounted`, anything else. The rule reads namespace members, class members, local declarations and the declaration of a
+range-for. A class or an enumeration defined inside a declaration's type is compared by itself; a deduction guide and a concept are always
+text; a lambda's form keeps the whole lambda as text when its head has more than `mutable` and a return type.
+
+What it lets differ, and nothing else (`head-norms`; `test/cpp/selftest/head-rule.sh` shows each where it holds and where it must not):
+`:spelling` (`__inline__`, `1U`), `:order` (of the specifiers in one run, of `override final`), `:cv-order` (`int const`, `const volatile`,
+in one run: never across a `*` or the parameters), `:int` (`unsigned int`), `:key` (`struct S *p`, `class` in a header), `:parens` (around the
+declared name alone, or a whole declarator with nothing behind it), `:param-names` (a type's or a nested declarator's, when no other
+parameter and nothing after the list uses the name), `:void` (`(void)`), `:enum-int` (a scoped enumeration's `: int`), `:constexpr-const`
+(the variable's own `const` that `constexpr` gives), `:this` (`this->` the print alone writes), `:implicit-int`, and `:attr`, an
+attribute that only a compiler's warnings read (below).
+
+Outside the rule: initializers, default member initializers, function bodies and a constructor's member initializers, which are compared with
+nothing. There a braced list's elements are counted against the source's at each level (a level or element of the tree alone is left out or
+the list is text; `{}` is always an empty list); an expression's lost parts are not found by the reader.
+
+**Where a kept text stands.** A declaration's text is whole, from its first attribute or template header to its `;`, and prints once: in an
+init part (`for`, `if`, `switch`) with no second `;`, as a condition `(cpp/decl "P p{1}")`. A parameter's, a catch clause's and a lambda's
+have no text of their own: what they stand in is kept.
+
+Its extent is the parser's, never a scan of the source's characters. It begins at the declaration's first token, the attributes of any kind,
+`__extension__` and the template headers before it included. It ends with the node when that ends in its `;` or in the `}` of a body; else
+at the next `;` of the parser's tokens outside brackets, so that a comment or an empty macro before the `;` is in the text. The items of one
+list do not overlap: where two extents do, the two are one text, and a declaration's several declarators are one text when one of them is
+(each form of the others goes). Nor is anything between them lost: tokens of the source between two items of a file, a namespace, a linkage
+specification or a class that no item has are a text in their place, counted as `unplaced` (a module declaration under an `#if`; a `;` alone
+is an empty declaration and is not kept); between two statements of a block they make its function or statement a text.
+`test/cpp/selftest/kept-text.sh` keeps each declaration of its programs in turn, at every place one can stand, and each kind of declaration
+and of statement with each kind after it.
+
+**Attributes.** An attribute of the source, `__attribute__((...))`, `[[...]]`, `alignas` or `__declspec`, is in the form or the declaration
+is its text, kind `attribute`: none is left out because nobody knows it. Beside the head, every attribute inside a declaration is counted,
+by its name and arguments, against those of the print: the ones on statements, labels, members, enumerators, template parameters, catch
+clauses and local declarations. GNU's attributes belong to the declared entity wherever they stand in its declaration but after a `*` or
+`&`, the standard's only before the specifiers or just after the name; one elsewhere is part of a type and must stand there in the print.
+`__x__` is `x`, and a name in GNU's list is the standard's `gnu::` name; `[[noinline]]` is another attribute than `[[gnu::noinline]]`. A
+namespace's attributes are metadata on its form. The one exception is `warning-only-attrs`, a fixed list of names (`unused`, `maybe_unused`,
+`deprecated`, `nodiscard`, `warn_unused_result`, `fallthrough`, `format`, `format_arg`, `fd_arg*`, and clang's thread-safety, lifetime and
+typestate annotations, without a namespace or with `gnu::` or `clang::`): a form may leave these out, and the read counts each by name in
+`:dropped`. A program can still ask whether a declaration has one (`__builtin_has_attribute`), and gcc at -O0 may keep a local's stack
+slot because of `unused`.
+
+Declarators of one declaration that have attributes of their own (`int c, d __attribute__((unused));`, or behind a class defined there) have
+no form for it: the declaration is text. An attribute before such a class or behind its one declarator is that declarator's, and prints
+before the class. A form that the printer refuses is a text too, never the end of the read.
+
+**Directives.** A directive keeps its place among the statements, the members and the declarations, by its line. Those that count are the
+ones the preprocessor acted on in the main file: `#define`, `#undef`, `#include`, `#pragma`, `#line`, `#error`, `#warning`, `#ident`, also in
+a conditional group that was taken. The conditionals themselves (`#if`, `#ifdef`, `#ifndef`, `#elif`, `#else`, `#endif`) and the groups not
+taken, with every directive in them, are not in the forms, in a body as outside one: **the print has the one branch that was read, and no
+conditional.** A run of local declarations is one `let` up to the first directive that stands between two of them, which is followed by the
+rest as a `let` inside the first: `(let [(c/var ^int a 1)] (c/directive "#define N 2") (let [(c/var ^int b)] ...))`. Where a directive stands
+inside one declaration or statement with no place for it there (between two declarators, parameters, enumerators or operands, before the
+body of an `if`, of a loop or of a label that has no braces), that declaration or statement is its text, kind `directive`, as small as it can
+be: the statement, not its block. What an `#include` brought in has no form: the line stands for it, at the top, in a class and in a body.
+A declaration that ends in an included file (`int c =`, then the line) has no form either: its tokens in the file are `unplaced`, the line
+among them. A line inside a comment or a raw string is no directive.
+
+A kept text has the conditionals inside it as the source has them when each `#if` there has its `#endif`. One that holds one without the
+other (an `asm` with `#endif` before its `;`) would leave the print unbalanced: it is cut, counted as `conditional-cut`, and is then not the
+source's own words. It loses its conditional lines and its groups not taken; it keeps the groups taken, each active directive in them too.
+When it is read again it may be a form. `test/cpp/selftest/directive-place.sh` puts directives and conditionals before, after and between
+the tokens of every kind of statement and declaration.
+
+Forms: a function declared through a typedef of its type (`F f;`, `virtual F p = 0;`, `friend F q;`) is a `c/var` of that type, `(c/var ^F f)`;
+a class with no name and no declarator has its specifiers as metadata, `^:const (cpp/union [] ...)`; an asm label is the name's
+`:c/asm-label`, its text, as C's; `^:register` is a variable's or a parameter's; `s[5, 2]` is `(aget s 5 2)`; an import inside a linkage
+specification, an export block or a conditional group is its `(cpp/import a)`. `__inline` and `__inline__` are `inline` (N2), and
+`__extension__` before a declaration, which changes diagnostics alone, is not kept.
+
+Text, for want of a piece in the parser's tree, each counted in the read's `:texts` under its own kind (a declaration's as
+`:VarDecl/designator`): `designator`, a braced list with a designator at its level other than `.x = value` (`[2] =`, `.a.b =`,
+`.x{1}`, GNU's `x:`), with an element that has none, out of the members' order, with a directive in it, or written by a macro together
+with its value (`SET(b, 1)`); `explicit`, the condition of
+`explicit(e)` (`^{:explicit (cpp/text "e")}`); `template-args`, a friend operator's (`operator==<>`); `global-name`, a declared name
+written `(::f)`; `binding-pack`, `auto [a, ...b]`; `register`, an unnamed parameter's; `restrict`, a member function's after its
+parameters; `qualified-name`, one whose qualifier or arguments do not read as a name (`decltype(s)::v`).
+
 ## 4. Units, files, namespaces, names
 
 ### 4.1 Namespaces and layout
@@ -312,7 +402,10 @@ deduced), the first argument of heads that take a type (`conv`, `cpp/new`, `cpp/
 inside type forms. The **trailing return type** `auto f(int) -> int` is `(c/defn ^{:cpp/trailing true} f ^int [^int x] ...)`:
 the tag is `int`, the metadata says it was written after the parameters; `auto f() -> decltype(x)` has the tag
 `(decltype x)`. A deduced return type has no tag (`^auto` in the tag is `auto f()`; no tag is `auto f()` in a lambda
-or a `constexpr auto`: the tag is `auto` in a function, absent in a lambda, §9.5).
+or a `constexpr auto`: the tag is `auto` in a function, absent in a lambda, §9.5). The placeholder is written whole (queue 872):
+`auto &at()` has the tag `(& auto)`, `const auto *p()` `(* (const auto))`, `decltype(auto) f()` `decltype-auto`, `C auto g()`
+`(constrained C auto)`. The native parser's type has it; clang's holds what was deduced, so on its route the source's words are read,
+and a declarator they do not read (`auto (*f())()`) keeps the declaration as its text. Until then each was `auto`, a function of another type.
 
 ### 5.3 Function types and parameters
 
@@ -329,7 +422,7 @@ C's §5.3 holds, with these additions:
 
 ### 6.1 Specifiers
 
-C's metadata (`^:static ^:extern ^:thread_local ^:inline ^:constexpr ^:noreturn`) holds; `^:constexpr`, `^:consteval`
+C's metadata (`^:static ^:extern ^:thread_local ^:inline ^:constexpr ^:noreturn`) holds, GNU's `__thread` as `^{:thread_local "__thread"}`; `^:constexpr`, `^:consteval`
 and `^:constinit` are C++'s three, `^:inline` on a variable is C++17's, `^:mutable` on a member, `^:explicit` and
 `{:explicit expr}` for `explicit(e)`, `^:virtual`, `^:friend` (in §7), `^:register` is gone in C++17 and read in
 earlier standards. A declaration's attributes are C's §5.6 (`:c/attrs`, `:c/gnu-attrs`), with the C++ namespaces
@@ -346,7 +439,7 @@ earlier standards. A declaration's attributes are C's §5.6 (`:c/attrs`, `:c/gnu
 | `T x{e1, e2};`, `T x = {e1, e2};` | `(c/var ^T x (cpp/brace e1 e2))`; `T x = {...}` is `^:cpp/copy (cpp/brace ...)` |
 | `T x;` | `(c/var ^T x)` |
 | `T x{};` | `(c/var ^T x (cpp/brace))` |
-| designated `T x{.a = 1, .b = 2}` | `(cpp/brace :a 1 :b 2)`, C's `(init :a 1 :b 2)` spelling with keyword designators, as C |
+| designated `T x{.a = 1, .b = 2}` | `(cpp/brace :a 1 :b 2)`, C's `(init :a 1 :b 2)` spelling with keyword designators, as C; so wherever a braced list is (`f({.a = 1})` is `(f (cpp/init-list :a 1))`, `T{.a = 1}` `(cpp/brace T :a 1)`); a keyword in a list is never an element, it designates the next; other designators are text (§3.4) |
 | `auto x = e;`, `auto &&x = e;` | `(c/var ^auto x e)`, `(c/var ^{:tag (&& auto)} x e)` |
 | `auto [a, b] = e;` | `(cpp/structured ^auto [a b] e)`; `auto &[a, b](e)` is `(cpp/structured ^{:tag (& auto)} [a b] (cpp/paren e))` |
 | `constexpr int N = 4;`, `constinit int g = 1;` | `(c/var ^:constexpr ^int N 4)`, `(c/var ^:constinit ^int g 1)` |
@@ -689,7 +782,8 @@ the first (`:cpp/macro ""` on the others, CP81), and the first carries the line 
 `^:cpp/nosep` has no comma printed after it (the expansion holds its own, `EPSILONGC_ONLY_ARG(x)` is `x,`: CP92 (b), decided by the
 source: no comma stands between the invocation and the next element). A preprocessing directive that stands between the elements of an
 initializer list (`#define VM_CLASS_NAME(name, symbol) ...` before `VM_CLASSES_DO(VM_CLASS_NAME)`) is an element `(c/directive "...")`,
-printed on lines of its own with no comma. Where the expansion
+printed on lines of its own with no comma; a `#pragma`, or one that stands before the comma of the element it follows, makes the
+declaration its text (§3.4). Where the expansion
 cannot be converted the invocation is `(cpp/text "...")`. The
 oracle's `range`s (begin and end offsets with macro-expansion pairs) place each node among the lexer's tokens.
 
