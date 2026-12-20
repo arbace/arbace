@@ -5324,3 +5324,28 @@ slots; four at once at four, each holding its slot's descriptor alone, and `--qu
 3's holder's unreached need with slot 4 free, a later ticket backfilling into slot 4; backfill at three slots past a head
 that fits only raw; FIFO with room for one beside two holders; a two-slot waiter (`f9374cfdf`'s file) passed into slot 3,
 then run in slot 1. Each fails on `f9374cfdf`'s file (`HEAVY_LOCK_TEST_HL`).
+
+## As built: --only needed (2026-12-20)
+
+The user, 2026-12-20: "find all the redundant or unnecessary tests that can be dropped without real cons, then shorten the path towards
+the tag". `changed` goes by what a step *declares*: one line of a shared script, a record or a declaration corrected selects steps that
+never open it, and a step that passed with an undeclared read was run again for its declaration alone. `bin/gate --full --clean
+--concurrent --tag TAG --only needed` goes by what each step *read* in the run it passed at, which the clean run's audit has kept:
+
+- **Selected**: a step that did not pass at the base; whose command, environment, `:uses`, outputs, rotated list, pin, epoch or
+  toolchain host differs; that read, ran or hashed a file of the checkout whose content is not that run's, listed a directory a file came
+  to or left, or loaded a namespace that changed; with no path log, whose material changed. Closed over `:uses` both ways, as before.
+- **Stands**, the reason in `only-checks.tsv` and in the record's `:stands`: every other step, at its run. A program host that differs
+  is no reason by itself: its namespaces are judged by what the step loaded, its other sources by what its build opened.
+- **The audit judged again**: a pass whose only fault was its audit stands when `gate.audit`, on its kept path log against this
+  checkout's declarations, is ok; the record keeps `:audit-was` and `:audit-rejudged`, the commit.
+- **The accept table**, `test/gate/clean-accept.edn`: steps that opened changed files and stand all the same, each with its files and the
+  reason, reviewed by hand. A file more than the entry's and the step runs; an entry, step or file that holds nothing up is an error.
+- **The lanes** with `--only`: the steps not selected are done before the lanes start. Two big steps at once: `GATE_LANE_BIG_GIB=30`
+  under the budget rule (the steps of 30 GiB or more one at a time, the rest while their declarations fit the budget).
+- **A step absent on the host** (`arm64-host`, `a64i-goroot` on amd64) fails the merged record no more than a whole run's.
+
+What the rule does not see: a product an earlier step left in `.tmp/` for a later one outside `:uses` (a later step may find it missing
+and fail, never pass wrongly), and a file that is not there when a step asks for it, unless it came since. The record still means: every
+step passed in a fresh clone with empty caches, audited, and nothing it read has changed since but what the table names.
+`test/gate/clean-only-test.bash` holds every rule beside its control.
