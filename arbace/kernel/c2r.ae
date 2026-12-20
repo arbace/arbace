@@ -2158,9 +2158,12 @@
       (if (= :module (:shape *p*))
         ;; K3-S1's kernel profile (kernel-profile): no libc abort, the crate's panic handler
         {:e '(panic!) :t 'unit :fx true :void true}
+      (if (:own-abort *p*)
+        ;; queue 875: the program's `abort` is not musl's `-> !` (own-abort?)
+        {:e (list (rt! "stop")) :t 'unit :fx true :void true}
       (do (swap! (:externs *p*) assoc "abort" {:t {:k :fn :params [] :ret {:k :void}} :noreturn true})
           (swap! *f* update :unsafe inc)
-          {:e (list 'unsafe (list 'abort)) :t 'unit :fx true :void true}))
+          {:e (list 'unsafe (list 'abort)) :t 'unit :fx true :void true})))
       ("__builtin_add_overflow" "__builtin_sub_overflow" "__builtin_mul_overflow") (overflow-value b args)
       ;; §15.3's variadics: va_start the definition's `...` cloned into the va_list, va_copy the source's clone (its read),
       ;; va_end nothing (VaList's drop is va_end)
@@ -2621,8 +2624,10 @@
          false)))
 
 (defn- noreturn-form? [s]
-  (and (seq? s) (= 'unsafe (first s)) (seq? (second s))
-       (when-let [e (get @(:externs *p*) (str (first (second s))))] (:noreturn e))))
+  (and (seq? s)
+       (or (= 'c2r_rt/stop (first s))
+           (and (= 'unsafe (first s)) (seq? (second s))
+                (when-let [e (get @(:externs *p*) (str (first (second s))))] (:noreturn e))))))
 
 (defn- loop-continues?
   "Whether a loop's body (its ops) holds a continue of this loop: a nested loop's body continues that loop, its init,
@@ -3722,6 +3727,31 @@
             (recur (conj seen x) (concat (rest todo) (get edges x))))
         (filterv #(seen [:f (:name %)]) fns)))))
 
+(defn- own-abort?
+  "Whether the name `abort` in the program's Rust is anything but musl's `fn abort() -> !` (queue 875): defined by the program,
+  an object's or a local's name, or called or named by a declaration that is not `noreturn void abort(void)` (the extern
+  block's type is the declaration's, so a call of it is no `!`, or takes arguments). c2r's own calls of it (the panic handler,
+  __builtin_abort) then go through c2r_rt's stop, whose extern block is its own. FNS the functions printed, DEFINED and VARS
+  the unit's names. C2R_FAULT handler-abort: never."
+  [fns defined vars]
+  (boolean
+   (and (not (fault? "handler-abort"))
+        (or (contains? defined "abort") (contains? vars "abort")
+            (some (fn [f]
+                    (some (fn [[o]]
+                            (let [a (attrs o) n (oname o)
+                                  c (when (= "core.call" n) (get-in a [:c.sub [0] :entry]))
+                                  h (un (:c.head a))
+                                  e (entry-of o)
+                                  other? (fn [e] (let [t (ct (:t e))]
+                                                   (not (and (= :fn (:k t)) (empty? (:params t)) (not (:variadic t)) (= :void (:k (ct (:ret t))))
+                                                             (noreturn-m? (:m e))))))]
+                              (cond (= "core.call" n) (if (:name c) (and (= "abort" (:name c)) (other? c)) (= 'abort h))
+                                    (= "abort" (str (or (:name e) (:c.name a)))) (or (not= :fn (:kind e)) (other? e))
+                                    :else false)))
+                          (#'census/walk (:op f))))
+                  fns)))))
+
 (defn- anon-names
   "K3-S3 (K3-D7 (a)): a record whose anonymous members (C11 6.7.2.1 p13: a struct or union member of no name, its members the
   containing record's) are named `__anon_N` in order (N past any name a member of the record has, its anonymous members'
@@ -4155,6 +4185,8 @@
                  (case h
                    ;; a call through a null function pointer: SIGSEGV, as ci's fault (§15.3)
                    "null_call" '(pub fn null_call [] -> ! (unsafe (raise 11) (abort)))
+                   ;; queue 875: musl's abort for c2r's own text, where the program's name `abort` is another (own-abort?)
+                   "stop" '(pub fn stop [] -> ! (unsafe (abort)))
                    ;; alloca (queue 767): n bytes after a 16-byte header (the link), malloc's 16-byte alignment kept; the mark
                    ;; the list's head at a function's entry, the release freeing the blocks above it at the function's exit
                    "alloca" '(pub fn alloca [n usize] -> (*mut u8)
@@ -4496,13 +4528,15 @@
                                        y (loop [b base] (if (contains? @used b) (recur (str b "_")) b))]]
                              (do (swap! used conj y) [(first (results o)) (symbol y)]))))
         externs (atom {})
+        own-abort (own-abort? fns defined vars)
         statics (atom (vec (concat (sort ext-vars) (sort (remove ext-vars used-vars)))))
         rt (atom #{})]
     (binding [*p* {:gattrs gattrs :recs recs :tdnames tdnames :shape shape :shims shims :ext-vars ext-vars :uchar uchar :no-builtin no-builtin :defined defined :rname rname :externs externs :vars vars :statics statics :rt rt
                    :snames (atom {}) :smembers (atom {}) :smut (into (static-muts unit) ext-vars) :taken (atom #{}) :bstatics (atom []) :strs (atom [])
                    :sbits (atom {}) :saligns (atom {}) :spacked (atom {}) :vtypes (atom {}) :vops (atom {})
                    :va-names (va-names unit)
-                   :ftop (:ftop nf) :fcaps fcaps :fbad (:fbad nf) :ndup ndup :fesc fesc :bsnames bsnames}]
+                   :ftop (:ftop nf) :fcaps fcaps :fbad (:fbad nf) :ndup ndup :fesc fesc :bsnames bsnames
+                   :own-abort own-abort}]
       (let [results (vec (for [f fns]
                            (let [fc (crung (:name f))
                                  ;; a variadic definition printed (§15.3's variadics): census's cause no rung of c2r's
@@ -4664,14 +4698,21 @@
             ok (and (seq fns) (empty? why) (or shape (some #(= "main" (:name %)) fns)))
             ;; K3-S5 (queue 831): a crate root of the TU shape whose units name the kernel's panic() (defined, the hosted
             ;; harness's stand-in, or declared): the panic handler calls it, the demo's (KDS §6.1); else musl's abort
-            ;; (C2R_FAULT tu-panic-abort: always abort)
-            demo-panic-c (when (= :crate shape)
+            ;; (C2R_FAULT tu-panic-abort: always abort). A `panic` that takes no message first, or needs more than it (queue
+            ;; 875), is no kernel's panic()
+            panic-t (when (= :crate shape)
+                      (if (contains? printed "panic") (some #(when (= "panic" (:name %)) (ct (:t %))) fns) (get-in @externs ["panic" :t])))
+            demo-panic-c (when (and panic-t (ptr-t? (try (rtype (first (:params panic-t))) (catch arbace.lang.ExceptionInfo _ nil)))
+                                    (= 1 (count (:params panic-t))))
                            (cond (contains? printed "panic") (get rname "panic")
                                  ;; (queue 831's fix round, L1: a declared panic a function's, never an object's)
-                                 (= :fn (get-in @externs ["panic" :t :k])) (rust-name "panic")))
+                                 (= :fn (:k panic-t)) (rust-name "panic")))
             demo-panic (when-not (fault? "tu-panic-abort") demo-panic-c)
-            ;; abort: the panic handler's (a module's crate has its own)
-            _ (when-not (or (= :module shape) demo-panic (contains? @externs "abort"))
+            ;; queue 875: the handler is `-> !`: a `panic` printed without it (no noreturn in the C) is followed by `loop {}`
+            panic-ret? (if (contains? printed "panic") (some #{'!} (take 2 (:tail (get printed "panic")))) (get-in @externs ["panic" :noreturn]))
+            ;; abort: the panic handler's (a module's crate has its own), c2r_rt's stop where the program's abort is another
+            _ (when (and own-abort (not= :module shape) (not demo-panic)) (rt! "stop"))
+            _ (when-not (or (= :module shape) demo-panic own-abort (contains? @externs "abort"))
                 (swap! externs assoc "abort" {:t {:k :fn :params [] :ret {:k :void}} :noreturn true}))
             fn-forms (vec (concat (mapcat (fn [f] (when-not (= "main" (:name f)) (items (:name f)))) fns)
                                   (items "main")))
@@ -4692,8 +4733,11 @@
                                  (if demo-panic
                                    ;; K3-S5 (queue 831; KDS §6.1): the TU shape's handler, the demo's, calling the kernel's
                                    ;; panic() (here the hosted harness's stand-in), its argument naming it (the handler judge's)
-                                   (list 'unsafe (list demo-panic (list 'as (list '.as_ptr (list :bytes (str panic-marker "\u0000"))) '(*const _))))
-                                   (list 'unsafe (list 'abort))))]
+                                   ;; (queue 875: `*mut _`, the extern block's and the definitions' spelling of every C pointer)
+                                   (apply list 'unsafe (list demo-panic (list 'as (list '.as_ptr (list :bytes (str panic-marker "\u0000")))
+                                                                                (if (fault? "handler-const") '(*const _) '(*mut _))))
+                                          (when-not panic-ret? ['(loop)]))
+                                   (if own-abort '(c2r_rt/stop) (list 'unsafe (list 'abort)))))]
                           (rt-module @rt)
                           (vector-items)
                           tforms

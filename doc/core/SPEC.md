@@ -1610,7 +1610,9 @@ check time.
 - **One crate a program, a module a translation unit** (§11.1's one unit a program). The crate is `#![no_std]` and `#![no_main]`
   (**K2-Q7, taken**), edition 2024; C's `main` is `#[unsafe(no_mangle)] pub unsafe extern "C" fn main(argc: c_int, argv: *mut *mut
   c_char) -> c_int`, started by musl's crt as a C program is; a `#[panic_handler]` calls musl's `abort` (a Rust panic is
-  C's abort: status 134). Each translation unit is a `mod`; external definitions are `#[unsafe(no_mangle)] pub`, internal ones
+  C's abort: status 134; where the program's `abort` is not `noreturn void abort(void)` - declared without noreturn, its own
+  function, an object's or a local's name - c2r's own calls, the handler's and `__builtin_abort`'s, go through `c2r_rt::stop`,
+  whose extern block is its own: queue 875, after-tag 225). Each translation unit is a `mod`; external definitions are `#[unsafe(no_mangle)] pub`, internal ones
   private; a C name that is a Rust keyword is a raw identifier (`r#match`; `self`, `super`, `crate`, `Self` take a suffix).
 - **Nothing of ci beneath it.** CR4b keeps ci's loader, crt's address space and ci's call path under its Go because cf2g's Go
   runs on them. c2r's Rust must also run natively (rustc in the oracle tier, the kernel demo's objects linked beside C's), so
