@@ -86,7 +86,11 @@
   [^String predefined]
   (if (>= (stdc-version predefined) 202000) (merge default-keywords c23-keywords) default-keywords))
 
-;; cc.go's Builtin, the second source of every parse (go-whim's users and tools/ccdump pass it).
+;; cc.go's Builtin, the second source of every parse (go-whim's users and tools/ccdump pass it). Queue 874: without its macros
+;; that changed a program's types or spellings, each line kept as a directive that does nothing (cc's dumps hold the lines of the
+;; declarations below them): true, false and nullptr (c23-keywords); __builtin_va_copy(dst, src), `dst = src`, which gcc refuses
+;; for an array; __builtin_huge_vall(x), __builtin_huge_val(x), a double's: cc's #if reads both its sizeof as 0 == 0, so the macro
+;; stood where long double is wider too. Both are calls to the parser, cc's nodes their dump's (cc-builtin!)
 (def builtin
   "
 #define __extension__
@@ -115,7 +119,7 @@ typedef void *__builtin_va_list;
 #define __builtin_va_arg(va, type) (*(type*)__builtin_va_arg_impl(va))
 #endif
 
-#define __builtin_va_copy(dst, src) dst = src
+#undef __builtin_va_copy
 
 #define __builtin_offsetof(type, member) ((__SIZE_TYPE__)&(((type*)0)->member))
 #define __builtin_types_compatible_p(t1, t2) __ccgo__types_compatible_p((t1){}, (t2){})
@@ -143,7 +147,7 @@ typedef __PTRDIFF_TYPE__ __predefined_ptrdiff_t;
 #endif
 
 #if sizeof(double) == sizeof(long double)
-#define __builtin_huge_vall(x) __builtin_huge_val(x)
+#undef __builtin_huge_vall
 #endif
 
 __SIZE_TYPE__ __builtin_object_size(void *p, int i);
@@ -1356,7 +1360,7 @@ void __atomic_store();
                (recur s# nil))
              :else [r# u#]))))))
 
-(declare multiplicative-expression c23-va-start? c23-va-start-args)
+(declare multiplicative-expression c23-va-start? c23-va-start-args cc-builtin! va-arg-star?)
 
 (binary-level additive-expression multiplicative-expression "AdditiveExpression" :AdditiveExpression :MultiplicativeExpression
               {\+ :AdditiveExpressionAdd \- :AdditiveExpressionSub})
@@ -1447,7 +1451,9 @@ void __atomic_store();
               {\* :MultiplicativeExpressionMul \/ :MultiplicativeExpressionDiv \% :MultiplicativeExpressionMod})
 
 (defn- type-name [^Parser p]
-  (node "TypeName" :SpecifierQualifierList (specifier-qualifier-list p) :AbstractDeclarator (abstract-declarator p nil true)))
+  (let [r (node "TypeName" :SpecifierQualifierList (specifier-qualifier-list p) :AbstractDeclarator (abstract-declarator p nil true))]
+    (when (va-arg-star? p) (.put ^HashMap r :VaArgStar (sh p)))
+    r))
 
 (defn- unary-op [^Parser p c ctn?]
   (let [r (node "UnaryExpression" :Case c :Token (sh p))]
@@ -1541,9 +1547,10 @@ void __atomic_store();
             \[ (recur (node "PostfixExpression" :Case :PostfixExpressionIndex :PostfixExpression r :Token (sh p) :ExpressionList (expression p false) :Token2 (must p \])))
             \( (let [c (pkct p 1)]
                  (if (or (expression? c) (= c \)))
-                   (recur (node "PostfixExpression" :Case :PostfixExpressionCall :PostfixExpression r :Token (sh p)
-                                :ArgumentExpressionList (if (c23-va-start? r) (c23-va-start-args p) (argument-expression-list-opt p true))
-                                :Token2 (must p \))))
+                   (recur (cc-builtin!
+                           (node "PostfixExpression" :Case :PostfixExpressionCall :PostfixExpression r :Token (sh p)
+                                 :ArgumentExpressionList (if (c23-va-start? r) (c23-va-start-args p) (argument-expression-list-opt p true))
+                                 :Token2 (must p \)))))
                    (do (unexpected p "postfix expression") (recur r))))
             \. (recur (node "PostfixExpression" :Case :PostfixExpressionSelect :PostfixExpression r :Token (sh p) :Token2 (must p :IDENTIFIER)))
             :ARROW (recur (node "PostfixExpression" :Case :PostfixExpressionPSelect :PostfixExpression r :Token (sh p) :Token2 (must p :IDENTIFIER)))
@@ -1607,6 +1614,49 @@ void __atomic_store();
   replacement list starts with."
   ^String [^PTok t]
   (let [s (.-sep t)] (str (subs s 0 (inc (.lastIndexOf s "\n"))) " ")))
+
+(defn- cc-tokens
+  "A copy of the node `x`, its tokens placed at the token `t` (cc's, of a macro's expansion), the lines `sep` ends before
+  the first's separator."
+  [x ^PTok t ^String sep]
+  (let [first-seq (volatile! Long/MAX_VALUE)
+        walk (fn walk [f x]
+               (cond (instance? PTok x) (f x)
+                     (vector? x) (mapv #(walk f %) x)
+                     (instance? HashMap x) (if-let [cc (.get ^HashMap x :CC)] (walk f (cc))
+                                             (let [m (HashMap.)]
+                                               (doseq [^java.util.Map$Entry e (.entrySet ^HashMap x)]
+                                                 (let [v (.getValue e)]
+                                                   (.put m (.getKey e) (if (or (instance? PTok v) (vector? v) (and (instance? HashMap v) (.get ^HashMap v :node))) (walk f v) v))))
+                                               m))
+                     :else x))]
+    (walk (fn [^PTok k] (vswap! first-seq min (.-seq k)) k) x)
+    (walk (fn [^PTok k] (let [first? (= (.-seq k) (long @first-seq))]
+                          (when first? (vreset! first-seq -1))
+                          (PTok. (.-ch k) (.-src k) (if first? (str (subs sep 0 (inc (.lastIndexOf sep "\n"))) (.-sep k)) (.-sep k)) (.-pf t) (.-po t) (.-m k) (.-seq k))))
+          x)))
+
+(defn- cc-builtin!
+  "Queue 874: the call `r` of a builtin cc's Builtin has as a macro gets cc's nodes for its dump: `dst = src` for
+  __builtin_va_copy (dst, src), __builtin_huge_val () for __builtin_huge_vall ()."
+  [^HashMap r]
+  (let [^HashMap callee (.get r :PostfixExpression) ^HashMap args (.get r :ArgumentExpressionList)]
+    (when (and (instance? HashMap callee) (= (.get callee :Case) :PrimaryExpressionIdent))
+      (let [^PTok t (.get callee :Token)]
+        (case (src t)
+          "__builtin_va_copy"
+          (when-let [^HashMap b (and args (.get args :ArgumentExpressionList))]
+            (when-not (.get b :ArgumentExpressionList)
+              (.put r :CC (fn [] (node "AssignmentExpression" :Case :AssignmentExpressionAssign
+                                       :UnaryExpression (cc-tokens (.get args :AssignmentExpression) t (.-sep t)) :Token (at-tok t \= "=" " ")
+                                       :AssignmentExpression (cc-tokens (.get b :AssignmentExpression) t ""))))))
+          "__builtin_huge_vall"
+          (when-not args
+            (.put r :CC (fn [] (node "PostfixExpression" :Case :PostfixExpressionCall :Token (at-tok t \( "(" "") :Token2 (at-tok t \) ")" "")
+                                     :PostfixExpression (node "PrimaryExpression" :Case :PrimaryExpressionIdent
+                                                              :Token (at-tok t :IDENTIFIER "__builtin_huge_val" (macro-sep t)))))))
+          nil))))
+  r)
 
 (defn- cc-constant
   "Queue 874: the expression cc reads for C23's true, false and nullptr, the token `t` (its Builtin's macros 1, 0 and
@@ -2810,6 +2860,12 @@ void __atomic_store();
     (if (= r :return) nil (direct-abstract-declarator2 p r)))
     (finally (unnest! p))))
 
+(defn- va-arg-star?
+  "Queue 874: whether the lookahead is the `*` cc's Builtin's __builtin_va_arg writes after its type, `(*(type*)...)`, which
+  the grammar has no place for after a function's or an array's suffix (`va_arg (ap, int (*)(int))`): type-name takes it."
+  [^Parser p]
+  (and (= (rn p) \*) (= (pkc p 1) \)) (= (pkc p 2) :IDENTIFIER) (= (src (pk p 2)) "__builtin_va_arg_impl")))
+
 (defn- direct-abstract-declarator2 [^Parser p dad]
   (loop [r dad]
     (case (rn p)
@@ -2824,7 +2880,7 @@ void __atomic_store();
              (expression? c) (recur (node "DirectAbstractDeclarator" :Case :DirectAbstractDeclaratorArr :DirectAbstractDeclarator r :Token (sh p)
                                           :AssignmentExpression (assignment-expression p true) :Token2 (must p \])))
              :else (do (dad-unexpected p) (recur r))))
-      (do (dad-unexpected p) (recur r)))))
+      (if (va-arg-star? p) r (do (dad-unexpected p) (recur r))))))
 
 (defn- specifier-qualifier-list [^Parser p]
   (loop [r nil prev nil accept-type-name true]

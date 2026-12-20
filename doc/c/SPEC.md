@@ -867,7 +867,8 @@ knows gcc's builtins the corpora and musl's headers use (122 distinct in c-tortu
 | `__builtin_bit_cast(T, e)` | `(bit-cast T e)` |
 
 `va_start`, `va_end`, `va_copy` and C23's one-argument `va_start` (`__builtin_c23_va_start`) are calls
-of their builtins. The rest of the builtins in scope for eval and AOT is C5's list (the corpora's and
+of their builtins. `__builtin_va_copy (d, s)` is never `d = s`, which cc's prelude makes of it and gcc refuses, `va_list` being an
+array; `__builtin_huge_vall ()` is a `long double` (queue 874). The rest of the builtins in scope for eval and AOT is C5's list (the corpora's and
 musl's); a builtin outside it is a class `builtin` (deferred).
 
 **Inline assembly** (GNU, `asm`): `(c/asm "template")` for a basic `asm`; extended `asm` is
