@@ -9,6 +9,12 @@
     e7ee0d0b3); a type 200,000 deep printed within 10 s, its text the expected one (about 0.2 s here, evaluated; the
     quadratic printer took 25 s at 100,000 on stage 0's compiled code, so about 100 s at 200,000, and overflowed the
     evaluated stack from 20,000).
+  - The value and metadata printers (after-tag 155, queue 853): value-str, typed-str and md-str of hand forms of every
+    kind printed as the recursive printer printed them (its texts at 1cbad3045, refusals included); a constant expression
+    (nested addrspacecasts), a metadata tuple and a specialized node's field each 100,000 deep printed within 10 s, their
+    texts the expected ones, and at 1,000 and 2,000 those of the recursive printer kept here (the evaluated recursive
+    printer overflows from about 20,000; stage 0's compiled one dies of Go's stack overflow at 100,000 for the constant
+    expression and 1,000,000 for metadata, and took 28 s for the tuple at 100,000).
   - The balance (842's review, M1): under the bound of 50, each kind 200 times side by side at one or two levels
     reads (a struct of 200 fields, 200 constant getelementptrs in an array, 200 metadata lines, 200 summary lines): a
     level not given back adds up past the bound.
@@ -21,7 +27,8 @@
     named (here max-nest-of on each; bounds-test.bash runs the namespace with abc, 0 and 20 in the environment).
   - The negative controls, each by the same judge: the bound lifted, the 50-deep modules read (the refusal's judge fails); the
     recursive printer (the base's, kept here) on the 200,000-deep type (the printer's judge fails); the whole text lexed
-    first, as the base's lexer did, the 100,000-deep type (the lexer's judge fails).
+    first, as the base's lexer did, the 100,000-deep type (the lexer's judge fails); the recursive value and metadata
+    printers (the base's, kept here) on the 100,000-deep constant expression and tuple (the printers' judge fails).
   Run: test/repr/llvm/bounds-test.bash."
   (:require [arbace.repr.llvm.read :as rd]
             [arbace.repr.llvm.print :as pr]
@@ -88,6 +95,95 @@
         r (deref fut (* 1000 secs) ::late)]
     (when (= r ::late) (future-cancel fut))
     (= r want)))
+
+(defn- recursive-value-str
+  "The base's value-str (print.ae at 1cbad3045) for the control's shapes, recursive: a global, nested addrspacecasts."
+  ^String [v]
+  (cond
+    (symbol? v) (str "@" (name v))
+    (and (seq? v) (= 'addrspacecast (first v))) (let [[_ t x t2] v] (str "addrspacecast (" t " " (recursive-value-str x) " to " t2 ")"))
+    :else (throw (ex-info "not a value of the control" {}))))
+
+(defn- recursive-md-str
+  "The base's md-str for the control's shapes, recursive: null, a string, a tuple, a specialized node's scope field."
+  ^String [m]
+  (cond
+    (= m 'null) "null"
+    (and (seq? m) (= '! (first m))) (let [x (second m)] (if (string? x) (str "!\"" x "\"") (str "!{" (str/join ", " (map recursive-md-str x)) "}")))
+    (and (seq? m) (= '!DIFoo (first m))) (str "!DIFoo(scope: " (recursive-md-str (nth m 2)) ")")
+    :else (throw (ex-info "not metadata of the control" {}))))
+
+(def ^:private deep-forms
+  "KIND -> [the printer's name, (fn [n] [a form KIND n deep, its text])]."
+  {"constant expression" ['value-str (fn [n] [(reduce (fn [v _] (list 'addrspacecast 'ptr v 'ptr)) 'g/h (range n))
+                                               (str (rep "addrspacecast (ptr " n) "@h" (rep " to ptr)" n))])]
+   "metadata tuple" ['md-str (fn [n] [(reduce (fn [x _] (list '! [x])) '(! "x") (range n)) (str (rep "!{" n) "!\"x\"" (rep "}" n))])]
+   "specialized node's field" ['md-str (fn [n] [(reduce (fn [x _] (list '!DIFoo :scope x)) 'null (range n))
+                                                (str (rep "!DIFoo(scope: " n) "null" (rep ")" n))])]})
+
+(defn- prints-within?
+  "The value and metadata printers' judge: `f` prints `x` within `secs` seconds, its text `want`."
+  [f x want ^long secs]
+  (let [fut (future (try (f x) (catch Throwable e e)))
+        r (deref fut (* 1000 secs) ::late)]
+    (when (= r ::late) (future-cancel fut))
+    (= r want)))
+
+(def ^:private value-cases
+  "value-str (:v), typed-str (:t) and md-str (:m) of hand forms: the form and the text the recursive printer gave at
+  1cbad3045 (THROW and its message: its refusal)."
+  '[[:v true "true"]
+    [:v 42 "42"]
+    [:v %x "%x"]
+    [:v (% "a b") "%\"a b\""]
+    [:v g/f "@f"]
+    [:v (g 3) "@3"]
+    [:v !7 "!7"]
+    [:v undef "undef"]
+    [:v (fp "1.5") "1.5"]
+    [:v (int "u0x1F") "u0x1F"]
+    [:v (c-string "a\u0001\"") "c\"a\\01\\22\""]
+    [:v (struct) "{}"]
+    [:v (struct [i8 1] [ptr null]) "{ i8 1, ptr null }"]
+    [:v (packed [i8 1]) "<{ i8 1 }>"]
+    [:v (packed) "<{}>"]
+    [:v (array [i8 1] [i8 2]) "[i8 1, i8 2]"]
+    [:v (vector [i32 0] [i32 poison]) "<i32 0, i32 poison>"]
+    [:v (getelementptr :inbounds (:inrange 1 2) i8 [ptr g/h] [i64 1] [i64 2]) "getelementptr inbounds inrange(1) (i8, ptr @h, i64 1, i64 2)"]
+    [:v (addrspacecast ptr g/h (ptr 1)) "addrspacecast (ptr @h to ptr addrspace(1))"]
+    [:v (trunc :nuw i64 (ptrtoint ptr g/h i64) i32) "trunc nuw (i64 ptrtoint (ptr @h to i64) to i32)"]
+    [:v (add :nuw :nsw i32 1 (sub i32 2 3)) "add nuw nsw (i32 1, i32 sub (i32 2, i32 3))"]
+    [:v (extractelement [(vector 2 i8) zeroinitializer] [i32 0]) "extractelement (<2 x i8> zeroinitializer, i32 0)"]
+    [:v (blockaddress g/f %bb) "blockaddress(@f, %bb)"]
+    [:v (dso_local_equivalent g/f) "dso_local_equivalent @f"]
+    [:v (no_cfi g/f) "no_cfi @f"]
+    [:v (splat [i32 7]) "splat (i32 7)"]
+    [:v (asm "nop" "~{memory}" sideeffect alignstack) "asm sideeffect alignstack \"nop\", \"~{memory}\""]
+    [:v (! "s") "!\"s\""]
+    [:v (!DILocation :line 3 :scope !1) "!DILocation(line: 3, scope: !1)"]
+    [:t [i32 1] "i32 1"]
+    [:t [metadata (! [!1 null])] "metadata !{!1, null}"]
+    [:t [ptr (getelementptr i8 [ptr g/h] [i64 1])] "ptr getelementptr (i8, ptr @h, i64 1)"]
+    [:t [(struct i8) (struct [i8 0])] "{ i8 } { i8 0 }"]
+    [:m !3 "!3"]
+    [:m null "null"]
+    [:m (! "x\\y") "!\"x\\\\y\""]
+    [:m (! []) "!{}"]
+    [:m (! [!1 (! [null]) [i32 7]]) "!{!1, !{null}, i32 7}"]
+    [:m [i64 5] "i64 5"]
+    [:m (!DIExpression DW_OP_plus_uconst 4) "!DIExpression(DW_OP_plus_uconst, 4)"]
+    [:m (!DIArgList [i32 1] [ptr %p]) "!DIArgList(i32 1, ptr %p)"]
+    [:m (!DILocalVariable :name "x" :arg 1 :scope !2 :flags (| DIFlagArtificial DIFlagObjectPointer) :type (!DIBasicType :name "int")) "!DILocalVariable(name: \"x\", arg: 1, scope: !2, flags: DIFlagArtificial | DIFlagObjectPointer, type: !DIBasicType(name: \"int\"))"]
+    [:m (!DICompositeType :tag DW_TAG_structure_type :elements (list !4 !5) :isDefinition true :value [i32 3]) "!DICompositeType(tag: DW_TAG_structure_type, elements: {!4, !5}, isDefinition: true, value: i32 3)"]
+    [:m (!DIFoo :line 3 :odd) "!DIFoo(line: 3)"]
+    [:v nil "THROW llvm print: value: nil"]
+    [:v (bogus 1) "THROW llvm print: value: (bogus 1)"]
+    [:v (struct [i8 (bogus 2)]) "THROW llvm print: value: (bogus 2)"]
+    [:v (blockaddress g/f) "THROW "]
+    [:m 5 "THROW llvm print: metadata: 5"]
+    [:m (! [(bogus)]) "THROW llvm print: metadata: (bogus)"]
+    [:t [(bogus) 1] "THROW llvm print: type: (bogus)"]
+    [:m (!DIFoo :k (bogus 3)) "THROW llvm print: metadata: (bogus 3)"]])
 
 (def ^:private cases
   "Every case of type-str: the form and the text the recursive printer gave at e7ee0d0b3."
@@ -160,6 +256,22 @@
         (check (= got want) (str "type-str " (pr-str t) " => " got))))
     (check (prints-deep? pr/type-str 200000 10) "type-str prints a type 200,000 deep within 10 s, its text the expected one")
     (control (prints-deep? quadratic-type-str 200000 10) "the recursive printer, a type 200,000 deep within 10 s")
+    ;; the value and metadata printers
+    (doseq [[k x want] value-cases]
+      (let [f ({:v pr/value-str :t pr/typed-str :m pr/md-str} k)
+            got (try (f x) (catch Exception e (str "THROW " (.getMessage e))))]
+        (check (= got want) (str ({:v "value-str " :t "typed-str " :m "md-str "} k) (pr-str x) " => " got))))
+    (doseq [[what [fname mk]] (sort deep-forms)]
+      (let [f ({'value-str pr/value-str 'md-str pr/md-str} fname)
+            rf ({'value-str recursive-value-str 'md-str recursive-md-str} fname)]
+        (doseq [n [1000 2000]]
+          (let [[x want] (mk n)]
+            (check (and (= want (rf x)) (prints-within? f x want 10)) (str fname ", a " what " " n " deep: the recursive printer's text"))))
+        (let [[x want] (mk 100000)]
+          (check (prints-within? f x want 10) (str fname " prints a " what " 100,000 deep within 10 s, its text the expected one"))
+          (control (prints-within? rf x want 10) (str "the recursive printer, a " what " 100,000 deep within 10 s")))))
+    (let [[x want] ((second (deep-forms "constant expression")) 100000)]
+      (check (prints-within? pr/typed-str ['ptr x] (str "ptr " want) 10) "typed-str prints a constant expression 100,000 deep within 10 s"))
     (println (str "bounds-test: " @n " cases, " @nc " controls, " @fails " failing"))
     (shutdown-agents)
     (System/exit (if (pos? @fails) 1 0))))

@@ -120,15 +120,34 @@
 (defn- flags-str ^String [fl]
   (str/join "" (map #(if (seq? %) (str (name (first %)) "(" (second %) ") ") (str (name %) " ")) fl)))
 
-(defn- gep-str ^String [x const?]
+;; value-str, typed-str and md-str (with a specialized node's fields) print from one work list into one StringBuilder
+;; (after-tag 155, queue 853), as type-str does: no recursion, so forms nested deeper than the reader's bound (c2r's, a
+;; lowering's, an emitter's) print, and the text is the recursive printer's, each part in its order (a malformed form's
+;; refusal the first one the recursive printer met).
+(deftype ^:private Job [k x])   ; a value (:value), a typed pair (:typed), metadata (:md), a field's value (:field), a
+                                ; type (:type), a value at (nth form i) (:nth, x [form i]) or a key's name (:name)
+
+(defn- joined
+  "The parts of `items` (each a part or a vector of parts) in order, `sep` between them."
+  [items ^String sep]
+  (let [out (java.util.ArrayList.)]
+    (doseq [[i x] (map-indexed vector items)]
+      (when (pos? i) (.add out sep))
+      (if (vector? x) (.addAll out ^java.util.Collection x) (.add out x)))
+    out))
+
+(defn- jobs [k xs] (map #(Job. k %) xs))
+
+(defn- gep-parts [x const?]
   (let [[fl [t base & idxs]] (split-with #(or (keyword? %) (and (seq? %) (keyword? (first %)))) (rest x))
         fl (vec fl)]
-    (str "getelementptr " (flags-str fl) (when const? "(") (type-str t) ", " (typed-str base)
-         (apply str (map #(str ", " (typed-str %)) (take-while vector? idxs))) (when const? ")"))))
+    (concat [(str "getelementptr " (flags-str fl) (when const? "(") (type-str t) ", ") (Job. :typed base)]
+            (mapcat #(vector ", " (Job. :typed %)) (take-while vector? idxs))
+            [(if const? ")" "")])))
 
-(defn value-str
-  "A value's text (no type)."
-  ^String [v]
+(defn- value-parts
+  "A value's text, or its parts in order (strings and jobs)."
+  [v]
   (cond
     (true? v) "true"
     (false? v) "false"
@@ -137,73 +156,109 @@
     (global? v) (global-str v)
     (meta-sym? v) (str v)
     (symbol? v) (name v)
-    (vector? v) (typed-str v)
+    (vector? v) [(Job. :typed v)]
     (seq? v)
     (let [h (first v)]
       (cond
-        (= h 'fp) (second v)
-        (= h 'int) (second v)
+        (= h 'fp) (str (second v))
+        (= h 'int) (str (second v))
         (= h 'c-string) (str "c" (qstr (second v)))
-        (= h 'struct) (if (next v) (str "{ " (str/join ", " (map typed-str (rest v))) " }") "{}")
-        (= h 'packed) (if (next v) (str "<{ " (str/join ", " (map typed-str (rest v))) " }>") "<{}>")
-        (= h 'array) (str "[" (str/join ", " (map typed-str (rest v))) "]")
-        (= h 'vector) (str "<" (str/join ", " (map typed-str (rest v))) ">")
-        (md-head? h) (md-str v)
-        (= h 'getelementptr) (gep-str v true)
-        (cast-ops h) (let [[fl [t x t2]] (split-flags (rest v))] (str (name h) " " (flags-str fl) "(" (type-str t) " " (value-str x) " to " (type-str t2) ")"))
-        (bin-ops h) (let [[fl [t a b]] (split-flags (rest v))] (str (name h) " " (flags-str fl) "(" (type-str t) " " (value-str a) ", " (type-str t) " " (value-str b) ")"))
-        ('#{extractelement insertelement shufflevector ptrauth} h) (str (name h) " (" (str/join ", " (map typed-str (rest v))) ")")
-        (= h 'blockaddress) (str "blockaddress(" (value-str (nth v 1)) ", " (value-str (nth v 2)) ")")
-        (#{'dso_local_equivalent 'no_cfi} h) (str (name h) " " (value-str (second v)))
-        (= h 'splat) (str "splat (" (typed-str (second v)) ")")
+        (= h 'struct) (if (next v) (concat ["{ "] (joined (jobs :typed (rest v)) ", ") [" }"]) "{}")
+        (= h 'packed) (if (next v) (concat ["<{ "] (joined (jobs :typed (rest v)) ", ") [" }>"]) "<{}>")
+        (= h 'array) (concat ["["] (joined (jobs :typed (rest v)) ", ") ["]"])
+        (= h 'vector) (concat ["<"] (joined (jobs :typed (rest v)) ", ") [">"])
+        (md-head? h) [(Job. :md v)]
+        (= h 'getelementptr) (gep-parts v true)
+        (cast-ops h) (let [[fl [t x t2]] (split-flags (rest v))]
+                       [(str (name h) " " (flags-str fl) "(" (type-str t) " ") (Job. :value x) " to " (Job. :type t2) ")"])
+        (bin-ops h) (let [[fl [t a b]] (split-flags (rest v))]
+                      [(str (name h) " " (flags-str fl) "(" (type-str t) " ") (Job. :value a) ", " (Job. :type t) " " (Job. :value b) ")"])
+        ('#{extractelement insertelement shufflevector ptrauth} h) (concat [(str (name h) " (")] (joined (jobs :typed (rest v)) ", ") [")"])
+        (= h 'blockaddress) ["blockaddress(" (Job. :value (nth v 1)) ", " (Job. :nth [v 2]) ")"]
+        (#{'dso_local_equivalent 'no_cfi} h) [(str (name h) " ") (Job. :value (second v))]
+        (= h 'splat) ["splat (" (Job. :typed (second v)) ")"]
         (= h 'asm) (let [[_ a c & fl] v] (str "asm " (apply str (map #(str (name %) " ") fl)) (qstr a) ", " (qstr c)))
         :else (fail "value" v)))
     :else (fail "value" v)))
 
-(defn typed-str ^String [[t v]] (str (type-str t) " " (if (= t 'metadata) (md-str v) (value-str v))))
+(defn- typed-parts [x]
+  (let [[t v] x] [(str (type-str t) " ") (Job. (if (= t 'metadata) :md :value) v)]))
 
-;; ---------------------------------------------------------------------------------------------
-;; Metadata
-
-(declare di-str)
-
-(defn md-str
-  "A metadata operand's text."
-  ^String [m]
+(defn- md-parts
+  "A metadata operand's text, or its parts in order."
+  [m]
   (cond
     (meta-sym? m) (str m)
     (= m 'null) "null"
-    (vector? m) (typed-str m)
+    (vector? m) [(Job. :typed m)]
     (and (seq? m) (= (first m) '!)) (let [x (second m)]
-                                      (if (string? x) (str "!" (qstr x)) (str "!{" (str/join ", " (map md-str x)) "}")))
-    (and (seq? m) (md-head? (first m))) (di-str m)
+                                      (if (string? x) (str "!" (qstr x)) (concat ["!{"] (joined (jobs :md x) ", ") ["}"])))
+    (and (seq? m) (md-head? (first m)))
+    ;; a specialized node: !NAME(key: value, ...) or !NAME(operand, ...)
+    (let [[h & xs] m]
+      (concat [(str (name h) "(")]
+              (if (keyword? (first xs))
+                (joined (map (fn [[k v]] [(Job. :name k) ": " (Job. :field v)]) (partition 2 xs)) ", ")
+                (joined (jobs :field xs) ", "))
+              [")"]))
     :else (fail "metadata" m)))
 
-(defn- di-value-str
-  "A specialized node's field value or operand."
-  ^String [v]
+(defn- field-parts
+  "A specialized node's field value or operand: its text, or its parts in order."
+  [v]
   (cond
     (string? v) (qstr v)
     (true? v) "true"
     (false? v) "false"
     (integer? v) (str v)
-    (vector? v) (typed-str v)
+    (vector? v) [(Job. :typed v)]
     (meta-sym? v) (str v)
     (symbol? v) (name v)
-    (and (seq? v) (= (first v) '|)) (str/join " | " (map di-value-str (rest v)))
-    (and (seq? v) (= (first v) 'list)) (str "{" (str/join ", " (map md-str (rest v))) "}")
-    (seq? v) (md-str v)
+    (and (seq? v) (= (first v) '|)) (joined (jobs :field (rest v)) " | ")
+    (and (seq? v) (= (first v) 'list)) (concat ["{"] (joined (jobs :md (rest v)) ", ") ["}"])
+    (seq? v) [(Job. :md v)]
     :else (fail "a field's value" v)))
 
-(defn- di-str
-  "A specialized node: !NAME(key: value, ...) or !NAME(operand, ...)."
+(defn- print-parts
+  "The text of `parts` (strings and jobs) in order: one StringBuilder, a stack of the parts still to print."
+  ^String [parts]
+  (let [sb (StringBuilder.)
+        ^java.util.ArrayList todo (java.util.ArrayList.)
+        push! (fn [ps] (let [ps (vec ps)] (loop [i (dec (count ps))] (when (>= i 0) (.add todo (nth ps i)) (recur (dec i))))))]
+    (push! parts)
+    (while (not (.isEmpty todo))
+      (let [x (.remove todo (int (dec (.size todo))))]
+        (if (instance? Job x)
+          (let [k (.-k ^Job x) y (.-x ^Job x)
+                ps (case k
+                     :value (value-parts y)
+                     :typed (typed-parts y)
+                     :md (md-parts y)
+                     :field (field-parts y)
+                     :type (type-str y)
+                     :nth (let [[f i] y] [(Job. :value (nth f i))])
+                     :name (name y))]
+            (if (string? ps) (.append sb ^String ps) (push! ps)))
+          (.append sb ^String x))))
+    (str sb)))
+
+(defn value-str
+  "A value's text (no type)."
+  ^String [v]
+  ;; (fp X) and (int X): X itself, as the recursive printer gave it
+  (if (and (seq? v) (#{'fp 'int} (first v))) (second v) (print-parts [(Job. :value v)])))
+
+(defn typed-str ^String [x] (print-parts [(Job. :typed x)]))
+
+;; ---------------------------------------------------------------------------------------------
+;; Metadata
+
+(defn md-str
+  "A metadata operand's text."
   ^String [m]
-  (let [[h & xs] m]
-    (str (name h) "("
-         (if (keyword? (first xs))
-           (str/join ", " (map (fn [[k v]] (str (name k) ": " (di-value-str v))) (partition 2 xs)))
-           (str/join ", " (map di-value-str xs)))
-         ")")))
+  (print-parts [(Job. :md m)]))
+
+(defn- gep-str ^String [x const?] (print-parts (gep-parts x const?)))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Instructions

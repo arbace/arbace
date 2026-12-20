@@ -222,9 +222,9 @@ equal, no judge differs and one judge is `same`.
   - `read-tokens` reads from a cursor `lex` gave, `tokens-lexed` tells how far it lexed (bounds-test's judge).
 - **A refusal ends the reading.** In mode :full's partial reading, the refusal ends the reading as an LLParser error does.
   The level is not given back on a throw.
-- **Not bounded.** The printers of values and metadata (`value-str`, `typed-str`, `md-str`) and the walkers over forms
-  (the verifier, mode :full, the mutator) still recurse. On forms the reader gives they stay within its 1,000 levels;
-  forms another tool builds deeper reach the evaluator's or Go's stack.
+- **Not bounded.** The walkers over forms (the verifier, mode :full, the mutator) and the summary printer (`sum-str`) still
+  recurse. On forms the reader gives they stay within its 1,000 levels; forms another tool builds deeper reach the
+  evaluator's or Go's stack. The printers of values and metadata no longer recurse (below).
 
 **The type printer.** `arbace.repr.llvm.print/type-str` builds the text once, in one StringBuilder from a work list, with
 no recursion, so its time is linear in the type's size.
@@ -234,6 +234,21 @@ no recursion, so its time is linear in the type's size.
 - Its texts are the base's byte for byte: every case on hand forms, and the nested arrays, structs, function types,
   pointers and a mix of all seven kinds at 1,000 and 20,000 levels (and the arrays at 100,000 against stage 0's compiled
   base).
+
+**The value and metadata printers (after-tag 155, queue 853).** `value-str`, `typed-str` and `md-str`, a specialized
+node's fields with them, print the same way: one StringBuilder from a work list of strings and jobs (a value, a typed
+pair, metadata, a field's value, a type), no recursion. Forms another tool builds (c2r, a lowering, an emitter) print at
+any depth.
+- The recursive printer they replace: evaluated, a StackOverflowError at 100,000 levels for a constant expression
+  (nested `addrspacecast`s) and a metadata tuple; stage 0's compiled one died of Go's stack overflow (rc 2) at 100,000
+  for the constant expression and at 1,000,000 for the tuple, and took 28 s for the tuple at 100,000 (quadratic).
+- Now, evaluated: 1.4 s for the constant expression and 1.0 s for the tuple at 100,000.
+- The texts are the base's byte for byte, each part in the base's order, so a malformed form's refusal is the first the
+  base met: the hand forms of the test; print-module of the 1,989 modules read of 2,000 llvm/test files; value-str,
+  typed-str, md-str and a getelementptr instruction's inst-str, each of 20,000 random forms to depth 7 with malformed parts
+  (80,000, their refusals compared);
+  the nested forms at 1,000 and 2,000 levels, and the tuple at 100,000 against stage 0's compiled base.
+- `(fp X)` and `(int X)` at the top give X itself, as before.
 
 **The checks.** test/repr/llvm/bounds-test.bash (test/repr/llvm/bounds_test.ae), run by controls-test.bash in the
 llvm-essential step:
@@ -248,7 +263,11 @@ llvm-essential step:
   metadata 5,000,000 deep (30 MB, 15 MB) refused by name, and the forms of the tokens lexed as asked those of all of them
   lexed first (the side-by-side modules, each kind 40 deep);
 - type-str's cases and a type 200,000 deep printed within 10 s, its text the expected one;
-- its six controls, the bound lifted for each kind, the whole text lexed first and the recursive printer, each failing.
+- value-str's, typed-str's and md-str's cases (52 hand forms, 8 of them refusals); a constant expression, a metadata
+  tuple and a specialized node's field 100,000 deep printed within 10 s, their texts the expected ones, and at 1,000 and
+  2,000 those of the recursive printer kept in the test; typed-str of the constant expression at 100,000;
+- its nine controls, the bound lifted for each kind, the whole text lexed first and the recursive printers (a type, a
+  constant expression, a tuple, a field), each failing.
 
 ### 6.1 Mode `:full` (LLS18 (a), LL8)
 
