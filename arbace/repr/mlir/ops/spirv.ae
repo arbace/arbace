@@ -8,6 +8,7 @@
   getNumElements over the types' text: the forms hold SPIR-V's types opaque), over the custom-syntax API of
   arbace.repr.mlir.asm (doc/mlir/ASM-API.md). Loading it registers them. Apache-2.0 WITH LLVM-exception (LICENSE.md)."
   (:require [arbace.repr.mlir.asm :as a]
+            [arbace.repr.mlir.lex :as l]
             [arbace.repr.mlir.ops.build :as b]
             [arbace.repr.mlir.ops.common :as c]
             [arbace.repr.mlir.ops.function :as f]
@@ -21,7 +22,8 @@
 (defn- tt ^String [t] (a/type-text t))
 (defn- spirv-type? "The type's text names the SPIR-V type `!spirv.MNEMONIC<`." [t ^String mnemonic]
   (.startsWith (tt t) (str "!spirv." mnemonic "<")))
-(defn- int-of [x] (when (and (seq? x) (= 'int (first x))) (second x)))
+;; an attribute through its aliases (task 876)
+(defn- int-of [x] (let [x (l/seen x)] (when (and (seq? x) (= 'int (first x))) (second x))))
 (defn- seen
   "The type `t` as the C++ holds it after parseType: through the section's aliases (DECISION 633-E1-9; queue 633, P8), `p` a
   parser or a printer. asm's *broken* :spirv-alias-unresolved: as written (the unit controls)."
@@ -111,7 +113,8 @@
   ;; mlir/lib/Dialect/SPIRV/IR/SPIRVOps.cpp: getElementType(Type, Attribute, OpAsmParser&, SMLoc) and the overloads it
   ;; calls (a Type streamed into a diagnostic is quoted: DiagnosticArgument::print)
   [p t indices ^long loc]
-  (let [err (fn [msg] (c/emit-error! p loc msg))]
+  (let [err (fn [msg] (c/emit-error! p loc msg))
+        indices (l/seen indices)]
     (when-not (vector? indices) (err "expected a 32-bit integer array attribute for 'indices'"))
     (when (empty? indices) (err "expected at least one index for spirv.CompositeExtract"))
     (let [index-vals (mapv (fn [x] (or (int-of x) (err (str "expected an 32-bit integer for index, but found '"
@@ -140,7 +143,7 @@
   (let [value (a/parse-attribute p)
         _ (a/add-attribute! state "value" value)
         ;; the decisions see a type written through an alias as the aliased type (DECISION 633-E1-9; queue 633, P8)
-        t0 (typed-attr-type value)
+        t0 (typed-attr-type (l/seen value))
         t1 (if (or (= 'none t0) (tensor-type? (seen p t0))) (do (a/parse-colon p) (a/parse-type p)) t0)
         t2 (if (and (spirv-type? (seen p t1) "arm.tensor") (a/parse-optional-colon p)) (a/parse-type p) t1)]
     (a/add-type! state t2)))
@@ -165,8 +168,8 @@
 (defn- constant-result-names
   ;; mlir/lib/Dialect/SPIRV/IR/SPIRVOps.cpp: spirv::ConstantOp::getAsmResultNames
   [op]
-  (let [t (first (a/op-result-types op))
-        v (a/op-attr op "value")
+  (let [t (l/seen (first (a/op-result-types op)))
+        v (l/seen (a/op-attr op "value"))
         [signedness width] (int-type-info t)
         int-cst (cond (or (true? v) (false? v)) (if v 1 0) :else (int-of v))]
     (if (and int-cst width (= 1 (long width)))
@@ -181,7 +184,7 @@
         (when (or width (b/float-type? t))
           (.append sb (str "_" (tt t))))
         (when (and (seq? t) (= 'vector (first t)))
-          (let [[_ dims elt] t]
+          (let [[_ dims elt] t elt (l/seen elt)]
             (.append sb (str "_vec_" (first dims)))
             (when (or (int-type-info elt) (b/float-type? elt))
               (.append sb (str "x" (tt elt))))))
@@ -378,7 +381,7 @@
     (do (a/parse-lparen p)
         (let [loc (a/get-current-location p)
               built-in (a/parse-attribute p)]
-          (when-not (string? built-in) (c/emit-error! p loc "invalid kind of attribute specified"))
+          (when-not (string? (l/seen built-in)) (c/emit-error! p loc "invalid kind of attribute specified"))
           (a/add-attribute! state "built_in" built-in))
         (a/parse-rparen p)))
   ;; Parse other attributes
@@ -389,7 +392,7 @@
   [q op elided]
   (let [descriptor-set (int-of (c/get-attr op "descriptor_set"))
         binding (int-of (c/get-attr op "binding"))
-        built-in (c/get-attr op "built_in")
+        built-in (l/seen (c/get-attr op "built_in"))
         elided (cond-> elided
                  (and descriptor-set binding) (into ["descriptor_set" "binding"])
                  (string? built-in) (conj "built_in"))]
@@ -411,7 +414,7 @@
     (a/parse-lparen p)
     (let [loc (a/get-current-location p)
           init-symbol (a/parse-attribute p)]
-      (when-not (and (seq? init-symbol) (= 'sym (first init-symbol)) (= 2 (count init-symbol)))
+      (when-not (let [x (l/seen init-symbol)] (and (seq? x) (= 'sym (first x)) (= 2 (count x))))
         (c/emit-error! p loc "invalid kind of attribute specified"))
       (a/add-attribute! state "initializer" init-symbol))
     (a/parse-rparen p))
@@ -427,7 +430,7 @@
 (defn- print-global-variable
   ;; mlir/lib/Dialect/SPIRV/IR/SPIRVOps.cpp: spirv::GlobalVariableOp::print
   [q op]
-  (let [initializer (c/get-attr op "initializer")]
+  (let [initializer (l/seen (c/get-attr op "initializer"))]
     ;; Print variable name.
     (a/print-string q " ")
     (a/print-symbol-name q (c/get-attr op "sym_name"))
@@ -453,9 +456,10 @@
   (parse-enum-keyword-attr p state "memory_model" memory-models)
   (when (a/parse-optional-keyword p "requires")
     (let [loc (a/get-current-location p)
-          vce-triple (a/parse-attribute p)]
-      (when-not (and (seq? vce-triple) (#{'dialect-attr 'opaque-attr} (first vce-triple)) (= "spirv" (nth vce-triple 1))
-                     (.startsWith ^String (str (nth vce-triple 2)) "vce"))
+          vce-triple (a/parse-attribute p)
+          vce (l/seen vce-triple)]
+      (when-not (and (seq? vce) (#{'dialect-attr 'opaque-attr} (first vce)) (= "spirv" (nth vce 1))
+                     (.startsWith ^String (str (nth vce 2)) "vce"))
         (c/emit-error! p loc "invalid kind of attribute specified"))
       (a/add-attribute! state "vce_triple" vce-triple)))
   (b/add-attrs! state (a/parse-optional-attr-dict-with-keyword p))
