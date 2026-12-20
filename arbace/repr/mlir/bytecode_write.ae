@@ -516,31 +516,42 @@
                                         nil)))
                             forms))
         memo (java.util.HashMap.)]
+    ;; [form height]: the levels inside the aliases' expansions counted (d, nil outside one), a chain of aliases each
+    ;; wrapping the last refused by name past MAX-NEST (after-tag 219: this walk recursed on it, StackOverflowError by
+    ;; 3,000), as lex/expand-aliases counts them; the memo's hit charges its height
     (letfn [(key-of [a] [(if (= 'type-alias (first a)) :type :attr) (second a)])
-            (res [a seen]
-              (or (.get memo (key-of a))
-                  (let [ks (volatile! seen)
-                        ;; the chain of links in a loop, each a definition's (a cycle only in forms made by hand)
-                        value-of (fn [a] (let [k (key-of a) v (get defs k)]
-                                           (when (contains? @ks k) (refuse! (str "a cyclic alias " (second k)) {:what :alias}))
-                                           (when (nil? v) (refuse! (str "an undefined alias " (pr-str k)) {:what :alias :name (second k)}))
-                                           (vswap! ks conj k)
-                                           v))
-                        r (walk (l/alias-end a nil value-of nil) @ks)]
-                    (.put memo (key-of a) r)
-                    r)))
-            (text-of [seen]
+            (deep! [d] (throw (ex-info (str "an alias's expansion nests " d " deep, past MAX-NEST (" l/*max-nest* ")")
+                                       {:mlir/refused :nest :depth d :max-nest l/*max-nest*})))
+            (res [a seen d]
+              (let [e (or (.get memo (key-of a))
+                          (let [ks (volatile! seen)
+                                ;; the chain of links in a loop, each a definition's (a cycle only in forms made by hand)
+                                value-of (fn [a] (let [k (key-of a) v (get defs k)]
+                                                   (when (contains? @ks k) (refuse! (str "a cyclic alias " (second k)) {:what :alias}))
+                                                   (when (nil? v) (refuse! (str "an undefined alias " (pr-str k)) {:what :alias :name (second k)}))
+                                                   (vswap! ks conj k)
+                                                   v))
+                                e (walk (l/alias-end a nil value-of nil) @ks (or d 0))]
+                            (.put memo (key-of a) e)
+                            e))
+                    dd (+ (long (or d 0)) (long (second e)))]
+                (when (> dd (long l/*max-nest*)) (deep! dd))
+                e))
+            (text-of [seen d]
               (fn [h nm] (let [k [(if (= h 'type-alias) :type :attr) nm]]
-                           (when (contains? defs k) (let [r (res (list h nm) seen)] (if (= h 'type-alias) (p/type-str r) (p/attr-str r)))))))
-            (walk [x seen]
+                           (when (contains? defs k) (let [r (first (res (list h nm) seen d))] (if (= h 'type-alias) (p/type-str r) (p/attr-str r)))))))
+            (parts [xs seen d] (let [rs (mapv #(walk % seen (when d (inc (long d)))) xs)]
+                                 [(mapv first rs) (inc (long (reduce max 0 (map second rs))))]))
+            (walk [x seen d]
+              (when (and d (> (long d) (long l/*max-nest*))) (deep! d))
               (cond
-                (and (seq? x) (contains? '#{attr-alias type-alias} (first x))) (res x seen)
+                (and (seq? x) (contains? '#{attr-alias type-alias} (first x))) (res x seen d)
                 ;; the read forms' meta kept (a map's own tree, an elided layout); an opaque body's aliases expanded (task 876)
-                (seq? x) (let [x (p/opaque-aliases-expanded x (text-of seen))] (with-meta (apply list (map #(walk % seen) x)) (meta x)))
-                (vector? x) (with-meta (mapv #(walk % seen) x) (meta x))
-                (map? x) (into (empty x) (map (fn [[k v]] [k (walk v seen)]) x))
-                :else x))]
-      (vec (keep (fn [x] (when-not (and (seq? x) (contains? '#{attr-alias-def type-alias-def} (first x))) (walk x #{})))
+                (seq? x) (let [x (p/opaque-aliases-expanded x (text-of seen d)) [ys h] (parts x seen d)] [(with-meta (apply list ys) (meta x)) h])
+                (vector? x) (let [[ys h] (parts x seen d)] [(with-meta ys (meta x)) h])
+                (map? x) (let [ks (keys x) [ys h] (parts (vals x) seen d)] [(into (empty x) (map vector ks ys)) h])
+                :else [x 0]))]
+      (vec (keep (fn [x] (when-not (and (seq? x) (contains? '#{attr-alias-def type-alias-def} (first x))) (first (walk x #{} nil))))
                  forms)))))
 
 (defn- inherent-names

@@ -392,84 +392,50 @@
     (if-let [s *alias-scope*] (alias-end x nil (nth s 0) (nth s 1)) x)
     x))
 
-(defn seen-all
-  "`x` with every alias in it seen through (seen), throughout: what MLIR's uniqued type or attribute is, to compare two
-  forms as Type's and Attribute's operator== compare them (task 876). An alias's expansion is made once a call and shared,
-  so that `!tN = tuple<!tN-1, !tN-1>` costs its definitions, not its tree; the memo keeps each expansion's height, and an
-  expansion deeper than MAX-NEST is refused by name (:mlir/refused :nest), as names/canon's is."
-  [x]
-  (if-not *alias-scope*
-    x
-    (let [memo (java.util.HashMap.)
-          deep! (fn [^long d] (throw (ex-info (str "an alias's expansion nests " d " deep, past MAX-NEST (" *max-nest* ")")
-                                              {:mlir/refused :nest :depth d :max-nest *max-nest*})))
-          ;; [form height]: height the levels below x
-          walk (fn walk [x ^long d]
-                 (when (> d (long *max-nest*)) (deep! d))
-                 (let [parts (fn [xs] (let [rs (mapv #(walk % (inc d)) xs)]
-                                        [(mapv first rs) (inc (long (reduce max 0 (map second rs))))]))]
-                   (cond (and (seq? x) (let [h (first x)] (or (= 'type-alias h) (= 'attr-alias h))))
-                         (let [k [(first x) (second x)]
-                               [r ^long h :as e] (or (.get memo k)
-                                                     (let [v (seen x) e (if (identical? v x) [x 0] (walk v d))]
-                                                       (.put memo k e) e))]
-                           (when (> (+ d h) (long *max-nest*)) (deep! (+ d h)))
-                           e)
-                         (seq? x) (let [[ys h] (parts x)]
-                                    [(if (every? true? (map identical? ys x)) x (with-meta (apply list ys) (meta x))) h])
-                         (vector? x) (let [[ys h] (parts x)] [(if (every? true? (map identical? ys x)) x ys) h])
-                         (map? x) (let [ks (keys x) [ys h] (parts (vals x))]
-                                    [(if (every? true? (map identical? ys (vals x))) x (zipmap ks ys)) h])
-                         :else [x 0])))]
-      (first (walk x 0)))))
-
-(defn- alias-value-in [^objects st v]
-  (.get (if (= 'type-alias (first v)) (type-alias-values st) (attr-alias-values st)) (second v)))
-
-(defn resolve-alias "alias-end of a type or an attribute, the aliases defined so far in the parser state `st`." [st x]
-  (alias-end x nil #(alias-value-in st %) st))
-
-(def ^:dynamic *alias-scope*
-  "The aliases a form is seen through where no parser state is at hand (task 876): nil, or [value-of st] as alias-end takes
-  them, bound by the reader to its section's state (generic/parse-section) and by the printer to the section's definitions
-  (asm/section-items), so that the helpers which look at a type or an attribute (ops/common's shaped-type?, element-type,
-  ..., llvm's compatible-type?, asm's accessors) see an alias's value while the forms keep the alias as written (the user,
-  2026-12-08: MLIR's forms stay faithful)."
-  nil)
-
-(defn alias-scope "*alias-scope*'s value for the parser state `st`." [st] [#(alias-value-in st %) st])
-
-(defn seen
-  "`x` seen through its aliases in *alias-scope* (alias-end, a chain past MAX-NEST refused by name), as it is outside one or
-  when it is no alias."
-  [x]
-  (if (and (seq? x) (let [h (first x)] (or (= 'type-alias h) (= 'attr-alias h))))
-    (if-let [s *alias-scope*] (alias-end x nil (nth s 0) (nth s 1)) x)
-    x))
+(defn expand-aliases
+  "`x` with every alias in it replaced by its value, throughout, the one expansion of every walk over forms (task 876,
+  after-tag 219 and 220): `value-of` (fn [alias-form] its value, nil when undefined), a chain of aliases followed by
+  alias-end (past MAX-NEST refused by name); `undefined` (fn [alias-form]) what an alias with no value becomes (it may
+  throw); `pre`, when given, (fn [form expand]) applied to each list before its parts are walked (an opaque body's aliases:
+  print/opaque-aliases-expanded), `expand` expanding a form there. An alias's expansion is made once a call and shared, so
+  that `!tN = tuple<!tN-1, !tN-1>` costs its definitions, not its tree (after-tag 194's shape); the levels inside the
+  aliases' expansions are counted, a chain of aliases each wrapping the last refused by name past MAX-NEST
+  (:mlir/refused :nest; the walks recursed on it and overflowed between 3,000 and 6,000, 219), a memo's hit charging its
+  height. The forms' metadata kept; a part that holds no alias kept identical."
+  ([x value-of undefined] (expand-aliases x value-of undefined nil))
+  ([x value-of undefined pre]
+   (let [memo (java.util.HashMap.)
+         deep! (fn [^long d] (throw (ex-info (str "an alias's expansion nests " d " deep, past MAX-NEST (" *max-nest* ")")
+                                             {:mlir/refused :nest :depth d :max-nest *max-nest*})))
+         alias? (fn [x] (and (seq? x) (let [h (first x)] (or (= 'type-alias h) (= 'attr-alias h)))))
+         ;; [form height]; d nil outside an alias's expansion, else the levels inside expansions so far
+         walk (fn walk [x d]
+                (when (and d (> (long d) (long *max-nest*))) (deep! d))
+                (let [d1 (when d (inc (long d)))
+                      parts (fn [xs] (let [rs (mapv #(walk % d1) xs)] [(mapv first rs) (inc (long (reduce max 0 (map second rs))))]))]
+                  (cond (alias? x)
+                        (let [k [(first x) (second x)]
+                              e (or (.get memo k)
+                                    (let [v (alias-end x nil value-of nil)
+                                          e (if (alias? v) [(undefined v) 0] (walk v (or d 0)))]
+                                      (.put memo k e) e))
+                              dd (+ (long (or d 0)) (long (second e)))]
+                          (when (> dd (long *max-nest*)) (deep! dd))
+                          e)
+                        (seq? x) (let [x (if pre (pre x (fn [y] (first (walk y d)))) x) [ys h] (parts x)]
+                                   [(if (every? true? (map identical? ys x)) x (with-meta (apply list ys) (meta x))) h])
+                        (vector? x) (let [[ys h] (parts x)] [(if (every? true? (map identical? ys x)) x (with-meta ys (meta x))) h])
+                        (map? x) (let [ks (keys x) vs (vals x) [ys h] (parts vs)]
+                                   [(if (every? true? (map identical? ys vs)) x (into (empty x) (map vector ks ys))) h])
+                        :else [x 0])))]
+     (first (walk x nil)))))
 
 (defn seen-all
-  "`x` with every alias in it seen through (seen), throughout: what MLIR's uniqued type or attribute is, to compare two
-  forms as Type's and Attribute's operator== compare them (task 876). An alias's expansion is made once a call and shared,
-  so that `!tN = tuple<!tN-1, !tN-1>` costs its definitions, not its tree; an expansion deeper than MAX-NEST is refused by
-  name (:mlir/refused :nest), as names/canon's is."
+  "`x` with every alias in it seen through (expand-aliases in *alias-scope*; an undefined one as it is), throughout: what
+  MLIR's uniqued type or attribute is, to compare two forms as Type's and Attribute's operator== compare them (task 876)."
   [x]
-  (if-not *alias-scope*
-    x
-    (let [memo (java.util.HashMap.)
-          walk (fn walk [x ^long d]
-                 (when (> d (long *max-nest*))
-                   (throw (ex-info (str "an alias's expansion nests " d " deep, past MAX-NEST (" *max-nest* ")")
-                                   {:mlir/refused :nest :depth d :max-nest *max-nest*})))
-                 (cond (and (seq? x) (let [h (first x)] (or (= 'type-alias h) (= 'attr-alias h))))
-                       (let [k [(first x) (second x)]]
-                         (if (.containsKey memo k)
-                           (.get memo k)
-                           (let [v (seen x) r (if (identical? v x) x (walk v d))] (.put memo k r) r)))
-                       (seq? x) (let [ys (mapv #(walk % (inc d)) x)] (if (every? true? (map identical? ys x)) x (with-meta (apply list ys) (meta x))))
-                       (vector? x) (let [ys (mapv #(walk % (inc d)) x)] (if (every? true? (map identical? ys x)) x ys))
-                       (map? x) (let [ys (into {} (map (fn [[k v]] [k (walk v (inc d))])) x)] (if (= ys x) x ys))
-                       :else x))]
-      (walk x 0))))
+  (if-let [s *alias-scope*] (expand-aliases x (nth s 0) identity) x))
+
 (defn resolve-type-alias "alias-end of a type in the parser state `st`." [st t] (alias-end t 'type-alias #(alias-value-in st %) st))
 (defn resolve-attr-alias "alias-end of an attribute in the parser state `st`." [st a] (alias-end a 'attr-alias #(alias-value-in st %) st))
 

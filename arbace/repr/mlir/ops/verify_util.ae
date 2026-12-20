@@ -35,18 +35,18 @@
   (let [defs (into {} (for [x forms :when (and (seq? x) (= 'attr-alias-def (first x)))] [(second x) (nth x 2)]))
         tdefs (into {} (for [x forms :when (and (seq? x) (= 'type-alias-def (first x)))] [(second x) (nth x 2)]))
         n->o (IdentityHashMap.) o->n (IdentityHashMap.)
-        same? (fn [xs ys] (every? true? (map identical? xs ys)))
         value-of (fn [a] ((if (= 'type-alias (first a)) tdefs defs) (second a)))
-        sub (fn sub [x]
-              (cond (and (seq? x) (contains? '#{attr-alias type-alias} (first x)) (some? (value-of x))) (sub (l/alias-end x nil value-of nil))
-                    (seq? x) (let [ys (mapv sub x)]
-                               (if (same? x ys) x (let [y (with-meta (apply list ys) (meta x))] (.put n->o y x) (.put o->n x y) y)))
-                    (vector? x) (let [ys (mapv sub x)] (if (same? x ys) x (with-meta ys (meta x))))
-                    (map? x) (let [ys (into {} (map (fn [[k v]] [k (sub v)])) x)]
-                               (if (every? (fn [[k v]] (identical? v (get ys k))) x) x ys))
-                    :else x))]
+        ;; the forms' expansion by lex/expand-aliases (task 876, after-tag 219: a chain of wraps recursed here), then the copy's
+        ;; lists paired with the forms', in step (an alias's expansion holds no op: the ops are the forms' own lists)
+        pair (fn pair [x y]
+               (when-not (identical? x y)
+                 (cond (and (seq? x) (contains? '#{attr-alias type-alias} (first x))) nil
+                       (seq? x) (do (.put n->o y x) (.put o->n x y) (dorun (map pair x y)))
+                       (vector? x) (dorun (map pair x y))
+                       (map? x) (doseq [[k v] x] (pair v (get y k))))))]
     ;; the definitions themselves hold no op: a chain only they use is not followed
-    (doseq [x forms :when (not (and (seq? x) (contains? '#{attr-alias-def type-alias-def} (first x))))] (sub x))
+    (doseq [x forms :when (not (and (seq? x) (contains? '#{attr-alias-def type-alias-def} (first x))))]
+      (pair x (l/expand-aliases x value-of identity)))
     {:n->o n->o :o->n o->n}))
 
 (defn- build-context

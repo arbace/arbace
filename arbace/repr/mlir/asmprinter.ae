@@ -87,17 +87,14 @@
   (let [defs (into {} (for [x forms :when (and (seq? x) (= 'attr-alias-def (first x)))] [(second x) (nth x 2)]))
         tdefs (into {} (for [x forms :when (and (seq? x) (= 'type-alias-def (first x)))] [(second x) (nth x 2)]))
         value-of (fn [a] ((if (= 'type-alias (first a)) tdefs defs) (second a)))
-        sub (fn sub [x]
-              (cond (and (seq? x) (contains? '#{attr-alias type-alias} (first x)) (some? (value-of x))) (sub (l/alias-end x nil value-of nil))
-                    ;; an opaque body's aliases expanded (task 876; 193's review, finding 5)
-                    (seq? x) (let [x (pr/opaque-aliases-expanded
-                                      x (fn [h nm] (let [a (list h nm)]
-                                                     (when (some? (value-of a)) (let [v (sub a)] (if (= h 'type-alias) (pr/type-str v) (pr/attr-str v)))))))]
-                               (with-meta (apply list (map sub x)) (meta x)))
-                    (vector? x) (mapv sub x)
-                    (map? x) (into {} (map (fn [[k v]] [k (sub v)])) x)
-                    :else x))]
-    (vec (for [x forms :when (not (and (seq? x) (#{'attr-alias-def 'type-alias-def} (first x))))] (sub x)))))
+        ;; lex/expand-aliases (task 876, after-tag 219: a chain of wraps recursed here, StackOverflowError by 6,000): an
+        ;; opaque body's aliases expanded too (193's review, finding 5)
+        sub (fn [x] (l/expand-aliases x value-of identity
+                                      (fn [y exp] (pr/opaque-aliases-expanded
+                                                   y (fn [h nm] (let [a (list h nm)]
+                                                                  (when (some? (value-of a))
+                                                                    (let [v (exp a)] (if (= h 'type-alias) (pr/type-str v) (pr/attr-str v))))))))))]
+    (vec (sub (vec (for [x forms :when (not (and (seq? x) (#{'attr-alias-def 'type-alias-def} (first x))))] x))))))
 
 (defn module-of
   "parseSourceFileForTool's top level (mlir/lib/Tools/ParseUtilities.h, Parser.h constructContainerOpForParserIfNecessary):
