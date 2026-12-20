@@ -1997,6 +1997,43 @@
         (put-files w {(str n ".nodes") (:text r)})
         (is (= 0 (sh-status {} (or (System/getenv "CIRUN") ".tmp/ci/cirun") (str w "/" n ".nodes"))) n)))))
 
+;; queue 874: whole programs a directory of test/c/judge, each one's main 0: as written and as its print reads back (a print that changes
+;; a constant's type or value reads to the same loss twice, but runs otherwise), on ci's interpreter
+(defn- programs-run
+  "The programs of test/c/judge/DIR, `n` of them, at `opts`."
+  [dir n opts]
+  (let [h (host/load-host "c/target")
+        w (str (System/getProperty "user.dir") "/.tmp/ci-judge-test-" dir)
+        base (str "test/c/judge/" dir)
+        names (sort (filter #(str/ends-with? % ".c") (map #(.getName ^java.io.File %) (.listFiles (java.io.File. base)))))
+        fc (host/file-config opts "gnu23")
+        status (fn [f out] (let [u (run/read-unit h opts "." f) r (if (= :ok (:status u)) (run/nodes [u]) u)]
+                             (if (not= :ok (:status r)) [(:status r) (:message r)]
+                               (do (put-files w {out (:text r)})
+                                   (sh-status {} (or (System/getenv "CIRUN") ".tmp/ci/cirun") (str w "/" out))))))]
+    (is (= n (count names)))
+    (doseq [f names]
+      (is (= 0 (status (str base "/" f) (str f ".nodes"))) f)
+      (let [r (rc/read-c (host/config h fc base) fc f false)
+            p (when (:forms r) (try (rc/print-c (:file-form r) (:forms r)) (catch Throwable e nil)))]
+        (is (string? p) (str f ": printed"))
+        (when p
+          (put-files w {f p})
+          (is (= 0 (status (str w "/" f) (str f ".print.nodes"))) (str f ": its print")))))))
+
+;; C23's true, false and nullptr are keywords, also out of the program's own macros; before C23 <stdbool.h>'s
+(deftest c23-constants
+  (when-not (System/getenv "CIRUN") (sh-status {} "bin/ci" "cirun-build" "--ensure"))
+  (programs-run "c23-constants" 30 ["-std=gnu23"])
+  (let [h (host/load-host "c/target")
+        w (str (System/getProperty "user.dir") "/.tmp/ci-judge-test-c23-constants")
+        forms (fn [std s] (put-files w {"t.c" s}) (let [fc (host/file-config [std] "gnu23") r (rc/read-c (host/config h fc w) fc "t.c" false)] (or (:error r) (pr-str (:forms r)))))]
+    (is (= "[(c/var (c/id "true")) (c/var nullptr)]" (forms "-std=gnu17" "int true, nullptr;\n")) "identifiers before C23")
+    (is (str/includes? (forms "-std=gnu17" "#include <stdbool.h>\nint a = true;\n") "a 1") "<stdbool.h>'s macro before C23")
+    (doseq [s ["-std=c23" "-std=c2x" "-std=gnu23" "-std=c2y"]]
+      (is (str/includes? (forms s "#define T true\n#define N nullptr\nvoid *p[] = { N, (void *) T };\n") "(init nil (conv (* void) true))") s)
+      (is (vector? (forms s "int true;\n")) (str s ": a keyword is no name")))))
+
 ;; c-rows (2026-11-21): the read cell's dg rows. gcc's recovery in the dg check's read (arbace.repr.c.parse's *recover*): a
 ;; missing `;` reported after the last token when the next stands on a later line, the tokens skipped to the `;`, the stray
 ;; token of an unterminated literal a recovery error; a recovery error hides no later error of its line (c23-bool-errors-3);

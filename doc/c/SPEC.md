@@ -992,6 +992,11 @@ line (the value is 0 of type T); the printer writes the spelling back.
 | `NULL` | `(conv (* void) 0)` (musl's `((void*)0)`) with the macro recorded | |
 | `__func__` | `__func__` | the implicit `static const char __func__[]` (6.4.2.2) |
 
+From C23 on the three are keywords to the reader too (queue 874), so they mean the same out of the program's own macros
+(`#define N nullptr`, `f(n, N)`), `#ifdef true` is false and `#undef true` does nothing; `#define true 5` replaces the keyword, as any.
+In `#if`, `true` is 1, `false` and `nullptr` are 0. go-whim's cc, whose grammar the reader's is, has them as macros of its prelude for 1,
+0 and `((void*)0)`; the tree dump alone still writes those, to be compared with cc's.
+
 ## 9. The preprocessing layer
 
 C's translation phases 1-4 (5.1.1.2) are the reader's: phase 4's result is the program, which the forms

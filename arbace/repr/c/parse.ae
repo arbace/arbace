@@ -62,7 +62,12 @@
 (def c23-keywords
   {"alignas" :ALIGNAS "alignof" :ALIGNOF "bool" :BOOL "static_assert" :STATICASSERT
    "thread_local" :THREADLOCAL
-   "constexpr" :CONSTEXPR "typeof_unqual" :TYPEOF}) ; go-whim
+   "constexpr" :CONSTEXPR "typeof_unqual" :TYPEOF ; go-whim
+   ;; queue 874: C23's predefined constants (6.4.1, 6.4.4.6) as the keywords they are. go-whim's cc lacks them: its Builtin
+   ;; defines them as macros for 1, 0 and ((void*)0), so that its grammar and its type checker need no bool and no nullptr_t
+   ;; constant (a user's macro for `true` was then an int, `#ifdef true` held, `#undef true` took it away). The tree keeps cc's
+   ;; spelling for its dump only (cc-constant, the nodes' :CC)
+   "true" :TRUE "false" :FALSE "nullptr" :NULLPTR})
 
 (defn stdc-version
   "cc.go's stdcVersion: __STDC_VERSION__'s value in the predefined text, 0 for none."
@@ -89,13 +94,13 @@
 
 #if __STDC_VERSION__ >= 202000L
 /* C23 keywords, no longer defined as macros by <stdbool.h> and <stddef.h>. */
-#ifndef true
+#if 0
 #define true 1
 #endif
-#ifndef false
+#if 0
 #define false 0
 #endif
-#ifndef nullptr
+#if 0
 #define nullptr ((void*)0)
 #endif
 #endif
@@ -646,7 +651,7 @@ void __atomic_store();
 
 (defn- expression? [c]
   (in? c \! \& \( \* \+ \- \~ :ALIGNOF :ANDAND :CHARCONST :DEC :FLOATCONST :GENERIC :IDENTIFIER :IMAG :INC
-       :INTCONST :LONGCHARCONST :LONGSTRINGLITERAL :REAL :SIZEOF :STRINGLITERAL))
+       :INTCONST :LONGCHARCONST :LONGSTRINGLITERAL :REAL :SIZEOF :STRINGLITERAL :TRUE :FALSE :NULLPTR))
 
 (defn- statement? [c]
   (in? c \( \* \; \{ :ASM :BREAK :CASE :CONTINUE :DEC :DEFAULT :DO :FOR :GOTO :IDENTIFIER :IF :INC
@@ -1207,7 +1212,7 @@ void __atomic_store();
     (:CHARCONST :LONGCHARCONST) "character constant"
     (:STRINGLITERAL :LONGSTRINGLITERAL) "string constant"
     :eof "end of input"
-    (:IDENTIFIER :TYPENAME) (str "'" (src t) "'")
+    (:IDENTIFIER :TYPENAME :TRUE :FALSE :NULLPTR) (str "'" (src t) "'") ; gcc's keywords as its identifiers (c_parser_error)
     (str "'" (src t) "' token")))
 
 (defn- must-semi
@@ -1477,7 +1482,7 @@ void __atomic_store();
                     (node "UnaryExpression" :Case :UnaryExpressionSizeofExpr :Token sz :UnaryExpression (unary-expression p lp tn rp ctn?))
                     (node "UnaryExpression" :Case :UnaryExpressionSizeofType :Token sz :Token2 lp :TypeName tn :Token3 rp)))
                 (node "UnaryExpression" :Case :UnaryExpressionSizeofExpr :Token (sh p) :UnaryExpression (unary-expression p nil nil nil ctn?)))))
-      (\( :CHARCONST :FLOATCONST :GENERIC :IDENTIFIER :INTCONST :LONGCHARCONST :LONGSTRINGLITERAL :STRINGLITERAL)
+      (\( :CHARCONST :FLOATCONST :GENERIC :IDENTIFIER :INTCONST :LONGCHARCONST :LONGSTRINGLITERAL :STRINGLITERAL :TRUE :FALSE :NULLPTR)
       (postfix-expression p nil nil nil ctn?)
       :INC (node "UnaryExpression" :Case :UnaryExpressionInc :Token (sh p) :UnaryExpression (unary-expression p nil nil nil ctn?))
       :DEC (node "UnaryExpression" :Case :UnaryExpressionDec :Token (sh p) :UnaryExpression (unary-expression p nil nil nil ctn?))
@@ -1592,8 +1597,55 @@ void __atomic_store();
 
 (declare generic-selection compound-literal-storage)
 
+(defn- at-tok
+  "`t` as a token of kind `ch`, its text `s` and its separator `sep`: a token cc's Builtin's macro would have made there."
+  ^PTok [^PTok t ch ^String s ^String sep]
+  (PTok. ch s sep (.-pf t) (.-po t) (.-m t) (.-seq t)))
+
+(defn- macro-sep
+  "The separator of the first token of a macro's expansion at the token `t`: the lines before it, and the space the
+  replacement list starts with."
+  ^String [^PTok t]
+  (let [s (.-sep t)] (str (subs s 0 (inc (.lastIndexOf s "\n"))) " ")))
+
+(defn- cc-constant
+  "Queue 874: the expression cc reads for C23's true, false and nullptr, the token `t` (its Builtin's macros 1, 0 and
+  ((void*)0)): what the tree dump writes in their place."
+  [^PTok t]
+  (let [one (fn [s sep] (node "PrimaryExpression" :Case :PrimaryExpressionInt :Token (at-tok t :INTCONST s sep)))]
+    (case (ch t)
+      :TRUE (one "1" (macro-sep t))
+      :FALSE (one "0" (macro-sep t))
+      (node "PrimaryExpression" :Case :PrimaryExpressionExpr :Token (at-tok t \( "(" (macro-sep t)) :Token2 (at-tok t \) ")" "")
+            :ExpressionList
+            (node "CastExpression" :Case :CastExpressionCast :Token (at-tok t \( "(" "") :Token2 (at-tok t \) ")" "") :CastExpression (one "0" "")
+                  :TypeName (node "TypeName"
+                                  :SpecifierQualifierList (node "SpecifierQualifierList" :Case :SpecifierQualifierListTypeSpec
+                                                                :TypeSpecifier (node "TypeSpecifier" :Case :TypeSpecifierVoid :Token (at-tok t :VOID "void" "")))
+                                  :AbstractDeclarator (node "AbstractDeclarator" :Case :AbstractDeclaratorPtr
+                                                            :Pointer (node "Pointer" :Case :PointerTypeQual :Token (at-tok t \* "*" "")))))))))
+
+(defn- cc-balanced
+  "cc-constant's tokens as the BalancedTokenSequence of an attribute's arguments, in place of the node `l` whose token is the
+  constant's."
+  [^HashMap l]
+  (let [^PTok t (.get l :Token)
+        ks (case (ch t) :TRUE [[:INTCONST "1"]] :FALSE [[:INTCONST "0"]]
+             [[\( "("] [\( "("] [:VOID "void"] [\* "*"] [\) ")"] [:INTCONST "0"] [\) ")"]])
+        n (count ks)]
+    (loop [i (dec n) r (.get l :BalancedTokenSequence)]
+      (if (neg? i) r
+        (let [[k s] (nth ks i)]
+          (recur (dec i) (node "BalancedTokenSequence" :Token (at-tok t k s (if (zero? i) (macro-sep t) "")) :BalancedTokenSequence r)))))))
+
+(defn- c23-constant! [^Parser p]
+  (let [t (sh p)]
+    (node "PrimaryExpression" :Case (case (ch t) :TRUE :PrimaryExpressionTrue :FALSE :PrimaryExpressionFalse :PrimaryExpressionNullptr)
+          :Token t :CC (fn [] (cc-constant t)))))
+
 (defn- primary-expression [^Parser p ctn?]
   (case (rn p ctn?)
+    (:TRUE :FALSE :NULLPTR) (c23-constant! p)
     :eof (unexpected-eof p)
     :CHARCONST (node "PrimaryExpression" :Case :PrimaryExpressionChar :Token (sh p))
     :FLOATCONST (node "PrimaryExpression" :Case :PrimaryExpressionFloat :Token (sh p))
@@ -1808,6 +1860,7 @@ void __atomic_store();
                          (in? c \) \] \}) (pop open)
                          :else open)
               l (node "BalancedTokenSequence" :Token (sh p))]
+          (when (in? c :TRUE :FALSE :NULLPTR) (.put ^HashMap l :CC (fn [] (cc-balanced l))))
           (link! prev l :BalancedTokenSequence)
           (recur (or r l) l open))))))
 
@@ -2534,12 +2587,12 @@ void __atomic_store();
 (declare enumerator)
 
 (defn- keyword-enumerator!
-  "CS170 (*recover*): `true` and `false` are keywords of C23 (here macros of the prelude, so the lookahead i is the integer
-  constant 1 or 0 made of them) and gcc refuses them as enumeration constants: reported, the token read as the identifier."
+  "CS170 (*recover*): `true` and `false` are keywords of C23 and gcc refuses them as enumeration constants: reported, the
+  token read as the identifier."
   [^Parser p ^long i]
   (when *recover*
-    (let [^PTok t (pk p i) m (.-m t) nm (when (and (= (.-ch t) :INTCONST) (map? m)) (some-> ^Tok (:name m) .-src))]
-      (when (#{"true" "false"} nm)
+    (let [^PTok t (pk p i) nm (.-src t)]
+      (when (#{:TRUE :FALSE} (.-ch t))
         (eh-soft! p (str (tpos t) ": cannot use keyword '" nm "' as enumeration constant"))
         (.set ^ArrayList (.-toks p) (int i) (PTok. :IDENTIFIER nm (.-sep t) (.-pf t) (.-po t) (.-m t) (.-seq t)))))))
 
@@ -2710,7 +2763,7 @@ void __atomic_store();
                          tql (type-qualifier-list p false true)]
                      (case (rn p)
                        :eof (do (unexpected-eof p) :return)
-                       :INTCONST (node "DirectAbstractDeclarator" :Case :DirectAbstractDeclaratorArr :Token lbracket :TypeQualifiers tql
+                       (:INTCONST :TRUE :FALSE) (node "DirectAbstractDeclarator" :Case :DirectAbstractDeclaratorArr :Token lbracket :TypeQualifiers tql
                                        :AssignmentExpression (assignment-expression p true) :Token2 (must p \]))
                        :STATIC (node "DirectAbstractDeclarator" :Case :DirectAbstractDeclaratorArr :Token lbracket :TypeQualifiers tql :Token2 (sh p)
                                      :AssignmentExpression (assignment-expression p true) :Token3 (must p \]))
