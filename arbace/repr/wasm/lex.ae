@@ -14,6 +14,35 @@
 
 (defn- malformed [msg ^long at] (throw (ex-info (str msg " (at char " at ")") {:wasm/malformed msg :at at})))
 
+;; the nesting bound (queue 847, after-tag 74; doc/wasm/SPEC.md §7)
+
+(defn max-nest-of
+  "REPR_WASM_MAX_NEST's value as the bound: decimal digits naming 1 to 2^63-1, else the refusal :max-nest naming the
+  variable (as repr/llvm's, queue 842's review L2)."
+  ^long [^String v]
+  (let [n (when (re-matches #"[0-9]{1,19}" v) (try (Long/parseLong v) (catch NumberFormatException _ nil)))]
+    (if (and n (pos? (long n)))
+      (long n)
+      (throw (ex-info (str "wasm: REPR_WASM_MAX_NEST must be a positive integer (decimal digits, 1 to 2^63-1), not " (pr-str v))
+                      {:wasm/refused :max-nest})))))
+
+(def ^:dynamic *max-nest*
+  "The text's nesting bound (queue 847, after-tag 74): the S-expressions' lists (read-sexps) and the instructions' levels
+  (arbace.repr.wasm.text: a block, loop, if, try or try_table, flat or folded, and a folded operand) nested deeper than
+  MAX-NEST's 1,000 are refused by name, ex-data {:wasm/refused :nest}, unless REPR_WASM_MAX_NEST names another (the REPR_
+  family, which bin/gate drops from its steps). The testsuite nests 43 lists and 40 labels deep at most (loop.wast); the
+  evaluated reader stopped at the evaluator's StackOverflowError, and a compiled one would die of Go's."
+  (if-let [v (System/getenv "REPR_WASM_MAX_NEST")] (max-nest-of v) 1000))
+
+(defn nest-deeper
+  "One level deeper than D (WHAT nests, at char AT): past *max-nest*, the refusal :nest; else D + 1."
+  ^long [^long d what at]
+  (let [d (inc d)]
+    (when (> d (long *max-nest*))
+      (throw (ex-info (str "wasm: " what " nest " d " deep at char " at ", past MAX-NEST (" *max-nest* ")")
+                      {:wasm/refused :nest :depth d :max-nest *max-nest* :at at})))
+    d))
+
 (defn- idchar? [^long c]
   (or (<= 0x30 c 0x39) (<= 0x41 c 0x5a) (<= 0x61 c 0x7a)
       (case (int c) (0x21 0x23 0x24 0x25 0x26 0x27 0x2a 0x2b 0x2d 0x2e 0x2f 0x3a 0x3c 0x3d 0x3e 0x3f 0x40 0x5c 0x5e 0x5f 0x60 0x7c 0x7e) true false)))
@@ -175,7 +204,7 @@
                   (cond (and (vector? t) (#{:open :annot} (first t))) (recur (inc j) (inc depth))
                         (and (vector? t) (= :close (first t))) (if (= 1 depth) (inc j) (recur (inc j) (dec depth)))
                         :else (recur (inc j) depth)))))
-            (items [^long i stop?]
+            (items [^long i stop? ^long d]
               (loop [i i out (transient [])]
                 (if (>= i n)
                   (if stop? (malformed "unexpected end of input" (count s)) [(persistent! out) i])
@@ -186,12 +215,12 @@
                       ;; the annotations the text reader reads (@custom and @name: custom sections and names; the branch
                       ;; hints, checked, since queue 326) kept as {:t :annot :name N :p P :xs [...]}, any other skipped
                       (and (vector? t) (= :annot (first t)) (#{"custom" "name" "metadata.code.branch_hint"} (nth t 2)))
-                      (let [[xs j] (items (inc i) true)] (recur j (conj! out {:t :annot :name (nth t 2) :p (second t) :xs xs})))
+                      (let [[xs j] (items (inc i) true (nest-deeper d "the lists" (second t)))] (recur j (conj! out {:t :annot :name (nth t 2) :p (second t) :xs xs})))
                       (and (vector? t) (= :annot (first t))) (recur (skip-annot i) out)
                       (and (vector? t) (= :open (first t)))
-                      (let [[xs j] (items (inc i) true)] (recur j (conj! out {:t :list :p (second t) :xs xs})))
+                      (let [[xs j] (items (inc i) true (nest-deeper d "the lists" (second t)))] (recur j (conj! out {:t :list :p (second t) :xs xs})))
                       :else (recur (inc i) (conj! out t)))))))]
-      (first (items 0 false)))))
+      (first (items 0 false 0)))))
 
 ;; the atoms' helpers for the parsers
 

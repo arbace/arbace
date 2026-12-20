@@ -290,6 +290,57 @@
 
 (def ^:dynamic *ps* "The lexer state of the parse (for checkPattern's extension bits)" nil)
 
+;;; ------------------------------------------------------------------------------------------
+;;; The parse's nesting bound (queue 847, after-tag 74 and 45; doc/haskell/NATIVE.md)
+
+(defn max-nest-of
+  "REPR_HASKELL_MAX_NEST's value as the bound: decimal digits naming 1 to 2^63-1, else the refusal
+  :max-nest naming the variable (as repr/llvm's, queue 842's review L2)."
+  ^long [^String v]
+  (let [n (when (re-matches #"[0-9]{1,19}" v) (try (Long/parseLong v) (catch NumberFormatException _ nil)))]
+    (if (and n (pos? (long n)))
+      (long n)
+      (throw (ex-info (str "haskell: REPR_HASKELL_MAX_NEST must be a positive integer (decimal digits, 1 to 2^63-1), not " (pr-str v))
+                      {:haskell/refused :max-nest})))))
+
+(def ^:dynamic *max-nest*
+  "The parse's nesting bound (queue 847): how deep the PV values (ECPs, a type's PV: fns of the
+  mode, each calling those it was made of when it runs) nest as the parser makes them (an
+  application's arguments, an operator chain, parentheses, a do block in a do block;
+  arbace.repr.haskell.parse's value-depth), and the LR driver's stack (a right-nested text: the
+  bound times 8 entries); past either the parse is refused by name before any of the values
+  runs, ex-data {:haskell/refused :nest}, never a GHC message (GHC has none: its stack grows).
+  1,000 unless REPR_HASKELL_MAX_NEST names another (the REPR_ family, which bin/gate drops from
+  its steps). GHC's own perf test parsing001.hs, one application of 84,092 arguments, is
+  refused; the evaluated reader stopped there at the evaluator's StackOverflowError (after-tag
+  45), and a compiled one would die of Go's."
+  (if-let [v (System/getenv "REPR_HASKELL_MAX_NEST")] (max-nest-of v) 1000))
+
+(defn refuse-nest!
+  "The refusal :nest: what nests d deep, past *max-nest* (or the stack's bound, bound)."
+  [what ^long d ^long bound]
+  (throw (ex-info (str "haskell: " what " nest " d " deep, past MAX-NEST (" bound ")")
+                  {:haskell/refused :nest :depth d :max-nest bound :what what})))
+
+(defn chain-pv
+  "The PV value of a link of a left-recursive chain whose value is flat (lexps, stmts, alts1,
+  gdpats: a list literal's elements, a do block's statements, a case's alternatives, guards): prev
+  the chain's value before it (a chain-pv's, or the chain's first PV value), step (fn [mode acc])
+  the link's action given the value before. Called with a mode, it walks the links back without
+  recursion, runs the first value, then each link's step in the chain's order: the order the
+  nested calls ran them, one level of the nesting bound (*max-nest*) in all, not one a link
+  (queue 847: GHC's testsuite has a list of 5,000 names, T789.hs, and do blocks of 1,700
+  statements; the forms hold them flat)."
+  [prev step]
+  (with-meta
+    (fn [mode]
+      (let [[first-pv steps] (loop [p prev steps ()]
+                               (if-let [m (::chain (meta p))]
+                                 (recur (:prev m) (cons (:step m) steps))
+                                 [p steps]))]
+        (reduce (fn [acc f] (f mode acc)) (first-pv mode) (concat steps [step]))))
+    {::chain {:prev prev :step step}}))
+
 (defn check-pattern
   "checkPattern: a PatBuilder (L l pb) to an LPat"
   ([lpb] (check-lpat *ps* lpb))

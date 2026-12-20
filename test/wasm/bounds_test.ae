@@ -1,0 +1,126 @@
+(ns wasm.bounds-test
+  "repr/wasm's text reader's nesting bound (queue 847, after-tag 74; doc/wasm/SPEC.md §7): seconds, evaluated, no corpus.
+  Run by `bin/repr-wasm bounds`, which the step wasm-essential runs.
+  - The bound bound to 50: the lists (read-sexps), and the instructions per kind (flat block, loop, if, try_table and the
+    legacy try; folded operands, and folded if conditions, around a folded block holding flat ones), each 50 deep read and
+    51 refused by name (ex-data :wasm/refused :nest, the depth and the bound).
+  - The wast tool: a refusal rows \"refused: ...\" (a module's, an assert_malformed's), never a crash or a rejection.
+  - The balance: 600 of each side by side under a bound of 50 (lists, flat blocks, folded blocks, folded operands) read
+    whole: a level never given back refuses them.
+  - The default bound, 1,000: 1,000 lists and 1,000 flat blocks read; 1,000,000 lists and 10,000 flat blocks refused by
+    name, the process alive.
+  - REPR_WASM_MAX_NEST: ten invalid values refused naming the variable, four valid ones taken (through the environment:
+    bin/repr-wasm bounds).
+  - The negative controls: the bound lifted, the 51-deep lists and blocks read (the refusal's judge fails).
+  Prints \"repr-wasm bounds: N cases, M controls, F failing\"; exits 1 on a failure."
+  (:require [arbace.repr.wasm.lex :as lex]
+            [arbace.repr.wasm.text :as text]
+            [arbace.repr.wasm.wast :as wast]
+            [arbace.string :as str]))
+
+;; resolved at run time, so that the cases run (and fail by name) on a reader without the bound
+(defn- max-nest-var [] (resolve 'arbace.repr.wasm.lex/*max-nest*))
+(defn- max-nest-of [v] (if-let [f (resolve 'arbace.repr.wasm.lex/max-nest-of)] (@f v) (throw (Exception. "no max-nest-of"))))
+(defn- under [bound f] (if-let [v (max-nest-var)] (with-bindings {v bound} (f)) (f)))
+
+(defn- rep ^String [^String s ^long n] (let [b (StringBuilder.)] (dotimes [_ n] (.append b s)) (str b)))
+
+(defn- verdict
+  "[:read value] or [:refused data message] or [:throw class-or-message]: (f) under bound."
+  [bound f]
+  (try [:read (under bound f)]
+       (catch Throwable e (if-let [d (ex-data e)]
+                            (if (:wasm/refused d) [:refused d (.getMessage e)] [:throw (.getMessage e)])
+                            [:throw (.getName (class e))]))))
+
+(defn- refused-at? [[v d msg] what depth bound]
+  (and (= v :refused) (= :nest (:wasm/refused d)) (= depth (:depth d)) (= bound (:max-nest d))
+       (str/starts-with? (str msg) (str "wasm: " what " nest " depth " deep at char "))
+       (str/ends-with? (str msg) (str ", past MAX-NEST (" bound ")"))))
+
+(defn- sexps [^long n] (str (rep "(a " n) (rep ")" n)))
+(defn- module [^String body] (str "(module (func " body "))"))
+
+(def ^:private instr-kinds
+  "KIND -> (fn [n] a module whose instructions nest n deep)."
+  {"flat block" (fn [n] (module (str (rep "block " n) "nop" (rep " end" n))))
+   "flat loop" (fn [n] (module (str (rep "loop " n) "nop" (rep " end" n))))
+   "flat if" (fn [n] (module (str (rep "i32.const 0 if " n) "nop" (rep " end" n))))
+   "flat try_table" (fn [n] (module (str (rep "try_table " n) "nop" (rep " end" n))))
+   "flat try (legacy)" (fn [n] (module (str (rep "try " n) "nop" (rep " end" n))))
+   ;; 20 folded operands (19 levels below the outermost), a folded block (its operand level and its label), then n - 21
+   ;; flat blocks
+   "folded operands around flat blocks" (fn [n] (module (str (rep "(i32.eqz " 20) "(block " (rep "block " (- n 21)) "nop"
+                                                             (rep " end" (- n 21)) ")" (rep ")" 20))))
+   ;; the review's L2: a folded if's condition is an operand level of its own (20 ifs, each the next one's condition, the
+   ;; innermost's a folded block holding n - 21 flat ones)
+   "folded if conditions around flat blocks" (fn [n] (module (str (rep "(if " 20) "(block " (rep "block " (- n 21)) "nop"
+                                                            (rep " end" (- n 21)) ")" (rep " (then))" 20))))})
+
+(defn- read-module [s] (fn [] (text/read-module s)))
+(defn- read-sexps [s] (fn [] (lex/read-sexps s)))
+
+(defn -main [& args]
+  (when (= ["bound"] args)
+    ;; bin/repr-wasm bounds's environment cases: the bound REPR_WASM_MAX_NEST gave at the namespace's load
+    (println (str "repr-wasm bounds: the bound " (some-> (max-nest-var) deref)))
+    (System/exit 0))
+  (let [fails (atom 0) n (atom 0) nc (atom 0)
+        check (fn [ok what & [detail]] (swap! n inc)
+                (if ok (println "ok  " what) (do (swap! fails inc) (println "FAIL" what (if detail (str "\n     " (subs (str detail) 0 (min 300 (count (str detail))))) "")))))
+        control (fn [ok what] (swap! nc inc)
+                  (if ok (do (swap! fails inc) (println "FAIL control passes:" what)) (println "control" what "fails as it must")))]
+    (check (= 1000 (some-> (max-nest-var) deref)) (str "the default bound is 1,000 (" (some-> (max-nest-var) deref) ")"))
+    ;; the lists
+    (let [v (verdict 50 (read-sexps (sexps 50)))]
+      (check (= :read (first v)) "lists 50 deep read under a bound of 50" (pr-str v)))
+    (let [v (verdict 50 (read-sexps (sexps 51)))]
+      (check (refused-at? v "the lists" 51 50) "lists 51 deep refused by name under a bound of 50" (pr-str v)))
+    (let [v (verdict 50 (read-sexps (str (rep "(@custom \"x\" " 51) (rep ")" 51))))]
+      (check (refused-at? v "the lists" 51 50) "@custom annotations 51 deep refused by name under a bound of 50" (pr-str v)))
+    (control (refused-at? (verdict 1000000000 (read-sexps (sexps 51))) "the lists" 51 50) "the bound lifted, lists 51 deep")
+    ;; the instructions, per kind
+    (doseq [[k mk] (sort instr-kinds)]
+      (let [v (verdict 50 (read-module (mk 50)))]
+        (check (= :read (first v)) (str k " 50 deep read under a bound of 50") (pr-str v)))
+      (let [v (verdict 50 (read-module (mk 51)))]
+        (check (refused-at? v "the instructions" 51 50) (str k " 51 deep refused by name under a bound of 50") (pr-str v))))
+    (control (refused-at? (verdict 1000000000 (read-module ((instr-kinds "flat block") 51))) "the instructions" 51 50)
+             "the bound lifted, flat blocks 51 deep")
+    ;; the balance: 600 side by side, never more than a few deep
+    (doseq [[k s f] [["lists (a (b))" (rep "(a (b)) " 600) read-sexps]
+                     ["flat blocks block block nop end end" (module (rep "block block nop end end " 600)) read-module]
+                     ["folded blocks (block (block nop))" (module (rep "(block (block nop)) " 600)) read-module]
+                     ["folded operands (i32.add (i32.const 1) (i32.eqz (i32.const 2)))" (module (rep "(i32.add (i32.const 1) (i32.eqz (i32.const 2))) " 600)) read-module]
+                     ["flat ifs with else, if nop else nop end" (module (rep "i32.const 0 if nop else block nop end end " 600)) read-module]]]
+      (let [v (verdict 50 (f s))]
+        (check (= :read (first v)) (str "600 " k " side by side read whole under a bound of 50") (pr-str v))))
+    ;; the default bound
+    (let [v (verdict 1000 (read-sexps (sexps 1000)))]
+      (check (= :read (first v)) "lists 1,000 deep read under the default bound" (pr-str v)))
+    (let [v (verdict 1000 (read-module ((instr-kinds "flat block") 1000)))]
+      (check (= :read (first v)) "flat blocks 1,000 deep read under the default bound" (pr-str v)))
+    (let [v (verdict 1000 (read-sexps (sexps 1000000)))]
+      (check (refused-at? v "the lists" 1001 1000) "lists 1,000,000 deep refused by name under the default bound, the process alive" (pr-str v)))
+    ;; (1,000,000 flat blocks: refused alike in about 40 s evaluated, the passes before the instructions' linear; by hand)
+    (let [v (verdict 1000 (read-module ((instr-kinds "flat block") 10000)))]
+      (check (refused-at? v "the instructions" 1001 1000) "flat blocks 10,000 deep refused by name under the default bound, the process alive" (pr-str v)))
+    ;; the wast tool (the review's L3): a refusal is a row of its own, "refused: ...", never a crash nor a malformed module's
+    ;; rejection
+    (let [deep (str "(func " (rep "block " 51) "nop" (rep " end" 51) ")")
+          rows (try (under 50 #(wast/script-rows "bounds.wast" (str "(module " deep ")\n(assert_malformed (module " deep ") \"x\")\n")))
+                    (catch Throwable e [[:threw (str e)]]))
+          want "refused: wasm: the instructions nest 51 deep"]
+      (check (and (= 2 (count rows)) (every? #(and (= :fail (second %)) (str/starts-with? (str (nth % 2)) want)) rows))
+             "the wast tool: a module and an assert_malformed's module 51 deep under a bound of 50 rows \"refused: ...\"" (pr-str rows)))
+    ;; the override variable
+    (doseq [x ["abc" "" "1e3" " 1000" "1000 " "+5" "99999999999999999999" "0" "-5" "00"]]
+      (let [r (try [:taken (max-nest-of x)] (catch Throwable e [:refused (.getMessage e) (ex-data e)]))]
+        (check (and (= :refused (first r)) (= :max-nest (:wasm/refused (nth r 2)))
+                    (str/includes? (second r) "REPR_WASM_MAX_NEST must be a positive integer"))
+               (str "REPR_WASM_MAX_NEST=" (pr-str x) " refused naming the variable") (pr-str r))))
+    (doseq [[x want] [["1" 1] ["20" 20] ["0050" 50] ["9223372036854775807" 9223372036854775807]]]
+      (check (= want (try (max-nest-of x) (catch Throwable e (.getMessage e)))) (str "REPR_WASM_MAX_NEST=" (pr-str x) " taken as " want)))
+    (println (str "repr-wasm bounds: " @n " cases, " @nc " controls, " @fails " failing"))
+    (shutdown-agents)
+    (System/exit (if (pos? @fails) 1 0))))

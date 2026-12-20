@@ -186,12 +186,20 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the parser's state: a mutable array [text kind start end prev-end items aliases line-starts ...]
 
+(def ^:private ^ThreadLocal open-levels
+  "The levels open on this thread, every state's (queue 847's review, L5): a state made while another parses (a format's
+  re-parse of a type's text, attrs' state-at) starts at the levels open, so that a re-parse nests on its caller's count as
+  it does on its stack. nil (none) outside a parse."
+  (ThreadLocal.))
+
+(defn open-now "The levels open on this thread (open-levels; 0 outside a parse)." ^long [] (long (or (.get open-levels) 0)))
+
 (defn state
   "A parser state over the text `s`, at its first token. Beside the token, the custom syntax's context (ML4,
   arbace.repr.mlir.asm): the default-dialect stack (ParserState::defaultDialectStack, \"builtin\" at the top level), the
   aliases' values and the stack of the custom operations being parsed."
   [^String s]
-  (let [a (object-array 16)
+  (let [a (object-array 17)
         t (next-token s 0)]
     (aset a 0 s) (aset a 1 (t 0)) (aset a 2 (t 1)) (aset a 3 (t 2)) (aset a 4 (Long/valueOf 0))
     (aset a 5 (java.util.ArrayList.))
@@ -200,6 +208,8 @@
     (aset a 10 (doto (java.util.ArrayList.) (.add "builtin")))
     (aset a 11 (java.util.HashMap.)) (aset a 12 (java.util.HashMap.))
     (aset a 13 (java.util.ArrayList.))
+    ;; the levels open (queue 847): this thread's, a state made inside another's parse nesting on its count
+    (aset a 15 (Long/valueOf (open-now)))
     a))
 
 (defn text ^String [^objects st] (aget st 0))
@@ -287,6 +297,64 @@
   (aset st 4 (Long/valueOf pos))
   (set-token! st (next-token (text st) pos)))
 
+;; the parse's nesting bound (queue 847, after-tag 74; doc/mlir/SPEC.md §5): slot 15 of the state, the levels open
+
+(defn max-nest-of
+  "REPR_MLIR_MAX_NEST's value as the bound: decimal digits naming 1 to 2^63-1, else the refusal :max-nest naming the
+  variable (as repr/llvm's, queue 842's review L2)."
+  ^long [^String v]
+  (let [n (when (re-matches #"[0-9]{1,19}" v) (try (Long/parseLong v) (catch NumberFormatException _ nil)))]
+    (if (and n (pos? (long n)))
+      (long n)
+      (throw (ex-info (str "mlir: REPR_MLIR_MAX_NEST must be a positive integer (decimal digits, 1 to 2^63-1), not " (pr-str v))
+                      {:mlir/refused :max-nest})))))
+
+(def ^:dynamic *max-nest*
+  "The parse's nesting bound (queue 847, after-tag 74): a region's body (generic/parse-region-body, the generic and the
+  custom forms' regions), an attribute and a type (builtin/parse-attr, parse-type), a location, a dense literal's nested
+  lists and complex elements, an affine expression's operand and operator chains, and LLVM's types (dispatch-parse) each
+  open one level; past MAX-NEST's 1,000 the parse is refused by name, ex-data {:mlir/refused :nest} (never an :mlir/error:
+  MLIR has no such error), unless REPR_MLIR_MAX_NEST names another (the REPR_ family, which bin/gate drops from its
+  steps). The bound only refuses: a text it reads reads to the same forms. The corpus nests 19 brackets deep at most and
+  an affine map chains 26 operators; the evaluated reader stopped at the evaluator's StackOverflowError, and a compiled one
+  would die of Go's."
+  (if-let [v (System/getenv "REPR_MLIR_MAX_NEST")] (max-nest-of v) 1000))
+
+(defn nest-in!
+  "w levels deeper (one by default; a level's charge, below): past *max-nest*, the refusal :nest at the current token."
+  ([^objects st] (nest-in! st 1))
+  ([^objects st ^long w]
+   (let [d (+ (long (or (aget st 15) 0)) w)]
+     (when (> d (long *max-nest*))
+       (let [pos (tstart st) [l c] (line-col (text st) pos)]
+         (throw (ex-info (str l ":" c ": the parse nests " d " deep, past MAX-NEST (" *max-nest* ")")
+                         {:mlir/refused :nest :depth d :max-nest *max-nest* :at pos :line l :col c}))))
+     (aset st 15 (Long/valueOf d))
+     (.set open-levels (Long/valueOf d))
+     nil)))
+
+(defn nest-out!
+  "w levels back (one by default)."
+  ([^objects st] (nest-out! st 1))
+  ([^objects st ^long w]
+   (let [d (- (long (aget st 15)) w)]
+     (aset st 15 (Long/valueOf d))
+     (.set open-levels (Long/valueOf d))
+     nil)))
+
+(defmacro nested
+  "BODY one level deeper in the state ST (nest-in!), the level given back however BODY ends."
+  [st & body]
+  `(let [st# ~st] (nest-in! st#) (try ~@body (finally (nest-out! st#)))))
+
+(defmacro charged
+  "BODY W levels deeper in the state ST: a level charged its evaluated cost (queue 847's review, H1, as 835 charges
+  syntax-quote's levels). The evaluator stops at MAX_DEPTH's 10,000 nested evaluated calls; a level that costs E of them
+  is charged at least E / 5, so that every kind is refused by name at half the depth where the stack would run out or
+  less (doc/mlir/SPEC.md §5's table)."
+  [st w & body]
+  `(let [st# ~st w# (long ~w)] (nest-in! st# w#) (try ~@body (finally (nest-out! st# w#)))))
+
 (defn is? [^objects st k] (identical? k (kind st)))
 (defn kw? "The current token is the keyword `w`." [^objects st ^String w]
   (and (identical? :kw (kind st)) (.regionMatches (text st) (int (tstart st)) w 0 (.length w)) (= (.length w) (- (tend st) (tstart st)))))
@@ -370,6 +438,31 @@
             \" (let [t (lex-string s j (inc j) n)] (if (= :error (t 0)) [:error j (t 3)] (recur (long (t 2)))))
             \u0000 [:error j "unexpected nul or EOF in pretty dialect name"]
             (recur (inc j))))))))
+
+(defn body-end-in
+  "dialect-body-end for the state st's text, from i: each `<`, `[`, `(` or `{` inside a body a scan passes kept with its end
+  in the state (slot 16), so that a dialect symbol nested in another's body is not scanned again (queue 847's review: a
+  million nested `!llvm.array<` scanned its rest at each level, 141 s evaluated before the bound refused it)."
+  [^objects st ^long i]
+  (let [^java.util.HashMap m (or (aget st 16) (let [m (java.util.HashMap.)] (aset st 16 m) m))]
+    (if-let [e (.get m (Long/valueOf i))]
+      e
+      (let [s (text st) n (.length s) stack (java.util.ArrayDeque.) at (java.util.ArrayDeque.)]
+        (loop [j i]
+          (if (>= j n)
+            (dialect-body-end s i)
+            (let [c (.charAt s (int j))]
+              (case c
+                (\< \[ \( \{) (do (.push stack c) (.push at (Long/valueOf j)) (recur (inc j)))
+                \- (recur (if (= 0x3e (ch s (inc j) n)) (+ j 2) (inc j)))
+                (\> \] \) \}) (let [want (case c \> \< \] \[ \) \( \} \{)]
+                                (if (or (.isEmpty stack) (not= want (.peek stack)))
+                                  (dialect-body-end s i)
+                                  (do (.pop stack) (.put m (.pop at) (Long/valueOf (inc j)))
+                                      (if (.isEmpty stack) (Long/valueOf (inc j)) (recur (inc j))))))
+                \" (let [t (lex-string s j (inc j) n)] (if (= :error (t 0)) (dialect-body-end s i) (recur (long (t 2)))))
+                \u0000 (dialect-body-end s i)
+                (recur (inc j))))))))))
 
 (defn tokens
   "The lexical level: the text's tokens [KIND START END], in order, a dialect symbol's `<...>` body (a `#` or `!` identifier

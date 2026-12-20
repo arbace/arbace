@@ -85,6 +85,55 @@ Exact-print annotations are not built (mode `:lines`' dump has them as `nil`); w
 a node's location from a token (`comb2` with a token, `stmtsLoc`'s leading semicolon, an `@`'s
 `InvisPat`), the token's span is used.
 
+The nesting bound (queue 847, after-tag 74 and 45): a PV value runs the values it was made of, so
+a text nested N deep is N nested calls when it runs, and GHC's own perf test `parsing001.hs` (one
+application of 84,092 arguments) ended the evaluated reader in a `StackOverflowError`. The driver
+now keeps each value's depth beside it (`arbace.repr.haskell.parse`'s `value-depth`: a PV value
+one deeper than the deepest it was made of, a value passed through or not a PV value no deeper)
+and refuses a value past `post/*max-nest*`, 1,000 (`REPR_HASKELL_MAX_NEST`, decimal digits 1 to
+2^63-1, anything else refused naming the variable), before any of them runs: `haskell: the PV
+values nest 1001 deep, past MAX-NEST (1000)`, ex-data `{:haskell/refused :nest}`; its stack is
+bounded at 8 times that, a right-nested type's arrows (`haskell: the parser's stack entries nest
+8001 deep, ...`). The flat chains, a list literal's elements, a do block's statements, a case's
+alternatives and guards, whose forms are flat, are walked without recursion (`post/chain-pv`) and
+count one level in all; an application's arguments and an operator chain nest in the forms
+(`HsApp`, `OpApp`) and count one a link. Over GHC 9.14.1's testsuite (the 11,064 modules read
+without CPP, 2026-12-20), the deepest value is 514 (`perf/compiler/T13379.hs`, a chain of `>>`),
+then 507 (`perf/compiler/T8095.hs`, a type of 500 nested `Succ (`, also the deepest stack, 1,017
+entries) and 409 (`ghci/should_run/GHCiPrimCall/GHCiPrimCall.hs`, an application of 400
+arguments): a margin of 1.9 over GHC's own stress tests. Every module's tree and messages are the
+same as before but `parsing001.hs`'s, now refused by name. A `forall` type, which nests with no PV
+value, counts one level (847's review, H2). The tree's walks after the parse (`ast/to-dump`,
+`native`'s `write-dump` and `write-form`) run under a red zone (`arbace.repr.haskell.stack`, a copy of
+repr/rust's `ensure-sufficient-stack`: past 7,000 evaluated calls the walk goes on in a new thread),
+so that a text the bound takes is also dumped: 999 nested lambdas, a `forall a. a ->` chain and
+nested `forall a.` 999 deep read and dump through `bin/repr-haskell read --reader native` (the
+review's 950 lambdas died in `write-dump` before). Queue 859 (item 168) put the later walks under the
+same red zone, each function that is the only one on some cycle of its call graph: the Haddock pass
+(`hdk-type`, and the run of `hdk-seq`, through which every computation that nests others runs), the
+converter (`type-form`, `expr`, `pat`, `rhs-forms`, `stmt-form`, MINIMAL's formulas, `with-files`'
+walks), the writer (`write-form`, `data-of`, `first-diff`), the printer (`type!`, `field-wrapper!`,
+`expr!`, `pat!`, `decl!`, `stmt!`, MINIMAL's formulas, `lift-all`, `full-data`'s walk) and mode
+:full's walks (`full`'s `walk-forms` and `rebuild`, and `native`'s `remap-tree`, which runs only on a
+module with a `{-# LINE #-}` pragma of its own: its review's F1, 999 lambdas and one pragma died there
+inside the bound of 1,000, the job with them). Before it, at a bound of 2,000 a `forall a. a ->`
+chain 1,999 deep read and then died in the converter (`type-form`, `StackOverflowError`), and under
+`-haddock` 7,993 documented arrows (the stack's 16,000 entries) died in the Haddock pass's run, the
+job with them. At 2,000 every kind of the bound's test, as deep as the bound takes, now reads in
+mode :full and prints back byte for byte through the real tool; at a bound of 6,000 the walks after
+the parse hold as well, but the parse's own post-processing (`post/check-pat`, `check-lpat`: 2,999
+nested constructor patterns, 5,900 parentheses in a pattern) does not. One recursion inside the bound
+is not under the red zone: the messages' printer (`pprhs` and `doc`), when a rejected module's message
+prints a deep tree (`type (a -> ... 3,900 times) = b` dies of `StackOverflowError` in `doc`, the job
+with it); the red zone alone does not cure it, since `doc` makes the whole layout, whose size grows
+with the square of the depth (6,000,000 characters at 2,000 arrows).
+`bin/repr-haskell bounds` holds the bound (the step `haskell-read-essential`):
+test/haskell/bounds_test.ae; test/haskell/walks_test.ae, the walks on trees 12,000 levels deep and the
+red zone's own properties, the exception it passes on and its headroom; the real tool on the 999 cases
+and 1,000 lambdas; and in mode :full, at 1,000, four modules read and printed back (lambdas with a
+LINE pragma, the `-haddock` forall chain and arrows, constructor patterns). `bin/repr-haskell bounds
+--at-2000` is the 2,000 control, the step `haskell-bounds-2000` of the full tier.
+
 ## CPP, unlit, hsc2hs
 
 Before 2026-11-04 (branch `haskell-pp`) left to GHC's driver, the helper's `cpp` verb writing the
