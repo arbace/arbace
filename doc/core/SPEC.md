@@ -1642,12 +1642,13 @@ non-empty inline asm, refused `:inline-asm` before and after) invokes an intrins
 **47. The direct emission's link refuses a function nothing defines.** C's link gives an undefined function an id that faults
 only when called, so CR2's judge held such a program. `direct-side` now asks, for a module that does not unwind, which of its
 functions neither it, its layer, musl nor ci's natives define (ci's natives: the lowering's `builtin-externals`,
-`__atomic_is_lock_free`), and refuses the module by their names: `direct/unresolved: the link: N functions that neither the
+`__atomic_is_lock_free`; since queue 837 the builder's `ci-natives`, §13.12), and refuses the module by their names: `direct/unresolved: the link: N functions that neither the
 module, the layer, musl nor ci's natives define (NAMES)`. A module that unwinds keeps §13.10's rule (`unit` or a `fail`, 820-eh-3
 (c)).
 - **Functions only.** An undefined external object still links as a zero static of its type's size (833's review, L2: a load of
   it reads 0, where lli refuses the module). No module of llvmi's 562 has one. That is after-tag 76, not fixed here.
-- **The record,** test/core/kernel/llvm-direct-unresolved.edn, `[ID NAME CLASS EVIDENCE]`, read strictly: a row of another shape,
+- **The record,** test/core/kernel/llvm-direct-unresolved.edn (test/c/link-unresolved.edn since queue 837, §13.12),
+  `[ID NAME CLASS EVIDENCE]`, read strictly: a row of another shape,
   a blank evidence or two rows of one ID and NAME stop the run (833's review, L1).
   - A row of class `:refused` expects the refusal. A module is refused only when its unresolved functions are exactly its
     `:refused` rows' names; any other set is a `fail` of the step, `direct/unresolved, not as ... records`, naming the
@@ -1698,3 +1699,108 @@ module, the layer, musl nor ci's natives define (NAMES)`. A module that unwinds 
 - the oracle tier: lli on llvm-dotted.ll and llvm-donothing.ll (their headers' lines); lli on llvm-undef.ll and 833's review's
   addr47.ll and obj47.ll ("Symbols not found" for not_defined_anywhere, only_addr and ext_obj, none for weak_absent); `llvm-as`
   or `opt -passes=verify` on the three new fixtures.
+
+### 13.12 As built: C's link refuses a function nothing defines (queue 837, 2026-12-20, branch c-link-undef-837-1219; after-tag 82)
+
+C's `link-text` gave an undefined function an id, and ci resolved it by name at its first call: a native, else the fault
+`undefined function NAME`. So a program that names a function nothing defines linked, and failed only if it made the call. 833
+refused such a module on LLVM's direct path (§13.11, 47). C's link now refuses it too, by the same rule, the same natives and
+the same table, so the two paths agree.
+
+**What "called" means on each path** (the investigation asked first):
+- **The direct emission** (`direct-side`): the names in the module's fragment's function references (`:fns`). These are a call by
+  name (call, invoke), an address taken (a `ptr @f` operand, or one in an initializer), and an extern_weak function's address test
+  and call. A declaration no instruction uses names nothing. A call through a pointer names nothing. Only the module's own
+  references are asked: not the layer's, not musl's.
+- **C's link** (the composed path, `bin/ci check`, llvmi's check, the kernel's C runs): the names in the function references of
+  the program's own units' fragments. These are the builder's `fn-id`s: a call by name, an address taken, a weak declaration's
+  reference, in code and in initializers. A declaration nothing uses names nothing; a call through a pointer names nothing.
+  musl's own references are not asked. musl leaves some functions undefined (`__libc_calloc`, which atexit.c calls past 32
+  handlers), and only paths these programs never take call them.
+- **Where they differ:**
+  - **What each path folds.** Each path names what its own code still calls. C's builder folds some constant conditions: of the
+    nine torture programs gcc links that name `link_error`, ci's builder keeps the call in two. clang -O0 folds others. The rule
+    is the same; the code it reads is each path's.
+  - **"Defined".** The direct path asks musl's index by name (`:by-name`). C's link asks the linked program's text: a `code`,
+    `native`, `fnalias` or `mcode` command for the name's id. This is the same set, since musl's closure links each name the
+    index holds.
+  - **The lowered C** may name what the IR does not: the lowering's helpers, libm's functions for intrinsics. The layer or musl
+    defines each of them.
+  - **The exceptions.** The direct path reads the module's rows itself: the `:refused` rows exactly, the others taken. C's link
+    takes only the rows whose class is not `:refused`, and only under the program's id (`arbace.c.runtime/*link-id*`). It
+    refuses every other name. Its refusals show in the crops' records, not in the table.
+  - **A module that unwinds.** On the direct path, §13.10 still applies. On the composed side, the module is linked with musl
+    alone only when its direct side passed (the fixtures). llvmi's check links such modules through C++'s link
+    (`arbace.cpp.run`), which does not ask yet; nor does Rust's (proposed as an after-tag item).
+
+**The one rule, table and natives:**
+- **The rule:** `arbace.c.build/unresolved-fns`. Of the names a program's own units reference, it keeps those that are not
+  defined, not ci's natives, not spelled `__builtin_` nor the X of a `__builtin_X` referenced, and not among the program's
+  exceptions; sorted. LLVM's direct emission (`unresolved`) calls it with no exceptions, its `defined?` the module, the layer and
+  musl's index.
+- **The natives:** `arbace.c.build/ci-natives`, the 51 names go/arbace/ci's natives table holds that are not spelled
+  `__builtin_`: setjmp's and longjmp's names, the syscalls, `__atomic_is_lock_free`, musl's arch helpers and the others. They
+  replace 833-4's `builtin-externals` (a program that calls `setjmp` would have been refused). `bin/core-kernel llvm-sample`'s
+  row `ci-natives` requires the set to equal the names ci's sources register, `(aset Natives "X" ...)`, `(aset n "X" ...)` and
+  the `(range [_ n (lit (slice string) ...)])` lists; its control drops `setjmp` and must fail.
+- **The table:** test/c/link-unresolved.edn, moved from test/core/kernel/llvm-direct-unresolved.edn. It is in `:c` now (`test/c/`),
+  so every C step keys on it. `arbace.c.runtime/unresolved-table` reads it strictly (moved from the emitter). C's link reads it
+  once a process, by its id.
+- **C's link:** `arbace.c.runtime/check-unresolved` runs on the node program's text after `link-text` (both builders: the
+  fragments' link and CI_PREBUILT=0's direct build, so CI_LINK_CHECK=1 compares equal refusals) and after `link-traced` (AOT,
+  cf2g's compile-list). A refusal reads `:link-unresolved`, `the link: N functions that neither the program, musl nor ci's natives
+  define (NAMES)`. `*link-id*` is bound by arbace.c.run's nodes-list, cf2g's compile-list, arbace.kernel.c's run-list and controls,
+  arbace.kernel.flat's units, and the emitter's composed side. Unbound, as with `bin/ci`'s nodes verb, a program has no exception.
+
+**The controls** (each failing at the base, e7ee0d0b3):
+- llvm-undef.ll on the composed path. At the base, C's link takes it, and its run faults at the weak call. Now it is refused by
+  name, `(not_defined_anywhere weak_absent)`, the direct emission's two names: llvm-sample's row `llvm-undef.ll C's link`.
+- test/core/kernel/llvm-uncalled.ll (new): main calls `__muldc3` only with more than 100 arguments. Its row is class
+  `:compiler-rt-uncalled`. Both links take it under its id, and C's link refuses it with no id: llvm-sample's row `llvm-uncalled.ll
+  both links`. llvm-direct runs it on ci, on the evaluator and by the composed path, printing its header's line.
+- Torture's `link_error` programs. Fifteen files of gcc 9.1's torture tree name it. builtins/lib/main.c is a helper, and the
+  four builtins/ tests gcc cannot link (no main), so the corpus does not run them. Nine gcc links at -O0, and C's builder already
+  folds seven of their calls. Refused by C's link: ieee/fp-cmp-7.c (gcc: "undefined reference to `link_error'", not in C's
+  records), 20030330-1.c and medce-1.c. Refused by the direct path: tx-O0.ieee.fp-cmp-7 (§13.11), now by llvmi's composed path too.
+- The mutant: `check-unresolved` returning the text unchecked (the id kept for an unresolved name). llvm-sample's `llvm-undef.ll
+  C's link` row and its `llvm-uncalled.ll both links` row catch it.
+
+**The rows that moved** (each from `:pass` to the link's refusal, at eval and AOT alike: C's rows `:refused "link-unresolved:
+the link: ..."`, llvmi's `:build "refused link-unresolved: the link: ..."`):
+- C (test/c/check-linux-amd64.edn and check-aot-linux-amd64.edn; the whole run corpora's 2,359 programs built by the tip's link,
+  these four refused):
+  - torture-execute/20030330-1.c and medce-1.c (`link_error`), gcc-c23-run/gcc.dg/c23-unreachable-1.c (`not_defined`, after
+    `unreachable ()`): class `:link-test`, gcc's link tests whose call gcc folds and ci's builder keeps;
+  - benchmarksgame/nbody-4.c, seven `_mm_` functions: class `:intrinsics-declared`. Arbace's <xmmintrin.h> and <emmintrin.h>
+    declare them only, and "a call does not link" (c/include/). Its gcc run and the base's run faulted on `atoi(argv[1])` before
+    any call.
+- llvmi (test/llvm/check-eval-linux-amd64.edn and check-aot-linux-amd64.edn): tx-O0.ieee.fp-cmp-7 (`link_error`). Its new class
+  is `:link-unresolved`; lli refuses it too ("Symbols not found"). Of llvmi's 562 modules, the 549 that do not unwind were lowered
+  and linked by C's link under their ids, and only this one is refused (c-O0.synth.decl-complex taken by its row, the
+  builtin-lockfree pair by `__atomic_is_lock_free`'s native); the 13 that unwind link through C++'s.
+- The essential subsets gain medce-1.c and nbody-4.c (eval) and medce-1.c (AOT): one program of each new class.
+
+**Decisions** (built as recommended, for the user; not ruled):
+- **837-1. Where C's check lives.** (a) In arbace.c.runtime, after the link, on the node program's text: C's link alone, both
+  builders, the composed path's and the C crop's. (b) Inside arbace.c.build/link-text, given which fragments are the program's:
+  C++'s and Rust's links too, whose records would move, and CI_PREBUILT=0's direct build would need its own. **Recommended and
+  built: (a)**; C++'s and Rust's links are proposed as an after-tag item.
+- **837-2. A call the reference compiler folds and ci's builder keeps** (gcc's link tests, 20030330-1.c, medce-1.c,
+  c23-unreachable-1.c). (a) Refused: the test's own verdict is its link, and ci's builder does not fold the call, so the test fails
+  as its author meant. Class `:link-test`, three C rows move. (b) Recorded as uncalled in test/c/link-unresolved.edn, so the
+  passes stay. (c) ci's builder folds what gcc -O0 folds (`__builtin_constant_p` of a parameter, an `if (0)` body entered by a
+  label). **Recommended and built: (a)**; (c) would win them back.
+- **837-3. ci's natives.** (a) The builder's table `ci-natives`, kept equal to ci's sources by llvm-sample's row. (b) Read from
+  ci's sources at link time. (c) 833-4's `builtin-externals` alone. **Recommended and built: (a)**, superseding 833-4 (a).
+- **837-4. A function declared by Arbace's own headers and defined nowhere** (nbody-4.c's SSE intrinsics). (a) Refused, as the
+  header says, class `:intrinsics-declared`. (b) Exempted until ci has SIMD. **Recommended and built: (a).**
+- **837-5. An unresolved extern_weak function on C's link.** It is refused like the others, as 833-5 (a) on the direct path.
+  Linking it as null on both paths is after-tag 75's.
+
+**For the main host:**
+- `bin/ci check` whole and `bin/ci check --aot` whole (`--record` should change only the four rows above);
+- `bin/llvmi check` and `bin/llvmi check --aot` whole (only tx-O0.ieee.fp-cmp-7 moves), and `bin/llvmi check --essential`;
+- `bin/core-kernel llvm-direct` whole (llvm-uncalled.ll among its fixtures), `bin/core-kernel llvm`, `bin/core-kernel c` and the
+  flat steps (they bind `*link-id*` now);
+- `bin/reap` and `bin/crops-score` after the records (C's eval and AOT cells, LLVM's);
+- the oracle tier: lli on llvm-uncalled.ll (status 0, its header's line); `opt -passes=verify` on it.

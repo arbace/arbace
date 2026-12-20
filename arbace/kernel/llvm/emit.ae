@@ -1761,14 +1761,14 @@
 
 (defn- unresolved
   "The names a module's fragment references that neither it, the layer (its definitions layer-defs), musl nor ci's natives
-  define (a builtin aside; of ci's natives the lowering's builtin-externals, the libatomic entry points it calls as ci's
-  builtins): a module that unwinds and names C++'s runtime (__cxa_throw, a type_info) links C++'s lowered runtime (queue 820);
-  any other module's function so named is refused by the link (after-tag 47, queue 833)."
+  define: C's link's rule (arbace.c.build/unresolved-fns, ci's natives its ci-natives; queue 837), here with no exception
+  (direct-side reads the module's rows itself). A module that unwinds and names C++'s runtime (__cxa_throw, a type_info)
+  links C++'s lowered runtime (queue 820); any other module's function so named is refused by the link (after-tag 47, queue
+  833), as C's link refuses it on the composed path (after-tag 82)."
   [ctx [pd pr] layer-defs]
-  (let [{:keys [lib]} ctx ^java.util.HashMap by-name (:by-name lib) natives @(requiring-resolve 'arbace.cpp.lower/builtin-externals)]
-    (sort (for [r pr :when (not (or (contains? pd r) (contains? layer-defs r) (.containsKey by-name r) (contains? natives r)
-                                    (str/starts-with? r "__builtin_") (contains? pr (str "__builtin_" r))))]
-            r))))
+  (let [{:keys [lib]} ctx ^java.util.HashMap by-name (:by-name lib)]
+    ((requiring-resolve 'arbace.c.build/unresolved-fns)
+     pr #(or (contains? pd %) (contains? layer-defs %) (.containsKey by-name %)) #{})))
 
 (defn- runtime-link
   "UNTESTED on the VM (no lowered runtime there; queue 820): the direct fragment `back` of a module that unwinds linked with
@@ -1813,7 +1813,7 @@
             ;; a function no fragment of the link defines (after-tag 47, queue 833): C's link would give it an id that faults
             ;; only when called, and CR2's judge would hold the program. An extern_weak one too (833-5): C's link gives it that
             ;; id, not the null address LLVM gives it. Functions only: an undefined object links as a zero static (after-tag 76).
-            ;; test/core/kernel/llvm-direct-unresolved.edn's rows for the module (`unresolved-table`): a name of class :refused
+            ;; test/c/link-unresolved.edn's rows for the module (arbace.c.runtime/unresolved-table, C's link's table too): a name of class :refused
             ;; is an expected refusal, of any other class taken; a row whose function the module does not leave unresolved is
             ;; stale (ctx's :stale, the verb names it as the row to remove)
             fns (let [fks (set (keep #(when (string? (first %)) (first %)) (:fns back)))] (filter fks unres))
@@ -1830,7 +1830,7 @@
           [:refused (str "direct/unresolved: the link: " (count ufns) " function" (when (> (count ufns) 1) "s")
                          " that neither the module, the layer, musl nor ci's natives define (" (names-of ufns) ")") 0 back]
           (and (not eh) (seq ufns))
-          [:fail (str "direct/unresolved, not as test/core/kernel/llvm-direct-unresolved.edn records: the link: " (count ufns)
+          [:fail (str "direct/unresolved, not as test/c/link-unresolved.edn records: the link: " (count ufns)
                       " function" (when (> (count ufns) 1) "s") " that neither the module, the layer, musl nor ci's natives define ("
                       (names-of ufns) "); recorded as refused: " (if (seq expected) (names-of (sort expected)) "none")) 0 back]
           ;; a name that is not C++'s runtime's (820's review, L1): the module is not `unit`, its names given
@@ -1884,7 +1884,9 @@
                    back (bar back cf layer-keys)
                    :else [nil])
         cn (when (and cf (or (not eh) linked))
-             ((requiring-resolve 'arbace.kernel.cstruct/linked-text) lib (cond-> [(:unit tu)] eh (conj (:eh-layer-unit ctx)))))]
+             ;; C's link under the module's id: its exceptions test/c/link-unresolved.edn's (queue 837)
+             (with-bindings {(requiring-resolve 'arbace.c.runtime/*link-id*) id}
+               ((requiring-resolve 'arbace.kernel.cstruct/linked-text) lib (cond-> [(:unit tu)] eh (conj (:eh-layer-unit ctx))))))]
     (when (string? cn) (spit (str work "/composed/" id ".nodes") cn))
     bp))
 
@@ -1905,20 +1907,6 @@
       [:refused (:refused fr) nil 0]
       (let [[v why n back] (direct-side ctx id fr eh)]
         [v why (composed-side ctx id path back eh (and (= v :pass) (not (:rt-libs ctx)))) n]))))
-
-(defn- unresolved-table
-  "test/core/kernel/llvm-direct-unresolved.edn read strictly (833's review, L1): {[ID NAME] CLASS}, each row [ID NAME CLASS
-  EVIDENCE] of three strings and a keyword, its evidence not blank, no two rows of one ID and NAME; any other row throws."
-  [^String path]
-  (let [rows (read-string (slurp path))]
-    (when-not (vector? rows) (throw (ex-info (str path ": not a vector of rows") {})))
-    (reduce (fn [m r]
-              (when-not (and (vector? r) (= 4 (count r)) (string? (r 0)) (string? (r 1)) (keyword? (r 2)) (string? (r 3))
-                             (not (str/blank? (r 3))))
-                (throw (ex-info (str path ": a row not [ID NAME CLASS EVIDENCE]: " (pr-str r)) {})))
-              (when (contains? m [(r 0) (r 1)]) (throw (ex-info (str path ": two rows of " (pr-str [(r 0) (r 1)])) {})))
-              (assoc m [(r 0) (r 1)] (r 2)))
-            {} rows)))
 
 (defn context
   "The runs' shared context (run-module's ctx): C's host, musl's library, the layer's C text, its fragment and its keys, its
@@ -1957,12 +1945,12 @@
      :layer-keys (set (map :k (concat (:objs lf) (:fcands lf))))
      ;; the functions a module leaves unresolved, by its record (after-tag 47, queue 833): {[ID NAME] CLASS}; the stale rows
      ;; found by the run
-     :unresolved (unresolved-table (str root "/test/core/kernel/llvm-direct-unresolved.edn"))
+     :unresolved ((requiring-resolve 'arbace.c.runtime/unresolved-table) (str root "/test/c/link-unresolved.edn"))
      :stale (atom [])}))
 
 (defn direct
   "Each module of the list (lines ID PATH ...) through run-module on `threads` workers; WORK/direct.tsv: ID STATUS REASON BAR MS
-  (BAR: ok, or the first of the bar's problems and their count). The rows' metadata :stale, llvm-direct-unresolved.edn's stale
+  (BAR: ok, or the first of the bar's problems and their count). The rows' metadata :stale, link-unresolved.edn's stale
   rows [ID NAME]."
   [^String root ^String work lines threads & [rtlib]]
   (let [ctx (context root work rtlib)
@@ -2002,9 +1990,9 @@
                              (str/join ", " (for [[v n] (sort-by (comp str key) (frequencies (map second rows)))] (str n " " (name v))))
                              "; the bar: " (count (filter #(= [] (nth % 3)) rows)) " byte for byte, " (count (filter #(seq (nth % 3)) rows)) " not; "
                              (reduce + 0 (map #(nth % 4) rows)) " operations; " (quot (- (System/currentTimeMillis) t0) 1000) " s"))
-               ;; llvm-direct-unresolved.edn's stale rows (833's review, L1): named, as llvm-direct-differs.edn's are, not failing
+               ;; link-unresolved.edn's stale rows (833's review, L1): named, as llvm-direct-differs.edn's are, not failing
                (doseq [[id nm] (sort (:stale (meta rows)))]
-                 (println (str "   STALE " id " " nm ": the module leaves no such function unresolved: llvm-direct-unresolved.edn's row to remove")))
+                 (println (str "   STALE " id " " nm ": the module leaves no such function unresolved: link-unresolved.edn's row to remove")))
                (println (str "   refused by class: "
                              (pr-str (into (sorted-map) (frequencies (for [[_ v why] rows :when (= v :refused)] (first (str/split (str why) #":"))))))))
                (System/exit (if (some #(#{:fail :throw} (second %)) rows) 1 0)))

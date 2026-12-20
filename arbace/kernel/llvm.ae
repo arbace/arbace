@@ -317,6 +317,59 @@
             (if (and (= dv :refused) (= dwhy want))
               (str "refused by name as recorded, its calls of __atomic_is_lock_free (ci's native) and puts (musl's) resolved: " dwhy)
               (str (name dv) ", not refused by exactly its two names: " (cut dwhy)))))
+    ;; (f) queue 837 (after-tag 82; SPEC.md §13.11): C's link on the composed path, its rule and table the direct emission's
+    ;; (arbace.c.build/unresolved-fns, test/c/link-unresolved.edn). llvm-undef.ll lowered by llvmi and linked with musl under its
+    ;; id: refused :link-unresolved by the same two names; llvm-uncalled.ll's uncalled __muldc3 taken by both links under its id
+    ;; (its row, class :compiler-rt-uncalled), and refused by C's with no id (the row is what takes it); the builder's
+    ;; ci-natives equal to the names go/arbace/ci's natives table holds (less __builtin_), and its control (a name dropped)
+    (let [lid (requiring-resolve 'arbace.c.runtime/*link-id*)
+          linked-text (requiring-resolve 'arbace.kernel.cstruct/linked-text)
+          composed (fn [fid id]
+                     (let [fll (str root "/test/core/kernel/" fid ".ll")
+                           lc ((requiring-resolve 'arbace.llvm.run/lower-one) fll (str fid ".c") (:layer ctx))
+                           _ (when (:c lc) ((requiring-resolve 'arbace.repr.llvm/spit-latin1) (str work "/c/" fid ".c") (:c lc)))
+                           tu (when (:c lc) (read-tu h ["-std=gnu23"] (str work "/c") (str fid ".c")))]
+                       (if (= :ok (:status tu))
+                         (with-bindings {lid id} (linked-text (:lib ctx) [(:unit tu)]))
+                         {:status :no-unit :message (str (:message lc) (:message tu))})))
+          said (fn [r] (if (string? r) (str "linked, " (count r) " bytes") (str (name (:status r)) " " (some-> (:class r) name) ": " (cut (:message r)))))
+          cu (composed "llvm-undef" "llvm-undef")
+          want "the link: 2 functions that neither the program, musl nor ci's natives define (not_defined_anywhere weak_absent)"
+          _ (row! "llvm-undef.ll C's link" (and (map? cu) (= :link-unresolved (:class cu)) (= want (:message cu)))
+                  (if (and (map? cu) (= :link-unresolved (:class cu)) (= want (:message cu)))
+                    (str "refused by the direct emission's two names, its calls of ci's native and musl's resolved: " (:message cu))
+                    (str "not refused by exactly its two names: " (said cu))))
+          fll (str root "/test/core/kernel/llvm-uncalled.ll")
+          dfr (try ((em 'emit-module) ((requiring-resolve 'arbace.llvm.run/normalize) ((requiring-resolve 'arbace.repr.llvm/read-ll) fll)))
+                   (catch arbace.lang.ExceptionInfo e {:refused (.getMessage e)}))
+          [dv dwhy] (if (:refused dfr) [:emit (:refused dfr)] (direct-side ctx "llvm-uncalled" dfr false))
+          cy (composed "llvm-uncalled" "llvm-uncalled")
+          cn (composed "llvm-uncalled" nil)
+          ok (and (= dv :pass) (string? cy) (map? cn) (= :link-unresolved (:class cn)) (str/includes? (str (:message cn)) "(__muldc3)"))
+          _ (row! "llvm-uncalled.ll both links" ok
+                  (if ok
+                    "__muldc3 taken by the direct emission's link and by C's under the module's id (its row), refused by C's with no id"
+                    (str "direct " (name dv) " " (cut dwhy) "; C's under its id " (said cy) "; C's with no id " (said cn))))
+          ;; ci's natives table, from its sources: (aset Natives "X" ...), (aset n "X" ...) and the names of a (range [_ n (lit
+          ;; (slice string) ...)]) whose body puts n in it
+          srcs (for [^java.io.File f (.listFiles (java.io.File. (str root "/go/arbace/ci"))) :when (str/ends-with? (.getName f) ".ae")]
+                 (slurp f))
+          table (set (remove #(str/starts-with? % "__builtin_")
+                             (concat (mapcat #(map second (re-seq #"\(aset (?:n|Natives) \"([^\"]+)\"" %)) srcs)
+                                     (mapcat (fn [src] (mapcat #(map second (re-seq #"\"([^\"]+)\"" (second %)))
+                                                               (re-seq #"\(range \[_ n \(lit \(slice string\)([^\]]*)\]" src)))
+                                             srcs))))
+          ours @(requiring-resolve 'arbace.c.build/ci-natives)
+          natives-diff (fn [ours]
+                         (let [a (sort (remove ours table)) b (sort (remove table ours))]
+                           (if (or (seq a) (seq b))
+                             [:fail (str "ci-natives lacks " (if (seq a) (str/join " " a) "none") "; holds beyond ci's table "
+                                         (if (seq b) (str/join " " b) "none"))]
+                             [:pass ""])))
+          [nv nwhy] (natives-diff ours)]
+      (row! "ci-natives" (and (= nv :pass) (< 40 (count table)))
+            (if (= nv :pass) (str (count ours) " names, go/arbace/ci's natives table less __builtin_, each") nwhy))
+      (control! "ci-natives-dropped" "the builder's ci-natives less setjmp" #(natives-diff (disj ours "setjmp")) "lacks setjmp"))
     (vec rows)))
 
 (defn -main [& args]
