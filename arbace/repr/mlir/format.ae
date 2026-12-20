@@ -1760,23 +1760,31 @@
 
 (defn- prop-storage
   "A property's storage value in the op's forms: convertFromAttribute of its entry, the storage's initial value when the
-  forms lack it (an op read generically without it)."
-  [ctx e]
-  (let [fam (props/entry-family (:entry e)) a (asm/op-attr (:op ctx) (:name e))]
-    (if (nil? a)
-      (:init fam)
-      (let [v (props/from-attr fam a)]
-        (when (= ::props/fail v) (throw (ex-info (str "repr/mlir print: the property " (:name e) "'s value " (pr-str a)) {})))
-        v))))
+  forms lack it (an op read generically without it). `seen`: the attribute through its aliases (task 876), to compare
+  the storage with a default as MLIR's printer compares the value it holds."
+  ([ctx e] (prop-storage ctx e false))
+  ([ctx e seen]
+   (let [fam (props/entry-family (:entry e)) a (asm/op-attr (:op ctx) (:name e)) a (if seen (l/seen-all a) a)]
+     (if (nil? a)
+       (:init fam)
+       (let [v (props/from-attr fam a)]
+         (when (= ::props/fail v) (throw (ex-info (str "repr/mlir print: the property " (:name e) "'s value " (pr-str a)) {})))
+         v)))))
+
+(defn- same-attr?
+  "Two attributes equal as MLIR's uniqued attributes are: through their aliases (task 876: genNonDefaultValueCheck's
+  comparison with a default)."
+  [a b]
+  (or (= a b) (= (l/seen-all a) (l/seen-all b))))
 
 (defn- non-default? "genNonDefaultValueCheck." [ctx e]
   (let [entry (:entry e) v (asm/op-attr (:op ctx) (:name e)) c (attr-constraint entry)]
     (cond
       ;; a property: `getX() != DEFAULT` on its storage (an anchor and an oilist's variable have a default: the format's rules)
-      (= :prop (:k e)) (let [fam (props/entry-family entry)] (if (contains? fam :default) (not= (prop-storage ctx e) (:default fam)) true))
-      (and (attr-optional? entry) (:default-value c)) (and (some? v) (not= v (first (default-of c))))
+      (= :prop (:k e)) (let [fam (props/entry-family entry)] (if (contains? fam :default) (not= (prop-storage ctx e true) (:default fam)) true))
+      (and (attr-optional? entry) (:default-value c)) (and (some? v) (not (same-attr? v (first (default-of c)))))
       (attr-optional? entry) (some? v)
-      (:default-value c) (not= v (first (default-of c)))
+      (:default-value c) (not (same-attr? v (first (default-of c))))
       :else true)))
 
 (defn- drop-opt-key
@@ -1987,14 +1995,14 @@
                  (:used-attrs fmt) (when props? (:used-props fmt))
                  (for [a (:attributes def)
                        :let [c (attr-constraint a) v (asm/op-attr op (:name a))]
-                       :when (and (:default-value c) (some? v) (= v (first (default-of c))))]
+                       :when (and (:default-value c) (some? v) (same-attr? v (first (default-of c))))]
                    (:name a))
                  ;; pure properties are not attributes (Operation::getAttrs: the inherent attributes and the discardable
                  ;; ones); the prop-dict elides a property equal to its default (genPropDictPrinter)
                  (if props?
                    (for [pe (:properties def)
                          :let [fam (props/entry-family pe)]
-                         :when (and (contains? fam :default) (= (:default fam) (prop-storage ctx {:entry pe :name (:name pe)})))]
+                         :when (and (contains? fam :default) (= (:default fam) (prop-storage ctx {:entry pe :name (:name pe)} true)))]
                      (:name pe))
                    (map :name (:properties def)))))))
 
