@@ -782,13 +782,32 @@
 ;; records as :read-refused for the test, the records restored after), which 837's link rule took as an improvement: at AOT
 ;; (cf2g's judge) as at eval
 
+(defn- sha256
+  "FILE's SHA-256 (its bytes), hex."
+  [^String file]
+  (let [d (.digest (java.security.MessageDigest/getInstance "SHA-256") (java.nio.file.Files/readAllBytes (.toPath (java.io.File. file))))]
+    (apply str (map #(format "%02x" (bit-and 0xff (long %))) d))))
+
+(def ^:private tracked-records ["test/c/check-linux-amd64.edn" "test/c/check-aot-linux-amd64.edn"])
+
+(defn- scratch-records
+  "852's review R4: the two committed records copied into WORK/records, the directory the judges read and write under
+  CI_RECORD_DIR (arbace.c.run/record-file): its path."
+  [^java.io.File work]
+  (let [d (doto (java.io.File. work "records") (.mkdirs))]
+    (doseq [f tracked-records] (spit (java.io.File. d (.getName (java.io.File. ^String f))) (slurp f)))
+    (.getPath d)))
+
 (deftest stale-refusal-in-both-judges
   (let [root (System/getProperty "user.dir")
         work (doto (java.io.File. (str root "/.tmp/judge-test-stale-judges-852")) (.mkdirs))
         d (doto (java.io.File. work "torture-execute") (.mkdirs))
         id "torture-execute/medce-1.c"
         id2 "torture-execute/20000113-1.c"
-        recs ["test/c/check-linux-amd64.edn" "test/c/check-aot-linux-amd64.edn"]
+        ;; 852's review R4: planted in scratch copies (CI_RECORD_DIR), the tracked records' hashes unchanged after
+        hashes (mapv sha256 tracked-records)
+        rdir (scratch-records work)
+        recs (mapv #(str rdir "/" (.getName (java.io.File. ^String %))) tracked-records)
         before (mapv slurp recs)
         planted (mapv #(str/replace % (str "[\"" id2 "\" :pass \"\"]") (str "[\"" id2 "\" :read-refused \"refused-option: planted by the judge test\"]")) before)
         run (fn [env & cmd]
@@ -806,18 +825,18 @@
       (spit (java.io.File. d "run.tsv") (str id "\t0\te3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\t0\t\n"
                                              id2 "\t0\te3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\t0\t\n"))
       (spit (java.io.File. d "subset") "ids.txt\n")
-      (let [[st out] (run {"CI_CHECK_WORK" (.getPath work)} "bin/ci" "check" "--judge" "--corpus" "torture-execute")]
+      (let [[st out] (run {"CI_CHECK_WORK" (.getPath work) "CI_RECORD_DIR" rdir} "bin/ci" "check" "--judge" "--corpus" "torture-execute")]
         (is (= 1 st))
         (is (str/includes? out (str "STALE " id " now passes, recorded a refusal (refused link-unresolved: ")) out)
         (is (str/includes? out (str "STALE " id2 " now passes, recorded a refusal (read-refused refused-option: planted by the judge test)")) out))
-      (let [[st out] (run {"CI_AOT_WORK" (.getPath work) "CI_INTERP" (.getPath work)} "bin/ci" "check" "--aot" "--judge" "--corpus" "torture-execute")]
+      (let [[st out] (run {"CI_AOT_WORK" (.getPath work) "CI_INTERP" (.getPath work) "CI_RECORD_DIR" rdir} "bin/ci" "check" "--aot" "--judge" "--corpus" "torture-execute")]
         (is (= 1 st))
         (is (str/includes? out (str "STALE " id " now passes, recorded a refusal (refused link-unresolved: ")) out)
         (is (str/includes? out (str "STALE " id2 " now passes, recorded a refusal (read-refused refused-option: planted by the judge test)")) out))
       (is (= planted (mapv slurp recs)))
       (finally
-        (doseq [[f s] (map vector recs before)] (when (not= s (slurp f)) (spit f s)))
-        (doseq [f (reverse (file-seq work))] (.delete ^java.io.File f))))))
+        (doseq [f (reverse (file-seq work))] (.delete ^java.io.File f))
+        (is (= hashes (mapv sha256 tracked-records)) "the tracked records written")))))
 
 ;; 852's review F2: the divergences verb (bin/ci divergences: the recorded check against the classes) classifies as the judges do
 ;; (:tests, :match and :programs) and refuses a classes file by name; the dg judge refuses a key it does not read (:tests) by
@@ -863,12 +882,16 @@
         work (doto (java.io.File. (str root "/.tmp/judge-test-rerecord-852")) (.mkdirs))
         d (doto (java.io.File. work "judge-zz") (.mkdirs))
         ref (java.io.File. work "ref.edn")
-        recf "test/c/check-linux-amd64.edn"
+        ;; 852's review R4: planted and re-recorded in a scratch copy (CI_RECORD_DIR), the tracked record's hash unchanged after
+        hash (sha256 "test/c/check-linux-amd64.edn")
+        rdir (scratch-records work)
+        recf (str rdir "/check-linux-amd64.edn")
         before (slurp recf)
         row "[\"judge-zz/a.c\" :read-refused \"refused-option: planted by the judge test\"]"
         planted (str/replace before #"\n\]\n$" (str "\n" row "\n]\n"))
         sum "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-        judge (fn [& more] (apply tool-run work "-m" "arbace.c.run" "test/c/host" "judge" (.getPath work) (.getPath ref) "test/c/divergences.edn" more))]
+        judge (fn [& more] (apply judge-run work {"root" root "CI_RECORD_DIR" rdir} "bash" "-c" ". bin/lib/tools.bash && arbace_tool \"$@\"" "x"
+                                  "-m" "arbace.c.run" "test/c/host" "judge" (.getPath work) (.getPath ref) "test/c/divergences.edn" more))]
     (try
       (is (not= before planted))
       (spit ref (pr-str {:id "judge-zz/a.c" :status 0 :stdout sum}))
@@ -887,8 +910,8 @@
         (is (str/includes? out "STALE judge-zz/a.c now passes, recorded a refusal (read-refused refused-option: planted by the judge test) (re-recorded)") out))
       (is (str/includes? (slurp recf) "[\"judge-zz/a.c\" :pass \"\"]"))
       (finally
-        (spit recf before)
-        (doseq [f (reverse (file-seq work))] (.delete ^java.io.File f))))))
+        (doseq [f (reverse (file-seq work))] (.delete ^java.io.File f))
+        (is (= hash (sha256 "test/c/check-linux-amd64.edn")) "the tracked record written")))))
 
 ;; after-tag 156 (queue 852, 840's review M2): a corpus's :count that is not its files' refused by name (bin/ci check and
 ;; check --aot run corpus-counts before their lists); ci-run's, in the checkout, at its count and planted wrong
