@@ -1054,8 +1054,26 @@ runs the handler and one within the region doesn't; `return`, whose value is com
 too (gimplify.cc:1863). A `for`'s own variable is left once, after the loop; a statement expression's value is held before its
 handlers run (c-typeck.cc:13417); a handler runs before its scope's VLAs are released. None runs for a computed or a non-local
 goto (tree-eh.cc:626), `longjmp` or `exit`. The attribute is ignored, gcc's warning, on a static or file-scope variable, a
-parameter, a typedef and a field, and a block's `extern` declaration runs no handler (gcc 15.2 and clang 23.1.5, main's run of
-2026-12-20; its argument is still checked); of several on one variable the last applied is the handler, the declarator's before the
+parameter, a typedef and a field. A block's `extern` declaration runs the handler, with the object's address and on its value at
+the block's end, when no definition of the object, a tentative one (`int gl;`) included, precedes the declaration in the unit,
+and runs none when one does (queue 880, item 272; ci follows gcc, C's reference, test/c/ref-gcc15.edn; its argument is checked
+either way). gcc 15.2's statuses and clang 23.1.5's, test/c/judge/extern-cleanup/ (main's runs of 2026-12-20; the fixtures of
+`c.judge-test/extern-cleanup`):
+
+| program | the case | gcc 15.2 | clang 23.1.5 |
+|---|---|---|---|
+| c1-later.c | the definition after | 5 | 0 |
+| c2-before.c | the definition before (870's program g's shape) | 0 | 0 |
+| c3-tentative.c | a tentative definition before, the definition after | 0 | 0 |
+| c4-declared.c | an `extern` declaration before, the definition after | 5 | 0 |
+| c5-both.c | a block before the definition and one after (a*10 + n) | 55 | 0 |
+| c6-changed.c | the value changed in the block (7) | 7 | 0 |
+| c7-tentative-only.c | a tentative definition only, after (9) | 9 | 0 |
+| extern-cleanup.c | queue 879's program, the definition after | 5 | 0 |
+| g-extern-local.c | 870's program g, the definition before | 0 | 0 |
+
+clang never runs the handler. The checker notes each file-scope object defined so far (`:obj-defined`), and `cleanup!` keeps
+no call for a block's `extern` declaration of one. Of several on one variable the last applied is the handler, the declarator's before the
 specifiers'. Like constructor, destructor, weak and alias, it may stand inside the declarator: GNU's syntax after a `*` next to the
 name, an array's or a function's declarator (`int *ATTR p`, `int *ATTR a[2]`, `void *ATTR f (void)`) or after a `(` is the
 declaration's (grokdeclarator, c/c-decl.cc:7235; 870's review, F1; arbace.c.check's `decl-attr-items`, the one reading of a

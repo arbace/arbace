@@ -3648,7 +3648,9 @@
   finish_decl (c/c-decl.cc:6127): the handler, a function in scope here named without parentheses, called with the variable's
   address when its scope is left. The call is checked as written here, after the initializer, and its form kept in the declarator's
   record (:cleanup) for the builder. gcc ignores the attribute (a warning) on a file-scope or static variable;
-  on a block's extern one it runs no handler (gcc 15.2's and clang's run, main 2026-12-20), the argument still checked; of several the
+  on a block's extern one it runs the handler, with the object's address, unless a definition of the object, a tentative one
+  included, precedes the declaration in the unit (queue 880, item 272: gcc 15.2's runs of data/880/cleanup; clang 23.1.5 runs
+  none), the argument still checked; of several the
   last applied is the handler (decl_attributes puts each in front, lookup_attribute takes the first), the declarator's before
   the specifiers'."
   [nm ^String n m]
@@ -3663,7 +3665,8 @@
           (not= 1 (count args)) (err! "wrong number of arguments specified for 'cleanup' attribute")
           (not named) (err! "cleanup argument not an identifier")
           (not= :fn (:kind h)) (err! "cleanup argument not a function")
-          (:extern m) nil
+          ;; queue 880 (item 272): a block's extern declaration runs the handler unless the object is defined before it
+          (and (:extern m) (some-> ^HashSet (cx :obj-defined) (.contains n))) nil
           :else
           (let [at {:line (or (:line m) *line*)}
                 id (fn [s] (with-meta (if (re-matches #"[A-Za-z_]\w*" s) (symbol s) (list 'c/id s)) at))
@@ -3748,7 +3751,10 @@
                 (err! (if (:static m) (str "array size missing in '" n "'") (str "storage size of '" n "' isn't known"))))
             t (complete-array t (when has-init init))
             ;; the object is in scope in its own initializer (6.2.1)
-            e (record! nm (declare-object! n t m (if (= :fn (:k (unq t))) :fn :obj) nil false))]
+            e (record! nm (declare-object! n t m (if (= :fn (:k (unq t))) :fn :obj) nil false))
+            ;; queue 880 (item 272): a file-scope object defined, a tentative definition included, before what follows
+            _ (when (and (file-scope?) (not= :fn (:k (unq t))) (or has-init (not (:extern m))))
+                (some-> ^HashSet (cx :obj-defined) (.add n)))]
         (note-vm-decl! t)
         (when (and (:static m) (not (file-scope?)) (not= :fn (:k (unq t))))
           (inline-static! n (if (:constexpr m) (qual t :const) t)))
@@ -4181,7 +4187,7 @@
 
 (defn- new-cx [std opts]
   {:std std :scopes (ArrayList.) :errors (ArrayList.) :annot nil :annotating (atom false)
-   :done-units (HashSet.) :defs (IdentityHashMap.) :inline-statics (ArrayList.) :fn-extdef (HashSet.)
+   :done-units (HashSet.) :defs (IdentityHashMap.) :inline-statics (ArrayList.) :fn-extdef (HashSet.) :obj-defined (HashSet.)
    :fn-attrs (when (:results opts) (atom {:i 0 :fns {}})) :used-fns (HashSet.) :fn-defined (HashSet.) :fn-decl-at (HashMap.) :units {} :pack-state (atom {}) :ldouble-size (:ldouble-size opts 16)
    :unsigned-char (:unsigned-char opts) :pedantic (:pedantic opts) :ext-lines (:ext-lines opts) :sys-dirs (:sys-dirs opts) :base (:base opts)
    :permissive (:permissive opts) :no-implicit-int (:no-implicit-int opts) :no-c2y-compat (:no-c2y-compat opts) :no-c23-compat (:no-c23-compat opts) :exec-charset (:exec-charset opts)})
