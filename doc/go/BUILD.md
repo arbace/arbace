@@ -182,7 +182,7 @@ runs with it, for amd64 and for arm64 under `qemu-aarch64`.
 
 ## The first build by its key (DH4, 2026-12-20, write-ahead: branch `dh4-1220`, after the reaps-18 tag)
 
-The definition-hash survey's DH4 (doc/DEFINITION-HASH-SURVEY.md §2.1, §2.7, §8; DHS11 (a), the user 2026-12-18). When the
+The definition-hash survey's DH4 (doc/DEFINITION-HASH-SURVEY.md on the branch `definition-hash-survey-1218`, commit 03575be29, §2.1, §2.7, §8; DHS11 (a), the user 2026-12-18). When the
 host's runtime is not the checkout's (stage 0 after any runtime change since the seed: every gate build), the namespaces are
 compiled by a **first build**, a program of the checkout's runtime with no compiled namespaces, and j2g then runs again with
 c2j's tree (SA144). That first build took 2,018 of the 5,125 s of GG5's fourth clean run's `go-build` (j2g 1,134 s, the print
@@ -219,7 +219,7 @@ reused the first build.
 
 ## c2j's units' lines relative to their base line (DH1, DHS5, 2026-12-20, write-ahead: branch `dh1-1220`, after the tag)
 
-The definition-hash survey's DHS5 (a) (doc/DEFINITION-HASH-SURVEY.md §4.4, §8; the user 2026-12-18): what c2j emits for a unit
+The definition-hash survey's DHS5 (a) (doc/DEFINITION-HASH-SURVEY.md §4.4, §8, which is on the branch `definition-hash-survey-1218`, commit 03575be29, not in this tree; the user 2026-12-18): what c2j emits for a unit
 (a top-level form: its loader method `unitK`, the classes it makes, the constants it adds to a pool) carries its source lines
 less the unit's first line, its base line, so that a unit moved in its source (lines added or removed above it) emits the same
 output; the assembly adds the base back, and the tree is the one absolute lines made, byte for byte.
@@ -228,7 +228,7 @@ output; the assembly adds the base back, and the tree is the one absolute lines 
   `Compiler$AOT/at` line is a marker `(c2j/line N)`; a class record (`unit-record`) keeps relative `:line`, relative members and
   `:base`; a pool entry (`const-field`) is `[sym type value alias base kind]`, the value's positions relative (`entry-lines`).
 - What is a position (the fix round after the review, 2026-12-20): a line is an Integer or a Long (`int-line?`); a Double, a
-  Ratio, a BigInt `:line` is the program's value and never moves (H1: `'{:line 2.5 :column 1}` was truncated to `{:line 2 ...}`).
+  Ratio, a BigInt `:line` is the program's value and never moves (H1: `'{:line 2.5 :column 1}` was truncated to `{:line 2 ...}`). The assembly's `clean-meta` shifts the same only (M2: `^{:line 2.5}` on a form stays), and a line near the Long minimum wraps and wraps back (`line+`, `unchecked-add`: M1).
   In a constant, a position is a map holding a line `:line` and a number `:column` that is metadata (a form's reader metadata, at
   any depth: of the value, of an element, of a map's key or value, of a set's element) or a def's metadata map (`kind :def`,
   emit-def's `:meta-const`); the def's `:line` when code makes its metadata (`:inline`'s fn) is the one constant of its value's
@@ -252,16 +252,39 @@ output; the assembly adds the base back, and the tree is the one absolute lines 
   its reader metadata) is relative to the wrong base: its output as stored changes when either place shifts (the tree stays
   exact). The dump lists such a unit's lines outside its span (from the reader's line before its form to the next form's) as
   its foreign lines; a foreign line inside the span, or a macro of the same source above the unit, cannot be told from its own.
-  So DH2's key for a unit must hold, beside its position-free text, the positions of every place a form in its output was read:
-  at least, for each macro its analysis expanded, the positioned text of the source defining it (and of the sources whose read
-  forms that macro returns); the exact list needs the runtime to record a unit's macro expansions (an event of
-  `Compiler$Image`'s recorder, a change of the runtime: proposed, not built). Until then, DH2 can key a unit holding foreign
-  lines by its namespace's closure's positioned text (conservative), and DH2's oracle test must include this shape.
+  "No foreign line listed" does not prove a unit safe to reuse: DH2's key for a unit must hold, beside its position-free text,
+  everything a stored output can read that is not the unit's own text. Measured by the review of the fix round (b99a0d6b1), five
+  inputs, each of which changes a unit's output as stored under a pure line shift or a reordering with no foreign line listed:
+  (a) the definition line of a called function: a call to a `^long` or `^double` function takes the var's metadata merged under
+  the form's, and a call a macro writes has no line of its own, so it takes the callee's `defn` line (Compiler.ae at 3257 and
+  3269), a source the unit's macros do not name (16 units of `arbace/repr/python/lex.ae` hold `make-token*`'s line);
+  (b) a line that is data: a macro's own unit whose syntax quote holds a tagged list (the reader's `:line` becomes a number in
+  the macro's code), `(:line (meta &form))` used as a value: the unit's own position is an input, so the key must hold the
+  analysed unit and the values of its constants, not a position-free text alone;
+  (c) the link sites' ids, numbered over the whole run (`:id (count @*link*)`), so an added call moves the units of every later
+  source, and the order the namespaces are given in changes them;
+  (d) a def whose metadata holds a function object, emitted as code with its own line absolute;
+  (e) an `:inline` def whose line equals its column: the two cached Integers are one pool entry, so a one-line shift renumbers
+  that unit's constants and every later unit's.
+  A recorder of a unit's macro expansions (an event of `Compiler$Image`'s recorder, a change of the runtime: proposed, not built)
+  would not cover them. Until DH2's key covers (a) to (e), it can key a unit by its namespace's closure's positioned text
+  (conservative), and its oracle test must include these shapes. This section builds nothing of DH2.
+- Known limits (listed, not fixed): a top-level quoted, deref, fn-literal or syntax-quoted form (`'(a b)`, `@(...)`, `#(...)`,
+  `` `(...) ``) has no reader line of its own and keeps another form's as its base, as a vector, map or set did before L3
+  (`coll-unit?` excludes sequences: it changes as stored under a shift; none found at column 1 in `arbace/`); a line added inside
+  a comment above a top-level vector, map or set moves the form but not its base (the base is the reader's line before it, the
+  comment's first); the dump's foreign lines are wrong at the edges: a one-line unit with a trailing comment lists its own line
+  (the next form's "line before" is the comment's), a line of 0 or less is never listed, and a same-source macro above the unit
+  cannot be told from its own.
 - Proof: `test/c2j/line-shift-test.bash` (by hand, about five minutes on stage 0, in a directory of its own, `mktemp`): arbace.walk's
   closure and the fixture `test/c2j/line-shift/` (H1, L1, L2, L3, M1's shapes) compiled three times, the sources as they are,
   shifted (walk, core, the fixture's two files) and with absolute lines (the control, its dump showing no base and its outputs as
-  stored the assembled ones). 2,718 units, 553 moved: no unit's output as stored changes but the fixture's two holding a
-  macro's lines from the other file (`qf`, `fnf`); the tree is the absolute lines' byte for byte (140 files). On b1648d88f
+  stored the assembled ones). 2,859 units, 553 moved: the units whose output as stored changes are exactly the fixture's two holding a
+  macro's lines from the other file (`qf`, `fnf`, named by their base lines); the tree is the absolute lines' byte for byte (142
+  files); a Long `:line` at the minimum (M1) and a Double `:line` on a form (M2: 9 places, the base commit's count) are seen in the tree.
+  The test fails on the mutants of H1, L1 (two more units change), L2, L3, L4 (the fixture's more than 100 units with `^{:line 0}`
+  forms), M1 (the compile fails), M2 and the unmarked def metadata; not on L5's (`:line-const` for the whole metadata: a constant
+  identical to the line shares its pool entry with the line's, and two shapes tried gave the tip's output, so it is not caught). On b1648d88f
   (before the fix round) it fails: H1's constants (`{:line 2.5 ...}` pooled as `l2`, `7/2` as `l3`, `5N` as `l5`), and 14
   units holding no foreign line changed as stored (L1, L2, L3's).
 - Cost: the relative lines' extra walks (the method, each class's members, each constant) measured +9% to +12% of emission by the
