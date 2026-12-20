@@ -1366,6 +1366,10 @@ gate step's `roundtrip-corpus ... --judge own`):
 - at the default bound (855's review, M3 and M4, `rtcheck/deepest-shapes`): pointers, array bounds, pointers to arrays, to arrays of
   pointers, pointers and bounds in 1,000 blocks, functions returning function pointers and trailing return types, each at the
   most units the bound admits: read, converted, printed, written as .ae text and read back; one unit more is refused by name;
+- the red zone itself (855's review, L1 and L2): 1,900 blocks around an `offsetof` print and write at the length 10, 20 and 30 blocks
+  give by a quadratic (the bindings conveyed to the new thread: without `bound-fn*` the print is 7,801,929 characters, not
+  14,462,877, and nothing else fails); and a body under `ensure-sufficient-stack` goes 2,900 evaluated calls deeper from any depth,
+  500 to 9,500 (a red zone of 9,500 fails);
 - at the default bound (queue 855, replacing the review's L2, which let the evaluator's own StackOverflowError pass at 1,990
   prefix operators): namespaces, braced linkage specifications, linkage specifications without braces, blocks, blocks with a
   declaration, try blocks, lambdas (a third as many, each three levels), braced lists, conditionals, assignments, prefix operators and template template parameter lists. Each reads 1,990 deep, converted, and
