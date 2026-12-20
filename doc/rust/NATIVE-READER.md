@@ -336,10 +336,20 @@ parse/item.ae as one namespace) was scanned for cycles. Every cycle passes one o
 10,000) at any slope, so the red zone is still needed below the bound. Each counted site runs under it, the five new ones
 included.
 
-**Not bounded here (named).** The converter (`arbace.repr.rust`'s read-dump) overflows the evaluator on some shapes inside
-the bound: 9,990 unary operators, 3,330 parentheses, 9,990 `&` patterns, 9,990 function pointer types, use trees or
-modules. Each is reported as the file's error (`java.lang.StackOverflowError`), the process alive, and unary operators fail
-the same way at the base. A macro call's arguments are parsed again by `mac-args` with a parser of their own; past the
+**The read path past the parser (queue 851).** Before 851 the converter (`arbace.repr.rust`'s read-dump) and the walks
+after it overflowed the evaluator on trees the parser accepts, each reported as the file's error
+(`java.lang.StackOverflowError`), the process alive: 3,330 parentheses (`print-expr` through `implicit-parens`, which prints
+the file), 9,990 unary operators, method calls, index or try expressions and casts (`exterior-struct-lit?`,
+`leading-labeled-loop?`), 9,990 use trees (`use-tree`), and 9,990 `&`, tuple and slice patterns, generic, reference, array,
+tuple and function pointer types, and modules (`write-form`, the forms' text); a binary chain of 9,990 operands read in
+205 s (quadratic: the chain's re-splice, the printer's leftmost-operand walks) and 9,990 function pointer types in 146 s
+(`src-text` cut each span from the whole file's code points). Each recursion of the converter, the printer, the forms'
+writer and reader check (`write-form`, `write-flat`, `form-text-flat`, `data-of`, `first-diff`) and the full layout's
+`decorate` and walks now runs under the red zone; the printer's three predicates `shape` asks at every level
+(`exterior-struct-lit?`, `trailing-brace?`, `leading-labeled-loop?`) are memoized per printer by identity; and every shape
+above reads back equal, tree and text, within 32 s at its deepest under the bound. Attribute values remain: `#[a = #[a = 1]
+1] 1` prints as `#[a = 1] 1` at any depth, a printer bug of its own (named, not fixed here).
+A macro call's arguments are parsed again by `mac-args` with a parser of their own; past the
 bound they are refused by name.
 
 **The bound does not cover nested macro calls' argument re-parses.** `mac-args` starts each call's parser at level 0, and
@@ -365,6 +375,13 @@ This is the review's proposed item (after-tag 164).
 - the trees verb names the parser's refusal as the dump verb does: `rsdump/error error: the parse nests beyond MAX-NEST
   (10000)`;
 - `REPR_RUST_MAX_NEST`'s values, and in the environment `abc`, `0` and `20`;
+- the read path at the default bound (851): 3,330 parentheses, 4,999 generic types and 9,990 of each of sixteen other
+  shapes dumped, converted, written, checked, printed and compared as the round trip compares, the trees equal within 120 s
+  each; 9,990 unary operators, patterns and modules in the full layout (the text equal), and 9,990 unary operators and
+  4,999 generic types in the pretty layout (the trees equal); the walks over forms (the writer's `data-of` and
+  `form-text-flat`, the full layout's `decorate`, the converter's `close-last`) on forms 20,000 deep; these in a process
+  of their own (`rust.bounds-test read-path`), about 4 minutes: run after the other cases in one process, the last ones
+  took 5 to 30 times longer (not explained here);
 - three negative controls (the bound lifted).
 
 ## Checks (2026-11-04)

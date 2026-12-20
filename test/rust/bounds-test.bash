@@ -1,11 +1,14 @@
 #!/bin/bash
 # repr/rust's nesting bound (queue 845, after-tag 72; test/rust/bounds_test.ae): seconds, on stage 0, no rustc. Then
 # REPR_RUST_MAX_NEST in the environment: abc and 0 refused by name, the variable named, at the namespace's load; 20 the bound.
+# And the read path's cases (queue 851: the converter's and printer's walks at the default bound), about 4 minutes.
 set -uo pipefail
 src=$(cd "$(dirname "$0")/../.." && pwd)
 export TMPDIR=${TMPDIR:-$src/.tmp/tmp}; mkdir -p "$TMPDIR"
 root=$src; . "$src/bin/lib/tools.bash"
 arbace_tool -p "$src/test" -m rust.bounds-test; rc=$?
+# the read path's cases, a process of their own: run after the cases above in one process, the last ones took 5 to 30 times longer
+arbace_tool -p "$src/test" -m rust.bounds-test read-path || rc=1
 fail=0
 for v in abc 0; do
   out=$(REPR_RUST_MAX_NEST=$v arbace_tool -p "$src/test" -m rust.bounds-test env 2>&1); r=$?
