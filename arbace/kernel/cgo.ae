@@ -61,7 +61,7 @@
 ;; (test/core/kernel/cgo-return-struct.c, queue 822's review) zero-ret: return; in a function of an integer returns 1;
 ;; raise-throw: a struct's zero return spelled (zero S), which repr/go's printer refuses (raise-fn's guard must leave that
 ;; function machine by name, the rest raised). Queue 863's, each at its rule: init-designator, literal-room (cgo-inits.c),
-;; opaque-store (cgo-agg-whole.c).
+;; opaque-store (cgo-agg-whole.c), overflow-narrow (cgo-overflow.c).
 (def ^:private fault (System/getenv "CGO_FAULT"))
 (defn- fault? [nm] (= fault nm))
 
@@ -1250,6 +1250,46 @@
            {:e (list 'ci/AllocaT 't (if (fault? "alloca-size") 0 e)) :g 'int64
             :s (vec (concat s (mapcat expr-stmt (rest vs)))) :call? true :mem? true :memw? true})))
 
+(defn- overflow-value
+  "__builtin_OP_overflow (a, b, res) and __builtin_OP_overflow_p (a, b, c), their typed kin too (queue 863): the exact result
+  in an integer wide enough for it (Go's int64, else crt's signed 128 bits), narrowed to the result's type and stored, 1 when
+  widened back it differs; the predicate stores nothing, its third operand evaluated for its effects (build.ae's
+  overflow-call, whose __int128 is the same value). Fault (test/core/kernel/cgo-overflow.c): overflow-narrow, the result is
+  never found too large."
+  [nm vs]
+  (let [[a b p] vs pred? (str/ends-with? nm "_p")
+        op (cond (str/includes? nm "add") '+ (str/includes? nm "sub") '- :else '*)
+        rt (if pred? (:ct p) (:to (ctype (or (:ct p) (machine! nm " of a result of no type")))))
+        rg (cond rt (gtype rt) (not pred?) (machine! nm " of a result of no type") (= :bool (:g p)) 'int32 :else (:g p))
+        a (if (= :bool (:g a)) (conv a 'int32) a) b (if (= :bool (:g b)) (conv b 'int32) b)
+        ;; the bits of a signed type holding every value of Go integer type g
+        bits (fn [g] (cond (int-g? g) (+ (long (widths g)) (if (unsigned-g? g) 1 0))
+                           (wint-g? g) (if (= \s (first (wty-of g))) 128 129)
+                           :else (machine! nm " of no integer")))
+        unsigned? (fn [v] (if (int-g? (:g v)) (unsigned-g? (:g v)) (not= \s (first (wty-of (:g v))))))
+        [x y] (map (comp bits :g) [a b])
+        exact (long (if (= op '*) (- (+ (long x) (long y)) (if (some unsigned? [a b]) 1 0)) (inc (max (long x) (long y)))))
+        ;; an unsigned 64-bit result of an exact one int64 holds: too large only when negative
+        u64? (and (= rg 'uint64) (<= exact 64))
+        need (if u64? exact (max exact (long (bits rg))))
+        g (cond (<= need 64) 'int64 (<= need 128) (wide-g "s128") :else (machine! nm " of more than 128 bits"))
+        x (bind (binary op (conv a g) (conv b g) g))
+        ;; the sign alone tells a predicate's 64-bit unsigned one: nothing narrowed
+        n (if (and u64? pred?) {:s []} (bind (conv (assoc x :s []) rg)))
+        [ps [pe]] (if pred? [(if (effects? p) (evaluated-stmts p) []) [nil]] (seqv [(conv p 'int64)]))
+        back (fn [] (:e (conv (assoc n :s []) g)))
+        e (cond u64? (list '< (:e x) 0) (= g 'int64) (list '!= (back) (:e x)) :else (list '!= (list '.Cmp (wt-of g) (back) (:e x)) 0))
+        e (if (fault? "overflow-narrow") (list 'and e false) e)]
+    (merge (merge-flags vs)
+           {:e e :g :bool :memw? true :call? false :reads #{(:e x) (:e n)}
+            :s (-> (vec (:s x)) (into ps) (into (:s n)) (into (when-not pred? [(mem-write rg nil pe (:e n))])))})))
+
+(defn- prefetch-value
+  "__builtin_prefetch (queue 863): no memory is fetched, its operands evaluated (the builder's nop after their effects)."
+  [vs]
+  {:e nil :g nil :void true :mem? true :memw? true :call? false
+   :s (vec (mapcat evaluated-stmts vs))})
+
 (defn- builtin-value
   "A core.builtin's value, as the builder lowers the builtin; machine for one the plain tier does not take."
   [a ct vs]
@@ -1273,6 +1313,8 @@
       (#{"__builtin_nan" "__builtin_nanl" "__builtin_nanf"} nm)
       (cond (= 'crt/Wide g) (wide-const g Double/NaN nil) (wide-g? g) (machine! nm " of a wide type") :else (lit-val Double/NaN g))
       (= nm "__builtin_constant_p") (lit-val 0 'int32)
+      (= nm "__builtin_prefetch") (prefetch-value vs)
+      (re-matches #"__builtin_[su]?(add|sub|mul)l*_overflow(_p)?" nm) (overflow-value nm vs)
       ;; the frame's queries as the builder lowers them (queue 822, CR4b-Q18 (a)): a return address is ci's constant 0 (its
       ;; machine has none), a frame's address its base, ci's (fp 0): the function then takes t and enters its frame at ci's
       ;; address (spDown's base, or Enter's)
