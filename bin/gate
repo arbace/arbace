@@ -70,7 +70,9 @@
 #                                   GATE_CLEAN_ROTATION=0: not checked, its record says :unchecked)
 #        bin/gate [--full] --plan   the plan alone: each step, run, skipped, built or not needed,
 #                                   and why (the inputs changed since its latest pass); stage 0
-#                                   first when missing
+#                                   first when missing (in a linked worktree that keeps none:
+#                                   ARBACE_HOST_EXE's or the main checkout's when of this seed,
+#                                   queue 839's gate_plan_host)
 #        bin/gate --why STEP        STEP's material (its key's inputs but the files), its passes,
 #                                   and every line changed since the latest one (--full's plan)
 #        bin/gate --audit [STEP...] each check named (default every check, --full's table) run under
@@ -411,7 +413,10 @@
 # The gate first holds Go's build cache to its cap (test/gate/caches.edn's "{gocache}" row, bin/lib/gocache.bash's
 # gocache_cap_kib: 40 GiB at most, less near the disk floor, never under 8, nothing while a Go build runs). ARBACE_HOST_EXE is ignored: the gate's host is stage 0 (in a linked worktree
 # without a current one of its own, the main checkout's linked into its target/seed, bin/seed --link,
-# when bin/seed --kept finds its pins this worktree's, GTS83 (a); the clean run's clone builds its own).
+# when bin/seed --kept finds its pins this worktree's, GTS83 (a); the clean run's clone builds its own). But --plan and --why
+# (not --builds) in a linked worktree that keeps no stage 0: the caller's ARBACE_HOST_EXE when it is a stage 0 of this seed,
+# else the main checkout's in place when it is one (GATE_PLAN_MAIN_STAGE0: another directory), else a refusal naming them
+# (queue 839, gate_plan_host: they key and run nothing, and no key holds the host's executable).
 # Logs go to .tmp/gate/NAME.log (NAME.status, .secs, .time, .mem; plan.tsv, plan/NAME.inputs,
 # mem.tsv); the summary prints each step's outcome, wall and CPU time and peak memory.
 # Environment: ARBACE_HEAVY_LOCK (the host's big-job lock: default the main checkout's .tmp/big.lock),
@@ -575,6 +580,8 @@ gate_keep_env() {
     ARBACE_GOCACHE_KEEP_MIN) return 0 ;;
     # re-review 020, finding 2: how long stage0_choose's bin/seed --link waits for the main checkout's stage 0 build
     ARBACE_SEED_LINK_WAIT) return 0 ;;
+    # queue 839: the main checkout's stage 0 directory as --plan's fallback host sees it (gate_plan_host; its control)
+    GATE_PLAN_MAIN_STAGE0) return 0 ;;
     GATE_HEAVY_CMD|GATE_TEST_JOBS|GATE_FRESH_G1|GATE_FULL_PARALLEL|GATE_FULL_SERIAL|GATE_CANARY|GATE_ALL_PARTS) return 0 ;;
     # the crops tier (doc/GATE-DIET-SURVEY.md, "As built: the crops tier"): GATE_CROP_DEFER=0, every crop's subset keyed in the
     # essential gate as before (which steps run, never what passes)
@@ -969,6 +976,55 @@ main_checkout() {
   arbace_main_checkout "$root"
 }
 
+# queue 839 (after-tag 79): the tools' host of --plan and --why in a linked worktree with no stage 0 of its own. Both key and
+# run nothing (the plan writes .tmp/gate-plan alone and reads the store), and no key holds the host's executable: the :stage0
+# host's identity is the digest of the tree's seed pin, Go's pin, bin/seed and bin/lib/seed-go.bash (plan_inputs), so a stage 0
+# of this seed taken from elsewhere plans as the worktree's own would. Without one, host.bash refused ("the plan's inputs
+# failed": gate_host_ids' first tool call, arbace_tool, through arbace_host_exe's linked-worktree rule, ARBACE_HOST_EXE dropped
+# at the start), unless the main checkout's stage 0 was this seed's and bin/seed --kept took its pins whole.
+# gate_plan_stage0_ok DIR: DIR (a target/seed) holds a stage 0 of this seed for this machine: DIR/ARCH/arbace, DIR/seed.sha256
+# the pin's seed, DIR/pins' Go toolchain pin this tree's (its bin/seed digest may differ: no key holds the executable, and the
+# planner runs the tree's sources); else prints why and returns 1
+gate_plan_stage0_ok() {
+  local d=$1 a want p
+  declare -F arbace_host_arch > /dev/null || . "$root/bin/lib/host.bash" || return 1
+  a=$(arbace_host_arch)
+  [ -x "$d/$a/arbace" ] || { echo "no executable $d/$a/arbace"; return 1; }
+  want=$(grep -v '^#' "$root/seed/arbace-seed-go.tar.xz.sha256" | awk 'NF {print $1; exit}')
+  [ -n "$want" ] && [ "$(cat "$d/seed.sha256" 2>"$TMPDIR/gate-plan-host.err")" = "$want" ] || { echo "$d/seed.sha256 is not this seed's ($want)"; return 1; }
+  read -r -a p < "$d/pins" 2>"$TMPDIR/gate-plan-host.err" || p=()
+  [ "${p[1]:-}" = "$(sha256sum < "$root/seed/goroot.sha256" | cut -c1-64)" ] || { echo "$d/pins name another Go toolchain pin than seed/goroot.sha256's"; return 1; }
+}
+# gate_plan_host: in a linked worktree whose target/seed bin/seed --kept does not keep, the plan's tools' host (ARBACE_HOST_EXE,
+# exported): the caller's ARBACE_HOST_EXE when it is DIR/ARCH/arbace of a DIR gate_plan_stage0_ok accepts, else the main
+# checkout's target/seed in place (GATE_PLAN_MAIN_STAGE0 names another directory: the control's way to make it unreachable)
+# when accepted; else a refusal naming both. Elsewhere (the main checkout, a worktree's own stage 0) nothing: arbace_host_exe's rule
+gate_plan_host() {
+  local a common m why= why2
+  declare -F arbace_host_arch > /dev/null || . "$root/bin/lib/host.bash" || return 1
+  a=$(arbace_host_arch)
+  common=$(git -C "$root" rev-parse --path-format=absolute --git-common-dir 2>"$TMPDIR/gate-plan-host.err") || return 0
+  [ "$(cd "$(dirname "$common")" && pwd -P)" != "$(cd "$root" && pwd -P)" ] || return 0
+  "$root/bin/seed" --kept "$root/target/seed" --arch "$a" > "$TMPDIR/gate-plan-kept.log" 2>&1 && return 0
+  if [ -n "$caller_host_exe" ]; then
+    if [ "$caller_host_exe" = "$(dirname "$(dirname "$caller_host_exe")")/$a/arbace" ] && why=$(gate_plan_stage0_ok "$(dirname "$(dirname "$caller_host_exe")")"); then
+      export ARBACE_HOST_EXE=$caller_host_exe
+      echo "gate: the plan's tools' host: ARBACE_HOST_EXE=$caller_host_exe (a stage 0 of this seed; this worktree keeps none; queue 839)" >&2
+      return 0
+    fi
+    echo "gate: ARBACE_HOST_EXE=$caller_host_exe is not a stage 0 of this seed (DIR/$a/arbace beside DIR/seed.sha256): ${why:-not named DIR/$a/arbace}" >&2
+    return 1
+  fi
+  m=${GATE_PLAN_MAIN_STAGE0:-$(main_checkout)/target/seed}
+  if why2=$(gate_plan_stage0_ok "$m"); then
+    export ARBACE_HOST_EXE=$m/$a/arbace
+    echo "gate: the plan's tools' host: $( [ -n "${GATE_PLAN_MAIN_STAGE0:-}" ] && echo "GATE_PLAN_MAIN_STAGE0's" || echo "the main checkout's") stage 0, $m/$a/arbace (this worktree keeps none; queue 839)" >&2
+    return 0
+  fi
+  echo "gate: no tools' host for the plan: $root keeps no stage 0 (bin/seed --kept: $(tail -1 "$TMPDIR/gate-plan-kept.log" | sed 's/^bin\/seed: //')), ARBACE_HOST_EXE is not set, and the main checkout's will not do ($why2); set ARBACE_HOST_EXE=/path/to/target/seed/$a/arbace (a stage 0 of this seed)" >&2
+  return 1
+}
+
 # clean_launch: bin/gate [--full] --clean in the invoking checkout. A fresh `git clone --shared` of HEAD's
 # commit in .tmp/gate-clean/SHA, its own empty .tmp/ and target/ and GOCACHE, the environment's Arbace
 # and gate variables dropped but the caller's lock options (ARBACE_HEAVY_LOCK, GATE_HEAVY_CMD,
@@ -1337,6 +1393,8 @@ if [ -n "$audit" ]; then
   exit $st
 fi
 if [ -n "$plan_only$why" ]; then
+  # queue 839: --plan and --why (not --builds, which runs the builds on the gate's own stage 0) in a linked worktree with none
+  [ -n "$builds" ] || gate_plan_host || exit 1
   d=$root/.tmp/gate-plan
   rm -rf "${d:?}"
   if [ -n "$why" ]; then
