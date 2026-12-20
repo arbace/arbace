@@ -9,7 +9,10 @@
   - The flat chains (queue 847: walked without recursion): 600 list elements, do statements, case alternatives, guards and
     600 declarations of nested applications read under a bound of 50; 30,000 list elements and do statements read under
     the default bound (past the evaluator's stack, were they walked by recursion).
-  - The default bound, 1,000: each kind 1,000,000 deep refused by name, the process alive; 900 levels read.
+  - The default bound, 1,000: each kind 1,000,000 deep refused by name, the process alive; each kind as deep as the bound
+    takes read and dumped (the walks under the red zone, arbace.repr.haskell.stack: queue 847's review, H2), one level
+    more refused. `forall` types (nests and `forall a. a ->` chains) are kinds of their own.
+  - A chain's link counts its own element: the deep element second (M1).
   - REPR_HASKELL_MAX_NEST: ten invalid values refused naming the variable, four valid ones taken (through the environment:
     bin/repr-haskell bounds).
   - The negative control: the bound lifted, the refusals' judge fails.
@@ -36,6 +39,8 @@
    "constructor patterns" [2 2 (fn [n] (str "f " (rep "(Just " n) "a" (rep ")" n) " = a"))]
    "a type's arguments" [1 1 (fn [n] (str "x :: T" (rep " a" n) "\nx = x"))]
    "record updates" [3 1 (fn [n] (str "x = r" (rep " { a = 1 }" n)))]
+   "forall nests" [1 1 (fn [n] (str "x :: " (rep "forall a. " n) "a\nx = x"))]
+   "forall chains" [1 1 (fn [n] (str "x :: " (rep "forall a. a -> " n) "a\nx = x"))]
    "a type's parentheses" [1 1 (fn [n] (str "x :: " (rep "(" n) "a" (rep ")" n) "\nx = x"))]})
 
 (def ^:private stack-kinds
@@ -98,10 +103,31 @@
                    ["do statements" (str "x = do\n" (rep "  a\n" 30000))]]]
       (let [v (verdict 1000 s)]
         (check (= :read (first v)) (str "30,000 " k " read whole under the default bound (walked without recursion)") (show v))))
-    (doseq [k ["applications" "parentheses" "lambdas"]]
-      (let [[off per mk] (kinds k) s (mk (- 900 off)) v (verdict 1000 s)]
-        (check (= :read (first v)) (str k " 900 levels read under the default bound") (show v))
-        (check (= v (verdict 1000000000 s)) (str k " 900 levels: the same tree as the bound lifted"))))
+    ;; the review's H2: every kind as deep as the default bound takes reads, its tree dumped (to-dump, write-form under the
+    ;; red zone; 950 lambdas died in the dump before), one level more refused by name
+    (doseq [[k [off per mk]] (sort kinds)]
+      (let [nmax (quot (- 1000 off) per) s (mk nmax) v (verdict 1000 s) past (verdict 1000 (mk (inc nmax)))]
+        (check (= :read (first v)) (str k ", " nmax " deep (" (+ off (* per nmax)) " levels), read and dumped under the default bound") (show v))
+        (check (or (some #(refused? past pv % 1000) (range 1001 (+ 1001 per))) (refused? past stack 8001 8000))
+               (str k ", " (inc nmax) " deep, refused by name under the default bound") (show past))
+        (when (#{"applications" "parentheses" "lambdas" "forall nests"} k)
+          (check (= v (verdict 1000000000 s)) (str k ", " nmax " deep: the same tree as the bound lifted")))))
+    ;; the review's M1: a chain's link counts its own element (the deep one second): under a bound of 50, the second element
+    ;; 40 parentheses deep read, 60 deep refused; and the chain's own depth carries its deep second element out: 30
+    ;; parentheses around the chain, its second element 30 deep, refused (each alone reads; a link counting only the links
+    ;; before it reads the whole)
+    (doseq [[k mk] [["list elements" (fn [o n] (str "x = " (rep "(" o) "[a, " (rep "(" n) "a" (rep ")" n) "]" (rep ")" o)))]
+                    ["do statements" (fn [o n] (str "x = " (rep "(" o) "do { a; " (rep "(" n) "a" (rep ")" n) " }" (rep ")" o)))]
+                    ["case alternatives" (fn [o n] (str "x = " (rep "(" o) "case a of { _ -> a; _ -> " (rep "(" n) "a" (rep ")" n) " }" (rep ")" o)))]
+                    ["guards" (fn [o n] (str "x = " (rep "(" o) "case a of { _ | a -> a | a -> " (rep "(" n) "a" (rep ")" n) " }" (rep ")" o)))]]]
+      (let [v40 (verdict 50 (mk 0 40)) v60 (verdict 50 (mk 0 60)) o30 (verdict 50 (mk 30 0)) v30 (verdict 50 (mk 0 30))
+            both (verdict 50 (mk 30 30))]
+        (check (= :read (first v40)) (str k ": the second 40 parentheses deep, read under a bound of 50") (show v40))
+        (check (and (= :refused (first v60)) (= :nest (:haskell/refused (second v60))))
+               (str k ": the second 60 parentheses deep, refused by name under a bound of 50") (show v60))
+        (check (and (= :read (first o30)) (= :read (first v30))) (str k ": 30 parentheses around, or the second 30 deep, read") (show [o30 v30]))
+        (check (and (= :refused (first both)) (= :nest (:haskell/refused (second both))))
+               (str k ": 30 parentheses around a chain whose second element is 30 deep, refused by name under a bound of 50") (show both))))
     (doseq [x ["abc" "" "1e3" " 1000" "1000 " "+5" "99999999999999999999" "0" "-5" "00"]]
       (let [r (try [:taken (max-nest-of x)] (catch Throwable e [:refused (.getMessage e) (ex-data e)]))]
         (check (and (= :refused (first r)) (= :max-nest (:haskell/refused (nth r 2)))

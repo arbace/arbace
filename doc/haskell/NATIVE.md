@@ -102,8 +102,18 @@ without CPP, 2026-12-20), the deepest value is 514 (`perf/compiler/T13379.hs`, a
 then 507 (`perf/compiler/T8095.hs`, a type of 500 nested `Succ (`, also the deepest stack, 1,017
 entries) and 409 (`ghci/should_run/GHCiPrimCall/GHCiPrimCall.hs`, an application of 400
 arguments): a margin of 1.9 over GHC's own stress tests. Every module's tree and messages are the
-same as before but `parsing001.hs`'s, now refused by name. `bin/repr-haskell
-bounds` holds it (test/haskell/bounds_test.ae; the step `haskell-read-essential`).
+same as before but `parsing001.hs`'s, now refused by name. A `forall` type, which nests with no PV
+value, counts one level (847's review, H2). The tree's walks after the parse (`ast/to-dump`,
+`native`'s `write-dump` and `write-form`) run under a red zone (`arbace.repr.haskell.stack`, a copy of
+repr/rust's `ensure-sufficient-stack`: past 7,000 evaluated calls the walk goes on in a new thread),
+so that a text the bound takes is also dumped: 999 nested lambdas, a `forall a. a ->` chain and
+nested `forall a.` 999 deep read and dump through `bin/repr-haskell read --reader native` (the
+review's 950 lambdas died in `write-dump` before). At a bound of 2,000 (`REPR_HASKELL_MAX_NEST`)
+the same tool reads 1,999 nested lambdas, nested `forall a.`, applications and parentheses, but a
+`forall a. a ->` chain 1,999 deep reads and then dies in the converter (`arbace.repr.haskell.convert`,
+`StackOverflowError`), which has no red zone; the Haddock pass and the converter stay outside the
+bound's walks (item 168). `bin/repr-haskell bounds` holds it (test/haskell/bounds_test.ae, and the
+real tool on the 999 cases and 1,000 lambdas; the step `haskell-read-essential`).
 
 ## CPP, unlit, hsc2hs
 

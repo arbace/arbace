@@ -73,17 +73,26 @@
 (defn- grow-ints ^ints [^ints a] (java.util.Arrays/copyOf a (int (* 2 (alength a)))))
 (defn- grow-objects ^objects [^objects a] (java.util.Arrays/copyOf a (int (* 2 (alength a)))))
 
+(defn- forall-ty?
+  "A located `forall` type (rules_decl's ctype: forall_telescope ctype), (L span (HsForAllTy ...))"
+  [v]
+  (and (seq? v) (= 'L (first v)) (let [x (nth v 2 nil)] (and (seq? x) (= 'HsForAllTy (first x))))))
+
 (defn- value-depth
   "A reduced value's PV depth (queue 847), from the len values it was made of (their depths in deps, ending at n): a PV
   value (a fn of the mode) one more than the deepest of them, a flat chain's link (post's chain-pv) the deeper of the
-  chain before it and one more than its own element, any other value the deepest of them. Past post's *max-nest*, the
+  chain before it and one more than its own element, a `forall` type one more than the deepest of them (it nests with no PV
+  value), any other value the deepest of them. Past post's *max-nest*, the
   refusal: the PV values a text makes are refused before any runs, however long the text."
   ^long [v ^objects vals ^ints deps ^long n ^long len]
   (let [at (fn ^long [^long k] (long (aget deps (int (+ (- n len) k)))))
         mx (fn ^long [^long from] (loop [k from m 0] (if (< k len) (recur (inc k) (max m (at k))) m)))
         ;; a unit production's value passed through (exp : infixexp, ...) is the same value, no deeper
         same? (loop [k 0] (cond (>= k len) false (identical? v (aget vals (int (+ (- n len) k)))) true :else (recur (inc k))))
-        d (cond (or (not (fn? v)) same?) (mx 0)
+        d (cond same? (mx 0)
+                ;; a `forall` type, built deep with no PV value (queue 847's review, H2): one deeper
+                (forall-ty? v) (inc (mx 0))
+                (not (fn? v)) (mx 0)
                 (and (pos? len) (::pp/chain (meta v))) (max (at 0) (inc (mx 1)))
                 :else (inc (mx 0)))]
     (when (> d (long pp/*max-nest*)) (pp/refuse-nest! "the PV values" d pp/*max-nest*))
