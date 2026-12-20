@@ -5,7 +5,11 @@
      QNaN; an SNaN and a value the SNaN quieted (its quiet bit, 0x4000000000000000, set; FE_INVALID); an SNaN and a QNaN
      the QNaN; two QNaNs, or two SNaNs, the one of the larger significand (quieted). The rule is symmetric, so the
      operands' order in gcc's code does not matter (no case here has equal significands). fsub and fchs: a NaN operand
-     keeps its sign through a subtraction; negation flips it.
+     keeps its sign through a subtraction; negation flips it. Two NaNs of equal significands and different signs (854's
+     fix round, its review's F5): the SDM's table leaves the tie undefined, and gcc 15.2's libgcc/config/i386/sfp-machine.h
+     (:27-29, on disk) says so ("the specs don't define the case where we have two NaNs with same mantissas, but different
+     sign"); crt's qprop takes the positive one, a choice no source on disk confirms for the hardware, so no row here: an
+     x87 run of the case is owed to the oracle tier.
    - _Float128 (libgcc's soft-fp, gcc 15.2's libgcc/soft-fp/op-common.h and config/i386/sfp-machine.h): a NaN operand is
      the result with its sign (_FP_SUB flips no NaN's sign); of two NaNs _FP_CHOOSENAN takes the larger fraction (a QNaN's
      quiet bit makes it the larger against an SNaN), equal fractions the first operand for + and *, the second for - and /;

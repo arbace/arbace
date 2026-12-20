@@ -42,6 +42,22 @@ static double s_zz = 0.0 / 0.0, s_ii = __builtin_inf () - __builtin_inf (), s_ne
               s_nz = -0.0 / 0.0, s_zi = 0.0 * -__builtin_inf (), s_in = __builtin_inf () / -__builtin_inf ();
 static float sf_zz = 0.0f / 0.0f;
 static long double sl_zz = 0.0L / 0.0L, sl_nz = -0.0L / 0.0L;
+/* 854's fix round (its review's F1): a NaN operand of a folded operation is const_binop's (fold-const.cc: d1 if a NaN, else
+   d2, quieted, its own sign, before real_arithmetic), long double as double; the inner 0 / 0 is real.cc's +NaN */
+static long double sl_nm = (0.0L / 0.0L) * -2.0L, sl_mn = -2.0L / (0.0L / 0.0L), sl_np = (0.0L / 0.0L) + -(0.0L / 0.0L),
+                   sl_mp = -(0.0L / 0.0L) - (0.0L / 0.0L);
+static double s_nm = (0.0 / 0.0) * -2.0, s_np = (0.0 / 0.0) + -(0.0 / 0.0);
+/* its F5: a compound literal at file scope is in_init (c-parser.cc's compound literal: global_bindings_p ()), folded; one
+   in a function is not (below) */
+static double *s_cl = &(double){0.0 / 0.0};
+
+/* its F5: two NaN operands at run time: gcc -O0 loads the left operand into the destination (movsd a, %xmm0; OPsd b, %xmm0)
+   and SSE's rule (Intel SDM vol. 1, Table 4-7) gives the first source operand, quieted */
+static double add2 (double a, double b) { return a + b; }
+static double sub2 (double a, double b) { return a - b; }
+static double mul2 (double a, double b) { return a * b; }
+static double div2 (double a, double b) { return a / b; }
+static double dnan (unsigned long long b) { double x; memcpy(&x, &b, 8); return x; }
 
 int
 main (void)
@@ -57,6 +73,13 @@ main (void)
   fbits("static 0f/0f", sf_zz, 0x7fc00000U);
   lbits("static 0L/0L", sl_zz, 0xc000000000000000ULL, 0x7fff);
   lbits("static -0L/0L", sl_nz, 0xc000000000000000ULL, 0xffff);
+  lbits("static (0L/0L)*-2", sl_nm, 0xc000000000000000ULL, 0x7fff);
+  lbits("static -2/(0L/0L)", sl_mn, 0xc000000000000000ULL, 0x7fff);
+  lbits("static 0L/0L+-(0L/0L)", sl_np, 0xc000000000000000ULL, 0x7fff);
+  lbits("static -(0L/0L)-0L/0L", sl_mp, 0xc000000000000000ULL, 0xffff);
+  dbits("static (0/0)*-2", s_nm, 0x7ff8000000000000ULL);
+  dbits("static 0/0+-(0/0)", s_np, 0x7ff8000000000000ULL);
+  dbits("static (double){0/0}", *s_cl, 0x7ff8000000000000ULL);
 
   /* left to run time by gcc -O0 */
   double a_zz = 0.0 / 0.0, a_ii = __builtin_inf () - __builtin_inf (), a_neg = -(0.0 / 0.0), a_nz = -0.0 / 0.0;
@@ -73,6 +96,16 @@ main (void)
   dbits("stmt 0/0", v, 0xfff8000000000000ULL);
   v = (0.0 / 0.0) + 1.0;
   dbits("stmt 0/0+1", v, 0xfff8000000000000ULL);
+  dbits("auto (double){0/0}", *&(double){0.0 / 0.0}, 0xfff8000000000000ULL);
+
+  /* two NaN operands at run time: the left one, quieted */
+  double pa = dnan(0x7ff8000000000001ULL), nb = dnan(0xfff8000000000002ULL), sa = dnan(0x7ff0000000000003ULL);
+  dbits("pnan+nnan", add2(pa, nb), 0x7ff8000000000001ULL);
+  dbits("nnan+pnan", add2(nb, pa), 0xfff8000000000002ULL);
+  dbits("pnan-nnan", sub2(pa, nb), 0x7ff8000000000001ULL);
+  dbits("nnan*pnan", mul2(nb, pa), 0xfff8000000000002ULL);
+  dbits("pnan/nnan", div2(pa, nb), 0x7ff8000000000001ULL);
+  dbits("snan+nnan", add2(sa, nb), 0x7ff8000000000003ULL);
 
   /* a NaN operand: folded at both stages, its sign kept */
   double n1 = __builtin_nan ("") + 1.0, n2 = -__builtin_nan (""), n3 = __builtin_nan ("") * -2.0,
