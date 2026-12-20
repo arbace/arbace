@@ -214,8 +214,9 @@ What it lets differ, and nothing else (`head-norms`; `test/cpp/selftest/head-rul
 `:spelling` (`__inline__`, `1U`), `:order` (of the specifiers in one run, of `override final`), `:cv-order` (`int const`, `const volatile`,
 in one run: never across a `*` or the parameters), `:int` (`unsigned int`), `:key` (`struct S *p`, `class` in a header), `:parens` (around the
 declared name alone, or a whole declarator with nothing behind it), `:param-names` (a type's or a nested declarator's, when no other
-parameter uses the name), `:void` (`(void)`), `:enum-int` (a scoped enumeration's `: int`), `:constexpr-const` (the variable's own `const`
-that `constexpr` gives), `:this` (`this->` the print alone writes), `:implicit-int`, and `:attr`, the attributes but `alignas`.
+parameter and nothing after the list uses the name), `:void` (`(void)`), `:enum-int` (a scoped enumeration's `: int`), `:constexpr-const`
+(the variable's own `const` that `constexpr` gives), `:this` (`this->` the print alone writes), `:implicit-int`, and `:attr`, the attributes
+but `alignas`.
 
 Outside the rule: initializers, default member initializers, function bodies and a constructor's member initializers, which are compared with
 nothing. There a braced list's elements are counted against the source's at each level (a level or element of the tree alone is left out or
@@ -223,8 +224,33 @@ the list is text; `{}` is always an empty list); an expression's lost parts are 
 
 **Where a kept text stands.** A declaration's text is whole, from its first attribute or template header to its `;`, and prints once: in an
 init part (`for`, `if`, `switch`) with no second `;`, as a condition `(cpp/decl "P p{1}")`. A parameter's, a catch clause's and a lambda's
-have no text of their own: what they stand in is kept. `test/cpp/selftest/kept-text.sh` keeps each declaration of its programs in turn, at
-every place one can stand.
+have no text of their own: what they stand in is kept.
+
+Its extent is the parser's, never a scan of the source's characters. It begins at the declaration's first token, the attributes of any kind,
+`__extension__` and the template headers before it included. It ends with the node when that ends in its `;` or in the `}` of a body; else
+at the next `;` of the parser's tokens outside brackets, so that a comment or an empty macro before the `;` is in the text. The items of one
+list do not overlap: where two extents do, the two are one text, and a declaration's several declarators are one text when one of them is
+(each form of the others goes). Nor is anything between them lost: tokens of the source between two items of a file, a namespace, a linkage
+specification or a class that no item has are a text in their place, counted as `unplaced` (a module declaration under an `#if`; a `;` alone
+is an empty declaration and is not kept); between two statements of a block they make its function or statement a text.
+`test/cpp/selftest/kept-text.sh` keeps each declaration of its programs in turn, at every place one can stand, and each kind of declaration
+and of statement with each kind after it.
+
+**Directives.** A directive keeps its place among the statements, the members and the declarations, by its line. Those that count are the
+ones the preprocessor acted on in the main file: `#define`, `#undef`, `#include`, `#pragma`, `#line`, `#error`, `#warning`, `#ident`, also in
+a conditional group that was taken. The conditionals themselves (`#if`, `#ifdef`, `#ifndef`, `#elif`, `#else`, `#endif`) and the groups not
+taken, with every directive in them, are not in the forms, in a body as outside one: **the print has the one branch that was read, and no
+conditional.** A run of local declarations is one `let` up to the first directive that stands between two of them, which is followed by the
+rest as a `let` inside the first: `(let [(c/var ^int a 1)] (c/directive "#define N 2") (let [(c/var ^int b)] ...))`. Where a directive stands
+inside one declaration or statement with no place for it there (between two declarators, parameters, enumerators or operands, before the
+body of an `if`, of a loop or of a label that has no braces), that declaration or statement is its text, kind `directive`, as small as it can
+be: the statement, not its block. What an `#include` brought in has no form: the line stands for it, at the top, in a class and in a body.
+
+A kept text has the conditionals inside it as the source has them when each `#if` there has its `#endif`. One that holds one without the
+other (an `asm` with `#endif` before its `;`) would leave the print unbalanced: it is cut, counted as `conditional-cut`, and is then not the
+source's own words. It loses its conditional lines and its groups not taken; it keeps the groups taken, each active directive in them too.
+When it is read again it may be a form. `test/cpp/selftest/directive-place.sh` puts directives and conditionals before, after and between
+the tokens of every kind of statement and declaration.
 
 Forms: a function declared through a typedef of its type (`F f;`, `virtual F p = 0;`, `friend F q;`) is a `c/var` of that type, `(c/var ^F f)`;
 a class with no name and no declarator has its specifiers as metadata, `^:const (cpp/union [] ...)`; an asm label is the name's
@@ -738,7 +764,8 @@ the first (`:cpp/macro ""` on the others, CP81), and the first carries the line 
 `^:cpp/nosep` has no comma printed after it (the expansion holds its own, `EPSILONGC_ONLY_ARG(x)` is `x,`: CP92 (b), decided by the
 source: no comma stands between the invocation and the next element). A preprocessing directive that stands between the elements of an
 initializer list (`#define VM_CLASS_NAME(name, symbol) ...` before `VM_CLASSES_DO(VM_CLASS_NAME)`) is an element `(c/directive "...")`,
-printed on lines of its own with no comma. Where the expansion
+printed on lines of its own with no comma; a `#pragma`, or one that stands before the comma of the element it follows, makes the
+declaration its text (§3.4). Where the expansion
 cannot be converted the invocation is `(cpp/text "...")`. The
 oracle's `range`s (begin and end offsets with macro-expansion pairs) place each node among the lexer's tokens.
 

@@ -2,7 +2,7 @@
 // queue 872: a requires-clause in a declaration with several other parts
 // text: {:ConceptDecl 1, :template 1}
 template <class T> concept C = sizeof(T) == 4;
-struct B { virtual int v() const noexcept { return 0; } virtual ~B() = default; };
+struct B { virtual int v() const noexcept { return 0; } virtual ~B() = default; bool operator==(const B &) const { return true; } };
 template <class T> struct D : B
 {
     T t{};

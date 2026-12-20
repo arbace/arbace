@@ -2,7 +2,7 @@
 // queue 872: explicit specializations, each kind of argument
 // text: {:template 1}
 enum class E { a, b }; enum U { ua, ub };
-int g; void h(); struct S { int m; };
+int g; void h() { } struct S { int m; };
 template<E e> struct A {}; template<> struct A<E::b> {};
 template<U e> struct B {}; template<> struct B<ub> {};
 template<unsigned n> struct C {}; template<> struct C<0xFFFFFFFFu> {}; template<> struct C<sizeof(int)> {};
@@ -16,3 +16,4 @@ template<class T, T v> struct K {}; template<> struct K<bool, true> {}; template
 constexpr int N = 4; template<int n> struct L {}; template<> struct L<N + 1> {}; template<> struct L<-1> {};
 template<template<class> class T> struct M {}; template<class> struct Q {}; template<> struct M<Q> {};
 template<class T> struct R {}; template<> struct R<const unsigned long *> {}; template<> struct R<int(int)> {}; template<> struct R<decltype(g)> {};
+int main() { return 0; }

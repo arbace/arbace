@@ -21,4 +21,4 @@ int g(U u) { return u.b == 1.0f; }
 #define TWO 1, 2
 int two[] = {TWO};
 int l(int n) { return n; }
-int main() { P z[] = {{XE}, LST, {D(y, 4)}}; return n[0][0] - 'a' + p.y + q.y + r.y + s.y + q2.y + (u.b == 1.0f) + f({XE}) + f(LST) + f({D(y, 1)}) + f(P{XE}) + g({D(b, 1.0f)}) + z[1].y - 22 + (l(1) - 1) + (two[1] - 2); }
+int main() { P z[] = {{XE}, LST, {D(y, 4)}}; return n[0][0] - 'a' + p.y + q.y + r.y + s.y + q2.y + (u.b == 1.0f) + f({XE}) + f(LST) + f({D(y, 1)}) + f(P{XE}) + g({D(b, 1.0f)}) + z[1].y - 21 + (l(1) - 1) + (two[1] - 2); }

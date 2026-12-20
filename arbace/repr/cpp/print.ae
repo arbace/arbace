@@ -359,7 +359,9 @@
               ;; (cpp-read, 2026-11-22: after a pattern ending in a number a space, `0 ...`: `0...` is one pp-number, [lex.ppnumber])
               pack-expand (let [s (a 1 16)] [(str s (when (re-find #"(?:^|[^A-Za-z0-9_.])\.?[0-9][A-Za-z0-9_.']*$" s) " ") "...") 1])
               cpp/new (let [m (meta x) [x pl] (split-place x) [_ t init] x]
-                        [(str (when (:cpp/global m) "::") "new " (place-str pl) (type-name t) (new-init init)) 2])
+                        [(str (when (:cpp/global m) "::") "new " (place-str pl)
+                              ;; a type whose declarator has parentheses, in its own (`new (int (*[1])(int))`)
+                              (let [s (type-name t)] (if (str/includes? (str (second (split-type t ""))) "(") (str "(" s ")") s)) (new-init init)) 2])
               cpp/new-array (let [m (meta x) [x pl] (split-place x) [_ t n init] x
                                   [s d] (split-type t (str "[" (when n (expr-str n 17)) "]"))]
                               [(str (when (:cpp/global m) "::") "new " (place-str pl) s d (new-init init)) 2])
@@ -576,7 +578,9 @@
     cpp/using-enum (str "using enum " (name-str (second f)) ";")
     c/static-assert (let [[_ e msg] f] (str "static_assert(" (expr-str e 16 (meta f) 1) (when (> (count f) 2) (str ", " (expr-str msg 16 (meta f) 2))) ");"))
     cpp/text (second f)
-    cpp/decls (let [parts (map (fn [g] (case (first g) c/var (var-parts g) (fail "a declaration in a group" g))) (rest f))]
+    cpp/decls (let [parts (map (fn [g] (case (first g) c/var (var-parts g)
+                                                              c/typedef (let [[_ x t] g [s d] (split-type t (name-str x))] [(join-sp (attrs-head (meta g)) "typedef" s) d])
+                                                              (fail "a declaration in a group" g))) (rest f))]
                 (when-not (apply = (map first parts)) (fail "declarators of different specifiers" f))
                 (str (join-sp (first (first parts)) (str/join ", " (map second parts))) ";"))
     (cpp/enum cpp/enum-class cpp/enum-struct) (str (enum-text f) ";")
@@ -601,7 +605,8 @@
       ;; CX9 (SPEC §15): an exported declaration, module declaration or import
       (:export m) (let [ib (StringBuilder.)]
                     (item! ib (with-meta f (dissoc m :export)))
-                    (.append b (str (pad) "export " (str/triml (str ib)))))
+                    (let [t (str/triml (str ib)) [_ l t2] (re-find #"(?s)^(#line [^\n]*\n)(.*)$" t)]
+                      (.append b (str l (pad) "export " (if l (str/triml t2) t)))))
       :else
       (case (first f)
         c/include (.append b (str (if (some #{:next} f) "#include_next " "#include ") (second f) "\n"))
@@ -659,7 +664,8 @@
                       (if (:cpp/single m)
                         (let [ib (StringBuilder.)]
                           (doseq [x items] (item! ib x))
-                          (.append b (str (pad) "extern \"" lang "\" " (str/triml (str ib)))))
+                          (let [t (str/triml (str ib)) [_ l t2] (re-find #"(?s)^(#line [^\n]*\n)(.*)$" t)] ; its #line before the line
+                            (.append b (str l (pad) "extern \"" lang "\" " (if l (str/triml t2) t)))))
                         (do (line b (str "extern \"" lang "\""))
                             (line b "{")
                             (doseq [x items] (item! b x))
