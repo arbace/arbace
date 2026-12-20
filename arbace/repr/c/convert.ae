@@ -939,6 +939,13 @@
     (addm t {:c/paren-attrs (conj (or (:c/paren-attrs (meta t)) []) a)})
     t))
 
+(defn- add-lead-attrs
+  "queue 873: a declaration's metadata `m` with the attributes `as` after its leading ones: in :c/decl-attrs before those that
+  stood after the specifiers, its end (:c/type-attrs; print.ae's lead-attrs). After them, `int A a, B b;` printed b with A twice."
+  [m as]
+  (let [da (vec (:c/decl-attrs m)) n (max 0 (- (count da) (count (:c/type-attrs m))))]
+    (assoc m :c/decl-attrs (-> (subvec da 0 n) (into as) (into (subvec da n))))))
+
 (defn- name-fn-attrs
   "queue 873: a declared or defined function's name's metadata `m` with the parentheses' attributes of its type `t`, whose form
   c/declare and c/defn take apart."
@@ -1064,11 +1071,10 @@
                      base (if group 'c/base type)
                      forms (mapv (fn [sdl]
                                    (let [sdr (g sdl :StructDeclarator)
-                                         ;; queue 873: a comma's and a declarator's own attributes among several
-                                         pre (attrs (g sdl :MemberAttributes)) own (attrs (g sdr :MemberAttributes))
+                                         ;; queue 873: a declarator's own attributes among several
+                                         own (attrs (g sdr :MemberAttributes))
                                          mattrs (fn [nm d]
                                                   (cond-> nm
-                                                    pre (addm (if group {:c/list-attrs pre} {:c/decl-attrs (into (or (:c/decl-attrs sm) []) pre)}))
                                                     own (addm {:c/after-attrs own})
                                                     (and own (trailing-pos d)) (addm {:c/after-at (trailing-pos d)})))
                                          bits (when (= (cs sdr) :StructDeclaratorBitField) (expr (g sdr :ConstantExpression)))]
@@ -1081,7 +1087,8 @@
                                              (addm nm {:c/bits (value bits) :c/bits-meta (.-m ^Lit bits)})
                                              (addm nm {:c/bits bits}))
                                            nm))
-                                       (mattrs (at sdr (L 'c/bits base bits)) nil))))
+                                       ;; queue 873: a nameless bit-field's specifiers' attributes on its form
+                                       (mattrs (addm (at sdr (L 'c/bits base bits)) (select-keys sm [:c/decl-attrs :c/type-attrs])) nil))))
                                  decls)
                      forms (if (and (seq after) (seq forms))
                              (conj (pop forms) (addm (peek forms)
@@ -1196,7 +1203,9 @@
                  (= "__builtin_va_arg_impl" (tsrc (g (g call :PostfixExpression) :Token))))
         (let [t (type-name-form (g c :TypeName))]
           (when (and (seq? t) (= (first t) '*))
-            (L 'va-arg (expr (g (g call :ArgumentExpressionList) :AssignmentExpression)) (second t))))))))
+            ;; queue 873: the type name's specifiers' attributes (`int __attribute__((x))`) are on its pointer's form here
+            (L 'va-arg (expr (g (g call :ArgumentExpressionList) :AssignmentExpression))
+               (if-let [sm (:c/spec (meta t))] (addm (second t) {:c/spec sm}) (second t)))))))))
 
 (defn- offsetof-pattern
   "cc's Builtin's __builtin_offsetof(type, member), ((__SIZE_TYPE__)&(((type*)0)->member)): (offsetof T path...)."
@@ -1652,7 +1661,7 @@
                                ;; (CS83's class: :c/list-attrs, printed at the head, read again as such, differed)
                                m (if-let [a (attrs (g idl :AttributeSpecifierList))]
                                    ;; queue 873: in a group (one printed declaration), :c/list-attrs, before its own declarator
-                                   (if shared (assoc m :c/list-attrs a) (update m :c/decl-attrs (fnil into []) a))
+                                   (if shared (assoc m :c/list-attrs a) (add-lead-attrs m a))
                                    m)
                                init (if (= (cs id) :InitDeclaratorInit) (initializer (g id :Initializer)) ::none)
                                f (decl-form spec nt t m init (when-let [a (g id :Asm)] (tokens-text (node-tokens a))))]
