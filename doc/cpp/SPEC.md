@@ -1334,9 +1334,10 @@ wraps:
 - in the printer, `expr-str` (braced lists), `stmt!` (try blocks, blocks with a declaration) and `type-name` (template argument
   lists).
 
-Each wrap but one is held by a mutant that removes it: nest-test or nest-deep.sh fails without it. The one is `qt*`'s: 1,990
-function-pointer parameter lists held it, two levels a unit since the pointers count (855's review, M4), and no shape the bound admits
-was found to need it since (pointers, function pointers' parameters and returns in 600 to 1,600 blocks, a chain of 4,000 `auto x = &y`).
+Each wrap is held by a mutant that removes it: nest-test or nest-deep.sh fails without it. `qt*`'s is held by a type made by hand,
+1,990 function pointers deep (nest-test). 1,990 function-pointer parameter lists of a text held it before, two levels a unit since the
+pointers count (855's review, M4), and no shape the bound admits was found to need it since (pointers, function pointers' parameters
+and returns in 600 to 1,600 blocks, a chain of 4,000 `auto x = &y`).
 The converter's `ex`,
 `compound-forms`, `type-for`, `members` and `items-of` and the printer's `item!` and `name-str` are not wrapped: no shape tried
 reached the limit in them. Beyond the check's shapes, these were read, converted and printed at the deepest the bound takes
@@ -1402,6 +1403,8 @@ gate step's `roundtrip-corpus ... --judge own`):
   give by a quadratic (the bindings conveyed to the new thread: without `bound-fn*` the print is 7,801,929 characters, not
   14,462,877, and nothing else fails); and a body under `ensure-sufficient-stack` goes 2,900 evaluated calls deeper from any depth,
   500 to 9,500 (a red zone of 9,500 fails);
+- the type printer's own wrap (855's second review): a type made by hand, each of 1,990 function pointers the parameter of the next,
+  printed by `qt` on a thread of its own, 19,901 characters (the evaluator's StackOverflowError without the wrap);
 - at the default bound (queue 855, replacing the review's L2, which let the evaluator's own StackOverflowError pass at 1,990
   prefix operators): namespaces, braced linkage specifications, linkage specifications without braces, blocks, blocks with a
   declaration, try blocks, lambdas (a third as many, each three levels), braced lists, conditionals, assignments, prefix operators and template template parameter lists. Each reads 1,990 deep, converted, and
@@ -1419,10 +1422,12 @@ gate step's `roundtrip-corpus ... --judge own`):
 evaluated parse is quadratic to the same promise at the default bound: nested classes, function-pointer parameter lists,
 template argument lists and if-statements, 1,990 levels deep read, converted and printed, and 2,010 deep refused by name
 (`NEST_DEEP_ONLY` names some of them). They take 44 to 102 s each at 1,990 evaluated, and 72 to 96 s to refuse 2,010 template arguments
-or if-statements (1.6 GiB at the peak, under the script's GOMEMLIMIT of 1500MiB), so they stay out of the essential step. The classes are 500 inside 1,490 namespaces (855's review, L3): 1,990
-classes took 20 to 29 minutes, against the 30 the check gives a read, and prove no more. The 1,990 levels are past where the
-evaluator stopped either way, and the classes alone are past the 3,000 calls the red zone leaves: with no red zone 400 of them
-overflow the evaluator from 6,900 calls deep. 1,990 nested classes were read and printed twice by hand at 7bb1bd6f2 (1,173 and 1,719 s).
+or if-statements (1.6 GiB at the peak, under the script's GOMEMLIMIT of 1500MiB), so they stay out of the essential step. The classes are 660 inside 1,330 namespaces: 1,990
+classes took 20 to 29 minutes, against the 30 the check gives a read (855's review, L3), and prove no more. The 1,990 levels are past
+where the evaluator stopped either way, and the 660 hold the class specifier's own wrap: 1,330 namespaces leave the thread a little
+under the red zone, and the classes go past the 3,000 calls it leaves, so with that wrap alone removed the read overflows. Their place
+matters (855's second review): 500 classes inside 1,400 or 1,490 namespaces, which had just taken a new thread, read without it. 1,990
+nested classes were read and printed twice by hand at 7bb1bd6f2 (1,173 and 1,719 s).
 
 `test/cpp/selftest/nest-refusal.sh` (`bin/cppi selftest`, the full tier's cpp-selftest) holds the three other callers to the
 refusal by name under `REPR_CPP_MAX_NEST=40`: 39 prefix operators refused by diag, tcheck and cppi's code generator, 38 read by
