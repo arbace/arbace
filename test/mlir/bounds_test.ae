@@ -340,6 +340,18 @@
              [:error (or (:msg (:error r)) (pr-str r))]))
          (catch Throwable e (if (:mlir/refused (ex-data e)) [:refused (ex-data e) (.getMessage e)] [:throw (str (class e) " " (.getMessage e))])))))
 
+(defn- walk-verdict
+  "The text of an alias-paths row on a chain of n links through the section walk (bytecode_write/resolve-aliases, the
+  parser's resolution of every alias): [:read], [:refused DATA MSG] or [:throw MSG]. A row whose alias the read never
+  looks at (an opaque dialect body, a type no check looks into) meets the chain's bound there (task 876)."
+  [[sigil value text] n]
+  (let [al (fn [i] (str sigil "q" i))
+        s (str (al 0) " = " value "\n" (apply str (for [i (range 1 n)] (str (al i) " = " (al (dec i)) "\n"))) (text (al (dec n))))]
+    (try (let [r (under 1000 #(m/read-section s))]
+           ((requiring-resolve 'arbace.repr.mlir.bytecode-write/resolve-aliases) (:forms r))
+           [:read])
+         (catch Throwable e (if (:mlir/refused (ex-data e)) [:refused (ex-data e) (.getMessage e)] [:throw (str (class e) " " (.getMessage e))])))))
+
 (defn- plain-verdict
   "[:same] when the text of an alias-paths row through a chain of n links reads as its plain text (VALUE written in the
   alias's place) does: the forms with the aliases applied (bytecode_write/resolve-aliases) and normalized equal, and the
@@ -521,7 +533,7 @@
     (doseq [[k row] (sort-by key alias-paths)]
       (let [want (nth row 3) plain? (= :plain want)
             one (when-not plain? (alias-verdict row 1)) two (when-not plain? (alias-verdict row 2)) bound (when-not plain? (alias-verdict row 1000))
-            [v d msg] (alias-verdict row 1001) links (str "more than MAX-NEST (1000) links (" (first row) "q1000)")]
+            [v d msg] (let [r (alias-verdict row 1001)] (if (and plain? (= :read (first r))) (walk-verdict row 1001) r)) links (str "more than MAX-NEST (1000) links (" (first row) "q1000)")]
         (if plain?
           (doseq [i [1 2 1000]] (let [v (plain-verdict row i)] (check (= [:same] v) (str k ": " i " link" (when (> i 1) "s") " as the plain text") (show v))))
           (do (check (cond (= :read want) (= :read (first one))
