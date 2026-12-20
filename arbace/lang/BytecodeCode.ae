@@ -62,6 +62,9 @@
   (field ^:public ^int slots)
   (field ^:public ^boolean hasThis)
   (field ^:public ^boolean iface)
+  ;; kind 1 resolved to a method of the nearest superclass of the world that its reflection does not list (a protected
+  ;; one): the NoSuchMethodError's message when the call finds no implementation of the key either
+  (field ^:public ^String missing)
   (constructor ^:public [this]))
 
 ;; a resolved invokedynamic call site or dynamic constant: kind 0 a lambda (its class: k), 1 string concatenation
@@ -970,10 +973,21 @@
                 ;; and when none of the world interfaces above it declares it either, resolution fails (JVMS 5.4.3.3,
                 ;; 5.4.3.4: NoSuchMethodError, not an AbstractMethodError at the call)
                 (and (nil? rm) (some? k))
-                  (if (BytecodeCode/worldIfaceDeclares c name pcs)
-                      (do (set! (.-kind mr) 1) mr)
-                      (throw (Bytecode/error 5 (java-str "'" (BytecodeCode/javaRet desc) " " (.getName c) "." name
-                                                         (BytecodeCode/javaParams desc) "'"))))
+                  (cond
+                    (BytecodeCode/worldIfaceDeclares c name pcs) (do (set! (.-kind mr) 1) mr)
+                    ;; a method of the nearest superclass of the world (not Object, whose members reflection lists) that
+                    ;; jrt's reflection does not list, a protected one (Observable.setChanged, ClassLoader.definePackage,
+                    ;; AbstractQueuedSynchronizer.getState): a virtual call, selected at the call from the receiver's classes,
+                    ;; then the host's superCall by key on the receiver's world superclass (its DynSub's, as the forms'
+                    ;; interpreter's CallV reaches it, JC4b); when neither has it, NoSuchMethodError then (eval's
+                    ;; :world-protected, GG5's fourth clean run)
+                    (and (not (identical? wc Object)) (not (.isInterface wc)))
+                      (do (set! (.-kind mr) 1)
+                          (set! (.-missing mr) (java-str "'" (BytecodeCode/javaRet desc) " " (.getName c) "." name
+                                                         (BytecodeCode/javaParams desc) "'"))
+                          mr)
+                    :else (throw (Bytecode/error 5 (java-str "'" (BytecodeCode/javaRet desc) " " (.getName c) "." name
+                                                             (BytecodeCode/javaParams desc) "'"))))
                 (nil? rm)
                   (if (.isAssignableFrom wc (.-cls bc))
                       (do (set! (.-kind mr) 3) (set! (.-c mr) wc) mr)
@@ -1117,6 +1131,7 @@
                                 (return (BytecodeCode/pushObj a (.-ret mr)
                                                               (.superCall (Bytecode/host) o (.worldSuper (.klassOf (Bytecode/host) o)) (.-key mr) vs)))
                                 (catch UnsupportedOperationException _ nil)))
+                            (when (some? (.-missing mr)) (throw (Bytecode/error 5 (.-missing mr))))
                             (return (BytecodeCode/pushObj a (.-ret mr) (BytecodeCode/receiverCall o mr vs))))
                           ;; Object.clone of an interpreted object by invokevirtual (o.clone() on a Cloneable class that does not
                           ;; declare it): Rt/cloneOf, as invokespecial's superCall makes it; the world's reflected clone sees no
