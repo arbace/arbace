@@ -1,5 +1,5 @@
 /* __builtin_classify_type (queue 818): gcc's type class of its operand's C type, as ci's builder answers it (the type decayed,
-   an enum its underlying integer), the operand never evaluated. */
+   an enum its underlying integer), the operand never evaluated; a literal's type its own (818's review, H2). */
 #include <stdio.h>
 
 enum e { A, B };
@@ -20,5 +20,7 @@ int main(void) {
   printf("%d %d %d %d %d %d\n", __builtin_classify_type(st), __builtin_classify_type(un), __builtin_classify_type(arr),
          __builtin_classify_type(&st), __builtin_classify_type(z), __builtin_classify_type(main));
   printf("%d %d %d\n", __builtin_classify_type(1.5f), __builtin_classify_type(n + 1), n);
+  printf("%d %d %d %d %d\n", __builtin_classify_type(0), __builtin_classify_type(2.5), __builtin_classify_type('c'),
+         __builtin_classify_type(1u), __builtin_classify_type(0.5L));
   return 0;
 }

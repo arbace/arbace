@@ -102,5 +102,13 @@ int main(void) {
   long double (*fp)(long double) = twice;
   show("fp", fp(u));
   show("total", total(3, 1.5L, a.sum, -0.25L));
+
+  /* the checker's folds of a comparison, a conversion and `!` of long double constants (through double, as ci's builder
+     takes them: 818's review, H1) */
+  printf("c cmp %d %d %d %d %d %d\n", 0.1L * 1 == 0.1L, 1.0L / 3 * 3 == 1.0L, (0.1L + 0) != 0.1L, 0.1L * 1 < 0.1L,
+         (long double)0.1 == 0.1L, 0.1L == 0.1);
+  printf("c int %d %lld %llu %d %d\n", (int)1e30L, (long long)1e30L, (unsigned long long)-1.0L, (int)(0.1L * 30),
+         !(0.1L - 0.1L));
+  printf("c dbl %.17g %.9g\n", (double)(1.0L / 3), (float)(0.1L * 3));
   return 0;
 }

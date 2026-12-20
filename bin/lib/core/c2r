@@ -33,7 +33,7 @@
 # c2r-asm-shim.c (K3-S6, its C shim linked beside), and the review's c2r-tu-shim.c (with .main.c), c2r-asm-refusals.c
 # (refused c2r-asm, each reason named) and c2r-tu-heap.c (with .main.c, refused c2r-vla), 818's c2r-ldouble.c,
 # c2r-complex.c, c2r-va-pointer.c and c2r-classify.c, c2r-ldouble-refusals.c, c2r-va-refusals.c and c2r-vla-refusals.c (refused c2r-wide,
-# c2r-va and c2r-vla, each reason named), 828's c2r-tu-addr.c, c2r-tu-hidden.c and c2r-tu-listhead.c (each with its .main.c, linked
+# c2r-va and c2r-vla, each function's reason pinned by its `c2r-expect:` lines, c2r_expect), 828's c2r-tu-addr.c, c2r-tu-hidden.c and c2r-tu-listhead.c (each with its .main.c, linked
 # by symbol: statics across units, after-tags 51 and 52) and its fix round's c2r-tu-fnptr.c and c2r-tu-samename.c, 831's c2r-attrs.c, c2r-tu-panic.c and c2r-tu-shim-obj.c (K3-S5's attributes, the demo's panic handler, a shim
 # naming an external object; each with its .main.c), its fix round's c2r-attrs-sfx.c, c2r-attrs-sfx2.c and c2r-tu-attrs-sfx.c
 # (a symbol by its path, M1), c2r-tu-once.c (a block-scope static's section, M2), c2r-tu-alias-obj.c (refused: an object's
@@ -42,7 +42,7 @@
 # (ids and paths, as cgo-sample takes them). --only LIST: a file of ids or checkout paths instead. A row a program:
 #   ID  S=N V=N of TOTAL (the functions main reaches printed safe, printed as unsafe fn: V and U)  unsafe=U (unsafe blocks in the
 #   functions)  raw=R (raw-pointer types in the functions and statics)  det=same|differs  rt=same|differs|error
-#   run=equal|both-fault|address|differs|refused|gap|link|n/a  census=P3/P2/P1/M rust=S/V/U/D/C/refused (C the C share)  STATUS (ok, not-yet: a function on a
+#   run=equal|both-fault|address|differs|refused|unsafety|gap|link|attrs|handler|n/a  census=P3/P2/P1/M rust=S/V/U/D/C/refused (C the C share)  STATUS (ok, not-yet: a function on a
 #   rung not printed yet, refused CLASS: §15.2's refusals)  layout=ok|FAIL  then the functions with their rungs, or the others
 #   with their causes
 # then the counts. Writes $work/c2r/: c2r.tsv (the raiser's rows), rows.tsv, rs/pN.rs, pN/c.nodes, judge/ (the batch's work).
@@ -91,10 +91,13 @@ c2r_live_gaps() { local g; g=$(tr ',' '\n' <<< "$1" | grep -xE 'G7' | paste -sd,
 c2r_fault() { { [ "${1:-0}" -ge 128 ] 2>/dev/null; } || [ -n "${2:-}" ]; }
 
 # c2r_batch CW SP SPEC...: rust-front's batch (arbace.rust.front.build-run batch, std-linked, overflow checks on) over CW/rs's
-# programs into CW/judge; its output CW/judge/batch.raw, appended to batch.log less the compiler's warnings; its status returned
+# programs into CW/judge; its output CW/judge/batch.raw, appended to batch.log less the compiler's warnings; its status returned.
+# queue 827 (SPEC §15.5, E0133): the front's unsafety check with unsafe_op_in_unsafe_fn denied, rustc's `-D
+# unsafe_op_in_unsafe_fn` (§15.2's V rung puts each unsafe operation of an unsafe fn in a block of its own), in the batch's
+# subshell alone (the fix round's L5: never left set in core-kernel's shell)
 c2r_batch() {
   local cw=$1 sp=$2 rc; shift 2
-  (cd "$root" && export RF_SRC_ROOT=$cw/rs RF_OVERFLOW_CHECKS=1; PATH=$sp arbace_tool -m arbace.rust.front.build-run batch \
+  (cd "$root" && export RF_SRC_ROOT=$cw/rs RF_OVERFLOW_CHECKS=1 RF_DENY_LINTS=unsafe_op_in_unsafe_fn; PATH=$sp arbace_tool -m arbace.rust.front.build-run batch \
      "$root/test/rust/front/std-crates.edn" "$cw/judge/front" "$cw/judge" --std "$@") < /dev/null > "$cw/judge/batch.raw" 2>&1; rc=$?
   grep -v -E '^Reflection warning|recur arg|^Auto-boxing' "$cw/judge/batch.raw" >> "$cw/judge/batch.log"
   return $rc
@@ -388,7 +391,7 @@ c2r_post_judges() {
 # layout judge (test/core/c2r.ae's layout: CW/judge/layout.tsv, N ok COUNT or N FAIL WHY), rust-front's batch, ci's build of
 # the lowered programs, the runs (--jobs, the caller's jobs, else C2R_JOBS, default 2, at once). Writes CW/judge/verdict.tsv:
 # N VERDICT DETAIL ST SUM BYTES FAULT CI (equal, both-fault, gap, differs, refused, front-crash; link: a run that passes or is
-# classed and the link judge's failure, c2r_link_bad), and CW/judge/killed.txt: the
+# classed and the link judge's failure, c2r_link_bad; unsafety: the front's E0133, queue 827), and CW/judge/killed.txt: the
 # programs stopped from outside (no verdict). Returns 1 when the route cannot be set up
 c2r_judge() {
   local cw=$1 bw=$1/judge specs=() n ids=() sp gp fl rc lk
@@ -411,7 +414,10 @@ c2r_judge() {
     gp=$(c2r_live_gaps "$(awk -F'\t' -v n="$n" '$2 == n {print $13}' "$cw/c2r.tsv")")
     if ! grep -q "^run-built: $n: ready$" "$bw/batch.log"; then
       # a program needing a gap of rust-front's (SPEC §15.5) is classed, never passed nor failed by the run
-      if [ "$gp" != - ]; then printf '%s\tgap\tc2r-judge-gap %s: %s\t-\t-\t-\t-\t-\n' "$n" "$gp" "$(grep -m1 "^run-built: $n: " "$bw/batch.log" | cut -c1-160)" >> "$bw/verdict.tsv"
+      # queue 827: the front's unsafety check (rustc's E0133) is its own judge, never a gap: an unsafe operation c2r left
+      # outside an unsafe block (or, the lint denied, outside a block of an unsafe fn)
+      if grep -m1 "^run-built: $n: " "$bw/batch.log" | grep -q 'refused (E0133: '; then printf '%s\tunsafety\t%s\t-\t-\t-\t-\t-\n' "$n" "$(grep -m1 "^run-built: $n: " "$bw/batch.log" | cut -c1-300)" >> "$bw/verdict.tsv"
+      elif [ "$gp" != - ]; then printf '%s\tgap\tc2r-judge-gap %s: %s\t-\t-\t-\t-\t-\n' "$n" "$gp" "$(grep -m1 "^run-built: $n: " "$bw/batch.log" | cut -c1-160)" >> "$bw/verdict.tsv"
       else printf '%s\trefused\t%s\t-\t-\t-\t-\t-\n' "$n" "$(grep -m1 "^run-built: $n: " "$bw/batch.log" | cut -c1-200 || echo 'no line')" >> "$bw/verdict.tsv"; fi
       continue
     fi
@@ -450,6 +456,17 @@ c2r_judge() {
     done
   fi
   echo "   stub calls: $(wc -l < "$cw/stubs/stubs.log")"
+}
+
+# c2r_expect FILE DETAIL: 0 when every `c2r-expect: FUNCTION CLASS REASON` line of FILE (a refusal fixture's comment, 818's
+# review M2) is in the row's DETAIL as `"FUNCTION" "CLASS (REASON...`: each refused function's own reason pinned, so a program
+# kept refused by its other functions cannot hide one that is no longer refused; else each missing one on a line, 1
+c2r_expect() {
+  local fn cls why bad=0
+  while read -r fn cls why; do
+    grep -qF "\"$fn\" \"$cls ($why" <<< "$2" || { echo "$fn: not $cls ($why"; bad=1; }
+  done < <(sed -n 's/^ *c2r-expect: //p' "$1" | sed 's/ *\*\/ *$//')
+  return $bad
 }
 
 # c2r_verdict CW N FIELD: field FIELD (cut's) of N's verdict line, else empty
@@ -507,9 +524,19 @@ run_c2r_sample() {
       else if ($9 ~ /^refused/) ref++; else if ($9 == "not-yet") ny++; else other++
       if ($5 == "det=differs") dd++; if ($9 == "ok" && $6 != "rt=same") rtb++
       if ($13 ~ /^layout=FAIL/) lf++
-      if ($7 == "run=equal") eq++; else if ($7 == "run=both-fault") bf++; else if ($7 == "run=address") ad++; else if ($7 == "run=gap") gap++; else if ($7 ~ /^run=(differs|refused|front-crash|killed|link|attrs|handler)/) ne++ }
-    END { printf "core.kernel c2r-sample: %d programs; translated %d, not yet %d (a function on a rung not printed yet), refused %d (classed), not raised %d; of %d functions reached, S %d and V %d printed, C %d (the C share, K3-S6); unsafe blocks %d, raw-pointer types %d in the translated; printed twice differing %d, the names or symbols judge failing %d, round trip failing %d, layout lines failing %d; run equal to ci %d, both faulting %d (no verdict: c2r-both-fault), differing only in printed addresses %d (c2r-address), c2r-judge-gap %d, differing or refused %d; %d s\n", n, ok, ny, ref, other, t, s, v, cs, us, rs, dd, nj, rtb, lf, eq, bf, ad, gap, ne, secs }' "$cw/rows.tsv"
-  awk -F'\t' '$9 == "ok" && ($5 != "det=same" || $6 != "rt=same" || $7 ~ /^run=(differs|refused|front-crash|killed|link|attrs|handler)/ || $13 ~ /^layout=FAIL/) { bad = 1 } $9 == "error" { bad = 1 } END { exit bad }' "$cw/rows.tsv" || rc=1
+      if ($7 == "run=equal") eq++; else if ($7 == "run=both-fault") bf++; else if ($7 == "run=address") ad++; else if ($7 == "run=gap") gap++; else if ($7 == "run=unsafety") uf++; else if ($7 ~ /^run=(differs|refused|front-crash|killed|link|attrs|handler)/) ne++ }
+    END { printf "core.kernel c2r-sample: %d programs; translated %d, not yet %d (a function on a rung not printed yet), refused %d (classed), not raised %d; of %d functions reached, S %d and V %d printed, C %d (the C share, K3-S6); unsafe blocks %d, raw-pointer types %d in the translated; printed twice differing %d, the names or symbols judge failing %d, round trip failing %d, layout lines failing %d; run equal to ci %d, both faulting %d (no verdict: c2r-both-fault), differing only in printed addresses %d (c2r-address), c2r-judge-gap %d, the unsafety judge failing %d (E0133), differing or refused %d; %d s\n", n, ok, ny, ref, other, t, s, v, cs, us, rs, dd, nj, rtb, lf, eq, bf, ad, gap, uf, ne, secs }' "$cw/rows.tsv"
+  # the refusal fixtures' pinned reasons (c2r_expect), and its negative control: the first pinned function's reason planted
+  # away must fail the check
+  while IFS=$'\t' read -r id _ _ _ _ _ _ _ _ detail _; do
+    [ -f "$root/$id" ] && grep -q '^ *c2r-expect: ' "$root/$id" || continue
+    if l=$(c2r_expect "$root/$id" "$detail"); then echo "   ok   expect $id: $(grep -c '^ *c2r-expect: ' "$root/$id") functions' reasons as pinned"
+    else echo "   FAIL expect $id: $(tr '\n' ';' <<< "$l")"; rc=1; fi
+    n=$(sed -n 's/^ *c2r-expect: \([^ ]*\) .*/\1/p' "$root/$id" | head -1)
+    if c2r_expect "$root/$id" "${detail//\"$n\" \"/\"$n\" \"planted }" > /dev/null; then echo "   FAIL control expect $id: a planted reason for $n passes"; rc=1
+    else echo "   ok   control expect $id: a planted reason for $n refused"; fi
+  done < "$cw/rows.tsv"
+  awk -F'\t' '$9 == "ok" && ($5 != "det=same" || $6 != "rt=same" || $7 ~ /^run=(differs|refused|front-crash|killed|link|attrs|handler|unsafety)/ || $13 ~ /^layout=FAIL/) { bad = 1 } $9 == "error" { bad = 1 } END { exit bad }' "$cw/rows.tsv" || rc=1
   if [ -n "$controls" ]; then run_c2r_controls || rc=1; fi
   return $rc
 }
@@ -636,6 +663,8 @@ run_c2r() {
 #                  magnitude, not to even (818-D1)
 #   f80-fold       a long double constant expression computed     the run (c2r-ldouble.c: ci folds it through a double)
 #                  at run time in full (818-D3)
+#   f80-fold-cmp   a comparison, conversion or `!` of long double  the run (c2r-ldouble.c: its `c cmp` and `c int` lines)
+#                  constants at run time in full (818-D3, H1)
 #   cplx-mul       a complex product's real part ac + bd (818-D2) the run (c2r-complex.c)
 #   va-ptr-copy    va_arg through a `va_list *` a clone's, the    the run (c2r-va-pointer.c: the caller's list never
 #                  pointee never advanced (818-D5)                advanced by its callee's reads)
@@ -685,6 +714,8 @@ run_c2r() {
 #   attr-section-count the section of the items named `count`     the attributes judge (c2r-attrs-sfx2.c: count by its path,
 #                  dropped (M1, after-tag 127)                    not xyzw5count's symbol, whose name ends as count's)
 #   attr-section-bs a block-scope static's section dropped (M2)    the attributes judge (c2r-tu-once.c: the flags' .data.once)
+#   unsafe-bare    an unsafe place's read (a pointer's pointee, a  the unsafety judge (the front's E0133, unsafe_op_in_unsafe_fn
+#                  union's member) outside its unsafe block (827)  denied: c2r_batch), before any run
 # An rf-* fault is rust-front's, not the raiser's: its fixture raised unfaulted, the fault planted in codegen or build-run for
 # that program alone (RF_FAULTS=pK=NAME, arbace.rust.back.check/emit-mono, arbace.rust.front.build-run/batch-main). An is-*
 # control plants nothing: its fixture as it is, refused by the judge it names (a rule refusing an input; c2r-sample's list
@@ -698,8 +729,8 @@ c2r_faults=(wrap-plain:run ptr-scale:run post-pre:run struct-ref:run static-writ
             tu-roots:print:test/core/kernel/c2r-tu-initcall.c tu-key-name:print:test/core/kernel/c2r-tu-array.c
             constant-p-zero:run:test/core/kernel/c2r-constant-p.c asm-shim-args:run:test/core/kernel/c2r-asm-shim.c
             asm-unqualified:run:test/core/kernel/c2r-tu-shim.c tu-nomangle:print:test/core/kernel/c2r-tu-object.c
-            f80-round:run:test/core/kernel/c2r-ldouble.c f80-fold:run:test/core/kernel/c2r-ldouble.c
-            cplx-mul:run:test/core/kernel/c2r-complex.c
+            f80-round:run:test/core/kernel/c2r-ldouble.c f80-fold:run:test/core/kernel/c2r-ldouble.c f80-fold-cmp:run:test/core/kernel/c2r-ldouble.c
+            cplx-mul:run:test/core/kernel/c2r-complex.c unsafe-bare:unsafety
             rf-static-first:run:test/core/kernel/c2r-tu-object.c rf-export-internal:link:test/core/kernel/c2r-tu-listhead.c
             rf-static-novalue:front:test/core/kernel/c2r-tu-object.c rf-static-name:run:test/core/kernel/c2r-tu-samename.c
             is-dup-def:front:test/core/kernel/c2r-tu-dupdef.c
@@ -716,7 +747,7 @@ c2r_faults=(wrap-plain:run ptr-scale:run post-pre:run struct-ref:run static-writ
             attr-section-count:attrs:test/core/kernel/c2r-attrs-sfx2.c attr-section-bs:attrs:test/core/kernel/c2r-tu-once.c)
 c2r_fixture=test/core/kernel/c2r-controls.c
 
-# c2r_refuser CW N: the first judge of §15.5's order that refuses N (print, layout, front, run), none (its run ci's),
+# c2r_refuser CW N: the first judge of §15.5's order that refuses N (print, layout, unsafety: the front's E0133, front, run), none (its run ci's),
 # both-fault or address (c2r-address: no judge refused it), then its evidence
 c2r_refuser() {
   local row v lay
@@ -734,6 +765,7 @@ c2r_refuser() {
          link) echo "link $(c2r_verdict "$1" "$2" 3)" ;;
          attrs) echo "attrs $(c2r_verdict "$1" "$2" 3)" ;;
          handler) echo "handler $(c2r_verdict "$1" "$2" 3)" ;;
+         unsafety) echo "unsafety $(c2r_verdict "$1" "$2" 3 | cut -c1-240)" ;;
          *) echo "front ${v:-no verdict}: $(c2r_verdict "$1" "$2" 3 | cut -c1-200)" ;;
        esac
   fi
@@ -846,6 +878,52 @@ c2r_handler_controls() {
   done
 }
 
+# c2r_unsafety_controls CC: queue 827's controls of the front's unsafety check (SPEC §15.5, E0133), its work in CC/unsafety:
+# - u01-u27 on rust-front's record-less route as the K2 probes take it (test/core/k2/probes/run.bash, its `// expect:` lines) at
+#   rustc's defaults (no_std, unsafe_op_in_unsafe_fn warn-only): each rule refused outside `unsafe` and ready inside, the
+#   sub-rules the fix round's M2 named (union patterns, an unsafe fn pointer, inline consts, consts' and statics'
+#   initializers), deprecated-safe calls by edition (L3), asm!'s place (L2);
+# - h1-h3 as c2r's judge runs them (std-linked, the lint denied): 816's H1 input refused, its fix ready, c2r-tu-initcall.c's
+#   bare read of a pointer-holding static mut in an unsafe fn refused;
+# - the report switch (the fix round's M1): a6.rs's record run (bin/rust-front run-built --records) with an unblocked
+#   operation planted (RF_UNSAFETY_FAULT=block: a6's one unsafe block no context) and RF_UNSAFETY_REPORT: exactly one line
+#   reported, and nothing refused (as many bodies ours as the run without, rustc's status).
+# Each probe's line; 1 when one is not as it must be, or a batch judged fewer probes than it was given (a failed setup)
+c2r_unsafety_controls() {
+  local d=$1/unsafety rc=0 b want got
+  mkdir -p "$d"
+  env -u RF_DENY_LINTS K2_DIR=$d/u "$root/test/core/k2/probes/run.bash" "$root"/test/core/k2/probes/u[0-9]*.rs > "$d/u.txt" 2>&1 || rc=1
+  RF_DENY_LINTS=unsafe_op_in_unsafe_fn K2_STD=1 K2_DIR=$d/h "$root/test/core/k2/probes/run.bash" "$root"/test/core/k2/probes/h[0-9]*.rs > "$d/h.txt" 2>&1 || rc=1
+  cat "$d/u.txt" "$d/h.txt" | awk -F'\t' '$2 ~ /^control: / { print "   " ($2 ~ /^control: FAIL/ ? "FAIL" : "ok  ") " control unsafety " $1 ": " substr($2, 10) }'
+  for b in u h; do
+    want=$(ls "$root"/test/core/k2/probes/${b}[0-9]*.rs | wc -l); got=$(grep -c $'\tcontrol: ' "$d/$b.txt")
+    [ "$got" = "$want" ] || { echo "   FAIL control unsafety: the $b probes, $got judged of $want ($(tail -1 "$d/$b.txt" | cut -c1-160))"; rc=1; }
+  done
+  c2r_unsafety_report_control "$d" || rc=1
+  return $rc
+}
+
+# c2r_unsafety_report_control D: the report switch's control (queue 827's fix round, M1), its work in D: a6.rs's record run
+# (bin/rust-front run-built --records) without, then with an unblocked operation planted (RF_UNSAFETY_FAULT=block: a6's one
+# unsafe block no context) and RF_UNSAFETY_REPORT=D/a6-report.tsv: exactly one line reported, nothing refused (as many bodies
+# ours as the run without, rustc's status), the record's route as bin/rust-front's own (c2r_route's BUILD_PASS and RF_CORE_NATIVE
+# out). Its line; 1 when not so
+c2r_unsafety_report_control() {
+  local d=$1 rc=0 lines ours0 ours1 st
+  (cd "$root" && env -u RF_DENY_LINTS -u BUILD_PASS -u RF_CORE_NATIVE -u RF_UNSAFETY_FAULT -u RF_UNSAFETY_REPORT bin/rust-front run-built --records test/rust/front/a6.rs) > "$d/a6-plain.txt" 2>&1
+  rm -f "$d/a6-report.tsv"
+  (cd "$root" && env -u RF_DENY_LINTS -u BUILD_PASS -u RF_CORE_NATIVE RF_UNSAFETY_FAULT="block${RF_UNSAFETY_FAULT:+,$RF_UNSAFETY_FAULT}" RF_UNSAFETY_REPORT="$d/a6-report.tsv" bin/rust-front run-built --records test/rust/front/a6.rs) > "$d/a6-report.txt" 2>&1
+  lines=$( [ -f "$d/a6-report.tsv" ] && wc -l < "$d/a6-report.tsv" || echo 0)
+  ours0=$(grep -m1 '^build-run: a6: [0-9]* of [0-9]* bodies ours' "$d/a6-plain.txt"); ours1=$(grep -m1 '^build-run: a6: [0-9]* of [0-9]* bodies ours' "$d/a6-report.txt")
+  st=$(grep -m1 '^run-built: a6: ' "$d/a6-report.txt")
+  if [ "$lines" = 1 ] && [ -n "$ours0" ] && [ "$ours0" = "$ours1" ] && [[ $st == *"as rustc's executable"* ]]; then
+    echo "   ok   control unsafety report: a6's record run, one unblocked operation planted: one line ($(cut -f2-4 "$d/a6-report.tsv" | tr '\t' ' ')), nothing refused (${ours1#build-run: a6: }; ${st#run-built: a6: })"
+  else
+    echo "   FAIL control unsafety report: a6's record run, one unblocked operation planted: $lines lines, ${ours1#build-run: a6: } against ${ours0#build-run: a6: } unplanted, ${st:-no run line}"; rc=1
+  fi
+  return $rc
+}
+
 run_c2r_controls() {
   local cc=$work/c2r-controls t0 x f k=0 pids=() bad=0 st row n r want jobs=${C2R_JOBS:-2} tr=() rff
   t0=$(date +%s)
@@ -893,7 +971,8 @@ run_c2r_controls() {
   c2r_link_controls "$cc" | tee -a "$cc/controls.txt"
   c2r_attrs_controls "$cc" | tee -a "$cc/controls.txt"
   c2r_handler_controls "$cc" | tee -a "$cc/controls.txt"
+  c2r_unsafety_controls "$cc" | tee -a "$cc/controls.txt"; [ "${PIPESTATUS[0]}" = 0 ] || echo "   FAIL control unsafety: the controls returned 1" | tee -a "$cc/controls.txt"
   bad=$(grep -c '^   FAIL' "$cc/controls.txt")
-  echo "core.kernel c2r-controls: ${#c2r_faults[@]} faults (the raiser's, rust-front's rf-*, and is-* fixtures as they are) and their base (${c2r_fixture##*/}), the address rule's $(grep -c '^   [a-zA-Z]* *control address ' "$cc/controls.txt") planted pairs, the link judge's $(grep -c '^   [a-zA-Z]* *control link' "$cc/controls.txt"), the attributes judge's $(grep -c '^   [a-zA-Z]* *control attrs' "$cc/controls.txt") planted modules, the judges after the run $(grep -c '^   [a-zA-Z]* *control handler' "$cc/controls.txt") planted runs; $bad not refused by their judge or failing; $(( $(date +%s) - t0 )) s"
+  echo "core.kernel c2r-controls: ${#c2r_faults[@]} faults (the raiser's, rust-front's rf-*, and is-* fixtures as they are) and their base (${c2r_fixture##*/}), the address rule's $(grep -c '^   [a-zA-Z]* *control address ' "$cc/controls.txt") planted pairs, the link judge's $(grep -c '^   [a-zA-Z]* *control link' "$cc/controls.txt"), the attributes judge's $(grep -c '^   [a-zA-Z]* *control attrs' "$cc/controls.txt") planted modules, the judges after the run $(grep -c '^   [a-zA-Z]* *control handler' "$cc/controls.txt") planted runs, the unsafety check's $(grep -c '^   [a-zA-Z]* *control unsafety ' "$cc/controls.txt") probes; $bad not refused by their judge or failing; $(( $(date +%s) - t0 )) s"
   [ "$bad" = 0 ]
 }
