@@ -41,7 +41,9 @@ Evidence:
 - Two claims of those passes were refuted by direct calls. Those rows say so.
 
 Tier: **E** is reachable from an essential step, **F** from `--full`, **N** from nightly or weekly, **O** from the
-oracle tier.
+oracle tier. The gate plans from test/gate/steps.edn alone. A fragment of test/gate/crops/ that is not yet spliced into
+it reaches nothing but a run by hand: cpp-native.edn and natives.edn's ocaml-native-essential, which wait for their
+batch (doc/GATE-DIET-SURVEY.md:1098-1099).
 
 A general finding comes first. Almost every existing negative control is a crossed pair: two different real files
 that must differ. That proves a judge is not trivially true, but no control planted an empty file, a dropped last form
@@ -57,7 +59,7 @@ or a truncated print. The exceptions plant finer faults:
 The crossed pairs still catch a reader that empties every file: two empty sides of different modules are equal, so
 the control fails. A single emptied file goes through.
 
-crops-score's `:controls` maturity item (test/crops/score.ae:203-208) is textual. It credits a family when its control
+crops-score's `:controls` maturity item (test/crops/score.ae:192-198 and :220) is textual. It credits a family when its control
 file exists and matches a regexp, not when a planted fault fails.
 
 ## The table
@@ -70,7 +72,7 @@ negative controls.
 | Java | `compare-forms` roundtrip.ae:103 (`text?` :112, `diff` :114) | F | **M** | C | C | C | C | - | D | none in crops.edn for repr-java (the shell's edited Square/Shapes, bin/lib/repr-java/roundtrip:238) | yes |
 | Java | text level `compare-text` roundtrip.ae:331 `Arrays/equals` | F | L | C | C | C | C | - | R | as above | - |
 | Java | java-check `judge` bin/java-check:919, test/java/check.ae `report` :1322 | E | C | C | C | C | C | C | R | test/java/controls.edn, `golden --control` | - |
-| Java | the same, when the JDK's two runs disagree (bin/java-check:935): status only | E | - | M | M | M | M | - | R | - | proposal |
+| Java | the same, when the JDK's two runs disagree (bin/java-check:926): status only | E | - | M | M | M | M | - | R | - | proposal |
 | Haskell | `compare-forms-module` haskell.ae:423 (`not=` :432) | **E** (haskell-read-essential) | **M** | C | C | C | C (throws) | - | D | roundtrip-controls.edn :tree (crossed) | yes |
 | Haskell | `compare-module` haskell.ae:225 (trees; item 212) | O | **M** | C | C | C | C | - | D | none at this level | yes |
 | Haskell | `compare-iface-module` haskell.ae:646 | O | **M** | C | C | C | C | - | D | :iface (crossed) | yes |
@@ -87,7 +89,7 @@ negative controls.
 | C | c23 `judge` c23check.ae:27 | E | M (zero rows exit 0) | - | C | C | C | M (a dropped file) | R | four wrong prints | proposal |
 | C | ci `run-result`/`compare-record` run.ae:138-166 | E | - | C | C | C | C | M under `--only` (CI_SUBSET) | R | :run :dg | proposal |
 | C++ | rtcheck `same?` :135 / `judge` :313 | E | L | C | C | C | C | C | D | roundtrip-controls.edn | - |
-| C++ | ncheck `compare-file` :28 / `judge` :90 | **E** (cpp-native-essential) | **M** (a missing dump, or a failed helper, is "clang-rejects") | - | - | - | - | **M** (an empty list exits 0) | D | native-controls.edn (crossed; "left" when not "same") | yes |
+| C++ | ncheck `compare-file` :28 / `judge` :90 | by hand (cpp-native.edn is a GT9 fragment not spliced into steps.edn) | **M** (a missing dump, or a failed helper, is "clang-rejects") | - | - | - | - | **M** (an empty list exits 0) | D | native-controls.edn (crossed; "left" when not "same") | yes |
 | C++ | ppcheck `judge` :344 (digests) | E | L | C | C | C | C | C | R | :pp :lex :pp-clang | - |
 | LLVM | `roundtrip-one` llvm.ae:83-95; bin/repr-llvm:516 | E | C (`nf -gt 0`) | C | C | C | C | - | R | roundtrip-controls.txt, text-controls.txt | - |
 | LLVM | llvmi `judge` llvm/check.ae:300 | E | - | - | - | - | - | C | R | controls.edn (a control with no run is dropped, :323) | proposal |
@@ -96,7 +98,7 @@ negative controls.
 | Go | `same-package` annotate.ae:612 (native against helper) | F | M | C | C | C | C | - | D | native-controls.edn | proposal (low) |
 | Clojure | `roundtrip` repr/clojure.ae:322 | F | L | C | C | C | C | C (counts with --known) | R | roundtrip-controls.edn | - |
 | Clojure | suite `regressions` run_clojure_tests.clj:250 | E | C | C | - | - | - | M (a namespace absent from the expected file) | R | test/clojure/controls.edn | proposal |
-| OCaml | native `verdict` ocaml/native.ae:190 | E (helper host) | M | C | C | C | C | - | D | native-controls.txt (crossed) | proposal (low) |
+| OCaml | native `verdict` ocaml/native.ae:190 | O (ocaml-oracle, steps.edn:2630) | M | C | C | C | C | - | D | native-controls.txt (crossed) | proposal (low) |
 | OCaml | text level bin/repr-ocaml:577-581 (`[ -f print ] \|\| continue`) | E | L | M (missing print skipped; `full` at ocaml.ae:236 backs it) | C | C | C | - | R | roundtrip-controls.txt | proposal |
 | OCaml | oi `judge` test/ocaml/oi_check.ae:190 | E | C | C | C | C | C | C | R | controls.txt | - |
 | Scheme | read `compare-file` scheme/check.ae:130 | E | L | C | C | C | - | C | R | controls.edn :read (count, offset, write) | - |
@@ -112,7 +114,7 @@ negative controls.
 | asm | arm64 encode `judge-text` encheck.ae:121-149 | E | C | C | C | C | C | C | R | controls-encode-arm64.txt (an all-`A` encoding, mask 0, passes anything) | proposal |
 | asm | object-verdict record arm64/objcheck.ae:1178, amd64 :506 (`:met` only) | E | - | - | M (a dropped unmet CHECK) | C | C | M | R | controls-objverdict*.txt | proposal |
 | MLIR | read round trip repr/mlir.ae:221-245; read_judge.ae | E | M (`--only` of unknown ids) | C | C | C | C | C | R | essential-read-controls.txt | proposal |
-| MLIR | FileCheck self-check lit.ae:378 | F (whole) | **M** (`--only nosuch`: ok) | - | M (status diffs printed only) | - | - | M (unrecorded printed only) | D | controls-filecheck.edn (whole runs only) | yes (1) |
+| MLIR | FileCheck self-check lit.ae:378 | E (mlir-essential, whole; steps.edn:3305) | **M** (`--only nosuch`: ok) | - | M (status diffs printed only) | - | - | M (unrecorded printed only) | D | controls-filecheck.edn (whole runs only) | yes (1) |
 | MLIR | attrs `judge-record` attrs/check.ae:143 | F | **M** (empty against empty: exit 0) | C | C | C | C | C | D | controls-attrs.edn | yes |
 | MLIR | bytecode `first-diff` bytecode.ae:55, judge :1273 | F | C (read-bc errs) | C | C | C | C | M (a row absent from the run) | D | controls-bytecode.edn | proposal |
 | JVM | round trip repr/jvm.ae:125-131; test/jvm/judge.ae:71-87 | E | C | C | C | C | C | C | R | controls-read.edn (other bytes, mutated, itself) | - |
@@ -121,7 +123,7 @@ negative controls.
 | JS | jsi `judge-run*` js/check.ae:184-190 | E | M (essential: zero cases with controls held) | C | C | C | C | M (an extra record row, essential) | R | controls-eval.txt | proposal |
 | records | `records.check/judge` test/records/check.ae:60 | E (records-check) | **M** | **M** (an empty results file) | - | - | - | **M** (a repeated row); a missing :pass row M (no plan count) | D | four mutations | yes (1, 2, repeated row) |
 | REAP | `judge-source`/`judge-cell` test/reap/main.ae:1396-1520, `matrix-diffs` :1598 | E (reap) | C ("no case") | - | - | - | - | C (counts against matrix.edn; a repeated id; a non-pass in no class); **M**: a `:roundtrip` record of no level passes every row | D | self-test (19 cases) | yes |
-| crops-score | maturity `:controls` score.ae:203 | E | - | - | - | - | - | - | R | textual (see above) | proposal |
+| crops-score | maturity `:controls` score.ae:192-198, :220 | E | - | - | - | - | - | - | R | textual (see above) | proposal |
 
 `L*` means equal only when the reference dump from the oracle's pack is empty too. That is legitimate for the token
 check, since a file can preprocess to nothing.
@@ -155,7 +157,8 @@ For each fix, "before" is the control's result on main's code and "after" is its
 4. **C++** (`arbace/repr/cpp/ncheck.ae`). A file with no cxxdump status is `no-dump`. A failed dump (status not 0, and
    not clang's rejection: status 1 with clang's `error:`, as rtcheck's `oracle-rejects?`) is `dump-failed`. Both fail.
    An empty list fails. The planted control is the first row under a name no dump has. It must not be `same` or
-   `clang-rejects`.
+   `clang-rejects`. A standing control holds the verdict to failing an empty list (`run-fails?`, "control empty-list
+   fails as it must").
    - Before: a file with no dump was "clang-rejects", judged `[[] []]`, a pass.
    - After: `no-dump` fails, and "control no-dump fails as it must".
 5. **riscv64 relax** (`arbace/repr/asm/riscv64/relax.ae`, `bin/repr-asm`). No stated target means no pass.
@@ -166,7 +169,9 @@ For each fix, "before" is the control's result on main's code and "after" is its
    summary against an empty record.
    - Before: "the run equals the record, 0 symbols", exit 0.
    - After: exit 1, and the controls hold.
-7. **MLIR FileCheck self-check** (`arbace/mlir/lit.ae`). A run of no test fails.
+7. **MLIR FileCheck self-check** (`arbace/mlir/lit.ae`). A run of no test fails. The whole run's controls gain
+   `_control/empty-run`, which holds the verdict (`self-check-fails?`) to failing a run of no test. The whole self-check
+   passes with 8 of 8 negative controls (154 tests, 17 s).
    - Before: `bin/filecheck self-check --only nosuch` printed "self-check: ok".
    - After: "self-check: FAIL", exit 1.
 8. **records-check** (`test/records/check.ae`). New kinds `empty` (a results file with no row) and `duplicate` (an id
@@ -181,8 +186,15 @@ For each fix, "before" is the control's result on main's code and "after" is its
 What to watch at the next runs:
 - **(3)** The `jdk` corpus (clean-only) may hold a Java file that reads to no form. If so, it fails `:forms` once, and
   its entry belongs in the known file.
-- **(4)** In `cpp-native-essential`, a cxxdump status other than 0 or 1 now fails where it passed. Its next run shows
-  whether the samples have any.
+- **(4)** No gate step runs C++'s native check yet (above). In a run by hand, a cxxdump status other than 0, or a status
+  1 without clang's located diagnostic, now fails where it passed.
+  - The review of 2026-12-20 (judges-census-1220-review.md, F1) feared that gxx-mod.list's 90 rows that carry
+    `-fmodules-ts` all become `dump-failed`. They do not: bin/lib/repr-cpp/native-check:63 leaves gcc's flag out of
+    what goes to clang (so do roundtrip:108, :124 and pp-check:184, for rtcheck's `oracle-rejects?`).
+  - With the pinned clang (`.tmp/llvm-23.1.5/bin/clang++ -fsyntax-only -x c++ -std=c++20 -iquote DIR FILE`, from the
+    file's directory, as cxxdump runs it), all 90 rows exit 0, so they get a reference and are judged.
+  - With `-fmodules-ts` added, all 90 give the driver's `clang++: error: unknown argument` and exit 1. That case would
+    rightly be `dump-failed`: clang never read the file. The rule stays as built.
 
 Neither could be checked here without a corpus run or the host's cxxdump.
 
@@ -205,7 +217,7 @@ Most severe first.
 - **P3 (E). A record row missing from a partial run.** Three judges skip it: ci `compare-record` under CI_SUBSET, asm
   object_judge (a corpus with no row drops out), and the MLIR `--only` reads. The essential lists should be held to
   their record's rows.
-- **P4 (E). Java check.** When the JDK's two runs disagree, stdout is not judged at all (bin/java-check:935). A masked
+- **P4 (E). Java check.** When the JDK's two runs disagree, stdout is not judged at all (bin/java-check:926). A masked
   digest, or the user's ruling, is needed.
 - **P5 (E). Python pyi.** `scope-judge` and `compile-judge` pass an error-form dump (python.ae:129, :340).
 - **P6 (E). arm64.** An all-`A` stated encoding (mask 0) passes anything (encheck.ae:23-37). The arm64 and amd64

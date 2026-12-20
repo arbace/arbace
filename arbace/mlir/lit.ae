@@ -297,6 +297,13 @@
         wanted (if (.isFile f) (set (remove str/blank? (str/split-lines (slurp f)))) (set (str/split spec #",")))]
     (vec (filter #(or (wanted %) (wanted (str/replace % #"^FileCheck/" ""))) all))))
 
+(defn- self-check-fails?
+  "The self-check's verdict: true when the run fails"
+  [{:keys [results unclassed unit-bad regressions text-diffs bad-controls leak host? status-diffs]}]
+  ;; the judges census (doc/JUDGES-CENSUS.md): a run of no test (--only naming none) judged nothing
+  (boolean (or (empty? results) (seq unclassed) (seq unit-bad) (seq regressions) (seq text-diffs) (seq bad-controls) leak
+               (and host? (seq status-diffs)))))
+
 (defn self-check
   "bin/filecheck self-check [--record] [--only LIST] [--filecheck arbace|host] [--work DIR] [--verbose]: llvm/test/FileCheck's tests
   by their lit verdicts (this interpreter over arbace.filecheck; --filecheck host: the host's FileCheck in its place, a development
@@ -346,7 +353,10 @@
         regressions (vec (for [[id res _] rows :let [rr (get recorded id)] :when (and rr (= :pass (second rr)) (not= :pass res))] id))
         unrecorded (vec (for [[id] rows :when (and recorded (not (contains? recorded id)))] id))
         [unit-n unit-bad] (run-units)
-        controls (when-not (:only o) (run-controls suite src-root work))
+        controls (when-not (:only o)
+                   (conj (vec (run-controls suite src-root work))
+                         ;; the judges census's standing control (doc/JUDGES-CENSUS.md): a run of no test must fail the verdict
+                         {:id "_control/empty-run" :kind :empty-run :ok? (self-check-fails? {:results []})}))
         bad-controls (vec (remove :ok? controls))]
     (doseq [r results :when (and (:verbose o) (not= :pass (:result r)))]
       (println (:id r) (:result r) (:reason r)))
@@ -376,9 +386,9 @@
                    (str/join (for [r (sort-by first all-rows)] (str (pr-str (vec r)) "\n"))) "]\n"))
         (println " recorded" (count all-rows) "rows in" (results-file))))
     (when (empty? results) (println " no test ran: nothing was judged"))
-    ;; the judges census (doc/JUDGES-CENSUS.md): a run of no test (--only naming none) judged nothing
-    (let [fail? (or (empty? results) (seq unclassed) (seq unit-bad) (seq regressions) (seq text-diffs) (seq bad-controls) leak
-                    (and host? (seq status-diffs)))]
+    (let [fail? (self-check-fails? {:results results :unclassed unclassed :unit-bad unit-bad :regressions regressions
+                                    :text-diffs text-diffs :bad-controls bad-controls :leak leak :host? host?
+                                    :status-diffs status-diffs})]
       (println (if fail? "self-check: FAIL" "self-check: ok"))
       (if fail? 1 0))))
 
