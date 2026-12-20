@@ -1024,7 +1024,8 @@ runs the handler and one within the region doesn't; `return`, whose value is com
 too (gimplify.cc:1863). A `for`'s own variable is left once, after the loop; a statement expression's value is held before its
 handlers run (c-typeck.cc:13417); a handler runs before its scope's VLAs are released. None runs for a computed or a non-local
 goto (tree-eh.cc:626), `longjmp` or `exit`. The attribute is ignored, gcc's warning, on a static or file-scope variable, a
-parameter, a typedef and a field; of several on one variable the last applied is the handler, the declarator's before the
+parameter, a typedef and a field, and a block's `extern` declaration runs no handler (gcc 15.2 and clang 23.1.5, main's run of
+2026-12-20; its argument is still checked); of several on one variable the last applied is the handler, the declarator's before the
 specifiers'. Like constructor, destructor, weak and alias, it may stand inside the declarator: GNU's syntax after a `*` next to the
 name, an array's or a function's declarator (`int *ATTR p`, `int *ATTR a[2]`, `void *ATTR f (void)`) or after a `(` is the
 declaration's (grokdeclarator, c/c-decl.cc:7235; 870's review, F1; arbace.c.check's `decl-attr-items`, the one reading of a
