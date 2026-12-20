@@ -73,6 +73,22 @@
 (defn- grow-ints ^ints [^ints a] (java.util.Arrays/copyOf a (int (* 2 (alength a)))))
 (defn- grow-objects ^objects [^objects a] (java.util.Arrays/copyOf a (int (* 2 (alength a)))))
 
+(defn- value-depth
+  "A reduced value's PV depth (queue 847), from the len values it was made of (their depths in deps, ending at n): a PV
+  value (a fn of the mode) one more than the deepest of them, a flat chain's link (post's chain-pv) the deeper of the
+  chain before it and one more than its own element, any other value the deepest of them. Past post's *max-nest*, the
+  refusal: the PV values a text makes are refused before any runs, however long the text."
+  ^long [v ^objects vals ^ints deps ^long n ^long len]
+  (let [at (fn ^long [^long k] (long (aget deps (int (+ (- n len) k)))))
+        mx (fn ^long [^long from] (loop [k from m 0] (if (< k len) (recur (inc k) (max m (at k))) m)))
+        ;; a unit production's value passed through (exp : infixexp, ...) is the same value, no deeper
+        same? (loop [k 0] (cond (>= k len) false (identical? v (aget vals (int (+ (- n len) k)))) true :else (recur (inc k))))
+        d (cond (or (not (fn? v)) same?) (mx 0)
+                (and (pos? len) (::pp/chain (meta v))) (max (at 0) (inc (mx 1)))
+                :else (inc (mx 0)))]
+    (when (> d (long pp/*max-nest*)) (pp/refuse-nest! "the PV values" d pp/*max-nest*))
+    d))
+
 (defn parse
   "Runs the parser start (a %name of Parser.y) over the lexer state ps; its value"
   [ps ^String start]
@@ -82,7 +98,7 @@
         ^ints rule-lhs (:rule-lhs g) ^ints rule-len (:rule-len g) ^objects acts (:acts g)
         ^java.util.HashMap by-kind (:by-kind g) eof (long (:eof g))
         start-state (or (get (:starts g) start) (throw (ex-info (str "no parser " start) {})))
-        sts0 (int-array 256) vals0 (object-array 256)]
+        sts0 (int-array 256) vals0 (object-array 256) deps0 (int-array 256)]
     (aset sts0 0 (int start-state))
     ;; sts: the states, stop of them; vals: the values, vtop of them (a failing token's number is on vals
     ;; without a state, while the error token is tried)
@@ -90,9 +106,9 @@
       (let [tok0 (lx/lex-token ps)]
         (loop [tok tok0
                i (terminal by-kind eof tok0)
-               stop 1 vtop 0 ^ints sts sts0 ^objects vals vals0]
+               stop 1 vtop 0 ^ints sts sts0 ^objects vals vals0 ^ints deps deps0]
           (if (>= (+ (max stop vtop) 8) (alength sts))
-            (recur tok i stop vtop (grow-ints sts) (grow-objects vals))
+            (recur tok i stop vtop (grow-ints sts) (grow-objects vals) (grow-ints deps))
             (let [st (aget sts (dec stop))
                   act (aget action (int (+ (* st nt) i)))]
               (cond
@@ -101,8 +117,8 @@
                 (zero? act)
                 (if (zero? i)
                   (lx/fatal! (lx/src-parse-err ps))
-                  (do (aset vals vtop (Long/valueOf (long i)))
-                      (recur tok 0 stop (inc vtop) sts vals)))
+                  (do (aset vals vtop (Long/valueOf (long i))) (aset deps vtop (int 0))
+                      (recur tok 0 stop (inc vtop) sts vals deps)))
                 ;; accept (a %partial parser\'s on the error token: the saved token number dropped)
                 (= act -1)
                 (aget vals (- vtop (if (zero? i) 2 1)))
@@ -117,18 +133,22 @@
                         v (call-action f ps vals vtop len)
                         stop2 (- stop len)
                         vtop2 (- vtop len)
-                        s2 (aget gotos (int (+ (* (aget sts (dec stop2)) nn) (aget rule-lhs r))))]
+                        s2 (aget gotos (int (+ (* (aget sts (dec stop2)) nn) (aget rule-lhs r))))
+                        d (value-depth v vals deps vtop len)]
                     (aset sts stop2 (int s2))
                     (aset vals vtop2 v)
-                    (recur tok i (inc stop2) (inc vtop2) sts vals)))
-                ;; shift
+                    (aset deps vtop2 (int d))
+                    (recur tok i (inc stop2) (inc vtop2) sts vals deps)))
+                ;; shift (the stack's bound, queue 847: at most post's *max-nest* times 8 entries; stop
+                ;; entries before this one)
                 :else
                 (let [s2 (dec act)]
+                  (when (>= stop (* 8 (long pp/*max-nest*))) (pp/refuse-nest! "the parser's stack entries" (inc stop) (* 8 (long pp/*max-nest*))))
                   (aset sts stop (int s2))
                   (if (zero? i)
                     ;; the error token shifted: its value is the saved token number, and the parse
                     ;; goes on with that token
-                    (recur tok (long (aget vals (dec vtop))) (inc stop) vtop sts vals)
-                    (do (aset vals vtop tok)
+                    (recur tok (long (aget vals (dec vtop))) (inc stop) vtop sts vals deps)
+                    (do (aset vals vtop tok) (aset deps vtop (int 0))
                         (let [t2 (lx/lex-token ps)]
-                          (recur t2 (terminal by-kind eof t2) (inc stop) (inc vtop) sts vals)))))))))))))
+                          (recur t2 (terminal by-kind eof t2) (inc stop) (inc vtop) sts vals deps)))))))))))))

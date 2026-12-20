@@ -1,0 +1,114 @@
+(ns haskell.bounds-test
+  "repr/haskell's native reader's nesting bound (queue 847, after-tag 74 and 45; doc/haskell/NATIVE.md, \"The nesting
+  bound\"): seconds, evaluated, no corpus. Run by `bin/repr-haskell bounds`, which the step haskell-read-essential runs.
+  - Per kind of PV nesting (an application's arguments, an operator chain, parentheses, list literals, negations,
+    lambdas, lets, constructor patterns, a type's arguments and parentheses, record updates): a module whose PV values
+    nest L deep (about 50) reads under a bound of L and is refused by name under L - 1, as the parser makes them (ex-data
+    :haskell/refused :nest, :depth L).
+  - The parser's stack (type arrows, lambdas): refused by name one entry past 8 times the bound.
+  - The flat chains (queue 847: walked without recursion): 600 list elements, do statements, case alternatives, guards and
+    600 declarations of nested applications read under a bound of 50; 30,000 list elements and do statements read under
+    the default bound (past the evaluator's stack, were they walked by recursion).
+  - The default bound, 1,000: each kind 1,000,000 deep refused by name, the process alive; 900 levels read.
+  - REPR_HASKELL_MAX_NEST: ten invalid values refused naming the variable, four valid ones taken (through the environment:
+    bin/repr-haskell bounds).
+  - The negative control: the bound lifted, the refusals' judge fails.
+  Prints \"repr-haskell bounds: N cases, M controls, F failing\"; exits 1 on a failure."
+  (:require [arbace.repr.haskell.native :as nv]
+            [arbace.string :as str]))
+
+;; resolved at run time, so that the cases run (and fail by name) on a reader without the bound
+(defn- max-nest-var [] (resolve 'arbace.repr.haskell.post/*max-nest*))
+(defn- max-nest-of [v] (if-let [f (resolve 'arbace.repr.haskell.post/max-nest-of)] (@f v) (throw (Exception. "no max-nest-of"))))
+(defn- under [bound f] (if-let [v (max-nest-var)] (with-bindings {v bound} (f)) (f)))
+
+(defn- rep ^String [^String s ^long n] (let [b (StringBuilder.)] (dotimes [_ n] (.append b s)) (str b)))
+
+(def ^:private kinds
+  "KIND -> [OFFSET PER (fn [n] a declaration)]: the module's PV computations open OFFSET + PER * n levels."
+  {"applications" [1 1 (fn [n] (str "x = f" (rep " a" n)))]
+   "operator chains" [1 1 (fn [n] (str "x = a" (rep " + a" n)))]
+   "parentheses" [1 1 (fn [n] (str "x = " (rep "(" n) "a" (rep ")" n)))]
+   "list literals" [1 2 (fn [n] (str "x = " (rep "[" n) "a" (rep "]" n)))]
+   "negations" [1 2 (fn [n] (str "x = " (rep "negate (" n) "a" (rep ")" n)))]
+   "lambdas" [1 1 (fn [n] (str "x = " (rep "\\y -> " n) "a"))]
+   "lets" [1 1 (fn [n] (str "x = " (rep "let { y = 1 } in " n) "a"))]
+   "constructor patterns" [2 2 (fn [n] (str "f " (rep "(Just " n) "a" (rep ")" n) " = a"))]
+   "a type's arguments" [1 1 (fn [n] (str "x :: T" (rep " a" n) "\nx = x"))]
+   "record updates" [3 1 (fn [n] (str "x = r" (rep " { a = 1 }" n)))]
+   "a type's parentheses" [1 1 (fn [n] (str "x :: " (rep "(" n) "a" (rep ")" n) "\nx = x"))]})
+
+(def ^:private stack-kinds
+  {"type arrows" (fn [n] (str "x :: a" (rep " -> a" n) "\nx = x"))
+   "lambdas" (fn [n] (str "x = " (rep "\\y -> " n) "a"))})
+
+(def ^:private flat
+  {"list elements" (str "x = [" (str/join ", " (repeat 600 "f (g a)")) "]")
+   "do statements" (str "x = do\n" (rep "  f (g a)\n" 600))
+   "case alternatives" (str "x = case a of\n" (str/join "" (map #(str "  " % " -> f (g a)\n") (range 600))))
+   "guards" (str "f x\n" (rep "  | g (h x) = a\n" 600))
+   "declarations of nested applications" (str/join "\n" (map #(str "x" % " = f (g (h a))") (range 600)))})
+
+(defn- verdict
+  "[:read tree-text] or [:messages ..] or [:refused data message] or [:throw class]: the module read under bound."
+  [bound ^String decl]
+  (try (let [r (under bound #(nv/read-text (str "module M where\n" decl "\n") "M.hs" []))]
+         (if (:tree r) [:read (nv/form-text (:tree r))] [:messages (:messages r)]))
+       (catch Throwable e (if (:haskell/refused (ex-data e)) [:refused (ex-data e) (.getMessage e)] [:throw (str (class e) " " (.getMessage e))]))))
+
+(defn- refused? [[v d msg] what depth bound]
+  (and (= v :refused) (= :nest (:haskell/refused d)) (= depth (:depth d)) (= bound (:max-nest d))
+       (= (str "haskell: " what " nest " depth " deep, past MAX-NEST (" bound ")") (str msg))))
+
+(defn- show [v] (let [s (pr-str (if (= :read (first v)) [:read] v))] (subs s 0 (min 300 (count s)))))
+
+(defn -main [& args]
+  (when (= ["bound"] args)
+    ;; bin/repr-haskell bounds's environment cases: the bound REPR_HASKELL_MAX_NEST gave at the namespace's load
+    (println (str "repr-haskell bounds: the bound " (some-> (max-nest-var) deref)))
+    (System/exit 0))
+  (let [fails (atom 0) n (atom 0) nc (atom 0)
+        check (fn [ok what & [detail]] (swap! n inc)
+                (if ok (println "ok  " what) (do (swap! fails inc) (println "FAIL" what (if detail (str "\n     " detail) "")))))
+        control (fn [ok what] (swap! nc inc)
+                  (if ok (do (swap! fails inc) (println "FAIL control passes:" what)) (println "control" what "fails as it must")))
+        pv "the PV values" stack "the parser's stack entries"]
+    (check (= 1000 (some-> (max-nest-var) deref)) (str "the default bound is 1,000 (" (some-> (max-nest-var) deref) ")"))
+    (doseq [[k [off per mk]] (sort kinds)]
+      (let [nn (quot (- 50 off) per) lv (+ off (* per nn)) s (mk nn)
+            at (verdict lv s) past (verdict (dec lv) s)]
+        (check (= :read (first at)) (str k ", " lv " levels, read under a bound of " lv) (show at))
+        (check (refused? past pv lv (dec lv)) (str k ", " lv " levels, refused by name under a bound of " (dec lv)) (show past))
+        (let [big (verdict 1000 (mk 1000000))]
+          (check (or (refused? big pv 1001 1000) (refused? big "the PV computations" 1001 1000) (refused? big stack 8001 8000))
+                 (str k " 1,000,000 deep refused by name under the default bound, the process alive") (show big)))
+        (when (#{"applications" "parentheses"} k)
+          (control (refused? (verdict 1000000000 s) pv lv (dec lv)) (str "the bound lifted, " k " " lv " levels")))))
+    (doseq [[k mk] (sort stack-kinds)]
+      (let [v (verdict 10 (mk 100))]
+        (check (refused? v stack 81 80) (str k " 100 deep refused by name under a bound of 10 (80 stack entries), one entry past") (show v)))
+      (let [v (verdict 1000 (mk 300))]
+        (check (= :read (first v)) (str k " 300 deep read under the default bound") (show v)))
+      (let [big (verdict 1000 (mk 1000000))]
+        (check (refused? big stack 8001 8000) (str k " 1,000,000 deep refused by name under the default bound, the process alive") (show big))))
+    (doseq [[k s] (sort flat)]
+      (let [v (verdict 50 s)]
+        (check (= :read (first v)) (str "600 " k " read whole under a bound of 50") (show v))))
+    (doseq [[k s] [["list elements" (str "x = [" (str/join ", " (repeat 30000 "a")) "]")]
+                   ["do statements" (str "x = do\n" (rep "  a\n" 30000))]]]
+      (let [v (verdict 1000 s)]
+        (check (= :read (first v)) (str "30,000 " k " read whole under the default bound (walked without recursion)") (show v))))
+    (doseq [k ["applications" "parentheses" "lambdas"]]
+      (let [[off per mk] (kinds k) s (mk (- 900 off)) v (verdict 1000 s)]
+        (check (= :read (first v)) (str k " 900 levels read under the default bound") (show v))
+        (check (= v (verdict 1000000000 s)) (str k " 900 levels: the same tree as the bound lifted"))))
+    (doseq [x ["abc" "" "1e3" " 1000" "1000 " "+5" "99999999999999999999" "0" "-5" "00"]]
+      (let [r (try [:taken (max-nest-of x)] (catch Throwable e [:refused (.getMessage e) (ex-data e)]))]
+        (check (and (= :refused (first r)) (= :max-nest (:haskell/refused (nth r 2)))
+                    (str/includes? (second r) "REPR_HASKELL_MAX_NEST must be a positive integer"))
+               (str "REPR_HASKELL_MAX_NEST=" (pr-str x) " refused naming the variable") (pr-str r))))
+    (doseq [[x want] [["1" 1] ["20" 20] ["0050" 50] ["9223372036854775807" 9223372036854775807]]]
+      (check (= want (try (max-nest-of x) (catch Throwable e (.getMessage e)))) (str "REPR_HASKELL_MAX_NEST=" (pr-str x) " taken as " want)))
+    (println (str "repr-haskell bounds: " @n " cases, " @nc " controls, " @fails " failing"))
+    (shutdown-agents)
+    (System/exit (if (pos? @fails) 1 0))))
