@@ -2079,12 +2079,18 @@
 ;; ---------------------------------------------------------------------------------------------
 ;; The main file's directives (§9.2)
 
+(defn- main-tokens
+  "The main file's preprocessing tokens, without phase 1's trigraphs: its raw strings (after-tag 267: a `#` at a line's start in one
+  is no directive, and a #define's body holds one whole)."
+  []
+  (first (lex/tokens (lex/new-file "m" (cx :main-bytes)) (if (cx :raw-strings) lex/F-RAW false))))
+
 (defn- directive-lines
   "The main file's directive lines, active or not: [{:off :end :tokens}], each line's tokens (the port's
   lexer, comments in the separators) from its # to its new-line."
   []
   (let [^CFile f (cx :main-file)
-        [ts _] (lex/tokens (lex/new-file "m" (cx :main-bytes)))
+        ts (main-tokens)
         out (ArrayList.)]
     (loop [ts (seq ts) start true cur nil]
       (if-not ts
@@ -2477,11 +2483,16 @@
   [all-toks bodies]
   (let [^bytes src (cx :main-bytes)
         n (alength src)
+        ;; a raw string's new-line may be a CRLF in the file (lex's raw-string)
         src-at (fn [^long po ^String s]
-                 (and (<= (+ po (count s)) n)
-                      (loop [i 0] (or (= i (count s)) (and (= (bit-and (aget src (int (+ po i))) 0xff) (int (.charAt s i))) (recur (inc i)))))))
-        [sts _] (lex/tokens (lex/new-file "m" src))
-        sts (vec (remove #(= (.-ch ^Tok %) \newline) sts))
+                 (loop [i 0 p po]
+                   (cond
+                     (= i (count s)) true
+                     (>= p n) false
+                     (= (bit-and (aget src (int p)) 0xff) (int (.charAt s i))) (recur (inc i) (inc p))
+                     (and (= (.charAt s i) \newline) (= (aget src (int p)) 13) (< (inc p) n) (= (aget src (int (inc p))) 10)) (recur (inc i) (+ p 2))
+                     :else false)))
+        sts (vec (remove #(= (.-ch ^Tok %) \newline) (main-tokens)))
         starts (long-array (map #(.-po ^Tok %) sts))
         ;; an invocation on a directive's line (an #embed's if_empty, prefix or suffix: embed-1.c's XIFEMPTY3, defined inside the
         ;; initializer, whose #define the print does not keep) is printed expanded
@@ -2699,7 +2710,7 @@
       (when (and (not *include-inside*) (not arbace.repr.c.pp/*reentry*)
                  (some #(and (= (:directive %) "enter") (= (:path %) main-name)) (:layer r)))
         (refuse :self-include "the main file includes itself: its tokens are the main file's twice"))
-      (binding [*cx* {:ranges ranges :main-file main-file :main-name main-name :main-bytes main-bytes :std std :unsigned-char (boolean (:unsigned-char opts))
+      (binding [*cx* {:ranges ranges :main-file main-file :main-name main-name :main-bytes main-bytes :std std :unsigned-char (boolean (:unsigned-char opts)) :raw-strings (:raw-strings opts)
                       :pieces parse/strlit-pieces :piece-toks parse/strlit-toks
                       :fn-macros (macro-table (:layer r) main-name) :typedefs (atom {}) :claimed (HashSet.)
                       ;; queue 371: the main file's extents of the invocations whose arguments hold a directive line (compute-groups!)
