@@ -378,7 +378,11 @@ This is the review's proposed item (after-tag 164).
 - the read path at the default bound (851): 3,330 parentheses, 4,999 generic types and 9,990 of each of sixteen other
   shapes dumped, converted, written, checked, printed and compared as the round trip compares, the trees equal within 120 s
   each; 9,990 unary operators, patterns and modules in the full layout (the text equal), and 9,990 unary operators and
-  4,999 generic types in the pretty layout (the trees equal); the walks over forms (the writer's `data-of` and
+  4,999 generic types in the pretty layout (the trees equal); the shapes that drive the red zones no case above reaches
+  (851's review, each an overflow at the base and with that red zone alone removed): a let-else 3,330 deep
+  (`print-block`), 9,990 `&` types and 9,990 `!` each beside one parenthesis (`rewrite`, which runs only when the
+  parenthesis log is not empty), casts to 9,990 `&` and 9,990 `*const` types (`ty-trailing-brace-mac?`) and 9,990 calls
+  of a call (`write-flat`); a meta list 9,990 deep (`meta-inner`); the walks over forms (the writer's `data-of` and
   `form-text-flat`, the full layout's `decorate`, the converter's `close-last`) on forms 20,000 deep; these in a process
   of their own (`rust.bounds-test read-path`), about 4 minutes: run after the other cases in one process, the last ones
   took 5 to 30 times longer (not explained here);
