@@ -360,10 +360,12 @@ with each removed, generic types 4,999 read in 4.7 s, patterns 9,990 in 2.8 s an
 shapes now catch four of the 20 (`print-block`, `rewrite`, `ty-trailing-brace-mac?`, `write-flat`, each an overflow), and
 the fix round's walk catches native `first-diff`'s, a new red zone. Of the other 16, `prec-of`, `shape` and
 `leading-attrs` (through `:noparen`, once around a form), `print-ty` and `print-pat` (an arity dispatch), `print-path`,
-`print-generic-param`, `print-variant` and `print-bounds` are equivalent at the bound, as is the fix round's `meta-inner`;
-`print-generic-args`, `print-meta`, `break-line` and the walks in `full-entries` and `token-entries` are driven but not
-deep enough to overflow; `token-list` (no caller) and `leading-labeled?` (its own only caller) are dead code, their red
-zones kept.
+`print-generic-param`, `print-variant` and `print-bounds` are equivalent at the bound; `print-generic-args`, `print-meta`,
+`break-line` and the walk in `token-entries` are driven, but no shape tried overflows them; `token-list` (no caller) and
+`leading-labeled?` (its own only caller) are dead code, their red zones kept. The last of the 16, the walk in
+`full-entries`, and `meta-inner`, a red zone of the fix round's, are needed: the lexer bounds the delimiters apart from the
+parser's levels, so the two nestings add up, and a meta list 9,990 deep on an expression under 3,000 unary operators reads
+back equal in the full layout and overflows with either removed (the fix round's review; a case since).
 A macro call's arguments are parsed again by `mac-args` with a parser of their own; past the
 bound they are refused by name.
 
@@ -397,12 +399,13 @@ This is the review's proposed item (after-tag 164).
   (851's review, each an overflow at the base and with that red zone alone removed): a let-else 3,330 deep
   (`print-block`), 9,990 `&` types and 9,990 `!` each beside one parenthesis (`rewrite`, which runs only when the
   parenthesis log is not empty), casts to 9,990 `&` and 9,990 `*const` types (`ty-trailing-brace-mac?`) and 9,990 calls
-  of a call (`write-flat`); a meta list 9,990 deep (`meta-inner`); the walks over forms (the writer's `data-of` and
-  `form-text-flat`, the full layout's `decorate`, the converter's `close-last`, the check verb's `first-diff`) on forms
-  20,000 deep; these in a process of their own (`rust.bounds-test read-path`), about 4 minutes. The author's run of them
-  after the other cases in one process, at a load of about 19, took 5 to 30 times longer; the review's, at a load of 7 to
-  10, ran at the usual speed (casts 8.5 s, assignments 8.2 s, binary operators 26.1 s after 845's 61 cases), so no
-  slowdown reproduces and the separate process is kept only as harmless;
+  of a call (`write-flat`); a meta list 9,990 deep on an item, and one on an expression under 3,000 unary operators in the
+  full layout (`meta-inner`, the walk in `full-entries`); the walks over forms (the writer's `data-of` and
+  `form-text-flat`, the full layout's `decorate`, the converter's `close-last`) on forms 20,000 deep, and the check verb's
+  `first-diff` 5,000 deep; these in a process of their own (`rust.bounds-test read-path`), about 4 minutes. The author's
+  run of them after the other cases in one process, at a load of about 19, took 5 to 30 times longer; the review's, at a
+  load of 7 to 10, ran at the usual speed (casts 8.5 s, assignments 8.2 s, binary operators 26.1 s after 845's 61 cases),
+  so no slowdown reproduces and the separate process is kept only as harmless;
 - three negative controls (the bound lifted).
 
 ## Checks (2026-11-04)
