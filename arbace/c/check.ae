@@ -2200,6 +2200,58 @@
     (when a (record! a :chosen))
     r))
 
+(defn- init-whole?
+  "Whether the element `e` of a braced list initializes an object of the struct or union type `t` whole: an expression of its
+  type (6.7.11p14). Its errors are the checker's when it checks the list."
+  [t e]
+  (and (or (symbol? e) (seq? e))
+       (let [r (try (binding [*cx* (assoc *cx* :annotating (atom false) :errors (ArrayList.))] (unevaluated (constantly false) (ex e)))
+                    (catch Exception _ nil))
+             rt (some-> (:t r) unq)]
+         (and rt (= (:k rt) (:k t)) (boolean (compatible? rt t))))))
+
+(declare init-skip-list)
+
+(defn- init-skip
+  "The elements of a braced list left after those that initialize an object of type `t` without braces of its own (the builder's
+  fill, its stores aside)."
+  [t els]
+  (let [t (unq t) e (first els)]
+    (cond
+      (and (seq? e) (= 'init (first e))) (next els)
+      (and (= :array (:k t)) (or (string? e) (and (seq? e) (or (= 'byte-string (first e)) (and (= 'lit (first e)) (let [v (nth e 2 nil)] (or (string? v) (seq? v))))))))
+      (next els)
+      (= :array (:k t)) (init-skip-list t els false)
+      (#{:struct :union} (:k t)) (if (init-whole? t e) (next els) (init-skip-list t els false))
+      :else (next els))))
+
+(defn- init-skip-list
+  "The elements left after those of `els` that initialize the members or elements of the struct, union or array type `t`.
+  `first?`: the first element is a designator of this object's own (a nested designator's rest)."
+  [t els first?]
+  (let [t (unq t) arr? (= :array (:k t))
+        ms (when-not arr? (some->> ^HashMap (:rec t) (#(.get ^HashMap % :members)) (remove #(and (:bits %) (nil? (:name %)))) vec))
+        n (long (if arr? (or (:n t) 0) (if (= :union (:k t)) (min 1 (count ms)) (count ms))))
+        has? (fn has? [m k] (or (= (name k) (:name m))
+                                (and (nil? (:name m)) (:rec (unq (:t m))) (some #(has? % k) (.get ^HashMap (:rec (unq (:t m))) :members)))))]
+    (loop [els (seq els) i 0 first? first?]
+      (let [e (first els) desig? (or (keyword? e) (and (seq? e) (= 'at (first e))))]
+        (cond
+          (nil? els) nil
+          (and desig? (not first?)) els
+          desig?
+          (let [[d & more] (if (keyword? e) [e] (rest e))
+                rest-of (fn [st] (if more (init-skip-list st (cons (if (and (keyword? (first more)) (nil? (next more))) (first more) (cons 'at more)) (next els)) true)
+                                     (init-skip st (next els))))]
+            (if arr?
+              (recur (rest-of (:of t)) (inc (long (or (const-int (if (vector? d) (second d) d)) 0))) false)
+              (if-let [j (when (keyword? d) (first (keep-indexed (fn [j m] (when (has? m d) j)) ms)))]
+                (let [m (nth ms j)]
+                  (recur (if (= (name d) (:name m)) (rest-of (:t m)) (init-skip-list (:t m) els true)) (if (= :union (:k t)) n (inc (long j))) false))
+                (nnext els)))) ; no such member: check-init's or the builder's to refuse
+          (>= i n) els
+          :else (recur (init-skip (if arr? (:of t) (:t (nth ms i))) els) (inc i) false))))))
+
 (defn- init-count
   "The number of elements an initializer gives an array of element type `et` (6.7.11)."
   [et init]
@@ -2212,38 +2264,20 @@
                                     ;; a prefixed string literal, not (lit T 42)
                                     (and (seq? x) (= 'lit (first x)) (let [v (nth x 2 nil)] (or (string? v) (seq? v)))))))
     (init-count et (second init))
+    ;; each element's own elements walked, its braces elided or not (after-tag 236)
     (and (seq? init) (= 'init (first init)))
-    (let [els (rest init)
-          per (fn per [t] (case (:k t)
-                            :array (* (long (or (:n t) 1)) (long (per (:of t))))
-                            :struct (let [^HashMap r (:rec t)] (max 1 (reduce + (map #(if (and (:bits %) (nil? (:name %))) 0 (per (:t %))) (.get r :members)))))
-                            :union 1
-                            1))
-          ps (long (per (unq et)))]
-      (loop [els (seq els) idx 0 sub 0 mx 0]
-        (if-not els
-          (max mx (if (pos? sub) (inc idx) idx))
-          (let [e (first els)]
-            (cond
-              (and (seq? e) (= 'at (first e)))
-              (let [d (second e)
-                    i (cond (integer? d) d
-                            (vector? d) (const-int (second d))
-                            (keyword? d) nil
-                            :else (const-int d))
-                    lo (if (vector? d) (const-int (first d)) i)]
-                (if (integer? i)
-                  (recur (nnext els) (inc (long i)) 0 (max mx (inc (long i))))
-                  (recur (nnext els) (inc idx) 0 (max mx (inc idx)))))
-              (keyword? e) (recur (nnext els) (inc idx) 0 (max mx (inc idx)))
-              (or (and (seq? e) (= 'init (first e)))
-                  (= 1 ps)
-                  (and (string? e) (= :array (:k (unq et))))
-                  (and (seq? e) ('#{compound-lit} (first e))))
-              (let [i (if (pos? sub) (inc idx) idx)] (recur (next els) (inc i) 0 (max mx (inc i))))
-              :else
-              (let [s (inc sub)]
-                (if (>= s ps) (recur (next els) (inc idx) 0 (max mx (inc idx))) (recur (next els) idx s mx))))))))
+    (loop [els (next init) i 0 mx 0]
+      (if-not els
+        mx
+        (let [e (first els)
+              [i rst] (if (and (seq? e) (= 'at (first e)))
+                        (let [[d & more] (rest e)]
+                          [(long (or (const-int (if (vector? d) (second d) d)) i))
+                           (if more (init-skip-list et (cons (if (and (keyword? (first more)) (nil? (next more))) (first more) (cons 'at more)) (next els)) true)
+                             (init-skip et (next els)))])
+                        [i (if (keyword? e) (nnext els) (init-skip et els))])
+              i (inc (long i))]
+          (recur (seq (if (identical? rst els) (next els) rst)) i (max (long mx) i)))))
     (and (seq? init) (= 'lit (first init)) (or (string? (nth init 2)) (seq? (nth init 2))))
     (inc (code-unit-count (unq (parse-type (second init))) (nth init 2)))
     :else nil))
