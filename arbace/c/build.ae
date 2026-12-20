@@ -3512,25 +3512,14 @@
 (defn- gnu-inline?
   "Whether a declaration's metadata holds the gnu_inline attribute."
   [m]
-  (boolean (some #{"gnu_inline" "__gnu_inline__"}
-                 (map name (filter symbol? (tree-seq coll? seq (map #(get m %) [:c/attrs :c/after-attrs :c/decl-attrs :c/gnu-attrs :c/def-attrs :c/end-attrs :c/decl-end-attrs])))))))
+  (boolean (some #(= "gnu_inline" (first %)) (chk/decl-attr-items m))))
 
 (defn- decl-attrs
   "A declaration's weak and alias attributes: [weak alias-target]."
   [m]
-  (let [names (java.util.HashSet.) alias (atom nil)]
-    (letfn [(walk [x]
-              (cond
-                (symbol? x) (.add names (str/replace (name x) #"^__|__$" ""))
-                (vector? x) (let [[n a] x]
-                              (when (and (symbol? n) (#{"alias" "__alias__"} (name n)) (string? a)) (reset! alias a))
-                              (doseq [y x] (walk y)))
-                (seq? x) (doseq [y x] (walk y))
-                :else nil))]
-      (doseq [k [:c/attrs :c/after-attrs :c/decl-attrs :c/list-attrs :c/gnu-attrs :c/def-attrs :c/end-attrs :c/decl-end-attrs]]
-        (walk (get m k)))
-      (doseq [a (chk/paren-decl-attrs m)] (walk a))) ; queue 873: after a declarator's `(`
-    [(contains? names "weak") @alias]))
+  (let [as (chk/decl-attr-items m)]
+    [(boolean (some #(= "weak" (first %)) as))
+     (last (keep (fn [[n [a]]] (when (and (= "alias" n) (string? a)) a)) as))]))
 
 (defn- inline-only
   "The names of the functions of external linkage a unit defines that gcc emits no body of (queue 854's small round, F3), its file-scope
@@ -3538,7 +3527,7 @@
   definition every declaration of which is inline and none extern (C23 6.7.5); under gnu89 or the gnu_inline attribute an extern
   inline one, unless a declaration is inline and not extern. A definition without inline is always emitted."
   [ds std]
-  (let [by (group-by first (for [d ds :let [e (ex-res (second d)) m (meta (second d))]
+  (let [by (group-by first (for [d ds :let [e (ex-res (second d)) m (chk/decl-meta d)]
                                  :when (and (map? e) (= :fn (:kind e)) (= :x (:linkage e)))]
                              [(:name e) (= 'c/defn (first d)) (boolean (:inline m)) (boolean (:extern m)) (gnu-inline? m)]))]
     (set (for [[n rs] by
@@ -3550,12 +3539,7 @@
 (defn- attr-names
   "The names of the attributes of a declaration's metadata, __x__ as x (a name in an attribute's arguments is none)."
   [m]
-  (set (for [k [:c/attrs :c/after-attrs :c/decl-attrs :c/gnu-attrs :c/def-attrs :c/end-attrs :c/decl-end-attrs]
-             a (get m k)
-             x (if (and (seq? a) (#{"__attribute__" "__attribute"} (name (first a)))) (rest a) [a])
-             :let [n (if (coll? x) (first x) x)]
-             :when (symbol? n)]
-         (str/replace (name n) #"^__|__$" ""))))
+  (set (map first (chk/decl-attr-items m))))
 
 (defn- static-lazy
   "The keys (global-key's) of the static functions a unit defines that gcc -O0 emits only when something it keeps reaches them
@@ -3564,7 +3548,7 @@
   :240-275), and merge_decls, which takes inline from a declaration \"unless its definition was passed already\"
   (gcc/c/c-decl.cc:2975-3000). Every other static function is emitted, called or not."
   [ds]
-  (let [by (group-by first (for [d ds :let [e (ex-res (second d)) m (meta (second d))]
+  (let [by (group-by first (for [d ds :let [e (ex-res (second d)) m (chk/decl-meta d)]
                                  :when (and (map? e) (= :fn (:kind e)) (= :i (:linkage e)))]
                              [(global-key e) (= 'c/defn (first d)) (boolean (:inline m)) (attr-names m)]))]
     (set (for [[k rs] by
@@ -3887,7 +3871,7 @@
             fcands (binding [*u* u *cfg* ucfg]
                      (vec (for [d (decls)
                                 :let [e (ex-res (second d))
-                                      [weak alias] (decl-attrs (meta (second d)))]
+                                      [weak alias] (decl-attrs (chk/decl-meta d))]
                                 :when (and e (or (= 'c/defn (first d)) alias))]
                             (if alias
                               (let [te (ex-res-name u alias)
@@ -4190,7 +4174,7 @@
                 :when (and (seq? d) ('#{c/defn c/var c/declare} (first d)))]
           (binding [*u* u]
             (let [e (ex-res (second d))
-                  m (meta (second d))
+                  m (chk/decl-meta d)
                   [weak alias] (decl-attrs m)]
               (when (and e (or (= 'c/defn (first d)) alias))
                 (let [k (global-key e)

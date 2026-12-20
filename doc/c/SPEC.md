@@ -1025,7 +1025,10 @@ too (gimplify.cc:1863). A `for`'s own variable is left once, after the loop; a s
 handlers run (c-typeck.cc:13417); a handler runs before its scope's VLAs are released. None runs for a computed or a non-local
 goto (tree-eh.cc:626), `longjmp` or `exit`. The attribute is ignored, gcc's warning, on a static or file-scope variable, a
 parameter, a typedef and a field; of several on one variable the last applied is the handler, the declarator's before the
-specifiers'. No new node: eval and AOT run the same calls. A handler only the attribute names is a reference (arbace.c.musl's
+specifiers'. Like constructor, destructor, weak and alias, it may stand inside the declarator: GNU's syntax after a `*` next to the
+name, an array's or a function's declarator (`int *ATTR p`, `int *ATTR a[2]`, `void *ATTR f (void)`) or after a `(` is the
+declaration's (grokdeclarator, c/c-decl.cc:7235; 870's review, F1; arbace.c.check's `decl-attr-items`, the one reading of a
+declaration's attributes); `[[gnu::cleanup (f)]]` after the `*` is the type's, and ignored. No new node: eval and AOT run the same calls. A handler only the attribute names is a reference (arbace.c.musl's
 `refs`). Not ruled, read from gcc's source and owed to the oracle tier's run. A jump taken out of a statement expression runs
 the handlers at AOT; ci's eval drops the jump itself, cleanup or not, until queue 680's fix is merged: no fixture takes one,
 judge_test's `cleanup-before-a-jump-out-of-a-statement-expression` reads the nodes. test/c/run/cleanup-scope.c and

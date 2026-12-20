@@ -518,10 +518,36 @@
 ;; is neither: gcc 15.2 ignores it with a warning ("ignored for type 'int'"; main, off.c), clang packs the member.
 (def ^:private paren-type-attrs #{"aligned" "vector_size" "mode" "packed"})
 
+;; 870's review, F1: a GNU attribute after a declarator's `*` (:c/attrs on the pointer's form; `[[...]]` there is the type's alone) that
+;; only a declaration can have goes on to the declaration when the name, a function's or an array's declarator is next to the `*`:
+;; gcc 15.2's grokdeclarator gives it ATTR_FLAG_DECL_NEXT, FUNCTION_NEXT or ARRAY_NEXT, decl_attributes returns it and the
+;; declaration takes it (c/c-decl.cc:7235 and :7766, attribs.cc:777); with another `*` next it is dropped with a warning.
+(defn- star-decl-attrs
+  "The attribute forms after the `*`s of the type form `t`, next to the name, that are the declaration's, the outermost type's first."
+  [t]
+  (loop [t t next? true out ()]
+    (if-not (seq? t)
+      out
+      (case (first t)
+        array (recur (last t) true out)
+        fn (recur (if (> (count t) 2) (nth t 2) (:tag (meta (second t)))) true out)
+        (const volatile restrict atomic) (recur (last t) next? out)
+        * (let [as (seq (filter #(and (seq? %) (= '__attribute__ (first %))) (:c/attrs (meta t))))]
+            (if (and as (not next?)) out (recur (second t) false (concat as out))))
+        out))))
+
+(defn decl-meta
+  "A declaration form's name's metadata, a function's (c/defn, c/declare) with its result type's form, :c/ret-type."
+  [f]
+  (let [m (meta (second f)) r (when ('#{c/defn c/declare} (first f)) (:tag (meta (nth f 2 nil))))]
+    (if r (assoc m :c/ret-type r) m)))
+
 (defn paren-decl-attrs
-  "The attribute forms of a declared name's metadata `m` that stood after a `(` and are the declaration's."
+  "The attribute forms inside the declarator of a declared name's metadata `m` (decl-meta's) that are the declaration's: after a
+  `*`, then after a `(`."
   [m]
-  (concat (apply concat (:c/paren-attrs m))
+  (concat (star-decl-attrs (or (:c/ret-type m) (:tag m)))
+          (apply concat (:c/paren-attrs m))
           (loop [t (:tag m) out []]
             (let [out (into out (apply concat (when (instance? arbace.lang.IMeta t) (:c/paren-attrs (meta t)))))]
               (if (seq? t)
@@ -534,12 +560,23 @@
 (defn- attrs-of [m & ks]
   (mapcat #(if (= % :c/attrs)
              (concat (attr-items (:c/attrs m))
-                     (when (or (:c/paren-attrs m) (:tag m))
+                     (when (or (:c/paren-attrs m) (:tag m) (:c/ret-type m))
                        (remove (fn [a] (contains? paren-type-attrs (first a))) (attr-items (paren-decl-attrs m)))))
              (attr-items (get m %)))
           ks))
 
 (def ^:private all-attr-keys [:c/attrs :c/decl-attrs :c/after-attrs :c/list-attrs :c/decl-end-attrs :c/def-attrs :c/end-attrs :c/gnu-attrs])
+
+(defn decl-attr-items
+  "Every attribute of a declaration's metadata `m` (decl-meta's) wherever it stands, each [name args ...] (attr-items'): the one
+  reading of weak, alias, cleanup, constructor and the like for the builder and musl's index too."
+  [m]
+  (when m (apply attrs-of m all-attr-keys)))
+
+(defn cleanup-handlers
+  "The names of the functions the cleanup attributes of a declaration's metadata name."
+  [m]
+  (keep (fn [[n args]] (when (= "cleanup" n) (ident (first args)))) (decl-attr-items m)))
 
 (declare ex const-int check-type parse-type)
 
@@ -3769,7 +3806,7 @@
 
 (defn- check-defn [f]
   (let [[_ nm ps & body] f
-        m (meta nm)
+        m (decl-meta f)
         n (ident nm)
         kr (:c/kr (meta ps))
         _ (when (and kr (seq ps) (>= (std-num) 123))
@@ -3817,7 +3854,7 @@
 
 (defn- check-declare [f]
   (let [[_ nm ps] f
-        m (meta nm)
+        m (decl-meta f)
         n (ident nm)]
     (if (vector? ps)
       (let [t (parse-type (list 'fn ps (or (:tag (meta ps)) 'int)))
