@@ -18,8 +18,11 @@
   one. Every plain function that takes t lowers the C stack as ci.Enter does (spDown, CR4b-Q11 (a)), so every frame is at
   ci's address. A varargs definition (queue 803, CR4b-Q14) takes its arguments past its parameters as a Go ...ci.Arg and
   gives them to ci.Enter, whose frame holds them in its VA area as ci's call does; its callers call it through ci. An asm
-  statement of an empty template, the only one the builder takes, is nothing (CR4b-Q15). Machine: setjmp, goto into a block,
-  a case in a nested block, unraised forms, and what the raiser does not take yet (the reasons it records). ci's order of evaluation is kept: a call's arguments right to left
+  statement of an empty template, the only one the builder takes, is nothing (CR4b-Q15). An
+  aggregate of no Go struct read whole is its bytes, a Go array of them (queue 863, CR4b-Q23); a compound literal only read a
+  Go composite literal, else an object in the frame (CR4b-Q25); a GNU vector a Go array of its lanes, its operators loops
+  (CR4b-Q26). Machine: setjmp, goto into a block, a case in a nested block, unraised forms, a nested function, and what the
+  raiser does not take yet (the reasons it records). ci's order of evaluation is kept: a call's arguments right to left
   (CS31 (a)), a compound assignment's value before its place is read; Go's order is lexical elsewhere, as the node
   program's. Signed overflow wraps (Go's arithmetic); division by zero, the minimum by -1 and a float's conversion to an
   integer go through ci's functions (SDiv, UDiv, F2IConv), as the machine does; a float product added is rounded explicitly
@@ -56,7 +59,8 @@
 ;; outer Go loop's then); (test/core/kernel/cgo-goto-computed.c) label-code: a label's code one off;
 ;; (test/core/kernel/cgo-return-struct.c, queue 822's review) zero-ret: return; in a function of an integer returns 1;
 ;; raise-throw: a struct's zero return spelled (zero S), which repr/go's printer refuses (raise-fn's guard must leave that
-;; function machine by name, the rest raised).
+;; function machine by name, the rest raised). Queue 863's, each at its rule:
+;; opaque-store (cgo-agg-whole.c).
 (def ^:private fault (System/getenv "CGO_FAULT"))
 (defn- fault? [nm] (= fault nm))
 
@@ -234,7 +238,7 @@
                   sy))]
     {:e sym :g g :s [] :wc text}))
 
-(declare agg-named)
+(declare agg-named cmp-sym scaled)
 
 (defn- wide-in?
   "Whether Go type g holds a wide value (itself, an array's element, a Go struct's field): its Go zero holds nil Wides."
@@ -324,6 +328,7 @@
           :else (machine! "a conversion to " g)))
       (and (int-g? g) (float-g? from))
       (assoc v :e (list 'conv g (list 'ci/F2IConv (ci-names g) (if (= from 'float64) (:e v) (list 'conv 'float64 (:e v))))) :g g :fmul nil)
+      (not (and (or (int-g? g) (float-g? g)) (or (int-g? from) (float-g? from)))) (machine! "a conversion from " from " to " g)
       :else (assoc v :e (list 'conv g (:e v)) :g g :fmul nil))))
 
 (defn- cnd "v as a Go condition." [v]
@@ -436,7 +441,7 @@
                    :let [r (get recs k) nm (free! (go-name (or (:tag r) (str "anon" k))))]]
                [k {:name nm :load (free! (str nm "_load")) :store (free! (str nm "_store")) :tag (:tag r)}]))))
 
-(declare agg-info)
+(declare agg-info place-g)
 
 (defn- nbit-field?
   "Whether member m is a bit-field gcc gives a type of its own width: wider than int, of a 64-bit or 128-bit type (its
@@ -492,7 +497,7 @@
                (when-let [g (member-g (:of u))] (list 'array (:n u) g)))
       (:struct :union) (:name (agg-info u))
       (when (scalar? u)
-        (try (gtype u) (catch arbace.lang.ExceptionInfo e (if (:cgo/machine (ex-data e)) nil (throw e))))))))
+        (try (place-g u) (catch arbace.lang.ExceptionInfo e (if (:cgo/machine (ex-data e)) nil (throw e))))))))
 
 (defn- agg-info
   "A struct type's Go value: {:name :load :store :tag :fields [{:f FIELD :g G :m MEMBER}] :size :key}, nil when it has none."
@@ -526,13 +531,29 @@
 
 (defn- agg-g "A struct type's Go type, nil when it has no Go value." [t] (:name (agg-info t)))
 
+;; An aggregate of no Go struct or word (a union of mixed members, a struct holding one, an unnamed member, a flexible
+;; array): its objects stay in crt's memory (frame-only?) and are read and written by member there; read whole (assigned,
+;; passed, returned) its value is its bytes, a Go array of them, TAG_load and TAG_store copying them (queue 863, CR4b-Q23 (a)).
+;; Fault (test/core/kernel/cgo-agg-whole.c): opaque-store, a store leaves the last byte out.
+(defn- opaque-info
+  "An aggregate type's Go value as its bytes: {:name :load :store :tag :size :key :opaque true}, nil for a type of no fixed
+  size (or one with a Go struct or word: agg-info's)."
+  [t]
+  (when-let [k (rec-key t)]
+    (when-not (agg-info t)
+      (let [memo (:aggs *ctx*) r (get (:recs *ctx*) k) nm (get (:snames *ctx*) k)]
+        (when (and nm (:complete r) (not (:var-size r)) (integer? (:size r)))
+          (or (get @memo [:opaque k])
+              (let [info (assoc nm :size (:size r) :key k :opaque true)] (swap! memo assoc [:opaque k] info) info)))))))
+
 (defn- agg-named "The Go struct of Go type g." [g]
   (when (symbol? g) (some #(when (and % (= g (:name %))) %) (vals @(:aggs *ctx*)))))
 
 (defn- place-g
-  "A place's Go type: a scalar's or a Go struct's or union's; nil for another aggregate (read and written only in parts)."
+  "A place's Go type: a scalar's, a Go struct's or union's, or another struct's or union's bytes (opaque-info); nil for an
+  array (read and written only in parts)."
   [t]
-  (let [u (chk/unq t)] (cond (#{:struct :union} (:k u)) (agg-g u) (scalar? u) (gtype u) :else nil)))
+  (let [u (chk/unq t)] (cond (#{:struct :union} (:k u)) (or (agg-g u) (:name (opaque-info u))) (scalar? u) (gtype u) :else nil)))
 
 (defn- word-of "The unsigned Go type of n bytes." [n] (get '{1 uint8 2 uint16 4 uint32 8 uint64} (long n)))
 
@@ -559,7 +580,7 @@
 (defn- value-g
   "A value's Go type where an aggregate may be one: a scalar's or a Go struct's."
   [t]
-  (or (place-g t) (if (= :vector (:k (chk/unq t))) (gtype t) (machine! "a value of type " (pr-str (:k (chk/unq t)))))))
+  (or (place-g t) (machine! "a value of type " (pr-str (:k (chk/unq t))))))
 
 (defn- bit-unit
   "A bit-field member's storage unit, bit position, width and signedness, as the builder's member-place gives them."
@@ -610,10 +631,23 @@
 
 (defn- agg-forms
   "A Go struct's type and its TAG_load and TAG_store, each member at its offset (an array's elements by a loop)."
-  [{:keys [name load store fields tag union size]} taken]
+  [{:keys [name load store fields tag union size opaque]} taken]
   (let [pick (fn [s] (symbol (loop [s s] (if (contains? taken s) (recur (str s "_")) s))))
         a (pick "a") v (pick "v")]
-  (if union
+  (cond
+    opaque
+    (let [of (str "C's aggregate" (when tag (str " " tag)))]
+      [(list 'go/type name (str name " is " of ", the value of one read whole: its " size " bytes (its objects are in crt's memory).\n")
+             (list 'array size 'uint8))
+       (list 'go/func load (str load " reads " of " from crt's memory at a.\n")
+             (with-meta [(with-meta a {:tag 'int64})] {:tag name})
+             (list 'let [(with-meta v {:tag name}) (list 'zero name)]
+                   (list 'copy (list 'subslice v) (list '.R 'M (list 'conv 'uint64 a) size)) (list 'return v)))
+       (list 'go/func store (str store " writes " of " into crt's memory at a.\n")
+             [(with-meta a {:tag 'int64}) (with-meta v {:tag name})]
+             (list 'copy (list '.W 'M (list 'conv 'uint64 a) size)
+                   (if (fault? "opaque-store") (list 'subslice v 0 (max 0 (dec (long size)))) (list 'subslice v))))])
+    union
     (let [[lm] (loads union) [sm] (stores union)]
       [(list 'go/type name (str name " is C's union" (when tag (str " " tag)) ", its " size " bytes as one word (each member at its start,\nlittle-endian as crt's memory).\n")
              union)
@@ -621,6 +655,7 @@
              (with-meta [(with-meta a {:tag 'int64})] {:tag name}) (list 'return (list 'conv name (list (symbol (str "." lm)) 'M (list 'conv 'uint64 a)))))
        (list 'go/func store (str store " writes C's union" (when tag (str " " tag)) " into crt's memory at a.\n")
              [(with-meta a {:tag 'int64}) (with-meta v {:tag name})] (list (symbol (str "." sm)) 'M (list 'conv 'uint64 a) (list 'conv union v)))])
+    :else
   (let [walk (fn walk [lv t bits at d rd?]
                (let [u (chk/unq t)]
                  (if (= :array (:k u))
@@ -808,6 +843,8 @@
                 :else (list (arith-op h g) x y))]
         (merge {:e e :g g :s s :fmul (and (float-g? g) (= h '*))} fl)))))
 
+;; GNU vectors' operators (CR4b-Q26 (a)), as the builder's vec-binary, vec-unary, vec-shuffle and its conversions
+
 (defn- cmp-sym [h] (case h < '< > '> <= '<= >= '>= == '== != '!= (machine! "no comparison " h)))
 (defn- wide-cmp "crt's CmpOp name of comparison h (cf2g's wcmp: a NaN unordered)." [h]
   (case h < "lt" > "gt" <= "le" >= "ge" == "eq" != "ne" (machine! "no comparison " h)))
@@ -860,7 +897,7 @@
         (wide-const (gtype ct) v (cs/undatum (:ld (:c.res a))))
         (lit-of a)))))
 
-(declare scratch! ci-agg-arg frame-addr)
+(declare scratch! read-place agg-align ci-agg-arg frame-addr)
 
 (defn- call-value
   "A direct call of function name with argument values args (each already its parameter's type, or promoted): ci's order, the
@@ -873,7 +910,7 @@
         _ (when name (swap! *f* update :calls conj name))
         ;; through ci, a Go struct crosses as bytes in crt's memory (ci-agg-arg)
         args (if plain? args (mapv ci-agg-arg args))
-        sret (when (and (not plain?) (agg-named ret-g)) (scratch! (:size (agg-named ret-g)) 16))
+        sret (when (and (not plain?) (agg-named ret-g)) (scratch! (:size (agg-named ret-g)) (agg-align (agg-named ret-g))))
         ;; a call through a pointer: the callee after the arguments
         args (if callee (conj (vec args) callee) args)
         ;; right to left: the last argument evaluated first
@@ -965,9 +1002,14 @@
       (conj (vec (:s v))
             (if (and (seq? e) (symbol? (first e))
                      (not (#{'+ '- '* '/ '% '<< '>> 'bit-and 'bit-or 'bit-xor 'bit-not '== '!= '< '> '<= '>= 'and 'or 'not 'b2i
-                             'aget 'ci/SDiv 'ci/UDiv 'ci/SRem 'ci/URem 'ci/F2IConv} (first e))))
+                             'aget 'lit 'ci/SDiv 'ci/UDiv 'ci/SRem 'ci/URem 'ci/F2IConv} (first e))))
               e
               (list 'set! '_ (:e v)))))))
+
+(defn- evaluated-stmts "Value v's statements, and its expression evaluated into _ when it is more than a constant." [v]
+  (cond (or (nil? (:e v)) (go-const? v) (number? (:e v))) (vec (:s v))
+        (:call? v) (expr-stmt v)
+        :else (conj (vec (:s v)) (list 'set! '_ (:e v)))))
 
 (defn- terminating?
   "Whether Go's spec calls the statement list's last statement terminating."
@@ -1217,7 +1259,7 @@
   "A core.builtin's value, as the builder lowers the builtin; machine for one the plain tier does not take."
   [a ct vs]
   (let [nm (or (builtin-name a) (machine! "a builtin of no name"))
-        g (when (and ct (not= :void (:k (chk/unq ct)))) (gtype ct))]
+        g (when (and ct (not= :void (:k (chk/unq ct)))) (place-g ct))]
     (cond
       ;; queue 803: va_start stores the frame's VA area into the va_list (the builder's vastart; its arguments past the
       ;; second evaluated first), va_end evaluates its operand's place
@@ -1264,6 +1306,26 @@
           (let [b (bind x)]
             (merge (merge-flags vs) (assoc b :s (vec (concat (:s b) (mapcat expr-stmt more))))))))
       :else (machine! "a builtin " nm))))
+
+(defn- member-of-value
+  "Member result m, of type ct, of an aggregate value v (a call's result, f().x; queue 863): a Go struct's field; else the
+  value stored in the frame (scratch!) and the member read there (an array's left there as its place, decayed)."
+  [v m ct]
+  (let [info (agg-named (:g v)) mm (:member m)
+        f (when-not (or (:opaque info) (:union info)) (some #(when (= (:name (:m %)) (:name mm)) %) (:fields info)))]
+    (if (and f (not= :array (:k (chk/unq ct))))
+      (assoc v :e (list (symbol (str ".-" (:f f))) (:e v)) :g (:g f) :raw-call nil :ct ct)
+      (let [scr (:scratch @*f*)
+            o (scratch! (:size info) (agg-align info))
+            [s [e]] (seqv [v])
+            p {:place :mem :addr (merge (merge-flags [v]) {:e (frame-addr o) :g 'int64 :memw? true :reads #{'base}
+                                                           :s (conj (vec s) (mem-write (:g v) nil (frame-addr o) e))})}
+            q (member-place p m ct)]
+        ;; a member read at once, its copy's room free again; an array's elements are read later, by its address
+        (if (= :array (:k (chk/unq ct))) q (let [r (bind (place-read q))] (swap! *f* assoc :scratch scr) r))))))
+
+(defn- fn-addr "A function's address: ci's code address of its id." [p]
+  (lit-val (+ 4194304 (* 16 (long (or (get (:fn-ids *ctx*) (:fn p)) (machine! "a function of no id"))))) 'int64))
 
 (declare op-value*)
 (defn- op-value
@@ -1342,8 +1404,12 @@
                               :mem (let [a (:addr p)] (conj (vec (:s a)) (list 'ci/VaArgAt 'M (:e a) size)))
                               [(place-write p (list '+ (:e (place-read p)) (bit-and-not (+ (long size) 7) 7)))])})))
       place.arrow (member-place {:place :mem :addr (first vs)} (:c.res a) ct)
-      place.member (member-place (first vs) (:c.res a) ct)
+      place.member (if (and (nil? (:place (first vs))) (agg-named (:g (first vs))))
+                     (member-of-value (first vs) (:c.res a) ct)
+                     (member-place (first vs) (:c.res a) ct))
       place.index (let [[x i] vs
+                        ;; an array member of a value (f().s[i]) stands in the frame, not decayed in the unit
+                        x (if (and (= :mem (:place x)) (= :array (:k (chk/unq (:ct x))))) (assoc (:addr x) :g 'int64) x)
                         ct (or ct (when-let [p (:arrplace x)] (:of (chk/unq (:ct p)))) (:to (ctype (:ct x))) (machine! "an element of no type"))]
                     (if-let [p (:arrplace x)]
                       (let [iv (conv i (if (int-g? (:g i)) (:g i) 'int64))
@@ -1422,8 +1488,7 @@
       flat.decay (let [p (first vs)]
                    (cond
                      (:string p) {:e (list 'aget 'G (:string p)) :g 'int64 :s []}
-                     (:fn p) (let [id (or (get (:fn-ids *ctx*) (:fn p)) (machine! "a function of no id"))]
-                               (lit-val (+ 4194304 (* 16 id)) 'int64))
+                     (:fn p) (fn-addr p)
                      (= :mem (:place p)) (assoc (:addr p) :g 'int64)
                      (:no-static p) {:e (list ::no-static) :g 'int64 :s []}
                      (#{:garr :gelem :gv} (:place p)) {:arrplace p}
@@ -1546,8 +1611,8 @@
                     :s (into (vec (:s b)) (for [rv rvs] (list 'when (if andp t (list 'not t)) (apply list 'do (nest (conj (vec (:s rv)) (list 'set! t (cnd rv))))))))}))))
       scf.if
       (if-let [[k] (const-branch (first vs) (first (regions op)) (second (regions op)))]
-        (let [[a] (value-region k)] (conv a (gtype ct)))
-      (let [c (first vs) [r1 r2] (regions op) g (gtype ct)
+        (let [[a] (value-region k)] (conv a (value-g ct)))
+      (let [c (first vs) [r1 r2] (regions op) g (value-g ct)
             [a1] (value-region r1) [a2] (value-region r2)
             a1 (conv a1 g) a2 (conv a2 g)
             t (with-meta (tmp!) {::tmp true})]
@@ -1569,7 +1634,7 @@
             ;; a part before the last computed for its effects (a void one yields nothing: (void)y, 1)
             effs (mapcat effect-region (butlast rs))
             [lv ls] (value-region (last rs))]
-        (assoc lv :s (vec (concat effs ls (:s lv)))))
+        (assoc lv ::pre true :s (vec (concat effs ls (:s lv)))))
       ;; GNU's statement expression: its block's statements, then its last expression statement's value (a void one: the
       ;; statements alone). A jump out of it (or a label in it) stays machine: Go would leave the enclosing expression half done.
       scf.stmt-expr
@@ -1587,7 +1652,7 @@
         (if (= :void (:k (chk/unq ct)))
           {:e nil :g nil :void true :s st :mem? true :memw? true :call? false}
           (let [v (or (and r (.get vals r)) (machine! "a statement expression of no value"))]
-            (assoc v :s (vec (concat st (:s v)))))))
+            (assoc v ::pre true :s (vec (concat st (:s v)))))))
       (machine! "an operation " nm))))
 
 (defn- uses-of
@@ -1605,7 +1670,7 @@
           stmts (block-stmts (butlast ops) vals (uses-of ops))
           v (.get vals (first (op-args y)))]
       (when-not v (machine! "a yield of no value"))
-      [(assoc v :s (vec (concat stmts (:s v)))) []])))
+      [(cond-> (assoc v :s (vec (concat stmts (:s v)))) (seq stmts) (assoc ::pre true)) []])))
 
 ;; Where the value is not wanted, the yield is not counted as its use: the operation it names is computed as a statement (a
 ;; post-increment's old value never bound, which Go refuses as declared and not used; a call as Go's expression statement).
@@ -1626,7 +1691,7 @@
                ;; a wide element's zero is spelled out where Go would zero it (zero-of, init-expr's padding; CR4b-LD5)
                (list 'array (:n u) e))
       (:struct :union) (or (agg-g u) (machine! "an aggregate of no Go value"))
-      (if (or (scalar? u) (= :vector (:k u))) (gtype u) (machine! "a value of type " (pr-str (:k u)))))))
+      (if (scalar? u) (place-g u) (machine! "a value of type " (pr-str (:k u)))))))
 
 (defn- init-expr
   "An initializer value v as type t's Go expression: [stmts expr]; an init-list for an array or a struct a composite literal
@@ -1690,7 +1755,7 @@
 (defn- frame-place [off t]
   {:place :mem :addr {:e (frame-addr off) :g 'int64 :s [] :reads #{'base}} :ct t :g (place-g t)})
 
-(declare declare-go-local)
+(declare declare-go-local frame-only?)
 
 (defn- frame-init
   "An object in the C frame initialized from a list: its bytes zero (C's initialization of the whole object, the builder's
@@ -1764,7 +1829,8 @@
         ct (:c.type a)
         static? (:static (:m (:c.res a)))
         off (when-not static? (get (:frame @*f*) pv))]
-    (if off
+    (cond
+      off
       (let [p (frame-place off ct)]
         (swap! *f* update :vars assoc pv p)
         (when-let [nm (:name (:c.res a))] (swap! *f* assoc-in [:cenv nm] p))
@@ -1772,7 +1838,7 @@
               (:init-list init) (frame-init p init)
               (:g p) (let [v (rounded (conv init (:g p))) [s [e]] (seqv [v])] (conj (vec s) (place-write p e)))
               :else (machine! "a frame aggregate initialized from a value")))
-      (declare-go-local op init))))
+      :else (declare-go-local op init))))
 
 (defn- declare-go-local [op init]
   (let [a (attrs op) pv (first (op-res op))
@@ -2026,6 +2092,7 @@
   (let [out (ArrayList.)
         ops (vec ops)
         env0 (:cenv @*f*) ; the names in scope (a VLA's size names one): the block's own end with it
+        scr0 (:scratch @*f*) ; the statement around's, kept
         _ (swap! *f* update :bdepth (fnil inc 0))]
     (doseq [[i op] (map-indexed vector ops)]
       (let [nm (op-nm op)
@@ -2054,7 +2121,9 @@
             (.put vals r v)
             (.put ^HashMap (:last-vals @*f*) r v))
           r (let [v (op-value op vs)] (doseq [s (unused-stmts v)] (.add out s)))
-          :else (doseq [s (stmt-of op vs vals)] (.add out s)))))
+          :else (doseq [s (stmt-of op vs vals)] (.add out s)))
+        ;; a C statement ended (no value waits for its use): what crossed into ci in it is copied or read
+        (when (zero? (.size vals)) (swap! *f* assoc :scratch scr0))))
     (swap! *f* assoc :cenv env0)
     (swap! *f* update :bdepth dec)
     (vec out)))
@@ -2137,7 +2206,9 @@
 (defn- scratch!
   "size bytes of the function's frame that no object of its C frame holds (the builder's temporaries' and its Go values'
   places, which the plain function leaves unused): their offset, for a Go struct crossing into ci (an argument's bytes, a
-  result's place). The function then has a base (its C frame's, or spDown's) and takes t."
+  result's place), until its C statement ends (block-stmts frees them: the callee copied the one, the caller read the
+  other). The function then has a base (its C frame's, or
+  spDown's) and takes t."
   [size align]
   (let [f @*f* fs (:fsize f)
         _ (when-not fs (machine! "an aggregate crossing into ci in a frame of no size"))
@@ -2149,16 +2220,28 @@
     (swap! *f* #(-> % (update :scratch (fnil conj []) [o size]) (assoc :needs-base true :uses-t true)))
     o))
 
+(defn- read-place
+  "The place value v was read from (flat.load's ::place), nil when statements were put before the value since (a comma's, a
+  statement expression's: ::pre) or it was read from none."
+  [v]
+  (when-not (::pre v) (::place v)))
+
+(defn- agg-align "An aggregate's Go value's alignment in crt's memory: its tag's, a vector's its size." ^long [info]
+  (or (:align (get (:recs *ctx*) (:key info))) 16))
+
 (defn- ci-agg-arg
   "An argument v of a call through ci: a Go struct stored into the frame (scratch!), the value its address and size (ci.Arg
-  K m: the callee copies the bytes, as the builder passes an aggregate); another value itself."
+  K m: the callee copies the bytes, as the builder passes an aggregate); one read from crt's memory its address there, as the
+  builder passes it (queue 863); another value itself."
   [v]
   (if-let [info (agg-named (:g v))]
-    (let [o (scratch! (:size info) 16)
+    (if (= :mem (:place (read-place v)))
+      (assoc (:addr (read-place v)) :g 'int64 :agg-size (:size info) :mem? true)
+    (let [o (scratch! (:size info) (agg-align info))
           [s [e]] (seqv [v])]
       (merge (merge-flags [v])
              {:e (frame-addr o) :g 'int64 :agg-size (:size info) :memw? true :reads (conj (set (:reads v)) 'base)
-              :s (conj (vec s) (mem-write (:g v) nil (frame-addr o) e))}))
+              :s (conj (vec s) (mem-write (:g v) nil (frame-addr o) e))})))
     v))
 
 (defn- zero-val
@@ -2816,8 +2899,11 @@
                                   (mapcat #(:globals (r %)) (filter plain names))))
         ;; the Go structs the plain functions use, each with its TAG_load and TAG_store
         forms (binding [*ctx* ctx]
-                (let [taken (set (for [x (vals (:snames ctx)) k [:name :load :store]] (str (k x))))]
-                  (into forms (mapcat #(agg-forms % taken) (sort-by :key (filter some? (vals @(:aggs ctx))))))))
+                (let [taken (set (for [x (vals (:snames ctx)) k [:name :load :store]] (str (k x))))
+                      ;; a type held as its bytes is printed when a function reads or writes one whole
+                      own? (fn [x] (or (not (:opaque x)) (some #(uses-sym? (filter (fn [f] (and (seq? f) (= 'go/func (first f)))) forms) %)
+                                                               [(:name x) (:load x) (:store x)])))]
+                  (into forms (mapcat #(agg-forms % taken) (sort-by (comp str :key) (filter own? (filter some? (vals @(:aggs ctx)))))))))
         used (fn [s] (uses-sym? (filter #(and (seq? %) (= 'go/func (first %))) forms) s))
         crung (into {} (for [f (:functions (census/census unit))] [(:name f) (:rung f)]))
         forms (into forms (filter #(used (second %)) helpers))
