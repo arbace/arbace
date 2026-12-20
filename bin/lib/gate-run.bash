@@ -530,7 +530,9 @@ judge_note() {
   local src; src=$(fail_source "$n")
   for p in $(awk -F'\t' '$1 == "producer" {print $2}' "$j"); do
     [ -f "$logs/rotation/$p.rot" ] || continue
-    sed -nE "s"$'\001'"$re"$'\001'"$as"$'\001''p' "$src" | grep -qFxf "$logs/rotation/$p.list" || continue
+    # (a process substitution, not `sed | grep -q`: grep's early exit broke the pipe under pipefail when sed wrote more than one
+    # buffer of ids, and `|| continue` then passed over a failed id of the list)
+    grep -qFxf "$logs/rotation/$p.list" < <(sed -nE "s"$'\001'"$re"$'\001'"$as"$'\001''p' "$src") || continue
     rotation_note "$p" fail "$src" "$re" "$as"
     echo "   $n: failed ids of $p's list noted as its failure (judge_note)" >> "$logs/$n.log"
   done
