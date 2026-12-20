@@ -465,6 +465,21 @@
                  (show (verdict 1000 (refs n))))))
       (let [v (verdict 1000 (chain 100000))]
         (check (chain? v 1000) "an alias chain of 100,001 links refused by name under the default bound" (show v))))
+    ;; after-tag 194: names/canon's expansion made once a state (lex/alias-memo): `!tN = tuple<!tN-1, !tN-1>` 22 times
+    ;; (4 million leaves expanded, about 100 s at 2b57210ca) read in seconds; a memo's hit charged its height, so that an
+    ;; expansion read again deeper is refused where one made again would be
+    (let [dbl (fn [n] (str "!t0 = i32\n" (apply str (for [i (range 1 (inc n))] (str "!t" i " = tuple<!t" (dec i) ", !t" (dec i) ">\n")))
+                           "func.func @f(%a: !t" n ") {\n  \"a.b\"(%a) : (tuple<!t" (dec n) ", !t" (dec n) ">) -> ()\n  return\n}\n"))
+          t0 (System/nanoTime) v (verdict 1000 (dbl 22)) ms (quot (- (System/nanoTime) t0) 1000000)]
+      (check (and (= :read (first v)) (< ms 10000)) (str "an alias doubling its predecessor 22 times read in under 10 s (" ms " ms)") (show v)))
+    (let [wraps (fn [n] (str "!t0 = i32\n" (apply str (for [i (range n)] (str "!t" (inc i) " = tuple<!t" i ">\n")))))
+          deep (fn [m n] (str (rep "tuple<" m) "!t" n (rep ">" m)))
+          one (str (wraps 990) "!f = () -> !t990\n\"a.b\"() : !f\n")
+          two (str (wraps 990) "!f = () -> !t990\n!g = () -> " (deep 20 990) "\n\"a.b\"() : !f\n\"a.b\"() : !g\n")
+          v2 (verdict 1000 two)]
+      (check (= :read (first (verdict 1000 one))) "an alias chain of 990 wraps expanded once read")
+      (check (and (= :refused (first v2)) (= :nest (:mlir/refused (second v2))))
+             "the same expansion met again 20 levels deeper, from the memo, refused by name" (show v2)))
     ;; after-tag 193: one resolver on every path (lex/alias-end), the walks of a section's forms with it
     (register-tail!)
     (doseq [[k row] (sort-by key alias-paths)]

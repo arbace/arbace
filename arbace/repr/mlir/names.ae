@@ -64,16 +64,31 @@
 
 (declare canon*)
 
-(defn- canon-part "canon of a list's element: a vector or a map there opens no level of its own." [st x]
-  (cond (vector? x) (mapv #(canon* st %) x)
-        (map? x) (into {} (map (fn [[k v]] [k (canon* st v)])) x)
-        :else (canon* st x)))
+;; after-tag 194: an alias's expansion made once a parser state, [form height] (the levels below it), kept in the state
+;; (lex/alias-memo): `!tN = tuple<!tN-1, !tN-1>` doubled the expansion with each alias, exponential in about 30 lines of
+;; text. The expansions share their parts (so that comparing two is quick too); a hit charges its height, so that an
+;; expansion read from the memo is refused past the bound where one made again would be.
+(defn- canon-part "canon of a list's element: a vector or a map there opens no level of its own. [form height]." [st memo x]
+  (cond (vector? x) (let [rs (mapv #(canon* st memo %) x)] [(mapv first rs) (long (reduce max 0 (map second rs)))])
+        (map? x) (let [rs (map (fn [[k v]] [k (canon* st memo v)]) x)]
+                   [(into {} (map (fn [[k [f]]] [k f])) rs) (long (reduce max 0 (map (fn [[_ [_ h]]] h) rs)))])
+        :else (canon* st memo x)))
 
-(defn- canon* [st x]
-  (let [x (l/resolve-alias st x)]
-    (cond (seq? x) (l/charged st 1 (unique-form (apply list (mapv #(canon-part st %) x))))
-          (or (vector? x) (map? x)) (l/charged st 1 (canon-part st x))
-          :else x)))
+(defn- canon* "[form height]" [st ^java.util.Map memo x]
+  (if (and (seq? x) (contains? '#{type-alias attr-alias} (first x)))
+    (let [k [(first x) (second x)]]
+      (if-let [[_ h :as e] (.get memo k)]
+        (let [d (+ (long (or (aget ^objects st 15) 0)) (long h))]
+          (when (> d (long l/*max-nest*)) (l/refuse-nest! st d (l/tstart st)))
+          e)
+        (let [v (l/resolve-alias st x)]
+          (if (and (seq? v) (contains? '#{type-alias attr-alias} (first v)))
+            [v 0]   ;; an alias with no value: as it is, not kept
+            (let [e (canon* st memo v)] (.put memo k e) e)))))
+    (cond (seq? x) (l/charged st 1 (let [rs (mapv #(canon-part st memo %) x)]
+                                     [(unique-form (apply list (map first rs))) (inc (long (reduce max 0 (map second rs))))]))
+          (or (vector? x) (map? x)) (l/charged st 1 (let [[f h] (canon-part st memo x)] [f (inc (long h))]))
+          :else [x 0])))
 
 (defn canon
   "A type (or attribute) form with every alias of the parser state `st` replaced by its value, throughout, and the spellings
@@ -89,11 +104,12 @@
   reads where an alias of it stands is not refused for the alias. An alias whose value is another alias is followed in a
   loop (lex/resolve-alias), no level. Either refusal stands where the text uses the alias."
   [st x]
-  (if (and (seq? x) (contains? '#{type-alias attr-alias} (first x)))
-    (try (canon* st x)
-         (catch arbace.lang.ExceptionInfo e
-           (if (= :nest (:mlir/refused (ex-data e))) (l/refuse-nest! st (long (:depth (ex-data e))) (l/alias-at st x)) (throw e))))
-    (canon* st x)))
+  (let [memo (l/alias-memo st)]
+    (if (and (seq? x) (contains? '#{type-alias attr-alias} (first x)))
+      (try (first (canon* st memo x))
+           (catch arbace.lang.ExceptionInfo e
+             (if (= :nest (:mlir/refused (ex-data e))) (l/refuse-nest! st (long (:depth (ex-data e))) (l/alias-at st x)) (throw e))))
+      (first (canon* st memo x)))))
 
 (defn- type-text ^String [t] (try (pr/type-str t) (catch Exception _ (pr-str t))))
 
