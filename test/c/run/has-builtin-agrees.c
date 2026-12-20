@@ -6,8 +6,7 @@
    __builtin_extract_return_addr and __builtin_frob_return_addr (the address unchanged on x86-64), __builtin_ia32_pause
    (no effect on the program's state), __builtin_LINE (the call's line), __builtin__Exit (musl's _Exit);
    __builtin_complex (unguarded: gcc's keyword, which __has_builtin answers 0 for); __builtin_return too (the value
-   __builtin_apply's block holds; not here: gnu23's __builtin_apply takes a void (*)(...), which ci's __builtin_apply
-   does not build, SPEC §14). The names ci refuses answer 0 and take the fallback: one gcc has no builtin of
+   __builtin_apply's block holds: builtin-return.c). The names ci refuses answer 0 and take the fallback: one gcc has no builtin of
    (__builtin_frobnicate), and builtins ci has no implementation of (__builtin_roundeven: musl 1.2.6 has no roundeven;
    __builtin___memcpy_chk: musl has no __memcpy_chk), which gcc answers 1 for (has.tsv holds only the names the corpora
    probe, 0 for the rest): their fallbacks compute what the builtin does, so gcc's output is ci's. Not here:
