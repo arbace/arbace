@@ -2312,6 +2312,35 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   --crate-type bin -C panic=abort --emit=metadata -o /dev/null FILE` over u01-u27 (E the probe's `// rf: edition`, else 2024),
   E0133 exactly where the front refuses and at its place (u13's 9:14 among them), u15 a warning only, u26 clean; the same with
   `-D unsafe_op_in_unsafe_fn` over h1-h3, h1 and h3 refused, h2 clean.
+- **The types check** (queue 875, after-tag 225). rust-front's typeck infers and never refuses: a coercion that fails leaves
+  the expression its own type, and the program is built and run. rustc refused 6 of c2r-sample's 74 printed programs (E0308)
+  that every Arbace judge had passed. arbace.rust.front.types is Arbace's own pass, no port, over the THIR the unsafety
+  check reads: typeck's types, its coercions nodes of their own, compared where Rust wants them equal. **Its sites and
+  rustc's codes:** E0308 for an argument, a `let`'s initializer, an assignment, a built-in operator's two sides (a compound
+  assignment's too), a `return`, a body's, a block's, a constant's and a static's value, a condition, an `if`'s and a
+  `match`'s arms, an expression statement without `;`, a struct's field, an array's element, a literal pattern; E0061 (E0060
+  for a C-variadic) a call's number of arguments; E0063 a missing field; E0069 a bare `return`; E0317 an `if` without
+  `else`; E0277 an operator between two scalars that no impl gives, an index that is no usize; E0369 and E0600 an operator
+  its operand does not have; E0618 a scalar called; E0054, E0604, E0605 and E0606 a cast Rust has not. The refusal carries
+  the code, the site, the two types and the place. **Where it stays silent** (a miss is better than a false refusal): a type
+  typeck left open or does not resolve (an inference variable, a projection, an opaque type, a generic parameter, the
+  unknown type), a closure's, a function item's or a trait object's type; two different types named by another crate's path
+  (a re-export); an array length that is no number; a value of type `!` anywhere; every coercion typeck applied (a reborrow,
+  `&mut T` to `*mut T`, `*mut T` to `*const T`, a function item to a function pointer, unsizing: the coerced type is the one
+  compared), and a `*mut` right side of a `*const` comparison; a `break`'s or a `yield`'s value, a coroutine's and an inline
+  const's, a closure call's arguments, patterns other than literals and ranges against a scalar, an enum's and a std type's
+  fields, operators on references, a function pointer's ABI and safety, a C-variadic's further arguments (E0617's, G15), and
+  the casts not listed. Lifetimes, mutability and moves are the borrow checker's (E0381 below). **Where it runs:** off by
+  default; RF_CHECK_TYPES=1 turns it on in a run with no record, c2r's judge alone (c2r_batch), whose verdict is `types`
+  (`run=types`, the class `c2r-types`, a failure); RF_TYPES_REPORT=FILE writes each finding as a line (UNIT, FILE:L:C, CODE,
+  the words), in every run and over the library's bodies too, and refuses nothing: over code rustc accepts each line is a
+  false one. **Controls** (c2r_types_controls): probes t01-t35, one wrong program a site, its refusal held to the code, the
+  site's words and the two types, so a site unchecked or checked by another fails; t00, the silent places together, ready;
+  the report switch over t03, one line and nothing refused; and c2r's faults handler-abort and handler-const, the two texts
+  rustc refused (c2r-abort-plain.c, c2r-tu-panic.c). **As measured** (the VM, 2026-12-20): c2r-sample's 74 printed programs
+  ready with it on, the p, q, r, s, u and h probes as without it, the six programs rustc refused and nine written for the
+  task each refused with the code expected; core-essential's 567 bodies, 0 lines reported (34 lines over core::bool's five
+  bodies with every comparison made false, so the bodies are reached).
 - **E0381, open** (after-tag 63; 818's review L2 and M1): the same class of judge gap. rust-front has no borrow checker
   (§15.2, RFS5 (a)), so a read or drop of a possibly-uninitialized place, which rustc's borrowck refuses (E0381), runs. Not
   queue 827's: its fix is a MIR-level initialization check (rustc_borrowck's MaybeUninitializedPlaces), not THIR's.
@@ -2320,7 +2349,8 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
 1. the structured unit raised and its judges (§11.5) pass;
 2. c2r's Rust forms printed by repr/rust's printer, read back, printed again: the same bytes;
 3. **rust-front's front** accepts the text: expanded, resolved, lowered, collected, typechecked, its unsafety checked (E0133,
-   unsafe_op_in_unsafe_fn denied: queue 827's verdict `unsafety`) and built to MIR with no error
+   unsafe_op_in_unsafe_fn denied: queue 827's verdict `unsafety`), its types compared (E0308 and its kin: queue 875's verdict
+   `types`) and built to MIR with no error
    (goi's checker's counterpart in CR4b; there is no borrow checker, §15.2), and each `#[repr(C)]` type's layout by rust-front's
    mono equal to the unit's `type.layout`;
 4. **run by rust-front's route** with no record, std-linked, overflow checks on (build-run's `:overflow-checks`), panic abort, the

@@ -31,7 +31,7 @@
     (build-body DEF OPTS)    within collect/with-crate: a body map of MIR forms (:name :kind :args :ret :locals :scopes
                              :debug :blocks); OPTS {:overflow-checks bool :edition N}"
   (:require [arbace.rust.front.collect :as c] [arbace.rust.front.typeck :as tc] [arbace.rust.front.mir :as mir] [arbace.string :as str]
-            [arbace.rust.front.unsafety :as unsafety]))
+            [arbace.rust.front.types :as types] [arbace.rust.front.unsafety :as unsafety]))
 
 (set! *warn-on-reflection* true)
 
@@ -1096,7 +1096,8 @@
    :stmts (vec (keep-indexed
                 (fn [i s]
                   (case (:kind s)
-                    (:semi :expr) {:k :expr :scope [(:hir-id s) :node] :expr (mirror-expr (:expr s))}
+                    ;; (:unit, queue 875: an expression statement without `;`, whose value must be `()`)
+                    (:semi :expr) (cond-> {:k :expr :scope [(:hir-id s) :node] :expr (mirror-expr (:expr s))} (= :expr (:kind s)) (assoc :unit true))
                     :let (let [init (some-> (:init s) mirror-expr)
                                pat (lower-pattern (:pat s))
                                els (some-> (:els s) mirror-block)]
@@ -1209,14 +1210,16 @@
                      ;; const_to_pat: a `&str` constant a dereference of a `str` one (the comparison's operand the reference)
                      (if (= :ref (first ty))
                        {:k :deref :ty ty :sub {:k :constant :ty (nth ty 3) :value (assoc c 2 ty)}}
-                       {:k :constant :ty ty :value c}))))
+                       ;; (queue 875: the literal's own type beside, as metadata: the types check compares it, the node is as it was)
+                       (with-meta {:k :constant :ty ty :value c} {:lit-tys [(:ty (r-of x))]})))))
           :range (let [lo (if (:lo p) (pat-expr-const (:lo p) ty) :neg-inf)
                        hi (if (:hi p) (pat-expr-const (:hi p) ty) :pos-inf)
                        end (if (:incl p) :incl :excl)]
                    ;; lower_pattern_range: `a..=a` the constant a
                    (if (and (= :incl end) (vector? lo) (vector? hi) (= (const-num lo) (const-num hi)))
                      {:k :constant :ty ty :value lo}
-                     {:k :range :ty ty :range {:lo lo :hi hi :end end :ty ty}}))
+                     (with-meta {:k :range :ty ty :range {:lo lo :hi hi :end end :ty ty}}
+                                {:lit-tys (mapv (fn [e] (:ty (r-of e))) (filter some? [(:lo p) (:hi p)]))})))
           :tuple {:k :leaf :ty ty :subpatterns (tuple-subpats (:pats p) (count (second ty)))}
           (:tuple-struct :struct :path)
           (if-let [v (:const-value r)]
@@ -4033,6 +4036,31 @@
         (let [what (str "E0133: " (:words o) " --> " (span-at (:span o)) (when (:lint o) (str " (" (:lint o) " denied)")))]
           (throw (ex-info what {:what what :refused :e0133 :ops (count (filter #(= :error (:level %)) ops))})))))))
 
+(def ^:private check-types?
+  "Queue 875: RF_CHECK_TYPES=1 (c2r's judge): the types check (arbace.rust.front.types) on, in runs with no record"
+  (= "1" (System/getenv "RF_CHECK_TYPES")))
+
+(def ^:private types-report
+  "RF_TYPES_REPORT=FILE: every mismatch the types check finds, a line each (UNIT or -, FILE:L:C, CODE, the words,
+  tab-separated), in every run and every body, the library's too, nothing refused: over code rustc accepts each line is a
+  fault of the check or of typeck"
+  (not-empty (System/getenv "RF_TYPES_REPORT")))
+
+(defn- check-types!
+  "Queue 875: THIR's (a body's, its value of type RET) first type mismatch refuses the body with rustc's code and its place,
+  {:refused :eNNNN}, which build-run raises to the program's refusal (check-types?, within a run with no record); with
+  RF_TYPES_REPORT each is reported (types-report) and none refuses"
+  [thir ret]
+  (when (or types-report (and check-types? *refuse-unresolved*))
+    (let [ms (types/check thir ret)]
+      (if types-report
+        (when (seq ms)
+          (locking types-report
+            (spit types-report (apply str (for [m ms] (str (or *unsafety-unit* "-") "\t" (span-at (:span m)) "\t" (:code m) "\t" (:words m) "\n"))) :append true)))
+        (when-let [m (first ms)]
+          (let [what (str (:code m) ": " (:words m) " --> " (span-at (:span m)))]
+            (throw (ex-info what {:what what :refused (keyword (str/lower-case (:code m)))}))))))))
+
 (defn build-const
   "construct_const: a constant's or a static's body (its initializer into the return place), its temporaries without a
   scope (the region tree's var_parent none: they live as long as the value)"
@@ -4070,6 +4098,7 @@
                                                                                ;; overflow (BodyOwnerKind::Const)
                                                                                (= kind :const)))})]
           (let [tx (mirror-expr x)]
+            (check-types! tx t)
             (when-not (unsafety/fault? "const-init") (check-unsafety! tx [] :safe))   ; (queue 827: a const's or static's initializer, no fn signature: safe)
             (start-new-block!)
             (let [bb (blk (expr-into-dest (place 0) 0 tx))]
@@ -4223,6 +4252,7 @@
                 _ (doseq [p params :when (:pat p)] (bind-names! (:pat p)))
                 thir-body (if closure? (mirror-expr body-expr) (mirror-expr (assoc-in body-expr [:block :hir-id] (:hir-id (:body n)))))]
             ;; queue 827: the unsafety check, a fn in its signature's context, a closure in its owner's at the closure
+            (check-types! thir-body (when-not co ret))
             (check-unsafety! thir-body params (if closure? (hir-safety-at root (:hir-id n)) (if (= :unsafe (get-in n [:header :safety])) :unsafe-fn :safe)))
             (start-new-block!)
             (upd! update :source-scopes conj [nil nil])
