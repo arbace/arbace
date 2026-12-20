@@ -10,7 +10,7 @@
 ;   pick 10 20 30 50
 ;   bas 0
 ;   alias 42
-;   ptr 0 0 5 0 1
+;   ptr 0 0 5 0 1 1
 ;   mem aa123456 aaffffffffff3456 aaffff ffffff3456 fff34
 ;   target ok
 target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
@@ -23,7 +23,7 @@ target triple = "x86_64-unknown-linux-gnu"
 @.pick = private constant [18 x i8] c"pick %d %d %d %d\0A\00"
 @.bas = private constant [8 x i8] c"bas %d\0A\00"
 @.alias = private constant [10 x i8] c"alias %d\0A\00"
-@.ptr = private constant [20 x i8] c"ptr %d %d %d %d %d\0A\00"
+@.ptr = private constant [23 x i8] c"ptr %d %d %d %d %d %d\0A\00"
 @.mem = private constant [32 x i8] c"mem %llx %llx %llx %llx %llx\0A\00\00\00"
 @.target = private constant [10 x i8] c"target ok\00"
 
@@ -81,7 +81,8 @@ define i32 @main() {
   %w32 = trunc i64 %w to i32
   %q5 = icmp eq i32 %w32, ptrtoint (ptr @g16 to i32)
   %q5z = zext i1 %q5 to i32
-  %r3 = call i32 (ptr, ...) @printf(ptr @.ptr, i32 %q1, i32 %q2, i32 %q3, i32 %q4z, i32 %q5z)
+  %q6 = zext i1 ptrtoint (ptr getelementptr (i8, ptr @g16, i64 1) to i1) to i32
+  %r3 = call i32 (ptr, ...) @printf(ptr @.ptr, i32 %q1, i32 %q2, i32 %q3, i32 %q4z, i32 %q5z, i32 %q6)
   store i24 1193046, ptr @b, align 1
   %l1 = load i32, ptr @b, align 8
   %l1z = zext i32 %l1 to i64
