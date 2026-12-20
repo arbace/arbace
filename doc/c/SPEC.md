@@ -1446,24 +1446,33 @@ signaling operand, nothing else (no FE_INEXACT, FE_OVERFLOW, and round to neares
 double, so `1.0L / 3` was the double 1/3 widened (its low 11 significand bits 0), `(long double)18446744073709551615ULL - 1`
 was 2^64 (gcc 2^64 - 2) and `0x1p-16440L * 2` was 0 (gcc the denormal 2^-16439). The checker's result keeps the exact value
 (`:ld`, a BigDecimal on the format's grid) beside its double (`:v`, the nearest) through `+ - * /` (rounded once, half to
-even, the quotient from the integers' ratio, denormals at the quantum 2^-16445, past the range an infinity), unary `-`, `?:`
+even, the quotient from the integers' ratio, denormals at the format's quantum, 2^-16445 for x87's and 2^-16494 for
+binary128's, past the range an infinity), unary `-`, `?:`
 (either form), the comma, `__builtin_assoc_barrier`, `_Generic` (the chosen operand's result) and a constexpr object's uses;
 a comparison takes the exact values (an infinity beyond every finite value, a NaN unordered); a conversion from one, cast or
 implicit in `?:` or a constexpr object, rounds the exact value once (to `float`, `double`, `_Float16`, `__bf16`: not through
-the double; to an integer truncated, as before for a double; to `bool` 1 unless 0); `!`, `&&`, `||` and `?:`'s condition take
+the double; to an integer truncated, as before for a double, and a value past the integer's range wrapped where gcc's fold
+saturates, after-tag 122; to `bool` 1 unless 0); `!`, `&&`, `||` and `?:`'s condition take
 its truth from the exact value (a denormal below double's range is true); `__builtin_isinfl`, `isnanl` and `finitel` of one
 are finite (`1e4000L`'s double is infinite). The builder takes `:ld` as before (const-node's q80 and q128 constants), so the
-static, automatic and constexpr objects and every folded use carry the 64 (113) bits. Not folded at the format, as before:
-complex `long double` arithmetic (its parts through double), a conversion to a decimal type, `__builtin_fabsl` and
-`copysignl` (built as run-time operations on the exact constant), and a NaN's or an infinity's arithmetic (the double's,
-which agrees). ci-run's ldouble-fold.c holds the cases, each against its bits derived from the format and against the same
+static, automatic and constexpr objects and every folded use carry the 64 (113) bits. An infinity, a NaN, a zero divisor
+and a zero sum take IEEE 754's classes as gcc's real.cc does (do_add, do_multiply, do_divide; queue 836's review, M1 and M3),
+each operand classed by its exact value, never by its double (`1e4000L`'s double is infinite, `0x1p-16000L`'s 0): `inf -
+1e4000L` is an infinity, `0x1p-16000L / 0.0L` one of the quotient's sign, `1e4000L - 1e4000L` +0 (an exact zero sum is -0
+only for -0 + -0), `inf - inf` a NaN of sign +, `0 * inf`, `0 / 0` and `inf / inf` one of the product's sign, a NaN operand
+itself. Not folded at the format, as before: complex `long double` arithmetic (its parts through double), a conversion to a
+decimal type, and `__builtin_fabsl` and `copysignl` (built as run-time operations on the exact constant). A folded NaN's
+sign is gcc's static initializers' (folding_initializer); outside an initializer gcc -O0 leaves an invalid operation to x87,
+whose default NaN is negative, a difference of sign alone (N2 of 836's review). ci-run's ldouble-fold.c holds the cases, each against its bits derived from the format and against the same
 operation at run time on volatile operands. Two choices, built as recommended, **not ruled**:
 
 > **Q836-D1. Where the exact value lives.** (a) Beside the double: `:ld` on every result of a wide type, `:v` its nearest double
 > for the readers of doubles, the readers of truth, comparison and conversion taught `:ld`; built. (b) `:v` itself a BigDecimal
 > for the wide types, every reader of `:v` (the builder, the annotations, the constexpr rules, c2r's `:value`) taught it.
 > **Recommendation: (a)**: the checker had `:ld` already for literals and casts (CS235, review 110), and (b) changes every
-> consumer of `:value` at once.
+> consumer of `:value` at once. Under (a) a consumer of the checker's results that takes a folded wide value must read `:ld`
+> (the raised forms' `:c.res`), not `:value` alone: cgo does (cgo.ae's `wide-folded`), c2r must (its `f80-folded` and
+> num.arith's fold; the K2 line's diff in 836's review, point 8).
 
 > **Q836-D2. `_Float128` and `_Float64x` too.** (a) Every kind of `wide-formats` folds in its format: `long double` and
 > `_Float64x` at x87's 64 bits, `_Float128` at binary128's 113 (`1.0F128 / 3` is 0x3ffd5555...5555); built. (b) `long double`

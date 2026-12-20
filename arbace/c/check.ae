@@ -1430,25 +1430,42 @@
     :bf16 (round-sig d 8 -126 127)
     d))
 
+(defn- round-ratio
+  "The ratio n / d of positive integers rounded half to even to a binary format of `p` significant bits whose smallest normal
+  exponent is `emin` (subnormals keep that quantum), as an exact BigDecimal of the least scale not below 0 (queue 836's review,
+  L1: by integer shifts and one division, not powers of 2 as decimals)."
+  ^java.math.BigDecimal [^BigInteger n ^BigInteger d p emin]
+  (let [p (long p) emin (long emin)
+        e0 (- (long (.bitLength n)) (long (.bitLength d)))
+        ;; e: floor(log2(n / d)), e0 or e0 - 1
+        ge (if (neg? e0) (>= (.compareTo (.shiftLeft n (int (- e0))) d) 0) (>= (.compareTo n (.shiftLeft d (int e0))) 0))
+        e (max (if ge e0 (dec e0)) emin)
+        sh (- (dec p) e)
+        [^BigInteger nn ^BigInteger dd] (if (neg? sh) [n (.shiftLeft d (int (- sh)))] [(.shiftLeft n (int sh)) d])
+        [^BigInteger q ^BigInteger rm] (vec (.divideAndRemainder nn dd))
+        c (.compareTo (.shiftLeft rm 1) dd)
+        q (if (or (pos? c) (and (zero? c) (.testBit q 0))) (.add q BigInteger/ONE) q)]
+    (cond
+      (zero? (.signum q)) java.math.BigDecimal/ZERO
+      (neg? sh) (java.math.BigDecimal. (.shiftLeft q (int (- sh))))
+      ;; q 2^-sh, exactly: q 5^sh 10^-sh, its trailing zeros dropped down to scale 0
+      :else (let [tz (min (long (.getLowestSetBit q)) sh)
+                  q (.shiftRight q (int tz)) sh (- sh tz)]
+              (java.math.BigDecimal. (.multiply q (.pow (biginteger 5) (int sh))) (int sh))))))
+
 (defn- round-exact
   "The BigDecimal `x` rounded (half to even) to a binary format of `p` significant bits whose smallest normal exponent is
   `emin` (subnormals keep that quantum), as an exact BigDecimal; no overflow rule (see `fits-binary?`). The binary exponent is
-  found exactly, however far `x` is from the double range (review 053's finding 4)."
+  found exactly, however far `x` is from the double range (review 053's finding 4), from x's unscaled integer and scale
+  (`round-ratio`)."
   [^java.math.BigDecimal x p emin]
   (if (or (zero? (.signum x)) (> (Math/abs (- (.precision x) (.scale x))) 6000))
     ;; far past any format's range: a tiny value is 0 (review 079's finding 1b), a huge one stays itself (infinite by the caller's test)
     (if (and (pos? (.signum (.abs x))) (neg? (- (.precision x) (.scale x)))) java.math.BigDecimal/ZERO x)
-    (let [ax (.abs x)
-          two (fn [n] (if (neg? n) (.divide java.math.BigDecimal/ONE (java.math.BigDecimal. (.pow (biginteger 2) (- n)))) (java.math.BigDecimal. (.pow (biginteger 2) n))))
-          e0 (long (Math/floor (* (double (- (.precision x) (.scale x) 1)) 3.3219280948873626)))
-          e (loop [e e0]
-              (cond (neg? (.compareTo ax (two e))) (recur (dec e))
-                    (>= (.compareTo ax (two (inc e))) 0) (recur (inc e))
-                    :else e))
-          e (max e emin)
-          sh (- (dec p) e)
-          m (.setScale (if (neg? sh) (.divide ax (two (- sh))) (.multiply ax (two sh))) 0 java.math.RoundingMode/HALF_EVEN)
-          r (if (neg? sh) (.multiply (java.math.BigDecimal. (.toBigInteger m)) (two (- sh))) (.divide (java.math.BigDecimal. (.toBigInteger m)) (two sh)))]
+    (let [u (.abs (.unscaledValue x)) s (long (.scale x))
+          r (if (pos? s)
+              (round-ratio u (.pow BigInteger/TEN (int s)) p emin)
+              (round-ratio (.multiply u (.pow BigInteger/TEN (int (- s)))) BigInteger/ONE p emin))]
       (if (neg? (.signum x)) (.negate r) r))))
 
 (def ^:private wide-formats
@@ -1514,7 +1531,10 @@
                 (wide-kinds (:k (unq (:t r)))) nil
                 (and (instance? Double v) (not (Double/isNaN v)) (not (Double/isInfinite v))) (java.math.BigDecimal. (double v))
                 (integer? v) (java.math.BigDecimal. (biginteger v)))]
-    (when e (exact-of e k))))
+    (cond (nil? e) nil
+          ;; queue 836's review, L1: a wide value's :ld is on its own format's grid already
+          (and (:ld r) (= (wide-formats (:k (unq (:t r)))) (wide-formats k))) e
+          :else (exact-of e k))))
 
 (defn- res-neg?
   "Whether the constant result `r` has its sign bit set: by its exact value (:ld) when not 0, else by its double's bits."
@@ -1534,8 +1554,7 @@
   "The quotient of the exact decimals `a` and `b` (b not 0) rounded half to even to a binary format of `p` significant bits whose
   smallest normal exponent is `emin` (as `round-exact`), from the integers' ratio: exact, however many digits the quotient has."
   [^java.math.BigDecimal a ^java.math.BigDecimal b p emin]
-  (let [p (long p) emin (long emin)
-        neg (not= (.signum a) (.signum b))
+  (let [neg (not= (.signum a) (.signum b))
         ua (.abs (.unscaledValue a)) ub (.abs (.unscaledValue b))
         ds (- (long (.scale b)) (long (.scale a)))
         ;; a / b = n / d: a = ua 10^-sa, b = ub 10^-sb
@@ -1543,20 +1562,7 @@
         ^BigInteger d (if (neg? ds) (.multiply ub (.pow BigInteger/TEN (int (- ds)))) ub)]
     (if (zero? (.signum n))
       java.math.BigDecimal/ZERO
-      (let [e0 (- (long (.bitLength n)) (long (.bitLength d)))
-            ;; e: floor(log2(n / d)), e0 or e0 - 1
-            ge (if (neg? e0) (>= (.compareTo (.shiftLeft n (int (- e0))) d) 0) (>= (.compareTo n (.shiftLeft d (int e0))) 0))
-            e (max (if ge e0 (dec e0)) emin)
-            sh (- (dec p) e)
-            [^BigInteger nn ^BigInteger dd] (if (neg? sh) [n (.shiftLeft d (int (- sh)))] [(.shiftLeft n (int sh)) d])
-            [^BigInteger q ^BigInteger rm] (vec (.divideAndRemainder nn dd))
-            c (.compareTo (.shiftLeft rm 1) dd)
-            q (if (or (pos? c) (and (zero? c) (.testBit q 0))) (.add q BigInteger/ONE) q)
-            ;; q 2^-sh, exactly: q 5^sh 10^-sh
-            r (if (neg? sh)
-                (java.math.BigDecimal. (.shiftLeft q (int (- sh))))
-                (java.math.BigDecimal. (.multiply q (.pow (biginteger 5) (int sh))) (int sh)))]
-        (if neg (.negate r) r)))))
+      (let [r (round-ratio n d p emin)] (if neg (.negate r) r)))))
 
 (defn- const-truth
   "Whether the constant result `r` is not 0 (a wide value by its exact value: a denormal below double's range is not 0, queue
@@ -1667,45 +1673,79 @@
     (let [a (double a) b (double b)]
       (case op + (+ a b) - (- a b) * (* a b) / (/ a b) nil))))
 
+(defn- wide-class
+  "The constant result `r` as an operand of the wide kind `k`, IEEE 754's class and sign: [:fin neg x] (x its exact value on
+  k's grid, neg its sign, a 0's too), [:inf neg] (an infinity, or a wide value past k's range), [:nan neg]; nil when it is not
+  constant (queue 836's review, M3: a value outside double's range is classed by its exact value, never by its double)."
+  [r k]
+  (let [v (:v r) x (wide-exact r k)]
+    (cond x [:fin (res-neg? r) x]
+          (and (instance? Double v) (Double/isNaN (double v))) [:nan (res-neg? r)]
+          (and (instance? Double v) (Double/isInfinite (double v))) [:inf (neg? (double v))]
+          (:ld r) [:inf (neg? (.signum ^java.math.BigDecimal (:ld r)))]
+          :else nil)))
+
+(def ^:private neg-nan (Double/longBitsToDouble (unchecked-long 0xfff8000000000000)))
+
 (defn- wide-op
   "Queue 836 (after-tag 58): `op` (+ - * /) of the constant results ra and rb in the wide kind `k`, rounded once to its format,
-  as [ld v]: ld nil past the format's range (v an infinity); nil when either has no exact value (a NaN, an infinity: the
-  double fold stands) or under / by 0. A 0's sign: an exact sum's as IEEE 754 gives it (the doubles' sum: -0 + -0 alone is
-  -0), a product's or a quotient's the operands' signs."
+  as [ld v] (ld nil for an infinity, a NaN, a value past the format's range: v the infinity or the NaN); nil when either is not
+  constant. The classes as gcc's real.cc's do_add, do_multiply and do_divide take them (queue 836's review, M1 and M3, not
+  through the doubles): a - b is a + (-b); an exact 0 sum is -0 only for -0 + -0; a product's or a quotient's sign the
+  operands' signs' difference, a 0's too; inf - inf a NaN of sign +, 0 * inf, 0 / 0 and inf / inf one of the product's sign;
+  x / 0 an infinity; a NaN operand gives itself (b's when both are), its sign the product's under * and /."
   [op ra rb k]
-  (let [^java.math.BigDecimal a (wide-exact ra k) ^java.math.BigDecimal b (wide-exact rb k)]
-    (when (and a b ('#{+ - * /} op) (not (and (= op '/) (zero? (.signum b)))))
+  (let [ca (wide-class ra k) cb (wide-class rb k)]
+    (when (and ca cb ('#{+ - * /} op))
       (let [[p emin emax] (wide-formats k)
-            ^java.math.BigDecimal r (case op
-                                      + (round-exact (.add a b) p emin)
-                                      - (round-exact (.subtract a b) p emin)
-                                      * (round-exact (.multiply a b) p emin)
-                                      / (round-quot a b p emin))
-            zneg (if ('#{+ -} op)
-                   (let [d (float-op op (:v ra) (:v rb))] (boolean (and d (neg? (Double/doubleToRawLongBits (double d))))))
-                   (not= (res-neg? ra) (res-neg? rb)))]
-        (if (>= (.compareTo (.abs r) (java.math.BigDecimal. (.pow (biginteger 2) (inc (long emax))))) 0)
-          [nil (if (neg? (.signum r)) Double/NEGATIVE_INFINITY Double/POSITIVE_INFINITY)]
-          [r (exact-double r zneg)])))))
+            [ka sa ^java.math.BigDecimal xa] ca
+            [kb sb ^java.math.BigDecimal xb] (if (= op '-) (update cb 1 not) cb)
+            xb (if (and (= op '-) xb) (.negate xb) xb)
+            nan (fn [neg] [nil (if neg neg-nan Double/NaN)])
+            inf (fn [neg] [nil (if neg Double/NEGATIVE_INFINITY Double/POSITIVE_INFINITY)])
+            zero (fn [neg] [java.math.BigDecimal/ZERO (if neg -0.0 0.0)])
+            z? (fn [kk ^java.math.BigDecimal x] (and (= :fin kk) (zero? (.signum x))))
+            fin (fn [^java.math.BigDecimal r neg]
+                  (cond (>= (.compareTo (.abs r) (java.math.BigDecimal. (.pow (biginteger 2) (inc (long emax))))) 0) (inf (neg? (.signum r)))
+                        (zero? (.signum r)) (zero neg)
+                        :else [r (exact-double r neg)]))
+            sx (not= sa sb)]
+        (case op
+          (+ -) (cond (and (= :nan ka) (= :nan kb)) (nan sb)
+                      (= :nan ka) (nan sa)
+                      (= :nan kb) (nan sb)
+                      (and (= :inf ka) (= :inf kb)) (if (= sa sb) (inf sa) (nan false))
+                      (= :inf ka) (inf sa)
+                      (= :inf kb) (inf sb)
+                      :else (fin (round-exact (.add xa xb) p emin) (and sa sb (z? ka xa) (z? kb xb))))
+          * (cond (= :nan kb) (nan sx)
+                  (= :nan ka) (nan sx)
+                  (or (= :inf ka) (= :inf kb)) (if (or (z? ka xa) (z? kb xb)) (nan sx) (inf sx))
+                  :else (fin (round-exact (.multiply xa xb) p emin) sx))
+          / (cond (= :nan kb) (nan sx)
+                  (= :nan ka) (nan sx)
+                  (and (= :inf ka) (= :inf kb)) (nan sx)
+                  (= :inf ka) (inf sx)
+                  (= :inf kb) (zero sx)
+                  (z? kb xb) (if (z? ka xa) (nan sx) (inf sx))
+                  :else (fin (round-quot xa xb p emin) sx)))))))
 
 (declare cmp-val)
 
 (defn- wide-cmp
-  "Queue 836: the comparison `op` of the constant results ra and rb in the wide kind `k`: each by its exact value, an infinity
-  beyond every finite one, a NaN unordered (1 for != alone); nil when either is not constant."
+  "Queue 836: the comparison `op` of the constant results ra and rb in the wide kind `k` (`wide-class`): each by its exact value,
+  an infinity beyond every finite one, a NaN unordered (1 for != alone); nil when either is not constant."
   [op ra rb k]
-  (let [xa (or (wide-exact ra k) (:v ra)) xb (or (wide-exact rb k) (:v rb))
-        nan? (fn [x] (and (instance? Double x) (Double/isNaN (double x))))
-        inf (fn [x] (when (and (instance? Double x) (Double/isInfinite (double x))) (if (pos? (double x)) 1 -1)))]
-    (when (and (number? xa) (number? xb))
-      (if (or (nan? xa) (nan? xb))
+  (let [ca (wide-class ra k) cb (wide-class rb k)]
+    (when (and ca cb)
+      ;; the feature cmp-val gives a fold of doubles, which repr-c's annotation check classes by (queue 836's review, L2)
+      (feat! :cc-float-fold)
+      (if (or (= :nan (first ca)) (= :nan (first cb)))
         (if (= op '!=) 1 0)
-        (let [ia (inf xa) ib (inf xb)
-              c (cond (or ia ib) (compare (long (or ia 0)) (long (or ib 0)))
-                      (and (instance? java.math.BigDecimal xa) (instance? java.math.BigDecimal xb))
-                      (.compareTo ^java.math.BigDecimal xa ^java.math.BigDecimal xb)
-                      ;; a wide double with no exact value (none is made since queue 836; kept for safety)
-                      :else (compare (double xa) (double xb)))]
+        (let [rank (fn [[kk s]] (if (= :inf kk) (if s -1 1) 0))
+              c (if (or (= :inf (first ca)) (= :inf (first cb)))
+                  (compare (long (rank ca)) (long (rank cb)))
+                  (.compareTo ^java.math.BigDecimal (nth ca 2) ^java.math.BigDecimal (nth cb 2)))]
           (cmp-val op c 0))))))
 
 (defn- cmp-val [op a b]
