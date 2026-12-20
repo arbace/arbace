@@ -7,9 +7,10 @@
    (no effect on the program's state), __builtin_LINE (the call's line), __builtin__Exit (musl's _Exit);
    __builtin_complex (unguarded: gcc's keyword, which __has_builtin answers 0 for); __builtin_return too (the value
    __builtin_apply's block holds: builtin-return.c). The names ci refuses answer 0 and take the fallback: one gcc has no builtin of
-   (__builtin_frobnicate), and builtins ci has no implementation of (__builtin_roundeven: musl 1.2.6 has no roundeven;
-   __builtin___memcpy_chk: musl has no __memcpy_chk), which gcc answers 1 for (has.tsv holds only the names the corpora
-   probe, 0 for the rest): their fallbacks compute what the builtin does, so gcc's output is ci's. Not here:
+   (__builtin_frobnicate), and a builtin ci has no implementation of (__builtin___memcpy_chk: musl has no __memcpy_chk), which
+   gcc answers 1 for (has.tsv holds only the names the corpora probe, 0 for the rest) and expands itself: the fallback computes
+   what the builtin does, so gcc's output is ci's. Not here: __builtin_roundeven, whose call gcc can't link on musl
+   (has-builtin-nolink.c), and
    __builtin_has_attribute (gcc answers 1; its operand is an attribute, ci does not evaluate it: refused). gcc 15.2's
    run is owed to the oracle tier (bin/ci record-ref --corpus ci-run --only has-builtin-agrees.c). The program checks
    itself (abort on a difference), its output flushed before abort keeps every FAIL line. */
@@ -58,8 +59,7 @@ main (void)
 #endif
 
   /* the names ci refuses answer 0 and take the fallback, which computes what the builtin would (gcc answers 1 for
-     __builtin_roundeven and __builtin___memcpy_chk and calls them: the same output); a 1 from ci would have its builder
-     refuse the program */
+     __builtin___memcpy_chk and takes it: the same output); a 1 from ci would have its builder refuse the program */
 #if __has_builtin (__builtin_frobnicate)
   flag ("frobnicate", __builtin_frobnicate (1), -1);
 #else
@@ -69,13 +69,6 @@ main (void)
   flag ("the unit's own rotl7", __builtin_rotl7 (rx, 7), 0x80000040L);
   unsigned (*rp) (unsigned, int) = __builtin_rotl7;
   flag ("its address, called", rp (rx, 1), 0x02000001L);
-  volatile double h = 2.5;
-#if __has_builtin (__builtin_roundeven)
-  double re = __builtin_roundeven (h);
-#else
-  double re = h - 0.5;
-#endif
-  flag ("roundeven (2.5)", (long) re, 2);
   char d[4], s[4] = "abc";
 #if __has_builtin (__builtin___memcpy_chk)
   __builtin___memcpy_chk (d, s, 4, 4);
