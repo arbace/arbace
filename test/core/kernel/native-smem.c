@@ -27,7 +27,7 @@ static unsigned long all(signed char c, unsigned char uc, short s, unsigned shor
   return ((((((((c * 31ul + uc) * 31 + s) * 31 + us) * 31 + i) * 31 + u) * 31 + l) * 31 + ul) * 31 + b) * 31 + *p + fb(f) * 7 + db(d) * 11;
 }
 static unsigned long rec(int d, float f, double g) { float *pf = &f; double *pg = &g; if (!d) return fb(*pf) ^ db(*pg); *pf += d; *pg -= d; return rec(d - 1, *pf, *pg) * 3 + fb(f); }
-/* a float's NaN: its bits as crt's conversion keeps them */
+/* a float's NaN, quiet or (the review of queue 862, F4) signaling: its bits as crt's conversion keeps them */
 static unsigned long nanb(float f) { float *p = &f; return fb(*p); }
 static float mk(unsigned u) { union { unsigned u; float f; } x; x.u = u; return x.f; }
 int main(int argc, char **argv) {
@@ -37,6 +37,7 @@ int main(int argc, char **argv) {
     h = h * 31 + all(i * 77, i * 99, i * 1001, i * 3003, -i * 70001, i * 123456789u, i << 40, ~i, i & 1, text + i % 20, i / 7.0f, i / 9.0);
     h = h * 31 + rec(i % 5, i, -i);
     h = h * 31 + nanb(i & 1 ? mk(0x7fc00000u + i) : mk(0x3f800000u + i));
+    h = h * 31 + nanb(mk((i & 1 ? 0x7f800001u : 0xff800001u) + i));
   }
   say("mem", h);
   return (int)(h & 0x3f);

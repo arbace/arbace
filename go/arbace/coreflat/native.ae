@@ -29,7 +29,13 @@
     ^{:tag bool :doc "WCopy: a wide yield's copy (queue 737, CR12-P23 (b)): no step; Go copies its wide register WIn[0] into WOut.\n"} WCopy
     ^{:tag bool :doc "Sj: setjmp's capture entry (queue 805, CR12-P32): never an exit the code takes; Resume is where Go enters the code\nagain when a longjmp returns to the capture (its operation Op, a dc.capture).\n"} Sj
     ^{:tag (slice int) :doc "WIn are the wide registers the step reads, made from the native area before it (BACKEND-PILOT.md §16).\n"} WIn
-    ^{:tag int :doc "WOut is the wide register the step writes, copied into the native area after it; -1 for none.\n"} WOut))
+    ^{:tag int :doc "WOut is the wide register the step writes, copied into the native area after it; -1 for none.\n"} WOut
+    ^{:tag string :doc "Cut is, for a call through a pointer some of whose candidates the image leaves out (arbace.kernel.native's\nmax-site-code and max-tcands), \"LEFT-OUT/ALL\"; \"\" for none.\n"} Cut))
+
+(go/method StepName "StepName is the exit's name in the report and the census: its operation's, a cut call's with what it leaves out.\n" ^string [^{:tag (* nativeExit)} x]
+  (when (!= (.-Cut x) "")
+    (return (+ (.-Name x) "(cut:" (.-Cut x) ")")))
+  (return (.-Name x)))
 
 (go/type nativeFn "nativeFn is one code command's native function: its index, its integer registers' count, the body's offset, its words\nand their forms, its exits; once mapped, its entry; its runs' counts.\n" (struct
     ^{:tag int} Fn
@@ -164,6 +170,8 @@
                       (when (!= err nil)
                         (return nil (fmt/Errorf "native: line %d: an exit's wide registers" (+ i 2))))
                       (set! (.-WOut x) n))))
+                (when [last (aget fs (- (len fs) 1))] (and (>= (len fs) 7) (strings/HasPrefix last "cut"))
+                  (set! (.-Cut x) (subslice last 3)))
                 (set! (.-Exits cur) (append (.-Exits cur) x)))))
           (case ["end"]
             (when (== cur nil)
@@ -299,7 +307,7 @@
             ks (lit (slice string))]
         (range [i x (.-Exits f)]
           (when (and (> (aget (.-counts f) i) 0) (not (.-Yield x)))
-            (let [kk (.-Name x)]
+            (let [kk (.StepName (addr (aget (.-Exits f) i)))]
               (when (.-Ret x)
                 (set! kk (+ kk "(ret)")))
               (when [(values _ seen) (aget by kk)] (not seen)
@@ -311,6 +319,13 @@
           (let [sj ""]
             (when (> (.-SjEntries f) 0)
               (set! sj (fmt/Sprintf "; %d longjmp entries" (.-SjEntries f))))
+            ;; the calls through pointers with candidates left out, run or not
+            (let [cuts (lit (slice string))]
+              (range [_ x (.-Exits f)]
+                (when (!= (.-Cut x) "")
+                  (set! cuts (append cuts (.-Cut x)))))
+              (when (> (len cuts) 0)
+                (set! sj (+ sj (fmt/Sprintf "; %d calls cut, the candidates left out: %s" (len cuts) (strings/Join cuts ", "))))))
             (.WriteString b (fmt/Sprintf "%d\t%s\tnative\t%d words, %d exits; %d entries, %d steps (%s); %d yields; %d nested%s\n" (.-Fn f) (.-Name f) (+ (len (.-Words f)) (len (.-Insts f))) (len (.-Exits f)) (.-Entries f) (.-Steps f) (strings/Join d ", ") (.-Yields f) (.-Nested f) sj))))))
     (return (.String b))))
 
@@ -321,7 +336,7 @@
         (continue))
       (range [i x (.-Exits f)]
         (when (and (> (aget (.-counts f) i) 0) (not (.-Yield x)) (not (.-Ret x)))
-          (.WriteString b (fmt/Sprintf "%d\t%s\t%d\t%s\t%d\n" (.-Fn f) (.-Name f) (.-Op x) (.-Name x) (aget (.-counts f) i))))))
+          (.WriteString b (fmt/Sprintf "%d\t%s\t%d\t%s\t%d\n" (.-Fn f) (.-Name f) (.-Op x) (.StepName (addr (aget (.-Exits f) i))) (aget (.-counts f) i))))))
     (return (.String b))))
 
 ;; ---------------------------------------------------------------------------------------------------------------

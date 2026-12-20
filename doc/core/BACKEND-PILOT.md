@@ -2276,7 +2276,19 @@ the long double conversions and comparisons that 737's routines leave.
   every 512 bytes (`far-chunks!`). Every musl program zeroes 304 bytes at its start: a step each, now none.
 - **More than 8 candidates** (e; `max-tcands`). 9 to 64 candidates of the call's shape: a binary search over their addresses
   (an address rises with the function's index), an equality test at the leaf, the direct call's template there. Any other
-  pointer steps as before.
+  pointer steps as before. **The bound on a call's code** (the review, F1; `max-site-code`, `site-cost`): each candidate has its
+  own copy of its arguments' stores, so the code grows with candidates times bytes. Sixty-four candidates of eight 4096-byte
+  structures were over a megabyte, past what arm64's conditional branch reaches: the encoder refused the whole function, which
+  832 ran natively; on amd64 they were 566,480 instructions and a minute's emission. The candidates are now taken, by index,
+  while their estimates' sum is at most 4096 instructions: 48 a candidate, a quarter of its aggregates' bytes, four a limb of
+  its wide arguments. The estimate beside the emitter's numbers is in `site-cost`'s docstring. Without aggregates and wide
+  values all 64 still fit (3072). The corpora's largest such call is 211 words (arm64), 192 instructions (amd64): no unit of
+  theirs changed by a byte.
+- **What a call leaves out, by name** (the review). A call some of whose candidates are left out, by either limit, has a row
+  `cut` of `IMAGE.tsv` (how many of how many, the instructions estimated and emitted) and its exit's line a last field
+  `cutLEFT/ALL`; `flatrun --native-report` and `--native-census` then name its steps `core.call-indirect(cut:LEFT/ALL)`, the
+  report lists each function's such calls whether they ran or not, the census table has them as a kind of their own, and
+  `bin/core-kernel native` prints how many the corpora have and writes them to `cuts.tsv`.
 - **Scalar parameters in memory** (f; `scalar-param`, `scalar-arg!`). Not among 832's leftovers; the census found it in 4 of
   its 98 programs. A parameter whose address its function takes is in the C frame, and its function had no native entry. The
   caller stores it by its type, as ci's storeArg does; a NaN to a float parameter is the slow path's (crt's F64ToF32 keeps its
@@ -2303,7 +2315,8 @@ the long double conversions and comparisons that 737's routines leave.
 > not measured.
 > (e) *More than 8 candidates*: halving up to 64, each leaf its own copy of the call's template (as built); one generic call
 > through a descriptor per function (CR12-P39 (b)); or the steps. Recommended: as built; no call the corpora ran has more
-> than 64 (the census names one that has).
+> than 64 (the census names one that has). Since the review a call's code has a bound too, 4096 instructions by estimate: the
+> candidates past it are steps, counted by name.
 > (f) *Scalar parameters in memory*: stored by the caller (as built), or their steps. Recommended: as built.
 
 ### 22.3 The fixtures and controls (native-sample, both ISAs)
@@ -2320,6 +2333,16 @@ output or status.
 | native-many (e) | core.call-indirect 314 | core.call-indirect 114: 102 of two functions with no native entry (goto \*e), 12 first entries | icall-near: the leaf's equality test left out |
 | native-smem (f) | core.call 309 | core.call 42 (30 of them a NaN to a float parameter) | scalar-half: half the parameter's width stored |
 
+The review of queue 862 added (its counts at the fix round's tip; the base and 512972b11 pass none of the three controls'
+runs, their fixtures having no such line):
+
+| fixture | what it adds | its steps | controls |
+|---|---|---|---|
+| native-cut (e, F1) | four calls through pointers that leave candidates out: 64 of 64 (eight 4096-byte structures each), 5 of 8 (one), 7 of 20 (one of 1024 bytes), 6 of 70 (three longs) | by name 64, 18, 27 and 82: the calls of what is left out, and each taken candidate's first | icall-nobound (arm64): the bound left out, big8 refused by the encoder; and the row `calls cut`, which holds each call's counts in both reports and its instructions emitted between a half and one and a half of the estimate |
+| native-null (a, F2) | a unit whose read-only data is empty; loads of 1 to 4 bytes through a null pointer are ci's fault | | ro-empty (argument a0): the test of an empty window left out |
+| native-wret, line ptr (b, F3) | wide results of calls through pointers, returned (no known type, so their caller steps) or thrown away by a caller of narrower registers | core.call 159, core.call-indirect 100; wcopy 20 on amd64 (a value of no known type copied by Go) | wret-any: a result wider than the caller's registers taken as a native one |
+| native-smem, a signaling NaN (f, F4) | a float parameter in memory given a signaling NaN, its bits kept | core.call 102, flat.load 180 | smem-fcvt: the NaN converted, so quieted |
+
 The controls run with the argument that reaches the rule: ro-any and range-first load past the data's end, where ci faults
 (status 139) and the broken rule returns Go's neighbouring bytes. `native-sample`'s older rows changed with the rules:
 
@@ -2328,7 +2351,9 @@ The controls run with the argument that reaches the rule: ro-any and range-first
   run the evaluator's, w256via's calls nested steps) and for `no-nwide`, on native-sample and native-wheld: with the types
   known, those fixtures leave no wide value to Go, and the control of CR12-P37 (b) would have nothing to catch.
 - `wide parameters over 128 bits`: h256 entered once (21 before), and judged on amd64 too.
-- `shape-any` is emitted with at most 8 candidates (`--icall-max8`): 64 leave no crowding for it to show.
+- `shape-any` is emitted with at most 8 candidates (`--icall-max8`): 64 leave no crowding for it to show. `path shape-any at
+  max-tcands` (the review) holds that the same image at today's limit runs as the evaluator.
+- `path no-wrets` runs native-wheld's too (the review), and `fctl`'s row bounds its steps (1 on arm64, 319 on amd64).
 
 ### 22.4 The two rows that failed under load (after-tag 105)
 

@@ -199,6 +199,7 @@
 (def ^:dynamic *pending* nil)  ; an atom: value -> {:r REG} or {:c CONST}, held instead of its slot until its use
 (def ^:dynamic *spill* true)   ; the spill before an exit (false: emit --no-spill, a control: the steps read stale slots)
 (def ^:dynamic *steps* nil)     ; an atom: the reasons of the operations run as their steps by the fallback, one a operation
+(def ^:dynamic *cuts* nil)      ; an atom: the calls through pointers with candidates left out (max-site-code, max-tcands)
 (def ^:dynamic *wregs* {})     ; value name -> its wide register (coreflat's assign: pre-order, class w's counter), §16
 (def ^:dynamic *wsync* true)   ; the exits' wide lists (false: emit --no-wsync, a control: the steps read stale wide registers)
 (def ^:dynamic *warea* true)   ; a native call's callee its own wide area (false: emit --no-warea, a control of queue 819: the
@@ -240,6 +241,24 @@
   call; the further ones (by index) the call's slow path."
   64)
 
+(def max-site-code
+  "The most instructions a call through a pointer may take by its estimate (site-cost's sum over its candidates, by index):
+  the candidates past it are the call's slow path, as max-tcands' (the review of queue 862, F1). Without it 64 candidates of
+  eight aggregates of 4096 bytes are over a million bytes, more than arm64's conditional branch reaches (the encoder refuses
+  the whole function), and half a million of amd64's instructions a site."
+  4096)
+
+(defn site-cost
+  "The estimate of a candidate's instructions in a call through a pointer, by its plan: 48, a quarter of its aggregates' bytes
+  (copied in pieces of eight bytes, unrolled) and four a limb of its wide arguments. The emitter's own numbers a candidate
+  (2026-12-20; arm64, amd64; the estimate): one long 49, 44 (48), each further one 2; an aggregate of 1024 bytes and three longs
+  248, 381 (304); one of 4096 and a long 637, 1143 (1072); eight of 4096 about 4800, 8850 (8240); eight wide values of sixteen
+  limbs 560, 600 (560). bin/core-kernel native-sample holds the instructions a cut call of native-cut emits between a half and
+  one and a half of their estimate, so that a change of the templates that moves them shows."
+  [c]
+  (+ 48 (long (reduce + 0 (for [[kd _ x] (:plan c)]
+                            (case kd (:m :vm) (quot (lng x) 4) (:w :vw) (* 4 (long (:limbs x 2))) 0))))))
+
 (defn ins! [f] (swap! *items* conj [:ins f]))
 (defn label! [] (keyword (str "L" (swap! *nlab* inc))))
 (defn deflabel! [l] (swap! *defined* conj l) (swap! *items* conj [:label l]))
@@ -255,14 +274,17 @@
 
 (defn new-exit!
   "An exit to the evaluator's step of the operation op: its code (2 + its index); resume nil for a return. Its wide operands'
-  registers (:win) Go makes from the native area before the step, its wide result's (:wout) it copies back after (§16)."
-  [kind op resume]
-  (let [i (count @*exits*)
-        win (vec (keep *wregs* (nth op 3)))
-        wout (get *wregs* (first (nth op 1)))]
-    (swap! *exits* conj (cond-> {:kind kind :op (.get ^IdentityHashMap *index* op) :resume resume :name (str (k/op-name op))}
-                          (and *wsync* (or (seq win) wout)) (assoc :win win :wout wout)))
-    (+ 2 i)))
+  registers (:win) Go makes from the native area before the step, its wide result's (:wout) it copies back after (§16). cut:
+  \"L/N\", a call through a pointer's L of N candidates left out (call-op!), nil when none is."
+  ([kind op resume] (new-exit! kind op resume nil))
+  ([kind op resume cut]
+   (let [i (count @*exits*)
+         win (vec (keep *wregs* (nth op 3)))
+         wout (get *wregs* (first (nth op 1)))]
+     (swap! *exits* conj (cond-> {:kind kind :op (.get ^IdentityHashMap *index* op) :resume resume :name (str (k/op-name op))}
+                           (and *wsync* (or (seq win) wout)) (assoc :win win :wout wout)
+                           cut (assoc :cut cut)))
+     (+ 2 i))))
 
 (defn wcopy-exit!
   "A copy exit (queue 737, CR12-P23 (b)): Go makes the wide register a from the native area when it holds it, copies Go's
@@ -836,7 +858,9 @@
   (core.call-indirect, queue 832, CR12-P39): the pointer compared at run time with each candidate's address (a function of
   the unit with a native entry whose address the unit takes and whose plan takes the call), the first equal's native call;
   none equal, the call's exit (its evaluator step: ci's FuncAt and Call). More than max-icands candidates are found by
-  halving (queue 862, CR12-P42 (e)), up to max-tcands."
+  halving (queue 862, CR12-P42 (e)), up to max-tcands and as many as max-site-code's estimate takes; a call with further
+  ones has an exit of its own name (the native report's and the census's core.call-indirect(cut:LEFT-OUT/ALL)) and a row
+  \"cut\" of the image's table."
   [op opname as res args ocls rcls]
   (let [end (label!)
         indirect (= opname 'core.call-indirect)
@@ -856,22 +880,34 @@
                                              (or (seq (:rets c)) (:rets-any *abi-mutants*))
                                              (every? #{rcls} (:rets c))
                                              (or (not= :w rcls) (and (contains? *wregs* res)
-                                                                     (<= (:limbs (:wret c) 2) (dec *wstride*))))))
+                                                                     ;; emit --wret-any: whatever its limbs (a control)
+                                                                     (or (<= (:limbs (:wret c) 2) (dec *wstride*))
+                                                                         (:wret-any *abi-mutants*))))))
                          (or (not indirect) (:shape-any *abi-mutants*)
                              (and (if (:variadic c) (>= nx (count (:params c))) (= nx (count (:params c))))
                                   (= sret? (boolean (:ret-agg c))))))
                 (call-plan c as args ocls)))
-        cands (when *ncall*
+        all (when *ncall*
                 (if indirect
                   ;; emit --icall-step: every call through a pointer its step (a path's control, not a mutant: queue 862)
                   (when (and (= :i fpk) (not (:icall-step *abi-mutants*)))
-                    (vec (take (if (:icall-max8 *abi-mutants*) max-icands max-tcands) (for [fid (sort *fnrefs*) :let [c (get *callees* fid)] :when c
-                                                :let [pl (fit c)] :when pl]
-                                            [fid (merge c pl)]))))
+                    (vec (for [fid (sort *fnrefs*) :let [c (get *callees* fid)] :when c
+                               :let [pl (fit c)] :when pl]
+                           [fid (merge c pl)])))
                   (when (number? (:fn as))
                     (let [fid (lng (:fn as))]
                       (when-let [c (get *callees* fid)]
                         (when-let [pl (fit c)] [[fid (merge c pl)]]))))))
+        costs (when indirect (rest (reductions + 0 (map (comp site-cost second) all))))
+        ;; emit --icall-nobound leaves max-site-code out (a control)
+        cands (if indirect
+                (mapv first (take-while (fn [[_ s]] (or (<= (long s) (long max-site-code)) (:icall-nobound *abi-mutants*)))
+                                        (map vector (take (if (:icall-max8 *abi-mutants*) max-icands max-tcands) all) costs)))
+                all)
+        left (- (count all) (count cands))
+        cut (when (pos? left) (str left "/" (count all)))
+        size #(count (remove (fn [x] (= :label (first x))) @*items*))
+        n0 (if cut (size) 0)
         slow (label!)]
     (if (seq cands)
       (do
@@ -912,9 +948,13 @@
             (b! end)
             (deflabel! nxt))))
         (deflabel! slow)
-        (exit! (new-exit! :step op end)))
-      (exit! (new-exit! :step op end)))
-    (deflabel! end)))
+        (exit! (new-exit! :step op end cut)))
+      (exit! (new-exit! :step op end cut)))
+    (deflabel! end)
+    (when (and cut *cuts*)
+      (swap! *cuts* conj (str opname ": " left " of " (count all) " candidates left out; the " (count cands) " taken: "
+                              (if (seq cands) (nth costs (dec (count cands))) 0) " instructions estimated, "
+                              (- (long (size)) (long n0)) " emitted")))))
 
 (defn- stmts! [r] (doseq [o (region-ops r)] (op! o)) (spill-all!))
 
@@ -1157,7 +1197,7 @@
         tls (set (for [x forms :when (= 'flat.static (k/op-name x)) :let [a (:attrs (k/op-opts x))] :when (= 2 (lng (:ro a)))] (lng (:static a))))
         sb (StringBuilder. (str (isa :header) "\n"))
         unit (isa :unit)
-        stats (atom {:accepted 0 :refused 0 :by-op {} :rows [] :words 0 :steps 0 :steps-by-op {}})
+        stats (atom {:accepted 0 :refused 0 :by-op {} :rows [] :words 0 :steps 0 :steps-by-op {} :cuts 0})
         wrets (unit-wrets forms)
         callees (if *ncall* (binding [*wrets* wrets] (unit-callees forms)) {})]
     ;; the native entries' table's size (queue 692's review): one more than the largest function a native call may name, so a
@@ -1170,8 +1210,8 @@
         (let [fid (lng (:fn (:attrs (k/op-opts x)))) fname (str (get names fid fid))]
           (try
             (when (*refuse-fns* fname) (refuse "native" nil "refused whole by emit --refuse (a control)"))
-            (let [f (binding [*steps* (atom [])]
-                      (let [f (emit-code x)] (assoc f :steps @*steps*)))]
+            (let [f (binding [*steps* (atom []) *cuts* (atom [])]
+                      (let [f (emit-code x)] (assoc f :steps @*steps* :cuts @*cuts*)))]
               (.append sb (str "fn " fid " " (:nI f) " " (count (:code f)) " " (:body f) " " (count (:exits f)) " " fname " " (:nentry f)
                                " " (:NF f)
                                ;; the wide stride (queue 737), then a natively called frame's wide registers (queue 819)
@@ -1179,16 +1219,19 @@
                                      (not= 3 (:wstride f)) (str " " (:wstride f)))
                                "\n"))
               ((isa :code-lines) sb (:code f))
-              (doseq [[i {:keys [kind op resume win wout] xname :name}] (map-indexed vector (:exits f))]
+              (doseq [[i {:keys [kind op resume win wout cut] xname :name}] (map-indexed vector (:exits f))]
                 (.append sb (str "x " (+ 2 i) " " (name kind) " " op " " (or resume -1) " " xname
-                                 (when win (str " w" (str/join "," win) "/" (or wout -1))) "\n")))
+                                 (when win (str " w" (str/join "," win) "/" (or wout -1)))
+                                 (when cut (str " cut" cut)) "\n")))
               (.append sb "end\n")
               (swap! stats #(-> % (update :accepted inc) (update :words + (count (:code f)))
                                 (update :rows conj [fid fname "native" (str (count (:code f)) " " unit ", " (count (:exits f)) " exits"
                                                                             (when (seq (:steps f)) (str ", " (count (:steps f)) " operations their steps")))])))
               (doseq [why (:steps f)]
                 (swap! stats #(-> % (update :steps inc) (update-in [:steps-by-op (first (str/split why #"[ :]" 2))] (fnil inc 0))
-                                  (update :rows conj [fid fname "step" why])))))
+                                  (update :rows conj [fid fname "step" why]))))
+              (doseq [why (:cuts f)]
+                (swap! stats #(-> % (update :cuts inc) (update :rows conj [fid fname "cut" why])))))
             (catch arbace.lang.ExceptionInfo e
               (if-let [o (:native/op (ex-data e))]
                 (let [why (str o (when-let [kd (:native/kind (ex-data e))] (str " (" kd ")")) ": " (.getMessage e))]
@@ -1198,10 +1241,11 @@
                 (throw e)))))))
     [(.toString sb) @stats]))
 
-(defn- summary [{:keys [accepted refused by-op words steps steps-by-op]}]
+(defn- summary [{:keys [accepted refused by-op words steps steps-by-op cuts]}]
   (str accepted " units native (" words " " (isa :unit) "), " refused " refused"
        (when (seq by-op) (str "; refused by operation: " (str/join ", " (for [[o n] (sort-by (comp - val) by-op)] (str o " " n)))))
-       (when (pos? steps) (str "; " steps " operations their steps: " (str/join ", " (for [[o n] (sort-by (comp - val) steps-by-op)] (str o " " n)))))))
+       (when (pos? steps) (str "; " steps " operations their steps: " (str/join ", " (for [[o n] (sort-by (comp - val) steps-by-op)] (str o " " n)))))
+       (when (pos? cuts) (str "; " cuts " calls through pointers with candidates left out"))))
 
 (defn- write-image!
   "The unit's file emitted into IMAGE and IMAGE.tsv (a row a code command: FN NAME VERDICT WHY): its stats."
@@ -1241,7 +1285,8 @@
                                                         "--vargs-any" :vargs-any "--sret-skew" :sret-skew
                                                         "--ro-any" :ro-any "--no-wrets" :no-wrets "--range-first" :range-first "--icall-near" :icall-near "--icall-step" :icall-step "--scalar-half" :scalar-half
                                                         "--icall-max8" :icall-max8 "--wret-short" :wret-short
-                                                        "--vwide-short" :vwide-short} more))
+                                                        "--vwide-short" :vwide-short "--icall-nobound" :icall-nobound
+                                                        "--wret-any" :wret-any "--ro-empty" :ro-empty "--smem-fcvt" :smem-fcvt} more))
                               *refuse-fns* (set (some-> (opt more "--refuse") (str/split #",")))]
                       (summary (write-image! unit image without)))]
              (println (str "core.kernel native: " st "; " (quot (- (System/nanoTime) t0) 1000000) " ms")))
