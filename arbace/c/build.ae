@@ -3537,6 +3537,12 @@
                      nil)))
                forms)))
 
+(defn- gnu-inline?
+  "Whether a declaration's metadata holds the gnu_inline attribute."
+  [m]
+  (boolean (some #{"gnu_inline" "__gnu_inline__"}
+                 (map name (filter symbol? (tree-seq coll? seq (map m [:c/attrs :c/after-attrs :c/decl-attrs :c/gnu-attrs :c/def-attrs :c/end-attrs :c/decl-end-attrs])))))))
+
 (defn- decl-attrs
   "A declaration's weak and alias attributes: [weak alias-target]."
   [m]
@@ -3552,6 +3558,21 @@
       (doseq [k [:c/attrs :c/after-attrs :c/decl-attrs :c/gnu-attrs :c/def-attrs :c/end-attrs :c/decl-end-attrs]]
         (walk (get m k))))
     [(contains? names "weak") @alias]))
+
+(defn- inline-only
+  "The names of the functions of external linkage a unit defines that gcc emits no body of (queue 854's small round, F3), its file-scope
+  declarations ds read as gcc's merge_decls leaves DECL_EXTERNAL (gcc 15.2, gcc/c/c-decl.cc:8181, :10672 and :2934): since C99 a
+  definition every declaration of which is inline and none extern (C23 6.7.5); under gnu89 or the gnu_inline attribute an extern
+  inline one, unless a declaration is inline and not extern. A definition without inline is always emitted."
+  [ds std]
+  (let [by (group-by first (for [d ds :let [e (ex-res (second d)) m (meta (second d))]
+                                 :when (and (map? e) (= :fn (:kind e)) (= :x (:linkage e)))]
+                             [(:name e) (= 'c/defn (first d)) (boolean (:inline m)) (boolean (:extern m)) (gnu-inline? m)]))]
+    (set (for [[n rs] by
+               :let [gnu (or (#{:c89 :c94 :gnu89} std) (some #(nth % 4) rs))]
+               :when (and (some second rs)
+                          (every? (fn [[_ def in ext]] (if in (= ext (boolean gnu)) (and gnu (not def)))) rs))]
+           n))))
 
 (defn- ex-res-name
   "The file-scope entry named n in unit u (an alias's target)."
@@ -3751,6 +3772,7 @@
                                                             stores (binding [*static-init* true *f* fs]
                                                                      (build-init-stores t (list 'g (sph l)) (nth f 2) false))]
                                                         (init-cmd fs stores)))))))))
+            inl (binding [*u* u] (inline-only (decls) (:std u)))
             fcands (binding [*u* u *cfg* ucfg]
                      (vec (for [d (decls)
                                 :let [e (ex-res (second d))
@@ -3762,7 +3784,8 @@
                                     ent (fn [x] (cond-> {:k (global-key x) :name (:name x)}
                                                   (not fn?) (into (zipmap [:size :align :err] (obj-size x)))))]
                                 {:k (global-key e) :weak (boolean weak) :alias alias :fn fn? :e (ent e) :te (when te (ent te))})
-                              {:k (global-key e) :weak (boolean weak) :item (frag-item #(build-fn d))}))))
+                              (cond-> {:k (global-key e) :weak (boolean weak) :item (frag-item #(build-fn d))}
+                                (contains? inl (global-key e)) (assoc :inline true))))))
             ;; queue 522c: the functions of the unit's file-scope asm, after its C ones
             acands (binding [*u* u *cfg* ucfg]
                      (vec (for [af (file-asm-funcs (:forms u))
@@ -3818,14 +3841,14 @@
   function, so a call in one is no reference (837's kept-refs, its review M2). A program's own definition of a __builtin_
   name (test/rust/runtime/ci/builtins.c's __builtin_powi) is the call's function. The first refusal by name, then caller."
   [cands defined?]
-  (let [static? (fn [c] (and (not (:obj c)) (vector? (:k c))))
-        statics (group-by :k (filter static? cands))]
-    (loop [todo (vec (remove static? cands)) seen #{} out []]
+  (let [lazy? (fn [c] (and (not (:obj c)) (or (vector? (:k c)) (:inline c))))
+        lazies (group-by :k (filter lazy? cands))]
+    (loop [todo (vec (remove lazy? cands)) seen #{} out []]
       (if-let [c (peek todo)]
-        (let [ss (distinct (for [[w x] (:refs c) :when (and (= :f w) (vector? x) (not (seen x)))] x))
+        (let [ss (distinct (for [[w x] (:refs c) :when (and (= :f w) (contains? lazies x) (not (seen x)))] x))
               bs (for [[w x] (:refs c) :when (and (= :b w) (not (defined? x)))]
                    [x (let [k (:k c)] (if (vector? k) (second k) k))])]
-          (recur (into (pop todo) (mapcat statics ss)) (into seen ss) (into out bs)))
+          (recur (into (pop todo) (mapcat lazies ss)) (into seen ss) (into out bs)))
         (when-let [[nm caller] (first (sort out))]
           (refuse :builtin caller ": the builtin " nm " (not implemented by ci)"))))))
 
@@ -3951,7 +3974,8 @@
        (concat (for [[k c] defs :when (:item c)]
                  {:k k :obj true :refs (item-refs frags rk (:u c) (:item c))})
                (for [[k c] chosen]
-                 {:k k :refs (if (:alias c)
+                 {:k k :inline (:inline c)
+                  :refs (if (:alias c)
                                [[:f (if-let [te (:te c)] (rk (:u c) (:k te)) (:alias c))]]
                                (item-refs frags rk (:u c) (:item c)))}))
        #(.containsKey chosen %))
@@ -3986,7 +4010,13 @@
   (binding [*p* (new-prog)]
     (let [units (vec (map-indexed (fn [i u] (assoc u :idx i :forms (unit-forms (:rd u)))) units))
           defs (HashMap.)
-          dcands (ArrayList.)]               ; unimplemented-builtin's candidates
+          dcands (ArrayList.)                ; unimplemented-builtin's candidates
+          inl (mapv (fn [u] (binding [*u* u]
+                              (inline-only (for [f (:forms u) :when (seq? f)
+                                                 d (if (= 'c/group (first f)) (drop 2 f) [f])
+                                                 :when (and (seq? d) ('#{c/defn c/var c/declare} (first d)))] d)
+                                           (:std u))))
+                    units)]
       ;; the file-scope entries by name, per unit (alias targets)
       (doseq [u units
               f (:forms u)
@@ -4067,7 +4097,7 @@
                     (.add ^ArrayList (:aliases *p*) (list 'alias (global-obj-idx e) (global-obj-idx te) 0)))))
               (let [rs (ArrayList.)
                     cmd (binding [*direct-refs* rs] (build-fn f))]
-                (.add dcands {:k k :refs (vec rs)})
+                (.add dcands {:k k :refs (vec rs) :inline (contains? (nth inl (:idx u)) k)})
                 (emit! cmd)
                 (doseq [x (:ci/extra (meta cmd))] (emit! x)))))))
         ;; queue 854's fix round: an unimplemented builtin gcc -O0's code calls, refused by name (link-text's the same)
