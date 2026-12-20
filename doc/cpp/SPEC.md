@@ -215,8 +215,8 @@ What it lets differ, and nothing else (`head-norms`; `test/cpp/selftest/head-rul
 in one run: never across a `*` or the parameters), `:int` (`unsigned int`), `:key` (`struct S *p`, `class` in a header), `:parens` (around the
 declared name alone, or a whole declarator with nothing behind it), `:param-names` (a type's or a nested declarator's, when no other
 parameter and nothing after the list uses the name), `:void` (`(void)`), `:enum-int` (a scoped enumeration's `: int`), `:constexpr-const`
-(the variable's own `const` that `constexpr` gives), `:this` (`this->` the print alone writes), `:implicit-int`, and `:attr`, the attributes
-but `alignas`.
+(the variable's own `const` that `constexpr` gives), `:this` (`this->` the print alone writes), `:implicit-int`, and `:attr`, an
+attribute that only a compiler's warnings read (below).
 
 Outside the rule: initializers, default member initializers, function bodies and a constructor's member initializers, which are compared with
 nothing. There a braced list's elements are counted against the source's at each level (a level or element of the tree alone is left out or
@@ -235,6 +235,17 @@ specification or a class that no item has are a text in their place, counted as 
 is an empty declaration and is not kept); between two statements of a block they make its function or statement a text.
 `test/cpp/selftest/kept-text.sh` keeps each declaration of its programs in turn, at every place one can stand, and each kind of declaration
 and of statement with each kind after it.
+
+**Attributes.** An attribute of the source, `__attribute__((...))`, `[[...]]`, `alignas` or `__declspec`, is in the form or the declaration
+is its text, kind `attribute`: none is left out because nobody knows it. Beside the head, every attribute inside a declaration is counted,
+by its name and arguments, against those of the print: the ones on statements, labels, members, enumerators, template parameters, catch
+clauses and local declarations. GNU's attributes belong to the declared entity wherever they stand in its declaration but after a `*` or
+`&`, the standard's only before the specifiers or just after the name; one elsewhere is part of a type and must stand there in the print.
+`__x__` is `x`, and a name in GNU's list is the standard's `gnu::` name; `[[noinline]]` is another attribute than `[[gnu::noinline]]`. A
+namespace's attributes are metadata on its form. The one exception is `warning-only-attrs`, a fixed list of names (`unused`, `maybe_unused`,
+`deprecated`, `nodiscard`, `warn_unused_result`, `fallthrough`, `format`, `format_arg`, `fd_arg*`, and clang's thread-safety, lifetime and
+typestate annotations, without a namespace or with `gnu::` or `clang::`): a form may leave these out, and the read counts each by name in
+`:dropped`. A program can still ask whether a declaration has one (`__builtin_has_attribute`).
 
 **Directives.** A directive keeps its place among the statements, the members and the declarations, by its line. Those that count are the
 ones the preprocessor acted on in the main file: `#define`, `#undef`, `#include`, `#pragma`, `#line`, `#error`, `#warning`, `#ident`, also in
