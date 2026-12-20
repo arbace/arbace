@@ -292,7 +292,12 @@ same tree as forms. Printing the forms and joining them allocates about 1.5 GB m
 - `parse-file` takes a sink, which gets the crate's attributes and then each top-level item as it is parsed. The verb
   walks the item for its facts, writes it and drops it. The Crate's `:items` are then `[]`.
 - The facts (`rsdump/mac-exprs`, `rsdump/meta`) come after the tree in the dump, so they are written to two files beside
-  it and appended at the end. The dump is `FILE.edn.part` until it is whole, then renamed.
+  it and appended at the end.
+- The dump has its own name only when it is whole: it is written as `FILE.edn.PID-N.part` (the process, its count of such
+  files), the facts as `.PID-N.mac-exprs` and `.PID-N.meta`, and renamed at its end. So jobs dumping one file at once do not
+  meet, and a write that fails leaves the earlier dump as it was. A job deletes its own files, also when it fails. What a
+  killed job left is deleted by the next one that writes into that directory: every such file whose process is no longer alive
+  (`sweep!`). The round trip's own directories are made anew each run.
 - The facts parse macro arguments as expressions, and most such errors mean only "not expressions". The walk now runs
   inside the file's parse, so it runs with the file's error lists unbound (`*errs*`, `*stash*`, `*late*`).
 - The re-parse budget's sum runs across the items as before. A refusal met at an early item waits for the parse's end,
@@ -319,6 +324,14 @@ that text in memory and ran out at 5.5 GB on `m!(` nested 9,990 deep. `write-fil
 of text (1,350,334,401 bytes) at a peak of 1.03 GB RSS, in 3 s to a digest. Its hash is that of the `--depths` text (2 MB)
 with each number replaced by as many blanks, and the trees of the same 208 files, in both formats, are the base's.
 
+**A verb that dies** (861's review, F1). The trees verb opened `FILE.tree` and `FILE.lines` before it read, so one that ran
+out of memory left both empty. The round trip ignores the verb's exit code (xargs gives 123 for a rejected file and for a
+death alike), and its judge took two empty trees for equal. Both ends hold now:
+- `trees-file` writes the two texts under other names, as the dump's, and renames them when both are whole, the tree last. A
+  dead verb leaves no tree, which the judge reports as `:no-original` or `:not-printed`.
+- `compare-file` refuses an empty tree, and empty or missing lines, on either side, the other's included, as
+  `:original-empty` or `:printed-empty`. `compare-crate` (the interface level) refuses an empty JSON the same way.
+
 **The checks** (test/rust/dump_memory_test.ae, run by bounds-test.bash):
 - the verb's file is `dump-forms`' forms printed, on texts of every kind, with the tokens, as an expression file, rejected
   and deep, with macro arguments that are not expressions, and nothing else is left beside it;
@@ -326,7 +339,11 @@ with each number replaced by as many blanks, and the trees of the same 208 files
 - the sink's items are not kept;
 - the trees' texts are the expected ones, in both formats;
 - under `ulimit -v` 3 GiB, the dump of 50,000 tokens of functions, the dump of one macro call of 150,000 tokens and the
-  indented trees of `m!(` 3,000 deep are written. The controls, the same made whole as before 861, run out of memory.
+  indented trees of `m!(` 3,000 deep are written. The controls, the same made whole as before 861, run out of memory;
+- four jobs dump one file at once, and a dead process's files are removed where a living one's are kept;
+- the judges refuse what a dead verb leaves;
+- under a file-size limit the dump's file, one of its side files and the tree's text are each refused: the verb fails, the
+  earlier output stays, nothing is left beside it.
 
 ## The nesting bound (queue 845, after-tag 72, 2026-12-20)
 
@@ -442,20 +459,21 @@ rejection (850's fix round).
   documented):
   - a file mostly inside 5 or more nested paren or bracket macros is refused however shallow: a 268 KB data table,
     `vec![` nested 5 deep around 40,000 elements (80,030 tokens), is refused past its budget of 320,120 tokens, which
-    the base read in 15.2 s at 3.73 GB (4 levels read in 11.1 s at 3.03 GB);
+    the reader read in 15.2 s at 3.73 GB before it had the bound (history: no reader since 850 reads it); 4 levels read in
+    9.1 s at 1.10 GB;
   - the budget scales with the file, so a large file admits about its own memory again in nesting: 8,800 small
-    functions (about 150,000 tokens) read at 2.68 GB, a 540-deep `m!(` alone is refused under the floor, and the two
-    together are admitted under 4× and read at 5.34 GB.
+    functions (about 150,000 tokens) read at 1.06 GB, a 540-deep `m!(` alone is refused under the floor, and the two
+    together are admitted under 4× and read at 1.22 GB (peak RSS since 861; 3.03, 2.68 and 5.34 GB before it).
   - The alternatives decision 80 did not take: 8× (up to 8 levels spanning the file, more memory admitted), or an
     absolute cap, `min(max(100000, 4N), 1000000)` tokens (the admitted memory a few GB whatever the file's size; the
     real maximum, 29,437, far inside it).
-- **The cost at the edge:** `m!(` nested 220 deep reads in 2.7 s and 1.1 GB peak RSS, everything printed. The 2,000-deep
+- **The cost at the edge:** `m!(` nested 220 deep reads in 2.3 s and 0.81 GB peak RSS, everything printed. The 2,000-deep
   and 9,990-deep files are refused in about a second, stage 0's start included (the dump verb's whole process, wall
   time: `m!(` 2,000 deep 1.00 s at 0.78 GB peak RSS, and five functions each of `m!(` 200 deep 0.96 s at 0.80 GB, in
   850's fix-round review; 1.2 to 1.5 s at 0.76 to 0.81 GB for these, `vec![` 2,000 deep and `m!(` 9,990 deep in its
   small round), at about the peak RSS of any small file on stage 0, also under `ulimit -v 3 GiB`; stage 0 does not
   start under 2 GiB.
-- The trees verb parses no macro arguments again. At 2,000 deep it reads in 2.4 s and 1.6 GB peak RSS; its text is
+- The trees verb parses no macro arguments again. At 2,000 deep it reads in 1.5 s and 0.85 GB peak RSS; its text is
   quadratic in the depth, as for any nesting.
 
 **The checks.** test/rust/bounds-test.bash (test/rust/bounds_test.ae) is run by rust-read-essential:
