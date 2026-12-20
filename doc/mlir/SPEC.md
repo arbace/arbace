@@ -131,8 +131,9 @@ location, an affine operand or operator 1. The two margins, measured on this tre
   6, 3.15; regions, arrays, dictionaries, types and typed attributes 6 for 2, 3.33; `scf.if` and `scf.execute_region` 8 for
   3, 3.74; LLVM arrays (`!llvm.array<`) 17 for 8, 4.70; affine expressions 4.99 or more; locations, LLVM structs and
   shaped types 6.65 or more; a dialect attribute's parameter parsed by its own definition's parser (below) 22 for 6 a loop
-annotation's level (2 parses), 2.72, and 11 for 3 a nested alias's, 2.72; an alias chain's link (each alias a `tuple<>` of the
-last, below) 3 for 1, 3.33. Every kind is refused by name at the bound with at least twice the stack's room; the review's
+annotation's level (2 parses), 2.72, and 11 for 3 a nested alias's, 2.72; an alias chain's link (each alias a form
+  of the last, below) 3 for 1, 3.33, a `tuple<>`, an array or a dictionary, 7 for 2, 2.86, an LLVM struct, and 4 for 1, 2.50, the least
+  (LLVM arrays, `!emitc.ptr`, loop annotations); `test_rec` 3 for 1, 3.34. Every kind is refused by name at the bound with at least twice the stack's room; the review's
   1,200 nested modules and 1,200 generic regions through `bin/repr-mlir read` are refused, "the parse nests 1002 deep".
 
 The open levels are counted on the thread as well as in the state: a text parsed again from a string through a fresh state
@@ -150,9 +151,13 @@ The custom forms' recursions and the aliases (queue 857, after-tag 166):
   (3 a level), which died of the evaluator's StackOverflowError at 2,000 deep, are refused by name. The other recursions on a
   schema (props' values, parse-field's lists and optional attributes) are bounded by the schema itself: of the 537 definitions
   and the properties' families, the deepest nests 3 (props) and 2 (fields), no text deeper.
-- names/canon, which compares a type through its aliases (a function type's alias checked against its use), charges each list,
-  vector and map of the form it expands 1: a chain of N aliases each wrapping the last (`!tK = tuple<!tK-1>`), which overflowed
-  at 20,000, nests N + 2 and is refused at the bound.
+- names/canon, which compares a type through its aliases (a function type's alias checked against its use), opens a level a
+  list of the form it expands, the vectors and maps directly in it with it, and a level any other vector or map (a nested array, a
+  struct's body, a dictionary): a chain of N aliases each wrapping the last (`!tK = tuple<!tK-1>`), which overflowed at 20,000,
+  nests N + 1 and is refused at the bound. No kind of type or attribute is charged more there than its parse charged it (with every
+  map and vector charged, four were: LLVM structs 332 to 495 deep, data layouts, fused locations and `test_rec` were refused through
+  an alias and read when written), so a type that reads where an alias of it stands is not refused for the alias; bounds_test's
+  written-and-by-alias holds it kind by kind.
 - An alias whose value is another alias (`!t2 = !t1`) is followed in a loop (names' resolve-alias, ops/common's resolve-type-alias), up to
   `lex/*max-nest*` links; past that, the refusal by name "L:C: an alias chain of more than MAX-NEST (M) links (!NAME)", ex-data
   `{:mlir/refused :alias-chain :links N :max-nest M :at P :line L :col C}`. The chain stopped at 64 links before, silently, so

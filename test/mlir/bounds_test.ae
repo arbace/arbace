@@ -67,15 +67,48 @@
    ;; the one dialect type whose level opened none), the innermost naming the outermost
    "recursive types" [5 1 (fn [n] (str "\"a.b\"() : () -> !test.test_rec<a0, " (apply str (for [i (range 1 (inc n))] (str "test_rec<a" i ", ")))
                                        "test_rec<a0>" (rep ">" (inc n))))]
-   ;; names/canon's expansion of a chain of aliases each wrapping the last, charged 1 a list, vector or map of the form
+   ;; names/canon's expansion of a chain of aliases each wrapping the last, charged 1 a list of the form
    ;; (the function type's alias compared through canon, generic.ae)
-   "alias chains" [2 1 (fn [n] (str "!t0 = i32\n" (apply str (for [i (range n)] (str "!t" (inc i) " = tuple<!t" i ">\n")))
-                                    "!f = () -> !t" n "\n\"a.b\"() : !f\n"))]})
+   "alias chains" [1 1 (fn [n] (str "!t0 = i32\n" (apply str (for [i (range n)] (str "!t" (inc i) " = tuple<!t" i ">\n")))
+                                    "!f = () -> !t" n "\n\"a.b\"() : !f\n"))]
+   ;; the same of attributes, in a tensor's encoding: an array's vector and a dictionary's map, each a level of its own
+   "alias chains of arrays" [3 1 (fn [n] (str "#a0 = 1 : i32\n" (apply str (for [i (range n)] (str "#a" (inc i) " = [#a" i "]\n")))
+                                              "!f = () -> tensor<1xi32, #a" n ">\n\"a.b\"() : !f\n"))]
+   "alias chains of dictionaries" [3 1 (fn [n] (str "#a0 = 1 : i32\n" (apply str (for [i (range n)] (str "#a" (inc i) " = {a = #a" i "}\n")))
+                                                    "!f = () -> tensor<1xi32, #a" n ">\n\"a.b\"() : !f\n"))]})
 
 (def ^:private big-n
   "KIND -> the depth of its huge case when not 1,000,000: an alias chain is a million definitions, 43 s and 4 GB evaluated
   (refused by name; queue 857's report), so the test takes 100,000 (the refusal comes after the definitions are read)."
-  {"alias chains" 100000})
+  {"alias chains" 100000 "alias chains of arrays" 20000 "alias chains of dictionaries" 20000})
+
+(def ^:private written-and-by-alias
+  "KIND -> [OFFSET PER (fn [n] type)]: a type nesting n of the kind opens OFFSET + PER * n levels of the bound written in an
+  op's type; written as an alias's value it must read as deep (857's review, R1: names/canon's expansion of the alias
+  charged more than the parse for four kinds, so that LLVM structs 332 to 495 deep, read when written, were refused).
+  Every form a type may nest has its kind: the attributes in a tensor's encoding."
+  (let [enc (fn [a] (str "tensor<1xi32, " a ">"))
+        nest (fn [open in close] (fn [n] (str (rep open n) in (rep close n))))]
+    {"tuples" [2 2 (nest "tuple<" "i32" ">")]
+     "functions" [4 2 (fn [n] (str "tuple<" ((nest "() -> (" "i32" ")") n) ">"))]
+     "LLVM structs" [10 2 (fn [n] (str "!llvm.struct<(" (rep "struct<(" n) "i32" (rep ")>" n) ")>"))]
+     "LLVM structs with their prefix" [8 8 (nest "!llvm.struct<(" "i32" ")>")]
+     "LLVM arrays" [10 2 (fn [n] (str "!llvm.array<1 x " (rep "array<1 x " n) "i32" (rep ">" (inc n))))]
+     "dialect types" [4 4 (nest "!emitc.ptr<" "i32" ">")]
+     "recursive types" [5 1 (fn [n] (str "!test.test_rec<a0, " (apply str (for [i (range 1 (inc n))] (str "test_rec<a" i ", "))) "test_rec<a0>" (rep ">" (inc n))))]
+     "SMT sorts" [4 4 (nest "!smt.sort<\"a\"[" "!smt.int" "]>")]
+     "arrays" [4 2 (fn [n] (enc ((nest "[" "1" "]") n)))]
+     "dictionaries" [4 2 (fn [n] (enc ((nest "{a = " "1" "}") n)))]
+     "tensors in encodings" [4 6 (nest "tensor<1xi32, {a = " "1" "}>")]
+     "dense lists" [5 1 (fn [n] (enc (str "dense<" (rep "[" n) "1" (rep "]" n) "> : tensor<" (rep "1x" n) "i32>")))]
+     "affine sums" [6 1 (fn [n] (enc (str "affine_map<(d0) -> (d0" (rep " + d0" n) ")>")))]
+     "affine negations" [6 1 (fn [n] (enc (str "affine_map<(d0) -> (" (rep "-" n) "d0)>")))]
+     "call-site locations" [5 1 (fn [n] (enc (str "loc(" (rep "callsite(" n) "\"a\"" (rep " at \"b\")" n) ")")))]
+     "fused locations" [5 1 (fn [n] (enc (str "loc(" (rep "fused[" n) "\"a\"" (rep "]" n) ")")))]
+     "data layouts" [4 4 (fn [n] (enc ((nest "#dlti.dl_spec<\"a\" = " "1" ">") n)))]
+     "loop annotations" [8 6 (fn [n] (enc (str "#llvm.loop_annotation<" (rep "vectorize = <followupAll = <" n) "disableNonforced = true" (rep ">>" n) ">")))]
+     "metadata nodes" [6 4 (fn [n] (enc ((nest "#llvm.md_node<" "#llvm.md_string<\"a\">" ">") n)))]
+     "nested aliases" [8 3 (fn [n] (enc (str "#test.nested_alias<" (rep "\"a\", <" n) "\"b\"" (rep ">" n) ">")))]}))
 
 (def ^:private siblings
   "KIND -> a text with 600 of it side by side, a few levels deep."
@@ -134,6 +167,14 @@
                  (str k ", " (inc nmax) " deep, refused by name under the default bound") (show past)))
         (when (#{"regions" "arrays"} k)
           (control (refused-at? (verdict 1000000000 s) lv (dec lv)) (str "the bound lifted, " k " " lv " levels")))))
+    ;; 857's review, R1: a type the parse takes is taken through an alias too
+    (doseq [[k [off per mk]] (sort written-and-by-alias)]
+      (let [nmax (quot (- 1000 off) per)
+            written (fn [n] (str "\"a.b\"() : () -> " (mk n) "\n")) by-alias (fn [n] (str "!f = () -> " (mk n) "\n\"a.b\"() : !f\n"))
+            at (verdict 1000 (written nmax)) past (verdict 1000 (written (inc nmax))) al (verdict 1000 (by-alias nmax))]
+        (check (and (= :read (first at)) (= :refused (first past)))
+               (str "a type of " k ", " nmax " deep written out: read under the default bound, one more refused") (show (if (= :read (first at)) past at)))
+        (check (= :read (first al)) (str "a type of " k ", " nmax " deep as an alias's value: read") (show al))))
     (doseq [[k s] (sort siblings)]
       (let [v (verdict 50 s)]
         (check (= :read (first v)) (str "600 " k " side by side read whole under a bound of 50") (show v))))

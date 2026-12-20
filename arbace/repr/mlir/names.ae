@@ -81,21 +81,34 @@
       (apply list 'memref dims elt more))
     :else x))
 
+(declare canon*)
+
+(defn- canon-part "canon of a list's element: a vector or a map there opens no level of its own." [st x]
+  (cond (vector? x) (mapv #(canon* st %) x)
+        (map? x) (into {} (map (fn [[k v]] [k (canon* st v)])) x)
+        :else (canon* st x)))
+
+(defn- canon* [st x]
+  (let [x (resolve-alias st x)]
+    (cond (seq? x) (l/charged st 1 (unique-form (apply list (mapv #(canon-part st %) x))))
+          (or (vector? x) (map? x)) (l/charged st 1 (canon-part st x))
+          :else x)))
+
 (defn canon
   "A type (or attribute) form with every alias of the parser state `st` replaced by its value, throughout, and the spellings
-  MLIR uniques to one object made one. Each list, vector and map of the form expanded is a level of the parse's bound
-  (after-tag 166, queue 857): an alias's value is read within the bound, but a chain of aliases each wrapping the last
-  (`!t1 = tuple<!t0>`, `!t2 = tuple<!t1>`, ...) expands to a form as deep as the chain is long, which the evaluated
-  recursion here died of (StackOverflowError) between 2,000 and 20,000 links; past MAX-NEST it is refused by name, ex-data
-  {:mlir/refused :nest}. A level costs about 1.5 evaluated calls, charged 1 (doc/mlir/SPEC.md §5); a type the parser read
-  expands to no more levels than the parse charged it, so a text the parse takes is never refused here. An alias whose
-  value is another alias is followed in a loop (resolve-alias), no level."
+  MLIR uniques to one object made one. The expansion opens levels of the parse's bound (after-tag 166, queue 857): an
+  alias's value is read within the bound, but a chain of aliases each wrapping the last (`!t1 = tuple<!t0>`, `!t2 =
+  tuple<!t1>`, ...) expands to a form as deep as the chain is long, which the evaluated recursion here died of
+  (StackOverflowError) between 2,000 and 20,000 links; past MAX-NEST it is refused by name, ex-data {:mlir/refused :nest}.
+  A list is a level, with the vectors and maps directly in it (a function type's inputs, a fused location's, a dialect
+  type's parameters); any other vector or map is one (a nested array, a struct's body, a dictionary, an alias's value). So
+  no kind is charged more here than its parse charged it, kind by kind
+  (test/mlir/bounds_test.ae's written-and-by-alias; 857's review, R1: with the maps and every vector charged, LLVM structs,
+  data layouts, fused locations and recursive types were refused through an alias at depths read when written): a type that
+  reads where an alias of it stands is not refused for the alias. An alias whose value is another alias is followed in a
+  loop (resolve-alias), no level."
   [st x]
-  (let [x (resolve-alias st x)]
-    (cond (seq? x) (l/charged st 1 (unique-form (apply list (mapv #(canon st %) x))))
-          (vector? x) (l/charged st 1 (mapv #(canon st %) x))
-          (map? x) (l/charged st 1 (into {} (map (fn [[k v]] [k (canon st v)])) x))
-          :else x)))
+  (canon* st x))
 
 (defn- type-text ^String [t] (try (pr/type-str t) (catch Exception _ (pr-str t))))
 
