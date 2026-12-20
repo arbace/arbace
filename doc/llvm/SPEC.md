@@ -304,7 +304,8 @@ llvm-essential step:
   M1): 100,000 of them refused by name with under 10,000 tokens lexed, and under the bound of 50, parentheses and brackets
   by turns 50 deep read when they close and are the end of file's error when they do not, 51 deep they are refused by name,
   60 empty ranges side by side or a `]` that closes nothing are the end of file's error, and that `]` takes nothing off
-  the depth of the parentheses after it;
+  the depth of the parentheses after it; an entry that never closes after 60 that do is the end of file's error (860's
+  review, L1: each entry's depth its own);
 - a bad escape in a summary entry (853's fix-round review, L1): 6,000 tokens after a refusal at the entry's start, the
   escape's exception first (with a good escape, the refusal); after 1,000 more parentheses, the refusal first;
 - type-str's cases and a type 200,000 deep printed within 10 s, its text the expected one;
