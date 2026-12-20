@@ -54,8 +54,9 @@ import jdk.internal.opt.CommandLine;
  * -g:none, -source, --enable-preview, -XD...). @ARGFILE expands as on javac's command line
  * (jdk.internal.opt.CommandLine). A file named twice (by any spelling of its path) is compiled once,
  * under its first name, as by javac's command line. An operand that is neither a .java file nor a class name
- * (Option.SOURCEFILE's), the empty one among them, is javac's invalid flag, and a .java operand that is no regular file
- * javac's "not a file", each reported as javac's Arguments reports it, its usage after (the user's ruling of 2026-12-18); an option's value is never an operand (OWN, UNSERVED, WITH_ARG:
+ * (Option.SOURCEFILE's), the empty one among them, is javac's invalid flag, a .java operand that does not exist javac's
+ * "file not found" and one that is no regular file javac's "not a file", each reported as javac's Arguments reports it,
+ * its usage after (the user's ruling of 2026-12-18); an option's value is never an operand (OWN, UNSERVED, WITH_ARG:
  * javac's Option table); -s and -h are the file manager's source and header outputs, and javac's file manager's options
  * this command line does not serve are refused (unsupported on Arbace). The exit status is javac's: 0 when the compilation succeeds, 1 when it reports errors, 2 for a bad
  * command line.
@@ -235,7 +236,18 @@ public final class Main {
                         if (WITH_ARG.contains(a)) {
                             opts.add(args.get(++i));
                         }
-                    } else if (a.endsWith(".java") || className(a)) {
+                    } else if (a.endsWith(".java")) {
+                        // javac's Option.SOURCEFILE.process, in the command line's order: a .java operand that does not
+                        // exist is file.not.found, one that is no regular file (a directory) file.not.file
+                        File file = new File(a);
+                        if (!file.exists()) {
+                            return usage(err, "file not found: " + a);
+                        }
+                        if (!file.isFile()) {
+                            return usage(err, "not a file: " + a);
+                        }
+                        files.add(a);
+                    } else if (className(a)) {
                         files.add(a);
                     } else {
                         // javac's Arguments.doProcessArgs: an operand Option.SOURCEFILE does not match (not a .java

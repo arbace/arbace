@@ -3,7 +3,8 @@
 # 2026-12-18, test/java/divergences.edn's :javac-operand-directory retired by it), on javac's tool executable (bin/repr-java
 # javac, REPR_JAVA_EXE):
 # - an operand that is neither a .java file nor a class name (javac's Option.SOURCEFILE) is javac's invalid flag, a .java
-#   operand that is no regular file javac's "not a file", each reported as javac's Arguments reports a bad command line
+#   operand that is no regular file javac's "not a file", one that does not exist
+#   javac's "file not found", each reported as javac's Arguments reports a bad command line
 #   (the error, then javac's usage: status 2, nothing compiled);
 # - an option's value is never an operand (java-javac-1220's second round: the wrapper's option sets are javac's Option
 #   table's 45 names that take the next argument, a --NAME also as --NAME=VALUE, none left javac's req.arg): -h and -s
@@ -51,6 +52,8 @@ case_ directory 2 "error: not a file: dir.java
 $usage" dir.java
 case_ source 0 "" T.java
 [ -f out/T.class ] && ok "source: out/T.class" || no "source: no out/T.class"
+case_ missing 2 "error: file not found: Missing.java
+$usage" T.java Missing.java
 
 # the options' values (javac's Option table): -h DIR and -s DIR served (no header for a class without native methods, one
 # for N's), never an operand
