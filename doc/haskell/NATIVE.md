@@ -114,7 +114,9 @@ same red zone, each function that is the only one on some cycle of its call grap
 converter (`type-form`, `expr`, `pat`, `rhs-forms`, `stmt-form`, MINIMAL's formulas, `with-files`'
 walks), the writer (`write-form`, `data-of`, `first-diff`), the printer (`type!`, `field-wrapper!`,
 `expr!`, `pat!`, `decl!`, `stmt!`, MINIMAL's formulas, `lift-all`, `full-data`'s walk) and mode
-:full's walks (`full`'s `walk-forms` and `rebuild`). Before it, at a bound of 2,000 a `forall a. a ->`
+:full's walks (`full`'s `walk-forms` and `rebuild`, and `native`'s `remap-tree`, which runs only on a
+module with a `{-# LINE #-}` pragma of its own: its review's F1, 999 lambdas and one pragma died there
+inside the bound of 1,000, the job with them). Before it, at a bound of 2,000 a `forall a. a ->`
 chain 1,999 deep read and then died in the converter (`type-form`, `StackOverflowError`), and under
 `-haddock` 7,993 documented arrows (the stack's 16,000 entries) died in the Haddock pass's run, the
 job with them. At 2,000 every kind of the bound's test, as deep as the bound takes, now reads in
