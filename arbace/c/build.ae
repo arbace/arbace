@@ -180,6 +180,19 @@
 
 (defn- emit! [cmd] (.add ^ArrayList (:out *p*) cmd))
 
+;; queue 854's fix round (F0, F2): build-program-direct's candidate being built, its references (an ArrayList of [:f KEY] and
+;; [:b NAME]) as a fragment's item records them ([:f L], [:b NAME]), so that both links find the same unimplemented builtins
+(def ^:dynamic *direct-refs* nil)
+
+(defn- builtin-ref!
+  "A call of the __builtin_ name nm no builder path implements, recorded in the item (or the direct build's candidate) that
+  makes it: the link refuses it by name when what gcc -O0 keeps calls it and the program defines no function of that name
+  (unimplemented-builtin)."
+  [^String nm]
+  (if (:frag *p*)
+    (item-ref! [:b nm] [:b nm])
+    (when *direct-refs* (.add ^ArrayList *direct-refs* [:b nm]))))
+
 (defn fn-id
   "The function of the key (a name, or [unit name] for a static one): its id, declared when new."
   [key ^String nm]
@@ -189,6 +202,7 @@
       (item-ref! [:f l] [:f l])
       (symbol (str "?f" l)))
   (let [^HashMap fs (:fns *p*)]
+    (when *direct-refs* (.add ^ArrayList *direct-refs* [:f key]))
     (or (.get fs key)
         (let [id (.size ^ArrayList (:fn-names *p*))]
           (.add ^ArrayList (:fn-names *p*) nm)
@@ -1781,7 +1795,19 @@
     "fmaf" "fmal" "ilogbf" "ilogbl" "lroundf" "lroundl" "lrintf" "lrintl" "llroundf" "llroundl" "llrintf" "llrintl"
     "scalbnf" "scalbnl"
     ;; h-c-run: the complex functions' float and long double spellings (20020411-1's __builtin_conjf)
-    "conjf" "conjl" "crealf" "creall" "cimagf" "cimagl" "cabsf" "cabsl" "cproj" "cprojf" "cprojl" "carg" "cargf" "cargl"})
+    "conjf" "conjl" "crealf" "creall" "cimagf" "cimagl" "cabsf" "cabsl" "cproj" "cprojf" "cprojl" "carg" "cargf" "cargl"
+    ;; queue 854's fix round (F0, F2): every library builtin a prototype declares (repr/c's parser prelude, arbace.c.check's
+    ;; math-builtin-fns and lib-builtin-fns) whose function musl 1.2.6 defines, the library's call as gcc -O0 makes it:
+    ;; arbace.cpp.lower's f and l math names (floorl, sinf, frexpl, ldexpl, powl, ...), the 42 musl-defined names of 854's
+    ;; review (p/refused-musl.txt) but siglongjmp (no prototype)
+    "acosf" "acosl" "asinf" "asinl" "atanf" "atanl" "atan2f" "ceill" "floorl" "cosf" "cosl" "sinf" "sinl" "tanf" "tanl"
+    "coshf" "coshl" "sinhf" "sinhl" "tanhf" "tanhl" "expf" "expl" "logf" "logl" "log10f" "log10l" "powl" "frexpf" "frexpl"
+    "ldexpf" "ldexpl" "modff" "modfl" "acosh" "acoshf" "acoshl" "atanh" "atanhf" "atanhl" "exp10" "exp10f" "exp10l"
+    "nextafter" "nextafterf" "nextafterl" "remquo" "remquof" "remquol" "sincos" "sincosf" "sincosl" "cexp" "cexpf" "cexpl"
+    "cpow" "cpowf" "cpowl" "csqrt" "csqrtf" "csqrtl" "stpncpy" "isblank" "iscntrl" "isgraph" "ispunct" "putc" "dprintf"
+    "vdprintf" "scanf" "fscanf" "sscanf" "vscanf" "vfscanf" "vsscanf" "reallocarray" "strcasestr"
+    ;; and gcc's __has_builtin answers 1 for __builtin__Exit (c/target/has.tsv)
+    "_Exit"})
 
 (def ^:private builtin-natives
   ;; builtins whose meaning is the machine's: natives of tools' natives table (go/arbace/ci/builtins.ae)
@@ -2092,6 +2118,15 @@
       ("__builtin_prefetch") {:k :v :t chk/t-void :n (seq-node-eff (mapv #(effect (ex %)) args) (list 'nop))}
       "__builtin_frame_address" {:k :i :t t :n (if *f* '(fp 0) '(i 0))}
       "__builtin_return_address" {:k :i :t t :n '(i 0)}
+      ;; queue 854's fix round (has.tsv, gcc's names_builtin_p): the builtins gcc's __has_builtin answers 1 for, built as gcc
+      ;; builds them on x86-64: a return address unchanged (builtins.cc's expand_builtin_extract_return_addr and
+      ;; frob_return_addr: no MASK_RETURN_ADDR, no RETURN_ADDR_OFFSET), pause a hint with no effect on the program's state,
+      ;; __builtin_complex (C11's CMPLX; arbace.cpp.lower's long double complex) the value of its parts
+      ("__builtin_extract_return_addr" "__builtin_frob_return_addr") (conv (ex (first args)) t)
+      "__builtin_ia32_pause" {:k :v :t chk/t-void :n (seq-node-eff (mapv #(effect (ex %)) args) (list 'nop))}
+      "__builtin_complex" (if (and (= 2 (count args)) (complex? t))
+                            (cmake t (ex (first args)) (ex (second args)) [])
+                            (refuse :builder "__builtin_complex of other than two parts"))
       ;; queue 522c: gcc's untyped calls (apply-layout above)
       "__builtin_apply_args"
       (do (when (or (nil? *f*) *static-init*) (refuse :builder "__builtin_apply_args outside a function"))
@@ -2425,9 +2460,11 @@
       :else
       (let [lib (when (and nm (str/starts-with? nm "__builtin_")) (subs nm 10))
             ;; queue 854 (after-tag 151; SPEC §14): a builtin ci has no implementation of is refused by name before the run, class
-            ;; builtin, not called as an undefined function (cirun's fault at its first call)
+            ;; builtin, not called as an undefined function (cirun's fault at its first call); its fix round (F0, F2): at the
+            ;; link, where the program's own definitions (test/rust/runtime/ci/builtins.c's __builtin_powi) and what gcc -O0
+            ;; keeps are known (unimplemented-builtin), not here; the call is built as a call of the name
             _ (when (and lib (not (builtin-aliases lib)) (not (builtin-renames lib)) (not (builtin-natives nm)) (not (builtin-machine nm)))
-                (refuse :builtin "the builtin " nm " (not implemented by ci)"))
+                (builtin-ref! nm))
             nm (cond
                  (and lib (builtin-aliases lib)) lib
                  (and lib (builtin-renames lib)) (builtin-renames lib)
@@ -3522,8 +3559,9 @@
 ;; print an identity), and a library unit's fragment, made once, is cached (arbace.c.musl).
 
 (def fragment-version
-  "The fragments' format: in the prebuilt runtime's key (arbace.c.musl/runtime-key)."
-  1)
+  "The fragments' format: in the prebuilt runtime's key (arbace.c.musl/runtime-key). 2 since queue 854's fix round: an item's
+  [:b NAME], an unimplemented builtin it calls (builtin-ref!)."
+  2)
 
 (defn- ex-of
   "An exception as a fragment records it: [:refused CLASS MESSAGE] for a builder's refusal, else [:error MESSAGE]."
@@ -3731,6 +3769,33 @@
         (doseq [[i c] (.get by k)] (include! i c))))
     kept))
 
+(defn- item-refs
+  "A fragment's item's references as unimplemented-builtin takes them: [:f KEY] (the link's key) and [:b NAME]."
+  [frags rk i item]
+  (let [fr (frags i)]
+    (for [ev (:ev item) :when (#{:f :b} (first ev))]
+      (if (= :b (first ev)) ev [:f (rk i (first ((:fns fr) (second ev))))]))))
+
+(defn- unimplemented-builtin
+  "Queue 854's fix round (F0, F2): the unimplemented builtins of a link (builtin-ref!'s, a call no builder path implements),
+  refused by name, class builtin, when what gcc -O0 keeps calls one the program does not define: `cands` [{:k KEY :obj
+  BOOL :refs [[:f KEY] [:b NAME] ...]} ...] (the link's objects and chosen functions, a static function's KEY a vector),
+  `defined?` whether a function of the name is in the link. gcc -O0 keeps every object and function of external linkage,
+  and the static functions those reach (a call, an address taken, an alias's target); it emits no unreferenced static
+  function, so a call in one is no reference (837's kept-refs, its review M2). A program's own definition of a __builtin_
+  name (test/rust/runtime/ci/builtins.c's __builtin_powi) is the call's function. The first refusal by name, then caller."
+  [cands defined?]
+  (let [static? (fn [c] (and (not (:obj c)) (vector? (:k c))))
+        statics (group-by :k (filter static? cands))]
+    (loop [todo (vec (remove static? cands)) seen #{} out []]
+      (if-let [c (peek todo)]
+        (let [ss (distinct (for [[w x] (:refs c) :when (and (= :f w) (vector? x) (not (seen x)))] x))
+              bs (for [[w x] (:refs c) :when (and (= :b w) (not (defined? x)))]
+                   [x (let [k (:k c)] (if (vector? k) (second k) k))])]
+          (recur (into (pop todo) (mapcat statics ss)) (into seen ss) (into out bs)))
+        (when-let [[nm caller] (first (sort out))]
+          (refuse :builtin caller ": the builtin " nm " (not implemented by ci)"))))))
+
 ;; The link's provenance (doc/rust/RUST-EVAL-SURVEY.md, "As built: RES34 (write-ahead)"): with *link-trace* bound to an atom,
 ;; link-text puts in it which of the node program's lines are a fragment's item replayed ({:items {LINE [FRAG :f|:o J]}}: a code
 ;; command of the fragment's Jth function candidate, an init of its Jth object) and each fragment's placeholders' numbers
@@ -3769,7 +3834,7 @@
           replay (fn [i item]
                    (when-let [x (:ex item)] (throw-ex x))
                    (let [fr (frags i) ^objects fm (fmaps i) ^objects sm (smaps i)]
-                     (doseq [ev (:ev item)]
+                     (doseq [ev (:ev item) :when (not= :b (first ev))]
                        (if (= :i (first ev))
                          (.add inits (subst i (second ev)))
                          (let [l (int (second ev))]
@@ -3848,6 +3913,15 @@
       (doseq [x inits] (emit! x))
       (when *link-trace*
         (reset! *link-trace* {:items (into {} tr-items) :fmaps (mapv vec fmaps) :smaps (mapv vec smaps)}))
+      ;; queue 854's fix round: an unimplemented builtin gcc -O0's code calls, refused by name (build-program-direct's the same)
+      (unimplemented-builtin
+       (concat (for [[k c] defs :when (:item c)]
+                 {:k k :obj true :refs (item-refs frags rk (:u c) (:item c))})
+               (for [[k c] chosen]
+                 {:k k :refs (if (:alias c)
+                               [[:f (if-let [te (:te c)] (rk (:u c) (:k te)) (:alias c))]]
+                               (item-refs frags rk (:u c) (:item c)))}))
+       #(.containsKey chosen %))
       (let [main (.get ^HashMap (:fns *p*) "main")]
         (when-not main (refuse :no-main "no main"))
         (emit! (if libc-start
@@ -3878,7 +3952,8 @@
   [units & {:keys [libc-start]}]
   (binding [*p* (new-prog)]
     (let [units (vec (map-indexed (fn [i u] (assoc u :idx i :forms (unit-forms (:rd u)))) units))
-          defs (HashMap.)]
+          defs (HashMap.)
+          dcands (ArrayList.)]               ; unimplemented-builtin's candidates
       ;; the file-scope entries by name, per unit (alias targets)
       (doseq [u units
               f (:forms u)
@@ -3915,7 +3990,9 @@
                 idx (.get ^HashMap (:statics *p*) [:obj k])]
             (when init
               (let [fs (atom {:ni 0 :nf 0 :frame 0 :labels {} :locals {} :addressed #{}})
-                    stores (binding [*static-init* true *f* fs] (build-init-stores t (list 'g idx) (nth f 2) false))]
+                    rs (ArrayList.)
+                    stores (binding [*static-init* true *f* fs *direct-refs* rs] (build-init-stores t (list 'g idx) (nth f 2) false))]
+                (.add dcands {:k k :obj true :refs (vec rs)})
                 (.add ^ArrayList (:inits *p*) (init-cmd fs stores)))))))
 ;; the functions: static ones always, an external one's strong definition over a weak one
       (let [chosen (HashMap.)]
@@ -3949,14 +4026,19 @@
               (emit! (mcode-cmd asm e))
             (if alias
               (let [te (ex-res-name u alias)]
+                (.add dcands {:k k :refs [[:f (if te (global-key te) alias)]]})
                 (if (= :fn (:kind e))
                   (.add ^ArrayList (:aliases *p*) (list 'fnalias (fn-ref e) (if te (fn-ref te) (fn-id alias alias))))
                   ;; a weak alias of an object another unit defines is not taken
                   (when (and te (not (and (.containsKey defs k) (not (:alias (.get defs k))))))
                     (.add ^ArrayList (:aliases *p*) (list 'alias (global-obj-idx e) (global-obj-idx te) 0)))))
-              (let [cmd (build-fn f)]
+              (let [rs (ArrayList.)
+                    cmd (binding [*direct-refs* rs] (build-fn f))]
+                (.add dcands {:k k :refs (vec rs)})
                 (emit! cmd)
-                (doseq [x (:ci/extra (meta cmd))] (emit! x))))))))
+                (doseq [x (:ci/extra (meta cmd))] (emit! x)))))))
+        ;; queue 854's fix round: an unimplemented builtin gcc -O0's code calls, refused by name (link-text's the same)
+        (unimplemented-builtin (vec dcands) #(.containsKey chosen %)))
       ;; the undefined weak objects are at address 0
       (doseq [a (:undefined *p*)] (emit! a))
       (doseq [a (:aliases *p*)] (emit! a))
