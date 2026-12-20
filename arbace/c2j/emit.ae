@@ -136,6 +136,65 @@
 
 (defn- top-name [^String n] (let [i (.indexOf n "$")] (if (neg? i) n (subs n 0 i))))
 
+;; ---------------------------------------------------------------------------------------
+;; lines relative to a unit's base line (DH1, DHS5: doc/DEFINITION-HASH-SURVEY.md §4.4): a unit's
+;; output (its loader method, the classes it makes, the constants it adds to the pools) carries
+;; its source lines less the unit's own first line, its base; the assembly (pool-fields here,
+;; arbace.c2j.main's forms->lists) adds the base back, so that a unit moved in its source changes
+;; the assembly's step alone, and the assembled tree is the one absolute lines made
+
+(defn- line+
+  "Line n moved by d, of n's class (a reader's and a def's lines are Integers, which the pools
+  encode apart from Longs)."
+  [n d]
+  (let [r (+ (long n) (long d))]
+    (if (instance? Integer n) (Integer/valueOf (unchecked-int r)) r)))
+
+(defn shift-lines
+  "Emitted form f with every line it carries moved by d: :c2j/line in the metadata of its seqs,
+  vectors and symbols, a unit's line literal (c2j/line N), and the forms of a link marker's site
+  (c2j/link {...}: its values that are forms)."
+  [f d]
+  (letfn [(m* [x] (let [m (meta x) l (:c2j/line m)] (if (number? l) (assoc m :c2j/line (line+ l d)) m)))
+          (w [x]
+            (cond
+              (seq? x) (let [h (first x)]
+                         (cond
+                           (= 'c2j/link h) (with-meta (list h (reduce-kv (fn [s k v] (if (or (seq? v) (vector? v)) (assoc s k (w v)) s))
+                                                                         (second x) (second x)))
+                                             (m* x))
+                           (and (= 'c2j/line h) (number? (second x))) (with-meta (list h (line+ (second x) d)) (meta x))
+                           :else (with-meta (apply list (map w x)) (m* x))))
+              (vector? x) (with-meta (mapv w x) (m* x))
+              (symbol? x) (if (number? (:c2j/line (meta x))) (with-meta x (m* x)) x)
+              :else x))]
+    (if (zero? (long d)) f (w f))))
+
+(defn const-lines
+  "Constant v with every source position in it moved by d: the :line of a map holding a number
+  :line and :column (a def's metadata, a form's reader metadata), in v, its elements (a list's, a
+  vector's, a map's values) and its metadata, a value rebuilt only where one moved (its kind, its
+  order and its metadata kept: pool-encode's input as before). A set's elements, a map's keys and
+  the values pool-encode prints (records, types) are left as they are, both ways."
+  [v d]
+  (letfn [(position? [m] (and (map? m) (number? (get m :line)) (number? (get m :column))))
+          (w [v]
+            (let [v' (cond
+                       (position? v) (reduce-kv (fn [m k x] (let [x' (if (= :line k) (line+ x d) (w x))]
+                                                         (if (identical? x x') m (assoc m k x'))))
+                                           v v)
+                       (or (instance? IRecord v) (instance? IType v)) v
+                       (map? v) (reduce-kv (fn [m k x] (let [x' (w x)] (if (identical? x x') m (assoc m k x')))) v v)
+                       (vector? v) (let [xs (mapv w v)]
+                                     (if (every? true? (map identical? v xs)) v (with-meta xs (meta v))))
+                       (or (seq? v) (list? v)) (let [xs (doall (map w v))]
+                                                 (if (every? true? (map identical? v xs)) v (with-meta (apply list xs) (meta v))))
+                       :else v)
+                  m (when (and (instance? IObj v') (not (or (instance? IRecord v') (instance? IType v')))) (meta v'))
+                  m' (when m (w m))]
+              (if (and m (not (identical? m m'))) (with-meta v' m') v')))]
+    (if (zero? (long d)) v (w v))))
+
 (defn- pool
   "The constants of top-level class top (a namespace's holder, a deftype, a loader), which its
   member classes share (SA145): an atom {:name :consts :const-map}, made on first use."
@@ -164,7 +223,14 @@
               alias (when prev (.get prev v))]
           (.put m v s)
           (when (and prev (not alias)) (.put prev v (symbol (:name @cls) (name s))))
-          (swap! cls update :consts conj [s ctype v alias])
+          ;; the value as the unit's output holds it, its lines less the unit's base line (DHS5),
+          ;; which pool-fields adds back: [sym type value alias base]
+          ;; (a number that is a def's line, line?: its metadata made by code, emit-def)
+          (let [b (:base ctx)
+                line? (and b (some? v) (identical? v (:line-const ctx)))
+                e [s ctype (cond line? (line+ v (- (long b))) b (const-lines v (- (long b))) :else v) alias b line?]]
+            (swap! cls update :consts conj e)
+            (when-let [uc (:unit-consts ctx)] (swap! uc conj [(:name @cls) e])))
           s))))
 
 (declare emit-value fn-instance)
@@ -377,12 +443,16 @@
       sb)))
 
 (defn- pool-fields
-  "The static fields of constants consts ([sym type value alias] ...): the pool's array, decoded
+  "The static fields of constants consts ([sym type value alias base line?] ...: the value's
+  lines relative to base, its unit's base line, which is added back; line? when the value is a
+  line itself: const-field): the pool's array, decoded
   once (Compiler$AOT/pool), then each constant's field, its element, or for one with an alias
   (a split loader's constant an earlier part made, SA210) that part's field."
   [consts]
   (when (seq consts)
-    (let [pooled (vec (remove #(nth % 3 nil) consts))
+    (let [;; each value with its unit's base line added back (const-field, DHS5)
+          consts (mapv (fn [[s t v alias b line?]] [s t (cond line? (line+ v b) b (const-lines v b) :else v) alias]) consts)
+          pooled (vec (remove #(nth % 3 nil) consts))
           ;; the keywords and symbols of the values, first met first (depth first)
           seen (java.util.LinkedHashSet.)
           walk (fn walk [v]
@@ -1337,10 +1407,24 @@
       (list (with-meta 'arbace.lang.Reflector/invokeConstructor {:param-tags '[java.lang.Class java.lang.Object/1]})
             (constant ctx c) (obj-array ctx (:args n))))))
 
+(defn- meta-line
+  "The :line of def node n's metadata when code makes the metadata (a map holding a fn, as
+  :inline's: its values each a constant of their own) and it is a number: the object, which
+  const-field pools as a line (DHS5); else nil."
+  [n]
+  (when-let [mn (some-> (:meta n) node)]
+    (when (= "map" (:op mn))
+      (some (fn [[k v]]
+              (when (and (= "keyword" (:op (node k))) (= :line (Compiler$AST/literal k)) (= "number" (:op (node v))))
+                (Compiler$AST/literal v)))
+            (partition 2 (:keyvals mn))))))
+
 (defn- emit-def [ctx n top?]
   (let [v (const-field ctx (:var n) 'arbace.lang.Var)
         init (when (:initProvided n) (emit ctx (:init n)))
-        meta (when (:meta n) (list 'cast 'arbace.lang.IPersistentMap (emit ctx (:meta n))))]
+        meta (when (:meta n)
+               (list 'cast 'arbace.lang.IPersistentMap
+                     (emit (if-let [l (meta-line n)] (assoc ctx :line-const l) ctx) (:meta n))))]
     (if top?
       ;; a top-level def of an embedded source (the variant's DefExpr.eval, aot): the root,
       ;; the metadata, then the dynamic flag only when ^:dynamic
@@ -1991,6 +2075,19 @@
       (:unsynchronized-mutable m) {}
       :else {:public true :final true})))
 
+(defn- unit-record
+  "Class record rec as the unit being emitted makes it (DHS5): its members' lines and its own
+  less the unit's base line (ctx's :base), which it keeps as :base for the assembly
+  (class-forms, arbace.c2j.main's forms->lists); as it is outside a unit."
+  [ctx rec]
+  (if-let [b (:base ctx)]
+    (let [b (long b)]
+      (assoc rec
+             :members (shift-lines (:members rec) (- b))
+             :line (let [l (:line rec)] (if (number? l) (- (long l) b) l))
+             :base b))
+    rec))
+
 (defn emit-deftype-class!
   "Defines deftype ox's class (its node), a top-level class named as the deftype, once:
   its fields, constructors, getBasis (and create for a record), and methods
@@ -2079,8 +2176,8 @@
                                        (list 'arbace.lang.Symbol/create nsname)))])))
             members (deep (concat fields-forms [ctor] alt-ctors [basis] (when create [create]) methods load-ns))]
         (swap! (:classes ctx) assoc cname
-               {:name cname :kind :deftype :super 'java.lang.Object :interfaces (class-interfaces ctx ox)
-                :members members :line (:line ox) :source (:source ctx)})))
+               (unit-record ctx {:name cname :kind :deftype :super 'java.lang.Object :interfaces (class-interfaces ctx ox)
+                                 :members members :line (:line ox) :source (:source ctx)}))))
     cname))
 
 (defn emit-fn-class!
@@ -2209,6 +2306,7 @@
                          (class-interfaces ctx ox))]
         (let [members (deep (concat fields [ctor] methods extra))]
         (swap! (:classes ctx) assoc cname
+               (unit-record ctx
                {:name cname
                 :members members
                 :source (:source ctx)
@@ -2226,7 +2324,7 @@
                                                           :let [mn (node m) mask (spec-mask mn)]
                                                           :when mask]
                                                       [(count (:reqParms mn)) mask]))))
-                :line (:line ox)}))))
+                :line (:line ox)})))))
     cname))
 
 ;; ---------------------------------------------------------------------------------------
@@ -2299,13 +2397,32 @@
                                     (list 'new 'java.lang.Object/1
                                           (vec (for [^Class i (.getInterfaces c) :when (not= i arbace.lang.IProxy)]
                                                  (constant ctx i))))))))]
-    (vary-meta
-      (list 'method (with-meta (symbol (str "unit" k)) {:private true :static true}) []
-            (concat (list 'do (list 'arbace.lang.Compiler$AOT/at (list 'unchecked-int line) (list 'unchecked-int column)))
-                    ns-events
-                    (doall proxies)
-                    [code]))
-      assoc :c2j/line line)))
+    ;; its lines less its base line (DHS5), the base kept as :c2j/base for the assembly: the
+    ;; line Compiler$AOT/at marks a marker (c2j/line N) the assembly makes (unchecked-int N)
+    (let [b (:base ctx)
+          f (vary-meta
+              (list 'method (with-meta (symbol (str "unit" k)) {:private true :static true}) []
+                    (concat (list 'do (list 'arbace.lang.Compiler$AOT/at
+                                            (if (number? line) (list 'c2j/line line) (list 'unchecked-int line))
+                                            (list 'unchecked-int column)))
+                            ns-events
+                            (doall proxies)
+                            [code]))
+              assoc :c2j/line line)]
+      (if b
+        (vary-meta (shift-lines (deep f) (- (long b))) assoc :c2j/base b)
+        f))))
+
+(def ^:private absolute-lines
+  "ARBACE_C2J_ABSOLUTE_LINES set: the units' outputs keep absolute lines (no base line), as
+  before DHS5: the control of the assembly's round trip (the tree identical either way)."
+  (some? (System/getenv "ARBACE_C2J_ABSOLUTE_LINES")))
+
+(defn- unit-base
+  "The base line of unit u (DHS5): its first line, the line its output's are relative to; nil
+  (lines absolute) for a unit of no line."
+  [[_ line]]
+  (when (and (number? line) (pos? (long line)) (not absolute-lines)) (long line)))
 
 (defn- unit-ns
   "The namespace unit u was analyzed in: its fn's (kind 1) or its def's, else nil."
@@ -2334,6 +2451,58 @@
   [^String nm]
   (when-not (str/includes? nm ".") [:package ""]))
 
+(def ^:private unit-dump
+  "ARBACE_C2J_UNIT_DUMP, a file each unit's output is described in (DH1's measurement: which
+  units' outputs a change moves), a line a unit: its source, index and base line, then the
+  SHA-256 of its output as stored (lines relative to its base, DHS5) and as assembled (absolute):
+  its loader method, the classes it made and the constants it added, printed with their
+  metadata; nil: none."
+  (System/getenv "ARBACE_C2J_UNIT_DUMP"))
+
+(defn- dump-form
+  "Emitted form f printable alike in every run: a link marker's site without its key (an
+  analysis node) and its consumer's conversion (a fn); without its base line (:c2j/base: the
+  assembly's input, not the unit's output)."
+  [f]
+  (cond
+    (and (seq? f) (contains? (meta f) :c2j/base)) (dump-form (vary-meta f dissoc :c2j/base))
+    (and (seq? f) (= 'c2j/link (first f)))
+    (with-meta (list 'c2j/link (into (sorted-map) (for [[k v] (dissoc (second f) :key :conv :syms)]
+                                                    [k (if (or (seq? v) (vector? v)) (dump-form v) v)])))
+      (meta f))
+    (seq? f) (with-meta (apply list (map dump-form f)) (meta f))
+    (vector? f) (with-meta (mapv dump-form f) (meta f))
+    :else f))
+
+(defn- sha256-hex [^String s]
+  (let [d (.digest (java.security.MessageDigest/getInstance "SHA-256") (.getBytes s "UTF-8"))]
+    (apply str (map #(format "%02x" (bit-and (long %) 0xff)) d))))
+
+(defn- dump-unit!
+  "Describes unit k of source src (unit-dump): base its base line, method its loader method,
+  recs the class records it made, consts the pool entries it added ([pool entry] ...)."
+  [src k base method recs consts]
+  (let [b (long (or base 0))
+        text (fn [d]
+               (binding [*print-meta* true *print-length* nil *print-level* nil *print-dup* false
+                         *print-namespace-maps* false]
+                 (pr-str [(dump-form (shift-lines method d))
+                          (for [r (sort-by :name recs)]
+                            [(:name r) (:kind r) (let [l (:line r)] (if (number? l) (+ (long l) d) l))
+                             (:super r) (:interfaces r) (dump-form (shift-lines (:members r) d))])
+                          ;; (a var and a namespace as the pool holds them: by their names)
+                          (for [[p [sym t v alias _ line?]] consts]
+                            [p sym t (cond (var? v) (list 'var (symbol (str (.-name (.-ns ^Var v))) (str (.-sym ^Var v))))
+                                           (instance? Namespace v) (list 'the-ns (.-name ^Namespace v))
+                                           line? (line+ v d)
+                                           :else (const-lines v d))
+                             alias])])))]
+    (locking unit-dump
+      (let [rel (text 0)]
+        (when (System/getenv "ARBACE_C2J_UNIT_DUMP_TEXT")
+          (spit (str unit-dump ".text") (str src "\t" k "\t" rel "\n") :append true))
+        (spit unit-dump (str src "\t" k "\t" base "\t" (sha256-hex rel) "\t" (sha256-hex (text b)) "\n") :append true)))))
+
 (defn emit-source
   "The Java forms of source path src (scriptbase.ae), compiled from its units: the loader
   class SCRIPTBASE__init's form and the fn classes made, into the atom classes (fn-names: the
@@ -2352,7 +2521,18 @@
                                  ;; the analysis resolved tags lazily, against *ns*: the unit's
                                  ;; namespace while it is emitted
                                  (binding [*ns* (or (unit-ns u) *ns*)]
-                                   (deep (unit-method (assoc ctx :cls cls :unchecked-math um) k u)))))
+                                   (if unit-dump
+                                     (let [before @classes
+                                           uc (atom [])
+                                           m (deep (unit-method (assoc ctx :cls cls :unchecked-math um :base (unit-base u)
+                                                                       :unit-consts uc)
+                                                                k u))
+                                           after @classes]
+                                       (dump-unit! src k (unit-base u) m
+                                                   (for [[nm r] after :when (and (map? r) (not (identical? r (get before nm))))] r)
+                                                   @uc)
+                                       m)
+                                     (deep (unit-method (assoc ctx :cls cls :unchecked-math um :base (unit-base u)) k u))))))
                              ks))
         calls (fn [cname ks] (for [k ks] (list (symbol cname (str "unit" k)))))
         n (count units)]
@@ -2386,7 +2566,7 @@
                                             [(list 'method (with-meta 'init {:static true}) [] nil)
                                              (list 'method (with-meta 'load {:static true}) []
                                                    (concat (list 'do) (calls pname ks) [nil]))])
-                                    assoc :c2j/line (:c2j/line (meta (first ms))))})))]
+                                    assoc :c2j/line (:c2j/line (meta (first ms))) :c2j/base (:c2j/base (meta (first ms))))})))]
         {:name lname
          :form (concat (list 'defclass (with-meta (symbol lname) {:public true :final true :c2j/source file}))
                        (unnamed-package lname)
@@ -2434,7 +2614,8 @@
                 const-forms
                 (:members c)
                 nested))
-      assoc :c2j/line (:line c))))
+      ;; a unit's class: its line relative to its unit's base line, kept as :c2j/base (DHS5)
+      merge (cond-> {:c2j/line (:line c)} (:base c) (assoc :c2j/base (:base c))))))
 
 (defn class-forms
   "The top-level Java forms holding every class of classes (name → record), nested as their
@@ -2453,7 +2634,8 @@
         recs (into {} (for [n all] [n (or (get classes n) {:name n :kind :holder})]))
         ;; member classes in the order of their lines: j2g lays a Java forms file's text out on
         ;; the lines its forms carry (J2G-SPEC §4.3), so lines that go back and forth pad it
-        kids (group-by parent (sort-by (fn [n] [(or (:line (recs n)) 0) n]) all))
+        ;; (by the absolute line: a unit's class's relative line plus its unit's base, DHS5)
+        kids (group-by parent (sort-by (fn [n] (let [r (recs n) l (:line r)] [(if l (+ (long l) (long (or (:base r) 0))) 0) n])) all))
         children-of (fn [n] (map recs (get kids n)))]
     ;; a constant c2j cannot embed (pool-encode's fail) names the top-level class whose pool holds it,
     ;; so the build's error names the namespace (queue 206's low)

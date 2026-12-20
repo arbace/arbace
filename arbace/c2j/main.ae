@@ -49,13 +49,16 @@
                                       (for [m (get ms n)] [(nth m 3) (seq (nth m 4)) (nth m 5)]))]))))
 
 (defn- clean-meta
-  "The metadata m of an emitted form for printing: the back end's line (:c2j/line) as :line;
-  the reader's positions of the back end's own source dropped."
-  [m]
-  (let [l (:c2j/line m)
-        m (dissoc m :line :column :c2j/line)
-        m (if (and l (pos? l)) (assoc m :line l) m)]
-    (not-empty m)))
+  "The metadata m of an emitted form for printing: the back end's line (:c2j/line, relative to
+  base, its unit's base line when in a unit's output: DHS5) as :line; the reader's positions of
+  the back end's own source dropped."
+  ([m] (clean-meta m nil))
+  ([m base]
+   (let [l (:c2j/line m)
+         l (if (and (number? l) base) (+ (long l) (long base)) l)
+         m (dissoc m :line :column :c2j/line :c2j/base)
+         m (if (and l (pos? l)) (assoc m :line l) m)]
+     (not-empty m))))
 
 (def ^:private ^:dynamic *link*
   "The resolution of a call site's link marker (arbace.c2j.emit's emit-link-site) into its code,
@@ -67,18 +70,28 @@
   a line of its own given the enclosing form's (line): the Java forms' analysis gives a form
   without one the reader's line in the printed file, and j2g lays the Go text out on the lines
   (J2G-SPEC §4.3), so lines that went back and forth would pad it. A link marker becomes its
-  code (*link*)."
-  ([f] (forms->lists f nil))
-  ([f line]
-   (cond
-     (and (seq? f) (= 'c2j/link (first f))) (forms->lists (vary-meta (*link* f) merge (meta f)) line)
-     (seq? f) (let [m (clean-meta (meta f))
-                    l (or (:line m) line)]
-                (with-meta (apply list (map #(forms->lists % l) f))
-                  (if (and l (not (:line m))) (assoc m :line l) m)))
-     (vector? f) (with-meta (mapv #(forms->lists % line) f) (clean-meta (meta f)))
-     (symbol? f) (with-meta f (clean-meta (meta f)))
-     :else f)))
+  code (*link*).
+
+  The assembly of the units' outputs (DHS5): a unit's forms carry lines relative to its base
+  line, which a form of a unit holds as :c2j/base (its loader method, its classes:
+  arbace.c2j.emit's shift-lines), base the base in effect, added back here; a unit's line
+  marker (c2j/line N) becomes (unchecked-int N+base)."
+  ([f] (forms->lists f nil nil))
+  ([f line] (forms->lists f line nil))
+  ([f line base]
+   (let [base (or (:c2j/base (meta f)) base)]
+     (cond
+       (and (seq? f) (= 'c2j/link (first f))) (forms->lists (vary-meta (*link* f) merge (meta f)) line base)
+       (and (seq? f) (= 'c2j/line (first f))) (forms->lists (with-meta (list 'unchecked-int (+ (long (second f)) (long (or base 0))))
+                                                              (meta f))
+                                                            line base)
+       (seq? f) (let [m (clean-meta (meta f) base)
+                      l (or (:line m) line)]
+                  (with-meta (apply list (map #(forms->lists % l base) f))
+                    (if (and l (not (:line m))) (assoc m :line l) m)))
+       (vector? f) (with-meta (mapv #(forms->lists % line base) f) (clean-meta (meta f) base))
+       (symbol? f) (with-meta f (clean-meta (meta f) base))
+       :else f))))
 
 (defn- write-form [^java.io.Writer w f]
   (binding [*out* w *print-meta* true *print-length* nil *print-level* nil *print-dup* false

@@ -217,6 +217,29 @@ arbace-2026's 1,260 commits from 2026-12-06 to its final tag that touched the ke
 `bin/lib` files no build reads, such as `frozen.bash`, `gate-run.bash` and the crop list in `version.bash`), 34 would have
 reused the first build.
 
+## c2j's units' lines relative to their base line (DH1, DHS5, 2026-12-20, write-ahead: branch `dh1-1220`, after the tag)
+
+The definition-hash survey's DHS5 (a) (doc/DEFINITION-HASH-SURVEY.md §4.4, §8; the user 2026-12-18): what c2j emits for a unit
+(a top-level form: its loader method `unitK`, the classes it makes, the constants it adds to a pool) carries its source lines
+less the unit's first line, its base line, so that a unit moved in its source (lines added or removed above it) emits the same
+output; the assembly adds the base back, and the tree is the one absolute lines made, byte for byte.
+
+- The output (arbace/c2j/emit.ae): `unit-method` relativises its method by `shift-lines` and keeps the base as `:c2j/base`; its
+  `Compiler$AOT/at` line is a marker `(c2j/line N)`; a class record (`unit-record`) keeps relative `:line`, relative members and
+  `:base`; a pool entry (`const-field`) is `[sym type value alias base line?]`, the value's positions relative (`const-lines`:
+  a map holding a number `:line` and `:column`, a def's metadata or a form's reader metadata, in the value, its elements and its
+  metadata; `line?` a number that is a def's line itself, its metadata made by code, `meta-line`).
+- The assembly: `pool-fields` adds each entry's base back before encoding; `class-forms` orders member classes by the absolute
+  line; arbace/c2j/main.ae's `forms->lists` adds the base in effect (`:c2j/base`) to `:c2j/line` and makes the marker
+  `(unchecked-int N+base)`.
+- `ARBACE_C2J_ABSOLUTE_LINES` keeps absolute lines (the control: the same tree); `ARBACE_C2J_UNIT_DUMP=FILE` describes each
+  unit's output, SHA-256 as stored and as assembled (`_TEXT` the text too): the measurement.
+- Proof: `test/c2j/line-shift-test.bash` (by hand, about four minutes on stage 0): 530 of 2,676 units moved, none of their outputs
+  as stored changed, all 530 as assembled did (the control), the tree the absolute lines' byte for byte (136 files). With
+  `ARBACE_C2J_ABSOLUTE_LINES` it fails (the 530 change). Owed after a build: the whole tree against the base's, the fixpoint.
+- Not yet: constants numbered per pool and ids per source (DHS6): an edit that adds a constant or a fn still moves the later units
+  of its source; j2g's output stays per package, laid out on absolute lines (DH3).
+
 ## The build in bounded steps (2026-11-20, write-ahead)
 
 The user (2026-11-20): javac's tool build is a real bottleneck; split it into digestible chunks.
