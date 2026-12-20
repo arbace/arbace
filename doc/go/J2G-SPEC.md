@@ -746,7 +746,11 @@ calls members by name must root the members it may call (§10.6; amendment P2, a
     stack overflow between 100,000 and 1,000,000 levels and the evaluated one threw StackOverflowError near
     10,000, so 1000 refuses by name on both. The literals `true`, `false` and `null` are compared in place
     (`String.startsWith` at the offset), not on `(subs s i)`, which made a large array of them quadratic. Held by
-    `bin/j2g-unit`'s `read-json-bounds`;
+    `bin/j2g-unit`'s `read-json-bounds`. Since queue 856 (after-tag 154 and its addendum): a `\` ending the text, a
+    `\u` without 4 hex digits and a token that is no number are refused as "JSON: ... at I" at the escape or the
+    token (they threw StringIndexOutOfBounds, NumberFormatException or IllegalArgumentException); an integer beyond
+    Long's range is read as a BigInt, exactly (RFC 8259 §6 leaves the range to the reader; Clojure's data.json reads
+    it so), every other integer a Long as before. Held by `read-json-escapes-numbers`;
   - **reflective sites of constant names**, in the program's own classes (`nm/own-class?`): `Class.forName("p.C")`
     and `ClassLoader.loadClass` root C's initializer (rooted, not run: the run initializes as the JVM does, A18);
     `C.class.getMethod("m", ...)`, `getDeclaredMethod` C's

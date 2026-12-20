@@ -377,7 +377,7 @@
 
 ;; ---------------------------------------------------------------------------------------
 ;; JSON (the metadata's format): a reader of RFC 8259's grammar into maps, vectors, strings, numbers
-;; (Long or Double), true, false and nil
+;; (Long, a BigInt beyond Long's range, or Double), true, false and nil
 
 (defn- json-fail [^String s i what]
   (throw (ex-info (str "JSON: " what " at " i) {:at i})))
@@ -440,9 +440,15 @@
                                    (let [c (.charAt s i)]
                                      (cond
                                        (= c \") [(str sb) (inc i)]
-                                       (= c \\) (let [e (.charAt s (inc i))]
+                                       ;; after-tag 154 (queue 856): a \ ending the text and a \u without 4 hex digits refused
+                                       ;; as "JSON: ..." at the escape (they threw StringIndexOutOfBounds and NumberFormatException)
+                                       (= c \\) (let [_ (when (>= (inc i) n) (json-fail s i "an escape at the end of the text"))
+                                                    e (.charAt s (inc i))]
                                                   (case e
-                                                    \u (do (.append sb (char (Integer/parseInt (subs s (+ i 2) (+ i 6)) 16)))
+                                                    \u (do (when-not (and (<= (+ i 6) n)
+                                                                           (every? #(<= 0 (Character/digit (.charAt s (int %)) 16)) (range (+ i 2) (+ i 6))))
+                                                             (json-fail s i "a \\u escape without 4 hex digits"))
+                                                           (.append sb (char (Integer/parseInt (subs s (+ i 2) (+ i 6)) 16)))
                                                            (recur (+ i 6)))
                                                     (do (.append sb (case e \b \backspace \f \formfeed \n \newline
                                                                       \r \return \t \tab e))
@@ -455,7 +461,16 @@
                                                   (recur (inc j)) j))
                                   t (subs s i j)]
                               (when (= i j) (json-fail s i (str "an unexpected " c)))
-                              [(if (re-find #"[.eE]" t) (Double/parseDouble t) (Long/parseLong t)) j])))))
+                              ;; after-tag 154's addendum (queue 856): an integer beyond Long's range is read as a BigInt
+                              ;; (RFC 8259 §6 leaves the range to the reader; Clojure's data.json reads it so), a Long
+                              ;; otherwise; a token that is no number is refused as "JSON: ..." (it threw NumberFormatException)
+                              [(try (if (re-find #"[.eE]" t)
+                                      (Double/parseDouble t)
+                                      (try (Long/parseLong t)
+                                           (catch NumberFormatException e
+                                             (if (re-matches #"-?[0-9]+" t) (bigint t) (throw e)))))
+                                    (catch NumberFormatException _ (json-fail s i (str "a malformed number " t))))
+                               j])))))
         [v i] (value 0 0)]
     (when (< (ws i) n) (json-fail s i "text after the value"))
     v)))

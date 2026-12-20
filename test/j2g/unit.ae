@@ -4197,6 +4197,47 @@
                  (and (vector? v) (= k (count v)) (= [true false nil] (subvec v 0 3)))
                  (if (= v :timeout) "timed out after 10 s" (pr-str (if (vector? v) (count v) v)))))))))
 
+(defn test-read-json-escapes-numbers
+  "queue 856 (after-tag 154 and its addendum): meta/read-json refuses a \\ ending the text and a \\u escape without 4 hex
+  digits as \"JSON: ...\" at the escape's offset (they threw StringIndexOutOfBounds and NumberFormatException, which the
+  callers caught as any error), and a token that is no number likewise; it reads an integer beyond Long's range as a BigInt,
+  exactly (RFC 8259 §6; Clojure's data.json), and every integer in Long's range as a Long, as before: Long/MAX_VALUE and
+  MIN_VALUE Longs, one past each a BigInt."
+  []
+  (let [read (fn [s] (try (meta/read-json s)
+                          (catch Throwable t (if (ex-data t) [::refused (ex-data t) (.getMessage t)] [::threw (.getName (class t))]))))
+        refused? (fn [r at what] (and (vector? r) (= ::refused (first r)) (= {:at at} (second r))
+                                      (= (str "JSON: " what " at " at) (nth r 2))))]
+    (doseq [[s at what] [["\"a\\" 2 "an escape at the end of the text"]
+                         ["[\"\\" 2 "an escape at the end of the text"]
+                         ["\"\\u12\"" 1 "a \\u escape without 4 hex digits"]
+                         ["\"\\u12" 1 "a \\u escape without 4 hex digits"]
+                         ["[\"x\\u00G1\"]" 3 "a \\u escape without 4 hex digits"]
+                         ["\"\\u-123\"" 1 "a \\u escape without 4 hex digits"]
+                         ["[1-2]" 1 "a malformed number 1-2"]
+                         ["-" 0 "a malformed number -"]
+                         ["[1.2.3]" 1 "a malformed number 1.2.3"]]]
+      (let [r (read s)]
+        (check (str "read-json: " (pr-str s) " refused as \"JSON: " what " at " at "\"") (refused? r at what) (pr-str r))))
+    (check "read-json: a \\u escape of 4 hex digits reads" (= ["A\u00e9" "\uD83D"] (read "[\"\\u0041\\u00E9\",\"\\ud83d\"]"))
+           (pr-str (read "[\"\\u0041\\u00E9\",\"\\ud83d\"]")))
+    (let [big "123456789012345678901234567890123456789012"
+          v (read (str "[" big ",-" big "]"))]
+      (check "read-json: a 42-digit integer read exactly, a BigInt, and its negative"
+             (and (vector? v) (= [(bigint big) (- (bigint big))] v) (every? #(instance? arbace.lang.BigInt %) v)
+                  (= big (str (first v))))
+             (pr-str v)))
+    (doseq [[t want cls] [["9223372036854775807" Long/MAX_VALUE Long]
+                          ["9223372036854775808" (+ (bigint Long/MAX_VALUE) 1) arbace.lang.BigInt]
+                          ["-9223372036854775808" Long/MIN_VALUE Long]
+                          ["-9223372036854775809" (- (bigint Long/MIN_VALUE) 1) arbace.lang.BigInt]
+                          ["0" 0 Long] ["-17" -17 Long] ["1.5" 1.5 Double] ["-2e3" -2000.0 Double]]]
+      (let [v (read (str "{\"n\":" t "}"))
+            x (when (map? v) (get v "n"))]
+        (check (str "read-json: " t " read as a " (.getSimpleName ^Class cls) ", exactly")
+               (and (instance? cls x) (= want x) (= (str want) (str x)))
+               (pr-str v (some-> x class)))))))
+
 (defn -main [& args]
   ;; J2G_UNIT_ONLY=NAME: the one test test-NAME (a fixture's turn by hand)
   (when-let [only (System/getenv "J2G_UNIT_ONLY")]
@@ -4243,6 +4284,7 @@
   (test-inner-ctor-annotations)
   (test-program-meta)
   (test-read-json-bounds)
+  (test-read-json-escapes-numbers)
   (test-reflective-sites)
   (test-roots-by)
   (test-roots-by-world)
