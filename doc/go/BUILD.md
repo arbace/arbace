@@ -254,7 +254,8 @@ output; the assembly adds the base back, and the tree is the one absolute lines 
   its foreign lines; a foreign line inside the span, or a macro of the same source above the unit, cannot be told from its own.
   "No foreign line listed" does not prove a unit safe to reuse: DH2's key for a unit must hold, beside its position-free text,
   everything a stored output can read that is not the unit's own text. Measured by the review of the fix round (b99a0d6b1), five
-  inputs, each of which changes a unit's output as stored under a pure line shift or a reordering with no foreign line listed:
+  inputs, each of which changes a unit's output as stored under a pure line shift or a reordering ((a)'s units list a foreign
+  line, of a source that no macro of the unit names; (b)'s, (d)'s and (e)'s list none):
   (a) the definition line of a called function: a call to a `^long` or `^double` function takes the var's metadata merged under
   the form's, and a call a macro writes has no line of its own, so it takes the callee's `defn` line (Compiler.ae at 3257 and
   3269), a source the unit's macros do not name (16 units of `arbace/repr/python/lex.ae` hold `make-token*`'s line);
@@ -267,8 +268,10 @@ output; the assembly adds the base back, and the tree is the one absolute lines 
   (e) an `:inline` def whose line equals its column: the two cached Integers are one pool entry, so a one-line shift renumbers
   that unit's constants and every later unit's.
   A recorder of a unit's macro expansions (an event of `Compiler$Image`'s recorder, a change of the runtime: proposed, not built)
-  would not cover them. Until DH2's key covers (a) to (e), it can key a unit by its namespace's closure's positioned text
-  (conservative), and its oracle test must include these shapes. This section builds nothing of DH2.
+  would not cover them. Until DH2's key covers them, the positioned text of a unit's namespace's closure in the key covers (a),
+  (b), (d) and (e), and not (c): a link id counts the sites of every source compiled before, in the closure or not, so the key
+  needs the run's sources in their order too, or the ids numbered per unit first. DH2's oracle test must include these shapes.
+  This section builds nothing of DH2.
 - Known limits (listed, not fixed): a top-level quoted, deref, fn-literal or syntax-quoted form (`'(a b)`, `@(...)`, `#(...)`,
   `` `(...) ``) has no reader line of its own and keeps another form's as its base, as a vector, map or set did before L3
   (`coll-unit?` excludes sequences: it changes as stored under a shift; none found at column 1 in `arbace/`); a line added inside
