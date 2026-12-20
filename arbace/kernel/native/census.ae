@@ -41,7 +41,7 @@
               (:params as))
         (when (> (long (n/fn-wlimbs ops)) (long max-limbs)) "a wide type over the ISA's limbs")
         (when (some #(> (long %) (long n/max-inline)) ret-aggs) "an aggregate result over 256 bytes")
-        (when wret? "a wide result of no known type or over two limbs")
+        (when wret? "a wide result of no known type or over the ISA's limbs")
         "another condition")))
 
 (defn- no-plan
@@ -54,17 +54,17 @@
     (cond
       (some keyword? marks) "__builtin_va_arg_pack() passed on"
       (< (+ (count xs) sret) np) "fewer arguments than parameters"
-      (and (:variadic c) (some (fn [[_ _ kk]] (= :w kk)) (drop (- np sret) xs))) "a wide variadic argument (over two limbs, or of no known type)"
+      (and (:variadic c) (some (fn [[_ _ kk]] (= :w kk)) (drop (- np sret) xs))) "a wide variadic argument (over the area's limbs, or of no known type)"
       (and (:variadic c) (some (fn [[_ m _]] (and (vector? m) (> (n/lng (second m)) (long n/max-inline)))) (drop (- np sret) xs)))
       "an aggregate variadic argument over 256 bytes"
       :else "an argument or result of another class, or the call's shape")))
 
 (defn construct
-  "The construct of the operation o of the unit: callees fid -> its native frame, codes fid -> its core.code, names fid -> its
-  name; wtys the wide types of o's function's values."
-  [o {:keys [callees codes names max-limbs fnrefs wtys wregs]}]
+  "The construct of the operation o of the unit: callees fid -> its native frame, codes fid -> its core.code; wtys the wide
+  types of o's function's values, stride its wide registers'."
+  [o {:keys [callees codes max-limbs fnrefs wtys wregs stride]}]
   (let [opts (k/op-opts o) as (:attrs opts) [ocls rcls] (n/op-sig opts) args (nth o 3) [res] (nth o 1)
-        plan (fn [c args ocls] (binding [n/*wtys* (atom wtys) n/*wregs* wregs] (n/call-plan c as args ocls)))]
+        plan (fn [c args ocls] (binding [n/*wtys* (atom wtys) n/*wregs* wregs n/*wstride* stride] (n/call-plan c as args ocls)))]
     (case (str (k/op-name o))
       "core.call" (let [fid (when (number? (:fn as)) (n/lng (:fn as)))]
                     (if-let [c (get callees fid)]
@@ -84,18 +84,20 @@
   [unit text]
   (let [forms (:forms (k/read-unit unit))
         codes (into {} (for [x forms :when (= 'core.code (k/op-name x))] [(n/lng (:fn (:attrs (k/op-opts x)))) x]))
-        callees (n/unit-callees forms)
+        wrets (n/unit-wrets forms)
+        callees (binding [n/*wrets* wrets] (n/unit-callees forms))
         fnrefs (vec (sort (set (for [x forms o (cons x (n/walk-ops (:regions (k/op-opts x)))) :when (= 'core.fn-ref (k/op-name o))]
                                  (n/lng (:fn (:attrs (k/op-opts o))))))))
         env {:callees callees :codes codes :fnrefs fnrefs :max-limbs (get n/*isa* :max-limbs 2)}
         info (memoize (fn [fid] (let [ops (vec (n/walk-ops (:regions (k/op-opts (codes fid)))))]
                                   {:ops ops
-                                   :wtys (into {} (for [o ops :let [[r] (nth o 1) ty (:ty (:attrs (k/op-opts o)))] :when (and r ty)] [r ty]))
+                                   :wtys (into {} (for [o ops :let [[r] (nth o 1) ty (or (:ty (:attrs (k/op-opts o))) (:name (binding [n/*wrets* wrets] (n/call-wtype o))))] :when (and r ty)] [r ty]))
+                                   :stride (binding [n/*wrets* wrets] (n/fn-wstride ops (get n/*isa* :max-limbs 2)))
                                    :wregs (into {} (for [o ops :let [[r] (nth o 1) [_ rc] (n/op-sig (k/op-opts o))] :when (and r (= :w rc))] [r 0]))})))]
     (vec (for [l (str/split-lines text) :when (not (str/blank? l))
                :let [[fid fname op kind cnt] (str/split l #"\t") fid (parse-long fid) op (parse-long op)
-                     {:keys [ops wtys wregs]} (info fid)]]
-           [fid fname kind (if (neg? op) "a wide yield Go copies" (construct (nth ops op) (assoc env :wtys wtys :wregs wregs))) (parse-long cnt)]))))
+                     {:keys [ops wtys wregs stride]} (info fid)]]
+           [fid fname kind (if (neg? op) "a wide yield Go copies" (construct (nth ops op) (assoc env :wtys wtys :wregs wregs :stride stride))) (parse-long cnt)]))))
 
 (defn -main [dir & args]
   (let [isa (or (second (drop-while #(not= "--isa" %) args)) "arm64")

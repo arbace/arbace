@@ -229,6 +229,7 @@
 (def ^:dynamic *abi-mutants* #{}) ; queue 832's controls of ci's convention (emit --agg-off, --agg-byref, --agg-short,
                                ; --sret-off, --ret-nocopy, --va-skew, --icall-first, --wide-notop, and the review's: --rets-any,
                                ; --shape-any, --va-noround, --vargs-any, --sret-skew): each a rule broken, the judge must reject
+(def ^:dynamic *wrets* {})     ; a function whose every wide return's type is known -> that type (unit-wrets, queue 862)
 (def max-icands
   "The most candidates an indirect call compares its pointer with (queue 832, CR12-P39): more, and the rest are its step."
   8)
@@ -391,6 +392,12 @@
                                                 (bit-and x (unsigned-bit-shift-right -1 (- 64 r))))))]
     (update ls (dec (count ls)) fix)))
 
+(defn call-wtype
+  "The wide type of the call o's result, its callee's declared return's (unit-wrets); nil when it has none known."
+  [o]
+  (when (= 'core.call (k/op-name o))
+    (let [as (:attrs (k/op-opts o))] (when (number? (:fn as)) (get *wrets* (lng (:fn as)))))))
+
 (defn fn-wlimbs
   "The most limbs of a wide type the code command's operations ops name (:ty of a wide result or of an operation over wide
   operands, :from of a wide operand), at least 2."
@@ -405,9 +412,9 @@
 
 (defn fn-wstride
   "The stride of the code command op's wide registers (*wstride*): one more than the most limbs of a wide type its operations
-  name (fn-wlimbs), at least 3, at most one more than the ISA's :max-limbs (2 when it has none)."
+  name (fn-wlimbs) or its calls return (call-wtype, queue 862), at least 3, at most one more than the ISA's :max-limbs."
   [ops max-limbs]
-  (inc (min max-limbs (fn-wlimbs ops))))
+  (inc (min max-limbs (reduce max (fn-wlimbs ops) (keep #(:limbs (call-wtype %)) ops)))))
 
 (def wide-heads
   '#{.LoadWide .Norm .Add .Sub .Mul .And .Or .Xor .Neg .Not .Shl .Shr .Conv crt/WFromInt64 crt/WFromUint64 crt/WFromFloat64
@@ -632,7 +639,8 @@
         [ocls rcls] (op-sig opts)
         [res] (nth op 1)
         args (nth op 3)]
-    (when (and res (= :w rcls) (:ty as) *wtys*) (swap! *wtys* assoc res (:ty as)))
+    (when (and res (= :w rcls) *wtys*)
+      (when-let [ty (or (:ty as) (:name (call-wtype op)))] (swap! *wtys* assoc res ty)))
     (if-let [fw (or (some #{:f :w} ocls) (#{:f :w} rcls))]
       ;; a value of class f (step 4 of queue 686) or w (§16): a table operation's templates, with the fallback its step when they
       ;; refuse; calls and returns as class i's (queue 819, CR12-P36 (b): a natively called frame has its own wide area, so a
@@ -648,10 +656,10 @@
         (and (= 'core.return opname) (not *callable*) (empty? as)) (exit! (new-exit! :ret op nil))
         (and (= 'core.return opname) *callable* (empty? as) (= [:f] ocls) (get *fregs* (first args)))
         (return! (new-exit! :ret op nil) [:f (get *fregs* (first args))])
-        ;; to a native caller (queue 819, CR12-P36 (b)) a wide value's two limbs and count from the area (callee-frame: a type
-        ;; known of at most two limbs)
+        ;; to a native caller (queue 819, CR12-P36 (b)) a wide value's two limbs and count from the area, or (queue 862,
+        ;; CR12-P42 (b)) of a type of more limbs its first limb's address and its count
         (and (= 'core.return opname) *callable* (empty? as) (= [:w] ocls) (contains? *wregs* (first args)))
-        (return! (new-exit! :ret op nil) [:w (get *wregs* (first args))])
+        (return! (new-exit! :ret op nil) [:w (get *wregs* (first args)) (:wret (get *callees* *fid*))])
         ;; control of class f or w (queue 692): its yields copied
         (and (#{'scf.if 'scf.seq 'scf.stmt-expr} opname) res (#{:f :w} rcls) (every? #{:i} ocls) (= (if (= 'scf.if opname) 2 1) (count rs)))
         (value-op! opname rs res args)
@@ -777,7 +785,7 @@
   area's start). A plan
   [[KIND SLOT-OR-OFF X VALUE] ...] with :va the varargs area's size, or nil when the call cannot be native (a mark ci's Call
   reads otherwise: __builtin_va_arg_pack's :pack; a parameter's kind the argument's is not; a wide variadic argument of no
-  known type or of more than two limbs)."
+  known type or of more limbs than the area's registers)."
   [c as args ocls]
   (let [sret (when-let [[sv off] (:sret as)] (when-not (zero? (lng sv)) (lng off)))
         marks (:args as)]
@@ -801,10 +809,11 @@
                                   (nil? acc) nil
                                   (vector? m) (-> acc (update :plan conj [:vm off (lng (second m)) a]) (update :va + (argsize k m)))
                                   (#{:i :f} k) (-> acc (update :plan conj [(if (= :i k) :vi :vf) off nil a]) (update :va + 8))
-                                  ;; a wide one (CR12-P41 (b)): its limbs' words, of a type known (its operation's :ty) of at
-                                  ;; most two limbs, the caller's area holding it with that count (else the slow path)
+                                  ;; a wide one (CR12-P41 (b)): its limbs' words, of a type known (its operation's :ty, its
+                                  ;; callee's return's, queue 862) of as many limbs as the area's registers have (queue 862:
+                                  ;; CR12-P42 (b)), the caller's area holding it with that count (else the slow path)
                                   (= :w k) (let [t (some-> *wtys* deref (get a) wtype)]
-                                             (when (and t (<= (:limbs t) 2) (contains? *wregs* a))
+                                             (when (and t (<= (:limbs t) (dec *wstride*)) (contains? *wregs* a))
                                                (-> acc (update :plan conj [:vw off t a]) (update :va + (* 8 (:limbs t))))))
                                   :else nil)))
                             {:plan [] :va 0} extra)]
@@ -837,7 +846,8 @@
                          (or (nil? res) (and (#{:i :f :w} rcls)
                                              (or (seq (:rets c)) (:rets-any *abi-mutants*))
                                              (every? #{rcls} (:rets c))
-                                             (or (not= :w rcls) (contains? *wregs* res))))
+                                             (or (not= :w rcls) (and (contains? *wregs* res)
+                                                                     (<= (:limbs (:wret c) 2) (dec *wstride*))))))
                          (or (not indirect) (:shape-any *abi-mutants*)
                              (and (if (:variadic c) (>= nx (count (:params c))) (= nx (count (:params c))))
                                   (= sret? (boolean (:ret-agg c))))))
@@ -895,19 +905,49 @@
       (walk rs))
     @out))
 
+(declare walk-ops)
+
+(defn- wjoin
+  "The one type of ts, :any (a type not known yet, unit-wrets's) aside; :any when all are; nil when two differ."
+  [ts]
+  (let [ts (distinct (remove #{:any} ts))]
+    (case (count ts) 0 :any 1 (first ts) nil)))
+
 (defn- wide-value-type
   "The wide type of the value v of a code command (prod: a value's operation): its operation's :ty, or a value operation's
-  (scf.if, scf.seq, scf.stmt-expr) when its yields' types agree; nil when unknown (a call's result)."
-  [prod v depth]
+  (scf.if, scf.seq, scf.stmt-expr) when its yields' types agree, or a call's by unknown-call (the call's operation -> its
+  type); nil when unknown."
+  [prod v depth of-call]
   (when (pos? depth)
     (when-let [o (prod v)]
       (let [opts (k/op-opts o) ty (:ty (:attrs opts))]
         (cond
+          (= 'core.call (k/op-name o)) (of-call o)
           (and ty (re-matches #"[suqd][0-9]+" (nm ty))) (wtype ty)
           ('#{scf.if scf.seq scf.stmt-expr} (k/op-name o))
           (let [ts (for [r (:regions opts) y (region-ops r) :when (= 'scf.yield (k/op-name y))]
-                     (wide-value-type prod (first (nth y 3)) (dec depth)))]
-            (when (and (seq ts) (every? some? ts) (apply = ts)) (first ts))))))))
+                     (wide-value-type prod (first (nth y 3)) (dec depth) of-call))]
+            (when (and (seq ts) (every? some? ts)) (wjoin ts))))))))
+
+(defn unit-wrets
+  "The wide return types of the unit's functions (queue 862, CR12-P42 (b)): fid -> the one type of every wide value it returns,
+  a returned call's its callee's; the least fixpoint over the unit's calls (a function's own calls of itself add nothing),
+  none for a function returning a value of no known type or values of two types. emit --no-wrets knows none (a control)."
+  [forms]
+  (let [known (into {} (for [x forms :when (= 'core.code (k/op-name x))
+                             :let [ops (walk-ops (:regions (k/op-opts x)))
+                                   rs (for [o ops :when (= 'core.return (k/op-name o)) :let [[oc] (op-sig (k/op-opts o))] :when (= [:w] (vec oc))]
+                                        (first (nth o 3)))]
+                             :when (seq rs)]
+                         [(lng (:fn (:attrs (k/op-opts x)))) [(into {} (for [o ops :let [[r] (nth o 1)] :when r] [r o])) (vec rs)]]))]
+    (if (:no-wrets *abi-mutants*)
+      {}
+      ;; a type, :any (no return's type known yet) or nil (of no known type)
+      (loop [m (zipmap (keys known) (repeat :any))]
+        (let [of-call (fn [o] (let [f (:fn (:attrs (k/op-opts o)))] (when (number? f) (get m (lng f)))))
+              m2 (into {} (for [[fid [prod rs]] known :let [ts (mapv #(wide-value-type prod % 16 of-call) rs)]]
+                            [fid (when (and (get m fid) (every? some? ts)) (wjoin ts))]))]
+          (if (= m m2) (into {} (filter (comp map? val) m)) (recur m2)))))))
 
 (defn- wide-param
   "A parameter in memory of a wide type (ci's Param of K m, Wide: [:mem OFF TYPE]) the caller's template stores (queue 819,
@@ -938,7 +978,8 @@
   "A code command's frame when it can be called natively (§15): every parameter a slot, integer or float (queue 692), a wide
   type's in memory of at most two limbs (queue 819, CR12-P36 (b): the caller stores it in the callee's C frame), or an
   aggregate's of at most max-inline bytes (queue 832: the caller copies it into the C frame); variadic or not (queue 832: not
-  reading ci's own list of its further arguments); an aggregate's return of at most max-inline bytes (queue 832, ci's RetM), a wide return only of a type known of at most two limbs, every wide type it names within the ISA's
+  reading ci's own list of its further arguments); an aggregate's return of at most max-inline bytes (queue 832, ci's RetM), a wide return only of one type known (queue 862: a returned call's its
+  callee's, of any limbs the area's registers have), every wide type it names within the ISA's
   stride (its wide registers' native area in the arena, after its float slots); {:NI :ni :NF :nf :NW :wstride :frame :params
   [[CLASS SLOT-OR-OFF F32-OR-TYPE] ...] :rets #{CLASS} :ret-agg BOOL :ret-f32 BOOL} (its integer slots, then its float slots, then its wide
   registers, in the arena), else nil."
@@ -952,7 +993,7 @@
         ps (:params as)
         prod (into {} (for [o ops :let [[r] (nth o 1)] :when r] [r o]))
         wrets (for [o ops :when (= 'core.return (k/op-name o)) :let [[oc] (op-sig (k/op-opts o))] :when (= [:w] (vec oc))]
-                (wide-value-type prod (first (nth o 3)) 16))
+                (wide-value-type prod (first (nth o 3)) 16 call-wtype))
         rets (set (for [o ops :when (= 'core.return (k/op-name o)) :let [[oc] (op-sig (k/op-opts o))] :when (seq oc)] (first oc)))]
     (when (and ;; a variadic function (queue 832): its further arguments in memory above its frame, as ci's Call writes them;
                ;; not one reading ci's own list of them (Frame.VArgs: __builtin_va_arg_pack and its length), which a natively
@@ -964,7 +1005,7 @@
                              ops))
                (every? (fn [p] (or (and (#{2 3} (count p)) (= :slot (first p))) (wide-param p max-limbs) (agg-param p))) ps)
                (<= (fn-wlimbs ops) max-limbs)
-               (every? (fn [t] (and t (<= (:limbs t) 2))) wrets)
+               (every? (fn [t] (and t (<= (:limbs t) max-limbs))) wrets) (<= (count (distinct wrets)) 1)
                (every? (fn [o] (or (not= 'core.return (k/op-name o)) (empty? (:attrs (k/op-opts o))) (agg-ret? o))) ops)
                (not-any? (fn [o] (= 'cf.indirect-br (k/op-name o))) ops)
                ;; setjmp's prompt (CR12-P32): Go runs its activation under ci.SjRun, so it is entered from Go only
@@ -973,6 +1014,7 @@
                (<= (* 8 (+ record-words NI NF)) 32760)
                (<= (* 8 (+ record-words NI NF (* NW stride))) 1048576))
       {:NI NI :ni (lng (:ni as)) :NF NF :nf (lng (:nf as 0)) :NW NW :wstride stride :frame (lng (:frame as 0)) :rets rets
+       :wret (first wrets)
        :ret-agg (boolean (some (fn [o] (and (= 'core.return (k/op-name o)) (agg-ret? o))) ops))
        :ret-f32 (not (zero? (lng (:ret-f32 as 0)))) :variadic (not (zero? (lng (:variadic as 0))))
        :params (mapv (fn [p] (or (wide-param p max-limbs) (agg-param p)
@@ -1055,7 +1097,7 @@
   @(requiring-resolve (symbol (str "arbace.kernel.native." name) "isa")))
 
 (defn unit-callees
-  "The unit's natively callable functions (callee-frame) by index: forms its forms."
+  "The unit's natively callable functions (callee-frame) by index: forms its forms; *wrets* bound to its unit-wrets."
   [forms]
   (into {} (for [x forms :when (= 'core.code (k/op-name x)) :let [c (callee-frame x)] :when c]
              [(lng (:fn (:attrs (k/op-opts x)))) c])))
@@ -1069,11 +1111,12 @@
         sb (StringBuilder. (str (isa :header) "\n"))
         unit (isa :unit)
         stats (atom {:accepted 0 :refused 0 :by-op {} :rows [] :words 0 :steps 0 :steps-by-op {}})
-        callees (if *ncall* (unit-callees forms) {})]
+        wrets (unit-wrets forms)
+        callees (if *ncall* (binding [*wrets* wrets] (unit-callees forms)) {})]
     ;; the native entries' table's size (queue 692's review): one more than the largest function a native call may name, so a
     ;; callee refused whole after callees was decided (no fn line) has its entry, 0, in the table: its calls take the slow path
     (.append sb (str "callees " (if (seq callees) (inc (apply max (keys callees))) 0) "\n"))
-    (binding [*tls* tls *callees* callees
+    (binding [*tls* tls *callees* callees *wrets* wrets
               *fnrefs* (set (for [x forms o (cons x (walk-ops (:regions (k/op-opts x)))) :when (= 'core.fn-ref (k/op-name o))]
                               (lng (:fn (:attrs (k/op-opts o))))))]
       (doseq [x forms :when (= 'core.code (k/op-name x))]
@@ -1149,7 +1192,8 @@
                                                         "--wide-notop" :wide-notop "--rets-any" :rets-any
                                                         "--shape-any" :shape-any "--va-noround" :va-noround
                                                         "--vargs-any" :vargs-any "--sret-skew" :sret-skew
-                                                        "--ro-any" :ro-any} more))
+                                                        "--ro-any" :ro-any "--no-wrets" :no-wrets "--wret-short" :wret-short
+                                                        "--vwide-short" :vwide-short} more))
                               *refuse-fns* (set (some-> (opt more "--refuse") (str/split #",")))]
                       (summary (write-image! unit image without)))]
              (println (str "core.kernel native: " st "; " (quot (- (System/nanoTime) t0) 1000000) " ms")))

@@ -134,10 +134,13 @@
         (deflabel! native)
         (cond
           (and (vector? vslot) (= :w (first vslot)))
-          (let [o (wslot-off (second vslot))]
+          (let [[_ k t] vslot o (wslot-off k)]
             (ins! (list 'movq (R 'rdx) (ctx env-wslots)))
-            (ins! (list 'movq (R 'rax) (M 'rdx o)))
-            (ins! (list 'movq (R 'r8) (M 'rdx (+ o 8))))
+            (if (> (:limbs t 2) 2)
+              ;; more limbs (queue 862): the first one's address, as arm64's
+              (ins! (list 'leaq (R 'rax) (M 'rdx o)))
+              (do (ins! (list 'movq (R 'rax) (M 'rdx o)))
+                  (ins! (list 'movq (R 'r8) (M 'rdx (+ o 8))))))
             (ins! (list 'movq (R 'r9) (M 'rdx (+ o (wcount-off))))))
           ;; an aggregate's (queue 832, ci's RetM): its bytes copied to the hidden address in slot s, that address the value; a
           ;; copy the windows do not hold inline is the return's step in this natively called frame (Go's RetM), then the return
@@ -995,19 +998,18 @@
   caller's area when it holds the value with t's limbs (else the slow label), each limb as the area holds it."
   [off t a t3]
   (let [k (or (get *wregs* a) (refuse "native" nil "the value " a " has no wide register"))
-        o (wslot-off k) lo (alloc!) hi (when (= 2 (:limbs t)) (alloc!))]
+        o (wslot-off k) n (:limbs t)]
     (ins! (list 'movq (R 'rdx) (ctx env-wslots)))
     (ins! (list 'movq (R 'rax) (M 'rdx (+ o (wcount-off)))))
-    (ins! (list 'cmpq (R 'rax) (imm (:limbs t))))
+    (ins! (list 'cmpq (R 'rax) (imm n)))
     (jcc! "ne" (slow-label!))
-    (ins! (list 'movq (R lo) (M 'rdx o)))
-    (when hi (ins! (list 'movq (R hi) (M 'rdx (+ o 8)))))
     (ins! (list 'leaq (R 'rdx) (M t3 off)))
-    (let [hp (host-range! 'rdx (* 8 (:limbs t)) true)]
-      (ins! (list 'movq (M hp 0) (R lo)))
-      (when hi (ins! (list 'movq (M hp 8) (R hi))))
-      (release! hp))
-    (release! lo) (when hi (release! hi))))
+    (let [hp (host-range! 'rdx (* 8 n) true)]
+      (ins! (list 'movq (R 'rdx) (ctx env-wslots)))
+      (doseq [i (range (if (:vwide-short *abi-mutants*) (dec n) n))]
+        (ins! (list 'movq (R 'rax) (M 'rdx (+ o (* 8 i)))))
+        (ins! (list 'movq (M hp (* 8 i)) (R 'rax))))
+      (release! hp))))
 
 (defn- direct-call!
   "A native call within the unit (§15) of the function fid, its frame c: the arena's room and the C stack's checked as ci's
@@ -1016,7 +1018,7 @@
   on any check's failure, the call's evaluator step at slow, nothing changed), the context made the callee's (its wide
   registers' area after its float slots, CR12-P36 (b)), the jump (RCX: CR12-A9's fixed template); the callee's return comes
   back here with the value in RAX (a wide one's limbs in RAX and R8, its count in R9)."
-  [{:keys [NI NF NW wstride frame plan va]} fid res args slow]
+  [{:keys [NI NF NW wstride frame plan va wret]} fid res args slow]
   (let [t1 (alloc!) t2 (alloc!) t3 (alloc!) back (label!)
         size (* 8 (+ record-words NI NF (* NW wstride)))
         va (or va 0)
@@ -1097,8 +1099,12 @@
         ;; a wide result (queue 819): its limbs and count into the caller's register
         :w (let [o (wslot-off (or (get *wregs* v) (refuse "native" nil "the value " v " has no wide register")))]
              (ins! (list 'movq (R 'rdx) (ctx env-wslots)))
-             (ins! (list 'movq (M 'rdx o) (R 'rax)))
-             (ins! (list 'movq (M 'rdx (+ o 8)) (R 'r8)))
+             (if (> (:limbs wret 2) 2)
+               (doseq [i (range (if (:wret-short *abi-mutants*) (dec (:limbs wret)) (:limbs wret)))]
+                 (ins! (list 'movq (R 'rcx) (M 'rax (* 8 i))))
+                 (ins! (list 'movq (M 'rdx (+ o (* 8 i))) (R 'rcx))))
+               (do (ins! (list 'movq (M 'rdx o) (R 'rax)))
+                   (ins! (list 'movq (M 'rdx (+ o 8)) (R 'r8)))))
              (ins! (list 'movq (M 'rdx (+ o (wcount-off))) (R 'r9))))
         (slot-st! 'rax (slot-of v))))))
 

@@ -640,9 +640,9 @@ EOF2
   # step before queue 819)
   n=$((n + 1)); r=$(awk -F'\t' '$2 ~ /^(ldh|ldfact|ldchain|lddiv|w256via|ldops)$/ { print $2 ": " $3 ", " $4 }' "$nw/native-sample-.report")
   if [ "$(grep -c '^\(ldh\|ldfact\|ldchain\): native, .*; 1 entries, ' <<< "$r")" = 3 ] && grep -q '^ldchain: native, .*; [1-9][0-9]* nested$' <<< "$r" \
-     && grep -q '^lddiv: native, .*num\.int [1-9].*; [1-9][0-9]* nested$' <<< "$r" && grep -q '^w256via: native, .*core\.call [1-9].*; [1-9][0-9]* nested$' <<< "$r" \
+     && grep -q '^lddiv: native, .*num\.int [1-9].*; [1-9][0-9]* nested$' <<< "$r" && grep -q '^w256via: native, .*; 1 entries, .*[( ]core\.call [12][,)].*; 0 nested$' <<< "$r" \
      && grep -q '^ldops: native, .*; 1 entries, .*[( ]core\.call 1[,)]' <<< "$r"; then
-    echo "   ok   wide calls: ldh, ldfact and ldchain called natively, lddiv's and w256via's steps in natively called frames: $(grep '^\(ldh\|w256via\): ' <<< "$r" | sed 's/: native, [^;]*;/:/' | cut -c1-90 | tr '\n' ' ')"
+    echo "   ok   wide calls: ldh, ldfact and ldchain called natively, lddiv's steps in natively called frames, w256via its own callee (queue 862): $(grep '^\(ldh\|w256via\): ' <<< "$r" | sed 's/: native, [^;]*;/:/' | cut -c1-90 | tr '\n' ' ')"
   else echo "   FAIL wide calls: $(tr '\n' ' ' <<< "$r" | cut -c1-400)"; bad=$((bad + 1)); fi
   # control (queue 819, on both ISAs: the shared half's): a natively called frame skipping its own wide area (emit --no-warea:
   # the callee's wide registers in its caller's area), the default run's: the judge must reject the run
@@ -652,7 +652,14 @@ EOF2
   else echo "   FAIL control no-warea: its run is the evaluator's"; bad=$((bad + 1)); fi
   # control (review 819's L2, CR12-P37 (b)): Go's wide registers of a natively called frame fresh at each of its exits
   # (flatrun --native-nwide off: a value Go holds lost), the default run's: the judge must reject the run
-  r=$(nat_one 60 --native-nwide off --native "$nw/native-sample.img" "$dir/native-sample.core" | cut -f1-4); n=$((n + 1))
+  # the image emitted with --no-wrets (queue 862: no call's result of a known type, so that a wide one of w256via's is Go's
+  # in a natively called frame, as before it): with nwide the evaluator's run and w256via's calls nested steps, a path's check
+  arbace_tool -m arbace.kernel.native emit "$dir/native-sample.core" "$nw/native-sample-no-wrets.img" --isa $isa --no-wrets || return 1
+  r=$(nat_one 60 --native "$nw/native-sample-no-wrets.img" --native-report "$nw/no-wrets.report" "$dir/native-sample.core" | cut -f1-4); n=$((n + 1))
+  if [ "$r" = "$ev" ] && grep -q $'\tw256via\tnative\t.*core\.call [1-9].*; [1-9][0-9]* nested$' "$nw/no-wrets.report"; then
+    echo "   ok   path no-wrets: native-sample as the evaluator, w256via's calls its steps: $(awk -F'\t' '$2 == "w256via" { sub(/^[^;]*; /, "", $4); print $4 }' "$nw/no-wrets.report")"
+  else echo "   FAIL path no-wrets: native $(tr '\t' ' ' <<< "$r"); the evaluator $(tr '\t' ' ' <<< "$ev"); $(grep $'\tw256via\t' "$nw/no-wrets.report" | cut -f2-4 | cut -c1-200)"; bad=$((bad + 1)); fi
+  r=$(nat_one 60 --native-nwide off --native "$nw/native-sample-no-wrets.img" "$dir/native-sample.core" | cut -f1-4); n=$((n + 1))
   if [ "$r" != "$ev" ]; then echo "   ok   control no-nwide: rejected by the judge (status $(cut -f1 <<< "$r"), the evaluator's $(cut -f1 <<< "$ev"); its output $(cut -c1-12 <<< "$(cut -f2 <<< "$r")"), the evaluator's $(cut -c1-12 <<< "$(cut -f2 <<< "$ev")"))"
   else echo "   FAIL control no-nwide: its run is the evaluator's"; bad=$((bad + 1)); fi
   # review 819's probes, committed (queue 819): each FILE.c's unit with ARGS on the evaluator, its status STATUS and its output
@@ -748,11 +755,11 @@ sret-skew vcall
 shape-any -
 EOF5
   # a wide parameter of more than two limbs (queue 832, arm64's: its stride up to 16 limbs; amd64's wide class is its steps,
-  # CR12-A13): native-wcalls' h256 (a _BitInt(256) parameter) called natively from main (19 calls), its 20 calls from via256
-  # steps (the argument a call's result Go holds: P37); the control: the top limb's store left out (emit --wide-notop)
+  # CR12-A13): native-wcalls' h256 (a _BitInt(256) parameter) called natively from main (19 calls) and, since queue 862 knows
+  # a call's result's type, from via256 (20); the control: the top limb's store left out (emit --wide-notop)
   if [ $isa = arm64 ]; then
     n=$((n + 1)); r=$(awk -F'\t' '$2 == "h256" { print $2 ": " $3 ", " $4 }' "$nw/native-wcalls-.report")
-    if grep -q '^h256: native, .*; 21 entries, ' <<< "$r"; then echo "   ok   wide parameters over 128 bits: $(cut -c1-110 <<< "$r")"
+    if grep -q '^h256: native, .*; 1 entries, ' <<< "$r"; then echo "   ok   wide parameters over 128 bits: $(cut -c1-110 <<< "$r")"
     else echo "   FAIL wide parameters over 128 bits: $r"; bad=$((bad + 1)); fi
     arbace_tool -m arbace.kernel.native emit "$dir/native-wcalls.core" "$nw/native-wcalls-wide-notop.img" --isa $isa --wide-notop || return 1
     r=$(nat_one 60 --native "$nw/native-wcalls-wide-notop.img" "$dir/native-wcalls.core" | cut -f1-4); n=$((n + 1))
@@ -769,7 +776,8 @@ EOF5
   if [ "$r" = "$cev" ] && [ "$(grep -c $'^[0-9]*\t\(mk8\|mk16\|nest\)\tnative\t.*[( ]core\.return [1-9][0-9]*[,)].*; [1-9][0-9]* nested$' "$nw/native-agg-ret-step.report")" = 3 ]; then
     echo "   ok   path ret-step: native-agg as the evaluator (status $(cut -f1 <<< "$r")), aggregate returns' steps nested: $(awk -F'\t' '$2 ~ /^(mk8|nest)$/ { sub(/^[^;]*; /, "", $4); print $2 ": " $4 }' "$nw/native-agg-ret-step.report" | tr '\n' ' ')"
   else echo "   FAIL path ret-step: native $(tr '\t' ' ' <<< "$r"); the evaluator $(tr '\t' ' ' <<< "$cev"); $(grep -P '\t(mk8|mk16|nest)\t' "$nw/native-agg-ret-step.report" | cut -f2-4 | cut -c1-120 | tr '\n' ' ')"; bad=$((bad + 1)); fi
-  r=$(nat_one 60 --native-nwide off --native "$nw/native-wheld.img" "$dir/native-wheld.core" | cut -f1-4); n=$((n + 1))
+  arbace_tool -m arbace.kernel.native emit "$dir/native-wheld.core" "$nw/native-wheld-no-wrets.img" --isa $isa --no-wrets || return 1
+  r=$(nat_one 60 --native-nwide off --native "$nw/native-wheld-no-wrets.img" "$dir/native-wheld.core" | cut -f1-4); n=$((n + 1))
   if [ "$(cut -f2 <<< "$r")" != "$(sha256sum < "$dir/native-wheld.out" | cut -d' ' -f1)" ]; then echo "   ok   control no-nwide native-wheld: rejected by the judge (status $(cut -f1 <<< "$r"), its output $(cut -c1-12 <<< "$(cut -f2 <<< "$r")"))"
   else echo "   FAIL control no-nwide native-wheld: its output is the evaluator's"; bad=$((bad + 1)); fi
   # queue 862 (BACKEND-PILOT.md §22, CR12-P42): what stepped natively after queue 832, a fixture a kind. Each run natively as
@@ -790,6 +798,7 @@ EOF5
   done <<'EOF6'
 native-ro 53 flat.load:10 -
 native-ro 139 - 13
+native-wret 28 core.call:30,wcopy:0 -
 EOF6
   # their controls (on both ISAs): a rule broken, the judge must reject the fixture's run with the argument
   while read -r cm cf pa; do
@@ -801,6 +810,8 @@ EOF6
     else echo "   FAIL control $cm: $cf's run is the evaluator's"; bad=$((bad + 1)); fi
   done <<'EOF7'
 ro-any native-ro 13
+wret-short native-wret -
+vwide-short native-wret -
 EOF7
   # a longjmp out of a natively called frame's wide step (review 819's M1: wfr kept the step's frame, one entry a longjmp):
   # native-wframes L 120 natively as the evaluator, and its live heap after the last collection (GODEBUG=gctrace=1) at L 480
@@ -968,7 +979,7 @@ run_native_decode() {
   case $isa in amd64|arm64) ;; *) echo "core-kernel native-sample --decode-only: amd64 or arm64" >&2; return 2 ;; esac
   "$root/bin/lib/core/flat-build" --ensure >&2 || return 1
   rm -rf "$nw"; mkdir -p "$nw"
-  for f in c-sample native-sample native-oob native-fenv native-wcalls native-wframes native-wheld native-wlimbs native-agg native-fptr native-va native-shape native-ro; do
+  for f in c-sample native-sample native-oob native-fenv native-wcalls native-wframes native-wheld native-wlimbs native-agg native-fptr native-va native-shape native-ro native-wret; do
     arbace_tool -m arbace.kernel.native emit "$dir/$f.core" "$nw/$f.img" --isa $isa || return 1
     r=$("$flat_exe" --native-check "$nw/$f.img"); st=$?; n=$((n + 1))
     if [ $st = 0 ] && ! grep -q $'\trefused\t' <<< "$r"; then echo "   ok   $f: ${r##*$'\n'}"

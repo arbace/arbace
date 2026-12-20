@@ -125,9 +125,13 @@
         (deflabel! native)
         (cond
           (and (vector? vslot) (= :w (first vslot)))
-          (let [o (wfar! (second vslot))]
-            (ins! (list 'ldr (X 0) (mem (X 17) (imm o))))
-            (ins! (list 'ldr (X 1) (mem (X 17) (imm (+ o 8)))))
+          (let [[_ k t] vslot o (wfar! k)]
+            (if (> (:limbs t 2) 2)
+              ;; more limbs (queue 862): the first one's address in the callee's area, above the caller's arena top and
+              ;; untouched until the caller's copy, which follows the branch
+              (add-imm! 0 17 o)
+              (do (ins! (list 'ldr (X 0) (mem (X 17) (imm o))))
+                  (ins! (list 'ldr (X 1) (mem (X 17) (imm (+ o 8)))))))
             (ins! (list 'ldr (X 2) (mem (X 17) (imm (+ o (wcount-off)))))))
           ;; an aggregate's (queue 832, ci's RetM): its bytes copied to the hidden address in slot s, that address the value; a
           ;; copy the windows do not hold inline is the return's step in this natively called frame (Go's RetM), then the return
@@ -2109,19 +2113,20 @@
   caller's area when it holds the value with t's limbs (else the slow label), each limb as the area holds it."
   [off t a t3]
   (let [k (or (get *wregs* a) (refuse "native" nil "the value " a " has no wide register"))
-        lo (alloc!) hi (when (= 2 (:limbs t)) (alloc!)) g (alloc!)
+        n (:limbs t) g (alloc!)
         o (wfar! k)]
     (ins! (list 'ldr (X 16) (mem (X 17) (imm (+ o (wcount-off))))))
-    (ins! (list 'cmp (X 16) (imm (:limbs t))))
+    (ins! (list 'cmp (X 16) (imm n)))
     (bcond! "ne" (slow-label!))
-    (ins! (list 'ldr (X lo) (mem (X 17) (imm o))))
-    (when hi (ins! (list 'ldr (X hi) (mem (X 17) (imm (+ o 8))))))
     (add-imm! g t3 off)
-    (let [hp (host-range! g (* 8 (:limbs t)) true)]
+    ;; host-range! takes x16 and x17: the area's address again (queue 862: any number of limbs, CR12-P42 (b))
+    (let [hp (host-range! g (* 8 n) true) o (wfar! k)]
       (release! g)
-      (if hi (ins! (list 'stp (X lo) (X hi) (mem (X hp) (imm 0)))) (ins! (list 'str (X lo) (mem (X hp) (imm 0)))))
-      (release! hp))
-    (release! lo) (when hi (release! hi))))
+      ;; emit --vwide-short leaves the last limb's store out (a control)
+      (doseq [i (range (if (:vwide-short *abi-mutants*) (dec n) n))]
+        (ins! (list 'ldr (X 16) (mem (X 17) (imm (+ o (* 8 i))))))
+        (ins! (list 'str (X 16) (mem (X hp) (imm (* 8 i))))))
+      (release! hp))))
 
 (defn- direct-call!
   "A native call within the unit (§15) of the function fid, its frame c: the arena's room and the C stack's checked as ci's
@@ -2130,7 +2135,7 @@
   check's failure, the call's evaluator step at slow, nothing changed), the context made the callee's (its wide registers'
   area after its float slots, CR12-P36 (b)), the branch; the callee's return comes back here with the value in x0 (a wide
   one's limbs in x0 and x1, its count in x2)."
-  [{:keys [NI NF NW wstride frame plan va]} fid res args slow]
+  [{:keys [NI NF NW wstride frame plan va wret]} fid res args slow]
   (let [t1 (alloc!) t2 (alloc!) t3 (alloc!) back (label!)
         size (* 8 (+ record-words NI NF (* NW wstride)))
         va (or va 0)
@@ -2220,8 +2225,13 @@
              (ins! (list 'str (X 0) (mem (X 17) (imm (* 8 k))))))
         ;; a wide result (queue 819): its limbs and count into the caller's register, at the caller's stride
         :w (let [o (wfar! (or (get *wregs* v) (refuse "native" nil "the value " v " has no wide register")))]
-             (ins! (list 'str (X 0) (mem (X 17) (imm o))))
-             (ins! (list 'str (X 1) (mem (X 17) (imm (+ o 8)))))
+             (if (> (:limbs wret 2) 2)
+               ;; more than two (queue 862): copied from the callee's area at x0 (emit --wret-short one limb short: a control)
+               (doseq [i (range (if (:wret-short *abi-mutants*) (dec (:limbs wret)) (:limbs wret)))]
+                 (ins! (list 'ldr (X 16) (mem (X 0) (imm (* 8 i)))))
+                 (ins! (list 'str (X 16) (mem (X 17) (imm (+ o (* 8 i)))))))
+               (do (ins! (list 'str (X 0) (mem (X 17) (imm o))))
+                   (ins! (list 'str (X 1) (mem (X 17) (imm (+ o 8)))))))
              (ins! (list 'str (X 2) (mem (X 17) (imm (+ o (wcount-off)))))))
         (slot-st! 0 (slot-of v))))))
 
