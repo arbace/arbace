@@ -85,13 +85,12 @@
   [mode]
   (if (identical? mode :cmd) :expr mode))
 
-(defn- ph [f & args] (apply (requiring-resolve (symbol "arbace.repr.haskell.pprhs" (name f))) args))
-(defn- dc [f & args] (apply (requiring-resolve (symbol "arbace.repr.haskell.doc" (name f))) args))
 
 (defn- cmd-fail
-  "cmdFail: PsErrParseErrorInCmd at span, doc a fn giving the command's document"
-  [doc span]
-  (fatal! (lx/msg :PsErrParseErrorInCmd span (doc))))
+  "cmdFail: PsErrParseErrorInCmd at span, the command's document as values, its kind and the nodes
+  it shows (arbace.repr.haskell.pprhs/ppr-cmd-failure prints it with the message: queue 849)"
+  [span kind & xs]
+  (fatal! (apply lx/msg :PsErrParseErrorInCmd span kind xs)))
 
 (defn- pat-fail "patFail: the message m" [m] (fatal! m))
 
@@ -192,7 +191,7 @@
     (case mode
       :expr e
       :pat (fatal! (lx/msg :PsErrArrowExprInPat (getLoc e) (unLoc e)))
-      :cmd (cmd-fail #(ph :ppr-expr (unLoc e)) (getLoc e)))))
+      :cmd (cmd-fail (getLoc e) :expr (unLoc e)))))
 
 (defn ecp-from-cmd "ecpFromCmd" [c]
   (fn [mode]
@@ -206,7 +205,7 @@
     (case mode
       :pat (L (getLoc p) (con PatBuilderPat (unLoc p)))
       :expr (do (add-error! (lx/msg :PsErrOrPatInExpr (getLoc p) p)) (L (getLoc p) parse-error))
-      :cmd (cmd-fail #(ph :ppr-pat (unLoc p)) (getLoc p)))))
+      :cmd (cmd-fail (getLoc p) :pat (unLoc p)))))
 
 ;;; ------------------------------------------------------------------------------------------
 ;;; Patterns: PatBuilder to Pat (checkLPat, checkPat, checkAPat)
@@ -430,7 +429,7 @@
   (case mode
     :expr (L (getLoc v) (con HsVar nx v))
     :pat (L (getLoc v) (con PatBuilderVar v))
-    :cmd (cmd-fail #(ph :ppr-name (unLoc v)) (getLoc v))))
+    :cmd (cmd-fail (getLoc v) :name (unLoc v))))
 
 (defn- check-unboxed-lit-pat
   "checkUnboxedLitPat: a pattern is not a primitive string, Float# or Double# literal"
@@ -446,19 +445,19 @@
     :expr (L (getLoc llit) (con HsLit nx (unLoc llit)))
     :pat (do (check-unboxed-lit-pat llit)
              (L (getLoc llit) (con PatBuilderPat (con LitPat nx (unLoc llit)))))
-    :cmd (cmd-fail #(ph :ppr-lit (unLoc llit)) (getLoc llit))))
+    :cmd (cmd-fail (getLoc llit) :lit (unLoc llit))))
 
 (defn mk-hs-over-lit-pv "mkHsOverLitPV" [mode llit]
   (case mode
     :expr (L (getLoc llit) (con HsOverLit nx (unLoc llit)))
     :pat (L (getLoc llit) (con PatBuilderOverLit (unLoc llit)))
-    :cmd (cmd-fail #(ph :ppr-lit (unLoc llit)) (getLoc llit))))
+    :cmd (cmd-fail (getLoc llit) :lit (unLoc llit))))
 
 (defn mk-hs-wild-card-pv "mkHsWildCardPV" [mode l]
   (case mode
     :expr (L l (con HsHole (con HoleVar (L l (a/unqual 'var "_")))))
     :pat (L l (con PatBuilderPat (con WildPat nx)))
-    :cmd (cmd-fail #(dc :text "_") l)))
+    :cmd (cmd-fail l :wild)))
 
 (defn- add-sig-pat-p
   "addSigPatP: a pattern signature, pushed under a view pattern (the legacy parse), with the warning
@@ -494,20 +493,20 @@
                sig (con HsPS nil sig)
                sp (add-sig-pat-p l p sig)]
            (L (getLoc sp) (con PatBuilderPat (unLoc sp))))
-    :cmd (cmd-fail #(dc :<+> (ph :ppr-cmd a) (dc :text "::") (ph :ppr-ltype sig)) l)))
+    :cmd (cmd-fail l :sig a sig)))
 
 (defn mk-hs-explicit-list-pv "mkHsExplicitListPV" [ps mode l xs]
   (case mode
     :expr (L l (con ExplicitList nil (vec xs)))
     :pat (L l (con PatBuilderPat (con ListPat nil (mapv #(check-lpat ps %) xs))))
-    :cmd (cmd-fail #(dc :brackets (dc :ppr-with-commas (fn [x] (ph :ppr-cmd x)) xs)) l)))
+    :cmd (cmd-fail l :list xs)))
 
 (defn mk-hs-splice-pv "mkHsSplicePV" [mode lsp]
   (let [[_ l sp] lsp]
     (case mode
       :expr (L l (con HsUntypedSplice nx sp))
       :pat (L l (con PatBuilderPat (con SplicePat nx sp)))
-      :cmd (cmd-fail #(dc :text "<splice>") l))))
+      :cmd (cmd-fail l :splice))))
 
 (defn mk-hs-record-pv "mkHsRecordPV" [ps mode overloaded l lrec a [fbinds dd]]
   (case mode
@@ -517,7 +516,7 @@
            (L l (mk-pat-rec ps a (mk-rec-fields (map second fbinds) dd))))
     :cmd (if (some #(= :right (first %)) fbinds)
            (fatal! (lx/msg :PsErrOverloadedRecordDotInvalid l))
-           (cmd-fail #(dc :text "<record>") l))))
+           (cmd-fail l :record))))
 
 (defn mk-hs-neg-app-pv "mkHsNegAppPV" [mode l a]
   (case mode
@@ -526,25 +525,25 @@
            (if (= 'PatBuilderOverLit (first p))
              (L l (con PatBuilderPat (mk-npat (L lp (second p)) (just nx))))
              (pat-fail (lx/msg :PsErrInPat l p [:NegApp]))))
-    :cmd (cmd-fail #(dc :<> (dc :text "-") (ph :ppr-cmd a)) l)))
+    :cmd (cmd-fail l :neg a)))
 
 (defn mk-hs-section-r-pv "mkHsSectionR_PV" [mode l op e]
   (case mode
     :expr (L l (con SectionR nx op e))
     :pat (pat-fail (lx/msg :PsErrParseRightOpSectionInPat l (unLoc op) (unLoc e)))
-    :cmd (cmd-fail #(dc :<> (ph :ppr-infix-occ (unLoc (nth (unLoc op) 2))) (ph :ppr-cmd e)) l)))
+    :cmd (cmd-fail l :section-r (unLoc (nth (unLoc op) 2)) e)))
 
 (defn mk-hs-as-pat-pv "mkHsAsPatPV" [ps mode l v e]
   (case mode
     :pat (L l (con PatBuilderPat (con AsPat nil v (check-lpat ps e))))
     :expr (do (add-error! (lx/msg :PsErrTypeAppWithoutSpace l (unLoc v) e)) (L l parse-error))
-    :cmd (cmd-fail #(dc :<> (ph :ppr-prefix-occ (unLoc v)) (dc :text "@") (ph :ppr-cmd e)) l)))
+    :cmd (cmd-fail l :as (unLoc v) e)))
 
 (defn mk-hs-lazy-pat-pv "mkHsLazyPatPV" [ps mode l e]
   (case mode
     :pat (L l (con PatBuilderPat (con LazyPat nil (check-lpat ps e))))
     :expr (do (add-error! (lx/msg :PsErrLazyPatWithoutSpace l e)) (L l parse-error))
-    :cmd (cmd-fail #(dc :<> (dc :text "~") (ph :ppr-cmd e)) l)))
+    :cmd (cmd-fail l :lazy e)))
 
 (defn mk-hs-bang-pat-pv "mkHsBangPatPV" [ps mode l e]
   (case mode
@@ -553,19 +552,19 @@
            (unless-bit :BangPatBit (lx/msg :PsErrIllegalBangPattern l pb))
            (L l (con PatBuilderPat pb)))
     :expr (do (add-error! (lx/msg :PsErrBangPatWithoutSpace l e)) (L l parse-error))
-    :cmd (cmd-fail #(dc :<> (dc :text "!") (ph :ppr-cmd e)) l)))
+    :cmd (cmd-fail l :bang e)))
 
 (defn mk-sum-or-tuple-pv "mkSumOrTuplePV" [ps mode l boxity sot]
   (case mode
     :expr (mk-sum-or-tuple-expr l boxity sot)
     :pat (mk-sum-or-tuple-pat ps l boxity sot)
-    :cmd (cmd-fail #(ph :ppr-sum-or-tuple [boxity sot]) l)))
+    :cmd (cmd-fail l :sum-or-tuple boxity sot)))
 
 (defn mk-hs-emb-ty-pv "mkHsEmbTyPV" [mode l ty]
   (case mode
     :expr (L l (con HsEmbTy nil (mk-hs-wild-card-bndrs ty)))
     :pat (L l (con PatBuilderPat (con EmbTyPat nil (mk-hs-ty-pat ty))))
-    :cmd (cmd-fail #(dc :<+> (dc :text "type") (ph :ppr-ltype ty)) l)))
+    :cmd (cmd-fail l :emb-ty ty)))
 
 (defn mk-hs-let-pv "mkHsLetPV" [mode l bs e]
   (case mode
@@ -606,7 +605,7 @@
   (case mode
     :expr (do (check-exp-block-arguments e) (L l (con HsAppType nil e (mk-hs-wild-card-bndrs t))))
     :pat (L l (con PatBuilderAppType e at (mk-hs-ty-pat t)))
-    :cmd (cmd-fail #(dc :<+> (ph :ppr-cmd e) (dc :<> (dc :text "@") (ph :ppr-ltype t))) l)))
+    :cmd (cmd-fail l :app-type e t)))
 
 (defn mk-hs-if-pv "mkHsIfPV" [mode l c a b]
   (case mode
@@ -652,10 +651,8 @@
     :expr (L l (con HsFunArr nx arr arg res))
     :pat (if (identical? amode :view-pat)
            (L l (con PatBuilderPat (con ViewPat nil arg (check-lpat ps res))))
-           (pat-fail (lx/msg :PsErrTypeSyntaxInPat l "function arrow"
-                             ((requiring-resolve 'arbace.repr.haskell.doc/<+>)
-                              (ph :ppr-patbuilder arg) (ph :ppr-arrow arr) (ph :ppr-patbuilder res)))))
-    :cmd (cmd-fail #(dc :<+> (ph :ppr-cmd arg) (ph :ppr-arrow arr) (ph :ppr-cmd res)) l)))
+           (pat-fail (lx/msg :PsErrTypeSyntaxInPat l "function arrow" [:arrow arg arr res])))
+    :cmd (cmd-fail l :arrow arg arr res)))
 
 (defn mk-hs-mult-pv
   "mkHsMultPV: a fn of the arrow token giving the multiplicity annotation (mkMultExpr)"
@@ -670,9 +667,8 @@
                                 (and (= (list 'src "1") (nth il 1)) (= 1 (nth il 3)))))))
                 (con HsLinearAnn nil)
                 (con HsExplicitMult (a/tuple nil nil) t))))
-    :pat (pat-fail (lx/msg :PsErrTypeSyntaxInPat (combine (gl pct) (getLoc t)) "multiplicity annotation"
-                           (dc :<> (dc :text "%") (ph :ppr-ltype t))))
-    :cmd (cmd-fail #(dc :<> (dc :text "%") (ph :ppr-ltype t)) (combine (gl pct) (getLoc t)))))
+    :pat (pat-fail (lx/msg :PsErrTypeSyntaxInPat (combine (gl pct) (getLoc t)) "multiplicity annotation" [:mult t]))
+    :cmd (cmd-fail (combine (gl pct) (getLoc t)) :mult t)))
 
 (defn set-telescope-bndrs-name-space
   "setTelescopeBndrsNameSpace: the binders' names in namespace ns"
@@ -692,7 +688,7 @@
 (defn mk-hs-forall-pv "mkHsForallPV" [mode l tele ty]
   (case mode
     :expr (L l (con HsForAll nx (set-telescope-bndrs-name-space 'var tele) ty))
-    (pat-fail (lx/msg :PsErrTypeSyntaxInPat l "forall telescope" (dc :text "<forall>")))))
+    (pat-fail (lx/msg :PsErrTypeSyntaxInPat l "forall telescope" [:forall]))))
 
 (defn- check-context-expr
   "checkContextExpr: the constraint expressions of a context (a tuple, parenthesized, or ())"
@@ -714,12 +710,12 @@
 (defn check-context-pv "checkContextPV" [ps mode e]
   (case mode
     :expr (check-context-expr e)
-    (pat-fail (lx/msg :PsErrTypeSyntaxInPat (getLoc e) "constraint context" (dc :text "<context>")))))
+    (pat-fail (lx/msg :PsErrTypeSyntaxInPat (getLoc e) "constraint context" [:context]))))
 
 (defn mk-qual-pv "mkQualPV" [mode l ctx ty]
   (case mode
     :expr (L l (con HsQual nx ctx ty))
-    (pat-fail (lx/msg :PsErrTypeSyntaxInPat l "constraint context" (dc :text "<context>")))))
+    (pat-fail (lx/msg :PsErrTypeSyntaxInPat l "constraint context" [:context]))))
 
 ;;; ------------------------------------------------------------------------------------------
 ;;; Value bindings (checkValDef, checkFunBind, checkPatBind, isFunLhs, checkValSigLhs)

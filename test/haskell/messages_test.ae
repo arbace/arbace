@@ -1,0 +1,61 @@
+;; repr/haskell's native reader: its messages are values (queue 849, after-tag 165). The messages whose text shows a
+;; document of the source (Parse error in command, Illegal record syntax, Illegal ... in pattern) hold the nodes it
+;; shows, printed when the message is (arbace.repr.haskell.pprhs's ppr-cmd-failure and ppr-type-syntax-in-pat), never a
+;; document made at parse time: a document's lazy alternatives (arbace.repr.haskell.doc's unions) were Delay objects,
+;; which a message printed as data showed by their addresses, different from run to run (GHC's testsuite: cmdFail003,
+;; cmdFail009, T16270), and which made two reads' messages unequal.
+;;
+;; Each case's module read twice (read-text, no flags): the two reads' messages equal as values and printed the same,
+;; no "#object[" in their print, and their text as ghc prints it (its first lines, the shape of the testsuite's
+;; .stderr for the module the case is cut from). Writes nothing.
+;; Usage: arbace test/haskell/messages_test.ae (from bin/repr-haskell test); the status 1 when a case fails.
+(require '[arbace.repr.haskell.native :as nv]
+         '[arbace.repr.haskell.errors :as er]
+         '[arbace.string :as str])
+
+(def cases
+  "[file text expected-first-lines]: cmdFail003's and cmdFail009's commands, T16270's record declaration,
+  T24159_pat_parse_error_3's arrow in a pattern (written with ->)"
+  [["Cmd.hs"
+    (str "{-# LANGUAGE Arrows #-}\nmodule Cmd where\n\nf = proc x -> [_ -< _,\n               _ -< _,\n"
+         "               _ -< _,\n               _ -< _,\n               _ -< _]\n")
+    ["Cmd.hs:4:15: error: [GHC-03790]"
+     "    Parse error in command: [_ -< _, _ -< _, _ -< _, _ -< _, _ -< _]"]]
+   ["Tup.hs"
+    (str "{-# LANGUAGE Arrows #-}\nmodule Tup where\n\nf = proc x -> (_ -< _,\n               _ -< _,\n"
+         "               _ -< _,\n               _ -< _,\n               _ -< _)\n")
+    ["Tup.hs:4:15: error: [GHC-03790]"
+     "    Parse error in command: (_ -< _, _ -< _, _ -< _, _ -< _, _ -< _)"]]
+   ["Rec.hs"
+    "{-# LANGUAGE NoTraditionalRecordSyntax #-}\nmodule Rec where\n\ndata Pair a b = Pair { fst :: a, snd :: b }\n"
+    ["Rec.hs:4:22: error: [GHC-65719]"
+     "    Illegal record syntax: {fst :: a, snd :: b}"]]
+   ["Arr.hs"
+    "{-# LANGUAGE RequiredTypeArguments #-}\nmodule Arr where\n\nf (a -> b) = ()\n"
+    ["Arr.hs:4:4: error: [GHC-32181]"
+     "    Illegal function arrow in pattern: ‘a -> b’"
+     "    Type syntax in patterns isn't supported at the time"]]])
+
+(def failed (atom 0))
+
+(defn- check [ok what]
+  (println (str (if ok "ok:   " "FAIL: ") what))
+  (when-not ok (swap! failed inc)))
+
+(doseq [[file text expected] cases]
+  (let [read (fn [] (nv/read-text text file []))
+        a (read)
+        b (read)
+        pa (pr-str (:messages a))
+        pb (pr-str (:messages b))
+        lines (str/split-lines (nv/messages-text a (er/text-lines (fn [_] text))))]
+    (check (some? (:messages a)) (str file ": rejected, with messages"))
+    (check (= (:messages a) (:messages b)) (str file ": the two reads' messages equal as values"))
+    (check (= pa pb) (str file ": the two reads' messages printed the same"))
+    (check (not (str/includes? pa "#object[")) (str file ": no #object[ in the messages' print"))
+    (check (= expected (vec (take (count expected) lines)))
+           (str file ": the text as ghc prints it" (when-not (= expected (vec (take (count expected) lines)))
+                                                       (str " (got " (pr-str (vec (take (count expected) lines))) ")"))))))
+
+(println (str "messages_test: " (count cases) " cases, " @failed " failed"))
+(System/exit (if (zero? @failed) 0 1))

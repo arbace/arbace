@@ -478,7 +478,14 @@ hung over the message, its hints (`Suggested fix:`), the caret lines and a blank
   `-Wstar-is-type`, `-Wdeprecated-pragmas`' SPECIALISE), filtered by the module's `-W` flags
   (`header/warning-on?`: `-w`, `-W`, `-Wall`, `-Weverything`, `-Wcompat`, `-W<flag>`,
   `-Wno-<flag>`; `standardWarnings` by default). `native/read-text` gives `{:messages [warnings
-  errors]}` in the driver's order, the header's parse run when the module's fails.
+  errors]}` in the driver's order, the header's parse run when the module's fails. A message holds
+  values only, printed the same from run to run and equal between two reads (queue 849, 2026-12-20):
+  where GHC's constructor carries an `SDoc` of the source (`PsErrParseErrorInCmd`,
+  `PsErrIllegalTraditionalRecordSyntax`, `PsErrTypeSyntaxInPat`), the message holds the nodes it shows,
+  with the document's kind (`[:list xs]`, `[:arrow arg arr res]`...), printed by `pprhs` with the message
+  (`ppr-cmd-failure`, `ppr-type-syntax-in-pat`, `ppr-type`); a document made at parse time held its
+  unions' lazy alternatives as `Delay` objects, which the message's data printed by their addresses
+  (`test/haskell/messages_test.ae`, `bin/repr-haskell test`'s case 10).
 - **Where they are made.** The lexer: `reportLexError` with the span to where Alex's automaton
   stops (`lex/dfa-stop`: within a string or a character literal), a `\0` as a UTF-8 decoding error
   at its position, unterminated comments (a documentation comment's from after its decoration),
