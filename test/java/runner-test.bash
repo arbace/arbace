@@ -61,7 +61,7 @@ read_forms() {
     case $src in org/*) src=test/java/${vend:+frameworks/}runner/$src ;; *) src=test/java/runner-test/$src ;; esac
     sed -i "1s|^;; Converted from .* by arbace\.repr\.java\.|;; Converted from $src by arbace.repr.java.|" "$f"
   done < "$t/forms.list"
-  if grep -rlF "$root" "$1" | head -3 | grep .; then echo "runner-test: the forms above name the checkout" >&2; return 2; fi
+  if grep -rlF "$root" "$1" | sed -n '1,3p' | grep .; then echo "runner-test: the forms above name the checkout" >&2; return 2; fi
   . "$root/bin/lib/repr-java/host.bash"
   {
     echo ";; The provenance of test/java/runner-test/forms/ (test/java/runner-test.bash --forms): the framework runner's"
