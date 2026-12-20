@@ -1645,7 +1645,8 @@ ruled):
     (the census's fact `:local-labels`, read by `c2r-facts`); (b) an operation of its own in cstruct: cleaner for every reader
     of the unit, and it changes cstruct's recorded counts; (c) left machine. *Recommended and taken: (a)*. Fixture
     `cgo-local-labels.c` (`outer` stays machine). Two blocks labelling one name have no fixture: cf2g's own Go of such a
-    function labels it twice, and gc refuses it (found here, cf2g's to fix).
+    function labels it twice, and gc refuses it (found here, cf2g's to fix). Fault `label-decl` (the declaration leaves the
+    function).
 
 ### 14.10 As built (slices 1 to 4, 2026-12-16, branch core-cr4b-1216 at e9e47827a)
 
@@ -2020,7 +2021,7 @@ each run ci's unless said:
 | `cgo-block-statics.c` | 2 / 8 | 8 / 8 | `block-static` |
 | `cgo-names.c` | not raised | 10 / 10 | `reserved-head` (the guard's) |
 | `cgo-loops.c` | 2 / 10 | 10 / 10 | `do-continue`, `step-parallel` |
-| `cgo-local-labels.c` | 1 / 4 | 3 / 4 (`outer` by name) | (a mutant below) |
+| `cgo-local-labels.c` | 1 / 4 | 3 / 4 (`outer` by name) | `label-decl` |
 | `cgo-builtins.c` | 4 / 10, the run wrong | 11 / 11 | `classify-float`, `block-extern` |
 | `cgo-arrows.c` | 8 / 9, the run endless | 9 / 9 | `arrow-step` |
 
