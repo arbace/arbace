@@ -483,9 +483,14 @@ hung over the message, its hints (`Suggested fix:`), the caret lines and a blank
   where GHC's constructor carries an `SDoc` of the source (`PsErrParseErrorInCmd`,
   `PsErrIllegalTraditionalRecordSyntax`, `PsErrTypeSyntaxInPat`), the message holds the nodes it shows,
   with the document's kind (`[:list xs]`, `[:arrow arg arr res]`...), printed by `pprhs` with the message
-  (`ppr-cmd-failure`, `ppr-type-syntax-in-pat`, `ppr-type`); a document made at parse time held its
-  unions' lazy alternatives as `Delay` objects, which the message's data printed by their addresses
-  (`test/haskell/messages_test.ae`, `bin/repr-haskell test`'s case 10).
+  (`ppr-cmd-failure`, `ppr-type-syntax-in-pat`, `ppr-type`), and `PsErrIllegalQualifiedDo` the qualified
+  keyword's text, a string (after-tag 174); a document made at parse time held its unions' lazy
+  alternatives as `Delay` objects, which the message's data printed by their addresses.
+  `test/haskell/messages_test.ae` (`bin/repr-haskell test`'s case 10) holds the rule: one module a kind
+  (`test/haskell/messages/cases.edn`: the 19 kinds of a command's, the 4 of a pattern's, the record's two
+  forms, the qualified do), each read twice, its messages equal, holding no document, `Delay` or fn,
+  their text pinned and ghc's line (the testsuite's `.stderr`) in it, or, where ours is not ghc's yet, the
+  item that would make it so.
 - **Where they are made.** The lexer: `reportLexError` with the span to where Alex's automaton
   stops (`lex/dfa-stop`: within a string or a character literal), a `\0` as a UTF-8 decoding error
   at its position, unterminated comments (a documentation comment's from after its decoration),

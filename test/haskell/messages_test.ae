@@ -1,40 +1,75 @@
-;; repr/haskell's native reader: its messages are values (queue 849, after-tag 165). The messages whose text shows a
-;; document of the source (Parse error in command, Illegal record syntax, Illegal ... in pattern) hold the nodes it
-;; shows, printed when the message is (arbace.repr.haskell.pprhs's ppr-cmd-failure and ppr-type-syntax-in-pat), never a
-;; document made at parse time: a document's lazy alternatives (arbace.repr.haskell.doc's unions) were Delay objects,
-;; which a message printed as data showed by their addresses, different from run to run (GHC's testsuite: cmdFail003,
-;; cmdFail009, T16270), and which made two reads' messages unequal.
+;; repr/haskell's native reader: its messages are values (queue 849, after-tag 165; doc/haskell/NATIVE.md, "The messages as
+;; data"). A message whose text shows a document of the source (Parse error in command, Illegal ... in pattern, Illegal record
+;; syntax, Illegal qualified do) holds the nodes or the string it shows, printed when the message is (arbace.repr.haskell.pprhs's
+;; ppr-cmd-failure and ppr-type-syntax-in-pat, arbace.repr.haskell.errors), never a document made at parse time: a document's
+;; lazy alternatives (arbace.repr.haskell.doc's unions) were Delay objects, which a message printed as data showed by their
+;; addresses, different from run to run (GHC's testsuite: cmdFail003, cmdFail009, T16270), and which made two reads' messages
+;; unequal.
 ;;
-;; Each case's module read twice (read-text, no flags): the two reads' messages equal as values and printed the same,
-;; no "#object[" in their print, and their text as ghc prints it (its first lines, the shape of the testsuite's
-;; .stderr for the module the case is cut from). Writes nothing.
-;; Usage: arbace test/haskell/messages_test.ae (from bin/repr-haskell test); the status 1 when a case fails.
+;; Each case of test/haskell/messages/cases.edn (one module a kind; the file says its keys) read twice (read-text, no flags):
+;; - the two reads' messages equal as values and printed the same, no "#object[" in their print;
+;; - no message holds a document, a Delay or a fn anywhere in its fields (the rule, not only its symptom): doc.ae's documents are
+;;   :empty, :nodoc and the vectors tagged :text, :beside, :above, :union, :nest and :nil-above;
+;; - the message's kind, from its data, is the case's :kind, and every kind of the two messages is reached by a case;
+;; - the rendered text's first lines are :expect, ghc's line (:ghc, from the testsuite's .stderr) among them, or, where our text
+;;   is not ghc's (:unlike, an item to fix it), absent.
+;; Writes nothing. Usage, from the checkout: arbace test/haskell/messages_test.ae (bin/repr-haskell test's case 10); the status 1
+;; when a check fails.
 (require '[arbace.repr.haskell.native :as nv]
          '[arbace.repr.haskell.errors :as er]
          '[arbace.string :as str])
 
-(def cases
-  "[file text expected-first-lines]: cmdFail003's and cmdFail009's commands, T16270's record declaration,
-  T24159_pat_parse_error_3's arrow in a pattern (written with ->)"
-  [["Cmd.hs"
-    (str "{-# LANGUAGE Arrows #-}\nmodule Cmd where\n\nf = proc x -> [_ -< _,\n               _ -< _,\n"
-         "               _ -< _,\n               _ -< _,\n               _ -< _]\n")
-    ["Cmd.hs:4:15: error: [GHC-03790]"
-     "    Parse error in command: [_ -< _, _ -< _, _ -< _, _ -< _, _ -< _]"]]
-   ["Tup.hs"
-    (str "{-# LANGUAGE Arrows #-}\nmodule Tup where\n\nf = proc x -> (_ -< _,\n               _ -< _,\n"
-         "               _ -< _,\n               _ -< _,\n               _ -< _)\n")
-    ["Tup.hs:4:15: error: [GHC-03790]"
-     "    Parse error in command: (_ -< _, _ -< _, _ -< _, _ -< _, _ -< _)"]]
-   ["Rec.hs"
-    "{-# LANGUAGE NoTraditionalRecordSyntax #-}\nmodule Rec where\n\ndata Pair a b = Pair { fst :: a, snd :: b }\n"
-    ["Rec.hs:4:22: error: [GHC-65719]"
-     "    Illegal record syntax: {fst :: a, snd :: b}"]]
-   ["Arr.hs"
-    "{-# LANGUAGE RequiredTypeArguments #-}\nmodule Arr where\n\nf (a -> b) = ()\n"
-    ["Arr.hs:4:4: error: [GHC-32181]"
-     "    Illegal function arrow in pattern: ‘a -> b’"
-     "    Type syntax in patterns isn't supported at the time"]]])
+(def dir "test/haskell/messages")
+
+(def cases (read-string (slurp (str dir "/cases.edn"))))
+
+(def cmd-kinds
+  "PsErrParseErrorInCmd's kinds (arbace.repr.haskell.post's cmd-fail sites, pprhs/ppr-cmd-failure)"
+  #{:expr :pat :name :lit :wild :sig :list :splice :record :neg :section-r :as :lazy :bang :sum-or-tuple :emb-ty :app-type
+    :arrow :mult})
+
+(def pat-kinds
+  "PsErrTypeSyntaxInPat's kinds (pprhs/ppr-type-syntax-in-pat)"
+  #{:arrow :mult :forall :context})
+
+(def doc-tags #{:text :beside :above :union :nest :nil-above})
+
+(defn- doc-like
+  "why x is not a value a message may hold (a document, a Delay, a fn), else nil"
+  [x]
+  (cond (delay? x) "a Delay"
+        (fn? x) "a fn"
+        (#{:empty :nodoc} x) (str "the document " x)
+        (and (vector? x) (contains? doc-tags (first x))) (str "a document [" (first x) " ...]")))
+
+(defn not-values
+  "every [constructor why] of a message in ms (any nesting) holding a document, a Delay or a fn in its fields"
+  [ms]
+  (let [out (atom [])]
+    (letfn [(walk [con x]
+              (if-let [why (doc-like x)]
+                (swap! out conj [con why])
+                (cond (and (map? x) (:con x)) (doseq [v (vals x)] (walk (:con x) v))
+                      (map? x) (doseq [[k v] x] (walk con k) (walk con v))
+                      (coll? x) (doseq [v x] (walk con v)))))]
+      (walk nil ms))
+    @out))
+
+(defn- messages-of [ms] (cond (and (map? ms) (:con ms)) [ms] (coll? ms) (mapcat messages-of ms) :else []))
+
+(defn kind
+  "the case's kind of the first message of ms that shows a document: [:cmd KIND], [:pat KIND], [:record], [:qualified-do]"
+  [ms]
+  (some (fn [{:keys [con args]}]
+          (case con
+            :PsErrParseErrorInCmd [:cmd (first args)]
+            :PsErrTypeSyntaxInPat [:pat (let [k (second args)] (if (vector? k) (first k) k))]
+            :PsErrIllegalTraditionalRecordSyntax [:record]
+            :PsErrIllegalQualifiedDo [:qualified-do]
+            nil))
+        (messages-of ms)))
+
+(defn- cut "x printed, at most 160 characters" [x] (let [s (pr-str x)] (if (> (count s) 160) (str (subs s 0 160) "...") s)))
 
 (def failed (atom 0))
 
@@ -42,20 +77,43 @@
   (println (str (if ok "ok:   " "FAIL: ") what))
   (when-not ok (swap! failed inc)))
 
-(doseq [[file text expected] cases]
-  (let [read (fn [] (nv/read-text text file []))
+(def seen (atom #{}))
+
+(doseq [{:keys [file expect ghc unlike] :as c} cases]
+  (let [text (slurp (str dir "/" file))
+        read (fn [] (nv/read-text text file []))
         a (read)
         b (read)
         pa (pr-str (:messages a))
         pb (pr-str (:messages b))
-        lines (str/split-lines (nv/messages-text a (er/text-lines (fn [_] text))))]
+        bad (concat (not-values (:messages a)) (not-values (:messages b)))
+        k (kind (:messages a))
+        lines (vec (str/split-lines (nv/messages-text a (er/text-lines (fn [_] text)))))
+        head (vec (take (count expect) lines))
+        ends (fn [l] (and ghc (str/ends-with? l ghc)))]
+    (swap! seen conj k)
     (check (some? (:messages a)) (str file ": rejected, with messages"))
     (check (= (:messages a) (:messages b)) (str file ": the two reads' messages equal as values"))
     (check (= pa pb) (str file ": the two reads' messages printed the same"))
     (check (not (str/includes? pa "#object[")) (str file ": no #object[ in the messages' print"))
-    (check (= expected (vec (take (count expected) lines)))
-           (str file ": the text as ghc prints it" (when-not (= expected (vec (take (count expected) lines)))
-                                                       (str " (got " (pr-str (vec (take (count expected) lines))) ")"))))))
+    (check (empty? bad) (str file ": the messages hold values only" (when (seq bad) (str " (" (cut (vec (distinct bad))) ")"))))
+    ;; (a record's form, :data or :gadt, is the case's: its message the same)
+    (let [want (if (= :record (first (:kind c))) [:record] (:kind c))]
+      (when (= want k) (swap! seen conj (:kind c)))
+      (check (= want k) (str file ": the message's kind " (pr-str (:kind c)) (when-not (= want k) (str " (got " (cut k) ")")))))
+    (check (= expect head) (str file ": the text as expected" (when-not (= expect head) (str " (got " (pr-str head) ")"))))
+    (cond unlike (do (check (not-any? ends lines) (str file ": still not ghc's text (" unlike "); once it is, update the case"))
+                     (println (str "note: " file ": ghc prints " (pr-str ghc) "; ours is pinned (" unlike ")")))
+          ghc (check (boolean (some ends head)) (str file ": ghc's line " (pr-str ghc))))))
+
+(let [ck (set (keep (fn [[m x]] (when (= m :cmd) x)) @seen))
+      pk (set (keep (fn [[m x]] (when (= m :pat) x)) @seen))]
+  (check (= cmd-kinds ck) (str "every kind of PsErrParseErrorInCmd has a case"
+                               (when-not (= cmd-kinds ck) (str " (missing " (pr-str (sort (remove ck cmd-kinds))) ")"))))
+  (check (= pat-kinds pk) (str "every kind of PsErrTypeSyntaxInPat has a case"
+                               (when-not (= pat-kinds pk) (str " (missing " (pr-str (sort (remove pk pat-kinds))) ")"))))
+  (check (and (contains? @seen [:record :data]) (contains? @seen [:record :gadt])) "the record's message has a case of each form")
+  (check (contains? @seen [:qualified-do]) "the qualified do's message has a case"))
 
 (println (str "messages_test: " (count cases) " cases, " @failed " failed"))
 (System/exit (if (zero? @failed) 0 1))
