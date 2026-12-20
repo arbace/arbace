@@ -80,17 +80,40 @@
       (when nm
         (str (lex/position-string (lex/position f (dec (.-size f)))) ": unterminated argument list invoking macro '" nm "'")))))
 
+(defn- whole?
+  "Queue 878: whether the preprocessor reads the main file NM to its end under CFG: the stream goes on into one more source after it. Two
+  tokens there, both asked for, as a stop in the file's last line still hands out the token after it. No message is looked at: an #error
+  may say anything."
+  [cfg ^String nm]
+  (let [end "<pp-stop: the end>"
+        s (pp/stream cfg [["<predefined>" (:predefined cfg)] [nm nil] [end "arbace arbace\n"]] nm)]
+    (try
+      (loop [n 0]
+        (let [^arbace.repr.c.lex.Tok t ((:next s))]
+          (cond (= :eof (lex/tok-kind t)) (= n 2)
+                (and (= :IDENTIFIER (lex/tok-kind t)) (when-let [^arbace.repr.c.lex.CFile f (.-pf t)] (= end (.-name f)))) (recur (inc n))
+                :else (recur n))))
+      (catch Exception e (if (:panic (ex-data e)) false (throw e))))))
+
+(defn- open-comment
+  "Queue 878: the error of a comment that the text at PATH (called SHOWN) does not end, nil when there is none: the lexer's own over the
+  file, not a message's words."
+  [^String path ^String shown]
+  (let [f (lex/new-file shown (java.nio.file.Files/readAllBytes (.toPath (java.io.File. path))))]
+    (first (filter #(str/ends-with? % ": comment not terminated") (map str (second (lex/tokens f)))))))
+
 (defn pp-stop
-  "Queue 876: the error at which the preprocessor left the main file, nil when it read it to its end (R, its result): a header or an
-  #embed's file not found, an #include of no header name or nested too deep, a panic. What follows in the file was read by no one, so
-  a unit of what precedes it is not the file's. An #error is not one: the preprocessor goes on after it, and so do clang and GCC.
-  PATH and SHOWN: the main file and its name."
-  [r ^String path ^String shown]
+  "Queue 876: the error at which the preprocessor left the main file, nil when it read it to its end (R, its result; CFG, its
+  configuration): a header or an #embed's file not found, an #include of no header name or nested too deep, a panic; and a comment that
+  the file does not end, which takes the rest of it. What follows in the file was read by no one, so a unit of what precedes it is not
+  the file's. An #error is not one: the preprocessor goes on after it, and so do clang and GCC. Whether it stopped is the stream's answer
+  (whole?, asked only where there is an error); the messages only name the stop. PATH and SHOWN: the main file and its name."
+  [r cfg ^String path ^String shown]
   (let [es (map str (:errors r))
-        ;; the errors that always close the stream, and those that do only where a directive closed it (`#include ""_x`, GCC's
-        ;; `expects \"FILENAME\"` too, is dropped and the unit read on); the first is the stop: cc reads on to the next token
-        always #"^.*?:\d+:\d+: (?:include file not found: [\"<]|[\"<].*[\">]: No such file or directory$|#include nested depth \d+ exceeds maximum$)"
-        closing #"^.*?:\d+:\d+: (?:#include expects \"FILENAME\" or <FILENAME>|invalid argument)$"
+        ;; an #error's own line and text, which may read as a stop
+        said (set (for [d (:layer r) :when (and (= "error" (:directive d)) (:pos d))] (let [[f l] (:pos d)] (str f ":" l ":"))))
+        es (remove (fn [e] (some #(str/starts-with? e %) said)) es)
+        stop #"^.*?:\d+:\d+: (?:include file not found: [\"<]|[\"<].*[\">]: No such file or directory$|#include nested depth \d+ exceeds maximum$|#include expects \"FILENAME\" or <FILENAME>$|invalid argument$)"
         ;; a panic has no place: an unterminated call's is the end of the file it is in, the one entered last or the main one (queue
         ;; 878); any other's, the last directive's, the nearest known
         panic (fn []
@@ -105,8 +128,10 @@
                           (first (keep (fn [[p nm]] (unterminated-call p nm texts)) files))))
                       (str (when file (str file ":" line ":" col ": after this directive, ")) why))))]
     (cond (:panic r) (panic)
-          :else (or (first (filter #(or (re-find always %) (and (:closed-token r) (re-find closing %))) es))
-                    (when (:closed-token r) (or (last es) "the preprocessor stopped"))))))
+          (and (empty? (:errors r)) (not (:closed-token r))) nil
+          ;; the last of them: an `#include ""_x` the preprocessor drops and reads on has a stop's words too
+          (not (whole? cfg shown)) (or (last (filter #(re-find stop %) es)) (last es) "the preprocessor stopped")
+          (some #(str/ends-with? % ": comment not terminated") es) (open-comment path shown))))
 
 (def ^:dynamic *spellings*
   "queue 577: true keeps the tokens and their spellings in parse-file's result (:toks, :spell), for the front end's checks of
@@ -186,7 +211,7 @@
       (binding [*out* *err*]
         (println (format "repr/cpp native: %s: %d tokens, preprocess %.2f s, parse %.2f s, skim cache %s" main (alength ^objects toks)
                          (/ (- t1 t0) 1e9) (/ (- t2 t1) 1e9) (or (:skim-cache u) "-")))))
-    (assoc u :executed (executed-lines (:layer r) nm src) :pp-errors (:errors r) :pp-stop (pp-stop r path nm)
+    (assoc u :executed (executed-lines (:layer r) nm src) :pp-errors (:errors r) :pp-stop (pp-stop r cfg path nm)
            ;; (queue 577: with *spellings*, the parser's tokens and their spelling offsets in the main file, -1 where none)
            :toks (when (and spa *spellings*) toks) :spell (when (and spa *spellings*) @spa)
            ;; (cpp-gnu, 2026-11-22: the main file's #pragma directives, their offsets and texts, for the front end's pragma rules,

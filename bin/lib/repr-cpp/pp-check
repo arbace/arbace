@@ -113,10 +113,24 @@ fi
 mapfile -t dgfiles < <(grep -v -e '^#' -e '^[[:space:]]*$' "$root/test/cpp/gcc-dg-files.txt" | while read -r f; do
   [ -f "$gccdir/gcc-15.2.0/gcc/testsuite/$f" ] || echo "gcc-15.2.0/gcc/testsuite/$f"; done)
 if [ ${#dgfiles[@]} -gt 0 ]; then
-  grep -qF "$(sha256sum "$tb" | cut -d' ' -f1)" test/cpp/corpora.edn || { echo "pp-check: $tb is not the pinned gcc 15.2.0" >&2; exit 1; }
-  nice tar -xJf "$tb" -C "$gccdir" "${dgfiles[@]}" 2>"$work/tar.err" \
-    || { echo "pp-check: the extraction of test/cpp/gcc-dg-files.txt's files from $tb failed ($work/tar.err)" >&2; head -5 "$work/tar.err" >&2; exit 1; }
+  want=$(sed -n '/:gcc-15.2.0/,/:sha256/p' test/cpp/corpora.edn | sed -n 's/.*:sha256 "\([0-9a-f]*\)".*/\1/p' | head -1)
+  have=$(sha256sum "$tb" | cut -d' ' -f1)
+  [ -n "$want" ] && [ "$want" = "$have" ] || { echo "pp-check: $tb is not the pinned gcc 15.2.0 ($have, want $want)" >&2; exit 1; }
+  # unpacked into a directory of this run's own, each file then moved into place whole: an interrupted tar leaves none, and another step
+  # that does the same at once moves the same bytes
+  dgtmp=$(mktemp -d "$gccdir/gcc-dg.XXXXXX") || exit 1
+  if nice tar -xJf "$tb" -C "$dgtmp" "${dgfiles[@]}" 2>"$work/tar.err"; then
+    for f in "${dgfiles[@]}"; do mkdir -p "$gccdir/${f%/*}" && mv -f "$dgtmp/$f" "$gccdir/$f" || { rm -rf "${dgtmp:?}"; exit 1; }; done
+    rm -rf "${dgtmp:?}"
+  else
+    rm -rf "${dgtmp:?}"
+    echo "pp-check: the extraction of test/cpp/gcc-dg-files.txt's files from $tb failed ($work/tar.err)" >&2; head -5 "$work/tar.err" >&2; exit 1
+  fi
 fi
+# queue 878: g++.dg/pch's tests include NAME.H, which lies beside them as NAME.Hs: GCC's driver (lib/dg-pch.exp) copies it
+for f in "$gccdir"/gcc-15.2.0/gcc/testsuite/g++.dg/pch/*.Hs; do
+  [ ! -f "$f" ] || [ -f "${f%s}" ] || { cp "$f" "${f%s}.$$" && mv -f "${f%s}.$$" "${f%s}"; } || exit 1
+done
 # jdk26u's tree (JO1: bin/lib/jdk26u.bash's resolver, read only for the HotSpot corpora, which no gate step runs)
 jroot=${JDK:-}
 case ,$corpora, in *,hotspot*) [ -n "$jroot" ] || jroot=$(. "$root/bin/lib/jdk26u.bash" && jdk26u_dir) ;; esac
