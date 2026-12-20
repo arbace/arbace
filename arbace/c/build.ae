@@ -769,6 +769,17 @@
   (when (and *nested* e (= :fn (:kind e)) (false? (:file-scope e)))
     (get @*nested* (:name e))))
 
+(defn- sym-attr!
+  "Refuses a reference to a name a weakref or ifunc attribute makes another symbol's (queue 870): ci would call nothing."
+  [e]
+  (when-let [a (:sym-attr e)] (refuse :by-design (:name e) ": the attribute " a " (SPEC §14)")))
+
+(defn- unsupported!
+  "Refuses a unit of a construct the checker noted (arbace.c.check's unsupported-key)."
+  [u]
+  (when-let [what (when-let [^IdentityHashMap m (:results u)] (.get m chk/unsupported-key))]
+    (refuse :by-design what " (SPEC §14)")))
+
 (defn- fn-ref [e]
   (if-let [nf (nested-of e)]
     (fn-id (:key nf) (:name nf))
@@ -1144,7 +1155,7 @@
                     :mem {:mode :mem :a (mem-loc-addr loc) :t t}
                     :static {:mode :mem :a (list 'g (:idx loc)) :t t}
                     :vla {:mode :mem :a (list 'il (:slot loc)) :t t})
-              (#{:x :i} (:linkage e)) {:mode :mem :a (list 'g (global-obj-idx e)) :t t}
+              (#{:x :i} (:linkage e)) (do (sym-attr! e) {:mode :mem :a (list 'g (global-obj-idx e)) :t t})
               :else (or (when (seq *outer*) (outer-place e t))
                         (refuse :checker "a local outside its function: " nm))))))
       (seq? f)
@@ -1571,7 +1582,7 @@
         (some? (:v r)) (if (and e (= :obj (:kind e)) (not (:constexpr (:m e))))
                          (place-load (place f))
                          {:k (kind (:t r)) :t (:t r) :n (const-node (:v r) (:t r) (or (:ld r) (:dec r)))})
-        (and e (= :fn (:kind e))) (let [x {:k :i :t (chk/ptr (:t r)) :n (list 'fa (fn-ref e))}]
+        (and e (= :fn (:kind e))) (let [x {:k :i :t (chk/ptr (:t r)) :n (list 'fa (do (sym-attr! e) (fn-ref e)))}]
                                     (if-let [nf (nested-of e)] (seq-node [(chain-store nf)] x) x))
         (and (nil? e) (:builtin r)) (refuse :builtin "the builtin " (:builtin r) " as a value")
         :else (let [pl (place f)
@@ -1623,7 +1634,7 @@
                        ra (res-of a)]
                    (cond
                      (and (or (symbol? a) (and (seq? a) (= 'c/id (first a)))) (= :fn (:kind (:entry ra))))
-                     (let [x {:k :i :t t :n (list 'fa (fn-ref (:entry ra)))}]
+                     (let [x {:k :i :t t :n (list 'fa (do (sym-attr! (:entry ra)) (fn-ref (:entry ra))))}]
                        (if-let [nf (nested-of (:entry ra))] (seq-node [(chain-store nf)] x) x))
                      (and (seq? a) (= 'arbace.core/deref (first a))) (assoc (ex-as (second a) :i) :t t)
                      :else (let [pl (if (and (seq? a) (= '-> (first a))) (arrow-place a) (place a))]
@@ -2512,7 +2523,7 @@
                  (and lib (builtin-natives nm)) nm
                  :else nm)
             direct (when (and nm (or (nil? e) (= :fn (:kind e)) lib))
-                     (if (and e (= :fn (:kind e)) (not lib)) (list 'fnref (fn-ref e)) (list 'fnref (fn-id nm nm))))
+                     (if (and e (= :fn (:kind e)) (not lib)) (list 'fnref (do (sym-attr! e) (fn-ref e))) (list 'fnref (fn-id nm nm))))
             ft (callee-type hr)
             ft (or ft {:k :fn :ret t :params [] :proto false})
             ps (:params ft)
@@ -3926,6 +3937,7 @@
   :fcands [CANDIDATE ...]}, plain data (printed and read back by arbace.c.musl's cache). A key of internal linkage is
   [:self NAME] until link-text puts the unit's index in it."
   [u]
+  (unsupported! u)
   (binding [*p* (new-frag)]
     (let [u (assoc u :idx :self :forms (unit-forms (:rd u)))
           ucfg (assoc *cfg* :unsigned-char (:unsigned-char u) :no-builtin (:no-builtin u))
@@ -4208,6 +4220,7 @@
   the commands, with (entry main) or, when `libc-start` names __libc_start_main, (start ...). Throws
   ex-info with :ci/refused CLASS for a construct out of eval (SPEC §14) or not built yet."
   [units & {:keys [libc-start]}]
+  (run! unsupported! units)
   (binding [*p* (new-prog)]
     (let [units (vec (map-indexed (fn [i u] (assoc u :idx i :forms (unit-forms (:rd u)))) units))
           defs (HashMap.)

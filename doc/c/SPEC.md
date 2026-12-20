@@ -943,6 +943,16 @@ the handlers at AOT; ci's eval drops the jump itself, cleanup or not, until queu
 judge_test's `cleanup-before-a-jump-out-of-a-statement-expression` reads the nodes. test/c/run/cleanup-scope.c and
 cleanup-exit.c; judge_test's `cleanup-diagnostics`.
 
+**What §14 leaves out is refused, not ignored** (queue 870). Each row of the table was run: inline assembly with a template,
+`__bf16`, `_Float128x` and the `__sync_*` functions of an `__int128` were refused by name; an address space, the three pragmas
+above, `weakref` and `ifunc` were ignored without a word and are refused now, class `by-design`. The checker notes a pragma or
+an address space for its unit (`unsupported-key`) and the attribute in the name's entry (`:sym-attr`, kept over
+redeclarations); the builder refuses the unit, or the reference. An unused weakref or ifunc name is built. Still silent and no
+row of §14 (found by the same probes, not ruled): an undefined weak function's address isn't null, though an object's is; the
+`scalar_storage_order` and `hardbool` attributes; `__start_SEC` and `__stop_SEC`; an object put in `.init_array` by `section`;
+a `register` variable bound to `rsp`; a declaration's asm name; and `_Pragma`, which §9.2 gives a form and the reader drops, so
+`_Pragma ("pack (1)")` packs nothing.
+
 **A wide fabs and signbit are bit operations** (queue 840, after-tag 61). `__builtin_fabsl`, `fabsf128`, `fabsf64x` and the
 decimal `fabsd32`, `fabsd64`, `fabsd128`, `fabsd64x` of a long double (x87's 80 bits, `q80`), `_Float128` or decimal operand
 clear the operand's sign bit, and `__builtin_signbit` and `signbitl` of one read it, on every value as gcc's do (IEEE 754's
@@ -1518,10 +1528,11 @@ CS3 (a): what the reader reads and the printer prints, but ci and cf2g refuse by
 | `__int128` beyond `+ - * / % << >> & \| ^ ~`, comparisons and conversions | the survey's CS3 (a): `__int128` arithmetic is in, its library (`printf` has none) and atomics out |
 | ~~`_Decimal32/64/128` arithmetic and conversions~~ | in since queue 522 (CR3 (a), the user's decision of 2026-11-22): BID in software (crt's WType Dec), musl's `printf` still prints none |
 | ~~`_Float16`, `_Float128`~~ `__bf16`, `_Float128x` arithmetic | `_Float16` and `_Float128` in since queue 522 (CR3 (a)): binary16 kept in a double, rounded once at loads, stores and conversions; binary128 in software (crt's WType Float), each operation rounded once; `_Float32x` is `double`, `_Float64x` `long double` (x87's extended, below) |
-| `__declspec`, address spaces (`__seg_fs`), `_Nonnull` | other targets' and other compilers' |
-| ~~the `constructor`, `destructor` attributes~~ | in since queue 870 ("Constructors and destructors", below): ci ignored them without a word |
-| ~~the `cleanup` attribute~~ | in since queue 870 ("The cleanup attribute", below): ci ignored it without a word |
-| `#pragma` other than §9.2's | the layer's only |
+| `__declspec`, address spaces (`__seg_fs`), `_Nonnull` | other targets' and other compilers'; a unit of an address space is refused by name since queue 870 (it read plain memory) |
+| ~~the `constructor`, `destructor` attributes~~ | in since queue 870 ("Constructors and destructors", above): ci ignored them without a word |
+| ~~the `cleanup` attribute~~ | in since queue 870 ("The cleanup attribute", above): ci ignored it without a word |
+| `#pragma` other than §9.2's | the layer's only; a unit of `#pragma weak`, `redefine_extname` or `scalar_storage_order` (but `default`), whose effects gcc's program depends on, is refused by name since queue 870 |
+| the `weakref` and `ifunc` attributes | another symbol's, or none's: a reference to the name is refused by name since queue 870 (a call faulted, "undefined function") |
 
 CS35 (decided 2026-10-28): `__int128` and `_BitInt` beyond 64 bits are in (as 64-bit limbs in `crt`);
 `long double` was in as `double` (§12.5), not as x87 extended arithmetic, its differences the class

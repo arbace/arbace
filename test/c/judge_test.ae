@@ -2220,3 +2220,35 @@
     (is (= '["b" "a" ret "b" "a" ret] (vec (take 6 (trace "ret")))))
     (is (= '["c" "b" break "c" "b" "a" ret] (vec (take 7 (trace "brk")))))
     (is (= '["c" "b" goto "c" "b" "a" ret] (vec (take 7 (trace "go")))))))
+
+(deftest section-14-refused-by-name
+  ;; queue 870: what SPEC §14 leaves out of eval and AOT and gcc gives an effect is refused by name (class by-design), by both links
+  ;; alike: each of these was built without a word before, some faulting later. Not when nothing refers to the symbol
+  (let [w (str (System/getProperty "user.dir") "/.tmp/ci-judge-test-s14")
+        h (host/load-host "test/c/host")
+        b #(deref (ns-resolve 'arbace.c.build %))
+        link (fn [text]
+               (put-files w {"t.c" text})
+               (let [u (run/read-unit h ["-std=gnu23"] w "t.c")
+                     msg (fn [f] (try (f) :ok (catch arbace.lang.ExceptionInfo x [(:ci/refused (ex-data x)) (.getMessage x)])))
+                     l (msg #((b 'link-text) [((b 'unit-fragment) u)] :libc-start true))]
+                 (is (= :ok (:status u)) (:message u))
+                 (is (= l (msg #((b 'build-program-direct) [u] :libc-start true))) text)
+                 l))
+        s14 (fn [what] [:by-design (str what " (SPEC §14)")])]
+    (doseq [[text what]
+            [["int y (void) { return 7; } static int w (void) __attribute__ ((weakref (\"y\"))); int main (void) { return w (); }" "main: w: the attribute weakref"]
+             ["int y (void) { return 7; } static int w (void) __attribute__ ((weakref, alias (\"y\"))); int main (void) { return w (); }" "main: w: the attribute weakref"]
+             ["extern int w (void) __attribute__ ((__weakref__)); int main (void) { return w ? 1 : 0; }" "main: w: the attribute weakref"]
+             ["int y; extern int w __attribute__ ((weakref, alias (\"y\"))); int main (void) { return w; }" "main: w: the attribute weakref"]
+             ["static int w (void) __attribute__ ((weakref (\"y\"))); static int w (void); int main (void) { return w ? 1 : 0; }" "main: w: the attribute weakref"]
+             ["static int s (void) { return 7; } static void *r (void) { return s; }\nint w (void) __attribute__ ((ifunc (\"r\"))); int main (void) { return w (); }" "main: w: the attribute ifunc"]
+             ["#pragma weak w\nextern int w (void); int main (void) { return w ? 1 : 0; }" "#pragma weak"]
+             ["#pragma redefine_extname w y\nextern int w (void); int main (void) { return 0; }" "#pragma redefine_extname"]
+             ["#pragma scalar_storage_order big-endian\nstruct s { int i; }; int main (void) { return 0; }" "#pragma scalar_storage_order"]
+             ["int main (void) { int __seg_fs *p = 0; return *p; }" "the address space __seg_fs"]
+             ["int main (void) { return *(int __seg_gs *) 40; }" "the address space __seg_gs"]]]
+      (is (= (s14 what) (link text)) text))
+    (doseq [text ["static int w (void) __attribute__ ((weakref (\"y\"))); int main (void) { return 0; }"
+                  "#pragma scalar_storage_order default\n#pragma pack (1)\n#pragma STDC FENV_ACCESS ON\nint main (void) { return 0; }"]]
+      (is (string? ((b 'link-text) [((b 'unit-fragment) (do (put-files w {"t.c" text}) (run/read-unit h ["-std=gnu23"] w "t.c")))] :libc-start true)) text))))

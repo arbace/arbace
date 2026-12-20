@@ -517,6 +517,15 @@
 
 (declare ex const-int check-type parse-type)
 
+(def unsupported-key
+  "The key of a check's :results that holds the first construct of the unit that gcc gives an effect ci doesn't implement and no node
+  of a function shows (a pragma, an address space): the builder refuses the unit by this name (queue 870, SPEC §14)."
+  :arbace.c.check/unsupported)
+
+(defn- unsupported! [what]
+  (when-let [^IdentityHashMap rs (cx :results)]
+    (when-not (.containsKey rs unsupported-key) (.put rs unsupported-key what))))
+
 (def ^:private std-no-arg-attrs #{"maybe_unused" "noreturn" "_Noreturn" "reproducible" "unsequenced" "fallthrough"})
 (def ^:private std-string-attrs #{"deprecated" "nodiscard"})
 
@@ -1065,7 +1074,8 @@
         const (qual (parse-type a) :const)
         volatile (qual (parse-type a) :volatile)
         restrict (qual (parse-type a) :restrict)
-        (_Nonnull __seg_gs __seg_fs) (parse-type a)
+        _Nonnull (parse-type a)
+        (__seg_gs __seg_fs) (do (unsupported! (str "the address space " h)) (parse-type a))
         atomic (qual (parse-type a) :atomic)
         array (cond
                 (do (type-pos-attrs! (:c/attrs (meta f)) :array) false) nil
@@ -2853,7 +2863,9 @@
         ;; DECL_P case; align-3: a function declared aligned(256), defined without it)
         dal (max (long (or (:dalign prev*) 0)) (long (or (:c/declared-align m) 0))
                  (long (reduce max 0 (keep #(when (= "aligned" (first %)) (aligned-value (second %))) (apply attrs-of m all-attr-keys)))))
-        e {:kind kind :t t :linkage lk :v (when (and (:constexpr m) (some? init)) (:v init)) :m m :feats (cx :feats)
+        ;; an attribute ci doesn't implement that makes the name another symbol's or none's: a reference is refused (queue 870)
+        sym-attr (or (:sym-attr prev*) (some #(#{"weakref" "ifunc"} (first %)) (apply attrs-of m all-attr-keys)))
+        e {:kind kind :t t :linkage lk :v (when (and (:constexpr m) (some? init)) (:v init)) :m m :feats (cx :feats) :sym-attr sym-attr
            :id (Object.) :file-scope (file-scope?) :name n :dalign (when (pos? dal) dal)}]
     (attr-args! m)
     (when (and fn? (not param) (not (:c/nested m)) (not (and (:auto m) (not (file-scope?))))) (note-fn-decl! n m))
@@ -3551,9 +3563,11 @@
 ;; Units
 
 (defn- pragma-pack!
-  "#pragma pack's state from a c/pragma form's text."
+  "#pragma pack's state from a c/pragma form's text; a pragma with an effect ci doesn't implement noted (unsupported!)."
   [f]
   (let [t (str/join " " (map str (rest f)))]
+    (when-let [[_ p] (re-find #"^\s*(?:#\s*pragma\s+)?(weak|redefine_extname|scalar_storage_order(?!\s+default))\b" t)]
+      (unsupported! (str "#pragma " p)))
     (when (re-find #"\bpack\b" t)
       (let [n (some-> (re-find #"pack\s*\(\s*(?:push\s*,\s*)?(\d+)" t) second Long/parseLong)]
         (cond
