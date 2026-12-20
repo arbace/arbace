@@ -3198,20 +3198,26 @@
   M2; queue 869): its functions of external linkage, its static functions, called or not, its objects (their initializers), and
   what those reach, a call or an address taken, of the ones gcc emits only when reached: a static function marked :inline
   (static-lazy), a static alias, and a nested function (a candidate's :unreached are the references of those nothing reaches).
-  gcc 15.2, gcc/cgraphunit.cc:488-501. An alias's target is a reference (L1: `f` aliased to an undefined `g`). Code a constant
-  condition or a return leaves dead in a kept function still references (SPEC.md §13.12, \"Where they differ\")."
+  gcc 15.2, gcc/cgraphunit.cc:488-501. An alias's target is a reference (L1: `f` aliased to an undefined `g`). A static function
+  the unit declares and never defines is one by its name: gcc's \"used but never defined\" is a pedwarn, and the object calls an
+  undefined symbol (gcc/c/c-decl.cc:13586-13600). Code a constant condition or a return leaves dead in a kept function still
+  references (SPEC.md §13.12, \"Where they differ\")."
   [fr]
   (let [fns (:fns fr)
         lazy? (fn [c] (or (:inline c) (and (:alias c) (vector? (:k c)))))
         lazies (group-by :k (filter lazy? (:fcands fr)))
-        refs-of (fn [c] (concat (let [un (set (:unreached c))]
+        defs (set (map :k (:fcands fr)))
+        ;; the functions an item defines besides its own: its nested functions, referenced in it alone
+        own (fn [c] (set (map #(Long/parseLong (second %)) (re-seq #"(?m)^\((?:code|native) \?f(\d+)" (str (:text (:item c)))))))
+        refs-of (fn [c] (concat (let [un (into (own c) (:unreached c))]
                                   (for [ev (:ev (:item c)) :when (and (= :f (first ev)) (not (un (second ev))))] (first (fns (second ev)))))
                                 (when (and (:alias c) (:fn c)) [(if-let [te (:te c)] (:k te) (:alias c))])))]
     (loop [todo (into (vec (:objs fr)) (remove lazy? (:fcands fr))) seen #{} refs #{}]
       (if-let [c (peek todo)]
         (let [rs (refs-of c)
               ss (remove seen (filter lazies rs))]
-          (recur (into (pop todo) (mapcat lazies (distinct ss))) (into seen ss) (into refs (filter string? rs))))
+          (recur (into (pop todo) (mapcat lazies (distinct ss))) (into seen ss)
+                 (into refs (keep (fn [k] (cond (string? k) k (not (contains? defs k)) (second k))) rs))))
         refs))))
 (defn- nested-defns
   "The c/defn forms of a function body's blocks, not those inside them (CS321 (a))."
@@ -3236,6 +3242,27 @@
                     (or (seq? x) (vector? x)) (doseq [y x] (walk y))
                     :else nil))]
       (doseq [d (nested-defns body)] (walk (drop 2 d))))
+    (set acc)))
+
+(defn- nested-kept
+  "The names of a body's nested functions that gcc emits with their enclosing function though nothing reaches them (queue 869's
+  review): those a declaration of the body or the definition makes a constructor or a destructor of the default priority (gcc 15.2's
+  runs; with another priority it emits none of it) or used (gcc/cgraphunit.cc:840, needed_p's force_output)."
+  [body]
+  (let [acc (java.util.HashSet.)
+        keeps? (fn [m] (some (fn [x] (let [[n p] (if (vector? x) x [x])
+                                           n (when (symbol? n) (str/replace (name n) #"^__|__$" ""))]
+                                       (or (= "used" n) (and (#{"constructor" "destructor"} n) (or (nil? p) (= 65535 p))))))
+                             (for [k [:c/attrs :c/after-attrs :c/decl-attrs :c/gnu-attrs :c/def-attrs :c/end-attrs :c/decl-end-attrs]
+                                   a (get m k)
+                                   x (if (and (seq? a) (#{"__attribute__" "__attribute"} (name (first a)))) (rest a) [a])]
+                               x)))]
+    (letfn [(walk [x] (cond (and (seq? x) ('#{c/defn c/declare} (first x)))
+                            (when (keeps? (meta (second x))) (.add acc (str (if (seq? (second x)) (second (second x)) (second x)))))
+                            ;; not into a nested function's body: its own nested functions are its own
+                            (or (seq? x) (vector? x)) (doseq [y x] (walk y))
+                            :else nil))]
+      (doseq [x body] (walk x)))
     (set acc)))
 
 (defn- body-labels
@@ -3269,8 +3296,10 @@
     (binding [*outer* (conj *outer* *f*)
               *switch* nil *vla-block* nil *vla-stack* [] *vla-brk* 0 *vla-cont* 0 *static-init* false]
       (let [id (binding [*fn-refs* nil] (fn-id (:key nf) (:name nf)))]
-        (binding [*owner* (if (:frag *p*) (.get ^HashMap (:fkeys *p*) (:key nf)) id)]
-          (build-code d nf))))))
+        (let [o (if (:frag *p*) (.get ^HashMap (:fkeys *p*) (:key nf)) id)]
+          (when (and *fn-refs* (:kept nf)) (swap! *fn-refs* update nil (fnil conj #{}) o))
+          (binding [*owner* o]
+            (build-code d nf)))))))
 
 (defn- unreached
   "Of a function's references by owner (*fn-refs*), those that only nested functions it never reaches make (queue 869): a vector
@@ -3319,12 +3348,13 @@
                           [(list 'x (list 'ei (list 'st "u64" (list 'fp off) (list 'ld "u64" (list 'g (:g nf))))))]))
             ;; this function's own nested functions, registered before its body is built (a call may precede the definition
             ;; through an `auto` declaration)
+            kept (nested-kept body)
             _ (doseq [d (nested-defns body)]
                 (when-let [de (ex-res (second d))]
                   (let [n (count @*nested*)
                         un (str (or (:uname @*f*) (:fn-name @*f*)) "$" (:name de) "$" n)]
                     (swap! *nested* assoc (:name de) {:key [(:idx *u*) un] :name un :depth (inc (count *outer*))
-                                                      :g (static-idx [:chain un] 8 8 false)}))))
+                                                      :kept (contains? kept (:name de)) :g (static-idx [:chain un] 8 8 false)}))))
             ;; CS321 (a): the labels its nested functions jump to: a jmp_buf each in the frame, set at entry (a longjmp to it
             ;; resumes at the setjmp statement, which jumps to the label)
             own (body-labels body)

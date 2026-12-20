@@ -1730,6 +1730,12 @@ the same table, so the two paths agree.
     declaration says so;
   - a nested function is kept only when its enclosing function, kept, reaches it. Its calls stand in its parent's item, so the
     candidate lists those that only unreached nested functions make (`:unreached`), and kept-refs leaves them out.
+  - but a nested constructor or destructor of the default priority (none given, or 65535) is emitted with its enclosing
+    function, called or not (869's review; gcc 15.2's runs on the main host, 2026-12-20: inside an uncalled plain static
+    function too, not inside an uncalled inline one; with another priority gcc emits none of it), and so is a `used` one
+    (gcc/cgraphunit.cc:840, read, not run): `nested-kept`;
+  - a static function declared, reached and never defined is an undefined symbol (gcc/c/c-decl.cc:13586: "used but never
+    defined" is a pedwarn, and the object calls it), so the link names it (869's review).
 
   The builder marks the second kind `:inline true` in the fragment (`static-lazy`), and the kernel's fragment unit carries the
   mark (it refuses a function with nested functions, its item several commands). A `__builtin_roundeven` (and its f and l) that nothing defines is a reference to `roundeven`, as gcc calls it
@@ -1822,8 +1828,9 @@ llvm-sample, 30 rows then, 31 since queue 869):
   `link-unresolved.edn's stale row` (a row added for llvm-uncalled, `*link-table*` a control's copy: refused naming it;
   mutant: no stale refusal). llvm-direct's verb exits 1 on a stale row.
 - L3: the controls `ci-natives-other-local` and `ci-natives-unknown-form`.
-- The C probes moved (837's review's p/c, by nodes-list under their ids): static-uncalled.c linked again there (refused since queue 869, as gcc's link refuses its shape, s01); alias.c
-  and alias2.c are refused (`f g`), at the base linked, alias2.c then faulting with 139. The others as at 3f35a4251.
+- The C probes moved (837's review's p/c, by nodes-list under their ids): an uncalled plain static function's linked again
+  there (refused since queue 869, as gcc's link refuses its shape, test/c/static-kept/s01-static-dead.c); alias.c and alias2.c
+  are refused (`f g`), at the base linked, alias2.c then faulting with 139. The others as at 3f35a4251.
 - The caches the review found (H1): OCaml's cstubs key (bin/oi's cstubs_nodes) takes arbace/c, and Haskell's C node program
   (bin/lib/hsi/check's c.ok) holds arbace/c's hash. Before, a reused checkout's warm caches served node programs an older C link
   made.
@@ -1919,8 +1926,7 @@ not counted, `builtin-calls` empty.
   flat steps (they bind `*link-id*` now);
 - `bin/reap` and `bin/crops-score` after the records (C's eval and AOT cells, LLVM's);
 - the oracle tier: lli on llvm-uncalled.ll (status 0, its header's line); `opt -passes=verify` on it; gcc -O0 on 837's review's
-  probes dead-if0.c and dead-after-return.c (the review expects each to link and exit 0) and static-uncalled.c (expected refused,
-  as s01 is), on test/c/run/static-inline-dead.c (expected to link and exit 0), and on alias.c and
-  alias2.c (expected refused at compile time) and weak.c (expected to link and exit 0);
+  probes dead-if0.c and dead-after-return.c (the review expects each to link and exit 0), on
+  test/c/run/static-inline-dead.c (expected to link and exit 0), and on alias.c and alias2.c (expected refused at compile time) and weak.c (expected to link and exit 0);
 - with cold caches: `bin/oi check`'s rows with C stubs and `bin/hsi check`'s FFI programs (ffi002, T5402), and `bin/pyi-clib
   verify sqlite`, which the keys now rebuild.
