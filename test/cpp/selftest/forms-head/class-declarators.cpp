@@ -1,7 +1,7 @@
 // std: gnu++20
 // queue 872: a class with several bases and its declarators are one group; an access specifier ends at its :, before a kept text or a
 // directive too
-// text: {:unaccounted 2, :overlap 2}
+// text: {:unaccounted 1, :overlap 2}
 struct A { int a; }; struct B { }; namespace n { struct N { }; }
 struct T1 : public A { } t1;
 struct T2 : public A, private B { } t2;

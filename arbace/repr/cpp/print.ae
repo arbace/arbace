@@ -411,7 +411,9 @@
                      (and (or (symbol? p) (and (seq? p) (= (first p) 'c/id))) (contains? (meta p) :tag))
                      (let [m (meta p)
                            [s d] (split-type (:tag m) (name-str p))]
-                       (str (join-sp (attrs-head m) (when (:register m) "register") s d) (when (contains? m :cpp/default) (str " = " (expr-str (:cpp/default m) 16)))))
+                       (str (join-sp (attrs-head m) (when (:register m) "register") s d)
+                            (when (contains? m :cpp/default)
+                              (str " = " (expr-str (:cpp/default m) 16 (when-let [k (:cpp/default-paren m)] {:c/aparen {0 k}}) 0)))))
                      :else (type-name p)))
                  ps)))
 
@@ -442,14 +444,16 @@
            (when (:constexpr m) "constexpr") (when (:consteval m) "consteval") (when (:constinit m) "constinit")))
 
 (defn- init-str
-  "A declaration's initializer: (x), {x}, = {x} (:cpp/copy) or = e."
-  ^String [init]
-  (cond
-    (and (seq? init) (:cpp/expr (meta init))) (str " = " (expr-str init 16))
-    (and (seq? init) (= (first init) 'cpp/paren)) (str "(" (args-str init 1) ")")
-    (and (seq? init) (= (first init) 'cpp/brace))
-    (str (when (:cpp/copy (meta init)) " = ") "{" (args-str init 1) "}")
-    :else (str " = " (expr-str init 16))))
+  "A declaration's initializer: (x), {x}, = {x} (:cpp/copy) or = e; `pm` and `i` its declaration's metadata and its place there (the
+  parentheses round a literal, :c/aparen; after-tag 255: `int a = (0);` had printed `int a = 0;`)."
+  (^String [init] (init-str init nil nil))
+  (^String [init pm i]
+   (cond
+     (and (seq? init) (:cpp/expr (meta init))) (str " = " (expr-str init 16 pm i))
+     (and (seq? init) (= (first init) 'cpp/paren)) (str "(" (args-str init 1) ")")
+     (and (seq? init) (= (first init) 'cpp/brace))
+     (str (when (:cpp/copy (meta init)) " = ") "{" (args-str init 1) "}")
+     :else (str " = " (expr-str init 16 pm i)))))
 
 (defn- var-parts
   "A c/var's [specifiers declarator-with-initializer]."
@@ -458,7 +462,7 @@
         m (meta x)
         [s d] (split-type (:tag m) (name-str x))
         bits (when (contains? m :c/bits) (str " : " (expr-str (:c/bits m) 16)))]
-    [(join-sp (decl-head m) s) (str d bits (when-let [a (:c/asm-label m)] (str " " a)) (when (seq init) (init-str (first init))))]))
+    [(join-sp (decl-head m) s) (str d bits (when-let [a (:c/asm-label m)] (str " " a)) (when (seq init) (init-str (first init) (meta f) 2)))]))
 
 (defn- fn-declarator
   "A function's [specifiers declarator] from its name and parameter vector (the name's metadata holds the
@@ -580,7 +584,7 @@
     cpp/structured (let [[_ names & init] f
                          m (meta names)
                          [s d] (split-type (:tag m) (str "[" (str/join ", " (map name-str names)) "]"))]
-                     (str (join-sp (decl-head m) s) " " d (when (seq init) (init-str (first init))) ";"))
+                     (str (join-sp (decl-head m) s) " " d (when (seq init) (init-str (first init) (meta f) 2)) ";"))
     c/typedef (let [[_ x t] f [s d] (split-type t (name-str x))] (str (join-sp (attrs-head (meta f)) "typedef") " " (join-sp s d) ";"))
     cpp/alias (let [[_ x t] f] (str "using " (name-str x) " = " (type-name t) ";"))
     cpp/using (str "using " (when (:typename (meta f)) "typename ") (name-str (second f)) ";")
