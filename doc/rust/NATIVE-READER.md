@@ -337,9 +337,10 @@ bound they are refused by name.
 - the edges under a bound of 50: 50 open delimiters read and 51 are refused; an else-if chain 50 levels deep reads and
   51 is refused;
 - every kind past the bound refused by name, by the parser or by the lexer;
-- the balance: each counted function entered 200 times side by side reads under the bound of 50;
+- the balance: each counted function entered 200 times side by side reads under the bound of 50, and so do 200 `try`
+  blocks, whose speculative parse fails three levels down (`deep`'s `finally`);
 - at the default bound, 20,000 and 1,000,000 parentheses and 200,000 unary operators refused within 60 s (well under
-  2 s here), and the two deepest real shapes read;
+  2 s here), and the two deepest real shapes read, as do 9,990 nested `&` patterns (the walks);
 - `REPR_RUST_MAX_NEST`'s values, and in the environment `abc`, `0` and `20`;
 - three negative controls (the bound lifted).
 
