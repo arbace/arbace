@@ -58,7 +58,9 @@ seed_aot() {
 # from the checkout's sources (ARBACE_PATH_FIRST, as embedded ones, analyzed afresh: no compiled
 # loader, no image), in the order the program's namespaces.txt lists them, then arbace.c2j
 # compiles the units (host_compiles first: status 1 when HOST's runtime differs); status 2 when
-# the compiling failed
+# the compiling failed. Its log's aot: lines say the prepare's and the emission's milliseconds apart (DH1's first
+# measurement, doc/DEFINITION-HASH-SURVEY.md §2.1, §11: the prepare the namespaces' loads and the units' analysis, the
+# emission c2j's load and run)
 host_compiles() {
   local host=$1 key hkey
   . "$root/bin/lib/version.bash"
@@ -88,11 +90,14 @@ host_compile() {
   # a syntax error at arbace/classes/interp.ae:537 left arbace.classes.interp and arbace.classes.native out ("159 sources compiled
   # ... 0 failed") of a build that exited 0
   printf '(def prepare-bad (atom []))
+(def prepare-t0 (System/currentTimeMillis))
 (doseq [n (quote [%s])]
   (try (require n) (catch Throwable e (println "image: not prepared:" n (.getMessage e)) (swap! prepare-bad conj n))))
 (when (seq @prepare-bad) (println "image:" (count @prepare-bad) "namespaces not prepared") (shutdown-agents) (System/exit 1))
+(def prepare-t1 (System/currentTimeMillis))
 (require (quote arbace.c2j.main))
 (let [r (arbace.c2j.main/run "%s" nil)]
+  (println "aot: the prepare" (- prepare-t1 prepare-t0) "ms, the emission" (- (System/currentTimeMillis) prepare-t1) "ms (c2j loaded and run)")
   (println "aot:" (count (:compiled r)) "sources compiled," (:classes r) "classes;" (count (:failed r)) "failed")
   (doseq [[s m] (:failed r)] (println "aot: not compiled:" s m))
   (when (seq (:failed r)) (shutdown-agents) (System/exit 1)))
