@@ -118,7 +118,7 @@ namespace's load. The bound only refuses: a text it reads reads to the forms it 
 
 A level is charged what it costs the evaluated reader (queue 847's review, H1; `lex/charged`, as 835 charges repr/clojure's
 syntax-quote levels): a region's body, an attribute, a type and an LLVM type (dispatchParse) 2, a dialect type's or
-attribute's custom parse (the `!emitc.ptr<...>` kind) 2, a custom operation 1 beside its region's 2; a dense list, a
+attribute's custom parse (the `!emitc.ptr<...>` kind) 2, the test dialect's recursive type in itself (`test_rec<a, test_rec<b, ...>>`, 3 calls) 1, a custom operation 1 beside its region's 2; a dense list, a
 location, an affine operand or operator 1. The two margins, measured on this tree:
 
 - From the corpus to the bound: the deepest charged nesting of mlir/test's 2,937 files (21,126 sections) is 56
