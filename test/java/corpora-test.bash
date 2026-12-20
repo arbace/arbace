@@ -5,7 +5,8 @@
 # those corpora whole (a test of theirs without a row is missing; the other corpora's tests are not), --record keeping
 # the other corpora's lines; a --list run is partial (DIR/partial); java.check/plan --list selects by id. The
 # checkout's bin/ and test/java/ are copied into a scratch root first. Also (JB6, queue 643) java.check's TestNG.dirs and
-# JUnit.dirs over a fabricated suite, with two mutants as its negative controls. Usage: ARBACE_HOST_EXE=... test/java/corpora-test.bash
+# JUnit.dirs over a fabricated suite, with two mutants as its negative controls, and java.check's descriptions over a commented-out
+# description (the user's ruling of 2026-12-18), with a mutant. Usage: ARBACE_HOST_EXE=... test/java/corpora-test.bash
 set -u
 src=$(cd "$(dirname "$0")/../.." && pwd)
 : "${ARBACE_HOST_EXE:?set ARBACE_HOST_EXE to stage 0 (a tool must not build one here)}"
@@ -124,6 +125,38 @@ for m in 'own-dir|s/\(io\/file pdir /(io\/file (.getParentFile f) /' \
   if cmp -s "$t/mut/java/check.ae" "$root/test/java/check.ae"; then no "the control ${m%%|*}: the mutant is the original"
   elif [ "$(fd "$t/mut")" != "$want" ]; then ok "the control ${m%%|*}: the mutant fails"; else no "the control ${m%%|*}: the mutant passes"; fi
 done
+
+# 9. the descriptions' comments (the user's ruling of 2026-12-18): a // line comment is no block comment's opening, so a
+# commented-out description (///* ... // */, as jdk26u's langtools/tools/javac/policy/test1/Test1b.java's) is none, and a /*
+# after code on a line, or a // inside a block comment, is read as before; then its negative control, the parser's regex of
+# before on a mutant of the copied check.ae, which must read the commented-out descriptions too
+cat > "$t/desc.java" <<'JAVA'
+/*
+ * @test 1
+ * @run main T a
+ */
+// These would be descriptions if uncommented
+///*
+// * @test 2
+// * @run main T b
+// */
+class T { int x; /* @test 3
+ * @summary after code // not a line comment inside a block
+ * @run main T c */ }
+JAVA
+cat > "$t/desc.ae" <<'AE'
+(require 'java.check)
+(doseq [d (@#'java.check/descriptions (slurp (first *command-line-args*)))] (println (pr-str d)))
+AE
+want='[["test" "1"] ["run" "main T a"]]
+[["test" "3"] ["summary" "after code // not a line comment inside a block"] ["run" "main T c"]]'
+dd() { ARBACE_PATH=$1 "$ARBACE_HOST_EXE" "$t/desc.ae" "$t/desc.java" 2>&1 | grep -v '^Reflection warning'; }
+got=$(dd "$root/test")
+if [ "$got" = "$want" ]; then ok "descriptions: a // line comment opens no block comment (Test1b.java's commented-out @test)"; else no "descriptions: $got"; fi
+mkdir -p "$t/mutd/java"
+sed -E 's/\(for \[c \(block-comments text\)/(for [c (re-seq #"(?s)\/\\*.*?\\*\/" text)/' "$root/test/java/check.ae" > "$t/mutd/java/check.ae"
+if cmp -s "$t/mutd/java/check.ae" "$root/test/java/check.ae"; then no "the control regex: the mutant is the original"
+elif [ "$(dd "$t/mutd")" != "$want" ]; then ok "the control regex: the mutant fails"; else no "the control regex: the mutant passes"; fi
 
 echo "$((n - bad)) of $n passed"
 [ "$bad" = 0 ]
