@@ -207,7 +207,8 @@ specification, an export block or a conditional group is its `(cpp/import a)`. `
 `__extension__` before a declaration, which changes diagnostics alone, is not kept.
 
 Text, for want of a piece in the parser's tree, each counted in the read's `:texts` under its own kind (a declaration's as
-`:VarDecl/designator`): `designator`, a braced list with a designator at its level (§6.2's `:a 1` is not built); `explicit`, the condition of
+`:VarDecl/designator`): `designator`, a braced list with a designator at its level other than `.x = value` (`[2] =`, `.a.b =`,
+`.x{1}`, GNU's `x:`), with an element that has none, out of the members' order, or with a directive in it; `explicit`, the condition of
 `explicit(e)` (`^{:explicit (cpp/text "e")}`); `template-args`, a friend operator's (`operator==<>`); `global-name`, a declared name
 written `(::f)`; `binding-pack`, `auto [a, ...b]`; `register`, an unnamed parameter's; `restrict`, a member function's after its
 parameters; `qualified-name`, one whose qualifier or arguments do not read as a name (`decltype(s)::v`).
@@ -367,7 +368,7 @@ earlier standards. A declaration's attributes are C's §5.6 (`:c/attrs`, `:c/gnu
 | `T x{e1, e2};`, `T x = {e1, e2};` | `(c/var ^T x (cpp/brace e1 e2))`; `T x = {...}` is `^:cpp/copy (cpp/brace ...)` |
 | `T x;` | `(c/var ^T x)` |
 | `T x{};` | `(c/var ^T x (cpp/brace))` |
-| designated `T x{.a = 1, .b = 2}` | `(cpp/brace :a 1 :b 2)`, C's `(init :a 1 :b 2)` spelling with keyword designators, as C |
+| designated `T x{.a = 1, .b = 2}` | `(cpp/brace :a 1 :b 2)`, C's `(init :a 1 :b 2)` spelling with keyword designators, as C; so wherever a braced list is (`f({.a = 1})` is `(f (cpp/init-list :a 1))`, `T{.a = 1}` `(cpp/brace T :a 1)`); a keyword in a list is never an element, it designates the next; other designators are text (§3.4) |
 | `auto x = e;`, `auto &&x = e;` | `(c/var ^auto x e)`, `(c/var ^{:tag (&& auto)} x e)` |
 | `auto [a, b] = e;` | `(cpp/structured ^auto [a b] e)`; `auto &[a, b](e)` is `(cpp/structured ^{:tag (& auto)} [a b] (cpp/paren e))` |
 | `constexpr int N = 4;`, `constinit int g = 1;` | `(c/var ^:constexpr ^int N 4)`, `(c/var ^:constinit ^int g 1)` |

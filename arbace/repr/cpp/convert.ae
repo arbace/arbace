@@ -681,10 +681,10 @@
                    ks))))
 
 (defn- designated?
-  "A braced list's source text with an element written with a designator (`.x =`, `[2] =`, GNU's `x:`), at its own level."
+  "A braced list's source text with an element written with a designator (`.x =`, `[2] =`, GNU's `x:`), at its own level; a directive's line in it is no element."
   [^String t]
   (and (re-find #"\.\s*[A-Za-z_]|\[|:" t)
-       (let [ts (ty/tokens t) n (count ts) x (fn [i] (nth (get ts i) 1 nil))]
+       (let [ts (ty/tokens (str/replace t #"(?m)^[ \t]*#[^\n]*" "")) n (count ts) x (fn [i] (nth (get ts i) 1 nil))]
          (loop [i 0 d 0]
            (when (< i n)
              (let [a (x i)]
@@ -701,10 +701,44 @@
                  (#{")" "]" "}"} a) (recur (inc i) (dec d))
                  :else (recur (inc i) d))))))))
 
-(defn- init-list [n]
-  ;; queue 872: the forms have no designator (clang's list is the semantic one, the native parser's has them in part): the list is its
-  ;; text. `{[B] = "b", [A] = "a"}` was `{"b", "a"}`, another array, and `f({.y = 1})` `f({1})`, another overload
-  (when-let [t (ntext n)] (when (designated? t) (gap :designator "designators")))
+(defn- field-designations
+  "A braced list's source text whose every element is written `.x = value`, as [[:x value-begin value-end] ...] (offsets in the text), or
+  nil: a list with another element or designator (`[2] =`, `.a.b =`, `.x{1}`, `x:`) has none."
+  [^String t]
+  (let [ts (ty/tokens t) n (count ts) x (fn [i] (nth (get ts i) 1 nil))
+        begin (fn [i] (long (nth (ts i) 2))) end (fn [i] (long (nth (ts i) 3)))]
+    (when (= "{" (x 0))
+      (loop [i 1 out []]
+        (cond
+          (and (= "}" (x i)) (= i (dec n)) (seq out)) out
+          (and (= "." (x i)) (= :id (nth (get ts (inc i)) 0 nil)) (= "=" (x (+ i 2))) (< (+ i 3) n))
+          (let [e (loop [j (+ i 3) d 0]
+                    (let [a (x j)]
+                      (cond (nil? a) nil
+                            (and (zero? d) (#{"," "}"} a)) j
+                            (#{"(" "[" "{"} a) (recur (inc j) (inc d))
+                            (#{")" "]" "}"} a) (recur (inc j) (dec d))
+                            :else (recur (inc j) d))))]
+            (when e
+              (recur (long (if (= "," (x e)) (inc (long e)) e))
+                     (conj out [(keyword (utf8 (x (inc i)))) (begin (+ i 3)) (end (dec (long e)))]))))
+          :else nil)))))
+
+(defn- designated-list
+  "An InitListExpr's elements with their designators as keywords, `:x 1 :y 2` (SPEC §6.2), C's shape, when every one is a field's; else a
+  gap, the list's text. The tree's elements less the members the designators skip must be the source's values, one for one by place (a
+  comma in a template's arguments, an out-of-order designator or an invocation writing several elements leaves the text)."
+  [n t]
+  (let [[b e] (rng n)
+        ds (field-designations t)
+        ks (vec (remove #(#{"ImplicitValueInitExpr" "CXXDefaultInitExpr"} (kind %)) (or (seq (kids n)) (rest (:array_filler n)))))]
+    (when-not (and ds (= (count ds) (count ks))
+                   (every? true? (map (fn [[_ vb ve] k] (let [[kb ke] (extent k)] (and kb (= (+ (long b) (long vb)) (long kb)) (= (+ (long b) (long ve)) (long ke))))) ds ks))
+                   (not-any? (fn [d] (< (long b) (long (:off d)) (long e))) *directives*))
+      (gap :designator "designators"))
+    (vec (interleave (map first ds) (exs ks)))))
+
+(defn- init-list* [n]
   ;; an InitListExpr's written elements (the trailing value-initialized ones are the oracle's)
   (let [;; with an array filler, clang's JSON writes the filler and then the elements under :array_filler
         ks (vec (or (seq (kids n)) (rest (:array_filler n))))
@@ -733,6 +767,13 @@
                   :else out)))
             fs))
         fs))))
+
+(defn- init-list
+  "Queue 872: a list written with designators has them (clang's list is the semantic one, the native parser's tree has them in part):
+  before, `{[B] = \"b\", [A] = \"a\"}` was `{\"b\", \"a\"}`, another array, and `f({.y = 1})` `f({1})`, another overload."
+  [n]
+  (let [t (ntext n)]
+    (if (and t (designated? t)) (designated-list n t) (init-list* n))))
 
 (defn- callee-form [f args] (apply mk (if (or (symbol? f) (seq? f)) f (list 'c/call f)) args))
 
