@@ -497,7 +497,8 @@ hung over the message, its hints (`Suggested fix:`), the caret lines and a blank
   second round (after-tag 206) a splice in a command is printed too, `$(foo)`, `$foo` or the quasi-quote, where
   `<splice>` stood (`ppr-untyped-splice`, GHC's `pprUntypedSplice`), and the 17 cases no `.stderr` covered take
   ghc's line from GHC 9.14.1's output on the main host (the queue's `data/main-1220/ghc-9.14.1-messages.txt`):
-  all 17 line for line. The three cases added then (a bare splice, a quasi-quote, a typed splice) await it.
+  all 17 line for line; the three cases added then (a bare splice, a quasi-quote, a typed splice) too (the queue's
+  `data/858-r2/ghc-9.14.1.txt`).
 - **Where they are made.** The lexer: `reportLexError` with the span to where Alex's automaton
   stops (`lex/dfa-stop`: within a string or a character literal), a `\0` as a UTF-8 decoding error
   at its position, unterminated comments (a documentation comment's from after its decoration),
