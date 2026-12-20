@@ -348,7 +348,8 @@ writer and reader check (`write-form`, `write-flat`, `form-text-flat`, `data-of`
 `decorate` and walks now runs under the red zone; the printer's three predicates `shape` asks at every level
 (`exterior-struct-lit?`, `trailing-brace?`, `leading-labeled-loop?`) are memoized per printer by identity; and every shape
 above reads back equal, tree and text, within 32 s at its deepest under the bound. Attribute values remain: `#[a = #[a = 1]
-1] 1` prints as `#[a = 1] 1` at any depth, a printer bug of its own (named, not fixed here).
+1] 1` prints as `#[a = 1] 1` at any depth, a converter bug of its own (named, not fixed here; after-tag 184): the forms
+already lack the inner attribute, `(let _ (:attr a = 1) 1)`, at the base too.
 A macro call's arguments are parsed again by `mac-args` with a parser of their own; past the
 bound they are refused by name.
 
