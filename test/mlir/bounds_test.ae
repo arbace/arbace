@@ -343,7 +343,7 @@
                  (show (verdict 1000 (refs n))))))
       (let [v (verdict 1000 (chain 100000))]
         (check (chain? v 1000) "an alias chain of 100,001 links refused by name under the default bound" (show v))))
-    ;; after-tag 193: one resolver on every path (lex/alias-end)
+    ;; after-tag 193: one resolver on every path (lex/alias-end), the walks of a section's forms with it
     (register-tail!)
     (doseq [[k row] (sort-by key alias-paths)]
       (let [want (nth row 3) one (alias-verdict row 1) two (alias-verdict row 2) bound (alias-verdict row 1000)
@@ -353,6 +353,29 @@
         (check (= one bound) (str k ": 1,000 links as one") (show bound))
         (check (and (= :refused v) (= :alias-chain (:mlir/refused d)) (= 1001 (:links d)) (str/includes? (str msg) links))
                (str k ": 1,001 links refused by name") (show [v d msg]))))
+    (let [links (fn [n] (concat ['(type-alias-def "q0" i32)] (for [i (range 1 n)] (list 'type-alias-def (str "q" i) (list 'type-alias (str "q" (dec i)))))))
+          op (fn [t] (list 'op [] 'a.b [] :type (list 'fn [] [t])))
+          forms (fn [n] (vec (concat (links n) [(op (list 'type-alias (str "q" (dec n))))])))
+          run (fn [g] (try [:value (g)] (catch Throwable e (if (:mlir/refused (ex-data e)) [:refused (:mlir/refused (ex-data e)) (.getMessage e)] [:throw (str e)]))))
+          walks {"asmprinter's resolve-aliases" (fn [fs] (last ((requiring-resolve 'arbace.repr.mlir.asmprinter/resolve-aliases) fs)))
+                 "bytecode_write's resolve-aliases" (fn [fs] (last ((requiring-resolve 'arbace.repr.mlir.bytecode-write/resolve-aliases) fs)))
+                 "verify_util's resolve-aliases" (fn [fs] (.get ^java.util.IdentityHashMap (:o->n (@(requiring-resolve 'arbace.repr.mlir.ops.verify-util/resolve-aliases) fs)) (last fs)))
+                 "arbace.mlir.verify's canon" (fn [fs] ((requiring-resolve 'arbace.mlir.verify/canon)
+                                                        {:type-aliases (into {} (for [[_ n v] (butlast fs)] [n v])) :attr-aliases {}} (last fs)))}]
+      (doseq [[k g] (sort-by key walks)]
+        (doseq [n [2 65 1000]] (let [r (run #(g (forms n)))] (check (= [:value (op 'i32)] r) (str k ": a chain of " n " links") (show r))))
+        (doseq [n [1001 20000]]
+          (let [r (run #(g (forms n)))]
+            (check (= [:refused :alias-chain (str "an alias chain of more than MAX-NEST (1000) links (!q" (dec n) ")")] r)
+                   (str k ": a chain of " n " links refused by name") (show r)))))
+      (let [r (run #((walks "verify_util's resolve-aliases") (conj (vec (concat (links 3000) ['(type-alias-def "r" i32)])) (op '(type-alias "r")))))]
+        (check (= [:value (op 'i32)] r) "verify_util's resolve-aliases: a chain no op uses is not followed" (show r)))
+      (let [w (requiring-resolve 'arbace.repr.mlir.bytecode-write/resolve-aliases)
+            msg (fn [fs] (try (w fs) :no-error (catch Throwable e (.getMessage e))))
+            cyc (msg ['(type-alias-def "a" (type-alias "b")) '(type-alias-def "b" (type-alias "a")) (op '(type-alias "a"))])
+            und (msg ['(type-alias-def "a" (type-alias "b")) (op '(type-alias "a"))])]
+        (check (and (str/includes? (str cyc) "a cyclic alias") (str/includes? (str und) "an undefined alias [:type \"b\"]"))
+               "bytecode_write's resolve-aliases: a cycle and an undefined alias in forms made by hand, named as before" (pr-str [cyc und]))))
     (doseq [x ["abc" "" "1e3" " 1000" "1000 " "+5" "99999999999999999999" "0" "-5" "00"]]
       (let [r (try [:taken (max-nest-of x)] (catch Throwable e [:refused (.getMessage e) (ex-data e)]))]
         (check (and (= :refused (first r)) (= :max-nest (:mlir/refused (nth r 2)))

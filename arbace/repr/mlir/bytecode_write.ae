@@ -15,7 +15,8 @@
   The layer (arbace.repr.mlir.bytecode-read's) carries what the forms do not: the version and producer, the dialects'
   version entries (the writer's config, BytecodeWriterConfig::setDialectVersion), the use-list orders, the
   FileLineColRanges that print as a FileLineColLoc."
-  (:require [arbace.repr.mlir.apfloat :as fp]
+  (:require [arbace.repr.mlir.lex :as l]
+            [arbace.repr.mlir.apfloat :as fp]
             [arbace.repr.mlir.builtin :as b]
             [arbace.repr.mlir.bytecode-builtin :as bb]
             [arbace.repr.mlir.bytecode-dialects :as bd]
@@ -515,18 +516,22 @@
                                         nil)))
                             forms))
         memo (java.util.HashMap.)]
-    (letfn [(res [k seen]
-              (or (.get memo k)
-                  (let [_ (when (contains? seen k) (refuse! (str "a cyclic alias " (second k)) {:what :alias}))
-                        v (get defs k)
-                        _ (when (nil? v) (refuse! (str "an undefined alias " (pr-str k)) {:what :alias :name (second k)}))
-                        r (walk v (conj seen k))]
-                    (.put memo k r)
+    (letfn [(key-of [a] [(if (= 'type-alias (first a)) :type :attr) (second a)])
+            (res [a seen]
+              (or (.get memo (key-of a))
+                  (let [ks (volatile! seen)
+                        ;; the chain of links in a loop, each a definition's (a cycle only in forms made by hand)
+                        value-of (fn [a] (let [k (key-of a) v (get defs k)]
+                                           (when (contains? @ks k) (refuse! (str "a cyclic alias " (second k)) {:what :alias}))
+                                           (when (nil? v) (refuse! (str "an undefined alias " (pr-str k)) {:what :alias :name (second k)}))
+                                           (vswap! ks conj k)
+                                           v))
+                        r (walk (l/alias-end a nil value-of nil) @ks)]
+                    (.put memo (key-of a) r)
                     r)))
             (walk [x seen]
               (cond
-                (and (seq? x) (= 'attr-alias (first x))) (res [:attr (second x)] seen)
-                (and (seq? x) (= 'type-alias (first x))) (res [:type (second x)] seen)
+                (and (seq? x) (contains? '#{attr-alias type-alias} (first x))) (res x seen)
                 ;; the read forms' meta kept (a map's own tree, an elided layout)
                 (seq? x) (with-meta (apply list (map #(walk % seen) x)) (meta x))
                 (vector? x) (with-meta (mapv #(walk % seen) x) (meta x))

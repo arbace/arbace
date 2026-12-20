@@ -167,7 +167,9 @@ The custom forms' recursions and the aliases (queue 857, after-tag 166):
   links (names, ops/common, ops/build), 32 (builtin_checked), 16 (format's transformers, ops/infer) or 1 (builtin's type-first dense
   and sparse literals, format's and attrs' checks of a kind or a class, format's functional type, the generic tail of a custom
   operation, xegpu's layouts, a map printed bare): two links were enough for a valid text's wrong error, or for a wrong text
-  read.
+  read. The walks that apply a whole section's definitions go by it too (the `resolve-aliases` of asmprinter, bytecode_write and
+  ops/verify_util, and arbace.mlir.verify's, which stopped at 64): they recursed a link at a time and died of the evaluator's stack between
+  4,000 and 12,000 links.
 
 Every section of mlir/test reads to the same forms, errors and messages with these as before them (21,126 sections). Held by
 `bin/repr-mlir bounds`

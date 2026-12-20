@@ -6,7 +6,8 @@
   BuiltinTypes.cpp, at llvmorg-23.1.5), and port!, which registers a hand verifier with the C++ it ports (:verify-cpp, read by
   bin/repr-mlir verifier-census). Without the section's forms (nil asm/*verify-forms*) the questions about the IR around the op
   answer nil and `known?` false: the checks that need them are skipped."
-  (:require [arbace.repr.mlir.asm :as asm]
+  (:require [arbace.repr.mlir.lex :as l]
+            [arbace.repr.mlir.asm :as asm]
             [arbace.repr.mlir.ops.common :as c])
   (:import [java.util HashMap IdentityHashMap ArrayList]))
 
@@ -35,16 +36,17 @@
         tdefs (into {} (for [x forms :when (and (seq? x) (= 'type-alias-def (first x)))] [(second x) (nth x 2)]))
         n->o (IdentityHashMap.) o->n (IdentityHashMap.)
         same? (fn [xs ys] (every? true? (map identical? xs ys)))
+        value-of (fn [a] ((if (= 'type-alias (first a)) tdefs defs) (second a)))
         sub (fn sub [x]
-              (cond (and (seq? x) (= 'attr-alias (first x)) (contains? defs (second x))) (sub (defs (second x)))
-                    (and (seq? x) (= 'type-alias (first x)) (contains? tdefs (second x))) (sub (tdefs (second x)))
+              (cond (and (seq? x) (contains? '#{attr-alias type-alias} (first x)) (some? (value-of x))) (sub (l/alias-end x nil value-of nil))
                     (seq? x) (let [ys (mapv sub x)]
                                (if (same? x ys) x (let [y (with-meta (apply list ys) (meta x))] (.put n->o y x) (.put o->n x y) y)))
                     (vector? x) (let [ys (mapv sub x)] (if (same? x ys) x (with-meta ys (meta x))))
                     (map? x) (let [ys (into {} (map (fn [[k v]] [k (sub v)])) x)]
                                (if (every? (fn [[k v]] (identical? v (get ys k))) x) x ys))
                     :else x))]
-    (doseq [x forms] (sub x))
+    ;; the definitions themselves hold no op: a chain only they use is not followed
+    (doseq [x forms :when (not (and (seq? x) (contains? '#{attr-alias-def type-alias-def} (first x))))] (sub x))
     {:n->o n->o :o->n o->n}))
 
 (defn- build-context
