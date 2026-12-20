@@ -1385,9 +1385,12 @@ gate step's `roundtrip-corpus ... --judge own`):
 
 `test/cpp/selftest/nest-deep.sh` (`bin/cppi selftest`, the full tier's cpp-selftest; queue 855) holds the four paths whose
 evaluated parse is quadratic to the same promise at the default bound: nested classes, function-pointer parameter lists,
-template argument lists and if-statements, 1,990 deep read, converted and printed, and 2,010 deep refused by name
-(`NEST_DEEP_ONLY` names some of them). They take 45 s to 20 minutes (classes) at 1,990 evaluated, and nearly one to refuse 2,010 template arguments
-or if-statements, so they stay out of the essential step.
+template argument lists and if-statements, 1,990 levels deep read, converted and printed, and 2,010 deep refused by name
+(`NEST_DEEP_ONLY` names some of them). They take 44 to 102 s each at 1,990 evaluated, and 72 to 96 s to refuse 2,010 template arguments
+or if-statements (1.6 GiB at the peak, under the script's GOMEMLIMIT of 1500MiB), so they stay out of the essential step. The classes are 500 inside 1,490 namespaces (855's review, L3): 1,990
+classes took 20 to 29 minutes, against the 30 the check gives a read, and prove no more. The 1,990 levels are past where the
+evaluator stopped either way, and the classes alone are past the 3,000 calls the red zone leaves: with no red zone 400 of them
+overflow the evaluator from 6,900 calls deep. 1,990 nested classes were read and printed twice by hand at 7bb1bd6f2 (1,173 and 1,719 s).
 
 `test/cpp/selftest/nest-refusal.sh` (`bin/cppi selftest`, the full tier's cpp-selftest) holds the three other callers to the
 refusal by name under `REPR_CPP_MAX_NEST=40`: 39 prefix operators refused by diag, tcheck and cppi's code generator, 38 read by
