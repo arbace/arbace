@@ -336,6 +336,42 @@
       (long at)
       (tstart st))))
 
+(defn refuse-alias-chain!
+  "The refusal of a chain of aliases longer than MAX-NEST links by name, ex-data {:mlir/refused :alias-chain}: the alias
+  `used`, at its use in the parser state `st`; `st` nil (a printer, a walk over read forms): no place."
+  [st used]
+  (let [pos (when st (alias-at st used)) [ln c] (when st (line-col (text st) pos))]
+    (throw (ex-info (str (when st (str ln ":" c ": ")) "an alias chain of more than MAX-NEST (" *max-nest* ") links ("
+                         (if (= 'type-alias (first used)) "!" "#") (second used) ")")
+                    (cond-> {:mlir/refused :alias-chain :links (inc (long *max-nest*)) :max-nest *max-nest*}
+                      st (assoc :at pos :line ln :col c))))))
+
+(defn alias-end
+  "`x` seen through its aliases, the one resolver of every path (after-tag 193): an alias whose value is another alias
+  (`!t2 = !t1`) followed in a loop, the last one's value; a form that is no alias, or one with no value, as it is. `kind`
+  the aliases followed, type-alias or attr-alias, nil both; `value-of` (fn [alias-form] its value, nil when undefined),
+  `st` the parser state of a refusal's place, nil without one. The paths each had their own loop, which stopped silently
+  after 1, 16, 32 or 64 links, so that a valid text got a wrong error or a wrong one passed; a chain cannot cycle in a text
+  (an alias is defined before its use), and past MAX-NEST links it is refused (refuse-alias-chain!). It costs no stack, but
+  each lookup walks it."
+  [x kind value-of st]
+  (loop [v x n 0]
+    (let [h (when (seq? v) (first v))]
+      (if (and (or (= 'type-alias h) (= 'attr-alias h)) (or (nil? kind) (= kind h)))
+        (let [w (value-of v)]
+          (cond (nil? w) v
+                (< n (long *max-nest*)) (recur w (inc n))
+                :else (refuse-alias-chain! st x)))
+        v))))
+
+(defn- alias-value-in [^objects st v]
+  (.get (if (= 'type-alias (first v)) (type-alias-values st) (attr-alias-values st)) (second v)))
+
+(defn resolve-alias "alias-end of a type or an attribute, the aliases defined so far in the parser state `st`." [st x]
+  (alias-end x nil #(alias-value-in st %) st))
+(defn resolve-type-alias "alias-end of a type in the parser state `st`." [st t] (alias-end t 'type-alias #(alias-value-in st %) st))
+(defn resolve-attr-alias "alias-end of an attribute in the parser state `st`." [st a] (alias-end a 'attr-alias #(alias-value-in st %) st))
+
 (defn nest-in!
   "w levels deeper (one by default; a level's charge, below): past *max-nest*, the refusal :nest at the current token."
   ([^objects st] (nest-in! st 1))

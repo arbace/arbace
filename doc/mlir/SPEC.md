@@ -158,12 +158,16 @@ The custom forms' recursions and the aliases (queue 857, after-tag 166):
   map and vector charged, four were: LLVM structs 332 to 495 deep, data layouts, fused locations and `test_rec` were refused through
   an alias and read when written), so a type that reads where an alias of it stands is not refused for the alias; bounds_test's
   written-and-by-alias holds it kind by kind.
-- An alias whose value is another alias (`!t2 = !t1`) is followed in a loop (names' resolve-alias, ops/common's resolve-type-alias), up to
+- An alias whose value is another alias (`!t2 = !t1`) is followed in a loop by one resolver, `lex/alias-end` (after-tag 193), up to
   `lex/*max-nest*` links; past that, the refusal by name "L:C: an alias chain of more than MAX-NEST (M) links (!NAME)", ex-data
   `{:mlir/refused :alias-chain :links N :max-nest M :at P :line L :col C}`: the alias the text uses, at its use, where a nesting
-  refused in canon's expansion stands too (the alias's form has its place as metadata, `:mlir/at`). The chain stopped at 64 links before, silently, so
-  that a valid text of 128 such links had a wrong error ("use of value '%0' expects different type than prior uses: '!t0' vs
-  'i32'"); a chain cannot cycle (an alias is defined before its use).
+  refused in canon's expansion stands too (the alias's form has its place as metadata, `:mlir/at`); a printer's refusal has no place. A
+  chain cannot cycle (an alias is defined before its use). Every path that looks through an alias goes by it (`lex/resolve-alias`,
+  and `resolve-type-alias` and `resolve-attr-alias` of lex, asm and ops/common); each had its own loop, which stopped silently, after 64
+  links (names, ops/common, ops/build), 32 (builtin_checked), 16 (format's transformers, ops/infer) or 1 (builtin's type-first dense
+  and sparse literals, format's and attrs' checks of a kind or a class, format's functional type, the generic tail of a custom
+  operation, xegpu's layouts, a map printed bare): two links were enough for a valid text's wrong error, or for a wrong text
+  read.
 
 Every section of mlir/test reads to the same forms, errors and messages with these as before them (21,126 sections). Held by
 `bin/repr-mlir bounds`
