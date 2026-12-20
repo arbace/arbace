@@ -226,17 +226,47 @@ output; the assembly adds the base back, and the tree is the one absolute lines 
 
 - The output (arbace/c2j/emit.ae): `unit-method` relativises its method by `shift-lines` and keeps the base as `:c2j/base`; its
   `Compiler$AOT/at` line is a marker `(c2j/line N)`; a class record (`unit-record`) keeps relative `:line`, relative members and
-  `:base`; a pool entry (`const-field`) is `[sym type value alias base line?]`, the value's positions relative (`const-lines`:
-  a map holding a number `:line` and `:column`, a def's metadata or a form's reader metadata, in the value, its elements and its
-  metadata; `line?` a number that is a def's line itself, its metadata made by code, `meta-line`).
+  `:base`; a pool entry (`const-field`) is `[sym type value alias base kind]`, the value's positions relative (`entry-lines`).
+- What is a position (the fix round after the review, 2026-12-20): a line is an Integer or a Long (`int-line?`); a Double, a
+  Ratio, a BigInt `:line` is the program's value and never moves (H1: `'{:line 2.5 :column 1}` was truncated to `{:line 2 ...}`).
+  In a constant, a position is a map holding a line `:line` and a number `:column` that is metadata (a form's reader metadata, at
+  any depth: of the value, of an element, of a map's key or value, of a set's element) or a def's metadata map (`kind :def`,
+  emit-def's `:meta-const`); the def's `:line` when code makes its metadata (`:inline`'s fn) is the one constant of its value's
+  node (`kind :line`, emit-def's `:line-expr`, which `emit` turns into `:line-const` for that node alone). A map among the
+  constant's data, `{:line 5 :column 3}`, is a value, left as it is (L1). An array map, a hash map and a hash set are rebuilt in
+  their order when a key's or an element's position moves (L2: a key's hash does not see its metadata); a sorted collection, a
+  struct map, a record and a type are left as they are, both ways.
+- A unit's base (`unit-base`): its form's first line; for a top-level vector, map or set (`coll-unit?`) the reader's line before
+  it (its first line, or that of a comment above it), its own line being another form's (`Compiler$Image/evalUnit` takes the
+  line in effect: the requiring form's, the host compile's driver's). Its method keeps its line as base (`unit-line-base`), its
+  code then holds its own `:c2j/base` (L3). A method or class of absolute lines holds `:c2j/base 0`, so that none takes an
+  enclosing form's base (L4).
 - The assembly: `pool-fields` adds each entry's base back before encoding; `class-forms` orders member classes by the absolute
-  line; arbace/c2j/main.ae's `forms->lists` adds the base in effect (`:c2j/base`) to `:c2j/line` and makes the marker
+  line; arbace/c2j/main.ae's `forms->lists` adds the base in effect (the nearest `:c2j/base`) to `:c2j/line` and makes the marker
   `(unchecked-int N+base)`.
 - `ARBACE_C2J_ABSOLUTE_LINES` keeps absolute lines (the control: the same tree); `ARBACE_C2J_UNIT_DUMP=FILE` describes each
-  unit's output, SHA-256 as stored and as assembled (`_TEXT` the text too): the measurement.
-- Proof: `test/c2j/line-shift-test.bash` (by hand, about four minutes on stage 0): 530 of 2,676 units moved, none of their outputs
-  as stored changed, all 530 as assembled did (the control), the tree the absolute lines' byte for byte (136 files). With
-  `ARBACE_C2J_ABSOLUTE_LINES` it fails (the 530 change). Owed after a build: the whole tree against the base's, the fixpoint.
+  unit's output: base (`B/MB` when the method's differs), SHA-256 as stored and as assembled, and the foreign lines (`_TEXT` the
+  text too): the measurement.
+- Scope (M1): a pure line shift leaves a unit's output as stored unchanged when the unit holds only its own lines. A unit holding
+  lines from elsewhere (a macro returning a form quoted in its own file, or any form read elsewhere that a macro hands on, with
+  its reader metadata) is relative to the wrong base: its output as stored changes when either place shifts (the tree stays
+  exact). The dump lists such a unit's lines outside its span (from the reader's line before its form to the next form's) as
+  its foreign lines; a foreign line inside the span, or a macro of the same source above the unit, cannot be told from its own.
+  So DH2's key for a unit must hold, beside its position-free text, the positions of every place a form in its output was read:
+  at least, for each macro its analysis expanded, the positioned text of the source defining it (and of the sources whose read
+  forms that macro returns); the exact list needs the runtime to record a unit's macro expansions (an event of
+  `Compiler$Image`'s recorder, a change of the runtime: proposed, not built). Until then, DH2 can key a unit holding foreign
+  lines by its namespace's closure's positioned text (conservative), and DH2's oracle test must include this shape.
+- Proof: `test/c2j/line-shift-test.bash` (by hand, about five minutes on stage 0, in a directory of its own, `mktemp`): arbace.walk's
+  closure and the fixture `test/c2j/line-shift/` (H1, L1, L2, L3, M1's shapes) compiled three times, the sources as they are,
+  shifted (walk, core, the fixture's two files) and with absolute lines (the control, its dump showing no base and its outputs as
+  stored the assembled ones). 2,718 units, 553 moved: no unit's output as stored changes but the fixture's two holding a
+  macro's lines from the other file (`qf`, `fnf`); the tree is the absolute lines' byte for byte (140 files). On b1648d88f
+  (before the fix round) it fails: H1's constants (`{:line 2.5 ...}` pooled as `l2`, `7/2` as `l3`, `5N` as `l5`), and 14
+  units holding no foreign line changed as stored (L1, L2, L3's).
+- Cost: the relative lines' extra walks (the method, each class's members, each constant) measured +9% to +12% of emission by the
+  review (two pairs run side by side, 60 sources: 95.9 s vs 87.7 s, 90.4 s vs 80.8 s); the dump doubles emission. The fix round
+  skips a constant that cannot hold metadata at once and compares elements without allocating; the build's share is owed.
 - Not yet: constants numbered per pool and ids per source (DHS6): an edit that adds a constant or a fn still moves the later units
   of its source; j2g's output stays per package, laid out on absolute lines (DH3).
 
