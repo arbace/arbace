@@ -4134,13 +4134,29 @@
         obj (fn [k] (str (apply str (repeat k "{\"a\":")) "1" (apply str (repeat k "}"))))
         refusal (fn [thunk] (try (thunk) nil
                                  (catch Throwable t (if (ex-data t) [(ex-data t) (.getMessage t)] [:other (.getName (class t))]))))
+        ;; arrays and objects in turn, k levels: [{"a":[{"a":...1...}]}]
+        mixed (fn [k] (str (apply str (map #(if (even? %) "[" "{\"a\":") (range k))) "1"
+                           (apply str (map #(if (even? %) "]" "}") (reverse (range k))))))
+        ;; a read that fails by its own check, never by an exception out of the test (841's review, L1)
+        read (fn [s] (try (meta/read-json s) (catch Throwable t [::threw (or (ex-data t) (.getName (class t)))])))
         depth-of (fn [v] (loop [v v k 0] (cond (vector? v) (recur (first v) (inc k)) (map? v) (recur (get v "a") (inc k)) :else k)))]
     (check "read-json: the bound is meta/json-max-nest, 1000 (J2G-SPEC §4.1)"
            (= 1000 (some-> (resolve 'arbace.j2g.meta/json-max-nest) deref)))
-    (check "read-json: an array at the bound reads" (= bound (depth-of (meta/read-json (arr bound)))))
-    (check "read-json: an object at the bound reads" (= bound (depth-of (meta/read-json (obj bound)))))
+    (doseq [[what s] [["an array" (arr bound)] ["an object" (obj bound)] ["arrays and objects in turn" (mixed bound)]]]
+      (let [v (read s)]
+        (check (str "read-json: " what " at the bound reads") (= bound (depth-of v)) (pr-str (if (and (vector? v) (= ::threw (first v))) v (depth-of v))))))
+    ;; wide and shallow (841's review, M1): 1,801 arrays or objects opened in all, never more than 3 at once, read whole
+    ;; (a depth counted on each open and never given back on its close refuses them)
+    (let [wa (str "[" (str/join "," (repeat 600 "[[1]]")) "]")
+          wo (str "{" (str/join "," (map #(str "\"k" % "\":{\"a\":{\"a\":1}}") (range 600))) "}")
+          va (read wa) vo (read wo)]
+      (check "read-json: 600 arrays [[1]] side by side (1,801 opened, 3 deep) read whole"
+             (= (vec (repeat 600 [[1]])) va) (pr-str (if (vector? va) (take 2 va) va)))
+      (check "read-json: 600 objects {\"a\":{\"a\":1}} side by side (1,801 opened, 3 deep) read whole"
+             (= (into {} (map #(vector (str "k" %) {"a" {"a" 1}}) (range 600))) vo) (pr-str (if (map? vo) (count vo) vo))))
     (doseq [[what k s] [["an array one past the bound" (inc bound) (arr (inc bound))]
                         ["an object one past the bound" (inc bound) (obj (inc bound))]
+                        ["arrays and objects in turn one past the bound" (inc bound) (mixed (inc bound))]
                         ["1,000,000 nested arrays" 1000000 (arr 1000000)]]]
       (let [r (refusal #(meta/read-json s))]
         (check (str "read-json: refused by name: " what)
