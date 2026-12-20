@@ -1896,6 +1896,13 @@ the link: ..."`, llvmi's `:build "refused link-unresolved: the link: ..."`):
   order `[:k :weak :inline :item]` (arbace/kernel/llvm.ae's `fcand-keys`; 854 writes `:inline` last, and the fragment
   unit refuses that); (3) 854's `[:b NAME]` events pass kept-refs, which reads `[:f L]` alone; (4) 854 counts a nested function's
   calls as its parent's, called or not, and may read `:unreached` later.
+- Tried in scratch on the merge of the two branches' build.ae, its three conflicts resolved so: both judge tests' link and refusal
+  rows hold, an unreached C99 `inline` definition calling an undefined function links under an id, an `extern inline` one is refused,
+  and where both walks refuse a program 854's speaks first (it is inside `link-text`'s link, before check-unresolved).
+
+**Queue 869's census** (2026-12-20, each program linked under its id by the new rule, none run; against 837's same scan): of the C
+run corpora's 2,359 programs 2,355 link and 4 are refused, 837's three and torture-execute/20030330-1.c; of llvmi's 548 modules
+that are not C++'s the answers are the same (2 unwind, 545 link, tx-O0.ieee.fp-cmp-7 refused). No corpus program calls `__builtin_roundeven`.
 
 **Queue 869's controls** (each failing at 150bf2058 but s02's, which links at both): `c.judge-test/static-functions-kept` (gcc's two
 answers, 24 small programs, the mark through the fragment unit), llvm-sample's `static-kept's s01 and s02 C's link` and
