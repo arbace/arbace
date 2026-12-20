@@ -363,10 +363,11 @@ A level count carried into the re-parse would not have bounded it: 2,000 calls a
 bound. Instead, the walk sums the tokens of every argument stream it parses again (a nested call's tokens counted at
 each call that holds them), which are the tokens the dump writes: the budget bounds the output, not the parse. Past the
 budget, before the next re-parse, the file is refused by name: `the macro calls' arguments are parsed again past the
-budget (100000 tokens)` (`arbace.repr.rust.native/*mac-budget*`, data `:rust-mac-budget`). The sum is the file's, across
-its items. The converter (`bin/repr-rust read`'s second half) reports it under a label of its own, `the native reader's
-re-parse budget refused the file: error: ...`, not as the helper's failure, so the round trip never takes it for
-rustc's own rejection (850's fix round).
+budget (100000 tokens)` (`arbace.repr.rust.native/*mac-budget*`, data `:rust-mac-budget`). The sum is per file read,
+across its items and inline modules; an out-of-line `mod x;` is a file of its own, read with a budget of its own. The
+converter (`bin/repr-rust read`'s second half) reports it under a label of its own, `the native reader's re-parse
+budget refused the file: error: ...`, not as the helper's failure, so the round trip never takes it for rustc's own
+rejection (850's fix round).
 - **The budget** is 100,000 tokens or four times the file's tokens, the larger.
 - **The deepest real inputs** (the 5,172 files of the bound's scan still on disk: rust-src's library/, hashbrown, libc,
   test/rust/, the K2 line's c2r output) re-parse at most 29,437 tokens (stdarch's aarch64 neon/generated.rs) and at most
@@ -384,8 +385,11 @@ rustc's own rejection (850's fix round).
     `min(max(100000, 4N), 1000000)` tokens (the admitted memory a few GB whatever the file's size; the real maximum,
     29,437, far inside it).
 - **The cost at the edge:** `m!(` nested 220 deep reads in 2.7 s and 1.1 GB peak RSS, everything printed. The 2,000-deep
-  and 9,990-deep files are refused in 0.2 s, at the 0.77 GB peak RSS of any small file on stage 0, under
-  `ulimit -v 3 GiB`; stage 0 does not start under 2 GiB.
+  and 9,990-deep files are refused in about a second, stage 0's start included (the dump verb's whole process, wall
+  time: `m!(` 2,000 deep 1.00 s at 0.78 GB peak RSS, and five functions each of `m!(` 200 deep 0.96 s at 0.80 GB, in
+  850's fix-round review; 1.2 to 1.5 s at 0.76 to 0.81 GB for these, `vec![` 2,000 deep and `m!(` 9,990 deep in its
+  small round), at about the peak RSS of any small file on stage 0, also under `ulimit -v 3 GiB`; stage 0 does not
+  start under 2 GiB.
 - The trees verb parses no macro arguments again. At 2,000 deep it reads in 2.4 s and 1.6 GB peak RSS; its text is
   quadratic in the depth, as for any nesting.
 
@@ -409,9 +413,10 @@ rustc's own rejection (850's fix round).
 - the macro calls' re-parse budget: the dumps of `m!(` and `vec![` nested 2,000 deep and `m!(` 9,990 deep refused by
   name within 60 s; under a budget of 99, a call of 99 argument tokens reads and of 101 is refused, and under 98, the 99
   are refused; under 300, `m!(` nested 20 deep is refused (each call's arguments under 300, their sum past it), one
-  item of `m!(` nested 12 deep (276 tokens) reads and two such items are refused (the sum the file's, not an item's:
-  850's fix round), and the converter reports the refusal under its own label; a negative control with the budget
-  lifted (the fourth);
+  item of `m!(` nested 12 deep (276 tokens) reads and two such items are refused, at the top level or each in a module
+  of its own (the sum the file's, not an item's or a module's: 850's fix round and its small round), and the converter
+  reports the refusal under its own label; a negative control with the budget lifted (a fourth, beside the bound's
+  three named last);
 - `REPR_RUST_MAX_NEST`'s values, and in the environment `abc`, `0` and `20`;
 - three negative controls (the bound lifted).
 
