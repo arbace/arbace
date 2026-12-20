@@ -114,11 +114,33 @@ recursive descent: `d0 + d0 + ...` nests one level an operator), and LLVM's type
 1,000, the parse is refused by name: an ex-info "L:C: the parse nests D deep, past MAX-NEST (M)", ex-data
 `{:mlir/refused :nest :depth D :max-nest M :at P :line L :col C}`, never an `:mlir/error` (MLIR has no such error).
 `REPR_MLIR_MAX_NEST` names another bound: decimal digits naming 1 to 2^63-1, anything else refused naming the variable at the
-namespace's load. The bound only refuses: a text it reads reads to the forms it read to before. The corpus nests 19
-brackets deep at most (Dialect/OpenACC's acc-specialize-for-host-deep-nesting.mlir) and an affine map chains 26 operators
-(Dialect/Affine/simplify-structures.mlir). Not bounded here: a text parsed again from a string through a fresh state (its
-levels start over), names/canon's expansion of alias chains, and the custom forms' recursions on their own schema (attrs'
-fields, props' values). Held by `bin/repr-mlir bounds` (test/mlir/bounds_test.ae), which mlir-essential runs.
+namespace's load. The bound only refuses: a text it reads reads to the forms it read to before.
+
+A level is charged what it costs the evaluated reader (queue 847's review, H1; `lex/charged`, as 835 charges repr/clojure's
+syntax-quote levels): a region's body, an attribute, a type and an LLVM type (dispatchParse) 2, a dialect type's or
+attribute's custom parse (the `!emitc.ptr<...>` kind) 2, a custom operation 1 beside its region's 2; a dense list, a
+location, an affine operand or operator 1. The two margins, measured on this tree:
+
+- From the corpus to the bound: the deepest charged nesting of mlir/test's 2,937 files (21,126 sections) is 56
+  (Dialect/OpenACC/acc-specialize-for-host-deep-nesting.mlir), 18 times under 1,000; every section reads to the same forms,
+  the same errors and the same messages as before the bound.
+- From the bound to the evaluator's stack (10,000 evaluated calls): each kind's calls a level against its charge, the
+  ratio the levels the stack holds over the levels the bound takes: dialect types (`!emitc.ptr<`) 17 calls for 4, 2.35;
+  dense lists, fused locations and sparse literals 4 for 1, 2.50; function types 7 for 2, 2.85; custom modules
+  (`builtin.module {`) 10 for 3, 3.00; generic operations in custom regions 16 for 5, 3.12; `func.func` in modules 19 for
+  6, 3.15; regions, arrays, dictionaries, types and typed attributes 6 for 2, 3.33; `scf.if` and `scf.execute_region` 8 for
+  3, 3.74; LLVM arrays (`!llvm.array<`) 17 for 8, 4.70; affine expressions 4.99 or more; locations, LLVM structs and
+  shaped types 6.65 or more. Every kind is refused by name at the bound with at least twice the stack's room; the review's
+  1,200 nested modules and 1,200 generic regions through `bin/repr-mlir read` are refused, "the parse nests 1002 deep".
+
+The open levels are counted on the thread as well as in the state: a text parsed again from a string through a fresh state
+(format's dialect-type parameters, wrap-dialect-type, smt's function parts) starts at the levels open around it, and a
+refusal inside such a re-parse propagates (format's catches rethrow it) rather than falling back to an opaque form. A
+dialect symbol's `<...>` body is scanned once (the ends of the brackets it passes kept in the state), so that a million
+nested dialect types are refused in seconds. Not bounded here: names/canon's expansion of alias chains, and the custom
+forms' recursions on their own schema (attrs' fields, props' values). Held by `bin/repr-mlir bounds`
+(test/mlir/bounds_test.ae: every kind 1,000,000 deep refused, as deep as the bound takes read, one level more refused),
+which mlir-essential runs.
 
 ## 6. Mode :full
 

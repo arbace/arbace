@@ -96,11 +96,13 @@
         (when-not (.contains as ident) (l/wrong-token! st (str "undefined symbol alias id '" ident "'")))
         (list (if (= what :attr) 'attr-alias 'type-alias) ident))
       (let [body-end (when trailing
-                       (let [b (l/dialect-body-end s end)]
+                       (let [b (l/body-end-in st end)]
                          (if (vector? b) (l/fail! st (b 2)) b)))
-            data (cond (not pretty) (subs s (inc end) (dec (long body-end)))
-                       trailing (subs s (+ start 2 dot) (long body-end))
-                       :else (subs ident (inc dot)))]
+            ;; the data's text made when the symbol stays opaque, not before the dialect's parser runs (queue 847's review:
+            ;; a dialect type nested a million deep copied its whole body at each level, out of memory before the bound)
+            data-of (fn [] (cond (not pretty) (subs s (inc end) (dec (long body-end)))
+                                 trailing (subs s (+ start 2 dot) (long body-end))
+                                 :else (subs ident (inc dot))))]
         (when body-end (l/reset-at! st body-end))
         (let [data-start (long (cond (not pretty) (inc end) :else (+ start 2 dot)))
               hook (if-let [dd (get *dynamic-dialects* dialect)] (fn [st what _ ds t] ((:parse dd) st what dialect ds t)) @dialect-hook)
@@ -114,12 +116,14 @@
                                     (catch arbace.lang.ExceptionInfo e (l/reset-at! st cur) (l/set-prev-end! st pe) (throw e)))]
                          (l/reset-at! st cur) (l/set-prev-end! st pe)
                          v))]
-          (when-not custom
-            ;; parseExtendedSymbol's loc: the symbol data's start in the pretty form, else the `#`/`!` token's
-            (check-opaque! st what dialect data t (if pretty data-start start)))
-          (cond custom custom
-                (= what :attr) (if t (list 'opaque-attr dialect data t) (list 'opaque-attr dialect data))
-                :else (list 'opaque-type dialect data))))))))
+          (if custom
+            custom
+            (let [data (data-of)]
+              ;; parseExtendedSymbol's loc: the symbol data's start in the pretty form, else the `#`/`!` token's
+              (check-opaque! st what dialect data t (if pretty data-start start))
+              (if (= what :attr)
+                (if t (list 'opaque-attr dialect data t) (list 'opaque-attr dialect data))
+                (list 'opaque-type dialect data))))))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; types (TypeParser.cpp)
@@ -238,7 +242,8 @@
 (defn parse-type
   "Parser::parseType."
   [st]
-  (l/nested st
+  ;; charged 2 (queue 847's review, H1: a type's level costs 6 or 7 evaluated calls)
+  (l/charged st 2
   (if (l/is? st :lparen) (parse-function-type st) (parse-non-fn-type st))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -544,7 +549,8 @@
   dialect attribute, and the value takes the type)."
   ([st] (parse-attr st nil))
   ([st type]
-  (l/nested st
+  ;; charged 2 (queue 847's review, H1: an attribute's level costs 6 evaluated calls)
+  (l/charged st 2
   (case (l/kind st)
     :kw (let [w (l/spelling st)]
           (case w
