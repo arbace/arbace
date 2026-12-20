@@ -119,9 +119,10 @@ chain 1,999 deep read and then died in the converter (`type-form`, `StackOverflo
 `-haddock` 7,993 documented arrows (the stack's 16,000 entries) died in the Haddock pass's run, the
 job with them. At 2,000 every kind of the bound's test, as deep as the bound takes, now reads in
 mode :full and prints back byte for byte through the real tool; at a bound of 6,000 the walks after
-the parse hold as well (mode :lines, read and printed: there mode :full wants more than 8 GB), but
-the parse's own post-processing (`post/check-pat`, 2,999 nested constructor patterns) does not. `bin/repr-haskell bounds` holds it (test/haskell/bounds_test.ae, the
-real tool on the 999 cases and 1,000 lambdas, and the 2,000 control; the step `haskell-read-essential`).
+the parse hold as well, but the parse's own post-processing (`post/check-pat`, `check-lpat`: 2,999
+nested constructor patterns, 5,900 parentheses in a pattern) does not. `bin/repr-haskell bounds` holds it (test/haskell/bounds_test.ae, the
+walks on trees 12,000 levels deep made by test/haskell/walks_test.ae, the real tool on the 999 cases
+and 1,000 lambdas, and the 2,000 control; the step `haskell-read-essential`).
 
 ## CPP, unlit, hsc2hs
 

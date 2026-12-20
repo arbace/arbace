@@ -1,0 +1,98 @@
+(ns haskell.walks-test
+  "repr/haskell's walks after the parse, each under its red zone (arbace.repr.haskell.stack; queue 859, after-tag 168;
+  doc/haskell/NATIVE.md, \"The nesting bound\"): seconds, evaluated, no corpus. Run by `bin/repr-haskell bounds`.
+  The walks are called on trees and forms made here, 12,000 levels deep, past the evaluator's 10,000 nested calls at one
+  call a level: deeper than the parser gives under any bound it holds, so that each red zone removed fails here by name
+  (the 2,000 control, through the real tool, needs few of them). Each result's nesting or text is checked, not only that
+  it came. The negative control: a walk of the same depth without a red zone overflows.
+  Prints \"repr-haskell walks: N cases, M controls, F failing\"; exits 1 on a failure."
+  (:require [arbace.repr.haskell.convert :as cv]
+            [arbace.repr.haskell.full :as fl]
+            [arbace.repr.haskell.haddock :as hk]
+            [arbace.repr.haskell.print :as pr]
+            [arbace.repr.haskell.write :as wr]
+            [arbace.string :as str]))
+
+(def ^:private deep 12000)
+
+(defn- nest "f applied n times to x" [f x n] (loop [i 0 x x] (if (< i (long n)) (recur (inc i) (f x)) x)))
+(defn- rep ^String [^String s n] (.repeat s (int n)))
+(defn- levels "[how many times step goes into x while pred holds, what is there]" [pred step x]
+  (loop [n 0 x x] (if (pred x) (recur (inc n) (step x)) [n x])))
+(defn- headed? [h] (fn [x] (and (seq? x) (= h (first x)))))
+
+(def ^:private hole '(HsHole nil))
+(defn- grhss [binds] (list 'GRHSs nil [(list 'GRHS nil [] hole)] binds))
+(defn- where-of [binds]
+  (list 'HsValBinds nil (list 'ValBinds nil [(list 'PatBind nil '(WildPat nil) '(HsUnannotated nil) (grhss binds))] [])))
+
+(defn- paren [x] (list :paren x))
+(def ^:private parens (nest paren 'y deep))
+(def ^:private paren-text (str (rep "(" deep) "y" (rep ")" deep)))
+
+(defn- printed
+  "The text, its white space dropped, of a module of one declaration"
+  [d]
+  (let [forms (conj (vec (wr/read-all (str "(ns hs.M (:require [arbace.haskell :as hs]))\n(hs/module M :file \"M.hs\" :positions :lines"
+                                           " :config {:ghc \"9.14.1\" :language GHC2021 :extensions [RecursiveDo] :flags []})")))
+                    d)]
+    (str/replace (:text (pr/print-module forms :braces)) #"\s+" "")))
+
+(def ^:private cases
+  "[WALK (fn [] true when the walk's result is right)]"
+  [["haddock hdk-type and hdk-seq's run"
+    #(let [h (@#'hk/hdk-type (nest (fn [b] (list 'L nil (list 'HsForAllTy nil '(HsForAllInvis nil []) b))) '(L nil (HsWildCardTy nil)) deep))
+           t ((nth h 1) (@#'hk/make-st []) @#'hk/range0)]
+       (= [deep '(L nil (HsWildCardTy nil))] (levels (fn [x] (= 'HsForAllTy (first (nth x 2)))) (fn [x] (nth (nth x 2) 3)) t)))]
+   ["convert type-form"
+    #(= [deep '_] (levels (headed? :paren) second (cv/type-form (nest (fn [x] (list 'HsParTy nil x)) '(HsWildCardTy nil) deep) :top)))]
+   ["convert expr"
+    #(= [deep '_] (levels (headed? :paren) second (cv/expr (nest (fn [x] (list 'HsPar nil x)) hole deep) :top)))]
+   ["convert pat"
+    #(= [deep '_] (levels (headed? :paren) second (cv/pat (nest (fn [x] (list 'ParPat nil x)) '(WildPat nil) deep) :top)))]
+   ["convert rhs-forms (where inside where)"
+    #(= deep (first (levels (fn [x] (= 4 (count x))) (fn [x] (second (nth x 3)))
+                            (first (cv/local-binds (nest where-of '(EmptyLocalBinds nil) (inc deep)))))))]
+   ["convert stmt-form (rec inside rec)"
+    #(= [deep '_] (levels (headed? 'rec) second (cv/stmt-form (nest (fn [x] (list 'RecStmt nil [x])) (list 'BodyStmt nil hole) deep) :do)))]
+   ["convert MINIMAL's formula"
+    #(= [deep 'f] (levels (headed? :paren) second
+                          (second (first (cv/sig-forms (list 'MinimalSig nil (nest (fn [x] (list 'Parens x)) '(Var (unqual v "f")) deep)) false)))))]
+   ["convert with-files"
+    #(let [leaf (with-meta 'y {::cv/file "inc.h"})
+           [f] (cv/with-files [(nest paren leaf deep)] "M.hs")]
+       (and (= "inc.h" (:hs/file (meta f))) (= [deep 'y] (levels (headed? :paren) second f))))]
+   ["write forms-text" #(= (str (rep "(:paren " deep) "y" (rep ")" deep) "\n") (wr/forms-text [parens]))]
+   ["write data-of" #(= [deep 'y] (levels (headed? :paren) second (wr/data-of parens)))]
+   ["write first-diff"
+    #(let [[path a b] (wr/check-read [parens] [(nest paren 'z deep)])] (and (= (inc deep) (count path)) (= ['y 'z] [a b])))]
+   ["full walk-forms and rebuild"
+    #(let [[[f] left] (fl/distribute [parens] [[[1 1] :tok nil]])]
+       (and (= 1 (count left)) (= [deep 'y] (levels (headed? :paren) second f))))]
+   ["print full-data" #(= [[7 1]] (:toks (pr/full-data [(nest paren (with-meta 'y {:hs/pos {:toks [[7 1]]}}) deep)])))]
+   ["print type!" #(str/includes? (printed (list 'hs/sig 'x parens)) (str "x::" paren-text))]
+   ["print field-wrapper!"
+    #(str/includes? (printed (list 'hs/data 'T (list 'C (nest (fn [x] (list :unpack x)) 'Int deep)))) (str (rep "{-#UNPACK#-}" deep) "Int"))]
+   ["print expr!" #(str/includes? (printed (list 'hs/= 'x parens)) (str "x=" paren-text))]
+   ["print pat!" #(str/includes? (printed (list 'hs/= 'x (list :lambda parens 'y))) (str "\\" paren-text "->y"))]
+   ["print stmt! (rec inside rec)"
+    #(str/includes? (printed (list 'hs/= 'x (list 'mdo (nest (fn [x] (list 'rec x)) 'y deep) 'y))) (rep "rec{" deep))]
+   ["print decl! (where inside where)"
+    #(str/includes? (printed (nest (fn [d] (list '= 'y 'y (list 'where d))) '(= y y) deep)) (str (rep "y=ywhere{" deep) "y=y"))]
+   ["print MINIMAL's formula"
+    #(str/includes? (printed (list 'hs/class '(C a) (list :minimal parens))) (str "{-#MINIMAL" paren-text "#-}"))]])
+
+(defn -main [& _]
+  (let [fails (atom 0)]
+    (doseq [[what f] cases]
+      (let [r (try (f) (catch Throwable e (str (class e) " " (.getMessage e))))]
+        (if (true? r)
+          (println "ok  " what deep "levels")
+          (do (swap! fails inc) (println "FAIL" what (str deep " levels: " (let [s (pr-str r)] (subs s 0 (min 200 (count s))))))))))
+    (letfn [(walk [x] (if (seq? x) (inc (long (walk (second x)))) 0))]
+      (if (= :overflow (try (walk parens) (catch StackOverflowError _ :overflow)))
+        (println "control a walk without a red zone overflows, as it must")
+        (do (swap! fails inc) (println "FAIL control passes: a walk without a red zone" deep "levels deep"))))
+    (println (str "repr-haskell walks: " (count cases) " cases, 1 controls, " @fails " failing"))
+    (shutdown-agents)
+    (System/exit (if (pos? @fails) 1 0))))
