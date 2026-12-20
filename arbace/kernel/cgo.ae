@@ -61,7 +61,7 @@
 ;; (test/core/kernel/cgo-return-struct.c, queue 822's review) zero-ret: return; in a function of an integer returns 1;
 ;; raise-throw: a struct's zero return spelled (zero S), which repr/go's printer refuses (raise-fn's guard must leave that
 ;; function machine by name, the rest raised). Queue 863's, each at its rule: init-designator, literal-room (cgo-inits.c),
-;; opaque-store (cgo-agg-whole.c), overflow-narrow (cgo-overflow.c).
+;; opaque-store (cgo-agg-whole.c), overflow-narrow (cgo-overflow.c), vec-lane (cgo-vectors.c).
 (def ^:private fault (System/getenv "CGO_FAULT"))
 (defn- fault? [nm] (= fault nm))
 
@@ -130,9 +130,7 @@
       ;; Go-type marker (wide-g)
       :int128 (wide-g "s128") :uint128 (wide-g "u128") :float128 (wide-g "q128")
       :dec32 (wide-g "d32") :dec64 (wide-g "d64") (:dec128 :dec64x) (wide-g "d128")
-      ;; GNU vector types (CS320 (a)): the builder's lanes in the C frame, its operators lane by lane into frame temporaries;
-      ;; no Go value form yet (CR4b-LD7)
-      :vector (machine! "a GNU vector value (CS320's lanes in the C frame; no Go form)")
+      :vector (machine! "a GNU vector as a scalar")
       (machine! "a value of type " (pr-str (:k t))))))
 
 (defn- csize
@@ -146,6 +144,7 @@
       (:long :ulong :llong :ullong :double :ptr :nullptr) 8
       (:ldouble :float64x :int128 :uint128 :float128 :dec128 :dec64x) 16
       :dec32 4 :dec64 8
+      :vector (long (:n t))
       (:struct :union) (let [r (rec-of t)] (or (:size r) (machine! "a tag of no size")))
       :array (if (integer? (:n t)) (* (long (:n t)) (csize (:of t))) (machine! "an array of no length"))
       (machine! "the size of " (pr-str (:k t))))))
@@ -239,7 +238,7 @@
                   sy))]
     {:e sym :g g :s [] :wc text}))
 
-(declare agg-named cmp-sym scaled)
+(declare agg-named cmp-sym scaled vec-of vec-info)
 
 (defn- wide-in?
   "Whether Go type g holds a wide value (itself, an array's element, a Go struct's field): its Go zero holds nil Wides."
@@ -333,7 +332,7 @@
       :else (assoc v :e (list 'conv g (:e v)) :g g :fmul nil))))
 
 (defn- cnd "v as a Go condition." [v]
-  (cond (= :bool (:g v)) (:e v)
+  (cond (vec-of v) (machine! "a GNU vector as a condition") (= :bool (:g v)) (:e v)
         (wide-g? (:g v)) (list 'not (list '.IsZero (wt-of (:g v)) (:e v)))
         :else (list '!= (:e v) (if (float-g? (:g v)) 0.0 0))))
 
@@ -497,7 +496,7 @@
       :array (when (and (integer? (:n u)) (pos? (long (:n u))))
                (when-let [g (member-g (:of u))] (list 'array (:n u) g)))
       (:struct :union) (:name (agg-info u))
-      (when (scalar? u)
+      (when (or (scalar? u) (= :vector (:k u)))
         (try (place-g u) (catch arbace.lang.ExceptionInfo e (if (:cgo/machine (ex-data e)) nil (throw e))))))))
 
 (defn- agg-info
@@ -547,6 +546,22 @@
           (or (get @memo [:opaque k])
               (let [info (assoc nm :size (:size r) :key k :opaque true)] (swap! memo assoc [:opaque k] info) info)))))))
 
+;; A GNU vector (CS320 (a); queue 863, CR4b-Q26 (a)) is a Go array of its lanes, a type a lane type and count (vec4xint32),
+;; copied by value as C copies it; its operators are loops over the lanes, each lane the scalar operator's Go at the promoted
+;; lane type, a scalar operand broadcast (vec-loop). In crt's memory, and crossing into ci, it is its lanes' bytes
+;; (NAME_load, NAME_store). Fault (test/core/kernel/cgo-vectors.c): vec-lane, an operator's loop leaves the last lane out.
+(defn- vec-info
+  "A vector type's Go value: {:name :load :store :size :lane G :n LANES :vec true}, nil for another type."
+  [t]
+  (let [u (chk/unq t)]
+    (when (= :vector (:k u))
+      (let [g (gtype (:of u)) es (csize (:of u)) n (quot (long (:n u)) es) memo (:aggs *ctx*) nm (str "vec" n "x" g)]
+        (when-not (and (or (int-g? g) (float-g? g)) (pos? n)) (machine! "a GNU vector of wide lanes"))
+        (or (get @memo nm)
+            (let [info {:name (symbol nm) :load (symbol (str nm "_load")) :store (symbol (str nm "_store")) :size (* n es) :lane g :n n :vec true :key nm}]
+              (swap! memo assoc nm info)
+              info))))))
+
 (defn- agg-named "The Go struct of Go type g." [g]
   (when (symbol? g) (some #(when (and % (= g (:name %))) %) (vals @(:aggs *ctx*)))))
 
@@ -554,7 +569,7 @@
   "A place's Go type: a scalar's, a Go struct's or union's, or another struct's or union's bytes (opaque-info); nil for an
   array (read and written only in parts)."
   [t]
-  (let [u (chk/unq t)] (cond (#{:struct :union} (:k u)) (or (agg-g u) (:name (opaque-info u))) (scalar? u) (gtype u) :else nil)))
+  (let [u (chk/unq t)] (cond (#{:struct :union} (:k u)) (or (agg-g u) (:name (opaque-info u))) (scalar? u) (gtype u) (= :vector (:k u)) (:name (vec-info u)) :else nil)))
 
 (defn- word-of "The unsigned Go type of n bytes." [n] (get '{1 uint8 2 uint16 4 uint32 8 uint64} (long n)))
 
@@ -632,10 +647,21 @@
 
 (defn- agg-forms
   "A Go struct's type and its TAG_load and TAG_store, each member at its offset (an array's elements by a loop)."
-  [{:keys [name load store fields tag union size opaque]} taken]
+  [{:keys [name load store fields tag union size opaque lane n]} taken]
   (let [pick (fn [s] (symbol (loop [s s] (if (contains? taken s) (recur (str s "_")) s))))
         a (pick "a") v (pick "v")]
   (cond
+    lane
+    (let [i (pick "i") es (quot (long size) (long n))
+          at (if (= 1 es) (list '+ a (list 'conv 'int64 i)) (list '+ a (list '* (list 'conv 'int64 i) es)))]
+      [(list 'go/type name (str name " is GNU C's vector of " n " lanes of " lane ".\n") (list 'array n lane))
+       (list 'go/func load (str load " reads a vector from crt's memory at a, lane by lane.\n")
+             (with-meta [(with-meta a {:tag 'int64})] {:tag name})
+             (list 'let [(with-meta v {:tag name}) (list 'zero name)]
+                   (list 'for [i 0] (list '< i n) (list 'inc! i) (list 'aset v i (mem-read lane nil at))) (list 'return v)))
+       (list 'go/func store (str store " writes a vector into crt's memory at a, lane by lane.\n")
+             [(with-meta a {:tag 'int64}) (with-meta v {:tag name})]
+             (list 'for [i 0] (list '< i n) (list 'inc! i) (mem-write lane nil at (list 'aget v i))))])
     opaque
     (let [of (str "C's aggregate" (when tag (str " " tag)))]
       [(list 'go/type name (str name " is " of ", the value of one read whole: its " size " bytes (its objects are in crt's memory).\n")
@@ -781,7 +807,7 @@
   one) is the letter U+A7A9 (an s with a stroke): Go's letter, and no ASCII name's, so the name stays unique."
   [^String s]
   (cond (str/includes? s "$") (str/replace s "$" "\uA7A9")
-        (or (go-reserved s) (re-matches #"(cf|CC|in|D|WT|t)[0-9]+" s) (str/starts-with? s "WT")) (str s "_")
+        (or (go-reserved s) (re-matches #"(cf|CC|in|D|WT|t)[0-9]+" s) (str/starts-with? s "WT") (re-matches #"vec[0-9]+x.*" s)) (str s "_")
         :else s))
 
 (defn- unmeta [x] (if (and (seq? x) (= 'd/meta (first x))) (recur (second x)) x))
@@ -845,6 +871,103 @@
         (merge {:e e :g g :s s :fmul (and (float-g? g) (= h '*))} fl)))))
 
 ;; GNU vectors' operators (CR4b-Q26 (a)), as the builder's vec-binary, vec-unary, vec-shuffle and its conversions
+
+(defn- vec-of "The vector info of value v, nil when it is none." [v] (let [x (when v (agg-named (:g v)))] (when (:vec x) x)))
+
+(defn- vec-loop
+  "A vector of info over operand values vs, its lane i (f i LANES), LANES the operands' lanes (a scalar itself, every lane's):
+  each operand evaluated once, in order, then a loop into a temporary."
+  [info vs f]
+  (let [[s es] (seqv vs)
+        named (mapv (fn [v e] (if (or (go-const? v) (symbol? e)) (assoc v :e e :s []) (bind (assoc v :e e :s [])))) vs es)
+        s (into (vec s) (mapcat :s named))
+        r (decl-g! (with-meta (tmp!) {::tmp true}) (:name info))
+        i (fresh-name "i")
+        x (f i (mapv (fn [v] (if-let [x (vec-of v)] {:e (list 'aget (:e v) i) :g (:lane x) :s []} (assoc v :s []))) named))
+        n (if (fault? "vec-lane") (dec (long (:n info))) (:n info))]
+    (merge (merge-flags vs)
+           {:e r :g (:name info) :reads #{r} :call? false
+            :s (conj s (list ::decl (with-meta r {::tmp true :tag (:name info)}) (list 'zero (:name info)))
+                     (apply list 'for [i 0] (list '< i n) (list 'inc! i) (nest (conj (vec (:s x)) (list 'aset r i (:e (rounded x)))))))})))
+
+(defn- lane-size ^long [g] (case g float32 4 float64 8 (quot (long (widths g)) 8)))
+(defn- lane-promoted "A lane's type promoted." [g] (if (#{'int8 'uint8 'int16 'uint16} g) 'int32 g))
+
+(defn- vec-info-of "The vector info of n lanes of Go type g." [g n]
+  (vec-info {:k :vector :of {:k (case g int8 :schar uint8 :uchar int16 :short uint16 :ushort int32 :int uint32 :uint int64 :long uint64 :ulong float32 :float float64 :double)}
+             :n (* (long n) (lane-size g))}))
+
+(defn- vec-binary
+  "C's operator h over x and y, one of them a vector: lane by lane, a comparison's lanes 0 or -1 of the lane's size."
+  [h x y]
+  (let [vt (or (vec-of x) (vec-of y)) g (:lane vt) pg (lane-promoted g)
+        lane (fn [v] (conv v g))]
+    (when (some #(and (vec-of %) (not= (:n vt) (:n (vec-of %)))) [x y]) (machine! "GNU vectors of different lanes"))
+    (if ('#{== != < <= > >=} h)
+      (let [rg ('{1 int8 2 int16 4 int32 8 int64} (lane-size g))]
+        (vec-loop (vec-info-of rg (:n vt)) [x y]
+                  (fn [_ [a b]] (let [c (conv {:e (list (cmp-sym h) (:e (lane a)) (:e (lane b))) :g :bool :s []} rg)] (assoc c :e (list '- (:e c)))))))
+      (vec-loop vt [x y]
+                (fn [_ [a b]]
+                  (conv (if ('#{<< >>} h) (binary h (conv (lane a) pg) (conv b 'int64) pg) (binary h (conv (lane a) pg) (conv (lane b) pg) pg)) g))))))
+
+(defn- vec-unary "C's unary operator h over vector x." [h x]
+  (let [vt (vec-of x) g (:lane vt) pg (lane-promoted g)]
+    (if (= h '+) x
+        (do (when-not (or (= h '-) (and (= h 'bit-not) (int-g? g))) (machine! "a vector's unary " h))
+            (vec-loop vt [x] (fn [_ [a]] (conv (let [a (conv a pg)] (assoc a :e (list h (:e a)) :fmul nil)) g)))))))
+
+(defn- vec-bits
+  "Value v's bits as type ct (GNU's cast between a vector and a vector or a scalar of its size), little-endian as crt's memory:
+  lanes of one size each converted, others cut from or gathered into wider ones."
+  [v ct]
+  (let [vi (vec-of v) ti (vec-info ct)
+        sg (if vi (:lane vi) (if (= :bool (:g v)) (machine! "a truth value as a vector") (:g v))) tg (if ti (:lane ti) (gtype ct))
+        _ (when (or (wide-g? sg) (wide-g? tg)) (machine! "a GNU vector as a wide scalar"))
+        ss (lane-size sg) ts (lane-size tg) sw (word-of ss) tw (word-of ts) sn (if vi (:n vi) 1) tn (if ti (:n ti) 1)
+        bits (fn [e] (case sg float32 (list 'math/Float32bits e) float64 (list 'math/Float64bits e) (if (= sg sw) e (list 'conv sw e))))
+        from (fn [e] (case tg float32 (list 'math/Float32frombits e) float64 (list 'math/Float64frombits e) (if (= tg tw) e (list 'conv tg e))))
+        cv (fn [w e] (list 'conv w e))]
+    (when-not (= (* ss (long sn)) (* ts (long tn))) (machine! "a vector cast to another size"))
+    (cond
+      (and vi ti (= (:name vi) (:name ti))) v
+      (and vi ti (= ss ts)) (vec-loop ti [v] (fn [_ [a]] (if (and (int-g? sg) (int-g? tg)) (conv a tg) {:e (from (bits (:e a))) :g tg :s []})))
+      :else
+      (let [b (if (and (symbol? (:e v)) (empty? (:s v))) v (bind (if (go-const? v) (assoc (dissoc v :c) :e (list 'conv sg (:e v))) v))) x (:e b)
+            src (fn [i] (bits (if vi (list 'aget x i) x)))
+            lane (fn [i] ; target lane i's word
+                   (if (> ss ts)
+                     (let [k (quot ss ts) sh (* 8 ts (rem (long i) k)) w (src (quot (long i) k))] (cv tw (if (zero? sh) w (list '>> w sh))))
+                     (let [k (quot ts ss)]
+                       (reduce (fn [a b] (list 'bit-or a b))
+                               (for [j (range k)] (let [w (cv tw (src (+ (* (long i) k) (long j)))) sh (* 8 ss (long j))] (if (zero? sh) w (list '<< w sh))))))))]
+        (assoc b :g (if ti (:name ti) tg) :ct ct ::place nil
+               :e (if ti (apply list 'lit (:name ti) (for [i (range tn)] (from (lane i)))) (from (lane 0))))))))
+
+(defn- vec-shuffle
+  "GNU's __builtin_shuffle (a, [b,] mask) and __builtin_shufflevector (a, b, i...): the lanes of the inputs side by side, each
+  result lane the one its index names (modulo the lanes there, as the builder does)."
+  [nm vs ct]
+  (let [sv? (= nm "__builtin_shufflevector")
+        ins (vec (if sv? (take 2 vs) (butlast vs))) vt (or (vec-of (first ins)) (machine! "a shuffle of no vector")) n (long (:n vt))
+        total (* n (count ins))]
+    (if sv?
+      (let [[s es] (seqv ins) nd (mapv (fn [v e] (if (symbol? e) (assoc v :e e :s []) (bind (assoc v :e e :s [])))) ins es) ti (vec-info ct)]
+        (merge (merge-flags ins)
+               {:s (into (vec s) (mapcat :s nd)) :g (:name ti)
+                :e (apply list 'lit (:name ti)
+                          (for [c (drop 2 vs)]
+                            (let [j (mod (long (or (:c c) (machine! "a shuffle's index of no constant"))) total)] (list 'aget (:e (nth nd (quot j n))) (rem j n)))))}))
+      (let [j (decl-g! (fresh-name "j") 'int64)]
+        (vec-loop vt vs
+                  (fn [i lanes]
+                    (let [nd (mapv second (map :e (butlast lanes))) jx (list 'bit-and (:e (conv (last lanes) 'int64)) (dec total))]
+                      (if (= 1 (count nd))
+                        {:e (list 'aget (first nd) jx) :g (:lane vt) :s []}
+                        (let [x (fresh-name "x")]
+                          {:e x :g (:lane vt)
+                           :s [(list ::decl j jx) (list ::decl (with-meta x {:tag (:lane vt)}) (list 'aget (first nd) (list 'bit-and j (dec n))))
+                               (list 'when (list '>= j n) (list 'set! x (list 'aget (second nd) (list '- j n))))]})))))))))
 
 (defn- cmp-sym [h] (case h < '< > '> <= '<= >= '>= == '== != '!= (machine! "no comparison " h)))
 (defn- wide-cmp "crt's CmpOp name of comparison h (cf2g's wcmp: a NaN unordered)." [h]
@@ -1315,6 +1438,7 @@
       (= nm "__builtin_constant_p") (lit-val 0 'int32)
       (= nm "__builtin_prefetch") (prefetch-value vs)
       (re-matches #"__builtin_[su]?(add|sub|mul)l*_overflow(_p)?" nm) (overflow-value nm vs)
+      (#{"__builtin_shuffle" "__builtin_shufflevector"} nm) (vec-shuffle nm vs ct)
       ;; the frame's queries as the builder lowers them (queue 822, CR4b-Q18 (a)): a return address is ci's constant 0 (its
       ;; machine has none), a frame's address its base, ci's (fp 0): the function then takes t and enters its frame at ci's
       ;; address (spDown's base, or Enter's)
@@ -1361,6 +1485,34 @@
         ;; a member read at once, its copy's room free again; an array's elements are read later, by its address
         (if (= :array (:k (chk/unq ct))) q (let [r (bind (place-read q))] (swap! *f* assoc :scratch scr) r))))))
 
+(defn- vec-lane-place
+  "Lane i of vector value v (v[i], the vector's load its operand): of the place it was read from, a Go value's element or the
+  lane's address in crt's memory, so that it can be written; of any other value, of a temporary."
+  [v i]
+  (let [x (vec-of v) p (if (:place v) v (read-place v)) g (:lane x) lt {:k (get '{int8 :schar uint8 :uchar int16 :short uint16 :ushort int32 :int uint32 :uint int64 :long uint64 :ulong float32 :float float64 :double} g)}
+        iv (conv i (if (int-g? (:g i)) (:g i) 'int64))]
+    (case (:place p)
+      :mem {:place :mem :addr (binary '+ (:addr p) (scaled i (lane-size g)) 'int64) :ct lt :g g}
+      (:local :gelem :gv) (let [b (gv-of p)] (assoc b :path (conj (:path b) [:i iv]) :ct lt :g g :bits nil))
+      (let [b (bind v)]
+        {:place :gv :root (:e b) :path [[:i (assoc iv :s (into (vec (:s b)) (:s iv)))]] :ct lt :g g}))))
+
+(defn- vec-update
+  "A compound assignment, ++ or -- of operator h to the vector at place p by value v (nil: 1): the value first, then the place,
+  its own values evaluated once."
+  [p v h post?]
+  (let [v (or v {:e 1 :g 'int32 :c 1 :s []})
+        v (if (effects? v) (bind v) v)
+        pvs (mapv #(if (or (:call? %) (:mem? %) (seq (:s %))) (bind %) %) (place-vals p))
+        [ps pes] (seqv pvs) p (place-with p pes)
+        old (when (and post? *used*) (bind (place-read p)))
+        new (vec-binary h (or old (place-read p)) (assoc v :s []))
+        new (vec-bits new (:ct p))
+        nm (place-name p)]
+    (merge (merge-flags (cons v pvs))
+           {:s (-> (vec (:s v)) (into ps) (into (:s old)) (into (:s new)) (conj (place-write p (:e new)))) :e (:e (or old new)) :g (:g p)
+            :writes (into (set (:writes v)) (keep identity [nm])) :memw? (or (:memw? v) (= :mem (:place p))) :reads (set (:reads (or old new)))})))
+
 (defn- fn-addr "A function's address: ci's code address of its id." [p]
   (lit-val (+ 4194304 (* 16 (long (or (get (:fn-ids *ctx*) (:fn p)) (machine! "a function of no id"))))) 'int64))
 
@@ -1386,7 +1538,7 @@
   [op vs]
   (let [nm (op-nm op) a (attrs op) ct (:c.type a)
         ;; a compound literal read whole is its value; any other use makes its object
-        vs (if (and (some #(= :clit (:place %)) vs) (not (and (= 'flat.load nm) (or (agg-g ct) (scalar? ct))))) (mapv solid vs) vs)
+        vs (if (and (some #(= :clit (:place %)) vs) (not (and (= 'flat.load nm) (or (agg-g ct) (scalar? ct) (vec-info ct))))) (mapv solid vs) vs)
         a (if (:c.fold a) (assoc a :c.head (or (get (:fold-heads @*f*) (first (op-res op))) (machine! "a fold step of no head"))) a)]
     (case nm
       core.lit (lit-of a)
@@ -1401,6 +1553,7 @@
                  ;; the value's C type its own (an operand's kept would name the pointee of a cast pointer wrongly)
                  (and (fault? "conv-narrow") (int-g? (:g (first vs))) (int-g? (gtype ct)) (not (go-const? (first vs)))
                       (< (long (widths (gtype ct))) (long (widths (:g (first vs)))))) (first vs)
+                 (or (vec-info ct) (vec-of (first vs))) (assoc (vec-bits (first vs) ct) :ct ct)
                  :else (assoc (conv (first vs) (gtype ct)) :ct ct))
       core.query (cond
                    (integer? (:value a)) (lit-val (wrap-int (:value a) (gtype ct)) (gtype ct))
@@ -1449,7 +1602,8 @@
       place.index (let [[x i] vs
                         ;; an array member of a value (f().s[i]) stands in the frame, not decayed in the unit
                         x (if (and (= :mem (:place x)) (= :array (:k (chk/unq (:ct x))))) (assoc (:addr x) :g 'int64) x)
-                        ct (or ct (when-let [p (:arrplace x)] (:of (chk/unq (:ct p)))) (:to (ctype (:ct x))) (machine! "an element of no type"))]
+                        ct (or ct (when (vec-of x) :lane) (when-let [p (:arrplace x)] (:of (chk/unq (:ct p)))) (:to (ctype (:ct x))) (machine! "an element of no type"))]
+                    (if (vec-of x) (vec-lane-place x i)
                     (if-let [p (:arrplace x)]
                       (let [iv (conv i (if (int-g? (:g i)) (:g i) 'int64))
                             g (place-g ct)]
@@ -1458,21 +1612,21 @@
                           :gelem (assoc p :idxs (conj (:idxs p) iv) :ct ct :g g)
                           :gv (assoc p :path (conj (:path p) [:i iv]) :ct ct :g g :bits nil)))
                       {:place :mem :addr (binary '+ x (scaled i (csize ct)) 'int64)
-                       :ct ct :g (place-g ct)}))
+                       :ct ct :g (place-g ct)})))
       core.init-list {:init-list (vec vs) :els (init-els a vs 1) :ct ct}
       place.compound-lit {:place :clit :init {:init-list (vec vs) :els (init-els a vs 2) :ct ct} :ct ct :g (place-g ct)}
       core.builtin (builtin-value a ct vs)
       core.label-addr (let [c (or (get (:lcodes @*f*) (label-of op)) (machine! "the address of a label of no code"))]
                         (lit-val (+ label-base (long c) (if (fault? "label-code") 1 0)) (value-g ct)))
-      num.arith (let [g (gtype ct) h (:c.head a)
+      num.arith (if (some vec-of vs) (vec-binary (:c.head a) (first vs) (second vs)) (let [g (gtype ct) h (:c.head a)
                       h (if (= 'core.form h) h h)]
                   (when-not (and (symbol? h) ('#{+ - * / % << >> bit-and bit-or bit-xor} h)) (machine! "an operator " (pr-str h)))
                   (let [[x y] vs]
                     (if ('#{<< >>} h)
                       ;; a wide count read as its low 64 bits (the builder's conv to long)
                       (binary h (conv x g) (if (and (wide-g? (:g y)) (not (wide-g? g))) (conv y 'int64) y) g)
-                      (binary h (conv x g) (conv y g) g))))
-      num.unary (let [g (gtype ct) x (conv (first vs) g) h (:c.head a)]
+                      (binary h (conv x g) (conv y g) g)))))
+      num.unary (if (vec-of (first vs)) (vec-unary (:c.head a) (first vs)) (let [g (gtype ct) x (conv (first vs) g) h (:c.head a)]
                   (cond
                     (= h '+) x
                     (wide-g? g) (cond (= h '-) (assoc x :e (list '.Neg (wt-of g) (:e x)))
@@ -1482,9 +1636,9 @@
                     (and (contains? x :c) (= h 'bit-not)) (lit-val (wrap-int (.not (biginteger (:c x))) g) g)
                     (= h '-) (assoc x :e (list '- (:e x)) :fmul nil)
                     (= h 'bit-not) (assoc x :e (list 'bit-not (:e x)))
-                    :else (machine! "a unary " h)))
+                    :else (machine! "a unary " h))))
       num.not (let [x (first vs)] (merge x {:e (list 'not (cnd x)) :g :bool}))
-      num.cmp (let [h (:c.head a)
+      num.cmp (if (some vec-of vs) (vec-binary (:c.head a) (first vs) (second vs)) (let [h (:c.head a)
                     ot (if (:c.op-type a) (gtype (:c.op-type a)) (if ('#{== !=} h) 'int64 'uint64))
                     [x y] (map #(conv % ot) vs)]
                 (if (and (contains? x :c) (contains? y :c) (float-g? ot))
@@ -1499,7 +1653,7 @@
                     (merge (merge-flags [x y]) {:e (cond (wint-g? ot) (list (cmp-sym h) (list '.Cmp (wt-of ot) ex ey) 0)
                                                           (wide-g? ot) (list '.CmpOp (wt-of ot) (wide-cmp h) ex ey)
                                                           :else (list (cmp-sym h) ex ey))
-                                                :g :bool :s s})))))
+                                                :g :bool :s s}))))))
       place.ref (let [p (first (op-args op))]
                   (if p
                     (or (get (:vars @*f*) p) (machine! "a place out of reach"))
@@ -1589,6 +1743,7 @@
       flat.update (let [[p v] vs h (:c.head a)]
                     (when-not (:place p) (machine! "an update of no place"))
                     (when-not (:g p) (machine! "an aggregate updated"))
+                    (if (vec-info (:ct p)) (vec-update p v (if (= 'set! h) (get (:c.data a) 2) (case h (inc! pre-inc!) '+ (dec! pre-dec!) '-)) (#{'inc! 'dec!} h))
                     (let [g (:g p)
                           op (if (= 'set! h) (get (:c.data a) 2) (case h (inc! pre-inc!) '+ (dec! pre-dec!) '-))
                           ot (if (:c.op-type a) (gtype (:c.op-type a)) g)
@@ -1634,7 +1789,7 @@
                              {:s s1 :e (if out (:e out) (:e (place-read p))) :call? false :g g :post post?
                               :writes (into (set (:writes v)) (keep identity [(place-name p)]))
                               :memw? (or (:memw? v) (= :mem (:place p)))
-                              :mem? (= :mem (:place p)) :reads (into (set (:reads v)) (keep identity [(place-name p)]))})))
+                              :mem? (= :mem (:place p)) :reads (into (set (:reads v)) (keep identity [(place-name p)]))}))))
       (scf.and scf.or)
       ;; C's a && b && c is one operation, a region for each operand after the first
       (let [x (first vs)
@@ -1732,7 +1887,7 @@
                ;; a wide element's zero is spelled out where Go would zero it (zero-of, init-expr's padding; CR4b-LD5)
                (list 'array (:n u) e))
       (:struct :union) (or (agg-g u) (machine! "an aggregate of no Go value"))
-      (if (scalar? u) (place-g u) (machine! "a value of type " (pr-str (:k u)))))))
+      (if (or (scalar? u) (= :vector (:k u))) (place-g u) (machine! "a value of type " (pr-str (:k u)))))))
 
 ;; Initializer lists (queue 863, CR4b-Q24): a list's elements filled into its type as the builder fills them (build.ae's
 ;; fill-list: designators, braces elided, a string literal for a character array, an anonymous member's members), as a tree
@@ -1779,7 +1934,7 @@
   (assoc ps k x))
 
 (defn- vec-arr "Type t, a vector as the array of its lanes (the builder's vec-as-array)." [t]
-  (let [u (chk/unq t)] u))
+  (let [u (chk/unq t)] (if-let [x (vec-info u)] {:k :array :of (chk/unq (:of u)) :n (:n x) :vector true} u)))
 
 (declare fill-list fill-into)
 
@@ -1795,7 +1950,7 @@
                            (seq (:els x)) [(first (fill-one u (:els x))) (rest els)]
                            :else [nil (rest els)])
       (and (char-array? u) (:str x)) [{:str (:str x) :ord (ord)} (rest els)]
-      (and agg? (not (and (:g x) (or (= (:g x) (place-g t)))))) (fill-list u els false)
+      (and agg? (not (and (:g x) (or (= (:g x) (place-g t)) (and (:vector u) (vec-of x)))))) (fill-list u els false)
       :else [{:v x :ord (ord)} (rest els)])))
 
 (defn- fill-sub "Parts ps with subobject k, of type t, given value x at designator path more (empty: the whole of it)." [ps k t more x]
@@ -1887,6 +2042,7 @@
 (defn- leaf-value "Leaf {:v :t}'s value as its type's Go value." [{:keys [v t m]}]
   (let [u (chk/unq t)]
     (cond (#{:struct :union} (:k u)) (if (and (:g v) (= (:g v) (place-g u))) v (machine! "an aggregate initialized from a value of another type"))
+          (vec-info u) (vec-bits (if (vec-of v) v (machine! "a vector initialized from no vector")) t)
           (scalar? u) (do (when (or (:init-list v) (nil? (:g v))) (machine! "a scalar initialized from no value")) (rounded (conv v (gtype u))))
           :else (machine! "an initializer of " (pr-str (:k u))))))
 
@@ -2441,7 +2597,7 @@
   (when-not (::pre v) (::place v)))
 
 (defn- agg-align "An aggregate's Go value's alignment in crt's memory: its tag's, a vector's its size." ^long [info]
-  (or (:align (get (:recs *ctx*) (:key info))) 16))
+  (if (:lane info) (:size info) (or (:align (get (:recs *ctx*) (:key info))) 16)))
 
 (defn- ci-agg-arg
   "An argument v of a call through ci: a Go struct stored into the frame (scratch!), the value its address and size (ci.Arg
@@ -3115,7 +3271,7 @@
         forms (binding [*ctx* ctx]
                 (let [taken (set (for [x (vals (:snames ctx)) k [:name :load :store]] (str (k x))))
                       ;; a type held as its bytes is printed when a function reads or writes one whole
-                      own? (fn [x] (or (not (:opaque x)) (some #(uses-sym? (filter (fn [f] (and (seq? f) (= 'go/func (first f)))) forms) %)
+                      own? (fn [x] (or (not (or (:opaque x) (:vec x))) (some #(uses-sym? (filter (fn [f] (and (seq? f) (= 'go/func (first f)))) forms) %)
                                                                [(:name x) (:load x) (:store x)])))]
                   (into forms (mapcat #(agg-forms % taken) (sort-by (comp str :key) (filter own? (filter some? (vals @(:aggs ctx)))))))))
         used (fn [s] (uses-sym? (filter #(and (seq? %) (= 'go/func (first %))) forms) s))
