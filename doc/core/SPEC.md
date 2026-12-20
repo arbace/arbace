@@ -9063,3 +9063,51 @@ on the twin, 21 children its host spawned, 18 with the twin's variables, 3 kille
 lines at 13:24-13:32 UTC and 50 at 13:33-13:42 (a child that ends before its agent writes none, as the sleeper's kill races
 its start). L3: under D3. L4: js-bun-build's print at `ARBACE_PRINT_JOBS=2`, the step's `:mem-gib 6`. L5: the caps above.
 
+
+### 29.17 The essential rows without a unit (queue 866)
+
+**The 42 rows without a unit.** §29.12's `:refused {:no-unit 42}` names no construct, host function or module kind that the
+lowering lacks. Every one of the 42 is a negative test of test262 whose frontmatter says `phase: parse`, `type: SyntaxError`
+(24 `test262:`, 18 `test262-strict:`; by mode 21 strict, 16 sloppy, 1 raw, 4 modules), and jsi's front end
+rejects each, as the test asks: there is no IR unit to lower, before the core or after it. They are exactly the essential
+plan's 42 runs that expect an error at phase parse (its three at phase resolution and its four at run time have units and are
+equal). By the error:
+
+| rows | jsi's SyntaxError | the tests (under test262's test/) |
+|---|---|---|
+| 10 | Illegal 'use strict' directive in function with non-simple parameter list | language/{expressions,statements}/…/array-destructuring-param-strict-body.js (async arrow, async, async generator, generator) |
+| 7 | Unexpected token | language/asi/S7.9.2_A1_T1, keywords/ident-ref-break, statements/expression/S12.4_A1, module-code/comment-multi-line-html-close |
+| 2 | Assigning to rvalue | expressions/assignmenttargettype/direct-additiveexpression-… |
+| 2 | Assigning to arguments in strict mode | expressions/postfix-increment/11.3.1-2-1gs, prefix-decrement/11.4.5-2-2gs |
+| 2 | Cannot use 'await' as identifier inside an async function | expressions/async-function/await-as-binding-identifier-escaped |
+| 2 | Invalid regular expression: Invalid property name | built-ins/RegExp/property-escapes/binary-property-with-value-ASCII_-_F-negated |
+| 2 | super() call outside constructor of a subclass | expressions/optional-chaining/call-expression-super-no-base |
+| 2 | missing digits in a numeric literal | literals/bigint/binary-invalid-digit |
+| 2 | unterminated string literal | literals/string/S7.8.4_A1.1_T1 |
+| 2 | Missing catch or finally clause | statements/block/12.1-1 |
+| 2 | Unexpected keyword 'debugger' | statements/debugger/expression |
+| 1 each | Duplicate export; Identifier 'x' and '#m' already declared; Cannot use keyword 'await' outside an async function; Octal literal in strict mode; 'with' in strict mode; invalid escape in an identifier | export/escaped-as-export-specifier, import/dup-bound-names, statements/class/…/grammar-privatemeth-duplicate-meth-field, reserved-words/await-module, literals/numeric/7.8.3-1gs, statements/with/labelled-fn-stmt, comments/hashbang/escaped-bang-041 |
+
+The whole eval plan says the same (jsi's `lower --batch` of each run's file at its mode, 2026-12-20, 11:01-11:02 UTC; no
+program run, the core not asked): of its 92,604 runs 8,484 have no unit, and they are exactly the 8,484 whose test expects a
+SyntaxError at phase parse (Unexpected token 1,745, Assigning to rvalue 707, a comma after a rest element 648, an unexpected
+keyword 453, a name declared twice 444, a private field deleted 384, two parameters of one name 369; 115 messages in all, names left out). The
+lowering onto the core of the other 84,120 is J12's nightly run, not this count's.
+
+So no cause is lowered: none can be. What was missing is that the class held nothing to the test: any run the front end
+rejected on both sides was `no-unit`, a valid program rejected by a fault of the front end (which the evaluator shares) with
+them, and only the count in the record would have moved.
+
+**DECISION J-S4-D10: a run without a unit is held to its test's expectation.** *Built: (a), as recommended; not ruled. It
+narrows J-S2-D7 (a), whose alternatives stay the user's.*
+- (a) **`refused no-unit` only when the test expects the rejection: its plan line's negative phase is parse and its type the
+  error's (`expect.tsv`, from jsi's plan, test262's frontmatter); any other run the front end rejects is `refused rejected`,
+  which fails the run. The census prints each cause (the error's message) with its rows; the record's shape and its 42 stay.**
+- (b) The 42 equal: the verdict of each is jsi's and its test's, and no function ran on jsi's machine; but the core decided
+  nothing, the count of 995 would read 1,037 without one more program run on it. This is J-S2-D7 (b).
+- (c) The causes in the record, a row each: the record says what the plan and jsi's check record (test/js/check-eval.edn)
+  already say.
+- *Recommended: (a).*
+
+Its control (js-run-sample's four `rejected` rows): `var x = ;` run on both sides as a test that expects a SyntaxError at parse
+(`refused no-unit`), that expects nothing, a ReferenceError, or a SyntaxError at run time (each `refused rejected`).

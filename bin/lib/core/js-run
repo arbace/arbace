@@ -13,7 +13,9 @@
 # (CLASS/OP: a unit the lowering or the evaluator refused; absent/- a unit no index entry holds; unattached/- a registered unit
 # not attached; run-time/core.eval or run-time/- code made at run time, a direct eval's or a built-in's; nocount/- a row with no
 # count), the functions jsi's machine ran counted (run-batch's interp-static and interp-dynamic), and a row with any is
-# refused, its class the first one's, never equal; a run whose file jsi's front end rejects is refused no-unit. Code made at
+# refused, its class the first one's, never equal; a run whose file jsi's front end rejects has no unit: refused no-unit when
+# its test expects that rejection (its plan line's negative phase parse, its type the error's: W/expect.tsv, queue 866,
+# J-S4-D10), its cause the error, counted by message; else refused rejected, which fails the run. Code made at
 # run time (a direct eval's, an indirect eval's, a Function's body, $262.evalScript's) is lowered onto the core then, by corejs's
 # lowering at run time (queue 821, §29.15), and run by the evaluator; that lowering is held to arbace.kernel.js's on every unit
 # lowered ahead (jscore lower-check) and on every unit made at run time (CORE_JS_DUMP's units judged by J-S1's judge after the
@@ -136,9 +138,12 @@ js_run_own() { # EXE OUT [INDEX LOG]: jsi's own run cases (test/js/jsi/run/*.js)
 }
 
 js_run_judge() { # W: W/rows.tsv from W/jsi.out and W/core.out (run-batch's rows), W/run-units.tsv and the evaluator's log
-  # W/units.log (a unit left to jsi: "jsi SOURCE GOAL CLASS OP WHY"), W/eval-units.txt (the units holding a direct eval)
+  # W/units.log (a unit left to jsi: "jsi SOURCE GOAL CLASS OP WHY"), W/eval-units.txt (the units holding a direct eval) and
+  # W/expect.tsv (ID PHASE TYPE: the error a negative test expects, jsi's plan's; none when absent)
   local w=$1
+  [ -f "$w/expect.tsv" ] || : > "$w/expect.tsv"
   awk -F'\t' -v OFS='\t' '
+    FILENAME ~ /expect.tsv$/ { ep[$1] = $2; et[$1] = $3; next }
     FILENAME ~ /units.tsv$/ && FILENAME !~ /run-units/ { g = ($2 == "sloppy") ? "script" : $2; uid[g "\t" $3] = $1; next }
     FILENAME ~ /units.log$/ { if ($0 ~ /^jsi /) { split($0, a, " "); left[uid[a[3] "\t" a[2]]] = a[4] "/" a[5] } ; next }
     FILENAME ~ /eval-units.txt$/ { ev[$1] = 1; next }
@@ -161,21 +166,27 @@ js_run_judge() { # W: W/rows.tsv from W/jsi.out and W/core.out (run-batch's rows
       if (NF < 9 || $7 !~ /^[0-9]+$/ || $8 !~ /^[0-9]+$/) list = list ",nocount/-"
       list = substr(list, 2); nf = st + dy
       if (!same) { r = "different"; c = "-" }
-      else if (jo[id] ~ /^rejected / && st == 0 && dy == 0) { r = "refused"; c = "no-unit" }
+      else if (jo[id] ~ /^rejected / && st == 0 && dy == 0) {
+        # nothing to lower: the rejection the test expects (at phase parse, of its type; a failed link is "unresolved") or one it does not
+        t = jo[id]; sub(/^rejected /, "", t); sub(/:.*/, "", t)
+        r = "refused"; c = (ep[id] == "parse" && et[id] == t) ? "no-unit" : "rejected" }
       else if (list != "") { r = "refused"; split(list, l1, ","); split(l1[1], l2, "/"); c = l2[1] }
       else { r = "equal"; c = "-" }
       steps = (js[id] == $4) ? "=" : js[id] "/" $4
       print id, r, c, nf, (list == "" ? "-" : list), steps, ju[id], $5, jo[id], $2 }' \
-    "$w/units.tsv" "$w/units.log" "$w/eval-units.txt" "$w/run-units.tsv" "$w/jsi.out" "$w/core.out" | LC_ALL=C sort > "$w/rows.tsv"
+    "$w/expect.tsv" "$w/units.tsv" "$w/units.log" "$w/eval-units.txt" "$w/run-units.tsv" "$w/jsi.out" "$w/core.out" | LC_ALL=C sort > "$w/rows.tsv"
 }
 
-js_run_census() { # W WHICH: the counts of W/rows.tsv on stdout, the classes and fallbacks under their lines
+js_run_census() { # W WHICH: the counts of W/rows.tsv on stdout, the classes (a row without a unit by its error's message too) and
+  # fallbacks under their lines
   awk -F'\t' -v which="$2" '
     { n++; r[$2]++; if ($2 == "refused") c[$3]++; if ($4 > 0 || $5 != "-") fr++
+      if ($3 == "no-unit" || $3 == "rejected") { t = $9; sub(/^rejected /, "", t); w[$3 ", " t]++ }
       if ($5 != "-") { k = split($5, l, ","); delete seen; for (i = 1; i <= k; i++) if (!(l[i] in seen)) { seen[l[i]] = 1; fb[l[i]]++ } }
       if ($6 == "=") se++; ju += $7; cu += $8 }
     END { printf "0\tcore.js run: %d runs (%s): %d equal, %d different, %d refused; steps jsi'"'"'s in %d of %d; jsi %d us, the evaluator %d us summed\n", n, which, r["equal"], r["different"], r["refused"], se, n, ju, cu
           for (k in c) printf "1\t   refused %s: %d\n", k, c[k]
+          for (k in w) printf "1\t   refused %s: %d\n", k, w[k]
           printf "2\tcore.js run: fallbacks: %d rows with a unit or a function left to jsi'"'"'s machine\n", fr
           for (k in fb) printf "3\t   fallback %s: %d rows\n", k, fb[k] }' "$1/rows.tsv" | LC_ALL=C sort -t$'\t' -k1,1n -k2,2 | cut -f2-
 }
@@ -267,6 +278,9 @@ run_js_run() {
   grep -v '^#' "$root/test/js/essential-eval.txt" | awk 'NF { print $1 }' | LC_ALL=C sort -u > "$w/essential.txt"
   awk -F'\t' -v R="$t262" 'NR == FNR { want[$1] = 1; next } ($1 in want) && $2 == "run" { print $1 "\t" $4 "\t" ($3 ~ /^\// ? $3 : R "/" $3) "\t" $5 }' \
     "$w/essential.txt" "$w/plan.tsv" > "$w/runs.tsv"
+  # the error each negative test of the runs expects (the plan's NEG-PHASE and NEG-TYPE)
+  awk -F'\t' -v OFS='\t' 'NR == FNR { want[$1] = 1; next } ($1 in want) && $2 == "run" && $6 != "" { print $1, $6, $7 }' \
+    "$w/essential.txt" "$w/plan.tsv" > "$w/expect.tsv"
   grep '^own:' "$w/essential.txt" | while read -r i; do printf '%s\tsloppy\t%s\t-\n' "$i" "$root/test/js/jsi/run/${i#own:}.js"; done > "$w/own-runs.tsv"
   n=$(( $(wc -l < "$w/runs.tsv") + $(wc -l < "$w/own-runs.tsv") ))
   [ "$n" = "$(wc -l < "$w/essential.txt")" ] || { echo "   FAIL the plan: $n runs for $(wc -l < "$w/essential.txt") essential IDs"; return 1; }
@@ -308,6 +322,8 @@ run_js_run() {
   [ $lrc = 0 ] || rc=1
   echo "core.js run: $n runs ($which, $jobs jobs), $(( $(date -u +%s) - t0 )) s"
   awk -F'\t' '$2 == "different" { e = 1 } END { exit e }' "$w/rows.tsv" || rc=1
+  # a run jsi's front end rejects that its test does not expect rejected: nothing ran, so no verdict (queue 866)
+  awk -F'\t' '$3 == "rejected" { print "   FAIL " $1 ": " $9 ", which its test does not expect"; e = 1 } END { exit e }' "$w/rows.tsv" || rc=1
   # the steps held (queue 797d, M2 of 797's review): every row's step count jsi's, else the run fails (the record is written only
   # after a run that holds them all)
   awk -F'\t' '$6 != "=" { split($6, p, "/"); print "   STEPS " $1 ": jsi " p[1] " steps, the evaluator " p[2] }' "$w/rows.tsv" | head -20
@@ -346,6 +362,7 @@ js_run_one() { # W SUB CASE INDEX [ENV=V...] [-- ARGS...]: CASE's run (a line of
   c=$w/$sub; rm -rf "$c"; mkdir -p "$c"
   awk -F'\t' -v id="$id" '$1 == id' "$w/runs.tsv" > "$c/runs.tsv"
   cp "$w/units.tsv" "$w/eval-units.txt" "$c/"
+  awk -F'\t' -v id="$id" '$1 == id' "$w/expect.tsv" > "$c/expect.tsv"
   awk -F'\t' -v id="$id" '$1 == id' "$w/run-units.tsv" > "$c/run-units.tsv"
   awk -F'\t' -v id="$id" '$1 == id' "$w/jsi.out" > "$c/jsi.out"
   ( ulimit -v 4194304; js_run_clean; export CORE_JS_UNITS=$idx CORE_JS_LOG=$c/units.log; [ ${#env[@]} = 0 ] || export "${env[@]}"
@@ -367,6 +384,33 @@ js_run_one() { # W SUB CASE INDEX [ENV=V...] [-- ARGS...]: CASE's run (a line of
   # the cause (queue 797d, L3 of 797's review): the evaluator's outcome when it is not jsi's, the printed output's first line
   # that differs
   WHY=$why awk -F'\t' '{ print $2 ":" ($2 == "refused" ? $5 : "-") " " $6 ($9 != $10 ? " outcome: " $10 : "") ENVIRON["WHY"] }' "$c/rows.tsv"
+}
+
+js_run_rejected() { # W: the rule of a run without a unit (queue 866, J-S4-D10), on both sides: one program the front end rejects,
+  # listed as the test that expects it (refused no-unit), as one that expects nothing, another type or the error at run time (each
+  # refused rejected); 1 when a row is classed otherwise
+  local c=$1/c-rejected rc=0 id phase type want got e
+  rm -rf "$c"; mkdir -p "$c"; printf 'var x = ;\nprint("never");\n' > "$c/rejected.js"
+  : > "$c/runs.tsv"; : > "$c/expect.tsv"; : > "$c/eval-units.txt"; : > "$c/units.tsv"; : > "$c/run-units.tsv"; : > "$c/want.tsv"
+  while read -r id phase type want; do
+    printf '%s\traw\t%s\t-\n' "$id" "$c/rejected.js" >> "$c/runs.tsv"; printf '%s\t%s\n' "$id" "$want" >> "$c/want.tsv"
+    [ "$phase" = - ] || printf '%s\t%s\t%s\n' "$id" "$phase" "$type" >> "$c/expect.tsv"
+  done <<'REJECTED'
+expected parse SyntaxError no-unit
+expected-nothing - - rejected
+expected-type parse ReferenceError rejected
+expected-phase runtime SyntaxError rejected
+REJECTED
+  : > "$c/index.tsv"
+  js_run_batch "$exe" "$c/runs.tsv" "$c/jsi.out" "$t262" || return 1
+  js_run_batch "$core" "$c/runs.tsv" "$c/core.out" "$t262" "$c/index.tsv" "$c/units.log" || return 1
+  touch "$c/units.log"; js_run_judge "$c"
+  while IFS=$'\t' read -r id want; do
+    got=$(awk -F'\t' -v id="$id" '$1 == id { print $2 " " $3 }' "$c/rows.tsv"); e="refused $want"
+    if [ "$got" = "$e" ]; then printf '   ok   control rejected, %s: %s\n' "$id" "$got"
+    else printf '   FAIL control rejected, %s: %s [%s]\n' "$id" "${got:-no row}" "$e"; rc=1; fi
+  done < "$c/want.tsv"
+  return $rc
 }
 
 run_js_run_sample() {
@@ -522,6 +566,7 @@ runtime-swap|js_sample_runtime|different:|printed: jsi "21,20,1-2,function|undef
 runtime-finally|js_sample_runtime|different:|printed: jsi "21,20,1-2,function|undefined|19:14|0f1ffe3f|
 runtime-refused|js_sample_runtime|refused:run-time/core.eval|
 CONTROLS
-  echo "core.js run sample: $(wc -l < "$w/rows.tsv") cases, 18 controls: $([ $rc = 0 ] && echo ok || echo FAIL)"
+  js_run_rejected "$w" || rc=1
+  echo "core.js run sample: $(wc -l < "$w/rows.tsv") cases, 22 controls: $([ $rc = 0 ] && echo ok || echo FAIL)"
   return $rc
 }
