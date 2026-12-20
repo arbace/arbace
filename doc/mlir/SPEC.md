@@ -107,6 +107,19 @@ A file's `.ae` (`bin/repr-mlir read`): the header `(mlir/unit {:format :text :se
 `(mlir/section I)`, its forms one a line (an operation with regions over lines, indented), and in mode `:full` a last line
 `#_(mlir/layer {...})` (§6), which the Clojure reader skips: the forms read alone are the forms.
 
+The parse's nesting is bounded (queue 847, after-tag 74): each of these opens a level in the parser's state, given back
+however it ends: a region's body (the generic and the custom forms' regions alike), an attribute, a type, a location, a dense
+literal's nested list or complex element, an affine expression's operand and each operator of its chains (upstream's
+recursive descent: `d0 + d0 + ...` nests one level an operator), and LLVM's types (dispatchParse). Past `lex/*max-nest*`,
+1,000, the parse is refused by name: an ex-info "L:C: the parse nests D deep, past MAX-NEST (M)", ex-data
+`{:mlir/refused :nest :depth D :max-nest M :at P :line L :col C}`, never an `:mlir/error` (MLIR has no such error).
+`REPR_MLIR_MAX_NEST` names another bound: decimal digits naming 1 to 2^63-1, anything else refused naming the variable at the
+namespace's load. The bound only refuses: a text it reads reads to the forms it read to before. The corpus nests 19
+brackets deep at most (Dialect/OpenACC's acc-specialize-for-host-deep-nesting.mlir) and an affine map chains 26 operators
+(Dialect/Affine/simplify-structures.mlir). Not bounded here: a text parsed again from a string through a fresh state (its
+levels start over), names/canon's expansion of alias chains, and the custom forms' recursions on their own schema (attrs'
+fields, props' values). Held by `bin/repr-mlir bounds` (test/mlir/bounds_test.ae), which mlir-essential runs.
+
 ## 6. Mode :full
 
 Mode `:full` keeps beside the forms what makes the text byte for byte, as repr/llvm's and repr/wasm's do. The canonical

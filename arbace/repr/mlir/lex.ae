@@ -200,6 +200,7 @@
     (aset a 10 (doto (java.util.ArrayList.) (.add "builtin")))
     (aset a 11 (java.util.HashMap.)) (aset a 12 (java.util.HashMap.))
     (aset a 13 (java.util.ArrayList.))
+    (aset a 15 (Long/valueOf 0))
     a))
 
 (defn text ^String [^objects st] (aget st 0))
@@ -286,6 +287,47 @@
   [^objects st ^long pos]
   (aset st 4 (Long/valueOf pos))
   (set-token! st (next-token (text st) pos)))
+
+;; the parse's nesting bound (queue 847, after-tag 74; doc/mlir/SPEC.md §5): slot 15 of the state, the levels open
+
+(defn max-nest-of
+  "REPR_MLIR_MAX_NEST's value as the bound: decimal digits naming 1 to 2^63-1, else the refusal :max-nest naming the
+  variable (as repr/llvm's, queue 842's review L2)."
+  ^long [^String v]
+  (let [n (when (re-matches #"[0-9]{1,19}" v) (try (Long/parseLong v) (catch NumberFormatException _ nil)))]
+    (if (and n (pos? (long n)))
+      (long n)
+      (throw (ex-info (str "mlir: REPR_MLIR_MAX_NEST must be a positive integer (decimal digits, 1 to 2^63-1), not " (pr-str v))
+                      {:mlir/refused :max-nest})))))
+
+(def ^:dynamic *max-nest*
+  "The parse's nesting bound (queue 847, after-tag 74): a region's body (generic/parse-region-body, the generic and the
+  custom forms' regions), an attribute and a type (builtin/parse-attr, parse-type), a location, a dense literal's nested
+  lists and complex elements, an affine expression's operand and operator chains, and LLVM's types (dispatch-parse) each
+  open one level; past MAX-NEST's 1,000 the parse is refused by name, ex-data {:mlir/refused :nest} (never an :mlir/error:
+  MLIR has no such error), unless REPR_MLIR_MAX_NEST names another (the REPR_ family, which bin/gate drops from its
+  steps). The bound only refuses: a text it reads reads to the same forms. The corpus nests 19 brackets deep at most and
+  an affine map chains 26 operators; the evaluated reader stopped at the evaluator's StackOverflowError, and a compiled one
+  would die of Go's."
+  (if-let [v (System/getenv "REPR_MLIR_MAX_NEST")] (max-nest-of v) 1000))
+
+(defn nest-in!
+  "One level deeper: past *max-nest*, the refusal :nest at the current token."
+  [^objects st]
+  (let [d (inc (long (or (aget st 15) 0)))]
+    (when (> d (long *max-nest*))
+      (let [pos (tstart st) [l c] (line-col (text st) pos)]
+        (throw (ex-info (str l ":" c ": the parse nests " d " deep, past MAX-NEST (" *max-nest* ")")
+                        {:mlir/refused :nest :depth d :max-nest *max-nest* :at pos :line l :col c}))))
+    (aset st 15 (Long/valueOf d))
+    nil))
+
+(defn nest-out! "One level back." [^objects st] (aset st 15 (Long/valueOf (dec (long (aget st 15))))) nil)
+
+(defmacro nested
+  "BODY one level deeper in the state ST (nest-in!), the level given back however BODY ends."
+  [st & body]
+  `(let [st# ~st] (nest-in! st#) (try ~@body (finally (nest-out! st#)))))
 
 (defn is? [^objects st k] (identical? k (kind st)))
 (defn kw? "The current token is the keyword `w`." [^objects st ^String w]
