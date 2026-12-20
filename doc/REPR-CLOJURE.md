@@ -141,6 +141,17 @@ where the Clojure reader's tokens and forms begin and end:
 - metadata (`^`, `#^`), the quoting macros and tokens. A token runs until whitespace or a
   terminating macro character, as LispReader's do, so `a'b` and `foo#` are single tokens.
 
+The lexical reader nests as deep as the reader does and no deeper (queue 844, after-tag 70 and
+71): each collection, quoting macro, metadata, `#` dispatch or reader conditional is a level,
+and past `text/max-nest` levels, LispReader's `MAX_NEST` (100,000; hand change 40 in
+doc/VENDOR-NOTES.md), it refuses with the reader's words, "Reading nests N deep, past the
+reader's bound MAX_NEST (100000)" and the line, the data `{:depth :max-nest :index :line}`.
+Before, a text nested past about 150,000 levels ended the compiled scanner by a goroutine stack
+overflow. `resolve-conditionals` scans each form's end once (a memo for the call), in place in
+the text, so a conditional nested in a conditional's branch costs no more than its own text: it
+copied and scanned each nested branch again at each level, quadratic in the nesting (stage 0:
+10,000 levels in 121 s). The deepest text the round trips read nests far below the bound.
+
 `:reader-conditionals`, `:core-names` and `:security-manager` use it, to work on whole forms
 and on tokens outside strings and comments. `:rename` and `:proxy-methods` are regular
 expressions over the whole text, comments and strings included, as names in strings

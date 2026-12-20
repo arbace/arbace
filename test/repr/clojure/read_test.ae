@@ -73,6 +73,60 @@
 " (body t)))
       (is (= s (rules/print-text t {:kind :clj :to-ae true :features #{:clj}}))))))
 
+;; queue 844 (after-tag 70 and 71): the lexical reader's nesting bound, LispReader's (text/max-nest, set small here
+;; by with-redefs: the evaluated scanner's own stack holds a few thousand levels), and resolve-conditionals' linear work
+
+(def ^:private nest-shapes
+  "One nesting level each, as [before after]: n of them around x nest n levels deep."
+  {:list ["(" ")"] :vector ["[" "]"] :map ["{:k " "}"] :set ["#{" "}"] :fn ["#(" ")"] :quote ["'" ""]
+   :syntax-quote ["`" ""] :meta ["^:m " ""] :deref ["@" ""] :unquote ["~" ""] :unquote-splicing ["~@" ""]
+   :var ["#'" ""] :cond ["#?(:clj " ")"] :tagged ["#t " ""] :ns-map ["#:a{:b " "}"]})
+
+(defn- nested [[o c] n] (str (str/join (repeat n o)) "x" (str/join (repeat n c))))
+
+(defn- refused-at?
+  "Whether f throws the bound's error, the reader's words, at depth d past bound b."
+  [f d b]
+  (try (f) false
+       (catch Exception e
+         (and (= [d b] ((juxt :depth :max-nest) (ex-data e)))
+              (str/starts-with? (.getMessage e) (str "Reading nests " d " deep, past the reader's bound MAX_NEST (" b ")"))))))
+
+(deftest nest-bound
+  (is (= 100000 text/max-nest) "LispReader's MAX_NEST (hand change 40)")
+  (with-redefs [text/max-nest 50]
+    (doseq [[k sh] nest-shapes]
+      (let [s (nested sh 50)]
+        (is (= (count s) (text/form-end s 0)) (str k " at the bound")))
+      (is (refused-at? #(text/form-end (nested sh 51) 0) 51 50) (str k " one past the bound")))
+    (let [disc (fn [n] (str (str/join (repeat n "#_ ")) (str/join (repeat n "x ")) "z"))]
+      (is (= (dec (count (disc 50))) (text/skip-ws (disc 50) 0)) "discarded forms at the bound")
+      (is (refused-at? #(text/skip-ws (disc 51) 0) 51 50) "discarded forms one past the bound"))
+    (testing "1,000,000 deep refused by name, each entry point, the bound read again after"
+      (let [deep (nested (:list nest-shapes) 1000000)
+            cdeep (nested (:cond nest-shapes) 1000000)]
+        (is (refused-at? #(text/form-end deep 0) 51 50))
+        (is (refused-at? #(text/skip-ws (str "#_" deep) 0) 51 50))
+        (is (refused-at? #(text/list-spans (str "(a " deep ")") #{"a"}) 51 50))
+        (is (refused-at? #(text/resolve-conditionals cdeep) 51 50))
+        (is (refused-at? #(text/record-conditionals cdeep #{:clj}) 51 50))
+        (is (= "x" (text/resolve-conditionals (nested (:cond nest-shapes) 50))))
+        (is (= {:text "x" :conditionals [{:at 0 :length 1 :text (nested (:cond nest-shapes) 50)}]}
+               (text/record-conditionals (nested (:cond nest-shapes) 50) #{:clj})))))))
+
+(deftest resolve-conditionals-linear
+  ;; the scanner's work counted (form-end*'s calls), not timed: conditionals nested n deep cost 5n calls, each form's end
+  ;; scanned once; scanning each nested branch again at each level cost about n^2/2
+  (let [calls (fn [n]
+                (let [k (atom 0)
+                      orig @#'arbace.repr.clojure.text/form-end*
+                      s (nested (:cond nest-shapes) n)]
+                  (with-redefs-fn {#'arbace.repr.clojure.text/form-end* (fn [s i d] (swap! k inc) (orig s i d))}
+                    #(is (= "x" (text/resolve-conditionals s))))
+                  @k))]
+    (is (= 5000 (calls 1000)))
+    (is (= 10000 (calls 2000)))))
+
 (deftest rename
   (are [from to] (= to (rename/rename from))
     "clojure.core/map" "arbace.core/map"
