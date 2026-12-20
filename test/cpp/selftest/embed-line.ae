@@ -1,0 +1,34 @@
+;; after-tag 263 (doc/cpp/NATIVE.md): an #embed line outside any initializer, whose tokens begin a declaration the native parser declines, is
+;; kept whole: each program of test/cpp/selftest/embed/*.cpp (not programs: their tokens at file scope are no declaration) is read and
+;; printed (mode :lines), and the print must be NAME.print beside it, hold each of the source's #embed lines whole on a line of its own, and
+;; read again (beside d.bin) to the same forms. Before, the text the parser's decline kept ended at the #embed line's # plus its last
+;; token's length (`#e`), and a text beginning with one was printed after the line before it, no longer a directive. Read with the
+;; Clojure reader.
+(ns cpp-selftest-embed-line (:require [arbace.repr.cpp :as rc] [arbace.string :as str]))
+
+(let [dir (java.io.File. ^String (first *command-line-args*))
+      files (sort (filter #(str/ends-with? % ".cpp") (map #(.getPath ^java.io.File %) (.listFiles dir))))
+      bad (atom 0)
+      check (fn [ok nm msg] (when-not ok (swap! bad inc)) (println (if ok "ok  " "BAD ") nm (if ok "" msg)))]
+  (doseq [f files]
+    (let [nm (.getName (java.io.File. ^String f))
+          src (slurp f)
+          r (rc/read-cpp-native f nm "gnu++23" [])
+          p (when-not (:refused r) (rc/print-cpp (:file-form r) (:forms r)))
+          gold (java.io.File. (str/replace f #"\.cpp$" ".print"))
+          lines (set (map str/trim (str/split-lines (str p))))
+          missing (remove #(contains? lines (str/trim %)) (filter #(re-find #"^\s*#\s*embed" %) (str/split-lines src)))
+          tmp (let [d (java.io.File/createTempFile "embed" "")] (.delete d) (.mkdir d) d)]
+      (try
+        (check (some? p) nm (str "refused: " (:message r)))
+        (when p
+          (check (and (.exists gold) (= p (slurp gold))) nm (str "not its .print:\n" p))
+          (check (empty? missing) nm (str "#embed lines not whole on a line of their own: " (vec missing)))
+          (spit (java.io.File. tmp "d.bin") (slurp (java.io.File. dir "d.bin")))
+          (let [pf (java.io.File. tmp nm) _ (spit pf p)
+                r2 (rc/read-cpp-native (str pf) nm "gnu++23" [])]
+            (check (= (:forms r) (:forms r2)) nm "its print reads to other forms")))
+        (finally (doseq [^java.io.File x (.listFiles tmp)] (.delete x)) (.delete tmp)))))
+  (println "embed-line:" (count files) "programs," @bad "failing")
+  (shutdown-agents)
+  (System/exit (if (zero? @bad) 0 1)))

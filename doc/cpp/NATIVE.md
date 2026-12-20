@@ -469,6 +469,12 @@ comment_plugin.cc, target-aarch64-1_a.C and _1_b.C, the latter in two lists, and
 c-c++-common/cpp/embed-12.c is `forms-differ`: its last `#embed` line, outside any initializer, is cut in the print, as before 878, when
 the embedded file was not found. The lists: 3,881 of 3,890 recorded files pass.
 
+An `#embed` line outside any initializer (after-tag 263) is now kept whole: its tokens stand at the line's `#` with their own lengths,
+so a text the parser's decline kept had ended inside the line (`#e`); an end inside an active directive's line is now the line's end, a
+text of directive lines alone is no item (the directives are placed as forms), the line's tokens are no unplaced text, and a text that
+begins with a directive begins its own line in the print (`^:cpp/directive-first`). `test/cpp/selftest/embed-line.sh` holds it;
+c-c++-common/cpp/embed-12.c passes again.
+
 Two causes of the stops were the round trip's own and are gone: the files of gcc.dg that tests of g++.dg and c-c++-common include
 were not extracted (`test/cpp/gcc-dg-files.txt`, extracted by `pp-check`), and a file that embeds itself (`#embed __FILE__`) has a name
 relative to its corpus, where nothing looked for it (`rtcheck/self-embed-args`: the corpus's directory as an `--embed-dir`, so that

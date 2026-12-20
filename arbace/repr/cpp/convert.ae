@@ -55,12 +55,22 @@
         (:expansionLoc l) (plain (:expansionLoc l))
         :else nil))
 
+(declare ^:dynamic *all-directives*)
+(defn- past-directive
+  "After-tag 263: an end `e` inside an active directive's line is that line's end: the tokens an #embed line makes stand at its # with
+  their own lengths, so a node they end (`#embed \"d.bin\"` outside any initializer, read as a declaration and kept as text) had
+  ended inside the line, its text cut (`#e`)."
+  ^long [^long e]
+  (if-let [[_ d] (first (rsubseq *all-directives* < e))]
+    (let [de (long (:end d))] (if (< e de) de e))
+    e))
+
 (defn rng
   "A node's plain text range [begin end) in the main file (both ends outside macros), or nil."
   [n]
   (let [r (:range n) b (plain (:begin r)) e (plain (:end r))]
     (when (and b e (<= (long (:offset b)) (long (:offset e))))
-      [(long (:offset b)) (+ (long (:offset e)) (long (:tokLen e)))])))
+      [(long (:offset b)) (past-directive (+ (long (:offset e)) (long (:tokLen e))))])))
 
 (defn- macro-loc? [l] (and (map? l) (or (:expansionLoc l) (:spellingLoc l))))
 
@@ -78,7 +88,7 @@
     (macro-extent n)
     (let [r (:range n) b (exp-loc (:begin r)) e (exp-loc (:end r))]
       (when (and b e (<= (long (:offset b)) (long (:offset e))))
-        [(long (:offset b)) (+ (long (:offset e)) (long (:tokLen e)))]))))
+        [(long (:offset b)) (past-directive (+ (long (:offset e)) (long (:tokLen e))))]))))
 
 (defn- text-at ^String [b e]
   (when (> (long b) (long e)) (gap :text "a range that ends before it begins"))
@@ -1615,7 +1625,10 @@
       (if (>= p (alength mi)) r
         (let [i (aget mi p) o (long (tok-off i))]
           (cond (>= o z) r
-                (or (tok-mac? i) (= ";" (tk i)) (some #(and (<= (long (:off %)) o) (< o (long (:end %)))) *module-lines*)) (recur (inc p) r)
+                (or (tok-mac? i) (= ";" (tk i)) (some #(and (<= (long (:off %)) o) (< o (long (:end %)))) *module-lines*)
+                    ;; (after-tag 263: an #embed line's tokens stand at its #: the directive is placed, not a text)
+                    (when-let [[_ d] (first (rsubseq *all-directives* <= o))] (< o (long (:end d)))))
+                (recur (inc p) r)
                 :else (recur (inc p) [(if r (first r) o) (+ o (count (tk i)))])))))))
 
 (declare specs-from lead-begin)
@@ -3099,16 +3112,35 @@
 
 (def ^:dynamic *directives* "the main file's active directives outside the conditionals: [{:off :end :form}]" nil)
 
+(defn- directives-only?
+  "True when the text from `b` to `e` is active directive lines alone, white space between them."
+  [b e]
+  (let [^String s *src* e (long e)]
+    (loop [i (long b) any? false]
+      (cond (>= i e) any?
+            (Character/isWhitespace (.charAt s (int i))) (recur (inc i) any?)
+            :else (if-let [d (get *all-directives* i)] (recur (long (:end d)) true) false)))))
+
 (defn- items-of
   "A declaration context's items: [[begin end form] ...] (an item's extent its node's; a node whose text overlaps
   the one before it and either is a text form joins it: the two written as one text)."
   [ns ctx]
   (let [ns (remove #(or (implicit? %) (and (:native? *toks*) (half-file? %)) (contains? % :TemplateInstantiationPattern) (#{"TemplateArgument" "BindingDecl"} (kind %)) (.endsWith ^String (str (kind %)) "Attr")) ns)
         raw (for [n ns
-                  :let [t0 (some-> *texts* deref) fs (vec (decl-forms n ctx)) t1 (some-> *texts* deref)]
-                  :when (seq fs)]
-              ;; a kept text's own end (its ; and what follows the declarator): the next item may not begin before it
-              [(let [[b e] (full-extent (specs-from n false)) te (texts-end fs)] (when b [b (if te (max (long e) (long te)) e)])) fs n [t0 t1]])]
+                  :let [t0 (some-> *texts* deref) fs (vec (decl-forms n ctx)) t1 (some-> *texts* deref)
+                        ;; a kept text's own end (its ; and what follows the declarator): the next item may not begin before it
+                        ext (let [[b e] (full-extent (specs-from n false)) te (texts-end fs)] (when b [b (if te (max (long e) (long te)) e)]))]
+                  :when (seq fs)
+                  ;; after-tag 263: a text of active directive lines alone (#embed lines outside any initializer, whose tokens the
+                  ;; parser declined) is no item: the directives stand in its place as the forms they are
+                  :when (not (when (and ext (= 1 (count fs)) (seq? (first fs)) (= 'cpp/text (ffirst fs)) (directives-only? (first ext) (second ext)))
+                               (when *texts* (uncount! t0 t1))
+                               true))
+                  ;; (and a text that begins with one stays a directive: it begins its own line in the print)
+                  :let [fs (if (and ext (seq? (first fs)) (= 'cpp/text (ffirst fs)) (contains? *all-directives* (long (first ext))))
+                             (assoc fs 0 (vary-meta (first fs) assoc :cpp/directive-first true))
+                             fs)]]
+              [ext fs n [t0 t1]])]
     (loop [rs (seq raw) out []]
       (if-not rs
         out
