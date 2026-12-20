@@ -350,6 +350,20 @@ writer and reader check (`write-form`, `write-flat`, `form-text-flat`, `data-of`
 above reads back equal, tree and text, within 32 s at its deepest under the bound. Attribute values remain: `#[a = #[a = 1]
 1] 1` prints as `#[a = 1] 1` at any depth, a converter bug of its own (named, not fixed here; after-tag 184): the forms
 already lack the inner attribute, `(let _ (:attr a = 1) 1)`, at the base too.
+The mutants (851, its review and fix round; a red zone turned into `do`, the read path's cases run): of 851's 38, 16 are
+caught, 13 by the stack (`print-expr`, `exterior-struct-lit?`, `trailing-brace?`, `leading-labeled-loop?`, `print-use-tree`,
+`use-tree`, `write-form`, the writer's `first-diff` and the walk in `spanned-forms` by a shape's overflow; `data-of`,
+`form-text-flat`, `decorate` and `close-last` by the 20,000-deep walks) and 3 by time (the memo off, the whole-chain splice
+back, the old `cut`), and 22 survive: 20 red zones, `fx-n` (a speed change) and a `for-written?` rewrite since removed.
+`print-meta`, `print-pat` and `print-path` are among the 20: their 128-180 s were the machine's load (about 19); unloaded,
+with each removed, generic types 4,999 read in 4.7 s, patterns 9,990 in 2.8 s and meta lists 9,990 in 4.4 s. The review's
+shapes now catch four of the 20 (`print-block`, `rewrite`, `ty-trailing-brace-mac?`, `write-flat`, each an overflow), and
+the fix round's walk catches native `first-diff`'s, a new red zone. Of the other 16, `prec-of`, `shape` and
+`leading-attrs` (through `:noparen`, once around a form), `print-ty` and `print-pat` (an arity dispatch), `print-path`,
+`print-generic-param`, `print-variant` and `print-bounds` are equivalent at the bound, as is the fix round's `meta-inner`;
+`print-generic-args`, `print-meta`, `break-line` and the walks in `full-entries` and `token-entries` are driven but not
+deep enough to overflow; `token-list` (no caller) and `leading-labeled?` (its own only caller) are dead code, their red
+zones kept.
 A macro call's arguments are parsed again by `mac-args` with a parser of their own; past the
 bound they are refused by name.
 
