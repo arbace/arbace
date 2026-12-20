@@ -1649,22 +1649,45 @@
 (defn- module-asm-symbols
   "queue 831 (K3-S5): a module's `module asm` lines when each is a symbol directive an assembler applies to the module's own
   definitions (c2r's weak and alias, KDS §4.7, through Rust's global_asm!): `.weak X` X's definition weak linkage, `.globl A`
-  with `.set A, T` an alias A of the function T (llvm/alias, lowered as C's alias attribute), A's declaration dropped; the
-  forms without the module asm. Any other line, or a symbol the module does not define, still refused (\"module asm\")"
+  (or `.weak A`) with `.set A, T` an alias A of the function T (llvm/alias, lowered as C's alias attribute; weak with `.weak`),
+  A's declaration dropped; the forms without the module asm. ELF's binding rules as LLVM's MC keeps them (queue 831's fix
+  round, L3; llvm-project 23.1.5, llvm/lib/MC/MCELFStreamer.cpp:168-177): `.globl` after `.weak` of one symbol an error
+  (\"changed binding to STB_GLOBAL\"); `.globl` or `.weak` of an internal definition, which LLVM's object would make
+  external where the C keeps it static, and `.set` of a symbol neither `.globl` nor `.weak` (a local symbol), not yet. Any
+  other line, or a symbol the module does not define, refused (\"module asm\")"
   [forms]
   (let [lines (vec (for [f forms :when (= (first f) 'llvm/module-asm)] (str/trim (str (second f)))))]
     (if (empty? lines)
       forms
-      (let [defined (into {} (for [f forms :when (#{'llvm/define 'llvm/global} (first f))] [(gname-str (second f)) (first f)]))
+      (let [defs (into {} (for [f forms :when (#{'llvm/define 'llvm/global} (first f))] [(gname-str (second f)) f]))
+            defined (into {} (for [[n f] defs] [n (first f)]))
+            internal? (fn [n] (let [f (defs n)
+                                    o (if (= 'llvm/define (first f))
+                                        (apply hash-map (drop 4 f))
+                                        (let [r (drop 3 f)] (apply hash-map (if (keyword? (first r)) r (rest r)))))]
+                                (boolean (#{:internal :private} (:linkage o)))))
             dirs (vec (for [l lines]
                         (if-let [[_ d a b] (re-matches #"\.(weak|globl|set)\s+([A-Za-z_.$][A-Za-z0-9_.$]*)(?:\s*,\s*([A-Za-z_.$][A-Za-z0-9_.$]*))?" l)]
                           [d a b]
                           (refuse :inline-asm "module asm"))))
-            weak (set (for [[d a] dirs :when (= d "weak")] (if (defined a) a (refuse :inline-asm "module asm: .weak of " a ", not defined here"))))
+            _ (doseq [[d a b] dirs] (when (or (and (= d "set") (nil? b)) (and (not= d "set") b)) (refuse :inline-asm "module asm: " d " " a)))
+            ;; each symbol's binding, the directives in order (MCSA_Weak, MCSA_Global)
+            bind (reduce (fn [m [d a]]
+                           (case d
+                             "weak" (assoc m a :weak)
+                             "globl" (if (= :weak (m a)) (refuse :inline-asm "module asm: " a " changed binding to STB_GLOBAL") (assoc m a :global))
+                             m))
+                         {} dirs)
             sets (into {} (for [[d a b] dirs :when (= d "set")]
-                            (if (= 'llvm/define (defined b)) [a b] (refuse :inline-asm "module asm: .set " a " to " b ", no function defined here"))))
-            _ (doseq [[d a b] dirs] (when (or (and (= d "set") (nil? b)) (and (not= d "set") b) (and (= d "globl") (not (sets a)) (not (defined a))))
-                                     (refuse :inline-asm "module asm: " d " " a)))]
+                            (cond (not= 'llvm/define (defined b)) (refuse :inline-asm "module asm: .set " a " to " b ", no function defined here")
+                                  (defined a) (refuse :inline-asm "module asm: .set " a ", which the module defines")
+                                  (not (bind a)) (refuse :inline-asm "module asm: .set " a " neither .globl nor .weak (a local symbol), not yet")
+                                  :else [a b])))
+            _ (doseq [[a k] bind]
+                (cond (sets a) nil
+                      (not (defined a)) (refuse :inline-asm "module asm: ." (if (= k :weak) "weak" "globl") " of " a ", not defined here")
+                      (internal? a) (refuse :inline-asm "module asm: ." (if (= k :weak) "weak" "globl") " of the internal " a ", not yet")))
+            weak (set (for [[a k] bind :when (and (= k :weak) (not (sets a)))] a))]
         (vec (concat
               (for [f forms
                     :when (not= (first f) 'llvm/module-asm)
@@ -1672,7 +1695,8 @@
                 (if (and (#{'llvm/define 'llvm/global} (first f)) (weak (gname-str (second f))))
                   (concat f [:linkage :weak])
                   f))
-              (for [[a b] (sort sets)] (list 'llvm/alias (symbol "g" a) '(fn) ['ptr (symbol "g" b)]))))))))
+              (for [[a b] (sort sets)]
+                (apply list 'llvm/alias (symbol "g" a) '(fn) ['ptr (symbol "g" b)] (when (= :weak (bind a)) [:linkage :weak])))))))))
 
 (defn lower-module
   "The C forms of a module's LLVM forms: [file-form forms]."

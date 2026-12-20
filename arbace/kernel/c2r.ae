@@ -2723,7 +2723,9 @@
       ;; a block-scope static: a static mut of the module, named by its function (§15.3), set once by its constant initializer
       (let [;; named before any function is translated (bstatic-names: 777's M4)
             s (or (get (:bsnames *p*) pv) (machine! :shape (str "the block-scope static " nm " unnamed")))]
-        (swap! (:bstatics *p*) conj {:sym s :r (rtype (:c.type a)) :t (:c.type a) :pv pv})
+        ;; (queue 831's fix round, M2: its GNU attributes, a section's or `used`'s, printed on its static as a file-scope
+        ;; object's are, with the attributes judge's facts: :attr-facts)
+        (swap! (:bstatics *p*) conj {:sym s :r (rtype (:c.type a)) :t (:c.type a) :pv pv :ga (gnu-attrs (get-in a [:c.res :m])) :cname nm})
         (swap! *f* update :names assoc pv s)
         (swap! *f* update :slocals conj pv)
         s)
@@ -3812,20 +3814,45 @@
         (:caddr x) (update x :e strip-unsafe)
         :else x))
 
+(defn- weak-sym
+  "queue 831's fix round (H1): the symbol a weak definition NAME is printed under, its C name the global_asm!'s `.weak NAME`
+  and `.set NAME, SYM` (LLVM's MC refuses `.weak NAME` before the definition's `.globl NAME`, MCELFStreamer.cpp:168-177)"
+  [nm]
+  (str "__c2r_weak_" nm))
+
+(defn- weak-printed?
+  "queue 831's fix round (H1): NAME's definition printed weak: a TU's (SHAPE set), its GNU attributes GA holding `weak`
+  (C2R_FAULT attr-weak: never)"
+  [shape ga]
+  (boolean (and shape (contains? ga "weak") (not (fault? "attr-weak")))))
+
+(defn- symbol-attr
+  "queue 831's fix round (H1): the attribute naming an external definition's symbol: #[unsafe(no_mangle)], or for a weak one
+  (weak-printed?) #[unsafe(export_name = \"__c2r_weak_NAME\")] (C2R_FAULT attr-weak-nomangle: no_mangle, 01176e23f's
+  printing, which rustc's LLVM refuses)"
+  [nm weak?]
+  (if (and weak? (not (fault? "attr-weak-nomangle")))
+    (list 'rs/attr 'unsafe 'export_name '= (weak-sym nm))
+    (list 'rs/attr 'unsafe 'no_mangle)))
+
 (defn- attr-forms
   "K3-S5 (queue 831; K3-BRIEF §4, KDS §4.6-§4.7): the Rust attributes of an item from its C declaration's GNU attributes GA
   (gnu-attrs, every declaration of the name merged), KIND :obj or :fn: `section(\"S\")` #[unsafe(link_section = \"S\")],
   `used` (an object) #[used], `noinline` #[inline(never)], `always_inline` #[inline(always)], `cold` #[cold]. `weak`, `alias`
   and `noreturn` are not attributes in Rust: global-asm-forms and translate-fn's `-> !`. Each one C2R_FAULT attr-NAME drops
   (attr-section, attr-used, attr-noinline, attr-always-inline, attr-cold), the controls'"
-  [ga kind]
-  (let [on? (fn [k] (and (contains? ga k) (not (fault? (str "attr-" (str/replace k "_" "-"))))))]
+  [ga kind & [nm]]
+  (let [;; (queue 831's fix round's mutants: attr-section-count drops the section of the items named `count` alone, M1's;
+        ;; attr-section-leak gives every unattributed item a section, C3; attr-used-keep drops #[used], the item kept, U1)
+        ga (if (and (= "count" nm) (fault? "attr-section-count")) (dissoc ga "section") ga)
+        ga (if (and (fault? "attr-section-leak") (not (contains? ga "section"))) (assoc ga "section" [".c2r.leak"]) ga)
+        on? (fn [k] (and (contains? ga k) (not (fault? (str "attr-" (str/replace k "_" "-"))))))]
     (concat
      (when (on? "section")
        (let [[sec] (get ga "section")]
          (when-not (string? sec) (machine! :shape (str "a section attribute whose argument is no string: " (pr-str (get ga "section")))))
          [(list 'rs/attr 'unsafe 'link_section '= sec)]))
-     (when (and (= :obj kind) (on? "used")) [(list 'rs/attr 'used)])
+     (when (and (= :obj kind) (on? "used") (not (fault? "attr-used-keep"))) [(list 'rs/attr 'used)])
      (when (= :fn kind)
        (concat (cond (on? "always_inline") [(list 'rs/attr 'inline 'always)]
                      (on? "noinline") [(list 'rs/attr 'inline 'never)])
@@ -3858,14 +3885,15 @@
                    (init-value t r (bare-addrs x))))
                (init-value t r nil))]
     ;; K3-S5 (queue 831): its section and `used` (attr-forms), before the item
-    (with-attrs (attr-forms (get (:gattrs *p*) nm) :obj)
+    (with-attrs (attr-forms (get (:gattrs *p*) nm) :obj nm)
     ;; a static mut when written or its address let out, or when it holds a pointer (a Rust static must be Sync)
     (if (or (contains? (:smut *p*) nm) (has-ptr? r))
       (if (contains? (:ext-vars *p*) nm)
         ;; K3-S1: a TU's external object, its C symbol, static mut (another unit may write it)
         (if (fault? "tu-nomangle")
           (list 'rs/pub 'static 'mut (get (:rname *p*) nm) (ty-form r) init)
-          (list :items (list 'rs/attr 'unsafe 'no_mangle) (list 'rs/pub 'static 'mut (get (:rname *p*) nm) (ty-form r) init)))
+          (list :items (symbol-attr nm (weak-printed? (:shape *p*) (get (:gattrs *p*) nm)))
+                (list 'rs/pub 'static 'mut (get (:rname *p*) nm) (ty-form r) init)))
         (list 'rs/static 'mut (get (:rname *p*) nm) (ty-form r) init))
       (list 'rs/static (get (:rname *p*) nm) (ty-form r) init)))))
 
@@ -4357,12 +4385,19 @@
                                   ;; (queue 831, main's note on 828's (e): an external object of a TU-shaped unit is the Rust's
                                   ;; no_mangle static since 828, the shim's extern declaration links it by symbol: no refusal)
                                   orr (first (sort (remove #(and shape (contains? ext-vars %)) (obj-refs (:op f)))))
+                                  ;; (queue 831's fix round, M6: an external object whose GNU attribute the Rust static does
+                                  ;; not carry, `aligned` the shim's declaration would promise and the definition not give)
+                                  oat (first (sort (for [o (obj-refs (:op f)) :when (and shape (contains? ext-vars o))
+                                                         a (keys (get gattrs o)) :when (not (#{"section" "used"} a))]
+                                                     [o a])))
                                   w (cond (= "main" n) "main holds it"
                                           (:variadic (:t f)) "variadic"
                                           agg "a parameter of an aggregate type by value (the route's extern ABI, 817's M6)"
                                           (contains? taken-fns n) "its address taken (a Rust pointer would name no Rust function, 817's M2)"
                                           fr (str "it names the function " fr " by address")
-                                          orr (str "it names the file-scope object " orr))]
+                                          orr (str "it names the file-scope object " orr)
+                                          oat (str "it names the external object " (first oat) ", its attribute " (second oat)
+                                                   " not carried by the Rust static"))]
                             :when w]
                         [n w]))
         [shims shim-why] (loop [c (set (remove why0 cands)) w why0]
@@ -4501,8 +4536,10 @@
                                    item (apply list (concat head [(:ps r)] tail))]
                                ;; (C2R_FAULT tu-nomangle: a TU's external items without their C symbol, 817's M4)
                                ;; K3-S5 (queue 831): its section and inline hints (attr-forms) first
-                               [n (into (vec (attr-forms (get gattrs n) :fn))
-                                        (if (or (:main r) (and ext? (not (fault? "tu-nomangle")))) [(list 'rs/attr 'unsafe 'no_mangle) item] [item]))])))
+                               [n (into (vec (attr-forms (get gattrs n) :fn n))
+                                        (if (or (:main r) (and ext? (not (fault? "tu-nomangle"))))
+                                          [(symbol-attr n (and ext? (weak-printed? shape (get gattrs n)))) item]
+                                          [item]))])))
             ;; U: census's P1, an object escaping as &raw mut; V: an unsafe fn; S: safe
             u? (fn [n] (seq (remove #{:union-object :union-value} (:p2 (crung n)))))
             rungs (into {} (for [[f r] results]
@@ -4539,7 +4576,10 @@
                                 form (bit-accessors (get @(:snames *p*) k) (:name m) b)]
                             form))
                      [])
-            bforms (vec (for [{:keys [sym r init]} @(:bstatics *p*)] (list 'rs/static 'mut sym (ty-form r) (or init (zero-form r)))))
+            bforms (vec (mapcat (fn [{:keys [sym r init ga]}]
+                                  (concat (attr-forms (if (fault? "attr-section-bs") (dissoc ga "section") ga) :obj)
+                                          [(list 'rs/static 'mut sym (ty-form r) (or init (zero-form r)))]))
+                                @(:bstatics *p*)))
             ;; the objects nested functions name (§15.3): statics of the module, zero until C initializes them
             ;; (a refused tree's none: 921017-1's VLA, 818)
             bforms (into bforms (for [[top caps] (sort-by key fcaps) :when (not (contains? (:fbad *p*) top))
@@ -4555,21 +4595,33 @@
             ;; definition `.weak NAME`, an alias's declaration `.globl NAME` and `.set NAME, TARGET`, each NAME and TARGET a
             ;; symbol the unit defines under its C name (no_mangle); one of internal linkage (a mangled Rust symbol) not yet. A
             ;; hosted program's weak definition is its symbol's only one, as one unit's: nothing to print (a TU's alone)
+            ;; queue 831's fix round (H1): LLVM's AsmPrinter emits the module asm before every definition (AsmPrinter.cpp:612-627,
+            ;; doInitialization), each definition's `.globl` after it (emitLinkage, :749-750), and MC refuses `.globl` of a symbol
+            ;; bound weak (MCELFStreamer.cpp:168-177): a weak function is defined under another symbol (weak-sym, export_name),
+            ;; NAME the global_asm!'s `.weak NAME` and `.set NAME, __c2r_weak_NAME`; a weak object not yet (rust-front's lowering
+            ;; takes an alias of a function alone); an alias of a weak function aliases its definition, as gcc's does
+            fn-alias-names (set (for [t tus [_ o] (k/all-ops [t]) :when (= "unit.declare" (oname o))
+                                      :let [e (get-in (attrs o) [:c.sub [1]])] :when (get (gnu-attrs (:m e)) "alias")]
+                                  (:name e)))
             asm-lines (try (vec (concat
-                            (for [[n r] (sort-by key printed) :when (and shape (contains? (get gattrs n) "weak") (not (fault? "attr-weak")))]
-                              (if (and (contains? ext-fns n) (not (:main r)))
-                                (str ".weak " n)
-                                (machine! :shape (str "the weak function " n " not external (its symbol mangled)"))))
-                            (for [[nm _] (sort-by key vars) :when (and shape (contains? (get gattrs nm) "weak") (not (fault? "attr-weak")))]
-                              (if (contains? ext-vars nm)
-                                (str ".weak " nm)
-                                (machine! :shape (str "the weak object " nm " not external (its symbol mangled)"))))
+                            (mapcat (fn [[n r]]
+                                      (if (and (contains? ext-fns n) (not (:main r)))
+                                        (if (fault? "attr-weak-nomangle") [(str ".weak " n)] [(str ".weak " n) (str ".set " n ", " (weak-sym n))])
+                                        (machine! :shape (str "the weak function " n " not external (its symbol mangled)"))))
+                                    (for [[n r] (sort-by key printed) :when (weak-printed? shape (get gattrs n))] [n r]))
+                            (for [[nm _] (sort-by key vars) :when (weak-printed? shape (get gattrs nm))]
+                              (machine! :shape (str "the weak object " nm ", not yet")))
+                            ;; (queue 831's fix round, M4: an alias of an object, a declaration of no function, not yet)
+                            (for [[nm ga] (sort-by key gattrs) :when (and (contains? ga "alias") (not (contains? fn-alias-names nm)))]
+                              (machine! :shape (str "the alias " nm " of the object " (first (get ga "alias")) ", not yet")))
                             ;; (a hosted program's alias no function of it calls: its one unit never names it, nothing printed)
                             (mapcat (fn [[a target]]
                                       (cond
                                         (and (not shape) (not (contains? @externs a))) nil
-                                        (or (and (contains? ext-fns target) (contains? printed target)) (contains? ext-vars target))
-                                        [(str ".globl " a) (str ".set " a ", " target)]
+                                        (and (contains? ext-fns target) (contains? printed target))
+                                        [(str ".globl " a)
+                                         (str ".set " a ", " (if (and (weak-printed? shape (get gattrs target)) (not (fault? "attr-weak-nomangle")))
+                                                               (weak-sym target) target))]
                                         :else (machine! :shape (str "the alias " a " of " target ", which the unit does not define external"))))
                                     aliases)))
                            (catch arbace.lang.ExceptionInfo e (if (:c2r/machine (ex-data e)) {:asm-why (.getMessage e)} (throw e))))
@@ -4585,7 +4637,8 @@
             ;; (C2R_FAULT tu-panic-abort: always abort)
             demo-panic-c (when (= :crate shape)
                            (cond (contains? printed "panic") (get rname "panic")
-                                 (contains? @externs "panic") (rust-name "panic")))
+                                 ;; (queue 831's fix round, L1: a declared panic a function's, never an object's)
+                                 (= :fn (get-in @externs ["panic" :t :k])) (rust-name "panic")))
             demo-panic (when-not (fault? "tu-panic-abort") demo-panic-c)
             ;; abort: the panic handler's (a module's crate has its own)
             _ (when-not (or (= :module shape) demo-panic (contains? @externs "abort"))
@@ -4629,29 +4682,45 @@
          ;; K3-S5 (queue 831): what each GNU attribute must make of the object (the attributes judge's, bin/lib/core/c2r's
          ;; c2r_attrs_bad), from the C alone, whatever the printing (a fault's): [KIND C-NAME SYM ARG], SYM `=S` a symbol S or
          ;; `~N` the Rust item N's mangled symbol (internal linkage)
+         ;; the attributes judge's facts (§15.15 D2), [KIND CNAME SYM ARG]: every printed function's section and inline hints
+         ;; and every printed object's section and `used`, attributed or not, compared as equality (queue 831's fix round,
+         ;; M3: `-` the default, no section, no hint, not used), an external definition's binding (`bind` global, `weak`),
+         ;; `noreturn`'s `-> !`, an alias's target; block-scope statics' too (M2)
          :attr-facts
+         (when (some (fn [ga] (some #(contains? ga %) ["section" "used" "weak" "alias" "noinline" "always_inline" "cold" "noreturn"]))
+                     (concat (vals gattrs) (map :ga @(:bstatics *p*))))
          (let [sym (fn [nm ext?] (str (if ext? "=" "~") (if ext? nm (str/replace (str (get rname nm nm)) #"^r#" ""))))
-               pstatics (set (when (vector? sforms) @statics))]
+               pstatics (set (when (vector? sforms) @statics))
+               hints (fn [ga] (let [hs (concat (cond (contains? ga "always_inline") ["alwaysinline"] (contains? ga "noinline") ["noinline"])
+                                               (when (contains? ga "cold") ["cold"]))]
+                                (if (seq hs) (str/join "," (sort hs)) "-")))]
            (vec (concat
-                 (for [[n r] (sort-by key printed) :let [ga (get gattrs n) ext? (or (:main r) (contains? ext-fns n)) y (sym n ext?)]
-                       f (concat (when-let [[sec] (get ga "section")] [["section" n y sec]])
-                                 (cond (contains? ga "always_inline") [["fnattr" n y "alwaysinline"]]
-                                       (contains? ga "noinline") [["fnattr" n y "noinline"]])
-                                 (when (contains? ga "cold") [["fnattr" n y "cold"]])
-                                 (when (and shape (contains? ga "weak")) [["weak" n y "-"]])
+                 (for [[n r] (sort-by key printed)
+                       :let [ga (get gattrs n) ext? (or (:main r) (contains? ext-fns n)) y (sym n ext?)
+                             ;; (the C's weak, the printing's contract: a fault dropping the route is seen)
+                             weak? (and ext? (not (:main r)) shape (contains? ga "weak"))
+                             dy (if weak? (str "=" (weak-sym n)) y)]
+                       f (concat [["section" n dy (or (first (get ga "section")) "-")]
+                                  ["fnattrs" n dy (hints ga)]]
+                                 (when ext? [(if weak? ["weak" n y "-"] ["bind" n y "global"])])
                                  (when (:noreturn r) [["noreturn" n y "-"]]))]
                    f)
                  (for [[nm _] (sort-by key vars) :let [ga (get gattrs nm)]
                        :when (or (contains? pstatics nm) (contains? ga "used"))
-                       :let [y (sym nm (contains? ext-vars nm))]
-                       f (concat (when-let [[sec] (get ga "section")] [["section" nm y sec]])
-                                 (when (contains? ga "used") [["used" nm y "-"]])
-                                 (when (and shape (contains? ga "weak")) [["weak" nm y "-"]]))]
+                       :let [ext? (contains? ext-vars nm) y (sym nm ext?)]
+                       f (concat [["section" nm y (or (first (get ga "section")) "-")]
+                                  ["used" nm y (if (contains? ga "used") "yes" "no")]]
+                                 (when ext? [["bind" nm y "global"]]))]
+                   f)
+                 (for [{:keys [sym ga cname]} @(:bstatics *p*) :let [y (str "~" (str/replace (str sym) #"^r#" ""))]
+                       f [["section" (str cname "@" sym) y (or (first (get ga "section")) "-")]
+                          ["used" (str cname "@" sym) y (if (contains? ga "used") "yes" "no")]]]
                    f)
                  (for [t tus [_ o] (k/all-ops [t]) :when (= "unit.declare" (oname o))
                        :let [e (get-in (attrs o) [:c.sub [1]]) [target] (get (gnu-attrs (:m e)) "alias")]
                        :when (and target shape (= :x (:linkage e)))]
-                   ["alias" (:name e) (str "=" (:name e)) (str "=" target)]))))
+                   ;; (C2R_FAULT attr-alias-self: the fact's target its own name, W1)
+                   ["alias" (:name e) (str "=" (:name e)) (str "=" (if (fault? "attr-alias-self") (:name e) target))])))))
          :shims shims
          ;; queue 831: the external objects the shimmed functions name, each declared extern in the shim (shim-text)
          :shim-objs (set (for [f all-fns :when (contains? shims (:name f)) o (obj-refs (:op f)) :when (contains? ext-vars o)] o))
@@ -4778,9 +4847,14 @@
         ;; functions its C shim holds, against the C unit's external definitions, by name and kind
         syms (when (:ok rk)
                (into (set (for [[a b] (partition 2 1 (:forms rk))
-                                :when (and (= a '(rs/attr unsafe no_mangle)) (seq? b) (= 'rs/pub (first b)))
+                                ;; (queue 831's fix round, H1: a weak function's export_name, its C name the asm's `.set`)
+                                :when (and (or (= a '(rs/attr unsafe no_mangle))
+                                               (and (seq? a) (= '(rs/attr unsafe export_name =) (take 4 a))))
+                                           (seq? b) (= 'rs/pub (first b)))
                                 :let [obj? (= 'static (second b))
-                                      nm (if obj? (nth b 3) (second (drop-while #(not= 'fn %) b)))]]
+                                      nm (if obj? (nth b 3) (second (drop-while #(not= 'fn %) b)))]
+                                :when (or (= a '(rs/attr unsafe no_mangle))
+                                          (= (nth a 4) (weak-sym (str/replace (str nm) #"^r#" ""))))]
                             [(if obj? :obj :fn) (str/replace (str nm) #"^r#" "")]))
                      (for [[n w] (:shims rk) :when (= n w)] [:fn n])))
         want (let [{:keys [fns vars]} (units-of tu-unit)]

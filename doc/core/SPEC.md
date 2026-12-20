@@ -2832,9 +2832,12 @@ attribute, and `export_name` kept the mangled symbol (828's review, L4).
    program (one unit) prints no `.weak` (its weak definition is its symbol's only one) and no alias that none of its
    functions calls. Options: (a) this; (b) `#[linkage = "weak"]` (unstable, feature `linkage`; the kernel's Rust does not use
    it); (c) an alias as a Rust function calling its target (another address and another symbol: code comparing the two
-   addresses, or a table of them, sees two). *Recommended and taken: (a)*, KDS §4.7's.
+   addresses, or a table of them, sees two). *Recommended and taken: (a)*, KDS §4.7's. **Changed by 831's fix round (H1),
+   item 11:** `.weak NAME` before a no_mangle definition of NAME is an error in rustc's LLVM, so a weak function is now
+   defined under `__c2r_weak_NAME` and NAME is `.weak NAME` with `.set NAME, __c2r_weak_NAME`.
 3. **831-D2, the attributes judge.** One run cannot see a section or a binding, so a judge reads what the link would: c2r
-   writes each attribute's fact from the C alone (pN/attrs.tsv: section, used, weak, alias, fnattr, noreturn; what the
+   writes each attribute's fact from the C alone (pN/attrs.tsv: section, used, weak, alias, fnattr, noreturn, and since
+   the fix round (item 11) bind and fnattrs, for unattributed items too; what the
    printing did not matter, so a fault dropping one is seen), and bin/lib/core/c2r's `c2r_attrs_bad` checks them after a run
    that passes or is classed: the object's facts in a skeleton of rust-front's module (`c2r_attrs_skeleton`: each definition
    a label of one byte in its section, `.globl` or `.weak` by its linkage, an alias `.set`, the module's `module asm` lines
@@ -2845,8 +2848,8 @@ attribute, and `export_name` kept the mangled symbol (828's review, L4).
    generator to x86 machine code; large); (c) the printed text alone (cannot see codegen: rust-front's faults would pass).
    *Recommended and taken: (a)*; the main host owes the oracle's view (item 10).
 4. **831-D3, `global_asm!` in rust-front.** The expander leaves no item for it (rustc's `ItemKind::GlobalAsm`, which the
-   MIR does not hold); mono reads the root file's `global_asm!` string templates in order (`:global-asm`: operands, `sym`
-   and `const`, and a call a macro writes are not read), build-run passes them (`mir/module-asm`) and codegen writes them
+   MIR does not hold); mono reads the root file's `global_asm!` string templates in order (`:global-asm`; since the fix
+   round (M5) as tokens, item 11), build-run passes them (`mir/module-asm`) and codegen writes them
    as `module asm` (rustc_codegen_ssa's codegen_global_asm). ci's lowering (arbace.cpp.lower's `module-asm-symbols`)
    applies the symbol directives an assembler would: `.weak X` X's definition weak, `.globl A` with `.set A, T` an alias of
    the function T (an `llvm/alias`, lowered to C's alias attribute); any other line is refused as before ("module asm").
@@ -2859,7 +2862,11 @@ attribute, and `export_name` kept the mangled symbol (828's review, L4).
    (rustc's symbol_name; 828's review L4). Not as rustc: no `noreturn` on a `-> !` definition, `inlinehint` for `#[inline]`
    never emitted (rustc's at opt-level 0 too), and a `#[used]` static stays external as 828-D3 made it (rustc: reachable,
    hidden visibility). Options: (a) this; (b) also the attributes rustc derives (noreturn, inlinehint, nounwind; codegen's
-   comparisons with rustc's IR drop attributes today). *Recommended and taken: (a).*
+   comparisons with rustc's IR drop attributes today). *Recommended and taken: (a).* Since the fix round: a `#[used]`
+   static is in the module's `@llvm.used` (rustc's USED_LINKER, rustc_codegen_llvm's add_used_global; M3), and from edition
+   2024 `no_mangle`, `export_name` and `link_section` without `unsafe(...)` are refused as rustc refuses them (L6; rustc's
+   rustc_attr_parsing/src/attributes/link_attrs.rs:497-499, `unsafe_since: Some(Edition2024)`): expand's "unsafe attribute
+   used without unsafe".
 6. **831-D5, the unit as its own crate.** A pair's `pN.tu.rs` (`:tu-forms`, K3-S1's "the TU as the kernel's crate holds
    it") is now a crate, not a module: a library `#![no_std]`, the TU's items at its root with the kernel profile of c2r_rt,
    no panic handler (KDS §6.1: one hand-written demo object holds it for every TU). The judge's crate (the harness's root
@@ -2867,15 +2874,21 @@ attribute, and `export_name` kept the mangled symbol (828's review, L4).
    harness's stand-in or declared), the handler is the demo's, `panic(b"c2r: a Rust panic\0".as_ptr() as *const _)`; else
    musl's abort as before. Options: (a) this; (b) each TU's crate its own handler (one crate links, two do not: rustc's
    duplicate lang item, and vmlinux would hold several); (c) the handler in the TU crate behind a cfg. *Recommended and
-   taken: (a).* The handler judge: a crate with the demo's handler (pN/handler.txt, its argument) whose Rust run aborts
-   (status 134) without that text in its standard error (c2r_run_keep keeps it now) is `run=handler`. Fixture
+   taken: (a).* The handler judge (since the fix round, after-tag 128, `c2r_handler_bad`): a crate with the demo's handler
+   (pN/handler.txt, its argument, which the stand-in writes to its standard error) whose Rust run ends abnormally, by a
+   signal's status (128 and above, a timeout) or by a status ci's run does not have, holds that text in its standard error
+   (c2r_run_keep keeps it), else `run=handler`: whatever the status, not 134 alone (a handler exiting 1 is caught). The
+   handler is chosen only for a function named panic (L1: an object `panic` leaves musl's abort). Its limit (L2): a harness
+   that aborts by itself, both runs 134 and no panic, is taken for a handler not reached (no such harness in the sample). Fixture
    c2r-tu-panic.c with its harness's stand-in writing its argument to standard error: ci's run aborts in the TU, the Rust's
    in the stand-in, both alike (c2r-both-fault); 828's handler (musl's abort, what the control tu-panic-abort prints)
    never reaches the stand-in, the run's status the same.
 7. **831-D6, a noreturn function that may return.** Options: (a) printed without `-> !` and no fact (the corpus's programs
    whose noreturn function c2r cannot prove diverging stay translated); (b) not yet, the function's cause (stricter, but a
    hosted program's run would no longer judge it); (c) `-> !` with an `unreachable_unchecked()` at the end (C's undefined
-   behavior made Rust's). *Recommended and taken: (a).*
+   behavior made Rust's). *Recommended and taken: (a).* The same holds for a noreturn function that is not void
+   (`__attribute__((noreturn)) int f(void)`; gcc warns): no `-> !` and no fact, a Rust function returning its type (the
+   review's L4).
 8. **831-D7, a shim naming an external object** (K3-S6, main's note on 828's (e)). A function held in C (an asm statement
    that runs an instruction) was refused when it named any file-scope object ("it names the file-scope object X"). Since
    828 a TU-shaped unit's external object is the Rust's `#[unsafe(no_mangle)] pub static mut`, so the shim declares it
@@ -2891,7 +2904,75 @@ attribute, and `export_name` kept the mangled symbol (828's review, L4).
    run: the harness's hook_alias defined nowhere, cirun's "undefined function hook_alias"), rf-section and rf-fn-attrs
    (rust-front's codegen, the attributes judge), rf-module-asm (rust-front's, the run likewise), tu-panic-abort (the handler
    judge).
-10. **Owed by the main host (the oracle tier).** rustc at the pinned toolchain on c2r-attrs.c's printed Rust (pN.rs and
-   pN.tu.rs, `--emit obj`, edition 2024) and on c2r-tu-panic.c's, then `readelf -sS` and `nm` on the objects: the sections
-   (.init.text, .init.data, .initcall6.init), keep_me and tu_initcall kept, hook STB_WEAK, hook_alias at hook's value, against
-   the attributes judge's skeleton; and rustc's IR for the function attributes.
+10. **Owed by the main host (the oracle tier), as commands.** From the checkout's root, after GT7, with c2r-sample's work of the
+   fixtures (`bin/core-kernel c2r-sample --only L`, L listing c2r-attrs.c, c2r-tu-panic.c, c2r-tu-shim-obj.c and
+   c2r-tu-once.c), each fixture's id `N=$(awk -F'\t' -v f=test/core/kernel/c2r-attrs.c '$1 == f {print $2}' $cw/c2r.tsv)`:
+
+   ```
+   root=$PWD; . bin/lib/tmpdir.bash; . bin/lib/repr-rust/rustc-pin.bash; rustc_pin_path   # exports ARBACE_RUSTC
+   $ARBACE_RUSTC -vV          # expected: release 1.99.1 and its "LLVM version:" line, to be recorded as the pin's LLVM
+   cw=$root/.tmp/core-kernel/c2r; o=$root/.tmp/c2r-owed; mkdir -p $o
+   F="--edition 2024 -Copt-level=0 -Ccodegen-units=1 -Cpanic=abort"
+   # (a) the unit as its own crate (D5), then the judge's crate beside it
+   $ARBACE_RUSTC $F --crate-type lib --crate-name tu --emit obj,llvm-ir,link -o $o/libtu.rlib $cw/rs/$N.tu.rs
+   readelf -sSW $o/tu.o        # expected: .init.text, .init.data, .initcall6.init; tu_initcall and keep_me present;
+                               # hook STB_WEAK at __c2r_weak_hook's value; hook_alias STB_GLOBAL at the same value;
+                               # keep_me's and tu_initcall's sections SHF_GNU_RETAIN ("R", #[used]: llvm.used)
+   grep -E '^define .*@(slow_add|rare|_R.*quick|init_fn)\(' $o/tu.ll   # expected: noinline, cold, alwaysinline, section
+   $ARBACE_RUSTC $F --crate-type bin --extern tu=$o/libtu.rlib --emit obj,llvm-ir -o $o/$N.o $cw/rs/$N.rs
+   # (b) H1: 01176e23f's printing (git show 01176e23f's c2r, its pN.rs: `#[unsafe(no_mangle)] pub fn hook` and
+   # global_asm!(".weak hook")): expected an error naming "hook changed binding to STB_GLOBAL" (MCELFStreamer.cpp:168-177);
+   # this tree's printing (export_name __c2r_weak_hook, `.weak hook`, `.set hook, __c2r_weak_hook`): accepted, (a)'s readelf
+   # (c) the shim's object (K3-S6, D7): the C shim compiled and linked with the Rust object, one tu_scale
+   gcc -c -O0 -o $o/shim.tu.o $cw/$N/shim.tu.c && readelf -sW $o/shim.tu.o | grep tu_scale   # expected: UND (extern)
+   # (d) export_name's ui tests, the rows that may move (rust-front-essential, rsi-check):
+   #   tests/ui/attributes/mixed_export_name_and_no_mangle.rs and mixed_export_name_and_no_mangle-2.rs
+   ```
+
+   And the review's: `rustc --edition 2024 --crate-type lib -Copt-level=0 -Ccodegen-units=1 --emit obj,llvm-ir pN.tu.rs`,
+   then `readelf -sSW pN.tu.o`, for each TU fixture (c2r-tu-once.c's two flags in .data.once, local, each its own).
+11. **831's fix round.** The review (ready with fixes, one High) moved no recorded row; each finding has a control that
+   fails at 01176e23f and a mutant that is caught (c2r_faults; c2r_attrs_controls and c2r_handler_controls' planted runs).
+   - **H1, the weak route.** LLVM's AsmPrinter (llvm-project 23.1.5, llvm/lib/CodeGen/AsmPrinter/AsmPrinter.cpp) emits the
+     module asm first (doInitialization, :529, the module's inline asm :612-627), then each function (emitFunctionHeader
+     :1016 calls emitLinkage :1041), then the global variables (doFinalization :2912-2914, emitGlobalVariable then
+     emitLinkage); emitLinkage gives an external symbol MCSA_Global (:749-750), and MCELFStreamer (llvm/lib/MC/
+     MCELFStreamer.cpp:168-177) refuses MCSA_Global on a symbol whose binding is set and not STB_GLOBAL ("NAME changed
+     binding to STB_GLOBAL", .local included). So item 2's `.weak hook` before a no_mangle `hook` is refused by rustc's LLVM.
+     The skeleton now has LLVM's order (asm, functions, globals, aliases); Arbace's assembler refuses `.globl` of a symbol
+     bound weak or local, as MC does (arbace/asm/obj.ae; test/asm/obj-err/weak-globl.s and local-globl.s, their
+     diagnostics hand-derived); a weak function is defined under `__c2r_weak_NAME` (`#[unsafe(export_name = ...)]`) and
+     NAME is `.weak NAME` with `.set NAME, __c2r_weak_NAME`; an alias of a weak function `.set`s to its definition, as gcc's
+     alias of a weak function binds to that definition. A call inside the unit names the Rust function, so it binds to the
+     unit's own definition even when another unit's strong one overrides NAME (gcc calls through the symbol); routing those
+     calls through NAME is proposed. A weak object is not yet (ci's lowering takes an alias of a function alone). Control
+     attr-weak-nomangle (01176e23f's printing: the skeleton not assembled). ci's lowering (module-asm-symbols) follows ELF's
+     rules (L3): `.globl` after `.weak` refused, `.globl` or `.weak` of an internal definition not yet, `.set` of a symbol
+     neither `.globl` nor `.weak` (a local symbol) not yet, `.weak A` with `.set A, T` a weak alias.
+   - **M1, after-tag 127: a symbol by its path.** A fact `~P` is the Rust item whose v0 symbol's path (c2r_v0_path: the
+     crate's name and each nested identifier) is the program's crate's `N::P`; exactly one row, else "ambiguous" or "no
+     symbol". Fixtures c2r-attrs-sfx.c, c2r-attrs-sfx2.c, c2r-tu-attrs-sfx.c (the review's hb.c, hb2.c, tb2.c); control
+     attr-section-count (count's section dropped beside xyzw5count's); planted: count beside xyzw5count and a5count,
+     tu::count beside tu::zz2tu5count, two symbols of one path.
+   - **After-tag 128: the judges after the run** (`c2r_post_judges`): the link, handler and attributes judges each run
+     whatever the run's verdict and the others'; a run that passes takes the first failing judge's word, any other keeps
+     its own, and the detail names every finding. The handler judge as item 6 says. Planted: a handler exiting 1 (caught,
+     though the run differs), a run failing the link and the handler judges (both named), a harness's own abort (passes).
+   - **M2: a block-scope static's attributes** are printed on its module static as a file-scope object's (section, `used`),
+     with facts. Fixture c2r-tu-once.c (a do-once flag in .data.once at two call sites; the shape's source linux-7.3.8,
+     include/linux/once_lite.h, written fresh); control attr-section-bs.
+   - **M3: facts for every item of an attributed unit**, compared as equality: each printed function's section (`-` a
+     default) and inline hints (`fnattrs`, a set), each printed object's section and `used` (yes or no: @llvm.used), each
+     external definition's binding (`bind global`, or `weak`). A unit with no judged attribute writes no facts (its
+     skeleton not assembled: the sample's time). Controls attr-section-leak (C3), rf-noinline-all (C2), attr-used-keep
+     (U1), rf-used; planted: an alias's target by value (J1), its own target refused (W1, and control attr-alias-self), an
+     external definition global (J2), the noreturn function's own `-> !` (N1). `-> !` stays judged from the printed text:
+     rust-front's module carries no `noreturn` attribute (rustc's does); judging it from the module is proposed with it.
+   - **M4: an alias of an object** is not yet, by name ("the alias A of the object T, not yet"; c2r-tu-alias-obj.c), never
+     left undefined.
+   - **M5: global_asm! read as tokens** (mono's rs-tokens and global-asm-lines): comments dropped, strings cooked or raw,
+     the forms `()`, `[]`, `{}`; refused by name: a call inside macro_rules!, a call under an attribute (#[cfg] not
+     evaluated), an operand (`sym`, `const`), options(..), a placeholder. HIR's GlobalAsm stays after-tag 129 (b).
+   - **M6: a shim's object with an attribute the Rust static does not carry** (`aligned`): the shim refused by name
+     (c2r-tu-shim-aligned.c). Carrying the alignment (`#[repr(align)]` on a wrapper) is proposed.
+   - **L1, L4, L5, L6** as items 6, 7, the gate's MEASURED line and item 5 say.

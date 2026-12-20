@@ -35,7 +35,10 @@
 # c2r-complex.c, c2r-va-pointer.c and c2r-classify.c, c2r-ldouble-refusals.c, c2r-va-refusals.c and c2r-vla-refusals.c (refused c2r-wide,
 # c2r-va and c2r-vla, each reason named), 828's c2r-tu-addr.c, c2r-tu-hidden.c and c2r-tu-listhead.c (each with its .main.c, linked
 # by symbol: statics across units, after-tags 51 and 52) and its fix round's c2r-tu-fnptr.c and c2r-tu-samename.c, 831's c2r-attrs.c, c2r-tu-panic.c and c2r-tu-shim-obj.c (K3-S5's attributes, the demo's panic handler, a shim
-# naming an external object; each with its .main.c) (by path), then CR4b's sample test/core/kernel/cgo-sample.txt
+# naming an external object; each with its .main.c), its fix round's c2r-attrs-sfx.c, c2r-attrs-sfx2.c and c2r-tu-attrs-sfx.c
+# (a symbol by its path, M1), c2r-tu-once.c (a block-scope static's section, M2), c2r-tu-alias-obj.c (refused: an object's
+# alias, M4), c2r-tu-shim-aligned.c (refused: a shim's aligned object, M6) and c2r-tu-panic-obj.c (an object named panic, L1)
+# (by path), then CR4b's sample test/core/kernel/cgo-sample.txt
 # (ids and paths, as cgo-sample takes them). --only LIST: a file of ids or checkout paths instead. A row a program:
 #   ID  S=N V=N of TOTAL (the functions main reaches printed safe, printed as unsafe fn: V and U)  unsafe=U (unsafe blocks in the
 #   functions)  raw=R (raw-pointer types in the functions and statics)  det=same|differs  rt=same|differs|error
@@ -216,7 +219,12 @@ c2r_link_bad() {
 # as assembly for Arbace's assembler: each definition (`define`, `@NAME = ... global|constant`, `@NAME = alias`) a label of
 # one byte in its section (`section "S"`, else .text or .data), `.globl` unless internal or private, `.weak` when weak, an
 # alias `.set` to its aliasee, and the module's `module asm` lines as they are (an assembler's input, as LLVM's object
-# streamer takes them). No instruction of a body: the symbols, their sections and bindings are the judged facts
+# streamer takes them). No instruction of a body: the symbols, their sections and bindings are the judged facts. LLVM's
+# order (queue 831's fix round, H1; llvm-project 23.1.5, llvm/lib/CodeGen/AsmPrinter/AsmPrinter.cpp): the module asm first
+# (doInitialization, :612-627), then the functions (emitFunctionHeader's emitLinkage, :1016 and :1041), then the global
+# variables (doFinalization, :2912-2914), then the aliases; emitLinkage gives an external symbol `.globl` (:749-750), which
+# MC refuses on a symbol the module asm bound weak (MCELFStreamer.cpp:168-177; Arbace's assembler as well). LLVM's own
+# globals (`@llvm.used`) are no symbol
 c2r_attrs_skeleton() {
   awk '
     function unq(s) { gsub(/\\22/, "\"", s); gsub(/\\5C/, "\\", s); return s }
@@ -231,29 +239,60 @@ c2r_attrs_skeleton() {
       if (!match($0, /@("[^"]+"|[A-Za-z0-9_.$]+)\(/)) next
       n = nm(substr($0, RSTART, RLENGTH - 1)); head = substr($0, 1, RSTART - 1)
       sec = ".text"; if (match($0, /\) [^{]*section "[^"]+"/)) { t = substr($0, RSTART, RLENGTH); sub(/.*section "/, "", t); sub(/"$/, "", t); sec = t }
-      printf "\t.section\t%s,\"ax\",@progbits\n%s%s:\n\tret\n", sec, bind(head, n), n; next }
+      fns = fns sprintf("\t.section\t%s,\"ax\",@progbits\n%s%s:\n\tret\n", sec, bind(head, n), n); next }
     /^@[^ ]+ = .*alias / {
       n = nm($1); t = $0; sub(/.*, ptr /, "", t); sub(/[ ,].*/, "", t)
-      printf "%s\t.set\t%s, %s\n", bind($0, n), n, nm(t); next }
+      als = als sprintf("%s\t.set\t%s, %s\n", bind($0, n), n, nm(t)); next }
     /^@[^ ]+ = / {
       if ($0 ~ / = (dso_local )?external / || $0 ~ / = extern_weak /) next
+      if (nm($1) ~ /^llvm\./) next
       if (!match($0, / (global|constant) /)) next
       n = nm($1); head = substr($0, 1, RSTART)
       sec = (head ~ /unnamed_addr/ || $0 ~ / constant /) ? ".rodata" : ".data"
       if (match($0, /, section "[^"]+"/)) { t = substr($0, RSTART, RLENGTH); sub(/.*section "/, "", t); sub(/"$/, "", t); sec = t }
-      printf "\t.section\t%s,\"aw\",@progbits\n%s%s:\n\t.byte\t0\n", sec, bind(head, n), n; next }
-    END { printf "%s", asm }' "$1"
+      gvs = gvs sprintf("\t.section\t%s,\"aw\",@progbits\n%s%s:\n\t.byte\t0\n", sec, bind(head, n), n); next }
+    END { printf "%s%s%s%s", asm, fns, gvs, als }' "$1"
+}
+
+# c2r_v0_path: each line's first field and, after a tab, its Rust v0 symbol's path (queue 831's fix round, M1, after-tag 127):
+# `_R` [N<ns>]... C [s<disambiguator>_] <identifier>..., the crate's name and each nested identifier joined `::`
+# (`_RNvNtCs.._3p512tu5count` p51::tu::count); a symbol of another shape (an impl's M, a generic's I, a backref, a punycode
+# identifier) or no `_R`, `-`
+c2r_v0_path() {
+  awk -F'\t' -v OFS='\t' '
+    function dm(s,   i, depth, k, len, id, path, c) {
+      if (substr(s, 1, 2) != "_R") return "-"
+      i = 3; depth = 0
+      while (substr(s, i, 1) == "N") { depth++; i += 2 }
+      if (substr(s, i, 1) != "C") return "-"
+      i++
+      for (k = 0; k <= depth; k++) {
+        if (substr(s, i, 1) == "s") { while (i <= length(s) && substr(s, i, 1) != "_") i++; i++ }
+        if (substr(s, i, 1) !~ /[0-9]/) return "-"
+        len = 0; while ((c = substr(s, i, 1)) ~ /[0-9]/) { len = len * 10 + c; i++ }
+        if (substr(s, i, 1) == "_") i++
+        id = substr(s, i, len); i += len
+        if (length(id) != len) return "-"
+        path = (k == 0) ? id : path "::" id
+      }
+      return path
+    }
+    { print $0, dm($1) }'
 }
 
 # c2r_attrs_bad CW N: the attributes judge (queue 831, K3-S5; SPEC §15.15): each fact of CW/N/attrs.tsv (c2r's, from the C's
 # GNU attributes, translate-program's :attr-facts) met by the program's object (c2r_attrs_skeleton of rust-front's module,
-# assembled by Arbace's assembler, read back by arbace.asm.elf; no host tool) and module: `section` the symbol's section,
-# `used` the symbol present, `weak` its binding STB_WEAK, `alias A T` A global at T's section and value, `fnattr` the
-# definition's LLVM attribute (noinline, alwaysinline, cold: rustc's from_fn_attrs; no object carries them), `noreturn` the
-# printed function's `-> !`. A fact's symbol `=S` is S, `~N` a Rust item's mangled symbol (`<len>N` its last identifier,
-# `~tu::N` the TU module's). Prints the facts not met, `; `-separated, nothing when every one is (or no attrs.tsv)
+# assembled by Arbace's assembler, read back by arbace.asm.elf; no host tool) and module: `section` the symbol's section (`-`
+# a default one: .text, .data, .rodata, .bss), `used` (yes, no) the symbol in the module's @llvm.used or @llvm.compiler.used
+# or not (rustc's #[used]), `weak` its binding STB_WEAK, `bind global` STB_GLOBAL, `alias A T` A global at T's section and
+# value (T never A itself), `fnattrs` the definition's LLVM attributes among noinline, alwaysinline and cold, the set equal
+# (`-` none; rustc's from_fn_attrs; no object carries them), `noreturn` the printed function's own `-> !` (rust-front's
+# module carries no noreturn attribute). A fact's symbol `=S` is S, `~P` the Rust item whose v0 symbol's path is the crate's
+# N::P (c2r_v0_path; `~tu::P` the TU module's): exactly one row, else "no symbol" or "ambiguous" (queue 831's fix round, M1);
+# an unattributed fact's (`-`, `no`) symbol absent passes, the item not in the module.
+# Prints the facts not met, `; `-separated, nothing when every one is (or no attrs.tsv)
 c2r_attrs_bad() {
-  local cw=$1 n=$2 bw=$1/judge f ll rs d k cn y a s bad=() row tr ta
+  local cw=$1 n=$2 bw=$1/judge f ll rs d k cn y a s bad=() row tr ta got used
   f=$cw/$n/attrs.tsv ll=$bw/$n/$n.ours.ll rs=$cw/rs/$n.rs d=$bw/$n/obj
   [ -s "$f" ] || return 0
   [ -f "$ll" ] || { echo "no module"; return 0; }
@@ -263,36 +302,86 @@ c2r_attrs_bad() {
     echo "the skeleton not assembled: $(grep -v '^Reflection warning' "$d/object.log" | head -1 | cut -c1-160)"; return 0
   fi
   (cd "$root" && "$root/bin/repr-asm" object-dump "$d/skel.o") 2> "$d/dump.log" | sed -n 's/^symbols \[//p' | sed 's/\]$//' |
-    awk '{ n = $1; gsub(/"/, "", n); s = $5; gsub(/"/, "", s); print n "\t" $2 "\t" s "\t" $6 }' > "$d/syms.tsv"
-  # a fact's symbol's row of syms.tsv (NAME BIND SECTION VALUE)
+    awk '{ n = $1; gsub(/"/, "", n); s = $5; gsub(/"/, "", s); print n "\t" $2 "\t" s "\t" $6 }' | c2r_v0_path > "$d/syms.tsv"
+  # the module's used symbols (@llvm.used, @llvm.compiler.used: rustc's #[used])
+  grep -E '^@llvm\.(compiler\.)?used = ' "$ll" | grep -oE 'ptr @("[^"]+"|[A-Za-z0-9_.$]+)' | sed 's/^ptr @//; s/"//g' > "$d/used.txt"
+  # a fact's symbol's row of syms.tsv (NAME BIND SECTION VALUE PATH): exactly one, else "ambiguous" (its rows) or nothing
   c2r_attrs_sym() {
-    local y=$1 id pre
+    local y=$1 rows
     case $y in
-      =*) awk -F'\t' -v s="${y#=}" '$1 == s' "$d/syms.tsv" | head -1 ;;
-      "~tu::"*) id=${y#\~tu::}; awk -F'\t' -v x="2tu${#id}$id" -v u="2tu${#id}_$id" '$1 ~ /^_R/ && (substr($1, length($1) - length(x) + 1) == x || substr($1, length($1) - length(u) + 1) == u)' "$d/syms.tsv" | head -1 ;;
-      "~"*) id=${y#\~}; awk -F'\t' -v x="${#id}$id" -v u="${#id}_$id" -v t="2tu${#id}$id" '$1 ~ /^_R/ && (substr($1, length($1) - length(x) + 1) == x || substr($1, length($1) - length(u) + 1) == u) && substr($1, length($1) - length(t) + 1) != t' "$d/syms.tsv" | head -1 ;;
+      =*) rows=$(awk -F'\t' -v s="${y#=}" '$1 == s' "$d/syms.tsv") ;;
+      "~"*) rows=$(awk -F'\t' -v p="$n::${y#\~}" '$5 == p' "$d/syms.tsv") ;;
     esac
+    if [ "$(grep -c . <<< "$rows")" -gt 1 ]; then echo "ambiguous: $(cut -f1 <<< "$rows" | paste -sd' ' -)"; else printf '%s' "$rows"; fi
   }
   while IFS=$'\t' read -r k cn y a; do
     row=$(c2r_attrs_sym "$y")
+    case $row in ambiguous:*) bad+=("$k $cn: $row"); continue ;; esac
+    # (an unattributed item rust-front's module does not define, unreachable from its roots: nothing to judge)
+    [ -z "$row" ] && case $k:$a in section:-|used:no|fnattrs:-) continue ;; esac
     case $k in
-      section) if [ -z "$row" ]; then bad+=("section $cn: no symbol"); elif [ "$(cut -f3 <<< "$row")" != "$a" ]; then bad+=("section $cn: in $(cut -f3 <<< "$row"), not $a"); fi ;;
-      used) [ -n "$row" ] || bad+=("used $cn: no symbol") ;;
+      section) if [ -z "$row" ]; then bad+=("section $cn: no symbol")
+               elif [ "$a" = - ]; then case $(cut -f3 <<< "$row") in .text|.data|.rodata|.bss) ;; *) bad+=("section $cn: in $(cut -f3 <<< "$row"), not a default section") ;; esac
+               elif [ "$(cut -f3 <<< "$row")" != "$a" ]; then bad+=("section $cn: in $(cut -f3 <<< "$row"), not $a"); fi ;;
+      used) if [ -z "$row" ]; then bad+=("used $cn: no symbol")
+            else used=no; grep -qxF -- "$(cut -f1 <<< "$row")" "$d/used.txt" && used=yes
+                 [ "$used" = "$a" ] || bad+=("used $cn: $( [ $used = yes ] && echo in || echo not in) @llvm.used, not $( [ "$a" = yes ] && echo in || echo out)"); fi ;;
       weak) if [ -z "$row" ]; then bad+=("weak $cn: no symbol"); elif [ "$(cut -f2 <<< "$row")" != 2 ]; then bad+=("weak $cn: binding $(cut -f2 <<< "$row"), not STB_WEAK"); fi ;;
+      bind) if [ -z "$row" ]; then bad+=("bind $cn: no symbol"); elif [ "$(cut -f2 <<< "$row")" != 1 ]; then bad+=("bind $cn: binding $(cut -f2 <<< "$row"), not STB_GLOBAL"); fi ;;
       alias) tr=$(c2r_attrs_sym "$a")
-             if [ -z "$row" ]; then bad+=("alias $cn: no symbol")
-             elif [ -z "$tr" ]; then bad+=("alias $cn: no target ${a#=}")
+             if [ "$a" = "$y" ]; then bad+=("alias $cn: its own target")
+             elif [ -z "$row" ]; then bad+=("alias $cn: no symbol")
+             elif [ -z "$tr" ] || [[ $tr == ambiguous:* ]]; then bad+=("alias $cn: no target ${a#=}${tr:+ ($tr)}")
              elif [ "$(cut -f2 <<< "$row")" != 1 ] || [ "$(cut -f3,4 <<< "$row")" != "$(cut -f3,4 <<< "$tr")" ]; then
                bad+=("alias $cn: binding $(cut -f2 <<< "$row") at $(cut -f3,4 <<< "$row" | tr '\t' +), not global at ${a#=}'s $(cut -f3,4 <<< "$tr" | tr '\t' +)"); fi ;;
-      fnattr) s=$(c2r_attrs_sym "$y" | cut -f1)
-              if [ -z "$s" ]; then bad+=("$a $cn: no symbol")
-              elif ! grep -E "^define [^@]*@(\"$s\"|$s)\(" "$ll" | head -1 | grep -qE "\) ([^{]* )?$a( |\$)"; then bad+=("$a $cn: not on its definition"); fi ;;
+      fnattrs) s=$(cut -f1 <<< "$row")
+               if [ -z "$s" ]; then bad+=("fnattrs $cn: no symbol")
+               else got=$(grep -m1 -E "^define [^@]*@(\"$s\"|$s)\(" "$ll" | sed -E 's/ \{$//; s/.*\)//' | tr ' ' '\n' | grep -xE 'noinline|alwaysinline|cold' | sort | paste -sd, -)
+                    [ "${got:--}" = "$a" ] || bad+=("fnattrs $cn: ${got:--} on its definition, not $a"); fi ;;
       noreturn) ta=${y#=}; ta=${ta#\~}; ta=${ta#tu::}
                 grep -qE "fn (r#)?$ta\(.*\) -> ! \{\$" "$rs" || bad+=("noreturn $cn: no \`-> !\`") ;;
+      *) bad+=("$k $cn: no such fact") ;;
     esac
   done < "$f"
   [ ${#bad[@]} -eq 0 ] && return 0
   local out=${bad[0]} x; for x in "${bad[@]:1}"; do out+="; $x"; done; echo "$out"
+}
+
+# c2r_handler_bad CW N: the handler judge (queue 831, K3-S5; its fix round, after-tag 128): a TU-shaped crate whose panic
+# handler is the demo's (it calls panic() with CW/N/handler.txt's line, which the harness's stand-in writes to its standard
+# error, the stand-in's own channel, and aborts): a Rust run that ends abnormally, by a signal's status (128 and above, a
+# timeout) or by a status ci's run does not have, holds the line in its standard error (a Rust panic reaches the stand-in;
+# whatever the status, not 134 alone: a handler that exits 1, or aborts another way, is caught). Prints the failure, else
+# nothing. Its limit (L2): a harness that aborts by itself, both runs 134 and no panic, is taken for a handler not reached
+c2r_handler_bad() {
+  local f=$1/$2/handler.txt bw=$1/judge/$2 m st cs
+  [ -s "$f" ] || return 0
+  m=$(head -1 "$f"); st=$(cut -f4 "$bw/verdict"); cs=$(cut -f8 "$bw/verdict" | cut -d' ' -f1)
+  [ "$st" = 0 ] && return 0
+  [[ $st =~ ^[0-9]+$ ]] && [ "$st" -lt 128 ] && [ "$st" = "$cs" ] && return 0
+  grep -qF -- "$m" "$bw/rust.out.err" 2>/dev/null ||
+    echo "the Rust run ended abnormally (status $st, ci $cs), its standard error without \"$m\""
+}
+
+# c2r_post_judges CW N: N's verdict line from its run's (CW/judge/N/verdict) and the judges after it (queue 831's fix round,
+# after-tag 128): the link judge (c2r_link_bad), the handler judge (c2r_handler_bad) and the attributes judge (c2r_attrs_bad),
+# each run whatever the others say. A run that passes (equal, both-fault, address) takes the first failing judge's word
+# (link, handler, attrs); any other keeps its own; the detail names every failing judge's finding, none hidden
+c2r_post_judges() {
+  local cw=$1 n=$2 bw=$1/judge v lk hd at w= d=
+  v=$(cut -f2 "$bw/$n/verdict")
+  lk=$(c2r_link_bad "$cw/rs/$n.rs" "$bw/$n/$n.ours.ll")
+  hd=$(c2r_handler_bad "$cw" "$n")
+  at=$(c2r_attrs_bad "$cw" "$n")
+  [ -n "$lk" ] && { w=${w:-link}; d+="; the link judge: $lk"; }
+  [ -n "$hd" ] && { w=${w:-handler}; d+="; the handler judge: $hd"; }
+  [ -n "$at" ] && { w=${w:-attrs}; d+="; the attributes judge: $at"; }
+  if [ -z "$w" ]; then cat "$bw/$n/verdict"
+  elif [[ $v =~ ^(equal|both-fault|address)$ ]]; then
+    printf '%s\t%s\t%s (the run: %s)\t%s\n' "$n" "$w" "${d#; }" "$(cut -f2,3 "$bw/$n/verdict" | tr '\t' ' ' | cut -c1-120)" "$(cut -f4- "$bw/$n/verdict")"
+  else
+    printf '%s\t%s\t%s%s\t%s\n' "$n" "$v" "$(cut -f3 "$bw/$n/verdict")" "$d" "$(cut -f4- "$bw/$n/verdict")"
+  fi
 }
 
 # c2r_judge CW N...: §15.5's judges 3 and 4 over the translated programs N (CW/rs/N.rs, CW/N/c.nodes, CW/c2r.tsv's rows): the
@@ -357,18 +446,7 @@ c2r_judge() {
     printf '%s\n' "${run[@]}" | PATH=$sp xargs -P "${jobs:-${C2R_JOBS:-2}}" -I{} bash -c 'c2r_run_one "$1" "$2"' _ "$cw" {}
     for n in "${run[@]}"; do
       if [ "$(cut -f2 "$bw/$n/verdict" 2>/dev/null)" = killed ] || [ ! -s "$bw/$n/verdict" ]; then echo "$n" >> "$bw/killed.txt"
-      elif lk=$(c2r_link_bad "$cw/rs/$n.rs" "$bw/$n/$n.ours.ll") && [ -n "$lk" ] && [[ $(cut -f2 "$bw/$n/verdict") =~ ^(equal|both-fault|address)$ ]]; then
-        # a run that passes (or is classed) and a crate symbol rustc's link would not find: the link judge's
-        printf '%s\tlink\tthe link judge: %s (the run: %s)\t%s\n' "$n" "$lk" "$(cut -f2,3 "$bw/$n/verdict" | tr '\t' ' ' | cut -c1-120)" "$(cut -f4- "$bw/$n/verdict")" >> "$bw/verdict.tsv"
-      elif [ -s "$cw/$n/handler.txt" ] && [ "$(cut -f4 "$bw/$n/verdict")" = 134 ] && ! grep -qF -- "$(head -1 "$cw/$n/handler.txt")" "$bw/$n/rust.out.err"; then
-        # queue 831 (K3-S5): the handler judge: a TU-shaped crate whose handler is the demo's (calling panic(), CW/N/handler.txt
-        # its argument, which the harness's stand-in writes to standard error) aborting without reaching it: the Rust run's
-        # abort another's (libc's, a handler not the one named)
-        printf '%s\thandler\tthe handler judge: the Rust run aborted, its standard error without "%s" (the run: %s)\t%s\n' "$n" "$(head -1 "$cw/$n/handler.txt")" "$(cut -f2,3 "$bw/$n/verdict" | tr '\t' ' ' | cut -c1-120)" "$(cut -f4- "$bw/$n/verdict")" >> "$bw/verdict.tsv"
-      elif [[ $(cut -f2 "$bw/$n/verdict") =~ ^(equal|both-fault|address)$ ]] && lk=$(c2r_attrs_bad "$cw" "$n") && [ -n "$lk" ]; then
-        # queue 831 (K3-S5): a run that passes (or is classed) and a GNU attribute the object does not carry: the attributes judge's
-        printf '%s\tattrs\tthe attributes judge: %s (the run: %s)\t%s\n' "$n" "$lk" "$(cut -f2,3 "$bw/$n/verdict" | tr '\t' ' ' | cut -c1-120)" "$(cut -f4- "$bw/$n/verdict")" >> "$bw/verdict.tsv"
-      else cat "$bw/$n/verdict" >> "$bw/verdict.tsv"; fi
+      else c2r_post_judges "$cw" "$n" >> "$bw/verdict.tsv"; fi
     done
   fi
   echo "   stub calls: $(wc -l < "$cw/stubs/stubs.log")"
@@ -389,7 +467,7 @@ run_c2r_sample() {
   t0=$(date +%s)
   cw=$work/c2r; rm -rf "${cw:?}"; mkdir -p "$cw"
   if [ -n "$only" ]; then grep -v '^#' "$only" | grep . > "$cw/all.txt"
-  else { echo test/core/kernel/c2r-rung1.c; echo test/core/kernel/c2r-statics.c; echo test/core/kernel/c2r-pointers.c; echo test/core/kernel/c2r-bitfields.c; echo test/core/kernel/c2r-atomics.c; echo test/core/kernel/c2r-builtins.c; echo test/core/kernel/c2r-compound.c; echo test/core/kernel/c2r-packed.c; echo test/core/kernel/c2r-vectors.c; echo test/core/kernel/c2r-dispatch.c; echo test/core/kernel/c2r-variadic.c; echo test/core/kernel/c2r-sxj.c; echo test/core/kernel/c2r-nested.c; echo test/core/kernel/c2r-nested-reentered.c; for x in global-fp global-table var-name escape libc-name clash; do echo test/core/kernel/c2r-nested-$x.c; done; echo test/core/kernel/c2r-asm.c; echo test/core/kernel/c2r-alloca.c; for x in block-extern table-fn asm-effects names vla va-words int128 func anon tu-array tu-initcall tu-object constant-p asm-shim tu-shim asm-refusals tu-heap ldouble ldouble-refusals complex va-pointer va-refusals vla-refusals classify tu-addr tu-hidden tu-listhead tu-fnptr tu-samename attrs tu-panic tu-shim-obj; do echo test/core/kernel/c2r-$x.c; done; grep -v '^#' "$root/test/core/kernel/cgo-sample.txt" | grep .; } > "$cw/all.txt"; fi
+  else { echo test/core/kernel/c2r-rung1.c; echo test/core/kernel/c2r-statics.c; echo test/core/kernel/c2r-pointers.c; echo test/core/kernel/c2r-bitfields.c; echo test/core/kernel/c2r-atomics.c; echo test/core/kernel/c2r-builtins.c; echo test/core/kernel/c2r-compound.c; echo test/core/kernel/c2r-packed.c; echo test/core/kernel/c2r-vectors.c; echo test/core/kernel/c2r-dispatch.c; echo test/core/kernel/c2r-variadic.c; echo test/core/kernel/c2r-sxj.c; echo test/core/kernel/c2r-nested.c; echo test/core/kernel/c2r-nested-reentered.c; for x in global-fp global-table var-name escape libc-name clash; do echo test/core/kernel/c2r-nested-$x.c; done; echo test/core/kernel/c2r-asm.c; echo test/core/kernel/c2r-alloca.c; for x in block-extern table-fn asm-effects names vla va-words int128 func anon tu-array tu-initcall tu-object constant-p asm-shim tu-shim asm-refusals tu-heap ldouble ldouble-refusals complex va-pointer va-refusals vla-refusals classify tu-addr tu-hidden tu-listhead tu-fnptr tu-samename attrs tu-panic tu-shim-obj attrs-sfx attrs-sfx2 tu-attrs-sfx tu-once tu-alias-obj tu-shim-aligned tu-panic-obj; do echo test/core/kernel/c2r-$x.c; done; grep -v '^#' "$root/test/core/kernel/cgo-sample.txt" | grep .; } > "$cw/all.txt"; fi
   grep '^test/.*\.c$' "$cw/all.txt" > "$cw/paths.txt" || true
   grep -v '^test/.*\.c$' "$cw/all.txt" > "$cw/ids.txt" || true
   : > "$cw/list.tsv"
@@ -595,6 +673,18 @@ run_c2r() {
 #                  alwaysinline and cold (831)
 #   rf-module-asm  rust-front's codegen dropping `module asm`     the run (c2r-attrs.c: hook_alias undefined, cirun's fault)
 #                  (831)
+#   attr-weak-nomangle a weak function no_mangle under `.weak`    the attributes judge (c2r-attrs.c: the skeleton, LLVM's
+#                  (01176e23f's printing; 831's fix round, H1)    order, not assembled: "hook changed binding to STB_GLOBAL")
+#   attr-alias-self an alias's fact naming itself its target      the attributes judge (c2r-attrs.c: "its own target")
+#                  (the review's W1)
+#   attr-used-keep #[used] dropped, the object still a root (U1)  the attributes judge (c2r-attrs.c: keep_me not in @llvm.used)
+#   attr-section-leak every unattributed item in a section (C3)   the attributes judge (c2r-attrs.c: "not a default section")
+#   rf-used        rust-front's codegen without @llvm.used (M3)   the attributes judge (c2r-attrs.c: keep_me, tu_initcall)
+#   rf-noinline-all rust-front's codegen putting noinline on      the attributes judge (c2r-attrs.c: "noinline on its
+#                  every definition (C2)                          definition, not -")
+#   attr-section-count the section of the items named `count`     the attributes judge (c2r-attrs-sfx2.c: count by its path,
+#                  dropped (M1, after-tag 127)                    not xyzw5count's symbol, whose name ends as count's)
+#   attr-section-bs a block-scope static's section dropped (M2)    the attributes judge (c2r-tu-once.c: the flags' .data.once)
 # An rf-* fault is rust-front's, not the raiser's: its fixture raised unfaulted, the fault planted in codegen or build-run for
 # that program alone (RF_FAULTS=pK=NAME, arbace.rust.back.check/emit-mono, arbace.rust.front.build-run/batch-main). An is-*
 # control plants nothing: its fixture as it is, refused by the judge it names (a rule refusing an input; c2r-sample's list
@@ -619,7 +709,11 @@ c2r_faults=(wrap-plain:run ptr-scale:run post-pre:run struct-ref:run static-writ
             attr-alias:run:test/core/kernel/c2r-attrs.c attr-noreturn:attrs:test/core/kernel/c2r-attrs.c
             rf-section:attrs:test/core/kernel/c2r-attrs.c rf-fn-attrs:attrs:test/core/kernel/c2r-attrs.c
             rf-module-asm:run:test/core/kernel/c2r-attrs.c tu-panic-abort:handler:test/core/kernel/c2r-tu-panic.c
-            shim-obj-static:run:test/core/kernel/c2r-tu-shim-obj.c)
+            shim-obj-static:run:test/core/kernel/c2r-tu-shim-obj.c
+            attr-weak-nomangle:attrs:test/core/kernel/c2r-attrs.c attr-alias-self:attrs:test/core/kernel/c2r-attrs.c
+            attr-used-keep:attrs:test/core/kernel/c2r-attrs.c attr-section-leak:attrs:test/core/kernel/c2r-attrs.c
+            rf-used:attrs:test/core/kernel/c2r-attrs.c rf-noinline-all:attrs:test/core/kernel/c2r-attrs.c
+            attr-section-count:attrs:test/core/kernel/c2r-attrs-sfx2.c attr-section-bs:attrs:test/core/kernel/c2r-tu-once.c)
 c2r_fixture=test/core/kernel/c2r-controls.c
 
 # c2r_refuser CW N: the first judge of §15.5's order that refuses N (print, layout, front, run), none (its run ci's),
@@ -691,6 +785,67 @@ c2r_link_controls() {
   done
 }
 
+# c2r_attrs_controls CC: the attributes judge (c2r_attrs_bad) on planted modules, CC's scratch (queue 831's fix round): each
+# case's module (judge/p0/p0.ours.ll), facts (p0/attrs.tsv) and crate (rs/p0.rs) and the findings it must print, exactly. sym:
+# an item by its v0 path, never by its name's tail (M1, after-tag 127: count beside xyzw5count and a5count, tu::count beside
+# tu::zz2tu5count, two symbols of one path ambiguous); judge: an alias's target by value (J1), its own target refused (W1), an
+# external definition's binding (J2), the definition's inline hints as a set (C2), @llvm.used (U1), the noreturn function's own
+# `-> !` (N1); order: the skeleton in LLVM's order, `.weak` then the definition's `.globl` not assembled (H1)
+c2r_attrs_controls() {
+  local d=$1/attrs c r want t
+  for c in sym judge order; do
+    t=$d/$c; mkdir -p "$t/p0" "$t/judge/p0" "$t/rs"; : > "$t/rs/p0.rs"
+    case $c in
+      sym)
+        printf '%s\n' '@_RNvCsX_2p010xyzw5count = internal global [4 x i8] zeroinitializer, section ".data.cnt", align 4' \
+          '@_RNvCsX_2p05count = internal global [4 x i8] zeroinitializer, align 4' '@_RNvCsX_2p07a5count = internal global [4 x i8] zeroinitializer, align 4' \
+          '@_RNvNtCsX_2p02tu11zz2tu5count = internal global [4 x i8] zeroinitializer, section ".data.cnt", align 4' \
+          '@_RNvNtCsX_2p02tu5count = internal global [4 x i8] zeroinitializer, align 4' \
+          '@_RNvCsX_2p03dup = internal global [4 x i8] zeroinitializer, align 4' '@_RNvCsY_2p03dup = internal global [4 x i8] zeroinitializer, align 4' > "$t/judge/p0/p0.ours.ll"
+        printf 'section\tcount\t~count\t.data.cnt\nsection\ta5count\t~a5count\t-\nsection\tcount\t~tu::count\t.data.cnt\nsection\tdup\t~dup\t-\n' > "$t/p0/attrs.tsv"
+        want='section count: in .data, not .data.cnt; section count: in .data, not .data.cnt; section dup: ambiguous: _RNvCsX_2p03dup _RNvCsY_2p03dup' ;;
+      judge)
+        printf '%s\n' '@llvm.used = appending global [1 x ptr] [ptr @k], section "llvm.metadata"' '@k = global [4 x i8] zeroinitializer, align 4' \
+          '@j = global [4 x i8] zeroinitializer, align 4' 'define void @t() {' 'define void @wrong() {' 'define void @g() {' 'define weak void @w() {' \
+          'define void @f(ptr sret([8 x i8]) %_0) noinline cold {' 'define void @h() noinline {' 'define void @stop() {' 'define void @other() {' \
+          '@a = alias void (), ptr @wrong' > "$t/judge/p0/p0.ll.tmp"; mv "$t/judge/p0/p0.ll.tmp" "$t/judge/p0/p0.ours.ll"
+        printf '%s\n' 'pub extern "C" fn other() -> ! {' 'pub extern "C" fn stop() {' > "$t/rs/p0.rs"
+        printf 'alias\ta\t=a\t=t\nalias\ta\t=a\t=a\nbind\tg\t=g\tglobal\nweak\tw\t=w\t-\nfnattrs\tf\t=f\tcold,noinline\nfnattrs\th\t=h\t-\nused\tk\t=k\tyes\nused\tj\t=j\tyes\nnoreturn\tstop\t=stop\t-\n' > "$t/p0/attrs.tsv"
+        want="alias a: binding 1 at .text+1, not global at t's .text+0; alias a: its own target; fnattrs h: noinline on its definition, not -; used j: not in @llvm.used, not in; noreturn stop: no \`-> !\`" ;;
+      order)
+        printf '%s\n' 'define i32 @hook() {' 'module asm ".weak hook"' > "$t/judge/p0/p0.ours.ll"
+        printf 'weak\thook\t=hook\t-\n' > "$t/p0/attrs.tsv"
+        want='the skeleton not assembled: *hook changed binding to STB_GLOBAL*' ;;
+    esac
+    r=$(c2r_attrs_bad "$t" p0)
+    # shellcheck disable=SC2053
+    if [[ $r == $want ]]; then echo "   ok   control attrs $c: $r"; else echo "   FAIL control attrs $c: '$r', not '$want'"; fi
+  done
+}
+
+# c2r_handler_controls CC: the judges after the run (c2r_post_judges) on planted runs, CC's scratch (queue 831's fix round,
+# after-tag 128): a handler that exits 1 without reaching panic() caught though the run differs (its status not 134); a run
+# failing the link and the handler judges both named; a program's own exit status (2 on both sides) not the handler's
+c2r_handler_controls() {
+  local d=$1/handler c t r want m='c2r: a Rust panic'
+  for c in exit1 both exit2; do
+    t=$d/$c; mkdir -p "$t/p0" "$t/judge/p0" "$t/rs"; echo "$m" > "$t/p0/handler.txt"; : > "$t/rs/p0.rs"; : > "$t/judge/p0/p0.ours.ll"
+    : > "$t/judge/p0/rust.out.err"; echo "stand-in panic: $m" > "$t/judge/p0/ci.out.err"
+    case $c in
+      exit1) printf 'p0\tdiffers\trust 1; ci 134\t1\tx\t0\t\t134 \n' > "$t/judge/p0/verdict"
+             want='differs|*; the handler judge: the Rust run ended abnormally (status 1, ci 134)*without*' ;;
+      both) printf 'p0\tboth-fault\tboth runs fault\t134\tx\t0\t\t134 \n' > "$t/judge/p0/verdict"
+            printf '%s\n' '#[unsafe(no_mangle)]' 'pub static mut X: i32 = 1;' > "$t/rs/p0.rs"; echo '@X = internal global [4 x i8] zeroinitializer, align 4' > "$t/judge/p0/p0.ours.ll"
+            want='link|the link judge: X internal global; the handler judge: the Rust run ended abnormally*without*' ;;
+      exit2) printf 'p0\tequal\tstatus 2\t2\tx\t0\t\t2 \n' > "$t/judge/p0/verdict"; : > "$t/judge/p0/ci.out.err"
+             want='equal|status 2' ;;
+    esac
+    r=$(c2r_post_judges "$t" p0 | cut -f2,3 | tr '\t' '|')
+    # shellcheck disable=SC2053
+    if [[ $r == $want ]]; then echo "   ok   control handler $c: $r"; else echo "   FAIL control handler $c: '$r', not '$want'"; fi
+  done
+}
+
 run_c2r_controls() {
   local cc=$work/c2r-controls t0 x f k=0 pids=() bad=0 st row n r want jobs=${C2R_JOBS:-2} tr=() rff
   t0=$(date +%s)
@@ -736,7 +891,9 @@ run_c2r_controls() {
   done | tee "$cc/controls.txt"
   c2r_address_controls "$cc" | tee -a "$cc/controls.txt"
   c2r_link_controls "$cc" | tee -a "$cc/controls.txt"
+  c2r_attrs_controls "$cc" | tee -a "$cc/controls.txt"
+  c2r_handler_controls "$cc" | tee -a "$cc/controls.txt"
   bad=$(grep -c '^   FAIL' "$cc/controls.txt")
-  echo "core.kernel c2r-controls: ${#c2r_faults[@]} faults (the raiser's, rust-front's rf-*, and is-* fixtures as they are) and their base (${c2r_fixture##*/}), the address rule's $(grep -c '^   [a-zA-Z]* *control address ' "$cc/controls.txt") planted pairs, the link judge's $(grep -c '^   [a-zA-Z]* *control link' "$cc/controls.txt"); $bad not refused by their judge or failing; $(( $(date +%s) - t0 )) s"
+  echo "core.kernel c2r-controls: ${#c2r_faults[@]} faults (the raiser's, rust-front's rf-*, and is-* fixtures as they are) and their base (${c2r_fixture##*/}), the address rule's $(grep -c '^   [a-zA-Z]* *control address ' "$cc/controls.txt") planted pairs, the link judge's $(grep -c '^   [a-zA-Z]* *control link' "$cc/controls.txt"), the attributes judge's $(grep -c '^   [a-zA-Z]* *control attrs' "$cc/controls.txt") planted modules, the judges after the run $(grep -c '^   [a-zA-Z]* *control handler' "$cc/controls.txt") planted runs; $bad not refused by their judge or failing; $(( $(date +%s) - t0 )) s"
   [ "$bad" = 0 ]
 }

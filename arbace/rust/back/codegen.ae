@@ -908,7 +908,8 @@
   it from RF_FAULTS for the one program named), else nil: rf-static-first, a symbol's first static kept (a foreign item's
   declaration over the crate's definition, after-tag 51); rf-export-internal, a no_mangle static internal (after-tag 52);
   queue 831 (K3-S5): rf-section, no #[link_section] (a static's or a function's); rf-fn-attrs, no function attribute
-  (noinline, alwaysinline, cold); rf-module-asm (arbace.rust.back.check's), no `module asm`"
+  (noinline, alwaysinline, cold); rf-module-asm (arbace.rust.back.check's), no `module asm`; queue 831's fix round: rf-used,
+  no @llvm.used (M3's U1); rf-noinline-all, noinline on every definition (M3's C2)"
   nil)
 
 (defn- static-fault? [nm] (= *fault* nm))
@@ -920,6 +921,11 @@
         (for [[[ty value align] n] (sort-by (comp name val) (:consts @gl))]
           (list 'llvm/global n ty value :linkage :private :unnamed-addr :unnamed_addr :constant true :align align))
         (vals (sort-by key (:statics @gl)))
+        ;; queue 831's fix round (M3): the #[used] statics, `@llvm.used = appending global [N x ptr] [...], section
+        ;; "llvm.metadata"` (rustc_codegen_llvm's create_used_variable_impl)
+        (when-let [us (seq (distinct (:used @gl)))]
+          [(list 'llvm/global (symbol "g" "llvm.used") (list 'array (count us) 'ptr) (apply list 'array (for [u us] ['ptr u]))
+                 :linkage :appending :section "llvm.metadata")])
         (vals (apply dissoc (:decls @gl) (keys (:statics @gl))))
         (vals (:types @gl)))))
 
@@ -1049,6 +1055,10 @@
                                                       (or (not (contains? (:static-decls @gl) sy)) (static-fault? "rf-static-first")))
                                          (vswap! gl update :static-decls disj sy)
                                          (vswap! gl assoc-in [:static-def sy] (:def a))
+                                         ;; queue 831's fix round (M3): a #[used] static in @llvm.used, rustc's USED_LINKER
+                                         ;; (rustc_codegen_llvm's codegen_static, add_used_global; rf-used: not)
+                                         (when (and (:used a) (not (static-fault? "rf-used")))
+                                           (vswap! gl update :used (fnil conj []) sy))
                                          ;; (a placeholder first: a static whose pointers lead back to it)
                                          (vswap! gl assoc-in [:statics sy] (apply list 'llvm/global sy (list 'array n 'i8) 'zeroinitializer (concat lk [:align (:align a)])))
                                          (if (and (empty? relocs) (not= :runs (first (run 0 n))))
@@ -3230,6 +3240,7 @@
                        ;; queue 831 (K3-S5): the function's attributes (mono's :fn-attrs: noinline, alwaysinline, cold) and
                        ;; its #[link_section]
                        (when (and (seq (:fn-attrs body)) (not (static-fault? "rf-fn-attrs"))) [:attrs (:fn-attrs body)])
+                       (when (and (empty? (:fn-attrs body)) (static-fault? "rf-noinline-all")) [:attrs [:noinline]])
                        (when-let [sec (when-not (static-fault? "rf-section") (:section body))] [:section sec])
                        ;; (queue 581: or a kept pad, a parameter's drop, whose unwind terminates: codegen_mir's personality for a
                        ;; mono-reachable block's UnwindAction::Terminate)

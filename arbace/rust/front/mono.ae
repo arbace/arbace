@@ -2419,6 +2419,118 @@
     (loop [d d acc ()] (let [{:keys [parent]} (def-key d)] (if (vector? parent) (str/join "::" (cons (str (:name *local*) "[" (crate-short (:id *local*)) "]") (cons (disamb-seg d) acc))) (recur parent (cons (disamb-seg d) acc)))))
     nil))
 
+(defn- rs-tokens
+  "queue 831's fix round (M5): a Rust source's tokens for global-asm-lines, comments dropped (`//`, nested `/* */`): [KIND
+  TEXT] with KIND :ident, :str (a string literal's value, cooked or raw, its escapes read), :char, :lifetime, :num, :punct (one
+  character)"
+  [^String src]
+  (let [n (count src)
+        ch (fn [i] (if (< -1 i n) (.charAt src (int i)) \u0000))
+        ident-start? (fn [c] (or (Character/isLetter (char c)) (= c \_)))
+        ident-part? (fn [c] (or (Character/isLetterOrDigit (char c)) (= c \_)))
+        hex (fn [^String h] (Long/parseLong h 16))
+        bad (fn [m] (throw (ex-info (str "mono: global_asm!: " m) {:fact :global-asm})))
+        ;; a cooked literal's body from I (past its quote) to its closing quote Q: [value next-index]
+        cooked (fn [i q]
+                 (let [sb (StringBuilder.)]
+                   (loop [i i]
+                     (let [c (ch i)]
+                       (cond
+                         (>= i n) (bad "an unterminated literal")
+                         (= c q) [(str sb) (inc i)]
+                         (= c \\)
+                         (let [e (ch (inc i))]
+                           (cond
+                             (= e \n) (do (.append sb \newline) (recur (+ i 2)))
+                             (= e \r) (do (.append sb \return) (recur (+ i 2)))
+                             (= e \t) (do (.append sb \tab) (recur (+ i 2)))
+                             (= e \0) (do (.append sb (char 0)) (recur (+ i 2)))
+                             (#{\\ \' \"} e) (do (.append sb e) (recur (+ i 2)))
+                             (= e \x) (do (.append sb (char (hex (subs src (+ i 2) (+ i 4))))) (recur (+ i 4)))
+                             (= e \u) (let [j (.indexOf src "}" (int i))]
+                                        (.appendCodePoint sb (int (hex (subs src (+ i 3) j)))) (recur (inc j)))
+                             (= e \newline) (recur (loop [j (+ i 2)] (if (#{\space \tab \newline \return} (ch j)) (recur (inc j)) j)))
+                             :else (bad (str "the escape \\" e))))
+                         :else (do (.append sb c) (recur (inc i))))))))
+        word-end (fn [i] (loop [j (inc i)] (if (ident-part? (ch j)) (recur (inc j)) j)))]
+    (loop [i 0 out []]
+      (if (>= i n)
+        out
+        (let [c (ch i)
+              ;; a raw string's `r` (r"..", r#".."#, br"..", cr".."): the index past it, else nil
+              rk (let [k (cond (= c \r) (inc i) (and (#{\b \c} c) (= (ch (inc i)) \r)) (+ i 2))]
+                   (when (and k (= \" (ch (loop [j k] (if (= (ch j) \#) (recur (inc j)) j))))) k))]
+          (cond
+            (Character/isWhitespace (char c)) (recur (inc i) out)
+            (and (= c \/) (= (ch (inc i)) \/)) (recur (let [j (.indexOf src "\n" (int i))] (if (neg? j) n j)) out)
+            (and (= c \/) (= (ch (inc i)) \*))
+            (recur (loop [j (+ i 2) d 1]
+                     (cond (>= j n) n
+                           (and (= (ch j) \*) (= (ch (inc j)) \/)) (if (= d 1) (+ j 2) (recur (+ j 2) (dec d)))
+                           (and (= (ch j) \/) (= (ch (inc j)) \*)) (recur (+ j 2) (inc d))
+                           :else (recur (inc j) d)))
+                   out)
+            rk (let [h (loop [j rk] (if (= (ch j) \#) (recur (inc j)) j))
+                     close (str "\"" (subs src rk h))
+                     e (.indexOf src close (int (inc h)))]
+                 (when (neg? e) (bad "an unterminated raw string"))
+                 (recur (+ e (count close)) (conj out [:str (subs src (inc h) e)])))
+            (or (= c \") (and (#{\b \c} c) (= (ch (inc i)) \")))
+            (let [[v j] (cooked (if (= c \") (inc i) (+ i 2)) \")] (recur j (conj out [:str v])))
+            (and (= c \') (or (= (ch (inc i)) \\) (= (ch (+ i 2)) \')))
+            (let [[v j] (cooked (inc i) \')] (recur j (conj out [:char v])))
+            (= c \') (let [j (word-end i)] (recur j (conj out [:lifetime (subs src i j)])))
+            (ident-start? c) (let [j (word-end i)] (recur j (conj out [:ident (subs src i j)])))
+            (Character/isDigit (char c)) (let [j (word-end i)] (recur j (conj out [:num (subs src i j)])))
+            :else (recur (inc i) (conj out [:punct (str c)]))))))))
+
+(defn- global-asm-lines
+  "queue 831's fix round (M5): the root file's global_asm! calls' template lines, in order, as rustc_codegen_ssa's
+  codegen_global_asm appends them to the module (`module asm`): the source read as tokens (rs-tokens: no comment, every
+  literal's escapes read), each call `global_asm!(..)`, `[..]` or `{..}` (a path before it, `core::arch::`), its string
+  arguments joined by newlines (asm!'s rule), `{{` and `}}` one brace. Refused by name, never misread: a call inside a
+  macro_rules! (its expansions not read), a call under an attribute (#[cfg(..)] not evaluated here), an operand (`sym`,
+  `const`) or options(..), a template placeholder `{..}`"
+  [^String src]
+  (let [ts (rs-tokens src)
+        n (count ts)
+        tok (fn [i] (when (< -1 i n) (nth ts i)))
+        p? (fn [i s] (= [:punct s] (tok i)))
+        open? (fn [i] (and (= :punct (first (tok i))) (contains? #{"(" "[" "{"} (second (tok i)))))
+        refuse (fn [& m] (throw (ex-info (apply str "mono: global_asm!: " m) {:fact :global-asm})))
+        ;; the index of the token closing the group opened at I
+        group-end (fn [i] (loop [j (inc i) d 1]
+                            (cond (>= j n) (refuse "an unclosed group")
+                                  (open? j) (recur (inc j) (inc d))
+                                  (and (= :punct (first (tok j))) (contains? #{")" "]" "}"} (second (tok j))))
+                                  (if (= d 1) j (recur (inc j) (dec d)))
+                                  :else (recur (inc j) d))))
+        ;; macro_rules! bodies, [from to]
+        mbodies (vec (for [i (range n) :when (and (= [:ident "macro_rules"] (tok i)) (p? (inc i) "!") (open? (+ i 3)))]
+                       [(+ i 3) (group-end (+ i 3))]))]
+    (vec (for [i (range n) :when (and (= [:ident "global_asm"] (tok i)) (p? (inc i) "!"))
+               :let [_ (when (some (fn [[a b]] (< a i b)) mbodies) (refuse "a call inside a macro_rules!, not yet"))
+                     ;; the path's start (`core::arch::global_asm!`), and an attribute before it
+                     st (loop [j i] (if (and (p? (- j 1) ":") (p? (- j 2) ":") (= :ident (first (tok (- j 3))))) (recur (- j 3)) j))
+                     _ (when (p? (dec st) "]") (refuse "a call under an attribute (#[cfg] not evaluated here), not yet"))
+                     o (+ i 2)
+                     _ (when-not (open? o) (refuse "no delimited arguments"))
+                     e (group-end o)
+                     args (loop [j (inc o) cur [] out []]
+                            (cond (>= j e) (if (seq cur) (conj out cur) out)
+                                  (p? j ",") (recur (inc j) [] (conj out cur))
+                                  (open? j) (let [k (group-end j)] (recur (inc k) (into cur (subvec ts j (inc k))) out))
+                                  :else (recur (inc j) (conj cur (tok j)) out)))
+                     pieces (vec (for [a args]
+                                   (cond (and (= 1 (count a)) (= :str (first (first a)))) (second (first a))
+                                         (= [:ident "options"] (first a)) (refuse "options(..), not yet")
+                                         :else (refuse "the operand `" (str/join " " (map second a)) "`, not yet"))))
+                     t (str/join "\n" pieces)
+                     _ (when (re-find #"\{[^{}]*\}" (-> t (str/replace "{{" "") (str/replace "}}" "")))
+                         (refuse "a template placeholder, not yet"))]
+               line (str/split (-> t (str/replace "{{" "{") (str/replace "}}" "}")) #"\n")]
+           line))))
+
 (defn- root-source
   "The root file's text: build/*root-file* as bound (a sample's or synthetic program's path), else, for a UI program of rsi's plan
   bound by its path relative to the UI corpus (`tests/ui/...rs`), that path under RF_SRC_ROOT, as build_check.ae's source-file
@@ -3913,6 +4025,8 @@
                                                        (some #(str/starts-with? % "link_section=") (:names (attrs-of (:id d))))
                                                        (assoc :section (some #(when (str/starts-with? % "link_section=") (subs % 13)) (:names (attrs-of (:id d)))))
                                                        (nil? (:expr (:node d))) (assoc :extern-block true)
+                                                       ;; (queue 831's fix round, M3: #[used], rustc's USED_LINKER, @llvm.used)
+                                                       (and (:expr (:node d)) ((:names (attrs-of (:id d))) "used")) (assoc :used true)
                                                        (and (:expr (:node d)) (let [nm (:names (attrs-of (:id d)))] (or (extern-indicator? nm) (nm "used"))))
                                                        (assoc :export true))])
                                                   (catch Throwable _ nil))]
@@ -3943,11 +4057,8 @@
        :rec-items rec-items
        :callees callees :fsyms fsyms :statics statics :static-defs static-defs :langsyms langsyms :vtables vtables :entry entry
        ;; queue 831 (K3-S5): the root file's global_asm! templates' lines (expand leaves no item of them), the module's
-       ;; `module asm`, in order (codegen_global_asm's)
-       :global-asm (vec (for [[_ body] (re-seq #"(?s)global_asm!\s*\((.*?)\)\s*;" (root-source))
-                              [_ t] (re-seq #"\"((?:[^\"\\]|\\.)*)\"" body)
-                              line (str/split (str/replace t #"\\n" "\n") #"\n")]
-                          (str/replace line #"\\(.)" "$1")))
+       ;; `module asm`, in order (codegen_global_asm's); its fix round (M5): read as tokens, global-asm-lines
+       :global-asm (global-asm-lines (root-source))
        ;; queue 464: the local closures' upvars and kinds by their types' texts, for the native library instances at a closure
        ;; type (build-run binds them around core-facts and the instances' layouts)
        :closure-upvars upvars :closure-kinds @*closure-kinds* :coroutine-layouts colayouts
