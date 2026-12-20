@@ -129,7 +129,7 @@
   (some #(when (and (seq? %) (= 'src (first %))) (second %)) (when (seq? x) x)))
 
 (declare ppr-lexpr ppr-expr ppr_expr ppr-lpat ppr-pat ppr-ltype ppr-type ppr-lit ppr-local-binds ppr-pragma ppr-decl ppr-cmd ppr-quasi
-         ppr-mg ppr-stmt ppr-sig-type ppr-wc ppr-lcmd ppr-cmd ppr-bind ppr-sig ppr-grhss ppr-con-decl-field)
+         ppr-mg ppr-stmt ppr-sig-type ppr-wc ppr-lcmd ppr-cmd ppr-bind ppr-sig ppr-grhss ppr-con-decl-field ppr-untyped-splice)
 
 ;;; ------------------------------------------------------------------------------------------
 ;;; Literals (HsLit, HsOverLit, OverLitVal, IntegralLit, FractionalLit)
@@ -239,10 +239,7 @@
                                  (ppr-ltype ty)))
                   HsRecTy (d/braces (sep (d/punctuate d/comma (map ppr-con-decl-field (f2 x)))))
                   (unknown x)))
-      HsSpliceTy (let [sp (f2 t)]
-                   (case (hd sp)
-                     HsUntypedSpliceExpr (<> (text "$") (ppr-lexpr (f2 sp)))
-                     HsQuasiQuote (ppr-quasi sp)))
+      HsSpliceTy (ppr-untyped-splice (f2 t))
       (unknown t))))
 
 (defn ppr-ltype [t] (ppr-type t))
@@ -342,10 +339,7 @@
       SumPat (let [bars (fn [n] (d/hsep (repeat n d/vbar)))
                    alt (long (f3 p)) arity (long (f4 p))]
                (<+> (text "(#") (bars (dec alt)) (ppr-lpat (f2 p)) (bars (- arity alt)) (text "#)")))
-      SplicePat (let [sp (f2 p)]
-                  (case (hd sp)
-                    HsUntypedSpliceExpr (<> (text "$") (ppr-lexpr (f2 sp)))
-                    HsQuasiQuote (ppr-quasi sp)))
+      SplicePat (ppr-untyped-splice (f2 p))
       EmbTyPat (<+> (text "type") (ppr-ltype (f2 (f2 p))))
       InvisPat (let [tp (ul (f2 (f2 p)))
                      inferred (= 'InferredSpec (nth (f1 p) 2 nil))]
@@ -431,6 +425,13 @@
 (defn- ppr-quasi "ppr_quasi of an HsQuasiQuote" [q]
   (d/hcat [(d/char* \[) (ppr-name (ul (f2 q))) d/vbar (text (str (ul (f3 q)))) (text "|]")]))
 
+(defn- ppr-untyped-splice
+  "pprUntypedSplice True Nothing, HsUntypedSplice's ppr: $e (the bare $x and $(e) alike, e as written) or the quasi-quote"
+  [sp]
+  (case (hd sp)
+    HsUntypedSpliceExpr (<> (text "$") (ppr-lexpr (f2 sp)))
+    HsQuasiQuote (ppr-quasi sp)))
+
 (defn ppr_expr "ppr_expr" [e]
   (let [e (ul e)]
     (case (hd e)
@@ -490,10 +491,7 @@
       HsProjection (parens (d/hcat (cons d/dot (d/punctuate d/dot (map ppr-flabel (f2 e))))))
       HsPragE (sep [(ppr-pragma (f2 e)) (ppr-lexpr (f3 e))])
       HsTypedSplice (<> (text "$$") (ppr-lexpr (f2 (f2 e))))
-      HsUntypedSplice (let [sp (f2 e)]
-                        (case (hd sp)
-                          HsUntypedSpliceExpr (<> (text "$") (ppr-lexpr (f2 sp)))
-                          HsQuasiQuote (ppr-quasi sp)))
+      HsUntypedSplice (ppr-untyped-splice (f2 e))
       HsTypedBracket (<+> (text "[||") (ppr-lexpr (f2 e)) (text "||]"))
       ExprWithTySig (hang (<+> (nest 2 (ppr_expr (f2 e))) d/dcolon) 4 (ppr-wc (f3 e)))
       ArithSeq (let [info (f3 e)
@@ -720,7 +718,8 @@
     :wild (text "_")
     :sig (<+> (ppr-cmd x) (text "::") (ppr-ltype y))
     :list (d/brackets (d/ppr-with-commas ppr-cmd x))
-    :splice (text "<splice>")
+    ;; (queue 858's second round, after-tag 206: GHC's mkHsSplicePV gives cmdFail the splice itself, `ppr sp`)
+    :splice (ppr-untyped-splice x)
     :record (<+> (ppr-cmd x) (ppr-rec-fields y ppr-cmd))
     :neg (<> (text "-") (ppr-cmd x))
     :section-r (<> (ppr-infix-occ x) (ppr-cmd y))
