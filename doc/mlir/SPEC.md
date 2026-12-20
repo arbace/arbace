@@ -160,7 +160,8 @@ The custom forms' recursions and the aliases (queue 857, after-tag 166):
   written-and-by-alias holds it kind by kind.
 - An alias whose value is another alias (`!t2 = !t1`) is followed in a loop (names' resolve-alias, ops/common's resolve-type-alias), up to
   `lex/*max-nest*` links; past that, the refusal by name "L:C: an alias chain of more than MAX-NEST (M) links (!NAME)", ex-data
-  `{:mlir/refused :alias-chain :links N :max-nest M :at P :line L :col C}`. The chain stopped at 64 links before, silently, so
+  `{:mlir/refused :alias-chain :links N :max-nest M :at P :line L :col C}`: the alias the text uses, at its use, where a nesting
+  refused in canon's expansion stands too (the alias's form has its place as metadata, `:mlir/at`). The chain stopped at 64 links before, silently, so
   that a valid text of 128 such links had a wrong error ("use of value '%0' expects different type than prior uses: '!t0' vs
   'i32'"); a chain cannot cycle (an alias is defined before its use).
 

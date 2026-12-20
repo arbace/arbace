@@ -44,18 +44,18 @@
   "x seen through its aliases: an alias whose value is another alias (`!t2 = !t1`) followed in a loop. after-tag 166 (queue
   857): the loop stopped at 64 links, silently, so a chain of 128 links and more gave a valid text a wrong error (\"use of
   value '%0' expects different type than prior uses: '!t0' vs 'i32'\"); a chain cannot cycle (an alias is defined before
-  its use), and past MAX-NEST links it is refused by name, ex-data {:mlir/refused :alias-chain} (a long chain costs no
-  stack, but each lookup walks it)."
-  [st x]
-  (loop [x x n 0]
+  its use), and past MAX-NEST links it is refused by name, ex-data {:mlir/refused :alias-chain}: the alias the text uses,
+  at its use (857's review, R5; a long chain costs no stack, but each lookup walks it)."
+  [st used]
+  (loop [x used n 0]
     (if (seq? x)
       (let [^java.util.HashMap vs (case (first x) type-alias (l/type-alias-values st) attr-alias (l/attr-alias-values st) nil)
             v (when vs (.get vs (second x)))]
         (cond (nil? v) x
               (< n (long l/*max-nest*)) (recur v (inc n))
-              :else (let [pos (l/tstart st) [ln c] (l/line-col (l/text st) pos)]
+              :else (let [pos (l/alias-at st used) [ln c] (l/line-col (l/text st) pos)]
                       (throw (ex-info (str ln ":" c ": an alias chain of more than MAX-NEST (" l/*max-nest* ") links ("
-                                           (if (= 'type-alias (first x)) "!" "#") (second x) ")")
+                                           (if (= 'type-alias (first used)) "!" "#") (second used) ")")
                                       {:mlir/refused :alias-chain :links (inc n) :max-nest l/*max-nest* :at pos :line ln :col c})))))
       x)))
 
@@ -106,9 +106,13 @@
   (test/mlir/bounds_test.ae's written-and-by-alias; 857's review, R1: with the maps and every vector charged, LLVM structs,
   data layouts, fused locations and recursive types were refused through an alias at depths read when written): a type that
   reads where an alias of it stands is not refused for the alias. An alias whose value is another alias is followed in a
-  loop (resolve-alias), no level."
+  loop (resolve-alias), no level. Either refusal stands where the text uses the alias."
   [st x]
-  (canon* st x))
+  (if (and (seq? x) (contains? '#{type-alias attr-alias} (first x)))
+    (try (canon* st x)
+         (catch arbace.lang.ExceptionInfo e
+           (if (= :nest (:mlir/refused (ex-data e))) (l/refuse-nest! st (long (:depth (ex-data e))) (l/alias-at st x)) (throw e))))
+    (canon* st x)))
 
 (defn- type-text ^String [t] (try (pr/type-str t) (catch Exception _ (pr-str t))))
 
