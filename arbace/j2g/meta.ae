@@ -382,38 +382,58 @@
 (defn- json-fail [^String s i what]
   (throw (ex-info (str "JSON: " what " at " i) {:at i})))
 
+(def json-max-nest
+  "read-json's nesting bound (queue 841, after-tag 66; doc/go/J2G-SPEC.md, \"The metadata's JSON\"): arrays and objects
+  nested deeper are refused by name. The metadata j2g reads nests 5 deep (GraalVM's reflect-config schema); compiled,
+  the reader's recursion died between 100,000 and 1,000,000 levels (Go's stack), evaluated near 10,000 (a
+  StackOverflowError), so 1000 refuses before either."
+  1000)
+
 (defn read-json
-  "The JSON value of text s (an error on malformed text)."
-  [^String s]
+  "The JSON value of text s (an error on malformed text, and an ex-info naming the depth and the bound on arrays and
+  objects nested deeper than max-nest, default json-max-nest: {:at I :depth D :max-nest M})."
+  ([^String s] (read-json s json-max-nest))
+  ([^String s max-nest]
   (let [n (count s)
+        max-nest (long max-nest)
         ws (fn [i] (loop [i i] (if (and (< i n) (Character/isWhitespace (.charAt s i))) (recur (inc i)) i)))
-        value (fn value [i]
+        ;; the literals compared in place (after-tag 66's addendum: (subs s i) for each one made the reader quadratic)
+        at? (fn [i ^String w] (.startsWith s w (int i)))
+        ;; d: the arrays and objects around position i; one more is refused past max-nest
+        deeper (fn [i d] (let [d (inc (long d))]
+                           (when (> d max-nest)
+                             (throw (ex-info (str "JSON: nests " d " deep at " i ", past read-json's bound max-nest (" max-nest ")")
+                                             {:at i :depth d :max-nest max-nest})))
+                           d))
+        value (fn value [i d]
                 (let [i (ws i)]
                   (when (>= i n) (json-fail s i "unexpected end"))
                   (let [c (.charAt s i)]
                     (cond
-                      (= c \{) (loop [i (ws (inc i)) m {}]
+                      (= c \{) (let [d (deeper i d)]
+                               (loop [i (ws (inc i)) m {}]
                                  (if (and (< i n) (= \} (.charAt s i)))
                                    [m (inc i)]
-                                   (let [[k i] (value i)
+                                   (let [[k i] (value i d)
                                          _ (when-not (string? k) (json-fail s i "a key that is not a string"))
                                          i (ws i)
                                          _ (when-not (and (< i n) (= \: (.charAt s i))) (json-fail s i "no :"))
-                                         [v i] (value (inc i))
+                                         [v i] (value (inc i) d)
                                          i (ws i)
                                          m (assoc m k v)]
                                      (cond (and (< i n) (= \, (.charAt s i))) (recur (ws (inc i)) m)
                                            (and (< i n) (= \} (.charAt s i))) [m (inc i)]
-                                           :else (json-fail s i "no , or }")))))
-                      (= c \[) (loop [i (ws (inc i)) v []]
+                                           :else (json-fail s i "no , or }"))))))
+                      (= c \[) (let [d (deeper i d)]
+                               (loop [i (ws (inc i)) v []]
                                  (if (and (< i n) (= \] (.charAt s i)))
                                    [v (inc i)]
-                                   (let [[x i] (value i)
+                                   (let [[x i] (value i d)
                                          i (ws i)
                                          v (conj v x)]
                                      (cond (and (< i n) (= \, (.charAt s i))) (recur (ws (inc i)) v)
                                            (and (< i n) (= \] (.charAt s i))) [v (inc i)]
-                                           :else (json-fail s i "no , or ]")))))
+                                           :else (json-fail s i "no , or ]"))))))
                       (= c \") (let [sb (StringBuilder.)]
                                  (loop [i (inc i)]
                                    (when (>= i n) (json-fail s i "an unterminated string"))
@@ -428,17 +448,17 @@
                                                                       \r \return \t \tab e))
                                                         (recur (+ i 2)))))
                                        :else (do (.append sb c) (recur (inc i)))))))
-                      (str/starts-with? (subs s i) "true") [true (+ i 4)]
-                      (str/starts-with? (subs s i) "false") [false (+ i 5)]
-                      (str/starts-with? (subs s i) "null") [nil (+ i 4)]
+                      (at? i "true") [true (+ i 4)]
+                      (at? i "false") [false (+ i 5)]
+                      (at? i "null") [nil (+ i 4)]
                       :else (let [j (loop [j i] (if (and (< j n) (#{\- \+ \. \e \E \0 \1 \2 \3 \4 \5 \6 \7 \8 \9} (.charAt s j)))
                                                   (recur (inc j)) j))
                                   t (subs s i j)]
                               (when (= i j) (json-fail s i (str "an unexpected " c)))
                               [(if (re-find #"[.eE]" t) (Double/parseDouble t) (Long/parseLong t)) j])))))
-        [v i] (value 0)]
+        [v i] (value 0 0)]
     (when (< (ws i) n) (json-fail s i "text after the value"))
-    v))
+    v)))
 
 ;; ---------------------------------------------------------------------------------------
 ;; native-image's reachability metadata (GH4 (iv))

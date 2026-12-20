@@ -4120,6 +4120,67 @@
            (and (some #{"cl/Unseen"} (:T res)) (not-any? #(= "cl/Unseen" (first %)) (:reached res)) (not (contains? (:inst res) "cl/Unseen")))
            (pr-str (filter #(= "cl/Unseen" (first %)) (:reached res))))))
 
+(defn test-read-json-bounds
+  "queue 841 (after-tag 66, J2G-SPEC §4.1, \"The metadata's JSON\"): meta/read-json's nesting bound and its linear
+  literals. At the bound an array and an object read; one level past, and 1,000,000 levels, are refused by name (an
+  ex-info with the depth and the bound; the process alive); a bound given as the second argument holds; a too-deep
+  metadata file is among data-metadata-roots' :errors. The literals: no subs call for them, counted through subs's var
+  when its calls are seen (an evaluated meta.ae), and 300,000 of them read within 10 s (linear: about a third of a
+  second on the VM's stage 0; the quadratic (subs s i) per literal took 6 s for 100,000 there, about a minute for
+  300,000, and could run out of memory)."
+  []
+  (let [bound (or (some-> (resolve 'arbace.j2g.meta/json-max-nest) deref) 1000)
+        arr (fn [k] (str (apply str (repeat k "[")) "1" (apply str (repeat k "]"))))
+        obj (fn [k] (str (apply str (repeat k "{\"a\":")) "1" (apply str (repeat k "}"))))
+        refusal (fn [thunk] (try (thunk) nil
+                                 (catch Throwable t (if (ex-data t) [(ex-data t) (.getMessage t)] [:other (.getName (class t))]))))
+        depth-of (fn [v] (loop [v v k 0] (cond (vector? v) (recur (first v) (inc k)) (map? v) (recur (get v "a") (inc k)) :else k)))]
+    (check "read-json: the bound is meta/json-max-nest, 1000 (J2G-SPEC §4.1)"
+           (= 1000 (some-> (resolve 'arbace.j2g.meta/json-max-nest) deref)))
+    (check "read-json: an array at the bound reads" (= bound (depth-of (meta/read-json (arr bound)))))
+    (check "read-json: an object at the bound reads" (= bound (depth-of (meta/read-json (obj bound)))))
+    (doseq [[what k s] [["an array one past the bound" (inc bound) (arr (inc bound))]
+                        ["an object one past the bound" (inc bound) (obj (inc bound))]
+                        ["1,000,000 nested arrays" 1000000 (arr 1000000)]]]
+      (let [r (refusal #(meta/read-json s))]
+        (check (str "read-json: refused by name: " what)
+               (and (map? (first r)) (= (inc bound) (:depth (first r))) (= bound (:max-nest (first r)))
+                    (.contains ^String (second r) "past read-json's bound max-nest"))
+               (pr-str r))))
+    (check "read-json: a bound given: 3 levels at 3 read, at 2 refused"
+           (and (= [[[1]]] (try (meta/read-json "[[[1]]]" 3) (catch Throwable t (.getName (class t)))))
+                (= {:at 2 :depth 3 :max-nest 2} (first (refusal #(meta/read-json "[[[1]]]" 2)))))
+           (pr-str (refusal #(meta/read-json "[[[1]]]" 2))))
+    (let [md (meta/data-metadata-roots {"META-INF/native-image/x/reflect-config.json" (constantly (arr (inc bound)))})]
+      (check "read-json: a too-deep metadata file is an error naming the bound, not roots"
+             (and (empty? md) (= 1 (count (:errors (meta md))))
+                  (.contains ^String (second (first (:errors (meta md)))) "past read-json's bound"))
+             (pr-str (:errors (meta md)))))
+    ;; the literals by count: subs's calls while reading, through its var (an evaluated meta.ae's calls go through it;
+    ;; a compiled one's may not, which a \u escape shows: it is one subs, read before the literals' branches, so a
+    ;; count of 0 for it means nothing is seen and the time alone judges)
+    (let [calls (fn [text] (let [n (atom 0) subs0 subs]
+                             (with-redefs [subs (fn [& a] (swap! n inc) (apply subs0 a))] (meta/read-json text))
+                             @n))
+          seen? (= 1 (calls "[\"\\u0041\"]"))
+          lit (when seen? (calls (str "[" (str/join "," (take 3000 (cycle ["true" "false" "null"]))) "]")))]
+      (println (str "      (subs's calls " (if seen? (str "seen: 3,000 literals make " lit) "not seen (compiled): the time judges") ")"))
+      (check "read-json: no subs for a literal (3,000 of them, when subs's calls are seen)" (or (not seen?) (zero? lit))
+             (str lit " calls"))
+      ;; the time, unless the count found the literals quadratic already (a quadratic reader of 300,000 allocates
+      ;; tens of GB and may run out of memory)
+      (if (and seen? (pos? lit))
+        (check "read-json: 300,000 literals read within 10 s: not run, the count found subs per literal" false)
+        (let [k 300000
+              s (str "[" (str/join "," (take k (cycle ["true" "false" "null"]))) "]")
+              t0 (System/nanoTime)
+              v (deref (future (meta/read-json s)) 10000 :timeout)
+              secs (/ (- (System/nanoTime) t0) 1e9)]
+          (println (format "      (300,000 literals: %.2f s)" secs))
+          (check "read-json: 300,000 literals read within 10 s (in place, not (subs s i) each)"
+                 (and (vector? v) (= k (count v)) (= [true false nil] (subvec v 0 3)))
+                 (if (= v :timeout) "timed out after 10 s" (pr-str (if (vector? v) (count v) v)))))))))
+
 (defn -main [& args]
   ;; J2G_UNIT_ONLY=NAME: the one test test-NAME (a fixture's turn by hand)
   (when-let [only (System/getenv "J2G_UNIT_ONLY")]
@@ -4165,6 +4226,7 @@
   (test-world-receiver-reflection)
   (test-inner-ctor-annotations)
   (test-program-meta)
+  (test-read-json-bounds)
   (test-reflective-sites)
   (test-roots-by)
   (test-roots-by-world)

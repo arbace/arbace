@@ -736,7 +736,17 @@ calls members by name must root the members it may call (§10.6; amendment P2, a
     roots its class's initializer (so that `Class.forName` finds it), its constructors when it asks for them
     (`allPublicConstructors`, `allDeclaredConstructors`, a method `<init>`), the members it names, all of them for
     `allPublicMethods`/`allDeclaredMethods`; resource-config's `bundles` their classes' constructors; an entry
-    with `condition.typeReachable` (or `typeReached`) once that class is reached, the others at once;
+    with `condition.typeReachable` (or `typeReached`) once that class is reached, the others at once.
+    **The metadata's JSON** (queue 841, after-tag 66; a decision for the user, built as recommended, not ruled):
+    `meta/read-json` refuses arrays and objects nested deeper than `meta/json-max-nest`, **1000** (alternatives:
+    10,000, or no bound), by an ex-info "JSON: nests D deep at I, past read-json's bound max-nest (1000)" with
+    `{:at I :depth D :max-nest 1000}` (a second argument gives another bound), which `data-metadata-roots` reports
+    among the metadata's `:errors` as it does a malformed file. GraalVM's schema nests 5 deep, as do the
+    repository's two files (test/programs/{prune,reflect-meta}); without a bound the compiled reader died of Go's
+    stack overflow between 100,000 and 1,000,000 levels and the evaluated one threw StackOverflowError near
+    10,000, so 1000 refuses by name on both. The literals `true`, `false` and `null` are compared in place
+    (`String.startsWith` at the offset), not on `(subs s i)`, which made a large array of them quadratic. Held by
+    `bin/j2g-unit`'s `read-json-bounds`;
   - **reflective sites of constant names**, in the program's own classes (`nm/own-class?`): `Class.forName("p.C")`
     and `ClassLoader.loadClass` root C's initializer (rooted, not run: the run initializes as the JVM does, A18);
     `C.class.getMethod("m", ...)`, `getDeclaredMethod` C's
