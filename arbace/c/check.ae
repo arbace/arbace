@@ -514,8 +514,9 @@
 ;; queue 873: an attribute after a declarator's `(` (:c/paren-attrs on the type's form there, a function's on its name too) is the
 ;; type's in that place (gcc's manual, "Attribute Syntax": the attribute specifier list is put on the type the nested declarator is
 ;; applied to). These are type attributes (parse-type applies them); any other, where no pointer stands between it and the
-;; declared name (gcc's ATTR_FLAG_DECL_NEXT, _FUNCTION_NEXT, _ARRAY_NEXT), is passed on to the declaration: its own.
-(def ^:private paren-type-attrs #{"aligned" "vector_size" "mode"})
+;; declared name (gcc's ATTR_FLAG_DECL_NEXT, _FUNCTION_NEXT, _ARRAY_NEXT), is passed on to the declaration: its own. `packed` there
+;; is neither: gcc 15.2 ignores it with a warning ("ignored for type 'int'"; main, off.c), clang packs the member.
+(def ^:private paren-type-attrs #{"aligned" "vector_size" "mode" "packed"})
 
 (defn paren-decl-attrs
   "The attribute forms of a declared name's metadata `m` that stood after a `(` and are the declaration's."
@@ -1029,16 +1030,30 @@
       (vectorize t m)
       (if-let [as (seq (mapcat #(get (:c/spec m) %) [:c/decl-attrs :c/type-attrs]))] (vectorize t {:c/gnu-attrs (vec as)}) t))))
 
+(defn- paren-typed
+  "The type `t` with the type attributes of the parentheses (`pas`, :c/paren-attrs) its declarator stood in."
+  [t pas]
+  (reduce (fn [t as]
+            (let [m {:c/gnu-attrs as}
+                  _ (when-let [[_ args] (when (#{:array :fn} (:k (unq t))) (first (filter #(= "mode" (first %)) (attr-items as))))]
+                      ;; gcc 15.2's error (main, 2026-12-20); a pointer keeps its type
+                      (err! (str "mode '" (str/replace (str (first args)) #"^__|__$" "") "' applied to inappropriate type")))
+                  t (vectorize t m)
+                  al (some #(when (= "aligned" (first %)) (aligned-value (second %))) (attr-items as))]
+              (if al (assoc t :talign al) t)))
+          t pas))
+
+(defn- fn-result
+  "queue 873: a declared or defined function's result type `ret` with the vector_size of its name's metadata `m`, in its
+  declarator's parentheses or with the declaration (gcc's manual: a function's vector_size is its return value's)."
+  [ret m]
+  (:ret (paren-typed (vectorize {:k :fn :ret ret} m) (:c/paren-attrs m))))
+
 (defn parse-type
   "A type form's type (§5.1), with the type attributes of its parentheses (:c/paren-attrs, queue 873)."
   [f]
   (if-let [pas (when (instance? arbace.lang.IMeta f) (:c/paren-attrs (meta f)))]
-    (reduce (fn [t as]
-              (let [m {:c/gnu-attrs as}
-                    t (vectorize t m)
-                    al (some #(when (= "aligned" (first %)) (aligned-value (second %))) (attr-items as))]
-                (if al (assoc t :talign al) t)))
-            (parse-type* f) pas)
+    (paren-typed (parse-type* f) pas)
     (parse-type* f)))
 
 (defn- parse-type*
@@ -3042,7 +3057,7 @@
         _ (when (and kr (seq ps) (>= (std-num) 123))
             (binding [*line* (or (:line (meta ps)) *line*)] (pedwarn! "old-style function definition")))
         ;; the result type first: a struct it defines is the enclosing scope's
-        ret (parse-type (or (:tag (meta ps)) 'int))
+        ret (fn-result (parse-type (or (:tag (meta ps)) 'int)) m)
         ;; c-tails: c-parser.cc, constexpr declares no function (a definition's `{` is no initializer)
         _ (when (:constexpr m) (err! "'constexpr' requires an initialized data declaration"))
         inline-ext (volatile! nil)]
@@ -3083,7 +3098,8 @@
         m (meta nm)
         n (ident nm)]
     (if (vector? ps)
-      (let [t (parse-type (list 'fn ps (or (:tag (meta ps)) 'int)))]
+      (let [t (parse-type (list 'fn ps (or (:tag (meta ps)) 'int)))
+            t (assoc t :ret (fn-result (:ret t) m))]
         (when (:thread_local m) (err! "storage class specifier '_Thread_local' in a function declaration"))
         (record! nm (declare-object! n t m :fn nil false)))
       (let [t (parse-type (:tag m))]

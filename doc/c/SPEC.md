@@ -509,14 +509,16 @@ stood). The place decides the key, so the print puts each back where it stood:
 `(c/var ^{:tag (* ^{:c/paren-attrs [[(__attribute__ ms_abi)]]} (fn [int] void))} r)` is the example; the fixtures of every place are
 `test/c/judge/paren-attrs/`, one program a place. What a nested declarator's attribute means is gcc's "Attribute Syntax": a type attribute
 (`aligned`, `mode`, `vector_size`) is the type's at that point (`char (__attribute__((aligned(16))) *p)` points to an aligned char, `p` itself is not
-aligned); any other (`weak`, `alias`, `packed`, `unused`) is the declaration's when no `*` stands between it and the name. `vector_size` on a pointer,
-an array or a function is its innermost type's, and a pointer keeps its type under `mode`. A parameter's `mode` and `vector_size` count in its
+aligned); any other (`weak`, `alias`, `unused`) is the declaration's when no `*` stands between it and the name. `packed` there does nothing:
+gcc 15.2 ignores it with a warning (`int (__attribute__((packed)) c);` is aligned as ever), where clang packs the member; after the declarator or before
+the specifiers it packs in both. `vector_size` on a pointer is the pointed-to type's, on an array its element's, on a function its return type's, down to
+the innermost. A pointer keeps its type under `mode`; an array or a function in parentheses under it is an error. A parameter's `mode` and `vector_size` count in its
 function's type in every place (queue 873).
 
-**Calling conventions** (queue 873). ci has one, the C target's own, x86_64's System V. `ms_abi` and `preserve_none` are refused by name
+**Calling conventions** (queue 873). ci has one, the C target's own, x86_64's System V. `ms_abi`, and `preserve_none`, which gcc 15.2 does not know and ignores (ci is the stricter there), are refused by name
 (`by-design`, "the calling convention ms_abi (SPEC §14)") wherever the attribute stands, in the program's forms or its headers', also in a cast or
-a `sizeof`; until then they were read and ignored. `cdecl`, `stdcall`, `fastcall`, `thiscall`, `regparm` and `sseregparm` are i386's: gcc
-ignores them on x86_64, with a warning, and so does ci; `sysv_abi` is the default itself.
+a `sizeof`; until then they were read and ignored. `cdecl`, `stdcall`, `fastcall`, `thiscall` and `sseregparm` are i386's: gcc 15.2
+ignores them on x86_64, with a warning, and so does ci; it accepts `regparm(2)` there without one, and `sysv_abi` is the default itself.
 
 **Dropped on purpose,** the meaning unchanged: `__extension__` before a declaration or inside a declarator (it silences pedantic warnings only);
 parentheses in a
