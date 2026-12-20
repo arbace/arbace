@@ -1214,6 +1214,69 @@ CX4b (the fix round after CX4, survey "As built: CX4b, CX5a") adds:
   A `#pragma` that clang reads as a loop hint is the directive, not an attribute of the statement.
 - A dependent construction `T(a)` / `T{a}` is `(cpp/construct T a)` / `(cpp/brace T a)`.
 
+### 18.4 The parse's nesting bound (queue 843, 2026-12-20; a decision for the user, built as recommended, not ruled)
+
+After-tag 69 (829's survey): the native parser (`arbace.repr.cpp.parse`, the round trip's reader and the front end's) recursed
+without a bound. The compiled parse on stage 0 died of Go's stack overflow (the process ended: rc 2, "fatal error: stack
+overflow") on 300,000 prefix operators, on 3,000 nested classes and on 20,000 nested lambdas. It also spent quadratic time on
+nested parentheses: 0.19 s for 1,000, 2.70 s for 4,000, 17.3 s for 10,000, over 300 s for 100,000. The evaluated parse
+threw the evaluator's StackOverflowError near 2,000 parentheses, after 7.9 s.
+
+**The bound.** As repr/c's parse (`arbace.repr.c.parse/*max-nest*`, MAX-NEST) has one:
+- `arbace.repr.cpp.parse/*max-nest*`, **2,000 levels**; `REPR_CPP_MAX_NEST` names another.
+- Each recursion on the input's nesting is one level: a cast-expression (and so each prefix operator and cast), an
+  assignment-expression (and so each parenthesis, conditional and assignment), a statement, a braced list, a declarator, a
+  template argument list, a class specifier, a namespace. A parenthesis is therefore two levels (its assignment-expression and its
+  cast-expression).
+- Past the bound the parse throws a StackOverflowError "repr/cpp: the parse nests beyond *max-nest* (N levels,
+  REPR_CPP_MAX_NEST)". It is an Error, as the evaluated parse's own is, so the parser's tentative parses and declines (which catch
+  ExceptionInfo) let it through.
+- `arbace.repr.cpp/read-cpp-native` refuses the file by name, `{:refused :nest-limit}`: the round trip's "refused" with that class.
+  Another StackOverflowError (the evaluator's own) stays one.
+
+**Why 2,000:**
+- *Real inputs need far less.* The deepest the parser reaches on real inputs is **49 levels**: whim++'s `editor.cpp`; then 38 in
+  clang's `SemaCXX/concepts-subsumption.cpp` and 37 in `printf.cpp`; 30 in libstdc++'s headers parsed whole. These are the
+  deepest files of a lexical scan of the corpora test/cpp/corpora.edn names: g++.dg, g++.old-deja, c-c++-common,
+  libstdc++'s testsuite, headers and sources, gcc/cp, clang's SemaCXX, libc++'s tests, hotspot, wpp and the lexical tests, 50,423
+  files. That scan counted the deepest `(` `[` `{` nesting (71 in libstdc++'s `17_intro/names.cc`, whose parse reaches 11)
+  and the longest run of prefix operators (15). The levels were measured by the parse itself, with the bound lifted and `nest!`
+  observed (.tmp/843/maxdepth.ae). So the bound is about 40 times the deepest real input; clang's own
+  `-fbracket-depth` is 256.
+- *It stops the compiled parse before Go's stack does* on every path stage 0 could measure at the base: nested classes died
+  between 2,000 and 3,000.
+- *It stops the evaluated parse before the evaluator's own limit* for the two paths of the item: 999 parentheses read and 1,000
+  are refused, where the evaluator stops between 1,500 and 2,000. The evaluated parse's deeper limits on other paths still come
+  first and stay its StackOverflowError: nested blocks and braced lists near 5,000, lambdas from about 670 (between 500 and
+  1,000), namespaces below 2,000.
+
+**Alternatives:**
+- 4,000, repr/c's. Then the evaluated parse stops by its own StackOverflowError before the bound on parentheses.
+- 10,000. Then the compiled parse still dies on nested classes.
+- No bound.
+
+**The quadratic parentheses.** At each `(` the primary expression looked for a fold expression: it found the closer by
+skip-balanced! and scanned every token up to it for a `...` at the parentheses' level. That scan is a walk of the rest of the
+nesting at every level. Now:
+- skip-balanced! reads the closer of a `(` `[` `{` from a table made once per parse (`match-table`: the same closer its scan
+  finds, the innermost opener's, another closer passed over; -1 when the stream ends first);
+- the fold test runs only when a `...` lies between the parentheses (`ellipses-between`, a prefix count made once).
+
+100,000 parentheses are refused in about 3.5 s, evaluated; 1,000 read in 0.08 s (1.96 s before).
+
+**Not fixed, named** (each now bounded, still slow below the bound):
+- nested class specifiers (compiled, 500 in 6.7 s, 1,000 in 49 s);
+- `if` chains (20,000 over 60 s compiled; 1,000 in 4.2 s evaluated);
+- template argument lists (20,000 over 60 s compiled);
+- parenthesized declarators (20,000 in 6.5 s compiled).
+
+**The check** (`arbace.repr.cpp.rtcheck/nest-test`, run with the round trip's negative controls, so by the cpp crop's essential
+gate step's `roundtrip-corpus ... --judge own`):
+- at a bound of 40: 38 prefix operators read and 39 are refused by name; 19 parentheses read and 20 are refused; each other
+  counted path reads 3 deep and is refused 120 deep; a file reads after the refusals;
+- at the bound itself: 300,000 prefix operators and 100,000 parentheses are refused by name within 60 s (2.6-6.7 s on the
+  VM's stage 0, evaluated).
+
 ## 19. Sources
 
 - The survey: [CPP-SURVEY.md](CPP-SURVEY.md) §1-§4, §11 (CX1), §12 (CP1-CP14, decided 2026-10-30).

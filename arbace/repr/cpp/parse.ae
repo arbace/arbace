@@ -184,6 +184,9 @@
 (def ^:private ^:const LOCS 18)    ; cpp-tmpl-c: each token's location map, made once (an objects array by token index)
 (def ^:private ^:const LOCI 19)    ; cpp-tmpl-c: the location maps made, each one value kept once (a HashMap: map -> itself)
 (def ^:private ^:const PATTRS 10)   ; the attributes the ptr-operators of the declarator being parsed carried     ; the template header the next declaration is under: its parameters' names (for the injected class name)
+(def ^:private ^:const MATCH 20)   ; queue 843: each ( [ { token's index past its closer, -1 when the stream ends first (an int array, made once)
+(def ^:private ^:const ELLS 21)    ; queue 843: the count of `...` tokens before each index (an int array, made once)
+(def ^:private ^:const DEPTH 22)   ; queue 843: the nesting levels open (nest!), a Long
 
 
 (defn- stv [^P p k] (aget ^objects (.-st p) (int k)))
@@ -198,6 +201,30 @@
       (let [dk (str "dup:" k)] (.put m dk (conj (or (.get m dk) [o]) x))))
     (.put m k x)))
 (defn- st! [^P p k v] (aset ^objects (.-st p) (int k) v))
+
+;; queue 843 (after-tag 69; doc/cpp/SPEC.md, "The parse's nesting bound"): as repr/c's parse (arbace.repr.c.parse/*max-nest*), the
+;; levels of the recursive descent counted where it recurses on the input's nesting (casts and prefix operators, assignment-expressions
+;; and so parentheses, statements, braced lists, declarators, template argument lists, class bodies, namespaces); past *max-nest*
+;; the parse stops with a StackOverflowError naming the bound (an Error, as the evaluated parse's own, which the parser's tentative
+;; parses and declines, catching ExceptionInfo, let through), where the compiled parse recursed until Go's 1 GB stack ended the
+;; process; arbace.repr.cpp/read-cpp-native refuses the file by name (:nest-limit)
+(def ^:dynamic *max-nest*
+  "The parse's nesting bound in levels (a parenthesis is two: its assignment-expression and its cast-expression), 2,000 unless
+  REPR_CPP_MAX_NEST names another."
+  (if-let [v (System/getenv "REPR_CPP_MAX_NEST")] (Long/parseLong v) 2000))
+
+(def nest-message "repr/cpp: the parse nests beyond *max-nest*")
+
+(defn- nest! [^P p]
+  (let [d (inc (long (or (stv p DEPTH) 0)))]
+    (when (> d (long *max-nest*))
+      (throw (StackOverflowError. (str nest-message " (" *max-nest* " levels, REPR_CPP_MAX_NEST)"))))
+    (st! p DEPTH (Long/valueOf d))))
+(defn- unnest! [^P p] (st! p DEPTH (Long/valueOf (dec (long (stv p DEPTH))))))
+(defmacro ^:private nested
+  "body one level deeper (nest!), the level closed however it ends"
+  [p & body]
+  `(do (nest! ~p) (try ~@body (finally (unnest! ~p)))))
 
 (defn- ix ^long [^P p] (aget ^longs (.-ix p) 0))
 (defn- seek! [^P p ^long i] (aset ^longs (.-ix p) 0 i))
@@ -989,6 +1016,7 @@
   :b :e and :pack), the cursor after the > (one half of a split >>)."
   ([^P p] (parse-template-args* p nil))
   ([^P p tmpl]
+  (nested p
   (adv! p)
   (let [bad-arg (volatile! false)
         r (with-gt p false
@@ -1139,7 +1167,7 @@
     (when (and @bad-arg (is? p "::") (is-at? p 1 "template") (identical? :id (tk (nxt p 2))) (is-at? p 3 "<"))
       (seek! p (+ (long (ix p)) 3))
       (perr p "expected template-name before '<' token"))
-    r)))
+    r))))
 
 ;; cpp-indep2: a unit's class-key counts by name (a class-key, the name, no < after it), made once a unit for the rule below
 (def ^:private class-key-counts (java.util.WeakHashMap.))
@@ -1268,14 +1296,54 @@
                   (contains? #{"struct" "class" "union" "enum" "public" "protected" "private" "virtual" "final"} (.-s t))) (recur (inc k))
               :else nil)))))
 
+(defn- match-table
+  "queue 843: MATCH, made once: for each ( [ { token the index past its closer as skip-balanced!'s scan finds it (the innermost
+  opener's closer closes it, another closer is passed over), -1 when the stream ends first; [table index-of-the-first-eof]."
+  [^P p]
+  (or (stv p MATCH)
+      (let [n (.-cnt p) m (int-array n -1) stack (int-array n)
+            eof (loop [i 0 sp 0]
+                  (if (>= i n)
+                    (dec n)
+                    (let [^T t (tok-at p i)]
+                      (cond
+                        (identical? :eof (.-k t)) i
+                        (or (t= t "(") (t= t "[") (t= t "{")) (do (aset stack sp (int i)) (recur (inc i) (inc sp)))
+                        (and (pos? sp) (let [o (ts (tok-at p (aget stack (dec sp))))]
+                                         (or (and (= o "(") (t= t ")")) (and (= o "[") (t= t "]")) (and (= o "{") (t= t "}")))))
+                        (do (aset m (aget stack (dec sp)) (int (inc i))) (recur (inc i) (dec sp)))
+                        :else (recur (inc i) sp)))))
+            r [m eof]]
+        (st! p MATCH r)
+        r)))
+
+(defn- ellipses-between
+  "queue 843: the count of `...` tokens at indices b to e-1 (ELLS, made once)."
+  ^long [^P p ^long b ^long e]
+  (let [^ints c (or (stv p ELLS)
+                    (let [n (.-cnt p) c (int-array (inc n))]
+                      (dotimes [i n] (aset c (inc i) (+ (aget c i) (if (t= (tok-at p i) "...") 1 0))))
+                      (st! p ELLS c)
+                      c))
+        n (.-cnt p)
+        b (max 0 (min b n)) e (max b (min e n))]
+    (- (aget c e) (aget c b))))
+
 (defn- skip-balanced!
-  "The cursor on an opener ( [ { or <: after its closer. False when the stream ends first."
+  "The cursor on an opener ( [ { or <: after its closer. False when the stream ends first. A ( [ { before the stream's
+  first end by match-table (queue 843: each level's scan to its closer made deep parentheses quadratic)."
   [^P p]
   (let [^T o (cur p)
         open (ts o)
-        close ({"(" ")" "[" "]" "{" "}"} open)]
-    (if (= open "<")
+        close ({"(" ")" "[" "]" "{" "}"} open)
+        [^ints m ^long eof] (when (and close (sym? o)) (match-table p))
+        i (ix p)]
+    (cond
+      (= open "<")
       (if-let [e (angle-close p (ix p))] (do (seek! p (inc (long e))) true) false)
+      (and m (< i eof))
+      (let [e (aget m i)] (if (neg? e) (do (seek! p eof) false) (do (seek! p e) true)))
+      :else
       (loop [d 0]
         (let [^T t (cur p)]
           (cond
@@ -1784,6 +1852,7 @@
 (defn parse-assign-expr
   "An assignment-expression (throw and co_yield among them)."
   [^P p]
+  (nested p
   (cond
     (is? p "throw")
     (let [b (ix p)]
@@ -1797,7 +1866,7 @@
       (let [x (if (is? p "{") (parse-braced-init p) (parse-assign-expr p))]
         ;; clang's operand is the promise's yield_value call, whose argument is the written expression
         (node p "CoyieldExpr" b (ne x) {:inner [{:kind "CXXMemberCallExpr" :inner [{:kind "MemberExpr" :name "yield_value"} x]}]})))
-    :else (parse-rhs p (parse-cast-expr p) 2)))
+    :else (parse-rhs p (parse-cast-expr p) 2))))
 
 (defn parse-expr
   "An expression (the comma operator's too)."
@@ -1885,6 +1954,7 @@
 (defn parse-braced-init
   "A braced-init-list { ... } as clang's InitListExpr (designators dropped: clang's semantic form)."
   [^P p]
+  (nested p
   (let [b (ix p)]
     (expect! p "{")
     (with-gt p true
@@ -1950,7 +2020,7 @@
                 desigs (conj desigs (when (seq dz) dz))]
             (cond (accept! p ",") (recur out desigs)
                   (is? p "}") (recur out desigs)
-                  :else (perr p "an initializer list"))))))))
+                  :else (perr p "an initializer list")))))))))
 
 (defn- class-ent-of
   "The class entity a type names (through a typedef or an alias), or nil."
@@ -2542,6 +2612,8 @@
                              (adv! p) (let [c (binding [*in-if* false] (parse-compound-stmt p))] (expect! p ")") (node p "StmtExpr" b (last-ix p) {:inner [c]})))
         ;; a fold expression: an operator then ... (or ... then an operator) at the parentheses' level
         (let [e (do (let [s0 (ix p)] (skip-balanced! p) (let [e (dec (ix p))] (seek! p s0) e)))]
+          ;; (queue 843: no `...` within, no fold: the scan below, at every level of nested parentheses, made them quadratic)
+          (and (pos? (ellipses-between p (inc b) e))
           (loop [j (inc b) d 0]
             (cond (>= j e) false
                   (let [^T x (tok-at p j)] (or (t= x "(") (t= x "[") (t= x "{"))) (recur (inc j) (inc d))
@@ -2551,7 +2623,7 @@
                        (or (and (> j (inc b)) (fold-op-token? (tok-at p (dec j))))
                            (and (< (inc j) e) (fold-op-token? (tok-at p (inc j))))))
                   true
-                  :else (recur (inc j) d))))
+                  :else (recur (inc j) d)))))
         (let [full? (and *full-headers* (not (skim? p)))
               f (when full?
                   (let [r (tentatively p (fn [p] (let [f (parse-fold p)] [f (ix p)])))]
@@ -3018,6 +3090,7 @@
             global (assoc :isGlobal true)))))
 
 (defn parse-cast-expr [^P p]
+  (nested p
   (let [^T t (cur p) s (.-s t) b (ix p)]
     (cond
       (and (t= t "(") (not (is-at? p 1 "{"))
@@ -3134,7 +3207,7 @@
       (or (t= t "__extension__") (t= t "__real") (t= t "__real__") (t= t "__imag") (t= t "__imag__"))
       (let [op (case s ("__real" "__real__") "__real" ("__imag" "__imag__") "__imag" "__extension__")]
         (adv! p) (let [x (parse-cast-expr p)] (node p "UnaryOperator" b (ne x) {:opcode op :isPostfix false :inner [x]})))
-      :else (parse-postfix p (parse-primary p)))))
+      :else (parse-postfix p (parse-primary p))))))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Statements (clang's ParseStmt.cpp)
@@ -3551,6 +3624,7 @@
     [body hs]))
 
 (defn parse-statement [^P p]
+  (nested p
   (let [^T t (cur p) b (ix p)]
     (cond
       (t= t "{") (parse-compound-stmt p)
@@ -3695,7 +3769,7 @@
                     s)]
             (if (seq as) (node p "AttributedStmt" b (ne s) {:inner (conj (vec as) s)}) s))))
       (block-decl-start? p) (parse-block-decl p)
-      :else (let [x (parse-expr p)] (expect! p ";") x))))
+      :else (let [x (parse-expr p)] (expect! p ";") x)))))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Attributes: a node a written attribute, over its own tokens (the converter reads its text and what precedes it)
@@ -5077,6 +5151,7 @@
   "A declarator at the cursor; `mode` :named (a declarator-id, a ( after it a parameter list only when
   isCXXFunctionDeclarator says so), :either (a parameter's), :abstract (a type-id's)."
   [^P p mode]
+  (nested p
   (let [b (ix p)
         saved (stv p PATTRS)
         _ (st! p PATTRS (ArrayList.))
@@ -5185,7 +5260,7 @@
                 (soft-diag! p (dec (long open)) (str "expected declarator before '" (ts (tok-at p (dec (long open)))) "'")))))
         as (into (into pattrs mid) (attr-nodes p))]
     {:ptrs ptrs :name name :ni ni :nested nested :sufs sufs :pack pack :b b :e (aget lastx 0) :attrs as
-     :after (ix p)}))
+     :after (ix p)})))
 
 (defn- apply-suffix [s t]
   (if (:f s)
@@ -5709,6 +5784,7 @@
   "A class-specifier or an elaborated type specifier at its class-key: {:type T :node n}, n the class's node when it
   is defined here or first declared."
   [^P p ds ctx]
+  (nested p
   (let [kb (ix p) kw (ts (cur p))
         hdr (stv p THDR)]
     (st! p THDR nil)
@@ -6197,7 +6273,7 @@
                         (-> (dissoc n :_args :_qn :kind :range)
                             (assoc :inner (vec (concat (targ-nodes p (:args lp) (:tps (:ent qn))) (:inner n))))))
                   n)]
-          {:type (if nm {:t :n :s (if simple nm (name-str p qn)) :ent ent} (assoc (unnamed-type p kw kb) :cs cs :ent ent)) :node n})))))
+          {:type (if nm {:t :n :s (if simple nm (name-str p qn)) :ent ent} (assoc (unnamed-type p kw kb) :cs cs :ent ent)) :node n}))))))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Enumerations
@@ -8939,6 +9015,7 @@
     e))
 
 (defn- parse-namespace [^P p]
+  (nested p
   (let [b (ix p)
         inline (accept! p "inline")
         ;; (cpp-rind: an inline namespace is C++11's: before it GCC's pedwarn "inline namespaces only available with
@@ -9041,7 +9118,7 @@
                        kids (if (next ps) [(mk (next ps) inner true)] inner)]
                    (node p "NamespaceDecl" b e (cond-> {:loc (loc p i) :inner kids} name (assoc :name name) inl (assoc :isInline true) nested (assoc :isNested true)
                                                    (and tags (nil? (next ps))) (assoc :_abi-tags tags)))))]
-        [(mk parts (loop [m members] (if (and (vector? m) (= 1 (count m)) (vector? (first m))) (recur (first m)) m)) false)])))))
+        [(mk parts (loop [m members] (if (and (vector? m) (= 1 (count m)) (vector? (first m))) (recur (first m)) m)) false)]))))))
 
 ;; cpp-read-tail3: [dcl.link]/2 with [lex.string]/7 (translation phase 6): a linkage-specification's string-literal may be the
 ;; concatenation of several, `extern "C" "+" "+"` naming "C++"; one with an encoding-prefix (L, u, U, u8) is no ordinary
@@ -10446,7 +10523,7 @@
   ([toks main src year gnu] (parse-unit toks main src year gnu nil))
   ([^objects toks ^String main ^String src ^long year gnu cache-parts]
   (let [root (sc/new-scope :ns nil {:k :ns :name ""})
-        p (P. toks (alength toks) (long-array 1) (object-array 20) main src year gnu)]
+        p (P. toks (alength toks) (long-array 1) (object-array 23) main src year gnu)]
     (st! p LOCS (object-array (alength toks))) (st! p LOCI (HashMap.))
     (st! p SCOPE root) (st! p ROOT root) (st! p SKIM false) (st! p MTMPL (HashSet.)) (st! p DECLINES 0) (st! p GTOP true)
     (st! p UNNAMED 0) (st! p REASONS (HashMap.)) (st! p CLS nil) (st! p THDR nil) (st! p PATTRS (ArrayList.)) (st! p USES (ArrayList.)) (st! p DECLTYPES (HashMap.)) (st! p DIAGS (ArrayList.)) (st! p GATTRS (HashMap.)) (st! p SPECS (java.util.IdentityHashMap.)) (st! p VOIDS (java.util.HashSet.))

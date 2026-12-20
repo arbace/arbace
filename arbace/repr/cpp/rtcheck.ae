@@ -267,6 +267,62 @@
                     :else (println (str "control " id " fails as it must (" (str/join " " (map (comp name first) judged)) " differ)")))))))
       @bad)))
 
+(defn nest-test
+  "queue 843 (after-tag 69; doc/cpp/SPEC.md, \"The parse's nesting bound\"): the native parse's nesting bound
+  (arbace.repr.cpp.parse/*max-nest*), read as the round trip reads (arbace.repr.cpp/read-cpp-native) from files it writes under
+  WORK/nest. At a bound of 40 levels: 38 prefix operators (`- - ... 1`) read and 39 are refused by name (:nest-limit), 19 parentheses read and
+  20 are refused (a parenthesis two levels: its assignment-expression and its cast-expression); each other counted path (nested
+  blocks, if-statements, braced lists, declarators, template arguments, namespaces, classes, lambdas, conditional and assignment
+  chains) reads 3 deep and is refused 120 deep; a file reads after a refusal. At the bound itself: 300,000 prefix operators and
+  100,000 parentheses refused by name, each within 60 s (about a second on the VM's stage 0, evaluated; before the bound the compiled
+  parse died of Go's stack overflow on the first and spent over 300 s on the second, quadratic). Prints a line a check
+  (`nest-test: ... ok` or `nest-test FAIL ...`); returns the number failing."
+  [^String work]
+  (let [dir (str work "/nest")
+        _ (.mkdirs (java.io.File. dir))
+        mx (resolve 'arbace.repr.cpp.parse/*max-nest*)
+        rep (fn [^String s k] (let [b (StringBuilder.)] (dotimes [_ k] (.append b s)) (str b)))
+        rd (fn [^String nm ^String text]
+             (spit-utf8 (str dir "/" nm) text)
+             (try (rc/read-cpp-native (str dir "/" nm) nm "c++17" [])
+                  (catch Throwable t {:thrown (str (.getName (class t)) ": " (.getMessage t))})))
+        refused? (fn [r] (= :nest-limit (:refused r)))
+        read? (fn [r] (and (map? r) (:forms r) (not (:refused r)) (not (:thrown r))))
+        show (fn [r] (if (read? r) "read" (pr-str (select-keys r [:refused :message :thrown]))))
+        bad (atom 0)
+        check (fn [ok what r] (if ok (println (str "nest-test: " what " ok")) (do (swap! bad inc) (println (str "nest-test FAIL " what ": " (show r))))))
+        neg (fn [k] (str "int x = " (rep "- " k) "1;\n"))
+        paren (fn [k] (str "int x = " (rep "(" k) "1" (rep ")" k) ";\n"))
+        shapes {"blocks" (fn [k] (str "void f() " (rep "{" k) (rep "}" k) "\n"))
+                "if-statements" (fn [k] (str "void f(int c) { " (rep "if (c) " k) "; }\n"))
+                "braced lists" (fn [k] (str "int x[1] = " (rep "{" k) "1" (rep "}" k) ";\n"))
+                "declarators" (fn [k] (str "int " (rep "(" k) "x" (rep ")" k) ";\n"))
+                "template arguments" (fn [k] (str "template <class T> struct A {};\n" (rep "A<" k) "int" (rep ">" k) " a;\n"))
+                "namespaces" (fn [k] (str (rep "namespace n { " k) (rep "}" k) "\n"))
+                "classes" (fn [k] (str (rep "struct S { " k) (rep "};" k) "\n"))
+                "lambdas" (fn [k] (str "auto x = " (rep "[] { return " k) "1" (rep "; }()" k) ";\n"))
+                "conditionals" (fn [k] (str "int c; int x = " (rep "c ? 1 : " k) "1;\n"))
+                "assignments" (fn [k] (str "void f() { int a; " (rep "a = " k) "1; }\n"))}]
+    (if (nil? mx)
+      (check false "the bound arbace.repr.cpp.parse/*max-nest*" {:thrown "not defined"})
+      (with-bindings {mx 40}
+        (let [r (rd "neg38.cpp" (neg 38))] (check (read? r) "38 prefix operators read at a bound of 40" r))
+        (let [r (rd "neg39.cpp" (neg 39))] (check (refused? r) "39 prefix operators refused by name at a bound of 40" r))
+        (let [r (rd "paren19.cpp" (paren 19))] (check (read? r) "19 parentheses read at a bound of 40" r))
+        (let [r (rd "paren20.cpp" (paren 20))] (check (refused? r) "20 parentheses refused by name at a bound of 40" r))
+        (doseq [[what f] (sort shapes)]
+          (let [nm (str/replace what " " "-")
+                r3 (rd (str nm "-3.cpp") (f 3)) r120 (rd (str nm "-120.cpp") (f 120))]
+            (check (read? r3) (str what ": 3 deep read at a bound of 40") r3)
+            (check (refused? r120) (str what ": 120 deep refused by name at a bound of 40") r120)))
+        (let [r (rd "after.cpp" (neg 3))] (check (read? r) "a file read after the refusals" r))))
+    ;; (run without the bound too: before it, the evaluated parse threw the evaluator's StackOverflowError)
+    (doseq [[what nm text] [["300,000 prefix operators" "neg300k.cpp" (neg 300000)] ["100,000 parentheses" "paren100k.cpp" (paren 100000)]]]
+      (let [t0 (System/nanoTime)
+            r (deref (future (rd nm text)) 60000 {:thrown "not done in 60 s"})]
+        (check (refused? r) (format "%s refused by name at the bound (%s levels) within 60 s (%.1f s)" what (some-> mx deref) (/ (- (System/nanoTime) t0) 1e9)) r)))
+    @bad))
+
 (defn judge
   "The levels of each file of WORK's list, against the known file: WORK/results.tsv (name, verdict, class, read, l1,
   l3, l4 g++, l4 clang, text forms) and WORK/summary.edn; prints the table's line. Exit status 1 when a file fails."
@@ -495,7 +551,8 @@
                                          (str/join (for [r (sort-by first rows)] (str "  " (pr-str (first r)) " " (if (and (= (second r) "known") (not= (nth r 2) "-")) (pr-str [:known (keyword (nth r 2))]) (keyword (second r))) "\n")))
                                          " }}\n"))
                         (println (str "rtcheck: recorded " (count rows) " results of " okey " in " rfile)))))
-      (let [ctl-bad (if (and (not record?) (seq controls-file)) (controls work controls-file names qual) 0)]
+      ;; queue 843: the parse's nesting bound held with the controls (nest-test)
+      (let [ctl-bad (if (and (not record?) (seq controls-file)) (+ (controls work controls-file names qual) (nest-test work)) 0)]
         (System/exit (if (or (seq fails) held-bad unheld shrinks (seq stale) unknown improved-fail (pos? ctl-bad)) 1 0))))))
 
 (defn known-rejected
