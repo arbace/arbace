@@ -198,6 +198,9 @@ equal, no judge differs and one judge is `same`.
     The count was a scan of the brackets outside strings and comments over 57,089 modules: llvm-project 23.1.5's
     llvm/test, llvmi's packs (test/llvm/ir: c, rt, tx), the worktree's lowered modules, test/ (the kernel's fixtures,
     the probes, the essential copies) and rsi's IR packs (test/rust/ir). So the bound is 83 times the deepest module.
+    The scan counts brackets, not the reader's levels. Read with `REPR_LLVM_MAX_NEST` lowered, the five deepest by the scan
+    take at most 10 levels: Bitcode/shuffle.ll and MC/MachO/cstexpr-gotpcrel-64.ll are refused at 9. The essential round
+    trip (43 modules) and llvmi's essential subset (10) pass at a bound of 16.
   - The alternative is 10,000, which is above the evaluated reader's death.
 - **A refusal ends the reading.** In mode :full's partial reading, the refusal ends the reading as an LLParser error does.
   The level is not given back on a throw.
