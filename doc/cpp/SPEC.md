@@ -750,6 +750,13 @@ The C forms' §9 (directives as forms, macro invocations, `:full`'s text) with t
 - **Additions.** `__cplusplus`, `__has_cpp_attribute`, `__has_include`, `#include_next`, `__VA_OPT__`, raw string literals
   `R"d(...)d"` (a raw string never has directives inside), `import` and `module` and `export` as pp-tokens at the start of a
   line (C++20's module directives: `(cpp/import <h>)` forms, §15), `#pragma once` and `#pragma GCC ...` (C's), `_Pragma`.
+- **The `_Pragma` operator** (after-tag 249) is C's form, `^:c/operator (c/pragma "pack(push, 1)")`, its text the `#pragma` line
+  the preprocessor makes of it, placed by its offset between the items, members and statements as a `#pragma` line is, and
+  printed as the operator, `_Pragma("pack(push, 1)")`, on its own line; one inside an item makes that item its text, which keeps it.
+  Before, the reader dropped it, written or through a macro, and `pack`'s changed the sizes. **Open for the user (the author's
+  recommendation, as built):** a macro invoked between the items whose expansion is only `_Pragma` operators is the operators it
+  makes, at the invocation: the macro's name is not kept, its pragmas are. The alternative, the invocation as its text, keeps the
+  name but makes the pragma a text the forms do not read.
 - **Search list.** The C++ list has the compiler's own include directory **last** (g++ and clang agree on the first five
   entries: libstdc++'s three directories, `/usr/include/fortify`, `/usr/include`; then `/usr/lib/gcc/.../15.2.0/include` for g++
   and `/usr/lib/llvm23/lib/clang/23/include` for clang); in C, CS32 (a) puts the compiler's directory first. The host data

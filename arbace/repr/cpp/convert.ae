@@ -3343,6 +3343,27 @@
           (recur (if (or (in-cmt? b) (in-cond? b) (continued? b)) out (conj out {:off b :end e :form f :module true}))))
         out))))
 
+(def ^:dynamic *pragma-ops*
+  "After-tag 249: the main file's _Pragma operators the preprocessor ran ({:off :text}, arbace.repr.cpp.native's :pragma-ops: :off the
+  operator's ( or the invocation of the macro that wrote it, :text the #pragma line it made), or nil"
+  nil)
+
+(defn- pragma-op-directives
+  "The _Pragma operators of *pragma-ops* as directives: ^:c/operator (c/pragma TEXT) at the operator's `_Pragma` (or at the macro's
+  name), placed between the items as a #pragma line is (one inside an item makes it a text, which keeps it)."
+  [^String s]
+  (vec (for [{:keys [off text]} *pragma-ops*
+             :let [off (long off)
+                   b (if (and (< off (.length s)) (= \( (.charAt s (int off))))
+                       (let [j (loop [j off] (if (and (pos? j) (Character/isWhitespace (.charAt s (int (dec j))))) (recur (dec j)) j))]
+                         (when (and (>= j 7) (= "_Pragma" (subs s (int (- j 7)) (int j)))) (- j 7)))
+                       off)
+                   e (when b (if (= b off)
+                               (loop [j off] (if (and (< j (.length s)) (let [c (.charAt s (int j))] (or (Character/isLetterOrDigit c) (= c \_)))) (recur (inc j)) j))
+                               (let [q (.indexOf s ")" (int (or (literal-end s (long (.indexOf s "\"" (int off)))) off)))] (if (neg? q) (inc off) (inc q)))))]
+             :when (and b (str/starts-with? text "#pragma"))]
+         {:off b :end e :text (subs s (int b) (int e)) :verb "_Pragma" :depth 0 :form (with-meta (list 'c/pragma (str/trim (subs text 7))) {:c/operator true})})))
+
 (defn active-directives
   "The directives the print keeps: those outside every conditional group, and those inside an executed one that are
   not conditionals themselves (`executed`, the lines of the main file's directives the preprocessor executed, as
@@ -3388,7 +3409,7 @@
   [nodes ^String src ^String main executed]
   (let [texts (atom {})]
     (binding [*src* src *main* main *texts* texts *dropped* (atom {}) *toks* (with-attrs (or *expanded* (source-index src))) *asm?* (boolean (re-find #"\b(?:asm|__asm|__asm__)\b" src))
-              *directives* (vec (sort-by :off (concat (active-directives src executed) (module-lines src))))
+              *directives* (vec (sort-by :off (concat (active-directives src executed) (module-lines src) (pragma-op-directives src))))
               *line-dirs* (vec (for [d (directive-lines src) :when (and (= "line" (:verb d)) (zero? (long (:depth d))))
                                      :let [m (re-find #"^#\s*line\s+(\d[\d']*)" (:text d))] :when m]
                                  [(:end d) (Long/parseLong (str/replace (second m) "'" ""))]))]
