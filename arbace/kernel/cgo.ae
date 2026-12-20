@@ -61,7 +61,8 @@
 ;; (test/core/kernel/cgo-return-struct.c, queue 822's review) zero-ret: return; in a function of an integer returns 1;
 ;; raise-throw: a struct's zero return spelled (zero S), which repr/go's printer refuses (raise-fn's guard must leave that
 ;; function machine by name, the rest raised). Queue 863's, each at its rule: init-designator, literal-room (cgo-inits.c),
-;; opaque-store (cgo-agg-whole.c), overflow-narrow (cgo-overflow.c), vec-lane (cgo-vectors.c).
+;; opaque-store (cgo-agg-whole.c), overflow-narrow (cgo-overflow.c), vec-lane (cgo-vectors.c), block-static
+;; (cgo-block-statics.c).
 (def ^:private fault (System/getenv "CGO_FAULT"))
 (defn- fault? [nm] (= fault nm))
 
@@ -1580,6 +1581,8 @@
       flat.addr (let [p (first vs)]
                   (case (:place p)
                     :mem (:addr p)
+                    ;; a function's address: its code's, as a function decayed (&f)
+                    nil (if (:fn p) (fn-addr p) (machine! "an address-taken local"))
                     (machine! "an address-taken local")))
       flat.deref {:place :mem :addr (first vs) :ct ct :g (place-g ct)}
       ;; va_arg (queue 803): the builder's vaarg, the va_list's pointer read and advanced once (ci.VaArgAt's, or a Go
@@ -2110,6 +2113,10 @@
   [v t]
   (every? (fn [{:keys [v str]}] (or str (and (go-const? v) (empty? (:s v))))) (init-leaves v t)))
 
+(defn- go-init? "Whether v is constants a Go variable of type t can be initialized with." [v t]
+  (try (and (const-init? v t) (do (init-expr v t true) true))
+       (catch arbace.lang.ExceptionInfo e (if (:cgo/machine (ex-data e)) false (throw e)))))
+
 (defn- zero-init? [v t]
   (every? (fn [{:keys [v str]}] (and (not str) (go-const? v) (zero? (double (:c v))))) (init-leaves v t)))
 
@@ -2119,7 +2126,7 @@
 (defn- frame-place [off t]
   {:place :mem :addr {:e (frame-addr off) :g 'int64 :s [] :reads #{'base}} :ct t :g (place-g t)})
 
-(declare declare-go-local frame-only?)
+(declare declare-go-local frame-only? crt-static-place)
 
 (defn- frame-init
   "An object at place p in crt's memory initialized from a list or a string literal (the C frame's, a compound literal's): its
@@ -2196,8 +2203,17 @@
   (let [a (attrs op) pv (first (op-res op))
         ct (:c.type a)
         static? (:static (:m (:c.res a)))
-        off (when-not static? (get (:frame @*f*) pv))]
+        off (when-not static? (get (:frame @*f*) pv))
+        why (when static?
+              (cond (not= :ok (get (:fates @*f*) pv)) "an address-taken local"
+                    (frame-only? ct) "a block-scope static of no Go value"
+                    (and init (not (go-init? init ct))) "a block-scope static of no constant initializer"))]
     (cond
+      why
+      (let [p (crt-static-place op why)]
+        (swap! *f* update :vars assoc pv p)
+        (when-let [nm (:name (:c.res a))] (swap! *f* assoc-in [:cenv nm] p))
+        [])
       off
       (let [p (frame-place off ct)]
         (swap! *f* update :vars assoc pv p)
@@ -2207,6 +2223,15 @@
               (:g p) (let [v (rounded (conv init (:g p))) [s [e]] (seqv [v])] (conj (vec s) (place-write p e)))
               :else (machine! "a frame aggregate initialized from a value")))
       :else (declare-go-local op init))))
+
+(defn- crt-static-place
+  "A block-scope static no Go variable holds (its address taken, an array of it decayed, a type of no Go value, an initializer
+  of addresses; queue 863, CR4b-Q27 (a)): the program's static in crt's memory, as a file-scope one, its initializer the
+  loader's. Fault (test/core/kernel/cgo-block-statics.c): block-static, the static before it."
+  [op why]
+  (let [pv (first (op-res op)) ct (:c.type (attrs op)) i (or (get (:static-idx @*f*) pv) (machine! why))]
+    (when (contains? (:tls *ctx*) i) (machine! "a thread-local object"))
+    {:place :mem :addr {:e (list 'aget 'G (if (fault? "block-static") (dec (long i)) i)) :g 'int64 :s []} :ct ct :g (place-g ct)}))
 
 (defn- declare-go-local [op init]
   (let [a (attrs op) pv (first (op-res op))
@@ -2532,7 +2557,7 @@
         m1 (for [[kk us] (group-by (comp key-of second) ls)
                  :let [bg (get bgroups kk)]
                  :when (and (= (count bg) (count us)) (= 1 (count (set (map (comp :loc second) bg)))))
-                 [[pv] [_ loc id]] (map vector us (sort-by (fn [[_ l]] (or (:off l) (:k l) (:slot l) 0)) bg))]
+                 [[pv] [_ loc id]] (map vector us (sort-by (fn [[_ l]] (or (:off l) (:k l) (:slot l) (when (symbol? (:idx l)) (Long/parseLong (subs (name (:idx l)) 2))) 0)) bg))]
              [pv loc id])
         left (let [done (set (map #(nth % 2) m1))] (group-by (comp :name first) (remove #(done (nth % 2)) bs)))
         m2 (for [[pv e] ps :let [bg (get left (:name e))] :when (= 1 (count bg))] [pv (second (first bg))])]
@@ -2570,6 +2595,9 @@
                               (machine! "an object of the C frame the builder does not place"))
                             [pv (:off l)])))]
     (swap! *f* assoc :fsize (or fs (:frame fr))
+           ;; a block-scope static's index in the linked program, for one no Go variable can hold (crt-static-place)
+           :static-idx (into {} (for [[pv l] locs :when (= :static (:loc l)) :let [x (:idx l) ; ?sL: static L of the unit, its index the link's
+                                         i (get (:static-map *ctx*) (if (symbol? x) (Long/parseLong (subs (name x) 2)) x))] :when i] [pv i]))
            :frame-ranges (vec (for [[pv t] in-frame] [(get offs pv) (max 1 (csize t))])))
     (when (seq offs) (swap! *f* assoc :frame offs :uses-t true))))
 
@@ -3212,6 +3240,7 @@
         recs (recs-of unit)
         ctx {:recs recs :unsigned-char (boolean (:unsigned-char u)) :no-builtin (boolean (:no-builtin u)) :fn-ids fn-ids
              :frame-sizes (into {} (for [[nm id] fn-ids :when (contains? frames id)] [nm (get frames id)])) :statics statics :strings strings
+             :static-map (into {} (map-indexed (fn [l i] [l (when i (long i))]) smap0))
              :compiled compiled :tls tls :gname gname :ftypes ftypes
              :fn-frames fn-frames :centries (checker-entries u) :aggs (atom {}) :asm-volatile (census/asm-volatile-ops unit)
              :label-codes (into {} (for [c cmds :when (and (= 'code (first c)) (number? (second c)) (> (count c) 8))]
