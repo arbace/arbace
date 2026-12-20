@@ -9064,7 +9064,7 @@ lines at 13:24-13:32 UTC and 50 at 13:33-13:42 (a child that ends before its age
 its start). L3: under D3. L4: js-bun-build's print at `ARBACE_PRINT_JOBS=2`, the step's `:mem-gib 6`. L5: the caps above.
 
 
-### 29.17 The essential rows without a unit (queue 866)
+### 29.17 The essential rows without a unit; the shim's twin (queue 866)
 
 **The 42 rows without a unit.** §29.12's `:refused {:no-unit 42}` names no construct, host function or module kind that the
 lowering lacks. Every one of the 42 is a negative test of test262 whose frontmatter says `phase: parse`, `type: SyntaxError`
@@ -9111,3 +9111,47 @@ narrows J-S2-D7 (a), whose alternatives stay the user's.*
 
 Its control (js-run-sample's four `rejected` rows): `var x = ;` run on both sides as a test that expects a SyntaxError at parse
 (`refused no-unit`), that expects nothing, a ReferenceError, or a SyntaxError at run time (each `refused rejected`).
+
+**The shim's twin.** js/hello is a Go js/wasm program run as Node runs one: the shim's driver (go/arbace/jsi/shim) evaluates
+Go's own wasm_exec_node.js, which requires wasm_exec.js, on jsi's page world, and WebAssembly's JavaScript API over wai runs the
+module. Its twin is `corejs.Run(aotshim.Main)` (bin/lib/core/js-shim-build, `.tmp/core-js/shim/shimjs`), the third driver made
+so. The glue's two scripts are its units, lowered by arbace.kernel.js and attached; the program's own `eval` is code made at run
+time (§29.15); wai, WebAssembly's API and Node's part (fs, process) are leaves in Go. The row is equal when the status,
+standard output and standard error (less the `jsi aot:` line) are jsi's and the counts 0 and 0, jsi's output first held to the
+program's `want.out`. Each run is under `ulimit -v` 4 GiB, within the verb's 8 GiB. The shim's driver now marks a file's unit
+known at build and prints its AOT counts in an AOT program (`known`, `shimAOT`), as jsi's page verb does (D5): the shim alone
+prints nothing new; the shim's key moves, jsi's does not (the shim is out of it).
+
+| control | the change | expected |
+|---|---|---|
+| shim-leaf-buffer | the driver's `--stale-buffer`: a memory's buffer not made again at a grow (a WebAssembly leaf answering wrongly) | js/hello `different` |
+| shim-withheld | wasm_exec.js's unit left out of the index | `refused absent` |
+| shim-runtime-off | `CORE_JS_RUNTIME=off`: the program's eval left to jsi's machine | `refused run-time` |
+
+**DECISION J-S4-D11: the shim's row.** *Built: (a), as recommended; not ruled. It replaces J-S4-D9 (a), which left it for this
+slice.*
+- (a) **The twin built; its units the glue's two scripts by name; a script the driver compiles that no index entry holds is
+  found by its count (`absent`), not by a trace.**
+- (b) The units traced from jsi's run, as the Bun twin's (D7): a log in the shim's driver for two fixed files.
+- (c) The whole corpus of the shim (its 45 rows: syscall/js's tests, the scene) on the twin: the essential list names js/hello
+  alone; the other rows are the next step for this verb.
+- *Recommended: (a).*
+
+Failing first: a twin over the base's shim (its print with `known` and `shimAOT` taken out) is `refused nocount` and two of the
+three controls fail (11:17:08-11:17:15 UTC). A mutant that marks no unit known: js/hello stays equal, but shim-withheld reads
+`equal` (the withheld glue passes as code made at run time, lowered then) and fails. `JS_RUN_LOWER_FAULT=shift-loc` fails the
+judge of the program's eval.
+
+**Measured** (2026-12-20, this host, stage 0, GOMAXPROCS 4, another heavy job beside part of it): `bin/core-kernel js-run-hosts
+--record`, 11:17:35 to 11:32:53 UTC, rc 0: 11 rows, 11 equal, 0 different, 0 refused, every control ok; js/hello's 2 units on
+the evaluator (88 functions), its eval lowered at run time (1 unit, judged pass, the kernel's). js-run-sample: 17 cases, 22
+controls ok. js-run --essential: 1,037 runs, 995 equal, 0 different, 42 refused no-unit, each row's result and steps as before.
+At the shim's new key (96f40338…): `bin/jsi page --check --essential` (page 1 of 1, 9 controls; shim 1 of 1, 3 controls) and
+`bin/jsi shim --check` (45 rows pass, 12 controls held). jsi's key is unchanged, bbf8a301….
+
+The gate step designed in §29.16 takes these inputs too: bin/lib/core/js-shim-build, bin/lib/jsi/shim.bash, go/arbace/jsi/shim.ae,
+go/arbace/jsi/shim, test/wasm/js/hello; its controls three more. Not added.
+
+The main host's runs (owed), on linux-amd64, with §29.16's: `bin/core-kernel js-run-sample` (17 cases, 22 controls),
+`bin/core-kernel js-run --essential` (the record: 995 equal, 42 refused no-unit), `bin/core-kernel js-run-hosts` (11 equal), and
+`bin/jsi shim --check` at the shim's new key (45 pass, 12 controls held).

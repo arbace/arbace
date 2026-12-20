@@ -1,8 +1,9 @@
 # CR11's JavaScript evaluator on the core with the hosts' worlds (J-S4's first slice, queue 821; doc/core/SPEC.md §29.16),
 # sourced by bin/core-kernel after bin/lib/core/js and bin/lib/core/js-run for `bin/core-kernel js-run-hosts [--record]`.
 #
-# The essential page rows (test/js/essential-page.txt) and Bun rows (test/js/essential-bun.txt) on the evaluator: each program
-# run by its host's driver twice, on jsi (the oracle) and on the twin (the driver with corejs: jscore for jsi's page world,
+# The essential page rows (test/js/essential-page.txt: the page's apps and the shim's programs) and Bun rows
+# (test/js/essential-bun.txt) on the evaluator: each program run by its host's driver twice, on jsi (the oracle) and on the twin
+# (the driver with corejs: jscore for jsi's page world, bin/lib/core/js-shim-build's shimjs for the shim (queue 866, §29.17),
 # bin/lib/core/js-bun-build's bunjs for the Bun driver), the host's APIs leaves (the page world's WebIDL bindings, the Bun
 # host's modules and Bun's layer's Go, Go), the event loop the host's (CR11-J7: the page's frames, the Bun host's timers, I/O
 # and jobs run by the driver around the core's code), every unit the program's host compiles from its files lowered by
@@ -11,13 +12,14 @@
 # code made at run time lowered then (§29.15), dumped (CORE_JS_DUMP, a child's too) and judged after the twin's runs by J-S1's judge
 # and the kernel's lowering (js-run's js_run_runtime; 1 on a failure; JS_RUN_LOWER_FAULT the by-hand mutant's). A page row is equal when everything the run writes (its status, its output, its
 # errors, its frames and its IDL census) is jsi's and no function ran on jsi's machine (the driver's `jsi aot:` counts 0 and
-# 0); a Bun row (an ID of the list: test/* the bun:test suite's rows) when its check rows are jsi's, the check's controls held
+# 0); a shim row (js/NAME, a Go js/wasm program through Go's own glue, WebAssembly over wai a leaf) when its status, its output
+# and its errors are jsi's, its counts 0 and 0 and jsi's output the program's want.out; a Bun row (an ID of the list: test/* the bun:test suite's rows) when its check rows are jsi's, the check's controls held
 # as on jsi, the units the twin compiled the ones traced on jsi, every child the host spawned a twin with its variables (its
 # line in the twin's log, unless a signal ended it before: JSI_BUN_SPAWN_LOG; else refused child) and the twin's processes'
 # counts (JSI_BUN_AOT_COUNTS, a line a process, children included) 0 and 0; different when anything differs; refused, in a class, when a unit or a function was left
-# to jsi's machine (CLASS/OP, absent/-, unattached/-, run-time/-, nocount/-) or when the row's driver has no twin yet
-# (driver/NAME: the shim's, a build of its own). The controls: a leaf answering wrongly (the page: a binding dropped, a
-# binding's call refused; Bun: the check's own controls of a leaf's deliberate fault, run on the twin and held), a unit
+# to jsi's machine (CLASS/OP, absent/-, unattached/-, run-time/-, nocount/-) or when no driver here runs
+# the row's program (driver/-). The controls: a leaf answering wrongly (the page: a binding dropped, a
+# binding's call refused; the shim: a WebAssembly memory's buffer not made again at a grow; Bun: the check's own controls of a leaf's deliberate fault, run on the twin and held), a unit
 # withheld and code made at run time left to jsi's machine (CORE_JS_RUNTIME=off), each run on the twin alone, must fail the
 # row. Rows in $work/js-run-hosts/rows.tsv (ID RESULT CLASS DETAIL); the record test/core/kernel/js-run-hosts-results.edn
 # ({:rows {"ID" "RESULT[ CLASS]"}}): --record writes it after a run with no difference, else the run is held to it. Every Bun
@@ -34,9 +36,10 @@ js_hosts_page_run() { # OUT EXE PAGE [INDEX] -- ARGS...: one run of the page ver
   sed -n 's/^jsi aot: interp-static \([0-9]*\) interp-dynamic \([0-9]*\) unit \(.*\)$/\1\t\2\t\3/p' "$o/err.all" | tail -1 > "$o/counts"
 }
 
-js_hosts_verdict() { # JSI CORE: a row's RESULT CLASS DETAIL from two runs' directories (js_hosts_page_run's)
+js_hosts_verdict() { # JSI CORE [FILES]: a row's RESULT CLASS DETAIL from two runs' directories (js_hosts_page_run's; FILES the
+  # outputs held to jsi's, js_hosts_shim_run's fewer)
   local j=$1 c=$2 f st dy u
-  for f in status out err frames.edn census.tsv; do
+  for f in ${3:-status out err frames.edn census.tsv}; do
     cmp -s "$j/$f" "$c/$f" || { printf 'different\t-\t%s differs: %s\n' "$f" "$(diff "$j/$f" "$c/$f" | grep -m1 '^[<>]' | cut -c1-120)"; return; }
   done
   [ -s "$c/counts" ] || { printf 'refused\tnocount\tno count (the twin registered nothing)\n'; return; }
@@ -50,6 +53,69 @@ js_hosts_verdict() { # JSI CORE: a row's RESULT CLASS DETAIL from two runs' dire
   fi
   [ "$dy" -gt 0 ] && { printf 'refused\trun-time\t%s functions of code made at run time on jsi'"'"'s machine\n' "$dy"; return; }
   printf 'equal\t-\t%s units on the evaluator\n' "$(grep -c '^core ' "$c/units.log" 2>/dev/null || echo 0)"
+}
+
+js_hosts_shim_run() { # OUT EXE NAME INDEX WASM-ARGS [VAR=VALUE...]: one run of test/wasm/js/NAME by the shim's driver EXE
+  # (bin/lib/jsi/shim.bash's shim_own_run, under its own ulimit -v 4 GiB and 10 minutes), WASM-ARGS more of its options: OUT/{status,
+  # out,err} (err less the counts' line), OUT/counts, OUT/rt; 1 when the program does not build
+  local o=$1 exe=$2 n=$3 idx=$4 more=$5 d msg; shift 5
+  rm -rf "$o" "$o.rt" "$o.log"; mkdir -p "$o.rt"
+  msg=$( js_run_clean; export JSI_SHIM_EXE=$exe
+    [ -z "$idx" ] || { export CORE_JS_UNITS=$idx CORE_JS_LOG=$o.log; JS_RUN_DUMP=$o.rt js_run_dump_env; }
+    [ $# = 0 ] || export "$@"
+    shim_own_run "$n" "$o" $more ) || { echo "   FAIL js/$n: $msg"; return 1; }
+  mv "$o.rt" "$o/rt"; [ ! -f "$o.log" ] || mv "$o.log" "$o/units.log"
+  mv "$o/err" "$o/err.all"
+  grep -v '^jsi aot: ' "$o/err.all" > "$o/err" || true
+  sed -n 's/^jsi aot: interp-static \([0-9]*\) interp-dynamic \([0-9]*\) unit \(.*\)$/\1\t\2\t\3/p' "$o/err.all" | tail -1 > "$o/counts"
+}
+
+js_hosts_shim() { # W LIST: the shim's rows (LIST's js/NAME) into W/rows.tsv and their controls (§29.17); 1 on a failed control or step
+  local w=$1 h=$1/shim rc=0 n shimjs goroot name how expect res more idx
+  local -a names=() vars
+  mapfile -t names < <(awk '$1 ~ /^js\// { sub(/^js\//, "", $1); print $1 }' "$2")
+  [ ${#names[@]} -gt 0 ] || return 0
+  goroot=$(jscorp_goroot)
+  ( unset JSI_SHIM_EXE; export ARBACE_PRINT_JOBS=${ARBACE_PRINT_JOBS:-2}; shim_build ) || return 1
+  if [ -n "${CORE_JS_SHIM_EXE:-}" ]; then shimjs=$CORE_JS_SHIM_EXE
+  else "$root/bin/lib/core/js-shim-build" --ensure || return 1; shimjs=$root/.tmp/core-js/shim/shimjs; fi
+  mkdir -p "$h/s" "$h/runs"
+  # the units: Go's glue, the script the driver runs as Node would and the one it requires (both sloppy scripts), lowered by jsi
+  printf 'g1\tsloppy\t%s\ng2\tsloppy\t%s\n' "$goroot/lib/wasm/wasm_exec_node.js" "$goroot/lib/wasm/wasm_exec.js" > "$h/units.tsv"
+  js_shards "$h" 1 "$h/core" || return 1
+  js_run_index "$h"
+  echo "core.js hosts: the shim: $(wc -l < "$h/units.tsv") units of Go's glue: $(grep -c $'\t-\t' "$h/index.tsv" || true) left to jsi's machine by the lowering"
+  for n in "${names[@]}"; do
+    [ -f "$root/test/wasm/js/$n/main.go" ] && [ "$n" != scene ] ||
+      { printf 'js/%s\trefused\tdriver\tnot a program of test/wasm/js run by wasm_exec_node.js\n' "$n" >> "$w/rows.tsv"; continue; }
+    js_hosts_shim_run "$h/runs/$n.jsi" "$shim_dir/shim" "$n" "" "" || return 1
+    js_hosts_shim_run "$h/runs/$n.core" "$shimjs" "$n" "$h/index.tsv" "" || return 1
+    # jsi's run is the oracle only when it meets wai's own statement of the program
+    cmp -s "$h/runs/$n.jsi/out" "$root/test/wasm/js/$n/want.out" || { echo "   FAIL js/$n: jsi's output is not its want.out"; rc=1; }
+    js_run_runtime "$h/runs/$n.core" "$shimjs" > "$h/runs/$n.core/runtime.txt" || rc=1
+    sed "s|^core\.js run: |core.js hosts: js/$n: |" "$h/runs/$n.core/runtime.txt"
+    printf 'js/%s\t%s\n' "$n" "$(js_hosts_verdict "$h/runs/$n.jsi" "$h/runs/$n.core" "status out err")" >> "$w/rows.tsv"
+  done
+  # the controls, on the twin alone: a leaf that answers wrongly (WebAssembly's memory: its buffer not made again at a grow), a
+  # unit withheld (the required glue's) and code made at run time (the program's eval) left to jsi's machine
+  while IFS='|' read -r name n how expect; do
+    [[ " ${names[*]} " == *" $n "* ]] || continue
+    idx=$h/index.tsv; more=; vars=()
+    case $how in
+      withheld) awk -F'\t' '$1 !~ /\/wasm_exec\.js$/' "$h/index.tsv" > "$h/withheld.idx"; idx=$h/withheld.idx ;;
+      --*) more=$how ;;
+      *) vars=("$how") ;;
+    esac
+    js_hosts_shim_run "$h/runs/ctl-$name" "$shimjs" "$n" "$idx" "$more" ${vars[@]+"${vars[@]}"} || { rc=1; continue; }
+    res=$(js_hosts_verdict "$h/runs/$n.jsi" "$h/runs/ctl-$name" "status out err" | tr '\t' ' ')
+    if [ "${res#"$expect"}" != "$res" ]; then printf '   ok   control %s: %s [%s]\n' "$name" "$res" "$expect"
+    else printf '   FAIL control %s: %s [%s]\n' "$name" "$res" "$expect"; rc=1; fi
+  done <<'CONTROLS'
+shim-leaf-buffer|hello|--stale-buffer|different
+shim-withheld|hello|withheld|refused absent
+shim-runtime-off|hello|CORE_JS_RUNTIME=off|refused run-time
+CONTROLS
+  return $rc
 }
 
 js_hosts_bun_check() { # OUT EXE INDEX [VAR=VALUE...]: the essential Bun check on EXE (INDEX: the twin's units, else jsi's own
@@ -172,6 +238,7 @@ run_js_run_hosts() {
   . "$root/bin/lib/repr-js/build.bash"
   . "$root/bin/lib/jsi/page.bash"
   . "$root/bin/lib/jsi/bun.bash"
+  . "$root/bin/lib/jsi/shim.bash"
   jsi_build || return 1; exe=$(jsi_exe)
   if [ -n "${CORE_JS_EXE:-}" ]; then core=$CORE_JS_EXE; else "$root/bin/lib/core/js-build" --ensure || return 1; core=$root/.tmp/core-js/jscore; fi
   w=$work/js-run-hosts; rm -rf "${w:?}"; mkdir -p "$w/s" "$w/build" "$w/runs"
@@ -196,8 +263,8 @@ run_js_run_hosts() {
     sed "s|^core\.js run: |core.js hosts: page/$app: |" "$w/runs/page-$app.core/runtime.txt"
     printf 'page/%s\t%s\n' "$app" "$(js_hosts_verdict "$w/runs/page-$app.jsi" "$w/runs/page-$app.core")" >> "$w/rows.tsv"
   done
-  # the shim's rows (js/NAME): the shim's driver (go/arbace/jsi/shim) is a build of its own, its twin not built yet
-  awk '$1 ~ /^js\// { printf "%s\trefused\tdriver\tthe shim'"'"'s driver, a build of its own: its twin with the evaluator not built (J-S4'"'"'s next slice)\n", $1 }' "$list" >> "$w/rows.tsv"
+  # the shim's rows (js/NAME): the shim's driver (go/arbace/jsi/shim), a build of its own, and its twin
+  js_hosts_shim "$w" "$list" || rc=1
   # Bun's rows: the Bun driver's essential check on jsi and on its twin
   js_hosts_bun "$w" || rc=1
   awk -F'\t' '{ printf "   %s %s%s: %s\n", $2, $1, ($3 == "-" ? "" : " (" $3 ")"), $4 }' "$w/rows.tsv"

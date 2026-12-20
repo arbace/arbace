@@ -122,19 +122,29 @@ shim_run() {
 
 shim_clean() { head -1 "$1" | cut -c1-160 | tr '\t"\\' '  /'; }
 
-# shim_own NAME [WANT-NAME [EXTRA...]]: a program's run through wasm_exec_node.js, judged against its statement (WANT-NAME:
-# another program's, for the controls; EXTRA: more of the driver's options); a row
-shim_own() {
-  local n=$1 wd=$root/test/wasm/js/${2:-$1} exe o opts=() a st want pre=() post=()
-  shift; [ $# -gt 0 ] && shift
-  exe=$(shim_build_own "$n") || { printf 'js/%s\tfail\t%s\n' "$n" "$exe"; return; }
-  o=$work/runs/$n${1:+-ctl}; rm -rf "$o"; mkdir -p "$o/scratch"
+# shim_own_run NAME OUTDIR [EXTRA...]: a program built and run through wasm_exec_node.js with its args file's options and
+# arguments (EXTRA: more of the driver's options); 1 and the build's message on stdout when it does not build (also called by
+# bin/lib/core/js-hosts for the core's twin)
+shim_own_run() {
+  local n=$1 o=$2 exe a opts=() pre=() post=()
+  shift 2
+  exe=$(shim_build_own "$n") || { echo "$exe"; return 1; }
+  rm -rf "$o"; mkdir -p "$o/scratch"
   if [ -f "$root/test/wasm/js/$n/args" ]; then
     for a in $(cat "$root/test/wasm/js/$n/args"); do opts+=("${a//SCRATCH/$o/scratch}"); done
   fi
   while [ ${#opts[@]} -gt 0 ] && [ "${opts[0]#--}" != "${opts[0]}" ]; do pre+=("${opts[0]}" "${opts[1]}"); opts=("${opts[@]:2}"); done
   post=(${opts[@]+"${opts[@]}"})
   shim_run "$o" node ${pre[@]+"${pre[@]}"} "$@" "$goroot/lib/wasm/wasm_exec_node.js" "$exe" ${post[@]+"${post[@]}"}
+}
+
+# shim_own NAME [WANT-NAME [EXTRA...]]: a program's run through wasm_exec_node.js, judged against its statement (WANT-NAME:
+# another program's, for the controls; EXTRA: more of the driver's options); a row
+shim_own() {
+  local n=$1 wd=$root/test/wasm/js/${2:-$1} o st want msg
+  shift; [ $# -gt 0 ] && shift
+  o=$work/runs/$n${1:+-ctl}
+  msg=$(shim_own_run "$n" "$o" "$@") || { printf 'js/%s\tfail\t%s\n' "$n" "$msg"; return; }
   st=$(cat "$o/status")
   want=0; [ -f "$wd/want.status" ] && want=$(cat "$wd/want.status")
   if [ "$st" != "$want" ]; then

@@ -1,0 +1,53 @@
+#!/bin/bash
+# The shim's twin (doc/core/SPEC.md §29.17; queue 866): the shim's driver (go/arbace/jsi/shim: Go's js/wasm programs on jsi's page
+# world through the browser's glue, WebAssembly over wai) with JavaScript's evaluator on the core, as bin/lib/core/js-build makes
+# jscore over jsi's command: the shim's print (bin/lib/jsi/shim.bash's shim_build, keyed by its own key), its package main as the
+# library aotshim, go/arbace/corejs printed beside it by repr/go, and a main package calling corejs.Run(aotshim.Main), built by
+# TamaGo's go (CGO_ENABLED=0) into .tmp/core-js/shim/shimjs: the shim's command, with the units of CORE_JS_UNITS attached and code
+# made at run time lowered then. Its units are lowered by jsi (jsi lower: the same go/arbace/js the shim compiles with, a glue's
+# script at the same options). Keyed: .tmp/core-js/shim/key (the shim's key, the forms, repr/go, this script); --ensure keeps a
+# build whose key is the checkout's. The shim's print at ARBACE_PRINT_JOBS=2 unless set (as js-bun-build's).
+# GOCACHE: the shim's own. Usage: bin/lib/core/js-shim-build [--ensure]
+set -euo pipefail
+root=$(cd "$(dirname "$0")/../../.." && pwd)
+. "$root/bin/lib/tmpdir.bash"
+. "$root/bin/lib/repr-js/corpora.bash"
+. "$root/bin/lib/jsi/shim.bash"
+out=$root/.tmp/core-js/shim
+goroot=$(jscorp_goroot)
+mkdir -p "$out"; exec 9>"$out/build.lock"; flock 9
+key() {
+  { shim_key
+    (cd "$root" && find go/arbace/corejs.ae go/arbace/corejs bin/lib/core/js-shim-build bin/repr-go bin/lib/repr-go-host.bash \
+       arbace/repr/go.ae arbace/repr/go -type f | LC_ALL=C sort | xargs sha256sum); } | sha256sum | cut -c1-64
+}
+if [ "${1:-}" = --ensure ]; then
+  if [ -x "$out/shimjs" ] && [ "$(cat "$out/key" 2>"$TMPDIR/js-shim-build-key.err")" = "$(key)" ]; then
+    echo "kept $out/shimjs (its key the checkout's)" >&2; exit 0
+  fi
+elif [ -n "${1:-}" ]; then echo "usage: bin/lib/core/js-shim-build [--ensure]" >&2; exit 2
+fi
+k=$(key)
+rm -f "$out/key"
+( unset JSI_SHIM_EXE; export ARBACE_PRINT_JOBS=${ARBACE_PRINT_JOBS:-2}; shim_build )
+pm=$shim_dir/print/mod
+[ -d "$pm/js/page/wasm" ] && [ -d "$pm/jsi/shim" ] || { echo "js-shim-build: no print of the shim's driver at $pm" >&2; exit 1; }
+mod=$out/mod
+rm -rf "$mod"; mkdir -p "$mod/aotshim" "$mod/corejs" "$mod/cmd/shimjs"
+printf 'module arbace\n\ngo 1.27\n' > "$mod/go.mod"
+for d in "$pm"/*/; do
+  d=$(basename "$d"); [ "$d" = jsi ] || ln -s "$pm/$d" "$mod/$d"
+done
+for f in "$pm"/jsi/shim/*.go; do
+  sed -e '0,/^package main$/s//package aotshim/' -e 's/^func main() {$/func Main() {/' "$f" > "$mod/aotshim/$(basename "$f")"
+done
+grep -q '^func Main() {$' "$mod"/aotshim/*.go || { echo "js-shim-build: the driver's main not found in its print" >&2; exit 1; }
+ARBACE_PATH="$root" "$root/bin/repr-go" print --layout lines --no-line-directives "$root/go/arbace/corejs.ae" "$mod/corejs" \
+  > "$out/print.log" 2>&1 || { cat "$out/print.log" >&2; exit 1; }
+printf 'package main\n\nimport (\n\t"arbace/aotshim"\n\t"arbace/corejs"\n)\n\nfunc main() { corejs.Run(aotshim.Main) }\n' > "$mod/cmd/shimjs/main.go"
+(cd "$mod" && export GOROOT="$goroot" GOTOOLCHAIN=local GOFLAGS= GOWORK=off GO111MODULE=on GOPROXY=off CGO_ENABLED=0 GOENV=off \
+   GOCACHE="${JSI_SHIM_GOCACHE:-$shim_dir/gocache}" GOMAXPROCS=${GOMAXPROCS:-2} &&
+   "$goroot/bin/go" build -p 2 -trimpath -buildvcs=false -o "$out/shimjs.new" ./cmd/shimjs)
+mv -f "$out/shimjs.new" "$out/shimjs"
+printf '%s\n' "$k" > "$out/key"
+echo "built $out/shimjs" >&2
