@@ -1,9 +1,9 @@
 /* Loops the raiser left to cf2g before queue 863 (doc/core/SPEC.md §14.13), a program of bin/core-kernel cgo-sample: each run
-   must equal ci's. A for whose step is several statements (i++, j--) is Go's one parallel assignment when no part reads what one
-   before it wrote, else its step ends the body; a do-while with a continue is Go's for over a truth value, its condition the
-   step; a continue that must pass statements (a step of several, a condition with effects) finds them at the body's head, passed
-   the first time. The raiser's faults do-continue (a
-   continue ends the loop) and step-parallel (a dependent step made one assignment) break it (cgo-controls). */
+   must equal ci's. A for whose step is several statements (i++, j--) is Go's one parallel assignment when no part reads what
+   one before it wrote, else its step ends the body; a do-while with a continue is Go's for over a truth value, its condition
+   the step; a continue that must pass statements (a step of several, a condition with effects) finds them at the body's head,
+   passed the first time. The raiser's faults do-continue (a continue ends the loop) and step-parallel (a dependent step made
+   one assignment) break it (cgo-controls). */
 #include <stdio.h>
 
 /* independent: i, j = i+1, j-1 */

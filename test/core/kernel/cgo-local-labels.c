@@ -1,8 +1,9 @@
 /* GNU's __label__ and a block's typedef taken plain (doc/core/SPEC.md §14.13, CR4b-Q28; queue task 863), a program of
    bin/core-kernel cgo-sample: each run must equal ci's. A declaration of labels local to a block emits nothing; cstruct keeps
    it as its C form (core.form), the one cause of the census's 12 functions :unraised before. Plain when the labels are the
-   function's own; machine by name, :local-label, when a nested function jumps to the enclosing one's label (outer). Two blocks labelling one name
-   are :local-label too, and no fixture: cf2g's Go of such a function labels it twice (gc refuses it, the raiser aside). */
+   function's own; machine by name, :local-label, when a nested function jumps to the enclosing one's label (outer). Two blocks
+   labelling one name are :local-label too, and no fixture: cf2g's Go of such a function labels it twice (gc refuses it, the
+   raiser aside). */
 #include <stdio.h>
 
 /* 980526-1's shape: labels as values, declared */
