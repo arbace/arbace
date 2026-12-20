@@ -2972,7 +2972,12 @@ attribute, and `export_name` kept the mangled symbol (828's review, L4).
      left undefined.
    - **M5: global_asm! read as tokens** (mono's rs-tokens and global-asm-lines): comments dropped, strings cooked or raw,
      the forms `()`, `[]`, `{}`; refused by name: a call inside macro_rules!, a call under an attribute (#[cfg] not
-     evaluated), an operand (`sym`, `const`), options(..), a placeholder. HIR's GlobalAsm stays after-tag 129 (b).
+     evaluated), an operand (`sym`, `const`), options(..), a placeholder. HIR's GlobalAsm stays after-tag 129 (b). The
+     review's probes are test/core/k2/probes/m5_*.rs and l6_*.rs, outside run.bash's default glob, run as
+     `K2_STD=1 test/core/k2/probes/run.bash test/core/k2/probes/m5_*.rs test/core/k2/probes/l6_*.rs`: g1, g2 and g10 (a
+     comment, a string) run with no module asm, g6 to g9 (braces, a tab, a raw string, a module) with `.weak target`, g3, g4
+     and g5 stop at the front with "mono: global_asm!: ..." by name, l6's two with "expand: unsafe attribute used without
+     unsafe" (the front's "the pipeline failed" line, not run.bash's `refused (` form: no `// expect:` line, proposed).
    - **M6: a shim's object with an attribute the Rust static does not carry** (`aligned`): the shim refused by name
      (c2r-tu-shim-aligned.c). Carrying the alignment (`#[repr(align)]` on a wrapper) is proposed.
    - **L1, L4, L5, L6** as items 6, 7, the gate's MEASURED line and item 5 say.
