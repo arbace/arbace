@@ -8967,8 +8967,8 @@ timeout of 30 minutes; the page runs under `ulimit -v` 4 GiB and 10 minutes.
 
 | control | the change | expected |
 |---|---|---|
-| leaf-drop | `jsi page --drop GPURenderPassEncoder.setVertexBuffer` (a WebIDL binding missing) | page/scene `different` |
-| leaf-bad-call | `jsi page --bad-call GPUQueue.writeBuffer=arg` (a binding's call refused) | page/scene `different` |
+| leaf-drop | `jsi page --drop GPURenderPassEncoder.setVertexBuffer` (a WebIDL binding missing) | page/scene `different`, its message "pass.setVertexBuffer is not a function" (held since queue 866's review) |
+| leaf-bad-call | `jsi page --bad-call GPUQueue.writeBuffer=arg` (a binding's call refused) | page/scene `different`, its message "Failed to execute 'writeBuffer' on 'GPUQueue'" (held since queue 866's review) |
 | withheld | app/main.js's unit left out of the index | page/scene `refused absent` |
 | leaf bun:sqlite | the check's `_control/sqlite-get-last` (`JSI_BUN_SQLITE_FAULT=get-last`) on the twin | held: sqlite/basics fails |
 | leaf HTTP engine | the check's `_control/wire-canonicalized-names` (`--fault canonicalize-headers`) on the twin | held: serve/wire fails |
@@ -9126,13 +9126,13 @@ module. Its twin is `corejs.Run(aotshim.Main)` (bin/lib/core/js-shim-build, `.tm
 so. The glue's two scripts are its units, lowered by arbace.kernel.js and attached; the program's own `eval` is code made at run
 time (§29.15); wai, WebAssembly's API and Node's part (fs, process) are leaves in Go. The row is equal when the status,
 standard output and standard error (less the `jsi aot:` line) are jsi's and the counts 0 and 0, jsi's output first held to the
-program's `want.out`. Each run is under `ulimit -v` 4 GiB, within the verb's 8 GiB. The shim's driver now marks a file's unit
+program's `want.out`. Each run is under its own `ulimit -v` 4 GiB; the verb sets no cap over them or over the builds. The shim's driver now marks a file's unit
 known at build and prints its AOT counts in an AOT program (`known`, `shimAOT`), as jsi's page verb does (D5): the shim alone
 prints nothing new; the shim's key moves, jsi's does not (the shim is out of it).
 
 | control | the change | expected |
 |---|---|---|
-| shim-leaf-buffer | the driver's `--stale-buffer`: a memory's buffer not made again at a grow (a WebAssembly leaf answering wrongly) | js/hello `different` |
+| shim-leaf-buffer | the driver's `--stale-buffer`: a memory's buffer not made again at a grow (a WebAssembly leaf answering wrongly) | js/hello `different`, its message "RangeError: the length is past the ArrayBuffer's end" |
 | shim-withheld | wasm_exec.js's unit left out of the index | `refused absent` |
 | shim-runtime-off | `CORE_JS_RUNTIME=off`: the program's eval left to jsi's machine | `refused run-time` |
 
@@ -9144,6 +9144,9 @@ slice.*
 - (c) The whole corpus of the shim (its 45 rows: syscall/js's tests, the scene) on the twin: the essential list names js/hello
   alone; the other rows are the next step for this verb.
 - *Recommended: (a).*
+
+A leaf control holds its fault's own message too, so a run that fails otherwise (an option the driver does not know: its
+usage, status 2) no longer passes for it.
 
 Failing first: a twin over the base's shim (its print with `known` and `shimAOT` taken out) is `refused nocount` and two of the
 three controls fail (11:17:08-11:17:15 UTC). A mutant that marks no unit known: js/hello stays equal, but shim-withheld reads

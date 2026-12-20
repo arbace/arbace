@@ -55,6 +55,16 @@ js_hosts_verdict() { # JSI CORE [FILES]: a row's RESULT CLASS DETAIL from two ru
   printf 'equal\t-\t%s units on the evaluator\n' "$(grep -c '^core ' "$c/units.log" 2>/dev/null || echo 0)"
 }
 
+js_hosts_control() { # NAME RES EXPECT PHRASE OUT: a control's line: ok when its verdict RES begins with EXPECT and its run wrote
+  # PHRASE (the fault's own message, in OUT/out or OUT/err; none when empty), so that a run failing otherwise (an option the
+  # driver does not know) never holds it; 1 otherwise
+  local name=$1 res=$2 expect=$3 phrase=$4 o=$5 m="[$3${4:+, $4}]"
+  if [ "${res#"$expect"}" = "$res" ]; then printf '   FAIL control %s: %s %s\n' "$name" "$res" "$m"; return 1; fi
+  if [ -n "$phrase" ] && ! grep -qF -- "$phrase" "$o/out" "$o/err"; then
+    printf '   FAIL control %s: %s, without its message: %s %s\n' "$name" "$res" "$(head -1 "$o/err" | cut -c1-120)" "$m"; return 1; fi
+  printf '   ok   control %s: %s %s\n' "$name" "$res" "$m"
+}
+
 js_hosts_shim_run() { # OUT EXE NAME INDEX WASM-ARGS [VAR=VALUE...]: one run of test/wasm/js/NAME by the shim's driver EXE
   # (bin/lib/jsi/shim.bash's shim_own_run, under its own ulimit -v 4 GiB and 10 minutes), WASM-ARGS more of its options: OUT/{status,
   # out,err} (err less the counts' line), OUT/counts, OUT/rt; 1 when the program does not build
@@ -71,7 +81,7 @@ js_hosts_shim_run() { # OUT EXE NAME INDEX WASM-ARGS [VAR=VALUE...]: one run of 
 }
 
 js_hosts_shim() { # W LIST: the shim's rows (LIST's js/NAME) into W/rows.tsv and their controls (§29.17); 1 on a failed control or step
-  local w=$1 h=$1/shim rc=0 n shimjs goroot name how expect res more idx
+  local w=$1 h=$1/shim rc=0 n shimjs goroot name how expect phrase res more idx
   local -a names=() vars
   mapfile -t names < <(awk '$1 ~ /^js\// { sub(/^js\//, "", $1); print $1 }' "$2")
   [ ${#names[@]} -gt 0 ] || return 0
@@ -98,7 +108,7 @@ js_hosts_shim() { # W LIST: the shim's rows (LIST's js/NAME) into W/rows.tsv and
   done
   # the controls, on the twin alone: a leaf that answers wrongly (WebAssembly's memory: its buffer not made again at a grow), a
   # unit withheld (the required glue's) and code made at run time (the program's eval) left to jsi's machine
-  while IFS='|' read -r name n how expect; do
+  while IFS='|' read -r name n how expect phrase; do
     [[ " ${names[*]} " == *" $n "* ]] || continue
     idx=$h/index.tsv; more=; vars=()
     case $how in
@@ -108,10 +118,9 @@ js_hosts_shim() { # W LIST: the shim's rows (LIST's js/NAME) into W/rows.tsv and
     esac
     js_hosts_shim_run "$h/runs/ctl-$name" "$shimjs" "$n" "$idx" "$more" ${vars[@]+"${vars[@]}"} || { rc=1; continue; }
     res=$(js_hosts_verdict "$h/runs/$n.jsi" "$h/runs/ctl-$name" "status out err" | tr '\t' ' ')
-    if [ "${res#"$expect"}" != "$res" ]; then printf '   ok   control %s: %s [%s]\n' "$name" "$res" "$expect"
-    else printf '   FAIL control %s: %s [%s]\n' "$name" "$res" "$expect"; rc=1; fi
+    js_hosts_control "$name" "$res" "$expect" "$phrase" "$h/runs/ctl-$name" || rc=1
   done <<'CONTROLS'
-shim-leaf-buffer|hello|--stale-buffer|different
+shim-leaf-buffer|hello|--stale-buffer|different|RangeError: the length is past the ArrayBuffer's end
 shim-withheld|hello|withheld|refused absent
 shim-runtime-off|hello|CORE_JS_RUNTIME=off|refused run-time
 CONTROLS
@@ -270,8 +279,8 @@ run_js_run_hosts() {
   awk -F'\t' '{ printf "   %s %s%s: %s\n", $2, $1, ($3 == "-" ? "" : " (" $3 ")"), $4 }' "$w/rows.tsv"
   # the controls (each on the twin alone, its subject's jsi run the reference): a leaf that answers wrongly fails its row (the
   # page world's binding dropped, a binding's call refused), and a unit withheld is found
-  local name subj how expect res
-  while IFS='|' read -r name subj how expect; do
+  local name subj how expect phrase res
+  while IFS='|' read -r name subj how expect phrase; do
     app=${subj#page/}; mapfile -t args < <(jsi_page_args "$app")
     case $how in
       withheld) awk -F'\t' '$1 !~ /\/app\/main\.js$/' "$w/index.tsv" > "$w/withheld.idx"
@@ -280,11 +289,10 @@ run_js_run_hosts() {
          js_hosts_page_run "$w/runs/ctl-$name" "$core" "$w/build/$app" "$w/index.tsv" -- ${args[@]+"${args[@]}"} "${extra[@]}" ;;
     esac
     res=$(js_hosts_verdict "$w/runs/page-$app.jsi" "$w/runs/ctl-$name" | tr '\t' ' ')
-    if [ "${res#"$expect"}" != "$res" ]; then printf '   ok   control %s: %s [%s]\n' "$name" "$res" "$expect"
-    else printf '   FAIL control %s: %s [%s]\n' "$name" "$res" "$expect"; rc=1; fi
+    js_hosts_control "$name" "$res" "$expect" "$phrase" "$w/runs/ctl-$name" || rc=1
   done <<'CONTROLS'
-leaf-drop|page/scene|--drop GPURenderPassEncoder.setVertexBuffer|different
-leaf-bad-call|page/scene|--bad-call GPUQueue.writeBuffer=arg|different
+leaf-drop|page/scene|--drop GPURenderPassEncoder.setVertexBuffer|different|TypeError: pass.setVertexBuffer is not a function
+leaf-bad-call|page/scene|--bad-call GPUQueue.writeBuffer=arg|different|Failed to execute 'writeBuffer' on 'GPUQueue'
 withheld|page/scene|withheld|refused absent
 CONTROLS
   n=$(wc -l < "$w/rows.tsv")
@@ -293,9 +301,9 @@ CONTROLS
   got=$(awk -F'\t' 'BEGIN { printf "{:rows {" } { printf "%s\n  \"%s\" \"%s%s\"", (NR > 1 ? "" : ""), $1, $2, ($3 == "-" ? "" : " " $3) } END { print "}}" }' "$w/rows.tsv")
   if [ -n "$record" ]; then
     [ $rc = 0 ] || { echo "core.kernel js-run-hosts: not recorded: the run failed"; return 1; }
-    { printf '%s\n' ";; CR11's JavaScript evaluator on the core with the hosts' worlds (doc/core/SPEC.md §29.16; bin/core-kernel js-run-hosts" \
-        ";; --record): the essential page and Bun rows, each run by its host's driver on jsi and on the twin, judged by jsi's run;" \
-        ";; generated: each row's result, and a refused row's class."
+    { printf '%s\n' ";; CR11's JavaScript evaluator on the core with the hosts' worlds (doc/core/SPEC.md §29.16, §29.17; bin/core-kernel" \
+        ";; js-run-hosts --record): the essential page, shim and Bun rows, each run by its host's driver on jsi and on the twin," \
+        ";; judged by jsi's run; generated: each row's result, and a refused row's class."
       echo "$got"; } > "$rec"
     echo "core.kernel js-run-hosts: recorded test/core/kernel/js-run-hosts-results.edn"
   else
