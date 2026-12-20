@@ -215,10 +215,20 @@ equal, no judge differs and one judge is `same`.
   42,702 of the 44,893 `.ll` files of llvm-project 23.1.5's llvm/test, every one up to 50 KB and 250 of the 2,441 larger
   (42,054 read), and the essential round trip is unchanged. The 30 MB type and the 15 MB metadata are refused by name in 0.05 s, 0.6 GB.
   - One order changes: an exception of the lexer itself (a quoted name's malformed `\XX` escape, which `unescape` does
-    not read) came before any refusal; now it comes when the lexer reaches it, so a refusal more than 4,096 tokens
-    before it comes first.
+    not read) came before any refusal; now it comes when the lexer reaches it. The lexer has lexed from 1 to 4,097 tokens
+    past the furthest token the parse asked for, as the batches fall, so a refusal more than 4,097 tokens (plus the
+    parse's lookahead) before the bad escape always comes first; closer, either may (853's review, F4: the exception
+    first at 1 and 3,001 tokens after a refusal at token 2; the refusal first at 4,001 to 4,101 tokens after one at token
+    8,192, and at 4,091 after one at token 5,002). With no refusal before it, the exception comes as before.
   - A summary entry's skip (LLParser's `skipModuleSummaryEntry`) still lexes to its closing parenthesis: a `gv:` tuple
     5M parentheses deep (10 MB) is refused by name after lexing all of it, in 2.7 GB (the base: 5.8 GB).
+  - Memory follows where the depth sits, not the bound alone (853's review, F5): the parse keeps every token it has asked
+    for (it looks back and backtracks) and the forms of what it has read, so the bound acts before the rest of the text
+    is lexed, not before the text before the deep part. Evaluated, peak RSS under `ulimit -v` 8 GiB, a 32 MB text made
+    in the process: a type 1,000,000 deep first, then 1.1M flat globals, refused by name in 0.0 s at 0.73 GB, 4,097
+    tokens lexed (the base: 43.4 s, 5.51 GB); 25 MB of flat globals, then that type, refused in 65.4 s at 4.08 GB,
+    5,506,368 tokens lexed (the base: 81.3 s, 5.83 GB); a flat 1,000,000-element array read in 29.7 s at 2.11 GB (the
+    base: 28.3 s, 2.26 GB).
   - `read-tokens` reads from a cursor `lex` gave, `tokens-lexed` tells how far it lexed (bounds-test's judge).
 - **A refusal ends the reading.** In mode :full's partial reading, the refusal ends the reading as an LLParser error does.
   The level is not given back on a throw.
