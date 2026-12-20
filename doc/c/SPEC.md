@@ -530,31 +530,61 @@ constant expression) or `:c/alignas-type` (a type): `alignas(16) char buf[64]` i
 Whether a `c/var` is a definition, a tentative definition or a declaration, and its linkage, are C's
 rules over its storage class and scope (6.2.2, 6.9.2), derived.
 
-**Variably modified objects** (queue 838, after-tag 59). C23 6.7.7.3p2 (C11 6.7.6.2p2) is a constraint: an identifier
-of variably modified type has no linkage and block or function prototype scope, and an object of static or thread
-storage duration has no variable length array type. The checker refuses its breaches, each on its line with gcc 15.2's
-words (c-decl.cc):
+**Variably modified objects** (queue 838, after-tag 59; its fix round). C23 6.7.7.3p2 (C11 6.7.6.2p2) is a constraint:
+an identifier of variably modified type has no linkage and block or function prototype scope, and an object of static or
+thread storage duration has no variable length array type. The checker refuses its breaches, each on its line with gcc
+15.2's words (c-decl.cc), once where gcc gives one:
 - grokdeclarator's `variably modified 'x' at file scope`: a file-scope object (`static`, `extern`, `_Thread_local`,
   `thread_local` or none), a pointer to a VLA too, a file-scope `typedef`, a member of a structure or union defined at
-  file scope;
-- `object with variably modified type must have no linkage`: a block-scope `extern` one;
-- finish_decl's `storage size of 'x' isn't constant`: a block-scope `static` or thread-local object of variable size (a
-  VLA, an array of them, a structure with a VLA member: GNU's).
-- grokdeclarator's `size of array has non-integer type` (gcc names the array): a size whose type is not integral
-  (6.7.7.3p1), its size then 1 as gcc's, not a VLA, so no "variably modified" follows it (gcc.dg/pr93573-2.c's dg-bogus).
+  file scope, a function declared or defined at file scope with a variably modified return type (after-tag 142). As gcc
+  does, each VLA in the declared type then gets size 1, so a later use of the typedef, structure or object is not
+  refused again, and an initializer is no "variable-sized object" (an array variable only through its element gets size
+  1 too, where gcc keeps its own constant size);
+- `object with variably modified type must have no linkage`: a block-scope `extern` object, and beside it finish_decl's
+  `storage size of 'x' isn't constant` when its size is not constant (`extern int a[k];`, not `extern int (*p)[k];`);
+- `non-nested function with variably modified type`: a block-scope function declaration, with no storage class or
+  `extern`, whose return type is variably modified (a GNU nested function's definition is not one);
+- finish_decl's `storage size of 'x' isn't constant`: a block-scope `static` object of variable size (a VLA, an array
+  of them, a structure with a VLA member: GNU's);
+- `function-scope 'x' implicitly auto and declared '_Thread_local'`: a block-scope `_Thread_local` or `thread_local`
+  object with neither `static` nor `extern`, whatever its type, an automatic object after it (after-tag 140; gcc names
+  `__thread` for that spelling, which the forms do not keep);
+- grokdeclarator's `size of array 'x' has non-integer type` (`size of unnamed array ...` in a type name): a size whose
+  type is not integral (6.7.7.3p1), its size then 1 as gcc's, not a VLA, so no "variably modified" follows it
+  (gcc.dg/pr93573-2.c's dg-bogus).
+
+**A size gcc folds.** gcc folds an address constant to an integer (c-fold.cc): the offsetof idiom `(char *) &((T *)
+0)->m - (char *) 0`, `(size_t) &((T *) K)->m`. Such a size is no integer constant expression. At file scope gcc keeps it
+constant with a pedwarn "variably modified 'x' at file scope" (c-decl.cc:7385-7398), an error under `-pedantic-errors`
+(gcc.dg/vla-18.c), a warning otherwise (gcc.dg/pr25682.c). The checker folds what gcc folds of these forms: a member
+(`->`, `.`, at a constant offset) or an element (a constant index) of a pointer constant `(T *) K`, its address, that
+address cast to an integer type, and two such addresses' difference, with the arithmetic over the folded integer after
+it. Such a size is constant, with the pedwarn at file scope when the size is the cast or the difference itself (the
+pedwarn is not carried through arithmetic on it). A floating constant's cast (`(int)(3.0 + 0.5)`) was already folded,
+with no pedwarn. What gcc also folds and the checker does not: the difference of two addresses of one named object (`&a[3]
+- &a[1]`, `(char *) &s.b - (char *) &s`) and comparisons of addresses. Such a size is a VLA to the checker, refused at
+file scope, where gcc only pedwarns. In a block, gcc takes a folded size that is no integer constant expression for a
+variable one (c-decl.cc:7399-7400, 7463-7465), so by this reading of c-decl.cc gcc refuses a block-scope `static` of
+such a size. The checker takes it as constant and accepts it (owed to a gcc run).
 
 A block-scope `static` pointer to a VLA, an automatic VLA and a parameter's VLA stay as they were. Before, the checker
 let these declarations through: the builder refused a static VLA ("size of an incomplete type"), and a pointer, a typedef
-or a member at file scope ran. test/c/judge/static-vla.c holds the refusals; static-vla-ok-run.c holds what the
-constraint allows, run. Two choices, built as recommended, **not ruled**:
+or a member at file scope ran. test/c/judge/static-vla.c holds the refusals and the cases that stay accepted,
+static-vla-pedantic.c the folded sizes under `-pedantic-errors`, and static-vla-ok-run.c runs what the constraint
+allows. c.judge-test pins every line's messages. Three choices, built as recommended, **not ruled**:
 
 > **Q838-D1. A block-scope static's test.** (a) Its size is not constant (gcc's DECL_SIZE: a structure with a VLA member
 > too); built. (b) Its type is a VLA (the constraint's words, a GNU structure of variable size let through).
 > **Recommendation: (a)**: it is gcc's, and the builder could not lay such a static out anyway.
 
-> **Q838-D2. Beyond objects.** (a) A file-scope `typedef` and a file-scope structure's member of variably modified type
-> refused too, as gcc refuses them; built. (b) Objects alone (the item's words). **Recommendation: (a)**: the same
-> grokdeclarator test in gcc, one diagnostic family.
+> **Q838-D2. Beyond objects.** (a) A file-scope `typedef`, a file-scope structure's member and a function's return type
+> of variably modified type refused too, as gcc refuses them; built. (b) Objects alone (the item's words).
+> **Recommendation: (a)**: the same grokdeclarator test in gcc, one diagnostic family.
+
+> **Q838-D3. A size gcc folds from an address constant.** (a) Folded as gcc folds it, constant, gcc's pedwarn at file
+> scope; built. (b) A VLA as before, with a pedwarn instead of the error where the size reads no object (the review's
+> second option). **Recommendation: (a)**: the size and every `sizeof` after it are gcc's values, and a `static` of it
+> runs; (b) would keep such a structure or typedef variable in size. The block-scope difference above is (a)'s.
 
 ### 6.3 `c/declare`: functions
 
