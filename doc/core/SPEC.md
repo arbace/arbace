@@ -1934,11 +1934,11 @@ first, and measured the lists again.
 | the whole list, 1,632 programs | census P3 / P2 / P1 / M | raiser P3 / P2 / P1 / M | machine where the census says plain | programs not raised |
 |---|---|---|---|---|
 | 64c03b27c | 2,118 / 2,930 / 713 / 27 | 1,998 / 2,575 / 578 / 637 | 610 | 2 (ieee/fp-cmp-2, pr69691) |
-| this slice | 2,118 / 2,935 / 716 / 26 | 2,078 / 2,867 / 691 / 159 | 133 | 0 |
+| this slice | 2,118 / 2,935 / 716 / 26 | 2,078 / 2,867 / 690 / 160 | 134 | 0 |
 
-(The counts are of the functions the link keeps; the census's record counts 5,834, M 37 → 36.) 478 functions went from machine
-to plain, seven more came with the two programs, and none went from plain to machine. 1,402 programs' own Go is the same text; the
-other 230 were built and run. The reasons, functions each (a function has the first the raiser meets, so one taken can show
+(The counts are of the functions the link keeps; the census's record counts 5,834, M 37 → 36.) 477 functions went from machine
+to plain, seven more came with the two programs, and none went from plain to machine. 1,341 programs' own Go is the same text; the
+other 291 are the ones to build and run (below). The reasons, functions each (a function has the first the raiser meets, so one taken can show
 another):
 
 | reason | before | after |
@@ -1955,7 +1955,7 @@ another):
 | a VLA whose address leaves it, an object the frame does not place or aligned past it | 13 | 13 |
 | a block's typedef, group or declaration; a block's static, extern or `__func__` named | 10; 5 | 3 (of a variable type); 2 |
 | a bit-field of gcc's N-bit type, a bit-field assignment's value | 7 | 7 |
-| others | 16 | 7 |
+| others | 16 | 8 |
 
 **What was taken**, a commit a reason, `arbace/kernel/cgo.ae`:
 
@@ -1981,9 +1981,13 @@ another):
 - **Builtins**: `__builtin_classify_type` (the largest reason of all), `__builtin_isgreater` and its kin, `__func__`, `true`, a
   block's declarations.
 
-**Two wrong plain functions found**, both in every function of their shape since the raiser's first slices, and both shown by a
-run of this slice's fixtures at 64c03b27c that differs from ci's:
+**Three wrong plain functions found**, each in every function of its shape before this slice, each shown by a
+fixture whose run at 64c03b27c differs from ci's:
 
+- **A chain of arrows.** `p->a->b` is one operation of the unit, `(-> p a b)`, its result the last member's; the raiser read `b`
+  at `p`, so `bi->elt1->indx` was the word at `bi` plus `indx`'s offset. Each member before the last is now loaded from its
+  struct (`arrow-steps`, the builder's `arrow-place`; c2r had met it in pr41750). Found by running the programs whose Go had
+  changed: 20090113-2 aborted and 20090113-3 ran on. Fixture `cgo-arrows.c`, fault `arrow-step`.
 - A block's `extern int g;` was raised as a variable of the function's own, zero, where C names the file's object. It is now the
   file's, in crt's memory (`block-extern`), the object then no Go variable. Fixture `cgo-builtins.c`'s `plain_extern`, fault
   `block-extern`.
@@ -1995,6 +1999,10 @@ run of this slice's fixtures at 64c03b27c that differs from ci's:
 with gcc's formulas as `build.ae`'s `carith` has them); a nested function (its static chain and its parent's frame); a VLA whose
 address leaves it, and an object aligned past the frame's alignment; a bit-field of gcc's N-bit type as an operand at its own
 width (§14.11's reason); a case label inside a block.
+
+**Refused or changed by those runs**: a constant index past its array's end (20180921-1's `a[7]` of seven, never reached: Go
+refuses it, ci reads the bytes there) is machine by name; a negative 64-bit constant stored in a bit-field is written as one
+(20040709-1 to -3 did not build); a constant that decides nothing in a `&&` or `||` is left out (vet's redundant or).
 
 **Where ci and gcc part, found beside this** (not changed, `build.ae`'s): an element after a nested designator (`{.hi.x = 1, 9}`)
 goes on at the outer aggregate's next member, where C (6.7.11) goes on inside `hi`.
@@ -2009,10 +2017,11 @@ each run ci's unless said:
 | `cgo-overflow.c` | 2 / 8 | 8 / 8 | `overflow-narrow` |
 | `cgo-vectors.c` | 0 / 13 | 13 / 13 | `vec-lane` |
 | `cgo-block-statics.c` | 2 / 8 | 8 / 8 | `block-static` |
-| `cgo-names.c` | not raised | 8 / 8 | `reserved-head` (the guard's) |
+| `cgo-names.c` | not raised | 9 / 9 | `reserved-head` (the guard's) |
 | `cgo-loops.c` | 2 / 9 | 9 / 9 | `do-continue`, `step-parallel` |
 | `cgo-local-labels.c` | 1 / 4 | 3 / 4 (`outer` by name) | (a mutant below) |
-| `cgo-builtins.c` | 4 / 10, the run wrong | 10 / 10 | `classify-float`, `block-extern` |
+| `cgo-builtins.c` | 4 / 10, the run wrong | 11 / 11 | `classify-float`, `block-extern` |
+| `cgo-arrows.c` | 8 / 9, the run endless | 9 / 9 | `arrow-step` |
 
 **Mutants of the rules**, beside the planted faults, each refused on its fixture: the positional element after a
 designator put back on it, a list's values in the text's order, a literal's room not zeroed first, a member read at offset 0, the
