@@ -321,8 +321,8 @@
 
 (def max-inline
   "The largest flat.copy, flat.zero and aggregate argument or result emitted inline (unrolled, no loop: nothing to poll); a
-  larger one is its evaluator step's (an exit: Go's memmove, preemptible). 256 before queue 862 (CR12-P42 (d)): at 4096
-  bytes the copy's own time is the step's, and its code 2 KB on arm64, 8 KB on amd64."
+  larger one is its evaluator step's (an exit: Go's memmove, preemptible). 256 before queue 862 (CR12-P42 (d)); what
+  bounds it is its code, about 2 KB on arm64 and 8 KB on amd64 for 4096 bytes."
   4096)
 
 (defn chunks
@@ -863,7 +863,8 @@
                 (call-plan c as args ocls)))
         cands (when *ncall*
                 (if indirect
-                  (when (= :i fpk)
+                  ;; emit --icall-step: every call through a pointer its step (a path's control, not a mutant: queue 862)
+                  (when (and (= :i fpk) (not (:icall-step *abi-mutants*)))
                     (vec (take (if (:icall-max8 *abi-mutants*) max-icands max-tcands) (for [fid (sort *fnrefs*) :let [c (get *callees* fid)] :when c
                                                 :let [pl (fit c)] :when pl]
                                             [fid (merge c pl)]))))
@@ -946,7 +947,7 @@
 
 (defn- wide-value-type
   "The wide type of the value v of a code command (prod: a value's operation): its operation's :ty, or a value operation's
-  (scf.if, scf.seq, scf.stmt-expr) when its yields' types agree, or a call's by unknown-call (the call's operation -> its
+  (scf.if, scf.seq, scf.stmt-expr) when its yields' types agree, or a call's by of-call (the call's operation -> its
   type); nil when unknown."
   [prod v depth of-call]
   (when (pos? depth)
@@ -1021,9 +1022,9 @@
   "A code command's frame when it can be called natively (§15): every parameter a slot, integer or float (queue 692), a wide
   type's in memory of at most two limbs (queue 819, CR12-P36 (b): the caller stores it in the callee's C frame), or an
   aggregate's of at most max-inline bytes (queue 832: the caller copies it into the C frame), or a scalar's in memory (queue
-  862: the caller stores it there); variadic or not (queue 832: not
-  reading ci's own list of its further arguments); an aggregate's return of at most max-inline bytes (queue 832, ci's RetM), a wide return only of one type known (queue 862: a returned call's its
-  callee's, of any limbs the area's registers have), every wide type it names within the ISA's
+  862: the caller stores it there); variadic or not (queue 832: not reading ci's own list of its further arguments); an
+  aggregate's return of at most max-inline bytes (queue 832, ci's RetM), a wide return only of a type known (queue 862: a
+  returned call's its callee's; over two limbs one type, its limbs the area's registers'), every wide type it names within the ISA's
   stride (its wide registers' native area in the arena, after its float slots); {:NI :ni :NF :nf :NW :wstride :frame :params
   [[CLASS SLOT-OR-OFF F32-OR-TYPE] ...] :rets #{CLASS} :ret-agg BOOL :ret-f32 BOOL} (its integer slots, then its float slots, then its wide
   registers, in the arena), else nil."
@@ -1049,7 +1050,9 @@
                              ops))
                (every? (fn [p] (or (and (#{2 3} (count p)) (= :slot (first p))) (wide-param p max-limbs) (agg-param p) (scalar-param p))) ps)
                (<= (fn-wlimbs ops) max-limbs)
-               (every? (fn [t] (and t (<= (:limbs t) max-limbs))) wrets) (<= (count (distinct wrets)) 1)
+               (every? (fn [t] (and t (<= (:limbs t) max-limbs))) wrets)
+               ;; over two limbs the caller copies as many as the one type's
+               (or (<= (count (distinct wrets)) 1) (every? (fn [t] (<= (:limbs t) 2)) wrets))
                (every? (fn [o] (or (not= 'core.return (k/op-name o)) (empty? (:attrs (k/op-opts o))) (agg-ret? o))) ops)
                (not-any? (fn [o] (= 'cf.indirect-br (k/op-name o))) ops)
                ;; setjmp's prompt (CR12-P32): Go runs its activation under ci.SjRun, so it is entered from Go only
@@ -1058,7 +1061,7 @@
                (<= (* 8 (+ record-words NI NF)) 32760)
                (<= (* 8 (+ record-words NI NF (* NW stride))) 1048576))
       {:NI NI :ni (lng (:ni as)) :NF NF :nf (lng (:nf as 0)) :NW NW :wstride stride :frame (lng (:frame as 0)) :rets rets
-       :wret (first wrets)
+       :wret (when (= 1 (count (distinct wrets))) (first wrets))
        :ret-agg (boolean (some (fn [o] (and (= 'core.return (k/op-name o)) (agg-ret? o))) ops))
        :ret-f32 (not (zero? (lng (:ret-f32 as 0)))) :variadic (not (zero? (lng (:variadic as 0))))
        :params (mapv (fn [p] (or (wide-param p max-limbs) (agg-param p) (scalar-param p)
@@ -1236,7 +1239,7 @@
                                                         "--wide-notop" :wide-notop "--rets-any" :rets-any
                                                         "--shape-any" :shape-any "--va-noround" :va-noround
                                                         "--vargs-any" :vargs-any "--sret-skew" :sret-skew
-                                                        "--ro-any" :ro-any "--no-wrets" :no-wrets "--range-first" :range-first "--icall-near" :icall-near "--scalar-half" :scalar-half
+                                                        "--ro-any" :ro-any "--no-wrets" :no-wrets "--range-first" :range-first "--icall-near" :icall-near "--icall-step" :icall-step "--scalar-half" :scalar-half
                                                         "--icall-max8" :icall-max8 "--wret-short" :wret-short
                                                         "--vwide-short" :vwide-short} more))
                               *refuse-fns* (set (some-> (opt more "--refuse") (str/split #",")))]

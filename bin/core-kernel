@@ -409,6 +409,55 @@ nat_steps() {
     for (i = 1; i <= n; i++) { split(a[i], kv, " "); if (kv[1] == k) t += kv[2] } } END { print t + 0 }' "$1"
 }
 
+# The two rows of native-sample that measure the runtime (queue 862; after-tag 105). Another process's load only adds to each
+# measure (a goroutine waits for a core, a heap is marked later), so a verdict takes the best of up to $nat_samples samples and
+# ends at the first that decides it ok; a real failure (a loop without its poll, a frame kept by each longjmp) is in every
+# sample, and the row fails after the last.
+nat_samples=6
+# nat_poll EXE IMG CORE [FLAG ...]: native-sample p beside a GC and a stop of the world every 20 ms and a 1 ms ticker (flatrun
+# --gc-probe): the stops, the longest one in seconds, the run's, then the probe's line. A loop that does not yield blocks the
+# first stop or collection until it ends, and that one everything after it: at most a few stops are done, whatever the load,
+# while which of the probe's three goroutines then holds the long wait differs from run to run (so no one maximum judges it);
+# and a collection's own length is the cores its marking gets (1 to 3 s beside ten busy processes, the poll there).
+nat_poll() {
+  local l exe=$1 img=$2 core=$3; shift 3
+  l=$( (cd "$TMPDIR" && timeout 120 "$exe" --gc-probe --native "$img" "$@" "$core" p 2>&1 > /dev/null < /dev/null) | sed -n 's/^flatrun: gc-probe: //p')
+  printf '%s\t%s\n' "$(sed -n 's/^run \([0-9.]*\) s;.*; \([0-9]*\) stops of the world, the longest \([0-9.]*\) s.*/\2\t\3\t\1/p' <<< "$l")" "$l"
+}
+# nat_poll_row EXE IMG CORE [FLAG ...]: with the poll (the FLAGs: a planted failure's) 20 stops or more, the longest under
+# 0.25 s, in one sample; without it (the countdown never at zero) fewer than 20 in a run of over 1 s, in every one taken
+nat_poll_row() {
+  local exe=$1 img=$2 core=$3 i k g s kc gc sc line="" cline="" all=""; shift 3
+  IFS=$'\t' read -r kc gc sc cline <<< "$(nat_poll "$exe" "$img" "$core" --native-poll-budget 18446744073709551615)"
+  if [ -z "$cline" ] || ! awk -v k="$kc" -v s="$sc" 'BEGIN { exit !(k < 20 && s > 1.0) }'; then echo "   FAIL probe poll: without the poll the world stopped: ${cline:-no line}"; return 1; fi
+  for ((i = 1; i <= nat_samples; i++)); do
+    IFS=$'\t' read -r k g s line <<< "$(nat_poll "$exe" "$img" "$core" "$@")"; all="$all ${k:-none}/${g:-none}"
+    if [ -n "$line" ] && awk -v k="$k" -v g="$g" 'BEGIN { exit !(k >= 20 && g < 0.25) }'; then
+      echo "   ok   probe poll: sample $i of at most $nat_samples (stops/the longest, s:$all): $line; without (the countdown never at zero): $cline"; return 0; fi
+  done
+  echo "   FAIL probe poll: $nat_samples samples, stops/the longest, s:$all; the last: ${line:-no line}; without: $cline"; return 1
+}
+# nat_live EXE IMG CORE L [FLAG ...]: the live heap in MB after the last collection of CORE's run "L N" (GODEBUG=gctrace=1); nothing when
+# flatrun itself failed or the run was stopped (a run that ends early keeps little)
+nat_live() {
+  local e st exe=$1 img=$2 core=$3 l=$4; shift 4
+  e=$( (cd "$TMPDIR" && GODEBUG=gctrace=1 timeout 120 "$exe" --native "$img" "$@" "$core" L "$l" 2>&1 > /dev/null < /dev/null) ); st=$?
+  [ $st = 124 ] || grep -q '^flatrun: ' <<< "$e" || sed -n 's/^gc .* [0-9]*->[0-9]*->\([0-9]*\) MB.*/\1/p' <<< "$e" | tail -1
+}
+# nat_leak_row EXE IMG CORE [FLAG ...]: L 480's least live heap within 8 MB of L 120's least (a frame kept a longjmp: four times L 120's
+# frames, in every sample); sets nat_leak_line
+nat_leak_row() {
+  local exe=$1 img=$2 core=$3 i a b l="" h="" as="" bs=""; shift 3
+  for ((i = 1; i <= nat_samples; i++)); do
+    a=$(nat_live "$exe" "$img" "$core" 120 "$@"); b=$(nat_live "$exe" "$img" "$core" 480 "$@"); as="$as ${a:-none}"; bs="$bs ${b:-none}"
+    [ -n "$a" ] && { [ -z "$l" ] || [ "$a" -lt "$l" ]; } && l=$a
+    [ -n "$b" ] && { [ -z "$h" ] || [ "$b" -lt "$h" ]; } && h=$b
+    nat_leak_line="sample $i of at most $nat_samples: live heap L 120$as MB, L 480$bs MB"
+    if [ -n "$l" ] && [ -n "$h" ] && [ "$h" -le $((l + 8)) ]; then return 0; fi
+  done
+  return 1
+}
+
 # run_native_sample: test/core/kernel/c-sample.core and native-sample.core emitted, each run natively against the evaluator (the
 # sample with each trap's argument and both benchmarks), the trap runs' trap function native; the controls: num.int out of the
 # template set (its units refused by name, the run the evaluator's), a word changed (the decoder refuses its function, the run
@@ -469,10 +518,10 @@ EOF2
     if [ "$r" = "$ev" ]; then echo "   ok   calls-off ${a:--}: every call its evaluator step, as the evaluator: status $(cut -f1 <<< "$r")"
     else echo "   FAIL calls-off ${a:--}: $(tr '\t' ' ' <<< "$r"); the evaluator $(tr '\t' ' ' <<< "$ev")"; bad=$((bad + 1)); fi
   done
-  # flat.copy and flat.zero (queue 686): aggs's inline up to 256 bytes; its two of 320 bytes and its copy overlapping forward
-  # are their evaluator steps
+  # flat.copy and flat.zero (queue 686): aggs's inline, its two of 320 bytes since queue 862 (up to 4096 bytes: native-big's
+  # probe); its copy overlapping forward its evaluator step
   n=$((n + 1)); r=$(awk -F'\t' '$2 == "aggs"' "$nw/native-sample-.report")
-  if grep -q 'native.*; 1 entries, .*flat.zero 1, flat.copy 2' <<< "$r"; then echo "   ok   aggs: copies and zeroings inline, 3 steps (2 of 320 bytes, 1 overlapping): $(cut -f4 <<< "$r")"
+  if grep -q 'native.*; 1 entries, 2 steps (flat.copy 1, core.return(ret) 1)' <<< "$r"; then echo "   ok   aggs: copies and zeroings inline, 1 step (the copy overlapping forward): $(cut -f4 <<< "$r")"
   else echo "   FAIL aggs: $r"; bad=$((bad + 1)); fi
   # the review of 714's edges (queue 745): fill6's 6-byte zero fill, copy200's 200-byte copy, bits63's 63-bit field and u63
   # shift and division, wmask127's unsigned _BitInt(127) constant: native, no operation its step but the return (wmask127 on
@@ -820,17 +869,26 @@ icall-near native-many -
 scalar-half native-smem -
 EOF7
   # a longjmp out of a natively called frame's wide step (review 819's M1: wfr kept the step's frame, one entry a longjmp):
-  # native-wframes L 120 natively as the evaluator, and its live heap after the last collection (GODEBUG=gctrace=1) at L 480
-  # within 8 MB of L 120's (before the fix, about 48 MB and 111 MB; the maximum RSS, which the collector's pacing moves by tens
-  # of MB from run to run, is printed, not judged)
-  local l120 l480 k120 k480
+  # native-wframes L 120 natively as the evaluator, and its live heap after the last collection at L 480 within 8 MB of L
+  # 120's (nat_leak_row; before the fix, about 48 MB and 111 MB; the maximum RSS, which the collector's pacing moves by tens
+  # of MB from run to run, is printed, not judged). Its image's calls through pointers are steps (emit --icall-step), j2's of
+  # jumper among them: since queue 832 they are native, no wide step is left to longjmp out of, and the row with the default
+  # image passed whatever the loader kept (queue 862); j2's nested steps, one a round, are checked
+  arbace_tool -m arbace.kernel.native emit "$dir/native-wframes.core" "$nw/native-wframes-icall-step.img" --isa $isa --icall-step || return 1
+  local j2 nat_leak_line=
   pev=$(nat_one 120 "$dir/native-wframes.core" L 120)
-  pnat=$(nat_one 120 --native "$nw/native-wframes.img" "$dir/native-wframes.core" L 120)
-  nat_live() { (cd "$nw" && GODEBUG=gctrace=1 timeout 120 "$flat_exe" --native "$nw/native-wframes.img" "$dir/native-wframes.core" L "$1" 2>&1 > /dev/null < /dev/null) | sed -n 's/^gc .* [0-9]*->[0-9]*->\([0-9]*\) MB.*/\1/p' | tail -1; }
-  l120=$(nat_live 120); l480=$(nat_live 480); n=$((n + 1))
-  if [ "$(cut -f1-4 <<< "$pnat")" = "$(cut -f1-4 <<< "$pev")" ] && [ "$(cut -f3 <<< "$pev")" -gt 0 ] && [ -n "$l120" ] && [ -n "$l480" ] && [ "$l480" -le $((l120 + 8)) ]; then
-    echo "   ok   leak native-wframes L 120: native as the evaluator ($(cut -c1-12 <<< "$(cut -f2 <<< "$pev")")); live heap L 120 ${l120} MB, L 480 ${l480} MB; max RSS native $(cut -f6 <<< "$pnat") KB, the evaluator's $(cut -f6 <<< "$pev") KB"
-  else echo "   FAIL leak native-wframes L 120: native $(cut -f1-4 <<< "$pnat" | tr '\t' ' '); the evaluator $(cut -f1-4 <<< "$pev" | tr '\t' ' '); live heap L 120 ${l120:-?} MB, L 480 ${l480:-?} MB"; bad=$((bad + 1)); fi
+  pnat=$(nat_one 120 --native "$nw/native-wframes-icall-step.img" --native-report "$nw/leak.report" "$dir/native-wframes.core" L 120); n=$((n + 1))
+  j2=$(awk -F'\t' '$2 == "j2" && match($4, /core\.call-indirect [0-9]+/) { print substr($4, RSTART + 19, RLENGTH - 19) }' "$nw/leak.report")
+  if [ "$(cut -f1-4 <<< "$pnat")" = "$(cut -f1-4 <<< "$pev")" ] && [ "$(cut -f3 <<< "$pev")" -gt 0 ] && [ "${j2:-0}" -ge 40000 ] \
+     && nat_leak_row "$flat_exe" "$nw/native-wframes-icall-step.img" "$dir/native-wframes.core"; then
+    echo "   ok   leak native-wframes L 120: native as the evaluator ($(cut -c1-12 <<< "$(cut -f2 <<< "$pev")")), j2's wide steps $j2; $nat_leak_line; max RSS native $(cut -f6 <<< "$pnat") KB, the evaluator's $(cut -f6 <<< "$pev") KB"
+  else echo "   FAIL leak native-wframes L 120: native $(cut -f1-4 <<< "$pnat" | tr '\t' ' '); the evaluator $(cut -f1-4 <<< "$pev" | tr '\t' ' '); j2's wide steps ${j2:-none}; ${nat_leak_line:-no heap measured}"; bad=$((bad + 1)); fi
+  # its control: the entry kept (flatrun --native-wfree off, the leak before review 819's M1): the same row must fail
+  n=$((n + 1))
+  if ! (nat_samples=2; nat_leak_row "$flat_exe" "$nw/native-wframes-icall-step.img" "$dir/native-wframes.core" --native-wfree off; st=$?; echo "$nat_leak_line" > "$nw/wfree.line"; exit $st) \
+     && grep -q ' L 480 [0-9]* [0-9]* MB$' "$nw/wfree.line"; then
+    echo "   ok   control wfree: a frame kept a longjmp rejected by the leak's row: $(cat "$nw/wfree.line")"
+  else echo "   FAIL control wfree: the leak's row takes a frame kept a longjmp: $(cat "$nw/wfree.line")"; bad=$((bad + 1)); fi
   # GNU's goto *e (queue 692, §16): igo native, its jumps to its labels inline
   n=$((n + 1)); r=$(awk -F'\t' '$2 == "igo" { print $3 ", " $4 }' "$nw/native-sample-.report")
   if grep -q '^native, .*; 1 entries, 1 steps (core.return(ret) 1)' <<< "$r"; then echo "   ok   igo: native, goto *e inline: $(cut -c1-160 <<< "$r")"
@@ -948,16 +1006,14 @@ EOF7
   if [ -n "$why" ] && [ "$r" = "$ev" ] && ! awk -F'\t' '$3 == "refused-load" && $4 !~ /^poll: the native entry/ { bad = 1 } END { exit !bad }' "$nw/noentry.report"; then
     echo "   ok   control no-entry-poll: $(wc -l <<< "$why") functions refused by the native entry's poll check, the first: $(head -1 <<< "$why" | cut -f2,4 | tr '\t' ' ' | cut -c1-80); run on the evaluator"
   else echo "   FAIL control no-entry-poll: the loader took a native entry without its poll, or the run differs: $(head -1 <<< "$why")"; bad=$((bad + 1)); fi
-  # CR12-P9's probe: native-sample p (kernel's loops, about 2.5 s natively, no exit) beside a GC every 20 ms and a 1 ms ticker
-  # (flatrun --gc-probe): with the poll the longest GC and gap stay short; the same code with the countdown never reaching zero
-  # (--native-poll-budget 2^64-1, the control) stalls them for the loop's length
-  local pr pc gmax cmax
-  pr=$( (cd "$TMPDIR" && timeout 60 "$flat_exe" --gc-probe --native "$nw/native-sample.img" "$dir/native-sample.core" p 2>&1 >/dev/null) | grep '^flatrun: gc-probe')
-  pc=$( (cd "$TMPDIR" && timeout 60 "$flat_exe" --gc-probe --native "$nw/native-sample.img" --native-poll-budget 18446744073709551615 "$dir/native-sample.core" p 2>&1 >/dev/null) | grep '^flatrun: gc-probe')
-  gmax=$(sed -n 's/.*the longest \([0-9.]*\) s.*/\1/p' <<< "$pr"); cmax=$(sed -n 's/.*the longest \([0-9.]*\) s.*/\1/p' <<< "$pc"); n=$((n + 1))
-  if [ -n "$gmax" ] && [ -n "$cmax" ] && awk -v g="$gmax" -v c="$cmax" 'BEGIN { exit !(g < 0.25 && c > 1.0) }'; then
-    echo "   ok   probe poll: ${pr#flatrun: gc-probe: }; without (the countdown never at zero): ${pc#flatrun: gc-probe: }"
-  else echo "   FAIL probe poll: with the poll: $pr; without: $pc"; bad=$((bad + 1)); fi
+  # CR12-P9's probe: native-sample p (kernel's loops, about 2.5 s natively, no exit) beside a GC and a stop of the world every
+  # 20 ms and a 1 ms ticker (flatrun --gc-probe): with the poll the stops go on; the same code with the countdown never
+  # reaching zero (--native-poll-budget 2^64-1, the control) holds them for the loop's length
+  n=$((n + 1)); nat_poll_row "$flat_exe" "$nw/native-sample.img" "$dir/native-sample.core" || bad=$((bad + 1))
+  # its control: the same verdict over the code without its poll must fail, whatever the load
+  n=$((n + 1)); r=$(nat_samples=2; nat_poll_row "$flat_exe" "$nw/native-sample.img" "$dir/native-sample.core" --native-poll-budget 18446744073709551615)
+  if grep -q '^   FAIL probe poll: 2 samples, stops/the longest, s: [0-9]' <<< "$r"; then echo "   ok   control poll-off: rejected by the poll's row: $(sed 's/^ *FAIL probe poll: //; s/; the last:.*//' <<< "$r")"
+  else echo "   FAIL control poll-off: the poll's row took a loop without its poll: $r"; bad=$((bad + 1)); fi
   echo "core.kernel native sample: $(awk -F'\t' '$3 == "native"' "$nw/native-sample.img.tsv" | wc -l) of native-sample's $(awk -F'\t' '$3 != "step"' "$nw/native-sample.img.tsv" | wc -l) units native, c-sample's $(awk -F'\t' '$3 == "native"' "$nw/c-sample.img.tsv" | wc -l) of $(awk -F'\t' '$3 != "step"' "$nw/c-sample.img.tsv" | wc -l) ($(awk -F'\t' '$3 == "step"' "$nw/c-sample.img.tsv" | wc -l) operations their steps); $n judged, $bad failed"
   [ $bad = 0 ]
 }
