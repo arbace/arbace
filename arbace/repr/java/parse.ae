@@ -277,6 +277,21 @@
   [^P p tag kvs]
   (check-depth p (mk-unchecked* p tag kvs)))
 
+(defn- refresh-depth!
+  "Tree `t` after a field of it was set once it was made: its :depth again, one more than its deepest field's (its own
+  :depth, a number, counts none), and past *max-nest* the refusal (queue 846's review, H1: a node's depth kept stale
+  would let its tree pass the bound)."
+  [^P p ^HashMap t]
+  (let [d (loop [vs (seq (.values t)) m 0] (if vs (recur (next vs) (max m (depth-of (first vs)))) (inc m)))]
+    (.put t :depth d)
+    (check-depth p t)))
+
+(defn- put-tree!
+  "s! of a tree-valued field `k` of tree `t` made earlier: `v` set, then t's :depth again (refresh-depth!)."
+  [^P p ^HashMap t k v]
+  (.put t k v)
+  (refresh-depth! p t))
+
 (defmacro ^:private mk [tag & kvs] `(mk* ~'p ~tag [~@kvs]))
 (defmacro ^:private at [pos] `(nset FPOS ~pos))
 (defmacro ^:private mk-at [pos tag & kvs] `(do (at ~pos) (mk ~tag ~@kvs)))
@@ -566,7 +581,7 @@
          constructor-or-method-or-field-declaration top-level-method-or-field-declaration
          declaration*? declaration? definite-statement-start? record-start? opening-brace-missing?
          method-declarator-rest type-parameters-opt type-parameter formal-parameters
-         implicit-parameters opt-final insert-annotations-to-most-inner formal-parameter
+         implicit-parameters opt-final insert-annotations-to-most-inner insert-annotations-to-most-inner* formal-parameter
          implicit-parameter literal-value freeze parse tree? child? scalar-str dump)
 
 (defmacro ^:private with-mode
@@ -1221,9 +1236,9 @@
           (case (tag expr)
             :REFERENCE (let [mexpr (g expr :expr)]
                          (if (type-tree? mexpr)
-                           (s! expr :expr (insert-annotations-to-most-inner p mexpr type-annos false))
+                           (put-tree! p expr :expr (insert-annotations-to-most-inner p mexpr type-annos false))
                            (let [at (toP p (mk-at pos :ANNOTATED_TYPE :annotations type-annos :underlyingType mexpr))]
-                             (s! expr :expr (syntax-error p (start-pos mexpr) [at]))))
+                             (put-tree! p expr :expr (syntax-error p (start-pos mexpr) [at]))))
                          (s! expr :pos (start-pos (g expr :expr)))
                          (term3-rest p expr type-args))
             :SELECT (if (not= (g expr :name) "class") (illegal p) expr)
@@ -1561,7 +1576,7 @@
               (let [na (array-initializer p newpos elemtype)]
                 (when (seq annos)
                   (s! na :annotations (g elemtype :annotations))
-                  (s! na :elemtype (g elemtype :underlyingType)))
+                  (put-tree! p na :elemtype (g elemtype :underlyingType)))
                 na)
               (let [t (toP p (mk-at newpos :NEWARRAY :elemtype elemtype :dims [] :elems nil
                                     :annotations [] :dimAnnotations []))]
@@ -1585,7 +1600,7 @@
             elems (when (is? :LBRACE) (array-initializer-elements p newpos elemtype))
             na (toP p (mk-at newpos :NEWARRAY :elemtype elemtype :dims dims :elems elems
                              :annotations [] :dimAnnotations []))]
-        (s! na :dimAnnotations dim-annos)
+        (put-tree! p na :dimAnnotations dim-annos)
         (if elems (syntax-error p errpos [na]) na)))))
 
 (defn- class-creator-rest [^P p newpos encl type-args t]
@@ -2399,7 +2414,7 @@
       (doseq [d defs]
         (when (and (has-tag? d :METHODDEF) (= (g d :name) "<init>") (empty? (g d :params))
                    (not (zero? (bit-and (long (g (g d :mods) :flags)) F-COMPACT_RECORD_CONSTRUCTOR))))
-          (s! d :params
+          (put-tree! p d :params
               (mapv (fn [param]
                       (at-tree param)
                       (mk :VARDEF
@@ -2553,7 +2568,7 @@
             (store-end p mods pos))
         annos-after (annotations-opt p :ANNOTATION)
         _ (when (seq annos-after)
-            (s! mods :annotations (into (g mods :annotations) annos-after))
+            (put-tree! p mods :annotations (into (g mods :annotations) annos-after))
             (when (= (long (g mods :pos)) NOPOS)
               (s! mods :pos (g (first (g mods :annotations)) :pos))))
         tk0 (tok)
@@ -2605,7 +2620,7 @@
             (s! mods :pos pos) (store-end p mods pos))
         annos-after (annotations-opt p :ANNOTATION)
         _ (when (seq annos-after)
-            (s! mods :annotations (into (g mods :annotations) annos-after))
+            (put-tree! p mods :annotations (into (g mods :annotations) annos-after))
             (when (= (long (g mods :pos)) NOPOS)
               (s! mods :pos (g (first (g mods :annotations)) :pos))))
         pos (tpos)
@@ -2746,7 +2761,28 @@
     (s! mods :flags (bit-or (long (g mods :flags)) (long flags)))
     mods))
 
+(defn- refresh-spine!
+  "Tree `t`'s spine as insert-annotations-to-most-inner walks it (an annotated type's underlying type, an array's element
+  type, a select's selected, a type application's clazz), each node's :depth again from the bottom up (refresh-depth!):
+  the insertion sets a field deep in a spine made earlier (queue 846's review, H1). `t` returned."
+  [^P p t]
+  (let [spine (loop [x t acc ()]
+                (if (instance? HashMap x)
+                  (recur (case (tag x)
+                           :ANNOTATED_TYPE (g x :underlyingType)
+                           :TYPEARRAY (g x :elemtype)
+                           :SELECT (g x :selected)
+                           :TYPEAPPLY (g x :clazz)
+                           nil)
+                         (cons x acc))
+                  acc))]
+    (doseq [x spine] (refresh-depth! p x))
+    t))
+
 (defn- insert-annotations-to-most-inner [^P p typ annos create-new-level]
+  (refresh-spine! p (insert-annotations-to-most-inner* p typ annos create-new-level)))
+
+(defn- insert-annotations-to-most-inner* [^P p typ annos create-new-level]
   (let [orig-end (stored-end typ)
         [most-inner array]
         (loop [mi typ arr nil]

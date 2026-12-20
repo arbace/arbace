@@ -3,8 +3,10 @@
   host at a bound of 200 (the evaluated parser gives its StackOverflowError from about 7,000 levels): each kind of
   nesting the parser recurses on, or builds as a deep tree by a loop, reads below the bound and is refused by name past
   it, the refusal's depth one past the bound; one balance case per counted function (siblings by the hundred, each
-  entering it once, read under the bound: a level not given back fails them); nest-check (javac's door); a text a
-  million deep refused by name, the process alive; REPR_JAVA_MAX_NEST's values; the printer's bound on the forms it
+  entering it once, read under the bound: a level not given back fails them); trees a field of which is set after they
+  are made, refused at their true depth (the review's H1); chains of 300 links through nest-check with their exact
+  depth, a compact source file's among them (the review's M1); nest-check (javac's door); the evaluated parser's own
+  stack overflow refused as :stack (the review's L2); a text a million deep refused by name, the process alive; REPR_JAVA_MAX_NEST's values; the printer's bound on the forms it
   reads (arbace.repr.java.print/read-all), at 50. Run by bin/repr-java closure-check
   (test/repr/java/closure.ae), the essential gate's repr-java-closure; on its own: arbace_tool -p test -m repr.java.nest-test."
   (:require [arbace.repr.java.parse :as parse]
@@ -52,6 +54,43 @@
    [:patterns "parse-pattern" (cls (str "if (o instanceof R(" (str/join ", " (map #(str "var v" %) (range 300))) ")) {}"))]
    [:strings "folded string literals" (cls (str "o = \"s\"" (rep " + \"s\"" 1000) ";"))]])
 
+(defn- nest-in [k base one] (loop [i 0 e base] (if (< i k) (recur (inc i) (one e)) e)))
+(defn- sum [n] (str "x" (rep " + x" n)))
+(defn- cls2 [body] (str "class A {\n  void f(Object o, Object y, int x, int[] a) {\n" body "\n  }\n}\n"))
+
+(def stale
+  "Trees a field of which is set after the tree is made (queue 846's review, H1): a type annotation inserted at the most
+  inner place of a type made earlier (insert-annotations-to-most-inner: a cast's annotated select chain, a method
+  reference's array type), an array creator's annotations, its dimensions' annotations, a method's annotations after its
+  type parameters, a compact record constructor's parameters (copied from the record's header). Each nests `k` times, its
+  chains `n` long: [name k n text]."
+  (let [cast (fn [k n] (cls2 (str "o = " (nest-in k (sum n) #(str "(@A(" % ") " (rep "a." n) "T) y")) ";")))]
+    [[:cast-annotated-select 16 3 (cast 16 3)]
+     [:cast-annotated-select-long 3 40 (cast 3 40)]
+     [:reference-annotated-array 6 3 (cls2 (str "o = " (nest-in 6 (sum 3) #(str "f(@A(" % ") " (rep "a." 3) "T[]::new)")) ";"))]
+     [:new-array-annotations 3 40 (cls2 (str "o = " (nest-in 3 (sum 40) #(str "new " (rep "a." 40) "T @A(" % ") [] {}")) ";"))]
+     [:dimension-annotations 3 40 (cls2 (str "o = " (nest-in 3 (sum 40) #(str "new int[0] @A(" % ") [0]")) ";"))]
+     [:method-annotations 6 3 (cls2 (str "o = " (nest-in 6 (sum 3) #(str "new Object() { <T> @A(" % ") void m() {} }")) ";"))]
+     [:compact-constructor-parameters 1 40 (str "record R(@A(" (sum 40) ") int x) { R { } }\n")]]))
+
+(defn- tree-depth
+  "The frozen tree's depth as mk* counts it (a map one level, a vector none), without recursion."
+  [t]
+  (loop [todo (list [t 0]) m 0]
+    (if-let [[y d] (first todo)]
+      (let [more (rest todo)]
+        (cond
+          (map? y) (recur (reduce (fn [acc v] (conj acc [v (inc d)])) more (vals y)) (max m (inc d)))
+          (vector? y) (recur (reduce (fn [acc v] (conj acc [v d])) more y) m)
+          :else (recur more m)))
+      m)))
+
+(defn- door
+  "nest-check of `text` at bound `b`: nil, or the refusal's data, or the error's class."
+  [text b]
+  (try (binding [parse/*max-nest* b] (parse/nest-check text "A.java"))
+       (catch Throwable e (or (:arbace.repr.java.parse/nest (ex-data e)) (.getName (class e))))))
+
 (defn- attempt
   "The parse of `text` at bound `b`: :ok, or the refusal's data, or the error's class."
   [text b]
@@ -95,6 +134,38 @@
              "nest-check: past the bound, the refusal by name")
       (check (nil? (binding [parse/*max-nest* bound] (parse/nest-check "class A { int x = ; } }}} (((" "A.java")))
              "nest-check: a text with other errors is javac's to report (nil)"))
+    ;; a tree a field of which is set after it is made (the review's H1): its depth the frozen tree's, read at that bound and
+    ;; refused by name one under it
+    (doseq [[k nk nn text] stale]
+      (let [d (tree-depth (binding [parse/*max-nest* 100000] (parse/parse text "A.java")))
+            at (attempt text d)
+            under (attempt text (dec d))]
+        (check (= :ok at) (str "stale " k " (k " nk ", n " nn "): its tree " d " deep reads under a bound of " d " (got " (pr-str at) ")"))
+        (check (and (map? under) (= :tree (:kind under)) (= d (:depth under)))
+               (str "stale " k ": refused by name under a bound of " (dec d) ", its depth " d " (got " (pr-str under) ")"))))
+    ;; the review's shape: an annotated cast nested k times, its chains 180 long; at 200, refused by name, never a stack
+    ;; overflow in freeze (k 40: 15,582 chars, a tree past the evaluated stack had its depth stayed stale)
+    (doseq [k [8 40]]
+      (let [text (cls2 (str "o = " (nest-in k (sum 180) #(str "(@A(" % ") " (rep "a." 180) "T) y")) ";"))]
+        (doseq [[how r] [["parse" (attempt text bound)] ["nest-check" (door text bound)]]]
+          (check (and (map? r) (= :tree (:kind r)) (= (inc bound) (:depth r)))
+                 (str "stale cast nested " k " times, chains 180: " how " refuses it by name (got " (pr-str r) ")")))))
+    ;; chains a loop builds, past the edge, through javac's door: the refusal's exact depth (the binary chain checked once
+    ;; folded: 301 for 300 terms), in a class and in a compact source file, whose top-level method the parser speculates on
+    ;; (the refusal passed on by speculate: swallowed, the error recovery never builds the chain and nest-check gives nil)
+    (doseq [[k text d] [[:compact-binary (str "void main() { int x = 0; x = x" (rep " + x" 300) "; }\n") 301]
+                        [:compact-selects (str "void main() { Object o = null; o = o" (rep ".f()" 300) "; }\n") 201]
+                        [:compact-indexes (str "void main() { int[] a = null; int x = a" (rep "[0]" 300) "; }\n") 201]
+                        [:class-binary (str "class A { int x = 0; int y = x" (rep " + x" 300) "; }\n") 301]]]
+      (let [r (door text bound)]
+        (check (and (map? r) (= :tree (:kind r)) (= d (:depth r)))
+               (str "nest-check " k ", 300 links: refused by name, its depth " d " (got " (pr-str r) ")"))))
+    ;; the evaluated parser's own stack (the review's L2): with the bound lifted past it, 100,000 parentheses overflow the
+    ;; evaluator's stack (about 7,000 levels) and nest-check names that refusal :stack, the process alive. Evaluated only:
+    ;; this test runs on the tools' host, where repr/java is never compiled
+    (let [r (door (str "class A { int x = " (rep "(" 100000) "1" (rep ")" 100000) "; }") 100000000)]
+      (check (and (map? r) (= :stack (:kind r)) (= 100000000 (:max-nest r)) (= "A.java" (:file r)))
+             (str "nest-check: the evaluated parser's stack overflow below the bound refused by name, :stack (got " (pr-str r) ")")))
     ;; a million deep, refused by name in seconds, the process alive (the item's control, here at the evaluated bound)
     (let [t0 (System/nanoTime)
           r (attempt (str "class A { int x = " (rep "(" 1000000) "1" (rep ")" 1000000) "; }") bound)
