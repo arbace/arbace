@@ -66,6 +66,7 @@
 (def ^:private ^:const ERRPOS 8)    ; reportSyntaxError's errorPos
 (def ^:private ^:const ERRCOUNT 9)
 (def ^:private ^:const SPEC 10)     ; speculative (VirtualParser) depth
+(def ^:private ^:const NEST 11)     ; the parse's nesting: the counted recursive entries open (`nested`, queue 846)
 
 (def ^:private ^:const PUSHED 0)    ; typeAnnotationsPushedBack
 (def ^:private ^:const RECV 1)      ; receiverParam
@@ -173,6 +174,68 @@
   (boolean (some (fn [^objects c] (lex/deprecated? (.-cs p) c)) (token-comments t))))
 
 ;; ---------------------------------------------------------------------------------------------
+;; ---------------------------------------------------------------------------------------------
+;; The nesting bound (queue 846, after-tag 73)
+;;
+;; The parser recurses as javac's does, method by method, and javac on Arbace's runs the same recursion over the same text,
+;; compiled into javac's tool executable, where a Go stack overflow is fatal (no StackOverflowError to catch, as stage 0's
+;; readers before 829). Two measures, one bound, MAX-NEST: the parse's levels, one for each entry of the functions every
+;; recursion of the parser passes through (`nested`: term3, term1, term-rest, block-statement, the class declarations,
+;; annotation, annotation-value, variable-initializer, brackets-opt, parse-pattern; a call-graph scan finds no cycle of
+;; the parser without one), refused before the descent goes deeper; and the tree's depth, kept by every node as TreeMaker
+;; makes it (mk*), which also holds the chains the parser builds by a loop (a + b + ..., a.b().c()..., whose trees are as
+;; deep as they are long) and every walk of a tree after it (TreeInfo's positions, freeze, javac's Attr on its own tree).
+;; Past the bound the text is refused by name: "repr/java: FILE: line L: the parse nests D deep, past the parser's bound
+;; MAX-NEST (N)" (or "the tree nests"), its data :arbace.repr.java.parse/nest. `nest-check` runs the parse alone, as
+;; arbace.repr.java.javac does before javac's parser reads a file.
+
+(defn- max-nest-of
+  "REPR_JAVA_MAX_NEST's value as the bound: decimal digits naming 1 to 2^63-1, or a refusal naming the variable (as
+  REPR_LLVM_MAX_NEST's, queue 842)."
+  ^long [^String v]
+  (let [n (when (re-matches #"[0-9]{1,19}" v) (try (Long/parseLong v) (catch NumberFormatException _ nil)))]
+    (if (and n (pos? (long n)))
+      (long n)
+      (throw (ex-info (str "repr/java: REPR_JAVA_MAX_NEST must be a positive integer (decimal digits, 1 to 2^63-1), not " (pr-str v))
+                      {::max-nest v})))))
+
+(def ^:dynamic *max-nest*
+  "The nesting bound (queue 846, after-tag 73): a parse whose levels, or a tree whose depth, pass MAX-NEST's 10,000 is
+  refused by name, unless REPR_JAVA_MAX_NEST names another bound. The deepest Java of the corpora repr/java reads (jdk26u's
+  sources and tests, the repository's) needs 410, a 24th of it (doc/classes/CONVERTER-NOTES.md, \"The nesting bound\");
+  the evaluated parser gives its StackOverflowError from about 7,000 levels (3,500 parentheses), before the bound."
+  (if-let [v (System/getenv "REPR_JAVA_MAX_NEST")] (max-nest-of v) 10000))
+
+(def ^:dynamic ^:private *source-file* "The file the parse reads, for the refusal's name." nil)
+
+(defn nest-error?
+  "Whether `e` is the nesting bound's refusal."
+  [e]
+  (boolean (::nest (ex-data e))))
+
+(defn- nest-error
+  "The refusal: the text nests `d` deep (`kind` :parse, the parse's levels; :tree, the tree's depth) at char `pos`."
+  [^P p kind d pos]
+  (let [^chars cs (.-cs p)
+        end (min (max 0 (long pos)) (alength cs))
+        line (loop [i 0 n 1] (if (< i end) (recur (inc i) (if (= \newline (aget cs i)) (inc n) n)) n))
+        f (or *source-file* "Unknown.java")]
+    (ex-info (str "repr/java: " f ": line " line ": the " (name kind) " nests " d " deep, past the parser's bound MAX-NEST ("
+                  *max-nest* ")")
+             {::nest {:kind kind :depth d :max-nest *max-nest* :file f :line line}})))
+
+(defmacro ^:private nested
+  "body one level deeper in the parse (slot NEST): past *max-nest*, the refusal. A refusal ends the parse (speculate
+  passes it on), so the level is not given back on a throw."
+  [p & body]
+  `(let [p# ~p d# (inc (aget ^"[J" (.-n ^P p#) NEST))]
+     (when (> d# (long *max-nest*))
+       (throw (nest-error p# :parse d# (aget ^"[Ljava.lang.Object;" (aget ^"[Ljava.lang.Object;" (.-toks ^P p#) (int (aget ^"[J" (.-n ^P p#) IX))) 1))))
+     (aset ^"[J" (.-n ^P p#) NEST d#)
+     (let [r# (do ~@body)]
+       (aset ^"[J" (.-n ^P p#) NEST (dec (aget ^"[J" (.-n ^P p#) NEST)))
+       r#)))
+
 ;; Trees: mutable maps while parsing, as javac's are mutable objects
 
 (defmacro ^:private g [t k] (if (symbol? t) `(.get ~(with-meta t {:tag 'java.util.HashMap}) ~k) `(let [~'t# ~t] (.get ~(with-meta 't# {:tag 'java.util.HashMap}) ~k))))
@@ -180,15 +243,39 @@
 (defn- tag [t] (when t (.get ^HashMap t :tag)))
 (defn- has-tag? [t k] (identical? (tag t) k))
 
-(defn- mk*
-  "A tree of `tag` at TreeMaker's pos, its fields kvs."
+(defn- depth-of
+  "The depth a field's value holds: a tree's :depth, a list's deepest, else 0."
+  ^long [v]
+  (cond
+    (instance? HashMap v) (long (or (.get ^HashMap v :depth) 1))
+    (vector? v) (reduce (fn [^long m x] (max m (depth-of x))) 0 v)
+    :else 0))
+
+(defn- check-depth
+  "Tree `t`, its :depth past *max-nest* the refusal (queue 846)."
+  [^P p t]
+  (let [d (long (or (.get ^HashMap t :depth) 1))]
+    (when (> d (long *max-nest*))
+      (throw (nest-error p :tree d (.get ^HashMap t :pos))))
+    t))
+
+(defn- mk-unchecked*
+  "A tree of `tag` at TreeMaker's pos, its fields kvs, its depth (:depth, one more than its deepest field's) kept but not
+  checked: term2-rest's binary chain, checked once folded (a + chain of string literals folds into one literal, as
+  javac's does, whatever its length)."
   [^P p tag kvs]
   (let [t (HashMap.)]
     (.put t :tag tag)
     (.put t :pos (aget ^longs (.-n p) FPOS))
-    (loop [[k v & more] kvs]
-      (when k (.put t k v) (recur more)))
+    (.put t :depth (loop [[k v & more] kvs d 0]
+                     (if k (do (.put t k v) (recur more (max d (depth-of v)))) (inc d))))
     t))
+
+(defn- mk*
+  "A tree of `tag` at TreeMaker's pos, its fields kvs; its depth (:depth, one more than its deepest field's) past
+  *max-nest*, the refusal (queue 846)."
+  [^P p tag kvs]
+  (check-depth p (mk-unchecked* p tag kvs)))
 
 (defmacro ^:private mk [tag & kvs] `(mk* ~'p ~tag [~@kvs]))
 (defmacro ^:private at [pos] `(nset FPOS ~pos))
@@ -410,7 +497,7 @@
     (nset ERREND NOPOS) (nset MODE 0) (nset LASTMODE 0) (nset THISID 0) (nset PUSHBACK 0)
     (oset PUSHED []) (oset RECV nil)
     (try
-      (try (f) (catch Exception _ nil))
+      (try (f) (catch Exception e (when (nest-error? e) (throw e)) nil))
       (finally
         (loop [i (dec (.size undo))]
           (when (>= i mark)
@@ -594,6 +681,7 @@
 (defn parse-expression [^P p] (with-mode EXPR (term p)))
 
 (defn- parse-pattern [^P p pos mods parsed-type allow-var check-guard]
+  (nested p
   (let [mods (or mods (opt-final p 0))]
     (if (and (is? :UNDERSCORE) (nil? parsed-type))
       (do (next! p)
@@ -619,7 +707,7 @@
                 v (toP p (mk-at var-pos :VARDEF :mods mods :name nm :nameexpr nil :vartype e :init nil
                                 :declKind (if (not= var-type-pos NOPOS) :VAR :EXPLICIT)
                                 :typePos var-type-pos))]
-            (toP p (mk-at pos :BINDINGPATTERN :var v))))))))
+            (toP p (mk-at pos :BINDINGPATTERN :var v)))))))))
 
 (defn- parse-type
   ([^P p] (parse-type p false))
@@ -692,6 +780,7 @@
       t)))
 
 (defn- term-rest [^P p t]
+  (nested p
   (let [k (tk)]
     (cond
       (identical? k :EQ) (let [pos (tpos)]
@@ -700,13 +789,14 @@
       (contains? assign-kinds k) (let [pos (tpos)]
                                    (next! p) (select-expr-mode p)
                                    (let [t1 (term p)] (mk-at pos (optags k) :lhs t :rhs t1)))
-      :else t)))
+      :else t))))
 
 (defn- term1 [^P p]
+  (nested p
   (let [t (term2 p)]
     (if (and (mode? EXPR) (is? :QUES))
       (do (select-expr-mode p) (term1-rest p t))
-      t)))
+      t))))
 
 (defn- term1-rest [^P p t]
   (if (is? :QUES)
@@ -797,13 +887,14 @@
               [top top-op]
               (loop [top (long top) top-op top-op]
                 (if (and (> top 0) (>= (prec (tok-kind top-op)) (prec (tk))))
-                  (do (aset od (dec top) (mk-at (tok-pos top-op) (optags (tok-kind top-op))
-                                                :lhs (aget od (dec top)) :rhs (aget od top)))
+                  (do (aset od (dec top) (do (at (tok-pos top-op))
+                                             (mk-unchecked* p (optags (tok-kind top-op))
+                                                            [:lhs (aget od (dec top)) :rhs (aget od top)])))
                       (recur (dec top) (aget op (dec top))))
                   [top top-op]))]
           (recur (long top) top-op))
         (let [t (aget od 0)]
-          (if (has-tag? t :PLUS) (fold-strings p t) t))))))
+          (check-depth p (if (has-tag? t :PLUS) (fold-strings p t) t)))))))
 
 (defn- analyze-parens
   "JavacParser.analyzeParens: :CAST, :EXPLICIT_LAMBDA, :IMPLICIT_LAMBDA or :PARENS."
@@ -1014,6 +1105,7 @@
 (defn- brackets-opt
   ([^P p t] (brackets-opt p t []))
   ([^P p t annos]
+   (nested p
    (let [next-annos (type-annotations-opt p)
          t (cond
              (is? :LBRACKET) (let [pos (tpos)] (next! p) (brackets-opt-cont p t pos next-annos))
@@ -1024,7 +1116,7 @@
      (cond
        (reduced? t) @t
        (seq annos) (toP p (mk-at (tpos) :ANNOTATED_TYPE :annotations annos :underlyingType t))
-       :else t))))
+       :else t)))))
 
 (defn- brackets-opt-cont [^P p t pos annos]
   (accept! p :RBRACKET)
@@ -1060,6 +1152,7 @@
      (toP p (mk-at (start-pos t) :REFERENCE :mode mode :name nm :expr t :typeargs type-args)))))
 
 (defn- term3 [^P p]
+  (nested p
   (let [pos (tpos)
         start-mode (nget MODE)
         type-args (type-arguments-opt p EXPR)
@@ -1276,7 +1369,7 @@
                 (do (next! p) (syntax-error p pos) (recur cases)))))))
       (if (and type-args (not (zero? (bit-and start-mode TYPE))))
         (mk-at pos :TYPEAPPLY :clazz (mk :ERRONEOUS :errs []) :arguments type-args)
-        (illegal p)))))
+        (illegal p))))))
 
 (defn- type-tree?
   "TreeInfo.isType at parse time (no symbols): an identifier not this or super, a parameterized
@@ -1523,7 +1616,8 @@
     elems))
 
 (defn- variable-initializer [^P p]
-  (if (is? :LBRACE) (array-initializer p (tpos) nil) (parse-expression p)))
+  (nested p
+  (if (is? :LBRACE) (array-initializer p (tpos) nil) (parse-expression p))))
 
 (defn- par-expression [^P p]
   (let [pos (tpos)]
@@ -1613,6 +1707,7 @@
       false)))
 
 (defn- block-statement [^P p]
+  (nested p
   (let [pos (tpos)
         k (tk)]
     (case k
@@ -1663,7 +1758,7 @@
                     :else
                     (let [t (check-expr-stat p t)]
                       (accept! p :SEMI)
-                      [(toP p (mk-at pos :EXEC :expr t))]))))))))))
+                      [(toP p (mk-at pos :EXEC :expr t))])))))))))))
 
 (defn- check-expr-stat [^P p t]
   (if (expression-statement? t)
@@ -1951,10 +2046,11 @@
     mods))
 
 (defn- annotation [^P p pos kind]
+  (nested p
   (let [ident (qualident p false)
         vals (if (is? :LPAREN) (annotation-field-values p) [])
         ann (mk-at pos kind :annotationType ident :args vals)]
-    (toP p ann)))
+    (toP p ann))))
 
 (defn- annotation-field-value [^P p]
   (if (lax? (tk))
@@ -1977,6 +2073,7 @@
     buf))
 
 (defn- annotation-value [^P p]
+  (nested p
   (case (tk)
     :MONKEYS_AT (let [pos (tpos)] (next! p) (annotation p pos :ANNOTATION))
     :LBRACE (let [pos (tpos)]
@@ -1990,7 +2087,7 @@
                           :else [])]
                 (accept! p :RBRACE)
                 (toP p (mk-at pos :NEWARRAY :elemtype nil :dims [] :elems buf :annotations [] :dimAnnotations []))))
-    (do (select-expr-mode p) (term1 p))))
+    (do (select-expr-mode p) (term1 p)))))
 
 (defn- variable-declarators [^P p mods typ vdefs local]
   (let [pos (tpos)] (variable-declarators-rest p pos mods typ (ident p) false nil vdefs local)))
@@ -2253,6 +2350,7 @@
       (class-or-record-or-interface-or-enum-declaration p (modifiers-opt p mods) dc))))
 
 (defn- class-or-record-or-interface-or-enum-declaration [^P p mods dc]
+  (nested p
   (cond
     (is? :CLASS) (class-declaration p mods dc)
     (record-start? p) (class-record-declaration p mods dc)
@@ -2264,7 +2362,7 @@
                          (set-error-end-pos p (tpos))
                          e)
                        [mods])]
-            (toP p (mk :EXEC :expr (syntax-error p pos errs))))))
+            (toP p (mk :EXEC :expr (syntax-error p pos errs)))))))
 
 (defn- type-name [^P p]
   (let [pos (tpos) nm (ident p)]
@@ -2736,7 +2834,7 @@
                 (let [^java.util.Map$Entry e (.next it)
                       k (.getKey e)]
                   (recur (case k
-                           (:tag :pos :endpos :doc) m
+                           (:tag :pos :endpos :doc :depth) m
                            (assoc! m k (freeze (.getValue e))))))
                 (persistent! m)))
           m (if (identical? (.get t :tag) :LITERAL)
@@ -2748,20 +2846,38 @@
     (vector? t) (mapv freeze t)
     :else t))
 
+(defn- parse-unit
+  "The compilation unit of Java source `text` (file `file-name`) as the parser leaves it: mutable trees (parse freezes them)."
+  [^String text ^String file-name]
+  (binding [*source-file* file-name]
+    (let [[toks cs] (lex/tokens text)
+          base (let [i (.lastIndexOf file-name "/")] (subs file-name (inc i)))
+          simple (if (str/ends-with? base ".java") (subs base 0 (- (count base) 5)) base)
+          p (P. toks (long-array 12) (object-array [[] nil simple]) cs (ArrayList.))]
+      (aset ^longs (.-n p) ERREND NOPOS)
+      (aset ^longs (.-n p) ERRPOS NOPOS)
+      (aset ^longs (.-n p) FPOS NOPOS)
+      (aset ^longs (.-n p) PREVEND 0)
+      (parse-compilation-unit p))))
+
 (defn parse
   "The compilation unit of Java source `text` as javac's tree in data (the namespace's docstring);
   `file-name` names the file (javac takes an implicit class's name from it)."
   ([text] (parse text "Unknown.java"))
   ([^String text ^String file-name]
-   (let [[toks cs] (lex/tokens text)
-         base (let [i (.lastIndexOf file-name "/")] (subs file-name (inc i)))
-         simple (if (str/ends-with? base ".java") (subs base 0 (- (count base) 5)) base)
-         p (P. toks (long-array 12) (object-array [[] nil simple]) cs (ArrayList.))]
-     (aset ^longs (.-n p) ERREND NOPOS)
-     (aset ^longs (.-n p) ERRPOS NOPOS)
-     (aset ^longs (.-n p) FPOS NOPOS)
-     (aset ^longs (.-n p) PREVEND 0)
-     (freeze (parse-compilation-unit p)))))
+   (freeze (parse-unit text file-name))))
+
+(defn nest-check
+  "Java source `text` (file `file-name`) parsed for its nesting alone (queue 846): nil when its parse and tree stay within
+  *max-nest*, else the refusal, thrown. Any other error of the parse is not this check's (javac, which reads the text after
+  it, reports the text's errors): nil. An evaluated parser's StackOverflowError, below the bound, is the refusal too."
+  [^String text ^String file-name]
+  (try (parse-unit text file-name) nil
+       (catch StackOverflowError _
+         (throw (ex-info (str "repr/java: " file-name ": the parse nests deeper than this parser's stack holds, below the parser's "
+                              "bound MAX-NEST (" *max-nest* ")")
+                         {::nest {:kind :stack :max-nest *max-nest* :file file-name}})))
+       (catch Exception e (when (nest-error? e) (throw e)) nil)))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; The text form: one node per line

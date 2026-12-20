@@ -1,0 +1,131 @@
+(ns repr.java.nest-test
+  "Queue 846 (after-tag 73): the native parser's nesting bound (arbace.repr.java.parse/*max-nest*), evaluated on the tools'
+  host at a bound of 200 (the evaluated parser gives its StackOverflowError from about 7,000 levels): each kind of
+  nesting the parser recurses on, or builds as a deep tree by a loop, reads below the bound and is refused by name past
+  it, the refusal's depth one past the bound; one balance case per counted function (siblings by the hundred, each
+  entering it once, read under the bound: a level not given back fails them); nest-check (javac's door); a text a
+  million deep refused by name, the process alive; REPR_JAVA_MAX_NEST's values; the printer's bound on the forms it
+  reads (arbace.repr.java.print/read-all), at 50. Run by bin/repr-java closure-check
+  (test/repr/java/closure.ae), the essential gate's repr-java-closure; on its own: arbace_tool -p test -m repr.java.nest-test."
+  (:require [arbace.repr.java.parse :as parse]
+            [arbace.repr.java.print :as print]
+            [arbace.string :as str]))
+
+(def ^:private bound 200)
+
+(defn- cls [body] (str "class A {\n  void f(Object o, boolean b, int x, int[] a) {\n" body "\n  }\n}\n"))
+(defn- rep [s n] (apply str (repeat n s)))
+
+(def kinds
+  "Each kind: a name and a function of n giving a text whose nesting grows with n."
+  [[:parens #(cls (str "x = " (rep "(" %) "x" (rep ")" %) ";"))]
+   [:unary #(cls (str "x = " (rep "- " %) "x;"))]
+   [:casts #(cls (str "x = " (rep "(int) " %) "x;"))]
+   [:conditional #(cls (str "x = " (rep "b ? 1 : " %) "0;"))]
+   [:assignment #(cls (str (rep "x = " %) "1;"))]
+   [:lambda #(cls (str "o = " (rep "y -> " %) "y;"))]
+   [:blocks #(cls (str (rep "{ " %) (rep "} " %)))]
+   [:if #(cls (str (rep "if (b) " %) "x = 1;"))]
+   [:else-if #(cls (str "if (b) {} " (rep "else if (b) {} " %) "else {}"))]
+   [:classes #(str (rep "class A { " %) (rep "} " %) "\n")]
+   [:annotations #(str "@A(" (rep "@A(" %) (rep ")" %) ") class B {}\n")]
+   [:array-initializer #(cls (str "a = new int[]" (rep "{" %) "1" (rep "}" %) ";"))]
+   [:dims #(cls (str "int" (rep "[]" %) " d = null;"))]
+   [:record-pattern #(cls (str "if (o instanceof " (rep "R(" %) "var v" (rep ")" %) ") {}"))]
+   [:generics #(cls (str "java.util.List" (rep "<java.util.List" %) "<X" (rep ">" (inc %)) " g = null;"))]
+   [:binary #(cls (str "x = x" (rep " + x" %) ";"))]
+   [:selects #(cls (str "o = o" (rep ".f()" %) ";"))]
+   [:indexes #(cls (str "x = a" (rep "[0]" %) ";"))]
+   ;; a compact source file: the parser speculates on its top-level method (speculate), the refusal passed on
+   [:compact-source #(str "void main() { int x = 0; x = " (rep "(" %) "x" (rep ")" %) "; }\n")]])
+
+(def balances
+  "Siblings by the hundred, each entering a counted function once (`nested`'s functions; 842's balance cases)."
+  [[:args "term3, term1" (cls (str "f(" (str/join ", " (repeat 300 "x")) ");"))]
+   [:assignments "term-rest" (cls (rep "x = 1;\n" 300))]
+   [:statements "block-statement" (cls (rep "{ }\n" 300))]
+   [:classes "class declarations" (str "class A {\n" (rep "  class B {}\n" 300) "}\n")]
+   [:annotations "annotation" (str (rep "@A " 300) "class B {}\n")]
+   [:annotation-values "annotation-value" (str "@A({" (str/join ", " (repeat 300 "1")) "}) class B {}\n")]
+   [:initializers "variable-initializer" (cls (str "a = new int[] {" (str/join ", " (repeat 300 "1")) "};"))]
+   [:dims "brackets-opt" (cls (rep "int[] d;\n" 300))]
+   [:patterns "parse-pattern" (cls (str "if (o instanceof R(" (str/join ", " (map #(str "var v" %) (range 300))) ")) {}"))]
+   [:strings "folded string literals" (cls (str "o = \"s\"" (rep " + \"s\"" 1000) ";"))]])
+
+(defn- attempt
+  "The parse of `text` at bound `b`: :ok, or the refusal's data, or the error's class."
+  [text b]
+  (try (binding [parse/*max-nest* b] (parse/parse text "A.java") :ok)
+       (catch Throwable e (or (:arbace.repr.java.parse/nest (ex-data e)) (.getName (class e))))))
+
+(defn- edge
+  "The least n whose text `f` is refused at bound `b` (n up to `b` + 1: each unit is one level at least)."
+  [f b]
+  (loop [lo 1 hi (inc b)]
+    (if (< lo hi)
+      (let [mid (quot (+ lo hi) 2)]
+        (if (= :ok (attempt (f mid) b)) (recur (inc mid) hi) (recur lo mid)))
+      lo)))
+
+(defn run
+  "The cases; prints each failure and the count. True when none fails."
+  []
+  (let [fails (atom 0) cases (atom 0)
+        check (fn [ok what] (swap! cases inc) (when-not ok (swap! fails inc) (println "FAIL" what)) ok)]
+    (doseq [[k f] kinds]
+      (let [n (edge f bound)
+            below (attempt (f (dec n)) bound)
+            past (attempt (f n) bound)]
+        (check (and (= :ok below) (> n 1)) (str k ": " (dec n) " reads under a bound of " bound " (got " (pr-str below) ")"))
+        (check (and (map? past) (= (inc bound) (:depth past)) (= bound (:max-nest past)) (= "A.java" (:file past))
+                    (#{:parse :tree} (:kind past)))
+               (str k ": " n " refused by name, its depth one past the bound (got " (pr-str past) ")"))
+        ;; the bound moves the edge: a text read at 2 * bound that was refused at bound
+        (check (= :ok (attempt (f n) (* 2 bound))) (str k ": " n " reads under a bound of " (* 2 bound)))))
+    (doseq [[k what text] balances]
+      (check (= :ok (attempt text bound)) (str "balance " k " (" what "): its siblings read under a bound of " bound
+                                               " (got " (pr-str (attempt text bound)) ")")))
+    ;; nest-check, javac's door: nil within the bound, the refusal past it, nil on a text it cannot read otherwise
+    (let [f (second (first kinds))]
+      (check (nil? (binding [parse/*max-nest* bound] (parse/nest-check (f 10) "A.java"))) "nest-check: within the bound, nil")
+      (check (let [r (try (binding [parse/*max-nest* bound] (parse/nest-check (f 1000) "A.java") :none)
+                          (catch Throwable e e))]
+               (and (parse/nest-error? r) (re-find #"^repr/java: A\.java: line 3: the parse nests 201 deep, past the parser's bound MAX-NEST \(200\)$"
+                                                   (.getMessage ^Throwable r))))
+             "nest-check: past the bound, the refusal by name")
+      (check (nil? (binding [parse/*max-nest* bound] (parse/nest-check "class A { int x = ; } }}} (((" "A.java")))
+             "nest-check: a text with other errors is javac's to report (nil)"))
+    ;; a million deep, refused by name in seconds, the process alive (the item's control, here at the evaluated bound)
+    (let [t0 (System/nanoTime)
+          r (attempt (str "class A { int x = " (rep "(" 1000000) "1" (rep ")" 1000000) "; }") bound)
+          s (/ (- (System/nanoTime) t0) 1e9)]
+      (check (and (map? r) (= :parse (:kind r)) (= (inc bound) (:depth r))) (str "1,000,000 parentheses refused by name (got " (pr-str r) ")"))
+      (check (< s 60) (str "1,000,000 refused within 60 s (" s " s)")))
+    (check (= :ok (attempt ((second (first kinds)) 10) bound)) "after the refusals, a text reads again")
+    ;; REPR_JAVA_MAX_NEST's values (max-nest-of, as the namespace's load reads the variable)
+    (let [of #(try (#'parse/max-nest-of %) (catch Throwable e (.getMessage e)))]
+      (doseq [v ["abc" "" "0" "-5" "1e3" " 10" "10 " "+5" "12345678901234567890"]]
+        (check (= (of v) (str "repr/java: REPR_JAVA_MAX_NEST must be a positive integer (decimal digits, 1 to 2^63-1), not " (pr-str v)))
+               (str "REPR_JAVA_MAX_NEST " (pr-str v) " refused by name (got " (pr-str (of v)) ")")))
+      (doseq [[v n] [["1" 1] ["200" 200] ["0050" 50] ["9223372036854775807" Long/MAX_VALUE]]]
+        (check (= n (of v)) (str "REPR_JAVA_MAX_NEST " (pr-str v) " is " n " (got " (pr-str (of v)) ")"))))
+    (check (or (System/getenv "REPR_JAVA_MAX_NEST") (= 10000 parse/*max-nest*)) "the default bound is 10,000")
+    (check (= (* 4 parse/*max-nest*) print/*max-nest*) "the printer's bound is four times the parser's")
+    ;; the printer's bound: forms read by read-all, each shape at its depth read, one deeper refused by name
+    (doseq [[k o c] [[:list "(" ")"] [:vector "[" "]"] [:map "{:a " "}"] [:set "#{" "}"]]]
+      (let [text #(str (rep o %) "x" (rep c %))
+            at (fn [n] (try (binding [print/*max-nest* 50] (count (print/read-all (text n))))
+                            (catch Throwable e (or (:arbace.repr.java.print/nest (ex-data e)) (.getName (class e))))))]
+        (check (= 1 (at 49)) (str "print: " k " 49 deep (50 with its atom) read (got " (pr-str (at 49)) ")"))
+        (check (= {:depth 51 :max-nest 50} (at 50)) (str "print: " k " 50 deep refused by name (got " (pr-str (at 50)) ")"))))
+    (check (= 1 (print/forms-depth 'x)) "print: an atom nests 1")
+    (check (= 5 (print/forms-depth '(a [b {:c #{d}}] e))) "print: forms-depth counts every collection's level and the atom")
+    (check (= 2 (count (binding [print/*max-nest* 50] (print/read-all (str (rep "(f " 40) (rep ")" 40) "\n" (rep "[" 40) (rep "]" 40))))))
+           "print: siblings below the bound read")
+    (println (str "nest-test: " @cases " cases, " @fails " failing"))
+    (zero? @fails)))
+
+(defn -main [& _]
+  (let [ok (try (run) (catch Throwable e (println (str "nest-test: " e)) false))]
+    (shutdown-agents)
+    (System/exit (if ok 0 1))))

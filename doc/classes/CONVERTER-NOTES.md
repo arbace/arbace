@@ -440,6 +440,54 @@ they are marked "amendment, accepted 2026-10-07".
     alternatives, `^{:type-args [...]}` also on method references, and `^{:qualifier T}` for
     the qualifying type of a method reference.
 
+## The nesting bound (queue 846, after-tag 73)
+
+Recommended, not ruled (a decision for the user): repr/java refuses by name a Java text that nests past MAX-NEST, 10,000,
+before any recursion over it can overflow; `REPR_JAVA_MAX_NEST` names another bound (decimal digits, 1 to 2^63-1, else
+refused by name: "repr/java: REPR_JAVA_MAX_NEST must be a positive integer (decimal digits, 1 to 2^63-1), not \"abc\"").
+
+- **What recurses.** A read runs javac's parser (jdk/javac/forms' JavacParser, compiled into javac's tool executable), then
+  javac's Attr and Flow over its tree, then the converter's walks (convert.ae's `ex` and its 53 functions, expr.ae's typing,
+  attr.ae, scope.ae's walker), then the forms' layout (layout.ae's `pp`); `--no-javac` and `--front native|both` run the
+  native parser (parse.ae, a method-by-method port of JavacParser: one strongly connected component of 87 functions, with
+  TreeInfo's position walks, `freeze` and `dump` recursing on the tree); print walks the forms (print.ae's component of 67
+  functions). Every one of them is recursive on the input's depth. javac's command line catches StackOverflowError
+  (Main's `resourceMessage`) and its API reports it as a compiler bug (JavacTaskImpl's `invocationHelper`), but on javac's
+  tool a Go stack overflow is fatal, so none of these is a catchable error there; on stage 0 the native parser runs
+  evaluated and gives a StackOverflowError from about 3,500 parentheses (7,000 levels), the process alive.
+- **Where.** In Arbace's own code, not in javac's forms: the native parser (arbace.repr.java.parse) counts and refuses, and
+  arbace.repr.java.javac runs it (`nest-check`) on every file before javac's parser reads it (`analyze`, `parse-only`), so
+  that javac's parser, which recurses as the port does, never meets a text past the bound. Two measures, one bound:
+  - the parse's levels: one for each entry of `term3`, `term1`, `term-rest`, `block-statement`, the class declarations,
+    `annotation`, `annotation-value`, `variable-initializer`, `brackets-opt` and `parse-pattern` (`nested`); a call-graph
+    scan of parse.ae finds no cycle of the parser that avoids them; refused before the descent goes deeper;
+  - the tree's depth: kept by every node as TreeMaker makes it (`mk*`, `:depth`, dropped by `freeze`), which holds the
+    trees the parser builds by a loop (`a + b + ...`, `a.f().g()...`, `a[0][0]...`, as deep as they are long) and so every
+    walk after the parse, javac's Attr included. A `+` chain is checked once folded: a chain of string literals folds into
+    one literal, as javac's `foldStrings` does, however long.
+  The refusal: "repr/java: FILE: line L: the parse nests D deep, past the parser's bound MAX-NEST (N)" (or "the tree
+  nests"), its data `:arbace.repr.java.parse/nest`. The printer refuses forms nesting past four times the bound
+  ("repr/java print: the forms nest D deep, past the printer's bound (4 x MAX-NEST, N)"), measured without recursion as
+  `read-all` reads them, before its walks and the round trip's comparison meet them; the converter's forms nest at most
+  three times the Java tree's depth (jdk/forms against jdk26u's sources: 3 at depth 11, 1.5 from depth 20, under 1 at 60).
+- **The margin.** The deepest Java the tools read, measured with the native parser over jdk26u's sources and tests at
+  baf63fbe4 (52,754 files: its 51,999 and the repository's 755) and bisected for the least bound each file reads at: 410
+  (test/hotspot/jtreg/compiler/stringopts/TestLongStringConcat.java, a tree's depth), then 306, 305 (the string concat
+  tests), 303 (javac's parser/8134007), 260 (javac's limits/ArrayDims*); the deepest by the parse's levels 130 (javac's
+  lambda/speculative/NestedLambda*); the median file 12, the 99.9th percentile 49; the repository's deepest 45
+  (overlay/jdk/java.base/javax/management/timer/Timer.java). 10,000 is 24 times the deepest. The alternatives: 1,000
+  (below the evaluated parser's death, 2.4 times the deepest); 100,000 (829's LispReader value, past what the forms'
+  reader takes back at three forms levels a Java level). javac's own stack per level on javac's tool is not measured on the
+  VM (no javac's tool there): the probe below.
+- **The controls.** test/repr/java/nest_test.ae, run by `bin/repr-java closure-check` (the essential gate's
+  repr-java-closure), evaluated at a bound of 200: 18 kinds read below their edge and refused one past it, the refusal's
+  depth the bound plus one; a balance case per counted function (siblings by the hundred); `nest-check`; 1,000,000
+  parentheses refused by name; the variable's values; the printer's bound per shape. The compiled path, owed to the main
+  host (javac's tool built after the tag): `bin/repr-java read` and `bin/repr-java parse --javac` of a file 1,000,000
+  parentheses deep refused by name, the tool alive, and of the corpora's deepest unchanged.
+- **Not bounded here.** javac's command line on Arbace (`bin/repr-java javac`, javac's own Main): a JDK-forms question;
+  a file javac reaches only through the source path (not among the files read) is not checked before javac parses it.
+
 ## What remains
 
 - Method references to `super::m`, on array types and on anonymous classes are still pinned

@@ -25,7 +25,8 @@
             [arbace.java.io :as io]
             [arbace.classes.env :as cenv]
             [arbace.repr.java.platform :as platform]
-            [arbace.repr.java.classfile :as cf])
+            [arbace.repr.java.classfile :as cf]
+            [arbace.repr.java.parse :as parse])
   (:import [java.io File PushbackReader StringReader]))
 
 (declare read-all quoted head is? origin-of token-value radix-map radix-java
@@ -61,15 +62,41 @@
 ;;; ------------------------------------------------------------------------------------------
 ;;; Reading converted files
 
+(defn forms-depth
+  "The deepest nesting of form `x` (lists, vectors, maps, sets; 1 for an atom), counted without recursion."
+  ^long [x]
+  (loop [todo (list [x 1]) m 0]
+    (if-let [[y ^long d] (first todo)]
+      (let [more (rest todo)]
+        (if (coll? y)
+          (recur (reduce (fn [t z] (conj t [z (inc d)])) more (if (map? y) (mapcat identity y) y)) (max m d))
+          (recur more (max m d))))
+      m)))
+
+(def ^:dynamic *max-nest*
+  "The printer's bound (queue 846): forms nesting deeper than four times the parser's MAX-NEST (arbace.repr.java.parse/
+  *max-nest*, 10,000 unless REPR_JAVA_MAX_NEST names another) are refused by name before the printer's walks (which
+  recurse on the forms, as the round trip's comparison does) meet them. The converter's forms nest at most three times as
+  deep as the Java tree they come from (the converted JDK's, jdk/forms: 1.5 at depth 20 and more, 3 at 11), so whatever
+  the read admits prints."
+  (* 4 (long parse/*max-nest*)))
+
 (defn read-all
-  "The forms of `text`, read with the core's reader."
+  "The forms of `text`, read with the core's reader; a form nesting past *max-nest*, refused by name (queue 846)."
   [^String text]
   (let [r (PushbackReader. (StringReader. text))
         eof (Object.)]
     (binding [*read-eval* false]
       (loop [acc []]
         (let [x (read r false eof)]
-          (if (identical? x eof) acc (recur (conj acc x))))))))
+          (if (identical? x eof)
+            acc
+            (let [d (forms-depth x)]
+              (when (> d (long *max-nest*))
+                (throw (ex-info (str "repr/java print: the forms nest " d " deep, past the printer's bound (4 x MAX-NEST, "
+                                     *max-nest* ")")
+                                {:arbace.repr.java.print/nest {:depth d :max-nest *max-nest*}})))
+              (recur (conj acc x)))))))))
 
 (defn- quoted [x] (if (and (seq? x) (= 'quote (first x))) (second x) x))
 
