@@ -252,8 +252,9 @@ equal, no judge differs and one judge is `same`.
   - `read-tokens` reads from a cursor `lex` gave, `tokens-lexed` tells how far it lexed (bounds-test's judge).
 - **A refusal ends the reading.** In mode :full's partial reading, the refusal ends the reading as an LLParser error does.
   The level is not given back on a throw.
-- **Not bounded.** The walkers over forms (the verifier, mode :full, the mutator) still recurse. On forms the reader gives they stay within its 1,000 levels; forms another tool builds deeper reach the
-  evaluator's or Go's stack. The printers of values, metadata and summary values no longer recurse (below).
+- **Not bounded.** The walkers over forms (the verifier, mode :full, the mutator) still recurse. On forms the reader gives
+  they stay within its 1,000 levels; forms another tool builds deeper reach the evaluator's or Go's stack. The printers of
+  values, metadata and summary values no longer recurse (below).
 
 **The type printer.** `arbace.repr.llvm.print/type-str` builds the text once, in one StringBuilder from a work list, with
 no recursion, so its time is linear in the type's size.
