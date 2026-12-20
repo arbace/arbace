@@ -716,13 +716,37 @@ aborted. Two choices, ruled (the user, 2026-12-19: (a) both, D2 as restated with
 > path or an element chooses another member than the initializer's last write of it (`{ [0].s.a = 1, [0].s.b = 7 }` keeps
 > `s.a`). (b) The whole element replaced (`{ 9, { 0, 0 } }`), ci's before. **Recommendation: (a)**.
 
-The checker's count of an unsized array's elements (`init-count`) reads a value that is not braced by its form, unchecked: a
-string, an expression of struct or union type (a name, a call, a member, a subscript, a compound literal or cast of a named
-type) writes the outermost subobject it can whole (6.7.9p13, p14), a scalar one; a value whose type the form does not tell
-counts the outermost aggregate beginning there, high and never low (queue 826's review, F1). The builder refuses an element
-past that count by name, "initializer element past the counted size", and never writes it; one walker for both is
-after-tag 49. Still counted high (F4): a union counts as one scalar, so `union { struct { int a, b; } s; int c; } c[] = {
-[0].s.a = 1, 2, 3 }` gets 3 elements where gcc gives 2.
+**One walker** (queue 830, after-tags 49 and 50). The checker's count of an unsized array's elements (`init-count`) and ci's
+builder walk an initializer with the same code, `arbace.c.check`'s `init-walk`: the current object, designators and their
+continuation (above), brace elision (6.7.9p20), a union's first named member unless a designator names another (p17), a
+GNU vector as the array of its lanes (CS320 (a)). The walk yields the stores as events at byte offsets (a scalar's, a
+bit-field's, a whole aggregate's copy, a string's, a subobject zeroed), an overwritten subobject's dropped; the builder turns
+them into its stores, the count is the outermost array's highest index plus one, 6.7.9p22's "largest indexed element".
+Before, the count walked apart, by a count of scalars (`per`), and counted a vector member as one scalar (`struct { int k;
+v4si v; int z; } a[] = { 0, 1, 2, 3, 4, 5, 6 }`: 3 elements where gcc gives 2) and a union as one (`union { struct { int a,
+b; } s; int c; } c[] = { [0].s.a = 1, 2, 3 }`: 3 where gcc gives 2); `test/c/run/init-count.c`.
+
+The walks differ in one input, the type of a value that is not braced, which decides whether an expression writes an
+aggregate whole (6.7.9p13) or starts its brace elision: the builder takes it from the checked expression, the count, which
+the checker needs before it checks the initializer against the completed type, from the form (`probe-type`): names, calls,
+members, subscripts, `?:` and comma, casts and compound literals of base, typedef, tagged, enumerated, qualified and
+`typeof` types, `offsetof`, gcc's builtins not declared (scalars, but for the vector ones), a statement expression's last
+form (a name it declares typed by its declaration), and strings of any prefix, which never write a structure, union or
+vector whole (6.7.9p14 under p20: `{ "a", 1, "b", 2 }` of `struct { const char *name; int v; }` is two elements). A form it
+cannot type is taken whole (Q830-D1). A positional value that only starts its element's brace elision writes a part, as a
+designated one does, so a later return to that element keeps its earlier values (`int a[][2] = { 1, 2, 7, 8, [0] = 0, 9, 5
+}` keeps `a[1][1]` 8; queue 830's review, M2). The builder still refuses an element left past the count, "initializer
+element past the counted size", never writing it (queue 826's review, F1): that guard covers a value `probe-type` types as a
+scalar where the check finds an aggregate, the count low; a value it takes whole where the check elides makes the array
+silently longer instead (Q830-D1).
+
+> **Q830-D1. A value whose type the count cannot read from its form, for an aggregate** (a `_Generic` selection, a statement
+> expression whose value uses a name it declares, a call through an expression `probe-type` does not follow, a vector
+> builtin). (a) Taken whole: the count errs high by up to one element for each such value (four `_Generic` scalars for a
+> structure of four ints give four elements where gcc gives one), nothing written past it; built. (b) Taken as the first
+> scalar of its brace elision: the count errs low, and the builder's guard refuses the program by name. (c) Check the
+> initializer's expressions before the count (a second check of each, or the checker reordered; after-tag 85).
+> **Recommendation: (a)** for now, as queue 826's review asked ("count high, never low"), and (c) to end the class.
 
 ## 7. Code
 

@@ -2381,60 +2381,352 @@
     (when a (record! a :chosen))
     r))
 
-(defn- init-whole?
-  "Whether the element `e` of a braced list initializes an object of the struct or union type `t` whole: an expression of its
-  type (6.7.11p14). Its errors are the checker's when it checks the list."
-  [t e]
-  (and (or (symbol? e) (seq? e))
-       (let [r (try (binding [*cx* (assoc *cx* :annotating (atom false) :errors (ArrayList.))] (unevaluated (constantly false) (ex e)))
-                    (catch Exception _ nil))
-             rt (some-> (:t r) unq)]
-         (and rt (= (:k rt) (:k t)) (boolean (compatible? rt t))))))
+(declare probe-type probe-let)
 
-(declare init-skip-list)
+(defn- probe-type-form
+  "A type name's type when it is a base type, a pointer, a typedef, a struct or union named by its tag, an enumeration, a
+  qualified one of these or a typeof, read without checking it (no definition made, no diagnostic); nil otherwise (queue
+  830's review, M1: `(const int)1`, `(enum E)1`, `(typeof(1))1` were untold, counted whole)."
+  [tf]
+  (cond
+    (symbol? tf) (if-let [k (base-syms tf)]
+                   (if (= k :char) t-char {:k k})
+                   (let [e (lookup (name tf))] (when (and e (= :typedef (:kind e))) (:t e))))
+    (and (seq? tf) (= '* (first tf))) {:k :ptr :to t-int}
+    (and (seq? tf) ('#{const volatile restrict atomic} (first tf)) (= 2 (count tf))) (probe-type-form (second tf))
+    (and (seq? tf) (= 'enum (first tf))) t-int
+    (and (seq? tf) ('#{typeof typeof-unqual} (first tf))) (let [t (probe-type (second tf))] (when (map? t) t))
+    (and (seq? tf) ('#{typeof-type typeof-unqual-type} (first tf))) (probe-type-form (second tf))
+    (and (seq? tf) ('#{struct union} (first tf)) (= 2 (count tf)) (not (vector? (second tf))))
+    (when-let [r (lookup-tag (ident (second tf)))] {:k (keyword (name (first tf))) :rec r})
+    :else nil))
 
-(defn- init-skip
-  "The elements of a braced list left after those that initialize an object of type `t` without braces of its own (the builder's
-  fill, its stores aside)."
-  [t els]
-  (let [t (unq t) e (first els)]
+(defn- probe-let
+  "A block's (`let`'s) value's type for probe-type: its last form's, a name the block or an enclosing one of the statement
+  expression declares typed by that declaration (own: name -> its symbol), a form using such a name otherwise untold."
+  [f own]
+  (let [own (merge own (into {} (for [[s _] (partition 2 (second f)) :when (symbol? s)] [(name s) s])))
+        l (last (nnext f))]
     (cond
-      (and (seq? e) (= 'init (first e))) (next els)
-      (and (= :array (:k t)) (or (string? e) (and (seq? e) (or (= 'byte-string (first e)) (and (= 'lit (first e)) (let [v (nth e 2 nil)] (or (string? v) (seq? v))))))))
-      (next els)
-      (= :array (:k t)) (init-skip-list t els false)
-      (#{:struct :union} (:k t)) (if (init-whole? t e) (next els) (init-skip-list t els false))
-      :else (next els))))
+      (symbol? l) (if-let [s (get own (name l))] (probe-type-form (:tag (meta s))) (probe-type l))
+      (and (seq? l) (= 'let (first l))) (probe-let l own)
+      (some #(and (symbol? %) (contains? own (name %))) (tree-seq seq? seq l)) nil
+      :else (probe-type l))))
 
-(defn- init-skip-list
-  "The elements left after those of `els` that initialize the members or elements of the struct, union or array type `t`.
-  `first?`: the first element is a designator of this object's own (a nested designator's rest)."
-  [t els first?]
-  (let [t (unq t) arr? (= :array (:k t))
-        ms (when-not arr? (some->> ^HashMap (:rec t) (#(.get ^HashMap % :members)) (remove #(and (:bits %) (nil? (:name %)))) vec))
-        n (long (if arr? (or (:n t) 0) (if (= :union (:k t)) (min 1 (count ms)) (count ms))))
-        has? (fn has? [m k] (or (= (name k) (:name m))
-                                (and (nil? (:name m)) (:rec (unq (:t m))) (some #(has? % k) (.get ^HashMap (:rec (unq (:t m))) :members)))))]
-    (loop [els (seq els) i 0 first? first?]
-      (let [e (first els) desig? (or (keyword? e) (and (seq? e) (= 'at (first e))))]
+(defn- probe-type
+  "An initializer value's type as init-count needs it, read without checking the form (no diagnostic, no record, no
+  definition): a type, :string (a string literal of any prefix), :braced, or nil when the form does not tell (queue 826,
+  review's F1: a struct-typed expression or a compound literal writes a whole subobject, 6.7.9p13)."
+  [f]
+  (let [rec-t (fn [x] (let [t (probe-type x)] (when (map? t) (unq t))))
+        mem (fn [t m] (let [t (when t (unq t))]
+                        (when (and (#{:struct :union} (:k t)) (.get ^HashMap (:rec t) :complete))
+                          (:t (member t m)))))]
+    (cond
+      (or (number? f) (char? f) (boolean? f) (nil? f)) t-int
+      (string? f) :string
+      (symbol? f) (let [e (lookup (name f))] (when (and e (not= :typedef (:kind e))) (:t e)))
+      (not (seq? f)) nil
+      :else
+      (let [h (first f)]
         (cond
-          (nil? els) nil
-          (and desig? (not first?)) els
-          desig?
-          (let [[d & more] (if (keyword? e) [e] (rest e))
-                rest-of (fn [st] (if more (init-skip-list st (cons (if (and (keyword? (first more)) (nil? (next more))) (first more) (cons 'at more)) (next els)) true)
-                                     (init-skip st (next els))))]
-            (if arr?
-              (recur (rest-of (:of t)) (inc (long (or (const-int (if (vector? d) (second d) d)) 0))) false)
-              (if-let [j (when (keyword? d) (first (keep-indexed (fn [j m] (when (has? m d) j)) ms)))]
-                (let [m (nth ms j)]
-                  (recur (if (= (name d) (:name m)) (rest-of (:t m)) (init-skip-list (:t m) els true)) (if (= :union (:k t)) n (inc (long j))) false))
-                (nnext els)))) ; no such member: check-init's or the builder's to refuse
-          (>= i n) els
-          :else (recur (init-skip (if arr? (:of t) (:t (nth ms i))) els) (inc i) false))))))
+          (= 'init h) :braced
+          (= 'byte-string h) :string
+          (= 'lit h) (let [v (nth f 2 nil)] (if (or (string? v) (seq? v)) :string t-int))
+          ('#{+ - * / % << >> bit-and bit-or bit-xor bit-not and or not == != < <= > >= addr inc! dec! pre-inc! pre-dec!
+              sizeof sizeof-type alignof alignof-type label-addr real imag offsetof} h) t-int
+          ('#{conv compound-lit} h) (probe-type-form (second f))
+          (= 'aget h) (let [a (rec-t (second f)) i (rec-t (nth f 2 nil))
+                            t (if (#{:array :ptr} (:k a)) a i)]
+                        (case (:k t) :array (:of t) :ptr (:to t) nil))
+          (= 'arbace.core/deref h) (let [t (rec-t (second f))] (case (:k t) :ptr (:to t) :array (:of t) nil))
+          (= '-> h) (let [p (rec-t (second f))]
+                      (reduce (fn [t m] (mem t (ident m))) (when (= :ptr (:k p)) (:to p)) (nnext f)))
+          (and (symbol? h) (.startsWith (name h) ".-")) (mem (rec-t (second f)) (subs (name h) 2))
+          ('#{? comma} h) (probe-type (last f))
+          ;; a statement expression's value: its last form's, a name it declares typed by its declaration (its block's
+          ;; `let`), never by the enclosing scope's same name (queue 830's review, H2: `({ int gq = 5; gq; })` with a file
+          ;; scope `struct P gq`); a form that uses a name it declares otherwise untold
+          (= 'stmt-expr h) (probe-type (last f))
+          (= 'let h) (probe-let f {})
+          (= 'set! h) (probe-type (second f))
+          ;; gcc's builtins not declared in scope: their values are scalars but for the vector ones (M1: __builtin_expect)
+          (and (symbol? h) (.startsWith (name h) "__builtin_") (nil? (lookup (name h))))
+          (when-not (#{"__builtin_shufflevector" "__builtin_shuffle" "__builtin_convertvector"} (name h)) t-int)
+          (or (symbol? h) (seq? h) (= 'c/call h))
+          (let [ft (if (= 'c/call h) (rec-t (second f)) (rec-t h))
+                ft (if (= :ptr (:k ft)) (unq (:to ft)) ft)]
+            (when (= :fn (:k ft)) (:ret ft)))
+          :else nil)))))
+
+;; ---------------------------------------------------------------------------------------------
+;; The initializer walker (queue 830, after-tags 49 and 50): C23 6.7.11's rules over an initializer, one walk shared by the
+;; checker's count of an unsized array (init-count) and ci's builder (arbace.c.build's build-init-stores), so that a count is
+;; the builder's own highest index plus one. It yields events at byte offsets from the object's start, in the source's order,
+;; an overwritten subobject's events dropped:
+;;   [:store off t v]     the scalar or complex value v into the object of type t
+;;   [:bits off t v m]    v into the bit-field member m of the structure at off
+;;   [:copy off t v]      the whole aggregate t from the expression v (a structure or union of a compatible type, a vector)
+;;   [:string off t v]    the string literal v into the character array t (its rest zeroed)
+;;   [:zero off n]        n bytes zeroed (a braced value's subobject, a union given another member)
+;;   [:embed v]           an #embed among the elements
+;; *iw* holds the caller's parts: :vtype (a value's type, nil when unknown), :ival (a designator's index), :refuse (an
+;; element past an array's bound), :desig (the initializer holds a designator), :ulast (each union's last member), :top
+;; (an atom: the outermost array's highest index plus one), :untold-whole (a value of unknown type for an aggregate taken
+;; whole: the count's, high rather than low).
+
+(def ^:dynamic *iw* nil)
+
+(defn- iw-under [t] (let [t (unq t)] (if (= :enum (:k t)) (unq (enum-under t)) t)))
+(defn- iw-agg? [t] (#{:struct :union :array :vector} (:k (unq t))))
+(defn- iw-complex? [t] (= :complex (:k (iw-under t))))
+(defn- iw-size ^long [t] (long (or (size-of (unq t)) 0)))
+(defn- iw-as-array
+  "A vector as the array of its lanes (CS320 (a): a vector's initializer is its lanes')."
+  [t]
+  (let [t (unq t)]
+    (if (= :vector (:k t))
+      (let [es (iw-size (:of t))] {:k :array :of (:of t) :n (if (pos? es) (quot (iw-size t) es) 0)})
+      t)))
+(defn- iw-char-array? [t]
+  (let [t (unq t)]
+    (and (= :array (:k t)) (#{:char :schar :uchar :short :ushort :int :uint :long :ulong :bool} (:k (iw-under (:of t)))))))
+(defn- iw-string? [x]
+  (or (string? x)
+      (and (seq? x) (= 'byte-string (first x)))
+      (and (seq? x) (= 'lit (first x)) (let [v (nth x 2 nil)] (or (string? v) (and (seq? v) ('#{byte-string code-units} (first v))))))))
+(defn- iw-init? [x] (and (seq? x) (= 'init (first x))))
+(defn- iw-at? [x] (and (seq? x) (= 'at (first x))))
+
+(defn- iw-subs
+  "A record type's subobjects [key type offset member] (unnamed bit-fields left out, 6.7.11)."
+  [t]
+  (let [t (unq t)]
+    (when (#{:struct :union} (:k t))
+      (vec (for [m (.get ^HashMap (:rec t) :members) :when (not (and (:bits m) (nil? (:name m))))]
+             [(keyword (or (:name m) "")) (:t m) (long (or (:off m) 0)) m])))))
+
+(defn- iw-anon-members [t]
+  (let [t (unq t)]
+    (when (#{:struct :union} (:k t))
+      (mapcat (fn [s] (if (= (first s) (keyword "")) (cons s (iw-anon-members (second s))) [s])) (iw-subs t)))))
+
+(defn- iw-range [d]
+  (let [ival (:ival *iw*)]
+    (if (vector? d) [(long (ival (first d))) (long (ival (second d)))] (let [i (long (ival d))] [i i]))))
+
+(defn- iw-union-member
+  "The events a write of member j of the union of type t at off takes first: the union zeroed when an earlier write of this
+  initializer chose another member (gcc's find_init_member keeps a union's earlier value for the same member only;
+  6.7.9p19; queue 826's review, F3), and j recorded as its member."
+  [t off j]
+  (if-let [^HashMap m (:ulast *iw*)]
+    (let [k [off (System/identityHashCode (:rec (unq t)))]
+          old (.get m k)]
+      (.put m k j)
+      (if (and (some? old) (not= old j)) [[:zero off (iw-size t)]] []))
+    []))
+
+(defn- iw-whole?
+  "Whether the value v given the subobject of type t writes all of it: a scalar's, a braced list's, a string's for a character
+  array. An expression for an aggregate's first scalar (brace elision) writes a part, as gcc's push_init_level takes the
+  subobject's earlier value for an implicit level (c-typeck.cc, find_init_member)."
+  [t v]
+  (or (not (iw-agg? t)) (iw-complex? t) (iw-init? v) (and (iw-char-array? t) (iw-string? v))))
+
+(declare iw-fill iw-designated)
+
+(defn- iw-list
+  "The events of a braced list els into the object of type t at off: [events rest]. braced: the list is this object's own
+  braces (designators apply here); :path, a designator path's rest (its first element a designator, `(at D ...)`, then
+  elided); :anon, an anonymous member's (its members' designators apply); else elided (a designator ends it). top: the
+  outermost array, whose highest index the walk records.
+  After a designator the elements go on with the next subobject after the one it names, at its innermost level (C11 6.7.9p17,
+  the same in C23's 6.7.11: `{ [0].x = 1, 5 }` gives [0].y 5; a designator's value for an aggregate starts its brace elision,
+  6.7.9p20), as gcc's set_designator pushes an implicit level for each component of the path but the last (c-typeck.cc); the
+  next designator returns to the braces' level (set_designator pops the implicit ones). Of a range's elements the last goes on
+  (gcc's process_init_element keeps the levels of the range's last index). A union takes one member, its first named one
+  unless a designator names another. Queue 826, after-tag 40; queue 830."
+  [t off els braced top]
+  (let [t (iw-as-array t)
+        off (long off)
+        ;; each subobject's events as one entry [key events] (key: the element's index, the member's, a union's 0; nil for a
+        ;; write into a part of it): a later whole write of the same subobject drops the earlier entry, its side effects
+        ;; with it, as gcc's c-typeck.cc does (output_init_element's "initialized field with side-effects overwritten";
+        ;; C23 6.7.11p20 leaves unspecified whether they occur; embed-12)
+        ^ArrayList ents (ArrayList.)
+        ^HashMap at (HashMap.)
+        put! (fn [k evs]
+               (let [k (if (number? k) (long k) k)]
+                 (when (some? k)
+                   (when-let [x (.get at k)] (.set ents (int x) [nil []]))
+                   (.put at k (.size ents)))
+                 (.add ents [k evs])))
+        seen! (fn [i] (when top (swap! (:top *iw*) max (inc (long i)))))
+        out (fn [] (vec (mapcat second ents)))]
+    (case (:k t)
+      :array
+      (let [et (:of t) es (iw-size et) n (:n t)]
+        (loop [els els i 0 bd braced]
+          (cond
+            (empty? els) [(out) els]
+            (and n (>= i (long n)) (not (and bd (or (keyword? (first els)) (iw-at? (first els)))))) [(out) els]
+            :else
+            (let [e (first els)]
+              (if (iw-at? e)
+                (if-not bd
+                  [(out) els]
+                  (let [[d & more] (rest e)
+                        v (second els)
+                        [lo hi] (iw-range d)
+                        _ (when (and n (>= hi (long n))) ((:refuse *iw*) "initializer element past the counted size"))
+                        _ (seen! hi)
+                        bd2 (if (= bd :path) false bd)]
+                    (if (seq more)
+                      ;; the range's elements but the last given the value alone; the last's path goes on in it
+                      (do (doseq [j (range lo hi)]
+                            (put! nil (first (iw-designated et (+ off (* j es)) more v))))
+                          (let [[evs rst] (iw-list et (+ off (* hi es)) (cons (cons 'at more) (next els)) :path false)]
+                            (put! nil evs)
+                            (recur rst (inc hi) bd2)))
+                      (let [w (iw-whole? et v)]
+                        (doseq [j (range lo hi)]
+                          (put! (when w j) (first (iw-fill et (+ off (* j es)) [v] true))))
+                        (let [[evs rst] (iw-fill et (+ off (* hi es)) (next els) false)]
+                          (put! (when w hi) evs)
+                          (recur rst (inc hi) bd2))))))
+                (let [[evs rst] (iw-fill et (+ off (* i es)) els false)]
+                  (seen! i)
+                  ;; a value that only starts its element's brace elision writes a part (queue 830's review, M2)
+                  (put! (when (iw-whole? et e) i) evs)
+                  (recur rst (inc i) bd)))))))
+      (:struct :union)
+      (let [subs (iw-subs t)
+            union? (= :union (:k t))]
+        (loop [els els i 0 bd braced]
+          (cond
+            (empty? els) [(out) els]
+            :else
+            (let [e (first els)
+                  desig (cond (keyword? e) [e] (iw-at? e) (vec (rest e)))
+                  bd2 (if (= bd :path) false bd)]
+              (cond
+                (and desig (not bd)) [(out) els]
+                (and desig (= bd :anon)
+                     (not (some #(= (first %) (first desig)) (iw-anon-members t)))) [(out) els]
+                desig (let [k (first desig)
+                            j (first (keep-indexed (fn [j s] (when (= (first s) k) j)) subs))
+                            ;; a member of an anonymous member (6.7.11: its members are the struct's)
+                            anon (when-not j
+                                   (first (keep-indexed (fn [j s] (when (and (= (first s) (keyword ""))
+                                                                             (some #(= (first %) k) (iw-anon-members (second s))))
+                                                                    j))
+                                                        subs)))
+                            _ (when-not (or j anon) ((:refuse *iw*) "no member " k " to designate"))
+                            v (second els)]
+                        (if anon
+                          ;; the elements after go on in the anonymous member (gcc: {.b = 1, 2} gives c 2)
+                          (let [[_ st moff] (nth subs anon)
+                                uz (if union? (iw-union-member t off anon) [])
+                                [evs rst] (iw-list st (+ off (long moff)) els :anon false)]
+                            (put! nil (into uz evs))
+                            (recur rst (if union? (count subs) (inc anon)) bd2))
+                          (let [[_ st moff mm] (nth subs j)
+                                sa (+ off (long moff))
+                                uz (if union? (iw-union-member t off j) [])
+                                rst (cond
+                                      ;; the path's rest: it goes on in the member (6.7.9p17)
+                                      (> (count desig) 1)
+                                      (let [[evs rst] (iw-list st sa (cons (cons 'at (rest desig)) (next els)) :path false)]
+                                        (put! nil (into uz evs))
+                                        rst)
+                                      (:bits mm) (do (put! (if union? 0 j) (conj uz [:bits off st v mm])) (nnext els))
+                                      ;; the value, and for an aggregate's first scalar its brace elision's next ones (p20)
+                                      :else (let [[evs rst] (iw-fill st sa (next els) false)]
+                                              (put! (when (iw-whole? st v) (if union? 0 j)) (into uz evs))
+                                              rst))]
+                            (recur rst (inc j) bd2))))
+                (or (>= i (count subs)) (and union? (pos? i))) [(out) els]
+                :else (let [[_ st moff mm] (nth subs i)
+                            uz (if union? (iw-union-member t off i) [])]
+                        (if (:bits mm)
+                          (let [x (first els)
+                                x (if (iw-init? x) (second x) x)]
+                            (put! (if union? 0 i) (conj uz [:bits off st x mm]))
+                            (recur (next els) (inc i) bd))
+                          (let [[evs rst] (iw-fill st (+ off (long moff)) els false)]
+                            (put! (when (iw-whole? st (first els)) (if union? 0 i)) (into uz evs))
+                            (recur rst (inc i) bd)))))))))
+      ;; a scalar in braces: its first element
+      (iw-fill t off els false))))
+
+(defn- iw-designated
+  "A designator path's rest ds into the object of type t at off, given the value v: [events]."
+  [t off ds v]
+  (let [d (first ds) t (iw-as-array t) off (long off)]
+    (cond
+      (empty? ds) (iw-fill t off [v] true)
+      (keyword? d) (let [subs (iw-subs t)
+                         direct (first (filter #(= (first %) d) subs))
+                         anon (when-not direct (first (filter #(and (= (first %) (keyword "")) (some (fn [x] (= (first x) d)) (iw-anon-members (second %)))) subs)))
+                         [_ st moff mm] (or direct anon ((:refuse *iw*) "no member " d))]
+                     (if anon
+                       (iw-designated st (+ off (long moff)) ds v)
+                       (if (and (:bits mm) (= 1 (count ds)))
+                         [[[:bits off st v mm]]]
+                         (iw-designated st (+ off (long moff)) (rest ds) v))))
+      :else (let [es (iw-size (:of t))
+                  [lo hi] (iw-range d)]
+              [(vec (mapcat (fn [j] (first (iw-designated (:of t) (+ off (* j es)) (rest ds) v))) (range lo (inc hi))))]))))
+
+(defn- iw-fill
+  "The events of the initializer elements els (their first, or for an aggregate as many as it takes) into the object of type
+  t at off: [events rest]."
+  [t off els braced]
+  (let [x (first els)
+        t (unq t)
+        off (long off)]
+    (cond
+      (and (iw-init? x) (= 2 (count x)) (iw-char-array? t) (iw-string? (second x))) [[[:string off t (second x)]] (rest els)]
+      (iw-init? x)
+      (if (iw-agg? t)
+        ;; explicit braces take no earlier value of the subobject (gcc's push_init_level calls find_init_member only for an
+        ;; implicit level, c-typeck.cc; 6.7.9p19): zeroed first where a designator may have written it (queue 826's review, F2)
+        [(cond->> (first (iw-list t off (rest x) true false))
+           (:desig *iw*) (into [[:zero off (iw-size t)]]))
+         (rest els)]
+        [(if (next x) (first (iw-fill t off (rest x) true)) []) (rest els)])
+      (and (iw-char-array? t) (iw-string? x)) [[[:string off t x]] (rest els)]
+      (and (seq? x) (= 'c/embed (first x))) [[[:embed x]] (rest els)]
+      (iw-complex? t) [[[:store off t x]] (rest els)]
+      (iw-agg? t)
+      (let [xt (some-> ((:vtype *iw*) x) unq)]
+        (if (or (and (#{:struct :union} (:k xt)) (compatible? xt t))
+                ;; a vector from a vector expression (CS320 (a)): its bits
+                (and (= :vector (:k t)) (= :vector (:k xt)))
+                ;; a string literal never writes a structure, union or vector whole: it starts its brace elision (6.7.9p20;
+                ;; queue 830's review, H1)
+                (and (nil? xt) (:untold-whole *iw*) (not (iw-string? x))))
+          [[[:copy off t x]] (rest els)]
+          (iw-list t off els false false)))
+      :else [[[:store off t x]] (rest els)])))
+
+(defn init-walk
+  "The events of the initializer init into the object of type t (the walker's, above), with the caller's parts p (*iw*'s
+  keys): [events rest], rest the elements a braced list leaves past an array's bound."
+  [t init p]
+  (let [desig (boolean (and (iw-init? init) (some (fn f [x] (or (keyword? x) (iw-at? x) (and (iw-init? x) (some f (rest x))))) (rest init))))]
+    (binding [*iw* (merge {:refuse (fn [& msg] (throw (ex-info (apply str msg) {:c/iw true})))
+                           :desig desig :ulast (when desig (HashMap.)) :top (atom 0)}
+                          p)]
+      (if (and (iw-init? init) (iw-agg? t) (not (iw-complex? t)))
+        (iw-list t 0 (rest init) true (= :array (:k (unq t))))
+        (iw-fill t 0 (if (iw-init? init) (rest init) [init]) true)))))
 
 (defn- init-count
-  "The number of elements an initializer gives an array of element type `et` (6.7.11)."
+  "The number of elements an initializer gives an array of element type `et` (6.7.11): a braced list's the walker's highest
+  index plus one (queue 830), each value's type read from its form (probe-type: names, calls, members, casts and compound
+  literals of named types, strings), one it does not tell for an aggregate taken whole."
   [et init]
   (cond
     (string? init) (inc (alength (.getBytes ^String init "UTF-8")))
@@ -2445,20 +2737,20 @@
                                     ;; a prefixed string literal, not (lit T 42)
                                     (and (seq? x) (= 'lit (first x)) (let [v (nth x 2 nil)] (or (string? v) (seq? v)))))))
     (init-count et (second init))
-    ;; each element's own elements walked, its braces elided or not (after-tag 236)
     (and (seq? init) (= 'init (first init)))
-    (loop [els (next init) i 0 mx 0]
-      (if-not els
-        mx
-        (let [e (first els)
-              [i rst] (if (and (seq? e) (= 'at (first e)))
-                        (let [[d & more] (rest e)]
-                          [(long (or (const-int (if (vector? d) (second d) d)) i))
-                           (if more (init-skip-list et (cons (if (and (keyword? (first more)) (nil? (next more))) (first more) (cons 'at more)) (next els)) true)
-                             (init-skip et (next els)))])
-                        [i (if (keyword? e) (nnext els) (init-skip et els))])
-              i (inc (long i))]
-          (recur (seq (if (identical? rst els) (next els) rst)) i (max (long mx) i)))))
+    (let [top (atom 0)]
+      (try
+        (init-walk {:k :array :of et :n nil} init
+                   {:vtype (fn [x] (let [t (probe-type x)] (when (map? t) t)))
+                    :ival (fn [d] (let [i (cond (integer? d) d (instance? Character d) (long (int (char d))) :else (const-int d))]
+                                    (if (integer? i) i (throw (ex-info "not constant" {:c/iw true})))))
+                    :untold-whole true
+                    :top top})
+        (catch arbace.lang.ExceptionInfo e
+          ;; an initializer the walk cannot follow (a designator not constant, no such member): the checker's own
+          ;; diagnostics name it; the count is where the walk stopped
+          (when-not (:c/iw (ex-data e)) (throw e))))
+      @top)
     (and (seq? init) (= 'lit (first init)) (or (string? (nth init 2)) (seq? (nth init 2))))
     (inc (code-unit-count (unq (parse-type (second init))) (nth init 2)))
     :else nil))
