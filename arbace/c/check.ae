@@ -1280,7 +1280,8 @@
              (let [bt (parse-type (second m))]
                (binding [*base* bt] (member-forms (drop 2 m))))
              (and (seq? m) ('#{struct union} (first m)))
-             (let [t (parse-type m)] [{:name nil :t t :align (some #(when (= "aligned" (first %)) (aligned-value (second %))) (attrs-of (meta m) :c/after-attrs))}])
+             ;; the struct's or union's own attribute: of several aligned the last (after-tag 258; gcc 15.2, main 2026-12-20)
+             (let [t (parse-type m)] [{:name nil :t t :align (last (keep #(when (= "aligned" (first %)) (aligned-value (second %))) (attrs-of (meta m) :c/after-attrs)))}])
              (ident m)
              (let [mm (meta m)
                    _ (attr-args! mm)
@@ -1288,7 +1289,8 @@
                    _ (binding [*line* (or (:line mm) *line*)] (decl-position-attrs! mm :member t))
                    bits (when (contains? mm :c/bits) (:v (binding [*line* (or (:line mm) *line*)] (exi (:c/bits mm)))))
                    as (attrs-of mm :c/attrs :c/after-attrs :c/decl-attrs)
-                   al (some #(when (= "aligned" (first %)) (aligned-value (second %))) as)
+                   ;; a member's: of several aligned the strictest (after-tag 258; gcc 15.2, main 2026-12-20)
+                   al (let [xs (keep #(when (= "aligned" (first %)) (aligned-value (second %))) as)] (when (seq xs) (reduce max xs)))
                    al (if-let [x (:c/alignas mm)] (max (long (or al 1)) (long (or (:v (exi x)) 1))) al)
                    al (if-let [x (:c/alignas-type mm)] (max (long (or al 1)) (align-of (parse-type x))) al)
                    al (if-let [x (more-alignas mm)] (max (long (or al 1)) (long x)) al)
@@ -1390,7 +1392,8 @@
             _ (when (contains? fm :c/alignas) (exi (:c/alignas fm)))
             as (apply attrs-of fm all-attr-keys)
             packed (some #(= "packed" (first %)) as)
-            al (some #(when (= "aligned" (first %)) (aligned-value (second %))) as)]
+            ;; a type's: of several aligned the last (after-tag 258; gcc 15.2, main 2026-12-20)
+            al (last (keep #(when (= "aligned" (first %)) (aligned-value (second %))) as))]
         (when al (.put r :min-align al))
         ;; the attributes that affect the type's identity (gcc's comp_type_attributes: transaction_safe), compared by compatible?
         (.put r :ident-attrs (set (keep #(when (#{"transaction_safe"} (first %)) (first %)) as)))
@@ -3912,7 +3915,8 @@
         n (ident nm)
         m (assoc (meta nm) :tag tf)
         t (vectorize (parse-type tf) m)
-        t (if-let [al (some #(when (= "aligned" (first %)) (aligned-value (second %))) (attrs-of m :c/attrs :c/after-attrs :c/decl-attrs :c/list-attrs))]
+        ;; a type's: of several aligned the last (after-tag 258; gcc 15.2, main 2026-12-20)
+        t (if-let [al (last (keep #(when (= "aligned" (first %)) (aligned-value (second %))) (attrs-of m :c/attrs :c/after-attrs :c/decl-attrs :c/list-attrs)))]
             (assoc t :talign al) t)
         ;; transparent_union on a typedef: a transparent copy of a complete union (c-attribs.cc)
         t (if (and (= :union (:k t)) (some #(= "transparent_union" (first %)) (attrs-of m :c/attrs :c/after-attrs :c/decl-attrs :c/list-attrs))
