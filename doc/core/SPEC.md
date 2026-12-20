@@ -1608,7 +1608,7 @@ rules:
     while cgo's switch default panics ("goto * of no label's address", status 70): a corpus program hitting it takes
     `test/core/cgo-divergences.edn`'s class `:cgo-goto-no-label`.
 
-**CR4b-Q23 to Q28, open** (queue 863, 2026-12-20: the raiser's own limits, §14.13; each built on its recommendation, none
+**CR4b-Q23 to Q29, open** (queue 863, 2026-12-20: the raiser's own limits, §14.13; each built on its recommendation, none
 ruled):
 
 23. **CR4b-Q23, an aggregate of no Go struct read whole** (a union of mixed members, a struct holding one, an unnamed member, a
@@ -1647,6 +1647,15 @@ ruled):
     `cgo-local-labels.c` (`outer` stays machine). Two blocks labelling one name have no fixture: cf2g's own Go of such a
     function labels it twice, and gc refuses it (found here, cf2g's to fix). Fault `label-decl` (the declaration leaves the
     function).
+29. **CR4b-Q29, C's own statements nothing reaches** (20020529-1's `foo`: `return d;` after an endless `for (;;)`; `return k;
+    k = 0;`). Go's vet finds them in a plain function, where the idiom bar (Q12 (b)) allows no finding, and the corpus judge
+    fails on one. (a) A rule: what follows a statement that does not go on (a return, a break, a goto, a loop Go calls endless)
+    is left out up to the next label, as Q20 (a) leaves out what follows a goto; when a variable would then be assigned and
+    never read (Go refuses it) the statements stay, and the finding with them; a loop whose every break went is endless; (b) a
+    class of `test/core/cgo-divergences.edn`, an idiom gap beside `:cgo-vet-machine`, its evidence the finding's line: the text
+    stays nearer to C's, and the judge must then tell C's dead statement from one the raiser made dead itself, which the bar is
+    there to find; (c) as it was, the program failing the corpus judge. *Recommended, and built so that it can be judged: (a)*.
+    Fixture `cgo-loops.c` (`endless`, `dead_break`, `left`), fault `dead-tail` (a loop a break leaves taken for an endless one).
 
 ### 14.10 As built (slices 1 to 4, 2026-12-16, branch core-cr4b-1216 at e9e47827a)
 
@@ -2020,7 +2029,7 @@ each run ci's unless said:
 | `cgo-vectors.c` | 0 / 13 | 13 / 13 | `vec-lane` |
 | `cgo-block-statics.c` | 2 / 8 | 8 / 8 | `block-static` |
 | `cgo-names.c` | not raised | 10 / 10 | `reserved-head` (the guard's) |
-| `cgo-loops.c` | 2 / 10 | 10 / 10 | `do-continue`, `step-parallel` |
+| `cgo-loops.c` | 5 / 13 (3 vet findings) | 13 / 13 | `do-continue`, `step-parallel`, `dead-tail` |
 | `cgo-local-labels.c` | 1 / 4 | 3 / 4 (`outer` by name) | `label-decl` |
 | `cgo-builtins.c` | 4 / 10, the run wrong | 11 / 11 | `classify-float`, `block-extern` |
 | `cgo-arrows.c` | 8 / 9, the run endless | 9 / 9 | `arrow-step` |

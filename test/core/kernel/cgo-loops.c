@@ -2,7 +2,8 @@
    must equal ci's. A for whose step is several statements (i++, j--) is Go's one parallel assignment when no part reads what
    one before it wrote, else its step ends the body; a do-while with a continue is Go's for over a truth value, its condition
    the step; a continue that must pass statements (a step of several, a condition with effects) finds them at the body's head,
-   passed the first time. The raiser's faults do-continue (a continue ends the loop) and step-parallel (a dependent step made
+   passed the first time. The raiser's faults do-continue (a continue ends the loop), dead-tail (a loop a break leaves taken
+   for an endless one) and step-parallel (a dependent step made
    one assignment) break it (cgo-controls). */
 #include <stdio.h>
 
@@ -51,6 +52,40 @@ static int ends(int n) {
     calls++;
 }
 
+/* C's own statements nothing reaches: after an endless loop, after a return (left out: vet's unreachable code); those after a
+   loop a break leaves stay */
+static int endless(int n) {
+  for (;;) {
+    if (n > 50)
+      return n;
+    n = n * 2 + 1;
+  }
+  return n;
+}
+static int dead_break(int n) {
+  for (;;) {
+    if (n > 50)
+      return n;
+    n += 7;
+    continue;
+    break;
+  }
+  return 4;
+}
+static int left(int n) {
+  int k = 1;
+  for (;;) {
+    if (n > 9)
+      break;
+    n++, k += n;
+  }
+  switch (k & 1) {
+  case 0: return n * 2; break;
+  default: return k; k = 0;
+  }
+  return 5;
+}
+
 static int beside(int n) {
   int i, k = 1, s = 0;
   for (i = 0; i < n; i = tick(i), k += i) {
@@ -94,6 +129,7 @@ int main(void) {
   int a[6] = {1, 2, 3, 4, 5, 6};
   printf("%d %d %d %d\n", cross(a, 6), chained(4), stepped(3), beside(6));
   printf("%d %d %d\n", odd(7), twice_in(8), strided(7));
+  printf("%d %d %d %d\n", endless(3), dead_break(3), left(4), left(5));
   ends(4);
   printf("%d\n", calls);
   return 0;

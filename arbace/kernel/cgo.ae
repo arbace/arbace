@@ -64,8 +64,7 @@
 ;; function machine by name, the rest raised). Queue 863's, each at its rule: init-designator, literal-room (cgo-inits.c),
 ;; opaque-store (cgo-agg-whole.c), overflow-narrow (cgo-overflow.c), vec-lane (cgo-vectors.c), block-static
 ;; (cgo-block-statics.c), do-continue, step-parallel (cgo-loops.c), classify-float, block-extern (cgo-builtins.c), arrow-step
-;; (cgo-arrows.c), label-decl (cgo-local-labels.c),
-;; reserved-head (cgo-names.c, the guard's).
+;; (cgo-arrows.c), label-decl (cgo-local-labels.c), dead-tail (cgo-loops.c), reserved-head (cgo-names.c, the guard's).
 (def ^:private fault (System/getenv "CGO_FAULT"))
 (defn- fault? [nm] (= fault nm))
 
@@ -2958,12 +2957,29 @@
             (recur (rw body) (inc n)))
           body)))))
 
+(defn- reads-of
+  "The symbols Go reads in form x: all but a plain assignment's target (x = e leaves x unused to Go; x += e and x++ read it)
+  and a declared name."
+  [x]
+  (cond
+    (symbol? x) #{x}
+    (and (seq? x) (= 'set! (first x)) (= 3 (count x)) (or (symbol? (second x)) (and (seq? (second x)) (= 'values (first (second x)))))) (reads-of (nth x 2))
+    (and (seq? x) (= ::decl (first x))) (reads-of (drop 2 x))
+    (and (seq? x) (= 'let (first x)) (vector? (second x))) (into (reads-of (vec (take-nth 2 (rest (second x))))) (reads-of (vec (drop 2 x))))
+    (coll? x) (into #{} (mapcat reads-of) x)
+    :else #{}))
+
 (defn- drop-after-goto
   "The statements after a goto up to the next label of its list, when none holds a label: never reached (C's `goto l; if (0)
-  { l: ... }`, pr17078-1, once its block is opened), and vet's unreachable code in Go (queue 822, CR4b-Q20 (a))."
-  [body]
+  { l: ... }`, pr17078-1, once its block is opened), and vet's unreachable code in Go (queue 822, CR4b-Q20 (a)). ends?: after
+  any statement that does not go on (a return, an endless loop: C's own `for (;;) { ... } return d;`; CR4b-Q29). Fault
+  (test/core/kernel/cgo-loops.c): dead-tail, a loop left by a break taken for an endless one."
+  [body ends?]
   (let [label? (fn [c] (and (seq? c) (= 'label (first c))))
         has-label? (fn [c] (some label? (tree-seq coll? seq c)))
+        breaks? (fn [c] (some #(and (seq? %) (= 'break (first %))) (tree-seq coll? seq c)))
+        ;; a loop or a clause whose every break was left out is left by none
+        unbroken (fn [x y] (if (and ends? (::breaks (meta x)) (breaks? x) (not (breaks? y))) (vary-meta y dissoc ::breaks) y))
         walk (fn walk [x]
                (cond
                  ;; an if's branches are no statement list
@@ -2974,9 +2990,13 @@
                               (cond
                                 (label? c) (recur more (conj out (walk c)) false)
                                 (and dead (not (has-label? c))) (recur more out true)
-                                :else (recur more (conj out (walk c)) (and (seq? c) (or (= 'goto (first c)) (::computed (meta c))))))
+                                :else (let [c (walk c)]
+                                        (recur more (conj out c)
+                                               (and (seq? c) (or (= 'goto (first c)) (::computed (meta c))
+                                                                 (and ends? (or (#{'break 'continue} (first c))
+                                                                                (terminating? [(if (fault? "dead-tail") (vary-meta c dissoc ::breaks) c)]))))))))
                               out))]
-                   (if (vector? x) (with-meta (vec xs) (meta x)) (with-meta (apply list xs) (meta x))))
+                   (if (vector? x) (with-meta (vec xs) (meta x)) (unbroken x (with-meta (apply list xs) (meta x)))))
                  :else x))
         ;; a label whose every goto was left out goes too (Go refuses a label not used), and then what it labelled, when a
         ;; goto stands before it
@@ -2993,6 +3013,16 @@
             b (prune used b)]
         (if (= b body) b (recur b))))))
 
+(defn- drop-dead
+  "The body without the statements nothing reaches (drop-after-goto's ends?), or with them when a variable would then be
+  assigned and never read, which Go refuses."
+  [body]
+  (let [b (drop-after-goto body true)]
+    (if (= b body) body
+      (let [lost (remove (reads-of b) (reads-of body))
+            named (set (filter symbol? (tree-seq coll? seq b)))]
+        (if (some named lost) body b)))))
+
 (defn- goto-pass
   "C's gotos as Go's (§14.4): the function's variables hoisted (hoist-decls); each goto's label in a block enclosing it (Go
   cannot jump into a block; C can: flatten-into-blocks opens an if's or a plain block, CR4b-Q20), no label twice, no
@@ -3000,7 +3030,7 @@
   each label then labels the statement after it."
   [body]
   (let [[decls body] (hoist-decls body)
-        body (drop-after-goto (flatten-into-blocks body))
+        body (drop-dead (drop-after-goto (flatten-into-blocks body) false))
         parents (HashMap.)
         gotos (java.util.ArrayList.)
         stmt-list? (fn [x] (or (vector? x) (and (seq? x) (not= 'if (first x)))))
@@ -3160,7 +3190,7 @@
             _ (when (some #(#{'core.label-addr 'cf.indirect-br} (op-nm %)) all) (computed-goto! name ops all))
             body (block-stmts body-ops (HashMap.) (uses-of body-ops))
             body (if (and (= 1 (count body)) (seq? (first body)) (= 'do (ffirst body))) (vec (rest (first body))) body)
-            body (if (seq (:goto-targets @*f*)) (goto-pass body) body)
+            body (if (seq (:goto-targets @*f*)) (goto-pass body) (drop-dead body))
             id (get (:fn-ids *ctx*) name)
             needs-t (contains? (:needs-t *ctx*) name)
             takes-t (or (:frame @*f*) needs-t (:uses-t @*f*))
