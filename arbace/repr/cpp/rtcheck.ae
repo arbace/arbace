@@ -317,9 +317,27 @@
       "prefix operators" (fn [k] (str "int x = " (rep "- " k) "1;\n"))
       "template template parameter lists" (fn [k] (str "template <" (rep "template <" k) "class" (rep "> class" k) "> struct X;\n"))}
      {"classes" (fn [k] (str (rep "struct S { " k) (rep "};" k) "\n"))
-      "function-pointer parameter lists" (fn [k] (str "void f(" (rep "void (*)(" k) (rep ")" k) ");\n"))
+      ;; (two levels each since 855's review, M4: the declarator and its pointer)
+      "function-pointer parameter lists" (fn [k] (let [k (quot (long k) 2)] (str "void f(" (rep "void (*)(" k) (rep ")" k) ");\n")))
       "template argument lists" (fn [k] (str "template <class T> struct A {};\n" (rep "A<" k) "int" (rep ">" k) " a;\n"))
       "if-statements" (fn [k] (str "void f(int c) { " (rep "if (c) " k) "; }\n"))}]))
+
+(defn deepest-shapes
+  "855's review, M3 and M4: [[name units (fn [k] text)]], the shapes of pointers and array bounds, each ptr-operator and bound a
+  level of the parse's nesting bound to its outermost declarator's end (arbace.repr.cpp.parse/pieces), at the most units the
+  default bound, 2,000 levels, admits: read, converted, printed, written as .ae text and read back there, refused by name one
+  unit past it. The last two are M3's: a level of them is two nested lists of the form, which the writer (arbace.repr.c.layout,
+  under no red zone) walks about 1,246 levels deep, evaluated; each is two levels of the count, the declarator and its pointer."
+  []
+  (let [rep (fn [^String s k] (let [b (StringBuilder.)] (dotimes [_ k] (.append b s)) (str b)))]
+    [["pointers" 1999 (fn [k] (str "int " (rep "*" k) "x;\n"))]
+     ["array bounds" 1997 (fn [k] (str "int x" (rep "[1]" k) ";\n"))]
+     ["pointers to arrays" 998 (fn [k] (str "int " (rep "(*" k) "x" (rep ")[1]" k) ";\n"))]
+     ["pointers to arrays of pointers" 665 (fn [k] (str "int " (rep "*(*" k) "x" (rep ")[1]" k) ";\n"))]
+     ["pointers in 1,000 blocks" 999 (fn [k] (str "void f() " (rep "{" 1000) "int " (rep "*" k) "x;" (rep "}" 1000) "\n"))]
+     ["array bounds in 1,000 blocks" 997 (fn [k] (str "void f() " (rep "{" 1000) "int x" (rep "[1]" k) ";" (rep "}" 1000) "\n"))]
+     ["functions returning function pointers" 999 (fn [k] (str "int " (rep "(*" k) "x" (rep ")()" k) ";\n"))]
+     ["trailing return types" 999 (fn [k] (str "auto f()" (rep " -> auto (*)()" k) " -> int;\n"))]]))
 
 (defn nest-test
   "queue 843 (after-tag 69; doc/cpp/SPEC.md, \"The parse's nesting bound\"): the native parse's nesting bound
@@ -371,6 +389,15 @@
         ;; 843's review, H1: [the deepest read at a bound of 40, the shape] (one more is refused)
         edges {"template template parameter lists" [38 (fn [k] (str "template <" (rep "template <" k) "class" (rep "> class" k) "> struct X;\n"))]
                "template headers" [38 (fn [k] (str "struct A { " (rep "template <class T> " k) "void f(); };\n"))]
+               ;; 855's review, M4: the ptr-operators and the array bounds
+               "pointers" [39 (fn [k] (str "int " (rep "*" k) "x;\n"))]
+               "references and pointers to member" [19 (fn [k] (str "struct S; int " (rep "S::* &" k) "x;\n"))]
+               "array bounds" [37 (fn [k] (str "int x" (rep "[1]" k) ";\n"))]
+               "pointers to arrays" [18 (fn [k] (str "int " (rep "(*" k) "x" (rep ")[1]" k) ";\n"))]
+               "array bounds in parentheses" [18 (fn [k] (str "int " (rep "(" k) "x" (rep "[1][1])" k) ";\n"))]
+               "pointers in a conversion function's name" [38 (fn [k] (str "struct S { operator int " (rep "*" k) "(); };\n"))]
+               "pointers in a new-expression" [37 (fn [k] (str "void f() { new int" (rep "*" k) "; }\n"))]
+               "array bounds in a new-expression" [35 (fn [k] (str "void f() { new int" (rep "[1]" k) "; }\n"))]
                "linkage specifications" [40 (fn [k] (str (rep "extern \"C\" { " k) (rep "} " k) "\n"))]
                "linkage specifications without braces" [39 (fn [k] (str (rep "extern \"C\" " k) "int x;\n"))]
                "a decline's recovery over parentheses" [40 (fn [k] (str "void f() { 1 1 " (rep "(" k) (rep ")" k) "; }\nint ok;\n"))]
@@ -409,7 +436,10 @@
                    "the parse's refusal is a StackOverflowError naming the bound (not an ex-info, which its tentative parses catch)" {:thrown (str t)}))
           (let [r (rd "after.cpp" (neg 3))] (check (read? r) "a file read after the refusals" r)))
         ;; (run without the bound too: before it, the evaluated parse threw the evaluator's StackOverflowError)
-        (doseq [[what nm text] [["300,000 prefix operators" "neg300k.cpp" (neg 300000)] ["100,000 parentheses" "paren100k.cpp" (paren 100000)]]]
+        (doseq [[what nm text] [["300,000 prefix operators" "neg300k.cpp" (neg 300000)] ["100,000 parentheses" "paren100k.cpp" (paren 100000)]
+                                ;; (855's review, M4: the bounds' types, printed under the red zone, took the process's memory)
+                                ["100,000 array bounds" "bounds100k.cpp" (str "int x" (rep "[1]" 100000) ";\n")]
+                                ["100,000 pointers" "pointers100k.cpp" (str "int " (rep "*" 100000) "x;\n")]]]
           (let [t0 (System/nanoTime)
                 r (within #(rd nm text))]
             (check (refused? r) (format "%s refused by name at the bound (%s levels) within 60 s (%.1f s)" what (deref mx) (/ (- (System/nanoTime) t0) 1e9)) r)))
@@ -436,6 +466,19 @@
                                 300000)]
                   (check (:printed p) (str what ": 1,990 deep printed (the printer's walks under the red zone too)") p)))
               (check (refused? r1) (format "%s: 2,010 deep refused by name at the bound (%.1f s)" what (/ (- t2 t1) 1e9)) r1))))
+        (when (= 2000 (long (deref mx)))
+          ;; 855's review, M3 and M4: the deepest the bound admits, through the writer too, each stage on a thread of its own
+          (doseq [[what k f] (deepest-shapes)]
+            (let [nm (str/replace (str/replace what " " "-") "," "")
+                  on (fn [g] (within #(try (g) (catch Throwable t {:thrown (str (.getName (class t)) ": " (.getMessage t))})) 300000))
+                  r (on #(rd (str nm "-deepest.cpp") (f k)))
+                  p (when (read? r) (on #(rc/print-cpp (:file-form r) (:forms r))))
+                  t (when (read? r) (on #(rc/unit-text r)))
+                  b (when (string? t) (on #(let [[ff forms] (rc/read-unit-text t)] (if (= (rc/print-cpp ff forms) p) {:forms forms} {:thrown "prints otherwise"}))))
+                  r1 (on #(rd (str nm "-past.cpp") (f (inc (long k)))))]
+              (check (read? r) (str what ": " k " read and converted at the bound") r)
+              (check (and (string? p) (string? t) (read? b)) (str what ": " k " printed, written and read back") (first (filter :thrown [p t b])))
+              (check (refused? r1) (str what ": " (inc (long k)) " refused by name at the bound") r1))))
         ;; M1: the classifier each caller of the native parse uses
         (let [msg (str (deref (resolve 'arbace.repr.cpp.parse/nest-message)) " (40 levels, REPR_CPP_MAX_NEST)")]
           (check (= {:refused :nest-limit :message msg} (refusal (StackOverflowError. msg))) "nest-refusal: the bound's StackOverflowError is :nest-limit" nil)

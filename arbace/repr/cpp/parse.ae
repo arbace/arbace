@@ -250,6 +250,13 @@
   specifications reached it first, 1,990 to 2,100 deep)"
   [p & body]
   `(do (nest! ~p) (try (stk/ensure-sufficient-stack ~@body) (finally (unnest! ~p)))))
+(defmacro ^:private pieces
+  "body, the levels its declarator's pieces take given back however it ends (855's review, M4). A ptr-operator and an array bound
+  nest the type as a parenthesis nests the parse, with no recursion of the parse: each is a level (nest!, in ptr-ops and
+  parse-declarator) from where it stands to the end of the outermost declarator it is in, so that the count bounds the type's
+  depth, which the type printer, the converter and the writers walk."
+  [p & body]
+  `(let [d# (stv ~p DEPTH)] (try ~@body (finally (st! ~p DEPTH d#)))))
 
 (defn- ix ^long [^P p] (aget ^longs (.-ix p) 0))
 (defn- seek! [^P p ^long i] (aset ^longs (.-ix p) 0 i))
@@ -3038,13 +3045,14 @@
         ;; the allocated type: (type-id) or a new-type-id with its array bounds
         [ty dims] (if (paren-type?)
                     (do (adv! p) (let [t (binding [*tdef-ctx* "in a new-expression"] (parse-type-id p :paren))] (expect! p ")") [t []]))
+                    (pieces p ; (855's review, M4: its ptr-operators and bounds are levels too)
                     (let [_ (when-let [bi (and (not (skim? p)) (def-brace p (ix p)))]
                               ;; (queue 377: [expr.new]/2 with [dcl.type.general]/3, a new-type-id defines no class or enumeration:
                               ;; GCC's "types may not be defined in a new-type-id", at the definition's brace)
                               (soft-diag! p bi "types may not be defined in a new-type-id"))
                           base (parse-type-specs p :new)
                           ptrs (loop [t base] (cond (or (is? p "*") (is? p "&") (is? p "&&"))
-                                                    (let [o (ts (cur p))] (adv! p)
+                                                    (let [o (ts (cur p))] (adv! p) (nest! p)
                                                       (let [c (accept! p "const") v (accept! p "volatile")]
                                                         (recur (with-cv {:t (case o "*" :p "&" :lr "&&" :rr) :of t} c v))))
                                                     :else t))
@@ -3066,9 +3074,9 @@
                                                ;; (h-cpp-read: only the first bound may be omitted, [expr.new]/1's
                                                ;; noptr-new-declarator: GCC's "expected primary-expression")
                                                (do (when (and (seq ds) (is-at? p 1 "]")) (soft-diag! p (inc (ix p)) "expected primary-expression before ']' token"))
-                                                   (adv! p) (let [x (with-gt p true (if (is? p "]") nil (parse-expr p)))] (expect! p "]") (recur (conj ds x))))
+                                                   (adv! p) (nest! p) (let [x (with-gt p true (if (is? p "]") nil (parse-expr p)))] (expect! p "]") (recur (conj ds x))))
                                                :else ds))]
-                      [ptrs dims]))
+                      [ptrs dims])))
         arr (seq dims)
         elem (reduce (fn [t d] {:t :a :n (when d (tok-text p (nb d) (ne d))) :of t}) ty (reverse (rest dims)))
         init (cond (is? p "(") (let [ab (ix p) as (paren-args p)]
@@ -4950,6 +4958,7 @@
   "The ptr-operators at the cursor, outermost first: {:t :p} {:t :lr} {:t :rr} {:t :mp :cls \"C\"} with :c :v."
   [^P p]
   (loop [out []]
+    (when (seq out) (nest! p)) ; (855's review, M4: the ptr-operator read is a level, see pieces)
     (cond
       (or (is? p "*") (is? p "^"))
       (do (adv! p)
@@ -5181,7 +5190,9 @@
   isCXXFunctionDeclarator says so), :either (a parameter's), :abstract (a type-id's)."
   [^P p mode]
   (nested p
+  (pieces p
   (let [b (ix p)
+        depth (long (stv p DEPTH))
         saved (stv p PATTRS)
         _ (st! p PATTRS (ArrayList.))
         ptrs (ptr-ops p)
@@ -5204,7 +5215,9 @@
                 (soft-diag! p (long (:i f)) (str "'" (:s f) "' has not been declared"))))
             [qn (long (:i lp)) nil])
           (and (is? p "(") (nested-declarator? p mode))
-          (do (adv! p) (let [d (parse-declarator p mode)] (expect! p ")") [(:name (loop [d d] (if (:nested d) (recur (:nested d)) d))) nil d]))
+          (do (adv! p) (let [d (parse-declarator p mode)]
+                         (st! p DEPTH (Long/valueOf (+ (long (stv p DEPTH)) (long (:levels d))))) ; (its pieces' levels, still open here)
+                         (expect! p ")") [(:name (loop [d d] (if (:nested d) (recur (:nested d)) d))) nil d]))
           :else [nil nil nil])
         mid (ArrayList.)
         lastx (long-array 1)
@@ -5236,7 +5249,8 @@
                        ;; the first", at the bound; other/array1.C)
                        (when (and (is? p "]") (seq out) (:a (peek out)) (not (skim? p)) (main-tok? p (dec (ix p))))
                          (soft-diag! p (dec (ix p)) "multidimensional array must have bounds for all dimensions except the first"))
-                       (let [s0 (ix p)
+                       (let [_ (nest! p) ; (M4: the bound is a level, see pieces)
+                             s0 (ix p)
                              x (if (is? p "]") nil (if (skim? p) (do (skip-until! p #{"]"}) nil) (with-gt p true (parse-expr p))))
                              ;; a skimmed bound's text (an aggregate's initialization asks the bound: arbace.repr.cpp.sema)
                              sn (when (and (nil? x) (> (ix p) s0)) (tok-text p s0 (dec (ix p))))
@@ -5289,7 +5303,7 @@
                 (soft-diag! p (dec (long open)) (str "expected declarator before '" (ts (tok-at p (dec (long open)))) "'")))))
         as (into (into pattrs mid) (attr-nodes p))]
     {:ptrs ptrs :name name :ni ni :nested nested :sufs sufs :pack pack :b b :e (aget lastx 0) :attrs as
-     :after (ix p)})))
+     :levels (- (long (stv p DEPTH)) depth) :after (ix p)}))))
 
 (defn- apply-suffix [s t]
   (if (:f s)
@@ -5389,7 +5403,7 @@
             (when (and (not= ctx :trailing) (nil? outer) (or (:completeDefinition tn) (and (= "EnumDecl" (:kind tn)) (seq (:inner tn)))))
               (soft-diag! p (long (:b ds)) (str "types may not be defined " (or *tdef-ctx* "in a type-id")))))]
     (if (= ctx :conv)
-      (reduce (fn [t op] (assoc op :of t)) base (ptr-ops p))
+      (reduce (fn [t op] (assoc op :of t)) base (pieces p (ptr-ops p)))
       (let [d (binding [*no-auto-params* true] (parse-declarator p :abstract)) t (build-type base d)]
         ;; (cpp-sema-tmpl: [dcl.type.auto.deduct]/5 (C++23 [dcl.type.auto.deduct]/4), decltype(auto) is the declared type alone in
         ;; a trailing return type too, a lambda's among them: `->decltype(auto)*`, GCC's "... as type rather than plain

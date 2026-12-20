@@ -1238,6 +1238,11 @@ threw the evaluator's StackOverflowError near 2,000 parentheses, after 7.9 s.
   not) and a decline's recovery over a nested group (`skip-rec!`), the four recursions the review found uncounted, whose depth
   reached the evaluator's StackOverflowError at 100,000. A parenthesis is two levels (its assignment-expression and its
   cast-expression).
+- Since 855's review (M4) each pointer operator (`*`, `&`, `&&`, `C::*`) and each array bound is a level too, in a declarator, a
+  conversion function's name and a new-expression. The parse reads them in a loop, but the type nests by them, and the type
+  printer, the converter and the writer walk the type. The level is held to the end of the outermost declarator the piece stands
+  in (`pieces`), its parameters and trailing return type included, so pointers, bounds, parentheses and the blocks around them
+  count in one sum: 1,999 pointers or 1,997 bounds at the top level, 999 pointers in 1,000 blocks, 998 of `(*...)[1]`.
 - Past the bound the parse throws a StackOverflowError "repr/cpp: the parse nests beyond *max-nest* (N levels,
   REPR_CPP_MAX_NEST)". It is an Error, as the evaluated parse's own is, so the parser's tentative parses and declines (which catch
   ExceptionInfo) let it through.
@@ -1352,8 +1357,15 @@ gate step's `roundtrip-corpus ... --judge own`):
   over parentheses or braces 40 and 41); the parse's refusal a StackOverflowError (an ex-info, which the tentative parses' catches
   would take for a wrong disambiguation, fails); 300 declines in one file read (a level a decline throws out of is given back: the
   `nested` macro's `finally`); a file reads after the refusals;
-- at the bound itself: 300,000 prefix operators and 100,000 parentheses are refused by name within 60 s (2.6-6.9 s on the
-  VM's stage 0, evaluated; the late read's future cancelled);
+- at a bound of 40 too (855's review, M4), the deepest read and one more refused: pointers, references and pointers to member,
+  array bounds, pointers to arrays, bounds in parentheses, a conversion function's pointers, a new-expression's pointers and
+  bounds;
+- at the bound itself: 300,000 prefix operators, 100,000 parentheses, 100,000 array bounds and 100,000 pointers are refused by name
+  within 60 s (2.2-10.5 s on the VM's stage 0, evaluated; the late read's future cancelled). Before the bounds were counted their
+  types' texts, quadratic and no longer stopped by the evaluator, took the process's memory (855's review, M4);
+- at the default bound (855's review, M3 and M4, `rtcheck/deepest-shapes`): pointers, array bounds, pointers to arrays, to arrays of
+  pointers, pointers and bounds in 1,000 blocks, functions returning function pointers and trailing return types, each at the
+  most units the bound admits: read, converted, printed, written as .ae text and read back; one unit more is refused by name;
 - at the default bound (queue 855, replacing the review's L2, which let the evaluator's own StackOverflowError pass at 1,990
   prefix operators): namespaces, braced linkage specifications, linkage specifications without braces, blocks, blocks with a
   declaration, try blocks, lambdas (a third as many, each three levels), braced lists, conditionals, assignments, prefix operators and template template parameter lists. Each reads 1,990 deep, converted, and
