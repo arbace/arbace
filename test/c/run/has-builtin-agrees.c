@@ -18,6 +18,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* a header's fallback under a __builtin_ name no compiler has, a static function of the unit's: the calls are its own (queue
+   854's small round, F2: the builder called the external name, which nothing defines) */
+#if !__has_builtin (__builtin_rotl7)
+static inline unsigned __builtin_rotl7 (unsigned x, int n) { return x << n | x >> (32 - n); }
+#endif
+
 static int fails;
 
 static void flag(const char *what, long got, long want) {
@@ -60,6 +66,10 @@ main (void)
 #else
   flag ("frobnicate answers 0", 0, 0);
 #endif
+  volatile unsigned rx = 0x81000000u;
+  flag ("the unit's own rotl7", __builtin_rotl7 (rx, 7), 0x80000040L);
+  unsigned (*rp) (unsigned, int) = __builtin_rotl7;
+  flag ("its address, called", rp (rx, 1), 0x02000001L);
   volatile double h = 2.5;
 #if __has_builtin (__builtin_roundeven)
   double re = __builtin_roundeven (h);

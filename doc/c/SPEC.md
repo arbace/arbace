@@ -881,7 +881,8 @@ and the link (`link-text` and `build-program-direct` alike, `unimplemented-built
 function of external linkage, an object's initializer, or a static function those reach by a call, an address taken or an
 alias (gcc -O0 emits no unreferenced static function; 837's `kept-refs` rule), and (2) the link defines no function of that
 name: a program's own `__builtin_X` (test/rust/runtime/ci/builtins.c's `__builtin_powi`, `__builtin_ldexpl`, which
-arbace.cpp.lower's C calls) is the call's function. A library builtin whose function musl 1.2.6 defines and whose prototype
+arbace.cpp.lower's C calls) is the call's function, and so is a static one its own unit defines (a header's fallback under
+`#if !__has_builtin`). A library builtin whose function musl 1.2.6 defines and whose prototype
 the checker has (repr/c's parser prelude, `math-builtin-fns`, `sign-builtin-fns`) is musl's call, as gcc -O0 makes it
 (`builtin-aliases`: the lowering's f and l math names, `frexpf`, `ldexpl`, `powl`, and the review's 42 musl-defined names
 but `siglongjmp`). `__builtin_fabsf128`, `fabsf64x` and `fabsd32/64/128/64x` convert their operand to the builtin's type, as
