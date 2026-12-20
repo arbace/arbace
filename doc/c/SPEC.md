@@ -1455,6 +1455,15 @@ ABI has it, musl read in the same configuration; x87's `fsqrt` and `fpatan` temp
 `<fenv.h>`'s flags and rounding directions are crt's (FFlags, RoundMode): raised and honoured by the software formats and
 the wide integer conversions; float and double arithmetic raises FE_INVALID for a NaN result of an invalid operation or a
 signaling operand, nothing else (no FE_INEXACT, FE_OVERFLOW, and round to nearest only, for the hardware formats).
+**A wide NaN keeps its sign and payload** (queue 854, after-tag 149 and 150). An operation of the software formats with a NaN
+operand gives that NaN, quieted (FE_INVALID when an operand is signaling): of two, long double takes x87's (Intel SDM vol. 1,
+Table 4-7: the larger significand, so a QNaN before an SNaN; equal ones the positive) and `_Float128` libgcc's soft-fp on x86
+(config/i386/sfp-machine.h's `_FP_CHOOSENAN`: the larger fraction, equal ones the first operand for `+` and `*`, the second
+for `-` and `/`); a subtraction keeps a NaN operand's sign. An invalid operation of no NaN operand gives the format's default
+NaN, negative in both: x87's indefinite and soft-fp's `_FP_NANSIGN_Q` 1 (`_Float128`'s was positive before). A NaN
+converted between the two keeps its sign and the top of its payload, quieted, as soft-fp's FP_TRUNC and FP_EXTEND (the
+fraction shifted by 49). test/c/run/wide-nan-prop.c, wide-nan-rules.c, f128-nan-to-ld.c and wide-nan-conv.c check them by
+bits.
 
 ## 15. Coverage
 

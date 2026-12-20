@@ -1,9 +1,9 @@
 /* ci-run verdict: exit 0. A _Float128 NaN converted to long double keeps its sign and the top of its payload (queue 840's
    fix round, after-tag 150): gcc's __trunctfxf2 (libgcc's soft-fp, FP_TRUNC) keeps the sign, takes the fraction's top 63
    bits and sets the quiet bit, and x87's significand carries its integer bit. ci's crt (go/arbace/crt/wide.ae's Conv)
-   returns x87's default NaN instead, its sign set and its payload dropped, so <math.h>'s signbit of a positive _Float128
-   NaN (musl's macro: through long double) reads 1. Recorded :fail, class wide-nan-sign (test/c/divergences.edn), until
-   after-tag 150 fixes it. The payload sits in the fraction's top 48 bits, so the truncation drops no bit set: binary128's
+   returned x87's default NaN instead, its sign set and its payload dropped, so <math.h>'s signbit of a positive _Float128
+   NaN (musl's macro: through long double) read 1; recorded :fail, class wide-nan-sign, until queue 854 fixed it (crt's
+   qnanconv; wide-nan-conv.c has more). The payload sits in the fraction's top 48 bits, so the truncation drops no bit set: binary128's
    high word 0x7fff812345678000 (low word 0) is x87's significand 0xc091a2b3c0000000 (0x8000000000000000, the integer
    bit, or 0x812345678000 << 15), its sign and exponent 0x7fff; the negative one's 0xffff. gcc 15.2's run is owed to the
    oracle tier (bin/ci record-ref --corpus ci-run --only f128-nan-to-ld.c). The program checks itself (abort on a

@@ -1,8 +1,8 @@
 /* ci-run verdict: exit 0. A long double operation with a NaN operand gives that NaN (x87's rule, gcc's -O0 code: fadd,
    fsub, fmul and fdiv of a quiet NaN return it; of two quiet NaNs the one with the larger significand), its sign and payload
-   kept (queue 840's fix round, after-tag 149). ci's crt (go/arbace/crt/wide.ae's qAddSub, qMul and qDiv) returns x87's
-   default NaN instead, its sign set and its payload dropped: `nan + 1.0L` is -nan, printed "-nan" where gcc prints "nan".
-   Recorded :fail, class wide-nan-sign (test/c/divergences.edn), until after-tag 149 fixes it. Each result is checked by its
+   kept (queue 840's fix round, after-tag 149). ci's crt (go/arbace/crt/wide.ae's qAddSub, qMul and qDiv) returned x87's
+   default NaN instead, its sign set and its payload dropped: `nan + 1.0L` was -nan, printed "-nan" where gcc prints "nan";
+   recorded :fail, class wide-nan-sign, until queue 854 fixed it (crt's qprop; wide-nan-rules.c has more). Each result is checked by its
    bits (the low 64 bits, then the sign and the 15-bit exponent) against x87's rule; the operands are volatile, so no
    folding takes part. gcc 15.2's run is owed to the oracle tier (bin/ci record-ref --corpus ci-run --only wide-nan-prop.c).
    The program checks itself (abort on a difference), its output flushed before abort keeps every FAIL line. */

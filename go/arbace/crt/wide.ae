@@ -254,7 +254,7 @@
       (when (== cls 2)
         (when (qsnan from w)
           (set! FFlags bit-or 1))
-        (return (qnan t)))
+        (return (qnanconv t w neg)))
       (return (qpk t neg m e))))
   (when (.-Float t)
     (return (qOfBig t (.toBig from w))))
@@ -722,11 +722,47 @@
   (and (== (bit-and (aget w 1) 0x7fff000000000000) 0x7fff000000000000) (== (bit-and (aget w 1) 0x0000800000000000) 0)
        (or (!= (bit-and (aget w 1) 0x00007fffffffffff) 0) (!= (aget w 0) 0))))
 
-(go/func qnan "qnan is the default quiet NaN of t's format (x87's indefinite: negative).\n" ^Wide [^WType t]
+(go/func qnan "qnan is the default quiet NaN of t's format, an invalid operation's: x87's indefinite, negative; binary128's\nlibgcc soft-fp's on x86 (config/i386/sfp-machine.h: _FP_NANFRAC_Q the quiet bit, _FP_NANSIGN_Q 1), negative too (queue 854).\n" ^Wide [^WType t]
   (let [r (make Wide 2)]
     (if (x87 t)
       (do (aset r 0 0xc000000000000000) (aset r 1 0xffff))
-      (aset r 1 0x7fff800000000000))
+      (aset r 1 0xffff800000000000))
+    r))
+
+(go/func qprop "qprop is the result of an operation of t's format with a NaN operand (a when an, b when bn), queue 854: the NaN\nquieted, its sign and payload kept, FE_INVALID when either operand is signaling. Of two NaNs, x87's rule (Intel SDM vol. 1,\nTable 4-7) takes the one of the larger significand (a QNaN's quiet bit makes it the larger against an SNaN), equal ones\nthe positive; binary128's, libgcc's soft-fp on x86 (config/i386/sfp-machine.h's _FP_CHOOSENAN, _FP_KEEPNANFRACP), the\nlarger fraction, equal ones a when first (+ and *), else b (- and /). x87's pseudo-NaN (its integer bit clear) is an\ninvalid operand: the default NaN.\n" ^Wide [^WType t ^Wide a ^Wide b ^bool an ^bool bn ^bool first]
+  (when (or (and an (qsnan t a)) (and bn (qsnan t b)))
+    (set! FFlags bit-or 1))
+  (let [r (make Wide 2)
+        w a]
+    (if (x87 t)
+      (do
+        (when (or (and an (== (bit-and (aget a 0) 0x8000000000000000) 0)) (and bn (== (bit-and (aget b 0) 0x8000000000000000) 0)))
+          (set! FFlags bit-or 1)
+          (return (qnan t)))
+        (when (or (not an) (and bn (or (> (aget b 0) (aget a 0)) (and (== (aget b 0) (aget a 0)) (== (bit-and (aget b 1) 0x8000) 0)))))
+          (set! w b))
+        (copy r w)
+        (set! (aget r 0) bit-or 0x4000000000000000))
+      (let [ah (bit-and (aget a 1) 0x0000ffffffffffff)
+            bh (bit-and (aget b 1) 0x0000ffffffffffff)]
+        (when (or (not an) (and bn (or (> bh ah) (and (== bh ah) (or (> (aget b 0) (aget a 0)) (and (== (aget b 0) (aget a 0)) (not first)))))))
+          (set! w b))
+        (copy r w)
+        (set! (aget r 1) bit-or 0x0000800000000000)))
+    r))
+
+(go/func qnanconv "qnanconv is the NaN w of the other software format converted to t's, queue 854: its sign kept, its payload's top\nbits kept and quieted, as libgcc's soft-fp does (__trunctfxf2's FP_TRUNC: binary128's 112 fraction bits shifted right by 49\nto x87's 63, the quiet bit set, x87's integer bit set; __extendxftf2's FP_EXTEND: x87's 63 fraction bits shifted left by\n49, the quiet bit set).\n" ^Wide [^WType t ^Wide w ^bool neg]
+  (let [r (make Wide 2)]
+    (if (x87 t)
+      (do (aset r 0 (bit-or 0xc000000000000000 (<< (bit-and (aget w 1) 0x0000ffffffffffff) 15) (>> (aget w 0) 49)))
+          (aset r 1 0x7fff)
+          (when neg
+            (set! (aget r 1) bit-or 0x8000)))
+      (let [f (bit-and (aget w 0) 0x7fffffffffffffff)]
+        (aset r 0 (<< f 49))
+        (aset r 1 (bit-or 0x7fff800000000000 (>> f 15)))
+        (when neg
+          (set! (aget r 1) bit-or 0x8000000000000000))))
     r))
 
 (go/func qinf "qinf is the infinity of binary128 of the sign neg.\n" ^Wide [^WType t ^bool neg]
@@ -752,9 +788,7 @@
     (when sub
       (set! bn (not bn)))
     (when (or (== ac 2) (== bc 2))
-      (when (or (qsnan t a) (qsnan t b))
-        (set! FFlags bit-or 1))
-      (return (qnan t)))
+      (return (qprop t a b (== ac 2) (== bc 2) (not sub))))
     (when (== ac 1)
       (when (and (== bc 1) (!= an bn))
         (set! FFlags bit-or 1)
@@ -787,9 +821,7 @@
         (values bn bc bm be) (qun t b)
         neg (!= an bn)]
     (when (or (== ac 2) (== bc 2))
-      (when (or (qsnan t a) (qsnan t b))
-        (set! FFlags bit-or 1))
-      (return (qnan t)))
+      (return (qprop t a b (== ac 2) (== bc 2) true)))
     (when (or (== ac 1) (== bc 1))
       (when (or (and (== ac 0) (== (.Sign am) 0)) (and (== bc 0) (== (.Sign bm) 0)))
         (set! FFlags bit-or 1)
@@ -806,9 +838,7 @@
         (values bn bc bm be) (qun t b)
         neg (!= an bn)]
     (when (or (== ac 2) (== bc 2))
-      (when (or (qsnan t a) (qsnan t b))
-        (set! FFlags bit-or 1))
-      (return (qnan t)))
+      (return (qprop t a b (== ac 2) (== bc 2) false)))
     (when (== ac 1)
       (when (== bc 1)
         (set! FFlags bit-or 1)
