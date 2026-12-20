@@ -889,7 +889,8 @@ program's own `__builtin_X` (test/rust/runtime/ci/builtins.c's `__builtin_powi`,
 calls) is the call's function, and so is a static one its own unit defines (a header's fallback under `#if !__has_builtin`). A
 library builtin whose function musl 1.2.6 defines and whose prototype the checker has (repr/c's parser prelude,
 `math-builtin-fns`, `sign-builtin-fns`) is musl's call, as gcc -O0 makes it (`builtin-aliases`: the lowering's f and l math names,
-`frexpf`, `ldexpl`, `powl`, and the review's 42 musl-defined names but `siglongjmp`). `__builtin_fabsf128`, `fabsf64x` and
+`frexpf`, `ldexpl`, `powl`, and the review's 42 musl-defined names but `siglongjmp`, which has no prototype, and `dprintf`,
+`vdprintf`, `reallocarray` and `strcasestr`, which are no builtins of gcc's). `__builtin_fabsf128`, `fabsf64x` and
 `fabsd32/64/128/64x` convert their operand to the builtin's type, as `copysignf128` does. `__has_builtin` agrees with the builder:
 c/target/has.tsv is gcc 15.2's answers (gcc's `names_builtin_p`, gcc/c/c-decl.cc: 1 for every builtin function gcc declares), so
 the builder builds the builtins that answer 1: `__builtin_extract_return_addr` and `__builtin_frob_return_addr` (the address
