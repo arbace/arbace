@@ -972,7 +972,11 @@ knows gcc's builtins the corpora and musl's headers use (122 distinct in c-tortu
 
 `va_start`, `va_end`, `va_copy` and C23's one-argument `va_start` (`__builtin_c23_va_start`) are calls
 of their builtins. `__builtin_va_copy (d, s)` is never `d = s`, which cc's prelude makes of it and gcc refuses, `va_list` being an
-array; `__builtin_huge_vall ()` is a `long double` (queue 874). The rest of the builtins in scope for eval and AOT is C5's list (the corpora's and
+array. ci's `va_list` is the cursor itself, though, not x86-64's one-element array: a `va_list` parameter is a copy, not a pointer to
+the caller's, so `va_copy` into one writes the callee's copy and a caller that reads its own `va_list` afterwards faults (after-tag
+276, 879's review 4: data/879/review/va4.c, gcc 0, ci 139). Refusing `va_copy` into a parameter would refuse gcc's va-arg-14.c,
+which ci passes (its caller never reads the `va_list` again); the cure is the model, `va_list` as the array (the builtins taking
+the decayed address), left open. `__builtin_huge_vall ()` is a `long double` (queue 874). The rest of the builtins in scope for eval and AOT is C5's list (the corpora's and
 musl's); a builtin outside it is a class `builtin` (deferred): since queue 854 (after-tag 151) the builder refuses a call of a
 `__builtin_` name it has no implementation of by name, before the program runs (`refused builtin: the builtin NAME (not
 implemented by ci)`, the records' class `missing-builtin`), where cirun faulted on the undefined function at its first call
