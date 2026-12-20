@@ -540,6 +540,8 @@ a class template's member enumeration defined outside it (`template <class T> en
 `(cpp/template [...] (cpp/enum ...))`) when its header has a template template parameter, a requires-clause or a parameter no form is
 written for (`auto... Ns`, a constraint from a macro); an enumeration from a macro keeps its header in the macro's text. The native parser
 says which (`:_treq`, the parameters' kinds, the header's begin `:_tbegin`), not a search of the text (855's reviews; `rtcheck/enum-header-test`).
+One exception loses the clause in silence: a class template's member function or static data member defined outside it, `template
+<class T> requires C<T> void R<T>::m() { }`, is the form under its header without the requires-clause, and prints so (after-tag 208).
 
 ### 8.4 Dependent expressions
 
