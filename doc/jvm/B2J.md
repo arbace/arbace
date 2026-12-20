@@ -342,7 +342,8 @@ repr/jvm) run both ways on the same executable, by its loader (`arbace.jvm.run`,
 stdout and stderr equal (the stack frames set aside); where the loader departs from the JVMS, `NAME.jvms.edn` states the JVMS's
 run, which b2j's is judged against. The fixtures track's `test/jvm/fixtures/b2j/` against `expected.edn` (the JVMS's; a fixture
 the JVMS rejects passes when b2j's run throws the rejection or refuses `verify`; one whose bootstrap the loader does not resolve
-is REFUSED, classed, not a failure). The negative controls: each case's lifted run judged against the next case's loader run
+is REFUSED, classed, not a failure; where the lifted forms keep less than the class file and the spec allows their run, the
+fixture's `:b2j-differs` states it and b2j's run is judged against it: line-numbers, §11). The negative controls: each case's lifted run judged against the next case's loader run
 must fail.
 
 | case | covers |
@@ -375,6 +376,10 @@ its expectation predates the loader's `KeywordInvokeSite`), 1 refused, classed (
 - Classes other than a namespace's answer `Class.getClassLoader` with the application loader (§6).
 - An operand popped by an instruction that does not fold it (§2) stays in its stack variable until that is written again:
   reachable, where the JVM's popped operand is not (a weak reference's referent kept so is never cleared).
+- A frame's line (jv-loader-1220, proposed and built on the recommendation, not ruled): the lifted forms carry no
+  `LineNumberTable`, so a stack trace's frame of a lifted method has no line (`StackTraceElement.getLineNumber` negative, as its
+  specification allows when the line is unavailable), where the loader gives the table's line of the frame's pc (the fixture
+  line-numbers: its `:b2j-differs`). Carrying the table into the forms' line (the call nodes' `Node.line`) would close it.
 - `arbace.classes.native` of the frozen jar cannot be initialized: the namespace is the one b2j runs on (the forms'
   interpreter's), whose alias `compiler` names `arbace.classes.interp`, and the jar's `ns` form aliases it again
   (`IllegalStateException: Alias compiler already exists`).
