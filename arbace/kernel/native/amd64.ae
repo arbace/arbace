@@ -30,7 +30,7 @@
                                                 env-wslots *items* *exits* *poll* *label-codes* *fid* *entry-poll* *callable*
                                                 *pendable* *pending* *wregs* *f32-nan* *ret-f32* *va-store* *bits-sign* *vla-sp*
                                                 *igoto-cmp* *frame* *slow* *fregs* *labels* *tls* *controls* *warea* wslot-off
-                                                wcount-off *abi-mutants*]]
+                                                wcount-off *wstride* *abi-mutants*]]
             [arbace.kernel.native.templates :as tpl]
             [arbace.string :as str])
   (:import (java.util.concurrent ConcurrentHashMap)))
@@ -934,6 +934,25 @@
   it holds the value (its count t's limbs: the area's values are the steps' copies here, CR12-A13), else the call's evaluator
   step at the slow label (nothing changed but the bytes below the C stack's pointer)."
   [a off t t3]
+  (if (> (:limbs t) 2)
+  ;; more limbs (queue 862, CR12-P42 (c), as arm64's of queue 832): the count checked, the C frame's range's host address, then
+  ;; each limb from the area (RDX again: host-range! takes RAX and RCX), the top one fixed
+  (let [k (or (get *wregs* a) (refuse "native" nil "the value " a " has no wide register"))
+        o (wslot-off k) n (:limbs t) b (mod (:n t) 64)]
+    (ins! (list 'movq (R 'rdx) (ctx env-wslots)))
+    (ins! (list 'movq (R 'rax) (M 'rdx (+ o (wcount-off)))))
+    (ins! (list 'cmpq (R 'rax) (imm n)))
+    (jcc! "ne" (slow-label!))
+    (ins! (list 'leaq (R 'rdx) (M t3 off)))
+    (let [hp (host-range! 'rdx (:size t) true)]
+      (ins! (list 'movq (R 'rdx) (ctx env-wslots)))
+      (doseq [i (range n)]
+        (ins! (list 'movq (R 'rax) (M 'rdx (+ o (* 8 i)))))
+        (when (and (= i (dec n)) (pos? b))
+          (ins! (list 'shlq (R 'rax) (imm (- 64 b))))
+          (ins! (list (if (:signed t) 'sarq 'shrq) (R 'rax) (imm (- 64 b)))))
+        (when-not (and (= i (dec n)) (:wide-notop *abi-mutants*)) (ins! (list 'movq (M hp (* 8 i)) (R 'rax)))))
+      (release! hp)))
   (let [k (or (get *wregs* a) (refuse "native" nil "the value " a " has no wide register"))
         o (wslot-off k) lo (alloc!) hi (when (= 2 (:limbs t)) (alloc!))
         b (mod (:n t) 64)]
@@ -959,7 +978,7 @@
             (= 8 (:size t)) (ins! (list 'movq (M hp 0) (R lo)))
             :else (ins! (list 'movl (M hp 0) (R32 lo))))
       (release! hp))
-    (release! lo) (when hi (release! hi))))
+    (release! lo) (when hi (release! hi)))))
 
 (defn- agg-arg!
   "An aggregate argument (queue 832, ci's Call: Move of Size bytes from its address, the operand a, into the callee's C frame at
@@ -1166,7 +1185,7 @@
 
 (defn- copy-w! [oa ob]
   (ins! (list 'movq (R 'rdx) (ctx env-wslots)))
-  (doseq [i [0 8 16]]
+  (doseq [i (map #(* 8 %) (range *wstride*))]
     (ins! (list 'movq (R 'rax) (M 'rdx (+ oa i))))
     (ins! (list 'movq (M 'rdx (+ ob i)) (R 'rax)))))
 
@@ -1374,7 +1393,7 @@
 
 (def isa
   "amd64's table for arbace.kernel.native."
-  {:name "amd64" :header "arbace-native 4 amd64" :unit "instructions" :temps temps :ftemps ftemps
+  {:name "amd64" :header "arbace-native 4 amd64" :unit "instructions" :temps temps :ftemps ftemps :max-limbs 16
    :b! b! :bcond! bcond! :cbz! cbz! :cbnz! cbnz! :mov-imm! mov-imm! :slot-ld! slot-ld! :slot-st! slot-st! :exit! exit!
    :return! return! :cmp-rr! (fn [x y] (ins! (list 'cmpq (R x) (R y))))
    :table-body! table-body! :spill-forms spill-forms :direct-call! direct-call! :igoto! igoto! :copy-f! copy-f! :copy-w! copy-w!
