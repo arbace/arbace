@@ -119,11 +119,22 @@ c/T5 [["test" ""]]'
 fd() { ARBACE_PATH=$1 "$ARBACE_HOST_EXE" "$t/fd.ae" "$s" 2>&1 | grep -v '^Reflection warning'; }
 got=$(fd "$root/test")
 if [ "$got" = "$want" ]; then ok "TestNG.dirs and JUnit.dirs: framework tests by the nearest TEST.properties, their package roots"; else no "TestNG.dirs and JUnit.dirs: $got"; fi
+# each control's mutant one line of check.ae changed (a sed that fails, or changes nothing or more, is no mutant: until
+# java-javac-1220 no-default's unescaped ( made sed -E fail, its empty mutant "failing" for no reason), and its run a
+# reading of the five files that differs from the wanted one (java.check loaded and run: no error in place of a line)
 for m in 'own-dir|s/\(io\/file pdir /(io\/file (.getParentFile f) /' \
-         'no-default|s/\["run" (str fw " "/["norun" (str fw " "/'; do
-  mkdir -p "$t/mut/java"; sed -E "${m#*|}" "$root/test/java/check.ae" > "$t/mut/java/check.ae"
-  if cmp -s "$t/mut/java/check.ae" "$root/test/java/check.ae"; then no "the control ${m%%|*}: the mutant is the original"
-  elif [ "$(fd "$t/mut")" != "$want" ]; then ok "the control ${m%%|*}: the mutant fails"; else no "the control ${m%%|*}: the mutant passes"; fi
+         'no-default|s/\["run" \(str fw " "/["norun" (str fw " "/'; do
+  mkdir -p "$t/mut/java"
+  if ! sed -E "${m#*|}" "$root/test/java/check.ae" > "$t/mut/java/check.ae" 2> "$t/mut/sed.err"; then
+    no "the control ${m%%|*}: no mutant, sed failed: $(cat "$t/mut/sed.err")"; continue
+  fi
+  nd=$(diff "$root/test/java/check.ae" "$t/mut/java/check.ae" | grep -c '^>')
+  got_m=$(fd "$t/mut")
+  ran=$(printf '%s\n' "$got_m" | grep -cE '^(a/p/T1|b/tck/x/T2|a/n/T3|a/p/T4|c/T5) \[\["test" ""\]')
+  if [ "$nd" != 1 ]; then no "the control ${m%%|*}: the mutant changes $nd lines, not one"
+  elif [ "$ran" != 5 ]; then no "the control ${m%%|*}: the mutant did not run: $(printf '%s\n' "$got_m" | head -2 | tr '\n' '|')"
+  elif [ "$got_m" != "$want" ]; then ok "the control ${m%%|*}: the mutant fails ($(diff <(printf '%s\n' "$want") <(printf '%s\n' "$got_m") | grep -c '^>') of 5 readings differ)"
+  else no "the control ${m%%|*}: the mutant passes"; fi
 done
 
 # 9. the descriptions' comments (the user's ruling of 2026-12-18): a // line comment is no block comment's opening, so a
