@@ -53,8 +53,11 @@ import jdk.internal.opt.CommandLine;
  * other option is javac's (JavacTool.getTask's, e.g.
  * -g:none, -source, --enable-preview, -XD...). @ARGFILE expands as on javac's command line
  * (jdk.internal.opt.CommandLine). A file named twice (by any spelling of its path) is compiled once,
- * under its first name, as by javac's command line. The exit status is javac's: 0 when the compilation succeeds,
- * 1 when it reports errors, 2 for a bad command line.
+ * under its first name, as by javac's command line. An operand that is neither a .java file nor a class name
+ * (Option.SOURCEFILE's), the empty one among them, is javac's invalid flag, and a .java operand that is no regular file
+ * javac's "not a file", each reported as javac's Arguments reports it, its usage after (the user's ruling of
+ * 2026-12-18). The exit status is javac's: 0 when the compilation succeeds, 1 when it reports errors, 2 for a bad
+ * command line.
  */
 public final class Main {
     /** javac's options that take an argument (the API's, the file manager's are parsed here). */
@@ -86,6 +89,18 @@ public final class Main {
         int sep = s.indexOf('/');
         return sep != -1 ? SourceVersion.isName(s.substring(0, sep)) && SourceVersion.isName(s.substring(sep + 1))
                 : SourceVersion.isName(s);
+    }
+
+    /**
+     * A bad command line as javac's Arguments reports one (errorMode LOG: the error, then Arguments.init's usage,
+     * javac.msg.usage with javac's own name): the status 2, CMDERR.
+     */
+    static int usage(PrintWriter err, String msg) {
+        err.println("error: " + msg);
+        err.println("Usage: javac <options> <source files>");
+        err.println("use --help for a list of possible options");
+        err.flush();
+        return 2;
     }
 
     /** FSInfo.getCanonicalFile's path: the real one, else the absolute. */
@@ -167,8 +182,15 @@ public final class Main {
                         if (WITH_ARG.contains(a) && more) {
                             opts.add(args.get(++i));
                         }
-                    } else {
+                    } else if (a.endsWith(".java") || className(a)) {
                         files.add(a);
+                    } else {
+                        // javac's Arguments.doProcessArgs: an operand Option.SOURCEFILE does not match (not a .java
+                        // file, not a type's name or MODULE/TYPE: "//", the empty one) is an invalid flag, the first
+                        // stopping the command line; until the user's ruling of 2026-12-18 it reached the file manager,
+                        // whose PathFileObject refuses a directory with an IllegalArgumentException no one caught
+                        // (test/java/divergences.edn's :javac-operand-directory, retired with it)
+                        return usage(err, "invalid flag: " + a);
                     }
                 }
             }
@@ -199,7 +221,13 @@ public final class Main {
             }
             File file = new File(f);
             if (named.add(canonical(file))) {
-                units.add(fm.source(file));
+                try {
+                    units.add(fm.source(file));
+                } catch (IllegalArgumentException e) {
+                    // the file manager's refusal (PathFileObject's: a directory named NAME.java) is javac's
+                    // Option.SOURCEFILE's file.not.file for a .java operand that is no regular file
+                    return usage(err, file.isDirectory() ? "not a file: " + f : e.getMessage());
+                }
             }
         }
         if (units.isEmpty() && classNames.isEmpty()) {
