@@ -456,6 +456,33 @@
                          (list 'rsdump/tokens (lx/raw-tokens src ed false (boolean expr)))
                          (list 'rsdump/comments (lx/raw-tokens src ed true (boolean expr))))])))))
 
+;; The files of an output being written (queue 861 and its review, F1 and F3): beside the output, OUTPUT.PID-N.KIND (the process,
+;; its count of them), so that jobs writing one output do not share them. The output's own name is only ever a whole file's: it is
+;; given by a rename at the end. A job that fails deletes its own; what a killed process left is deleted by the next job
+;; that writes into the directory (its process no longer alive).
+(def ^:private side-count (atom 0))
+(def ^:private swept (atom #{}))
+
+(defn- sweep!
+  "Deletes what processes no longer alive left in dir, once a directory"
+  [^File dir]
+  (when-not (contains? @swept (str dir))
+    (swap! swept conj (str dir))
+    (doseq [^File f (.listFiles dir)]
+      (when-let [[_ pid] (re-matches #"(?s).*\.(\d{1,18})-\d+\.(?:part|mac-exprs|meta)" (.getName f))]
+        (when-not (.isPresent (ProcessHandle/of (Long/parseLong pid))) (.delete f))))))
+
+(defn- side-file
+  "A new name beside the output o for a file of the KIND, o's directory made and swept"
+  ^File [^File o ^String kind]
+  (let [dir (.getParentFile (.getAbsoluteFile o))]
+    (.mkdirs dir)
+    (sweep! dir)
+    (File. (str o "." (.pid (ProcessHandle/current)) "-" (swap! side-count inc) "." kind))))
+
+(defn- rename! [^File from ^File to]
+  (java.nio.file.Files/move (.toPath from) (.toPath to) (into-array java.nio.file.CopyOption [java.nio.file.StandardCopyOption/REPLACE_EXISTING])))
+
 (defn- write-dump [^String out-dir ^String file forms]
   (let [o (File. (str out-dir "/" file ".edn"))]
     (.mkdirs (.getParentFile o))
@@ -464,16 +491,15 @@
 (defn- dump-file
   "dump-forms' forms written as write-dump writes them, byte for byte, with no form made and no tree held
   whole (queue 861, after-tag 185): a crate root's top-level items are written as they are parsed, their
-  facts into two files beside the dump, appended to it after the tree. The dump is written as
-  OUT/FILE.edn.part and renamed at its end. Gives nil, or a rejected file's message (its dump the
+  facts into two files beside the dump, appended to it after the tree. The dump is written under
+  another name (side-file) and renamed at its end. Gives nil, or a rejected file's message (its dump the
   error's forms). An error of the facts (the re-parse budget's) waits for the parse's end, whose errors
   come first, as when the facts were walked after it."
   [^String out-dir ^String file ^long ed full pin expr]
   (let [raw (file-bytes file) cfg (config-form file raw ed pin expr)
         o (File. (str out-dir "/" file ".edn"))
-        part (File. (str o ".part")) macs (File. (str o ".mac-exprs")) metas (File. (str o ".meta"))
+        part (side-file o "part") macs (side-file o "mac-exprs") metas (side-file o "meta")
         spent (long-array 1) failed (volatile! nil)]
-    (.mkdirs (.getParentFile o))
     (try
       (let [forms
             (with-open [^Writer w (jio/writer part) ^Writer macw (jio/writer macs) ^Writer metaw (jio/writer metas)]
@@ -519,8 +545,7 @@
                                 nil))))]
         (if forms
           (do (write-dump out-dir file forms) (second (second forms)))
-          (do (java.nio.file.Files/move (.toPath part) (.toPath o) (into-array java.nio.file.CopyOption [java.nio.file.StandardCopyOption/REPLACE_EXISTING]))
-              nil)))
+          (do (rename! part o) nil)))
       (finally (.delete part) (.delete macs) (.delete metas)))))
 
 ;; ---------------------------------------------------------------------------------------------

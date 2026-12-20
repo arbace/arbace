@@ -11,6 +11,8 @@
     Crate's :items are [].
   - The trees verb's two texts (write-file-trees) are the expected ones for a hand file, in both formats, an indentation
     past the writer's 4,096-blank piece included.
+  - Four jobs dumping one file at once all succeed, and the files a killed job left beside a dump are removed by the next job,
+    a living process's are not (861's review, F3). A write that fails is bounds-test.bash's, under a file-size limit.
   Modes, run under `ulimit -v 3 GiB` by bounds-test.bash, the negative controls of its memory cases: forms FILE, the
   dump made as forms, printed whole and written (the dump verb before 861); trees FILE, the indented tree text made as one string.
   Each must run out of memory on the file the verb writes.
@@ -108,6 +110,24 @@
                                      (str sb)))]
         (check (and (= t (spaces td)) (= l ld) (some #(> (count (re-find #"^ *" %)) 4096) (str/split-lines t)))
                (str "`m!(` nested 1,500 deep: the indented text (" (count t) " characters, past 4,096 blanks a line) is the depths text's"))))
+    ;; jobs on one file, and a killed job's leftovers (861's review, F3)
+    (in-dir (fn [^File d]
+              (let [f (str d "/a.rs") out (str d "/out") o (str out "/" f ".edn")
+                    _ (spit f (str/join "" (map #(str "#[a(b)] fn g" % "() { m!(a + " %  ", [1; 2]) }\n") (range 150))))
+                    beside #(sort (map (fn [^File x] (.getName x)) (.listFiles (.getParentFile (File. o)))))
+                    _ (#'nat/dump-file (str d "/one") f 2024 false pin nil) want (slurp (str d "/one/" f ".edn"))
+                    rs (mapv deref (mapv (fn [_] (future (try (#'nat/dump-file out f 2024 false pin nil) (catch Throwable x (str (class x)))))) (range 4)))]
+                (check (and (= [nil nil nil nil] rs) (= want (slurp o)) (= ["a.rs.edn"] (beside)))
+                       (str "four jobs dump one file at once: " (pr-str rs) ", beside it " (pr-str (beside)))))))
+    (in-dir (fn [^File d]
+              (let [f (str d "/a.rs") out (str d "/out") o (str out "/" f ".edn") _ (spit f "fn f() {}\n")
+                    put (fn [nm] (spit (str o nm) "x")) live (str "." (.pid (java.lang.ProcessHandle/current)) "-999.part")]
+                (.mkdirs (.getParentFile (File. o)))
+                ;; (a process number past the kernel's 4,194,304 is never alive)
+                (run! put [".99999999-1.part" ".99999999-1.mac-exprs" ".99999999-1.meta" ".99999999-1.kept" live])
+                (#'nat/dump-file out f 2024 false pin nil)
+                (let [left (sort (map (fn [^File x] (subs (.getName x) 8)) (.listFiles (.getParentFile (File. o)))))]
+                  (check (= (sort ["" ".99999999-1.kept" live]) left) (str "a killed job's files are removed, a living one's kept: " (pr-str left)))))))
     (println (str "dump-memory-test: " @n " cases, " @fails " failing"))
     (flush)
     (System/exit (if (pos? @fails) 1 0))))
