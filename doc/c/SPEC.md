@@ -690,6 +690,40 @@ Elements keep source order; brace elision is written as the source elides (the c
 aggregate as 6.7.11 says). `(c/embed ...)` may stand among the elements (§9.3), and directives (§9.2: an `#include`
 inside a table, the `#define` and `#undef` around it, CS329 (a)).
 
+**After a designator** (queue 826, after-tag 40; `test/c/run/desig-continue.c`). The elements after `(at D1 ... Dn) v` go on
+with the next subobject after the one the path names, at the path's innermost level (C11 6.7.9p17), as gcc's `set_designator`
+pushes an implicit level for each component but the last (c-typeck.cc): `{ [0].x = 1, 5 }` gives `[0].y` 5, `{ .a.b = 1, 2 }`
+gives `.a.c` 2, `{ [1][2] = 3, 4 }` gives `[1][3]` 4, and past the subobject's end they go on in the enclosing ones (`{
+[0].z = 1, 2 }` gives `[1].x` 2). A designator's value for an aggregate starts its brace elision (6.7.9p20: `{ [2] = 10, 11,
+12 }` of `struct { int B; short C[2]; }` fills element 2). The next designator starts again at the braces' level (gcc pops the
+implicit levels). The builder (`fill-list`'s `:path`) and the checker's count of an incomplete array's elements (`init-count`)
+walk the same way; AOT takes the builder's stores. Before, ci went on at the braces' level (`[1].x` 5), so gcc.dg/c99-init-1.c
+aborted. Two choices, ruled (the user, 2026-12-19: (a) both, D2 as restated with F2's converse and F3's union exception):
+
+> **Q826-D1. A GNU range followed by a path and more elements** (`{ [0 ... 2].x = 7, 8 }`). (a) The value goes to each element
+> of the range and the elements after go on in the range's last (8 is `[2].y`), as gcc's `process_init_element` keeps the
+> levels of the range's last index; built. (b) They go on after the range at the braces' level (8 is `[3].x`), ci's before.
+> **Recommendation: (a)**, gcc's (C has no ranges).
+
+> **Q826-D2. A designated value reaching an element already written by brace elision** (`{ { 1, { 2, 3 } }, [0] = 9 }`). (a)
+> It writes only the subobjects it reaches, the element's other earlier values kept (`{ 9, { 2, 3 } }`): 6.7.9p19 overrides
+> "the same subobject", and gcc's `push_init_level` takes the subobject's earlier value for an implicit level
+> (`find_init_member`); built, and a string's braces write the whole array, its rest zeroed (`[0].I = { "a" }` over `"foo"`,
+> c99-init-1's `n`). Two limits, both gcc's and built (queue 826's review, F2 and F3): **explicit braces take no earlier value**
+> (gcc calls `find_init_member` for an implicit level only): `{ [0].y = 9, [0] = { 1 } }` gives `{ 1, 0, 0 }`, the braced
+> value's subobject zeroed first; and **a union keeps an earlier value only for the same member** (`find_init_member`'s union
+> case): `{ [0].c = 5, [0].s.b = 7 }` of `union { struct { int a, b; } s; int c; }` gives `s.a` 0, the union zeroed when a
+> path or an element chooses another member than the initializer's last write of it (`{ [0].s.a = 1, [0].s.b = 7 }` keeps
+> `s.a`). (b) The whole element replaced (`{ 9, { 0, 0 } }`), ci's before. **Recommendation: (a)**.
+
+The checker's count of an unsized array's elements (`init-count`) reads a value that is not braced by its form, unchecked: a
+string, an expression of struct or union type (a name, a call, a member, a subscript, a compound literal or cast of a named
+type) writes the outermost subobject it can whole (6.7.9p13, p14), a scalar one; a value whose type the form does not tell
+counts the outermost aggregate beginning there, high and never low (queue 826's review, F1). The builder refuses an element
+past that count by name, "initializer element past the counted size", and never writes it; one walker for both is
+after-tag 49. Still counted high (F4): a union counts as one scalar, so `union { struct { int a, b; } s; int c; } c[] = {
+[0].s.a = 1, 2, 3 }` gets 3 elements where gcc gives 2.
+
 ## 7. Code
 
 ### 7.1 C context
@@ -876,7 +910,127 @@ knows gcc's builtins the corpora and musl's headers use (122 distinct in c-tortu
 `va_start`, `va_end`, `va_copy` and C23's one-argument `va_start` (`__builtin_c23_va_start`) are calls
 of their builtins. `__builtin_va_copy (d, s)` is never `d = s`, which cc's prelude makes of it and gcc refuses, `va_list` being an
 array; `__builtin_huge_vall ()` is a `long double` (queue 874). The rest of the builtins in scope for eval and AOT is C5's list (the corpora's and
-musl's); a builtin outside it is a class `builtin` (deferred).
+musl's); a builtin outside it is a class `builtin` (deferred): since queue 854 (after-tag 151) the builder refuses a call of a
+`__builtin_` name it has no implementation of by name, before the program runs (`refused builtin: the builtin NAME (not
+implemented by ci)`, the records' class `missing-builtin`), where cirun faulted on the undefined function at its first call
+(and a program that never made the call passed). gcc's sign builtins of the `_FloatN` and decimal types are built since
+then: `__builtin_copysignf128` and `__builtin_signbitf128`, `signbitd32`, `signbitd64`, `signbitd128` inline as the wide
+fabs and signbit below (the operand converted to the builtin's type, the sign bit copied or read in its frame temporary),
+`__builtin_fabsf32`, `fabsf64` and `fabsf32x` the library's `fabsf` and `fabs`, each with gcc's prototype in the checker.
+test/c/run/builtin-sign-names.c checks them; the judge test `unknown-builtin-is-refused` the refusal.
+
+**Where the refusal is made** (854's fix round, its review's F0 and F2). Not at the call: the builder records each call of an
+unimplemented `__builtin_` name in the item that makes it (`[:b NAME]` beside the item's references; the fragments' format 2), and
+the link (`link-text` and `build-program-direct` alike, `unimplemented-builtin`) refuses the program by the first such name,
+`refused builtin: CALLER: the builtin NAME (not implemented by ci)`, only when (1) the caller counts: a function of external
+linkage, an object's initializer, or a static function or an inline definition those reach by a call, an address taken or an
+alias; and (2) the link defines no function of that name. A static function nothing reaches does not count because no run can get
+to its call, not because gcc drops it: gcc -O0 emits it unless it is `inline`, `always_inline` or nested (gcc 15.2,
+gcc/cgraphunit.cc:488-501), and gcc's link would then refuse the program, which ci runs. An inline definition gcc emits no body of
+(C99's without `extern`, `gnu_inline`'s and gnu89's `extern inline`; `inline-only`, gcc/c/c-decl.cc's merge_decls) is taken the
+same way; a nested function's calls are its parent's, called or not. The exception on the other side (after-tag 134): a call in
+code that a constant condition or a return leaves dead in a function that counts is refused, where gcc -O0 drops it. As for (2): a
+program's own `__builtin_X` (test/rust/runtime/ci/builtins.c's `__builtin_powi`, `__builtin_ldexpl`, which arbace.cpp.lower's C
+calls) is the call's function, and so is a static one its own unit defines (a header's fallback under `#if !__has_builtin`). A
+library builtin whose function musl 1.2.6 defines and whose prototype the checker has (repr/c's parser prelude,
+`math-builtin-fns`, `sign-builtin-fns`) is musl's call, as gcc -O0 makes it (`builtin-aliases`: the lowering's f and l math names,
+`frexpf`, `ldexpl`, `powl`, and the review's 42 musl-defined names but `siglongjmp`, which has no prototype, and `dprintf`,
+`vdprintf`, `reallocarray` and `strcasestr`, which are no builtins of gcc's). `__builtin_fabsf128`, `fabsf64x` and
+`fabsd32/64/128/64x` convert their operand to the builtin's type, as `copysignf128` does. `__has_builtin` agrees with the builder:
+c/target/has.tsv is gcc 15.2's answers (gcc's `names_builtin_p`, gcc/c/c-decl.cc: 1 for every builtin function gcc declares), so
+the builder builds the builtins that answer 1: `__builtin_extract_return_addr` and `__builtin_frob_return_addr` (the address
+unchanged, x86-64), `__builtin_ia32_pause` (no effect), `__builtin_return` (the function returns the value its `__builtin_apply`
+block holds, its own return type's class), `__builtin_LINE` (the call's source line: a `#line` before it is not seen),
+`__builtin__Exit` (musl's `_Exit`), `__builtin_complex` (the complex value of its parts). One is not: `__builtin_has_attribute`
+(gcc answers 1; its second operand is an attribute, which ci's checker does not evaluate): refused. A name has.tsv does not hold
+answers 0 (ci builds or refuses it; test/c/run/has-builtin-agrees.c).
+Since queue 870 (after-tag 202) every library builtin has its prototype (`lib-builtin-fns`: gcc 15.2's builtin-types.def,
+checked against musl 1.2.6's headers): 29 of `builtin-aliases` had none, so their result was an `int` (`__builtin_strnlen`,
+`fwrite`, `index`, `mempcpy`, `strdup`, `atol` and the like) and their arguments were not converted (`__builtin__exit (3.9)`);
+test/c/run/builtin-lib-types.c. `__builtin_printf_unlocked` and `__builtin_fprintf_unlocked` call the program's own function;
+musl defines neither, so a program without one is refused by name, as gcc's link refuses it (`builtin-unlocked`).
+
+**Constructors and destructors** (queue 870, after-tag 201). The functions a `constructor` or `destructor` attribute
+names run as gcc 15.2 -O0's do on x86-64 with musl. The link (`link-text` and `build-program-direct` alike,
+`cdtor-arrays!`) makes the program's `.init_array` and `.fini_array` as two objects under the names of their bounds
+(`__init_array_start`, `__init_array_end`, and fini's), and musl's own code runs them: `libc_start_init` first to last
+before `main`, `libc_exit_fini` last to first when `exit` runs, after the `atexit` functions and before stdio's flush;
+`_exit` and `abort` run none. A program of neither is the text it was. The arrays' order: by priority, the default
+(65535, what an attribute without one has) last, as ld sorts gcc's `.init_array.PPPPP` (varasm.cc:8877); then the units
+in link order (gcc's program of two units, linked both ways, the main host, 2026-12-20: within each priority the
+constructors follow the link order and the destructors reverse it); then the order gcc -O0 writes the unit's functions
+in (final.cc:4290; cgraphunit.cc's `output_in_order`), which is that of their definitions, but for a function whose
+first declaration gives a priority: its place is that declaration's (tree.cc:5957 makes its node there), and one a
+declaration puts in a section, likewise. A redeclaration adds the attribute (c/c-decl.cc:2901), after the definition
+too, but a priority it gives is lost and the default's (c-decl.cc:3199 drops the node that held it). An entry is the
+symbol: a weak definition another unit's overrides keeps its entry, which then calls the other. An inline definition gcc
+emits no body of is no constructor. A priority that is no integer constant from 0 to 65535 is gcc's error, a bare
+identifier too (`constructor (E)`; `((E))` is the constant). The checker keeps the attributes over a function's
+declarations (`note-fn-decl!`, `cdtors-key`), a fragment holds the unit's (`:cdtors`; the fragments' format 3), and a
+constructor counts as called for the unimplemented builtins above. A program linked without musl (no start code) is
+refused, class `no-libc`. arbace.cpp.run and arbace.rust.run still run their lowered `llvm.global_ctors` by a `_init` of
+their own, before the array. test/c/run/ctor-dtor-order.c, ctor-exit.c and dtor-none-exit.c, and judge_test's
+`cdtor-arrays-over-units`. gcc's run of ctor-dtor-order.c on the main host (2026-12-20) gives the same trace, the
+order's two quirks with it.
+
+**A nested function's constructor or destructor attribute** (queue 870's correction; gcc 15.2's runs, -std=gnu23 -O0,
+the main host, 2026-12-20). ci ignored it, on a wrong reading of handle_constructor_attribute, which tests
+`decl_function_context (decl) == 0` (c-family/c-attribs.cc:2285): the attributes are applied before the declaration has
+its context, so the test passes for a nested function too. With the default priority (none given, or 65535) gcc emits
+the function and its entry with the enclosing function, whether anything calls it or the enclosing function or not, but
+for an enclosing static inline function nothing reaches. With another priority gcc emits nothing of it, so it doesn't
+run, and a call makes gcc's link fail: the priority makes the function's symbol table node (tree.cc:5957) while it has
+no context, so the node is on no parent's list (maybe_record_nested_function, tree-nested.cc:129), and the definition's
+own cgraph_node::get_create (c/c-decl.cc:11547) finds it made. ci emits nothing of it either and refuses a reference to
+it by name, class `by-design`. Read from that source, not run: a `section` attribute beside the constructor's does the
+same, a priority only a later declaration gives is the default's, and a nested function's place in the order is its
+definition's end, before its enclosing function's. ci's test of what reaches a static inline function is by name, so one
+named only under `sizeof` counts. The call sets no static chain, so
+in a nested function a name whose value is discarded (`(void) v;`) is not read, as gcc emits nothing for it.
+test/c/run/ctor-nested.c (gcc's runs, case by case) and judge_test's `nested-constructors`.
+
+**The cleanup attribute** (queue 870, after-tag 201; doc/extend.texi:7216 of gcc 15.2). `cleanup (f)` on an automatic variable
+calls `f (&v)` when `v`'s scope is left. What follows the declaration in its block is the region (c/c-typeck.cc:13480 puts it
+in a TRY_FINALLY), so several variables' handlers run the last defined first, and a declaration's own initializer isn't in its
+region. The checker checks the call where the declaration ends (`cleanup!`: the argument is an identifier without parentheses
+that names a function in scope there; c-family/c-attribs.cc:5950, c/c-decl.cc:6127) and keeps it in the declarator's record;
+the builder puts it on every way out (`*cleanups*`, `in-regions`): the region's end; `break` and `continue`, out to the loop's
+or the switch's own scope; a `goto`, for the regions its label isn't in (`cleanup-regions`), so one back over the declaration
+runs the handler and one within the region doesn't; `return`, whose value is computed, converted and held first, an aggregate's
+too (gimplify.cc:1863). A `for`'s own variable is left once, after the loop; a statement expression's value is held before its
+handlers run (c-typeck.cc:13417); a handler runs before its scope's VLAs are released. None runs for a computed or a non-local
+goto (tree-eh.cc:626), `longjmp` or `exit`. The attribute is ignored, gcc's warning, on a static or file-scope variable, a
+parameter, a typedef and a field; of several on one variable the last applied is the handler, the declarator's before the
+specifiers'. No new node: eval and AOT run the same calls. A handler only the attribute names is a reference (arbace.c.musl's
+`refs`). Not ruled, read from gcc's source and owed to the oracle tier's run. A jump taken out of a statement expression runs
+the handlers at AOT; ci's eval drops the jump itself, cleanup or not, until queue 680's fix is merged: no fixture takes one,
+judge_test's `cleanup-before-a-jump-out-of-a-statement-expression` reads the nodes. test/c/run/cleanup-scope.c and
+cleanup-exit.c; judge_test's `cleanup-diagnostics`.
+
+**What §14 leaves out is refused, not ignored** (queue 870). Each row of the table was run: inline assembly with a template,
+`__bf16`, `_Float128x` and the `__sync_*` functions of an `__int128` were refused by name; an address space, the three pragmas
+above, `weakref` and `ifunc` were ignored without a word and are refused now, class `by-design`. The checker notes a pragma or
+an address space for its unit (`unsupported-key`) and the attribute in the name's entry (`:sym-attr`, kept over
+redeclarations); the builder refuses the unit, or the reference. An unused weakref or ifunc name is built. Still silent and no
+row of §14 (found by the same probes, not ruled): an undefined weak function's address isn't null, though an object's is; the
+`scalar_storage_order` and `hardbool` attributes; `__start_SEC` and `__stop_SEC`; an object put in `.init_array` by `section`;
+a `register` variable bound to `rsp`; a declaration's asm name; and `_Pragma`, which §9.2 gives a form and the reader drops, so
+`_Pragma ("pack (1)")` packs nothing.
+
+**A wide fabs and signbit are bit operations** (queue 840, after-tag 61). `__builtin_fabsl`, `fabsf128`, `fabsf64x` and the
+decimal `fabsd32`, `fabsd64`, `fabsd128`, `fabsd64x` of a long double (x87's 80 bits, `q80`), `_Float128` or decimal operand
+clear the operand's sign bit, and `__builtin_signbit` and `signbitl` of one read it, on every value as gcc's do (IEEE 754's
+`abs`): fabs of -0 is +0, of a NaN with its sign set that NaN with its sign clear, its payload kept; signbit of a negative NaN
+is 1. The builder holds the operand in a frame temporary (as before) and clears or reads the top bit of its sign byte there
+(q80's byte 9, binary128's and a decimal's last), on every path that reaches the inline lowering: run time, a static's
+initializer, eval and AOT alike. It was `x < 0 ? -x : x` and `x < 0 || (x == 0 && 1/x < 0)`, which kept -0's sign and a
+negative NaN's and read a negative NaN's as 0. test/c/run/fabsl-sign.c checks it. A choice, built as recommended, **not
+ruled**:
+
+> **Q840-D1. Where a wide fabs clears the sign.** (a) In the builder, a byte of the operand's frame temporary (`st` and `ld`
+> of `u8`, nodes every back end has); built. (b) A wide node of its own (`wabs`, crt's wide.ae and cf2g), its sign cleared in
+> the limbs. **Recommendation: (a)**: no new node for the back ends to keep in step, no cirun rebuild; the cost is a store
+> and a load of the operand, which held already paid.
 
 **Inline assembly** (GNU, `asm`): `(c/asm "template")` for a basic `asm`; extended `asm` is
 `(c/asm ^:volatile "template" :outputs [["=r" x]] :inputs [["r" y]] :clobbers ["memory"] :goto [:L])`,
@@ -1310,7 +1464,12 @@ The SysV x86-64 psABI's, which gcc follows (cc's `abi.go` holds the same tables 
   unit); `T : 0` ends the unit; an unnamed bit-field does not affect the struct's alignment; plain `int`
   bit-fields are signed. Measured: `struct { char a; int b : 3; char c; }` has size 4, `c` at 2.
 - A **flexible array member** adds no size beyond the alignment it imposes.
-- **Enumerated types**: with a fixed underlying type, that type; else gcc's choice from the values:
+- **Enumerated types**: with a fixed underlying type, that type; else gcc's choice from the values (values needing 65 to 128
+  bits: `unsigned __int128`, or `__int128` when one is negative, gcc 15.2's c-decl.cc finish_enum 10175-10205 with
+  c-common.cc's c_common_type_for_size; queue 826, after-tag 42, `test/c/run/enum-wide.c`: `enum { A = -1, B =
+  0x8000000000000000 }`, `long` in ci before, is `__int128`; an implicit value past a 64-bit predecessor's type is computed
+  in `__int128` or `unsigned __int128` of the predecessor's signedness, as build_enumerator does (10506-10530; refused
+  before); up to 64 bits):
   `unsigned int` when none is negative and all fit, `int` when some is negative and all fit, else
   `unsigned long` or `long` (measured: `enum { A0, A1 }` is `unsigned`, its constants `int`;
   `enum { X = 1, Y = 0x100000000 }` is `unsigned long`, C23's constants of the enumerated type).
@@ -1442,9 +1601,11 @@ CS3 (a): what the reader reads and the printer prints, but ci and cf2g refuse by
 | `__int128` beyond `+ - * / % << >> & \| ^ ~`, comparisons and conversions | the survey's CS3 (a): `__int128` arithmetic is in, its library (`printf` has none) and atomics out |
 | ~~`_Decimal32/64/128` arithmetic and conversions~~ | in since queue 522 (CR3 (a), the user's decision of 2026-11-22): BID in software (crt's WType Dec), musl's `printf` still prints none |
 | ~~`_Float16`, `_Float128`~~ `__bf16`, `_Float128x` arithmetic | `_Float16` and `_Float128` in since queue 522 (CR3 (a)): binary16 kept in a double, rounded once at loads, stores and conversions; binary128 in software (crt's WType Float), each operation rounded once; `_Float32x` is `double`, `_Float64x` `long double` (x87's extended, below) |
-| `__declspec`, address spaces (`__seg_fs`), `_Nonnull` | other targets' and other compilers' |
-| the `cleanup`, `constructor`, `destructor` attributes | run order outside `main`: deferred to C5's list (a class `deferred` if a corpus file needs one) |
-| `#pragma` other than §9.2's | the layer's only |
+| `__declspec`, address spaces (`__seg_fs`), `_Nonnull` | other targets' and other compilers'; a unit of an address space is refused by name since queue 870 (it read plain memory) |
+| ~~the `constructor`, `destructor` attributes~~ | in since queue 870 ("Constructors and destructors", above): ci ignored them without a word |
+| ~~the `cleanup` attribute~~ | in since queue 870 ("The cleanup attribute", above): ci ignored it without a word |
+| `#pragma` other than §9.2's | the layer's only; a unit of `#pragma weak`, `redefine_extname` or `scalar_storage_order` (but `default`), whose effects gcc's program depends on, is refused by name since queue 870 |
+| the `weakref` and `ifunc` attributes | another symbol's, or none's: a reference to the name is refused by name since queue 870 (a call faulted, "undefined function") |
 
 CS35 (decided 2026-10-28): `__int128` and `_BitInt` beyond 64 bits are in (as 64-bit limbs in `crt`);
 `long double` was in as `double` (§12.5), not as x87 extended arithmetic, its differences the class
@@ -1455,6 +1616,24 @@ ABI has it, musl read in the same configuration; x87's `fsqrt` and `fpatan` temp
 `<fenv.h>`'s flags and rounding directions are crt's (FFlags, RoundMode): raised and honoured by the software formats and
 the wide integer conversions; float and double arithmetic raises FE_INVALID for a NaN result of an invalid operation or a
 signaling operand, nothing else (no FE_INEXACT, FE_OVERFLOW, and round to nearest only, for the hardware formats).
+**A wide NaN keeps its sign and payload** (queue 854, after-tag 149 and 150). An operation of the software formats with a NaN
+operand gives that NaN, quieted (FE_INVALID when an operand is signaling): of two, long double takes x87's (Intel SDM vol. 1,
+Table 4-7: the larger significand, so a QNaN before an SNaN; equal ones the positive) and `_Float128` libgcc's soft-fp on x86
+(config/i386/sfp-machine.h's `_FP_CHOOSENAN`: the larger fraction, equal ones the first operand for `+` and `*`, the second
+for `-` and `/`); a subtraction keeps a NaN operand's sign. An invalid operation of no NaN operand gives the format's default
+NaN, negative in both: x87's indefinite and soft-fp's `_FP_NANSIGN_Q` 1 (`_Float128`'s was positive before). A NaN
+converted between the two keeps its sign and the top of its payload, quieted, as soft-fp's FP_TRUNC and FP_EXTEND (the
+fraction shifted by 49). test/c/run/wide-nan-prop.c, wide-nan-rules.c, f128-nan-to-ld.c and wide-nan-conv.c check them by
+bits.
+**An invalid operation's NaN has gcc -O0's sign at each stage, on every host** (queue 854, after-tag 126; the host's default
+NaN is negative on x86, positive on arm64, and both the checker's folds and crt's double arithmetic took it). The checker
+folds a NaN operand to itself, quieted, its sign and payload kept (fold-const.cc's const_binop); an operation of no NaN
+operand whose result is a NaN only in the initializer of an object of static storage, of a constexpr object or of a
+file-scope, static or constexpr compound literal (gcc's `in_init`, folding with `flag_trapping_math` off), there real.cc's
+canonical NaN: positive for `inf - inf`, the operands' signs' xor for `0 * inf`, `0 / 0` and `inf / inf`. Elsewhere it is
+not a constant (gcc -O0 computes it), and crt's double arithmetic gives x86's: a NaN operand quieted, the left one's
+first (SSE's first source), else the default NaN 0xfff8000000000000 (float 0xffc00000 by its rounding), as long double's
+and `_Float128`'s defaults above. test/c/run/nan-fold-sign.c checks both stages by bits.
 
 ## 15. Coverage
 

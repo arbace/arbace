@@ -2136,3 +2136,335 @@
       (is (re-find #"3:1: '#embed' not supported in traditional C" (first (get ts 3)))))
     (let [r (rd "trad2.c" "#if __has_embed(__FILE__ limit(6))\n#endif\n" [] :preprocess)]
       (is (= :ok (:status r)) "C23's __has_embed without -traditional-cpp"))))
+
+(deftest unknown-builtin-is-refused
+  ;; queue 854 (after-tag 151): a __builtin_ name ci has no implementation of is refused by name when the program is built,
+  ;; class builtin (SPEC §14), not called as an undefined function that cirun faults on at its first call; the sign builtins
+  ;; of the _FloatN and decimal types are built. Its fix round (F0, F2): refused at the link, and only when what counts
+  ;; calls it (a function of external linkage, an object, a static function those reach: no run gets to another) and the program defines no
+  ;; function of the name; a library builtin is musl's function (gcc -O0's call). Each case built by both links, the
+  ;; fragments' (run/nodes) and build-program-direct, with the same answer (CI_LINK_CHECK's rule).
+  (let [w (str (System/getProperty "user.dir") "/.tmp/ci-judge-test-builtin-unknown")
+        h (host/load-host "test/c/host")
+        refused (fn [f] (try (f) {:status :ok}
+                             (catch arbace.lang.ExceptionInfo x
+                               (if-let [c (:ci/refused (ex-data x))] {:status :refused :class c :message (.getMessage x)} (throw x)))))
+        ;; the program of the units NAME TEXT ... (a standard first when not gnu23), linked in their order
+        build (fn [& args]
+                (let [[std args] (if (odd? (count args)) [(first args) (rest args)] ["-std=gnu23" args])
+                      files (mapv vec (partition 2 args))
+                      us (do (put-files w (into {} files)) (mapv #(run/read-unit h [std] w (first %)) files))
+                      bad (first (remove #(= :ok (:status %)) us))]
+                  (or bad
+                      (let [a (run/nodes us)
+                            b (refused #((resolve 'arbace.c.build/build-program-direct) us))]
+                        (is (= (select-keys (if (= :ok (:status a)) {:status :ok} a) [:status :class :message]) b)
+                            (str (mapv first files) ": the two links differ"))
+                          (assoc a :files (mapv first files))))))
+        ;; 854's review F4: the record's reason ("CLASS: MESSAGE", run.ae) in the class missing-builtin, its caller's name too
+        classes (read-string (slurp "test/c/divergences.edn"))
+        klass (fn [r] (let [s (str (name (:status r)) " " (some-> (:class r) name) ": " (:message r))]
+                        (some (fn [c] (when (some #(re-find % s) (:match c)) (:id c))) classes)))
+        why (fn [r] (str (:files r) " " (:message r)))
+        refused-as (fn [r nm caller]
+                     (is (= [:refused :builtin] [(:status r) (:class r)]) (why r))
+                     (is (= (str caller ": the builtin " nm " (not implemented by ci)") (:message r)) (why r))
+                     (is (= :missing-builtin (klass r)) (why r)))]
+    (refused-as (build "a.c" "int main (void) { volatile int z = 0; if (z) return __builtin_frobnicate (1); return 0; }\n")
+                "__builtin_frobnicate" "main")
+    ;; a library builtin: musl's sinf, as gcc -O0 calls it (854's review F2: one of the 42 musl defines)
+    (let [r (build "b.c" "int main (void) { volatile float f = 1; return __builtin_sinf (f) > 2; }\n")]
+      (is (= :ok (:status r)) (why r)))
+    (let [r (build "c.c" (str "int main (void) { volatile float f = -1; volatile double d = -2; volatile _Float128 q = -1;"
+                              " volatile _Decimal64 e = -1.0DD; char b[4];\n"
+                              " __builtin_memcpy (b, \"abc\", 4);\n"
+                              " return __builtin_fabsf32 (f) + __builtin_fabsf64 (d) + __builtin_fabsf32x (d)"
+                              " + __builtin_signbitf128 (q) + __builtin_signbitd64 (e) + __builtin_popcountl (3)"
+                              " + (int) __builtin_copysignf128 (q, 1); }\n"))]
+      (is (= :ok (:status r)) (why r)))
+    ;; F0: a name the program defines is its function (test/rust/runtime/ci/builtins.c's __builtin_powi)
+    (let [r (build "d.c" (str "double __builtin_powi (double a, int b) { double r = 1; while (b-- > 0) r *= a; return r; }\n"
+                              "int main (void) { volatile int k = 3; return __builtin_powi (2.0, k) != 8.0; }\n"))]
+      (is (= :ok (:status r)) (why r)))
+    (let [r (build "d2.c" (str "double __builtin_frobnicate (double a) { return a; }\n"
+                               "static double s (double a) { return __builtin_frobnicate (a); }\n"
+                               "int main (void) { return s (1.0) != 1.0; }\n"))]
+      (is (= :ok (:status r)) (why r)))
+    ;; the small round's F2: a static function of the unit's own too, its key the unit's and the name's
+    (let [r (build "d3.c" (str "static inline int __builtin_frobnicate (int a) { return a + 1; }\n"
+                               "int main (void) { volatile int k = 1; return __builtin_frobnicate (k) != 2; }\n"))]
+      (is (= :ok (:status r)) (why r)))
+    ;; queue 870 (after-tag 202): printf_unlocked and fprintf_unlocked, aliases musl 1.2.6 does not define: refused by name, but
+    ;; a program's own (gcc.c-torture/execute/builtins/lib/printf.c's) is the call's function
+    (refused-as (build "pu.c" "int main (void) { return __builtin_printf_unlocked (\"x\"); }\n") "__builtin_printf_unlocked" "main")
+    (refused-as (build "pu2.c" "int main (void) { return __builtin_fprintf_unlocked (0, \"x\"); }\n") "__builtin_fprintf_unlocked" "main")
+    (let [r (build "pu3.c" (str "int printf_unlocked (const char *f, ...) { return f[0]; }\n"
+                                "int main (void) { return __builtin_printf_unlocked (\"x\") != 'x'; }\n"))]
+      (is (= :ok (:status r)) (why r)))
+    ;; F2: a call in a static function nobody references does not count: no run can get to it
+    (let [r (build "e.c" "static int unused (int x) { return __builtin_frobnicate (x); }\nint main (void) { return 0; }\n")]
+      (is (= :ok (:status r)) (why r)))
+    (let [r (build "e2.c" (str "static int u2 (int x) { return __builtin_frobnicate (x); }\n"
+                               "static int u1 (int x) { return u2 (x); }\nint main (void) { return 0; }\n"))]
+      (is (= :ok (:status r)) (why r)))
+    ;; ... but one a kept function calls, or an object's initializer takes the address of, is, by its own name
+    (refused-as (build "f.c" (str "static int u2 (int x) { return __builtin_frobnicate (x); }\n"
+                                  "static int u1 (int x) { return u2 (x); }\nint main (void) { volatile int z = 0; return z ? u1 (z) : 0; }\n"))
+                "__builtin_frobnicate" "u2")
+    (refused-as (build "g.c" (str "static int u (int x) { return __builtin_frobnicate (x); }\n"
+                                  "int (*p) (int) = u;\nint main (void) { return 0; }\n"))
+                "__builtin_frobnicate" "u")
+    (refused-as (build "g2.c" "int ext (int x) { return __builtin_frobnicate (x); }\nint main (void) { return 0; }\n")
+                "__builtin_frobnicate" "ext")
+    ;; the small round's F5: an alias's target, a static table's initializer, and the statics of two units told apart
+    (refused-as (build "m1.c" (str "static int u (int x) { return __builtin_frobnicate (x); }\n"
+                                   "int ext (int) __attribute__((alias (\"u\")));\nint main (void) { return 0; }\n"))
+                "__builtin_frobnicate" "u")
+    (refused-as (build "m2.c" (str "static int u (int x) { return __builtin_frobnicate (x); }\n"
+                                   "static int (*const t[]) (int) = { u };\nint main (void) { return 0; }\n"))
+                "__builtin_frobnicate" "u")
+    ;; a's s is unreached, b's the table's: both orders
+    (let [a ["n1.c" "static int s (int x) { return __builtin_frobnicate (x); }\nint main (void) { return 0; }\n"]
+          b ["n2.c" "static int s (int x) { return x; }\nint (*g[]) (int) = { s };\n"]]
+      (doseq [fs [(concat a b) (concat b a)] :let [r (apply build fs)]]
+        (is (= :ok (:status r)) (why r))))
+    ;; a's call of a builtin another unit defines: its function when external, refused when that one is static
+    (let [a ["o1.c" "static int s (int x) { return __builtin_frobnicate (x); }\nint main (void) { return s (1) != 2; }\n"]]
+      (let [r (apply build (concat a ["o2.c" "int __builtin_frobnicate (int x) { return x + 1; }\n"]))]
+        (is (= :ok (:status r)) (why r)))
+      (refused-as (apply build (concat a ["o3.c" (str "static int __builtin_frobnicate (int x) { return x + 1; }\n"
+                                                      "int q (void) { return __builtin_frobnicate (1); }\n")]))
+                  "__builtin_frobnicate" "s"))
+    ;; the small round's F3: an inline definition gcc emits no body of (C23 6.7.5; gnu_inline's extern inline; gnu89's) is
+    ;; none of the program's until something calls it, as a static function ...
+    (doseq [[std nm text] [["-std=gnu23" "j1.c" "inline int f (int x) { return __builtin_frobnicate (x); }\n"]
+                           ["-std=gnu23" "j2.c" "inline int f (int);\ninline int f (int x) { return __builtin_frobnicate (x); }\n"]
+                           ["-std=gnu23" "j3.c" "extern __inline int __attribute__((__gnu_inline__, __always_inline__)) f (int x) { return __builtin_frobnicate (x); }\n"]
+                           ["-std=gnu23" "j4.c" "int f (int);\nextern inline __attribute__((gnu_inline)) int f (int x) { return __builtin_frobnicate (x); }\n"]
+                           ["-std=gnu89" "j5.c" "extern inline int f (int x) { return __builtin_frobnicate (x); }\nint f (int);\n"]]
+            :let [r (build std nm (str text "int main (void) { return 0; }\n"))]]
+      (is (= :ok (:status r)) (why r)))
+    (refused-as (build "j6.c" (str "inline int f (int x) { return __builtin_frobnicate (x); }\n"
+                                   "int main (void) { volatile int z = 0; return z ? f (1) : 0; }\n"))
+                "__builtin_frobnicate" "f")
+    ;; ... and one it does emit is a function of external linkage
+    (doseq [[std nm text] [["-std=gnu23" "k1.c" "extern inline int f (int x) { return __builtin_frobnicate (x); }\n"]
+                           ["-std=gnu23" "k2.c" "inline int f (int x) { return __builtin_frobnicate (x); }\nextern int f (int);\n"]
+                           ["-std=gnu23" "k3.c" "int f (int);\ninline int f (int x) { return __builtin_frobnicate (x); }\n"]
+                           ["-std=gnu23" "k4.c" "inline __attribute__((gnu_inline)) int f (int x) { return __builtin_frobnicate (x); }\n"]
+                           ["-std=gnu89" "k5.c" "inline int f (int x) { return __builtin_frobnicate (x); }\n"]
+                           ["-std=gnu89" "k6.c" "extern inline int f (int);\nint f (int x) { return __builtin_frobnicate (x); }\n"]]]
+      (refused-as (build std nm (str text "int main (void) { return 0; }\n")) "__builtin_frobnicate" "f"))
+    ;; 854's review r4: the _chk family is refused too (musl has no __memcpy_chk)
+    (refused-as (build "h.c" (str "int main (void) { char a[4], b[4] = \"abc\"; volatile int z = 0;"
+                                  " if (z) __builtin___memcpy_chk (a, b, 4, 4); return 0; }\n"))
+                "__builtin___memcpy_chk" "main")
+    ;; the small round's F9: musl's functions gcc has no builtin of (builtins.def) are no library builtins
+    (doseq [[nm call] [["__builtin_dprintf" "__builtin_dprintf (1, \"x\")"] ["__builtin_vdprintf" "__builtin_vdprintf (1, \"x\", 0)"]
+                       ["__builtin_reallocarray" "__builtin_reallocarray (0, 1, 1)"] ["__builtin_strcasestr" "__builtin_strcasestr (\"a\", \"a\")"]]]
+      (refused-as (build "l.c" (str "int main (void) { volatile int z = 0; if (z) (void) " call "; return 0; }\n")) nm "main"))
+    ;; the first by name when several are
+    (refused-as (build "i.c" (str "int z (int x) { return __builtin_zeta (x); }\n"
+                                  "int main (void) { return __builtin_alpha (1); }\n"))
+                "__builtin_alpha" "main")))
+
+(deftest cdtor-arrays-over-units
+  ;; queue 870 (after-tag 201): the .init_array and .fini_array ci's link makes of several units' constructors and destructors:
+  ;; by priority, then the units in link order, then gcc -O0's order in the unit (gcc 15.2, varasm.cc:8877, final.cc:4290;
+  ;; ld's SORT_BY_INIT_PRIORITY). The order in one unit is run by test/c/run/ctor-dtor-order.c. Both links, as above.
+  (let [w (str (System/getProperty "user.dir") "/.tmp/ci-judge-test-cdtors")
+        h (host/load-host "test/c/host")
+        b #(deref (ns-resolve 'arbace.c.build %))
+        build (fn [& files]
+                (put-files w (apply hash-map files))
+                (let [us (mapv #(run/read-unit h ["-std=gnu23"] w %) (take-nth 2 files))
+                      _ (is (every? #(= :ok (:status %)) us) (pr-str (map :message us)))
+                      ;; as linked with musl, whose start code runs the arrays
+                      a ((b 'link-text) (mapv (b 'unit-fragment) us) :libc-start true)]
+                  (is (= a ((b 'program-text) ((b 'build-program-direct) us :libc-start true))) "the two links differ")
+                  a))
+        ;; the functions an array holds, [name id] each, nil when the program has no such array
+        array (fn [^String text start]
+                (let [cs (map read-string (str/split-lines text))
+                      ix (some (fn [c] (when (and (= 'static (first c)) (= start (last c))) (second c))) cs)
+                      nm (into {} (for [c cs :when (= 'fn (first c))] [(second c) (nth c 2)]))]
+                  (when ix
+                    (vec (for [c cs :when (= 'init (first c))
+                               [st _ [ad g _ _] [fa id]] (filter #(and (seq? %) (= 'st (first %)) (seq? (nth % 2)) (seq? (nth % 3 nil))) (tree-seq coll? seq c))
+                               :when (and (= 'adds ad) (= (list 'g ix) g) (= 'fa fa))]
+                           [(nm id) id])))))
+        names #(map first %)
+        text (build "a.c" (str "__attribute__ ((constructor)) static void s (void) { }\n"
+                               "__attribute__ ((constructor (300), destructor (300))) void a3 (void) { }\n"
+                               "__attribute__ ((constructor (200))) void a2 (void) { }\n"
+                               "__attribute__ ((weak, constructor (250))) void w (void) { }\n"
+                               "__attribute__ ((destructor)) static void e (void) { }\n"
+                               "int main (void) { return 0; }\n")
+                    "b.c" (str "__attribute__ ((constructor)) static void s (void) { }\n"
+                               "__attribute__ ((constructor (200))) void b2 (void) { }\n"
+                               "__attribute__ ((constructor (101))) void b1 (void) { }\n"
+                               "__attribute__ ((constructor (251))) void w (void) { }\n"
+                               "__attribute__ ((destructor (300))) void b3 (void) { }\n"
+                               "void a2 (void);\n"))
+        in (array text "__init_array_start")
+        fin (array text "__fini_array_start")]
+    ;; w twice: each unit's entry names the symbol, b.c's strong definition
+    (is (= ["b1" "a2" "b2" "w" "w" "a3" "s" "s"] (names in)))
+    (is (= 1 (count (set (filter #(= "w" (first %)) in)))))
+    ;; two units' static functions of one name are two
+    (is (= 2 (count (set (filter #(= "s" (first %)) in)))))
+    (is (= ["a3" "b3" "e"] (names fin)))
+    ;; a program of none has no array: musl's bounds stay undefined, at address 0
+    (is (nil? (array (build "c.c" "int main (void) { return 0; }\n") "__fini_array_start")))
+    ;; what a constructor calls counts (queue 854's unimplemented-builtin), static though it is and referred to by nothing
+    (put-files w {"d.c" "__attribute__ ((constructor)) static void c (void) { __builtin_frobnicate (); }\nint main (void) { return 0; }\n"})
+    (let [us [(run/read-unit h ["-std=gnu23"] w "d.c")]
+          msg (fn [f] (try (f) nil (catch arbace.lang.ExceptionInfo x [(:ci/refused (ex-data x)) (.getMessage x)])))
+          want [:builtin "c: the builtin __builtin_frobnicate (not implemented by ci)"]]
+      (is (= want (msg #((b 'link-text) (mapv (b 'unit-fragment) us) :libc-start true))))
+      (is (= want (msg #((b 'build-program-direct) us :libc-start true))))
+      ;; without musl's start code nothing would run the arrays: refused by name
+      (is (= [:no-libc "the constructor c without musl's start code"] ((juxt :class :message) (run/nodes us)))))))
+
+(deftest nested-constructors
+  ;; queue 870's correction: a nested function's constructor attribute, test/c/run/ctor-nested.c's cases by gcc 15.2's runs; here what
+  ;; a run can't hold: the references gcc's link refuses, and the order and the parents (doc/c/SPEC.md). Both links each time.
+  (let [w (str (System/getProperty "user.dir") "/.tmp/ci-judge-test-nested")
+        h (host/load-host "test/c/host")
+        b #(deref (ns-resolve 'arbace.c.build %))
+        go (fn [text]
+             (put-files w {"n.c" (str text "\n")})
+             (let [us [(run/read-unit h ["-std=gnu23"] w "n.c")]
+                   _ (is (= :ok (:status (us 0))) (str text " " (:message (us 0))))
+                   try* (fn [f] (try (f) (catch arbace.lang.ExceptionInfo x [(:ci/refused (ex-data x)) (.getMessage x)])))
+                   x (try* #((b 'link-text) (mapv (b 'unit-fragment) us) :libc-start true))
+                   y (try* #((b 'program-text) ((b 'build-program-direct) us :libc-start true)))]
+               (is (= x y) (str text ": the two links differ"))
+               x))
+        ;; the names of the functions .init_array holds
+        ctors (fn [text]
+                (let [cs (map read-string (str/split-lines (go text)))
+                      ix (some (fn [c] (when (and (= 'static (first c)) (= "__init_array_start" (last c))) (second c))) cs)
+                      nm (into {} (for [c cs :when (= 'fn (first c))] [(second c) (nth c 2)]))]
+                  (vec (for [c cs :when (and ix (= 'init (first c)))
+                             [_ _ [ad g _ _] [fa id]] (filter #(and (seq? %) (= 'st (first %)) (seq? (nth % 2)) (seq? (nth % 3 nil))) (tree-seq coll? seq c))
+                             :when (and (= 'adds ad) (= (list 'g ix) g) (= 'fa fa))]
+                         (nm id)))))
+        main " int main (void) { return 0; }"
+        lost (fn [r] (and (= :by-design (first r)) (str/starts-with? (second r) (str "main: f: a reference to a nested function whose constructor"))))]
+    ;; the link gcc's fails: nest-prio-called.c, then its like by the same source
+    (doseq [t ["int main (void) { __attribute__ ((constructor (200))) void f (void) { } f (); return 0; }"
+               "int main (void) { __attribute__ ((destructor (200))) void f (void) { } f (); return 0; }"
+               "int main (void) { auto void f (void) __attribute__ ((constructor (200))); f (); void f (void) { } return 0; }"
+               "int main (void) { __attribute__ ((constructor (200))) void f (void) { } void (*volatile p) (void) = f; return 0; }"
+               "int main (void) { __attribute__ ((constructor, section (\".text.x\"))) void f (void) { } f (); return 0; }"]]
+      (is (lost (go t)) (str t " " (pr-str (go t)))))
+    ;; uncalled it is no constructor, and nothing of it is emitted
+    (is (= [] (ctors "int main (void) { __attribute__ ((constructor (200))) void f (void) { } return 0; }")))
+    ;; a later declaration's priority is the default's, and a call is then as any
+    (is (= ["main$f$0"] (ctors "int main (void) { auto void f (void); __attribute__ ((constructor (200))) void f (void) { } f (); return 0; }")))
+    ;; the declaration and the definition apart, a statement between them
+    (is (= ["main$f$0"] (ctors "int main (void) { auto void f (void) __attribute__ ((constructor)); f (); void f (void) { } return 0; }")))
+    ;; before its parent, after what is defined before it; in a nested one's nested function too
+    (is (= ["a" "p$f$0" "p" "z"]
+           (ctors (str "#define C __attribute__ ((constructor))\nC static void a (void) { }\n"
+                       "C static void p (void) { C void f (void) { } }\nC static void z (void) { }\n" main))))
+    (is (= ["main$g$0$f$1"] (ctors "int main (void) { void g (void) { __attribute__ ((constructor)) void f (void) { } } return 0; }")))
+    ;; a static inline parent: emitted when something emitted names it
+    (let [p "static inline void h (void) { __attribute__ ((constructor)) void f (void) { } }\n"]
+      (is (= [] (ctors (str p main))))
+      (is (= [] (ctors (str p "static inline void i (void) { h (); }" main))))
+      (is (= ["h$f$0"] (ctors (str p "static void i (void) { h (); }" main))))
+      (is (= ["h$f$0"] (ctors (str p "static void (*q) (void) = h;" main)))))
+    ;; two nested functions of one name, and a file-scope namesake: each its own
+    (is (= ["a$f$0" "b$f$0"]
+           (ctors (str "static void f (void) { }\nstatic void a (void) { __attribute__ ((constructor)) void f (void) { } }\n"
+                       "static void b (void) { __attribute__ ((constructor)) void f (void) { } }\n" main))))
+    ;; what a nested constructor calls counts, as any constructor's
+    (is (= :builtin (first (go "int main (void) { __attribute__ ((constructor)) void f (void) { __builtin_frobnicate (); } return 0; }"))))))
+
+(deftest cleanup-diagnostics
+  ;; queue 870: gcc 15.2's gcc.dg/cleanup-1.c, each declaration alone: its errors (c-family/c-attribs.cc:5950, c/c-decl.cc:6127; the
+  ;; call is checked as one written there, so an incompatible pointer (its f6, f9) goes unreported as it does in any call of
+  ;; ci's), and where the attribute is ignored
+  (let [w (str (System/getProperty "user.dir") "/.tmp/ci-judge-test-cleanup")
+        h (host/load-host "test/c/host")
+        pre (str "#define C(x) __attribute__ ((cleanup (x)))\n"
+                 "static int f1 (void *x) { return 0; }\nstatic void f3 (void) { }\nstatic void f5 (int *x) { }\nstatic void f6 (double *x) { }\n"
+                 "static void f7 (const int *x) { }\nstatic void f8 (const int *x, int y) { }\nstatic void f9 (int x) { }\n")
+        go (fn [text] (put-files w {"t.c" (str pre text "\n")}) (let [u (run/read-unit h ["-std=gnu23"] w "t.c")] [(:status u) (str (:message u))]))
+        in (fn [d] (go (str "int main (void) { " d " return 0; }")))]
+    (doseq [d ["int o C (f1);" "int o C (f5);" "int o C (f7);" "static int o C (f6);" "static int o C (undef);"
+               "typedef int o C (f5);" "int o; struct { int o C (f6); } s;"]]
+      (is (= :ok (first (in d))) (str d " " (in d))))
+    (is (= :ok (first (go "int o C (undef);\nint t (int p C (undef)) { return p; }\nint main (void) { return 0; }"))))
+    (doseq [[d msg] [["int o C (f3);" "too many arguments"] ["int o C (f8);" "too few arguments"]
+                     ["int o C (undef);" "cleanup argument not a function"] ["int p = 0, o C (p);" "cleanup argument not a function"]
+                     ["int o C (\"f1\");" "cleanup argument not an identifier"] ["int o C ((f1));" "cleanup argument not an identifier"]
+                     ["int f1 = 0, o C (f1);" "cleanup argument not a function"]
+                     ["int o __attribute__ ((cleanup));" "wrong number of arguments"]]
+            :let [[st m] (in d)]]
+      (is (not= :ok st) d)
+      (is (str/includes? m msg) (str d ": " m)))))
+
+(deftest cleanup-before-a-jump-out-of-a-statement-expression
+  ;; queue 870: the handlers' calls come before the jump, the innermost first, when a statement expression's return, break or goto
+  ;; leaves their scopes: read from the nodes, because ci's eval drops such a jump until queue 680's fix is merged
+  (let [w (str (System/getProperty "user.dir") "/.tmp/ci-judge-test-cleanup")
+        h (host/load-host "test/c/host")
+        _ (put-files w {"j.c" (str "#define V(n) char n __attribute__ ((cleanup (h_##n))) = 0\n"
+                                   "void h_a (char *p) { }\nvoid h_b (char *p) { }\nvoid h_c (char *p) { }\n"
+                                   "int ret (int n) { V (a); int r = n + ({ V (b); if (n) return n + 4; 1; }); return r; }\n"
+                                   "int brk (int n) { V (a); for (;;) { V (b); int w = ({ V (c); if (n) break; 1; }); n += w; } return n; }\n"
+                                   "int go (int n) { V (a); { V (b); int w = ({ V (c); if (n) goto l; 1; }); n += w; } l: return n; }\n"
+                                   "int main (void) { return ret (0) + brk (1) + go (1); }\n")})
+        a (run/nodes [(run/read-unit h ["-std=gnu23"] w "j.c")])
+        cs (map read-string (str/split-lines (:text a)))
+        nm (into {} (for [c cs :when (= 'fn (first c))] [(second c) (nth c 2)]))
+        ;; a function's handler calls and jumps, in the text's order
+        trace (fn [f] (vec (for [c cs :when (and (= 'code (first c)) (= f (nm (second c))))
+                                 x (tree-seq coll? seq (last c))
+                                 :let [t (when (seq? x) (case (first x)
+                                                          fnref (when (str/starts-with? (str (nm (second x))) "h_") (subs (nm (second x)) 2))
+                                                          jmp (if (= 2 (second x)) 'break 'goto)
+                                                          ret 'ret
+                                                          nil))]
+                                 :when t]
+                             t)))]
+    (is (= :ok (:status a)) (:message a))
+    ;; the last ret of each is the function's end, never reached
+    (is (= '["b" "a" ret "b" "a" ret] (vec (take 6 (trace "ret")))))
+    (is (= '["c" "b" break "c" "b" "a" ret] (vec (take 7 (trace "brk")))))
+    (is (= '["c" "b" goto "c" "b" "a" ret] (vec (take 7 (trace "go")))))))
+
+(deftest section-14-refused-by-name
+  ;; queue 870: what SPEC §14 leaves out of eval and AOT and gcc gives an effect is refused by name (class by-design), by both links
+  ;; alike: each of these was built without a word before, some faulting later. Not when nothing refers to the symbol
+  (let [w (str (System/getProperty "user.dir") "/.tmp/ci-judge-test-s14")
+        h (host/load-host "test/c/host")
+        b #(deref (ns-resolve 'arbace.c.build %))
+        link (fn [text]
+               (put-files w {"t.c" text})
+               (let [u (run/read-unit h ["-std=gnu23"] w "t.c")
+                     msg (fn [f] (try (f) :ok (catch arbace.lang.ExceptionInfo x [(:ci/refused (ex-data x)) (.getMessage x)])))
+                     l (msg #((b 'link-text) [((b 'unit-fragment) u)] :libc-start true))]
+                 (is (= :ok (:status u)) (:message u))
+                 (is (= l (msg #((b 'build-program-direct) [u] :libc-start true))) text)
+                 l))
+        s14 (fn [what] [:by-design (str what " (SPEC §14)")])]
+    (doseq [[text what]
+            [["int y (void) { return 7; } static int w (void) __attribute__ ((weakref (\"y\"))); int main (void) { return w (); }" "main: w: the attribute weakref"]
+             ["int y (void) { return 7; } static int w (void) __attribute__ ((weakref, alias (\"y\"))); int main (void) { return w (); }" "main: w: the attribute weakref"]
+             ["extern int w (void) __attribute__ ((__weakref__)); int main (void) { return w ? 1 : 0; }" "main: w: the attribute weakref"]
+             ["int y; extern int w __attribute__ ((weakref, alias (\"y\"))); int main (void) { return w; }" "main: w: the attribute weakref"]
+             ["static int w (void) __attribute__ ((weakref (\"y\"))); static int w (void); int main (void) { return w ? 1 : 0; }" "main: w: the attribute weakref"]
+             ["static int s (void) { return 7; } static void *r (void) { return s; }\nint w (void) __attribute__ ((ifunc (\"r\"))); int main (void) { return w (); }" "main: w: the attribute ifunc"]
+             ["#pragma weak w\nextern int w (void); int main (void) { return w ? 1 : 0; }" "#pragma weak"]
+             ["#pragma redefine_extname w y\nextern int w (void); int main (void) { return 0; }" "#pragma redefine_extname"]
+             ["#pragma scalar_storage_order big-endian\nstruct s { int i; }; int main (void) { return 0; }" "#pragma scalar_storage_order"]
+             ["int main (void) { int __seg_fs *p = 0; return *p; }" "the address space __seg_fs"]
+             ["int main (void) { return *(int __seg_gs *) 40; }" "the address space __seg_gs"]]]
+      (is (= (s14 what) (link text)) text))
+    (doseq [text ["static int w (void) __attribute__ ((weakref (\"y\"))); int main (void) { return 0; }"
+                  "#pragma scalar_storage_order default\n#pragma pack (1)\n#pragma STDC FENV_ACCESS ON\nint main (void) { return 0; }"]]
+      (is (string? ((b 'link-text) [((b 'unit-fragment) (do (put-files w {"t.c" text}) (run/read-unit h ["-std=gnu23"] w "t.c")))] :libc-start true)) text))))

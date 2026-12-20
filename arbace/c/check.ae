@@ -543,6 +543,15 @@
 
 (declare ex const-int check-type parse-type)
 
+(def unsupported-key
+  "The key of a check's :results that holds the first construct of the unit that gcc gives an effect ci doesn't implement and no node
+  of a function shows (a pragma, an address space): the builder refuses the unit by this name (queue 870, SPEC §14)."
+  :arbace.c.check/unsupported)
+
+(defn- unsupported! [what]
+  (when-let [^IdentityHashMap rs (cx :results)]
+    (when-not (.containsKey rs unsupported-key) (.put rs unsupported-key what))))
+
 (def ^:private std-no-arg-attrs #{"maybe_unused" "noreturn" "_Noreturn" "reproducible" "unsequenced" "fallthrough"})
 (def ^:private std-string-attrs #{"deprecated" "nodiscard"})
 
@@ -652,6 +661,66 @@
   "A type made by GNU's mode attribute, marked (its uses are cc's gap :cc-attr-mode too)."
   [t]
   (assoc t :attr-mode true))
+
+(def cdtors-key
+  "The key of a check's :results under which check-unit leaves the unit's constructors and destructors: [[NAME {:ctor PRIORITY
+  :dtor PRIORITY}] ...], the functions the unit defines, in the order gcc -O0 emits them (note-fn-decl!). A nested function's is
+  [NFN {...} PARENT]: its entries' :nfn and the file-scope function around it. Under the :nfn of a nested one gcc emits nothing
+  of, :lost." :arbace.c.check/cdtors)
+
+(declare ex int-type?)
+
+(defn- cdtor-priority
+  "The priority a constructor or destructor attribute gives (gcc 15.2's get_priority, c-family/c-attribs.cc:2217): 65535, the
+  default, without an argument or with an invalid one, whose error this gives. A bare identifier is invalid, an enumeration
+  constant too: gcc's parser keeps an attribute's first identifier as a name, (E) in parentheses is the constant."
+  [^String n args am]
+  (if (empty? args)
+    65535
+    (let [a (first args)
+          r (when-not (and (symbol? a) (not (:c/paren (meta a))))
+              (binding [*cx* (assoc *cx* :annotating (atom false))] (ex a)))
+          v (:v r)]
+      (if (and r (integer? v) (int-type? (unq (:t r))) (<= 0 v 65535))
+        (long v)
+        (do (err! (str n " priorities must be integers from 0 to 65535 inclusive")) 65535)))))
+
+(defn- note-fn-decl!
+  "A function declared (queue 870): its constructor and destructor attributes as gcc 15.2 keeps them over its declarations. The
+  flags are merged (c-decl.cc:2901); a priority counts from the first declaration alone, which makes the function's symbol
+  table node: one a redeclaration gives goes with the redeclaration's own node (duplicate_decls, c-decl.cc:3199), so the
+  priority is the default's. :node is the node's place in gcc -O0's output (cgraphunit.cc's output_in_order, by the node's
+  order): made by the first declaration when it gives a priority other than the default (tree.cc's decl_init_priority_insert),
+  by any that names a section (set_decl_section_name), else by the definition (note-fn-def!). n is a file-scope function's
+  name or a nested function's :nfn, and gcc takes a nested one's attributes too: they are applied before its declaration has its
+  context, so handle_constructor_attribute's test for one (c-attribs.cc:2285) passes. But a nested function whose node a
+  declaration makes is never on its parent's list (maybe_record_nested_function, tree-nested.cc:129, finds no context; the
+  definition's get_create, c-decl.cc:11547, then makes none), and gcc emits nothing of it: :lost."
+  [n m]
+  (when-let [tab (cx :fn-attrs)]
+    (let [as (apply attrs-of m [:c/attrs :c/after-attrs :c/list-attrs :c/decl-end-attrs :c/end-attrs :c/gnu-attrs :c/def-attrs :c/decl-attrs])
+          prio (fn [nm] (when-let [[_ args _ _ _ am] (last (filter #(= nm (first %)) as))] (cdtor-priority nm args am)))
+          c (prio "constructor") d (prio "destructor")
+          {:keys [i fns]} @tab
+          old (get fns n)
+          own (fn [p] (boolean (and p (not= p 65535))))]
+      (swap! tab assoc :i (inc (long i)) :fns
+             (assoc fns n {:def (:def old)
+                           :ctor (if old (or (:ctor old) (when c 65535)) c)
+                           :dtor (if old (or (:dtor old) (when d 65535)) d)
+                           :top (:top @tab)
+                           :lost (and (not (string? n))
+                                      (or (:lost old) (some #(= "section" (first %)) as) (and (nil? old) (or (own c) (own d)))))
+                           :node (or (:node old)
+                                     (when (or (some #(= "section" (first %)) as) (and (nil? old) (or (own c) (own d)))) i))})))))
+
+(defn- note-fn-def!
+  "A function's definition ended (gcc's finish_function): its node made when no declaration made it (note-fn-decl!), so a
+  nested function's is before its parent's."
+  [n]
+  (when-let [tab (cx :fn-attrs)]
+    (swap! tab (fn [{:keys [i fns] :as t}]
+                 (assoc t :i (inc (long i)) :fns (update fns n #(assoc % :def true :node (or (:node %) i))))))))
 
 (defn- vectorize
   "A type whose attributes in `m` hold GNU's vector_size(N): the vector type of N bytes (read and checked,
@@ -882,6 +951,12 @@
   initializer list's elements), or nil."
   nil)
 
+(def ^:dynamic *in-init*
+  "Queue 854 (after-tag 126): whether the initializer of an object of static storage duration, of a constexpr object or of a
+  file-scope, static or constexpr compound literal is being checked: gcc's in_init (c-parser.cc's start_init, c-fold.cc),
+  where it folds with flag_trapping_math off (fold-const.cc's START_FOLD_INIT), so an invalid operation's NaN too."
+  false)
+
 (def ^:dynamic *underspec*
   "c-tails: the name of the underspecified object (C23 auto, constexpr) whose initializer is being checked: c-typeck.cc's
   \"underspecified 'X' referenced in its initializer\" for a use of it there, whatever an outer scope declares."
@@ -1084,7 +1159,8 @@
         const (qual (parse-type a) :const)
         volatile (qual (parse-type a) :volatile)
         restrict (qual (parse-type a) :restrict)
-        (_Nonnull __seg_gs __seg_fs) (parse-type a)
+        _Nonnull (parse-type a)
+        (__seg_gs __seg_fs) (do (unsupported! (str "the address space " h)) (parse-type a))
         atomic (qual (parse-type a) :atomic)
         array (cond
                 (do (type-pos-attrs! (:c/attrs (meta f)) :array) false) nil
@@ -1316,13 +1392,20 @@
           t)))))
 
 (defn- enum-type-of
-  "gcc's compatible type of an enumerated type from its values (§12.3)."
+  "gcc's compatible type of an enumerated type from its values (§12.3). Wider than int: gcc 15.2's c-decl.cc finish_enum
+  (10143) takes the precision the least and greatest values need, signed when the least is negative (10175-10176, tree.cc's
+  tree_int_cst_min_precision, 6634), and c-common.cc's c_common_type_for_size (2343) for it (10205): long or unsigned long
+  up to 64 bits, __int128 or unsigned __int128 up to 128 (its widest literal type; past 128 bits, where no type holds both
+  signs, the signed one), the enumeration's underlying type that type again by its precision (10233-10234). Queue 826
+  (after-tag 42): `enum { A = -1, B = 0x8000000000000000 }` was long."
   [vals]
   (let [neg (some neg? vals)
         fits (fn [lo hi] (every? #(and (<= (compare lo %) 0) (<= (compare % hi) 0)) vals))]
     (cond
       (and (not neg) (fits 0 4294967295)) t-uint
       (fits -2147483648 2147483647) t-int
+      (and (not neg) (not (fits 0 18446744073709551615))) {:k :uint128}
+      (and neg (not (fits -9223372036854775808 9223372036854775807))) {:k :int128}
       (not neg) t-ulong
       :else t-long)))
 
@@ -1427,9 +1510,16 @@
                            (or (nil? v) (<= -2147483648 v 2147483647)) t-int
                            vf (let [et (unq (:t rv))] (if (int-type? et) (promote et) (enum-type-of [v])))
                            :else (let [[bits signed] (int-bits pt)]
-                                   ;; the previous constant plus one overflowing a 64-bit (or wider) type (gcc: an error)
-                                   (when (and (>= (long bits) 64) (not= (wrap v pt) v)) (err! "overflow in enumeration values"))
-                                   (cond (= (wrap v pt) v) pt signed t-long :else t-ulong)))]
+                                   ;; the previous constant plus one past its type: gcc's build_enumerator (c-decl.cc
+                                   ;; 10506-10530) takes long or unsigned long, else the widest literal type of the same
+                                   ;; signedness (__int128, queue 826's review, p5b); past 128 bits an error (10402)
+                                   (cond (= (wrap v pt) v) pt
+                                         (< (long bits) 64) (if signed t-long t-ulong)
+                                         ;; a type wider than intmax_t: gcc's pedwarn (10437-10456; c23-enum-2)
+                                         (< (long bits) 128) (do (pedwarn! (str "enumerator value outside the range of '"
+                                                                                (if signed "intmax_t" "uintmax_t") "'"))
+                                                                 (if signed {:k :int128} {:k :uint128}))
+                                         :else (do (err! "overflow in enumeration values") pt))))]
               (ann! (str "n " nm " " (if (some? v) v "?")))
               ;; a constant a repeated definition repeats is the same declaration (C23 6.7.3.3)
               (when-not (and redef (not nested-under) (not (.get r :nested-seen)) (let [oc (.get redef :consts)] (and (contains? oc nm) (= (get oc nm) v))))
@@ -1648,10 +1738,33 @@
         bit-xor (wrap (.xor a b) t)
         nil))))
 
-(defn- float-op [op a b]
+(defn- nan-quiet
+  "The double NaN x with its quiet bit set (its sign and payload kept)."
+  [x]
+  (Double/longBitsToDouble (bit-or (Double/doubleToRawLongBits (double x)) 0x0008000000000000)))
+
+(defn- float-op
+  "A floating operator's value of the constants a and b, as gcc 15.2's fold has it, never the host's NaN (queue 854, after-tag
+  126; the host's default NaN is negative on x86, positive on arm64): a NaN operand is the value, quieted, its sign and payload
+  kept, a's before b's (fold-const.cc's const_binop returns it before real_arithmetic; a - NaN keeps the NaN's sign); an
+  invalid operation of no NaN operand is folded only in a static initializer (*in-init*: const_binop declines under
+  flag_trapping_math, gcc -O0 computes it at run time, crt's x86 default NaN), there real.cc's canonical NaN: positive for
+  inf - inf (do_add), the operands' signs' xor for 0 * inf, 0 / 0 and inf / inf (do_multiply, do_divide); nil, not a
+  constant, elsewhere."
+  [op a b]
   (when (and (number? a) (number? b))
     (let [a (double a) b (double b)]
-      (case op + (+ a b) - (- a b) * (* a b) / (/ a b) nil))))
+      (cond
+        (Double/isNaN a) (when (#{'+ '- '* '/} op) (nan-quiet a))
+        (Double/isNaN b) (when (#{'+ '- '* '/} op) (nan-quiet b))
+        :else
+        (let [r (case op + (+ a b) - (- a b) * (* a b) / (/ a b) nil)]
+          (cond
+            (not (and r (Double/isNaN r))) r
+            *in-init* (let [neg (and (#{'* '/} op)
+                                     (not= (neg? (Double/doubleToRawLongBits a)) (neg? (Double/doubleToRawLongBits b))))]
+                        (Double/longBitsToDouble (if neg (unchecked-long 0xfff8000000000000) 0x7ff8000000000000)))
+            :else nil))))))
 
 (defn- cmp-val [op a b]
   (when (and (number? a) (number? b))
@@ -1940,7 +2053,10 @@
    "__builtin_islessgreater" t-int "__builtin_va_start" t-void "__builtin_va_end" t-void "__builtin_va_copy" t-void "__builtin_c23_va_start" t-void
    "__builtin_prefetch" t-void "__builtin_assume_aligned" (ptr t-void) "__builtin_strlen" t-ulong "__builtin_huge_valf" t-float
    ;; queue 522c: gcc's untyped calls (arbace.c.build's apply blocks)
-   "__builtin_apply_args" (ptr t-void) "__builtin_apply" (ptr t-void)})
+   "__builtin_apply_args" (ptr t-void) "__builtin_apply" (ptr t-void)
+   ;; queue 854's fix round: builtins gcc's __has_builtin answers 1 for (c/target/has.tsv), arbace.c.build builds them
+   "__builtin_extract_return_addr" (ptr t-void) "__builtin_frob_return_addr" (ptr t-void) "__builtin_ia32_pause" t-void
+   "__builtin_return" t-void "__builtin_LINE" t-int})
 
 (def ^:private floatn-builtin-types
   ;; queue 522: gcc's _FloatN and _FloatNx builtins of an infinity or a NaN (cc's Builtin declares none), at their type
@@ -1964,6 +2080,14 @@
     (into {}
           (for [[names shape] [[["log2" "exp2" "trunc" "round" "rint" "nearbyint" "cbrt" "expm1" "log1p" "logb"] :f-f]
                                [["fmin" "fmax" "hypot" "fdim" "remainder"] :ff-f]
+                               ;; queue 854's fix round (F2): the library builtins arbace.c.build's builtin-aliases calls
+                               ;; musl's function of (builtins.def's acosh, atanh, exp10, nextafter, remquo, sincos)
+                               [["acosh" "atanh" "exp10"] :f-f]
+                               [["nextafter"] :ff-f]
+                               [["remquo"] :ffp-f]
+                               [["sincos"] :fpp-v]
+                               [["cexp" "csqrt"] :z-z]
+                               [["cpow"] :zz-z]
                                [["fma"] :fff-f]
                                [["ilogb"] :f-int]
                                [["lround" "lrint"] :f-long]
@@ -1978,8 +2102,58 @@
              (let [[ret ps] (case shape
                               :f-f [ft [ft]] :ff-f [ft [ft ft]] :fff-f [ft [ft ft ft]] :f-int [t-int [ft]]
                               :f-long [t-long [ft]] :f-llong [t-llong [ft]] :fi-f [ft [ft t-int]]
+                              :ffp-f [ft [ft ft (ptr t-int)]] :fpp-v [t-void [ft (ptr ft) (ptr ft)]]
+                              :zz-z [{:k :complex :of ft} [{:k :complex :of ft} {:k :complex :of ft}]]
                               :z-z [{:k :complex :of ft} [{:k :complex :of ft}]] :z-f [ft [{:k :complex :of ft}]])]
                {:k :fn :ret ret :params ps :variadic false :proto true})]))))
+
+(def ^:private sign-builtin-fns
+  "Queue 854 (after-tag 151): gcc's sign builtins of the _FloatN and decimal types (builtins.def) cc's Builtin does not declare,
+  with their prototypes: an undeclared builtin's int result and unconverted arguments made __builtin_fabsf32 (-1.5f) an int
+  call of a function ci did not have."
+  (let [f (fn [ret ps] {:k :fn :ret ret :params ps :variadic false :proto true})
+        q {:k :float128}]
+    {"__builtin_copysignf128" (f q [q q]) "__builtin_signbitf128" (f t-int [q])
+     "__builtin_signbitd32" (f t-int [{:k :dec32}]) "__builtin_signbitd64" (f t-int [{:k :dec64}])
+     "__builtin_signbitd128" (f t-int [{:k :dec128}])
+     "__builtin_fabsf32" (f {:k :float32} [{:k :float32}]) "__builtin_fabsf64" (f {:k :float64} [{:k :float64}])
+     "__builtin_fabsf32x" (f {:k :float32x} [{:k :float32x}])
+     ;; its fix round (F3): the wide and decimal fabs, the operand converted to the builtin's type (builtins.def's fabsf128,
+     ;; fabsf64x, fabsd32, fabsd64, fabsd128, fabsd64x)
+     "__builtin_fabsf128" (f q [q]) "__builtin_fabsf64x" (f {:k :float64x} [{:k :float64x}])
+     "__builtin_fabsd32" (f {:k :dec32} [{:k :dec32}]) "__builtin_fabsd64" (f {:k :dec64} [{:k :dec64}])
+     "__builtin_fabsd128" (f {:k :dec128} [{:k :dec128}]) "__builtin_fabsd64x" (f {:k :dec64x} [{:k :dec64x}])
+     ;; its small round (F4): _Exit's argument converted to int (builtins.def's BT_FN_VOID_INT); without the prototype a
+     ;; double went to the register no _Exit reads
+     "__builtin__Exit" (f t-void [t-int])
+     ;; queue 854's fix round (F2): a library builtin's prototype the parser's prelude lacks (builtins.def's stpncpy), musl's
+     ;; function called (arbace.c.build's builtin-aliases)
+     "__builtin_stpncpy" (f (ptr t-char) [(ptr t-char) (ptr (assoc t-char :q #{:const})) t-ulong])}))
+
+(def ^:private lib-builtin-fns
+  "Queue 870 (after-tag 202): the prototypes of the library builtins arbace.c.build's builtin-aliases calls that neither the
+  parser's prelude nor the maps above declare, so that the result has its type and the arguments are converted (an undeclared
+  builtin's int result made __builtin_strnlen (b, 9) - 7 > 0 false for a shorter string and *__builtin_index (b, 'c') an error; a
+  double argument went to a register no _exit reads). gcc 15.2's builtins.def and builtin-types.def; a FILE * is void * as in the
+  prelude's. atoi, atol, strtol, aligned_alloc's order and posix_memalign's are musl 1.2.6's headers'."
+  (let [f (fn [ret ps] {:k :fn :ret ret :params ps :variadic false :proto true})
+        v (fn [ret ps] (assoc (f ret ps) :variadic true))
+        s (ptr t-char) cs (ptr (assoc t-char :q #{:const}))
+        p (ptr t-void) cp (ptr (assoc t-void :q #{:const}))
+        n t-ulong i t-int l t-long]
+    (into {}
+          (for [[nm t] {"_exit" (f t-void [i])
+                        "fwrite" (f n [cp n n p]) "imaxabs" (f l [l])
+                        "index" (f s [cs i]) "rindex" (f s [cs i]) "mempcpy" (f p [p cp n]) "memmove" (f p [p cp n])
+                        "stpcpy" (f s [s cs]) "strdup" (f s [cs]) "strndup" (f s [cs n]) "strnlen" (f n [cs n])
+                        "strcasecmp" (f i [cs cs]) "strncasecmp" (f i [cs cs n])
+                        "bcmp" (f i [cp cp n]) "bcopy" (f t-void [cp p n]) "bzero" (f t-void [p n])
+                        "ffs" (f i [i]) "ffsl" (f i [l]) "ffsll" (f i [t-llong]) "toascii" (f i [i])
+                        "atoi" (f i [cs]) "atol" (f l [cs]) "strtol" (f l [cs (ptr s) i])
+                        "aligned_alloc" (f p [n n]) "posix_memalign" (f i [(ptr p) n n])
+                        "putchar_unlocked" (f i [i]) "fputs_unlocked" (f i [cs p])
+                        "printf_unlocked" (v i [cs]) "fprintf_unlocked" (v i [p cs])}]
+            [(str "__builtin_" nm) t]))))
 
 (defn- call
   "A call's result: the callee's result, its arguments checked."
@@ -1995,7 +2169,8 @@
              (cond
                (or (str/starts-with? fname "__builtin_") (str/starts-with? fname "__sync_") (str/starts-with? fname "__atomic_"))
                (do (feat! :cc-undeclared-builtin)
-                   (res (or (math-builtin-fns fname) {:k :fn :ret (get builtin-types fname (get floatn-builtin-types fname t-int)) :params [] :proto false}) :builtin fname))
+                   (res (or (math-builtin-fns fname) (sign-builtin-fns fname) (lib-builtin-fns fname)
+                           {:k :fn :ret (get builtin-types fname (get floatn-builtin-types fname t-int)) :params [] :proto false}) :builtin fname))
                :else (do (when (c99?) (err! (str "implicit declaration of function '" fname "'")))
                          (res (:t (implicit-fn! fname)))))
              (if bk (res (:t bk)) (ex f)))
@@ -2523,7 +2698,9 @@
                                one (when (and (= 1 (count els)) (not (keyword? (first els)))
                                               (not (and (seq? (first els)) ('#{init at c/embed} (first (first els))))))
                                      (first els))
-                               r1 (binding [*auto-init* (if cx? true *auto-init*) *init-results* (or rs *init-results*)]
+                               ;; queue 854: c-parser.cc's start_init of a compound literal (global_bindings_p (), static or constexpr)
+                               r1 (binding [*auto-init* (if cx? true *auto-init*) *init-results* (or rs *init-results*)
+                                            *in-init* (boolean (or (file-scope?) (:static (meta f)) cx?))]
                                     (if one (check-init one) (do (check-init (apply list 'init els)) nil)))
                                _ (when rs (when (and one r1) (.put rs one r1)) (constexpr-walk! t (apply list 'init els) rs))]
                            (when (vla? t) (err! "compound literal has variable size"))
@@ -2703,9 +2880,19 @@
         ;; DECL_P case; align-3: a function declared aligned(256), defined without it)
         dal (max (long (or (:dalign prev*) 0)) (long (or (:c/declared-align m) 0))
                  (long (reduce max 0 (keep #(when (= "aligned" (first %)) (aligned-value (second %))) (apply attrs-of m all-attr-keys)))))
-        e {:kind kind :t t :linkage lk :v (when (and (:constexpr m) (some? init)) (:v init)) :m m :feats (cx :feats)
-           :id (Object.) :file-scope (file-scope?) :name n :dalign (when (pos? dal) dal)}]
+        ;; an attribute ci doesn't implement that makes the name another symbol's or none's: a reference is refused (queue 870)
+        sym-attr (or (:sym-attr prev*) (some #(#{"weakref" "ifunc"} (first %)) (apply attrs-of m all-attr-keys)))
+        ;; a nested function's own key, the same over its declarations (note-fn-decl!): an `auto` declaration may be in a scope
+        ;; around this one, a let its block's reader made, so one of the name still undefined is this one's
+        nfn (when (and fn? (not param) (or (:c/nested m) (and (:auto m) (not (file-scope?)))))
+              (or (:nfn prev)
+                  (when-let [k (let [p (lookup n)] (when (:auto (:m p)) (:nfn p)))]
+                    (when-not (:def (get (:fns (some-> (cx :fn-attrs) deref)) k)) k))
+                  (Object.)))
+        e {:kind kind :t t :linkage lk :v (when (and (:constexpr m) (some? init)) (:v init)) :m m :feats (cx :feats) :sym-attr sym-attr
+           :id (Object.) :file-scope (file-scope?) :name n :dalign (when (pos? dal) dal) :nfn nfn}]
     (attr-args! m)
+    (when (and fn? (not param)) (note-fn-decl! (or nfn n) m))
     (when (and fn? (not param) (or (not (:inline m)) (:extern m)) (or (file-scope?) (:extern m)))
       (.add ^HashSet (cx :fn-extdef) n))
     (when (and fn? (not param) (= :i lk) (file-scope?) (not (.containsKey ^HashMap (cx :fn-decl-at) n)))
@@ -2961,7 +3148,48 @@
       (when (some #(not (contains? gs %)) ls)
         (binding [*line* ln] (err! "jump into scope of identifier with variably modified type"))))))
 
+(def cleanups-key
+  "The key of a check's :results that is true when a declaration of the unit has a cleanup handler (cleanup!)."
+  :arbace.c.check/cleanups)
+
+(defn- cleanup!
+  "Queue 870: an automatic variable's cleanup attribute, gcc 15.2's handle_cleanup_attribute (c-family/c-attribs.cc:5940) and
+  finish_decl (c/c-decl.cc:6127): the handler, a function in scope here named without parentheses, called with the variable's
+  address when its scope is left. The call is checked as written here, after the initializer, and its form kept in the declarator's
+  record (:cleanup) for the builder. gcc ignores the attribute (a warning) on a file-scope or static variable; of several the
+  last applied is the handler (decl_attributes puts each in front, lookup_attribute takes the first), the declarator's before
+  the specifiers'."
+  [nm ^String n m]
+  (when-not (or (file-scope?) (:static m) (:thread_local m))
+    (when-let [[_ args _ _ _ am] (last (filter #(= "cleanup" (first %))
+                                               (attrs-of m :c/attrs :c/after-attrs :c/list-attrs :c/decl-end-attrs :c/end-attrs :c/gnu-attrs :c/def-attrs :c/decl-attrs)))]
+      (let [a (first args)
+            named (and (= 1 (count args)) (or (symbol? a) (and (seq? a) (= 'c/id (first a)))) (not (:c/paren (meta a))))
+            h (when named (lookup (ident a)))
+            ^IdentityHashMap rs (cx :results)]
+        (cond
+          (not= 1 (count args)) (err! "wrong number of arguments specified for 'cleanup' attribute")
+          (not named) (err! "cleanup argument not an identifier")
+          (not= :fn (:kind h)) (err! "cleanup argument not a function")
+          :else
+          (let [at {:line (or (:line m) *line*)}
+                id (fn [s] (with-meta (if (re-matches #"[A-Za-z_]\w*" s) (symbol s) (list 'c/id s)) at))
+                call (with-meta (list (id (ident a)) (with-meta (list 'addr (id n)) at)) at)]
+            (binding [*cx* (assoc *cx* :annotating (atom false))] (ex call))
+            (when rs
+              (.put rs cleanups-key true)
+              (record! nm (assoc (.get rs nm) :cleanup call)))))))))
+
+(declare check-var*)
+
 (defn- check-var
+  "(c/var name init?), its cleanup handler after its initializer."
+  [f]
+  (let [e (check-var* f) nm (second f)]
+    (cleanup! nm (ident nm) (meta nm))
+    e))
+
+(defn- check-var*
   "(c/var name init?)."
   [f]
   (let [[_ nm & more] f
@@ -3034,7 +3262,9 @@
         (when has-init
           (let [rs (when (:constexpr m) (IdentityHashMap.))
                 r (binding [*auto-init* (if (:constexpr m) true *auto-init*) *underspec* (if (:constexpr m) n *underspec*)
-                            *init-results* (or rs *init-results*)]
+                            *init-results* (or rs *init-results*)
+                            ;; queue 854: c-parser.cc's start_init (TREE_STATIC (d) || constexpr): gcc's in_init
+                            *in-init* (boolean (or (file-scope?) (:static m) (:constexpr m)))]
                     (if (and (seq? init) (= 'init (first init))) (do (check-init init (let [ut (unq t)]
                                                                                         (when (and (= :array (:k ut)) (let [k (:k (unq (:of ut)))] (or (int-type? (unq (:of ut))) (#{:float :double :ptr :nullptr} k))))
                                                                                           (unq (:of ut))))) nil) (ex init)))
@@ -3100,11 +3330,14 @@
         ret (fn-result (parse-type (or (:tag (meta ps)) 'int)) m)
         ;; c-tails: c-parser.cc, constexpr declares no function (a definition's `{` is no initializer)
         _ (when (:constexpr m) (err! "'constexpr' requires an initialized data declaration"))
-        inline-ext (volatile! nil)]
+        inline-ext (volatile! nil)
+        node-key (volatile! nil)]
     (with-scope ;; the parameters' scope (the body's block shares it)
       (let [[named ft] (params-of ps ret)]
         (pop-scope!) ;; the function itself is declared in the enclosing scope
-        (let [fe (record! nm (declare-object! n ft m :fn nil false))]
+        (let [_ (when-let [tab (and (file-scope?) (cx :fn-attrs))] (swap! tab assoc :top n))
+              fe (record! nm (declare-object! n ft (if (file-scope?) m (assoc m :c/nested true)) :fn nil false))]
+          (vreset! node-key (or (:nfn fe) n))
           (when (file-scope?) (.add ^HashSet (cx :fn-defined) n))
           (push-scope!)
           (vreset! inline-ext (when (and (:inline m) (= :x (:linkage fe)) (c99?) (not (#{:gnu89} (cx :std)))) n)))
@@ -3131,7 +3364,8 @@
           (binding [*cx* (assoc *cx* :fn-name n :fn-ret (:ret ft) :fn-inline-ext @inline-ext :labels labels :gotos gotos)
                     *vm-scope* #{}]
             (check-block-items body)
-            (check-jumps! labels gotos)))))))
+            (check-jumps! labels gotos)))))
+    (note-fn-def! @node-key)))
 
 (defn- check-declare [f]
   (let [[_ nm ps] f
@@ -3359,9 +3593,11 @@
 ;; Units
 
 (defn- pragma-pack!
-  "#pragma pack's state from a c/pragma form's text."
+  "#pragma pack's state from a c/pragma form's text; a pragma with an effect ci doesn't implement noted (unsupported!)."
   [f]
   (let [t (str/join " " (map str (rest f)))]
+    (when-let [[_ p] (re-find #"^\s*(?:#\s*pragma\s+)?(weak|redefine_extname|scalar_storage_order(?!\s+default))\b" t)]
+      (unsupported! (str "#pragma " p)))
     (when (re-find #"\bpack\b" t)
       (let [n (some-> (re-find #"pack\s*\(\s*(?:push\s*,\s*)?(\d+)" t) second Long/parseLong)]
         (cond
@@ -3452,7 +3688,7 @@
 (defn- new-cx [std opts]
   {:std std :scopes (ArrayList.) :errors (ArrayList.) :annot nil :annotating (atom false)
    :done-units (HashSet.) :defs (IdentityHashMap.) :inline-statics (ArrayList.) :fn-extdef (HashSet.)
-   :used-fns (HashSet.) :fn-defined (HashSet.) :fn-decl-at (HashMap.) :units {} :pack-state (atom {}) :ldouble-size (:ldouble-size opts 16)
+   :fn-attrs (when (:results opts) (atom {:i 0 :fns {}})) :used-fns (HashSet.) :fn-defined (HashSet.) :fn-decl-at (HashMap.) :units {} :pack-state (atom {}) :ldouble-size (:ldouble-size opts 16)
    :unsigned-char (:unsigned-char opts) :pedantic (:pedantic opts) :ext-lines (:ext-lines opts) :sys-dirs (:sys-dirs opts) :base (:base opts)
    :permissive (:permissive opts) :no-implicit-int (:no-implicit-int opts) :no-c2y-compat (:no-c2y-compat opts) :no-c23-compat (:no-c23-compat opts) :exec-charset (:exec-charset opts)})
 
@@ -3462,7 +3698,7 @@
   items when `annotate`)."
   [rd std builtins & {:keys [annotate ldouble-size unsigned-char results pedantic ext-lines sys-dirs base notes no-c2y-compat no-c23-compat exec-charset permissive no-implicit-int compile]}]
   (let [c (assoc (new-cx std {:ldouble-size (or ldouble-size 16) :unsigned-char unsigned-char :pedantic pedantic :ext-lines ext-lines :sys-dirs sys-dirs :base base
-                                      :permissive permissive :no-implicit-int no-implicit-int :no-c2y-compat no-c2y-compat :no-c23-compat no-c23-compat :exec-charset exec-charset})
+                                      :permissive permissive :no-implicit-int no-implicit-int :no-c2y-compat no-c2y-compat :no-c23-compat no-c23-compat :exec-charset exec-charset :results results})
                  :units (into {} (for [[k u] (:units rd)] [(str k) u]))
                  :results (when results (IdentityHashMap.)))
         items (ArrayList.)]
@@ -3494,5 +3730,13 @@
       ;; the lexical pedantic notes (arbace.repr.c.pedantic), errors under -pedantic-errors
       (doseq [[ln msg always] notes]
         (when (or always (not (contains? (or ext-lines #{}) ln))) (.add ^ArrayList (cx :errors) (str ln ": " msg))))
+      (when results
+        (let [cs (filter (fn [[_ {:keys [def ctor dtor]}]] (and def (or ctor dtor))) (:fns @(cx :fn-attrs)))
+              {lost true cs false} (group-by #(boolean (:lost (second %))) cs)]
+          (doseq [[n] lost] (.put ^IdentityHashMap (cx :results) n :lost))
+          (when (seq cs)
+            (.put ^IdentityHashMap (cx :results) cdtors-key
+                  (vec (for [[n x] (sort-by #(:node (second %)) cs)]
+                         (cond-> [n (select-keys x [:ctor :dtor])] (not (string? n)) (conj (:top x)))))))))
       (cond-> {:errors (vec (cx :errors)) :items (vec items)}
         results (assoc :results (cx :results))))))

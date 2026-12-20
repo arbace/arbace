@@ -176,9 +176,24 @@
 ;; top-level function being built (an atom: name -> {:key :name :depth :g}), and their code commands (an ArrayList)
 (def ^:dynamic *outer* [])
 (def ^:dynamic *nested* nil)
+;; the nested functions registered, bound by nested-cdtors: an ArrayList of [:nfn KEY NAME]
+(def ^:dynamic *nested-log* nil)
 (def ^:dynamic *nested-out* nil)
 
 (defn- emit! [cmd] (.add ^ArrayList (:out *p*) cmd))
+
+;; queue 854's fix round (F0, F2): build-program-direct's candidate being built, its references (an ArrayList of [:f KEY] and
+;; [:b NAME]) as a fragment's item records them ([:f L], [:b NAME]), so that both links find the same unimplemented builtins
+(def ^:dynamic *direct-refs* nil)
+
+(defn- builtin-ref!
+  "A call of the __builtin_ name nm no builder path implements, recorded in the item (or the direct build's candidate) that
+  makes it: the link refuses it by name when the program can reach the call and defines no function of that name
+  (unimplemented-builtin)."
+  [^String nm]
+  (if (:frag *p*)
+    (item-ref! [:b nm] [:b nm])
+    (when *direct-refs* (.add ^ArrayList *direct-refs* [:b nm]))))
 
 (defn fn-id
   "The function of the key (a name, or [unit name] for a static one): its id, declared when new."
@@ -189,6 +204,7 @@
       (item-ref! [:f l] [:f l])
       (symbol (str "?f" l)))
   (let [^HashMap fs (:fns *p*)]
+    (when *direct-refs* (.add ^ArrayList *direct-refs* [:f key]))
     (or (.get fs key)
         (let [id (.size ^ArrayList (:fn-names *p*))]
           (.add ^ArrayList (:fn-names *p*) nm)
@@ -655,6 +671,14 @@
                   (refuse :complex "the operator " op " on complex operands"))]
     (cmake ot {:k :w :t ft :n re} {:k :w :t ft :n im} (vec (concat pa pb sets)))))
 
+(defn- unread?
+  "Is the expression e, its value discarded, an object's name a nested function doesn't read (as gcc emits nothing for it)? One of
+  an enclosing function's, read, would go through the static chain, which a constructor's call doesn't set (queue 870's
+  correction, gcc's run of a nested constructor with `(void) v`)."
+  [e]
+  (and (seq *outer*) (or (symbol? e) (and (seq? e) (= 'c/id (first e))))
+       (let [t (:t (ex-res e))] (and t (not-any? #{:volatile :atomic} (chk/quals t))))))
+
 (defn- effect
   "A node as an effect."
   [{:keys [k n]}]
@@ -750,10 +774,26 @@
     (try [n (obj-align e t)] (catch Exception x [nil nil (str (.getName (class x)) ": " (.getMessage x))]))))
 
 (defn- nested-of
-  "The nested function an entry names (CS321 (a)), or nil."
+  "The nested function an entry names (CS321 (a)), or nil. A reference to one gcc emits nothing of (arbace.c.check's :lost) is
+  refused: gcc's object calls an undefined symbol, and the link fails."
   [e]
   (when (and *nested* e (= :fn (:kind e)) (false? (:file-scope e)))
-    (get @*nested* (:name e))))
+    (let [nf (get @*nested* (:name e))]
+      (when (:lost nf)
+        (refuse :by-design (:name e) ": a reference to a nested function whose constructor or destructor attribute gives a priority"
+                " (gcc emits no body of it, and its link fails)"))
+      nf)))
+
+(defn- sym-attr!
+  "Refuses a reference to a name a weakref or ifunc attribute makes another symbol's (queue 870): ci would call nothing."
+  [e]
+  (when-let [a (:sym-attr e)] (refuse :by-design (:name e) ": the attribute " a " (SPEC §14)")))
+
+(defn- unsupported!
+  "Refuses a unit of a construct the checker noted (arbace.c.check's unsupported-key)."
+  [u]
+  (when-let [what (when-let [^IdentityHashMap m (:results u)] (.get m chk/unsupported-key))]
+    (refuse :by-design what " (SPEC §14)")))
 
 (defn- fn-ref [e]
   (if-let [nf (nested-of e)]
@@ -1130,7 +1170,7 @@
                     :mem {:mode :mem :a (mem-loc-addr loc) :t t}
                     :static {:mode :mem :a (list 'g (:idx loc)) :t t}
                     :vla {:mode :mem :a (list 'il (:slot loc)) :t t})
-              (#{:x :i} (:linkage e)) {:mode :mem :a (list 'g (global-obj-idx e)) :t t}
+              (#{:x :i} (:linkage e)) (do (sym-attr! e) {:mode :mem :a (list 'g (global-obj-idx e)) :t t})
               :else (or (when (seq *outer*) (outer-place e t))
                         (refuse :checker "a local outside its function: " nm))))))
       (seq? f)
@@ -1557,7 +1597,7 @@
         (some? (:v r)) (if (and e (= :obj (:kind e)) (not (:constexpr (:m e))))
                          (place-load (place f))
                          {:k (kind (:t r)) :t (:t r) :n (const-node (:v r) (:t r) (or (:ld r) (:dec r)))})
-        (and e (= :fn (:kind e))) (let [x {:k :i :t (chk/ptr (:t r)) :n (list 'fa (fn-ref e))}]
+        (and e (= :fn (:kind e))) (let [x {:k :i :t (chk/ptr (:t r)) :n (list 'fa (do (sym-attr! e) (fn-ref e)))}]
                                     (if-let [nf (nested-of e)] (seq-node [(chain-store nf)] x) x))
         (and (nil? e) (:builtin r)) (refuse :builtin "the builtin " (:builtin r) " as a value")
         :else (let [pl (place f)
@@ -1609,7 +1649,7 @@
                        ra (res-of a)]
                    (cond
                      (and (or (symbol? a) (and (seq? a) (= 'c/id (first a)))) (= :fn (:kind (:entry ra))))
-                     (let [x {:k :i :t t :n (list 'fa (fn-ref (:entry ra)))}]
+                     (let [x {:k :i :t t :n (list 'fa (do (sym-attr! (:entry ra)) (fn-ref (:entry ra))))}]
                        (if-let [nf (nested-of (:entry ra))] (seq-node [(chain-store nf)] x) x))
                      (and (seq? a) (= 'arbace.core/deref (first a))) (assoc (ex-as (second a) :i) :t t)
                      :else (let [pl (if (and (seq? a) (= '-> (first a))) (arrow-place a) (place a))]
@@ -1656,6 +1696,7 @@
                        [es rt] (if (and *f* (vm? t)) (elab tf t false) [[] nil])
                        _ (when-let [^IdentityHashMap m (and rt (:rtts @*f*))] (.put m f rt))
                        x (ex e)
+                       x (if (and (= :void (:k (unq t))) (unread? e)) {:k :v :t chk/t-void :n '(nop)} x)
                        y (if (= :array (:k (unq (:t x)))) (conv (assoc x :k :i :t (chk/decay (unq (:t x)))) t) (conv x t))]
                    (seq-node (mapv second es) y))
             (sizeof sizeof-type alignof alignof-type offsetof types-compatible? classify-type has-attribute?)
@@ -1781,7 +1822,26 @@
     "fmaf" "fmal" "ilogbf" "ilogbl" "lroundf" "lroundl" "lrintf" "lrintl" "llroundf" "llroundl" "llrintf" "llrintl"
     "scalbnf" "scalbnl"
     ;; h-c-run: the complex functions' float and long double spellings (20020411-1's __builtin_conjf)
-    "conjf" "conjl" "crealf" "creall" "cimagf" "cimagl" "cabsf" "cabsl" "cproj" "cprojf" "cprojl" "carg" "cargf" "cargl"})
+    "conjf" "conjl" "crealf" "creall" "cimagf" "cimagl" "cabsf" "cabsl" "cproj" "cprojf" "cprojl" "carg" "cargf" "cargl"
+    ;; queue 854's fix round (F0, F2): every library builtin a prototype declares (repr/c's parser prelude, arbace.c.check's
+    ;; math-builtin-fns and sign-builtin-fns) whose function musl 1.2.6 defines, the library's call as gcc -O0 makes it:
+    ;; arbace.cpp.lower's f and l math names (floorl, sinf, frexpl, ldexpl, powl, ...), the 42 musl-defined names of 854's
+    ;; review (p/refused-musl.txt) but siglongjmp (no prototype) and dprintf, vdprintf, reallocarray and strcasestr (no builtins of
+    ;; gcc 15.2's: builtins.def has none of them; refused since the small round, F9)
+    "acosf" "acosl" "asinf" "asinl" "atanf" "atanl" "atan2f" "ceill" "floorl" "cosf" "cosl" "sinf" "sinl" "tanf" "tanl"
+    "coshf" "coshl" "sinhf" "sinhl" "tanhf" "tanhl" "expf" "expl" "logf" "logl" "log10f" "log10l" "powl" "frexpf" "frexpl"
+    "ldexpf" "ldexpl" "modff" "modfl" "acosh" "acoshf" "acoshl" "atanh" "atanhf" "atanhl" "exp10" "exp10f" "exp10l"
+    "nextafter" "nextafterf" "nextafterl" "remquo" "remquof" "remquol" "sincos" "sincosf" "sincosl" "cexp" "cexpf" "cexpl"
+    "cpow" "cpowf" "cpowl" "csqrt" "csqrtf" "csqrtl" "stpncpy" "isblank" "iscntrl" "isgraph" "ispunct" "putc"
+    "scanf" "fscanf" "sscanf" "vscanf" "vfscanf" "vsscanf"
+    ;; and gcc's __has_builtin answers 1 for __builtin__Exit (c/target/has.tsv)
+    "_Exit"})
+
+(def ^:private builtin-unlocked
+  ;; queue 870 (after-tag 202): the two of builtin-aliases no function of musl 1.2.6 is (gcc's printf_unlocked and fprintf_unlocked,
+  ;; builtins.def:894 and 883, are the program's own where gcc's tests use them, gcc.c-torture/execute/builtins/lib/printf.c): a
+  ;; call of one the program does not define is refused by name (unimplemented-builtin), gcc's undefined reference at the link
+  #{"printf_unlocked" "fprintf_unlocked"})
 
 (def ^:private builtin-natives
   ;; builtins whose meaning is the machine's: natives of tools' natives table (go/arbace/ci/builtins.ae)
@@ -1795,6 +1855,32 @@
     ;; queue 126: the float and long double spellings (pr39228.c), the natives of their generic forms
     "__builtin_isinff" "__builtin_isinfl" "__builtin_isnanf" "__builtin_isnanl" "__builtin_finite"
     "__builtin_finitef" "__builtin_finitel"})
+
+(def ^:private builtin-renames
+  ;; queue 854 (after-tag 151): gcc's _FloatN spellings of a library function (builtins.def's fabsf32, fabsf64, fabsf32x), the
+  ;; library's function of the type on x86-64 (_Float32 float, _Float64 and _Float32x double)
+  {"fabsf32" "fabsf" "fabsf64" "fabs" "fabsf32x" "fabs"})
+
+(def ^:private builtin-machine
+  ;; queue 854: the builtins go/arbace/ci's natives table holds that no set above names (__builtin_setjmp a statement of its
+  ;; function, setjmp-names below)
+  #{"__builtin_setjmp" "__builtin_longjmp"})
+
+(defn builtin-lib
+  "The library function a call of the __builtin_ name `nm` is (the name less __builtin_, or builtin-renames'), for the link's
+  musl closure (arbace.c.runtime)."
+  [^String nm]
+  (let [l (subs nm 10)] (get builtin-renames l l)))
+
+(def ^:private wide-sign-builtins
+  ;; queue 854 (after-tag 151): gcc's sign builtins of one _Float128 or decimal type (builtins.def), inline as signbit and fabs
+  ;; are since queue 840: the operand converted to the builtin's type
+  {"__builtin_signbitf128" {:k :float128} "__builtin_copysignf128" {:k :float128}
+   "__builtin_signbitd32" {:k :dec32} "__builtin_signbitd64" {:k :dec64} "__builtin_signbitd128" {:k :dec128}
+   ;; its fix round (F3): fabs of a _Float128, _Float64x or decimal type, the operand converted to it as gcc does (840's
+   ;; inline fabs took only an operand already of a wide type)
+   "__builtin_fabsf128" {:k :float128} "__builtin_fabsf64x" {:k :float64x} "__builtin_fabsd32" {:k :dec32}
+   "__builtin_fabsd64" {:k :dec64} "__builtin_fabsd128" {:k :dec128} "__builtin_fabsd64x" {:k :dec64x}})
 
 (defn- callee-type [r]
   (let [t (unq (:t r))]
@@ -1916,7 +2002,7 @@
 ;; (f, args, size) loads each of f's parameters from the same places and calls f, its result stored in a block laid out as gcc's
 ;; apply_result (rax at 0, xmm0 at 16), whose address it gives. The program holds no instruction, so no machine runs it: the
 ;; registers are the psABI's mapping of ci's arguments (doc/c/SPEC.md §14). Not built: aggregate, wide, long double and _Float16
-;; parameters or results, a variadic or unprototyped callee or caller, __builtin_return.
+;; parameters or results, a variadic or unprototyped callee or caller (__builtin_return since queue 854's fix round: builtin-return).
 
 (def ^:private apply-int-offs [40 32 16 24 176 184])
 
@@ -1986,10 +2072,53 @@
                  :f (list 'ef (list 'fst (fty rt) (list 'fp (+ res 16)) (list 'fcall callee argns)))))]
     (seq-node (vec (concat fes bes [call])) {:k :i :t t :n (list 'fp res)})))
 
+(defn- builtin-return?
+  "Whether the statement s is a call of __builtin_return (one argument)."
+  [s]
+  (and (seq? s) (= 2 (count s))
+       (= "__builtin_return" (let [h (first s)] (cond (symbol? h) (name h) (and (seq? h) (= 'c/id (first h))) (second h))))))
+
+(defn- builtin-return
+  "__builtin_return (result) as a statement (queue 854's fix round: gcc's __has_builtin answers 1): the function returns the
+  value __builtin_apply's result block holds (builtin-apply's layout: an INTEGER result at 0, an SSE one at 16), of the
+  function's own return type; nothing for a void function."
+  [a]
+  (let [rt (:fn-ret @*f*)
+        bx (ex-as a :i)]
+    (if (= :v (kind rt))
+      (list 'do [(list 'x (effect bx)) '(ret)])
+      (let [c (apply-class rt "__builtin_return's result")
+            v (place-load {:mode :mem :a (apply-at (:n bx) (if (= :i c) 0 16)) :t rt})]
+        (if (= :i c) (list 'ret (list 'reti (:n v))) (list 'ret (list 'retf (:n v))))))))
+
+(defn- held-sign-byte
+  "The operand node x held in a frame temporary (held): [effects node sign-byte-address], the sign the top bit of its last
+  byte as the value is laid out (q80's byte 9, binary128's and a decimal's top byte; queue 840)."
+  [x]
+  (let [[es x] (held x)
+        n (:n x)
+        ;; 840's review: held's :w result is (wld W TMP); a change of its shape fails here by name, not by a wrong address
+        _ (when-not (and (seq? n) (= 'wld (first n)) (= 3 (count n)))
+            (throw (ex-info (str "the wide builtins: held's :w result is not (wld W TMP): " (pr-str n)) {})))]
+    [es n (list 'adds (nth n 2) (list 'i (case (second n) "q80" 9 "d32" 3 "d64" 7 15)) 1)]))
+
 (defn- builtin-call
   "A call of a builtin by name, or nil when it is an ordinary call."
   [^String nm args r]
   (let [t (:t r)]
+    (if-let [wt (and (= (count args) (if (= nm "__builtin_copysignf128") 2 1)) (wide-sign-builtins nm))]
+      ;; queue 854 (after-tag 151): signbitf128, signbitd32/64/128 read the sign bit, copysignf128 sets x's from y's
+      (let [[es n sb] (held-sign-byte (conv (ex (first args)) wt))]
+        (cond
+          (str/starts-with? nm "__builtin_fabs")
+          {:k :w :t wt :n (list 'wseq (conj (vec es) (list 'ei (list 'st "u8" sb (list 'bin "and" "u8" (list 'ld "u8" sb) (list 'i 0x7f))))) n)}
+          (= nm "__builtin_copysignf128")
+          (let [[es2 _ sb2] (held-sign-byte (conv (ex (second args)) wt))]
+            {:k :w :t wt :n (list 'wseq (conj (vec (concat es es2))
+                                              (list 'ei (list 'st "u8" sb (list 'bin "or" "u8" (list 'bin "and" "u8" (list 'ld "u8" sb) (list 'i 0x7f))
+                                                                                (list 'bin "and" "u8" (list 'ld "u8" sb2) (list 'i 0x80))))))
+                                  n)})
+          :else {:k :i :t chk/t-int :n (list 'seq es (list 'bin "shr" "u8" (list 'ld "u8" sb) (list 'i 7)))}))
     (if-let [[_ w] (re-matches #"__builtin_(inf|huge_val|nan|nans)(?:f16|f32|f64|f128|f32x|f64x|d32|d64|d128|d64x)" nm)]
       ;; queue 522: the _FloatN and decimal builtins' infinity and NaN, at the call's type (a q128 or dN constant)
       {:k (kind t) :t t :n (cond (#{"inf" "huge_val"} w) (const-node Double/POSITIVE_INFINITY t)
@@ -2004,13 +2133,19 @@
             w (wty wt)
             n (:n x)
             nan (list 'wcmp "ne" w n n)
-            zero (int-const 0 wt)
             inf (list 'or (list 'wcmp "eq" w n (const-node Double/POSITIVE_INFINITY wt)) (list 'wcmp "eq" w n (const-node Double/NEGATIVE_INFINITY wt)))
-            ;; the sign bit: negative, or a zero or NaN whose 1/x or copy is: x < 0, or x == 0 and 1/x < 0
-            neg (list 'or (list 'wcmp "lt" w n zero)
-                      (list 'and (list 'wcmp "eq" w n zero) (list 'wcmp "lt" w (list 'wbin "div" w (int-const 1 wt) n) zero)))]
+            ;; queue 840 (after-tag 61): the sign bit read and cleared in memory, as gcc's fabs and signbit are bit operations on
+            ;; every value (IEEE 754's abs): a comparison (x < 0, x == 0 and 1/x < 0) kept the sign of -0 and of a negative NaN.
+            ;; held put the operand in a frame temporary (its wld's address); the sign is the top bit of its last byte as the
+            ;; value is laid out, q80's byte 9 (x87's sign and exponent at bytes 8 and 9), binary128's and a decimal's top byte
+            ;; 840's review: held's :w result is (wld W TMP); a change of its shape fails here by name, not by a wrong address
+            _ (when-not (and (seq? n) (= 'wld (first n)) (= 3 (count n)))
+                (throw (ex-info (str "the wide builtins: held's :w result is not (wld W TMP): " (pr-str n)) {})))
+            tmp (nth n 2)
+            sb (list 'adds tmp (list 'i (case w "q80" 9 "d32" 3 "d64" 7 15)) 1)
+            neg (list 'bin "shr" "u8" (list 'ld "u8" sb) (list 'i 7))]
         (if (str/starts-with? nm "__builtin_fabs")
-          {:k :w :t wt :n (list 'wseq es (list 'wif (list 'wcmp "lt" w n zero) (list 'wneg w n) n))}
+          {:k :w :t wt :n (list 'wseq (conj (vec es) (list 'ei (list 'st "u8" sb (list 'bin "and" "u8" (list 'ld "u8" sb) (list 'i 0x7f))))) n)}
           {:k :i :t chk/t-int
            :n (list 'seq es (case (str/replace nm #"l$" "")
                               "__builtin_isnan" nan
@@ -2043,6 +2178,15 @@
       ("__builtin_prefetch") {:k :v :t chk/t-void :n (seq-node-eff (mapv #(effect (ex %)) args) (list 'nop))}
       "__builtin_frame_address" {:k :i :t t :n (if *f* '(fp 0) '(i 0))}
       "__builtin_return_address" {:k :i :t t :n '(i 0)}
+      ;; queue 854's fix round (has.tsv, gcc's names_builtin_p): the builtins gcc's __has_builtin answers 1 for, built as gcc
+      ;; builds them on x86-64: a return address unchanged (builtins.cc's expand_builtin_extract_return_addr and
+      ;; frob_return_addr: no MASK_RETURN_ADDR, no RETURN_ADDR_OFFSET), pause a hint with no effect on the program's state,
+      ;; __builtin_complex (C11's CMPLX; arbace.cpp.lower's long double complex) the value of its parts
+      ("__builtin_extract_return_addr" "__builtin_frob_return_addr") (conv (ex (first args)) t)
+      "__builtin_ia32_pause" {:k :v :t chk/t-void :n (seq-node-eff (mapv #(effect (ex %)) args) (list 'nop))}
+      "__builtin_complex" (if (and (= 2 (count args)) (complex? t))
+                            (cmake t (ex (first args)) (ex (second args)) [])
+                            (refuse :builder "__builtin_complex of other than two parts"))
       ;; queue 522c: gcc's untyped calls (apply-layout above)
       "__builtin_apply_args"
       (do (when (or (nil? *f*) *static-init*) (refuse :builder "__builtin_apply_args outside a function"))
@@ -2103,7 +2247,7 @@
               "__builtin_isless" (list 'fcmp "lt" fa fb)
               "__builtin_islessequal" (list 'fcmp "le" fa fb)
               (list 'or (list 'fcmp "lt" fa fb) (list 'fcmp "gt" fa fb)))}))
-      nil)))))
+      nil))))))
 
 (defn- seq-node-eff [es e] (if (empty? es) e (list 'ei (list 'seq (vec (conj es e)) '(i 0)))))
 
@@ -2362,6 +2506,9 @@
     (cond
       ;; the number of the calling frame's variadic arguments (CS277)
       (= nm "__builtin_va_arg_pack_len") {:k :i :t t :n '(vplen)}
+      ;; queue 854's fix round (has.tsv: gcc's __has_builtin answers 1): the call's line (gcc's
+      ;; fold_builtin_LINE: the call's location's line); the form's :line is the source line, so a #line before it is not seen
+      (and (= nm "__builtin_LINE") (empty? args) (:line (meta f))) {:k :i :t t :n (list 'i (long (:line (meta f))))}
       b b
       ;; queue 522: abs, labs, llabs and imaxabs expanded as gcc's builtins are, even at -O0 and even where the program
       ;; defines the function (20021127-1.c), unless the unit is built with -fno-builtin or -ffreestanding
@@ -2374,13 +2521,25 @@
       (and nm (overflow-builtins nm)) (overflow-call nm args)
       (and nm (bitg-builtins nm)) (bitg-call nm args r)
       :else
-      (let [lib (when (and nm (str/starts-with? nm "__builtin_")) (subs nm 10))
+      (let [;; a static function the unit itself defines under a __builtin_ name (a header's fallback under #if !__has_builtin) is
+            ;; the call's function (queue 854's small round, F2)
+            own (and e (= :fn (:kind e)) (= :i (:linkage e)))
+            lib (when (and nm (str/starts-with? nm "__builtin_") (not own)) (subs nm 10))
+            ;; queue 854 (after-tag 151; SPEC §14): a builtin ci has no implementation of is refused by name before the run, class
+            ;; builtin, not called as an undefined function (cirun's fault at its first call); its fix round (F0, F2): at the
+            ;; link, where the program's own definitions (test/rust/runtime/ci/builtins.c's __builtin_powi) and what refers to
+            ;; the caller are known (unimplemented-builtin), not here; the call is built as a call of the name
+            _ (when (and lib (not (builtin-aliases lib)) (not (builtin-renames lib)) (not (builtin-natives nm)) (not (builtin-machine nm)))
+                (builtin-ref! nm))
+            ;; queue 870 (after-tag 202): the library's function musl 1.2.6 does not define (builtin-unlocked)
+            _ (when (and lib (builtin-unlocked lib)) (builtin-ref! nm))
             nm (cond
                  (and lib (builtin-aliases lib)) lib
+                 (and lib (builtin-renames lib)) (builtin-renames lib)
                  (and lib (builtin-natives nm)) nm
                  :else nm)
             direct (when (and nm (or (nil? e) (= :fn (:kind e)) lib))
-                     (if (and e (= :fn (:kind e)) (not lib)) (list 'fnref (fn-ref e)) (list 'fnref (fn-id nm nm))))
+                     (if (and e (= :fn (:kind e)) (not lib)) (list 'fnref (do (sym-attr! e) (fn-ref e))) (list 'fnref (fn-id nm nm))))
             ft (callee-type hr)
             ft (or ft {:k :fn :ret t :params [] :proto false})
             ps (:params ft)
@@ -2704,6 +2863,99 @@
 (def ^:dynamic *vla-brk* 0)     ; the depth of *vla-stack* at the innermost break's target (a loop or switch)
 (def ^:dynamic *vla-cont* 0)    ; at the innermost continue's (a loop)
 
+;; The cleanup attribute (queue 870; gcc 15.2, c/c-typeck.cc:13480 push_cleanup): what follows a variable's declaration in its
+;; block is a TRY_FINALLY whose finally calls the handler (arbace.c.check's cleanup!, the declarator's :cleanup). The call is built
+;; on every way out of that region: at its end, and before a break, continue, return or goto that leaves it, the innermost
+;; first; a computed goto, a nested function's goto out (tree-eh.cc:626) and a longjmp run none.
+(def ^:dynamic *cleanups* [])   ; the handlers' calls of the regions the statement being built is in, outermost first: [DECLARATOR CALL]
+(def ^:dynamic *cl-brk* 0)      ; their number at the innermost break's target
+(def ^:dynamic *cl-cont* 0)     ; at the innermost continue's
+
+(defn- cleanups? [] (boolean (when-let [^IdentityHashMap m (:results *u*)] (.get m chk/cleanups-key))))
+
+(defn- decl-cleanup
+  "A declaration's cleanup as *cleanups* holds it, or nil."
+  [d]
+  (when (and (seq? d) (= 'c/var (first d)))
+    (when-let [c (:cleanup (ex-res (second d)))] [(second d) c])))
+
+(defn- split-groups
+  "A block's declarations with each group's own apart, so that a region starts in the middle of one."
+  [ds]
+  (mapcat (fn [d] (if (and (seq? d) (= 'c/group (first d)) (some decl-cleanup (drop 2 d)))
+                    (cons (with-meta (list 'c/group (second d)) (meta d)) (drop 2 d))
+                    [d]))
+          ds))
+
+(defn- let-decls
+  "A let's or for's binding vector as declarations."
+  [bv]
+  (loop [xs (seq bv) out []]
+    (if-not xs
+      out
+      (let [x (first xs)]
+        (if (decl-head? x)
+          (recur (next xs) (conj out x))
+          (recur (nnext xs) (conj out (with-meta (list 'c/var x (second xs)) (meta x)))))))))
+
+(defn- cleanup-call [[_ call]] (list 'x (effect (ex call))))
+
+(defn- cl-leave
+  "The handlers' calls of the regions beyond the outermost `depth`, the innermost first, before `node`."
+  [depth node]
+  (if (> (count *cleanups*) (long depth))
+    (list 'do (conj (mapv cleanup-call (rseq (subvec *cleanups* depth))) node))
+    node))
+
+(defn- in-regions
+  "The nodes of a sequence of `items` (build-item: an item's nodes, a vector) and then (after)'s, each cleanup's region what
+  follows its declaration, its handler's call at the end."
+  [items build-item after]
+  (loop [xs (seq items) out []]
+    (if-not xs
+      (into out (after))
+      (let [d (first xs) ss (build-item d)]
+        (if-let [c (decl-cleanup d)]
+          (conj (into (into out ss)
+                      (binding [*cleanups* (conj *cleanups* c)] (in-regions (next xs) build-item after)))
+                (cleanup-call c))
+          (recur (next xs) (into out ss)))))))
+
+(defn- cleanup-regions
+  "A function body's labels, each with the declarators whose regions it is in, outermost first, and the names of the variables
+  with a handler: {:labels {LABEL [DECLARATOR ...]} :names #{NAME ...}}; the same regions as in-regions builds."
+  [body]
+  (let [labels (HashMap.) names (java.util.HashSet.)]
+    (letfn [(items [xs path]
+              (reduce (fn [path d]
+                        (walk d path)
+                        (if-let [[nm] (decl-cleanup d)]
+                          (do (.add names (:name (ex-res nm))) (conj path nm))
+                          path))
+                      path (split-groups xs)))
+            (walk [x path]
+              (cond
+                (vector? x) (doseq [y x] (walk y path))
+                (not (seq? x)) nil
+                (= 'c/defn (first x)) nil
+                (= 'label (first x)) (do (.put labels (second x) path) (doseq [y (rest x)] (walk y path)))
+                (= 'let (first x)) (items (drop 2 x) (items (let-decls (second x)) path))
+                (= 'for (first x)) (let [[_ init c step & b] x
+                                         path (if (and (= 1 (count init)) (not (decl-head? (first init)))) (do (walk init path) path) (items (let-decls init) path))]
+                                     (walk c path) (walk step path) (items b path))
+                :else (items (rest x) path)))]
+      (items body []))
+    {:labels (into {} labels) :names (set names)}))
+
+(defn- goto-leave
+  "A goto to a label of this function: the handlers of the regions it leaves, those the label is not in."
+  [l jmp]
+  (if (empty? *cleanups*)
+    jmp
+    (let [to (get (:cleanup-labels @*f*) l [])
+          n (count (take-while true? (map (fn [[nm] t] (identical? nm t)) *cleanups* to)))]
+      (cl-leave n jmp))))
+
 (defn- vla-leave
   "A break or continue: the stack pointer restored to the outermost VLA block it leaves (CS106)."
   [depth jmp]
@@ -2738,8 +2990,10 @@
                 (cond
                   (= :static (:loc loc))
                   (do (when (seq more)
-                        ;; its own slots; the function's labels (&&L) and statics (&x of a static local)
-                        (let [fs (atom {:ni 0 :nf 0 :frame 0 :labels (:labels @*f*) :locals (:locals @*f*) :addressed #{}})
+                        ;; its own slots; the function's labels (&&L), statics (&x of a static local) and name (__func__:
+                        ;; `static const char *sp = __func__;`, queue 826, after-tag 41)
+                        (let [fs (atom {:ni 0 :nf 0 :frame 0 :labels (:labels @*f*) :locals (:locals @*f*) :addressed #{}
+                                        :fn-name (:fn-name @*f*)})
                               stores (binding [*static-init* true *f* fs] (build-init-stores t (list 'g (:idx loc)) (first more) false))]
                           (swap! *f* assoc :labels (:labels @fs))
                           (add-init! (init-cmd fs stores))))
@@ -2790,7 +3044,7 @@
                   pre (if-let [[kind r] (struct-def base)] (first (elab base {:k kind :rec r} false)) [])]
               (into pre (mapcat local-decl (drop 2 d))))
     ;; GNU nested functions (CS321 (a)): its code built where it stands, a command of its own (*nested-out*)
-    c/defn (do (.add ^ArrayList *nested-out* (build-nested d)) [])
+    c/defn (do (when-let [cmd (build-nested d)] (.add ^ArrayList *nested-out* cmd)) [])
     []))
 
 (defn- asm-text
@@ -3012,7 +3266,11 @@
                           :else false))]
     (boolean (some walk body))))
 
-(defn- stmts [items] (vec (mapcat (fn [s] (let [x (build-stmt s)] (if (vector? x) x [x]))) items)))
+(defn- stmts [items]
+  (let [st (fn [s] (let [x (build-stmt s)] (if (vector? x) x [x])))]
+    (if (and (cleanups?) (some decl-cleanup (split-groups items)))
+      (in-regions (split-groups items) st (constantly []))
+      (vec (mapcat st items)))))
 
 (defn- do-node [items] (list 'do (stmts items)))
 
@@ -3060,6 +3318,31 @@
       (= 'for (first f)) (let [[_ init c step] f] (or (in-expr c) (in-expr step) (in-expr init)))
       :else (in-expr f))))
 
+(defn- loop-body
+  "A loop's body, the target of its breaks and continues."
+  [body]
+  (binding [*vla-brk* (count *vla-stack*) *vla-cont* (count *vla-stack*) *cl-brk* (count *cleanups*) *cl-cont* (count *cleanups*)]
+    (do-node body)))
+
+(defn- held-copy
+  "An aggregate's value copied to a temporary of the frame: its address node."
+  [x t]
+  (let [tmp (frame-temp t)] (list 'seq [(list 'ei (list 'copy tmp (:n x) (size-of t)))] tmp)))
+
+(defn- return-held
+  "A return out of cleanups' regions: the value computed and converted first, then the handlers' calls, then the return of it."
+  [v]
+  (let [rt (:fn-ret @*f*)
+        x (ex v)
+        out (fn [save ret] (list 'do [(list 'x save) (cl-leave 0 ret)]))]
+    (case (kind rt)
+      :v (out (effect x) '(ret))
+      :i (let [k (new-slot! :i)] (out (list 'ei (list 'is k (:n (conv x rt)))) (list 'ret (list 'reti (list 'il k)))))
+      :f (let [k (new-slot! :f)] (out (list 'ef (list 'fs k (:n (conv x rt)))) (list 'ret (list 'retf (list 'fl k)))))
+      :w (let [a (frame-temp rt)] (out (list 'ew (list 'wst (wty rt) a (:n (conv x rt)))) (list 'ret (list 'retw (list 'wld (wty rt) a)))))
+      :m (let [a (frame-temp rt)]
+           (out (list 'ei (list 'copy a (:n (if (complex? rt) (conv x rt) x)) (size-of rt))) (list 'ret (list 'retm a 0 (size-of rt))))))))
+
 (defn- stmt*
   [s]
   (cond
@@ -3069,6 +3352,15 @@
         do (do-node args)
         let (binding [*vla-block* (atom nil) *vm-typedefs* (atom (if *vm-typedefs* @*vm-typedefs* {}))]
              (let [[bv & body] args
+                  ds (when (cleanups?) (split-groups (let-decls bv)))]
+              (if (some decl-cleanup ds)
+                ;; a cleanup's region starts in the bindings: the rest of them, then the body (in-regions)
+                (let [ss (in-regions ds local-decl
+                                     #(if-let [[m] @*vla-block*] (binding [*vla-stack* (conj *vla-stack* m)] (stmts body)) (stmts body)))]
+                  (list 'do (if-let [[m l] @*vla-block*]
+                              (-> [(list 'x (list 'ei (list 'vlamark m l)))] (into ss) (conj (list 'x (list 'ei (list 'vlarestore m)))))
+                              ss)))
+                (let [
                   decls (loop [xs (seq bv) out []]
                           (if-not xs
                             out
@@ -3081,29 +3373,36 @@
                   (list 'do (-> [(list 'x (list 'ei (list 'vlamark m l)))]
                                 (into ss)
                                 (conj (list 'x (list 'ei (list 'vlarestore m)))))))
-                (list 'do (into decls (stmts body))))))
+                (list 'do (into decls (stmts body))))))))
         when (list 'when (truth (ex (first args))) (do-node (rest args)))
         if (let [[c a b] args] (list 'when (truth (ex c)) (do-node [a]) (do-node [b])))
         cond (let [pairs (partition 2 args)]
                (reduce (fn [else [c st]]
                          (if (= c :else) (do-node [st]) (list 'when (truth (ex c)) (do-node [st]) else)))
                        nil (reverse pairs)))
-        while (list 'loop (truth (ex (first args))) 'nil (binding [*vla-brk* (count *vla-stack*) *vla-cont* (count *vla-stack*)] (do-node (rest args))) 0)
-        do-while (list 'loop (truth (ex (first args))) 'nil (binding [*vla-brk* (count *vla-stack*) *vla-cont* (count *vla-stack*)] (do-node (rest args))) 1)
+        while (list 'loop (truth (ex (first args))) 'nil (loop-body (rest args)) 0)
+        do-while (list 'loop (truth (ex (first args))) 'nil (loop-body (rest args)) 1)
         for (let [[init c step & body] args
+                  ds (when (and (cleanups?) (not (and (= 1 (count init)) (not (decl-head? (first init)))))) (split-groups (let-decls init)))]
+              (if (some decl-cleanup ds)
+                (list 'do (in-regions ds local-decl
+                                      #(let [cn (if (= c '_) 'nil (truth (ex c)))
+                                             sn (if (= step '_) 'nil (effect (ex step)))]
+                                         [(list 'loop cn sn (loop-body body) 0)])))
+                (let [
                   pre (cond
                         (empty? init) []
                         (and (= 1 (count init)) (not (decl-head? (first init)))) [(list 'x (effect (ex (first init))))]
                         :else (:pre (let [x (stmt* (list 'let init))] {:pre (second x)})))
                   cn (if (= c '_) 'nil (truth (ex c)))
                   sn (if (= step '_) 'nil (effect (ex step)))]
-              (list 'do (conj (vec pre) (list 'loop cn sn (binding [*vla-brk* (count *vla-stack*) *vla-cont* (count *vla-stack*)] (do-node body)) 0))))
+              (list 'do (conj (vec pre) (list 'loop cn sn (loop-body body) 0))))))
         switch (let [[e & body] args
                      x (ex e)
                      pt (promoted (res-of e))
                      xv (conv x pt)
                      cases (atom {:cases [] :default 0})
-                     b (binding [*switch* {:cases cases :t pt} *vla-brk* (count *vla-stack*)] (do-node body))]
+                     b (binding [*switch* {:cases cases :t pt} *vla-brk* (count *vla-stack*) *cl-brk* (count *cleanups*)] (do-node body))]
                  (if (= :w (kind pt))
                    ;; a wide controlling expression (queue 164): its value stored once in a temporary of the frame,
                    ;; the cases tested in order by wide comparisons into the case's index, the switch over that
@@ -3135,7 +3434,7 @@
         label (list 'lab (label-code! (first args)))
         goto (let [l (first args)]
                (if (or (empty? *outer*) (contains? (:own-labels @*f*) l))
-                 (list 'jmp (label-code! l))
+                 (goto-leave l (list 'jmp (label-code! l)))
                  ;; a nested function's goto to an enclosing function's label (CS321 (a)): a longjmp to the jmp_buf that
                  ;; function set at its entry for the label
                  (or (first (keep (fn [d]
@@ -3146,10 +3445,12 @@
                                   (reverse (range (count *outer*)))))
                      (list 'jmp (label-code! l)))))
         goto* (list 'igoto (:n (conv (ex (first args)) chk/t-ulong)))
-        break (vla-leave *vla-brk* '(jmp 2))
-        continue (vla-leave *vla-cont* '(jmp 3))
-        return (if (empty? args)
-                 '(ret)
+        break (cl-leave *cl-brk* (vla-leave *vla-brk* '(jmp 2)))
+        continue (cl-leave *cl-cont* (vla-leave *vla-cont* '(jmp 3)))
+        return (cond
+                 (empty? args) (cl-leave 0 '(ret))
+                 (seq *cleanups*) (return-held (first args))
+                 :else
                  (let [rt (:fn-ret @*f*)
                        x (ex (first args))]
                    (case (kind rt)
@@ -3165,10 +3466,14 @@
         c/effect (list 'x (first args))
         c/stmt-value (let [[sl k t e] args
                            x (conv (ex e) t)]
-                       (list 'x (case k :f (list 'ef (list 'fs sl (:n x))) :w (list 'ew (list 'wst (wty t) sl (:n x))) (list 'ei (list 'is sl (:n x))))))
-        (if (decl-head? s)
-          (list 'do (local-decl s))
-          (list 'x (effect (ex s))))))
+                       (list 'x (case k :m (list 'ei (list 'is sl (if (empty? *cleanups*) (:n x) (held-copy x t)))) ; before a handler changes it
+                                        :f (list 'ef (list 'fs sl (:n x))) :w (list 'ew (list 'wst (wty t) sl (:n x))) (list 'ei (list 'is sl (:n x))))))
+        (cond
+          (decl-head? s) (list 'do (local-decl s))
+          (builtin-return? s) (builtin-return (second s))
+          (unread? s) '(do [])
+          :else (list 'x (effect (ex s))))))
+    (unread? s) '(do [])
     :else (list 'x (effect (ex s)))))
 
 (defn- calls-setjmp?
@@ -3277,13 +3582,16 @@
 (declare build-code)
 
 (defn- build-nested
-  "A nested function's code command (CS321 (a)), built with the enclosing functions' states as *outer*."
+  "A nested function's code command (CS321 (a)), built with the enclosing functions' states as *outer*; nil for one gcc emits
+  nothing of (nested-of)."
   [d]
   (let [e (or (ex-res (second d)) (refuse :checker "no entry for the nested function " (second d)))
-        nf (or (nested-of e) (refuse :builder "an unregistered nested function " (:name e)))]
-    (binding [*outer* (conj *outer* *f*)
-              *switch* nil *vla-block* nil *vla-stack* [] *vla-brk* 0 *vla-cont* 0 *static-init* false]
-      (build-code d nf))))
+        nf (or (get @*nested* (:name e)) (refuse :builder "an unregistered nested function " (:name e)))]
+    (when-not (:lost nf)
+      (binding [*outer* (conj *outer* *f*)
+                *switch* nil *vla-block* nil *vla-stack* [] *vla-brk* 0 *vla-cont* 0 *static-init* false
+                *cleanups* [] *cl-brk* 0 *cl-cont* 0]
+        (build-code d nf)))))
 
 (defn build-fn
   "A c/defn: its (code ...) command, or (native ...) for a body of inline assembly; its nested functions' code commands
@@ -3304,14 +3612,15 @@
         ft (unq (:t e))
         rt (:ret ft)
         id (if nf (fn-id (:key nf) (:name nf)) (fn-ref e))
-        kr (:c/kr (meta ps))]
+        kr (:c/kr (meta ps))
+        cl (when (cleanups?) (cleanup-regions body))]
     (if (asm-body? body)
       (if (asm-natives (:name e))
         (list 'native id (:name e) (:name e))
         (refuse :by-design (:name e) ": inline assembly (SPEC §14)"))
     (try
     (binding [*f* (atom {:ni 0 :nf 0 :frame 0 :labels {} :locals {} :fn-ret rt :fn-name (:name e)
-                         :addressed (into (addressed-names body) (nested-names body)) :rtts (IdentityHashMap.) :vmrecs (IdentityHashMap.)})
+                         :addressed (-> (addressed-names body) (into (nested-names body)) (into (:names cl))) :cleanup-labels (:labels cl) :rtts (IdentityHashMap.) :vmrecs (IdentityHashMap.)})
               *vm-typedefs* (atom {})]
       (let [;; a nested function keeps its static chain (its parent's frame base, set by the caller in its global) in its frame
             chain-pro (when nf
@@ -3324,7 +3633,9 @@
                 (when-let [de (ex-res (second d))]
                   (let [n (count @*nested*)
                         un (str (or (:uname @*f*) (:fn-name @*f*)) "$" (:name de) "$" n)]
+                    (when *nested-log* (.add ^ArrayList *nested-log* [(:nfn de) [(:idx *u*) un] un]))
                     (swap! *nested* assoc (:name de) {:key [(:idx *u*) un] :name un :depth (inc (count *outer*))
+                                                      :lost (= :lost (.get ^IdentityHashMap (:results *u*) (:nfn de)))
                                                       :g (static-idx [:chain un] 8 8 false)}))))
             ;; CS321 (a): the labels its nested functions jump to: a jmp_buf each in the frame, set at entry (a longjmp to it
             ;; resumes at the setjmp statement, which jumps to the label)
@@ -3412,6 +3723,12 @@
                      nil)))
                forms)))
 
+(defn- gnu-inline?
+  "Whether a declaration's metadata holds the gnu_inline attribute."
+  [m]
+  (boolean (some #{"gnu_inline" "__gnu_inline__"}
+                 (map name (filter symbol? (tree-seq coll? seq (map #(get m %) [:c/attrs :c/after-attrs :c/decl-attrs :c/gnu-attrs :c/def-attrs :c/end-attrs :c/decl-end-attrs])))))))
+
 (defn- decl-attrs
   "A declaration's weak and alias attributes: [weak alias-target]."
   [m]
@@ -3428,6 +3745,48 @@
         (walk (get m k)))
       (doseq [a (chk/paren-decl-attrs m)] (walk a))) ; queue 873: after a declarator's `(`
     [(contains? names "weak") @alias]))
+
+(defn- inline-only
+  "The names of the functions of external linkage a unit defines that gcc emits no body of (queue 854's small round, F3), its file-scope
+  declarations ds read as gcc's merge_decls leaves DECL_EXTERNAL (gcc 15.2, gcc/c/c-decl.cc:8181, :10672 and :2934): since C99 a
+  definition every declaration of which is inline and none extern (C23 6.7.5); under gnu89 or the gnu_inline attribute an extern
+  inline one, unless a declaration is inline and not extern. A definition without inline is always emitted."
+  [ds std]
+  (let [by (group-by first (for [d ds :let [e (ex-res (second d)) m (meta (second d))]
+                                 :when (and (map? e) (= :fn (:kind e)) (= :x (:linkage e)))]
+                             [(:name e) (= 'c/defn (first d)) (boolean (:inline m)) (boolean (:extern m)) (gnu-inline? m)]))]
+    (set (for [[n rs] by
+               :let [gnu (or (#{:c89 :c94 :gnu89} std) (some #(nth % 4) rs))]
+               :when (and (some second rs)
+                          (every? (fn [[_ def in ext]] (if in (= ext (boolean gnu)) (and gnu (not def)))) rs))]
+           n))))
+
+(defn- attr-names
+  "The names of the attributes of a declaration's metadata, __x__ as x (a name in an attribute's arguments is none)."
+  [m]
+  (set (for [k [:c/attrs :c/after-attrs :c/decl-attrs :c/gnu-attrs :c/def-attrs :c/end-attrs :c/decl-end-attrs]
+             a (get m k)
+             x (if (and (seq? a) (#{"__attribute__" "__attribute"} (name (first a)))) (rest a) [a])
+             :let [n (if (coll? x) (first x) x)]
+             :when (symbol? n)]
+         (str/replace (name n) #"^__|__$" ""))))
+
+(defn- static-lazy
+  "The keys (global-key's) of the static functions a unit defines that gcc -O0 emits only when something it keeps reaches them
+  (queue 869): those its file-scope declarations ds declare inline or always_inline, up to the definition, and none a
+  constructor, a destructor or used. gcc 15.2: finalize_function's force_output and needed_p (gcc/cgraphunit.cc:488-501,
+  :240-275), and merge_decls, which takes inline from a declaration \"unless its definition was passed already\"
+  (gcc/c/c-decl.cc:2975-3000). Every other static function is emitted, called or not."
+  [ds]
+  (let [by (group-by first (for [d ds :let [e (ex-res (second d)) m (meta (second d))]
+                                 :when (and (map? e) (= :fn (:kind e)) (= :i (:linkage e)))]
+                             [(global-key e) (= 'c/defn (first d)) (boolean (:inline m)) (attr-names m)]))]
+    (set (for [[k rs] by
+               :let [[before after] (split-with (complement second) rs)]
+               :when (and (seq after)
+                          (some (fn [[_ _ in as]] (or in (as "always_inline"))) (concat before (take 1 after)))
+                          (not-any? (fn [[_ _ _ as]] (some as ["constructor" "destructor" "used"])) rs))]
+           k))))
 
 (defn- ex-res-name
   "The file-scope entry named n in unit u (an alias's target)."
@@ -3468,8 +3827,10 @@
 ;; print an identity), and a library unit's fragment, made once, is cached (arbace.c.musl).
 
 (def fragment-version
-  "The fragments' format: in the prebuilt runtime's key (arbace.c.musl/runtime-key)."
-  1)
+  "The fragments' format: in the prebuilt runtime's key (arbace.c.musl/runtime-key). 2 since queue 854's fix round: an item's
+  [:b NAME], an unimplemented builtin it calls (builtin-ref!). 3 since queue 870: :cdtors, the unit's constructors and
+  destructors (unit-cdtors)."
+  3)
 
 (defn- ex-of
   "An exception as a fragment records it: [:refused CLASS MESSAGE] for a builder's refusal, else [:error MESSAGE]."
@@ -3617,11 +3978,86 @@
                 (do (when (coll? x) (doseq [y (if (map? x) (keys x) x)] (push y)) nil)
                     (recur)))))))))
 
+;; Constructors and destructors (queue 870): gcc -O0 on x86-64 ELF puts the address of each function it emits with the attribute
+;; into .init_array or .fini_array, .init_array.PPPPP for a priority other than the default 65535 (gcc 15.2,
+;; varasm.cc's default_elf_init_array_asm_out_constructor), and ld lays the numbered sections out by priority, then the plain
+;; one, each in link order. The entry is the symbol: a weak definition another unit's overrides still has its entry, which is
+;; then the other's function. musl's libc_start_init calls the array's functions first to last before main, its exit's
+;; libc_exit_fini the other's last to first after the atexit functions: so ci's link makes the two arrays and musl runs them.
+
+(defn- emitted-inlines
+  "The names of unit's static-lazy functions (of its file-scope declarations ds) that something gcc emits names: a function of
+  `inl` (inline-only's) is not emitted. A name counts wherever it stands, under sizeof too."
+  [ds inl]
+  (let [lazy (static-lazy ds)
+        rs (for [d ds :let [e (ex-res (second d))] :when (map? e)]
+             [(when (and (= 'c/defn (first d)) (or (lazy (global-key e)) (inl (global-key e)))) (:name e))
+              (set (keep #(cond (symbol? %) (name %) (and (seq? %) (= 'c/id (first %))) (second %))
+                         (tree-seq #(or (seq? %) (vector? %)) seq (vec (drop 2 d)))))])
+        by (into {} (filter first rs))]
+    (loop [todo (mapcat second (remove first rs)) seen #{}]
+      (if-let [[n & more] (seq todo)]
+        (if (or (seen n) (not (by n))) (recur more seen) (recur (concat (by n) more) (conj seen n)))
+        seen))))
+
+(defn- nested-keys
+  "The nested functions of the definition d, {:nfn [KEY NAME]}: as building d registers them, so d is built, apart. An error of
+  the build is d's own, given when it is built."
+  [d]
+  (let [log (ArrayList.)]
+    (binding [*nested-log* log *p* (assoc (new-frag) :entries (:entries *p*))]
+      (try (build-fn d) (catch Exception _ nil)))
+    (into {} (for [[nfn k n] log] [nfn [k n]]))))
+
+(defn- unit-cdtors
+  "The constructors and destructors unit u's definitions put in the arrays (arbace.c.check's cdtors-key), in gcc -O0's order:
+  [[KEY NAME {:ctor PRIORITY :dtor PRIORITY}] ...], but a definition gcc emits no body of (`inl`, inline-only's of u's
+  file-scope declarations ds). A nested function's has its file-scope parent's key last: gcc emits it with its parent, called or
+  not (its unit's runs on the main host, 2026-12-20), so with a static inline one only when something reaches that."
+  [u inl ds]
+  (let [cs (when-let [^IdentityHashMap m (:results u)] (.get m chk/cdtors-key))
+        nested (some #(nth % 2 nil) cs)
+        lazy (when nested (static-lazy ds))
+        reached (when nested (emitted-inlines ds inl))
+        defs (when nested (into {} (for [d ds :when (= 'c/defn (first d))] [(:name (ex-res (second d))) d])))
+        keys-of (memoize #(nested-keys (defs %)))]
+    (vec (for [[n x top] cs
+               :let [e (ex-res-name u (or top n))
+                     k (when e (global-key e))
+                     [nk nn] (when top (get (keys-of top) n))]
+               :when (and e (not (contains? inl k))
+                          (or (not top) (and nk (or (not (contains? lazy k)) (contains? reached top)))))]
+           (if top [nk nn x k] [k n x])))))
+
+(defn- cdtor-arrays!
+  "The program's .init_array and .fini_array from its constructors and destructors `cs`, [[KEY NAME {:ctor P :dtor P}] ...] in
+  link order: each array's object and init command; nothing for an empty one (musl's bounds are then undefined, address 0).
+  They are made before the functions are, whose references to the bounds are then to them."
+  [cs libc-start]
+  (when (and (seq cs) (not libc-start))
+    (refuse :no-libc "the " (if (:ctor (nth (first cs) 2)) "constructor " "destructor ") (second (first cs)) " without musl's start code"))
+  (doseq [[w start end] [[:ctor "__init_array_start" "__init_array_end"] [:dtor "__fini_array_start" "__fini_array_end"]]]
+    (when-let [xs (seq (sort-by #(get (nth % 2) w) (filter #(get (nth % 2) w) cs)))]
+      (let [size (* 8 (count xs))
+            a (static-idx [:obj start] size 8 false)
+            z (static-idx [:obj end] 8 8 false)]
+        (.add ^ArrayList (:aliases *p*) (list 'alias z a size))
+        (.add ^ArrayList (:inits *p*)
+              (init-cmd nil (map-indexed (fn [i [k nm]] (list 'ei (list 'st "p" (list 'adds (list 'g a) (list 'i i) 8) (list 'fa (fn-id k nm)))))
+                                         xs)))))))
+
+(defn- cdtor-refs
+  "The arrays' references as unimplemented-builtin's candidates: the runtime calls each function (a nested one's code is its
+  parent's item)."
+  [cs]
+  (for [[k _ _ top] cs] {:k [:cdtor k] :obj true :refs [[:f (or top k)]]}))
+
 (defn unit-fragment
   "A checked unit {:rd :results :std :unsigned-char} built alone: {:fns [[KEY NAME] ...] :sts [SPEC ...] :objs [CANDIDATE ...]
   :fcands [CANDIDATE ...]}, plain data (printed and read back by arbace.c.musl's cache). A key of internal linkage is
   [:self NAME] until link-text puts the unit's index in it."
   [u]
+  (unsupported! u)
   (binding [*p* (new-frag)]
     (let [u (assoc u :idx :self :forms (unit-forms (:rd u)))
           _ (when-let [n (foreign-convention (:forms u))] (refuse :by-design "the calling convention " n " (SPEC §14)"))
@@ -3660,6 +4096,8 @@
                                                             stores (binding [*static-init* true *f* fs]
                                                                      (build-init-stores t (list 'g (sph l)) (nth f 2) false))]
                                                         (init-cmd fs stores)))))))))
+            inl (binding [*u* u] (inline-only (decls) (:std u)))
+            cdtors (binding [*u* u *cfg* ucfg] (unit-cdtors u inl (decls)))
             fcands (binding [*u* u *cfg* ucfg]
                      (vec (for [d (decls)
                                 :let [e (ex-res (second d))
@@ -3671,13 +4109,15 @@
                                     ent (fn [x] (cond-> {:k (global-key x) :name (:name x)}
                                                   (not fn?) (into (zipmap [:size :align :err] (obj-size x)))))]
                                 {:k (global-key e) :weak (boolean weak) :alias alias :fn fn? :e (ent e) :te (when te (ent te))})
-                              {:k (global-key e) :weak (boolean weak) :item (frag-item #(build-fn d))}))))
+                              (cond-> {:k (global-key e) :weak (boolean weak) :item (frag-item #(build-fn d))}
+                                (contains? inl (global-key e)) (assoc :inline true))))))
             ;; queue 522c: the functions of the unit's file-scope asm, after its C ones
             acands (binding [*u* u *cfg* ucfg]
                      (vec (for [af (file-asm-funcs (:forms u))
                                 :let [e (let [x (.get entries [:self (:name af)])] (when (= :fn (:kind x)) x))]]
                             {:k (if e (global-key e) (:name af)) :weak (:weak af) :item (frag-item #(mcode-cmd af e))})))]
-        {:fns (vec (:fns *p*)) :sts (vec (:sts *p*)) :objs objs :fcands (into fcands acands)}))))
+        (cond-> {:fns (vec (:fns *p*)) :sts (vec (:sts *p*)) :objs objs :fcands (into fcands acands)}
+          (seq cdtors) (assoc :cdtors cdtors))))))
 
 (defn- reached
   "The keys a program reaches (a linker's --gc-sections at link-text's level): from the names `roots` and every candidate of
@@ -3702,6 +4142,8 @@
             c (concat (:objs (frags i)) (:fcands (frags i)))]
       (let [k (rk i (:k c))] (.put by k (conj (or (.get by k) []) [i c]))))
     (doseq [r roots] (reach! r))
+    ;; a pruned library's constructors and destructors too (ld's KEEP of .init_array)
+    (doseq [i (range (count frags)) [k _ _ top] (:cdtors (frags i))] (reach! (rk i (or top k))))
     (doseq [i (range (count frags)) :when (not (contains? prune i))
             c (concat (:objs (frags i)) (:fcands (frags i)))]
       (reach! (rk i (:k c)))
@@ -3710,6 +4152,36 @@
       (let [k (.poll q)]
         (doseq [[i c] (.get by k)] (include! i c))))
     kept))
+
+(defn- item-refs
+  "A fragment's item's references as unimplemented-builtin takes them: [:f KEY] (the link's key) and [:b NAME]."
+  [frags rk i item]
+  (let [fr (frags i)]
+    (for [ev (:ev item) :when (#{:f :b} (first ev))]
+      (if (= :b (first ev)) ev [:f (rk i (first ((:fns fr) (second ev))))]))))
+
+(defn- unimplemented-builtin
+  "Queue 854's fix round (F0, F2): the unimplemented builtins of a link (builtin-ref!'s, a call no builder path implements),
+  refused by name, class builtin, when a function or object that counts calls one the program does not define: `cands`
+  [{:k KEY :obj BOOL :inline BOOL :refs [[:f KEY] [:b NAME] ...]} ...] (the link's objects and chosen functions, a static
+  function's KEY a vector, :inline a definition gcc emits no body of, inline-only's), `defined?` whether a function of the name
+  is in the link. Every object and function of external linkage counts, and each static function or inline definition those reach
+  (a call, an address taken, an alias's target). One nothing reaches does not: no run can get to its call. That is ci's reason,
+  not gcc's: gcc -O0 emits an unreferenced static function unless it is inline, always_inline or nested (gcc 15.2,
+  gcc/cgraphunit.cc:488-501, finalize_function), and its link then misses the builtin's function. A program's own definition of a
+  __builtin_ name (test/rust/runtime/ci/builtins.c's __builtin_powi) is the call's function. The first refusal by name, then caller."
+  [cands defined?]
+  (let [defined? (fn [x] (or (defined? x) (and (builtin-unlocked (subs x 10)) (defined? (subs x 10)))))
+        lazy? (fn [c] (and (not (:obj c)) (or (vector? (:k c)) (:inline c))))
+        lazies (group-by :k (filter lazy? cands))]
+    (loop [todo (vec (remove lazy? cands)) seen #{} out []]
+      (if-let [c (peek todo)]
+        (let [ss (distinct (for [[w x] (:refs c) :when (and (= :f w) (contains? lazies x) (not (seen x)))] x))
+              bs (for [[w x] (:refs c) :when (and (= :b w) (not (defined? x)))]
+                   [x (let [k (:k c)] (if (vector? k) (second k) k))])]
+          (recur (into (pop todo) (mapcat lazies ss)) (into seen ss) (into out bs)))
+        (when-let [[nm caller] (first (sort out))]
+          (refuse :builtin caller ": the builtin " nm " (not implemented by ci)"))))))
 
 ;; The link's provenance (doc/rust/RUST-EVAL-SURVEY.md, "As built: RES34 (write-ahead)"): with *link-trace* bound to an atom,
 ;; link-text puts in it which of the node program's lines are a fragment's item replayed ({:items {LINE [FRAG :f|:o J]}}: a code
@@ -3749,7 +4221,7 @@
           replay (fn [i item]
                    (when-let [x (:ex item)] (throw-ex x))
                    (let [fr (frags i) ^objects fm (fmaps i) ^objects sm (smaps i)]
-                     (doseq [ev (:ev item)]
+                     (doseq [ev (:ev item) :when (not= :b (first ev))]
                        (if (= :i (first ev))
                          (.add inits (subst i (second ev)))
                          (let [l (int (second ev))]
@@ -3779,7 +4251,8 @@
           tr-items (HashMap.)         ; *link-trace*'s: line -> [frag kind j]
           tr-inits (ArrayList.)       ; [index-in-inits frag :o j]
           kept (when (seq prune) (reached frags prune roots rk))
-          keep? (fn [i c] (or (nil? kept) (not (contains? prune i)) (.contains ^java.util.HashSet kept (rk i (:k c)))))]
+          keep? (fn [i c] (or (nil? kept) (not (contains? prune i)) (.contains ^java.util.HashSet kept (rk i (:k c)))))
+          cdtors (vec (for [i (range (count frags)) [k n x top] (:cdtors (frags i))] [(rk i k) n x (when top (rk i top))]))]
       ;; the objects: each external one's defining declaration, allocated first, then their initializers
       (doseq [i (range (count frags)) [j c] (map-indexed vector (:objs (frags i))) :when (keep? i c)]
         (let [k (rk i (:k c)) old (.get defs k) has-init (:init c)]
@@ -3790,6 +4263,7 @@
       (doseq [[k c] defs]
         (when-let [x (:ex c)] (throw-ex x))
         (static-idx [:obj k] (:size c) (:align c) (:ro c)))
+      (cdtor-arrays! cdtors libc-start)
       (doseq [[k c] defs]
         (when (:init c)
           (let [text (replay (:u c) (:item c))]
@@ -3828,6 +4302,17 @@
       (doseq [x inits] (emit! x))
       (when *link-trace*
         (reset! *link-trace* {:items (into {} tr-items) :fmaps (mapv vec fmaps) :smaps (mapv vec smaps)}))
+      ;; queue 854's fix round: an unimplemented builtin the program can reach, refused by name (build-program-direct's the same)
+      (unimplemented-builtin
+       (concat (cdtor-refs cdtors)
+               (for [[k c] defs :when (:item c)]
+                 {:k k :obj true :refs (item-refs frags rk (:u c) (:item c))})
+               (for [[k c] chosen]
+                 {:k k :inline (:inline c)
+                  :refs (if (:alias c)
+                               [[:f (if-let [te (:te c)] (rk (:u c) (:k te)) (:alias c))]]
+                               (item-refs frags rk (:u c) (:item c)))}))
+       #(.containsKey chosen %))
       (let [main (.get ^HashMap (:fns *p*) "main")]
         (when-not main (refuse :no-main "no main"))
         (emit! (if libc-start
@@ -3856,9 +4341,15 @@
   the commands, with (entry main) or, when `libc-start` names __libc_start_main, (start ...). Throws
   ex-info with :ci/refused CLASS for a construct out of eval (SPEC §14) or not built yet."
   [units & {:keys [libc-start]}]
+  (run! unsupported! units)
   (binding [*p* (new-prog)]
     (let [units (vec (map-indexed (fn [i u] (assoc u :idx i :forms (unit-forms (:rd u)))) units))
-          defs (HashMap.)]
+          defs (HashMap.)
+          dcands (ArrayList.)                ; unimplemented-builtin's candidates
+          decls (fn [u] (for [f (:forms u) :when (seq? f)
+                              d (if (= 'c/group (first f)) (drop 2 f) [f])
+                              :when (and (seq? d) ('#{c/defn c/var c/declare} (first d)))] d))
+          inl (mapv (fn [u] (binding [*u* u] (inline-only (decls u) (:std u)))) units)]
       ;; the file-scope entries by name, per unit (alias targets)
       (doseq [u units
               f (:forms u)
@@ -3870,6 +4361,9 @@
             (when (map? e)
               (let [k [(:idx u) (:name e)] old (.get ^HashMap (:entries *p*) k)]
                 (when (or (nil? old) (= 'c/defn (first d))) (.put ^HashMap (:entries *p*) k e)))))))
+      (let [cdtors (vec (mapcat (fn [u] (binding [*u* u *cfg* (assoc *cfg* :unsigned-char (:unsigned-char u) :no-builtin (:no-builtin u))]
+                                         (unit-cdtors u (nth inl (:idx u)) (decls u))))
+                                units))]
       ;; the objects: each external one's defining declaration (its complete type), allocated first
       (doseq [u units]
         (binding [*u* u *cfg* (assoc *cfg* :unsigned-char (:unsigned-char u) :no-builtin (:no-builtin u))]
@@ -3889,13 +4383,17 @@
                 ro (let [c (and (contains? (chk/quals t) :const) init)]
                      (if (and (:thread_local (meta (second f))) (not c)) :tls c))]
             (static-idx [:obj k] (max 1 (+ (size-of t) (flex-extra t (when init (nth f 2))))) (obj-align e t) ro))))
+      (cdtor-arrays! cdtors libc-start)
+      (.addAll dcands ^java.util.Collection (vec (cdtor-refs cdtors)))
       (doseq [[k {:keys [e f init def u]}] defs]
         (binding [*u* u *cfg* (assoc *cfg* :unsigned-char (:unsigned-char u) :no-builtin (:no-builtin u))]
           (let [t (:t e)
                 idx (.get ^HashMap (:statics *p*) [:obj k])]
             (when init
               (let [fs (atom {:ni 0 :nf 0 :frame 0 :labels {} :locals {} :addressed #{}})
-                    stores (binding [*static-init* true *f* fs] (build-init-stores t (list 'g idx) (nth f 2) false))]
+                    rs (ArrayList.)
+                    stores (binding [*static-init* true *f* fs *direct-refs* rs] (build-init-stores t (list 'g idx) (nth f 2) false))]
+                (.add dcands {:k k :obj true :refs (vec rs)})
                 (.add ^ArrayList (:inits *p*) (init-cmd fs stores)))))))
 ;; the functions: static ones always, an external one's strong definition over a weak one
       (let [chosen (HashMap.)]
@@ -3929,14 +4427,19 @@
               (emit! (mcode-cmd asm e))
             (if alias
               (let [te (ex-res-name u alias)]
+                (.add dcands {:k k :refs [[:f (if te (global-key te) alias)]]})
                 (if (= :fn (:kind e))
                   (.add ^ArrayList (:aliases *p*) (list 'fnalias (fn-ref e) (if te (fn-ref te) (fn-id alias alias))))
                   ;; a weak alias of an object another unit defines is not taken
                   (when (and te (not (and (.containsKey defs k) (not (:alias (.get defs k))))))
                     (.add ^ArrayList (:aliases *p*) (list 'alias (global-obj-idx e) (global-obj-idx te) 0)))))
-              (let [cmd (build-fn f)]
+              (let [rs (ArrayList.)
+                    cmd (binding [*direct-refs* rs] (build-fn f))]
+                (.add dcands {:k k :refs (vec rs) :inline (contains? (nth inl (:idx u)) k)})
                 (emit! cmd)
-                (doseq [x (:ci/extra (meta cmd))] (emit! x))))))))
+                (doseq [x (:ci/extra (meta cmd))] (emit! x)))))))
+        ;; queue 854's fix round: an unimplemented builtin the program can reach, refused by name (link-text's the same)
+        (unimplemented-builtin (vec dcands) #(.containsKey chosen %)))
       ;; the undefined weak objects are at address 0
       (doseq [a (:undefined *p*)] (emit! a))
       (doseq [a (:aliases *p*)] (emit! a))
@@ -3946,7 +4449,7 @@
         (emit! (if libc-start
                  (list 'start (fn-id "__libc_start_main" "__libc_start_main") main)
                  (list 'entry main))))
-      (vec (:out *p*)))))
+      (vec (:out *p*))))))
 
 (defn program-text
   "A node program as text, a command a line (go/arbace/ci's Parse reads it)."
