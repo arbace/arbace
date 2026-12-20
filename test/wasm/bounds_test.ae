@@ -1,5 +1,6 @@
 (ns wasm.bounds-test
-  "repr/wasm's text reader's nesting bound (queue 847, after-tag 74; doc/wasm/SPEC.md §7): seconds, evaluated, no corpus.
+  "repr/wasm's nesting bound, the text reader's (queue 847, after-tag 74; doc/wasm/SPEC.md §7), the binary decoder's and the
+  printer's (queue 857, after-tag 167; §4, §7): seconds, evaluated, no corpus.
   Run by `bin/repr-wasm bounds`, which the step wasm-essential runs.
   - The bound bound to 50: the lists (read-sexps), and the instructions per kind (flat block, loop, if, try_table and the
     legacy try; folded operands, and folded if conditions, around a folded block holding flat ones), each 50 deep read and
@@ -11,9 +12,17 @@
     name, the process alive.
   - REPR_WASM_MAX_NEST: ten invalid values refused naming the variable, four valid ones taken (through the environment:
     bin/repr-wasm bounds).
-  - The negative controls: the bound lifted, the 51-deep lists and blocks read (the refusal's judge fails).
+  - The binary decoder (after-tag 167, queue 857): per structured instruction (block, loop, if, if with else, try_table and the
+    legacy try), a module nesting 50 decoded and 51 refused by name under a bound of 50 (ex-data :wasm/refused :nest, the
+    depth, the bound and the byte); 1,000 decoded and 1,001 and 1,000,000 refused under the default bound, the process alive.
+  - The printer (module-text): forms nesting 50 blocks printed and 51 refused by name under a bound of 50, 1,000 printed and
+    1,000,000 refused under the default bound; every structured instruction's bodies counted (if's else, try's catches).
+  - The negative controls: the bound lifted, the 51-deep lists, blocks, binary blocks and printed blocks read (the refusal's
+    judge fails).
   Prints \"repr-wasm bounds: N cases, M controls, F failing\"; exits 1 on a failure."
-  (:require [arbace.repr.wasm.lex :as lex]
+  (:require [arbace.repr.wasm.binary :as bin]
+            [arbace.repr.wasm.lex :as lex]
+            [arbace.repr.wasm.print :as wprint]
             [arbace.repr.wasm.text :as text]
             [arbace.repr.wasm.wast :as wast]
             [arbace.string :as str]))
@@ -58,6 +67,65 @@
                                                             (rep " end" (- n 21)) ")" (rep " (then))" 20))))})
 
 (defn- read-module [s] (fn [] (text/read-module s)))
+
+;; the binary decoder (queue 857, after-tag 167)
+
+(defn- leb! [^java.io.ByteArrayOutputStream o ^long v]
+  (loop [v v] (let [b (bit-and v 0x7f) v (unsigned-bit-shift-right v 7)] (if (zero? v) (.write o (int b)) (do (.write o (int (bit-or b 0x80))) (recur v))))))
+
+(defn- binary-module
+  "The bytes of a module of one function, type () -> (), whose body nests n structured instructions: OPEN's bytes n times,
+  CLOSE's n times."
+  ^bytes [^long n open close]
+  (let [^bytes open (byte-array open) ^bytes close (byte-array close)
+        body (java.io.ByteArrayOutputStream.)
+        _ (do (.write body 0) (dotimes [_ n] (.write body open 0 (alength open))) (dotimes [_ n] (.write body close 0 (alength close)))
+              (.write body 0x0b))
+        code (java.io.ByteArrayOutputStream.)
+        _ (do (leb! code 1) (leb! code (.size body)) (.writeTo body code))
+        o (java.io.ByteArrayOutputStream.)]
+    (.write o (byte-array [0x00 0x61 0x73 0x6d 0x01 0x00 0x00 0x00]) 0 8)
+    (.write o (byte-array [0x01 0x04 0x01 0x60 0x00 0x00 0x03 0x02 0x01 0x00]) 0 10)
+    (.write o 0x0a) (leb! o (.size code)) (.writeTo code o)
+    (.toByteArray o)))
+
+(def ^:private binary-kinds
+  "KIND -> [OPEN CLOSE]: a structured instruction's opening bytes (its operand, its opcode, its block type) and its end's."
+  {"binary block" [[0x02 0x40] [0x0b]]
+   "binary loop" [[0x03 0x40] [0x0b]]
+   "binary if" [[0x41 0x00 0x04 0x40] [0x0b]]
+   "binary if with else" [[0x41 0x00 0x04 0x40] [0x05 0x0b]]
+   "binary try_table" [[0x1f 0x40 0x00] [0x0b]]
+   "binary try (legacy)" [[0x06 0x40] [0x0b]]})
+
+(defn- decode-module [^bytes b] (fn [] (bin/decode b)))
+
+(defn- refused-binary? [[v d msg] depth bound]
+  (and (= v :refused) (= :nest (:wasm/refused d)) (= depth (:depth d)) (= bound (:max-nest d)) (integer? (:at d))
+       (= (str msg) (str "wasm: the instructions nest " depth " deep at byte " (:at d) ", past MAX-NEST (" bound ")"))))
+
+;; the printer (queue 857, after-tag 167): forms made without a reader
+
+(defn- nested-forms
+  "The items of a module whose function nests n instructions made by WRAP (fn [body] an instruction holding body)."
+  [^long n wrap]
+  [(list 'wasm/type 0 (list 'func [] [])) (list 'wasm/func 0 {:type 0} (loop [i 0 x '(nop)] (if (< i n) (recur (inc i) (wrap x)) x)))])
+
+(def ^:private print-kinds
+  "KIND -> (fn [body] the instruction holding body)."
+  {"printed block" (fn [x] (list 'block {} [x]))
+   "printed if's then" (fn [x] (list 'if {} [x]))
+   "printed if's else" (fn [x] (list 'if {} [] [x]))
+   "printed try's body" (fn [x] (list 'try {} [x] []))
+   "printed try's catch" (fn [x] (list 'try {} [] [(list 'catch 0 [x])]))
+   "printed try's catch_all" (fn [x] (list 'try {} [] [(list 'catch_all [x])]))
+   "printed try_table" (fn [x] (list 'try_table {} [] [x]))})
+
+(defn- print-module [items] (fn [] (wprint/module-text items)))
+
+(defn- refused-print? [[v d msg] depth bound]
+  (and (= v :refused) (= :nest (:wasm/refused d)) (= depth (:depth d)) (= bound (:max-nest d))
+       (= (str msg) (str "wasm: the printed instructions nest " depth " deep, past MAX-NEST (" bound ")"))))
 (defn- read-sexps [s] (fn [] (lex/read-sexps s)))
 
 (defn -main [& args]
@@ -105,6 +173,34 @@
     ;; (1,000,000 flat blocks: refused alike in about 40 s evaluated, the passes before the instructions' linear; by hand)
     (let [v (verdict 1000 (read-module ((instr-kinds "flat block") 10000)))]
       (check (refused-at? v "the instructions" 1001 1000) "flat blocks 10,000 deep refused by name under the default bound, the process alive" (pr-str v)))
+    ;; the binary decoder (after-tag 167, queue 857): a structured instruction's body is a level
+    (doseq [[k [o c]] (sort binary-kinds)]
+      (let [v (verdict 50 (decode-module (binary-module 50 o c)))]
+        (check (= :read (first v)) (str k " 50 deep decoded under a bound of 50") (pr-str v)))
+      (let [v (verdict 50 (decode-module (binary-module 51 o c)))]
+        (check (refused-binary? v 51 50) (str k " 51 deep refused by name under a bound of 50") (pr-str v)))
+      (let [v (verdict 1000 (decode-module (binary-module 1000 o c)))]
+        (check (= :read (first v)) (str k " 1,000 deep decoded under the default bound") (pr-str v)))
+      (let [v (verdict 1000 (decode-module (binary-module 1001 o c)))]
+        (check (refused-binary? v 1001 1000) (str k " 1,001 deep refused by name under the default bound") (pr-str v)))
+      (let [v (verdict 1000 (decode-module (binary-module 1000000 o c)))]
+        (check (refused-binary? v 1001 1000) (str k " 1,000,000 deep refused by name under the default bound, the process alive") (pr-str v))))
+    (let [v (verdict 50 (decode-module (binary-module 1 (apply concat (repeat 600 [0x02 0x40 0x02 0x40 0x0b 0x0b])) [])))]
+      (check (= :read (first v)) "the binary's balance: 600 blocks block block end end side by side decoded under a bound of 50" (pr-str v)))
+    (control (refused-binary? (verdict 1000000000 (decode-module (binary-module 51 [0x02 0x40] [0x0b]))) 51 50)
+             "the bound lifted, binary blocks 51 deep")
+    ;; the printer
+    (doseq [[k wrap] (sort print-kinds)]
+      (let [v (verdict 50 (print-module (nested-forms 50 wrap)))]
+        (check (= :read (first v)) (str k " 50 deep printed under a bound of 50") (pr-str v)))
+      (let [v (verdict 50 (print-module (nested-forms 51 wrap)))]
+        (check (refused-print? v 51 50) (str k " 51 deep refused by name under a bound of 50") (pr-str v))))
+    (let [v (verdict 1000 (print-module (nested-forms 1000 (print-kinds "printed block"))))]
+      (check (= :read (first v)) "printed blocks 1,000 deep printed under the default bound" (pr-str v)))
+    (let [v (verdict 1000 (print-module (nested-forms 1000000 (print-kinds "printed block"))))]
+      (check (refused-print? v 1001 1000) "printed blocks 1,000,000 deep refused by name under the default bound, the process alive" (pr-str v)))
+    (control (refused-print? (verdict 1000000000 (print-module (nested-forms 51 (print-kinds "printed block")))) 51 50)
+             "the bound lifted, printed blocks 51 deep")
     ;; the wast tool (the review's L3): a refusal is a row of its own, "refused: ...", never a crash nor a malformed module's
     ;; rejection
     (let [deep (str "(func " (rep "block " 51) "nop" (rep " end" 51) ")")

@@ -103,6 +103,15 @@ The name section (subsections 0, 1, 2: the module's, the functions', the locals'
 `:name` and `:local-names` when its encoding, from those names, is the original's byte for byte (with the layer's `:name-widths`);
 else it stays a `wasm/custom "name"`.
 
+The instructions' nesting is bounded as the text's is (queue 857, after-tag 167; §7): a structured instruction's body (block,
+loop, if and its else, try_table, the legacy try and its catches) is a level of `instrs`' and `instr`'s recursion, and past
+`lex/*max-nest*` (`REPR_WASM_MAX_NEST`, 1,000) the decoder refuses the module by name: an ex-info "wasm: the instructions nest D
+deep at byte P, past MAX-NEST (M)", ex-data `{:wasm/refused :nest :depth D :max-nest M :at P}`, P the structured instruction's
+opcode, never a `:wasm/malformed` (the module is well formed). A level costs the evaluated decoder 3 calls, so its stack
+(10,000) would hold some 3,330 levels, 3.33 times the bound; 1,000,000 nested blocks died of the evaluator's StackOverflowError
+before the bound and are refused in milliseconds. The bound only refuses: every module the essential checks decode (the
+essential scripts' modules, the wazero tree's and the Go-built ones) decodes and prints to the same forms and bytes as before.
+
 ## 5. Mode :full: the layer
 
 What the forms do not say and the binary does, so that the original prints back byte for byte:
@@ -143,13 +152,17 @@ the instructions' levels (a block, loop, if, try or try_table, flat or folded, a
 instructions"), ex-data `{:wasm/refused :nest :depth D :max-nest M :at P}`, never a malformed text's message. `REPR_WASM_MAX_NEST`
 names another bound: decimal digits naming 1 to 2^63-1, anything else refused naming the variable at the namespace's load. The
 testsuite nests 43 lists and 40 labels deep at most (loop.wast; 82 the two together), a margin of 12 times or more. The binary
-decoder's blocks are not bounded here. The wast tool rows a refusal as `refused: ...`, neither a crash nor a malformed
+decoder bounds its instructions alike (§4). The wast tool rows a refusal as `refused: ...`, neither a crash nor a malformed
 module's rejection. Against the evaluated stack: 999 flat blocks pass the whole wast judge (read, validate, binary round trip,
 print and read back; 847's review). Held by `bin/repr-wasm bounds` (test/wasm/bounds_test.ae), which wasm-essential runs.
 
 `arbace.repr.wasm.print/module-text` prints items as canonical text: flat, numeric indices, explicit `(type N)` uses, every memarg's
 `offset=` and `align=`, floats in hexadecimal (exact), data as one string with `\hh` escapes. Custom sections, names and the data
-count section have no text here (`print-items`: what the text keeps).
+count section have no text here (`print-items`: what the text keeps). Its instructions are bounded as the readers' are (queue 857,
+after-tag 167): a structured instruction's bodies (an if's else and a try's catches each its own) nested past `lex/*max-nest*`
+are refused by name, "wasm: the printed instructions nest D deep, past MAX-NEST (M)", ex-data `{:wasm/refused :nest :depth D
+:max-nest M}`, rather than the evaluator's StackOverflowError (forms made by hand, 1,000,000 nested blocks); what the readers
+take prints (the same bound), and a level costs the evaluated printer 2 calls, 5 times the bound's room.
 
 ## 8. The testsuite (WA2)
 
