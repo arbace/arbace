@@ -130,7 +130,7 @@
 
 (def ^:private alias-paths
   "PATH -> [SIGIL VALUE (fn [alias] text) WANT]: after-tag 193's paths, each a text that uses an alias of VALUE where that
-  path looks through it, WANT :read or MLIR's error. Each path had its own loop: format's, infer's, builtin_checked's,
+  path looks through it, WANT :read, [:prints TEXT] (read, its print holding TEXT: a printer's path) or MLIR's error. Each path had its own loop: format's, infer's, builtin_checked's,
   build's and common's stopped silently after 16, 16, 32, 64 and 64 links, and where the note is (1) the path saw one link
   alone, so that `#a1 = #a0` was enough for a wrong error or a missed one."
   (let [fnc (fn [args body] (str "func.func @f(" args ") {\n  " body "\n  return\n}\n"))
@@ -144,14 +144,16 @@
      "common's affine-map-text: memref.transpose printed (1)"
      ["#" "affine_map<(d0, d1) -> (d1, d0)>"
       #(fnc "%a: memref<2x3xf32>, %i: index" (str "%9 = affine.apply affine_map<(d0) -> (d0)>(%i)\n  %0 = \"memref.transpose\"(%a) <{permutation = " %
-                                                  "}> : (memref<2x3xf32>) -> memref<3x2xf32, strided<[1, 3]>>")) :read]
+                                                  "}> : (memref<2x3xf32>) -> memref<3x2xf32, strided<[1, 3]>>"))
+      [:prints "memref.transpose %a (d0, d1) -> (d1, d0) : memref"]]
      "build's attributes: affine.apply's map"
      ["#" "affine_map<(d0) -> (d0 + 1)>" #(fnc "%i: index" (str "%0 = affine.apply " % "(%i)")) :read]
      "build's types: affine.load's memref"
      ["!" "memref<4xf32>" #(fnc (str "%m: " % ", %i: index") (str "%0 = affine.load %m[%i] : " %)) :read]
      "build's printer: scf.for's index left out"
      ["!" "index" #(fnc (str "%i: " %) (str "%9 = affine.apply affine_map<(d0) -> (d0)>(%i)\n  \"scf.for\"(%i, %i, %i) ({\n  ^bb0(%j: " %
-                                            "):\n    \"scf.yield\"() : () -> ()\n  }) : (" % ", " % ", " % ") -> ()")) :read]
+                                            "):\n    \"scf.yield\"() : () -> ()\n  }) : (" % ", " % ", " % ") -> ()"))
+      [:prints "scf.for %j = %i to %i step %i {"]]
      "builtin_checked's types: a dense literal's shape"
      ["!" "tensor<2xi32>" #(attr (str "dense<[1, 2, 3]> : " %)) "inferred shape of elements literal ([3]) does not match type ([2])"]
      "builtin_checked's attributes: a memref's layout"
@@ -175,6 +177,9 @@
       "custom op 'memref.load' invalid kind of type specified: expected builtin.memref, but found 'tensor<4xf32>'"]
      "format's kind of an attribute: index.constant of a string (1)"
      ["#" "\"x\"" #(str "%0 = index.constant " % "\n") "custom op 'index.constant' invalid kind of attribute specified"]
+     "format's optional attribute: test.format_opt_attr_op_b of a string (1)"
+     ["#" "\"x\"" #(str "test.format_opt_attr_op_b " % "\n")
+      "custom op 'test.format_opt_attr_op_b' expected attribute of type 'builtin.integer', but found attribute '\"x\"'"]
      "format's functional type: llvm.intr.sqrt (1)"
      ["!" "(f32) -> f32" #(fnc "%a: f32" (str "%0 = llvm.intr.sqrt(%a) : " %)) :read]
      "attrs' hand-written class: tbaa_member (1)"
@@ -348,7 +353,9 @@
     (doseq [[k row] (sort-by key alias-paths)]
       (let [want (nth row 3) one (alias-verdict row 1) two (alias-verdict row 2) bound (alias-verdict row 1000)
             [v d msg] (alias-verdict row 1001) links (str "more than MAX-NEST (1000) links (" (first row) "q1000)")]
-        (check (if (= :read want) (= :read (first one)) (= [:error want] one)) (str k ": one alias") (show one))
+        (check (cond (= :read want) (= :read (first one))
+                     (vector? want) (and (= :read (first one)) (str/includes? (nth one 2) (second want)))
+                     :else (= [:error want] one)) (str k ": one alias") (show one))
         (check (= one two) (str k ": 2 links as one") (show two))
         (check (= one bound) (str k ": 1,000 links as one") (show bound))
         (check (and (= :refused v) (= :alias-chain (:mlir/refused d)) (= 1001 (:links d)) (str/includes? (str msg) links))
