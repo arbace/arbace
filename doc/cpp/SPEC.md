@@ -535,6 +535,11 @@ A requires-clause on a template is `^{:cpp/requires e} (cpp/template ...)` (meta
 function `^{:cpp/trailing-requires e}` (§6.2); a `requires requires(...) {...}` is the clause `(cpp/requires ...)`.
 Whether a constraint is satisfied is compile-time only (the oracle); an unsatisfied constraint is a rejection.
 
+The reader does not write that metadata yet: a template with a requires-clause is the whole declaration's text, `(cpp/text ...)`. So is
+a class template's member enumeration defined outside it (`template <class T> enum A<T>::E : T { e };`, [temp.mem.enum], else
+`(cpp/template [...] (cpp/enum ...))`) when its header has a template template parameter or a requires-clause. The native parser
+says which (`:_treq`, the parameters' kinds), not a search of the text (855's review, M1, M2; `rtcheck/enum-header-test`).
+
 ### 8.4 Dependent expressions
 
 An expression that depends on a template parameter is written as any expression (a call `(f x)`, `(.-m x)`, `(-> p m)`,

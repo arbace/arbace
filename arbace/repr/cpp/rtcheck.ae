@@ -267,6 +267,36 @@
                     :else (println (str "control " id " fails as it must (" (str/join " " (map (comp name first) judged)) " differ)")))))))
       @bad)))
 
+(defn enum-header-test
+  "855's review, M1 and M2 (doc/cpp/SPEC.md §18.4): a class template's member enumeration defined outside it ([temp.mem.enum]) keeps
+  its template header, read as the round trip reads from files written under WORK/enum. A header the form cannot hold, with a template
+  template parameter or a requires-clause, is the whole declaration's text, the header with it; the others are the form
+  (cpp/template [...] (enum ...)), the word `requires` in a comment or an attribute's string no requires-clause. Each print read
+  again gives the same forms. Prints a line a check (`enum-header: ... ok` or `enum-header FAIL ...`); returns the number failing."
+  [^String work]
+  (let [dir (str work "/enum")
+        _ (.mkdirs (java.io.File. dir))
+        pre (str "template <class T> struct A { enum E : T; };\ntemplate <template <class> class X> struct TT { enum E : int; };\n"
+                 "template <class T> concept C = true;\ntemplate <class T> requires C<T> struct R { enum E : int; };\n")
+        rd (fn [^String text]
+             (spit-utf8 (str dir "/e.cpp") text)
+             (try (rc/read-cpp-native (str dir "/e.cpp") "e.cpp" "c++20" []) (catch Throwable t {:thrown (str t)})))
+        bad (atom 0)]
+    (doseq [[what head decl] [["a template template parameter" 'cpp/text "template <template <class> class X> enum TT<X>::E : int { e };"]
+                              ["a requires-clause" 'cpp/text "template <class T> requires C<T> enum R<T>::E : int { e };"]
+                              ["a requires-clause's fold" 'cpp/text "template <class T, class... Ts> requires (C<T> && ...) enum A<T>::E : int { e };"]
+                              ["a type parameter" 'cpp/template "template <class T> enum A<T>::E : T { e };"]
+                              ["a constrained parameter" 'cpp/template "template <C T> enum A<T>::E : T { e };"]
+                              ["the word in a comment" 'cpp/template "template <class T> /* requires C */ enum A<T>::E : T { e };"]
+                              ["the word in an attribute's string" 'cpp/template "template <class T> enum [[deprecated(\"requires C\")]] A<T>::E : T { e };"]]]
+      (let [r (rd (str pre decl "\n"))
+            f (last (:forms r))
+            back (when (:forms r) (rd (try (rc/print-cpp (:file-form r) (:forms r)) (catch Throwable t (str t)))))
+            ok (and (seq? f) (= head (first f)) (or (not= head 'cpp/text) (= decl (second f))) (= (:forms r) (:forms back)))]
+        (println (str "enum-header" (if ok ": " " FAIL ") what (if ok " ok" (str ": " (pr-str (or f (:thrown r))) " read again " (pr-str (last (:forms back)))))))
+        (when-not ok (swap! bad inc))))
+    @bad))
+
 (defn deep-shapes
   "queue 855 (after-tag 170): [fast slow], the paths whose evaluated read overflowed the evaluator below the parse's nesting bound
   (doc/cpp/SPEC.md §18.4), name -> (fn [k] a file's text k deep); slow: the ones whose evaluated parse is quadratic, test/cpp/
@@ -659,7 +689,7 @@
                                          " }}\n"))
                         (println (str "rtcheck: recorded " (count rows) " results of " okey " in " rfile)))))
       ;; queue 843: the parse's nesting bound held with the controls (nest-test)
-      (let [ctl-bad (if (and (not record?) (seq controls-file)) (+ (controls work controls-file names qual) (nest-test work)) 0)]
+      (let [ctl-bad (if (and (not record?) (seq controls-file)) (+ (controls work controls-file names qual) (enum-header-test work) (nest-test work)) 0)]
         (System/exit (if (or (seq fails) held-bad unheld shrinks (seq stale) unknown improved-fail (pos? ctl-bad)) 1 0))))))
 
 (defn known-rejected
