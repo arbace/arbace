@@ -220,8 +220,17 @@ equal, no judge differs and one judge is `same`.
     parse's lookahead) before the bad escape always comes first; closer, either may (853's review, F4: the exception
     first at 1 and 3,001 tokens after a refusal at token 2; the refusal first at 4,001 to 4,101 tokens after one at token
     8,192, and at 4,091 after one at token 5,002). With no refusal before it, the exception comes as before.
-  - A summary entry's skip (LLParser's `skipModuleSummaryEntry`) still lexes to its closing parenthesis: a `gv:` tuple
-    5M parentheses deep (10 MB) is refused by name after lexing all of it, in 2.7 GB (the base: 5.8 GB).
+  - A summary entry's skip (LLParser's `skipModuleSummaryEntry`, which scans to the entry's closing parenthesis before
+    the parse reads it) counts the depth (after-tag 186, queue 860): past `*max-nest*` parentheses it stops and hands the
+    entry to the parse, which nests at least as deep (each `(` a value one level deeper, `[` too) and so gives its
+    refusal, `:nest` at that parenthesis at the latest or its error before it, with no token lexed past it. A `gv:`
+    tuple 5M parentheses deep (10 MB) is refused by name in 0.04 s, 0.69 GB, 4,097 tokens lexed (853: 50.0 s, 2.79 GB,
+    10,000,009 tokens; 842: 5.8 GB). An entry that closes reads as before at any depth: the readings (read-module,
+    read-module-items partial: forms, spans, errors) of the 52 files of llvm/test with a summary entry, whole and cut at
+    4,010 places (40 at random a file and 6 inside each summary line), are the base's at the bound of 1,000, at 2 and at
+    3. One order changes: an entry that never closes, deeper than the bound, was the end of file's error (`found end of
+    file while parsing summary entry`) and is now the parse's refusal, `:nest` or an error before it (the 256 cuts that
+    differ at a bound of 3, each such; their forms and spans the base's).
   - Memory follows where the depth sits, not the bound alone (853's review, F5): the parse keeps every token it has asked
     for (it looks back and backtracks) and the forms of what it has read, so the bound acts before the rest of the text
     is lexed, not before the text before the deep part. Evaluated, peak RSS under `ulimit -v` 8 GiB, a 32 MB text made
@@ -272,6 +281,10 @@ llvm-essential step:
 - the lexer (queue 853): a type 100,000 deep refused by name with under 10,000 of its 400,006 tokens lexed, a type and
   metadata 5,000,000 deep (30 MB, 15 MB) refused by name, and the forms of the tokens lexed as asked those of all of them
   lexed first (the side-by-side modules, each kind 40 deep);
+- the summary's skip (queue 860): a summary 5,000,000 deep (10 MB) and one 100,000 deep refused by name with under 10,000
+  tokens lexed; under a bound of 50, an entry that never closes 50 parentheses deep (its innermost tuple empty) and one of
+  60 empty tuples side by side are the end of file's error, one that never closes 51 deep and one that closes 51 deep are
+  refused by name, and an error before 60 parentheses in an entry that closes is that error;
 - type-str's cases and a type 200,000 deep printed within 10 s, its text the expected one;
 - past the :eof (853's review, F1): a string attribute's `=` at the end of the text, in a declaration (`declare void @f()
   "a"=`, with and without a newline) and in a definition, is not read as a module by read-module or by
@@ -282,8 +295,8 @@ llvm-essential step:
   malformed key, each refused as the base refused it, 853's review F2); a constant expression, a metadata
   tuple and a specialized node's field 100,000 deep printed within 10 s, their texts the expected ones, and at 1,000 and
   2,000 those of the recursive printer kept in the test; typed-str of the constant expression at 100,000;
-- its nine controls, the bound lifted for each kind, the whole text lexed first and the recursive printers (a type, a
-  constant expression, a tuple, a field), each failing.
+- its ten controls, the bound lifted for each kind, the whole text lexed first (a type, a summary) and the recursive
+  printers (a type, a constant expression, a tuple, a field), each failing.
 
 ### 6.1 Mode `:full` (LLS18 (a), LL8)
 

@@ -23,6 +23,12 @@
     first, about 400 B each, and a 30 MB type or 15 MB of metadata ran out of memory under 8 GiB); a type 5,000,000 deep
     (30 MB) and metadata 5,000,000 deep (15 MB) refused by name; the forms read from the tokens lexed as asked the forms
     read from all of them lexed first.
+  - The summary's skip (after-tag 186, queue 860): the skip of a summary entry (LLParser's skipModuleSummaryEntry) counts
+    the depth and hands the entry to the parse past the bound, so a summary 5,000,000 deep (10 MB) is refused by name with
+    under 10,000 tokens lexed (842's base lexed all of it: 50 s, 2.8 GB, evaluated); under a bound of 50, an entry that
+    never closes 50 deep (its innermost tuple empty) and one of 60 empty tuples side by side are the end of file's error
+    as before, one that never closes 51 deep is refused by name, and in an entry that closes an error before the depth is still the
+    one given.
   - Past the :eof (853's review, F1): a string attribute's `=` with no value before the end of the text
     (`declare void @f() \"a\"=`, and a define's) is not read as a module, by read-module or by read-module-items: the
     reader steps past the :eof there, and the cursor throws as the arrays of the whole text did (the base's
@@ -81,6 +87,17 @@
 
 (defn- refused-by-name? [[v msg cls] bound]
   (and (= v :refused) (= cls :nest) (str/includes? (str msg) (str "the parse nests beyond MAX-NEST (" bound ")"))))
+
+(def ^:private summary-skips
+  "[what, text, the verdict's judge] under a bound of 50: summary entries the skip meets (after-tag 186)."
+  [["an unclosed summary entry 50 parentheses deep, its innermost tuple empty: the end of file's error"
+    (str "^0 = gv: " (rep "(" 50) ")\n") #(= (take 3 %) [:refused "llvm: line 2: found end of file while parsing summary entry" :llparser])]
+   ["an unclosed summary entry of 60 empty tuples side by side: the end of file's error"
+    (str "^0 = gv: (" (rep "(), " 60) "\n") #(= (take 3 %) [:refused "llvm: line 2: found end of file while parsing summary entry" :llparser])]
+   ["an unclosed summary entry 51 parentheses deep: refused by name" (str "^0 = gv: " (rep "(" 51) "\n") #(refused-by-name? % 50)]
+   ["a summary entry 51 parentheses deep that closes: refused by name" (str "^0 = gv: " (rep "(" 51) (rep ")" 51) "\n") #(refused-by-name? % 50)]
+   ["a summary entry's error before its 60 parentheses: that error, as when the skip went to the end"
+    (str "^0 = gv: (name: =, x: " (rep "(" 60) (rep ")" 60) ")\n") #(and (= :refused (first %)) (str/includes? (str (second %)) "expected a summary value"))]])
 
 (defn- lexed-at-end
   "[verdict tokens-lexed]: read-tokens on the tokens of `text` (all of them lexed first when `eager`), the tokens lexed when
@@ -267,6 +284,16 @@
              (str "a type 100,000 deep refused by name, " (second (lexed-at-end text false)) " tokens lexed of "
                   (second (lexed-at-end text true))))
       (control (lexes-as-asked? text true) "the whole text lexed first, a type 100,000 deep"))
+    ;; the summary's skip (after-tag 186)
+    (let [text ((modules "summary") 5000000) [v k] (lexed-at-end text false)]
+      (check (and (refused-by-name? v rd/*max-nest*) (< (long k) 10000))
+             (str "a summary 5,000,000 deep (" (count text) " chars) refused by name, " k " tokens lexed")))
+    (let [text ((modules "summary") 100000)]
+      (check (lexes-as-asked? text false) "a summary 100,000 deep refused by name, under 10,000 tokens lexed")
+      (control (lexes-as-asked? text true) "the whole text lexed first, a summary 100,000 deep"))
+    (doseq [[what text ok?] summary-skips]
+      (let [v (binding [rd/*max-nest* 50] (read-verdict text))]
+        (check (ok? v) (str what " (a bound of 50): " (second v)))))
     (doseq [k ["type" "metadata"]]
       (let [text ((modules k) 5000000) v (read-verdict text)]
         (check (refused-by-name? v rd/*max-nest*) (str k " nested 5,000,000 deep (" (count text) " chars) refused by name: " (second v)))))
