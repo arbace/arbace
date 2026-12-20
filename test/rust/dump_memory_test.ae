@@ -1,0 +1,93 @@
+(ns rust.dump-memory-test
+  "The native reader's dump verb writes its text as it is made (queue 861, after-tag 185;
+  doc/rust/NATIVE-READER.md, \"What the dump costs\"): seconds, on stage 0, no rustc.
+  - The dump verb's file (native's dump-file) is dump-forms' forms printed, byte for byte, on texts of every kind the
+    writer spells by itself (spans, the dummy span, identifiers, raw ones, lifetimes, token streams, strings, literals,
+    doc comments), with the tokens (--full), as an expression file (--expr), in edition 2015, on an empty file and on
+    rejected ones; nothing but FILE.edn is left beside it.
+  - An error of the facts met at an early item waits for the parse's end: the re-parse budget's refusal alone is
+    reported, its sum running across the items, and a parse error after it is reported instead, as by dump-forms.
+  - The crate's items are given one by one and not kept: parse-file's sink gets the attributes, then each item, and the
+    Crate's :items are [].
+  Modes, run under `ulimit -v 3 GiB` by bounds-test.bash, the negative controls of its memory cases: forms FILE, the
+  dump made as forms, printed whole and written (the dump verb before 861). It must run
+  out of memory on the files the verb writes.
+  Run: test/rust/bounds-test.bash."
+  (:require [arbace.repr.rust.parse :as ps]
+            [arbace.repr.rust.lex :as lx]
+            [arbace.repr.rust.native :as nat]
+            [arbace.string :as str])
+  (:import [java.io File]))
+
+(def ^:private pin {"version" "1.99.1"})
+
+(defn- rep ^String [^String s ^long n] (str/join "" (repeat n s)))
+
+(defn- in-dir
+  "(f DIR) in a new directory of TMPDIR, deleted"
+  [f]
+  (let [d (doto (File/createTempFile "dump-memory" ".d" (File. (or (System/getenv "TMPDIR") ".tmp/tmp"))) (.delete) (.mkdirs))]
+    (try (f d) (finally (doseq [^File x (reverse (file-seq d))] (.delete x))))))
+
+(defn- dumps
+  "[the dump verb's text, dump-forms' forms printed, the files left beside the dump, the verb's message] of text"
+  [^String text ed full expr]
+  (in-dir (fn [^File d]
+            (let [f (str d "/a.rs") _ (spit f text)
+                  msg (#'nat/dump-file (str d "/out") f ed full pin expr)
+                  forms (nat/dump-forms f ed full pin expr)]
+              [(slurp (str d "/out/" f ".edn")) (str (str/join "\n" (map pr-str forms)) "\n")
+               (vec (for [^File x (file-seq (File. (str d "/out"))) :when (.isFile x)] (.getName x))) msg]))))
+
+(def ^:private texts
+  "[WHAT TEXT EDITION EXPR]"
+  [["an empty file" "" 2024 nil]
+   ["attributes, doc comments and lifetimes"
+    "#![allow(dead_code)]\n#![doc = \"a \\\"b\\\" \\\\ \u00e9\"]\n/// doc \"q\" \\\nstruct S<'a, 'r#b>(&'a str, r#fn: u8);\n" 2024 nil]
+   ["items, literals and a raw identifier"
+    (str "#!/bin/x\n// c\nuse a::{b, c as _};\n#[inline(always)]\n#[cfg(any(a = \"b\", c(d)))]\npub fn r#match<'a>(x: &'a [u8; 3]) -> char {\n"
+         "  let y = r#\"a\"b\"#; let z = b\"\\x00\\n\"; let w = c\"k\"; '\\u{1F600}' /* \u00e9 */ }\nmod m { //! in\n  const A: f64 = 1.5e3_f64; }\n") 2024 nil]
+   ["macro calls nested, repeated, not expressions, and in braces"
+    "fn f() { m!(a, n![b + 1; 3], o!(c d), p!{ e, (f [g]) }); vec![vec![1, 2], x!()]; }\nmacro_rules! q { ($x:expr) => { $x >>= 'a' } }\nq!(z(1, w!(2)));\n" 2024 nil]
+   ["macro arguments whose parse as expressions emits errors, not the file's"
+    "fn f() { m!({ path: \"a\", world: \"b\", }); m!(a: b, c); m!({ a: 1 }); m!(x as usize < y, 'a); }\nq!((this: *const ()) => { 1 });\n" 2024 nil]
+   ["9,990 nested brackets in a macro call's braces" (str "m!{" (rep "[" 9990) "x" (rep "]" 9990) "}\n") 2024 nil]
+   ["3,000 nested parentheses" (str "fn f() { let _ = " (rep "(" 3000) "1" (rep ")" 3000) "; }\n") 2024 nil]
+   ["edition 2015" "fn async() { let dyn = \"\\t\"; }\ntrait T { fn f(u8); }\n" 2015 nil]
+   ["an expression file" "{ let x = m!(1, \"two\"); #[a(b)] x }\n" 2024 true]
+   ["a parse error after two items" "fn f() {}\n#[a] fn g() {}\nfn h() { let ; }\n" 2024 nil]
+   ["unbalanced delimiters" "fn f() {}\nfn g( {}\n" 2024 nil]
+   ["a lexer's error" "fn f() { \"unclosed }\n" 2024 nil]
+   ["a byte order mark and CRLF" "\ufefffn f() {\r\n  1;\r\n}\r\n" 2024 nil]])
+
+(defn -main [& [mode file]]
+  (case mode
+    "forms" (do (#'nat/write-dump (str file ".whole") "forms" (nat/dump-forms file 2024 false pin nil)) (System/exit 0))
+    nil)
+  (let [fails (atom 0) n (atom 0)
+        check (fn [ok what] (swap! n inc) (if ok (println "ok  " what) (do (swap! fails inc) (println "FAIL" what))))]
+    (doseq [[what text ed expr] texts full [false true]]
+      (let [[a b left _] (dumps text ed full expr)]
+        (check (and (= a b) (= left ["a.rs.edn"]))
+               (str "the dump verb's file is dump-forms' forms printed: " what (when full ", with the tokens") " (" (count b) " characters)"
+                    (when (not= left ["a.rs.edn"]) (str "; left beside it: " left))))))
+    ;; the facts' errors wait for the parse's end
+    (let [item (fn [nm] (str "fn " nm "() { let _ = " (rep "m!(" 12) "x" (rep ")" 12) "; }\n"))
+          refusal "error: the macro calls' arguments are parsed again past the budget (300 tokens)"]
+      (doseq [[what text want] [["one item under the budget" (item "f") nil]
+                                ["two items past the budget together" (str (item "f") (item "g") "fn h() {}\n") refusal]
+                                ["a parse error after the budget is passed" (str (item "f") (item "g") "fn h() { let ; }\n") :other]]]
+        (binding [nat/*mac-budget* 300]
+          (let [[a b left msg] (dumps text 2024 false nil)]
+            (check (and (= a b) (= left ["a.rs.edn"]) (if (= want :other) (and msg (not= msg refusal)) (= msg want)))
+                   (str "the dump verb under a budget of 300, " what ": " (or msg "read")))))))
+    ;; the items are given as parsed and not kept
+    (let [got (atom [])
+          {:keys [tree]} (binding [ps/*errs* (java.util.ArrayList.) ps/*stash* (java.util.ArrayList.) lx/*late* (java.util.ArrayList.)]
+                           (ps/parse-file (lx/source "#![a]\nfn f() {}\nmod m { fn g() {} fn h() {} }\nfn i() {}\n") 2024
+                                          (fn [what _ _ _] (swap! got conj what))))]
+      (check (and (= [:attrs :item :item :item] @got) (= [] (ps/fget tree :items)))
+             (str "parse-file's sink gets the attributes and the 3 items, the Crate keeps none: " @got)))
+    (println (str "dump-memory-test: " @n " cases, " @fails " failing"))
+    (flush)
+    (System/exit (if (pos? @fails) 1 0))))

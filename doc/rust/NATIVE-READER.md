@@ -264,6 +264,64 @@ the recoveries after the first error; `recover_fn_ptr_with_generics`'s finer cas
 (the message is the same in every branch, they decide only whether the error is returned or emitted, which
 matters inside a speculative parse); `recover_raw_ref_call_args`; the text-direction lints (warnings).
 
+## What the dump costs (queue 861, after-tag 185, 2026-12-20)
+
+Until 861 the dump verb needed about 10 KB of memory a token: stdarch's arm_shared/neon/generated.rs (557,487 tokens)
+took 6.58 GB, and 36,000 small functions (648,001 tokens, 1.67 MB) ran out of memory under `ulimit -v` 8 GiB.
+
+**Where it went.** The base's dump by stage, evaluated on stage 0 (arm64): the live heap each stage adds (after a
+collection, everything before it still held) and the process's peak RSS in the stage. The namespaces themselves hold
+about 455 MB. The files are the first items of neon/generated.rs, and the first of the small functions.
+
+| file | tokens | tokens, live | tree, live | facts, live | `out`'s forms, live | text, live | peak in `out` | peak in the text |
+|---|---|---|---|---|---|---|---|---|
+| neon | 24,963 | 18 MB | 11 MB | 0 | 61 MB | 6 MB | 740 MB | 917 MB |
+| neon | 49,923 | 43 MB | 49 MB | 0 | 141 MB | 11 MB | 929 MB | 1,347 MB |
+| neon | 99,868 | 142 MB | 67 MB | 36 MB | 348 MB | 23 MB | 1,373 MB | 2,142 MB |
+| neon | 199,888 | 184 MB | 221 MB | 53 MB | 720 MB | 46 MB | 2,155 MB | 3,233 MB |
+| functions | 24,985 | 21 MB | 53 MB | 0 | 37 MB | 5 MB | 821 MB | 898 MB |
+| functions | 49,987 | 49 MB | 147 MB | 0 | 133 MB | 9 MB | 1,142 MB | 1,344 MB |
+| functions | 99,991 | 147 MB | 223 MB | 0 | 266 MB | 19 MB | 1,517 MB | 2,092 MB |
+| functions | 199,999 | 179 MB | 491 MB | 0 | 650 MB | 38 MB | 2,470 MB | 3,327 MB |
+
+At 200,000 tokens that is about 1 KB a token for the tokens, 1.2 to 2.6 KB for the parsed tree, and 3.4 to 3.8 KB for the
+same tree as forms. Printing the forms and joining them allocates about 1.5 GB more at the peak, while all of that is held.
+
+**Now** (`arbace.repr.rust.native/dump-file`) neither the forms nor the text is made, and the tree is never held whole:
+- `write-out` writes a value of the parser as `pr-str` of `out`'s form would be, straight to the file.
+- `parse-file` takes a sink, which gets the crate's attributes and then each top-level item as it is parsed. The verb
+  walks the item for its facts, writes it and drops it. The Crate's `:items` are then `[]`.
+- The facts (`rsdump/mac-exprs`, `rsdump/meta`) come after the tree in the dump, so they are written to two files beside
+  it and appended at the end. The dump is `FILE.edn.part` until it is whole, then renamed.
+- The facts parse macro arguments as expressions, and most such errors mean only "not expressions". The walk now runs
+  inside the file's parse, so it runs with the file's error lists unbound (`*errs*`, `*stash*`, `*late*`).
+- The re-parse budget's sum runs across the items as before. A refusal met at an early item waits for the parse's end,
+  since a parse error anywhere in the file comes first.
+- `dump-forms` still gives the forms, for `native-check`, `native-errors` and the tests. Those still cost what the
+  table says.
+
+| file | before | now |
+|---|---|---|
+| neon/generated.rs, 557,487 tokens, a dump of 67 MB | 6.58 GB, 39 s | 1.56 GB, 26 s |
+| 36,000 functions, 648,001 tokens, 65 MB | out of memory | 1.56 GB, 43 s |
+| its first 11,111 functions, 199,999 tokens | 2.98 GB, 18 s | 1.08 GB, 15 s |
+
+The dumps are the base's byte for byte where the base makes one: these, and by SHA-256 the essential round trip's 8
+files and 200 drawn at random from rust-src and rustc's sources, also with `--full`. What is left is the tokens, about 1 KB each, held to
+the end because the parser looks ahead in them, and the collector's headroom over what is live (`GOGC` 200). These are peak
+RSS: under `ulimit -v`, which counts the address space stage 0 reserves, neon/generated.rs needs 3.5 GiB.
+
+**Not bounded:** one top-level item is still held whole as a tree, so a file that is a single module gains only the
+forms and the text: 199,999 tokens of functions inside one `mod a { }` take 2.12 GB.
+
+**The checks** (test/rust/dump_memory_test.ae, run by bounds-test.bash):
+- the verb's file is `dump-forms`' forms printed, on texts of every kind, with the tokens, as an expression file, rejected
+  and deep, with macro arguments that are not expressions, and nothing else is left beside it;
+- the budget's refusal runs across the items and gives way to a later parse error;
+- the sink's items are not kept;
+- under `ulimit -v` 3 GiB, the dump of 50,000 tokens of functions and the dump of one macro call of 150,000 tokens are
+  written. The controls, the same made whole as before 861, run out of memory.
+
 ## The nesting bound (queue 845, after-tag 72, 2026-12-20)
 
 rustc's parser has no depth bound: it grows its stack (`ensure_sufficient_stack`). Before 845 the native reader had none either.

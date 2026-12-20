@@ -32,10 +32,11 @@
   (:require [arbace.repr.rust.lex :as lx]
             [arbace.repr.rust.parse :as ps]
             [arbace.repr.rust.stack :as stk]
+            [arbace.java.io :as jio]
             [arbace.string :as str])
   (:import [arbace.repr.rust.lex Tok Src]
            [arbace.repr.rust.parse Sp Id Lt TS TT]
-           [java.io File]))
+           [java.io File Writer]))
 
 (set! *warn-on-reflection* true)
 
@@ -117,6 +118,53 @@
                   (instance? TT x) (tree-at src toks mt (.-open ^TT x))
                   :else x))]
     (o x)))
+
+;; The dump's text written from the parser's values (queue 861, after-tag 185): `out`'s forms cost 2 to 3 KB a token
+;; and their pr-str as much again in passing, so the dump verb makes neither.
+(defn- write-out
+  "(pr-str (out x)) written to w, no form made: only the atoms are printed (print-method)"
+  [x ^Writer w ^Src src ^objects toks ^ints mt ^long ed]
+  (letfn [(atom! [x] (print-method x w))
+          (span! [^long lo ^long hi]
+            (if (and (zero? lo) (zero? hi))
+              (.write w "nil")
+              (let [l1 (lx/line-of src lo) l2 (if (== hi lo) l1 (lx/line-of src hi))]
+                (.write w (str "[" l1 " " (lx/col-of src lo l1) " " l2 " " (lx/col-of src hi l2) "]")))))
+          (stream! [^long from ^long to]
+            (.write w "(TokenStream [")
+            (loop [i from]
+              (when (< i to)
+                (when (> i from) (.write w " "))
+                (let [^Tok t (aget toks (int i))]
+                  (if (contains? lx/open-delims (.-kind t))
+                    (do (group! i) (recur (inc (aget mt (int i)))))
+                    (do (.write w "(Token (Token :kind ") (atom! (token-kind-out t)) (.write w " :span ") (span! (.-lo t) (.-hi t))
+                        (.write w ") ") (.write w (name (.-sp t))) (.write w ")")
+                        (recur (inc i)))))))
+            (.write w "])"))
+          (group! [^long i]
+            (stk/ensure-sufficient-stack
+             (let [^Tok o (aget toks (int i)) c (aget mt (int i)) ^Tok cl (aget toks c)]
+               (.write w "(Delimited (DelimSpan :open ") (span! (.-lo o) (.-hi o)) (.write w " :close ") (span! (.-lo cl) (.-hi cl))
+               (.write w (str ") (DelimSpacing :open " (name (.-sp o)) " :close " (name (.-sp cl)) ") " (delim-names (.-kind o)) " "))
+               (stream! (inc i) c)
+               (.write w ")"))))
+          (elems! [^String open xs ^String close]
+            (stk/ensure-sufficient-stack
+             (.write w open)
+             (loop [xs (seq xs) more false]
+               (when xs (when more (.write w " ")) (o! (first xs)) (recur (next xs) true)))
+             (.write w close)))
+          (o! [x]
+            (cond (seq? x) (elems! "(" x ")")
+                  (vector? x) (elems! "[" x "]")
+                  (instance? Sp x) (span! (.-lo ^Sp x) (.-hi ^Sp x))
+                  (instance? Id x) (do (.write w "(id ") (atom! (print-name (.-name ^Id x) ed)) (.write w " 0)"))
+                  (instance? Lt x) (do (.write w "(lifetime ") (atom! (.-name ^Id (.-ident ^Lt x))) (.write w ")"))
+                  (instance? TS x) (stream! (.-from ^TS x) (.-to ^TS x))
+                  (instance? TT x) (group! (.-open ^TT x))
+                  :else (atom! x)))]
+    (o! x)))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Meta items (rustc_ast::attr: AttrItem::meta, MetaItem::from_tokens, MetaItemLit, LitKind)
@@ -292,11 +340,11 @@
 (defn- mac-budget ^long [^long ntoks]
   (let [b *mac-budget*] (long (if (number? b) b (b ntoks)))))
 
-(defn- facts
-  "[mac-exprs meta re-parsed] of a tree, internal values (re-parsed: the argument tokens the macro calls parsed again)"
-  [tree ^Src src ^objects toks ^ints mt ^long ed]
-  (let [macs (java.util.ArrayList.) metas (java.util.ArrayList.)
-        budget (mac-budget (alength toks)) spent (long-array 1)]
+(defn- facts-walk
+  "The walk of a tree that gives its facts as it meets them, internal values: (mac! [span kind exprs]) and
+  (meta! [span meta-item]); spent: the argument tokens the macro calls parsed again so far (a file's, across its walks)"
+  [tree ^Src src ^objects toks ^ints mt ^long ed ^longs spent mac! meta!]
+  (let [budget (mac-budget (alength toks))]
     (letfn [(walk [x]
               (cond
                 (seq? x)
@@ -320,16 +368,23 @@
                                        ^Tok o (aget toks (int (dec (.-from ts))))]
                                    (throw (ex-info msg {:rust-mac-budget budget :diag {:msg msg :lo (.-lo o) :hi (.-hi o) :code nil}})))))
                              (when-let [[kind es] (ps/mac-args src toks mt ed (.-from ts) (.-to ts) (= delim 'Bracket))]
-                               (.add macs [(ps/fget (ps/fget d :dspan) :open) kind es])
+                               (mac! [(ps/fget (ps/fget d :dspan) :open) kind es])
                                (doseq [e es] (walk e))))))
                      (and (= h 'Attribute) (identical? k2 :kind))
-                     (do (when-let [m (attr-meta x toks mt)] (.add metas [(ps/fget x :span) m]))
+                     (do (when-let [m (attr-meta x toks mt)] (meta! [(ps/fget x :span) m]))
                          (walk (ps/fget x :kind)))
                      :else (doseq [c x] (walk c)))))
                 (vector? x) (stk/ensure-sufficient-stack (doseq [c x] (walk c)))
                 :else nil))]
       (walk tree))
-    [(vec macs) (vec metas) (aget ^longs spent 0)]))
+    nil))
+
+(defn- facts
+  "[mac-exprs meta re-parsed] of a tree, internal values (re-parsed: the argument tokens the macro calls parsed again)"
+  [tree ^Src src ^objects toks ^ints mt ^long ed]
+  (let [macs (java.util.ArrayList.) metas (java.util.ArrayList.) spent (long-array 1)]
+    (facts-walk tree src toks mt ed spent (fn [m] (.add macs m)) (fn [m] (.add metas m)))
+    [(vec macs) (vec metas) (aget spent 0)]))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; The dump
@@ -350,18 +405,19 @@
 
 (declare read-error)
 
-(defn dump-forms
-  "A file's dump as the helper's forms: [(rsdump/config {...}) tree (rsdump/mac-exprs [...])
-  (rsdump/meta [...]) (rsdump/comments [...]) or (rsdump/tokens [...])], or with an error, rustc's
-  first error of the parse, [(rsdump/config {...}) (rsdump/error MSG) (rsdump/diagnostic {:message
-  :code :span [l1 c1 l2 c2]})]"
-  [^String file ^long ed full pin expr]
-  (let [f (File. file)
-        raw (java.nio.file.Files/readAllBytes (.toPath f))
-        text (String. ^bytes raw "UTF-8")
-        cfg (list 'rsdump/config (apply array-map :rustc (get pin "version") :rustc-commit (get pin "commit") :rustc-driver (get pin "driver")
-                                        :edition ed :file file :abs (.getCanonicalPath f) :sha256 (sha256 raw) :helper *helper*
-                                        (when expr [:expr true])))
+(defn- file-bytes ^bytes [^String file] (java.nio.file.Files/readAllBytes (.toPath (File. file))))
+
+(defn- config-form [^String file ^bytes raw ^long ed pin expr]
+  (let [f (File. file)]
+    (list 'rsdump/config (apply array-map :rustc (get pin "version") :rustc-commit (get pin "commit") :rustc-driver (get pin "driver")
+                                :edition ed :file file :abs (.getCanonicalPath f) :sha256 (sha256 raw) :helper *helper*
+                                (when expr [:expr true])))))
+
+(defn- read-dump-of
+  "The file's parse (raw its bytes) for a dump: (done src tree toks mt)'s value, or the forms of a file
+  rejected, [cfg (rsdump/error MSG) (rsdump/diagnostic {...})]; sink: parse-file's, with src first"
+  [cfg ^bytes raw ^long ed expr sink done]
+  (let [text (String. raw "UTF-8")
         errs (java.util.ArrayList.)
         late (java.util.ArrayList.)
         stash (java.util.ArrayList.)
@@ -371,27 +427,101 @@
                   (list 'rsdump/diagnostic (array-map :message (:msg d) :code (:code d) :span (ps/diag-span src d)))])]
     (try
       (let [{:keys [tree toks mt]} (binding [ps/*errs* errs ps/*stash* stash lx/*late* late]
-                                     (if expr (ps/parse-expr-file src ed) (ps/parse-file src ed)))]
+                                     (if expr (ps/parse-expr-file src ed) (ps/parse-file src ed (when sink (partial sink src)))))]
         (if-let [d (or (first errs) (first stash) (first late))]
           (reject d)
-          (let [[macs metas] (facts tree src toks mt ed)
-                o (fn [x] (out x src toks mt ed))]
-            [cfg
-             (o tree)
-             (list 'rsdump/mac-exprs (mapv (fn [[sp k es]] [(o sp) k (o (vec es))]) macs))
-             (list 'rsdump/meta (mapv (fn [[sp m]] [(o sp) (o m)]) metas))
-             (if full
-               (list 'rsdump/tokens (lx/raw-tokens src ed false (boolean expr)))
-               (list 'rsdump/comments (lx/raw-tokens src ed true (boolean expr))))])))
+          (done src tree toks mt)))
       (catch Throwable e
-        (cond (and (identical? e ps/perr) (or (first errs) (first stash))) (reject (or (first errs) (first stash)))
+        (cond (instance? java.io.IOException e) (throw e)   ; the dump's writer, never the reader
+              (and (identical? e ps/perr) (or (first errs) (first stash))) (reject (or (first errs) (first stash)))
               (:diag (ex-data e)) (reject (:diag (ex-data e)))
               :else [cfg (list 'rsdump/error (read-error e errs))])))))
+
+(defn dump-forms
+  "A file's dump as the helper's forms: [(rsdump/config {...}) tree (rsdump/mac-exprs [...])
+  (rsdump/meta [...]) (rsdump/comments [...]) or (rsdump/tokens [...])], or with an error, rustc's
+  first error of the parse, [(rsdump/config {...}) (rsdump/error MSG) (rsdump/diagnostic {:message
+  :code :span [l1 c1 l2 c2]})]"
+  [^String file ^long ed full pin expr]
+  (let [raw (file-bytes file) cfg (config-form file raw ed pin expr)]
+    (read-dump-of cfg raw ed expr nil
+                  (fn [^Src src tree toks mt]
+                    (let [[macs metas] (facts tree src toks mt ed)
+                          o (fn [x] (out x src toks mt ed))]
+                      [cfg
+                       (o tree)
+                       (list 'rsdump/mac-exprs (mapv (fn [[sp k es]] [(o sp) k (o (vec es))]) macs))
+                       (list 'rsdump/meta (mapv (fn [[sp m]] [(o sp) (o m)]) metas))
+                       (if full
+                         (list 'rsdump/tokens (lx/raw-tokens src ed false (boolean expr)))
+                         (list 'rsdump/comments (lx/raw-tokens src ed true (boolean expr))))])))))
 
 (defn- write-dump [^String out-dir ^String file forms]
   (let [o (File. (str out-dir "/" file ".edn"))]
     (.mkdirs (.getParentFile o))
     (spit o (str (str/join "\n" (map pr-str forms)) "\n"))))
+
+(defn- dump-file
+  "dump-forms' forms written as write-dump writes them, byte for byte, with no form made and no tree held
+  whole (queue 861, after-tag 185): a crate root's top-level items are written as they are parsed, their
+  facts into two files beside the dump, appended to it after the tree. The dump is written as
+  OUT/FILE.edn.part and renamed at its end. Gives nil, or a rejected file's message (its dump the
+  error's forms). An error of the facts (the re-parse budget's) waits for the parse's end, whose errors
+  come first, as when the facts were walked after it."
+  [^String out-dir ^String file ^long ed full pin expr]
+  (let [raw (file-bytes file) cfg (config-form file raw ed pin expr)
+        o (File. (str out-dir "/" file ".edn"))
+        part (File. (str o ".part")) macs (File. (str o ".mac-exprs")) metas (File. (str o ".meta"))
+        spent (long-array 1) failed (volatile! nil)]
+    (.mkdirs (.getParentFile o))
+    (try
+      (let [forms
+            (with-open [^Writer w (jio/writer part) ^Writer macw (jio/writer macs) ^Writer metaw (jio/writer metas)]
+              (let [nmac (volatile! 0) nmeta (volatile! 0) nitem (volatile! 0)
+                    sep! (fn [n ^Writer w] (when (pos? (long @n)) (.write w " ")) (vswap! n inc))
+                    put! (fn [x ^Writer w src toks mt] (write-out x w src toks mt ed))
+                    ;; a part of the tree: its facts (the errors of the macro arguments' parses, which are not the
+                    ;; file's, kept from the file's lists: this runs inside its parse)
+                    walk! (fn [x ^Src src ^objects toks ^ints mt]
+                            (when-not @failed
+                              (try (binding [ps/*errs* nil ps/*stash* nil lx/*late* nil]
+                                     (facts-walk x src toks mt ed spent
+                                                 (fn [[sp k es]] (sep! nmac macw) (put! [sp k (vec es)] macw src toks mt))
+                                                 (fn [m] (sep! nmeta metaw) (put! m metaw src toks mt))))
+                                   (catch java.io.IOException e (throw e))
+                                   (catch Throwable e (vreset! failed e)))))
+                    append! (fn [^String head ^File f ^Writer fw]
+                              (.close fw)
+                              (.write w head)
+                              (with-open [r (jio/reader f)] (jio/copy r w))
+                              (.write w "])\n"))
+                    sink (fn [src what x toks mt]
+                           (walk! x src toks mt)
+                           (when-not @failed
+                             (case what
+                               :attrs (do (.write w "(Crate :attrs ") (put! x w src toks mt) (.write w " :items ["))
+                               :item (do (sep! nitem w) (put! x w src toks mt)))))]
+                (.write w (pr-str cfg)) (.write w "\n")
+                (read-dump-of cfg raw ed expr sink
+                              (fn [^Src src tree toks mt]
+                                (when expr (walk! tree src toks mt))
+                                (when-let [e @failed] (throw e))
+                                (if expr
+                                  (put! tree w src toks mt)
+                                  (do (.write w "] :spans ") (put! (ps/fget tree :spans) w src toks mt) (.write w " :is_placeholder false)")))
+                                (.write w "\n")
+                                (append! "(rsdump/mac-exprs [" macs macw)
+                                (append! "(rsdump/meta [" metas metaw)
+                                (.write w (if full "(rsdump/tokens [" "(rsdump/comments ["))
+                                (let [n (volatile! 0)]
+                                  (lx/each-raw-token src ed (not full) (boolean expr) (fn [t] (sep! n w) (print-method t w))))
+                                (.write w "])\n")
+                                nil))))]
+        (if forms
+          (do (write-dump out-dir file forms) (second (second forms)))
+          (do (java.nio.file.Files/move (.toPath part) (.toPath o) (into-array java.nio.file.CopyOption [java.nio.file.StandardCopyOption/REPLACE_EXISTING]))
+              nil)))
+      (finally (.delete part) (.delete macs) (.delete metas)))))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; The tree verb: rsdump tree's texts (tools/rsdump's transcoder in Mode::Tree and Mode::Lines, the
@@ -578,11 +708,9 @@
         bad (volatile! 0)]
     (binding [*helper* (str "native" (when-let [h (get opts "--helper-hash")] (str ":" h)))]
       (doseq [f (files-of opts args)]
-        (let [forms (dump-forms f ed (get opts "--full") pin (get opts "--expr"))]
-          (when (some #(and (seq? %) (= 'rsdump/error (first %))) forms)
-            (vswap! bad inc)
-            (binding [*out* *err*] (println "native:" f (second (second forms)))))
-          (write-dump out f forms))))
+        (when-let [msg (dump-file out f ed (get opts "--full") pin (get opts "--expr"))]
+          (vswap! bad inc)
+          (binding [*out* *err*] (println "native:" f msg)))))
     (if (zero? @bad) 0 1)))
 
 (defn- judge-controls
