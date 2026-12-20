@@ -417,6 +417,15 @@
           (ins! (list ld (vr a) (mem (X a) (X 17))))))
     (deflabel! done))))
 
+(defn- far-chunks!
+  "(f OFFSET WIDTH) for each of the n bytes' chunks, the base registers rs (owned) moved every 512 bytes: a pair's offset
+  reaches 504 (queue 862: copies over 512 bytes)."
+  [n rs f]
+  (doseq [[i w] (chunks n)]
+    (when (and (pos? i) (zero? (mod i 512)))
+      (doseq [r rs] (ins! (list 'add (X r) (X r) (imm 512)))))
+    (f (mod i 512) w)))
+
 (defn- host-range!
   "A new register holding the host's address of the n bytes at the guest address register a (n <= max-inline), through the
   window holding all of them (the writable ones when write, else the read-only data's too), else a branch to the slow exit."
@@ -427,7 +436,8 @@
         (ins! (list 'sub (X 16) (X a) (X g)))
         (ins! (list 'cmp (X 16) (X lim)))
         (bcond! "hs" nxt)
-        (when (> n 8)
+        ;; emit --range-first leaves the last bytes' test out (a control: a range past the window's end)
+        (when (and (> n 8) (not (:range-first *abi-mutants*)))
           (ins! (list 'add (X 17) (X 16) (imm (- n 8))))
           (ins! (list 'cmp (X 17) (X lim)))
           (bcond! "hs" nxt))
@@ -437,7 +447,7 @@
     (if write
       (b! slow)
       (do (ro-test! a n slow)
-          (when (> n 8)
+          (when (and (> n 8) (not (:range-first *abi-mutants*)))
             (ins! (list 'add (X 16) (X 16) (imm (- n 8))))
             (ins! (list 'cmp (X 16) (X 17)))
             (bcond! "hs" slow))
@@ -470,12 +480,13 @@
           (ins! (list 'sub (X 16) (X 16) (imm 1)))
           (ins! (list 'cmp (X 16) (imm (dec n))))
           (bcond! "lo" (slow-label!)))
-        (doseq [[i w] (chunks n)]
-          (if (= w 16)
-            (do (ins! (list 'ldp (X t1) (X t2) (mem (X hs) (imm i))))
-                (ins! (list 'stp (X t1) (X t2) (mem (X hd) (imm i)))))
-            (do (ins! (list (ld-of w) (width-reg w t1) (mem (X hs) (imm i))))
-                (ins! (list (st-of w) (width-reg w t1) (mem (X hd) (imm i)))))))
+        (far-chunks! n [hs hd]
+          (fn [i w]
+            (if (= w 16)
+              (do (ins! (list 'ldp (X t1) (X t2) (mem (X hs) (imm i))))
+                  (ins! (list 'stp (X t1) (X t2) (mem (X hd) (imm i)))))
+              (do (ins! (list (ld-of w) (width-reg w t1) (mem (X hs) (imm i))))
+                  (ins! (list (st-of w) (width-reg w t1) (mem (X hd) (imm i))))))))
         (doseq [r [t1 t2 hs hd]] (release! r))
         (when down (release! dr)) (when sown (release! sr))))))
 
@@ -493,10 +504,11 @@
             hd (host-range! dr n true)
             t (when-not (zero? b) (let [t (alloc!)] (mov-imm! t (unchecked-multiply b 0x0101010101010101)) t))
             z (fn [w] (if t (width-reg w t) (if (>= w 8) '(reg xzr) '(reg wzr))))]
-        (doseq [[i w] (chunks n)]
-          (if (= w 16)
-            (ins! (list 'stp (z 8) (z 8) (mem (X hd) (imm i))))
-            (ins! (list (st-of w) (z w) (mem (X hd) (imm i))))))
+        (far-chunks! n [hd]
+          (fn [i w]
+            (if (= w 16)
+              (ins! (list 'stp (z 8) (z 8) (mem (X hd) (imm i))))
+              (ins! (list (st-of w) (z w) (mem (X hd) (imm i)))))))
         (when t (release! t))
         (release! hd)
         (when down (release! dr))))))
