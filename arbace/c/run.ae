@@ -139,6 +139,73 @@
           :else [id :fail (str (if same-status "differ stdout" (str "differ status " (if (keyword? st) (name st) st) " (gcc " (if (keyword? want) (name want) want) ")"))
                                (when (seq fault) (str " " fault)) ld)])))))
 
+;; after-tag 131 (queue 852): a class of test/c/divergences.edn (and divergences-aot.edn) takes a row by :tests (its ids) or
+;; :match, as reap's classify (test/reap/main.ae) and llvmi's (arbace.llvm.check) read them; C's judges read :match alone
+;; before, so a class written with :tests took nothing and its rows fell to a later class or failed, without a word. A key
+;; the judges do not read, and a class that can take no row, are refused by name.
+
+(def class-keys
+  "The keys a class of C's run judges (test/c/divergences.edn, divergences-aot.edn) may carry: :id, :match (regexes over
+  \"RESULT REASON\") and :tests (program ids), which the judges read, and the prose :title, :kind, :why and :decided."
+  #{:id :title :kind :why :decided :match :tests})
+
+(defn class-problems
+  "The problems of CLASSES (the forms of the classes file FILE) for a judge that reads the keys `ks` (default class-keys),
+  each naming the class: a key outside `ks` (another judge's :programs, :levels, :results, :ids ... would be ignored
+  silently), a :match that is not a vector of regexes, a :tests that is not a vector of ids, a class that can take no row
+  (no :match regex and no :tests id: test/c/divergences.edn's :speed-benchmarks and :ub-na had :match [] before :tests was
+  read), and an :id that is not a keyword or is not unique."
+  ([file classes] (class-problems file classes class-keys))
+  ([file classes ks]
+   (let [ids (frequencies (map :id (filter map? classes)))]
+     (vec
+      (concat
+       (when-not (vector? classes) [(str file ": not a vector of classes")])
+       (for [[i c] (map-indexed vector (if (sequential? classes) classes []))
+             :let [who (str file ": class " (if (and (map? c) (:id c)) (pr-str (:id c)) (str "#" (inc i))))]
+             p (if-not (map? c)
+                 [(str who ": not a map")]
+                 (concat
+                  (when-not (keyword? (:id c)) [(str who ": its :id is not a keyword")])
+                  (when (and (:id c) (< 1 (get ids (:id c) 0))) [(str who ": its :id is not unique")])
+                  (for [k (sort-by str (remove ks (keys c)))]
+                    (str who " carries " k ", a key the judge does not read (it reads " (str/join " " (sort-by str (filter #{:match :tests} ks))) ")"))
+                  (when (and (contains? c :match) (not (and (vector? (:match c)) (every? #(instance? java.util.regex.Pattern %) (:match c)))))
+                    [(str who ": its :match is not a vector of regexes")])
+                  (when (and (contains? c :tests) (not (and (vector? (:tests c)) (every? string? (:tests c)))))
+                    [(str who ": its :tests is not a vector of program ids")])
+                  (when (and (empty? (:match c)) (empty? (when (ks :tests) (:tests c))))
+                    [(str who " can take no row: no :match regex" (when (ks :tests) " and no :tests id"))])))]
+         p))))))
+
+(defn read-classes
+  "The classes of FILE for C's run judges (class-problems' keys `ks`): its forms, or an ex-info naming each problem."
+  ([^String file] (read-classes file class-keys))
+  ([^String file ks]
+   (let [cs (read-string (slurp file))
+         ps (class-problems file cs ks)]
+     (when (seq ps) (throw (ex-info (str/join "\n" ps) {:ci/classes file :problems ps})))
+     cs)))
+
+(defn classes-or-exit
+  "read-classes, or each problem printed on the standard error (WHO's) and the exit status 2."
+  ([who file] (classes-or-exit who file class-keys))
+  ([who file ks]
+   (try (read-classes file ks)
+        (catch arbace.lang.ExceptionInfo e
+          (if-let [ps (:problems (ex-data e))]
+            (binding [*out* *err*]
+              (doseq [p ps] (println (str who ": " p)))
+              (System/exit 2))
+            (throw e))))))
+
+(defn classify
+  "A row [ID RESULT REASON]'s class id: the first of CLASSES that names ID in :tests or one of whose :match finds \"RESULT
+  REASON\" (reap's classify, llvmi's), else nil."
+  [classes [id r reason]]
+  (let [s (str (name r) " " reason)]
+    (some (fn [c] (when (or (some #{id} (:tests c)) (some #(re-find % s) (:match c))) (:id c))) classes)))
+
 (defn- link-refusal?
   "A record's row refused by C's link's rule of an unresolved function (check-unresolved's :link-unresolved, queue 837)."
   [r reason]
@@ -235,6 +302,23 @@
      (when-let [f (not-empty file)]
        (spit f (apply str (map #(str (line %) "\n") failing)) :append true)))))
 
+(defn judge-rows
+  "The judge's rows of the corpora judged in WORK (CORPUS/list.tsv, nodes.tsv, run.tsv): each program's result against
+  REFS (gcc's runs or its own verdict, by id), a known row's reason from KNOWN (test/c/check-known.edn's map), a non-pass's
+  class from CLASSES (classify: :tests, then :match) as the row's fourth item, nil when none takes it."
+  [work refs classes known corpora]
+  (vec (for [c corpora
+             :let [nodes (into {} (map (juxt first identity) (tsv (str work "/" c "/nodes.tsv"))))
+                   runs (into {} (map (juxt first identity) (tsv (str work "/" c "/run.tsv"))))]
+             [id] (tsv (str work "/" c "/list.tsv"))]
+         (let [row (result id (get refs id) (get nodes id) (get runs id))
+               ;; the mirror's copies of the torture tests share their entries
+               kr (or (get known id) (get known (str/replace id "torture-execute-mirror/" "torture-execute/")))
+               row (if (and (not= :pass (second row)) kr (not (str/starts-with? (str (nth row 2)) "internal: ")))
+                     [id :fail (str "known " kr " (" (nth row 2) ")")]
+                     row)]
+           (if (= :pass (second row)) row (conj row (classify classes row)))))))
+
 (defn- judge
   "judge WORK REF DIVERGENCES [--record] CORPUS...: each program's result against gcc's run and the classes, and against
   the committed record (compare-record)."
@@ -244,22 +328,9 @@
         _ (when-let [m (and record (subset-record-refusal work corpora))]
             (binding [*out* *err*] (println "ci judge:" m)) (System/exit 2))
         refs (into {} (map (juxt :id identity) (read-all-forms reff)))
-        classes (read-string (slurp divf))
+        classes (classes-or-exit "ci judge" divf)
         known (let [f (java.io.File. "test/c/check-known.edn")] (if (.exists f) (read-string (slurp f)) {}))
-        klass (fn [[_ r reason]]
-                (let [s (str (name r) " " reason)]
-                  (some (fn [c] (when (some #(re-find % s) (:match c)) (:id c))) classes)))
-        rows (vec (for [c corpora
-                        :let [nodes (into {} (map (juxt first identity) (tsv (str work "/" c "/nodes.tsv"))))
-                              runs (into {} (map (juxt first identity) (tsv (str work "/" c "/run.tsv"))))]
-                        [id] (tsv (str work "/" c "/list.tsv"))]
-                    (let [row (result id (get refs id) (get nodes id) (get runs id))
-                          ;; the mirror's copies of the torture tests share their entries
-                          kr (or (get known id) (get known (str/replace id "torture-execute-mirror/" "torture-execute/")))
-                          row (if (and (not= :pass (second row)) kr (not (str/starts-with? (str (nth row 2)) "internal: ")))
-                                [id :fail (str "known " kr " (" (nth row 2) ")")]
-                                row)]
-                      (if (= :pass (second row)) row (conj row (klass row))))))
+        rows (judge-rows work refs classes known corpora)
         cmp (compare-record rows "test/c/check-linux-amd64.edn" corpora)
         failing (filter #(and (not= :pass (second %)) (nil? (nth % 3 nil))) rows)]
     (spit (str work "/results.edn") (str "[\n" (str/join "\n" (map pr-str rows)) "\n]\n"))
@@ -346,13 +417,9 @@
     ;; divergences RESULTS CLASSES: the recorded check's non-passes, each in a class or listed
     (let [[resf divf] args
           rows (read-string (slurp resf))
-          classes (read-string (slurp divf))
-        known (let [f (java.io.File. "test/c/check-known.edn")] (if (.exists f) (read-string (slurp f)) {}))
-          klass (fn [[_ r reason]]
-                  (let [s (str (name r) " " reason)]
-                    (some (fn [c] (when (some #(re-find % s) (:match c)) (:id c))) classes)))
+          classes (classes-or-exit "ci divergences" divf)
           non (remove #(= :pass (second %)) rows)
-          by (group-by klass non)]
+          by (group-by #(classify classes %) non)]
       (println (count rows) "programs," (- (count rows) (count non)) "pass")
       (doseq [c classes] (println (format "  %-22s %5d  %s" (name (:id c)) (count (get by (:id c))) (:title c))))
       (doseq [r (get by nil)] (println "UNCLASSED" (pr-str r)))

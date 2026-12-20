@@ -578,6 +578,66 @@
         (is (= ["ci-run/b.c" "ci-run/c.c"] (mapv first (:regressions c)))))
       (finally (doseq [f (reverse (file-seq work))] (.delete ^java.io.File f))))))
 
+;; after-tag 131 (queue 852): C's judges take a row by a class's :tests (its ids) as by its :match, as reap's classify does; a
+;; class carrying a key the judge does not read, or able to take no row, is refused by name. The control: a row a class takes by
+;; :tests alone (a failure in no class without it), judged by C's judge (judge-rows on a made-up work directory) as by reap's
+
+(defn- class-of [id kw & {:as m}] (merge {:id id :title "t" :kind kw :why "w" :decided "d"} m))
+
+(deftest classes-by-tests-as-reap
+  (require 'reap.main)
+  (let [reap-classify (resolve 'reap.main/classify)
+        work (doto (java.io.File. (str (System/getProperty "user.dir") "/.tmp/judge-test-tests-852")) (.mkdirs))
+        d (doto (java.io.File. work "judge-zz") (.mkdirs))
+        sum "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        refs {"judge-zz/x.c" {:id "judge-zz/x.c" :status 0 :stdout sum} "judge-zz/y.c" {:id "judge-zz/y.c" :status 0 :stdout sum}}
+        classes [(class-of :by-tests :na :match [] :tests ["judge-zz/x.c"])
+                 (class-of :by-match :deferred :match [#"^fail differ status 7 "])]]
+    (try
+      (spit (java.io.File. d "list.tsv") "judge-zz/x.c\t.\tgnu23\t\tx.c\njudge-zz/y.c\t.\tgnu23\t\ty.c\n")
+      (spit (java.io.File. d "nodes.tsv") "judge-zz/x.c\tok\t\t\t\njudge-zz/y.c\tok\t\t\t\n")
+      (spit (java.io.File. d "run.tsv") (str "judge-zz/x.c\t1\t" sum "\t0\t\njudge-zz/y.c\t0\t" sum "\t0\t\n"))
+      (let [rows (run/judge-rows (.getPath work) refs classes {} ["judge-zz"])
+            bare (run/judge-rows (.getPath work) refs (mapv #(dissoc % :tests) classes) {} ["judge-zz"])]
+        ;; x fails (status 1 for gcc's 0); :by-tests takes it by its id alone, as reap's classify does; y passes
+        (is (= [["judge-zz/x.c" :fail "differ status 1 (gcc 0)" :by-tests] ["judge-zz/y.c" :pass ""]] rows))
+        (is (= :by-tests (:id (reap-classify classes {:id "judge-zz/x.c" :result :fail :reason "differ status 1 (gcc 0)"}))))
+        ;; without :tests nothing takes it: a failure (the judge's FAIL), and the class that can take nothing is refused
+        (is (= ["judge-zz/x.c" :fail "differ status 1 (gcc 0)" nil] (first bare)))
+        (is (some #(re-find #"class :by-tests can take no row" %) (run/class-problems "c.edn" (mapv #(dissoc % :tests) classes)))))
+      (finally (doseq [f (reverse (file-seq work))] (.delete ^java.io.File f)))))
+  ;; the committed files: no problem; every non-pass of the two records classed by C's judge as by reap's (the addendum:
+  ;; :speed-benchmarks and :ub-na, :match [], take their rows by :tests)
+  (require 'reap.main)
+  (let [reap-classify (resolve 'reap.main/classify)
+        div (run/read-classes "test/c/divergences.edn")
+        aot (into (vec (run/read-classes "test/c/divergences-aot.edn")) (remove #(= :speed (:id %)) div))]
+    (is (empty? (run/class-problems "test/c/divergences-dg.edn" (read-string (slurp "test/c/divergences-dg.edn")) #{:id :title :kind :why :decided :match})))
+    (doseq [[recf cs] [["test/c/check-linux-amd64.edn" div] ["test/c/check-aot-linux-amd64.edn" aot]]
+            [id r reason :as row] (read-string (slurp recf))
+            :when (not= :pass r)]
+      (is (= (:id (reap-classify cs {:id id :result r :reason reason})) (run/classify cs row)) (str recf " " id)))
+    (is (= :speed-benchmarks (run/classify div ["compcert/chomp.c" :fail "differ status timeout (gcc 0)"])))
+    (is (= :ub-na (run/classify div ["mir/lacc/union-bitfield.c" :fail "known ub: a union's member read beyond the member initialized (-O0 and -O2 differ) (differ status 0 (gcc 1))"]))))
+  ;; the refusals, each naming its class: a key the judge does not read (reap's :programs; the dg judge's :tests), no :match
+  ;; regex and no :tests, a :match not of regexes, an :id twice
+  (let [ps (run/class-problems "c.edn" [(class-of :a :design :match [#"x"] :programs ["c/a.c"])
+                                        (class-of :b :design :match [])
+                                        (class-of :c :design :match ["x"])
+                                        (class-of :d :design :tests ["c/d.c"])
+                                        (class-of :d :design :tests ["c/e.c"])])]
+    (is (some #(re-find #"class :a carries :programs, a key the judge does not read" %) ps))
+    (is (some #(re-find #"class :b can take no row" %) ps))
+    (is (some #(re-find #"class :c: its :match is not a vector of regexes" %) ps))
+    (is (some #(re-find #"class :d: its :id is not unique" %) ps))
+    (is (= 5 (count ps))))
+  (is (some #(re-find #"class :t carries :tests" %)
+            (run/class-problems "dg.edn" [(class-of :t :design :match [#"x"] :tests ["g/a.c"])] #{:id :title :kind :why :decided :match})))
+  (let [f (java.io.File/createTempFile "div" ".edn" (java.io.File. (str (System/getProperty "user.dir") "/.tmp")))]
+    (try (spit f (pr-str [(class-of :b :design :match [])]))
+         (is (thrown? arbace.lang.ExceptionInfo (run/read-classes (.getPath f))))
+         (finally (.delete f)))))
+
 (deftest aot-interpreted-side-needs-its-run
   ;; CS214 (R3): without CI_AOT_NODES and CI_INTERP the compiled runs are not compared with scratch of another state
   (let [root (System/getProperty "user.dir")
