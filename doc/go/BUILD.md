@@ -265,8 +265,10 @@ output; the assembly adds the base back, and the tree is the one absolute lines 
   (before the fix round) it fails: H1's constants (`{:line 2.5 ...}` pooled as `l2`, `7/2` as `l3`, `5N` as `l5`), and 14
   units holding no foreign line changed as stored (L1, L2, L3's).
 - Cost: the relative lines' extra walks (the method, each class's members, each constant) measured +9% to +12% of emission by the
-  review (two pairs run side by side, 60 sources: 95.9 s vs 87.7 s, 90.4 s vs 80.8 s); the dump doubles emission. The fix round
-  skips a constant that cannot hold metadata at once and compares elements without allocating; the build's share is owed.
+  review (two pairs run side by side, 60 sources: 95.9 s vs 87.7 s, 90.4 s vs 80.8 s); the dump doubles emission. After the fix
+  round (a constant that cannot hold metadata skipped at once, elements compared without allocating), two pairs side by side
+  on arbace.walk's closure and the fixture: 50.9 s vs 46.7 s and 49.1 s vs 44.6 s, +9% and +10%: the method's walk dominates.
+  The build's share is owed.
 - Not yet: constants numbered per pool and ids per source (DHS6): an edit that adds a constant or a fn still moves the later units
   of its source; j2g's output stays per package, laid out on absolute lines (DH3).
 
