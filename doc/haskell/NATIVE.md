@@ -121,8 +121,10 @@ chain 1,999 deep read and then died in the converter (`type-form`, `StackOverflo
 `-haddock` 7,993 documented arrows (the stack's 16,000 entries) died in the Haddock pass's run, the
 job with them. At 2,000 every kind of the bound's test, as deep as the bound takes, now reads in
 mode :full and prints back byte for byte through the real tool; at a bound of 6,000 the walks after
-the parse hold as well, but the parse's own post-processing (`post/check-pat`, `check-lpat`: 2,999
-nested constructor patterns, 5,900 parentheses in a pattern) does not. One recursion inside the bound
+the parse hold as well, and since after-tag 197 so does the parse's own post-processing of patterns
+(`post/check-pat` under the red zone, through which every recursion of `check-lpat` passes: 2,999
+nested constructor patterns and 5,900 parentheses in a pattern died of `StackOverflowError` before;
+`bounds_test` reads 2,999 and 5,998, as deep as 6,000 takes). One recursion inside the bound
 is not under the red zone: the messages' printer (`pprhs` and `doc`), when a rejected module's message
 prints a deep tree (`type (a -> ... 3,900 times) = b` dies of `StackOverflowError` in `doc`, the job
 with it); the red zone alone does not cure it, since `doc` makes the whole layout, whose size grows

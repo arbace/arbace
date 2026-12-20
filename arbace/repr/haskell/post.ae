@@ -53,6 +53,7 @@
   known node."
   (:require [arbace.repr.haskell.ast :as a :refer [L unLoc getLoc gl comb2 combine nx con just maybe]]
             [arbace.repr.haskell.lex :as lx]
+            [arbace.repr.haskell.stack :as stk]
             [arbace.string :as str]))
 
 (defn fatal!
@@ -262,26 +263,29 @@
     (pat-fail (lx/msg :PsErrInPat loc e0 (pat-details)))))
 
 (defn- check-pat
-  "checkPat: the pattern of (L l e) applied to args, at the outer location loc"
+  "checkPat: the pattern of (L l e) applied to args, at the outer location loc. Under the red zone (after-tag 197): every
+  recursion of the pattern checks (check-lpat's parentheses and arguments, an application's head) passes here, so a pattern
+  as deep as a bound past 2,000 takes is checked, not a StackOverflowError"
   [ps loc lpb args]
-  (let [e (unLoc lpb)]
-    (case (first e)
-      PatBuilderVar
-      (let [ln (second e) c (unLoc ln)]
-        (cond
-          (or (rdr-data-con? c) (rdr-tc? c))
-          (L loc (con ConPat (a/tuple 'Nothing 'Nothing) ln (con PrefixCon (vec args))))
-          (and (seq args) (= c (a/unqual 'var "rec")))
-          (pat-fail (lx/msg :PsErrInPat (getLoc lpb) e [:RecPattern (count args) (second *parse-context*)]))
-          (empty? args) (L (getLoc lpb) (check-apat ps (getLoc lpb) e))
-          :else (pat-fail (lx/msg :PsErrInPat loc e (pat-details)))))
-      PatBuilderAppType
-      (let [[_ f at t] e] (check-pat ps loc f (cons (mk-invis-lpat at t) args)))
-      PatBuilderApp
-      (let [[_ f x] e] (check-pat ps loc f (cons (check-lpat ps x) args)))
-      (if (empty? args)
-        (L (getLoc lpb) (check-apat ps (getLoc lpb) e))
-        (pat-fail (lx/msg :PsErrInPat loc e (pat-details)))))))
+  (stk/ensure-sufficient-stack
+    (let [e (unLoc lpb)]
+      (case (first e)
+        PatBuilderVar
+        (let [ln (second e) c (unLoc ln)]
+          (cond
+            (or (rdr-data-con? c) (rdr-tc? c))
+            (L loc (con ConPat (a/tuple 'Nothing 'Nothing) ln (con PrefixCon (vec args))))
+            (and (seq args) (= c (a/unqual 'var "rec")))
+            (pat-fail (lx/msg :PsErrInPat (getLoc lpb) e [:RecPattern (count args) (second *parse-context*)]))
+            (empty? args) (L (getLoc lpb) (check-apat ps (getLoc lpb) e))
+            :else (pat-fail (lx/msg :PsErrInPat loc e (pat-details)))))
+        PatBuilderAppType
+        (let [[_ f at t] e] (check-pat ps loc f (cons (mk-invis-lpat at t) args)))
+        PatBuilderApp
+        (let [[_ f x] e] (check-pat ps loc f (cons (check-lpat ps x) args)))
+        (if (empty? args)
+          (L (getLoc lpb) (check-apat ps (getLoc lpb) e))
+          (pat-fail (lx/msg :PsErrInPat loc e (pat-details))))))))
 
 (defn check-lpat
   "checkLPat: a PatBuilder (L l pb) to an LPat"
