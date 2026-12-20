@@ -1254,9 +1254,9 @@ threw the evaluator's StackOverflowError near 2,000 parentheses, after 7.9 s.
   `-fbracket-depth` is 256.
 - *It stops the compiled parse before Go's stack does* on every path stage 0 could measure at the base: nested classes died
   between 2,000 and 3,000.
-- *Evaluated, it is the first limit only on some paths.* 999 parentheses read and 1,000 are refused, where the evaluator stops
-  between 1,500 and 2,000; on other paths the evaluator's StackOverflowError comes first, a catchable crash, each caller classing
-  the file as before (below).
+- *Evaluated, it is the first limit on every path since queue 855* (below, "The red zone"). 999 parentheses read and 1,000 are
+  refused. Before 855 the evaluator's own StackOverflowError came first on some paths, a catchable crash that each caller classed
+  as before.
 
 **What the bound promises** (843's review, M2; measured on the VM's stage 0 at the default bound, 1,990 and 2,100 deep, the
 review's w/deflt-tip.log, w/where.log, and .tmp/843b/logs/deflt.log for the four paths H1 added):
@@ -1266,15 +1266,51 @@ review's w/deflt-tip.log, w/where.log, and .tmp/843b/logs/deflt.log for the four
 - *Evaluated, refused by name past the bound* (the parse reaches the bound before the evaluator's limit, the converter not
   reached): parentheses, prefix operators, lambdas, enum values, lambda parameters, template template parameter lists, template
   headers, linkage specifications without braces, a decline's recovery over parentheses or braces.
-- *Evaluated, the parse overflows the evaluator below the bound* (its StackOverflowError, no message): nested classes and
-  namespaces (1,990 and 2,100), template argument lists (1,990, after 31 s), function-pointer parameter lists
-  (`void f(void (*)(void (*)(...)))`, 1,990), nested if-statements (1,990 and 2,100, after 41-44 s), braced linkage
-  specifications (2,100: `extern "C" {` costs the evaluator more frames a level than the others).
-- *Evaluated, the parse reads below the bound and the converter overflows the evaluator* (`read-cpp-native`'s StackOverflowError,
-  the parse `:ok` in 0.1-0.6 s): blocks, braced lists, conditionals, assignments, prefix operators (1,990), template template
-  parameter lists and linkage specifications, braced or not (1,990).
-- Counting those paths so that the evaluated read refuses them by name too (a weight per kind, as repr/llvm's) is an item of its
-  own, not this one.
+- *Evaluated, every path reads under the bound and is refused by name past it* (queue 855, after-tag 170, the red zone below).
+  This holds for the paths above and for the ones that overflowed the evaluator below the bound before 855, measured at the base
+  875931a60 (843's .tmp/843b/logs/deflt.log; the review's w/deflt-tip.log and w/where.log):
+  - the parse overflowed first: nested classes and namespaces (1,990 and 2,100), template argument lists (1,990, after 31 s),
+    function-pointer parameter lists (`void f(void (*)(void (*)(...)))`, 1,990), nested if-statements (1,990 and 2,100, after
+    41-44 s), and braced linkage specifications (2,100: `extern "C" {` costs the evaluator more frames a level than the
+    others);
+  - the parse read and the converter overflowed (`read-cpp-native`'s StackOverflowError, the parse `:ok` in 0.1-0.6 s):
+    blocks, braced lists, conditionals, assignments, prefix operators (1,990), template template parameter lists, and linkage
+    specifications, braced or not (1,990);
+  - the printer overflowed on braced lists (1,990, queue 855's probe).
+  Each now reads 1,990 deep, converted and printed, and is refused by name 2,010 deep (the check below).
+
+**The red zone** (queue 855). `arbace.repr.cpp.stack/ensure-sufficient-stack` is a copy of repr/rust's (queue 845, rustc's
+ensure_sufficient_stack) and of repr/haskell's (847's review). It reads the evaluator's depth on the thread, one field. Past
+`red-zone` (7,000 of the evaluator's 10,000) it runs its body on a new thread, which starts at depth 0, with the caller's
+bindings conveyed, and gives back its value or throws its throwable (the same object, so `nest-refusal` and the tentative
+parses' catches see what the body threw). In compiled code the evaluator counts no calls, so the body always runs in place. It
+wraps:
+- each counted level, the `nested` macro: the parse's recursions;
+- the parse's type printer `qt*`: a function-pointer parameter's type nests as its declarator;
+- the converter's walks that reached the evaluator's limit: `plain-split-gts` (the whole tree's walk before the conversion,
+  where blocks, braced lists, conditionals, assignments, prefix operators and template template parameter lists overflowed),
+  `decl-forms` (on the cycle of nested declarations: namespaces, linkage specifications, classes) and `esc-name` (type forms:
+  function-pointer parameter lists);
+- the printer's: `expr-str` (expressions: braced lists) and `type-name` (types, `name-str` on its cycle: template argument
+  lists).
+
+Each wrap is held by a mutant that removes it (queue 855): the checks below fail without it. The converter's expressions and
+statements (`ex`, `stmt-items`, `compound-forms`), its `type-for`, `members` and `items-of`, and the printer's statements and
+declarations (`stmt!`, `item!`) were wrapped too at first, and no check failed when their wrap was removed: 1,990 levels of
+each stay under the evaluator's limit once `plain-split-gts` and `decl-forms` are wrapped, so they were left as they were.
+
+Each wrapped recursion goes at most 3,000 evaluated calls deeper before its next wrapped call: a level of the parse is about
+5 (10,000 over the 1,990 to 2,100 where the evaluator stopped). Why the red zone, not a heavier count (a weight per kind, as
+847's round does for repr/mlir, charging the evaluator's measured calls a level):
+- a heavier count refuses earlier. At the weights the overflowing paths need, the evaluated parse would refuse 1,990 nested
+  classes or blocks, which the compiled parse reads. Either the bound would mean two depths, one compiled and one evaluated,
+  or it would be lowered for both.
+- a count cannot reach past the parse. The converter's and the printer's walks run after it, on the tree it made: blocks,
+  braced lists, conditionals, assignments and prefix operators read and then overflowed in the converter. Only charging the
+  parse for the converter's frames too would cover them, a weight per kind measured on another component.
+- the red zone keeps one bound with one meaning, the parse's levels, compiled and evaluated alike. Below the red zone it costs
+  one field read a call, and past it one thread about every 3,000 evaluated calls: the deep reads stay at 0.2-0.7 s. It is the
+  mechanism two other crops already use.
 
 **Alternatives:**
 - 4,000, repr/c's. Then the evaluated parse stops by its own StackOverflowError before the bound on parentheses.
@@ -1306,14 +1342,24 @@ gate step's `roundtrip-corpus ... --judge own`):
   `nested` macro's `finally`); a file reads after the refusals;
 - at the bound itself: 300,000 prefix operators and 100,000 parentheses are refused by name within 60 s (2.6-6.9 s on the
   VM's stage 0, evaluated; the late read's future cancelled);
-- 1,990 prefix operators, under the bound: read (compiled) or the evaluator's own StackOverflowError (evaluated), never
-  `:nest-limit` (the review's L2: a mapping of every StackOverflowError to the bound's class fails it);
+- at the default bound (queue 855, replacing the review's L2, which let the evaluator's own StackOverflowError pass at 1,990
+  prefix operators): namespaces, braced linkage specifications, linkage specifications without braces, blocks, braced lists,
+  conditionals, assignments, prefix operators and template template parameter lists. Each reads 1,990 deep, converted, and
+  prints. Each is refused by name 2,010 deep: past the bound on every path, since each unit is at least a level and only the
+  function body of nested blocks is not one, so 2,001 blocks are the bound's own 2,000 levels. The deep reads take 0.2-0.7 s
+  evaluated on the VM's stage 0, the whole check 31 s;
 - `nest-refusal` on the bound's StackOverflowError, the evaluator's (no message), another message and an Exception with the bound's
   message; `max-nest-of` on `abc`, `0`, `-5`, the empty string and `2000x` (refused by name) and `40`;
 - the fold guard (`ellipses-between`): folds in parentheses (cpp1z/fold-mangle.C's four, a function template's, a generic
   lambda's) read with no decline. The round trip's verdicts do not see the guard: with it always off the seven fold files whose
   forms change (fold-mangle.C's declines 0 to 4) still pass levels 1 and 5, so no essential file would; this check fails (2
   declines).
+
+`test/cpp/selftest/nest-deep.sh` (`bin/cppi selftest`, the full tier's cpp-selftest; queue 855) holds the four paths whose
+evaluated parse is quadratic to the same promise at the default bound: nested classes, function-pointer parameter lists,
+template argument lists and if-statements, 1,990 deep read, converted and printed, and 2,010 deep refused by name
+(`NEST_DEEP_ONLY` names some of them). They take minutes at 1,990 evaluated, and nearly one to refuse 2,010 template arguments
+or if-statements, so they stay out of the essential step.
 
 `test/cpp/selftest/nest-refusal.sh` (`bin/cppi selftest`, the full tier's cpp-selftest) holds the three other callers to the
 refusal by name under `REPR_CPP_MAX_NEST=40`: 39 prefix operators refused by diag, tcheck and cppi's code generator, 38 read by

@@ -267,6 +267,26 @@
                     :else (println (str "control " id " fails as it must (" (str/join " " (map (comp name first) judged)) " differ)")))))))
       @bad)))
 
+(defn deep-shapes
+  "queue 855 (after-tag 170): [fast slow], the paths whose evaluated read overflowed the evaluator below the parse's nesting bound
+  (doc/cpp/SPEC.md §18.4), name -> (fn [k] a file's text k deep); slow: the ones whose evaluated parse is quadratic, test/cpp/
+  selftest/nest-deep.sh's at 1,990."
+  []
+  (let [rep (fn [^String s k] (let [b (StringBuilder.)] (dotimes [_ k] (.append b s)) (str b)))]
+    [{"namespaces" (fn [k] (str (rep "namespace n { " k) (rep "}" k) "\n"))
+      "linkage specifications" (fn [k] (str (rep "extern \"C\" { " k) (rep "} " k) "\n"))
+      "linkage specifications without braces" (fn [k] (str (rep "extern \"C\" " k) "int x;\n"))
+      "blocks" (fn [k] (str "void f() " (rep "{" k) (rep "}" k) "\n"))
+      "braced lists" (fn [k] (str "int x[1] = " (rep "{" k) "1" (rep "}" k) ";\n"))
+      "conditionals" (fn [k] (str "int c; int x = " (rep "c ? 1 : " k) "1;\n"))
+      "assignments" (fn [k] (str "void f() { int a; " (rep "a = " k) "1; }\n"))
+      "prefix operators" (fn [k] (str "int x = " (rep "- " k) "1;\n"))
+      "template template parameter lists" (fn [k] (str "template <" (rep "template <" k) "class" (rep "> class" k) "> struct X;\n"))}
+     {"classes" (fn [k] (str (rep "struct S { " k) (rep "};" k) "\n"))
+      "function-pointer parameter lists" (fn [k] (str "void f(" (rep "void (*)(" k) (rep ")" k) ");\n"))
+      "template argument lists" (fn [k] (str "template <class T> struct A {};\n" (rep "A<" k) "int" (rep ">" k) " a;\n"))
+      "if-statements" (fn [k] (str "void f(int c) { " (rep "if (c) " k) "; }\n"))}]))
+
 (defn nest-test
   "queue 843 (after-tag 69; doc/cpp/SPEC.md, \"The parse's nesting bound\"): the native parse's nesting bound
   (arbace.repr.cpp.parse/*max-nest*), read as the round trip reads (arbace.repr.cpp/read-cpp-native) from files it writes under
@@ -279,8 +299,9 @@
   refused; 300 declines in one file read (L1: a level a decline throws out of is given back); a file reads after a refusal. At
   the bound itself: 300,000 prefix operators and 100,000 parentheses refused by name, each within 60 s (about a second on the VM's
   stage 0, evaluated; before the bound the compiled parse died of Go's stack overflow on the first and spent over 300 s on the
-  second, quadratic), and 1,990 prefix operators, under it, read or, evaluated, the evaluator's own StackOverflowError, never
-  the bound's refusal (L2). The refusal's classifier (nest-refusal, M1) and REPR_CPP_MAX_NEST's values (max-nest-of, L3). The
+  second, quadratic). At the default bound (queue 855, after-tag 170, which replaced L2's leave to the evaluator's own
+  StackOverflowError): each path deep-shapes holds reads 1,990 deep, converted and printed, and is refused by name 2,010 deep,
+  evaluated too (the red zone, arbace.repr.cpp.stack). The refusal's classifier (nest-refusal, M1) and REPR_CPP_MAX_NEST's values (max-nest-of, L3). The
   fold guard (L6): folds in parentheses, in a template argument as cpp1z/fold-mangle.C's and in a generic lambda, read with no
   decline (with the guard always off they decline). Prints a line a check (`nest-test: ... ok` or `nest-test FAIL ...`); returns
   the number failing. The parse's own refusal is a StackOverflowError (the review's m8, an ex-info, fails)."
@@ -320,9 +341,12 @@
                "linkage specifications without braces" [39 (fn [k] (str (rep "extern \"C\" " k) "int x;\n"))]
                "a decline's recovery over parentheses" [40 (fn [k] (str "void f() { 1 1 " (rep "(" k) (rep ")" k) "; }\nint ok;\n"))]
                "a decline's recovery over braces" [40 (fn [k] (str "int x y " (rep "{" k) (rep "}" k) ";\nint ok;\n"))]}
-        ;; within: f's result in at most 60 s, else {:thrown "not done in 60 s"}, its future cancelled (843's review, L5)
-        within (fn [f] (let [fu (future (f)) r (deref fu 60000 ::late)]
-                         (if (= r ::late) (do (future-cancel fu) {:thrown "not done in 60 s"}) r)))]
+        ;; queue 855: the paths at the default bound (arbace.repr.cpp.rtcheck/deep-shapes)
+        [deep] (deep-shapes)
+        ;; within: f's result in at most 60 s (or ms), else {:thrown "not done in N s"}, its future cancelled (843's review, L5)
+        within (fn within ([f] (within f 60000))
+                 ([f ^long ms] (let [fu (future (f)) r (deref fu ms ::late)]
+                                 (if (= r ::late) (do (future-cancel fu) {:thrown (str "not done in " (quot ms 1000) " s")}) r))))]
     (if (or (nil? mx) (nil? refusal) (nil? nest-of))
       (check false "the bound arbace.repr.cpp.parse/*max-nest*, nest-refusal and max-nest-of" {:thrown "not defined"})
       (do
@@ -355,11 +379,29 @@
           (let [t0 (System/nanoTime)
                 r (within #(rd nm text))]
             (check (refused? r) (format "%s refused by name at the bound (%s levels) within 60 s (%.1f s)" what (deref mx) (/ (- (System/nanoTime) t0) 1e9)) r)))
-        ;; L2: under the bound, a depth the evaluated converter overflows on (the evaluator's own StackOverflowError, no message),
-        ;; which the compiled read reads: never the bound's refusal
-        (let [r (within #(rd "neg1990.cpp" (neg 1990)))]
-          (check (or (read? r) (and (= "java.lang.StackOverflowError" (:class r)) (not (str/starts-with? (str (:message r)) (deref (resolve 'arbace.repr.cpp.parse/nest-message))))))
-                 (str "1,990 prefix operators, under the bound: " (if (read? r) "read" "the evaluator's own StackOverflowError, thrown") ", not the bound's refusal") r))
+        ;; queue 855 (after-tag 170; L2 before it, which let the evaluator's own StackOverflowError pass): at the default bound
+        ;; each path whose evaluated read overflowed the evaluator below the bound, the parse's (namespaces, braced linkage
+        ;; specifications) or the converter's (the others), reads 1,990 deep, converted, and 2,010 deep (past the bound on every
+        ;; path: each unit is at least a level, and at most one of them is not one, the function body of 2,001 nested blocks) is
+        ;; refused by name: the red zone (arbace.repr.cpp.stack) under each counted level and the converter's walks. Nested
+        ;; classes, function-pointer parameter lists, template argument lists and if-statements, whose evaluated parse is
+        ;; quadratic (minutes at 1,990, and nearly one to refuse 2,010 template arguments or if-statements), are
+        ;; test/cpp/selftest/nest-deep.sh's (the full tier)
+        (when (= 2000 (long (deref mx)))
+          (doseq [[what f] (sort deep)]
+            (let [nm (str/replace what " " "-")
+                  t0 (System/nanoTime)
+                  r (within #(rd (str nm "-1990.cpp") (f 1990)) 300000)
+                  t1 (System/nanoTime)
+                  r1 (within #(rd (str nm "-2010.cpp") (f 2010)) 300000)
+                  t2 (System/nanoTime)]
+              (check (read? r) (format "%s: 1,990 deep read and converted at the bound (%.1f s)" what (/ (- t1 t0) 1e9)) r)
+              (when (read? r)
+                (let [p (within #(try (do (rc/print-cpp (:file-form r) (:forms r)) {:printed true})
+                                      (catch Throwable t {:thrown (str (.getName (class t)) ": " (.getMessage t))}))
+                                300000)]
+                  (check (:printed p) (str what ": 1,990 deep printed (the printer's walks under the red zone too)") p)))
+              (check (refused? r1) (format "%s: 2,010 deep refused by name at the bound (%.1f s)" what (/ (- t2 t1) 1e9)) r1))))
         ;; M1: the classifier each caller of the native parse uses
         (let [msg (str (deref (resolve 'arbace.repr.cpp.parse/nest-message)) " (40 levels, REPR_CPP_MAX_NEST)")]
           (check (= {:refused :nest-limit :message msg} (refusal (StackOverflowError. msg))) "nest-refusal: the bound's StackOverflowError is :nest-limit" nil)
