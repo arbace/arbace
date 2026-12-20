@@ -18,10 +18,7 @@ f (int n, ...)
   va_start (ap, n);
   COPY (aq, ap);
   int i = (va_copy (h.ap, ap), 1);
-  if (n)
-    va_copy (v[i], ap);
-  else
-    abort ();
+  n ? va_copy (v[i], ap) : abort ();
   CHECK (va_arg (ap, int) == 4 && va_arg (aq, int) == 4 && va_arg (h.ap, int) == 4 && va_arg (v[1], int) == 4 && z == 0);
   int (*p) (int) = va_arg (ap, int (*) (int));
   int (*q)[2] = va_arg (ap, int (*)[2]);
