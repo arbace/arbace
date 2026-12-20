@@ -69,7 +69,7 @@
   [t]
   (if-let [g (f-fn 'llvm-type-kind)]
     (g t)
-    (let [s (c/type-text t)]
+    (let [s (c/type-text (l/seen t))]
       (when (.startsWith s "!llvm.") (second (re-find #"^!llvm\.([A-Za-z0-9_]+)" s))))))
 
 (defn void-type? [t] (= "void" (llvm-type-kind t)))
@@ -135,7 +135,7 @@
 (defn- llvm-body
   "The text between `!llvm.KIND<` and the last `>` of the type's text, nil when the type is not an LLVM `KIND` with a body."
   [t ^String kind]
-  (let [s (c/type-text t) pre (str "!llvm." kind "<")]
+  (let [s (c/type-text (l/seen t)) pre (str "!llvm." kind "<")]
     (when (and (.startsWith s pre) (.endsWith s ">")) (subs s (.length pre) (dec (.length s))))))
 
 (defn llvm-function-type-parts
@@ -177,19 +177,20 @@
 
 (def ^:private float-type-names #{"bf16" "f16" "f32" "f64" "f80" "f128"})
 
-(defn- signless-int? [t] (and (symbol? t) (re-matches #"i[0-9]+" (name t))))
+(defn- signless-int? [t] (let [t (l/seen t)] (and (symbol? t) (re-matches #"i[0-9]+" (name t)))))
 
 (defn- compatible-ptr-type?
   ;; mlir/lib/Dialect/LLVMIR/IR/LLVMTypes.cpp: isCompatiblePtrType: a PtrLikeTypeInterface without metadata or element type
   ;; whose memory space is an LLVMAddrSpaceAttrInterface (#llvm.address_space, #nvvm.memory_space): ptr.ptr's
   [t]
-  (let [s (c/type-text t)]
+  (let [s (c/type-text (l/seen t))]
     (or (.startsWith s "!ptr.ptr<#llvm.address_space<") (.startsWith s "!ptr.ptr<#nvvm.memory_space<"))))
 
 (defn compatible-type?
   ;; mlir/lib/Dialect/LLVMIR/IR/LLVMTypes.cpp: isCompatibleImpl (LLVMDialect::isCompatibleType)
   ([t] (compatible-type? nil t))
   ([p t]
+   (let [t (if p (c/resolve-type-alias p t) (l/seen t))]
    (cond
      (signless-int? t) true
      (and (symbol? t) (contains? (conj float-type-names "token") (name t))) true
@@ -201,7 +202,7 @@
        "func" (let [[r ps] (llvm-function-type-parts p t)] (and (compatible-type? p r) (every? #(compatible-type? p %) ps)))
        "array" (compatible-type? p (llvm-array-element-type p t))
        "target" true
-       (compatible-ptr-type? t)))))
+       (compatible-ptr-type? t))))))
 
 (defn compatible-vector-type?
   ;; mlir/lib/Dialect/LLVMIR/IR/LLVMTypes.cpp: isCompatibleVectorType

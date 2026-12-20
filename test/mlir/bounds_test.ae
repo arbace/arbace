@@ -201,7 +201,19 @@
      "asm's generic tail: its function type (1)"
      ["!" "(i32) -> f32" #(fnc "%a: i32" (str "%0 = boundstest.tail(%a) : " %)) :read]
      "asm's generic tail: its properties (1)"
-     ["#" "{p = 1 : i32}" #(fnc "%a: i32" (str "%0 = boundstest.tail(%a) <" % "> : (i32) -> f32")) :read]}))
+     ["#" "{p = 1 : i32}" #(fnc "%a: i32" (str "%0 = boundstest.tail(%a) <" % "> : (i32) -> f32")) :read]
+     ;; task 876 (193's review, findings 1 to 6): each failed at 2b57210ca; :plain, the alias text reads as the plain one
+     ;; (its forms with the aliases applied, and its canonical print with the alias's uses put back)
+     "876 F1: a generic op's function type, not one"
+     ["!" "i32" #(fnc "%a: i32" (str "\"a.b\"(%a) : " %)) "expected function type"]
+     "876 F1: a generic op's function type, its operand count"
+     ["!" "(i32, i32) -> ()" #(fnc "%a: i32" (str "\"a.b\"(%a) : " %)) "expected 1 operand type but had 2"]
+     "876 F1: a generic op's function type, its result count"
+     ["!" "(i32) -> i32" #(fnc "%a: i32" (str "%0:2 = \"a.b\"(%a) : " %)) "operation defines 1 results but was provided 2 to bind"]
+     "876 F1: a generic op's function type, no result to name"
+     ["!" "(i32) -> ()" #(fnc "%a: i32" (str "%0 = \"a.b\"(%a) : " %)) "cannot name an operation with no results"]
+     "876 F2: asm's accessors, arith.addi written generic"
+     ["!" "(i32, i32) -> i32" #(fnc "%a: i32" (str "%0 = \"arith.addi\"(%a, %a) : " %)) :plain]}))
 
 (defn- register-tail! []
   (asm/register-op! "boundstest.tail" {:parse (fn [p st] (asm/parse-generic-operation-after-op-name p st)) :print (fn [q op] nil)}))
@@ -219,6 +231,28 @@
               (under 1000 #(mask (pr-str (drop (dec (count fs)) (map second (asm/section-items fs (some-> (asm/op-flags fs) (str/replace "g" "c")) :canonical))))))]
              [:error (or (:msg (:error r)) (pr-str r))]))
          (catch Throwable e (if (:mlir/refused (ex-data e)) [:refused (ex-data e) (.getMessage e)] [:throw (str (class e) " " (.getMessage e))])))))
+
+(defn- plain-verdict
+  "[:same] when the text of an alias-paths row through a chain of n links reads as its plain text (VALUE written in the
+  alias's place) does: the forms with the aliases applied (bytecode_write/resolve-aliases) and normalized equal, and the
+  canonical print with the definitions left out and the alias's uses put back equal; else [:forms A P], [:print A P], the
+  alias text's [:error MSG] or [:throw MSG], or [:plain-not-read ...] (task 876)."
+  [[sigil value text] n]
+  (let [al (fn [i] (str sigil "q" i))
+        s (str (al 0) " = " value "\n" (apply str (for [i (range 1 n)] (str (al i) " = " (al (dec i)) "\n"))) (text (al (dec n))))
+        rd (fn [s] (try (let [r (under 1000 #(m/read-section s))] (if (:forms r) r [:error (or (:msg (:error r)) (pr-str r))]))
+                        (catch Throwable e [:throw (str (class e) " " (.getMessage e))])))
+        res (requiring-resolve 'arbace.repr.mlir.bytecode-write/resolve-aliases)
+        cp @(requiring-resolve 'arbace.repr.mlir/canonical-print)
+        prt (fn [r] (try (under 1000 #(cp (:forms r) (or (:ops (:layer r)) "") false)) (catch Throwable e (str "throws " (.getMessage e)))))
+        ra (rd s) rp (rd (text value))]
+    (cond (vector? rp) [:plain-not-read rp]
+          (vector? ra) ra
+          :else (let [fa (pr-str (asm/normalize (res (:forms ra)))) fp (pr-str (asm/normalize (res (:forms rp))))
+                      pa (-> (prt ra) (str/replace #"(?m)^[!#]q[0-9]+ = .*\n" "")
+                             (str/replace (re-pattern (str sigil "q" (dec n) "(?![A-Za-z0-9_])")) (java.util.regex.Matcher/quoteReplacement value)))
+                      pp (prt rp)]
+                  (cond (not= fa fp) [:forms fa fp] (not= pa pp) [:print pa pp] :else [:same])))))
 
 (defn- verdict
   "[:read forms] or [:refused data message] or [:other result] or [:throw message]: the text read under bound."
@@ -351,13 +385,16 @@
     ;; after-tag 193: one resolver on every path (lex/alias-end), the walks of a section's forms with it
     (register-tail!)
     (doseq [[k row] (sort-by key alias-paths)]
-      (let [want (nth row 3) one (alias-verdict row 1) two (alias-verdict row 2) bound (alias-verdict row 1000)
+      (let [want (nth row 3) plain? (= :plain want)
+            one (when-not plain? (alias-verdict row 1)) two (when-not plain? (alias-verdict row 2)) bound (when-not plain? (alias-verdict row 1000))
             [v d msg] (alias-verdict row 1001) links (str "more than MAX-NEST (1000) links (" (first row) "q1000)")]
-        (check (cond (= :read want) (= :read (first one))
-                     (vector? want) (and (= :read (first one)) (str/includes? (nth one 2) (second want)))
-                     :else (= [:error want] one)) (str k ": one alias") (show one))
-        (check (= one two) (str k ": 2 links as one") (show two))
-        (check (= one bound) (str k ": 1,000 links as one") (show bound))
+        (if plain?
+          (doseq [i [1 2 1000]] (let [v (plain-verdict row i)] (check (= [:same] v) (str k ": " i " link" (when (> i 1) "s") " as the plain text") (show v))))
+          (do (check (cond (= :read want) (= :read (first one))
+                           (vector? want) (and (= :read (first one)) (str/includes? (nth one 2) (second want)))
+                           :else (= [:error want] one)) (str k ": one alias") (show one))
+              (check (= one two) (str k ": 2 links as one") (show two))
+              (check (= one bound) (str k ": 1,000 links as one") (show bound))))
         (check (and (= :refused v) (= :alias-chain (:mlir/refused d)) (= 1001 (:links d)) (str/includes? (str msg) links))
                (str k ": 1,001 links refused by name") (show [v d msg]))))
     (let [links (fn [n] (concat ['(type-alias-def "q0" i32)] (for [i (range 1 n)] (list 'type-alias-def (str "q" i) (list 'type-alias (str "q" (dec i)))))))
@@ -375,6 +412,12 @@
           (let [r (run #(g (forms n)))]
             (check (= [:refused :alias-chain (str "an alias chain of more than MAX-NEST (1000) links (!q" (dec n) ")")] r)
                    (str k ": a chain of " n " links refused by name") (show r)))))
+      ;; 193's review, the two surviving mutants (a walk stopping at the chain's end): an alias whose value holds another chain,
+      ;; `!e0 = i32`, `!e = !e0`, `!v0 = vector<4x!e>`, `!v = !v0`, an op of type `!v`, seen as vector<4xi32> (task 876)
+      (doseq [[k g] (sort-by key walks)]
+        (let [r (run #(g ['(type-alias-def "e0" i32) '(type-alias-def "e" (type-alias "e0")) '(type-alias-def "v0" (vector [4] (type-alias "e")))
+                          '(type-alias-def "v" (type-alias "v0")) (op '(type-alias "v"))]))]
+          (check (= [:value (op '(vector [4] i32))] r) (str k ": a chain whose end's value holds another chain, followed through both") (show r))))
       (let [r (run #((walks "verify_util's resolve-aliases") (conj (vec (concat (links 3000) ['(type-alias-def "r" i32)])) (op '(type-alias "r")))))]
         (check (= [:value (op 'i32)] r) "verify_util's resolve-aliases: a chain no op uses is not followed" (show r)))
       (let [w (requiring-resolve 'arbace.repr.mlir.bytecode-write/resolve-aliases)

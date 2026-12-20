@@ -1288,8 +1288,9 @@
 (defn op-name "The op's full name (a string)." ^String [op] (let [n (nth op 2)] (if (symbol? n) (name n) n)))
 (defn op-operands [op] (nth op 3))
 (defn op-results "The result names as written (`%x:2` a group)." [op] (nth op 1))
-(defn op-operand-types [op] (let [t (:type (op-opts op))] (if (and (seq? t) (= 'fn (first t))) (second t) [])))
-(defn op-result-types [op] (let [t (:type (op-opts op))] (if (and (seq? t) (= 'fn (first t))) (nth t 2) [])))
+;; the op's function type seen through its aliases (a generic op's `: !f`, task 876 after 193's review, finding 2)
+(defn op-operand-types [op] (let [t (l/seen (:type (op-opts op)))] (if (and (seq? t) (= 'fn (first t))) (second t) [])))
+(defn op-result-types [op] (let [t (l/seen (:type (op-opts op)))] (if (and (seq? t) (= 'fn (first t))) (nth t 2) [])))
 (defn op-props [op] (or (:props (op-opts op)) {}))
 (defn op-discardable-attrs [op] (or (:attrs (op-opts op)) {}))
 (defn op-regions [op] (or (:regions (op-opts op)) []))
@@ -1548,14 +1549,22 @@
                            nil)))
         forms))
 
+(defn forms-alias-scope
+  "lex's *alias-scope* of a section's alias definitions {[:attr NAME] VALUE [:type NAME] VALUE} (section-aliases'): a walk
+  over read forms, no place for a refusal (task 876)."
+  [aliases]
+  [(fn [x] (get aliases [(if (= 'type-alias (first x)) :type :attr) (second x)])) nil])
+
 (defn section-items
   "A section's items [depth text] in mode :full (each op as it was written, `flags` mode :full's string; \"\" all generic),
   or with `mode` :canonical MLIR's print of the ops as read."
   ([forms flags] (section-items forms flags :full))
   ([forms flags mode]
    (let [q (new-printer flags (section-aliases forms) mode)]
-     (index-ops! q forms)
-     (doseq [x forms] (top-items q x))
+     ;; task 876: the helpers that look at a type or an attribute see its aliases' values, the section's definitions
+     (binding [l/*alias-scope* (forms-alias-scope (aget ^objects q 6))]
+       (index-ops! q forms)
+       (doseq [x forms] (top-items q x)))
      (vec (q-items q)))))
 
 (defn op-flags
@@ -1679,7 +1688,8 @@
   :verify-hook's message, or nil. Each op's dialects' verifyOperationAttribute (verify-op-attributes) before its :verify
   (E1g); a success's :remarks go to *port-remarks* when bound."
   [forms]
-  (binding [*verify-forms* forms]
+  ;; task 876: the verifiers' accessors see the section's aliases (an op written generic through `: !f`, 193's finding 2)
+  (binding [*verify-forms* forms l/*alias-scope* (forms-alias-scope (section-aliases forms))]
     (let [tops (filter #(and (seq? %) (= 'op (first %))) forms)]
       (or (some (fn walk [op]
                   (let [reg (.get op-registry (op-name op))]

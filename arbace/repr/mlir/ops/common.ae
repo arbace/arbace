@@ -166,17 +166,19 @@
 (defn array-values
   "A dense array attribute's elements (`(array T [x ...])`), nil when the form is not one."
   [a]
-  (when (and (seq? a) (= 'array (first a))) (vec (nth a 2))))
+  (let [a (l/seen a)]
+  (when (and (seq? a) (= 'array (first a))) (vec (nth a 2)))))
 
 (defn int-value
   "An IntegerAttr's value (`(int V T)`), nil when not one (or its spelling hexadecimal: parsed)."
   [a]
+  (let [a (l/seen a)]
   (when (and (seq? a) (= 'int (first a)))
     (let [v (second a)]
       (cond (number? v) v
             (string? v) (let [s ^String v neg (.startsWith s "-") s (if neg (subs s 1) s)
                               x (java.math.BigInteger. (subs s 2) 16)]
-                          (if neg (.negate x) x))))))
+                          (if neg (.negate x) x)))))))
 
 (def ^:const k-dynamic
   "ShapedType::kDynamic: INT64_MIN."
@@ -219,27 +221,33 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; builtin types
 
-(defn type-head [t] (when (seq? t) (first t)))
+;; task 876: each helper that looks at a type sees it through its aliases (lex/seen, in the section's alias scope); the forms keep
+;; the alias as written
+(defn type-head [t] (when (seq? t) (first (l/seen t))))
 (defn vector-type? [t] (= 'vector (type-head t)))
 (defn tensor-type? [t] (= 'tensor (type-head t)))
 (defn memref-type? [t] (= 'memref (type-head t)))
-(defn ranked-tensor-type? [t] (and (tensor-type? t) (vector? (second t))))
-(defn ranked-memref-type? [t] (and (memref-type? t) (vector? (second t))))
+(defn ranked-tensor-type? [t] (and (tensor-type? t) (vector? (second (l/seen t)))))
+(defn ranked-memref-type? [t] (and (memref-type? t) (vector? (second (l/seen t)))))
 (defn shaped-type? [t] (contains? #{'vector 'tensor 'memref} (type-head t)))
 (defn fn-type? [t] (= 'fn (type-head t)))
-(defn fn-inputs [t] (second t))
-(defn fn-results [t] (nth t 2))
+(defn fn-inputs [t] (second (l/seen t)))
+(defn fn-results [t] (nth (l/seen t) 2))
+(defn same-type?
+  "Type's operator== (and Attribute's): the same form, else the same once every alias in either is seen through (lex/seen-all)."
+  [a b]
+  (or (= a b) (= (l/seen-all a) (l/seen-all b))))
 (defn fn-type "FunctionType::get." [ins outs] (list 'fn (vec ins) (vec outs)))
 
 (defn shape
   "ShapedType::getShape: the dimensions (a dynamic one `?`, kDynamic as `?`), nil when unranked."
   [t]
-  (let [d (second t)] (when (vector? d) (mapv #(if (vector? %) (first %) %) d))))
+  (let [d (second (l/seen t))] (when (vector? d) (mapv #(if (vector? %) (first %) %) d))))
 
-(defn scalable-dims [t] (mapv vector? (second t)))
+(defn scalable-dims [t] (mapv vector? (second (l/seen t))))
 (defn rank "ShapedType::getRank; 0 for a type of no shape (an invalid op's operand, printed before its verifier runs)." ^long [t]
-  (let [d (when (seq? t) (second t))] (if (vector? d) (count d) 0)))
-(defn element-type [t] (nth t 2))
+  (let [t (l/seen t) d (when (seq? t) (second t))] (if (vector? d) (count d) 0)))
+(defn element-type "ShapedType::getElementType, both the type and its element seen through their aliases." [t] (l/seen (nth (l/seen t) 2)))
 
 (defn vector-type
   "VectorType::get(shape, elt, scalableDims)."
@@ -249,32 +257,33 @@
 (defn int-type-width
   "Type::getIntOrFloatBitWidth of an integer type's form (`i32`, `si8`, `ui16`), nil otherwise."
   [t]
+  (let [t (l/seen t)]
   (when (symbol? t)
     (let [n (name t)]
       (cond (re-matches #"i[0-9]+" n) (Long/parseLong (subs n 1))
-            (re-matches #"[su]i[0-9]+" n) (Long/parseLong (subs n 2))))))
+            (re-matches #"[su]i[0-9]+" n) (Long/parseLong (subs n 2)))))))
 
 (def ^:private float-widths
   {"bf16" 16 "f16" 16 "tf32" 19 "f32" 32 "f64" 64 "f80" 80 "f128" 128 "f8E5M2" 8 "f8E4M3" 8 "f8E4M3FN" 8 "f8E5M2FNUZ" 8
    "f8E4M3FNUZ" 8 "f8E4M3B11FNUZ" 8 "f8E3M4" 8 "f4E2M1FN" 4 "f6E2M3FN" 6 "f6E3M2FN" 6 "f8E8M0FNU" 8})
 
-(defn int-or-float-bit-width [t] (or (int-type-width t) (when (symbol? t) (float-widths (name t)))))
+(defn int-or-float-bit-width [t] (let [t (l/seen t)] (or (int-type-width t) (when (symbol? t) (float-widths (name t))))))
 
 (defn i1-same-shape
   "arith's getI1SameShape: i1, or the shaped type's shape with i1 elements (a tensor keeps its encoding out)."
   [t]
   (case (type-head t)
-    vector (list 'vector (second t) 'i1)
-    tensor (if (vector? (second t)) (list 'tensor (second t) 'i1) (list 'tensor '* 'i1))
+    vector (list 'vector (second (l/seen t)) 'i1)
+    tensor (let [d (second (l/seen t))] (if (vector? d) (list 'tensor d 'i1) (list 'tensor '* 'i1)))
     'i1))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; affine maps (mlir/lib/IR/AffineMap.cpp), on the forms (affine-map NDIMS NSYMS [EXPR ...])
 
 (defn affine-map? [a] (= 'affine-map (type-head a)))
-(defn map-num-dims ^long [m] (long (nth m 1)))
-(defn map-num-symbols ^long [m] (long (nth m 2)))
-(defn map-results [m] (vec (nth m 3)))
+(defn map-num-dims ^long [m] (long (nth (l/seen m) 1)))
+(defn map-num-symbols ^long [m] (long (nth (l/seen m) 2)))
+(defn map-results [m] (vec (nth (l/seen m) 3)))
 (defn dim [^long i] (symbol (str "d" i)))
 (defn dim-position
   "The position of a dimension expression `dN`, nil for any other expression."
@@ -290,7 +299,7 @@
   "AffineMap::isMinorIdentity: as many dimensions as results at least, the map equal to the minor identity's."
   [m]
   (and (affine-map? m) (>= (map-num-dims m) (count (map-results m)))
-       (= m (minor-identity-map (map-num-dims m) (count (map-results m))))))
+       (= (l/seen m) (minor-identity-map (map-num-dims m) (count (map-results m))))))
 
 (defn constant-map "AffineMap::get(0, 0, constant)." [c] (list 'affine-map 0 0 [c]))
 
@@ -380,7 +389,7 @@
   ^String [op ^String msg]
   (str "'" (asm/op-name op) "' op " msg))
 
-(defn index-type? [t] (= 'index t))
+(defn index-type? [t] (= 'index (l/seen t)))
 
 (defn string-byte-length
   "StringAttr::getValue().size(): the bytes of the string; a character below 0x100 is one byte (the lexer's `\\XX` escapes
