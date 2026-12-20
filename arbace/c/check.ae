@@ -1039,7 +1039,8 @@
                       ;; gcc 15.2's error (main, 2026-12-20); a pointer keeps its type
                       (err! (str "mode '" (str/replace (str (first args)) #"^__|__$" "") "' applied to inappropriate type")))
                   t (vectorize t m)
-                  al (some #(when (= "aligned" (first %)) (aligned-value (second %))) (attr-items as))]
+                  ;; the last of several (gcc 15.2, main 2026-12-20)
+                  al (last (keep #(when (= "aligned" (first %)) (aligned-value (second %))) (attr-items as)))]
               (if al (assoc t :talign al) t)))
           t pas))
 
@@ -1050,11 +1051,13 @@
   (:ret (paren-typed (vectorize {:k :fn :ret ret} m) (:c/paren-attrs m))))
 
 (defn parse-type
-  "A type form's type (§5.1), with the type attributes of its parentheses (:c/paren-attrs, queue 873)."
+  "A type form's type (§5.1), with the type attributes of its parentheses (:c/paren-attrs) and after its `*` (queue 873)."
   [f]
-  (if-let [pas (when (instance? arbace.lang.IMeta f) (:c/paren-attrs (meta f)))]
-    (paren-typed (parse-type* f) pas)
-    (parse-type* f)))
+  (let [m (when (instance? arbace.lang.IMeta f) (meta f))
+        ;; GNU's after a `*` are the pointer's, as in parentheses there: `int *__attribute__((aligned(16))) p` is `int *(... p)`
+        star (when (and (seq? f) (= '* (first f))) (seq (filter #(and (seq? %) (= '__attribute__ (first %))) (:c/attrs m))))
+        pas (if star (cons star (:c/paren-attrs m)) (:c/paren-attrs m))]
+    (if pas (paren-typed (parse-type* f) pas) (parse-type* f))))
 
 (defn- parse-type*
   "A type form's type; struct, union and enum definitions in it defined where they stand,
@@ -1175,7 +1178,10 @@
                    al (some #(when (= "aligned" (first %)) (aligned-value (second %))) as)
                    al (if-let [x (:c/alignas mm)] (max (long (or al 1)) (long (or (:v (exi x)) 1))) al)
                    al (if-let [x (:c/alignas-type mm)] (max (long (or al 1)) (align-of (parse-type x))) al)
-                   al (if-let [x (more-alignas mm)] (max (long (or al 1)) (long x)) al)]
+                   al (if-let [x (more-alignas mm)] (max (long (or al 1)) (long x)) al)
+                   ;; a bit-field's type aligned in its declarator's parentheses aligns the bit-field (gcc 15.2: main's bf3)
+                   al (if (and (some? bits) (:talign t) (instance? arbace.lang.IMeta (:tag mm)) (:c/paren-attrs (meta (:tag mm))))
+                        (max (long (or al 1)) (long (:talign t))) al)]
                [(cond-> {:name (ident m) :t t}
                   (some? bits) (assoc :bits (long bits))
                   al (assoc :align al)
@@ -3144,10 +3150,10 @@
         n (ident nm)
         m (assoc (meta nm) :tag tf)
         t (vectorize (parse-type tf) m)
-        t (if-let [al (some #(when (= "aligned" (first %)) (aligned-value (second %))) (attrs-of m :c/attrs :c/after-attrs :c/decl-attrs))]
+        t (if-let [al (some #(when (= "aligned" (first %)) (aligned-value (second %))) (attrs-of m :c/attrs :c/after-attrs :c/decl-attrs :c/list-attrs))]
             (assoc t :talign al) t)
         ;; transparent_union on a typedef: a transparent copy of a complete union (c-attribs.cc)
-        t (if (and (= :union (:k t)) (some #(= "transparent_union" (first %)) (attrs-of m :c/attrs :c/after-attrs :c/decl-attrs))
+        t (if (and (= :union (:k t)) (some #(= "transparent_union" (first %)) (attrs-of m :c/attrs :c/after-attrs :c/decl-attrs :c/list-attrs))
                    (.get ^HashMap (:rec t) :complete) (transparent-ok? (:rec t)))
             (assoc t :transparent true) t)
         ;; a union named by a typedef has a TYPE_NAME (set_underlying_type's variant): not tagless to

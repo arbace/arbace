@@ -501,7 +501,8 @@ stood). The place decides the key, so the print puts each back where it stood:
 | **after a parenthesized declarator's `(`** (queue 873): `void (__attribute__((ms_abi)) *r)(int)` | **`:c/paren-attrs`**, on the type form the parenthesized declarator is applied to (here the `fn` form); on the name in `c/declare` and `c/defn`, whose function type is taken apart. A vector of attribute vectors, one a pair of parentheses that has some, the outermost first. GNU's only: C23 has no `[[...]]` there |
 | among an array's qualifiers (queue 873): `int a[static const __attribute__((x)) 3]` | `:c/index-attrs`, on the `array` form; printed after `static`, before the qualifiers (as a `*`'s are) |
 | alone in a parameter list (queue 873): `int f(__attribute__((x)));` | `:c/lone-attrs`, on the parameter vector `[]`: no parameter (gcc ignores them) |
-| after the comma before a later declarator | `:c/list-attrs` on its name where the declarators stay one declaration (`c/group`), else it is that declaration's `:c/decl-attrs` |
+| after the comma before a later declarator | `:c/list-attrs` on its name where the declarators stay one declaration (`c/group`), else it is that declaration's `:c/decl-attrs`. Before a later member's declarator it is refused, as gcc 15.2 does |
+| with a nameless bit-field's specifiers; with a type name's in `va_arg` (queue 873) | `:c/decl-attrs` and `:c/type-attrs` on the `c/bits` form; `:c/spec` on the type form, as every type name's |
 | before a label; after its `:` | `:c/attrs`, on the `label` form: C23's print before it, GNU's after the colon (GNU's there are the label's, whatever follows; before `case`'s and `default`'s statements only an attribute statement, below) |
 | an attribute and a `;` where a statement stands | the statement `(c/attr-decl attribute...)`, also `__attribute__((fallthrough));`; GNU's before an expression statement that is no block item is refused (gcc reads a null statement there and leaves the expression outside the `if`) |
 | the first parameter of a function without a name: `int (__attribute__((x)) int a)` | the parameter's own, `:c/decl-attrs` (queue 873: it was dropped) |
@@ -513,7 +514,13 @@ aligned); any other (`weak`, `alias`, `unused`) is the declaration's when no `*`
 gcc 15.2 ignores it with a warning (`int (__attribute__((packed)) c);` is aligned as ever), where clang packs the member; after the declarator or before
 the specifiers it packs in both. `vector_size` on a pointer is the pointed-to type's, on an array its element's, on a function its return type's, down to
 the innermost. A pointer keeps its type under `mode`; an array or a function in parentheses under it is an error. A parameter's `mode` and `vector_size` count in its
-function's type in every place (queue 873).
+function's type in every place (queue 873). GNU's type attributes after a `*` (`int *__attribute__((aligned(16))) p`) are the pointer's, as in parentheses there.
+Of several `aligned` in one parenthesis the last counts, of nested parentheses the inner one (gcc 15.2).
+
+**Kept and printed, but ignored by ci without a word:** `aligned`, `mode` and `vector_size` on a bare type name (`sizeof(int __attribute__((mode(DI))))` is 4 in ci, 8 in
+gcc); `aligned` on a nameless bit-field (gcc moves the next member past it); an attribute of the declaration (`weak`, `alias`) after a `*` (`extern int *__attribute__((alias("x"))) p;`)
+or in parentheses that hold a function's parameter list too (`int (__attribute__((alias("g"))) f(void));`): the name stays undefined. ci also accepts two programs gcc refuses:
+an array element aligned past its size, and `mode` on an array outside parentheses.
 
 **Calling conventions** (queue 873). ci has one, the C target's own, x86_64's System V. `ms_abi`, and `preserve_none`, which gcc 15.2 does not know and ignores (ci is the stricter there), are refused by name
 (`by-design`, "the calling convention ms_abi (SPEC §14)") wherever the attribute stands, in the program's forms or its headers', also in a cast or

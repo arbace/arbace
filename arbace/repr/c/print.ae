@@ -357,7 +357,9 @@
                              nm (if (seq? p) (second p) (name p))
                              [s d] (split-type (:tag m) (str nm (when-let [a (:c/attrs m)] (str " " (attrs-str a)))) nil (:c/bad-specs m))]
                          (join-sp (decl-head m) (implicit s m) (type-attrs-str m) d (attrs-str (:c/after-attrs m))))
-                       :else (let [m (meta p)] (join-sp (decl-head (:c/spec m)) (type-name (if (:c/spec m) (vary-meta p dissoc :c/spec) p)) (type-attrs-str (:c/spec m))))))
+                       ;; queue 873: the specifiers' attributes before the declarator (`int __attribute__((x)) [3]`), as a name's
+                       :else (let [sm (:c/spec (meta p)) [s d] (split-type (if sm (vary-meta p dissoc :c/spec) p) "" nil)]
+                               (join-sp (decl-head sm) s (type-attrs-str sm) d))))
                    ps))))
 
 (defn- member-str
@@ -380,14 +382,12 @@
                      (str pad
                           (cond
                             (and (seq? m) (= (first m) 'c/static-assert)) ((resolve 'arbace.repr.c.print/static-assert-str) m)
-                            (and (seq? m) (= (first m) 'c/bits)) (let [[_ t n] m mm (meta m)]
-                                                                         (str (join-sp (attrs-str (:c/list-attrs mm)) (type-name t) (str ": " (expr-str n 15 mm 2)) (attrs-str (:c/after-attrs mm))) ";"))
                             (and (seq? m) (= (first m) 'c/group))
                             (let [[_ base & fs] m
                                   [bs _] (split-type base "" nil)]
                               ;; queue 873: the members' attributes and widths, which the group's print left out
-                              (str (join-sp (decl-head (dissoc (meta (first fs)) :c/list-attrs)) bs (type-attrs-str (meta (first fs)))) " "
-                                   (str/join ", " (map (fn [f] (join-sp (attrs-str (:c/list-attrs (meta f))) (second (member-str f bs)))) fs)) ";"))
+                              (str (join-sp (decl-head (meta (first fs))) bs (type-attrs-str (meta (first fs)))) " "
+                                   (str/join ", " (map (fn [f] (second (member-str f bs))) fs)) ";"))
                             ;; an anonymous member, also a qualified one (`const struct { ... };`, the kernel's struct vm_fault:
                             ;; kernel-demo K1; it was printed as a member named by its member list)
                             (and (seq? m) ('#{struct union enum} (first (loop [t m] (if (and (seq? t) (quals (first t))) (recur (second t)) t)))))
@@ -658,7 +658,7 @@
                   xm (meta x)
                   ;; kernel-demo K1: gcc's __auto_type with its declaration's words and qualifiers (`static const __auto_type x`)
                   s (if (:c/auto-type xm)
-                      (join-sp (decl-head xm) (str/join " " (map #(if (= 'atomic %) "_Atomic" (name %)) (:c/auto-quals xm))) "__auto_type")
+                      (join-sp (decl-head xm) (str/join " " (map #(if (= 'atomic %) "_Atomic" (name %)) (:c/auto-quals xm))) "__auto_type" (type-attrs-str xm))
                       s)
                   init (when (= 3 (count f)) (str " = " (expr-str (nth f 2) 15 m 2)))]
               [s (str (join-sp d (decl-tail xm)) init)])
@@ -702,7 +702,8 @@
                       [bs _] (split-type base "" nil)
                       ;; queue 873: a later declarator's own attributes, after its comma
                       parts (map (fn [f] (let [[s d] (var-str f bs)] [s (join-sp (attrs-str (:c/list-attrs (meta (second f)))) d)])) fs)
-                      head (join-sp (decl-head (merge (meta (second (first fs))) (when (= (first (first fs)) 'c/typedef) {:typedef true}))) bs)]
+                      head (join-sp (decl-head (merge (meta (second (first fs))) (when (= (first (first fs)) 'c/typedef) {:typedef true}))) bs
+                                    (type-attrs-str (meta (second (first fs)))))]
                   (str head " " (str/join ", " (map second parts)) (end-attrs m) ";"))
         c/static-assert (static-assert-str f)
         c/asm (str (asm-str f) ";")
