@@ -1,0 +1,140 @@
+# The oracle tier's judge of c2r's text (queue 875, after-tag 225; doc/core/SPEC.md §15.5), sourced by bin/core-kernel after
+# $root, $work and the tools are set, beside bin/lib/core/c2r:
+#
+#   bin/core-kernel c2r-rustc [--from DIR] [--only LIST] [--jobs N]
+#
+# rustc at its pin (tools/rsdump/RUSTC_VERSION, bin/lib/repr-rust/rustc-pin.bash) over every program c2r-sample translates and
+# runs, the compiler Arbace's front stands for (rust-front accepted 6 of 74 programs rustc refuses, 2026-12-20):
+# - pN.rs built as a program, debug and -O: edition 2024, Alpine's target (the pinned tree has the core of no other), panic=abort,
+#   overflow checks, unsafe_op_in_unsafe_fn denied, no RUSTC_BOOTSTRAP (c_variadic is stable since 1.99.0); linked by gcc at
+#   its pin (bin/lib/repr-c/gcc-pin.bash) with the program's C shims and test/core/kernel/rustc-eh.s; then run, its status and
+#   standard output compared with ci's run of the C (c2r-sample's: judge/pN), or both but for printed addresses where c2r-sample
+#   has it so (c2r-address);
+# - pN.tu.rs, a TU's crate of its own, to an object alone.
+# Without --from, c2r-sample runs first (--only LIST its list); --from DIR reads an earlier c2r-sample's directory (its c2r.tsv,
+# rs/, pN/, judge/). A row a program: ID DEBUG OPT TU, each equal, address, ok (a TU's), refused CODE[,CODE..] (rustc's codes, the
+# first error's words after), link (it compiled and did not link), shim (gcc refused the shim), differs. The refusals are
+# counted by code.
+# Controls: c2r-controls.c raised with C2R_FAULT=unsafe-bare (an unsafe read outside its block) refused with E0133, and
+# c2r-tu-panic.c with C2R_FAULT=handler-const (a `*const` passed for `*mut`) with E0308: each by its own code and no other.
+# Exit 1 when a program is refused, does not link or differs, or a control is not refused with its code; 2 with no rustc or
+# gcc at its pin. ARBACE_RUSTC and ARBACE_GCC name the two (test/core/kernel/c2r-rustc-test.bash's stubs).
+
+. "$root/bin/lib/core/c2r"
+c2r_rustc_target=x86_64-alpine-linux-musl
+
+# c2r_rustc_codes ERR: rustc's error codes in ERR, sorted, comma-separated; `link` when the linker failed, `uncoded` when an error
+# has no code
+c2r_rustc_codes() {
+  local c
+  c=$(sed -n 's/^error\[\(E[0-9]*\)\].*/\1/p' "$1" | sort -u | paste -sd, -)
+  if [ -n "$c" ]; then echo "$c"
+  elif grep -q '^error: linking with ' "$1"; then echo link
+  else echo uncoded; fi
+}
+
+# c2r_rustc_refusal ERR: the row's word and evidence of a failed build
+c2r_rustc_refusal() {
+  local c; c=$(c2r_rustc_codes "$1")
+  if [ "$c" = link ]; then echo "link ($(grep -m1 -o 'undefined reference to .*' "$1" | cut -c1-80))"
+  else echo "refused $c ($(grep -m1 '^error' "$1" | cut -c1-120)$(sed -n '/^error/,$p' "$1" | grep -m1 -o ' --> .*' | sed 's|--> .*/||'))"; fi
+}
+
+# c2r_rustc_bin RS EXE ERR ARGS...: RS built as a program by rustc
+c2r_rustc_bin() {
+  local rs=$1 exe=$2 err=$3; shift 3
+  (ulimit -c 0; timeout 300 "$ARBACE_RUSTC" --edition 2024 --crate-name "$(basename "$rs" .rs)" --crate-type bin --target "$c2r_rustc_target" \
+     -C panic=abort -C overflow-checks=on -D unsafe_op_in_unsafe_fn -C "linker=$ARBACE_GCC" "$@" "$rs" -o "$exe") < /dev/null > "$err" 2>&1
+}
+
+# c2r_rustc_one CW OUT N: program N of CW judged in OUT/N, its row in OUT/N/row
+c2r_rustc_one() {
+  local cw=$1 o=$2/$3 n=$3 id want verdict st opt lab r d links=("-C" "link-arg=$2/eh.o") f res=() tu=-
+  mkdir -p "$o"; id=$(awk -F'\t' -v n="$n" '$2 == n {print $1}' "$cw/c2r.tsv")
+  verdict=$(c2r_verdict "$cw" "$n" 2); want=$(c2r_verdict "$cw" "$n" 8 | cut -d' ' -f1)
+  for f in shim.c shim.tu.c; do
+    [ -f "$cw/$n/$f" ] || continue
+    if ! "$ARBACE_GCC" -std=gnu23 -w -c "$cw/$n/$f" -o "$o/$f.o" > "$o/$f.err" 2>&1; then
+      printf '%s\tshim (%s)\tshim\t-\n' "$id" "$(grep -m1 error "$o/$f.err" | cut -c1-120)" > "$o/row"; return 0; fi
+    links+=("-C" "link-arg=$o/$f.o")
+  done
+  for lab in debug opt; do
+    opt=(); [ $lab = opt ] && opt=(-O)
+    if ! c2r_rustc_bin "$cw/rs/$n.rs" "$o/$lab.exe" "$o/$lab.err" "${links[@]}" "${opt[@]}"; then res+=("$(c2r_rustc_refusal "$o/$lab.err")"); continue; fi
+    d=$o/$lab.d; mkdir -p "$d"
+    (ulimit -c 0; cd "$d" && exec timeout "${C2R_RUSTC_SECONDS:-60}" "$o/$lab.exe" < /dev/null > "$o/$lab.out" 2> "$o/$lab.stderr") 2> /dev/null; st=$?
+    rm -f "${o:?}/${lab:?}.exe"
+    if [ "$st" != "$want" ]; then r="differs (status $st, ci $want)"
+    elif [ "$(sha256sum < "$o/$lab.out" | cut -d' ' -f1)" = "$(c2r_rustc_ci_sum "$cw" "$n" "$verdict")" ]; then r=equal
+    elif [ "$verdict" = address ] && [ "$(c2r_unaddr < "$o/$lab.out" | sha256sum | cut -d' ' -f1)" = "$(cat "$cw/judge/$n/ci.out.unaddr")" ]; then r=address
+    else r="differs (status $st, the standard output: $(wc -c < "$o/$lab.out") bytes, ci $(wc -c < "$cw/judge/$n/ci.out"))"; fi
+    res+=("$r")
+  done
+  if [ -f "$cw/rs/$n.tu.rs" ]; then
+    if (timeout 300 "$ARBACE_RUSTC" --edition 2024 --crate-name tu --crate-type lib --emit obj --target "$c2r_rustc_target" -C panic=abort \
+          -D unsafe_op_in_unsafe_fn "$cw/rs/$n.tu.rs" -o "$o/tu.o") < /dev/null > "$o/tu.err" 2>&1; then tu=ok; else tu=$(c2r_rustc_refusal "$o/tu.err"); fi
+  fi
+  printf '%s\t%s\t%s\t%s\n' "$id" "${res[0]}" "${res[1]}" "$tu" > "$o/row"
+}
+
+# c2r_rustc_ci_sum CW N VERDICT: the sha256 of ci's whole standard output: the Rust's in the row where the two runs are the same
+# (equal, both-fault), else of ci.out (its first MiB)
+c2r_rustc_ci_sum() {
+  case $3 in equal|both-fault) c2r_verdict "$1" "$2" 5 ;; *) sha256sum < "$1/judge/$2/ci.out" | cut -d' ' -f1 ;; esac
+}
+
+# c2r_rustc_control OUT FAULT FIXTURE CODE: FIXTURE raised with C2R_FAULT=FAULT and refused by rustc with CODE alone
+c2r_rustc_control() {
+  local d=$1/control-$2 codes
+  mkdir -p "$d"; printf '%s\t%s\tgnu23\t\t%s\n' "$3" "$root" "$3" > "$d/list.tsv"
+  (export C2R_FAULT=$2; c2r_raise "$d" 1)
+  if [ ! -f "$d/rs/p0.rs" ]; then echo "   FAIL control $2: ${3##*/} not translated ($(tail -1 "$d/raise.log" | cut -c1-160))"; return 1; fi
+  if c2r_rustc_bin "$d/rs/p0.rs" "$d/exe" "$d/err" -C "link-arg=$1/eh.o"; then echo "   FAIL control $2: rustc accepts ${3##*/} with the fault planted, not $4"; return 1; fi
+  codes=$(c2r_rustc_codes "$d/err")
+  if [ "$codes" = "$4" ]; then echo "   ok   control $2: ${3##*/} $(c2r_rustc_refusal "$d/err")"
+  else echo "   FAIL control $2: ${3##*/} $(c2r_rustc_refusal "$d/err"), not $4"; return 1; fi
+}
+
+run_c2r_rustc() {
+  local from= only=() jobs=${C2R_JOBS:-2} cw out t0 ns rc=0 c
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --from) from=$(cd "$2" && pwd) || return 2; shift 2 ;;
+      --only) only=(--only "$2"); shift 2 ;;
+      --jobs) jobs=$2; shift 2 ;;
+      *) echo "core-kernel c2r-rustc: [--from DIR] [--only LIST] [--jobs N]" >&2; return 2 ;;
+    esac
+  done
+  if [ -z "${ARBACE_RUSTC:-}" ]; then . "$root/bin/lib/repr-rust/rustc-pin.bash"; rustc_pin_path; fi
+  if [ -z "${ARBACE_GCC:-}" ]; then . "$root/bin/lib/repr-c/gcc-pin.bash"; gcc_pin_env; fi
+  for c in "$ARBACE_RUSTC" "$ARBACE_GCC"; do
+    command -v "$c" > /dev/null || { echo "core-kernel c2r-rustc: no $c: the oracle tier's host only (bin/repr-rust rustc, bin/repr-c gcc)" >&2; return 2; }
+  done
+  t0=$(date +%s); cw=$work/c2r
+  if [ -n "$from" ]; then cw=$from
+  else run_c2r_sample "${only[@]}" || { echo "   FAIL c2r-sample failed: its rows above"; rc=1; }; fi
+  [ -s "$cw/c2r.tsv" ] && [ -f "$cw/judge/verdict.tsv" ] || { echo "core-kernel c2r-rustc: no c2r-sample in $cw" >&2; return 1; }
+  out=$work/c2r-rustc; rm -rf "${out:?}"; mkdir -p "$out"
+  "$ARBACE_GCC" -c "$root/test/core/kernel/rustc-eh.s" -o "$out/eh.o" || { echo "core-kernel c2r-rustc: gcc did not assemble rustc-eh.s" >&2; return 1; }
+  # the programs ci ran: one c2r-sample's judges refused before its run has no ci side, a failure of the sample's own
+  ns=$(awk -F'\t' 'NR == FNR { if ($2 ~ /^(equal|both-fault|address|differs|link|attrs|handler)$/) v[$1] = 1; next } $3 == "ok" && ($2 in v) {print $2}' "$cw/judge/verdict.tsv" "$cw/c2r.tsv")
+  awk -F'\t' 'NR == FNR { if ($2 ~ /^(equal|both-fault|address|differs|link|attrs|handler)$/) v[$1] = 1; next } $3 == "ok" && !($2 in v) {print "   not judged " $1 ": no run of the sample to compare with"}' "$cw/judge/verdict.tsv" "$cw/c2r.tsv"
+  [ -n "$ns" ] || { echo "core-kernel c2r-rustc: no program to judge in $cw" >&2; return 1; }
+  export -f c2r_rustc_one c2r_rustc_bin c2r_rustc_codes c2r_rustc_refusal c2r_rustc_ci_sum c2r_verdict c2r_unaddr; export root TMPDIR ARBACE_RUSTC ARBACE_GCC c2r_rustc_target
+  printf '%s\n' $ns | xargs -P "$jobs" -I{} bash -c 'c2r_rustc_one "$1" "$2" "$3"' _ "$cw" "$out" {}
+  for c in $ns; do if [ -f "$out/$c/row" ]; then cat "$out/$c/row"; else printf '%s\tno row\tno row\t-\n' "$(awk -F'\t' -v n="$c" '$2 == n {print $1}' "$cw/c2r.tsv")"; fi; done > "$out/rows.tsv"
+  awk -F'\t' '{ bad = 0; for (i = 2; i <= 4; i++) if ($i !~ /^(equal|address|ok|-)$/) bad = 1; printf "   %s %-44s debug=%s opt=%s tu=%s\n", (bad ? "FAIL" : "ok  "), $1, $2, $3, $4 }' "$out/rows.tsv"
+  awk -F'\t' '{ for (i = 2; i <= 4; i++) if ($i ~ /^refused /) { split($i, w, " "); k[w[2]]++ } } END { for (c in k) printf "   refused %s: %d builds\n", c, k[c] }' "$out/rows.tsv" | sort
+  # the raiser's own needs (run_c2r_sample's)
+  . "$root/bin/lib/repr-c/sysroot.bash"; c_sysroot || return 1
+  export REPR_ASM_TABLE=${REPR_ASM_TABLE:-$root/asm/amd64/table.edn}
+  . "$root/bin/lib/crops/musl-hold.bash"; ci_musl_hold || return 1
+  c2r_rustc_control "$out" unsafe-bare test/core/kernel/c2r-controls.c E0133 | tee "$out/controls.txt"
+  c2r_rustc_control "$out" handler-const test/core/kernel/c2r-tu-panic.c E0308 | tee -a "$out/controls.txt"
+  [ "$(grep -c '^   ok   control ' "$out/controls.txt")" = 2 ] || rc=1
+  awk -F'\t' -v secs=$(( $(date +%s) - t0 )) -v v="$("$ARBACE_RUSTC" --version | cut -d' ' -f1,2)" '
+    { n++; for (i = 2; i <= 3; i++) { if ($i == "equal") eq++; else if ($i == "address") ad++; else if ($i ~ /^refused/) rf++; else ne++ }
+      if ($4 == "ok") tu++; else if ($4 != "-") tb++ }
+    END { printf "core.kernel c2r-rustc: %s: %d programs, debug and -O: %d builds equal to ci, %d but for printed addresses, refused %d, not linked or differing %d; TUs alone %d, refused %d; %d s\n", v, n, eq, ad, rf, ne, tu, tb, secs; exit (rf + ne + tb > 0) }' "$out/rows.tsv" || rc=1
+  return $rc
+}

@@ -2357,8 +2357,14 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
    toolchains stubbed (no call): the status and the standard output (its SHA-256 and size) equal ci's run of the C program, a
    fault by its class;
 5. the idiom measured on the Rust forms (§15.6), per program and per corpus;
-6. **the oracle tier** (by hand at its pin, never in the gate's other tiers): rustc 1.99.1 builds the crate at debug (overflow
-   checks on) and at release for the pinned musl target, both runs equal to ci's; rustfmt and clippy at the same pin counted.
+6. **the oracle tier**: the gate's step `c2r-rustc` (queue 875; `bin/core-kernel c2r-rustc`, bin/lib/core/c2r-rustc; with
+   `bin/gate --oracle` alone): rustc at its pin, 1.99.1, builds every program of c2r-sample's at debug and at -O, overflow
+   checks on in both, for x86_64-alpine-linux-musl (the pinned tree has no other target's core), with no RUSTC_BOOTSTRAP, linked
+   by gcc at its pin with test/core/kernel/rustc-eh.s (a debug build names rust_eh_personality, which no std defines here);
+   each run's status and standard output ci's; a TU's own crate compiled alone; a refusal a failure, counted by its code; a
+   planted E0133 and a planted E0308 each refused with that code and no other. rustfmt and clippy at the same pin counted by
+   hand. Its first pass by hand (the main host, 2026-12-20, 74 programs at 3f7ec28fd): 6 refused, E0308; with the six
+   repaired all 74 compile and 73 equal ci's run, cgo-frames but for the addresses it prints.
 
 Until G1-G7 land, judges 1-3 and 5 run on every program and judge 4 on those whose Rust needs nothing missing; every other
 program's row is the class `c2r-judge-gap` with the gap named (G1 ... G7) as its evidence, counted per corpus, never passed.
@@ -2813,11 +2819,10 @@ test/core/c2r-divergences.edn).
    fixtures pin each refused function's reason (`c2r-expect:` lines c2r-sample checks, with a planted negative control: the
    review's M2).
 8. **The runs owed to the main host** (the oracle tier, at its pins), at this round's tip:
-   - rustc (the pinned 1.99.1 with `RUSTC_BOOTSTRAP=1` for c_variadic, the pinned musl target, a debug build with overflow
-     checks and a release one): `bin/core-kernel c2r-sample --only LIST`, LIST c2r-ldouble.c, c2r-complex.c,
-     c2r-va-pointer.c, c2r-classify.c and the 58 programs that moved (the counts below), then for each printed crate
-     `rustc --edition 2024 --crate-type bin --target x86_64-unknown-linux-musl -C panic=abort .tmp/core-kernel/c2r/rs/pN.rs`,
-     its run compared with ci's (`judge/pN/ci.out`); and the review's p2/va-uninit.c, expected E0381.
+   - rustc: the step `c2r-rustc` (§15.5's judge 6, queue 875) runs it over c2r-sample's programs, c2r-ldouble.c, c2r-complex.c,
+     c2r-va-pointer.c and c2r-classify.c among them; `bin/core-kernel c2r-rustc --only LIST` over LIST, the 58 programs that moved
+     (the counts below). No `RUSTC_BOOTSTRAP` (c_variadic is stable since 1.99.0, §15.3) and Alpine's target triple, not
+     x86_64-unknown-linux-musl, as this item first had it. Still by hand: the review's p2/va-uninit.c, expected E0381.
    - gcc (the oracle tier's x86-64 gcc), `gcc -std=gnu23 -O0 F.c -lm` and the same at `-O2`, each run compared with ci's:
      c2r-ldouble.c (the `third`, `t*3==1`, `c cmp`, `c int`, `c dbl`, tie and `fabs nz` lines: D3), c2r-complex.c (the
      `1/0` line, libgcc's `__divdc3`), c2r-classify.c (`_Bool`'s 1: D6), c2r-vla-refusals.c (an error at `static int a[n]`),
@@ -3046,7 +3051,9 @@ attribute, and `export_name` kept the mangled symbol (828's review, L4).
    run: the harness's hook_alias defined nowhere, cirun's "undefined function hook_alias"), rf-section and rf-fn-attrs
    (rust-front's codegen, the attributes judge), rf-module-asm (rust-front's, the run likewise), tu-panic-abort (the handler
    judge).
-10. **Owed by the main host (the oracle tier), as commands.** From the checkout's root, after GT7, with c2r-sample's work of the
+10. **Owed by the main host (the oracle tier), as commands.** That rustc accepts these programs, links them with their shims and
+   runs them as ci does is the step `c2r-rustc`'s since queue 875 (§15.5's judge 6); the facts of the objects below stay by
+   hand. From the checkout's root, after GT7, with c2r-sample's work of the
    fixtures (`bin/core-kernel c2r-sample --only L`, L listing c2r-attrs.c, c2r-tu-panic.c, c2r-tu-shim-obj.c and
    c2r-tu-once.c), each fixture's id `N=$(awk -F'\t' -v f=test/core/kernel/c2r-attrs.c '$1 == f {print $2}' $cw/c2r.tsv)`:
 
