@@ -118,7 +118,7 @@ page_mutate() {
     ts) # the slider's const (page.edn's :const) is not the control's: its values are the slider's
         local own; own=$(sed -n 's/.*:const *"\([^"]*\)".*/\1/p' "$dir/page.edn" | sed -n 1p)
         for f in $(cd "$dir" && find . -name '*.ts' ! -name '*.d.ts' | LC_ALL=C sort); do
-          if [ "$(grep -E '^(export )?const [A-Za-z_$][A-Za-z0-9_$]* *(: *number *)?= *[0-9]+;' "$dir/$f" | grep -cvE "const ${own:-^} ")" != 0 ]; then
+          if [ "$(grep -E '^(export )?const [A-Za-z_$][A-Za-z0-9_$]* *(: *number *)?= *[0-9]+;' "$dir/$f" | grep -cvE "const ${own:-^} ")" -gt 0 ]; then
             awk -v own="${own:-^}" 'done != 1 && $0 !~ ("const " own " ") && match($0, /^(export )?const [A-Za-z_$][A-Za-z0-9_$]* *(: *number *)?= *[0-9]+;/) {
                    s = substr($0, RSTART, RLENGTH); if (match(s, /[0-9]+;$/)) {
                      n = substr(s, RSTART, RLENGTH - 1); print "ts: " FILENAME ": " substr(s, 1, RSTART - 1) n " -> " n + 1 > "/dev/stderr"
