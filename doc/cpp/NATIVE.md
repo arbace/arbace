@@ -453,3 +453,17 @@ position, and `\n` as `\012` in a string from a macro: the converter reads the e
 
 Every list passes the judgment (the files' classes are in the known file). Forms level, unchanged by the fixes: samples 9 of 9, native 1 of
 1, gxx-a 62 of 62, gxx-26 38 of 38, gxx-mod 109 of 109, gxx-b 162 of 163 (1 known), the 977-file sample 976 of 977 (1 known), 0 declines.
+
+## A file the preprocessor leaves before its end (queue 876, 2026-12-20)
+
+A missing header ends the preprocessor's stream (clang's fatal error), and so do a missing `#embed` resource, an `#include` without a
+header name and a panic. `read-cpp-native` gave the forms of what came before, with the error only in `:native :pp-errors`, which no
+one read: 41 recorded passes of the round trip were files read in part, their rests lost on both sides of every comparison. Such a
+file is now `{:refused :pp-stopped :message ...}`, the error with its place (`arbace.repr.cpp.native/pp-stop`; a panic, which has no
+place, gives the last directive's). An `#error` does not stop the preprocessor and refuses nothing. `test/cpp/selftest/pp-stop.sh`
+holds both.
+
+Two causes of the stops were the round trip's own and are gone: the files of gcc.dg that tests of g++.dg and c-c++-common include
+were not extracted (`test/cpp/gcc-dg-files.txt`, extracted by `pp-check`), and a file that embeds itself (`#embed __FILE__`) has a name
+relative to its corpus, where nothing looked for it (`rtcheck/self-embed-args`: the corpus's directory as an `--embed-dir`, so that
+`__FILE__` stays relative and no form holds a path of the checkout).

@@ -62,6 +62,22 @@
                :when (and (:directive d) (= (:file d) path) (:off d))]
            (line-of starts (long (:off d)))))))
 
+(defn pp-stop
+  "Queue 876: the error at which the preprocessor left the main file, nil when it read it to its end (R, its result): a header or an
+  #embed's file not found, an #include of no header name or nested too deep, a panic. What follows in the file was read by no one, so
+  a unit of what precedes it is not the file's. An #error is not one: the preprocessor goes on after it, and so do clang and GCC."
+  [r]
+  (let [es (map str (:errors r))
+        ;; the errors that always close the stream, and those that do only where a directive closed it (`#include ""_x`, GCC's
+        ;; `expects \"FILENAME\"` too, is dropped and the unit read on); the first is the stop: cc reads on to the next token
+        always #"^.*?:\d+:\d+: (?:include file not found: [\"<]|[\"<].*[\">]: No such file or directory$|#include nested depth \d+ exceeds maximum$)"
+        closing #"^.*?:\d+:\d+: (?:#include expects \"FILENAME\" or <FILENAME>|invalid argument)$"]
+    (cond (:panic r) (let [[file line col] (:pos (last (filter :pos (:layer r))))] ; a panic has no place: the last directive's is the nearest
+                       (str (when file (str file ":" line ":" col ": after this directive, "))
+                            (or (first (filter #(str/starts-with? % "panic: ") (map str (:warnings r)))) (last es) "panic")))
+          :else (or (first (filter #(or (re-find always %) (and (:closed-token r) (re-find closing %))) es))
+                    (when (:closed-token r) (or (last es) "the preprocessor stopped"))))))
+
 (def ^:dynamic *spellings*
   "queue 577: true keeps the tokens and their spellings in parse-file's result (:toks, :spell), for the front end's checks of
   a diagnostic GCC gives at a macro's definition line."
@@ -70,7 +86,7 @@
 (defn parse-file
   "The main file at `path`, named `main` as the oracle names it, read at the standard `std` with the compiler options
   `args` (-D, -U, -I, ...): {:nodes [clang's nodes of the main file's declarations] :executed #{line ...} :declines n
-  :reasons {why n} :pp-errors [...]}."
+  :reasons {why n} :pp-errors [...] :pp-stop error-or-nil}."
   [^String path ^String main ^String std args]
   (let [h (host/load-host (host-dir) "clang")
         std (or (host/canonical-std std) std)
@@ -140,7 +156,7 @@
       (binding [*out* *err*]
         (println (format "repr/cpp native: %s: %d tokens, preprocess %.2f s, parse %.2f s, skim cache %s" main (alength ^objects toks)
                          (/ (- t1 t0) 1e9) (/ (- t2 t1) 1e9) (or (:skim-cache u) "-")))))
-    (assoc u :executed (executed-lines (:layer r) nm src) :pp-errors (:errors r)
+    (assoc u :executed (executed-lines (:layer r) nm src) :pp-errors (:errors r) :pp-stop (pp-stop r)
            ;; (queue 577: with *spellings*, the parser's tokens and their spelling offsets in the main file, -1 where none)
            :toks (when (and spa *spellings*) toks) :spell (when (and spa *spellings*) @spa)
            ;; (cpp-gnu, 2026-11-22: the main file's #pragma directives, their offsets and texts, for the front end's pragma rules,
