@@ -130,15 +130,37 @@ location, an affine operand or operator 1. The two margins, measured on this tre
   (`builtin.module {`) 10 for 3, 3.00; generic operations in custom regions 16 for 5, 3.12; `func.func` in modules 19 for
   6, 3.15; regions, arrays, dictionaries, types and typed attributes 6 for 2, 3.33; `scf.if` and `scf.execute_region` 8 for
   3, 3.74; LLVM arrays (`!llvm.array<`) 17 for 8, 4.70; affine expressions 4.99 or more; locations, LLVM structs and
-  shaped types 6.65 or more. Every kind is refused by name at the bound with at least twice the stack's room; the review's
+  shaped types 6.65 or more; a dialect attribute's parameter parsed by its own definition's parser (below) 22 for 6 a loop
+annotation's level (2 parses), 2.72, and 11 for 3 a nested alias's, 2.72; an alias chain's link (each alias a `tuple<>` of the
+last, below) 3 for 1, 3.33. Every kind is refused by name at the bound with at least twice the stack's room; the review's
   1,200 nested modules and 1,200 generic regions through `bin/repr-mlir read` are refused, "the parse nests 1002 deep".
 
 The open levels are counted on the thread as well as in the state: a text parsed again from a string through a fresh state
 (format's dialect-type parameters, wrap-dialect-type, smt's function parts) starts at the levels open around it, and a
 refusal inside such a re-parse propagates (format's catches rethrow it) rather than falling back to an opaque form. A
 dialect symbol's `<...>` body is scanned once (the ends of the brackets it passes kept in the state), so that a million
-nested dialect types are refused in seconds. Not bounded here: names/canon's expansion of alias chains, and the custom
-forms' recursions on their own schema (attrs' fields, props' values). Held by `bin/repr-mlir bounds`
+nested dialect types are refused in seconds.
+
+The custom forms' recursions and the aliases (queue 857, after-tag 166):
+
+- A dialect attribute's or type's parameter written stripped is parsed by the definition the schema names (attrs'
+  `parse-field`), which may be its own (test's `nested_alias`) or one that names it back (LLVM's `loop_annotation` and its
+  `loop_vectorize`, `loop_unroll`, `loop_unroll_and_jam` and `loop_distribute`, the `followup*` parameters): such a parse is
+  charged 3, so that `#llvm.loop_annotation<vectorize = <followupAll = <...>>>` (6 a level) and `#test.nested_alias<"a", <...>>`
+  (3 a level), which died of the evaluator's StackOverflowError at 2,000 deep, are refused by name. The other recursions on a
+  schema (props' values, parse-field's lists and optional attributes) are bounded by the schema itself: of the 537 definitions
+  and the properties' families, the deepest nests 3 (props) and 2 (fields), no text deeper.
+- names/canon, which compares a type through its aliases (a function type's alias checked against its use), charges each list,
+  vector and map of the form it expands 1: a chain of N aliases each wrapping the last (`!tK = tuple<!tK-1>`), which overflowed
+  at 20,000, nests N + 2 and is refused at the bound.
+- An alias whose value is another alias (`!t2 = !t1`) is followed in a loop (names' resolve-alias, ops/common's), up to
+  `lex/*max-nest*` links; past that, the refusal by name "L:C: an alias chain of more than MAX-NEST (M) links (!NAME)", ex-data
+  `{:mlir/refused :alias-chain :links N :max-nest M :at P :line L :col C}`. The chain stopped at 64 links before, silently, so
+  that a valid text of 128 such links had a wrong error ("use of value '%0' expects different type than prior uses: '!t0' vs
+  'i32'"); a chain cannot cycle (an alias is defined before its use).
+
+Every section of mlir/test reads to the same forms, errors and messages with these as before them (21,126 sections). Held by
+`bin/repr-mlir bounds`
 (test/mlir/bounds_test.ae: every kind 1,000,000 deep refused, as deep as the bound takes read, one level more refused),
 which mlir-essential runs.
 

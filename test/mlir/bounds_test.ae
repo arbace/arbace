@@ -8,7 +8,11 @@
   - The default bound, 1,000: each kind 1,000,000 deep refused by name, the process alive; each kind as deep as the bound
     takes read (the evaluator's stack holds it: the levels' charges, queue 847's review H1) and one level more refused.
   - The custom forms (modules, scf.if, scf.execute_region, funcs in modules, generic ops in custom regions, custom ops'
-    attributes and types), LLVM's arrays and a dialect's types are kinds of their own.
+    attributes and types), LLVM's arrays and a dialect's types are kinds of their own; since queue 857 (after-tag 166) a
+    dialect attribute's parameter parsed by its own definition (loop annotations, nested aliases) and names/canon's chains
+    of aliases each wrapping the last (100,000 deep for 1,000,000: the definitions alone take 43 s and 4 GB).
+  - An alias whose value is another alias, followed up to the bound (128 and 200 links read: they had a wrong error), past
+    it refused by name (:mlir/refused :alias-chain).
   - A level given back however its body ends (L1); format's re-parses let a refusal through and nest on their caller's
     levels (L5).
   - The forms: a text read under the bound reads to the forms it read to unbounded.
@@ -53,7 +57,21 @@
    "custom funcs in modules" [1 6 (fn [n] (str (rep "builtin.module {\nfunc.func @f() {\n" n) (rep "return\n}\n}\n" n)))]
    "generic ops in custom regions" [0 5 (fn [n] (str (rep "builtin.module {\n\"a.b\"() ({\n" n) (rep "}) : () -> ()\n}\n" n)))]
    "custom ops' attributes" [3 2 (fn [n] (str "func.func @f() attributes {x = " (rep "[" n) "1" (rep "]" n) "} {\nreturn\n}"))]
-   "custom ops' types" [3 2 (fn [n] (str "func.func @f(%a: " (rep "tuple<" n) "i32" (rep ">" n) ") {\nreturn\n}"))]})
+   "custom ops' types" [3 2 (fn [n] (str "func.func @f(%a: " (rep "tuple<" n) "i32" (rep ">" n) ") {\nreturn\n}"))]
+   ;; after-tag 166 (queue 857): a def's parameter written stripped and parsed by its def's parser (attrs/parse-field),
+   ;; charged 3 a def: llvm.loop_annotation and loop_vectorize each other's parameter, test.nested_alias its own
+   "loop annotations" [6 6 (fn [n] (str "\"a.b\"() {x = #llvm.loop_annotation<" (rep "vectorize = <followupAll = <" n)
+                                        "disableNonforced = true" (rep ">>" n) ">} : () -> ()"))]
+   "nested aliases" [6 3 (fn [n] (str "\"a.b\"() {x = #test.nested_alias<" (rep "\"a\", <" n) "\"b\"" (rep ">" n) ">} : () -> ()"))]
+   ;; names/canon's expansion of a chain of aliases each wrapping the last, charged 1 a list, vector or map of the form
+   ;; (the function type's alias compared through canon, generic.ae)
+   "alias chains" [2 1 (fn [n] (str "!t0 = i32\n" (apply str (for [i (range n)] (str "!t" (inc i) " = tuple<!t" i ">\n")))
+                                    "!f = () -> !t" n "\n\"a.b\"() : !f\n"))]})
+
+(def ^:private big-n
+  "KIND -> the depth of its huge case when not 1,000,000: an alias chain is a million definitions, 43 s and 4 GB evaluated
+  (refused by name; queue 857's report), so the test takes 100,000 (the refusal comes after the definitions are read)."
+  {"alias chains" 100000})
 
 (def ^:private siblings
   "KIND -> a text with 600 of it side by side, a few levels deep."
@@ -100,8 +118,8 @@
         (check (if (= k "dense complex elements") (= :other (first at)) (= :read (first at)))
                (str k ", " lv " levels, read under a bound of " lv) (show at))
         (check (refused-at? past lv (dec lv)) (str k ", " lv " levels, refused by name under a bound of " (dec lv)) (show past))
-        (let [big (verdict 1000 (mk 1000000)) d (long (or (:depth (second big)) 0))]
-          (check (and (< 1000 d (+ 1001 per)) (refused-at? big d 1000)) (str k " 1,000,000 deep refused by name under the default bound, the process alive") (show big)))
+        (let [bn (long (get big-n k 1000000)) big (verdict 1000 (mk bn)) d (long (or (:depth (second big)) 0))]
+          (check (and (< 1000 d (+ 1001 per)) (refused-at? big d 1000)) (str k " " bn " deep refused by name under the default bound, the process alive") (show big)))
         ;; the review's H1: the deepest text the default bound takes reads (the evaluator's stack holds it), one level more
         ;; is refused by name
         (let [nmax (quot (- 1000 off) per) at (verdict 1000 (mk nmax)) past (verdict 1000 (mk (inc nmax)))
@@ -149,6 +167,21 @@
             alone (v #(under 70 (fn [] ((f 'wrap-dialect-type) plain "!emitc.ptr<"))))]
         (check (and (ref? r) (= :value (first alone)))
                "a re-parse inside 40 open levels nests on them: refused under a bound of 70, read alone" (pr-str [r alone]))))
+    ;; after-tag 166 (queue 857): an alias whose value is another alias (`!t2 = !t1`) followed in a loop (names' resolve-alias),
+    ;; up to MAX-NEST links; it stopped at 64, so that a valid text of 128 links had a wrong error; past the bound refused by
+    ;; name, ex-data :mlir/refused :alias-chain
+    (let [chain (fn [n] (str "!t0 = i32\n" (apply str (for [i (range n)] (str "!t" (inc i) " = !t" i "\n"))) "!f = (!t" n ") -> ()\n"
+                             "%0 = \"a.c\"() : () -> i32\n\"a.b\"(%0) : !f\n"))
+          chain? (fn [[v d msg] bound] (and (= v :refused) (= :alias-chain (:mlir/refused d)) (= bound (:max-nest d))
+                                           (= (inc bound) (:links d))
+                                           (str/includes? (str msg) (str "an alias chain of more than MAX-NEST (" bound ") links"))))]
+      (doseq [n [128 200]]
+        (check (= :read (first (verdict 1000 (chain n)))) (str "an alias chain of " n " links (each the last's value) read, the use's type its end's")))
+      (check (= :read (first (verdict 50 (chain 49)))) "an alias chain of 50 links read under a bound of 50")
+      (check (chain? (verdict 50 (chain 50)) 50) "an alias chain of 51 links refused by name under a bound of 50" (show (verdict 50 (chain 50))))
+      (check (= :read (first (verdict 1000 (chain 999)))) "an alias chain of 1,000 links read under the default bound")
+      (let [v (verdict 1000 (chain 100000))]
+        (check (chain? v 1000) "an alias chain of 100,001 links refused by name under the default bound" (show v))))
     (doseq [x ["abc" "" "1e3" " 1000" "1000 " "+5" "99999999999999999999" "0" "-5" "00"]]
       (let [r (try [:taken (max-nest-of x)] (catch Throwable e [:refused (.getMessage e) (ex-data e)]))]
         (check (and (= :refused (first r)) (= :max-nest (:mlir/refused (nth r 2)))
