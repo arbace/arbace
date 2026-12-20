@@ -490,7 +490,10 @@ hung over the message, its hints (`Suggested fix:`), the caret lines and a blank
   (`test/haskell/messages/cases.edn`: the 20 kinds of a command's (a forall's since 858), the 4 of a pattern's, the record's two
   forms, the qualified do), each read twice, its messages equal, holding no document, `Delay` or fn,
   their text pinned and ghc's line (the testsuite's `.stderr`) in it, or, where ours is not ghc's yet, the
-  item that would make it so.
+  item that would make it so. Since queue 858 (after-tags 183 and 172) no case is unlike ghc's: a forall in a
+  command is the command's message, and the placeholders `<forall>`, `<context>`, `<record>`, `%<PatBuilderVar>`,
+  `%<PatBuilderOverLit>` and `%<HsCmdPar>` are the nodes printed, a tuple's commas without a space, as ghc prints them
+  (cmdFail007, 009, 010, 011 and T24159_pat_parse_error_2, 4, 5, 6 line for line their `.stderr`).
 - **Where they are made.** The lexer: `reportLexError` with the span to where Alex's automaton
   stops (`lex/dfa-stop`: within a string or a character literal), a `\0` as a UTF-8 decoding error
   at its position, unterminated comments (a documentation comment's from after its decoration),
