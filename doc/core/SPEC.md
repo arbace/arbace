@@ -2049,6 +2049,10 @@ programs that did not build and the array index (the first 77), the statement ex
 only `sizeof` names (bswap-1), an argument of a definition without a prototype (920501-2, and the programs like it), a
 conditional as a statement (strlen-5, strlen-6), a shift by a truth value (pr91635). Of these bswap-1, 920501-2 and the strlen
 pair did not build at 64c03b27c either. 20020529-1's `foo` (plain at 64c03b27c too) held the one vet finding: CR4b-Q29.
+At 64c03b27c goi refuses 23 of the 316 and the raiser throws on two (fp-cmp-2, pr69691); raised and checked there, not built: the
+above and 20001203-2; an argument of no prototype (920603-1, 920612-1, 941015-1, 950605-1, cmpdi-1, tstdi-1); a "missing return"
+(921013-1, loop-2d, loop-3, loop-3b, loop-3c, the mirror's loop-3); a member array's store typed as its whole struct (20071219-1,
+pr43784, pr65401, pr89369); 20020320-1 (nil in arithmetic); builtin-constant. Each passes now.
 
 **The main host's runs** (x86_64, owed, at the merged head): `bin/core-kernel cgo-sample --controls`; `bin/core-kernel cgo --jobs 4
 --record`.
