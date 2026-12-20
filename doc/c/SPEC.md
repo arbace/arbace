@@ -925,6 +925,7 @@ line (the value is 0 of type T); the printer writes the spelling back.
 |---|---|---|
 | `'a'`, `'\n'`, `'\0'`, `'\x7f'` | `\a`, `\newline`, `\u0000`, `\u007F` | `int`, the character's code |
 | `L'a'`, `L'é'`, `L'\x263A'` | `\a`, `\é`, `\☺` | `int` (`wchar_t` is `int` on the target, UTF-32): the code point; N1 for `L'a'` |
+| `L'\xffffffff'`, `L'\x80000000'`, `'\200\0\0\0'` | `-1`, `(lit int -2147483648)`, the same | `int`: the value's 32 bits (queue 874); the least one needs its `lit`, for a bare `-2147483648` is `long` (§8.1), and prints as `L'\x80000000'` |
 | `u8'a'` (C23) | `(lit unsigned-char \a)` | `unsigned char` (`char8_t`) |
 | `u'é'`, `U'é'`, `U'😀'` | `(lit unsigned-short \é)`, `(lit unsigned \é)`, `(lit unsigned 128512)` | `char16_t` (`unsigned short`), `char32_t` (`unsigned`) |
 | `'ab'`, `'é'` (two UTF-8 bytes), `'\377'`, `'\200'` | `24930`, `50089`, `-1`, `-128` | `int`: gcc's value for a multi-character or high-byte constant (6.4.4.5, implementation-defined: each byte as a `char`, signed, shifted in), N1 keeps the spelling |
