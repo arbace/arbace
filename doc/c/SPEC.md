@@ -914,6 +914,36 @@ A compound literal is an lvalue with storage (6.5.3.6), not a constant: `lit` (�
 - **`setjmp`/`longjmp`** are library functions (7.13) with the usual restrictions on where `setjmp`
   may be called; their forms are calls. ci implements them as natives (the survey's §6.5).
 
+**Dead code and the link** (queue 880, decision 86; the user, 2026-12-20: C's link drops the references gcc 15.2 drops at -O0,
+and only those). ci builds dead code as any other, and no run reaches it; what changes is which references C's link counts
+(doc/core/SPEC.md §13.12: `kept-refs`, `unresolved-fns`). The builder's `dead-forms` marks, in each function's body, the
+statements, declarations and operands gcc -O0 drops, and a reference built inside one is owned by `::dead`, which nothing
+reaches (`unreached`: the candidate's `:unreached`, which the kernel's fragment unit carries). gcc's table is
+test/c/judge/dead-code/ (92 programs, gcc's answer for each; `c.judge-test/dead-code-link`). What it drops is what control cannot
+reach once the conditions are folded:
+- **The arm or operand a folded condition excludes**: of `?:` (and GNU's `?:` of two), `&&`, `||`, `__builtin_choose_expr`, `if`,
+  `while`, `for` (its body and its step), `do`'s condition, and a `switch` on a constant (the cases it does not select, and what
+  precedes its first label). A condition folds when it is an integer constant (the checker's value, when it reads no object but a
+  `constexpr` one: a `const` object is no constant, s04 and s09), a floating one, `nullptr`, `false`, an enumeration constant, a
+  string, the address of an object or a function the unit defines and no declaration makes weak (e19 to e21, s13), `n == n` and
+  `n != n` of an integer object, `n && 0` and `n || 1` after operands that are numbers or objects neither volatile nor atomic
+  (e07, s10), `(n, 0)` with such operands before (e08, s22), `n & 0` (e24), `!` of one that folds, `__builtin_constant_p` of such an
+  object (0: e14, s14) and `__builtin_expect`'s first operand (s15).
+- **Code no path reaches**: after `return`, `goto`, `break`, `continue`, a loop that has no exit (its condition folds true and no
+  `break` of its own is reached), a `switch` or an `if`/`else` that never completes, a statement expression that does not
+  complete, and a call of a function that does not return: abort and exit by their names (gcc's builtins), `__builtin_unreachable`,
+  `__builtin_trap`, any other by `_Noreturn` or `noreturn`. A label is reached by falling into it, by a `goto` of reached code (u16's
+  label, reached only from itself, is not; s20's, inside `if (0)`, is), by its address taken or a nested function's `goto`; an
+  `asm goto` makes every label reached.
+- **gcc -O0 keeps** (the eight): `0 * und (n)` (e09), `0 ?: und (1)` (e28), s20's label, a loop with a `break` (u09), code after a
+  conditional `abort` (u19), a `const` object's condition (s04, s09), and what a plain static function that dead code alone names
+  calls (g01: gcc emits the function, queue 869). A `static inline` one is not emitted (g02, g03, g04).
+
+Only these forms were asked of gcc; a form outside the table keeps its references until gcc's answer for it is in the table: a
+condition after an operand with side effects (`f () && 0`, `(f (), 0)`), `n * 0`, the address of an object the unit only declares,
+`_Exit` and `_exit` (the programs are .tmp/for-main/880-*.c of the branch's author, for the main host). Anything the walk does not
+expect leaves the function's references as they were (every one counts). clang's answers for the 92 are not recorded.
+
 ### 7.9 Builtins and GNU expression forms
 
 `__builtin_*` functions are callees: `(__builtin_expect x 1)`, `(__builtin_memcpy d s n)`. The checker

@@ -183,6 +183,14 @@
 ;; function itself, else a nested function's L; nil where a reference is none of the program's (a nested function's own id)
 (def ^:dynamic *fn-refs* nil)
 (def ^:dynamic *owner* nil)
+;; queue 880 (decision 86): the forms of the function being built that gcc 15.2 -O0 drops (dead-forms), an IdentityHashMap or
+;; nil; a reference built inside one is owned by ::dead, which nothing reaches (unreached), so C's link does not count it
+(def ^:dynamic *dead* nil)
+
+(defn- dead-root?
+  "Whether the form f is one of *dead*'s, and the references built from it are not yet ::dead's."
+  [f]
+  (and *dead* (not= *owner* ::dead) (or (seq? f) (vector? f) (symbol? f)) (.containsKey ^IdentityHashMap *dead* f)))
 
 (defn- emit! [cmd] (.add ^ArrayList (:out *p*) cmd))
 
@@ -1593,7 +1601,7 @@
                         :w (list 'wseq [(list 'ei (list 'sx body '(i 0)))] (list 'wld (wty t) s))
                         (list 'sx body (list 'il s)))}))))
 
-(defn ex
+(defn- ex*
   "A form's node: {:k :n :t}."
   [f]
   (cond
@@ -1805,6 +1813,11 @@
     (instance? Boolean f) {:k :i :t chk/t-bool :n (list 'i (if f 1 0))}
     (nil? f) {:k :i :t chk/t-nullptr :n '(i 0)}
     :else (refuse :forms "an expression " (pr-str f))))
+
+(defn ex
+  "A form's node: {:k :n :t}. One gcc -O0 drops (*dead*, queue 880) is built as any other, its references ::dead's."
+  [f]
+  (if (dead-root? f) (binding [*owner* ::dead] (ex* f)) (ex* f)))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Calls (§7.6, CS31 (a))
@@ -2768,8 +2781,14 @@
         (set (list 'vlalloc md ed l size)))
       (set (list 'alloca size)))))
 
+(declare local-decl*)
+
 (defn- local-decl
-  "A block's declaration: the statements it runs."
+  "A block's declaration: the statements it runs (one gcc -O0 drops, *dead*'s, owning its references as ::dead, queue 880)."
+  [d]
+  (if (dead-root? d) (binding [*owner* ::dead] (local-decl* d)) (local-decl* d)))
+
+(defn- local-decl*
   [d]
   (case (first d)
     c/var (let [[_ nm & more] d
@@ -3278,8 +3297,10 @@
     :else false))
 
 (defn build-stmt [s]
-  (let [n (stmt* s)]
-    (if (has-setjmp? s) (list 'sj (fresh-code!) n) n)))
+  (if (dead-root? s)
+    (binding [*owner* ::dead] (build-stmt s))
+    (let [n (stmt* s)]
+      (if (has-setjmp? s) (list 'sj (fresh-code!) n) n))))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Functions
@@ -3370,8 +3391,8 @@
   (static-lazy), a static alias, and a nested function (a candidate's :unreached are the references of those nothing reaches).
   gcc 15.2, gcc/cgraphunit.cc:488-501. An alias's target is a reference (L1: `f` aliased to an undefined `g`). A static function
   the unit declares and never defines is one by its name: gcc's \"used but never defined\" is a pedwarn, and the object calls an
-  undefined symbol (gcc/c/c-decl.cc:13586-13600). Code a constant condition or a return leaves dead in a kept function still
-  references (SPEC.md §13.12, \"Where they differ\")."
+  undefined symbol (gcc/c/c-decl.cc:13586-13600). Code gcc -O0 drops in a kept function references nothing (queue 880,
+  decision 86: dead-forms, its references in :unreached; doc/c/SPEC.md §7.8, \"Dead code and the link\")."
   [fr]
   (let [fns (:fns fr)
         lazy? (fn [c] (or (:inline c) (and (:alias c) (vector? (:k c)))))
@@ -3452,6 +3473,303 @@
       (doseq [d (nested-defns body)] (walk (drop 3 d))))
     (set acc)))
 
+;; ---------------------------------------------------------------------------------------------
+;; Dead code (queue 880, decision 86; the user, 2026-12-20: drop what gcc 15.2 drops at -O0, and only that). gcc's table:
+;; data/880/gcc-15.2-amd64.tsv, the fixtures test/c/dead-code/ (README.md). What control cannot reach once the conditions are
+;; folded: the arm or operand a folded condition excludes, and the code no path reaches. A reference built there is ::dead's
+;; (*dead*), and C's link does not count it (unreached, kept-refs). The code is built as before: no run gets there.
+
+(def ^:private noreturn-names
+  "The functions gcc 15.2 knows by name as not returning when the unit declares them so or not (its builtins abort and exit,
+  data/880's u03 and u04), and the builtins that end control (u05, u17). Another function by its _Noreturn or noreturn (u06)."
+  #{"abort" "exit" "__builtin_abort" "__builtin_exit" "__builtin_unreachable" "__builtin_trap"})
+
+(defn- head-name [h] (cond (symbol? h) (name h) (and (seq? h) (= 'c/id (first h))) (second h) :else nil))
+
+(def ^:private unit-names-cache (java.util.Collections/synchronizedMap (java.util.WeakHashMap.)))
+
+(defn- unit-names
+  "The unit's file-scope names: {:weak the names a declaration makes weak, :defined the objects and functions it defines (a
+  tentative definition included)}, cached by its forms."
+  []
+  (let [fs (:forms *u*)]
+    (if (nil? fs)
+      {:weak #{} :defined #{}}
+      (or (.get ^java.util.Map unit-names-cache fs)
+          (let [ds (for [f fs :when (seq? f) d (if (= 'c/group (first f)) (drop 2 f) [f])
+                         :when (and (seq? d) ('#{c/var c/declare c/defn} (first d)))
+                         :let [e (ex-res (second d)) m (chk/decl-meta d)]
+                         :when (map? e)]
+                     [d e m])
+                v {:weak (set (for [[_ e m] ds :when (some #(= "weak" (first %)) (chk/decl-attr-items m))] (:name e)))
+                   :defined (set (for [[d e m] ds
+                                       :when (or (= 'c/defn (first d))
+                                                 (and (= 'c/var (first d)) (or (> (count d) 2) (not (:extern m)))))]
+                                   (:name e)))}]
+            (.put ^java.util.Map unit-names-cache fs v)
+            v)))))
+
+(defn- ident-entry [x] (when (or (symbol? x) (and (seq? x) (= 'c/id (first x)))) (:entry (ex-res x))))
+
+(defn- nonzero [v]
+  (cond (number? v) (not (zero? v)) (char? v) (not= 0 (int (char v))) (instance? Boolean v) v :else nil))
+
+(defn- int-value [x]
+  (let [v (:v (or (lit-res x) (ex-res x)))]
+    (cond (char? v) (long (int (char v))) (integer? v) v :else nil)))
+
+(defn- simple-operand?
+  "An operand gcc folds away beside a constant (data/880: e07, e08, e24, s10, s22, e22, s12): a number, or the name of an object
+  that is not volatile nor atomic."
+  [x]
+  (or (number? x) (char? x)
+      (let [e (ident-entry x)]
+        (boolean (and e (= :obj (:kind e)) (not-any? #{:volatile :atomic} (chk/quals (:t e))))))))
+
+(defn- const-free?
+  "Whether the checker's constant value of x is gcc -O0's too: x reads no object but a constexpr one (ci's checker folds a const
+  object's value, gcc -O0 does not: s04, s09; s05's constexpr it does), but in an operand of sizeof or alignof."
+  [x]
+  (cond (seq? x) (or (contains? '#{sizeof sizeof-type alignof alignof-type offsetof types-compatible? classify-type} (first x))
+                     (every? const-free? x))
+        (vector? x) (every? const-free? x)
+        :else (let [e (ident-entry x)] (not (and e (= :obj (:kind e)) (not (:constexpr (:m e))))))))
+
+(defn- weak-entry? [e] (or (contains? (:weak (unit-names)) (:name e)) (some #(= "weak" (first %)) (chk/decl-attr-items (:m e)))))
+
+(defn- defined-address?
+  "Whether e is an object or a function of file scope the unit defines and nothing makes weak: its address is not null (e20,
+  e21, s13)."
+  [e]
+  (and e (#{:obj :fn} (:kind e)) (:file-scope e) (contains? (:defined (unit-names)) (:name e)) (not (weak-entry? e))))
+
+(declare cfold)
+
+(defn- fold-andor
+  "&& (h and) or || (h or) of the operands xs folded: false or true, nil when not known. A constant operand that decides it
+  after operands gcc folds away decides it (n && 0: e07, s10)."
+  [h xs]
+  (let [stop (= h 'or)
+        fs (map cfold xs)]
+    (cond
+      (loop [xs xs fs fs]
+        (when-let [[x & more] (seq xs)]
+          (let [f (first fs)]
+            (cond (= f stop) true
+                  (or (= f (not stop)) (simple-operand? x)) (recur more (rest fs))
+                  :else false))))
+      stop
+      (every? #(= (not stop) %) fs) (not stop)
+      :else nil)))
+
+(defn- cfold
+  "A condition c as gcc 15.2 -O0 folds it (data/880's table): true, false, or nil when not folded. A constant (the checker's,
+  when const-free?), a floating one, a string, the address of what the unit defines or a function's, n == n and n != n of an
+  integer object, n && 0, (n, 0), n & 0, !, __builtin_constant_p of an object (0) and __builtin_expect's first operand."
+  [c]
+  (cond
+    (instance? Boolean c) c
+    (nil? c) false
+    (or (number? c) (char? c)) (nonzero c)
+    (string? c) true
+    (or (symbol? c) (and (seq? c) (= 'c/id (first c))))
+    (let [r (ex-res c) e (:entry r)]
+      (cond (nil? e) (nonzero (:v r))            ; an enumeration constant (s03)
+            (= :enumconst (:kind e)) (nonzero (:v r))
+            (and (= :obj (:kind e)) (:constexpr (:m e))) (nonzero (:v r))
+            (and (= :fn (:kind e)) (defined-address? e)) true
+            :else nil))
+    (not (seq? c)) nil
+    :else
+    (let [[h & args] c
+          r (ex-res c)
+          hn (head-name h)]
+      (cond
+        (= hn "__builtin_constant_p") (let [a (first args)]
+                                        (cond (and (some? (:v r)) (const-free? a)) (nonzero (:v r))
+                                              (and (= 1 (count args)) (simple-operand? a) (not (number? a))) false
+                                              :else nil))
+        (and (some? (:v r)) (const-free? c)) (nonzero (:v r))
+        (= h 'not) (let [f (cfold (first args))] (when (some? f) (not f)))
+        (#{'and 'or} h) (fold-andor h args)
+        (= h 'comma) (when (every? simple-operand? (butlast args)) (cfold (last args)))
+        (= h 'bit-and) (when (= 2 (count args))
+                         (let [[a b] args z? #(= 0 (int-value %))]
+                           (when (or (and (z? a) (simple-operand? b)) (and (z? b) (simple-operand? a))) false)))
+        (#{'== '!=} h) (when (= 2 (count args))
+                         (let [[a b] args ea (ident-entry a)]
+                           (when (and ea (identical? ea (ident-entry b)) (simple-operand? a) (not (number? a))
+                                      (chk/int-type? (under (:t ea))))
+                             (= h '==))))
+        (= h 'addr) (when (defined-address? (ident-entry (first args))) true)
+        (string-form? c) true
+        (#{"__builtin_expect" "__builtin_expect_with_probability"} hn) (cfold (first args))
+        :else nil))))
+
+(defn- noreturn-call?
+  "Whether the expression statement s is a call of a function that does not return (noreturn-names, _Noreturn, noreturn)."
+  [s]
+  (let [s (if (and (seq? s) (= 'conv (first s)) (= 3 (count s)) (= 'void (second s))) (nth s 2) s)]
+    (boolean
+     (when (seq? s)
+       (let [h (if (= 'c/call (first s)) (second s) (first s))
+             hr (ex-res h)
+             e (:entry hr)
+             nm (or (:builtin hr) (when e (:name e)) (head-name h))]
+         (and nm
+              (or (and e (= :fn (:kind e))
+                       (or (:noreturn (:m e)) (some #(#{"noreturn" "_Noreturn"} (first %)) (chk/decl-attr-items (:m e)))))
+                  (and (contains? noreturn-names nm) (or (nil? e) (and (= :fn (:kind e)) (= :x (:linkage e))))))))))))
+
+(defn- switch-cases
+  "A switch body's case values [[lo hi] ...] (nil for one not known) and whether it has a default, not those of a switch inside."
+  [body]
+  (let [cs (java.util.ArrayList.) dflt (volatile! false)]
+    (letfn [(walk [x] (cond (and (seq? x) ('#{switch c/defn} (first x))) nil
+                            (and (seq? x) (= 'case (first x))) (let [[_ a b] x lo (int-value a)] (.add cs [lo (if b (int-value b) lo)]))
+                            (and (seq? x) (= 'default (first x))) (vreset! dflt true)
+                            (or (seq? x) (vector? x)) (doseq [y x] (walk y))
+                            :else nil))]
+      (doseq [x body] (walk x)))
+    [(vec cs) @dflt]))
+
+(defn- dead-run
+  "One pass of dead-forms over a function's body, the labels `labels` taken as reached: {:dead :live (IdentityHashMaps) :gotos}."
+  [body labels]
+  (let [D (IdentityHashMap.) L (IdentityHashMap.) gotos (java.util.HashSet.) cnt (volatile! 0)
+        brk (volatile! nil) cont (volatile! nil) sw (volatile! nil)]
+    (letfn [(cl? [x] (or (seq? x) (vector? x) (symbol? x)))   ; a symbol too: an arm that names a function (e29)
+            (dead! [x] (when (cl? x) (.put D x true)))
+            (live! [x] (vswap! cnt inc) (when (cl? x) (.put L x true)))
+            (mark [x l] (if l (live! x) (dead! x)))
+            (leaf [x l] (if l (do (live! x) (xw x)) (dead! x)) l)
+            ;; an expression evaluated: the arms its folded conditions exclude are dead
+            (xw [x]
+              (cond
+                (seq? x)
+                (let [[h & args] x]
+                  (cond
+                    (= h '?) (if (= 2 (count args))
+                               (let [[a b] args] (xw a) (if (true? (cfold a)) (dead! b) (xw b)))
+                               (let [[c a b] args f (cfold c)] (xw c) (if (false? f) (dead! a) (xw a)) (if (true? f) (dead! b) (xw b))))
+                    (#{'and 'or} h) (loop [i 1 xs args]
+                                      (when-let [[a & more] (seq xs)]
+                                        (xw a)
+                                        (if (and more (= (= h 'or) (fold-andor h (take i args))))
+                                          (run! dead! more)
+                                          (recur (inc i) more))))
+                    (= "__builtin_choose_expr" (head-name h)) (let [[c a b] args v (nonzero (:v (or (lit-res c) (ex-res c))))]
+                                                                 (xw c)
+                                                                 (cond (true? v) (do (xw a) (dead! b))
+                                                                       (false? v) (do (dead! a) (xw b))
+                                                                       :else (run! xw args)))
+                    (= h 'stmt-expr) (blk args true)
+                    (= h 'c/defn) nil
+                    :else (run! xw x)))
+                (vector? x) (run! xw x)
+                :else nil))
+            (blk [items l] (reduce (fn [l s] (st s l)) l items))
+            (st [s l]
+              (let [n0 @cnt
+                    out (st* s l)]
+                (cond l (live! s)
+                      (= n0 @cnt) (dead! s)
+                      :else (.remove D s))
+                out))
+            (loop-st [c step body l do?]
+              (let [f (if (true? c) true (cfold c))
+                    ob @brk oc @cont b (volatile! false) k (volatile! false)
+                    _ (do (vreset! brk b) (vreset! cont k))
+                    entry (if do? l (and l (not (false? f))))
+                    bo (blk body entry)
+                    ;; the condition reached from the body's end or a continue: once more, live, when the first pass was not
+                    bo (if (and (or bo @k) (not entry) (not (false? f))) (blk body true) bo)
+                    back (or bo @k)
+                    reached (if do? back (or l back))]
+                (vreset! brk ob) (vreset! cont oc)
+                (when step (leaf step back))
+                (when-not (true? c) (leaf c reached))
+                (or (and reached (not (true? f))) @b)))
+            (st* [s l]
+              (if-not (seq? s)
+                (leaf s l)
+                (let [[h & args] s]
+                  (case h
+                    do (blk args l)
+                    let (let [[bv & body] args]
+                          (doseq [b bv] (leaf b l))
+                          (blk body l))
+                    when (let [[c & body] args f (cfold c)]
+                           (leaf c l)
+                           (or (blk body (and l (not (false? f)))) (and l (not (true? f)))))
+                    if (let [[c a b] args f (cfold c)]
+                         (leaf c l)
+                         (let [ao (st a (and l (not (false? f))))
+                               bo (if (= 3 (count args)) (st b (and l (not (true? f)))) (and l (not (true? f))))]
+                           (or ao bo)))
+                    cond (loop [ps (partition 2 args) cur l out false]
+                           (if-let [[c x] (first ps)]
+                             (if (= c :else)
+                               (or (st x cur) out)
+                               (let [f (cfold c)]
+                                 (leaf c cur)
+                                 (recur (rest ps) (and cur (not (true? f))) (or (st x (and cur (not (false? f)))) out))))
+                             (or out cur)))
+                    while (loop-st (first args) nil (rest args) l false)
+                    do-while (loop-st (first args) nil (rest args) l true)
+                    for (let [[init c step & body] args]
+                          (if (vector? init) (doseq [b init] (leaf b l)) (leaf init l))
+                          (loop-st (if (= c '_) true c) (when-not (= step '_) step) body l false))
+                    switch (let [[e & body] args
+                                 _ (leaf e l)
+                                 [cs dflt] (switch-cases body)
+                                 v (int-value e)
+                                 cv (when (and v (const-free? e) (every? (fn [[lo hi]] (and lo hi)) cs)) v)
+                                 matched (boolean (and cv (some (fn [[lo hi]] (<= lo cv hi)) cs)))
+                                 ob @brk os @sw b (volatile! false)]
+                             (vreset! brk b) (vreset! sw {:live l :cv cv :matched matched})
+                             (let [bo (blk body false)]
+                               (vreset! brk ob) (vreset! sw os)
+                               (or bo @b (and l (not dflt) (or (nil? cv) (not matched))))))
+                    case (let [w @sw [a b] args lo (int-value a) hi (if b (int-value b) lo)
+                               l (or l (boolean (and w (:live w) (or (nil? (:cv w)) (and lo hi (<= lo (:cv w) hi))))))]
+                           (mark s l) l)
+                    default (let [w @sw l (or l (boolean (and w (:live w) (or (nil? (:cv w)) (not (:matched w))))))]
+                              (mark s l) l)
+                    label (let [l (or l (contains? labels (first args)))] (mark s l) l)
+                    goto (do (when l (.add gotos (first args))) (mark s l) false)
+                    goto* (do (leaf s l) false)
+                    break (do (when (and l @brk) (vreset! @brk true)) (mark s l) false)
+                    continue (do (when (and l @cont) (vreset! @cont true)) (mark s l) false)
+                    return (do (leaf s l) false)
+                    ;; a nested function's body is its own (build-code's)
+                    c/defn (do (mark s l) l)
+                    stmt-expr (if l (do (live! s) (blk args true)) (do (dead! s) false))
+                    (do (leaf s l) (and l (not (noreturn-call? s))))))))]
+      (blk body true)
+      {:dead D :live L :gotos (set gotos)})))
+
+(defn- dead-forms
+  "The forms of a function's body gcc 15.2 -O0 drops (queue 880; data/880's table): an IdentityHashMap of the dead ones (a
+  statement, a declaration, an operand), nil when none. A label is reached when a goto of reached code names it, a nested
+  function's goto, or its address taken; every label when an asm goto is there. Anything unexpected: nil (every reference counts)."
+  [body]
+  (try
+    (let [asm-goto (volatile! false) addrs (java.util.HashSet.)]
+      (letfn [(walk [x] (cond (and (seq? x) (= 'label-addr (first x))) (.add addrs (second x))
+                              (and (seq? x) (= 'c/asm (first x))) (when (re-find #"\bgoto\b" (str (asm-text x))) (vreset! asm-goto true))
+                              (or (seq? x) (vector? x)) (doseq [y x] (walk y))
+                              :else nil))]
+        (doseq [x body] (walk x)))
+      (loop [labels (cond-> (into (set addrs) (nested-gotos body)) @asm-goto (into (body-labels body))) n 0]
+        (let [{:keys [dead live gotos]} (dead-run body labels)]
+          (cond
+            (not (every? labels gotos)) (when (< n 64) (recur (into labels gotos) (inc n)))
+            :else (let [out (IdentityHashMap.)]
+                    (doseq [k (.keySet ^IdentityHashMap dead) :when (not (.containsKey ^IdentityHashMap live k))] (.put out k true))
+                    (when-not (.isEmpty out) out))))))
+    (catch Exception _ nil)))
+
 (declare build-code)
 
 (defn- build-nested
@@ -3487,10 +3805,12 @@
   (CS321 (a)) in its metadata's :ci/extra, and in :ci/unreached the functions only those nothing reaches reference (queue 869)."
   [f]
   (binding [*nested* (atom {}) *nested-out* (ArrayList.) *outer* [] *fn-refs* (atom {}) *owner* nil]
-    (let [cmd (build-code f nil)]
-      (if (pos? (.size ^ArrayList *nested-out*))
-        (with-meta cmd {:ci/extra (vec *nested-out*) :ci/unreached (unreached @*fn-refs*)})
-        cmd))))
+    (let [cmd (build-code f nil)
+          un (unreached @*fn-refs*)]
+      (cond
+        (pos? (.size ^ArrayList *nested-out*)) (with-meta cmd {:ci/extra (vec *nested-out*) :ci/unreached un})
+        un (with-meta cmd {:ci/unreached un})
+        :else cmd))))
 
 (defn- build-code
   "A c/defn's (code ...) command (nf: a nested function's {:key :name :depth :g}, else nil)."
@@ -3508,7 +3828,8 @@
         (list 'native id (:name e) (:name e))
         (refuse :by-design (:name e) ": inline assembly (SPEC §14)"))
     (try
-    (binding [*f* (atom {:ni 0 :nf 0 :frame 0 :labels {} :locals {} :fn-ret rt :fn-name (:name e)
+    (binding [*dead* (dead-forms body)
+              *f* (atom {:ni 0 :nf 0 :frame 0 :labels {} :locals {} :fn-ret rt :fn-name (:name e)
                          :addressed (-> (addressed-names body) (into (nested-names body)) (into (:names cl))) :cleanup-labels (:labels cl) :rtts (IdentityHashMap.) :vmrecs (IdentityHashMap.)})
               *vm-typedefs* (atom {})]
       (let [;; a nested function keeps its static chain (its parent's frame base, set by the caller in its global) in its frame

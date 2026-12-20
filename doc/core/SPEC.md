@@ -1748,6 +1748,9 @@ the same table, so the two paths agree.
     is the same; the code it reads is each path's. Inside a kept function, C's link still counts a call gcc -O0 drops as dead
     code: `if (0) nowhere();` and a call after `return` are refused (837's review, M2, the probes dead-if0.c and
     dead-after-return.c, which the base linked). gcc's verdicts on them are owed to the oracle tier. Folding them is 837-2 (c).
+    Since queue 880 (decision 86, the user 2026-12-20: drop what gcc 15.2 drops at -O0, and only that) C's link counts no
+    reference of code gcc -O0 drops, by gcc's table of 92 programs (doc/c/SPEC.md §7.8, "Dead code and the link"): both probes,
+    medce-1.c and 20030330-1.c link again; the direct path is unchanged.
   - **The unreached inline function** (837's review, M2; queue 869): the direct path counts every function of the module's
     fragment; C's link leaves out a static inline function nothing kept reaches. A module's IR has no `inline` for it to read
     (the lowered C declares an internal function plain static), so the two agree on every internal function a module holds.
