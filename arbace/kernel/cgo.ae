@@ -40,6 +40,7 @@
             [arbace.c.build :as build]
             [arbace.c.check :as chk]
             [arbace.c.cf2g :as cf2g]
+            [arbace.repr.c.print :as cprint]
             [arbace.kernel.cgo.census :as census]
             [arbace.go.check :as gck]
             [arbace.go.check.env]
@@ -59,7 +60,7 @@
 ;; outer Go loop's then); (test/core/kernel/cgo-goto-computed.c) label-code: a label's code one off;
 ;; (test/core/kernel/cgo-return-struct.c, queue 822's review) zero-ret: return; in a function of an integer returns 1;
 ;; raise-throw: a struct's zero return spelled (zero S), which repr/go's printer refuses (raise-fn's guard must leave that
-;; function machine by name, the rest raised). Queue 863's, each at its rule:
+;; function machine by name, the rest raised). Queue 863's, each at its rule: init-designator, literal-room (cgo-inits.c),
 ;; opaque-store (cgo-agg-whole.c).
 (def ^:private fault (System/getenv "CGO_FAULT"))
 (defn- fault? [nm] (= fault nm))
@@ -897,7 +898,7 @@
         (wide-const (gtype ct) v (cs/undatum (:ld (:c.res a))))
         (lit-of a)))))
 
-(declare scratch! read-place agg-align ci-agg-arg frame-addr)
+(declare scratch! read-place agg-align ci-agg-arg frame-addr solid literal-value init-els fill-one)
 
 (defn- call-value
   "A direct call of function name with argument values args (each already its parameter's type, or promoted): ci's order, the
@@ -968,12 +969,6 @@
         [units esize] (build/string-units f)
         hx (build/hex-of (build/units->bytes units esize))]
     (get (:strings *ctx*) [esize hx])))
-
-(defn- designated?
-  "Whether an initializer list's form names a member or an element (a designator): its values are then not in order."
-  [a]
-  (let [f (cs/undatum (:c.form a))]
-    (boolean (and (seq? f) (some #(or (keyword? %) (and (seq? %) (= 'at (first %)))) (rest f))))))
 
 (defn- nan-builtin
   "A call of __builtin_nan, nanf or nanl (musl's NAN is __builtin_nanf (\"\")): the builder's constant, a quiet NaN of the
@@ -1348,6 +1343,8 @@
 (defn- op-value*
   [op vs]
   (let [nm (op-nm op) a (attrs op) ct (:c.type a)
+        ;; a compound literal read whole is its value; any other use makes its object
+        vs (if (and (some #(= :clit (:place %)) vs) (not (and (= 'flat.load nm) (or (agg-g ct) (scalar? ct))))) (mapv solid vs) vs)
         a (if (:c.fold a) (assoc a :c.head (or (get (:fold-heads @*f*) (first (op-res op))) (machine! "a fold step of no head"))) a)]
     (case nm
       core.lit (lit-of a)
@@ -1420,7 +1417,8 @@
                           :gv (assoc p :path (conj (:path p) [:i iv]) :ct ct :g g :bits nil)))
                       {:place :mem :addr (binary '+ x (scaled i (csize ct)) 'int64)
                        :ct ct :g (place-g ct)}))
-      core.init-list {:init-list (vec vs) :ct ct :designated (designated? a)}
+      core.init-list {:init-list (vec vs) :els (init-els a vs 1) :ct ct}
+      place.compound-lit {:place :clit :init {:init-list (vec vs) :els (init-els a vs 2) :ct ct} :ct ct :g (place-g ct)}
       core.builtin (builtin-value a ct vs)
       core.label-addr (let [c (or (get (:lcodes @*f*) (label-of op)) (machine! "the address of a label of no code"))]
                         (lit-val (+ label-base (long c) (if (fault? "label-code") 1 0)) (value-g ct)))
@@ -1480,17 +1478,18 @@
                                  :g (place-g (:t e))})))))
       flat.load (let [p (first vs)]
                   (when-not (:place p) (machine! "a load of no place"))
+                  (if (= :clit (:place p)) (literal-value p)
                   (if-let [idx (and (fault? "static-crt") (:sname p) (get (:statics *ctx*) (:sname p)))]
                     (place-read {:place :mem :addr {:e (list 'aget 'G idx) :g 'int64 :s []} :ct (:ct p) :g (place-g (:ct p))})
                     ;; the place kept beside the value: va_start and va_arg write the va_list the unit gives them loaded
-                    (assoc (place-read p) ::place p)))
-      flat.string (if-let [i (string-static a)] {:string i} {:no-static true})
+                    (assoc (place-read p) ::place p))))
+      flat.string (assoc (if-let [i (string-static a)] {:string i} {:no-static true}) :str (build/string-units (cs/undatum (:c.form a))))
       flat.decay (let [p (first vs)]
                    (cond
-                     (:string p) {:e (list 'aget 'G (:string p)) :g 'int64 :s []}
+                     (:string p) {:e (list 'aget 'G (:string p)) :g 'int64 :s [] :str (:str p)}
                      (:fn p) (fn-addr p)
                      (= :mem (:place p)) (assoc (:addr p) :g 'int64)
-                     (:no-static p) {:e (list ::no-static) :g 'int64 :s []}
+                     (:no-static p) {:e (list ::no-static) :g 'int64 :s [] :str (:str p)}
                      (#{:garr :gelem :gv} (:place p)) {:arrplace p}
                      :else (machine! "an array or a function decayed")))
       core.call-indirect (let [[c & as] vs
@@ -1693,61 +1692,228 @@
       (:struct :union) (or (agg-g u) (machine! "an aggregate of no Go value"))
       (if (scalar? u) (place-g u) (machine! "a value of type " (pr-str (:k u)))))))
 
+;; Initializer lists (queue 863, CR4b-Q24): a list's elements filled into its type as the builder fills them (build.ae's
+;; fill-list: designators, braces elided, a string literal for a character array, an anonymous member's members), as a tree
+;; {:tree {KEY NODE}} (an array's elements by index, a struct's or union's members by position) of leaves {:v VALUE :ord N}
+;; and {:str [UNITS ESIZE] :ord N}, :ord the list's order (the builder's of evaluation). A Go value is the tree's composite
+;; literal (init-expr), an object of the C frame its bytes zero and a store a leaf (frame-init).
+;; Fault (test/core/kernel/cgo-inits.c): init-designator, a designator's element is put one place on.
+
+(defn- unnamed-bits? [m] (and (:bits m) (nil? (:name m))))
+(defn- subs-of "A struct's or union's members an initializer fills, in order: all but the unnamed bit-fields." [u]
+  (let [r (or (rec-of u) (machine! "an aggregate of no layout initialized"))]
+    (when-not (:complete r) (machine! "an incomplete aggregate initialized"))
+    (vec (remove unnamed-bits? (:members r)))))
+(defn- sub-named? "Whether member m is named nm, or an anonymous one holding nm." [m nm]
+  (or (= nm (:name m))
+      (and (nil? (:name m)) (#{:struct :union} (:k (chk/unq (:t m)))) (boolean (some #(sub-named? % nm) (subs-of (chk/unq (:t m))))))))
+(defn- sub-index [u nm]
+  (let [ms (subs-of u) at (fn [p] (first (keep-indexed (fn [j m] (when (p m) j)) ms)))]
+    (or (at #(= nm (:name %))) (at #(sub-named? % nm)) (machine! "no member " nm " to designate"))))
+
+(defn- init-els
+  "An initializer list operation's elements from position `from` (a compound literal's 2: its type stands at 1): its values vs
+  in order, each designator {:desig PATH} before the one it designates, PATH member names (strings), indices and ranges [LO HI]."
+  [a vs from]
+  (let [d (:c.data a) n (long (or (:c.n a) (+ from (count vs))))
+        idx (fn [x] (cond (integer? x) (long x) (instance? Character x) (long (int (.charValue ^Character x))) :else (machine! "a designator of no literal")))
+        path (fn [x] (cond (keyword? x) [(name x)]
+                           (and (seq? x) (= 'at (first x))) (mapv #(cond (keyword? %) (name %) (vector? %) (mapv idx %) :else (idx %)) (rest x))
+                           :else (machine! "a form in an initializer list")))]
+    (loop [i (long from) xs (seq vs) out []]
+      (cond
+        (>= i n) (if xs (machine! "an initializer list's values and data apart") out)
+        (contains? d i) (let [x (cs/undatum (get d i))]
+                          (recur (inc i) xs (if (cprint/directive? x) out (conj out {:desig (path x)}))))
+        (nil? xs) (machine! "an initializer list's values and data apart")
+        :else (recur (inc i) (next xs) (conj out (first xs)))))))
+
+(defn- char-array? "An array a string literal may initialize." [u]
+  (and (= :array (:k u)) (contains? #{:char :schar :uchar :short :ushort :int :uint :long :ulong :bool} (:k (ctype (:of u))))))
+(defn- node-effects? [x]
+  (cond (nil? x) false (:tree x) (boolean (some node-effects? (vals (:tree x)))) (:v x) (boolean (effects? (:v x))) :else false))
+(defn- put-sub "Subobject k of tree parts ps set whole: an earlier initializer of it dropped (the builder's and gcc's rule)." [ps k x]
+  (when (node-effects? (get ps k)) (machine! "an initializer with effects overwritten"))
+  (assoc ps k x))
+
+(defn- vec-arr "Type t, a vector as the array of its lanes (the builder's vec-as-array)." [t]
+  (let [u (chk/unq t)] u))
+
+(declare fill-list fill-into)
+
+(defn- fill-one
+  "The first of elements els as type t's node (for an aggregate with its braces elided as many as it takes): [NODE REST]."
+  [t els]
+  (let [x (first els) u (vec-arr t) agg? (#{:array :struct :union} (:k u))
+        ord (fn [] (:init-ord (swap! *f* update :init-ord (fnil inc 0))))]
+    (cond
+      (:desig x) (machine! "a designator out of place")
+      (and (:init-list x) (char-array? u) (= 1 (count (:els x))) (:str (first (:els x)))) [{:str (:str (first (:els x))) :ord (ord)} (rest els)]
+      (:init-list x) (cond agg? [(first (fill-list u (:els x) true)) (rest els)]
+                           (seq (:els x)) [(first (fill-one u (:els x))) (rest els)]
+                           :else [nil (rest els)])
+      (and (char-array? u) (:str x)) [{:str (:str x) :ord (ord)} (rest els)]
+      (and agg? (not (and (:g x) (or (= (:g x) (place-g t)))))) (fill-list u els false)
+      :else [{:v x :ord (ord)} (rest els)])))
+
+(defn- fill-sub "Parts ps with subobject k, of type t, given value x at designator path more (empty: the whole of it)." [ps k t more x]
+  (if (seq more) (assoc ps k (fill-into t (get ps k) more x)) (put-sub ps k (first (fill-one t [x])))))
+
+(defn- fill-into
+  "Node cur of type t with the subobject at path given value x."
+  [t cur path x]
+  (let [u (vec-arr t) d (first path)
+        ps (cond (nil? cur) {} (:tree cur) (:tree cur) :else (machine! "a designator into a value"))]
+    (case (:k u)
+      (:struct :union)
+      (let [_ (when-not (string? d) (machine! "an index designator of a struct"))
+            j (sub-index u d) m (nth (subs-of u) j)
+            ps (if (= :union (:k u)) (do (when (some node-effects? (vals (dissoc ps j))) (machine! "an initializer with effects overwritten")) (select-keys ps [j])) ps)]
+        {:tree (fill-sub ps j (:t m) (if (nil? (:name m)) path (rest path)) x)})
+      :array
+      (let [[lo hi] (if (vector? d) d [d d])]
+        (when (string? d) (machine! "a member designator of an array"))
+        (when (and (< (long lo) (long hi)) (or (effects? x) (:init-list x))) (machine! "a range designator of a list or of effects"))
+        {:tree (reduce (fn [ps j] (fill-sub ps j (:of u) (rest path) x)) ps (range lo (inc (long hi))))})
+      (machine! "a designator into a scalar"))))
+
+(defn- fill-list
+  "Elements els into aggregate type u: [NODE REST]. braced: the list is u's own braces (a designator applies; :anon, an
+  anonymous member's, only to its own members); else its braces are elided, and a designator ends it."
+  [u els braced]
+  (case (:k u)
+    :array
+    (let [n (:n u)]
+      (loop [els (seq els) i 0 ps {}]
+        (let [e (first els)]
+          (cond
+            (nil? els) [{:tree ps} nil]
+            (and (:desig e) (= true braced))
+            (let [d (first (:desig e)) hi (if (vector? d) (second d) d) hi (if (and (fault? "init-designator") (integer? hi)) (inc (long hi)) hi)
+                  path (if (and (fault? "init-designator") (integer? d)) (cons hi (rest (:desig e))) (:desig e))]
+              (recur (next (next els)) (if (integer? hi) (inc (long hi)) i) (:tree (fill-into u {:tree ps} path (second els)))))
+            (or (:desig e) (and n (>= i (long n)))) [{:tree ps} els]
+            :else (let [[x rst] (fill-one (:of u) els)] (recur (seq rst) (inc i) (put-sub ps i x)))))))
+    (:struct :union)
+    (let [ms (subs-of u) union? (= :union (:k u))]
+      (loop [els (seq els) i 0 ps {}]
+        (let [e (first els)]
+          (cond
+            (nil? els) [{:tree ps} nil]
+            (:desig e)
+            (let [d (first (:desig e))]
+              (if (or (not braced) (and (= :anon braced) (not (some #(sub-named? % d) ms))))
+                [{:tree ps} els]
+                (let [_ (when-not (string? d) (machine! "an index designator of a struct"))
+                      j (long (sub-index u d)) m (nth ms j)]
+                  (if (nil? (:name m))
+                    ;; the elements after it go on in the anonymous member
+                    (let [[x rst] (fill-list (chk/unq (:t m)) els :anon)]
+                      (when (get ps j) (machine! "an anonymous member initialized in parts"))
+                      (recur (seq rst) (if union? (count ms) (inc j)) (put-sub (if union? {} ps) j x)))
+                    (recur (next (next els)) (inc j) (:tree (fill-into u {:tree ps} (:desig e) (second els))))))))
+            (or (>= i (count ms)) (and union? (pos? i))) [{:tree ps} els]
+            :else (let [[x rst] (fill-one (:t (nth ms i)) els)] (recur (seq rst) (inc i) (put-sub ps i x)))))))
+    (machine! "an initializer list for no aggregate")))
+
+(defn- init-node
+  "Initializer value v (a list, a string literal, a value) of type t as its node."
+  [v t]
+  (first (fill-one t [v])))
+
+(defn- str-units "String leaf [UNITS ESIZE]'s elements for array type u: as many as it holds, its NUL when there is room." [u [units esize]]
+  (when-not (= (long esize) (csize (:of u))) (machine! "a string literal of another width than its array"))
+  (if (:n u) (vec (take (long (:n u)) (concat units [0]))) (conj (vec units) 0)))
+
+(defn- node-leaves
+  "Node x of type t's leaves: [{:ord :t :m MEMBER :off OFFSET :v | :str} ...] in the list's order; MEMBER a bit-field's."
+  [x t]
+  (let [walk (fn walk [x t m off]
+               (cond (nil? x) []
+                     (:tree x) (let [u (vec-arr t)]
+                                 (if (= :array (:k u))
+                                   (let [es (csize (:of u))]
+                                     (mapcat (fn [[i y]] (when (and (:n u) (>= (long i) (long (:n u)))) (machine! "an initializer past its array"))
+                                               (walk y (:of u) nil (+ off (* (long i) es)))) (:tree x)))
+                                   (let [ms (subs-of u)]
+                                     (mapcat (fn [[j y]] (let [m (nth ms j)]
+                                                           (when-not (integer? (:off m)) (machine! "a member after one of variable size"))
+                                                           (walk y (:t m) (when (:bits m) m) (+ off (long (:off m)))))) (:tree x)))))
+                     :else [(assoc x :t t :m m :off off)]))]
+    (vec (sort-by :ord (walk x t nil 0)))))
+
+(defn- leaf-value "Leaf {:v :t}'s value as its type's Go value." [{:keys [v t m]}]
+  (let [u (chk/unq t)]
+    (cond (#{:struct :union} (:k u)) (if (and (:g v) (= (:g v) (place-g u))) v (machine! "an aggregate initialized from a value of another type"))
+          (scalar? u) (do (when (or (:init-list v) (nil? (:g v))) (machine! "a scalar initialized from no value")) (rounded (conv v (gtype u))))
+          :else (machine! "an initializer of " (pr-str (:k u))))))
+
 (defn- init-expr
   "An initializer value v as type t's Go expression: [stmts expr]; an init-list for an array or a struct a composite literal
-  (its constant elements untyped, a struct's by field, a bit-field's masked)."
+  (its constant elements untyped, a struct's by field, a bit-field's masked), its values evaluated in the list's order."
   [v t & [inner?]]
-  (let [u (chk/unq t)
-        xs (:init-list v)]
-    (when (:designated v) (machine! "a designated initializer"))
-    (case (:k u)
-      :array
-      (do (when-not xs (machine! "an array initialized from no list"))
-          (when (> (count xs) (long (:n u))) (machine! "an initializer list longer than its array"))
-          (when (and (#{:array :struct :union} (:k (chk/unq (:of u)))) (some #(not (:init-list %)) xs))
-            (machine! "an initializer's braces elided"))
-          (let [parts (mapv #(init-expr % (:of u) true) xs)
-                eg (gtype-of (:of u))
-                ;; the elements the list elides, when Go's zero would be a nil Wide: their crt zero (CR4b-LD5)
-                pad (when (wide-in? eg)
-                      (let [m (- (long (:n u)) (count xs))]
-                        (when (> m 64) (machine! "an array of " m " elided wide values as a Go value"))
-                        (repeat m (zero-of eg))))]
-            [(vec (mapcat first parts)) (apply list 'lit (gtype-of t) (concat (map second parts) pad))]))
-      :union (let [info (agg-info u)]
-               ;; a word union from a union value of its type (a copy of its word); a list stays machine
-               (if (and info (not xs) (= (:g v) (:name info)))
-                 (let [[s [e]] (seqv [v])] [s e])
-                 (machine! "a union initialized from a list or of no Go value")))
-      :struct
-      (let [info (or (agg-info u) (machine! "a struct of no Go value"))]
-        (if xs
-          (do (when (> (count xs) (count (:fields info))) (machine! "an initializer list longer than its struct"))
-              (let [parts (mapv (fn [x {:keys [f g m]}]
-                                  (when (and (#{:array :struct :union} (:k (chk/unq (:t m)))) (not (:init-list x)) (not= (:g x) g))
-                                    (machine! "an initializer's braces elided"))
-                                  (let [[s e] (init-expr x (:t m) true)]
-                                    [s (keyword (str f)) (if (:bits m) (bits-mask e m g) e)]))
-                                xs (:fields info))]
-                [(vec (mapcat first parts))
-                 (apply list 'lit (:name info)
-                        (concat (mapcat rest parts)
-                                ;; the fields the list elides, when Go's zero would be a nil Wide: their crt zero (CR4b-LD5)
-                                (mapcat (fn [{:keys [f g]}] (when (wide-in? g) [(keyword (str f)) (zero-of g)]))
-                                        (drop (count xs) (:fields info)))))]))
-          (do (when-not (= (:g v) (:name info)) (machine! "a struct initialized from a value of another type"))
-              (let [[s [e]] (seqv [v])] [s e]))))
-      (do (when xs (machine! "a scalar initialized from a list"))
-          (let [x (rounded (conv v (gtype u)))
-                [s [e]] (seqv [x])]
-            [s (if (and (go-const? x) (not inner?)) (if (float-g? (:g x)) e (list 'conv (:g x) e)) e)])))))
+  (let [node (init-node v t)
+        leaves (filterv :v (node-leaves node t))
+        vs (mapv leaf-value leaves)
+        ;; Go evaluates a literal's values in its text's order, an element's or a field's place; a list that designates them in
+        ;; another order has each value bound first
+        placed (fn placed [x] (cond (:tree x) (mapcat placed (vals (into (sorted-map) (:tree x)))) (:v x) [(:ord x)] :else nil))
+        [bs vs] (if (or (< (count vs) 2) (every? go-const? vs) (apply < (placed node))) [[] vs] (bound-in-order vs))
+        [s es] (seqv vs)
+        s (into (vec bs) s)
+        es (into {} (map (fn [l e v] [(:ord l) [e v]]) leaves es vs))
+        zero (fn [g] (cond (wide-in? g) (zero-of g) (int-g? g) 0 (float-g? g) 0.0 :else (list 'lit g)))
+        build (fn build [x t inner?]
+                (let [u (vec-arr t)]
+                  (cond
+                    (:v x) (let [[e v] (get es (:ord x))]
+                             (if (and (scalar? u) (go-const? v) (not inner?) (not (float-g? (:g v)))) (list 'conv (:g v) e) e))
+                    (scalar? u) (if inner? (zero (gtype u)) (zero-of (gtype u)))
+                    (= :array (:k u))
+                    (let [g (gtype-of t) eg (if (:vector u) (gtype (:of u)) (nth g 2)) n (long (:n u))
+                          xs (if (:str x)
+                               (loop [us (mapv #(wrap-int % eg) (str-units u (:str x)))] (if (and (seq us) (zero? (long (peek us)))) (recur (pop us)) us))
+                               (let [m (inc (long (reduce max -1 (keys (:tree x)))))]
+                                 (when (> m 4096) (machine! "an array's initializer of more than 4096 elements as a Go value"))
+                                 (mapv (fn [i] (if-let [y (get (:tree x) i)] (build y (:of u) true) (zero eg))) (range m))))
+                          ;; the elements the list leaves out, when Go's zero would be a nil Wide: their crt zero (CR4b-LD5)
+                          pad (when (wide-in? eg)
+                                (let [m (- n (count xs))]
+                                  (when (> m 64) (machine! "an array of " m " elided wide values as a Go value"))
+                                  (repeat m (zero-of eg))))]
+                      (apply list 'lit g (concat xs pad)))
+                    (= :union (:k u))
+                    ;; a word union: the member's bytes, the word's others zero
+                    (let [info (or (agg-info u) (machine! "a union of no Go value initialized"))
+                          [j y] (first (:tree x))]
+                      (if (nil? y)
+                        (list 'conv (:name info) 0)
+                        (let [m (nth (subs-of u) j) g (gtype (:t m)) [e _] (or (get es (:ord y)) (machine! "a union member initialized from a list"))
+                              w (word-of (csize (:t m)))]
+                          (list 'conv (:name info) (cond (= g 'float64) (list 'math/Float64bits e) (= g 'float32) (list 'math/Float32bits e)
+                                                         (integer? e) (wrap-int e w) :else (list 'conv w e))))))
+                    :else
+                    (let [info (or (agg-info u) (machine! "a struct of no Go value"))
+                          at (into {} (map-indexed (fn [j m] [(:name m) (get (:tree x) j)]) (subs-of u)))]
+                      (apply list 'lit (:name info)
+                             (mapcat (fn [{:keys [f g m]}]
+                                       (if-let [y (get at (:name m))]
+                                         (let [e (build y (:t m) true)] [(keyword (str f)) (if (:bits m) (bits-mask e m g) e)])
+                                         (when (wide-in? g) [(keyword (str f)) (zero-of g)])))
+                                     (:fields info)))))))]
+    (when (and (#{:struct :union :array :vector} (:k (chk/unq t))) (nil? node)) (machine! "an aggregate of no initializer"))
+    [s (build node t inner?)]))
+
+(defn- init-leaves "Initializer value v's leaves for type t." [v t] (node-leaves (init-node v t) t))
 
 (defn- const-init?
-  "Whether an initializer value is constants only."
-  [v]
-  (if-let [xs (:init-list v)] (every? const-init? xs) (and (go-const? v) (empty? (:s v)))))
+  "Whether initializer value v of type t is constants only (a character array's string literal one; a pointer's, its static's
+  address, none: the loader gives it)."
+  [v t]
+  (every? (fn [{:keys [v str]}] (or str (and (go-const? v) (empty? (:s v))))) (init-leaves v t)))
 
-(defn- zero-init? [v] (if-let [xs (:init-list v)] (every? zero-init? xs) (and (go-const? v) (zero? (double (:c v))))))
+(defn- zero-init? [v t]
+  (every? (fn [{:keys [v str]}] (and (not str) (go-const? v) (zero? (double (:c v))))) (init-leaves v t)))
 
 (defn- frame-addr "The int64 expression of the function's frame byte at offset off." [off]
   (if (zero? (long off)) 'base (list '+ 'base off)))
@@ -1758,40 +1924,44 @@
 (declare declare-go-local frame-only?)
 
 (defn- frame-init
-  "An object in the C frame initialized from a list: its bytes zero (C's initialization of the whole object, the builder's
-  zero node), then a store per scalar the list gives, in order (a struct's members at their offsets, a bit-field by ci's
-  BitStore)."
+  "An object at place p in crt's memory initialized from a list or a string literal (the C frame's, a compound literal's): its
+  bytes zero (C's initialization of the whole object, the builder's zero node), then a store a leaf, in the list's order (a
+  struct's members at their offsets, a bit-field by ci's BitStore, a string its bytes from its static)."
   [p init]
-  (let [stores (fn stores [t addr v]
-                 (let [u (chk/unq t) xs (:init-list v)]
-                   (when (:designated v) (machine! "a designated initializer"))
-                   (case (:k u)
-                     :array (let [n (long (or (:n u) 0)) es (csize (:of u))]
-                              (when-not xs (machine! "a frame array initialized from no list"))
-                              (when (or (> (count xs) n) (> n 256)) (machine! "a frame array's initializer out of reach"))
-                              (when (and (#{:array :struct :union} (:k (chk/unq (:of u)))) (some #(not (:init-list %)) xs))
-                                (machine! "an initializer's braces elided"))
-                              (vec (mapcat (fn [i x] (stores (:of u) (addr+ addr (* i es)) x)) (range) xs)))
-                     :struct (let [info (or (agg-info u) (machine! "a frame struct of no Go value initialized"))]
-                               (when-not xs
-                                 (when-not (= (:g v) (:name info)) (machine! "a frame struct initialized from no list")))
-                               (when (> (count xs) (count (:fields info))) (machine! "an initializer list longer than its struct"))
-                               (if-not xs
-                                 (let [[s [e]] (seqv [v])] (conj (vec s) (mem-write (:g v) nil (:e addr) e)))
-                               (vec (mapcat (fn [x {:keys [g m]}]
-                                              (when (and (#{:array :struct :union} (:k (chk/unq (:t m)))) (not (:init-list x)) (not= (:g x) g))
-                                                (machine! "an initializer's braces elided"))
-                                              (if (:bits m)
-                                                (let [y (conv x g) [s [e]] (seqv [y])]
-                                                  (conj (vec s) (mem-write g m (:e (addr+ addr (:off m))) e)))
-                                                (stores (:t m) (addr+ addr (:off m)) x)))
-                                            xs (:fields info)))))
-                     (do (when-not (scalar? u) (machine! "a frame aggregate initialized"))
-                         (when xs (machine! "a scalar initialized from a list"))
-                         (let [g (gtype u) x (rounded (conv v g)) [s [e]] (seqv [x])]
-                           (conj (vec s) (mem-write g nil (:e addr) e)))))))
-        a (:addr p)]
-    (into [(list '.Fill 'M (addr-u (:e a)) 0 (csize (:ct p)))] (stores (:ct p) a init))))
+  (let [a (:addr p) t (:ct p)
+        store (fn [{:keys [v str t m off]}]
+                (let [ad (addr+ a off)]
+                  (if str
+                    (let [u (chk/unq t) es (long (second str)) us (str-units u str)
+                          hx (build/hex-of (build/units->bytes us es))]
+                      (if-let [i (get (:strings *ctx*) [es hx])]
+                        [(list '.Move 'M (addr-u (:e ad)) (addr-u (list 'aget 'G i)) (* es (count us)))]
+                        (let [g (gtype (:of u))]
+                          (keep-indexed (fn [i c] (when-not (zero? (long c)) (mem-write g nil (:e (addr+ ad (* i es))) (wrap-int c g)))) us))))
+                    (let [x (leaf-value {:v v :t t :m m}) [s [e]] (seqv [x])]
+                      (conj (vec s) (mem-write (:g x) m (:e ad) e))))))]
+    (into [(list '.Fill 'M (addr-u (:e a)) 0 (csize t))] (mapcat store (node-leaves (init-node init t) t)))))
+
+(defn- solid
+  "A compound literal's place (C23 6.5.2.5; queue 863, CR4b-Q25 (a)) as an object in crt's memory: room of its own in the
+  function's frame that no object of it holds (scratch!, kept while the function runs), initialized where it is evaluated.
+  Fault (test/core/kernel/cgo-inits.c): literal-room, its room freed at its statement's end, the next literal's then."
+  [p]
+  (if-not (= :clit (:place p))
+    p
+    (let [ct (:ct p) off (scratch! (csize ct) (calign ct) (not (fault? "literal-room")))
+          q {:place :mem :addr {:e (frame-addr off) :g 'int64 :s [] :reads #{'base}} :ct ct :g (place-g ct)}
+          init (:init p)
+          st (if (#{:array :struct :union :vector} (:k (chk/unq ct)))
+               (frame-init q init)
+               (let [[s e] (init-expr init ct true)] (conj (vec s) (mem-write (gtype ct) nil (frame-addr off) e))))]
+      (assoc-in q [:addr :s] (vec st)))))
+
+(defn- literal-value
+  "A compound literal only read: its value, a Go composite literal (or the scalar), no object made."
+  [p]
+  (let [[s e] (init-expr (:init p) (:ct p)) vs (mapv :v (filter :v (node-leaves (init-node (:init p) (:ct p)) (:ct p))))]
+    (merge (merge-flags vs) {:e e :g (:g p) :s (vec s)})))
 
 (defn- vla-size
   "A VLA's length as Go's int: its declarator's size (the checker's :tag (array SIZE ELEM)), a constant, the name of an
@@ -1835,7 +2005,7 @@
         (swap! *f* update :vars assoc pv p)
         (when-let [nm (:name (:c.res a))] (swap! *f* assoc-in [:cenv nm] p))
         (cond (nil? init) []
-              (:init-list init) (frame-init p init)
+              (or (:init-list init) (and (:str init) (= :array (:k (chk/unq ct))))) (frame-init p init)
               (:g p) (let [v (rounded (conv init (:g p))) [s [e]] (seqv [v])] (conj (vec s) (place-write p e)))
               :else (machine! "a frame aggregate initialized from a value")))
       :else (declare-go-local op init))))
@@ -1856,9 +2026,9 @@
         static? (:static (:m (:c.res a)))]
     (if static?
       (do (when vla? (machine! "a static VLA"))
-          (when (and init (not (const-init? init))) (machine! "a block-scope static of no constant initializer"))
+          (when (and init (not (const-init? init ct))) (machine! "a block-scope static of no constant initializer"))
           (let [sym (fresh-name (str (go-name (:fname @*f*)) "_" nm))
-                [_ ie] (when (and init (not (zero-init? init))) (init-expr init ct true))
+                [_ ie] (when (and init (not (zero-init? init ct))) (init-expr init ct true))
                 p (if arr? {:place :garr :name sym :ct ct} {:place :local :name sym :g g :pv pv :ct ct :gvar true})]
             (swap! *f* update :globals conj (cond (wide-in? g) (list 'go/var (with-meta sym {:tag g}) (or ie (zero-of g)))
                                                   (nil? ie) (list 'go/var (with-meta sym {:tag g}))
@@ -1885,7 +2055,7 @@
                    ;; no initializer: a goto's hoisted variable keeps its value when the declaration is passed again, as ci's
                    ;; slot does (hoist-decls)
                    (nil? init) (list ::decl (with-meta sym {:tag g ::noinit true}) (zero-of g))
-                   (zero-init? init) (list ::decl (with-meta sym {:tag g}) (zero-of g))
+                   (zero-init? init ct) (list ::decl (with-meta sym {:tag g}) (zero-of g))
                    (and (not agg?) (go-const? init)) (list ::decl (with-meta sym {:tag g}) (:e (conv init g)))
                    :else (list ::decl (decl-g! sym g) ie))]
         (cond-> (conj (into (vec vs) is) decl)
@@ -2079,6 +2249,8 @@
   [v]
   (if (:place v)
     (case (:place v)
+      ;; a compound literal as a statement: its values' effects
+      :clit (vec (mapcat unused-stmts (remove :desig (get-in v [:init :els]))))
       :mem (if (:g v) (let [r (place-read v)] (conj (vec (:s r)) (list 'set! '_ (:e r)))) (expr-stmt (:addr v)))
       (:gelem :gv) (let [[s es] (seqv (place-vals v))] (conj (vec s) (list 'set! '_ (place-expr (place-with v es)))))
       ;; a volatile Go variable read alone (CR4b-Q16 (a)); another's read is no access a run can tell, printed as nothing
@@ -2206,18 +2378,18 @@
 (defn- scratch!
   "size bytes of the function's frame that no object of its C frame holds (the builder's temporaries' and its Go values'
   places, which the plain function leaves unused): their offset, for a Go struct crossing into ci (an argument's bytes, a
-  result's place), until its C statement ends (block-stmts frees them: the callee copied the one, the caller read the
-  other). The function then has a base (its C frame's, or
+  result's place), until its C statement ends (block-stmts frees them: the callee copied the one, the caller read the other),
+  or held? for a compound literal's object, as long as the function runs. The function then has a base (its C frame's, or
   spDown's) and takes t."
-  [size align]
+  [size align & [held?]]
   (let [f @*f* fs (:fsize f)
         _ (when-not fs (machine! "an aggregate crossing into ci in a frame of no size"))
-        used (concat (:frame-ranges f) (:scratch f))
+        used (concat (:frame-ranges f) (:held f) (:scratch f))
         size (long size)
         fits? (fn [o] (not-any? (fn [[a n]] (and (< o (+ (long a) (long n))) (< (long a) (+ o size)))) used))
         o (first (filter fits? (range 0 (inc (- (long fs) size)) align)))]
     (when-not o (machine! "no room in the frame for an aggregate crossing into ci"))
-    (swap! *f* #(-> % (update :scratch (fnil conj []) [o size]) (assoc :needs-base true :uses-t true)))
+    (swap! *f* #(-> % (update (if held? :held :scratch) (fnil conj []) [o size]) (assoc :needs-base true :uses-t true)))
     o))
 
 (defn- read-place
@@ -2783,9 +2955,9 @@
                                   idx (get (:statics *ctx*) nm)
                                   _ (when (or (nil? idx) (contains? (:tls *ctx*) idx)) (machine! "thread-local"))
                                   iv (when (seq withi) (first (value-region (first (regions v)))))
-                                  _ (when (and iv (not (const-init? iv))) (machine! "no constant"))
+                                  _ (when (and iv (not (const-init? iv t))) (machine! "no constant"))
                                   sym (symbol (go-name nm))
-                                  [_ ie] (when (and iv (not (zero-init? iv))) (init-expr iv t true))]
+                                  [_ ie] (when (and iv (not (zero-init? iv t))) (init-expr iv t true))]
                               {:sym sym :t t :decl (cond (wide-in? g) (list 'go/var (with-meta sym {:tag g}) (or ie (zero-of g)))
                                                          (nil? ie) (list 'go/var (with-meta sym {:tag g}))
                                                          (seq? g) (list 'go/var sym ie)
