@@ -42,6 +42,7 @@
             [arbace.c.cf2g :as cf2g]
             [arbace.repr.c.print :as cprint]
             [arbace.kernel.cgo.census :as census]
+            [arbace.repr.go.convert :as gconvert]
             [arbace.go.check :as gck]
             [arbace.go.check.env]
             [arbace.go.check.load :as gload])
@@ -62,7 +63,7 @@
 ;; raise-throw: a struct's zero return spelled (zero S), which repr/go's printer refuses (raise-fn's guard must leave that
 ;; function machine by name, the rest raised). Queue 863's, each at its rule: init-designator, literal-room (cgo-inits.c),
 ;; opaque-store (cgo-agg-whole.c), overflow-narrow (cgo-overflow.c), vec-lane (cgo-vectors.c), block-static
-;; (cgo-block-statics.c).
+;; (cgo-block-statics.c), reserved-head (cgo-names.c, the guard's).
 (def ^:private fault (System/getenv "CGO_FAULT"))
 (defn- fault? [nm] (= fault nm))
 
@@ -196,6 +197,10 @@
 ;; values: {:e Go expression :g Go type (or :bool, a Go condition) :c constant :s statements before it
 ;;          :call? :mem? :reads #{var} :writes #{var} :memw? :fmul?}
 
+(defn- f32 "A double rounded to float, as a double (an infinity kept, a finite value past float's range made one: C's conversion;
+  Arbace's own float refuses both, queue 863)." [d]
+  (double (.floatValue (Double/valueOf (double d)))))
+
 (defn- const-expr
   "A constant's Go expression: an integer as itself, a float as itself when Go's constant is the same float (finite, not -0)."
   [c g]
@@ -325,7 +330,7 @@
                            (machine! "a float constant out of an integer's range")))
                        (lit-val (wrap-int c g) g))
           (= g 'float64) (lit-val (double (if (float-g? from) c (if (instance? Long c) (double (long c)) (.doubleValue (biginteger c))))) g)
-          (= g 'float32) (lit-val (double (float (if (float-g? from) (double c) (if (instance? Long c) (double (long c)) (.doubleValue (biginteger c)))))) g)
+          (= g 'float32) (lit-val (f32 (if (float-g? from) (double c) (if (instance? Long c) (double (long c)) (.doubleValue (biginteger c))))) g)
           :else (machine! "a conversion to " g)))
       (and (int-g? g) (float-g? from))
       (assoc v :e (list 'conv g (list 'ci/F2IConv (ci-names g) (if (= from 'float64) (:e v) (list 'conv 'float64 (:e v))))) :g g :fmul nil)
@@ -811,6 +816,15 @@
         (or (go-reserved s) (re-matches #"(cf|CC|in|D|WT|t)[0-9]+" s) (str/starts-with? s "WT") (re-matches #"vec[0-9]+x.*" s)) (str s "_")
         :else s))
 
+(defn- call-of
+  "A call of package function g: its name the head, or under go/call when the Go forms read that name as a head of their own
+  (a C function named fn or zero; queue 863). Fault (cgo-controls' guard, in test/core/kernel/cgo-names.c): reserved-head, fn
+  called by its bare name: repr/go's printer refuses its adapter, and the guard must leave fn machine, the rest raised."
+  [g args]
+  (if (and (contains? gconvert/reserved-heads g) (not (and (fault? "reserved-head") (= 'fn g))))
+    (apply list 'go/call g args)
+    (apply list g args)))
+
 (defn- unmeta [x] (if (and (seq? x) (= 'd/meta (first x))) (recur (second x)) x))
 
 (defn- entry-name [a] (:name (:entry (get (:c.sub a) [0]))))
@@ -823,9 +837,9 @@
     (wrap-int (case h + (.add a b) - (.subtract a b) * (.multiply a b) bit-and (.and a b) bit-or (.or a b) bit-xor (.xor a b)) g)))
 
 (defn- fold-float [h a b g]
-  (let [f32 (= g 'float32) a (double a) b (double b)
+  (let [a (double a) b (double b)
         r (case h + (+ a b) - (- a b) * (* a b) / (/ a b) (machine! "no float operator " h))]
-    (if f32 (double (float r)) r)))
+    (if (= g 'float32) (f32 r) r)))
 
 (defn- rounded "A float product made explicit (no fusion): T(e)." [v]
   (if (:fmul v) (assoc v :e (list 'conv (:g v) (:e v)) :fmul nil) v))
@@ -987,7 +1001,7 @@
                 :else (machine! "a literal " (pr-str (:c.form a))))]
     (cond
       (wide-g? g) (wide-const g v (cs/undatum (:ld (:c.res a))))
-      (float-g? g) (lit-val (if (= g 'float32) (double (float (double v))) (double v)) g)
+      (float-g? g) (lit-val (if (= g 'float32) (f32 v) (double v)) g)
       :else (lit-val (wrap-int v g) g))))
 
 ;; a constant condition (musl's sizeof dispatch, `sizeof (x) == sizeof (float) ? ... : ...`): only the branch taken is
@@ -1055,7 +1069,7 @@
     (cond
       plain?
       (let [needs-t (contains? (:needs-t *ctx*) name)
-            call (apply list (symbol (get (:gname *ctx*) name)) (concat (when needs-t ['t]) es))]
+            call (call-of (symbol (get (:gname *ctx*) name)) (concat (when needs-t ['t]) es))]
         (merge fl {:e call :g ret-g :s s :call? true :memw? true}))
       (and (nil? id) (nil? callee)) (machine! "a call of " name " with no function id")
       :else
@@ -1844,7 +1858,10 @@
             ops (if (and (= 1 (count ops)) (= 'scf.scope (op-nm (first ops)))) (region-ops (first (regions (first ops)))) ops)
             env0 (:cenv @*f*)
             lst (last ops)
-            r (when (and lst (not (= :void (:k (chk/unq ct))))) (first (op-res lst)))
+            ;; a block of one list yields its value; one opened by a declaration leaves it to its last operation
+            yv (when (and lst (= 'scf.yield (op-nm lst))) (first (op-args lst)))
+            ops (if yv (vec (butlast ops)) ops)
+            r (when (and lst (not (= :void (:k (chk/unq ct))))) (or yv (first (op-res lst))))
             vals (HashMap.)
             st (block-stmts ops vals (cond-> (uses-of ops) r (update r (fnil inc 0))))
             _ (swap! *f* assoc :cenv env0)]
@@ -3052,7 +3069,7 @@
                  (wide-g? g) (list 'argW 'args i (wt-of g))
                  (float-g? g) (let [e (list 'argF 'args i)] (if (= g 'float64) e (list 'conv g e)))
                  :else (let [e (list 'argI 'args i)] (if (= g 'int64) e (list 'conv g e)))))
-        call (apply list (symbol gname) (concat (when needs-t ['t]) args
+        call (call-of (symbol gname) (concat (when needs-t ['t]) args
                                                 (when va [(list 'spread (list 'varArgs 'args (+ (count param-gs) (if sret 1 0))))])))
         body (cond (nil? ret-g) [call '(return (lit ci/Arg))]
                    (wide-g? ret-g) [(list 'return (list 'lit 'ci/Arg :K \w :W call))]
@@ -3194,13 +3211,16 @@
 
 (defn- raise-fn
   "plain-fn guarded (queue 822's review, main's word): {:machine REASON} for a function the plain tier leaves, the raiser's own
-  failure included: any other exception raising it, or a form repr/go's printer refuses (its go/func printed alone), is that
+  failure included: any other exception raising it, or a form repr/go's printer refuses (its adapter and its go/func printed
+  alone: an adapter was not guarded before queue 863, and pr69691's function named fn stopped the program), is that
   function's reason, \"the raiser failed: ...\", and the rest of the program is raised. Fault (cgo-controls' guard, in
   test/core/kernel/cgo-return-struct.c): raise-throw, zero-return's struct zero spelled (zero S) again (the crash L1 found)."
   [d needs-t?]
   (try (let [x (plain-fn (:op d))]
          (try (cf2g/go-text ['(ns go.guard (:require [arbace.go :as go])) '(go/package guard :path "guard" :files ["g.go"])
-                              '(in-ns (quote go.guard)) '(go/file "g.go") (go-func x needs-t? (get (:gname *ctx*) (:name d)))])
+                              '(in-ns (quote go.guard)) '(go/file "g.go")
+                              (adapter x (or (get (:fn-ids *ctx*) (:name d)) 0) needs-t? (get (:gname *ctx*) (:name d)))
+                              (go-func x needs-t? (get (:gname *ctx*) (:name d)))])
               (catch Exception e (throw (ex-info (str "the raiser failed: " (.getMessage e)) {:cgo/guard true}))))
          x)
        (catch arbace.lang.ExceptionInfo e
