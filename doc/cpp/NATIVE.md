@@ -467,3 +467,12 @@ Two causes of the stops were the round trip's own and are gone: the files of gcc
 were not extracted (`test/cpp/gcc-dg-files.txt`, extracted by `pp-check`), and a file that embeds itself (`#embed __FILE__`) has a name
 relative to its corpus, where nothing looked for it (`rtcheck/self-embed-args`: the corpus's directory as an `--embed-dir`, so that
 `__FILE__` stays relative and no form holds a path of the checkout).
+
+Queue 878: a test may expect the very error the file is refused for. Each test is judged by its own verdict (the user, 2026-11-07), so
+the round trip counts such a refusal as a pass, its read cell `own-rejects` as C's round trip has it (`:own-rejects` in the summary):
+`rtcheck/expected-stop?`, the directives read as the dg check reads them (the standard, the selectors). Either a `dg-error` of the
+error's own line whose regexp finds the message (a column in it held to the error's), or a `dg-regexp` that finds the whole diagnostic
+as GCC prints it, file, line, column and words. Another place or other words, and the file stays refused. Of the recorded lists only
+`c-c++-common/cpp/eof-2.c` is such a file. An unterminated macro call now has GCC's place and words, the end of the file it is in and
+the macro's name (`native/unterminated-call`). The checks: `pp-stop.sh`'s `expects/`, where each `-other.cpp` is a directive of another
+line, column, place, target or wording. The namespaces that read the directives are loaded only when a file is refused so.
