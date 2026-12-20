@@ -340,13 +340,16 @@ included.
 the bound: 9,990 unary operators, 3,330 parentheses, 9,990 `&` patterns, 9,990 function pointer types, use trees or
 modules. Each is reported as the file's error (`java.lang.StackOverflowError`), the process alive, and unary operators fail
 the same way at the base. A macro call's arguments are parsed again by `mac-args` with a parser of their own; past the
-bound they are refused by name (their total, the re-parse budget below).
+bound they are refused by name.
 
-**Nested macro calls: a re-parse budget, not the bound (queue 850, after-tag 164).** The dump's facts (`facts`, the
-helper's Facts visitor) parse every macro call's arguments again with a parser of their own (`mac-args`, at level 0),
-a nested call's inside its caller's. `rsdump/mac-exprs` then writes each call's arguments whole, nested calls' token
-streams included, as the helper does. So the output grows with the square of the macro nesting, while the parse and the
-bound see one level a call. Before 850, at b88f4294c, evaluated, with every form printed:
+**Nested macro calls: a re-parse budget, not the bound (queue 850, after-tag 164).** Their total is bounded by the
+re-parse budget, not by the bound. The dump's facts (`facts`, the helper's Facts visitor) parse every macro call's
+arguments again with a parser of their own (`mac-args`, at level 0), a nested call's inside its caller's.
+`rsdump/mac-exprs` then writes each call's arguments whole, nested calls' token streams included, as the helper does. So
+the output grows with the square of the macro nesting, while the parse and the bound see one level a call: the re-parse
+itself is linear (a call's parser takes each nested call's arguments as one token tree, and parses them again only at
+that call), and the square is what `rsdump/mac-exprs` writes. Before 850, at b88f4294c, evaluated, with every form
+printed:
 
 | `m!(` nested | Time | Printed | Peak RSS | Result |
 |---|---|---|---|---|
@@ -358,13 +361,28 @@ bound see one level a call. Before 850, at b88f4294c, evaluated, with every form
 
 A level count carried into the re-parse would not have bounded it: 2,000 calls are a few thousand levels, within the
 bound. Instead, the walk sums the tokens of every argument stream it parses again (a nested call's tokens counted at
-each call that holds them). Past the budget, before the next re-parse, the file is refused by name: `the macro calls'
-arguments are parsed again past the budget (100000 tokens)` (`arbace.repr.rust.native/*mac-budget*`, data
-`:rust-mac-budget`).
+each call that holds them), which are the tokens the dump writes: the budget bounds the output, not the parse. Past the
+budget, before the next re-parse, the file is refused by name: `the macro calls' arguments are parsed again past the
+budget (100000 tokens)` (`arbace.repr.rust.native/*mac-budget*`, data `:rust-mac-budget`). The sum is the file's, across
+its items. The converter (`bin/repr-rust read`'s second half) reports it under a label of its own, `the native reader's
+re-parse budget refused the file: error: ...`, not as the helper's failure, so the round trip never takes it for
+rustc's own rejection (850's fix round).
 - **The budget** is 100,000 tokens or four times the file's tokens, the larger.
 - **The deepest real inputs** (the 5,172 files of the bound's scan still on disk: rust-src's library/, hashbrown, libc,
   test/rust/, the K2 line's c2r output) re-parse at most 29,437 tokens (stdarch's aarch64 neon/generated.rs) and at most
-  1.12 times their own tokens (std/tests/seq-compare.rs).
+  1.12 times their own tokens (std/tests/seq-compare.rs). rustc's compiler sources (the corpus rustc-1.99.1-compiler,
+  2,184 files under usr/src/rustc, scanned in 850's review and again in its fix round, the same) re-parse at most 3,700
+  tokens (rustc_mir_build/src/thir/print.rs) and at most 0.96 times their own (rustc_feature/src/accepted.rs), 0 errors.
+- **The 4× term's two edges** (850's review, M2; the user's decision 80 pending, the code left at 4×):
+  - a file mostly inside 5 or more nested paren or bracket macros is refused however shallow: a 268 KB data table,
+    `vec![` nested 5 deep around 40,000 elements (80,030 tokens), is refused past its budget of 320,120 tokens, which
+    the base read in 15.2 s at 3.73 GB (4 levels read in 11.1 s at 3.03 GB);
+  - the budget scales with the file, so a large file admits about its own memory again in nesting: 8,800 small
+    functions (about 150,000 tokens) read at 2.68 GB, a 540-deep `m!(` alone is refused under the floor, and the two
+    together are admitted under 4× and read at 5.34 GB.
+  - The alternatives, for decision 80: 8× (up to 8 levels spanning the file, more memory admitted), or an absolute cap,
+    `min(max(100000, 4N), 1000000)` tokens (the admitted memory a few GB whatever the file's size; the real maximum,
+    29,437, far inside it).
 - **The cost at the edge:** `m!(` nested 220 deep reads in 2.7 s and 1.1 GB peak RSS, everything printed. The 2,000-deep
   and 9,990-deep files are refused in 0.2 s, at the 0.77 GB peak RSS of any small file on stage 0, under
   `ulimit -v 3 GiB`; stage 0 does not start under 2 GiB.
@@ -390,10 +408,12 @@ arguments are parsed again past the budget (100000 tokens)` (`arbace.repr.rust.n
   (10000)`;
 - the macro calls' re-parse budget: the dumps of `m!(` and `vec![` nested 2,000 deep and `m!(` 9,990 deep refused by
   name within 60 s; under a budget of 99, a call of 99 argument tokens reads and of 101 is refused, and under 98, the 99
-  are refused; under 300, `m!(` nested 20 deep is refused (each call's arguments under 300, their sum past it); a
-  negative control with the budget lifted;
+  are refused; under 300, `m!(` nested 20 deep is refused (each call's arguments under 300, their sum past it), one
+  item of `m!(` nested 12 deep (276 tokens) reads and two such items are refused (the sum the file's, not an item's:
+  850's fix round), and the converter reports the refusal under its own label; a negative control with the budget
+  lifted (the fourth);
 - `REPR_RUST_MAX_NEST`'s values, and in the environment `abc`, `0` and `20`;
-- four negative controls (the bound lifted, the budget lifted).
+- three negative controls (the bound lifted).
 
 ## Checks (2026-11-04)
 
