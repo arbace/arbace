@@ -215,15 +215,19 @@ equal, no judge differs and one judge is `same`.
   42,702 of the 44,893 `.ll` files of llvm-project 23.1.5's llvm/test, every one up to 50 KB and 250 of the 2,441 larger
   (42,054 read), and the essential round trip is unchanged. The 30 MB type and the 15 MB metadata are refused by name in 0.05 s, 0.6 GB.
   - One order changes: an exception of the lexer itself (a quoted name's malformed `\XX` escape, which `unescape` does
-    not read) came before any refusal; now it comes when the lexer reaches it. The lexer has lexed from 1 to 4,097 tokens
-    past the furthest token the parse asked for, as the batches fall, so outside a summary entry a refusal more than
-    4,097 tokens (plus the parse's lookahead) before the bad escape always comes first; closer, either may (853's review,
-    F4: the exception first at 1 and 3,001 tokens after a refusal at token 2; the refusal first at 4,001 to 4,101 tokens
-    after one at token 8,192, and at 4,091 after one at token 5,002). Inside a summary entry it need not: the skip below
-    lexes to the entry's closing parenthesis, so a bad escape anywhere in the entry can surface before a refusal at its
-    start, as at the base (853's fix-round review, L1: `^0 = gv: (zork: %bad, `, then `1, ` 3,000 times, then
-    `x: @"a\zz")` gives the NumberFormatException; without the bad escape it is refused, "expected a summary value").
-    With no refusal before it, the exception comes as before.
+    not read) came before any refusal; now it comes when the lexer reaches it. The lexer has lexed from 0 to 4,096 tokens
+    beyond the furthest token index the parse asked for, as the batches fall (`lex-to!` lexes to index `max(i, c +
+    4,096)`, `i` the index asked, `c` the tokens lexed; 853's fix-round review, N1). The parse asks at most 4 tokens past
+    its cursor, except in a summary entry's skip (below). So outside a summary entry a refusal raised more than 4,096
+    tokens plus that lookahead before the bad escape always comes first; closer, either may (853's review, F4: the
+    exception first at 1 and 3,001 tokens after a refusal at token 2; the refusal first at 4,001 to 4,101 tokens after one
+    at token 8,192, and at 4,091 after one at token 5,002). Inside a summary entry the skip asks for every token up to
+    the entry's closing parenthesis, or since after-tag 186 up to its parenthesis that nests past the bound, before the
+    parse reads the entry, so a bad escape up to there comes before any refusal in the entry, as at the base (853's
+    fix-round review, L1: `^0 = gv: (zork: %bad, `, then `1, ` 3,000 times, then `x: @"a\zz")` gives the escape's
+    NumberFormatException, the same text with a good escape `expected a summary value (at "bad")`; with 1,000 more
+    parentheses opened after `%bad, ` the skip stops at the 1,001st, 6,000 tokens before the escape, and the refusal
+    comes first, where the base gave the exception). With no refusal before it, the exception comes as before.
   - A summary entry's skip (LLParser's `skipModuleSummaryEntry`, which scans to the entry's closing parenthesis before
     the parse reads it) counts the depth (after-tag 186, queue 860): past `*max-nest*` parentheses it stops and hands the
     entry to the parse, which nests at least as deep (each `(` a value one level deeper, `[` too) and so gives its
@@ -294,6 +298,8 @@ llvm-essential step:
   tokens lexed; under a bound of 50, an entry that never closes 50 parentheses deep (its innermost tuple empty) and one of
   60 empty tuples side by side are the end of file's error, one that never closes 51 deep and one that closes 51 deep are
   refused by name, and an error before 60 parentheses in an entry that closes is that error;
+- a bad escape in a summary entry (853's fix-round review, L1): 6,000 tokens after a refusal at the entry's start, the
+  escape's exception first (with a good escape, the refusal); after 1,000 more parentheses, the refusal first;
 - type-str's cases and a type 200,000 deep printed within 10 s, its text the expected one;
 - past the :eof (853's review, F1): a string attribute's `=` at the end of the text, in a declaration (`declare void @f()
   "a"=`, with and without a newline) and in a definition, is not read as a module by read-module or by
