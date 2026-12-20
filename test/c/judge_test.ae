@@ -2167,6 +2167,63 @@
       ;; without musl's start code nothing would run the arrays: refused by name
       (is (= [:no-libc "the constructor c without musl's start code"] ((juxt :class :message) (run/nodes us)))))))
 
+(deftest nested-constructors
+  ;; queue 870's correction: a nested function's constructor attribute, test/c/run/ctor-nested.c's cases by gcc 15.2's runs; here what
+  ;; a run can't hold: the references gcc's link refuses, and the order and the parents (doc/c/SPEC.md). Both links each time.
+  (let [w (str (System/getProperty "user.dir") "/.tmp/ci-judge-test-nested")
+        h (host/load-host "test/c/host")
+        b #(deref (ns-resolve 'arbace.c.build %))
+        go (fn [text]
+             (put-files w {"n.c" (str text "\n")})
+             (let [us [(run/read-unit h ["-std=gnu23"] w "n.c")]
+                   _ (is (= :ok (:status (us 0))) (str text " " (:message (us 0))))
+                   try* (fn [f] (try (f) (catch arbace.lang.ExceptionInfo x [(:ci/refused (ex-data x)) (.getMessage x)])))
+                   x (try* #((b 'link-text) (mapv (b 'unit-fragment) us) :libc-start true))
+                   y (try* #((b 'program-text) ((b 'build-program-direct) us :libc-start true)))]
+               (is (= x y) (str text ": the two links differ"))
+               x))
+        ;; the names of the functions .init_array holds
+        ctors (fn [text]
+                (let [cs (map read-string (str/split-lines (go text)))
+                      ix (some (fn [c] (when (and (= 'static (first c)) (= "__init_array_start" (last c))) (second c))) cs)
+                      nm (into {} (for [c cs :when (= 'fn (first c))] [(second c) (nth c 2)]))]
+                  (vec (for [c cs :when (and ix (= 'init (first c)))
+                             [_ _ [ad g _ _] [fa id]] (filter #(and (seq? %) (= 'st (first %)) (seq? (nth % 2)) (seq? (nth % 3 nil))) (tree-seq coll? seq c))
+                             :when (and (= 'adds ad) (= (list 'g ix) g) (= 'fa fa))]
+                         (nm id)))))
+        main " int main (void) { return 0; }"
+        lost (fn [r] (and (= :by-design (first r)) (str/starts-with? (second r) (str "main: f: a reference to a nested function whose constructor"))))]
+    ;; the link gcc's fails: nest-prio-called.c, then its like by the same source
+    (doseq [t ["int main (void) { __attribute__ ((constructor (200))) void f (void) { } f (); return 0; }"
+               "int main (void) { __attribute__ ((destructor (200))) void f (void) { } f (); return 0; }"
+               "int main (void) { auto void f (void) __attribute__ ((constructor (200))); f (); void f (void) { } return 0; }"
+               "int main (void) { __attribute__ ((constructor (200))) void f (void) { } void (*volatile p) (void) = f; return 0; }"
+               "int main (void) { __attribute__ ((constructor, section (\".text.x\"))) void f (void) { } f (); return 0; }"]]
+      (is (lost (go t)) (str t " " (pr-str (go t)))))
+    ;; uncalled it is no constructor, and nothing of it is emitted
+    (is (= [] (ctors "int main (void) { __attribute__ ((constructor (200))) void f (void) { } return 0; }")))
+    ;; a later declaration's priority is the default's, and a call is then as any
+    (is (= ["main$f$0"] (ctors "int main (void) { auto void f (void); __attribute__ ((constructor (200))) void f (void) { } f (); return 0; }")))
+    ;; the declaration and the definition apart, a statement between them
+    (is (= ["main$f$0"] (ctors "int main (void) { auto void f (void) __attribute__ ((constructor)); f (); void f (void) { } return 0; }")))
+    ;; before its parent, after what is defined before it; in a nested one's nested function too
+    (is (= ["a" "p$f$0" "p" "z"]
+           (ctors (str "#define C __attribute__ ((constructor))\nC static void a (void) { }\n"
+                       "C static void p (void) { C void f (void) { } }\nC static void z (void) { }\n" main))))
+    (is (= ["main$g$0$f$1"] (ctors "int main (void) { void g (void) { __attribute__ ((constructor)) void f (void) { } } return 0; }")))
+    ;; a static inline parent: emitted when something emitted names it
+    (let [p "static inline void h (void) { __attribute__ ((constructor)) void f (void) { } }\n"]
+      (is (= [] (ctors (str p main))))
+      (is (= [] (ctors (str p "static inline void i (void) { h (); }" main))))
+      (is (= ["h$f$0"] (ctors (str p "static void i (void) { h (); }" main))))
+      (is (= ["h$f$0"] (ctors (str p "static void (*q) (void) = h;" main)))))
+    ;; two nested functions of one name, and a file-scope namesake: each its own
+    (is (= ["a$f$0" "b$f$0"]
+           (ctors (str "static void f (void) { }\nstatic void a (void) { __attribute__ ((constructor)) void f (void) { } }\n"
+                       "static void b (void) { __attribute__ ((constructor)) void f (void) { } }\n" main))))
+    ;; what a nested constructor calls counts, as any constructor's
+    (is (= :builtin (first (go "int main (void) { __attribute__ ((constructor)) void f (void) { __builtin_frobnicate (); } return 0; }"))))))
+
 (deftest cleanup-diagnostics
   ;; queue 870: gcc 15.2's gcc.dg/cleanup-1.c, each declaration alone: its errors (c-family/c-attribs.cc:5950, c/c-decl.cc:6127; the
   ;; call is checked as one written there, so an incompatible pointer (its f6, f9) goes unreported as it does in any call of

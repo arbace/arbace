@@ -905,25 +905,44 @@ checked against musl 1.2.6's headers): 29 of `builtin-aliases` had none, so thei
 test/c/run/builtin-lib-types.c. `__builtin_printf_unlocked` and `__builtin_fprintf_unlocked` call the program's own function;
 musl defines neither, so a program without one is refused by name, as gcc's link refuses it (`builtin-unlocked`).
 
-**Constructors and destructors** (queue 870, after-tag 201). The functions a `constructor` or `destructor` attribute names run
-as gcc 15.2 -O0's do on x86-64 with musl. The link (`link-text` and `build-program-direct` alike, `cdtor-arrays!`) makes the
-program's `.init_array` and `.fini_array` as two objects under the names of their bounds (`__init_array_start`,
-`__init_array_end`, and fini's), and musl's own code runs them: `libc_start_init` first to last before `main`, `libc_exit_fini`
-last to first when `exit` runs, after the `atexit` functions and before stdio's flush; `_exit` and `abort` run none. A program
-of neither is the text it was. The arrays' order: by priority, the default (65535, what an attribute without one has) last, as
-ld sorts gcc's `.init_array.PPPPP` (varasm.cc:8877); then the units in link order; then the order gcc -O0 writes the unit's
-functions in (final.cc:4290; cgraphunit.cc's `output_in_order`), which is that of their definitions, but for a function whose
-first declaration gives a priority: its place is that declaration's (tree.cc:5957 makes its node there), and one a declaration
-puts in a section, likewise. A redeclaration adds the attribute (c/c-decl.cc:2901), after the definition too, but a priority it
-gives is lost and the default's (c-decl.cc:3199 drops the node that held it). An entry is the symbol: a weak definition another
-unit's overrides keeps its entry, which then calls the other. An inline definition gcc emits no body of and a nested function
-(c-attribs.cc:2285) are no constructors. A priority that is no integer constant from 0 to 65535 is gcc's error, a bare
-identifier too (`constructor (E)`; `((E))` is the constant). The checker keeps the attributes over a function's declarations
-(`note-fn-decl!`, `cdtors-key`), a fragment holds the unit's (`:cdtors`; the fragments' format 3), and a constructor counts as
-called for the unimplemented builtins above. A program linked without musl (no start code) is refused, class `no-libc`.
-arbace.cpp.run and arbace.rust.run still run their lowered `llvm.global_ctors` by a `_init` of their own, before the array.
-test/c/run/ctor-dtor-order.c, ctor-exit.c and dtor-none-exit.c, and judge_test's `cdtor-arrays-over-units`. The order's two
-quirks are read from gcc's source, not ruled, and owed to the oracle tier's run.
+**Constructors and destructors** (queue 870, after-tag 201). The functions a `constructor` or `destructor` attribute
+names run as gcc 15.2 -O0's do on x86-64 with musl. The link (`link-text` and `build-program-direct` alike,
+`cdtor-arrays!`) makes the program's `.init_array` and `.fini_array` as two objects under the names of their bounds
+(`__init_array_start`, `__init_array_end`, and fini's), and musl's own code runs them: `libc_start_init` first to last
+before `main`, `libc_exit_fini` last to first when `exit` runs, after the `atexit` functions and before stdio's flush;
+`_exit` and `abort` run none. A program of neither is the text it was. The arrays' order: by priority, the default
+(65535, what an attribute without one has) last, as ld sorts gcc's `.init_array.PPPPP` (varasm.cc:8877); then the units
+in link order (gcc's program of two units, linked both ways, the main host, 2026-12-20: within each priority the
+constructors follow the link order and the destructors reverse it); then the order gcc -O0 writes the unit's functions
+in (final.cc:4290; cgraphunit.cc's `output_in_order`), which is that of their definitions, but for a function whose
+first declaration gives a priority: its place is that declaration's (tree.cc:5957 makes its node there), and one a
+declaration puts in a section, likewise. A redeclaration adds the attribute (c/c-decl.cc:2901), after the definition
+too, but a priority it gives is lost and the default's (c-decl.cc:3199 drops the node that held it). An entry is the
+symbol: a weak definition another unit's overrides keeps its entry, which then calls the other. An inline definition gcc
+emits no body of is no constructor. A priority that is no integer constant from 0 to 65535 is gcc's error, a bare
+identifier too (`constructor (E)`; `((E))` is the constant). The checker keeps the attributes over a function's
+declarations (`note-fn-decl!`, `cdtors-key`), a fragment holds the unit's (`:cdtors`; the fragments' format 3), and a
+constructor counts as called for the unimplemented builtins above. A program linked without musl (no start code) is
+refused, class `no-libc`. arbace.cpp.run and arbace.rust.run still run their lowered `llvm.global_ctors` by a `_init` of
+their own, before the array. test/c/run/ctor-dtor-order.c, ctor-exit.c and dtor-none-exit.c, and judge_test's
+`cdtor-arrays-over-units`. gcc's run of ctor-dtor-order.c on the main host (2026-12-20) gives the same trace, the
+order's two quirks with it.
+
+**A nested function's constructor or destructor attribute** (queue 870's correction; gcc 15.2's runs, -std=gnu23 -O0,
+the main host, 2026-12-20). ci ignored it, on a wrong reading of handle_constructor_attribute, which tests
+`decl_function_context (decl) == 0` (c-family/c-attribs.cc:2285): the attributes are applied before the declaration has
+its context, so the test passes for a nested function too. With the default priority (none given, or 65535) gcc emits
+the function and its entry with the enclosing function, whether anything calls it or the enclosing function or not, but
+for an enclosing static inline function nothing reaches. With another priority gcc emits nothing of it, so it doesn't
+run, and a call makes gcc's link fail: the priority makes the function's symbol table node (tree.cc:5957) while it has
+no context, so the node is on no parent's list (maybe_record_nested_function, tree-nested.cc:129), and the definition's
+own cgraph_node::get_create (c/c-decl.cc:11547) finds it made. ci emits nothing of it either and refuses a reference to
+it by name, class `by-design`. Read from that source, not run: a `section` attribute beside the constructor's does the
+same, a priority only a later declaration gives is the default's, and a nested function's place in the order is its
+definition's end, before its enclosing function's. ci's test of what reaches a static inline function is by name, so one
+named only under `sizeof` counts. The call sets no static chain, so
+in a nested function a name whose value is discarded (`(void) v;`) is not read, as gcc emits nothing for it.
+test/c/run/ctor-nested.c (gcc's runs, case by case) and judge_test's `nested-constructors`.
 
 **The cleanup attribute** (queue 870, after-tag 201; doc/extend.texi:7216 of gcc 15.2). `cleanup (f)` on an automatic variable
 calls `f (&v)` when `v`'s scope is left. What follows the declaration in its block is the region (c/c-typeck.cc:13480 puts it

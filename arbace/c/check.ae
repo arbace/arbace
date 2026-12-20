@@ -638,7 +638,9 @@
 
 (def cdtors-key
   "The key of a check's :results under which check-unit leaves the unit's constructors and destructors: [[NAME {:ctor PRIORITY
-  :dtor PRIORITY}] ...], the functions the unit defines, in the order gcc -O0 emits them (note-fn-decl!)." :arbace.c.check/cdtors)
+  :dtor PRIORITY}] ...], the functions the unit defines, in the order gcc -O0 emits them (note-fn-decl!). A nested function's is
+  [NFN {...} PARENT]: its entries' :nfn and the file-scope function around it. Under the :nfn of a nested one gcc emits nothing
+  of, :lost." :arbace.c.check/cdtors)
 
 (declare ex int-type?)
 
@@ -663,9 +665,12 @@
   table node: one a redeclaration gives goes with the redeclaration's own node (duplicate_decls, c-decl.cc:3199), so the
   priority is the default's. :node is the node's place in gcc -O0's output (cgraphunit.cc's output_in_order, by the node's
   order): made by the first declaration when it gives a priority other than the default (tree.cc's decl_init_priority_insert),
-  by any that names a section (set_decl_section_name), else by the definition (note-fn-def!). Not for a nested function
-  (c-attribs.cc:2285, the attribute ignored)."
-  [^String n m]
+  by any that names a section (set_decl_section_name), else by the definition (note-fn-def!). n is a file-scope function's
+  name or a nested function's :nfn, and gcc takes a nested one's attributes too: they are applied before its declaration has its
+  context, so handle_constructor_attribute's test for one (c-attribs.cc:2285) passes. But a nested function whose node a
+  declaration makes is never on its parent's list (maybe_record_nested_function, tree-nested.cc:129, finds no context; the
+  definition's get_create, c-decl.cc:11547, then makes none), and gcc emits nothing of it: :lost."
+  [n m]
   (when-let [tab (cx :fn-attrs)]
     (let [as (apply attrs-of m [:c/attrs :c/after-attrs :c/list-attrs :c/decl-end-attrs :c/end-attrs :c/gnu-attrs :c/def-attrs :c/decl-attrs])
           prio (fn [nm] (when-let [[_ args _ _ _ am] (last (filter #(= nm (first %)) as))] (cdtor-priority nm args am)))
@@ -677,14 +682,19 @@
              (assoc fns n {:def (:def old)
                            :ctor (if old (or (:ctor old) (when c 65535)) c)
                            :dtor (if old (or (:dtor old) (when d 65535)) d)
+                           :top (:top @tab)
+                           :lost (and (not (string? n))
+                                      (or (:lost old) (some #(= "section" (first %)) as) (and (nil? old) (or (own c) (own d)))))
                            :node (or (:node old)
                                      (when (or (some #(= "section" (first %)) as) (and (nil? old) (or (own c) (own d)))) i))})))))
 
 (defn- note-fn-def!
-  "A file-scope function defined: its node made when no declaration made it (note-fn-decl!)."
-  [^String n]
+  "A function's definition ended (gcc's finish_function): its node made when no declaration made it (note-fn-decl!), so a
+  nested function's is before its parent's."
+  [n]
   (when-let [tab (cx :fn-attrs)]
-    (swap! tab (fn [{:keys [i fns]}] {:i (inc (long i)) :fns (update fns n #(assoc % :def true :node (or (:node %) i)))}))))
+    (swap! tab (fn [{:keys [i fns] :as t}]
+                 (assoc t :i (inc (long i)) :fns (update fns n #(assoc % :def true :node (or (:node %) i))))))))
 
 (defn- vectorize
   "A type whose attributes in `m` hold GNU's vector_size(N): the vector type of N bytes (read and checked,
@@ -2865,10 +2875,17 @@
                  (long (reduce max 0 (keep #(when (= "aligned" (first %)) (aligned-value (second %))) (apply attrs-of m all-attr-keys)))))
         ;; an attribute ci doesn't implement that makes the name another symbol's or none's: a reference is refused (queue 870)
         sym-attr (or (:sym-attr prev*) (some #(#{"weakref" "ifunc"} (first %)) (apply attrs-of m all-attr-keys)))
+        ;; a nested function's own key, the same over its declarations (note-fn-decl!): an `auto` declaration may be in a scope
+        ;; around this one, a let its block's reader made, so one of the name still undefined is this one's
+        nfn (when (and fn? (not param) (or (:c/nested m) (and (:auto m) (not (file-scope?)))))
+              (or (:nfn prev)
+                  (when-let [k (let [p (lookup n)] (when (:auto (:m p)) (:nfn p)))]
+                    (when-not (:def (get (:fns (some-> (cx :fn-attrs) deref)) k)) k))
+                  (Object.)))
         e {:kind kind :t t :linkage lk :v (when (and (:constexpr m) (some? init)) (:v init)) :m m :feats (cx :feats) :sym-attr sym-attr
-           :id (Object.) :file-scope (file-scope?) :name n :dalign (when (pos? dal) dal)}]
+           :id (Object.) :file-scope (file-scope?) :name n :dalign (when (pos? dal) dal) :nfn nfn}]
     (attr-args! m)
-    (when (and fn? (not param) (not (:c/nested m)) (not (and (:auto m) (not (file-scope?))))) (note-fn-decl! n m))
+    (when (and fn? (not param)) (note-fn-decl! (or nfn n) m))
     (when (and fn? (not param) (or (not (:inline m)) (:extern m)) (or (file-scope?) (:extern m)))
       (.add ^HashSet (cx :fn-extdef) n))
     (when (and fn? (not param) (= :i lk) (file-scope?) (not (.containsKey ^HashMap (cx :fn-decl-at) n)))
@@ -3305,12 +3322,15 @@
         ret (parse-type (or (:tag (meta ps)) 'int))
         ;; c-tails: c-parser.cc, constexpr declares no function (a definition's `{` is no initializer)
         _ (when (:constexpr m) (err! "'constexpr' requires an initialized data declaration"))
-        inline-ext (volatile! nil)]
+        inline-ext (volatile! nil)
+        node-key (volatile! nil)]
     (with-scope ;; the parameters' scope (the body's block shares it)
       (let [[named ft] (params-of ps ret)]
         (pop-scope!) ;; the function itself is declared in the enclosing scope
-        (let [fe (record! nm (declare-object! n ft (if (file-scope?) m (assoc m :c/nested true)) :fn nil false))]
-          (when (file-scope?) (.add ^HashSet (cx :fn-defined) n) (note-fn-def! n))
+        (let [_ (when-let [tab (and (file-scope?) (cx :fn-attrs))] (swap! tab assoc :top n))
+              fe (record! nm (declare-object! n ft (if (file-scope?) m (assoc m :c/nested true)) :fn nil false))]
+          (vreset! node-key (or (:nfn fe) n))
+          (when (file-scope?) (.add ^HashSet (cx :fn-defined) n))
           (push-scope!)
           (vreset! inline-ext (when (and (:inline m) (= :x (:linkage fe)) (c99?) (not (#{:gnu89} (cx :std)))) n)))
         ;; CS294 (a): an identifier list's parameter no declaration names defaults to int, an error of gcc's since C99 (a
@@ -3336,7 +3356,8 @@
           (binding [*cx* (assoc *cx* :fn-name n :fn-ret (:ret ft) :fn-inline-ext @inline-ext :labels labels :gotos gotos)
                     *vm-scope* #{}]
             (check-block-items body)
-            (check-jumps! labels gotos)))))))
+            (check-jumps! labels gotos)))))
+    (note-fn-def! @node-key)))
 
 (defn- check-declare [f]
   (let [[_ nm ps] f
@@ -3701,8 +3722,12 @@
       (doseq [[ln msg always] notes]
         (when (or always (not (contains? (or ext-lines #{}) ln))) (.add ^ArrayList (cx :errors) (str ln ": " msg))))
       (when results
-        (when-let [cs (seq (filter (fn [[_ {:keys [def ctor dtor]}]] (and def (or ctor dtor))) (:fns @(cx :fn-attrs))))]
-          (.put ^IdentityHashMap (cx :results) cdtors-key
-                (vec (for [[n x] (sort-by #(:node (second %)) cs)] [n (select-keys x [:ctor :dtor])])))))
+        (let [cs (filter (fn [[_ {:keys [def ctor dtor]}]] (and def (or ctor dtor))) (:fns @(cx :fn-attrs)))
+              {lost true cs false} (group-by #(boolean (:lost (second %))) cs)]
+          (doseq [[n] lost] (.put ^IdentityHashMap (cx :results) n :lost))
+          (when (seq cs)
+            (.put ^IdentityHashMap (cx :results) cdtors-key
+                  (vec (for [[n x] (sort-by #(:node (second %)) cs)]
+                         (cond-> [n (select-keys x [:ctor :dtor])] (not (string? n)) (conj (:top x)))))))))
       (cond-> {:errors (vec (cx :errors)) :items (vec items)}
         results (assoc :results (cx :results))))))

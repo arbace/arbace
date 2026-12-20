@@ -7,8 +7,8 @@
    redeclaration adds the attribute, its priority goes with its own node); musl 1.2.6's __libc_start_main.c (first to last,
    before main) and exit.c (the atexit functions, then .fini_array last to first, then stdio).
    The trace is checked by the destructor that runs last (priority 101): _exit (0), or 1 when it differs; a run whose destructors
-   never run ends with main's 9. gcc 15.2's run is owed to the oracle tier (bin/ci record-ref --corpus ci-run --only
-   ctor-dtor-order.c). */
+   never run ends with main's 9. gcc 15.2's run (-std=gnu23 -O0, the main host, 2026-12-20) gives the same trace and status 0.
+   Nested functions: ctor-nested.c. */
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -44,8 +44,7 @@ void n (void) { t ('n'); }
 void o (void) { t ('o'); }
 void o (void) __attribute__ ((constructor));
 
-/* no constructors: an inline definition gcc emits no body of, a declaration no unit defines, a nested function (c-attribs.cc:2285),
-   whose attribute is not its file-scope namesake's either */
+/* no constructors: an inline definition gcc emits no body of, a declaration no unit defines; nor a plain function */
 inline CTOR (102) void never1 (void) { _exit (8); }
 void never2 (void) CTOR (102);
 void never3 (void) { _exit (8); }
@@ -75,8 +74,6 @@ last (void)
 int
 main (void)
 {
-  auto void never3 (void) __attribute__ ((constructor));
-  __attribute__ ((constructor)) void never3 (void) { _exit (8); }
   t ('M');
   atexit (at2);
   return 9;

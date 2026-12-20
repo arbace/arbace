@@ -176,6 +176,8 @@
 ;; top-level function being built (an atom: name -> {:key :name :depth :g}), and their code commands (an ArrayList)
 (def ^:dynamic *outer* [])
 (def ^:dynamic *nested* nil)
+;; the nested functions registered, bound by nested-cdtors: an ArrayList of [:nfn KEY NAME]
+(def ^:dynamic *nested-log* nil)
 (def ^:dynamic *nested-out* nil)
 
 (defn- emit! [cmd] (.add ^ArrayList (:out *p*) cmd))
@@ -669,6 +671,14 @@
                   (refuse :complex "the operator " op " on complex operands"))]
     (cmake ot {:k :w :t ft :n re} {:k :w :t ft :n im} (vec (concat pa pb sets)))))
 
+(defn- unread?
+  "Is the expression e, its value discarded, an object's name a nested function doesn't read (as gcc emits nothing for it)? One of
+  an enclosing function's, read, would go through the static chain, which a constructor's call doesn't set (queue 870's
+  correction, gcc's run of a nested constructor with `(void) v`)."
+  [e]
+  (and (seq *outer*) (or (symbol? e) (and (seq? e) (= 'c/id (first e))))
+       (let [t (:t (ex-res e))] (and t (not-any? #{:volatile :atomic} (chk/quals t))))))
+
 (defn- effect
   "A node as an effect."
   [{:keys [k n]}]
@@ -764,10 +774,15 @@
     (try [n (obj-align e t)] (catch Exception x [nil nil (str (.getName (class x)) ": " (.getMessage x))]))))
 
 (defn- nested-of
-  "The nested function an entry names (CS321 (a)), or nil."
+  "The nested function an entry names (CS321 (a)), or nil. A reference to one gcc emits nothing of (arbace.c.check's :lost) is
+  refused: gcc's object calls an undefined symbol, and the link fails."
   [e]
   (when (and *nested* e (= :fn (:kind e)) (false? (:file-scope e)))
-    (get @*nested* (:name e))))
+    (let [nf (get @*nested* (:name e))]
+      (when (:lost nf)
+        (refuse :by-design (:name e) ": a reference to a nested function whose constructor or destructor attribute gives a priority"
+                " (gcc emits no body of it, and its link fails)"))
+      nf)))
 
 (defn- sym-attr!
   "Refuses a reference to a name a weakref or ifunc attribute makes another symbol's (queue 870): ci would call nothing."
@@ -1681,6 +1696,7 @@
                        [es rt] (if (and *f* (vm? t)) (elab tf t false) [[] nil])
                        _ (when-let [^IdentityHashMap m (and rt (:rtts @*f*))] (.put m f rt))
                        x (ex e)
+                       x (if (and (= :void (:k (unq t))) (unread? e)) {:k :v :t chk/t-void :n '(nop)} x)
                        y (if (= :array (:k (unq (:t x)))) (conv (assoc x :k :i :t (chk/decay (unq (:t x)))) t) (conv x t))]
                    (seq-node (mapv second es) y))
             (sizeof sizeof-type alignof alignof-type offsetof types-compatible? classify-type has-attribute?)
@@ -3027,7 +3043,7 @@
                   pre (if-let [[kind r] (struct-def base)] (first (elab base {:k kind :rec r} false)) [])]
               (into pre (mapcat local-decl (drop 2 d))))
     ;; GNU nested functions (CS321 (a)): its code built where it stands, a command of its own (*nested-out*)
-    c/defn (do (.add ^ArrayList *nested-out* (build-nested d)) [])
+    c/defn (do (when-let [cmd (build-nested d)] (.add ^ArrayList *nested-out* cmd)) [])
     []))
 
 (defn- asm-text
@@ -3454,7 +3470,9 @@
         (cond
           (decl-head? s) (list 'do (local-decl s))
           (builtin-return? s) (builtin-return (second s))
+          (unread? s) '(do [])
           :else (list 'x (effect (ex s))))))
+    (unread? s) '(do [])
     :else (list 'x (effect (ex s)))))
 
 (defn- calls-setjmp?
@@ -3563,14 +3581,16 @@
 (declare build-code)
 
 (defn- build-nested
-  "A nested function's code command (CS321 (a)), built with the enclosing functions' states as *outer*."
+  "A nested function's code command (CS321 (a)), built with the enclosing functions' states as *outer*; nil for one gcc emits
+  nothing of (nested-of)."
   [d]
   (let [e (or (ex-res (second d)) (refuse :checker "no entry for the nested function " (second d)))
-        nf (or (nested-of e) (refuse :builder "an unregistered nested function " (:name e)))]
-    (binding [*outer* (conj *outer* *f*)
-              *switch* nil *vla-block* nil *vla-stack* [] *vla-brk* 0 *vla-cont* 0 *static-init* false
-              *cleanups* [] *cl-brk* 0 *cl-cont* 0]
-      (build-code d nf))))
+        nf (or (get @*nested* (:name e)) (refuse :builder "an unregistered nested function " (:name e)))]
+    (when-not (:lost nf)
+      (binding [*outer* (conj *outer* *f*)
+                *switch* nil *vla-block* nil *vla-stack* [] *vla-brk* 0 *vla-cont* 0 *static-init* false
+                *cleanups* [] *cl-brk* 0 *cl-cont* 0]
+        (build-code d nf)))))
 
 (defn build-fn
   "A c/defn: its (code ...) command, or (native ...) for a body of inline assembly; its nested functions' code commands
@@ -3612,7 +3632,9 @@
                 (when-let [de (ex-res (second d))]
                   (let [n (count @*nested*)
                         un (str (or (:uname @*f*) (:fn-name @*f*)) "$" (:name de) "$" n)]
+                    (when *nested-log* (.add ^ArrayList *nested-log* [(:nfn de) [(:idx *u*) un] un]))
                     (swap! *nested* assoc (:name de) {:key [(:idx *u*) un] :name un :depth (inc (count *outer*))
+                                                      :lost (= :lost (.get ^IdentityHashMap (:results *u*) (:nfn de)))
                                                       :g (static-idx [:chain un] 8 8 false)}))))
             ;; CS321 (a): the labels its nested functions jump to: a jmp_buf each in the frame, set at entry (a longjmp to it
             ;; resumes at the setjmp statement, which jumps to the label)
@@ -3736,6 +3758,33 @@
                :when (and (some second rs)
                           (every? (fn [[_ def in ext]] (if in (= ext (boolean gnu)) (and gnu (not def)))) rs))]
            n))))
+
+(defn- attr-names
+  "The names of the attributes of a declaration's metadata, __x__ as x (a name in an attribute's arguments is none)."
+  [m]
+  (set (for [k [:c/attrs :c/after-attrs :c/decl-attrs :c/gnu-attrs :c/def-attrs :c/end-attrs :c/decl-end-attrs]
+             a (get m k)
+             x (if (and (seq? a) (#{"__attribute__" "__attribute"} (name (first a)))) (rest a) [a])
+             :let [n (if (coll? x) (first x) x)]
+             :when (symbol? n)]
+         (str/replace (name n) #"^__|__$" ""))))
+
+(defn- static-lazy
+  "The keys (global-key's) of the static functions a unit defines that gcc -O0 emits only when something it keeps reaches them
+  (queue 869): those its file-scope declarations ds declare inline or always_inline, up to the definition, and none a
+  constructor, a destructor or used. gcc 15.2: finalize_function's force_output and needed_p (gcc/cgraphunit.cc:488-501,
+  :240-275), and merge_decls, which takes inline from a declaration \"unless its definition was passed already\"
+  (gcc/c/c-decl.cc:2975-3000). Every other static function is emitted, called or not."
+  [ds]
+  (let [by (group-by first (for [d ds :let [e (ex-res (second d)) m (meta (second d))]
+                                 :when (and (map? e) (= :fn (:kind e)) (= :i (:linkage e)))]
+                             [(global-key e) (= 'c/defn (first d)) (boolean (:inline m)) (attr-names m)]))]
+    (set (for [[k rs] by
+               :let [[before after] (split-with (complement second) rs)]
+               :when (and (seq after)
+                          (some (fn [[_ _ in as]] (or in (as "always_inline"))) (concat before (take 1 after)))
+                          (not-any? (fn [[_ _ _ as]] (some as ["constructor" "destructor" "used"])) rs))]
+           k))))
 
 (defn- ex-res-name
   "The file-scope entry named n in unit u (an alias's target)."
@@ -3901,14 +3950,49 @@
 ;; then the other's function. musl's libc_start_init calls the array's functions first to last before main, its exit's
 ;; libc_exit_fini the other's last to first after the atexit functions: so ci's link makes the two arrays and musl runs them.
 
+(defn- emitted-inlines
+  "The names of unit's static-lazy functions (of its file-scope declarations ds) that something gcc emits names: a function of
+  `inl` (inline-only's) is not emitted. A name counts wherever it stands, under sizeof too."
+  [ds inl]
+  (let [lazy (static-lazy ds)
+        rs (for [d ds :let [e (ex-res (second d))] :when (map? e)]
+             [(when (and (= 'c/defn (first d)) (or (lazy (global-key e)) (inl (global-key e)))) (:name e))
+              (set (keep #(cond (symbol? %) (name %) (and (seq? %) (= 'c/id (first %))) (second %))
+                         (tree-seq #(or (seq? %) (vector? %)) seq (vec (drop 2 d)))))])
+        by (into {} (filter first rs))]
+    (loop [todo (mapcat second (remove first rs)) seen #{}]
+      (if-let [[n & more] (seq todo)]
+        (if (or (seen n) (not (by n))) (recur more seen) (recur (concat (by n) more) (conj seen n)))
+        seen))))
+
+(defn- nested-keys
+  "The nested functions of the definition d, {:nfn [KEY NAME]}: as building d registers them, so d is built, apart. An error of
+  the build is d's own, given when it is built."
+  [d]
+  (let [log (ArrayList.)]
+    (binding [*nested-log* log *p* (assoc (new-frag) :entries (:entries *p*))]
+      (try (build-fn d) (catch Exception _ nil)))
+    (into {} (for [[nfn k n] log] [nfn [k n]]))))
+
 (defn- unit-cdtors
   "The constructors and destructors unit u's definitions put in the arrays (arbace.c.check's cdtors-key), in gcc -O0's order:
-  [[NAME {:ctor PRIORITY :dtor PRIORITY} ENTRY] ...], but a definition gcc emits no body of (`inl`, inline-only's)."
-  [u inl]
-  (vec (for [[n x] (when-let [^IdentityHashMap m (:results u)] (.get m chk/cdtors-key))
-             :let [e (ex-res-name u n)]
-             :when (and e (not (contains? inl (global-key e))))]
-         [n x e])))
+  [[KEY NAME {:ctor PRIORITY :dtor PRIORITY}] ...], but a definition gcc emits no body of (`inl`, inline-only's of u's
+  file-scope declarations ds). A nested function's has its file-scope parent's key last: gcc emits it with its parent, called or
+  not (its unit's runs on the main host, 2026-12-20), so with a static inline one only when something reaches that."
+  [u inl ds]
+  (let [cs (when-let [^IdentityHashMap m (:results u)] (.get m chk/cdtors-key))
+        nested (some #(nth % 2 nil) cs)
+        lazy (when nested (static-lazy ds))
+        reached (when nested (emitted-inlines ds inl))
+        defs (when nested (into {} (for [d ds :when (= 'c/defn (first d))] [(:name (ex-res (second d))) d])))
+        keys-of (memoize #(nested-keys (defs %)))]
+    (vec (for [[n x top] cs
+               :let [e (ex-res-name u (or top n))
+                     k (when e (global-key e))
+                     [nk nn] (when top (get (keys-of top) n))]
+               :when (and e (not (contains? inl k))
+                          (or (not top) (and nk (or (not (contains? lazy k)) (contains? reached top)))))]
+           (if top [nk nn x k] [k n x])))))
 
 (defn- cdtor-arrays!
   "The program's .init_array and .fini_array from its constructors and destructors `cs`, [[KEY NAME {:ctor P :dtor P}] ...] in
@@ -3928,9 +4012,10 @@
                                          xs)))))))
 
 (defn- cdtor-refs
-  "The arrays' references as unimplemented-builtin's candidates: the runtime calls each function."
+  "The arrays' references as unimplemented-builtin's candidates: the runtime calls each function (a nested one's code is its
+  parent's item)."
   [cs]
-  (for [[k] cs] {:k [:cdtor k] :obj true :refs [[:f k]]}))
+  (for [[k _ _ top] cs] {:k [:cdtor k] :obj true :refs [[:f (or top k)]]}))
 
 (defn unit-fragment
   "A checked unit {:rd :results :std :unsigned-char} built alone: {:fns [[KEY NAME] ...] :sts [SPEC ...] :objs [CANDIDATE ...]
@@ -3976,7 +4061,7 @@
                                                                      (build-init-stores t (list 'g (sph l)) (nth f 2) false))]
                                                         (init-cmd fs stores)))))))))
             inl (binding [*u* u] (inline-only (decls) (:std u)))
-            cdtors (binding [*u* u] (mapv (fn [[n x e]] [(global-key e) n x]) (unit-cdtors u inl)))
+            cdtors (binding [*u* u *cfg* ucfg] (unit-cdtors u inl (decls)))
             fcands (binding [*u* u *cfg* ucfg]
                      (vec (for [d (decls)
                                 :let [e (ex-res (second d))
@@ -4022,7 +4107,7 @@
       (let [k (rk i (:k c))] (.put by k (conj (or (.get by k) []) [i c]))))
     (doseq [r roots] (reach! r))
     ;; a pruned library's constructors and destructors too (ld's KEEP of .init_array)
-    (doseq [i (range (count frags)) [k] (:cdtors (frags i))] (reach! (rk i k)))
+    (doseq [i (range (count frags)) [k _ _ top] (:cdtors (frags i))] (reach! (rk i (or top k))))
     (doseq [i (range (count frags)) :when (not (contains? prune i))
             c (concat (:objs (frags i)) (:fcands (frags i)))]
       (reach! (rk i (:k c)))
@@ -4131,7 +4216,7 @@
           tr-inits (ArrayList.)       ; [index-in-inits frag :o j]
           kept (when (seq prune) (reached frags prune roots rk))
           keep? (fn [i c] (or (nil? kept) (not (contains? prune i)) (.contains ^java.util.HashSet kept (rk i (:k c)))))
-          cdtors (vec (for [i (range (count frags)) [k n x] (:cdtors (frags i))] [(rk i k) n x]))]
+          cdtors (vec (for [i (range (count frags)) [k n x top] (:cdtors (frags i))] [(rk i k) n x (when top (rk i top))]))]
       ;; the objects: each external one's defining declaration, allocated first, then their initializers
       (doseq [i (range (count frags)) [j c] (map-indexed vector (:objs (frags i))) :when (keep? i c)]
         (let [k (rk i (:k c)) old (.get defs k) has-init (:init c)]
@@ -4225,12 +4310,10 @@
     (let [units (vec (map-indexed (fn [i u] (assoc u :idx i :forms (unit-forms (:rd u)))) units))
           defs (HashMap.)
           dcands (ArrayList.)                ; unimplemented-builtin's candidates
-          inl (mapv (fn [u] (binding [*u* u]
-                              (inline-only (for [f (:forms u) :when (seq? f)
-                                                 d (if (= 'c/group (first f)) (drop 2 f) [f])
-                                                 :when (and (seq? d) ('#{c/defn c/var c/declare} (first d)))] d)
-                                           (:std u))))
-                    units)]
+          decls (fn [u] (for [f (:forms u) :when (seq? f)
+                              d (if (= 'c/group (first f)) (drop 2 f) [f])
+                              :when (and (seq? d) ('#{c/defn c/var c/declare} (first d)))] d))
+          inl (mapv (fn [u] (binding [*u* u] (inline-only (decls u) (:std u)))) units)]
       ;; the file-scope entries by name, per unit (alias targets)
       (doseq [u units
               f (:forms u)
@@ -4242,7 +4325,9 @@
             (when (map? e)
               (let [k [(:idx u) (:name e)] old (.get ^HashMap (:entries *p*) k)]
                 (when (or (nil? old) (= 'c/defn (first d))) (.put ^HashMap (:entries *p*) k e)))))))
-      (let [cdtors (vec (for [u units [n x e] (binding [*u* u] (unit-cdtors u (nth inl (:idx u))))] [(binding [*u* u] (global-key e)) n x]))]
+      (let [cdtors (vec (mapcat (fn [u] (binding [*u* u *cfg* (assoc *cfg* :unsigned-char (:unsigned-char u) :no-builtin (:no-builtin u))]
+                                         (unit-cdtors u (nth inl (:idx u)) (decls u))))
+                                units))]
       ;; the objects: each external one's defining declaration (its complete type), allocated first
       (doseq [u units]
         (binding [*u* u *cfg* (assoc *cfg* :unsigned-char (:unsigned-char u) :no-builtin (:no-builtin u))]
