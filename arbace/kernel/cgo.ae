@@ -84,6 +84,12 @@
   [ops]
   (mapcat (fn [op] (cons op (mapcat #(ops-of (region-ops %)) (regions op)))) ops))
 
+(defn- evaluated-ops-of
+  "ops-of without the operand of a query whose value is a constant (sizeof i): C does not evaluate it."
+  [ops]
+  (mapcat (fn [op] (cons op (when-not (and (= 'core.query (op-nm op)) (some? (:value (attrs op))))
+                              (mapcat #(evaluated-ops-of (region-ops %)) (regions op))))) ops))
+
 (defn- own-ops-of
   "ops-of without a nested function's operations (its labels and cases are its own code command's)."
   [ops]
@@ -1047,6 +1053,22 @@
 
 (declare scratch! read-place agg-align ci-agg-arg frame-addr solid literal-value init-els fill-one)
 
+(defn- as-params
+  "The arguments of a call of the plain function nm, whose definition's type is ft, each of its parameter's Go type: after a
+  definition without a prototype C promotes an argument and no more, so an unsigned int may stand for an int (920501-2's
+  facts); ci passes its 64 bits and the callee takes its own. An argument of another kind (an integer for a double: undefined, and ci's
+  reads the other field) is machine."
+  [nm ft vs]
+  (let [kind #(cond (int-g? %) :int (wide-g? %) :wide (float-g? %) :float)]
+    (if (or (:variadic ft) (not= (count vs) (count (:params ft))))
+      vs
+      (mapv (fn [v pt]
+              (let [g (when (scalar? pt) (gtype pt))]
+                (cond (or (nil? g) (= g (:g v)) (nil? (kind g)) (nil? (kind (:g v)))) v
+                      (not= (kind g) (kind (:g v))) (machine! "a call of " nm " with an argument of another kind")
+                      :else (conv v g))))
+            vs (:params ft)))))
+
 (defn- call-value
   "A direct call of function name with argument values args (each already its parameter's type, or promoted): ci's order, the
   arguments right to left."
@@ -1130,15 +1152,29 @@
           crt/Wide (wide-const 'crt/Wide Double/NaN nil)
           nil)))))
 
+(defn- reads-of
+  "The symbols Go reads in form x: all but a plain assignment's target (x = e leaves x unused to Go; x += e and x++ read it)
+  and a declared name."
+  [x]
+  (cond
+    (symbol? x) #{x}
+    (and (seq? x) (= 'set! (first x)) (= 3 (count x)) (or (symbol? (second x)) (and (seq? (second x)) (= 'values (first (second x)))))) (reads-of (nth x 2))
+    (and (seq? x) (= ::decl (first x))) (reads-of (drop 2 x))
+    (and (seq? x) (= 'let (first x)) (vector? (second x))) (into (reads-of (vec (take-nth 2 (rest (second x))))) (reads-of (vec (drop 2 x))))
+    (coll? x) (into #{} (mapcat reads-of) x)
+    :else #{}))
+
 (defn- expr-stmt
   "A value computed for its effect: its statements, then its expression when it calls (a call as Go's expression statement,
   another expression assigned to _)."
   [v]
   (if-not (:call? v)
-    ;; a value bound to a temporary and then not used (__builtin_expect's z++, queue 803): the temporary given to _
+    ;; a value bound to a temporary and then not used (__builtin_expect's z++, queue 803; c ? 0 : ++n as a statement,
+    ;; set on each side: strlen-6): the temporary given to _
     (cond-> (vec (:s v))
       (and (symbol? (:e v)) (::tmp (meta (:e v)))
-           (>= 1 (count (filter #(= (:e v) %) (tree-seq coll? seq (:s v))))))
+           (or (>= 1 (count (filter #(= (:e v) %) (tree-seq coll? seq (:s v)))))
+               (not (contains? (reads-of (:s v)) (:e v)))))
       (conj (list 'set! '_ (:e v))))
     (let [e (or (:raw-call v) (loop [e (:e v)] (if (and (seq? e) (#{'conv '.-I '.-F '.-W} (first e))) (recur (last e)) e)))]
       (conj (vec (:s v))
@@ -1809,7 +1845,8 @@
                     (do
                   (when (and (contains? (:plain *ctx*) nm) (not (:variadic ft)) (not= (count vs) (count (:params ft))))
                     (machine! "a call of " nm " with another number of arguments"))
-                  (call-value nm (mapv #(if (= :bool (:g %)) (conv % 'int32) %) vs) rg))))
+                  (call-value nm (let [vs (mapv #(if (= :bool (:g %)) (conv % 'int32) %) vs)]
+                                   (if (contains? (:plain *ctx*) nm) (as-params nm ft vs) vs)) rg))))
       flat.store (let [[p v] vs]
                    (when-not (:place p) (machine! "a store to no place"))
                    (when-not (:g p) (machine! "an aggregate stored whole"))
@@ -2957,18 +2994,6 @@
             (recur (rw body) (inc n)))
           body)))))
 
-(defn- reads-of
-  "The symbols Go reads in form x: all but a plain assignment's target (x = e leaves x unused to Go; x += e and x++ read it)
-  and a declared name."
-  [x]
-  (cond
-    (symbol? x) #{x}
-    (and (seq? x) (= 'set! (first x)) (= 3 (count x)) (or (symbol? (second x)) (and (seq? (second x)) (= 'values (first (second x)))))) (reads-of (nth x 2))
-    (and (seq? x) (= ::decl (first x))) (reads-of (drop 2 x))
-    (and (seq? x) (= 'let (first x)) (vector? (second x))) (into (reads-of (vec (take-nth 2 (rest (second x))))) (reads-of (vec (drop 2 x))))
-    (coll? x) (into #{} (mapcat reads-of) x)
-    :else #{}))
-
 (defn- drop-after-goto
   "The statements after a goto up to the next label of its list, when none holds a label: never reached (C's `goto l; if (0)
   { l: ... }`, pr17078-1, once its block is opened), and vet's unreachable code in Go (queue 822, CR4b-Q20 (a)). ends?: after
@@ -3127,7 +3152,7 @@
         ops (region-ops (first (regions op)))
         ret (:ret t)
         ret-g (when-not (= :void (:k (chk/unq ret))) (value-g ret))
-        all (ops-of ops)
+        all (evaluated-ops-of ops)
         _ (nbit-uses! (#'census/walk op))
         refs (into {} (for [o all :when (and (= 'place.ref (op-nm o)) (seq (op-args o)))] [(first (op-res o)) (first (op-args o))]))
         ;; a va_list loaded only for va_start or va_end is written there, not read (queue 803: Go's declared and not used)

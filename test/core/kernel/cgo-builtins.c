@@ -77,6 +77,31 @@ static int masks(int k) {
   return hi == 0x1fffffff && sizeof(long) == 8 && lo == 0;
 }
 
+/* objects only sizeof names (not read: Go's declared and not used); a definition of no prototype (older), its arguments promoted
+   and no more */
+struct W { int a[3]; };
+static int sized(int k) {
+  unsigned long long i;
+  struct W w;
+  if (sizeof(i) != sizeof(char) * 8 || k > 8)
+    return 0;
+  return sizeof(i) + sizeof(w.a) + k;
+}
+/* a conditional that is a statement: nothing reads its value */
+static int tally;
+static void pick(int k) {
+  k == 2 ? 0 : (tally += k, ++tally);
+  k ? (tally = tally * 2) : tally++;
+}
+static int older(t, a, c, f)
+  unsigned long long t;
+  int a;
+  signed char c;
+  float f;
+{
+  return (a < 0) + (c < 0) * 2 + (t > 5) * 4 + (f == 0.1f) * 8;
+}
+
 int later(int v) { return v * 2 + shared; }
 
 int main(void) {
@@ -85,6 +110,9 @@ int main(void) {
   printf("%d %d\n", classes(3, 'c', 2.5, 1.5f, "p", s), quiet(2.0, 1.5f, nan));
   printf("%d %d %s %d\n", wide(1.5L, nan), wide(2.0L, 0), named(), declared());
   printf("%d %d\n", masks(3), masks(9));
+  unsigned u = 4294967295u, b = 200;
+  pick(2), pick(5), pick(0);
+  printf("%d %d %d\n", sized(3), older(7ull, u, b, 0.1f), tally);
   printf("%d %d %d\n", plain_extern(), shared, itself(9));
   return 0;
 }
