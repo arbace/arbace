@@ -374,16 +374,17 @@ rejection (850's fix round).
   1.12 times their own tokens (std/tests/seq-compare.rs). rustc's compiler sources (the corpus rustc-1.99.1-compiler,
   2,184 files under usr/src/rustc, scanned in 850's review and again in its fix round, the same) re-parse at most 3,700
   tokens (rustc_mir_build/src/thir/print.rs) and at most 0.96 times their own (rustc_feature/src/accepted.rs), 0 errors.
-- **The 4× term's two edges** (850's review, M2; the user's decision 80 pending, the code left at 4×):
+- **The 4× term's two edges** (850's review, M2; decision 80, the user, 2026-12-20: the budget stays at 4×, both edges
+  documented):
   - a file mostly inside 5 or more nested paren or bracket macros is refused however shallow: a 268 KB data table,
     `vec![` nested 5 deep around 40,000 elements (80,030 tokens), is refused past its budget of 320,120 tokens, which
     the base read in 15.2 s at 3.73 GB (4 levels read in 11.1 s at 3.03 GB);
   - the budget scales with the file, so a large file admits about its own memory again in nesting: 8,800 small
     functions (about 150,000 tokens) read at 2.68 GB, a 540-deep `m!(` alone is refused under the floor, and the two
     together are admitted under 4× and read at 5.34 GB.
-  - The alternatives, for decision 80: 8× (up to 8 levels spanning the file, more memory admitted), or an absolute cap,
-    `min(max(100000, 4N), 1000000)` tokens (the admitted memory a few GB whatever the file's size; the real maximum,
-    29,437, far inside it).
+  - The alternatives decision 80 did not take: 8× (up to 8 levels spanning the file, more memory admitted), or an
+    absolute cap, `min(max(100000, 4N), 1000000)` tokens (the admitted memory a few GB whatever the file's size; the
+    real maximum, 29,437, far inside it).
 - **The cost at the edge:** `m!(` nested 220 deep reads in 2.7 s and 1.1 GB peak RSS, everything printed. The 2,000-deep
   and 9,990-deep files are refused in about a second, stage 0's start included (the dump verb's whole process, wall
   time: `m!(` 2,000 deep 1.00 s at 0.78 GB peak RSS, and five functions each of `m!(` 200 deep 0.96 s at 0.80 GB, in
