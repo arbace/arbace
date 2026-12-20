@@ -245,6 +245,8 @@ rest as a `let` inside the first: `(let [(c/var ^int a 1)] (c/directive "#define
 inside one declaration or statement with no place for it there (between two declarators, parameters, enumerators or operands, before the
 body of an `if`, of a loop or of a label that has no braces), that declaration or statement is its text, kind `directive`, as small as it can
 be: the statement, not its block. What an `#include` brought in has no form: the line stands for it, at the top, in a class and in a body.
+A declaration that ends in an included file (`int c =`, then the line) has no form either: its tokens in the file are `unplaced`, the line
+among them. A line inside a comment or a raw string is no directive.
 
 A kept text has the conditionals inside it as the source has them when each `#if` there has its `#endif`. One that holds one without the
 other (an `asm` with `#endif` before its `;`) would leave the print unbalanced: it is cut, counted as `conditional-cut`, and is then not the

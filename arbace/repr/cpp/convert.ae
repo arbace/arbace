@@ -131,6 +131,13 @@
   (let [of (fn [l] (when-let [f (or (:file (:expansionLoc l)) (:file l))] (not= f *main*))) r (:range n)]
     (boolean (and (of (:begin r)) (of (:end r))))))
 
+(defn- half-file?
+  "True for a node that begins in the main file and ends in another, or the reverse (`int c =`, then an #include of `0`): its tokens in the main
+  file are a text."
+  [n]
+  (let [f (fn [l] (or (:file (:expansionLoc l)) (:file l))) r (:range n) b (f (:begin r)) e (f (:end r))]
+    (boolean (and b e (not= b e) (or (= b *main*) (= e *main*))))))
+
 (declare lead-begin tok-at tok-off)
 (defn macro-extent
   "A macro node's text in the main file: from its first token's expansion to its last's, an invocation's argument
@@ -284,18 +291,18 @@
              :else (semi-end e true))]))
 
 (defn- directive-in-words?
-  "True when a piece of the source that stands in the forms `x` as a string or a name, or as an attribute's argument (its text is trimmed and
-  written on the attribute's line), not as a kept text, has a directive's line in it."
+  "True when a piece of the source that stands in the forms `x` as a name, an asm label or an attribute's argument (its text is trimmed and
+  written on the attribute's line), not as a kept text, has a directive's line in it. A string literal's lines are its own."
   [x]
   (let [line? (fn [s] (boolean (re-find #"(?m)^[ \t]*(?:#|%:)" (str s))))
         in-meta (fn [x] (boolean (some (fn [[k v]]
                                          (and (not= k :cpp/macro)
                                               (or (directive-in-words? v)
+                                                  (and (= k :c/asm-label) (line? v))
                                                   (and (contains? #{:cpp/attrs :c/gnu-attrs} k)
                                                        (some #(and (seq? %) (= 'cpp/text (first %)) (line? (second %))) (tree-seq coll? seq v))))))
                                        (meta x))))]
-    (cond (string? x) (and (str/includes? x "\n") (line? x))
-          (symbol? x) (or (and (str/includes? (str x) "\n") (line? x)) (in-meta x))
+    (cond (symbol? x) (or (and (str/includes? (str x) "\n") (line? x)) (in-meta x))
           (and (seq? x) (contains? #{'cpp/text 'c/directive 'c/pragma 'c/include} (first x))) false
           (coll? x) (or (boolean (some directive-in-words? x)) (in-meta x))
           :else false)))
@@ -1244,7 +1251,7 @@
           (let [[l r] (kids n) op ^String (:opcode n)]
             (mk 'set! (ex l) (or (binops (subs op 0 (dec (count op)))) (gap :operator op)) (ex r)))
           "ConditionalOperator" (let [[c a b] (kids n)] (mk '? (ex c) (ex a) (ex b)))
-          "ArraySubscriptExpr" (let [[a & is] (kids n)] (apply mk 'aget (ex a) (map ex is))) ; C++23's s[5, 2] has several
+          "ArraySubscriptExpr" (let [[a i & is] (kids n) a (ex a)] (if (and i (nil? is)) (mk 'aget a (ex i)) (apply mk 'aget a (mapv ex (when i (cons i is)))))) ; C++23's s[5, 2] has several
           "CStyleCastExpr" (if (when-let [[b e] (and (not (macro-node? n)) (rng n))]
                                  (re-find #"^\(\s*(?:enum|struct|union|class)\b[^()]*\{" (text-at b e)))
                              ;; (cpp-read, 2026-11-22: a cast whose type-id defines a class or enumeration, an error ([dcl.type.general]/3)
@@ -1619,6 +1626,7 @@
   (let [[b e] (when (seq *directives*) (extent n))
         ks (remove other-file? (kids n))
         _ (when (and (:native? *toks*) (seq ks) (not (macro-node? n)) (= "}" (tk (dec (long (decl-end n))))))
+            (when (some half-file? ks) (gap :directive "a statement that an #include ends"))
             (loop [ks (seq ks) pos (inc (long (tok-off (decl-begin n))))]
               (let [x (first ks) [xb xe] (when ks (full-extent (if (= "DeclStmt" (kind x)) (specs-from x true) (lead-node x))))]
                 (when (or (nil? ks) xb)
@@ -2935,7 +2943,7 @@
   "A declaration context's items: [[begin end form] ...] (an item's extent its node's; a node whose text overlaps
   the one before it and either is a text form joins it: the two written as one text)."
   [ns ctx]
-  (let [ns (remove #(or (implicit? %) (contains? % :TemplateInstantiationPattern) (#{"TemplateArgument" "BindingDecl"} (kind %)) (.endsWith ^String (str (kind %)) "Attr")) ns)
+  (let [ns (remove #(or (implicit? %) (and (:native? *toks*) (half-file? %)) (contains? % :TemplateInstantiationPattern) (#{"TemplateArgument" "BindingDecl"} (kind %)) (.endsWith ^String (str (kind %)) "Attr")) ns)
         raw (for [n ns
                   :let [t0 (some-> *texts* deref) fs (vec (decl-forms n ctx)) t1 (some-> *texts* deref)]
                   :when (seq fs)]
@@ -3039,9 +3047,37 @@
 ;; ---------------------------------------------------------------------------------------------
 ;; The main file's directives
 
+(defn- raw-end
+  "The end of the raw string whose opening quote is at `i` in `s` (`R\"x(...)x\"`, with its encoding prefix), or nil where none opens there."
+  [^String s ^long i]
+  (when (and (pos? i) (= \R (.charAt s (dec i))))
+    (let [p (loop [p (dec i)] (if (and (pos? p) (or (Character/isLetterOrDigit (.charAt s (dec p))) (= \_ (.charAt s (dec p))))) (recur (dec p)) p))]
+      (when (contains? #{"R" "LR" "uR" "UR" "u8R"} (subs s (int p) (int i)))
+        (let [o (.indexOf s "(" (int i))]
+          (when (and (pos? o) (<= (- o i) 17) (not (re-find #"[\s\\)\"]" (subs s (int (inc i)) (int o)))))
+            (let [d (str ")" (subs s (int (inc i)) (int o)) "\"") e (.indexOf s d (int o))]
+              (when-not (neg? e) (+ (long e) (count d))))))))))
+
+(defn- literal-end
+  "The end of the string or character literal that opens at `i` in `s`, at the line's end when nothing closes it there; nil for a quote that
+  opens none (`1'000`)."
+  [^String s ^long i]
+  (let [q (.charAt s i) n (.length s)]
+    (or (when (= q \") (raw-end s i))
+        (when-not (and (= q \') (pos? i) (Character/isLetterOrDigit (.charAt s (dec i)))
+                       ;; a digit separator: the word before begins with a digit
+                       (let [p (loop [p (dec i)] (if (and (pos? p) (or (Character/isLetterOrDigit (.charAt s (dec p))) (contains? #{\_ \'} (.charAt s (dec p))))) (recur (dec p)) p))]
+                         (Character/isDigit (.charAt s (int p)))))
+          (loop [j (inc i)]
+            (cond (>= j n) n
+                  (= \newline (.charAt s j)) j
+                  (= \\ (.charAt s j)) (recur (+ j 2))
+                  (= q (.charAt s j)) (inc j)
+                  :else (recur (inc j))))))))
+
 (defn directive-lines
   "The main file's directive lines: [{:off :end :text :depth}], `depth` the conditional nesting it stands at
-  (0: outside every #if group)."
+  (0: outside every #if group). A line inside a comment or a raw string is none."
   [^String s]
   (let [n (.length s)]
     (loop [i 0 bol true comment false depth 0 out []]
@@ -3059,6 +3095,7 @@
             (and bol (or (= c \space) (= c \tab) (= c \return) (= c \formfeed))) (recur (inc i) true false depth out)
             (and bol (or (= c \#) (and (= c \%) (< (inc i) n) (= \: (.charAt s (inc i))))))
             (let [e (loop [j i] (cond (>= j n) j
+                                      (and (= \" (.charAt s j)) (raw-end s j)) (recur (long (raw-end s j)))
                                       (and (= \\ (.charAt s j)) (< (inc j) n) (= \newline (.charAt s (inc j)))) (recur (+ j 2))
                                       (and (= \\ (.charAt s j)) (< (+ j 2) n) (= \return (.charAt s (inc j))) (= \newline (.charAt s (+ j 2)))) (recur (+ j 3))
                                       (= \newline (.charAt s j)) j :else (recur (inc j))))
@@ -3067,6 +3104,7 @@
                   d0 (if (#{"endif" "else" "elif" "elifdef" "elifndef"} verb) (dec depth) depth)
                   d1 (case verb ("if" "ifdef" "ifndef") (inc depth) "endif" (dec depth) depth)]
               (recur e false false d1 (conj out {:off i :end e :text t :verb verb :depth (max 0 d0)})))
+            (or (= c \") (= c \')) (recur (long (or (literal-end s i) (inc i))) false false depth out)
             :else (recur (inc i) false false depth out)))))))
 
 (defn- directive-form [d]
@@ -3095,7 +3133,9 @@
                        (let [e (.indexOf s "*/" (int (+ i 2))) e (if (neg? e) (.length s) (+ e 2))] (.add v [i e]) (recur e))
                        (and (= c \/) (< (inc i) (.length s)) (= \/ (.charAt s (inc i))))
                        (let [e (.indexOf s "\n" (int i)) e (if (neg? e) (.length s) e)] (.add v [i e]) (recur e))
-                       (= c \") (let [e (loop [j (inc i)] (cond (>= j (.length s)) j (= \\ (.charAt s j)) (recur (+ j 2)) (#{\" \newline} (.charAt s j)) (inc j) :else (recur (inc j))))]
+                       (= c \") (let [r (raw-end s i)
+                                      e (or r (loop [j (inc i)] (cond (>= j (.length s)) j (= \\ (.charAt s j)) (recur (+ j 2)) (#{\" \newline} (.charAt s j)) (inc j) :else (recur (inc j)))))]
+                                  (when r (.add v [i r])) ; a line in a raw string is none
                                   (recur (long e)))
                        :else (recur (inc i))))))
                v)
