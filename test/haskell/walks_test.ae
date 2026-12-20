@@ -4,13 +4,16 @@
   The walks are called on trees and forms made here, 12,000 levels deep, past the evaluator's 10,000 nested calls at one
   call a level: deeper than the parser gives under any bound it holds, so that each red zone removed fails here by name
   (the 2,000 control, through the real tool, needs few of them). Each result's nesting or text is checked, not only that
-  it came. The negative control: a walk of the same depth without a red zone overflows.
+  it came. Three cases hold the red zone itself (queue 859's review, F3): an exception thrown under many of them is the one
+  thrown under few (its class, message and data), and a red zone entered at any depth leaves its body 2,800 nested calls.
+  The negative control: a walk of the same depth without a red zone overflows.
   Prints \"repr-haskell walks: N cases, M controls, F failing\"; exits 1 on a failure."
   (:require [arbace.repr.haskell.convert :as cv]
             [arbace.repr.haskell.full :as fl]
             [arbace.repr.haskell.haddock :as hk]
             [arbace.repr.haskell.native :as nv]
             [arbace.repr.haskell.print :as pr]
+            [arbace.repr.haskell.stack :as stk]
             [arbace.repr.haskell.write :as wr]
             [arbace.string :as str]))
 
@@ -39,12 +42,29 @@
                     d)]
     (str/replace (:text (pr/print-module forms :braces)) #"\s+" "")))
 
+(defn- thrown "What f throws: [class message data]" [f] (try (f) :nothing (catch Throwable e [(class e) (.getMessage e) (ex-data e)])))
+(defn- same-thrown?
+  "(g n), a walk of n levels around a node it rejects, throws the same at 12,000 levels as at 3: an ex-info naming it"
+  [g what]
+  (let [a (thrown #(g 3)) b (thrown #(g deep))]
+    (or (and (= a b) (= arbace.lang.ExceptionInfo (first a)) (str/includes? (second a) what)) [a b])))
+
+(defn- plain "n nested evaluated calls, no red zone" [n] (if (pos? (long n)) (inc (long (plain (dec (long n))))) 0))
+(defn- enter "A red zone entered n calls deep, its body 2,800 more" [n]
+  (if (pos? (long n)) (long (enter (dec (long n)))) (stk/ensure-sufficient-stack (plain 2800))))
+
 (def ^:private cases
   "[WALK (fn [] true when the walk's result is right)]"
   [["native remap-tree (mode :full of a module with a LINE pragma)"
     #(let [t (@#'nv/remap-tree (nest (fn [x] (list 'L [1 1 1 2] (list 'HsPar nil x))) '(HsHole nil) (quot deep 2)) "M.hs"
                                (fn [f l1 c1 l2 c2] [(inc l1) c1 (inc l2) c2]))]
        (= [(quot deep 2) '(HsHole nil)] (levels (fn [x] (and (= 'L (first x)) (= [2 1 2 2] (nth x 1)))) (fn [x] (nth (nth x 2) 2)) t)))]
+   ["an exception under the converter's red zones"
+    #(same-thrown? (fn [n] (cv/expr (nest (fn [x] (list 'HsPar nil x)) '(HsBogus 1) n) :top)) "an expression: (HsBogus 1)")]
+   ["an exception under the printer's red zones"
+    #(same-thrown? (fn [n] (printed (list 'hs/= 'x (nest paren {:a 1} n)))) "not an expression: {:a 1}")]
+   ["a red zone's headroom, entered 5,000 to 9,500 calls"
+    #(every? (fn [n] (= 2800 (enter n))) (range 5000 9501 250))]
    ["haddock hdk-type and hdk-seq's run"
     #(let [h (@#'hk/hdk-type (nest (fn [b] (list 'L nil (list 'HsForAllTy nil '(HsForAllInvis nil []) b))) '(L nil (HsWildCardTy nil)) deep))
            t ((nth h 1) (@#'hk/make-st []) @#'hk/range0)]
