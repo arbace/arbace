@@ -63,7 +63,8 @@
 ;; raise-throw: a struct's zero return spelled (zero S), which repr/go's printer refuses (raise-fn's guard must leave that
 ;; function machine by name, the rest raised). Queue 863's, each at its rule: init-designator, literal-room (cgo-inits.c),
 ;; opaque-store (cgo-agg-whole.c), overflow-narrow (cgo-overflow.c), vec-lane (cgo-vectors.c), block-static
-;; (cgo-block-statics.c), do-continue, step-parallel (cgo-loops.c), reserved-head (cgo-names.c, the guard's).
+;; (cgo-block-statics.c), do-continue, step-parallel (cgo-loops.c), classify-float, block-extern (cgo-builtins.c),
+;; reserved-head (cgo-names.c, the guard's).
 (def ^:private fault (System/getenv "CGO_FAULT"))
 (defn- fault? [nm] (= fault nm))
 
@@ -1005,6 +1006,7 @@
                 :else f)
         v (cond (instance? Character v) (long (int (.charValue ^Character v)))
                 (number? v) v
+                (boolean? v) (if v 1 0)
                 :else (machine! "a literal " (pr-str (:c.form a))))]
     (cond
       (wide-g? g) (wide-const g v (cs/undatum (:ld (:c.res a))))
@@ -1429,6 +1431,34 @@
            {:e e :g :bool :memw? true :call? false :reads #{(:e x) (:e n)}
             :s (-> (vec (:s x)) (into ps) (into (:s n)) (into (when-not pred? [(mem-write rg nil pe (:e n))])))})))
 
+(defn- classify-value
+  "__builtin_classify_type's constant (queue 863), by its operand's type as the builder gives it; the operand is not evaluated
+  (a Go variable read by it alone given to _: Go refuses one unused). Fault (test/core/kernel/cgo-builtins.c): classify-float,
+  a floating operand is a pointer's class."
+  [v]
+  (let [k (if (:ct v) (:k (ctype (:ct v))) (cond (:void v) :void (= :bool (:g v)) :int (int-g? (:g v)) :int (float-g? (:g v)) :double
+                                                 :else (machine! "__builtin_classify_type of no type")))
+        c (case k :void 0 :bool 4 (:char :schar :uchar :short :ushort :int :uint :long :ulong :llong :ullong :int128 :uint128) 1
+                :bitint 18 (:ptr :array) 5 (:float :double :ldouble :float32 :float64) (if (fault? "classify-float") 5 8) :complex 9 :struct 12 :union 13 :fn 10 -1)]
+    (assoc (lit-val c 'int32) :s (if (or (effects? v) (:mem? v) (go-const? v) (nil? (:e v)) (some #{::no-static} (tree-seq coll? seq (:e v)))) [] [(list 'set! '_ (:e v))]))))
+
+(def ^:private quiet-compares
+  '{"__builtin_isgreater" > "__builtin_isgreaterequal" >= "__builtin_isless" < "__builtin_islessequal" <= "__builtin_islessgreater" <>})
+
+(defn- quiet-compare
+  "__builtin_isgreater and its kin (queue 863): both operands evaluated once, at their usual type, false when one is a NaN
+  (Go's comparisons of floats; crt's of a wide format after both compare equal to themselves, as the builder does)."
+  [h vs]
+  (let [gs (map :g vs)
+        ot (or (first (filter wide-g? gs)) (if (some #{'float64} gs) 'float64 (if (some #{'float32} gs) 'float32 (machine! "a quiet comparison of no float"))))
+        xs (mapv (fn [v] (let [v (conv v ot)] (if (go-const? v) v (bind v)))) vs)
+        [x y] (map :e xs) w (when (wide-g? ot) (wt-of ot))
+        c (fn [o] (if w (list '.CmpOp w (wide-cmp o) x y) (list o x y)))
+        e (if (= h '<>) (list 'or (c '<) (c '>)) (c h))]
+    (merge (merge-flags vs)
+           {:e (if w (list 'and (list '.CmpOp w "eq" x x) (list 'and (list '.CmpOp w "eq" y y) e)) e) :g :bool :call? false
+            :reads (set (filter symbol? [x y])) :s (vec (mapcat :s xs))})))
+
 (defn- prefetch-value
   "__builtin_prefetch (queue 863): no memory is fetched, its operands evaluated (the builder's nop after their effects)."
   [vs]
@@ -1459,6 +1489,8 @@
       (cond (= 'crt/Wide g) (wide-const g Double/NaN nil) (wide-g? g) (machine! nm " of a wide type") :else (lit-val Double/NaN g))
       (= nm "__builtin_constant_p") (lit-val 0 'int32)
       (= nm "__builtin_prefetch") (prefetch-value vs)
+      (= nm "__builtin_classify_type") (classify-value (first vs))
+      (contains? quiet-compares nm) (quiet-compare (quiet-compares nm) vs)
       (re-matches #"__builtin_[su]?(add|sub|mul)l*_overflow(_p)?" nm) (overflow-value nm vs)
       (#{"__builtin_shuffle" "__builtin_shufflevector"} nm) (vec-shuffle nm vs ct)
       ;; the frame's queries as the builder lowers them (queue 822, CR4b-Q18 (a)): a return address is ci's constant 0 (its
@@ -1684,7 +1716,14 @@
                     (let [e (:entry (:c.res a)) nm (:name e)]
                       (cond
                         (= :fn (:kind e)) {:fn nm}
-                        (not (:file-scope e)) (machine! "a block-scope static or extern")
+                        ;; the function's name, the program's string (queue 863)
+                        (and (nil? e) (= '__func__ (unmeta (cs/undatum (:c.form a)))))
+                        (let [units (mapv #(bit-and 255 (long %)) (.getBytes ^String (:fname @*f*) "UTF-8"))]
+                          (if-let [i (get (:strings *ctx*) [1 (build/hex-of (build/units->bytes units 1))])]
+                            {:string i :str [units 1]}
+                            (machine! "__func__ of no string")))
+                        ;; a block's extern names the file's object
+                        (not (or (:file-scope e) (and (= :e (:linkage e)) (contains? (:statics *ctx*) nm)))) (machine! "a block-scope static or extern")
                         (contains? (:gvars *ctx*) nm) (let [{:keys [sym t]} (get (:gvars *ctx*) nm)]
                                                         (swap! *f* update :statics conj nm)
                                                         (if (= :array (:k (chk/unq t)))
@@ -1708,7 +1747,8 @@
                    (cond
                      (:string p) {:e (list 'aget 'G (:string p)) :g 'int64 :s [] :str (:str p)}
                      (:fn p) (fn-addr p)
-                     (= :mem (:place p)) (assoc (:addr p) :g 'int64)
+                     ;; the pointer's type its own: the address's is the enclosing object's (p->carr[0] with no type in the unit)
+                     (= :mem (:place p)) (assoc (:addr p) :g 'int64 :ct (or ct (when-let [e (:of (chk/unq (:ct p)))] {:k :ptr :to e})))
                      (:no-static p) {:e (list ::no-static) :g 'int64 :s [] :str (:str p)}
                      (#{:garr :gelem :gv} (:place p)) {:arrplace p}
                      :else (machine! "an array or a function decayed")))
@@ -2150,7 +2190,7 @@
 (defn- frame-place [off t]
   {:place :mem :addr {:e (frame-addr off) :g 'int64 :s [] :reads #{'base}} :ct t :g (place-g t)})
 
-(declare declare-go-local frame-only? crt-static-place)
+(declare declare-go-local frame-only? crt-static-place block-extern)
 
 (defn- frame-init
   "An object at place p in crt's memory initialized from a list or a string literal (the C frame's, a compound literal's): its
@@ -2226,15 +2266,15 @@
   [op init]
   (let [a (attrs op) pv (first (op-res op))
         ct (:c.type a)
-        static? (:static (:m (:c.res a)))
-        off (when-not static? (get (:frame @*f*) pv))
+        static? (:static (:m (:c.res a))) extern? (:extern (:m (:c.res a)))
+        off (when-not (or static? extern?) (get (:frame @*f*) pv))
         why (when static?
               (cond (not= :ok (get (:fates @*f*) pv)) "an address-taken local"
                     (frame-only? ct) "a block-scope static of no Go value"
                     (and init (not (go-init? init ct))) "a block-scope static of no constant initializer"))]
     (cond
-      why
-      (let [p (crt-static-place op why)]
+      (or why extern?)
+      (let [p (if extern? (block-extern op) (crt-static-place op why))]
         (swap! *f* update :vars assoc pv p)
         (when-let [nm (:name (:c.res a))] (swap! *f* assoc-in [:cenv nm] p))
         [])
@@ -2247,6 +2287,16 @@
               (:g p) (let [v (rounded (conv init (:g p))) [s [e]] (seqv [v])] (conj (vec s) (place-write p e)))
               :else (machine! "a frame aggregate initialized from a value")))
       :else (declare-go-local op init))))
+
+(defn- block-extern
+  "A block's extern declaration of an object (queue 863's find: the raiser gave it a Go variable of its own, zero): the file's
+  object in crt's memory (no Go variable: gvar-candidates leaves the names out). Fault (test/core/kernel/cgo-builtins.c):
+  block-extern, the static beside it."
+  [op]
+  (let [a (attrs op) ct (:c.type a) nm (:name (:c.res a))
+        idx (or (get (:statics *ctx*) nm) (machine! "a static with no index: " nm))]
+    (when (contains? (:tls *ctx*) idx) (machine! "a thread-local object"))
+    {:place :mem :addr {:e (list 'aget 'G (if (fault? "block-extern") (dec (long idx)) idx)) :g 'int64 :s []} :ct ct :g (place-g ct)}))
 
 (defn- crt-static-place
   "A block-scope static no Go variable holds (its address taken, an array of it decayed, a type of no Go value, an initializer
@@ -2527,7 +2577,8 @@
       cf.label (if (contains? (:goto-targets @*f*) (label-of op))
                  (do (swap! *f* assoc :label-seen true) [(list 'label (label-kw (label-of op)))])
                  [])
-      (unit.directive type.tag type.layout) []
+      ;; a block's declaration of a function or of another unit's object (unit.declare) emits nothing
+      (unit.directive unit.declare type.tag type.layout) []
       ;; a block's typedef names a type (queue 863); a variably modified one's sizes are evaluated where it stands (6.7.9p3)
       type.typedef (if (vm-type? (get-in (:c.sub a) [[1] :t])) (machine! "a block's typedef of a variable type") [])
       ;; what cstruct leaves as C's form (§11.2's core.form): __label__'s declaration emits nothing (queue 863, CR4b-Q28 (a)),
@@ -2578,7 +2629,9 @@
           (= nm 'place.local)
           (let [init-op (first (filter #(and (= 'place.init (op-nm %)) (= r (first (op-args %)))) (subvec ops (inc i))))]
             (if init-op
-              (swap! *f* update :pending-decl assoc r op)
+              (do (swap! *f* update :pending-decl assoc r op)
+                  ;; an object its own initializer names (struct s x = {&x}): its place in the C frame
+                  (when-let [off (get (:frame @*f*) r)] (swap! *f* update :vars assoc r (frame-place off (:c.type (attrs op))))))
               (doseq [s (declare-local op nil)] (.add out s))))
           (= nm 'place.init)
           (let [[p] (op-args op)
@@ -2665,13 +2718,14 @@
         locs (if fr (builder-locs objs (:locals fr)) {})
         fates (:fates @*f*)
         in-frame (for [[pv e t] objs
-                       :when (not (:static (:m e)))
+                       :when (not (or (:static (:m e)) (:extern (:m e))))
                        :when (or (not= :ok (get fates pv)) (frame-only? t))]
                    [pv t])
         offs (into {} (for [[pv t] in-frame
                             :let [l (get locs pv)]]
-                        (do (when-not (and (= :mem (:loc l)) (not (:align-up l)))
-                              (machine! "an object of the C frame the builder does not place"))
+                        (do (when (:vla (chk/unq t)) (machine! "a VLA whose address leaves it (its room below the C frame)"))
+                            (when (:align-up l) (machine! "an object aligned past the C frame's alignment"))
+                            (when-not (= :mem (:loc l)) (machine! "an object of the C frame the builder does not place"))
                             [pv (:off l)])))]
     (swap! *f* assoc :fsize (or fs (:frame fr))
            ;; a block-scope static's index in the linked program, for one no Go variable can hold (crt-static-place)
@@ -3243,6 +3297,8 @@
   [unit own]
   (let [tops (filter #(and (k/op? %) (= 'unit.tu (op-nm %))) (:forms unit))
         all (vec (for [t tops [o] (#'census/walk t) :when (#{'unit.defn 'unit.var} (op-nm o))] o))
+        ;; an object a block declares extern: its references there are the block's name, its address in crt (block-extern)
+        externs (set (for [o all [x] (#'census/walk o) :let [e (:c.res (attrs x))] :when (and (= 'place.local (op-nm x)) (:extern (:m e)))] (:name e)))
         escapes (set (for [o all :let [ws (evaluated-walk o) us (#'census/uses ws)]
                            [x nm] (file-obj-refs o)
                            :when (not= :ok (#'census/place-fate us (first (op-res x))))]
@@ -3250,7 +3306,7 @@
         vars (group-by #(get-in (attrs %) [:c.sub [1] :name]) (filter #(= 'unit.var (op-nm %)) all))]
     (into {}
           (for [[nm vs] vars
-                :when (and (own nm) (not (escapes nm))
+                :when (and (own nm) (not (escapes nm)) (not (externs nm))
                            (not (some (fn [x] (some (fn [[o]] (#{'flat.addr 'flat.decay 'flat.string} (op-nm o))) (#'census/walk x))) vs)))
                 :let [withi (filter #(seq (regions %)) vs)
                       v (or (first withi) (first vs))
