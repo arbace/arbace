@@ -611,7 +611,7 @@
   (require 'reap.main)
   (let [reap-classify (resolve 'reap.main/classify)
         div (run/read-classes "test/c/divergences.edn")
-        aot (into (vec (run/read-classes "test/c/divergences-aot.edn")) (remove #(= :speed (:id %)) div))]
+        aot (into (vec (run/read-classes "test/c/divergences-aot.edn")) (remove #(#{:speed :speed-benchmarks} (:id %)) div))]
     (is (empty? (run/class-problems "test/c/divergences-dg.edn" (read-string (slurp "test/c/divergences-dg.edn")) #{:id :title :kind :why :decided :match})))
     (doseq [[recf cs] [["test/c/check-linux-amd64.edn" div] ["test/c/check-aot-linux-amd64.edn" aot]]
             [id r reason :as row] (read-string (slurp recf))
@@ -667,6 +667,22 @@
     (spit (java.io.File. d "run.tsv") (apply str (for [[id _ st] progs] (str id "\t" st "\t" sum "\t0\t\n"))))
     (spit (java.io.File. d "subset") "ids.txt\n")))
 
+(defn- sha256
+  "FILE's SHA-256 (its bytes), hex."
+  [^String file]
+  (let [d (.digest (java.security.MessageDigest/getInstance "SHA-256") (java.nio.file.Files/readAllBytes (.toPath (java.io.File. file))))]
+    (apply str (map #(format "%02x" (bit-and 0xff (long %))) d))))
+
+(def ^:private tracked-records ["test/c/check-linux-amd64.edn" "test/c/check-aot-linux-amd64.edn"])
+
+(defn- scratch-records
+  "852's review R4: the two committed records copied into WORK/records, the directory the judges read and write under
+  CI_RECORD_DIR (arbace.c.run/record-file): its path."
+  [^java.io.File work]
+  (let [d (doto (java.io.File. work "records") (.mkdirs))]
+    (doseq [f tracked-records] (spit (java.io.File. d (.getName (java.io.File. ^String f))) (slurp f)))
+    (.getPath d)))
+
 (deftest speed-benchmarks-take-timeouts-only
   (let [div (run/read-classes "test/c/divergences.edn")]
     (is (= :speed-benchmarks (run/classify div ["compcert/chomp.c" :fail "differ status timeout (gcc 0)"])))
@@ -692,6 +708,26 @@
         (is (= 1 st) out)
         (is (re-find #"compcert +1 programs: fail 1" out) out)
         (is (str/includes? out "FAIL compcert/fib.c") out))
+      ;; 852's review R1 (main's ruling, CR2: the five's timeouts n/a at eval only): a compiled almabench.c that hangs fails
+      ;; the AOT judge, its AOT record's row planted as a failing --record would write it (in a scratch copy, CI_RECORD_DIR);
+      ;; with :speed-benchmarks at AOT (090e02aa4) the hang passed as n/a, rc 0
+      (doseq [f (reverse (file-seq work))] (.delete ^java.io.File f))
+      (made-up-corpus work "compcert" [["compcert/almabench.c" "almabench.c" "timeout"]])
+      (let [hashes (mapv sha256 tracked-records)
+            rdir (scratch-records work)
+            aotf (java.io.File. rdir "check-aot-linux-amd64.edn")
+            row "[\"compcert/almabench.c\" :pass \"\"]"
+            planted (str/replace (slurp aotf) row "[\"compcert/almabench.c\" :fail \"differ status timeout (gcc 0)\"]")]
+        (is (str/includes? (slurp aotf) row))
+        (spit aotf planted)
+        (let [[st out] (judge-run work {"CI_AOT_WORK" (.getPath work) "CI_INTERP" (.getPath work) "CI_RECORD_DIR" rdir}
+                                  "bin/ci" "check" "--aot" "--judge" "--corpus" "compcert")]
+          (is (= 1 st) out)
+          (is (re-find #"compcert +1 programs: fail 1" out) out)
+          (is (str/includes? out "FAIL compcert/almabench.c\tdiffer status timeout (gcc 0)") out)
+          (is (not (str/includes? out "speed-benchmarks")) out))
+        (is (= planted (slurp aotf)))
+        (is (= hashes (mapv sha256 tracked-records)) "the tracked records written"))
       (finally (doseq [f (reverse (file-seq work))] (.delete ^java.io.File f))))))
 
 ;; after-tag 176 (852's review F4): :ci-run-consolidation, whose :decided says all twelve pass and the class was removed, is
@@ -781,22 +817,6 @@
 ;; it a regression, every other refusal an improvement. 852's review F2: a read's refusal too (20000113-1.c, planted in both
 ;; records as :read-refused for the test, the records restored after), which 837's link rule took as an improvement: at AOT
 ;; (cf2g's judge) as at eval
-
-(defn- sha256
-  "FILE's SHA-256 (its bytes), hex."
-  [^String file]
-  (let [d (.digest (java.security.MessageDigest/getInstance "SHA-256") (java.nio.file.Files/readAllBytes (.toPath (java.io.File. file))))]
-    (apply str (map #(format "%02x" (bit-and 0xff (long %))) d))))
-
-(def ^:private tracked-records ["test/c/check-linux-amd64.edn" "test/c/check-aot-linux-amd64.edn"])
-
-(defn- scratch-records
-  "852's review R4: the two committed records copied into WORK/records, the directory the judges read and write under
-  CI_RECORD_DIR (arbace.c.run/record-file): its path."
-  [^java.io.File work]
-  (let [d (doto (java.io.File. work "records") (.mkdirs))]
-    (doseq [f tracked-records] (spit (java.io.File. d (.getName (java.io.File. ^String f))) (slurp f)))
-    (.getPath d)))
 
 (deftest stale-refusal-in-both-judges
   (let [root (System/getProperty "user.dir")
