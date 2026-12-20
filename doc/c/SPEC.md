@@ -530,6 +530,30 @@ constant expression) or `:c/alignas-type` (a type): `alignas(16) char buf[64]` i
 Whether a `c/var` is a definition, a tentative definition or a declaration, and its linkage, are C's
 rules over its storage class and scope (6.2.2, 6.9.2), derived.
 
+**Variably modified objects** (queue 838, after-tag 59). C23 6.7.7.3p2 (C11 6.7.6.2p2) is a constraint: an identifier
+of variably modified type has no linkage and block or function prototype scope, and an object of static or thread
+storage duration has no variable length array type. The checker refuses its breaches, each on its line with gcc 15.2's
+words (c-decl.cc):
+- grokdeclarator's `variably modified 'x' at file scope`: a file-scope object (`static`, `extern`, `_Thread_local`,
+  `thread_local` or none), a pointer to a VLA too, a file-scope `typedef`, a member of a structure or union defined at
+  file scope;
+- `object with variably modified type must have no linkage`: a block-scope `extern` one;
+- finish_decl's `storage size of 'x' isn't constant`: a block-scope `static` or thread-local object of variable size (a
+  VLA, an array of them, a structure with a VLA member: GNU's).
+
+A block-scope `static` pointer to a VLA, an automatic VLA and a parameter's VLA stay as they were. Before, the checker
+let these declarations through: the builder refused a static VLA ("size of an incomplete type"), and a pointer, a typedef
+or a member at file scope ran. test/c/judge/static-vla.c holds the refusals; static-vla-ok-run.c holds what the
+constraint allows, run. Two choices, built as recommended, **not ruled**:
+
+> **Q838-D1. A block-scope static's test.** (a) Its size is not constant (gcc's DECL_SIZE: a structure with a VLA member
+> too); built. (b) Its type is a VLA (the constraint's words, a GNU structure of variable size let through).
+> **Recommendation: (a)**: it is gcc's, and the builder could not lay such a static out anyway.
+
+> **Q838-D2. Beyond objects.** (a) A file-scope `typedef` and a file-scope structure's member of variably modified type
+> refused too, as gcc refuses them; built. (b) Objects alone (the item's words). **Recommendation: (a)**: the same
+> grokdeclarator test in gcc, one diagnostic family.
+
 ### 6.3 `c/declare`: functions
 
 ```

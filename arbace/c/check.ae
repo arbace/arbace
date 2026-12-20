@@ -205,7 +205,7 @@
 
 (defn- ldouble-size [] (long (or (cx :ldouble-size) 16)))
 
-(declare size-of align-of complete-record! vla? var-size?)
+(declare size-of align-of complete-record! vla? var-size? vm-type?)
 
 (defn- bitint-size [n] (cond (<= n 8) 1 (<= n 16) 2 (<= n 32) 4 (<= n 64) 8 :else (* 8 (quot (+ n 63) 64))))
 
@@ -1097,6 +1097,10 @@
                    _ (attr-args! mm)
                    t (vectorize (parse-type (:tag mm)) mm)
                    _ (binding [*line* (or (:line mm) *line*)] (decl-position-attrs! mm :member t))
+                   ;; queue 838: a member of a structure or union defined at file scope may not be variably modified
+                   ;; (grokdeclarator's FIELD context at file scope; in a block GNU's, CS106)
+                   _ (when (and (file-scope?) (vm-type? (unq t)))
+                       (binding [*line* (or (:line mm) *line*)] (err! (str "variably modified '" (ident m) "' at file scope"))))
                    bits (when (contains? mm :c/bits) (:v (binding [*line* (or (:line mm) *line*)] (exi (:c/bits mm)))))
                    as (attrs-of mm :c/attrs :c/after-attrs :c/decl-attrs)
                    al (some #(when (= "aligned" (first %)) (aligned-value (second %))) as)
@@ -2968,6 +2972,20 @@
       (when (some #(not (contains? gs %)) ls)
         (binding [*line* ln] (err! "jump into scope of identifier with variably modified type"))))))
 
+(defn- static-vla-check!
+  "Queue 838 (after-tag 59): C23 6.7.7.3p2's constraint (C11 6.7.6.2p2), as gcc's c-decl.cc diagnoses it. An object
+  declared at file scope may not be variably modified, a pointer to a VLA too (grokdeclarator: \"variably modified 'n' at
+  file scope\"); a block-scope `extern` one has linkage (\"object with variably modified type must have no linkage\"); a
+  block-scope `static` or thread-local one may not have a type of variable size (finish_decl: \"storage size of 'n' isn't
+  constant\"), a VLA, an array of them or a structure with one (GNU's), a pointer to one allowed."
+  [n t m]
+  (let [ut (unq t)]
+    (when-not (= :fn (:k ut))
+      (cond
+        (file-scope?) (when (vm-type? ut) (err! (str "variably modified '" n "' at file scope")))
+        (:extern m) (when (vm-type? ut) (err! "object with variably modified type must have no linkage"))
+        (or (:static m) (:thread_local m)) (when (var-size? ut) (err! (str "storage size of '" n "' isn't constant")))))))
+
 (defn- check-var
   "(c/var name init?)."
   [f]
@@ -3005,6 +3023,7 @@
             t (binding [*tag-context* (if cx? "underspecified object declaration" *tag-context*)]
                 (vectorize (parse-type (or (:tag m) 'int)) m))
             _ (when cx? (constexpr-object-check! t))
+            _ (static-vla-check! n t m)
             ;; the alignment specifiers' alignment (6.7.6; 0 none), kept in the entry's :m for the builder's layout (queue 173:
             ;; it laid every object out at its type's alignment)
             alv (when (contains? m :c/alignas) (:v (exi (:c/alignas m))))
@@ -3172,6 +3191,8 @@
       (when (and prev (= :typedef (:kind prev)) (not (type-eq (:t prev) t)))
         (err! (str "conflicting types for '" n "'"))))
     (ann! (str "d " n " n " (tstr t)))
+    ;; queue 838: a file-scope typedef of a variably modified type (grokdeclarator's, as for an object)
+    (when (and (file-scope?) (vm-type? (unq t))) (err! (str "variably modified '" n "' at file scope")))
     (note-vm-decl! t)
     (record! nm (declare! n {:kind :typedef :t t}))))
 
