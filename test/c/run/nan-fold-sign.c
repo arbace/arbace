@@ -46,6 +46,9 @@ static long double sl_zz = 0.0L / 0.0L, sl_nz = -0.0L / 0.0L;
    d2, quieted, its own sign, before real_arithmetic), long double as double; the inner 0 / 0 is real.cc's +NaN */
 static long double sl_nm = (0.0L / 0.0L) * -2.0L, sl_mn = -2.0L / (0.0L / 0.0L), sl_np = (0.0L / 0.0L) + -(0.0L / 0.0L),
                    sl_mp = -(0.0L / 0.0L) - (0.0L / 0.0L);
+/* its small round (F8): d2's own sign under a subtraction, not flipped by it (a fold that takes a - b as a + -b flips it) */
+static long double sl_sn = 1.0L - (0.0L / 0.0L), sl_sm = 1.0L - -(0.0L / 0.0L);
+static _Float128 sq_sn = 1.0f128 - (0.0f128 / 0.0f128);
 static double s_nm = (0.0 / 0.0) * -2.0, s_np = (0.0 / 0.0) + -(0.0 / 0.0);
 /* its F5: a compound literal at file scope is in_init (c-parser.cc's compound literal: global_bindings_p ()), folded; one
    in a function is not (below) */
@@ -77,6 +80,11 @@ main (void)
   lbits("static -2/(0L/0L)", sl_mn, 0xc000000000000000ULL, 0x7fff);
   lbits("static 0L/0L+-(0L/0L)", sl_np, 0xc000000000000000ULL, 0x7fff);
   lbits("static -(0L/0L)-0L/0L", sl_mp, 0xc000000000000000ULL, 0xffff);
+  lbits("static 1-(0L/0L)", sl_sn, 0xc000000000000000ULL, 0x7fff);
+  lbits("static 1--(0L/0L)", sl_sm, 0xc000000000000000ULL, 0xffff);
+  { unsigned long long w[2]; memcpy(w, &sq_sn, 16); /* binary128's quiet NaN, positive: its sign and top bits */
+    printf("%-22s %016llx\n", "static q 1-(0/0)", w[1]);
+    if (w[1] != 0x7fff800000000000ULL || w[0] != 0) { printf("FAIL static q 1-(0/0): want 7fff800000000000\n"); fails++; } }
   dbits("static (0/0)*-2", s_nm, 0x7ff8000000000000ULL);
   dbits("static 0/0+-(0/0)", s_np, 0x7ff8000000000000ULL);
   dbits("static (double){0/0}", *s_cl, 0x7ff8000000000000ULL);
