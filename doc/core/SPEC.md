@@ -2010,7 +2010,7 @@ each run ci's unless said:
 | `cgo-vectors.c` | 0 / 13 | 13 / 13 | `vec-lane` |
 | `cgo-block-statics.c` | 2 / 8 | 8 / 8 | `block-static` |
 | `cgo-names.c` | not raised | 8 / 8 | `reserved-head` (the guard's) |
-| `cgo-loops.c` | 2 / 8 | 8 / 8 | `do-continue`, `step-parallel` |
+| `cgo-loops.c` | 2 / 9 | 9 / 9 | `do-continue`, `step-parallel` |
 | `cgo-local-labels.c` | 1 / 4 | 3 / 4 (`outer` by name) | (a mutant below) |
 | `cgo-builtins.c` | 4 / 10, the run wrong | 10 / 10 | `classify-float`, `block-extern` |
 
