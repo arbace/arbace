@@ -2664,7 +2664,8 @@
 ;;   [:embed v]           an #embed among the elements
 ;; *iw* holds the caller's parts: :vtype (a value's type, nil when unknown), :ival (a designator's index), :refuse (an
 ;; element past an array's bound), :desig (the initializer holds a designator), :ulast (each union's last member), :top
-;; (an atom: the outermost array's highest index plus one), :untold-whole (a value of unknown type for an aggregate taken
+;; (an atom: the outermost array's highest index plus one), :flex (an atom, when asked for: the bytes the initializer gives the
+;; flexible array member, after-tag 264), :untold-whole (a value of unknown type for an aggregate taken
 ;; whole: the count's, high rather than low).
 
 (def ^:dynamic *iw* nil)
@@ -2726,7 +2727,7 @@
   [t v]
   (or (not (iw-agg? t)) (iw-complex? t) (iw-init? v) (and (iw-char-array? t) (iw-string? v))))
 
-(declare iw-fill iw-designated)
+(declare iw-fill iw-designated init-count)
 
 (defn- iw-list
   "The events of a braced list els into the object of type t at off: [events rest]. braced: the list is this object's own
@@ -2754,7 +2755,10 @@
                    (when-let [x (.get at k)] (.set ents (int x) [nil []]))
                    (.put at k (.size ents)))
                  (.add ents [k evs])))
-        seen! (fn [i] (when top (swap! (:top *iw*) max (inc (long i)))))
+        seen! (fn [i]
+                (when top (swap! (:top *iw*) max (inc (long i))))
+                (when-let [fx (and (not top) (= :array (:k t)) (nil? (:n t)) (:flex *iw*))]
+                  (swap! fx max (* (inc (long i)) (iw-size (:of t))))))
         out (fn [] (vec (mapcat second ents)))]
     (case (:k t)
       :array
@@ -2877,7 +2881,10 @@
   [t off els braced]
   (let [x (first els)
         t (unq t)
-        off (long off)]
+        off (long off)
+        s (when (iw-char-array? t) (if (and (iw-init? x) (= 2 (count x))) (second x) x))]
+    (when-let [fx (and s (nil? (:n t)) (iw-string? s) (:flex *iw*))]
+      (swap! fx max (* (long (or (init-count (:of t) s) 0)) (iw-size (:of t)))))
     (cond
       (and (iw-init? x) (= 2 (count x)) (iw-char-array? t) (iw-string? (second x))) [[[:string off t (second x)]] (rest els)]
       (iw-init? x)

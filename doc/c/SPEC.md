@@ -1495,7 +1495,8 @@ The SysV x86-64 psABI's, which gcc follows (cc's `abi.go` holds the same tables 
   bit, never straddling a unit's boundary for their type (a field that does not fit starts the next
   unit); `T : 0` ends the unit; an unnamed bit-field does not affect the struct's alignment; plain `int`
   bit-fields are signed. Measured: `struct { char a; int b : 3; char c; }` has size 4, `c` at 2.
-- A **flexible array member** adds no size beyond the alignment it imposes.
+- A **flexible array member** adds no size beyond the alignment it imposes. An object of static storage whose
+  initializer sets it (GNU) is as large as the initializer, designated, braced or not (after-tag 264; build.ae's `flex-extra`).
 - **Enumerated types**: with a fixed underlying type, that type; else gcc's choice from the values (values needing 65 to 128
   bits: `unsigned __int128`, or `__int128` when one is negative, gcc 15.2's c-decl.cc finish_enum 10175-10205 with
   c-common.cc's c_common_type_for_size; queue 826, after-tag 42, `test/c/run/enum-wide.c`: `enum { A = -1, B =

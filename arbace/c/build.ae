@@ -721,6 +721,8 @@
   [^String n t]
   (or (contains? (:addressed @*f*) n) (#{:m :w} (kind t))))
 
+(declare flex-extra)
+
 (defn- obj-align
   "An object's alignment: its type's, raised by its alignment specifiers (the checker's :c/declared-align, 6.7.6;
   queue 173) and its declarations' aligned attributes (the checker's :dalign, gcc's DECL_ALIGN)."
@@ -736,10 +738,10 @@
       a)))
 
 (defn- bind-local!
-  "A local object's place (6.2.4: automatic storage), or a static's."
-  [e t]
+  "A local object's place (6.2.4: automatic storage), or a static's, with the bytes its initializer gives a flexible array member."
+  [e t init]
   (let [loc (cond
-              (:static (:m e)) {:loc :static :idx (static-idx [:local (:id e)] (size-of t) (obj-align e t)
+              (:static (:m e)) {:loc :static :idx (static-idx [:local (:id e)] (+ (size-of t) (flex-extra t init)) (obj-align e t)
                                                                 (let [c (contains? (chk/quals t) :const)]
                                                                   (if (and (:thread_local (:m e)) (not c)) :tls c)))}
               (or (and (= :array (:k (unq t))) (:vla (unq t))) (var-size? t))
@@ -1538,7 +1540,7 @@
         tls? (boolean (:thread_local (meta f)))
         static? (or (:static (meta f)) tls? (nil? *f*) *static-init*)
         a (if static?
-            (list 'g (static-idx [:clit (Object.)] (size-of t) (align-of t) (if tls? :tls false)))
+            (list 'g (static-idx [:clit (Object.)] (+ (size-of t) (flex-extra t (apply list 'init els))) (align-of t) (if tls? :tls false)))
             (frame-temp t))
         stores (build-init-stores t a (apply list 'init els) (not static?))]
     (if static?
@@ -2772,7 +2774,7 @@
               (= :fn (:k (unq t))) []
               (#{:x :i} (:linkage e)) [] ; a block-scope extern
               :else
-              (let [loc (bind-local! e t)]
+              (let [loc (bind-local! e t (first more))]
                 (cond
                   (= :static (:loc loc))
                   (do (when (seq more)
@@ -3301,7 +3303,7 @@
     (set acc)))
 
 (defn- param-spec [e t]
-  (let [loc (bind-local! e t)]
+  (let [loc (bind-local! e t nil)]
     (case (:loc loc)
       :slot-i (list 'pi (:k loc))
       :slot-f (list 'pf (:k loc) (if (f32? t) 1 0))
@@ -3567,22 +3569,25 @@
   (and e (= :obj (:kind e)) (#{:x :i} (:linkage e)) (not (:extern (:m e)))))
 
 (defn- flex-extra
-  "The bytes a static struct's initialized flexible array member adds (GNU: struct W w = {{...}, {1, 2, 3}};
-  the object is as large as its initializer)."
+  "The bytes a static struct's initialized flexible array member adds (GNU: struct W w = {{...}, {1, 2, 3}}; the object is as
+  large as its initializer): the walker's, so the bytes the builder writes, designated, in elided braces or a string (after-tag
+  264; before, only a list of a value for each member counted)."
   ^long [t init]
-  (let [t (under t)]
-    (if (and (= :struct (:k t)) (seq? init) (= 'init (first init)))
-      (let [^HashMap rec (:rec t)
-            ms (.get rec :members)
-            lm (last ms)
-            els (rest init)]
-        (if (and lm (= :array (:k (unq (:t lm)))) (nil? (:n (unq (:t lm))))
-                 (not-any? #(or (keyword? %) (and (seq? %) (= 'at (first %)))) els)
-                 (= (count els) (count ms)))
-          (let [et (:of (unq (:t lm)))
-                n (with-types (#'chk/init-count et (if (and (seq? (last els)) (= 'init (first (last els)))) (last els) (list 'init (last els)))))]
-            (* (long (or n 0)) (size-of et)))
-          0))
+  (letfn [(flex? [t]
+            (let [t (under t)]
+              (case (:k t)
+                :array (nil? (:n t))
+                (:struct :union) (let [ms (.get ^HashMap (:rec t) :members)]
+                                   (boolean (some #(flex? (:t %)) (if (= :union (:k t)) ms (take-last 1 ms)))))
+                false)))]
+    (if (and (#{:struct :union} (:k (under t))) (seq? init) (= 'init (first init)) (flex? t))
+      (let [n (atom 0)]
+        ;; what the walk cannot follow is the builder's to refuse
+        (try
+          (with-types (chk/init-walk (under t) init {:vtype (fn [x] (:t (res-of x))) :ival int-of :flex n
+                                                     :refuse (fn [& msg] (throw (ex-info (apply str msg) {:c/iw true})))}))
+          (catch arbace.lang.ExceptionInfo x (when-not (:c/iw (ex-data x)) (throw x))))
+        (long @n))
       0)))
 
 ;; ---------------------------------------------------------------------------------------------
