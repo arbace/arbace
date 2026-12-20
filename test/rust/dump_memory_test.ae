@@ -1,5 +1,5 @@
 (ns rust.dump-memory-test
-  "The native reader's dump verb writes its text as it is made (queue 861, after-tag 185;
+  "The native reader's dump and trees verbs write their texts as they are made (queue 861, after-tag 185;
   doc/rust/NATIVE-READER.md, \"What the dump costs\"): seconds, on stage 0, no rustc.
   - The dump verb's file (native's dump-file) is dump-forms' forms printed, byte for byte, on texts of every kind the
     writer spells by itself (spans, the dummy span, identifiers, raw ones, lifetimes, token streams, strings, literals,
@@ -9,9 +9,11 @@
     reported, its sum running across the items, and a parse error after it is reported instead, as by dump-forms.
   - The crate's items are given one by one and not kept: parse-file's sink gets the attributes, then each item, and the
     Crate's :items are [].
+  - The trees verb's two texts (write-file-trees) are the expected ones for a hand file, in both formats, an indentation
+    past the writer's 4,096-blank piece included.
   Modes, run under `ulimit -v 3 GiB` by bounds-test.bash, the negative controls of its memory cases: forms FILE, the
-  dump made as forms, printed whole and written (the dump verb before 861). It must run
-  out of memory on the files the verb writes.
+  dump made as forms, printed whole and written (the dump verb before 861); trees FILE, the indented tree text made as one string.
+  Each must run out of memory on the file the verb writes.
   Run: test/rust/bounds-test.bash."
   (:require [arbace.repr.rust.parse :as ps]
             [arbace.repr.rust.lex :as lx]
@@ -63,6 +65,7 @@
 (defn -main [& [mode file]]
   (case mode
     "forms" (do (#'nat/write-dump (str file ".whole") "forms" (nat/dump-forms file 2024 false pin nil)) (System/exit 0))
+    "trees" (do (println (count (first (nat/file-trees file 2024 false)))) (flush) (System/exit 0))
     nil)
   (let [fails (atom 0) n (atom 0)
         check (fn [ok what] (swap! n inc) (if ok (println "ok  " what) (do (swap! fails inc) (println "FAIL" what))))]
@@ -88,6 +91,23 @@
                                           (fn [what _ _ _] (swap! got conj what))))]
       (check (and (= [:attrs :item :item :item] @got) (= [] (ps/fget tree :items)))
              (str "parse-file's sink gets the attributes and the 3 items, the Crate keeps none: " @got)))
+    ;; the trees verb's texts
+    (let [two (fn [text depths]
+                (in-dir (fn [^File d]
+                          (let [f (str d "/a.rs") t (java.io.StringWriter.) l (java.io.StringWriter.)]
+                            (spit f text) (nat/write-file-trees f 2024 false depths t l) [(str t) (str l)]))))
+          head "(Crate :attrs \n [] :items \n [] :spans \n (ModSpans :inner_span _ :inject_use_span _) :is_placeholder false)\n"
+          [t l] (two "" false) [td ld] (two "" true)]
+      (check (= [t l] [head "- ModSpans.inner_span\n- ModSpans.inject_use_span\n"]) "the trees verb's indented text of an empty file")
+      (check (= [td ld] [(str/replace (str "0" head) "\n " "\n1") l]) "its text with depths")
+      (let [deep (str "fn f() { let _ = " (rep "m!(" 1500) "x" (rep ")" 1500) "; }\n")
+            [t l] (two deep false) [td ld] (two deep true)
+            spaces (fn [^String s] (let [sb (StringBuilder.)]
+                                     (doseq [^String x (str/split-lines s)]
+                                       (let [[_ n r] (re-matches #"(?s)(\d+)(.*)" x)] (dotimes [_ (Long/parseLong n)] (.append sb " ")) (.append sb r) (.append sb "\n")))
+                                     (str sb)))]
+        (check (and (= t (spaces td)) (= l ld) (some #(> (count (re-find #"^ *" %)) 4096) (str/split-lines t)))
+               (str "`m!(` nested 1,500 deep: the indented text (" (count t) " characters, past 4,096 blanks a line) is the depths text's"))))
     (println (str "dump-memory-test: " @n " cases, " @fails " failing"))
     (flush)
     (System/exit (if (pos? @fails) 1 0))))

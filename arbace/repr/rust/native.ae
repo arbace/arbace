@@ -548,28 +548,32 @@
     (.append sb "\"")
     (.toString sb)))
 
-(defn tree-texts
-  "The tree text and the lines text of a tree whose spans are marked (*mark-spans*), as rsdump
-  tree writes them: spans, identifiers' syntax contexts and token spacing left out (N1-N4), one
-  compound a line indented by its depth; the start line of every span with the node and field it
+(def ^:private ^String blanks (apply str (repeat 4096 " ")))
+
+(defn- write-tree-texts
+  "The tree text and the lines text of a tree whose spans are marked (*mark-spans*), written to the
+  writers tree and lines as they are made (queue 861, after-tag 185's N2: the indented text is
+  quadratic in the nesting, and is never held), as rsdump tree writes them: spans, identifiers' syntax
+  contexts and token spacing left out (N1-N4), one compound a line indented by its depth; the start line of every span with the node and field it
   belongs to (- for the dummy span). With depths, each line's indentation is written as its depth in
   decimal (the same text, N spaces as the number N: a line's content opens a compound, never a
   digit), which keeps a deeply nested file's text linear in its size (the round trip's tree level,
   RCD1; rsdump tree's own format, which native-check --trees compares, is the default)"
-  ([x] (tree-texts x false))
-  ([x depths]
-   (let [tree (StringBuilder.) lines (StringBuilder.) names (java.util.ArrayList.) key (volatile! "") depth (volatile! 0)]
-     (letfn [(emit [^String s] (.append tree s))
+  [x depths ^Writer tree ^Writer lines]
+   (let [names (java.util.ArrayList.) key (volatile! "") depth (volatile! 0) begun (volatile! false)]
+     (letfn [(emit [^String s] (.write tree s))
              (open [^String s]
-               (.append tree "\n")
+               (if @begun (.write tree "\n") (vreset! begun true))
                (if depths
-                 (.append tree (str @depth))
-                 (dotimes [_ @depth] (.append tree " ")))
+                 (.write tree (str @depth))
+                 (loop [n (long @depth)]
+                   (when (pos? n)
+                     (let [k (min n 4096)] (.write tree blanks 0 (int k)) (recur (- n k))))))
                (emit s) (vswap! depth inc))
              (close [^String s] (emit s) (vswap! depth dec))
              (here [] (let [n (if (.isEmpty names) "-" (str (.get names (dec (.size names)))))]
                         (if (= "" @key) n (str n "." @key))))
-             (span-line [v] (.append lines (str (if v (first v) "-") " " (here) "\n")))
+             (span-line [v] (.write lines (str (if v (first v) "-") " " (here) "\n")))
              (elems [xs] (doseq [e xs] (emit " ") (vreset! key "") (value e)))
              (fields [xs]
                (loop [xs (seq xs)]
@@ -602,7 +606,16 @@
                      (contains? '#{Joint Alone JointHidden} x) (emit "_")
                      :else (emit (str x))))]
        (value x)
-       [(str (str/triml (.toString tree)) "\n") (.toString lines)]))))
+       (.write tree "\n")
+       nil)))
+
+(defn tree-texts
+  "write-tree-texts' two texts, [tree lines]"
+  ([x] (tree-texts x false))
+  ([x depths]
+   (let [tree (java.io.StringWriter.) lines (java.io.StringWriter.)]
+     (write-tree-texts x depths tree lines)
+     [(str tree) (str lines)])))
 
 (defn- read-error
   "The native reader's message for a file it rejects"
@@ -615,10 +628,9 @@
         (:rust-lex (ex-data e)) (str "native lexer: " (.getMessage e))
         :else (str "native reader failed: " e)))
 
-(defn file-trees
-  "A file's [tree lines] texts as rsdump tree writes them (tree-texts; depths: its depths in decimal),
-  or [\"rsdump/error MSG\\n\" \"\"]"
-  [^String file ^long ed expr & [depths]]
+(defn- read-marked
+  "A file's tree with its spans marked, or \"rsdump/error MSG\\n\""
+  [^String file ^long ed expr]
   (let [text (String. ^bytes (java.nio.file.Files/readAllBytes (.toPath (File. file))) "UTF-8")
         errs (java.util.ArrayList.)
         stash (java.util.ArrayList.)
@@ -629,10 +641,27 @@
                                      (if expr (ps/parse-expr-file src ed) (ps/parse-file src ed)))]
         ;; batch 2's merge: a parse that recovered with an error rejects the file, as dump-forms does
         (if-let [d (or (first errs) (first stash) (first late))]
-          [(str "rsdump/error native parser: " (:msg d) "\n") ""]
-          (tree-texts (binding [*mark-spans* true] (out tree src toks mt ed)) depths)))
+          (str "rsdump/error native parser: " (:msg d) "\n")
+          (binding [*mark-spans* true] (out tree src toks mt ed))))
       (catch Throwable e
-        [(str "rsdump/error " (read-error e errs) "\n") ""]))))
+        (str "rsdump/error " (read-error e errs) "\n")))))
+
+(defn write-file-trees
+  "A file's tree and lines texts as rsdump tree writes them (write-tree-texts; depths: its depths in
+  decimal) written to the two writers, or for a file rejected \"rsdump/error MSG\\n\" to tree, its value
+  then that line (else nil)"
+  [^String file ^long ed expr depths ^Writer tree ^Writer lines]
+  (let [x (read-marked file ed expr)]
+    (if (string? x)
+      (do (.write tree ^String x) x)
+      (write-tree-texts x depths tree lines))))
+
+(defn file-trees
+  "write-file-trees' two texts, [tree lines]"
+  [^String file ^long ed expr & [depths]]
+  (let [tree (java.io.StringWriter.) lines (java.io.StringWriter.)]
+    (write-file-trees file ed expr depths tree lines)
+    [(str tree) (str lines)]))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; The comparison
@@ -840,14 +869,13 @@
         ed (Long/parseLong (get opts "--edition" "2024"))
         bad (volatile! 0)]
     (doseq [f (files-of opts args)]
-      (let [[t l] (file-trees f ed (get opts "--expr") depths)
-            o (File. (str out "/" f ".tree"))]
-        (when (str/starts-with? t "rsdump/error")
+      (let [o (File. (str out "/" f ".tree"))
+            _ (.mkdirs (.getParentFile o))
+            err (with-open [t (jio/writer o) l (jio/writer (File. (str out "/" f ".lines")))]
+                  (write-file-trees f ed (get opts "--expr") depths t l))]
+        (when-let [^String t err]
           (vswap! bad inc)
-          (binding [*out* *err*] (println (str "native: " f ": " (subs t 13 (dec (count t)))))))
-        (.mkdirs (.getParentFile o))
-        (spit o t)
-        (spit (str out "/" f ".lines") l)))
+          (binding [*out* *err*] (println (str "native: " f ": " (subs t 13 (dec (count t)))))))))
     (if (zero? @bad) 0 1)))
 
 (defn -main [& args]

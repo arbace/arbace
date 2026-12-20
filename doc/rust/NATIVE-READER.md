@@ -314,13 +314,19 @@ RSS: under `ulimit -v`, which counts the address space stage 0 reserves, neon/ge
 **Not bounded:** one top-level item is still held whole as a tree, so a file that is a single module gains only the
 forms and the text: 199,999 tokens of functions inside one `mod a { }` take 2.12 GB.
 
+**The trees verb** without `--depths` (`native-check --trees`) writes an indentation quadratic in the nesting. It made
+that text in memory and ran out at 5.5 GB on `m!(` nested 9,990 deep. `write-file-trees` writes it as it is made: 1.35 GB
+of text (1,350,334,401 bytes) at a peak of 1.03 GB RSS, in 3 s to a digest. Its hash is that of the `--depths` text (2 MB)
+with each number replaced by as many blanks, and the trees of the same 208 files, in both formats, are the base's.
+
 **The checks** (test/rust/dump_memory_test.ae, run by bounds-test.bash):
 - the verb's file is `dump-forms`' forms printed, on texts of every kind, with the tokens, as an expression file, rejected
   and deep, with macro arguments that are not expressions, and nothing else is left beside it;
 - the budget's refusal runs across the items and gives way to a later parse error;
 - the sink's items are not kept;
-- under `ulimit -v` 3 GiB, the dump of 50,000 tokens of functions and the dump of one macro call of 150,000 tokens are
-  written. The controls, the same made whole as before 861, run out of memory.
+- the trees' texts are the expected ones, in both formats;
+- under `ulimit -v` 3 GiB, the dump of 50,000 tokens of functions, the dump of one macro call of 150,000 tokens and the
+  indented trees of `m!(` 3,000 deep are written. The controls, the same made whole as before 861, run out of memory.
 
 ## The nesting bound (queue 845, after-tag 72, 2026-12-20)
 
