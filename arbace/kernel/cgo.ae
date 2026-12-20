@@ -1433,14 +1433,14 @@
 
 (defn- classify-value
   "__builtin_classify_type's constant (queue 863), by its operand's type as the builder gives it; the operand is not evaluated
-  (a Go variable read by it alone given to _: Go refuses one unused). Fault (test/core/kernel/cgo-builtins.c): classify-float,
+  (a Go variable read by it alone is not read: plain-fn's unread). Fault (test/core/kernel/cgo-builtins.c): classify-float,
   a floating operand is a pointer's class."
   [v]
   (let [k (if (:ct v) (:k (ctype (:ct v))) (cond (:void v) :void (= :bool (:g v)) :int (int-g? (:g v)) :int (float-g? (:g v)) :double
                                                  :else (machine! "__builtin_classify_type of no type")))
         c (case k :void 0 :bool 4 (:char :schar :uchar :short :ushort :int :uint :long :ulong :llong :ullong :int128 :uint128) 1
                 :bitint 18 (:ptr :array) 5 (:float :double :ldouble :float32 :float64) (if (fault? "classify-float") 5 8) :complex 9 :struct 12 :union 13 :fn 10 -1)]
-    (assoc (lit-val c 'int32) :s (if (or (effects? v) (:mem? v) (go-const? v) (nil? (:e v)) (some #{::no-static} (tree-seq coll? seq (:e v)))) [] [(list 'set! '_ (:e v))]))))
+    (lit-val c 'int32)))
 
 (def ^:private quiet-compares
   '{"__builtin_isgreater" > "__builtin_isgreaterequal" >= "__builtin_isless" < "__builtin_islessequal" <= "__builtin_islessgreater" <>})
@@ -3076,8 +3076,13 @@
         va-set (set (for [o all :when (and (= 'core.builtin (op-nm o))
                                            (#{"__builtin_va_start" "__builtin_c23_va_start" "__builtin_va_end"} (builtin-name (attrs o))))]
                       (first (op-args o))))
+        ;; nor is what a builtin does not evaluate (queue 863): the loads of its operand's tree
+        made (into {} (for [o all r (op-res o)] [r o]))
+        unread (set (mapcat (fn tree [v] (when-let [o (get made v)] (cons v (mapcat tree (op-args o)))))
+                            (for [o all :when (and (= 'core.builtin (op-nm o)) (#{"__builtin_classify_type" "__builtin_constant_p"} (builtin-name (attrs o))))
+                                  v (op-args o)] v)))
         will-read (set (for [o all :when (#{'flat.load 'flat.update} (op-nm o))
-                             :when (not (and (= 'flat.load (op-nm o)) (va-set (first (op-res o)))))
+                             :when (not (and (= 'flat.load (op-nm o)) (or (va-set (first (op-res o))) (unread (first (op-res o))))))
                              :let [p (get refs (first (op-args o)))] :when p] p))
         ;; an aggregate's parts reached (an array decayed, a member): it is used; one only declared is not (Go refuses it)
         touched (set (for [o all :when (#{'flat.decay 'place.member 'place.index} (op-nm o))
