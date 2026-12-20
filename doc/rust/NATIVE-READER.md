@@ -264,6 +264,85 @@ the recoveries after the first error; `recover_fn_ptr_with_generics`'s finer cas
 (the message is the same in every branch, they decide only whether the error is returned or emitted, which
 matters inside a speculative parse); `recover_raw_ref_call_args`; the text-direction lints (warnings).
 
+## The nesting bound (queue 845, after-tag 72, 2026-12-20)
+
+rustc's parser has no depth bound: it grows its stack (`ensure_sufficient_stack`). Before 845 the native reader had none either.
+- `stk/ensure-sufficient-stack` (RUST-NOTES.md, RCD1) moves a deep recursion onto a new thread at each red zone, so nothing
+  stopped a deep text.
+- 20,000 nested parentheses read in 1.5 s. 1,000,000 ran out of memory: Go's "fatal error: out of memory", rc 2, after 26 s
+  under 8 GiB.
+- The tree texts were worse. 20,000 parentheses in rsdump's format (indentation quadratic in the depth) ran out of memory
+  at a 2.4 GB string; 829's survey measured over 240 s.
+
+**The bound is now explicit** (built as recommended, not ruled):
+- **The parser** counts its levels in `P`'s field `lv`. Snapshots never restore it: `restore!` copies `n` and `o` only.
+  - `deep` wraps every recursion of the parser. It adds a level (`nest!`), runs the body under
+    `stk/ensure-sufficient-stack`, and gives the level back in a `finally`, however the body ends.
+  - One past `arbace.repr.rust.stack/*max-nest*`, the parse is refused by name: `the parse nests beyond MAX-NEST (10000)`.
+    The refusal is an ex-info with `:rust-nest` and the `:diag` the native reader reports (`rsdump/error`). It is not a
+    parse error a snapshot could cancel: `attempt` and `on-err` catch only `perr`.
+- **The lexer** refuses one open delimiter more than the bound, in `token-trees` and in `tree-error` (its error path,
+  which lexes the file again and recurses on each open delimiter): `the delimiters nest beyond MAX-NEST (10000)`, a
+  lexer's error with `:diag`. Because the whole file is lexed before the parse, a text that nests delimiters past the
+  bound is refused before the parser runs.
+- **`REPR_RUST_MAX_NEST`** names another bound. Its value must be decimal digits naming 1 to 2^63-1; any other value
+  (`abc`, empty, `1e3`, `" 1000"`, 20 digits, 0, -5) is refused by name when `arbace.repr.rust.stack` loads:
+  `repr/rust: REPR_RUST_MAX_NEST must be a positive integer (decimal digits, 1 to 2^63-1), not "abc"`. This is the form
+  of repr/llvm's `REPR_LLVM_MAX_NEST` (queue 842).
+
+**What is counted.** A call graph of the parser's top-level functions (parse.ae, parse/expr.ae, parse/pat.ae and
+parse/item.ae as one namespace) was scanned for cycles. Every cycle passes one of these twelve:
+- **The seven rustc wraps** (where RCD1 put the red zone): `parse-expr-assoc-after-attrs`, `parse-expr-prefix`,
+  `parse-expr-else`'s `if`, `parse-block-common`, `parse-pat-with-range-pat`, `parse-ty-common` and `parse-item-common`.
+- **Five more**, so that no cycle avoids a count:
+  - `parse-expr-res`: an attribute's value, `#[a = #[a = ...] 1] 1`, recurses through `parse-outer-attrs`, `parse-attr-args`
+    and `parse-expr`;
+  - `parse-stmt-without-recovery`: a const generic argument's block, `a::<{ a::<{ ... }> }>`, and `.match` arms;
+  - `parse-angle-args`: generic arguments;
+  - `parse-use-tree`: `use a::{a::{...}}`;
+  - `parse-generic-params`: `for<...>` binders inside generic parameters.
+- **The self-references left are bounded otherwise:** `diag` (arities), `pat-range-end-start?` (two tokens of lookahead at
+  most), `parse-item-kind` (one retry).
+- **The walks over a parsed tree** run under `stk/ensure-sufficient-stack` now, their depth that of the tree, so within the
+  bound: `could-be-never-pattern?`, `cond-check`, `make-all-value-bindings-mutable` and `maybe-recover-from-bad-qpath`'s
+  `to-ty?`. Before 845, 9,990 nested `&` patterns overflowed the evaluator in `could-be-never-pattern?`'s walk, at the base
+  too.
+- **The levels at nesting n:** parentheses 3n + 6, unary operators n + 6, an else-if chain n + 8, blocks 4n - 2, closures
+  3n + 6, an attribute's value n + 6, patterns n + 4, generic types 2n + 2, references, function pointer types and use trees
+  n + 2, modules n + 1.
+
+**The value, 10,000.** The deepest real inputs, measured with the parser's own count (`nest!` instrumented) over 5,903 files:
+- rust-src's library/ (2,976 files, the round trip's rustc-1.99.1 corpus and the rest of library/), hashbrown 0.17.1 and libc
+  0.2.189 of the crate set, test/rust/ (rust-front's programs and samples), and the K2 line's Rust printed by c2r
+  (.tmp/r9, .tmp/core-kernel, .tmp/831b; 2,300 files). The deepest are 272 levels (c2r's p749.rs, p750.rs and p907.rs, 68
+  delimiters) and 98 in library/ (vendor/wasip2's proxy.rs).
+- rustc's UI suite (not on the host): its three deep files, fetched from rust-lang/rust at the pinned commit 58cf8f9c3 for
+  the count only. expr/if/expr-stack-overflow.rs nests 5,213 levels, associated-consts/issue-93775.rs 2,002, and
+  parser/survive-peano-lesson-queue.rs 6,016 levels and 2,005 delimiters. All three round trip today (RCD1, 2026-11-22).
+- So the bound must be above 6,016. 10,000 (repr/scheme's bound, queue 829) is 1.66 times the peano file and 37 times
+  anything outside that suite's three stack tests. The alternative, 100,000 (the Lisp readers'), would admit 20,000
+  nested parentheses.
+
+**`ensure-sufficient-stack` stays.** 10,000 levels are more evaluated calls than the evaluator's `MAX_DEPTH` (about
+10,000) at any slope, so the red zone is still needed below the bound. Each counted site runs under it, the five new ones
+included.
+
+**Not bounded here (named).** The converter (`arbace.repr.rust`'s read-dump) overflows the evaluator on some shapes inside
+the bound: 9,990 unary operators, 3,330 parentheses, 9,990 `&` patterns, 9,990 function pointer types, use trees or
+modules. Each is reported as the file's error (`java.lang.StackOverflowError`), the process alive, and unary operators fail
+the same way at the base. A macro call's arguments are parsed again by `mac-args` with a parser of their own; past the
+bound they are refused by name.
+
+**The checks.** test/rust/bounds-test.bash (test/rust/bounds_test.ae) is run by rust-read-essential:
+- the edges under a bound of 50: 50 open delimiters read and 51 are refused; an else-if chain 50 levels deep reads and
+  51 is refused;
+- every kind past the bound refused by name, by the parser or by the lexer;
+- the balance: each counted function entered 200 times side by side reads under the bound of 50;
+- at the default bound, 20,000 and 1,000,000 parentheses and 200,000 unary operators refused within 60 s (well under
+  2 s here), and the two deepest real shapes read;
+- `REPR_RUST_MAX_NEST`'s values, and in the environment `abc`, `0` and `20`;
+- three negative controls (the bound lifted).
+
 ## Checks (2026-11-04)
 
 - Unicode (`bin/rust-unicode probe`, `probe all`): boundaries, 3,774 characters: start 2,312 and continue

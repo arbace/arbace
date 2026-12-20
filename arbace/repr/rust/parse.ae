@@ -51,7 +51,7 @@
 ;; The parser's state (Parser): the flat tokens of the stream, its delimiters' partners, long and
 ;; object slots
 
-(deftype P [^objects toks ^ints mt ^Src src ^longs n ^objects o])
+(deftype P [^objects toks ^ints mt ^Src src ^longs n ^objects o ^longs lv])   ; lv: the parse's levels (deep), apart from n: a snapshot never restores them
 
 (def ^:private ^:const NEXT 0)        ; the index of the next token the cursor gives
 (def ^:private ^:const END 1)         ; the index where the stream ends (its Eof)
@@ -150,6 +150,25 @@
       (.remove lx/*late* e)
       (emit-diag p e)))
   (emit-diag p d))
+
+(defn- nest!
+  "One parser level deeper (after-tag 72): past stk/*max-nest*, the parse refused by name (ex-info with
+  :rust-nest and the :diag the native reader reports), not a parse error a snapshot cancels"
+  [^P p]
+  (let [^longs a (.-lv p) d (inc (aget a 0))]
+    (when (> d (long stk/*max-nest*))
+      (let [msg (str "the parse nests beyond MAX-NEST (" stk/*max-nest* ")")]
+        (throw (ex-info msg {:rust-nest d :max-nest stk/*max-nest* :diag (diag msg (tspan (tok)))}))))
+    (aset a 0 d)
+    nil))
+
+(defn- unnest! [^P p] (let [^longs a (.-lv p)] (aset a 0 (dec (aget a 0)))) nil)
+
+(defmacro ^:private deep
+  "body one parser level deeper (nest!, given back however body ends), on a new thread past the red zone
+  (stk/ensure-sufficient-stack): every recursion of the parser passes one (after-tag 72)"
+  [& body]
+  `(do (nest! ~'p) (try (stk/ensure-sufficient-stack ~@body) (finally (unnest! ~'p)))))
 
 (defn- pending [^P p] (aget ^objects (.-o p) PENDING))
 (defn- clear-pending! [^P p] (aset ^objects (.-o p) PENDING nil))
@@ -1175,6 +1194,7 @@
         (if ok true (do (restore! p s) false))))))
 
 (defn- parse-angle-args [^P p ty-generics]
+  (deep
   (loop [args (transient [])]
     (if-let [a (parse-angle-arg p ty-generics)]
       (let [args (conj! args a)]
@@ -1187,7 +1207,7 @@
                        (when (recover-const-arg? p) (emit-diag p d))))
                 nil
                 :else (persistent! args))))
-      (persistent! args))))
+      (persistent! args)))))
 
 (defn- parse-angle-args-with-leading-recovery
   "parse_angle_args_with_leading_angle_bracket_recovery: when the arguments of an expression path fail with
@@ -1429,6 +1449,7 @@
 (defn parse-generic-params
   "parse_generic_params"
   [^P p]
+  (deep
   (let [prevg (nget PGEN)]
     (nset PGEN 1)
     (let [r (loop [params (transient [])]
@@ -1459,7 +1480,7 @@
                       (if (eat p :Comma) (recur params) (persistent! params)))
                     (persistent! params)))))]
       (nset PGEN prevg)
-      r)))
+      r))))
 
 (defn parse-generics
   "parse_generics"
@@ -1792,7 +1813,7 @@
   [^P p x]
   (when (is? :PathSep)
     (letfn [(to-ty? [x]
-              (let [k (nth x 2)]
+              (stk/ensure-sufficient-stack (let [k (nth x 2)]
                 (case (first x)
                   Ty true
                   Expr (cond (= k 'Underscore) true
@@ -1816,7 +1837,7 @@
                                     Slice (and (= 1 (count (nth k 1))) (to-ty? (first (nth k 1))))
                                     Tuple (every? to-ty? (nth k 1))
                                     false))
-                  false)))]
+                  false))))]
       (when (to-ty? x)
         (let [xs (nth x 4)]
           (expect p :PathSep)
@@ -1828,7 +1849,7 @@
   "parse_ty_common; o: {:allow-plus (default true) :c-variadic :recover-qpath (default true)
   :recover-return-sign (:yes :only-fat-arrow :no) :ty-generics :recover-question (default true)}"
   [^P p o]
-  (stk/ensure-sufficient-stack
+  (deep
     (let [allow-plus (get o :allow-plus true)
           recover-question (get o :recover-question true)]
       (when (and (is? :Pound) (identical? (.-kind (la p 1)) :OpenBracket))
@@ -1964,7 +1985,7 @@
         dummy (lx/tok :Question 0 0 nil nil nil 0 nil)]
     (aset n NEXT from) (aset n END to) (aset n ED ed)
     (aset o TOK dummy) (aset o PREV dummy)
-    (let [p (P. toks mt src n o)] (bump p) p)))
+    (let [p (P. toks mt src n o (long-array 1))] (bump p) p)))
 
 (defn parse-file
   "rustc's parse of a crate root (new_parser_from_file, parse_crate_mod): {:tree Crate :toks :mt};
