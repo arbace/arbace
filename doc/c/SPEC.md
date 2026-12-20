@@ -522,10 +522,14 @@ test/c/judge/aligned-order/, `c.judge-test/aligned-order`). Where a typedef's ar
 name, or in the specifiers and after the name) ci takes the last as attrs-of lists them; gcc's answers for those four (aligned-order.c's
 `?` rows) are not recorded.
 
-**Kept and printed, but ignored by ci without a word:** `aligned`, `mode` and `vector_size` on a bare type name (`sizeof(int __attribute__((mode(DI))))` is 4 in ci, 8 in
-gcc); `aligned` on a nameless bit-field (gcc moves the next member past it); an attribute of the declaration (`weak`, `alias`) after a `*` (`extern int *__attribute__((alias("x"))) p;`)
-or in parentheses that hold a function's parameter list too (`int (__attribute__((alias("g"))) f(void));`): the name stays undefined. ci also accepts two programs gcc refuses:
-an array element aligned past its size, and `mode` on an array outside parentheses.
+**Refused by name** (after-tag 277, 879's review 5; queue 870's rule): `mode` on a type name (`sizeof(int __attribute__((mode(DI))))`, gcc 8),
+"the attribute mode in a type name", where a nameless parameter's counts; and `alias`, `weak`, `weakref`, `ifunc`, `constructor`,
+`destructor` or `section` in parentheses that hold a function's parameter list too (`int (__attribute__((alias("g"))) f(void));`,
+gcc gives f the alias), "the attribute alias in the parentheses around a function's declarator" (test/c/judge/refused-277/).
+An attribute of the declaration after a `*` next to the name (`extern int *__attribute__((alias("x"))) p;`) is the declaration's
+since 870's review F1. **Kept and printed, but ignored by ci without a word:** `aligned` and `vector_size` on a bare type name;
+`aligned` on a nameless bit-field (gcc moves the next member past it). ci also accepts two programs gcc refuses: an array element
+aligned past its size, and `mode` on an array outside parentheses.
 
 **Calling conventions** (queue 873). ci has one, the C target's own, x86_64's System V. `ms_abi`, and `preserve_none`, which gcc 15.2 does not know and ignores (ci is the stricter there), are refused by name
 (`by-design`, "the calling convention ms_abi (SPEC §14)") wherever the attribute stands, in the program's forms or its headers', also in a cast or

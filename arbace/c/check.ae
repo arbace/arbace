@@ -1185,7 +1185,12 @@
   "A type form's type; struct, union and enum definitions in it defined where they stand,
   their annotations and their expressions' written."
   [f]
-  (when-let [sp (and (instance? arbace.lang.IMeta f) (:c/spec (meta f)))] (type-pos-attrs! (:c/type-attrs sp) :type))
+  (when-let [sp (and (instance? arbace.lang.IMeta f) (:c/spec (meta f)))]
+    (type-pos-attrs! (:c/type-attrs sp) :type)
+    ;; after-tag 277 (879's review 5): `mode` in a type name's specifiers (`sizeof (int __attribute__ ((mode (DI))))`, gcc 15.2
+    ;; 8) is not applied there; refused by name (queue 870's rule) where a nameless parameter's (param-vectorize) is not
+    (when (and (not (identical? f *param-type*)) (some #(= "mode" (first %)) (attr-items (:c/type-attrs sp))))
+      (unsupported! "the attribute mode in a type name")))
   (cond
     (nil? f) t-int
     (symbol? f)
@@ -3886,9 +3891,24 @@
         (when (and t (= :bitint (:k t)) (> (long (:n t)) 128) (not (re-find #"[mogVX0-9]" c))) ; "rm" may live in memory
           (err! "impossible constraint in 'asm'"))))))
 
+(def ^:private paren-fn-decl-attrs
+  "The declaration's attributes ci acts on (the builder's, the runtime's) that it does not read from the parentheses around a function's
+  declarator and parameter list (`int (__attribute__ ((alias (\"g\"))) f (void));`, the parenthesis on the result type's form)."
+  #{"alias" "weak" "weakref" "ifunc" "constructor" "destructor" "section"})
+
+(defn- paren-fn-attrs!
+  "after-tag 277 (879's review 5): such an attribute, which gcc 15.2 gives the function (al7.c: 0, ci faulted), refused by name
+  (queue 870's rule) until it is read there."
+  [m]
+  (when-let [rt (:c/ret-type m)]
+    (when (instance? arbace.lang.IMeta rt)
+      (when-let [a (some #(paren-fn-decl-attrs (first %)) (attr-items (apply concat (:c/paren-attrs (meta rt)))))]
+        (unsupported! (str "the attribute " a " in the parentheses around a function's declarator"))))))
+
 (defn- check-defn [f]
   (let [[_ nm ps & body] f
         m (decl-meta f)
+        _ (paren-fn-attrs! m)
         n (ident nm)
         kr (:c/kr (meta ps))
         _ (when (and kr (seq ps) (>= (std-num) 123))
@@ -3937,6 +3957,7 @@
 (defn- check-declare [f]
   (let [[_ nm ps] f
         m (decl-meta f)
+        _ (paren-fn-attrs! m)
         n (ident nm)]
     (if (vector? ps)
       (let [t (parse-type (list 'fn ps (or (:tag (meta ps)) 'int)))
