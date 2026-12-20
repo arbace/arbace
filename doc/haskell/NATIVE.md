@@ -108,12 +108,20 @@ value, counts one level (847's review, H2). The tree's walks after the parse (`a
 repr/rust's `ensure-sufficient-stack`: past 7,000 evaluated calls the walk goes on in a new thread),
 so that a text the bound takes is also dumped: 999 nested lambdas, a `forall a. a ->` chain and
 nested `forall a.` 999 deep read and dump through `bin/repr-haskell read --reader native` (the
-review's 950 lambdas died in `write-dump` before). At a bound of 2,000 (`REPR_HASKELL_MAX_NEST`)
-the same tool reads 1,999 nested lambdas, nested `forall a.`, applications and parentheses, but a
-`forall a. a ->` chain 1,999 deep reads and then dies in the converter (`arbace.repr.haskell.convert`,
-`StackOverflowError`), which has no red zone; the Haddock pass and the converter stay outside the
-bound's walks (item 168). `bin/repr-haskell bounds` holds it (test/haskell/bounds_test.ae, and the
-real tool on the 999 cases and 1,000 lambdas; the step `haskell-read-essential`).
+review's 950 lambdas died in `write-dump` before). Queue 859 (item 168) put the later walks under the
+same red zone, each function that is the only one on some cycle of its call graph: the Haddock pass
+(`hdk-type`, and the run of `hdk-seq`, through which every computation that nests others runs), the
+converter (`type-form`, `expr`, `pat`, `rhs-forms`, `stmt-form`, MINIMAL's formulas, `with-files`'
+walks), the writer (`write-form`, `data-of`, `first-diff`), the printer (`type!`, `field-wrapper!`,
+`expr!`, `pat!`, `decl!`, `stmt!`, MINIMAL's formulas, `lift-all`, `full-data`'s walk) and mode
+:full's walks (`full`'s `walk-forms` and `rebuild`). Before it, at a bound of 2,000 a `forall a. a ->`
+chain 1,999 deep read and then died in the converter (`type-form`, `StackOverflowError`), and under
+`-haddock` 7,993 documented arrows (the stack's 16,000 entries) died in the Haddock pass's run, the
+job with them. At 2,000 every kind of the bound's test, as deep as the bound takes, now reads in
+mode :full and prints back byte for byte through the real tool; at a bound of 6,000 the walks after
+the parse hold as well (mode :lines, read and printed: there mode :full wants more than 8 GB), but
+the parse's own post-processing (`post/check-pat`, 2,999 nested constructor patterns) does not. `bin/repr-haskell bounds` holds it (test/haskell/bounds_test.ae, the
+real tool on the 999 cases and 1,000 lambdas, and the 2,000 control; the step `haskell-read-essential`).
 
 ## CPP, unlit, hsc2hs
 
