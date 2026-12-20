@@ -25,6 +25,12 @@
   [a b]
   (vec (for [i (range (max (count a) (count b))) :let [x (get a i) y (get b i)] :when (not= x y)] [i x y])))
 
+(defn- clang-rejects?
+  "Whether a dump's status and stderr are clang rejecting the file, as arbace.repr.cpp.rtcheck's oracle-rejects? (review 007's
+  finding 3): cxxdump's status 1 and one of clang's own diagnostics in its stderr; a crash, a kill or a timeout is no rejection"
+  [st ^String err]
+  (boolean (and (= st "1") err (re-find #"(?m)^[^\s:][^:\n]*:[0-9]+:[0-9]+: (fatal )?error: " err))))
+
 (defn compare-file
   "One file: [name result clang-items native-items differing declines detail]."
   [^String work ^String nm ^String std ^String cargs ^String path]
@@ -39,6 +45,11 @@
             dl (or (get-in n [:native :declines]) 0)
             why (pr-str (get-in n [:native :reasons]))]
         (cond
+          ;; the judges census (doc/JUDGES-CENSUS.md): a dump that is not there, or that failed without clang's rejection, is no
+          ;; pass (every file of a run whose helper failed passed as "clang-rejects")
+          (nil? st) [nm "no-dump" 0 (count (:forms n)) 0 dl "no cxxdump status"]
+          (and (not= st "0") (not (clang-rejects? st (let [e (java.io.File. (str work "/dump/" nm ".err"))] (when (.exists e) (slurp e))))))
+          [nm "dump-failed" 0 (count (:forms n)) 0 dl (str "cxxdump " st ", not clang's rejection")]
           (not= st "0") [nm "clang-rejects" 0 (count (:forms n)) 0 dl (str "cxxdump " st)]
           (:refused c) [nm "clang-refused" 0 0 0 dl (str (:refused c))]
           (:refused n) [nm "native-refused" (count (:forms c)) 0 0 dl (str (:refused n) ": " (:message n))]
@@ -123,8 +134,19 @@
       (when (seq classes) (println (str "known: " (pr-str (into (sorted-map) classes)))))
       (when (seq better) (println (str (count better) " known files now the same: " (str/join " " better))))
       (when (seq bad) (println (str (count bad) " failing: " (str/join "; " bad))))
-      (let [ctl (judge-controls controls-file work rs rows)]
-        (if (or (pos? (long (get by "crash" 0))) (seq bad) (pos? ctl)) 1 0)))))
+      (let [ctl (judge-controls controls-file work rs rows)
+            ;; the judges census (doc/JUDGES-CENSUS.md): a run of no file, and a file with no dump (planted: the first row under a
+            ;; name no dump has), must fail
+            none (empty? rows)
+            planted (when-let [[nm std _ path cargs] (first rows)]
+                      (second (compare-file work (str nm "#census-no-dump") std cargs path)))
+            planted-bad (and planted (#{"same" "clang-rejects"} planted))]
+        (when none (println "native-check: the list holds no file: nothing was judged"))
+        (when planted
+          (println (if planted-bad
+                     (str "control no-dump passed: a file with no dump is " planted)
+                     (str "control no-dump fails as it must (" planted ")"))))
+        (if (or none planted-bad (pos? (long (get by "crash" 0))) (seq bad) (pos? ctl)) 1 0)))))
 
 (defn -main [cmd & args]
   (case cmd
