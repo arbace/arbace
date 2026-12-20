@@ -1796,6 +1796,28 @@
     "__builtin_isinff" "__builtin_isinfl" "__builtin_isnanf" "__builtin_isnanl" "__builtin_finite"
     "__builtin_finitef" "__builtin_finitel"})
 
+(def ^:private builtin-renames
+  ;; queue 854 (after-tag 151): gcc's _FloatN spellings of a library function (builtins.def's fabsf32, fabsf64, fabsf32x), the
+  ;; library's function of the type on x86-64 (_Float32 float, _Float64 and _Float32x double)
+  {"fabsf32" "fabsf" "fabsf64" "fabs" "fabsf32x" "fabs"})
+
+(def ^:private builtin-machine
+  ;; queue 854: the builtins go/arbace/ci's natives table holds that no set above names (__builtin_setjmp a statement of its
+  ;; function, setjmp-names below)
+  #{"__builtin_setjmp" "__builtin_longjmp"})
+
+(defn builtin-lib
+  "The library function a call of the __builtin_ name `nm` is (the name less __builtin_, or builtin-renames'), for the link's
+  musl closure (arbace.c.runtime)."
+  [^String nm]
+  (let [l (subs nm 10)] (get builtin-renames l l)))
+
+(def ^:private wide-sign-builtins
+  ;; queue 854 (after-tag 151): gcc's sign builtins of one _Float128 or decimal type (builtins.def), inline as signbit and fabs
+  ;; are since queue 840: the operand converted to the builtin's type
+  {"__builtin_signbitf128" {:k :float128} "__builtin_copysignf128" {:k :float128}
+   "__builtin_signbitd32" {:k :dec32} "__builtin_signbitd64" {:k :dec64} "__builtin_signbitd128" {:k :dec128}})
+
 (defn- callee-type [r]
   (let [t (unq (:t r))]
     (if (= :fn (:k t)) t (let [to (unq (:to (chk/decay t)))] (when (= :fn (:k to)) to)))))
@@ -1986,10 +2008,31 @@
                  :f (list 'ef (list 'fst (fty rt) (list 'fp (+ res 16)) (list 'fcall callee argns)))))]
     (seq-node (vec (concat fes bes [call])) {:k :i :t t :n (list 'fp res)})))
 
+(defn- held-sign-byte
+  "The operand node x held in a frame temporary (held): [effects node sign-byte-address], the sign the top bit of its last
+  byte as the value is laid out (q80's byte 9, binary128's and a decimal's top byte; queue 840)."
+  [x]
+  (let [[es x] (held x)
+        n (:n x)
+        ;; 840's review: held's :w result is (wld W TMP); a change of its shape fails here by name, not by a wrong address
+        _ (when-not (and (seq? n) (= 'wld (first n)) (= 3 (count n)))
+            (throw (ex-info (str "the wide builtins: held's :w result is not (wld W TMP): " (pr-str n)) {})))]
+    [es n (list 'adds (nth n 2) (list 'i (case (second n) "q80" 9 "d32" 3 "d64" 7 15)) 1)]))
+
 (defn- builtin-call
   "A call of a builtin by name, or nil when it is an ordinary call."
   [^String nm args r]
   (let [t (:t r)]
+    (if-let [wt (and (= (count args) (if (= nm "__builtin_copysignf128") 2 1)) (wide-sign-builtins nm))]
+      ;; queue 854 (after-tag 151): signbitf128, signbitd32/64/128 read the sign bit, copysignf128 sets x's from y's
+      (let [[es n sb] (held-sign-byte (conv (ex (first args)) wt))]
+        (if (= nm "__builtin_copysignf128")
+          (let [[es2 _ sb2] (held-sign-byte (conv (ex (second args)) wt))]
+            {:k :w :t wt :n (list 'wseq (conj (vec (concat es es2))
+                                              (list 'ei (list 'st "u8" sb (list 'bin "or" "u8" (list 'bin "and" "u8" (list 'ld "u8" sb) (list 'i 0x7f))
+                                                                                (list 'bin "and" "u8" (list 'ld "u8" sb2) (list 'i 0x80))))))
+                                  n)})
+          {:k :i :t chk/t-int :n (list 'seq es (list 'bin "shr" "u8" (list 'ld "u8" sb) (list 'i 7)))}))
     (if-let [[_ w] (re-matches #"__builtin_(inf|huge_val|nan|nans)(?:f16|f32|f64|f128|f32x|f64x|d32|d64|d128|d64x)" nm)]
       ;; queue 522: the _FloatN and decimal builtins' infinity and NaN, at the call's type (a q128 or dN constant)
       {:k (kind t) :t t :n (cond (#{"inf" "huge_val"} w) (const-node Double/POSITIVE_INFINITY t)
@@ -2109,7 +2152,7 @@
               "__builtin_isless" (list 'fcmp "lt" fa fb)
               "__builtin_islessequal" (list 'fcmp "le" fa fb)
               (list 'or (list 'fcmp "lt" fa fb) (list 'fcmp "gt" fa fb)))}))
-      nil)))))
+      nil))))))
 
 (defn- seq-node-eff [es e] (if (empty? es) e (list 'ei (list 'seq (vec (conj es e)) '(i 0)))))
 
@@ -2381,8 +2424,13 @@
       (and nm (bitg-builtins nm)) (bitg-call nm args r)
       :else
       (let [lib (when (and nm (str/starts-with? nm "__builtin_")) (subs nm 10))
+            ;; queue 854 (after-tag 151; SPEC §14): a builtin ci has no implementation of is refused by name before the run, class
+            ;; builtin, not called as an undefined function (cirun's fault at its first call)
+            _ (when (and lib (not (builtin-aliases lib)) (not (builtin-renames lib)) (not (builtin-natives nm)) (not (builtin-machine nm)))
+                (refuse :builtin "the builtin " nm " (not implemented by ci)"))
             nm (cond
                  (and lib (builtin-aliases lib)) lib
+                 (and lib (builtin-renames lib)) (builtin-renames lib)
                  (and lib (builtin-natives nm)) nm
                  :else nm)
             direct (when (and nm (or (nil? e) (= :fn (:kind e)) lib))

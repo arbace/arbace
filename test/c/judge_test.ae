@@ -1977,3 +1977,28 @@
       (is (re-find #"3:1: '#embed' not supported in traditional C" (first (get ts 3)))))
     (let [r (rd "trad2.c" "#if __has_embed(__FILE__ limit(6))\n#endif\n" [] :preprocess)]
       (is (= :ok (:status r)) "C23's __has_embed without -traditional-cpp"))))
+
+(deftest unknown-builtin-is-refused
+  ;; queue 854 (after-tag 151): a __builtin_ name ci has no implementation of is refused by name when the program is built,
+  ;; class builtin (SPEC §14), not called as an undefined function that cirun faults on at its first call; the sign builtins
+  ;; of the _FloatN and decimal types are built
+  (let [w (str (System/getProperty "user.dir") "/.tmp/ci-judge-test-builtin-unknown")
+        h (host/load-host "test/c/host")
+        build (fn [name text]
+                (put-files w {name text})
+                (let [u (run/read-unit h ["-std=gnu23"] w name)]
+                  (if (= :ok (:status u)) (run/nodes [u]) u)))]
+    (let [r (build "a.c" "int main (void) { volatile int z = 0; if (z) return __builtin_frobnicate (1); return 0; }\n")]
+      (is (= :refused (:status r)))
+      (is (= :builtin (:class r)))
+      (is (re-find #"__builtin_frobnicate" (str (:message r)))))
+    (let [r (build "b.c" "int main (void) { volatile float f = 1; return __builtin_sinf (f) > 2; }\n")]
+      (is (= [:refused :builtin] [(:status r) (:class r)]))
+      (is (re-find #"__builtin_sinf" (str (:message r)))))
+    (let [r (build "c.c" (str "int main (void) { volatile float f = -1; volatile double d = -2; volatile _Float128 q = -1;"
+                              " volatile _Decimal64 e = -1.0DD; char b[4];\n"
+                              " __builtin_memcpy (b, \"abc\", 4);\n"
+                              " return __builtin_fabsf32 (f) + __builtin_fabsf64 (d) + __builtin_fabsf32x (d)"
+                              " + __builtin_signbitf128 (q) + __builtin_signbitd64 (e) + __builtin_popcountl (3)"
+                              " + (int) __builtin_copysignf128 (q, 1); }\n"))]
+      (is (= :ok (:status r)) (str (:message r))))))

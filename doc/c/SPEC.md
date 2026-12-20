@@ -865,7 +865,14 @@ knows gcc's builtins the corpora and musl's headers use (122 distinct in c-tortu
 
 `va_start`, `va_end`, `va_copy` and C23's one-argument `va_start` (`__builtin_c23_va_start`) are calls
 of their builtins. The rest of the builtins in scope for eval and AOT is C5's list (the corpora's and
-musl's); a builtin outside it is a class `builtin` (deferred).
+musl's); a builtin outside it is a class `builtin` (deferred): since queue 854 (after-tag 151) the builder refuses a call of a
+`__builtin_` name it has no implementation of by name, before the program runs (`refused builtin: the builtin NAME (not
+implemented by ci)`, the records' class `missing-builtin`), where cirun faulted on the undefined function at its first call
+(and a program that never made the call passed). gcc's sign builtins of the `_FloatN` and decimal types are built since
+then: `__builtin_copysignf128` and `__builtin_signbitf128`, `signbitd32`, `signbitd64`, `signbitd128` inline as the wide
+fabs and signbit below (the operand converted to the builtin's type, the sign bit copied or read in its frame temporary),
+`__builtin_fabsf32`, `fabsf64` and `fabsf32x` the library's `fabsf` and `fabs`, each with gcc's prototype in the checker.
+test/c/run/builtin-sign-names.c checks them; the judge test `unknown-builtin-is-refused` the refusal.
 
 **A wide fabs and signbit are bit operations** (queue 840, after-tag 61). `__builtin_fabsl`, `fabsf128`, `fabsf64x` and the
 decimal `fabsd32`, `fabsd64`, `fabsd128`, `fabsd64x` of a long double (x87's 80 bits, `q80`), `_Float128` or decimal operand
