@@ -17,6 +17,7 @@
             [arbace.mlir.verify-ods :as vo]
             [arbace.repr.mlir.asm :as asm]
             [arbace.repr.mlir.builtin :as b]
+            [arbace.repr.mlir.lex :as l]
             [arbace.repr.mlir.ops.verify-linalg]))
 
 (set! *warn-on-reflection* true)
@@ -69,20 +70,13 @@
 
 (defn- unalias
   "`x` with its alias uses replaced by their definitions (`aliases` arbace.mlir.verify-ods/section-aliases'), ::unresolved when
-  one has none."
-  [x aliases ^long depth]
-  (cond
-    (> depth 64) ::unresolved
-    (and (seq? x) (contains? '#{type-alias attr-alias} (first x)))
-    (let [k [(if (= 'type-alias (first x)) :type :attr) (second x)]]
-      (if (contains? aliases k) (unalias (get aliases k) aliases (inc depth)) ::unresolved))
-    (or (seq? x) (vector? x) (map? x))
-    (let [ys (map #(unalias % aliases depth) (if (map? x) (mapcat identity x) x))]
-      (cond (some #(= ::unresolved %) ys) ::unresolved
-            (map? x) (apply hash-map ys)
-            (vector? x) (vec ys)
-            :else (apply list ys)))
-    :else x))
+  one has none, or when the expansion is refused past MAX-NEST (lex/expand-aliases; after-tag 220: this stopped at 64
+  links or levels, ::unresolved for a valid text)."
+  [x aliases ^long _depth]
+  (try (l/expand-aliases x (fn [a] (get aliases [(if (= 'type-alias (first a)) :type :attr) (second a)]))
+                         (fn [_] (throw (ex-info "unresolved alias" {::unresolved true}))))
+       (catch arbace.lang.ExceptionInfo e
+         (if (or (::unresolved (ex-data e)) (contains? #{:nest :alias-chain} (:mlir/refused (ex-data e)))) ::unresolved (throw e)))))
 
 (defn created-op
   "The op form as Operation::create leaves it: the inherent attributes whose value setInherentAttr's dyn_cast_or_null rejects

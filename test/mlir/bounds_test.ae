@@ -519,6 +519,22 @@
         (doseq [[k g] (sort-by key walks)]
           (let [r (run #(g (wraps 900)))] (check (= [:value (op (nested 899))] r) (str k ": a chain of 900 wraps expanded") (show r)))
           (let [r (run #(g (wraps 5000)))] (check (= :nest (second r)) (str k ": a chain of 5,000 wraps refused by name") (show r)))))
+      ;; after-tag 220: the other resolvers, by lex's: verify-ods's refused 65 links as a cycle, held-ir's and def-invariants'
+      ;; gave ::unresolved past 64 (the check not made), arbace.mlir.llvm's recursed with no bound; each follows 1,000 links and
+      ;; refuses 1,001 by name
+      (let [defs (fn [n] (into {[:type "q0"] 'i32} (for [i (range 1 n)] [[:type (str "q" i)] (list 'type-alias (str "q" (dec i)))])))
+            use (fn [n] (list 'tuple (list 'type-alias (str "q" (dec n)))))
+            st (fn [n] (let [q (l/state "")] (doseq [[[_ k] v] (defs n)] (.put (l/type-alias-values q) k v)) q))
+            rs {"verify-ods's resolve-aliases" (fn [n] (@(requiring-resolve 'arbace.mlir.verify-ods/resolve-aliases) (use n) (defs n) 0))
+                "held-ir's unalias" (fn [n] (@(requiring-resolve 'arbace.mlir.held-ir/unalias) (use n) (defs n) 0))
+                "def-invariants' resolved" (fn [n] (@(requiring-resolve 'arbace.mlir.def-invariants/resolved) (st n) (use n)))
+                "arbace.mlir.llvm's resolve-alias" (fn [n] (with-bindings {(requiring-resolve 'arbace.mlir.llvm/*aliases*)
+                                                                          {:attr {} :type (into {} (map (fn [[[_ k] v]] [k v])) (defs n))}}
+                                                             (list 'tuple ((requiring-resolve 'arbace.mlir.llvm/resolve-alias) (second (use n))))))}]
+        (doseq [[k g] (sort-by key rs)]
+          (doseq [n [65 1000]] (let [r (run #(g n))] (check (= [:value '(tuple i32)] r) (str k ": a chain of " n " links") (show r))))
+          (when-not (= k "held-ir's unalias")
+            (let [r (run #(g 1001))] (check (= :alias-chain (second r)) (str k ": a chain of 1,001 links refused by name") (show r))))))
       ;; 193's review, the two surviving mutants (a walk stopping at the chain's end): an alias whose value holds another chain,
       ;; `!e0 = i32`, `!e = !e0`, `!v0 = vector<4x!e>`, `!v = !v0`, an op of type `!v`, seen as vector<4xi32> (task 876)
       (doseq [[k g] (sort-by key walks)]
