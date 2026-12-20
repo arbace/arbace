@@ -200,8 +200,9 @@
               (let [t (if (.exists (File. path)) (unresolved-table path) {})] (swap! tables assoc path t) t))]
     (into {} (for [[[id nm] c] t :when (= id *link-id*)] [nm c]))))
 
-(defn- text-undefined
-  "The names of a node program's functions no command defines: ci resolves each by its name at its first call, a native of
+(defn- text-names
+  "A node program's function names, [UNDEFINED DEFINED], each a set. Undefined, those no command defines: ci resolves each by
+  its name at its first call, a native of
   its table or the fault \"undefined function NAME\". A function is defined by code, native or mcode, or by a fnalias whose
   chain of targets ends at one (837's review, L1: an alias of an undefined function faults as that function does)."
   [^String text]
@@ -209,11 +210,12 @@
         defd (set (map #(nth % 2) (re-seq #"(?m)^\((code|native|mcode) (\d+)" text)))
         al (into {} (map (fn [[_ a b]] [a b]) (re-seq #"(?m)^\(fnalias (\d+) (\d+)\)" text)))
         defined? (fn [i] (loop [i i n 0] (cond (contains? defd i) true (and (al i) (< n 64)) (recur (al i) (inc n)) :else false)))]
-    (set (for [[i n] names :when (not (defined? i))] n))))
+    [(set (for [[i n] names :when (not (defined? i))] n)) (set (for [[i n] names :when (defined? i)] n))]))
 
 (defn check-unresolved
   "C's link, for a program linked under its id (*link-id* bound), refuses a function the program's own units reference (a
-  call or an address, of what gcc -O0 keeps of each unit: arbace.c.build/kept-refs) that neither the program, musl nor ci's
+  call or an address, of what gcc -O0 keeps of each unit, an uncalled static function that is not inline too:
+  arbace.c.build/kept-refs) that neither the program, musl nor ci's
   natives define (arbace.c.build/unresolved-fns, LLVM's direct emission's rule; after-tag 82, queue 837): the refusal
   :link-unresolved naming each. Its exceptions are the id's rows of test/c/link-unresolved.edn not of class :refused; a row
   whose function the program does not leave unresolved is stale, and the link refuses the program naming it (837's review,
@@ -223,9 +225,10 @@
   ^String [lib units frags ^String text]
   (if (nil? *link-id*)
     text
-    (let [refs (for [[u fr] (map vector units frags) :when (not (:link-layer u)) k (build/kept-refs fr)] k)
-          undef (text-undefined text)
-          raw (build/unresolved-fns refs #(not (contains? undef %)) #{})
+    (let [refs (set (for [[u fr] (map vector units frags) :when (not (:link-layer u)) k (build/kept-refs fr)] k))
+          [undef defd] (text-names text)
+          ;; a name the program does not spell (a __builtin_X's X) is defined when the text defines it
+          raw (build/unresolved-fns refs #(if (contains? refs %) (not (contains? undef %)) (contains? defd %)) #{})
           rows (link-rows (:root lib))
           stale (sort (remove (set raw) (keys rows)))
           un (vec (remove #(let [c (rows %)] (and c (not= c :refused))) raw))]

@@ -36,7 +36,14 @@
   "An object candidate's keys, in the order the builder writes them (pr-str prints an array map in its order)."
   [:size :align :ro :k :init :def :item])
 
-(def ^:private fcand-keys [:k :weak :item])
+(def ^:private fcand-keys
+  "A function candidate's keys; :inline is there only when the builder sets it (queue 869). Its :unreached never comes here: a
+  function with nested functions has an item of several commands, which cmd-op refuses."
+  [:k :weak :inline :item])
+
+(def ^:private optional-keys
+  "The mark a function candidate may lack (an object of no initializer lacks its :item, candidate-op)."
+  #{:inline})
 
 (def ^:private alias-keys
   "An alias's function candidate's keys (a declaration with the alias attribute: its entity and its target's, no item)."
@@ -46,7 +53,8 @@
   "A candidate's operation. Its keys are the builder's order, :item left out by an object of no initializer (no region then)."
   [nm order m]
   (let [ks (vec (keys m))]
-    (when-not (or (= ks order) (= ks (vec (remove #{:item} order))))
+    (when-not (let [o (vec (remove #(and (optional-keys %) (not (contains? m %))) order))]
+                (or (= ks o) (= ks (vec (remove #{:item} o)))))
       (bad nm ": a candidate's keys " (pr-str ks) ", not " (pr-str order)))
     (when (and (contains? m :item) (not (and (map? (:item m)) (= [:ev :text] (vec (keys (:item m)))))))
       (bad nm ": an item " (pr-str (:item m))))
@@ -78,7 +86,8 @@
 (defn- candidate-of [op order]
   (let [as (:attrs (k/op-opts op))
         it (item-of op)
-        m (dissoc as :ev)]
+        m (dissoc as :ev)
+        order (vec (remove #(and (optional-keys %) (not (contains? m %))) order))]
     (when-not (= (set (remove #{:item} order)) (set (keys m)))
       (bad (k/op-name op) " (id " (:id (k/op-opts op)) "): attributes " (pr-str (sort (keys as)))))
     (apply array-map (mapcat (fn [kk] [kk (if (= kk :item) it (get m kk))]) (if it order (remove #{:item} order))))))
@@ -369,11 +378,25 @@
                (if (= :ok (:status t))
                  (with-bindings {lid "c-unresolved"} (linked-text (:lib ctx) [(:unit t)]))
                  {:status (:status t) :message (:message t)}))
-          wc "the link: 4 functions that neither the program, musl nor ci's natives define (addr_code addr_init alias_name alias_target)"
+          wc (str "the link: 5 functions that neither the program, musl nor ci's natives define (addr_code addr_init alias_name"
+                  " alias_target plain_static_only)")
           _ (row! "c-unresolved.c C's link" (refused-as? cr wc)
                   (if (refused-as? cr wc)
-                    (str "refused by its address-only functions and its alias of an undefined function, not by the uncalled static's: " (:message cr))
-                    (str "not refused by exactly addr_code addr_init alias_name alias_target: " (said cr))))
+                    (str "refused by its address-only functions, its alias of an undefined function and its uncalled plain static's, not by"
+                         " the uncalled static inline's: " (:message cr))
+                    (str "not refused by exactly addr_code addr_init alias_name alias_target plain_static_only: " (said cr))))
+          ;; test/c/static-kept/: an uncalled static function and the same one inline, gcc -O0's answers in its README (queue 869)
+          sk (fn [nm] (let [t (read-tu h [] root (str "test/c/static-kept/" nm ".c"))]
+                        (if (= :ok (:status t))
+                          (with-bindings {lid nm} (linked-text (:lib ctx) [(:unit t)]))
+                          {:status (:status t) :message (:message t)})))
+          s1 (sk "s01-static-dead")
+          s2 (sk "s02-static-inline-dead")
+          w1 "the link: 1 function that neither the program, musl nor ci's natives define (roundeven)"
+          _ (row! "static-kept's s01 and s02 C's link" (and (refused-as? s1 w1) (string? s2))
+                  (if (and (refused-as? s1 w1) (string? s2))
+                    (str "as gcc -O0's link answers: s01 refused, " (:message s1) "; s02 linked")
+                    (str "s01: " (said s1) "; s02: " (said s2))))
           ;; the table's reader and a stale row (837's review, L2): a row of a class not link-classes' refused by the reader;
           ;; a row whose function the program does not leave unresolved refuses the program under its id, naming the row
           tbl (str work "/link-unresolved-control.edn")

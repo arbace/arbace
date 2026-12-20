@@ -177,6 +177,10 @@
 (def ^:dynamic *outer* [])
 (def ^:dynamic *nested* nil)
 (def ^:dynamic *nested-out* nil)
+;; the functions a top-level function being built references, by who does (queue 869): an atom {OWNER #{L ...}}, OWNER nil for the
+;; function itself, else a nested function's L; nil where a reference is none of the program's (a nested function's own id)
+(def ^:dynamic *fn-refs* nil)
+(def ^:dynamic *owner* nil)
 
 (defn- emit! [cmd] (.add ^ArrayList (:out *p*) cmd))
 
@@ -187,6 +191,7 @@
     (let [^HashMap ks (:fkeys *p*) ^ArrayList fs (:fns *p*)
           l (or (.get ks key) (let [l (.size fs)] (.add fs [key nm]) (.put ks key l) l))]
       (item-ref! [:f l] [:f l])
+      (when *fn-refs* (swap! *fn-refs* update *owner* (fnil conj #{}) l))
       (symbol (str "?f" l)))
   (let [^HashMap fs (:fns *p*)]
     (or (.get fs key)
@@ -3163,15 +3168,26 @@
     "a_fetch_add" "a_inc" "a_or" "a_or_64" "a_spin" "a_store" "a_swap" "abort_native" "fabs" "feclearexcept" "fegetenv"
     "fegetround" "feraiseexcept" "fesetenv" "fetestexcept" "longjmp" "setjmp" "siglongjmp" "sigsetjmp" "sqrt" "syscall_cp_asm"})
 
+(def builtin-calls
+  "The X of the library builtins __builtin_X that gcc 15.2 -O0 calls as the function X (gcc/builtins.def) and musl 1.2.6 does not
+  define, so that gcc's link refuses a program whose kept code calls one and that does not define X (queue 869). Only
+  roundeven, seen in gcc's output (s01, test/c/static-kept/README.md), and its f and l spellings, defined as it is
+  (builtins.def:641-643). Another unimplemented builtin is not named by this rule (a known gap: gcc may expand it inline)."
+  #{"roundeven" "roundevenf" "roundevenl"})
+
 (defn unresolved-fns
   "The rule of an unresolved function (after-tags 47 and 82; queues 833 and 837), one for C's link (arbace.c.runtime's
   check-unresolved, the composed path's) and LLVM's direct emission (arbace.kernel.llvm.emit): of the names `refs` a program's
   own units reference (a direct call or an address taken, a weak declaration's reference as any other; a call through a
   pointer names nothing), those that `defined?` does not define, that are not ci's natives (ci-natives), not spelled
   __builtin_ (a native of the machine's, or a builtin's library function under its own name) nor the X of a __builtin_X
-  `refs` holds, and not in `allowed` (the program's exceptions, test/c/link-unresolved.edn's); sorted."
+  `refs` holds, and not in `allowed` (the program's exceptions, test/c/link-unresolved.edn's); sorted. A __builtin_X of
+  builtin-calls that is not itself defined is a reference to X, as gcc calls it."
   [refs defined? allowed]
-  (let [refs (set refs)]
+  (let [refs (set refs)
+        refs (into #{} (map (fn [^String r] (let [x (when (str/starts-with? r "__builtin_") (subs r 10))]
+                                              (if (and x (contains? builtin-calls x) (not (defined? r))) x r))))
+                   refs)]
     (vec (sort (for [^String r refs
                      :when (not (or (defined? r) (contains? ci-natives r) (contains? allowed r)
                                     (str/starts-with? r "__builtin_") (contains? refs (str "__builtin_" r))))]
@@ -3179,23 +3195,24 @@
 
 (defn kept-refs
   "The function names a unit's fragment (unit-fragment's) references from what gcc -O0 keeps of the unit (queue 837's review,
-  M2): its functions of external linkage, its objects (their initializers) and the static functions those reach, a call or an
-  address taken; an unreferenced static function's own references are not the program's (gcc emits no such function; ci's
-  link keeps it, never called). An alias's target is a reference (L1: `f` aliased to an undefined `g`). Code a constant
+  M2; queue 869): its functions of external linkage, its static functions, called or not, its objects (their initializers), and
+  what those reach, a call or an address taken, of the ones gcc emits only when reached: a static function marked :inline
+  (static-lazy), a static alias, and a nested function (a candidate's :unreached are the references of those nothing reaches).
+  gcc 15.2, gcc/cgraphunit.cc:488-501. An alias's target is a reference (L1: `f` aliased to an undefined `g`). Code a constant
   condition or a return leaves dead in a kept function still references (SPEC.md §13.12, \"Where they differ\")."
   [fr]
   (let [fns (:fns fr)
-        static? (fn [k] (and (vector? k) (= :self (first k))))
-        statics (group-by :k (filter #(static? (:k %)) (:fcands fr)))
-        refs-of (fn [c] (concat (for [ev (:ev (:item c)) :when (= :f (first ev))] (first (fns (second ev))))
+        lazy? (fn [c] (or (:inline c) (and (:alias c) (vector? (:k c)))))
+        lazies (group-by :k (filter lazy? (:fcands fr)))
+        refs-of (fn [c] (concat (let [un (set (:unreached c))]
+                                  (for [ev (:ev (:item c)) :when (and (= :f (first ev)) (not (un (second ev))))] (first (fns (second ev)))))
                                 (when (and (:alias c) (:fn c)) [(if-let [te (:te c)] (:k te) (:alias c))])))]
-    (loop [todo (into (vec (:objs fr)) (remove #(static? (:k %)) (:fcands fr))) seen #{} refs #{}]
+    (loop [todo (into (vec (:objs fr)) (remove lazy? (:fcands fr))) seen #{} refs #{}]
       (if-let [c (peek todo)]
         (let [rs (refs-of c)
-              ss (remove seen (filter static? rs))]
-          (recur (into (pop todo) (mapcat statics (distinct ss))) (into seen ss) (into refs (filter string? rs))))
+              ss (remove seen (filter lazies rs))]
+          (recur (into (pop todo) (mapcat lazies (distinct ss))) (into seen ss) (into refs (filter string? rs))))
         refs))))
-
 (defn- nested-defns
   "The c/defn forms of a function body's blocks, not those inside them (CS321 (a))."
   [body]
@@ -3251,16 +3268,30 @@
         nf (or (nested-of e) (refuse :builder "an unregistered nested function " (:name e)))]
     (binding [*outer* (conj *outer* *f*)
               *switch* nil *vla-block* nil *vla-stack* [] *vla-brk* 0 *vla-cont* 0 *static-init* false]
-      (build-code d nf))))
+      (let [id (binding [*fn-refs* nil] (fn-id (:key nf) (:name nf)))]
+        (binding [*owner* (if (:frag *p*) (.get ^HashMap (:fkeys *p*) (:key nf)) id)]
+          (build-code d nf))))))
+
+(defn- unreached
+  "Of a function's references by owner (*fn-refs*), those that only nested functions it never reaches make (queue 869): a vector
+  of the fragment's numbers, nil when there are none."
+  [refs]
+  (let [reach (loop [todo [nil] seen #{nil}]
+                (if-let [[o & more] (seq todo)]
+                  (let [ns (remove seen (filter #(contains? refs %) (get refs o)))]
+                    (recur (into (vec more) ns) (into seen ns)))
+                  seen))
+        kept (set (mapcat refs reach))]
+    (seq (sort (remove kept (distinct (mapcat val refs)))))))
 
 (defn build-fn
   "A c/defn: its (code ...) command, or (native ...) for a body of inline assembly; its nested functions' code commands
-  (CS321 (a)) in its metadata's :ci/extra."
+  (CS321 (a)) in its metadata's :ci/extra, and in :ci/unreached the functions only those nothing reaches reference (queue 869)."
   [f]
-  (binding [*nested* (atom {}) *nested-out* (ArrayList.) *outer* []]
+  (binding [*nested* (atom {}) *nested-out* (ArrayList.) *outer* [] *fn-refs* (atom {}) *owner* nil]
     (let [cmd (build-code f nil)]
       (if (pos? (.size ^ArrayList *nested-out*))
-        (with-meta cmd {:ci/extra (vec *nested-out*)})
+        (with-meta cmd {:ci/extra (vec *nested-out*) :ci/unreached (unreached @*fn-refs*)})
         cmd))))
 
 (defn- build-code
@@ -3396,6 +3427,33 @@
         (walk (get m k))))
     [(contains? names "weak") @alias]))
 
+(defn- attr-names
+  "The names of the attributes of a declaration's metadata, __x__ as x (a name in an attribute's arguments is none)."
+  [m]
+  (set (for [k [:c/attrs :c/after-attrs :c/decl-attrs :c/gnu-attrs :c/def-attrs :c/end-attrs :c/decl-end-attrs]
+             a (get m k)
+             x (if (and (seq? a) (#{"__attribute__" "__attribute"} (name (first a)))) (rest a) [a])
+             :let [n (if (coll? x) (first x) x)]
+             :when (symbol? n)]
+         (str/replace (name n) #"^__|__$" ""))))
+
+(defn- static-lazy
+  "The keys (global-key's) of the static functions a unit defines that gcc -O0 emits only when something it keeps reaches them
+  (queue 869): those its file-scope declarations ds declare inline or always_inline, up to the definition, and none a
+  constructor, a destructor or used. gcc 15.2: finalize_function's force_output and needed_p (gcc/cgraphunit.cc:488-501,
+  :240-275), and merge_decls, which takes inline from a declaration \"unless its definition was passed already\"
+  (gcc/c/c-decl.cc:2975-3000). Every other static function is emitted, called or not."
+  [ds]
+  (let [by (group-by first (for [d ds :let [e (ex-res (second d)) m (meta (second d))]
+                                 :when (and (map? e) (= :fn (:kind e)) (= :i (:linkage e)))]
+                             [(global-key e) (= 'c/defn (first d)) (boolean (:inline m)) (attr-names m)]))]
+    (set (for [[k rs] by
+               :let [[before after] (split-with (complement second) rs)]
+               :when (and (seq after)
+                          (some (fn [[_ _ in as]] (or in (as "always_inline"))) (concat before (take 1 after)))
+                          (not-any? (fn [[_ _ _ as]] (some as ["constructor" "destructor" "used"])) rs))]
+           k))))
+
 (defn- ex-res-name
   "The file-scope entry named n in unit u (an alias's target)."
   [u ^String n]
@@ -3451,7 +3509,8 @@
     (throw (ex-info a {}))))
 
 (defn- frag-item
-  "An item built by (thunk), its command: {:ev [reference ...] :text TEXT}, or {:ex EX} when the build throws."
+  "An item built by (thunk), its command: {:ev [reference ...] :text TEXT}, or {:ex EX} when the build throws; in its metadata
+  :unreached, the functions only its nested functions that nothing reaches reference (queue 869)."
   [thunk]
   (let [ev (ArrayList.)]
     (binding [*item* {:ev-list ev :seen (java.util.HashSet.)}]
@@ -3460,7 +3519,7 @@
               ;; a function's nested functions' commands (CS321 (a)) on the lines after its own
               text (binding [*print-length* nil *print-level* nil]
                      (str/join "\n" (map pr-str (cons cmd (:ci/extra (meta cmd))))))]
-          {:ev (vec ev) :text text})
+          (with-meta {:ev (vec ev) :text text} {:unreached (:ci/unreached (meta cmd))}))
         (catch Exception x {:ex (ex-of x)})))))
 
 ;; File-scope asm (queue 522c; the user's decision of 2026-11-22, journal ead97197e: assembled by repr/asm and run on x86i, as
@@ -3554,7 +3613,9 @@
 (defn unit-fragment
   "A checked unit {:rd :results :std :unsigned-char} built alone: {:fns [[KEY NAME] ...] :sts [SPEC ...] :objs [CANDIDATE ...]
   :fcands [CANDIDATE ...]}, plain data (printed and read back by arbace.c.musl's cache). A key of internal linkage is
-  [:self NAME] until link-text puts the unit's index in it."
+  [:self NAME] until link-text puts the unit's index in it. A function's candidate holds :inline true when gcc -O0 emits it only
+  if something it keeps reaches it (static-lazy), and :unreached, the numbers of the functions only its nested functions that
+  nothing reaches reference, when there are any (queue 869; kept-refs reads both)."
   [u]
   (binding [*p* (new-frag)]
     (let [u (assoc u :idx :self :forms (unit-forms (:rd u)))
@@ -3593,6 +3654,7 @@
                                                             stores (binding [*static-init* true *f* fs]
                                                                      (build-init-stores t (list 'g (sph l)) (nth f 2) false))]
                                                         (init-cmd fs stores)))))))))
+            lazy (binding [*u* u] (static-lazy (decls)))
             fcands (binding [*u* u *cfg* ucfg]
                      (vec (for [d (decls)
                                 :let [e (ex-res (second d))
@@ -3604,7 +3666,11 @@
                                     ent (fn [x] (cond-> {:k (global-key x) :name (:name x)}
                                                   (not fn?) (into (zipmap [:size :align :err] (obj-size x)))))]
                                 {:k (global-key e) :weak (boolean weak) :alias alias :fn fn? :e (ent e) :te (when te (ent te))})
-                              {:k (global-key e) :weak (boolean weak) :item (frag-item #(build-fn d))}))))
+                              (let [k (global-key e) item (frag-item #(build-fn d)) un (:unreached (meta item))]
+                                (cond-> {:k k :weak (boolean weak)}
+                                  (contains? lazy k) (assoc :inline true)
+                                  un (assoc :unreached (vec un))
+                                  true (assoc :item item)))))))
             ;; queue 522c: the functions of the unit's file-scope asm, after its C ones
             acands (binding [*u* u *cfg* ucfg]
                      (vec (for [af (file-asm-funcs (:forms u))

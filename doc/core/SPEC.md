@@ -1714,20 +1714,37 @@ the same table, so the two paths agree.
   references are asked: not the layer's, not musl's.
 - **C's link** (the composed path, `bin/ci check`, llvmi's check, the kernel's C runs: a program linked under its id): the
   names in the function references of what gcc -O0 keeps of the program's own units (`arbace.c.build/kept-refs`, 837's review,
-  M2): each unit's functions of external linkage, its objects' initializers, and the static functions those reach. These are
-  the builder's `fn-id`s: a call by name, an address taken, a weak declaration's reference, an alias's target. A static
-  function nothing references names nothing (gcc does not emit it; ci's link keeps it, never called). A declaration nothing
+  M2; queue 869): each unit's functions of external linkage, its static functions, called or not, its objects' initializers,
+  and what those reach of the functions gcc emits only when reached (below). The references are the builder's `fn-id`s: a
+  call by name, an address taken, a weak declaration's reference, an alias's target. A declaration nothing
   uses names nothing; a call through a pointer names nothing. musl's own references are not asked. musl leaves some functions undefined (`__libc_calloc`, which atexit.c calls past 32
   handlers), and only paths these programs never take call them.
+- **The static functions gcc -O0 emits** (queue 869, read in gcc 15.2's source and seen in its output, test/c/static-kept/README.md:
+  s01, a plain static function nothing calls, is in the object, and the link fails on its undefined `roundeven`; s02, the same
+  function `static inline`, is not, and the program links). Without optimization, `finalize_function` (gcc/cgraphunit.cc:488-501)
+  forces out every function but one that is `inline`, `always_inline`, nested, comdat or external. So:
+  - a plain static function is kept, called or not, `unused` or not;
+  - a static function declared `inline` or `always_inline` is kept only when something kept reaches it, by a call or an address.
+    Either word counts on a declaration up to the definition, not after it (`merge_decls`, gcc/c/c-decl.cc:2975-3000);
+  - a constructor, a destructor and a `used` function are kept though `inline` (`needed_p`, gcc/cgraphunit.cc:240-275), whichever
+    declaration says so;
+  - a nested function is kept only when its enclosing function, kept, reaches it. Its calls stand in its parent's item, so the
+    candidate lists those that only unreached nested functions make (`:unreached`), and kept-refs leaves them out.
+
+  The builder marks the second kind `:inline true` in the fragment (`static-lazy`), and the kernel's fragment unit carries the
+  mark (it refuses a function with nested functions, its item several commands). A `__builtin_roundeven` (and its f and l) that nothing defines is a reference to `roundeven`, as gcc calls it
+  (`builtin-calls`); no other unimplemented builtin is named by this link (§14 of doc/c/SPEC.md).
 - **Where they differ:**
   - **What each path folds.** Each path names what its own code still calls. C's builder folds some constant conditions: of the
     nine torture programs gcc links that name `link_error`, ci's builder keeps the call in two. clang -O0 folds others. The rule
     is the same; the code it reads is each path's. Inside a kept function, C's link still counts a call gcc -O0 drops as dead
     code: `if (0) nowhere();` and a call after `return` are refused (837's review, M2, the probes dead-if0.c and
     dead-after-return.c, which the base linked). gcc's verdicts on them are owed to the oracle tier. Folding them is 837-2 (c).
-  - **The unreferenced static function** (837's review, M2): the direct path counts every function of the module's fragment;
-    C's link only what kept-refs reaches. A module's internal function nothing calls is LLVM's to drop (clang -O0 does not
-    emit an unused static), so no llvmi module has been seen to differ.
+  - **The unreached inline function** (837's review, M2; queue 869): the direct path counts every function of the module's
+    fragment; C's link leaves out a static inline function nothing kept reaches. A module's IR has no `inline` for it to read
+    (the lowered C declares an internal function plain static), so the two agree on every internal function a module holds.
+  - **An inline definition of external linkage** that gcc emits no body of (C99's without `extern`, `gnu_inline`'s) still counts
+    here as any external function does; queue 854's `inline-only` is that rule (the merge note below).
   - **"Defined".** The direct path asks musl's index by name (`:by-name`). C's link asks the linked program's text: a `code`,
     `native` or `mcode` command for the name's id, or a `fnalias` whose chain of targets ends at one (837's review, L1: an
     alias of an undefined function linked and faulted with 139, where gcc refuses it at compile time). This is the same set,
@@ -1782,13 +1799,13 @@ the same table, so the two paths agree.
 - Torture's `link_error` programs. Fifteen files of gcc 9.1's torture tree name it. builtins/lib/main.c is a helper, and the
   four builtins/ tests gcc cannot link (no main), so the corpus does not run them. Nine gcc links at -O0, and C's builder already
   folds seven of their calls. Refused by C's link: ieee/fp-cmp-7.c (gcc: "undefined reference to `link_error'", not in C's
-  records), 20030330-1.c (linked again since the fix round: its call is in a static function nothing references) and
-  medce-1.c. Refused by the direct path: tx-O0.ieee.fp-cmp-7 (§13.11), now by llvmi's composed path too.
+  records), 20030330-1.c (its call is in a plain static function, which gcc emits; gcc folds the constant-false `if` around
+  it, queue 869) and medce-1.c. Refused by the direct path: tx-O0.ieee.fp-cmp-7 (§13.11), now by llvmi's composed path too.
 - The mutant: `check-unresolved` returning the text unchecked (the id kept for an unresolved name). llvm-sample's `llvm-undef.ll
   C's link` row and its `llvm-uncalled.ll both links` row catch it.
 
 **837's review, the fix round** (each control failing at 3f35a4251, each mutant an overlay of arbace/c/runtime.ae, caught by
-llvm-sample, now 30 rows):
+llvm-sample, 30 rows then, 31 since queue 869):
 - H1, the scope: `llvm-uncalled.ll both links` now requires C's link with no id to link it, and refuses it under an id with no
   row. The probes (837's review's): OCaml's one-line stub as `bin/oi` links stubs, GHC's ffi002_c.c as `bin/hsi cnodes` links
   it, and a C file taking `pysqlite_func`'s address through `bin/ci nodes` with the checkout's builder: each refused at
@@ -1796,15 +1813,16 @@ llvm-sample, now 30 rows):
 - M1: `llvm-undef.ll C's AOT link`, link-traced refusing as link-text does (mutant: link-traced unchecked). And C's judge
   (`arbace.c.run/compare-record`): a row recorded refused `link-unresolved: ...` that now passes is a regression, no longer an
   improvement (after-tag 132's rule, scoped to the link's refusals).
-- M2, L1, L4: test/core/kernel/c-unresolved.c, refused naming exactly `addr_code addr_init alias_name alias_target`: two
-  address-only functions (code and an initializer), an alias of an undefined function, and not `dead_static_only`, which only
-  an unreferenced static function calls. test/core/kernel/llvm-addronly.ll: two address-only functions on the composed path.
+- M2, L1, L4: test/core/kernel/c-unresolved.c, refused naming exactly `addr_code addr_init alias_name alias_target
+  plain_static_only`: two address-only functions (code and an initializer), an alias of an undefined function, what an
+  unreferenced plain static function calls (since queue 869), and not `inline_static_only`, which only an unreferenced static
+  inline function calls. test/core/kernel/llvm-addronly.ll: two address-only functions on the composed path.
   Mutants: every fragment reference counted; a fnalias counted as defined; calls alone counted.
 - L2: `link-unresolved.edn's classes` (a `:refuse` row refused by the reader; mutant: the class unchecked) and
   `link-unresolved.edn's stale row` (a row added for llvm-uncalled, `*link-table*` a control's copy: refused naming it;
   mutant: no stale refusal). llvm-direct's verb exits 1 on a stale row.
 - L3: the controls `ci-natives-other-local` and `ci-natives-unknown-form`.
-- The C probes moved (837's review's p/c, by nodes-list under their ids): static-uncalled.c links again (as at the base); alias.c
+- The C probes moved (837's review's p/c, by nodes-list under their ids): static-uncalled.c linked again there (refused since queue 869, as gcc's link refuses its shape, s01); alias.c
   and alias2.c are refused (`f g`), at the base linked, alias2.c then faulting with 139. The others as at 3f35a4251.
 - The caches the review found (H1): OCaml's cstubs key (bin/oi's cstubs_nodes) takes arbace/c, and Haskell's C node program
   (bin/lib/hsi/check's c.ok) holds arbace/c's hash. Before, a reused checkout's warm caches served node programs an older C link
@@ -1813,7 +1831,7 @@ llvm-sample, now 30 rows):
 **The rows that moved** (each from `:pass` to the link's refusal, at eval and AOT alike: C's rows `:refused "link-unresolved:
 the link: ..."`, llvmi's `:build "refused link-unresolved: the link: ..."`):
 - C (test/c/check-linux-amd64.edn and check-aot-linux-amd64.edn; the whole run corpora's 2,359 programs built by the tip's link,
-  these three refused; 20030330-1.c, refused at 3f35a4251, links again since 837-6):
+  these three refused; 20030330-1.c, refused at 3f35a4251, linked again by 837-6 and is refused since queue 869, class `:link-test`):
   - torture-execute/medce-1.c (`link_error`), gcc-c23-run/gcc.dg/c23-unreachable-1.c (`not_defined`, after
     `unreachable ()`): class `:link-test`, gcc's link tests whose call gcc folds and ci's builder keeps;
   - benchmarksgame/nbody-4.c, seven `_mm_` functions: class `:intrinsics-declared`. Arbace's <xmmintrin.h> and <emmintrin.h>
@@ -1841,7 +1859,7 @@ the link: ..."`, llvmi's `:build "refused link-unresolved: the link: ..."`):
   exports, known only after its dump, so bin/lib/hsi/check would pass them to cnodes. Each crop's records would be re-run
   cold.
 - **837-2. A call the reference compiler folds and ci's builder keeps** (gcc's link tests medce-1.c and c23-unreachable-1.c;
-  20030330-1.c until 837-6). (a) Refused: the test's own verdict is its link, and ci's builder does not fold the call, so the test fails
+  20030330-1.c until 837-6, and again since queue 869). (a) Refused: the test's own verdict is its link, and ci's builder does not fold the call, so the test fails
   as its author meant. Class `:link-test`, two C rows move. (b) Recorded as uncalled in test/c/link-unresolved.edn, so the
   passes stay. (c) ci's builder folds what gcc -O0 folds (`__builtin_constant_p` of a parameter, an `if (0)` body entered by a
   label). **Recommended and built: (a)**; (c) would win them back.
@@ -1851,25 +1869,51 @@ the link: ..."`, llvmi's `:build "refused link-unresolved: the link: ..."`):
   header says, class `:intrinsics-declared`. (b) Exempted until ci has SIMD. **Recommended and built: (a).**
 - **837-5. An unresolved extern_weak function on C's link.** It is refused like the others, as 833-5 (a) on the direct path.
   Linking it as null on both paths is after-tag 75's.
-- **837-6. A call gcc -O0 does not emit** (837's review, M2). (a) Count what gcc -O0 keeps of each unit: the external
-  functions, the objects and the static functions they reach (kept-refs), so an unreferenced static helper links again; dead
-  code inside a kept function still counts (stated under "Where they differ"). (b) Count every reference and record the static
-  case as a class. **Recommended and built: (a)**. It moves one row back to `:pass`, eval and AOT:
-  torture-execute/20030330-1.c, whose `link_error` call is in `usb_hub_port_wait_reset`, a static function nothing calls (as
-  at the base). The C run corpora's 2,359 programs linked under their ids: 2,356 linked, 3 refused (medce-1.c,
-  c23-unreachable-1.c, nbody-4.c); llvmi's 549 modules that do not unwind as at 3f35a4251 (only tx-O0.ieee.fp-cmp-7 refused).
+- **837-6. A call gcc -O0 does not emit** (837's review, M2; corrected by queue 869). (a) Count what gcc -O0 keeps of each unit;
+  dead code inside a kept function still counts (stated under "Where they differ"). (b) Count every reference and record the
+  static case as a class. **Recommended and built: (a)**, confirmed by the user 2026-12-20 as 837 then built it, with a wrong
+  premise: that gcc emits no static function nothing references. It emits every one that is not `inline`, `always_inline` or
+  nested ("The static functions gcc -O0 emits" above). Queue 869 keeps (a) and corrects what it counts. **Open for the user:**
+  the correction moves one row, eval and AOT, from `:pass` to the link's refusal, class `:link-test`:
+  torture-execute/20030330-1.c, whose `link_error` call is in `usb_hub_port_wait_reset`, a plain static function nothing calls.
+  gcc links that program for another reason: the call stands under `if (__builtin_constant_p (delay))`, which is 0 at -O0, and
+  gcc folds the `if` away. That is 837-2's case, and 837-2 (a) as ruled refuses it; 837-2 (c) would win it back.
 - **837-7. A stale row of test/c/link-unresolved.edn** (837's review, L2). (a) C's link refuses the program under its id naming
   the row, and llvm-direct fails on it. (b) Printed only, as 833 built. **Recommended and built: (a)**: a table of exceptions
   that no judge can find stale would let a row outlive its reason.
 
+**Queue 869's merge note, with queue 854** (026465a84, not merged here). Two walks over the same fragments, and both stay:
+- `kept-refs` (here) answers "which undefined functions would gcc's link see?". Its roots are what gcc -O0 emits: every object,
+  every external function and every plain static one, called or not.
+- `unimplemented-builtin` (854) answers "can a run get to a builtin ci lacks?". Its roots are the objects and the external
+  functions; every static function waits until something reaches it. A plain static function nothing calls is a root of the
+  first and not of the second: s01 shape with a builtin gcc expands inline links under gcc, and ci can run it.
+- One rule, one mark. Both read `:inline true` on a candidate as "gcc emits it only when reached". 854 sets it by `inline-only`
+  (external linkage, a set of names), this by `static-lazy` (internal linkage, a set of keys). A name is its own key, so at the
+  merge the set is `(into (inline-only ds std) (static-lazy ds))`, asked with `global-key` as both do.
+- What the merge must do: (1) unite the two sets; kept-refs then leaves 854's unreached external inline definitions out with no
+  change of its own (its controls j1 to j5 under a program's id link, as gcc's do); (2) the candidate's keys keep the
+  order `[:k :weak :inline :item]` (arbace/kernel/llvm.ae's `fcand-keys`; 854 writes `:inline` last, and the fragment
+  unit refuses that); (3) 854's `[:b NAME]` events pass kept-refs, which reads `[:f L]` alone; (4) 854 counts a nested function's
+  calls as its parent's, called or not, and may read `:unreached` later.
+
+**Queue 869's controls** (each failing at 150bf2058 but s02's, which links at both): `c.judge-test/static-functions-kept` (gcc's two
+answers, 24 small programs, the mark through the fragment unit), llvm-sample's `static-kept's s01 and s02 C's link` and
+`c-unresolved.c C's link`, and ci-run's static-inline-dead.c, run at eval and AOT. Mutants, overlays of arbace/c/build.ae, each
+caught by the judge test: a plain static function dropped (837's rule), an inline one always kept, a nested one's calls always
+its parent's, a constructor and a destructor dropped, `used` dropped, `inline` counted after the definition, `always_inline`
+not counted, `builtin-calls` empty.
+
 **For the main host:**
-- `bin/ci check` whole and `bin/ci check --aot` whole (`--record` should change only the three rows above);
+- `bin/ci check` whole and `bin/ci check --aot` whole (`--record` should change only the rows above, 20030330-1.c and ci-run's
+  static-inline-dead.c among them);
 - `bin/llvmi check` and `bin/llvmi check --aot` whole (only tx-O0.ieee.fp-cmp-7 moves), and `bin/llvmi check --essential`;
 - `bin/core-kernel llvm-direct` whole (llvm-uncalled.ll among its fixtures), `bin/core-kernel llvm`, `bin/core-kernel c` and the
   flat steps (they bind `*link-id*` now);
 - `bin/reap` and `bin/crops-score` after the records (C's eval and AOT cells, LLVM's);
 - the oracle tier: lli on llvm-uncalled.ll (status 0, its header's line); `opt -passes=verify` on it; gcc -O0 on 837's review's
-  probes dead-if0.c, dead-after-return.c and static-uncalled.c (the review expects each to link and exit 0), and on alias.c and
+  probes dead-if0.c and dead-after-return.c (the review expects each to link and exit 0) and static-uncalled.c (expected refused,
+  as s01 is), on test/c/run/static-inline-dead.c (expected to link and exit 0), and on alias.c and
   alias2.c (expected refused at compile time) and weak.c (expected to link and exit 0);
 - with cold caches: `bin/oi check`'s rows with C stubs and `bin/hsi check`'s FFI programs (ffi002, T5402), and `bin/pyi-clib
   verify sqlite`, which the keys now rebuild.

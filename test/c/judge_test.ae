@@ -1977,3 +1977,57 @@
       (is (re-find #"3:1: '#embed' not supported in traditional C" (first (get ts 3)))))
     (let [r (rd "trad2.c" "#if __has_embed(__FILE__ limit(6))\n#endif\n" [] :preprocess)]
       (is (= :ok (:status r)) "C23's __has_embed without -traditional-cpp"))))
+
+(deftest static-functions-kept
+  ;; queue 869 (doc/core/SPEC.md §13.12, 837-6): what gcc -O0 keeps of a unit's static functions (gcc 15.2,
+  ;; gcc/cgraphunit.cc:488-501), by the functions C's link finds unresolved: each nowhere_X is called from one place
+  (let [w (str (System/getProperty "user.dir") "/.tmp/ci-judge-test-static-kept")
+        h (host/load-host "test/c/host")
+        unresolved (fn [dir name]
+                     (let [u (run/read-unit h ["-std=gnu23"] dir name)
+                           _ (is (= :ok (:status u)) (str name ": " (:message u)))
+                           fr ((resolve 'arbace.c.build/unit-fragment) u)
+                           defs (set (map :k (:fcands fr)))]
+                       ((resolve 'arbace.c.build/unresolved-fns) ((resolve 'arbace.c.build/kept-refs) fr) #(contains? defs %) #{})))
+        of (fn [text] (put-files w {"a.c" (str "void nowhere (void);\n" text "\n")}) (unresolved w "a.c"))
+        kept ["nowhere"]
+        main " int main (void) { return 0; }"]
+    ;; gcc's own answers (test/c/static-kept/README.md)
+    (is (= ["roundeven"] (unresolved "test/c/static-kept" "s01-static-dead.c")))
+    (is (= [] (unresolved "test/c/static-kept" "s02-static-inline-dead.c")))
+    (doseq [[want text]
+            [;; a plain static function is kept, called or not
+             [kept (str "static void u (void) { nowhere (); }" main)]
+             [kept (str "static __attribute__((unused)) void u (void) { nowhere (); }" main)]
+             ;; an inline, an always_inline one and what only those call, when reached
+             [[] (str "static inline void u (void) { nowhere (); }" main)]
+             [[] (str "static __attribute__((always_inline)) void u (void) { nowhere (); }" main)]
+             [[] (str "[[gnu::__always_inline__]] static void u (void) { nowhere (); }" main)]
+             [[] (str "static inline void v (void) { nowhere (); } static inline void u (void) { v (); }" main)]
+             [kept (str "static inline void v (void) { nowhere (); } static void u (void) { v (); }" main)]
+             [kept (str "static inline void u (void) { nowhere (); } static void (*p) (void) = u;" main)]
+             [kept (str "static inline void u (void) { nowhere (); } void x (void) __attribute__((alias (\"u\")));" main)]
+             ;; a constructor, a destructor and a used one are kept, whichever declaration says so
+             [kept (str "static inline __attribute__((constructor)) void u (void) { nowhere (); }" main)]
+             [kept (str "static inline __attribute__((constructor (101))) void u (void) { nowhere (); }" main)]
+             [kept (str "static inline __attribute__((__destructor__)) void u (void) { nowhere (); }" main)]
+             [kept (str "static inline void u (void) { nowhere (); }" main " static void u (void) __attribute__((used));")]
+             ;; inline counts up to the definition (gcc/c/c-decl.cc's merge_decls)
+             [[] (str "static inline void u (void); static void u (void) { nowhere (); }" main)]
+             [kept (str "static void u (void) { nowhere (); } static inline void u (void);" main)]
+             ;; a nested function is kept when its parent, kept, reaches it; its parent's other calls always
+             [[] "int main (void) { void n (void) { nowhere (); } return 0; }"]
+             [kept "int main (void) { void n (void) { nowhere (); } nowhere (); return 0; }"]
+             [kept "int main (void) { void n (void) { nowhere (); } n (); return 0; }"]
+             [kept "int main (void) { void n (void) { nowhere (); } void (*volatile p) (void) = n; return 0; }"]
+             [[] "int main (void) { void m (void) { nowhere (); } void n (void) { m (); } return 0; }"]
+             [kept "int main (void) { void m (void) { nowhere (); } void n (void) { m (); } n (); return 0; }"]
+             [[] "static inline void u (void) { nowhere (); } int main (void) { void n (void) { u (); } return 0; }"]
+             ;; a __builtin_roundeven is gcc's call of roundeven: the program's own, when it defines one
+             [["roundeven"] "int main (void) { volatile double d = 1; return __builtin_roundeven (d); }"]
+             [[] (str "double roundeven (double x) { return x; } static double u (double x) { return __builtin_roundeven (x); }" main)]]]
+      (is (= want (of text)) text))
+    ;; the mark :inline through the kernel's fragment unit, byte for byte
+    (let [fr ((resolve 'arbace.c.build/unit-fragment) (run/read-unit h ["-std=gnu23"] "test/c/static-kept" "s02-static-inline-dead.c"))]
+      (is (some :inline (:fcands fr)))
+      (is (= [:pass ""] (take 2 ((requiring-resolve 'arbace.kernel.llvm/fragment-judge) fr "s02-static-inline-dead.c")))))))
