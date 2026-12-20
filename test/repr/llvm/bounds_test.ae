@@ -23,6 +23,11 @@
     first, about 400 B each, and a 30 MB type or 15 MB of metadata ran out of memory under 8 GiB); a type 5,000,000 deep
     (30 MB) and metadata 5,000,000 deep (15 MB) refused by name; the forms read from the tokens lexed as asked the forms
     read from all of them lexed first.
+  - Past the :eof (853's review, F1): a string attribute's `=` with no value before the end of the text
+    (`declare void @f() \"a\"=`, and a define's) is not read as a module, by read-module or by read-module-items: the
+    reader steps past the :eof there, and the cursor throws as the arrays of the whole text did (the base's
+    ArrayIndexOutOfBoundsException), not a lookahead's clamp to the :eof (which read the declaration as a module). Only
+    \"not a module\" is asserted: what the reader should say there is after-tag 191's.
   - REPR_LLVM_MAX_NEST (842's review, L2): a value not decimal digits naming 1 to 2^63-1 refused by name, the variable
     named (here max-nest-of on each; bounds-test.bash runs the namespace with abc, 0 and 20 in the environment).
   - The negative controls, each by the same judge: the bound lifted, the 50-deep modules read (the refusal's judge fails); the
@@ -58,6 +63,21 @@
   (try (rd/read-module text) [:read]
        (catch arbace.lang.ExceptionInfo e [:refused (.getMessage e) (:llvm/refused (ex-data e))])
        (catch Throwable e [:throw (str (class e))])))
+
+(def ^:private past-eof
+  "Texts whose reading steps past the :eof (853's review, F1): a string attribute's `=` at the end of the text, in a
+  declaration (whose header then ends, no body asked for) and in a definition (whose body's error is then raised)."
+  [["a declaration's string attribute `\"a\"=` at the end of the text" "declare void @f() \"a\"="]
+   ["the same, a newline after `=`" "declare void @f() \"a\"=\n"]
+   ["a definition's string attribute `\"a\"=` at the end of the text" "define void @f2() \"patchable-function-entry\"="]])
+
+(defn- not-a-module?
+  "The :eof's judge: neither read-module nor read-module-items (partial) reads `text` as a module (each throws, or the
+  partial reading carries its error)."
+  [^String text]
+  (and (not= [:read] (read-verdict text))
+       (try (let [[_ _ e] (rd/read-module-items text true)] (some? e))
+            (catch Throwable _ true))))
 
 (defn- refused-by-name? [[v msg cls] bound]
   (and (= v :refused) (= cls :nest) (str/includes? (str msg) (str "the parse nests beyond MAX-NEST (" bound ")"))))
@@ -183,7 +203,11 @@
     [:m 5 "THROW llvm print: metadata: 5"]
     [:m (! [(bogus)]) "THROW llvm print: metadata: (bogus)"]
     [:t [(bogus) 1] "THROW llvm print: type: (bogus)"]
-    [:m (!DIFoo :k (bogus 3)) "THROW llvm print: metadata: (bogus 3)"]])
+    [:m (!DIFoo :k (bogus 3)) "THROW llvm print: metadata: (bogus 3)"]
+    ;; (853's review, F2: the parts the recursive printer met after a child, deferred: its refusal first)
+    [:v (blockaddress (bogus)) "THROW llvm print: value: (bogus)"]
+    [:v (addrspacecast ptr (bogus 1) :k) "THROW llvm print: value: (bogus 1)"]
+    [:m (!DILocation :line (bogus) 5 2) "THROW llvm print: metadata: (bogus)"]])
 
 (def ^:private cases
   "Every case of type-str: the form and the text the recursive printer gave at e7ee0d0b3."
@@ -250,6 +274,9 @@
       (let [as-asked (rd/read-module text)
             all-first (let [t (rd/lex text)] (rd/token-arrays t) (rd/read-tokens t))]
         (check (and (seq as-asked) (= as-asked all-first)) (str what ": the forms of the tokens lexed as asked those of all lexed first"))))
+    ;; past the :eof (853's review, F1)
+    (doseq [[what text] past-eof]
+      (check (not-a-module? text) (str what ": not read as a module (" (first (read-verdict text)) ")")))
     ;; the printer
     (doseq [[t want] cases]
       (let [got (try (pr/type-str t) (catch Exception e (str "THROW " (.getMessage e))))]

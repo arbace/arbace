@@ -263,7 +263,13 @@ llvm-essential step:
   metadata 5,000,000 deep (30 MB, 15 MB) refused by name, and the forms of the tokens lexed as asked those of all of them
   lexed first (the side-by-side modules, each kind 40 deep);
 - type-str's cases and a type 200,000 deep printed within 10 s, its text the expected one;
-- value-str's, typed-str's and md-str's cases (52 hand forms, 8 of them refusals); a constant expression, a metadata
+- past the :eof (853's review, F1): a string attribute's `=` at the end of the text, in a declaration (`declare void @f()
+  "a"=`, with and without a newline) and in a definition, is not read as a module by read-module or by
+  read-module-items (partial). The reader steps past the :eof there, and the cursor throws as the base's arrays did; a
+  lookahead's clamp in its place read the declaration as a module. What the reader should report there is after-tag 191;
+- value-str's, typed-str's and md-str's cases (55 hand forms, 11 of them refusals: a blockaddress's malformed first
+  operand, a cast's malformed value before a malformed second type, and a specialized node's malformed field before a
+  malformed key, each refused as the base refused it, 853's review F2); a constant expression, a metadata
   tuple and a specialized node's field 100,000 deep printed within 10 s, their texts the expected ones, and at 1,000 and
   2,000 those of the recursive printer kept in the test; typed-str of the constant expression at 100,000;
 - its nine controls, the bound lifted for each kind, the whole text lexed first and the recursive printers (a type, a
