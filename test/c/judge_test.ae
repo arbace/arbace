@@ -607,7 +607,7 @@
         (is (some #(re-find #"class :by-tests can take no row" %) (run/class-problems "c.edn" (mapv #(dissoc % :tests) classes)))))
       (finally (doseq [f (reverse (file-seq work))] (.delete ^java.io.File f)))))
   ;; the committed files: no problem; every non-pass of the two records classed by C's judge as by reap's (the addendum:
-  ;; :speed-benchmarks and :ub-na, :match [], take their rows by :tests)
+  ;; :speed-benchmarks and :ub-na, :match [] before, take their rows: by :match and :programs since 852's review F1)
   (require 'reap.main)
   (let [reap-classify (resolve 'reap.main/classify)
         div (run/read-classes "test/c/divergences.edn")
@@ -619,24 +619,80 @@
       (is (= (:id (reap-classify cs {:id id :result r :reason reason})) (run/classify cs row)) (str recf " " id)))
     (is (= :speed-benchmarks (run/classify div ["compcert/chomp.c" :fail "differ status timeout (gcc 0)"])))
     (is (= :ub-na (run/classify div ["mir/lacc/union-bitfield.c" :fail "known ub: a union's member read beyond the member initialized (-O0 and -O2 differ) (differ status 0 (gcc 1))"]))))
-  ;; the refusals, each naming its class: a key the judge does not read (reap's :programs; the dg judge's :tests), no :match
+  ;; the refusals, each naming its class: a key the judge does not read (reap's :levels; the dg judge's :tests), no :match
   ;; regex and no :tests, a :match not of regexes, an :id twice
-  (let [ps (run/class-problems "c.edn" [(class-of :a :design :match [#"x"] :programs ["c/a.c"])
+  (let [ps (run/class-problems "c.edn" [(class-of :a :design :match [#"x"] :levels [:eval])
                                         (class-of :b :design :match [])
                                         (class-of :c :design :match ["x"])
                                         (class-of :d :design :tests ["c/d.c"])
                                         (class-of :d :design :tests ["c/e.c"])])]
-    (is (some #(re-find #"class :a carries :programs, a key the judge does not read" %) ps))
+    (is (some #(re-find #"class :a carries :levels, a key the judge does not read" %) ps))
     (is (some #(re-find #"class :b can take no row" %) ps))
     (is (some #(re-find #"class :c: its :match is not a vector of regexes" %) ps))
     (is (some #(re-find #"class :d: its :id is not unique" %) ps))
     (is (= 5 (count ps))))
+  ;; 852's review F1: :programs read, a vector of ids
+  (is (empty? (run/class-problems "c.edn" [(class-of :p :na :match [#"x"] :programs ["c/a.c"])])))
+  (is (some #(re-find #"class :p: its :programs is not a vector of program ids" %)
+            (run/class-problems "c.edn" [(class-of :p :na :match [#"x"] :programs "c/a.c")])))
   (is (some #(re-find #"class :t carries :tests" %)
             (run/class-problems "dg.edn" [(class-of :t :design :match [#"x"] :tests ["g/a.c"])] #{:id :title :kind :why :decided :match})))
   (let [f (java.io.File/createTempFile "div" ".edn" (java.io.File. (str (System/getProperty "user.dir") "/.tmp")))]
     (try (spit f (pr-str [(class-of :b :design :match [])]))
          (is (thrown? arbace.lang.ExceptionInfo (run/read-classes (.getPath f))))
          (finally (.delete f)))))
+
+;; 852's review F1: a class's :programs is a condition besides its :match (reap's classify): :speed-benchmarks (n/a, CR2) takes
+;; the five compcert benchmarks' timeouts at eval, not a wrong answer or a crash of the same programs, and :ub-na union-bitfield's
+;; known ub alone. The control, the review's made-up work directory: almabench.c exits 0 with no output, binarytrees.c exits 1;
+;; with :tests (56062ca53) both passed the eval judge as n/a (rc 0, "speed-benchmarks 2"), here both fail. At AOT a timeout of
+;; another compcert program is in no class (:speed is left out there, :speed-benchmarks names its five)
+
+(defn- judge-run
+  "CMD run in the checkout with ENV added, its exit status and output."
+  [^java.io.File work env & cmd]
+  (let [log (java.io.File/createTempFile "judge-run" ".log" work)
+        pb (doto (ProcessBuilder. ^java.util.List (vec cmd))
+             (.directory (java.io.File. ^String (System/getProperty "user.dir"))) (.redirectErrorStream true) (.redirectOutput log))]
+    (doseq [[k v] env] (.put (.environment pb) k v))
+    (let [st (.waitFor (.start pb))] [st (slurp log)])))
+
+(defn- made-up-corpus
+  "WORK/CORPUS's list, nodes and run (the subset marker beside): each [ID FILE STATUS] built, run with no output, STATUS."
+  [^java.io.File work corpus progs]
+  (let [d (doto (java.io.File. work ^String corpus) (.mkdirs))
+        sum "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"]
+    (spit (java.io.File. d "list.tsv") (apply str (for [[id f] progs] (str id "\t.\tc11\t\t" f "\n"))))
+    (spit (java.io.File. d "nodes.tsv") (apply str (for [[id] progs] (str id "\tok\t\t\t\n"))))
+    (spit (java.io.File. d "run.tsv") (apply str (for [[id _ st] progs] (str id "\t" st "\t" sum "\t0\t\n"))))
+    (spit (java.io.File. d "subset") "ids.txt\n")))
+
+(deftest speed-benchmarks-take-timeouts-only
+  (let [div (run/read-classes "test/c/divergences.edn")]
+    (is (= :speed-benchmarks (run/classify div ["compcert/chomp.c" :fail "differ status timeout (gcc 0)"])))
+    (is (nil? (run/classify div ["compcert/almabench.c" :fail "differ stdout"])))
+    (is (nil? (run/classify div ["compcert/binarytrees.c" :fail "differ status 1 (gcc 0)"])))
+    ;; another program's timeout is :speed's (by design), not n/a
+    (is (= :speed (run/classify div ["compcert/fib.c" :fail "differ status timeout (gcc 0)"])))
+    (is (= :ub-na (run/classify div ["mir/lacc/union-bitfield.c" :fail "known ub: x (differ status 0 (gcc 1))"])))
+    (is (nil? (run/classify div ["mir/lacc/union-bitfield.c" :fail "differ status 3 (gcc 1)"])))
+    (is (= :ub (run/classify div ["mir/lacc/other.c" :fail "known ub: x (differ status 0 (gcc 1))"]))))
+  (let [work (doto (java.io.File. (str (System/getProperty "user.dir") "/.tmp/judge-test-speed-852")) (.mkdirs))]
+    (try
+      (made-up-corpus work "compcert" [["compcert/almabench.c" "almabench.c" "0"] ["compcert/binarytrees.c" "binarytrees.c" "1"]])
+      (let [[st out] (judge-run work {"CI_CHECK_WORK" (.getPath work)} "bin/ci" "check" "--judge" "--corpus" "compcert")]
+        (is (= 1 st) out)
+        (is (str/includes? out "FAIL compcert/almabench.c\tdiffer stdout") out)
+        (is (str/includes? out "FAIL compcert/binarytrees.c\tdiffer status 1 (gcc 0)") out)
+        (is (not (str/includes? out "speed-benchmarks")) out))
+      ;; AOT: cf2g's judge reads :programs too (its classes through arbace.c.run/classify): a compiled fib.c that hangs fails
+      (doseq [f (reverse (file-seq work))] (.delete ^java.io.File f))
+      (made-up-corpus work "compcert" [["compcert/fib.c" "fib.c" "timeout"]])
+      (let [[st out] (judge-run work {"CI_AOT_WORK" (.getPath work) "CI_INTERP" (.getPath work)} "bin/ci" "check" "--aot" "--judge" "--corpus" "compcert")]
+        (is (= 1 st) out)
+        (is (re-find #"compcert +1 programs: fail 1" out) out)
+        (is (str/includes? out "FAIL compcert/fib.c") out))
+      (finally (doseq [f (reverse (file-seq work))] (.delete ^java.io.File f))))))
 
 ;; after-tag 132 (queue 852): a recorded refusal that now passes is stale (C's judges: refusal?, any :refused or :read-refused
 ;; row; 837's link-refusal? for C++'s and Rust's), failing the check until re-recorded. The control on real builds: ci's
