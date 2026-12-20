@@ -47,6 +47,8 @@
 #   REPR_HASKELL_HSC=ci           the derived tree with DerivedConstants.h and the .hsc modules made on ci (`target hsc`, run
 #                                 first: refused otherwise) for the borrowed ones, a copy of its own (target/derived-ci); without it
 #                                 the tree's borrowed ones, whatever ran before (after-tag 192); `target compare` always takes them
+#                                 (refused when `target hsc` has not run); any other value refused by name
+#   REPR_HASKELL_TARGET_STORE=DIR what target derive and target hsc make, in DIR (absolute) for .tmp/repr-haskell/target
 #   REPR_HASKELL_LIVE=1           read --corpus and roundtrip's originals' dumps and trees made by the helper, not read from the pack
 #   bin/repr-haskell dump [--full] --corpus [CORPUS]   the same with --full into dumps/CORPUS-full/
 #   bin/repr-haskell dump [--full] [-o DIR] FILE... [--ghc FLAG...]
@@ -255,6 +257,11 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 work=$root/.tmp/hsdump
 helper=${REPR_HASKELL_HELPER:-$work/hsdump}
 rh=$root/.tmp/repr-haskell
+# tstore: what the derived installation's verbs make (derived, derived-ci, target hsc's hsc/ and DerivedConstants.h); the extracted
+# sources they read (target/src, target/libffi) stay rh's. REPR_HASKELL_TARGET_STORE=DIR, an absolute directory, a store of its
+# own (test/haskell/target-order-test.bash: its stand-ins for ci's outputs never in the shared store, after-tag 192's review M2)
+tstore=${REPR_HASKELL_TARGET_STORE:-$rh/target}
+case $tstore in /*) ;; *) echo "repr-haskell: REPR_HASKELL_TARGET_STORE must be an absolute directory, not \"$tstore\"" >&2; exit 2 ;; esac
 # ndumps_locked CMD...: CMD under the native reads' lock (queue 425). A native corpus read rewrites directories every package
 # shares: native_dump_corpus starts with rm -rf of .tmp/repr-haskell/ndumps/CORPUS (all packages' dumps, not only the selected
 # ones), read_files of nforms/CORPUS, and native_place_inputs copies the pack's inputs into the extracted tree. Two at once
@@ -560,13 +567,13 @@ target_key() {
 # bin/repr-haskell changed in place with them (before after-tag 192), made again
 target_derive() {
   target_src || return 1
-  local d=$rh/target/derived k
+  local d=$tstore/derived k
   k=$(target_key)
   if [ ! -f "$d.key" ] || [ "$(cat "$d.key")" != "$k" ] || [ ! -f "$d.pristine" ] || [ -f "$d.hsc-made" ]; then
     rm -rf "$d" "$d.key" "$d.hsc-made" "$d.pristine"
     echo "== repr-haskell: the installation derived (arbace.repr.haskell.target)" >&2
-    arbace_tool -m arbace.repr.haskell.target derive "$d" --src "$TSRC" --musl "$TMUSL" --libffi "$TLIBFFI" > "$rh/target/derive.log" 2>&1 \
-      || { tail -20 "$rh/target/derive.log" >&2; return 1; }
+    arbace_tool -m arbace.repr.haskell.target derive "$d" --src "$TSRC" --musl "$TMUSL" --libffi "$TLIBFFI" > "$tstore/derive.log" 2>&1 \
+      || { tail -20 "$tstore/derive.log" >&2; return 1; }
     # what the derivation does not make yet (HFS-I2's second part: hsc2hs's C programs and deriveConstants' on ci): the pack's
     # hsc2hs outputs (the .hsc modules' X.hs and records) and DerivedConstants.h (hsi's programs' C reads Rts.h through ci), borrowed
     # when the pack is in the store, each named in BORROWED (the read stage's .hsc modules stay the pack's: crops-score's :recorded)
@@ -581,7 +588,11 @@ target_derive() {
     echo "$k" > "$d.key"; : > "$d.pristine"
   fi
   TDERIVED=$d
-  if [ "${REPR_HASKELL_HSC:-}" = ci ]; then target_derive_ci || return 1; fi
+  case ${REPR_HASKELL_HSC:-} in
+    "") ;;
+    ci) target_derive_ci || return 1 ;;
+    *) echo "repr-haskell: REPR_HASKELL_HSC must be ci or unset, not \"$REPR_HASKELL_HSC\"" >&2; return 1 ;;
+  esac
   libdir=$(cat "$TDERIVED/LIBDIR")
 }
 # target_derive_ci (REPR_HASKELL_HSC=ci; `target compare` always): the derived tree copied into .tmp/repr-haskell/target/derived-ci with
@@ -589,27 +600,27 @@ target_derive() {
 # keys; refused when `target hsc` has not made them at their key (the step that asks runs it first: haskell-roundtrip,
 # haskell-target-oracle)
 target_derive_ci() {
-  local d=$rh/target/derived c=$rh/target/derived-ci hk k dcp m x pd
+  local d=$tstore/derived c=$tstore/derived-ci hk k dcp m x pd
   hk=$(target_hsc_key)
-  if [ ! -f "$rh/target/hsc.key" ] || [ "$(cat "$rh/target/hsc.key")" != "$hk" ] || [ ! -d "$rh/target/hsc" ]; then
+  if [ ! -f "$tstore/hsc.key" ] || [ "$(cat "$tstore/hsc.key")" != "$hk" ] || [ ! -d "$tstore/hsc" ]; then
     echo "repr-haskell: ci's hsc2hs outputs not made at their key (REPR_HASKELL_HSC=ci, target compare): bin/repr-haskell target hsc first" >&2
     return 1
   fi
-  k=$({ cat "$d.key"; echo "$hk"; cat "$rh/target/DerivedConstants.key" 2>"$TMPDIR/repr-haskell-dc.err"; } | sha256sum | cut -c1-64)
+  k=$({ cat "$d.key"; echo "$hk"; cat "$tstore/DerivedConstants.key" 2>"$TMPDIR/repr-haskell-dc.err"; } | sha256sum | cut -c1-64)
   if [ ! -f "$c.key" ] || [ "$(cat "$c.key")" != "$k" ]; then
     rm -rf "$c" "$c.key"; cp -r "$d" "$c"
-    if [ -f "$rh/target/DerivedConstants.h" ] && [ "$(cat "$rh/target/DerivedConstants.key" 2>"$TMPDIR/repr-haskell-dc.err")" = "$hk" ]; then
+    if [ -f "$tstore/DerivedConstants.h" ] && [ "$(cat "$tstore/DerivedConstants.key" 2>"$TMPDIR/repr-haskell-dc.err")" = "$hk" ]; then
       dcp=$(cd "$c" && ls -d sysroot/usr/lib/ghc-*/lib/*-ghc-*/rts-*/include)/DerivedConstants.h
-      cp "$rh/target/DerivedConstants.h" "$c/$dcp"
+      cp "$tstore/DerivedConstants.h" "$c/$dcp"
       [ ! -f "$c/BORROWED" ] || { grep -v 'DerivedConstants.h$' "$c/BORROWED" > "$c/BORROWED.new" || true; mv "$c/BORROWED.new" "$c/BORROWED"; }
     fi
     [ ! -f "$c/BORROWED" ] || { grep -v '^hsc/' "$c/BORROWED" > "$c/BORROWED.new" || true; mv "$c/BORROWED.new" "$c/BORROWED"; }
-    rm -rf "$c/hsc"; cp -r "$rh/target/hsc" "$c/hsc"
+    rm -rf "$c/hsc"; cp -r "$tstore/hsc" "$c/hsc"
     # a module ci could not make: the pack's, borrowed
-    if [ -f "$rh/target/hsc.failed" ] && pd=$(native_pack_dir 2>"$TMPDIR/repr-haskell-pack.err"); then
+    if [ -f "$tstore/hsc.failed" ] && pd=$(native_pack_dir 2>"$TMPDIR/repr-haskell-pack.err"); then
       while read -r m; do
         for x in "$m" "$m.hspp.edn"; do mkdir -p "$(dirname "$c/hsc/$x")"; cp "$pd/hsc/$x" "$c/hsc/$x"; echo "hsc/$x" >> "$c/BORROWED"; done
-      done < "$rh/target/hsc.failed"
+      done < "$tstore/hsc.failed"
     fi
     echo "$k" > "$c.key"
   fi
@@ -624,17 +635,17 @@ target_hsc_key() {
 }
 target_hsc() {
   REPR_HASKELL_HSC="" target_derive || return 1
-  local d=$rh/target/hsc w=$rh/target/hsc-work k name dir flags files hargs f base fl args cf rawf wd ok=0 bad=0
+  local d=$tstore/hsc w=$tstore/hsc-work k name dir flags files hargs f base fl args cf rawf wd ok=0 bad=0
   k=$(target_hsc_key)
   if [ -f "$d.key" ] && [ "$(cat "$d.key")" = "$k" ] && [ -z "${REPR_HASKELL_ONLY_PACKAGES:-}" ]; then echo "$d"; return 0; fi
   # DerivedConstants.h first (deriveConstants' C file, its objects' sizes from ci's checker's annotations)
   local rinc=$TDERIVED/sysroot$libdir/../lib/$(cd "$TDERIVED/sysroot$libdir/../lib" && ls -d *-ghc-*)/rts-1.0.3/include
-  if [ ! -f "$rh/target/DerivedConstants.h" ] || [ "$(cat "$rh/target/DerivedConstants.key" 2>"$TMPDIR/repr-haskell-dc.err")" != "$k" ]; then
+  if [ ! -f "$tstore/DerivedConstants.h" ] || [ "$(cat "$tstore/DerivedConstants.key" 2>"$TMPDIR/repr-haskell-dc.err")" != "$k" ]; then
     mkdir -p "$w/constants"
     arbace_tool -m arbace.repr.haskell.constants program "$TSRC/utils/deriveConstants/Main.hs" "$w/constants/dc.c"
     "$root/bin/ci" annot -I"$TSRC/rts" -I"$rinc" -I"$TSRC/rts/include" "$w/constants/dc.c" > "$w/constants/annot.txt" 2>&1 \
-      && arbace_tool -m arbace.repr.haskell.constants header "$TSRC/utils/deriveConstants/Main.hs" "$w/constants/annot.txt" "$rh/target/DerivedConstants.h" \
-      && echo "$k" > "$rh/target/DerivedConstants.key" || echo "repr-haskell target hsc: DerivedConstants.h not made ($w/constants/annot.txt)" >&2
+      && arbace_tool -m arbace.repr.haskell.constants header "$TSRC/utils/deriveConstants/Main.hs" "$w/constants/annot.txt" "$tstore/DerivedConstants.h" \
+      && echo "$k" > "$tstore/DerivedConstants.key" || echo "repr-haskell target hsc: DerivedConstants.h not made ($w/constants/annot.txt)" >&2
   fi
   corpus_fetch ghc-9.14.1 > "$TMPDIR/repr-haskell-fetch.txt" 2>&1 || { cat "$TMPDIR/repr-haskell-fetch.txt" >&2; return 1; }
   # ci's libc as forms (bin/ci run links the programs against it; a fresh tree has no cache yet: the probe's step too)
@@ -733,7 +744,7 @@ native_dump_corpus() {
       if [ -n "$nhsc" ] && [ -d "$nhsc/$name" ]; then hsp=$nhsc/$name
       # hs-pkgs-1122: a Hackage package's .hsc modules through Arbace's hsc2hs on ci (bin/repr-haskell target hsc with
       # REPR_HASKELL_ONLY_PACKAGES=PKG: .tmp/repr-haskell/target/hsc/PKG), no part of the derived installation's
-      elif [ -z "$live" ] && [ -d "$rh/target/hsc/$name" ] && [[ $dir == hackage/* ]]; then hsp=$rh/target/hsc/$name
+      elif [ -z "$live" ] && [ -d "$tstore/hsc/$name" ] && [[ $dir == hackage/* ]]; then hsp=$tstore/hsc/$name
         # (its outputs X.hs beside X.hsc, where Cabal's build makes them, as native_place_inputs puts the pack's)
         (cd "$hsp" && find . -name '*.hs' -printf '%P\n') | while read -r f; do cp "$hsp/$f" "$base/$f"; done
       elif [ -n "$live" ] && printf '%s\n' $files | grep -q '\.hsc$'; then

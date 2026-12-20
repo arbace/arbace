@@ -508,13 +508,24 @@ step read (haskell-read-essential's, hsi-essential's, haskell-lib-check's, haske
 `haskell-roundtrip` had run before it in the same checkout, and the audit saw `hsc2hs.ae` read by steps that do not declare it. Now
 the derived tree is never changed: it keeps the borrowed DerivedConstants.h and `.hsc` modules (`BORROWED`), and
 `REPR_HASKELL_HSC=ci` gives a copy of its own, `.tmp/repr-haskell/target/derived-ci`, with ci's in their place (kept by the tree's
-and the outputs' keys; refused when `target hsc` has not made them). The steps that run `target hsc` ask for it:
-`haskell-roundtrip` (`REPR_HASKELL_HSC=ci` in its command) and `target compare` (always, haskell-target-oracle's). The item's other
+and the outputs' keys; refused by name when `target hsc` has not made them; any other value of the variable refused by name). The
+steps that run `target hsc` ask for it: `haskell-roundtrip` (`REPR_HASKELL_HSC=ci` in its command) and `target compare` (always,
+haskell-target-oracle's): **`target compare` now refuses when `target hsc` has not run**, where before it compared the borrowed
+members with the pack they came from. The item's other
 way, every deriving step keying the hsc tree and declaring it, was not taken: the steps' outputs would still depend on the order, only
 their keys would see it. A tree an earlier `bin/repr-haskell` changed in place (no `derived.pristine`, or `derived.hsc-made`) is
-derived again. `target hsc`'s own programs read the derived tree's DerivedConstants.h (the pack's) on every run, where before a
-rerun read ci's (equal bytes: the comparison above). `test/haskell/target-order-test.bash` holds the rule, ci's outputs stood in by
-marked files at their key.
+derived again, and `lib-check`'s kept dumps carry which outputs they were read with in their key (`nd.bignum`), so those kept before
+192 are read again. `target hsc`'s own programs read the derived tree's DerivedConstants.h (the pack's) on every run, where before a
+rerun read ci's (equal bytes: the comparison above). `test/haskell/target-order-test.bash` holds the rule in a target store of its own
+(`REPR_HASKELL_TARGET_STORE`, a directory made for the run: it never touches the shared one), ci's outputs stood in by marked files
+at their key: the tree byte for byte the same with and without them, the copy with them, the three refusals; haskell-read-essential
+runs it. **Why the tree's bytes are enough for the four steps the item names:** they reach the installation only as `TDERIVED`
+(haskell-read-essential's reads and haskell-lib-check's through `native_env`; hsi-essential's RTS headers through `native-libdir`, the
+same `native_env`), and haskell-target-probe not at all (`bin/repr-haskell-target probe` reads the extracted sources and its own
+work directory); ci's outputs are read only by `target_derive_ci` (asked for), by `target hsc` itself, and by `native_dump_corpus`
+for a Hackage package's `.hsc` modules (`hackage/*` packages, which none of the four reads). So with `REPR_HASKELL_HSC` unset, what
+they read is the tree, whose bytes the test holds equal; the native reads' copy of the `.hsc` outputs into the extracted corpus
+(`native_place_inputs`) is made from that tree on every read.
 
 ## Messages
 
