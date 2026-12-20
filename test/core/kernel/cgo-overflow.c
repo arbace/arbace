@@ -48,6 +48,13 @@ static int guarded(int a, int b) {
   return r;
 }
 
+/* shifted by its result */
+static int shifted(unsigned short e, int a, int b) {
+  int r;
+  e <<= __builtin_add_overflow(a, b, &r);
+  return (e << __builtin_sub_overflow(a, b, &r)) + (e >> 1);
+}
+
 static int fetched(int *p, int i) {
   __builtin_prefetch(p);
   __builtin_prefetch(p + i++, 0, 3);
@@ -61,6 +68,7 @@ int main(void) {
   printf("%ld %ld %ld\n", wide(5, 6), wide(LONG_MAX, 2), wide(LONG_MIN, -1));
   printf("%ld %ld %ld\n", mixed(3, 4), mixed(-3, 4), mixed(INT_MAX, UINT_MAX));
   printf("%d %d %d\n", predicates(3, 4), predicates(INT_MAX, LONG_MAX), predicates(INT_MIN, 0));
+  printf("%d %d\n", shifted(40000, INT_MAX, 1), shifted(40000, INT_MIN, 1));
   printf("%d %d %d %d\n", guarded(6, 7), guarded(1 << 20, 1 << 15), fetched(v, 1), calls);
   return 0;
 }
