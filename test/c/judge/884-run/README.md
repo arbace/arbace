@@ -68,13 +68,16 @@ command with each row's `-std`):
 - c08-real-div-imag, data/885p too: item 353, `if (2.0 / 1.0i) return 78; return nowhere ();`. gcc 15.2 folds a division by a
   complex constant (2.0 converted to `2.0 + 0.0i` first, then const_binop's do_mpc_arg2 with mpc_div: -2i), so 78; clang
   23's link refuses `nowhere`. ci folded no division by a complex, and its link refused `nowhere`, until item 353.
+- f1-overflow-fold, data/885p too: item 351 (decision 86), `if (1e308 * 10.0) return 1; return nowhere ();`. The product
+  overflows, and gcc's const_binop folds no overflow under flag_trapping_math (nor a division by 0), so gcc -O0 computes it at
+  run time and keeps `nowhere`, whose link both gcc's and clang's refuse. ci folded the infinity and gave 1 until item 351.
 
 `answers.tsv`: each program, its `-std` (and its other options), gcc's answer, clang's, ci's, and a note: `status N` (the exit
 status), `link NAMES` (the link refuses the names; gcc's and clang's columns hold the first undefined reference their link
 printed, the command's grep -m1), `error` (the compiler's error; ci's checker refuses r14 as gcc does). clang's is recorded,
 never followed: it differs from gcc's on twelve of 884's nineteen, on five of queue 885's twenty, on one of queue 891's
 four, on one of item 318's seven, on one of data/885f2's thirteen (w3, `error`), on five of data/885c's six (q06, q01 to q04)
-and on two of data/885p's three (x2, c08) (doc/c/SPEC.md §7.8).
+and on two of data/885p's four (x2, c08) (doc/c/SPEC.md §7.8).
 
 `c.judge-test/link-884-run` (bin/ci judge-test) reads each, links it with musl under its id (arbace.c.runtime/check-unresolved),
 runs it on cirun, and requires ci's column, and gcc's on every row gcc answered.

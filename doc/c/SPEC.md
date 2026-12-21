@@ -956,8 +956,8 @@ nineteen programs run, and queue 885's beside them; `c.judge-test/link-884-run`)
   precedes its first label). A condition folds when it is an integer constant (the checker's value, when it reads no object but a
   `constexpr` one: a `const` object is no constant, s04 and s09), a floating one (a long double by its exact value, not its
   double: item 332 under decision 86, gcc 15.2's answers data/885c q06 and q08, `if (1e-400L)` and `(ug, 1e-400L)` true, as
-  gcc's x87 value; 884-run's q06 and q08), a complex one (item 327, below), `nullptr`,
-  `false`, an enumeration constant, a
+  gcc's x87 value; 884-run's q06 and q08; not an overflow nor a division by 0, which gcc does not fold under trapping math:
+  item 351, §13.4's NaN note), a complex one (item 327, below), `nullptr`, `false`, an enumeration constant, a
   string, the address of an object or a function no declaration makes weak (gcc's decl_with_nonnull_addr_p: one the unit defines,
   e19 to e21, s13; one it only declares, x05; a local, x11; a weak one's is not, x06), `n == n`, `n != n` and `n >= n` of an
   integer object (x12; `<=`, `<` and `>` by the same rule of gcc's match.pd), `n && 0` and `n || 1` after any operands, which are
@@ -1918,6 +1918,15 @@ canonical NaN: positive for `inf - inf`, the operands' signs' xor for `0 * inf`,
 not a constant (gcc -O0 computes it), and crt's double arithmetic gives x86's: a NaN operand quieted, the left one's
 first (SSE's first source), else the default NaN 0xfff8000000000000 (float 0xffc00000 by its rounding), as long double's
 and `_Float128`'s defaults above. test/c/run/nan-fold-sign.c checks both stages by bits.
+**An overflow and a division by 0 fold only where an invalid operation does** (item 351, decision 86; main's gcc 15.2 on
+data/885p's f1: `if (1e308 * 10.0) return 1; return nowhere ();` does not link). const_binop declines, under
+flag_trapping_math, a division by +0 or -0 (whatever the dividend, a NaN too: the test comes before it returns a NaN operand)
+and a result that is an infinity of finite operands in the operation's format (a float's after rounding to float, a long
+double's in x87's format), as it declines an invalid operation's NaN. The checker folds each only in a static initializer
+(there the infinity, or the NaN above); elsewhere it is no constant, computed at run time, its condition unfolded (884-run's
+f1). An inexact result and an underflow (to a subnormal or 0) still fold, as gcc folds them without -frounding-math; so do an
+infinite operand's results (`__builtin_inf () * 2.0`) and a conversion that overflows (`(float) 1e300`,
+fold_convert_const_real_from_real). The VM's probes 885q, v01 to v12, ask main's gcc for each shape.
 
 **Constant expressions of the wide types fold in their own format** (queue 836, after-tag 58 and its addendum). gcc folds a
 `long double` constant expression in x87's format (real.cc at XFmode, at -O0 as at -O2); ci's checker folded it through a

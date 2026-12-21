@@ -2033,11 +2033,14 @@
   invalid operation of no NaN operand is folded only in a static initializer (*in-init*: const_binop declines under
   flag_trapping_math, gcc -O0 computes it at run time, crt's x86 default NaN), there real.cc's canonical NaN: positive for
   inf - inf (do_add), the operands' signs' xor for 0 * inf, 0 / 0 and inf / inf (do_multiply, do_divide); nil, not a
-  constant, elsewhere."
+  constant, elsewhere. Item 351: a division by 0 (+0 or -0) is folded only in a static initializer too, whatever the dividend,
+  a NaN too (const_binop declines it under flag_trapping_math before it returns a NaN operand: the divide-by-zero exception);
+  an overflow is `binary`'s (after rounding to the format)."
   [op a b]
   (when (and (number? a) (number? b))
     (let [a (double a) b (double b)]
       (cond
+        (and (= op '/) (zero? b) (not *in-init*)) nil
         (Double/isNaN a) (when (#{'+ '- '* '/} op) (nan-quiet a))
         (Double/isNaN b) (when (#{'+ '- '* '/} op) (nan-quiet b))
         :else
@@ -2070,11 +2073,16 @@
   through the doubles): a - b is a + (-b); an exact 0 sum is -0 only for -0 + -0; a product's or a quotient's sign the
   operands' signs' difference, a 0's too; x / 0 an infinity. NaNs as float-op's (queue 854): a NaN operand is the value, ra's
   before rb's, quieted, with its own sign; an invalid operation is folded only in a static initializer (*in-init*), inf - inf
-  a NaN of sign +, 0 * inf, 0 / 0 and inf / inf one of the product's sign, and is nil elsewhere, left to run time."
+  a NaN of sign +, 0 * inf, 0 / 0 and inf / inf one of the product's sign, and is nil elsewhere, left to run time. Item 351
+  (decision 86: gcc 15.2's answer data/885p f1): as const_binop under flag_trapping_math, a division by 0, whatever the
+  dividend, and an overflow (an infinity of finite operands) are folded only in a static initializer, elsewhere [nil nil], no
+  constant (`binary` takes no double's fold then)."
   [op ra rb k]
-  (let [ca (wide-class ra k) cb (wide-class rb k)]
+  (let [ca (wide-class ra k) cb (wide-class rb k)
+        trap? (and (not *in-init*) cb (= op '/) (= :fin (first cb)) (zero? (.signum ^java.math.BigDecimal (nth cb 2))))]
     (cond
       (not (and ca cb ('#{+ - * /} op))) nil
+      trap? [nil nil]
       (= :nan (first ca)) [nil (nan-quiet (double (:v ra)))]
       (= :nan (first cb)) [nil (nan-quiet (double (:v rb)))]
       :else
@@ -2087,7 +2095,8 @@
             zero (fn [neg] [java.math.BigDecimal/ZERO (if neg -0.0 0.0)])
             z? (fn [kk ^java.math.BigDecimal x] (and (= :fin kk) (zero? (.signum x))))
             fin (fn [^java.math.BigDecimal r neg]
-                  (cond (>= (.compareTo (.abs r) (java.math.BigDecimal. (.pow (biginteger 2) (inc (long emax))))) 0) (inf (neg? (.signum r)))
+                  (cond (>= (.compareTo (.abs r) (java.math.BigDecimal. (.pow (biginteger 2) (inc (long emax))))) 0)
+                        (if *in-init* (inf (neg? (.signum r))) [nil nil])
                         (zero? (.signum r)) (zero neg)
                         :else [r (exact-double r neg)]))
             sx (not= sa sb)]
@@ -2224,8 +2233,14 @@
           (with-cv
             (res t :v (if (int-type? t) (int-op op a b t)
                         (when (float-type? t)
-                          (let [v (float-op op a b)]
-                            (if v (round-to-format v (:k et)) v)))))
+                          (let [v (float-op op a b)
+                                v (if v (round-to-format v (:k et)) v)]
+                            ;; item 351 (decision 86: gcc 15.2's answer data/885p f1, `if (1e308 * 10.0)` keeps nowhere): an
+                            ;; overflow, an infinity of finite operands in the format, is folded only in a static initializer
+                            ;; (const_binop declines it under flag_trapping_math); an inexact result and an underflow fold
+                            (when-not (and v (not *in-init*) (Double/isInfinite (double v))
+                                           (not (Double/isInfinite (double a))) (not (Double/isInfinite (double b))))
+                              v)))))
             ;; item 333: a complex constant's parts, cfold's
             (when (complex-type? (unq t)) (complex-arith-cv op ra rb t)))))
       :else
