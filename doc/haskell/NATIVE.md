@@ -556,6 +556,12 @@ and that the keys move. As built:
   the pack and is the same with and without ci's outputs; with ci's stood in at a key of the test's own (`REPR_HASKELL_HSC_KEY`,
   honored only with `REPR_HASKELL_TARGET_STORE`), hpc's read takes Trace/Hpc/Reflect.hs from them in place; without them it is
   refused by name; `REPR_HASKELL_HSC=yes` and `target compare` refused by name. 12 checks, about 20 s.
+- **Built on the VM's recommendation, for the user's ruling** (the ruling settled the reading and the keys, not these): (1) a
+  read whose outputs are not made makes them first by default; refusing by name is asked for (`REPR_HASKELL_HSC=made`): the gate's
+  steps then need no `target hsc` of their own, and a checkout's first read of a package pays ci's run; (2) the outputs' own key holds
+  ci's identity, so a change to ci makes them again at the next read (the planner reruns those steps anyway); (3) a step whose
+  selection has no `.hsc` module, and hsi's, keep their keys (they read none of ci's outputs); (4) `REPR_HASKELL_HSC_KEY`, the
+  order test's way to stand in for ci's outputs without running ci, honored only in a store of its own.
 - **Left as it was.** `target_key` does not hash ci (the tree is made by Arbace's code alone). hsi's programs are offered no
   DerivedConstants.h; should one ever include it, ci's could be given by `-I` as `target hsc` does (not built: none does).
 
