@@ -2667,45 +2667,87 @@ The controls (§23.4), the census (§23.3) and the probe ran before the proof, b
 amd64 is checked here as text alone, by the loader's amd64 check (`--native-check`, the decode-only rows). Its images are the
 base's byte for byte (§23.2). Owed there, in addition to §22.6's list, which still holds:
 
-- `bin/core-kernel native-sample` on amd64. **Expected, until it has run there**: `133 judged, 0 failed`. That is §22.6's 132
-  plus native-ldconv's row of probes (status 50, the evaluator's output, no bound on amd64). The eleven controls and the
-  `arm64=` bounds are arm64's.
+- `bin/core-kernel native-sample` on amd64. **Expected, until it has run there**: `141 judged, 0 failed`. That is §22.6's 132
+  plus native-ldconv's row of probes (status 50, the evaluator's output, no bound on amd64) and item 390's eight rows
+  (§23.8: native-wlstack's four probe rows and its four `wlstack-moved` rows). The eleven controls, the `arm64=` bounds and
+  `control wlheap-off` are arm64's.
 - `native-sample --decode-only` on amd64: one row more than before (native-ldconv, emitted for amd64 and checked). It ran here
-  (§23.6), so it is not owed.
+  (§23.6), so it is not owed; item 390 adds native-wlstack's (§23.8), run here too.
+- Item 390's stress on amd64 (§23.8): each fixture's default run natively with `flatrun --native-stack-move on`, against the
+  evaluator. amd64 runs the same Go code (`Run`, `run`, `heapWords`), and its code copies wide values within the area since
+  CR12-P42 (c). Expected: as on arm64, every fixture as the evaluator.
 
-### 23.8 Found on the way, not fixed (the loader, out of this slice)
+### 23.8 Item 390: a frame's wide area on Go's stack (found on the way; fixed on cr12-wl-1221)
 
-The probe of §23.3 found a run that is not the evaluator's at the base too (5f7c995fa's emitter, the same image). In the
-program below, f's first call from main returns 0 natively, both limbs. The evaluator and ci return the value, and so do
-the native code's later calls:
+The probe of §23.3 found a run that was not the evaluator's, at the base too (5f7c995fa's emitter gives the same image). It
+became item 390, fixed on the branch cr12-wl-1221 (from c85b057da). The program is test/core/kernel/native-wlstack.c, case
+a:
 
 ```c
-static unsigned long g2(void) { return 5; }
-static long double f(void) { union L u; g2(); u.m[0] = 0x8000000000000009ul; u.m[1] = 0x3fff; return u.l; }
-int main(void) { for (int i = 0; i < 3; i++) { union L u; u.l = f(); say("m", u.m[0]); } return 0; }
+static unsigned long ga(void) { return 5; }
+static long double fa(void) { union L u; ga(); u.m[0] = 0x8000000000000009ul; u.m[1] = 0x3fff; return u.l; }
+int main(...) { for (int i = 0; i < 3; i++) { union L u; u.l = fa(); say("a", u.m[0]); } ... }
 ```
 
-What the probe shows:
+Natively at c85b057da, fa's first call returned 0 (both limbs). The evaluator, ci and the later calls (fa then natively
+called, its area the arena's) gave the value.
 
-- **It takes a callee's first entry inside an activation Go entered.** f's first call is entered from Go (main's call step).
-  Inside it, g2's first entry is a step that enters g2 from Go and checks it. After that step, f loads a long double into
-  its one wide register and returns it.
-- **What does not show it:**
-  - g2 called once before (no check inside f);
-  - a ci native's step in g2's place;
-  - the value loaded before the step;
-  - f with three or more wide registers.
-- **What does not change it:** `--no-regs`, `--no-ncall`, flatrun's `--native-calls off`, `--native-nwide off`,
-  `--native-wfree off`, `--native-poll-budget 1`, or `GOGC=off`.
+**The mechanism.** nativeBody.Run made the frame's wide area `wl` with `make` (go/arbace/coreflat/native.ae:517 at
+c85b057da; the printed .tmp/core-flat/go/coreflat/native.go:523). The pinned toolchain's escape analysis (`go build
+-gcflags=arbace/coreflat=-m`) reports it "does not escape", and a slice that does not escape and is at most 32 bytes stays on
+the goroutine's stack (one x87 register is three words, 24 bytes). `run` gave its address to the code as an integer, the
+context's word 26 (native.ae:544). A step's Go code moved the stack, and Go updated `wl` but not word 26. The code then wrote
+the register where the stack had been, and `wsyncIn` read the moved area's count, 0, so the return took Go's register: zero.
 
-**A cause that fits each case, not proved.** nativeBody.Run makes the wide area `wl` with `make` of WStride × N words: 3
-words, 24 bytes, for one x87 register. Since Go 1.25 the compiler may put so small a slice of variable length on the
-goroutine's stack. `run` stores its address in the context's word 26 as an integer, which Go does not update when the stack
-grows. If the stack grows during the step, the first-entry check being a deep Go computation, then:
+**When the stack moved.** A scratch runner (c85b057da's code, printing word 26, `wl` and `env`'s address after each step)
+showed that the stack moves at the step that is ga's first entry, which checks ga, whenever the stack is then smaller than the
+check needs. For native-wlstack:
+- at the default GOGC it moved in 7 of 8 runs, each with word 26 ≠ `wl` and the result 0;
+- the one run where it stayed gave the value;
+- with `GOGC=off` it stayed.
 
-- Go's own copy of `wl` moves, with what was in it;
-- the native code goes on writing at the old address (word 26);
-- Go's `wsyncIn` at the return reads the new `wl`, which shows a count of 0, and returns Go's register, which is zero.
+So a collection had shrunk the stack after the unit was read, and the check grew it again. The smaller first probe (q9.c)
+failed with `GOGC=off` too, its reading having grown the stack less. The same holds for any step or yield, since Go may grow
+or shrink a goroutine's stack whenever its own code runs.
 
-A fix would make `wl` escape to the heap, or set word 26 again before each entry into the code (run's loop).
-It belongs to its own task, with this program as its control, and checks with the toolchain's `-gcflags=-m`, not run here.
+**The fix** (go/arbace/coreflat/native.ae). `heapWords`, a function not inlined (`^:go/noinline`) that returns its `make`,
+makes the area: "escapes to heap" (`-m`). It removes the class, not this program alone. Every address the context holds is
+now the heap's, a slab's or a global's, never the stack's:
+
+| word | what | where it lives |
+|---|---|---|
+| 0, 17 | the frame's integer slots, `fr.I` | the heap: ci's Call (go/arbace/ci, printed prog.go:256, "escapes to heap"); a natively called frame's, the arena |
+| 25 | the frame's float slots, `fr.F` | the heap: prog.go:259, "escapes to heap" |
+| 2 | the statics, `p.Statics` | the heap: a field of the program, grown by `append` |
+| 3 to 14 | the windows: each slab's base, limit and host delta | the slabs' bytes: `make` in crt's Mem, stored in its slabs (the heap), or a host mapping; set again after every call's step |
+| 20, 21 | the arena's top and limit | the heap: `arena`, a global's `make` of 1<<20 words |
+| 24 | `fntab` | the heap: native.go:273, "escapes to heap" |
+| 26 | the wide area: the frame Go entered's `wl`, or a natively called frame's in the arena | the heap: `heapWords` (was the stack) |
+| 27, 28 | crt's `FFlags` and `RoundMode` | globals |
+| 1, 18, 22, 23 | the C stack's base and pointers | the machine's addresses, not Go's |
+| 15, 16, 19 | the entry's offset, the poll's budget, the function's index | no address |
+
+The context `env` is itself on the goroutine's stack. Its address is passed at each entry and never kept across one, and Go
+runs nothing while the code runs.
+
+**amd64** runs the same `Run` and `run` (native.go, `linux && (arm64 || amd64)`), so the fix is its too. Its wide loads are
+steps that write the area through Go's slice, so case a alone does not show it there. Its code still copies wide values
+within the area (CR12-P42 (c)).
+
+**The checks** (native-sample, both ISAs unless said).
+- native-wlstack's four cases are probe rows, each natively as the evaluator:
+  - a: the program above;
+  - b: three wide registers;
+  - c: a native of ci's step in the callee's place;
+  - d: the value loaded before the step.
+- `wlstack-moved`: the four cases again with `flatrun --native-stack-move on`, which moves the stack after every step: grown
+  past 512 KiB by `stackDeep`, then shrunk by `runtime.GC()`.
+- `control wlheap-off` (arm64's): `--native-wlheap off` makes the area as before. Case a's first line must differ from the
+  evaluator's, and it does in every run. Measured: 8 of 8 with the stress, and also c, whose one register held the area; 9
+  of 12 without it, at the default GOGC.
+- At c85b057da's runner, case a failed at the default GOGC in most runs, which is the failing-first.
+
+**The stress over every fixture** (by hand, 22:21 to 22:23): the default runs of the 21 fixtures natively with
+`--native-stack-move on`. With the fix, all 21 are as the evaluator. With `--native-wlheap off`, native-wlstack alone differs.
+
+The other kinds left after §23 are in §23.3; the first entries are CR12-P44.
