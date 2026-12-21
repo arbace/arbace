@@ -1801,6 +1801,13 @@ the same table, so the two paths agree.
   at run time: OCaml's stubs (test/ocaml/capi/cnodes.ae: `__oi_*`, `caml_raise`, ...), Haskell's C (test/haskell/eval/cnodes.ae:
   `hs_init`, `hs_exit`, the program's foreign exports), pyi's C libraries (bin/pyi-clib: `pysqlite_func`, ...), Bun's
   (bin/lib/jsi/ccomp.bash) and the MLIR runner's (bin/lib/repr-mlir/runner.bash), the last three through `bin/ci nodes`.
+- **Objects** (queue 885, after-tag 296; gcc's answer r19, `extern int ug; ... return ug;`: "undefined reference to `ug'"):
+  C's link asks for an object as for a function. `arbace.c.build/kept-obj-refs` names the objects of external linkage that what
+  gcc -O0 keeps of a unit references (kept-refs's walk; a reference in code gcc drops, `::dead`'s, is the candidate's
+  `:unreached` `[:o L]`, beside the functions' L). Of those, the ones the linked text leaves at address 0 (`(at IDX 0)` with no
+  `alias`: `text-undefined-objects`) refuse the link, but one a declaration of its unit makes weak (`weak-names`: gcc's link
+  leaves it at 0 too) and the table's rows as for a function: `the link: N objects that neither the program nor musl defines
+  (NAMES)`, after the functions' clause (`; `) when both. The direct path is unchanged.
 
 **The controls** (each failing at the base, e7ee0d0b3):
 - llvm-undef.ll on the composed path. At the base, C's link takes it, and its run faults at the weak call. Now it is refused by

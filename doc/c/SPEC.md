@@ -937,8 +937,9 @@ and only those). ci builds dead code as any other, and no run reaches it; what c
 (doc/core/SPEC.md §13.12: `kept-refs`, `unresolved-fns`). The builder's `dead-forms` marks, in each function's body, the
 statements, declarations and operands gcc -O0 drops, and a reference built inside one is owned by `::dead`, which nothing
 reaches (`unreached`: the candidate's `:unreached`, which the kernel's fragment unit carries). gcc's table is
-test/c/judge/dead-code/ (104 programs, gcc's answer for each; `c.judge-test/dead-code-link`), and test/c/judge/869-left/ (nine,
-`c.judge-test/link-869-left`). What it drops is what control cannot reach once the conditions are folded:
+test/c/judge/dead-code/ (123 programs, gcc's answer for each, and for 884's y01 to y19 at -std=c23 too;
+`c.judge-test/dead-code-link`), test/c/judge/869-left/ (nine, `c.judge-test/link-869-left`) and test/c/judge/884-run/ (884's
+nineteen programs run, and queue 885's beside them; `c.judge-test/link-884-run`). What it drops is what control cannot reach once the conditions are folded:
 - **The arm or operand a folded condition excludes**: of `?:` (and GNU's `?:` of two), `&&`, `||`, `__builtin_choose_expr`, `if`,
   `while`, `for` (its body and its step), `do`'s condition, and a `switch` on a constant (the cases it does not select, and what
   precedes its first label). A condition folds when it is an integer constant (the checker's value, when it reads no object but a
@@ -947,9 +948,16 @@ test/c/judge/dead-code/ (104 programs, gcc's answer for each; `c.judge-test/dead
   e19 to e21, s13; one it only declares, x05; a local, x11; a weak one's is not, x06), `n == n`, `n != n` and `n >= n` of an
   integer object (x12; `<=`, `<` and `>` by the same rule of gcc's match.pd), `n && 0` and `n || 1` after any operands, which are
   still evaluated (e07, s10; a call's, x01, x03, x10; a volatile object's, x09: gcc's fold makes them `(f (), 0)`), `(n, 0)` after
-  any operands (e08, s22; x02), `n & 0` and `n * 0` of integers after operands that are numbers or objects neither volatile nor
-  atomic (e24; x04), `!` of one that folds, `__builtin_constant_p` of such an object (0: e14, s14) and `__builtin_expect`'s first
-  operand (s15).
+  any operands (e08, s22; x02), `n & 0` and `n * 0` of integers, of any operand, which is still evaluated (e24; x04; queue 885,
+  gcc's answers y08, y09, y19: `side () * 0`, `side () & 0`, a volatile `vn * 0`, fold's omit_one_operand making them
+  `(side (), 0)`), `!` of one that folds, the address of a member of an object (gcc's get_base_address: y15's `!&gs.b`),
+  `__builtin_constant_p` of such an object (0: e14, s14) and `__builtin_expect`'s first operand (s15).
+- **A folded condition without side effects** (queue 885, gcc's answers y07, y15, x05): gcc's front end replaces it by its
+  constant, so what it names goes too (`if (!und)`, und a function only declared; `if (!&gs.b)`). One with a side effect
+  (`effects?`: a call, an assignment, an increment, a volatile or atomic read) stays, and what it names with it (y08's `side`,
+  y19's `vn`), its excluded arm dead all the same. Built as before, but for one that names an object its unit does not define
+  (`foreign-object?`), which is built as its constant: ci's program puts an object nothing defines at address 0, and gcc's
+  `if (!&ug)` refers to no ug (884-run's obj-addr-cond).
 - **Code no path reaches**: after `return`, `goto`, `break`, `continue`, a loop that has no exit (its condition folds true and no
   `break` of its own is reached), a `switch` or an `if`/`else` that never completes, a statement expression that does not
   complete, and a call of a function that does not return: abort, exit and `_Exit` by their names (gcc's builtins; x07), `_exit`
@@ -959,8 +967,22 @@ test/c/judge/dead-code/ (104 programs, gcc's answer for each; `c.judge-test/dead
   reached.
 - **A statement without side effects** (queue 884, after-tag 253): gcc's gimplifier throws away an expression statement whose
   expression has none, and what it names: a function designator, its address, either cast to void (e253, f253, g253:
-  `nowhere;`, `&nowhere;`, `(void) nowhere;`), wherever control stands. A statement expression's value (its last statement, a
-  block's last) is no such statement. `free-statement?`.
+  `nowhere;`, `&nowhere;`, `(void) nowhere;`), wherever control stands; since queue 885 (gcc's answers y01 to y06) an object's
+  name neither volatile nor atomic (`ug;`, `(void) ug;`: gimplify_expr drops a declaration at statement level), the address of
+  a name or of a member of one (`&ug;`), `*f` of a function, a comma whose operands are each such a statement (`(und, 0);`:
+  gimplify_compound_expr gimplifies each as a statement) and `==` or `!=` of two operands that load nothing (constants,
+  function designators, addresses: `und == 0;`, which the front end folds). Another form keeps what it names: `*p` of an object
+  pointer and an operator's object operands are loads, kept. A statement expression's value (its last statement, a block's
+  last) is no such statement. `free-statement?`. Built as before, but for one that names an object its unit does not define,
+  which is not built (`build-stmt`, queue 885: ci's run would read address 0 where gcc's object reads nothing, 884-run's
+  obj-statements).
+- **Objects** (queue 885, after-tag 296): C's link asks for an object as for a function. A reference to an object of external
+  linkage that what gcc -O0 keeps makes (`kept-obj-refs`: the kept functions' code and the objects' initializers; one in dead
+  code is `::dead`'s, its `[:o L]` in the candidate's `:unreached`) and that neither the program nor musl defines refuses the
+  link, as gcc's `undefined reference` (r19: `extern int ug; ... return ug;`). Not one a declaration of its unit makes weak
+  (`weak-names`, a block's declaration too: gcc's link leaves it at address 0, as ci's), a tentative definition (a definition),
+  an `extern` array of unknown size the program defines, nor musl's objects (errno is a function's, environ, stdin and optind
+  musl's own). doc/core/SPEC.md §13.12's runtime rule (`check-unresolved`, `text-undefined-objects`).
 - **gcc -O0 keeps** (the nine): `0 * und (n)` (e09), `0 ?: und (1)` (e28), s20's label, a loop with a `break` (u09), code after a
   conditional `abort` (u19), a `const` object's condition (s04, s09), the address of a weak object (x06), and what a plain static
   function that dead code alone names calls (g01: gcc emits the function, queue 869). A `static inline` one is not emitted (g02,
@@ -982,15 +1004,17 @@ test/c/judge/dead-code/ (104 programs, gcc's answer for each; `c.judge-test/dead
 - **The roundeven builtins** (884's after-tag 253): gcc folds `__builtin_roundeven`, `roundevenf` and `roundevenl` of a constant
   (as a condition folds: not a `const` object's value; ties to even, h253), else it calls the library's function of that name,
   which musl 1.2.6 lacks: ci calls the function the unit defines or declares under the name, its own static one included (i253:
-  gcc's call binds to it), else the name, which C's link then refuses as gcc's does (`roundeven-fold`, `builtin-calls`).
+  gcc's call binds to it), else the name, which C's link then refuses as gcc's does (`roundeven-fold`, `builtin-calls`). The
+  plain names are gcc's builtins too, in C23 and the GNU modes (builtins.def's DEF_C23_BUILTIN; not -std=c17 and before, nor
+  `-fno-builtin`): a call of `roundeven` of a constant, a function of that name and type the unit declares and does not define,
+  is folded alike (queue 885, gcc's answer r12: 2; a definition makes the name the unit's function, c-decl.cc's merge_decls).
 
-Only these forms were asked of gcc; a form outside the tables keeps its references until gcc's answer for it is in them: `(f,
-0)`, `*f` and `f == 0` as statements, `!f` of a function only declared, `f () * 0` and `f () & 0` (gcc's match.pd keeps an
-operand with side effects), `vn * 0` of a volatile object, the address of a member (the branch author's .tmp/for-main/884/dead/,
-y01 to y19, with ci's answers). The shapes beside each rule that `c.judge-test/link-869-left` takes from gcc's source (noinline
-on an earlier declaration, used and destructor in a block, an asm's output operand, each roundeven spelling folded, a `const`
-object's operand not) are owed gcc's runs too (.tmp/for-main/884/run/). Anything the walk does not expect leaves the function's
-references as they were (every one counts). Queue 884 follows gcc where 880's choices said otherwise: 880 folded only the
+These are gcc's answers now, no longer open: queue 884's shapes beside each rule (data/884, the main host's runs of 2026-12-21:
+dead/ y01 to y19 at -std=gnu23 and -std=c23, run/ r01 to r19) are in the tables, and ci gives gcc's answer on every one (queue
+885: y04 to y09, y15 and y19 were kept, y01 to y03 not asked, r12, r17 and r19 differed). y14 (`_exit (0); und (1);`) is dropped
+at gnu23 and kept at c23, where `_exit` is no builtin, by gcc and ci alike; y17 (`({ und; })`'s value) is kept. The shapes queue
+885 adds beside its rules (884-run's `-` rows) are owed gcc's runs (the branch author's .tmp/for-main/885/). Anything the walk
+does not expect leaves the function's references as they were (every one counts). Queue 884 follows gcc where 880's choices said otherwise: 880 folded only the
 address of what the unit defines (x05 and x11 fold too) and only `n && 0` after simple operands (x01, x03 and x09 fold after a
 call or a volatile object).
 
@@ -1004,7 +1028,10 @@ they differ on 23:
 
 Of x01 to x12 clang -O0 keeps x01 to x04 and x09 to x12 besides x06 (gcc: x06 alone). Of the nine of 869-left, clang 23
 differs from gcc on four: it emits neither b252's nor d273's u, and it neither folds h253 nor binds i253's call to the unit's
-static roundeven (both leave `roundeven` undefined).
+static roundeven (both leave `roundeven` undefined). Of 884's y01 to y19 clang -O0 keeps y08 to y13, y17 and y19 at gnu23
+(gcc: y17 alone), and y14 too at c23 (gcc: y14 and y17; test/c/judge/dead-code/c23-amd64.tsv). Of 884's r01 to r19 it differs
+from gcc on twelve (test/c/judge/884-run/answers.tsv): it links r01 to r03 (status 0) and runs r05 with 0 (no `nowhere`, no
+constructor), folds no roundeven (r06, r09 to r12 refused by `roundeven`), and refuses r15, r16 and r18 (errors).
 
 ### 7.9 Builtins and GNU expression forms
 

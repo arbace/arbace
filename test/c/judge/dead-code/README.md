@@ -17,11 +17,21 @@ the gnu17 column): the forms 880 left outside the table, each a reference to `un
 `_Exit` (x07), `_exit` (x08), a volatile object before `&& 0` (x09), `side () || 1` (x10), the address of a local (x11), `n >= n`
 (x12). gcc drops every one but x06. So 95 dropped and 9 kept of the 104.
 
+y01 to y19 (queue 884's shapes beside the rules, data/884/dead; the main host's run of 2026-12-21, the same command with
+`(und|ug)` at -std=gnu23 and -std=c23, -O0 and -O2; `-` in the gnu17 column): `ug;` (y01), `(void) ug;` (y02), `&ug;` (y03), an
+object only declared; `(und, 0);` (y04), `*und;` (y05), `und == 0;` (y06), `if (!und)` (y07), `side () * 0` (y08), `side () & 0`
+(y09), `0 * n` (y10), `!(n <= n)` (y11), `n < n` (y12), `n > n` (y13), `_exit (0); und (1);` (y14), `!&gs.b` (y15), an asm's
+operand under `if (0)` (y16), `({ und; })`'s value (y17), `({ und; 1; })` (y18), a volatile `vn * 0` (y19). gcc -O0 drops every
+one but y17 at gnu23, and y14 too is kept at c23 (`_exit` no builtin there): `c23-amd64.tsv`, gcc's and clang's c23 columns. So
+113 dropped and 10 kept of the 123 at gnu23. Queue 885 made ci follow gcc on y01 to y09, y15 and y19 (ci kept them, or did not ask
+objects); on y08, y09 and y19 what the condition evaluates (`side`, `vn`) stays, its `und` goes.
+
 `clang-23-amd64.tsv`: clang 23.1.5's answers (the main host's, 2026-12-20, data/880/clang-23-amd64.tsv and the x's), at -O0 and
 -O2, recorded beside gcc's and never followed: of the 92 it keeps 25 at -O0, and differs from gcc's -O0 on 23 (doc/c/SPEC.md §7.8
-lists them); of the x's it keeps x01 to x04 and x09 to x12 besides x06.
+lists them); of the x's it keeps x01 to x04 and x09 to x12 besides x06; of the y's y08 to y13, y17 and y19 (and y14 at c23).
 
-`c.judge-test/dead-code-link` (bin/ci judge-test) requires C's link (arbace.c.build's kept-refs and unresolved-fns) to name
-`und`, `ug` or `h` exactly where gcc's -O0 column says kept, and counts clang's column. The rule: doc/c/SPEC.md §7.8, "Dead code
+`c.judge-test/dead-code-link` (bin/ci judge-test) requires C's link (arbace.c.build's kept-refs and unresolved-fns, and since
+queue 885 kept-obj-refs for the objects) to name `und`, `ug` or `h` exactly where gcc's -O0 column says kept, at -std=gnu23 and,
+for the y's, -std=c23, and counts clang's columns. The rule: doc/c/SPEC.md §7.8, "Dead code
 and the link".
 Arbace's own, under the EPL-1.0 (LICENSE.md: test/c/judge/).

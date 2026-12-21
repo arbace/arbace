@@ -2601,30 +2601,44 @@
 
 (deftest dead-code-link
   ;; queue 880 (decision 86; doc/c/SPEC.md §7.8, "Dead code and the link"): C's link counts a reference where gcc 15.2 -O0 keeps
-  ;; it and only there, gcc's 104 answers (test/c/judge/dead-code/README.md); every program a fixture
+  ;; it and only there, gcc's 123 answers (test/c/judge/dead-code/README.md); every program a fixture. Since queue 885 an object's
+  ;; too (kept-obj-refs: g07 and g08's ug, y01 to y03's), and 884's y01 to y19 with gcc's answers at -std=c23 besides
   (let [h (host/load-host "test/c/host")
         dir "test/c/judge/dead-code"
         rows (for [l (rest (str/split-lines (slurp (str dir "/gcc-15.2-amd64.tsv"))))] (str/split l #"\t"))
+        c23 (for [l (rest (str/split-lines (slurp (str dir "/c23-amd64.tsv"))))] (str/split l #"\t"))
         names #{"und" "ug" "h"}
-        frag (fn [f] (let [u (run/read-unit h ["-std=gnu23"] dir f)]
-                       (is (= :ok (:status u)) (str f ": " (:message u)))
-                       ((resolve 'arbace.c.build/unit-fragment) u)))
-        kept? (fn [fr] (let [defs (set (map :k (:fcands fr)))]
-                         (boolean (some names ((resolve 'arbace.c.build/unresolved-fns) ((resolve 'arbace.c.build/kept-refs) fr)
-                                               #(contains? defs %) #{})))))]
-    ;; dead/'s 92 and queue 884's x01 to x12 (data/880/for-gcc/880-dead)
-    (is (= 104 (count rows)))
-    (is (= [95 9] (map #(count (filter (fn [r] (= % (second r))) rows)) ["dropped" "kept"])))
-    ;; clang 23's -O0 column, recorded beside gcc's and never followed (doc/c/SPEC.md §7.8): 25 kept of the 92, 23 of them differ
+        frag (fn [f std] (let [u (run/read-unit h [std] dir f)]
+                           (is (= :ok (:status u)) (str f ": " (:message u)))
+                           ((resolve 'arbace.c.build/unit-fragment) u)))
+        refs (fn [fr] (let [defs (set (map :k (:fcands fr)))]
+                        (into (set ((resolve 'arbace.c.build/unresolved-fns) ((resolve 'arbace.c.build/kept-refs) fr) #(contains? defs %) #{}))
+                              ((resolve 'arbace.c.build/kept-obj-refs) fr))))
+        kept? (fn [fr] (boolean (some names (refs fr))))]
+    ;; dead/'s 92, queue 884's x01 to x12 (data/880/for-gcc/880-dead) and y01 to y19 (data/884/dead)
+    (is (= 123 (count rows)))
+    (is (= [113 10] (map #(count (filter (fn [r] (= % (second r))) rows)) ["dropped" "kept"])))
+    ;; clang 23's -O0 column, recorded beside gcc's and never followed (doc/c/SPEC.md §7.8): 25 kept of the 92, 23 of them differ;
+    ;; of the y's 8 kept (y08 to y13, y17, y19), 7 of them differ
     (let [cl (into {} (for [l (rest (str/split-lines (slurp (str dir "/clang-23-amd64.tsv"))))] (vec (take 2 (str/split l #"\t")))))
-          g92 (remove #(str/starts-with? (first %) "x") rows)]
+          g92 (remove #(re-find #"^[xy]" (first %)) rows)
+          ys (filter #(str/starts-with? (first %) "y") rows)]
       (is (= (set (map first rows)) (set (keys cl))))
       (is (= 25 (count (filter #(= "kept" (cl (first %))) g92))))
-      (is (= 23 (count (filter #(not= (second %) (cl (first %))) g92)))))
+      (is (= 23 (count (filter #(not= (second %) (cl (first %))) g92))))
+      (is (= [8 7] [(count (filter #(= "kept" (cl (first %))) ys)) (count (filter #(not= (second %) (cl (first %))) ys))])))
     (doseq [[p o0] rows]
-      (is (= (= "kept" o0) (kept? (frag (str p ".c")))) (str p ": gcc -O0 " o0)))
+      (is (= (= "kept" o0) (kept? (frag (str p ".c") "-std=gnu23"))) (str p ": gcc -O0 " o0)))
+    ;; -std=c23: y14's _exit is no builtin there, its und kept (gcc's c23 column); clang's recorded
+    (is (= 19 (count c23)))
+    (is (= ["y14" "y17"] (map first (filter #(= "kept" (second %)) c23))))
+    (doseq [[p o0] c23]
+      (is (= (= "kept" o0) (kept? (frag (str p ".c") "-std=c23"))) (str p ": gcc -std=c23 -O0 " o0)))
+    ;; what a folded condition with a side effect evaluates stays (y08, y09: side's call; y19: the volatile vn's read), its und not
+    (doseq [[p n] [["y08" "side"] ["y09" "side"] ["y19" "vn"]]]
+      (is (contains? (refs (frag (str p ".c") "-std=gnu23")) n) (str p ": " n " kept")))
     ;; the mark :unreached through the kernel's fragment unit, byte for byte (e01's f: its dead arm's und alone)
-    (let [fr (frag "e01.c")]
+    (let [fr (frag "e01.c" "-std=gnu23")]
       (is (= [[2]] (keep :unreached (:fcands fr))))
       (is (= [:pass ""] (take 2 ((requiring-resolve 'arbace.kernel.llvm/fragment-judge) fr "e01.c")))))))
 
@@ -2653,8 +2667,9 @@
       (is (= (if (= "-" nm) [] [nm]) (undefined u)) (str p ": gcc -O0's object refers to " nm))
       (when (= "links" link)
         (is (= (Long/parseLong st) (run u p)) (str p ": linked and run"))))
-    ;; beside gcc's runs, the same rules' other shapes, read from gcc's source (the branch's .tmp/for-main/884/ asks gcc for each):
-    ;; [names text] or [names text status]
+    ;; beside gcc's runs, the same rules' other shapes, read from gcc's source; gcc's answers since queue 885 (data/884, the main
+    ;; host's runs of 2026-12-21: test/c/judge/884-run/'s r01 to r09 and r13, dead-code/'s y16 to y18) agree with each, but e253's
+    ;; arms and the always_inline-then-noinline order, not asked: [names text] or [names text status]
     (doseq [[want text st]
             [;; a252: an operand of an asm with an output (lowered) counts too; a dead asm's does not
              [["nowhere"] "static inline void u (void) { nowhere (); } int main (void) { int x; __asm__ (\"\" : \"=r\" (x) : \"i\" (u)); return 0; }"]
@@ -2829,3 +2844,37 @@
       (when (= :ok (:status r))
         (put-files w {(str p ".nodes") (:text r)})
         (is (= (Long/parseLong ci) (sh-status {} (or (System/getenv "CIRUN") ".tmp/ci/cirun") (str w "/" p ".nodes"))) p)))))
+
+(deftest link-884-run
+  ;; queue 885 (884's run/, gcc's answers; after-tags 295 and 296, 884's y's): each program read, linked with musl under its id (C's
+  ;; link's rule, arbace.c.runtime/check-unresolved: a function and, since queue 885, an object nothing defines refused) and run on
+  ;; cirun; its answer (`status N`, `link NAMES`, `error`) is ci's column, and gcc 15.2's where gcc ran it
+  ;; (test/c/judge/884-run/README.md). clang 23's column is recorded, never followed
+  (when-not (System/getenv "CIRUN") (sh-status {} "bin/ci" "cirun-build" "--ensure"))
+  (let [h (host/load-host "test/c/host")
+        root (System/getProperty "user.dir")
+        lib ((requiring-resolve 'arbace.c.runtime/library) h root)
+        dir "test/c/judge/884-run"
+        w (str root "/.tmp/ci-judge-test-884-run")
+        rows (for [l (rest (str/split-lines (slurp (str dir "/answers.tsv"))))] (str/split l #"\t"))
+        answer (fn [p std]
+                 (let [u (run/read-unit h [(str "-std=" std) "-w"] dir (str p ".c"))]
+                   (if (not= :ok (:status u))
+                     "error"
+                     (let [r (with-bindings {(resolve 'arbace.c.run/*musl*) lib
+                                             (resolve 'arbace.c.runtime/*link-id*) (str "judge/884-run/" p "/" std)}
+                               (run/nodes [u]))]
+                       (cond
+                         (= :ok (:status r))
+                         (do (put-files w {(str p "." std ".nodes") (:text r)})
+                             (str "status " (sh-status {} (or (System/getenv "CIRUN") ".tmp/ci/cirun") (str w "/" p "." std ".nodes"))))
+                         (= :link-unresolved (:class r))
+                         (str "link " (str/join "," (mapcat #(str/split (second %) #" ") (re-seq #"\(([^()]*)\)(?:;|$)" (str (:message r))))))
+                         :else (str (name (:status r)) ": " (:message r)))))))]
+    (is (= 38 (count rows)))
+    ;; gcc's column agrees with ci's wherever gcc ran the program; clang's differs on twelve
+    (is (= 19 (count (remove #(= "-" (nth % 2)) rows))))
+    (is (= 12 (count (filter #(and (not= "-" (nth % 3)) (not= (nth % 2) (nth % 3))) rows))))
+    (doseq [[p std gcc _ ci] rows]
+      (when (not= "-" gcc) (is (= gcc ci) (str p ": ci's column is gcc's")))
+      (is (= ci (answer p std)) (str p " -std=" std)))))

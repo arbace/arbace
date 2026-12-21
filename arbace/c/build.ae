@@ -893,6 +893,8 @@
       ;; resolved by link-text: the object's definition, else allocated here as undefined with this declaration's type
       (let [[l] (frag-static! [:obj k] #(vector :obj k))]
         (item-ref! [:s l] (into [:o l] (obj-size e)))
+        ;; its owner, as fn-id's (queue 885, after-tag 296): one nothing kept reaches is in the candidate's :unreached as [:o L]
+        (when *fn-refs* (swap! *fn-refs* update *owner* (fnil conj #{}) [:o l]))
         (sph l))
     (or (.get ^HashMap (:statics *p*) [:obj k])
         ;; not defined by any unit: a weak reference's (address 0), or one the linker defines
@@ -1843,10 +1845,21 @@
     (nil? f) {:k :i :t chk/t-nullptr :n '(i 0)}
     :else (refuse :forms "an expression " (pr-str f))))
 
+(declare cfold foreign-object?)
+
 (defn ex
-  "A form's node: {:k :n :t}. One gcc -O0 drops (*dead*, queue 880) is built as any other, its references ::dead's."
+  "A form's node: {:k :n :t}. One gcc -O0 drops (*dead*, queue 880) is built as any other, its references ::dead's; but a
+  condition gcc's front end folds (cfold, no side effect: dead-forms drops it) that names an object its unit does not define is
+  its constant (queue 885: `if (!&ug)`, ug defined nowhere, is false in gcc's program, which refers to no ug; ci's would read
+  the address 0 the link gave it)."
   [f]
-  (if (dead-root? f) (binding [*owner* ::dead] (ex* f)) (ex* f)))
+  (if (dead-root? f)
+    (let [v (when (foreign-object? f) (cfold f))
+          t (when (boolean? v) (:t (res-of f)))]
+      (if (and t (= :i (kind t)))
+        {:k :i :t t :n (list 'i (if v 1 0))}
+        (binding [*owner* ::dead] (ex* f))))
+    (ex* f)))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Calls (§7.6, CS31 (a))
@@ -2546,7 +2559,7 @@
         (add! (effect (place-store pl nv)))
         (fin (if (= fam :fetch) old nv))))))
 
-(declare builtin-calls const-free?)
+(declare builtin-calls const-free? unit-names)
 
 (defn- roundeven-fold
   "Queue 884 (after-tag 253, h253): a __builtin_roundeven, roundevenf or roundevenl call (nm) of one argument a whose value gcc
@@ -2587,6 +2600,17 @@
       (and nm (nil? e) (= 1 (count args)) (str/starts-with? nm "__builtin_") (contains? builtin-calls (subs nm 10))
            (roundeven-fold nm (first args) t))
       (roundeven-fold nm (first args) t)
+      ;; queue 885 (884's r12, gcc's answer 2): the plain name is gcc's builtin too (builtins.def's DEF_C23_BUILTIN: in C23 and the
+      ;; GNU modes, not -std=c17 and before), so a call of a function of that name and type the unit declares and does not define,
+      ;; of a constant, is folded as __builtin_roundeven's (a definition makes the name the unit's function: c-decl.cc's merge_decls)
+      (and nm e (= :fn (:kind e)) (not= :i (:linkage e)) (contains? builtin-calls nm) (= 1 (count args))
+           (not (:no-builtin *cfg*))
+           (let [sd (:std *u*)] (or (nil? sd) (str/starts-with? (name sd) "gnu") (#{:c23 :c2y} sd)))
+           (= (get {"roundeven" :double "roundevenf" :float "roundevenl" :ldouble} nm) (:k (under t)))
+           (let [ps (:params (under (:t e)))] (= [(:k (under t))] (mapv #(:k (under %)) ps)))
+           (not (contains? (:defined (unit-names)) nm))
+           (roundeven-fold (str "__builtin_" nm) (first args) t))
+      (roundeven-fold (str "__builtin_" nm) (first args) t)
       ;; queue 522: abs, labs, llabs and imaxabs expanded as gcc's builtins are, even at -O0 and even where the program
       ;; defines the function (20021127-1.c), unless the unit is built with -fno-builtin or -ffreestanding
       (and nm e (= :fn (:kind e)) (not (:no-builtin *cfg*)) (= 1 (count args))
@@ -3426,9 +3450,24 @@
     (vector? f) (some calls-setjmp? f)
     :else false))
 
+(declare free-statement?)
+
+(defn- foreign-object?
+  "Queue 885 (after-tag 296): whether the form x names an object of external linkage its unit does not define (one no unit may
+  define: C's link refuses it unless gcc -O0 drops what names it, and ci's program puts it at address 0)."
+  [x]
+  (boolean (some (fn [y] (let [e (ident-entry y)]
+                           (and e (= :obj (:kind e)) (= :x (:linkage e)) (not (contains? (:defined (unit-names)) (:name e))))))
+                 (tree-seq #(or (seq? %) (vector? %)) seq x))))
+
 (defn build-stmt [s]
   (if (dead-root? s)
-    (binding [*owner* ::dead] (build-stmt s))
+    ;; a statement gcc drops that has no side effect (free-statement?) and names an object its unit does not define is not
+    ;; built: gcc's object neither reads it nor refers to it (884's y01 to y03, `ug;`, `(void) ug;`, `&ug;`), and its link and run
+    ;; go on where ci's run would read address 0 (queue 885). Any other is built as before, its references ::dead's
+    (if (and (free-statement? s) (foreign-object? s))
+      '(do [])
+      (binding [*owner* ::dead] (build-stmt s)))
     (let [n (stmt* s)]
       (if (has-setjmp? s) (list 'sj (fresh-code!) n) n))))
 
@@ -3516,15 +3555,8 @@
                                     (str/starts-with? r "__builtin_") (contains? refs (str "__builtin_" r))))]
                  r)))))
 
-(defn kept-refs
-  "The function names a unit's fragment (unit-fragment's) references from what gcc -O0 keeps of the unit (queue 837's review,
-  M2; queue 869): its functions of external linkage, its static functions, called or not, its objects (their initializers), and
-  what those reach, a call or an address taken, of the ones gcc emits only when reached: a static function marked :inline
-  (static-lazy), a static alias, and a nested function (a candidate's :unreached are the references of those nothing reaches).
-  gcc 15.2, gcc/cgraphunit.cc:488-501. An alias's target is a reference (L1: `f` aliased to an undefined `g`). A static function
-  the unit declares and never defines is one by its name: gcc's \"used but never defined\" is a pedwarn, and the object calls an
-  undefined symbol (gcc/c/c-decl.cc:13586-13600). Code gcc -O0 drops in a kept function references nothing (queue 880,
-  decision 86: dead-forms, its references in :unreached; doc/c/SPEC.md §7.8, \"Dead code and the link\")."
+(defn- kept-walk
+  "kept-refs's walk of the fragment fr: [the function names, the candidates gcc -O0 keeps (in the walk's order)]."
   [fr]
   (let [fns (:fns fr)
         lazy? (fn [c] (or (:inline c) (and (:alias c) (vector? (:k c)))))
@@ -3535,13 +3567,53 @@
         refs-of (fn [c] (concat (let [un (into (own c) (:unreached c))]
                                   (for [ev (:ev (:item c)) :when (and (= :f (first ev)) (not (un (second ev))))] (first (fns (second ev)))))
                                 (when (and (:alias c) (:fn c)) [(if-let [te (:te c)] (:k te) (:alias c))])))]
-    (loop [todo (into (vec (:objs fr)) (remove lazy? (:fcands fr))) seen #{} refs #{}]
+    (loop [todo (into (vec (:objs fr)) (remove lazy? (:fcands fr))) seen #{} refs #{} walked []]
       (if-let [c (peek todo)]
         (let [rs (refs-of c)
               ss (remove seen (filter lazies rs))]
           (recur (into (pop todo) (mapcat lazies (distinct ss))) (into seen ss)
-                 (into refs (keep (fn [k] (cond (string? k) k (not (contains? defs k)) (second k))) rs))))
-        refs))))
+                 (into refs (keep (fn [k] (cond (string? k) k (not (contains? defs k)) (second k))) rs))
+                 (conj walked c)))
+        [refs walked]))))
+
+(defn kept-refs
+  "The function names a unit's fragment (unit-fragment's) references from what gcc -O0 keeps of the unit (queue 837's review,
+  M2; queue 869): its functions of external linkage, its static functions, called or not, its objects (their initializers), and
+  what those reach, a call or an address taken, of the ones gcc emits only when reached: a static function marked :inline
+  (static-lazy), a static alias, and a nested function (a candidate's :unreached are the references of those nothing reaches).
+  gcc 15.2, gcc/cgraphunit.cc:488-501. An alias's target is a reference (L1: `f` aliased to an undefined `g`). A static function
+  the unit declares and never defines is one by its name: gcc's \"used but never defined\" is a pedwarn, and the object calls an
+  undefined symbol (gcc/c/c-decl.cc:13586-13600). Code gcc -O0 drops in a kept function references nothing (queue 880,
+  decision 86: dead-forms, its references in :unreached; doc/c/SPEC.md §7.8, \"Dead code and the link\")."
+  [fr]
+  (first (kept-walk fr)))
+
+(defn kept-obj-refs
+  "Queue 885 (after-tag 296): the objects of external linkage a unit's fragment references from what gcc -O0 keeps of the unit,
+  kept-refs's candidates (a function's code, an object's initializer): their names, a set. A reference code gcc -O0 drops makes
+  (the candidate's :unreached [:o L]: dead-forms, a nested function nothing reaches) is none."
+  [fr]
+  (set (for [c (second (kept-walk fr))
+             :let [un (set (filter vector? (:unreached c)))]
+             ev (:ev (:item c))
+             :when (and (= :o (first ev)) (not (un [:o (second ev)])))
+             :let [[w k] ((:sts fr) (second ev))]
+             :when (and (= :obj w) (string? k))]
+         k)))
+
+(declare unit-forms)
+
+(defn weak-names
+  "Queue 885 (after-tag 296): the names a checked unit's declarations make weak (any declaration of the name, a block's too, with
+  the attribute weak): gcc's link leaves an undefined weak object at address 0, as ci's does, so C's link does not ask for one."
+  [u]
+  (binding [*u* (assoc u :idx :self :forms (unit-forms (:rd u)))]
+    (set (for [d (tree-seq #(or (seq? %) (vector? %)) seq (:forms *u*))
+               :when (and (seq? d) ('#{c/var c/declare c/defn} (first d))
+                          (some #(= "weak" (first %)) (chk/decl-attr-items (chk/decl-meta d))))
+               :let [e (ex-res (second d))]
+               :when (map? e)]
+           (:name e)))))
 
 (defn- nested-defns
   "The c/defn forms of a function body's blocks, not those inside them (CS321 (a))."
@@ -3680,6 +3752,14 @@
   [e]
   (and e (#{:obj :fn} (:kind e)) (not (weak-entry? e))))
 
+(defn- place-entry
+  "Queue 885 (884's y15): the entry of the name an lvalue x is, or is a member of (`gs`, `gs.b`, `gs.a.b`): the object whose
+  address is x's base (gcc's get_base_address), else nil."
+  [x]
+  (if (and (seq? x) (symbol? (first x)) (str/starts-with? (name (first x)) ".-") (= 2 (count x)))
+    (place-entry (second x))
+    (ident-entry x)))
+
 (declare cfold)
 
 (defn- fold-andor
@@ -3726,34 +3806,51 @@
         (#{'and 'or} h) (fold-andor h args)
         ;; the operands before evaluated, whatever they are (queue 884: (f (), 0), x02)
         (= h 'comma) (cfold (last args))
-        (= h 'bit-and) (when (= 2 (count args))
-                         (let [[a b] args z? #(= 0 (int-value %))]
-                           (when (or (and (z? a) (simple-operand? b)) (and (z? b) (simple-operand? a))) false)))
-        ;; n * 0 of integers (queue 884, x04), as n & 0
-        (= h '*) (when (= 2 (count args))
-                   (let [[a b] args z? #(= 0 (int-value %))]
-                     (when (and (:t r) (chk/int-type? (under (:t r)))
-                                (or (and (z? a) (simple-operand? b)) (and (z? b) (simple-operand? a))))
-                       false)))
+        ;; n & 0 and n * 0 of integers (e24; queue 884, x04), after any operand, which is still evaluated (queue 885: gcc's answers
+        ;; y08, y09, y19: side () * 0, side () & 0, a volatile vn * 0: fold's omit_one_operand keeps it, (side (), 0))
+        ('#{bit-and *} h) (when (= 2 (count args))
+                            (let [[a b] args z? #(= 0 (int-value %))]
+                              (when (and (:t r) (chk/int-type? (under (:t r))) (or (z? a) (z? b)))
+                                false)))
         ;; an integer object compared with itself (queue 884: >=, x12; <=, < and > by the same rule of gcc's match.pd)
         (#{'== '!= '<= '>= '< '>} h) (when (= 2 (count args))
                                        (let [[a b] args ea (ident-entry a)]
                                          (when (and ea (identical? ea (ident-entry b)) (simple-operand? a) (not (number? a))
                                                     (chk/int-type? (under (:t ea))))
                                            (contains? '#{== <= >=} h))))
-        (= h 'addr) (when (defined-address? (ident-entry (first args))) true)
+        ;; the address of a name, or of a member of one (queue 885: gcc's answer y15, `!&gs.b`)
+        (= h 'addr) (when (defined-address? (place-entry (first args))) true)
         (string-form? c) true
         (#{"__builtin_expect" "__builtin_expect_with_probability"} hn) (cfold (first args))
         :else nil))))
 
+(defn- invariant?
+  "Queue 885: an operand gcc gimplifies to an invariant, loading nothing: a constant (an integer constant expression of no side
+  effect that reads no object), a function designator, its dereference (`*f`, the designator again), the address of a name or of
+  a member of one."
+  [x]
+  (cond (or (number? x) (char? x) (nil? x) (instance? Boolean x)) true
+        (and (seq? x) (= 'addr (first x)) (= 2 (count x))) (let [e (place-entry (second x))] (boolean (and e (#{:obj :fn} (:kind e)))))
+        (and (seq? x) (= 'arbace.core/deref (first x)) (= 2 (count x))) (let [e (ident-entry (second x))] (boolean (and e (= :fn (:kind e)))))
+        :else (let [e (ident-entry x)]
+                (boolean (or (and e (= :fn (:kind e)))
+                             (and (not (and e (= :obj (:kind e)))) (some? (int-value x)) (const-free? x) (not (effects? x))))))))
+
 (defn- free-statement?
-  "Queue 884 (after-tag 253): an expression statement gcc 15.2 -O0 drops: its gimplifier throws away a statement whose expression has
-  no side effects, and so what it names. Only the shapes gcc was asked (data/880/for-gcc/869-left: e253, f253, g253): a function
-  designator, its address, either cast to void. An object's name and other forms keep their references until gcc answers for them."
+  "An expression statement gcc 15.2 -O0 drops: its gimplifier throws away a statement whose expression has no side effects, and so
+  what it names (queue 884, after-tag 253: a function designator, its address, either cast to void, e253, f253, g253). Since queue
+  885 gcc's answers for 884's y01 to y06 (data/884/answers-amd64.txt): an object's name that is neither volatile nor atomic (`ug;`,
+  `(void) ug;`: a declaration at statement level), the address of a name or a member of one (`&ug;`), `*f` of a function, a comma's
+  operands each such a statement (`(und, 0);`: gimplify_compound_expr gimplifies each as a statement), and `==` or `!=` of two
+  invariant? operands (`und == 0;`, which the front end folds). Any other form keeps what it names (an operator's object operands
+  are gimplified into loads first)."
   [s]
   (cond (and (seq? s) (= 'conv (first s)) (= 3 (count s)) (= 'void (second s))) (free-statement? (nth s 2))
-        (and (seq? s) (= 'addr (first s)) (= 2 (count s))) (let [e (ident-entry (second s))] (boolean (and e (= :fn (:kind e)))))
-        :else (let [e (ident-entry s)] (boolean (and e (= :fn (:kind e)))))))
+        (and (seq? s) (= 'comma (first s))) (every? free-statement? (rest s))
+        (and (seq? s) ('#{== !=} (first s)) (= 3 (count s))) (every? invariant? (rest s))
+        (invariant? s) true
+        :else (let [e (ident-entry s)]
+                (boolean (and e (= :obj (:kind e)) (not-any? #{:volatile :atomic} (chk/quals (:t e))))))))
 
 (defn- noreturn-call?
   "Whether the expression statement s is a call of a function that does not return (noreturn-names, _Noreturn, noreturn)."
@@ -3794,6 +3891,10 @@
             (live! [x] (vswap! cnt inc) (when (cl? x) (.put L x true)))
             (mark [x l] (if l (live! x) (dead! x)))
             (leaf [x l] (if l (do (live! x) (xw x)) (dead! x)) l)
+            ;; a condition that folds (f) and has no side effect: gcc's front end replaces it by the constant, and what it names
+            ;; goes (queue 885: gcc's answers y07, y15, 884's x05: `!und`, `!&gs.b`, `!&eg`); one with an effect stays
+            ;; (`side () * 0`, `vn * 0`: y08, y19), its excluded arm dead all the same
+            (cleaf [c l f] (if (and l (some? f) (not (effects? c))) (do (dead! c) l) (leaf c l)))
             ;; an expression evaluated: the arms its folded conditions exclude are dead
             (xw [x]
               (cond
@@ -3802,7 +3903,9 @@
                   (cond
                     (= h '?) (if (= 2 (count args))
                                (let [[a b] args] (xw a) (if (true? (cfold a)) (dead! b) (xw b)))
-                               (let [[c a b] args f (cfold c)] (xw c) (if (false? f) (dead! a) (xw a)) (if (true? f) (dead! b) (xw b))))
+                               (let [[c a b] args f (cfold c)]
+                                 (if (and (some? f) (not (effects? c))) (dead! c) (xw c))
+                                 (if (false? f) (dead! a) (xw a)) (if (true? f) (dead! b) (xw b))))
                     (#{'and 'or} h) (loop [i 1 xs args]
                                       (when-let [[a & more] (seq xs)]
                                         (xw a)
@@ -3846,7 +3949,7 @@
                     reached (if do? back (or l back))]
                 (vreset! brk ob) (vreset! cont oc)
                 (when step (leaf step back))
-                (when-not (true? c) (leaf c reached))
+                (when-not (true? c) (cleaf c reached f))
                 (or (and reached (not (true? f))) @b)))
             (st* [s l]
               (if-not (seq? s)
@@ -3858,10 +3961,10 @@
                           (doseq [b bv] (leaf b l))
                           (blk body l))
                     when (let [[c & body] args f (cfold c)]
-                           (leaf c l)
+                           (cleaf c l f)
                            (or (blk body (and l (not (false? f)))) (and l (not (true? f)))))
                     if (let [[c a b] args f (cfold c)]
-                         (leaf c l)
+                         (cleaf c l f)
                          (let [ao (st a (and l (not (false? f))))
                                bo (if (= 3 (count args)) (st b (and l (not (true? f)))) (and l (not (true? f))))]
                            (or ao bo)))
@@ -3870,7 +3973,7 @@
                              (if (= c :else)
                                (or (st x cur) out)
                                (let [f (cfold c)]
-                                 (leaf c cur)
+                                 (cleaf c cur f)
                                  (recur (rest ps) (and cur (not (true? f))) (or (st x (and cur (not (false? f)))) out))))
                              (or out cur)))
                     while (loop-st (first args) nil (rest args) l false)
@@ -3947,8 +4050,9 @@
             (build-code d nf)))))))
 
 (defn- unreached
-  "Of a function's references by owner (*fn-refs*), those that only nested functions it never reaches make (queue 869): a vector
-  of the fragment's numbers, nil when there are none."
+  "Of a function's references by owner (*fn-refs*), those that only nested functions it never reaches make (queue 869), or code
+  gcc -O0 drops (::dead, queue 880): a vector of the fragment's numbers, a function's L, then an object's [:o L] (queue 885), nil
+  when there are none."
   [refs]
   (let [reach (loop [todo [nil] seen #{nil}]
                 (if-let [[o & more] (seq todo)]
@@ -3956,7 +4060,7 @@
                     (recur (into (vec more) ns) (into seen ns)))
                   seen))
         kept (set (mapcat refs reach))]
-    (seq (sort (remove kept (distinct (mapcat val refs)))))))
+    (seq (sort-by #(if (vector? %) [1 (second %)] [0 %]) (remove kept (distinct (mapcat val refs)))))))
 
 (defn build-fn
   "A c/defn: its (code ...) command, or (native ...) for a body of inline assembly; its nested functions' code commands

@@ -207,12 +207,29 @@
         defined? (fn [i] (loop [i i n 0] (cond (contains? defd i) true (and (al i) (< n 64)) (recur (al i) (inc n)) :else false)))]
     [(set (for [[i n] names :when (not (defined? i))] n)) (set (for [[i n] names :when (defined? i)] n))]))
 
+(def ^:private linker-objects
+  "The objects the static link defines (GNU ld's PROVIDE_HIDDEN of the arrays' bounds), which ci's link makes of the program's
+  constructors and destructors (arbace.c.build's cdtor-arrays!), both at address 0 when there are none: an empty array, as ld's.
+  C's link does not ask for them."
+  #{"__init_array_start" "__init_array_end" "__fini_array_start" "__fini_array_end" "__preinit_array_start" "__preinit_array_end"})
+
+(defn- text-undefined-objects
+  "Queue 885 (after-tag 296): a node program's objects nothing defines, by name: a static the link put at address 0 ((at IDX 0):
+  an object no unit defines) that no alias places elsewhere, but the bounds the static link defines (linker-objects)."
+  [^String text]
+  (let [names (into {} (map (fn [[_ i n]] [i n]) (re-seq #"(?m)^\(static (\d+) \d+ \d+ \d+ \"([^\"]*)\"\)$" text)))
+        aliased (set (map second (re-seq #"(?m)^\(alias (\d+) " text)))]
+    (set (for [[_ i] (re-seq #"(?m)^\(at (\d+) 0\)$" text) :when (not (aliased i)) :let [n (names i)] :when (and n (not (linker-objects n)))] n))))
+
 (defn check-unresolved
   "C's link, for a program linked under its id (*link-id* bound), refuses a function the program's own units reference (a
   call or an address, of what gcc -O0 keeps of each unit, an uncalled static function that is not inline too:
   arbace.c.build/kept-refs) that neither the program, musl nor ci's
   natives define (arbace.c.build/unresolved-fns, LLVM's direct emission's rule; after-tag 82, queue 837): the refusal
-  :link-unresolved naming each. Its exceptions are the id's rows of test/c/link-unresolved.edn not of class :refused; a row
+  :link-unresolved naming each. So, since queue 885 (after-tag 296), an object of external linkage they reference from what gcc
+  -O0 keeps (arbace.c.build/kept-obj-refs) that neither the program nor musl defines (the text leaves it at address 0,
+  text-undefined-objects), but one a declaration of its unit makes weak (arbace.c.build/weak-names: gcc's link leaves it at 0
+  too). Its exceptions are the id's rows of test/c/link-unresolved.edn not of class :refused; a row
   whose function the program does not leave unresolved is stale, and the link refuses the program naming it (837's review,
   L2). `units` the program's units and `frags` their fragments, in order: a unit marked :link-layer (a layer linked as a
   unit of its own, the emitter's protocol layer) is a library's, its references not asked, as musl's are not. `text` the
@@ -220,20 +237,35 @@
   ^String [lib units frags ^String text]
   (if (nil? *link-id*)
     text
-    (let [refs (set (for [[u fr] (map vector units frags) :when (not (:link-layer u)) k (build/kept-refs fr)] k))
+    (let [own (for [[u fr] (map vector units frags) :when (not (:link-layer u))] [u fr])
+          refs (set (for [[_ fr] own k (build/kept-refs fr)] k))
           [undef defd] (text-names text)
           ;; a name the program does not spell (a __builtin_X's X) is defined when the text defines it
           raw (build/unresolved-fns refs #(if (contains? refs %) (not (contains? undef %)) (contains? defd %)) #{})
+          oundef (text-undefined-objects text)
+          oraw (vec (sort (set (for [[u fr] own
+                                     :let [ks (filter oundef (build/kept-obj-refs fr))]
+                                     :when (seq ks)
+                                     :let [weak (build/weak-names u)]
+                                     k ks :when (not (weak k))]
+                                 k))))
           rows (link-rows (:root lib))
-          stale (sort (remove (set raw) (keys rows)))
-          un (vec (remove #(let [c (rows %)] (and c (not= c :refused))) raw))]
+          stale (sort (remove (set (concat raw oraw)) (keys rows)))
+          allowed? #(let [c (rows %)] (and c (not= c :refused)))
+          un (vec (remove allowed? raw))
+          oun (vec (remove allowed? oraw))]
       (when (seq stale)
         (throw (ex-info (str "the link: test/c/link-unresolved.edn's row" (when (next stale) "s") " of " *link-id* " stale, the program"
                              " leaving no such function unresolved (" (str/join " " stale) ")")
                         {:ci/refused :link-unresolved})))
-      (when (seq un)
-        (throw (ex-info (str "the link: " (count un) " function" (when (next un) "s") " that neither the program, musl nor ci's natives"
-                             " define (" (str/join " " un) ")")
+      (when (or (seq un) (seq oun))
+        (throw (ex-info (str "the link: "
+                             (str/join "; " (concat (when (seq un)
+                                                      [(str (count un) " function" (when (next un) "s") " that neither the program, musl nor ci's natives"
+                                                            " define (" (str/join " " un) ")")])
+                                                    (when (seq oun)
+                                                      [(str (count oun) " object" (when (next oun) "s") " that neither the program nor musl defines ("
+                                                            (str/join " " oun) ")")]))))
                         {:ci/refused :link-unresolved})))
       text)))
 
