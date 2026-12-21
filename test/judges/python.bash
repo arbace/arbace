@@ -30,6 +30,10 @@ judge "rule 1: two empty dumps are no equal pair (the dump's reader refuses an e
 # rule 2: the read died before b.py (the dump's TSV has a.py's row alone)
 rows "$d/oa1" "a.py ok A1 C1 - S1"
 judge "rule 2: a planned file with no row of the original's dump fails" "$([ "$(cmp_rc "$d/orig" "$d/cand" "$d/oa1" "$d/oa1" --list "$d/list")" = 1 ]; echo $?)"
+# rule 2, an empty plan (the review of 871, F7): the corpus's files absent, so its list names none and no dump was written
+mkdir -p "$d/none/orig" "$d/none/cand"; : > "$d/none/oa"; : > "$d/empty.list"
+judge "rule 2: an empty plan (--list names no file) fails" "$([ "$(cmp_rc "$d/none/orig" "$d/none/cand" "$d/none/oa" "$d/none/oa" --list "$d/empty.list")" != 0 ]; echo $?)"
+judge "rule 2: an empty plan (--list names no file) fails, the dumps' rows present (the list lost)" "$([ "$(cmp_rc "$d/orig" "$d/cand" "$d/oa" "$d/oa" --list "$d/empty.list")" != 0 ]; echo $?)"
 # rule 3: b.py known as :own-code-lines (level 3, the code: its ast equal), now different at level 2 (the ast)
 known '"b.py" {:class :own-code-lines}'
 rows "$d/ob-code" "a.py ok A1 C1 - S1" "b.py ok A2 C9 - S2"

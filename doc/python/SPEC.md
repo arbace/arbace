@@ -845,7 +845,7 @@ PY2's (the survey's "As built: PY2"):
   another level fails, where the bare class met any level with no message (ast, code, text, marshal). The rows are
   held to the plan: `compare --list`, the corpus's list less the files the native reader refuses, and a planned file
   with no row of the original's dump is `:no-row`, a failure (a reader that died mid-list left its files out of the
-  totals). An empty dump is refused by the dump's reader; the text level's sides are the files' own bytes, so an
+  totals); a list that names no file plans nothing, and the run fails (the review of 871, F7). An empty dump is refused by the dump's reader; the text level's sides are the files' own bytes, so an
   empty source printed empty is an empty module's round trip (the source itself is never "no reading").
 
 PY3: the tokens and `:full`.
