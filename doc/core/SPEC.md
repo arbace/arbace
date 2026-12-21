@@ -1784,7 +1784,7 @@ store as f32 converts it), so `is.fpclass` on a float sees a quiet NaN where LLV
 it (cpp.runtime.library asks 504, the finite classes). An alias's address differs from its function's on both paths (C's link
 gives the alias an id of its own; gcc and LLVM give one address): llvm-misc.ll does not compare them.
 
-**Decisions** (built as recommended, for the user; not ruled):
+**Decisions** (built as recommended; **ruled by the user, 2026-12-21 (decision 98): 867-1 to 867-7 confirmed as built**):
 - **867-1. is.fpclass.** (a) The value's bits in its own format, x86_fp80 as APFloat reads x87's. (b) The composed path's:
   the builder's `__builtin_fpclassify` and `__builtin_signbit`, natives on a double (a float's subnormal a double's normal, an
   x86_fp80 past a double's range an infinity). **Recommended and built: (a)**, LangRef's classes; the two agree on every module
