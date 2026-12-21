@@ -2249,7 +2249,9 @@ emitter): 17025 steps at the base, 1574 at the tip. The largest: wide results of
 function returning the result of a call through a pointer: `unit-wrets` types direct calls alone); first entries and operands
 left to Go 3602 → 301; flat.load 470 → 64 (a float's NaN); aggregates, copies and fills of 257 to 4096 bytes 767 → 0 (5 calls
 left are of over 4096); calls through a pointer with more than 8 candidates 351 → 139 (first entries, and functions with no
-native entry); scalar parameters in memory 300 → 0; `wcopy` 180 → 0.
+native entry); scalar parameters in memory 300 → 0; `wcopy` 180 → 0. These are at the first limit, 4096; at 1024, as ruled,
+native-big's sizes changed (§22.3); the corpora's census is not run again: no copy or fill site of theirs is over 1024 bytes
+(the review's static count), so it is to stay as it is.
 
 Ranked by steps, wide results come first, though in two programs; ranked by programs, the zeroing of 304 bytes. What is
 left is, in order: the natives of ci (system calls, by design), each callee's first entry (7 a program in the median), and
@@ -2271,21 +2273,21 @@ the long double conversions and comparisons that 737's routines leave.
   limbs as the area's registers have. This is CR12-P38 (c)'s case (native-wheld's ldr, entered once) and after-tag 106 and 112.
 - **amd64's limbs** (c). `:max-limbs` 16, as arm64's: parameters, yields, results and variadic arguments of 3 to 16 limbs; its
   wide operations stay its steps (CR12-A13).
-- **Aggregates and copies to 1024 bytes** (d; `max-inline`; built at 4096 first). Parameters, results, variadic arguments,
-  `flat.copy` and
-  `flat.zero`, unrolled as before: no back edge, so nothing to poll. A pair's offset on arm64 reaches 504, so the bases move
-  every 512 bytes (`far-chunks!`). Every musl program zeroes 304 bytes at its start: a step each, now none.
+- **Aggregates and copies to 1024 bytes** (d; `max-inline`; built at 4096 first, 1024 as ruled). Parameters, results,
+  variadic arguments, `flat.copy` and `flat.zero`, unrolled as before: no back edge, so nothing to poll. A pair's offset on
+  arm64 reaches 504, so the bases move every 512 bytes (`far-chunks!`). Every musl program zeroes 304 bytes at its start: a
+  step each, now none. A larger one is its step, as before (native-big's 1031 and 4104 bytes).
 - **More than 8 candidates** (e; `max-tcands`). 9 to 64 candidates of the call's shape: a binary search over their addresses
   (an address rises with the function's index), an equality test at the leaf, the direct call's template there. Any other
-  pointer steps as before. **The bound on a call's code** (the review, F1; `max-site-code`, `site-cost`): each candidate has its
-  own copy of its arguments' stores, so the code grows with candidates times bytes. With the limit at 4096,
-  sixty-four candidates of eight 4096-byte
-  structures were over a megabyte, past what arm64's conditional branch reaches: the encoder refused the whole function, which
-  832 ran natively; on amd64 they were 566,480 instructions and a minute's emission. The candidates are now taken, by index,
-  while their estimates' sum is at most 4096 instructions: 48 a candidate, a quarter of its aggregates' bytes, four a limb of
-  its wide arguments. The estimate beside the emitter's numbers is in `site-cost`'s docstring. Without aggregates and wide
-  values all 64 still fit (3072). The corpora's largest such call is 211 words (arm64), 192 instructions (amd64), and the
-  units compared did not change by a byte (§22.5).
+  pointer steps as before. **The bound on a call's code** (the review, F1; `max-site-code`, `site-cost`; ruled with CR12-P42):
+  each candidate has its own copy of its arguments' stores, so the code grows with candidates times bytes. With the limit at
+  4096, sixty-four candidates of eight 4096-byte structures were over a megabyte, past what arm64's conditional branch
+  reaches: the encoder refused the whole function, which 832 ran natively; on amd64 they were 566,480 instructions and a
+  minute's emission. The candidates are now taken, by index, while their estimates' sum is at most 4096 instructions: 48 a
+  candidate, a quarter of its aggregates' bytes, four a limb of its wide arguments. The estimate beside the emitter's numbers
+  is in `site-cost`'s docstring. Without aggregates and wide values all 64 still fit (3072). The corpora's largest such call
+  is 211 words (arm64), 192 instructions (amd64), and the units compared did not change by a byte (§22.5). At the limit of
+  1024 the bound is still needed: native-cut's kilo, twenty candidates of one 1024-byte structure, takes 13 of them.
 - **What a call leaves out, by name** (the review). A call some of whose candidates are left out, by either limit, has a row
   `cut` of `IMAGE.tsv` (how many of how many, the instructions estimated and emitted) and its exit's line a last field
   `cutLEFT/ALL`; `flatrun --native-report` and `--native-census` then name its steps `core.call-indirect(cut:LEFT/ALL)`, the
@@ -2302,24 +2304,27 @@ the long double conversions and comparisons that 737's routines leave.
   per call site, the list of the variadic operands' registers, and Go read them through the record's return address: no new
   record word. CR12-P41 (c) stays the decision that covers it.
 
-> **CR12-P42. What steps after 832.** Each part built on its recommendation; **open**, for the user.
+> **CR12-P42. What steps after 832.** Each part built on its recommendation; **ruled** by the user (2026-12-21, decision 85):
+> (a) to (f) as built, with (d) capped at 1024 bytes, and the review's bound on a call's code through a pointer (F1) with its
+> tests and those of F2 to F4 (§22.3). The cap is queue 891's (the review's ready patch).
 > (a) *The read-only window's tail*: a second test on the read-only path alone (as built), or on every window, or the slab
 > padded by 7 bytes (its length is what a fault is judged by, so the pad would have to be known to both). Recommended: as
-> built; the second test runs only past the limit.
+> built; the second test runs only past the limit. **Ruled: as built.**
 > (b) *Wide results*: the type by a fixpoint over the unit, a result over two limbs by its register's address (as built), or a
 > `:ty` written on each call by the raiser (a change of the `.core` text and its records). Recommended: as built; the count
-> check at each use still guards a wrong type.
+> check at each use still guards a wrong type. **Ruled: as built.**
 > (c) *amd64's limbs*: 16 as arm64 (as built), or 2 until its wide operations are native. Recommended: 16; the copies are the
-> whole cost, and a wide value then crosses a call without Go.
+> whole cost, and a wide value then crosses a call without Go. **Ruled: 16.**
 > (d) *The inline limit*: 1024 bytes unrolled (as built, 4096 at first); 4096; 256; or a loop with a poll for any size, which
-> needs context words
-> for its state across a yield (a new image format). Recommended: 1024; what
-> it costs is code, about 0.5 KB (arm64) and 2 KB (amd64) for a 1024-byte copy.
+> needs context words for its state across a yield (a new image format). Recommended: 1024; what it costs is code, about
+> 0.5 KB (arm64) and 2 KB (amd64) for a 1024-byte copy, and the corpora have no copy or fill site over 1024 bytes (the
+> review's data: reports/862-d-copy-sizes.md of the queue). **Ruled: 1024** (`max-inline`).
 > (e) *More than 8 candidates*: halving up to 64, each leaf its own copy of the call's template (as built); one generic call
 > through a descriptor per function (CR12-P39 (b)); or the steps. Recommended: as built; no call the corpora ran has more
 > than 64 (the census names one that has). Since the review a call's code has a bound too, 4096 instructions by estimate: the
-> candidates past it are steps, counted by name.
-> (f) *Scalar parameters in memory*: stored by the caller (as built), or their steps. Recommended: as built.
+> candidates past it are steps, counted by name. **Ruled: as built, with the bound** (F1, `max-site-code`).
+> (f) *Scalar parameters in memory*: stored by the caller (as built), or their steps. Recommended: as built. **Ruled: as
+> built.**
 
 ### 22.3 The fixtures and controls (native-sample, both ISAs)
 
@@ -2418,9 +2423,9 @@ The review's fix round, at a0bc26459 (arm64, the same day, under the big-job loc
 amd64's side is checked here as text alone, by the loader's amd64 check. Owed there:
 
 - `bin/core-kernel native-sample` on amd64: **expected, until it ran there**, `132 judged, 0 failed` (arm64's 146 less its
-  own rows, with `icall-nobound` since the limit is 1024; 128 of them judged on x86i here, the other three `k`, `probe poll` and `poll-off`). New since 832: the seven
-  fixtures' probes, `calls cut`, the ten controls of their table, `path no-wrets` twice, `path shape-any`, `poll-off`,
-  `wfree`, h256's row and `wide-notop`.
+  own rows, with `icall-nobound` since the limit is 1024; 128 of them judged on x86i at a0bc26459, the other three `k`,
+  `probe poll` and `poll-off`). New since 832: the seven fixtures' probes, `calls cut`, the ten controls of their table,
+  `path no-wrets` twice, `path shape-any`, `poll-off`, `wfree`, h256's row and `wide-notop`.
 - `bin/core-kernel native --cstruct --corpus ci-run` on amd64: 30 programs, 30 as the evaluator, 0 differ.
 - `native --only LIST8` and `native --only TORTURE62` on amd64 (§19.5): 8 and 62 as the evaluator, 0 differ. On arm64 they
   ran here at the base and at 4289c50c4, LIST8 at the fix round's tip too.
