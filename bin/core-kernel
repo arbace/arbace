@@ -119,7 +119,10 @@
 #                                         each) and its review's native-cut (the candidates a call through a pointer
 #                                         leaves out, by name) and native-null (no read-only data); cr12-next-1221's
 #                                         native-ldconv (long double's compares and conversions, against its .out, its
-#                                         steps bounded on arm64) and its eleven controls (arm64's); the
+#                                         steps bounded on arm64) and its eleven controls (arm64's); item 390's
+#                                         native-wlstack (a frame's wide area after a step moved Go's stack, its four
+#                                         cases, and again with flatrun --native-stack-move on) and its control (the
+#                                         area made as before, --native-wlheap off, arm64's); the
 #                                         controls (an operation out of the template set, a word the decoder refuses, a mul
 #                                         made an add, back edges without their poll); CR12-P9's probe (a GC beside a native loop, with
 #                                         the poll and without). --decode-only (on any host, §17): the images checked by
@@ -882,6 +885,10 @@ native-null 139 - b0
 native-null 139 - c4
 native-null 139 - d0
 native-ldconv 50 arm64=num.cmp:0,num.conv:100-120 -
+native-wlstack 0 - -
+native-wlstack 0 - b
+native-wlstack 0 - c
+native-wlstack 0 - d
 EOF6
   # the candidates a call through a pointer leaves out (the review of queue 862, F1; max-site-code, max-tcands): native-cut's
   # kilo and many (big8's and big1's structures are over max-inline, their callees without native entries), what each leaves
@@ -946,6 +953,28 @@ ldext-sub-skew widen
 ldext-nan-quiet widen
 ldext-special-sign widen
 EOF8
+  fi
+  # item 390 (cr12-wl-1221, BACKEND-PILOT.md §23.8): a frame's wide area on Go's stack (as Run made it when small) left the code
+  # writing where the stack had been once a step moved the stack (at the default, when a collection had shrunk it before:
+  # native-wlstack's case a 9 runs of 12). flatrun --native-stack-move on moves it after every step (grown past 512 KiB, then
+  # shrunk by a collection), so that the rule is held in every run: wlstack-moved, each of the four cases natively as the
+  # evaluator with the stack moved; control wlheap-off (the area made as before, --native-wlheap off) must differ on case a's
+  # first line. The control is arm64's: amd64's wide loads are steps, which write the area through Go's slice
+  local wc
+  for wc in - b c d; do
+    [ "$wc" = - ] && wc=
+    pev=$(nat_one 60 "$dir/native-wlstack.core" $wc | cut -f1-4)
+    pnat=$(nat_one 60 --native-stack-move on --native "$nw/native-wlstack.img" "$dir/native-wlstack.core" $wc | cut -f1-4); n=$((n + 1))
+    if [ "$pnat" = "$pev" ] && [ "$(cut -f1 <<< "$pev")" = 0 ]; then echo "   ok   wlstack-moved ${wc:-a}: native as the evaluator with the stack moved after each step: $(cut -c1-12 <<< "$(cut -f2 <<< "$pev")")"
+    else echo "   FAIL wlstack-moved ${wc:-a}: native $(tr '\t' ' ' <<< "$pnat"); the evaluator $(tr '\t' ' ' <<< "$pev")"; bad=$((bad + 1)); fi
+  done
+  if [ $isa = arm64 ]; then
+    rd=$(mktemp -d "$TMPDIR/nat.XXXXXX"); n=$((n + 1))
+    (cd "$rd" && timeout 60 "$flat_exe" --native-stack-move on --native-wlheap off --native "$nw/native-wlstack.img" "$dir/native-wlstack.core" < /dev/null > out 2> err)
+    ol=$(head -1 "$dir/native-wlstack.out"); nl=$(head -1 "$rd/out")
+    if [ -n "$ol" ] && [ "$ol" != "$nl" ]; then echo "   ok   control wlheap-off: native-wlstack's first line rejected by the judge (${nl:-none}, the evaluator's ${ol#a })"
+    else echo "   FAIL control wlheap-off: native-wlstack's first line is the evaluator's (${ol:-none})"; bad=$((bad + 1)); fi
+    rm -rf "$rd"
   fi
   # a longjmp out of a natively called frame's wide step (review 819's M1: wfr kept the step's frame, one entry a longjmp):
   # native-wframes L 120 natively as the evaluator, and its live heap after the last collection at L 480 within 8 MB of L
@@ -1120,7 +1149,7 @@ run_native_decode() {
   case $isa in amd64|arm64) ;; *) echo "core-kernel native-sample --decode-only: amd64 or arm64" >&2; return 2 ;; esac
   "$root/bin/lib/core/flat-build" --ensure >&2 || return 1
   rm -rf "$nw"; mkdir -p "$nw"
-  for f in c-sample native-sample native-oob native-fenv native-wcalls native-wframes native-wheld native-wlimbs native-agg native-fptr native-va native-shape native-ro native-wret native-big native-many native-smem native-cut native-null native-ldconv; do
+  for f in c-sample native-sample native-oob native-fenv native-wcalls native-wframes native-wheld native-wlimbs native-agg native-fptr native-va native-shape native-ro native-wret native-big native-many native-smem native-cut native-null native-ldconv native-wlstack; do
     arbace_tool -m arbace.kernel.native emit "$dir/$f.core" "$nw/$f.img" --isa $isa || return 1
     r=$("$flat_exe" --native-check "$nw/$f.img"); st=$?; n=$((n + 1))
     if [ $st = 0 ] && ! grep -q $'\trefused\t' <<< "$r"; then echo "   ok   $f: ${r##*$'\n'}"
