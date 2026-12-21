@@ -3409,8 +3409,8 @@ the task's, and each construct has its fixture, refused at the base and equal to
 
 ### 15.18 K3-S6's harder shims (queue 865)
 
-865-D1 to D5 are each built on its recommended option and **ruled by the user, 2026-12-21: as built** ("Confirm as built").
-Before 865 a function holding an asm
+865-D1 to D5 are each built on its recommended option and **ruled by the user, 2026-12-21: as built** ("Confirm as built");
+865-D6 (865's fix round, item 11) is not ruled. Before 865 a function holding an asm
 statement that runs an instruction went to the C shim whole (§15.12's S6) or stayed refused `c2r-asm` when the shim could not
 hold it: it calls one of the unit's functions the shim does not hold, main holds it, its address is taken, it is variadic, it
 takes an aggregate by value, it names a function by address or a file-scope object other than a TU's external one (831-D7).
@@ -3505,3 +3505,37 @@ K3-BRIEF §3, each calling many of the unit's functions), and ci ran no `asm got
    (b) asm goto statements, their templates (empty, one `jmp`, other: ci runs the first two only) and whether a label is
    another function's (refused); (c) the file-scope objects a held function names: external (831-D7 (a)), internal with a
    constant initializer (865-D5), internal with an initializer naming a function or object (refused), declared only (item 7).
+11. **865's fix round** (the non-author review of 3ffb56fff..37575845e: F1-F5, F9, F11, F12). The outlining path took a few
+   shapes 3ffb56fff refused and printed them wrong; each is now refused by name, class `c2r-asm` (outline-stmt, `not yet
+   outlined`), its fixture pinned by `c2r-expect:` and failing at 37575845e:
+   - **F1:** a nested function's operand named as an object another function of its tree declares (nested-frames'
+     :fenames): outline-stmt reads an operand's name in the function's own declarations, then the unit's objects, so an
+     enclosing function's local hiding a file-scope object gave the file-scope one (c2r-asm-nested-shadow.c; ci `9.000
+     4.000 1`, the Rust's `2.000`).
+   - **F2:** a register variable (`register int k asm("eax")`, the kernel's file-scope `current_stack_pointer asm("rsp")`):
+     the asm's operand is its register, which no address passes (c2r-asm-regvar.c). The shim owns no register variable
+     either (no symbol to alias: own-bar).
+   - **F3:** a parameter written as an array or a function, or a typedef of either (`int a[4]`; the kernel's cpumask_var_t
+     without CPUMASK_OFFSTACK): C adjusts it to a pointer, and the shim's `T *` of the type as written made `*c2r_pI` the
+     address of the Rust's pointer variable (c2r-asm-array-param.c).
+   - **F4:** the shim owns no thread-local object (own-bar): gcc makes the alias TLS too and ld refuses the Rust's plain
+     `static mut` reference of it ("TLS definition ... mismatches non-TLS reference", main's gcc answer to the review's
+     r12). A function naming one is outlined, the object the Rust's as any thread-local object is today (c2r prints no
+     `#[thread_local]`, an older gap); c2r-asm-tls.c's operand is an expression, so it is refused, both reasons named.
+   - **F9:** a file-scope object declared by typeof, and a local of a type its function declares (a block-scope typedef,
+     struct, union or enum, or an untagged one written in place): the shim's file scope is the unit's and declares none of
+     them (c2r-asm-decl-types.c; at 37575845e the shim was refused by ci, `run=refused`, no class).
+   - **F5:** a translated program whose C ci's node program refuses for an asm statement ("inline assembly": a template ci
+     does not run, `pause`, an asm goto with an output, a `"+t"`), an outlined statement's or a function the shim holds
+     whole, is classed `c2r-asm` with ci's reason (`ci runs no such asm statement, its run no verdict: ...`), as 3ffb56fff
+     refused such a function, not an error row ("not raised"; c2r-asm-ci-refused.c, c2r-asm-ci-refused-whole.c).
+   - **F11:** C2R_FAULT asm-no-outline (no statement outlined, the function refused as before 865) is c2r-controls' 78th
+     fault, judged by its fixture's pins (`asm-no-outline:pin:test/core/kernel/c2r-asm-outline.c`: refused, `run=n/a`,
+     not the pinned equal).
+   - **F12:** c2r-asm-effects.c's refusal is pinned (`c2r-expect: main c2r-asm ...`), as 37575845e's message said it was.
+
+   **865-D6, a refusal where a resolution was open** (F1, F3). Options: (a) refuse by name; (b) resolve: F1's operand
+   through the nested function's captures (a captured object's frame static, :fcaps; an operand ci's lowering does not
+   reference is no capture today), F3's parameter by its adjusted type (`int *`, the shim's `int **`: no printer of a
+   checker's type as a C type name exists in c2r, and a typedef of an array needs one). *Recommended and taken: (a)*: the
+   kernel has no nested function, and an array parameter as an asm operand is rare; (b) when the kernel scan counts one.
