@@ -2885,7 +2885,8 @@
   ;; queue 885 (884's run/, gcc's answers; after-tags 295 and 296, 884's y's): each program read, linked with musl under its id (C's
   ;; link's rule, arbace.c.runtime/check-unresolved: a function and, since queue 885, an object nothing defines refused) and run on
   ;; cirun; its answer (`status N`, `link NAMES`, `error`) is ci's column, and gcc 15.2's where gcc ran it
-  ;; (test/c/judge/884-run/README.md). clang 23's column is recorded, never followed
+  ;; (test/c/judge/884-run/README.md). clang 23's column is recorded, never followed. A row's std column is its -std and, after a
+  ;; space, any other options (queue 891's -fno-builtin)
   (when-not (System/getenv "CIRUN") (sh-status {} "bin/ci" "cirun-build" "--ensure"))
   (let [h (host/load-host "test/c/host")
         root (System/getProperty "user.dir")
@@ -2894,31 +2895,37 @@
         w (str root "/.tmp/ci-judge-test-884-run")
         rows (for [l (rest (str/split-lines (slurp (str dir "/answers.tsv"))))] (str/split l #"\t"))
         answer (fn [p std]
-                 (let [u (run/read-unit h [(str "-std=" std) "-w"] dir (str p ".c"))]
+                 (let [[sd & opts] (str/split std #" ")
+                       k (str/join "" (str/split std #" "))
+                       u (run/read-unit h (into [(str "-std=" sd) "-w"] opts) dir (str p ".c"))]
                    (if (not= :ok (:status u))
                      "error"
                      (let [r (with-bindings {(resolve 'arbace.c.run/*musl*) lib
-                                             (resolve 'arbace.c.runtime/*link-id*) (str "judge/884-run/" p "/" std)}
+                                             (resolve 'arbace.c.runtime/*link-id*) (str "judge/884-run/" p "/" k)}
                                (run/nodes [u]))]
                        (cond
                          (= :ok (:status r))
-                         (do (put-files w {(str p "." std ".nodes") (:text r)})
-                             (str "status " (sh-status {} (or (System/getenv "CIRUN") ".tmp/ci/cirun") (str w "/" p "." std ".nodes"))))
+                         (do (put-files w {(str p "." k ".nodes") (:text r)})
+                             (str "status " (sh-status {} (or (System/getenv "CIRUN") ".tmp/ci/cirun") (str w "/" p "." k ".nodes"))))
                          (= :link-unresolved (:class r))
                          (str "link " (str/join "," (mapcat #(str/split (second %) #" ") (re-seq #"\(([^()]*)\)(?:;|$)" (str (:message r))))))
                          :else (str (name (:status r)) ": " (:message r)))))))]
-    (is (= 39 (count rows)))
-    ;; gcc ran every program (884's r's, data/884; queue 885's, data/885) and clang's differs on seventeen. ci's column is gcc's,
-    ;; but on the two rows awaiting the user's decision 98 (doc/c/SPEC.md §7.9: a unit that defines roundeven, a reserved
-    ;; identifier; gcc folds the call, clang and ci call the definition). A link's NAMES in gcc's column are its first undefined
-    ;; reference (the command's grep -m1), ci's first
+    (is (= 43 (count rows)))
+    ;; gcc ran 39 programs (884's r's, data/884; queue 885's, data/885) and clang's differs on seventeen. ci's column is gcc's on
+    ;; each. A link's NAMES in gcc's column are its first undefined reference (the command's grep -m1), ci's first
     (is (= 39 (count (remove #(= "-" (nth % 2)) rows))))
     (is (= 17 (count (filter #(and (not= "-" (nth % 3)) (not= (nth % 2) (nth % 3))) rows))))
-    (is (= ["roundeven-plain-defined" "roundeven-plain-defined-after"]
-           (map first (filter #(str/starts-with? (str (nth % 5 nil)) "awaiting decision 98") rows))))
-    (doseq [[p std gcc _ ci note] rows]
-      (if (str/starts-with? (str note) "awaiting decision 98")
-        (is (= ["status 2" "status 12"] [gcc ci]) (str p ": " note))
+    ;; the two rows the user's decision 98 moved (2026-12-21, doc/c/SPEC.md §7.9: a unit that defines roundeven, a reserved
+    ;; identifier, has its constant call folded, as gcc's; clang calls the definition): ci gave clang's 12 until queue 891
+    (is (= [["roundeven-plain-defined" "status 2" "status 12" "status 2"] ["roundeven-plain-defined-after" "status 2" "status 12" "status 2"]]
+           (map #(vec (cons (first %) (take 3 (drop 2 %)))) (filter #(str/starts-with? (str (nth % 5 nil)) "decision 98") rows))))
+    ;; queue 891's four, gcc's runs owed: what still calls the unit's definition (-fno-builtin, an argument no constant, a static
+    ;; definition, an old-style one no prototype precedes; gcc's c-decl.cc read, 12 each)
+    (is (= [["roundeven-plain-defined" "gnu23 -fno-builtin"] ["roundeven-plain-defined-volatile" "gnu23"]
+            ["roundeven-plain-defined-static" "gnu23"] ["roundeven-plain-defined-oldstyle" "gnu23"]]
+           (map #(subvec (vec %) 0 2) (filter #(and (= "-" (nth % 2)) (= "status 12" (nth % 4))) rows))))
+    (doseq [[p std gcc _ ci] rows]
+      (when (not= "-" gcc)
         (is (or (= gcc ci) (and (str/starts-with? gcc "link ") (str/starts-with? ci (str gcc ","))))
             (str p " -std=" std ": ci's column is gcc's")))
       (is (= ci (answer p std)) (str p " -std=" std)))))

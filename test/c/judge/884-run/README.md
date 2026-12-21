@@ -19,10 +19,15 @@ command with each row's `-std`):
   DEF_C23_BUILTIN), so musl's missing roundeven refuses the link; at gnu23 the three spellings fold (4 + 20 - 200 + 400 = 224;
   clang folds none). roundeven-plain-volatile.c: not a constant, the library's function called, which musl lacks.
 - roundeven-plain-defined.c and roundeven-plain-defined-after.c: the unit defines `roundeven` (before the call, after it).
-  gcc folds the call all the same (2 and 2: the declaration matches the builtin); clang and ci call the definition (12 and
-  12). The name is reserved (C23 7.1.3), the program's behaviour undefined, and either answer conforms: the user's decision
-  98 (doc/c/SPEC.md §7.9, main's recommendation there: follow gcc). Until it is ruled the two rows are marked `awaiting
-  decision 98` in the note column, and the test takes ci's 12.
+  gcc folds the call all the same (2 and 2: the declaration matches the builtin); clang calls the definition (12 and 12).
+  The name is reserved (C23 7.1.3), the program's behaviour undefined, and either answer conforms: the user ruled roundeven
+  as gcc (decision 98, 2026-12-21; doc/c/SPEC.md §7.9), and ci gives 2 for both since queue 891 (12 before). The note column
+  marks the two rows `decision 98`.
+- Queue 891's four, which still call the unit's definition (12 each, read from gcc's c-decl.cc and c-common.cc; gcc's and
+  clang's runs owed, their columns `-`): roundeven-plain-defined.c at `-std=gnu23 -fno-builtin` (the row's std column holds
+  the option after a space), roundeven-plain-defined-volatile.c (no constant), roundeven-plain-defined-static.c (a static
+  definition discards the builtin) and roundeven-plain-defined-oldstyle.c (so does an old-style definition no prototype
+  precedes).
 - obj-*.c, C's link's object rule (doc/c/SPEC.md §7.8): an undefined object referenced from what gcc -O0 keeps refuses the link
   (obj-array-unknown, an `extern int ug[]`; obj-initializer, a file-scope `&ug`; obj-static-fn, an uncalled static function's
   read, gcc -O0 emitting it, clang not: 0); a weak one does not (obj-weak, obj-block-weak: address 0), nor a tentative
@@ -30,11 +35,11 @@ command with each row's `-std`):
   (obj-dead, obj-addr-cond: `!&ug` folded false; obj-statements: `ug; (void) ug; &ug;`, neither built nor run), an uncalled
   static inline function's (obj-static-inline), or musl's objects (obj-libc: errno, environ, stdin, stdout, optind).
 
-`answers.tsv`: each program, its `-std`, gcc's answer, clang's, ci's, and a note: `status N` (the exit status), `link NAMES` (the
-link refuses the names; gcc's and clang's columns hold the first undefined reference their link printed, the command's grep
--m1), `error` (the compiler's error; ci's checker refuses r14 as gcc does). clang's is recorded, never followed: it differs
-from gcc's on twelve of 884's nineteen and on five of queue 885's twenty (doc/c/SPEC.md §7.8).
+`answers.tsv`: each program, its `-std` (and its other options), gcc's answer, clang's, ci's, and a note: `status N` (the exit
+status), `link NAMES` (the link refuses the names; gcc's and clang's columns hold the first undefined reference their link
+printed, the command's grep -m1), `error` (the compiler's error; ci's checker refuses r14 as gcc does). clang's is recorded,
+never followed: it differs from gcc's on twelve of 884's nineteen and on five of queue 885's twenty (doc/c/SPEC.md §7.8).
 
 `c.judge-test/link-884-run` (bin/ci judge-test) reads each, links it with musl under its id (arbace.c.runtime/check-unresolved),
-runs it on cirun, and requires ci's column, and gcc's on every row but the two awaiting decision 98.
+runs it on cirun, and requires ci's column, and gcc's on every row gcc answered.
 Arbace's own, under the EPL-1.0 (LICENSE.md: test/c/judge/), but the r's, queue 884's (data/884/run), Arbace's own as well.

@@ -943,11 +943,12 @@ thirteen shapes, data/885/round2, gcc's answer ci's on each; clang refuses the s
   may be called; their forms are calls. ci implements them as natives (the survey's §6.5).
 
 **Dead code and the link** (queue 880, decision 86; the user, 2026-12-20: C's link drops the references gcc 15.2 drops at -O0,
-and only those). ci builds dead code as any other, and no run reaches it; what changes is which references C's link counts
-(doc/core/SPEC.md §13.12: `kept-refs`, `unresolved-fns`). The builder's `dead-forms` marks, in each function's body, the
-statements, declarations and operands gcc -O0 drops, and a reference built inside one is owned by `::dead`, which nothing
-reaches (`unreached`: the candidate's `:unreached`, which the kernel's fragment unit carries). gcc's table is
-test/c/judge/dead-code/ (123 programs, gcc's answer for each, and for 884's y01 to y19 at -std=c23 too;
+and only those). **Ruled:** the rules of this note, queues 880's, 884's and 885's, are confirmed as built (the user, 2026-12-21,
+decision 98), with one change, roundeven as gcc (below, and §7.9). ci builds dead code as any other, and no run reaches it;
+what changes is which references C's link counts (doc/core/SPEC.md §13.12: `kept-refs`, `unresolved-fns`). The builder's
+`dead-forms` marks, in each function's body, the statements, declarations and operands gcc -O0 drops, and a reference built
+inside one is owned by `::dead`, which nothing reaches (`unreached`: the candidate's `:unreached`, which the kernel's fragment
+unit carries). gcc's table is test/c/judge/dead-code/ (123 programs, gcc's answer for each, and for 884's y01 to y19 at -std=c23 too;
 `c.judge-test/dead-code-link`), test/c/judge/869-left/ (nine, `c.judge-test/link-869-left`) and test/c/judge/884-run/ (884's
 nineteen programs run, and queue 885's beside them; `c.judge-test/link-884-run`). What it drops is what control cannot reach once the conditions are folded:
 - **The arm or operand a folded condition excludes**: of `?:` (and GNU's `?:` of two), `&&`, `||`, `__builtin_choose_expr`, `if`,
@@ -1016,16 +1017,17 @@ nineteen programs run, and queue 885's beside them; `c.judge-test/link-884-run`)
   which musl 1.2.6 lacks: ci calls the function the unit defines or declares under the name, its own static one included (i253:
   gcc's call binds to it), else the name, which C's link then refuses as gcc's does (`roundeven-fold`, `builtin-calls`). The
   plain names are gcc's builtins too, in C23 and the GNU modes (builtins.def's DEF_C23_BUILTIN; not -std=c17 and before, nor
-  `-fno-builtin`): a call of `roundeven` of a constant, a function of that name and type the unit declares and does not define,
-  is folded alike (queue 885, gcc's answer r12: 2; at c17 gcc's link refuses `roundeven`, as ci's). One the unit defines too
-  is gcc's builtin all the same (2), clang's and ci's function (12): §7.9, the user's decision 98, open.
+  `-fno-builtin`): a call of `roundeven` of a constant, a function of that name and type the unit declares with external
+  linkage, is folded alike (queue 885, gcc's answer r12: 2; at c17 gcc's link refuses `roundeven`, as ci's), and so is one the
+  unit defines, before the call or after it (gcc's 2; clang's 12, its definition called): roundeven as gcc, the user's decision
+  98 (2026-12-21), §7.9.
 
 These are gcc's answers now, no longer open: queue 884's shapes beside each rule (data/884, the main host's runs of 2026-12-21:
 dead/ y01 to y19 at -std=gnu23 and -std=c23, run/ r01 to r19) are in the tables, and ci gives gcc's answer on every one (queue
 885: y04 to y09, y15 and y19 were kept, y01 to y03 not asked, r12, r17 and r19 differed). y14 (`_exit (0); und (1);`) is dropped
 at gnu23 and kept at c23, where `_exit` is no builtin, by gcc and ci alike; y17 (`({ und; })`'s value) is kept. The shapes queue
 885 adds beside its rules (884-run's other twenty rows) are gcc's answers too (data/885, the main host's runs of 2026-12-21),
-ci's on every one but the two that define roundeven (§7.9, decision 98). Anything the walk
+and ci's on every one: the two that define roundeven since queue 891 (decision 98, §7.9; ci gave clang's 12 before). Anything the walk
 does not expect leaves the function's references as they were (every one counts). Queue 884 follows gcc where 880's choices said otherwise: 880 folded only the
 address of what the unit defines (x05 and x11 fold too) and only `n && 0` after simple operands (x01, x03 and x09 fold after a
 call or a volatile object).
@@ -1049,15 +1051,28 @@ the unit's own roundeven (roundeven-plain-defined and -after, 12), and does not 
 
 ### 7.9 Builtins and GNU expression forms
 
-**A program that defines roundeven** (decision 98, the user's, open; queue 885's second round). gcc 15.2 folds a call of
-`roundeven` of a constant even when the unit defines the function, before the call or after it: the declaration matches the
-builtin's, and the call is folded as `__builtin_roundeven`'s (main's runs, data/885/answers-amd64.txt, 2026-12-21:
-roundeven-plain-defined.c and roundeven-plain-defined-after.c, both 2). clang 23 calls the definition (12 and 12), and so does
-ci (`call-node`: the plain name is folded only when the unit does not define it). The name is reserved (C23 7.1.3: an
-identifier of the library with external linkage), so the program's behaviour is undefined and either answer conforms.
-Proposed (main's recommendation, not ruled): follow gcc, 2 for both, keeping "ci equals gcc on 884-run", the reserved
-identifier the reason the definition need not win. Until the user rules, test/c/judge/884-run/answers.tsv marks the two rows
-`awaiting decision 98` and `c.judge-test/link-884-run` takes ci's 12.
+**A program that defines roundeven: roundeven as gcc** (ruled by the user, decision 98, 2026-12-21; queue 885's second round,
+queue 891 (a)). gcc 15.2 folds a call of `roundeven` of a constant even when the unit defines the function, before the call or
+after it: the declaration matches the builtin's, and the call is folded as `__builtin_roundeven`'s (main's runs,
+data/885/answers-amd64.txt, 2026-12-21: roundeven-plain-defined.c and roundeven-plain-defined-after.c, both 2). clang 23 calls
+the definition (12 and 12), recorded beside gcc's. The name is reserved (C23 7.1.3: an identifier of the library with external
+linkage), so the program's behaviour is undefined and either answer conforms; the user ruled for gcc's, and ci gives 2 for both
+(`call-node`: the plain name's fold no longer asks that the unit not define it; it gave clang's 12 until queue 891). gcc's
+c-decl.cc says why: merge_decls keeps a redeclared builtin built in, a prototyped definition too ("If redeclaring a builtin
+function, it stays built in"). What still calls the unit's definition, as in gcc (gcc's source read; its runs owed, the rows'
+gcc column `-` in test/c/judge/884-run/answers.tsv):
+- an argument that is no constant (`roundeven-fold`: a volatile one, roundeven-plain-defined-volatile.c, 12): gcc -O0 calls the
+  builtin's library name, which is the unit's function;
+- `-fno-builtin` (roundeven-plain-defined.c at `-std=gnu23 -fno-builtin`, 12): no plain builtin is declared (builtins.def's
+  DEF_C23_BUILTIN's plain name, which c-family/c-common.cc's def_builtin_1 declares only under `!flag_no_builtin`);
+- a static definition (roundeven-plain-defined-static.c, 12) and an old-style definition no prototype precedes
+  (roundeven-plain-defined-oldstyle.c, 12): diagnose_mismatched_decls discards the builtin ("If you declare a built-in function
+  name as static, or define the built-in with an old-style definition ... the built-in definition is overridden"); ci asks for
+  external linkage and a prototype (the entry's `:proto`).
+
+As before, the plain names are no builtins in ISO C before C23 (-std=c17 and earlier), and a call of a function whose type is
+not the builtin's is not folded.
+`c.judge-test/link-884-run` requires ci = gcc on the two rows and counts them, the rows decision 98 moved.
 
 `__builtin_*` functions are callees: `(__builtin_expect x 1)`, `(__builtin_memcpy d s n)`. The checker
 knows gcc's builtins the corpora and musl's headers use (122 distinct in c-torture/execute, 13 in musl
