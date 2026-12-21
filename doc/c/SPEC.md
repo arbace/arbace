@@ -994,25 +994,32 @@ nineteen programs run, and queue 885's beside them; `c.judge-test/link-884-run`)
   integer parts as (ac - bd) + (ad + bc)i; since item 353 `/` of floating parts MPC's correctly rounded quotient alike, a real
   divided by a complex converted to the complex type first, its imaginary part 0 (mpc_div: gcc 15.2's answer data/885p c08,
   `2.0 / 1.0i`, 78; 884-run's c08; a 0 divisor folds none); integer parts' quotient (const_binop's wide algorithm) folds none,
-  nor do _Float16 and __bf16 parts), unary `-`
+  nor do _Float16 and __bf16 parts; **v11:** a part's overflow and division by 0 fold, under decision 86, gcc 15.2's answer
+  data/885q v11, `if ((1e308 + 1.0i) * 10.0)` folds, 1, item 351's refusals reaching real operations only: 884-run's v11,
+  §13.4), unary `-`
   and `+`, `~` (the conjugate), and `__builtin_complex` of two constants (q03's `(0.0, 0.0)` false). `__builtin_nan ("")`,
   `__builtin_nanf ("")` and `__builtin_nanl ("")` are constants, the quiet NaN the builder builds (fold_builtin_nan folds them at
   -O0; another argument, a payload, is left to run time), and a NaN part is not 0 (real_compare: q01's `(_Complex double)
-  __builtin_nan ("")` true). A NaN compares unordered (fold_relational_const): `==` folds 0, `!=` 1, and since item 353 an
-  ordered comparison (`<`, `<=`, `>`, `>=`) 0 wherever it stands (decision 86, main's gcc 15.2 on data/885p's c10:
-  `__builtin_nan ("") < 1.0` folds false at -O0, 80, clang 23 too; 884-run's c10). fold_relational_const declines an ordered
-  one under flag_trapping_math, so gcc's fold is match.pd's comparison with a NaN constant (`x CMP NaN`, `NaN CMP y`: `!=`
-  true, the others false), whose one guard is a signaling NaN under -fsignaling-nans, off by default (read from the answer:
-  gcc's sources are not on the VM). **Built on the VM's recommendation, for the user:** the four ordered operators, the NaN on
-  either side, of float, double and the wide kinds alike (a long double's folded so before: `wide-cmp`); a signaling NaN
-  (`__builtin_nans`, no constant in ci) and `__builtin_isless` and its siblings (fold_builtin_unordered_cmp, whose unordered
-  comparisons fold with no trapping guard: isless, isgreater, islessequal, isgreaterequal and islessgreater of a NaN false,
-  isunordered true) are left unfolded, their answers owed by main's gcc (the VM's probes 885q, n01 to n23). An imaginary
+  __builtin_nan ("")` true). A NaN compares unordered (fold_relational_const): `==` folds 0, `!=` 1, and an ordered
+  comparison (`<`, `<=`, `>`, `>=`) 0 in a static initializer, where trapping math is off. **Item 353's c10 rule, under
+  decision 86, gcc 15.2's answers in data/885p and data/885q:** elsewhere an ordered comparison with a NaN constant is no
+  constant, but a condition folds it false (data/885p's c10, `if (__builtin_nan ("") < 1.0)` at -O0, 80, clang 23 too;
+  data/885q's n01 to n07, n18, n19 and n23: the four operators, the NaN on either side, float, double and long double alike).
+  The checker's value (`:v`) stays nil and the comparison carries `:cfv` 0 (`nan-ordered?`), which cfold alone reads; a long
+  double's (`wide-cmp`) was a constant before, and is no longer. **n22:** gcc gives 123 for `__builtin_constant_p
+  (__builtin_nan ("") < 1.0) ? 122 : 123` (clang 122), so its trees do not fold the comparison under flag_trapping_math and
+  only the condition's jump folds (RTL's simplify_const_relational_operation, as the VM reads it: gcc's sources are not on the
+  VM); ci gives 123 since the 885q fix-up (884-run's n22). An object's ordered comparison with a NaN is folded by neither
+  compiler (data/885q's n20, as ci's: 884-run's n20). Folded by gcc and not yet by ci, follow-ups owed (data/885q): an
+  object's `==` with a NaN (n21: match.pd's comparison with a NaN constant takes `==` and `!=` under trapping math), a
+  signaling NaN's comparisons (`__builtin_nans`, no constant in ci: n08 to n10) and `__builtin_isless` and its siblings
+  (fold_builtin_unordered_cmp: n11 to n17). An imaginary
   constant is built from its part's exact value (a long double's `1e-400Li`, which item 327 folded true, was built from its
-  double, 0, so that its run reached the dead arm, 139: 884-run's x2, gcc 91). Not folded yet, gcc's answers owed (the VM's
-  probes 885q, p01 to p16): `__builtin_nan` of a payload (fold_builtin_nan folds any string real_nan reads), a comparison of
-  complex operands (fold_relational_const's `==` and `!=` of two complex constants), `?:` of complex operands, and an integer
-  complex quotient. Each stays unfolded, the references kept.
+  double, 0, so that its run reached the dead arm, 139: 884-run's x2, gcc 91). Folded by gcc 15.2 and not yet by ci
+  (data/885q's answers to the VM's probes p01 to p10, follow-ups owed): `__builtin_nan` of a payload (p01 to p03:
+  fold_builtin_nan folds any string real_nan reads), a comparison of complex operands (p05 to p07: fold_relational_const's `==`
+  and `!=` of two complex constants), `?:` of complex operands (p08, p09), and an integer complex quotient (p10). Each stays
+  unfolded, the references kept.
 - **Code no path reaches**: after `return`, `goto`, `break`, `continue`, a loop that has no exit (its condition folds true and no
   `break` of its own is reached), a `switch` or an `if`/`else` that never completes, a statement expression that does not
   complete, and a call of a function that does not return: abort, exit and `_Exit` by their names (gcc's builtins; x07), `_exit`
@@ -1929,7 +1936,13 @@ double's in x87's format), as it declines an invalid operation's NaN. The checke
 (there the infinity, or the NaN above); elsewhere it is no constant, computed at run time, its condition unfolded (884-run's
 f1). An inexact result and an underflow (to a subnormal or 0) still fold, as gcc folds them without -frounding-math; so do an
 infinite operand's results (`__builtin_inf () * 2.0`) and a conversion that overflows (`(float) 1e300`,
-fold_convert_const_real_from_real). The VM's probes 885q, v01 to v12, ask main's gcc for each shape.
+fold_convert_const_real_from_real). Main's gcc answered the VM's probes 885q, v01 to v12, as expected but for v11: **item
+351's refusals reach real operations only** (the 885q fix-up, decision 86: gcc 15.2 folds `if ((1e308 + 1.0i) * 10.0)`, 1,
+clang 23 does not). A complex constant's part (`complex-arith-cv`'s arithmetic through `binary`, under `*cx-part*`) folds an
+overflow and a division by 0 as before item 351; `mpc-part` and `mpc-quot-part` (do_mpc_ckconv: a non-finite result folds
+none) and a conversion to a complex type (`complex-cv`) never applied the rule (`trap-refused?`). 884-run's v11. That is
+main's reading of v11; the VM's reads gcc's 1 otherwise (c_common_truthvalue_conversion's `re != 0 || im != 0`, true by the
+imaginary part 10.0 alone, the real part's product unfolded), and its probes 885r, v13 to v20, ask main's gcc which holds.
 
 **Constant expressions of the wide types fold in their own format** (queue 836, after-tag 58 and its addendum). gcc folds a
 `long double` constant expression in x87's format (real.cc at XFmode, at -O0 as at -O2); ci's checker folded it through a

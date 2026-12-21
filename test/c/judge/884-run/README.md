@@ -63,21 +63,32 @@ command with each row's `-std`):
   2026-12-21 14:36 UTC, the same command at gnu23): gcc 91, clang's link refuses `nowhere`.
 - c10-nan-lt, data/885p too: item 353 (decision 86), `if (__builtin_nan ("") < 1.0) return nowhere (); return 80;`. gcc 15.2
   folds a quiet NaN's ordered comparison false at -O0, and so does clang 23 (80 with both), where data/885p's README expected
-  gcc's link to refuse `nowhere` (fold_relational_const declines it under trapping math; match.pd's fold of a comparison with a
-  NaN constant does not). ci folded it only in a static initializer, and its link refused `nowhere`, until item 353.
+  gcc's link to refuse `nowhere` (fold_relational_const declines it under trapping math). ci folded it only in a static
+  initializer, and its link refused `nowhere`, until item 353. Since the 885q fix-up (n22 below) the fold is a condition's
+  alone, not a constant's.
 - c08-real-div-imag, data/885p too: item 353, `if (2.0 / 1.0i) return 78; return nowhere ();`. gcc 15.2 folds a division by a
   complex constant (2.0 converted to `2.0 + 0.0i` first, then const_binop's do_mpc_arg2 with mpc_div: -2i), so 78; clang
   23's link refuses `nowhere`. ci folded no division by a complex, and its link refused `nowhere`, until item 353.
 - f1-overflow-fold, data/885p too: item 351 (decision 86), `if (1e308 * 10.0) return 1; return nowhere ();`. The product
   overflows, and gcc's const_binop folds no overflow under flag_trapping_math (nor a division by 0), so gcc -O0 computes it at
   run time and keeps `nowhere`, whose link both gcc's and clang's refuse. ci folded the infinity and gave 1 until item 351.
+- n22-constant-p, n20-object-lt-nan and v11-complex-part-overflow, data/885q (the VM's probes for items 353 and 351, main's
+  answers data/885q/answers-amd64.txt, 2026-12-21 15:42 UTC, the same command at gnu23), the 885q fix-up (decision 86):
+  - n22, `return __builtin_constant_p (__builtin_nan ("") < 1.0) ? 122 : 123;`: gcc 15.2 gives 123, so to gcc an ordered
+    comparison with a NaN is no constant, though c10's condition folds; clang 23 gives 122. ci gave 123 before item 353, 122
+    at it, and 123 since the fix-up (the checker's value stays nil, cfold folds the condition).
+  - n20, `double d = 1.0; ... if (d < __builtin_nan ("")) return nowhere ();`: neither gcc nor clang folds an object's ordered
+    comparison with a NaN, and both links refuse `nowhere`, as ci's.
+  - v11, `if ((1e308 + 1.0i) * 10.0) return 1; return nowhere ();`: the real part's product overflows; gcc folds the
+    condition (1), clang's link refuses `nowhere`. ci gave 1 before item 351, refused the link at it, and gives 1 since the
+    fix-up, item 351's refusals reaching real operations only.
 
 `answers.tsv`: each program, its `-std` (and its other options), gcc's answer, clang's, ci's, and a note: `status N` (the exit
 status), `link NAMES` (the link refuses the names; gcc's and clang's columns hold the first undefined reference their link
 printed, the command's grep -m1), `error` (the compiler's error; ci's checker refuses r14 as gcc does). clang's is recorded,
 never followed: it differs from gcc's on twelve of 884's nineteen, on five of queue 885's twenty, on one of queue 891's
-four, on one of item 318's seven, on one of data/885f2's thirteen (w3, `error`), on five of data/885c's six (q06, q01 to q04)
-and on two of data/885p's four (x2, c08) (doc/c/SPEC.md §7.8).
+four, on one of item 318's seven, on one of data/885f2's thirteen (w3, `error`), on five of data/885c's six (q06, q01 to q04),
+on two of data/885p's four (x2, c08) and on two of data/885q's three (n22, v11) (doc/c/SPEC.md §7.8).
 
 `c.judge-test/link-884-run` (bin/ci judge-test) reads each, links it with musl under its id (arbace.c.runtime/check-unresolved),
 runs it on cirun, and requires ci's column, and gcc's on every row gcc answered.
