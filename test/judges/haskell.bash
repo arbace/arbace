@@ -1,0 +1,30 @@
+#!/bin/bash
+# repr/haskell's round-trip judges held to queue 871's rules (test/judges/lib.bash; after-tag 212 and 214): the tree level
+# (compare-module, GHC's trees: the oracle tier), the interface level (compare-iface-module), the native reader's tree level
+# (compare-forms-module, the gate's), a CPP module's view at the text level, and the known rows of every level (cmd-compare's
+# and the three others', the same rule). JUDGES_BASE=REV: the cases against REV's arbace/repr/haskell.ae.
+here=$(cd "$(dirname "$0")/../.." && pwd)
+. "$here/test/judges/lib.bash"
+judges_overlay arbace/repr/haskell.ae
+d=$scratch/hs; mkdir -p "$d/o" "$d/c" "$d/w/o" "$d/w/c" "$d/p/p.trees"
+for f in o/M.tree c/M.tree o/M.lines c/M.lines o/M.iface c/M.iface o/M.ae c/M.ae M.hs M.hs.view; do : > "$d/$f"; done
+printf '(ns hs.M)\n(hs/module M [])\n' > "$d/w/o/M.ae"; cp "$d/w/o/M.ae" "$d/w/c/M.ae"
+printf 'HsModule\n  name M\n' > "$d/w/o/M.tree"; cp "$d/w/o/M.tree" "$d/w/c/M.tree"
+st() { ae -e "(require 'arbace.repr.haskell) (prn (:status $1))" 2>&1 | tail -1; }
+# rule 1: two empty sides
+s=$(st "(arbace.repr.haskell/compare-module \"$d/o/M.tree\" \"$d/c/M.tree\" \"$d/o/M.lines\" \"$d/c/M.lines\")")
+judge "rule 1, the tree level: two empty trees and lines are $s" "$([ "$s" != :ok ]; echo $?)"
+s=$(st "(arbace.repr.haskell/compare-module \"$d/w/o/M.tree\" \"$d/w/c/M.tree\" \"$d/w/o/none.lines\" \"$d/w/c/none.lines\")")
+judge "rule 1, the tree level: equal trees, both lines missing, is $s" "$([ "$s" != :ok ]; echo $?)"
+s=$(st "(arbace.repr.haskell/compare-iface-module \"$d/o/M.iface\" \"$d/c/M.iface\" \"$d/M.hs\" nil \"M.hs\" :lines)")
+judge "rule 1, the interface level: two empty interfaces are $s" "$([ "$s" != :ok ]; echo $?)"
+s=$(st "(arbace.repr.haskell/compare-forms-module {:modules {\"p/M.hs\" {:out \"$d/o/M.ae\"}}} {:modules {\"p/M.hs\" {:out \"$d/c/M.ae\"}}} \"p/M.hs\")")
+judge "rule 1, the native tree level: two reads with no forms are $s" "$([ "$s" != :ok ]; echo $?)"
+s=$(st "(arbace.repr.haskell/compare-text \"$d/M.hs\" \"$d/M.hs.view\" nil nil nil nil)")
+judge "rule 1, the text level: an empty print against an empty CPP view is $s" "$([ "$s" != :ok ]; echo $?)"
+# the controls: equal sides with text still pass, and an empty source printed empty is an empty module's round trip
+s=$(st "(arbace.repr.haskell/compare-forms-module {:modules {\"p/M.hs\" {:out \"$d/w/o/M.ae\"}}} {:modules {\"p/M.hs\" {:out \"$d/w/c/M.ae\"}}} \"p/M.hs\")")
+judge "control: two equal reads are $s" "$([ "$s" = :ok ]; echo $?)"
+s=$(st "(arbace.repr.haskell/compare-text \"$d/M.hs\" \"$d/o/M.tree\" nil nil nil nil)")
+judge "control: an empty source printed empty is $s" "$([ "$s" = :ok ]; echo $?)"
+judges_end
