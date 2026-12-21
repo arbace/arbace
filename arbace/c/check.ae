@@ -1875,6 +1875,85 @@
   [r cv]
   (if cv (assoc r :cv cv) r))
 
+(declare binary)
+
+(defn- complex-parts
+  "Item 333: the constant result r as an operand of a complex operation whose parts are of type pt, [re im] (complex-cv's): a
+  complex one's :cv converted, a real one's value with an imaginary 0 (c-typeck.cc's build_binary_op converts each operand to the
+  result's type, or its part type, first); nil when r is no constant."
+  [r pt]
+  (if (complex-type? (unq (:t r)))
+    (when-let [[re im] (:cv r)] (complex-cv re im pt))
+    (when (some? (:v r)) (complex-cv r (lit-type 0) pt))))
+
+(defn- neg-part
+  "Item 333: a complex constant's part negated (fold_negate_const), at its own type: a floating one's sign flipped, its exact value
+  too, an integer one wrapped."
+  [r]
+  (let [t (unq (:t r)) v (:v r)]
+    (res t :v (when (some? v) (if (int-type? t) (wrap (-' v) t) (- (double v))))
+           :ld (when-let [l (:ld r)] (.negate ^java.math.BigDecimal l)))))
+
+(defn- mpc-part
+  "Item 333: gcc's do_mpc_ckconv for one part of a product of complex constants (MPC's at the part's precision, its exponent
+  unbounded): the exact value x rounded to the kind k's format, when that is the MPC result in k's mode; nil when it is not
+  (an overflow, a 0 from a value not 0, bits lost below the normal range), gcc then folding nothing."
+  [^java.math.BigDecimal x k]
+  (when-let [[p emin emax] (or (binary-formats k) (wide-formats k))]
+    (let [r (round-exact x p emin)
+          u (round-exact x p (- (long emin) 100000))]
+      (when (and (zero? (.compareTo r u))
+                 (= (zero? (.signum r)) (zero? (.signum x)))
+                 (neg? (.compareTo (.abs r) (java.math.BigDecimal. (.pow (biginteger 2) (inc (long emax)))))))
+        r))))
+
+(defn- complex-arith-cv
+  "Item 333 (decision 86: gcc 15.2's answers data/885c, q02 42 and q04 44): the parts (:cv) of `op` of the constant results ra and
+  rb whose type t is complex, as gcc 15.2 folds them; nil when it folds none. One operand real (c-typeck.cc's build_binary_op):
+  each part by itself, + and - the real part alone (real - complex negates the imaginary one), * each part, / a complex by a real
+  each part. Both complex: + and - each part; * of floating parts MPC's correctly rounded product (const_binop's do_mpc_arg2:
+  every part finite, the result held by the part's mode, `mpc-part`), of integer ones (GNU's) re1 re2 - im1 im2 and
+  re1 im2 + im1 re2 in the part type; / folds none here. Each part's arithmetic is a real constant's (`binary`: rounding, NaNs,
+  an invalid operation folded only in a static initializer). _Float16 and __bf16 parts (evaluated in float) fold none."
+  [op ra rb t]
+  (binding [*cx* (dissoc *cx* :feats)]
+    (let [pt (:of (unq t)) k (:k (unq pt))
+          ca (complex-type? (unq (:t ra))) cb (complex-type? (unq (:t rb)))
+          pa (complex-parts ra pt) pb (complex-parts rb pt)
+          [re1 im1] pa [re2 im2] pb
+          bin (fn [o x y] (when (and x y) (let [r (binary o x y)] (when (some? (:v r)) r))))
+          exact (fn [r] (let [v (:v r)]
+                          (cond (:ld r) (:ld r)
+                                (wide-kinds (:k (unq (:t r)))) nil
+                                (and (instance? Double v) (not (Double/isNaN v)) (not (Double/isInfinite v))) (java.math.BigDecimal. (double v))
+                                :else nil)))
+          ps (when (and pa pb (not (#{:float16 :bf16} k)))
+               (cond
+                 (and ca cb) (case op
+                               (+ -) [(bin op re1 re2) (bin op im1 im2)]
+                               * (if (float-type? pt)
+                                   (let [[a b c d] (map exact [re1 im1 re2 im2])]
+                                     (when (and a b c d)
+                                       (let [x (.subtract (.multiply ^java.math.BigDecimal a ^java.math.BigDecimal c) (.multiply ^java.math.BigDecimal b ^java.math.BigDecimal d))
+                                             y (.add (.multiply ^java.math.BigDecimal a ^java.math.BigDecimal d) (.multiply ^java.math.BigDecimal b ^java.math.BigDecimal c))
+                                             mx (mpc-part x k) my (mpc-part y k)
+                                             part (fn [^java.math.BigDecimal m] (if (wide-formats k) (res pt :v (exact-double m false) :ld m) (res pt :v (.doubleValue m))))]
+                                         (when (and mx my) [(part mx) (part my)]))))
+                                   [(bin '- (bin '* re1 re2) (bin '* im1 im2)) (bin '+ (bin '* re1 im2) (bin '* im1 re2))])
+                               nil)
+                 ca (case op
+                      (+ -) [(bin op re1 re2) im1]
+                      (* /) [(bin op re1 re2) (bin op im1 re2)]
+                      nil)
+                 cb (case op
+                      + [(bin op re1 re2) im2]
+                      - [(bin op re1 re2) (neg-part im2)]
+                      * [(bin op re1 re2) (bin op re1 im2)]
+                      nil)
+                 :else nil))]
+      (when (and ps (every? some? ps))
+        (complex-cv (first ps) (second ps) pt)))))
+
 (defn- byte-string-len [parts]
   (reduce + (map #(if (string? %) (alength (.getBytes ^String % "UTF-8")) 1) parts)))
 
@@ -2016,8 +2095,12 @@
 (defn- cmp-val [op a b]
   (when (and (number? a) (number? b))
     (when (or (instance? Double a) (instance? Double b)) (feat! :cc-float-fold))
-    (let [c (compare a b)]
-      (if (case op == (zero? c) != (not (zero? c)) < (neg? c) <= (<= c 0) > (pos? c) >= (>= c 0)) 1 0))))
+    (if (or (and (instance? Double a) (Double/isNaN (double a))) (and (instance? Double b) (Double/isNaN (double b))))
+      ;; item 333: a NaN is unordered (fold-const.cc's fold_relational_const): == 0, != 1, an ordered comparison folded (0) only
+      ;; in a static initializer, where trapping math is off (START_FOLD_INIT), else left to run time
+      (case op == 0 != 1 (when *in-init* 0))
+      (let [c (compare a b)]
+        (if (case op == (zero? c) != (not (zero? c)) < (neg? c) <= (<= c 0) > (pos? c) >= (>= c 0)) 1 0)))))
 
 (defn- null-const? [r]
   (and (some? (:v r)) (integer? (:v r)) (zero? (:v r))
@@ -2105,10 +2188,13 @@
         ;; queue 836 (after-tag 58): a wide type's in its own format, from the operands' exact values (`wide-op`)
         (if-let [[ld v] (when (and (float-type? t) (wide-formats (:k et))) (wide-op op ra rb (:k et)))]
           (res t :v v :ld ld)
-          (res t :v (if (int-type? t) (int-op op a b t)
-                      (when (float-type? t)
-                        (let [v (float-op op a b)]
-                          (if v (round-to-format v (:k et)) v)))))))
+          (with-cv
+            (res t :v (if (int-type? t) (int-op op a b t)
+                        (when (float-type? t)
+                          (let [v (float-op op a b)]
+                            (if v (round-to-format v (:k et)) v)))))
+            ;; item 333: a complex constant's parts, cfold's
+            (when (complex-type? (unq t)) (complex-arith-cv op ra rb t)))))
       :else
       (do (when (and (#{:struct :union} (:k ta)) (not= :invalid (:k tb))) (err! (str "invalid operands to binary " op)))
           (res (if (ptr-type? ta) ta (if (ptr-type? tb) tb t-int)))))))
@@ -2435,7 +2521,13 @@
     ;; c-tails: a builtin's result marked (:builtin-call): the checker types the builtins it does not know as int, whose conversions to
     ;; a pointer gcc (which knows them) does not diagnose (torture-execute's builtins/mempcpy-chk.c, __builtin___mempcpy_chk)
     (let [b (or (:builtin rf) (when (and known fname (str/starts-with? fname "__builtin_")) fname))
-          r (or (when b (call-builtin b ras ft)) (res (if ft (:ret ft) t-int)))]
+          r (or (when (and (#{"__builtin_nan" "__builtin_nanf" "__builtin_nanl"} b) (= [""] (vec args)))
+                  ;; item 333 (gcc 15.2's answer data/885c q01, 41): gcc folds __builtin_nan ("") to its quiet NaN, a constant
+                  ;; (builtins.cc's fold_builtin_nan, at -O0 too), as the builder builds it (positive, payload 0); another
+                  ;; argument (a payload) is left to run time here
+                  (do (feat! :cc-builtin-fold)
+                      (res (case b "__builtin_nan" t-double "__builtin_nanf" t-float {:k :ldouble}) :v Double/NaN)))
+                (when b (call-builtin b ras ft)) (res (if ft (:ret ft) t-int)))]
       (if (and b (map? r)) (assoc r :builtin-call true) r))))
 
 (defn- atomic-res
@@ -2478,7 +2570,9 @@
                                 (when (= :vector (:k a))
                                   (res {:k :vector :of (:of a) :n (* (size-of (:of a)) (- (count ras) 2))})))
     "__builtin_complex" (when (= 2 (count ras))
-                          (res {:k :complex :of (unq (:t (first ras)))} :parts (vec ras)))
+                          ;; item 333 (gcc 15.2's answer data/885c q03, 43): of two constants, a constant (its :cv, cfold's)
+                          (with-cv (res {:k :complex :of (unq (:t (first ras)))} :parts (vec ras))
+                                   (complex-cv (first ras) (second ras) (unq (:t (first ras))))))
     ("__builtin_inf" "__builtin_huge_val") (res t-double :v Double/POSITIVE_INFINITY)
     ("__builtin_inff" "__builtin_huge_valf") (res t-float :v Double/POSITIVE_INFINITY)
     ("__builtin_infl" "__builtin_huge_vall") (res {:k :ldouble} :v Double/POSITIVE_INFINITY)
@@ -3225,10 +3319,13 @@
                   (err! (str "wrong type argument to unary " h)))
                 (emit! (case h
                          ;; a signaling NaN stays one under + and - (the sign alone changes; review 027's finding 8)
-                         + (res pt :v (:v r) :dec (:dec r) :snan (:snan r) :ld (:ld r))
-                         - (res pt :v (when (some? (:v r)) (if (int-type? pt) (wrap (-' (:v r)) pt) (- (double (:v r)))))
-                                :dec (when-let [d (:dec r)] (.negate ^java.math.BigDecimal d)) :snan (:snan r)
-                                :ld (when-let [l (:ld r)] (.negate ^java.math.BigDecimal l)))
+                         + (with-cv (res pt :v (:v r) :dec (:dec r) :snan (:snan r) :ld (:ld r)) (:cv r))
+                         - (with-cv
+                             (res pt :v (when (some? (:v r)) (if (int-type? pt) (wrap (-' (:v r)) pt) (- (double (:v r)))))
+                                  :dec (when-let [d (:dec r)] (.negate ^java.math.BigDecimal d)) :snan (:snan r)
+                                  :ld (when-let [l (:ld r)] (.negate ^java.math.BigDecimal l)))
+                             ;; item 333: a complex constant's parts negated (q02's -1.0i)
+                             (when-let [[re im] (:cv r)] [(neg-part re) (neg-part im)]))
                          (res pt))))
               (loop [acc (ex (first args)) xs (next args)]
                 (if xs
@@ -3240,7 +3337,9 @@
                   (emit! (res t-int :v (when (some? c) (if c 0 1)))))
             bit-not (let [r (ex (first args)) t (promote (decay (unq (:t r))) (:bits r))]
                       (when-not (or (int-type? t) (complex-type? t) (#{:invalid :vector} (:k t))) (err! "wrong type argument to bit-complement"))
-                      (emit! (res t :v (when (and (integer? (:v r)) (int-type? t)) (wrap (.not (biginteger (:v r))) t)))))
+                      ;; item 333: ~ of a complex constant is its conjugate (GNU's CONJ_EXPR), its imaginary part negated
+                      (emit! (with-cv (res t :v (when (and (integer? (:v r)) (int-type? t)) (wrap (.not (biginteger (:v r))) t)))
+                                      (when-let [[re im] (when (complex-type? t) (:cv r))] [re (neg-part im)]))))
             addr (let [r (ex (first args))]
                    (when (:bits r) (err! "cannot take address of bit-field"))
                    ;; c-tails: c-typeck.cc's build_unary_op: the address of a register compound literal, or of a member of one

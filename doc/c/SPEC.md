@@ -986,8 +986,20 @@ nineteen programs run, and queue 885's beside them; `c.judge-test/link-884-run`)
   float) 1e-50`, `(_Complex int) 0.5` and `(_Complex char) 256` are 0, `(_Complex long double) 1e-400L` is not), and
   `effects?` counts an imaginary constant as no effect. Only constants fold: a complex value read from an object (a `const`
   one too, s04's rule), a volatile one or a call's stays, and a `constexpr` object converted folds as the object does (s05's
-  rule). No NaN part reaches a condition (the checker values a NaN only in a static initializer). Not folded, gcc's answers
-  owed: arithmetic on complex constants (`-1.0i`, `2.0 * 1.0i`) and `__builtin_complex (0.0, 0.0)`.
+  rule). **Item 333** (decision 86, gcc 15.2's answers data/885c: q01 41, q02 42, q03 43, q04 44; 884-run's q01 to q04): the
+  checker gives arithmetic on complex constants its parts too (`complex-arith-cv`, as c-typeck.cc's build_binary_op and
+  fold-const.cc fold them: a real and a complex operand part by part, `+` and `-` the real part alone, real minus complex
+  negating the imaginary part, `*` both parts, a complex divided by a real both parts; two complex operands `+` and `-` part by
+  part, `*` MPC's correctly rounded product when every part is finite and the result is held by the part's mode (do_mpc_ckconv),
+  integer parts as (ac - bd) + (ad + bc)i; a division by a complex folds none here, nor do _Float16 and __bf16 parts), unary `-`
+  and `+`, `~` (the conjugate), and `__builtin_complex` of two constants (q03's `(0.0, 0.0)` false). `__builtin_nan ("")`,
+  `__builtin_nanf ("")` and `__builtin_nanl ("")` are constants, the quiet NaN the builder builds (fold_builtin_nan folds them at
+  -O0; another argument, a payload, is left to run time), and a NaN part is not 0 (real_compare: q01's `(_Complex double)
+  __builtin_nan ("")` true). A NaN compares unordered (fold_relational_const): `==` folds 0, `!=` 1, an ordered comparison
+  only in a static initializer (0), elsewhere not at all. An imaginary constant is built from its part's exact value (a long
+  double's `1e-400Li`, which item 327 folded true, was built from its double, 0, so that its run reached the dead arm, 139:
+  884-run's x2, gcc's answer owed). Not folded yet: a division by a complex constant (`2.0 / 1.0i`), `__builtin_nan` of a
+  payload, and a comparison or `?:` of complex operands.
 - **Code no path reaches**: after `return`, `goto`, `break`, `continue`, a loop that has no exit (its condition folds true and no
   `break` of its own is reached), a `switch` or an `if`/`else` that never completes, a statement expression that does not
   complete, and a call of a function that does not return: abort, exit and `_Exit` by their names (gcc's builtins; x07), `_exit`

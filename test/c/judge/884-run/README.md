@@ -54,13 +54,19 @@ command with each row's `-std`):
   data/885c/answers-amd64.txt, 2026-12-21 11:50 UTC, the same command at gnu23): item 332 (decision 86), a long double constant
   condition below double's range, `if (1e-400L)` (gcc 46, clang's link refuses `nowhere`) and `if ((ug, 1e-400L))` (48 with
   both). Its x87 value is not 0; ci's cfold read its double, 0, and refused q06's link and gave q08 1 until item 332.
+- q01 to q04, data/885c too: item 333 (decision 86), the complex constants that fold since: `(_Complex double) __builtin_nan
+  ("")` (41: a NaN part is not 0), `-1.0i` (42), `__builtin_complex (0.0, 0.0)` (43: false) and `2.0 * 1.0i` (44); gcc folds
+  each, clang none (its link refuses `nowhere`), and ci's link refused `nowhere` until item 333. x2-imag-ldouble-tiny is the VM's
+  own, gcc's answer owed (its columns `-`): `if (1e-400Li)`, an imaginary long double below double's range, which item 327
+  folded true while ci built the constant from its double, 0, so that its run reached the dead `nowhere` (status 139); since
+  item 333 the builder builds an imaginary constant's part from its exact value (91).
 
 `answers.tsv`: each program, its `-std` (and its other options), gcc's answer, clang's, ci's, and a note: `status N` (the exit
 status), `link NAMES` (the link refuses the names; gcc's and clang's columns hold the first undefined reference their link
 printed, the command's grep -m1), `error` (the compiler's error; ci's checker refuses r14 as gcc does). clang's is recorded,
 never followed: it differs from gcc's on twelve of 884's nineteen, on five of queue 885's twenty, on one of queue 891's
-four, on one of item 318's seven, on one of data/885f2's thirteen (w3, `error`) and on one of data/885c's (q06) (doc/c/SPEC.md
-§7.8).
+four, on one of item 318's seven, on one of data/885f2's thirteen (w3, `error`) and on five of data/885c's six (q06, q01 to q04)
+(doc/c/SPEC.md §7.8). x2's gcc and clang columns are `-`, not asked yet.
 
 `c.judge-test/link-884-run` (bin/ci judge-test) reads each, links it with musl under its id (arbace.c.runtime/check-unresolved),
 runs it on cirun, and requires ci's column, and gcc's on every row gcc answered.
