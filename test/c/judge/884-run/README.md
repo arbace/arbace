@@ -143,6 +143,18 @@ command with each row's `-std`):
     VM's own, gcc's answer owed: n69 with `side ()` counting its calls, `return 168 + calls;`, 169, the call made.
   - n71, `if ((__builtin_nan ("") < 1.0 && 0) == 0) return 171; return nowhere ();`: the comparison has no side effect and is
     dropped (171 with both).
+- v43 to v45, v47 and v51, data/885u too, the omit round: c-common.cc's build_real_imag_expr gives `__real__` of an integer or
+  real operand the operand, and `__imag__` omit_one_operand's 0 of its type. ci kept `nowhere` on v43 to v45 and v47 and gave
+  61 on v51 at fc5d2c58c.
+  - v43, `if (__imag__ 2) return nowhere (); return 43;` (43 with both); v44, `double d = 2.0; if (__imag__ d) ...`, d's
+    read dropped (clang's link refuses `nowhere`); v45, `if (__real__ 0.0) ...` (clang's link refuses `nowhere`).
+  - v47, `volatile double vd = 2.0; if (__imag__ (vd + 1.0i) > 0.0) return 47; return nowhere ();`: the volatile read kept,
+    `(vd, 1.0)`, and the condition folds (clang's link refuses `nowhere`).
+  - v51, `static const double cd = 2.0; ... return __builtin_constant_p (__imag__ cd) ? 51 : 61;`: `__imag__ cd` is the
+    constant 0.0 (51 with both).
+  - v49b is the VM's own, gcc's answer owed: `static int calls; static double side (void) { calls++; return 2.0; } ... if
+    (__imag__ (side () + 1.0i) > 0.0) return 40 + calls; return nowhere ();`, 41, the call made; ci's builder built the
+    checker's constant part and dropped the call at fc5d2c58c (40).
 - v24 to v27, data/885s too, item 368 and item 351's complex round (decision 86): gcc judges a complex condition part by part
   whatever reads its parts, and clang's link refuses `nowhere` on v24 to v26.
   - v24, `double d = 2.0; ... if (d + 1.0i) return 24;`: the real part `d + 0.0` is read from an object, no constant, and the
@@ -158,7 +170,8 @@ never followed: it differs from gcc's on twelve of 884's nineteen, on five of qu
 four, on one of item 318's seven, on one of data/885f2's thirteen (w3, `error`), on five of data/885c's six (q06, q01 to q04),
 on two of data/885p's four (x2, c08), on two of data/885q's three (n22, v11), on five of data/885r's twelve (v14, v17,
 v18, n24, n25), on four of data/885s's eight (n28, v24, v25, v26), on five of data/885t's seven (n38, n50, n49, v34, v37)
-and on two of data/885u's three (n67, n69) (doc/c/SPEC.md §7.8). n69b is the VM's own, its gcc and clang columns `-`.
+and on five of data/885u's eight (n67, n69, v44, v45, v47) (doc/c/SPEC.md §7.8). n69b and v49b are the VM's own, their gcc
+and clang columns `-`.
 
 `c.judge-test/link-884-run` (bin/ci judge-test) reads each, links it with musl under its id (arbace.c.runtime/check-unresolved),
 runs it on cirun, and requires ci's column, and gcc's on every row gcc answered.

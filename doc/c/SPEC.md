@@ -1057,9 +1057,22 @@ nineteen programs run, and queue 885's beside them; `c.judge-test/link-884-run`)
   c-typeck.cc's build_real of dconst0), and `__real__` or `__imag__` of a complex operand whose part it takes is a constant
   reads no object (v37's `double d = 2.0; if (__imag__ (d + 1.0i) > 0.0)`, 37: fold's IMAGPART_EXPR of the COMPLEX_EXPR (d +
   0.0, 1.0) is 1.0, omit_one_operand dropping the real part; const-free?), unless the operand has a side effect (effects?).
-  Built on these and not yet answered (the VM's probes 885u): `__builtin_constant_p (__imag__ 2.0)` is 1 (v46) and `if
-  (__imag__ (d + 1.0i))` folds (v50); the base's behaviour is kept for `__imag__` of an integer constant (v43) or of a real
-  object (v44), `__real__` of a real operand (v45), and `__imag__ (vd + 1.0i)` of a volatile object (v47). `__builtin_nan ("")`,
+  gcc 15.2's answers data/885u: `__builtin_constant_p (__imag__ 2.0)` is 1 (v46), `__builtin_constant_p (__imag__ (d +
+  1.0i))` 1 (v48), and `if (__imag__ (d + 1.0i))` folds (v50), as ci's. **The omit round** (decision 86; 884-run's rows, ci
+  kept `nowhere` or gave 61 at fc5d2c58c): c-common.cc's build_real_imag_expr gives `__real__` of an integer or real operand
+  the operand, and `__imag__` omit_one_operand's 0 of its type, the operand's read dropped where it has no side effect. The
+  checker gives `__imag__` of an integer or real operand 0 (0.0 of a real one) where the operand is a constant or the name of an
+  object neither volatile nor atomic (v43 `__imag__ 2`, 43; v44 `double d = 2.0; if (__imag__ d)`, 44; v51
+  `__builtin_constant_p (__imag__ cd)` of a `static const double`, 51), and `__real__` of such an operand a constant's value
+  (v45 `__real__ 0.0`, 45); another operand's part none, as before. `__imag__ (vd + 1.0i) > 0.0` of a volatile object folds,
+  the read kept (v47, 47): const-free? takes the part of a complex operand whatever the other part's effect, cleaf keeps the
+  condition live, and the builder builds a form that takes a part of an operand with a side effect rather than the checker's
+  constant (`part-effects?`). Until this round it built the constant and dropped the call of `if (__imag__ (side () + 1.0i) >
+  0.0) return 40 + calls;` (884-run's v49b, the VM's own: 40 at fc5d2c58c, 41). Built on these and not yet answered (the VM's
+  probes 885v): `__real__ 0` and `__imag__ n` of an int object fold (v52, v53), `__builtin_constant_p (__imag__ d)` is 1
+  (v55), and `case __imag__ n:` is 0 (v60: ci's checker took it at fc5d2c58c and the builder failed); the base's behaviour is
+  kept for `__imag__` of a call's real value or of a volatile object (v54, v56: gcc's `(x, 0)` expected to fold),
+  `__real__ d` (v61) and a member's `__imag__ s.a` (v62). `__builtin_nan ("")`,
   `__builtin_nanf ("")` and `__builtin_nanl ("")` are constants, the quiet NaN the builder builds (fold_builtin_nan folds them at
   -O0; another argument, a payload, is left to run time), and a NaN part is not 0 (real_compare: q01's `(_Complex double)
   __builtin_nan ("")` true). A NaN compares unordered (fold_relational_const): `==` folds 0, `!=` 1, and an ordered
