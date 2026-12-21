@@ -471,6 +471,18 @@
                 (:cont s) (recur (dec i))
                 :else nil))))))
 
+(defn- block-tag
+  "Item 374: a record of the tag tg other than `own` in the C block of the top scope (block-entry's walk), nil when the block
+  has none."
+  [^String tg own]
+  (let [^ArrayList sc (cx :scopes)]
+    (loop [i (dec (.size sc))]
+      (when (>= i 0)
+        (let [s (.get sc i) e (.get ^HashMap (:tags s) tg)]
+          (cond (and e (not (identical? e own))) e
+                (:cont s) (recur (dec i))
+                :else nil))))))
+
 (defn- block-defined?
   "Item 370 (decision 86, gcc 15.2's answer data/885t k29): whether the C block of the top scope (block-entry's walk) defines the
   object n already: each `let` of the block (the converter's, for the declarations after a statement) has its own (cx :defs)
@@ -1313,6 +1325,11 @@
                                                       "storage class specified for unnamed parameter"))))
                                         at (case (:k t) :array (ptr (:of t)) :fn (ptr t) t)]
                                     (when (and nm (not kr) (or (:tag pm) (seq? p)))
+                                      ;; item 376 (decision 86, gcc 15.2's answer data/885u k36, line 1): a prototype's parameter
+                                      ;; named as an enumerator its list declares before it, as params-of's (k22)
+                                      (when (= :enumconst (:kind (.get ^HashMap (:ord (top-scope)) nm)))
+                                        (binding [*line* (or (:line pm) *line*)]
+                                          (err! (str "'" nm "' redeclared as different kind of symbol"))))
                                       ;; in scope for the later parameters' types (int a[n])
                                       (declare! nm {:kind :obj :t at :linkage :n})
                                       (ann! (str "d " nm " n " (tstr at))))
@@ -1640,7 +1657,11 @@
               (ann! (str "n " nm " " (if (some? v) v "?")))
               ;; a constant a repeated definition repeats is the same declaration (C23 6.7.3.3)
               (when-not (and redef (not nested-under) (not (.get r :nested-seen)) (let [oc (.get redef :consts)] (and (contains? oc nm) (= (get oc nm) v))))
-                (when (= :enumconst (:kind (.get ^HashMap (:ord (top-scope)) nm)))
+                ;; item 374 (decision 86, gcc 15.2's answer data/885u k32, line 2): an enumerator the same C block declares
+                ;; already, after a statement too (block-entry), but where the enumeration's tag is the block's already (a C23
+                ;; repeated definition: the base's reading)
+                (when (or (= :enumconst (:kind (.get ^HashMap (:ord (top-scope)) nm)))
+                          (and (= :enumconst (:kind (block-entry nm))) (not (and tag (block-tag tag r)))))
                   (binding [*line* line0] (err! (str "redeclaration of enumerator '" nm "'"))))
                 ;; item 367's other orders (decision 86, gcc 15.2's answers data/885t k12, k14, k16): an enumerator where
                 ;; the same C block has the name as another kind of symbol
@@ -3784,6 +3805,11 @@
         ;; parameters' scope) is refused as c-decl.cc's diagnose_mismatched_decls refuses it (different-kind!); a parameter
         ;; in params-of; C23's `auto` has its own error
         _ (when (and (not param) (not (auto-type? m))) (different-kind! n kind))
+        ;; item 375 (decision 86, gcc 15.2's answer data/885u k39, line 2): an object and a function of one name in the same
+        ;; scope, diagnose_mismatched_decls's different TREE_CODEs, where ci said "conflicting types"; a block's extern against
+        ;; the file's keeps the base's reading
+        dk (and prev (not param) (#{:obj :fn} (:kind prev)) (#{:obj :fn} kind) (not= (:kind prev) kind) (not (:param prev)))
+        _ (when dk (err! (str "'" n "' redeclared as different kind of symbol")))
         _ (when (and prev (#{:obj :fn} (:kind prev)) (not= (tstr (:t prev)) (tstr t)))
             ;; cc gives every declaration of a redeclared identifier one type
             (feat! :cc-redeclared)
@@ -3795,7 +3821,7 @@
                       (when (and p (#{:obj :fn} (:kind p))) p))))
         tyof? (fn [mm] (or (:c/auto-type mm) (:auto mm)
                            (some #{'typeof 'typeof-type 'typeof-unqual 'typeof-unqual-type} (tree-seq coll? seq (:tag mm)))))
-        _ (when (and prev* (not param) (not (tyof? m)) (not (tyof? (:m prev*)))
+        _ (when (and prev* (not param) (not dk) (not (tyof? m)) (not (tyof? (:m prev*)))
                      (not (compatible? (if (:constexpr (:m prev*)) (qual (:t prev*) :const) (:t prev*)) (if (:constexpr m) (qual t :const) t)))
                      (not= :invalid (:k (:t prev*))) (not= :invalid (:k t)))
             (err! (str "conflicting types for '" n "'")))
@@ -4186,8 +4212,18 @@
             ^HashSet defd (let [^IdentityHashMap d (cx :defs) ord (:ord (top-scope))]
                             (or (.get d ord) (let [s (HashSet.)] (.put d ord s) s)))
             ;; item 370 (decision 86, gcc 15.2's answer data/885t k29): in the same C block, a `let` after a statement too
-            _ (when (and defines (or (.contains defd n) (block-defined? n))) (err! (str "redefinition of '" n "'")))
+            redef? (and defines (or (.contains defd n) (block-defined? n)))
+            _ (when redef? (err! (str "redefinition of '" n "'")))
             _ (when defines (.add defd n))
+            ;; item 373 (decision 86, gcc 15.2's answers data/885u k33, line 2, and k34, line 1): an object with no linkage the
+            ;; same C block declares already as one (block-entry: a `let` after a statement too), not both initialized (that
+            ;; is the redefinition above), neither extern nor thread-local, of a compatible type (else "conflicting types"):
+            ;; c-decl.cc's "redeclaration of 'a' with no linkage"
+            _ (when-not (or (file-scope?) (:extern m) (:thread_local m) (= :fn (:k (unq t))))
+                (let [be (block-entry n)]
+                  (when (and be (= :obj (:kind be)) (not (:param be)) (not (:extern (:m be))) (not (:thread_local (:m be)))
+                             (not redef?) (compatible? (:t be) t))
+                    (err! (str "redeclaration of '" n "' with no linkage")))))
             _ (when (and (not has-init) defines (:thread_local m) (= :array (:k (unq t))) (nil? (:n (unq t))) (not (:vla (unq t))))
                 (err! (if (:static m) (str "array size missing in '" n "'") (str "storage size of '" n "' isn't known"))))
             t (complete-array t (when has-init init))

@@ -36,9 +36,20 @@ object or a function after an enumerator (k15, k18 to k21, k26), a parameter aft
 parameter that the body's outermost block redeclares (k28, item 369: "'a' redeclared as different kind of symbol", not
 "redefinition of parameter"); an object that a block defines again after a statement is "redefinition of 'a'" (k29, item
 370); a `for` clause's object may shadow the block's enumerator (k25, ok). ci's checker accepted k12 to k17, k19, k21, k22,
-k28 and k29 until this round, and refused k24 at its use ("unexpected type name 'SK'"). k23, `{ typedef int SK; int SK = 2;
-return SK; }` (item 371), is no row: ci's reader refuses it before the checker sees it ("unexpected identifier, expected
-primary expression" at `return SK`), while gcc's first error is the redeclaration.
+k28 and k29 until this round, and refused k24 at its use ("unexpected type name 'SK'").
+
+Items 372 to 376: k23 (data/885t/chk's, gcc's answer printed without its line) and data/885u/chk's k32 to k45, byte for byte,
+with main's gcc 15.2 answers (data/885u/answers-amd64.txt, 2026-12-21 18:12 UTC, the same command with each error's line).
+k23, `{ typedef int SK; int SK = 2; return SK; }` (item 372): ci's reader took `SK` at `return SK` as the typedef name still
+("unexpected identifier, expected primary expression") until the omit round; the object's declarator hides it (C11 6.2.1), and
+the checker gives gcc's "'SK' redeclared as different kind of symbol". An object with no linkage that the same block declares
+again, not both initialized, is "redeclaration of 'a' with no linkage" (k33 after a statement, line 2; k34, line 1: item 373);
+an enumerator the block declares again after a statement is "redeclaration of enumerator 'A'" (k32, line 2: item 374); an
+object and a function of one name in one scope are "'x' redeclared as different kind of symbol" (k39, line 2: item 375, where ci
+said "conflicting types for 'x'"); a prototype's parameter named as its list's earlier enumerator is refused as a definition's
+is (k36, line 1: item 376). ci accepted k32 to k34 and k36 until then. The other nine were gcc's already: k35, k37, k40 to k44
+"redeclared as different kind of symbol", k45 "redefinition of 'a'", and k38 ok (a block's `extern int x;` and a file-scope
+enumerator `x` after it).
 
 `answers.tsv`: each program read and checked at -std=gnu23 -w, ci's answer (`ok`, or `error LINE: MESSAGE`, the checker's first
 error), and gcc 15.2's (`ok`, `error LINE: MESSAGE`, or `error: MESSAGE` where main's command printed the message alone).
@@ -47,7 +58,7 @@ pin):
 
     gcc -std=gnu23 -w -c n1-shim.c -o s.o
 
-Beside n1-shim.c, k4, k9, k9b, k27 and k12 to k29 (above), the other six are the VM's own, data/885p's asm/ (the five of item 340's round and f3); main's gcc 15.2 answered them
+Beside n1-shim.c, k4, k9, k9b, k27, k12 to k29 and k32 to k45 (above), the other six are the VM's own, data/885p's asm/ (the five of item 340's round and f3); main's gcc 15.2 answered them
 (data/885p/answers-amd64.txt, 2026-12-21 14:36 UTC, the same command, the first `error: ` line kept): each error as ci's,
 `nfile`'s "undeclared here (not in a function)", `declared.c` compiles, f3 "label 'missing' used but not defined". clang 23's
 answers are recorded there, never followed (it refuses file-scope-undeclared with "expected ')'"). `c.judge-test/asm-operand-names`

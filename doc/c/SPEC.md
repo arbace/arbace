@@ -464,18 +464,39 @@ refused in `params-of`); item 369, a parameter that the body's outermost block r
 redeclared as different kind of symbol", not "redefinition of parameter"). Item 370: an object that
 the same C block defines again, after a statement too, is "redefinition of 'a'" (k29,
 `block-defined?`). Item 371: k24, `{ int SK = 2; typedef int SK; ... }`, is refused at the typedef
-(ci refused it at the use, "unexpected type name 'SK'"); k23, `{ typedef int SK; int SK = 2; return
-SK; }`, is refused by ci's reader before the checker sees it ("unexpected identifier, expected
-primary expression" at `return SK`), and is left. A `for` clause, an inner block, a switch body and a
-statement expression are blocks of their own (k10, k25, k30, k31: ok). C23's `auto` has its own error
-("underspecified declaration"). Built on these and not yet answered (the VM's probes 885u chk/):
-refused, a parameter's enumerator after it (k35), a file-scope typedef then an object (k37), a typedef,
-an enumerator, a function and an extern declaration in the body's outermost block against a parameter
-(k40 to k43), an object after a statement there (k44), and a static object defined again after a
-statement (k45, "redefinition"); the base's reading kept, accepted: a prototype's parameter after its
-list's enumerator (k36), an enumerator at file scope after a block's extern declaration of the name
-(k38: that entry is not the file's own), an enumerator after a statement (k32), and an object
-declared twice without an initializer (k33, k34).
+(ci refused it at the use, "unexpected type name 'SK'"). A `for` clause, an inner block, a switch body
+and a statement expression are blocks of their own (k10, k25, k30, k31: ok). C23's `auto` has its own
+error ("underspecified declaration"). gcc 15.2's answers data/885u (chk/, with each error's line)
+settle the VM's probes 885u: refused as ci's, a parameter's enumerator after it (k35), a file-scope
+typedef then an object (k37), a typedef, an enumerator, a function and an extern declaration in the
+body's outermost block against a parameter (k40 to k43), an object after a statement there (k44), a
+static object defined again after a statement (k45, "redefinition"); accepted as ci's, an enumerator
+at file scope after a block's extern declaration of the name (k38: that entry is not the file's own).
+**The omit round, items 372 to 376** (decision 86; asm-names' rows; ci got each wrong at fc5d2c58c):
+- Item 372 (k23, `{ typedef int SK; int SK = 2; return SK; }`): the reader's checkTypeName (`typename-tok?`) takes a name as
+  the typedef's no longer where the scope that has the typedef declares it after it as an ordinary identifier, an object's, a
+  function's or an enumerator's: the declarator's identifier hides the typedef name from its end on (C11 6.2.1p4 and p7), as
+  gcc reads it. ci's reader took `SK` at `return SK` as the type name ("unexpected identifier, expected primary expression");
+  the checker now gives gcc's "'SK' redeclared as different kind of symbol". cc's Scope.ident, which the reader follows, takes
+  a scope's first declaration of a name; only a typedef followed by an ordinary declaration of its name in its own scope, a
+  constraint violation, reads differently (the census: no record program's or musl unit's forms move).
+- Item 373 (k33, k34): an object with no linkage that the same C block declares again (block-entry: after a statement too),
+  neither extern nor thread-local, of a compatible type and not both initialized (that is "redefinition"), is
+  diagnose_mismatched_decls's "redeclaration of 'a' with no linkage".
+- Item 374 (k32): an enumerator that the same C block declares again after a statement is "redeclaration of enumerator 'A'",
+  as one the scope declares again was, but where the enumeration's tag is the block's already (a C23 repeated definition: the
+  base's reading kept).
+- Item 375 (k39, `int x; int x (void);`): an object and a function of one name in one scope are "'x' redeclared as different
+  kind of symbol" (diagnose_mismatched_decls's different TREE_CODEs), where ci said "conflicting types for 'x'".
+- Item 376 (k36, `int f (enum { SK = 1 } k, int SK);`): a prototype's parameter named as an enumerator its list declares
+  before it is refused as a definition's is (k22).
+Built on these and not yet answered (the VM's probes 885v chk/): refused now, `int a = 1; int a;`, `int a; int a = 1;`, two
+`static int a;` and `static int a; int a;` in a block (k46 to k49, "with no linkage"), `int x; int x (void);` in a block and
+`int x (void); int x;` at file scope (k51, k52, "different kind"), an enumerator of another tag after a statement (k56), and a
+typedef then an enumerator or an object of its name, used after (k57, k58, the reader's); the base's reading kept: `int a;
+double a;` ("conflicting types", k50), an object then a function after a statement (k53, ok), a block's `extern int x (void);`
+against a file-scope object (k54, "conflicting types"), a tagged enumeration defined again after a statement (k55, ok), a
+nested prototype's enumerator (k59, ok) and `extern int a; int a;` in a block (k60, ok).
 
 ### 5.5 Enumerated types
 
