@@ -152,6 +152,15 @@ Each corpus's results are compared with its reference, `test/repr/java/roundtrip
 (an entry and level passing there and not now fails the run); `--record` writes the reference
 and the differences with their reasons, `CORPUS-known.edn`.
 
+**Queue 871 (after-tag 214 and 215; the VM's recommendation, 2026-12-21, for the user to rule):** with
+a reference, a non-pass is expected only with the status the reference records for it (`:fail` or
+`:missing`): its known row and its record are written together by `--record`, so the known row's status
+is its record's, and a recorded `:fail` found `:missing` fails (no format change: the six references and
+known files agree row for row, 2,090 known rows all recorded non-passes, no recorded non-pass unlisted). A
+file the reference records and the run lacks fails (`RECORDED, NOT JUDGED`). A converted file with no forms
+after its header is no reading, equal to nothing (the forms and ae levels, the text level's record).
+Planted cases: `test/judges/java.bash`.
+
 ### Results (2026-10-17)
 
 | corpus | files | forms | ae | classes (Java files) | time |

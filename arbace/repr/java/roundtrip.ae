@@ -21,7 +21,9 @@
       --known FILE            known differences [:file PATH [LEVEL ...] REASON] (expected)
       --known-out FILE        write the differences with their reasons there
       --javac-logs 'LOG ...'  javac's logs of the printed Java (the reasons of rejected files)
-      --reference FILE        an earlier result: fail only on regressions against it
+      --reference FILE        an earlier result: a non-pass fails unless it records the same status
+                              (queue 871: the known rows hold only so), and a file it has and the run
+                              lacks fails
       --record FILE           write the results as a reference (no times)
 
   The text level (bin/repr-java roundtrip --text; PRINTER-NOTES.md, \"Mode :full\"): Java -> forms
@@ -365,13 +367,20 @@
         results (if (and known-out c1 c2 (not text?)) (classify-classes results c1 c2) results)
         km (known-map known)
         ref (reference-map reference)
+        ;; queue 871, after-tag 214 and 215 (rule 3): with a reference, a non-pass is expected only with the status the
+        ;; reference records for it (its known row and its record are written together, --record); a status the reference
+        ;; does not record, a file it lacks or a pass it records fails. Without one, the known rows as before.
         problems (for [[p r] results
                        l levels
                        :let [v (get r l)]
                        :when (and v (not= v :pass))
-                       :when (not (contains? (get-in km [p :levels]) l))
-                       :when (or (nil? ref) (= :pass (get-in ref [p l])) (nil? (get ref p)))]
-                   [p l v (:why r)])
+                       :let [e (when ref (get-in ref [p l]))]
+                       :when (if ref
+                               (not= v e)
+                               (not (contains? (get-in km [p :levels]) l)))]
+                   [p l v (str (or (:why r) "") (when (and e (not= e :pass)) (str " (recorded " (name e) ")")))])
+        ;; rule 2: every file the reference records is judged (a read or print that died leaves it out of F1 or FF)
+        gone (when ref (sort (remove #(contains? results %) (keys ref))))
         fixed (for [[p {ls :levels}] km, l ls
                     :when (= :pass (get-in results [p l]))]
                 [p l])]
@@ -388,5 +397,7 @@
     (doseq [[p l v why] (take 40 problems)]
       (println "  UNEXPECTED" (name l) (name v) p (or why "")))
     (when (> (count problems) 40) (println "  ..." (- (count problems) 40) "more"))
+    (doseq [p (take 40 gone)] (println "  RECORDED, NOT JUDGED (the reference has it, this run does not)" p))
+    (when (> (count gone) 40) (println "  ..." (- (count gone) 40) "more recorded, not judged"))
     (shutdown-agents)
-    (System/exit (if (seq problems) 1 0))))))
+    (System/exit (if (or (seq problems) (seq gone)) 1 0))))))
