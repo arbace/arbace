@@ -2858,6 +2858,32 @@
       (res t-int :v (when x (cond (str/includes? b "isinf") (if (Double/isInfinite x) 1 0)
                                   (str/includes? b "isnan") (if (Double/isNaN x) 1 0)
                                   :else (if (or (Double/isInfinite x) (Double/isNaN x)) 0 1)))))
+    ;; item 359's round A (decision 86, gcc 15.2's answers data/885q n11 to n17, 111 to 117): the comparison macros' builtins over
+    ;; two constants, as builtins.cc's fold_builtin_unordered_cmp folds them when the call is built (fold_build_call_array_loc):
+    ;; each operand converted to the wider real type (an integer to the real one's), isunordered 1 when either is a NaN, else 0;
+    ;; the others the negation of the unordered comparison (isless `!(x UNGE y)`, isgreater `!(x UNLE y)`, islessequal
+    ;; `!(x UNGT y)`, isgreaterequal `!(x UNLT y)`, islessgreater `!(x UNEQ y)`), which fold_relational_const folds with no
+    ;; trapping guard: 0 when either is a NaN, else the ordered comparison (islessgreater's `!=`). Not folded: an operand that is
+    ;; no constant, hides a side effect (:eff) or is of a decimal or complex type, or two integers. No feature is noted (feat!)
+    ("__builtin_isgreater" "__builtin_isless" "__builtin_isgreaterequal" "__builtin_islessequal" "__builtin_islessgreater"
+     "__builtin_isunordered")
+    (let [[ra rb] ras
+          real? (fn [r] (let [k (:k (unq (:t r)))]
+                          (and (some? (:v r)) (not (:eff r)) (not (#{:dec32 :dec64 :dec128 :dec64x} k))
+                               (or (float-type? (unq (:t r))) (int-type? (unq (:t r)))))))
+          t (when (and (= 2 (count ras)) (real? ra) (real? rb)
+                       (or (float-type? (unq (:t ra))) (float-type? (unq (:t rb)))))
+              (usual (unq (:t ra)) (unq (:t rb))))
+          v (when t
+              (binding [*cx* (dissoc *cx* :feats)]
+                (if (nan-ordered? '< ra rb t)
+                  (if (= b "__builtin_isunordered") 1 0)
+                  (let [c (fn [op] (:v (binary op ra rb)))]
+                    (case b
+                      "__builtin_isless" (c '<) "__builtin_isgreater" (c '>) "__builtin_islessequal" (c '<=)
+                      "__builtin_isgreaterequal" (c '>=) "__builtin_islessgreater" (c '!=)
+                      (when (some? (c '==)) 0))))))]
+      (res t-int :v v))
     ;; queue 126: __builtin_assoc_barrier (x): x, of x's type (gcc folds it in an enumerator's value)
     "__builtin_assoc_barrier" (let [r0 (first ras)] (res (unq (:t r0)) :v (:v r0) :ld (:ld r0)))
     "__builtin_clear_padding" (res t-void)

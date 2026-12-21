@@ -213,13 +213,18 @@ command with each row's `-std`):
     constant condition chooses, a COMPLEX_CST, and the condition is its parts' (`re != 0 || im != 0`). clang keeps `nowhere`.
   - p10 `if ((4 + 2i) / (1 + 1i))` (140), GNU's complex int: const_binop's wide algorithm (C's flag_complex_method 2), each step
     a truncating division in the part type, gives 3 - i. clang keeps `nowhere`.
+  - n11 to n17, the isless family: `__builtin_isless`, `__builtin_isgreater`, `__builtin_islessequal`,
+    `__builtin_isgreaterequal` and `__builtin_islessgreater` of `__builtin_nan ("")` and 1.0 fold false (111 to 115),
+    `__builtin_isunordered` of them true (116), `__builtin_isless (1.0, 2.0)` true (117): builtins.cc's
+    fold_builtin_unordered_cmp negates an unordered comparison (`!(x UNGE y)` for isless), which fold_relational_const folds
+    with no trapping guard. clang folds the seven too.
 
 `answers.tsv`: each program, its `-std` (and its other options), gcc's answer, clang's, ci's, and a note: `status N` (the exit
 status), `link NAMES` (the link refuses the names; gcc's and clang's columns hold the first undefined reference their link
 printed, the command's grep -m1), `error` (the compiler's error; ci's checker refuses r14 as gcc does). clang's is recorded,
 never followed: it differs from gcc's on twelve of 884's nineteen, on five of queue 885's twenty, on one of queue 891's
 four, on one of item 318's seven, on one of data/885f2's thirteen (w3, `error`), on five of data/885c's six (q06, q01 to q04),
-on two of data/885p's four (x2, c08), on two of data/885q's three (n22, v11) and three of item 359's round A's six (p08,
+on two of data/885p's four (x2, c08), on two of data/885q's three (n22, v11) and three of item 359's round A's thirteen (p08,
 p09, p10), on five of data/885r's twelve (v14, v17,
 v18, n24, n25), on four of data/885s's eight (n28, v24, v25, v26), on five of data/885t's seven (n38, n50, n49, v34, v37),
 on five of data/885u's eight (n67, n69, v44, v45, v47), on six of data/885v's seven rows (n69b, v49b, v54, v56, v62, v63)

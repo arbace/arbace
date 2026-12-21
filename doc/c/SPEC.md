@@ -1195,9 +1195,20 @@ nineteen programs run, and queue 885's beside them; `c.judge-test/link-884-run`)
   0`), an assignment or a comma as x, `&ug` (a reference dropped), `?:` and `while`. An object's value is not folded (n27). An object's ordered comparison
   with a NaN is folded by neither compiler (data/885q's n20, as ci's: 884-run's n20). Folded by gcc and not yet by ci,
   follow-ups owed (data/885q): an object's `==` with a NaN (n21: match.pd's comparison with a NaN constant takes `==` and `!=`
-  under trapping math), a
-  signaling NaN's comparisons (`__builtin_nans`, no constant in ci: n08 to n10) and `__builtin_isless` and its siblings
-  (fold_builtin_unordered_cmp: n11 to n17). An imaginary
+  under trapping math) and a
+  signaling NaN's comparisons (`__builtin_nans`, no constant in ci: n08 to n10). **Item 359's round A:** `__builtin_isless`,
+  `__builtin_isgreater`, `__builtin_islessequal`, `__builtin_isgreaterequal`, `__builtin_islessgreater` and
+  `__builtin_isunordered` of two constants are constants, as builtins.cc's fold_builtin_unordered_cmp folds them when the call
+  is built (fold_build_call_array_loc): the operands converted to the wider real type (an integer to the real one's),
+  isunordered 1 when either is a NaN, else 0, and the others the negation of an unordered comparison (`!(x UNGE y)` for
+  isless, UNLE for isgreater, UNGT for islessequal, UNLT for isgreaterequal, UNEQ for islessgreater), which
+  fold_relational_const folds with no trapping guard: 0 when either is a NaN, else the ordered comparison (islessgreater's
+  `!=`); data/885q's n11 to n17 (111 to 117, clang too; 884-run's rows). Not folded, as before: an operand that is no
+  constant (an object, `d`: the VM's probe 885z f4f), hides a side effect (`:eff`), or is of a decimal or complex type, and
+  two integers. Built on the rule and not yet answered (the VM's probes 885z): `__builtin_constant_p` of one is 1 (f4a; 2
+  before), `case __builtin_isless (1.0, 2.0):` is a case of 1 (f4j; the builder threw a NullPointerException at 2d66cda64),
+  and isunordered of two numbers (f4b, 0), islessgreater of equal numbers (f4c, 0), an int and a float (f4d), a long double
+  NaN (f4e), a float NaN (f4h) and an infinity (f4i) fold. An imaginary
   constant is built from its part's exact value (a long double's `1e-400Li`, which item 327 folded true, was built from its
   double, 0, so that its run reached the dead arm, 139: 884-run's x2, gcc 91). Folded by gcc 15.2 and not yet by ci
   (data/885q's answers to the VM's probes p01 to p10, follow-ups owed): `__builtin_nan` of a payload (p01 to p03:
