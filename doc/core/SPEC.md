@@ -3410,8 +3410,8 @@ the task's, and each construct has its fixture, refused at the base and equal to
 ### 15.18 K3-S6's harder shims (queue 865)
 
 865-D1 to D5 are each built on its recommended option and **ruled by the user, 2026-12-21: as built** ("Confirm as built");
-865-D6 and D7 (865's fix round, items 11 and 12), 865-D8 (item 340, item 13), 865-D9 (item 350, item 14) and 865-D10
-(item 354, item 15) are not ruled. Before 865 a function
+865-D6 and D7 (865's fix round, items 11 and 12), 865-D8 (item 340, item 13), 865-D9 (item 350, item 14), 865-D10
+(item 354, item 15) and 865-D11 (item 355, item 16) are not ruled. Before 865 a function
 holding an asm statement that runs an instruction went to the C shim whole (§15.12's S6) or stayed refused `c2r-asm` when
 the shim could not hold it: it calls one of the unit's functions the shim does not hold, main holds it, its address is
 taken, it is variadic, it takes an aggregate by value, it names a function by address or a file-scope object other than
@@ -3675,3 +3675,30 @@ K3-BRIEF §3, each calling many of the unit's functions), and ci ran no `asm got
    initializer (unevaluated, no symbol referenced; no change to the Rust's ownership, a thread-local's and an
    initializer-naming one's too, 865-D9 (c)). *Recommended and taken: (a)*: the rule 865-D9 (a) takes for a held
    function's types, no new mechanism; (b) or (c) if the kernel scan finds whole shims refused for an unused declaration.
+
+16. **Item 355, an outlined operand's type read as the checker resolved it** (item 350's finding). The shim's function of
+   an outlined statement takes each operand by its address, its parameter `T *` of the type as the operand's declaration
+   writes it (865-D2), so its type must name nothing the shim's file scope lacks. 865-D2's refusal of an operand declared
+   by typeof (typeof-tag?) read typeof's head only: `int arr[sizeof gk / sizeof gk[0]]`, a local's or a file-scope
+   object's, was outlined as `int (*c2r_p0)[sizeof gk / sizeof gk[0]]`, gk the Rust's and undeclared in the shim (main's
+   gcc answer to item 350's f3: "'gk' undeclared here (not in a function)"). Now outline-stmt reads the declaration's
+   type as the checker resolved it (type-names: cstruct's :c.sub of a local's place.local, of the function's definition
+   at a parameter's path, of a file-scope object's unit.var ops): an operand whose type names an object or a function,
+   a local or a parameter included (`__typeof__(v) t`, `int n, __typeof__(n) m`), is refused by name, `the asm operand arr
+   of a type naming the object gk: not yet outlined` (`... naming a parameter` for one named in its prototype's scope,
+   whose resolution has no name). That covers what typeof-tag? covered (typeof and typeof_unqual of an object: their
+   fixtures' pins now read `of a type naming the object g`); a typeof of a type (`__typeof__(int) t`) names nothing and
+   is outlined now. Why a refusal and not item 354's declaration: the outlined statement's objects are the Rust's
+   (865-D1: the Rust keeps every object, each passed by address), and 865-D2 (ruled) refuses what the shim may not
+   declare; owning or declaring an object only because a parameter's type names it would move it from the Rust (865-D9
+   (a) declares what a function the shim holds whole names, a text the shim prints as written, which the outlined
+   statement is not), and a local or a parameter named in a type has no file-scope declaration at all. Fixture
+   c2r-asm-outline-type-names.c (four functions' reasons pinned, `c2r-expect:`), failing at 84d998efa (sized and names_fs
+   outlined, the other two refused as `declared by typeof`).
+
+   **865-D11, an outlined operand's type names refused, not declared** (not ruled). Options: (a) refused by name, as
+   above; (b) declared as item 354 declares a file-scope declaration's names (an internal object owned with its alias, a
+   declared one extern), a local's or a parameter's still refused; (c) the shim's parameter typed by the checker's type
+   (no printer of a checker's type as a C type name exists in c2r, 865-D6 (b)'s gap). *Recommended and taken: (a)*: it
+   keeps 865-D1's rule that the outlined statement's objects are the Rust's and 865-D2's ruled refusal; (b) or (c) when
+   the kernel scan counts such operands (the percpu locals' `typeof(var)` are the likely ones).

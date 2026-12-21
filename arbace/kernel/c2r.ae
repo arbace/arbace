@@ -3377,12 +3377,22 @@
 
 (defn- operand-expr "An asm operand's expression: `[c e]` or `[[name] c e]`." [o] (last (vec o)))
 
-(defn- typeof-tag?
-  "Whether a declaration's written type holds a typeof (the kernel's percpu locals, `typeof(var) pfo_val__`): it names what
-  the shim may not declare (queue 865; a file-scope object's too since 865's fix round, the review's F9). repr/c's own
-  heads, `typeof` and `typeof-unqual` (item 350: GNU's spellings are their :c/gnu mark, and typeof_unqual was missed)."
-  [tag]
-  (boolean (some #{'typeof 'typeof-unqual} (tree-seq coll? seq (cs/undatum tag)))))
+(defn- type-names
+  "(Item 355, SPEC §15.18 item 16) The first object or function a declaration's written type names, as the checker resolved
+  it: the :entry of each result of SUB (cstruct's :c.sub of the declaration) whose path passes KEEP?. A typeof's operand
+  (the kernel's percpu locals, `typeof(var) pfo_val__`; repr/c's `typeof` and `typeof-unqual`), an array's size (`int
+  arr[sizeof gk / sizeof gk[0]]`), a local's or a parameter's name in either: what the outlined statement's shim function,
+  its parameter `T *` of the type as written, may not declare (queue 865's typeof-tag? read typeof's head only). Else nil."
+  [sub keep?]
+  (first (sort-by :name (for [[p r] sub :let [e (:entry r)] :when (and e (keep? p) (#{:obj :fn} (:kind e)))] e))))
+
+(defn- type-names-why
+  "The refusal of an outlined operand X whose declaration's type names E (type-names): a parameter named in another's type
+  (`int n, __typeof__(n) m`) has no :name in its prototype's scope."
+  [x e]
+  (str "the asm operand " x " of a type naming "
+       (cond (= :fn (:kind e)) (str "the function " (:name e)) (:name e) (str "the object " (:name e)) :else "a parameter")
+       ": not yet outlined"))
 
 (defn- block-type-tag
   "(865's fix round, the review's F9) The first type a declaration's written type names that a function declares (a
@@ -3497,9 +3507,12 @@
                     (when (or (contains? (:va @*f*) pv) (contains? (:vap @*f*) pv) (contains? (:vla-pvs @*f*) pv))
                       (machine! :asm (str "the asm operand " x " a va_list or a variable length array: not yet outlined")))
                     (when-not (and sym tag) (machine! :asm (str "the asm operand " x " of no declared type: not yet outlined")))
-                    ;; a type by typeof (the kernel's percpu locals, `typeof(var) pfo_val__`) names what the shim may not declare
-                    (when (typeof-tag? tag)
-                      (machine! :asm (str "the asm operand " x " declared by typeof: not yet outlined")))
+                    ;; a type naming an object or a function (by typeof, the kernel's percpu locals' `typeof(var) pfo_val__`;
+                    ;; in an array's size): what the shim may not declare (item 355: the checker's resolution, type-names)
+                    (when-let [e (if (= "place.param" (oname (:op d)))
+                                   (get (:ptnames @*f*) x)
+                                   (type-names (:c.sub a) (constantly true)))]
+                      (machine! :asm (type-names-why x e)))
                     ;; (865's fix round, F9) nor a type the function declares
                     (when-let [b (block-type-tag tag (:btypes *p*))]
                       (machine! :asm (str "the asm operand " x " of a type its function declares, " b ": not yet outlined")))
@@ -3516,9 +3529,10 @@
                         t (get (:otypes *p*) x)
                         y (if own (symbol own) (or (get (:rname *p*) x) (symbol x)))]
                     (when-not (and t (get (:otags *p*) x)) (machine! :asm (str "the asm operand " x " of no declared type: not yet outlined")))
-                    ;; (865's fix round, F9 and F2) declared by typeof, or a register variable, as a local is
-                    (when (typeof-tag? (get (:otags *p*) x))
-                      (machine! :asm (str "the asm operand " x " declared by typeof: not yet outlined")))
+                    ;; (865's fix round, F9 and F2) of a type naming an object or a function (item 355), or a register
+                    ;; variable, as a local is
+                    (when-let [e (some #(type-names (:c.sub (attrs %)) (constantly true)) (get (:vars *p*) x))]
+                      (machine! :asm (type-names-why x e)))
                     (when-let [l (some #(reg-label (get-in (attrs %) [:c.sub [1] :m])) (get (:vars *p*) x))]
                       (machine! :asm (str "the asm operand " x " a register variable of " l ": its register cannot pass by address: not yet outlined")))
                     (if own
@@ -3918,7 +3932,12 @@
                                    :enames (get (:fenames *p*) (:id (k/op-opts op)))
                                    ;; queue 865: each parameter's type as its declaration writes it (outline-stmt)
                                    :ptags (into {} (for [[path e] (:c.sub (attrs op)) :when (and (= 2 (count path)) (= 2 (first path)) (:name e))]
-                                                     [(:name e) (get-in e [:m :tag])]))}
+                                                     [(:name e) (get-in e [:m :tag])]))
+                                   ;; (item 355) the object or function each parameter's type names (type-names)
+                                   :ptnames (into {} (for [[path e] (:c.sub (attrs op)) :when (and (= 2 (count path)) (= 2 (first path)) (:name e))
+                                                           :let [y (type-names (:c.sub (attrs op)) #(and (> (count %) 2) (= (take 2 %) (seq path))))]
+                                                           :when y]
+                                                       [(:name e) y]))}
                             dispatch (merge {:dispatch true :dcases {} :dnames #{'st}} (d-plan op))))
                 *uses* (function-uses op)
                 *cons* (consumers op)

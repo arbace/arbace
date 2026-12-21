@@ -5,7 +5,7 @@
    struct tagged or not: the shim's `real *c2r_p0`, unknown there) were outlined at 37575845e, the shim then refused by ci
    (run=refused, no class). Each is refused by name, as a local declared by typeof is. ci prints `4.000 3.000 5 1 4`.
    Expected: refused c2r-asm, each reason pinned.
-   c2r-expect: f c2r-asm the asm operand g2 declared by typeof: not yet outlined
+   c2r-expect: f c2r-asm the asm operand g2 of a type naming the object gain: not yet outlined
    c2r-expect: k c2r-asm the asm operand r of a type its function declares, real: not yet outlined
    c2r-expect: s c2r-asm the asm operand w of a type its function declares, (struct wrap [x]): not yet outlined
    c2r-expect: u c2r-asm the asm operand b of a type its function declares, (struct [x]): not yet outlined

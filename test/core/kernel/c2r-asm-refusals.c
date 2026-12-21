@@ -8,7 +8,7 @@
    operand is declared by typeof (the kernel's percpu locals), whose type the shim may not declare: refused, not yet.
    Expected: refused c2r-asm.
    c2r-expect: by_value c2r-asm asm, no C shim: a parameter of an aggregate type by value (the route's extern ABI, 817's M6); not outlined: the asm operand (+ (* (.-x p) (.-x p)) (* (.-y p) (.-y p))) not a name
-   c2r-expect: typed c2r-asm the asm operand r declared by typeof: not yet outlined
+   c2r-expect: typed c2r-asm the asm operand r of a type naming the object g: not yet outlined
    Arbace's own, EPL-1.0. */
 #include <stdarg.h>
 #include <stdio.h>

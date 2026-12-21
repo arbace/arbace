@@ -5,7 +5,7 @@
    statement was outlined as `c2r_stmt_U_typed_u_0(__typeof_unqual__(g) *c2r_p0)`, g the Rust's and undeclared in the shim
    (ci's checker refuses that shim: run=refused). Now it is refused by name, as c2r-asm-refusals.c's typed is. ci prints
    `3.000`. Expected: refused c2r-asm, typed_u's reason pinned.
-   c2r-expect: typed_u c2r-asm the asm operand r declared by typeof: not yet outlined
+   c2r-expect: typed_u c2r-asm the asm operand r of a type naming the object g: not yet outlined
    Arbace's own, EPL-1.0. */
 #include <stdio.h>
 
