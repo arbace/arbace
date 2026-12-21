@@ -3410,7 +3410,8 @@ the task's, and each construct has its fixture, refused at the base and equal to
 ### 15.18 K3-S6's harder shims (queue 865)
 
 865-D1 to D5 are each built on its recommended option and **ruled by the user, 2026-12-21: as built** ("Confirm as built");
-865-D6 and D7 (865's fix round, items 11 and 12) and 865-D8 (item 340, item 13) are not ruled. Before 865 a function
+865-D6 and D7 (865's fix round, items 11 and 12), 865-D8 (item 340, item 13) and 865-D9 (item 350, item 14) are not
+ruled. Before 865 a function
 holding an asm statement that runs an instruction went to the C shim whole (§15.12's S6) or stayed refused `c2r-asm` when
 the shim could not hold it: it calls one of the unit's functions the shim does not hold, main holds it, its address is
 taken, it is variadic, it takes an aggregate by value, it names a function by address or a file-scope object other than
@@ -3594,3 +3595,38 @@ K3-BRIEF §3, each calling many of the unit's functions), and ci ran no `asm got
    (a local declared after the statement, or in another block, would leave the file-scope one undeclared again); (c) the
    checker's resolution of each operand recorded by cstruct (ci's checker evaluates no asm operand but an immediate, the C
    line's to change). *Recommended and taken: (a)*, (c) when the C line's checker reads every operand.
+
+14. **Item 350, what a held function's types name** (item 340's finding). A type is a declaration's data, no place.ref: a
+   local's `__typeof__(gt) w`, `sizeof(__typeof__(gs))` (the kernel's percpu `typeof(var) pfo_val__` when no asm operand
+   also names var), so held-refs (item 13) read none of them, and at 02d8cd7e4 the shim printed such a function as written,
+   the object undeclared (ci's checker: "'gt' undeclared", the run refused; main's gcc answer to item 340's f1: "'gt'
+   undeclared", "'gs' undeclared"). Now held-refs also reads the names the types of the function's tree write, as the
+   checker resolved them (it computes each type): cstruct's :c.sub, each operation's results under its data, a call's
+   callee aside (the census's). That is a local's type, a parameter's and the return type, a cast's, sizeof's and alignof's
+   type operand, a compound literal's, a typedef or a tag the function declares, a typeof at any depth (in a pointer, an
+   array or a function type; of an expression calling a function) and an array's size (`sizeof(char[sizeof g])`). An
+   object of file scope (or a block-scope extern one) so named is the shim's as item 13 rules: an internal one owned with
+   its alias (865-D5), a declared one or a TU's external one declared extern (item 7); one the shim may not own (a
+   thread-local object, a register variable, an initializer naming a function or an object) keeps the function from the
+   shim, its statements outlined. A function so named is the shim's as a callee is: one the shim holds, or one the unit
+   only declares (libc's `abs`), leaves the function held; one the Rust holds keeps it from the shim (`it names the
+   function calc in a type, the unit's, not shimmed`), its statements outlined. c-names (item 13's, an asm operand's
+   names) now reads repr/c's own heads, `typeof` and `typeof-unqual` (GNU's spellings are their :c/gnu mark): an asm
+   operand's `(__typeof_unqual__(g))v` was missed. Fixture c2r-asm-held-types.c (`c2r-run: equal`, 17 `c2r-shim:` lines:
+   twelve objects' definitions, the two held functions' wrappers, the three outlined statements), failing at 02d8cd7e4
+   (run=refused, ci's checker "'gu' undeclared", "'gt' undeclared"; 15 texts missing). Not covered: a file-scope
+   declaration the shim prints whatever it holds (a typedef, a tag, a prototype; an owned or extern object's own declared
+   type, `static __typeof__(g) h;`) naming an object, which item 350's report gives as a finding.
+
+   **865-D9, a type's names declared, not refused** (not ruled). Options: (a) declared: each object the shim's under 865-D5
+   and item 7, the function not held when the shim may not own it, a function as a callee is (the rule item 13 states:
+   what a held function's text names is the shim's or declared there; a type's name is unevaluated, as item 13's sizeof
+   operand is, and the same rule takes both); (b) a held function whose type names one of the unit's objects or functions
+   refused by name (its statements outlined: the kernel's percpu accessors would all leave the shim, and an outlined
+   operand declared by typeof is refused, 865-D2); (c) for a name only types write, the shim's own copy of the
+   declaration: the object's type without its initializer (no access through a type, so no second object is read; but a
+   thread-local or an initializer-naming one would need its own rules), the Rust's function as a prototype (gcc's
+   pop_maybe_used: an internal function named only unevaluated is not used). The names are the checker's resolution, not
+   read as written as 865-D8 (a) reads an asm operand's: ci's checker resolves every type's names, so a local hiding a
+   file-scope object counts as the local. *Recommended and taken: (a)*: the rules item 13 implies, no new refusal; (c)
+   if the kernel scan finds owned objects the Rust's own functions need under their own symbols.

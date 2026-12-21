@@ -4025,10 +4025,11 @@
 
 (defn- c-names
   "(Item 340, SPEC §15.18 item 13) The names a C expression form (repr/c's) writes: a symbol, `(c/id N)`; a member's, a
-  label's and a type's not, a typeof's operand in a type yes."
+  label's and a type's not, a typeof's operand in a type yes (repr/c's `typeof` and `typeof-unqual`, item 350: GNU's
+  spellings are their :c/gnu mark)."
   [x]
   (letfn [(ty [t] (for [y (tree-seq coll? seq t)
-                        :when (and (seq? y) (#{'typeof '__typeof__ '__typeof 'typeof_unqual '__typeof_unqual__} (first y)))
+                        :when (and (seq? y) (#{'typeof 'typeof-unqual} (first y)))
                         z (ex (second y))]
                     z))
           (ex [x] (cond (symbol? x) [(name x)]
@@ -4051,17 +4052,27 @@
   written), and the names its asm statements' operands write (any asm statement of its tree, a barrier's too: ci's
   lowering of an asm goto's jump or empty template, of a barrier, of an empty template's untied input references none,
   so no place.ref holds them), each of the unit's file-scope objects OBJS (defined or declared) or functions FNS.
-  {:objs #{name} :fns #{name}}."
+  (Item 350, SPEC §15.18 item 14) And the names its types write (a declaration's, a parameter's or the return's, a cast's,
+  sizeof's and alignof's type operand, a compound literal's, a typedef's or a tag's the function declares; a typeof at any
+  depth, in a pointer, an array or a function type, of an expression calling a function; an array's size): a declaration's
+  data, no place.ref, read as the checker resolved them (each operation's results under its data, cstruct's :c.sub, a
+  call's callee aside): an object of file scope or a block-scope extern one, and :tfns the functions so named.
+  {:objs #{name} :fns #{name} :tfns #{name}}."
   [op objs fns]
   (let [an (set (for [[o] (#'census/walk op) :when (= "mach.asm" (oname o))
                       :let [m (second (asm-parts o))] x (concat (:outputs m) (:inputs m)) n (c-names (operand-expr x))]
-                  n))]
-    {:objs (into (set (for [[o] (#'census/walk op) :let [e (entry-of o)]
-                            :when (and (= "place.ref" (oname o)) (= :obj (:kind e))
-                                       (or (and (empty? (operands o)) (:file-scope e)) (extern-obj? e)))]
-                        (:name e)))
-                 (filter objs an))
-     :fns (set (filter fns an))}))
+                  n))
+        ts (for [[o] (#'census/walk op) [p r] (:c.sub (attrs o)) :let [e (:entry r)]
+                 :when (and e (not (and (= "core.call" (oname o)) (= [0] p))))]
+             e)]
+    {:objs (-> (set (for [[o] (#'census/walk op) :let [e (entry-of o)]
+                          :when (and (= "place.ref" (oname o)) (= :obj (:kind e))
+                                     (or (and (empty? (operands o)) (:file-scope e)) (extern-obj? e)))]
+                      (:name e)))
+               (into (filter objs an))
+               (into (for [e ts :when (and (= :obj (:kind e)) (or (:file-scope e) (extern-obj? e)))] (:name e))))
+     :fns (set (filter fns an))
+     :tfns (set (for [e ts :when (= :fn (:kind e))] (:name e)))}))
 
 (defn- reachable
   "The functions main reaches by direct calls (the census's callees), by address, and through the file-scope objects they
@@ -4923,9 +4934,18 @@
                                                    " not carried by the Rust static"))]
                             :when w]
                         [n w]))
+        fn-of (into {} (for [f fns] [(:name f) f]))
         [shims shim-why] (loop [c (set (remove why0 cands)) w why0]
-                           (let [bad (into {} (for [n c :let [x (first (sort (remove #(or (c %) (not (contains? defined %))) (:callees (crung n)))))] :when x]
-                                                [n (str "it calls " x ", the unit's, not shimmed")]))]
+                           (let [unshimmed #(first (sort (remove (fn [x] (or (c x) (not (contains? defined x)))) %)))
+                                 bad (into {} (for [n c :let [x (unshimmed (:callees (crung n)))
+                                                              ;; (item 350) a function its types name (`__typeof__(calc(v))`,
+                                                              ;; unevaluated: held-refs's :tfns), whose declaration the shim
+                                                              ;; needs as a callee's
+                                                              y (when-not x (unshimmed (:tfns (held (fn-of n)))))]
+                                                    :when (or x y)]
+                                                [n (if x
+                                                     (str "it calls " x ", the unit's, not shimmed")
+                                                     (str "it names the function " y " in a type, the unit's, not shimmed"))]))]
                              (if (seq bad)
                                (recur (set (remove bad c)) (merge w bad))
                                (let [u (subs (sha256-hex (str (or (:path link) id))) 0 8)
@@ -4944,7 +4964,6 @@
         u (subs (sha256-hex (str (or (:path link) id))) 0 8)
         own-ops (fn own-ops [op] (mapcat (fn [r] (mapcat (fn [o] (cons o (when-not (= "unit.defn" (oname o)) (own-ops o)))) (region-ops r)))
                                          (regions op)))
-        fn-of (into {} (for [f fns] [(:name f) f]))
         outl (into {} (for [[n w] shim-why :let [f (fn-of n)] :when f]
                         (let [os (own-ops (:op f))
                               asms (filterv #(and (= "mach.asm" (oname %)) (not (barrier-asm? %))) os)
