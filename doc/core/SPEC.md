@@ -3410,8 +3410,8 @@ the task's, and each construct has its fixture, refused at the base and equal to
 ### 15.18 K3-S6's harder shims (queue 865)
 
 865-D1 to D5 are each built on its recommended option and **ruled by the user, 2026-12-21: as built** ("Confirm as built");
-865-D6 and D7 (865's fix round, items 11 and 12), 865-D8 (item 340, item 13) and 865-D9 (item 350, item 14) are not
-ruled. Before 865 a function
+865-D6 and D7 (865's fix round, items 11 and 12), 865-D8 (item 340, item 13), 865-D9 (item 350, item 14) and 865-D10
+(item 354, item 15) are not ruled. Before 865 a function
 holding an asm statement that runs an instruction went to the C shim whole (§15.12's S6) or stayed refused `c2r-asm` when
 the shim could not hold it: it calls one of the unit's functions the shim does not hold, main holds it, its address is
 taken, it is variadic, it takes an aggregate by value, it names a function by address or a file-scope object other than
@@ -3634,3 +3634,44 @@ K3-BRIEF §3, each calling many of the unit's functions), and ci ran no `asm got
    read as written as 865-D8 (a) reads an asm operand's: ci's checker resolves every type's names, so a local hiding a
    file-scope object counts as the local. *Recommended and taken: (a)*: the rules item 13 implies, no new refusal; (c)
    if the kernel scan finds owned objects the Rust's own functions need under their own symbols.
+
+15. **Item 354, what the shim's file-scope declarations name in their types** (item 350's finding). The shim prints every
+   file-scope declaration of the unit but a function's definition and an object's (a typedef, a tag: a member's type, an
+   enumerator's value; a prototype: a parameter's type; any other) whatever it holds, a statement outlined or a function
+   held, and an object it owns or declares as its declarations write it (`static __typeof__(gt) gw`): their types name
+   objects and functions no held function's text names (`typedef __typeof__(gt) T;`, `struct S { int n[sizeof gk /
+   sizeof gk[0]]; };`, `enum { NM = sizeof gm };`, `static int proto(int a[sizeof gp]);`), and at 84d998efa the shim
+   declared none of them (main's gcc answer to item 350's f2: "'gt' undeclared here (not in a function)"; ci's checker
+   refuses that shim, run=refused). Now translate-program reads the names those types write as the checker resolved them
+   (cstruct's :c.sub, item 14's reading; fd-es over the unit.tu's operations but unit.defn and unit.var, tclose over an
+   object's own declarations, transitively), per kind of declaration:
+   - **an object a typedef's, a tag's, a prototype's or another file-scope declaration's type names** is the shim's as a
+     held function's is (items 13 and 14): an internal one owned with its alias (865-D5), the Rust naming it by the alias,
+     a declared one or a TU's external one declared extern (item 7), each printed at its own declaration's place in the
+     unit's order, so before any declaration naming it (as the C's). One the shim may not own (a thread-local object, a
+     register variable, an initializer naming a function or an object) keeps every function from the shim and refuses
+     every outlined statement by name (`a file-scope declaration's type names the file-scope object gtl, thread-local,
+     ...`): those declarations are the shim's whatever it holds, so nothing narrower than the shim answers for them.
+   - **an object an owned or declared object's own type names** (`static __typeof__(gu) gw`, gw named by a held
+     function) is the shim's too, transitively; one the shim may not own keeps the function naming the first from the
+     shim (`it names the file-scope object gw, whose type names gu, thread-local, ...`), its statements outlined.
+   - **a function a file-scope declaration's type names** (`typedef __typeof__(calc(1)) R;`, unevaluated) needs only a
+     declaration: one the unit only declares, one with a prototype (printed as written, the shim's whatever it holds) or
+     one the shim holds leaves the shim as it is; one the Rust holds with no prototype keeps every function from the shim
+     and refuses every outline by name (`... names the function calc2, the unit's, not shimmed and no prototype`).
+   - **the shim printed for an owned object alone**: shim-text now prints the shim when it owns an object even if no
+     function is held and no outlined statement printed, since the Rust names the object by its alias.
+   Fixture c2r-asm-decl-names.c (`c2r-run: equal`, 10 `c2r-shim:` lines: gt, gk, gm and gu owned, gd declared extern, T's
+   and gw's declarations, the held function's wrapper, two aliases), failing at 84d998efa. Not covered: a function an
+   owned object's own type names (`static __typeof__(calc(1)) gw`; tclose follows objects only).
+
+   **865-D10, the file-scope declarations' names declared, not the declarations dropped** (not ruled). Options: (a)
+   declared: each object the shim's as items 13 and 14 rule, a function needing only a declaration, one the shim may not
+   have keeping the whole shim from the program (every function refused or outlined statement refused by name); (b)
+   dropped: print only the file-scope declarations the shim's text uses (a closure over the names of typedefs, tags and
+   prototypes the held functions, the outlined statements and the printed objects write), the rest left out: those it
+   uses still need (a), so (b) adds a closure to (a) and spares only an unused declaration's objects (a typedef no held
+   function uses); (c) for a name only types write, the shim's own declaration of the object, `extern T x;` without its
+   initializer (unevaluated, no symbol referenced; no change to the Rust's ownership, a thread-local's and an
+   initializer-naming one's too, 865-D9 (c)). *Recommended and taken: (a)*: the rule 865-D9 (a) takes for a held
+   function's types, no new mechanism; (b) or (c) if the kernel scan finds whole shims refused for an unused declaration.

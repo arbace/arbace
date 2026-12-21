@@ -4888,6 +4888,43 @@
                                (:name e)))
         held-of (into {} (for [f all-fns] [(:id (k/op-opts (:op f))) (delay (held-refs (:op f) fs-objs fs-fns))]))
         held (fn [f] @(get held-of (:id (k/op-opts (:op f)))))
+        ;; (item 354, SPEC §15.18 item 15) what the shim's file-scope declarations name in their types, read as the checker
+        ;; resolved them (cstruct's :c.sub, item 350's reading): the shim prints every file-scope declaration of the unit but
+        ;; a function's definition and an object's (a typedef, a tag, a prototype, ...) whatever it holds, and an object it
+        ;; owns or declares as its declarations write it (`static __typeof__(gt) gw`), so each object those types name is the
+        ;; shim's too, as a held function's (item 13): an internal one owned with its alias, a declared one or a TU's external
+        ;; one declared extern, each at its own declaration's place in the unit's order (before any use, as the C's); one the
+        ;; shim may not own (obar) keeps every function from the shim (the declarations are the shim's whatever it holds)
+        tsub (fn [os] (for [o os x (cons o (map first (#'census/walk o))) [_ r] (:c.sub (attrs x)) :let [e (:entry r)] :when e] e))
+        tobj (fn [es] (set (for [e es :when (and (= :obj (:kind e)) (or (:file-scope e) (extern-obj? e)))] (:name e))))
+        fs-ops (for [t tus r (regions t) o (region-ops r)] o)
+        fd-es (tsub (remove #(#{"unit.defn" "unit.var"} (oname %)) fs-ops))
+        vtypes (into {} (for [[n os] (group-by #(get-in (attrs %) [:c.sub [1] :name])
+                                               (for [t tus [_ o] (k/all-ops [t]) :when (= "unit.var" (oname o))] o))
+                              :when n]
+                          [n (tobj (tsub os))]))
+        ;; an object with the objects its declarations' types name, transitively
+        tclose (fn [o] (loop [seen #{} todo [o]]
+                         (if-let [x (first todo)]
+                           (if (seen x) (recur seen (rest todo)) (recur (conj seen x) (concat (rest todo) (sort (get vtypes x)))))
+                           seen)))
+        ;; why the shim may not own an object, else nil (865-D5's initializer, F4's thread-local and register variable)
+        obar (fn [x] (when (and (contains? vars x) (not (contains? ext-vars x)))
+                       (or (own-bar (get vars x))
+                           (when-let [y (own-init-refs (get vars x))] (str "whose initializer names " y)))))
+        ;; the first [object it-or-an-object-its-type-names] of OS the shim may not own, the object itself first
+        obar-of (fn [os] (first (for [o (sort os) x (cons o (sort (disj (tclose o) o))) :when (obar x)] [o x])))
+        obar-str (fn [[o x]] (str "the file-scope object " o (when (not= o x) (str ", whose type names " x)) ", " (obar x)))
+        fd-objs (set (mapcat tclose (tobj fd-es)))
+        fd-fns (set (for [e fd-es :when (= :fn (:kind e))] (:name e)))
+        ;; a function the shim declares whatever it holds: its prototype (a file-scope declaration, printed as written)
+        protos (set (for [o fs-ops :when (= "unit.declare" (oname o)) :let [e (get-in (attrs o) [:c.sub [1]])]
+                          :when (= :fn (:kind e))]
+                      (:name e)))
+        fd-bar (when-let [b (obar-of (tobj fd-es))] (str "a file-scope declaration's type names " (obar-str b)))
+        ;; a function a file-scope declaration's type names the shim does not declare: the unit's, no prototype, not held
+        fd-fn-bar (fn [held?] (when-let [x (first (sort (remove #(or (held? %) (protos %) (not (contains? defined %))) fd-fns)))]
+                                (str "a file-scope declaration's type names the function " x ", the unit's, not shimmed and no prototype")))
         ;; K3-S6 (K3-D3 (a)): a function holding an asm statement that runs an instruction is C's, printed by repr/c into a shim
         ;; TU beside the Rust (shim-text) and called through its external wrapper, counted as the C share (rung :C, class c2r-asm),
         ;; never a refusal. Its wrapper c2r_asm_U_NAME, U 8 hex digits of the unit's path's sha-256 (817's review, H1: two units'
@@ -4913,10 +4950,8 @@
                                   ;; one the unit only declares is the shim's extern declaration, linked by symbol)
                                   ;; (865's fix round, F4) nor a thread-local object or a register variable (own-bar)
                                   ;; (item 340) the objects its text names, an asm operand's too (held-refs)
-                                  orr (first (sort (for [o (:objs (held f))
-                                                         :when (and (contains? vars o) (not (and shape (contains? ext-vars o)))
-                                                                    (or (own-init-refs (get vars o)) (own-bar (get vars o))))]
-                                                     o)))
+                                  ;; (item 354) and the objects their declarations' types name, transitively (tclose)
+                                  orr (obar-of (:objs (held f)))
                                   ;; (queue 831's fix round, M6: an external object whose GNU attribute the Rust static does
                                   ;; not carry, `aligned` the shim's declaration would promise and the definition not give)
                                   oat (first (sort (for [o (:objs (held f)) :when (and shape (contains? ext-vars o))
@@ -4927,12 +4962,11 @@
                                           agg "a parameter of an aggregate type by value (the route's extern ABI, 817's M6)"
                                           (contains? taken-fns n) "its address taken (a Rust pointer would name no Rust function, 817's M2)"
                                           fr (str "it names the function " fr " by address")
-                                          orr (str "it names the file-scope object " orr
-                                                   (if-let [b (own-bar (get vars orr))]
-                                                     (str ", " b)
-                                                     (when-let [x (own-init-refs (get vars orr))] (str ", whose initializer names " x))))
+                                          orr (str "it names " (obar-str orr))
                                           oat (str "it names the external object " (first oat) ", its attribute " (second oat)
-                                                   " not carried by the Rust static"))]
+                                                   " not carried by the Rust static")
+                                          ;; (item 354) the unit's file-scope declarations name an object the shim may not own
+                                          fd-bar fd-bar)]
                             :when w]
                         [n w]))
         fn-of (into {} (for [f fns] [(:name f) f]))
@@ -4942,11 +4976,14 @@
                                                               ;; (item 350) a function its types name (`__typeof__(calc(v))`,
                                                               ;; unevaluated: held-refs's :tfns), whose declaration the shim
                                                               ;; needs as a callee's
-                                                              y (when-not x (unshimmed (:tfns (held (fn-of n)))))]
-                                                    :when (or x y)]
-                                                [n (if x
-                                                     (str "it calls " x ", the unit's, not shimmed")
-                                                     (str "it names the function " y " in a type, the unit's, not shimmed"))]))]
+                                                              y (when-not x (unshimmed (:tfns (held (fn-of n)))))
+                                                              ;; (item 354) a function a file-scope declaration's type
+                                                              ;; names, which the shim prints whatever it holds
+                                                              z (when-not (or x y) (fd-fn-bar c))]
+                                                    :when (or x y z)]
+                                                [n (cond x (str "it calls " x ", the unit's, not shimmed")
+                                                         y (str "it names the function " y " in a type, the unit's, not shimmed")
+                                                         :else z)]))]
                              (if (seq bad)
                                (recur (set (remove bad c)) (merge w bad))
                                (let [u (subs (sha256-hex (str (or (:path link) id))) 0 8)
@@ -4979,7 +5016,10 @@
                                                             (or (:why l) (str "the asm operand " (pr-str e) " not a name")))
                                                           (for [l (map name (:goto m)) :when (not (labels l))]
                                                             (str "the asm goto's label " l " not the function's own (it escapes the function)")))]
-                                            x))]
+                                            x))
+                              ;; (item 354) the shim's file-scope declarations, printed with an outlined statement too, name
+                              ;; what the shim may not have
+                              why2 (or why2 fd-bar (fd-fn-bar shims))]
                           [n (if (or why2 (fault? "asm-no-outline"))
                                [:why (str w "; not outlined: " (or why2 "C2R_FAULT asm-no-outline"))]
                                [:outline (into {} (map-indexed (fn [i o] [(:id (k/op-opts o)) (str "c2r_stmt_" u "_" n "_" i)]) asms))])])))
@@ -4988,8 +5028,11 @@
         ;; by symbol (an internal one; any of a hosted program's): the shim's, as written, the Rust naming each by its alias
         ;; c2r_obj_U_NAME (shim-text); C2R_FAULT shim-static-dup: the Rust's own static besides (the static duplicated)
         ;; (item 340: the objects its text names, held-refs, an asm operand's too)
-        shim-own (into (sorted-map) (for [f all-fns :when (contains? shims (:name f)) o (:objs (held f))
-                                          :when (and (contains? vars o) (not (contains? ext-vars o)))]
+        ;; (item 354) and the objects their declarations' types name (tclose), and, when the shim is printed, those its
+        ;; file-scope declarations' types name (fd-objs)
+        sobjs (into (set (for [f all-fns :when (contains? shims (:name f)) o (:objs (held f)) x (tclose o)] x))
+                    (when (or (seq shims) (seq outline)) fd-objs))
+        shim-own (into (sorted-map) (for [o sobjs :when (and (contains? vars o) (not (contains? ext-vars o)))]
                                       [o (str "c2r_obj_" u "_" o)]))
         ;; the file-scope objects an outlined statement names: static mut, its address passed (`&raw mut` of a `static` is
         ;; rustc's E0596)
@@ -5349,8 +5392,8 @@
          ;; (and since queue 865 the objects it names that the unit only declares, each the shim's extern declaration as
          ;; written, linked by symbol to the unit defining it)
          ;; (item 340: an asm operand's too, held-refs)
-         :shim-objs (set (for [f all-fns :when (contains? shims (:name f)) o (:objs (held f))
-                               :when (or (contains? ext-vars o) (not (contains? vars o)))] o))
+         ;; (item 354: the objects their declarations' and the shim's file-scope declarations' types name, sobjs)
+         :shim-objs (set (for [o sobjs :when (or (contains? ext-vars o) (not (contains? vars o)))] o))
          ;; queue 865: the objects the shim owns, each with its alias (shim-text)
          :shim-own shim-own
          :rungs rungs :why why :vset v-set
@@ -5402,7 +5445,8 @@
   shim owns ({C name alias}), their definitions and declarations as written, each object's alias at the end, `extern T
   c2r_obj_U_NAME __attribute__((alias(\"NAME\")));`, the symbol the Rust's extern block declares."
   [reads shims & [objs outlined oobjs]]
-  (when (or (seq shims) (seq outlined))
+  ;; (item 354) an owned object the Rust names by its alias needs the shim, a statement outlined or not
+  (when (or (seq shims) (seq outlined) (seq oobjs))
     (let [all (for [rd reads :when rd f (concat (:forms rd) (mapcat :forms (vals (:units rd))))] f)
           defn-of (fn [n] (first (filter #(and (seq? %) (= 'c/defn (first %)) (= n (str (second %)))) all)))
           ;; a local header's forms spliced in its include's place (the shim is printed and read elsewhere), a system one's kept
