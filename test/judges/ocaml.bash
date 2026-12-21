@@ -24,6 +24,10 @@ full_rc() {
 }
 judge "control: mode :full prints both files back" "$([ "$(full_rc "$d/orig")" = 0 ]; echo $?)"
 judge "rule 2, mode :full: a planned file with no parse dump fails" "$([ "$(full_rc "$d/r2/orig")" = 1 ]; echo $?)"
+# rule 2, an empty plan (the review of 871, F7): the corpus's files absent, so its list names none and no dump was written
+mkdir -p "$d/none/orig" "$d/none/cand"; : > "$d/empty.list"
+judge "rule 2, the tree level: an empty plan (--list names no file) fails" "$([ "$(cmp_rc --orig "$d/none/orig" --cand "$d/none/cand" --list "$d/empty.list")" != 0 ]; echo $?)"
+judge "rule 2, mode :full: an empty plan (--list names no file) fails" "$([ "$(ae -m arbace.repr.ocaml full --src "$d/src" --parse "$d/none/orig" --layout "$d/layout" --out "$d/full" --known "$d/none.edn" --list "$d/empty.list" > "$d/out" 2>&1; echo $?)" != 0 ]; echo $?)"
 # rule 3: b.ml known as a tree difference; its print is now missing (the printer died): another status
 mkdir -p "$d/r3/cand"; cp "$d/orig/a.ml.ae" "$d/r3/cand/"
 echo '{"b.ml" {:class :diff :at [] :orig "x" :printed "y"}}' > "$d/known.edn"

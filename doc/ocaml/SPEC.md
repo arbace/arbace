@@ -1543,7 +1543,9 @@ a compiler error on a file `ocamlc` compiled is a failure unless classed in `tes
 `compare` and `full` take the level's plan, `--list FILE` (the read's list, one path a line relative to the corpus's base;
 `bin/repr-ocaml roundtrip` passes it): a planned file with no dump of the original, or in mode `:full` no parse dump, is
 `:no-dump`, a failure the summary counts ("planned with no dump") and `--record` refuses, where the rows were the dumps found and a
-read that died left its files out of the totals (after-tag 214). Rule 1 holds by the dump's reader: an empty dump is refused (EOF),
+read that died left its files out of the totals (after-tag 214). A `--list` that names no file plans nothing, and the level fails
+(the review of 871, F7; `bin/repr-ocaml` runs no corpus whose `--only-list` part is empty, so an empty plan is a corpus whose
+files are absent). Rule 1 holds by the dump's reader: an empty dump is refused (EOF),
 so two empty dumps never compare equal; the source itself is never "no reading". A known row names the class it expects
 (`:diff`, `:not-printed`, ...) with its difference, and a failure of another class fails (rule 3, held before).
 
