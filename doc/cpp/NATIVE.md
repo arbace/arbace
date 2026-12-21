@@ -473,7 +473,8 @@ An `#embed` line outside any initializer (after-tag 263) is now kept whole: its 
 so a text the parser's decline kept had ended inside the line (`#e`); an end inside an active directive's line is now the line's end, a
 text of directive lines alone is no item (the directives are placed as forms), the line's tokens are no unplaced text, and a text that
 begins with a directive begins its own line in the print (`^:cpp/directive-first`). `test/cpp/selftest/embed-line.sh` holds it;
-c-c++-common/cpp/embed-12.c passes again.
+c-c++-common/cpp/embed-12.c passes again: 3,882 of the 3,890 recorded files pass (the eight rows below), every list held to its record
+by the own judge (2026-12-20/21, cpp-print-1220).
 
 The eight `native-refused` rows (2026-12-20, cpp-print-1220): none of their headers is one the reader's target should provide and does
 not, so they stay. `arm_neon.h` (mangle-arm-crypto.C, arm-neon-1.C) and `arm_sve.h` (target-aarch64-1_a.C, _1_b.C) are AArch64's: g++'s
