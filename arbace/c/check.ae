@@ -1907,14 +1907,31 @@
                  (neg? (.compareTo (.abs r) (java.math.BigDecimal. (.pow (biginteger 2) (inc (long emax)))))))
         r))))
 
+(defn- mpc-quot-part
+  "Item 353 (decision 86: gcc 15.2's answer data/885p c08, 78): `mpc-part` for one part of a quotient of complex constants, the
+  exact ratio num / den (den not 0), as MPC's mpc_div gives it (correctly rounded at the part's precision, its exponent
+  unbounded) and do_mpc_ckconv takes it: rounded to the kind k's format when that is the MPC result in k's mode; nil when it is
+  not (an overflow, a 0 from a value not 0, bits lost below the normal range)."
+  [^java.math.BigDecimal num ^java.math.BigDecimal den k]
+  (when-let [[p emin emax] (or (binary-formats k) (wide-formats k))]
+    (let [r (round-quot num den p emin)
+          u (round-quot num den p (- (long emin) 100000))]
+      (when (and (zero? (.compareTo ^java.math.BigDecimal r ^java.math.BigDecimal u))
+                 (= (zero? (.signum ^java.math.BigDecimal r)) (zero? (.signum num)))
+                 (neg? (.compareTo (.abs ^java.math.BigDecimal r) (java.math.BigDecimal. (.pow (biginteger 2) (inc (long emax)))))))
+        r))))
+
 (defn- complex-arith-cv
   "Item 333 (decision 86: gcc 15.2's answers data/885c, q02 42 and q04 44): the parts (:cv) of `op` of the constant results ra and
   rb whose type t is complex, as gcc 15.2 folds them; nil when it folds none. One operand real (c-typeck.cc's build_binary_op):
   each part by itself, + and - the real part alone (real - complex negates the imaginary one), * each part, / a complex by a real
   each part. Both complex: + and - each part; * of floating parts MPC's correctly rounded product (const_binop's do_mpc_arg2:
   every part finite, the result held by the part's mode, `mpc-part`), of integer ones (GNU's) re1 re2 - im1 im2 and
-  re1 im2 + im1 re2 in the part type; / folds none here. Each part's arithmetic is a real constant's (`binary`: rounding, NaNs,
-  an invalid operation folded only in a static initializer). _Float16 and __bf16 parts (evaluated in float) fold none."
+  re1 im2 + im1 re2 in the part type; / of floating parts (item 353: a real divided by a complex is converted to the complex
+  type first, its imaginary part 0, as c-typeck.cc's build_binary_op does, c08's 2.0 / 1.0i) MPC's correctly rounded quotient
+  alike (mpc_div, `mpc-quot-part`; a 0 divisor folds none), of integer ones none (const_binop's wide algorithm, gcc's answer
+  owed). Each part's arithmetic is a real constant's (`binary`: rounding, NaNs, an invalid operation folded only in a static
+  initializer). _Float16 and __bf16 parts (evaluated in float) fold none."
   [op ra rb t]
   (binding [*cx* (dissoc *cx* :feats)]
     (let [pt (:of (unq t)) k (:k (unq pt))
@@ -1929,6 +1946,19 @@
                                 :else nil)))
           ps (when (and pa pb (not (#{:float16 :bf16} k)))
                (cond
+                 (and cb (= op '/)) (when (float-type? pt)
+                                      ;; item 353: (a + bi) / (c + di) = ((ac + bd) + (bc - ad)i) / (c^2 + d^2), each part
+                                      ;; rounded once from its exact ratio
+                                      (let [[a b c d] (map exact [re1 im1 re2 im2])]
+                                        (when (and a b c d)
+                                          (let [^java.math.BigDecimal a a ^java.math.BigDecimal b b
+                                                ^java.math.BigDecimal c c ^java.math.BigDecimal d d
+                                                den (.add (.multiply c c) (.multiply d d))]
+                                            (when-not (zero? (.signum den))
+                                              (let [mx (mpc-quot-part (.add (.multiply a c) (.multiply b d)) den k)
+                                                    my (mpc-quot-part (.subtract (.multiply b c) (.multiply a d)) den k)
+                                                    part (fn [^java.math.BigDecimal m] (if (wide-formats k) (res pt :v (exact-double m false) :ld m) (res pt :v (.doubleValue m))))]
+                                                (when (and mx my) [(part mx) (part my)])))))))
                  (and ca cb) (case op
                                (+ -) [(bin op re1 re2) (bin op im1 im2)]
                                * (if (float-type? pt)

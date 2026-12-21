@@ -991,7 +991,10 @@ nineteen programs run, and queue 885's beside them; `c.judge-test/link-884-run`)
   fold-const.cc fold them: a real and a complex operand part by part, `+` and `-` the real part alone, real minus complex
   negating the imaginary part, `*` both parts, a complex divided by a real both parts; two complex operands `+` and `-` part by
   part, `*` MPC's correctly rounded product when every part is finite and the result is held by the part's mode (do_mpc_ckconv),
-  integer parts as (ac - bd) + (ad + bc)i; a division by a complex folds none here, nor do _Float16 and __bf16 parts), unary `-`
+  integer parts as (ac - bd) + (ad + bc)i; since item 353 `/` of floating parts MPC's correctly rounded quotient alike, a real
+  divided by a complex converted to the complex type first, its imaginary part 0 (mpc_div: gcc 15.2's answer data/885p c08,
+  `2.0 / 1.0i`, 78; 884-run's c08; a 0 divisor folds none); integer parts' quotient (const_binop's wide algorithm) folds none,
+  nor do _Float16 and __bf16 parts), unary `-`
   and `+`, `~` (the conjugate), and `__builtin_complex` of two constants (q03's `(0.0, 0.0)` false). `__builtin_nan ("")`,
   `__builtin_nanf ("")` and `__builtin_nanl ("")` are constants, the quiet NaN the builder builds (fold_builtin_nan folds them at
   -O0; another argument, a payload, is left to run time), and a NaN part is not 0 (real_compare: q01's `(_Complex double)
@@ -1004,10 +1007,12 @@ nineteen programs run, and queue 885's beside them; `c.judge-test/link-884-run`)
   either side, of float, double and the wide kinds alike (a long double's folded so before: `wide-cmp`); a signaling NaN
   (`__builtin_nans`, no constant in ci) and `__builtin_isless` and its siblings (fold_builtin_unordered_cmp, whose unordered
   comparisons fold with no trapping guard: isless, isgreater, islessequal, isgreaterequal and islessgreater of a NaN false,
-  isunordered true) are left unfolded, their answers owed by main's gcc (the VM's probes 885q, n01 to n23). An imaginary constant is built from its
-  part's exact value (a long double's `1e-400Li`, which item 327 folded true, was built from its double, 0, so that its run
-  reached the dead arm, 139: 884-run's x2, gcc 91). Not folded yet: a division by a complex constant (`2.0 / 1.0i`), `__builtin_nan` of a
-  payload, and a comparison or `?:` of complex operands.
+  isunordered true) are left unfolded, their answers owed by main's gcc (the VM's probes 885q, n01 to n23). An imaginary
+  constant is built from its part's exact value (a long double's `1e-400Li`, which item 327 folded true, was built from its
+  double, 0, so that its run reached the dead arm, 139: 884-run's x2, gcc 91). Not folded yet, gcc's answers owed (the VM's
+  probes 885q, p01 to p16): `__builtin_nan` of a payload (fold_builtin_nan folds any string real_nan reads), a comparison of
+  complex operands (fold_relational_const's `==` and `!=` of two complex constants), `?:` of complex operands, and an integer
+  complex quotient. Each stays unfolded, the references kept.
 - **Code no path reaches**: after `return`, `goto`, `break`, `continue`, a loop that has no exit (its condition folds true and no
   `break` of its own is reached), a `switch` or an `if`/`else` that never completes, a statement expression that does not
   complete, and a call of a function that does not return: abort, exit and `_Exit` by their names (gcc's builtins; x07), `_exit`
