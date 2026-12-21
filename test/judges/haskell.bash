@@ -27,4 +27,14 @@ s=$(st "(arbace.repr.haskell/compare-forms-module {:modules {\"p/M.hs\" {:out \"
 judge "control: two equal reads are $s" "$([ "$s" = :ok ]; echo $?)"
 s=$(st "(arbace.repr.haskell/compare-text \"$d/M.hs\" \"$d/o/M.tree\" nil nil nil nil)")
 judge "control: an empty source printed empty is $s" "$([ "$s" = :ok ]; echo $?)"
+# rule 3: a known row names its status. Module p/M.hs: no trees at all (:no-original, a death before the helper wrote them)
+echo '{:packages [{:name "p" :modules {M "M.hs"}}]}' > "$d/corpus.edn"
+cmp_known() { # KNOWN-VALUE: cmd-compare's exit status with p/M.hs listed so
+  echo "{\"p/M.hs\" $1}" > "$d/known.edn"
+  ae -m arbace.repr.haskell compare --corpus "$d/corpus.edn" --orig "$d/none" --cand "$d/none" --known "$d/known.edn" > "$d/out" 2>&1
+  echo $?
+}
+judge "rule 3: a row listed by its reason alone (no status) does not hide :no-original" "$([ "$(cmp_known '"the reason"')" = 1 ]; echo $?)"
+judge "rule 3: a row known as :differs does not hide :no-original" "$([ "$(cmp_known '{:status :differs :reason "r"}')" = 1 ]; echo $?)"
+judge "control: a row known as :no-original passes" "$([ "$(cmp_known '{:status :no-original :reason "r"}')" = 0 ]; echo $?)"
 judges_end
