@@ -3982,6 +3982,21 @@
         (when (and t (= :bitint (:k t)) (> (long (:n t)) 128) (not (re-find #"[mogVX0-9]" c))) ; "rm" may live in memory
           (err! "impossible constraint in 'asm'"))))))
 
+(defn- asm-operand-exprs!
+  "An asm's operands, outputs and inputs, each checked as any expression, its annotations not written: item 340, gcc's
+  c_parser_asm_operands parses each as an expression, so a name no declaration in scope declares is \"'x' undeclared\" (main's
+  gcc 15.2 on data/865f's n1-shim.c: `asm goto (\"jmp %l[y]\" : : \"r\" (gobj) : : y)`), whatever the template; at file scope
+  too (gcc 15's extended asm there). Queue 884 (after-tag 252): an empty template's are what the builder counts (arbace.c.build's
+  asm-refs!: gcc keeps an asm's operands, a252's `\"i\" (u)` names u). Another template's give no feature (:feats), so that an
+  item's annotation class stays what it was before item 340."
+  [f]
+  (let [kv (apply hash-map (drop 2 f))]
+    (binding [*cx* (cond-> (assoc *cx* :annotating (atom false)) (not= "" (second f)) (dissoc :feats))]
+      (doseq [o (concat (:outputs kv) (:inputs kv))
+              :let [[c x] (if (vector? (first o)) (rest o) o)]
+              :when (and (string? c) (some? x))]
+        (ex x)))))
+
 (def ^:private paren-fn-decl-attrs
   "The declaration's attributes ci acts on (the builder's, the runtime's) that it does not read from the parentheses around a function's
   declarator and parameter list (`int (__attribute__ ((alias (\"g\"))) f (void));`, the parenthesis on the result type's form)."
@@ -4249,14 +4264,10 @@
                  (when (and has-b (not *switch*)) (pedwarn-c2y! "ISO C does not support range expressions in switch statements before C2Y"))
                  nil)
           c/asm (do (feat! :asm) (asm-operands! s)
-                    ;; queue 884 (after-tag 252): an empty template's operands are checked, so that the builder counts what they
-                    ;; name (arbace.c.build's asm-refs!): gcc keeps an asm's operands (a252: `"i" (u)` names u), its annotations not
-                    (when (= "" (second s))
-                      (binding [*cx* (assoc *cx* :annotating (atom false))]
-                        (doseq [o (let [kv (apply hash-map (drop 2 s))] (concat (:outputs kv) (:inputs kv)))
-                                :let [[c x] (if (vector? (first o)) (rest o) o)]
-                                :when (and (string? c) (some? x))]
-                          (ex x))))
+                    (asm-operand-exprs! s)
+                    ;; item 340: an asm goto's labels are gotos (gcc's c_parser_asm_goto_operands, lookup_label_for_goto)
+                    (when-let [^ArrayList gs (cx :gotos)]
+                      (doseq [l (:goto (apply hash-map (drop 2 s))) :when (keyword? l)] (.add gs [*line* l *vm-scope*])))
                     nil)
           (continue break) (do (when (seq args)
                                  (pedwarn-c2y! (str "ISO C does not support '" (name h) "' statement with an identifier operand before C2Y")))
@@ -4370,7 +4381,7 @@
                                       *system-unit* (if fsys (boolean (nth fsys i *system-unit*)) *system-unit*)]
                               (check-top g))))))))
         c/pragma (pragma-pack! f)
-        c/asm (feat! :asm)
+        c/asm (do (feat! :asm) (asm-operand-exprs! f) nil)
         (c/define c/undef c/directive c/file c/header) nil
         (if (decl-form? f) (check-decl (strip-list-directives f)) nil)))))
 
