@@ -22,7 +22,8 @@
   plan-compiler-rt SRC OUT  OUT/copy-compiler-rt.tsv: compiler-rt's public headers in that directory (decision 97 (a)) as its
                         compiler-rt/include/CMakeLists.txt installs them at the build's options (:compiler-rt-include), and
                         OUT/compiler-rt.sha256, their pins (:sha256; a header laid out with no pin, or a pin of none, refused)
-  oracle-resource OUT REF  the same comparison for it, the description's :not-made (the build's TableGen products) exempt"
+  oracle-resource OUT REF  the same comparison for it, the description's :not-made (the build's TableGen products) exempt;
+                        compiler-rt's headers compared when REF has them, else held to their pins"
   (:require [arbace.string :as str])
   (:import (java.io File)))
 
@@ -424,21 +425,36 @@
     "oracle-resource" (let [[out ref] args
                             ours (set (files-under out)) theirs (set (files-under ref))
                             not-made (set (keys (:not-made (clang-desc))))
+                            ;; decision 97 (a): compiler-rt's headers. A reference with compiler-rt installed (one of them there)
+                            ;; is compared whole, a header of its that the options do not take missing; one without (the oracle's
+                            ;; pins hold clang23-headers alone, tools/llvm/llvm-apks.sha256) holds ours to their pins instead
+                            pins (:sha256 (compiler-rt-desc))
+                            crt-ref (boolean (some theirs (keys pins)))
+                            pinned (if crt-ref #{} (set (filter #(contains? pins %) ours)))
+                            sha (fn [f] (apply str (map #(format "%02x" (bit-and (long %) 255))
+                                                         (.digest (java.security.MessageDigest/getInstance "SHA-256")
+                                                                  (java.nio.file.Files/readAllBytes (.toPath (File. (str out "/" f))))))))
+                            off-pin (sort (remove #(= (sha %) (get pins %)) pinned))
                             missing (sort (remove #(or (ours %) (not-made %)) theirs))
                             unexpected (sort (filter ours not-made))
                             absent (sort (remove theirs not-made))
-                            extra (sort (remove theirs ours))
+                            extra (sort (remove #(or (theirs %) (pinned %)) ours))
                             differ (sort (for [f ours :when (and (theirs f)
                                                                  (not (java.util.Arrays/equals (java.nio.file.Files/readAllBytes (.toPath (File. (str out "/" f))))
                                                                                                (java.nio.file.Files/readAllBytes (.toPath (File. (str ref "/" f)))))))] f))]
                         (println (str "cpp.target oracle (clang's resource directory): " (count ours) " files made, " (count theirs) " installed; "
-                                      (- (count ours) (count extra) (count differ)) " equal byte for byte, " (count differ) " differ, "
-                                      (count missing) " missing, " (count extra) " extra; " (count (filter theirs not-made)) " TableGen products not made, as described"))
+                                      (- (count ours) (count extra) (count differ) (count pinned)) " equal byte for byte, " (count differ) " differ, "
+                                      (count missing) " missing, " (count extra) " extra; " (count (filter theirs not-made)) " TableGen products not made, as described; "
+                                      (if crt-ref
+                                        "compiler-rt's headers compared with the installed ones"
+                                        (str (count pinned) " of compiler-rt's headers, which the reference does not install, "
+                                             (- (count pinned) (count off-pin)) " at their pins"))))
                         (doseq [f differ] (println "  differs:" f))
                         (doseq [f missing] (println "  missing:" f))
                         (doseq [f extra] (println "  extra:" f))
                         (doseq [f absent] (println "  described as not made but not installed:" f))
-                        (System/exit (if (or (seq differ) (seq missing) (seq extra) (seq absent) (seq unexpected)) 1 0)))
+                        (doseq [f off-pin] (println "  not at its pin (cpp/target/clang.edn's :compiler-rt-include):" f))
+                        (System/exit (if (or (seq differ) (seq missing) (seq extra) (seq absent) (seq unexpected) (seq off-pin)) 1 0)))
     "oracle" (let [[out ref] args
                    ours (set (files-under out)) theirs (set (files-under ref))
                    missing (sort (remove ours theirs)) extra (sort (remove theirs ours))
