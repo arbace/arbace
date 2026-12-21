@@ -968,7 +968,15 @@ nineteen programs run, and queue 885's beside them; `c.judge-test/link-884-run`)
   (`effects?`: a call, an assignment, an increment, a volatile or atomic read) stays, and what it names with it (y08's `side`,
   y19's `vn`), its excluded arm dead all the same. Built as before, but for one that names an object its unit does not define
   (`foreign-object?`), which is built as its constant: ci's program puts an object nothing defines at address 0, and gcc's
-  `if (!&ug)` refers to no ug (884-run's obj-addr-cond).
+  `if (!&ug)` refers to no ug (884-run's obj-addr-cond). Of any arithmetic type (item 318, the non-author review's F2: gcc's
+  and clang's answers e1, e2, e5, e6 and e9, an `__int128` or `_BitInt(200)` `ugw * 0`, `(ug, 0.0)` in `if`, `?:` and `while`,
+  which ci's program read at address 0 before, status 139; e4 and e7 the int-like controls): an integer-like condition's
+  constant is 1 or 0 of its type, a floating, wide or `_BitInt` one's that int converted to its type (`ex`). A complex one's
+  would be the same, its real part 1 or 0 and its imaginary 0 (built, and checked by a probe that made cfold fold one), but
+  **no complex condition folds yet**: the checker gives a complex constant no value, so cfold folds neither
+  `if ((ug, (_Complex double) 0))` nor `(ug, 0.0i)` (and `effects?` would count `imaginary` as an effect), their references
+  are kept, and C's link refuses `ug` where gcc's c_common_truthvalue_conversion folds a complex constant (from its source;
+  gcc's run owed). Open, for the user: ci's recommendation is to fold a complex constant condition once gcc answers.
 - **Code no path reaches**: after `return`, `goto`, `break`, `continue`, a loop that has no exit (its condition folds true and no
   `break` of its own is reached), a `switch` or an `if`/`else` that never completes, a statement expression that does not
   complete, and a call of a function that does not return: abort, exit and `_Exit` by their names (gcc's builtins; x07), `_exit`

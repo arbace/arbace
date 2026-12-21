@@ -35,12 +35,18 @@ command with each row's `-std`):
   definition (obj-tentative), a definition after the use (obj-defined-later, obj-array-defined), a reference gcc drops
   (obj-dead, obj-addr-cond: `!&ug` folded false; obj-statements: `ug; (void) ug; &ug;`, neither built nor run), an uncalled
   static inline function's (obj-static-inline), or musl's objects (obj-libc: errno, environ, stdin, stdout, optind).
+- e*.c, item 318 (the non-author review of 884, 885 and 891 (a), its F2; the main host ran them with gcc 15.2 and clang 23,
+  data/c-line-review/answers-amd64.txt, 2026-12-21, the same command at gnu23): a folded condition without side effects that
+  names an object its unit does not define is its constant of any arithmetic type (doc/c/SPEC.md §7.8). e1 (an `__int128`
+  `ugw * 0`), e2 (`if ((ug, 0.0))`), e5 (`(ug, 0.0) ? 1 : 6`), e6 (`while ((ug, 0.0))`) and e9 (a `_BitInt(200)` `ugb * 0`)
+  read address 0 on ci until then (status 139), gcc and clang taking the constant's branch; e4 (`(ug, 0)`) and e7 (a
+  `long long` `ugl * 0`) are the int-like controls ci built as their constant since queue 885 (clang keeps e7's `ugl`).
 
 `answers.tsv`: each program, its `-std` (and its other options), gcc's answer, clang's, ci's, and a note: `status N` (the exit
 status), `link NAMES` (the link refuses the names; gcc's and clang's columns hold the first undefined reference their link
 printed, the command's grep -m1), `error` (the compiler's error; ci's checker refuses r14 as gcc does). clang's is recorded,
-never followed: it differs from gcc's on twelve of 884's nineteen, on five of queue 885's twenty and on one of queue 891's
-four (doc/c/SPEC.md §7.8).
+never followed: it differs from gcc's on twelve of 884's nineteen, on five of queue 885's twenty, on one of queue 891's
+four and on one of item 318's seven (doc/c/SPEC.md §7.8).
 
 `c.judge-test/link-884-run` (bin/ci judge-test) reads each, links it with musl under its id (arbace.c.runtime/check-unresolved),
 runs it on cirun, and requires ci's column, and gcc's on every row gcc answered.
