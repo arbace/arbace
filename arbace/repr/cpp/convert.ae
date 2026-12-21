@@ -1836,6 +1836,31 @@
               (#{")" "]"} x) (recur (next ts) (max 0 (dec d)))
               :else (recur (next ts) d))))))
 
+(defn- ctor-instance
+  "after-tag 222/233: an explicit instantiation of a constructor or a destructor (`extern template V<int>::V(int);`, clang's
+  libcxx_valarray_hack.cpp) has no declared type: ty/parse-decl reads the qualified name as an abstract function declarator's return
+  type, and the declaration had no name (the printer's \"a name: nil\"). When `body`'s declarator-id is C::C or C::~C, its class's
+  own name the template arguments aside: the constructor's ^:cpp/declare (cpp/ctor C::C [params]) or the destructor's ^:cpp/declare
+  (cpp/dtor C::C), as a member's declaration is written; else nil."
+  [^String body n]
+  (let [i (.indexOf body "(")
+        id (when (pos? i) (str/trim (subs body 0 i)))
+        [_ c dtor c2] (when id (re-matches #"(?:::\s*)?(?:[A-Za-z_]\w*\s*(?:<[^()]*>)?\s*::\s*)*([A-Za-z_]\w*)\s*(?:<[^()]*>)?\s*::\s*(~?)\s*([A-Za-z_]\w*)" id))]
+    (when (and c (= c c2))
+      (let [nm (or (name-of (str/replace id #"~\s*" "")) (gap :template "an instantiated constructor's name"))
+            [ty] (or (ty/parse-decl (str "void __arbace_ctor" (subs body i))) (gap :template "an instantiated constructor"))
+            _ (when-not (and (seq? ty) (= (first ty) 'fn)) (gap :template "an instantiated constructor"))
+            ps (second ty)
+            pl (first (filter #(= (kind %) "FunctionProtoTypeLoc") (kids n)))
+            names (when pl (mapv :name (filter #(= (kind %) "ParmVarDecl") (kids pl))))
+            ps (if (and names (= (count names) (count ps)) (some some? names))
+                 (with-meta (mapv (fn [t nm] (if nm (with-meta (ident nm) {:tag t}) t)) ps names) (meta ps))
+                 ps)
+            m (merge (dissoc (meta ty) :tag) {:cpp/declare true})]
+        (if (seq dtor)
+          (if (empty? ps) (with-meta (list 'cpp/dtor nm) m) (gap :template "an instantiated destructor's parameters"))
+          (with-meta (list 'cpp/ctor nm ps) m))))))
+
 (defn- spec-meta [n]
   (let [ws (prefix-words n)]
     (cond-> {}
@@ -2982,9 +3007,13 @@
                 ext (boolean (re-find #"^extern\s+template\b" t))
                 body (-> t (str/replace #"^(extern\s+)?template\s*" "") (str/replace #"\s*;$" "") str/trim)
                 kw (second (re-find #"^(class|struct|union)\s+" body))
-                f (if kw
+                ctor (when-not kw (ctor-instance body n))
+                f (cond
+                    kw
                     (let [nm (or (name-of (str/trim (subs body (count kw)))) (gap :template "an instantiated class"))]
                       (list (symbol (str "cpp/" kw)) nm))
+                    ctor ctor
+                    :else
                     (let [[body idt] (or (split-id body) [body nil])
                           [ty nm] (or (ty/parse-decl body) (gap :template "an instantiated declaration"))
                           nm (if idt (or (name-of idt) (gap :template "an instantiated name")) (if (string? nm) (ident nm) (esc-name nm)))]

@@ -1312,7 +1312,9 @@ CX4b (the fix round after CX4, survey "As built: CX4b, CX5a") adds:
 - **A member initializer that is a pack expansion** (`T(args)...`) has `^:pack` on its form.
 - **Placement new** is `(cpp/new T init? :place [p*])` and `(cpp/new-array T n init? :place [p*])` (§9.4, as the table's row).
 - **Explicit instantiations** are `(cpp/instantiate decl)` with `^:extern` for `extern template`; the declaration is `(c/declare
-  name ^ret [params])`, `(c/var ^T name)` or `(cpp/class (<> W int))` (§8), read from the text.
+  name ^ret [params])`, `(c/var ^T name)` or `(cpp/class (<> W int))` (§8), read from the text; a constructor's or a destructor's,
+  which has no declared type, is the member's declaration, `^:cpp/declare (cpp/ctor (cpp/scope (<> V int) V) [int])` or
+  `^:cpp/declare (cpp/dtor (cpp/scope (<> V int) V))` (`extern template V<int>::V(int);`, after-tag 222/233).
 - **Structured bindings** are `(cpp/structured ^{:tag T} [a b] init?)` (§9.4's table), `T` the written specifiers
   (`auto`, `(& (const auto))`, ...), `init` as a variable's (`^:cpp/expr`, `(cpp/paren e)`, `(cpp/brace e*)`).
 - **Partial specializations** are `(cpp/template [params] (cpp/struct (<> V T *) [bases] members))` with the written template-id
