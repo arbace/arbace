@@ -2683,7 +2683,11 @@
         rf (if (and fname (nil? known)) (emit! rf) rf)
         _ (record! f rf)
         ft (callee-fn (:t rf))
-        ras (if (= fname "__builtin_has_attribute") [(ex (first args))] (mapv ex args))]
+        ras (cond (= fname "__builtin_has_attribute") [(ex (first args))]
+                  ;; item 378 (decision 86, gcc 15.2's answer data/885v v58, 68): an operand whose value hides a side effect
+                  ;; (:eff, `__imag__ (vd + 1.0i)`) is no constant (fold_builtin_constant_p: TREE_SIDE_EFFECTS)
+                  (= fname "__builtin_constant_p") (mapv #(let [x (ex %)] (if (:eff x) (dissoc x :v :cv) x)) args)
+                  :else (mapv ex args))]
     (when (and (nil? ft) (not= :invalid (:k (unq (:t rf)))))
       (err! "called object is not a function or function pointer"))
     (when (and ft (:proto ft) (not (:variadic ft)) (not (:builtin rf))
@@ -3467,6 +3471,51 @@
   (loop [r (ex p) ms (seq ms)]
     (if ms (recur (emit! (member-of r (name (first ms)) true)) (next ms)) r)))
 
+(defn- operand-effects
+  "Item 378's round (decision 86, gcc 15.2's answers data/885v: v54 54, v56 56, v58 68): whether evaluating x, the operand form
+  of `__real__` or `__imag__` (r its result), has a side effect gcc keeps (TREE_SIDE_EFFECTS), as far as the form shows it:
+  :some for a read of a volatile or atomic object (x's own type, or an object named under an operator or as a member's
+  object), a call of a declared function or through a pointer, an assignment, an increment or decrement, a statement
+  expression; :none for constants, and for names of other objects, of enumerators and of functions under the operators; and
+  :unknown for anything else (a dereference, `->` or subscript, a builtin's call, va_arg, sizeof...), where the base's rules
+  are kept."
+  [x r]
+  (letfn [(nm [f] (cond (symbol? f) (name f) (and (seq? f) (= 'c/id (first f))) (second f)))
+          (vq? [t] (boolean (some #{:volatile :atomic} (quals t))))
+          (both [a b] (cond (or (= a :some) (= b :some)) :some (or (= a :unknown) (= b :unknown)) :unknown :else :none))
+          (go [f]
+            (cond
+              (or (number? f) (char? f) (string? f) (instance? Boolean f)) :none
+              (nm f) (let [e (lookup (nm f))]
+                       (cond (nil? e) :unknown
+                             (= :obj (:kind e)) (if (vq? (:t e)) :some :none)
+                             :else :none))
+              (seq? f) (let [[h & args] f]
+                         (cond
+                           ('#{set! aset inc! dec! pre-inc! pre-dec! stmt-expr c/call} h) :some
+                           ('#{lit imaginary} h) :none
+                           ('#{+ - * / % << >> bit-and bit-or bit-xor bit-not not and or == != < <= > >= ? comma real imag c/expr} h)
+                           (reduce both :none (map go args))
+                           (= 'conv h) (go (nth f 2 nil))
+                           (not (symbol? h)) :unknown
+                           (str/starts-with? (name h) ".-") (go (first args))
+                           (and (nil? (namespace h)) (= :fn (:kind (lookup (name h))))) :some
+                           :else :unknown))
+              :else :unknown))]
+    (both (if (vq? (:t r)) :some :none) (go x))))
+
+(defn- omit-shape?
+  "Item 378's round (decision 86): an operand of `__imag__` of an integer or real type whose 0 gcc 15.2's answers settle
+  (data/885v): a name (v56's volatile one), a call (v54's `side ()`), a member of one (v62's `s.a`). Another operand keeps the
+  base's rule (a dereference, a subscript, an assignment, a comma...: the VM's probes 885w)."
+  [x]
+  (cond (or (symbol? x) (and (seq? x) (= 'c/id (first x)))) true
+        (not (seq? x)) false
+        (= 'c/call (first x)) true
+        (not (symbol? (first x))) false
+        (str/starts-with? (name (first x)) ".-") (omit-shape? (second x))
+        :else (and (nil? (namespace (first x))) (= :fn (:kind (lookup (name (first x))))))))
+
 (declare ex*)
 
 (declare inline-static!)
@@ -3688,14 +3737,20 @@
             ;; v45 and v51): `__imag__` is omit_one_operand's 0 of the operand's type, a constant where the operand has no side
             ;; effect (a constant, `__imag__ 2`, or the name of an object neither volatile nor atomic, `__imag__ d`, a `static
             ;; const` one's too: v51's `__builtin_constant_p (__imag__ cd)` 1), and `__real__` is the operand, a constant's value
-            ;; (`__real__ 0.0`); another operand's part none, as before (probes 885v)
+            ;; (`__real__ 0.0`); another operand's part none, as before (probes 885v). Item 378's round (decision 86, gcc 15.2's
+            ;; answers data/885v v54, v56, v62 and v58): `__imag__` of such an operand of the shapes they settle (omit-shape?)
+            ;; whose effect operand-effects can tell is 0, `(x, 0.0)` (v54 `__imag__ side ()`, v56 `__imag__ vd`, v62
+            ;; `__imag__ s.a`), and a part, or that 0, of an operand with a side effect is marked :eff, no constant to
+            ;; __builtin_constant_p (fold_builtin_constant_p's TREE_SIDE_EFFECTS: v58's `__imag__ (vd + 1.0i)`, 0)
             (real imag) (let [r (ex (first args)) t (unq (:t r))
                               p (when (complex-type? t) (nth (:cv r) (if (= 'real h) 0 1) nil))
                               e (:entry r)
-                              sc (or (int-type? t) (float-type? t))]
-                          (emit! (cond p (res (:of t) :v (:v p) :ld (:ld p))
-                                       (and (= 'imag h) sc (or (some? (:v r)) (and e (= :obj (:kind e)) (not-any? #{:volatile :atomic} (quals (:t r))))))
-                                       (res t :v (if (float-type? t) 0.0 0))
+                              sc (or (int-type? t) (float-type? t))
+                              fx (when (or p (and (= 'imag h) sc)) (operand-effects (first args) r))
+                              eff #(if (= :some fx) (assoc % :eff true) %)]
+                          (emit! (cond p (eff (res (:of t) :v (:v p) :ld (:ld p)))
+                                       (and (= 'imag h) sc (or (some? (:v r)) (and (#{:none :some} fx) (omit-shape? (first args))) (and e (= :obj (:kind e)) (not-any? #{:volatile :atomic} (quals (:t r))))))
+                                       (eff (res t :v (if (float-type? t) 0.0 0)))
                                        (and (= 'real h) sc (some? (:v r))) (merge (res t) (select-keys r [:v :ld :dec :snan]))
                                        :else (res (if (complex-type? t) (:of t) t)))))
             c/call (let [[f2 & as] args] (emit! (call f2 as f)))

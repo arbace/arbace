@@ -161,6 +161,17 @@ command with each row's `-std`):
   COMPOUND_EXPR (side () + 0.0, 2.5), so the call is made, then folds the call of the constant 2.5 to 2.0 (gimplify_call_expr's
   fold_call_expr); clang calls roundeven, and its link refuses it. ci gave 42 at 59c93b0a5: roundeven-fold built the constant
   alone and dropped the call.
+- v54, v56, v58 and v62, data/885v too, item 378's round (decision 86): build_real_imag_expr's `__imag__` of an integer or
+  real operand is omit_one_operand's 0 whatever the operand, `(x, 0.0)` when x has a side effect, which the condition keeps.
+  ci kept `nowhere` on v54, v56 and v62 and gave 58 on v58 at 63938cd43.
+  - v54, `static double side (void) ... if (__imag__ side ()) return nowhere (); return 53 + calls;`: the call made, 54
+    (clang's link refuses `nowhere`).
+  - v56, `volatile double vd = 2.0; if (__imag__ vd) return nowhere (); return 56;`: the read kept (clang's link refuses
+    `nowhere`).
+  - v58, item 378, `volatile double vd = 2.0; return __builtin_constant_p (__imag__ (vd + 1.0i)) ? 58 : 68;`: `(vd, 1.0)` has a
+    side effect, no constant to fold_builtin_constant_p (TREE_SIDE_EFFECTS), 68 (68 with both).
+  - v62, `struct s { double a; }; ... struct s s = { 2.0 }; if (__imag__ s.a) return nowhere (); return 62;`: the member's read
+    dropped (clang's link refuses `nowhere`).
 - v64 to v71 are the VM's own, item 377's round, gcc's answers owed (.tmp/for-main/885w): the same shape, a builtin's call
   folded over an operand with a side effect, each `return 40 + calls + r;`, the call counted. ci built the checker's constant
   alone at 59c93b0a5 and gave one less on each.
@@ -188,8 +199,8 @@ never followed: it differs from gcc's on twelve of 884's nineteen, on five of qu
 four, on one of item 318's seven, on one of data/885f2's thirteen (w3, `error`), on five of data/885c's six (q06, q01 to q04),
 on two of data/885p's four (x2, c08), on two of data/885q's three (n22, v11), on five of data/885r's twelve (v14, v17,
 v18, n24, n25), on four of data/885s's eight (n28, v24, v25, v26), on five of data/885t's seven (n38, n50, n49, v34, v37),
-on five of data/885u's eight (n67, n69, v44, v45, v47) and on all three of data/885v's rows (n69b, v49b, v63) (doc/c/SPEC.md
-§7.8). v64 to v71 are the VM's own, their gcc and clang columns `-`.
+on five of data/885u's eight (n67, n69, v44, v45, v47) and on six of data/885v's seven rows (n69b, v49b, v54, v56, v62, v63)
+(doc/c/SPEC.md §7.8). v64 to v71 are the VM's own, their gcc and clang columns `-`.
 
 `c.judge-test/link-884-run` (bin/ci judge-test) reads each, links it with musl under its id (arbace.c.runtime/check-unresolved),
 runs it on cirun, and requires ci's column, and gcc's on every row gcc answered.

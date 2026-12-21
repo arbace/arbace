@@ -1100,11 +1100,22 @@ nineteen programs run, and queue 885's beside them; `c.judge-test/link-884-run`)
   (it was refused as an unimplemented builtin where the checker gave the operand no value). `__builtin_constant_p`,
   `__builtin_classify_type`, `__builtin_object_size` and `__atomic_always_lock_free` evaluate no operand, as gcc's. Built on
   these and not yet answered (the VM's probes 885w): `if (__builtin_isnanf (__imag__ (side () + 2.5i)))` still folds and now
-  calls side () (41; 40 before), and `__builtin_choose_expr (1, side (), 0.0)` is built (43; refused before). Built on the
-  omit round and not yet answered (the VM's probes 885v): `__real__ 0` and `__imag__ n` of an int object fold (v52, v53), `__builtin_constant_p (__imag__ d)` is 1
-  (v55), and `case __imag__ n:` is 0 (v60: ci's checker took it at fc5d2c58c and the builder failed); the base's behaviour is
-  kept for `__imag__` of a call's real value or of a volatile object (v54, v56: gcc's `(x, 0)` expected to fold),
-  `__real__ d` (v61) and a member's `__imag__ s.a` (v62). `__builtin_nan ("")`,
+  calls side () (41; 40 before), and `__builtin_choose_expr (1, side (), 0.0)` is built (43; refused before). The omit round's
+  probes are gcc's answers now (data/885v), ci's on each: `__real__ 0` and `__imag__ n` of an int object fold (v52, v53),
+  `__builtin_constant_p (__imag__ d)` is 1 (v55), `case __imag__ n:` is 0 (v60), and `__real__ d` keeps its read (v61).
+  **Item 378's round** (decision 86; 884-run's rows, ci kept `nowhere` or gave 58 at 63938cd43): `__imag__` of an integer or
+  real operand is 0 whatever the operand, `(x, 0.0)`, its side effect kept: `if (__imag__ side ())` folds and calls side ()
+  (v54, 54), `if (__imag__ vd)` of a volatile object folds and reads it (v56, 56), and `if (__imag__ s.a)` folds (v62, 62).
+  The checker gives that 0 to an operand of the shapes these settle (`omit-shape?`: a name, a call, a member of either) whose
+  effect it can tell (`operand-effects`); a dereference, a subscript, an assignment or a comma keeps the base's rule (no value)
+  until gcc answers (the VM's probes 885w). A part, or that 0, of an operand with a side effect is marked `:eff`, which
+  `__builtin_constant_p` takes as no constant (fold_builtin_constant_p's TREE_SIDE_EFFECTS): `__builtin_constant_p (__imag__
+  (vd + 1.0i))` is 0 (v58, 68: item 378); the builder's `const-free?` takes `__imag__` of a scalar whatever its effect, which
+  `part-effects?` builds. Built on these and not yet answered (the VM's probes 885w): `__builtin_constant_p (__imag__ (side ()
+  + 1.0i))` is 0 (1 before), `__builtin_constant_p (__imag__ s.a)` 1 (0 before), `if (__imag__ n ())` of an int call and `if
+  (__imag__ s.a)` of a volatile member fold, the call or read kept, and `case __imag__ n ():` is 0 (the builder failed
+  before). `__builtin_constant_p ((double) __imag__ (vd + 1.0i))` is still 1: a conversion does not carry `:eff` (a finding,
+  recorded). `__builtin_nan ("")`,
   `__builtin_nanf ("")` and `__builtin_nanl ("")` are constants, the quiet NaN the builder builds (fold_builtin_nan folds them at
   -O0; another argument, a payload, is left to run time), and a NaN part is not 0 (real_compare: q01's `(_Complex double)
   __builtin_nan ("")` true). A NaN compares unordered (fold_relational_const): `==` folds 0, `!=` 1, and an ordered
