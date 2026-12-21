@@ -2383,7 +2383,8 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
    mono equal to the unit's `type.layout`;
 4. **run by rust-front's route** with no record, std-linked, overflow checks on (build-run's `:overflow-checks`), panic abort, the
    toolchains stubbed (no call): the status and the standard output (its SHA-256 and size) equal ci's run of the C program, a
-   fault by its class;
+   fault by its class (since queue 887, after-tag 292: a run ended by a signal on both sides judged by its status and its
+   standard output, a runner's fault line on one side alone left out, §15.17 887-D1);
 5. the idiom measured on the Rust forms (§15.6), per program and per corpus;
 6. **the oracle tier**: the gate's step `c2r-rustc` (queue 875; `bin/core-kernel c2r-rustc`, bin/lib/core/c2r-rustc; with
    `bin/gate --oracle` alone): rustc at its pin, 1.99.1, builds every program of c2r-sample's at debug and at -O, overflow
@@ -3301,3 +3302,34 @@ the task's, and each construct has its fixture, refused at the base and equal to
      three): `s.b - 8` of a 40-bit `unsigned long long` field is gcc's N-bit arithmetic (it wraps at 40 bits; ci's builder
      types the operand `_BitInt(40)`, build.ae's promoted), which c2r reads under CR4b's rule (cgo's nbit-uses!) and leaves
      not yet. Printing it needs each N-bit operation's result masked to its width; a round's item of its own.
+
+### 15.17 The K2 line's small items (queue 887; the agent's recommendations, not ruled)
+
+1. **The attributes judge's message and the work path** (after-tag 297; not a decision). c2r_attrs_bad cut the assembler's
+   first line at 160 characters, and that line names the skeleton `$d/skel.s` by its absolute path: under a work directory of
+   about 60 characters the words the attrs-order control expects ("hook changed binding to STB_GLOBAL") were cut away, and the
+   control failed though the refusal was right. The path is dropped before the cut, which also keeps work paths out of the
+   rows; the order control is judged under a directory of 100 characters whatever c2r-controls' own, so it always holds the
+   long path (the cut without the strip fails it).
+2. **887-D1, the run judge and a fault's line** (after-tag 292; 883's finding A). Judge 4 compared ci's fault line ("cirun:
+   fault: call of a non-function at 0x0 in ...", the runner's diagnostic on standard error) with the Rust's, and the Rust's
+   `null_call`, `sdiv`, `srem`, `udiv` and `urem` end by `raise`, which crt ends as an exit of 128 + N with no line: a null call
+   or a division by zero of the same status and output was `differs` (c2r-abort-null.c 139/139 and c2r-abort-sdiv.c 136/136 at
+   883's base). **Built: (a)** the comparison `c2r_same` (bin/lib/core/c2r): cgo_same's, or the same status of a signal's
+   (129 and above), the same standard output (its SHA-256 and size) and a runner's fault line (`cirun: fault: ...`,
+   `ciaot: fault: ...`) on one side alone; such a run is `both-fault` (the user's rule of 2026-12-16: never a pass, never
+   failing), its row's evidence naming ci's line and that one side's line alone was left out. Two fault lines are still
+   compared (the Rust's own faults, a null load in its code, are cirun's as ci's are), and any other line (`cirun: internal`,
+   a Go runtime's fatal error or panic) is never left out. (b) Leave every fault line out once the status is a signal's: it
+   would also pass two faults of the same signal at different places that both print a line, which today's rule still
+   tells apart. (c) Make c2r_rt's stops print ci's words: they would have to name ci's place and trace, which the Rust does
+   not know.
+   **What the rule cannot see:** a Rust that raises the signal at another place than ci's fault, after the same output (a
+   `null_call` where ci faulted on a load, a `sdiv` before or after ci's): its row is both-fault, not differs. What still
+   sees it: nothing compares the place. The standard output before the fault is compared byte for byte; the row is never a
+   pass, and ci's line stays in its evidence; the oracle tier's c2r-rustc compares rustc's runs by status and output alone
+   (it never read the fault line). Fixtures: test/core/kernel/c2r-fault-null.c and c2r-fault-sdiv.c (no `abort` defined),
+   each `differs` at 2add1a163 and both-fault since; control `null-call-sig` (c2r_rt's null_call raising SIGFPE: 136
+   against ci's 139, refused by the run judge); the planted pairs of `c2r_faultline_controls` (one side's line left out at
+   139 and 136, either side; another signal's status, another output, two lines of other words, a panic's line, a status
+   that is no signal's, each still differing).

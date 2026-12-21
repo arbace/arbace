@@ -12,7 +12,8 @@
 # overflow checks on (RF_OVERFLOW_CHECKS=1), every fact the front's own; the lowered C built by ci in one session
 # (arbace.rust.front.ci-batch) and run by cirun (C2R_BUDGET_FACTOR, default 8, times ci's budget: the route has no inlining),
 # against ci's run of the C program's own node program: status, standard output and the fault line (bin/lib/core/cgo's
-# cgo_run and cgo_same: each program run as ci's check runs it, its corpus's way: no argument, an empty standard input). A run
+# cgo_run and cgo_same: each program run as ci's check runs it, its corpus's way: no argument, an empty standard input; a
+# signal's status and the same output with a runner's fault line on one side alone the same, c2r_same, after-tag 292). A run
 # equal to ci's in which the Rust faults (a status of 128 or more, or a fault line) is no pass but both-fault (the user,
 # 2026-12-16: binary-trees with no argument faults in atol on both sides), counted apart from the equal runs, never failing.
 # A run whose status and fault line are ci's and whose standard output is ci's once every printed address is one token
@@ -43,7 +44,8 @@
 # external linkage, each reason pinned by its `c2r-expect:` line), 864's c2r-va-narrow.c, c2r-va-ptr-start.c,
 # c2r-ldouble-int128.c and c2r-complex-idiv.c (round 15: va_arg of the promoted types, va_start and va_copy through a
 # `va_list *`, a long double to a 128-bit integer, a division of complex integers), c2r-builtin-inf.c and c2r-int-ptr-neg.c
-# (two type errors the base's mirror showed: ieee/inf-2, loop-2f and loop-2g)
+# (two type errors the base's mirror showed: ieee/inf-2, loop-2f and loop-2g), 887's c2r-fault-null.c and c2r-fault-sdiv.c
+# (a null call and a division by zero, both-fault: a fault judged by its status, c2r_same, after-tag 292)
 # (by path), then CR4b's sample test/core/kernel/cgo-sample.txt
 # (ids and paths, as cgo-sample takes them). --only LIST: a file of ids or checkout paths instead. A row a program:
 #   ID  S=N V=N of TOTAL (the functions main reaches printed safe, printed as unsafe fn: V and U)  unsafe=U (unsafe blocks in the
@@ -176,6 +178,20 @@ c2r_addr_only() {
   [ "$1" != timeout ] && ! c2r_fault "$1" "" && [ -s "$2.unaddr" ] && [ "$(cat "$2.unaddr")" = "$(cat "$3.unaddr")" ]
 }
 
+# c2r_same RUST CI: the run judge's comparison of two cgo_run lines (queue 887, after-tag 292; SPEC §15.5 judge 4, §15.17
+# 887-D1): cgo_same's (the same status, output and fault line), or the same status of a signal's (128 + N), the same standard
+# output (SHA-256 and size) and a runner's fault line ("cirun: fault: ...", "ciaot: fault: ...") on one side alone: c2r_rt's
+# null_call, sdiv and kin end the Rust by raise, which crt ends as an exit of 128 + N with no line, where ci's run of the C
+# faults with one. Two fault lines are still compared, and any other line (cirun: internal, a Go runtime's fatal error or
+# panic) is never left out. It cannot see a raise at another place than ci's fault, of the same signal after the same output
+c2r_same() {
+  cgo_same "$1" "$2" && return 0
+  local a b
+  [ "$(cut -f1-3 <<< "$1")" = "$(cut -f1-3 <<< "$2")" ] && [ "${1%%$'\t'*}" -ge 129 ] 2>/dev/null || return 1
+  a=$(cut -f4 <<< "$1") b=$(cut -f4 <<< "$2")
+  { [ -z "$a" ] && [[ $b =~ ^ci(aot|run):\ fault:\  ]]; } || { [ -z "$b" ] && [[ $a =~ ^ci(aot|run):\ fault:\  ]]; }
+}
+
 # c2r_run_one CW N: N's Rust program (CW/judge/N/N.nodes) and its C program (CW/N/c.nodes) run as bin/ci check runs a program
 # (cgo_run: no argument, an empty standard input, ID's budget, the Rust's C2R_BUDGET_FACTOR times it); writes
 # CW/judge/N/verdict, N VERDICT DETAIL ST SUM BYTES FAULT CI (equal, both-fault: equal with the Rust run faulting, gap,
@@ -196,9 +212,10 @@ c2r_run_one() {
   ci=$(c2r_run_keep "$id" "$bw/$n/ci.out" "$root/.tmp/ci/cirun" "$cw/$n/c.nodes")
   f=$(cut -f4 <<< "$cr")
   if [ "${cr%%$'\t'*}" = killed ] || [ "${ci%%$'\t'*}" = killed ]; then v=killed d="a run stopped from outside"
-  elif cgo_same "$cr" "$ci"; then
-    # a run where both sides fault is not a pass (the user, 2026-12-16): no verdict, each side's evidence
-    if c2r_fault "${cr%%$'\t'*}" "$f"; then v=both-fault d="both runs fault: rust status ${cr%%$'\t'*}${f:+ $f}; ci status ${ci%%$'\t'*}$(cut -f4 <<< "$ci" | sed 's/^./ &/')"
+  elif c2r_same "$cr" "$ci"; then
+    # a run where both sides fault is not a pass (the user, 2026-12-16): no verdict, each side's evidence (queue 887: and
+    # whether one side's fault line alone was left out, c2r_same)
+    if c2r_fault "${cr%%$'\t'*}" "$f"; then v=both-fault d="both runs fault: rust status ${cr%%$'\t'*}${f:+ $f}; ci status ${ci%%$'\t'*}$(cut -f4 <<< "$ci" | sed 's/^./ &/')$(cgo_same "$cr" "$ci" || echo "; judged by the status and the output, one side's fault line alone")"
     else v=equal d="status ${ci%%$'\t'*}$([ "$gp" = - ] || echo " (the text needs $gp, not reached)")"; fi
   elif cgo_same "$(cut -f1,4 <<< "$cr")" "$(cut -f1,4 <<< "$ci")" && ! c2r_fault "${cr%%$'\t'*}" "$f" &&
        c2r_addr_only "${cr%%$'\t'*}" "$bw/$n/rust.out" "$bw/$n/ci.out"; then
@@ -462,7 +479,7 @@ c2r_judge() {
     run+=("$n")
   done
   if [ ${#run[@]} -gt 0 ]; then
-    export -f c2r_run_one c2r_run_keep c2r_unaddr c2r_addr_only c2r_fault c2r_live_gaps cgo_run cgo_same ci_budget; export root TMPDIR
+    export -f c2r_run_one c2r_run_keep c2r_unaddr c2r_addr_only c2r_fault c2r_live_gaps c2r_same cgo_run cgo_same ci_budget; export root TMPDIR
     printf '%s\n' "${run[@]}" | PATH=$sp xargs -P "${jobs:-${C2R_JOBS:-2}}" -I{} bash -c 'c2r_run_one "$1" "$2"' _ "$cw" {}
     for n in "${run[@]}"; do
       if [ "$(cut -f2 "$bw/$n/verdict" 2>/dev/null)" = killed ] || [ ! -s "$bw/$n/verdict" ]; then echo "$n" >> "$bw/killed.txt"
@@ -498,7 +515,7 @@ run_c2r_sample() {
   t0=$(date +%s)
   cw=$work/c2r; rm -rf "${cw:?}"; mkdir -p "$cw"
   if [ -n "$only" ]; then grep -v '^#' "$only" | grep . > "$cw/all.txt"
-  else { echo test/core/kernel/c2r-rung1.c; echo test/core/kernel/c2r-statics.c; echo test/core/kernel/c2r-pointers.c; echo test/core/kernel/c2r-bitfields.c; echo test/core/kernel/c2r-atomics.c; echo test/core/kernel/c2r-builtins.c; echo test/core/kernel/c2r-compound.c; echo test/core/kernel/c2r-packed.c; echo test/core/kernel/c2r-vectors.c; echo test/core/kernel/c2r-dispatch.c; echo test/core/kernel/c2r-variadic.c; echo test/core/kernel/c2r-sxj.c; echo test/core/kernel/c2r-nested.c; echo test/core/kernel/c2r-nested-reentered.c; for x in global-fp global-table var-name escape libc-name clash; do echo test/core/kernel/c2r-nested-$x.c; done; echo test/core/kernel/c2r-asm.c; echo test/core/kernel/c2r-alloca.c; for x in block-extern table-fn asm-effects names vla va-words int128 func anon tu-array tu-initcall tu-object constant-p asm-shim tu-shim asm-refusals tu-heap ldouble ldouble-refusals complex va-pointer va-refusals vla-refusals classify tu-addr tu-hidden tu-listhead tu-fnptr tu-samename attrs tu-panic tu-shim-obj attrs-sfx attrs-sfx2 tu-attrs-sfx tu-once tu-alias-obj tu-shim-aligned tu-panic-obj abort abort-own abort-def abort-null abort-sdiv abort-obj va-narrow va-ptr-start ldouble-int128 complex-idiv builtin-inf int-ptr-neg; do echo test/core/kernel/c2r-$x.c; done; grep -v '^#' "$root/test/core/kernel/cgo-sample.txt" | grep .; } > "$cw/all.txt"; fi
+  else { echo test/core/kernel/c2r-rung1.c; echo test/core/kernel/c2r-statics.c; echo test/core/kernel/c2r-pointers.c; echo test/core/kernel/c2r-bitfields.c; echo test/core/kernel/c2r-atomics.c; echo test/core/kernel/c2r-builtins.c; echo test/core/kernel/c2r-compound.c; echo test/core/kernel/c2r-packed.c; echo test/core/kernel/c2r-vectors.c; echo test/core/kernel/c2r-dispatch.c; echo test/core/kernel/c2r-variadic.c; echo test/core/kernel/c2r-sxj.c; echo test/core/kernel/c2r-nested.c; echo test/core/kernel/c2r-nested-reentered.c; for x in global-fp global-table var-name escape libc-name clash; do echo test/core/kernel/c2r-nested-$x.c; done; echo test/core/kernel/c2r-asm.c; echo test/core/kernel/c2r-alloca.c; for x in block-extern table-fn asm-effects names vla va-words int128 func anon tu-array tu-initcall tu-object constant-p asm-shim tu-shim asm-refusals tu-heap ldouble ldouble-refusals complex va-pointer va-refusals vla-refusals classify tu-addr tu-hidden tu-listhead tu-fnptr tu-samename attrs tu-panic tu-shim-obj attrs-sfx attrs-sfx2 tu-attrs-sfx tu-once tu-alias-obj tu-shim-aligned tu-panic-obj abort abort-own abort-def abort-null abort-sdiv abort-obj va-narrow va-ptr-start ldouble-int128 complex-idiv builtin-inf int-ptr-neg fault-null fault-sdiv; do echo test/core/kernel/c2r-$x.c; done; grep -v '^#' "$root/test/core/kernel/cgo-sample.txt" | grep .; } > "$cw/all.txt"; fi
   grep '^test/.*\.c$' "$cw/all.txt" > "$cw/paths.txt" || true
   grep -v '^test/.*\.c$' "$cw/all.txt" > "$cw/ids.txt" || true
   : > "$cw/list.tsv"
@@ -637,6 +654,8 @@ run_c2r() {
 #   static-write   a static mut's writes dropped                 the run
 #   call-order     a call's arguments not bound, Rust's order    the run (ci evaluates them right to left)
 #   loop-false     do { } while (0)'s constant false test dropped  the run
+#   null-call-sig  c2r_rt's null_call raising SIGFPE, not SIGSEGV  the run (136 against ci's 139: a fault's status still
+#                  compared when one side's fault line is left out, c2r_same; queue 887)
 #   layout-offset  a layout line's last offset one off           the layout judge (repr(C)'s offsets, rustc's E0080); the
 #                                                                front's E0080 beside it (G8 closed), recorded as evidence
 #   dispatch-state a goto of the dispatch tier (§15.2's D) to a  the run
@@ -789,6 +808,7 @@ c2r_faults=(wrap-plain:run ptr-scale:run post-pre:run struct-ref:run static-writ
             cplx-idiv:run:test/core/kernel/c2r-complex-idiv.c
             cplx-idiv-wrap:run:test/core/kernel/c2r-complex-idiv.c
             cplx-idiv-abs:run:test/core/kernel/c2r-complex-idiv.c
+            null-call-sig:run:test/core/kernel/c2r-fault-null.c
             inf-f32:types:test/core/kernel/c2r-builtin-inf.c
             ptr-neg-lit:types:test/core/kernel/c2r-int-ptr-neg.c)
 c2r_fixture=test/core/kernel/c2r-controls.c
@@ -840,6 +860,28 @@ c2r_address_controls() {
     elif cgo_same "$(cut -f1,4 <<< "$r")" "$(cut -f1,4 <<< "$c")" && c2r_addr_only "${r%%$'\t'*}" "$d/$name.rust" "$d/$name.ci"; then v=address
     else v=differs; fi
     if [ "$v" = "$want" ]; then echo "   ok   control address $name: $v"; else echo "   FAIL control address $name: $v, not $want"; fi
+  done
+}
+
+# c2r_faultline_controls CC: the run judge's comparison (c2r_same) on planted pairs of runs, CC's scratch (queue 887, after-tag
+# 292): a runner's fault line on one side alone left out at a signal's status with the same output (null, sdiv, either side);
+# another signal's status, another output, two fault lines of other words, a line no runner's fault line (a Go panic's) and
+# a status no signal's, each still differing
+c2r_faultline_controls() {
+  local d=$1/faultline p name want rs cs r c v l='cirun: fault: call of a non-function at 0x0 in main <a.c:9>'
+  mkdir -p "$d"
+  for p in "null|same|printf 'before\\n'; exit 139|printf 'before\\n'; echo '$l' >&2; exit 139" \
+           "sdiv|same|printf '8\\n'; exit 136|printf '8\\n'; echo 'ciaot: fault: integer division by zero at 0x0 in main' >&2; exit 136" \
+           "rust-line|same|echo '$l' >&2; exit 139|exit 139" \
+           "status|differs|printf 'before\\n'; exit 136|printf 'before\\n'; echo '$l' >&2; exit 139" \
+           "output|differs|printf 'after\\n'; exit 139|printf 'before\\n'; echo '$l' >&2; exit 139" \
+           "lines|differs|echo 'cirun: fault: segmentation fault at 0x8 in f <a.c:3>' >&2; exit 139|echo '$l' >&2; exit 139" \
+           "panic|differs|exit 139|echo 'panic: runtime error: index out of range' >&2; exit 139" \
+           "exit|differs|exit 1|echo '$l' >&2; exit 1"; do
+    IFS='|' read -r name want rs cs <<< "$p"
+    r=$(cgo_run control/faultline bash -c "$rs"); c=$(cgo_run control/faultline bash -c "$cs")
+    if c2r_same "$r" "$c"; then v=same; else v=differs; fi
+    if [ "$v" = "$want" ]; then echo "   ok   control faultline $name: $v"; else echo "   FAIL control faultline $name: $v, not $want ($(tr '\t' ' ' <<< "$r" | cut -c1-100); $(tr '\t' ' ' <<< "$c" | cut -c1-100))"; fi
   done
 }
 
@@ -1038,6 +1080,7 @@ run_c2r_controls() {
     else echo "   FAIL control fault $f: refused by the ${r%% *} judge, not by the $want judge it names (${r#* })"; bad=$((bad + 1)); fi
   done | tee "$cc/controls.txt"
   c2r_address_controls "$cc" | tee -a "$cc/controls.txt"
+  c2r_faultline_controls "$cc" | tee -a "$cc/controls.txt"
   c2r_link_controls "$cc" | tee -a "$cc/controls.txt"
   c2r_attrs_controls "$cc" | tee -a "$cc/controls.txt"
   c2r_handler_controls "$cc" | tee -a "$cc/controls.txt"
@@ -1046,6 +1089,6 @@ run_c2r_controls() {
   "$root/test/core/kernel/c2r-rustc-test.bash" "$cc/rustc" | tee -a "$cc/controls.txt"; [ "${PIPESTATUS[0]}" = 0 ] || echo "   FAIL control rustc: the test returned 1" | tee -a "$cc/controls.txt"
   c2r_types_controls "$cc" | tee -a "$cc/controls.txt"; [ "${PIPESTATUS[0]}" = 0 ] || echo "   FAIL control types: the controls returned 1" | tee -a "$cc/controls.txt"
   bad=$(grep -c '^   FAIL' "$cc/controls.txt")
-  echo "core.kernel c2r-controls: ${#c2r_faults[@]} faults (the raiser's, rust-front's rf-*, and is-* fixtures as they are) and their base (${c2r_fixture##*/}), the address rule's $(grep -c '^   [a-zA-Z]* *control address ' "$cc/controls.txt") planted pairs, the link judge's $(grep -c '^   [a-zA-Z]* *control link' "$cc/controls.txt"), the attributes judge's $(grep -c '^   [a-zA-Z]* *control attrs' "$cc/controls.txt") planted modules, the judges after the run $(grep -c '^   [a-zA-Z]* *control handler' "$cc/controls.txt") planted runs, the unsafety check's $(grep -c '^   [a-zA-Z]* *control unsafety ' "$cc/controls.txt") probes, the types check's $(grep -c '^   [a-zA-Z]* *control types ' "$cc/controls.txt"), c2r-rustc's $(grep -c '^   [a-zA-Z]* *control rustc ' "$cc/controls.txt") cases; $bad not refused by their judge or failing; $(( $(date +%s) - t0 )) s"
+  echo "core.kernel c2r-controls: ${#c2r_faults[@]} faults (the raiser's, rust-front's rf-*, and is-* fixtures as they are) and their base (${c2r_fixture##*/}), the address rule's $(grep -c '^   [a-zA-Z]* *control address ' "$cc/controls.txt") planted pairs, the fault-line rule's $(grep -c '^   [a-zA-Z]* *control faultline ' "$cc/controls.txt"), the link judge's $(grep -c '^   [a-zA-Z]* *control link' "$cc/controls.txt"), the attributes judge's $(grep -c '^   [a-zA-Z]* *control attrs' "$cc/controls.txt") planted modules, the judges after the run $(grep -c '^   [a-zA-Z]* *control handler' "$cc/controls.txt") planted runs, the unsafety check's $(grep -c '^   [a-zA-Z]* *control unsafety ' "$cc/controls.txt") probes, the types check's $(grep -c '^   [a-zA-Z]* *control types ' "$cc/controls.txt"), c2r-rustc's $(grep -c '^   [a-zA-Z]* *control rustc ' "$cc/controls.txt") cases; $bad not refused by their judge or failing; $(( $(date +%s) - t0 )) s"
   [ "$bad" = 0 ]
 }
