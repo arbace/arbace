@@ -133,6 +133,16 @@ command with each row's `-std`):
     (clang's link refuses `nowhere`).
   - v37, `double d = 2.0; ... if (__imag__ (d + 1.0i) > 0.0) return 37; return nowhere ();`: fold's IMAGPART_EXPR of the
     COMPLEX_EXPR (d + 0.0, 1.0) is 1.0, the real part's read dropped (clang's link refuses `nowhere`).
+- n67, n69 and n71, data/885u (the VM's probes, main's answers data/885u/answers-amd64.txt, 2026-12-21 18:12 UTC, the same
+  command at gnu23), the omit round (decision 86): `(x && 0) == 0` folds whatever x, as n49's object did. c_fully_fold's
+  `x && 0` is fold's omit_one_operand, `(x, 0)` when x has a side effect, and fold_binary takes `(x, 0) == 0` as `(x, 0 == 0)`:
+  the condition is 1 and x is still evaluated. ci kept `nowhere` on the three at fc5d2c58c.
+  - n67, `volatile int n; ... if ((n && 0) == 0) return 167; return nowhere ();`: the volatile read kept (clang's link refuses
+    `nowhere`).
+  - n69, `if ((side () && 0) == 0) return 169; return nowhere ();`: the call kept (clang's link refuses `nowhere`). n69b is the
+    VM's own, gcc's answer owed: n69 with `side ()` counting its calls, `return 168 + calls;`, 169, the call made.
+  - n71, `if ((__builtin_nan ("") < 1.0 && 0) == 0) return 171; return nowhere ();`: the comparison has no side effect and is
+    dropped (171 with both).
 - v24 to v27, data/885s too, item 368 and item 351's complex round (decision 86): gcc judges a complex condition part by part
   whatever reads its parts, and clang's link refuses `nowhere` on v24 to v26.
   - v24, `double d = 2.0; ... if (d + 1.0i) return 24;`: the real part `d + 0.0` is read from an object, no constant, and the
@@ -147,8 +157,8 @@ printed, the command's grep -m1), `error` (the compiler's error; ci's checker re
 never followed: it differs from gcc's on twelve of 884's nineteen, on five of queue 885's twenty, on one of queue 891's
 four, on one of item 318's seven, on one of data/885f2's thirteen (w3, `error`), on five of data/885c's six (q06, q01 to q04),
 on two of data/885p's four (x2, c08), on two of data/885q's three (n22, v11), on five of data/885r's twelve (v14, v17,
-v18, n24, n25), on four of data/885s's eight (n28, v24, v25, v26) and on five of data/885t's seven (n38, n50, n49, v34, v37)
-(doc/c/SPEC.md §7.8).
+v18, n24, n25), on four of data/885s's eight (n28, v24, v25, v26), on five of data/885t's seven (n38, n50, n49, v34, v37)
+and on two of data/885u's three (n67, n69) (doc/c/SPEC.md §7.8). n69b is the VM's own, its gcc and clang columns `-`.
 
 `c.judge-test/link-884-run` (bin/ci judge-test) reads each, links it with musl under its id (arbace.c.runtime/check-unresolved),
 runs it on cirun, and requires ci's column, and gcc's on every row gcc answered.

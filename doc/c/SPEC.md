@@ -1094,10 +1094,16 @@ nineteen programs run, and queue 885's beside them; `c.judge-test/link-884-run`)
   (fold's TRUTH_ANDIF_EXPR and TRUTH_ORIF_EXPR drop the constant that does not decide), so that `(x && 1) != 0` folds (n47,
   147; ci kept `nowhere` at 4fc26ea86). `x == 0` and `x != 0` of an object's `n && 0` fold (n49, 149: c_fully_fold's `n &&
   0` is 0, omit_one_operand dropping the read; `andor-const`, for operands that are numbers or objects neither volatile nor
-  atomic). Built on these and not yet answered (the VM's probes 885u): `(1 && x) != 0` (n62), `(x || 0) != 0` (n63), `!((x
-  && 1) == 0)` (n64), `(x && 1) == 1` (n65), `(n || 1) == 0` (n68) and `(n && 0) != 0` (n70) fold; the base's reading is
-  kept for `(x && y) != 0` of an object y (n66), a volatile object's `(n && 0) == 0` (n67: gcc keeps the read,
-  omit_one_operand's COMPOUND_EXPR), a call's (n69) and `(x && 0) == 0` (n71). An object's value is not folded (n27). An object's ordered comparison
+  atomic). gcc 15.2's answers data/885u: `(1 && x) != 0` (n62), `(x || 0) != 0` (n63), `!((x && 1) == 0)` (n64), `(x && 1)
+  == 1` (n65), `(n || 1) == 0` (n68) and `(n && 0) != 0` (n70) fold, as ci's, and `(x && y) != 0` of an object y (n66) does
+  not. **The omit round** (decision 86): `(x && 0) == 0` folds whatever x, a volatile object's read (n67, 167), a call (n69,
+  169) or a NaN comparison (n71, 171), where ci kept `nowhere` at fc5d2c58c: c_fully_fold's `x && 0` is omit_one_operand's
+  `(x, 0)` when x has a side effect (0 when it has none), and fold_binary takes `(x, 0) == 0` as `(x, 1)`. `andor-const` takes
+  an integer constant that decides `a && b` or `a || b` (0 of `&&`, not 0 of `||`, either side, no side effect of its own)
+  whatever the other operand, and cleaf keeps a condition with a side effect live, the read or call made (884-run's n69b,
+  the VM's own: 169, the call counted). Built on these and not yet answered (the VM's probes 885v): `||` with 1 (`(vn || 1)
+  == 0`, `(side () || 1) != 0`, `(x || 1) == 0`), the constant on the left (`(0 && vn) == 0`), `!= 0` (`(side () && 0) !=
+  0`), an assignment or a comma as x, `&ug` (a reference dropped), `?:` and `while`. An object's value is not folded (n27). An object's ordered comparison
   with a NaN is folded by neither compiler (data/885q's n20, as ci's: 884-run's n20). Folded by gcc and not yet by ci,
   follow-ups owed (data/885q): an object's `==` with a NaN (n21: match.pd's comparison with a NaN constant takes `==` and `!=`
   under trapping math), a
