@@ -2,7 +2,8 @@
 # repr/mlir's read and lexical levels' judge (test/mlir/read_judge.ae, bin/repr-mlir roundtrip and check) held to queue 871's
 # rules (test/judges/lib.bash): rule 2, every planned section has its row (the --only list's, the run's list); rule 3, a
 # recorded non-pass keeps its class. Rule 1 does not apply: check-section compares in one process the source section with
-# its print and reread (no side another step wrote; an empty section is an empty program). JUDGES_BASE=REV: REV's judge.
+# its print and reread (no side another step wrote; an empty section is an empty program). JUDGES_BASE=REV: REV's judge
+# and bytecode.ae (a REV's judge is given the plan when its signature takes one).
 here=$(cd "$(dirname "$0")/../.." && pwd)
 . "$here/test/judges/lib.bash"
 judge_file=$(base_file test/mlir/read_judge.ae)
@@ -23,7 +24,7 @@ printf 'IR/a.mlir#0\nIR/b.mlir#0\nIR/c.mlir#0\n' > "$d/only.txt"
 printf 'IR/a.mlir#0\tIR/a.mlir\nIR/b.mlir#0\tIR/b.mlir\nIR/c.mlir#0\tIR/c.mlir\nIR/d.mlir#0\tIR/d.mlir\n' > "$d/plan.tsv"
 run() { # ROWS ONLY [PLAN]: the judge's exit status (the base's takes no plan: it cannot see one)
   local plan=""
-  [ -n "${3:-}" ] && [ -z "${JUDGES_BASE:-}" ] && plan=" \"$3\""
+  [ -n "${3:-}" ] && grep -q '^(defn main \[.* & \[plan\]\]' "$judge_file" && plan=" \"$3\""
   ae -e "(do (load-file \"$judge_file\") nil)" \
      -e "(mlir.read-judge/main \"t\" \"roundtrip\" \"$d/results.edn\" \"$1\" \"$d/classes.edn\" \"\" \"$2\"$plan)" > "$d/out" 2>&1
   echo $?
@@ -38,9 +39,23 @@ judge "control: the run as recorded passes" "$([ "$(run "$d/whole.tsv" "$d/only.
 judges_overlay arbace/repr/mlir/bytecode.ae
 echo '[["mlirbc/a.mlirbc" :pass ""] ["mlirbc/b.mlirbc" :pass ""] ["text/samples/x#0" :pass ""]]' > "$d/bc-results.edn"; echo '[]' > "$d/bc-classes.edn"
 bcj() { # ROWS: the count of the judge's failures, the run planned the kind mlirbc/
-  local plan=' ["mlirbc/"]'; [ -n "${JUDGES_BASE:-}" ] && plan=''
+  local plan=' ["mlirbc/"]'; grep -q 'classes-path & \[kinds\]\]' "$scratch/base/arbace/repr/mlir/bytecode.ae" 2> /dev/null || [ -z "${JUDGES_BASE:-}" ] || plan=''
   ae -e "(require 'arbace.repr.mlir.bytecode) (prn (count (arbace.repr.mlir.bytecode/judge $1 \"$d/bc-results.edn\" \"$d/bc-classes.edn\"$plan)))" 2>&1 | tail -1
 }
 judge "rule 2: the bytecode level's whole run of mlirbc/ has no row of the recorded mlirbc/b.mlirbc" "$([ "$(bcj '[["mlirbc/a.mlirbc" :pass ""]]')" != 0 ]; echo $?)"
 judge "control: the bytecode level's run as recorded (the other kinds' rows kept)" "$([ "$(bcj '[["mlirbc/a.mlirbc" :pass ""] ["mlirbc/b.mlirbc" :pass ""]]')" = 0 ]; echo $?)"
+# the bytecode level's text verb under --only (the review of 871, F3): the run's plan is its own corpus's rows that the
+# pattern finds; an unanchored pattern finds another corpus's row too, which the run neither planned nor may rewrite
+printf '[["text/other/read-samples.mlir#0" :pass ""]\n ["text/samples/oracle-samples.mlir#0" :pass ""]\n ["text/samples/read-samples.mlir#0" :pass ""]]\n' > "$d/tx-results.edn"
+echo '[]' > "$d/tx-controls.edn"
+txj() { # RESULTS [OPTION...]: the text verb's exit status over samples, --only 'read-samples.mlir#0$' (unanchored)
+  ARBACE_ROOT=$here ae -m arbace.repr.mlir.bytecode text samples --only 'read-samples.mlir#0$' --results "$1" \
+    --classes "$d/bc-classes.edn" --controls "$d/tx-controls.edn" --threads 1 "${@:2}" > "$d/tx-out" 2>&1
+  echo $?
+}
+judge "rule 2: text samples, an unanchored --only fails no other corpus's recorded row" "$([ "$(txj "$d/tx-results.edn")" = 0 ]; echo $?)"
+cp "$d/tx-results.edn" "$d/tx-record.edn"
+judge "rule 2: text samples --record, an unanchored --only keeps the other rows of the record" "$([ "$(txj "$d/tx-record.edn" --record)" = 0 ] && grep -q '"text/other/read-samples.mlir#0"' "$d/tx-record.edn" && grep -q '"text/samples/oracle-samples.mlir#0"' "$d/tx-record.edn" && grep -q '"text/samples/read-samples.mlir#0"' "$d/tx-record.edn"; echo $?)"
+printf '[["text/samples/read-samples.mlir#0" :pass ""]\n ["text/samples/zz-read-samples.mlir#0" :pass ""]]\n' > "$d/tx-lost.edn"
+judge "rule 2: text samples, an unanchored --only holds its own corpus's recorded row the run lacks" "$([ "$(txj "$d/tx-lost.edn")" != 0 ]; echo $?)"
 judges_end
