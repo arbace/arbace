@@ -521,9 +521,9 @@ a statement, then an `extern int x (void);` (k69, "different kind"; ok before); 
   "declaration of 'a' with no linkage follows extern declaration".
 - k64 (`int a;`, then `extern int a; static int a;` in a function, line 2): a static object after a block's extern of an object
   the file defines is "redeclaration of 'a' with no linkage", as k60's.
-Built on the same reading and not yet answered (the VM's probes 885b chk/): `extern int a; static int a;` in a block with no
-file-scope declaration "follows extern declaration" (b6), and so `extern int a; int a;` in a function before the file's `int
-a;` (b7). A block's function declaration with no storage class is not compared with the file's function of its name for
+Built on the same reading and answered since (gcc 15.2, data/885b chk/, asm-names' rows): `extern int a; static int a;` in a
+block with no file-scope declaration "follows extern declaration" (b6), and so `extern int a; int a;` in a function before the
+file's `int a;` (b7). A block's function declaration with no storage class is not compared with the file's function of its name for
 conflicting types (the base's reading).
 
 ### 5.5 Enumerated types

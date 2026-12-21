@@ -103,3 +103,7 @@ with no file-scope declaration (k63, line 1) or after a file-scope `extern int a
 linkage follows extern declaration"; and `int a;`, then `extern int a; static int a;` in a function, is "redeclaration of 'a'
 with no linkage" (k64, line 2), as k60 is. ci took the four until then. k62, k66, k67 and k69 (refused) and k68 (ok), which ci
 built at the last round before gcc answered, are gcc's answers too.
+
+Item 384's probes: data/885b chk/'s b6 and b7, byte for byte, with main's gcc 15.2 answers (2026-12-21 22:33 UTC, line 1 each):
+`extern int a; static int a;` in a block with no file-scope a (b6), and `extern int a; int a;` in main before the file's `int a;`
+(b7), are "declaration of 'a' with no linkage follows extern declaration": no definition merged with the block's extern yet.
