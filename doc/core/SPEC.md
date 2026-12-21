@@ -2076,6 +2076,17 @@ no hoisting into statements as Go needs.
   not be needed there, but every program c2r prints today is hosted (a TU with its harness), and the rule refuses in every
   shape. Fixtures: c2r-abort-def.c, c2r-abort-null.c, c2r-abort-sdiv.c and c2r-abort-obj.c (an object), each refused with its
   reason pinned (`c2r-expect:`); control `abort-reserved` (the rule off: c2r-abort-def.c refused by the run judge).
+- **A program defining `raise`, `malloc` or `free` (queue 887, after-tag 294, 883's finding C; the agent's recommendation,
+  not ruled; it extends the rule above, 883's (b), and falls with it).** c2r_rt calls `raise` (`null_call`, `sdiv`, `srem`,
+  `udiv`, `urem`) and `malloc` and `free` (alloca's and a VLA's blocks) by their symbols as it calls `abort`, so in the TU shape
+  a definition of the program's is reached: a TU's `raise` returning 0 has `null_call` abort (134) where ci's run faults (139);
+  a TU's `malloc` gives c2r_rt's alloca its block (its count 1, ci's 0), which musl's `free` then meets at the release (139 in
+  musl's get_meta, where ci's run exits 0); a TU's `free` is called by alloca's release (its count 1, ci's 0) (the runs of
+  2add1a163's raiser, queue 887). Refused likewise, by name
+  (`reserved-lib`, class `c2r-reserved`), a function's or an object's, in every shape. A census of the same corpora as 883's
+  found no such definition (§15.17). Fixtures: c2r-reserved-raise.c, c2r-reserved-malloc.c and c2r-reserved-free.c (each with
+  its .main.c), each refused with its reason pinned; control `lib-reserved` (the rule off: c2r-reserved-raise.c refused by the
+  run judge).
 
 ### 15.4 The runtime and the memory
 
@@ -3333,3 +3344,19 @@ the task's, and each construct has its fixture, refused at the base and equal to
    against ci's 139, refused by the run judge); the planted pairs of `c2r_faultline_controls` (one side's line left out at
    139 and 136, either side; another signal's status, another output, two lines of other words, a panic's line, a status
    that is no signal's, each still differing).
+3. **887-D2, raise, malloc and free defined by the program** (after-tag 294; 883's finding C). It extends 883's reserved rule
+   (§15.3, (b) of 875's review), which the user has not ruled: if the user rules (a) for `abort`, this item goes with it.
+   **The census first** (queue 883's census.py extended to the four names, .tmp/887/census.py on the VM): the 15 run corpora
+   of `c2r_all` (ccorpus2 v1.6.0's trees, gcc 15.2's gcc.dg and c-c++-common whole, test/c/run) and test/core/kernel, then the
+   whole of ccorpus2 v1.6.0's assets and the checkout's test/. No program of any run corpus defines `raise`, `malloc` or
+   `free` with external linkage, as a function or an object. gcc 15.2's gcc.dg holds five definitions, none in any corpus of
+   test/c/corpora.edn: `malloc` in Winfinite-recursion.c and Winfinite-recursion-2.c (dg-do compile), in
+   tree-prof/indir-call-prof-malloc.c and tree-prof/pr97461.c (profile tests), `free` in tree-prof/pr97461.c and
+   torture/pr59330.c (dg-do run). The "object" rows the scan prints are `__attribute__((malloc))` and
+   `__attribute__((malloc (free)))` uses, no object of the name. **Built: (a)** refuse them by name (`reserved-lib` in
+   arbace/kernel/c2r.ae, class `c2r-reserved`, C2R_FAULT `lib-reserved`). (b) Reach libc's own: musl exports `raise`,
+   `malloc` and `free` under no other name (`__libc_malloc` is internal to musl's build, not in its ABI), so c2r_rt would need
+   a syscall-level raise (tkill of SIGSEGV with the handler reset, as musl's abort does for SIGABRT) and an allocator of its
+   own, and the C would still give the program's definition every other call (musl's own `free` in fclose). (c) Print a
+   program's external `raise`, `malloc` and `free` under a Rust symbol in the TU shape: the harness, C, would then not reach
+   them, as C's link does.

@@ -3854,6 +3854,22 @@
       (cond (some #(and (= "abort" (:name %)) (= :x (:linkage %))) all-fns) (why "a function")
             (some #(= :x (get-in (attrs %) [:c.sub [1] :linkage])) (get vars "abort")) (why "an object")))))
 
+(defn- reserved-lib
+  "Queue 887 (after-tag 294, 883's finding C; SPEC §15.3): raise, malloc and free a program defines with external linkage,
+  each its name and why it is refused by name (c2r-reserved), as reserved-abort refuses abort. c2r_rt calls raise (null_call,
+  sdiv and its kin) and malloc and free (alloca's and a VLA's blocks) by their symbols, and the TU shape prints an external
+  definition under its symbol (#[unsafe(no_mangle)]), so they reach the program's: a raise returning 0 has null_call abort
+  (134) where ci's run faults (139), a malloc or a free of the program's meets musl's other half. Reserved identifiers of the
+  library (C17 7.1.3) in a hosted program. ALL-FNS the unit's definitions, VARS its file-scope objects. C2R_FAULT
+  lib-reserved: none (c2r-controls: c2r-reserved-raise.c then refused by the run judge)."
+  [all-fns vars]
+  (when-not (fault? "lib-reserved")
+    (for [nm ["raise" "malloc" "free"]
+          :let [k (cond (some #(and (= nm (:name %)) (= :x (:linkage %))) all-fns) "a function"
+                        (some #(= :x (get-in (attrs %) [:c.sub [1] :linkage])) (get vars nm)) "an object")]
+          :when k]
+      [nm (str nm " defined, " k " of external linkage (C17 7.1.3: reserved, undefined): c2r_rt calls " nm " by its symbol")])))
+
 (defn- anon-names
   "K3-S3 (K3-D7 (a)): a record whose anonymous members (C11 6.7.2.1 p13: a struct or union member of no name, its members the
   containing record's) are named `__anon_N` in order (N past any name a member of the record has, its anonymous members'
@@ -4827,6 +4843,8 @@
             why (if (map? asm-lines) (assoc why "(attributes)" [(or (:asm-class asm-lines) "S, not yet") (:asm-why asm-lines)]) why)
             ;; queue 883: a program defining abort with external linkage, refused by name (reserved-abort)
             why (if-let [w (reserved-abort all-fns vars)] (assoc why "(abort)" ["c2r-reserved" w]) why)
+            ;; queue 887: raise, malloc and free likewise (reserved-lib)
+            why (into why (for [[nm w] (reserved-lib all-fns vars)] [(str "(" nm ")") ["c2r-reserved" w]]))
             ok (and (seq fns) (empty? why) (or shape (some #(= "main" (:name %)) fns)))
             ;; K3-S5 (queue 831): a crate root of the TU shape whose units name the kernel's panic() (defined, the hosted
             ;; harness's stand-in, or declared): the panic handler calls it, the demo's (KDS §6.1); else musl's abort
