@@ -2621,6 +2621,42 @@
       (is (= [[2]] (keep :unreached (:fcands fr))))
       (is (= [:pass ""] (take 2 ((requiring-resolve 'arbace.kernel.llvm/fragment-judge) fr "e01.c")))))))
 
+(deftest link-869-left
+  ;; queue 884 (after-tags 252, 253 and 273; decision 86): C's link leaves undefined what gcc 15.2 -O0's object does, and only that,
+  ;; gcc's runs of 869's nine programs (test/c/judge/869-left/README.md); the programs gcc links link and run with their status
+  (when-not (System/getenv "CIRUN") (sh-status {} "bin/ci" "cirun-build" "--ensure"))
+  (let [h (host/load-host "c/target")
+        dir "test/c/judge/869-left"
+        w (str (System/getProperty "user.dir") "/.tmp/ci-judge-test-869-left")
+        rows (for [l (rest (str/split-lines (slurp (str dir "/answers.tsv"))))] (str/split l #"\t"))
+        names #{"nowhere" "roundeven"}
+        undefined (fn [u] (let [fr ((resolve 'arbace.c.build/unit-fragment) u)
+                                defs (set (map :k (:fcands fr)))]
+                            (filterv names ((resolve 'arbace.c.build/unresolved-fns) ((resolve 'arbace.c.build/kept-refs) fr)
+                                            #(contains? defs %) #{}))))
+        run (fn [u nm] (let [r (run/nodes [u])]
+                         (if (not= :ok (:status r)) [(:status r) (:message r)]
+                             (do (put-files w {(str nm ".nodes") (:text r)})
+                                 (sh-status {} (or (System/getenv "CIRUN") ".tmp/ci/cirun") (str w "/" nm ".nodes"))))))
+        unit (fn [d f] (let [u (run/read-unit h ["-std=gnu23" "-w"] d f)] (is (= :ok (:status u)) (str f ": " (:message u))) u))]
+    (is (= (set (map first rows))
+           (set (for [^java.io.File f (.listFiles (java.io.File. dir)) :let [n (.getName f)] :when (str/ends-with? n ".c")] (subs n 0 (- (count n) 2))))))
+    (doseq [[p nm link st] rows
+            :let [u (unit dir (str p ".c"))]]
+      (is (= (if (= "-" nm) [] [nm]) (undefined u)) (str p ": gcc -O0's object refers to " nm))
+      (when (= "links" link)
+        (is (= (Long/parseLong st) (run u p)) (str p ": linked and run"))))
+    ;; beside gcc's runs, the same rules' other shapes, read from gcc's source (the branch's .tmp/for-main/884/ asks gcc for each):
+    ;; [names text] or [names text status]
+    (doseq [[want text st]
+            [;; a252: an operand of an asm with an output (lowered) counts too; a dead asm's does not
+             [["nowhere"] "static inline void u (void) { nowhere (); } int main (void) { int x; __asm__ (\"\" : \"=r\" (x) : \"i\" (u)); return 0; }"]
+             [[] "static inline void u (void) { nowhere (); } int main (void) { if (0) __asm__ (\"\" :: \"i\" (u)); return 0; }"]]]
+      (put-files w {"v.c" (str "void nowhere (void);\n" text "\n")})
+      (let [u (unit w "v.c")]
+        (is (= want (undefined u)) text)
+        (when st (is (= st (run u "v")) text))))))
+
 (deftest extern-cleanup
   ;; queue 880 (item 272): a block's extern declaration with cleanup runs the handler unless a definition of the object, a
   ;; tentative one included, precedes it (gcc 15.2's statuses, test/c/judge/extern-cleanup/README.md; clang's differ)
