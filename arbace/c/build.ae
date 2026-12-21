@@ -3784,35 +3784,51 @@
 
 (def ^:dynamic *cfv-jump*
   "Item 363 (decision 86, gcc 15.2's answers data/885r: n25 keeps nowhere, n26 folds, 126; data/885s: n28 keeps nowhere, n29
-  129, n30 130, n31 131): whether cfold may read a comparison's :cfv here (an ordered comparison with a NaN constant, which gcc
-  folds only at the jump that tests it, item 353's c10 rule): true at an even count of inversions between the jump and the
-  comparison, false at an odd one. An inversion is `!` and `x == 0` of a comparison's chain (zero-test); the condition itself,
-  an operand of && or || (each its own jump: gimplify's shortcut_cond_r; n26's `x && 1`), the predicate of ?: (n23), a comma's
-  last operand, `x != 0` of a chain and __builtin_expect's first operand (n31) keep the count. `!x` and `x == 0` (n25, n28:
-  invert_tree_comparison refuses an ordered comparison under trapping math, so the jump tests a temporary) do not fold; `!!x`
-  and `x != 0` (n30, n29: fold_truth_not_expr's `!!x` is x, fold's `x != 0` of a truth value x) and `!(x == 0)` do."
+  129, n30 130, n31 131; data/885t: n38 and n50 keep nowhere, n44 144): whether cfold may read a comparison's :cfv here (an
+  ordered comparison with a NaN constant, which gcc folds only at the jump that tests it, item 353's c10 rule): true at an even
+  count of inversions between the jump and the comparison's chain (cfv-chain), false at an odd one. `!` outside a chain flips
+  it; the condition itself, an operand of && or || (each its own jump: gimplify's shortcut_cond_r; n26's `x && 1`), the
+  predicate of ?: (n23) and a comma's last operand keep it. A chain folds where it is not inverted at an even count, or
+  inverted at an odd one."
   true)
 
-(defn- zero-test
-  "Item 363's parity (decision 86, gcc 15.2's answers data/885s n28 and n29): [inverts? x] when c is `x == 0` (an inversion) or
-  `x != 0` (none), either operand order, the 0 an integer constant; else nil."
+(defn- cfv-link
+  "Item 363's parity (decision 86, gcc 15.2's answers data/885s and data/885t): [kind x] when c is a link of a NaN comparison's
+  chain over x: :not (`!x`), :eq0 (`x == 0`), :ne0 (`x != 0`) and :eq1 (`x == 1`), either operand order, the 0 or 1 an integer
+  constant, and :keep (__builtin_expect's first operand); else nil (`x != 1` among them: a fresh comparison, as before)."
   [c]
-  (when (and (seq? c) ('#{== !=} (first c)) (= 3 (count c)))
-    (let [[h a b] c z? #(and (= 0 (int-value %)) (const-free? %))]
-      (cond (z? b) [(= '== h) a]
-            (z? a) [(= '== h) b]
+  (when (seq? c)
+    (let [[h a b] c]
+      (cond (= 'not h) (when (= 2 (count c)) [:not a])
+            (and ('#{== !=} h) (= 3 (count c)))
+            (let [k #(when (const-free? %) (#{0 1} (int-value %)))
+                  [n x] (cond (k b) [(k b) a] (k a) [(k a) b] :else nil)]
+              (when x (cond (= 0 n) [(if (= '== h) :eq0 :ne0) x] (= '== h) [:eq1 x] :else nil)))
+            (#{"__builtin_expect" "__builtin_expect_with_probability"} (head-name h)) [:keep a]
             :else nil))))
 
-(defn- cfv-chain?
-  "Whether x reaches an ordered comparison with a NaN constant (its :cfv) through `!`, `== 0`, `!= 0` and __builtin_expect's
-  first operand alone (item 363's parity): only there are `== 0` and `!= 0` read as inversions, not as fresh comparisons."
+(defn- cfv-chain
+  "Item 363's parity (decision 86, gcc 15.2's answers data/885s n28 to n31 and data/885t n38 to n50): [inverted? value] when x
+  reaches an ordered comparison with a NaN constant (its :cfv, the comparison const-free?) through cfv-link's links alone, else
+  nil. value: x's (the comparison's :cfv through the links). inverted?: `!` flips it, `!= 0` and __builtin_expect keep it, and
+  `== 0` and `== 1` take only an operand not inverted, `== 0` inverting it and `== 1` keeping it: `x == 0` (n28) and `!x` (n25)
+  are inverted and gcc does not fold them, while `!(x == 0)` (n39), `!!x` (n30), `x != 0` (n29) and `x == 1` (n44) are not and
+  gcc folds them. `== 0` of an inverted operand is no link (n38 `(x == 0) == 0` and n50 `!x == 0`, which gcc does not fold):
+  there, as for `== 1` of an inverted operand and for `!= 1` (n45, not folded either), the base's reading stays, a fresh
+  comparison, no answer saying what an operator over it does (probes 885u). Only in a chain are `== 0`, `!= 0` and `== 1` read
+  as links."
   [x]
-  (boolean
-   (and (seq? x)
-        (or (some? (:cfv (ex-res x)))
-            (and (= 'not (first x)) (cfv-chain? (second x)))
-            (when-let [[_ a] (zero-test x)] (cfv-chain? a))
-            (and (#{"__builtin_expect" "__builtin_expect_with_probability"} (head-name (first x))) (cfv-chain? (second x)))))))
+  (when (seq? x)
+    (let [cv (:cfv (ex-res x))]
+      (if (some? cv)
+        (when (const-free? x) [false (boolean (nonzero cv))])
+        (when-let [[k a] (cfv-link x)]
+          (when-let [[inv v] (cfv-chain a)]
+            (case k
+              :not [(not inv) (not v)]
+              :eq0 (when-not inv [true (not v)])
+              :eq1 (when-not inv [false v])
+              (:ne0 :keep) [inv v])))))))
 
 (defn- fold-andor
   "&& (h and) or || (h or) of the operands xs folded: false or true, nil when not known. A constant operand that decides it
@@ -3849,7 +3865,7 @@
     (let [[h & args] c
           r (ex-res c)
           hn (head-name h)
-          zt (zero-test c)]
+          cc (cfv-chain c)]
       (cond
         (= hn "__builtin_constant_p") (let [a (first args)]
                                         (cond (and (some? (:v r)) (const-free? a)) (nonzero (:v r))
@@ -3873,17 +3889,14 @@
                         (every? false? nz) false
                         :else nil))
         ;; item 353's fix-up (decision 86, gcc 15.2's answers data/885p c10, 80, and data/885q n22, 123): an ordered comparison
-        ;; with a NaN constant, no constant (__builtin_constant_p 0), folds false as a condition (the checker's :cfv)
-        (and *cfv-jump* (some? (:cfv r)) (const-free? c)) (nonzero (:cfv r))
+        ;; with a NaN constant, no constant (__builtin_constant_p 0), folds false as a condition (the checker's :cfv); item 363's
+        ;; parity (decision 86, gcc 15.2's answers data/885r, data/885s and data/885t): so does its chain, where it is not
+        ;; inverted at an even count of inversions outside it (cfv-chain: `!!x`, `x != 0`, `!(x == 0)`, `x == 1`), or inverted at
+        ;; an odd one, and not elsewhere (`!x`, `x == 0`); `(x == 0) == 0`, `!x == 0` and `x != 1` are no chain
+        cc (let [[inv v] cc] (when (= *cfv-jump* (not inv)) v))
         ;; item 363 (decision 86, gcc 15.2's answers data/885r n25 and data/885s n30): ! folds its operand's constant, and a
-        ;; comparison's :cfv at an even count of inversions only (`!x` not, `!!x` x)
+        ;; comparison's :cfv at an even count of inversions only (`!(x && 1)` not, `!!(x && 1)` x && 1)
         (= h 'not) (let [f (binding [*cfv-jump* (not *cfv-jump*)] (cfold (first args)))] (when (some? f) (not f)))
-        ;; item 363's parity (decision 86, gcc 15.2's answers data/885s: n28 keeps nowhere, n29 129): `x == 0` and `x != 0` of a
-        ;; NaN comparison's chain are inversions over it (`!x`, x), not fresh comparisons
-        (and zt (cfv-chain? (second zt))) (let [[inv a] zt]
-                                            (if inv
-                                              (let [f (binding [*cfv-jump* (not *cfv-jump*)] (cfold a))] (when (some? f) (not f)))
-                                              (cfold a)))
         (#{'and 'or} h) (fold-andor h args)
         ;; the operands before evaluated, whatever they are (queue 884: (f (), 0), x02)
         (= h 'comma) (cfold (last args))
