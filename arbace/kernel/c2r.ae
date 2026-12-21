@@ -3377,6 +3377,14 @@
 
 (defn- operand-expr "An asm operand's expression: `[c e]` or `[[name] c e]`." [o] (last (vec o)))
 
+(defn- adjusted-param?
+  "(865's fix round, the review's F3) Whether a parameter's written type is an array or a function, which C adjusts to a
+  pointer (`int a[4]`, `int g(int)`, a typedef of either: ADJ, translate-program's :adj-tds): the shim's `T *` of the type
+  as written would be a pointer to an array, `*c2r_pI` decaying to the address of the Rust's pointer variable."
+  [tag adj]
+  (let [t (loop [t (cs/undatum tag)] (if (and (seq? t) (#{'const 'volatile 'restrict '_Atomic} (first t)) (= 2 (count t))) (recur (second t)) t))]
+    (boolean (or (and (seq? t) (#{'array 'fn} (first t))) (and (symbol? t) (contains? adj (name t)))))))
+
 (defn- reg-label
   "(865's fix round, the review's F2) A declaration's register variable's register, its asm label's (`register int k
   asm(\"eax\")`, the kernel's file-scope `register unsigned long current_stack_pointer asm(\"rsp\")`), else nil: gcc's
@@ -3437,6 +3445,9 @@
                     ;; a type by typeof (the kernel's percpu locals, `typeof(var) pfo_val__`) names what the shim may not declare
                     (when (some #{'typeof '__typeof__ '__typeof 'typeof_unqual '__typeof_unqual__} (tree-seq coll? seq (cs/undatum tag)))
                       (machine! :asm (str "the asm operand " x " declared by typeof: not yet outlined")))
+                    ;; (865's fix round, F3) a parameter written as an array or a function: a pointer, its type not as written
+                    (when (and (= "place.param" (oname (:op d))) (adjusted-param? tag (:adj-tds *p*)))
+                      (machine! :asm (str "the asm operand " x " a parameter written as an array or a function (C adjusts it to a pointer): not yet outlined")))
                     ;; (865's fix round, F2) a register variable: the asm's operand is its register, which no address passes
                     (when-let [l (reg-label (get-in a [:c.res :m]))]
                       (machine! :asm (str "the asm operand " x " a register variable of " l ": its register cannot pass by address: not yet outlined")))
@@ -4826,6 +4837,12 @@
                         (name e)))
         shim-why (into {} (for [[n w] shim-why] [n (if-let [[k v] (outl n)] (if (= k :why) v w) w)]))
         shim-why (apply dissoc shim-why (keys outline))
+        ;; (865's fix round, the review's F3) the typedefs of an array or a function type (a parameter of one adjusted to a
+        ;; pointer)
+        adj-tds (set (for [t tus [_ o] (k/all-ops [t]) :when (= "type.typedef" (oname o))
+                           :let [n (second (cs/undatum (:c.form (attrs o))))]
+                           :when (and (symbol? n) (#{:array :fn} (:k (ct (un (get-in (attrs o) [:c.sub [1] :t]))))))]
+                       (name n)))
         otypes (into {} (for [[nm os] vars :let [e (get-in (attrs (first os)) [:c.sub [1]])]] [nm (:t e)]))
         otags (into {} (for [[nm os] vars :let [e (get-in (attrs (first os)) [:c.sub [1]])] :when (get-in e [:m :tag])]
                          [nm (cs/undatum (get-in e [:m :tag]))]))
@@ -4886,7 +4903,7 @@
         own-abort (own-abort? fns defined vars)
         statics (atom (vec (concat (sort ext-vars) (sort (remove #(or (ext-vars %) (and (shim-own %) (not (fault? "shim-static-dup")))) used-vars)))))
         rt (atom #{})]
-    (binding [*p* {:outline outline :outlined (atom {}) :otypes otypes :otags otags :shim-own (if (fault? "shim-static-dup") {} shim-own)
+    (binding [*p* {:outline outline :outlined (atom {}) :otypes otypes :otags otags :adj-tds adj-tds :shim-own (if (fault? "shim-static-dup") {} shim-own)
                    :gattrs gattrs :recs recs :tdnames tdnames :shape shape :shims shims :ext-vars ext-vars :uchar uchar :no-builtin no-builtin :defined defined :rname rname :externs externs :vars vars :statics statics :rt rt
                    :snames (atom {}) :smembers (atom {}) :smut (into (into (static-muts unit) ext-vars) asm-objs) :taken (atom #{}) :bstatics (atom []) :strs (atom [])
                    :sbits (atom {}) :saligns (atom {}) :spacked (atom {}) :vtypes (atom {}) :vops (atom {})
