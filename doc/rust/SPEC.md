@@ -1208,7 +1208,9 @@ alone are skipped there (rust-lisp D20).
   behaviour levels (`known-as?`); at the code levels a unit's map is keyed by the level that differs
   (`:hir`, `:mir`, `:obj`, whose one failing status is `differs`) or by the status of a unit that did not
   build (`:build-fail`, `:missing`; the bare `:build` of before excuses nothing). A listed unit with
-  another status fails, so a death on it is not hidden. The 31 map rows and 10 `:build` rows of before
+  another status fails, so a death on it is not hidden; a unit listed `:build-fail` or `:missing` that
+  has a row of a level on that side (it built and was printed) is FIXED, a failure (the review of 871,
+  F6: until then it never was, its rows' keys being levels). The 31 map rows and 10 `:build` rows of before
   were rewritten from their reasons (`:differs`, `:build-fail`), not by a run: the oracle tier's next run
   confirms them.
 - The behaviour and code levels hold their rows to the plan (`--plan`, run-plan's and code_plan's file):

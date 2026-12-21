@@ -56,6 +56,13 @@ code_known() { echo "{\"u\" $1}" > "$d/k-lines-known.edn"
 judge "rule 3, the code levels: the bare :build of before does not hide a unit not printed" "$([ "$(code_known '{:build "refuses"}')" = 1 ]; echo $?)"
 judge "rule 3, the code levels: a unit known as :build-fail does not hide one not printed" "$([ "$(code_known '{:build-fail "refuses"}')" = 1 ]; echo $?)"
 judge "control: a unit known as :missing passes" "$([ "$(code_known '{:missing "r"}')" = 0 ]; echo $?)"
+# the review of 871, F6: a unit known not to build, or not printed, that now builds and is the same at every level is FIXED
+printf 'same\tlines\tu\thir\t10 bytes\nsame\tlines\tu\tmir\t10 bytes\nsame\tlines\tu\tobj\t1 files\n' > "$d/code4.tsv"
+built_known() { echo "{\"u\" $1}" > "$d/k-lines-known.edn"
+  ae -m arbace.repr.rust compare-code --results "$d/code4.tsv" --known "$d/k" --sides lines > "$d/out" 2>&1; echo $?; }
+judge "rule 3, the code levels: a unit known as :build-fail that now builds the same is FIXED" "$([ "$(built_known '{:build-fail "r"}')" = 1 ] && grep -q '^FIXED .* lines u$' "$d/out"; echo $?)"
+judge "rule 3, the code levels: a unit known as :missing that now builds the same is FIXED" "$([ "$(built_known '{:missing "r"}')" = 1 ] && grep -q '^FIXED .* lines u$' "$d/out"; echo $?)"
+judge "control: a unit known to differ at :mir, built, the MIR the same, is FIXED at mir alone" "$([ "$(built_known '{:mir "r"}')" = 1 ] && [ "$(grep -c '^FIXED' "$d/out")" = 1 ] && grep -q '^FIXED .* lines u mir$' "$d/out"; echo $?)"
 echo '{:crates [{:name "c" :files ["F.rs"]}]}' > "$d/corpus.edn"
 tree_known() { echo "{\"F.rs\" $1}" > "$d/known.edn"
   ae -m arbace.repr.rust compare --corpus "$d/corpus.edn" --orig "$d/none" --cand "$d/none" --known "$d/known.edn" > "$d/out" 2>&1; echo $?; }

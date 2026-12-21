@@ -781,11 +781,13 @@
   failing status is differs, or from the status of a unit that did not build, :build-fail or
   :missing, to its reason; queue 871: the bare :build of before names no status and excuses
   nothing): a level that differs, a unit that fails to build or was not printed fails unless
-  listed so, and a listed one found the same is a failure; the units whose baseline does not
-  build are counted, not judged. With --plan PLAN (code_plan's file) the rows are held to the plan
-  (queue 871, after-tag 214): a side of a planned unit with no skip, no build row and not all of
-  its hir, mir and obj rows (its job died before it printed them) has a row no-line for each
-  level it lacks, which no known row excuses; a row of a unit the plan lacks fails"
+  listed so, and a listed one found the same is a failure (FIXED: a level listed as differing
+  found the same, or a unit listed :build-fail or :missing with a row of a level, so built and
+  printed); the units whose baseline does not build are counted, not judged. With --plan PLAN
+  (code_plan's file) the rows are held to the plan (queue 871, after-tag 214): a side of a
+  planned unit with no skip, no build row and not all of its hir, mir and obj rows (its job died
+  before it printed them) has a row no-line for each level it lacks, which no known row excuses;
+  a row of a unit the plan lacks fails"
   [args]
   (let [{:keys [opts]} (parse-args args #{"--results" "--known" "--report" "--times" "--sides" "--plan"})
         lines (remove str/blank? (str/split-lines (slurp (get opts "--results"))))
@@ -818,7 +820,16 @@
                                          (contains? (get known (:id r)) (known-key r))))
                      failing (filter #(contains? #{"differs" "build-fail" "missing" "no-line"} (:status %)) rs)
                      unexpected (remove known? failing)
-                     fixed (filter #(and (contains? (get known (:id %)) (:level %)) (str/starts-with? (:status %) "same")) rs)
+                     ;; a level known to differ found the same; a unit known not to build or not printed (:build-fail,
+                     ;; :missing) that has a row of a level on this side, so built (the review of 871, F6: its rows are
+                     ;; levels :hir, :mir and :obj, never the key :build-fail, so it was never FIXED)
+                     fixed-level (filter #(and (contains? (get known (:id %)) (:level %)) (str/starts-with? (:status %) "same")) rs)
+                     fixed-built (for [id (distinct (for [r rs :when (and (not= :build (:level r)) (not= "no-line" (:status r))
+                                                                          (let [k (get known (:id r))]
+                                                                            (and (map? k) (some #(contains? k %) [:build-fail :missing]))))]
+                                                      (:id r)))]
+                                   {:id id :level :build})
+                     fixed (concat fixed-level fixed-built)
                      units (count (distinct (map :id rs)))
                      per (fn [lv] (let [xs (filter #(= lv (:level %)) rs)]
                                     {:same (count (filter #(str/starts-with? (:status %) "same") xs))
@@ -827,7 +838,10 @@
                                      :differ (count (filter #(= "differs" (:status %)) xs))
                                      :known (count (filter #(and (known? %) (not= "same" (:status %))) xs))}))]
                  (doseq [r unexpected] (println "DIFFERS" side (:id r) (name (:level r)) (:status r) (:detail r)))
-                 (doseq [r fixed] (println "FIXED (listed as known, now the same)" side (:id r) (name (:level r))))
+                 (doseq [r fixed-level] (println "FIXED (listed as known, now the same)" side (:id r) (name (:level r))))
+                 (doseq [r fixed-built]
+                   (println "FIXED (listed as known" (pr-str (vec (filter #{:build-fail :missing} (keys (get known (:id r))))))
+                            "-- now built and printed)" side (:id r)))
                  (doseq [r failing :when (known? r)]
                    (println "known" side (:id r) (name (:level r)) (:status r) "--" (get-in known [(:id r) (known-key r)])))
                  (doseq [r failing :when (and (not (known? r)) (seq (get known (:id r))))]
