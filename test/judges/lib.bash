@@ -5,7 +5,9 @@
 # Sourced by test/judges/CROP.bash with $here set to the checkout. Each case prints `caught: CASE` when the judge holds
 # the rule and `MISSED: CASE` when it does not; the script exits 1 when a case is missed. JUDGES_BASE=REV runs the cases
 # with the files a script names (judges_overlay) as they are at REV, first on ARBACE_PATH: at the base of a fix its cases
-# are missed, at its tip caught. No host toolchain, no network: the cases are fabricated sides and stubbed rows.
+# are missed, at its tip caught. JUDGES_BASE=DIR (a directory) takes those files from DIR where it holds them, the
+# checkout's otherwise: a mutant of a fix, whose cases must be missed. No host toolchain, no network: the cases are
+# fabricated sides and stubbed rows.
 set -uo pipefail
 root=$here
 . "$here/bin/lib/tmpdir.bash"
@@ -20,13 +22,21 @@ caught() { echo "caught: $1"; }
 missed() { echo "MISSED: $1"; missed=$((missed + 1)); }
 # judge CASE RULE-HELD: CASE caught when the status RULE-HELD is 0
 judge() { if [ "$2" = 0 ]; then caught "$1"; else missed "$1"; fi; }
-# judges_overlay PATH...: with JUDGES_BASE, the checkout's PATHs as they are at that revision, first on ARBACE_PATH
+# judges_copy PATH TO: PATH as JUDGES_BASE has it: a revision's (git show), or, when JUDGES_BASE is a directory (a mutant:
+# the fix round of 871), that directory's copy of PATH when it holds one, else the checkout's
+judges_copy() {
+  if [ -d "$JUDGES_BASE" ]; then
+    if [ -f "$JUDGES_BASE/$1" ]; then cp "$JUDGES_BASE/$1" "$2"; else cp "$here/$1" "$2"; fi
+  else git -C "$here" show "$JUDGES_BASE:$1" > "$2"; fi
+}
+# judges_overlay PATH...: with JUDGES_BASE, the checkout's PATHs as they are at that revision (or in that directory), first
+# on ARBACE_PATH
 judges_overlay() {
   [ -n "${JUDGES_BASE:-}" ] || return 0
   local f
   for f in "$@"; do
     mkdir -p "$scratch/base/$(dirname "$f")"
-    git -C "$here" show "$JUDGES_BASE:$f" > "$scratch/base/$f" || exit 2
+    judges_copy "$f" "$scratch/base/$f" || exit 2
   done
   apath=$scratch/base:$here
 }
@@ -34,7 +44,7 @@ judges_overlay() {
 base_file() {
   if [ -n "${JUDGES_BASE:-}" ]; then
     mkdir -p "$scratch/base/$(dirname "$1")"
-    [ -f "$scratch/base/$1" ] || git -C "$here" show "$JUDGES_BASE:$1" > "$scratch/base/$1" || exit 2
+    [ -f "$scratch/base/$1" ] || judges_copy "$1" "$scratch/base/$1" || exit 2
     chmod +x "$scratch/base/$1"; echo "$scratch/base/$1"
   else echo "$here/$1"; fi
 }
