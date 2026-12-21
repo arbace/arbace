@@ -3377,6 +3377,14 @@
 
 (defn- operand-expr "An asm operand's expression: `[c e]` or `[[name] c e]`." [o] (last (vec o)))
 
+(defn- reg-label
+  "(865's fix round, the review's F2) A declaration's register variable's register, its asm label's (`register int k
+  asm(\"eax\")`, the kernel's file-scope `register unsigned long current_stack_pointer asm(\"rsp\")`), else nil: gcc's
+  one supported use of it, an asm operand in that register, which no address can pass."
+  [m]
+  (let [m (cs/undatum m) l (:c/asm-label m)]
+    (when (and (:register m) l) (or (second (re-find #"\"([^\"]*)\"" (str l))) (str l)))))
+
 (defn- lowered-asm
   "A scf.scope that is ci's lowering of an asm statement running an instruction (arbace.c.build's lower-asm: `(do (c/asm ..)
   STMT...)`, the asm first, marked :ci/lowered): its mach.asm; else nil. Its other operations are ci's meaning of the asm,
@@ -3429,6 +3437,9 @@
                     ;; a type by typeof (the kernel's percpu locals, `typeof(var) pfo_val__`) names what the shim may not declare
                     (when (some #{'typeof '__typeof__ '__typeof 'typeof_unqual '__typeof_unqual__} (tree-seq coll? seq (cs/undatum tag)))
                       (machine! :asm (str "the asm operand " x " declared by typeof: not yet outlined")))
+                    ;; (865's fix round, F2) a register variable: the asm's operand is its register, which no address passes
+                    (when-let [l (reg-label (get-in a [:c.res :m]))]
+                      (machine! :asm (str "the asm operand " x " a register variable of " l ": its register cannot pass by address: not yet outlined")))
                     (when-not (contains? (:slocals @*f*) pv) (swap! *f* update :mut conj pv))
                     {:e (list '&raw 'mut sym) :t (:c.type a) :tag (cs/undatum tag)})
                   gv
@@ -3436,6 +3447,9 @@
                         t (get (:otypes *p*) x)
                         y (if own (symbol own) (or (get (:rname *p*) x) (symbol x)))]
                     (when-not (and t (get (:otags *p*) x)) (machine! :asm (str "the asm operand " x " of no declared type: not yet outlined")))
+                    ;; (865's fix round, F2) a register variable, as a local is
+                    (when-let [l (some #(reg-label (get-in (attrs %) [:c.sub [1] :m])) (get (:vars *p*) x))]
+                      (machine! :asm (str "the asm operand " x " a register variable of " l ": its register cannot pass by address: not yet outlined")))
                     (if own
                       (swap! (:externs *p*) assoc own {:static (rtype t)})
                       (swap! (:statics *p*) conj x))
