@@ -52,4 +52,11 @@ work '1 printed\n2 printed\n' '1 pass\n2 pass\n' '1 strip-error m\n2 stripped\n'
 judge "rule 3, :strip-known: a.js known as reread and now a strip-error fails" "$([ "$(judge_rc "$sk" "$rec")" = 1 ]; echo $?)"
 judge "rule 3, :strip-known: a row naming no status (its reason alone) does not hide a strip-error" \
   "$([ "$(judge_rc '{:known {} :strip-known {"x:a.js" "r"}}' "$rec")" = 1 ]; echo $?)"
+# F4 (queue 871's round 3; decision (a)'s addition, the user 2026-12-21): a :strip-known row may name the strip's message (:detail,
+# a regular expression): a.js known as reread by an older message is not excused when the stripped print is rejected otherwise
+work '1 printed\n2 printed\n' '1 pass\n2 pass\n' '1 stripped\n2 stripped\n' '1 reread SyntaxError: m 1\n2 pass\n'
+judge "F4, :strip-known: a.js known as reread with another message's :detail does not hide this rejection" \
+  "$([ "$(judge_rc '{:known {} :strip-known {"x:a.js" {:status "reread" :reason "r" :detail "Unexpected token"}}}' "$rec")" = 1 ] && grep -q 'known with :detail' "$w/out"; echo $?)"
+judge "control: a.js known as reread with its message's :detail passes" \
+  "$([ "$(judge_rc '{:known {} :strip-known {"x:a.js" {:status "reread" :reason "r" :detail #"^SyntaxError"}}}' "$rec")" = 0 ]; echo $?)"
 judges_end

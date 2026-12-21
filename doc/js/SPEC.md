@@ -435,7 +435,9 @@ give is classed `invalid-ts` when tsc reports, on the unit, a code the table's `
 the strip does not lower is one tsc rejects (JSS42, queue 663); the decorators' refusals stay `strip-error` (n/a, JSS42 (i)), and
 `:strip-known` holds a refusal too (tsc's own emit invalid JavaScript, with the reason). Each `:strip-known` row names the status
 it expects, `{:status "reread" :reason R}` or `{:status "strip-error" :reason R}`, and a unit listed there with the other status fails
-as `known-changed` (queue 871, rule 3, after-tag 214: a known row names the status it expects; a bare reason names none). *Recommended,
+as `known-changed` (queue 871, rule 3, after-tag 214: a known row names the status it expects; a bare reason names none). A row
+may also name the strip's message, `:detail RE` (a string or a `#"..."` pattern, found by `re-find`): a unit listed with its status
+but another message is `known-changed` too (871's round 3, F4, item 300); the `known` row prints the message, as before. *Recommended,
 for the user:* the read level's `:known` rows keep their form, held to the status they expect by the record's counts by corpus,
 verdict and outcome (`fail/read`, `fail/rejected`; a known case that dies is `fail/fail` and the counts differ); what that leaves open
 is two known rows exchanging their outcomes in one run, and the `roundtrip` verb over files, which has no record. A unit whose source uses the deferred-imports

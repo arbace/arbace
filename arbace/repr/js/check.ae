@@ -484,6 +484,9 @@
         strip-known (or (:strip-known kf) {})
         strip-status (fn [k] (let [v (strip-known k)] (if (map? v) (:status v) :unnamed)))
         strip-reason (fn [k] (let [v (strip-known k)] (if (map? v) (:reason v) v)))
+        ;; queue 871, F4 (decision (a)'s addition, the user 2026-12-21): a row's optional :detail RE, which the strip's message
+        ;; must match (re-find): a refusal known by its status alone hid any later refusal of that status
+        strip-detail (fn [k] (let [v (strip-known k)] (when (and (map? v) (some? (:detail v))) (re-pattern (str (:detail v))))))
         outs (into {} (for [[id c p g _ e gr] cases] [id (outcome (a id) (b id))]))
         verdict (fn [[id c p g _ e gr]]
                   (let [[k x y] (outs id)]
@@ -558,9 +561,12 @@
                        (and (#{"reread" "strip-error"} (first o)) (not (strip-known (str c ":" p))) (defer? c p))
                        [c p g "import-defer" (second o)]
                        (and (#{"reread" "strip-error"} (first o)) (strip-known (str c ":" p)))
-                       (if (= (first o) (strip-status (str c ":" p)))
-                         [c p g "known" (str (second o) " (" (strip-reason (str c ":" p)) ")")]
-                         [c p g "known-changed" (str "known as " (pr-str (strip-status (str c ":" p))) ", now " (first o) ": " (second o))])
+                       (let [k (str c ":" p) re (strip-detail k)]
+                         (cond (not= (first o) (strip-status k))
+                               [c p g "known-changed" (str "known as " (pr-str (strip-status k)) ", now " (first o) ": " (second o))]
+                               (and re (not (re-find re (str (second o)))))
+                               [c p g "known-changed" (str "known with :detail " (pr-str (str re)) ", now " (first o) ": " (second o))]
+                               :else [c p g "known" (str (second o) " (" (strip-reason k) ")")]))
                        :else [c p g (first o) (second o)]))
         defer-out (for [r srows0 :when (= "import-defer" (nth r 3))] [(first r) (second r) "import-defer" (str "strip: " (nth r 4))])
         srows (remove #(= "import-defer" (nth % 3)) srows0)
