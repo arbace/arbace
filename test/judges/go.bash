@@ -5,7 +5,8 @@
 # line). Rule 2: every corpus entry has its line. Rule 3: a known level names the status it expects (`:LEVEL` a failure,
 # `:LEVEL/error` an error), and a level recorded non-pass in the reference keeps its status. Rule 1 does not apply: gocmp's
 # tree level parses both sides (an empty file does not parse: an error), and the text level compares the print with the
-# source. JUDGES_BASE=REV: REV's bin/lib/repr-go/check.
+# source. JUDGES_BASE=REV: REV's bin/lib/repr-go/check and arbace/repr/go.ae. The review's F2: a run whose first worker
+# died has no row at all, and fails as any other entry with no line.
 here=$(cd "$(dirname "$0")/../.." && pwd)
 . "$here/test/judges/lib.bash"
 d=$scratch/go; mkdir -p "$d/goroot/bin" "$d/goroot/src/p1" "$d/goroot/src/p2" "$d/goroot/src/p3" "$d/cand" "$d/out" "$d/r/bin/lib/repr-go" "$d/r/tools/gocmp"
@@ -45,6 +46,12 @@ cat > "$d/reference.edn" <<'X'
 X
 printf '{:known\n [\n  [:package "p1" [:tree] "the reason"]\n ]}\n' > "$d/known.edn"
 judge "rule 2: p2's comparison dies before its line (p3 never runs)" "$([ "$(run 'p2=die')" != 0 ]; echo $?)"
+# the review's F2: the first worker dies, so the run has no row at all (the rows' file is empty)
+printf '{:known\n [\n ]}\n' > "$d/known-empty.edn"
+judge "rule 2: p1's comparison dies first, the run has no row" "$([ "$(run 'p1=die')" != 0 ]; echo $?)"
+judge "rule 2: p1's comparison dies first, the run has no row (--known)" "$([ "$(run 'p1=die' --known "$d/known-empty.edn")" != 0 ]; echo $?)"
+rm -f "$d/recorded.edn"
+judge "rule 2: p1's comparison dies first, --record writes no reference" "$([ "$(run 'p1=die' --record "$d/recorded.edn")" != 0 ] && [ ! -e "$d/recorded.edn" ]; echo $?)"
 judge "rule 3: p1's tree recorded :fail in the reference, now an error" "$([ "$(run 'p1=tree=error export=pass code=pass' --reference "$d/reference.edn")" != 0 ]; echo $?)"
 judge "rule 3: p1's tree known as a failure, now an error" "$([ "$(run 'p1=tree=error export=pass code=pass' --known "$d/known.edn")" != 0 ]; echo $?)"
 judge "control: p1's tree fails as recorded and known" "$([ "$(run 'p1=tree=fail export=pass code=pass' --reference "$d/reference.edn" --known "$d/known.edn")" = 0 ]; echo $?)"
@@ -54,10 +61,11 @@ judge "control: every package passes" "$([ "$(run '')" = 0 ]; echo $?)"
 # the text level (arbace/repr/go.ae, bin/repr-go roundtrip --text): a known row names its status; at REV before 871 its
 # judgment was the expression of go.ae's `unknown` binding, taken from REV's file
 textj() { # KNOWN DIFFER: the count of the differences the known rows do not expect
-  if [ -n "${JUDGES_BASE:-}" ]; then
+  if [ -n "${JUDGES_BASE:-}" ] && ! grep -q '^(defn text-unknown' "$(base_file arbace/repr/go.ae)"; then
     local x; x=$(grep -F 'unknown (remove (fn [[k _]] (contains? known k)) differ)' "$(base_file arbace/repr/go.ae)" | sed 's/^ *unknown //')
     ae -e "(prn (count (let [known $1 differ $2] $x)))" 2>&1 | tail -1
-  else
+  else # a REV that has text-unknown: its go.ae (textj runs in a subshell, so the overlay is the case's alone)
+    judges_overlay arbace/repr/go.ae
     ae -e "(require 'arbace.repr.go) (prn (count (arbace.repr.go/text-unknown $1 $2)))" 2>&1 | tail -1
   fi
 }
