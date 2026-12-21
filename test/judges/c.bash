@@ -50,4 +50,16 @@ rt_work "$scratch/rt-known" "$(printf 'shell.c\tok\tequal\tequal\t-')"
 judge "control (corpora): both files known as :objects-layout at level 3" "$([ "$(rt "$scratch/rt-known")" = 0 ]; echo $?)"
 rt_work "$scratch/rt-crash" "$(printf 'shell.c\tcrash\t-\t-\tStackOverflowError')"
 judge "rule 3 (corpora): shell.c, known as :objects-layout, crashing in the read fails" "$([ "$(rt "$scratch/rt-crash")" = 1 ]; echo $?)"
+# rule 2 (corpora, levels 3-4: the oracle tier's gcc jobs, xargs' parts): corpus mir (no known entry), two files read, gcc3.list
+# planning both; the job of new/b.c died before its obj line
+rtm() { # WORK OBJ-ROWS: rtcheck/judge WORK "mir"
+  mkdir -p "$1/mir"
+  printf 'new/a.c\tok\tequal\tequal\t-\nnew/b.c\tok\tequal\tequal\t-\n' > "$1/mir/forms.tsv"
+  printf 'new/a.c\tc99\t\t/x\tnew/a.c\nnew/b.c\tc99\t\t/x\tnew/b.c\n' > "$1/mir/gcc3.list"
+  printf "$2" > "$1/mir/obj.tsv"
+  (cd "$here" && ae -e "(require 'arbace.repr.c.rtcheck) (println \"judge\" (arbace.repr.c.rtcheck/judge \"$1\" \"mir\"))") > "$1.out" 2>&1
+  sed -n 's/^judge //p' "$1.out" | tail -1
+}
+judge "control (corpora): both files' objects equal" "$([ "$(rtm "$scratch/mir-both" 'new/a.c\t0\t0\tequal\nnew/b.c\t0\t0\tequal\n')" = 0 ]; echo $?)"
+judge "rule 2 (corpora): new/b.c planned at level 3 without its obj line fails" "$([ "$(rtm "$scratch/mir-died" 'new/a.c\t0\t0\tequal\n')" = 1 ]; echo $?)"
 judges_end
