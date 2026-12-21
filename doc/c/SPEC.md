@@ -507,13 +507,24 @@ said "conflicting types for 'x'" on k54 at e3d1d2ee9):
   file defines before it (a tentative definition too) is "redeclaration of 'a' with no linkage": duplicate_decls merges the
   extern with the definition, so the object follows no extern declaration (c-decl.cc's "declaration of 'a' with no linkage
   follows extern declaration" is for an extern the file does not define).
-Built on these and not yet answered (the VM's probes 885w chk/): refused now, a block's `extern int x;` against a file-scope
-function (k62, "different kind"; "conflicting types" before), `extern int a; int a;` in a block after a file-scope `static
-int a;` (k66, "with no linkage"), a function, a statement, then an object of its name in a block (k67) and an object, a
-statement, then an `extern int x (void);` (k69, "different kind"; ok before); the base's reading kept (ok): a block's `int x
-(void);` with no extern against the file's object (k61), `extern int a; int a;` in a block with no file-scope declaration
-(k63) or after a file-scope `extern int a;` (k65), `extern int a; static int a;` in a block (k64), and an object and an inner
-block's function (k68).
+Built on these and answered since (gcc 15.2, data/885w chk/, asm-names' rows): refused, a block's `extern int x;` against a
+file-scope function (k62, "different kind"; "conflicting types" before), `extern int a; int a;` in a block after a file-scope
+`static int a;` (k66, "with no linkage"), a function, a statement, then an object of its name in a block (k67) and an object,
+a statement, then an `extern int x (void);` (k69, "different kind"; ok before); ok, an object and an inner block's function
+(k68).
+
+**Item 384** (decision 86, gcc 15.2's answers data/885w chk/; asm-names' rows; ci took the four at aeca3484d):
+- k61 (`int x;`, then `int x (void);` in a function): a block's function declaration with no storage class has the linkage an
+  extern one has (6.2.2p5), so it is "'x' redeclared as different kind of symbol" as k54's (line 2).
+- k63 (`extern int a; int a;` in a block, no file-scope declaration, line 1) and k65 (the same after a file-scope `extern int
+  a;`, line 2): the object follows a block's extern that no definition merged, still DECL_EXTERNAL: diagnose_mismatched_decls's
+  "declaration of 'a' with no linkage follows extern declaration".
+- k64 (`int a;`, then `extern int a; static int a;` in a function, line 2): a static object after a block's extern of an object
+  the file defines is "redeclaration of 'a' with no linkage", as k60's.
+Built on the same reading and not yet answered (the VM's probes 885b chk/): `extern int a; static int a;` in a block with no
+file-scope declaration "follows extern declaration" (b6), and so `extern int a; int a;` in a function before the file's `int
+a;` (b7). A block's function declaration with no storage class is not compared with the file's function of its name for
+conflicting types (the base's reading).
 
 ### 5.5 Enumerated types
 

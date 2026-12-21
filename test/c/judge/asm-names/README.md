@@ -92,3 +92,11 @@ static's initializer of the kind (`static double x = __imag__ vd;` of a volatile
 A's probes, `case __builtin_isless (d, 2.0):` and `case __builtin_isnan (d):` of a file-scope double d), whose build threw a
 NullPointerException; c-common.cc's check_case_value gives them the same error by gcc's source, and their gcc column waits for
 main's answer (the VM's .tmp/for-main/885b).
+
+Item 384: data/885w/chk's k61 to k69, byte for byte, with main's gcc 15.2 answers (data/885w/answers-amd64.txt, 2026-12-21
+20:00 UTC, the chk command with each error's line). A block's `int x (void);` with no storage class against the file's `int x;`
+is "'x' redeclared as different kind of symbol" (k61, line 2), as an extern one is (k54); `extern int a; int a;` in a block
+with no file-scope declaration (k63, line 1) or after a file-scope `extern int a;` (k65, line 2) is "declaration of 'a' with no
+linkage follows extern declaration"; and `int a;`, then `extern int a; static int a;` in a function, is "redeclaration of 'a'
+with no linkage" (k64, line 2), as k60 is. ci took the four until then. k62, k66, k67 and k69 (refused) and k68 (ok), which ci
+built at the last round before gcc answered, are gcc's answers too.

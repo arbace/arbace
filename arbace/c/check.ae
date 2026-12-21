@@ -4042,10 +4042,13 @@
         ;; scope, diagnose_mismatched_decls's different TREE_CODEs, where ci said "conflicting types"; item 379 (decision 86,
         ;; gcc 15.2's answers data/885v k53 and k54, line 2): in the same C block after a statement too (block-entry: `int x;
         ;; g (); int x (void);`, which ci took), and a block's extern against the file scope's declaration (`int x;`, then
-        ;; `extern int x (void);` in a function, where ci said "conflicting types")
+        ;; `extern int x (void);` in a function, where ci said "conflicting types"); item 384 (decision 86, gcc 15.2's answer
+        ;; data/885w k61, line 2): a block's function declaration with no storage class has the linkage an extern one has
+        ;; (6.2.2p5), so `int x;`, then `int x (void);` in a function, is the same error (ci took it)
         pk (or prev
                (when-not (or (file-scope?) param) (block-entry n))
-               (when (and (:extern m) (not (file-scope?)))
+               (when (and (not (file-scope?)) (not param)
+                          (or (:extern m) (and (= :fn kind) (not (:auto m)) (not (:static m)))))
                  (.get ^HashMap (:ord (.get ^ArrayList (cx :scopes) 1)) n)))
         dk (and pk (not param) (#{:obj :fn} (:kind pk)) (#{:obj :fn} kind) (not= (:kind pk) kind) (not (:param pk)))
         _ (when dk (err! (str "'" n "' redeclared as different kind of symbol")))
@@ -4485,15 +4488,18 @@
             ;; is the redefinition above), neither extern nor thread-local, of a compatible type (else "conflicting types"):
             ;; c-decl.cc's "redeclaration of 'a' with no linkage"; item 379 (decision 86, gcc 15.2's answer data/885v k60, line
             ;; 2): so too after a block's extern of an object the file defines before it (a tentative definition too: `int a;`,
-            ;; then `extern int a; int a;` in a function), which duplicate_decls merges with the definition, no extern then; the
-            ;; base's reading is kept after another extern and for a static object (the VM's probes 885w)
+            ;; then `extern int a; int a;` in a function), which duplicate_decls merges with the definition, no extern then;
+            ;; item 384 (decision 86, gcc 15.2's answers data/885w k63, k64 and k65): a static object so too (k64, `int a;`,
+            ;; then `extern int a; static int a;` in a function, line 2), and after a block's extern the file does not define
+            ;; before it (no file-scope declaration, k63, line 1; a file-scope `extern int a;`, k65, line 2), which stays
+            ;; DECL_EXTERNAL: diagnose_mismatched_decls's "declaration of 'a' with no linkage follows extern declaration"
             _ (when-not (or (file-scope?) (:extern m) (:thread_local m) (= :fn (:k (unq t))))
                 (let [be (block-entry n)]
                   (when (and be (= :obj (:kind be)) (not (:param be)) (not (:thread_local (:m be)))
-                             (or (not (:extern (:m be)))
-                                 (and (not (:static m)) (some-> ^HashSet (cx :obj-defined) (.contains n))))
                              (not redef?) (compatible? (:t be) t))
-                    (err! (str "redeclaration of '" n "' with no linkage")))))
+                    (err! (if (and (:extern (:m be)) (not (some-> ^HashSet (cx :obj-defined) (.contains n))))
+                            (str "declaration of '" n "' with no linkage follows extern declaration")
+                            (str "redeclaration of '" n "' with no linkage"))))))
             _ (when (and (not has-init) defines (:thread_local m) (= :array (:k (unq t))) (nil? (:n (unq t))) (not (:vla (unq t))))
                 (err! (if (:static m) (str "array size missing in '" n "'") (str "storage size of '" n "' isn't known"))))
             t (complete-array t (when has-init init))
