@@ -84,8 +84,9 @@
       VaList reads (i32, u32, i64, u64, f64, a raw pointer; a type the promotions make undefined read as ci reads it, the
       promoted slot narrowed: `as i8`, a float f32::from_bits of the double's low half, queue 864), a va_list read as a value its clone (ci's va_list is one pointer,
       copied); a va_list parameter (own or libc's: vprintf) a VaList; a `va_list *` parameter or local a *mut VaList (818-D5:
-      va_arg and a read through it, a va_list's address or another pointer converted to it); any other use refused, classed
-      c2r-va;
+      va_arg and a read through it, a va_list's address or another pointer converted to it; in a variadic definition va_start
+      and va_copy through it `p.write(v)`, every va_list local whose address is taken declared `= c2r_va.clone()`: queue
+      864); any other use refused, classed c2r-va;
     - GNU's nested functions (queue 753, §15.3; nested-frames): a nested function a function of the module, the objects of
       its enclosing functions it names statics of the module (set where C initializes them, a parameter at its function's
       head) when their owner is never active twice by the unit's call graph (an address taken in a file-scope initializer
@@ -1569,6 +1570,21 @@
         f (if (and (:sbase p) (fault? "static-write")) (list 'let '_ e) f)]   ; C2R_FAULT: a static mut's write dropped
     (if (:unsafe p) (in-unsafe f) f)))
 
+(defn- va-ptr-store
+  "A VaList stored through a `va_list *` (va_start or va_copy into `*p`, queue 864; refused before, 818-D5): the statement's
+  function of the value, `p.write(v)`, which drops nothing (the pointee may hold a VaList or none; C's va_start and va_copy end
+  no list). Only in a variadic definition, whose va_list locals of a taken address hold c2r_va's clone from their
+  declaration (let-form), so rustc's borrowck sees every pointee it can initialized; elsewhere, through no pointer or used
+  as a value, refused c2r-va. C2R_FAULT va-ptr-store: the write dropped."
+  [p used]
+  (let [x (:p p)]
+    (when-not (and (seq? x) (= '* (first x)) (= 2 (count x)) (not (:sbase p)) (not (:bit p)))
+      (machine! :va "a va_list stored into an object that holds no VaList (a member, a static)"))
+    (when-not (:variadic @*f*)
+      (machine! :va "a va_list stored behind a pointer outside a variadic definition (va_copy into `*p`: no VaList to declare its pointee with)"))
+    (when used (machine! :va "a va_list stored behind a pointer, used as a value"))
+    (fn [e] (in-unsafe (if (fault? "va-ptr-store") (list 'let '_ e) (list '.write (second x) e))))))
+
 (defn- store
   "The statements setting place p to value v (converted to its type), and the value (when used)."
   [p v used]
@@ -1576,22 +1592,23 @@
   (let [t (:t p)
         rt (place-r p)
         _ (when (vector? rt) (machine! :aggregate "an array stored whole"))
-        ;; a VaList stored (va_copy is parse.ae's `dst = src`, a store): only into a va_list object of the function's own (818's
-        ;; review, M1 and L6); through a `va_list *` the assignment drops the VaList there, which may hold none (818-D5)
-        _ (when (and (va-t? rt) (not (:local p)))
-            (machine! :va "a va_list stored behind a pointer (va_copy into `*p`, an assignment through a `va_list *`)"))
+        ;; a VaList stored (va_copy is parse.ae's `dst = src`, a store): into a va_list object of the function's own (818's
+        ;; review, M1 and L6), or through a `va_list *` in a variadic definition (queue 864: va-ptr-store)
+        vptr (when (and (va-t? rt) (not (:local p))) (va-ptr-store p used))
         _ (when (and (va-t? (:t v)) (not (va-t? rt)))
             (machine! :va "a va_list stored into an object that holds no VaList (an array of va_list's element, a member, a static)"))
         v (conv v rt (and t (bool-c? t)))
         ;; C2R_FAULT: a struct copied by reference (the copy's members are the original's)
         _ (when (and (fault? "struct-ref") (struct-t? rt) (symbol? (:p p)) (symbol? (:e v))) (swap! *f* assoc-in [:alias (:p p)] (:e v)))]
-    (if used
+    (cond
+      vptr {:stmt (vptr (:e v))}
+      used
       (if (and (symbol? (:p p)) (not (:unsafe p)))
         {:e (list 'do (list '= (:p p) (:e v)) (:p p)) :t rt :fx true}
         (let [tmp (fresh! "t")]
           ;; a bit-field's value is the field's after the store: its low bits, read back
           {:e (list 'do (list 'let tmp (:e v)) (set-form p tmp) (if (:bit p) (:e (read-place p)) tmp)) :t rt :fx true}))
-      {:stmt (set-form p (:e v))})))
+      :else {:stmt (set-form p (:e v))})))
 
 (defn- bind-place
   "A place with effects (`*--p`, `a[i++]`) evaluated once, as ci evaluates an update's place: [binding place], its address
@@ -2184,11 +2201,10 @@
       ("__builtin_va_start" "__builtin_c23_va_start")
       (let [p (or (:vaplace (first args)) (machine! :va "va_start of a va_list not an own object"))]
         (when-not (:variadic @*f*) (machine! :va "va_start outside a variadic definition"))
-        ;; 818-D5: through a `va_list *` only va_arg, va_end and a read (an assignment through the pointer drops the VaList
-        ;; there, which may hold none)
-        (when-not (:local p) (machine! :va "va_start of a va_list behind a pointer"))
-        (mark-mut! p)
-        {:stmt (set-form p (list '.clone 'c2r_va))})
+        ;; through a `va_list *` the pointee written (queue 864: va-ptr-store; refused before, 818-D5)
+        (if (:local p)
+          (do (mark-mut! p) {:stmt (set-form p (list '.clone 'c2r_va))})
+          {:stmt ((va-ptr-store p false) (list '.clone 'c2r_va))}))
       ;; never reached from C: parse.ae predefines va_copy as `dst = src`, a store (store's rule); kept for a unit whose
       ;; front end calls the builtin
       "__builtin_va_copy"
@@ -2435,7 +2451,9 @@
       "flat.addr" (let [p (first args)]
                     (cond (:fnval p) (dissoc p :fnval)
                           (:p p) (do (when (:rvalue p) (machine! :shape "the address of a value"))
-                                     (when-let [l (:local p)] (swap! *f* update :mut conj l))
+                                     (when-let [l (:local p)]
+                                       (swap! *f* update :mut conj l)
+                                       (when (va-t? (:r p)) (swap! *f* update :va-addr (fnil conj #{}) l)))
                                      (let [f (list '&raw 'mut (or (:sbase p) (:p p)))]
                                        ;; a whole static's address: constant, a static's initializer may hold it (§15.3)
                                        (cond-> {:e (if (:unsafe p) (in-unsafe f) f) :t (if (va-t? (:r p)) va-ptr-t (rtype (:c.type a))) :fx (:fx p)}
@@ -3061,8 +3079,11 @@
 
 (defn- let-form [{:keys [pv sym type init]}]
   (let [b (list :has (if (contains? (:mut @*f*) pv) (list 'mut sym) sym) (ty-form type))]
-    ;; a VaList with no value (zero-form's nil): `let mut ap: VaList;`
-    (if (and (nil? init) (va-t? type)) (list 'let b) (list 'let b init))))
+    ;; a VaList with no value (zero-form's nil): `let mut ap: VaList;`; in a variadic definition one whose address is taken
+    ;; holds c2r_va's clone from its declaration (queue 864: va-ptr-store writes it, rustc's borrowck sees it initialized)
+    (cond (and (nil? init) (va-t? type) (:variadic @*f*) (contains? (:va-addr @*f*) pv)) (list 'let b (list '.clone 'c2r_va))
+          (and (nil? init) (va-t? type)) (list 'let b)
+          :else (list 'let b init))))
 
 (defn- init-list
   "An initializer list's value: {:init-list VALUES :els ELEMENTS}, its elements in order with its designators among them
