@@ -3377,6 +3377,23 @@
 
 (defn- operand-expr "An asm operand's expression: `[c e]` or `[[name] c e]`." [o] (last (vec o)))
 
+(defn- typeof-tag?
+  "Whether a declaration's written type holds a typeof (the kernel's percpu locals, `typeof(var) pfo_val__`): it names what
+  the shim may not declare (queue 865; a file-scope object's too since 865's fix round, the review's F9)."
+  [tag]
+  (boolean (some #{'typeof '__typeof__ '__typeof 'typeof_unqual '__typeof_unqual__} (tree-seq coll? seq (cs/undatum tag)))))
+
+(defn- block-type-tag
+  "(865's fix round, the review's F9) The first type a declaration's written type names that a function declares (a
+  block-scope typedef, struct, union or enum: BTYPES, translate-program's :btypes), or an untagged struct, union or enum it
+  defines in place (`struct { int q; } s`, its members written): what the shim's file scope does not declare. Else nil."
+  [tag btypes]
+  (first (for [t (tree-seq coll? seq (cs/undatum tag))
+               :let [x (cond (and (symbol? t) (contains? btypes (name t))) (name t)
+                             (and (seq? t) (#{'struct 'union 'enum} (first t)) (some vector? t)) (pr-str t))]
+               :when x]
+           x)))
+
 (defn- adjusted-param?
   "(865's fix round, the review's F3) Whether a parameter's written type is an array or a function, which C adjusts to a
   pointer (`int a[4]`, `int g(int)`, a typedef of either: ADJ, translate-program's :adj-tds): the shim's `T *` of the type
@@ -3443,8 +3460,11 @@
                       (machine! :asm (str "the asm operand " x " a va_list or a variable length array: not yet outlined")))
                     (when-not (and sym tag) (machine! :asm (str "the asm operand " x " of no declared type: not yet outlined")))
                     ;; a type by typeof (the kernel's percpu locals, `typeof(var) pfo_val__`) names what the shim may not declare
-                    (when (some #{'typeof '__typeof__ '__typeof 'typeof_unqual '__typeof_unqual__} (tree-seq coll? seq (cs/undatum tag)))
+                    (when (typeof-tag? tag)
                       (machine! :asm (str "the asm operand " x " declared by typeof: not yet outlined")))
+                    ;; (865's fix round, F9) nor a type the function declares
+                    (when-let [b (block-type-tag tag (:btypes *p*))]
+                      (machine! :asm (str "the asm operand " x " of a type its function declares, " b ": not yet outlined")))
                     ;; (865's fix round, F3) a parameter written as an array or a function: a pointer, its type not as written
                     (when (and (= "place.param" (oname (:op d))) (adjusted-param? tag (:adj-tds *p*)))
                       (machine! :asm (str "the asm operand " x " a parameter written as an array or a function (C adjusts it to a pointer): not yet outlined")))
@@ -3458,7 +3478,9 @@
                         t (get (:otypes *p*) x)
                         y (if own (symbol own) (or (get (:rname *p*) x) (symbol x)))]
                     (when-not (and t (get (:otags *p*) x)) (machine! :asm (str "the asm operand " x " of no declared type: not yet outlined")))
-                    ;; (865's fix round, F2) a register variable, as a local is
+                    ;; (865's fix round, F9 and F2) declared by typeof, or a register variable, as a local is
+                    (when (typeof-tag? (get (:otags *p*) x))
+                      (machine! :asm (str "the asm operand " x " declared by typeof: not yet outlined")))
                     (when-let [l (some #(reg-label (get-in (attrs %) [:c.sub [1] :m])) (get (:vars *p*) x))]
                       (machine! :asm (str "the asm operand " x " a register variable of " l ": its register cannot pass by address: not yet outlined")))
                     (if own
@@ -4850,8 +4872,12 @@
                         (name e)))
         shim-why (into {} (for [[n w] shim-why] [n (if-let [[k v] (outl n)] (if (= k :why) v w) w)]))
         shim-why (apply dissoc shim-why (keys outline))
-        ;; (865's fix round, the review's F3) the typedefs of an array or a function type (a parameter of one adjusted to a
-        ;; pointer)
+        ;; (865's fix round, the review's F9 and F3) the type names a function declares (block-scope typedefs, struct, union
+        ;; and enum tags), and the typedefs of an array or a function type (a parameter of one adjusted to a pointer)
+        btypes (set (for [t tus [o ps] (#'census/walk t)
+                          :when (and (#{"type.typedef" "type.tag"} (oname o)) (some #(= "unit.defn" (oname %)) ps))
+                          :let [n (second (cs/undatum (:c.form (attrs o))))] :when (symbol? n)]
+                      (name n)))
         adj-tds (set (for [t tus [_ o] (k/all-ops [t]) :when (= "type.typedef" (oname o))
                            :let [n (second (cs/undatum (:c.form (attrs o))))]
                            :when (and (symbol? n) (#{:array :fn} (:k (ct (un (get-in (attrs o) [:c.sub [1] :t]))))))]
@@ -4916,7 +4942,7 @@
         own-abort (own-abort? fns defined vars)
         statics (atom (vec (concat (sort ext-vars) (sort (remove #(or (ext-vars %) (and (shim-own %) (not (fault? "shim-static-dup")))) used-vars)))))
         rt (atom #{})]
-    (binding [*p* {:outline outline :outlined (atom {}) :otypes otypes :otags otags :adj-tds adj-tds :shim-own (if (fault? "shim-static-dup") {} shim-own)
+    (binding [*p* {:outline outline :outlined (atom {}) :otypes otypes :otags otags :btypes btypes :adj-tds adj-tds :shim-own (if (fault? "shim-static-dup") {} shim-own)
                    :gattrs gattrs :recs recs :tdnames tdnames :shape shape :shims shims :ext-vars ext-vars :uchar uchar :no-builtin no-builtin :defined defined :rname rname :externs externs :vars vars :statics statics :rt rt
                    :snames (atom {}) :smembers (atom {}) :smut (into (into (static-muts unit) ext-vars) asm-objs) :taken (atom #{}) :bstatics (atom []) :strs (atom [])
                    :sbits (atom {}) :saligns (atom {}) :spacked (atom {}) :vtypes (atom {}) :vops (atom {})
