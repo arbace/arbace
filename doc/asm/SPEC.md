@@ -194,7 +194,9 @@ runs; gas and llvm-mc are the oracle tier's, from AX2 and AR2 on (the stated enc
 
 Queue 871's rules (after-tag 214 and 215; the VM's recommendation, built so, for the user to rule): the object level's judge
 (test/asm/object_judge.ae) takes the run's corpora from the works it is given, not from the rows it read, so a work that wrote
-no row has its recorded rows `recorded, not run` (the round trip's judge holds the planned corpora so already). Two empty sides
+no row has its recorded rows `recorded, not run` (the round trip's judge holds the planned corpora so already); a recorded
+non-pass keeps its result and class (the round trip's: its recorded result and the class of its recorded reason; the object
+level's: its recorded class), another fails (`recorded as ...`; until 871 only a recorded `:pass` was held). Two empty sides
 cannot meet: the round trip compares in one process the source with its forms, print and reread, and an empty source is an
 empty program (the object round trip's `:no-code`, no pass). Planted cases: test/judges/asm.bash.
 
