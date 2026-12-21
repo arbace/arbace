@@ -2330,7 +2330,10 @@ the long double conversions and comparisons that 737's routines leave.
 
 Each fixture runs natively as the evaluator and as ci (`flatrun --nodes`), against its `.out`, and its row bounds its steps by
 kind, so a template lost fails the row. At the base each steps; each control is a rule broken at emission, caught by its run's
-output or status.
+output or status. The limit of (d) has a row on each side (queue 891): native-big's bounds its copies and fills from below too
+(`flat.copy:40-70`, `flat.zero:40-60`; 56 and 49 of its 63 and 55 are the 1031-byte ones), so a limit raised past 1031 bytes,
+4096 as built first, fails it (7 and 6 left; 2048 the same). 4096 fails native-cut's `calls cut` too (big8 and big1 cut
+again), and so does 1023 (kilo's 1024-byte callees then without a native entry). A limit of 1025 to 1030 is caught by neither.
 
 | fixture | its steps at the base | at the tip | controls |
 |---|---|---|---|
