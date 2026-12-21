@@ -924,6 +924,14 @@ unprototyped function get the default argument promotions, derived.
 `compound-lit`'s elements are an initializer list's (§6.9): `(compound-lit (struct point) :x 1 :y 2)`.
 A compound literal is an lvalue with storage (6.5.3.6), not a constant: `lit` (§8) is never one.
 
+One in a block, neither `static` nor `constexpr`, has automatic storage, even in a static object's initializer: its address is
+no address constant (6.6), so a block-scope static object's initializer that takes it is refused, gcc 15.2's "initializer
+element is not constant" (queue 885: main's runs of 885's anon-statics.c, `static int *a = (int[]){10};` in a function; clang
+23's "not a compile-time constant"; ci built it as a static). check.ae's `auto-complit-address?` asks `&` of one, of its member or
+element, and one of array type converted to a pointer; not an element of a brace-enclosed list (the type it initializes unknown
+there), nor an element or member read from one (its value, which gcc may fold); a `static` one (`(static int[]){10}`, C23) is
+static (`c.judge-test/auto-complit-static-init`, the other shapes owed gcc's runs).
+
 ### 7.8 Control flow notes
 
 - `break` leaves the innermost `while`, `do-while`, `for` or `switch`; `continue` goes to the innermost
@@ -1007,13 +1015,15 @@ nineteen programs run, and queue 885's beside them; `c.judge-test/link-884-run`)
   gcc's call binds to it), else the name, which C's link then refuses as gcc's does (`roundeven-fold`, `builtin-calls`). The
   plain names are gcc's builtins too, in C23 and the GNU modes (builtins.def's DEF_C23_BUILTIN; not -std=c17 and before, nor
   `-fno-builtin`): a call of `roundeven` of a constant, a function of that name and type the unit declares and does not define,
-  is folded alike (queue 885, gcc's answer r12: 2; a definition makes the name the unit's function, c-decl.cc's merge_decls).
+  is folded alike (queue 885, gcc's answer r12: 2; at c17 gcc's link refuses `roundeven`, as ci's). One the unit defines too
+  is gcc's builtin all the same (2), clang's and ci's function (12): §7.9, the user's decision 98, open.
 
 These are gcc's answers now, no longer open: queue 884's shapes beside each rule (data/884, the main host's runs of 2026-12-21:
 dead/ y01 to y19 at -std=gnu23 and -std=c23, run/ r01 to r19) are in the tables, and ci gives gcc's answer on every one (queue
 885: y04 to y09, y15 and y19 were kept, y01 to y03 not asked, r12, r17 and r19 differed). y14 (`_exit (0); und (1);`) is dropped
 at gnu23 and kept at c23, where `_exit` is no builtin, by gcc and ci alike; y17 (`({ und; })`'s value) is kept. The shapes queue
-885 adds beside its rules (884-run's `-` rows) are owed gcc's runs (the branch author's .tmp/for-main/885/). Anything the walk
+885 adds beside its rules (884-run's other twenty rows) are gcc's answers too (data/885, the main host's runs of 2026-12-21),
+ci's on every one but the two that define roundeven (§7.9, decision 98). Anything the walk
 does not expect leaves the function's references as they were (every one counts). Queue 884 follows gcc where 880's choices said otherwise: 880 folded only the
 address of what the unit defines (x05 and x11 fold too) and only `n && 0` after simple operands (x01, x03 and x09 fold after a
 call or a volatile object).
@@ -1031,9 +1041,21 @@ differs from gcc on four: it emits neither b252's nor d273's u, and it neither f
 static roundeven (both leave `roundeven` undefined). Of 884's y01 to y19 clang -O0 keeps y08 to y13, y17 and y19 at gnu23
 (gcc: y17 alone), and y14 too at c23 (gcc: y14 and y17; test/c/judge/dead-code/c23-amd64.tsv). Of 884's r01 to r19 it differs
 from gcc on twelve (test/c/judge/884-run/answers.tsv): it links r01 to r03 (status 0) and runs r05 with 0 (no `nowhere`, no
-constructor), folds no roundeven (r06, r09 to r12 refused by `roundeven`), and refuses r15, r16 and r18 (errors).
+constructor), folds no roundeven (r06, r09 to r12 refused by `roundeven`), and refuses r15, r16 and r18 (errors). Of queue
+885's twenty it differs on five: it keeps y-shapes-run's `und`, folds no plain roundeven (roundeven-plain-spellings), calls
+the unit's own roundeven (roundeven-plain-defined and -after, 12), and does not emit obj-static-fn's uncalled static function (0).
 
 ### 7.9 Builtins and GNU expression forms
+
+**A program that defines roundeven** (decision 98, the user's, open; queue 885's second round). gcc 15.2 folds a call of
+`roundeven` of a constant even when the unit defines the function, before the call or after it: the declaration matches the
+builtin's, and the call is folded as `__builtin_roundeven`'s (main's runs, data/885/answers-amd64.txt, 2026-12-21:
+roundeven-plain-defined.c and roundeven-plain-defined-after.c, both 2). clang 23 calls the definition (12 and 12), and so does
+ci (`call-node`: the plain name is folded only when the unit does not define it). The name is reserved (C23 7.1.3: an
+identifier of the library with external linkage), so the program's behaviour is undefined and either answer conforms.
+Proposed (main's recommendation, not ruled): follow gcc, 2 for both, keeping "ci equals gcc on 884-run", the reserved
+identifier the reason the definition need not win. Until the user rules, test/c/judge/884-run/answers.tsv marks the two rows
+`awaiting decision 98` and `c.judge-test/link-884-run` takes ci's 12.
 
 `__builtin_*` functions are callees: `(__builtin_expect x 1)`, `(__builtin_memcpy d s n)`. The checker
 knows gcc's builtins the corpora and musl's headers use (122 distinct in c-torture/execute, 13 in musl

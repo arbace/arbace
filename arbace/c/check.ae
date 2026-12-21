@@ -2998,6 +2998,38 @@
 
 (declare ptr-conv!)
 
+(defn- auto-complit-address?
+  "Queue 885 (main's runs of 885's anon-statics.c: gcc 15.2's \"initializer element is not constant\", clang 23's \"not a
+  compile-time constant\"): whether a block-scope static object's initializer `init` (the object's type `t`) takes the address of
+  a compound literal of automatic storage, which is no address constant (C23 6.6, 6.7.10): `&` of one, of a member or an element
+  of one, or one of array type converted to a pointer (an operand of any form, or the whole initializer of an object that is no
+  array). A static or constexpr compound literal is none; one in an operand of sizeof, alignof, typeof or _Generic is not
+  evaluated. Not asked: an element of a brace-enclosed list, the type it initializes unknown here (a struct's array member from
+  an array compound literal, GNU's extension, would be no address), and an element or a member read from one (its value)."
+  [t init]
+  (letfn [(auto? [x] (and (seq? x) (= 'compound-lit (first x)) (not (:static (meta x))) (not (:constexpr (meta x)))))
+          (arr? [x] (let [tf (second x)]
+                      (or (and (seq? tf) (= 'array (first tf)))
+                          (and (symbol? tf) (= :array (:k (unq (try (parse-type tf) (catch Exception _ nil)))))))))
+          (root [x] (cond (auto? x) x
+                          (and (seq? x) (symbol? (first x)) (str/starts-with? (name (first x)) ".-")) (root (second x))
+                          (and (seq? x) (= 'aget (first x))) (root (second x))
+                          :else nil))
+          (bad? [x top]
+            (cond
+              (vector? x) (boolean (some #(bad? % false) x))
+              (not (seq? x)) false
+              ('#{sizeof sizeof-type alignof alignof-type typeof typeof-unqual generic stmt-expr types-compatible? offsetof} (first x)) false
+              (= 'init (first x)) (boolean (some #(bad? % true) (rest x)))
+              (= 'addr (first x)) (or (some? (root (second x))) (bad? (second x) false))
+              (= 'compound-lit (first x)) (or (and (auto? x) (not top) (arr? x)) (boolean (some #(bad? % true) (drop 2 x))))
+              ;; an element or a member read from one: its value, not its address (not asked: gcc may fold it)
+              (and (or ('#{aget arbace.core/deref ->} (first x)) (and (symbol? (first x)) (str/starts-with? (name (first x)) ".-")))
+                   (auto? (second x)))
+              (boolean (or (some #(bad? % true) (drop 2 (second x))) (some #(bad? % false) (drop 2 x))))
+              :else (boolean (some #(bad? % false) (rest x)))))]
+    (bad? init (= :array (:k (unq t))))))
+
 (defn- flex-init
   "What a braced initializer init gives the flexible array members of an object of type t (a structure's last member, or a
   structure's last member's, GNU; in a union's members and an array's elements), by the walker: {:bytes the most bytes one is
@@ -3856,7 +3888,10 @@
                     (when (:nested fi) (err! "initialization of flexible array member in a nested context"))
                     (when (and (not (file-scope?)) (not (:static m)) (not (:extern m)) (not (:thread_local m)) (not (:constexpr m))
                                (or (pos? (long (or (:bytes fi) 0))) (:given fi)))
-                      (err! "non-static initialization of a flexible array member")))
+                      (err! "non-static initialization of a flexible array member"))
+                    ;; queue 885: a block-scope static object's initializer takes no automatic compound literal's address
+                    (when (and (not (file-scope?)) (:static m) (not (:constexpr m)) (auto-complit-address? t init))
+                      (err! "initializer element is not constant")))
                 _ (when (:constexpr m) (constexpr-check! t init r))
                 _ (when rs (when r (.put rs init r)) (constexpr-walk! t init rs))
                 ;; c-tails: a constexpr union's initialized member, the only one a constant expression may read

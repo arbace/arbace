@@ -2827,6 +2827,40 @@
       (put-files w {"p.nodes" p1})
       (is (= 0 (sh-status {} (or (System/getenv "CIRUN") ".tmp/ci/cirun") (str w "/p.nodes")))))))
 
+(deftest auto-complit-static-init
+  ;; queue 885 (main's runs of 885's anon-statics.c, data/885/answers-amd64.txt): a block-scope static object's initializer that
+  ;; takes an automatic compound literal's address is refused, as gcc 15.2 refuses it ("initializer element is not constant",
+  ;; clang 23 "not a compile-time constant"; C23 6.6, 6.7.10). anon-statics-auto.c is gcc's and clang's case; the other shapes are
+  ;; the same rule's, read from gcc's source (initializer_constant_valid_p), owed gcc's runs (the branch's .tmp/for-main/885/round2/)
+  (let [h (host/load-host "test/c/host")
+        dir "test/c/judge/reproducible"
+        w (str (System/getProperty "user.dir") "/.tmp/ci-judge-test-auto-complit")
+        u (run/read-unit h ["-std=gnu23" "-w"] dir "anon-statics-auto.c")]
+    (is (= :check-error (:status u)))
+    ;; both of line 8's statics (gcc's first at 8:39, its grep -m1's)
+    (is (= "8: initializer element is not constant; 8: initializer element is not constant" (:message u)))
+    ;; [refused? the function]: each in its own unit
+    (doseq [[refused text]
+            [[true "int f (void) { static int *p = &(int){3}; return *p; }"]
+             [true "int f (void) { static int *p = &((struct S){1, 2}).b; return *p; }"]
+             [true "int f (void) { static int *p = &(int[]){1, 2}[1]; return *p; }"]
+             [true "int f (void) { static int *p = (A2){1, 2}; return *p; }"]
+             [true "int f (void) { static int *p = 1 ? (int[]){1} : 0; return *p; }"]
+             [true "int f (void) { static long q = (long) (int[]){1}; return q != 0; }"]
+             ;; a static or constexpr literal, an unevaluated one, a value read from one, an automatic object's, a struct's value
+             [false "int f (void) { static int *p = (static int[]){4}; return *p; }"]
+             [false "int f (void) { static int *p = &(static int){3}; return *p; }"]
+             [false "int f (void) { static int x = sizeof (int[]){1, 2}; return x; }"]
+             [false "int f (void) { static int x = (int[]){1, 2}[1]; return x; }"]
+             [false "int f (void) { int *p = (int[]){10}; static int *q; q = p; return *q; }"]
+             [false "int f (void) { static struct S s = (struct S){5, 6}; return s.b; }"]
+             [false "static int *p = (int[]){10}; int f (void) { return *p; }"]]]
+      (put-files w {"v.c" (str "struct S { int a, b; };\ntypedef int A2[2];\n" text "\nint main (void) { return 0; }\n")})
+      (let [v (run/read-unit h ["-std=gnu23" "-w"] w "v.c")]
+        (if refused
+          (is (= ["3: initializer element is not constant" :check-error] [(:message v) (:status v)]) text)
+          (is (= :ok (:status v)) (str text ": " (:message v))))))))
+
 (deftest asm-input-operands
   ;; queue 885 (after-tag 295): an empty-template asm with no output evaluates its inputs that have a side effect, in order, as gcc
   ;; 15.2 does (r17: gcc 5, ci was 0); a volatile one alike (test/c/judge/asm-inputs/README.md). Each built, linked and run on cirun
@@ -2871,10 +2905,18 @@
                          (= :link-unresolved (:class r))
                          (str "link " (str/join "," (mapcat #(str/split (second %) #" ") (re-seq #"\(([^()]*)\)(?:;|$)" (str (:message r))))))
                          :else (str (name (:status r)) ": " (:message r)))))))]
-    (is (= 38 (count rows)))
-    ;; gcc's column agrees with ci's wherever gcc ran the program; clang's differs on twelve
-    (is (= 19 (count (remove #(= "-" (nth % 2)) rows))))
-    (is (= 12 (count (filter #(and (not= "-" (nth % 3)) (not= (nth % 2) (nth % 3))) rows))))
-    (doseq [[p std gcc _ ci] rows]
-      (when (not= "-" gcc) (is (= gcc ci) (str p ": ci's column is gcc's")))
+    (is (= 39 (count rows)))
+    ;; gcc ran every program (884's r's, data/884; queue 885's, data/885) and clang's differs on seventeen. ci's column is gcc's,
+    ;; but on the two rows awaiting the user's decision 98 (doc/c/SPEC.md §7.9: a unit that defines roundeven, a reserved
+    ;; identifier; gcc folds the call, clang and ci call the definition). A link's NAMES in gcc's column are its first undefined
+    ;; reference (the command's grep -m1), ci's first
+    (is (= 39 (count (remove #(= "-" (nth % 2)) rows))))
+    (is (= 17 (count (filter #(and (not= "-" (nth % 3)) (not= (nth % 2) (nth % 3))) rows))))
+    (is (= ["roundeven-plain-defined" "roundeven-plain-defined-after"]
+           (map first (filter #(str/starts-with? (str (nth % 5 nil)) "awaiting decision 98") rows))))
+    (doseq [[p std gcc _ ci note] rows]
+      (if (str/starts-with? (str note) "awaiting decision 98")
+        (is (= ["status 2" "status 12"] [gcc ci]) (str p ": " note))
+        (is (or (= gcc ci) (and (str/starts-with? gcc "link ") (str/starts-with? ci (str gcc ","))))
+            (str p " -std=" std ": ci's column is gcc's")))
       (is (= ci (answer p std)) (str p " -std=" std)))))
