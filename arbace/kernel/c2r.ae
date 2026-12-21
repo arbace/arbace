@@ -3410,6 +3410,10 @@
                     _ (when-not x (machine! :asm (str "an asm operand not a name (" (pr-str e) "): not yet outlined")))
                     ds (vec (distinct (map :pv (get (:cnames @*f*) x))))
                     gv (contains? (:vars *p*) x)]
+                ;; (865's fix round, the review's F1) a nested function's operand named as another function of its tree's
+                ;; object (an enclosing function's local hides the file-scope object; its captured statics are not read here)
+                (when (contains? (:enames @*f*) x)
+                  (machine! :asm (str "the asm operand " x " in a nested function, a name another function of its tree declares (an enclosing function's object): not yet outlined")))
                 (cond
                   (> (count ds) 1) (machine! :asm (str "the asm operand " x " declared twice in the function: not yet outlined"))
                   (and (seq ds) gv) (machine! :asm (str "the asm operand " x " a local's and a file-scope object's name: not yet outlined"))
@@ -3813,6 +3817,8 @@
                                    :decls {} :callees #{} :slocals (set (keys caps)) :frames (set (keys caps))
                                    :fname (str (get (:rname *p*) name)) :cname name
                                    :folds (fold-heads op) :ret rt :ret-bool (and (not void?) (bool-c? ret))
+                                   ;; (865's fix round, F1) a nested function's names another function of its tree declares
+                                   :enames (get (:fenames *p*) (:id (k/op-opts op)))
                                    ;; queue 865: each parameter's type as its declaration writes it (outline-stmt)
                                    :ptags (into {} (for [[path e] (:c.sub (attrs op)) :when (and (= 2 (count path)) (= 2 (first path)) (:name e))]
                                                      [(:name e) (get-in e [:m :tag])]))}
@@ -4587,8 +4593,9 @@
 
 (defn- nested-frames
   "The unit's nested functions: {:ftop {DEFN-ID TOP-ID} :fcaps {TOP-ID {PLACE-VALUE {:op DECL :owner NAME :name C-NAME}}}
-  :fbad {TOP-ID [CAUSE WHY]}}, each top-level function's captured objects (a place value a nested function names, declared by
-  an enclosing one) and the tops whose captures cannot be statics (:nested refused, :shape not yet)."
+  :fbad {TOP-ID [CAUSE WHY]} :fenames {DEFN-ID #{C-NAME}}}, each top-level function's captured objects (a place value a
+  nested function names, declared by an enclosing one), the tops whose captures cannot be statics (:nested refused, :shape
+  not yet) and each nested function's names another function of its tree declares (865's fix round, F1)."
   [tus fns facts]
   (let [defined (set (map :name fns))
         dname (fn [o] (get-in (attrs o) [:c.sub [1] :name]))
@@ -4630,6 +4637,12 @@
                         ;; the names the top's functions declare (a nested function's name hiding one, rustc's E0618: 777's M6)
                         tlocals (set (for [[o] w :when (and (#{"place.local" "place.param"} (oname o)) (not (extern-obj? (:c.res (attrs o)))))]
                                        (or (:c.name (attrs o)) (:name (:c.res (attrs o))))))
+                        ;; (865's fix round, the review's F1) each nested function's names that another function of the
+                        ;; top's tree declares (an enclosing one's, a sibling's: a superset of what may hide a file-scope name
+                        ;; or be captured), its outlined operands' (outline-stmt)
+                        tdecls (for [[o ps] w :when (and (#{"place.local" "place.param"} (oname o)) (not (extern-obj? (:c.res (attrs o)))))]
+                                 [(did (last (filter #(= "unit.defn" (oname %)) ps))) (or (:c.name (attrs o)) (:name (:c.res (attrs o))))])
+                        enames (into {} (for [[d] nested :let [i (did d)]] [i (set (for [[oi n] tdecls :when (not= oi i)] n))]))
                         ;; the nested functions naming an enclosing frame's object
                         capturing (for [[d] nested
                                         :when (some (fn [[o]] (some #(contains? caps %) (operands o))) (#'census/walk d))]
@@ -4659,11 +4672,12 @@
                                 (some #(when (and (reenters? %) (not (fault? "nested-reenter")))
                                          [:nested (str "the function " % " may be active twice while a nested function names its objects: a frame per activation, gcc's trampoline")])
                                       (sort owners)))]]
-              {:top (did top) :ids (map (comp did first) nested) :caps caps :bad bad :tlocals tlocals})]
+              {:top (did top) :ids (map (comp did first) nested) :caps caps :bad bad :tlocals tlocals :enames enames})]
     {:ftop (into {} (for [{:keys [top ids]} per i (cons top ids)] [i top]))
      :fcaps (into {} (for [{:keys [top caps]} per :when (seq caps)] [top caps]))
      :fbad (into {} (for [{:keys [top bad]} per :when bad] [top bad]))
-     :tlocals (into {} (for [{:keys [top tlocals]} per] [top tlocals]))}))
+     :tlocals (into {} (for [{:keys [top tlocals]} per] [top tlocals]))
+     :fenames (into {} (mapcat :enames per))}))
 
 (def ^:private panic-marker
   "K3-S5 (queue 831): the demo's panic handler's argument to panic(), what the handler judge finds in a Rust run's output"
@@ -4863,7 +4877,7 @@
                    :snames (atom {}) :smembers (atom {}) :smut (into (into (static-muts unit) ext-vars) asm-objs) :taken (atom #{}) :bstatics (atom []) :strs (atom [])
                    :sbits (atom {}) :saligns (atom {}) :spacked (atom {}) :vtypes (atom {}) :vops (atom {})
                    :va-names (va-names unit)
-                   :ftop (:ftop nf) :fcaps fcaps :fbad (:fbad nf) :ndup ndup :fesc fesc :bsnames bsnames
+                   :ftop (:ftop nf) :fcaps fcaps :fbad (:fbad nf) :fenames (:fenames nf) :ndup ndup :fesc fesc :bsnames bsnames
                    :own-abort own-abort}]
       (let [results (vec (for [f fns]
                            (let [fc (crung (:name f))
