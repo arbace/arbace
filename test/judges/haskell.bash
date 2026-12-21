@@ -27,6 +27,12 @@ s=$(st "(arbace.repr.haskell/compare-forms-module {:modules {\"p/M.hs\" {:out \"
 judge "control: two equal reads are $s" "$([ "$s" = :ok ]; echo $?)"
 s=$(st "(arbace.repr.haskell/compare-text \"$d/M.hs\" \"$d/o/M.tree\" nil nil nil nil)")
 judge "control: an empty source printed empty is $s" "$([ "$s" = :ok ]; echo $?)"
+# rule 2 holds: every level's rows are the corpus's planned modules. M's trees are equal; N's job left nothing: a failing row
+echo '{:packages [{:name "p" :modules {M "M.hs" N "N.hs"}}]}' > "$d/corpus2.edn"
+mkdir -p "$d/r2/o/p" "$d/r2/c/p.trees"; cp "$d/w/o/M.tree" "$d/r2/o/p/M.hs.tree"; cp "$d/w/o/M.tree" "$d/r2/c/p.trees/M.hs.tree"
+printf 'M 1 1\n' > "$d/r2/o/p/M.hs.lines"; cp "$d/r2/o/p/M.hs.lines" "$d/r2/c/p.trees/M.hs.lines"
+ae -m arbace.repr.haskell compare --corpus "$d/corpus2.edn" --orig "$d/r2/o" --cand "$d/r2/c" --known "$d/none" > "$d/out2" 2>&1; s=$?
+judge "rule 2 (held): a planned module whose job left no tree fails the run (exit $s: $(grep -o '[0-9]* modules, [0-9]* equal' "$d/out2"))" "$([ $s = 1 ] && grep -q '2 modules, 1 equal' "$d/out2"; echo $?)"
 # rule 3: a known row names its status. Module p/M.hs: no trees at all (:no-original, a death before the helper wrote them)
 echo '{:packages [{:name "p" :modules {M "M.hs"}}]}' > "$d/corpus.edn"
 cmp_known() { # KNOWN-VALUE: cmd-compare's exit status with p/M.hs listed so
