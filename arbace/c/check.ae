@@ -3677,6 +3677,15 @@
                         :else false))))]
     (walk x)))
 
+(defn- eff-of
+  "Items 381 and 386 (decision 86, gcc 15.2's answer data/885w v94, 22): the result r of a conversion, a unary `+` or `-`, an
+  arithmetic, shift, bitwise or comparison operator, marked :eff where an operand's value hides a side effect (:eff):
+  fold-const.cc's fold_unary (a tcc_unary code) and fold_binary (tcc_binary, tcc_comparison) move the operator into a
+  COMPOUND_EXPR operand, which keeps the effect (`(double) __imag__ (vd + 1.0i)` no constant to __builtin_constant_p, v94;
+  `__imag__ (side () + 2.5i) * 2.0` converted to isnanf's float a temporary, item 386: converted-effect?)."
+  [r & os]
+  (if (and (map? r) (some :eff os)) (assoc r :eff true) r))
+
 (defn- operand-effects
   "Item 378's round (decision 86, gcc 15.2's answers data/885v: v54 54, v56 56, v58 68): whether evaluating x, the operand form
   of `__real__` or `__imag__` (r its result), has a side effect gcc keeps (TREE_SIDE_EFFECTS), as far as the form shows it:
@@ -3774,7 +3783,7 @@
                     pt (promote t (:bits r))]
                 (when-not (or (arith-type? t) (#{:invalid :vector} (:k t)) (and (= h '+) (ptr-type? t)))
                   (err! (str "wrong type argument to unary " h)))
-                (emit! (case h
+                (emit! (eff-of (case h
                          ;; a signaling NaN stays one under + and - (the sign alone changes; review 027's finding 8)
                          + (with-cv (res pt :v (:v r) :dec (:dec r) :snan (:snan r) :snan-const (:snan-const r) :ld (:ld r))
                                     (:cv r))
@@ -3787,17 +3796,17 @@
                                   :ld (when-let [l (:ld r)] (.negate ^java.math.BigDecimal l)))
                              ;; item 333: a complex constant's parts negated (q02's -1.0i), each one that is a constant (data/885r)
                              (when-let [[re im] (:cv r)] [(some-> re neg-part) (some-> im neg-part)]))
-                         (res pt))))
+                         (res pt)) r)))
               (loop [acc (ex (first args)) xs (next args)]
                 (if xs
-                  (recur (emit! (binary h acc (ex (first xs)))) (next xs))
+                  (recur (let [b (ex (first xs))] (emit! (eff-of (binary h acc b) acc b))) (next xs))
                   acc)))
-            (% << >> < <= > >=) (emit! (binary h (ex (first args)) (ex (second args))))
+            (% << >> < <= > >=) (let [a (ex (first args)) b (ex (second args))] (emit! (eff-of (binary h a b) a b)))
             ;; item 359's round A, family 7 (decision 86, gcc 15.2's answer data/885z f6g, 7): `x == NaN` (`!=`) of an operand x
             ;; of a real floating or integer type with no side effect (operand-effects :none) and a NaN constant, either order,
             ;; is fold's constant 0 (1), x dropped: `nan-obj-val`, :nanv, read by __builtin_constant_p alone (the builder's
             ;; cfold folds the condition, its side effect kept: arbace.c.build's nan-object-cmp?)
-            (== !=) (let [[a b] args ra (ex a) rb (ex b) r (binary h ra rb)]
+            (== !=) (let [[a b] args ra (ex a) rb (ex b) r (eff-of (binary h ra rb) ra rb)]
                       (emit! (if-let [v (when (nil? (:v r)) (nan-obj-val h a ra b rb))] (assoc r :nanv v) r)))
             not (let [r (ex (first args)) c (const-truth r)]
                   (when (instance? Double (:v r)) (feat! :cc-float-fold))
@@ -3880,7 +3889,9 @@
                          cv (when (= :complex (:k ut))
                               (cond (:cv r) (complex-pcv (first (:cv r)) (second (:cv r)) (:of ut))
                                     (and (some? (:v r)) (not= :complex (:k (unq (:t r))))) (complex-cv r (lit-type 0) (:of ut))))]
-                     (emit! (with-cv (res ut :v v :vla-expr (:vla-expr r) :ld ld :nfp (or (:nfp r) (float-type? (unq (:t r))))) cv))))
+                     ;; items 381 and 386 (decision 86, gcc 15.2's answer data/885w v94, 22): a conversion of a value that hides
+                     ;; a side effect hides it too (fold-const.cc's fold_unary: a tcc_unary code over a COMPOUND_EXPR stays one)
+                     (emit! (eff-of (with-cv (res ut :v v :vla-expr (:vla-expr r) :ld ld :nfp (or (:nfp r) (float-type? (unq (:t r))))) cv) r))))
             sizeof (let [r (unevaluated (comp var-size? :t) (ex (first args)))]
                      (when (bit-field? r) (err! "'sizeof' applied to a bit-field"))
                      (emit! (if (var-size? (:t r)) (res t-ulong) (sizeof-res (:t r)))))

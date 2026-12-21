@@ -258,6 +258,13 @@ command with each row's `-std`):
   `__builtin_constant_p` of `__builtin_roundeven (__imag__ (side () + 2.5i))` is 0 (b12, 17), of `__imag__ *p` 1 (b13, 2), of
   `__imag__ (d = 2.0)` 0 (b14, 13); and `if (__imag__ a[i])` of a volatile index folds, the read kept (b15, 4; clang keeps
   `nowhere`).
+- v94, data/885w (main's answer 2026-12-21 20:00 UTC), items 381 and 386 (decision 86): `__builtin_constant_p ((double)
+  __imag__ (vd + 1.0i))` is 0 (22; clang 22 too): fold_unary moves the conversion into the COMPOUND_EXPR `(vd + 0.0, 1.0)`,
+  which keeps its side effect, and fold_binary does the same for a binary operator or a comparison (fold-const.cc); ci gave 12
+  at aeca3484d. b16, b17 and b20 (the VM's probes .tmp/for-main/885b, gcc's and clang's columns owed, `-`), item 386, by that
+  mechanism: `if (__builtin_isnanf (__imag__ (side () + 2.5i) * 2.0))` keeps `nowhere` (b16; ci 41 at aeca3484d), its
+  conversion to float a temporary; `__builtin_roundevenl (__imag__ (side () + 2.5i) + 0.5)` calls roundevenl (b17; ci 44);
+  `__builtin_constant_p (__imag__ (side () + 2.5i) * 2.0)` is 0 (b20, 30; ci 20).
 
 `answers.tsv`: each program, its `-std` (and its other options), gcc's answer, clang's, ci's, and a note: `status N` (the exit
 status), `link NAMES` (the link refuses the names; gcc's and clang's columns hold the first undefined reference their link
