@@ -928,30 +928,70 @@ and only those). ci builds dead code as any other, and no run reaches it; what c
 (doc/core/SPEC.md §13.12: `kept-refs`, `unresolved-fns`). The builder's `dead-forms` marks, in each function's body, the
 statements, declarations and operands gcc -O0 drops, and a reference built inside one is owned by `::dead`, which nothing
 reaches (`unreached`: the candidate's `:unreached`, which the kernel's fragment unit carries). gcc's table is
-test/c/judge/dead-code/ (92 programs, gcc's answer for each; `c.judge-test/dead-code-link`). What it drops is what control cannot
-reach once the conditions are folded:
+test/c/judge/dead-code/ (104 programs, gcc's answer for each; `c.judge-test/dead-code-link`), and test/c/judge/869-left/ (nine,
+`c.judge-test/link-869-left`). What it drops is what control cannot reach once the conditions are folded:
 - **The arm or operand a folded condition excludes**: of `?:` (and GNU's `?:` of two), `&&`, `||`, `__builtin_choose_expr`, `if`,
   `while`, `for` (its body and its step), `do`'s condition, and a `switch` on a constant (the cases it does not select, and what
   precedes its first label). A condition folds when it is an integer constant (the checker's value, when it reads no object but a
   `constexpr` one: a `const` object is no constant, s04 and s09), a floating one, `nullptr`, `false`, an enumeration constant, a
-  string, the address of an object or a function the unit defines and no declaration makes weak (e19 to e21, s13), `n == n` and
-  `n != n` of an integer object, `n && 0` and `n || 1` after operands that are numbers or objects neither volatile nor atomic
-  (e07, s10), `(n, 0)` with such operands before (e08, s22), `n & 0` (e24), `!` of one that folds, `__builtin_constant_p` of such an
-  object (0: e14, s14) and `__builtin_expect`'s first operand (s15).
+  string, the address of an object or a function no declaration makes weak (gcc's decl_with_nonnull_addr_p: one the unit defines,
+  e19 to e21, s13; one it only declares, x05; a local, x11; a weak one's is not, x06), `n == n`, `n != n` and `n >= n` of an
+  integer object (x12; `<=`, `<` and `>` by the same rule of gcc's match.pd), `n && 0` and `n || 1` after any operands, which are
+  still evaluated (e07, s10; a call's, x01, x03, x10; a volatile object's, x09: gcc's fold makes them `(f (), 0)`), `(n, 0)` after
+  any operands (e08, s22; x02), `n & 0` and `n * 0` of integers after operands that are numbers or objects neither volatile nor
+  atomic (e24; x04), `!` of one that folds, `__builtin_constant_p` of such an object (0: e14, s14) and `__builtin_expect`'s first
+  operand (s15).
 - **Code no path reaches**: after `return`, `goto`, `break`, `continue`, a loop that has no exit (its condition folds true and no
   `break` of its own is reached), a `switch` or an `if`/`else` that never completes, a statement expression that does not
-  complete, and a call of a function that does not return: abort and exit by their names (gcc's builtins), `__builtin_unreachable`,
-  `__builtin_trap`, any other by `_Noreturn` or `noreturn`. A label is reached by falling into it, by a `goto` of reached code (u16's
-  label, reached only from itself, is not; s20's, inside `if (0)`, is), by its address taken or a nested function's `goto`; an
-  `asm goto` makes every label reached.
-- **gcc -O0 keeps** (the eight): `0 * und (n)` (e09), `0 ?: und (1)` (e28), s20's label, a loop with a `break` (u09), code after a
-  conditional `abort` (u19), a `const` object's condition (s04, s09), and what a plain static function that dead code alone names
-  calls (g01: gcc emits the function, queue 869). A `static inline` one is not emitted (g02, g03, g04).
+  complete, and a call of a function that does not return: abort, exit and `_Exit` by their names (gcc's builtins; x07), `_exit`
+  too in a GNU mode (x08: builtins.def's DEF_EXT_LIB_BUILTIN), `__builtin_unreachable`, `__builtin_trap`, any other by
+  `_Noreturn` or `noreturn`. A label is reached by falling into it, by a `goto` of reached code (u16's label, reached only from
+  itself, is not; s20's, inside `if (0)`, is), by its address taken or a nested function's `goto`; an `asm goto` makes every label
+  reached.
+- **A statement without side effects** (queue 884, after-tag 253): gcc's gimplifier throws away an expression statement whose
+  expression has none, and what it names: a function designator, its address, either cast to void (e253, f253, g253:
+  `nowhere;`, `&nowhere;`, `(void) nowhere;`), wherever control stands. A statement expression's value (its last statement, a
+  block's last) is no such statement. `free-statement?`.
+- **gcc -O0 keeps** (the nine): `0 * und (n)` (e09), `0 ?: und (1)` (e28), s20's label, a loop with a `break` (u09), code after a
+  conditional `abort` (u19), a `const` object's condition (s04, s09), the address of a weak object (x06), and what a plain static
+  function that dead code alone names calls (g01: gcc emits the function, queue 869). A `static inline` one is not emitted (g02,
+  g03, g04).
+- **What gcc emits of a static function** (`static-lazy`, queue 869; 884's after-tags 252 and 273): every one, called or not, but
+  one declared `inline` or `always_inline` up to its definition and made a constructor, a destructor or `used` by no declaration.
+  Of `always_inline` and `noinline` the first given counts and the other is ignored (attribs.cc's exclusions, over the
+  declarations so far, in decl-attr-items' order: b252's `noinline` then `always_inline` emits u and refuses its link, c252's
+  other order does not). A block-scope declaration of the function counts for constructor, destructor and `used`: gcc merges it
+  into the function (d273: a block's `extern void u (void) __attribute__ ((constructor));` emits the static inline u, a
+  constructor).
+- **An asm's operands** (884's after-tag 252): gcc keeps every operand of an asm it keeps, so a name in one counts (a252: `"i"
+  (u)` alone makes the static inline u emitted). The checker types an empty template's operands and the builder builds them for
+  their references alone (`asm-refs!`); what an operand evaluates is lower-asm's, as before.
+- **The roundeven builtins** (884's after-tag 253): gcc folds `__builtin_roundeven`, `roundevenf` and `roundevenl` of a constant
+  (as a condition folds: not a `const` object's value; ties to even, h253), else it calls the library's function of that name,
+  which musl 1.2.6 lacks: ci calls the function the unit defines or declares under the name, its own static one included (i253:
+  gcc's call binds to it), else the name, which C's link then refuses as gcc's does (`roundeven-fold`, `builtin-calls`).
 
-Only these forms were asked of gcc; a form outside the table keeps its references until gcc's answer for it is in the table: a
-condition after an operand with side effects (`f () && 0`, `(f (), 0)`), `n * 0`, the address of an object the unit only declares,
-`_Exit` and `_exit` (twelve programs for the main host, x01 to x12, in the branch author's .tmp/for-main/880-dead/). Anything the walk does not
-expect leaves the function's references as they were (every one counts). clang's answers for the 92 are not recorded.
+Only these forms were asked of gcc; a form outside the tables keeps its references until gcc's answer for it is in them: `(f,
+0)`, `*f` and `f == 0` as statements, `!f` of a function only declared, `f () * 0` and `f () & 0` (gcc's match.pd keeps an
+operand with side effects), `vn * 0` of a volatile object, the address of a member (the branch author's .tmp/for-main/884/dead/,
+y01 to y19, with ci's answers). The shapes beside each rule that `c.judge-test/link-869-left` takes from gcc's source (noinline
+on an earlier declaration, used and destructor in a block, an asm's output operand, each roundeven spelling folded, a `const`
+object's operand not) are owed gcc's runs too (.tmp/for-main/884/run/). Anything the walk does not expect leaves the function's
+references as they were (every one counts). Queue 884 follows gcc where 880's choices said otherwise: 880 folded only the
+address of what the unit defines (x05 and x11 fold too) and only `n && 0` after simple operands (x01, x03 and x09 fold after a
+call or a volatile object).
+
+**clang 23's column, recorded and never followed** (data/880/clang-23-amd64.tsv, test/c/judge/dead-code/clang-23-amd64.tsv; the
+main host's clang 23.1.5, 2026-12-20, the same command): ci follows gcc's column. Of the 92, clang -O0 keeps 25 and gcc -O0 8;
+they differ on 23:
+
+| kept by clang -O0 only (20) | kept by gcc -O0 only (3) |
+| --- | --- |
+| e07, e08, e18, e19, e20, e21, e22, e24, s06, s10, s12, s16, s17, s18, s21, s22, s24, s25, u12, u17 | g01, s04, s09 |
+
+Of x01 to x12 clang -O0 keeps x01 to x04 and x09 to x12 besides x06 (gcc: x06 alone). Of the nine of 869-left, clang 23
+differs from gcc on four: it emits neither b252's nor d273's u, and it neither folds h253 nor binds i253's call to the unit's
+static roundeven (both leave `roundeven` undefined).
 
 ### 7.9 Builtins and GNU expression forms
 
@@ -1002,8 +1042,12 @@ calls) is the call's function, and so is a static one its own unit defines (a he
 library builtin whose function musl 1.2.6 defines and whose prototype the checker has (repr/c's parser prelude,
 `math-builtin-fns`, `sign-builtin-fns`) is musl's call, as gcc -O0 makes it (`builtin-aliases`: the lowering's f and l math names,
 `frexpf`, `ldexpl`, `powl`, and the review's 42 musl-defined names but `siglongjmp`, which has no prototype, and `dprintf`,
-`vdprintf`, `reallocarray` and `strcasestr`, which are no builtins of gcc's). `__builtin_fabsf128`, `fabsf64x` and
-`fabsd32/64/128/64x` convert their operand to the builtin's type, as `copysignf128` does. `__has_builtin` agrees with the builder:
+`vdprintf`, `reallocarray` and `strcasestr`, which are no builtins of gcc's). `__builtin_roundeven`, `roundevenf` and
+`roundevenl` (`builtin-calls`, prototypes in `math-builtin-fns`) are no builtins ci implements either: gcc folds one of a constant
+and else calls the library's function of the name, which musl lacks, so ci folds it as gcc does and else calls the function of
+that name, the unit's own static one first, and C's link refuses an undefined one by name (queue 884, §7.8).
+`__builtin_fabsf128`, `fabsf64x` and `fabsd32/64/128/64x` convert their operand to the builtin's type, as `copysignf128` does.
+`__has_builtin` agrees with the builder:
 c/target/has.tsv is gcc 15.2's answers (gcc's `names_builtin_p`, gcc/c/c-decl.cc: 1 for every builtin function gcc declares), so
 the builder builds the builtins that answer 1: `__builtin_extract_return_addr` and `__builtin_frob_return_addr` (the address
 unchanged, x86-64), `__builtin_ia32_pause` (no effect), `__builtin_return` (the function returns the value its `__builtin_apply`
@@ -1556,18 +1600,20 @@ The SysV x86-64 psABI's, which gcc follows (cc's `abi.go` holds the same tables 
   bit, never straddling a unit's boundary for their type (a field that does not fit starts the next
   unit); `T : 0` ends the unit; an unnamed bit-field does not affect the struct's alignment; plain `int`
   bit-fields are signed. Measured: `struct { char a; int b : 3; char c; }` has size 4, `c` at 2.
-- A **flexible array member** adds no size beyond the alignment it imposes. An object of static storage whose
-  initializer sets it (GNU) is as large as the initializer, designated, braced or not (after-tag 264; build.ae's `flex-extra`).
-  An automatic one whose initializer gives the member an element is refused, gcc 15.2's error "non-static initialization of a
-  flexible array member" (after-tag 271; main's run of `struct X x = { 1, { 2, 3, 4 } };` in a function; check.ae's
-  `flex-init`, the walker's count): the elements would lie past the object's storage. The checker refuses it designated,
-  in elided braces and as a string too, and takes a `constexpr` one and a compound literal; gcc's answers for those are owed
-  (the branch's .tmp/for-main/271-flex/). Of any object, a flexible array member given an element below the object's own
-  members (a union's member's, a structure member's, an array element's) is refused, gcc 15.2's "initialization of flexible
-  array member in a nested context" (879's review 6 (a): main's run of fx1.c; c-typeck.cc's pop_init_level, constructor_depth
-  above 2), and a string for one in an array's element (process_init_element's in_array_p); a string for one in a union's
-  member is taken (check.ae's `flex-init`, the walker's `*iw-levels*`). Beyond fx1.c these follow gcc's source; its runs are
-  owed (the branch's .tmp/for-main/271-nested/).
+- A **flexible array member** adds no size beyond the alignment it imposes. An object of static storage whose initializer sets it
+  (GNU) is as large as the initializer, designated, braced or not (after-tag 264; build.ae's `flex-extra`). An automatic one whose
+  initializer gives the member an element is refused, gcc 15.2's error "non-static initialization of a flexible array member"
+  (after-tag 271; main's run of `struct X x = { 1, { 2, 3, 4 } };` in a function; check.ae's `flex-init`, the walker's count): the
+  elements would lie past the object's storage. gcc refuses it designated, in elided braces, as a string, with empty braces (any
+  initializer of the member, `{}` too: the walker's `:flex-given`) and in a compound literal in a block, and takes a `constexpr`
+  one (queue 884: main's runs of data/880/for-gcc/271-flex; ci did not refuse the empty braces nor the compound literal). A
+  `static` compound literal and one at file scope are static (gcc's source; their runs owed, the branch author's
+  .tmp/for-main/884/run/). Of any object, a flexible array member given an element below the object's own members (a union's
+  member's, a structure member's, an array element's) is refused, gcc 15.2's "initialization of flexible array member in a nested
+  context" (879's review 6 (a): main's run of fx1.c; c-typeck.cc's pop_init_level, constructor_depth above 2), and a string for
+  one in an array's element (process_init_element's in_array_p); a string for one in a union's member is taken (check.ae's
+  `flex-init`, the walker's `*iw-levels*`). gcc's runs agree on each of data/880/for-gcc/271-nested (queue 884); an automatic
+  object's member in a nested context has both errors, the nested context's first (n6.c).
 - **Enumerated types**: with a fixed underlying type, that type; else gcc's choice from the values (values needing 65 to 128
   bits: `unsigned __int128`, or `__int128` when one is negative, gcc 15.2's c-decl.cc finish_enum 10175-10205 with
   c-common.cc's c_common_type_for_size; queue 826, after-tag 42, `test/c/run/enum-wide.c`: `enum { A = -1, B =
@@ -1700,7 +1746,7 @@ CS3 (a): what the reader reads and the printer prints, but ci and cf2g refuse by
 | ~~GNU nested functions (`c/defn` in a block)~~ | in since 2026-11-17 (CS321 (a), the user; doc/C23-SURVEY.md, "As built: GNU nested functions"): a command of their own, a static chain through a global per nested function, the enclosing locals in frame memory, a non-local goto as a longjmp to a jmp_buf set at the enclosing function's entry |
 | ~~`__real__`, `__imag__` (`real`, `imag`)~~ | in since 2026-11-17 (h-c-run, doc/C23-SURVEY.md, "As built: h-c-run"): a complex operand's part, an lvalue of a complex object's |
 | a function of another calling convention (`ms_abi`, `preserve_none`) | ci calls by the target's one convention; refused wherever the attribute stands since queue 873 (§5.6, "Calling conventions") |
-| inline assembly (`c/asm` in a function, extended `asm`) with a template | the target's instructions; musl's are natives in `crt`. An empty template is in (h-c-run, 2026-11-17): its operands parsed from the text, a tied output given its input's value converted, the operands' side effects evaluated. A file-scope basic `asm` is in (queue 522c, the user's decision of 2026-11-22): its templates assembled by repr/asm and arbace.asm's amd64 assembler, each `.text` label a function of machine code (`(mcode ...)`), run on x86i over ci's memory by the System V ABI (go/arbace/cix86; tools/cirun's and cf2g's programs, not the executable's embedded ci); not yet relocations or data sections. `__builtin_apply_args` and `__builtin_apply` are in too, over ci's arguments in gcc's x86-64 block layout (no machine runs them) |
+| inline assembly (`c/asm` in a function, extended `asm`) with a template | the target's instructions; musl's are natives in `crt`. An empty template is in (h-c-run, 2026-11-17): its operands parsed from the text, a tied output given its input's value converted, the operands' side effects evaluated, and what every operand names counted by C's link (queue 884, §7.8). A file-scope basic `asm` is in (queue 522c, the user's decision of 2026-11-22): its templates assembled by repr/asm and arbace.asm's amd64 assembler, each `.text` label a function of machine code (`(mcode ...)`), run on x86i over ci's memory by the System V ABI (go/arbace/cix86; tools/cirun's and cf2g's programs, not the executable's embedded ci); not yet relocations or data sections. `__builtin_apply_args` and `__builtin_apply` are in too, over ci's arguments in gcc's x86-64 block layout (no machine runs them) |
 | ~~GNU vector types (`vector_size`, `__builtin_shufflevector`, `__builtin_convertvector`)~~ | in since 2026-11-17 (CS320 (a), the user; doc/C23-SURVEY.md, "As built: GNU vector types"): lanes in memory, element-wise operators, comparisons, subscripts, broadcast, the shuffles, `convertvector`, SSE2's `cmp*pd` and `movmskp[ds]`; the `_mm_*` functions of Arbace's headers still declared only |
 | `__int128` beyond `+ - * / % << >> & \| ^ ~`, comparisons and conversions | the survey's CS3 (a): `__int128` arithmetic is in, its library (`printf` has none) and atomics out |
 | ~~`_Decimal32/64/128` arithmetic and conversions~~ | in since queue 522 (CR3 (a), the user's decision of 2026-11-22): BID in software (crt's WType Dec), musl's `printf` still prints none |

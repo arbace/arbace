@@ -17,6 +17,11 @@ the gnu17 column): the forms 880 left outside the table, each a reference to `un
 `_Exit` (x07), `_exit` (x08), a volatile object before `&& 0` (x09), `side () || 1` (x10), the address of a local (x11), `n >= n`
 (x12). gcc drops every one but x06. So 95 dropped and 9 kept of the 104.
 
+`clang-23-amd64.tsv`: clang 23.1.5's answers (the main host's, 2026-12-20, data/880/clang-23-amd64.tsv and the x's), at -O0 and
+-O2, recorded beside gcc's and never followed: of the 92 it keeps 25 at -O0, and differs from gcc's -O0 on 23 (doc/c/SPEC.md §7.8
+lists them); of the x's it keeps x01 to x04 and x09 to x12 besides x06.
+
 `c.judge-test/dead-code-link` (bin/ci judge-test) requires C's link (arbace.c.build's kept-refs and unresolved-fns) to name
-`und`, `ug` or `h` exactly where gcc's -O0 column says kept. The rule: doc/c/SPEC.md §7.8, "Dead code and the link".
+`und`, `ug` or `h` exactly where gcc's -O0 column says kept, and counts clang's column. The rule: doc/c/SPEC.md §7.8, "Dead code
+and the link".
 Arbace's own, under the EPL-1.0 (LICENSE.md: test/c/judge/).
