@@ -95,14 +95,22 @@ command with each row's `-std`):
     imaginary part 1.0 makes the condition true, and the call is made (19); clang's link refuses `nowhere`, and so did ci's.
   - v19, `(1e308 + 0.0i) * (10.0 + 0.0i)`: MPC's product of two complex constants, which do_mpc_ckconv declines whole.
   - v20, `__builtin_constant_p (2.0 * 1.0i) ? 20 : 30`: a complex constant is a constant (20 with both); ci gave 30 (item 362).
+- n24 to n27, data/885r too, item 363 (decision 86): an ordered comparison with a NaN constant folds only at the jump that
+  tests it (item 353's c10 rule).
+  - n25, `if (!(__builtin_nan ("") < 1.0)) return 125; return nowhere ();`: gcc's link refuses `nowhere`
+    (invert_tree_comparison refuses the comparison under trapping math, and the jump tests a temporary); clang gives 125,
+    and so did ci, whose cfold folded `!` of the comparison's `:cfv`.
+  - n26, `if (__builtin_nan ("") < 1.0 && 1) return nowhere (); return 126;`: 126 with both (fold's `x && 1` is x).
+  - n24, `__builtin_constant_p (__builtin_nanl ("") < 1.0L) ? 124 : 125`: 125, a long double's comparison no constant either
+    (clang 124); n27, `int x = __builtin_nan ("") < 1.0; if (x) ...`: an object's value, not folded by either.
 
 `answers.tsv`: each program, its `-std` (and its other options), gcc's answer, clang's, ci's, and a note: `status N` (the exit
 status), `link NAMES` (the link refuses the names; gcc's and clang's columns hold the first undefined reference their link
 printed, the command's grep -m1), `error` (the compiler's error; ci's checker refuses r14 as gcc does). clang's is recorded,
 never followed: it differs from gcc's on twelve of 884's nineteen, on five of queue 885's twenty, on one of queue 891's
 four, on one of item 318's seven, on one of data/885f2's thirteen (w3, `error`), on five of data/885c's six (q06, q01 to q04),
-on two of data/885p's four (x2, c08), on two of data/885q's three (n22, v11) and on three of data/885r's eight (v14, v17, v18)
-(doc/c/SPEC.md §7.8).
+on two of data/885p's four (x2, c08), on two of data/885q's three (n22, v11) and on five of data/885r's twelve (v14, v17,
+v18, n24, n25) (doc/c/SPEC.md §7.8).
 
 `c.judge-test/link-884-run` (bin/ci judge-test) reads each, links it with musl under its id (arbace.c.runtime/check-unresolved),
 runs it on cirun, and requires ci's column, and gcc's on every row gcc answered.

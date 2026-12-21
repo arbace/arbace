@@ -3782,6 +3782,15 @@
 
 (declare cfold)
 
+(def ^:dynamic *cfv-jump*
+  "Item 363 (decision 86, gcc 15.2's answers data/885r: n25 keeps nowhere, n26 folds, 126): whether cfold may read a comparison's
+  :cfv here (an ordered comparison with a NaN constant, which gcc folds only at the jump that tests it, item 353's c10 rule).
+  The condition itself, an operand of && or || (each its own jump: gimplify's shortcut_cond_r; n26's `x && 1`), the predicate
+  of ?: (n23) and a comma's last operand may; under `!` it may not (invert_tree_comparison refuses an ordered comparison under
+  trapping math, so the jump tests a temporary: n25), nor through __builtin_expect (a call's value at -O0; main's answer owed,
+  data/885s n31)."
+  true)
+
 (defn- fold-andor
   "&& (h and) or || (h or) of the operands xs folded: false or true, nil when not known. A constant operand that decides it
   decides it, after any operands, which are still evaluated (n && 0: e07, s10; queue 884: f () && 0, x01, x03; a volatile
@@ -3837,8 +3846,9 @@
                                               :else nil))
         ;; item 353's fix-up (decision 86, gcc 15.2's answers data/885p c10, 80, and data/885q n22, 123): an ordered comparison
         ;; with a NaN constant, no constant (__builtin_constant_p 0), folds false as a condition (the checker's :cfv)
-        (and (some? (:cfv r)) (const-free? c)) (nonzero (:cfv r))
-        (= h 'not) (let [f (cfold (first args))] (when (some? f) (not f)))
+        (and *cfv-jump* (some? (:cfv r)) (const-free? c)) (nonzero (:cfv r))
+        ;; item 363 (decision 86, gcc 15.2's answer data/885r n25): ! folds its operand's constant, not a comparison's :cfv
+        (= h 'not) (let [f (binding [*cfv-jump* false] (cfold (first args)))] (when (some? f) (not f)))
         (#{'and 'or} h) (fold-andor h args)
         ;; the operands before evaluated, whatever they are (queue 884: (f (), 0), x02)
         (= h 'comma) (cfold (last args))
@@ -3857,7 +3867,7 @@
         ;; the address of a name, or of a member of one (queue 885: gcc's answer y15, `!&gs.b`)
         (= h 'addr) (when (defined-address? (place-entry (first args))) true)
         (string-form? c) true
-        (#{"__builtin_expect" "__builtin_expect_with_probability"} hn) (cfold (first args))
+        (#{"__builtin_expect" "__builtin_expect_with_probability"} hn) (binding [*cfv-jump* false] (cfold (first args)))
         :else nil))))
 
 (defn- invariant?
