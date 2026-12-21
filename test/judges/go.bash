@@ -2,7 +2,8 @@
 # repr/go's round trip judge (bin/lib/repr-go/check, under bin/repr-go roundtrip) held to queue 871's rules
 # (test/judges/lib.bash), with a stub Go (goroot/bin/go: its build copies the stub gocmp, its list names three packages) and a
 # stub gocmp whose results the case sets (a result per package, or `die`: it kills the worker that ran it, which then prints no
-# line). Rule 2: every corpus entry has its line. Rule 1 does not apply: gocmp's
+# line). Rule 2: every corpus entry has its line. Rule 3: a known level names the status it expects (`:LEVEL` a failure,
+# `:LEVEL/error` an error), and a level recorded non-pass in the reference keeps its status. Rule 1 does not apply: gocmp's
 # tree level parses both sides (an empty file does not parse: an error), and the text level compares the print with the
 # source. JUDGES_BASE=REV: REV's bin/lib/repr-go/check.
 here=$(cd "$(dirname "$0")/../.." && pwd)
@@ -44,6 +45,10 @@ cat > "$d/reference.edn" <<'X'
 X
 printf '{:known\n [\n  [:package "p1" [:tree] "the reason"]\n ]}\n' > "$d/known.edn"
 judge "rule 2: p2's comparison dies before its line (p3 never runs)" "$([ "$(run 'p2=die')" != 0 ]; echo $?)"
+judge "rule 3: p1's tree recorded :fail in the reference, now an error" "$([ "$(run 'p1=tree=error export=pass code=pass' --reference "$d/reference.edn")" != 0 ]; echo $?)"
+judge "rule 3: p1's tree known as a failure, now an error" "$([ "$(run 'p1=tree=error export=pass code=pass' --known "$d/known.edn")" != 0 ]; echo $?)"
 judge "control: p1's tree fails as recorded and known" "$([ "$(run 'p1=tree=fail export=pass code=pass' --reference "$d/reference.edn" --known "$d/known.edn")" = 0 ]; echo $?)"
+printf '{:known\n [\n  [:package "p1" [:tree/error] "the reason"]\n ]}\n' > "$d/known-error.edn"
+judge "control: p1's tree known as an error (:tree/error), an error" "$([ "$(run 'p1=tree=error export=pass code=pass' --known "$d/known-error.edn")" = 0 ]; echo $?)"
 judge "control: every package passes" "$([ "$(run '')" = 0 ]; echo $?)"
 judges_end

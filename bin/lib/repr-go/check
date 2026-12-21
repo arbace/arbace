@@ -475,10 +475,12 @@ run_controls() {
 run_controls
 trap 'rc=$?; [ "$rc" -eq 0 ] && [ "$ctl_status" -ne 0 ] && exit 1' EXIT
 
-# Known differences: lines "kind path level" of FILE's entries [KIND "PATH" [LEVEL ...] "reason"]
+# Known differences: lines "kind path level status" of FILE's entries [KIND "PATH" [LEVEL ...] "reason"]; queue 871, rule 3:
+# a level names the status it expects, :LEVEL a failure (fail), :LEVEL/error an error (gocmp could not compare)
 known_levels() {
   sed -n 's/^ *\[:\([a-z]*\) "\([^"]*\)" \[\([^]]*\)\].*/\1 \2 \3/p' "$1" |
-    awk '{ for (i = 3; i <= NF; i++) print $1, $2, substr($i, 2) }'
+    awk '{ for (i = 3; i <= NF; i++) { l = substr($i, 2); s = "fail"; if (l ~ /\/error$/) { sub(/\/error$/, "", l); s = "error" }
+                                       print $1, $2, l, s } }'
 }
 
 # Regressions against a reference, else failures
@@ -503,13 +505,13 @@ fi
 unexpected=0
 if [ -n "$known" ]; then
   [ -f "$known" ] || { echo "no known differences file $known" >&2; exit 2; }
-  failing=$(key_status "$results" | awk '$4 == "fail" || $4 == "error" { print $1, $2, $3 }' | sort)
+  failing=$(key_status "$results" | awk '$4 == "fail" || $4 == "error" { print $1, $2, $3, $4 }' | sort)
   listed=$(known_levels "$known" | sort)
   echo "$failing" > "$work/known.failing"; echo "$listed" > "$work/known.listed"
   n_known=$(comm -12 "$work/known.failing" "$work/known.listed" | grep -c . || true)
   unexp=$(comm -23 "$work/known.failing" "$work/known.listed" | grep . || true)
   fixed=$(comm -13 "$work/known.failing" "$work/known.listed" |
-          while read -r k p l; do key_status "$results" | grep -q "^$k $p $l pass\$" && echo "  $k $p $l"; done)
+          while read -r k p l _; do key_status "$results" | grep -q "^$k $p $l pass\$" && echo "  $k $p $l"; done)
   echo "known differences (${known#$root/}): $n_known failing levels as expected"
   [ -n "$fixed" ] && { echo "known differences that now pass (update ${known#$root/}):"; echo "$fixed"; }
   if [ -n "$unexp" ]; then
@@ -531,6 +533,11 @@ if [ -n "$reference" ]; then
                     if ($3 == "missing" && ((k[1] == "package" && !packages) || (k[1] == "test" && !tests) ||
                                             (only != "" && k[2] !~ only) || index(levels, "," k[3] ",") == 0)) next
                     print "  " k[1] " " k[2] " " k[3] ": " $2 " -> " $3
+                  }
+                  # queue 871, rule 3: a level recorded non-pass keeps its status (a recorded failure now an error, a skip
+                  # now a failure); a pass is no regression, and a level this run does not have is the case above
+                  $2 != "pass" && $3 != "pass" && $3 != "missing" && $3 != $2 {
+                    split($1, k, "|"); print "  " k[1] " " k[2] " " k[3] ": " $2 " -> " $3
                   }')
   if [ -n "$regressions" ]; then
     echo "regressions against ${reference#$root/}:"

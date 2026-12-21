@@ -65,7 +65,10 @@ with `--known`, any failure not listed in the known-differences file (`[KIND "PA
 writes the results as a reference: `results.edn` without times, date or candidate path. Queue 871's
 rule 2 (after-tag 214; the VM's recommendation, built so, for the user to rule): every entry of the corpus must have its line
 in the run (a worker killed before it printed one left no row, which neither the counts nor an entry new to the reference
-would miss); a run with entries without their line fails, naming them, and records nothing. Planted cases:
+would miss); a run with entries without their line fails, naming them, and records nothing. Rule 3: a known level names the
+status it expects, `:LEVEL` a failure and `:LEVEL/error` an error (gocmp could not compare), and a level the reference records
+as not passing keeps its status (`fail -> error`, `skip -> fail` are regressions; until 871 a known level took either status
+and the reference held only its passes). Planted cases:
 test/judges/go.bash (a stub Go and gocmp). repr/go's
 round trip keeps its references under `test/repr/go/` (`bin/repr-go roundtrip`,
 [CONVERTER-NOTES.md](CONVERTER-NOTES.md)). The environment overrides the defaults:
