@@ -224,14 +224,16 @@ command with each row's `-std`):
   - n08 `__builtin_nans ("") < 1.0` (108), n09 `1.0 < __builtin_nans ("")` (109) and n10 `__builtin_nans ("") == 1.0` (110): a
     signaling NaN compares as any NaN with HONOR_SNANS off (no -fsignaling-nans): `==` folds 0 in the trees, an ordered
     comparison at the condition's jump (c10). clang folds the three too.
+  - n21 `double d = 1.0; ... if (d == __builtin_nan (""))` (121): match.pd's comparison with a NaN constant folds `x == NaN` to
+    0 and `x != NaN` to 1 under trapping math, x dropped (its ordered comparisons stay: n20). clang keeps `nowhere`.
 
 `answers.tsv`: each program, its `-std` (and its other options), gcc's answer, clang's, ci's, and a note: `status N` (the exit
 status), `link NAMES` (the link refuses the names; gcc's and clang's columns hold the first undefined reference their link
 printed, the command's grep -m1), `error` (the compiler's error; ci's checker refuses r14 as gcc does). clang's is recorded,
 never followed: it differs from gcc's on twelve of 884's nineteen, on five of queue 885's twenty, on one of queue 891's
 four, on one of item 318's seven, on one of data/885f2's thirteen (w3, `error`), on five of data/885c's six (q06, q01 to q04),
-on two of data/885p's four (x2, c08), on two of data/885q's three (n22, v11) and five of item 359's round A's nineteen (p08,
-p09, p10, p01, p03), on five of data/885r's twelve (v14, v17,
+on two of data/885p's four (x2, c08), on two of data/885q's three (n22, v11) and six of item 359's round A's twenty (p08,
+p09, p10, p01, p03, n21), on five of data/885r's twelve (v14, v17,
 v18, n24, n25), on four of data/885s's eight (n28, v24, v25, v26), on five of data/885t's seven (n38, n50, n49, v34, v37),
 on five of data/885u's eight (n67, n69, v44, v45, v47), on six of data/885v's seven rows (n69b, v49b, v54, v56, v62, v63)
 and on seven of data/885w's eleven (v64, v65, v67, v69, v71, v72, v85) (doc/c/SPEC.md §7.8).

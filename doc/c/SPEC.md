@@ -1193,9 +1193,16 @@ nineteen programs run, and queue 885's beside them; `c.judge-test/link-884-run`)
   the VM's own: 169, the call counted). Built on these and not yet answered (the VM's probes 885v): `||` with 1 (`(vn || 1)
   == 0`, `(side () || 1) != 0`, `(x || 1) == 0`), the constant on the left (`(0 && vn) == 0`), `!= 0` (`(side () && 0) !=
   0`), an assignment or a comma as x, `&ug` (a reference dropped), `?:` and `while`. An object's value is not folded (n27). An object's ordered comparison
-  with a NaN is folded by neither compiler (data/885q's n20, as ci's: 884-run's n20). Folded by gcc and not yet by ci,
-  follow-ups owed (data/885q): an object's `==` with a NaN (n21: match.pd's comparison with a NaN constant takes `==` and `!=`
-  under trapping math). **Item 359's round A:** `__builtin_isless`,
+  with a NaN is folded by neither compiler (data/885q's n20, as ci's: 884-run's n20). **Item 359's round A:** `==` and `!=` of
+  an object and a NaN constant (the checker's quiet NaN, or a signaling one of a tag real_nan reads), in either order, fold
+  false and true as a condition (cfold's `nan-object-cmp?`), as match.pd's comparison with a NaN constant takes `==` and `!=`
+  under trapping math, the object dropped (data/885q's n21, `d == __builtin_nan ("")`, 121; clang keeps `nowhere`; 884-run's
+  row): an object of a real floating or integer type, not volatile nor atomic (simple-operand?). Built on the rule and not yet
+  answered (the VM's probes 885z): the NaN on the left (f6a), an int object (f6c), long double's `!=` (f6d), float's (f6e),
+  `!(d == NaN)` (f6h), a signaling NaN (f6i) and a local (f6j) fold. Kept as the base: a volatile object (f6b), another operand
+  with no side effect (`d + 1.0 == NaN`, f6f), and `__builtin_constant_p (d == NaN)`, 0 (f6g). The object's read stays built
+  (effects? counts the NaN's builtin call as a side effect, so cleaf keeps the condition live): an extern object the unit does
+  not define is still refused by the link (f6k), where gcc drops the read (a finding). Also: `__builtin_isless`,
   `__builtin_isgreater`, `__builtin_islessequal`, `__builtin_isgreaterequal`, `__builtin_islessgreater` and
   `__builtin_isunordered` of two constants are constants, as builtins.cc's fold_builtin_unordered_cmp folds them when the call
   is built (fold_build_call_array_loc): the operands converted to the wider real type (an integer to the real one's),

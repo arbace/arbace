@@ -3952,6 +3952,26 @@
       (every? #(= (not stop) %) fs) (not stop)
       :else nil)))
 
+(defn- nan-object-cmp?
+  "Item 359's round A (decision 86, gcc 15.2's answer data/885q n21, 121: `d == __builtin_nan (\"\")` folds false): whether the
+  operands xs of `==` or `!=` are a NaN constant (the checker's quiet NaN, or a signaling one of a tag real_nan reads,
+  :snan-const) and, in either order, an object of a real floating or integer type that is not volatile nor atomic
+  (simple-operand?), as match.pd's comparison with a NaN constant folds `x == NaN` to 0 and `x != NaN` to 1 under trapping math,
+  x dropped (HONOR_SNANS off: neither operand may signal); its ordered comparisons stay (n20). Another x with no side effect
+  (`d + 1.0`, a conversion's operand) is not taken: no answer covers it (the VM's probes 885z)."
+  [xs]
+  (when (= 2 (count xs))
+    (let [[a b] xs
+          nan? (fn [x] (and (seq? x) (const-free? x)
+                            (let [r (ex-res x) v (:v r)]
+                              (or (and (instance? Double v) (Double/isNaN (double v)))
+                                  (and (nil? v) (:snan-const r) (#{:float :double :ldouble} (:snan r)))))))
+          obj? (fn [x] (and (not (number? x)) (not (char? x)) (simple-operand? x)
+                            (let [t (under (:t (ident-entry x)))]
+                              (and (or (chk/float-type? t) (chk/int-type? t))
+                                   (not (#{:dec32 :dec64 :dec128 :dec64x} (:k t)))))))]
+      (boolean (or (and (nan? b) (obj? a)) (and (nan? a) (obj? b)))))))
+
 (defn- cfold
   "A condition c as gcc 15.2 -O0 folds it (data/880's table): true, false, or nil when not folded. A constant (the checker's,
   when const-free?; a long double's by its exact value, item 332), a floating one, a complex one (item 327), a string, the
@@ -4020,6 +4040,9 @@
                             (let [[a b] args z? #(= 0 (int-value %))]
                               (when (and (:t r) (chk/int-type? (under (:t r))) (or (z? a) (z? b)))
                                 false)))
+        ;; item 359's round A (decision 86, gcc 15.2's answer data/885q n21, 121): `==` and `!=` of an object and a NaN
+        ;; constant (nan-object-cmp?)
+        (and ('#{== !=} h) (nan-object-cmp? args)) (= h '!=)
         ;; an integer object compared with itself (queue 884: >=, x12; <=, < and > by the same rule of gcc's match.pd)
         (#{'== '!= '<= '>= '< '>} h) (when (= 2 (count args))
                                        (let [[a b] args ea (ident-entry a)]
