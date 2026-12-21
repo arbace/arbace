@@ -2851,7 +2851,10 @@
   compares it folds (`!= 2.0`) and its operand's effect is made (the builder's part-effects?). An argument hiding a side effect
   converted with a change of mode is none (converted-effect?: v82's roundevenl calls roundevenl); nil when none."
   [^String b ras]
-  (let [a (first ras) v (:v a) ld (:ld a)
+  (let [a (first ras)
+        ;; item 383's fix-up (data/885b b10): a comma's gimplified value (:gv), its effect kept (:eff)
+        a (if (and (nil? (:v a)) (:gv a)) (assoc a :v (first (:gv a)) :ld (second (:gv a)) :eff true) a)
+        v (:v a) ld (:ld a)
         k (case b "__builtin_roundeven" :double "__builtin_roundevenf" :float :ldouble)
         at (unq (:t a))]
     (when (and (= 1 (count ras)) (number? v) (nil? (:snan a)) (not (:snan-const a)) at (or (int-type? at) (float-type? at))
@@ -3830,10 +3833,14 @@
                   (emit! (if (and ch (or (:ld ch) (wide-formats (:k (unq t)))))
                            (let [[v ld] (conv-res ch t)] (res t :v v :ld ld))
                            (res t :v (when ch (:v ch)))))))
-            comma (let [rs (mapv ex args) l (peek rs)]
-                    ;; cc gives a comma the value of its last operand when that is constant (:av)
-                    (emit! (res (decay (unq (:t l))) :v (when (every? #(some? (:v %)) rs) (:v l)) :av (or (:v l) (:av l))
-                                :ld (when (every? #(some? (:v %)) rs) (:ld l)))))
+            comma (let [rs (mapv ex args) l (peek rs)
+                        all (every? #(some? (:v %)) rs)]
+                    ;; cc gives a comma the value of its last operand when that is constant (:av); item 383's fix-up (decision
+                    ;; 86, gcc 15.2's answer data/885b b10, 41): the value gimplification leaves it, its last operand's
+                    ;; constant (:gv [v ld]) where another operand has none, which roundeven-call takes (no constant else)
+                    (emit! (cond-> (res (decay (unq (:t l))) :v (when all (:v l)) :av (or (:v l) (:av l))
+                                        :ld (when all (:ld l)))
+                             (and (not all) (some? (:v l)) (nil? (:snan l)) (not (:snan-const l))) (assoc :gv [(:v l) (:ld l)]))))
             set! (if (= 2 n)
                    (let [l (ex (first args)) r (ex (second args))]
                      (assign-check l r)

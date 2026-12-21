@@ -250,6 +250,14 @@ command with each row's `-std`):
   - v89 `__imag__ *p`, v90 the same through a pointer to volatile, v91 `__imag__ a[i]`, v92 `__imag__ p->a`, v93 `__imag__ (d
     = 2.0)` and v97 `__imag__ (side (), 2.0)`, each a condition (6 to 15): `__imag__` of a real operand is omit_one_operand's
     0 whatever its shape, its effect kept (v90's read, v93's assignment, v97's call).
+- b8 to b15, data/885b (the VM's probes for item 383, main's answers data/885b, 2026-12-21 22:33 UTC, the same command at
+  gnu23), byte for byte: `if (__builtin_roundeven (2.5) != 2.0)` folds (b8, 1; clang `link roundeven`) and
+  `__builtin_constant_p (__builtin_roundeven (2.5))` is 1 (b9, 8; clang 18), the call of a constant folded in the front end;
+  `if (__builtin_roundeven ((side (), 2.5)) != 2.0)` folds once the comma is gimplified, side () called (b10, 41; clang `link
+  roundeven`; ci kept `nowhere` at item 383's commit e1b4e83ac); `__builtin_roundevenl ((side (), 2.5))` calls roundevenl (b11);
+  `__builtin_constant_p` of `__builtin_roundeven (__imag__ (side () + 2.5i))` is 0 (b12, 17), of `__imag__ *p` 1 (b13, 2), of
+  `__imag__ (d = 2.0)` 0 (b14, 13); and `if (__imag__ a[i])` of a volatile index folds, the read kept (b15, 4; clang keeps
+  `nowhere`).
 
 `answers.tsv`: each program, its `-std` (and its other options), gcc's answer, clang's, ci's, and a note: `status N` (the exit
 status), `link NAMES` (the link refuses the names; gcc's and clang's columns hold the first undefined reference their link
@@ -260,8 +268,8 @@ on two of data/885p's four (x2, c08), on two of data/885q's three (n22, v11) and
 p09, p10, p01, p03, n21) and six of its family 7's eight (f1d, f5i, f6b, f6f, f6g, f6k), on five of data/885r's twelve (v14, v17,
 v18, n24, n25), on four of data/885s's eight (n28, v24, v25, v26), on five of data/885t's seven (n38, n50, n49, v34, v37),
 on five of data/885u's eight (n67, n69, v44, v45, v47), on six of data/885v's seven rows (n69b, v49b, v54, v56, v62, v63)
-on seven of data/885w's eleven (v64, v65, v67, v69, v71, v72, v85), and on all eight of item 383's (v73, v74, v89 to v93,
-v97) (doc/c/SPEC.md §7.8).
+on seven of data/885w's eleven (v64, v65, v67, v69, v71, v72, v85), on all eight of item 383's (v73, v74, v89 to v93,
+v97), and on four of data/885b's eight (b8, b9, b10, b15) (doc/c/SPEC.md §7.8).
 
 `c.judge-test/link-884-run` (bin/ci judge-test) reads each, links it with musl under its id (arbace.c.runtime/check-unresolved),
 runs it on cirun, and requires ci's column, and gcc's on every row gcc answered.

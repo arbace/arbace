@@ -1178,9 +1178,12 @@ nineteen programs run, and queue 885's beside them; `c.judge-test/link-884-run`)
   2.0)` folds after side () is called (v73, 41: gcc folds the call once the argument is gimplified, gimplify_call_expr's
   fold_call_expr); and the builder folds roundeven of a comma by its last operand's constant, the comma's effect made (v74,
   `__builtin_roundeven ((side (), 2.5))`, 43), not where that effect is converted with a change of mode (converted-effect?).
-  Built on these and not yet answered (the VM's probes 885b): `if (__builtin_roundeven (2.5) != 2.0)` folds (b8) and
-  `__builtin_constant_p (__builtin_roundeven (2.5))` is 1 (b9), the call a constant to the checker now; a comma's roundeven
-  in a condition keeps the base's reading (no value, b10), and `__builtin_roundevenl ((side (), 2.5))` calls roundevenl (b11). `__builtin_nan ("")`,
+  gcc 15.2's answers to the VM's probes (data/885b run/, link-884-run's rows): `if (__builtin_roundeven (2.5) != 2.0)` folds
+  (b8) and `__builtin_constant_p (__builtin_roundeven (2.5))` is 1 (b9), the call a constant to the checker now;
+  `__builtin_roundevenl ((side (), 2.5))` calls roundevenl (b11); and a comma's roundeven in a condition folds once the comma
+  is gimplified (b10, 41): the checker gives a comma whose last operand has a value, another operand none, that value as
+  `:gv`, which `roundeven-call` takes (`:eff` set) and nothing else reads, and the builder's `part-effects?` makes such a
+  comma's effect. `__builtin_nan ("")`,
   `__builtin_nanf ("")` and `__builtin_nanl ("")` are constants, the quiet NaN the builder builds (fold_builtin_nan folds them at
   -O0; another argument, a payload, is left to run time), and a NaN part is not 0 (real_compare: q01's `(_Complex double)
   __builtin_nan ("")` true). A NaN compares unordered (fold_relational_const): `==` folds 0, `!=` 1, and an ordered
