@@ -135,6 +135,7 @@
    :fns (ArrayList.)          ; L -> [key name]
    :skeys (HashMap.)          ; static key -> L
    :sts (ArrayList.)          ; L -> [:obj key] | [:n size align ro name] | [:str n esize hex]
+   :anon (atom 0)             ; anon-static's count outside an item
    :entries (HashMap.)})
 
 (defn- item-ref!
@@ -168,6 +169,7 @@
    :aliases (ArrayList.)      ; (fnalias ID TARGET), (alias IDX TARGET OFF)
    :undefined (ArrayList.)    ; (at IDX 0): the objects no unit defines
    :entries (HashMap.)        ; [unit name] -> a file-scope entry (alias targets)
+   :anon (atom 0)             ; anon-static's count outside an item
    :natives #{}})
 
 (def ^:dynamic *u* nil)       ; the unit: {:idx :results :std}
@@ -231,19 +233,43 @@
   (cond (= ro :tls) 2 ro 1 :else 0))
 
 (defn- static-idx
-  "A static object's index, allocated (SIZE ALIGN RO) when new; ro true, false or :tls (a thread-local object)."
-  [key size align ro]
-  (if (:frag *p*)
-    ;; a fragment's own static (a static local, a temporary, a compound literal: its key is new)
-    (let [[l new?] (frag-static! key #(vector :n size align (ro-code ro) (str (if (vector? key) (last key) key))))]
-      (item-ref! [:s l] [:s l])
-      (sph l))
-  (let [^HashMap ss (:statics *p*)]
-    (or (.get ss key)
-        (let [i (swap! (:nstatic *p*) inc)]
-          (.put ss key i)
-          (emit! (list 'static i size align (ro-code ro) (str (if (vector? key) (last key) key))))
-          i)))))
+  "A static object's index, allocated (SIZE ALIGN RO) when new; ro true, false or :tls (a thread-local object). Its name: nm,
+  else the key's last element (an object's name, a nested function's chain)."
+  ([key size align ro] (static-idx key size align ro nil))
+  ([key size align ro nm]
+   (let [nm (or nm (str (if (vector? key) (last key) key)))]
+     (if (:frag *p*)
+       ;; a fragment's own static (a static local, a temporary, a compound literal: its key is new)
+       (let [[l new?] (frag-static! key #(vector :n size align (ro-code ro) nm))]
+         (item-ref! [:s l] [:s l])
+         (sph l))
+       (let [^HashMap ss (:statics *p*)]
+         (or (.get ss key)
+             (let [i (swap! (:nstatic *p*) inc)]
+               (.put ss key i)
+               (emit! (list 'static i size align (ro-code ro) nm))
+               i)))))))
+
+;; Queue 885 (after-tag 288): the statics a function or an object's initializer makes of no name of its own (a static local, a
+;; frame temporary or a compound literal outside a frame) are keyed and named by a count in the item being built, so that the
+;; node program is the same text in every run (an identity's print, java.lang.Object@HASH, named them before) and in both links
+;; (the fragments' and build-program-direct's build each item alone, in the same order). The item: {:key the function's or the
+;; object's key (global-key's; [:obj KEY] for an object), :owner its C name, :n the count}; nil outside one (the program's own
+;; count then, :anon).
+(def ^:dynamic *anon* nil)
+
+(defn- anon-item
+  "The anonymous statics' state of an item: the function or object of key k and C name nm."
+  [k nm]
+  {:key k :owner nm :n (atom 0)})
+
+(defn- anon-static
+  "The next anonymous static of the item being built (*anon*): [KEY NAME], KEY [kind ITEM-KEY N] (unique in the program or the
+  fragment, as the fresh object it replaces was), NAME OWNER.LABEL.N (label: temp, clit or the static local's C name)."
+  [kind ^String label]
+  (let [{:keys [key owner n]} (or *anon* {:key nil :owner nil :n (:anon *p*)})
+        i (swap! n inc)]
+    [[kind key i] (str (when owner (str owner ".")) label "." i)]))
 
 (defn- hex-of ^String [^bytes b]
   (let [sb (StringBuilder.)]
@@ -754,9 +780,11 @@
   "A local object's place (6.2.4: automatic storage), or a static's, with the bytes its initializer gives a flexible array member."
   [e t init]
   (let [loc (cond
+              ;; its key the entry's own (each use finds it), its name the item's count's (queue 885, anon-static)
               (:static (:m e)) {:loc :static :idx (static-idx [:local (:id e)] (+ (size-of t) (flex-extra t init)) (obj-align e t)
                                                                 (let [c (contains? (chk/quals t) :const)]
-                                                                  (if (and (:thread_local (:m e)) (not c)) :tls c)))}
+                                                                  (if (and (:thread_local (:m e)) (not c)) :tls c))
+                                                                (second (anon-static :local (:name e))))}
               (or (and (= :array (:k (unq t))) (:vla (unq t))) (var-size? t))
               (cond-> {:loc :vla :slot (new-slot! :i) :size (new-slot! :i)}
                 ;; a VLA a nested function uses (CS321 (a)): its address mirrored in the frame's memory
@@ -1539,7 +1567,7 @@
   [t]
   (if (and *f* (not *static-init*))
     (list 'fp (frame-alloc! (size-of t) (align-of t)))
-    (list 'g (static-idx [:temp (Object.)] (size-of t) (align-of t) false))))
+    (let [[k nm] (anon-static :temp "temp")] (list 'g (static-idx k (size-of t) (align-of t) false nm)))))
 
 (defn- compound-lit-object
   "A compound literal's object: {:t :a (its address node) :stores (the initializing stores to run before it, none when
@@ -1553,7 +1581,8 @@
         tls? (boolean (:thread_local (meta f)))
         static? (or (:static (meta f)) tls? (nil? *f*) *static-init*)
         a (if static?
-            (list 'g (static-idx [:clit (Object.)] (+ (size-of t) (flex-extra t (apply list 'init els))) (align-of t) (if tls? :tls false)))
+            (let [[k nm] (anon-static :clit "clit")]
+              (list 'g (static-idx k (+ (size-of t) (flex-extra t (apply list 'init els))) (align-of t) (if tls? :tls false) nm)))
             (frame-temp t))
         stores (build-init-stores t a (apply list 'init els) (not static?))]
     (if static?
@@ -3880,7 +3909,8 @@
   "A c/defn: its (code ...) command, or (native ...) for a body of inline assembly; its nested functions' code commands
   (CS321 (a)) in its metadata's :ci/extra, and in :ci/unreached the functions only those nothing reaches reference (queue 869)."
   [f]
-  (binding [*nested* (atom {}) *nested-out* (ArrayList.) *outer* [] *fn-refs* (atom {}) *owner* nil]
+  (binding [*nested* (atom {}) *nested-out* (ArrayList.) *outer* [] *fn-refs* (atom {}) *owner* nil
+            *anon* (when-let [e (ex-res (second f))] (when (map? e) (anon-item (global-key e) (:name e))))]
     (let [cmd (build-code f nil)
           un (unreached @*fn-refs*)]
       (cond
@@ -4387,7 +4417,7 @@
                                                      #(let [fs (atom {:ni 0 :nf 0 :frame 0 :labels {} :locals {} :addressed #{}})
                                                             [l] (frag-static! [:obj k] (fn [] [:obj k]))
                                                             _ (item-ref! [:s l] [:o l nil nil "no definition"])
-                                                            stores (binding [*static-init* true *f* fs]
+                                                            stores (binding [*static-init* true *f* fs *anon* (anon-item [:obj k] (:name e))]
                                                                      (build-init-stores t (list 'g (sph l)) (nth f 2) false))]
                                                         (init-cmd fs stores)))))))))
             inl (binding [*u* u] (inline-only (decls) (:std u)))
@@ -4690,7 +4720,8 @@
             (when init
               (let [fs (atom {:ni 0 :nf 0 :frame 0 :labels {} :locals {} :addressed #{}})
                     rs (ArrayList.)
-                    stores (binding [*static-init* true *f* fs *direct-refs* rs] (build-init-stores t (list 'g idx) (nth f 2) false))]
+                    stores (binding [*static-init* true *f* fs *direct-refs* rs *anon* (anon-item [:obj k] (:name e))]
+                             (build-init-stores t (list 'g idx) (nth f 2) false))]
                 (.add dcands {:k k :obj true :refs (vec rs)})
                 (.add ^ArrayList (:inits *p*) (init-cmd fs stores)))))))
 ;; the functions: static ones always, an external one's strong definition over a weak one

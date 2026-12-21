@@ -315,6 +315,15 @@ the tentative definitions and composite types of 6.9.2 and 6.2.7 are resolved pe
 units as a linker resolves common symbols (gcc 15's default `-fno-common`: two definitions of one
 external object are a link error).
 
+**The node program is the same text in every run** (queue 885, after-tag 288). A static of no name of its own (a static local, a
+compound literal outside a frame, a frame temporary of a static initializer) is keyed and named by a count in its item, the
+function (its nested functions' included) or the object's initializer that makes it: `OWNER.LABEL.N`, the label `temp`, `clit` or
+the static local's C name (`a_ctz_32.debruijn32.1`, musl's). A fresh object keyed and named it before, and its name printed an
+identity (`java.lang.Object@HASH`): 146 of the 2,388 linked programs changed text from run to run. The key is still unique where
+the fresh object made it so (two temporaries never share a static), and both links (the fragments', `link-text`, and
+`build-program-direct`) name each static alike, so `CI_LINK_CHECK` compares their texts as they are.
+`c.judge-test/anon-statics-reproducible` (test/c/judge/reproducible/).
+
 ## 5. Types
 
 ### 5.1 Type forms

@@ -2779,3 +2779,35 @@
         (when-not (System/getenv "CIRUN") (sh-status {} "bin/ci" "cirun-build" "--ensure"))
         (put-files w {"param-mode.nodes" (:text r)})
         (is (= 0 (sh-status {} (or (System/getenv "CIRUN") ".tmp/ci/cirun") (str w "/param-mode.nodes"))))))))
+
+(deftest anon-statics-reproducible
+  ;; queue 885 (after-tag 288): C's node program is the same text in every run. A static of no name of its own (a static local,
+  ;; a compound literal or a frame temporary outside a frame) was keyed and named by a fresh object, its text java.lang.Object@HASH
+  ;; (146 of the 2,388 linked programs, every one with musl's a_ctz_32, changed text from run to run); now by its function's or
+  ;; object's count, each still its own object. Built twice in one process, by both links, and twice in two processes (bin/ci
+  ;; nodes, with musl): the same bytes; run, the program checks that no two of its statics are one (status 0)
+  (when-not (System/getenv "CIRUN") (sh-status {} "bin/ci" "cirun-build" "--ensure"))
+  (let [h (host/load-host "c/target")
+        dir "test/c/judge/reproducible"
+        w (str (System/getProperty "user.dir") "/.tmp/ci-judge-test-reproducible")
+        u (run/read-unit h ["-std=gnu23"] dir "anon-statics.c")
+        _ (is (= :ok (:status u)) (:message u))
+        a (:text (run/nodes [u]))
+        b (:text (run/nodes [u]))
+        names (fn [s] (sort (map second (re-seq #"(?m)^\(static \d+ \d+ \d+ \d+ \"([^\"]*\.\d+)\"\)$" (str s)))))]
+    (is (string? a))
+    (is (= a b) "built twice in one process")
+    (is (= a ((resolve 'arbace.c.build/program-text) ((resolve 'arbace.c.build/build-program-direct) [u]))) "the two links")
+    (is (not (str/includes? (str a) "Object@")))
+    (is (= ["f.a.1" "f.b.3" "f.clit.2" "f.clit.4" "f.cnt.5" "pa.clit.1" "pb.clit.1"
+            "z.temp.1" "z.temp.2" "z.temp.3" "z.temp.4" "z.temp.5" "z.temp.6" "z.temp.7"]
+           (names a)))
+    (put-files w {"a.nodes" (str a)})
+    (is (= 0 (sh-status {} (or (System/getenv "CIRUN") ".tmp/ci/cirun") (str w "/a.nodes"))) "each static its own object")
+    (doseq [i [1 2]]
+      (is (= 0 (sh-status {} "bin/ci" "nodes" "--std=gnu23" "-o" (str w "/p" i ".nodes") (str dir "/anon-statics.c")))))
+    (let [p1 (slurp (str w "/p1.nodes")) p2 (slurp (str w "/p2.nodes"))]
+      (is (= p1 p2) "built in two processes, with musl")
+      (is (not (str/includes? p1 "Object@")))
+      (put-files w {"p.nodes" p1})
+      (is (= 0 (sh-status {} (or (System/getenv "CIRUN") ".tmp/ci/cirun") (str w "/p.nodes")))))))

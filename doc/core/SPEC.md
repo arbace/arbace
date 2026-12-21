@@ -826,8 +826,9 @@ Ruled by the user, 2026-12-16: Q1 to Q8 each (a), as recommended. The options st
   parameter forms (their names and lines), so one type declared twice gives two unequal maps. Types are compared with `:proto`
   as a boolean at every depth: the raising emits no implicit conversion between two such types, and judge 5 holds them equal.
 - **The lowering's judge** compares the node programs with the names of statics that have no name made equal
-  (`Object@[0-9a-f]+` to `Object@`). Those names print an identity's hash (`build/static-idx`), and a rebuilt identity prints
-  another one. `arbace.c.runtime`'s `normalize` makes them equal for the same reason. musl's units, which have no `main`, are
+  (`Object@[0-9a-f]+` to `Object@`). Those names printed an identity's hash (`build/static-idx`), and a rebuilt identity printed
+  another one; since queue 885 (after-tag 288) the builder names them by their item's count (doc/c/SPEC.md §4.5), the same in
+  every run, and `arbace.c.runtime`'s link check compares the texts as they are. musl's units, which have no `main`, are
   judged by their fragments (`build/unit-fragment`, printed).
 - **Implicit conversions are raised for:**
   - lvalue conversion and decay;
