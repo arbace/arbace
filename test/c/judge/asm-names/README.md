@@ -107,3 +107,11 @@ built at the last round before gcc answered, are gcc's answers too.
 Item 384's probes: data/885b chk/'s b6 and b7, byte for byte, with main's gcc 15.2 answers (2026-12-21 22:33 UTC, line 1 each):
 `extern int a; static int a;` in a block with no file-scope a (b6), and `extern int a; int a;` in main before the file's `int a;`
 (b7), are "declaration of 'a' with no linkage follows extern declaration": no definition merged with the block's extern yet.
+
+Item 389: data/885b chk/'s b21 to b24, byte for byte, with main's gcc 15.2 answers (2026-12-21 22:56 UTC; clang refuses nested
+functions, and its messages are not followed): a label that a `__label__` declares, used only by a nested function's goto and
+never defined, is "label 'out' used but not defined" at the declaration (b21, line 1: c-decl.cc's pop_scope); a label defined
+twice is "duplicate label 'a'" at the second (b22, line 3: define_label); a label declared twice in one `__label__` is
+"duplicate label declaration 'a'" (b23, line 2: declare_label; the reader now keeps the declaration's line); and a nested
+function's definition of its enclosing function's declared label is "duplicate label 'out'" (b24, line 3: define_label finds
+the other function's label, C_DECLARED_LABEL_FLAG). ci accepted the four at aeca3484d.

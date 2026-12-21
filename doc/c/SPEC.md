@@ -1019,7 +1019,12 @@ thirteen shapes, data/885/round2, gcc's answer ci's on each; clang refuses the s
 
 - `break` leaves the innermost `while`, `do-while`, `for` or `switch`; `continue` goes to the innermost
   loop's step or condition. `(goto :L)` jumps anywhere in the function (§7.2's rule on declarations).
-- A label's scope is the function (6.2.1); GNU's `__label__` narrows it to a block.
+- A label's scope is the function (6.2.1); GNU's `__label__` narrows it to a block. **Item 389** (decision 86, gcc 15.2's
+  answers data/885b b21 to b24; asm-names' rows; ci accepted the four at aeca3484d): a function's label defined twice is
+  "duplicate label 'L'" at the second, and so is a nested function's definition of a label a `__label__` around it declares
+  (c-decl.cc's define_label); a label one `__label__` declares twice is "duplicate label declaration 'L'" (declare_label); a
+  declared label some goto uses, the function's own or a nested function's, and the function never defines is "label 'L' used
+  but not defined" at the declaration (pop_scope).
 - **`setjmp`/`longjmp`** are library functions (7.13) with the usual restrictions on where `setjmp`
   may be called; their forms are calls. ci implements them as natives (the survey's §6.5).
 

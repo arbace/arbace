@@ -4472,9 +4472,16 @@
   declare_label): kept in the top scope (:labels), where the functions nested in the block see them, and in the function's
   :declared-labels."
   [f]
-  (let [^ArrayList s (cx :scopes) i (dec (.size s)) sc (.get s i)]
-    (.set s i (assoc sc :labels (into (or (:labels sc) #{}) (rest f))))
-    (when-let [^HashSet d (cx :declared-labels)] (doseq [l (rest f)] (.add d l)))
+  (let [^ArrayList s (cx :scopes) i (dec (.size s)) sc (.get s i) ^HashSet d (cx :declared-labels)]
+    ;; item 389 (decision 86, gcc 15.2's answer data/885b b23, line 2): a label the block declares again is c-decl.cc's
+    ;; declare_label "duplicate label declaration 'L'"
+    (binding [*line* (line-of f)]
+      (reduce (fn [seen l] (when (contains? seen l) (err! (str "duplicate label declaration '" (name l) "'"))) (conj seen l))
+              (or (:labels sc) #{}) (rest f)))
+    ;; item 389: the declaring function's set kept beside the labels (:label-owner), where a nested function's goto marks
+    ;; one used ([:used L]), and each label's line ([:line L N]) for labels-check!
+    (.set s i (assoc sc :labels (into (or (:labels sc) #{}) (rest f)) :label-owner d))
+    (when d (doseq [l (rest f)] (.add d l) (.add d [:line l (line-of f)])))
     nil))
 
 (defn- own-gotos
@@ -4489,9 +4496,40 @@
       gotos
       (let [^HashSet own (cx :declared-labels) out (ArrayList.)]
         (doseq [g gotos :let [l (second g)]]
-          (when-not (and (contains? enc l) (not (.containsKey labels l)) (not (.contains own l)))
+          (if (and (contains? enc l) (not (.containsKey labels l)) (not (.contains own l)))
+            ;; item 389: the enclosing function's label used (TREE_USED), for its labels-check!
+            (when-let [^HashSet o (some #(when (contains? (:labels %) l) (:label-owner %)) (reverse (cx :scopes)))]
+              (.add o [:used l]))
             (.add out g)))
         out))))
+
+(defn- labels-check!
+  "Item 389 (decision 86, gcc 15.2's answers data/885b b21, b22 and b24), at the end of a function definition (its body
+  `body`, its labels and gotos): a label the body defines twice (its `label` forms, not a nested function's) is c-decl.cc's
+  define_label \"duplicate label 'L'\" at the second (b22, line 3), and so is one a `__label__` of an enclosing function's
+  block declares (b24, line 3: lookup_label finds that function's label, C_DECLARED_LABEL_FLAG); a label the function's
+  `__label__` declares, used by a goto of its own or of a nested function and never defined, is pop_scope's \"label 'L' used
+  but not defined\" at its declaration (b21, line 1)."
+  [body ^HashMap labels ^ArrayList gotos]
+  (let [seen (HashSet.)
+        enc (into #{} (mapcat :labels) (cx :scopes))
+        ^HashSet own (cx :declared-labels)]
+    (letfn [(walk [x]
+              (cond (and (seq? x) (= 'c/defn (first x))) nil
+                    (and (seq? x) (= 'label (first x)))
+                    (let [l (second x)]
+                      (when (or (not (.add seen l)) (and (contains? enc l) (not (some-> own (.contains l)))))
+                        (binding [*line* (line-of x)] (err! (str "duplicate label '" (name l) "'"))))
+                      (doseq [y (drop 2 x)] (walk y)))
+                    (or (seq? x) (vector? x)) (doseq [y x] (walk y))
+                    :else nil))]
+      (doseq [x body] (walk x)))
+    (when own
+      (doseq [l (filter #(not (vector? %)) (seq own))
+              :when (and (not (.containsKey labels l))
+                         (or (.contains own [:used l]) (some #(= l (second %)) gotos)))]
+        (binding [*line* (or (some #(when (and (vector? %) (= :line (first %)) (= l (second %))) (nth % 2)) (seq own)) *line*)]
+          (err! (str "label '" (name l) "' used but not defined")))))))
 
 (declare check-var*)
 
@@ -4766,6 +4804,7 @@
           (binding [*cx* (assoc *cx* :fn-name n :fn-ret (:ret ft) :fn-inline-ext @inline-ext :labels labels :gotos gotos :declared-labels (HashSet.))
                     *vm-scope* #{}]
             (check-block-items body)
+            (labels-check! body labels gotos)
             (check-jumps! labels (own-gotos labels gotos))))))
     (note-fn-def! @node-key)))
 
