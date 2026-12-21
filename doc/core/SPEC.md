@@ -3703,11 +3703,30 @@ K3-BRIEF §3, each calling many of the unit's functions), and ci ran no `asm got
    (a) declares what a function the shim holds whole names, a text the shim prints as written, which the outlined
    statement is not), and a local or a parameter named in a type has no file-scope declaration at all. Fixture
    c2r-asm-outline-type-names.c (four functions' reasons pinned, `c2r-expect:`), failing at 84d998efa (sized and names_fs
-   outlined, the other two refused as `declared by typeof`).
+   outlined, the other two refused as `declared by typeof`). Item 356 (item 354's finding n1): an enumerator a function
+   declares has no :entry in the checker's resolution (it resolves to its value), and F9's block-type-tag reads tags and
+   typedefs only, so `enum { LK = 3 }; int al[LK];` was outlined as `int (*c2r_p0)[LK]`, LK undeclared at the shim's
+   file scope (gcc's "'LK' undeclared here (not in a function)" on the finding's shim). Now such an operand is refused by
+   name, `the asm operand al of a type naming the enumerator LK its function declares: not yet outlined` (block-enum over
+   translate-program's :benums: the constants of each enum a function's tree defines, in a block-scope declaration, a
+   local's type, sizeof's operand or a typedef, and of each enum its definition's own data defines, a parameter's type
+   or the return type: one of file scope, but the shim prints no definition it does not hold). :benums is the whole
+   program's, as F9's :btypes is, so a file-scope enumerator spelled as one a function declares is refused too (never a
+   wrong shim). An enumerator of a file-scope declaration is the shim's, which prints the unit's file-scope declarations,
+   and stays outlined. A function the shim holds whole prints the enum's definition with it, so nothing is refused there
+   (c2r-asm-held-block-enum.c, `c2r-run: equal`, its `enum { HK = 3 };` pinned). Refused, not folded: the checker gives
+   the array size's value (`{:v 3}` at the tag's path), so `int (*c2r_p0)[3]` could be printed as item 328 keeps an
+   immediate, but that is a type other than the declaration writes, 865-D11 (c)'s printer in part (an enumerator under
+   a cast or a typeof in the type would need the rest of it), while 865-D11 (a) refuses by name an operand whose type
+   names what the shim's file scope lacks, as F9 refuses a type its function declares; item 328's fold is of a value the
+   asm reads, not of a type. Fixture c2r-asm-outline-block-enum.c (five functions' reasons pinned, `c2r-expect:`; the
+   file-scope enumerator's file_enum outlined), failing at 1e484edbb (all six outlined).
 
    **865-D11, an outlined operand's type names refused, not declared** (not ruled). Options: (a) refused by name, as
    above; (b) declared as item 354 declares a file-scope declaration's names (an internal object owned with its alias, a
    declared one extern), a local's or a parameter's still refused; (c) the shim's parameter typed by the checker's type
    (no printer of a checker's type as a C type name exists in c2r, 865-D6 (b)'s gap). *Recommended and taken: (a)*: it
    keeps 865-D1's rule that the outlined statement's objects are the Rust's and 865-D2's ruled refusal; (b) or (c) when
-   the kernel scan counts such operands (the percpu locals' `typeof(var)` are the likely ones).
+   the kernel scan counts such operands (the percpu locals' `typeof(var)` are the likely ones). Item 356 takes (a) for an
+   enumerator a function declares too (not ruled); its alternative, the enumerator's value folded into the type as the
+   checker resolved it, is (c) in part.
