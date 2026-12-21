@@ -1,6 +1,7 @@
 #!/bin/bash
 # The asm crops' judges (x86-64, arm64, riscv64) held to queue 871's rules (test/judges/lib.bash): the round trip's
-# (test/asm/judge.ae, bin/repr-asm roundtrip) and the object level's (test/asm/object_judge.ae, bin/repr-asm object-check).
+# (test/asm/judge.ae, bin/repr-asm roundtrip), the object level's (test/asm/object_judge.ae, bin/repr-asm object-check), and
+# for rule 3 run-check's, x86i's and a64i's (x86i-decode's shares run-check's clause).
 # Rule 1 does not apply: check-one compares in one process the source with its forms, print and reread, and objrt.ae's
 # verdict gives an empty source :no-code, no pass. Rule 2: the round trip's judge already holds the planned corpora's
 # recorded rows (a control below); the object level's took its corpora from the rows it read. Rule 3: a recorded non-pass
@@ -38,4 +39,21 @@ objj() { # MUSL-ROWS SYNTHETIC-ROWS: the object level's judgment's exit status
 judge "rule 2: the object level's work synthetic wrote no row (synthetic/s recorded)" "$([ "$(objj 'a\tpass\t\nb\tno-code\t\n' '')" != 0 ]; echo $?)"
 judge "rule 3: musl/b recorded :no-code fails now as :undecoded-data" "$([ "$(objj 'a\tpass\t\nb\tundecoded-data\t\n' 's\tpass\t\n')" != 0 ]; echo $?)"
 judge "control: the object level's run as recorded passes" "$([ "$(objj 'a\tpass\t\nb\tno-code\t\n' 's\tpass\t\n')" = 0 ]; echo $?)"
+# run-check (test/asm/run_judge.ae), x86i's and a64i's (compare-problems): [ID CLASS DETAIL] rows, the class the result
+rj=$(base_file test/asm/run_judge.ae) xj=$(base_file test/asm/x86i_judge.ae) aj=$(base_file test/asm/a64i_judge.ae)
+echo '[{:id :link-refused} {:id :not-native}]' > "$d/rclasses.edn"
+printf '[["run/a" :pass ""]\n["run/b" :link-refused "x"]]\n' > "$d/rresults.edn"
+runj() { # RUN.TSV: run-check's judgment's exit status
+  mkdir -p "$d/rw"; printf "$1" > "$d/rw/run.tsv"
+  ae -e "(do (load-file \"$rj\") nil)" -e "(asm.run-judge/main \"$d/rresults.edn\" \"$d/rw\" \"$d/rclasses.edn\" \"\")" > "$d/out" 2>&1; echo $?
+}
+judge "rule 3: run-check's run/b recorded :link-refused fails now as :not-native" "$([ "$(runj 'a\tpass\t\nb\tnot-native\tx\n')" != 0 ]; echo $?)"
+judge "control: run-check's run as recorded passes" "$([ "$(runj 'a\tpass\t\nb\tlink-refused\tx\n')" = 0 ]; echo $?)"
+cmpj() { # FILE NS ARGS: the count of compare-problems' problems
+  ae -e "(do (load-file \"$1\") nil)" -e "(prn (count ($2/compare-problems $3)))" 2>&1 | tail -1
+}
+judge "rule 3: x86i's prog/b recorded :cpu-differs fails now as :timeout" "$([ "$(cmpj "$xj" asm.x86i-judge '[["prog/a" :pass ""] ["prog/b" :timeout ""]] [["prog/a" :pass ""] ["prog/b" :cpu-differs ""]]')" != 0 ]; echo $?)"
+judge "control: x86i's run as recorded" "$([ "$(cmpj "$xj" asm.x86i-judge '[["prog/a" :pass ""] ["prog/b" :cpu-differs ""]] [["prog/a" :pass ""] ["prog/b" :cpu-differs ""]]')" = 0 ]; echo $?)"
+judge "rule 3: a64i's prog/b recorded :cpu-differs fails now as :timeout" "$([ "$(cmpj "$aj" asm.a64i-judge '[["prog/a" :pass ""] ["prog/b" :timeout ""]] [["prog/a" :pass ""] ["prog/b" :cpu-differs ""]] true')" != 0 ]; echo $?)"
+judge "control: a64i's run as recorded" "$([ "$(cmpj "$aj" asm.a64i-judge '[["prog/a" :pass ""] ["prog/b" :cpu-differs ""]] [["prog/a" :pass ""] ["prog/b" :cpu-differs ""]] true')" = 0 ]; echo $?)"
 judges_end
