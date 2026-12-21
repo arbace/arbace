@@ -1,9 +1,10 @@
 #!/bin/bash
 # repr/js's round-trip judge held to queue 871's rules (test/judges/lib.bash): arbace.repr.js.check judge over a fabricated work
 # directory (the plan's cases.tsv and the passes' rows: a, the read and print; b, the print read again; s and sb, the strip and its
-# print read again) of a corpus x with no negative control, its known file and its record. Rule 1 is exempt by design: both sides
-# of every comparison are made in the pass's process from the source (the original's forms and the print's reread digest), and a
-# pass that dies leaves no row (rule 2). JUDGES_BASE=REV: the cases against REV's arbace/repr/js/check.ae.
+# print read again) of a corpus x with no negative control, its known file and its record; rule 1 over passes a and b themselves,
+# whose sides are the reader's dumps (WORK/dump/ID.dump, the original's; WORK/relines/ID.dump, the print's read again): an empty
+# dump is refused by the dump's reader (EOF), a crash row, never equal. JUDGES_BASE=REV: the cases against REV's
+# arbace/repr/js/check.ae.
 here=$(cd "$(dirname "$0")/../.." && pwd)
 . "$here/test/judges/lib.bash"
 judges_overlay arbace/repr/js/check.ae
@@ -19,6 +20,16 @@ judge_rc() { # KNOWN RECORD: the judge's exit status
   echo "$1" > "$w/known.edn"; echo "$2" > "$w/record.edn"
   (cd "$here" && ae -m arbace.repr.js.check judge "$w" "$w/known.edn" "$w/record.edn" check > "$w/out" 2>&1); echo $?
 }
+# rule 1: the original's dump empty (pass a), the print's reread dump empty (pass b)
+mkdir -p "$w/r1/dump" "$w/r1/relines" "$w/r1/a" "$w/r1/b"; printf 'var x = 1;\n' > "$w/r1/x.js"; : > "$w/r1/dump/1.dump"; : > "$w/r1/relines/2.dump"
+printf '1 x x.js script %s ok -\n' "$w/r1/x.js" | tr ' ' '\t' > "$w/r1/shard"
+ae -m arbace.repr.js.check a "$w/r1/shard" "$w/r1" > /dev/null 2>&1
+s=$(cut -f2 "$w/r1/a/shard.tsv" 2>/dev/null)
+judge "rule 1, pass a: an empty dump of the original is $s, not printed" "$([ -n "$s" ] && [ "$s" != printed ]; echo $?)"
+printf '2\tprinted\t\tD\n' > "$w/r1/a/shard.tsv"
+ae -m arbace.repr.js.check b "$w/r1/shard" "$w/r1" > /dev/null 2>&1
+s=$(cut -f2 "$w/r1/b/shard.tsv" 2>/dev/null)
+judge "rule 1, pass b: an empty dump of the print read again is $s, not a pass" "$([ -n "$s" ] && [ "$s" != pass ]; echo $?)"
 rec='{:by-corpus {"x" {"pass/read" 2}} :classed {} :known 0}'
 work '1 printed\n2 printed\n' '1 pass\n2 pass\n' '' ''
 judge "control: both cases read and round trip" "$([ "$(judge_rc '{:known {}}' "$rec")" = 0 ]; echo $?)"
