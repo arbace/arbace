@@ -2356,7 +2356,13 @@
           (res {:k :vector :of (case (long (size-of (:of vt))) 1 {:k :schar} 2 {:k :short} 4 t-int t-long) :n (:n vt)})
           (res vt)))
       (cmp-ops op)
-      (let [t (when (and (arith-type? ta) (arith-type? tb)) (eval-type (usual pa pb)))
+      ;; item 359's round A (decision 86, gcc 15.2's answers data/885q n08 to n10, 108 to 110): a binary signaling NaN
+      ;; (`__builtin_nans` of a tag real_nan reads, :snan-const, no value) compares as any NaN, unordered:
+      ;; fold_const_builtin_nan makes it a REAL_CST, and with HONOR_SNANS off (no -fsignaling-nans) fold_relational_const's `==`
+      ;; is 0 and `!=` 1, and an ordered comparison is folded only at the condition's jump (:cfv), as a quiet NaN's
+      (let [sn (fn [r] (if (and (nil? (:v r)) (:snan-const r) (#{:float :double :ldouble} (:snan r))) (assoc r :v Double/NaN) r))
+            ra (sn ra) rb (sn rb)
+            t (when (and (arith-type? ta) (arith-type? tb)) (eval-type (usual pa pb)))
             v (when t
                 ;; review 057's finding 4: a long double operand with an exact value is compared exactly; review 110's
                 ;; finding 2: in any wide type (long double, _Float64x, _Float128), each operand converted to it exactly
@@ -2713,6 +2719,14 @@
                         "printf_unlocked" (v i [cs]) "fprintf_unlocked" (v i [p cs])}]
             [(str "__builtin_" nm) t]))))
 
+(defn- nan-tag?
+  "Item 359's round A (decision 86, gcc 15.2's answers data/885q p01 to p04): whether real.cc's real_nan reads the string s, the
+  tag of __builtin_nan (fold-const-call.cc's fold_const_builtin_nan folds the call then): empty, or blanks (ISSPACE), a sign
+  (ignored), and to the string's end digits of base 16 after `0x` or `0X`, of base 8 after another `0`, else of base 10 (\"1\",
+  \"0x8\"; not \"x\", p04)."
+  [^String s]
+  (boolean (re-matches #"[ \t\n\x0B\f\r]*[-+]?(?:0[xX][0-9a-fA-F]*|0[0-7]*|[1-9][0-9]*)?" s)))
+
 (defn- call
   "A call's result: the callee's result, its arguments checked."
   [f args form]
@@ -2753,13 +2767,22 @@
     ;; c-tails: a builtin's result marked (:builtin-call): the checker types the builtins it does not know as int, whose conversions to
     ;; a pointer gcc (which knows them) does not diagnose (torture-execute's builtins/mempcpy-chk.c, __builtin___mempcpy_chk)
     (let [b (or (:builtin rf) (when (and known fname (str/starts-with? fname "__builtin_")) fname))
-          r (or (when (and (#{"__builtin_nan" "__builtin_nanf" "__builtin_nanl"} b) (= [""] (vec args)))
+          r (or (when (and (#{"__builtin_nan" "__builtin_nanf" "__builtin_nanl"} b) (= 1 (count args)) (string? (first args))
+                           (nan-tag? (first args)))
                   ;; item 333 (gcc 15.2's answer data/885c q01, 41): gcc folds __builtin_nan ("") to its quiet NaN, a constant
-                  ;; (builtins.cc's fold_builtin_nan, at -O0 too), as the builder builds it (positive, payload 0); another
-                  ;; argument (a payload) is left to run time here
+                  ;; (builtins.cc's fold_builtin_nan, at -O0 too), as the builder builds it (positive, payload 0); item 359's
+                  ;; round A (decision 86, gcc 15.2's answers data/885q p01 to p03, 131 to 133): of any string real.cc's
+                  ;; real_nan reads (`nan-tag?`: "1", "0x8"), fold_const_builtin_nan's constant too, a quiet NaN; its payload is
+                  ;; not kept (the builder builds every __builtin_nan's NaN with payload 0, as before)
                   (do (feat! :cc-builtin-fold)
                       (res (case b "__builtin_nan" t-double "__builtin_nanf" t-float {:k :ldouble}) :v Double/NaN)))
-                (when b (call-builtin b ras ft)) (res (if ft (:ret ft) t-int)))]
+                (when b (call-builtin b ras ft)) (res (if ft (:ret ft) t-int)))
+          ;; item 359's round A: a binary signaling NaN fold_const_builtin_nan folds (its tag one real_nan reads), which a
+          ;; comparison takes as a NaN (`binary`); another tag's call is no constant to gcc
+          r (if (and (#{"__builtin_nans" "__builtin_nansf" "__builtin_nansl"} b) (map? r) (= 1 (count args)) (string? (first args))
+                     (nan-tag? (first args)))
+              (assoc r :snan-const true)
+              r)]
       (if (and b (map? r)) (assoc r :builtin-call true) r))))
 
 (defn- atomic-res

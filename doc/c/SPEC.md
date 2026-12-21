@@ -1195,8 +1195,7 @@ nineteen programs run, and queue 885's beside them; `c.judge-test/link-884-run`)
   0`), an assignment or a comma as x, `&ug` (a reference dropped), `?:` and `while`. An object's value is not folded (n27). An object's ordered comparison
   with a NaN is folded by neither compiler (data/885q's n20, as ci's: 884-run's n20). Folded by gcc and not yet by ci,
   follow-ups owed (data/885q): an object's `==` with a NaN (n21: match.pd's comparison with a NaN constant takes `==` and `!=`
-  under trapping math) and a
-  signaling NaN's comparisons (`__builtin_nans`, no constant in ci: n08 to n10). **Item 359's round A:** `__builtin_isless`,
+  under trapping math). **Item 359's round A:** `__builtin_isless`,
   `__builtin_isgreater`, `__builtin_islessequal`, `__builtin_isgreaterequal`, `__builtin_islessgreater` and
   `__builtin_isunordered` of two constants are constants, as builtins.cc's fold_builtin_unordered_cmp folds them when the call
   is built (fold_build_call_array_loc): the operands converted to the wider real type (an integer to the real one's),
@@ -1208,15 +1207,27 @@ nineteen programs run, and queue 885's beside them; `c.judge-test/link-884-run`)
   two integers. Built on the rule and not yet answered (the VM's probes 885z): `__builtin_constant_p` of one is 1 (f4a; 2
   before), `case __builtin_isless (1.0, 2.0):` is a case of 1 (f4j; the builder threw a NullPointerException at 2d66cda64),
   and isunordered of two numbers (f4b, 0), islessgreater of equal numbers (f4c, 0), an int and a float (f4d), a long double
-  NaN (f4e), a float NaN (f4h) and an infinity (f4i) fold. An imaginary
+  NaN (f4e), a float NaN (f4h) and an infinity (f4i) fold. A binary signaling NaN (`__builtin_nans`, `__builtin_nansf`,
+  `__builtin_nansl` of a tag real_nan reads: `:snan-const`) compares as any NaN (`binary`): fold_const_builtin_nan makes it a
+  REAL_CST, and with HONOR_SNANS off by default (no -fsignaling-nans) neither fold_relational_const nor match.pd tells it from
+  a quiet one, so `==` is 0 and `!=` 1 (constants), and an ordered comparison folds false at the condition's jump alone (`:cfv`,
+  c10's rule; data/885q n08 `__builtin_nans ("") < 1.0`, 108, n09, 109, and n10 `== 1.0`, 110; 884-run's rows); it has no
+  value elsewhere, as before (`if (__builtin_nans (""))` keeps `nowhere`, f5i, and a negated one is not compared, f5n: the
+  VM's probes 885z). Built on the rule and not yet answered (885z): `__builtin_constant_p (__builtin_nans ("") == 1.0)` is 1
+  (f5h; 0 before), and `>=` (f5f), long double's `!=` (f5g) and a tag `"1"` (f5l) fold. An imaginary
   constant is built from its part's exact value (a long double's `1e-400Li`, which item 327 folded true, was built from its
-  double, 0, so that its run reached the dead arm, 139: 884-run's x2, gcc 91). Folded by gcc 15.2 and not yet by ci
-  (data/885q's answers to the VM's probes p01 to p10, follow-ups owed): `__builtin_nan` of a payload (p01 to p03:
-  fold_builtin_nan folds any string real_nan reads). It stays unfolded, the references kept. **Item 359's round A** (decision 86, gcc 15.2's answers data/885q; 884-run's
+  double, 0, so that its run reached the dead arm, 139: 884-run's x2, gcc 91). **Item 359's round A** (decision 86, gcc 15.2's answers data/885q; 884-run's
   rows): `==` and `!=` of two complex constants fold part by part, as fold-const.cc's fold_relational_const folds two
   COMPLEX_CSTs (`complex-eq-val`): each part's comparison a real or integer constant's (a NaN part unordered: `==` 0, `!=` 1),
   `==` true when both parts' are, `!=` when either is, a real operand converted to the complex type first, its imaginary part 0
-  (p05 `1.0i == 1.0i`, 135; p06 `1.0i != 2.0i`, 136; p07 `(_Complex double) 2.0 == 2.0`, 137). Only when every part of both
+  (p05 `1.0i == 1.0i`, 135; p06 `1.0i != 2.0i`, 136; p07 `(_Complex double) 2.0 == 2.0`, 137). `__builtin_nan`, `__builtin_nanf`
+  and `__builtin_nanl` of any tag real.cc's real_nan reads (`nan-tag?`: blanks, a sign, ignored, and digits of base 16 after
+  `0x`, 8 after another `0`, else 10, to the string's end) are constants, the quiet NaN, as fold-const-call.cc's
+  fold_const_builtin_nan folds them (p01 `if (__builtin_nan ("1"))`, 131; p02 `__builtin_nan ("1") == __builtin_nan ("1")`,
+  132; p03 `if (__builtin_nan ("0x8"))`, 133; clang keeps `nowhere` on p01 and p03); not "x" (p04, a call of nan, as gcc's).
+  The payload is not kept: the builder builds every `__builtin_nan` with payload 0, as before (a finding: gcc's NaN of "1" has
+  payload 1). Built on the rule and not yet answered (885z): `__builtin_constant_p (__builtin_nan ("1"))` is 1 (f5a; 2
+  before), `" -017"` (f5b) and `__builtin_nanf ("7") != __builtin_nanf ("7")` (f5d) fold, `"08"` (f5c) does not. Only when every part of both
   operands is a constant: a part const_binop declined, or one read from an object (`d + 1.0i == 2.0i`), keeps the base's no
   fold (fold_binary's part-wise comparison of COMPLEX_EXPRs is not taken; the VM's probe 885z f1d). The comparison is a
   constant (`:v`): built on the rule and not yet answered (the VM's probes 885z): `__builtin_constant_p (1.0i == 1.0i)` is 1
