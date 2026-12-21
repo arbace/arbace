@@ -51,4 +51,16 @@ judge "control: p1's tree fails as recorded and known" "$([ "$(run 'p1=tree=fail
 printf '{:known\n [\n  [:package "p1" [:tree/error] "the reason"]\n ]}\n' > "$d/known-error.edn"
 judge "control: p1's tree known as an error (:tree/error), an error" "$([ "$(run 'p1=tree=error export=pass code=pass' --known "$d/known-error.edn")" = 0 ]; echo $?)"
 judge "control: every package passes" "$([ "$(run '')" = 0 ]; echo $?)"
+# the text level (arbace/repr/go.ae, bin/repr-go roundtrip --text): a known row names its status; at REV before 871 its
+# judgment was the expression of go.ae's `unknown` binding, taken from REV's file
+textj() { # KNOWN DIFFER: the count of the differences the known rows do not expect
+  if [ -n "${JUDGES_BASE:-}" ]; then
+    local x; x=$(grep -F 'unknown (remove (fn [[k _]] (contains? known k)) differ)' "$(base_file arbace/repr/go.ae)" | sed 's/^ *unknown //')
+    ae -e "(prn (count (let [known $1 differ $2] $x)))" 2>&1 | tail -1
+  else
+    ae -e "(require 'arbace.repr.go) (prn (count (arbace.repr.go/text-unknown $1 $2)))" 2>&1 | tail -1
+  fi
+}
+judge "rule 3: the text level's src/a.go known as a difference, now not printed" "$([ "$(textj '{"src/a.go" "r"}' '[["src/a.go" :missing]]')" = 1 ]; echo $?)"
+judge "control: the text level's src/a.go known as a difference, differs at line 12" "$([ "$(textj '{"src/a.go" "r"}' '[["src/a.go" 12]]')" = 0 ]; echo $?)"
 judges_end
