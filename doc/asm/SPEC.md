@@ -192,7 +192,17 @@ read in Apple's spelling). split-file tests are read as their parts (`NAME.PART`
 (`test/asm/controls.txt`, `controls-arm64.txt`): a file's `.ae` printed back must differ from another file's original. No assembler
 runs; gas and llvm-mc are the oracle tier's, from AX2 and AR2 on (the stated encodings and CHECK texts are their own verdicts).
 
-Queue 871's rules (after-tag 214 and 215; the VM's recommendation, built so, for the user to rule): the object level's judge
+**Queue 871, ruled (the user, 2026-12-21, "accept with the additions"):** 871's decisions (a)-(f) stand, each with the
+review's addition: (a) the known-row form `{:status S :reason R}`, plus an optional `:detail RE` that the result's detail must
+match (F4, item 300); (b) a bare reason excuses nothing, Go's forms converted (f); (c) rule 1's exemptions (the source itself,
+the sides of one process), plus a "no form" guard where the read always yields a wrapper form (Haskell, Rust, C++; Java's read
+does not, doc/classes/PRINTER-NOTES.md); (d) each judge's plan as built, with the floor against an empty plan; (e) C's and
+Python's class -> levels tables moved into the known files, each class's `:levels`; (f) Go's level -> status map, with reap's
+reader, a reap self-test case and a check of the listed levels and statuses. F5, ruled "in each crop's fragment":
+`test/judges/asm.bash` runs as the gate step `asm-amd64-rt-judges` (test/gate/crops/asm.edn and test/gate/steps.edn), when the
+crop's paths change.
+
+Queue 871's rules (after-tag 214 and 215; ruled by the user (2026-12-21, "accept with the additions")): the object level's judge
 (test/asm/object_judge.ae) takes the run's corpora from the works it is given, not from the rows it read, so a work that wrote
 no row has its recorded rows `recorded, not run` (the round trip's judge holds the planned corpora so already); a recorded
 non-pass keeps its result and class (the round trip's: its recorded result and the class of its recorded reason; the object

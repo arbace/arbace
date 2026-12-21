@@ -839,7 +839,10 @@ PY2's (the survey's "As built: PY2"):
   elements sorted (the helper runs `-I`, which ignores `PYTHONHASHSEED`); the names, flags and nested code likewise.
   The survey's E7 ("code objects equal without positions") holds only after this normalization: on `Lib/` with
   `ast.unparse` as the printer, 395 of 1,869 files gave equal raw code without positions, 1,859 normalized.
-- **The round trip's judge, queue 871** (after-tag 212 to 215; *recommended, for the user*): a known entry names the
+- **The round trip's judge, queue 871** (after-tag 212 to 215; *ruled by the user (2026-12-21, "accept with the
+  additions")*: 871's decisions (a)-(f), each with the review's addition, (e) built here; and F5, "in each crop's
+  fragment": `test/judges/python.bash` is the gate step `python-rt-judges` of test/gate/crops/python.edn and
+  test/gate/steps.edn, run when the crop's paths change): a known entry names the
   level it expects, through its class (`:rejected` the read's rejection, `:code-lines` and `:own-code-lines` level 3,
   `:charset` the convert step) or, for any other class, its own `:level` (the record's writer adds it); a failure at
   another level fails, where the bare class met any level with no message (ast, code, text, marshal). Decision (e), 871's

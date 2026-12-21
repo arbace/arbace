@@ -63,13 +63,23 @@ a run that includes it) is a regression and fails the run; without, any failure 
 with `--known`, any failure not listed in the known-differences file (`[KIND "PATH" {LEVEL
 STATUS ...} "reason"]` per line; the run also reports listed levels that now pass). `--record FILE`
 writes the results as a reference: `results.edn` without times, date or candidate path. Queue 871's
-rule 2 (after-tag 214; the VM's recommendation, built so, for the user to rule): every entry of the corpus must have its line
+rule 2 (after-tag 214; ruled by the user (2026-12-21, "accept with the additions")): every entry of the corpus must have its line
 in the run (a worker killed before it printed one left no row, which neither the counts nor an entry new to the reference
 would miss); a run with entries without their line fails, naming them, and records nothing. Rule 3: a known level names the
 status it expects, and a level the reference records as not passing keeps its status (`fail -> error`, `skip -> fail` are
 regressions; until 871 a known level took either status and the reference held only its passes).
 
-Decision (f), with (b) (871's round 3, on the user's ruling of 2026-12-21 that either notation stands if it ships with reap's
+**Queue 871, ruled (the user, 2026-12-21, "accept with the additions"):** 871's decisions (a)-(f) stand, each with the review's
+addition: (a) the known-row form `{:status S :reason R}`, plus an optional `:detail RE` that the result's detail must match (F4,
+item 300); (b) a bare reason excuses nothing, Go's forms converted (f); (c) rule 1's exemptions (the source itself, the sides of
+one process), plus a "no form" guard where the read always yields a wrapper form (Haskell, Rust, C++; Java's read does not,
+doc/classes/PRINTER-NOTES.md); (d) each judge's plan as built, with the floor against an empty plan; (e) C's and Python's class
+-> levels tables moved into the known files, each class's `:levels`; (f) Go's level -> status map, with reap's reader, a reap
+self-test case and a check of the listed levels and statuses. F5, ruled "in each crop's fragment": `test/judges/go.bash` runs as
+the gate step `repr-go-rt-judges` (test/gate/steps.edn beside repr-go: Go has no fragment and no crop tier, so it is a step of
+the full tier, run there when its inputs change). Here: (f) is the next paragraph.
+
+Decision (f), with (b) (871's round 3; ruled by the user (2026-12-21, "accept with the additions"): either notation, shipped with reap's
 reader, a reap self-test case and a check of the listed levels and statuses): a known entry names a status per level, the
 level -> status map `{:tree :fail :code :error}` (results.edn's shape; `:fail` the comparison found a difference, `:error`
 gocmp could not compare), chosen over the `:LEVEL/error` notation of the first round because it leaves Go no exception to (b):

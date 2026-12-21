@@ -1203,7 +1203,17 @@ from file to the reason it differs or is skipped, read with the Clojure reader; 
 on a difference not listed and on a listed one that no longer occurs. Files rustc's parser rejects
 alone are skipped there (rust-lisp D20).
 
-**Queue 871 (after-tag 213 and 214; the VM's recommendation, 2026-12-21, for the user to rule):**
+**Queue 871, ruled (the user, 2026-12-21, "accept with the additions"):** 871's decisions (a)-(f) stand, each with the
+review's addition: (a) the known-row form `{:status S :reason R}`, plus an optional `:detail RE` that the result's detail must
+match (F4, item 300); (b) a bare reason excuses nothing, Go's forms converted (f); (c) rule 1's exemptions (the source itself,
+the sides of one process), plus a "no form" guard where the read always yields a wrapper form (Haskell, Rust, C++; Java's read
+does not, doc/classes/PRINTER-NOTES.md); (d) each judge's plan as built, with the floor against an empty plan; (e) C's and
+Python's class -> levels tables moved into the known files, each class's `:levels`; (f) Go's level -> status map, with reap's
+reader, a reap self-test case and a check of the listed levels and statuses. F5, ruled "in each crop's fragment":
+`test/judges/rust.bash` runs as the gate step `rust-rt-judges` (test/gate/crops/llvm-rust.edn and test/gate/steps.edn), when the
+crop's paths change. Here: (a) with `:detail` and (c)'s guard (`crate-tree?`) are built in this section.
+
+**Queue 871 (after-tag 213 and 214; ruled by the user (2026-12-21, "accept with the additions")):**
 - A known row names the status it expects: `{:status S :reason R}` at the tree, text, interface and
   behaviour levels (`known-as?`); at the code levels a unit's map is keyed by the level that differs
   (`:hir`, `:mir`, `:obj`, whose one failing status is `differs`) or by the status of a unit that did not

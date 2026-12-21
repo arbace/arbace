@@ -21,7 +21,17 @@ Rows against `test/mlir/bytecode-results.edn`, every non-pass in a class of `tes
 format), the negative controls of `test/mlir/controls-bytecode.edn` failing and their checks passing. `REPR_MLIR_THREADS`
 (default 4): the files or sections judged at once in the one process.
 
-Queue 871's rules (after-tag 214 and 215; the VM's recommendation, built so, for the user to rule): a run of a whole kind
+**Queue 871, ruled (the user, 2026-12-21, "accept with the additions"):** 871's decisions (a)-(f) stand, each with the
+review's addition: (a) the known-row form `{:status S :reason R}`, plus an optional `:detail RE` that the result's detail must
+match (F4, item 300); (b) a bare reason excuses nothing, Go's forms converted (f); (c) rule 1's exemptions (the source itself,
+the sides of one process), plus a "no form" guard where the read always yields a wrapper form (Haskell, Rust, C++; Java's read
+does not, doc/classes/PRINTER-NOTES.md); (d) each judge's plan as built, with the floor against an empty plan; (e) C's and
+Python's class -> levels tables moved into the known files, each class's `:levels`; (f) Go's level -> status map, with reap's
+reader, a reap self-test case and a check of the listed levels and statuses. F5, ruled "in each crop's fragment":
+`test/judges/mlir.bash` runs as the gate step `mlir-rt-judges` (test/gate/crops/mlir.edn and test/gate/steps.edn), when the
+crop's paths change.
+
+Queue 871's rules (after-tag 214 and 215; ruled by the user (2026-12-21, "accept with the additions")): a run of a whole kind
 (`roundtrip` and `runs` with no files named, a text corpus whole or by `--only`) holds the record's rows of that kind, a
 recorded row the run has not failing as `recorded, not run: ID` (rule 2; until 871 a row the run's list lost was missed);
 a run of files named holds only its rows. A text corpus by `--only RE` holds the rows of its own corpus that RE finds,

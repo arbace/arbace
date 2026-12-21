@@ -597,7 +597,17 @@ Queue 871's step 5 (after-tag items 212 to 215), in `bin/repr-llvm check`'s reco
 - **Rule 3** (a known row names the status it expects): a recorded non-pass that came back as another non-pass was only printed
   as "changed". It now fails. Every check record of test/llvm/ holds `:pass` rows only, so no verdict moves.
 
-**Proposed (DECISIONs for the user; built as recommended):**
+**Queue 871, ruled (the user, 2026-12-21, "accept with the additions"):** 871's decisions (a)-(f) stand, each with the
+review's addition: (a) the known-row form `{:status S :reason R}`, plus an optional `:detail RE` that the result's detail must
+match (F4, item 300); (b) a bare reason excuses nothing, Go's forms converted (f); (c) rule 1's exemptions (the source itself,
+the sides of one process), plus a "no form" guard where the read always yields a wrapper form (Haskell, Rust, C++; Java's read
+does not, doc/classes/PRINTER-NOTES.md); (d) each judge's plan as built, with the floor against an empty plan; (e) C's and
+Python's class -> levels tables moved into the known files, each class's `:levels`; (f) Go's level -> status map, with reap's
+reader, a reap self-test case and a check of the listed levels and statuses. F5, ruled "in each crop's fragment":
+`test/judges/llvm.bash` runs as the gate step `llvm-rt-judges` (test/gate/crops/llvm-rust.edn and test/gate/steps.edn), when the
+crop's paths change. 871-LL1 and LL2 below are the crop's part of (a)-(f).
+
+**Ruled by the user (2026-12-21, "accept with the additions"; built as recommended, with the additions):**
 - **871-LL1:** the check reads the plan, and in a whole run the record's ids too.
 - **871-LL2:** a recorded non-pass holds to its status.
 

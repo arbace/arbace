@@ -126,7 +126,17 @@ them, the segments' flags the shortest that encode the form.
 (`bytes-differ`); the canonical encoding decoded again to the same items (`forms-differ`) and no layer (`canon-layer`). Results
 `test/wasm/roundtrip-results.edn`, classes `test/wasm/divergences-read.edn`, controls `test/wasm/controls.txt`.
 
-Queue 871's rules (after-tag 214 and 215; the VM's recommendation, built so, for the user to rule): `wast --only LIST` holds
+**Queue 871, ruled (the user, 2026-12-21, "accept with the additions"):** 871's decisions (a)-(f) stand, each with the
+review's addition: (a) the known-row form `{:status S :reason R}`, plus an optional `:detail RE` that the result's detail must
+match (F4, item 300); (b) a bare reason excuses nothing, Go's forms converted (f); (c) rule 1's exemptions (the source itself,
+the sides of one process), plus a "no form" guard where the read always yields a wrapper form (Haskell, Rust, C++; Java's read
+does not, doc/classes/PRINTER-NOTES.md); (d) each judge's plan as built, with the floor against an empty plan; (e) C's and
+Python's class -> levels tables moved into the known files, each class's `:levels`; (f) Go's level -> status map, with reap's
+reader, a reap self-test case and a check of the listed levels and statuses. F5, ruled "in each crop's fragment":
+`test/judges/wasm.bash` runs as the gate step `wasm-rt-judges` (test/gate/crops/wasm.edn and test/gate/steps.edn), when the
+crop's paths change.
+
+Queue 871's rules (after-tag 214 and 215; ruled by the user (2026-12-21, "accept with the additions")): `wast --only LIST` holds
 the run to LIST's scripts (test/wasm/judge.ae's REPR_WASM_ONLY_SCRIPTS): a listed script that wrote no row fails as
 `no line: testsuite/SCRIPT`, and its recorded rows are the run's, so a missing one is `recorded, not run` (until 871 the
 run's set was taken from its own rows); `roundtrip --only-list FILE` holds the run to FILE's ids (one recorded nowhere and

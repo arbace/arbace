@@ -1538,7 +1538,17 @@ waits for the next pass; the outputs under `.tmp/repr-ocaml/ty/CORPUS/cmi`), eac
 for the `.ml` files) twice; every dump read by Arbace's reader and shaped by §11.2's table; the second run byte for byte the first;
 a compiler error on a file `ocamlc` compiled is a failure unless classed in `test/ocaml/dumps-known.edn`.
 
-### 14.4 The round trip's judge, queue 871 (*recommended, for the user*)
+### 14.4 The round trip's judge, queue 871 (ruled by the user, 2026-12-21)
+
+**Queue 871, ruled (the user, 2026-12-21, "accept with the additions"):** 871's decisions (a)-(f) stand, each with the
+review's addition: (a) the known-row form `{:status S :reason R}`, plus an optional `:detail RE` that the result's detail must
+match (F4, item 300); (b) a bare reason excuses nothing, Go's forms converted (f); (c) rule 1's exemptions (the source itself,
+the sides of one process), plus a "no form" guard where the read always yields a wrapper form (Haskell, Rust, C++; Java's read
+does not, doc/classes/PRINTER-NOTES.md); (d) each judge's plan as built, with the floor against an empty plan; (e) C's and
+Python's class -> levels tables moved into the known files, each class's `:levels`; (f) Go's level -> status map, with reap's
+reader, a reap self-test case and a check of the listed levels and statuses. F5, ruled "in each crop's fragment":
+`test/judges/ocaml.bash` runs as the gate step `ocaml-rt-judges` (test/gate/crops/ocaml.edn and test/gate/steps.edn), when the
+crop's paths change.
 
 `compare` and `full` take the level's plan, `--list FILE` (the read's list, one path a line relative to the corpus's base;
 `bin/repr-ocaml roundtrip` passes it): a planned file with no dump of the original, or in mode `:full` no parse dump, is
