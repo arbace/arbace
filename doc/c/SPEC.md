@@ -954,7 +954,9 @@ nineteen programs run, and queue 885's beside them; `c.judge-test/link-884-run`)
 - **The arm or operand a folded condition excludes**: of `?:` (and GNU's `?:` of two), `&&`, `||`, `__builtin_choose_expr`, `if`,
   `while`, `for` (its body and its step), `do`'s condition, and a `switch` on a constant (the cases it does not select, and what
   precedes its first label). A condition folds when it is an integer constant (the checker's value, when it reads no object but a
-  `constexpr` one: a `const` object is no constant, s04 and s09), a floating one, a complex one (item 327, below), `nullptr`,
+  `constexpr` one: a `const` object is no constant, s04 and s09), a floating one (a long double by its exact value, not its
+  double: item 332 under decision 86, gcc 15.2's answers data/885c q06 and q08, `if (1e-400L)` and `(ug, 1e-400L)` true, as
+  gcc's x87 value; 884-run's q06 and q08), a complex one (item 327, below), `nullptr`,
   `false`, an enumeration constant, a
   string, the address of an object or a function no declaration makes weak (gcc's decl_with_nonnull_addr_p: one the unit defines,
   e19 to e21, s13; one it only declares, x05; a local, x11; a weak one's is not, x06), `n == n`, `n != n` and `n >= n` of an
