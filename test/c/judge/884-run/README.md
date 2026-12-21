@@ -209,14 +209,16 @@ command with each row's `-std`):
   - p05 `1.0i == 1.0i` (135), p06 `1.0i != 2.0i` (136) and p07 `(_Complex double) 2.0 == 2.0` (137): fold-const.cc's
     fold_relational_const compares two COMPLEX_CSTs part by part, `==` true when both parts' are, `!=` when either is; a real
     operand is converted to the complex type first, its imaginary part 0. clang folds the three too.
+  - p08 `if (1 ? 1.0i : 0.0i)` (138) and p09 `if (0 ? 1.0i : 0.0i)` (139): c_fully_fold's fold_ternary takes the operand the
+    constant condition chooses, a COMPLEX_CST, and the condition is its parts' (`re != 0 || im != 0`). clang keeps `nowhere`.
 
 `answers.tsv`: each program, its `-std` (and its other options), gcc's answer, clang's, ci's, and a note: `status N` (the exit
 status), `link NAMES` (the link refuses the names; gcc's and clang's columns hold the first undefined reference their link
 printed, the command's grep -m1), `error` (the compiler's error; ci's checker refuses r14 as gcc does). clang's is recorded,
 never followed: it differs from gcc's on twelve of 884's nineteen, on five of queue 885's twenty, on one of queue 891's
 four, on one of item 318's seven, on one of data/885f2's thirteen (w3, `error`), on five of data/885c's six (q06, q01 to q04),
-on two of data/885p's four (x2, c08), on two of data/885q's three (n22, v11) and none of item 359's round A's three (p05 to
-p07), on five of data/885r's twelve (v14, v17,
+on two of data/885p's four (x2, c08), on two of data/885q's three (n22, v11) and two of item 359's round A's five (p08,
+p09), on five of data/885r's twelve (v14, v17,
 v18, n24, n25), on four of data/885s's eight (n28, v24, v25, v26), on five of data/885t's seven (n38, n50, n49, v34, v37),
 on five of data/885u's eight (n67, n69, v44, v45, v47), on six of data/885v's seven rows (n69b, v49b, v54, v56, v62, v63)
 and on seven of data/885w's eleven (v64, v65, v67, v69, v71, v72, v85) (doc/c/SPEC.md §7.8).

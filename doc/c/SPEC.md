@@ -1201,8 +1201,8 @@ nineteen programs run, and queue 885's beside them; `c.judge-test/link-884-run`)
   constant is built from its part's exact value (a long double's `1e-400Li`, which item 327 folded true, was built from its
   double, 0, so that its run reached the dead arm, 139: 884-run's x2, gcc 91). Folded by gcc 15.2 and not yet by ci
   (data/885q's answers to the VM's probes p01 to p10, follow-ups owed): `__builtin_nan` of a payload (p01 to p03:
-  fold_builtin_nan folds any string real_nan reads), `?:` of complex operands (p08, p09), and an integer complex quotient
-  (p10). Each stays unfolded, the references kept. **Item 359's round A** (decision 86, gcc 15.2's answers data/885q; 884-run's
+  fold_builtin_nan folds any string real_nan reads) and an integer complex quotient (p10). Each stays unfolded, the
+  references kept. **Item 359's round A** (decision 86, gcc 15.2's answers data/885q; 884-run's
   rows): `==` and `!=` of two complex constants fold part by part, as fold-const.cc's fold_relational_const folds two
   COMPLEX_CSTs (`complex-eq-val`): each part's comparison a real or integer constant's (a NaN part unordered: `==` 0, `!=` 1),
   `==` true when both parts' are, `!=` when either is, a real operand converted to the complex type first, its imaginary part 0
@@ -1211,7 +1211,13 @@ nineteen programs run, and queue 885's beside them; `c.judge-test/link-884-run`)
   fold (fold_binary's part-wise comparison of COMPLEX_EXPRs is not taken; the VM's probe 885z f1d). The comparison is a
   constant (`:v`): built on the rule and not yet answered (the VM's probes 885z): `__builtin_constant_p (1.0i == 1.0i)` is 1
   (2 before), and a NaN part's `==` (f1b), an integer complex `==` (f1c), `0.1fi == 0.1i` (f1f, false), a real `!=` a complex
-  (f1g) and long double complex `==` (f1h) fold.
+  (f1g) and long double complex `==` (f1h) fold. `?:` of a complex type whose condition is a constant has the parts of the
+  operand it chooses (`:cv`), converted to the result's part type, a real operand's imaginary part 0, as c_fully_fold's
+  fold_ternary takes that operand (p08 `if (1 ? 1.0i : 0.0i)`, 138; p09 `if (0 ? 1.0i : 0.0i)`, 139; clang keeps `nowhere`);
+  a part the operand has none of is none (cfold judges part by part). Built on the rule and not yet answered (the VM's probes
+  885z): `__builtin_constant_p (1 ? 1.0i : 0.0i)` is 1 (2 before), and `1 ? d + 1.0i : 0.0i` (f2b, by its imaginary 1.0), a
+  real operand beside a complex one (f2c), `__imag__` of one (f2d), mixed complex types (f2e), `==` of one (f2f) and a complex
+  int one (f2h) fold. GNU's `?:` of two complex operands is still not built (`GNU ?: of a non-integer`, f2g, as before).
 - **Code no path reaches**: after `return`, `goto`, `break`, `continue`, a loop that has no exit (its condition folds true and no
   `break` of its own is reached), a `switch` or an `if`/`else` that never completes, a statement expression that does not
   complete, and a call of a function that does not return: abort, exit and `_Exit` by their names (gcc's builtins; x07), `_exit`
