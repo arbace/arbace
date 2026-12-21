@@ -1,0 +1,33 @@
+#!/bin/bash
+# repr/ocaml's round-trip judges held to queue 871's rules (test/judges/lib.bash): the tree level (arbace.repr.ocaml compare: the
+# original's dump, written by the native read, against the printed file's) and mode :full's text level (full), each over two files
+# a.ml and b.ml read by the native reader. JUDGES_BASE=REV: the cases against REV's arbace/repr/ocaml.ae.
+here=$(cd "$(dirname "$0")/../.." && pwd)
+. "$here/test/judges/lib.bash"
+judges_overlay arbace/repr/ocaml.ae
+d=$scratch/oc; mkdir -p "$d/src"
+printf 'let x = 1\n' > "$d/src/a.ml"; printf 'let y = 2\n' > "$d/src/b.ml"; printf 'a.ml\nb.ml\n' > "$d/list"
+ae -m arbace.repr.ocaml.native read --root "$d/src" --list "$d/list" --out "$d/orig" > /dev/null 2>&1 || exit 2
+ae -m arbace.repr.ocaml.native read --root "$d/src" --list "$d/list" --out "$d/layout" --mode tokens > /dev/null 2>&1 || exit 2
+cp -r "$d/orig" "$d/cand"; cp -r "$d/src" "$d/printed"
+cmp_rc() { ae -m arbace.repr.ocaml compare "$@" > "$d/out" 2>&1; echo $?; }
+judge "control: the two files' dumps equal pass the tree level" "$([ "$(cmp_rc --orig "$d/orig" --cand "$d/cand" --list "$d/list")" = 0 ]; echo $?)"
+# rule 1: two empty dumps (the read and the reread each died as it wrote)
+mkdir -p "$d/e/orig" "$d/e/cand"; : > "$d/e/orig/a.ml.ae"; : > "$d/e/cand/a.ml.ae"
+judge "rule 1: two empty dumps are no equal pair (the dump's reader refuses an empty text)" "$([ "$(cmp_rc --orig "$d/e/orig" --cand "$d/e/cand")" != 0 ]; echo $?)"
+# rule 2: the read died before b.ml's dump (the native read's failure is not fatal: bin/repr-ocaml's rt_one), the reread likewise
+mkdir -p "$d/r2/orig" "$d/r2/cand"; cp "$d/orig/a.ml.ae" "$d/r2/orig/"; cp "$d/orig/a.ml.ae" "$d/r2/cand/"
+judge "rule 2, the tree level: a planned file with no dump fails" "$([ "$(cmp_rc --orig "$d/r2/orig" --cand "$d/r2/cand" --list "$d/list")" = 1 ]; echo $?)"
+full_rc() {
+  ae -m arbace.repr.ocaml full --src "$d/src" --parse "$1" --layout "$d/layout" --out "$d/full" --known "$d/none.edn" --list "$d/list" > "$d/out" 2>&1
+  echo $?
+}
+judge "control: mode :full prints both files back" "$([ "$(full_rc "$d/orig")" = 0 ]; echo $?)"
+judge "rule 2, mode :full: a planned file with no parse dump fails" "$([ "$(full_rc "$d/r2/orig")" = 1 ]; echo $?)"
+# rule 3: b.ml known as a tree difference; its print is now missing (the printer died): another status
+mkdir -p "$d/r3/cand"; cp "$d/orig/a.ml.ae" "$d/r3/cand/"
+echo '{"b.ml" {:class :diff :at [] :orig "x" :printed "y"}}' > "$d/known.edn"
+judge "rule 3: a file known as :diff and now not printed fails" "$([ "$(cmp_rc --orig "$d/orig" --cand "$d/r3/cand" --known "$d/known.edn")" = 1 ]; echo $?)"
+echo '{"b.ml" {:class :not-printed :message "no dump of the printed file (the printer failed)"}}' > "$d/known.edn"
+judge "control: the same file known as :not-printed passes" "$([ "$(cmp_rc --orig "$d/orig" --cand "$d/r3/cand" --known "$d/known.edn")" = 0 ]; echo $?)"
+judges_end
