@@ -1201,6 +1201,23 @@ step 4 (2026-10-07); the others came with later work, as each says:
     up to 32 elements) and `cons`, `asTransient` and `pop` treat `EMPTY_NODE` as they treat the copy; no behaviour
     changes.
 
+40. **A static method of a non-public class called as it is** (2026-12-21, item 344, branch `java-repl-344-1221`; built
+    on the branch's recommendation, not ruled by the user). `arbace/lang/Reflector.ae`'s `selectMatchingMethod` looks
+    for an accessible base's method (`getAsMethodOfAccessibleBase`) for an instance method only; a static method it
+    chose is called as it is. Upstream looks for one for a public static method of a non-public class too, from the
+    context class of a static call, which is nil: a `NullPointerException` (`getInterfaces` of null), on the JVM as on
+    Go (the frozen v4 jar on 2026-12-21: `(def d (jn.B/four))`, a call whose overload is chosen when it runs,
+    `Reflector/invokeStaticMethod`). On Go every call of such a method came to it: the evaluator's (`CodeHostStatic`,
+    `Evaluator.directOk` sending a method of a non-public class to Reflector; `CodeHostStaticReflect`;
+    `StaticMethodExpr.eval`) and c2j's (`emit-static-method`: such a method is not `direct-static?`), so that
+    `(. B four)` and `(B/four)` threw where `(.invoke (.getMethod B "four" ...) nil ...)`, `B/sf` and `(B. 5)` answer.
+    On the JVM the compiled call fails the JVM's access check instead (`IllegalAccessError`: the eval class is of
+    another runtime package) and `Method.invoke` too (`IllegalAccessException`); jrt checks no access, and Arbace now
+    calls the method, as it reads a static field of such a class and calls its constructors (below, "Dialect
+    divergences"). An instance method of a non-public class keeps upstream's rule: called through an accessible base's
+    method, else refused (`Can't call public method of non-public class`). The check: `bin/arbace-go`'s smoke (the
+    step go-smoke), "Java forms: public static methods of non-public classes, called directly".
+
 ## Dialect divergences
 
 Where Arbace behaves differently from upstream Clojure on purpose, beyond the renaming
@@ -1248,6 +1265,10 @@ the runtime-visible renames are listed once, as repr/clojure's mechanical part.
 - **Runtime-visible names** (hand change 2, step 4's cleanups): agent, socket server and process
   thread names, the error report files' prefix and the proxy methods (`__initArbaceFnMappings`
   and the rest, the field `__arbaceFnMap`) say `arbace`, not `clojure`.
+- **A public static method of a non-public class** (hand change 40; the branch's recommendation, not ruled) is called
+  from any namespace, as its static fields are read and its constructors called: on the JVM the compiled call fails
+  the JVM's access check (`IllegalAccessError`), and a call through upstream's Reflector throws a
+  `NullPointerException`.
 - **`reify` of Go interfaces** (hand change 29): `reify` accepts a Go interface of goi's table
   among its specs (upstream has no Go); its object is also an `arbace.lang.GoReify`.
 - **Without the JVM** (hand change 23, D13): `gen-class` defines its class when evaluated, not
