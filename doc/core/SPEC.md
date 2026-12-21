@@ -3392,13 +3392,15 @@ the task's, and each construct has its fixture, refused at the base and equal to
    Printed now as ci's builder's incdec computes it: the value plus a complex delta (1 or -1, and 0i) at its own type, each
    part wrapping (cplx-bin), which is gcc's build_unary_op (the real part's ++ or --, the imaginary part kept) but for an
    imaginary -0.0, which ci's sum makes +0.0 (c2r follows ci, the judge). Fixture c2r-complex-incdec.c (the review's r6 and
-   r7 and more: unsigned char and signed char wrapping, int's prefix and postfix, a prefix's value, unsigned long long through a
+   r7 and more: unsigned char and signed char wrapping, int's prefix and postfix and their values, unsigned long long through a
    pointer, double), pinned `c2r-run: equal`: not raised at e0f4434bd (06:35:30-06:36:36 UTC); control `cplx-incdec` (the
-   delta on the imaginary part, refused by the run judge). A postfix's value is left out: ci's builder gives a complex
-   postfix's value as the new one (arbace/c/build.ae's incdec saves the place's address, a complex value's node kind :m,
-   and reads it after the store), C and gcc the old, as the Rust has it; the fixture's first form, `a = i++` and `c = i--`,
-   ran `differs` (ci "int 1 2 2 1 1" and "int 1 0 0 1", the Rust C's "int 0 2 2 1 1" and "int 2 0 0 1"; 887's fix round's
-   proof at 6bb867610, 06:41:35-07:06:38 UTC). ci's bug, outside c2r, for its own queue.
+   delta on the imaginary part, refused by the run judge). A postfix's value: ci's builder gave a complex postfix's value
+   as the new one (arbace/c/build.ae's incdec saved the place's address, a complex value's node kind :m, and read it after
+   the store), C and gcc the old, as the Rust has it; the fixture's `a = i++` and `c = i--` ran `differs` (ci "int 1 2 2 1
+   1" and "int 1 0 0 1", the Rust C's "int 0 2 2 1 1" and "int 2 0 0 1"; 887's fix round's proof at 6bb867610, 06:41:35-
+   07:06:38 UTC), so 4cd1f442a left them out. ci copies the old value since item 310 (887's third round; doc/c/SPEC.md
+   §11, test/c/judge/complex-postfix-run.c), and the fixture holds them again, its eight lines gcc 15.2's at -O0 and -O2
+   (the main host, 2026-12-21).
 
 ### 15.18 K3-S6's harder shims (queue 865)
 
