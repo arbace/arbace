@@ -33,4 +33,7 @@ judge "control: an essential run plans part of the record and passes" "$([ "$(he
 $r2
 $r3" "a b" "$r1
 $r2" 1)" = 0 ]; echo $?)"
+judge "rule 3: a recorded :fail that is now :known fails" "$([ "$(held "$scratch/st" "$r1
+[\"b\" :fail \"forms differ\"]" "a b" "$r1
+[\"b\" :known \"crash: StackOverflowError\"]")" = 1 ]; echo $?)"
 judges_end
