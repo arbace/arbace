@@ -158,8 +158,9 @@ a reference, a non-pass is expected only with the status the reference records f
 is its record's, and a recorded `:fail` found `:missing` fails (no format change: the six references and
 known files agree row for row, 2,090 known rows all recorded non-passes, no recorded non-pass unlisted). A
 file the reference records and the run lacks fails (`RECORDED, NOT JUDGED`). A converted file with no forms
-after its header is no reading, equal to nothing (the forms and ae levels, the text level's record).
-Planted cases: `test/judges/java.bash`.
+after its header is no reading, equal to nothing (the forms and ae levels, the text level's record), and
+so is a class file with no bytes on either side (the classes level, two javac runs' files; the review of
+871, F8). Planted cases: `test/judges/java.bash`.
 
 ### Results (2026-10-17)
 

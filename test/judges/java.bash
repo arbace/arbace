@@ -34,4 +34,13 @@ judge "rule 3: a file known and recorded as :fail does not hide :missing" \
   "$([ "$(run "$d/g1" "$d/g2" '[:file "A.ae" {:forms :fail :ae :fail}]' '[:file "A.ae" [:forms :ae] "r"]')" = 1 ]; echo $?)"
 judge "control: a file known and recorded as :missing passes" \
   "$([ "$(run "$d/g1" "$d/g2" '[:file "A.ae" {:forms :missing :ae :missing}]' '[:file "A.ae" [:forms :ae] "r"]')" = 0 ]; echo $?)"
+# rule 1, the classes level (the review of 871, F8): javac's class files of the original (C1) and of the print (C2), two
+# runs' files; two empty A.class are no equal pair
+mkdir -p "$d/cf/p" "$d/c1/p" "$d/c2/p" "$d/k1/p" "$d/k2/p"
+printf ';; read from p/A.java\n(in-ns (quote p))\n(defclass A)\n' > "$d/cf/p/A.ae"
+: > "$d/c1/p/A.class"; : > "$d/c2/p/A.class"; printf '\312\376\272\276' > "$d/k1/p/A.class"; cp "$d/k1/p/A.class" "$d/k2/p/A.class"
+s=$(ev "(:classes (get (arbace.repr.java.roundtrip/compare-classes \"$d/cf\" \"$d/c1\" \"$d/c2\" []) \"p/A.ae\"))")
+judge "rule 1, the classes level: two empty class files are $s" "$([ "$s" = :fail ]; echo $?)"
+s=$(ev "(:classes (get (arbace.repr.java.roundtrip/compare-classes \"$d/cf\" \"$d/k1\" \"$d/k2\" []) \"p/A.ae\"))")
+judge "control: two equal class files with bytes are $s" "$([ "$s" = :pass ]; echo $?)"
 judges_end
