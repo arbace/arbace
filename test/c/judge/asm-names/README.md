@@ -12,6 +12,12 @@ at the label's first use (f3-asm-goto-undefined-label.c, data/885p's: `__asm__ g
 refuses a plain `goto` to an undefined label, but read the asm goto's and its checker accepted it until item 352
 (`check-jumps!`).
 
+Item 360: an enumerator (and a tag) that a function definition's parameter list declares has the body's block scope (C11
+6.2.1p4), k4-param-enum.c, data/357/gcc's byte for byte: `static int par_enum(enum { PK = 2 } k, int v) { int pl[PK] = {v};
+asm goto(...); ... }`. gcc 15.2 compiles it with a warning ("anonymous enum declared inside parameter list will not be
+visible outside of this definition or declaration"; ci emits no warnings) and prints 5 (data/357/answers-amd64.txt, main's,
+2026-12-21 15:50 UTC). ci's checker refused it, "4: 'PK' undeclared", until item 360.
+
 `answers.tsv`: each program read and checked at -std=gnu23 -w, ci's answer (`ok`, or `error LINE: MESSAGE`, the checker's first
 error), and gcc 15.2's (`ok`, `error LINE: MESSAGE`, or `error: MESSAGE` where main's command printed the message alone).
 n1-shim.c is data/865f/gcc/n1-shim.c, byte for byte; gcc's answer is main's (2026-12-21 13:30 UTC, x86_64, gcc 15.2.0 at its
@@ -19,7 +25,7 @@ pin):
 
     gcc -std=gnu23 -w -c n1-shim.c -o s.o
 
-The other six are the VM's own, data/885p's asm/ (the five of item 340's round and f3); main's gcc 15.2 answered them
+Beside n1-shim.c and k4 (above), the other six are the VM's own, data/885p's asm/ (the five of item 340's round and f3); main's gcc 15.2 answered them
 (data/885p/answers-amd64.txt, 2026-12-21 14:36 UTC, the same command, the first `error: ` line kept): each error as ci's,
 `nfile`'s "undeclared here (not in a function)", `declared.c` compiles, f3 "label 'missing' used but not defined". clang 23's
 answers are recorded there, never followed (it refuses file-scope-undeclared with "expected ')'"). `c.judge-test/asm-operand-names`

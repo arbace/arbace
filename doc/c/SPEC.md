@@ -443,7 +443,11 @@ metadata on its name (§5.6):
 
 A definition inside a type form defines the tag in the scope where the form stands (a parameter list,
 a cast, `sizeof`'s operand, a compound literal), as in C; the same tag defined twice with the same
-content is C23's tag compatibility (6.7.3.4), derived.
+content is C23's tag compatibility (6.7.3.4), derived. A function definition's parameter list shares
+its scope with the body's block (C11 6.2.1p4): a tag and an enumerator the list declares are the body's
+too (item 360, gcc 15.2's answer data/357 k4: `enum { PK = 2 } k` in the list, `int pl[PK]` in the body;
+gcc warns that it "will not be visible outside of this definition or declaration", ci emits no
+warnings), and none outside it; a prototype's (a declaration's) list is its own scope, ended with it.
 
 ### 5.5 Enumerated types
 
