@@ -1608,8 +1608,8 @@ rules:
     while cgo's switch default panics ("goto * of no label's address", status 70): a corpus program hitting it takes
     `test/core/cgo-divergences.edn`'s class `:cgo-goto-no-label`.
 
-**CR4b-Q23 to Q29, open** (queue 863, 2026-12-20: the raiser's own limits, §14.13; each built on its recommendation, none
-ruled):
+**CR4b-Q23 to Q29** (queue 863, 2026-12-20: the raiser's own limits, §14.13; each built on its recommendation): **Q29 ruled
+by the user, 2026-12-21 (decision 88 (a)); Q23 to Q28 open**, for the raiser's merge:
 
 23. **CR4b-Q23, an aggregate of no Go struct read whole** (a union of mixed members, a struct holding one, an unnamed member, a
     flexible array: §14.4 keeps its objects in crt's memory). (a) Its value is its bytes, a Go array type of its own
@@ -1654,7 +1654,8 @@ ruled):
     never read (Go refuses it) the statements stay, and the finding with them; a loop whose every break went is endless; (b) a
     class of `test/core/cgo-divergences.edn`, an idiom gap beside `:cgo-vet-machine`, its evidence the finding's line: the text
     stays nearer to C's, and the judge must then tell C's dead statement from one the raiser made dead itself, which the bar is
-    there to find; (c) as it was, the program failing the corpus judge. *Recommended, and built so that it can be judged: (a)*.
+    there to find; (c) as it was, the program failing the corpus judge. *Recommended, and built so that it can be judged: (a)*;
+    **ruled by the user, 2026-12-21 (decision 88): (a)**.
     Fixture `cgo-loops.c` (`endless`, `dead_break`, `left`), fault `dead-tail` (a loop a break leaves taken for an endless one).
 
 ### 14.10 As built (slices 1 to 4, 2026-12-16, branch core-cr4b-1216 at e9e47827a)
