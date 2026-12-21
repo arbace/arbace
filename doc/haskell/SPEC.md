@@ -1175,7 +1175,10 @@ from their reasons, not by a run: `:differs` (the tree in mode :full) and `:erro
 :full); the oracle tier's next run confirms them. And a side another step wrote (GHC's trees and lines, an
 interface, the native reader's forms, a CPP module's view) with no text is no reading, `:original-empty` or
 `:printed-empty`, never equal; the source itself stays exempt (an empty module printed empty is an empty
-module's round trip). Planted cases: `test/judges/haskell.bash`.
+module's round trip). Decision (c)'s guard (871's round 3): the native reader's forms of every module hold its `ns`
+and its `hs/module` (an empty and a comment-only module's too, `(hs/module nil ...)`, read 2026-12-21), so forms
+lacking either are no module's reading, `:original-no-module` or `:printed-no-module` (`module-forms?`), even two
+equal sides in one comparison. Planted cases: `test/judges/haskell.bash`.
 
 ### 9.6 The command (a sketch for the build)
 

@@ -1222,7 +1222,11 @@ alone are skipped there (rust-lisp D20).
   a planned unit with no skip and no row of a side (its job died before it printed) is a row `no-line`,
   which no known row excuses; a row of a unit the plan lacks fails.
 - A tree, lines or interface with no text is no reading (`:original-empty`, `:printed-empty`; 861's F1),
-  and native-check `--trees` refuses an empty file (`same_trees`). Planted cases: `test/judges/rust.bash`.
+  and native-check `--trees` refuses an empty file (`same_trees`). Decision (c)'s guard (871's round 3): a tree opens
+  with its root node, `Crate` (an empty and a comment-only file's too, as the native reader writes them: read
+  2026-12-21) or an include! expression file's `Expr` (RR6), so a tree with text and no root is no reading,
+  `:original-no-crate` or `:printed-no-crate` (`crate-tree?`), even two equal sides. Planted cases:
+  `test/judges/rust.bash`.
 
 ### 11.6 The command (a sketch for the build)
 

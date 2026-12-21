@@ -15395,7 +15395,10 @@ Queue 871's step 5 (after-tag items 212 to 215), in `arbace.repr.cpp.rtcheck`:
   passed level 1. It now refuses a missing or empty side. A read's forms file is never empty: an empty source's holds its
   `in-ns` and `cpp/file`, checked by a native read of a 0-byte file. A dump or an object is never empty either. The fix round
   (the review's F9): a crossed control's level one of whose sides is empty is left, not "differs, as it must" (the file's own
-  row fails it), and a control with no other level judged is left.
+  row fails it), and a control with no other level judged is left. Decision (c)'s guard (871's round 3): level 1 also refuses
+  a forms file with text and no unit, the `in-ns` that opens it and its `cpp/file` (`unit-forms?`; an empty and a comment-only
+  source's forms hold both, read natively 2026-12-21), even two equal ones, and a crossed control leaves such a side as an
+  empty one.
 - **Rule 2** (a job that dies without its line fails the count): rows are made per planned name. A keyed list is held to its
   record's names, and that was already so. `bin/repr-cpp roundtrip-corpus samples` ran keyless, so
   `roundtrip-results/own/samples.edn` was never read. Under the own judge it is now keyed `samples` and held to that record (its

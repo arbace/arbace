@@ -162,6 +162,14 @@ after its header is no reading, equal to nothing (the forms and ae levels, the t
 so is a class file with no bytes on either side (the classes level, two javac runs' files; the review of
 871, F8). Planted cases: `test/judges/java.bash`.
 
+Decision (c)'s guard (871's round 3) does not hold for Java, so none is built: a Java file without declarations in the
+default package, an empty file or a comment-only one, reads to no form at all (`read --no-javac`, 2026-12-21: the
+converted file is its header alone), and JLS §7.3 takes it as a compilation unit; a file with a package line reads to its
+`(in-ns 'p)` (package-info.java with its doc comment too), module-info.java to `(defmodule m)`. No wrapper form is always
+there. The forms level's rule 1 above (no forms after the header: no reading) refuses that legitimate file as well; no file
+of samples is one. *For the user:* the reader to write a unit form for every file (the default package's `in-ns`), or the
+judge to read the source.
+
 ### Results (2026-10-17)
 
 | corpus | files | forms | ae | classes (Java files) | time |

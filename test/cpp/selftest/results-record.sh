@@ -10,7 +10,7 @@ res=$t/res; mkdir -p "$res"
 echo '{:files {"tc/a.C" :forms-differ "tc/b.C" :forms-differ}}' > "$t/known.edn"
 mk() { # mk WORK NAME:STATE...: a run of the list tc-every-10, each file passing (p) or with forms that differ (d)
   local w=$1 x n; shift; mkdir -p "$w"; echo tc-every-10 > "$w/list.key"
-  for x; do n=${x%%:*}; rt_file "$w" "$n"; [ "${x##*:}" = d ] && echo "(other forms)" > "$w/forms2/$n.ae"; done; return 0
+  for x; do n=${x%%:*}; rt_file "$w" "$n"; [ "${x##*:}" = d ] && echo "(in-ns (quote cpp.t)) (cpp/file \"t.C\") (other forms)" > "$w/forms2/$n.ae"; done; return 0
 }
 judge() { local w=$1; shift; arbace_tool -m arbace.repr.cpp.rtcheck judge "$w" "$t/known.edn" no-objects - "$res" "$@" > "$w.log" 2>&1; }
 mk "$t/w0" a.C:p b.C:d; judge "$t/w0" check; st=$?

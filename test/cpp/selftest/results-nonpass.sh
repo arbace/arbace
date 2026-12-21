@@ -15,7 +15,7 @@ cat > "$res/tc-every-10.edn" <<'EOR'
 EOR
 echo '{:files {"tc/b.C" :forms-differ "tc/c.C" :forms-differ "tc/d.C" :forms-differ}}' > "$t/known.edn"
 mk() { local w=$1 x n; shift; mkdir -p "$w"; echo tc-every-10 > "$w/list.key"
-  for x; do n=${x%%:*}; rt_file "$w" "$n"; [ "${x##*:}" = d ] && echo "(other forms)" > "$w/forms2/$n.ae"; done; return 0; }
+  for x; do n=${x%%:*}; rt_file "$w" "$n"; [ "${x##*:}" = d ] && echo "(in-ns (quote cpp.t)) (cpp/file \"t.C\") (other forms)" > "$w/forms2/$n.ae"; done; return 0; }
 judge() { local w=$1; arbace_tool -m arbace.repr.cpp.rtcheck judge "$w" "$t/known.edn" no-objects - "$res" check > "$w.log" 2>&1; }
 # the record: b known, c oracle-rejects (the oracle file is "-" here, so the run's verdict for c is known or pass), d known
 mk "$t/w1" a.C:p b.C:d c.C:d d.C:d; judge "$t/w1"; st=$?

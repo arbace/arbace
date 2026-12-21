@@ -16,6 +16,20 @@ s=$(st "(arbace.repr.rust/compare-file \"$d/o/F.tree\" \"$d/c/F.tree\" \"$d/o/F.
 judge "rule 1, the tree level: two empty trees and lines are $s" "$([ "$s" != :ok ]; echo $?)"
 s=$(st "(arbace.repr.rust/compare-crate \"$d/o\" \"$d/c\" \"c\")")
 judge "rule 1, the interface level: two empty JSON are $s" "$([ "$s" != :ok ]; echo $?)"
+# decision (c)'s guard (the user, 2026-12-21): a tree opens with its root node, Crate (an empty or comment-only file's too, as
+# the native reader writes it: checked 2026-12-21) or an include! expression file's Expr; a tree with text and no root is no
+# reading. With --trees-only (no lines), the trees alone
+mkdir -p "$d/nr/o" "$d/nr/c" "$d/ok/o" "$d/ok/c" "$d/ex/o" "$d/ex/c"
+printf ' :items\n []\n' > "$d/nr/o/F.tree"; cp "$d/nr/o/F.tree" "$d/nr/c/F.tree"
+printf '0(Crate :attrs \n1[] :items \n1[] :spans \n1(ModSpans :inner_span _ :inject_use_span _) :is_placeholder false)\n' > "$d/ok/o/F.tree"; cp "$d/ok/o/F.tree" "$d/ok/c/F.tree"
+printf '0(Expr :kind \n1(Lit \n2(Lit :kind Integer :symbol "1" :suffix None)) :span _ :attrs \n1[])\n' > "$d/ex/o/F.tree"; cp "$d/ex/o/F.tree" "$d/ex/c/F.tree"
+tr1() { st "(arbace.repr.rust/compare-file \"$d/$1/o/F.tree\" \"$d/$1/c/F.tree\" \"$d/$1/o/F.lines\" \"$d/$1/c/F.lines\" true)"; }
+s=$(tr1 nr)
+judge "(c), the tree level: two equal trees with text and no root node are $s" "$([ "$s" = :original-no-crate ]; echo $?)"
+s=$(tr1 ok)
+judge "control: an empty file's two trees (Crate, as the native reader writes it with --depths) are $s" "$([ "$s" = :ok ]; echo $?)"
+s=$(tr1 ex)
+judge "control: an include! expression file's two trees (Expr) are $s" "$([ "$s" = :ok ]; echo $?)"
 # native-check --trees: the comparison as the script has it (the base's inline cmp -s, the tip's same_trees)
 if grep -q '^same_trees()' "$script"; then
   eval "$(sed -n '/^same_trees()/,/^}/p' "$script")"

@@ -27,6 +27,17 @@ v=$(verdict "$scratch/empty")
 judge "rule 1: two empty forms files do not pass level 1 (verdict $v)" "$([ "$v" != pass ]; echo $?)"
 cpp_work "$scratch/same" "$f" "$f"
 judge "control: two equal forms files pass" "$([ "$(rt_judge "$scratch/same")" = 0 ] && [ "$(verdict "$scratch/same")" = pass ]; echo $?)"
+# decision (c)'s guard (the user, 2026-12-21): a forms file holds its unit, the in-ns and the cpp/file (rc/unit-text writes both,
+# an empty or comment-only source's too: checked 2026-12-21); two equal forms files with text and no unit are no reading
+cpp_work "$scratch/nounit" '(c/var ^int x)' '(c/var ^int x)'; rt_judge "$scratch/nounit" > /dev/null
+v=$(verdict "$scratch/nounit")
+judge "(c): two equal forms files with no unit do not pass level 1 (verdict $v)" "$([ "$v" != pass ]; echo $?)"
+cpp_work "$scratch/nofile" '(in-ns (quote cpp.a)) (c/var ^int x)' '(in-ns (quote cpp.a)) (c/var ^int x)'; rt_judge "$scratch/nofile" > /dev/null
+v=$(verdict "$scratch/nofile")
+judge "(c): two equal forms files with an in-ns and no cpp/file do not pass level 1 (verdict $v)" "$([ "$v" != pass ]; echo $?)"
+e="(in-ns 'cpp.empty) (cpp/file \"empty.C\" :std :c++20)"
+cpp_work "$scratch/emptyunit" "$e" "$e"
+judge "control: an empty source's two forms files (its unit alone, as the native reader writes it) pass" "$([ "$(rt_judge "$scratch/emptyunit")" = 0 ] && [ "$(verdict "$scratch/emptyunit")" = pass ]; echo $?)"
 # rule 3: the own judge invents a class (forms-differ) for a failing file no known row lists; a keyless run has no record to name it
 cpp_work "$scratch/inv" "$f" "$f (c/var ^int x)"
 judge "rule 3: a keyless run's forms that differ are not known by an invented class (exit status)" "$([ "$(rt_judge "$scratch/inv")" = 1 ]; echo $?)"

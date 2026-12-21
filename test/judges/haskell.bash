@@ -25,6 +25,24 @@ judge "rule 1, the text level: an empty print against an empty CPP view is $s" "
 # the controls: equal sides with text still pass, and an empty source printed empty is an empty module's round trip
 s=$(st "(arbace.repr.haskell/compare-forms-module {:modules {\"p/M.hs\" {:out \"$d/w/o/M.ae\"}}} {:modules {\"p/M.hs\" {:out \"$d/w/c/M.ae\"}}} \"p/M.hs\")")
 judge "control: two equal reads are $s" "$([ "$s" = :ok ]; echo $?)"
+# decision (c)'s guard (the user, 2026-12-21): a module's forms hold its ns and hs/module (the native reader gives both for every
+# module, an empty or comment-only one too: hs/module nil, checked 2026-12-21); forms without them are no module's reading
+mkdir -p "$d/nm/o" "$d/nm/c" "$d/ns/o" "$d/ns/c" "$d/em/o" "$d/em/c"
+printf '(hs/data T [])
+' > "$d/nm/o/M.ae"; cp "$d/nm/o/M.ae" "$d/nm/c/M.ae"
+printf '(ns hs.M)
+(hs/data T [])
+' > "$d/ns/o/M.ae"; cp "$d/ns/o/M.ae" "$d/ns/c/M.ae"
+printf '(ns hs.main.Empty (:require [arbace.haskell :as hs]))
+(hs/module nil :file "Empty.hs" :positions :lines)
+' > "$d/em/o/M.ae"; cp "$d/em/o/M.ae" "$d/em/c/M.ae"
+fm() { st "(arbace.repr.haskell/compare-forms-module {:modules {\"p/M.hs\" {:out \"$d/$1/o/M.ae\"}}} {:modules {\"p/M.hs\" {:out \"$d/$1/c/M.ae\"}}} \"p/M.hs\")"; }
+s=$(fm nm)
+judge "(c), the native tree level: two equal reads with no ns nor hs/module are $s" "$([ "$s" = :original-no-module ]; echo $?)"
+s=$(fm ns)
+judge "(c), the native tree level: two equal reads with an ns and no hs/module are $s" "$([ "$s" = :original-no-module ]; echo $?)"
+s=$(fm em)
+judge "control: an empty module's two reads (ns and hs/module nil, as the native reader gives them) are $s" "$([ "$s" = :ok ]; echo $?)"
 s=$(st "(arbace.repr.haskell/compare-text \"$d/M.hs\" \"$d/o/M.tree\" nil nil nil nil)")
 judge "control: an empty source printed empty is $s" "$([ "$s" = :ok ]; echo $?)"
 # rule 2 holds: every level's rows are the corpus's planned modules. M's trees are equal; N's job left nothing: a failing row
