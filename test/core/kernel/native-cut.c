@@ -1,7 +1,7 @@
 /* Calls through pointers whose candidates the emitter leaves out (the review of queue 862, F1, doc/core/BACKEND-PILOT.md
    §22.2 (e)): native.ae's max-site-code bounds a call's code by an estimate, max-tcands its candidates. big8: sixty-four
-   functions of eight 4,096-byte structures (the first is over the bound: none taken; without the bound arm64's encoder
-   refuses big8 whole, its branches over a megabyte); big1: eight of one (three taken); kilo: twenty of one of 1,024 bytes
+   functions of eight 4,096-byte structures (over max-inline since it is 1,024 bytes: no native entry, the call
+   its step); big1: eight of one (the same); kilo: twenty of one of 1,024 bytes
    (thirteen taken); many: seventy of three longs (sixty-four taken). The calls have as many arguments as no other's
    candidates. A C program built without musl (CI_NO_MUSL=1 bin/ci nodes) into native-cut.nodes, raised into native-cut.core
    (arbace.kernel.cstruct/flat-text, unit name native-cut); its output through write(2). bin/core-kernel native-sample runs

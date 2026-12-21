@@ -2271,13 +2271,15 @@ the long double conversions and comparisons that 737's routines leave.
   limbs as the area's registers have. This is CR12-P38 (c)'s case (native-wheld's ldr, entered once) and after-tag 106 and 112.
 - **amd64's limbs** (c). `:max-limbs` 16, as arm64's: parameters, yields, results and variadic arguments of 3 to 16 limbs; its
   wide operations stay its steps (CR12-A13).
-- **Aggregates and copies to 4096 bytes** (d; `max-inline`). Parameters, results, variadic arguments, `flat.copy` and
+- **Aggregates and copies to 1024 bytes** (d; `max-inline`; built at 4096 first). Parameters, results, variadic arguments,
+  `flat.copy` and
   `flat.zero`, unrolled as before: no back edge, so nothing to poll. A pair's offset on arm64 reaches 504, so the bases move
   every 512 bytes (`far-chunks!`). Every musl program zeroes 304 bytes at its start: a step each, now none.
 - **More than 8 candidates** (e; `max-tcands`). 9 to 64 candidates of the call's shape: a binary search over their addresses
   (an address rises with the function's index), an equality test at the leaf, the direct call's template there. Any other
   pointer steps as before. **The bound on a call's code** (the review, F1; `max-site-code`, `site-cost`): each candidate has its
-  own copy of its arguments' stores, so the code grows with candidates times bytes. Sixty-four candidates of eight 4096-byte
+  own copy of its arguments' stores, so the code grows with candidates times bytes. With the limit at 4096,
+  sixty-four candidates of eight 4096-byte
   structures were over a megabyte, past what arm64's conditional branch reaches: the encoder refused the whole function, which
   832 ran natively; on amd64 they were 566,480 instructions and a minute's emission. The candidates are now taken, by index,
   while their estimates' sum is at most 4096 instructions: 48 a candidate, a quarter of its aggregates' bytes, four a limb of
@@ -2309,10 +2311,10 @@ the long double conversions and comparisons that 737's routines leave.
 > check at each use still guards a wrong type.
 > (c) *amd64's limbs*: 16 as arm64 (as built), or 2 until its wide operations are native. Recommended: 16; the copies are the
 > whole cost, and a wide value then crosses a call without Go.
-> (d) *The inline limit*: 4096 bytes unrolled (as built); 256; or a loop with a poll for any size, which needs context words
-> for its state across a yield (a new image format). Recommended: 4096; what
-> it costs is code, about 2 KB (arm64) and 8 KB (amd64) for a 4096-byte copy. Where a step stops being worth saving was
-> not measured.
+> (d) *The inline limit*: 1024 bytes unrolled (as built, 4096 at first); 4096; 256; or a loop with a poll for any size, which
+> needs context words
+> for its state across a yield (a new image format). Recommended: 1024; what
+> it costs is code, about 0.5 KB (arm64) and 2 KB (amd64) for a 1024-byte copy.
 > (e) *More than 8 candidates*: halving up to 64, each leaf its own copy of the call's template (as built); one generic call
 > through a descriptor per function (CR12-P39 (b)); or the steps. Recommended: as built; no call the corpora ran has more
 > than 64 (the census names one that has). Since the review a call's code has a bound too, 4096 instructions by estimate: the
@@ -2329,7 +2331,7 @@ output or status.
 |---|---|---|---|
 | native-ro (a) | flat.load 60, core.call 11 | flat.load 3 (a float's NaN), core.call 9 | ro-any (argument 13): the last seven bytes for any width |
 | native-wret (b) | core.call 1680, wcopy 180, flat.load 17 | core.call 17, wcopy 0, flat.load 0 | wret-short, vwide-short: a result's, a variadic argument's last limb left out |
-| native-big (d) | flat.copy 294, flat.zero 252, core.call 250 | flat.copy 7, flat.zero 7 (4104 bytes and over), core.call 47 (first entries, and 6 of 4104 bytes) | range-first (argument 1): a range's last bytes not tested; agg-short |
+| native-big (d) | flat.copy 294, flat.zero 252, core.call 250 (its sizes when the limit was 4096) | flat.copy 63, flat.zero 55 (1031 and 4104 bytes), core.call 101 (first entries, and the calls of those sizes) | range-first (argument 1): a range's last bytes not tested; agg-short |
 | native-many (e) | core.call-indirect 314 | core.call-indirect 114: 102 of two functions with no native entry (goto \*e), 12 first entries | icall-near: the leaf's equality test left out |
 | native-smem (f) | core.call 309 | core.call 42 (30 of them a NaN to a float parameter) | scalar-half: half the parameter's width stored |
 
@@ -2338,7 +2340,7 @@ controls breaks could be broken with every row passing:
 
 | fixture | what it adds | its steps | controls |
 |---|---|---|---|
-| native-cut (e, F1) | four calls through pointers that leave candidates out: 64 of 64 (eight 4096-byte structures each), 5 of 8 (one), 7 of 20 (one of 1024 bytes), 6 of 70 (three longs) | by name 64, 18, 27 and 82: the calls of what is left out, and each taken candidate's first | icall-nobound (arm64): the bound left out, big8 refused by the encoder; and the row `calls cut`, which holds each call's counts in both reports and its instructions emitted between a half and one and a half of the estimate |
+| native-cut (e, F1) | two calls through pointers that leave candidates out: 7 of 20 (one 1024-byte structure), 6 of 70 (three longs); and two whose structures are over the limit | by name 27 and 82: the calls of what is left out, and each taken candidate's first | icall-nobound: the bound left out, the 1024-byte call cut no more; and the row `calls cut`, which holds each call's counts in both reports and its instructions emitted between a half and one and a half of the estimate |
 | native-null (a, F2) | a unit whose read-only data is empty; loads of 1 to 4 bytes through a null pointer are ci's fault | | ro-empty (argument a0): the test of an empty window left out |
 | native-wret, line ptr (b, F3) | wide results of calls through pointers, returned (no known type, so their caller steps) or thrown away by a caller of narrower registers | core.call 159, core.call-indirect 100; wcopy 20 on amd64 (a value of no known type copied by Go) | wret-any: a result wider than the caller's registers taken as a native one |
 | native-smem, a signaling NaN (f, F4) | a float parameter in memory given a signaling NaN, its bits kept | core.call 102, flat.load 180 | smem-fcvt: the NaN converted, so quieted |
@@ -2415,8 +2417,8 @@ The review's fix round, at a0bc26459 (arm64, the same day, under the big-job loc
 
 amd64's side is checked here as text alone, by the loader's amd64 check. Owed there:
 
-- `bin/core-kernel native-sample` on amd64: **expected, until it ran there**, `131 judged, 0 failed` (arm64's 146 less its
-  own rows; 128 of them judged on x86i here, the other three `k`, `probe poll` and `poll-off`). New since 832: the seven
+- `bin/core-kernel native-sample` on amd64: **expected, until it ran there**, `132 judged, 0 failed` (arm64's 146 less its
+  own rows, with `icall-nobound` since the limit is 1024; 128 of them judged on x86i here, the other three `k`, `probe poll` and `poll-off`). New since 832: the seven
   fixtures' probes, `calls cut`, the ten controls of their table, `path no-wrets` twice, `path shape-any`, `poll-off`,
   `wfree`, h256's row and `wide-notop`.
 - `bin/core-kernel native --cstruct --corpus ci-run` on amd64: 30 programs, 30 as the evaluator, 0 differ.
