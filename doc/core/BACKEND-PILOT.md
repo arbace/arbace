@@ -2675,7 +2675,8 @@ base's byte for byte (§23.2). Owed there, in addition to §22.6's list, which s
   (§23.6), so it is not owed; item 390 adds native-wlstack's (§23.8), run here too.
 - Item 390's stress on amd64 (§23.8): each fixture's default run natively with `flatrun --native-stack-move on`, against the
   evaluator. amd64 runs the same Go code (`Run`, `run`, `heapWords`), and its code copies wide values within the area since
-  CR12-P42 (c). Expected: as on arm64, every fixture as the evaluator.
+  CR12-P42 (c). Expected: as on arm64, every fixture as the evaluator. The corpora too: `bin/core-kernel native --only LIST
+  --stack-move` over LIST8, TORTURE62 and ci-run's 30, expected 0 differ, as on arm64.
 
 ### 23.8 Item 390: a frame's wide area on Go's stack (found on the way; fixed on cr12-wl-1221)
 
@@ -2749,6 +2750,21 @@ within the area (CR12-P42 (c)).
 
 **The stress over every fixture** (by hand, 22:21 to 22:23): the default runs of the 21 fixtures natively with
 `--native-stack-move on`. With the fix, all 21 are as the evaluator. With `--native-wlheap off`, native-wlstack alone differs.
+
+**The stress over the corpora** (arm64, 2026-12-21, by hand under the big-job lock, times in UTC). The census's units
+(LIST8, TORTURE62, ci-run's 30, the flat units of .tmp/862/corp) were emitted by this tree's emitter. Each program ran on
+the evaluator and natively with `--native-stack-move on`, its budget ten times `native`'s. Every program gave the
+evaluator's status and output, and every one ran native code:
+
+| corpus | at | programs | as the evaluator | ran native code | units entered | entries | steps, each followed by a move |
+|---|---|---|---|---|---|---|---|
+| LIST8 | 22:40:50 to 22:42:41 | 8 | 8 | 8 | 233 | 246 | 448 |
+| TORTURE62 | 22:42:47 to 22:46:23 | 62 | 62 | 62 | 1000 | 1125 | 1596 |
+| ci-run | 22:46:23 to 22:54:21 | 30 | 30 | 30 | 1138 | 1188 | 3533 |
+
+The statuses and outputs also equal the census's evaluator records (.tmp/862/corp/*.ev), 100 of 100. `bin/core-kernel native
+--stack-move` runs the same stress within the corpus verb. Its one run, `native --only LIST8 --stack-move` from 22:54:42 to
+22:56:49, gave 8 programs as the evaluator, 0 differ, 2749 units native. amd64's corpus stress is owed with §23.7's.
 
 **The proof** ran once at 2f54db097, on arm64 on 2026-12-21, under the big-job lock, with times in UTC. The tree was clean.
 
