@@ -489,6 +489,18 @@ no compiler-rt): clang at the pin refuses the file too. To bring it back is the 
 tree's resource directory (from the pinned tarball's `compiler-rt/include/sanitizer`, as Alpine's compiler-rt package installs them),
 and compiler-rt among the oracle's pins.
 
+Queue 890 (decision 97 (a), the user 2026-12-21): the target tree's clang resource directory now holds compiler-rt's public
+headers, made from the pinned llvm-project tarball as its `compiler-rt/include/CMakeLists.txt` installs them, each pinned by its
+sha256 (doc/cpp/SPEC.md §10; `cpp/target/clang.edn`'s `:compiler-rt-include`). No package was added to the pins: the oracle tier
+holds the 18 headers to those pins until a compiler-rt package is pinned. c-c++-common/asan/alloca_instruments_all_paddings.c
+reads, prints and passes: **3,883 of the 3,890 recorded files pass**. Seven `native-refused` rows stay, for the reasons above
+(`arm_neon.h` 2, `arm_sve.h` 3, `gtest/gtest.h` 1, `c-family/c-pragma.h` 1). Four more files of gcc's c-c++-common/asan include
+`sanitizer/asan_interface.h` but are in no recorded list: asan-interface-1.c, pr62089.c, strlen-overflow-1.c and
+alloca_loop_unpoisoning.c. Before, each was refused for the header; now each passes the own judge (a run not held to a record,
+2026-12-21). No other file of the corpora includes a header of `sanitizer/`, `fuzzer/`, `xray/`, `orc/` or `profile/`. libstdc++'s
+`bits/shared_ptr_atomic.h` asks `__has_include(<sanitizer/tsan_interface.h>)`, but only under `_GLIBCXX_TSAN`, which needs
+`-fsanitize=thread`, and no list has that option.
+
 Two causes of the stops were the round trip's own and are gone: the files of gcc.dg that tests of g++.dg and c-c++-common include
 were not extracted (`test/cpp/gcc-dg-files.txt`, extracted by `pp-check`), and a file that embeds itself (`#embed __FILE__`) has a name
 relative to its corpus, where nothing looked for it (`rtcheck/self-embed-args`: the corpus's directory as an `--embed-dir`, so that
