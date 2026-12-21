@@ -1167,7 +1167,13 @@ nineteen programs run, and queue 885's beside them; `c.judge-test/link-884-run`)
   "case label does not reduce to an integer constant" (c-common.cc's check_case_value: no INTEGER_CST; `case __imag__ n ():`,
   v98, the builder failed at an earlier base; `case __imag__ (n () + 1i):`, v101), and so is a label with no value (round A's
   x1 and x2, `case __builtin_isless (d, 2.0):` and `case __builtin_isnan (d):` of an object d, and `case k:`, gcc 15.2's
-  answers data/885b b1 to b3: the builder threw a NullPointerException), and a static or file-scope object's initializer is "initializer element
+  answers data/885b b1 to b3: the builder threw a NullPointerException). Since item 382's fix-up (gcc 15.2's answers
+  data/885b b27, b28) a label with no value is refused only when it reads an object that is not constexpr, a const one too
+  (`const int k = 3; case k:`, b27: a C const is no integer constant expression), or calls a function (`case-label-reads?`),
+  else kept as at the base; and a member of a C23 constexpr struct or union object, through `.` and nested members, has its
+  initializer's value (`cx-member-value`: the last element that initializes it, 0 for a struct's member none does; unknown
+  through a nested designator, brace elision or a union's other member), so `case s.a:` is accepted (b28, gcc.dg's
+  c23-constexpr-1.c and gnu23-constexpr-1.c) and built (b31, 30), and a static or file-scope object's initializer is "initializer element
   is not constant" (digest_init; `static double x = __imag__ vd;`, v99, and `__imag__ (vd + 1.0i)`, v100). So is a
   block-scope static object's initializer with no value that calls a function the unit defines (`static int x = g ();`, b4) or
   reads an object neither an array, constexpr nor const (`static int x = v;`, b5; `static-init-reads?`; c-fold.cc's

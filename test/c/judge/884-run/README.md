@@ -269,6 +269,13 @@ command with each row's `-std`):
   operand that hides a side effect is builtins.cc's fold_builtin_classify `x unord x` over a SAVE_EXPR, the effect kept and
   nothing folded: `if (__builtin_isnanf (__imag__ (sidef () + 2.5if)))` keeps `nowhere` (b18; ci 41 at aeca3484d; clang has
   no `__builtin_isnanf`), and so does `__builtin_isnan` of the double one (b19, ci's answer at aeca3484d already, a guard).
+- b25 and b26, data/885b (main's answers 2026-12-21 23:29 UTC; clang's owed), item 383's fix-up (decision 86): an operand a
+  decided `||`, `&&` or `?:` never evaluates is dead, and the comma's gimplified value (b10's `:gv`) under it is none of the
+  builder's effects (`live-operands`): `!(1 || (undefined_fn (), 0))` is 0 and `0 && (undefined_fn (), 1) ? 1 : 25` 25, both
+  linked with nothing undefined. b29 and b30, the VM's probes (.tmp/for-main/885b, gcc's answers owed): `static int x = 1 ||
+  (undefined_fn (), 0);` and a file-scope `int y = 0 && (undefined_fn (), 1);` fold and link (41, 25), where 2730d3eee refused
+  the link (undefined_fn); gcc.dg-torture's stkalign.c's fragment is the base's again. b31, the VM's probe, item 382's fix-up:
+  `case s.a:` and `case s.in.y:` of a C23 constexpr struct take the members' values (30; the builder threw at aeca3484d).
 
 `answers.tsv`: each program, its `-std` (and its other options), gcc's answer, clang's, ci's, and a note: `status N` (the exit
 status), `link NAMES` (the link refuses the names; gcc's and clang's columns hold the first undefined reference their link

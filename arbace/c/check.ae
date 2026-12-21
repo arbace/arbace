@@ -3651,6 +3651,86 @@
   (loop [r (ex p) ms (seq ms)]
     (if ms (recur (emit! (member-of r (name (first ms)) true)) (next ms)) r)))
 
+(defn- cx-element
+  "Item 382's fix-up (decision 86, gcc 15.2's answer data/885b b28; the dg rows c23-constexpr-1.c, gnu23-constexpr-1.c): the
+  element of the initializer `els` (an init form's elements, a compound literal's) of a struct or union of type t that
+  initializes its member mn, the last one that does: [form member-type], [nil member-type] for a struct's member no element
+  initializes (zero); nil when unknown (a nested designator, an array's, brace elision, a union's other member)."
+  [t els ^String mn]
+  (let [ut (unq t)
+        ms (when (and (#{:struct :union} (:k ut)) (:rec ut)) (vec (.get ^HashMap (:rec ut) :members)))
+        k (when ms (first (keep-indexed (fn [j m] (when (= mn (:name m)) j)) ms)))
+        agg? (fn [m] (#{:struct :union :array} (:k (unq (:t m)))))]
+    (when k
+      (loop [els (seq els) i 0 found ::none]
+        (if els
+          (let [e (first els)]
+           (cond
+            (keyword? e) (recur (next els) (or (first (keep-indexed (fn [j m] (when (= (name e) (:name m)) j)) ms)) (count ms)) found)
+            (and (seq? e) ('#{at c/embed} (first e))) nil
+            :else (let [m (nth ms i nil)]
+                    (when (and m (or (not (agg? m)) (and (seq? e) ('#{init compound-lit} (first e)))))
+                      (recur (next els) (if (= :union (:k ut)) (count ms) (inc i)) (if (= i k) e found))))))
+          (cond (not= found ::none) [found (:t (nth ms k))]
+                (= :struct (:k ut)) [nil (:t (nth ms k))]
+                :else nil))))))
+
+(defn- cx-init
+  "The initializer of x, a constexpr object's name or a member of one (`.-`, nested): [form type results], form nil for a
+  member no element initializes (zero), `results` the object's elements' (check-init's); nil when unknown."
+  [x]
+  (cond
+    (symbol? x) (let [e (lookup (name x))]
+                  (when (and e (= :obj (:kind e)) (:constexpr (:m e)) (:cinit e)) [(:cinit e) (:t e) (:cres e)]))
+    (and (seq? x) (symbol? (first x)) (str/starts-with? (name (first x)) ".-") (= 2 (count x)))
+    (when-let [[i t rs] (cx-init (second x))]
+      (let [mn (subs (name (first x)) 2)]
+        (cond
+          (nil? i) (when-let [mm (member (unq t) mn)] (when (= :struct (:k (unq t))) [nil (:t mm) rs]))
+          (and (seq? i) (= 'init (first i))) (when-let [[e mt] (cx-element t (rest i) mn)] [e mt rs])
+          (and (seq? i) (= 'compound-lit (first i))) (when-let [[e mt] (cx-element t (drop 2 i) mn)] [e mt rs])
+          :else nil)))
+    :else nil))
+
+(defn- cx-member-value
+  "Item 382's fix-up: the value of x, a member of a constexpr object (`s.a`, `fv27.x.f`), of an integer type t (C23 6.6: a named
+  constant's member is one), nil when unknown: its element's (0 for one no element initializes), converted to t."
+  [x t]
+  (let [ut (unq t)]
+    (when (and (int-type? ut) (not= :bool (:k ut)))
+      (when-let [[e _ ^IdentityHashMap rs] (cx-init x)]
+        (let [v (cond (nil? e) 0
+                      (or (number? e) (char? e)) (:v (lit-type e))
+                      :else (:v (or (some-> rs (.get e)) (when (symbol? e) (lookup (name e))))))
+              v (if (char? v) (long (int (char v))) v)]
+          (when (integer? v) (wrap v ut)))))))
+
+(defn- case-label-reads?
+  "Item 382's fix-up (decision 86, gcc 15.2's answers data/885b b27, b28): whether a case label x with no value is no integer
+  constant expression for gcc's check_case_value: it reads an object that is not constexpr (a const one too, b27: `const int k
+  = 3; case k:`; round A's x1 and x2, `__builtin_isless (d, 2.0)`; b3), through casts, operators, `?:`, commas, members,
+  subscripts and the arguments of a builtin's call, not under sizeof, alignof, typeof or _Generic, or calls a function; a
+  label that reads only constexpr objects (a member whose value is unknown here) keeps the base's reading."
+  [x]
+  (letfn [(nm [f] (cond (symbol? f) (name f) (and (seq? f) (= 'c/id (first f))) (second f)))
+          (walk [f]
+            (cond
+              (nm f) (let [e (lookup (nm f))]
+                       (boolean (and e (= :obj (:kind e)) (not (:constexpr (:m e))) (not (#{:array :fn} (:k (unq (:t e))))))))
+              (not (seq? f)) false
+              :else (let [h (first f)]
+                      (cond
+                        (not (symbol? h)) false
+                        (= 'conv h) (walk (nth f 2 nil))
+                        ('#{+ - * / % << >> bit-and bit-or bit-xor bit-not not and or == != < <= > >= ? comma real imag aget
+                            arbace.core/deref ->} h)
+                        (boolean (some walk (rest f)))
+                        (str/starts-with? (name h) ".-") (walk (second f))
+                        (str/starts-with? (name h) "__builtin_") (boolean (some walk (rest f)))
+                        (nil? (namespace h)) (let [e (lookup (name h))] (boolean (and e (= :fn (:kind e)))))
+                        :else false))))]
+    (walk x)))
+
 (defn- static-init-reads?
   "Item 382's kin (decision 86, gcc 15.2's answers data/885b b4 and b5, line 1 each): whether a block-scope static object's
   scalar initializer x (a form whose result has no value) evaluates something no constant expression may: a call of a
@@ -4019,7 +4099,10 @@
             init (do (check-init f) (res t-invalid))
             ;; a member access .-f
             (if (str/starts-with? (name h) ".-")
-              (let [r (ex (first args))] (emit! (member-of r (subs (name h) 2) false)))
+              (let [r (ex (first args)) mr (member-of r (subs (name h) 2) false)]
+                (emit! (if-let [v (when (and (nil? (:v mr)) (not= :invalid (:k (unq (:t mr))))) (cx-member-value f (:t mr)))]
+                         (assoc mr :v v)
+                         mr)))
               (emit! (call h args f))))))
       (and (number? f) (or (and (integer? f) (neg? f)) (and (instance? Double f) (neg? (Math/copySign 1.0 (double f))))))
       (let [m (emit! (lit-type (if (instance? Double f) (- (double f)) (- f))))
@@ -4675,7 +4758,11 @@
                     (let [ms (.get ^HashMap (:rec (unq t)) :members)
                           d (when (and (seq? init) (= 'init (first init))) (first (filter keyword? (rest init))))
                           mn (if d (name d) (:name (first ms)))]
-                      (when mn (record! nm (declare! n (assoc e :init-member mn))))))]
+                      (when mn (record! nm (declare! n (assoc e :init-member mn))))))
+                ;; item 382's fix-up (decision 86, gcc 15.2's answer data/885b b28): a constexpr struct's or union's initializer
+                ;; and its elements' results, for its members' values (cx-member-value)
+                _ (when (and (:constexpr m) (#{:struct :union} (:k (unq t))) (seq? init) (= 'init (first init)))
+                    (record! nm (declare! n (assoc (or (lookup n) e) :cinit init :cres rs))))]
             (when (and (:constexpr m) r (some? (:v r)))
               ;; queue 836: a wide constexpr object keeps its exact value (:ld), its uses folded at it
               (record! nm (declare! n (let [[v ld] (conv-res r t)] (assoc e :v v :ld ld)))))
@@ -5026,10 +5113,15 @@
                  ;; switch (do_case): a label that does not fold to an INTEGER_CST of an integer type, one whose value hides a
                  ;; side effect (:eff, `__imag__ sidei ()`: omit_one_operand's COMPOUND_EXPR) or that has none (round A's x1, x2:
                  ;; `__builtin_isless (d, 2.0)`, `__builtin_isnan (d)` of an object d; the builder threw before)
+                 ;; Item 382's fix-up (gcc 15.2's answers data/885b b27, b28): a label with no value is refused when it reads an
+                 ;; object that is not constexpr or calls a function (case-label-reads?), else kept as the base did; a constexpr
+                 ;; object's member has its value (cx-member-value)
                  (when (and *in-switch*
-                            (some (fn [r] (and r (not= :invalid (:k (unq (:t r))))
-                                               (or (:eff r) (not (let [v (:v r)] (or (integer? v) (char? v)))))))
-                                  (if has-b [ra rb] [ra])))
+                            (some (fn [[r x]] (and r (not= :invalid (:k (unq (:t r))))
+                                                   (or (:eff r)
+                                                       (let [v (:v r)]
+                                                         (if (some? v) (not (or (integer? v) (char? v))) (case-label-reads? x))))))
+                                  (if has-b [[ra a] [rb b]] [[ra a]])))
                    (err! "case label does not reduce to an integer constant"))
                  nil)
           c/asm (do (feat! :asm) (asm-operands! s)

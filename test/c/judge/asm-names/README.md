@@ -96,6 +96,11 @@ byte). b4 and b5, data/885b chk/'s too: a block-scope static's initializer that 
 = g ();`) or reads an object (`static int x = v;`, a volatile v) is "initializer element is not constant" (line 1 each), where
 ci evaluated it at run time until then.
 
+Item 382's fix-up: data/885b chk/'s b27 and b28, byte for byte, with main's gcc 15.2 answers (2026-12-21 23:29 UTC): `case k:`
+of a file-scope `const int k = 3;` is "case label does not reduce to an integer constant" (line 2; a C const is no integer
+constant expression; clang accepts it), and `case s.a:` of a C23 constexpr struct is accepted, the member's value given, as
+gcc.dg's c23-constexpr-1.c (line 325) and gnu23-constexpr-1.c (line 15), which 85aec7e69 refused (the round's census).
+
 Item 384: data/885w/chk's k61 to k69, byte for byte, with main's gcc 15.2 answers (data/885w/answers-amd64.txt, 2026-12-21
 20:00 UTC, the chk command with each error's line). A block's `int x (void);` with no storage class against the file's `int x;`
 is "'x' redeclared as different kind of symbol" (k61, line 2), as an extern one is (k54); `extern int a; int a;` in a block
