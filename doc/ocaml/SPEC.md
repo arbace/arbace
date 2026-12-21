@@ -1538,6 +1538,15 @@ waits for the next pass; the outputs under `.tmp/repr-ocaml/ty/CORPUS/cmi`), eac
 for the `.ml` files) twice; every dump read by Arbace's reader and shaped by §11.2's table; the second run byte for byte the first;
 a compiler error on a file `ocamlc` compiled is a failure unless classed in `test/ocaml/dumps-known.edn`.
 
+### 14.4 The round trip's judge, queue 871 (*recommended, for the user*)
+
+`compare` and `full` take the level's plan, `--list FILE` (the read's list, one path a line relative to the corpus's base;
+`bin/repr-ocaml roundtrip` passes it): a planned file with no dump of the original, or in mode `:full` no parse dump, is
+`:no-dump`, a failure the summary counts ("planned with no dump") and `--record` refuses, where the rows were the dumps found and a
+read that died left its files out of the totals (after-tag 214). Rule 1 holds by the dump's reader: an empty dump is refused (EOF),
+so two empty dumps never compare equal; the source itself is never "no reading". A known row names the class it expects
+(`:diff`, `:not-printed`, ...) with its difference, and a failure of another class fails (rule 3, held before).
+
 ### 14.2 What comes after (the plan, survey §11)
 
 O2: the converter and the printer in `:lines`, the round trip forms → OCaml → forms equal and the AST equal to the
