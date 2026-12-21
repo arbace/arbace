@@ -731,25 +731,54 @@
 
 (defn- part-eq [a b] (if (f80-t? (:t a)) (:e (f80-rel '== a b)) (list '== (:e a) (:e b))))
 
+(defn- cplx-idiv
+  "The quotient of complex integers A + Bi and C + Di (their parts' values, bound) at the complex Rust type r, as ci's builder
+  divides them (icarith: gcc's wide method, expand_complex_div_wide, with integer division; queue 864): every intermediate
+  in 64 bits (i64, u64 for an unsigned part) wrapped to the part type and extended back, |c| < |d| compared unsigned; then
+  ratio = c/d, div = c*ratio + d, re = (a*ratio + b)/div, im = (b*ratio - a)/div, else ratio = d/c, div = d*ratio + c,
+  re = (b*ratio + a)/div, im = (b - a*ratio)/div, the divisions c2r_rt's (SIGFPE as ci's), the real part's first. C2R_FAULT
+  cplx-idiv: the branches swapped."
+  [A B C D r]
+  (let [P (:cplx r)
+        W (if (signed? P) 'i64 'u64)
+        [a b c d ca cb lt rr dd re im] (repeatedly 11 #(fresh! "q"))
+        v (fn [sym] {:e sym :t W})
+        [Av Bv Cv Dv R DD] (map v [a b c d rr dd])
+        w (fn [y] (conv (conv y P) W))
+        ib (fn [o p q] (w (binary o p q W)))
+        qt (fn [p q] (w (binary '/ p q W)))
+        mag (fn [sym] (if (signed? P) (list 'if (list '< sym 0) (list '.wrapping_neg sym) (list 'else sym)) sym))
+        pick (fn [y z] (list 'if lt (:e y) (list 'else (:e z))))]
+    {:e (list 'do
+              (list 'let a (:e (conv A W))) (list 'let b (:e (conv B W))) (list 'let c (:e (conv C W))) (list 'let d (:e (conv D W)))
+              (list 'let ca (mag c)) (list 'let cb (mag d))
+              (list 'let lt (list (if (fault? "cplx-idiv") '>= '<) (list 'as ca 'u64) (list 'as cb 'u64)))
+              (list 'let rr (pick (qt Cv Dv) (qt Dv Cv)))
+              (list 'let dd (pick (ib '+ (ib '* Cv R) Dv) (ib '+ (ib '* Dv R) Cv)))
+              (list 'let re (pick (qt (ib '+ (ib '* Av R) Bv) DD) (qt (ib '+ (ib '* Bv R) Av) DD)))
+              (list 'let im (pick (qt (ib '- (ib '* Bv R) Av) DD) (qt (ib '- Bv (ib '* Av R)) DD)))
+              (list (:name r) (list :braces :re (:e (conv (v re) P)) :im (:e (conv (v im) P)))))
+     :t r :fx false}))
+
 (defn- cplx-bin
   "A complex operator h over x and y at the complex Rust type r (ci's carith): + and - by parts; * as (ac - bd) + (ad + bc)i;
-  / of floating parts as ((ac + bd) + (bc - ad)i) / (cc + dd); an integer part's / (gcc's wide method) not yet."
+  / of floating parts as ((ac + bd) + (bc - ad)i) / (cc + dd), of integer parts gcc's wide method (cplx-idiv)."
   [h x y r]
   (let [P (:cplx r)
         bn (fn [o p q] (binary o p q P))]
     (cplx-bound [(conv x r) (conv y r)]
       (fn [A B C D]
+        (if (and (= h '/) (int-t? P))
+          (cplx-idiv A B C D r)
         (let [[re im] (case h
                         + [(bn '+ A C) (bn '+ B D)]
                         - [(bn '- A C) (bn '- B D)]
                         ;; C2R_FAULT cplx-mul: the real part ac + bd
                         * [(bn (if (fault? "cplx-mul") '+ '-) (bn '* A C) (bn '* B D)) (bn '+ (bn '* A D) (bn '* B C))]
-                        / (if (int-t? P)
-                            (machine! :wide "a division of complex integers")
-                            (let [den (bn '+ (bn '* C C) (bn '* D D))]
-                              [(bn '/ (bn '+ (bn '* A C) (bn '* B D)) den) (bn '/ (bn '- (bn '* B C) (bn '* A D)) den)]))
+                        / (let [den (bn '+ (bn '* C C) (bn '* D D))]
+                            [(bn '/ (bn '+ (bn '* A C) (bn '* B D)) den) (bn '/ (bn '- (bn '* B C) (bn '* A D)) den)])
                         (machine! :wide (str "the operator " h " on complex operands")))]
-          (cplx-lit r re im))))))
+          (cplx-lit r re im)))))))
 
 (defn- cplx-unary
   "- (both parts negated), ~ (GNU's conjugate: the imaginary part negated) or + of the complex x of Rust type r."
