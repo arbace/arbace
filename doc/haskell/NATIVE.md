@@ -548,8 +548,8 @@ and that the keys move. As built:
   `:c-run`, ci's own key's inputs); `hsc2hs.ae` and `constants.ae` are `:haskell`'s, the `.hsc` sources the corpus's pin.
   haskell-lib-check's load closure (test/gate/loads.edn) takes the files `target_ci_key` hashes and `hsc2hs.ae`, and drops `:c`
   from its `:never`; haskell-roundtrip's takes `arbace/c.ae`. The cost: a change to ci reruns those steps, and their first read makes
-  ci's outputs again (on the VM 2026-12-21 about 20 s for DerivedConstants.h and one module; the 90 were 46 minutes on the main host
-  on 2026-11-08, not measured since).
+  ci's outputs again (on the VM, 2026-12-21: DerivedConstants.h and hpc's one module 23 s, ghc-heap's 5 made first by a read, then
+  the other 84 by `target hsc` in 6 minutes, 3 jobs; the 90 were 46 minutes on the main host on 2026-11-08, one process).
 - **lib-check's kept dumps** carry the package's key of ci's outputs (`bin/repr-haskell target hsc-key PKG`, `none` for a package
   without `.hsc` modules), so dumps read before 889 are read again.
 - **The test** `test/haskell/target-order-test.bash` (haskell-read-essential, a target store of its own): the tree holds no member of
