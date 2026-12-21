@@ -21,6 +21,12 @@ Rows against `test/mlir/bytecode-results.edn`, every non-pass in a class of `tes
 format), the negative controls of `test/mlir/controls-bytecode.edn` failing and their checks passing. `REPR_MLIR_THREADS`
 (default 4): the files or sections judged at once in the one process.
 
+Queue 871's rules (after-tag 214 and 215; the VM's recommendation, built so, for the user to rule): a run of a whole kind
+(`roundtrip` and `runs` with no files named, a text corpus whole or by `--only`) holds the record's rows of that kind, a
+recorded row the run has not failing as `recorded, not run: ID` (rule 2; until 871 a row the run's list lost was missed);
+a run of files named holds only its rows. Rule 3 held already: a row's result and reason must be the record's. Planted
+cases: test/judges/mlir.bash.
+
 ## 2. Sources (all at the pin, `llvm-project-23.1.5.src.tar.xz`, the pin of `test/mlir/corpora.edn`)
 
 Read from `/root/arbace-mac/.tmp/mlir/src/llvm-project-23.1.5.src/` (the shared extraction); `llvm/lib/Support/APFloat.cpp`,

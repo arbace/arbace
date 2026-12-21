@@ -33,4 +33,14 @@ judge "rule 2: --only names three sections, the run wrote no row" "$([ "$(run "$
 judge "rule 2: the run's list plans IR/d.mlir#0 (recorded nowhere), no line for it" "$([ "$(run "$d/whole.tsv" "" "$d/plan.tsv")" != 0 ]; echo $?)"
 judge "rule 3: IR/b.mlir#0 recorded :custom-syntax fails now as :read-error" "$([ "$(run "$d/other.tsv" "")" != 0 ]; echo $?)"
 judge "control: the run as recorded passes" "$([ "$(run "$d/whole.tsv" "$d/only.txt")" = 0 ]; echo $?)"
+# the bytecode level (arbace/repr/mlir/bytecode.ae's judge, bin/repr-mlir bytecode roundtrip|runs|check): a whole run of a kind
+# holds the record's rows of that kind (the base's judge took the run's rows alone, and has no plan argument)
+judges_overlay arbace/repr/mlir/bytecode.ae
+echo '[["mlirbc/a.mlirbc" :pass ""] ["mlirbc/b.mlirbc" :pass ""] ["text/samples/x#0" :pass ""]]' > "$d/bc-results.edn"; echo '[]' > "$d/bc-classes.edn"
+bcj() { # ROWS: the count of the judge's failures, the run planned the kind mlirbc/
+  local plan=' ["mlirbc/"]'; [ -n "${JUDGES_BASE:-}" ] && plan=''
+  ae -e "(require 'arbace.repr.mlir.bytecode) (prn (count (arbace.repr.mlir.bytecode/judge $1 \"$d/bc-results.edn\" \"$d/bc-classes.edn\"$plan)))" 2>&1 | tail -1
+}
+judge "rule 2: the bytecode level's whole run of mlirbc/ has no row of the recorded mlirbc/b.mlirbc" "$([ "$(bcj '[["mlirbc/a.mlirbc" :pass ""]]')" != 0 ]; echo $?)"
+judge "control: the bytecode level's run as recorded (the other kinds' rows kept)" "$([ "$(bcj '[["mlirbc/a.mlirbc" :pass ""] ["mlirbc/b.mlirbc" :pass ""]]')" = 0 ]; echo $?)"
 judges_end
