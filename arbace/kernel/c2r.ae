@@ -3414,6 +3414,24 @@
         c v :let [s (if (vector? c) (first c) c)] :when (symbol? s)]
     (name s)))
 
+(defn- defined-tags
+  "(Item 361) The tag of each struct, union and enum a C form FORM defines, its members or constants written (`(struct R
+  [x])`; not `(struct R)`, which only names one), its d/meta read through (a function's definition's own data, :c.data: a
+  parameter's type, the return type, a member's type within). Each [name, the tag as C writes it]."
+  [form]
+  (for [y (tree-seq coll? seq form) :when (and (seq? y) (#{'struct 'union 'enum} (first y)))
+        :let [u (cs/undatum y) n (second u)] :when (and (symbol? n) (some vector? u))]
+    [(name n) (str (first u) " " (name n))]))
+
+(defn- def-type-tag
+  "(Item 361, SPEC §15.18 item 17) The first name a declaration's written type TAG names that is a tag a function's
+  definition declares in its own data (DTAGS, translate-program's :dtags: `static struct R { int x; } mk(int v)`, a
+  parameter's `struct P { int x; } *pp`) or a file-scope typedef naming one (`typedef struct R RT;`), its DTAGS entry
+  ({:tag \"struct R\"}, {:tag \"struct R\" :by \"RT\"}): the shim prints no definition it does not hold, so its `struct R
+  *c2r_p0` would declare another type, incomplete, in its parameter list (gcc only warns). Else nil."
+  [tag dtags]
+  (first (for [t (tree-seq coll? seq (cs/undatum tag)) :when (symbol? t) :let [d (get dtags (name t))] :when d] d)))
+
 (defn- block-enum
   "(Item 356, SPEC §15.18 item 16) The first enumerator a declaration's written type names that a function declares (BENUMS,
   translate-program's :benums: `enum { LK = 3 }; int al[LK];`): what the shim's file scope does not declare. The checker
@@ -3532,6 +3550,11 @@
                     ;; (865's fix round, F9) nor a type the function declares
                     (when-let [b (block-type-tag tag (:btypes *p*))]
                       (machine! :asm (str "the asm operand " x " of a type its function declares, " b ": not yet outlined")))
+                    ;; (item 361) nor a tag a function's definition declares in its own data (a parameter's type, the
+                    ;; return type), the shim's file scope without it
+                    (when-let [d (def-type-tag tag (:dtags *p*))]
+                      (machine! :asm (str "the asm operand " x " of a type a function's definition declares, " (:tag d)
+                                          (when-let [b (:by d)] (str " (by " b ")")) ": not yet outlined")))
                     ;; (item 356) nor an enumerator a function declares (no :entry: type-names misses it)
                     (when-let [c (block-enum tag (:benums *p*))]
                       (machine! :asm (str "the asm operand " x " of a type naming the enumerator " c " its function declares: not yet outlined")))
@@ -5089,6 +5112,24 @@
                           :when (and (#{"type.typedef" "type.tag"} (oname o)) (some #(= "unit.defn" (oname %)) ps))
                           :let [n (second (cs/undatum (:c.form (attrs o))))] :when (symbol? n)]
                       (name n)))
+        ;; (item 361) the struct, union and enum tags a function's definition declares in its own data (a parameter's type,
+        ;; the return type: :c.data, as :benums reads it; one of file scope, but the shim prints no definition it does not
+        ;; hold), and the file-scope typedefs naming one, transitively (`typedef struct R RT;`, which the shim prints)
+        dtags (let [d0 (into {} (for [t tus [o _] (#'census/walk t) :when (= "unit.defn" (oname o))
+                                      [n s] (defined-tags (:c.data (attrs o)))]
+                                  [n {:tag s}]))
+                    tds (for [t tus [o ps] (#'census/walk t)
+                              :when (and (= "type.typedef" (oname o)) (not-any? #(= "unit.defn" (oname %)) ps))
+                              :let [f (cs/undatum (:c.form (attrs o)))] :when (symbol? (second f))]
+                          [(name (second f)) (drop 2 f)])]
+                (loop [d d0]
+                  (let [d' (into d (for [[n ty] tds :when (not (contains? d n))
+                                         :let [e (first (for [t (tree-seq coll? seq ty) :when (symbol? t)
+                                                              :let [e (get d (name t))] :when e]
+                                                          e))]
+                                         :when e]
+                                     [n (assoc e :by n)]))]
+                    (if (= (count d') (count d)) d (recur d')))))
         ;; (item 356) the enumerators a function declares: an enum's constants any declaration of a function's tree defines
         ;; (a block-scope one, one written in a local's type or in sizeof's operand), and its definition's own (a parameter's
         ;; type's, the return type's: :c.data; one of file scope, but the shim prints no definition it does not hold)
@@ -5160,7 +5201,7 @@
         own-abort (own-abort? fns defined vars)
         statics (atom (vec (concat (sort ext-vars) (sort (remove #(or (ext-vars %) (and (shim-own %) (not (fault? "shim-static-dup")))) used-vars)))))
         rt (atom #{})]
-    (binding [*p* {:outline outline :outlined (atom {}) :otypes otypes :otags otags :btypes btypes :benums benums :adj-tds adj-tds :shim-own (if (fault? "shim-static-dup") {} shim-own)
+    (binding [*p* {:outline outline :outlined (atom {}) :otypes otypes :otags otags :btypes btypes :dtags dtags :benums benums :adj-tds adj-tds :shim-own (if (fault? "shim-static-dup") {} shim-own)
                    :gattrs gattrs :recs recs :tdnames tdnames :shape shape :shims shims :ext-vars ext-vars :uchar uchar :no-builtin no-builtin :defined defined :rname rname :externs externs :vars vars :statics statics :rt rt
                    :snames (atom {}) :smembers (atom {}) :smut (into (into (static-muts unit) ext-vars) asm-objs) :taken (atom #{}) :bstatics (atom []) :strs (atom [])
                    :sbits (atom {}) :saligns (atom {}) :spacked (atom {}) :vtypes (atom {}) :vops (atom {})

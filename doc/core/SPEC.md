@@ -3411,7 +3411,7 @@ the task's, and each construct has its fixture, refused at the base and equal to
 
 865-D1 to D5 are each built on its recommended option and **ruled by the user, 2026-12-21: as built** ("Confirm as built");
 865-D6 and D7 (865's fix round, items 11 and 12), 865-D8 (item 340, item 13), 865-D9 (item 350, item 14), 865-D10
-(item 354, item 15) and 865-D11 (item 355, item 16) are not ruled. Before 865 a function
+(item 354, item 15) and 865-D11 (item 355, item 16; items 356 and 361 too) are not ruled. Before 865 a function
 holding an asm statement that runs an instruction went to the C shim whole (§15.12's S6) or stayed refused `c2r-asm` when
 the shim could not hold it: it calls one of the unit's functions the shim does not hold, main holds it, its address is
 taken, it is variadic, it takes an aggregate by value, it names a function by address or a file-scope object other than
@@ -3730,3 +3730,34 @@ K3-BRIEF §3, each calling many of the unit's functions), and ci ran no `asm got
    the kernel scan counts such operands (the percpu locals' `typeof(var)` are the likely ones). Item 356 takes (a) for an
    enumerator a function declares too (not ruled); its alternative, the enumerator's value folded into the type as the
    checker resolved it, is (c) in part.
+
+17. **Item 361, a tag a function's definition declares in its own data, as an outlined operand's type** (items 356-357's
+   finding n2). F9's :btypes read the type.tag and type.typedef operations inside a function's tree, not its
+   definition's own data (cstruct's :c.data of the unit.defn: each parameter's type, the return type), which item 356's
+   :benums reads. So `static struct R { int x; } mk(int v)`'s operand `struct R r` was outlined as `struct R *c2r_p0`:
+   the shim prints no definition it does not hold, so its `struct R` is declared in the shim function's parameter list,
+   another type and incomplete. gcc only warns ("'struct R' declared inside parameter list will not be visible outside
+   of this definition or declaration", main's gcc answer to data/357's k5-ret-struct-shim, status 0), and the run prints
+   ci's `5`: a silent type mismatch, which no run of these shims can show, since the shim's statement passes the operand
+   by address only (a member read through the shim's incomplete `*c2r_p0` would not compile; none is printed). Now
+   translate-program's :dtags holds the tag of each struct, union and enum a definition's :c.data defines (its members
+   or constants written: `(struct R [x])`, not `(struct R)`, which only names one; a member's type within read too), and
+   each file-scope typedef naming one, transitively (`typedef struct R RT;`, which the shim prints, its `struct R`
+   incomplete there), and outline-stmt refuses an operand whose written type names one, `the asm operand r of a type a
+   function's definition declares, struct R: not yet outlined` (`..., struct R (by RT): ...` through the typedef). Like
+   :btypes and :benums it is the whole program's: the return type's tag is of file scope, so another function's operand
+   of `struct R` is refused too (the shim lacks it there as well), and one spelled as such a tag elsewhere would be
+   refused (never a wrong shim). A parameter's tag (`struct P { int x; } *pp`, of the definition's block scope, C11
+   6.2.1p4) is read the same way: an operand `struct P *lp = pp;` is refused; ci's checker gives such a tag the
+   prototype's scope only (a body's `struct P q` is incomplete to it, "invalid use of incomplete type 'struct P'"), the
+   C line's, as items 356-357's finding n1 for an enumerator; the parameter itself as an operand was already refused by
+   F9 (its type defines the tag in place). A file-scope declaration's tag is the shim's and stays outlined; a function
+   the shim holds whole prints its definition, tag and all. This is 865-D11 (a) for a tag (not ruled); its alternative
+   for a tag, the definition's tag printed at the shim's file scope (`struct R { int x; };`: a tag names no object, so
+   865-D1's rule would hold, but its members' types may name what the shim lacks, item 354's closure), is (b) in part,
+   when the kernel scan counts one. Fixture c2r-asm-outline-def-tags.c (six reasons pinned, `c2r-expect:`: a struct, a
+   union and an enum tag of the return type, a parameter's struct tag, the return type's tag in another function, and a
+   file-scope typedef of it; file_struct's file-scope tag outlined), failing at 9d3a52efb (all seven outlined). Not
+   covered (findings): a tag or an enumerator a file-scope object's definition declares (`static struct G { int x; }
+   gs;`, unit.var's :c.data: the shim prints no object's definition it does not own), and a file-scope declaration whose
+   type names such a tag (`struct S { struct R r; };`, printed by the shim with R incomplete, item 354's family).
