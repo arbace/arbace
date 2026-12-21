@@ -2649,7 +2649,18 @@ is in `--decode-only`'s list on both ISAs.
 
 ### 23.6 The proofs
 
-The one proof at this slice's tip, under the big-job lock (arm64): its lines are in the commit that follows it.
+The one proof, at 81b0cc94b, ran on arm64 on 2026-12-21 under the big-job lock, with times in UTC. The tree was clean.
+
+| check | at | result |
+|---|---|---|
+| `native-sample --isa arm64` | 21:56:07 to 22:01:16 | 158 judged, 0 failed. This is §22.5's 146 plus native-ldconv's row and its eleven controls. native-ldconv: status 50, num.cmp 0, num.conv 114. `wides`: 5 steps. `probe poll` and `leak native-wframes` passed at their first sample. |
+| `native-sample --decode-only`, arm64 | 22:01:16 to 22:02:53 | 48 judged, 0 failed. The templates' row passed: every form in the whitelist, none missing and none dead. |
+| `native-sample --decode-only`, amd64 | 22:02:53 to 22:06:08 | 53 judged, 0 failed |
+| check, enc, flat-sample, flat-compile-sample, c-sample, cstruct-sample | 22:06:08 to 22:06:43 | 0 failed. In order: 26 samples, 2 pairs and 46 controls; 78 checks; 5 judged; 4 judged; 20 judged; and cstruct-sample's 13 rows ok. |
+| `native --only LIST8` | 22:06:43 to 22:09:04 | 8 programs, 8 as the evaluator, 0 differ. 2749 units native, 0 refused, and 0 calls through pointers with candidates left out. |
+| c2j's compile check (`bin/arbace-go --host-compile-check`) over arbace.kernel.native and arbace.kernel.native.arm64 | 22:09:04 to 22:09:54 | 40 sources compiled, 5016 classes, 0 failed |
+
+The controls (§23.4), the census (§23.3) and the probe ran before the proof, by hand, at 48656d3b3's content.
 
 ### 23.7 What runs only on the main host (x86_64)
 
