@@ -1,5 +1,7 @@
 /* after-tag 258: which of several aligned counts (data/873/for-main2/aligned-order.c, its stated values; gcc 15.2 agrees with each,
-   main 2026-12-20): on a type the last, on a variable or a member the strictest. The status is the number of values that differ */
+   main 2026-12-20): on a type the last, on a variable or a member the strictest. The status is the number of values that differ.
+   Its four `?` rows, typedefs with an aligned before the name and one after (B1 to B4), gcc 15.2 gives 32, 8, 8 and 32 (main's run,
+   data/880/for-gcc/answers, queue 884): the one after the name counts first, then the specifiers' (clang 23: 32 for each) */
 typedef int __attribute__((aligned(8), aligned(32))) TSup;
 typedef int TAup __attribute__((aligned(8), aligned(32)));
 struct __attribute__((aligned(8), aligned(32))) Sup { int x; };
@@ -36,6 +38,10 @@ struct Ndn2 { char c; int b __attribute__((aligned(32))) __attribute__((aligned(
 struct Udn2 { char c; struct { int b; } __attribute__((aligned(32))) __attribute__((aligned(8))); };
 int __attribute__((aligned(32))) __attribute__((aligned(8))) vdn2;
 int wdn2 __attribute__((aligned(32))) __attribute__((aligned(8)));
+__attribute__((aligned(32))) typedef int B1 __attribute__((aligned(8)));
+__attribute__((aligned(8))) typedef int B2 __attribute__((aligned(32)));
+typedef int __attribute__((aligned(8))) B3 __attribute__((aligned(32)));
+typedef int __attribute__((aligned(32))) B4 __attribute__((aligned(8)));
 int main(void)
 {
   int bad = 0;
@@ -75,5 +81,9 @@ int main(void)
   bad += (int)__builtin_offsetof(struct Udn2, b) != 8; /* an_dn2 */
   bad += (int)__alignof__(vdn2) != 32; /* var_spec_dn2 */
   bad += (int)__alignof__(wdn2) != 32; /* var_after_dn2 */
+  bad += (int)_Alignof(B1) != 32; /* td_both_a */
+  bad += (int)_Alignof(B2) != 8; /* td_both_b */
+  bad += (int)_Alignof(B3) != 8; /* td_mid_b */
+  bad += (int)_Alignof(B4) != 32; /* td_mid_a */
   return bad;
 }
