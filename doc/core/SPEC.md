@@ -2082,11 +2082,17 @@ no hoisting into statements as Go needs.
   a definition of the program's is reached: a TU's `raise` returning 0 has `null_call` abort (134) where ci's run faults (139);
   a TU's `malloc` gives c2r_rt's alloca its block (its count 1, ci's 0), which musl's `free` then meets at the release (139 in
   musl's get_meta, where ci's run exits 0); a TU's `free` is called by alloca's release (its count 1, ci's 0) (the runs of
-  2add1a163's raiser, queue 887). Refused likewise, by name
-  (`reserved-lib`, class `c2r-reserved`), a function's or an object's, in every shape. A census of the same corpora as 883's
-  found no such definition (§15.17). Fixtures: c2r-reserved-raise.c, c2r-reserved-malloc.c and c2r-reserved-free.c (each with
-  its .main.c), each refused with its reason pinned; control `lib-reserved` (the rule off: c2r-reserved-raise.c refused by the
-  run judge).
+  2add1a163's raiser, queue 887). Refused likewise, by name (`reserved-lib`, class `c2r-reserved`), a function's or an
+  object's, **in the TU shape, where the definition is printed under its C symbol** (narrowed after the review, for the user,
+  before the merge: 887 refused it in every shape). In the hosted shape a whole program's `raise`, `malloc` and `free` are
+  private Rust items under Rust symbols (ext-fns empty, 883's finding B), so c2r_rt's calls by symbol reach musl's, and ci's
+  run never calls the program's implicitly either: a whole program replacing malloc and free (glibc's and musl's manuals allow
+  it) or defining its own raise translates and runs as ci runs it (the review's probes h1 and h2: c2r-hosted-malloc.c and
+  c2r-hosted-raise.c, each pinned `c2r-run: equal`). `abort` differs, and reserved-abort keeps every shape: in the hosted shape
+  `__builtin_abort` reaches the program's abort in ci and musl's in the Rust (c2r-abort-def.c). A census of the same corpora as
+  883's found no such definition (§15.17). Fixtures: c2r-reserved-raise.c, c2r-reserved-malloc.c and c2r-reserved-free.c (each
+  with its .main.c), each refused with its reason pinned; control `lib-reserved` (the rule off: c2r-reserved-raise.c refused by
+  the run judge).
 
 ### 15.4 The runtime and the memory
 
@@ -3354,7 +3360,11 @@ the task's, and each construct has its fixture, refused at the base and equal to
    tree-prof/indir-call-prof-malloc.c and tree-prof/pr97461.c (profile tests), `free` in tree-prof/pr97461.c and
    torture/pr59330.c (dg-do run). The "object" rows the scan prints are `__attribute__((malloc))` and
    `__attribute__((malloc (free)))` uses, no object of the name. **Built: (a)** refuse them by name (`reserved-lib` in
-   arbace/kernel/c2r.ae, class `c2r-reserved`, C2R_FAULT `lib-reserved`). (b) Reach libc's own: musl exports `raise`,
+   arbace/kernel/c2r.ae, class `c2r-reserved`, C2R_FAULT `lib-reserved`), **in the TU shape, where the definition is printed
+   under its C symbol** (narrowed after the review, for the user, before the merge; the user confirmed (a) as 887 built it, in
+   every shape): the non-author review's finding 1 showed that in the hosted shape nothing reaches the program's definitions
+   but its own calls (c2r-hosted-malloc.c and c2r-hosted-raise.c translate and run equal to ci; at e0f4434bd both were refused
+   c2r-reserved). (b) Reach libc's own: musl exports `raise`,
    `malloc` and `free` under no other name (`__libc_malloc` is internal to musl's build, not in its ABI), so c2r_rt would need
    a syscall-level raise (tkill of SIGSEGV with the handler reset, as musl's abort does for SIGABRT) and an allocator of its
    own, and the C would still give the program's definition every other call (musl's own `free` in fclose). (c) Print a
