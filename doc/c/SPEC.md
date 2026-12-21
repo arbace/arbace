@@ -1201,8 +1201,7 @@ nineteen programs run, and queue 885's beside them; `c.judge-test/link-884-run`)
   constant is built from its part's exact value (a long double's `1e-400Li`, which item 327 folded true, was built from its
   double, 0, so that its run reached the dead arm, 139: 884-run's x2, gcc 91). Folded by gcc 15.2 and not yet by ci
   (data/885q's answers to the VM's probes p01 to p10, follow-ups owed): `__builtin_nan` of a payload (p01 to p03:
-  fold_builtin_nan folds any string real_nan reads) and an integer complex quotient (p10). Each stays unfolded, the
-  references kept. **Item 359's round A** (decision 86, gcc 15.2's answers data/885q; 884-run's
+  fold_builtin_nan folds any string real_nan reads). It stays unfolded, the references kept. **Item 359's round A** (decision 86, gcc 15.2's answers data/885q; 884-run's
   rows): `==` and `!=` of two complex constants fold part by part, as fold-const.cc's fold_relational_const folds two
   COMPLEX_CSTs (`complex-eq-val`): each part's comparison a real or integer constant's (a NaN part unordered: `==` 0, `!=` 1),
   `==` true when both parts' are, `!=` when either is, a real operand converted to the complex type first, its imaginary part 0
@@ -1217,7 +1216,13 @@ nineteen programs run, and queue 885's beside them; `c.judge-test/link-884-run`)
   a part the operand has none of is none (cfold judges part by part). Built on the rule and not yet answered (the VM's probes
   885z): `__builtin_constant_p (1 ? 1.0i : 0.0i)` is 1 (2 before), and `1 ? d + 1.0i : 0.0i` (f2b, by its imaginary 1.0), a
   real operand beside a complex one (f2c), `__imag__` of one (f2d), mixed complex types (f2e), `==` of one (f2f) and a complex
-  int one (f2h) fold. GNU's `?:` of two complex operands is still not built (`GNU ?: of a non-integer`, f2g, as before).
+  int one (f2h) fold. GNU's `?:` of two complex operands is still not built (`GNU ?: of a non-integer`, f2g, as before). An
+  integer complex quotient folds by const_binop's wide algorithm (C's flag_complex_method is 2, c-opts.cc), each step a
+  TRUNC_DIV_EXPR, MULT_EXPR, PLUS_EXPR or MINUS_EXPR in the part type: when |c| < |d|, ratio = c / d, div = d + c ratio, and
+  ((a ratio + b) / div) + ((b ratio - a) / div)i, else ratio = d / c, div = c + d ratio, and ((b ratio + a) / div) + ((b - a
+  ratio) / div)i; a step's division by 0 folds none (p10 `(4 + 2i) / (1 + 1i)` is 3 - i, 140; clang keeps `nowhere`). Built on
+  the rule and not yet answered (the VM's probes 885z): `__builtin_constant_p` of it is 1 (f3d; 2 before), and `(1 + 1i) / (1 +
+  3i)` (f3b, 0), `4 / (1 + 1i)` (f3e), an unsigned one (f3f) and `(-1 - 1i) / (-3 + 5i)` (f3g, 0) fold.
 - **Code no path reaches**: after `return`, `goto`, `break`, `continue`, a loop that has no exit (its condition folds true and no
   `break` of its own is reached), a `switch` or an `if`/`else` that never completes, a statement expression that does not
   complete, and a call of a function that does not return: abort, exit and `_Exit` by their names (gcc's builtins; x07), `_exit`

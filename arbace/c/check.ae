@@ -2063,7 +2063,7 @@
                                 :else nil)))
           ps (when (and pa pb (not (#{:float16 :bf16} k)))
                (cond
-                 (and cb (= op '/)) (when (float-type? pt)
+                 (and cb (= op '/) (float-type? pt)) (when (float-type? pt)
                                       ;; item 353: (a + bi) / (c + di) = ((ac + bd) + (bc - ad)i) / (c^2 + d^2), each part
                                       ;; rounded once from its exact ratio
                                       (let [[a b c d] (map exact [re1 im1 re2 im2])]
@@ -2076,6 +2076,24 @@
                                                     my (mpc-quot-part (.subtract (.multiply b c) (.multiply a d)) den k)
                                                     part (fn [^java.math.BigDecimal m] (if (wide-formats k) (res pt :v (exact-double m false) :ld m) (res pt :v (.doubleValue m))))]
                                                 (when (and mx my) [(part mx) (part my)])))))))
+                 ;; item 359's round A (decision 86, gcc 15.2's answer data/885q p10, 140): integer parts' quotient by
+                 ;; const_binop's wide algorithm (C's flag_complex_method 2, c-opts.cc), each step a TRUNC_DIV_EXPR,
+                 ;; MULT_EXPR, PLUS_EXPR or MINUS_EXPR in the part type: when |c| < |d|, ratio c / d, div d + c ratio,
+                 ;; ((a ratio + b) / div) + ((b ratio - a) / div)i; else ratio d / c, div c + d ratio, ((b ratio + a) / div) +
+                 ;; ((b - a ratio) / div)i; a step's division by 0 folds none (`(4 + 2i) / (1 + 1i)` is 3 - i)
+                 (and cb (= op '/) (int-type? pt))
+                 (let [w (fn [r] (when (and r (integer? (:v r))) (res pt :v (wrap (:v r) pt))))
+                       ib (fn [o x y] (when (and x y) (w (binary o x y))))
+                       ab (fn [x] (when x (res pt :v (wrap (.abs (biginteger (:v x))) pt))))]
+                   (when (and re1 im1 re2 im2)
+                     (let [la (ab re2) lb (ab im2)]
+                       (if (neg? (compare (:v la) (:v lb)))
+                         (let [ratio (ib '/ re2 im2)
+                               div (ib '+ im2 (ib '* re2 ratio))]
+                           [(ib '/ (ib '+ (ib '* re1 ratio) im1) div) (ib '/ (ib '- (ib '* im1 ratio) re1) div)])
+                         (let [ratio (ib '/ im2 re2)
+                               div (ib '+ re2 (ib '* im2 ratio))]
+                           [(ib '/ (ib '+ (ib '* im1 ratio) re1) div) (ib '/ (ib '- im1 (ib '* re1 ratio)) div)])))))
                  (and ca cb) (case op
                                (+ -) [(bin op re1 re2) (bin op im1 im2)]
                                * (if (float-type? pt)
