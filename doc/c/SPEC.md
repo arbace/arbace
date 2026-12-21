@@ -963,9 +963,9 @@ test/c/judge/dead-code/ (104 programs, gcc's answer for each; `c.judge-test/dead
   other order does not). A block-scope declaration of the function counts for constructor, destructor and `used`: gcc merges it
   into the function (d273: a block's `extern void u (void) __attribute__ ((constructor));` emits the static inline u, a
   constructor).
-- **An asm's operands** (884's after-tag 252): gcc keeps every operand of an asm it keeps, so a name in one counts (a252: `"i"
-  (u)` alone makes the static inline u emitted). The checker types an empty template's operands and the builder builds them for
-  their references alone (`asm-refs!`); what an operand evaluates is lower-asm's, as before.
+- **An asm's operands** (884's after-tag 252): gcc keeps every operand of an asm it keeps, so a name in one counts (a252:
+  `"i" (u)` alone makes the static inline u emitted). The checker types an empty template's operands and the builder builds them
+  for their references alone (`asm-refs!`); what an operand evaluates is lower-asm's, as before.
 - **The roundeven builtins** (884's after-tag 253): gcc folds `__builtin_roundeven`, `roundevenf` and `roundevenl` of a constant
   (as a condition folds: not a `const` object's value; ties to even, h253), else it calls the library's function of that name,
   which musl 1.2.6 lacks: ci calls the function the unit defines or declares under the name, its own static one included (i253:
