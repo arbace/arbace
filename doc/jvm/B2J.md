@@ -376,10 +376,11 @@ its expectation predates the loader's `KeywordInvokeSite`), 1 refused, classed (
 - Classes other than a namespace's answer `Class.getClassLoader` with the application loader (§6).
 - An operand popped by an instruction that does not fold it (§2) stays in its stack variable until that is written again:
   reachable, where the JVM's popped operand is not (a weak reference's referent kept so is never cleared).
-- A frame's line (jv-loader-1220, proposed and built on the recommendation, not ruled): the lifted forms carry no
-  `LineNumberTable`, so a stack trace's frame of a lifted method has no line (`StackTraceElement.getLineNumber` negative, as its
-  specification allows when the line is unavailable), where the loader gives the table's line of the frame's pc (the fixture
-  line-numbers: its `:b2j-differs`). Carrying the table into the forms' line (the call nodes' `Node.line`) would close it.
+- A frame's line (jv-loader-1220; **ruled by the user**, 2026-12-21, decision 95 (a): recorded as the fixture's
+  `:b2j-differs`): the lifted forms carry no `LineNumberTable`, so a stack trace's frame of a lifted method has no line
+  (`StackTraceElement.getLineNumber` negative, as its specification allows when the line is unavailable), where the loader
+  gives the table's line of the frame's pc (the fixture line-numbers: its `:b2j-differs`). Carrying the table into the forms'
+  line (the call nodes' `Node.line`) would close it: item 308, after the tag.
 - `arbace.classes.native` of the frozen jar cannot be initialized: the namespace is the one b2j runs on (the forms'
   interpreter's), whose alias `compiler` names `arbace.classes.interp`, and the jar's `ns` form aliases it again
   (`IllegalStateException: Alias compiler already exists`).
