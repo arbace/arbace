@@ -332,7 +332,8 @@
 (defn- cmd-roundtrip
   "roundtrip [--record] [--only-list FILE] DIR. GT9: --only-list names the files to run, one key a line as test/scheme/roundtrip-results.edn
   writes them (CORPUS/PATH, probe/ID); no other file is read, and a failing file's key is printed as `FAILED KEY` for the gate's rotation.
-  A listed key that names no file of DIR fails likewise (queue 871's rule 2, the review's F7)."
+  A listed key that names no file of DIR fails likewise (queue 871's rule 2, the review's F7), but for a key of a corpus DIR
+  does not hold (bin/repr-scheme's --corpus), which is left."
   [args0]
   (let [oi (.indexOf ^java.util.List (vec args0) "--only-list")
         only (when (>= oi 0) (nth (vec args0) (inc oi)))
@@ -344,17 +345,27 @@
                               (sort (filter #(.startsWith ^String % "files-") (.list (java.io.File. ^String dir)))))
                       (sort (map #(str dir "/probes/" %) (.list (java.io.File. (str dir "/probes"))))))
         files (remove empty? files)
+        checked (when (or record only) (remove #(false? (:check %)) (:corpora (read-string (slurp (str (root) "/test/scheme/corpora.edn"))))))
         key-of (when (or record only)
-                 (let [m (into {} (for [c (remove #(false? (:check %)) (:corpora (read-string (slurp (str (root) "/test/scheme/corpora.edn")))))
-                                        [k p] (ck/corpus-files (root) c)] [p k]))
+                 (let [m (into {} (for [c checked [k p] (ck/corpus-files (root) c)] [p k]))
                        pd (str dir "/probes/")]
                    (fn [^String p] (or (m p) (when (.startsWith p pd) (str "probe/" (subs p (count pd) (- (count p) 3)))) p))))
         want (when only (set (remove empty? (str/split-lines (slurp only)))))
         _ (when (and only (empty? want)) (println "roundtrip: --only-list names no file") (System/exit 2))
         files (if only (filter #(contains? want (key-of %)) files) files)
         ;; the review of 871, F7: a key of the list that names no file of the prepared directory (its corpus's list lost
-        ;; it, or the key is stale) fails by name, as a failing file does; until then it was dropped without a word
-        lost (when only (sort (remove (set (map key-of files)) want)))
+        ;; it, or the key is stale) fails by name, as a failing file does; until then it was dropped without a word. A key
+        ;; of a corpus this run does not hold (bin/repr-scheme roundtrip --corpus removes the others' files-ID.txt, and the
+        ;; probes' files) is left: CORPUS/PATH's CORPUS a checked corpus's id, or probe/ID's probe
+        [lost left] (when only
+                      (let [held (set (concat (for [^String f (.list (java.io.File. ^String dir))
+                                                    :when (and (.startsWith f "files-") (.endsWith f ".txt"))]
+                                                (subs f 6 (- (count f) 4)))
+                                              (when (seq (.list (java.io.File. (str dir "/probes")))) ["probe"])))
+                            ids (set (cons "probe" (map #(name (:id %)) checked)))
+                            other? (fn [^String k] (let [c (first (str/split k #"/" 2))] (and (ids c) (not (held c)))))
+                            missing (sort (remove (set (map key-of files)) want))]
+                        [(remove other? missing) (filter other? missing)]))
         t0 (System/currentTimeMillis)
         bad (atom 0) bytes (atom 0) rows (atom [])]
     (doseq [f files]
@@ -366,6 +377,7 @@
         (when (> ms 5000) (println (str "slow " f " " ms " ms")))
         (when r (swap! bad inc) (println "FAIL" f (pr-str r)) (when only (println (str "FAILED " (key-of f)))))
         (when record (swap! rows conj [(key-of f) (if r :fail :pass) (if r (pr-str r) "")]))))
+    (doseq [k left] (println "LEFT" k "(the --only-list names it, its corpus is not in this run)"))
     (doseq [k lost] (println "FAIL" k "(the --only-list names it, no file of the run has that key)") (println (str "FAILED " k)))
     (when record
       (write-results (str (root) "/test/scheme/roundtrip-results.edn")

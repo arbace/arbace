@@ -25,8 +25,9 @@ judge "rule 3: a failing file fails the run (no known file to hide it)" "$([ "$r
 # rule 2 at the partial path (--only-list, the gate's rotation; the review of 871, F7): a listed key that names no file of the
 # prepared directory fails by name (FAILED KEY), as a failing file does; the base dropped it without a word
 only_rc() { printf '%s\n' "$d/src/a.scm" "$d/src/b.scm" > "$d/w/files-x.txt"; printf '%s\n' "$@" > "$d/only"
-  ae -m arbace.repr.scheme roundtrip --only-list "$d/only" "$d/w" > "$d/out" 2>&1; echo $?; }
+  ARBACE_ROOT=$here ae -m arbace.repr.scheme roundtrip --only-list "$d/only" "$d/w" > "$d/out" 2>&1; echo $?; }
 judge "control: --only-list names a.scm, which round trips" "$([ "$(only_rc "$d/src/a.scm")" = 0 ]; echo $?)"
 judge "rule 2: --only-list names a.scm and a key with no file" "$([ "$(only_rc "$d/src/a.scm" "x/gone.scm")" != 0 ] && grep -qx 'FAILED x/gone.scm' "$d/out"; echo $?)"
 judge "rule 2: --only-list names only a key with no file (no file run)" "$([ "$(only_rc "x/gone.scm")" != 0 ]; echo $?)"
+judge "control: a key of a corpus the run does not hold (bin/repr-scheme's --corpus) is left, by name" "$([ "$(only_rc "$d/src/a.scm" "racket-r6rs/zz.sls")" = 0 ] && grep -q '^LEFT racket-r6rs/zz.sls' "$d/out"; echo $?)"
 judges_end
