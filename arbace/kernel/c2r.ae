@@ -81,7 +81,8 @@
     - variadics (round 10, §15.3): a variadic definition `unsafe extern \"C\" fn f(.., c2r_va: ...)`, a va_list object (by its
       declared type's name: va_list and the typedefs of __builtin_va_list) a core::ffi::VaList, declared with no value; va_start
       `ap = c2r_va.clone()`, va_copy `aq = ap.clone()`, va_end nothing (the drop), va_arg `ap.next_arg::<T>()` of a type
-      VaList reads (i32, u32, i64, u64, f64, a raw pointer), a va_list read as a value its clone (ci's va_list is one pointer,
+      VaList reads (i32, u32, i64, u64, f64, a raw pointer; a type the promotions make undefined read as ci reads it, the
+      promoted slot narrowed: `as i8`, a float f32::from_bits of the double's low half, queue 864), a va_list read as a value its clone (ci's va_list is one pointer,
       copied); a va_list parameter (own or libc's: vprintf) a VaList; a `va_list *` parameter or local a *mut VaList (818-D5:
       va_arg and a read through it, a va_list's address or another pointer converted to it); any other use refused, classed
       c2r-va;
@@ -2061,9 +2062,9 @@
 
 (defn- va-arg-place
   "va_arg (§15.3's variadics): the place `ap.next_arg::<T>()` of its va_list's VaList (unsafe, read once: its effect the list's
-  advance), T a type VaList reads (VaArgSafe: i32, u32, i64, u64, f64, a raw pointer). A narrower type (C's promotions make it
-  undefined), an aggregate, a function pointer, or a va_list not an own object (behind a pointer, in a struct, a static) is
-  refused, classed c2r-va."
+  advance), T a type VaList reads (VaArgSafe: i32, u32, i64, u64, f64, a raw pointer); a narrower type (C's promotions make it
+  undefined) read as ci reads it, its promoted slot narrowed (queue 864). A function pointer, or a va_list not an own object
+  (behind a pointer, in a struct, a static) is refused, classed c2r-va."
   [op v]
   (let [p (or (:vaplace v) (machine! :va "va_arg of a va_list not an own object or behind a `va_list *` (in a struct, a static, behind another pointer)"))
         t (:c.type (attrs op))
@@ -2075,6 +2076,17 @@
     (cond
       (or (contains? '#{i32 u32 i64 u64 f64} r) (ptr-t? r))
       {:p (next r) :t t :r r :unsafe true :rvalue true :fx true}
+      ;; queue 864 (round 15): a type C's default promotions make undefined (C17 7.16.1.1p2; gcc's build traps), read as ci
+      ;; reads it (build.ae's va-arg: a place of the type at the next slot, its low bytes): the promoted int's slot narrowed
+      ;; (char, short and their kin, _Bool), and a float the low 32 bits of the promoted double's slot (C2R_FAULT va-narrow:
+      ;; the double's value rounded to float, not its bits)
+      (contains? '#{i8 u8 i16 u16} r)
+      {:p (list 'as (next 'i32) r) :t t :r r :unsafe true :rvalue true :fx true}
+      (= 'f32 r)
+      {:p (if (fault? "va-narrow")
+            (list 'as (next 'f64) 'f32)
+            (list (symbol "f32" "from_bits") (list 'as (list '.to_bits (next 'f64)) 'u32)))
+       :t t :r r :unsafe true :rvalue true :fx true}
       ;; 799's va: a struct, a union, a vector, i128 or u128, as the program's callers pass it (va-words?): its words read in
       ;; order into a zeroed object's bytes (C2R_FAULT va-words: the words in reverse order)
       (va-words? r)
@@ -2089,7 +2101,7 @@
                            [o]))
          :t t :r r :unsafe true :rvalue true :fx true})
       :else
-      (machine! :va (str "va_arg of " (pr-str (ty-form r)) " (VaList's next_arg reads i32, u32, i64, u64, f64 and pointers; a narrower type undefined after C's promotions)")))))
+      (machine! :va (str "va_arg of " (pr-str (ty-form r)) " (VaList's next_arg reads i32, u32, i64, u64, f64 and pointers)")))))
 
 (declare overflow-value float-class f80-class)
 (defn- builtin-value [op args]
