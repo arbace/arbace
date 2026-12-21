@@ -3991,26 +3991,40 @@
                           (every? (fn [[_ def in ext]] (if in (= ext (boolean gnu)) (and gnu (not def)))) rs))]
            n))))
 
-(defn- attr-names
-  "The names of the attributes of a declaration's metadata, __x__ as x (a name in an attribute's arguments is none)."
-  [m]
-  (set (map first (chk/decl-attr-items m))))
+(defn- block-fn-decls
+  "The block-scope function declarations (c/declare) in the bodies of the definitions among ds, nested functions' included."
+  [ds]
+  (let [acc (ArrayList.)]
+    (letfn [(walk [x] (cond (and (seq? x) (= 'c/declare (first x))) (.add acc x)
+                            (or (seq? x) (vector? x)) (doseq [y x] (walk y))
+                            :else nil))]
+      (doseq [d ds :when (= 'c/defn (first d)) x (drop 3 d)] (walk x)))
+    (vec acc)))
 
 (defn- static-lazy
   "The keys (global-key's) of the static functions a unit defines that gcc -O0 emits only when something it keeps reaches them
   (queue 869): those its file-scope declarations ds declare inline or always_inline, up to the definition, and none a
   constructor, a destructor or used. gcc 15.2: finalize_function's force_output and needed_p (gcc/cgraphunit.cc:488-501,
   :240-275), and merge_decls, which takes inline from a declaration \"unless its definition was passed already\"
-  (gcc/c/c-decl.cc:2975-3000). Every other static function is emitted, called or not."
+  (gcc/c/c-decl.cc:2975-3000). Every other static function is emitted, called or not. Queue 884 (after-tags 252 and 273, gcc
+  15.2's runs of data/880/for-gcc/869-left): of always_inline and noinline the first given counts, the other ignored (attribs.cc's
+  exclusions, over the declarations so far: b252 keeps u, c252 drops it), in decl-attr-items' order; and a block-scope declaration
+  of the function counts for constructor, destructor and used (merged into it, d273: gcc keeps u, a constructor)."
   [ds]
   (let [by (group-by first (for [d ds :let [e (ex-res (second d)) m (chk/decl-meta d)]
                                  :when (and (map? e) (= :fn (:kind e)) (= :i (:linkage e)))]
-                             [(global-key e) (= 'c/defn (first d)) (boolean (:inline m)) (attr-names m)]))]
+                             [(global-key e) (= 'c/defn (first d)) (boolean (:inline m)) (mapv first (chk/decl-attr-items m))]))
+        blk (group-by first (for [d (block-fn-decls ds) :let [e (ex-res (second d))]
+                                  :when (and (map? e) (= :fn (:kind e)) (= :i (:linkage e)))]
+                              [(global-key e) (mapv first (chk/decl-attr-items (chk/decl-meta d)))]))]
     (set (for [[k rs] by
-               :let [[before after] (split-with (complement second) rs)]
+               :let [[before after] (split-with (complement second) rs)
+                     upto (concat before (take 1 after))
+                     ai (first (filter #{"always_inline" "noinline"} (mapcat #(nth % 3) upto)))]
                :when (and (seq after)
-                          (some (fn [[_ _ in as]] (or in (as "always_inline"))) (concat before (take 1 after)))
-                          (not-any? (fn [[_ _ _ as]] (some as ["constructor" "destructor" "used"])) rs))]
+                          (or (some #(nth % 2) upto) (= "always_inline" ai))
+                          (not-any? (fn [as] (some (set as) ["constructor" "destructor" "used"]))
+                                    (concat (map #(nth % 3) rs) (map second (get blk k)))))]
            k))))
 
 (defn- ex-res-name
