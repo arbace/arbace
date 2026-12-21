@@ -1,7 +1,8 @@
 #!/bin/bash
 # Queue 875: the tests of bin/core-kernel c2r-rustc (bin/lib/core/c2r-rustc), the oracle step's logic with no rustc and no gcc: a
 # c2r-sample directory made by hand and stub compilers that answer as rustc 1.99.1 answered (the texts of after-tag 225's
-# pass: E0308's and the linker's), each program's source saying which answer. The controls' raises are c2r's own.
+# pass: E0308's and the linker's), each program's source saying which answer. The controls' raises are c2r's own. Queue 883:
+# the programs rust-front's own checks refused (verdicts types and unsafety) judged by rustc too, refused with the front's code.
 #
 #   test/core/kernel/c2r-rustc-test.bash DIR     DIR an absolute scratch directory (c2r-controls' rustc/)
 #
@@ -36,6 +37,15 @@ prog p9 equal 0 'shim' '//need shim.c.o
 prog p10 equal 0 'x' '//stub any uncoded'
 prog p11 refused - 'x' '//run printf x'
 echo 'case/p12	p12	not-yet' >> "$s/c2r.tsv"
+# front N VERDICT CODE SOURCE: a program rust-front's own check refused (queue 883), its line's code CODE
+front() {
+  mkdir -p "$s/$1"; printf 'case/%s\t%s\tok\n' "$1" "$1" >> "$s/c2r.tsv"
+  printf '%s\t%s\trun-built: %s: refused (%s: the front'"'"'s words)\t-\t-\t-\t-\t-\n' "$1" "$2" "$1" "$3" >> "$s/judge/verdict.tsv"
+  printf '%s\n' "$4" > "$s/rs/$1.rs"
+}
+front p13 types E0308 '//stub any E0308'
+front p14 types E0308 '//run printf x'
+front p15 unsafety E0133 '//stub any E0308'
 cat > "$b/gcc" <<'G'
 #!/bin/bash
 for a; do case $a in *.c|*.s) [ -f "$a" ] || exit 1 ;; esac; done
@@ -66,7 +76,7 @@ need=$(sed -n 's|^//need ||p' "$rs"); [ -z "$need" ] || case $args in *"/$need "
 { echo '#!/bin/bash'; sed -n 's|^//run ||p' "$rs"; } > "$exe"; chmod +x "$exe"
 R
 chmod +x "$b/gcc" "$b/rustc"
-mkdir -p "$d/good"; cp -r "$s/rs" "$s/judge" "$s/p9" "$d/good/"; awk -F'\t' '$2 ~ /^p[0349]$/' "$s/c2r.tsv" > "$d/good/c2r.tsv"
+mkdir -p "$d/good"; cp -r "$s/rs" "$s/judge" "$s/p9" "$d/good/"; awk -F'\t' '$2 ~ /^p([0349]|13)$/' "$s/c2r.tsv" > "$d/good/c2r.tsv"
 export ARBACE_RUSTC=$b/rustc ARBACE_GCC=$b/gcc CORE_KERNEL_WORK=$d/work
 bin/core-kernel c2r-rustc --from "$s" > "$d/out.txt" 2>&1; rc=$?
 STUB_CONTROLS=E0308 bin/core-kernel c2r-rustc --from "$d/good" > "$d/code.txt" 2>&1
@@ -93,5 +103,10 @@ want plant-E0308 "$d/out.txt" '^   ok   control handler-const: .*refused E0308 '
 want plant-code "$d/code.txt" '^   FAIL control unsafe-bare: .*refused E0308 .*, not E0133$'
 want plant-accepted "$d/accept.txt" '^   FAIL control unsafe-bare: rustc accepts '
 want summary "$d/out.txt" '^core\.kernel c2r-rustc: rustc 1\.99\.1: 11 programs, debug and -O: 9 builds equal to ci, 2 but for printed addresses, refused 5, not linked or differing 6; TUs alone 0, refused 1; '
+want front-code "$d/out.txt" '^   ok   case/p13 +front=types E0308 rustc=refused E0308 \(error\[E0308\]: mismatched types p13\.rs:8:9\)$'
+want front-built "$d/out.txt" '^   FAIL case/p14 +front=types E0308 rustc=builds: the front.s refusal false \(rust-front.s failure, not c2r.s\)$'
+want front-other "$d/out.txt" '^   FAIL case/p15 +front=unsafety E0133 rustc=refused E0308 \(error\[E0308\]: mismatched types p15\.rs:8:9\), not E0133$'
+want front-summary "$d/out.txt" '; the front.s refusals 3: refused by rustc with the front.s code 1, built by rustc 1, refused with another code 1; [0-9]+ s$'
+want front-good "$d/good.txt" '^   ok   case/p13 +front=types E0308 rustc=refused E0308 '
 if [ "$rc" = 1 ] && [ "$grc" = 0 ]; then echo "   ok   control rustc exit: 1 with the failing programs, 0 without them"; else echo "   FAIL control rustc exit: $rc with the failing programs, $grc without ($(tail -1 "$d/good.txt" | cut -c1-200))"; bad=1; fi
 exit $bad

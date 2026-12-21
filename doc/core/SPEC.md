@@ -2362,7 +2362,12 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
    checks on in both, for x86_64-alpine-linux-musl (the pinned tree has no other target's core), with no RUSTC_BOOTSTRAP, linked
    by gcc at its pin with test/core/kernel/rustc-eh.s (a debug build names rust_eh_personality, which no std defines here);
    each run's status and standard output ci's; a TU's own crate compiled alone; a refusal a failure, counted by its code; a
-   planted E0133 and a planted E0308 each refused with that code and no other. rustfmt and clippy at the same pin counted by
+   planted E0133 and a planted E0308 each refused with that code and no other. Since queue 883 (875's review, finding 2) each
+   program rust-front's own checks refused before its run (c2r-sample's verdicts `types` and `unsafety`) is built too, once
+   (rustc's checks are the same at -O): rustc must refuse it with the code of the front's line among its own (the front stops at
+   its first error); rustc building it, or failing only at its link, is the front's false refusal, a failure of the step and
+   rust-front's, not c2r's; a refusal without the front's code is a failure too. The stub test
+   (test/core/kernel/c2r-rustc-test.bash) holds the three cases. rustfmt and clippy at the same pin counted by
    hand. Its first pass by hand (the main host, 2026-12-20, 74 programs at 3f7ec28fd): 6 refused, E0308; with the six
    repaired all 74 compile and 73 equal ci's run, cgo-frames but for the addresses it prints.
 
