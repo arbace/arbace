@@ -79,7 +79,13 @@
         ;; judged on what ran (a recorded id not listed neither run nor missing)
         only (when-let [f (not-empty (System/getenv "REPR_WASM_ONLY_IDS"))]
                (set (remove #(or (str/blank? %) (str/starts-with? % "#")) (map str/trim (str/split-lines (slurp f))))))
-        in-run? (fn [[id]] (and (or (empty? ids) (contains? ids (first (str/split id #"/")))) (or (nil? only) (contains? only id))))
+        ;; queue 871, rule 2: REPR_WASM_ONLY_SCRIPTS=FILE (bin/repr-wasm wast --only): the scripts FILE lists are the run's plan; their
+        ;; recorded rows are the run's (until 871 the run's set was taken from its own rows, so a script that wrote none was not missed)
+        scripts (when-let [f (not-empty (System/getenv "REPR_WASM_ONLY_SCRIPTS"))]
+                  (set (remove #(or (str/blank? %) (str/starts-with? % "#")) (map str/trim (str/split-lines (slurp f))))))
+        script-of (fn [^String id] (let [s (subs id (inc (.indexOf id "/")))] (first (str/split s #"#"))))
+        in-run? (fn [[id]] (and (or (empty? ids) (contains? ids (first (str/split id #"/")))) (or (nil? only) (contains? only id))
+                                (or (nil? scripts) (contains? scripts (script-of id)))))
         old-run (filter in-run? old)
         oldm (into {} (map (fn [[i r]] [i r]) old-run))
         runm (into {} (map (fn [[i r]] [i r]) run))
@@ -91,6 +97,8 @@
                       (apply str (for [[k n] (sort-by str (dissoc by :pass))] (str ", " n " " (name k))))))))
     (doseq [r run :when (and (not= :pass (second r)) (not (classify classes r)))]
       (swap! problems conj (str "unclassed: " (first r) " " (nth r 2))))
+    (let [wrote (set (map (comp script-of first) run))]
+      (doseq [f (sort scripts) :when (not (contains? wrote f))] (swap! problems conj (str "no line: testsuite/" f))))
     (if (seq record)
       (let [kept (remove in-run? old)
             rows (sort-by first (concat kept run))]

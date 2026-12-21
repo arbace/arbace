@@ -126,6 +126,12 @@ them, the segments' flags the shortest that encode the form.
 (`bytes-differ`); the canonical encoding decoded again to the same items (`forms-differ`) and no layer (`canon-layer`). Results
 `test/wasm/roundtrip-results.edn`, classes `test/wasm/divergences-read.edn`, controls `test/wasm/controls.txt`.
 
+Queue 871's rules (after-tag 214 and 215; the VM's recommendation, built so, for the user to rule): `wast --only LIST` holds
+the run to LIST's scripts (test/wasm/judge.ae's REPR_WASM_ONLY_SCRIPTS): a listed script that wrote no row fails as
+`no line: testsuite/SCRIPT`, and its recorded rows are the run's, so a missing one is `recorded, not run` (until 871 the
+run's set was taken from its own rows). Two empty sides cannot meet: the judges compare in one process the module's bytes or
+text with its print, and an empty module has no magic (malformed). Planted cases: test/judges/wasm.bash.
+
 ## 7. The text format (WA2)
 
 `arbace.repr.wasm.lex` reads the text format's tokens (the specification's lexical grammar: keywords, `$id` and `$"..."`,
