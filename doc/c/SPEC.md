@@ -994,10 +994,23 @@ nineteen programs run, and queue 885's beside them; `c.judge-test/link-884-run`)
   integer parts as (ac - bd) + (ad + bc)i; since item 353 `/` of floating parts MPC's correctly rounded quotient alike, a real
   divided by a complex converted to the complex type first, its imaginary part 0 (mpc_div: gcc 15.2's answer data/885p c08,
   `2.0 / 1.0i`, 78; 884-run's c08; a 0 divisor folds none); integer parts' quotient (const_binop's wide algorithm) folds none,
-  nor do _Float16 and __bf16 parts; **v11:** a part's overflow and division by 0 fold, under decision 86, gcc 15.2's answer
-  data/885q v11, `if ((1e308 + 1.0i) * 10.0)` folds, 1, item 351's refusals reaching real operations only: 884-run's v11,
-  §13.4), unary `-`
-  and `+`, `~` (the conjugate), and `__builtin_complex` of two constants (q03's `(0.0, 0.0)` false). `__builtin_nan ("")`,
+  nor do _Float16 and __bf16 parts), unary `-`
+  and `+`, `~` (the conjugate), and `__builtin_complex` of two constants (q03's `(0.0, 0.0)` false). **A complex condition part
+  by part** (item 351's complex round, decision 86, gcc 15.2's answers data/885r, v11 and v13 to v20; 884-run's rows): the
+  checker keeps a complex constant's parts one by one (`complex-pcv`): a part const_binop declines (an overflow or a division by
+  0, item 351, §13.4), or one of an operand that is no constant (`side () + 1.0i`'s real part, `side () + 0.0`), has no value,
+  the other part its own, through `+`, `-` and `*` of a real and a complex operand, `/` of a complex by a real, `+` and `-` of two
+  complex operands, unary `-`, `+` and `~`. cfold takes a complex condition (c_common_truthvalue_conversion's `re != 0 || im !=
+  0`) as true when one part is a constant not 0, whatever the other part, a part with a side effect too (v18, `if (side () +
+  1.0i) return 18 + calls;`: gcc 19, ci 19, the call made: cleaf keeps the condition), false when both parts are 0, and folds
+  nothing otherwise, a 0 part beside one with no value too (v13's `(1e308 + 0.0i) * 10.0`, v15, v16: gcc's link refuses
+  `nowhere`). v11's `(1e308 + 1.0i) * 10.0` folds by its imaginary part, 10.0 (1). `__builtin_constant_p` of a complex constant
+  is 1 when both parts are constants (item 362, `full-cv`: v20's `2.0 * 1.0i`, 20), 0 when a part has no value (v17, 27). Every
+  other reader of the parts takes both or none: a conversion to a complex type, `__builtin_complex`, a product or quotient of two
+  complex operands (do_mpc_ckconv, v19). The VM's probes 885s ask main's gcc about the shapes its answers do not settle: v21 to
+  v23 and v28, which ci folds by the rule (unary `-` and `~` of `(1e308 + 1.0i) * 10.0`, and a second operation on it), and v24
+  to v27, which ci leaves unfolded: a complex condition that reads an object (`d + 1.0i`: cfold's const-free? takes the whole
+  condition), a conversion, `__builtin_complex (side (), 1.0)` and `__imag__` of a complex value with a part declined. `__builtin_nan ("")`,
   `__builtin_nanf ("")` and `__builtin_nanl ("")` are constants, the quiet NaN the builder builds (fold_builtin_nan folds them at
   -O0; another argument, a payload, is left to run time), and a NaN part is not 0 (real_compare: q01's `(_Complex double)
   __builtin_nan ("")` true). A NaN compares unordered (fold_relational_const): `==` folds 0, `!=` 1, and an ordered
@@ -1936,13 +1949,16 @@ double's in x87's format), as it declines an invalid operation's NaN. The checke
 (there the infinity, or the NaN above); elsewhere it is no constant, computed at run time, its condition unfolded (884-run's
 f1). An inexact result and an underflow (to a subnormal or 0) still fold, as gcc folds them without -frounding-math; so do an
 infinite operand's results (`__builtin_inf () * 2.0`) and a conversion that overflows (`(float) 1e300`,
-fold_convert_const_real_from_real). Main's gcc answered the VM's probes 885q, v01 to v12, as expected but for v11: **item
-351's refusals reach real operations only** (the 885q fix-up, decision 86: gcc 15.2 folds `if ((1e308 + 1.0i) * 10.0)`, 1,
-clang 23 does not). A complex constant's part (`complex-arith-cv`'s arithmetic through `binary`, under `*cx-part*`) folds an
-overflow and a division by 0 as before item 351; `mpc-part` and `mpc-quot-part` (do_mpc_ckconv: a non-finite result folds
-none) and a conversion to a complex type (`complex-cv`) never applied the rule (`trap-refused?`). 884-run's v11. That is
-main's reading of v11; the VM's reads gcc's 1 otherwise (c_common_truthvalue_conversion's `re != 0 || im != 0`, true by the
-imaginary part 10.0 alone, the real part's product unfolded), and its probes 885r, v13 to v20, ask main's gcc which holds.
+fold_convert_const_real_from_real). **A complex constant's part alike** (item 351's complex round, decision 86, gcc 15.2's
+answers data/885r, which settle it): c-typeck.cc's build_binary_op splits a real and a complex operand's operation into its
+parts, and const_binop declines a part that overflows or divides by 0 as it declines a real one (`trap-refused?`, the same
+rule). The other part keeps its value: the checker keeps a complex constant's parts one by one (`complex-pcv`), a declined part
+none, and a condition is true when a part is a constant not 0, whatever the other (§7.8). So `if ((1e308 + 1.0i) * 10.0)`
+folds by its imaginary part, 10.0 (v11, 1), and `(1e308 + 0.0i) * 10.0`, `(1e308 + 0.0i) + (1e308 + 0.0i)` and `(1.0 + 1.0i)
+/ 0.0` fold nothing (v13, v15, v16: gcc's link refuses `nowhere`). The 885q fix-up, which folded a complex part's overflow
+(`*cx-part*`), is undone. A product or quotient of two complex operands (`mpc-part`, `mpc-quot-part`: do_mpc_ckconv) folds both
+parts or none (v19); a conversion to a complex type converts a part's overflow (`complex-cv`, `conv-res`) as a real one's.
+884-run's v11 and v13 to v20.
 
 **Constant expressions of the wide types fold in their own format** (queue 836, after-tag 58 and its addendum). gcc folds a
 `long double` constant expression in x87's format (real.cc at XFmode, at -O0 as at -O2); ci's checker folded it through a

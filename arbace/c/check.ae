@@ -994,19 +994,13 @@
   where it folds with flag_trapping_math off (fold-const.cc's START_FOLD_INIT), so an invalid operation's NaN too."
   false)
 
-(def ^:dynamic *cx-part*
-  "Item 351's fix-up (decision 86: gcc 15.2's answer data/885q v11, `if ((1e308 + 1.0i) * 10.0)` folds, 1): whether
-  `complex-arith-cv` is computing a part of a complex constant. Item 351's refusals (`trap-refused?`: an overflow, a division
-  by 0) reach real operations only; a complex constant's part folds them as before item 351. An invalid operation's NaN is
-  still folded only in a static initializer."
-  false)
-
 (defn- trap-refused?
   "Item 351 (decision 86: gcc 15.2's answer data/885p f1): whether an overflow or a division by 0 is left unfolded here, as
-  const_binop under flag_trapping_math: outside a static initializer (*in-init*), in a real operation (not a complex constant's
-  part, *cx-part*)."
+  const_binop under flag_trapping_math: outside a static initializer (*in-init*). A complex constant's part too (gcc 15.2's
+  answers data/885r, v13 to v16: c-typeck.cc's build_binary_op splits a part-wise operation into its parts, and const_binop
+  declines the part that overflows); that part has no value, the other keeps its own (`complex-arith-cv`)."
   []
-  (not (or *in-init* *cx-part*)))
+  (not *in-init*))
 
 (def ^:dynamic *underspec*
   "c-tails: the name of the underspecified object (C23 auto, constexpr) whose initializer is being checked: c-typeck.cc's
@@ -1862,16 +1856,31 @@
     (nil? x) (do (feat! :cc-c23-constants) {:t t-nullptr :v 0})
     :else {:t t-invalid}))
 
-(defn- complex-cv
-  "Item 327 (decision 86: gcc 15.2's answers data/885f2, m1 to m6): a complex constant's parts, the constant results re and im
-  converted to the part type pt as a real constant is (conv-res: rounded once, an exact value kept), as [re im]; nil when either
-  part is no constant. A complex result's :cv: its :v stays nil (the readers of :v take a real value), and the builder's cfold
-  reads :cv, a complex condition being true when either part is not 0 (6.3.1.2, gcc's c_common_truthvalue_conversion). No
-  feature is noted (feat!): nothing but cfold reads these values."
+(defn- complex-pcv
+  "Item 351's complex round (decision 86: gcc 15.2's answers data/885r, v11 and v13 to v18): a complex constant's parts kept one
+  by one, the results re and im converted to the part type pt as a real constant is (conv-res: rounded once, an exact value
+  kept), as [re im], a part that is no constant nil (one const_binop declined: an overflow, a division by 0, or an operand's
+  part that is none, `side () + 1.0i`'s real part); nil when neither part is a constant. A complex result's :cv: its :v stays
+  nil (the readers of :v take a real value). The builder's cfold reads :cv: a complex condition is true when either part is a
+  constant not 0, whatever the other (6.3.1.2; c_common_truthvalue_conversion's `re != 0 || im != 0`, fold's `x || 1`), false
+  when both are 0, else not folded. Every other reader takes both parts or none (`full-cv`). No feature is noted (feat!):
+  nothing but cfold and __builtin_constant_p read these values."
   [re im pt]
   (binding [*cx* (dissoc *cx* :feats)]
     (let [ps (mapv (fn [r] (when (some? (:v r)) (let [[v ld] (conv-res r pt)] (when (some? v) {:t pt :v v :ld ld})))) [re im])]
-      (when (every? some? ps) ps))))
+      (when (some some? ps) ps))))
+
+(defn- complex-cv
+  "Item 327 (decision 86: gcc 15.2's answers data/885f2, m1 to m6): a complex constant's parts, both (`complex-pcv`), nil when
+  either part is no constant: an imaginary constant's, __builtin_complex's of two constants, a conversion's to a complex type."
+  [re im pt]
+  (let [ps (complex-pcv re im pt)] (when (and ps (every? some? ps)) ps)))
+
+(defn- full-cv
+  "Item 362 (decision 86: gcc 15.2's answers data/885r, v17 27 and v20 20): the result r's complex constant parts when both are
+  constants (a COMPLEX_CST, which __builtin_constant_p takes), else nil (a part const_binop declined: `complex-pcv`)."
+  [r]
+  (let [cv (:cv r)] (when (and cv (every? some? cv)) cv)))
 
 (defn- imaginary-cv
   "Item 327: an imaginary constant's :cv (complex-cv), x its number (`(imaginary 2.0)`, `(lit (complex float) (imaginary 2.0))`)
@@ -1892,13 +1901,14 @@
 (declare binary)
 
 (defn- complex-parts
-  "Item 333: the constant result r as an operand of a complex operation whose parts are of type pt, [re im] (complex-cv's): a
-  complex one's :cv converted, a real one's value with an imaginary 0 (c-typeck.cc's build_binary_op converts each operand to the
-  result's type, or its part type, first); nil when r is no constant."
+  "Item 333: the result r as an operand of a complex operation whose parts are of type pt, [re im] (complex-pcv's): a complex
+  one's :cv converted, a real one's value with an imaginary 0 (c-typeck.cc's build_binary_op converts each operand to the
+  result's type, or its part type, first); a part that is no constant nil (item 351's complex round, data/885r: a real operand
+  that is none, a complex constant's part const_binop declined); nil when no part is a constant."
   [r pt]
   (if (complex-type? (unq (:t r)))
-    (when-let [[re im] (:cv r)] (complex-cv re im pt))
-    (when (some? (:v r)) (complex-cv r (lit-type 0) pt))))
+    (when-let [[re im] (:cv r)] (complex-pcv re im pt))
+    (complex-pcv r (lit-type 0) pt)))
 
 (defn- neg-part
   "Item 333: a complex constant's part negated (fold_negate_const), at its own type: a floating one's sign flipped, its exact value
@@ -1944,22 +1954,24 @@
   re1 im2 + im1 re2 in the part type; / of floating parts (item 353: a real divided by a complex is converted to the complex
   type first, its imaginary part 0, as c-typeck.cc's build_binary_op does, c08's 2.0 / 1.0i) MPC's correctly rounded quotient
   alike (mpc_div, `mpc-quot-part`; a 0 divisor folds none), of integer ones none (const_binop's wide algorithm, gcc's answer
-  owed). Each part's arithmetic is a real constant's (`binary`: rounding, NaNs, an invalid operation folded only in a static
-  initializer), but for item 351's refusals: under *cx-part* a part's overflow and division by 0 fold, as before item 351 (gcc
-  15.2's answer data/885q v11, `(1e308 + 1.0i) * 10.0` folds, 1). `mpc-part` and `mpc-quot-part` (do_mpc_ckconv: a result
-  not finite or not held by the mode folds none) and a conversion to a complex type (`complex-cv`, `conv-res`) never applied
-  item 351's rule. _Float16 and __bf16 parts (evaluated in float) fold none."
+  owed). Each part's arithmetic is a real constant's (`binary`: rounding, NaNs, an invalid operation, an overflow and a division
+  by 0 folded only in a static initializer, item 351). Item 351's complex round (decision 86, gcc 15.2's answers data/885r: v13
+  to v16 keep nowhere, v11 and v18 fold): the parts are kept one by one (`complex-pcv`), a part const_binop declines, or one of
+  an operand's part that is no constant, nil, the other its value ((1e308 + 1.0i) * 10.0 is [nil 10.0], `side () + 1.0i`
+  [nil 1.0]). `mpc-part` and `mpc-quot-part` (do_mpc_arg2, do_mpc_ckconv: both parts or none) fold a product or a quotient of two
+  complex operands only when every part is a constant. _Float16 and __bf16 parts (evaluated in float) fold none."
   [op ra rb t]
   (binding [*cx* (dissoc *cx* :feats)]
     (let [pt (:of (unq t)) k (:k (unq pt))
           ca (complex-type? (unq (:t ra))) cb (complex-type? (unq (:t rb)))
           pa (complex-parts ra pt) pb (complex-parts rb pt)
           [re1 im1] pa [re2 im2] pb
-          ;; item 351's fix-up (decision 86: gcc 15.2's answer data/885q v11, 1): a part's arithmetic folds an overflow and a
-          ;; division by 0 (*cx-part*), item 351's refusals reaching real operations only
-          bin (fn [o x y] (when (and x y) (let [r (binding [*cx-part* true] (binary o x y))] (when (some? (:v r)) r))))
+          ;; item 351's complex round (data/885r): a part's arithmetic is `binary`'s, item 351's refusals too; nil when it is no
+          ;; constant
+          bin (fn [o x y] (when (and x y) (let [r (binary o x y)] (when (some? (:v r)) r))))
           exact (fn [r] (let [v (:v r)]
-                          (cond (:ld r) (:ld r)
+                          (cond (nil? r) nil
+                                (:ld r) (:ld r)
                                 (wide-kinds (:k (unq (:t r)))) nil
                                 (and (instance? Double v) (not (Double/isNaN v)) (not (Double/isInfinite v))) (java.math.BigDecimal. (double v))
                                 :else nil)))
@@ -1996,12 +2008,12 @@
                       nil)
                  cb (case op
                       + [(bin op re1 re2) im2]
-                      - [(bin op re1 re2) (neg-part im2)]
+                      - [(bin op re1 re2) (some-> im2 neg-part)]
                       * [(bin op re1 re2) (bin op re1 im2)]
                       nil)
                  :else nil))]
-      (when (and ps (every? some? ps))
-        (complex-cv (first ps) (second ps) pt)))))
+      (when ps
+        (complex-pcv (first ps) (second ps) pt)))))
 
 (defn- byte-string-len [parts]
   (reduce + (map #(if (string? %) (alength (.getBytes ^String % "UTF-8")) 1) parts)))
@@ -2054,7 +2066,7 @@
   inf - inf (do_add), the operands' signs' xor for 0 * inf, 0 / 0 and inf / inf (do_multiply, do_divide); nil, not a
   constant, elsewhere. Item 351: a division by 0 (+0 or -0) is folded only in a static initializer too, whatever the dividend,
   a NaN too (const_binop declines it under flag_trapping_math before it returns a NaN operand: the divide-by-zero exception);
-  an overflow is `binary`'s (after rounding to the format). Neither reaches a complex constant's part (`trap-refused?`)."
+  an overflow is `binary`'s (after rounding to the format). A complex constant's part alike (`trap-refused?`, data/885r)."
   [op a b]
   (when (and (number? a) (number? b))
     (let [a (double a) b (double b)]
@@ -2095,7 +2107,7 @@
   a NaN of sign +, 0 * inf, 0 / 0 and inf / inf one of the product's sign, and is nil elsewhere, left to run time. Item 351
   (decision 86: gcc 15.2's answer data/885p f1): as const_binop under flag_trapping_math, a division by 0, whatever the
   dividend, and an overflow (an infinity of finite operands) are folded only in a static initializer, elsewhere [nil nil], no
-  constant (`binary` takes no double's fold then); a complex constant's part folds both (`trap-refused?`)."
+  constant (`binary` takes no double's fold then; `trap-refused?`, a complex constant's part alike, data/885r)."
   [op ra rb k]
   (let [ca (wide-class ra k) cb (wide-class rb k)
         trap? (and (trap-refused?) cb (= op '/) (= :fin (first cb)) (zero? (.signum ^java.math.BigDecimal (nth cb 2))))]
@@ -2278,7 +2290,7 @@
                             ;; item 351 (decision 86: gcc 15.2's answer data/885p f1, `if (1e308 * 10.0)` keeps nowhere): an
                             ;; overflow, an infinity of finite operands in the format, is folded only in a static initializer
                             ;; (const_binop declines it under flag_trapping_math); an inexact result and an underflow fold.
-                            ;; Not a complex constant's part (`trap-refused?`, data/885q v11)
+                            ;; A complex constant's part alike (`trap-refused?`, data/885r: v13, v15)
                             (when-not (and v (trap-refused?) (Double/isInfinite (double v))
                                            (not (Double/isInfinite (double a))) (not (Double/isInfinite (double b))))
                               v)))))
@@ -2638,7 +2650,9 @@
            "__builtin_huge_valf" "__builtin_infl" "__builtin_huge_vall"} b)
     (feat! :cc-builtin-fold))
   (case b
-    "__builtin_constant_p" (res t-int :v (if (some? (:v (first ras))) 1 0))
+    ;; item 362 (decision 86, gcc 15.2's answers data/885r: v20 20, v17 27): a complex constant is one when both its parts are
+    ;; (`full-cv`, a COMPLEX_CST), not when const_binop declined a part
+    "__builtin_constant_p" (res t-int :v (if (or (some? (:v (first ras))) (full-cv (first ras))) 1 0))
     "__builtin_choose_expr" (let [c (:v (first ras))] (if (and (number? c) (not (zero? c))) (second ras) (nth ras 2 (res t-int))))
     "__builtin_expect" (res t-long :v (:v (first ras)))
     ;; CS174 (b): a signaling NaN of the call's type (its kind in :snan: a conversion to another type is not exact), and a
@@ -3413,8 +3427,8 @@
                              (res pt :v (when (some? (:v r)) (if (int-type? pt) (wrap (-' (:v r)) pt) (- (double (:v r)))))
                                   :dec (when-let [d (:dec r)] (.negate ^java.math.BigDecimal d)) :snan (:snan r)
                                   :ld (when-let [l (:ld r)] (.negate ^java.math.BigDecimal l)))
-                             ;; item 333: a complex constant's parts negated (q02's -1.0i)
-                             (when-let [[re im] (:cv r)] [(neg-part re) (neg-part im)]))
+                             ;; item 333: a complex constant's parts negated (q02's -1.0i), each one that is a constant (data/885r)
+                             (when-let [[re im] (:cv r)] [(some-> re neg-part) (some-> im neg-part)]))
                          (res pt))))
               (loop [acc (ex (first args)) xs (next args)]
                 (if xs
@@ -3428,7 +3442,7 @@
                       (when-not (or (int-type? t) (complex-type? t) (#{:invalid :vector} (:k t))) (err! "wrong type argument to bit-complement"))
                       ;; item 333: ~ of a complex constant is its conjugate (GNU's CONJ_EXPR), its imaginary part negated
                       (emit! (with-cv (res t :v (when (and (integer? (:v r)) (int-type? t)) (wrap (.not (biginteger (:v r))) t)))
-                                      (when-let [[re im] (when (complex-type? t) (:cv r))] [re (neg-part im)]))))
+                                      (when-let [[re im] (when (complex-type? t) (:cv r))] [re (some-> im neg-part)]))))
             addr (let [r (ex (first args))]
                    (when (:bits r) (err! "cannot take address of bit-field"))
                    ;; c-tails: c-typeck.cc's build_unary_op: the address of a register compound literal, or of a member of one

@@ -81,14 +81,28 @@ command with each row's `-std`):
     comparison with a NaN, and both links refuse `nowhere`, as ci's.
   - v11, `if ((1e308 + 1.0i) * 10.0) return 1; return nowhere ();`: the real part's product overflows; gcc folds the
     condition (1), clang's link refuses `nowhere`. ci gave 1 before item 351, refused the link at it, and gives 1 since the
-    fix-up, item 351's refusals reaching real operations only.
+    fix-up; since 885r (below) by the imaginary part alone, 10.0, the real part's product declined.
+- v13 to v20, data/885r (the VM's probes, main's answers data/885r/answers-amd64.txt, 2026-12-21 16:02 UTC, the same command at
+  gnu23), item 351's complex round and item 362 (decision 86): gcc 15.2 folds a complex condition part by part. c-typeck.cc's
+  build_binary_op splits a real and a complex operand's operation into its parts, const_binop declines a part that overflows
+  or divides by 0 (item 351), and c_common_truthvalue_conversion's `re != 0 || im != 0` is true only through a part that is a
+  constant not 0, whatever the other; a 0 part beside a declined one folds nothing.
+  - v13, `(1e308 + 0.0i) * 10.0`, v15, `(1e308 + 0.0i) + (1e308 + 0.0i)`, and v16, `(1.0 + 1.0i) / 0.0`: no part makes the
+    condition true, and both links refuse `nowhere`; ci gave 13, 15 and 16 at the 885q fix-up, which folded a part's overflow.
+  - v14, `__real__ ((1e308 + 1.0i) * 10.0) > 0.0`: the real part declined, not folded (clang 14).
+  - v17, `__builtin_constant_p ((1e308 + 1.0i) * 10.0) ? 17 : 27`: 27, no complex constant when a part is declined (clang 17).
+  - v18, `static int calls; static int side (void) { calls++; return 0; } ... if (side () + 1.0i) return 18 + calls;`: the
+    imaginary part 1.0 makes the condition true, and the call is made (19); clang's link refuses `nowhere`, and so did ci's.
+  - v19, `(1e308 + 0.0i) * (10.0 + 0.0i)`: MPC's product of two complex constants, which do_mpc_ckconv declines whole.
+  - v20, `__builtin_constant_p (2.0 * 1.0i) ? 20 : 30`: a complex constant is a constant (20 with both); ci gave 30 (item 362).
 
 `answers.tsv`: each program, its `-std` (and its other options), gcc's answer, clang's, ci's, and a note: `status N` (the exit
 status), `link NAMES` (the link refuses the names; gcc's and clang's columns hold the first undefined reference their link
 printed, the command's grep -m1), `error` (the compiler's error; ci's checker refuses r14 as gcc does). clang's is recorded,
 never followed: it differs from gcc's on twelve of 884's nineteen, on five of queue 885's twenty, on one of queue 891's
 four, on one of item 318's seven, on one of data/885f2's thirteen (w3, `error`), on five of data/885c's six (q06, q01 to q04),
-on two of data/885p's four (x2, c08) and on two of data/885q's three (n22, v11) (doc/c/SPEC.md §7.8).
+on two of data/885p's four (x2, c08), on two of data/885q's three (n22, v11) and on three of data/885r's eight (v14, v17, v18)
+(doc/c/SPEC.md §7.8).
 
 `c.judge-test/link-884-run` (bin/ci judge-test) reads each, links it with musl under its id (arbace.c.runtime/check-unresolved),
 runs it on cirun, and requires ci's column, and gcc's on every row gcc answered.
