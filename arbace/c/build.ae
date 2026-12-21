@@ -919,7 +919,7 @@
 ;; ---------------------------------------------------------------------------------------------
 ;; Places: {:mode :slot-i|:slot-f|:mem, :k slot, :a address-node, :t type, :bits field}
 
-(declare ex ex-as build-stmt build-init-stores call-node member-place arrow-place ex-neg seq-node-eff compound-lit-place part-effects?)
+(declare ex ex-as build-stmt build-init-stores call-node member-place arrow-place ex-neg seq-node-eff compound-lit-place part-effects? folded-operands)
 
 (defn- place-load [{:keys [mode k a t bits bitoff unit]}]
   (case mode
@@ -2245,6 +2245,10 @@
       ;; its other arguments evaluated too (pr85156: __builtin_expect(c, z++))
       (seq-node (mapv #(effect (ex %)) (rest args)) (conv (ex (first args)) t))
       ("__builtin_assume_aligned") (conv (ex (first args)) t)
+      ;; item 377's round (decision 86): the operand its constant condition chooses (folded-operands), built (ex* builds the
+      ;; checker's constant but where the operand has an effect, part-effects?), as gcc's parser takes that operand itself; a
+      ;; condition with no value is left to the call, as before
+      "__builtin_choose_expr" (when-let [a (first (folded-operands (cons (symbol nm) args)))] (conv (ex a) t))
       ("__builtin_va_start" "__builtin_c23_va_start")
       (let [pl (place (first args))
             _ (when-not (= :mem (:mode pl)) (refuse :builder "va_start of a register place"))]
@@ -2584,12 +2588,13 @@
         (add! (effect (place-store pl nv)))
         (fin (if (= fam :fetch) old nv))))))
 
-(declare builtin-calls const-free? unit-names)
+(declare builtin-calls const-free? unit-names effects?)
 
-(defn- roundeven-fold
+(defn- roundeven-const
   "Queue 884 (after-tag 253, h253): a __builtin_roundeven, roundevenf or roundevenl call (nm) of one argument a whose value gcc
   15.2 -O0 folds (a constant the checker gives and const-free? takes, not a signaling NaN; fold_const_call's roundeven, ties to
-  even): the call's node of type t, the rounded value; nil when not folded (the call is then of the library's function)."
+  even): the call's node of type t, the rounded value; nil when not folded (the call is then of the library's function). a's
+  side effect is roundeven-fold's."
   [^String nm a t]
   (let [ar (or (ex-res a) (lit-res a))
         v (:v ar)
@@ -2605,6 +2610,15 @@
                                                   [(if (zero? (.signum q)) (Math/copySign 0.0 x) (.doubleValue q)) q]))
                        [(Math/rint x) nil])]
         {:k (kind t) :t t :n (const-node rv t rld)}))))
+
+(defn- roundeven-fold
+  "Item 377 (decision 86, gcc 15.2's answer data/885v v63, 43): roundeven-const's constant, after the argument a's side effect
+  when it has one (effects?), a built for it. gcc gimplifies the argument first, `__imag__ (side () + 2.5i)` the COMPOUND_EXPR
+  (side () + 0.0, 2.5), so the call is made, then folds the call of the constant 2.5 (gimplify_call_expr's fold_call_expr);
+  ci built the constant alone, the call dropped (42), until this round."
+  [^String nm a t]
+  (when-let [c (roundeven-const nm a t)]
+    (if (effects? a) (seq-node [(effect (ex a))] c) c)))
 
 (defn call-node [f h args r]
   (let [hn (when (or (symbol? h) (and (seq? h) (= 'c/id (first h)))) (if (symbol? h) (name h) (second h)))
@@ -2623,7 +2637,7 @@
       ;; queue 884 (after-tag 253): gcc folds a roundeven builtin of a constant (h253); else it calls the library's function
       ;; (builtin-calls, below: the unit's own when it defines one, i253)
       (and nm (nil? e) (= 1 (count args)) (str/starts-with? nm "__builtin_") (contains? builtin-calls (subs nm 10))
-           (roundeven-fold nm (first args) t))
+           (roundeven-const nm (first args) t))
       (roundeven-fold nm (first args) t)
       ;; queue 885 (884's r12, gcc's answer 2): the plain name is gcc's builtin too (builtins.def's DEF_C23_BUILTIN: in C23 and the
       ;; GNU modes, not -std=c17 and before), so a call of a function of that name and type the unit declares with external
@@ -2639,7 +2653,7 @@
            (= (get {"roundeven" :double "roundevenf" :float "roundevenl" :ldouble} nm) (:k (under t)))
            (:proto (under (:t e)))
            (let [ps (:params (under (:t e)))] (= [(:k (under t))] (mapv #(:k (under %)) ps)))
-           (roundeven-fold (str "__builtin_" nm) (first args) t))
+           (roundeven-const (str "__builtin_" nm) (first args) t))
       (roundeven-fold (str "__builtin_" nm) (first args) t)
       ;; queue 522: abs, labs, llabs and imaxabs expanded as gcc's builtins are, even at -O0 and even where the program
       ;; defines the function (20021127-1.c), unless the unit is built with -fno-builtin or -ffreestanding
@@ -3400,17 +3414,51 @@
               :else true))]
     (eff x)))
 
+(def ^:private folded-evaluated
+  "Item 377's round (decision 86): the builtins whose call the checker folds (arbace.c.check's call-builtin) and whose operands
+  gcc 15.2 evaluates all the same, by name: :first the first operand, :all every one. gcc's __builtin_expect of a constant
+  first operand is that operand, its second dropped (builtins.cc's fold_builtin_expect), so only its first counts here;
+  __builtin_constant_p, __builtin_classify_type, __builtin_object_size and __atomic_always_lock_free evaluate none (each kept
+  as before)."
+  (merge {"__builtin_expect" :first "__builtin_assoc_barrier" :first
+          "__builtin_add_overflow_p" :all "__builtin_sub_overflow_p" :all "__builtin_mul_overflow_p" :all}
+         (zipmap ["__builtin_isinff" "__builtin_isinfl" "__builtin_isnanf" "__builtin_isnanl" "__builtin_finite" "__builtin_finitef"
+                  "__builtin_finitel"] (repeat :first))
+         (zipmap ["__builtin_popcountg" "__builtin_parityg" "__builtin_clzg" "__builtin_ctzg" "__builtin_ffsg" "__builtin_clrsbg"
+                  "__builtin_stdc_leading_zeros" "__builtin_stdc_leading_ones" "__builtin_stdc_trailing_zeros"
+                  "__builtin_stdc_trailing_ones" "__builtin_stdc_first_leading_zero" "__builtin_stdc_first_leading_one"
+                  "__builtin_stdc_first_trailing_zero" "__builtin_stdc_first_trailing_one" "__builtin_stdc_count_zeros"
+                  "__builtin_stdc_count_ones" "__builtin_stdc_has_single_bit" "__builtin_stdc_bit_width" "__builtin_stdc_bit_floor"
+                  "__builtin_stdc_bit_ceil" "__builtin_stdc_rotate_left" "__builtin_stdc_rotate_right"] (repeat :all))))
+
+(declare head-name nonzero)
+
+(defn- folded-operands
+  "Item 377's round: the operands of the builtin call x (a form) that gcc evaluates where the checker folds the call
+  (folded-evaluated), and of __builtin_choose_expr the one its constant condition chooses; else none."
+  [x]
+  (let [nm (head-name (first x)) args (rest x)]
+    (if (= nm "__builtin_choose_expr")
+      (let [[c a b] args v (nonzero (:v (or (lit-res c) (ex-res c))))]
+        (cond (true? v) [a] (false? v) [b] :else []))
+      (case (get folded-evaluated nm) :first (take 1 args) :all args []))))
+
 (defn- part-effects?
   "The omit round (decision 86, gcc 15.2's answer data/885u v47, 47): whether x takes `__real__` or `__imag__` of an operand with
   a side effect (effects?), itself or through an operator's operands (pure-heads). The checker gives such a part its value
   (`__imag__ (vd + 1.0i)` 1.0, `__imag__ (side () + 1.0i)` 1.0), and gcc's fold keeps the effect (omit_one_operand's `(vd,
   1.0)`): the builder builds x, the read or call made, where it built the constant and dropped them until this round (884-run's
-  v49b, the VM's own: `if (__imag__ (side () + 1.0i) > 0.0) return 40 + calls;` 40 at fc5d2c58c, 41)."
+  v49b, the VM's own: `if (__imag__ (side () + 1.0i) > 0.0) return 40 + calls;` 40 at fc5d2c58c, 41). Item 377's round
+  (decision 86): through the operands a builtin's call evaluates where the checker folds the call (folded-operands), as gcc
+  gimplifies them, the effect made, before it folds the call of their constants (gimplify_call_expr's fold_call_expr):
+  `__builtin_isnanf (__imag__ (side () + 2.5i))` is 0 and calls side (), where ci built the checker's 0 alone until this round."
   [x]
-  (and (seq? x) (symbol? (first x))
-       (if ('#{real imag} (first x))
-         (and (= 2 (count x)) (effects? (second x)))
-         (and (contains? pure-heads (first x)) (boolean (some part-effects? (rest x)))))))
+  (and (seq? x)
+       (let [h (first x)]
+         (cond
+           ('#{real imag} h) (and (= 2 (count x)) (effects? (second x)))
+           (contains? pure-heads h) (boolean (some part-effects? (rest x)))
+           :else (boolean (some part-effects? (folded-operands x)))))))
 
 (defn- asm-refs!
   "Queue 884 (after-tag 252): the references of an empty-template asm statement's operands (the checker's, arbace.c.check's c/asm),
@@ -3867,13 +3915,14 @@
   368's round, decision 86, gcc 15.2's answer data/885t v37, 37: `__imag__ (d + 1.0i)` is 1.0, fold's IMAGPART_EXPR of the
   COMPLEX_EXPR (d + 0.0, 1.0), omit_one_operand dropping the real part; the omit round, data/885u v47, 47: a volatile object's
   read there kept, `(vd, 1.0)`, and the condition folds all the same: cleaf keeps it live, part-effects? builds it), or in the
-  operand of `__imag__` of an integer or real operand the checker gives 0 and that has no side effect (the omit round,
-  data/885u v44, 44: `__imag__ d`)."
+  operand of `__imag__` of an integer or real operand the checker gives 0 (the omit round, data/885u v44, 44: `__imag__ d`),
+  whatever its effect, which part-effects? builds and cleaf keeps (item 378's round, data/885v v54, 54: `__imag__ side ()`,
+  `(side (), 0.0)`; v56, 56: `__imag__ vd`)."
   [x]
   (cond (and (seq? x) ('#{real imag} (first x)) (= 2 (count x)) (some? (:v (ex-res x)))
              (let [ta (unq (:t (ex-res (second x))))]
                (or (chk/complex-type? ta)
-                   (and (= 'imag (first x)) (or (chk/int-type? ta) (chk/float-type? ta)) (not (effects? (second x)))))))
+                   (and (= 'imag (first x)) (or (chk/int-type? ta) (chk/float-type? ta))))))
         true
         (seq? x) (or (contains? '#{sizeof sizeof-type alignof alignof-type offsetof types-compatible? classify-type} (first x))
                      (every? const-free? x))

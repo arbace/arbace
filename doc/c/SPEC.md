@@ -490,13 +490,30 @@ at file scope after a block's extern declaration of the name (k38: that entry is
   kind of symbol" (diagnose_mismatched_decls's different TREE_CODEs), where ci said "conflicting types for 'x'".
 - Item 376 (k36, `int f (enum { SK = 1 } k, int SK);`): a prototype's parameter named as an enumerator its list declares
   before it is refused as a definition's is (k22).
-Built on these and not yet answered (the VM's probes 885v chk/): refused now, `int a = 1; int a;`, `int a; int a = 1;`, two
+These are gcc's answers now (data/885v chk/, each error's line): refused, `int a = 1; int a;`, `int a; int a = 1;`, two
 `static int a;` and `static int a; int a;` in a block (k46 to k49, "with no linkage"), `int x; int x (void);` in a block and
-`int x (void); int x;` at file scope (k51, k52, "different kind"), an enumerator of another tag after a statement (k56), and a
-typedef then an enumerator or an object of its name, used after (k57, k58, the reader's); the base's reading kept: `int a;
-double a;` ("conflicting types", k50), an object then a function after a statement (k53, ok), a block's `extern int x (void);`
-against a file-scope object (k54, "conflicting types"), a tagged enumeration defined again after a statement (k55, ok), a
-nested prototype's enumerator (k59, ok) and `extern int a; int a;` in a block (k60, ok).
+`int x (void); int x;` at file scope (k51, k52, "different kind"), an enumerator of another tag after a statement (k56), a
+typedef then an enumerator or an object of its name, used after (k57, k58), and `int a; double a;` ("conflicting types",
+k50); ok, a tagged enumeration defined again after a statement (k55) and a nested prototype's enumerator (k59). ci's answer
+is gcc's on each.
+
+**Item 379 and k54** (decision 86; asm-names' rows, gcc 15.2's answers data/885v chk/, line 2 each; ci took k53 and k60 and
+said "conflicting types for 'x'" on k54 at e3d1d2ee9):
+- k53 (`int x; g (); int x (void);` in a block): an object and a function of one name in the same C block, after a statement
+  too (block-entry), are "'x' redeclared as different kind of symbol", as item 375's in one scope.
+- k54 (`int x;`, then `extern int x (void);` in a function): a block's extern against the file scope's declaration of the
+  other kind is the same error.
+- k60 (`int a;`, then `extern int a; int a;` in a function): an object with no linkage after a block's extern of an object the
+  file defines before it (a tentative definition too) is "redeclaration of 'a' with no linkage": duplicate_decls merges the
+  extern with the definition, so the object follows no extern declaration (c-decl.cc's "declaration of 'a' with no linkage
+  follows extern declaration" is for an extern the file does not define).
+Built on these and not yet answered (the VM's probes 885w chk/): refused now, a block's `extern int x;` against a file-scope
+function (k62, "different kind"; "conflicting types" before), `extern int a; int a;` in a block after a file-scope `static
+int a;` (k66, "with no linkage"), a function, a statement, then an object of its name in a block (k67) and an object, a
+statement, then an `extern int x (void);` (k69, "different kind"; ok before); the base's reading kept (ok): a block's `int x
+(void);` with no extern against the file's object (k61), `extern int a; int a;` in a block with no file-scope declaration
+(k63) or after a file-scope `extern int a;` (k65), `extern int a; static int a;` in a block (k64), and an object and an inner
+block's function (k68).
 
 ### 5.5 Enumerated types
 
@@ -1089,11 +1106,33 @@ nineteen programs run, and queue 885's beside them; `c.judge-test/link-884-run`)
   the read kept (v47, 47): const-free? takes the part of a complex operand whatever the other part's effect, cleaf keeps the
   condition live, and the builder builds a form that takes a part of an operand with a side effect rather than the checker's
   constant (`part-effects?`). Until this round it built the constant and dropped the call of `if (__imag__ (side () + 1.0i) >
-  0.0) return 40 + calls;` (884-run's v49b, the VM's own: 40 at fc5d2c58c, 41). Built on these and not yet answered (the VM's
-  probes 885v): `__real__ 0` and `__imag__ n` of an int object fold (v52, v53), `__builtin_constant_p (__imag__ d)` is 1
-  (v55), and `case __imag__ n:` is 0 (v60: ci's checker took it at fc5d2c58c and the builder failed); the base's behaviour is
-  kept for `__imag__` of a call's real value or of a volatile object (v54, v56: gcc's `(x, 0)` expected to fold),
-  `__real__ d` (v61) and a member's `__imag__ s.a` (v62). `__builtin_nan ("")`,
+  0.0) return 40 + calls;` (884-run's v49b, the VM's own: 40 at fc5d2c58c, 41; gcc's 41, data/885v). **Item 377's round**
+  (decision 86; 884-run's v63, gcc's 43, and v64 to v71, the VM's own): a builtin's call the checker folds over an operand with
+  a side effect makes the effect, as gcc's gimplification makes it before it folds the call of the operand's constant.
+  `part-effects?` looks through the operands such a call evaluates (`folded-operands`): of `__builtin_isnanf`, `isnanl`,
+  `isinff`, `isinfl`, `finite`, `finitef` and `finitel`, of `__builtin_assoc_barrier`, the first operand of `__builtin_expect`
+  (gcc's fold_builtin_expect of a constant first operand drops the second, as ci's builder does), every operand of the bit
+  builtins (`__builtin_popcountg` and the rest of `bitg-builtins`) and of `__builtin_add_overflow_p` and its kin
+  (omit_one_operand keeps the third), and the operand `__builtin_choose_expr` chooses, which the builder now builds itself
+  (it was refused as an unimplemented builtin where the checker gave the operand no value). `__builtin_constant_p`,
+  `__builtin_classify_type`, `__builtin_object_size` and `__atomic_always_lock_free` evaluate no operand, as gcc's. Built on
+  these and not yet answered (the VM's probes 885w): `if (__builtin_isnanf (__imag__ (side () + 2.5i)))` still folds and now
+  calls side () (41; 40 before), and `__builtin_choose_expr (1, side (), 0.0)` is built (43; refused before). The omit round's
+  probes are gcc's answers now (data/885v), ci's on each: `__real__ 0` and `__imag__ n` of an int object fold (v52, v53),
+  `__builtin_constant_p (__imag__ d)` is 1 (v55), `case __imag__ n:` is 0 (v60), and `__real__ d` keeps its read (v61).
+  **Item 378's round** (decision 86; 884-run's rows, ci kept `nowhere` or gave 58 at 63938cd43): `__imag__` of an integer or
+  real operand is 0 whatever the operand, `(x, 0.0)`, its side effect kept: `if (__imag__ side ())` folds and calls side ()
+  (v54, 54), `if (__imag__ vd)` of a volatile object folds and reads it (v56, 56), and `if (__imag__ s.a)` folds (v62, 62).
+  The checker gives that 0 to an operand of the shapes these settle (`omit-shape?`: a name, a call, a member of either) whose
+  effect it can tell (`operand-effects`); a dereference, a subscript, an assignment or a comma keeps the base's rule (no value)
+  until gcc answers (the VM's probes 885w). A part, or that 0, of an operand with a side effect is marked `:eff`, which
+  `__builtin_constant_p` takes as no constant (fold_builtin_constant_p's TREE_SIDE_EFFECTS): `__builtin_constant_p (__imag__
+  (vd + 1.0i))` is 0 (v58, 68: item 378); the builder's `const-free?` takes `__imag__` of a scalar whatever its effect, which
+  `part-effects?` builds. Built on these and not yet answered (the VM's probes 885w): `__builtin_constant_p (__imag__ (side ()
+  + 1.0i))` is 0 (1 before), `__builtin_constant_p (__imag__ s.a)` 1 (0 before), `if (__imag__ n ())` of an int call and `if
+  (__imag__ s.a)` of a volatile member fold, the call or read kept, and `case __imag__ n ():` is 0 (the builder failed
+  before). `__builtin_constant_p ((double) __imag__ (vd + 1.0i))` is still 1: a conversion does not carry `:eff` (a finding,
+  recorded). `__builtin_nan ("")`,
   `__builtin_nanf ("")` and `__builtin_nanl ("")` are constants, the quiet NaN the builder builds (fold_builtin_nan folds them at
   -O0; another argument, a payload, is left to run time), and a NaN part is not 0 (real_compare: q01's `(_Complex double)
   __builtin_nan ("")` true). A NaN compares unordered (fold_relational_const): `==` folds 0, `!=` 1, and an ordered
@@ -1212,7 +1251,10 @@ nineteen programs run, and queue 885's beside them; `c.judge-test/link-884-run`)
   `-fno-builtin`): a call of `roundeven` of a constant, a function of that name and type the unit declares with external
   linkage, is folded alike (queue 885, gcc's answer r12: 2; at c17 gcc's link refuses `roundeven`, as ci's), and so is one the
   unit defines, before the call or after it (gcc's 2; clang's 12, its definition called): roundeven as gcc, the user's decision
-  98 (2026-12-21), §7.9.
+  98 (2026-12-21), §7.9. **Item 377** (decision 86, gcc 15.2's answer data/885v v63, 43; 884-run's row): an argument with a side
+  effect whose value the checker gives is built for its effect before the folded constant, as gcc gimplifies the argument
+  (`__imag__ (side () + 2.5i)`: side () called, then the call of 2.5 folded to 2.0, gimplify_call_expr's fold_call_expr);
+  `roundeven-fold` built the constant alone and dropped the call until this round (42).
 
 These are gcc's answers now, no longer open: queue 884's shapes beside each rule (data/884, the main host's runs of 2026-12-21:
 dead/ y01 to y19 at -std=gnu23 and -std=c23, run/ r01 to r19) are in the tables, and ci gives gcc's answer on every one (queue

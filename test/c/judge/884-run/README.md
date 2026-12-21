@@ -139,8 +139,8 @@ command with each row's `-std`):
   the condition is 1 and x is still evaluated. ci kept `nowhere` on the three at fc5d2c58c.
   - n67, `volatile int n; ... if ((n && 0) == 0) return 167; return nowhere ();`: the volatile read kept (clang's link refuses
     `nowhere`).
-  - n69, `if ((side () && 0) == 0) return 169; return nowhere ();`: the call kept (clang's link refuses `nowhere`). n69b is the
-    VM's own, gcc's answer owed: n69 with `side ()` counting its calls, `return 168 + calls;`, 169, the call made.
+  - n69, `if ((side () && 0) == 0) return 169; return nowhere ();`: the call kept (clang's link refuses `nowhere`). n69b, the
+    VM's own (gcc's answer data/885v, 169): n69 with `side ()` counting its calls, `return 168 + calls;`, 169, the call made.
   - n71, `if ((__builtin_nan ("") < 1.0 && 0) == 0) return 171; return nowhere ();`: the comparison has no side effect and is
     dropped (171 with both).
 - v43 to v45, v47 and v51, data/885u too, the omit round: c-common.cc's build_real_imag_expr gives `__real__` of an integer or
@@ -152,9 +152,38 @@ command with each row's `-std`):
     `(vd, 1.0)`, and the condition folds (clang's link refuses `nowhere`).
   - v51, `static const double cd = 2.0; ... return __builtin_constant_p (__imag__ cd) ? 51 : 61;`: `__imag__ cd` is the
     constant 0.0 (51 with both).
-  - v49b is the VM's own, gcc's answer owed: `static int calls; static double side (void) { calls++; return 2.0; } ... if
-    (__imag__ (side () + 1.0i) > 0.0) return 40 + calls; return nowhere ();`, 41, the call made; ci's builder built the
+  - v49b, the VM's own (gcc's answer data/885v, 41): `static int calls; static double side (void) { calls++; return 2.0; }
+    ... if (__imag__ (side () + 1.0i) > 0.0) return 40 + calls; return nowhere ();`, 41, the call made; ci's builder built the
     checker's constant part and dropped the call at fc5d2c58c (40).
+- v63, data/885v (the VM's probes, main's answers data/885v/answers-amd64.txt, 2026-12-21 19:04 UTC, the same command at
+  gnu23), item 377 (decision 86): `static int calls; static double side (void) { calls++; return 2.0; } ... double r =
+  __builtin_roundeven (__imag__ (side () + 2.5i)); return 40 + calls + (int) r;` is 43. gcc gimplifies the argument, the
+  COMPOUND_EXPR (side () + 0.0, 2.5), so the call is made, then folds the call of the constant 2.5 to 2.0 (gimplify_call_expr's
+  fold_call_expr); clang calls roundeven, and its link refuses it. ci gave 42 at 59c93b0a5: roundeven-fold built the constant
+  alone and dropped the call.
+- v54, v56, v58 and v62, data/885v too, item 378's round (decision 86): build_real_imag_expr's `__imag__` of an integer or
+  real operand is omit_one_operand's 0 whatever the operand, `(x, 0.0)` when x has a side effect, which the condition keeps.
+  ci kept `nowhere` on v54, v56 and v62 and gave 58 on v58 at 63938cd43.
+  - v54, `static double side (void) ... if (__imag__ side ()) return nowhere (); return 53 + calls;`: the call made, 54
+    (clang's link refuses `nowhere`).
+  - v56, `volatile double vd = 2.0; if (__imag__ vd) return nowhere (); return 56;`: the read kept (clang's link refuses
+    `nowhere`).
+  - v58, item 378, `volatile double vd = 2.0; return __builtin_constant_p (__imag__ (vd + 1.0i)) ? 58 : 68;`: `(vd, 1.0)` has a
+    side effect, no constant to fold_builtin_constant_p (TREE_SIDE_EFFECTS), 68 (68 with both).
+  - v62, `struct s { double a; }; ... struct s s = { 2.0 }; if (__imag__ s.a) return nowhere (); return 62;`: the member's read
+    dropped (clang's link refuses `nowhere`).
+- v64 to v71 are the VM's own, item 377's round, gcc's answers owed (.tmp/for-main/885w): the same shape, a builtin's call
+  folded over an operand with a side effect, each `return 40 + calls + r;`, the call counted. ci built the checker's constant
+  alone at 59c93b0a5 and gave one less on each.
+  - v64, roundeven's plain name (decision 98's fold), 43.
+  - v65, `__builtin_isnanf (__imag__ (side () + 2.5i))`, 41; v71 the same under `+ 1`, 42.
+  - v66, `__builtin_expect (__imag__ (side () + 3i), 0)` of an int side (), 44 (its first operand: gcc's fold_builtin_expect
+    of a constant first operand drops the second).
+  - v67, `__builtin_assoc_barrier (__imag__ (side () + 2.5i))`, 43; v68, `__builtin_popcountg ((unsigned) __imag__ (side () +
+    3i))`, 43.
+  - v69, `__builtin_add_overflow_p (1, 2, __imag__ (side () + 2i))`, 41: fold_builtin_arith_overflow keeps the third operand
+    (omit_one_operand).
+  - v70, `__builtin_choose_expr (1, __imag__ (side () + 2.5i), 0.0)`, 43: the chosen operand.
 - v24 to v27, data/885s too, item 368 and item 351's complex round (decision 86): gcc judges a complex condition part by part
   whatever reads its parts, and clang's link refuses `nowhere` on v24 to v26.
   - v24, `double d = 2.0; ... if (d + 1.0i) return 24;`: the real part `d + 0.0` is read from an object, no constant, and the
@@ -169,9 +198,9 @@ printed, the command's grep -m1), `error` (the compiler's error; ci's checker re
 never followed: it differs from gcc's on twelve of 884's nineteen, on five of queue 885's twenty, on one of queue 891's
 four, on one of item 318's seven, on one of data/885f2's thirteen (w3, `error`), on five of data/885c's six (q06, q01 to q04),
 on two of data/885p's four (x2, c08), on two of data/885q's three (n22, v11), on five of data/885r's twelve (v14, v17,
-v18, n24, n25), on four of data/885s's eight (n28, v24, v25, v26), on five of data/885t's seven (n38, n50, n49, v34, v37)
-and on five of data/885u's eight (n67, n69, v44, v45, v47) (doc/c/SPEC.md §7.8). n69b and v49b are the VM's own, their gcc
-and clang columns `-`.
+v18, n24, n25), on four of data/885s's eight (n28, v24, v25, v26), on five of data/885t's seven (n38, n50, n49, v34, v37),
+on five of data/885u's eight (n67, n69, v44, v45, v47) and on six of data/885v's seven rows (n69b, v49b, v54, v56, v62, v63)
+(doc/c/SPEC.md §7.8). v64 to v71 are the VM's own, their gcc and clang columns `-`.
 
 `c.judge-test/link-884-run` (bin/ci judge-test) reads each, links it with musl under its id (arbace.c.runtime/check-unresolved),
 runs it on cirun, and requires ci's column, and gcc's on every row gcc answered.

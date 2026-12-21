@@ -29,7 +29,7 @@ converter's second `let`), data/885t/chk's k27 byte for byte, which gcc refuses 
 
 Items 367's other orders and kinds, 369, 370 and 371: data/885t/chk's k12 to k29 but k23, byte for byte, with main's gcc 15.2
 answers (data/885t/answers-amd64.txt, 2026-12-21 17:09 UTC, the same command; the first `error: ` line, printed without its
-line). gcc refuses an ordinary identifier that the same C block (the file, a block, or a definition's parameters and its
+line; item 380: each line since, data/885t/answers-chk-lines-amd64.txt, 2026-12-21 19:04 UTC, 885v's command, ci's on each). gcc refuses an ordinary identifier that the same C block (the file, a block, or a definition's parameters and its
 body's outermost block) declares already as another kind of symbol, "'SK' redeclared as different kind of symbol": an
 enumerator after an object (k12, k16 at file scope), a typedef against an enumerator or an object (k13, k14, k17, k24), an
 object or a function after an enumerator (k15, k18 to k21, k26), a parameter after its list's enumerator (k22), and a
@@ -38,7 +38,7 @@ parameter that the body's outermost block redeclares (k28, item 369: "'a' redecl
 370); a `for` clause's object may shadow the block's enumerator (k25, ok). ci's checker accepted k12 to k17, k19, k21, k22,
 k28 and k29 until this round, and refused k24 at its use ("unexpected type name 'SK'").
 
-Items 372 to 376: k23 (data/885t/chk's, gcc's answer printed without its line) and data/885u/chk's k32 to k45, byte for byte,
+Items 372 to 376: k23 (data/885t/chk's, its line since item 380) and data/885u/chk's k32 to k45, byte for byte,
 with main's gcc 15.2 answers (data/885u/answers-amd64.txt, 2026-12-21 18:12 UTC, the same command with each error's line).
 k23, `{ typedef int SK; int SK = 2; return SK; }` (item 372): ci's reader took `SK` at `return SK` as the typedef name still
 ("unexpected identifier, expected primary expression") until the omit round; the object's declarator hides it (C11 6.2.1), and
@@ -51,6 +51,14 @@ is (k36, line 1: item 376). ci accepted k32 to k34 and k36 until then. The other
 "redeclared as different kind of symbol", k45 "redefinition of 'a'", and k38 ok (a block's `extern int x;` and a file-scope
 enumerator `x` after it).
 
+Item 379 and k54: data/885v/chk's k53, k54 and k60, byte for byte, with main's gcc 15.2 answers (data/885v/answers-amd64.txt,
+2026-12-21 19:04 UTC, the same command with each error's line). An object, a statement, then a function of its name in one
+block, `int x; g (); int x (void);`, is "'x' redeclared as different kind of symbol" (k53, line 2), as k39's are in one scope; a
+block's `extern int x (void);` against the file's `int x;` is the same error (k54, line 2), where ci said "conflicting types for
+'x'"; and `int a;` at file scope, then `extern int a; int a;` in a function, is "redeclaration of 'a' with no linkage" (k60, line
+2): the block's extern is merged with the file's definition, so the object follows no extern declaration. ci took k53 and k60
+until item 379.
+
 `answers.tsv`: each program read and checked at -std=gnu23 -w, ci's answer (`ok`, or `error LINE: MESSAGE`, the checker's first
 error), and gcc 15.2's (`ok`, `error LINE: MESSAGE`, or `error: MESSAGE` where main's command printed the message alone).
 n1-shim.c is data/865f/gcc/n1-shim.c, byte for byte; gcc's answer is main's (2026-12-21 13:30 UTC, x86_64, gcc 15.2.0 at its
@@ -58,7 +66,7 @@ pin):
 
     gcc -std=gnu23 -w -c n1-shim.c -o s.o
 
-Beside n1-shim.c, k4, k9, k9b, k27, k12 to k29 and k32 to k45 (above), the other six are the VM's own, data/885p's asm/ (the five of item 340's round and f3); main's gcc 15.2 answered them
+Beside n1-shim.c, k4, k9, k9b, k27, k12 to k29, k32 to k45, k53, k54 and k60 (above), the other six are the VM's own, data/885p's asm/ (the five of item 340's round and f3); main's gcc 15.2 answered them
 (data/885p/answers-amd64.txt, 2026-12-21 14:36 UTC, the same command, the first `error: ` line kept): each error as ci's,
 `nfile`'s "undeclared here (not in a function)", `declared.c` compiles, f3 "label 'missing' used but not defined". clang 23's
 answers are recorded there, never followed (it refuses file-scope-undeclared with "expected ')'"). `c.judge-test/asm-operand-names`
