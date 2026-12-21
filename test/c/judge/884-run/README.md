@@ -261,10 +261,14 @@ command with each row's `-std`):
 - v94, data/885w (main's answer 2026-12-21 20:00 UTC), items 381 and 386 (decision 86): `__builtin_constant_p ((double)
   __imag__ (vd + 1.0i))` is 0 (22; clang 22 too): fold_unary moves the conversion into the COMPOUND_EXPR `(vd + 0.0, 1.0)`,
   which keeps its side effect, and fold_binary does the same for a binary operator or a comparison (fold-const.cc); ci gave 12
-  at aeca3484d. b16, b17 and b20 (the VM's probes .tmp/for-main/885b, gcc's and clang's columns owed, `-`), item 386, by that
-  mechanism: `if (__builtin_isnanf (__imag__ (side () + 2.5i) * 2.0))` keeps `nowhere` (b16; ci 41 at aeca3484d), its
+  at aeca3484d. b16, b17 and b20, data/885b (main's answers 2026-12-21 22:56 UTC; clang has no `__builtin_isnanf`), item 386,
+  by that mechanism: `if (__builtin_isnanf (__imag__ (side () + 2.5i) * 2.0))` keeps `nowhere` (b16; ci 41 at aeca3484d), its
   conversion to float a temporary; `__builtin_roundevenl (__imag__ (side () + 2.5i) + 0.5)` calls roundevenl (b17; ci 44);
   `__builtin_constant_p (__imag__ (side () + 2.5i) * 2.0)` is 0 (b20, 30; ci 20).
+- b18 and b19, data/885b (main's answers 2026-12-21 22:56 UTC), item 385 (decision 86): with no change of mode, isnan of an
+  operand that hides a side effect is builtins.cc's fold_builtin_classify `x unord x` over a SAVE_EXPR, the effect kept and
+  nothing folded: `if (__builtin_isnanf (__imag__ (sidef () + 2.5if)))` keeps `nowhere` (b18; ci 41 at aeca3484d; clang has
+  no `__builtin_isnanf`), and so does `__builtin_isnan` of the double one (b19, ci's answer at aeca3484d already, a guard).
 
 `answers.tsv`: each program, its `-std` (and its other options), gcc's answer, clang's, ci's, and a note: `status N` (the exit
 status), `link NAMES` (the link refuses the names; gcc's and clang's columns hold the first undefined reference their link

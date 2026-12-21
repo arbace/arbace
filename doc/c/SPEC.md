@@ -1173,9 +1173,11 @@ nineteen programs run, and queue 885's beside them; `c.judge-test/link-884-run`)
   `-`, and an arithmetic, shift, bitwise or comparison operator over a value marked `:eff` carry it (`eff-of`): fold-const.cc's
   fold_unary (a tcc_unary code) and fold_binary (tcc_binary, tcc_comparison) move the operator into the COMPOUND_EXPR, whose
   side effect stays, so `__builtin_constant_p ((double) __imag__ (vd + 1.0i))` is 0 (v94; 1 before), and, by the same
-  mechanism, gcc's answers owed (the VM's probes 885b b16, b17, b20): `__builtin_isnanf (__imag__ (side () + 2.5i) * 2.0)` is
+  mechanism (the VM's probes 885b b16, b17, b20): `__builtin_isnanf (__imag__ (side () + 2.5i) * 2.0)` is
   no constant (converted-effect?: `(side (), (float) 5.0)` a temporary), `__builtin_roundevenl (__imag__ (side () + 2.5i) +
-  0.5)` calls roundevenl, and `__builtin_constant_p` of the product is 0. **Item 383** (decision 86, gcc 15.2's answers data/885w; link-884-run's rows): `__imag__` of a real
+  0.5)` calls roundevenl, and `__builtin_constant_p` of the product is 0 (gcc's answers since, data/885b: the same). **Item
+  385** (decision 86, gcc 15.2's answers data/885b b18, b19): isnan of an operand marked `:eff` with no change of mode is no
+  constant either (builtins.cc's fold_builtin_classify: `x unord x` over a SAVE_EXPR, the effect kept). **Item 383** (decision 86, gcc 15.2's answers data/885w; link-884-run's rows): `__imag__` of a real
   operand is 0 of other shapes too (`omit-shape?`: a dereference, of a volatile too, a subscript, `->`, an assignment, a comma:
   v89 to v93 and v97, 6 to 15), `operand-effects` telling a dereference's, a subscript's or `->`'s effect by its operands and
   its own type (one nested deeper stays unknown); a roundeven builtin's call of an argument with a value has its value in the
