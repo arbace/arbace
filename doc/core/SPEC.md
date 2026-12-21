@@ -1678,7 +1678,12 @@ unchanged. The rungs, top down:
   refused, the safe side. A cast to a typedef's name, `(T)(x)`, counts as a call: a harmless asm refused, never an effect
   dropped. Control: ci's judge test `asm-effects` (test/c/judge_test.ae, test/c/judge/asm-effects.c, one spelling a
   function: `(*fp)()`, `fa[0]()`, `((fn_t) vp)()` and `({ next(); })` were barriers before; an identifier's call, `s.fp()`,
-  `p->fp()` and `f()()` were refused already; a pure input, a keyword cast and no operand stay barriers). With no optimizer, the
+  `p->fp()` and `f()()` were refused already; a pure input, a keyword cast and no operand stay barriers). **Narrowed, ruled by
+  the user (2026-12-21, the C line's review F1: "inputs as gcc, outputs refused")**: ci's `asm-effects?` asks the outputs
+  only, so an input's effect makes no refusal: the C line's `asm-refs!` (queue 885, item 295) evaluates an empty asm's inputs
+  in order, as gcc 15.2 does; an output with an effect outside lower-asm's grammar stays refused (fixture's `o_call`, the
+  review's s2); c2r's `c-effect?` stays as it is, a superset. This rule holds as written once the C line is merged: on this
+  line alone an input's effect is built as nothing, as before 777's M2, so the two lines merge together. With no optimizer, the
   check-time judge sees nothing of a barrier: a `memory` clobber or a `"+r"` operand constrains an optimizing compiler's
   reordering (a spin loop on a flag a handler sets), which c2r's print drops (no `compiler_fence`, no `black_box`: 670-D51,
   confirmed by the user, 2026-12-18);
