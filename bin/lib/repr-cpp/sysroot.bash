@@ -6,7 +6,7 @@
 # REPR_CPP_HEADERS=host the host's installed trees in place, as before (the oracle tier's: `bin/repr-cpp target oracle`).
 #   cpp_target_tree       the tree's directory .tmp/cpp-target/KEY (made when missing; KEY: the description, cpp.target, the
 #                         tarball's pin, llvm-project's for clang's resource directory (P20 (b)) and musl's prepared headers): usr/include/c++/15.2.0,
-#                         gcc's and clang's include directories, and roots.txt
+#                         gcc's and clang's include directories (clang's with compiler-rt's public headers, decision 97 (a)), and roots.txt
 #   cpp_sysroot           exports ARBACE_C_SYSROOT, the tree, which repr/c's preprocessor (C++'s too) reads a name under
 #                         roots.txt from (the search lists' three libstdc++ directories), every other name from the host
 # cpp_copy_list SRC DST LIST: copy each "i<TAB>s" line of LIST (s under SRC to i under DST; one field: the same name), failing on a
@@ -72,14 +72,20 @@ cpp_target_tree() {
     cpp_copy_list "$st/src/gcc-15.2.0" "$gi" "$st/copy-compiler.tsv" || { rm -rf "$st"; return 1; }
     (cd "$gi" && find . -type f | LC_ALL=C sort | xargs sha256sum) > "$st/compiler-tree.sha256" || { rm -rf "$st"; return 1; }
     rm -rf "$st/src"
-    # clang's resource directory (P20 (b); cpp/target/clang.edn's :resource-include): clang/lib/Headers as its CMakeLists.txt installs it
+    # clang's resource directory (P20 (b); cpp/target/clang.edn's :resource-include): clang/lib/Headers as its CMakeLists.txt installs it,
+    # then compiler-rt's public headers (:compiler-rt-include); resource-tree.sha256 the whole directory's
     [ "$(sha256sum < "$lt" | cut -c1-64)" = "$lwant" ] || { echo "cpp-target: $lt is not the pinned llvm-project-23.1.5 tarball (test/cpp/corpora.edn)" >&2; rm -rf "$st"; return 1; }
     local ri=$st/usr/lib/llvm23/lib/clang/23/include
     mkdir -p "$st/src" "$ri"
-    tar -xJf "$lt" -C "$st/src" llvm-project-23.1.5.src/clang/lib/Headers || { rm -rf "$st"; return 1; }
+    tar -xJf "$lt" -C "$st/src" llvm-project-23.1.5.src/clang/lib/Headers llvm-project-23.1.5.src/compiler-rt/include || { rm -rf "$st"; return 1; }
     GOMEMLIMIT=1GiB arbace_tool -p "$root/test" -m cpp.target plan-resource "$st/src/llvm-project-23.1.5.src" "$st" >> "$st/plan.log" 2>&1 \
       || { cat "$st/plan.log" >&2; rm -rf "$st"; return 1; }
     cpp_copy_list "$st/src/llvm-project-23.1.5.src" "$ri" "$st/copy-resource.tsv" || { rm -rf "$st"; return 1; }
+    # decision 97 (a): compiler-rt's public headers in the same directory (cpp/target/clang.edn's :compiler-rt-include), as
+    # compiler-rt/include/CMakeLists.txt installs them at the build's options (sanitizer/asan_interface.h, clang's search list's)
+    GOMEMLIMIT=1GiB arbace_tool -p "$root/test" -m cpp.target plan-compiler-rt "$st/src/llvm-project-23.1.5.src" "$st" >> "$st/plan.log" 2>&1 \
+      || { cat "$st/plan.log" >&2; rm -rf "$st"; return 1; }
+    cpp_copy_list "$st/src/llvm-project-23.1.5.src" "$ri" "$st/copy-compiler-rt.tsv" || { rm -rf "$st"; return 1; }
     (cd "$ri" && find . -type f | LC_ALL=C sort | xargs sha256sum) > "$st/resource-tree.sha256" || { rm -rf "$st"; return 1; }
     rm -rf "$st/src"
     # the roots: the libstdc++ directories of the target's search list (cpp/target/host/search-gxx.txt, CP244 (b)) and clang's

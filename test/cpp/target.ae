@@ -19,6 +19,8 @@
   oracle OUT REF        OUT's files against REF's (the installed tree): missing, extra, differing (exit 1 on one)
   plan-resource SRC OUT OUT/copy-resource.tsv: clang's resource directory (P20 (b)) from the extracted llvm-project-23.1.5 (SRC)
                         as its clang/lib/Headers/CMakeLists.txt installs it (cpp/target/clang.edn's :resource-include)
+  plan-compiler-rt SRC OUT  OUT/copy-compiler-rt.tsv: compiler-rt's public headers in that directory (decision 97 (a)) as its
+                        compiler-rt/include/CMakeLists.txt installs them at the build's options (:compiler-rt-include)
   oracle-resource OUT REF  the same comparison for it, the description's :not-made (the build's TableGen products) exempt"
   (:require [arbace.string :as str])
   (:import (java.io File)))
@@ -143,6 +145,70 @@
             (for [[sub fs] (cmake-installs text sets component) f fs
                   :let [base (last (str/split f #"/"))]]
               [(if (= sub "") base (str sub "/" base)) (str from "/" f)])))))
+
+;; ---------------------------------------------------------------------------------------------
+;; compiler-rt's public headers (decision 97 (a), the user 2026-12-21; queue 890): the files compiler-rt/include/CMakeLists.txt of
+;; the same pinned tarball installs as its component compiler-rt-headers into ${COMPILER_RT_INSTALL_INCLUDE_DIR}, which is clang's
+;; resource directory's include when compiler-rt is installed beside clang (sanitizer/asan_interface.h, the header the native
+;; reader's search list must find). The file's commands are read in order: its if()/endif() blocks decided by the build's options
+;; (cpp/target/clang.edn's :compiler-rt-include :options, every variable an if() names; another is refused), its set() lists with
+;; ${VAR} expanded, and its install(FILES ... COMPONENT compiler-rt-headers ... DESTINATION ${COMPILER_RT_INSTALL_INCLUDE_DIR}/SUB)
+;; commands, each file at SUB under its base name.
+
+(defn- compiler-rt-desc [] (:compiler-rt-include (read-string (slurp "cpp/target/clang.edn"))))
+
+(defn cmake-commands
+  "[[name [word ...]] ...]: a CMake file's commands in order, `#` comments dropped (no argument of the file read holds a
+  parenthesis or a quoted `#`)."
+  [^String text]
+  (for [[_ nm body] (re-seq #"([A-Za-z_][A-Za-z_0-9]*)[ \t]*\(([^()]*)\)" (str/replace text #"#[^\n]*" " "))]
+    [(str/lower-case nm) (vec (cmake-words body))]))
+
+(def ^:private install-keywords
+  #{"COMPONENT" "PERMISSIONS" "DESTINATION" "CONFIGURATIONS" "RENAME" "OPTIONAL" "EXCLUDE_FROM_ALL" "TYPE"})
+
+(defn compiler-rt-plan
+  "[installed source] of compiler-rt's public headers in clang's resource directory: each file the component's install(FILES)
+  commands name where the options take them, at DESTINATION's subdirectory under its own base name, its source under :from."
+  [^String src]
+  (let [{:keys [from cmake component install-dir options]} (compiler-rt-desc)
+        dir (str "${" install-dir "}")
+        option (fn [v] (if (contains? options v) (boolean (get options v))
+                         (throw (ex-info (str "cpp.target: compiler-rt's " cmake " decides on " v ", which :options does not name") {}))))
+        test (fn [ws] (cond (and (= 1 (count ws)) (not= "NOT" (first ws))) (option (first ws))
+                            (and (= 2 (count ws)) (= "NOT" (first ws))) (not (option (second ws)))
+                            :else (throw (ex-info (str "cpp.target: compiler-rt's " cmake " has a condition not read here: if(" (str/join " " ws) ")") {}))))
+        expand (fn [env ws] (mapcat (fn [w] (if-let [[_ v] (re-matches #"\$\{([A-Za-z_0-9]+)\}" w)] (get env v []) [w])) ws))
+        rows (loop [cs (cmake-commands (slurp (str src "/" cmake))) stack [] env {} out []]
+               (if-let [[nm ws] (first cs)]
+                 (let [on (every? true? stack)]
+                   (case nm
+                     "if" (recur (rest cs) (conj stack (test ws)) env out)
+                     "endif" (if (seq stack) (recur (rest cs) (pop stack) env out)
+                               (throw (ex-info (str "cpp.target: compiler-rt's " cmake ": an endif() with no if()") {})))
+                     ("else" "elseif") (throw (ex-info (str "cpp.target: compiler-rt's " cmake " has an " nm "(), not read here") {}))
+                     "set" (recur (rest cs) stack (if on (assoc env (first ws) (vec (expand env (rest ws)))) env) out)
+                     "install"
+                     (let [at (fn [k] (let [i (.indexOf ^java.util.List ws k)] (when (>= i 0) i)))
+                           fi (at "FILES") di (at "DESTINATION") ci (at "COMPONENT")]
+                       (recur (rest cs) stack env
+                              (if (and on fi di ci (= component (get ws (inc ci))))
+                                (let [dest (get ws (inc di))
+                                      sub (cond (= dest dir) ""
+                                                (str/starts-with? dest (str dir "/")) (subs dest (inc (count dir)))
+                                                :else (throw (ex-info (str "cpp.target: compiler-rt installs outside " dir ": " dest) {})))]
+                                  (into out (for [f (expand env (take-while #(not (install-keywords %)) (drop (inc fi) ws)))
+                                                  :let [base (last (str/split f #"/"))]]
+                                              [(if (= sub "") base (str sub "/" base)) (str from "/" f)])))
+                                out)))
+                     (recur (rest cs) stack env out)))
+                 (if (seq stack)
+                   (throw (ex-info (str "cpp.target: compiler-rt's " cmake ": an if() with no endif()") {}))
+                   out)))
+        rows (sort (distinct rows))]
+    (when-not (= (count rows) (count (distinct (map first rows))))
+      (throw (ex-info "cpp.target: compiler-rt installs two sources at one name" {})))
+    rows))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; the probes of the target's C library (configure's checks, answered from the headers' text)
@@ -335,6 +401,17 @@
                       (spit (str out "/copy-resource.tsv") (apply str (for [[i s] rows] (str i "\t" s "\n"))))
                       (println (str "cpp.target: " (count rows) " files of clang's resource directory laid out ("
                                     (count (:not-made (clang-desc))) " TableGen products not made)")))
+    "plan-compiler-rt" (let [[src out] args
+                             rows (compiler-rt-plan src)
+                             clang (set (map first (resource-plan src)))]
+                         (doseq [[_ f] rows :when (not (.isFile (File. (str src "/" f))))]
+                           (throw (ex-info (str "cpp.target: compiler-rt's CMakeLists.txt installs " f ", which the tarball does not hold") {})))
+                         (doseq [[i _] rows :when (clang i)]
+                           (throw (ex-info (str "cpp.target: compiler-rt's " i " is one of clang's resource headers too") {})))
+                         (spit (str out "/copy-compiler-rt.tsv") (apply str (for [[i s] rows] (str i "\t" s "\n"))))
+                         (println (str "cpp.target: " (count rows) " of compiler-rt's public headers laid out in clang's resource directory ("
+                                       (str/join ", " (for [[d n] (sort (frequencies (map #(first (str/split (first %) #"/")) rows)))] (str n " " d "/")))
+                                       ")")))
     "oracle-resource" (let [[out ref] args
                             ours (set (files-under out)) theirs (set (files-under ref))
                             not-made (set (keys (:not-made (clang-desc))))
