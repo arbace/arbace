@@ -204,13 +204,19 @@ command with each row's `-std`):
   - v25, `(_Complex float) ((1e308 + 1.0i) * 10.0)`: a conversion keeps the parts one by one, the imaginary 10.0f decides.
   - v26, `__builtin_complex ((double) side (), 1.0)`: the imaginary 1.0 decides, and side () is called.
   - v27, `__imag__ ((1e308 + 1.0i) * 10.0) > 0.0`: `__imag__` reads the imaginary part, 10.0 (27 with both).
+- p05 to p07, data/885q (the VM's probes for item 353, main's answers data/885q/answers-amd64.txt, 2026-12-21 15:42 UTC, the
+  same command at gnu23), item 359's round A (decision 86): folds gcc makes and ci did not at 2d66cda64 (each `nowhere`).
+  - p05 `1.0i == 1.0i` (135), p06 `1.0i != 2.0i` (136) and p07 `(_Complex double) 2.0 == 2.0` (137): fold-const.cc's
+    fold_relational_const compares two COMPLEX_CSTs part by part, `==` true when both parts' are, `!=` when either is; a real
+    operand is converted to the complex type first, its imaginary part 0. clang folds the three too.
 
 `answers.tsv`: each program, its `-std` (and its other options), gcc's answer, clang's, ci's, and a note: `status N` (the exit
 status), `link NAMES` (the link refuses the names; gcc's and clang's columns hold the first undefined reference their link
 printed, the command's grep -m1), `error` (the compiler's error; ci's checker refuses r14 as gcc does). clang's is recorded,
 never followed: it differs from gcc's on twelve of 884's nineteen, on five of queue 885's twenty, on one of queue 891's
 four, on one of item 318's seven, on one of data/885f2's thirteen (w3, `error`), on five of data/885c's six (q06, q01 to q04),
-on two of data/885p's four (x2, c08), on two of data/885q's three (n22, v11), on five of data/885r's twelve (v14, v17,
+on two of data/885p's four (x2, c08), on two of data/885q's three (n22, v11) and none of item 359's round A's three (p05 to
+p07), on five of data/885r's twelve (v14, v17,
 v18, n24, n25), on four of data/885s's eight (n28, v24, v25, v26), on five of data/885t's seven (n38, n50, n49, v34, v37),
 on five of data/885u's eight (n67, n69, v44, v45, v47), on six of data/885v's seven rows (n69b, v49b, v54, v56, v62, v63)
 and on seven of data/885w's eleven (v64, v65, v67, v69, v71, v72, v85) (doc/c/SPEC.md §7.8).
