@@ -103,14 +103,25 @@ command with each row's `-std`):
   - n26, `if (__builtin_nan ("") < 1.0 && 1) return nowhere (); return 126;`: 126 with both (fold's `x && 1` is x).
   - n24, `__builtin_constant_p (__builtin_nanl ("") < 1.0L) ? 124 : 125`: 125, a long double's comparison no constant either
     (clang 124); n27, `int x = __builtin_nan ("") < 1.0; if (x) ...`: an object's value, not folded by either.
+- n28 to n31, data/885s (the VM's probes, main's answers data/885s/answers-amd64.txt, 2026-12-21 16:31 UTC, the same command
+  at gnu23), item 363's parity (decision 86): gcc folds the comparison through an even count of inversions (`!`, `== 0`)
+  between the jump and the comparison, and not through an odd one.
+  - n28, `if ((__builtin_nan ("") < 1.0) == 0) return 128; return nowhere ();`: `== 0` of a truth value is its `!`, one
+    inversion, and gcc's link refuses `nowhere` (clang 128).
+  - n29, `if ((__builtin_nan ("") < 1.0) != 0) return nowhere (); return 129;`: `!= 0` is no inversion, 129 with both; ci kept
+    `nowhere` at b05e57fc0, reading `!= 0` as a fresh comparison.
+  - n30, `if (!!(__builtin_nan ("") < 1.0)) return nowhere (); return 130;`: two inversions, 130 with both; ci kept `nowhere`
+    at b05e57fc0 (never under `!`).
+  - n31, `if (__builtin_expect (__builtin_nan ("") < 1.0, 0)) return nowhere (); return 131;`: through `__builtin_expect`'s
+    first operand, 131 with both; ci gave 131 at ae7fabb55 and kept `nowhere` at b05e57fc0 (the 885s round's reading).
 
 `answers.tsv`: each program, its `-std` (and its other options), gcc's answer, clang's, ci's, and a note: `status N` (the exit
 status), `link NAMES` (the link refuses the names; gcc's and clang's columns hold the first undefined reference their link
 printed, the command's grep -m1), `error` (the compiler's error; ci's checker refuses r14 as gcc does). clang's is recorded,
 never followed: it differs from gcc's on twelve of 884's nineteen, on five of queue 885's twenty, on one of queue 891's
 four, on one of item 318's seven, on one of data/885f2's thirteen (w3, `error`), on five of data/885c's six (q06, q01 to q04),
-on two of data/885p's four (x2, c08), on two of data/885q's three (n22, v11) and on five of data/885r's twelve (v14, v17,
-v18, n24, n25) (doc/c/SPEC.md §7.8).
+on two of data/885p's four (x2, c08), on two of data/885q's three (n22, v11), on five of data/885r's twelve (v14, v17,
+v18, n24, n25) and on one of data/885s's four (n28) (doc/c/SPEC.md §7.8).
 
 `c.judge-test/link-884-run` (bin/ci judge-test) reads each, links it with musl under its id (arbace.c.runtime/check-unresolved),
 runs it on cirun, and requires ci's column, and gcc's on every row gcc answered.

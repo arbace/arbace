@@ -1026,16 +1026,23 @@ nineteen programs run, and queue 885's beside them; `c.judge-test/link-884-run`)
   double's (`wide-cmp`) was a constant before, and is no longer. **n22:** gcc gives 123 for `__builtin_constant_p
   (__builtin_nan ("") < 1.0) ? 122 : 123` (clang 122), so its trees do not fold the comparison under flag_trapping_math and
   only the condition's jump folds (RTL's simplify_const_relational_operation, as the VM reads it: gcc's sources are not on the
-  VM); ci gives 123 since the 885q fix-up (884-run's n22), and a long double's alike (n24, 125). **Item 363** (decision 86, gcc
-  15.2's answers data/885r): cfold reads `:cfv` only where the comparison is a jump's own test (`*cfv-jump*`): the condition, an
-  operand of `&&` or `||` (gimplify's shortcut_cond_r gives each its jump; n26's `x && 1`, 126), the predicate of `?:` (n23)
-  and a comma's last operand. Not under `!`: gcc keeps `nowhere` for `if (!(__builtin_nan ("") < 1.0))` (n25;
-  invert_tree_comparison refuses an ordered comparison under trapping math, so the jump tests a temporary), where ci folded it,
-  125; `!` still folds what decides its operand otherwise (`!(x && 0)`). Not through `__builtin_expect` either (a call's value
-  at -O0, the VM's reading: main's answer owed). An object's value is not folded (n27). The VM's probes 885s ask main's gcc
-  about the shapes its answers do not settle (n28 to n37): `== 0`, `!= 0`, `!!`, `__builtin_expect`, `|| 0`, `1 &&`, a
-  comma and `?:` in a condition, `!(x && 0)` and `!(x && 1)`; ci folds `|| 0`, `1 &&`, the comma, `?:` and `!(x && 0)` (as
-  the jump does, by the VM's reading) and leaves the others unfolded. An object's ordered comparison with a NaN is folded by neither
+  VM); ci gives 123 since the 885q fix-up (884-run's n22), and a long double's alike (n24, 125). **Item 363 and its parity** (decision 86,
+  gcc 15.2's answers data/885r and data/885s): cfold reads `:cfv` at an even count of inversions between the jump and the
+  comparison, and not at an odd one (`*cfv-jump*`). An inversion is `!`, and `x == 0` where x reaches the comparison through
+  `!`, `== 0`, `!= 0` and `__builtin_expect` alone (`cfv-chain?`): there `== 0` and `!= 0` are seen as inversions over the
+  comparison (`x == 0` its `!`, `x != 0` x, either operand order, the 0 an integer constant), not as fresh comparisons. The
+  count is kept by the condition itself, an operand of `&&` or `||` (gimplify's shortcut_cond_r gives each its jump; n26's
+  `x && 1`, 126), the predicate of `?:` (n23), a comma's last operand, `x != 0` and `__builtin_expect`'s first operand. gcc's
+  answers: an odd count does not fold, `!x` (n25: invert_tree_comparison refuses an ordered comparison under trapping math, so
+  the jump tests a temporary; ci gave 125 before item 363) and `x == 0` (n28, clang 128); an even count does, `!!x` (n30, 130:
+  fold_truth_not_expr's `!!x` is x) and `x != 0` (n29, 129), and so does `__builtin_expect (x, 0)` (n31, 131: the 885s round
+  read it as a call's value and kept `nowhere`, a regression of what ci gave before, 131). `!` still folds what decides its
+  operand otherwise: `!(x && 0)` (n36, 136), not `!(x && 1)` (n37, `nowhere`: `!x`). gcc folds `|| 0`, `1 &&`, a comma and
+  `?:` in a condition (n32 to n35), as ci does. An object's value is not folded (n27). Built on the rule and not yet answered
+  (the VM's probes 885t): `!(x == 0)`, `(x == 0) == 0`, `!x == 0`, `0 != x` and `__builtin_expect (!!x, 1)` fold; `!(x !=
+  0)`, `__builtin_expect (!x, 0)` and `!__builtin_expect (x, 0)` do not, nor do `x == 1` and `x != 1` (no inversion rule);
+  `!!(x && 1)` folds by the count, while `(x && 1) != 0` and an object's `(n && 0) == 0` keep the base's reading of `== 0` and
+  `!= 0`, a fresh comparison, as no answer settles them. An object's ordered comparison with a NaN is folded by neither
   compiler (data/885q's n20, as ci's: 884-run's n20). Folded by gcc and not yet by ci, follow-ups owed (data/885q): an
   object's `==` with a NaN (n21: match.pd's comparison with a NaN constant takes `==` and `!=` under trapping math), a
   signaling NaN's comparisons (`__builtin_nans`, no constant in ci: n08 to n10) and `__builtin_isless` and its siblings
