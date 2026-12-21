@@ -1204,6 +1204,13 @@ value) compared in the part type's signedness (886-D2), and divides the wrapped 
 c2r prints the same (doc/core/SPEC.md §15.16, 864-D4). gcc 15.2 wraps each step likewise (its run of
 c2r-complex-idiv.c, the queue's data/864p2).
 
+A postfix `++` or `--` of a complex value (integer or floating parts) yields the value before the step, its
+real part stepped by 1 or -1 in the operation's type and stored converted back (6.5.2.4; gcc's build_unary_op):
+ci's builder copies the old value into a frame temporary before the store (incdec; queue 887's third round,
+item 310: it saved the place's address, so every complex postfix's value was the new one, `_Complex int i =
+1i, a = i++;` giving `__real__ a` 1 where gcc gives 0). The judge test complex-postfix-run (`bin/ci
+judge-test`) checks 46 values against gcc's.
+
 ## 12. The memory model
 
 CS9 (a): one flat 64-bit virtual address space per program, the same in eval and AOT. This section
