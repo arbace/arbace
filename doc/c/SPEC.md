@@ -1247,7 +1247,9 @@ nineteen programs run, and queue 885's beside them; `c.judge-test/link-884-run`)
   modified identifier's scope refused, and since item 352 a label the function never defines is c-decl.cc's "label 'L' used
   but not defined", once, at its first use, as main's gcc 15.2 on data/885p's f3, `__asm__ goto ("" : : : : missing)`, which
   ci's checker accepted before (a plain `goto`'s undefined label is the reader's "label undefined";
-  test/c/judge/asm-names/, `c.judge-test/asm-operand-names`), and the builder builds an
+  test/c/judge/asm-names/, `c.judge-test/asm-operand-names`); since item 387 (decision (a)) a label a `__label__` of a block
+  around a nested function's definition declares is its enclosing function's, a nonlocal goto that lookup_label_for_goto returns
+  at once, as main's gcc 15.2 on data/k2c's g1 (it runs, 4 0); and the builder builds an
   empty template's for their references (`asm-refs!`); what an operand of an asm with an output evaluates is lower-asm's, as before. An asm
   lower-asm leaves (one with no output, `volatile` or not) evaluates its inputs that have a side effect (`effects?`: a call, an
   assignment, an increment, a volatile read, ...), in order, as gcc's gimplify_asm_expr does (queue 885, after-tag 295: r17's

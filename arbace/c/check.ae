@@ -4217,6 +4217,32 @@
               (.put rs cleanups-key true)
               (record! nm (assoc (.get rs nm) :cleanup call)))))))))
 
+(defn- declare-labels!
+  "Item 387: a block's GNU local labels (`__label__`, c/local-labels, a binding of the let that opens the block; c-decl.cc's
+  declare_label): kept in the top scope (:labels), where the functions nested in the block see them, and in the function's
+  :declared-labels."
+  [f]
+  (let [^ArrayList s (cx :scopes) i (dec (.size s)) sc (.get s i)]
+    (.set s i (assoc sc :labels (into (or (:labels sc) #{}) (rest f))))
+    (when-let [^HashSet d (cx :declared-labels)] (doseq [l (rest f)] (.add d l)))
+    nil))
+
+(defn- own-gotos
+  "Item 387 (decision (a), gcc 15.2's answers data/k2c): a function's gotos and asm gotos (check-jumps!'s entries) but those to
+  a label of an enclosing function: one the function neither defines nor declares and a `__label__` of a block around its
+  definition declares. c-decl.cc's lookup_label gives a label of another function only when C_DECLARED_LABEL_FLAG, and
+  lookup_label_for_goto returns it at once, checking nothing (a nonlocal goto: gcc runs g1, an asm goto in a nested function
+  to its enclosing function's label, 4 0). A label no block around declares stays the function's own (item 352's error, g2)."
+  [^HashMap labels ^ArrayList gotos]
+  (let [enc (when-not (.isEmpty gotos) (into #{} (mapcat :labels) (cx :scopes)))]
+    (if (empty? enc)
+      gotos
+      (let [^HashSet own (cx :declared-labels) out (ArrayList.)]
+        (doseq [g gotos :let [l (second g)]]
+          (when-not (and (contains? enc l) (not (.containsKey labels l)) (not (.contains own l)))
+            (.add out g)))
+        out))))
+
 (declare check-var*)
 
 (defn- check-var
@@ -4471,10 +4497,10 @@
                        (declare-object! pn pt pm :obj nil true)))))
         (record! ps ft)
         (let [labels (HashMap.) gotos (ArrayList.)]
-          (binding [*cx* (assoc *cx* :fn-name n :fn-ret (:ret ft) :fn-inline-ext @inline-ext :labels labels :gotos gotos)
+          (binding [*cx* (assoc *cx* :fn-name n :fn-ret (:ret ft) :fn-inline-ext @inline-ext :labels labels :gotos gotos :declared-labels (HashSet.))
                     *vm-scope* #{}]
             (check-block-items body)
-            (check-jumps! labels gotos)))))
+            (check-jumps! labels (own-gotos labels gotos))))))
     (note-fn-def! @node-key)))
 
 (defn- check-declare [f]
@@ -4555,7 +4581,7 @@
                             (attr-decl-check! (cons 'c/attr-decl (:c/decl-attrs (meta f))) nil :top))
                           (binding [*enum-decl* true] (parse-type (second f))))
       c/attr-decl (attr-decl-check! f nil :top)
-      c/local-labels nil
+      c/local-labels (declare-labels! f)
       nil)))
 
 ;; ---------------------------------------------------------------------------------------------
