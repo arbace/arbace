@@ -3620,6 +3620,15 @@
         (#{"__builtin_expect" "__builtin_expect_with_probability"} hn) (cfold (first args))
         :else nil))))
 
+(defn- free-statement?
+  "Queue 884 (after-tag 253): an expression statement gcc 15.2 -O0 drops: its gimplifier throws away a statement whose expression has
+  no side effects, and so what it names. Only the shapes gcc was asked (data/880/for-gcc/869-left: e253, f253, g253): a function
+  designator, its address, either cast to void. An object's name and other forms keep their references until gcc answers for them."
+  [s]
+  (cond (and (seq? s) (= 'conv (first s)) (= 3 (count s)) (= 'void (second s))) (free-statement? (nth s 2))
+        (and (seq? s) (= 'addr (first s)) (= 2 (count s))) (let [e (ident-entry (second s))] (boolean (and e (= :fn (:kind e)))))
+        :else (let [e (ident-entry s)] (boolean (and e (= :fn (:kind e)))))))
+
 (defn- noreturn-call?
   "Whether the expression statement s is a call of a function that does not return (noreturn-names, _Noreturn, noreturn)."
   [s]
@@ -3650,7 +3659,7 @@
 (defn- dead-run
   "One pass of dead-forms over a function's body, the labels `labels` taken as reached: {:dead :live (IdentityHashMaps) :gotos}."
   [body labels]
-  (let [D (IdentityHashMap.) L (IdentityHashMap.) gotos (java.util.HashSet.) cnt (volatile! 0)
+  (let [D (IdentityHashMap.) L (IdentityHashMap.) V (IdentityHashMap.) gotos (java.util.HashSet.) cnt (volatile! 0)
         brk (volatile! nil) cont (volatile! nil) sw (volatile! nil)]
     (letfn [(cl? [x] (or (seq? x) (vector? x) (symbol? x)))   ; a symbol too: an arm that names a function (e29)
             (dead! [x] (when (cl? x) (.put D x true)))
@@ -3677,19 +3686,26 @@
                                                                  (cond (true? v) (do (xw a) (dead! b))
                                                                        (false? v) (do (dead! a) (xw b))
                                                                        :else (run! xw args)))
-                    (= h 'stmt-expr) (blk args true)
+                    (= h 'stmt-expr) (do (val! args) (blk args true))
                     (= h 'c/defn) nil
                     :else (run! xw x)))
                 (vector? x) (run! xw x)
                 :else nil))
             (blk [items l] (reduce (fn [l s] (st s l)) l items))
+            ;; a statement expression's value: its last statement, a block's last (never dropped as a statement)
+            (val! [xs] (when-let [x (last xs)]
+                         (when (cl? x) (.put V x true))
+                         (when (seq? x) (case (first x) do (val! (rest x)) let (val! (drop 2 x)) nil))))
             (st [s l]
-              (let [n0 @cnt
-                    out (st* s l)]
-                (cond l (live! s)
-                      (= n0 @cnt) (dead! s)
-                      :else (.remove D s))
-                out))
+              (if (and (not (.containsKey V s)) (free-statement? s))
+                ;; one gcc drops: dead wherever it stands, control goes on (queue 884, e253)
+                (do (dead! s) l)
+                (let [n0 @cnt
+                      out (st* s l)]
+                  (cond l (live! s)
+                        (= n0 @cnt) (dead! s)
+                        :else (.remove D s))
+                  out)))
             (loop-st [c step body l do?]
               (let [f (if (true? c) true (cfold c))
                     ob @brk oc @cont b (volatile! false) k (volatile! false)
@@ -3758,7 +3774,7 @@
                     return (do (leaf s l) false)
                     ;; a nested function's body is its own (build-code's)
                     c/defn (do (mark s l) l)
-                    stmt-expr (if l (do (live! s) (blk args true)) (do (dead! s) false))
+                    stmt-expr (do (val! args) (if l (do (live! s) (blk args true)) (do (dead! s) false)))
                     (do (leaf s l) (and l (not (noreturn-call? s))))))))]
       (blk body true)
       {:dead D :live L :gotos (set gotos)})))

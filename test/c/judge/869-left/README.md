@@ -8,8 +8,8 @@ clang 23.1.5 at their pins), each compiled alone and linked:
 
 `answers.tsv`: the name the object leaves undefined (`-`: none) and whether the link fails, gcc's and clang's (clang's recorded,
 never followed). a252: an asm operand alone names the static inline u, which calls nowhere; c252: `always_inline` then `noinline`,
-u always_inline, not emitted. The status column is the program's exit status where it links, from C's semantics (gcc's runs not
-recorded).
+u always_inline, not emitted; e253, f253, g253: `nowhere;`, `(void) nowhere;` and `&nowhere;` as statements, which gcc drops. The
+status column is the program's exit status where it links, from C's semantics (gcc's runs not recorded).
 
 `c.judge-test/link-869-left` (bin/ci judge-test) requires C's link (arbace.c.build's kept-refs and unresolved-fns) to leave
 undefined exactly gcc's name, the programs gcc links to link (without musl) and to run with the status. The rules: doc/c/SPEC.md
