@@ -1660,8 +1660,8 @@ unchanged. The rungs, top down:
   since round 9 (§15.3, the dispatch tier).
 - **Refused, classed** (no tier; the program's row a class of `test/core/c2r-divergences.edn` with the function named; of a
   function's or a program's several causes the first in one precedence, c2r's `refusal-order`: unraised, setjmp, asm, a frame
-  builtin, a wide type, a VLA, va, a nested function's frame, an escape (c2r-escape, §15.3), never by the causes' or the
-  functions' names, 768b's L1):
+  builtin, a wide type, a VLA, va, a nested function's frame or name, an escape (c2r-escape, §15.3), an object's symbol made in
+  module asm (c2r-symbol, §15.16), never by the causes' or the functions' names, 768b's L1):
   `core.form` (unraised), `mach.asm` with a non-empty template or an asm goto in `main` or in a function K3-S6's C shim
   cannot take (§15.12: naming another of the unit's functions or a file-scope object; an empty one, an optimization barrier, prints as
   nothing since queue 767: the refinement §14.6 names; ci's builder's lower-asm makes one with an output, `"=` or `"+`, its
@@ -1942,7 +1942,8 @@ no hoisting into statements as Go needs.
   - `va_arg(ap, T)` is `unsafe { ap.next_arg::<T>() }`, an operation with an effect (bound in ci's order among a call's
     arguments, read once where its value is dropped). T is a type `next_arg` takes (`VaArgSafe`): `i32`, `u32`, `i64`, `u64`,
     `f64` and raw pointers, which are C's promoted types. A narrower type (`char`, `short`, `float`, `_Bool`: undefined in C
-    after the promotions), a function pointer, a va_list behind a pointer, in a struct or in a static, a va_list
+    after the promotions) is read as ci reads it since queue 864 (864-D1: the promoted slot narrowed); a function pointer, a
+    va_list in a struct or in a static (behind a pointer: 818-D5, and 864-D2's va_start and va_copy through one), a va_list
     converted, compared, passed to a `...` or to a parameter of another type, and the address of a function with a va_list
     parameter are refused, classed `c2r-va`.
   - *Words* (queue 799). A value `next_arg` cannot read (a struct, a union, a GNU vector, `__int128`, `unsigned __int128`)
@@ -3162,3 +3163,101 @@ attribute, and `export_name` kept the mangled symbol (828's review, L4).
    - **M6: a shim's object with an attribute the Rust static does not carry** (`aligned`): the shim refused by name
      (c2r-tu-shim-aligned.c). Carrying the alignment (`#[repr(align)]` on a wrapper) is proposed.
    - **L1, L4, L5, L6** as items 6, 7, the gate's MEASURED line and item 5 say.
+
+### 15.16 Round 15's decisions (queue 864, part 2)
+
+Each built on its recommended option, for the user to confirm (none is ruled), but 864-D6, a proposal not built. The base is
+fe9457190 (864 part 1's merge 3f7ec28fd, then 875 and 883). Its census (c2r-sample's default list, te10 and the mirror, each
+program's verdict and class before any change) is the round's order: te10 150 of 154 equal to ci (left 20020412-1 `c2r-vla`, a
+VLA member, bitfld-5 not yet, an N-bit field's arithmetic, frame-address and va-arg-pack-1 `c2r-frame`), the mirror's
+refusals pr51447 `c2r-unraised`, pr64242 and pr84521 `c2r-setjmp`, none of this round's list; c2r-sample's three programs
+not yet translated (864-D5) and its fixtures refused `c2r-va`, `c2r-vla` and `c2r-wide` are this round's. So the order is
+the task's, and each construct has its fixture, refused at the base and equal to ci at the tip.
+
+1. **864-D1, va_arg of a type the default promotions make undefined** (`char`, `signed char`, `unsigned char`, `short`,
+   `unsigned short`, `_Bool`, `float`: C17 7.16.1.1p2; gcc's build of one traps where it is reached, gimplify.cc's
+   gimplify_va_arg_expr). ci reads a place of the type at the next 8-byte slot (build.ae's va-arg), the slot's low bytes.
+   (a) c2r reads as ci: `ap.next_arg::<i32>() as T` (the promoted int's narrowed value), a float
+   `f32::from_bits(ap.next_arg::<f64>().to_bits() as u32)` (the low 32 bits of the promoted double); (b) gcc's trap (`panic!`
+   where reached): every such run differs from ci's; (c) left refused (818-D4's "until a program asks": none of te10, the
+   mirror or c2r-sample holds one). *Recommended and taken: (a)*, the run judged against ci's; gcc's run of the fixture
+   traps (the oracle tier shows it). Fixture test/core/kernel/c2r-va-narrow.c (refused c2r-va at fe9457190); control
+   `va-narrow` (a float read as the double's value rounded, not its bits).
+2. **864-D2, va_start and va_copy through a `va_list *`** (818-D5 refused them: an assignment through the pointer drops the
+   VaList there, which may hold none). (a) In a variadic definition the pointee is written with no drop, `p.write(v)` (C's
+   va_start and va_copy end no list), and each va_list local whose address the function takes is declared holding
+   `c2r_va.clone()`, so rustc's borrowck sees every such pointee initialized (818's L2, E0381, cured there too); outside a
+   variadic definition (no c2r_va to declare the pointee with) the store is refused c2r-va by name, as is one used as a
+   value; (b) `*p = v` with the declaration's clone (a drop of a VaList the pointee holds: right only when it holds one);
+   (c) `MaybeUninit<VaList>` locals, every use `assume_init_mut` (every va_list local printed heavier). *Recommended and
+   taken: (a).* The declaration's clone is leaked when written over: VaList's drop is va_end, nothing on x86-64's and
+   aarch64's ABIs. A va_list local of a variadic definition whose address is taken prints `= c2r_va.clone()` now
+   (c2r-va-pointer.c's `ap` among them: its print moved, its run ci's). Fixture c2r-va-ptr-start.c (a list restarted
+   through the pointer after its arguments were read, copied twice through one); control `va-ptr-store` (the write
+   dropped); c2r-va-refusals.c keeps a va_copy into `*q` outside a variadic definition.
+3. **864-D3, a long double to `__int128` or `unsigned __int128`.** ci's builder converts it by w2w, crt's Conv of q80 to
+   s128 or u128 (go/arbace/crt/wide.ae): qtrunc (toward zero), then saturated to the type's range, an infinity or a NaN its
+   sign's end (x87's default NaN is negative: the minimum), where a conversion to 64 bits or less keeps W2I's low bits.
+   (a) c2r_rt's `f80_to_u128(x, signed)`, crt's rule; (b) the low 128 bits (W2I's rule widened): differs from ci out of
+   range. *Recommended and taken: (a).* C leaves an out-of-range conversion undefined; gcc (libgcc's __fixxfti) agrees with
+   both in range only. A constant operand takes the checker's fold (818-D3), as before. Fixture c2r-ldouble-int128.c (every
+   value at run time: 2^64, 2^126, 2^127, the largest below 2^128, 2^128, 1e40, the infinities, the default NaN, a
+   subnormal, -0, negative values to the unsigned type); control `f80-i128-wrap` (the low bits, not saturated).
+4. **864-D4, a division of complex integers.** ci's builder's icarith: gcc's wide method (tree-complex.cc's
+   expand_complex_div_wide) with integer division, every intermediate in 64 bits wrapped to the part type: |c| < |d|
+   (unsigned) ratio = c/d, div = c*ratio + d, re = (a*ratio + b)/div, im = (b*ratio - a)/div, else ratio = d/c, div =
+   d*ratio + c, re = (b*ratio + a)/div, im = (b - a*ratio)/div. (a) Printed the same (cplx-idiv): the parts bound once in
+   i64 (u64 for an unsigned part), the branch's values `if lt {..} else {..}` (only the taken branch divides), the
+   divisions c2r_rt's sdiv_i64 or udiv_u64 (SIGFPE as ci's), the real part first; (b) the floating parts' formula
+   ((ac + bd) + (bc - ad)i)/(cc + dd) in integers: neither ci's nor gcc's. *Recommended and taken: (a).* Fixture
+   c2r-complex-idiv.c (both branches, a ratio of 1 and -1, a zero part, unsigned and narrow parts, compound assignments);
+   control `cplx-idiv` (the branches swapped).
+5. **864-D5, the programs not yet translated at the base** (three, the task's item): each refused in a named class, its
+   reason pinned by a `c2r-expect:` line. c2r-nested-var-name.c's `tick` and c2r-nested-libc-name.c's `abs`: a nested
+   function named as another nested function or a file-scope name, a library function's among them, is `c2r-nested` by
+   name (not yet before): two Rust items of one name (rustc's E0428), and for a library function's name GNU C's scope calls
+   the nested one where ci's builder calls the library's (768b's n18), so no print is both ci's and C's. c2r-tu-alias-obj.c:
+   an object's symbol made in module asm (an alias of an object; a weak object likewise) is the new class `c2r-symbol`
+   (test/core/c2r-divergences.edn), last in refusal-order: ci's lowering of module asm (module-asm-symbols, §15.15)
+   takes a `.set` for a function alone, so a print would leave the harness's write undefined. Options: (a) this; (b) the
+   nested function renamed (`tick` translated, ci's answer; `abs` would print C's answer against ci's, owed to ci's
+   builder), and an object's alias printed with ci's module-asm-symbols extended to objects (a change of ci's, outside
+   c2r). *Recommended and taken: (a)*; (b) proposed for a later round.
+6. **864-D6, D1's option (f): a long double or complex value through a C function's `...`** (printf's `%Lf`, `%La`).
+   **Not built: a decision for the user.** What it would be: each call of a C variadic function whose `...` holds a long
+   double or complex value made a call of a per-unit C shim (K3-S6's machinery, rung C), the shim's parameters the call's
+   fixed ones and, for each such value, a pointer to its bytes (`*const u128`, `*const CplxLd`, ...), the shim copying them
+   into a `long double` (x87's 10 bytes of the u128, memcpy: exact) and calling the function, e.g.
+   `int c2r_shim_3(const char *f, const unsigned char *x) { long double v; memcpy(&v, x, 10); return printf(f, v); }`.
+   Its cost: a shim a call site's signature (the census's programs: test/core/kernel/cgo-ops-builtins.c, 19 calls with `%La`
+   in five functions and main, and mir/lacc/long-double-load.c, 6 with `%Lf` in three functions; none in te10, the mirror or
+   torture-execute's `%L` calls), each linked beside the Rust as K3-S6's are (ci builds them at check time, the oracle tier's
+   gcc beside rustc), so the C share of those programs grows by a function per call site's signature (crops-score's
+   independence counts it), and the Rust of those programs is no longer Rust alone; a complex value needs the same per part
+   type. Alternatives: (g) musl's fmt_fp for long double ported into c2r_rt over the f80 bits (printf's `%L` conversions in
+   Rust: no C, but a port of some 300 lines covering printf alone, every other C function's `...` still refused); (h) left
+   refused, the two sample programs refused c2r-wide by name. *Recommended: (f)* when those programs are wanted translated,
+   since it carries any C variadic function and its exactness is the shim's memcpy; until then (h), as built.
+7. **Two type errors the base's mirror showed** (not decisions: bugs of c2r's print that rust-front's types judge, queue 875,
+   finds since; ieee/inf-2, loop-2f and loop-2g were equal at 818 and are `c2r-types` at fe9457190, the mirror 93 of 100):
+   `__builtin_inf ()` and `__builtin_huge_val ()` printed as f32 (any builtin's name ending in f taken for float's), E0308
+   beside an f64; and a negative integer constant converted to a pointer printed bare, `-1 as usize`, which the cast types as
+   a usize literal, E0600. Cured: only `__builtin_nanf`, `__builtin_inff` and `__builtin_huge_valf` are float, and such a
+   constant carries its type's suffix (`-1i32 as usize`). Fixtures c2r-builtin-inf.c and c2r-int-ptr-neg.c (`c2r-types` at
+   fe9457190), controls `inf-f32` and `ptr-neg-lit`, each refused by the types judge.
+8. **Left for round 16**, each refusal naming its construct:
+   - *c2r-vla:* a VLA parameter or a pointer to a VLA (pr22061-1, -3, -4: the stride a length evaluated at the function's
+     entry; cstruct's place.param keeps the length only in the declarator's tag, so cstruct must raise it as place.local's
+     regions first, a change of its own commit whose judges are cstruct's (the lowered node programs byte for byte), cgo's
+     (cgo-sample's packages byte for byte) and c2r's (every print), not made this round); a typedef's VLA (its length
+     evaluated at the typedef: type.typedef's region, cstruct's likewise); a VLA member of a structure (20020412-1).
+   - *c2r-va:* a va_list in a structure, a static or the heap (stdarg-1, va-arg-13, -14, -21, va-arg-trap-1): 818-D4's (a),
+     the VaList's bytes kept in the object, needs VaList's layout pinned.
+   - *c2r-wide:* `_Float128`. ci's checker types it and ci runs it (crt's q128, binary128), so what is missing is c2r_rt's:
+     a binary128 port of qAddSub, qMul and qDiv (a 113-bit significand, a 226-bit product), not built: no program of te10,
+     the mirror or c2r-sample holds one but the refusal fixture.
+   - 864-D6's shim, as the user rules.
+   - *not yet:* te10's bitfld-5, the one program of the census not yet translated outside c2r-sample (not among the task's
+     three): `s.b - 8` of a 40-bit `unsigned long long` field is gcc's N-bit arithmetic (it wraps at 40 bits; ci's builder
+     types the operand `_BitInt(40)`, build.ae's promoted), which c2r reads under CR4b's rule (cgo's nbit-uses!) and leaves
+     not yet. Printing it needs each N-bit operation's result masked to its width; a round's item of its own.
