@@ -3424,7 +3424,9 @@ K3-BRIEF §3, each calling many of the unit's functions), and ci ran no `asm got
 2. **865-D2, the operands by address, each a name.** An operand is outlined when its expression is a name of an object:
    one declaration of the name in the function before the statement (c2r reads the name, not the checker's resolution, which
    cstruct does not keep for an asm's operands: two declarations of the name in the function, or a local's and a file-scope
-   object's, are not yet), its type the one its declaration writes (the shim's parameter `T *`). An expression (`v * g`,
+   object's, are not yet), its type the one its declaration writes (the shim's parameter `T *`; one declared by typeof, the
+   kernel's percpu locals' `typeof(var) pfo_val__`, is not yet: the shim may not declare what it names; c2r-asm-refusals.c's
+   typed, pinned). An expression (`v * g`,
    `p->counter`, `*addr`) is not outlined: the function stays refused `c2r-asm`, its reason naming both (`asm, no C shim: ...;
    not outlined: the asm operand (* v g) not a name`). Options: (a) this; (b) an lvalue expression's address and an input's
    value computed by the Rust (cstruct holds an asm statement as data, its operands unraised: they would need raising first);
@@ -3462,7 +3464,8 @@ K3-BRIEF §3, each calling many of the unit's functions), and ci ran no `asm got
    c2r_obj_U_NAME __attribute__((alias("NAME")));` (U the unit's, as the wrappers'), an external symbol for the internal
    object (gcc takes an alias of a static object in its unit: gcc.c-torture/execute/alias-3.c, which ci runs equal, its
    linker's `(alias ...)`). The Rust prints no static for it and names it by the alias, a `static mut` of its extern block,
-   so the shim's asm, its C and the Rust's functions share one object (place-of; shim-text's OWN). An object whose
+   so the shim's asm, its C and the Rust's functions share one object (place-of; shim-text's OWN); its attributes are the
+   C's as written, so the attributes judge writes no fact for it. An object whose
    initializer names a function or an object (the Rust's, internal: no C symbol) stays refused, the reason naming it (`it
    names the file-scope object X, whose initializer names Y`). Options: (a) this; (b) the Rust owns it under
    `export_name = "c2r_obj_U_NAME"` and the shim declares it with an asm label `extern T NAME __asm__("c2r_obj_U_NAME")`

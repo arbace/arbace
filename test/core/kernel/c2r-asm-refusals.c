@@ -4,9 +4,11 @@
    named (names_obj), variadic (vararg), an aggregate parameter by value (by_value: the route's extern ABI); main holding one.
    Since queue 865 (§15.18) such a function keeps its Rust and its asm statement alone is outlined into the shim when each
    operand is a name: calls_plain, taken, names_fn, vararg and main; names_obj's object g, internal, is the shim's (865-D5),
-   so the shim holds names_obj whole; by_value's operand is an expression, so it stays refused, both reasons named.
+   so the shim holds names_obj whole; by_value's operand is an expression, so it stays refused, both reasons named; typed's
+   operand is declared by typeof (the kernel's percpu locals), whose type the shim may not declare: refused, not yet.
    Expected: refused c2r-asm.
    c2r-expect: by_value c2r-asm asm, no C shim: a parameter of an aggregate type by value (the route's extern ABI, 817's M6); not outlined: the asm operand (+ (* (.-x p) (.-x p)) (* (.-y p) (.-y p))) not a name
+   c2r-expect: typed c2r-asm the asm operand r declared by typeof: not yet outlined
    Arbace's own, EPL-1.0. */
 #include <stdarg.h>
 #include <stdio.h>
@@ -56,12 +58,18 @@ static double by_value(struct pt p) {
   return r;
 }
 
+static double typed(double v) {
+  __typeof__(g) r;
+  __asm__("fsqrt" : "=t"(r) : "0"(v));
+  return plain(r);
+}
+
 int main(void) {
   double (*fp)(double) = taken;
   struct pt p = { 3.0, 4.0 };
   double q = 81.0, r;
   __asm__("fsqrt" : "=t"(r) : "0"(q));
-  printf("%.3f %.3f %.3f %.3f %.3f %.3f %.3f\n", calls_plain(16.0), fp(9.0), names_fn(4.0), names_obj(8.0), vararg(1, 25.0),
-         by_value(p), r);
+  printf("%.3f %.3f %.3f %.3f %.3f %.3f %.3f %.3f\n", calls_plain(16.0), fp(9.0), names_fn(4.0), names_obj(8.0), vararg(1, 25.0),
+         by_value(p), r, typed(36.0));
   return 0;
 }
