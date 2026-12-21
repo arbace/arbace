@@ -1863,8 +1863,10 @@
   part that is none, `side () + 1.0i`'s real part); nil when neither part is a constant. A complex result's :cv: its :v stays
   nil (the readers of :v take a real value). The builder's cfold reads :cv: a complex condition is true when either part is a
   constant not 0, whatever the other (6.3.1.2; c_common_truthvalue_conversion's `re != 0 || im != 0`, fold's `x || 1`), false
-  when both are 0, else not folded. Every other reader takes both parts or none (`full-cv`). No feature is noted (feat!):
-  nothing but cfold and __builtin_constant_p read these values."
+  when both are 0, else not folded; a part read from an object is none (ident-expr gives an object no value but a constexpr
+  one's), so that cfold judges the condition part by part (item 368, data/885s v24). A conversion to a complex type and
+  __builtin_complex keep the parts one by one, and `__real__` and `__imag__` read one (item 368's round, data/885s v25 to v27);
+  __builtin_constant_p takes both parts or none (`full-cv`). No feature is noted (feat!) here."
   [re im pt]
   (binding [*cx* (dissoc *cx* :feats)]
     (let [ps (mapv (fn [r] (when (some? (:v r)) (let [[v ld] (conv-res r pt)] (when (some? v) {:t pt :v v :ld ld})))) [re im])]
@@ -1872,7 +1874,8 @@
 
 (defn- complex-cv
   "Item 327 (decision 86: gcc 15.2's answers data/885f2, m1 to m6): a complex constant's parts, both (`complex-pcv`), nil when
-  either part is no constant: an imaginary constant's, __builtin_complex's of two constants, a conversion's to a complex type."
+  either part is no constant: an imaginary constant's, a real constant's converted to a complex type (since item 368's round a
+  complex one's conversion and __builtin_complex keep the parts one by one, `complex-pcv`)."
   [re im pt]
   (let [ps (complex-pcv re im pt)] (when (and ps (every? some? ps)) ps)))
 
@@ -2673,9 +2676,11 @@
                                 (when (= :vector (:k a))
                                   (res {:k :vector :of (:of a) :n (* (size-of (:of a)) (- (count ras) 2))})))
     "__builtin_complex" (when (= 2 (count ras))
-                          ;; item 333 (gcc 15.2's answer data/885c q03, 43): of two constants, a constant (its :cv, cfold's)
+                          ;; item 333 (gcc 15.2's answer data/885c q03, 43): of two constants, a constant (its :cv, cfold's);
+                          ;; item 368's round (decision 86, gcc 15.2's answer data/885s v26, 26): part by part (complex-pcv),
+                          ;; an argument that is no constant (`(double) side ()`) a part with none
                           (with-cv (res {:k :complex :of (unq (:t (first ras)))} :parts (vec ras))
-                                   (complex-cv (first ras) (second ras) (unq (:t (first ras))))))
+                                   (complex-pcv (first ras) (second ras) (unq (:t (first ras))))))
     ("__builtin_inf" "__builtin_huge_val") (res t-double :v Double/POSITIVE_INFINITY)
     ("__builtin_inff" "__builtin_huge_valf") (res t-float :v Double/POSITIVE_INFINITY)
     ("__builtin_infl" "__builtin_huge_vall") (res {:k :ldouble} :v Double/POSITIVE_INFINITY)
@@ -3500,11 +3505,13 @@
                    ;; CS235 (a): a long double keeps its exact value through a cast to long double (a double's or an integer's is exact);
                    ;; review 110's finding 2: through a cast to any wide kind, rounded to its format ((long double)0.1F128 is 0.1L);
                    ;; queue 836: a cast from one with an exact value converts that value, rounded once (`conv-res`)
-                   ;; item 327: to a complex type, a constant's parts (complex-cv), a real one's imaginary part 0
+                   ;; item 327: to a complex type, a constant's parts (complex-cv), a real one's imaginary part 0; item 368's
+                   ;; round (decision 86, gcc 15.2's answer data/885s v25, 25): a complex one's part by part (complex-pcv), a
+                   ;; part const_binop declined none, the other converted
                    (let [[v ld] (conv-res r t)
                          ut (unq t)
                          cv (when (= :complex (:k ut))
-                              (cond (:cv r) (complex-cv (first (:cv r)) (second (:cv r)) (:of ut))
+                              (cond (:cv r) (complex-pcv (first (:cv r)) (second (:cv r)) (:of ut))
                                     (and (some? (:v r)) (not= :complex (:k (unq (:t r))))) (complex-cv r (lit-type 0) (:of ut))))]
                      (emit! (with-cv (res ut :v v :vla-expr (:vla-expr r) :ld ld :nfp (or (:nfp r) (float-type? (unq (:t r))))) cv))))
             sizeof (let [r (unevaluated (comp var-size? :t) (ex (first args)))]
@@ -3602,7 +3609,15 @@
             bit-cast (let [[tf e] args t (parse-type tf)] (ex e) (emit! (res t)))
             convertvector (let [[v tf] args] (ex v) (res (parse-type tf)))
             label-addr (emit! (res (ptr t-void) :addr true))
-            (real imag) (let [r (ex (first args)) t (unq (:t r))] (emit! (res (if (complex-type? t) (:of t) t))))
+            ;; item 368's round (decision 86, gcc 15.2's answer data/885s v27, 27): of a complex constant, its part as fold's
+            ;; REALPART_EXPR and IMAGPART_EXPR of a COMPLEX_EXPR take it (`__imag__ ((1e308 + 1.0i) * 10.0)` 10.0), a part
+            ;; const_binop declined (v14's real part) or read from an object none; of a real operand none, as before (gcc's answer
+            ;; owed, data/885t v34)
+            (real imag) (let [r (ex (first args)) t (unq (:t r))
+                              p (when (complex-type? t) (nth (:cv r) (if (= 'real h) 0 1) nil))]
+                          (emit! (if p
+                                   (res (:of t) :v (:v p) :ld (:ld p))
+                                   (res (if (complex-type? t) (:of t) t)))))
             c/call (let [[f2 & as] args] (emit! (call f2 as f)))
             c/expr (ex (first args))
             init (do (check-init f) (res t-invalid))

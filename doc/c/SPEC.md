@@ -1009,12 +1009,23 @@ nineteen programs run, and queue 885's beside them; `c.judge-test/link-884-run`)
   1.0i) return 18 + calls;`: gcc 19, ci 19, the call made: cleaf keeps the condition), false when both parts are 0, and folds
   nothing otherwise, a 0 part beside one with no value too (v13's `(1e308 + 0.0i) * 10.0`, v15, v16: gcc's link refuses
   `nowhere`). v11's `(1e308 + 1.0i) * 10.0` folds by its imaginary part, 10.0 (1). `__builtin_constant_p` of a complex constant
-  is 1 when both parts are constants (item 362, `full-cv`: v20's `2.0 * 1.0i`, 20), 0 when a part has no value (v17, 27). Every
-  other reader of the parts takes both or none: a conversion to a complex type, `__builtin_complex`, a product or quotient of two
-  complex operands (do_mpc_ckconv, v19). The VM's probes 885s ask main's gcc about the shapes its answers do not settle: v21 to
-  v23 and v28, which ci folds by the rule (unary `-` and `~` of `(1e308 + 1.0i) * 10.0`, and a second operation on it), and v24
-  to v27, which ci leaves unfolded: a complex condition that reads an object (`d + 1.0i`: cfold's const-free? takes the whole
-  condition), a conversion, `__builtin_complex (side (), 1.0)` and `__imag__` of a complex value with a part declined. `__builtin_nan ("")`,
+  is 1 when both parts are constants (item 362, `full-cv`: v20's `2.0 * 1.0i`, 20), 0 when a part has no value (v17, 27). gcc
+  15.2's answers data/885s settle the rest of the round's shapes: unary `-` and `~` of `(1e308 + 1.0i) * 10.0` and a second
+  operation on it fold by the rule (v21 to v23, v28, as ci's), and so does every reader of the parts below (**item 368** and
+  item 359's part, v24 to v27; 884-run's rows; ci kept `nowhere` on the four at b05e57fc0). The condition is judged part by
+  part, not by the whole condition's const-free?: the checker gives a part read from an object no value (an object has none
+  but a `constexpr` one's, which gcc folds too, s05), so that `double d = 2.0; if (d + 1.0i)` is `[nil 1.0]` and the imaginary
+  1.0 decides (v24, 24; a volatile object's read is kept, cleaf). A conversion to a complex type keeps a complex operand's
+  parts one by one (v25's `(_Complex float) ((1e308 + 1.0i) * 10.0)`, 25), and so does `__builtin_complex` (v26's
+  `__builtin_complex ((double) side (), 1.0)`, 26, the call made); `__real__` and `__imag__` of a complex constant read its
+  part, a value when the part is a constant (v27's `__imag__ ((1e308 + 1.0i) * 10.0) > 0.0`, 27; v14's `__real__` of it
+  none). A product or quotient of two complex operands still folds both parts or none (do_mpc_ckconv, v19). Built on these
+  rules and not yet answered (the VM's probes 885t, v29 to v42): a `static const` object's part is no constant either (v30's
+  `cd + 1.0i` folds, v29's `cd + 0.0i` does not), a volatile object's (v32), `__builtin_complex (d, 1.0)` (v33), a
+  conversion of `side () + 1.0i` (v41), `__real__ (2.0 + 1.0i)` (v36), `__builtin_constant_p` of a part that is a constant
+  (v35: 1) and a `||` of the parts' comparisons (v42) fold; the base's behaviour is kept, unfolded, for `__real__` and
+  `__imag__` of a real operand (v34), `__imag__ (d + 1.0i) > 0.0` (v37: a scalar condition that reads an object, const-free?),
+  a cast of a real object to a complex type (v40: no parts) and `d * 1.0i` (v38: both parts read d). `__builtin_nan ("")`,
   `__builtin_nanf ("")` and `__builtin_nanl ("")` are constants, the quiet NaN the builder builds (fold_builtin_nan folds them at
   -O0; another argument, a payload, is left to run time), and a NaN part is not 0 (real_compare: q01's `(_Complex double)
   __builtin_nan ("")` true). A NaN compares unordered (fold_relational_const): `==` folds 0, `!=` 1, and an ordered
@@ -1977,8 +1988,8 @@ none, and a condition is true when a part is a constant not 0, whatever the othe
 folds by its imaginary part, 10.0 (v11, 1), and `(1e308 + 0.0i) * 10.0`, `(1e308 + 0.0i) + (1e308 + 0.0i)` and `(1.0 + 1.0i)
 / 0.0` fold nothing (v13, v15, v16: gcc's link refuses `nowhere`). The 885q fix-up, which folded a complex part's overflow
 (`*cx-part*`), is undone. A product or quotient of two complex operands (`mpc-part`, `mpc-quot-part`: do_mpc_ckconv) folds both
-parts or none (v19); a conversion to a complex type converts a part's overflow (`complex-cv`, `conv-res`) as a real one's.
-884-run's v11 and v13 to v20.
+parts or none (v19); a conversion to a complex type converts each part as a real one (`complex-pcv`, `conv-res`: an overflow
+too), a declined part staying none (item 368's round, data/885s v25, 25). 884-run's v11, v13 to v20 and v24 to v27.
 
 **Constant expressions of the wide types fold in their own format** (queue 836, after-tag 58 and its addendum). gcc folds a
 `long double` constant expression in x87's format (real.cc at XFmode, at -O0 as at -O2); ci's checker folded it through a

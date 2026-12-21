@@ -114,6 +114,13 @@ command with each row's `-std`):
     at b05e57fc0 (never under `!`).
   - n31, `if (__builtin_expect (__builtin_nan ("") < 1.0, 0)) return nowhere (); return 131;`: through `__builtin_expect`'s
     first operand, 131 with both; ci gave 131 at ae7fabb55 and kept `nowhere` at b05e57fc0 (the 885s round's reading).
+- v24 to v27, data/885s too, item 368 and item 351's complex round (decision 86): gcc judges a complex condition part by part
+  whatever reads its parts, and clang's link refuses `nowhere` on v24 to v26.
+  - v24, `double d = 2.0; ... if (d + 1.0i) return 24;`: the real part `d + 0.0` is read from an object, no constant, and the
+    imaginary 1.0 decides; ci kept `nowhere` at b05e57fc0, its cfold judging the whole condition (const-free?).
+  - v25, `(_Complex float) ((1e308 + 1.0i) * 10.0)`: a conversion keeps the parts one by one, the imaginary 10.0f decides.
+  - v26, `__builtin_complex ((double) side (), 1.0)`: the imaginary 1.0 decides, and side () is called.
+  - v27, `__imag__ ((1e308 + 1.0i) * 10.0) > 0.0`: `__imag__` reads the imaginary part, 10.0 (27 with both).
 
 `answers.tsv`: each program, its `-std` (and its other options), gcc's answer, clang's, ci's, and a note: `status N` (the exit
 status), `link NAMES` (the link refuses the names; gcc's and clang's columns hold the first undefined reference their link
@@ -121,7 +128,7 @@ printed, the command's grep -m1), `error` (the compiler's error; ci's checker re
 never followed: it differs from gcc's on twelve of 884's nineteen, on five of queue 885's twenty, on one of queue 891's
 four, on one of item 318's seven, on one of data/885f2's thirteen (w3, `error`), on five of data/885c's six (q06, q01 to q04),
 on two of data/885p's four (x2, c08), on two of data/885q's three (n22, v11), on five of data/885r's twelve (v14, v17,
-v18, n24, n25) and on one of data/885s's four (n28) (doc/c/SPEC.md §7.8).
+v18, n24, n25) and on four of data/885s's eight (n28, v24, v25, v26) (doc/c/SPEC.md §7.8).
 
 `c.judge-test/link-884-run` (bin/ci judge-test) reads each, links it with musl under its id (arbace.c.runtime/check-unresolved),
 runs it on cirun, and requires ci's column, and gcc's on every row gcc answered.
