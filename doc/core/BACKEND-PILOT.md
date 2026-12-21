@@ -2750,4 +2750,17 @@ within the area (CR12-P42 (c)).
 **The stress over every fixture** (by hand, 22:21 to 22:23): the default runs of the 21 fixtures natively with
 `--native-stack-move on`. With the fix, all 21 are as the evaluator. With `--native-wlheap off`, native-wlstack alone differs.
 
+**The proof** ran once at 2f54db097, on arm64 on 2026-12-21, under the big-job lock, with times in UTC. The tree was clean.
+
+| check | at | result |
+|---|---|---|
+| `native-sample --isa arm64` | 22:25:01 to 22:30:03 | 167 judged, 0 failed: §23.6's 158, native-wlstack's 4 probe rows, 4 `wlstack-moved` rows and `control wlheap-off`. `probe poll` and `leak native-wframes` passed at their first sample. |
+| `native-sample --decode-only`, arm64 and amd64 | 22:30:03 to 22:34:58 | 49 and 54 judged, 0 failed |
+| check, enc, flat-sample, flat-compile-sample, c-sample, cstruct-sample | 22:34:58 to 22:35:31 | 0 failed. check has 27 samples and enc 79 checks, native-wlstack.core among them. |
+| `native --only LIST8` | 22:35:31 to 22:37:34 | 8 programs as the evaluator, 0 differ |
+
+No namespace under arbace/ changed, so c2j's check had nothing to compile. The changed Go (go/arbace/coreflat,
+tools/flatrun) is built by bin/lib/core/flat-build, with the pinned toolchain, for every flatrun check above. It is not part of
+Arbace's executable.
+
 The other kinds left after §23 are in §23.3; the first entries are CR12-P44.
