@@ -1161,11 +1161,15 @@ nineteen programs run, and queue 885's beside them; `c.judge-test/link-884-run`)
   data/885w v98 to v101; asm-names' rows): a value marked `:eff` is no constant in a constant context: a case label is
   "case label does not reduce to an integer constant" (c-common.cc's check_case_value: no INTEGER_CST; `case __imag__ n ():`,
   v98, the builder failed at an earlier base; `case __imag__ (n () + 1i):`, v101), and so is a label with no value (round A's
-  x1 and x2, `case __builtin_isless (d, 2.0):` and `case __builtin_isnan (d):` of an object d, by gcc's source, its answer
-  owed: the builder threw a NullPointerException), and a static or file-scope object's initializer is "initializer element
-  is not constant" (digest_init; `static double x = __imag__ vd;`, v99, and `__imag__ (vd + 1.0i)`, v100). A
-  brace-enclosed initializer's element and a compound literal's keep the base's reading, and an initializer with no value
-  (`static int x = g ();`) is still evaluated at run time (a finding, recorded). `__builtin_constant_p ((double) __imag__ (vd + 1.0i))` is still 1: a conversion does not carry `:eff` (a finding,
+  x1 and x2, `case __builtin_isless (d, 2.0):` and `case __builtin_isnan (d):` of an object d, and `case k:`, gcc 15.2's
+  answers data/885b b1 to b3: the builder threw a NullPointerException), and a static or file-scope object's initializer is "initializer element
+  is not constant" (digest_init; `static double x = __imag__ vd;`, v99, and `__imag__ (vd + 1.0i)`, v100). So is a
+  block-scope static object's initializer with no value that calls a function the unit defines (`static int x = g ();`, b4) or
+  reads an object neither an array, constexpr nor const (`static int x = v;`, b5; `static-init-reads?`; c-fold.cc's
+  decl_constant_value_1 gives a const object's constant initializer), through casts, operators, `?:`, commas and members, not
+  under `&`, sizeof, alignof, typeof or _Generic (gcc 15.2's answers data/885b). A brace-enclosed initializer's element, a
+  compound literal's, a file-scope object's of that kind and another shape (another call, a subscript, a dereference) keep the
+  base's reading, evaluated at run time. `__builtin_constant_p ((double) __imag__ (vd + 1.0i))` is still 1: a conversion does not carry `:eff` (a finding,
   recorded). **Item 383** (decision 86, gcc 15.2's answers data/885w; link-884-run's rows): `__imag__` of a real
   operand is 0 of other shapes too (`omit-shape?`: a dereference, of a volatile too, a subscript, `->`, an assignment, a comma:
   v89 to v93 and v97, 6 to 15), `operand-effects` telling a dereference's, a subscript's or `->`'s effect by its operands and

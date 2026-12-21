@@ -3644,6 +3644,36 @@
   (loop [r (ex p) ms (seq ms)]
     (if ms (recur (emit! (member-of r (name (first ms)) true)) (next ms)) r)))
 
+(defn- static-init-reads?
+  "Item 382's kin (decision 86, gcc 15.2's answers data/885b b4 and b5, line 1 each): whether a block-scope static object's
+  scalar initializer x (a form whose result has no value) evaluates something no constant expression may: a call of a
+  function the unit has defined (`static int x = g ();`, b4) or the value of an object that is neither an array nor
+  constexpr nor const (c-fold.cc's decl_constant_value_1 gives a const one's constant initializer; `static int x = v;` of a
+  volatile v, b5), through casts, operators, `?:`, commas and members, not under `&`,
+  sizeof, alignof, typeof or _Generic; another shape (another call, a subscript, a dereference...) keeps the base's reading."
+  [x]
+  (letfn [(nm [f] (cond (symbol? f) (name f) (and (seq? f) (= 'c/id (first f))) (second f)))
+          (walk [f]
+            (cond
+              (nm f) (let [e (lookup (nm f))]
+                       (boolean (and e (= :obj (:kind e)) (not (:constexpr (:m e))) (not (#{:array :fn} (:k (unq (:t e)))))
+                                     ;; c-fold.cc's decl_constant_value_1 (in_init): a const object neither volatile nor a
+                                     ;; parameter gives its constant initializer
+                                     (not (and (contains? (quals (:t e)) :const) (not (contains? (quals (:t e)) :volatile)))))))
+              (not (seq? f)) false
+              :else (let [h (first f)]
+                      (cond
+                        (not (symbol? h)) false
+                        (= 'conv h) (walk (nth f 2 nil))
+                        ('#{+ - * / % << >> bit-and bit-or bit-xor bit-not not and or == != < <= > >= ? comma real imag} h)
+                        (boolean (some walk (rest f)))
+                        (str/starts-with? (name h) ".-") (walk (second f))
+                        (nil? (namespace h)) (let [e (lookup (name h))]
+                                               (boolean (and e (= :fn (:kind e))
+                                                             (some-> ^HashSet (cx :fn-defined) (.contains (name h))))))
+                        :else false))))]
+    (walk x)))
+
 (defn- operand-effects
   "Item 378's round (decision 86, gcc 15.2's answers data/885v: v54 54, v56 56, v58 68): whether evaluating x, the operand form
   of `__real__` or `__imag__` (r its result), has a side effect gcc keeps (TREE_SIDE_EFFECTS), as far as the form shows it:
@@ -4556,6 +4586,13 @@
                 ;; whose value hides a side effect (:eff, `__imag__ vd` of a volatile vd: build_unary_op's omit_one_operand keeps
                 ;; a COMPOUND_EXPR) is no constant (c-typeck.cc's digest_init under require_constant: !TREE_CONSTANT)
                 _ (when (and r (:eff r) (or (file-scope?) (:static m)) (not (:constexpr m)))
+                    (binding [*line* (or (and (seq? init) (:line (meta init))) (:c/init-line (meta f)) *line*)]
+                      (err! "initializer element is not constant")))
+                ;; item 382's kin (decision 86, gcc 15.2's answers data/885b b4, b5): a block-scope static object's initializer
+                ;; that calls a function the unit defines or reads an object's value, with no value, is no constant either
+                ;; (static-init-reads?); ci evaluated it at run time
+                _ (when (and r (not (:eff r)) (nil? (:v r)) (not (file-scope?)) (:static m) (not (:constexpr m))
+                             (static-init-reads? init))
                     (binding [*line* (or (and (seq? init) (:line (meta init))) (:c/init-line (meta f)) *line*)]
                       (err! "initializer element is not constant")))
                 ;; after-tag 271: an automatic object's initializer gives its flexible array member no element (gcc 15.2, main's

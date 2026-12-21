@@ -90,8 +90,11 @@ Items 382 and 392: data/885w/run's v98 to v101, byte for byte, with main's gcc 1
 static's initializer of the kind (`static double x = __imag__ vd;` of a volatile vd, v99; `__imag__ (vd + 1.0i)`, v100) is
 "initializer element is not constant". ci took all four (17 to 20) until then. x1 and x2 are the VM's own (item 359's round
 A's probes, `case __builtin_isless (d, 2.0):` and `case __builtin_isnan (d):` of a file-scope double d), whose build threw a
-NullPointerException; c-common.cc's check_case_value gives them the same error by gcc's source, and their gcc column waits for
-main's answer (the VM's .tmp/for-main/885b).
+NullPointerException; c-common.cc's check_case_value gives them the same error, main's gcc 15.2 answers data/885b chk/'s b1 and
+b2 (2026-12-21 22:33 UTC, line 1 each; the same programs byte for byte), as it does b3, `case k:` of a file-scope int (byte for
+byte). b4 and b5, data/885b chk/'s too: a block-scope static's initializer that calls a function the unit defines (`static int x
+= g ();`) or reads an object (`static int x = v;`, a volatile v) is "initializer element is not constant" (line 1 each), where
+ci evaluated it at run time until then.
 
 Item 384: data/885w/chk's k61 to k69, byte for byte, with main's gcc 15.2 answers (data/885w/answers-amd64.txt, 2026-12-21
 20:00 UTC, the chk command with each error's line). A block's `int x (void);` with no storage class against the file's `int x;`
