@@ -1089,8 +1089,19 @@ nineteen programs run, and queue 885's beside them; `c.judge-test/link-884-run`)
   the read kept (v47, 47): const-free? takes the part of a complex operand whatever the other part's effect, cleaf keeps the
   condition live, and the builder builds a form that takes a part of an operand with a side effect rather than the checker's
   constant (`part-effects?`). Until this round it built the constant and dropped the call of `if (__imag__ (side () + 1.0i) >
-  0.0) return 40 + calls;` (884-run's v49b, the VM's own: 40 at fc5d2c58c, 41). Built on these and not yet answered (the VM's
-  probes 885v): `__real__ 0` and `__imag__ n` of an int object fold (v52, v53), `__builtin_constant_p (__imag__ d)` is 1
+  0.0) return 40 + calls;` (884-run's v49b, the VM's own: 40 at fc5d2c58c, 41; gcc's 41, data/885v). **Item 377's round**
+  (decision 86; 884-run's v63, gcc's 43, and v64 to v71, the VM's own): a builtin's call the checker folds over an operand with
+  a side effect makes the effect, as gcc's gimplification makes it before it folds the call of the operand's constant.
+  `part-effects?` looks through the operands such a call evaluates (`folded-operands`): of `__builtin_isnanf`, `isnanl`,
+  `isinff`, `isinfl`, `finite`, `finitef` and `finitel`, of `__builtin_assoc_barrier`, the first operand of `__builtin_expect`
+  (gcc's fold_builtin_expect of a constant first operand drops the second, as ci's builder does), every operand of the bit
+  builtins (`__builtin_popcountg` and the rest of `bitg-builtins`) and of `__builtin_add_overflow_p` and its kin
+  (omit_one_operand keeps the third), and the operand `__builtin_choose_expr` chooses, which the builder now builds itself
+  (it was refused as an unimplemented builtin where the checker gave the operand no value). `__builtin_constant_p`,
+  `__builtin_classify_type`, `__builtin_object_size` and `__atomic_always_lock_free` evaluate no operand, as gcc's. Built on
+  these and not yet answered (the VM's probes 885w): `if (__builtin_isnanf (__imag__ (side () + 2.5i)))` still folds and now
+  calls side () (41; 40 before), and `__builtin_choose_expr (1, side (), 0.0)` is built (43; refused before). Built on the
+  omit round and not yet answered (the VM's probes 885v): `__real__ 0` and `__imag__ n` of an int object fold (v52, v53), `__builtin_constant_p (__imag__ d)` is 1
   (v55), and `case __imag__ n:` is 0 (v60: ci's checker took it at fc5d2c58c and the builder failed); the base's behaviour is
   kept for `__imag__` of a call's real value or of a volatile object (v54, v56: gcc's `(x, 0)` expected to fold),
   `__real__ d` (v61) and a member's `__imag__ s.a` (v62). `__builtin_nan ("")`,
@@ -1212,7 +1223,10 @@ nineteen programs run, and queue 885's beside them; `c.judge-test/link-884-run`)
   `-fno-builtin`): a call of `roundeven` of a constant, a function of that name and type the unit declares with external
   linkage, is folded alike (queue 885, gcc's answer r12: 2; at c17 gcc's link refuses `roundeven`, as ci's), and so is one the
   unit defines, before the call or after it (gcc's 2; clang's 12, its definition called): roundeven as gcc, the user's decision
-  98 (2026-12-21), §7.9.
+  98 (2026-12-21), §7.9. **Item 377** (decision 86, gcc 15.2's answer data/885v v63, 43; 884-run's row): an argument with a side
+  effect whose value the checker gives is built for its effect before the folded constant, as gcc gimplifies the argument
+  (`__imag__ (side () + 2.5i)`: side () called, then the call of 2.5 folded to 2.0, gimplify_call_expr's fold_call_expr);
+  `roundeven-fold` built the constant alone and dropped the call until this round (42).
 
 These are gcc's answers now, no longer open: queue 884's shapes beside each rule (data/884, the main host's runs of 2026-12-21:
 dead/ y01 to y19 at -std=gnu23 and -std=c23, run/ r01 to r19) are in the tables, and ci gives gcc's answer on every one (queue
