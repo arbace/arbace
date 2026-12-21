@@ -556,7 +556,8 @@ and that the keys move. As built:
   the pack and is the same with and without ci's outputs; with ci's stood in at a key of the test's own (`REPR_HASKELL_HSC_KEY`,
   honored only with `REPR_HASKELL_TARGET_STORE`), hpc's read takes Trace/Hpc/Reflect.hs from them in place; without them it is
   refused by name; `REPR_HASKELL_HSC=yes` and `target compare` refused by name. 12 checks, about 20 s.
-- **Built on the VM's recommendation, for the user's ruling** (the ruling settled the reading and the keys, not these): (1) a
+- **Ruled by the user, as built** (2026-12-21, choices 1-4 confirmed; the earlier ruling, decision 94 (b), settled the reading
+  and the keys): (1) a
   read whose outputs are not made makes them first by default; refusing by name is asked for (`REPR_HASKELL_HSC=made`): the gate's
   steps then need no `target hsc` of their own, and a checkout's first read of a package pays ci's run; (2) the outputs' own key holds
   ci's identity, so a change to ci makes them again at the next read (the planner reruns those steps anyway); (3) a step whose
