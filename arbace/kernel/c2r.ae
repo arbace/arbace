@@ -4023,6 +4023,46 @@
                         (not-any? #(= "core.query" (oname %)) ps))]
          (:name e))))
 
+(defn- c-names
+  "(Item 340, SPEC §15.18 item 13) The names a C expression form (repr/c's) writes: a symbol, `(c/id N)`; a member's, a
+  label's and a type's not, a typeof's operand in a type yes."
+  [x]
+  (letfn [(ty [t] (for [y (tree-seq coll? seq t)
+                        :when (and (seq? y) (#{'typeof '__typeof__ '__typeof 'typeof_unqual '__typeof_unqual__} (first y)))
+                        z (ex (second y))]
+                    z))
+          (ex [x] (cond (symbol? x) [(name x)]
+                        (vector? x) (mapcat ex x)
+                        (seq? x) (let [h (first x)]
+                                   (cond (= 'c/id h) [(str (second x))]
+                                         (#{'sizeof-type 'alignof-type} h) (ty (second x))
+                                         (#{'conv 'compound-lit 'bit-cast} h) (concat (ty (second x)) (mapcat ex (drop 2 x)))
+                                         (= 'va-arg h) (concat (ex (second x)) (ty (nth x 2 nil)))
+                                         (= '-> h) (ex (second x))
+                                         (#{'label-addr 'offsetof 'types-compatible?} h) []
+                                         (and (symbol? h) (str/starts-with? (name h) ".-")) (ex (second x))
+                                         :else (mapcat ex x)))
+                        :else []))]
+    (set (ex x))))
+
+(defn- held-refs
+  "(Item 340, SPEC §15.18 item 13) The file-scope objects and the functions a function's text names, as the C shim prints
+  a function it holds whole: obj-refs's and those under an unevaluated operand too (sizeof's, alignof's: printed as
+  written), and the names its asm statements' operands write (any asm statement of its tree, a barrier's too: ci's
+  lowering of an asm goto's jump or empty template, of a barrier, of an empty template's untied input references none,
+  so no place.ref holds them), each of the unit's file-scope objects OBJS (defined or declared) or functions FNS.
+  {:objs #{name} :fns #{name}}."
+  [op objs fns]
+  (let [an (set (for [[o] (#'census/walk op) :when (= "mach.asm" (oname o))
+                      :let [m (second (asm-parts o))] x (concat (:outputs m) (:inputs m)) n (c-names (operand-expr x))]
+                  n))]
+    {:objs (into (set (for [[o] (#'census/walk op) :let [e (entry-of o)]
+                            :when (and (= "place.ref" (oname o)) (= :obj (:kind e))
+                                       (or (and (empty? (operands o)) (:file-scope e)) (extern-obj? e)))]
+                        (:name e)))
+                 (filter objs an))
+     :fns (set (filter fns an))}))
+
 (defn- reachable
   "The functions main reaches by direct calls (the census's callees), by address, and through the file-scope objects they
   name, an object's initializer naming functions and objects (a command table's: 777's M3), in the unit's order."
@@ -4826,6 +4866,16 @@
         fns (reachable fns facts tus (when (or shape (seq used-vars))
                                        (vec (concat [[:f "main"]] (map #(vector :f %) (sort ext-fns)) (map #(vector :v %) (sort (into ext-vars used-vars)))))))
         defined (set (map :name all-fns))
+        ;; (item 340, SPEC §15.18 item 13) what the shim's text of a function it holds whole names (held-refs): the unit's
+        ;; file-scope objects (defined or declared) and functions (defined or declared) an asm operand may name
+        fs-objs (set (for [t tus [_ o] (k/all-ops [t]) :when (= "unit.var" (oname o))
+                           :let [n (get-in (attrs o) [:c.sub [1] :name])] :when n]
+                       n))
+        fs-fns (into defined (for [t tus [_ o] (k/all-ops [t]) :when (= "unit.declare" (oname o))
+                                   :let [e (get-in (attrs o) [:c.sub [1]])] :when (and (:name e) (= :fn (:kind e)))]
+                               (:name e)))
+        held-of (into {} (for [f all-fns] [(:id (k/op-opts (:op f))) (delay (held-refs (:op f) fs-objs fs-fns))]))
+        held (fn [f] @(get held-of (:id (k/op-opts (:op f)))))
         ;; K3-S6 (K3-D3 (a)): a function holding an asm statement that runs an instruction is C's, printed by repr/c into a shim
         ;; TU beside the Rust (shim-text) and called through its external wrapper, counted as the C share (rung :C, class c2r-asm),
         ;; never a refusal. Its wrapper c2r_asm_U_NAME, U 8 hex digits of the unit's path's sha-256 (817's review, H1: two units'
@@ -4842,20 +4892,22 @@
         why0 (into {} (for [f fns :let [n (:name f)] :when (cands n)
                             :let [ps (:params (:t f))
                                   agg (some #(#{:struct :union} (:k (ct %))) ps)
-                                  fr (first (sort (fn-refs (:op f))))
+                                  ;; (item 340) an asm operand's function too (held-refs: no place.ref holds it)
+                                  fr (first (sort (into (fn-refs (:op f)) (:fns (held f)))))
                                   ;; (queue 831, main's note on 828's (e): an external object of a TU-shaped unit is the Rust's
                                   ;; no_mangle static since 828, the shim's extern declaration links it by symbol: no refusal)
                                   ;; (queue 865, 865-D5: an object the unit defines and the Rust does not own by symbol
                                   ;; is the shim's, through an alias, when its initializer names no function and no object;
                                   ;; one the unit only declares is the shim's extern declaration, linked by symbol)
                                   ;; (865's fix round, F4) nor a thread-local object or a register variable (own-bar)
-                                  orr (first (sort (for [o (obj-refs (:op f))
+                                  ;; (item 340) the objects its text names, an asm operand's too (held-refs)
+                                  orr (first (sort (for [o (:objs (held f))
                                                          :when (and (contains? vars o) (not (and shape (contains? ext-vars o)))
                                                                     (or (own-init-refs (get vars o)) (own-bar (get vars o))))]
                                                      o)))
                                   ;; (queue 831's fix round, M6: an external object whose GNU attribute the Rust static does
                                   ;; not carry, `aligned` the shim's declaration would promise and the definition not give)
-                                  oat (first (sort (for [o (obj-refs (:op f)) :when (and shape (contains? ext-vars o))
+                                  oat (first (sort (for [o (:objs (held f)) :when (and shape (contains? ext-vars o))
                                                          a (keys (get gattrs o)) :when (not (#{"section" "used"} a))]
                                                      [o a])))
                                   w (cond (= "main" n) "main holds it"
@@ -4915,7 +4967,8 @@
         ;; queue 865 (865-D5, SPEC §15.18): the objects the unit defines that a shimmed function names and the Rust does not own
         ;; by symbol (an internal one; any of a hosted program's): the shim's, as written, the Rust naming each by its alias
         ;; c2r_obj_U_NAME (shim-text); C2R_FAULT shim-static-dup: the Rust's own static besides (the static duplicated)
-        shim-own (into (sorted-map) (for [f all-fns :when (contains? shims (:name f)) o (obj-refs (:op f))
+        ;; (item 340: the objects its text names, held-refs, an asm operand's too)
+        shim-own (into (sorted-map) (for [f all-fns :when (contains? shims (:name f)) o (:objs (held f))
                                           :when (and (contains? vars o) (not (contains? ext-vars o)))]
                                       [o (str "c2r_obj_" u "_" o)]))
         ;; the file-scope objects an outlined statement names: static mut, its address passed (`&raw mut` of a `static` is
@@ -5275,7 +5328,8 @@
          ;; queue 831: the external objects the shimmed functions name, each declared extern in the shim (shim-text)
          ;; (and since queue 865 the objects it names that the unit only declares, each the shim's extern declaration as
          ;; written, linked by symbol to the unit defining it)
-         :shim-objs (set (for [f all-fns :when (contains? shims (:name f)) o (obj-refs (:op f))
+         ;; (item 340: an asm operand's too, held-refs)
+         :shim-objs (set (for [f all-fns :when (contains? shims (:name f)) o (:objs (held f))
                                :when (or (contains? ext-vars o) (not (contains? vars o)))] o))
          ;; queue 865: the objects the shim owns, each with its alias (shim-text)
          :shim-own shim-own

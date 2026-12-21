@@ -3410,10 +3410,11 @@ the task's, and each construct has its fixture, refused at the base and equal to
 ### 15.18 K3-S6's harder shims (queue 865)
 
 865-D1 to D5 are each built on its recommended option and **ruled by the user, 2026-12-21: as built** ("Confirm as built");
-865-D6 and D7 (865's fix round, items 11 and 12) are not ruled. Before 865 a function holding an asm
-statement that runs an instruction went to the C shim whole (§15.12's S6) or stayed refused `c2r-asm` when the shim could not
-hold it: it calls one of the unit's functions the shim does not hold, main holds it, its address is taken, it is variadic, it
-takes an aggregate by value, it names a function by address or a file-scope object other than a TU's external one (831-D7).
+865-D6 and D7 (865's fix round, items 11 and 12) and 865-D8 (item 340, item 13) are not ruled. Before 865 a function
+holding an asm statement that runs an instruction went to the C shim whole (§15.12's S6) or stayed refused `c2r-asm` when
+the shim could not hold it: it calls one of the unit's functions the shim does not hold, main holds it, its address is
+taken, it is variadic, it takes an aggregate by value, it names a function by address or a file-scope object other than
+a TU's external one (831-D7).
 The kernel's own asm functions are of that kind (`start_kernel`, `vprintk_emit`, `console_trylock_spinning`, `strlcat`:
 K3-BRIEF §3, each calling many of the unit's functions), and ci ran no `asm goto` (refused by design, "inline assembly").
 
@@ -3565,3 +3566,31 @@ K3-BRIEF §3, each calling many of the unit's functions), and ci ran no `asm got
    widened to the constant expressions it now folds; (b) only `i` and `n` alone folded, the rest as before; (c) an
    address constant kept as the shim's extern declaration of the object or function (the Rust's symbol under its C name:
    a unit's static has none today). *Recommended and taken: (a)*, not ruled.
+
+13. **Item 340, what a held function's text names where no operation does** (865's fix round's finding n1). The shim
+   prints a function it holds whole as written, so every file-scope object and function its text names must be the shim's
+   or declared there; c2r read them from the raised operations (obj-refs, fn-refs: a place.ref), which hold none of: an
+   asm goto's operands (ci's lowering of its lone `jmp` or empty template, 865-D4, references none), a barrier's (an empty
+   template built as nothing, a read-write `"+r"` one too), an empty template's untied input beside a tied pair, an operand
+   under sizeof (`"i" (sizeof(g))`), and sizeof's or alignof's operand in the body (a core.query's, left out of obj-refs as
+   no use that reaches). At 0f5d524ec the shim named such an object undeclared (n1, `"r" (gobj)`: gcc's "'gobj'
+   undeclared", main's answer) while ci's checker, which reads no asm operand, ran it equal. Now held-refs reads them too:
+   every asm statement's operands in the function's tree (c-names: an expression's names, a member's, a label's and a
+   type's not, a typeof's operand yes) and the place.refs under an unevaluated operand, at each of the shim's decisions
+   (shim-why's object and function reasons, shim-own, the extern declarations of :shim-objs). An object so named is the
+   shim's as 865-D5 and item 7 rule (an internal one owned with its alias, the Rust naming it by the alias; a declared one
+   or a TU's external one declared extern), or, when the shim may not own it (a thread-local object, a register variable,
+   an initializer naming a function or an object), the function is not held and its statements outline, the object passed
+   by address; a function an asm operand names keeps the function from the shim as a function by address does, and the
+   outline path refuses the operand by name (`the asm operand helper not an object of the function or the unit`). An
+   outlined statement's operands miss nothing: each is a name outline-stmt resolves, a literal (item 12) or refused.
+   Fixtures c2r-asm-held-operands.c (`c2r-run: equal`, and `c2r-shim:` lines, each a text the program's shim must hold,
+   c2r_shim_pin with a planted control: no run shows an asm operand's value and ci's checker does not yet refuse the
+   undeclared name, the C line's side of item 340) and c2r-asm-held-fn.c (pinned), both failing at 0f5d524ec.
+
+   **865-D8, the names read as written** (not ruled). Options: (a) every name an operand writes that is one of the unit's
+   file-scope objects or functions counts, a local of the same name too (an object then owned, or the function outlined,
+   though gcc would read the local: harmless, never a wrong shim); (b) a name the function declares as a local left out
+   (a local declared after the statement, or in another block, would leave the file-scope one undeclared again); (c) the
+   checker's resolution of each operand recorded by cstruct (ci's checker evaluates no asm operand but an immediate, the C
+   line's to change). *Recommended and taken: (a)*, (c) when the C line's checker reads every operand.
