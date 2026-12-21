@@ -498,34 +498,66 @@ The two facts of the build host, `/dev/ptmx` and `/dev/ptc` (AC_CHECK_FILE), are
 neither musl's nor GHC's tarball's): since HFS-I11 (a) (FRONTEND-SURVEY's "As built: HFS-I9 (b), HFS-I11 (a)") `ffi.h` and `ffitarget.h`
 are derived from libffi 3.8.0's pinned release tarball (`test/haskell/target/libffi.edn`) as its configure makes them, into the tree's
 `sysroot/usr/include`, named in `SYSTEM` (the comparison leaves them out: the pack holds no system header but stdc-predef.h), and
-`target hsc` gives every module's program that directory last, as gcc's `/usr/include`. What the derivation does not make yet is taken from the pack when it is in the store
-and named in the tree's `BORROWED` (none once `target hsc` has run: `bin/repr-haskell target hsc` makes DerivedConstants.h and the
-90 modules, 46 minutes of ci on this host, one process, under 2 GiB; the night's or `haskell-roundtrip`'s first run).
+`target hsc` gives every module's program that directory last, as gcc's `/usr/include`.
+The tree holds nothing the derivation does not make: DerivedConstants.h and the 90 `.hsc` modules' outputs are ci's, `bin/repr-haskell
+target hsc` (below), never the pack's.
 
-**ci's outputs by asking (after-tag 192, 2026-12-20; built on the VM's recommendation, for the user's ruling).** Until then
-`target_derive` copied `target hsc`'s outputs into the derived tree in place whenever they were there at their key, so the files a
-step read (haskell-read-essential's, hsi-essential's, haskell-lib-check's, haskell-target-probe's) depended on whether
-`haskell-roundtrip` had run before it in the same checkout, and the audit saw `hsc2hs.ae` read by steps that do not declare it. Now
-the derived tree is never changed: it keeps the borrowed DerivedConstants.h and `.hsc` modules (`BORROWED`), and
-`REPR_HASKELL_HSC=ci` gives a copy of its own, `.tmp/repr-haskell/target/derived-ci`, with ci's in their place (kept by the tree's
-and the outputs' keys; refused by name when `target hsc` has not made them; any other value of the variable refused by name). The
-steps that run `target hsc` ask for it: `haskell-roundtrip` (`REPR_HASKELL_HSC=ci` in its command) and `target compare` (always,
-haskell-target-oracle's): **`target compare` now refuses when `target hsc` has not run**, where before it compared the borrowed
-members with the pack they came from. The item's other
-way, every deriving step keying the hsc tree and declaring it, was not taken: the steps' outputs would still depend on the order, only
-their keys would see it. A tree an earlier `bin/repr-haskell` changed in place (no `derived.pristine`, or `derived.hsc-made`) is
-derived again, and `lib-check`'s kept dumps carry which outputs they were read with in their key (`nd.bignum`), so those kept before
-192 are read again. `target hsc`'s own programs read the derived tree's DerivedConstants.h (the pack's) on every run, where before a
-rerun read ci's (equal bytes: the comparison above). `test/haskell/target-order-test.bash` holds the rule in a target store of its own
-(`REPR_HASKELL_TARGET_STORE`, a directory made for the run: it never touches the shared one), ci's outputs stood in by marked files
-at their key: the tree byte for byte the same with and without them, the copy with them, the three refusals; haskell-read-essential
-runs it. **Why the tree's bytes are enough for the four steps the item names:** they reach the installation only as `TDERIVED`
-(haskell-read-essential's reads and haskell-lib-check's through `native_env`; hsi-essential's RTS headers through `native-libdir`, the
-same `native_env`), and haskell-target-probe not at all (`bin/repr-haskell-target probe` reads the extracted sources and its own
-work directory); ci's outputs are read only by `target_derive_ci` (asked for), by `target hsc` itself, and by `native_dump_corpus`
-for a Hackage package's `.hsc` modules (`hackage/*` packages, which none of the four reads). So with `REPR_HASKELL_HSC` unset, what
-they read is the tree, whose bytes the test holds equal; the native reads' copy of the `.hsc` outputs into the extracted corpus
-(`native_place_inputs`) is made from that tree on every read.
+**ci's outputs read in place (decision 94 (b), the user, 2026-12-21; queue 889).** Until then the derived tree held the pack's
+GHC-made DerivedConstants.h and the 90 `.hsc` modules' outputs (181 members, named in `BORROWED`), and every step but
+`haskell-roundtrip` read them: after-tag 192 had made ci's outputs a thing a step asked for (`REPR_HASKELL_HSC=ci`, a copy of the
+tree, `derived-ci`, with them in place). The user ruled that every step that reads the derived tree reads ci's outputs in place,
+and that the keys move. As built:
+
+- **The tree.** `target derive` copies nothing from the pack: no `BORROWED`, no `hsc/`, no DerivedConstants.h (`derive.log` says
+  "no source for rts DerivedConstants.h"); it is the same byte for byte whether `target hsc` ran or not (192's rule kept). A tree
+  made before (no `derived.own`) is derived again, and 192's `derived-ci` removed.
+- **ci's outputs, where `target hsc` makes them.** `.tmp/repr-haskell/target/constants/DerivedConstants.h` (made first, a directory of
+  its own: the `.hsc` programs whose C includes it, GHC.Internal.Stack's Constants.hsc and ConstantsProf.hsc and ghc-heap's
+  PeekProfInfo_ProfilingEnabled.hsc, find ci's there by `-I`, as the tree holds none) and `target/hsc/PKG/X.hs` with its record,
+  kept a package at a time by `hsc/PKG.key` (written when every `.hsc` module of PKG was made; `hsc/PKG.failed` names the ones ci
+  could not make, which no read takes from anywhere else). The key: the tree's (`target_key`), `hsc2hs.ae`, `constants.ae`, the
+  corpus's plan and ci's identity (`target_ci_key`: ci's front end and libc, `bin/ci` and its scripts, gcc's and musl's pins, and
+  ci's own key's inputs, the back end `bin/lib/ci/cirun-build` hashes, with TamaGo's version), the files steps.edn's `:hsc-ci`
+  declares. `target hsc` runs under the native reads' lock, and exits 1 when a module failed.
+- **The reads.** `native_env` gives the native reads ci's `hsc/` as it is (`nhsc`, no copy into any tree); `native_place_inputs`,
+  for each selected package that has `.hsc` modules, requires its outputs at their key: when they are not, it makes them first
+  (`target hsc` for those packages; about 20 s on the VM for DerivedConstants.h and hpc's one module), and with
+  `REPR_HASKELL_HSC=made` refuses by name instead; a package ci cannot make is refused by name. It then removes every selected
+  `.hsc` module's `X.hs` an earlier read left in the extracted tree before putting ci's there (where Cabal's build puts it), so no
+  read takes a stale one. `REPR_HASKELL_HSC` takes `ci` (the default) or `made`, any other value refused by name.
+  `REPR_HASKELL_INPUTS=pack` (the oracle tier's, asked for by name) still reads the pack's.
+- **The census** (every verb and step that reads the derived tree, and which of ci's outputs it reads):
+
+  | verb or step | what of the tree it reads | before (BORROWED) | now |
+  |---|---|---|---|
+  | `read --reader native --corpus`, `roundtrip` (native), `lib-check`'s package read | the sysroot (CPP), the `.hsc` modules' `X.hs` and records | the tree's `hsc/`, the pack's (192: ci's only with `REPR_HASKELL_HSC=ci`, a copy) | ci's `hsc/PKG` in place, made first or refused |
+  | `read --reader native FILE...` (`bounds`, lib-check's PrimopWrappers) | the sysroot | no `.hsc` output (an `.hsc` FILE goes through the helper, live), no module includes DerivedConstants.h | the same, from a tree with no member of the pack |
+  | `native-libdir` (hsi check's RTS include directory, lib-check's `$libdir`) | Rts.h, HsFFI.h for hsi's programs' C | the pack's DerivedConstants.h in that directory, included by no program (none of samples', synthetic's or testsuite-core's C includes it or Cmm.h; hsi's Cmm has its own Cmm.h) | the directory without it: a program that included it would be refused by ci's preprocessor, by name |
+  | `target hsc` | the RTS include directory for the `.hsc` programs' C | the pack's DerivedConstants.h, every run | ci's, made first, `-I target/constants` |
+  | `target compare` (haskell-target-oracle) | the tree and ci's outputs | `derived-ci`, a copy | in place (`compare OUT PACK --hsc DIR --constants FILE`); refused by name when one is not made |
+  | `target probe` (haskell-target-probe) | none (the extracted sources) | | |
+  | haskell-read-essential | `bounds`, `test`, the order test, array, deepseq and containers | none of the `.hsc` outputs (no `.hsc` module in its selection) | none; its key unmoved |
+  | hsi-essential, hsi-check, hsi-check-aot | `native-libdir` | DerivedConstants.h offered, not read | none |
+  | haskell-roundtrip | the whole corpus | ci's (192: by asking) | the 90, made first by its `target hsc`; `:hsc-ci` |
+  | haskell-lib-check, -lib-check-own, -lib-stg, -lib-stg-own | ghc-internal | the pack's 22 | ci's 22; `:hsc-ci` |
+  | haskell-lib-own-base, -time, -unix, -directory, -process, -ghc-heap, -ghci, -old-time | the package | the pack's 4, 1, 48, 3, 1, 5, 3 (old-time's 1 was ci's) | ci's; `:hsc-ci` |
+  | haskell-iface-own | 45 packages, the `.hsc` ones among them | the pack's | ci's; `:hsc-ci` |
+
+- **The keys.** A step that reads ci's outputs declares `:hsc-ci` (test/gate/steps.edn: `bin/ci`, `bin/lib/ci/`, musl's hold,
+  `bin/lib/repr-c/`, `c/`, `arbace/c`, `arbace/repr/c`, `tools/cirun/`, `test/c/host/`, `test/c/corpora.edn`, gcc's pin and
+  `:c-run`, ci's own key's inputs); `hsc2hs.ae` and `constants.ae` are `:haskell`'s, the `.hsc` sources the corpus's pin.
+  haskell-lib-check's load closure (test/gate/loads.edn) takes the files `target_ci_key` hashes and `hsc2hs.ae`, and drops `:c`
+  from its `:never`; haskell-roundtrip's takes `arbace/c.ae`. The cost: a change to ci reruns those steps, and their first read makes
+  ci's outputs again (on the VM 2026-12-21 about 20 s for DerivedConstants.h and one module; the 90 were 46 minutes on the main host
+  on 2026-11-08, not measured since).
+- **lib-check's kept dumps** carry the package's key of ci's outputs (`bin/repr-haskell target hsc-key PKG`, `none` for a package
+  without `.hsc` modules), so dumps read before 889 are read again.
+- **The test** `test/haskell/target-order-test.bash` (haskell-read-essential, a target store of its own): the tree holds no member of
+  the pack and is the same with and without ci's outputs; with ci's stood in at a key of the test's own (`REPR_HASKELL_HSC_KEY`,
+  honored only with `REPR_HASKELL_TARGET_STORE`), hpc's read takes Trace/Hpc/Reflect.hs from them in place; without them it is
+  refused by name; `REPR_HASKELL_HSC=yes` and `target compare` refused by name. 12 checks, about 20 s.
+- **Left as it was.** `target_key` does not hash ci (the tree is made by Arbace's code alone). hsi's programs are offered no
+  DerivedConstants.h; should one ever include it, ci's could be given by `-I` as `target hsc` does (not built: none does).
 
 ## Messages
 
