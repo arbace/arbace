@@ -448,16 +448,34 @@ its scope with the body's block (C11 6.2.1p4): a tag and an enumerator the list 
 too (item 360, gcc 15.2's answer data/357 k4: `enum { PK = 2 } k` in the list, `int pl[PK]` in the body;
 gcc warns that it "will not be visible outside of this definition or declaration", ci emits no
 warnings), and none outside it; a prototype's (a declaration's) list is its own scope, ended with it.
-An object that a block declares where the same block has the name as an enumerator, its own or its
-definition's list's, is an error, gcc's "'SK' redeclared as different kind of symbol" (item 367, gcc
-15.2's answers data/885s k9 and k9b; diagnose_mismatched_decls). The block is the C block, not the
-converter's `let`: a `let` that is an item of a block (the declarations after a statement, a
-definition's body's first one) continues the block's scope (`:cont`, `block-entry`). Built on the
-VM's reading, gcc's answers owed (data/885t chk/): a static, extern or uninitialized object alike
-(k20, k18, k26) and one after a statement (k27) are refused; the other orders and kinds stay as
-before, accepted: an enumerator after an object (k12, k16), a typedef against an enumerator (k13,
-k14, k17), a function declaration (k19, k21), file scope (k15), a parameter after the list's
-enumerator (k22), C23's `auto` (its own error).
+An ordinary identifier that the same C block declares already as another kind of symbol is an error,
+gcc's "'SK' redeclared as different kind of symbol" (diagnose_mismatched_decls; `different-kind!`):
+an object or a function against an enumerator, a typedef or a parameter, an enumerator against an
+object, a function, a typedef or a parameter, a typedef against an object, a function, an enumerator
+or a parameter. The C block is the file, a block, or a definition's parameters with its body's
+outermost block; it is not the converter's `let`: a `let` that is an item of a block (the
+declarations after a statement, a definition's body's first one) continues the block's scope
+(`:cont`, `block-entry`). gcc 15.2's answers: item 367, data/885s k9 and k9b (an object after the
+block's or the list's enumerator) and data/885t's other orders and kinds: an enumerator after an
+object (k12, k16 at file scope), a typedef against an enumerator or an object (k13, k14, k17, k24),
+an object or a function after an enumerator (k15, k18 to k21, k26, k27: static, extern,
+uninitialized, after a statement, at file scope), a parameter after its list's enumerator (k22,
+refused in `params-of`); item 369, a parameter that the body's outermost block redeclares (k28: "'a'
+redeclared as different kind of symbol", not "redefinition of parameter"). Item 370: an object that
+the same C block defines again, after a statement too, is "redefinition of 'a'" (k29,
+`block-defined?`). Item 371: k24, `{ int SK = 2; typedef int SK; ... }`, is refused at the typedef
+(ci refused it at the use, "unexpected type name 'SK'"); k23, `{ typedef int SK; int SK = 2; return
+SK; }`, is refused by ci's reader before the checker sees it ("unexpected identifier, expected
+primary expression" at `return SK`), and is left. A `for` clause, an inner block, a switch body and a
+statement expression are blocks of their own (k10, k25, k30, k31: ok). C23's `auto` has its own error
+("underspecified declaration"). Built on these and not yet answered (the VM's probes 885u chk/):
+refused, a parameter's enumerator after it (k35), a file-scope typedef then an object (k37), a typedef,
+an enumerator, a function and an extern declaration in the body's outermost block against a parameter
+(k40 to k43), an object after a statement there (k44), and a static object defined again after a
+statement (k45, "redefinition"); the base's reading kept, accepted: a prototype's parameter after its
+list's enumerator (k36), an enumerator at file scope after a block's extern declaration of the name
+(k38: that entry is not the file's own), an enumerator after a statement (k32), and an object
+declared twice without an initializer (k33, k34).
 
 ### 5.5 Enumerated types
 

@@ -471,6 +471,37 @@
                 (:cont s) (recur (dec i))
                 :else nil))))))
 
+(defn- block-defined?
+  "Item 370 (decision 86, gcc 15.2's answer data/885t k29): whether the C block of the top scope (block-entry's walk) defines the
+  object n already: each `let` of the block (the converter's, for the declarations after a statement) has its own (cx :defs)
+  set."
+  [^String n]
+  (let [^ArrayList sc (cx :scopes) ^IdentityHashMap d (cx :defs)]
+    (loop [i (dec (.size sc))]
+      (when (>= i 0)
+        (let [s (.get sc i) ^HashSet ds (.get d (:ord s))]
+          (cond (and ds (.contains ds n)) true
+                (:cont s) (recur (dec i))
+                :else false))))))
+
+(defn- different-kind!
+  "Items 367, 369 and 371 (decision 86, gcc 15.2's answers data/885s k9, k9b and data/885t k12 to k28): an ordinary identifier
+  the same C block (block-entry) declares already as another kind of symbol, c-decl.cc's diagnose_mismatched_decls: an object or
+  a function (kind :obj, :fn) against an enumerator, a typedef or a parameter (:param), an enumerator against an object, a
+  function, a typedef or a parameter, a typedef against an object, a function, an enumerator or a parameter. At file scope an
+  entry a block's extern declaration put there (:file-scope false) is not the file's own: the base's reading stays (probe 885u
+  k38)."
+  [^String n kind]
+  (let [be (block-entry n)
+        be (when-not (and be (file-scope?) (false? (:file-scope be))) be)
+        pk (cond (nil? be) nil (:param be) :param :else (:kind be))]
+    (when (and pk (case kind
+                    (:obj :fn) (contains? #{:enumconst :typedef :param} pk)
+                    :enumconst (contains? #{:obj :fn :typedef :param} pk)
+                    :typedef (contains? #{:obj :fn :enumconst :param} pk)
+                    false))
+      (err! (str "'" n "' redeclared as different kind of symbol")))))
+
 (defmacro ^:private with-scope [& body]
   `(do (push-scope!) (try ~@body (finally (pop-scope!)))))
 
@@ -1611,6 +1642,9 @@
               (when-not (and redef (not nested-under) (not (.get r :nested-seen)) (let [oc (.get redef :consts)] (and (contains? oc nm) (= (get oc nm) v))))
                 (when (= :enumconst (:kind (.get ^HashMap (:ord (top-scope)) nm)))
                   (binding [*line* line0] (err! (str "redeclaration of enumerator '" nm "'"))))
+                ;; item 367's other orders (decision 86, gcc 15.2's answers data/885t k12, k14, k16): an enumerator where
+                ;; the same C block has the name as another kind of symbol
+                (different-kind! nm :enumconst)
                 (declare! nm {:kind :enumconst :t ct :v v}))
               (recur (next es) (when (some? v) (+' v 1)) ct (if (some? v) (conj vals v) vals) (conj names nm)))
             (do (when-not under (.put r :under (if (seq vals) (enum-type-of vals) t-uint)))
@@ -3737,13 +3771,12 @@
         fn? (= :fn (:k (unq t)))
         lk (linkage-of n m fn? param)
         prev (.get ^HashMap (:ord (top-scope)) n)
-        ;; item 367 (decision 86, gcc 15.2's answers data/885s k9 and k9b): an object a block declares where the block has the
-        ;; name as an enumerator, its own or its definition's parameter list's (item 360), is refused as c-decl.cc's
-        ;; diagnose_mismatched_decls refuses it; the other orders and kinds (an enumerator after an object, a typedef, a
-        ;; function, file scope, a parameter) as before, gcc's answers owed (data/885t chk/); C23's `auto` has its own error
-        _ (when (and (= :obj kind) (not param) (not (file-scope?)) (not (auto-type? m))
-                     (= :enumconst (:kind (block-entry n))))
-            (err! (str "'" n "' redeclared as different kind of symbol")))
+        ;; items 367 and 369 (decision 86, gcc 15.2's answers data/885s k9 and k9b, data/885t k15, k18 to k21, k26 to k28): an
+        ;; object or a function a block or the file declares where the same C block has the name as an enumerator (its own or
+        ;; its definition's parameter list's, item 360), a typedef or a parameter (the body's outermost block shares the
+        ;; parameters' scope) is refused as c-decl.cc's diagnose_mismatched_decls refuses it (different-kind!); a parameter
+        ;; in params-of; C23's `auto` has its own error
+        _ (when (and (not param) (not (auto-type? m))) (different-kind! n kind))
         _ (when (and prev (#{:obj :fn} (:kind prev)) (not= (tstr (:t prev)) (tstr t)))
             ;; cc gives every declaration of a redeclared identifier one type
             (feat! :cc-redeclared)
@@ -3775,7 +3808,8 @@
                     (when-not (:def (get (:fns (some-> (cx :fn-attrs) deref)) k)) k))
                   (Object.)))
         e {:kind kind :t t :linkage lk :v (when (and (:constexpr m) (some? init)) (:v init)) :m m :feats (cx :feats) :sym-attr sym-attr
-           :id (Object.) :file-scope (file-scope?) :name n :dalign (when (pos? dal) dal) :nfn nfn}]
+           :id (Object.) :file-scope (file-scope?) :name n :dalign (when (pos? dal) dal) :nfn nfn}
+        e (if param (assoc e :param true) e)]
     (attr-args! m)
     (when (and fn? (not param)) (note-fn-decl! (or nfn n) m))
     (when (and fn? (not param) (or (not (:inline m)) (:extern m)) (or (file-scope?) (:extern m)))
@@ -4144,7 +4178,8 @@
             defines (and (not= :fn (:k (unq t))) (or has-init (and (file-scope?) (:thread_local m) (not (:extern m)))))
             ^HashSet defd (let [^IdentityHashMap d (cx :defs) ord (:ord (top-scope))]
                             (or (.get d ord) (let [s (HashSet.)] (.put d ord s) s)))
-            _ (when (and defines (.contains defd n)) (err! (str "redefinition of '" n "'")))
+            ;; item 370 (decision 86, gcc 15.2's answer data/885t k29): in the same C block, a `let` after a statement too
+            _ (when (and defines (or (.contains defd n) (block-defined? n))) (err! (str "redefinition of '" n "'")))
             _ (when defines (.add defd n))
             _ (when (and (not has-init) defines (:thread_local m) (= :array (:k (unq t))) (nil? (:n (unq t))) (not (:vla (unq t))))
                 (err! (if (:static m) (str "array size missing in '" n "'") (str "storage size of '" n "' isn't known"))))
@@ -4204,6 +4239,10 @@
                            (let [pm (meta p) nm (ident p)]
                              (if (and nm (or (:tag pm) (:c/implicit-int pm) (seq? p) kr))
                                (let [t (param-vectorize (param-type (or (:tag pm) 'int)) p)]
+                                 ;; item 367's other orders (decision 86, gcc 15.2's answer data/885t k22): a parameter named as an
+                                 ;; enumerator its list declares before it
+                                 (when (= :enumconst (:kind (.get ^HashMap (:ord (top-scope)) nm)))
+                                   (err! (str "'" nm "' redeclared as different kind of symbol")))
                                  (declare! nm {:kind :obj :t (case (:k (unq t)) :array (ptr (:of (unq t))) :fn (ptr t) t) :linkage :n})
                                  [nm t pm p])
                                (let [t (param-vectorize (param-type p) p)]
@@ -4350,6 +4389,9 @@
     (let [prev (.get ^HashMap (:ord (top-scope)) n)]
       (when (and prev (= :typedef (:kind prev)) (not (type-eq (:t prev) t)))
         (err! (str "conflicting types for '" n "'"))))
+    ;; items 367 and 371 (decision 86, gcc 15.2's answers data/885t k13, k17, k24): a typedef where the same C block has
+    ;; the name as another kind of symbol
+    (different-kind! n :typedef)
     (ann! (str "d " n " n " (tstr t)))
     (note-vm-decl! t)
     (record! nm (declare! n {:kind :typedef :t t}))))
