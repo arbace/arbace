@@ -4515,6 +4515,12 @@
                                                                                         (when (and (= :array (:k ut)) (let [k (:k (unq (:of ut)))] (or (int-type? (unq (:of ut))) (#{:float :double :ptr :nullptr} k))))
                                                                                           (unq (:of ut))))) nil) (ex init)))
                 _ (when r (binding [*line* (or (and (seq? init) (:line (meta init))) (:c/init-line (meta f)) *line*)] (ptr-conv! t r "initialization")))
+                ;; item 382 (decision 86, gcc 15.2's answers data/885w v99, v100): a static or file-scope object's initializer
+                ;; whose value hides a side effect (:eff, `__imag__ vd` of a volatile vd: build_unary_op's omit_one_operand keeps
+                ;; a COMPOUND_EXPR) is no constant (c-typeck.cc's digest_init under require_constant: !TREE_CONSTANT)
+                _ (when (and r (:eff r) (or (file-scope?) (:static m)) (not (:constexpr m)))
+                    (binding [*line* (or (and (seq? init) (:line (meta init))) (:c/init-line (meta f)) *line*)]
+                      (err! "initializer element is not constant")))
                 ;; after-tag 271: an automatic object's initializer gives its flexible array member no element (gcc 15.2, main's
                 ;; run: `struct X x = { 1, { 2, 3, 4 } };` in a function), nor any object's one below its own members (879's
                 ;; review 6 (a), fx1.c: a union's member's)
@@ -4864,6 +4870,15 @@
           case (let [[a b] args
                      has-b (> (count args) 1) ; `nullptr` is nil in the forms
                      ra (exi a) rb (when has-b (exi b))]
+                 ;; items 382 and 392 (decision 86, gcc 15.2's answers data/885w v98, v101): c-common.cc's check_case_value, in a
+                 ;; switch (do_case): a label that does not fold to an INTEGER_CST of an integer type, one whose value hides a
+                 ;; side effect (:eff, `__imag__ sidei ()`: omit_one_operand's COMPOUND_EXPR) or that has none (round A's x1, x2:
+                 ;; `__builtin_isless (d, 2.0)`, `__builtin_isnan (d)` of an object d; the builder threw before)
+                 (when (and *in-switch*
+                            (some (fn [r] (and r (not= :invalid (:k (unq (:t r))))
+                                               (or (:eff r) (not (let [v (:v r)] (or (integer? v) (char? v)))))))
+                                  (if has-b [ra rb] [ra])))
+                   (err! "case label does not reduce to an integer constant"))
                  ;; a duplicate case value, ranges overlapping (gcc converts the labels to the controlling type)
                  (when-let [{:keys [t seen]} *switch*]
                    (let [iv (fn [r] (let [v (:v r)] (when (integer? v) (wrap v t))))

@@ -83,3 +83,12 @@ answers are recorded there, never followed (it refuses file-scope-undeclared wit
 (bin/ci judge-test) requires ci's column, and gcc's answer: `ok` for `ok`, else a message that begins with ci's, on ci's line
 where gcc's gives one.
 Arbace's own, under the EPL-1.0 (LICENSE.md: test/c/judge/), but n1-shim.c, printed by repr/c from K3-S6's shim (Arbace's own too).
+
+Items 382 and 392: data/885w/run's v98 to v101, byte for byte, with main's gcc 15.2 answers (data/885w/answers-amd64.txt,
+2026-12-21 20:00 UTC, run/'s command, the error alone): a case label whose value hides a side effect (`case __imag__ sidei
+():`, v98; `case __imag__ (sidei () + 1i):`, v101) is "case label does not reduce to an integer constant", and a block-scope
+static's initializer of the kind (`static double x = __imag__ vd;` of a volatile vd, v99; `__imag__ (vd + 1.0i)`, v100) is
+"initializer element is not constant". ci took all four (17 to 20) until then. x1 and x2 are the VM's own (item 359's round
+A's probes, `case __builtin_isless (d, 2.0):` and `case __builtin_isnan (d):` of a file-scope double d), whose build threw a
+NullPointerException; c-common.cc's check_case_value gives them the same error by gcc's source, and their gcc column waits for
+main's answer (the VM's .tmp/for-main/885b).

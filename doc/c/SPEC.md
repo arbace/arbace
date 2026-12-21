@@ -1146,8 +1146,15 @@ nineteen programs run, and queue 885's beside them; `c.judge-test/link-884-run`)
   (vd + 1.0i))` is 0 (v58, 68: item 378); the builder's `const-free?` takes `__imag__` of a scalar whatever its effect, which
   `part-effects?` builds. Built on these and not yet answered (the VM's probes 885w): `__builtin_constant_p (__imag__ (side ()
   + 1.0i))` is 0 (1 before), `__builtin_constant_p (__imag__ s.a)` 1 (0 before), `if (__imag__ n ())` of an int call and `if
-  (__imag__ s.a)` of a volatile member fold, the call or read kept, and `case __imag__ n ():` is 0 (the builder failed
-  before). `__builtin_constant_p ((double) __imag__ (vd + 1.0i))` is still 1: a conversion does not carry `:eff` (a finding,
+  (__imag__ s.a)` of a volatile member fold, the call or read kept. **Items 382 and 392** (decision 86, gcc 15.2's answers
+  data/885w v98 to v101; asm-names' rows): a value marked `:eff` is no constant in a constant context: a case label is
+  "case label does not reduce to an integer constant" (c-common.cc's check_case_value: no INTEGER_CST; `case __imag__ n ():`,
+  v98, the builder failed at an earlier base; `case __imag__ (n () + 1i):`, v101), and so is a label with no value (round A's
+  x1 and x2, `case __builtin_isless (d, 2.0):` and `case __builtin_isnan (d):` of an object d, by gcc's source, its answer
+  owed: the builder threw a NullPointerException), and a static or file-scope object's initializer is "initializer element
+  is not constant" (digest_init; `static double x = __imag__ vd;`, v99, and `__imag__ (vd + 1.0i)`, v100). A
+  brace-enclosed initializer's element and a compound literal's keep the base's reading, and an initializer with no value
+  (`static int x = g ();`) is still evaluated at run time (a finding, recorded). `__builtin_constant_p ((double) __imag__ (vd + 1.0i))` is still 1: a conversion does not carry `:eff` (a finding,
   recorded). `__builtin_nan ("")`,
   `__builtin_nanf ("")` and `__builtin_nanl ("")` are constants, the quiet NaN the builder builds (fold_builtin_nan folds them at
   -O0; another argument, a payload, is left to run time), and a NaN part is not 0 (real_compare: q01's `(_Complex double)
