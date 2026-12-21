@@ -3531,8 +3531,13 @@
 
 (def ^:private noreturn-names
   "The functions gcc 15.2 knows by name as not returning when the unit declares them so or not (its builtins abort and exit,
-  data/880's u03 and u04), and the builtins that end control (u05, u17). Another function by its _Noreturn or noreturn (u06)."
-  #{"abort" "exit" "__builtin_abort" "__builtin_exit" "__builtin_unreachable" "__builtin_trap"})
+  data/880's u03 and u04; _Exit, x07), and the builtins that end control (u05, u17). Another function by its _Noreturn or
+  noreturn (u06); _exit too in a GNU mode (noreturn-gnu-names)."
+  #{"abort" "exit" "_Exit" "__builtin_abort" "__builtin_exit" "__builtin__Exit" "__builtin__exit" "__builtin_unreachable" "__builtin_trap"})
+
+(def ^:private noreturn-gnu-names
+  "Queue 884 (x08): _exit, a builtin of gcc 15.2's only outside a strict ISO mode (builtins.def's DEF_EXT_LIB_BUILTIN)."
+  #{"_exit"})
 
 (defn- head-name [h] (cond (symbol? h) (name h) (and (seq? h) (= 'c/id (first h))) (second h) :else nil))
 
@@ -3588,27 +3593,22 @@
 (defn- weak-entry? [e] (or (contains? (:weak (unit-names)) (:name e)) (some #(= "weak" (first %)) (chk/decl-attr-items (:m e)))))
 
 (defn- defined-address?
-  "Whether e is an object or a function of file scope the unit defines and nothing makes weak: its address is not null (e20,
-  e21, s13)."
+  "Whether e is an object or a function nothing makes weak: its address is not null (gcc's decl_with_nonnull_addr_p). One of file
+  scope the unit defines (e20, e21, s13), and queue 884's: one it only declares (x05) and a local (x11); a weak one's is not (x06)."
   [e]
-  (and e (#{:obj :fn} (:kind e)) (:file-scope e) (contains? (:defined (unit-names)) (:name e)) (not (weak-entry? e))))
+  (and e (#{:obj :fn} (:kind e)) (not (weak-entry? e))))
 
 (declare cfold)
 
 (defn- fold-andor
   "&& (h and) or || (h or) of the operands xs folded: false or true, nil when not known. A constant operand that decides it
-  after operands gcc folds away decides it (n && 0: e07, s10)."
+  decides it, after any operands, which are still evaluated (n && 0: e07, s10; queue 884: f () && 0, x01, x03; a volatile
+  object's, x09; f () || 1, x10: gcc's fold keeps them as (f (), 0))."
   [h xs]
   (let [stop (= h 'or)
         fs (map cfold xs)]
     (cond
-      (loop [xs xs fs fs]
-        (when-let [[x & more] (seq xs)]
-          (let [f (first fs)]
-            (cond (= f stop) true
-                  (or (= f (not stop)) (simple-operand? x)) (recur more (rest fs))
-                  :else false))))
-      stop
+      (some #(= stop %) fs) stop
       (every? #(= (not stop) %) fs) (not stop)
       :else nil)))
 
@@ -3642,15 +3642,23 @@
         (and (some? (:v r)) (const-free? c)) (nonzero (:v r))
         (= h 'not) (let [f (cfold (first args))] (when (some? f) (not f)))
         (#{'and 'or} h) (fold-andor h args)
-        (= h 'comma) (when (every? simple-operand? (butlast args)) (cfold (last args)))
+        ;; the operands before evaluated, whatever they are (queue 884: (f (), 0), x02)
+        (= h 'comma) (cfold (last args))
         (= h 'bit-and) (when (= 2 (count args))
                          (let [[a b] args z? #(= 0 (int-value %))]
                            (when (or (and (z? a) (simple-operand? b)) (and (z? b) (simple-operand? a))) false)))
-        (#{'== '!=} h) (when (= 2 (count args))
-                         (let [[a b] args ea (ident-entry a)]
-                           (when (and ea (identical? ea (ident-entry b)) (simple-operand? a) (not (number? a))
-                                      (chk/int-type? (under (:t ea))))
-                             (= h '==))))
+        ;; n * 0 of integers (queue 884, x04), as n & 0
+        (= h '*) (when (= 2 (count args))
+                   (let [[a b] args z? #(= 0 (int-value %))]
+                     (when (and (:t r) (chk/int-type? (under (:t r)))
+                                (or (and (z? a) (simple-operand? b)) (and (z? b) (simple-operand? a))))
+                       false)))
+        ;; an integer object compared with itself (queue 884: >=, x12; <=, < and > by the same rule of gcc's match.pd)
+        (#{'== '!= '<= '>= '< '>} h) (when (= 2 (count args))
+                                       (let [[a b] args ea (ident-entry a)]
+                                         (when (and ea (identical? ea (ident-entry b)) (simple-operand? a) (not (number? a))
+                                                    (chk/int-type? (under (:t ea))))
+                                           (contains? '#{== <= >=} h))))
         (= h 'addr) (when (defined-address? (ident-entry (first args))) true)
         (string-form? c) true
         (#{"__builtin_expect" "__builtin_expect_with_probability"} hn) (cfold (first args))
@@ -3678,7 +3686,9 @@
          (and nm
               (or (and e (= :fn (:kind e))
                        (or (:noreturn (:m e)) (some #(#{"noreturn" "_Noreturn"} (first %)) (chk/decl-attr-items (:m e)))))
-                  (and (contains? noreturn-names nm) (or (nil? e) (and (= :fn (:kind e)) (= :x (:linkage e))))))))))))
+                  (and (or (contains? noreturn-names nm)
+                           (and (contains? noreturn-gnu-names nm) (let [sd (:std *u*)] (or (nil? sd) (str/starts-with? (name sd) "gnu")))))
+                       (or (nil? e) (and (= :fn (:kind e)) (= :x (:linkage e))))))))))))
 
 (defn- switch-cases
   "A switch body's case values [[lo hi] ...] (nil for one not known) and whether it has a default, not those of a switch inside."

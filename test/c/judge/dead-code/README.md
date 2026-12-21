@@ -11,6 +11,12 @@ at -std=gnu17 -O0 (which refuses s05, s24 and s26). The command, in this directo
 e are expressions, s statements, w switch, u code after a jump or a call that does not return, g file level. 84 dropped and 8
 kept at -O0; the five kept at -O2 too (e09, e28, s20, u09, u19) are live code, the controls.
 
+x01 to x12 (queue 884; data/880/for-gcc/880-dead, the main host's run of the same command, 2026-12-20; -O0 and -O2 only, `-` in
+the gnu17 column): the forms 880 left outside the table, each a reference to `und`: `side () && 0` (x01), `(side (), 0)` (x02),
+`side () && 0 && und (n)` (x03), `n * 0` (x04), the address of an object the unit only declares (x05) and of a weak one (x06),
+`_Exit` (x07), `_exit` (x08), a volatile object before `&& 0` (x09), `side () || 1` (x10), the address of a local (x11), `n >= n`
+(x12). gcc drops every one but x06. So 95 dropped and 9 kept of the 104.
+
 `c.judge-test/dead-code-link` (bin/ci judge-test) requires C's link (arbace.c.build's kept-refs and unresolved-fns) to name
 `und`, `ug` or `h` exactly where gcc's -O0 column says kept. The rule: doc/c/SPEC.md §7.8, "Dead code and the link".
 Arbace's own, under the EPL-1.0 (LICENSE.md: test/c/judge/).
