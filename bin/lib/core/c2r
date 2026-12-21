@@ -680,7 +680,10 @@ run_c2r() {
 # line at the operation it breaks), each raised into test/core/kernel/c2r-controls.c and refused by the judge it names; the
 # fixture raised unfaulted first, every judge passing it (twice the same, the round trip, the layout lines, the front, its run
 # ci's and no double fault). The raisers three at a time, then every translated program judged in one batch (c2r_judge). Exit
-# 1 when the base fails, or a fault is not translated, passes every judge, or is refused by another judge than its own.
+# 1 when the base fails, or a fault is not translated, passes every judge, or is refused by another judge than its own. A
+# fault whose judge is `pin` (865's fix round, the review's F11) is one that makes its fixture refused: the raiser's row
+# itself judged by the fixture's pins (c2r_run_pin, c2r_expect), refused by them and classed (a `refused` row, never an
+# error or a translated one).
 #   wrap-plain     a plain + - * in place of wrapping_*          the run: the overflow check's panic (abort) against ci's run
 #   ptr-scale      a pointer moved by bytes, not by its pointee  the run
 #   post-pre       p++ printed as ++p                            the run
@@ -818,6 +821,9 @@ run_c2r() {
 #                  reverse order (865, K3-S6)
 #   shim-static-dup an object the shim owns duplicated: the Rust   the run (c2r-tu-shim-static.c: tu_set_cal writes the Rust's
 #                  its own static besides (865, K3-S6)            tu_cal, the shim's asm reads its own; tu_calls reads zero)
+#   asm-no-outline no asm statement outlined: a function the shim  the pins (c2r-asm-outline.c refused c2r-asm, run=n/a, not
+#                  cannot hold whole refused, as before 865 (865's its pinned `c2r-run: equal`)
+#                  fix round, the review's F11)
 # An rf-* fault is rust-front's, not the raiser's: its fixture raised unfaulted, the fault planted in codegen or build-run for
 # that program alone (RF_FAULTS=pK=NAME, arbace.rust.back.check/emit-mono, arbace.rust.front.build-run/batch-main). An is-*
 # control plants nothing: its fixture as it is, refused by the judge it names (a rule refusing an input; c2r-sample's list
@@ -863,7 +869,8 @@ c2r_faults=(wrap-plain:run ptr-scale:run post-pre:run struct-ref:run static-writ
             inf-f32:types:test/core/kernel/c2r-builtin-inf.c
             ptr-neg-lit:types:test/core/kernel/c2r-int-ptr-neg.c
             asm-outline-args:run:test/core/kernel/c2r-asm-outline.c asm-goto-swap:run:test/core/kernel/c2r-asm-goto.c
-            shim-static-dup:run:test/core/kernel/c2r-tu-shim-static.c)
+            shim-static-dup:run:test/core/kernel/c2r-tu-shim-static.c
+            asm-no-outline:pin:test/core/kernel/c2r-asm-outline.c)
 c2r_fixture=test/core/kernel/c2r-controls.c
 
 # c2r_refuser CW N: the first judge of §15.5's order that refuses N (print, layout, unsafety: the front's E0133, types: its E0308 and kin, front, run), none (its run ci's),
@@ -1122,6 +1129,14 @@ run_c2r_controls() {
   [ ${#tr[@]} -gt 0 ] && { (export RF_FAULTS=$rff; c2r_judge "$cc/all" "${tr[@]}") > "$cc/judge.out" 2>&1 || { cat "$cc/judge.out" >&2; return 1; }; }
   for x in base "${c2r_faults[@]}"; do
     f=${x%%:*} want=${x#*:}; want=${want%%:*}
+    # a fault refusing its fixture (865's fix round, F11): the raiser's row judged by the fixture's pins
+    if [ "$want" = pin ]; then
+      row=$(head -1 "$cc/raise-$f/c2r.tsv" 2>/dev/null); st=$(cut -f3 <<< "$row"); fx=$root/${x#*:*:}
+      if [[ $st == refused* ]] && { ! c2r_run_pin "$fx" "run=n/a" || { grep -q '^ *c2r-expect: ' "$fx" && ! c2r_expect "$fx" "$(cut -f14 <<< "$row")" > /dev/null; }; }; then
+        echo "   ok   control fault $f: refused by the pin judge (run=n/a, not the pinned $(sed -n 's/^ *c2r-run: \([a-z-]*\).*/\1/p' "$fx" | head -1); $st: $(cut -f14 <<< "$row" | cut -c1-240))"
+      else echo "   FAIL control fault $f: its pins not broken by a classed refusal (${st:-no row}: $(cut -f14 <<< "$row" | cut -c1-200))"; bad=$((bad + 1)); fi
+      continue
+    fi
     n=$(awk -F'\t' -v i="control/$f" '$1 == i {print $2}' "$cc/all/c2r.tsv")
     if [ -z "$n" ]; then echo "   FAIL control $( [ "$f" = base ] && echo base || echo "fault $f"): $(awk -F'\t' -v f="$f" '$1 == f {print $2}' "$cc/untranslated.tsv")"; bad=$((bad + 1)); continue; fi
     r=$(c2r_refuser "$cc/all" "$n")
