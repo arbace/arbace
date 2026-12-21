@@ -2,8 +2,10 @@
 # repr/go's round trip judge (bin/lib/repr-go/check, under bin/repr-go roundtrip) held to queue 871's rules
 # (test/judges/lib.bash), with a stub Go (goroot/bin/go: its build copies the stub gocmp, its list names three packages) and a
 # stub gocmp whose results the case sets (a result per package, or `die`: it kills the worker that ran it, which then prints no
-# line). Rule 2: every corpus entry has its line. Rule 3: a known level names the status it expects (`:LEVEL` a failure,
-# `:LEVEL/error` an error), and a level recorded non-pass in the reference keeps its status. Rule 1 does not apply: gocmp's
+# line). Rule 2: every corpus entry has its line. Rule 3: a known level names the status it expects (decision (f), the user
+# 2026-12-21: {LEVEL STATUS}, :fail or :error; the form before, a vector of levels, excuses nothing and fails the run, and so
+# does a level or status the check does not know), and a level recorded non-pass in the reference keeps its status; the text
+# level's known rows {:status S :reason R} (a bare reason excuses nothing). Rule 1 does not apply: gocmp's
 # tree level parses both sides (an empty file does not parse: an error), and the text level compares the print with the
 # source. JUDGES_BASE=REV: REV's bin/lib/repr-go/check and arbace/repr/go.ae. The review's F2: a run whose first worker
 # died has no row at all, and fails as any other entry with no line.
@@ -44,7 +46,7 @@ cat > "$d/reference.edn" <<'X'
   [:package "p3" {:tree :pass :export :pass :code :pass} ""]
  ]}
 X
-printf '{:known\n [\n  [:package "p1" [:tree] "the reason"]\n ]}\n' > "$d/known.edn"
+printf '{:known\n [\n  [:package "p1" {:tree :fail} "the reason"]\n ]}\n' > "$d/known.edn"
 judge "rule 2: p2's comparison dies before its line (p3 never runs)" "$([ "$(run 'p2=die')" != 0 ]; echo $?)"
 # the review's F2: the first worker dies, so the run has no row at all (the rows' file is empty)
 printf '{:known\n [\n ]}\n' > "$d/known-empty.edn"
@@ -55,8 +57,20 @@ judge "rule 2: p1's comparison dies first, --record writes no reference" "$([ "$
 judge "rule 3: p1's tree recorded :fail in the reference, now an error" "$([ "$(run 'p1=tree=error export=pass code=pass' --reference "$d/reference.edn")" != 0 ]; echo $?)"
 judge "rule 3: p1's tree known as a failure, now an error" "$([ "$(run 'p1=tree=error export=pass code=pass' --known "$d/known.edn")" != 0 ]; echo $?)"
 judge "control: p1's tree fails as recorded and known" "$([ "$(run 'p1=tree=fail export=pass code=pass' --reference "$d/reference.edn" --known "$d/known.edn")" = 0 ]; echo $?)"
-printf '{:known\n [\n  [:package "p1" [:tree/error] "the reason"]\n ]}\n' > "$d/known-error.edn"
-judge "control: p1's tree known as an error (:tree/error), an error" "$([ "$(run 'p1=tree=error export=pass code=pass' --known "$d/known-error.edn")" = 0 ]; echo $?)"
+printf '{:known\n [\n  [:package "p1" {:tree :error} "the reason"]\n ]}\n' > "$d/known-error.edn"
+judge "control: p1's tree known as an error ({:tree :error}), an error" "$([ "$(run 'p1=tree=error export=pass code=pass' --known "$d/known-error.edn")" = 0 ]; echo $?)"
+# decision (f) with (b) (queue 871's round 3): the form before, a vector of levels, names no status and fails the run, its
+# misspelling :tree/fial with it (inert before: no level of that name, never reported); a level or status the check does not
+# know fails the run (a misspelled map excused nothing, silently)
+kn() { printf '{:known\n [\n  [:package "p1" %s "the reason"]\n ]}\n' "$1" > "$d/known-f.edn"; }
+kn '[:tree]'
+judge "(f): p1's tree known in the form before ([:tree]) excuses nothing" "$([ "$(run 'p1=tree=fail export=pass code=pass' --known "$d/known-f.edn")" != 0 ] && grep -q 'no status (a vector of levels' "$d/log"; echo $?)"
+kn '[:tree/fial]'
+judge "(f): the misspelling [:tree/fial] in the form before fails the run" "$([ "$(run '' --known "$d/known-f.edn")" != 0 ]; echo $?)"
+kn '{:tree :fial}'
+judge "(f): a misspelled status {:tree :fial} fails the run" "$([ "$(run '' --known "$d/known-f.edn")" != 0 ] && grep -q 'the status :fial is no failing status' "$d/log"; echo $?)"
+kn '{:tre :fail}'
+judge "(f): a misspelled level {:tre :fail} fails the run" "$([ "$(run '' --known "$d/known-f.edn")" != 0 ] && grep -q 'the level :tre is no level' "$d/log"; echo $?)"
 judge "control: every package passes" "$([ "$(run '')" = 0 ]; echo $?)"
 # the text level (arbace/repr/go.ae, bin/repr-go roundtrip --text): a known row names its status; at REV before 871 its
 # judgment was the expression of go.ae's `unknown` binding, taken from REV's file
@@ -69,6 +83,9 @@ textj() { # KNOWN DIFFER: the count of the differences the known rows do not exp
     ae -e "(require 'arbace.repr.go) (prn (count (arbace.repr.go/text-unknown $1 $2)))" 2>&1 | tail -1
   fi
 }
-judge "rule 3: the text level's src/a.go known as a difference, now not printed" "$([ "$(textj '{"src/a.go" "r"}' '[["src/a.go" :missing]]')" = 1 ]; echo $?)"
-judge "control: the text level's src/a.go known as a difference, differs at line 12" "$([ "$(textj '{"src/a.go" "r"}' '[["src/a.go" 12]]')" = 0 ]; echo $?)"
+judge "rule 3: the text level's src/a.go known as a difference, now not printed" "$([ "$(textj '{"src/a.go" {:status :differs :reason "r"}}' '[["src/a.go" :missing]]')" = 1 ]; echo $?)"
+judge "control: the text level's src/a.go known as a difference, differs at line 12" "$([ "$(textj '{"src/a.go" {:status :differs :reason "r"}}' '[["src/a.go" 12]]')" = 0 ]; echo $?)"
+judge "(b) and (f): the text level's src/a.go known by a bare reason (the form before) excuses nothing" "$([ "$(textj '{"src/a.go" "r"}' '[["src/a.go" 12]]')" = 1 ]; echo $?)"
+s=$( (judges_overlay arbace/repr/go.ae; ae -e "(require 'arbace.repr.go) (prn (mapv first (arbace.repr.go/text-known-bad {\"src/a.go\" {:status :mising :reason \"r\"} \"src/b.go\" \"r\" \"src/c.go\" {:status :missing :reason \"r\"}})))" 2>&1 | tail -1) )
+judge "(f): the text level's misspelled status :mising and a bare reason are rows it cannot hold ($s)" "$([ "$s" = '["src/a.go" "src/b.go"]' ]; echo $?)"
 judges_end

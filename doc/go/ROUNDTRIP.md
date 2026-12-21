@@ -60,15 +60,27 @@ one comparison per corpus entry in parallel (`-j`, default all cores), and write
 
 With `--reference`, an entry and level passing in the reference and not now (or missing from
 a run that includes it) is a regression and fails the run; without, any failure does, or,
-with `--known`, any failure not listed in the known-differences file (`[KIND "PATH" [LEVEL
-...] "reason"]` per line; the run also reports listed levels that now pass). `--record FILE`
+with `--known`, any failure not listed in the known-differences file (`[KIND "PATH" {LEVEL
+STATUS ...} "reason"]` per line; the run also reports listed levels that now pass). `--record FILE`
 writes the results as a reference: `results.edn` without times, date or candidate path. Queue 871's
 rule 2 (after-tag 214; the VM's recommendation, built so, for the user to rule): every entry of the corpus must have its line
 in the run (a worker killed before it printed one left no row, which neither the counts nor an entry new to the reference
 would miss); a run with entries without their line fails, naming them, and records nothing. Rule 3: a known level names the
-status it expects, `:LEVEL` a failure and `:LEVEL/error` an error (gocmp could not compare), and a level the reference records
-as not passing keeps its status (`fail -> error`, `skip -> fail` are regressions; until 871 a known level took either status
-and the reference held only its passes). Planted cases:
+status it expects, and a level the reference records as not passing keeps its status (`fail -> error`, `skip -> fail` are
+regressions; until 871 a known level took either status and the reference held only its passes).
+
+Decision (f), with (b) (871's round 3, on the user's ruling of 2026-12-21 that either notation stands if it ships with reap's
+reader, a reap self-test case and a check of the listed levels and statuses): a known entry names a status per level, the
+level -> status map `{:tree :fail :code :error}` (results.edn's shape; `:fail` the comparison found a difference, `:error`
+gocmp could not compare), chosen over the `:LEVEL/error` notation of the first round because it leaves Go no exception to (b):
+the form before, a vector of levels (`[:tree]`, a failure then; `[:tree/error]`, an error), names no status and excuses nothing,
+and the check fails on it ("no status (a vector of levels, the form before)"), as on a level or status it does not know (a
+misspelled `{:tree :fial}` or `{:tre :fail}`, or the old `[:tree/fial]`, which excused nothing silently). The text level's known
+rows are `{:status :differs :reason R}` (a difference at a line) or `{:status :missing :reason R}` (a file not printed); a
+bare reason (`:differs` before) excuses nothing, and a row it cannot hold (a bare reason, a status of another name) fails the
+text level ("TEXT KNOWN, NOT HELD"). No data moved: every Go known file was empty. bin/reap reads both forms so
+(test/reap/main.ae's `:roundtrip` and `:text-known`; F10: a `[:tree/error]` entry was classed `:fail`), with its self-test's
+cases. Planted cases:
 test/judges/go.bash (a stub Go and gocmp). repr/go's
 round trip keeps its references under `test/repr/go/` (`bin/repr-go roundtrip`,
 [CONVERTER-NOTES.md](CONVERTER-NOTES.md)). The environment overrides the defaults:

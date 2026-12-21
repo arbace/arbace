@@ -59,8 +59,9 @@
 #                        is a regression, and so is an entry missing here (default: none; any
 #                        failure fails the run)
 #   --record FILE        also write the results as a reference (without times or paths)
-#   --known FILE         the known differences, with their reasons (test/repr/go/roundtrip-known.edn):
-#                        failing levels listed there are expected (reported, not failures);
+#   --known FILE         the known differences, with their reasons (test/repr/go/roundtrip-tests-known.edn), entries
+#                        [KIND "PATH" {LEVEL STATUS ...} "reason"], STATUS :fail or :error (queue 871's decision (f)):
+#                        failing levels listed there with their status are expected (reported, not failures);
 #                        failing levels not listed are unexpected and fail the run (with
 #                        --reference too)
 #   --dirtests           the directory tests only (above); work directory GOOS-GOARCH-dirtests
@@ -476,12 +477,22 @@ run_controls() {
 run_controls
 trap 'rc=$?; [ "$rc" -eq 0 ] && [ "$ctl_status" -ne 0 ] && exit 1' EXIT
 
-# Known differences: lines "kind path level status" of FILE's entries [KIND "PATH" [LEVEL ...] "reason"]; queue 871, rule 3:
-# a level names the status it expects, :LEVEL a failure (fail), :LEVEL/error an error (gocmp could not compare)
+# Known differences: lines "kind path level status" of FILE's entries [KIND "PATH" {LEVEL STATUS ...} "reason"]. Queue 871,
+# rule 3 (decision (f), the user 2026-12-21: the level -> status map, results.edn's shape): a level names the status it expects,
+# :fail (the comparison found a difference) or :error (gocmp could not compare)
 known_levels() {
-  sed -n 's/^ *\[:\([a-z]*\) "\([^"]*\)" \[\([^]]*\)\].*/\1 \2 \3/p' "$1" |
-    awk '{ for (i = 3; i <= NF; i++) { l = substr($i, 2); s = "fail"; if (l ~ /\/error$/) { sub(/\/error$/, "", l); s = "error" }
-                                       print $1, $2, l, s } }'
+  sed -n 's/^ *\[:\([a-z]*\) "\([^"]*\)" {\([^}]*\)}.*/\1 \2 \3/p' "$1" |
+    awk '{ for (i = 3; i <= NF; i += 2) print $1, $2, substr($i, 2), substr($(i + 1), 2) }'
+}
+# The rows the judge cannot hold, one a line: an entry with a vector of levels, the form before 871's round 3 ([KIND "PATH"
+# [LEVEL ...] "reason"], :LEVEL then a failure and :LEVEL/error an error), which names no status and excuses nothing (decision
+# (b), strict); and a listed level or status the check does not know (a misspelled :tree :fial or :tre would excuse nothing,
+# silently: decision (f)'s check). Each fails the run
+known_bad() {
+  sed -n 's/^ *\[:\([a-z]*\) "\([^"]*\)" \[\([^]]*\)\].*/\1 \2 [\3]/p' "$1" |
+    awk '{ print "  " $1 " " $2 ": no status (a vector of levels, the form before; write {:LEVEL :fail|:error})" }'
+  known_levels "$1" | awk '$3 !~ /^(tree|export|code|run)$/ { print "  " $1 " " $2 ": the level :" $3 " is no level of the check (tree, export, code, run)" }
+                           $4 !~ /^(fail|error)$/ { print "  " $1 " " $2 " " $3 ": the status :" $4 " is no failing status (fail, error)" }'
 }
 
 # Regressions against a reference, else failures
@@ -514,12 +525,15 @@ if [ -n "$known" ]; then
   fixed=$(comm -13 "$work/known.failing" "$work/known.listed" |
           while read -r k p l _; do key_status "$results" | grep -q "^$k $p $l pass\$" && echo "  $k $p $l"; done)
   echo "known differences (${known#$root/}): $n_known failing levels as expected"
+  bad_known=$(known_bad "$known")
+  [ -z "$bad_known" ] || { echo "known differences the check cannot hold (${known#$root/}):"; echo "$bad_known"; }
   [ -n "$fixed" ] && { echo "known differences that now pass (update ${known#$root/}):"; echo "$fixed"; }
   if [ -n "$unexp" ]; then
     unexpected=$(echo "$unexp" | wc -l)
     echo "$unexpected unexpected failing entry levels; first ones:"
     echo "$unexp" | head -10 | sed 's/^/  /'
   fi
+  [ -z "$bad_known" ] || unexpected=$((unexpected + $(echo "$bad_known" | wc -l)))
 fi
 if [ -n "$reference" ]; then
   [ -f "$reference" ] || { echo "no reference $reference" >&2; exit 2; }

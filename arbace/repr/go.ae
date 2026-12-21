@@ -153,13 +153,24 @@
 
 (defn text-unknown
   "The differences of the text level that the known differences do not expect (queue 871, rule 3: a known row names the
-  status it expects): KNOWN maps a file's key to its reason, a difference at a line, or to {:status :missing :reason R}, a
-  file not printed; DIFFER the [key line-or-:missing] of the files that differ"
+  status it expects): KNOWN maps a file's key to {:status :differs :reason R}, a difference at a line, or to {:status
+  :missing :reason R}, a file not printed; a bare reason, the form before 871's round 3 (then :differs), names no status and
+  excuses nothing (decisions (b) and (f), the user 2026-12-21); DIFFER the [key line-or-:missing] of the files that differ"
   [known differ]
   (remove (fn [[k st]]
             (and (contains? known k)
-                 (= (let [v (get known k)] (if (map? v) (:status v) :differs)) (if (= :missing st) :missing :differs))))
+                 (= (let [v (get known k)] (when (map? v) (:status v))) (if (= :missing st) :missing :differs))))
           differ))
+
+(defn text-known-bad
+  "The text level's known rows the judge cannot hold (decision (f)'s check, queue 871): [key why] for a bare reason (no
+  status) and for a status the text level does not write (a misspelled :mising would excuse nothing, silently)"
+  [known]
+  (for [[k v] (sort-by key known)
+        :let [why (cond (not (map? v)) "no status (a bare reason, the form before; write {:status :differs|:missing :reason R})"
+                        (not (#{:differs :missing} (:status v))) (str "the status " (pr-str (:status v)) " is none the text level writes (:differs, :missing)"))]
+        :when why]
+    [k why]))
 
 (defn text-level
   "The text level of the round trip (mode :full): each printed file of the dump compared
@@ -329,15 +340,18 @@
           trs (keep :text ok)
           differ (mapcat :differ trs)
           unknown (text-unknown known differ)
+          known-bad (text-known-bad known)
+          unknown-keys (set (map first unknown))
           checked (set (mapcat :keys trs))
           differing (set (map first differ))
           ;; known differences of files checked that are now equal
           fixed (sort (filter #(and (checked %) (not (differing %))) (keys known)))]
       (when text?
         (doseq [[k line] (sort differ)]
-          (println (if (contains? known k) "TEXT known" "TEXT") k "line" line
+          (println (cond (not (contains? known k)) "TEXT" (unknown-keys k) "TEXT (known otherwise)" :else "TEXT known") k "line" line
                    (if (contains? known k) (str "(" (get known k) ")") "")))
         (doseq [k fixed] (println "TEXT fixed" k "(known as differing: remove it from the known differences)"))
+        (doseq [[k why] known-bad] (println "TEXT KNOWN, NOT HELD" k (str "(" why ")")))
         (println (format "text: %d files, %d byte-identical, %d differ (%d known, %d not known)"
                          (reduce + (map :files trs)) (- (reduce + (map :files trs)) (count differ))
                          (count differ) (- (count differ) (count unknown)) (count unknown))))
@@ -351,7 +365,7 @@
                                  :unplaced (vec unplaced)
                                  :text (when text? {:files (reduce + (map :files trs))
                                                     :differ (vec (sort differ))})}))))
-      (if (or (seq fails) (seq bad) (and text? (seq unknown))) 1 0))))
+      (if (or (seq fails) (seq bad) (and text? (or (seq unknown) (seq known-bad)))) 1 0))))
 
 (defn -main [& args]
   (let [[cmd & args] args
