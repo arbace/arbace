@@ -383,18 +383,26 @@
         classes (merge rule-classes (:classes known))
         mine (get-in known [:roundtrip corpus] {})
         record? (get opts "--record")
-        files (sort (keys oa))
+        ;; queue 871, rule 2: the files the round trip was planned for (--list: the corpus's list less the files the native
+        ;; reader refuses, bin/repr-python's roundtrip_one); one with no row of the original's dump is a read that died
+        ;; before it, a failure (:no-row), not a file the round trip never had
+        planned (when-let [l (get opts "--list")] (remove str/blank? (str/split-lines (slurp l))))
+        files (sort (distinct (concat (keys oa) planned)))
         text? (get opts "--text")
         res (into (sorted-map)
                   (for [r files]
                     (let [af (File. (str orig "/" r ".ae")) bf (File. (str cand "/" r ".ae"))]
-                      [r (if text?
+                      [r (cond
+                           (not (contains? oa r))
+                           {:level :no-row :message "no row of the original's dump: the read died before it reached the file"}
+                           text?
                            (judge-text r (slurp af) (get oa r) (get ob r) (get ct r))
+                           :else
                            (judge-file r (slurp af) (when (.exists bf) (slurp bf)) (get oa r) (get ob r) (get ct r)))])))
         failing (into (sorted-map) (filter (comp some? val) res))
         counts (frequencies (map :level (vals failing)))
         n (count files)
-        pass1 (- n (count (filter #(#{:rejected :helper :convert :print :printed-rejected :forms} (:level %)) (vals failing))))
+        pass1 (- n (count (filter #(#{:no-row :rejected :helper :convert :print :printed-rejected :forms} (:level %)) (vals failing))))
         pass2 (- pass1 (get counts (if text? :text :ast) 0))
         pass3 (- pass2 (get counts (if text? :marshal :code) 0))
         line (cond
@@ -596,7 +604,7 @@
     (case verb
       "convert" (do-convert (pa #{"--dumps" "--forms" "--printed" "--tsv"}))
       "print" (do-print (pa #{}))
-      "compare" (do-compare (pa #{"--corpus" "--orig" "--cand" "--orig-tsv" "--cand-tsv" "--convert-tsv" "--known" "--results" "--results-file" "--controls" "--printed" "--mutant-tsv"}))
+      "compare" (do-compare (pa #{"--corpus" "--orig" "--cand" "--orig-tsv" "--cand-tsv" "--convert-tsv" "--known" "--results" "--results-file" "--controls" "--printed" "--mutant-tsv" "--list"}))
       "convert-full" (do-convert-full (pa #{"--dumps" "--lines" "--forms" "--printed" "--tsv"}))
       "own-levels" (do-own-levels (pa #{"--base" "--tsv"}))
       (do (println "usage: -m arbace.repr.python convert|print|compare ...") (System/exit 2)))))

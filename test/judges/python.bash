@@ -27,6 +27,9 @@ judge "control: both files equal at the three levels pass" "$([ "$(cmp_rc "$d/or
 # rule 1: a planned file whose two dumps are empty (the read and the reread each died as it wrote)
 mkdir -p "$d/e/orig" "$d/e/cand"; : > "$d/e/orig/a.py.ae"; : > "$d/e/cand/a.py.ae"; rows "$d/e/oa" "a.py ok A1 C1 - S1"
 judge "rule 1: two empty dumps are no equal pair (the dump's reader refuses an empty text)" "$([ "$(cmp_rc "$d/e/orig" "$d/e/cand" "$d/e/oa" "$d/e/oa")" != 0 ]; echo $?)"
+# rule 2: the read died before b.py (the dump's TSV has a.py's row alone)
+rows "$d/oa1" "a.py ok A1 C1 - S1"
+judge "rule 2: a planned file with no row of the original's dump fails" "$([ "$(cmp_rc "$d/orig" "$d/cand" "$d/oa1" "$d/oa1" --list "$d/list")" = 1 ]; echo $?)"
 # rule 3: b.py known as :own-code-lines (level 3, the code: its ast equal), now different at level 2 (the ast)
 known '"b.py" {:class :own-code-lines}'
 rows "$d/ob-code" "a.py ok A1 C1 - S1" "b.py ok A2 C9 - S2"
