@@ -3416,7 +3416,7 @@ K3-BRIEF §3, each calling many of the unit's functions), and ci ran no `asm got
    with each operand `*c2r_pI`; the Rust calls it in an unsafe block with each operand's address, `&raw mut x`, declared in
    its extern block (arbace/kernel/c2r.ae's outline-stmt; translate-program's :outline and :outlined; shim-text). The
    Rust keeps every object: a local or a parameter (`mut`), a block-scope static, a file-scope object (made `static mut`,
-   `&raw mut` of a `static` being rustc's E0596). ci's lowering of the statement (its `do`, arbace.c.build's lower-asm) is
+   `&raw mut` of a `static` being rustc's E0596, which rust-front does not refuse: its gap, for its own queue). ci's lowering of the statement (its `do`, arbace.c.build's lower-asm) is
    ci's meaning of the asm and is not printed: the shim runs the asm. The function's rung is then its own (S, V, U, D), the
    asm no longer its cause. Options: (a) outline only where the shim cannot hold the function whole; (b) outline every asm
    statement, the whole-function shim retired (more Rust, but K3-D3 (a), as ruled, holds the shimmed functions in C); (c)
@@ -3452,9 +3452,10 @@ K3-BRIEF §3, each calling many of the unit's functions), and ci ran no `asm got
    statement's protocol is then judged at check time.
 5. **Fixtures and controls.** c2r-asm-outline.c (a local written and read, two parameters read by fpatan, a block-scope
    static and a file-scope object, main's own statement, a function whose address main takes; `c2r-run: equal`; refused at
-   3ffb56fff: `asm, no C shim: it calls scale, the unit's, not shimmed`), c2r-asm-goto.c (a `jmp %l[l_yes]`, an empty
-   template's fall-through, a list of two labels by `%l3`, main's in a loop; `c2r-run: equal`; at 3ffb56fff ci refused it,
-   "inline assembly", and c2r too), c2r-asm-goto-escape.c (refused, its reason pinned). c2r-asm-refusals.c's functions
+   3ffb56fff, `asm, no C shim: it names the file-scope object gain`, `its address taken`, `main holds it`),
+   c2r-asm-goto.c (a `jmp %l[l_yes]`, an empty template's fall-through, a list of two labels by `%l3`, main's in a loop;
+   `c2r-run: equal`; at 3ffb56fff ci refused an asm goto, "inline assembly", and c2r refused the functions, `it calls count,
+   the unit's, not shimmed`, `main holds it`), c2r-asm-goto-escape.c (refused, its reason pinned). c2r-asm-refusals.c's functions
    that only call or are called now outline (calls_plain, taken, names_fn, vararg, main). Controls: asm-outline-args (the
    call's addresses reversed: the run) and asm-goto-swap (the labels branched to in reverse order: the run).
 6. **865-D5, an internal object the shim owns** (831-D7 (b), as the task names it; main's note on 828's (e)). An object the
@@ -3483,7 +3484,8 @@ K3-BRIEF §3, each calling many of the unit's functions), and ci ran no `asm got
 9. **Fixture and control (865-D5).** c2r-tu-shim-static.c with its harness (an internal scalar the shimmed function reads
    and a Rust function writes, an internal counter the shimmed function writes and a Rust function reads, an internal
    `aligned(16)` array an external shimmed function indexes, an object the TU only declares and the harness defines; ci's
-   `3.000 7.000 9.000 7.000 3`, `c2r-run: equal`; refused at 3ffb56fff, "it names the file-scope object tu_cal"); in
+   `3.000 7.000 9.000 7.000 3`, `c2r-run: equal`; refused at 3ffb56fff, `it names the file-scope object h_bias` and
+   `... tu_table`); in
    c2r-asm-refusals.c names_obj (its object g internal) is now held whole. Control shim-static-dup (the Rust's own static
    besides the shim's: tu_set_cal writes one, the asm reads the other; the run).
 10. **What the kernel scan should count, per shape** (K3-BRIEF §3 gives no count by shape: its 22 own and 145 (51 distinct)
