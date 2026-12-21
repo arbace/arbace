@@ -129,7 +129,8 @@ them, the segments' flags the shortest that encode the form.
 Queue 871's rules (after-tag 214 and 215; the VM's recommendation, built so, for the user to rule): `wast --only LIST` holds
 the run to LIST's scripts (test/wasm/judge.ae's REPR_WASM_ONLY_SCRIPTS): a listed script that wrote no row fails as
 `no line: testsuite/SCRIPT`, and its recorded rows are the run's, so a missing one is `recorded, not run` (until 871 the
-run's set was taken from its own rows); and a recorded non-pass keeps its result and class (the class of its recorded reason):
+run's set was taken from its own rows); `roundtrip --only-list FILE` holds the run to FILE's ids (one recorded nowhere and
+not run: `no line: ID`); and a recorded non-pass keeps its result and class (the class of its recorded reason):
 another fails as `recorded as R C, now R2 C2` (every kind this judge serves: bin/wai's eval, go, aot and js records too). Two empty sides cannot meet: the judges compare in one process the module's bytes or
 text with its print, and an empty module has no magic (malformed). Planted cases: test/judges/wasm.bash.
 

@@ -46,4 +46,10 @@ judge "rule 2: --only lists b.wast, the run wrote no row of it (its 2 recorded r
 judge "rule 2: --only lists c.wast, recorded nowhere, the run wrote no row of it" "$([ "$(only "$d/ac.txt" "$d/rows-a.edn")" != 0 ]; echo $?)"
 judge "control: --only lists a.wast, its rows as recorded" "$([ "$(only "$d/a.txt" "$d/rows-a.edn")" = 0 ]; echo $?)"
 judge "rule 3: msg/a.wast#1 recorded :fail :messages fails now as :fail :internal" "$([ "$(only "$d/a.txt" "$d/rows-other.edn")" != 0 ]; echo $?)"
+# roundtrip --only-list (REPR_WASM_ONLY_IDS): a listed module recorded nowhere, the run with no line for it
+printf '["go/a.wasm" :pass ""]\n' > "$d/rt-rows.edn"; echo '[["go/a.wasm" :pass ""]]' > "$d/rt-results.edn"; printf 'go/a.wasm\ngo/b.wasm\n' > "$d/ids.txt"
+rtj() { REPR_WASM_ONLY_IDS=$1 ae -e "(do (load-file \"$judge_file\") nil)" -e "(wasm.judge/main \"t\" \"roundtrip\" \"$d/rt-results.edn\" \"$d/rt-rows.edn\" \"$d/classes.edn\" \"\" \"go\")" > "$d/out" 2>&1; echo $?; }
+judge "rule 2: roundtrip --only-list names go/b.wasm, recorded nowhere, no line for it" "$([ "$(rtj "$d/ids.txt")" != 0 ]; echo $?)"
+printf 'go/a.wasm\n' > "$d/ids-a.txt"
+judge "control: roundtrip --only-list names go/a.wasm, its row as recorded" "$([ "$(rtj "$d/ids-a.txt")" = 0 ]; echo $?)"
 judges_end
