@@ -52,4 +52,19 @@ judge "control: clang's samples run stays keyless" "$(! grep -q -- '--corpus' "$
 printf '{:key "x-essential"\n :files {\n  "x/a.C" :pass\n  "x/b.C" :pass\n }}\n' > "$scratch/res/own/x-essential.edn"
 cpp_work "$scratch/held" "$f" "$f" x-essential
 judge "rule 2: a keyed run lacking a recorded file fails" "$([ "$(rt_judge "$scratch/held" "$scratch/res")" = 1 ]; echo $?)"
+# rule 1 in the crossed controls (the review of 871, F9): subject a.C against reference b.C at level 1 (the only level with
+# both sides here); an empty side is no reading, so the control is left, not "fails as it must"
+ctl_work() { # DIR FORMS2-OF-A FORMS-OF-B: two files read, a.C's forms again and b.C's forms as given
+  local w=$1; mkdir -p "$w/forms" "$w/forms2"
+  printf 'a.C\tc++20\t-\t%s\t\nb.C\tc++20\t-\t%s\t\n' "$w/a.C" "$w/b.C" > "$w/list.tsv"
+  printf 'a.C\tok\t0\t{}\tsame\nb.C\tok\t0\t{}\tsame\n' > "$w/read.tsv"
+  printf '%s' "$2" > "$w/forms2/a.C.ae"; printf '%s' "$3" > "$w/forms/b.C.ae"
+  echo '[{:id "x" :subject "a.C" :reference "b.C"}]' > "$w/controls.edn"
+  REPR_CPP_JUDGE=own ae -e "(require 'arbace.repr.cpp.rtcheck) (prn (arbace.repr.cpp.rtcheck/controls \"$w\" \"$w/controls.edn\" [\"a.C\" \"b.C\"] identity))" > "$w.out" 2>&1
+}
+g='(in-ns (quote cpp.b)) (cpp/file "b.C" :std :c++20)'
+ctl_work "$scratch/ctl-empty" "" "$g"
+judge "rule 1: a crossed control whose subject's forms are empty is left, not a difference" "$(grep -q '^control x left: .*an empty side at l1' "$scratch/ctl-empty.out" && ! grep -q 'fails as it must' "$scratch/ctl-empty.out"; echo $?)"
+ctl_work "$scratch/ctl-both" "$f" "$g"
+judge "control: a crossed control with two forms files that differ fails as it must" "$(grep -q '^control x fails as it must (l1 differ)' "$scratch/ctl-both.out"; echo $?)"
 judges_end
