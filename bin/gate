@@ -1408,7 +1408,19 @@ gate_prune --cheap | tail -1 | sed 's/^/   /'
 
 sampler &
 sampler_pid=$!
-trap 'kill "$sampler_pid" 2>"$logs/sampler.err"' EXIT
+# a PID's process tree, children first (strace -f detaches its tracees on SIGTERM, so a parent is killed after them)
+tree_pids() { local c; for c in $(ps -o pid= --ppid "$1" 2>"$logs/tree.err"); do tree_pids "$c"; done; echo "$1"; }
+# at the gate's exit the sampler stops, and so do the builds beside the others (build.bg) when they were not waited for: a
+# run that failed before them (2026-12-20's final run: go-build failed, and cpp-runtime ran on in its cgroup, holding the
+# host's big lock, until it was killed by hand)
+gate_exit() {
+  kill "$sampler_pid" 2>"$logs/sampler.err"
+  if [ -n "${bgpid:-}" ] && kill -0 "$bgpid" 2>"$logs/tree.err"; then
+    echo "   gate: the builds beside the others stopped (${bgb[*]-}): the run ends before them"
+    kill $(tree_pids "$bgpid") 2>"$logs/tree.err"
+  fi
+}
+trap gate_exit EXIT
 
 # GT7's fix round: a reducer's watchdog that found it stalled (tools/gateaudit/watch.go) left NAME.reduce.stalled
 # beside the step's FIFO and killed the step: said loudly in the summary, and the gate fails
