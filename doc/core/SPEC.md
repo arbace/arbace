@@ -3455,3 +3455,38 @@ K3-BRIEF §3, each calling many of the unit's functions), and ci ran no `asm got
    "inline assembly", and c2r too), c2r-asm-goto-escape.c (refused, its reason pinned). c2r-asm-refusals.c's functions
    that only call or are called now outline (calls_plain, taken, names_fn, vararg, main). Controls: asm-outline-args (the
    call's addresses reversed: the run) and asm-goto-swap (the labels branched to in reverse order: the run).
+6. **865-D5, an internal object the shim owns** (831-D7 (b), as the task names it; main's note on 828's (e)). An object the
+   unit defines that a function the shim holds whole names, and that the Rust does not own by symbol (an internal one; any
+   object of a hosted program, whose statics are mangled), is the shim's: its definitions and declarations as written (its
+   initializer, its attributes, `aligned` too: the C declares and defines it), and at the shim's end its alias, `extern T
+   c2r_obj_U_NAME __attribute__((alias("NAME")));` (U the unit's, as the wrappers'), an external symbol for the internal
+   object (gcc takes an alias of a static object in its unit: gcc.c-torture/execute/alias-3.c, which ci runs equal, its
+   linker's `(alias ...)`). The Rust prints no static for it and names it by the alias, a `static mut` of its extern block,
+   so the shim's asm, its C and the Rust's functions share one object (place-of; shim-text's OWN). An object whose
+   initializer names a function or an object (the Rust's, internal: no C symbol) stays refused, the reason naming it (`it
+   names the file-scope object X, whose initializer names Y`). Options: (a) this; (b) the Rust owns it under
+   `export_name = "c2r_obj_U_NAME"` and the shim declares it with an asm label `extern T NAME __asm__("c2r_obj_U_NAME")`
+   (ci's linker reads no asm label: arbace.c.build links by the C name); (c) the object passed to the wrapper by address
+   (831-D7 (b)'s first wording: every call site's arguments changed, the C text no longer as written); (d) the object renamed
+   in the shim's text (a local of its name hides it: the rename by resolution, not by name). *Recommended and taken: (a).*
+7. **An object the unit only declares** (`extern T x;`, another unit's or libc's) named by a function the shim holds is
+   the shim's extern declaration as written, linked by symbol to the unit defining it (the harness's Rust under its C name,
+   828), as 831-D7's external object is: no longer refused. Not a decision: D7 (a)'s rule for objects defined elsewhere.
+8. **M6 and the outlined route.** 831's fix round refused a shim naming an external object whose attribute the Rust static
+   does not carry (`aligned`). The shim cannot hold such a function whole still; since 865-D1 its asm statement is outlined,
+   the object passed by its address, so the shim declares nothing of it and promises no alignment (c2r-tu-shim-aligned.c
+   now translates, `c2r-run: equal`). The Rust static's alignment (`aligned` not printed on statics) is the older gap the
+   review named, not the shim's.
+9. **Fixture and control (865-D5).** c2r-tu-shim-static.c with its harness (an internal scalar the shimmed function reads
+   and a Rust function writes, an internal counter the shimmed function writes and a Rust function reads, an internal
+   `aligned(16)` array an external shimmed function indexes, an object the TU only declares and the harness defines; ci's
+   `3.000 7.000 9.000 7.000 3`, `c2r-run: equal`; refused at 3ffb56fff, "it names the file-scope object tu_cal"); in
+   c2r-asm-refusals.c names_obj (its object g internal) is now held whole. Control shim-static-dup (the Rust's own static
+   besides the shim's: tu_set_cal writes one, the asm reads the other; the run).
+10. **What the kernel scan should count, per shape** (K3-BRIEF §3 gives no count by shape: its 22 own and 145 (51 distinct)
+   header functions holding asm are counted by function). For each function holding a non-empty asm statement: whether the
+   shim holds it whole (§15.12's conditions) or not, and then (a) its asm statements' operands: each a name (outlined) or an
+   expression (`"m"(var)` of a percpu variable is a name; `"+m"(v->counter)`, `"m"(*addr)` are expressions: not yet, 865-D2);
+   (b) asm goto statements, their templates (empty, one `jmp`, other: ci runs the first two only) and whether a label is
+   another function's (refused); (c) the file-scope objects a held function names: external (831-D7 (a)), internal with a
+   constant initializer (865-D5), internal with an initializer naming a function or object (refused), declared only (item 7).

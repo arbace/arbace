@@ -3,8 +3,9 @@
    (calls_plain), its address taken (taken: by main's pointer), a function named by address (names_fn), a file-scope object
    named (names_obj), variadic (vararg), an aggregate parameter by value (by_value: the route's extern ABI); main holding one.
    Since queue 865 (§15.18) such a function keeps its Rust and its asm statement alone is outlined into the shim when each
-   operand is a name: calls_plain, taken, names_fn, vararg and main; by_value's operand is an expression, so it stays
-   refused, both reasons named. Expected: refused c2r-asm.
+   operand is a name: calls_plain, taken, names_fn, vararg and main; names_obj's object g, internal, is the shim's (865-D5),
+   so the shim holds names_obj whole; by_value's operand is an expression, so it stays refused, both reasons named.
+   Expected: refused c2r-asm.
    c2r-expect: by_value c2r-asm asm, no C shim: a parameter of an aggregate type by value (the route's extern ABI, 817's M6); not outlined: the asm operand (+ (* (.-x p) (.-x p)) (* (.-y p) (.-y p))) not a name
    Arbace's own, EPL-1.0. */
 #include <stdarg.h>

@@ -1458,7 +1458,10 @@
                           (contains? (:vla-pvs @*f*) pv) (assoc :vla (get (:vla-pvs @*f*) pv)))))
                     :else
                     (case (:kind e)
-                      :obj (let [nm (:name e) v (get (:vars *p*) nm)]
+                      :obj (let [nm (:name e)
+                                 ;; (queue 865, 865-D5: an object the shim owns: its alias, the extern block's)
+                                 own (get (:shim-own *p*) nm)
+                                 v (when-not own (get (:vars *p*) nm))]
                              (when-not (or (:file-scope e) (extern-obj? e)) (machine! :static (str "the block-scope static " nm)))
                              (let [t (ct (or (:t e) (:c.type (attrs op))))
                                    ;; K3-S1: an extern array of no size (`extern T a[];`, another unit's) a [T; 0], indexed through
@@ -1466,13 +1469,13 @@
                                    r0 (when (and (not v) (= :array (:k t)) (not (and (integer? (:n t)) (pos? (long (:n t))))) (not (:vla t)))
                                         [:array (rtype (:of t)) 0])]
                              (when-not v
-                               (swap! (:externs *p*) assoc nm {:static (or r0 (rtype t))}))
+                               (swap! (:externs *p*) assoc (or own nm) {:static (or r0 (rtype t))}))
                              (when v (swap! (:statics *p*) conj nm))
                              ;; (queue 827: a static static-form prints `static mut` for holding a pointer, never written, read as
                              ;; one too: its bare read was rustc's E0133, use of mutable static, which the front's unsafety check found
                              ;; in c2r-tu-initcall.c's `match late { .. }`)
                              (if (or (not v) (contains? (:smut *p*) nm) (has-ptr? (rtype t)))
-                               (let [y (or (get (:rname *p*) nm) (symbol nm))]
+                               (let [y (if own (symbol own) (or (get (:rname *p*) nm) (symbol nm)))]
                                  (cond-> {:p (list '* (list '&raw 'mut y)) :sbase y :t (:c.type (attrs op)) :static nm :unsafe true :smut true}
                                    r0 (assoc :r r0)))
                                {:p (get (:rname *p*) nm) :t (:c.type (attrs op)) :static nm})))
@@ -4663,6 +4666,12 @@
   "K3-S5 (queue 831): the demo's panic handler's argument to panic(), what the handler judge finds in a Rust run's output"
   "c2r: a Rust panic")
 
+(defn- own-init-refs
+  "Queue 865 (865-D5): the first function or object an object's definitions' initializers name (its definitions, the unit.var
+  operations of its name), or nil: an object the C shim can own, its initializer C's alone."
+  [os]
+  (first (sort (mapcat #(concat (fn-refs %) (obj-refs %)) os))))
+
 (defn translate-program
   "A raised unit's Rust file: {:forms :ok bool :rungs {name :S|:V|:U|:D|:refused} :why {name [class why]} :census {name rung}
   :reached [names] :unsafe N :raw N}."
@@ -4713,7 +4722,13 @@
                                   fr (first (sort (fn-refs (:op f))))
                                   ;; (queue 831, main's note on 828's (e): an external object of a TU-shaped unit is the Rust's
                                   ;; no_mangle static since 828, the shim's extern declaration links it by symbol: no refusal)
-                                  orr (first (sort (remove #(and shape (contains? ext-vars %)) (obj-refs (:op f)))))
+                                  ;; (queue 865, 865-D5: an object the unit defines and the Rust does not own by symbol
+                                  ;; is the shim's, through an alias, when its initializer names no function and no object;
+                                  ;; one the unit only declares is the shim's extern declaration, linked by symbol)
+                                  orr (first (sort (for [o (obj-refs (:op f))
+                                                         :when (and (contains? vars o) (not (and shape (contains? ext-vars o)))
+                                                                    (own-init-refs (get vars o)))]
+                                                     o)))
                                   ;; (queue 831's fix round, M6: an external object whose GNU attribute the Rust static does
                                   ;; not carry, `aligned` the shim's declaration would promise and the definition not give)
                                   oat (first (sort (for [o (obj-refs (:op f)) :when (and shape (contains? ext-vars o))
@@ -4724,7 +4739,8 @@
                                           agg "a parameter of an aggregate type by value (the route's extern ABI, 817's M6)"
                                           (contains? taken-fns n) "its address taken (a Rust pointer would name no Rust function, 817's M2)"
                                           fr (str "it names the function " fr " by address")
-                                          orr (str "it names the file-scope object " orr)
+                                          orr (str "it names the file-scope object " orr
+                                                   (when-let [x (own-init-refs (get vars orr))] (str ", whose initializer names " x)))
                                           oat (str "it names the external object " (first oat) ", its attribute " (second oat)
                                                    " not carried by the Rust static"))]
                             :when w]
@@ -4765,6 +4781,12 @@
                                [:why (str w "; not outlined: " (or why2 "C2R_FAULT asm-no-outline"))]
                                [:outline (into {} (map-indexed (fn [i o] [(:id (k/op-opts o)) (str "c2r_stmt_" u "_" n "_" i)]) asms))])])))
         outline (into {} (for [[n [k v]] outl :when (= k :outline)] [n v]))
+        ;; queue 865 (865-D5, SPEC §15.18): the objects the unit defines that a shimmed function names and the Rust does not own
+        ;; by symbol (an internal one; any of a hosted program's): the shim's, as written, the Rust naming each by its alias
+        ;; c2r_obj_U_NAME (shim-text); C2R_FAULT shim-static-dup: the Rust's own static besides (the static duplicated)
+        shim-own (into (sorted-map) (for [f all-fns :when (contains? shims (:name f)) o (obj-refs (:op f))
+                                          :when (and (contains? vars o) (not (contains? ext-vars o)))]
+                                      [o (str "c2r_obj_" u "_" o)]))
         ;; the file-scope objects an outlined statement names: static mut, its address passed (`&raw mut` of a `static` is
         ;; rustc's E0596)
         asm-objs (set (for [[n _] outline o (own-ops (:op (fn-of n))) :when (= "mach.asm" (oname o))
@@ -4831,9 +4853,9 @@
                              (do (swap! used conj y) [(first (results o)) (symbol y)]))))
         externs (atom {})
         own-abort (own-abort? fns defined vars)
-        statics (atom (vec (concat (sort ext-vars) (sort (remove ext-vars used-vars)))))
+        statics (atom (vec (concat (sort ext-vars) (sort (remove #(or (ext-vars %) (and (shim-own %) (not (fault? "shim-static-dup")))) used-vars)))))
         rt (atom #{})]
-    (binding [*p* {:outline outline :outlined (atom {}) :otypes otypes :otags otags :shim-own {}
+    (binding [*p* {:outline outline :outlined (atom {}) :otypes otypes :otags otags :shim-own (if (fault? "shim-static-dup") {} shim-own)
                    :gattrs gattrs :recs recs :tdnames tdnames :shape shape :shims shims :ext-vars ext-vars :uchar uchar :no-builtin no-builtin :defined defined :rname rname :externs externs :vars vars :statics statics :rt rt
                    :snames (atom {}) :smembers (atom {}) :smut (into (into (static-muts unit) ext-vars) asm-objs) :taken (atom #{}) :bstatics (atom []) :strs (atom [])
                    :sbits (atom {}) :saligns (atom {}) :spacked (atom {}) :vtypes (atom {}) :vops (atom {})
@@ -5109,7 +5131,12 @@
          ;; queue 865: the outlined asm statements of the functions printed, each the shim's function (outline-stmt)
          :outlined (into (sorted-map) (for [[nm o] @(:outlined *p*) :when (contains? printed (:fn o))] [nm (:form o)]))
          ;; queue 831: the external objects the shimmed functions name, each declared extern in the shim (shim-text)
-         :shim-objs (set (for [f all-fns :when (contains? shims (:name f)) o (obj-refs (:op f)) :when (contains? ext-vars o)] o))
+         ;; (and since queue 865 the objects it names that the unit only declares, each the shim's extern declaration as
+         ;; written, linked by symbol to the unit defining it)
+         :shim-objs (set (for [f all-fns :when (contains? shims (:name f)) o (obj-refs (:op f))
+                               :when (or (contains? ext-vars o) (not (contains? vars o)))] o))
+         ;; queue 865: the objects the shim owns, each with its alias (shim-text)
+         :shim-own shim-own
          :rungs rungs :why why :vset v-set
          :census (into {} (for [f fns] [(:name f) (:rung (crung (:name f)))]))
          :reached (mapv :name fns)
@@ -5155,8 +5182,10 @@
   declared `extern` here (its definition's form without its initializer), linked by symbol.
   C2R_FAULT asm-shim-args: the wrapper's arguments reversed; shim-obj-static: an object a static of the shim's own (its
   definition's type, no initializer: another object, zero). OUTLINED (queue 865, SPEC §15.18): the outlined asm statements'
-  functions (translate-program's :outlined, {name c/defn}), after the wrappers."
-  [reads shims & [objs outlined]]
+  functions (translate-program's :outlined, {name c/defn}), after the wrappers. OWN (queue 865, 865-D5): the objects the
+  shim owns ({C name alias}), their definitions and declarations as written, each object's alias at the end, `extern T
+  c2r_obj_U_NAME __attribute__((alias(\"NAME\")));`, the symbol the Rust's extern block declares."
+  [reads shims & [objs outlined oobjs]]
   (when (or (seq shims) (seq outlined))
     (let [all (for [rd reads :when rd f (concat (:forms rd) (mapcat :forms (vals (:units rd))))] f)
           defn-of (fn [n] (first (filter #(and (seq? %) (= 'c/defn (first %)) (= n (str (second %)))) all)))
@@ -5169,17 +5198,27 @@
           objs (set objs)
           own (for [rd reads :when rd f (splice rd (:forms rd))
                     :when (or (not (seq? f)) (not (#{'c/defn 'c/var} (first f))) (and (= 'c/defn (first f)) (contains? shims (str (second f))))
-                              (and (= 'c/var (first f)) (symbol? (second f)) (contains? objs (str (second f)))))]
-                (if (and (seq? f) (= 'c/var (first f)))
+                              (and (= 'c/var (first f)) (symbol? (second f)) (or (contains? objs (str (second f))) (contains? oobjs (str (second f))))))]
+                (if (and (seq? f) (= 'c/var (first f)) (not (contains? oobjs (str (second f)))))
                   (list 'c/var (vary-meta (second f) #(if (fault? "shim-obj-static")
                                                          (-> % (dissoc :extern) (assoc :static true))
                                                          (-> % (dissoc :static) (assoc :extern true)))))
                   f))
+          owned (or oobjs {})
           ;; an object defined and declared more than once (a tentative definition, an earlier extern): its first declaration
+          ;; (an object the shim owns: each as written)
           own (let [seen (atom #{})]
                 (filter #(or (not (and (seq? %) (= 'c/var (first %))))
+                             (contains? owned (str (second %)))
                              (let [k (str (second %))] (when-not (@seen k) (swap! seen conj k) true)))
                         own))
+          ;; each owned object's alias, of its definition's type (the declaration with an initializer, else the last)
+          aliases (for [[n a] (sort owned)
+                        :let [ds (filter #(and (seq? %) (= 'c/var (first %)) (= n (str (second %)))) all)
+                              d (or (first (filter #(> (count %) 2) ds)) (last ds))]
+                        :when d]
+                    (list 'c/var (with-meta (symbol a) {:tag (:tag (meta (second d))) :extern true
+                                                        :c/after-attrs [(list '__attribute__ ['alias n])]})))
           ;; an external function its own symbol, no wrapper (817's review, M1)
           wraps (for [[n w] (sort shims) :when (not= n w) :let [d (defn-of n)] :when d]
                   (let [[_ nm ps] d
@@ -5188,7 +5227,7 @@
                         call (apply list (symbol n) (map #(with-meta % nil) args))
                         void? (= 'void (:tag (meta ps)))]
                     (list 'c/defn (with-meta (symbol w) (dissoc (meta nm) :static :inline :line)) ps (if void? call (list 'return call)))))]
-      (str "/* K3-S6's C shim (arbace.kernel.c2r's shim-text): printed by repr/c */\n" (cp/print-unit (concat own wraps (map val (sort-by key outlined))))))))
+      (str "/* K3-S6's C shim (arbace.kernel.c2r's shim-text): printed by repr/c */\n" (cp/print-unit (concat own wraps (map val (sort-by key outlined)) aliases))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the sample
@@ -5275,7 +5314,7 @@
      :vset (into (set (map #(str "tu/" %) (:vset r1))) (:vset r2))
      :census (merge (pre (:census r1)) (:census r2))
      :shims (:shims r2) :shims-tu (:shims r1) :shim-objs (:shim-objs r2) :shim-objs-tu (:shim-objs r1)
-     :outlined (:outlined r2) :outlined-tu (:outlined r1)
+     :outlined (:outlined r2) :outlined-tu (:outlined r1) :shim-own (:shim-own r2) :shim-own-tu (:shim-own r1)
      ;; K3-S5: the attributes judge's facts, the TU's internal symbols in its module (`~tu::N`)
      :attr-facts (vec (concat (for [[k n y a] (:attr-facts r1)] [k n (str/replace y #"^~" "~tu::") a]) (:attr-facts r2)))
      :syms-bad syms-bad
@@ -5349,10 +5388,10 @@
                                                  (spit (java.io.File. d "c.nodes") (link-text lib (if tu2 [(:unit tu) (:unit tu2)] [(:unit tu)])))
                                                  ;; K3-S6: the C shims, one a unit (817's review, H1), linked beside the Rust's lowered
                                                  ;; program by the judge: shim.c the program's (a pair's harness's), shim.tu.c a TU's
-                                                 (doseq [[fname rd shims objs outl] [["shim.c" (if tu2 (:read tu2) (:read tu)) (:shims r) (:shim-objs r) (:outlined r)]
-                                                                                     ["shim.tu.c" (when tu2 (:read tu)) (:shims-tu r) (:shim-objs-tu r) (:outlined-tu r)]]
+                                                 (doseq [[fname rd shims objs outl own] [["shim.c" (if tu2 (:read tu2) (:read tu)) (:shims r) (:shim-objs r) (:outlined r) (:shim-own r)]
+                                                                                         ["shim.tu.c" (when tu2 (:read tu)) (:shims-tu r) (:shim-objs-tu r) (:outlined-tu r) (:shim-own-tu r)]]
                                                          :let [sf (java.io.File. d ^String fname)]]
-                                                   (if-let [st (when rd (shim-text [rd] shims objs outl))] (spit sf st) (.delete sf)))
+                                                   (if-let [st (when rd (shim-text [rd] shims objs outl own))] (spit sf st) (.delete sf)))
                                                  ;; K3-S5 (queue 831): the handler judge's marker (handler.txt), the demo's handler's
                                                  (let [hf (java.io.File. d "handler.txt")]
                                                    (if-let [m (:handler r)] (spit hf (str m "\n")) (.delete hf)))
