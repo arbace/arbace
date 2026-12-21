@@ -27,6 +27,10 @@ judge "control: both files equal at the three levels pass" "$([ "$(cmp_rc "$d/or
 # rule 1: a planned file whose two dumps are empty (the read and the reread each died as it wrote)
 mkdir -p "$d/e/orig" "$d/e/cand"; : > "$d/e/orig/a.py.ae"; : > "$d/e/cand/a.py.ae"; rows "$d/e/oa" "a.py ok A1 C1 - S1"
 judge "rule 1: two empty dumps are no equal pair (the dump's reader refuses an empty text)" "$([ "$(cmp_rc "$d/e/orig" "$d/e/cand" "$d/e/oa" "$d/e/oa")" != 0 ]; echo $?)"
+# rule 1, the judge goes on (the review of 871, F9): a.py's dump of the original empty (the read died as it wrote it) is
+# a.py's :unreadable alone; b.py is judged and the summary printed
+mkdir -p "$d/u/orig"; : > "$d/u/orig/a.py.ae"; cp "$d/orig/b.py.ae" "$d/u/orig/"
+judge "rule 1: an empty dump is that file's :unreadable, and the judge prints its summary" "$([ "$(cmp_rc "$d/u/orig" "$d/cand" "$d/oa" "$d/oa" --list "$d/list")" = 1 ] && grep -q '^FAIL samples/a.py.*:unreadable' "$d/out" && grep -q '^roundtrip samples: 2 files: level 1 (forms, the print read natively) 1,' "$d/out"; echo $?)"
 # rule 2: the read died before b.py (the dump's TSV has a.py's row alone)
 rows "$d/oa1" "a.py ok A1 C1 - S1"
 judge "rule 2: a planned file with no row of the original's dump fails" "$([ "$(cmp_rc "$d/orig" "$d/cand" "$d/oa1" "$d/oa1" --list "$d/list")" = 1 ]; echo $?)"
