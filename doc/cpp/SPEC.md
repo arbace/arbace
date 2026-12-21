@@ -773,12 +773,13 @@ The C forms' §9 (directives as forms, macro invocations, `:full`'s text) with t
   `compiler-rt/include/CMakeLists.txt` installs its component `compiler-rt-headers` (`test/cpp/target.ae`'s `compiler-rt-plan`;
   `cpp/target/clang.edn`'s `:compiler-rt-include`, each file's sha256 pinned there, a file off its pin refusing the tree): the 17
   `sanitizer/` headers of `COMPILER_RT_BUILD_SANITIZERS` and `fuzzer/FuzzedDataProvider.h`, which the same option installs (the
-  tarball's `sanitizer/nsan_interface.h` is installed by no command). **Open for the user (the author's recommendation, as
-  built):** the build's options are the sanitizers' alone; memprof's `sanitizer/memprof_interface.h`, xray's three headers, orc's
-  `orc/c_api.h` and profile's two are not taken. No read of the corpora reaches them, and which of them Alpine's compiler-rt
-  package installs cannot be read here: neither its APKBUILD nor the package is pinned, and fetching one is a download the user
-  has not allowed. The alternative is CMake's defaults (every option on), which adds those seven. Once a compiler-rt package is
-  among the oracle's pins, `bin/repr-cpp target oracle` compares the headers with it and names each one the options leave out.
+  tarball's `sanitizer/nsan_interface.h` is installed by no command). **Ruled by the user (2026-12-21, "the 18, sanitizers
+  only"):** the build's options are the sanitizers' alone; memprof's `sanitizer/memprof_interface.h`, xray's three headers,
+  orc's `orc/c_api.h` and profile's two are not taken. No read of the corpora reaches them. CMake's defaults (every option on),
+  which would add those seven, are not taken. **Ruled by the user (2026-12-21, "no download"):** Alpine's compiler-rt package
+  is not pinned, so which of these headers it installs is not read here, and `bin/repr-cpp target oracle` has no package to
+  compare the 18 with. The oracle's clang keeps the asan row rejected (`test/repr/cpp/roundtrip-oracle.edn`, `--judge
+  clang`) while it has no compiler-rt.
 - **Predefined macros.** `test/cpp/host/predefined/{gxx,clang}/STD.h`: g++'s 495 (c++23) and clang's 502; the two sets differ
   (compiler-specific `__GNUC__`/`__clang__`, `__VERSION__`, `__cpp_*` feature macros of different dates, `__STDC_UTF_16__`
   and so on). The preprocessor uses **clang's** (the oracle's AST is made with them); the judge's set is data for the
