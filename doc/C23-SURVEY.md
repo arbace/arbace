@@ -6841,3 +6841,42 @@ reads about twice as fast); KDS21 header units or a parse cache across units (ea
 lever for K2's budget, CS30 (a)); KDS22 ci's checker over the kernel's units (K1 read and printed, did not check); KDS23 stage 0's
 stack for deep nesting (torture-compile's limits-* overflow the compiled parse too); KDS24 the boot-level mutant (a printed unit's
 constant changed must change the transcript), beside the object-level controls.
+
+## As built: queue 871's rules in C's round-trip judges (the VM, 2026-12-21; branch `judges-871-1220` from main `3bf08310f`)
+
+Queue 871's step 5 (after-tag items 212 to 215) holds every crop's round-trip judge to three rules. In C:
+
+- **Rule 1** (two empty or missing sides never compare equal): C's levels 1 and 2 compare in-process (the source read, printed
+  and read again by one process, `rtcheck/check-file`): no side another step wrote, so nothing changes. An empty source is an
+  empty translation unit and its round trip is judged as any other. Levels 3 and 4 compare gcc's objects and runs only when gcc
+  exited 0 on both sides.
+- **Rule 2** (a job that dies without its line fails the count):
+  - C23's judges (`arbace.repr.c.c23check/judge`, `test/c/c23records.ae`) plan the corpus's files, `test/c/c23/*.c`. A planned
+    file with no row in forms.tsv answers `0 no line` and fails. Before, a round trip that died before writing forms.tsv judged
+    0 files and passed.
+  - The corpora's levels 3 and 4 (the oracle tier's xargs jobs) hold their rows to gcc3.list. A planned file without its row is
+    `no-line`, a failing level no class accounts for.
+- **Rule 3** (a known row names the status it expects):
+  - An expected C23 failure's reason names its judge, the leading number of its reason (`"1: musl ..."`). The file is expected
+    only at that judge, and any other fails.
+  - A known file of the corpora's round trip is known only when every level it fails is one its class accounts for
+    (`rtcheck/class-levels`). A class the table does not name accounts for none.
+  - No record changes form.
+
+**Proposed (DECISIONs for the user; built as recommended):**
+- **871-C1:** C23's plan is the directory's `*.c` (corpus c23's `:select`), not forms.tsv's rows.
+- **871-C2:** an expected failure's judge is its reason's leading number.
+- **871-C3:** the classes' levels, in `rtcheck/class-levels`:
+  - `:objects`, `:objects-layout`, `:objects-macro-body`: level 3;
+  - `:run-address`: level 4;
+  - `:eval-limits` and `:converter-gap`: the read, the acceptance and levels 1-2;
+  - `:assembler`, `:cc-grammar`, `:self-include`, `:split-declaration`: the read and the acceptance;
+  - `:print-grammar`: levels 1 and 3;
+  - `:macro-context` and `:reexpansion`: levels 1 to 4.
+
+  Only `:eval-limits` (6 entries) and `:objects-layout` (2) are used today. Both results rows recorded `:known` (shell.c,
+  sqlite3.c: l3 differ) fit.
+- **871-C4:** a missing level-3 or level-4 row fails as `no-line`.
+
+The planted cases are in `test/judges/c.bash`. arbace/repr/c/ and bin/lib/repr-c/ are embedded (gate_key), so main's next build
+rekeys.

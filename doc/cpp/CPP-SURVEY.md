@@ -15386,3 +15386,25 @@ mirror.latigo.net, `apk verify` OK) are extracted into the main checkout's `.tmp
 RUNPATH is the system's /usr/lib/llvm23/lib) and clang's configuration directory on the tree's. This crop reads: C++'s oracle clang++ (the host :cxx: ARBACE_CLANGXX; `bin/repr-cpp host check`, whose search list now names the tree's resource directory without its prefix, and `pins check`; cppi record-ir and CPPI_LIVE). The host's packages are
 free to follow edge or to go; the alternatives (patchelf on the binaries: not installed and it changes their bytes, so the identity; a
 chroot or a copy of the 23.1.5 files over /usr/lib/llvm23: apk's) were left.
+
+## As built: queue 871's rules in C++'s round-trip judge (the VM, 2026-12-21; branch `judges-871-1220` from main `3bf08310f`)
+
+Queue 871's step 5 (after-tag items 212 to 215), in `arbace.repr.cpp.rtcheck`:
+
+- **Rule 1** (two empty or missing sides never compare equal): `same?` took two empty files as equal, so two empty forms files
+  passed level 1. It now refuses a missing or empty side. A read's forms file is never empty: an empty source's holds its
+  `in-ns` and `cpp/file`, checked by a native read of a 0-byte file. A dump or an object is never empty either.
+- **Rule 2** (a job that dies without its line fails the count): rows are made per planned name. A keyed list is held to its
+  record's names, and that was already so. `bin/repr-cpp roundtrip-corpus samples` ran keyless, so
+  `roundtrip-results/own/samples.edn` was never read. Under the own judge it is now keyed `samples` and held to that record (its
+  nine files, all `:pass`). Under clang's judge it stays keyless: there is no oracle record of samples.
+- **Rule 3** (a known row names the status it expects): under `--judge own`, a failing file no known row lists was given a
+  class on the spot, and that class always fitted. A keyed list's record names the class, and a changed one fails, as before.
+  With no record, nothing names it: the file fails, "the own judge's class, held by no known row or record".
+
+**Proposed (DECISIONs for the user; built as recommended):**
+- **871-CPP1:** an empty or missing side never equals another, at every level `same?` compares.
+- **871-CPP2:** the own judge's samples run is keyed, held to `own/samples.edn`.
+- **871-CPP3:** the own judge's invented class needs a record that holds it.
+
+The planted cases are in `test/judges/cpp.bash`. arbace/repr/cpp/rtcheck.ae and bin/lib/repr-cpp are embedded (gate_key).

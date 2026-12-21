@@ -579,3 +579,24 @@ modular-format, `Missing funclet token on intrinsic call`, the logical-pointer a
 a few lexer cases (`*/` at the top, `u0x` integers), AutoUpgrade's rewrites beyond the old forms named above (x86
 intrinsics' signatures are not judged, targets' unknown implicit intrinsics are taken), and the order of opt's output where it
 depends on the use lists (two users of one intrinsic).
+
+### 6.3 Queue 871's rules in the check (the VM, 2026-12-21; branch `judges-871-1220` from main `3bf08310f`)
+
+Queue 871's step 5 (after-tag items 212 to 215), in `bin/repr-llvm check`'s record check:
+
+- **Rule 1** (two empty or missing sides never compare equal): the round trip compares in-process (the module read, printed and
+  read again by one process). The verifier's verdict of a print the round trip did not write is `none`. An empty module is an
+  empty program and is judged as any other.
+- **Rule 2** (a job that dies without its line fails the count): the run's rows were held to the record only for the rows the
+  run had.
+  - Now the plan (WORK/list) is read. A planned module without its row fails ("no line").
+  - In a whole run (neither `--essential` nor `--only`), a recorded module the plan no longer has fails.
+  - Every family's plan equals its record's ids today: 304 for roundtrip-llvmtest and 1009 for verify-llvmtest, compared by hand.
+- **Rule 3** (a known row names the status it expects): a recorded non-pass that came back as another non-pass was only printed
+  as "changed". It now fails. Every check record of test/llvm/ holds `:pass` rows only, so no verdict moves.
+
+**Proposed (DECISIONs for the user; built as recommended):**
+- **871-LL1:** the check reads the plan, and in a whole run the record's ids too.
+- **871-LL2:** a recorded non-pass holds to its status.
+
+The planted cases are in `test/judges/llvm.bash`.
