@@ -2829,8 +2829,18 @@
   [t]
   (let [t (ct t)] (boolean (and (map? t) (= :array (:k t)) (:vla t) (nil? (:n t))))))
 
+(declare declare!*)
 (defn- declare!
-  "A place.local or place.param's Rust name, registered."
+  "A place.local or place.param's Rust name, registered; its C name's declarations in the function so far (:cnames, queue
+  865: an outlined asm statement's operands found by name, outline-stmt)."
+  [op]
+  (let [a (attrs op)
+        nm (or (:c.name a) (:name (:c.res a)))
+        s (declare!* op)]
+    (swap! *f* update-in [:cnames nm] (fnil conj []) {:pv (first (results op)) :op op})
+    s))
+
+(defn- declare!*
   [op]
   (let [a (attrs op)
         nm (or (:c.name a) (:name (:c.res a)) (machine! :shape "a declaration of no name"))
@@ -3354,6 +3364,100 @@
              ;; C2R_FAULT vla-leak: the block the declaration took last kept (and none freed at the exits: alloca-exits)
              :init (in-unsafe (list 'as (list (rt! (if (fault? "vla-leak") "vla_keep" "vla")) (list '&raw 'mut slot) len es) (ty-form {:ptr er})))}])))
 
+;; queue 865 (K3-S6, SPEC §15.18): an asm statement outlined into the C shim
+(defn- asm-parts
+  "An asm statement's form (a mach.asm's :c.form, the form repr/c read) and its sections, {:outputs :inputs :clobbers :goto}."
+  [op]
+  (let [f (cs/undatum (:c.form (attrs op)))
+        [_ _ & kvs] f]
+    [f (if (even? (count kvs)) (apply hash-map kvs) {})]))
+
+(defn- operand-expr "An asm operand's expression: `[c e]` or `[[name] c e]`." [o] (last (vec o)))
+
+(defn- lowered-asm
+  "A scf.scope that is ci's lowering of an asm statement running an instruction (arbace.c.build's lower-asm: `(do (c/asm ..)
+  STMT...)`, the asm first, marked :ci/lowered): its mach.asm; else nil. Its other operations are ci's meaning of the asm,
+  which the outlined statement's shim runs instead."
+  [op]
+  (let [a (attrs op)
+        [o] (region-ops (first (regions op)))]
+    (when (and (= 'do (un (:c.head a))) o (= "mach.asm" (oname o)) (not (barrier-asm? o))
+               (some :ci/lowered (first (form-metas (:c.form (attrs o))))))
+      o)))
+
+(defn- outline-stmt
+  "Queue 865 (K3-S6, SPEC §15.18): an asm statement running an instruction in a function the C shim cannot hold whole
+  (translate-program's :outline), outlined: the statement alone a function of the shim, `void c2r_stmt_U_F_K(T0 *c2r_p0, ...)`
+  (an asm goto's `int`, its value the label taken: 0 none, I the I-th), each operand a name passed by its address, the
+  statement as written with each operand `*c2r_pI`; the Rust keeps every object and calls it, an asm goto's value branching
+  to its labels (goto's tiers, a c2r$goto each). An operand a local, a parameter, a block-scope static or a file-scope object
+  (one declaration of its name in the function so far, not also a file-scope object's: a name read here, not the checker's
+  resolution), of a type its declaration writes; anything else not yet. The shim's function registered in :outlined.
+  C2R_FAULT asm-outline-args: the call's arguments reversed (a wrong operand); asm-goto-swap: the labels' order reversed
+  (a label swapped)."
+  [op]
+  (let [nm (get-in (:outline *p*) [(:cname @*f*) (:id (k/op-opts op))])
+        _ (when-not nm (machine! :asm "inline assembly"))
+        [f m] (asm-parts op)
+        ops (vec (concat (:outputs m) (:inputs m)))
+        labels (mapv name (:goto m))
+        arg (fn [o]
+              (let [e (operand-expr o)
+                    x (when (symbol? e) (name e))
+                    _ (when-not x (machine! :asm (str "an asm operand not a name (" (pr-str e) "): not yet outlined")))
+                    ds (vec (distinct (map :pv (get (:cnames @*f*) x))))
+                    gv (contains? (:vars *p*) x)]
+                (cond
+                  (> (count ds) 1) (machine! :asm (str "the asm operand " x " declared twice in the function: not yet outlined"))
+                  (and (seq ds) gv) (machine! :asm (str "the asm operand " x " a local's and a file-scope object's name: not yet outlined"))
+                  (seq ds)
+                  (let [pv (first ds)
+                        d (first (filter #(= pv (:pv %)) (get (:cnames @*f*) x)))
+                        a (attrs (:op d))
+                        sym (get (:names @*f*) pv)
+                        tag (if (= "place.param" (oname (:op d))) (get (:ptags @*f*) x) (get-in a [:c.res :m :tag]))]
+                    (when (or (contains? (:va @*f*) pv) (contains? (:vap @*f*) pv) (contains? (:vla-pvs @*f*) pv))
+                      (machine! :asm (str "the asm operand " x " a va_list or a variable length array: not yet outlined")))
+                    (when-not (and sym tag) (machine! :asm (str "the asm operand " x " of no declared type: not yet outlined")))
+                    (when-not (contains? (:slocals @*f*) pv) (swap! *f* update :mut conj pv))
+                    {:e (list '&raw 'mut sym) :t (:c.type a) :tag (cs/undatum tag)})
+                  gv
+                  (let [own (get (:shim-own *p*) x)
+                        t (get (:otypes *p*) x)
+                        y (if own (symbol own) (or (get (:rname *p*) x) (symbol x)))]
+                    (when-not (and t (get (:otags *p*) x)) (machine! :asm (str "the asm operand " x " of no declared type: not yet outlined")))
+                    (if own
+                      (swap! (:externs *p*) assoc own {:static (rtype t)})
+                      (swap! (:statics *p*) conj x))
+                    {:e (list '&raw 'mut y) :t t :tag (get (:otags *p*) x)})
+                  :else (machine! :asm (str "the asm operand " x " not an object of the function or the unit: not yet outlined")))))
+        args (mapv arg ops)
+        ft {:k :fn :params (mapv (fn [a] {:k :ptr :to (:t a)}) args) :ret (if (seq labels) {:k :int} {:k :void}) :proto true :variadic false}
+        _ (swap! (:externs *p*) assoc nm {:t ft})
+        ;; the shim's function: the statement as written, each operand *c2r_pI (the arguments' order the call's)
+        ps (vec (for [[i a] (map-indexed vector args)] (with-meta (symbol (str "c2r_p" i)) {:tag (list '* (:tag a))})))
+        pidx (into {} (map-indexed (fn [i _] [i (symbol (str "c2r_p" i))]) ops))
+        k (volatile! -1)
+        swap-op (fn [o] (let [v (vec o)] (vswap! k inc) (assoc v (dec (count v)) (list 'arbace.core/deref (pidx @k)))))
+        g (apply list 'c/asm (second f)
+                 (mapcat (fn [[key v]] [key (if (#{:outputs :inputs} key) (with-meta (mapv swap-op v) (meta v)) v)])
+                         (partition 2 (drop 2 f))))
+        g (with-meta g (dissoc (meta f) :line :ci/lowered))
+        body (if (seq labels)
+               (concat [g (list 'return 0)] (mapcat (fn [i l] [(list 'label (keyword l)) (list 'return (inc i))]) (range) labels))
+               [g])
+        _ (swap! (:outlined *p*) assoc nm {:fn (:cname @*f*)
+                                            :form (apply list 'c/defn (symbol nm) (with-meta (if (seq ps) ps ['void]) {:tag (if (seq labels) 'int 'void)}) body)})
+        call (in-unsafe (apply list (symbol nm) ((if (fault? "asm-outline-args") reverse identity) (map :e args))))]
+    (if (seq labels)
+      (let [t (fresh! "g")
+            ls (if (fault? "asm-goto-swap") (vec (reverse labels)) labels)
+            br (reduce (fn [acc [i l]]
+                         (apply list 'if (list '== t (lit-form (inc i) 'i32)) (list 'c2r$goto l) (when acc [(list 'else acc)])))
+                       nil (reverse (map-indexed vector ls)))]
+        [(list 'let t call) br])
+      [call])))
+
 (defn- block-stmts* [ops spliced?]
   (let [;; a declaration of several declarators with a type defined in it (`struct { int i; } s, *sp;`: cstruct's unit.group,
         ;; 980506-2) its declarations in place, in the block
@@ -3376,7 +3480,9 @@
           ;; a nested function (§15.3): a function of the module, printed there
           (= n "unit.defn") nil
           ;; an asm statement that runs no instruction (barrier-asm?; any other refused before printing, c2r-asm)
-          (= n "mach.asm") (when-not (barrier-asm? op) (machine! :asm "inline assembly"))
+          ;; (queue 865: one in a function the shim cannot hold whole outlined, outline-stmt)
+          (= n "mach.asm") (when-not (barrier-asm? op) (doseq [x (outline-stmt op)] (.add out x)))
+          (and (= n "scf.scope") (lowered-asm op)) (doseq [x (outline-stmt (lowered-asm op))] (.add out x))
           ;; an object a nested function names: its static set where C initializes it
           (and (= n "place.init") (contains? (:frames @*f*) (first (operands op))))
           (let [[p v] (operands op)
@@ -3700,7 +3806,10 @@
       (binding [*f* (atom (cond-> {:names (into {} (for [[v cp] caps] [v (:sym cp)])) :mut #{} :n 0 :labels 0 :used #{} :unsafe 0 :raw 0
                                    :decls {} :callees #{} :slocals (set (keys caps)) :frames (set (keys caps))
                                    :fname (str (get (:rname *p*) name)) :cname name
-                                   :folds (fold-heads op) :ret rt :ret-bool (and (not void?) (bool-c? ret))}
+                                   :folds (fold-heads op) :ret rt :ret-bool (and (not void?) (bool-c? ret))
+                                   ;; queue 865: each parameter's type as its declaration writes it (outline-stmt)
+                                   :ptags (into {} (for [[path e] (:c.sub (attrs op)) :when (and (= 2 (count path)) (= 2 (first path)) (:name e))]
+                                                     [(:name e) (get-in e [:m :tag])]))}
                             dispatch (merge {:dispatch true :dcases {} :dnames #{'st}} (d-plan op))))
                 *uses* (function-uses op)
                 *cons* (consumers op)
@@ -4633,6 +4742,40 @@
                                                       (fault? "asm-unqualified") (str "c2r_asm_" n)
                                                       :else (str "c2r_asm_" u "_" n))]))
                                   w]))))
+        ;; queue 865 (K3-S6, SPEC §15.18): a function holding an asm statement that runs an instruction which the shim cannot
+        ;; hold whole (shim-why: main, variadic, its address taken, a call of the unit's function not shimmed, ...) keeps its
+        ;; Rust: each of its own asm statements (none of a nested function's, which is its own) outlined into the shim
+        ;; (outline-stmt), when each operand is a name and each asm goto's label the function's own; else refused as before,
+        ;; the reason naming both. {function {statement's op id c2r_stmt_U_F_K}}
+        u (subs (sha256-hex (str (or (:path link) id))) 0 8)
+        own-ops (fn own-ops [op] (mapcat (fn [r] (mapcat (fn [o] (cons o (when-not (= "unit.defn" (oname o)) (own-ops o)))) (region-ops r)))
+                                         (regions op)))
+        fn-of (into {} (for [f fns] [(:name f) f]))
+        outl (into {} (for [[n w] shim-why :let [f (fn-of n)] :when f]
+                        (let [os (own-ops (:op f))
+                              asms (filterv #(and (= "mach.asm" (oname %)) (not (barrier-asm? %))) os)
+                              labels (set (for [o os :when (= "cf.label" (oname o))] (name (second (un (:c.form (attrs o)))))))
+                              why2 (first (for [o asms :let [[_ m] (asm-parts o)]
+                                                x (concat (for [op (concat (:outputs m) (:inputs m)) :let [e (operand-expr op)] :when (not (symbol? e))]
+                                                            (str "the asm operand " (pr-str e) " not a name"))
+                                                          (for [l (map name (:goto m)) :when (not (labels l))]
+                                                            (str "the asm goto's label " l " not the function's own (it escapes the function)")))]
+                                            x))]
+                          [n (if (or why2 (fault? "asm-no-outline"))
+                               [:why (str w "; not outlined: " (or why2 "C2R_FAULT asm-no-outline"))]
+                               [:outline (into {} (map-indexed (fn [i o] [(:id (k/op-opts o)) (str "c2r_stmt_" u "_" n "_" i)]) asms))])])))
+        outline (into {} (for [[n [k v]] outl :when (= k :outline)] [n v]))
+        ;; the file-scope objects an outlined statement names: static mut, its address passed (`&raw mut` of a `static` is
+        ;; rustc's E0596)
+        asm-objs (set (for [[n _] outline o (own-ops (:op (fn-of n))) :when (= "mach.asm" (oname o))
+                            :let [[_ m] (asm-parts o)] op (concat (:outputs m) (:inputs m)) :let [e (operand-expr op)]
+                            :when (and (symbol? e) (contains? vars (name e)))]
+                        (name e)))
+        shim-why (into {} (for [[n w] shim-why] [n (if-let [[k v] (outl n)] (if (= k :why) v w) w)]))
+        shim-why (apply dissoc shim-why (keys outline))
+        otypes (into {} (for [[nm os] vars :let [e (get-in (attrs (first os)) [:c.sub [1]])]] [nm (:t e)]))
+        otags (into {} (for [[nm os] vars :let [e (get-in (attrs (first os)) [:c.sub [1]])] :when (get-in e [:m :tag])]
+                         [nm (cs/undatum (get-in e [:m :tag]))]))
         rname (into {} (for [n (concat defined (keys vars))] [n (if (= n "main") 'main (rust-name n))]))
         ;; GNU's nested functions (§15.3): their captured objects statics of the module, each named by its owner
         nf (nested-frames tus all-fns facts)
@@ -4690,8 +4833,9 @@
         own-abort (own-abort? fns defined vars)
         statics (atom (vec (concat (sort ext-vars) (sort (remove ext-vars used-vars)))))
         rt (atom #{})]
-    (binding [*p* {:gattrs gattrs :recs recs :tdnames tdnames :shape shape :shims shims :ext-vars ext-vars :uchar uchar :no-builtin no-builtin :defined defined :rname rname :externs externs :vars vars :statics statics :rt rt
-                   :snames (atom {}) :smembers (atom {}) :smut (into (static-muts unit) ext-vars) :taken (atom #{}) :bstatics (atom []) :strs (atom [])
+    (binding [*p* {:outline outline :outlined (atom {}) :otypes otypes :otags otags :shim-own {}
+                   :gattrs gattrs :recs recs :tdnames tdnames :shape shape :shims shims :ext-vars ext-vars :uchar uchar :no-builtin no-builtin :defined defined :rname rname :externs externs :vars vars :statics statics :rt rt
+                   :snames (atom {}) :smembers (atom {}) :smut (into (into (static-muts unit) ext-vars) asm-objs) :taken (atom #{}) :bstatics (atom []) :strs (atom [])
                    :sbits (atom {}) :saligns (atom {}) :spacked (atom {}) :vtypes (atom {}) :vops (atom {})
                    :va-names (va-names unit)
                    :ftop (:ftop nf) :fcaps fcaps :fbad (:fbad nf) :ndup ndup :fesc fesc :bsnames bsnames
@@ -4701,7 +4845,7 @@
                                  ;; a variadic definition printed (§15.3's variadics): census's cause no rung of c2r's
                                  ;; an asm statement that runs no instruction (queue 767): census's :asm no refusal
                                  cr (when fc (census-rung (update fc :machine #(cond-> (disj % :variadic-definition)
-                                                                                 (barrier-asms? (:op f)) (disj :asm)
+                                                                                 (or (barrier-asms? (:op f)) (contains? outline (:name f))) (disj :asm)
                                                                                  (alloca-only? (:op f)) (disj :frame-builtin)))))]
                              [f (cond
                                   (contains? shims (:name f)) {:rung :C :shim true :class "c2r-asm" :why (str "a C shim's, " (get shims (:name f)))}
@@ -4962,6 +5106,8 @@
                    ;; (C2R_FAULT attr-alias-self: the fact's target its own name, W1)
                    ["alias" (:name e) (str "=" (:name e)) (str "=" (if (fault? "attr-alias-self") (:name e) target))])))))
          :shims shims
+         ;; queue 865: the outlined asm statements of the functions printed, each the shim's function (outline-stmt)
+         :outlined (into (sorted-map) (for [[nm o] @(:outlined *p*) :when (contains? printed (:fn o))] [nm (:form o)]))
          ;; queue 831: the external objects the shimmed functions name, each declared extern in the shim (shim-text)
          :shim-objs (set (for [f all-fns :when (contains? shims (:name f)) o (obj-refs (:op f)) :when (contains? ext-vars o)] o))
          :rungs rungs :why why :vset v-set
@@ -5008,9 +5154,10 @@
   nil when there is none. OBJS (queue 831): the external objects a shimmed function names, each the Rust's no_mangle static,
   declared `extern` here (its definition's form without its initializer), linked by symbol.
   C2R_FAULT asm-shim-args: the wrapper's arguments reversed; shim-obj-static: an object a static of the shim's own (its
-  definition's type, no initializer: another object, zero)."
-  [reads shims & [objs]]
-  (when (seq shims)
+  definition's type, no initializer: another object, zero). OUTLINED (queue 865, SPEC §15.18): the outlined asm statements'
+  functions (translate-program's :outlined, {name c/defn}), after the wrappers."
+  [reads shims & [objs outlined]]
+  (when (or (seq shims) (seq outlined))
     (let [all (for [rd reads :when rd f (concat (:forms rd) (mapcat :forms (vals (:units rd))))] f)
           defn-of (fn [n] (first (filter #(and (seq? %) (= 'c/defn (first %)) (= n (str (second %)))) all)))
           ;; a local header's forms spliced in its include's place (the shim is printed and read elsewhere), a system one's kept
@@ -5041,7 +5188,7 @@
                         call (apply list (symbol n) (map #(with-meta % nil) args))
                         void? (= 'void (:tag (meta ps)))]
                     (list 'c/defn (with-meta (symbol w) (dissoc (meta nm) :static :inline :line)) ps (if void? call (list 'return call)))))]
-      (str "/* K3-S6's C shim (arbace.kernel.c2r's shim-text): printed by repr/c */\n" (cp/print-unit (concat own wraps))))))
+      (str "/* K3-S6's C shim (arbace.kernel.c2r's shim-text): printed by repr/c */\n" (cp/print-unit (concat own wraps (map val (sort-by key outlined))))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the sample
@@ -5128,6 +5275,7 @@
      :vset (into (set (map #(str "tu/" %) (:vset r1))) (:vset r2))
      :census (merge (pre (:census r1)) (:census r2))
      :shims (:shims r2) :shims-tu (:shims r1) :shim-objs (:shim-objs r2) :shim-objs-tu (:shim-objs r1)
+     :outlined (:outlined r2) :outlined-tu (:outlined r1)
      ;; K3-S5: the attributes judge's facts, the TU's internal symbols in its module (`~tu::N`)
      :attr-facts (vec (concat (for [[k n y a] (:attr-facts r1)] [k n (str/replace y #"^~" "~tu::") a]) (:attr-facts r2)))
      :syms-bad syms-bad
@@ -5201,10 +5349,10 @@
                                                  (spit (java.io.File. d "c.nodes") (link-text lib (if tu2 [(:unit tu) (:unit tu2)] [(:unit tu)])))
                                                  ;; K3-S6: the C shims, one a unit (817's review, H1), linked beside the Rust's lowered
                                                  ;; program by the judge: shim.c the program's (a pair's harness's), shim.tu.c a TU's
-                                                 (doseq [[fname rd shims objs] [["shim.c" (if tu2 (:read tu2) (:read tu)) (:shims r) (:shim-objs r)]
-                                                                                ["shim.tu.c" (when tu2 (:read tu)) (:shims-tu r) (:shim-objs-tu r)]]
+                                                 (doseq [[fname rd shims objs outl] [["shim.c" (if tu2 (:read tu2) (:read tu)) (:shims r) (:shim-objs r) (:outlined r)]
+                                                                                     ["shim.tu.c" (when tu2 (:read tu)) (:shims-tu r) (:shim-objs-tu r) (:outlined-tu r)]]
                                                          :let [sf (java.io.File. d ^String fname)]]
-                                                   (if-let [st (when rd (shim-text [rd] shims objs))] (spit sf st) (.delete sf)))
+                                                   (if-let [st (when rd (shim-text [rd] shims objs outl))] (spit sf st) (.delete sf)))
                                                  ;; K3-S5 (queue 831): the handler judge's marker (handler.txt), the demo's handler's
                                                  (let [hf (java.io.File. d "handler.txt")]
                                                    (if-let [m (:handler r)] (spit hf (str m "\n")) (.delete hf)))

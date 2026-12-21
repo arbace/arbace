@@ -1,8 +1,12 @@
 /* K3's c2r, the C shim's conditions (queue 817's review, L5, M2 and M6; doc/core/SPEC.md §15.12): each function below holds an
-   asm statement a C shim cannot take, so each stays refused c2r-asm, its reason naming the condition: a call of a function of
-   the unit not shimmed (calls_plain), its address taken (taken: by main's pointer), a function named by address (names_fn), a
-   file-scope object named (names_obj), variadic (vararg), an aggregate parameter by value (by_value: the route's extern ABI);
-   main holding one. Expected: refused c2r-asm. Arbace's own, EPL-1.0. */
+   asm statement a C shim cannot take whole, its reason naming the condition: a call of a function of the unit not shimmed
+   (calls_plain), its address taken (taken: by main's pointer), a function named by address (names_fn), a file-scope object
+   named (names_obj), variadic (vararg), an aggregate parameter by value (by_value: the route's extern ABI); main holding one.
+   Since queue 865 (§15.18) such a function keeps its Rust and its asm statement alone is outlined into the shim when each
+   operand is a name: calls_plain, taken, names_fn, vararg and main; by_value's operand is an expression, so it stays
+   refused, both reasons named. Expected: refused c2r-asm.
+   c2r-expect: by_value c2r-asm asm, no C shim: a parameter of an aggregate type by value (the route's extern ABI, 817's M6); not outlined: the asm operand (+ (* (.-x p) (.-x p)) (* (.-y p) (.-y p))) not a name
+   Arbace's own, EPL-1.0. */
 #include <stdarg.h>
 #include <stdio.h>
 

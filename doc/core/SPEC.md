@@ -3399,3 +3399,59 @@ the task's, and each construct has its fixture, refused at the base and equal to
    and reads it after the store), C and gcc the old, as the Rust has it; the fixture's first form, `a = i++` and `c = i--`,
    ran `differs` (ci "int 1 2 2 1 1" and "int 1 0 0 1", the Rust C's "int 0 2 2 1 1" and "int 2 0 0 1"; 887's fix round's
    proof at 6bb867610, 06:41:35-07:06:38 UTC). ci's bug, outside c2r, for its own queue.
+
+### 15.18 K3-S6's harder shims (queue 865)
+
+None of these is ruled: each is built on its recommended option, for the user to confirm. Before 865 a function holding an asm
+statement that runs an instruction went to the C shim whole (§15.12's S6) or stayed refused `c2r-asm` when the shim could not
+hold it: it calls one of the unit's functions the shim does not hold, main holds it, its address is taken, it is variadic, it
+takes an aggregate by value, it names a function by address or a file-scope object other than a TU's external one (831-D7).
+The kernel's own asm functions are of that kind (`start_kernel`, `vprintk_emit`, `console_trylock_spinning`, `strlcat`:
+K3-BRIEF §3, each calling many of the unit's functions), and ci ran no `asm goto` (refused by design, "inline assembly").
+
+1. **865-D1, an asm statement outlined.** A function the shim cannot hold whole keeps its Rust; each of its own asm
+   statements that runs an instruction (a nested function's are its own) is outlined into the program's C shim (`shim.c`,
+   a TU's `shim.tu.c`) as a function of its own, `void c2r_stmt_U_F_K(T0 *c2r_p0, ...)` (U the unit's 8 hex digits, as the
+   wrappers'; F the function's C name; K the statement's index among its own, in order), its body the statement as written
+   with each operand `*c2r_pI`; the Rust calls it in an unsafe block with each operand's address, `&raw mut x`, declared in
+   its extern block (arbace/kernel/c2r.ae's outline-stmt; translate-program's :outline and :outlined; shim-text). The
+   Rust keeps every object: a local or a parameter (`mut`), a block-scope static, a file-scope object (made `static mut`,
+   `&raw mut` of a `static` being rustc's E0596). ci's lowering of the statement (its `do`, arbace.c.build's lower-asm) is
+   ci's meaning of the asm and is not printed: the shim runs the asm. The function's rung is then its own (S, V, U, D), the
+   asm no longer its cause. Options: (a) outline only where the shim cannot hold the function whole; (b) outline every asm
+   statement, the whole-function shim retired (more Rust, but K3-D3 (a), as ruled, holds the shimmed functions in C); (c)
+   keep the refusals. *Recommended and taken: (a).*
+2. **865-D2, the operands by address, each a name.** An operand is outlined when its expression is a name of an object:
+   one declaration of the name in the function before the statement (c2r reads the name, not the checker's resolution, which
+   cstruct does not keep for an asm's operands: two declarations of the name in the function, or a local's and a file-scope
+   object's, are not yet), its type the one its declaration writes (the shim's parameter `T *`). An expression (`v * g`,
+   `p->counter`, `*addr`) is not outlined: the function stays refused `c2r-asm`, its reason naming both (`asm, no C shim: ...;
+   not outlined: the asm operand (* v g) not a name`). Options: (a) this; (b) an lvalue expression's address and an input's
+   value computed by the Rust (cstruct holds an asm statement as data, its operands unraised: they would need raising first);
+   (c) every operand by value and every output copied back (two copies; an `"m"` operand's address would differ from the
+   object's). *Recommended and taken: (a)*, (b) for later, when the kernel scan shows which expressions matter.
+3. **865-D3, asm goto: the label taken returned.** An outlined asm goto's function returns `int`: 0 when the statement falls
+   through, I when it jumps to its I-th label (its body the statement, `return 0;`, then each label with `return I;`); the
+   Rust binds the value and branches, `if g == 1 { goto L1 } else if g == 2 { goto L2 }`, each goto resolved by goto's tiers
+   (§15.2: a labelled block it breaks out of, a loop it continues). A label that is not the function's own (GNU C's
+   nested function naming its enclosing function's `__label__`: a frame left, as c2r-nested's nonlocal goto) is refused by
+   name (`not outlined: the asm goto's label L not the function's own (it escapes the function)`; fixture
+   c2r-asm-goto-escape.c, pinned). Options: (a) this; (b) the shim jumping by longjmp to a jmp_buf the Rust set (no
+   setjmp in Rust); (c) refuse every asm goto. *Recommended and taken: (a).*
+4. **865-D4, ci runs an asm goto that only jumps.** arbace.c.build's lower-asm (asm-goto-lowered) now lowers an asm goto
+   of an empty template (no instruction: it falls through; the kernel's arch_static_branch before its patching) or of one
+   x86 `jmp` to one of its labels (`jmp %l[NAME]`, or `jmp %lN` with N counting the operands then the labels: gcc's
+   numbering; arch_static_branch_jump) into `(do (c/asm ...) (goto :L))`, the asm marked :ci/lowered as the empty template's
+   barrier is; no output, each input a name, a constant or operators of no effect over them. Any other template stays the
+   refusal it was ("inline assembly", by design). No run corpus of ci's holds an asm goto (torture-compile's asmgoto-*.c are
+   read and printed only), so no recorded row of ci's is expected to move: the C crop's checks are owed by main at the merged
+   head. Options: (a) this; (b) no change to ci, asm goto judged only in the oracle tier (rustc and gcc, by hand); (c) a
+   general x86 interpreter of templates (ci's SPEC §14 refuses it by design). *Recommended and taken: (a)*: the outlined
+   statement's protocol is then judged at check time.
+5. **Fixtures and controls.** c2r-asm-outline.c (a local written and read, two parameters read by fpatan, a block-scope
+   static and a file-scope object, main's own statement, a function whose address main takes; `c2r-run: equal`; refused at
+   3ffb56fff: `asm, no C shim: it calls scale, the unit's, not shimmed`), c2r-asm-goto.c (a `jmp %l[l_yes]`, an empty
+   template's fall-through, a list of two labels by `%l3`, main's in a loop; `c2r-run: equal`; at 3ffb56fff ci refused it,
+   "inline assembly", and c2r too), c2r-asm-goto-escape.c (refused, its reason pinned). c2r-asm-refusals.c's functions
+   that only call or are called now outline (calls_plain, taken, names_fn, vararg, main). Controls: asm-outline-args (the
+   call's addresses reversed: the run) and asm-goto-swap (the labels branched to in reverse order: the run).

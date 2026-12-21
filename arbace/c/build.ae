@@ -2913,11 +2913,40 @@
                 (and o i (#{"fsqrt" "fpatan"} (str/trim (str/replace t #"\\[nt]" " "))))
                 {:outputs o :inputs i :x87 (str/trim (str/replace t #"\\[nt]" " "))}))))))))
 
+(defn- asm-goto-lowered
+  "Queue 865 (K3-S6, doc/core/SPEC.md §15.18): an asm goto statement f whose meaning is a jump alone, as C forms: its template
+  empty (no instruction: it falls through, the kernel's arch_static_branch before its patching, a `nop`'s meaning) or one
+  x86 `jmp` to one of its labels (`jmp %l[NAME]` or `jmp %lN`, N counting its operands then its labels: arch_static_branch_jump's
+  jump, a goto). No output (gcc's asm goto with outputs), every input a name, a constant or an operand of no effect (gcc
+  evaluates each once; ci builds none): (do (c/asm ...) [(goto :L)]), the c/asm marked :ci/lowered; else nil, its refusal
+  stays (any other template: ci runs no instruction)."
+  [f]
+  (let [[_ _ & kvs] f
+        m (when (even? (count kvs)) (apply hash-map kvs))
+        labels (mapv name (:goto m))
+        ops (concat (:outputs m) (:inputs m))
+        tmpl (str/trim (str/replace (str (second f)) #"\\[nt]|[\n\t]" " "))
+        text (asm-text f)
+        jump (when-let [[_ k] (re-matches #"jmp\s+%l(\d+|\[\w+\])" tmpl)]
+               (if (str/starts-with? k "[")
+                 (let [nm (subs k 1 (dec (count k)))] (when (some #{nm} labels) nm))
+                 (let [i (- (Long/parseLong k) (count ops))] (when (< -1 i (count labels)) (labels i)))))
+        ;; an operand of no effect: a name, a constant, or the operators of no effect over them (no call, no assignment)
+        pure? (fn pure? [x] (cond (or (symbol? x) (number? x) (string? x)) true
+                                  (seq? x) (and (contains? '#{addr arbace.core/deref aget -> + - * / % bit-not not} (first x))
+                                                (every? pure? (rest x)))
+                                  :else false))]
+    (when (and (:goto (meta f)) m (seq labels) (empty? (:outputs m)) (string? text) (every? #(pure? (last %)) (:inputs m))
+               (or (= "" tmpl) jump))
+      (with-meta (apply list 'do (vary-meta f assoc :ci/lowered true) (when jump [(list 'goto (keyword jump))])) (meta f)))))
+
 (defn lower-asm
   "The statement an empty-template asm statement f (c/asm TEXT) is (see above): (do (c/asm TEXT) STMT...), the c/asm
-  marked :ci/lowered, or nil when f is outside what is lowered (its refusal or barrier stays)."
+  marked :ci/lowered, or nil when f is outside what is lowered (its refusal or barrier stays). An asm goto: asm-goto-lowered."
   [f]
   (let [text (asm-text f)]
+    (if (:goto (meta f))
+      (asm-goto-lowered f)
     (when (and (string? text) (re-find #"\"=|\"\+" text))
       (when-let [{:keys [outputs inputs x87]} (asm-operands text)]
        (if x87
@@ -2958,7 +2987,7 @@
                                   (list 'set! out (list 'conv (list 'typeof out2) in))))))]
               ;; a read-write operand's barrier with nothing to evaluate stays the barrier it was (musl's __libc_start_main)
               (when (or (seq stmts) (re-find #"\"=" text))
-                (with-meta (apply list 'do (vary-meta f assoc :ci/lowered true) stmts) (meta f)))))))))))
+                (with-meta (apply list 'do (vary-meta f assoc :ci/lowered true) stmts) (meta f))))))))))))
 
 (defn lower-asms
   "The forms with each statement-level empty-template asm lowered (lower-asm); a file-scope c/asm is left. Forms that
