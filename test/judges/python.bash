@@ -1,0 +1,36 @@
+#!/bin/bash
+# repr/python's round-trip judge held to queue 871's rules (test/judges/lib.bash): arbace.repr.python compare, levels 1-3 over the
+# native reader's dumps of two files (a.py, b.py) and fabricated rows of the dumps' TSVs (REL STATUS AST CODE MARSHAL SHA: the
+# levels' digests), as records mode with pyi's own levels (--own, the essential step's). No CPython. JUDGES_BASE=REV: the cases
+# against REV's arbace/repr/python.ae.
+here=$(cd "$(dirname "$0")/../.." && pwd)
+. "$here/test/judges/lib.bash"
+judges_overlay arbace/repr/python.ae
+d=$scratch/py; mkdir -p "$d/src"
+printf 'x = 1\n' > "$d/src/a.py"; printf 'y = 2\n' > "$d/src/b.py"; printf 'a.py\nb.py\n' > "$d/list"
+ae -m arbace.repr.python.parsecheck dump --base "$d/src" --list "$d/list" --out "$d/orig" > /dev/null 2>&1 || exit 2
+cp -r "$d/orig" "$d/cand"
+printf 'a.py\tok\n' > "$d/ct"; printf 'b.py\tok\n' >> "$d/ct"
+rows() { # FILE ROW...: a TSV of the rows (tab-separated words)
+  local f=$1; shift; : > "$f"; local r; for r in "$@"; do echo "$r" | tr ' ' '\t' >> "$f"; done
+}
+rows "$d/oa" "a.py ok A1 C1 - S1" "b.py ok A2 C2 - S2"
+known() { echo "{:classes {} :roundtrip {:samples {$1}}}" > "$d/known.edn"; }
+cmp_rc() { # ORIG-DIR CAND-DIR ORIG-TSV CAND-TSV [ARG...]: compare's exit status
+  local o=$1 c=$2 ot=$3 pt=$4; shift 4
+  ae -m arbace.repr.python compare --corpus samples --orig "$o" --cand "$c" --orig-tsv "$ot" --cand-tsv "$pt" --convert-tsv "$d/ct" \
+    --known "$d/known.edn" --own "$@" > "$d/out" 2>&1
+  echo $?
+}
+known ""
+judge "control: both files equal at the three levels pass" "$([ "$(cmp_rc "$d/orig" "$d/cand" "$d/oa" "$d/oa" --list "$d/list")" = 0 ]; echo $?)"
+# rule 1: a planned file whose two dumps are empty (the read and the reread each died as it wrote)
+mkdir -p "$d/e/orig" "$d/e/cand"; : > "$d/e/orig/a.py.ae"; : > "$d/e/cand/a.py.ae"; rows "$d/e/oa" "a.py ok A1 C1 - S1"
+judge "rule 1: two empty dumps are no equal pair (the dump's reader refuses an empty text)" "$([ "$(cmp_rc "$d/e/orig" "$d/e/cand" "$d/e/oa" "$d/e/oa")" != 0 ]; echo $?)"
+# rule 3: b.py known as :own-code-lines (level 3, the code: its ast equal), now different at level 2 (the ast)
+known '"b.py" {:class :own-code-lines}'
+rows "$d/ob-code" "a.py ok A1 C1 - S1" "b.py ok A2 C9 - S2"
+rows "$d/ob-ast" "a.py ok A1 C1 - S1" "b.py ok A9 C2 - S2"
+judge "control: b.py known as :own-code-lines and different at level 3 passes" "$([ "$(cmp_rc "$d/orig" "$d/cand" "$d/oa" "$d/ob-code")" = 0 ]; echo $?)"
+judge "rule 3: b.py known as :own-code-lines (level 3) and different at level 2 fails" "$([ "$(cmp_rc "$d/orig" "$d/cand" "$d/oa" "$d/ob-ast")" = 1 ]; echo $?)"
+judges_end
