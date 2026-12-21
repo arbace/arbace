@@ -1705,6 +1705,33 @@
 
 (defn- res [t & {:as m}] (merge {:t t} m))
 
+(defn- roundeven-call
+  "Item 383 (decision 86, gcc 15.2's answer data/885w v73, 41): a __builtin_roundeven, roundevenf or roundevenl call (b) of one
+  argument whose result a has a value (not a signaling NaN), the value fold_const_call's roundeven gives (ties to even), as the
+  builder's roundeven-const builds it; :eff kept from a (gcc folds `__builtin_roundeven (__imag__ (side () + 2.5i))` only after
+  gimplifying the argument, gimplify_call_expr's fold_call_expr: no constant to __builtin_constant_p), so a condition that
+  compares it folds (`!= 2.0`) and its operand's effect is made (the builder's part-effects?). An argument hiding a side effect
+  converted with a change of mode is none (converted-effect?: v82's roundevenl calls roundevenl); nil when none."
+  [^String b ras]
+  (let [a (first ras)
+        ;; item 383's fix-up (data/885b b10): a comma's gimplified value (:gv), its effect kept (:eff)
+        a (if (and (nil? (:v a)) (:gv a)) (assoc a :v (first (:gv a)) :ld (second (:gv a)) :eff true) a)
+        v (:v a) ld (:ld a)
+        k (case b "__builtin_roundeven" :double "__builtin_roundevenf" :float :ldouble)
+        at (unq (:t a))]
+    (when (and (= 1 (count ras)) (number? v) (nil? (:snan a)) (not (:snan-const a)) at (or (int-type? at) (float-type? at))
+               (not (#{:dec32 :dec64 :dec128 :dec64x} (:k at))) (not (converted-effect? a {:k k})))
+      (let [x (double v)
+            [rv rld] (case k
+                       :float [(Math/rint (double (float (if (instance? java.math.BigDecimal ld) (.floatValue ^java.math.BigDecimal ld) x)))) nil]
+                       :ldouble (if (or (Double/isNaN x) (Double/isInfinite x))
+                                  [x nil]
+                                  (let [^java.math.BigDecimal bd (if (instance? java.math.BigDecimal ld) ld (java.math.BigDecimal. x))
+                                        q (.setScale bd 0 java.math.RoundingMode/HALF_EVEN)]
+                                    [(if (zero? (.signum q)) (Math/copySign 0.0 x) (.doubleValue q)) q]))
+                       [(Math/rint x) nil])]
+        (cond-> (res {:k k} :v rv :ld rld) (:eff a) (assoc :eff true))))))
+
 (defn- emit!
   "The annotation of an expression node (its type decayed, its integer value when constant; a bit-field
   its type promoted, as cc writes it)."
@@ -2842,33 +2869,6 @@
           (re-matches #"(load_n|exchange_n|(fetch|add|sub|and|or|xor|nand)_.*|val_compare_and_swap|lock_test_and_set)" short)
           (res v)
           (#{"load" "store" "store_n" "exchange" "clear" "thread_fence" "signal_fence" "lock_release" "synchronize"} short) (res t-void))))))
-
-(defn- roundeven-call
-  "Item 383 (decision 86, gcc 15.2's answer data/885w v73, 41): a __builtin_roundeven, roundevenf or roundevenl call (b) of one
-  argument whose result a has a value (not a signaling NaN), the value fold_const_call's roundeven gives (ties to even), as the
-  builder's roundeven-const builds it; :eff kept from a (gcc folds `__builtin_roundeven (__imag__ (side () + 2.5i))` only after
-  gimplifying the argument, gimplify_call_expr's fold_call_expr: no constant to __builtin_constant_p), so a condition that
-  compares it folds (`!= 2.0`) and its operand's effect is made (the builder's part-effects?). An argument hiding a side effect
-  converted with a change of mode is none (converted-effect?: v82's roundevenl calls roundevenl); nil when none."
-  [^String b ras]
-  (let [a (first ras)
-        ;; item 383's fix-up (data/885b b10): a comma's gimplified value (:gv), its effect kept (:eff)
-        a (if (and (nil? (:v a)) (:gv a)) (assoc a :v (first (:gv a)) :ld (second (:gv a)) :eff true) a)
-        v (:v a) ld (:ld a)
-        k (case b "__builtin_roundeven" :double "__builtin_roundevenf" :float :ldouble)
-        at (unq (:t a))]
-    (when (and (= 1 (count ras)) (number? v) (nil? (:snan a)) (not (:snan-const a)) at (or (int-type? at) (float-type? at))
-               (not (#{:dec32 :dec64 :dec128 :dec64x} (:k at))) (not (converted-effect? a {:k k})))
-      (let [x (double v)
-            [rv rld] (case k
-                       :float [(Math/rint (double (float (if (instance? java.math.BigDecimal ld) (.floatValue ^java.math.BigDecimal ld) x)))) nil]
-                       :ldouble (if (or (Double/isNaN x) (Double/isInfinite x))
-                                  [x nil]
-                                  (let [^java.math.BigDecimal bd (if (instance? java.math.BigDecimal ld) ld (java.math.BigDecimal. x))
-                                        q (.setScale bd 0 java.math.RoundingMode/HALF_EVEN)]
-                                    [(if (zero? (.signum q)) (Math/copySign 0.0 x) (.doubleValue q)) q]))
-                       [(Math/rint x) nil])]
-        (cond-> (res {:k k} :v rv :ld rld) (:eff a) (assoc :eff true))))))
 
 (defn- call-builtin [^String b ras ft]
   (when (#{"__builtin_constant_p" "__builtin_choose_expr" "__builtin_expect" "__builtin_inf" "__builtin_huge_val" "__builtin_inff"
@@ -4962,15 +4962,6 @@
           case (let [[a b] args
                      has-b (> (count args) 1) ; `nullptr` is nil in the forms
                      ra (exi a) rb (when has-b (exi b))]
-                 ;; items 382 and 392 (decision 86, gcc 15.2's answers data/885w v98, v101): c-common.cc's check_case_value, in a
-                 ;; switch (do_case): a label that does not fold to an INTEGER_CST of an integer type, one whose value hides a
-                 ;; side effect (:eff, `__imag__ sidei ()`: omit_one_operand's COMPOUND_EXPR) or that has none (round A's x1, x2:
-                 ;; `__builtin_isless (d, 2.0)`, `__builtin_isnan (d)` of an object d; the builder threw before)
-                 (when (and *in-switch*
-                            (some (fn [r] (and r (not= :invalid (:k (unq (:t r))))
-                                               (or (:eff r) (not (let [v (:v r)] (or (integer? v) (char? v)))))))
-                                  (if has-b [ra rb] [ra])))
-                   (err! "case label does not reduce to an integer constant"))
                  ;; a duplicate case value, ranges overlapping (gcc converts the labels to the controlling type)
                  (when-let [{:keys [t seen]} *switch*]
                    (let [iv (fn [r] (let [v (:v r)] (when (integer? v) (wrap v t))))
@@ -4988,6 +4979,15 @@
                          (err! (if has-b "duplicate (or overlapping) case value" "duplicate case value")))
                        (swap! seen conj [lo hi]))))
                  (when (and has-b (not *switch*)) (pedwarn-c2y! "ISO C does not support range expressions in switch statements before C2Y"))
+                 ;; items 382 and 392 (decision 86, gcc 15.2's answers data/885w v98, v101): c-common.cc's check_case_value, in a
+                 ;; switch (do_case): a label that does not fold to an INTEGER_CST of an integer type, one whose value hides a
+                 ;; side effect (:eff, `__imag__ sidei ()`: omit_one_operand's COMPOUND_EXPR) or that has none (round A's x1, x2:
+                 ;; `__builtin_isless (d, 2.0)`, `__builtin_isnan (d)` of an object d; the builder threw before)
+                 (when (and *in-switch*
+                            (some (fn [r] (and r (not= :invalid (:k (unq (:t r))))
+                                               (or (:eff r) (not (let [v (:v r)] (or (integer? v) (char? v)))))))
+                                  (if has-b [ra rb] [ra])))
+                   (err! "case label does not reduce to an integer constant"))
                  nil)
           c/asm (do (feat! :asm) (asm-operands! s)
                     (asm-operand-exprs! s)
