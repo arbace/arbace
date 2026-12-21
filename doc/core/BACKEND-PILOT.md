@@ -2441,3 +2441,260 @@ amd64's side is checked here as text alone, by the loader's amd64 check. Owed th
 - `native --only LIST8` and `native --only TORTURE62` on amd64 (§19.5): 8 and 62 as the evaluator, 0 differ. On arm64 they
   ran here at the base and at 4289c50c4, LIST8 at the fix round's tip too.
 - Each of the three is to print `calls through pointers with candidates left out: 0`.
+
+## 23. CR12's next slice (cr12-next-1221): long double's compares and conversions on arm64, as built
+
+The base is 5f7c995fa (queue 891 (b)'s tip: CR12-P42 as ruled, the inline limit 1024). Nothing ruled before changes: ci's
+convention (CR12-P40), P25/P26's routines and P35's out-of-range conversions stay as they are; this slice adds templates to
+them and changes no image format, no loader, no runner.
+
+### 23.1 Which slice, and why
+
+§22.1's census leaves three kinds, in order: the natives of ci (system calls: by design, no template's), each callee's first
+entry (1427 steps in 98 programs), and the long double conversions and comparisons that 737's routines leave (num.conv 873
+and num.cmp 154 in the corpora, nearly all in ci-run's ftoi-x86.c, and more in the fixtures).
+
+- **First entries need a ruling.** A first entry is a step because Go checks a function's words (`checkWords`, then
+  `checkPolls`) when Go first enters it, and fills its `fntab` entry only then (§15.2: "no word runs unchecked"). That is
+  CR12-P4 as amended in §9, the decoder's check at first entry, carried with P1 to P8. Taking these steps away moves where the
+  check runs, which is a new decision: CR12-P44 below, with its options. It is not built.
+- **The long double operations need none.** They are crt's own code written as templates, which is what P25 and P26 (crt's
+  fast paths in A64, `FFlags` and `RoundMode` reached through the context's words 27 and 28) and P35 (x86's out-of-range
+  values inline) already did, with the slow paths left as the operation's step (P6 (b)). So this slice takes them. Its small
+  choices are CR12-P43, built on the recommendation and not ruled.
+
+### 23.2 What was built (arbace/kernel/native/arm64.ae; amd64 unchanged, CR12-A13)
+
+- **Compares** (`gen-qcmp`, x87 and binary128 alike; crt's `qCmp`, `qmag` and `CmpOp`).
+  - Before, an operand with an exponent of all ones was the operation's step.
+  - Each operand's exponent of all ones is now tested on its fraction: x87's bits 0 to 62, binary128's 112 bits.
+  - An infinity, x87's pseudo-infinity included, is compared by its sign-magnitude key, as before for finite values. `qmag`
+    puts the pseudo-infinity below the infinity.
+  - A NaN branches to an unordered tail:
+    - the result is 1 for `ne` and 0 for every other op;
+    - FE_INVALID (1) is or'd into crt's `FFlags` for `lt`, `le`, `gt` and `ge`;
+    - for `eq` and `ne`, FE_INVALID only when an operand is signaling, its quiet bit 0 (x87's bit 62, binary128's bit 111):
+      the tail tests the first NaN's quiet bit, then the other operand in full (a NaN, and quiet or not).
+  - No step is left in the compare's code. `raise-flags!` is the or into `FFlags`, through the context's word 27.
+- **A long double to a double or a float** (`.Float64` and `.Float32` of x87; crt's `Float64` fast path and `fbits`).
+  - Before, only an exact normal value was native.
+  - A normal value whose biased exponent in the target is in the normal range ([1, 2046] for a double, [1, 254] for a float):
+    - its 64 bits are rounded to 53 or 24 to nearest even when `RoundMode` is 0;
+    - FE_INEXACT (32) is raised when bits drop;
+    - a carry into the next binade adds one to the exponent, and a carry past the largest is the step (crt's overflow:
+      FE_OVERFLOW and an infinity).
+  - Bits dropped under another rounding mode are the step (fpack's directed rounding).
+  - A significand of 0 gives the zero of its sign, a pseudo-zero's too.
+  - An infinity gives the target's infinity.
+  - A NaN is made quiet: its payload's top bits (62 down) are kept, and FE_INVALID is raised when it is signaling (bit 62 is
+    0).
+  - Still the step: a denormal or an unnormal (the integer bit 0), and a result out of the normal range.
+  - A float made by this template is a quiet NaN or no NaN, so its conversion to a double skips its NaN check (`:qnan`).
+- **A double to a long double** (`crt/WFromFloat64` to x87; crt's `qOfBits`). Before, only a normal double was native.
+  - A zero gives the zero of its sign.
+  - A subnormal is normalized, exactly: its fraction shifted up by its leading zeros k (`clz`), the exponent 15360 − k.
+  - An infinity gives x87's (the integer bit alone).
+  - A NaN is made quiet: the integer and quiet bits set, the fraction below them. FE_INVALID when signaling (bit 51 is 0).
+  - No step is left.
+- **The templates' test** (`templates`, arm64): 697 sites and 6260 functions at the base, 739 and 6327 here. The forms' names
+  are unchanged, so `a64Allowed` is too: the new code uses `clz`, `bfi`, `ubfx`, `tbnz`, `orr` with a shifted register, and
+  others already in the whitelist.
+- **Emit's controls**: eleven flags, one for each rule the new code keeps (§23.4). Each changes the image only when given.
+- **amd64**: its wide class stays its steps (CR12-A13). Its images, and arm64's images with no long double operation, are
+  unchanged byte for byte. Checked here: c-sample, native-sample, native-oob, native-fenv, native-wheld, native-agg,
+  native-shape and native-big, emitted by each emitter, the same on amd64; on arm64 the same except c-sample's `main` and
+  native-sample's `fctl`, `ldops`, `lddiv` and `wides`.
+
+### 23.3 What it gives: the census (arm64; `flatrun --native-census` joined by `arbace.kernel.native.census`, as §22.1)
+
+**The corpora**: LIST8, TORTURE62 and ci-run's 30 programs, 100 runs of 98 programs (the units of §22.1, kept). Each was
+emitted by each emitter, the base's census read with the base's emitter. Every run gives the evaluator's status and output
+at both (0 differ in each corpus). Steps, and programs:
+
+| kind | construct | the base | here |
+|---|---|---|---|
+| num.conv | from a long double (x87 to a double or a float) | 776 in 1 | 0 |
+| num.conv | to a long double (a double or a float to x87) | 97 in 2 | 0 |
+| num.cmp | long doubles: gt 96, lt 24, ge 12 (ftoi-x86); eq 18, ne 4 (builtin-fpclass-fl) | 154 in 2 | 0 |
+| every other kind and construct | | 4618 | 4618, row for row |
+| **all** | | **5645** | **4618** |
+
+The 1027 steps that went away are every long double conversion and compare the corpora still stepped: ftoi-x86.c's NaNs,
+infinities and ±0 through `(float)`, `(double)` and its compares, builtin-fpclass-fl's NaN compares, and
+builtin-assoc-barrier's one conversion. What is left, by steps:
+
+- ci's natives (2737 in 98);
+- first entries (1427 in 98);
+- calls through pointers with at most 8 candidates, which are first entries and ci's natives (232 in 98);
+- loads and stores: a second thread's stack, NaNs, and others, as in §22.1 (118);
+- long double's arithmetic off its fast paths, products over 128 bits, and a division (71).
+
+Of these, first entries need a ruling (CR12-P44).
+
+**The fixtures.** native-sample's default run, at the base and here: both give status 95 and the same output, and every one of
+its 56 units is native. The rows whose steps changed:
+
+| function | the base | here |
+|---|---|---|
+| `wides` | 13 steps (num.conv 6, num.cmp 2) | 5 (num.float 1, num.int 3, core.return 1) |
+| `lddiv` | 20 steps (num.cmp 9, 18 nested) | 11 (9 nested) |
+| `ldops` | 11 steps (num.cmp 3) | 8 |
+
+native-ldconv (§23.4), its steps by kind:
+
+| | the base | here |
+|---|---|---|
+| num.cmp | 2142 | 0 |
+| num.conv | 239 | 114 |
+| core.call (ci's natives and first entries) | 6357 | 6357 |
+| flat.store (a float NaN's store) | 20 | 20 |
+
+The 114 conversions left are the denormals, the unnormals, the results out of range and the directed modes' inexact values.
+
+A probe outside the tree (`.tmp/cr12n/probe/ldrand.c`) draws 512 random x87 values. Their exponents are drawn near the
+edges that matter: double's and float's ranges, zero, x87's specials. The probe:
+- compares each value with itself and the 23 after it, by all six ops;
+- converts 2512 values to a double and a float under each of the four rounding modes;
+- widens 4000 random doubles;
+- hashes every result's bits with its flags.
+
+Run natively at the base and here, it gives the evaluator's output and status (123). The steps: num.cmp 8634 at the base,
+0 here; num.conv 22068 at the base, 16568 here (the directed modes' and the out-of-range values').
+
+### 23.4 The fixture and its controls (native-sample, arm64)
+
+test/core/kernel/native-ldconv.{c,nodes,core,out} is built by `CI_NO_MUSL=1 bin/ci nodes` and `arbace.kernel.cstruct/flat-text`
+(native-fenv's way, without musl). It needs no libc: `feclearexcept`, `fetestexcept` and `__fesetround` are ci's natives,
+and its output goes through `__syscall3` write. It prints four hashes, each over a result's bits and its flags:
+
+- `cmp-x87`: all six ops over every pair of 19 x87 values:
+  - ±0, ±1, 2;
+  - a denormal and a pseudo-denormal, and the smallest normal;
+  - the largest finite value of each sign;
+  - ±infinity, and two pseudo-infinities (the integer bit 0);
+  - quiet NaNs, one of them negative with a payload, a signaling NaN, and two pseudo-NaNs;
+- `cmp-f128`: the same over 11 _Float128 values: zeros, ±1, the largest finite, ±infinity, quiet and signaling NaNs;
+- `narrow`: 32 x87 values to a double and a float under each rounding mode. Among them:
+  - exact values;
+  - for the double's 11 dropped bits and for the float's 40: values below a half, ties to even and to odd, values above a
+    half, and a carry into the next binade;
+  - the edges of each format's normal range: the largest binade, a carry past it, the smallest normal, and a value below it;
+  - 0.1;
+  - zeros and a pseudo-zero;
+  - a denormal and an unnormal, whose conversions are steps;
+  - infinities and a pseudo-infinity;
+  - quiet and signaling NaNs with payloads, and a pseudo-NaN;
+- `widen`: 16 doubles and 4 floats to a long double:
+  - the doubles: zeros, subnormals of either sign, the smallest normal, 1, the largest finite, infinities, and quiet and
+    signaling NaNs with payloads;
+  - the floats: a subnormal, -0, the largest subnormal, and -infinity.
+
+It runs as the evaluator and as ci (status 50). Its row in native-sample's table of probes is
+`native-ldconv 50 arm64=num.cmp:0,num.conv:100-120`. `arm64=` is new: a bound that holds on arm64 alone, since amd64's wide
+class is its steps. The row fails at the base (num.cmp 2142, num.conv 239). The upper bound catches a template that falls
+back to the step; the lower bound catches one that takes in a case that must stay the step. `wides`'s row now requires its
+long double compares and conversions to be native on arm64 (its steps `num.float 1, num.int 3, core.return(ret) 1`).
+
+The controls are emit's flags, each a rule broken. Each must change the one line of native-ldconv's output that its rule
+feeds, which the row checks against the evaluator's. They ran one after another (arm64, 2026-12-21, 21:26:26 to 21:26:50);
+all eleven were caught:
+
+| control | the rule broken | status (50) | its line |
+|---|---|---|---|
+| `--ldcmp-nan-key` | no NaN test: a NaN compared by its key | 45 | cmp-x87 differs |
+| `--ldcmp-inf-nan` | an infinity taken as a NaN | 110 | cmp-x87 differs |
+| `--ldcmp-quiet` | no FE_INVALID for an ordered op on a NaN | 50 | cmp-x87 differs |
+| `--ldcmp-eq-invalid` | FE_INVALID for eq and ne on a quiet NaN | 50 | cmp-f128 differs (checked on binary128's line) |
+| `--ldcvt-trunc` | truncated, not rounded to nearest even | 48 | narrow differs |
+| `--ldcvt-no-inexact` | no FE_INEXACT | 18 | narrow differs |
+| `--ldcvt-nan-raw` | a NaN's quiet bit not set | 50 | narrow differs |
+| `--ldcvt-special-sign` | the zeros', infinities' and NaNs' sign dropped | 50 | narrow differs |
+| `--ldext-sub-skew` | a subnormal's exponent one more | 18 | widen differs |
+| `--ldext-nan-quiet` | no FE_INVALID for a signaling NaN | 50 | widen differs |
+| `--ldext-special-sign` | the zeros', infinities' and NaNs' sign dropped | 50 | widen differs |
+
+native-sample runs them on arm64 (EOF8, after the table of cuts) and checks each line against the evaluator's. native-ldconv
+is in `--decode-only`'s list on both ISAs.
+
+### 23.5 Decisions (CR12-P43, CR12-P44; neither ruled)
+
+> **CR12-P43. Long double's compares and conversions, natively** (arm64). Built on the recommendation; **not ruled**.
+> (a) *Compares*: an infinity compared by its key and a NaN unordered, FE_INVALID raised as crt's CmpOp raises it, in the
+> template (as built); or an exponent of all ones the step, as before. Recommended: as built. These are crt's own branches,
+> and native-ldconv's two compare lines hold each of them.
+> (b) *A long double to a double or a float*: rounded to nearest even inline when `RoundMode` is 0, with the specials (zeros,
+> infinities, NaNs) inline, as built; denormals, unnormals, results out of range and the directed modes' inexact values the
+> step. Or every mode inline (fpack's directed rounding: a tail for each mode), or only exact values, as before.
+> Recommended: as built. The directed modes are rare outside fenv's tests, and their step is crt's own code.
+> (c) *A double to a long double*: every class inline (zeros, subnormals normalized by `clz`, infinities, NaNs), as built; or
+> normals alone, as before. Recommended: as built. With this, no conversion of a double to x87 steps.
+> (d) *The float NaN's second check*: a float made by (b)'s template is a quiet NaN or no NaN, so its conversion to a double
+> skips the NaN check (`:qnan`), as built; or the check kept. Recommended: as built. The control `--ldcvt-nan-raw` shows that a
+> NaN left signaling changes the narrow line.
+
+> **CR12-P44. First entries** (§15.2; CR12-P4 as amended in §9). This is now the largest kind left after ci's natives: 1427
+> steps in 98 programs, 7 a program in the median. **Not built; for the user.**
+> (a) *As now*: Go checks a function at its first entry from Go, and a native call to a function not yet checked is the
+> evaluator's call step.
+> (b) *Every function checked at load* (`Prepare`), as P4 first said: no first-entry step. The cost is the whole image's
+> decode at load, functions never run included.
+> (c) *A caller's direct callees checked at the caller's own first entry*, their `fntab` entries filled then: no step for
+> direct calls. Checking is still lazy, one level ahead. Calls through pointers keep theirs, unless their candidates are
+> checked the same way.
+> (d) *A check exit*: a native call to an unchecked function exits to Go with a new kind of exit. Go checks the callee,
+> fills its `fntab` entry and resumes the native call. Lazy, exact, and no evaluator step. It needs an exit kind and a resume
+> point in the call's sequence.
+> Recommended: (c) or (d), for the user to choose; (b) if load time does not matter. Each keeps "no word runs unchecked". (d)
+> changes the image's exits, so CR12-A19's amd64 check would need the same exit.
+
+### 23.6 The proofs
+
+The one proof at this slice's tip, under the big-job lock (arm64): its lines are in the commit that follows it.
+
+### 23.7 What runs only on the main host (x86_64)
+
+amd64 is checked here as text alone, by the loader's amd64 check (`--native-check`, the decode-only rows). Its images are the
+base's byte for byte (§23.2). Owed there, in addition to §22.6's list, which still holds:
+
+- `bin/core-kernel native-sample` on amd64. **Expected, until it has run there**: `133 judged, 0 failed`. That is §22.6's 132
+  plus native-ldconv's row of probes (status 50, the evaluator's output, no bound on amd64). The eleven controls and the
+  `arm64=` bounds are arm64's.
+- `native-sample --decode-only` on amd64: one row more than before (native-ldconv, emitted for amd64 and checked). It ran here
+  (§23.6), so it is not owed.
+
+### 23.8 Found on the way, not fixed (the loader, out of this slice)
+
+The probe of §23.3 found a run that is not the evaluator's at the base too (5f7c995fa's emitter, the same image). In the
+program below, f's first call from main returns 0 natively, both limbs. The evaluator and ci return the value, and so do
+the native code's later calls:
+
+```c
+static unsigned long g2(void) { return 5; }
+static long double f(void) { union L u; g2(); u.m[0] = 0x8000000000000009ul; u.m[1] = 0x3fff; return u.l; }
+int main(void) { for (int i = 0; i < 3; i++) { union L u; u.l = f(); say("m", u.m[0]); } return 0; }
+```
+
+What the probe shows:
+
+- **It takes a callee's first entry inside an activation Go entered.** f's first call is entered from Go (main's call step).
+  Inside it, g2's first entry is a step that enters g2 from Go and checks it. After that step, f loads a long double into
+  its one wide register and returns it.
+- **What does not show it:**
+  - g2 called once before (no check inside f);
+  - a ci native's step in g2's place;
+  - the value loaded before the step;
+  - f with three or more wide registers.
+- **What does not change it:** `--no-regs`, `--no-ncall`, flatrun's `--native-calls off`, `--native-nwide off`,
+  `--native-wfree off`, `--native-poll-budget 1`, or `GOGC=off`.
+
+**A cause that fits each case, not proved.** nativeBody.Run makes the wide area `wl` with `make` of WStride × N words: 3
+words, 24 bytes, for one x87 register. Since Go 1.25 the compiler may put so small a slice of variable length on the
+goroutine's stack. `run` stores its address in the context's word 26 as an integer, which Go does not update when the stack
+grows. If the stack grows during the step, the first-entry check being a deep Go computation, then:
+
+- Go's own copy of `wl` moves, with what was in it;
+- the native code goes on writing at the old address (word 26);
+- Go's `wsyncIn` at the return reads the new `wl`, which shows a count of 0, and returns Go's register, which is zero.
+
+A fix would make `wl` escape to the heap, or set word 26 again before each entry into the code (run's loop).
+It belongs to its own task, with this program as its control, and checks with the toolchain's `-gcflags=-m`, not run here.
