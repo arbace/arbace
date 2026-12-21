@@ -433,7 +433,12 @@ is the unit's, not the line's (the stripped print's lines are not the original's
 satisfies it. The table's `:refused` lists the pairs seen on the units and not accepted, with the reason. A refusal both strippers
 give is classed `invalid-ts` when tsc reports, on the unit, a code the table's `:strip` pairs with the refusal's message: the construct
 the strip does not lower is one tsc rejects (JSS42, queue 663); the decorators' refusals stay `strip-error` (n/a, JSS42 (i)), and
-`:strip-known` holds a refusal too (tsc's own emit invalid JavaScript, with the reason). A unit whose source uses the deferred-imports
+`:strip-known` holds a refusal too (tsc's own emit invalid JavaScript, with the reason). Each `:strip-known` row names the status
+it expects, `{:status "reread" :reason R}` or `{:status "strip-error" :reason R}`, and a unit listed there with the other status fails
+as `known-changed` (queue 871, rule 3, after-tag 214: a known row names the status it expects; a bare reason names none). *Recommended,
+for the user:* the read level's `:known` rows keep their form, held to the status they expect by the record's counts by corpus,
+verdict and outcome (`fail/read`, `fail/rejected`; a known case that dies is `fail/fail` and the counts differ); what that leaves open
+is two known rows exchanging their outcomes in one run, and the `roundtrip` verb over files, which has no record. A unit whose source uses the deferred-imports
 proposal (`import defer`, `import.defer`; features.edn's import-defer, outside the pin) has its strip classed `import-defer`, not
 recorded (§6's rule for an excluded feature). The negative controls are data (queue 663): `test/js/controls-read.txt` (the read level's: a mutated original, a
 unit that reads presented as rejected, a fixture judged without JSS40's rule, a unit that passes by its rejection judged as if its
