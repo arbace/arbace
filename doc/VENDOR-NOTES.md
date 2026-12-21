@@ -1202,7 +1202,8 @@ step 4 (2026-10-07); the others came with later work, as each says:
     changes.
 
 40. **A static method of a non-public class called as it is** (2026-12-21, item 344, branch `java-repl-344-1221`; built
-    on the branch's recommendation, not ruled by the user). `arbace/lang/Reflector.ae`'s `selectMatchingMethod` looks
+    on the branch's recommendation, **ruled by the user, 2026-12-21: call it**; item 347, an instance method of a
+    non-public class: **keep upstream's refusal**, the user, 2026-12-21). `arbace/lang/Reflector.ae`'s `selectMatchingMethod` looks
     for an accessible base's method (`getAsMethodOfAccessibleBase`) for an instance method only; a static method it
     chose is called as it is. Upstream looks for one for a public static method of a non-public class too, from the
     context class of a static call, which is nil: a `NullPointerException` (`getInterfaces` of null), on the JVM as on
@@ -1265,7 +1266,7 @@ the runtime-visible renames are listed once, as repr/clojure's mechanical part.
 - **Runtime-visible names** (hand change 2, step 4's cleanups): agent, socket server and process
   thread names, the error report files' prefix and the proxy methods (`__initArbaceFnMappings`
   and the rest, the field `__arbaceFnMap`) say `arbace`, not `clojure`.
-- **A public static method of a non-public class** (hand change 40; the branch's recommendation, not ruled) is called
+- **A public static method of a non-public class** (hand change 40; ruled by the user, 2026-12-21: call it) is called
   from any namespace, as its static fields are read and its constructors called: on the JVM the compiled call fails
   the JVM's access check (`IllegalAccessError`), and a call through upstream's Reflector throws a
   `NullPointerException`.
