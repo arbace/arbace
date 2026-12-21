@@ -3410,6 +3410,43 @@
   (let [m (cs/undatum m) l (:c/asm-label m)]
     (when (and (:register m) l) (or (second (re-find #"\"([^\"]*)\"" (str l))) (str l)))))
 
+(defn- imm-value
+  "(item 328) An integer constant of C type kind K as gcc's CONST_INT holds it in the type's mode: sign-extended from its
+  width (`(unsigned)-1` is $-1, as gcc prints it), so the literal the shim writes prints the same immediate. Nil for a kind
+  of no width here."
+  [v k]
+  (when-let [w ({:bool 8 :char 8 :schar 8 :uchar 8 :short 16 :ushort 16 :int 32 :uint 32
+                 :long 64 :ulong 64 :llong 64 :ullong 64} k)]
+    (let [m (.shiftLeft java.math.BigInteger/ONE (int w))
+          u (.mod (biginteger v) m)
+          sx (if (.testBit u (int (dec w))) (.subtract u m) u)]
+      (when (<= Long/MIN_VALUE sx Long/MAX_VALUE) (long sx)))))
+
+(defn- asm-lit
+  "Item 328 (865's fix round; the user's ruling, \"Fold into the shim\"; SPEC §15.18 item 12): an outlined statement's
+  input operand O, the K-th of the :inputs at position AT of its form, whose constraint admits an immediate (`i`, `n`, as
+  `ir`): the value ci's checker evaluated (arbace.c.check's asm-operands!, its result in cstruct's :c.sub of the asm's
+  attributes A) kept in the shim's statement as a literal, as gcc keeps it, no address passed: {:lit FORM}. An integer
+  constant (an enumerator, sizeof, _Alignof, an expression over them, the preprocessed `__LINE__`: its value, imm-value),
+  a string literal or a number as written (the kernel's `__FILE__`). Under an immediate constraint alone (`i`, `n`): an
+  address constant or a value ci does not evaluate {:why} (refused by name); under one admitting a register or memory too,
+  nil (a name passed by address, as before). Else nil."
+  [a at k o]
+  (let [o (vec o)
+        c (str (if (vector? (first o)) (second o) (first o)))
+        e (last o)
+        r (get (:c.sub a) [at k (dec (count o))])
+        v (some-> (:v r) cs/undatum)
+        tk (:k (:t r))
+        iv (when (integer? v) (imm-value v tk))]
+    (when (re-matches #"[a-zA-Z]*[in][a-zA-Z]*" c)
+      (cond (or (string? e) (integer? e)) {:lit e}
+            (some? iv) {:lit iv}
+            (not (re-matches #"[in]+" c)) nil
+            (or (:addr r) (#{:ptr :fn :array} tk))
+            {:why (str "the asm operand " (pr-str e) " of constraint " c ", an address constant (its object or function the Rust's, which the shim does not name): not yet outlined")}
+            :else {:why (str "the asm operand " (pr-str e) " of constraint " c ", not a constant ci evaluates (gcc's impossible constraint): not yet outlined")}))))
+
 (defn- lowered-asm
   "A scf.scope that is ci's lowering of an asm statement running an instruction (arbace.c.build's lower-asm: `(do (c/asm ..)
   STMT...)`, the asm first, marked :ci/lowered): its mach.asm; else nil. Its other operations are ci's meaning of the asm,
@@ -3488,14 +3525,26 @@
                       (swap! (:statics *p*) conj x))
                     {:e (list '&raw 'mut y) :t t :tag (get (:otags *p*) x)})
                   :else (machine! :asm (str "the asm operand " x " not an object of the function or the unit: not yet outlined")))))
-        args (mapv arg ops)
-        ft {:k :fn :params (mapv (fn [a] {:k :ptr :to (:t a)}) args) :ret (if (seq labels) {:k :int} {:k :void}) :proto true :variadic false}
+        ;; (item 328) an input that is a constant ci evaluated: a literal of the shim's statement, no address (asm-lit)
+        at (inc (.indexOf ^java.util.List (vec f) :inputs))
+        nout (count (:outputs m))
+        args (vec (map-indexed (fn [j o] (let [l (when (>= j nout) (asm-lit (attrs op) at (- j nout) o))]
+                                           (cond (:why l) (machine! :asm (:why l)) (:lit l) l :else (arg o))))
+                               ops))
+        addr (filterv :e args)
+        ft {:k :fn :params (mapv (fn [a] {:k :ptr :to (:t a)}) addr) :ret (if (seq labels) {:k :int} {:k :void}) :proto true :variadic false}
         _ (swap! (:externs *p*) assoc nm {:t ft})
-        ;; the shim's function: the statement as written, each operand *c2r_pI (the arguments' order the call's)
-        ps (vec (for [[i a] (map-indexed vector args)] (with-meta (symbol (str "c2r_p" i)) {:tag (list '* (:tag a))})))
-        pidx (into {} (map-indexed (fn [i _] [i (symbol (str "c2r_p" i))]) ops))
+        ;; the shim's function: the statement as written, each operand *c2r_pI (the arguments' order the call's), or its
+        ;; literal
+        ps (vec (for [[i a] (map-indexed vector addr)] (with-meta (symbol (str "c2r_p" i)) {:tag (list '* (:tag a))})))
+        reps (loop [as args i 0 out []]
+               (if-let [a (first as)]
+                 (if (contains? a :lit)
+                   (recur (rest as) i (conj out (:lit a)))
+                   (recur (rest as) (inc i) (conj out (list 'arbace.core/deref (symbol (str "c2r_p" i))))))
+                 out))
         k (volatile! -1)
-        swap-op (fn [o] (let [v (vec o)] (vswap! k inc) (assoc v (dec (count v)) (list 'arbace.core/deref (pidx @k)))))
+        swap-op (fn [o] (let [v (vec o)] (vswap! k inc) (assoc v (dec (count v)) (reps @k))))
         g (apply list 'c/asm (second f)
                  (mapcat (fn [[key v]] [key (if (#{:outputs :inputs} key) (with-meta (mapv swap-op v) (meta v)) v)])
                          (partition 2 (drop 2 f))))
@@ -3505,7 +3554,7 @@
                [g])
         _ (swap! (:outlined *p*) assoc nm {:fn (:cname @*f*)
                                             :form (apply list 'c/defn (symbol nm) (with-meta (if (seq ps) ps ['void]) {:tag (if (seq labels) 'int 'void)}) body)})
-        call (in-unsafe (apply list (symbol nm) ((if (fault? "asm-outline-args") reverse identity) (map :e args))))]
+        call (in-unsafe (apply list (symbol nm) ((if (fault? "asm-outline-args") reverse identity) (map :e addr))))]
     (if (seq labels)
       (let [t (fresh! "g")
             ls (if (fault? "asm-goto-swap") (vec (reverse labels)) labels)
@@ -4848,9 +4897,14 @@
                         (let [os (own-ops (:op f))
                               asms (filterv #(and (= "mach.asm" (oname %)) (not (barrier-asm? %))) os)
                               labels (set (for [o os :when (= "cf.label" (oname o))] (name (second (un (:c.form (attrs o)))))))
-                              why2 (first (for [o asms :let [[_ m] (asm-parts o)]
-                                                x (concat (for [op (concat (:outputs m) (:inputs m)) :let [e (operand-expr op)] :when (not (symbol? e))]
+                              ;; (item 328) an input that is a constant ci evaluated is the shim's literal (asm-lit)
+                              why2 (first (for [o asms :let [[f m] (asm-parts o) at (inc (.indexOf ^java.util.List (vec f) :inputs))]
+                                                x (concat (for [op (:outputs m) :let [e (operand-expr op)] :when (not (symbol? e))]
                                                             (str "the asm operand " (pr-str e) " not a name"))
+                                                          (for [[j op] (map-indexed vector (:inputs m))
+                                                                :let [e (operand-expr op) l (asm-lit (attrs o) at j op)]
+                                                                :when (or (:why l) (and (not (:lit l)) (not (symbol? e))))]
+                                                            (or (:why l) (str "the asm operand " (pr-str e) " not a name")))
                                                           (for [l (map name (:goto m)) :when (not (labels l))]
                                                             (str "the asm goto's label " l " not the function's own (it escapes the function)")))]
                                             x))]

@@ -3410,7 +3410,7 @@ the task's, and each construct has its fixture, refused at the base and equal to
 ### 15.18 K3-S6's harder shims (queue 865)
 
 865-D1 to D5 are each built on its recommended option and **ruled by the user, 2026-12-21: as built** ("Confirm as built");
-865-D6 (865's fix round, item 11) is not ruled. Before 865 a function holding an asm
+865-D6 and D7 (865's fix round, items 11 and 12) are not ruled. Before 865 a function holding an asm
 statement that runs an instruction went to the C shim whole (§15.12's S6) or stayed refused `c2r-asm` when the shim could not
 hold it: it calls one of the unit's functions the shim does not hold, main holds it, its address is taken, it is variadic, it
 takes an aggregate by value, it names a function by address or a file-scope object other than a TU's external one (831-D7).
@@ -3539,3 +3539,29 @@ K3-BRIEF §3, each calling many of the unit's functions), and ci ran no `asm got
    reference is no capture today), F3's parameter by its adjusted type (`int *`, the shim's `int **`: no printer of a
    checker's type as a C type name exists in c2r, and a typedef of an array needs one). *Recommended and taken: (a)*: the
    kernel has no nested function, and an array parameter as an asm operand is rare; (b) when the kernel scan counts one.
+
+12. **Item 328, an immediate's constant folded into the shim** (865's fix round; the review's F7; the user's ruling,
+   2026-12-21, "Fold into the shim"). An outlined statement's input whose constraint admits an immediate (`i`, `n`, as in
+   `ir`) is evaluated by ci's checker at translation time (arbace.c.check's asm-operands!: the result recorded as any
+   expression's, cstruct's `:c.sub` of the asm, its annotations not written and its diagnostics not the unit's: an
+   impossible constraint is gcc's to diagnose), and the shim's statement keeps it as a literal, as gcc does, no address
+   passed: an integer constant (an enumerator, a file-scope one or one its function declares, sizeof and _Alignof of a type
+   the shim may not declare, an expression over them, the preprocessed `__LINE__`), its value as gcc's CONST_INT holds it
+   in the operand's mode (sign-extended from its width: `(unsigned)-1` is `-1`, gcc's `$-1`); a string literal (the
+   preprocessed `__FILE__`) or a number as written. Under an immediate constraint alone (`i`, `n`), an address constant
+   (an object's address, a function: the Rust's, which the shim does not name) and a value ci does not evaluate (a
+   parameter: gcc's "impossible constraint in 'asm'") are refused by name, `c2r-asm`, `the asm operand X of constraint
+   i, an address constant ...` and `..., not a constant ci evaluates ...` (at 37575845e a parameter was passed by address,
+   `"i" (*c2r_pI)`). ci's asm goto of a jump (865-D4) now also runs one whose inputs are such constants
+   (arbace.c.build's asm-goto-lowered: a type's size or alignment with no variable length array's size expression, a
+   cast, the bitwise and shift operators are of no effect too). Fixtures c2r-asm-imm-int.c, c2r-asm-imm-enum.c,
+   c2r-asm-imm-sizeof.c and c2r-asm-imm-string.c (`c2r-run: equal`; at 37575845e refused, `not a name` or `not an object
+   of the function or the unit`, the sizeof one not run by ci) and c2r-asm-imm-refused.c (three reasons pinned). No
+   template ci runs shows an immediate's value: the shim's text shows it, gcc's run is the oracle tier's.
+
+   **865-D7, the fold's edges** (the ruling names `i` and `n`; the rest left open). Options: (a) as above: a constraint
+   admitting an immediate among others (`ir`) folded when its value is a constant and passed by address otherwise, an
+   address constant refused by name, the integer literal sign-extended in its type's width, ci's asm goto lowering
+   widened to the constant expressions it now folds; (b) only `i` and `n` alone folded, the rest as before; (c) an
+   address constant kept as the shim's extern declaration of the object or function (the Rust's symbol under its C name:
+   a unit's static has none today). *Recommended and taken: (a)*, not ruled.
