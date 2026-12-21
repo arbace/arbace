@@ -774,6 +774,11 @@ The C forms' §9 (directives as forms, macro invocations, `:full`'s text) with t
   `gxx-clang`). The date macros are the fixed epoch's (2026-10-28 00:00:00 UTC, C's CS43 (a)).
 - **`__has_*` answers** (`test/cpp/host/has.tsv`): `__has_cpp_attribute(n)`, `__has_attribute(n)`, `__has_include(<h>)`
   for both compilers (e.g. `likely` 201803L in clang; `carries_dependency` 0 in g++ and 200809L in clang).
+  Outside a directive `__has_builtin`, `__has_attribute` and `__has_cpp_attribute` are answered as in an `#if`, as g++ answers
+  them (GCC 15.2's libcpp/macro.cc and c-family/c-lex.cc; only `__has_include` and `__has_embed` are refused there, "used outside
+  of preprocessing directive"): the form is the answer, a number, and the print writes the number, not the operator (after-tag
+  222, test/cpp/selftest/forms-head/has-outside-if.cpp; built on the recommendation, not ruled: the spelling could be kept as a
+  macro's is, `(cpp/macro "__has_builtin(n)" 1)`, so that the print asks the compiler that reads it).
 
 ## 11. Positions, comments and mode `:full`
 
