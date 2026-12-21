@@ -1193,6 +1193,17 @@ per `:std`. cc's checker is the oracle where it succeeds (`bin/ci annotations`, 
 gaps (`_BitInt`, `typeof(type-name)`, `constexpr`'s values, a VLA's `= {}`) are the checker's to fill,
 the reference's acceptance their judge.
 
+GNU's complex integer types (CS105; queue 886, 886-D1 for the user): the usual arithmetic conversions form
+an operation's part type as gcc's c_common_type does, a complex operand's part unpromoted (default_conversion
+promotes integer types only) and a real operand promoted; of two parts narrower than int the wider, of one
+width the unsigned one; any other pair 6.3.1.8's. So `_Complex unsigned char / _Complex unsigned char` is
+`_Complex unsigned char` (sizeof 2), computed in unsigned char, and `_Complex unsigned char + 6` is
+`_Complex int`. ci's builder (icarith) computes each step of `+ - * /` in 64 bits wrapped to the part type,
+the division by gcc's wide method, its |c| < |d| ABS_EXPR in the part type (the minimum its own absolute
+value) compared in the part type's signedness (886-D2), and divides the wrapped values in that signedness;
+c2r prints the same (doc/core/SPEC.md §15.16, 864-D4). gcc 15.2 wraps each step likewise (its run of
+c2r-complex-idiv.c, the queue's data/864p2).
+
 ## 12. The memory model
 
 CS9 (a): one flat 64-bit virtual address space per program, the same in eval and AOT. This section

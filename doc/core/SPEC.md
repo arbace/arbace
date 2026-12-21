@@ -3203,15 +3203,55 @@ the task's, and each construct has its fixture, refused at the base and equal to
    both in range only. A constant operand takes the checker's fold (818-D3), as before. Fixture c2r-ldouble-int128.c (every
    value at run time: 2^64, 2^126, 2^127, the largest below 2^128, 2^128, 1e40, the infinities, the default NaN, a
    subnormal, -0, negative values to the unsigned type); control `f80-i128-wrap` (the low bits, not saturated).
+   *gcc 15.2's run of the fixture* (main, 2026-12-21, the queue's data/864p2/answers-amd64.txt; -O0 and -O2 the same): every
+   in-range half equal to crt's, and out of range libgcc's values are neither crt's saturation nor the low bits, the signed
+   and the unsigned conversion giving the same 128 bits:
+
+   | value | crt (ci, c2r) signed | crt unsigned | libgcc (gcc), both |
+   |---|---|---|---|
+   | 2^127 | 7fff...f | 8000...0 | 8000...0 |
+   | the largest below 2^128 | 7fff...f | ffffffffffffffff0000000000000000 | ffffffffffffffff0000000000000000 |
+   | 2^128, 1e40 (huge), -1e40, inf, -inf | 7fff...f or 8000...0 by the sign | ffff...f or 0 by the sign | 0 in both halves |
+   | the default NaN | 8000...0 | 0 | 80000000000000008000000000000000 |
+
+   D3 stands (the run judged against ci's, crt's rule; the values are C's undefined ones), the difference recorded here for
+   the user: following libgcc instead would be (c), crt's Conv changed for ci and c2r_rt's beside it.
 4. **864-D4, a division of complex integers.** ci's builder's icarith: gcc's wide method (tree-complex.cc's
    expand_complex_div_wide) with integer division, every intermediate in 64 bits wrapped to the part type: |c| < |d|
-   (unsigned) ratio = c/d, div = c*ratio + d, re = (a*ratio + b)/div, im = (b*ratio - a)/div, else ratio = d/c, div =
-   d*ratio + c, re = (b*ratio + a)/div, im = (b - a*ratio)/div. (a) Printed the same (cplx-idiv): the parts bound once in
+   (since queue 886 ABS_EXPR in the part type, compared in its signedness) ratio = c/d, div = c*ratio + d,
+   re = (a*ratio + b)/div, im = (b*ratio - a)/div, else ratio = d/c, div = d*ratio + c, re = (b*ratio + a)/div,
+   im = (b - a*ratio)/div. (a) Printed the same (cplx-idiv): the parts bound once in
    i64 (u64 for an unsigned part), the branch's values `if lt {..} else {..}` (only the taken branch divides), the
    divisions c2r_rt's sdiv_i64 or udiv_u64 (SIGFPE as ci's), the real part first; (b) the floating parts' formula
    ((ac + bd) + (bc - ad)i)/(cc + dd) in integers: neither ci's nor gcc's. *Recommended and taken: (a).* Fixture
    c2r-complex-idiv.c (both branches, a ratio of 1 and -1, a zero part, unsigned and narrow parts, compound assignments);
    control `cplx-idiv` (the branches swapped).
+   *gcc 15.2's run of the fixture* (data/864p2, -O0 and -O2 the same) wraps every step to the part type, and ten of its
+   twelve lines were ci's; two were not, `uchar` (250+13i)/(3+200i) (gcc 0 0, ci 0 255) and `short`
+   (-30000+29999i)/(7-7i) (gcc 395 0, ci -4285 0): **queue 886** found the cause in the operation's type, not in the wraps.
+   icarith wrapped each step to the part type of the type it was given, and ci's checker gave `_Complex int`: its usual
+   arithmetic conversions promoted the parts (6.3.1.8's integer promotions), where gcc's c_common_type forms the type from
+   the parts unpromoted (default_conversion promotes integer types only, a complex one not: `_Complex unsigned char /
+   _Complex unsigned char` is `_Complex unsigned char`, so im = (13*0 - 250) is 6 in unsigned char, and 6/200 is 0; in int
+   it was -250/200, -1, stored as 255). Cured at that level, `chk/usual` (arbace/c/check.ae's complex-int-part), which ci's
+   builder, cstruct and so c2r all take: of two complex operands' narrow parts (char, short) the wider, of one width the
+   unsigned one; a real operand still promoted (`_Complex unsigned char + 6` is `_Complex int`, as gcc's); any part of
+   int's rank or more as before. **886-D1** (for the user): (a) this, the operation's type gcc's (its value, sizeof,
+   _Generic and a sum, difference or product used unnarrowed all gcc's: `__real__ (u + w)` of unsigned char parts 250 and 10
+   is 4, it was 260); (b) a local change in icarith alone, the parts' arithmetic in the narrow type and the result widened to
+   the checker's `_Complex int` (the values gcc's, the type and sizeof still not, c2r's cplx-idiv likewise); (c) `cv`'s
+   meaning changed everywhere: not the cause (`cv` to a narrow type does wrap, ci.Norm). *Recommended and taken: (a)*: the
+   wraps were right; the type was not, and (b) would leave the checker and the builder disagreeing about one expression.
+   Also queue 886, **886-D2** (for the user): gcc's |c| < |d| is ABS_EXPR in the part type, whose minimum is its own
+   absolute value (negative), compared in the part type's signedness; ci and c2r took i64's magnitude compared unsigned, so a
+   divisor part at the minimum (INT_MIN, SHRT_MIN, LLONG_MIN) took the other branch: (7+5i)/(INT_MIN+3i) gave 0 0, gcc's
+   rule -238609291 238609293. (a) ABS_EXPR's wrap and the signed comparison, as gcc -O0 computes them (taken); (b) left.
+   The rows are the fixture's `min` lines, sent to main for gcc (.tmp/for-main/886/), gcc's -O2 to confirm (ABS_EXPR's
+   overflow is undefined inside gcc's lowering). Fixtures: c2r-complex-idiv.c's uchar and short lines now gcc's, with
+   schar, ushort and the min lines; test/c/judge/complex-int-wrap-run.c (`bin/ci judge-test`'s complex-int-wrap-run, ci
+   alone: 31 checks of + - * /, negation, conjugation, sizeof, _Generic, mixed parts, a real operand, the min divisors).
+   Controls `cplx-idiv-wrap` (no step wrapped) and `cplx-idiv-abs` (the magnitudes as before 886), each refused by the run
+   judge.
 5. **864-D5, the programs not yet translated at the base** (three, the task's item): each refused in a named class, its
    reason pinned by a `c2r-expect:` line. c2r-nested-var-name.c's `tick` and c2r-nested-libc-name.c's `abs`: a nested
    function named as another nested function or a file-scope name, a library function's among them, is `c2r-nested` by
