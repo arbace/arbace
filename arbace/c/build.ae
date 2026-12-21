@@ -3219,18 +3219,71 @@
       :m (let [a (frame-temp rt)]
            (out (list 'ei (list 'copy a (:n (if (complex? rt) (conv x rt) x)) (size-of rt))) (list 'ret (list 'retm a 0 (size-of rt))))))))
 
+(declare ident-entry)
+
+(def ^:private pure-heads
+  "The heads of C forms whose evaluation has no side effect of its own (effects?): the operators, the conditional, the comma,
+  subscripts, the arrow, dereferences and casts."
+  '#{+ - * / % << >> bit-and bit-or bit-xor bit-not not and or == != < <= > >= ? comma aget -> arbace.core/deref conv
+     real imag c/expr})
+
+(defn- effects?
+  "Queue 885 (after-tag 295): whether evaluating the expression x may have a side effect (gcc's TREE_SIDE_EFFECTS, as far as
+  ci can tell): a call (but __builtin_constant_p's, which evaluates nothing), an assignment, an increment or a decrement, a
+  statement expression, a read of a volatile or atomic object, the sizes of a variably modified type, any form not known to have
+  none. A name, a constant, a string, an address (its operand not read), a member, sizeof of a constant size and the pure-heads'
+  forms of operands that have none have none."
+  [x]
+  (letfn [(vq? [f] (let [t (:t (or (ex-res f) (lit-res f)))] (boolean (and t (some #{:volatile :atomic} (chk/quals t))))))
+          (nm? [f] (or (symbol? f) (and (seq? f) (= 'c/id (first f)))))
+          (member? [h] (and (symbol? h) (str/starts-with? (name h) ".-")))
+          ;; an lvalue whose address is taken: what computes its place, not its value
+          (place [f] (cond (nm? f) false
+                           (and (seq? f) (member? (first f))) (place (second f))
+                           (and (seq? f) ('#{aget} (first f))) (or (eff (second f)) (eff (nth f 2 nil)))
+                           (and (seq? f) ('#{-> arbace.core/deref} (first f))) (eff (second f))
+                           :else (eff f)))
+          (eff [f]
+            (cond
+              (or (nil? f) (number? f) (char? f) (string? f) (instance? Boolean f)) false
+              (nm? f) (let [e (ident-entry f)] (boolean (and e (= :obj (:kind e)) (vq? f))))
+              (vector? f) (boolean (some eff f))
+              (seq? f) (let [[h & args] f]
+                         (cond
+                           (not (symbol? h)) true
+                           (= h 'addr) (place (first args))
+                           (= h 'conv) (or (boolean (some-> (ex-res f) :t vm?)) (eff (second args)))
+                           (= h 'lit) (eff (second args))
+                           ('#{sizeof sizeof-type alignof alignof-type offsetof types-compatible? classify-type} h) (nil? (:v (ex-res f)))
+                           (= h '->) (or (vq? f) (eff (first args)))
+                           (contains? pure-heads h) (or (and ('#{aget arbace.core/deref} h) (vq? f)) (boolean (some eff args)))
+                           (member? h) (or (vq? f) (eff (first args)))
+                           (= "__builtin_constant_p" (name h)) false
+                           :else true))
+              :else true))]
+    (eff x)))
+
 (defn- asm-refs!
   "Queue 884 (after-tag 252): the references of an empty-template asm statement's operands (the checker's, arbace.c.check's c/asm),
-  built for the link and dropped: gcc keeps every operand of an asm it keeps, so what one names is kept (a252: `\"i\" (u)` makes
-  the static inline u emitted, and its call of an undefined function refuses the link). The code is as before: what an operand
-  evaluates is lower-asm's, and an operand the builder refuses adds nothing."
+  built for the link: gcc keeps every operand of an asm it keeps, so what one names is kept (a252: `\"i\" (u)` makes the static
+  inline u emitted, and its call of an undefined function refuses the link). What an operand of an asm lower-asm made into C forms
+  evaluates is lower-asm's; of another asm (queue 885, after-tag 295: one with no output, `__asm__ (\"\" :: \"r\" (f ()))`), the inputs
+  with a side effect (effects?) are evaluated, in order, as gcc's gimplify_asm_expr does: their effects, the statements returned.
+  An operand the builder refuses adds nothing, unless it is one of those (its refusal is the program's then)."
   [s]
   (when (= "" (second s))
-    (doseq [o (let [kv (apply hash-map (drop 2 s))] (concat (:outputs kv) (:inputs kv)))
-            :let [[c x] (if (vector? (first o)) (rest o) o)]
-            :when (and (string? c) (some? x) (or (ex-res x) (lit-res x)))]
-      (try (ex x)
-           (catch arbace.lang.ExceptionInfo e (when-not (:ci/refused (ex-data e)) (throw e)))))))
+    (let [kv (apply hash-map (drop 2 s))
+          own (not (:ci/lowered (meta s)))]
+      (vec (for [[in? o] (concat (map vector (repeat false) (:outputs kv)) (map vector (repeat true) (:inputs kv)))
+                 :let [[c x] (if (vector? (first o)) (rest o) o)]
+                 :when (and (string? c) (some? x) (or (ex-res x) (lit-res x)))
+                 :let [run? (and in? own (effects? x))
+                       n (if run?
+                           (ex x)
+                           (try (ex x) nil
+                                (catch arbace.lang.ExceptionInfo e (when-not (:ci/refused (ex-data e)) (throw e)))))]
+                 :when n]
+             (list 'x (effect n)))))))
 
 (defn- stmt*
   [s]
@@ -3350,7 +3403,7 @@
                      ;; a complex result converted to the function's complex type (queue 598: musl's csqrtl returns csqrt's
                      ;; double complex as long double complex, C11 6.8.6.4p3)
                      :m (list 'ret (list 'retm (:n (if (complex? rt) (conv x rt) x)) 0 (size-of rt))))))
-        c/asm (if (empty-asm? s) (do (asm-refs! s) '(do [])) (refuse :by-design "inline assembly (SPEC §14)"))
+        c/asm (if (empty-asm? s) (list 'do (or (asm-refs! s) [])) (refuse :by-design "inline assembly (SPEC §14)"))
         (c/define c/undef c/directive c/pragma c/include c/attr-decl c/local-labels) '(do [])
         c/effect (list 'x (first args))
         c/stmt-value (let [[sl k t e] args
