@@ -25,6 +25,20 @@ cpp_copy_list() {
   [ "$n" = "$want" ] || { echo "cpp-target: copied $n of $want files of $list" >&2; return 1; }
 }
 
+# cpp_check_pins DIR PINS: each "SHA256  NAME" line of PINS the digest of DIR/NAME, else each one that is not said by name and 1
+# (decision 97 (a): compiler-rt's headers at cpp/target/clang.edn's :compiler-rt-include :sha256); an empty PINS is refused too
+cpp_check_pins() {
+  local dir=$1 pins=$2 want f got bad=0 n=0
+  while read -r want f; do
+    [ -n "$f" ] || continue
+    got=$(sha256sum < "$dir/$f" 2>/dev/null | cut -c1-64) || got=
+    [ "$got" = "$want" ] || { echo "cpp-target: $f is not at its pin $want (cpp/target/clang.edn's :compiler-rt-include :sha256): ${got:-missing}" >&2; bad=1; }
+    n=$((n + 1))
+  done < "$pins"
+  [ "$n" -gt 0 ] || { echo "cpp-target: no pins in $pins" >&2; return 1; }
+  [ "$bad" = 0 ]
+}
+
 # cpp_mark_done STAGE DIR: STAGE renamed DIR, then DIR.ok written last; when another run finished DIR meanwhile (its .ok there), the
 # stage is dropped instead of replacing a tree a reader may hold (queue 514)
 cpp_mark_done() {
@@ -85,7 +99,8 @@ cpp_target_tree() {
     # compiler-rt/include/CMakeLists.txt installs them at the build's options (sanitizer/asan_interface.h, clang's search list's)
     GOMEMLIMIT=1GiB arbace_tool -p "$root/test" -m cpp.target plan-compiler-rt "$st/src/llvm-project-23.1.5.src" "$st" >> "$st/plan.log" 2>&1 \
       || { cat "$st/plan.log" >&2; rm -rf "$st"; return 1; }
-    cpp_copy_list "$st/src/llvm-project-23.1.5.src" "$ri" "$st/copy-compiler-rt.tsv" || { rm -rf "$st"; return 1; }
+    cpp_copy_list "$st/src/llvm-project-23.1.5.src" "$ri" "$st/copy-compiler-rt.tsv" && cpp_check_pins "$ri" "$st/compiler-rt.sha256" \
+      || { rm -rf "$st"; return 1; }
     (cd "$ri" && find . -type f | LC_ALL=C sort | xargs sha256sum) > "$st/resource-tree.sha256" || { rm -rf "$st"; return 1; }
     rm -rf "$st/src"
     # the roots: the libstdc++ directories of the target's search list (cpp/target/host/search-gxx.txt, CP244 (b)) and clang's
