@@ -23,11 +23,12 @@ command with each row's `-std`):
   The name is reserved (C23 7.1.3), the program's behaviour undefined, and either answer conforms: the user ruled roundeven
   as gcc (decision 98, 2026-12-21; doc/c/SPEC.md §7.9), and ci gives 2 for both since queue 891 (12 before). The note column
   marks the two rows `decision 98`.
-- Queue 891's four, which still call the unit's definition (12 each, read from gcc's c-decl.cc and c-common.cc; gcc's and
-  clang's runs owed, their columns `-`): roundeven-plain-defined.c at `-std=gnu23 -fno-builtin` (the row's std column holds
-  the option after a space), roundeven-plain-defined-volatile.c (no constant), roundeven-plain-defined-static.c (a static
-  definition discards the builtin) and roundeven-plain-defined-oldstyle.c (so does an old-style definition no prototype
-  precedes).
+- Queue 891's four, which still call the unit's definition (read from gcc's c-decl.cc and c-common.cc; the main host ran
+  them with gcc 15.2 and clang 23, data/891a/answers-amd64.txt: gcc 12 on each): roundeven-plain-defined.c at `-std=gnu23
+  -fno-builtin` (the row's std column holds the option after a space), roundeven-plain-defined-volatile.c (no constant),
+  roundeven-plain-defined-static.c (a static definition discards the builtin) and roundeven-plain-defined-oldstyle.c (so does
+  an old-style definition no prototype precedes). clang gives 12 on the first three and refuses the fourth at gnu23 ("unknown
+  type name 'x'": C23 removed old-style definitions, which gcc still accepts in gnu23).
 - obj-*.c, C's link's object rule (doc/c/SPEC.md §7.8): an undefined object referenced from what gcc -O0 keeps refuses the link
   (obj-array-unknown, an `extern int ug[]`; obj-initializer, a file-scope `&ug`; obj-static-fn, an uncalled static function's
   read, gcc -O0 emitting it, clang not: 0); a weak one does not (obj-weak, obj-block-weak: address 0), nor a tentative
@@ -38,7 +39,8 @@ command with each row's `-std`):
 `answers.tsv`: each program, its `-std` (and its other options), gcc's answer, clang's, ci's, and a note: `status N` (the exit
 status), `link NAMES` (the link refuses the names; gcc's and clang's columns hold the first undefined reference their link
 printed, the command's grep -m1), `error` (the compiler's error; ci's checker refuses r14 as gcc does). clang's is recorded,
-never followed: it differs from gcc's on twelve of 884's nineteen and on five of queue 885's twenty (doc/c/SPEC.md §7.8).
+never followed: it differs from gcc's on twelve of 884's nineteen, on five of queue 885's twenty and on one of queue 891's
+four (doc/c/SPEC.md §7.8).
 
 `c.judge-test/link-884-run` (bin/ci judge-test) reads each, links it with musl under its id (arbace.c.runtime/check-unresolved),
 runs it on cirun, and requires ci's column, and gcc's on every row gcc answered.

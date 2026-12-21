@@ -1048,6 +1048,7 @@ from gcc on twelve (test/c/judge/884-run/answers.tsv): it links r01 to r03 (stat
 constructor), folds no roundeven (r06, r09 to r12 refused by `roundeven`), and refuses r15, r16 and r18 (errors). Of queue
 885's twenty it differs on five: it keeps y-shapes-run's `und`, folds no plain roundeven (roundeven-plain-spellings), calls
 the unit's own roundeven (roundeven-plain-defined and -after, 12), and does not emit obj-static-fn's uncalled static function (0).
+Of queue 891's four it differs on one: it refuses roundeven-plain-defined-oldstyle at gnu23 (an old-style definition; gcc 12).
 
 ### 7.9 Builtins and GNU expression forms
 
@@ -1059,8 +1060,9 @@ the definition (12 and 12), recorded beside gcc's. The name is reserved (C23 7.1
 linkage), so the program's behaviour is undefined and either answer conforms; the user ruled for gcc's, and ci gives 2 for both
 (`call-node`: the plain name's fold no longer asks that the unit not define it; it gave clang's 12 until queue 891). gcc's
 c-decl.cc says why: merge_decls keeps a redeclared builtin built in, a prototyped definition too ("If redeclaring a builtin
-function, it stays built in"). What still calls the unit's definition, as in gcc (gcc's source read; its runs owed, the rows'
-gcc column `-` in test/c/judge/884-run/answers.tsv):
+function, it stays built in"). What still calls the unit's definition, as in gcc (gcc's source read, and gcc's answers, 12 on
+each: the main host's runs, data/891a/answers-amd64.txt; clang 23 gives 12 on the first three and refuses the old-style
+definition at gnu23, C23 having removed them):
 - an argument that is no constant (`roundeven-fold`: a volatile one, roundeven-plain-defined-volatile.c, 12): gcc -O0 calls the
   builtin's library name, which is the unit's function;
 - `-fno-builtin` (roundeven-plain-defined.c at `-std=gnu23 -fno-builtin`, 12): no plain builtin is declared (builtins.def's
