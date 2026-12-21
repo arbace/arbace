@@ -95,7 +95,7 @@
 
 (defn- ctx [w] (mem (X 19) (imm (* 8 w))))
 
-(declare fslot! f32-round! D x87-call! area! area-done! limb-mem gen-move! add-imm!)
+(declare fslot! f32-round! D x87-call! area! area-done! limb-mem gen-move! add-imm! raise-flags!)
 
 (defn- wfar!
   "x17 the native area (the context's word 26), moved by x16 when the wide register k's words are past an ldr's reach: the
@@ -824,53 +824,142 @@
     (let [[tx fx] as t (wt tx e env)]
       (when-not (and (:float t) (= 80 (:n t)))
         (refuse "native" nil "a conversion of a double to " (:name t) " (crt's rounding and flags)"))
-      ;; crt's fast path: a normal double's fields moved into x87's (exact); zero, a subnormal, an infinity or a NaN its step
-      (let [[d own] (freg! (gen fx e env)) b (alloc!) ex (alloc!) slow (slow-label!)]
+      ;; crt's WFromFloat64 and qOfBits, exact, with no step (cr12-next-1221, CR12-P43 (c); before it only a normal double was
+      ;; native): a normal double's fields moved into x87's; a subnormal normalized (its fraction shifted up by its leading
+      ;; zeros k, the exponent 15360 - k: fpack's); a zero the zero of its sign; an infinity x87's (the integer bit alone); a
+      ;; NaN quiet (the integer and quiet bits set, the fraction below them), FE_INVALID when signaling (bit 51 0). The
+      ;; controls: --ldext-sub-skew the subnormal's exponent one more, --ldext-nan-quiet no FE_INVALID, --ldext-special-sign
+      ;; the zeros', infinities' and NaNs' sign dropped
+      (let [[d own] (freg! (gen fx e env)) b (alloc!) ex (alloc!) s (alloc!)
+            sub (label!) zero (label!) special (label!) inf (label!) qn (label!) sign (label!) out (label!)
+            ssign (if (:ldext-special-sign *abi-mutants*) out sign)]
         (ins! (list 'fmov (X b) (D d)))
         (when own (frelease! d))
+        (ins! (list 'lsr (X s) (X b) (imm 63)))
         (ins! (list 'ubfx (X ex) (X b) (imm 52) (imm 11)))
-        (cbz! ex slow)
+        (cbz! ex sub)
         (ins! (list 'cmp (X ex) (imm 2047)))
-        (bcond! "eq" slow)
+        (bcond! "eq" special)
         (ins! (list 'movz (X 16) (imm 15360)))
         (ins! (list 'add (X ex) (X ex) (X 16)))
-        (ins! (list 'lsr (X 16) (X b) (imm 63)))
-        (ins! (list 'orr (X ex) (X ex) (X 16) '(shift lsl (imm 15))))
         (ins! (list 'lsl (X b) (X b) (imm 11)))
         (ins! (list 'orr (X b) (X b) (imm Long/MIN_VALUE)))
+        (b! sign)
+        (deflabel! sub)
+        (ins! (list 'lsl (X 16) (X b) (imm 12)))
+        (cbz! 16 zero)
+        (ins! (list 'clz (X 17) (X 16)))
+        (ins! (list 'lsl (X b) (X 16) (X 17)))
+        (ins! (list 'movz (X ex) (imm (if (:ldext-sub-skew *abi-mutants*) 15361 15360))))
+        (ins! (list 'sub (X ex) (X ex) (X 17)))
+        (b! sign)
+        (deflabel! zero)
+        (ins! (list 'movz (X b) (imm 0)))
+        (b! ssign)
+        (deflabel! special)
+        (ins! (list 'lsl (X 16) (X b) (imm 12)))
+        (cbz! 16 inf)
+        (br! qn (fn [off] (list 'tbnz (X b) (imm 51) (imm off))))
+        (when-not (:ldext-nan-quiet *abi-mutants*) (raise-flags! 1))
+        (deflabel! qn)
+        (ins! (list 'lsl (X b) (X b) (imm 11)))
+        (ins! (list 'orr (X b) (X b) (imm -4611686018427387904)))
+        (ins! (list 'movz (X ex) (imm 0x7fff)))
+        (b! ssign)
+        (deflabel! inf)
+        (ins! (list 'movz (X b) (imm 0x8000) '(shift lsl (imm 48))))
+        (ins! (list 'movz (X ex) (imm 0x7fff)))
+        (when (:ldext-special-sign *abi-mutants*) (b! out))
+        (deflabel! sign)
+        (ins! (list 'orr (X ex) (X ex) (X s) '(shift lsl (imm 15))))
+        (deflabel! out)
+        (release! s)
         {:w [b ex] :own true}))
     (.Float64 .Float32)
     (let [[tx w] as t (wt tx e env)]
       (when-not (and (:float t) (= 80 (:n t)))
         (refuse "native" nil "a conversion of " (:name t) " to a " (if (= h '.Float64) "double" "float") " (crt's rounding)"))
-      ;; x87's to a double or a float when exact: a normal value (its integer bit set) whose dropped bits are zero, in the
-      ;; format's normal range (no rounding: no flag, the same bits by any rounding mode); else the operation's step
+      ;; crt's Float64 of x87 (its fast path) and fbits (cr12-next-1221, CR12-P43 (b); before it only an exact normal value
+      ;; was native): a normal value (its integer bit set) whose biased exponent in the target, ex - 16383 + 1023 (double) or
+      ;; + 127 (float), is in [1, 2046] or [1, 254]: its 64 bits rounded to 53 or 24 to nearest even when bits drop, then
+      ;; FE_INEXACT, a carry into the next binade (past the largest: the step, crt's FE_OVERFLOW and infinity); bits dropped
+      ;; in another rounding mode the step (fpack's directed rounding). A significand of 0 the zero of its sign (a
+      ;; pseudo-zero's too); an infinity (the exponent's ones, the bits 0-62 zero) the format's; a NaN quiet, its payload's
+      ;; top bits (62 down) kept, FE_INVALID when signaling (bit 62 0). A denormal or an unnormal (the integer bit 0) and a
+      ;; result out of the normal range: the operation's step. The controls: --ldcvt-trunc no rounding up, --ldcvt-no-inexact
+      ;; no FE_INEXACT, --ldcvt-nan-raw a NaN's quiet bit not set, --ldcvt-special-sign the zeros', infinities' and NaNs' sign
+      ;; dropped
       (let [v (wreg! (gen w e env) t) [lo hi] (:w v) slow (slow-label!) ex (alloc!) b (alloc!)
-            f64 (= h '.Float64)]
-        (ins! (list 'tst (X lo) (imm (if f64 0x7ff 0xffffffffff))))
-        (bcond! "ne" slow)
-        (br! slow (fn [off] (list 'tbz (X lo) (imm 63) (imm off))))
+            f64 (= h '.Float64)
+            drop (if f64 11 40) fb (if f64 52 23) emax (if f64 2047 255)
+            special (label!) inf (label!) qn (label!) zero (label!) pack (label!) up (label!) noup (label!) sign (label!) out (label!)
+            ssign (if (:ldcvt-special-sign *abi-mutants*) out sign)]
         (ins! (list 'and (X ex) (X hi) (imm 0x7fff)))
-        ;; the biased exponent in the target format: ex - 16383 + 1023 (double) or + 127 (float), in [1, 2046] or [1, 254]
+        (ins! (list 'movz (X 17) (imm 0x7fff)))
+        (ins! (list 'cmp (X ex) (X 17)))
+        (bcond! "eq" special)
+        (cbz! lo zero)
+        (br! slow (fn [off] (list 'tbz (X lo) (imm 63) (imm off))))
         (mov-imm! 16 (if f64 15360 16256))
         (ins! (list 'subs (X ex) (X ex) (X 16)))
         (bcond! "le" slow)
-        (ins! (list 'cmp (X ex) (imm (if f64 2046 254))))
+        (ins! (list 'cmp (X ex) (imm (dec emax))))
         (bcond! "gt" slow)
-        (if f64
-          (do (ins! (list 'ubfx (X b) (X lo) (imm 11) (imm 52)))
-              (ins! (list 'orr (X b) (X b) (X ex) '(shift lsl (imm 52))))
-              (ins! (list 'ubfx (X 16) (X hi) (imm 15) (imm 1)))
-              (ins! (list 'orr (X b) (X b) (X 16) '(shift lsl (imm 63)))))
-          (do (ins! (list 'ubfx (X b) (X lo) (imm 40) (imm 23)))
-              (ins! (list 'orr (X b) (X b) (X ex) '(shift lsl (imm 23))))
-              (ins! (list 'ubfx (X 16) (X hi) (imm 15) (imm 1)))
-              (ins! (list 'orr (X b) (X b) (X 16) '(shift lsl (imm 31))))))
+        ;; the significand's top 53 or 24 bits (the integer bit at 52 or 23), the dropped ones in x16
+        (ins! (list 'lsr (X b) (X lo) (imm drop)))
+        (ins! (list 'and (X 16) (X lo) (imm (if f64 0x7ff 0xffffffffff))))
+        (cbz! 16 pack)
+        (ins! (list 'ldr (X 17) (ctx env-round)))
+        (ins! (list 'ldr (X 17) (mem (X 17) (imm 0))))
+        (cbnz! 17 slow)
+        (if (:ldcvt-trunc *abi-mutants*)
+          (b! noup)
+          (do (mov-imm! 17 (bit-shift-left 1 (dec drop)))
+              (ins! (list 'cmp (X 16) (X 17)))
+              (bcond! "lo" noup)
+              (bcond! "hi" up)
+              (br! noup (fn [off] (list 'tbz (X b) (imm 0) (imm off))))))
+        (deflabel! up)
+        (ins! (list 'add (X b) (X b) (imm 1)))
+        (br! noup (fn [off] (list 'tbz (X b) (imm (inc fb)) (imm off))))
+        (ins! (list 'lsr (X b) (X b) (imm 1)))
+        (ins! (list 'add (X ex) (X ex) (imm 1)))
+        (ins! (list 'cmp (X ex) (imm emax)))
+        (bcond! "eq" slow)
+        (deflabel! noup)
+        (when-not (:ldcvt-no-inexact *abi-mutants*) (raise-flags! 32))
+        (deflabel! pack)
+        ;; the exponent over the integer bit
+        (ins! (list 'bfi (X b) (X ex) (imm fb) (imm (- 64 fb))))
+        (b! sign)
+        (deflabel! special)
+        (ins! (list 'lsl (X 16) (X lo) (imm 1)))
+        (cbz! 16 inf)
+        (br! qn (fn [off] (list 'tbnz (X lo) (imm 62) (imm off))))
+        (raise-flags! 1)
+        (deflabel! qn)
+        (ins! (list 'ubfx (X b) (X lo) (imm drop) (imm fb)))
+        (ins! (list 'orr (X b) (X b) (imm (if (:ldcvt-nan-raw *abi-mutants*)
+                                            (if f64 0x7ff0000000000000 0x7f800000)
+                                            (if f64 0x7ff8000000000000 0x7fc00000)))))
+        (b! ssign)
+        (deflabel! inf)
+        (mov-imm! b (if f64 0x7ff0000000000000 0x7f800000))
+        (b! ssign)
+        (deflabel! zero)
+        (ins! (list 'movz (X b) (imm 0)))
+        (when (:ldcvt-special-sign *abi-mutants*) (b! out))
+        (deflabel! sign)
+        (ins! (list 'ubfx (X 16) (X hi) (imm 15) (imm 1)))
+        (ins! (if f64 (list 'orr (X b) (X b) (X 16) '(shift lsl (imm 63))) (list 'orr (X b) (X b) (X 16) '(shift lsl (imm 31)))))
+        (deflabel! out)
         (wdone! v)
         (let [d (falloc!)]
           (ins! (list 'fmov (if f64 (D d) (S d)) (if f64 (X b) (Wr b))))
           (release! ex) (release! b)
-          {:d d :t (if f64 :f64 :f32) :own true})))
+          ;; :qnan: a NaN made here is quiet, so a conversion of the float to a double needs no NaN step (fcvt keeps it, as
+          ;; Go's conversion does)
+          {:d d :t (if f64 :f64 :f32) :own true :qnan true})))
     .Uint64
     (let [[tx w] as t (wt tx e env)
           wv (gen w e env)
@@ -1012,33 +1101,59 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the software floating formats (queue 737, BACKEND-PILOT.md §18): long double (x87's 80 bits: the significand in the first
 ;; limb, its integer bit explicit; the sign and the 15-bit exponent in the second limb's low 16 bits) and _Float128 (IEEE's
-;; binary128 in the two limbs). Their compares are templates (crt's qCmp on two values neither of which is an infinity or a
-;; NaN: the sign-magnitude keys compared as 128-bit integers, no flag; an exponent of all ones the step, which raises crt's
-;; FE_INVALID). x87's addition, subtraction and multiplication are native calls into the runtime's routines: crt's fast paths
+;; binary128 in the two limbs). Their compares are templates (crt's qCmp and CmpOp: the sign-magnitude keys compared as 128-bit
+;; integers, an infinity's too, no flag; a NaN unordered, FE_INVALID raised as CmpOp raises it, since cr12-next-1221; an
+;; exponent of all ones was the step before). x87's addition, subtraction and multiplication are native calls into the runtime's routines: crt's fast paths
 ;; (xadd, xmul, xround: finite normal operands and results, to nearest even, FE_INEXACT raised) as A64 code emitted once in
 ;; each function that calls them, after its body (`epilogue!`), called with adr x15 and b, returning by br x15 with x0 0 (the
 ;; result written to its register in the native area, crt's FFlags raised) or 1 (anything else: the operation's step, nothing
-;; written, crt's exact path computing it as the evaluator does). x87 to a 64-bit integer (crt's Uint64: qtrunc) is a template.
+;; written, crt's exact path computing it as the evaluator does). x87 to a 64-bit integer (crt's Uint64: qtrunc) is a template;
+;; x87 to a double or a float and a double to x87 are templates in gen-wide (crt's Float64, fbits and WFromFloat64:
+;; cr12-next-1221, CR12-P43 (b) and (c)).
+
+(defn- raise-flags!
+  "crt's FFlags or'd with the bits fl (FE_INVALID 1, FE_INEXACT 32): its address the context's word 27 (CR12-P26 (a)); x16 and
+  x17 the scratch."
+  [fl]
+  (ins! (list 'ldr (X 17) (ctx env-fflags)))
+  (ins! (list 'ldr (X 16) (mem (X 17) (imm 0))))
+  (ins! (list 'orr (X 16) (X 16) (imm fl)))
+  (ins! (list 'str (X 16) (mem (X 17) (imm 0)))))
 
 (defn- gen-qcmp
-  "crt's CmpOp of the software format t (op eq ne lt le gt ge) over a and b, as 0 or 1: an operand of an exponent all ones (an
-  infinity or a NaN) the slow exit (the operation's step); else each operand's sign-magnitude key (the magnitude, negated for
-  a negative value: +0 and -0 equal; x87's exponent at least 1 for a significand not 0) compared as a signed 128-bit
-  integer."
+  "crt's CmpOp of the software format t (op eq ne lt le gt ge) over a and b, as 0 or 1: each operand's sign-magnitude key (the
+  magnitude, negated for a negative value: +0 and -0 equal; x87's exponent at least 1 for a significand not 0) compared as a
+  signed 128-bit integer, an infinity's too (its exponent of all ones and its significand, as crt's qmag orders it: x87's
+  pseudo-infinity, the integer bit 0, below the infinity); a NaN (an exponent of all ones and a fraction not 0: x87's bits 0
+  to 62, binary128's 112) unordered, as crt's CmpOp: every op false but ne, FE_INVALID or'd into crt's FFlags for an
+  ordered op (lt le gt ge), and for eq and ne when an operand is a signaling NaN (its quiet bit 0: x87's bit 62, binary128's
+  111), with no step (cr12-next-1221, CR12-P43 (a); before it an exponent of all ones was the operation's step)."
   [t op a b]
   (when-not (:float t) (refuse "native" nil "a comparison of " (:name t) ": a decimal type's (crt's)"))
+  (when-not (#{"eq" "ne" "lt" "le" "gt" "ge"} op) (refuse "native" nil "a comparison " op))
   (wcheck! t false "a comparison")
   (let [x87 (= 80 (:n t))
         va (wown! (wreg! a t)) vb (wown! (wreg! b t))
-        slow (slow-label!)
-        key! (fn [[lo hi]]
-               (let [pos (label!)]
+        nan-a (label!) nan-b (label!) done (label!)
+        ;; FE_INVALID for any NaN: the ordered ops (and every op under the control --ldcmp-eq-invalid)
+        loud (or (#{"lt" "le" "gt" "ge"} op) (:ldcmp-eq-invalid *abi-mutants*))
+        qbit (if x87 62 47)
+        key! (fn [[lo hi] nan]
+               (let [pos (label!) fin (label!)]
                  (if x87
                    (ins! (list 'and (X 16) (X hi) (imm 0x7fff)))
                    (ins! (list 'ubfx (X 16) (X hi) (imm 48) (imm 15))))
                  (ins! (list 'movz (X 17) (imm 0x7fff)))
                  (ins! (list 'cmp (X 16) (X 17)))
-                 (bcond! "eq" slow)
+                 (bcond! "ne" fin)
+                 ;; an exponent of all ones: a NaN when its fraction is not 0, else an infinity, ordered by its key (the
+                 ;; controls: --ldcmp-nan-key a NaN by its key too, --ldcmp-inf-nan an infinity unordered too)
+                 (cond
+                   (:ldcmp-inf-nan *abi-mutants*) (b! nan)
+                   (:ldcmp-nan-key *abi-mutants*) nil
+                   x87 (do (ins! (list 'lsl (X 17) (X lo) (imm 1))) (cbnz! 17 nan))
+                   :else (do (ins! (list 'lsl (X 17) (X hi) (imm 16))) (ins! (list 'orr (X 17) (X 17) (X lo))) (cbnz! 17 nan)))
+                 (deflabel! fin)
                  ;; x87's exponent at least 1 for a significand not 0: a denormal's or a pseudo-denormal's 0 scales as 1
                  ;; does (crt's qmag, review 775's M3)
                  (when x87
@@ -1052,18 +1167,44 @@
                  (ins! (list 'ngc (X 16) (X 16)))
                  (deflabel! pos)
                  (ins! (list 'mov (X hi) (X 16)))))
-        _ (key! (:w va))
-        _ (key! (:w vb))
+        _ (key! (:w va) nan-a)
+        _ (key! (:w vb) nan-b)
         [alo ahi] (:w va) [blo bhi] (:w vb)
-        d (alloc!)]
+        d (alloc!)
+        inval (label!) setd (label!)
+        quiet! (fn [lo hi l] (br! l (fn [off] (list 'tbnz (X (if x87 lo hi)) (imm qbit) (imm off)))))]
     (case op
       ("eq" "ne") (do (ins! (list 'eor (X 16) (X alo) (X blo))) (ins! (list 'eor (X 17) (X ahi) (X bhi)))
                       (ins! (list 'orr (X 16) (X 16) (X 17))) (ins! (list 'cmp (X 16) (imm 0))))
       ("lt" "ge") (do (ins! (list 'cmp (X alo) (X blo))) (ins! (list 'sbcs '(reg xzr) (X ahi) (X bhi))))
-      ("gt" "le") (do (ins! (list 'cmp (X blo) (X alo))) (ins! (list 'sbcs '(reg xzr) (X bhi) (X ahi))))
-      (refuse "native" nil "a comparison " op))
-    (wdone! va) (wdone! vb)
+      ("gt" "le") (do (ins! (list 'cmp (X blo) (X alo))) (ins! (list 'sbcs '(reg xzr) (X bhi) (X ahi)))))
     (ins! (list 'cset (X d) (symbol ({"eq" "eq" "ne" "ne" "lt" "lt" "gt" "lt" "ge" "ge" "le" "ge"} op))))
+    (b! done)
+    ;; a NaN: a's (b not yet keyed, its bits as given) or b's (a keyed: not a NaN, so not a signaling one)
+    (deflabel! nan-a)
+    (when-not loud
+      ;; eq, ne: FE_INVALID when a is signaling, or b is (an exponent of all ones, the quiet bit 0, the fraction not 0)
+      (br! inval (fn [off] (list 'tbz (X (if x87 alo ahi)) (imm qbit) (imm off))))
+      (if x87
+        (ins! (list 'and (X 16) (X bhi) (imm 0x7fff)))
+        (ins! (list 'ubfx (X 16) (X bhi) (imm 48) (imm 15))))
+      (ins! (list 'movz (X 17) (imm 0x7fff)))
+      (ins! (list 'cmp (X 16) (X 17)))
+      (bcond! "ne" setd)
+      (quiet! blo bhi setd)
+      (if x87
+        (ins! (list 'lsl (X 16) (X blo) (imm 2)))
+        (do (ins! (list 'lsl (X 16) (X bhi) (imm 17))) (ins! (list 'orr (X 16) (X 16) (X blo)))))
+      (cbz! 16 setd)
+      (b! inval))
+    (deflabel! nan-b)
+    (when-not loud (quiet! blo bhi setd))
+    (deflabel! inval)
+    (when-not (:ldcmp-quiet *abi-mutants*) (raise-flags! 1))
+    (deflabel! setd)
+    (ins! (list 'movz (X d) (imm (if (= op "ne") 1 0))))
+    (deflabel! done)
+    (wdone! va) (wdone! vb)
     {:r d :t :bool :own true}))
 
 (defn- gen-x87-int
@@ -1776,7 +1917,7 @@
             (and (:d v) (= to (:t v))) v
             (:d v) (let [[r own] (freg! v) d (if own r (falloc!))]
                      (if (= to :f64)
-                       (do (nan-check! (S r)) (ins! (list 'fcvt (D d) (S r))))
+                       (do (when-not (:qnan v) (nan-check! (S r))) (ins! (list 'fcvt (D d) (S r))))
                        (ins! (list 'fcvt (S d) (D r))))
                      {:d d :t to :own true})
             (contains? v :fc) (if (= to :f64) v (refuse "native" nil "a float constant to float32"))

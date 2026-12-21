@@ -580,14 +580,15 @@ EOF2
   if [ "$(grep -c ': native, .*; 1 entries' <<< "$r")" = 2 ] && grep -q '^flts: .*num.float 1' <<< "$r" && ! grep -q '^flts: .*num.conv' <<< "$r"; then
     echo "   ok   floats: flts and fbench native, flts's out-of-range conversions native, its NaN's division its step: $(tr '\n' ' ' <<< "$r" | cut -c1-200)"
   else echo "   FAIL floats: $r"; bad=$((bad + 1)); fi
-  # the wide class (queue 692, §16): wides native; its steps those of long double's arithmetic, compares and conversion to an
-  # integer off their fast paths, and the conversions of a double that is not normal and of a long double not exact (its
-  # unsigned __int128 division native on arm64 since queue 805, its step before)
+  # the wide class (queue 692, §16): wides native; its steps those of long double's arithmetic off its fast paths (its
+  # unsigned __int128 division native on arm64 since queue 805, its step before; its long double compares with an infinity
+  # or a NaN, its conversions of a double that is not normal and of a long double not exact native since cr12-next-1221,
+  # num.cmp 2 and num.conv 6 their steps before)
   n=$((n + 1)); r=$(awk -F'\t' '$2 == "wides" { print $3 ", " $4 }' "$nw/native-sample-.report")
   # amd64: the wide class is its steps (CR12-A13), wides native with each of its wide operations a step
-  if { [ $isa = arm64 ] && grep -q '^native, .*; 1 entries, [0-9]* steps (num.float 1, num.conv [0-9]*, num.int 3, num.cmp 2, core.return(ret) 1)' <<< "$r"; } \
+  if { [ $isa = arm64 ] && grep -q '^native, .*; 1 entries, [0-9]* steps (num.float 1, num.int 3, core.return(ret) 1)' <<< "$r"; } \
      || { [ $isa = amd64 ] && grep -q '^native, .*; 1 entries, [0-9]* steps' <<< "$r"; }; then
-    echo "   ok   wides: native, its steps long double's arithmetic and compares, conversions not exact: $(cut -c1-160 <<< "$r")"
+    echo "   ok   wides: native, its steps long double's arithmetic$( [ $isa = amd64 ] && echo ", compares and conversions"): $(cut -c1-160 <<< "$r")"
   else echo "   FAIL wides: $r"; bad=$((bad + 1)); fi
   # long double's software arithmetic (queue 737, §18): ldops and ldround native, on arm64 none of their operations a step but
   # their slow paths' (the compares, the truncations, and add, sub, mul and, since queue 805, division as native calls of the
@@ -846,10 +847,13 @@ EOF5
   # (KIND:MOST; at queue 862's base many more: §22.3), so that a template lost shows here, not only in a census
   # (KIND may hold colons: a cut call's name); KIND:LEAST-MOST where a limit's other side must step too: native-big's copies
   # and fills of 1031 bytes, over max-inline (1024, CR12-P42 (d) as ruled), 56 and 49 of its 63 and 55, so that a limit
-  # raised past 1031 (4096, as built first: 7 and 6) fails here and not only native-cut's `calls cut` (queue 891)
+  # raised past 1031 (4096, as built first: 7 and 6) fails here and not only native-cut's `calls cut` (queue 891); arm64=KINDS
+  # bounds on arm64 alone (cr12-next-1221: native-ldconv's long double compares and conversions, amd64's wide class its steps,
+  # CR12-A13)
   local pk kd km kl why862
   while read -r f pst pk pa; do
     [ -f "$nw/$f.img" ] || arbace_tool -m arbace.kernel.native emit "$dir/$f.core" "$nw/$f.img" --isa $isa || return 1
+    case $pk in arm64=*) if [ $isa = arm64 ]; then pk=${pk#arm64=}; else pk=-; fi ;; esac
     [ "$pa" = - ] && pa=
     pev=$(nat_one 60 "$dir/$f.core" $pa | cut -f1-4)
     pnat=$(nat_one 60 --native "$nw/$f.img" --native-report "$nw/$f-$pa.report" "$dir/$f.core" $pa | cut -f1-4); n=$((n + 1)); why862=
@@ -875,6 +879,7 @@ native-null 139 - a6
 native-null 139 - b0
 native-null 139 - c4
 native-null 139 - d0
+native-ldconv 50 arm64=num.cmp:0,num.conv:100-120 -
 EOF6
   # the candidates a call through a pointer leaves out (the review of queue 862, F1; max-site-code, max-tcands): native-cut's
   # kilo and many (big8's and big1's structures are over max-inline, their callees without native entries), what each leaves
@@ -912,6 +917,34 @@ ro-empty native-null a0
 wret-any native-wret -
 smem-fcvt native-smem -
 EOF7
+  # cr12-next-1221 (BACKEND-PILOT.md §23, CR12-P43): the long double templates' controls, arm64's (amd64's wide class is its
+  # steps, CR12-A13): each rule broken at emission, native-ldconv's line of its kind must differ from the evaluator's (cmp-x87
+  # and cmp-f128: the compares' NaN, infinity and FE_INVALID; narrow: a long double to a double or a float, its rounding,
+  # FE_INEXACT, NaN and specials' sign; widen: a double or a float to a long double, a subnormal's exponent, FE_INVALID and
+  # the specials' sign)
+  if [ $isa = arm64 ]; then
+  while read -r cm cl; do
+    arbace_tool -m arbace.kernel.native emit "$dir/native-ldconv.core" "$nw/native-ldconv-$cm.img" --isa $isa --$cm || return 1
+    rd=$(mktemp -d "$TMPDIR/nat.XXXXXX"); n=$((n + 1))
+    (cd "$rd" && timeout 60 "$flat_exe" --native "$nw/native-ldconv-$cm.img" "$dir/native-ldconv.core" < /dev/null > out 2> err)
+    ol=$(grep "^$cl " "$dir/native-ldconv.out"); nl=$(grep "^$cl " "$rd/out")
+    if [ -n "$ol" ] && [ "$ol" != "$nl" ]; then echo "   ok   control $cm: native-ldconv's $cl line rejected by the judge (${nl:-none}, the evaluator's ${ol#$cl })"
+    else echo "   FAIL control $cm: native-ldconv's $cl line is the evaluator's (${ol:-none})"; bad=$((bad + 1)); fi
+    rm -rf "$rd"
+  done <<'EOF8'
+ldcmp-nan-key cmp-x87
+ldcmp-inf-nan cmp-x87
+ldcmp-quiet cmp-x87
+ldcmp-eq-invalid cmp-f128
+ldcvt-trunc narrow
+ldcvt-no-inexact narrow
+ldcvt-nan-raw narrow
+ldcvt-special-sign narrow
+ldext-sub-skew widen
+ldext-nan-quiet widen
+ldext-special-sign widen
+EOF8
+  fi
   # a longjmp out of a natively called frame's wide step (review 819's M1: wfr kept the step's frame, one entry a longjmp):
   # native-wframes L 120 natively as the evaluator, and its live heap after the last collection at L 480 within 8 MB of L
   # 120's (nat_leak_row; before the fix, about 48 MB and 111 MB; the maximum RSS, which the collector's pacing moves by tens
@@ -1085,7 +1118,7 @@ run_native_decode() {
   case $isa in amd64|arm64) ;; *) echo "core-kernel native-sample --decode-only: amd64 or arm64" >&2; return 2 ;; esac
   "$root/bin/lib/core/flat-build" --ensure >&2 || return 1
   rm -rf "$nw"; mkdir -p "$nw"
-  for f in c-sample native-sample native-oob native-fenv native-wcalls native-wframes native-wheld native-wlimbs native-agg native-fptr native-va native-shape native-ro native-wret native-big native-many native-smem native-cut native-null; do
+  for f in c-sample native-sample native-oob native-fenv native-wcalls native-wframes native-wheld native-wlimbs native-agg native-fptr native-va native-shape native-ro native-wret native-big native-many native-smem native-cut native-null native-ldconv; do
     arbace_tool -m arbace.kernel.native emit "$dir/$f.core" "$nw/$f.img" --isa $isa || return 1
     r=$("$flat_exe" --native-check "$nw/$f.img"); st=$?; n=$((n + 1))
     if [ $st = 0 ] && ! grep -q $'\trefused\t' <<< "$r"; then echo "   ok   $f: ${r##*$'\n'}"
