@@ -3376,3 +3376,12 @@ the task's, and each construct has its fixture, refused at the base and equal to
    own, and the C would still give the program's definition every other call (musl's own `free` in fclose). (c) Print a
    program's external `raise`, `malloc` and `free` under a Rust symbol in the TU shape: the harness, C, would then not reach
    them, as C's link does.
+4. **++ and -- of a complex value** (887's fix round, the non-author review's finding 4; not a decision: a crash, earlier than
+   these queues). update-place* took ++ and -- of any non-pointer, non-vector place as a scalar's, and a complex place has no
+   `:c.op-type` there, so `(int-info rt)` of its struct type was nil and the raiser threw (not raised, class c2r-raise).
+   Printed now as ci's builder's incdec computes it: the value plus a complex delta (1 or -1, and 0i) at its own type, each
+   part wrapping (cplx-bin), which is gcc's build_unary_op (the real part's ++ or --, the imaginary part kept) but for an
+   imaginary -0.0, which ci's sum makes +0.0 (c2r follows ci, the judge). Fixture c2r-complex-incdec.c (the review's r6 and
+   r7 and more: unsigned char and signed char wrapping, int's prefix and postfix values, unsigned long long through a
+   pointer, double), pinned `c2r-run: equal`: not raised at e0f4434bd (06:35:30-06:36:36 UTC); control `cplx-incdec` (the
+   delta on the imaginary part, refused by the run judge).
