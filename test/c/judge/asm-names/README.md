@@ -7,13 +7,22 @@ checker checked the operands of an empty template alone (queue 884, after-tag 25
 every asm's operands as any expression (`asm-operand-exprs!`, doc/c/SPEC.md §7.9), a file-scope asm's too, and an `asm goto`'s
 labels are gotos (gcc's lookup_label_for_goto: a jump into the scope of a variably modified identifier is an error).
 
+Item 352: an `asm goto`'s label that the function never defines is an error, gcc's c-decl.cc "label 'L' used but not defined"
+at the label's first use (f3-asm-goto-undefined-label.c, data/885p's: `__asm__ goto ("" : : : : missing)`). ci's reader
+refuses a plain `goto` to an undefined label, but read the asm goto's and its checker accepted it until item 352
+(`check-jumps!`).
+
 `answers.tsv`: each program read and checked at -std=gnu23 -w, ci's answer (`ok`, or `error LINE: MESSAGE`, the checker's first
-error), and gcc 15.2's where the main host ran it (`-`: not asked yet). n1-shim.c is data/865f/gcc/n1-shim.c, byte for byte; gcc's
-answer is main's (2026-12-21 13:30 UTC, x86_64, gcc 15.2.0 at its pin):
+error), and gcc 15.2's (`ok`, `error LINE: MESSAGE`, or `error: MESSAGE` where main's command printed the message alone).
+n1-shim.c is data/865f/gcc/n1-shim.c, byte for byte; gcc's answer is main's (2026-12-21 13:30 UTC, x86_64, gcc 15.2.0 at its
+pin):
 
     gcc -std=gnu23 -w -c n1-shim.c -o s.o
 
-The other five are the VM's own; their gcc answers are owed (expected: each error as ci's, `nfile`'s as "undeclared here (not in
-a function)", and `declared.c` compiles). `c.judge-test/asm-operand-names` (bin/ci judge-test) requires ci's column, and where
-gcc answered, gcc's line and a message that begins with ci's.
+The other six are the VM's own, data/885p's asm/ (the five of item 340's round and f3); main's gcc 15.2 answered them
+(data/885p/answers-amd64.txt, 2026-12-21 14:36 UTC, the same command, the first `error: ` line kept): each error as ci's,
+`nfile`'s "undeclared here (not in a function)", `declared.c` compiles, f3 "label 'missing' used but not defined". clang 23's
+answers are recorded there, never followed (it refuses file-scope-undeclared with "expected ')'"). `c.judge-test/asm-operand-names`
+(bin/ci judge-test) requires ci's column, and gcc's answer: `ok` for `ok`, else a message that begins with ci's, on ci's line
+where gcc's gives one.
 Arbace's own, under the EPL-1.0 (LICENSE.md: test/c/judge/), but n1-shim.c, printed by repr/c from K3-S6's shim (Arbace's own too).
