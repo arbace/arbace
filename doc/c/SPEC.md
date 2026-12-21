@@ -1193,7 +1193,7 @@ per `:std`. cc's checker is the oracle where it succeeds (`bin/ci annotations`, 
 gaps (`_BitInt`, `typeof(type-name)`, `constexpr`'s values, a VLA's `= {}`) are the checker's to fill,
 the reference's acceptance their judge.
 
-GNU's complex integer types (CS105; queue 886, 886-D1 for the user): the usual arithmetic conversions form
+GNU's complex integer types (CS105; queue 886, 886-D1, ruled by the user, 2026-12-21 (decision 98)): the usual arithmetic conversions form
 an operation's part type as gcc's c_common_type does, a complex operand's part unpromoted (default_conversion
 promotes integer types only) and a real operand promoted; of two parts narrower than int the wider, of one
 width the unsigned one; any other pair 6.3.1.8's. So `_Complex unsigned char / _Complex unsigned char` is

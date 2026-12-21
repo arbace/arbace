@@ -2050,7 +2050,7 @@ no hoisting into statements as Go needs.
 - **Default argument promotions** (queue 767). A variadic argument the unit left unpromoted (a builtin's call, cstruct giving
   `__builtin_printf` no prototype: pr69691's `char`) is promoted by c2r, a narrower integer to `i32` and `f32` to `f64`, as C
   requires and rustc's E0617 demands.
-- **A program defining `abort` (queue 883, 875's review, finding 4; the agent's recommendation, not ruled).** c2r_rt's stops
+- **A program defining `abort` (queue 883, 875's review, finding 4; (b) ruled by the user, 2026-12-21 (decision 98)).** c2r_rt's stops
   call musl's `abort` by its symbol as `fn abort() -> !`: `stop` (the panic handler's and `__builtin_abort`'s where the
   program's `abort` is not `noreturn void abort(void)`, queue 875), `null_call` and `sdiv`, `srem`, `udiv`, `urem` after their
   `raise`, a failed `malloc` of alloca's or a VLA's; and the panic handler itself where it calls the extern block's `abort`.
@@ -2063,7 +2063,7 @@ no hoisting into statements as Go needs.
   musl's, and the run differs from ci's, which calls the program's (c2r-abort-def.c, the review's program: ci prints `x` and
   exits 0, the Rust 134).
   The review's two cures: (a) reach the process's own abort, not the symbol, or (b) refuse a program that defines an external
-  `abort` by name. **Recommended and built: (b)**, class `c2r-reserved` (test/core/c2r-divergences.edn), the program refused
+  `abort` by name. **Built: (b), ruled by the user, 2026-12-21 (decision 98)**, class `c2r-reserved` (test/core/c2r-divergences.edn), the program refused
   before any function's class (`reserved-abort` in arbace/kernel/c2r.ae; the reason names a function or an object). Why: a
   census of the run corpora (the 15 of `c2r_all`, gcc 15.2's gcc.dg and c-c++-common read whole for its runs) and of the
   sample (test/core/kernel, test/c/run) found no definition of `abort` with external linkage, of a function or an object, and
@@ -2076,15 +2076,15 @@ no hoisting into statements as Go needs.
   not be needed there, but every program c2r prints today is hosted (a TU with its harness), and the rule refuses in every
   shape. Fixtures: c2r-abort-def.c, c2r-abort-null.c, c2r-abort-sdiv.c and c2r-abort-obj.c (an object), each refused with its
   reason pinned (`c2r-expect:`); control `abort-reserved` (the rule off: c2r-abort-def.c refused by the run judge).
-- **A program defining `raise`, `malloc` or `free` (queue 887, after-tag 294, 883's finding C; the agent's recommendation,
-  not ruled; it extends the rule above, 883's (b), and falls with it).** c2r_rt calls `raise` (`null_call`, `sdiv`, `srem`,
+- **A program defining `raise`, `malloc` or `free` (queue 887, after-tag 294, 883's finding C; 887-D2, ruled by the user, 2026-12-21 (decision 98), with the
+  narrowing to the TU shape; it extends the rule above, 883's (b)).** c2r_rt calls `raise` (`null_call`, `sdiv`, `srem`,
   `udiv`, `urem`) and `malloc` and `free` (alloca's and a VLA's blocks) by their symbols as it calls `abort`, so in the TU shape
   a definition of the program's is reached: a TU's `raise` returning 0 has `null_call` abort (134) where ci's run faults (139);
   a TU's `malloc` gives c2r_rt's alloca its block (its count 1, ci's 0), which musl's `free` then meets at the release (139 in
   musl's get_meta, where ci's run exits 0); a TU's `free` is called by alloca's release (its count 1, ci's 0) (the runs of
   2add1a163's raiser, queue 887). Refused likewise, by name (`reserved-lib`, class `c2r-reserved`), a function's or an
-  object's, **in the TU shape, where the definition is printed under its C symbol** (narrowed after the review, for the user,
-  before the merge: 887 refused it in every shape). In the hosted shape a whole program's `raise`, `malloc` and `free` are
+  object's, **in the TU shape, where the definition is printed under its C symbol** (narrowed after the non-author review's
+  finding 1 and so ruled by the user, 2026-12-21: 887 refused it in every shape). In the hosted shape a whole program's `raise`, `malloc` and `free` are
   private Rust items under Rust symbols (ext-fns empty, 883's finding B), so c2r_rt's calls by symbol reach musl's, and ci's
   run never calls the program's implicitly either: a whole program replacing malloc and free (glibc's and musl's manuals allow
   it) or defining its own raise translates and runs as ci runs it (the review's probes h1 and h2: c2r-hosted-malloc.c and
@@ -2410,7 +2410,8 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
    each run's status and standard output ci's; a TU's own crate compiled alone; a refusal a failure, counted by its code; a
    planted E0133 and a planted E0308 each refused with that code and no other. Since queue 883 (875's review, finding 2) each
    program rust-front's own checks refused before its run (c2r-sample's verdicts `types` and `unsafety`) is built too, once
-   (rustc's checks are the same at -O): rustc must refuse it with the code of the front's line among its own (the front stops at
+   (rustc's checks are the same at -O): rustc must refuse it with the code of the front's line among its own (queue 883's choice,
+   ruled by the user, 2026-12-21 (decision 98); the front stops at
    its first error); rustc building it, or failing only at its link, is the front's false refusal, a failure of the step and
    rust-front's, not c2r's; a refusal without the front's code is a failure too. The stub test
    (test/core/kernel/c2r-rustc-test.bash) holds the three cases. rustfmt and clippy at the same pin counted by
@@ -3184,7 +3185,8 @@ attribute, and `export_name` kept the mangled symbol (828's review, L4).
 
 ### 15.16 Round 15's decisions (queue 864, part 2)
 
-Each built on its recommended option, for the user to confirm (none is ruled), but 864-D6, a proposal not built. The base is
+Each built on its recommended option and **ruled by the user, 2026-12-21: 864-D1 to D6 as built** (864-D6: (h), left
+refused, the proposal (f) not built; 864-D5 with the change of item 5). The base is
 fe9457190 (864 part 1's merge 3f7ec28fd, then 875 and 883). Its census (c2r-sample's default list, te10 and the mirror, each
 program's verdict and class before any change) is the round's order: te10 150 of 154 equal to ci (left 20020412-1 `c2r-vla`, a
 VLA member, bitfld-5 not yet, an N-bit field's arithmetic, frame-address and va-arg-pack-1 `c2r-frame`), the mirror's
@@ -3254,13 +3256,13 @@ the task's, and each construct has its fixture, refused at the base and equal to
    it was -250/200, -1, stored as 255). Cured at that level, `chk/usual` (arbace/c/check.ae's complex-int-part), which ci's
    builder, cstruct and so c2r all take: of two complex operands' narrow parts (char, short) the wider, of one width the
    unsigned one; a real operand still promoted (`_Complex unsigned char + 6` is `_Complex int`, as gcc's); any part of
-   int's rank or more as before. **886-D1** (for the user): (a) this, the operation's type gcc's (its value, sizeof,
+   int's rank or more as before. **886-D1** (ruled by the user, 2026-12-21 (decision 98): (a)): (a) this, the operation's type gcc's (its value, sizeof,
    _Generic and a sum, difference or product used unnarrowed all gcc's: `__real__ (u + w)` of unsigned char parts 250 and 10
    is 4, it was 260); (b) a local change in icarith alone, the parts' arithmetic in the narrow type and the result widened to
    the checker's `_Complex int` (the values gcc's, the type and sizeof still not, c2r's cplx-idiv likewise); (c) `cv`'s
    meaning changed everywhere: not the cause (`cv` to a narrow type does wrap, ci.Norm). *Recommended and taken: (a)*: the
    wraps were right; the type was not, and (b) would leave the checker and the builder disagreeing about one expression.
-   Also queue 886, **886-D2** (for the user): gcc's |c| < |d| is ABS_EXPR in the part type, whose minimum is its own
+   Also queue 886, **886-D2** (ruled by the user, 2026-12-21 (decision 98): (a)): gcc's |c| < |d| is ABS_EXPR in the part type, whose minimum is its own
    absolute value (negative), compared in the part type's signedness; ci and c2r took i64's magnitude compared unsigned, so a
    divisor part at the minimum (INT_MIN, SHRT_MIN, LLONG_MIN) took the other branch: (7+5i)/(INT_MIN+3i) gave 0 0, gcc's
    rule -238609291 238609293. (a) ABS_EXPR's wrap and the signed comparison, as gcc -O0 computes them (taken); (b) left.
@@ -3290,7 +3292,7 @@ the task's, and each construct has its fixture, refused at the base and equal to
    builder), and an object's alias printed with ci's module-asm-symbols extended to objects (a change of ci's, outside
    c2r). *Recommended and taken: (a)*; (b) proposed for a later round.
 6. **864-D6, D1's option (f): a long double or complex value through a C function's `...`** (printf's `%Lf`, `%La`).
-   **Not built: a decision for the user.** What it would be: each call of a C variadic function whose `...` holds a long
+   **Not built** (the user ruled (h), below). What it would be: each call of a C variadic function whose `...` holds a long
    double or complex value made a call of a per-unit C shim (K3-S6's machinery, rung C), the shim's parameters the call's
    fixed ones and, for each such value, a pointer to its bytes (`*const u128`, `*const CplxLd`, ...), the shim copying them
    into a `long double` (x87's 10 bytes of the u128, memcpy: exact) and calling the function, e.g.
@@ -3303,7 +3305,8 @@ the task's, and each construct has its fixture, refused at the base and equal to
    type. Alternatives: (g) musl's fmt_fp for long double ported into c2r_rt over the f80 bits (printf's `%L` conversions in
    Rust: no C, but a port of some 300 lines covering printf alone, every other C function's `...` still refused); (h) left
    refused, the two sample programs refused c2r-wide by name. *Recommended: (f)* when those programs are wanted translated,
-   since it carries any C variadic function and its exactness is the shim's memcpy; until then (h), as built.
+   since it carries any C variadic function and its exactness is the shim's memcpy; until then (h), as built. **Ruled by the
+   user, 2026-12-21: (h) as built.**
 7. **Two type errors the base's mirror showed** (not decisions: bugs of c2r's print that rust-front's types judge, queue 875,
    finds since; ieee/inf-2, loop-2f and loop-2g were equal at 818 and are `c2r-types` at fe9457190, the mirror 93 of 100):
    `__builtin_inf ()` and `__builtin_huge_val ()` printed as f32 (any builtin's name ending in f taken for float's), E0308
@@ -3328,7 +3331,7 @@ the task's, and each construct has its fixture, refused at the base and equal to
      types the operand `_BitInt(40)`, build.ae's promoted), which c2r reads under CR4b's rule (cgo's nbit-uses!) and leaves
      not yet. Printing it needs each N-bit operation's result masked to its width; a round's item of its own.
 
-### 15.17 The K2 line's small items (queue 887; the agent's recommendations, not ruled)
+### 15.17 The K2 line's small items (queue 887; 887-D1 and D2 ruled by the user, 2026-12-21 (decision 98), each with the narrowing of 887's fix round)
 
 1. **The attributes judge's message and the work path** (after-tag 297; not a decision). c2r_attrs_bad cut the assembler's
    first line at 160 characters, and that line names the skeleton `$d/skel.s` by its absolute path: under a work directory of
@@ -3340,7 +3343,7 @@ the task's, and each construct has its fixture, refused at the base and equal to
    fault: call of a non-function at 0x0 in ...", the runner's diagnostic on standard error) with the Rust's, and the Rust's
    `null_call`, `sdiv`, `srem`, `udiv` and `urem` end by `raise`, which crt ends as an exit of 128 + N with no line: a null call
    or a division by zero of the same status and output was `differs` (c2r-abort-null.c 139/139 and c2r-abort-sdiv.c 136/136 at
-   883's base). **Built: (a)** the comparison `c2r_same` (bin/lib/core/c2r): cgo_same's, or the same status of a signal's
+   883's base). **Built: (a), ruled by the user, 2026-12-21 (decision 98), with the narrowing below (ci's side alone)**: the comparison `c2r_same` (bin/lib/core/c2r): cgo_same's, or the same status of a signal's
    (129 and above), the same standard output (its SHA-256 and size) and a runner's fault line (`cirun: fault: ...`,
    `ciaot: fault: ...`) on ci's side alone; such a run is `both-fault` (the user's rule of 2026-12-16: never a pass, never
    failing), its row's evidence naming ci's line and that one side's line alone was left out. **Only the Rust's side may lack
@@ -3365,7 +3368,7 @@ the task's, and each construct has its fixture, refused at the base and equal to
    another signal's status, another output, two lines of other words, a panic's line, a status that is no signal's, each
    still differing).
 3. **887-D2, raise, malloc and free defined by the program** (after-tag 294; 883's finding C). It extends 883's reserved rule
-   (§15.3, (b) of 875's review), which the user has not ruled: if the user rules (a) for `abort`, this item goes with it.
+   (§15.3, (b) of 875's review, ruled by the user, 2026-12-21 (decision 98)).
    **The census first** (queue 883's census.py extended to the four names, .tmp/887/census.py on the VM): the 15 run corpora
    of `c2r_all` (ccorpus2 v1.6.0's trees, gcc 15.2's gcc.dg and c-c++-common whole, test/c/run) and test/core/kernel, then the
    whole of ccorpus2 v1.6.0's assets and the checkout's test/. No program of any run corpus defines `raise`, `malloc` or
@@ -3375,8 +3378,7 @@ the task's, and each construct has its fixture, refused at the base and equal to
    torture/pr59330.c (dg-do run). The "object" rows the scan prints are `__attribute__((malloc))` and
    `__attribute__((malloc (free)))` uses, no object of the name. **Built: (a)** refuse them by name (`reserved-lib` in
    arbace/kernel/c2r.ae, class `c2r-reserved`, C2R_FAULT `lib-reserved`), **in the TU shape, where the definition is printed
-   under its C symbol** (narrowed after the review, for the user, before the merge; the user confirmed (a) as 887 built it, in
-   every shape): the non-author review's finding 1 showed that in the hosted shape nothing reaches the program's definitions
+   under its C symbol** (ruled by the user, 2026-12-21 (decision 98), with this narrowing; 887 had built it in every shape): the non-author review's finding 1 showed that in the hosted shape nothing reaches the program's definitions
    but its own calls (c2r-hosted-malloc.c and c2r-hosted-raise.c translate and run equal to ci; at e0f4434bd both were refused
    c2r-reserved). (b) Reach libc's own: musl exports `raise`,
    `malloc` and `free` under no other name (`__libc_malloc` is internal to musl's build, not in its ABI), so c2r_rt would need
