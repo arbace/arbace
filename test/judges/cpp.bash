@@ -37,4 +37,19 @@ cpp_work "$scratch/rec" "$f" "$f (c/var ^int x)" x-essential
 judge "control: a keyed run whose record holds [:known :forms-differ] passes" "$([ "$(rt_judge "$scratch/rec" "$scratch/res")" = 0 ]; echo $?)"
 printf '{:key "x-essential"\n :files {\n  "x/a.C" [:known :full-differs]\n }}\n' > "$scratch/res/own/x-essential.edn"
 judge "rule 3: a keyed run whose record holds [:known :full-differs] fails at forms-differ" "$([ "$(rt_judge "$scratch/rec" "$scratch/res")" = 1 ]; echo $?)"
+# rule 2: samples, the essential step's second list, held to its record (own/samples.edn): roundtrip-corpus keys it. The script
+# runs in a scratch root whose bin/cppi and bin/lib/repr-cpp/roundtrip are stubs (the list; the round trip's arguments)
+sr=$scratch/root; mkdir -p "$sr/bin/lib/repr-cpp"
+cp "$(base_file bin/lib/repr-cpp/roundtrip-corpus)" "$sr/bin/lib/repr-cpp/roundtrip-corpus"; echo ": # a stub: TMPDIR is set" > "$sr/bin/lib/tmpdir.bash"
+printf '#!/bin/bash\necho "#part samples"; printf "samples/a.cpp\\tc++23\\t\\t/x\\n"\n' > "$sr/bin/cppi"
+printf '#!/bin/bash\necho "$*" > "%s/args"\n' "$scratch" > "$sr/bin/lib/repr-cpp/roundtrip"
+chmod +x "$sr/bin/cppi" "$sr/bin/lib/repr-cpp/roundtrip" "$sr/bin/lib/repr-cpp/roundtrip-corpus"
+(unset REPR_CPP_JUDGE; TMPDIR=$scratch "$sr/bin/lib/repr-cpp/roundtrip-corpus" samples "$scratch/rc" --judge own) > /dev/null 2>&1
+judge "rule 2: the own judge's samples run is keyed, held to its record ($(cat "$scratch/args" 2>/dev/null))" "$(grep -q -- '--corpus samples' "$scratch/args" 2>/dev/null; echo $?)"
+(unset REPR_CPP_JUDGE; TMPDIR=$scratch "$sr/bin/lib/repr-cpp/roundtrip-corpus" samples "$scratch/rc" --judge clang) > /dev/null 2>&1
+judge "control: clang's samples run stays keyless" "$(! grep -q -- '--corpus' "$scratch/args" 2>/dev/null; echo $?)"
+# a keyed run lacking one of its record's files fails (rtcheck's held list, as before)
+printf '{:key "x-essential"\n :files {\n  "x/a.C" :pass\n  "x/b.C" :pass\n }}\n' > "$scratch/res/own/x-essential.edn"
+cpp_work "$scratch/held" "$f" "$f" x-essential
+judge "rule 2: a keyed run lacking a recorded file fails" "$([ "$(rt_judge "$scratch/held" "$scratch/res")" = 1 ]; echo $?)"
 judges_end
