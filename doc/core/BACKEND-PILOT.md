@@ -2421,6 +2421,14 @@ The review's fix round, at a0bc26459 (arm64, the same day, under the big-job loc
 | `native-sample --decode-only`, arm64 and amd64 | 15:25 to 15:30 | 47 and 52 judged, 0 failed |
 | check, enc, flat-sample, flat-compile-sample, c-sample, cstruct-sample | 15:30 | 0 failed |
 
+The limit of 1024 as ruled (queue 891 (b), at da033a942; arm64, 2026-12-21, under the big-job lock):
+
+| check | at | result |
+|---|---|---|
+| native-cut and native-big emitted with `max-inline` 4096, 2048 and 1023 (a copy of native.ae first on the path), and native-big's images run natively | 09:22 to 09:24 | `calls cut` fails 4096 (four calls cut) and 1023 (many alone), takes 2048; native-big's lower bounds fail 4096 and 2048 (flat.copy 7, flat.zero 6), each run as the evaluator |
+| `native-sample --isa arm64` | 09:24 to 09:29 | 146 judged, 0 failed; native-big 101, 63 and 55 steps, its 1024-byte functions without a copy's step, its 1031-byte ones with them |
+| c2j's compile check (`bin/arbace-go --host-compile-check`) over arbace.kernel.native | 09:24 to 09:25 | 36 sources compiled, 0 failed |
+
 ### 22.6 What runs only on the main host (x86_64)
 
 amd64's side is checked here as text alone, by the loader's amd64 check. Owed there:
