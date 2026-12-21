@@ -2830,8 +2830,9 @@
 (deftest auto-complit-static-init
   ;; queue 885 (main's runs of 885's anon-statics.c, data/885/answers-amd64.txt): a block-scope static object's initializer that
   ;; takes an automatic compound literal's address is refused, as gcc 15.2 refuses it ("initializer element is not constant",
-  ;; clang 23 "not a compile-time constant"; C23 6.6, 6.7.10). anon-statics-auto.c is gcc's and clang's case; the other shapes are
-  ;; the same rule's, read from gcc's source (initializer_constant_valid_p), owed gcc's runs (the branch's .tmp/for-main/885/round2/)
+  ;; clang 23 "not a compile-time constant"; C23 6.6, 6.7.10), and so is one that reads an element of an automatic array literal
+  ;; (gcc's s10; clang folds it). anon-statics-auto.c is gcc's and clang's case; the thirteen shapes s01 to s13, main's runs of
+  ;; data/885/round2 (gcc 15.2 and clang 23, 2026-12-21; their answers beside ci's, clang's recorded, never followed)
   (let [h (host/load-host "test/c/host")
         dir "test/c/judge/reproducible"
         w (str (System/getProperty "user.dir") "/.tmp/ci-judge-test-auto-complit")
@@ -2839,25 +2840,26 @@
     (is (= :check-error (:status u)))
     ;; both of line 8's statics (gcc's first at 8:39, its grep -m1's)
     (is (= "8: initializer element is not constant; 8: initializer element is not constant" (:message u)))
-    ;; [refused? the function]: each in its own unit
-    (doseq [[refused text]
-            [[true "int f (void) { static int *p = &(int){3}; return *p; }"]
-             [true "int f (void) { static int *p = &((struct S){1, 2}).b; return *p; }"]
-             [true "int f (void) { static int *p = &(int[]){1, 2}[1]; return *p; }"]
-             [true "int f (void) { static int *p = (A2){1, 2}; return *p; }"]
-             [true "int f (void) { static int *p = 1 ? (int[]){1} : 0; return *p; }"]
-             [true "int f (void) { static long q = (long) (int[]){1}; return q != 0; }"]
-             ;; a static or constexpr literal, an unevaluated one, a value read from one, an automatic object's, a struct's value
-             [false "int f (void) { static int *p = (static int[]){4}; return *p; }"]
-             [false "int f (void) { static int *p = &(static int){3}; return *p; }"]
-             [false "int f (void) { static int x = sizeof (int[]){1, 2}; return x; }"]
-             [false "int f (void) { static int x = (int[]){1, 2}[1]; return x; }"]
-             [false "int f (void) { int *p = (int[]){10}; static int *q; q = p; return *q; }"]
-             [false "int f (void) { static struct S s = (struct S){5, 6}; return s.b; }"]
-             [false "static int *p = (int[]){10}; int f (void) { return *p; }"]]]
+    ;; [ci gcc clang the function]: each in its own unit, :refused at line 3 or :ok (clang refuses s07 and s08 for the storage
+    ;; class in a compound literal, "expected expression")
+    (doseq [[ci gcc clang text]
+            [[:refused :refused :refused "int f (void) { static int *p = &(int){3}; return *p; }"]
+             [:refused :refused :refused "int f (void) { static int *p = &((struct S){1, 2}).b; return *p; }"]
+             [:refused :refused :refused "int f (void) { static int *p = &(int[]){1, 2}[1]; return *p; }"]
+             [:refused :refused :refused "int f (void) { static int *p = (A2){1, 2}; return *p; }"]
+             [:refused :refused :refused "int f (void) { static int *p = 1 ? (int[]){1} : 0; return *p; }"]
+             [:refused :refused :refused "int f (void) { static long q = (long) (int[]){1}; return q != 0; }"]
+             [:ok :ok :refused "int f (void) { static int *p = (static int[]){4}; return *p; }"]
+             [:ok :ok :refused "int f (void) { static int *p = &(static int){3}; return *p; }"]
+             [:ok :ok :ok "int f (void) { static int x = sizeof (int[]){1, 2}; return x; }"]
+             [:refused :refused :ok "int f (void) { static int x = (int[]){1, 2}[1]; return x; }"]
+             [:ok :ok :ok "int f (void) { int *p = (int[]){10}; static int *q; q = p; return *q; }"]
+             [:ok :ok :ok "int f (void) { static struct S s = (struct S){5, 6}; return s.b; }"]
+             [:ok :ok :ok "static int *p = (int[]){10}; int f (void) { return *p; }"]]]
+      (is (= gcc ci) (str text ": ci's answer is gcc's"))
       (put-files w {"v.c" (str "struct S { int a, b; };\ntypedef int A2[2];\n" text "\nint main (void) { return 0; }\n")})
       (let [v (run/read-unit h ["-std=gnu23" "-w"] w "v.c")]
-        (if refused
+        (if (= :refused ci)
           (is (= ["3: initializer element is not constant" :check-error] [(:message v) (:status v)]) text)
           (is (= :ok (:status v)) (str text ": " (:message v))))))))
 

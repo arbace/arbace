@@ -928,9 +928,11 @@ One in a block, neither `static` nor `constexpr`, has automatic storage, even in
 no address constant (6.6), so a block-scope static object's initializer that takes it is refused, gcc 15.2's "initializer
 element is not constant" (queue 885: main's runs of 885's anon-statics.c, `static int *a = (int[]){10};` in a function; clang
 23's "not a compile-time constant"; ci built it as a static). check.ae's `auto-complit-address?` asks `&` of one, of its member or
-element, and one of array type converted to a pointer; not an element of a brace-enclosed list (the type it initializes unknown
-there), nor an element or member read from one (its value, which gcc may fold); a `static` one (`(static int[]){10}`, C23) is
-static (`c.judge-test/auto-complit-static-init`, the other shapes owed gcc's runs).
+element, one of array type converted to a pointer, and an element read from an array one by a subscript (gcc refuses
+`static int x = (int[]){1, 2}[1];` too; clang folds it); not an element of a brace-enclosed list (the type it initializes
+unknown there), nor another read from one (a struct literal's value is taken: `static struct S s = (struct S){5, 6};`, gcc and
+clang alike); a `static` one (`(static int[]){10}`, C23) is static (`c.judge-test/auto-complit-static-init`: main's runs of the
+thirteen shapes, data/885/round2, gcc's answer ci's on each; clang refuses the storage class in a compound literal).
 
 ### 7.8 Control flow notes
 
