@@ -995,10 +995,18 @@ nineteen programs run, and queue 885's beside them; `c.judge-test/link-884-run`)
   and `+`, `~` (the conjugate), and `__builtin_complex` of two constants (q03's `(0.0, 0.0)` false). `__builtin_nan ("")`,
   `__builtin_nanf ("")` and `__builtin_nanl ("")` are constants, the quiet NaN the builder builds (fold_builtin_nan folds them at
   -O0; another argument, a payload, is left to run time), and a NaN part is not 0 (real_compare: q01's `(_Complex double)
-  __builtin_nan ("")` true). A NaN compares unordered (fold_relational_const): `==` folds 0, `!=` 1, an ordered comparison
-  only in a static initializer (0), elsewhere not at all. An imaginary constant is built from its part's exact value (a long
-  double's `1e-400Li`, which item 327 folded true, was built from its double, 0, so that its run reached the dead arm, 139:
-  884-run's x2, gcc's answer owed). Not folded yet: a division by a complex constant (`2.0 / 1.0i`), `__builtin_nan` of a
+  __builtin_nan ("")` true). A NaN compares unordered (fold_relational_const): `==` folds 0, `!=` 1, and since item 353 an
+  ordered comparison (`<`, `<=`, `>`, `>=`) 0 wherever it stands (decision 86, main's gcc 15.2 on data/885p's c10:
+  `__builtin_nan ("") < 1.0` folds false at -O0, 80, clang 23 too; 884-run's c10). fold_relational_const declines an ordered
+  one under flag_trapping_math, so gcc's fold is match.pd's comparison with a NaN constant (`x CMP NaN`, `NaN CMP y`: `!=`
+  true, the others false), whose one guard is a signaling NaN under -fsignaling-nans, off by default (read from the answer:
+  gcc's sources are not on the VM). **Built on the VM's recommendation, for the user:** the four ordered operators, the NaN on
+  either side, of float, double and the wide kinds alike (a long double's folded so before: `wide-cmp`); a signaling NaN
+  (`__builtin_nans`, no constant in ci) and `__builtin_isless` and its siblings (fold_builtin_unordered_cmp, whose unordered
+  comparisons fold with no trapping guard: isless, isgreater, islessequal, isgreaterequal and islessgreater of a NaN false,
+  isunordered true) are left unfolded, their answers owed by main's gcc (the VM's probes 885q, n01 to n23). An imaginary constant is built from its
+  part's exact value (a long double's `1e-400Li`, which item 327 folded true, was built from its double, 0, so that its run
+  reached the dead arm, 139: 884-run's x2, gcc 91). Not folded yet: a division by a complex constant (`2.0 / 1.0i`), `__builtin_nan` of a
   payload, and a comparison or `?:` of complex operands.
 - **Code no path reaches**: after `return`, `goto`, `break`, `continue`, a loop that has no exit (its condition folds true and no
   `break` of its own is reached), a `switch` or an `if`/`else` that never completes, a statement expression that does not
