@@ -28,4 +28,37 @@ judge "rule 1, native-check --trees: two empty trees and lines (helper's and nat
 printf 'Crate\n' > "$d/ref/G.rs.tree"; printf '0 1\n' > "$d/ref/G.rs.lines"; cp "$d/ref/G.rs.tree" "$d/ref/G.rs.lines" "$d/nat/"
 same_trees "$d/ref/G.rs" "$d/nat/G.rs"; s=$?
 judge "control: native-check --trees, two equal trees with text are $([ $s = 0 ] && echo equal || echo refused)" "$s"
+# rule 2: a job that dies without its line. The plan names a and b; b's job left nothing (compare-run), u's job printed its
+# HIR's row and died (compare-code). The script must pass the plan, and the judge fail.
+printf 'a\x1fa.rs\x1f2024\x1f\x1f\x1f\x1f\nb\x1fb.rs\x1f2024\x1f\x1f\x1f\x1f\n' > "$d/run.plan"
+printf 'same\tlines\ta\t\n' > "$d/run.tsv"
+ae -m arbace.repr.rust compare-run --results "$d/run.tsv" --plan "$d/run.plan" --known "$d/none" --sides lines > "$d/out" 2>&1; s=$?
+grep -q 'compare-run --results "$rb/results.tsv" --plan "$rb/plan.tsv"' "$script"; p=$?
+judge "rule 2, the behaviour level: a program whose job left no line (judge exit $s, the script passes its plan: $([ $p = 0 ] && echo yes || echo no))" "$([ $s = 1 ] && [ $p = 0 ]; echo $?)"
+printf 'u\x1fu.rs\x1fobj\x1f\x1f\n' > "$d/code.plan"
+printf 'same\tlines\tu\thir\t10 bytes\n' > "$d/code.tsv"
+ae -m arbace.repr.rust compare-code --results "$d/code.tsv" --plan "$d/code.plan" --known "$d/none" --sides lines > "$d/out" 2>&1; s=$?
+grep -q 'compare-code --results "$cb/results.tsv" --plan "$cb/plan.tsv"' "$script"; p=$?
+judge "rule 2, the code levels: a unit whose job died after its HIR's row (judge exit $s, the script passes its plan: $([ $p = 0 ] && echo yes || echo no))" "$([ $s = 1 ] && [ $p = 0 ]; echo $?)"
+printf 'same\tlines\ta\t\nskip\t-\tb\tthe baseline (orig) does not build: error\n' > "$d/run2.tsv"
+ae -m arbace.repr.rust compare-run --results "$d/run2.tsv" --plan "$d/run.plan" --known "$d/none" --sides lines > "$d/out" 2>&1; s=$?
+judge "control: every planned program with its line (one skipped) passes (exit $s)" "$s"
+# rule 3: a known row names its status. Program a fails to build; unit u was not printed; file F has no trees.
+printf 'build-fail\tlines\ta\terror[E0425]\n' > "$d/run3.tsv"
+run_known() { echo "{\"a\" $1}" > "$d/k-lines-known.edn"
+  ae -m arbace.repr.rust compare-run --results "$d/run3.tsv" --known "$d/k" --sides lines > "$d/out" 2>&1; echo $?; }
+judge "rule 3, the behaviour level: a row listed by its reason alone does not hide a build failure" "$([ "$(run_known '"stringify! spacing"')" = 1 ]; echo $?)"
+judge "rule 3, the behaviour level: a row known as :differs does not hide a build failure" "$([ "$(run_known '{:status :differs :reason "r"}')" = 1 ]; echo $?)"
+judge "control: a row known as :build-fail passes" "$([ "$(run_known '{:status :build-fail :reason "r"}')" = 0 ]; echo $?)"
+printf 'missing\tlines\tu\t-\tnot printed\n' > "$d/code3.tsv"
+code_known() { echo "{\"u\" $1}" > "$d/k-lines-known.edn"
+  ae -m arbace.repr.rust compare-code --results "$d/code3.tsv" --known "$d/k" --sides lines > "$d/out" 2>&1; echo $?; }
+judge "rule 3, the code levels: the bare :build of before does not hide a unit not printed" "$([ "$(code_known '{:build "refuses"}')" = 1 ]; echo $?)"
+judge "rule 3, the code levels: a unit known as :build-fail does not hide one not printed" "$([ "$(code_known '{:build-fail "refuses"}')" = 1 ]; echo $?)"
+judge "control: a unit known as :missing passes" "$([ "$(code_known '{:missing "r"}')" = 0 ]; echo $?)"
+echo '{:crates [{:name "c" :files ["F.rs"]}]}' > "$d/corpus.edn"
+tree_known() { echo "{\"F.rs\" $1}" > "$d/known.edn"
+  ae -m arbace.repr.rust compare --corpus "$d/corpus.edn" --orig "$d/none" --cand "$d/none" --known "$d/known.edn" > "$d/out" 2>&1; echo $?; }
+judge "rule 3, the tree level: a row listed by its reason alone does not hide :no-original" "$([ "$(tree_known '"r"')" = 1 ]; echo $?)"
+judge "control: a row known as :no-original passes" "$([ "$(tree_known '{:status :no-original :reason "r"}')" = 0 ]; echo $?)"
 judges_end

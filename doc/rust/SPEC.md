@@ -1203,6 +1203,20 @@ from file to the reason it differs or is skipped, read with the Clojure reader; 
 on a difference not listed and on a listed one that no longer occurs. Files rustc's parser rejects
 alone are skipped there (rust-lisp D20).
 
+**Queue 871 (after-tag 213 and 214; the VM's recommendation, 2026-12-21, for the user to rule):**
+- A known row names the status it expects: `{:status S :reason R}` at the tree, text, interface and
+  behaviour levels (`known-as?`); at the code levels a unit's map is keyed by the level that differs
+  (`:hir`, `:mir`, `:obj`, whose one failing status is `differs`) or by the status of a unit that did not
+  build (`:build-fail`, `:missing`; the bare `:build` of before excuses nothing). A listed unit with
+  another status fails, so a death on it is not hidden. The 31 map rows and 10 `:build` rows of before
+  were rewritten from their reasons (`:differs`, `:build-fail`), not by a run: the oracle tier's next run
+  confirms them.
+- The behaviour and code levels hold their rows to the plan (`--plan`, run-plan's and code_plan's file):
+  a planned unit with no skip and no row of a side (its job died before it printed) is a row `no-line`,
+  which no known row excuses; a row of a unit the plan lacks fails.
+- A tree, lines or interface with no text is no reading (`:original-empty`, `:printed-empty`; 861's F1),
+  and native-check `--trees` refuses an empty file (`same_trees`). Planted cases: `test/judges/rust.bash`.
+
 ### 11.6 The command (a sketch for the build)
 
 ```
