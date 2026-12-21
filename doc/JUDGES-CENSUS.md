@@ -123,7 +123,7 @@ negative controls.
 | JS | jsi `judge-run*` js/check.ae:184-190 | E | M (essential: zero cases with controls held) | C | C | C | C | M (an extra record row, essential) | R | controls-eval.txt | proposal |
 | records | `records.check/judge` test/records/check.ae:60 | E (records-check) | **M** | **M** (an empty results file) | - | - | - | **M** (a repeated row); a missing :pass row M (no plan count) | D | four mutations | yes (1, 2, repeated row) |
 | REAP | `judge-source`/`judge-cell` test/reap/main.ae:1396-1520, `matrix-diffs` :1598 | E (reap) | C ("no case") | - | - | - | - | C (counts against matrix.edn; a repeated id; a non-pass in no class); **M**: a `:roundtrip` record of no level passes every row | D | self-test (19 cases) | yes |
-| crops-score | maturity `:controls` score.ae:192-198, :220 | E | - | - | - | - | - | - | R | textual (see above) | proposal |
+| crops-score | maturity `:controls` score.ae:192-198, :220 | E | - | - | - | - | - | - | R | textual (see above) | P9 built (891 (h)): the census as data |
 
 `L*` means equal only when the reference dump from the oracle's pack is empty too. That is legitimate for the token
 check, since a file can preprocess to nothing.
@@ -229,6 +229,52 @@ The judge and the plan:
 - Left to the user: test/java/check.ae's `verdict-of` still gives a test whose every action disagreed plain and masked
   the verdict `:status` (D432-1 (a)), whatever `:det-vary` says.
 
+## P9 built: crops-score credits a family by the census (891 (h), 2026-12-21)
+
+The table above is data now: test/judges-census/census.edn, one row a judge in the table's order, its Crop and Judge
+cells verbatim, its six verdicts by fault (each cell by its first letter, "M" when the cell holds a **M**), the faults the
+fixes above made caught (`:fixed`), and the crops and REAP check families (a regexp over a source's `:name` in
+test/reap/cells.edn) whose verdicts the judge decides. A judge no REAP source runs names none, with a note.
+- **The credit** (test/crops/score.ae, `census-credit`): a family is credited when at least one row holds it, and every
+  row holding it has no "M" now (each planted fault caught, or equal and legitimately so) and one "C" at least. A
+  control file's regexp (crops.edn's `:controls`) credits nothing; its files are printed beside.
+- **The tie** (`census-drift`): `bin/crops-score --judge` reads this table and the data and fails on any difference:
+  the count of rows, a row's Crop or Judge cell, a verdict, or fixes recorded where the "Fixed here" column does not
+  begin with "yes" (and the reverse). The crops-score step declares this file among its inputs. A change to the table
+  is a change to the data, in the same commit.
+- **The controls** (crops-score's self-test, run by every `--judge`): a row's C turned M loses the family's credit; a
+  family a control file's regexp matches and no row holds is not credited; a row of another crop, one of two rows
+  missing a fault, and a row that caught nothing credit nothing; the data against a table that differs in a verdict, a
+  Judge cell, a row or a fix, or against no table, drifts.
+
+The scores move (test/crops/scores.edn, recorded at 039cd0853, every crop's `:controls` 1.0000). 156 check families:
+40 credited, 43 held by a row that misses a fault, 73 held by no row.
+
+| Crop | Credited | Maturity | Why |
+|---|---|---|---|
+| Clojure | 1 of 9 | 1.0000 → 0.8519 | the suite's four: row 29 misses fault 6; the oracle's three and the one-way rules: no row |
+| Java | 0 of 6 | 1.0000 → 0.8333 | interp, compiled: row 4 (P4's runs) misses 2-5 until the oracle tier records; read, classes, diagnostics, print: no row |
+| Go | 3 of 8 | 1.0000 → 0.8958 | native-check's two: row 27 misses 1; text: row 26 misses 1; goi's two: no row |
+| C | 3 of 6 | 1.0000 → 0.9167 | ci dg, check, check --aot: row 19 misses 6 |
+| C++ | 3 of 8 | 1.0000 → 0.8958 | dg and cppi's four: no row |
+| OCaml | 4 of 6 | 1.0000 → 0.9444 | print: row 31 misses 2; read: no row |
+| Scheme | 1 of 10 | 1.0000 → 0.8500 | si check, --aot: row 34 misses 6; r7rs, srfi, chibi-tests, ecraven, the round trip: no row |
+| Haskell | 5 of 5 | 1.0000 → 1.0000 | none |
+| Rust | 2 of 4 | 1.0000 → 0.9167 | rsi check, --aot: row 14 misses 6 |
+| LLVM | 6 of 10 | 1.0000 → 0.9333 | the four verify-checks: no row |
+| Python | 2 of 7 | 1.0000 → 0.8810 | lex-check, parse-check: row 36 misses 6; pyi's three: no row |
+| x86-64 assembly | 2 of 10 | 1.0000 → 0.8667 | object-check: row 41 misses 6; decode, x86i's three, run-check, encode's two: no row |
+| arm64 assembly | 4 of 13 | 1.0000 → 0.8846 | object-verdict: row 44 misses 3, 6; object-check: row 41 misses 6; a64i's six, run-check: no row |
+| riscv64 assembly | 2 of 19 | 1.0000 → 0.8509 | seventeen with no row (encode, decode, rv64i, torture, object-verdict, lld, print-check) |
+| WebAssembly | 0 of 8 | 1.0000 → 0.8333 | every family: row 39 (wasm.judge) misses 1 |
+| MLIR | 0 of 10 | 1.0000 → 0.8333 | the round trip's two: row 45 misses 1; bytecode: row 48 misses 6; seven: no row |
+| JVM .class | 2 of 9 | 1.0000 → 0.8704 | checks' two: row 50 misses 1; symbolic's two, jvmi's three: no row |
+| JavaScript | 0 of 8 | 1.0000 → 0.8333 | repr-js's four: row 51 misses 1, 6; jsi's four: row 52 misses 1, 6 |
+
+Completeness and independence do not move. The rule's choices are this branch's recommendation, open to the user:
+every planted fault counts (not a subset), and a family no row holds is not credited (the census grows by planting
+faults on the 73 families' judges, which raises the scores as it proves them).
+
 ## Proposals (not built: larger, or the user's)
 
 Most severe first.
@@ -259,4 +305,4 @@ Most severe first.
   sides come from two independent readers, so the risk is low. The guards are left to their crops' next touch.
 - **P9. crops-score's `:controls` item.** Credit a family by a census record (judge × planted fault, verdict) rather
   than by a regexp over its control file, so that the maturity item proves what it claims. This changes scores, so it
-  is the user's call.
+  is the user's call. Built by 891 (h) after the user's "yes, after the tag": see "P9 built" below.
