@@ -788,7 +788,7 @@
   "A conversion where long double takes part (818-D1, ci's builder's conv and crt's): an integer or a float to it exact (a
   constant at compile time), rounded once from a 128-bit integer; to double or float rounded once (f80_narrow), to an integer
   of 64 bits or less the low bits of its value truncated toward zero (W2I: crt's Uint64 of qtrunc, a NaN or an infinity 0),
-  to _Bool its comparison with zero (a NaN true). A 128-bit integer from one is not yet."
+  to _Bool its comparison with zero (a NaN true), to a 128-bit integer truncated and saturated (queue 864: crt's Conv)."
   [v s t bool-target]
   (cond
     (= s t) v
@@ -803,7 +803,10 @@
           :else (machine! :wide (str "a conversion from " (pr-str (ty-form s)) " to long double")))
     (= 'f64 t) {:e (list (rt! "f80_to_f64") (:e v)) :t t :fx (:fx v)}
     (= 'f32 t) {:e (list (rt! "f80_to_f32") (:e v)) :t t :fx (:fx v)}
-    (contains? '#{i128 u128} t) (machine! :wide "a long double converted to a 128-bit integer")
+    ;; queue 864 (round 15): to a 128-bit integer as crt's Conv to s128 or u128, truncated toward zero and saturated to the
+    ;; type's range, an infinity or a NaN its sign's end (f80_to_u128)
+    (contains? '#{i128 u128} t)
+    (let [e (list (rt! "f80_to_u128") (:e v) (= 'i128 t))] {:e (if (= 'u128 t) e (list 'as e 'i128)) :t t :fx (:fx v)})
     (int-t? t) (let [e (list (rt! "f80_to_u64") (:e v))] {:e (if (= 'u64 t) e (list 'as e t)) :t t :fx (:fx v)})
     :else (machine! :wide (str "a conversion from long double to " (pr-str (ty-form t))))))
 
@@ -4187,7 +4190,22 @@
        (let e (f80_ex x))
        (let (:has (mut v) u64) 0)
        (if (>= e 0) (if (< e 64) (= v (<< m (as e u32)))) (else (if (> e -64) (= v (>> m (as (- 0 e) u32))))))
-       (if (f80_sgn x) (.wrapping_neg v) (else v)))]))
+       (if (f80_sgn x) (.wrapping_neg v) (else v)))
+     (pub fn f80_to_u128 [x u128 signed bool] -> u128
+       (let neg (f80_sgn x))
+       (let hi (if signed (:lit 170141183460469231731687303715884105727 u128) (else (! (:lit 0 u128)))))
+       (let lo (if signed (<< (:lit 1 u128) 127) (else (:lit 0 u128))))
+       (if (!= (f80_cls x) 0) (return (if neg (.wrapping_neg lo) (else hi))))
+       (let m (as (as x u64) u128))
+       (let e (f80_ex x))
+       (let (:has (mut v) u128) 0)
+       (let (:has (mut over) bool) false)
+       (if (>= e 0)
+         (if (!= m 0) (if (> (+ (- 128 (as (.leading_zeros m) i32)) e) 128) (= over true) (else (= v (<< m (as e u32))))))
+         (else (if (> e -64) (= v (>> m (as (- 0 e) u32))))))
+       (if neg
+         (if (BOR over (> v lo)) (.wrapping_neg lo) (else (.wrapping_neg v)))
+         (else (if (BOR over (> v hi)) hi (else v)))))]))
 
 (defn- rt-helper
   "c2r_rt's helper H's item (§15.1: where C as ci runs it and Rust differ)."
@@ -4236,9 +4254,16 @@
                ;; 818-D1: long double's x87 arithmetic, one block (its functions call one another)
                ;; C2R_FAULT f80-round: a tie rounded up, not to even
                (when (some #(str/starts-with? % "f80_") hs)
-                 (if (fault? "f80-round")
-                   (walk/postwalk #(if (= % '(&& (== rem half) (== (& mm 1) 1))) '(== rem half) %) f80-items)
-                   f80-items))
+                 (cond (fault? "f80-round")
+                       (walk/postwalk #(if (= % '(&& (== rem half) (== (& mm 1) 1))) '(== rem half) %) f80-items)
+                       ;; C2R_FAULT f80-i128-wrap (queue 864): a conversion to a 128-bit integer its low bits, not saturated
+                       (fault? "f80-i128-wrap")
+                       (walk/postwalk #(cond (= % '(= over true)) '(if (< e 128) (= v (<< m (as e u32))))
+                                             (= % (list (symbol "|") 'over '(> v lo))) false
+                                             (= % (list (symbol "|") 'over '(> v hi))) false
+                                             :else %)
+                                      f80-items)
+                       :else f80-items))
                (for [h hs :when (not (str/starts-with? h "f80_"))]
                  (case h
                    ;; a call through a null function pointer: SIGSEGV, as ci's fault (§15.3)
