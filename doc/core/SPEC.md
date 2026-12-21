@@ -3616,7 +3616,11 @@ K3-BRIEF §3, each calling many of the unit's functions), and ci ran no `asm got
    twelve objects' definitions, the two held functions' wrappers, the three outlined statements), failing at 02d8cd7e4
    (run=refused, ci's checker "'gu' undeclared", "'gt' undeclared"; 15 texts missing). Not covered: a file-scope
    declaration the shim prints whatever it holds (a typedef, a tag, a prototype; an owned or extern object's own declared
-   type, `static __typeof__(g) h;`) naming an object, which item 350's report gives as a finding.
+   type, `static __typeof__(g) h;`) naming an object, which item 350's report gives as a finding. The same misreading
+   left 865-D2's refusal of an outlined operand declared by typeof (typeof-tag?) blind to typeof_unqual: such an operand
+   was outlined, the shim's parameter `__typeof_unqual__(g) *` naming g undeclared (ci's checker: "'g' undeclared",
+   run=refused); it is refused by name now, `the asm operand r declared by typeof: not yet outlined`
+   (c2r-asm-typeof-unqual.c, pinned, failing at f9bda4c54).
 
    **865-D9, a type's names declared, not refused** (not ruled). Options: (a) declared: each object the shim's under 865-D5
    and item 7, the function not held when the shim may not own it, a function as a callee is (the rule item 13 states:
