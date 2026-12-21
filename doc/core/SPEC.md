@@ -3620,7 +3620,16 @@ K3-BRIEF §3, each calling many of the unit's functions), and ci ran no `asm got
    left 865-D2's refusal of an outlined operand declared by typeof (typeof-tag?) blind to typeof_unqual: such an operand
    was outlined, the shim's parameter `__typeof_unqual__(g) *` naming g undeclared (ci's checker: "'g' undeclared",
    run=refused); it is refused by name now, `the asm operand r declared by typeof: not yet outlined`
-   (c2r-asm-typeof-unqual.c, pinned, failing at f9bda4c54).
+   (c2r-asm-typeof-unqual.c, pinned, failing at f9bda4c54). Item 357 (item 354's finding n2): the definition's own types,
+   its parameters' and the return type, are the data of the unit.defn itself (its :c.sub at the declarator's paths), and
+   census/walk leaves its root out, so at 1e484edbb held-refs read none of them: `static __typeof__(gq) held(__typeof__(gz)
+   v, int a[sizeof gr])` was printed with gz, gr and gq undeclared, and a function whose parameter's type names the
+   Rust's function (`__typeof__(calc(1)) v`, calc with no prototype) was held whole, calc undeclared (ci's checker
+   refuses that shim: run=refused); c2r-asm-held-types.c's held_param passed only because held_types names gu too. Now
+   held-refs reads the definition with its tree. No other walk of c2r.ae reading :c.sub leaves its root out: item 354's
+   tsub reads each operation itself, and type-names reads a declaration's own :c.sub (a local's place.local, the
+   definition at a parameter's path, a unit.var). Fixture c2r-asm-held-own-types.c (`c2r-run: equal`, 4 `c2r-shim:`
+   lines: gz, gr and gq owned, names_calc's statement outlined), failing at 1e484edbb.
 
    **865-D9, a type's names declared, not refused** (not ruled). Options: (a) declared: each object the shim's under 865-D5
    and item 7, the function not held when the shim may not own it, a function as a callee is (the rule item 13 states:
