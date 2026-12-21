@@ -839,6 +839,14 @@ PY2's (the survey's "As built: PY2"):
   elements sorted (the helper runs `-I`, which ignores `PYTHONHASHSEED`); the names, flags and nested code likewise.
   The survey's E7 ("code objects equal without positions") holds only after this normalization: on `Lib/` with
   `ast.unparse` as the printer, 395 of 1,869 files gave equal raw code without positions, 1,859 normalized.
+- **The round trip's judge, queue 871** (after-tag 212 to 215; *recommended, for the user*): a known entry names the
+  level it expects, through its class (`:rejected` the read's rejection, `:code-lines` and `:own-code-lines` level 3,
+  `:charset` the convert step) or, for any other class, its own `:level` (the record's writer adds it); a failure at
+  another level fails, where the bare class met any level with no message (ast, code, text, marshal). The rows are
+  held to the plan: `compare --list`, the corpus's list less the files the native reader refuses, and a planned file
+  with no row of the original's dump is `:no-row`, a failure (a reader that died mid-list left its files out of the
+  totals). An empty dump is refused by the dump's reader; the text level's sides are the files' own bytes, so an
+  empty source printed empty is an empty module's round trip (the source itself is never "no reading").
 
 PY3: the tokens and `:full`.
 
