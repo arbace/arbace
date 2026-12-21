@@ -1,0 +1,49 @@
+#!/bin/bash
+# repr/go's round trip judge (bin/lib/repr-go/check, under bin/repr-go roundtrip) held to queue 871's rules
+# (test/judges/lib.bash), with a stub Go (goroot/bin/go: its build copies the stub gocmp, its list names three packages) and a
+# stub gocmp whose results the case sets (a result per package, or `die`: it kills the worker that ran it, which then prints no
+# line). Rule 2: every corpus entry has its line. Rule 1 does not apply: gocmp's
+# tree level parses both sides (an empty file does not parse: an error), and the text level compares the print with the
+# source. JUDGES_BASE=REV: REV's bin/lib/repr-go/check.
+here=$(cd "$(dirname "$0")/../.." && pwd)
+. "$here/test/judges/lib.bash"
+d=$scratch/go; mkdir -p "$d/goroot/bin" "$d/goroot/src/p1" "$d/goroot/src/p2" "$d/goroot/src/p3" "$d/cand" "$d/out" "$d/r/bin/lib/repr-go" "$d/r/tools/gocmp"
+cp "$(base_file bin/lib/repr-go/check)" "$d/r/bin/lib/repr-go/check"; cp "$here/bin/lib/renamed-env.bash" "$d/r/bin/lib/"
+cat > "$d/goroot/bin/go" <<'X'
+#!/bin/bash
+g=$(cd "$(dirname "$0")/.." && pwd)
+case $1 in
+  build) while [ $# -gt 0 ]; do [ "$1" = -o ] && { mkdir -p "$(dirname "$2")"; cp "$g/../gocmp" "$2"; chmod +x "$2"; }; shift; done ;;
+  env) echo go1.27.1 ;;
+  list) for p in p1 p2 p3; do echo "$p $g/src/$p"; done ;;
+esac
+X
+cat > "$d/gocmp" <<'X'
+#!/bin/bash
+a=${@: -2:1}; p=$(basename "$a")
+r=$(cat "$STUB_OUT/$p" 2> /dev/null || echo "tree=pass export=pass code=pass")
+if [ "$r" = die ]; then kill -9 $PPID; exit 9; fi
+echo "RESULT $r"
+X
+chmod +x "$d/goroot/bin/go" "$d/gocmp"
+run() { # STUB-RESULTS [CHECK-OPTION...]: the check's exit status; STUB-RESULTS "P=RESULT;..."
+  rm -f "$d/out"/*; local x
+  IFS=';' read -ra xs <<< "$1"; for x in "${xs[@]}"; do [ -n "$x" ] && echo "${x#*=}" > "$d/out/${x%%=*}"; done
+  STUB_OUT=$d/out ARBACE_GOROOT=$d/goroot "$d/r/bin/lib/repr-go/check" --goos linux --arch amd64 -j 1 --no-tests "${@:2}" "$d/cand" > "$d/log" 2>&1
+  echo $?
+}
+cat > "$d/reference.edn" <<'X'
+{:config {:goos "linux" :goarch "amd64" :go "go1.27.1"}
+ :levels [:tree :export :code]
+ :results
+ [
+  [:package "p1" {:tree :fail :export :pass :code :pass} "x"]
+  [:package "p2" {:tree :pass :export :pass :code :pass} ""]
+  [:package "p3" {:tree :pass :export :pass :code :pass} ""]
+ ]}
+X
+printf '{:known\n [\n  [:package "p1" [:tree] "the reason"]\n ]}\n' > "$d/known.edn"
+judge "rule 2: p2's comparison dies before its line (p3 never runs)" "$([ "$(run 'p2=die')" != 0 ]; echo $?)"
+judge "control: p1's tree fails as recorded and known" "$([ "$(run 'p1=tree=fail export=pass code=pass' --reference "$d/reference.edn" --known "$d/known.edn")" = 0 ]; echo $?)"
+judge "control: every package passes" "$([ "$(run '')" = 0 ]; echo $?)"
+judges_end

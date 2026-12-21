@@ -62,7 +62,11 @@ With `--reference`, an entry and level passing in the reference and not now (or 
 a run that includes it) is a regression and fails the run; without, any failure does, or,
 with `--known`, any failure not listed in the known-differences file (`[KIND "PATH" [LEVEL
 ...] "reason"]` per line; the run also reports listed levels that now pass). `--record FILE`
-writes the results as a reference: `results.edn` without times, date or candidate path. repr/go's
+writes the results as a reference: `results.edn` without times, date or candidate path. Queue 871's
+rule 2 (after-tag 214; the VM's recommendation, built so, for the user to rule): every entry of the corpus must have its line
+in the run (a worker killed before it printed one left no row, which neither the counts nor an entry new to the reference
+would miss); a run with entries without their line fails, naming them, and records nothing. Planted cases:
+test/judges/go.bash (a stub Go and gocmp). repr/go's
 round trip keeps its references under `test/repr/go/` (`bin/repr-go roundtrip`,
 [CONVERTER-NOTES.md](CONVERTER-NOTES.md)). The environment overrides the defaults:
 `ARBACE_GOROOT` (`/root/tamago-go`), `REPR_GO_GOOS` (`tamago`), `REPR_GO_GOARCH` (`amd64`), and
