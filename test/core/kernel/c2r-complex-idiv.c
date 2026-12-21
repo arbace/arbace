@@ -4,8 +4,10 @@
    d/c, div = d*ratio + c, re = (b*ratio + a)/div, im = (b - a*ratio)/div; each intermediate computed in 64 bits and wrapped
    to the part type, the division in its signedness. Signed and unsigned parts, narrow ones wrapping, both branches, and a
    compound assignment. Queue 886: the part type of two narrow complex operands their own (gcc's c_common_type, no
-   promotion), so the uchar and short lines are gcc 15.2's (0 0 and 395 0, data/864p2). */
+   promotion), so the uchar and short lines are gcc 15.2's (0 0 and 395 0, data/864p2); |c| and |d| ABS_EXPR in the part
+   type, the minimum its own, compared in its signedness (the min lines). */
 #include <stdio.h>
+#include <limits.h>
 
 static _Complex int cdiv(_Complex int x, _Complex int y) { return x / y; }
 
@@ -44,5 +46,15 @@ int main(void) {
   printf("schar %d %d\n", __real__ (sa / sb), __imag__ (sa / sb));
   _Complex unsigned short ua = 65535 + 1i, ub = 2 + 3i;
   printf("ushort %d %d\n", __real__ (ua / ub), __imag__ (ua / ub));
+  q = cdiv(7 + 5i, INT_MIN + 3i);
+  printf("int min %d %d\n", __real__ q, __imag__ q);
+  q = cdiv(7 + 5i, 3 + INT_MIN * 1i);
+  printf("int min %d %d\n", __real__ q, __imag__ q);
+  _Complex short sm = 7 + 5i, sn = SHRT_MIN + 3i;
+  sm /= sn;
+  printf("short min %d %d\n", __real__ sm, __imag__ sm);
+  _Complex long long lm = 7 + 5i, ln = LLONG_MIN + 3i;
+  lm /= ln;
+  printf("llong min %lld %lld\n", __real__ lm, __imag__ lm);
   return 0;
 }

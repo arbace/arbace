@@ -4,11 +4,13 @@
    tree-complex.cc's expand_complex_div_wide wraps the ratio, the divisor and both numerators to it before each division;
    a real operand is promoted (_Complex unsigned char + 6 is _Complex int). ci's checker promoted the parts, so the
    operations ran in int: (250+13i)/(3+200i) gave 0 255 (gcc 0 0), (-30000+29999i)/(7-7i) in short -4285 0 (gcc 395 0),
-   and a sum, difference or product of narrow parts kept the carry.
+   and a sum, difference or product of narrow parts kept the carry. The wide method's |c| < |d| is ABS_EXPR in the part
+   type (the minimum its own absolute value) compared in the part type's signedness.
    Self-checking: status 0 when ci agrees with gcc 15.2's values (x86-64, worked out by its rules: the operations' type by
    c_common_type, each step wrapped; the division rows of uchar and short recorded by gcc at -O0 and -O2), 1..N the first
    check that failed, its line printed. */
 #include <stdio.h>
+#include <limits.h>
 
 typedef _Complex unsigned char cuc;
 typedef _Complex signed char csc;
@@ -70,11 +72,22 @@ __attribute__((noipa)) static void mixed(cuc x, csc y, cs s, cus us) {
   is("_Generic uchar + short", KIND(x + s), 3); /* the wider */
 }
 
+/* the wide method's branch: |c| < |d| with ABS_EXPR in the part type, the minimum its own absolute value (negative) */
+__attribute__((noipa)) static void div_min(ci x, ci y, ci z, cs sx, cs sy, cll lx, cll ly) {
+  /* |INT_MIN| < 3: ratio INT_MIN/3, div INT_MIN*ratio + 3 (0 + 3) */
+  CHK("int / (INT_MIN+3i)", x / y, -238609291, 238609293);
+  /* |3| < |INT_MIN| false: ratio INT_MIN/3, div 3 */
+  CHK("int / (3+INT_MINi)", x / z, 238609297, 238609294);
+  CHK("short / (SHRT_MIN+3i)", sx / sy, -3637, 3639);
+  CHK("llong / (LLONG_MIN+3i)", lx / ly, -1024819115206086197LL, 1024819115206086199LL);
+}
+
 int main(void) {
   uchar_ops(250 + 13i, 3 + 200i, 10 + 255i);
   short_ops(-30000 + 29999i, 7 - 7i, 10000 - 10000i, 3);
   narrow_div(100 + 100i, 1 + 1i, 65535 + 1i, 2 + 3i);
   mixed(1 + 1i, -2 - 2i, -1, 1i);
+  div_min(7 + 5i, INT_MIN + 3i, 3 + INT_MIN * 1i, 7 + 5i, SHRT_MIN + 3i, 7 + 5i, LLONG_MIN + 3i);
   printf("%d checks, %d failed first\n", n, fails);
   return fails;
 }
