@@ -3757,9 +3757,16 @@
 
 (defn- const-free?
   "Whether the checker's constant value of x is gcc -O0's too: x reads no object but a constexpr one (ci's checker folds a const
-  object's value, gcc -O0 does not: s04, s09; s05's constexpr it does), but in an operand of sizeof or alignof."
+  object's value, gcc -O0 does not: s04, s09; s05's constexpr it does), but in an operand of sizeof or alignof, or in the part
+  of a complex operand that `__real__` or `__imag__` does not take when the checker gives the part it takes as a constant (item
+  368's round, decision 86, gcc 15.2's answer data/885t v37, 37: `__imag__ (d + 1.0i)` is 1.0, fold's IMAGPART_EXPR of the
+  COMPLEX_EXPR (d + 0.0, 1.0), omit_one_operand dropping the real part) and the operand has no side effect (effects?: a volatile
+  object's read or a call keeps the base's reading, probes 885u v47 and v49)."
   [x]
-  (cond (seq? x) (or (contains? '#{sizeof sizeof-type alignof alignof-type offsetof types-compatible? classify-type} (first x))
+  (cond (and (seq? x) ('#{real imag} (first x)) (= 2 (count x)) (some? (:v (ex-res x)))
+             (chk/complex-type? (unq (:t (ex-res (second x))))) (not (effects? (second x))))
+        true
+        (seq? x) (or (contains? '#{sizeof sizeof-type alignof alignof-type offsetof types-compatible? classify-type} (first x))
                      (every? const-free? x))
         (vector? x) (every? const-free? x)
         :else (let [e (ident-entry x)] (not (and e (= :obj (:kind e)) (not (:constexpr (:m e))))))))
@@ -3795,7 +3802,8 @@
 (defn- cfv-link
   "Item 363's parity (decision 86, gcc 15.2's answers data/885s and data/885t): [kind x] when c is a link of a NaN comparison's
   chain over x: :not (`!x`), :eq0 (`x == 0`), :ne0 (`x != 0`) and :eq1 (`x == 1`), either operand order, the 0 or 1 an integer
-  constant, and :keep (__builtin_expect's first operand); else nil (`x != 1` among them: a fresh comparison, as before)."
+  constant, and :keep (__builtin_expect's first operand, `x && 1`, `x || 0`); else nil (`x != 1` among them: a fresh
+  comparison, as before)."
   [c]
   (when (seq? c)
     (let [[h a b] c]
@@ -3805,12 +3813,19 @@
                   [n x] (cond (k b) [(k b) a] (k a) [(k a) b] :else nil)]
               (when x (cond (= 0 n) [(if (= '== h) :eq0 :ne0) x] (= '== h) [:eq1 x] :else nil)))
             (#{"__builtin_expect" "__builtin_expect_with_probability"} (head-name h)) [:keep a]
+            ;; item 363's parity (decision 86, gcc 15.2's answer data/885t n47, 147): `x && k` and `k && x` (k an integer
+            ;; constant not 0), `x || 0` and `0 || x` are x (fold's TRUTH_ANDIF_EXPR and TRUTH_ORIF_EXPR drop the constant that
+            ;; does not decide), so that `(x && 1) != 0` is `x != 0`
+            (and ('#{and or} h) (= 3 (count c)))
+            (let [k? #(and (const-free? %) (some? (int-value %)) (if (= 'and h) (not= 0 (int-value %)) (= 0 (int-value %))))]
+              (cond (k? b) [:keep a] (k? a) [:keep b] :else nil))
             :else nil))))
 
 (defn- cfv-chain
   "Item 363's parity (decision 86, gcc 15.2's answers data/885s n28 to n31 and data/885t n38 to n50): [inverted? value] when x
   reaches an ordered comparison with a NaN constant (its :cfv, the comparison const-free?) through cfv-link's links alone, else
-  nil. value: x's (the comparison's :cfv through the links). inverted?: `!` flips it, `!= 0` and __builtin_expect keep it, and
+  nil. value: x's (the comparison's :cfv through the links). inverted?: `!` flips it, `!= 0`, __builtin_expect, `&& 1` and
+  `|| 0` keep it (n26, n47: `(x && 1) != 0` folds, 147), and
   `== 0` and `== 1` take only an operand not inverted, `== 0` inverting it and `== 1` keeping it: `x == 0` (n28) and `!x` (n25)
   are inverted and gcc does not fold them, while `!(x == 0)` (n39), `!!x` (n30), `x != 0` (n29) and `x == 1` (n44) are not and
   gcc folds them. `== 0` of an inverted operand is no link (n38 `(x == 0) == 0` and n50 `!x == 0`, which gcc does not fold):
@@ -3829,6 +3844,26 @@
               :eq0 (when-not inv [true (not v)])
               :eq1 (when-not inv [false v])
               (:ne0 :keep) [inv v])))))))
+
+(defn- zero-test
+  "[inverts? x] when c is `x == 0` (true) or `x != 0` (false), either operand order, the 0 an integer constant; else nil."
+  [c]
+  (when (and (seq? c) ('#{== !=} (first c)) (= 3 (count c)))
+    (let [[h a b] c z? #(and (= 0 (int-value %)) (const-free? %))]
+      (cond (z? b) [(= '== h) a]
+            (z? a) [(= '== h) b]
+            :else nil))))
+
+(declare fold-andor)
+
+(defn- andor-const
+  "Item 363's round (decision 86, gcc 15.2's answer data/885t n49, 149): the constant c_fully_fold makes of `a && b` or `a || b`
+  when a constant operand decides it and each operand is a number or an object neither volatile nor atomic (simple-operand?:
+  fold's omit_one_operand drops its read, `n && 0` is 0): false or true; else nil. One with a side effect keeps the base's
+  reading (probes 885u n67, a volatile object's, and n69, a call's)."
+  [x]
+  (when (and (seq? x) ('#{and or} (first x)) (= 3 (count x)) (every? simple-operand? (rest x)))
+    (fold-andor (first x) (rest x))))
 
 (defn- fold-andor
   "&& (h and) or || (h or) of the operands xs folded: false or true, nil when not known. A constant operand that decides it
@@ -3894,6 +3929,9 @@
         ;; inverted at an even count of inversions outside it (cfv-chain: `!!x`, `x != 0`, `!(x == 0)`, `x == 1`), or inverted at
         ;; an odd one, and not elsewhere (`!x`, `x == 0`); `(x == 0) == 0`, `!x == 0` and `x != 1` are no chain
         cc (let [[inv v] cc] (when (= *cfv-jump* (not inv)) v))
+        ;; item 363's round (decision 86, gcc 15.2's answer data/885t n49, 149): `x == 0` and `x != 0` of the constant
+        ;; c_fully_fold makes of an object's `n && 0` (andor-const)
+        (some? (some-> (zero-test c) second andor-const)) (let [[inv a] (zero-test c) v (andor-const a)] (if inv (not v) v))
         ;; item 363 (decision 86, gcc 15.2's answers data/885r n25 and data/885s n30): ! folds its operand's constant, and a
         ;; comparison's :cfv at an even count of inversions only (`!(x && 1)` not, `!!(x && 1)` x && 1)
         (= h 'not) (let [f (binding [*cfv-jump* (not *cfv-jump*)] (cfold (first args)))] (when (some? f) (not f)))

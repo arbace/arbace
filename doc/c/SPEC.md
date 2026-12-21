@@ -1029,13 +1029,19 @@ nineteen programs run, and queue 885's beside them; `c.judge-test/link-884-run`)
   parts one by one (v25's `(_Complex float) ((1e308 + 1.0i) * 10.0)`, 25), and so does `__builtin_complex` (v26's
   `__builtin_complex ((double) side (), 1.0)`, 26, the call made); `__real__` and `__imag__` of a complex constant read its
   part, a value when the part is a constant (v27's `__imag__ ((1e308 + 1.0i) * 10.0) > 0.0`, 27; v14's `__real__` of it
-  none). A product or quotient of two complex operands still folds both parts or none (do_mpc_ckconv, v19). Built on these
-  rules and not yet answered (the VM's probes 885t, v29 to v42): a `static const` object's part is no constant either (v30's
-  `cd + 1.0i` folds, v29's `cd + 0.0i` does not), a volatile object's (v32), `__builtin_complex (d, 1.0)` (v33), a
-  conversion of `side () + 1.0i` (v41), `__real__ (2.0 + 1.0i)` (v36), `__builtin_constant_p` of a part that is a constant
-  (v35: 1) and a `||` of the parts' comparisons (v42) fold; the base's behaviour is kept, unfolded, for `__real__` and
-  `__imag__` of a real operand (v34), `__imag__ (d + 1.0i) > 0.0` (v37: a scalar condition that reads an object, const-free?),
-  a cast of a real object to a complex type (v40: no parts) and `d * 1.0i` (v38: both parts read d). `__builtin_nan ("")`,
+  none). A product or quotient of two complex operands still folds both parts or none (do_mpc_ckconv, v19). gcc 15.2's
+  answers data/885t (to the VM's probes 885t, v29 to v42) match the rules: a `static const` object's part is no constant
+  either (v30's `cd + 1.0i` folds, v29's `cd + 0.0i` does not), a volatile object's (v32), `__builtin_complex (d, 1.0)`
+  (v33), a conversion of `side () + 1.0i` (v41), `__real__ (2.0 + 1.0i)` (v36), `__builtin_constant_p` of a part that is a
+  constant (v35: 1) and a `||` of the parts' comparisons (v42) fold, while a cast of a real object to a complex type (v40: no
+  parts), `d * 1.0i` (v38: both parts read d) and `d + 0.0i` (v39) do not. They settle two more (884-run's rows; ci kept
+  `nowhere` on both at 4fc26ea86): `__imag__` of a real floating constant is the constant 0.0 (v34's `__imag__ 2.0`, 34:
+  c-typeck.cc's build_real of dconst0), and `__real__` or `__imag__` of a complex operand whose part it takes is a constant
+  reads no object (v37's `double d = 2.0; if (__imag__ (d + 1.0i) > 0.0)`, 37: fold's IMAGPART_EXPR of the COMPLEX_EXPR (d +
+  0.0, 1.0) is 1.0, omit_one_operand dropping the real part; const-free?), unless the operand has a side effect (effects?).
+  Built on these and not yet answered (the VM's probes 885u): `__builtin_constant_p (__imag__ 2.0)` is 1 (v46) and `if
+  (__imag__ (d + 1.0i))` folds (v50); the base's behaviour is kept for `__imag__` of an integer constant (v43) or of a real
+  object (v44), `__real__` of a real operand (v45), and `__imag__ (vd + 1.0i)` of a volatile object (v47). `__builtin_nan ("")`,
   `__builtin_nanf ("")` and `__builtin_nanl ("")` are constants, the quiet NaN the builder builds (fold_builtin_nan folds them at
   -O0; another argument, a payload, is left to run time), and a NaN part is not 0 (real_compare: q01's `(_Complex double)
   __builtin_nan ("")` true). A NaN compares unordered (fold_relational_const): `==` folds 0, `!=` 1, and an ordered
@@ -1066,8 +1072,14 @@ nineteen programs run, and queue 885's beside them; `c.judge-test/link-884-run`)
   0)` (n31, 131: the 885s round read it as a call's value and kept `nowhere`, a regression of what ci gave before, 131) and
   `__builtin_expect (!!x, 1)` (n43). `!` still folds what decides its operand otherwise: `!(x && 0)` (n36, 136), not `!(x &&
   1)` (n37, `nowhere`: `!x`), and `!!(x && 1)` folds (n46). gcc folds `|| 0`, `1 &&`, a comma and `?:` in a condition (n32 to
-  n35), as ci does. `(x && 1) != 0` and an object's `(n && 0) == 0` keep the base's reading of `== 0` and `!= 0`, a fresh
-  comparison (gcc folds both, n47 and n49: follow-ups). An object's value is not folded (n27). An object's ordered comparison
+  n35), as ci does. A chain's links take `x && k` and `k && x` (k an integer constant not 0), `x || 0` and `0 || x` as x
+  (fold's TRUTH_ANDIF_EXPR and TRUTH_ORIF_EXPR drop the constant that does not decide), so that `(x && 1) != 0` folds (n47,
+  147; ci kept `nowhere` at 4fc26ea86). `x == 0` and `x != 0` of an object's `n && 0` fold (n49, 149: c_fully_fold's `n &&
+  0` is 0, omit_one_operand dropping the read; `andor-const`, for operands that are numbers or objects neither volatile nor
+  atomic). Built on these and not yet answered (the VM's probes 885u): `(1 && x) != 0` (n62), `(x || 0) != 0` (n63), `!((x
+  && 1) == 0)` (n64), `(x && 1) == 1` (n65), `(n || 1) == 0` (n68) and `(n && 0) != 0` (n70) fold; the base's reading is
+  kept for `(x && y) != 0` of an object y (n66), a volatile object's `(n && 0) == 0` (n67: gcc keeps the read,
+  omit_one_operand's COMPOUND_EXPR), a call's (n69) and `(x && 0) == 0` (n71). An object's value is not folded (n27). An object's ordered comparison
   with a NaN is folded by neither compiler (data/885q's n20, as ci's: 884-run's n20). Folded by gcc and not yet by ci,
   follow-ups owed (data/885q): an object's `==` with a NaN (n21: match.pd's comparison with a NaN constant takes `==` and `!=`
   under trapping math), a

@@ -123,6 +123,16 @@ command with each row's `-std`):
     4fc26ea86).
   - n44, `if ((__builtin_nan ("") < 1.0) == 1) return nowhere (); return 144;`: 144 with both (fold's `x == 1` of a truth
     value is x); ci kept `nowhere` at 4fc26ea86, reading `== 1` as a fresh comparison.
+- n47, n49, v34 and v37, data/885t too: what gcc's front end folds to a constant or to the comparison before the jump, which
+  ci kept as no constant at 4fc26ea86 (`nowhere`).
+  - n47, `if ((__builtin_nan ("") < 1.0 && 1) != 0) return nowhere (); return 147;`: fold's `x && 1` is x, and `x != 0` is x
+    (147 with both).
+  - n49, `int n; ... if ((n && 0) == 0) return 149; return nowhere ();`: c_fully_fold's `n && 0` is 0, the object's read
+    dropped (clang's link refuses `nowhere`).
+  - v34, `if (__imag__ 2.0) return nowhere (); return 34;`: a real floating constant's imaginary part is the constant 0.0
+    (clang's link refuses `nowhere`).
+  - v37, `double d = 2.0; ... if (__imag__ (d + 1.0i) > 0.0) return 37; return nowhere ();`: fold's IMAGPART_EXPR of the
+    COMPLEX_EXPR (d + 0.0, 1.0) is 1.0, the real part's read dropped (clang's link refuses `nowhere`).
 - v24 to v27, data/885s too, item 368 and item 351's complex round (decision 86): gcc judges a complex condition part by part
   whatever reads its parts, and clang's link refuses `nowhere` on v24 to v26.
   - v24, `double d = 2.0; ... if (d + 1.0i) return 24;`: the real part `d + 0.0` is read from an object, no constant, and the
@@ -137,8 +147,8 @@ printed, the command's grep -m1), `error` (the compiler's error; ci's checker re
 never followed: it differs from gcc's on twelve of 884's nineteen, on five of queue 885's twenty, on one of queue 891's
 four, on one of item 318's seven, on one of data/885f2's thirteen (w3, `error`), on five of data/885c's six (q06, q01 to q04),
 on two of data/885p's four (x2, c08), on two of data/885q's three (n22, v11), on five of data/885r's twelve (v14, v17,
-v18, n24, n25), on four of data/885s's eight (n28, v24, v25, v26) and on two of data/885t's three (n38, n50) (doc/c/SPEC.md
-§7.8).
+v18, n24, n25), on four of data/885s's eight (n28, v24, v25, v26) and on five of data/885t's seven (n38, n50, n49, v34, v37)
+(doc/c/SPEC.md §7.8).
 
 `c.judge-test/link-884-run` (bin/ci judge-test) reads each, links it with musl under its id (arbace.c.runtime/check-unresolved),
 runs it on cirun, and requires ci's column, and gcc's on every row gcc answered.
