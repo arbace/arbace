@@ -4,7 +4,7 @@
 # c-roundtrip's). JUDGES_BASE=REV: the cases against REV's files.
 here=$(cd "$(dirname "$0")/../.." && pwd)
 . "$here/test/judges/lib.bash"
-judges_overlay arbace/repr/c/c23check.ae test/c/c23records.ae
+judges_overlay arbace/repr/c/c23check.ae test/c/c23records.ae arbace/repr/c/rtcheck.ae
 tpath=$here/test; [ -n "${JUDGES_BASE:-}" ] && tpath=$scratch/base/test:$here/test
 c23() { # VERB WORK: the self judge (c23check) or the records' (records): its exit status
   case $1 in
@@ -35,4 +35,19 @@ for v in self records; do
   sed -i 's/^lib_strdup.c\t1$/lib_strdup.c\t0/' "$scratch/st-$v/c23/syn.tsv"
   judge "rule 3 ($v judge): a file expected at judge 1 that fails at judge 2 (a crash) fails" "$([ "$(c23 $v "$scratch/st-$v")" = 1 ]; echo $?)"
 done
+# the corpora's round trip (rtcheck's judge, c-roundtrip's): corpus sqlite, whose two files the known file lists as
+# :objects-layout (their objects differ at level 3, the oracle tier's): shell.c and sqlite3.c
+rt() { # WORK: (rtcheck/judge WORK "sqlite")'s value, in the checkout (the known file and corpora.edn)
+  (cd "$here" && ae -e "(require 'arbace.repr.c.rtcheck) (println \"judge\" (arbace.repr.c.rtcheck/judge \"$1\" \"sqlite\"))") > "$1.out" 2>&1
+  sed -n 's/^judge //p' "$1.out" | tail -1
+}
+rt_work() { # WORK SHELL-ROW: sqlite3.c read and equal at levels 1-2, its objects differing; shell.c's row as given
+  mkdir -p "$1/sqlite"
+  printf 'sqlite3.c\tok\tequal\tequal\t-\n%s\n' "$2" > "$1/sqlite/forms.tsv"
+  printf 'sqlite3.c\t0\t0\tdiffer\nshell.c\t0\t0\tdiffer\n' > "$1/sqlite/obj.tsv"
+}
+rt_work "$scratch/rt-known" "$(printf 'shell.c\tok\tequal\tequal\t-')"
+judge "control (corpora): both files known as :objects-layout at level 3" "$([ "$(rt "$scratch/rt-known")" = 0 ]; echo $?)"
+rt_work "$scratch/rt-crash" "$(printf 'shell.c\tcrash\t-\t-\tStackOverflowError')"
+judge "rule 3 (corpora): shell.c, known as :objects-layout, crashing in the read fails" "$([ "$(rt "$scratch/rt-crash")" = 1 ]; echo $?)"
 judges_end
