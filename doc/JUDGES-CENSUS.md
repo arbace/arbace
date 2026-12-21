@@ -223,11 +223,13 @@ The judge and the plan:
   with no vary line, or a control line of eight columns, judges its status alone, as before.
 - The test is test/java/judge-test.bash (32 checks; part B on stage 0). Against 039cd0853's bin/java-check, a run whose
   stdout differs in an unmasked word passes. The gate would run it from bin/gate-tests through a registration
-  test/gate/java-judge-test.bash, as test/gate/java-timeouts-test.bash registers timeouts-test.bash; not wired here.
+  test/gate/java-judge-test.bash, as test/gate/java-timeouts-test.bash registers timeouts-test.bash (wired at the user's
+  ruling of 2026-12-21).
 - The row above stays M until the oracle tier records the digests (`bin/java-check --record-ref`, main's). Then the
   runs that agree under the mask are judged, the rest by their status as before.
-- Left to the user: test/java/check.ae's `verdict-of` still gives a test whose every action disagreed plain and masked
-  the verdict `:status` (D432-1 (a)), whatever `:det-vary` says.
+- Ruled (the user, 2026-12-21, relayed by main): `:status` stays for now. test/java/check.ae's `verdict-of` still gives a
+  test whose every action disagreed plain and masked the verdict `:status` (D432-1 (a)), whatever `:det-vary` says; the
+  masked digests are recorded and judged (the oracle tier's LEVEL.jdk row), and the 216 tests keep their verdict kind.
 
 ## P9 built: crops-score credits a family by the census (891 (h), 2026-12-21)
 
@@ -271,9 +273,10 @@ The scores move (test/crops/scores.edn, recorded at 039cd0853, every crop's `:co
 | JVM .class | 2 of 9 | 1.0000 → 0.8704 | checks' two: row 50 misses 1; symbolic's two, jvmi's three: no row |
 | JavaScript | 0 of 8 | 1.0000 → 0.8333 | repr-js's four: row 51 misses 1, 6; jsi's four: row 52 misses 1, 6 |
 
-Completeness and independence do not move. The rule's choices are this branch's recommendation, open to the user:
-every planted fault counts (not a subset), and a family no row holds is not credited (the census grows by planting
-faults on the 73 families' judges, which raises the scores as it proves them).
+Completeness and independence do not move. The rule's choices are ruled (the user, 2026-12-21, relayed by main:
+confirmed as built): every planted fault counts (not a subset), and a family no row holds is not credited. The census
+grows by planting faults on the 73 families' judges (item 316 fills the rows), which raises the scores as it proves
+them; main records test/crops/scores.edn after the merge.
 
 ## Proposals (not built: larger, or the user's)
 

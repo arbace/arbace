@@ -11,8 +11,8 @@
 # reference gather wrote: the vary line and the control's ninth column written where the runs agreed only under the mask,
 # none where they disagreed under it or where the record has no vary digest (a record made before P4); then run_actions
 # judges the plan gather and plan made. Run against the base's bin/java-check (JAVA-CHECK) the unmasked difference
-# passes, as it did before P4. PASS/FAIL, exit 0/1. Where the gate would run it: bin/gate-tests, through a registration
-# test/gate/java-judge-test.bash as test/gate/java-timeouts-test.bash registers timeouts-test.bash (not wired here).
+# passes, as it did before P4. PASS/FAIL, exit 0/1. The gate runs it from bin/gate-tests, through its registration
+# test/gate/java-judge-test.bash, as test/gate/java-timeouts-test.bash registers timeouts-test.bash.
 set -u
 R=${1:-$(cd "$(dirname "$0")/../.." && pwd)}
 JC=${2:-$R/bin/java-check}

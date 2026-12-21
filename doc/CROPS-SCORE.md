@@ -78,7 +78,8 @@ Six items, each an equal share (a sixth). Each is measured on the tree scored:
 2. **Every non-pass in a class**: every checked source's class counts sum to its non-passes (1 or 0; 0 with no checked
    cell). Pending classes are classed: they are printed with their count, not deducted.
 3. **Negative controls for its check families**: of the crop's cells' check sources (`:role :check`, not `:until`), the share
-   that the judges census credits (P9, queue 891 (h), the user's "yes, after the tag"; doc/JUDGES-CENSUS.md, "P9 built"):
+   that the judges census credits (P9, queue 891 (h), the user's "yes, after the tag", its rules confirmed as built on
+   2026-12-21; doc/JUDGES-CENSUS.md, "P9 built"):
    a family is credited when a row of test/judges-census/census.edn holds it (its judge decides the family's verdicts) and
    every row holding it caught each planted fault, or was equal and legitimately so, with one fault caught at least.
    `crops.edn`'s `:controls` rules (a regexp over the source's name, a control file and a regexp its text must hold) no
