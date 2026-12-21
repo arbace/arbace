@@ -1157,6 +1157,17 @@
                      (type-mode (:t f))))]
     (boolean (and f (not= um :blk) (= um fm)))))
 
+(defn converted-effect?
+  "The unfold round (decision 86, gcc 15.2's answers data/885w v72, v82, v85): whether a builtin's argument whose result r
+  hides a side effect (:eff, `__imag__ (side () + 2.5i)`) is converted to the parameter's type pt with a change of mode (a
+  double to __builtin_isnanf's float or __builtin_roundevenl's long double). gcc's convert_arguments converts the argument
+  after c_fully_fold has made it the COMPOUND_EXPR `(side (), 2.5)`, and convert_to_real_1 puts the conversion inside it
+  unfolded, `(side (), (float) 2.5)`, which gimplifies to a temporary: the call is never folded, not before the
+  gimplification (no constant) nor after it (gimplify_call_expr's fold_call_expr of a temporary), and gcc -O0 computes it at
+  run time. A conversion of no change of mode (gimplify_conversion drops it) or none keeps the fold (v63, v65's neighbours)."
+  [r pt]
+  (boolean (and (:eff r) (not= (type-mode (unq (:t r))) (type-mode (unq pt))))))
+
 (defn- spec-attrs-packed [m] (some #(= "packed" (first %)) (apply attrs-of m all-attr-keys)))
 
 (defn- bitint-width
@@ -2796,9 +2807,12 @@
     ;; queue 126: the float and long double spellings of the classification builtins (long double is double, CS35)
     ("__builtin_isinff" "__builtin_isinfl" "__builtin_isnanf" "__builtin_isnanl" "__builtin_finite" "__builtin_finitef"
      "__builtin_finitel")
-    ;; queue 836: a long double spelling's operand with an exact value is finite (1e4000L is, though its double is infinite)
+    ;; queue 836: a long double spelling's operand with an exact value is finite (1e4000L is, though its double is infinite).
+    ;; The unfold round (decision 86, gcc 15.2's answers data/885w v72 and v85): an operand hiding a side effect converted to
+    ;; the parameter's type with a change of mode (converted-effect?) is no constant, the call computed at run time
     (let [v (:v (first ras))
-          x (cond (and (str/ends-with? b "l") (:ld (first ras))) 1.0
+          x (cond (converted-effect? (first ras) (cond (str/ends-with? b "f") t-float (str/ends-with? b "l") {:k :ldouble} :else t-double)) nil
+                  (and (str/ends-with? b "l") (:ld (first ras))) 1.0
                   (number? v) (if (str/ends-with? b "f") (double (.floatValue ^Double (Double/valueOf (double v)))) (double v)))]
       (res t-int :v (when x (cond (str/includes? b "isinf") (if (Double/isInfinite x) 1 0)
                                   (str/includes? b "isnan") (if (Double/isNaN x) 1 0)
