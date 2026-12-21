@@ -3861,9 +3861,15 @@
         ;; in params-of; C23's `auto` has its own error
         _ (when (and (not param) (not (auto-type? m))) (different-kind! n kind))
         ;; item 375 (decision 86, gcc 15.2's answer data/885u k39, line 2): an object and a function of one name in the same
-        ;; scope, diagnose_mismatched_decls's different TREE_CODEs, where ci said "conflicting types"; a block's extern against
-        ;; the file's keeps the base's reading
-        dk (and prev (not param) (#{:obj :fn} (:kind prev)) (#{:obj :fn} kind) (not= (:kind prev) kind) (not (:param prev)))
+        ;; scope, diagnose_mismatched_decls's different TREE_CODEs, where ci said "conflicting types"; item 379 (decision 86,
+        ;; gcc 15.2's answers data/885v k53 and k54, line 2): in the same C block after a statement too (block-entry: `int x;
+        ;; g (); int x (void);`, which ci took), and a block's extern against the file scope's declaration (`int x;`, then
+        ;; `extern int x (void);` in a function, where ci said "conflicting types")
+        pk (or prev
+               (when-not (or (file-scope?) param) (block-entry n))
+               (when (and (:extern m) (not (file-scope?)))
+                 (.get ^HashMap (:ord (.get ^ArrayList (cx :scopes) 1)) n)))
+        dk (and pk (not param) (#{:obj :fn} (:kind pk)) (#{:obj :fn} kind) (not= (:kind pk) kind) (not (:param pk)))
         _ (when dk (err! (str "'" n "' redeclared as different kind of symbol")))
         _ (when (and prev (#{:obj :fn} (:kind prev)) (not= (tstr (:t prev)) (tstr t)))
             ;; cc gives every declaration of a redeclared identifier one type
@@ -4273,10 +4279,15 @@
             ;; item 373 (decision 86, gcc 15.2's answers data/885u k33, line 2, and k34, line 1): an object with no linkage the
             ;; same C block declares already as one (block-entry: a `let` after a statement too), not both initialized (that
             ;; is the redefinition above), neither extern nor thread-local, of a compatible type (else "conflicting types"):
-            ;; c-decl.cc's "redeclaration of 'a' with no linkage"
+            ;; c-decl.cc's "redeclaration of 'a' with no linkage"; item 379 (decision 86, gcc 15.2's answer data/885v k60, line
+            ;; 2): so too after a block's extern of an object the file defines before it (a tentative definition too: `int a;`,
+            ;; then `extern int a; int a;` in a function), which duplicate_decls merges with the definition, no extern then; the
+            ;; base's reading is kept after another extern and for a static object (the VM's probes 885w)
             _ (when-not (or (file-scope?) (:extern m) (:thread_local m) (= :fn (:k (unq t))))
                 (let [be (block-entry n)]
-                  (when (and be (= :obj (:kind be)) (not (:param be)) (not (:extern (:m be))) (not (:thread_local (:m be)))
+                  (when (and be (= :obj (:kind be)) (not (:param be)) (not (:thread_local (:m be)))
+                             (or (not (:extern (:m be)))
+                                 (and (not (:static m)) (some-> ^HashSet (cx :obj-defined) (.contains n))))
                              (not redef?) (compatible? (:t be) t))
                     (err! (str "redeclaration of '" n "' with no linkage")))))
             _ (when (and (not has-init) defines (:thread_local m) (= :array (:k (unq t))) (nil? (:n (unq t))) (not (:vla (unq t))))

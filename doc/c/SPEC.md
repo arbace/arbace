@@ -490,13 +490,30 @@ at file scope after a block's extern declaration of the name (k38: that entry is
   kind of symbol" (diagnose_mismatched_decls's different TREE_CODEs), where ci said "conflicting types for 'x'".
 - Item 376 (k36, `int f (enum { SK = 1 } k, int SK);`): a prototype's parameter named as an enumerator its list declares
   before it is refused as a definition's is (k22).
-Built on these and not yet answered (the VM's probes 885v chk/): refused now, `int a = 1; int a;`, `int a; int a = 1;`, two
+These are gcc's answers now (data/885v chk/, each error's line): refused, `int a = 1; int a;`, `int a; int a = 1;`, two
 `static int a;` and `static int a; int a;` in a block (k46 to k49, "with no linkage"), `int x; int x (void);` in a block and
-`int x (void); int x;` at file scope (k51, k52, "different kind"), an enumerator of another tag after a statement (k56), and a
-typedef then an enumerator or an object of its name, used after (k57, k58, the reader's); the base's reading kept: `int a;
-double a;` ("conflicting types", k50), an object then a function after a statement (k53, ok), a block's `extern int x (void);`
-against a file-scope object (k54, "conflicting types"), a tagged enumeration defined again after a statement (k55, ok), a
-nested prototype's enumerator (k59, ok) and `extern int a; int a;` in a block (k60, ok).
+`int x (void); int x;` at file scope (k51, k52, "different kind"), an enumerator of another tag after a statement (k56), a
+typedef then an enumerator or an object of its name, used after (k57, k58), and `int a; double a;` ("conflicting types",
+k50); ok, a tagged enumeration defined again after a statement (k55) and a nested prototype's enumerator (k59). ci's answer
+is gcc's on each.
+
+**Item 379 and k54** (decision 86; asm-names' rows, gcc 15.2's answers data/885v chk/, line 2 each; ci took k53 and k60 and
+said "conflicting types for 'x'" on k54 at e3d1d2ee9):
+- k53 (`int x; g (); int x (void);` in a block): an object and a function of one name in the same C block, after a statement
+  too (block-entry), are "'x' redeclared as different kind of symbol", as item 375's in one scope.
+- k54 (`int x;`, then `extern int x (void);` in a function): a block's extern against the file scope's declaration of the
+  other kind is the same error.
+- k60 (`int a;`, then `extern int a; int a;` in a function): an object with no linkage after a block's extern of an object the
+  file defines before it (a tentative definition too) is "redeclaration of 'a' with no linkage": duplicate_decls merges the
+  extern with the definition, so the object follows no extern declaration (c-decl.cc's "declaration of 'a' with no linkage
+  follows extern declaration" is for an extern the file does not define).
+Built on these and not yet answered (the VM's probes 885w chk/): refused now, a block's `extern int x;` against a file-scope
+function (k62, "different kind"; "conflicting types" before), `extern int a; int a;` in a block after a file-scope `static
+int a;` (k66, "with no linkage"), a function, a statement, then an object of its name in a block (k67) and an object, a
+statement, then an `extern int x (void);` (k69, "different kind"; ok before); the base's reading kept (ok): a block's `int x
+(void);` with no extern against the file's object (k61), `extern int a; int a;` in a block with no file-scope declaration
+(k63) or after a file-scope `extern int a;` (k65), `extern int a; static int a;` in a block (k64), and an object and an inner
+block's function (k68).
 
 ### 5.5 Enumerated types
 
