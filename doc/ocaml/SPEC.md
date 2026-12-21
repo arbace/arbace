@@ -1545,9 +1545,11 @@ a compiler error on a file `ocamlc` compiled is a failure unless classed in `tes
 `:no-dump`, a failure the summary counts ("planned with no dump") and `--record` refuses, where the rows were the dumps found and a
 read that died left its files out of the totals (after-tag 214). A `--list` that names no file plans nothing, and the level fails
 (the review of 871, F7; `bin/repr-ocaml` runs no corpus whose `--only-list` part is empty, so an empty plan is a corpus whose
-files are absent). Rule 1 holds by the dump's reader: an empty dump is refused (EOF),
-so two empty dumps never compare equal; the source itself is never "no reading". A known row names the class it expects
-(`:diff`, `:not-printed`, ...) with its difference, and a failure of another class fails (rule 3, held before).
+files are absent). Rule 1 holds by the dump's reader: an empty dump is refused (EOF), so two empty dumps never compare
+equal, and the refused file is `:unreadable` alone, a failure `--record` refuses, the judge going on to its summary (the
+review of 871, F9: it crashed whole, with no summary and no id for the rotation); the source itself is never "no reading".
+A known row names the class it expects (`:diff`, `:not-printed`, ...) with its difference, and a failure of another class
+fails (rule 3, held before).
 
 ### 14.2 What comes after (the plan, survey §11)
 

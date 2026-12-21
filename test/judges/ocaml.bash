@@ -15,6 +15,10 @@ judge "control: the two files' dumps equal pass the tree level" "$([ "$(cmp_rc -
 # rule 1: two empty dumps (the read and the reread each died as it wrote)
 mkdir -p "$d/e/orig" "$d/e/cand"; : > "$d/e/orig/a.ml.ae"; : > "$d/e/cand/a.ml.ae"
 judge "rule 1: two empty dumps are no equal pair (the dump's reader refuses an empty text)" "$([ "$(cmp_rc --orig "$d/e/orig" --cand "$d/e/cand")" != 0 ]; echo $?)"
+# rule 1, the judge goes on (the review of 871, F9): a.ml's dump of the original empty (the read died as it wrote it) is
+# a.ml's :unreadable alone; b.ml is judged and the summary printed
+mkdir -p "$d/u/orig"; : > "$d/u/orig/a.ml.ae"; cp "$d/orig/b.ml.ae" "$d/u/orig/"
+judge "rule 1: an empty dump is that file's :unreadable, and the judge prints its summary" "$([ "$(cmp_rc --orig "$d/u/orig" --cand "$d/cand" --list "$d/list")" = 1 ] && grep -q '^DIFF a.ml {:class :unreadable' "$d/out" && grep -q '^compare: 2 files: 1 equal' "$d/out"; echo $?)"
 # rule 2: the read died before b.ml's dump (the native read's failure is not fatal: bin/repr-ocaml's rt_one), the reread likewise
 mkdir -p "$d/r2/orig" "$d/r2/cand"; cp "$d/orig/a.ml.ae" "$d/r2/orig/"; cp "$d/orig/a.ml.ae" "$d/r2/cand/"
 judge "rule 2, the tree level: a planned file with no dump fails" "$([ "$(cmp_rc --orig "$d/r2/orig" --cand "$d/r2/cand" --list "$d/list")" = 1 ]; echo $?)"
