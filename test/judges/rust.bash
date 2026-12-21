@@ -68,4 +68,12 @@ tree_known() { echo "{\"F.rs\" $1}" > "$d/known.edn"
   ae -m arbace.repr.rust compare --corpus "$d/corpus.edn" --orig "$d/none" --cand "$d/none" --known "$d/known.edn" > "$d/out" 2>&1; echo $?; }
 judge "rule 3, the tree level: a row listed by its reason alone does not hide :no-original" "$([ "$(tree_known '"r"')" = 1 ]; echo $?)"
 judge "control: a row known as :no-original passes" "$([ "$(tree_known '{:status :no-original :reason "r"}')" = 0 ]; echo $?)"
+# F4 (queue 871's round 3; decision (a)'s addition, the user 2026-12-21): a known row may name the result's :detail (a regular
+# expression; the tree, text, interface and behaviour levels share known-as?), and every "known" line prints the result's
+# detail. Program a's build now fails with error[E0425]: known by an older error's detail, it is no longer excused
+judge "F4, the behaviour level: a row known as :build-fail with another error's :detail does not hide this build failure" \
+  "$([ "$(run_known '{:status :build-fail :reason "r" :detail "E0599"}')" = 1 ] && grep -q '^KNOWN WITH :detail "E0599" -- NOW "error\[E0425\]" lines a' "$d/out"; echo $?)"
+judge "F4: the known line prints the result's detail (a row known by its status alone)" \
+  "$([ "$(run_known '{:status :build-fail :reason "r"}')" = 0 ] && grep -q '^known lines a build-fail "error\[E0425\]"' "$d/out"; echo $?)"
+judge "control: a row whose :detail the build failure matches passes" "$([ "$(run_known '{:status :build-fail :reason "r" :detail #"E0425"}')" = 0 ]; echo $?)"
 judges_end
