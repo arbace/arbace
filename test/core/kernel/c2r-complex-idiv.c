@@ -3,7 +3,8 @@
    divisor's, when |c| < |d| ratio = c/d, div = c*ratio + d, re = (a*ratio + b)/div, im = (b*ratio - a)/div, else ratio =
    d/c, div = d*ratio + c, re = (b*ratio + a)/div, im = (b - a*ratio)/div; each intermediate computed in 64 bits and wrapped
    to the part type, the division in its signedness. Signed and unsigned parts, narrow ones wrapping, both branches, and a
-   compound assignment. */
+   compound assignment. Queue 886: the part type of two narrow complex operands their own (gcc's c_common_type, no
+   promotion), so the uchar and short lines are gcc 15.2's (0 0 and 395 0, data/864p2). */
 #include <stdio.h>
 
 static _Complex int cdiv(_Complex int x, _Complex int y) { return x / y; }
@@ -39,5 +40,9 @@ int main(void) {
   _Complex short s = -30000 + 29999i, t = 7 - 7i;
   s /= t;
   printf("short %d %d\n", __real__ s, __imag__ s);
+  _Complex signed char sa = 100 + 100i, sb = 1 + 1i;
+  printf("schar %d %d\n", __real__ (sa / sb), __imag__ (sa / sb));
+  _Complex unsigned short ua = 65535 + 1i, ub = 2 + 3i;
+  printf("ushort %d %d\n", __real__ (ua / ub), __imag__ (ua / ub));
   return 0;
 }
