@@ -51,6 +51,25 @@ rt_work "$scratch/rt-known" "$(printf 'shell.c\tok\tequal\tequal\t-')"
 judge "control (corpora): both files known as :objects-layout at level 3" "$([ "$(rt "$scratch/rt-known")" = 0 ]; echo $?)"
 rt_work "$scratch/rt-crash" "$(printf 'shell.c\tcrash\t-\t-\tStackOverflowError')"
 judge "rule 3 (corpora): shell.c, known as :objects-layout, crashing in the read fails" "$([ "$(rt "$scratch/rt-crash")" = 1 ]; echo $?)"
+# decision (e) (the user, 2026-12-21): a class's levels are the known file's, each class's :levels (rtcheck's table before);
+# the judge run on a scratch copy of the known file (rtcheck/known-file redefined), the checkout's never written
+rtk() { # WORK KNOWN-EDIT: rtcheck/judge WORK "sqlite" with the known file a copy of the checkout's, its :classes edited by the
+  # expression KNOWN-EDIT of `c` (the classes)
+  local k=$1.known.edn
+  (cd "$here" && ae -e "(spit \"$k\" (pr-str (update (read-string (slurp \"test/repr/c/roundtrip-known.edn\")) :classes (fn [c] $2))))
+    (require 'arbace.repr.c.rtcheck)
+    (with-redefs [arbace.repr.c.rtcheck/known-file \"$k\"] (println \"judge\" (arbace.repr.c.rtcheck/judge \"$1\" \"sqlite\")))") > "$1.out" 2>&1
+  sed -n 's/^judge //p' "$1.out" | tail -1
+}
+cp -r "$scratch/rt-crash" "$scratch/rt-e1"; cp -r "$scratch/rt-known" "$scratch/rt-e2"; cp -r "$scratch/rt-known" "$scratch/rt-e3"
+judge "(e): the known file's :levels decide: shell.c's class there naming :read too, its crash known" "$([ "$(rtk "$scratch/rt-e1" '(assoc-in c [:objects-layout :levels] [:read :l3])')" = 0 ]; echo $?)"
+judge "(e): a class of no :levels accounts for none: shell.c and sqlite3.c, their objects differing, fail" "$([ "$(rtk "$scratch/rt-e2" '(update c :objects-layout dissoc :levels)')" = 1 ]; echo $?)"
+judge "(e): a class in the form before (its text alone, no :levels) accounts for none" "$([ "$(rtk "$scratch/rt-e3" '(update c :objects-layout :what)')" = 1 ]; echo $?)"
+# record keeps the :levels it does not write: --record's writer (rtcheck/record) over the judged work, into a scratch copy
+cp "$here/test/repr/c/roundtrip-known.edn" "$scratch/rec-known.edn"
+rec=$(cd "$here" && ae -e "(require 'arbace.repr.c.rtcheck) (arbace.repr.c.rtcheck/record \"$scratch/rt-known\" [\"sqlite\"] \"$scratch/rec-known.edn\")
+  (println \"kept\" (= (:classes (read-string (slurp \"test/repr/c/roundtrip-known.edn\"))) (:classes (read-string (slurp \"$scratch/rec-known.edn\"))))))" 2>&1 | sed -n 's/^kept //p' | tail -1)
+judge "(e): record keeps each class's :levels (a scratch copy recorded)" "$([ "$rec" = true ] && grep -q ':objects-layout {:levels \[:l3\]' "$scratch/rec-known.edn"; echo $?)"
 # rule 2 (corpora, levels 3-4: the oracle tier's gcc jobs, xargs' parts): corpus mir (no known entry), two files read, gcc3.list
 # planning both; the job of new/b.c died before its obj line
 rtm() { # WORK OBJ-ROWS: rtcheck/judge WORK "mir"

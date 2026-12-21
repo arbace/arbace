@@ -842,7 +842,12 @@ PY2's (the survey's "As built: PY2"):
 - **The round trip's judge, queue 871** (after-tag 212 to 215; *recommended, for the user*): a known entry names the
   level it expects, through its class (`:rejected` the read's rejection, `:code-lines` and `:own-code-lines` level 3,
   `:charset` the convert step) or, for any other class, its own `:level` (the record's writer adds it); a failure at
-  another level fails, where the bare class met any level with no message (ast, code, text, marshal). The rows are
+  another level fails, where the bare class met any level with no message (ast, code, text, marshal). Decision (e), 871's
+  round 3: a class's level is the known file's, each class's `:levels` in `:classes` (roundtrip-known.edn,
+  roundtrip-own-known.edn and full-known.edn; python.ae's `class-levels` table before), over the writer's rule class of
+  its name (`rule-classes`, which carries the same `:levels` and is written with the first file it classes); a class of
+  no `:levels` accounts for none, its files failing, and `--record` keeps the `:levels` it does not write (planted:
+  test/judges/python.bash). The rows are
   held to the plan: `compare --list`, the corpus's list less the files the native reader refuses, and a planned file
   with no row of the original's dump is `:no-row`, a failure (a reader that died mid-list left its files out of the
   totals); a list that names no file plans nothing, and the run fails (the review of 871, F7). An empty dump is refused

@@ -44,4 +44,17 @@ rows "$d/ob-code" "a.py ok A1 C1 - S1" "b.py ok A2 C9 - S2"
 rows "$d/ob-ast" "a.py ok A1 C1 - S1" "b.py ok A9 C2 - S2"
 judge "control: b.py known as :own-code-lines and different at level 3 passes" "$([ "$(cmp_rc "$d/orig" "$d/cand" "$d/oa" "$d/ob-code")" = 0 ]; echo $?)"
 judge "rule 3: b.py known as :own-code-lines (level 3) and different at level 2 fails" "$([ "$(cmp_rc "$d/orig" "$d/cand" "$d/oa" "$d/ob-ast")" = 1 ]; echo $?)"
+# decision (e) (the user, 2026-12-21): a class's level is the known file's, each class's :levels (python.ae's class-levels
+# table before); the known file's class stands over the writer's rule class of its name
+knownc() { echo "{:classes {$1} :roundtrip {:samples {$2}}}" > "$d/known.edn"; }
+knownc ':own-code-lines {:levels [:ast] :what "x"}' '"b.py" {:class :own-code-lines}'
+judge "(e): the known file's :levels decide: b.py's class there naming level 2, different at level 2, passes" "$([ "$(cmp_rc "$d/orig" "$d/cand" "$d/oa" "$d/ob-ast")" = 0 ]; echo $?)"
+knownc ':own-code-lines {:what "x"}' '"b.py" {:class :own-code-lines}'
+judge "(e): a class of no :levels accounts for none: b.py, different at level 3, fails" "$([ "$(cmp_rc "$d/orig" "$d/cand" "$d/oa" "$d/ob-code")" = 1 ]; echo $?)"
+# record keeps the :levels it does not write: compare --record into a scratch known file, its classes' :levels kept (the
+# rule class's, given by hand, and a class of the file's own)
+knownc ':own-code-lines {:levels [:code] :what "kept"} :hand {:levels [:ast :code] :what "a class of the file'"'"'s own"}' '"b.py" {:class :own-code-lines}'
+rc=$(cmp_rc "$d/orig" "$d/cand" "$d/oa" "$d/ob-code" --record)
+kept=$(ae -e "(prn (into (sorted-map) (for [[c v] (:classes (read-string (slurp \"$d/known.edn\")))] [c (:levels v)])))" 2>&1 | tail -1)
+judge "(e): record keeps each class's :levels (a scratch known file recorded: $rc $kept)" "$([ "$rc" = 0 ] && [ "$kept" = '{:hand [:ast :code], :own-code-lines [:code]}' ]; echo $?)"
 judges_end

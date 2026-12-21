@@ -6862,14 +6862,17 @@ Queue 871's step 5 (after-tag items 212 to 215) holds every crop's round-trip ju
 - **Rule 3** (a known row names the status it expects):
   - An expected C23 failure's reason names its judge, the leading number of its reason (`"1: musl ..."`). The file is expected
     only at that judge, and any other fails.
-  - A known file of the corpora's round trip is known only when every level it fails is one its class accounts for
-    (`rtcheck/class-levels`). A class the table does not name accounts for none.
+  - A known file of the corpora's round trip is known only when every level it fails is one its class accounts for: since
+    871's round 3 (decision (e)) the class's `:levels` in test/repr/c/roundtrip-known.edn, each class `{:levels [...] :what
+    TEXT}` (`rtcheck/class-levels` reads them; a table in rtcheck before). A class of no `:levels`, or one in the form
+    before (its text alone), accounts for none; `--record` keeps the `:levels` it does not write; bin/reap's C reader takes
+    a class's `:what` as its text.
   - No record changes form.
 
 **Proposed (DECISIONs for the user; built as recommended):**
 - **871-C1:** C23's plan is the directory's `*.c` (corpus c23's `:select`), not forms.tsv's rows.
 - **871-C2:** an expected failure's judge is its reason's leading number.
-- **871-C3:** the classes' levels, in `rtcheck/class-levels`:
+- **871-C3:** the classes' levels, each class's `:levels` in the known file (in `rtcheck/class-levels` until 871's round 3):
   - `:objects`, `:objects-layout`, `:objects-macro-body`: level 3;
   - `:run-address`: level 4;
   - `:eval-limits` and `:converter-gap`: the read, the acceptance and levels 1-2;
