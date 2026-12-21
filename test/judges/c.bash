@@ -1,7 +1,8 @@
 #!/bin/bash
 # repr/c's round-trip judges held to queue 871's rules (test/judges/lib.bash): C23's conformance judges (arbace.repr.c.c23check,
 # the essential c-c23 step's, and test/c/c23records.ae, its records mode) and the corpora's round trip (arbace.repr.c.rtcheck,
-# c-roundtrip's). JUDGES_BASE=REV: the cases against REV's files.
+# c-roundtrip's, and its driver bin/lib/repr-c/roundtrip, read for where it writes run.tsv). JUDGES_BASE=REV: the cases
+# against REV's files.
 here=$(cd "$(dirname "$0")/../.." && pwd)
 . "$here/test/judges/lib.bash"
 judges_overlay arbace/repr/c/c23check.ae test/c/c23records.ae arbace/repr/c/rtcheck.ae
@@ -62,4 +63,20 @@ rtm() { # WORK OBJ-ROWS: rtcheck/judge WORK "mir"
 }
 judge "control (corpora): both files' objects equal" "$([ "$(rtm "$scratch/mir-both" 'new/a.c\t0\t0\tequal\nnew/b.c\t0\t0\tequal\n')" = 0 ]; echo $?)"
 judge "rule 2 (corpora): new/b.c planned at level 3 without its obj line fails" "$([ "$(rtm "$scratch/mir-died" 'new/a.c\t0\t0\tequal\n')" = 1 ]; echo $?)"
+# rule 2 (corpora, level 4; the review of 871, F7): benchmarksgame, a :run corpus, both files' objects equal; level 4's
+# run.tsv as the driver left it: both rows, none (every run job died: written, empty), or none written (level 4 not run)
+rtb() { # WORK RUN-ROWS|-: rtcheck/judge WORK "benchmarksgame"; RUN-ROWS - writes no run.tsv
+  mkdir -p "$1/benchmarksgame"
+  printf 'x1.c\tok\tequal\tequal\t-\nx2.c\tok\tequal\tequal\t-\n' > "$1/benchmarksgame/forms.tsv"
+  printf 'x1.c\tc11\t\t/x\tx1.c\nx2.c\tc11\t\t/x\tx2.c\n' > "$1/benchmarksgame/gcc3.list"
+  printf 'x1.c\t0\t0\tequal\nx2.c\t0\t0\tequal\n' > "$1/benchmarksgame/obj.tsv"
+  [ "$2" = - ] || printf "$2" > "$1/benchmarksgame/run.tsv"
+  (cd "$here" && ae -e "(require 'arbace.repr.c.rtcheck) (println \"judge\" (arbace.repr.c.rtcheck/judge \"$1\" \"benchmarksgame\"))") > "$1.out" 2>&1
+  sed -n 's/^judge //p' "$1.out" | tail -1
+}
+judge "control (corpora): level 4, both files' runs the same" "$([ "$(rtb "$scratch/bg-both" 'x1.c\t0\t0\tsame\nx2.c\t0\t0\tsame\n')" = 0 ]; echo $?)"
+judge "control (corpora): level 4 not run (no run.tsv) leaves it unjudged" "$([ "$(rtb "$scratch/bg-norun" -)" = 0 ]; echo $?)"
+judge "rule 2 (corpora): every level-4 job died (run.tsv written, empty) fails" "$([ "$(rtb "$scratch/bg-none" '')" = 1 ]; echo $?)"
+roundtrip=$(base_file bin/lib/repr-c/roundtrip)
+judge "rule 2 (corpora): the driver writes run.tsv only when level 4 runs" "$(grep -q '^  if \[ "$isrun" = 1 \]; then cat "$d"/run.part.\* .* > "$d/run.tsv"; else rm -f "$d/run.tsv"; fi$' "$roundtrip"; echo $?)"
 judges_end

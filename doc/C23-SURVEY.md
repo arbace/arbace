@@ -6856,6 +6856,9 @@ Queue 871's step 5 (after-tag items 212 to 215) holds every crop's round-trip ju
     0 files and passed.
   - The corpora's levels 3 and 4 (the oracle tier's xargs jobs) hold their rows to gcc3.list. A planned file without its row is
     `no-line`, a failing level no class accounts for.
+  - The fix round (the review's F7): the driver writes `run.tsv` only when level 4 runs (a `:run` corpus, not `--no-run`), so
+    an empty one is every run job dead (each file compiled on both sides `no-line`), and no `run.tsv` is level 4 not run.
+    Before, an empty `run.tsv` read as level 4 not run.
 - **Rule 3** (a known row names the status it expects):
   - An expected C23 failure's reason names its judge, the leading number of its reason (`"1: musl ..."`). The file is expected
     only at that judge, and any other fails.
