@@ -1172,12 +1172,14 @@ clean_record() {
     st=$(cat "$logs/$n.status"); ex=
     case $st in 0) s=:pass ;; skip) s=:skip ;; none) s=:not-needed ;; night) s=:night ;; covered) s=:covered ;; notrun*) s=:not-run ;; *) s=:fail ex=" :exit $st" ;; esac
     [ "$s" = :not-needed ] && continue
-    a=:none
+    a=:none af=
     if [ -f "$logs/$n.audit-status" ]; then
       case $(cat "$logs/$n.audit-status") in ok) a=:ok ;; step-failed) a=:step-failed ;; *) a="\"$(cat "$logs/$n.audit-status")\"" ;; esac
+      # GATE_AUDIT_FINDINGS=1 (the user, 2026-12-21): a passed step's undeclared reads alone, a recorded finding (gate.clean's passed?)
+      [ "$s" = :pass ] && audit_finding "$(cat "$logs/$n.audit-status")" && af=" :audit-finding true"
     fi
     # GT7's fix round: a stalled reducer (its watchdog killed the step)
-    [ -f "$logs/$n.reduce.stalled" ] && a="\"reducer stalled: $(head -1 "$logs/$n.reduce.stalled" | tr -d '"')\""
+    [ -f "$logs/$n.reduce.stalled" ] && a="\"reducer stalled: $(head -1 "$logs/$n.reduce.stalled" | tr -d '"')\"" af=
     k=${key[$n]:-}; [ "$k" = - ] && k=
     prog=
     if [ -f "$logs/$n.cpu.tsv" ]; then
@@ -1194,7 +1196,7 @@ clean_record() {
     printf '{:step "%s" :kind :%s :status %s%s :key "%s" :wall-s %s :cpu-s %s :maxrss-kib %s :tree-peak-kib %s :wait-s %s :inner-wait-s %s :audit %s%s%s%s}' \
       "$n" "${kind[$n]:-pre}" "$s" "$ex" "$k" "$(mem_of "$n" wall-s)" "$(mem_of "$n" cpu-s)" "$(mem_of "$n" maxrss-kib)" "$(mem_of "$n" tree-peak-kib)" \
       "$(mem_of "$n" wait-s)" "$(mem_of "$n" inner-wait-s)" "$a" \
-      "$( [ -f "$logs/$n.audit-aborts" ] && echo " :audit-aborts $(cat "$logs/$n.audit-aborts")")" "$prog" "$lm"
+      "$( [ -f "$logs/$n.audit-aborts" ] && echo " :audit-aborts $(cat "$logs/$n.audit-aborts")")$af" "$prog" "$lm"
   done
   printf ']}\n'
 }
@@ -1500,11 +1502,16 @@ echo "   ok  plan ($(secs "$t0"); store $store; .tmp/gate/plan.log)"
 # GTS53 (a): stage 0's own build, traced above (the clean run), against its declarations (the plan's files)
 if [ -n "$audit_all" ]; then
   audit_compare stage0 0
-  if [ "$(cat "$logs/stage0.audit-status")" != ok ]; then
+  if [ "$(cat "$logs/stage0.audit-status")" = ok ]; then
+    echo "   ok  stage0's audit"
+  elif audit_finding "$(cat "$logs/stage0.audit-status")"; then
+    # GATE_AUDIT_FINDINGS=1 (the user, 2026-12-21): undeclared reads alone a recorded finding, not a failure
+    grep -A8 '^UNDECLARED' "$logs/stage0.audit" | sed 's/^/     /'
+    echo "   ok  stage0's audit: FINDING $(cat "$logs/stage0.audit-status") ($logs/stage0.audit): recorded, not a failure (GATE_AUDIT_FINDINGS=1)"
+  else
     grep -A8 '^UNDECLARED' "$logs/stage0.audit" | sed 's/^/     /'
     echo "== gate FAILED: stage0's audit is $(cat "$logs/stage0.audit-status") ($logs/stage0.audit)"; exit 1
   fi
-  echo "   ok  stage0's audit"
 fi
 sed -n '1p' "$logs/plan.log" | sed 's/^/     /'
 [ -n "${GATE_CLEAN_ONLY:-}" ] && only_apply builds

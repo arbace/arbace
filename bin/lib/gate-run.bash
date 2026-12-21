@@ -18,7 +18,10 @@
 #   audit_reducer DIR, audit_reduce FIFO, audit_compare NAME STATUS
 #                        the audit's reducer and comparison; with audit_all set (bin/gate --clean, GT7)
 #                        every step's own run is traced (step's audit_step) and compared: an undeclared
-#                        read fails it (NAME.audit, NAME.audit-status) and its pass is not recorded; a
+#                        read fails it (NAME.audit, NAME.audit-status) and its pass is not recorded; with
+#                        GATE_AUDIT_FINDINGS=1 (the user, 2026-12-21, GG5's final run) undeclared reads alone are a
+#                        recorded finding, not a failure (audit_finding): the step's pass stands in the run and its
+#                        record (:audit-finding true beside the audit's line), never in the store; a
 #                        pass of the clean run (GATE_CLEAN_INNER) is marked :clean; GATE_CPU_LOG: each
 #                        limited program's CPU time in NAME.cpu.tsv (ARBACE_CPU_LOG, bin/lib/limit.bash)
 #
@@ -582,7 +585,9 @@ report() {  # report NAME: a step's outcome, times, memory and summary lines
     case $(cat "$logs/$n.audit-status") in
       ok) au=", audit ok" ;;
       step-failed) au=", not audited (the step failed)" ;;
-      *) au=", AUDIT $(cat "$logs/$n.audit-status") ($logs/$n.audit)"; status=1 ;;
+      *) if [ "$st" = 0 ] && audit_finding "$(cat "$logs/$n.audit-status")" && [ ! -f "$logs/$n.reduce.stalled" ]; then
+           au=", AUDIT FINDING $(cat "$logs/$n.audit-status") ($logs/$n.audit): recorded, not a failure (GATE_AUDIT_FINDINGS=1)"
+         else au=", AUDIT $(cat "$logs/$n.audit-status") ($logs/$n.audit)"; status=1; fi ;;
     esac
   fi
   local ns=
@@ -1136,6 +1141,13 @@ audit_reducer() {
 audit_reduce() {  # audit_reduce FIFO
   if [ ${#red[@]} -gt 0 ]; then "${red[@]}" ${GATE_AUDIT_SIGNALS:+-signals "$1.signals"} "$1"
   else awk -v root="$root" -v dbg="${GATE_AUDIT_SIGNALS:+$1.signals}" -f "$root/test/gate/audit.awk" "$1"; fi
+}
+# audit_finding AUDIT-STATUS: with GATE_AUDIT_FINDINGS=1 (the user, 2026-12-21: undeclared reads a recorded finding, not a
+# failure, in GG5's final run), true when the audit's status names undeclared reads alone (in the checkout or outside it): a
+# checked-in file written, a :never-loads namespace loaded, a stalled reducer or the audit's own error stay failures
+audit_finding() {
+  [ "${GATE_AUDIT_FINDINGS:-}" = 1 ] || return 1
+  [[ $1 =~ ^[0-9]+\ undeclared(,\ [0-9]+\ outside\ trees\ undeclared)?$ ]]
 }
 # audit_compare NAME STATUS (GT7: a step run under the audit, audit_all): its reads against its declared
 # inputs (gate.audit, the plan's files.sha256 in $logs); NAME.audit the report, NAME.audit-status ok,
