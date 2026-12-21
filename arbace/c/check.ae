@@ -449,10 +449,27 @@
 ;; ---------------------------------------------------------------------------------------------
 ;; Scopes
 
-(defn- push-scope! [] (.add ^ArrayList (cx :scopes) {:ord (HashMap.) :tags (HashMap.)}))
+(defn- push-scope!
+  ([] (.add ^ArrayList (cx :scopes) {:ord (HashMap.) :tags (HashMap.)}))
+  ;; item 367: cont, a scope that continues its block (a `let` its block's later declarations open, :cont), for block-entry
+  ([cont] (.add ^ArrayList (cx :scopes) (if cont {:ord (HashMap.) :tags (HashMap.) :cont true} {:ord (HashMap.) :tags (HashMap.)}))))
 (defn- pop-scope! [] (let [^ArrayList s (cx :scopes)] (.remove s (dec (.size s)))))
 (defn- top-scope [] (let [^ArrayList s (cx :scopes)] (.get s (dec (.size s)))))
 (defn- file-scope? [] (<= (.size ^ArrayList (cx :scopes)) 2)) ; the builtins' scope, then the file's
+
+(defn- block-entry
+  "Item 367: the entry the name n has in the C block of the top scope, nearest first: the top scope, and below it, while a scope
+  continues its block (:cont, a `let` that is an item of a block: the converter opens one for the declarations after a
+  statement, and a definition's body's first one continues the scope of its parameters and their list's enumerators, item
+  360), the scope it continues; nil when the block has none."
+  [^String n]
+  (let [^ArrayList sc (cx :scopes)]
+    (loop [i (dec (.size sc))]
+      (when (>= i 0)
+        (let [s (.get sc i) e (.get ^HashMap (:ord s) n)]
+          (cond e e
+                (:cont s) (recur (dec i))
+                :else nil))))))
 
 (defmacro ^:private with-scope [& body]
   `(do (push-scope!) (try ~@body (finally (pop-scope!)))))
@@ -3708,6 +3725,8 @@
       (str "'" w "' cannot " (if (:c/typedef m) "be defined via 'typedef'" "be used here"))
       "two or more data types in declaration specifiers")))
 
+(declare auto-type?)
+
 (defn- declare-object!
   "A declared object or function: entered in its scope, its d annotation written."
   [^String n t m kind init param]
@@ -3717,6 +3736,13 @@
         fn? (= :fn (:k (unq t)))
         lk (linkage-of n m fn? param)
         prev (.get ^HashMap (:ord (top-scope)) n)
+        ;; item 367 (decision 86, gcc 15.2's answers data/885s k9 and k9b): an object a block declares where the block has the
+        ;; name as an enumerator, its own or its definition's parameter list's (item 360), is refused as c-decl.cc's
+        ;; diagnose_mismatched_decls refuses it; the other orders and kinds (an enumerator after an object, a typedef, a
+        ;; function, file scope, a parameter) as before, gcc's answers owed (data/885t chk/); C23's `auto` has its own error
+        _ (when (and (= :obj kind) (not param) (not (file-scope?)) (not (auto-type? m))
+                     (= :enumconst (:kind (block-entry n))))
+            (err! (str "'" n "' redeclared as different kind of symbol")))
         _ (when (and prev (#{:obj :fn} (:kind prev)) (not= (tstr (:t prev)) (tstr t)))
             ;; cc gives every declaration of a redeclared identifier one type
             (feat! :cc-redeclared)
@@ -4413,6 +4439,11 @@
             (or (not lbl) (contains? #{"deprecated" "fallthrough"} n)) (ignored! n)
             (contains? #{"nodiscard" "noreturn" "_Noreturn"} n) (err! (str "'" n "' attribute can only be applied to declarations other than labels"))))))))
 
+(def ^:dynamic *block-item*
+  "Item 367: the statement form check-block-items checks as an item of its block (a `let` there continues the block's scope,
+  :cont), nil outside one."
+  nil)
+
 (defn- check-block-items
   "A statement list; the result of its last expression statement (a statement expression's value). A declaration of a
   variably modified identifier among the items opens its scope (*vm-scope*) over the items after it."
@@ -4423,7 +4454,7 @@
       (when (and (seq? s) (= 'c/attr-decl (first s))) (at-line s (attr-decl-check! s nxt :block)))
       (stmt-attrs! s)
       (let [v (volatile! false)]
-        (binding [*vm-scope* @scope *decl-vm* v]
+        (binding [*vm-scope* @scope *decl-vm* v *block-item* s]
           (reset! last-r (check-stmt s)))
         (when (and @v (decl-form? s)) (vswap! scope conj (Object.)))))
     @last-r))
@@ -4442,10 +4473,14 @@
           let (let [[bv & body] args]
                 ;; CS194 (a): the block a selection statement's declaration made (the converter's :c/sel-decl)
                 (when (:c/sel-decl (meta s)) (pedwarn-c2y! "ISO C does not support if declarations before C2Y"))
-                (with-scope (let [v (volatile! false)]
-                              (binding [*decl-vm* v] (let-bindings bv))
-                              (binding [*vm-scope* (if @v (conj *vm-scope* (Object.)) *vm-scope*)]
-                                (check-block-items body)))))
+                ;; item 367: a let that is an item of a block continues the block's scope (:cont, block-entry), not a selection
+                ;; statement's own
+                (push-scope! (and (identical? *block-item* s) (not (:c/sel-decl (meta s)))))
+                (try (let [v (volatile! false)]
+                       (binding [*decl-vm* v] (let-bindings bv))
+                       (binding [*vm-scope* (if @v (conj *vm-scope* (Object.)) *vm-scope*)]
+                         (check-block-items body)))
+                     (finally (pop-scope!))))
           when (do (ex (first args)) (with-scope (check-block-items (rest args))) nil)
           if (let [[c a b] args] (ex c) (with-scope (check-stmt a)) (with-scope (check-stmt b)) nil)
           cond (do (loop [xs (seq args)]

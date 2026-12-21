@@ -448,6 +448,16 @@ its scope with the body's block (C11 6.2.1p4): a tag and an enumerator the list 
 too (item 360, gcc 15.2's answer data/357 k4: `enum { PK = 2 } k` in the list, `int pl[PK]` in the body;
 gcc warns that it "will not be visible outside of this definition or declaration", ci emits no
 warnings), and none outside it; a prototype's (a declaration's) list is its own scope, ended with it.
+An object that a block declares where the same block has the name as an enumerator, its own or its
+definition's list's, is an error, gcc's "'SK' redeclared as different kind of symbol" (item 367, gcc
+15.2's answers data/885s k9 and k9b; diagnose_mismatched_decls). The block is the C block, not the
+converter's `let`: a `let` that is an item of a block (the declarations after a statement, a
+definition's body's first one) continues the block's scope (`:cont`, `block-entry`). Built on the
+VM's reading, gcc's answers owed (data/885t chk/): a static, extern or uninitialized object alike
+(k20, k18, k26) and one after a statement (k27) are refused; the other orders and kinds stay as
+before, accepted: an enumerator after an object (k12, k16), a typedef against an enumerator (k13,
+k14, k17), a function declaration (k19, k21), file scope (k15), a parameter after the list's
+enumerator (k22), C23's `auto` (its own error).
 
 ### 5.5 Enumerated types
 

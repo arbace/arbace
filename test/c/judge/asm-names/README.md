@@ -18,6 +18,15 @@ asm goto(...); ... }`. gcc 15.2 compiles it with a warning ("anonymous enum decl
 visible outside of this definition or declaration"; ci emits no warnings) and prints 5 (data/357/answers-amd64.txt, main's,
 2026-12-21 15:50 UTC). ci's checker refused it, "4: 'PK' undeclared", until item 360.
 
+Item 367: an object that a block declares where the same block has the name as an enumerator is an error, gcc's c-decl.cc
+"'SK' redeclared as different kind of symbol" (diagnose_mismatched_decls). k9-param-enum-redeclared.c, `static int f (enum {
+SK = 1 } k) { int SK = 2; ... }` (the definition's parameter list's enumerator, the body's block scope since item 360), and
+k9b-block-enum-redeclared.c, `int main (void) { enum { SK = 1 }; int SK = 2; return SK; }`, are data/885s/chk's, byte for
+byte; main's gcc 15.2 refuses both (data/885s/answers-amd64.txt, 2026-12-21 16:31 UTC, `gcc -std=gnu23 -w -c`, the first
+`error: ` line) and clang 23 too ("redefinition of 'SK' as different kind of symbol"). ci's checker accepted both until item
+367. k27-block-enum-stmt-object.c is the VM's (a statement between the enumerator and the object, the same block: the
+converter's second `let`), gcc's answer owed (`-` in its column; data/885t chk/k27).
+
 `answers.tsv`: each program read and checked at -std=gnu23 -w, ci's answer (`ok`, or `error LINE: MESSAGE`, the checker's first
 error), and gcc 15.2's (`ok`, `error LINE: MESSAGE`, or `error: MESSAGE` where main's command printed the message alone).
 n1-shim.c is data/865f/gcc/n1-shim.c, byte for byte; gcc's answer is main's (2026-12-21 13:30 UTC, x86_64, gcc 15.2.0 at its
@@ -25,7 +34,7 @@ pin):
 
     gcc -std=gnu23 -w -c n1-shim.c -o s.o
 
-Beside n1-shim.c and k4 (above), the other six are the VM's own, data/885p's asm/ (the five of item 340's round and f3); main's gcc 15.2 answered them
+Beside n1-shim.c, k4, k9, k9b and k27 (above), the other six are the VM's own, data/885p's asm/ (the five of item 340's round and f3); main's gcc 15.2 answered them
 (data/885p/answers-amd64.txt, 2026-12-21 14:36 UTC, the same command, the first `error: ` line kept): each error as ci's,
 `nfile`'s "undeclared here (not in a function)", `declared.c` compiles, f3 "label 'missing' used but not defined". clang 23's
 answers are recorded there, never followed (it refuses file-scope-undeclared with "expected ')'"). `c.judge-test/asm-operand-names`
