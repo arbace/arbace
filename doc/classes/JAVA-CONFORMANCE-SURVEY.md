@@ -6348,3 +6348,15 @@ until a build proves this branch.
   `:compiled-native-providers-order` removed from `test/java/divergences.edn`. Under AOT (b2j's route), window3's
   `test/jvm/divergences-aot.edn` holds t10706 and t10323 in a class of the same cause, outside the JVM row's AOT cell (the Java
   essential list); the window that merges this branch reruns aot-b2j's jls corpus alone and removes it.
+
+## As built: the judges census's P4, stdout's varying parts masked (2026-12-21; queue 891 (h), branch `judges-census-1220`)
+
+A run the JDK's two runs did not agree on, plain or with identity hash codes masked, was judged on its status alone
+(JCS80 (a)). Its stdout is now judged by a third digest where the two runs agree under it: stdout with its run's directories,
+its identity hash codes and its varying parts masked (bin/java-check's `mask_vary`: every run of hex digits holding a decimal
+digit, with its points, commas and colons, is `#`; every run of blanks is one space). `--record-ref` writes it
+(`runI.vary`, `runI.vary2`), `java.check/gather` records `:out-vary` and `:det-vary` for a run that disagreed both ways,
+`java.check/plan` writes `vary I DIGEST` (and a control line's ninth column), and `judge` compares it when neither DET nor
+DET-MASKED is 1. A plan without the line judges as before. The mask was chosen from the sources of the 222 such runs at the
+platform's pin (doc/JUDGES-CENSUS.md, "P4 built"); the digests are the oracle tier's next recording. The test:
+test/java/judge-test.bash.

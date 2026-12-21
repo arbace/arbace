@@ -314,6 +314,14 @@ root_cause() { local c; c=$(tr -d '\r' < "$1" | grep '^Caused by: ' | tail -1 | 
 # stdout with identity hash codes masked (JCS17 (b)): an @ and 6 to 8 hex digits, as
 # Object.toString writes them
 mask_hashes() { sed -E 's/@[0-9a-f]{6,8}/@HASH/g'; }
+# stdout with its varying parts masked too (the judges census's P4, doc/JUDGES-CENSUS.md, 2026-12-21): what the JDK's
+# two runs print differently where they disagree even with identity hash codes masked (DET and DET-MASKED 0), as the
+# sources of those 222 runs at the platform's pin print it: numbers (timings, counts, ports, process ids, sizes, a DER
+# length) and printf's padding of them. Every run of hex digits that holds a decimal digit, with its points, commas
+# and colons, becomes #, and every run of blanks one space; applied after mask_hashes. Its digest is recorded by
+# --record-ref (runI.vary, the reference's :out-vary) and judged only where the JDK's two runs agreed under it
+# (:det-vary, the plan's vary line); a change to it is a new recording of the reference (the oracle tier's)
+mask_vary() { LC_ALL=C sed -E -e 's/[0-9a-fA-F]*[0-9][0-9a-fA-F.,:]*/#/g' -e 's/[[:blank:]]+/ /g'; }
 # run_dirs ID: a test's working and temporary directories, the same names on the JDK's side
 # (--record-ref) and Arbace's (JCS19 (b)): WORK/w/ID and WORK/tmp/ID, java.io.tmpdir and TMPDIR the
 # latter, test.classes WORK/classes/ID
@@ -493,6 +501,8 @@ record_runs() {
       sha256sum < "$d/out.m" | cut -c1-64 > "$d/run$i.out$k"
       # identity hash codes masked (JCS17 (b))
       mask_hashes < "$d/out.m" | sha256sum | cut -c1-64 > "$d/run$i.masked$k"
+      # its varying parts masked too (the judges census's P4: mask_vary)
+      mask_hashes < "$d/out.m" | mask_vary | sha256sum | cut -c1-64 > "$d/run$i.vary$k"
       # stderr's first line (the JDK's failure reason) with the run's places masked as stdout is (JCS84 (a))
       if [ -z "$k" ]; then stat -c %s "$d/out.m" > "$d/run$i.len"; first_line "$d/err" | mask_dirs "$w" "$tmp" > "$d/run$i.err1"; fi
     done
@@ -528,7 +538,7 @@ record_ref() {
     [ -s "$list" ] || { echo "java-check --record-ref: --only '$only' plans no test (it is matched against each plan's text and each test's id)" >&2; return 1; }
   fi
   echo "== java-check: the source sets of $(wc -l < "$list") tests (javac -verbose -sourcepath), $jobs at a time" >&2
-  export -f src_of src_rel record_sources record_runs fw_store fw_worlds fw_cp fw_opts fw_read_opts fw_path jtreg_props jdk_run_limit classes_sha first_line mask_hashes mask_dirs run_dirs
+  export -f src_of src_rel record_sources record_runs fw_store fw_worlds fw_cp fw_opts fw_read_opts fw_path jtreg_props jdk_run_limit classes_sha first_line mask_hashes mask_vary mask_dirs run_dirs
   export root work classes_opts_s="${classes_opts[*]}"
   xargs -a "$list" -P "$jobs" -I{} bash -c 'record_sources "$1"' _ {}
   jc rename "$work" > "$work/rename.txt"
@@ -915,16 +925,27 @@ read_opts() {
 # when it passes: the status, and stdout's digest and length when the JDK's two runs agreed
 # (JCS3 (a)); stdout with identity hash codes masked when the plain digest differs, or alone when
 # only the masked runs agreed (JCS17 (b)); stdout always with the run's directories masked
-# (mask_dirs, run_actions' w and tmp: JCS70 (a)), as the reference's
+# (mask_dirs, run_actions' w and tmp: JCS70 (a)), as the reference's. VARY (the judges census's P4,
+# 2026-12-21: the plan's vary line of the action, or a control line's ninth column): stdout's digest
+# with its varying parts masked too (mask_hashes, then mask_vary), recorded where the JDK's two runs
+# agreed only under that mask; compared when neither DET nor DET-MASKED is 1. Absent or - (an older
+# plan, or runs that disagreed under every mask): the status alone, as before
 judge() {
-  local st=$1 out=$2 err=$3 sha len msha want
+  local st=$1 out=$2 err=$3 vary=${4:--} sha len msha want vsha
   if [ "$st" = 124 ] || [ "$st" = 137 ] || [ "$st" = 152 ]; then printf 'timeout\t%s s\n' "${lim:-$timeout}"; return 0; fi
   # the reason: stderr's first line, and its root cause when it has one (the last "Caused by:"
   # line: an ExceptionInInitializerError's, a wrapping RuntimeException's), so that the classes
   # take the cause (JC6, the catch-alls named)
   if [ "$st" != "${x[2]}" ]; then printf 'fail\tstatus %s (the JDK'"'"'s %s): %s%s\n' "$st" "${x[2]}" "$(first_line "$err")" "$(root_cause "$err")"; return 0; fi
-  [ "${x[5]}" = 1 ] || [ "${x[7]}" = 1 ] || return 0
+  [ "${x[5]}" = 1 ] || [ "${x[7]}" = 1 ] || [ "$vary" != - ] || return 0
   mask_dirs "$w" "$tmp" < "$out" > "$out.m"; mv "$out.m" "$out"
+  if [ "${x[5]}" != 1 ] && [ "${x[7]}" != 1 ]; then
+    vsha=$(mask_hashes < "$out" | mask_vary | sha256sum | cut -c1-16)
+    [ "$vsha" = "$vary" ] && return 0
+    printf 'differ\tstdout differs with its varying parts masked (%s bytes; the JDK'"'"'s two runs agreed only so): %s\n' \
+      "$(stat -c %s "$out")" "$(head -c 2000 "$out" | tr '\t\n' '  ' | cut -c1-120)"
+    return 0
+  fi
   sha=$(sha256sum < "$out" | cut -c1-16); len=$(stat -c %s "$out")
   [ "${x[5]}" = 1 ] && [ "$sha" = "${x[3]}" ] && [ "$len" = "${x[4]}" ] && return 0
   msha=$(mask_hashes < "$out" | sha256sum | cut -c1-16)
@@ -1043,7 +1064,7 @@ interp_cpus() {
 # prints ID<TAB>LEVEL<TAB>RESULT<TAB>REASON, the first action not passing its result; each action
 # under the test's limit (test_limit: its line in test/java/timeouts.txt, GTS102)
 run_actions() {
-  local level=$1 exe=$2 mode=$3 fdir=$4 res="" i st w tmp lim st0="" res0="" cres n tmo vk gold ores="" ojr jst pl why nrun=0 ended=""
+  local level=$1 exe=$2 mode=$3 fdir=$4 res="" i st w tmp lim st0="" res0="" cres n tmo vk gold ores="" ojr jst pl why nrun=0 ended="" vy
   local -a x c props=() props0=() pa=()
   # queue 485: no plan, no pass (plan_bad); the loop below checks again that it read the runs and the end line
   if why=$(plan_bad "$p"); then
@@ -1110,7 +1131,9 @@ run_actions() {
       else
         # the JDK's record (the launcher's status: run.ae's 97 is a 0 there)
         jst=$st; [ "$st" != 97 ] || jst=0
-        ojr=$(judge "$jst" "$p/out$i" "$p/err$i")
+        # the judges census's P4: the action's digest with its varying parts masked (the plan's vary line; none in an older plan)
+        vy=$(awk -F'\t' -v i="$i" '$1 == "vary" && $2 == i { print $3; exit }' "$p/plan.tsv")
+        ojr=$(judge "$jst" "$p/out$i" "$p/err$i" "${vy:--}")
         case $vk in
           status) res=$(judge_own "$st" "$p/err$i") ;;
           golden) res=$(judge_golden "$st" "$p/out$i" "$p/err$i" "$root/$gold") ;;
@@ -1140,7 +1163,7 @@ run_actions() {
     ores=$res
   fi
   # GTS81 (a), test/java/controls.edn: the controls whose subject this test is (plan lines control CID
-  # EXIT OUT LEN DET MASKED DET-MASKED, their reference's first action): its first action's run judged
+  # EXIT OUT LEN DET MASKED DET-MASKED [VARY], their reference's first action): its first action's run judged
   # again by judge, against the reference's status and stdout; printed under the control's id. JCV2:
   # control-golden CID GOLDEN, its first action's run judged again by judge_golden against another
   # program's golden file
@@ -1152,7 +1175,7 @@ run_actions() {
         *) case ${c[0]} in
              control-own) cres=$(judge_own "$st0" "$p/err0" fail) ;;
              control-golden) cres=$(judge_golden "$st0" "$p/out0" "$p/err0" "$root/${c[2]}") ;;
-             *) cres=$(x=(run 0 "${c[@]:2:6}"); judge "$st0" "$p/out0" "$p/err0") ;;
+             *) cres=$(x=(run 0 "${c[@]:2:6}"); judge "$st0" "$p/out0" "$p/err0" "${c[8]:--}") ;;
            esac ;;
       esac
       printf '%s\t%s\t%s\n' "${c[1]}" "$level" "${cres:-pass	}" | sed -e "s|$w|W|g" -e "s|$tmp|TMP|g" ${fdir:+-e "s|$fdir|FORMS|g"} \
@@ -1833,7 +1856,7 @@ check() {
   jc plan "$ref" "$work" ${pargs[@]+"${pargs[@]}"} >&2
   jc plan-diag "$ref" "$work" "$levels" >&2
   echo "== java-check: $(wc -l < "$work/run.list") tests at the levels $levels, $jobs at a time (the executable $rexe${texe:+; the tests naming the javac API on $texe})" >&2
-  export -f src_of fw_store fw_worlds fw_cp fw_opts fw_read_opts fw_path cache_slot cache_take tool_test tool_listed classes_test test_classes cover_env cover_settle limited limited_cpu attempt_limits timeout_kind note_attempt program_tmo test_limit test_wall check_one nread_one read_opts read_finished first_line root_cause classes_sha classes_verdict judge run_actions jtreg_props run_dirs mask_hashes mask_dirs test_dir plan_bad check_diag diag_actions diag_root diag_norm diag_first_diff diag_golden diag_judge judge_own judge_golden interp_cpus
+  export -f src_of fw_store fw_worlds fw_cp fw_opts fw_read_opts fw_path cache_slot cache_take tool_test tool_listed classes_test test_classes cover_env cover_settle limited limited_cpu attempt_limits timeout_kind note_attempt program_tmo test_limit test_wall check_one nread_one read_opts read_finished first_line root_cause classes_sha classes_verdict judge run_actions jtreg_props run_dirs mask_hashes mask_vary mask_dirs test_dir plan_bad check_diag diag_actions diag_root diag_norm diag_first_diff diag_golden diag_judge judge_own judge_golden interp_cpus
   reset_timeout_log "$work/timeout-attempts.tsv"
   export root work formsc forms_only save jdktest levels timeout from_committed load rexe texe tplatform tool_re tool_listed_re cf_re reader_key="${reader_key:-}" classes_opts_s="${classes_opts[*]}"
   xargs -a "$work/run.list" -P "$jobs" -I{} bash -c 'classes_opts=($classes_opts_s); check_one "$1"' _ {} 8>&- | LC_ALL=C sort > "$work/results.tsv"
@@ -2179,7 +2202,7 @@ essential_compiled() {
     echo "$key" > "$s/key"
   fi
   echo "== java-check --essential-compiled: the runs of $(wc -l < "$work/run.list") tests, $jobs at a time ($(since_t0))" >&2
-  export -f cover_env cover_settle limited limited_cpu attempt_limits timeout_kind note_attempt program_tmo test_limit test_wall compiled_one run_actions fw_store fw_worlds fw_path interp_cpus tool_test src_of plan_bad jtreg_props judge judge_own judge_golden diag_first_diff first_line root_cause mask_hashes mask_dirs run_dirs test_dir
+  export -f cover_env cover_settle limited limited_cpu attempt_limits timeout_kind note_attempt program_tmo test_limit test_wall compiled_one run_actions fw_store fw_worlds fw_path interp_cpus tool_test src_of plan_bad jtreg_props judge judge_own judge_golden diag_first_diff first_line root_cause mask_hashes mask_vary mask_dirs run_dirs test_dir
   reset_timeout_log "$work/timeout-attempts.tsv"
   export root work jdktest timeout
   xargs -a "$work/run.list" -P "$jobs" -I{} bash -c 'compiled_one "$1" "$2"' _ {} "$s/arbace-ec" | LC_ALL=C sort > "$work/results.tsv"

@@ -72,7 +72,7 @@ negative controls.
 | Java | `compare-forms` roundtrip.ae:103 (`text?` :112, `diff` :114) | F | **M** | C | C | C | C | - | D | none in crops.edn for repr-java (the shell's edited Square/Shapes, bin/lib/repr-java/roundtrip:238) | yes |
 | Java | text level `compare-text` roundtrip.ae:331 `Arrays/equals` | F | L | C | C | C | C | - | R | as above | - |
 | Java | java-check `judge` bin/java-check:919, test/java/check.ae `report` :1322 | E | C | C | C | C | C | C | R | test/java/controls.edn, `golden --control` | - |
-| Java | the same, when the JDK's two runs disagree (bin/java-check:926): status only | E | - | M | M | M | M | - | R | - | proposal |
+| Java | the same, when the JDK's two runs disagree (bin/java-check:926): status only | E | - | M | M | M | M | - | R | - | P4 built (891 (h)): M until the oracle tier records the digests |
 | Haskell | `compare-forms-module` haskell.ae:423 (`not=` :432) | **E** (haskell-read-essential) | **M** | C | C | C | C (throws) | - | D | roundtrip-controls.edn :tree (crossed) | yes |
 | Haskell | `compare-module` haskell.ae:225 (trees; item 212) | O | **M** | C | C | C | C | - | D | none at this level | yes |
 | Haskell | `compare-iface-module` haskell.ae:646 | O | **M** | C | C | C | C | - | D | :iface (crossed) | yes |
@@ -198,6 +198,37 @@ What to watch at the next runs:
 
 Neither could be checked here without a corpus run or the host's cxxdump.
 
+## P4 built: the masked digest of Java's disagreeing runs (891 (h), 2026-12-21)
+
+Main's assignment of 2026-12-21: P4 is the VM's. What varies, and what the VM could read:
+- At 039cd0853, test/java/ref-jdk26.edn holds 222 runs whose two JDK runs disagreed even with identity hash codes masked
+  (`:det false`, no `:det-masked true`): 216 in tests judged by `:status` (test/java/verdicts.edn; `judge` decides their
+  oracle tier's row LEVEL.jdk), one in a `:stdout` test (t05322 SignWithOutputBuffer, action 1: "Signature len=" and a
+  DER length that varies), and five in tests the JDK fails (never planned).
+- The JDK's stdout of those runs is on no host: `--record-ref` keeps digests only, and the VM has no recorded run. Their
+  sources at the platform's pin are on the VM. The 186 test files' `System.out` prints were read (166 print in their
+  main file): timings (69 files: `end - start`, `nanoTime`, ms), counts and sizes (87), ports (20), thread names (31),
+  printf-padded numbers (7: `%3d`, `%,12d`), random or hex values (5).
+- So the mask (bin/java-check's `mask_vary`, after `mask_hashes`) turns every run of hex digits holding a decimal digit,
+  with its points, commas and colons, into `#`, and every run of blanks into one space. Line order (threads printing
+  together) is not masked.
+- Only the oracle tier can say where the two runs agree under it: `--record-ref` now writes `runI.vary` and `runI.vary2`,
+  and `java.check/gather` records `:out-vary` and `:det-vary` for a run that disagreed plain and hash-masked.
+
+The judge and the plan:
+- `java.check/plan` writes a line `vary I DIGEST` for an action with `:det-vary` true, and a ninth column on a control
+  line whose reference has one (none otherwise: the plan of today's reference is the same, byte for byte).
+- `judge` compares it when neither DET nor DET-MASKED is 1: stdout with its directories, identity hash codes and varying
+  parts masked against DIGEST, a `differ` ("stdout differs with its varying parts masked") when not equal. An action
+  with no vary line, or a control line of eight columns, judges its status alone, as before.
+- The test is test/java/judge-test.bash (32 checks; part B on stage 0). Against 039cd0853's bin/java-check, a run whose
+  stdout differs in an unmasked word passes. The gate would run it from bin/gate-tests through a registration
+  test/gate/java-judge-test.bash, as test/gate/java-timeouts-test.bash registers timeouts-test.bash; not wired here.
+- The row above stays M until the oracle tier records the digests (`bin/java-check --record-ref`, main's). Then the
+  runs that agree under the mask are judged, the rest by their status as before.
+- Left to the user: test/java/check.ae's `verdict-of` still gives a test whose every action disagreed plain and masked
+  the verdict `:status` (D432-1 (a)), whatever `:det-vary` says.
+
 ## Proposals (not built: larger, or the user's)
 
 Most severe first.
@@ -218,7 +249,7 @@ Most severe first.
   object_judge (a corpus with no row drops out), and the MLIR `--only` reads. The essential lists should be held to
   their record's rows.
 - **P4 (E). Java check.** When the JDK's two runs disagree, stdout is not judged at all (bin/java-check:926). A masked
-  digest, or the user's ruling, is needed.
+  digest, or the user's ruling, is needed. Built by 891 (h): see "P4 built" below.
 - **P5 (E). Python pyi.** `scope-judge` and `compile-judge` pass an error-form dump (python.ae:129, :340).
 - **P6 (E). arm64.** An all-`A` stated encoding (mask 0) passes anything (encheck.ae:23-37). The arm64 and amd64
   object-verdict record judges compare `:met` only, so they should compare `:stated` as riscv64 does (:730).
