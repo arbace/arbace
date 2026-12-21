@@ -2918,6 +2918,10 @@
         t (unq t)
         off (long off)
         s (when (iw-char-array? t) (if (and (iw-init? x) (= 2 (count x))) (second x) x))]
+    ;; queue 884 (after-tag 271, d-empty.c): a flexible array member given an initializer, `{}` too (gcc's process_init_element
+    ;; refuses any for an automatic object, "non-static initialization of a flexible array member")
+    (when-let [g (and (= :array (:k t)) (nil? (:n t)) (not (:vla t)) (:flex-given *iw*))]
+      (reset! g true))
     (when-let [fx (and s (nil? (:n t)) (iw-string? s) (:flex *iw*))]
       (swap! fx max (* (long (or (init-count (:of t) s) 0)) (iw-size (:of t)))))
     ;; a string for a flexible array member of a structure in an array (gcc's process_init_element, in_array_p)
@@ -2997,7 +3001,8 @@
 (defn- flex-init
   "What a braced initializer init gives the flexible array members of an object of type t (a structure's last member, or a
   structure's last member's, GNU; in a union's members and an array's elements), by the walker: {:bytes the most bytes one is
-  given, :nested one given an element below the object's own members, or a string in an array}; nil when t has none or the
+  given, :nested one given an element below the object's own members, or a string in an array, :given one given an initializer,
+  `{}` too (queue 884)}; nil when t has none or the
   walk cannot follow init (after-tag 271; gcc 15.2's c-typeck.cc, \"non-static initialization of a flexible array member\",
   \"initialization of flexible array member in a nested context\")."
   [t init]
@@ -3012,14 +3017,16 @@
                (let [ut (unq t)] (if (= :array (:k ut)) (flex? (:of ut)) (flex? ut))))
       (let [n (atom 0)
             nx (atom false)
+            g (atom false)
             rs (cx :results)]
         (try
           (init-walk (unq t) init {:vtype (fn [x] (when rs (:t (.get ^IdentityHashMap rs x))))
                                    :ival (fn [x] (let [v (:v (exi x))] (when (integer? v) v)))
                                    :flex n
                                    :flex-nested nx
+                                   :flex-given g
                                    :refuse (fn [& msg] (throw (ex-info (apply str msg) {:c/iw true})))})
-          {:bytes (long @n) :nested @nx}
+          {:bytes (long @n) :nested @nx :given @g}
           (catch Exception _ nil))))))
 
 (defn- check-init
@@ -3261,6 +3268,12 @@
                                     (if one (check-init one) (do (check-init (apply list 'init els)) nil)))
                                _ (when rs (when (and one r1) (.put rs one r1)) (constexpr-walk! t (apply list 'init els) rs))]
                            (when (vla? t) (err! "compound literal has variable size"))
+                           ;; queue 884 (after-tag 271, g-complit.c): a compound literal in a block is automatic, its flexible array
+                           ;; member given an initializer refused as an object's is (gcc 15.2's run)
+                           (when (and (not (file-scope?)) (not (:static (meta f))) (not cx?))
+                             (let [fi (flex-init t (apply list 'init els))]
+                               (when (or (pos? (long (or (:bytes fi) 0))) (:given fi))
+                                 (err! "non-static initialization of a flexible array member"))))
                            ;; c-tails: c-decl.cc's build_compound_literal: register at file scope, thread_local without static in
                            ;; a block; a static one's (or a file-scope one's) elements constant (an object's value is not: gcc.dg's
                            ;; c23-complit-5.c)
@@ -3838,11 +3851,12 @@
                 ;; run: `struct X x = { 1, { 2, 3, 4 } };` in a function), nor any object's one below its own members (879's
                 ;; review 6 (a), fx1.c: a union's member's)
                 fi (flex-init t init)
+                ;; both when both hold, the nested context's first (queue 884: gcc 15.2's run of 271-nested's n6.c)
                 _ (binding [*line* (or (and (seq? init) (:line (meta init))) (:c/init-line (meta f)) *line*)]
-                    (cond (and (not (file-scope?)) (not (:static m)) (not (:extern m)) (not (:thread_local m)) (not (:constexpr m))
-                               (pos? (long (or (:bytes fi) 0))))
-                          (err! "non-static initialization of a flexible array member")
-                          (:nested fi) (err! "initialization of flexible array member in a nested context")))
+                    (when (:nested fi) (err! "initialization of flexible array member in a nested context"))
+                    (when (and (not (file-scope?)) (not (:static m)) (not (:extern m)) (not (:thread_local m)) (not (:constexpr m))
+                               (or (pos? (long (or (:bytes fi) 0))) (:given fi)))
+                      (err! "non-static initialization of a flexible array member")))
                 _ (when (:constexpr m) (constexpr-check! t init r))
                 _ (when rs (when r (.put rs init r)) (constexpr-walk! t init rs))
                 ;; c-tails: a constexpr union's initialized member, the only one a constant expression may read

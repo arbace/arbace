@@ -2703,7 +2703,26 @@
     (is (str/includes? msg "non-static initialization of a flexible array member") msg)
     (doseq [t ["int main (void) { static struct X x = { 1, { 2, 3, 4 } }; return x.z[2]; }"
                "struct X g = { 1, { 2, 3 } }; int main (void) { struct X y = { 1 }; return y.a + g.z[1]; }"]]
-      (is (= :ok (first (go t))) t))))
+      (is (= :ok (first (go t))) t))
+    ;; queue 884: gcc 15.2's runs of data/880/for-gcc/271-flex (main, 2026-12-20): refused designated, with empty braces, as a string,
+    ;; in elided braces and in a compound literal in a block; a constexpr object taken. A static compound literal and one at file
+    ;; scope are static (gcc's source; for main: the branch's .tmp/for-main/884/)
+    (doseq [[t ok] [["int main (void) { struct X x = { .z = { 1 } }; return x.a; }" false]
+                    ["int main (void) { struct X x = { 1, {} }; return x.a; }" false]
+                    ["struct Y { int a; char z[]; }; int main (void) { struct Y x = { 1, \"ab\" }; return x.a; }" false]
+                    ["int main (void) { struct X x = { 1, 2, 3 }; return x.a; }" false]
+                    ["int main (void) { return ((struct X) { 1, { 2, 3 } }).a; }" false]
+                    ["int main (void) { constexpr struct X x = { 1, { 2 } }; return x.a; }" true]
+                    ["int main (void) { return ((static struct X) { 1, { 2, 3 } }).a; }" true]
+                    ["struct X *p = &(struct X) { 1, { 2, 3 } }; int main (void) { return p->a - 1; }" true]
+                    ["int main (void) { return ((struct X) { 1 }).a - 1; }" true]]]
+      (let [[st msg] (go t)]
+        (is (= ok (= :ok st)) [t msg])
+        (when-not ok (is (str/includes? msg "non-static initialization of a flexible array member") [t msg]))))
+    ;; 271-nested's n6.c: an automatic object's member in a nested context, both of gcc's errors, the nested context's first
+    (let [[st msg] (go "struct F { int n; int d[]; }; union U { struct F f; long l; }; int main (void) { union U u = { .f = { 1, { 2 } } }; return 0; }")]
+      (is (not= :ok st))
+      (is (re-find #"in a nested context.*non-static initialization" msg) msg))))
 
 ;; after-tag 258: which of several aligned counts: on a type (a typedef, a struct, an anonymous member's struct) the last, on a variable
 ;; or a member the strictest (gcc 15.2, main 2026-12-20: data/873/for-main2/aligned-order.c, data/879/review/al2.c); each program's status
