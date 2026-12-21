@@ -1612,7 +1612,8 @@ check time.
   c_char) -> c_int`, started by musl's crt as a C program is; a `#[panic_handler]` calls musl's `abort` (a Rust panic is
   C's abort: status 134; where the program's `abort` is not `noreturn void abort(void)` - declared without noreturn, its own
   function, an object's or a local's name - c2r's own calls, the handler's and `__builtin_abort`'s, go through `c2r_rt::stop`,
-  whose extern block is its own: queue 875, after-tag 225). Each translation unit is a `mod`; external definitions are `#[unsafe(no_mangle)] pub`, internal ones
+  whose extern block is its own: queue 875, after-tag 225; a program defining `abort` with external linkage is refused by
+  name, `c2r-reserved`: queue 883, §15.3). Each translation unit is a `mod`; external definitions are `#[unsafe(no_mangle)] pub`, internal ones
   private; a C name that is a Rust keyword is a raw identifier (`r#match`; `self`, `super`, `crate`, `Self` take a suffix).
 - **Nothing of ci beneath it.** CR4b keeps ci's loader, crt's address space and ci's call path under its Go because cf2g's Go
   runs on them. c2r's Rust must also run natively (rustc in the oracle tier, the kernel demo's objects linked beside C's), so
@@ -2048,6 +2049,32 @@ no hoisting into statements as Go needs.
 - **Default argument promotions** (queue 767). A variadic argument the unit left unpromoted (a builtin's call, cstruct giving
   `__builtin_printf` no prototype: pr69691's `char`) is promoted by c2r, a narrower integer to `i32` and `f32` to `f64`, as C
   requires and rustc's E0617 demands.
+- **A program defining `abort` (queue 883, 875's review, finding 4; the agent's recommendation, not ruled).** c2r_rt's stops
+  call musl's `abort` by its symbol as `fn abort() -> !`: `stop` (the panic handler's and `__builtin_abort`'s where the
+  program's `abort` is not `noreturn void abort(void)`, queue 875), `null_call` and `sdiv`, `srem`, `udiv`, `urem` after their
+  `raise`, a failed `malloc` of alloca's or a VLA's; and the panic handler itself where it calls the extern block's `abort`.
+  A program defining `abort` with external linkage, as a function or an object, is undefined in C (C17 7.1.3: the library's
+  identifiers of external linkage are reserved), and C's link gives that definition every call of `abort`, libc's own among
+  them. In the TU shape c2r prints an external definition under its C symbol (`#[unsafe(no_mangle)]`), so a returning `abort`
+  would make each stop return from a `-> !` function, undefined in the Rust too (test/core/kernel/c2r-abort-null.c, its TU's
+  `abort`, and c2r-abort-sdiv.c, its harness's: the stop reached once the signal is handled or ignored). In the hosted shape
+  the program's `abort` is a private Rust item under a Rust symbol (or not printed, main not reaching it), so the stops reach
+  musl's, and the run differs from ci's, which calls the program's (c2r-abort-def.c, the review's program: ci prints `x` and
+  exits 0, the Rust 134).
+  The review's two cures: (a) reach the process's own abort, not the symbol, or (b) refuse a program that defines an external
+  `abort` by name. **Recommended and built: (b)**, class `c2r-reserved` (test/core/c2r-divergences.edn), the program refused
+  before any function's class (`reserved-abort` in arbace/kernel/c2r.ae; the reason names a function or an object). Why: a
+  census of the run corpora (the 15 of `c2r_all`, gcc 15.2's gcc.dg and c-c++-common read whole for its runs) and of the
+  sample (test/core/kernel, test/c/run) found no definition of `abort` with external linkage, of a function or an object, and
+  one static one (c2r-abort-own.c, which stays printed: internal, a Rust symbol of its own), so (b) refuses no program that
+  passes; the refusal is honest (the C is undefined); and (a) has no plain spelling that keeps ci's and gcc's status 134
+  (SIGABRT): musl exports its abort under no other name, a trap instruction ends by SIGILL or SIGTRAP, and a `raise(SIGABRT)`
+  of c2r_rt's own returns where the program handles or ignores the signal, so it would need musl's whole sequence (unblock,
+  reset to SIG_DFL, raise again) in c2r_rt. A kernel's own crate (no harness, no libc) may define `abort` legitimately (a
+  freestanding program's names are not the library's); its c2r_rt, the kernel profile, calls no `abort`, so the rule would
+  not be needed there, but every program c2r prints today is hosted (a TU with its harness), and the rule refuses in every
+  shape. Fixtures: c2r-abort-def.c, c2r-abort-null.c, c2r-abort-sdiv.c and c2r-abort-obj.c (an object), each refused with its
+  reason pinned (`c2r-expect:`); control `abort-reserved` (the rule off: c2r-abort-def.c refused by the run judge).
 
 ### 15.4 The runtime and the memory
 

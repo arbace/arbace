@@ -5,7 +5,7 @@
   arbace.kernel.cfacts), nothing of cgo's copied.
 
   The rungs (§15.2) from census's facts: a machine cause of setjmp, asm, a frame builtin or an unraised form refused and classed
-  (c2r-setjmp, c2r-asm, c2r-frame, c2r-unraised; an asm statement of an empty template and alloca printed, queue 767; a wide type the printer meets c2r-wide, a VLA of more than one variable length (or in a struct, a typedef's, a static) c2r-vla, a nested function
+  (c2r-setjmp, c2r-asm, c2r-frame, c2r-unraised; a program defining abort with external linkage c2r-reserved, queue 883; an asm statement of an empty template and alloca printed, queue 767; a wide type the printer meets c2r-wide, a VLA of more than one variable length (or in a struct, a typedef's, a static) c2r-vla, a nested function
   needing a frame per activation or jumping to its enclosing function's label c2r-nested); a case in a nested
   block, a jump out of a statement expression or a computed goto D; a variadic definition V (round 10, below). Slice 3 prints S, V
   and U (census's P1, an object escaping: a Rust local addressed by &raw mut, never a reference), any other construct the
@@ -3752,6 +3752,22 @@
                           (#'census/walk (:op f))))
                   fns)))))
 
+(defn- reserved-abort
+  "Queue 883 (875's review, finding 4; SPEC §15.3): why a program that defines `abort` with external linkage is refused by
+  name (c2r-reserved), or nil. abort is an identifier of the library's of external linkage, reserved (C17 7.1.3): a program
+  defining one is undefined, and C's link gives its definition every call of abort, libc's own among them. c2r_rt's stops (the
+  panic handler's and __builtin_abort's stop, null_call, sdiv and its kin, a failed malloc of alloca's or a VLA's) call abort
+  by its symbol as `-> !`, and the TU shape prints an external definition under its symbol (#[unsafe(no_mangle)]): a returning
+  one would return from a `-> !` function, undefined in the Rust too. A static abort is the unit's own, printed under a Rust
+  symbol (c2r-abort-own.c), and stays. ALL-FNS the unit's definitions, VARS its file-scope objects. C2R_FAULT abort-reserved:
+  never (c2r-controls: c2r-abort-def.c then refused by the run judge)."
+  [all-fns vars]
+  (when-not (fault? "abort-reserved")
+    (let [why (fn [k] (str "abort defined, " k " of external linkage (C17 7.1.3: reserved, undefined): c2r_rt calls abort by its"
+                           " symbol as -> !"))]
+      (cond (some #(and (= "abort" (:name %)) (= :x (:linkage %))) all-fns) (why "a function")
+            (some #(= :x (get-in (attrs %) [:c.sub [1] :linkage])) (get vars "abort")) (why "an object")))))
+
 (defn- anon-names
   "K3-S3 (K3-D7 (a)): a record whose anonymous members (C11 6.7.2.1 p13: a struct or union member of no name, its members the
   containing record's) are named `__anon_N` in order (N past any name a member of the record has, its anonymous members'
@@ -3815,13 +3831,14 @@
   (count (filter unsafe-block? (tree-seq coll? seq forms))))
 
 (def ^:private d-causes #{:computed-goto :case-in-nested-block :goto-into-block :jump-out-of-stmt-expr})
-(def ^:private refusals {:unraised "c2r-unraised" :asm "c2r-asm" :setjmp "c2r-setjmp" :frame-builtin "c2r-frame" :wide "c2r-wide" :vla "c2r-vla" :va "c2r-va" :nested "c2r-nested" :escape "c2r-escape"})
+(def ^:private refusals {:reserved "c2r-reserved" :unraised "c2r-unraised" :asm "c2r-asm" :setjmp "c2r-setjmp" :frame-builtin "c2r-frame" :wide "c2r-wide" :vla "c2r-vla" :va "c2r-va" :nested "c2r-nested" :escape "c2r-escape"})
 
 (def ^:private refusal-order
   "The refusal classes' precedence (768b's L1): a function's or a program's class the first of its causes here, never by the
-  causes' or the functions' names. census's whole-function causes first (unraised, setjmp, asm, a frame builtin), the
-  printer's after (a wide type, a VLA, va, a nested function's frame)."
-  [:unraised :setjmp :asm :frame-builtin :wide :vla :va :nested :escape])
+  causes' or the functions' names. The program's own first (queue 883: a reserved name defined, reserved-abort), census's
+  whole-function causes next (unraised, setjmp, asm, a frame builtin), the printer's after (a wide type, a VLA, va, a nested
+  function's frame)."
+  [:reserved :unraised :setjmp :asm :frame-builtin :wide :vla :va :nested :escape])
 
 (defn- first-refusal "The first of causes ms in refusal-order, or nil." [ms]
   (first (filter (set ms) refusal-order)))
@@ -4695,6 +4712,8 @@
             why (if (map? sforms) (assoc why "(statics)" ["S, not yet" (:static-why sforms)]) why)
             why (if (map? tforms) (assoc why "(structs)" ["S, not yet" (:struct-why tforms)]) why)
             why (if (map? asm-lines) (assoc why "(attributes)" ["S, not yet" (:asm-why asm-lines)]) why)
+            ;; queue 883: a program defining abort with external linkage, refused by name (reserved-abort)
+            why (if-let [w (reserved-abort all-fns vars)] (assoc why "(abort)" ["c2r-reserved" w]) why)
             ok (and (seq fns) (empty? why) (or shape (some #(= "main" (:name %)) fns)))
             ;; K3-S5 (queue 831): a crate root of the TU shape whose units name the kernel's panic() (defined, the hosted
             ;; harness's stand-in, or declared): the panic handler calls it, the demo's (KDS §6.1); else musl's abort
