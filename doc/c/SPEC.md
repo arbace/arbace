@@ -1115,9 +1115,25 @@ nineteen programs run, and queue 885's beside them; `c.judge-test/link-884-run`)
   builtins (`__builtin_popcountg` and the rest of `bitg-builtins`) and of `__builtin_add_overflow_p` and its kin
   (omit_one_operand keeps the third), and the operand `__builtin_choose_expr` chooses, which the builder now builds itself
   (it was refused as an unimplemented builtin where the checker gave the operand no value). `__builtin_constant_p`,
-  `__builtin_classify_type`, `__builtin_object_size` and `__atomic_always_lock_free` evaluate no operand, as gcc's. Built on
-  these and not yet answered (the VM's probes 885w): `if (__builtin_isnanf (__imag__ (side () + 2.5i)))` still folds and now
-  calls side () (41; 40 before), and `__builtin_choose_expr (1, side (), 0.0)` is built (43; refused before). The omit round's
+  `__builtin_classify_type`, `__builtin_object_size` and `__atomic_always_lock_free` evaluate no operand, as gcc's. gcc's
+  answers (data/885w) are ci's on v64 to v71, and `__builtin_choose_expr (1, side (), 0.0)` is built (43, gcc's; refused
+  before). **The unfold round** (decision 86, gcc 15.2's answers data/885w v72, v82 and v85; 884-run's rows): such a fold
+  needs the argument of the parameter's mode. gcc's convert_arguments (c-typeck.cc) converts an argument after c_fully_fold
+  made it the COMPOUND_EXPR `(side (), 2.5)`, and convert_to_real_1 (convert.cc) puts the conversion inside it unfolded,
+  `(side (), (float) 2.5)` (fold_binary_loc folds no COMPOUND_EXPR whose first operand has a side effect), which gimplifies
+  to a temporary: the call is no constant before the gimplification nor after it (gimplify_call_expr's fold_call_expr) and
+  runs at -O0. A conversion of no change of mode (gimplify_conversion drops it), or none, keeps the fold: an explicit cast
+  is folded into the COMPOUND_EXPR by c_fully_fold (fold_unary_loc), as v81's `__builtin_roundevenf ((float) __imag__ (side
+  () + 2.5i))`, 43. So the checker gives no value to a classification builtin it folds (`__builtin_isnanf`, `isnanl`,
+  `isinff`, `isinfl`, `finite`, `finitef`, `finitel`) of an operand marked :eff whose mode is not the parameter's
+  (`converted-effect?`: v72, `if (__builtin_isnanf (__imag__ (side () + 2.5i)))`, keeps `nowhere`; v85,
+  `__builtin_roundeven` of that call plus 2.5, calls roundeven), and
+  `roundeven-const` folds no such argument (v82, `__builtin_roundevenl (__imag__ (side () + 2.5i))`, calls roundevenl). ci
+  folded the three at d4e52db02 (41, 43, 43); v65, v71 and v80 give the same value at run time. The rule reaches only what
+  :eff marks (a part of an operand with a side effect, not a conversion or an operator over one), as `__builtin_constant_p`'s
+  item 378 does. gcc's front end also makes isnan of an operand with a side effect `x unord x` of a SAVE_EXPR
+  (builtins.cc's fold_builtin_classify: tree_expr_maybe_nan_p of a COMPOUND_EXPR is true), no constant whatever the mode;
+  ci folds `__builtin_isnanf` of a float part with a side effect still, a shape no answer settles. The omit round's
   probes are gcc's answers now (data/885v), ci's on each: `__real__ 0` and `__imag__ n` of an int object fold (v52, v53),
   `__builtin_constant_p (__imag__ d)` is 1 (v55), `case __imag__ n:` is 0 (v60), and `__real__ d` keeps its read (v61).
   **Item 378's round** (decision 86; 884-run's rows, ci kept `nowhere` or gave 58 at 63938cd43): `__imag__` of an integer or
@@ -1231,7 +1247,9 @@ nineteen programs run, and queue 885's beside them; `c.judge-test/link-884-run`)
   modified identifier's scope refused, and since item 352 a label the function never defines is c-decl.cc's "label 'L' used
   but not defined", once, at its first use, as main's gcc 15.2 on data/885p's f3, `__asm__ goto ("" : : : : missing)`, which
   ci's checker accepted before (a plain `goto`'s undefined label is the reader's "label undefined";
-  test/c/judge/asm-names/, `c.judge-test/asm-operand-names`), and the builder builds an
+  test/c/judge/asm-names/, `c.judge-test/asm-operand-names`); since item 387 (decision (a)) a label a `__label__` of a block
+  around a nested function's definition declares is its enclosing function's, a nonlocal goto that lookup_label_for_goto returns
+  at once, as main's gcc 15.2 on data/k2c's g1 (it runs, 4 0); and the builder builds an
   empty template's for their references (`asm-refs!`); what an operand of an asm with an output evaluates is lower-asm's, as before. An asm
   lower-asm leaves (one with no output, `volatile` or not) evaluates its inputs that have a side effect (`effects?`: a call, an
   assignment, an increment, a volatile read, ...), in order, as gcc's gimplify_asm_expr does (queue 885, after-tag 295: r17's
@@ -1254,7 +1272,9 @@ nineteen programs run, and queue 885's beside them; `c.judge-test/link-884-run`)
   98 (2026-12-21), §7.9. **Item 377** (decision 86, gcc 15.2's answer data/885v v63, 43; 884-run's row): an argument with a side
   effect whose value the checker gives is built for its effect before the folded constant, as gcc gimplifies the argument
   (`__imag__ (side () + 2.5i)`: side () called, then the call of 2.5 folded to 2.0, gimplify_call_expr's fold_call_expr);
-  `roundeven-fold` built the constant alone and dropped the call until this round (42).
+  `roundeven-fold` built the constant alone and dropped the call until this round (42). **The unfold round** (decision 86, gcc
+  15.2's answer data/885w v82): such an argument converted to the parameter's type with a change of mode is not folded
+  (`converted-effect?`, item 377's round above): `__builtin_roundevenl (__imag__ (side () + 2.5i))` calls roundevenl.
 
 These are gcc's answers now, no longer open: queue 884's shapes beside each rule (data/884, the main host's runs of 2026-12-21:
 dead/ y01 to y19 at -std=gnu23 and -std=c23, run/ r01 to r19) are in the tables, and ci gives gcc's answer on every one (queue

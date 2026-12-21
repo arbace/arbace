@@ -12,6 +12,16 @@ at the label's first use (f3-asm-goto-undefined-label.c, data/885p's: `__asm__ g
 refuses a plain `goto` to an undefined label, but read the asm goto's and its checker accepted it until item 352
 (`check-jumps!`).
 
+Item 387 (decision (a)): a label that a `__label__` of a block declares is seen from the functions nested in the block
+(c-decl.cc's declare_label, C_DECLARED_LABEL_FLAG), and a goto or an asm goto there to it is a nonlocal goto that
+lookup_label_for_goto returns at once. g1-asm-goto-nonlocal-label.c, an asm goto in GNU nested `inner` to its enclosing `outer`'s
+`out` (test/core/kernel/c2r-asm-goto-escape.c's shape, K2's), and g2-asm-goto-undefined.c, item 352's case beside it, are
+data/k2c's, byte for byte; main's gcc 15.2 compiles g1 and runs it at -O0 and -O2, printing `4 0`, and refuses g2, "label 'out'
+used but not defined" at 4:3 (data/k2c/answers-amd64.txt, 2026-12-21 20:31 UTC, x86_64; clang 23 refuses g1, which has no nested
+functions, and is not followed). ci's checker refused g1 too, "14: label 'out' used but not defined", until item 387
+(`declare-labels!`, `own-gotos`). An asm goto is out of ci's eval (doc/c/SPEC.md §14), so g1's row is its check's, `ok`, and its
+run is gcc's alone.
+
 Item 360: an enumerator (and a tag) that a function definition's parameter list declares has the body's block scope (C11
 6.2.1p4), k4-param-enum.c, data/357/gcc's byte for byte: `static int par_enum(enum { PK = 2 } k, int v) { int pl[PK] = {v};
 asm goto(...); ... }`. gcc 15.2 compiles it with a warning ("anonymous enum declared inside parameter list will not be
@@ -66,7 +76,7 @@ pin):
 
     gcc -std=gnu23 -w -c n1-shim.c -o s.o
 
-Beside n1-shim.c, k4, k9, k9b, k27, k12 to k29, k32 to k45, k53, k54 and k60 (above), the other six are the VM's own, data/885p's asm/ (the five of item 340's round and f3); main's gcc 15.2 answered them
+Beside n1-shim.c, k4, k9, k9b, k27, k12 to k29, k32 to k45, k53, k54, k60, g1 and g2 (above), the other six are the VM's own, data/885p's asm/ (the five of item 340's round and f3); main's gcc 15.2 answered them
 (data/885p/answers-amd64.txt, 2026-12-21 14:36 UTC, the same command, the first `error: ` line kept): each error as ci's,
 `nfile`'s "undeclared here (not in a function)", `declared.c` compiles, f3 "label 'missing' used but not defined". clang 23's
 answers are recorded there, never followed (it refuses file-scope-undeclared with "expected ')'"). `c.judge-test/asm-operand-names`

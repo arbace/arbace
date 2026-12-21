@@ -172,9 +172,10 @@ command with each row's `-std`):
     side effect, no constant to fold_builtin_constant_p (TREE_SIDE_EFFECTS), 68 (68 with both).
   - v62, `struct s { double a; }; ... struct s s = { 2.0 }; if (__imag__ s.a) return nowhere (); return 62;`: the member's read
     dropped (clang's link refuses `nowhere`).
-- v64 to v71 are the VM's own, item 377's round, gcc's answers owed (.tmp/for-main/885w): the same shape, a builtin's call
-  folded over an operand with a side effect, each `return 40 + calls + r;`, the call counted. ci built the checker's constant
-  alone at 59c93b0a5 and gave one less on each.
+- v64 to v71 are the VM's own, item 377's round, gcc's answers since data/885w (main's answers data/885w/answers-amd64.txt,
+  2026-12-21 20:00 UTC, the same command at gnu23), ci's on each: the same shape, a builtin's call folded over an operand with
+  a side effect, each `return 40 + calls + r;`, the call counted. ci built the checker's constant alone at 59c93b0a5 and gave
+  one less on each.
   - v64, roundeven's plain name (decision 98's fold), 43.
   - v65, `__builtin_isnanf (__imag__ (side () + 2.5i))`, 41; v71 the same under `+ 1`, 42.
   - v66, `__builtin_expect (__imag__ (side () + 3i), 0)` of an int side (), 44 (its first operand: gcc's fold_builtin_expect
@@ -184,6 +185,18 @@ command with each row's `-std`):
   - v69, `__builtin_add_overflow_p (1, 2, __imag__ (side () + 2i))`, 41: fold_builtin_arith_overflow keeps the third operand
     (omit_one_operand).
   - v70, `__builtin_choose_expr (1, __imag__ (side () + 2.5i), 0.0)`, 43: the chosen operand.
+- v72, v82 and v85, data/885w (the VM's probes), the unfold round (decision 86): what gcc leaves of item 377's folds. gcc's
+  convert_arguments converts an argument to its parameter's type after c_fully_fold made it the COMPOUND_EXPR `(side (), 2.5)`,
+  and convert_to_real_1 puts the conversion inside it unfolded, `(side (), (float) 2.5)`, which gimplifies to a temporary: the
+  call is never folded (gimplify_call_expr's fold_call_expr sees no constant) and runs. A conversion with no change of mode, or
+  none, keeps the fold (v63, v64, v81 and v83's `(float)` cast, folded by c_fully_fold). ci folded the three at d4e52db02.
+  - v72, `if (__builtin_isnanf (__imag__ (side () + 2.5i))) return nowhere (); return 40 + calls;`: a double to isnanf's float,
+    no constant, so `nowhere` is kept (ci 41 at d4e52db02; clang has no `__builtin_isnanf`). v65 and v71's values are the
+    same at run time (41, 42).
+  - v82, `long double r = __builtin_roundevenl (__imag__ (side () + 2.5i));`: a double to long double, roundevenl is called
+    (ci 43 at d4e52db02; clang calls it too).
+  - v85, `__builtin_roundeven (__builtin_isnanf (__imag__ (side () + 2.5i)) + 2.5)`: isnanf's call is no constant, nor is
+    roundeven's argument, so roundeven is called (ci 43 at d4e52db02; clang has no `__builtin_isnanf`).
 - v24 to v27, data/885s too, item 368 and item 351's complex round (decision 86): gcc judges a complex condition part by part
   whatever reads its parts, and clang's link refuses `nowhere` on v24 to v26.
   - v24, `double d = 2.0; ... if (d + 1.0i) return 24;`: the real part `d + 0.0` is read from an object, no constant, and the
@@ -199,8 +212,8 @@ never followed: it differs from gcc's on twelve of 884's nineteen, on five of qu
 four, on one of item 318's seven, on one of data/885f2's thirteen (w3, `error`), on five of data/885c's six (q06, q01 to q04),
 on two of data/885p's four (x2, c08), on two of data/885q's three (n22, v11), on five of data/885r's twelve (v14, v17,
 v18, n24, n25), on four of data/885s's eight (n28, v24, v25, v26), on five of data/885t's seven (n38, n50, n49, v34, v37),
-on five of data/885u's eight (n67, n69, v44, v45, v47) and on six of data/885v's seven rows (n69b, v49b, v54, v56, v62, v63)
-(doc/c/SPEC.md §7.8). v64 to v71 are the VM's own, their gcc and clang columns `-`.
+on five of data/885u's eight (n67, n69, v44, v45, v47), on six of data/885v's seven rows (n69b, v49b, v54, v56, v62, v63)
+and on seven of data/885w's eleven (v64, v65, v67, v69, v71, v72, v85) (doc/c/SPEC.md §7.8).
 
 `c.judge-test/link-884-run` (bin/ci judge-test) reads each, links it with musl under its id (arbace.c.runtime/check-unresolved),
 runs it on cirun, and requires ci's column, and gcc's on every row gcc answered.
