@@ -29,5 +29,10 @@ for v in self records; do
   judge "rule 2 ($v judge): a round trip that died before forms.tsv fails the count" "$([ "$(c23 $v "$scratch/none-$v")" = 1 ]; echo $?)"
   c23_work "$scratch/part-$v" alignas.c bool.c
   judge "rule 2 ($v judge): a forms.tsv with 2 of 68 rows fails the count" "$([ "$(c23 $v "$scratch/part-$v")" = 1 ]; echo $?)"
+  # rule 3: lib_strdup.c is expected at judge 1 (the reference rejects it); here the reference accepts it and the read crashes
+  c23_work "$scratch/st-$v"
+  sed -i 's/^lib_strdup.c\tok\t.*/lib_strdup.c\tcrash\t-\t-\tStackOverflowError\t-/' "$scratch/st-$v/c23/forms.tsv"
+  sed -i 's/^lib_strdup.c\t1$/lib_strdup.c\t0/' "$scratch/st-$v/c23/syn.tsv"
+  judge "rule 3 ($v judge): a file expected at judge 1 that fails at judge 2 (a crash) fails" "$([ "$(c23 $v "$scratch/st-$v")" = 1 ]; echo $?)"
 done
 judges_end
