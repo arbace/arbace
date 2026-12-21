@@ -192,6 +192,12 @@ read in Apple's spelling). split-file tests are read as their parts (`NAME.PART`
 (`test/asm/controls.txt`, `controls-arm64.txt`): a file's `.ae` printed back must differ from another file's original. No assembler
 runs; gas and llvm-mc are the oracle tier's, from AX2 and AR2 on (the stated encodings and CHECK texts are their own verdicts).
 
+Queue 871's rules (after-tag 214 and 215; the VM's recommendation, built so, for the user to rule): the object level's judge
+(test/asm/object_judge.ae) takes the run's corpora from the works it is given, not from the rows it read, so a work that wrote
+no row has its recorded rows `recorded, not run` (the round trip's judge holds the planned corpora so already). Two empty sides
+cannot meet: the round trip compares in one process the source with its forms, print and reread, and an empty source is an
+empty program (the object round trip's `:no-code`, no pass). Planted cases: test/judges/asm.bash.
+
 ## 9. Later
 
 AX2: the table from LLVM's `.td` (AXS4 (a)), the matcher's acceptance and messages, the machine-level forms; the canonical
