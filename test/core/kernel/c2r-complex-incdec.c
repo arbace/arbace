@@ -1,9 +1,10 @@
 /* Queue 887's fix round (the non-author review's finding 4, its probes r6 and r7): ++ and -- of a complex integer, GNU C's (gcc's
    build_unary_op: the real part's ++ or --, the imaginary part kept), as ci's builder computes them (incdec: the value plus a
-   complex 1 or -1 at its own type, each part wrapping), prefix and postfix, a prefix's value used, through a pointer too.
-   A postfix's value is not used: ci's builder gives a complex postfix's value as the new one (incdec saves the place's
-   address, a complex value's node kind :m, arbace/c/build.ae), gcc and C the old, as c2r's Rust prints it (887's fix round:
-   `_Complex int i = 1i, a = i++;` ci's __real__ a 1, gcc's 0; ci's bug, reported, outside c2r).
+   complex 1 or -1 at its own type, each part wrapping), prefix and postfix, their values used, through a pointer too.
+   gcc 15.2 at -O0 and -O2 (the main host, 2026-12-21) prints the eight lines c2r's Rust prints: "uchar 0 1", "uchar 255 1",
+   "schar 127 7", "int 0 2 2 1 1", "int 2 0 0 1", "ullong 0 3 6 0", "double 0.5 2", "uchar 255 0". Its two int lines, a
+   postfix's value, differed from ci's until ci copied a complex postfix's old value (item 310, queue 887's third round;
+   test/c/judge/complex-postfix-run.c): ci printed the new value, "int 1 2 2 1 1" and "int 1 0 0 1".
    c2r-run: equal
    Arbace's own, EPL-1.0. */
 #include <stdio.h>
@@ -22,12 +23,12 @@ int main(void) {
   s--;
   printf("schar %d %d\n", __real__ s, __imag__ s);
   _Complex int i = 0 + 1i;
-  i++;
+  _Complex int a = i++;
   _Complex int b = ++i;
-  printf("int %d %d %d %d\n", __real__ b, __real__ i, __imag__ i, __imag__ b);
-  i--;
+  printf("int %d %d %d %d %d\n", __real__ a, __real__ b, __real__ i, __imag__ i, __imag__ b);
+  _Complex int c = i--;
   _Complex int d = --i;
-  printf("int %d %d %d\n", __real__ d, __real__ i, __imag__ d);
+  printf("int %d %d %d %d\n", __real__ c, __real__ d, __real__ i, __imag__ d);
   _Complex unsigned long long l[2] = { 18446744073709551615ULL + 3i, 5 };
   _Complex unsigned long long *p = l;
   (*p)++;
