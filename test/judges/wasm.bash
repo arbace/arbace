@@ -1,7 +1,7 @@
 #!/bin/bash
 # repr/wasm's judge (test/wasm/judge.ae: bin/repr-wasm roundtrip and wast, bin/wai's checks) held to queue 871's rules
 # (test/judges/lib.bash): rule 2, `wast --only LIST` holds the run to LIST's scripts (each writes rows, their recorded rows
-# run). Rule 1 does not apply: check-one and judge-module compare in
+# run); rule 3, a recorded non-pass keeps its result and class. Rule 1 does not apply: check-one and judge-module compare in
 # one process the module's bytes or text with its print (no side another step wrote), and an empty .wasm has no magic: it is
 # malformed. JUDGES_BASE=REV: REV's judge.ae, and REV's bin/repr-wasm's way of judging an --only run.
 here=$(cd "$(dirname "$0")/../.." && pwd)
@@ -45,4 +45,5 @@ only() { # LIST ROWS: an --only run's judgment, as the revision's bin/repr-wasm 
 judge "rule 2: --only lists b.wast, the run wrote no row of it (its 2 recorded rows)" "$([ "$(only "$d/ab.txt" "$d/rows-a.edn")" != 0 ]; echo $?)"
 judge "rule 2: --only lists c.wast, recorded nowhere, the run wrote no row of it" "$([ "$(only "$d/ac.txt" "$d/rows-a.edn")" != 0 ]; echo $?)"
 judge "control: --only lists a.wast, its rows as recorded" "$([ "$(only "$d/a.txt" "$d/rows-a.edn")" = 0 ]; echo $?)"
+judge "rule 3: msg/a.wast#1 recorded :fail :messages fails now as :fail :internal" "$([ "$(only "$d/a.txt" "$d/rows-other.edn")" != 0 ]; echo $?)"
 judges_end
