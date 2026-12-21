@@ -335,7 +335,14 @@ rt_pack() {
   [ -f "$rt_ir/rt.tar.xz" ] || { echo "repr-llvm: no $rt_ir/rt.tar.xz (bin/llvmi ir-make rt: clang's, at night)" >&2; return 1; }
   (cd "$rt_ir" && sha256sum -c --quiet rt.tar.xz.sha256) >&2 || { echo "repr-llvm: rt.tar.xz does not match its pin" >&2; return 1; }
   d=$root/.tmp/repr-llvm/rt/$(cut -c1-16 "$rt_ir/rt.tar.xz.sha256")
-  if [ ! -f "$d/.ok" ]; then rm -rf "$d"; mkdir -p "$d"; xz -dc "$rt_ir/rt.tar.xz" | tar -xf - -C "$d" && : > "$d/.ok"; fi
+  if [ ! -f "$d/.ok" ]; then
+    # GG5 (2026-12-16): one unpacking at a time (several llvm steps of a clean run call rt_pack together), checked again once the
+    # lock is ours, unpacked into a directory of the process's own and published by one rename
+    mkdir -p "${d%/*}"
+    ( flock 9
+      [ -f "$d/.ok" ] || { rm -rf "$d" "$d.$$"; mkdir -p "$d.$$" && xz -dc "$rt_ir/rt.tar.xz" | tar -xf - -C "$d.$$" && : > "$d.$$/.ok" && mv "$d.$$" "$d"; }
+    ) 9> "$d.lock" || { rm -rf "$d.$$"; return 1; }
+  fi
   bad=$(awk -F'\t' -v r="$root" -v hw="$root/test/llvm/hw.list" 'BEGIN { while ((getline l < hw) > 0) { split(l, a, "\t"); H[a[1]] = a[2] } }
       { p = ""; s = $2
         if (sub(/^checkout:/, "", s)) p = r "/" s

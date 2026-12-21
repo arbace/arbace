@@ -390,7 +390,12 @@
         (loop []
           (let [t (lex/scan (.-s p))]
             (if (= (ch t) :eof)
-              (do (aset l 0 [t]) (aset l 1 true))
+              (if (.isEmpty out)
+                (do (aset l 0 [t]) (aset l 1 true))
+                ;; Arbace (after-tag 247): a last line whose new-line a backslash spliced away is a line all the same (gcc warns,
+                ;; "backslash-newline at end of file"; cc drops its tokens): its tokens, then the new-line it lacks, the end next
+                (do (.add out (Tok. \newline "\n" (.-sep t) (.-pf t) (.-po t) (.-m t) (.-hs t)))
+                    (aset l 0 (vec out))))
               (do (.add out t)
                   (if (= (ch t) \newline) (aset l 0 (vec out)) (recur))))))
         (ch (first (aget l 0)))))))
@@ -1271,8 +1276,12 @@
     (case (ch t)
       (:CHARCONST :LONGCHARCONST) (do (ts-shift s)
                                       (let [v (char-const-value c t)]
-                                        ;; Arbace (CS143): a u8 character constant is unsigned in #if (C23 6.4.4.5)
-                                        (if (and (= (ch t) :CHARCONST) (.startsWith ^String (src t) "u8")) (UVal. v) v)))
+                                        ;; Arbace (CS143): a u8 character constant is unsigned in #if (C23 6.4.4.5), and a u or U one
+                                        ;; (queue 874); an L one is the target's wchar_t, an int: from 0x80000000 negative (libcpp's
+                                        ;; wide_str_to_charconst)
+                                        (cond (= (ch t) :CHARCONST) (if (.startsWith ^String (src t) "u8") (UVal. v) v)
+                                              (.startsWith ^String (src t) "L") (if (>= (long v) 0x80000000) (- (long v) 0x100000000) v)
+                                              :else (UVal. v))))
       :IDENTIFIER
       (do (ts-shift s)
           (let [nm (src t)]
@@ -1334,8 +1343,8 @@
                       (if (= (ch (token s)) \))
                         (do (ts-shift s) (if (has-include? c t arg (= nm "__has_include_next")) 1 0))
                         (do (eh c (str (pos-str (token s)) ": expected ')'")) 0)))))
-              ;; Arbace: true and false are 1 and 0 in C23's #if (6.10.1)
-              (and (= nm "true") (or (#{:c23 :gnu23} (:std (.-cfg c))) (:cxx (.-cfg c)))) 1 ; Arbace (CX2): C++ too
+              ;; Arbace: true and false are 1 and 0 in C23's #if (6.10.1); nullptr is an identifier there, 0
+              (and (= nm "true") (or (#{:c23 :gnu23 :c2y :gnu2y} (:std (.-cfg c))) (:cxx (.-cfg c)))) 1 ; Arbace (CX2): C++ too
               (= (rune-of s) \()
               (loop [] (ts-shift s) (case (ch (token s)) (\) :eof) (do (ts-shift s) 0) (recur)))
               :else 0)))

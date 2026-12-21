@@ -50,7 +50,9 @@ G=1048576
 # hold until the test lets it go (go NAME; at most 10 minutes)
 cat > "$T/job" <<'EOF'
 #!/bin/bash
-fds=$(ls -l /proc/$$/fd 2>/dev/null | grep -cE 'big\.lock(\.[0-9]+)?$')
+# the case's lock only ($D/big.lock and its slots): a job run under the gate inherits the host's own big lock's descriptor too
+# (GG5's third clean run, 2026-12-16: "slot descriptors 2 2 2 2")
+fds=$(ls -l /proc/$$/fd 2>/dev/null | awk -v l="$(dirname "$LOG")/big.lock" '{t = $NF} t == l || (index(t, l ".") == 1 && substr(t, length(l) + 2) ~ /^[0-9]+$/) {n++} END {print n + 0}')
 echo "$1 start $(date +%s%N) ${ARBACE_HEAVY_SLOT:-0} ${ARBACE_HEAVY_HELD:-} $fds" >> "$LOG"
 case $2 in
   hold) for _ in $(seq 12000); do [ -e "$LOG.go.$1" ] && break; sleep 0.05; done ;;

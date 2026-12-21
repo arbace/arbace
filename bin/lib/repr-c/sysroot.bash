@@ -29,6 +29,11 @@ c_arbace_sysroot() {
          (cd "$m" && find include arch/generic/bits arch/x86_64/bits obj/include/bits -type f -name '*.h' | LC_ALL=C sort | xargs sha256sum); } \
        | sha256sum | cut -c1-16)
   d=$root/.tmp/c-target/$k
+  mkdir -p "$root/.tmp/c-target"
+  # GG5 (2026-12-16): one assembly at a time (a function of long-running processes: a subshell holds the lock, not the process), the
+  # sysroot checked again once the lock is ours; a sysroot is replaced only while no one has it
+  [ -f "$d.ok" ] || (
+  flock 9
   if [ ! -f "$d.ok" ]; then
     st=$d.$$; rm -rf "$st"; mkdir -p "$st/usr/lib/arbace/include" "$st/usr/include/bits"
     awk 'NF' "$root/c/target/search.txt" > "$st/roots.txt"
@@ -44,6 +49,7 @@ c_arbace_sysroot() {
     done
     rm -rf "$d"; mv "$st" "$d"; : > "$d.ok"
   fi
+  ) 9> "$root/.tmp/c-target/lock.${d##*/}" || return 1
   export ARBACE_C_SYSROOT=$d
 }
 
@@ -62,6 +68,9 @@ c_gcc_sysroot() {
   [ $rc = 2 ] || { cat "$TMPDIR/c-sysroot.err" >&2; return 1; }
   # the store lacks the pack: the host's files, when each is the manifest's, staged as the pack would unpack
   d=$root/.tmp/c-sysroot/$(sha256sum < "$man" | cut -c1-16)
+  mkdir -p "$root/.tmp/c-sysroot"
+  [ -f "$d.ok" ] || (
+  flock 9
   if [ ! -f "$d.ok" ]; then
     st=$d.$$; rm -rf "$st"; mkdir -p "$st"
     while IFS=$'\t' read -r id _; do
@@ -73,6 +82,7 @@ c_gcc_sysroot() {
       || { echo "c: no headers pack in $(oracle_store), and the host's headers are not the pack's ($(head -1 "$TMPDIR/c-sysroot.err")): bin/oracle-records fetch c-headers-gcc15" >&2; rm -rf "$st"; return 1; }
     rm -rf "$d"; mv "$st" "$d"; : > "$d.ok"
   fi
+  ) 9> "$root/.tmp/c-sysroot/lock.${d##*/}" || return 1
   export ARBACE_C_SYSROOT=$d
 }
 

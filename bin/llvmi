@@ -114,9 +114,16 @@ pinned() {
   [ -f "$irdir/$pk.tar.xz" ] || { echo "llvmi: no $irdir/$pk.tar.xz (bin/llvmi ir-make $pk)" >&2; return 1; }
   if [ ! -f "$d/.ok" ]; then
     (cd "$irdir" && sha256sum -c --quiet "$pk.tar.xz.sha256") >&2 || { echo "llvmi: $pk.tar.xz does not match its pin" >&2; return 1; }
+    # GG5 (2026-12-16): one unpacking at a time (steps of a clean run's chains share a WORK), checked again once the lock is ours,
+    # unpacked into a directory of the process's own and published by one rename
     # -m: the files dated now, not the pack's 1970 (a WORK under TMPDIR, controls-test's, lost its modules to the gate's cheap
     # prune of TMPDIR's files older than 2 days, gate_cache_cap, run before another step: stack-w2's llvm-controls-test, 2026-11-17)
-    rm -rf "$d"; mkdir -p "$d"; xz -dc "$irdir/$pk.tar.xz" | tar -xmf - -C "$d" && : > "$d/.ok"
+    mkdir -p "${d%/*}"
+    ( flock 9
+      if [ ! -f "$d/.ok" ]; then
+        rm -rf "$d" "$d.$$"; mkdir -p "$d.$$" && xz -dc "$irdir/$pk.tar.xz" | tar -xmf - -C "$d.$$" && : > "$d.$$/.ok" && mv "$d.$$" "$d" || { rm -rf "$d.$$"; exit 1; }
+      fi
+    ) 9> "$d.lock" || return 1
   fi
   bad=$(awk -F'\t' -v c="$c." -v root="$root" -v tx="$tx" 'index($1, c) == 1 {
           s = $2; p = (sub(/^checkout:/, "", s) ? root "/" s : (sub(/^torture:/, "", s) ? tx "/" s : ""))
@@ -167,10 +174,17 @@ rt_torture() {
     want=$(sed -n '/^ {:gcc-15.2.0$/,/:sha256/s/^ *:sha256 "\([0-9a-f]*\)".*/\1/p' "$root/test/c/corpora.edn" | head -1)
     [ -f "$t" ] || { echo "llvmi: no $t (gcc 15.2.0's tarball, test/c/corpora.edn's :gcc-15.2.0)" >&2; return 1; }
     [ "$(sha256sum < "$t" | cut -c1-64)" = "$want" ] || { echo "llvmi: $t is not the pinned gcc-15.2.0 tarball" >&2; return 1; }
-    rm -rf "$d"; mkdir -p "$d"
-    awk -F'\t' -v e="$e" '$2 ~ /^gcc15:/ { f = $2; sub(/^gcc15:/, "", f); if (!s[f]++) print e "/" f }' "$rt_builds" > "$d.names"
-    tar -xJf "$t" -C "$d" -T "$d.names" || return 1
-    rm -f "$d.names"; : > "$d/.ok"
+    # GG5 (2026-12-16): one extraction at a time (the llvm chains of a clean run share .tmp/llvmi/rt-gcc15), checked again once the
+    # lock is ours, extracted into a directory of the process's own and published by one rename
+    mkdir -p "${d%/*}"
+    ( flock 9
+      if [ ! -f "$d/.ok" ]; then
+        rm -rf "$d" "$d.$$"; mkdir -p "$d.$$"
+        awk -F'\t' -v e="$e" '$2 ~ /^gcc15:/ { f = $2; sub(/^gcc15:/, "", f); if (!s[f]++) print e "/" f }' "$rt_builds" > "$d.$$.names"
+        tar -xJf "$t" -C "$d.$$" -T "$d.$$.names" || { rm -rf "$d.$$" "$d.$$.names"; exit 1; }
+        rm -f "$d.$$.names"; : > "$d.$$/.ok"; mv "$d.$$" "$d"
+      fi
+    ) 9> "$d.lock" || return 1
   fi
   echo "$d/$e"
 }
@@ -404,6 +418,9 @@ export -f run1 run_budget run_args run_env; export root llvmi_env
 # LL9a"); C's own prepare does the same since the C crop's target (c/README.md) and then takes over
 musl_prepare() {
   local d=$root/.tmp/ci-musl m=$root/.tmp/ci-musl/musl-1.2.6 tb sum c1
+  # GG5 (2026-12-16): one preparation at a time (bin/ci musl prepare's own lock, the same file), the tree checked again once the lock is ours
+  mkdir -p "$d"
+  ( flock 9
   if ! { [ -f "$m/obj/include/bits/alltypes.h" ] && [ -f "$d/ldbl53/bits/float.h" ] && [ -f "$m/config.mak" ] && grep -qx 'ARCH = x86_64' "$m/config.mak"; }; then
     sum=$(sed -n '/:musl-1.2.6/,/:top/s/^ *:sha256 "\(.*\)"/\1/p' "$root/test/c/corpora.edn")
     tb=${CI_MUSL_TARBALL:-$d/musl-1.2.6.tar.gz}; c1=$main/.tmp/c1/musl/musl-1.2.6.tar.gz
@@ -420,6 +437,7 @@ musl_prepare() {
     mkdir -p "$d/ldbl53/bits"; cp "$m/arch/arm/bits/float.h" "$d/ldbl53/bits/float.h"
     echo "llvmi: musl's configure products derived without a compiler in $m"
   fi
+  ) 9> "$d/prepare.lock" || return 1
   "$root/bin/ci" musl prepare
 }
 

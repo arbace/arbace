@@ -178,7 +178,13 @@ out=$(cd "$root" && OI_PINS_ATTESTED=$W/pins.tampered bin/oi pins 2>&1); expect 
 out=$(cd "$root" && OI_PINS_ATTESTED=$W/pins.stale bin/oi pins 2>&1); expect "pins: an attested row with no pin is stale" 1 '^STALE aot gone/program' "$out" $?
 out=$(cd "$root" && OI_PINS_ATTESTED=$W/pins.tampered bin/oi divergences 2>&1); expect "pins: bin/oi divergences runs the pins' check" 1 '^PIN ' "$out" $?
 out=$(cd "$root" && OI_PINS_ATTESTED=$W/pins.tampered bin/oi suite divergences 2>&1); expect "pins: bin/oi suite divergences runs it too" 1 '^PIN ' "$out" $?
-head -1 "$root/test/ocaml/pins-attested.tsv" | grep -q '^# attested .*oi-program=[0-9a-f]\{12\}.*aot-suite=[0-9a-f]\{12\}' || { echo "FAIL pins-attested.tsv has no header with the commit and the runs' keys"; bad=1; }
+# (the header names the keys of the runs --attest read, those of the current key that were present, so a level's key only where the file has that
+# level's rows: no oi pin since queue 476, 2026-11-20, so bbc2af518's header names aot-program and aot-suite alone)
+h=$(head -1 "$root/test/ocaml/pins-attested.tsv")
+case $h in '# attested '*', keys of the runs: '*) ;; *) echo "FAIL pins-attested.tsv has no header with the commit and the runs' keys"; bad=1 ;; esac
+for lv in $(awk -F'\t' '$0 !~ /^#/ { print $1 }' "$root/test/ocaml/pins-attested.tsv" | sort -u); do
+  printf '%s\n' "$h" | grep -q " $lv-\(program\|suite\)=[0-9a-f]\{12\}" || { echo "FAIL pins-attested.tsv's header names no key of a $lv run, and the file has $lv rows"; bad=1; }
+done
 # --attest takes only rows of a run whose key file is the current key (re-review 072's finding 1: the runs are fabricated here, in $W, with a fake current
 # key: the case reads nothing of .tmp, so a fresh checkout runs it): current runs are attested and equal the committed rows, a stale one is skipped,
 # said, and refused with no file written

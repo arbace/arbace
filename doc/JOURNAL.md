@@ -538,3 +538,196 @@ definitions 13,348 (the 229 inits). The raising did not change.
 
 **Next**: the Mac's look at its two mutations against the new lowering (the morning); CR2's proof, `bin/core-kernel c --record`,
 after the clean run.
+
+## 2026-12-17: GG5's third clean run, and the fixes before the fourth
+
+**The run.** The third whole clean run of `240e8b5ee` ran from 18:22 UTC on 2026-12-15 to 10:07 UTC on 2026-12-17 (39 h 37 min),
+with the 56 GiB floor, a fixed 54 GiB cap and `GATE_MEM_BUDGET_GIB=52`: 500 steps, 357 passed, 64 failed, 79 not run behind a
+failure, the 2 arm64 steps absent, 58 deferred and retried at the end; oom_kill 2 (javad, below); 65 passing steps' audits not
+recorded. It could not give the tag: `j2g-edge` was stale after the trim (below). The second whole run of the same commit
+(2026-12-15, 06:17 to 12:14 UTC) had stopped at its sixth build, `javad-build`, with no fault of the code: the host's balloon held
+MemTotal at 28 GiB and the run's cgroup (26 GiB) killed j2g (dmesg: anon-rss 27.9 GB; 11 steps passed; logs
+`.tmp/gate-clean/gg5-1215-0617.logs/`). From it came the floor (a run starts only at MemTotal 56 GiB or more) and the cap fixed at
+54 GiB; the user approved the third run on those terms. The user's rulings of the morning: let it finish; then ONE fix commit on
+main, pushed to GitHub, and the fourth whole run (same floor and cap); the backlog fixed before it, by agents in worktrees doing
+light work; `repr-java-roundtrip`'s jdk part re-recorded (about 1 h) and every non-pass classed; then, to need no fifth run: a GT7
+fix round (`--clean --tag ... --only failed`) may complete the tag's record when the fourth run's remaining fixes touch no shipped
+code (arbace/, go/, overlay/, jdk/), so every core-touching fix lands before it; the fourth run starts right after the third ends
+and the re-record, with no heavy pre-proofs, the host frozen (no apk upgrade) while it runs. Logs:
+`.tmp/gate-clean/240e8b5ee8607c327638e4eeb049e73d1b2013f4.logs/` (the step logs in its gate/).
+
+**What failed, by cause** (each fixed on `gg5-fix-1216`, fast-forwarded onto main with this entry):
+- *The trim's leftovers.* `j2g-edge`: jdk/edge.edn still asked for java.nio.ByteOrder (re-recorded, 7ae4fed80; provenance's
+  :jdk-edge). `fixpoint`: j2g's embed scan read a constructor call as an import list, so edge-asked.edn differed by a gensym
+  (056b623e4).
+- *The rotation's subsets.* Six java-interp and six java-compiled-full parts: "N tests' forms not in the read's cache". Their
+  subsets ran files java-read's subset had not read. `java-read` now rotates the union of its fed steps' subsets (`:rotate :feeds`,
+  `feed-problems` in test/gate/plan.ae; 5 new rotation cases, 73 pass; +288 reads, about 75 s) (jinterp-1216, 19d6ffdb2).
+- *The host moved under the pins.* At 06:51 UTC the host's libxml2 went 2.13.9 → 2.15.4 and broke the libLLVM of the pinned trees
+  (rsi-runtime). libxml2 2.13.9 pinned beside LLVM 23.1.5, Chromium, rustc and std's clang 23.1.6 (8e701961e, cf27edf5b); the shared
+  trees re-taken after the run (`bin/repr-llvm llvm take`, `bin/jsi chromium take`, `bin/repr-rust rustc take`, `bin/rsi std-clang
+  take`, 2026-12-17 ~10:20 UTC, each tree's compiler running). The fourth run holds the host frozen.
+- *A fresh clone is not a worktree.* The main checkout looked up only from a linked worktree (GCC's tarball, 051f995d0; rsi's UI
+  pack); the clone's Go cache a directory of its own, never trimmed under a live build (1c2a4cc83, 7a515343d); tests that inherited
+  the gate's environment (f5a48cd9e, be536edbf, 8451d9009, b4960e6a6, 907a80c6d).
+- *Undeclared inputs.* 33 steps' audits found inputs their keys lacked (320d52c98).
+- *The crops' backlog.* Java (repr-java-roundtrip.jdk's compile, javac-platform-rebuild's StAX, javac-verify's records: fced1c644;
+  repr-java-attr.jdk: 45f8ba03a; java-project's A15 and programs-full.classpath: 0f3cb6dcf; suite-aot's java.xml outside classes
+  from the platform's class files, the user's D343-1 (a) amendment: 518576b94); Haskell (5037bc459); C++ (cpp-selftest's
+  concepts-diag, 03623f993); Rust (rsi's std IR as an oracle pack, `bin/rsi std-record|std-verify|std-ir`, recorded at its pin:
+  cf27edf5b, the user's "record it now").
+- *Races in a fresh clone*, found by a read-only sweep of the 286 steps the run had not reached (four read-only agents by crop):
+  unlocked unpacking shared by steps that start together (repr-c's GCC tests 2c3cb3f6b, repr-jvm's pack, javad's variant builds,
+  mlir's corpus, ci's musl, repr-c's sysroots and ccdump, repr-llvm's rt pack, llvmi's trees: 41e03fdcc, 62ff1d9cc, each a lock, a
+  recheck and a publish by rename, proved by concurrent runs from an empty .tmp); x86i's lockstep under the audit's tracer (its
+  PTRACE_TRACEME refused: those rows keep their record under a tracer, judged by the nightly); jvmi-aot-b2j's jls corpus made by no
+  step; jvm-weekly's jvmi work apart from jvm-full's; rv64i-torture after rv64i-essential.
+- *A pin behind its ruling.* Rust's UI IR pack (`test/rust/ir/ui.sha256`) predated C3X-1 (b) (2026-11-23: std re-pinned, 110 → 120
+  units, the samples' and synthetic packs re-made, the UI pack on the "Left:" list): against the current std 91 of 93 programs'
+  x.ll differ, and 34 of 93 reference std symbols the new std keeps internal. The user: re-pin. The pack re-made against the current
+  std, made twice in two places byte for byte (b5f1c75f…), link-ir's thin-LTO ModuleID cut to the file's name (039b7a68f).
+
+**Overnight (12-16/17), by cause.**
+- *Stage 0 behind the checkout.* Stage 0 is seed c8aea390 (printed at arbace-2026 a53c2f839, 2026-11-30); a step that evaluates
+  a namespace changed since reloads it from source on stage 0's older runtime: gcc's limits-*.c and two mutants of them overflowed
+  the evaluated C parse (c-parse, c-roundtrip, their mutants: 411e7bd91, bc328b449), and goi's stub table, compiled into stage 0,
+  warned on every pyi wheel ("no stub left for methods of type func() int", c0c9b0261). Each now runs on the gate's own
+  executable; a re-seed after the tag ends the skew.
+- *The lanes.* Every step runs with the lock held for it (ARBACE_HEAVY_HELD=1): `bin/jvmi night` refused that (6666afb35, it now
+  runs as it is); javad's decompiler over java.base, outside the big lock and with no Go memory limit, grew to 55.7 GB in 53 s and
+  the run's cgroup killed it, in jvm-source.nine and again in jvm-source-weekly (a26bec649: javad at GOMEMLIMIT 30GiB, capped at the
+  gate's admission; the steps' :mem-gib 34 and 44; the nine modules proved under the lanes' settings, 9,857 of 9,857 as the record,
+  peak 30.5 GiB; the limit moves no output, since the decompiler rethrows OutOfMemoryError and jrt throws it only for array and
+  native limits).
+- *Real bugs.* pyi's runtime (feed11d23): the shutdown's set mirror (pyctypes' seqLen looked up `len` after builtins had left
+  sys.modules), `object.__new__()`'s arguments checked on unchecked builtins (a regression of queue 587, dae9ea687), MAP_32BIT,
+  an abstract socket's name, SIGINT's default in the smoke runs; repr/rust's printer put an item-less file's end one line past
+  (93 comment-only files in three corpora, c05fbafd7); hsi's heap-goal floor (75387f07a); cppi (23a2e5f32, fe3ceb8ab); oi's C
+  API intrinsics (196028abf); llvmi's x86_fp80 (f6a3d21d3, the Mac's 671 confirmed on x86_64: unfixed 0 of 5, fixed 5 of 5).
+- *Records behind the tree.* MLIR's quantile control (6c0c16931) and verifier census (eab794036); wai's Go rows
+  (00b3a539f, 4d90cc560: REAP and crops-score); OCaml's rollup and class texts (6aa52f2de, 9c03dffb6, acaa75b07); Python's
+  q-id-keeps-nothing outcome at CPython's pin (09dbab0c0); Haskell's AsyncRerun (e12b9866b); C's run-level budgets measured
+  alone (d781cfdaa, 85a57f62d).
+- *A record made on arm64.* mliri-synth-aot, never run on amd64 since its record (2026-12-08, the arm64 VM, where gc fuses m2g's
+  products): pre-run on the fix branch, 566 of 566 passing but 45 rows' stdout digests other (arith-float's and arith-smallfloat's
+  addf, subf, mulf and divf, complex div, mul and sub, math's sqrt, vector's fma); re-recorded on amd64, the records' target, only
+  those digests changed (e3c5930dc; its message names the rows loosely, this list is exact).
+- *Load.* Bun's seven rows that moved with the host's load, classed by measured times (3b17e2aef, 113cdb961). Two TLS idle-timeout
+  rows hang about one run in ten alone, a real jsi hang: left unclassed (the user's RISK-1 (a)), classed in a GT7 round only if
+  they fail.
+- *Disk.* 13 GB free at 02:04; 58 steps deferred at 02:58 (22.4 GiB, under the 25 GiB floor) and retried at the run's end. Freed
+  without touching a running step's trees: the Ghidra demo's and kernel-demo's work archived (9.6 GB → 2.08 GB, 1.9 GB → 244 MB,
+  their entries counted), kernel-demo's Linux trees (the tarball kept), merged worktrees (their logs in .tmp/keep/worktrees-1217).
+- *Pre-runs.* The steps the run left notrun were run on the fix branch: jvmi-essential 911/911, ocaml-judges and oi's AOT, and the
+  whole Haskell chain (haskell-iface-own alone 3 h 45 min), all passing.
+
+**Alternatives.** A fifth run (the user: a GT7 fix round instead, when nothing shipped changes); heavy pre-proofs of the fixes
+(the user: start at once); the UI pack left out of the clean run (the user: re-pin); moving std's pin back (would undo C3X-1 (b)).
+
+**Disk.** Free disk fell to 26, 24 and 20 GB as java-compiled-full built (the clone's Go cache 19 GB, its TMPDIR 15 GB). Freed: the
+shared /root/.cache/go-build (18 GB → 6 MB: no running build used it, each go process's environment checked), merged worktrees
+(their logs kept in .tmp/keep/worktrees-1216), the finished flat record's work. Later the floor did defer: at 02:04 (13 GB free) and
+from 08:20 (the disk at 0 GB while jvm-aot's shard builds and a pre-run's MLIR AOT work shared it; no step logged ENOSPC) 58 steps
+waited and were retried at the end, one at a time; the gate's cheap prune freed 12 → 40.9 GB at 09:03. Freed by hand: queue and
+seed-source scratch clones, worktrees' Go-host and MLIR caches (11 GB).
+
+**The run's end, and what it still showed (12-17).** The end-of-run retry ran the 58 deferred steps one at a time; its last
+chain, JavaScript's, failed at jsi-check and left eight notrun. Not the tracer, though strace aborted thrice (PTRACE_LISTEN):
+jsi check's two default shards of 46,190 runs each spent 1,379 s of CPU against their 1,200 s limit and reached `ulimit -v`'s 4 GiB
+(jsi's heap grows over a batch), and the thousands of runs then retried alone are where the trace aborted. Measured: 6,000 runs take
+49 s of CPU untraced and 52 s under the audit's own strace, with two shards and the agent shards beside. At `--jobs 8`: 248 s, each
+shard 320-361 s of CPU and about 1 GB (ee5ea46b6, its :mem-gib 3.5 → 8).
+
+The JS chain's full steps had never passed through the gate on this host (the crop was built on the Mac). Pre-run on the fix branch,
+capped: jsi-check and jsi-aot pass (246 s, 7.5 GiB; 985 s, 6.4 GiB), jsi-ucd passes; js-read was killed at a 4 GiB cap (declared
+1.5) and ran again at 16 GiB: rc 0, 681 s, the tree's peak 7.1 GiB (four shards of about 1.2 GB); js-ts (3.7 GiB), js-page, jsi-page
+(1.6 GiB), jsi-shim and jsi-programs (at its 4 GiB cap) pass, their declarations raised to what they took (js-read 7, js-ts 4,
+jsi-page 2, jsi-programs 4, jsi-bun 3); jsi-bun, its controls grown to 686 since JS11 (a few held only at their 300 s timeout),
+passes too: 396 of 396 rows, 686 of 686 controls, 3,325 s. jsi-bun-aot (4,893 s) filled an 8 GiB cap, two rows unclassed at it, a
+leak measure and a timeout (declared 8 GiB now; classed in a GT7 round only if they fail); wai-aot and wai-go-aot pass.
+
+**The steps' table.** The planner and the audit read test/gate/steps.edn; a crop's fragment is spliced into it once and kept beside
+it. Compared as data, two of the fix branch's fixes had reached only the fragments: jvm-source's memory (a26bec649: at the table's
+4 GiB, javad's limit, capped at the admission, would have been 4096 MiB) and rv64i-torture's :needs (cafa0f400); both now in the
+table (ee5ea46b6). What still differs is what differed at 240e8b5ee. The 65 passing steps whose audits found undeclared inputs
+were judged again against the fix branch (gate.audit over the run's own traces, JDK and GATE_ALL_PARTS as the gate sets them): 62
+passed as they stood, three were declared (javad-check's :jdk, its P1 reference run on jdk26u's JVM; ocaml-read's checks part, whose
+embed-check loads arbace.j2g.embed; jsi-ucd's platform pin), so all 65 pass. (ee5ea46b6's message counts 61 and four, with
+rv64i-torture among the four: its audit already passed, its :needs a separate fix.) The loads, every audited step's closure,
+made again from the run (9eef011bb: 538, 406 of them this run's).
+
+**The jdk round trip re-recorded** (the user's ruling, made with the third run's javac tool by the user's choice, 12-17; f1ca70a5d):
+4,860 s. Its forms level crashed once the originals compiled: classify-classes described each class file's
+difference with the host's `javap`, which this host lacks and the contract keeps out of check time; it now reads repr/jvm's symbolic
+forms (one line an instruction, the pool by its entries), loaded only when a class differs, and the forms level's comparison was
+recorded again from the same trees (205 s). Every non-pass is in the known files with its reason: forms 56 and 62 missing (the 62
+files javac rejects), ae 321 and 62 missing, classes 1,449 (each with what differs), anew 88 (each javac's rejection); 17 known
+differences now pass. Both levels pass in check mode against the new records. The fix branch's repr/java decls change may move
+rows under the fourth run's tool; if so, a record fix in a GT7 round.
+
+Also before the fourth run: the pinned toolchain trees re-taken (LLVM 23.1.5, Chromium, rustc 1.99.1, std's clang 23.1.6, each
+compiler run), mliri-synth-aot's record made on amd64 (e3c5930dc).
+
+**Next**: this commit on main, pushed to GitHub (the user's approval of 2026-12-16); the fourth whole clean run on it, the host
+frozen from its start to its end.
+
+## 2026-12-17: the core's D3 ruled; the Mac's next tasks
+
+The user ruled the core plan's third batch (doc/core/PLAN.md §4, D3, before CR6 and CR10), each on the survey's recommendation
+(doc/CORE-SURVEY.md, CRS19-CRS21): CRS20 (b), a binary encoding of forms after MLIR's bytecode, the text canonical and text <->
+binary byte for byte; CRS21 (b) now and (c) after, a content key per unit at every stage with per-unit summaries in place of
+whole-program analyses, then structural sharing in memory (stable ids the identity, hashes the keys: go-whim's measured design);
+CRS19 (c), readers and printers as separately compiled crop programs attached over a pipe ((a) kept for development, (b) for the
+core and its evaluator, (d) research after the own back end). Alternatives: text only, an off-the-shelf format (CBOR, Transit,
+Fressian: none knows the reader's symbols, metadata and positions); whole-program builds as now; every crop compiled into the
+executable (858 MB, every crop's change moving the keys) or evaluated (the Rust front 81% in the evaluator).
+
+The same morning the user confirmed the night's 35 decisions taken on their recommended options (675's goi, scm, py, oi and jsi
+slices; 670-D10 to D22; RISK-1 (a)) and ruled 676's three (D1 (b), D2 (a), D3 (b)). New tasks for the Mac (queue at e048af66a): 677
+(jsi's TLS idle-timeout hang and the loop's stalls), 678 (crt's half-precision NaNs; ldexpl into x87's subnormals), 675's slices 6
+and 7, 679 (CR6). All of it on branches, merged after the tag.
+
+Later that day the Mac finished and the user ruled, each on the recommendation unless named: CR6 (the core's binary forms and units,
+task 679) D1-D13, its phase 2 P1-P10 (cr6-p2-1217: the `.aeb` container, every committed forms tree, 11,802 files, round trip byte
+for byte at 91% of the text's size; 56 C programs split, linked and lowered per unit byte for byte) and P11-P12 (cr6-cr4a-1217:
+CR4a's per-program corpus judge, `--units`); 678-D1/D2 (crt-f16-678-1217); 675's FMA slices: F1-F3, M1-M5 and M6 (d)
+(fma-goimath-1217: goi's math made gc-amd64's bits on every host, amd64's Exp and Log ported into gomath/gcamd64, S9-1..S9-6), slice
+8 (fma-wai-1217, W8-1..W8-3), js/bun's follow-up (fma-jsi-bun-1217, B1-B3) and slice 10 (fma-ci-1217: fmacheck honours //go:build,
+ci's four products and crt's one, C10-1..C10-5); 670-D23..D40 and 680-D1..D4 (c-sx-680-1217); 677, jsi's TLS idle-timeout hang (the
+fourth run's RISK-1): D1 (a) the wait for a request yields to the loop's turns first, D2 (a) a timer late by 100 ms runs before the
+next completion, D3 (a) both rules guarded by driver faults and samples, D3-E (a) in --essential (jsi-tls-677-1217, jsi-tls-d3-1217;
+7 hangs in 32 runs before, none in 255 after), D4 (a) glob-walk-speed's limit to 1,500 ms once x86_64 is measured; wai's forms
+re-read to today's reader (wai-forms-1217): WF-1 (b), the 203 dropped comments put back by hand rather than lost, WF-2..WF-6; K2's
+statement-expression jumps (k2-sxj-1217: four ways c2r printed wrong Rust, fixed): sxj-1 (b), ci's stmt-expr-jumps.c as a derived
+fixture, sxj-2 (a). All on branches, merged after the tag.
+
+## 2026-12-17: the core's D4 ruled
+
+The core plan's fourth batch (doc/core/PLAN.md §4, D4, before CR7-CR9; the plan and survey on the core branches, mac/cr6-cr4a-1217
+c3dfc96ca), brought to the user with a brief written from doc/CORE-SURVEY.md (CRS4-CRS7, CRS10-CRS12), doc/core/INVENTORY.md and
+what CR1-CR6 built (doc/core/SPEC.md); the brief is kept in the queue (reports/d4/d4-brief-1217.md). The user ruled each on the
+brief's recommendation:
+- CRS7 (b), delimited control the one control primitive, with two additions CR2 left waiting: a `:control` mark in the operations'
+  definitions (terminator, may unwind, may suspend, may capture), without which no pass may move anything across a return, jump,
+  call or setjmp; and one-shot or multi-shot an attribute of `dc/capture`, one-shot compiled on Go's public `iter.Pull` as jsi's
+  coroutines already are (go/arbace/js/rt/coro.ae), not on a runtime patch as the survey had it. Only Scheme and Haskell need
+  multi-shot.
+- CRS12 (a), split: what `lazy/thunk` and `lazy/force` mean (a thunk a write-once place) now, since CR7 meets Scheme's promises and
+  CR9 Clojure's delay and lazy sequences; blackholing and STG's update frames at CR11.
+- CRS11 (a), Go's memory model, with a boundary operation declaring the locks it holds and releases (oicapi's deadlock rule made
+  general) and a place two crops share under Go's model, any difference a recorded class. The facts the survey left out: crt runs
+  C threads one at a time on a deterministic baton (go/arbace/crt/sched.ae), pyi, oi and wai serialise too; only goi and jrt (Go,
+  Java, Clojure) and hsi with -N above 1 run in parallel.
+- CRS4 (b), interface types at boundaries, values CR6's encoding carries, so CR8's boundary and CR10's pipe share one vocabulary;
+  CRS5 (b), adapters generated per signature, keyed by the declaration's unit (CR6).
+- CRS10 (b), each side's encoding explicit, the boundary's string type WTF-8 with a separate bytes type and a defined trap when a
+  crop that requires scalar values receives a lone surrogate: the survey's "Unicode scalar values" cannot carry the lone surrogates
+  CR6 found in jdk/forms (its string table WTF-8 for that reason, SPEC §16.4), and Go's strings are unvalidated bytes.
+- CRS6 (a), handles in the boundary's table, of two kinds as in WebAssembly's component model, `own` (freed explicitly) and
+  `borrow` (released when the call returns; pyi's C API proxies already work so), pinned byte arrays the zero-copy case.
+Alternatives: per-crop control kept (a), with the core only marking it; laziness decided whole at CR11; one logical thread at the
+core (crt's baton for all); one universal value model or calling convention; one string type for every crop; raw pointers across
+the boundary with the collector told. The brief also found data to correct: the inventory's report merges a candidate's default
+axes into each entry (test/core/inventory.ae), so OCaml's one-shot effect captures and C++'s coroutine frame count as multi-shot;
+asm-amd64.edn classes monitor/mwait as Go's memory model (a hardware wait under x86-TSO); the inventory sees no boundary or lock
+(the bridges and the GIL, baton and oi lock are runtime code, not form heads). Those go with the core's next work, after the tag.

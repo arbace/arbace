@@ -1,0 +1,178 @@
+# 884's programs run, and the shapes beside C's link's rules (queue 885)
+
+Queue 884 (data/884/run) wrote nineteen programs for the shapes beside C's link's rules, and the main host ran them with gcc 15.2
+and clang 23 (data/884/answers-amd64.txt, 2026-12-21, x86_64, Alpine gcc 15.2.0 and clang 23.1.5 at their pins):
+
+    for f in r*.c; do b=${f%.c}; if gcc -std=gnu23 -w -O0 $f -o d.out 2>e.txt; then ./d.out; echo "$b status $?"; else echo "$b error: $(grep -m1 -E 'error|undefined reference' e.txt)"; fi; done
+
+and the same with `clang`. Queue 885 makes ci follow gcc's answer on each: r12 (`roundeven` declared by its plain name and
+called on a constant: folded as the builtin, 2), r17 (an asm with no output evaluates its input, 5: test/c/judge/asm-inputs/)
+and r19 (an object only declared and read: the link refuses `ug`). The other sixteen were gcc's already.
+
+The rest are queue 885's, beside those rules, and the main host ran them too (data/885/answers-amd64.txt, 2026-12-21, the same
+command with each row's `-std`):
+
+- y-shapes-run.c: 884's y01 to y09, y15 and y19 (test/c/judge/dead-code/) as statements of one program that defines neither
+  `und` nor `ug`: gcc drops every reference to them, so it links; `side ()` is called twice all the same (status 2). clang
+  keeps `und` (its link refuses it).
+- r12 and roundeven-plain-spellings.c at -std=c17: the plain names are no builtins before C23 in ISO C (builtins.def's
+  DEF_C23_BUILTIN), so musl's missing roundeven refuses the link; at gnu23 the three spellings fold (4 + 20 - 200 + 400 = 224;
+  clang folds none). roundeven-plain-volatile.c: not a constant, the library's function called, which musl lacks.
+- roundeven-plain-defined.c and roundeven-plain-defined-after.c: the unit defines `roundeven` (before the call, after it).
+  gcc folds the call all the same (2 and 2: the declaration matches the builtin); clang calls the definition (12 and 12).
+  The name is reserved (C23 7.1.3), the program's behaviour undefined, and either answer conforms: the user ruled roundeven
+  as gcc (decision 98, 2026-12-21; doc/c/SPEC.md §7.9), and ci gives 2 for both since queue 891 (12 before). The note column
+  marks the two rows `decision 98`.
+- Queue 891's four, which still call the unit's definition (read from gcc's c-decl.cc and c-common.cc; the main host ran
+  them with gcc 15.2 and clang 23, data/891a/answers-amd64.txt: gcc 12 on each): roundeven-plain-defined.c at `-std=gnu23
+  -fno-builtin` (the row's std column holds the option after a space), roundeven-plain-defined-volatile.c (no constant),
+  roundeven-plain-defined-static.c (a static definition discards the builtin) and roundeven-plain-defined-oldstyle.c (so does
+  an old-style definition no prototype precedes). clang gives 12 on the first three and refuses the fourth at gnu23 ("unknown
+  type name 'x'": C23 removed old-style definitions, which gcc still accepts in gnu23).
+- obj-*.c, C's link's object rule (doc/c/SPEC.md §7.8): an undefined object referenced from what gcc -O0 keeps refuses the link
+  (obj-array-unknown, an `extern int ug[]`; obj-initializer, a file-scope `&ug`; obj-static-fn, an uncalled static function's
+  read, gcc -O0 emitting it, clang not: 0); a weak one does not (obj-weak, obj-block-weak: address 0), nor a tentative
+  definition (obj-tentative), a definition after the use (obj-defined-later, obj-array-defined), a reference gcc drops
+  (obj-dead, obj-addr-cond: `!&ug` folded false; obj-statements: `ug; (void) ug; &ug;`, neither built nor run), an uncalled
+  static inline function's (obj-static-inline), or musl's objects (obj-libc: errno, environ, stdin, stdout, optind).
+- e*.c, item 318 (the non-author review of 884, 885 and 891 (a), its F2; the main host ran them with gcc 15.2 and clang 23,
+  data/c-line-review/answers-amd64.txt, 2026-12-21, the same command at gnu23): a folded condition without side effects that
+  names an object its unit does not define is its constant of any arithmetic type (doc/c/SPEC.md §7.8). e1 (an `__int128`
+  `ugw * 0`), e2 (`if ((ug, 0.0))`), e5 (`(ug, 0.0) ? 1 : 6`), e6 (`while ((ug, 0.0))`) and e9 (a `_BitInt(200)` `ugb * 0`)
+  read address 0 on ci until then (status 139), gcc and clang taking the constant's branch; e4 (`(ug, 0)`) and e7 (a
+  `long long` `ugl * 0`) are the int-like controls ci built as their constant since queue 885 (clang keeps e7's `ugl`).
+- f*.c, w*.c and m*.c, data/885f2 (885's F2 round, written on the VM; the main host ran them with gcc 15.2 and clang 23,
+  data/885f2/answers-amd64.txt, 2026-12-21, the same command at gnu23): more folded conditions naming an undefined object.
+  The f's and w's are item 318's too: `while ((ug, 0.0f))`, `do { } while ((ug, 0.0))`, a long double (`(ug, 0.0L)`, and
+  `(ug, 1.0L) ? 16 : 1`), a `_Float128` (`(ug, 0.0f128)`, whose suffix clang refuses), an `__int128` (`(ug, (__int128) 1)`)
+  and an `unsigned _BitInt(100)` `ugu & 0` in `for`; ci read address 0 on each (139) before item 318. The m's are item 327's
+  (decision 86, the user's "drop what gcc 15.2 drops at -O0, and only that"): a complex constant condition, an imaginary
+  constant (`(ug, 0.0i)`, `(ug, 1.0i) ? 13 : 1`) or a constant converted to a complex type (`(_Complex double) 0`, `1`,
+  `(_Complex int) 0`, `(_Complex float) 0`), which gcc folds (its parts' truth values: c_common_truthvalue_conversion) and
+  ci kept, its link refusing `ug`, until item 327 (doc/c/SPEC.md §7.8).
+- q06 and q08, data/885c (item 327's round, written on the VM; the main host ran them with gcc 15.2 and clang 23,
+  data/885c/answers-amd64.txt, 2026-12-21 11:50 UTC, the same command at gnu23): item 332 (decision 86), a long double constant
+  condition below double's range, `if (1e-400L)` (gcc 46, clang's link refuses `nowhere`) and `if ((ug, 1e-400L))` (48 with
+  both). Its x87 value is not 0; ci's cfold read its double, 0, and refused q06's link and gave q08 1 until item 332.
+- q01 to q04, data/885c too: item 333 (decision 86), the complex constants that fold since: `(_Complex double) __builtin_nan
+  ("")` (41: a NaN part is not 0), `-1.0i` (42), `__builtin_complex (0.0, 0.0)` (43: false) and `2.0 * 1.0i` (44); gcc folds
+  each, clang none (its link refuses `nowhere`), and ci's link refused `nowhere` until item 333. x2-imag-ldouble-tiny is the VM's
+  own: `if (1e-400Li)`, an imaginary long double below double's range, which item 327 folded true while ci built the constant
+  from its double, 0, so that its run reached the dead `nowhere` (status 139); since item 333 the builder builds an imaginary
+  constant's part from its exact value (91). The main host ran it with gcc 15.2 and clang 23 (data/885p/answers-amd64.txt,
+  2026-12-21 14:36 UTC, the same command at gnu23): gcc 91, clang's link refuses `nowhere`.
+- c10-nan-lt, data/885p too: item 353 (decision 86), `if (__builtin_nan ("") < 1.0) return nowhere (); return 80;`. gcc 15.2
+  folds a quiet NaN's ordered comparison false at -O0, and so does clang 23 (80 with both), where data/885p's README expected
+  gcc's link to refuse `nowhere` (fold_relational_const declines it under trapping math). ci folded it only in a static
+  initializer, and its link refused `nowhere`, until item 353. Since the 885q fix-up (n22 below) the fold is a condition's
+  alone, not a constant's.
+- c08-real-div-imag, data/885p too: item 353, `if (2.0 / 1.0i) return 78; return nowhere ();`. gcc 15.2 folds a division by a
+  complex constant (2.0 converted to `2.0 + 0.0i` first, then const_binop's do_mpc_arg2 with mpc_div: -2i), so 78; clang
+  23's link refuses `nowhere`. ci folded no division by a complex, and its link refused `nowhere`, until item 353.
+- f1-overflow-fold, data/885p too: item 351 (decision 86), `if (1e308 * 10.0) return 1; return nowhere ();`. The product
+  overflows, and gcc's const_binop folds no overflow under flag_trapping_math (nor a division by 0), so gcc -O0 computes it at
+  run time and keeps `nowhere`, whose link both gcc's and clang's refuse. ci folded the infinity and gave 1 until item 351.
+- n22-constant-p, n20-object-lt-nan and v11-complex-part-overflow, data/885q (the VM's probes for items 353 and 351, main's
+  answers data/885q/answers-amd64.txt, 2026-12-21 15:42 UTC, the same command at gnu23), the 885q fix-up (decision 86):
+  - n22, `return __builtin_constant_p (__builtin_nan ("") < 1.0) ? 122 : 123;`: gcc 15.2 gives 123, so to gcc an ordered
+    comparison with a NaN is no constant, though c10's condition folds; clang 23 gives 122. ci gave 123 before item 353, 122
+    at it, and 123 since the fix-up (the checker's value stays nil, cfold folds the condition).
+  - n20, `double d = 1.0; ... if (d < __builtin_nan ("")) return nowhere ();`: neither gcc nor clang folds an object's ordered
+    comparison with a NaN, and both links refuse `nowhere`, as ci's.
+  - v11, `if ((1e308 + 1.0i) * 10.0) return 1; return nowhere ();`: the real part's product overflows; gcc folds the
+    condition (1), clang's link refuses `nowhere`. ci gave 1 before item 351, refused the link at it, and gives 1 since the
+    fix-up; since 885r (below) by the imaginary part alone, 10.0, the real part's product declined.
+- v13 to v20, data/885r (the VM's probes, main's answers data/885r/answers-amd64.txt, 2026-12-21 16:02 UTC, the same command at
+  gnu23), item 351's complex round and item 362 (decision 86): gcc 15.2 folds a complex condition part by part. c-typeck.cc's
+  build_binary_op splits a real and a complex operand's operation into its parts, const_binop declines a part that overflows
+  or divides by 0 (item 351), and c_common_truthvalue_conversion's `re != 0 || im != 0` is true only through a part that is a
+  constant not 0, whatever the other; a 0 part beside a declined one folds nothing.
+  - v13, `(1e308 + 0.0i) * 10.0`, v15, `(1e308 + 0.0i) + (1e308 + 0.0i)`, and v16, `(1.0 + 1.0i) / 0.0`: no part makes the
+    condition true, and both links refuse `nowhere`; ci gave 13, 15 and 16 at the 885q fix-up, which folded a part's overflow.
+  - v14, `__real__ ((1e308 + 1.0i) * 10.0) > 0.0`: the real part declined, not folded (clang 14).
+  - v17, `__builtin_constant_p ((1e308 + 1.0i) * 10.0) ? 17 : 27`: 27, no complex constant when a part is declined (clang 17).
+  - v18, `static int calls; static int side (void) { calls++; return 0; } ... if (side () + 1.0i) return 18 + calls;`: the
+    imaginary part 1.0 makes the condition true, and the call is made (19); clang's link refuses `nowhere`, and so did ci's.
+  - v19, `(1e308 + 0.0i) * (10.0 + 0.0i)`: MPC's product of two complex constants, which do_mpc_ckconv declines whole.
+  - v20, `__builtin_constant_p (2.0 * 1.0i) ? 20 : 30`: a complex constant is a constant (20 with both); ci gave 30 (item 362).
+- n24 to n27, data/885r too, item 363 (decision 86): an ordered comparison with a NaN constant folds only at the jump that
+  tests it (item 353's c10 rule).
+  - n25, `if (!(__builtin_nan ("") < 1.0)) return 125; return nowhere ();`: gcc's link refuses `nowhere`
+    (invert_tree_comparison refuses the comparison under trapping math, and the jump tests a temporary); clang gives 125,
+    and so did ci, whose cfold folded `!` of the comparison's `:cfv`.
+  - n26, `if (__builtin_nan ("") < 1.0 && 1) return nowhere (); return 126;`: 126 with both (fold's `x && 1` is x).
+  - n24, `__builtin_constant_p (__builtin_nanl ("") < 1.0L) ? 124 : 125`: 125, a long double's comparison no constant either
+    (clang 124); n27, `int x = __builtin_nan ("") < 1.0; if (x) ...`: an object's value, not folded by either.
+- n28 to n31, data/885s (the VM's probes, main's answers data/885s/answers-amd64.txt, 2026-12-21 16:31 UTC, the same command
+  at gnu23), item 363's parity (decision 86): gcc folds the comparison through an even count of inversions (`!`, `== 0`)
+  between the jump and the comparison, and not through an odd one.
+  - n28, `if ((__builtin_nan ("") < 1.0) == 0) return 128; return nowhere ();`: `== 0` of a truth value is its `!`, one
+    inversion, and gcc's link refuses `nowhere` (clang 128).
+  - n29, `if ((__builtin_nan ("") < 1.0) != 0) return nowhere (); return 129;`: `!= 0` is no inversion, 129 with both; ci kept
+    `nowhere` at b05e57fc0, reading `!= 0` as a fresh comparison.
+  - n30, `if (!!(__builtin_nan ("") < 1.0)) return nowhere (); return 130;`: two inversions, 130 with both; ci kept `nowhere`
+    at b05e57fc0 (never under `!`).
+  - n31, `if (__builtin_expect (__builtin_nan ("") < 1.0, 0)) return nowhere (); return 131;`: through `__builtin_expect`'s
+    first operand, 131 with both; ci gave 131 at ae7fabb55 and kept `nowhere` at b05e57fc0 (the 885s round's reading).
+- n38, n44 and n50, data/885t (the VM's probes, main's answers data/885t/answers-amd64.txt, 2026-12-21 17:09 UTC, the same
+  command at gnu23), item 363's parity (decision 86): `== 0` of an operand already inverted does not invert it back, and
+  `== 1` is no inversion.
+  - n38, `if (((__builtin_nan ("") < 1.0) == 0) == 0) return nowhere (); return 138;`: gcc's link refuses `nowhere`, while
+    clang gives 138, and so did ci at 4fc26ea86, counting two inversions.
+  - n50, `if (!(__builtin_nan ("") < 1.0) == 0) return nowhere (); return 150;`: the same over `!x` (clang 150, ci 150 at
+    4fc26ea86).
+  - n44, `if ((__builtin_nan ("") < 1.0) == 1) return nowhere (); return 144;`: 144 with both (fold's `x == 1` of a truth
+    value is x); ci kept `nowhere` at 4fc26ea86, reading `== 1` as a fresh comparison.
+- n47, n49, v34 and v37, data/885t too: what gcc's front end folds to a constant or to the comparison before the jump, which
+  ci kept as no constant at 4fc26ea86 (`nowhere`).
+  - n47, `if ((__builtin_nan ("") < 1.0 && 1) != 0) return nowhere (); return 147;`: fold's `x && 1` is x, and `x != 0` is x
+    (147 with both).
+  - n49, `int n; ... if ((n && 0) == 0) return 149; return nowhere ();`: c_fully_fold's `n && 0` is 0, the object's read
+    dropped (clang's link refuses `nowhere`).
+  - v34, `if (__imag__ 2.0) return nowhere (); return 34;`: a real floating constant's imaginary part is the constant 0.0
+    (clang's link refuses `nowhere`).
+  - v37, `double d = 2.0; ... if (__imag__ (d + 1.0i) > 0.0) return 37; return nowhere ();`: fold's IMAGPART_EXPR of the
+    COMPLEX_EXPR (d + 0.0, 1.0) is 1.0, the real part's read dropped (clang's link refuses `nowhere`).
+- n67, n69 and n71, data/885u (the VM's probes, main's answers data/885u/answers-amd64.txt, 2026-12-21 18:12 UTC, the same
+  command at gnu23), the omit round (decision 86): `(x && 0) == 0` folds whatever x, as n49's object did. c_fully_fold's
+  `x && 0` is fold's omit_one_operand, `(x, 0)` when x has a side effect, and fold_binary takes `(x, 0) == 0` as `(x, 0 == 0)`:
+  the condition is 1 and x is still evaluated. ci kept `nowhere` on the three at fc5d2c58c.
+  - n67, `volatile int n; ... if ((n && 0) == 0) return 167; return nowhere ();`: the volatile read kept (clang's link refuses
+    `nowhere`).
+  - n69, `if ((side () && 0) == 0) return 169; return nowhere ();`: the call kept (clang's link refuses `nowhere`). n69b is the
+    VM's own, gcc's answer owed: n69 with `side ()` counting its calls, `return 168 + calls;`, 169, the call made.
+  - n71, `if ((__builtin_nan ("") < 1.0 && 0) == 0) return 171; return nowhere ();`: the comparison has no side effect and is
+    dropped (171 with both).
+- v43 to v45, v47 and v51, data/885u too, the omit round: c-common.cc's build_real_imag_expr gives `__real__` of an integer or
+  real operand the operand, and `__imag__` omit_one_operand's 0 of its type. ci kept `nowhere` on v43 to v45 and v47 and gave
+  61 on v51 at fc5d2c58c.
+  - v43, `if (__imag__ 2) return nowhere (); return 43;` (43 with both); v44, `double d = 2.0; if (__imag__ d) ...`, d's
+    read dropped (clang's link refuses `nowhere`); v45, `if (__real__ 0.0) ...` (clang's link refuses `nowhere`).
+  - v47, `volatile double vd = 2.0; if (__imag__ (vd + 1.0i) > 0.0) return 47; return nowhere ();`: the volatile read kept,
+    `(vd, 1.0)`, and the condition folds (clang's link refuses `nowhere`).
+  - v51, `static const double cd = 2.0; ... return __builtin_constant_p (__imag__ cd) ? 51 : 61;`: `__imag__ cd` is the
+    constant 0.0 (51 with both).
+  - v49b is the VM's own, gcc's answer owed: `static int calls; static double side (void) { calls++; return 2.0; } ... if
+    (__imag__ (side () + 1.0i) > 0.0) return 40 + calls; return nowhere ();`, 41, the call made; ci's builder built the
+    checker's constant part and dropped the call at fc5d2c58c (40).
+- v24 to v27, data/885s too, item 368 and item 351's complex round (decision 86): gcc judges a complex condition part by part
+  whatever reads its parts, and clang's link refuses `nowhere` on v24 to v26.
+  - v24, `double d = 2.0; ... if (d + 1.0i) return 24;`: the real part `d + 0.0` is read from an object, no constant, and the
+    imaginary 1.0 decides; ci kept `nowhere` at b05e57fc0, its cfold judging the whole condition (const-free?).
+  - v25, `(_Complex float) ((1e308 + 1.0i) * 10.0)`: a conversion keeps the parts one by one, the imaginary 10.0f decides.
+  - v26, `__builtin_complex ((double) side (), 1.0)`: the imaginary 1.0 decides, and side () is called.
+  - v27, `__imag__ ((1e308 + 1.0i) * 10.0) > 0.0`: `__imag__` reads the imaginary part, 10.0 (27 with both).
+
+`answers.tsv`: each program, its `-std` (and its other options), gcc's answer, clang's, ci's, and a note: `status N` (the exit
+status), `link NAMES` (the link refuses the names; gcc's and clang's columns hold the first undefined reference their link
+printed, the command's grep -m1), `error` (the compiler's error; ci's checker refuses r14 as gcc does). clang's is recorded,
+never followed: it differs from gcc's on twelve of 884's nineteen, on five of queue 885's twenty, on one of queue 891's
+four, on one of item 318's seven, on one of data/885f2's thirteen (w3, `error`), on five of data/885c's six (q06, q01 to q04),
+on two of data/885p's four (x2, c08), on two of data/885q's three (n22, v11), on five of data/885r's twelve (v14, v17,
+v18, n24, n25), on four of data/885s's eight (n28, v24, v25, v26), on five of data/885t's seven (n38, n50, n49, v34, v37)
+and on five of data/885u's eight (n67, n69, v44, v45, v47) (doc/c/SPEC.md §7.8). n69b and v49b are the VM's own, their gcc
+and clang columns `-`.
+
+`c.judge-test/link-884-run` (bin/ci judge-test) reads each, links it with musl under its id (arbace.c.runtime/check-unresolved),
+runs it on cirun, and requires ci's column, and gcc's on every row gcc answered.
+Arbace's own, under the EPL-1.0 (LICENSE.md: test/c/judge/), but the r's, queue 884's (data/884/run), Arbace's own as well.

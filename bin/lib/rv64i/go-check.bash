@@ -36,6 +36,9 @@ fi
 [ -n "$nonly" ] || rv64i_ensure || exit 1
 gw=$root/.tmp/rv64i/go gocache=${RV64I_GOCACHE:-$root/.tmp/rv64i/gocache} td=$root/test/asm/rv64i-go
 mkdir -p "$gw" "$gocache"
+# one run at a time in .tmp/rv64i/go (queue 723): a run rm -rf's and rebuilds each NAME's directory and truncates rows.txt, and
+# its controls read them after; on amd64 the essential gate's rv64i-go-essential and rv64i-go-native (two chains) run it at once
+exec {gwlock}> "$gw.lock"; flock "$gwlock"
 sides=(); [ -n "$nonly" ] || sides+=(rv64i); [ -z "$native" ] || sides+=(native)
 csi=${sides[0]} # the side the controls are judged on
 [ -n "$nonly" ] && csi=native

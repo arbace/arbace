@@ -1,0 +1,174 @@
+(ns arbace.kernel.llvm.cpp
+  "C++ on the core (CR5; doc/core/SPEC.md §13.4), the composed path at the fragment level: each program's IR (clang's, from the
+  pinned packs cpp-ir-samples and cpp-ir-gxx-dg-run) lowered as cppi's ci route lowers it (arbace.cpp.run/lower-ll:
+  arbace.cpp.lower's lower-file, *ci* false, the pending-flag protocol), its lowered C read and checked as cppi's ci build reads
+  it (arbace.cpp.run/read-program: C's target ARBACE_C_HOST, arbace.cpp.run/opts at gnu23, the constructors renamed), then judged
+  twice: by arbace.kernel.cstruct (raised into the structured dialect, printed back, typed, lowered; its fragment the original's
+  byte for byte: no runtime here, as `cstruct c --library`), and through its fragment unit (arbace.kernel.llvm/fragment-judge,
+  as `arbace.kernel.llvm fragments`). With a lowered runtime (bin/cppi runtime-ci's library), cstruct's judge is the linked one
+  instead: the program linked with the runtime and musl as arbace.cpp.run links it (build-linked), the node program the
+  original's, and CR2's judge on it."
+  (:require [arbace.string :as str]
+            [arbace.repr.c :as rc]
+            [arbace.repr.c.host :as host]
+            [arbace.c.build :as build]
+            [arbace.c.run :as crun]
+            [arbace.cpp.run :as run]
+            [arbace.kernel.cstruct :as cs]
+            [arbace.kernel.llvm :as kl])
+  (:import (java.io File)
+           (java.util HashMap)
+           (java.util.concurrent ConcurrentHashMap ConcurrentLinkedQueue)))
+
+(set! *warn-on-reflection* true)
+
+(defn c-host
+  "C's target description as arbace.cpp.run's -main loads it: ARBACE_C_HOST, else gcc's test/c/host under ARBACE_C_TARGET=gcc,
+  else Arbace's c/target."
+  [^String root]
+  (host/load-host (or (System/getenv "ARBACE_C_HOST")
+                      (str root (if (= "gcc" (System/getenv "ARBACE_C_TARGET")) "/test/c/host" "/c/target")))))
+
+(defn read-lowered
+  "A program's lowered C read and checked as arbace.cpp.run/read-program reads it (its options, no ci-read bindings, the
+  constructors renamed with the tag \"p\"), in read-tu's shape: {:status :ok :read RD :unit U :path NAME}, RD the read with its
+  constructors renamed (what the unit's forms are checked from), or {:status :read-error|:read-refused|:check-error :message}."
+  [h ^String path]
+  (let [f (File. path)
+        fc (host/file-config run/opts "gnu23")
+        rd (rc/read-c (host/config h fc (.getParent f)) fc (.getName f) false)]
+    (cond
+      (:error rd) {:status :read-error :message (str/join "; " (take 3 (:error rd)))}
+      (:refused rd) {:status :read-refused :message (str (name (:refused rd)) ": " (:message rd))}
+      :else (let [[fs ctors] (run/ctors (:forms rd) "p")
+                  rd (assoc rd :forms fs :ctors ctors)
+                  u (crun/check-read h fc rd)]
+              (if (seq (:errors u))
+                {:status :check-error :message (str/join "; " (take 3 (:errors u)))}
+                {:status :ok :read rd :unit u :path (.getName f)})))))
+
+(defn link-libs
+  "The libraries a program links (arbace.cpp.run's build-one): the runtime's overrides when present, the lowered runtime and
+  musl's, a delay loaded once and shared by every program's link."
+  [h ^String root ^String rtlib]
+  (delay (let [over (str rtlib "/over")]
+           (vec (concat (when (.exists (File. (str over "/index.edn"))) [(run/prebuilt-lib h (run/library over))])
+                        [(run/prebuilt-lib h (run/library rtlib))
+                         ((requiring-resolve 'arbace.c.runtime/library) h root)])))))
+
+(defn link-fn
+  "UNTESTED on the VM (no lowered runtime here): a function of a program's checked units giving its node program as
+  arbace.cpp.run's build-one links it (the runtime's library, its overrides, musl's; build-linked: the constructors' unit, the
+  C++ libraries pruned), printed by build/program-text and normalized as cstruct's linked-text; or {:status :refused :class
+  :message}. libs: link-libs's delay, ONE for the whole run (a delay a program held every program's copy of the runtime live:
+  the main host's first linked run, 6.2 GB at 2 threads). ctors: an atom of the program's units' constructor lists, which the
+  rebuilt units (cstruct's lower) do not carry."
+  [h libs ctors]
+  (fn [units]
+    (let [units (mapv (fn [u c] (if (contains? (:rd u) :ctors) u (assoc-in u [:rd :ctors] c))) units @ctors)]
+      (try (str/replace (build/program-text (run/build-linked h @libs units)) #"Object@[0-9a-f]+" "Object@")
+           (catch arbace.lang.ExceptionInfo e
+             (if-let [c (:ci/refused (ex-data e))]
+               {:status :refused :class c :message (.getMessage e)}
+               (throw e)))))))
+
+(defn cr2-max
+  "The linked mode's cap on CR2's judge of a whole linked program (cstruct's :cr2-max): CSTRUCT_CR2_MAX characters of node
+  text, default 2,000,000 (the main host's first linked runs: a program linked with the lowered runtime, its flat unit printed
+  whole, past 8 GB at 2 threads); past it the verdict is :equal, the node program the original's byte for byte."
+  []
+  (if-let [e (not-empty (System/getenv "CSTRUCT_CR2_MAX"))] (Long/parseLong e) 2000000))
+
+(defn- par
+  "f on each item on `threads` workers, the results in the items' order."
+  [items threads f]
+  (let [q (ConcurrentLinkedQueue. ^java.util.Collection (vec (map-indexed vector items)))
+        out (ConcurrentHashMap.)
+        ws (doall (for [_ (range threads)]
+                    (future (loop [] (when-let [[i x] (.poll q)] (.put out i (f x)) (recur))))))]
+    (doseq [w ws] @w)
+    (mapv #(.get out %) (range (count items)))))
+
+(defn- esc ^String [x] (str/replace (str x) #"[\t\n\r]" " "))
+
+(defn- first-line ^String [x] (let [s (str x)] (subs s 0 (min 200 (count s)))))
+
+(defn- counts [rows] (str/join ", " (for [[v n] (sort-by (comp str key) (frequencies (map second rows)))] (str n " " (name v)))))
+
+(defn judge-all
+  "judge ROOT WORK LIST THREADS [RTLIB]: each line of LIST (ID IR) lowered into WORK/files/ID/lowered.c (the IR copied there
+  first; an ID C line, a path ending in .c, taken as lowered already: bin/core-kernel llvm's modules that unwind), read as cppi
+  reads it, and judged by cstruct (by its fragment; with RTLIB, linked with the runtime and musl) and
+  through its fragment unit. Writes WORK/lower.tsv, WORK/cstruct.tsv and WORK/fragments.tsv (ID RESULT REASON ...). The exit
+  status: 0 when every lowered program passes both judges."
+  [^String root ^String work ^String list threads rtlib]
+  (let [lines (mapv #(str/split % #"\t" -1) (remove str/blank? (str/split-lines (slurp list))))
+        h (c-host root)
+        t0 (System/currentTimeMillis)
+        lowered (par lines threads
+                     (fn [[id ll]]
+                       (let [t (System/currentTimeMillis)
+                             ;; a path ending in .c is lowered C already (llvmi's modules that unwind: arbace.llvm.run's lowering,
+                             ;; C++'s check route, as bin/llvmi links them with C++'s runtime; queue 800)
+                             r (try (when-not (str/ends-with? ll ".c") (run/lower-ll ll))
+                                    (catch Throwable e ["lower-error" "" (str (.getName (class e)) ": " (.getMessage e))]))]
+                         [id (if r (keyword (first r)) :ok) (if r (str (second r) ": " (nth r 2)) "")
+                          (if (str/ends-with? ll ".c") ll (str (.getParent (File. ^String ll)) "/lowered.c")) (- (System/currentTimeMillis) t)])))
+        _ (spit (str work "/lower.tsv") (apply str (for [[id v why _ ms] lowered] (str id "\t" (name v) "\t" (esc why) "\t" ms "\n"))))
+        _ (println (str "core.kernel llvm-cpp: lowered " (count lowered) " programs: " (counts lowered) "; "
+                        (quot (- (System/currentTimeMillis) t0) 1000) " s"))
+        _ (doseq [[id v why] lowered :when (not= :ok v)] (println (str "   " (str/upper-case (name v)) " " id ": " (first-line why))))
+        ok (filterv #(= :ok (second %)) lowered)
+        ;; cstruct's judge: a job a program (cs/run-jobs), by its fragment, or linked with the runtime (cstruct's :link hook)
+        t1 (System/currentTimeMillis)
+        libs (when rtlib (link-libs h root rtlib))
+        jobs (vec (for [[id _ _ c] ok]
+                    (if rtlib
+                      (let [ctors (atom nil)]
+                        [id (fn [] (let [t (read-lowered h c)]
+                                     (when (= :ok (:status t)) (reset! ctors [(:ctors (:rd (:unit t)))]))
+                                     t))
+                         {:link (link-fn h libs ctors) :cr2-max (cr2-max)}])
+                      [id #(read-lowered h c) {:library true}])))
+        rows (cs/run-jobs jobs threads)
+        m (cs/summary rows)
+        dp (cs/defs-problems root (:ops m))
+        _ (spit (str work "/cstruct.tsv")
+                (apply str (for [[id v why cen ms] rows]
+                             (str id "\t" (name v) "\t" (esc why) "\t" (reduce + 0 (for [[kk n] cen :when (re-find #"\." (str kk))] n)) "\t" ms "\n"))))
+        _ (println (str "core.kernel llvm-cpp: cstruct" (if rtlib " (linked with the lowered runtime and musl)" " (by the fragment)")
+                        ": " (count rows) " programs, " (counts rows) "; " (:operations m) " operations; "
+                        (quot (- (System/currentTimeMillis) t1) 1000) " s"))
+        _ (doseq [[id v why] rows :when (not= :pass v)] (println (str "   " (str/upper-case (name v)) " " id ": " (first-line why))))
+        _ (doseq [p dp] (println (str "   DEFS " p)))
+        ;; the fragment unit: each program read again, its fragment raised, printed, read back and lowered byte for byte
+        t2 (System/currentTimeMillis)
+        frows (par ok threads
+                   (fn [[id _ _ c]]
+                     (let [t (System/currentTimeMillis)
+                           [v why n] (try
+                                       (let [tu (read-lowered h c)]
+                                         (if (= :ok (:status tu))
+                                           (let [[v why text] (kl/fragment-judge (build/unit-fragment (:unit tu)) id)]
+                                             [v why (count (re-seq #"\(op " text))])
+                                           [(:status tu) (str (:message tu)) 0]))
+                                       (catch arbace.lang.ExceptionInfo e
+                                         (if (:ci/refused (ex-data e))
+                                           [:refused (str (name (:ci/refused (ex-data e))) ": " (.getMessage e)) 0]
+                                           [:throw (str "ExceptionInfo: " (.getMessage e)) 0]))
+                                       (catch Throwable e [:throw (str (.getName (class e)) ": " (.getMessage e)) 0]))]
+                       [id v why n (- (System/currentTimeMillis) t)])))
+        _ (spit (str work "/fragments.tsv") (apply str (for [[id v why n ms] frows] (str id "\t" (name v) "\t" (esc why) "\t" n "\t" ms "\n"))))
+        _ (println (str "core.kernel llvm-cpp: fragment units: " (count frows) " programs, " (counts frows) "; "
+                        (reduce + 0 (map #(nth % 3) frows)) " operations; " (quot (- (System/currentTimeMillis) t2) 1000) " s"))
+        _ (doseq [[id v why] frows :when (not= :pass v)] (println (str "   " (str/upper-case (name v)) " " id ": " (first-line why))))]
+    (and (every? #(= :ok (second %)) lowered) (empty? dp)
+         (every? #(#{:pass :equal} (second %)) rows) (every? #(= :pass (second %)) frows))))
+
+(defn -main [& args]
+  (case (first args)
+    "judge" (let [[_ root work list threads rtlib] args
+                  ok (judge-all root work list (Long/parseLong threads) (when (seq rtlib) rtlib))]
+              (shutdown-agents)
+              (System/exit (if ok 0 1)))
+    (do (println "arbace.kernel.llvm.cpp: judge ROOT WORK LIST THREADS [RTLIB]") (System/exit 2))))

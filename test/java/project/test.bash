@@ -122,7 +122,7 @@ expect "  (without :outside, no outside.args lines: the fixture of java-project)
 jx=$ctl/jdk-extra.edn
 jxo=(--base "$fx" --root "controls=$ctl")
 expect "A15 :jdk-extra: the plan's first module java.xml, of kind jdk, jdk26u's layers" \
-  bash -c '"$2" plan "$3" "${@:4}" > "$1/jx.plan" 2>&1 && [ "$(sed -n 2p "$1/jx.plan")" = "$(printf "module\tjava.xml")" ] \
+  bash -c '"$2" plan "$3" "${@:4}" > "$1/jx.plan" 2> "$1/jx.plan.err" && [ "$(sed -n 2p "$1/jx.plan")" = "$(printf "module\tjava.xml")" ] \
     && grep -qx "$(printf "kind\tjdk")" "$1/jx.plan" && grep -q "^src.*/src/java.xml/share/classes.*/src/java.xml/unix/classes" "$1/jx.plan" \
     && grep -qx "$(printf "module\tapp")" "$1/jx.plan"' _ "$w" "$jp" "$jx" "${jxo[@]}"
 expect "A15: read --check front: java.xml's cut read by read-jdk, both trees' forms equal" \

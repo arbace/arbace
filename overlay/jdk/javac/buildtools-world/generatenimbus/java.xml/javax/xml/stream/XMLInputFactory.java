@@ -3,7 +3,9 @@
  * stages 2-3 (day)", JCS368 (b)): a tool-world variant for the JDK build's TOOL_GENERATENIMBUS
  * (make/jdk/src/classes/build/tools/generatenimbus) on javac's tool executable, which lacks these classes of StAX and Swing: only
  * what the generator calls, as the API documents it. Read with the generator by bin/javac-vendor gensrc and defined by
- * the interpreter beside it; never part of the platform or the program.
+ * the interpreter beside it; never part of the platform or the program. Its XMLStreamException, XMLStreamReader and
+ * XMLStreamConstants are the tool's own (jdk26u's, in javac's tool world since java-design-1123): the variant of
+ * XMLStreamException this world held was a duplicate definition there (GG5's third clean run), and is gone.
  * Written for the documented Java SE API (https://github.com/openjdk/jdk26u at baf63fb):
  * Copyright (c) the Arbace authors; Eclipse Public License 1.0.
  */
