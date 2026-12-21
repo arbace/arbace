@@ -591,7 +591,9 @@ Queue 871's step 5 (after-tag items 212 to 215), in `bin/repr-llvm check`'s reco
   run had.
   - Now the plan (WORK/list) is read. A planned module without its row fails ("no line").
   - In a whole run (neither `--essential` nor `--only`), a recorded module the plan no longer has fails.
-  - Every family's plan equals its record's ids today: 304 for roundtrip-llvmtest and 1009 for verify-llvmtest, compared by hand.
+  - The families planned from the tree's lists hold the record's ids exactly: roundtrip-llvmtest and text-llvmtest (304),
+    verify-llvmtest (1009) and verify-probes (478), each compared with `comm -3`. The pack rt's four families (roundtrip-rt,
+    text-rt, verify-rt, verify-rt-heldout) are planned from the pack (`rt_list`), which is outside git, and were not compared.
 - **Rule 3** (a known row names the status it expects): a recorded non-pass that came back as another non-pass was only printed
   as "changed". It now fails. Every check record of test/llvm/ holds `:pass` rows only, so no verdict moves.
 
