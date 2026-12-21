@@ -2316,6 +2316,21 @@
               (if (and (= 1 r) (= 1 i)) 1 0)
               (if (or (= 1 r) (= 1 i)) 1 0))))))))
 
+(defn- complex-eq-pv
+  "Item 359's round A, family 7 (decision 86, gcc 15.2's answer data/885z f1d, 5: `d + 1.0i == 2.0i` folds false): `==` (op) or
+  `!=` of the results ra and rb in the complex type t when some parts are no constant, as fold-const.cc's fold_binary compares two
+  COMPLEX_EXPRs or COMPLEX_CSTs part by part (rcond, icond): a part whose comparison is a constant that decides (`==` 0, `!=` 1)
+  decides the whole, omit_two_operands dropping the other parts (their side effects kept: cleaf); nil when none decides. The
+  builder's cfold reads it (:pv); the comparison is no constant (`:v` nil), as before. No feature is noted (feat!) here."
+  [op ra rb t]
+  (binding [*cx* (dissoc *cx* :feats)]
+    (let [pt (:of (unq t))
+          pa (complex-parts ra pt) pb (complex-parts rb pt)
+          d (if (= op '==) 0 1)]
+      (when (and pa pb)
+        (when (some (fn [[x y]] (and x y (= d (:v (binary op x y))))) (map vector pa pb))
+          d)))))
+
 (defn- null-const? [r]
   (and (some? (:v r)) (integer? (:v r)) (zero? (:v r))
        (or (int-type? (unq (:t r)))
@@ -2376,9 +2391,10 @@
         ;; item 353's fix-up (decision 86, gcc 15.2's answers data/885p c10, 80, and data/885q n22, 123): an ordered comparison
         ;; with a NaN constant is no constant outside a static initializer (:v nil, so __builtin_constant_p gives 0), but a
         ;; condition folds it false (:cfv, read by cfold alone), as gcc folds it only when it expands the jump
-        (if (and t (nil? v) (nan-ordered? op ra rb t))
-          (res t-int :v v :cfv 0)
-          (res t-int :v v)))
+        (cond (and t (nil? v) (nan-ordered? op ra rb t)) (res t-int :v v :cfv 0)
+              ;; item 359's round A, family 7 (data/885z f1d): a complex comparison some part decides (`complex-eq-pv`)
+              (and t (nil? v) (complex-type? t) (#{'== '!=} op)) (res t-int :pv (complex-eq-pv op ra rb t))
+              :else (res t-int :v v)))
       ('#{and or} op)
       ;; queue 836: an operand's truth by `const-truth` (a long double denormal below double's range is true)
       (let [tv (fn [r] (let [c (const-truth r)] (if (some? c) c (when (number? (:av r)) (not (zero? (:av r)))))))
@@ -2727,6 +2743,23 @@
   [^String s]
   (boolean (re-matches #"[ \t\n\x0B\f\r]*[-+]?(?:0[xX][0-9a-fA-F]*|0[0-7]*|[1-9][0-9]*)?" s)))
 
+(defn- nan-payload
+  "Item 359's round A, family 7 (decision 86, gcc 15.2's and clang's answer data/885z x3, 1: `__builtin_nan (\"1\")`'s bits
+  0x7ff8000000000001): the double quiet NaN of the tag s (`nan-tag?` holds) with real_nan's payload in its significand's low
+  bits: the tag's number with no sign below 2^51 (under the quiet bit); another (a sign, a larger number: no answer, the VM's
+  probes 885z) keeps the base's NaN, payload 0."
+  [^String s]
+  (let [[_ sg ds] (re-matches #"[ \t\n\x0B\f\r]*([-+]?)(.*)" s)
+        [^String dg rdx] (cond (re-matches #"0[xX].*" ds) [(subs ds 2) 16] (str/starts-with? ds "0") [ds 8] :else [ds 10])
+        dg (str/replace dg #"^0+" "")
+        n (cond (seq sg) nil
+                (empty? dg) 0
+                (<= (count dg) 12) (Long/parseLong dg (int rdx))
+                :else nil)]
+    (if (and n (< (long n) 0x8000000000000))
+      (Double/longBitsToDouble (bit-or 0x7ff8000000000000 (long n)))
+      Double/NaN)))
+
 (defn- call
   "A call's result: the callee's result, its arguments checked."
   [f args form]
@@ -2752,7 +2785,12 @@
         ras (cond (= fname "__builtin_has_attribute") [(ex (first args))]
                   ;; item 378 (decision 86, gcc 15.2's answer data/885v v58, 68): an operand whose value hides a side effect
                   ;; (:eff, `__imag__ (vd + 1.0i)`) is no constant (fold_builtin_constant_p: TREE_SIDE_EFFECTS)
-                  (= fname "__builtin_constant_p") (mapv #(let [x (ex %)] (if (:eff x) (dissoc x :v :cv) x)) args)
+                  ;; item 359's round A, family 7 (data/885z f6g): `x == NaN` with no side effect is fold's constant (:nanv)
+                  (= fname "__builtin_constant_p") (mapv #(let [x (ex %)]
+                                                            (cond (:eff x) (dissoc x :v :cv)
+                                                                  (some? (:nanv x)) (assoc x :v (:nanv x))
+                                                                  :else x))
+                                                         args)
                   :else (mapv ex args))]
     (when (and (nil? ft) (not= :invalid (:k (unq (:t rf)))))
       (err! "called object is not a function or function pointer"))
@@ -2779,10 +2817,12 @@
                   ;; item 333 (gcc 15.2's answer data/885c q01, 41): gcc folds __builtin_nan ("") to its quiet NaN, a constant
                   ;; (builtins.cc's fold_builtin_nan, at -O0 too), as the builder builds it (positive, payload 0); item 359's
                   ;; round A (decision 86, gcc 15.2's answers data/885q p01 to p03, 131 to 133): of any string real.cc's
-                  ;; real_nan reads (`nan-tag?`: "1", "0x8"), fold_const_builtin_nan's constant too, a quiet NaN; its payload is
-                  ;; not kept (the builder builds every __builtin_nan's NaN with payload 0, as before)
+                  ;; real_nan reads (`nan-tag?`: "1", "0x8"), fold_const_builtin_nan's constant too, a quiet NaN; family 7: a
+                  ;; double's payload kept (data/885z x3), nanf's and nanl's 0 (no answer)
                   (do (feat! :cc-builtin-fold)
-                      (res (case b "__builtin_nan" t-double "__builtin_nanf" t-float {:k :ldouble}) :v Double/NaN)))
+                      ;; family 7 (data/885z x3): a double's payload kept (`nan-payload`); nanf's and nanl's not (no answer)
+                      (res (case b "__builtin_nan" t-double "__builtin_nanf" t-float {:k :ldouble})
+                           :v (if (= b "__builtin_nan") (nan-payload (first args)) Double/NaN))))
                 (when b (call-builtin b ras ft)) (res (if ft (:ret ft) t-int)))]
       (if (and b (map? r)) (assoc r :builtin-call true) r))))
 
@@ -3621,6 +3661,22 @@
         (str/starts-with? (name (first x)) ".-") (omit-shape? (second x))
         :else (and (nil? (namespace (first x))) (= :fn (:kind (lookup (name (first x))))))))
 
+(defn- nan-obj-val
+  "Item 359's round A, family 7 (decision 86, gcc 15.2's answer data/885z f6g, 7: `__builtin_constant_p (d == __builtin_nan
+  (\"\"))` 1): the value of `op` (`==` or `!=`) of the operands a and b (their results ra and rb), one a NaN constant (a quiet
+  NaN's value, or a signaling one of a tag real_nan reads, :snan-const) and the other of a real floating or integer type whose
+  evaluation operand-effects finds none (:none), either order: fold's 0 for `==` and 1 for `!=`, the operand dropped
+  (omit_one_operand, HONOR_SNANS off); nil otherwise (an operand with an effect, or one operand-effects cannot tell, keeps the
+  base's rule)."
+  [op a ra b rb]
+  (let [nan? (fn [r] (or (and (instance? Double (:v r)) (Double/isNaN (double (:v r))))
+                         (and (nil? (:v r)) (:snan-const r) (#{:float :double :ldouble} (:snan r)))))
+        real? (fn [x r] (let [t (unq (:t r))]
+                          (and t (or (float-type? t) (int-type? t)) (not (#{:dec32 :dec64 :dec128 :dec64x} (:k t)))
+                               (= :none (operand-effects x r)))))]
+    (when (or (and (nan? rb) (real? a ra)) (and (nan? ra) (real? b rb)))
+      (if (= op '==) 0 1))))
+
 (declare ex*)
 
 (declare inline-static!)
@@ -3653,10 +3709,14 @@
                   (err! (str "wrong type argument to unary " h)))
                 (emit! (case h
                          ;; a signaling NaN stays one under + and - (the sign alone changes; review 027's finding 8)
-                         + (with-cv (res pt :v (:v r) :dec (:dec r) :snan (:snan r) :ld (:ld r)) (:cv r))
+                         + (with-cv (res pt :v (:v r) :dec (:dec r) :snan (:snan r) :snan-const (:snan-const r) :ld (:ld r))
+                                    (:cv r))
                          - (with-cv
                              (res pt :v (when (some? (:v r)) (if (int-type? pt) (wrap (-' (:v r)) pt) (- (double (:v r)))))
                                   :dec (when-let [d (:dec r)] (.negate ^java.math.BigDecimal d)) :snan (:snan r)
+                                  ;; item 359's round A, family 7 (gcc 15.2's answer data/885z f5n, 15): a negated signaling
+                                  ;; NaN is one, its comparisons folded alike
+                                  :snan-const (:snan-const r)
                                   :ld (when-let [l (:ld r)] (.negate ^java.math.BigDecimal l)))
                              ;; item 333: a complex constant's parts negated (q02's -1.0i), each one that is a constant (data/885r)
                              (when-let [[re im] (:cv r)] [(some-> re neg-part) (some-> im neg-part)]))
@@ -3665,7 +3725,13 @@
                 (if xs
                   (recur (emit! (binary h acc (ex (first xs)))) (next xs))
                   acc)))
-            (% << >> == != < <= > >=) (emit! (binary h (ex (first args)) (ex (second args))))
+            (% << >> < <= > >=) (emit! (binary h (ex (first args)) (ex (second args))))
+            ;; item 359's round A, family 7 (decision 86, gcc 15.2's answer data/885z f6g, 7): `x == NaN` (`!=`) of an operand x
+            ;; of a real floating or integer type with no side effect (operand-effects :none) and a NaN constant, either order,
+            ;; is fold's constant 0 (1), x dropped: `nan-obj-val`, :nanv, read by __builtin_constant_p alone (the builder's
+            ;; cfold folds the condition, its side effect kept: arbace.c.build's nan-object-cmp?)
+            (== !=) (let [[a b] args ra (ex a) rb (ex b) r (binary h ra rb)]
+                      (emit! (if-let [v (when (nil? (:v r)) (nan-obj-val h a ra b rb))] (assoc r :nanv v) r)))
             not (let [r (ex (first args)) c (const-truth r)]
                   (when (instance? Double (:v r)) (feat! :cc-float-fold))
                   (emit! (res t-int :v (when (some? c) (if c 0 1)))))

@@ -226,6 +226,20 @@ command with each row's `-std`):
     comparison at the condition's jump (c10). clang folds the three too.
   - n21 `double d = 1.0; ... if (d == __builtin_nan (""))` (121): match.pd's comparison with a NaN constant folds `x == NaN` to
     0 and `x != NaN` to 1 under trapping math, x dropped (its ordered comparisons stay: n20). clang keeps `nowhere`.
+- f1d, f5i, f5n, f6b, f6f, f6g, f6k and x3, data/885z (the VM's probes for item 359's round A, main's answers
+  data/885z/answers-amd64.txt, 2026-12-21 21:47 UTC, the same command at gnu23), its family 7 (decision 86): where gcc
+  answered against the round's first six families (ci kept `nowhere` on f1d to f6f, gave 70 on f6g, `link ud` on f6k and 0 on x3).
+  - f1d `double d = 1.0; ... if (d + 1.0i == 2.0i)` (5): fold_binary compares two COMPLEX_EXPRs part by part, and a part
+    that decides (`1.0 == 2.0` false) decides the whole, d dropped. clang keeps `nowhere`.
+  - f5i `if (__builtin_nans (""))` (10): a signaling NaN of a tag real_nan reads is a constant, not 0. clang keeps `nowhere`.
+  - f5n `-__builtin_nans ("") == 1.0` (15): a negated signaling NaN compares as one (n10). clang folds it too.
+  - f6b `volatile double vd = 1.0; ... if (vd == __builtin_nan (""))` (2): the comparison folds, the volatile read kept
+    (omit_one_operand). f6f `d + 1.0 == __builtin_nan ("")` (6): any operand of a real type, not an object alone. clang keeps
+    `nowhere` on both.
+  - f6g `__builtin_constant_p (d == __builtin_nan (""))` (7): with no side effect, the comparison is fold's constant 0. clang
+    gives 70.
+  - f6k `extern double ud; ... if (ud == __builtin_nan (""))` (11): folded, ud never referenced. clang's link refuses `ud`.
+  - x3 `double d = __builtin_nan ("1");` (1): its bits' low byte, real_nan's payload kept. clang gives 1 too.
 
 `answers.tsv`: each program, its `-std` (and its other options), gcc's answer, clang's, ci's, and a note: `status N` (the exit
 status), `link NAMES` (the link refuses the names; gcc's and clang's columns hold the first undefined reference their link
@@ -233,7 +247,7 @@ printed, the command's grep -m1), `error` (the compiler's error; ci's checker re
 never followed: it differs from gcc's on twelve of 884's nineteen, on five of queue 885's twenty, on one of queue 891's
 four, on one of item 318's seven, on one of data/885f2's thirteen (w3, `error`), on five of data/885c's six (q06, q01 to q04),
 on two of data/885p's four (x2, c08), on two of data/885q's three (n22, v11) and six of item 359's round A's twenty (p08,
-p09, p10, p01, p03, n21), on five of data/885r's twelve (v14, v17,
+p09, p10, p01, p03, n21) and six of its family 7's eight (f1d, f5i, f6b, f6f, f6g, f6k), on five of data/885r's twelve (v14, v17,
 v18, n24, n25), on four of data/885s's eight (n28, v24, v25, v26), on five of data/885t's seven (n38, n50, n49, v34, v37),
 on five of data/885u's eight (n67, n69, v44, v45, v47), on six of data/885v's seven rows (n69b, v49b, v54, v56, v62, v63)
 and on seven of data/885w's eleven (v64, v65, v67, v69, v71, v72, v85) (doc/c/SPEC.md §7.8).

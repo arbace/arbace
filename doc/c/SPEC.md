@@ -1199,10 +1199,15 @@ nineteen programs run, and queue 885's beside them; `c.judge-test/link-884-run`)
   under trapping math, the object dropped (data/885q's n21, `d == __builtin_nan ("")`, 121; clang keeps `nowhere`; 884-run's
   row): an object of a real floating or integer type, not volatile nor atomic (simple-operand?). Built on the rule and not yet
   answered (the VM's probes 885z): the NaN on the left (f6a), an int object (f6c), long double's `!=` (f6d), float's (f6e),
-  `!(d == NaN)` (f6h), a signaling NaN (f6i) and a local (f6j) fold. Kept as the base: a volatile object (f6b), another operand
-  with no side effect (`d + 1.0 == NaN`, f6f), and `__builtin_constant_p (d == NaN)`, 0 (f6g). The object's read stays built
-  (effects? counts the NaN's builtin call as a side effect, so cleaf keeps the condition live): an extern object the unit does
-  not define is still refused by the link (f6k), where gcc drops the read (a finding). Also: `__builtin_isless`,
+  `!(d == NaN)` (f6h), a signaling NaN (f6i) and a local (f6j) fold. **Its family 7** (decision 86, gcc 15.2's answers
+  data/885z; 884-run's rows): any operand of a real floating or integer type, as fold's `x == NaN` under !HONOR_SNANS, x dropped
+  unless it has a side effect, which stays (omit_one_operand; cleaf keeps the condition live): a volatile object's read made
+  (f6b, 2) and `d + 1.0 == NaN` (f6f, 6) fold false (clang keeps `nowhere` on both); with no side effect (operand-effects
+  `:none`) the comparison is a constant to `__builtin_constant_p` (`nan-obj-val`, `:nanv`: f6g, 7; clang 70); and a NaN builtin
+  the checker folds evaluates nothing (effects?), so that the condition's operand goes and an extern object the unit does not
+  define is never referenced (f6k, 11; clang's link refuses `ud`). Built on these and not yet answered (the VM's probes 885z):
+  `__builtin_constant_p (d + 1.0 == NaN)` is 1 (f7d; 40 before), `f () == NaN` folds with the call made (f7i), and `d ==
+  -__builtin_nan ("")` folds (f7k); `__builtin_constant_p (vd == NaN)` stays 0 (f7c). Also: `__builtin_isless`,
   `__builtin_isgreater`, `__builtin_islessequal`, `__builtin_isgreaterequal`, `__builtin_islessgreater` and
   `__builtin_isunordered` of two constants are constants, as builtins.cc's fold_builtin_unordered_cmp folds them when the call
   is built (fold_build_call_array_loc): the operands converted to the wider real type (an integer to the real one's),
@@ -1219,8 +1224,10 @@ nineteen programs run, and queue 885's beside them; `c.judge-test/link-884-run`)
   REAL_CST, and with HONOR_SNANS off by default (no -fsignaling-nans) neither fold_relational_const nor match.pd tells it from
   a quiet one, so `==` is 0 and `!=` 1 (constants), and an ordered comparison folds false at the condition's jump alone (`:cfv`,
   c10's rule; data/885q n08 `__builtin_nans ("") < 1.0`, 108, n09, 109, and n10 `== 1.0`, 110; 884-run's rows); it has no
-  value elsewhere, as before (`if (__builtin_nans (""))` keeps `nowhere`, f5i, and a negated one is not compared, f5n: the
-  VM's probes 885z). Built on the rule and not yet answered (885z): `__builtin_constant_p (__builtin_nans ("") == 1.0)` is 1
+  value elsewhere (`:v` nil). Its family 7 (decision 86, gcc 15.2's answers data/885z; 884-run's rows): as a condition it is
+  true (cfold's `:snan-const`, `if (__builtin_nans (""))`, f5i, 10; clang keeps `nowhere`), and a negated one is one too, its
+  comparisons folded alike (`-__builtin_nans ("") == 1.0`, f5n, 15, clang too); built on these and not yet answered (885z):
+  `if (-__builtin_nans (""))` is true (f7a). Built on the rule and not yet answered (885z): `__builtin_constant_p (__builtin_nans ("") == 1.0)` is 1
   (f5h; 0 before), and `>=` (f5f), long double's `!=` (f5g) and a tag `"1"` (f5l) fold. An imaginary
   constant is built from its part's exact value (a long double's `1e-400Li`, which item 327 folded true, was built from its
   double, 0, so that its run reached the dead arm, 139: 884-run's x2, gcc 91). **Item 359's round A** (decision 86, gcc 15.2's answers data/885q; 884-run's
@@ -1232,12 +1239,17 @@ nineteen programs run, and queue 885's beside them; `c.judge-test/link-884-run`)
   `0x`, 8 after another `0`, else 10, to the string's end) are constants, the quiet NaN, as fold-const-call.cc's
   fold_const_builtin_nan folds them (p01 `if (__builtin_nan ("1"))`, 131; p02 `__builtin_nan ("1") == __builtin_nan ("1")`,
   132; p03 `if (__builtin_nan ("0x8"))`, 133; clang keeps `nowhere` on p01 and p03); not "x" (p04, a call of nan, as gcc's).
-  The payload is not kept: the builder builds every `__builtin_nan` with payload 0, as before (a finding: gcc's NaN of "1" has
-  payload 1). Built on the rule and not yet answered (885z): `__builtin_constant_p (__builtin_nan ("1"))` is 1 (f5a; 2
-  before), `" -017"` (f5b) and `__builtin_nanf ("7") != __builtin_nanf ("7")` (f5d) fold, `"08"` (f5c) does not. Only when every part of both
-  operands is a constant: a part const_binop declined, or one read from an object (`d + 1.0i == 2.0i`), keeps the base's no
-  fold (fold_binary's part-wise comparison of COMPLEX_EXPRs is not taken; the VM's probe 885z f1d). The comparison is a
-  constant (`:v`): built on the rule and not yet answered (the VM's probes 885z): `__builtin_constant_p (1.0i == 1.0i)` is 1
+  Its family 7 (decision 86, gcc's and clang's answer data/885z x3: `double d = __builtin_nan ("1");`'s low byte 1; 884-run's
+  row): a double's payload is kept, real_nan's number in the significand's low bits under the quiet bit (`nan-payload`:
+  0x7ff8000000000001); a tag with a sign or a number from 2^51 up, and `__builtin_nanf`'s and `__builtin_nanl`'s payloads,
+  keep the base's payload 0 (no answer: the VM's probes 885z f7e to f7g and f7j). Built on the rule and not yet answered (885z): `__builtin_constant_p (__builtin_nan ("1"))` is 1 (f5a; 2
+  before), `" -017"` (f5b) and `__builtin_nanf ("7") != __builtin_nanf ("7")` (f5d) fold, `"08"` (f5c) does not. The comparison is a constant
+  (`:v`) only when every part of both operands is a constant. Its family 7 (decision 86, gcc 15.2's answer data/885z f1d,
+  `double d = 1.0; ... if (d + 1.0i == 2.0i)`, 5; clang keeps `nowhere`; 884-run's row): where a part is none (a part
+  const_binop declined, or one read from an object), a part whose comparison is a constant that decides (`==` 0, `!=` 1)
+  decides the whole as a condition, as fold_binary compares two COMPLEX_EXPRs or COMPLEX_CSTs part by part, the other parts
+  dropped or their side effects kept (`complex-eq-pv`, `:pv`, read by cfold alone; built on it and not yet answered, 885z:
+  `d + 1.0i != 2.0i`, f7h; `__builtin_constant_p` of it stays 0, f7b). The constant one: built on the rule and not yet answered (the VM's probes 885z): `__builtin_constant_p (1.0i == 1.0i)` is 1
   (2 before), and a NaN part's `==` (f1b), an integer complex `==` (f1c), `0.1fi == 0.1i` (f1f, false), a real `!=` a complex
   (f1g) and long double complex `==` (f1h) fold. `?:` of a complex type whose condition is a constant has the parts of the
   operand it chooses (`:cv`), converted to the result's part type, a real operand's imaginary part 0, as c_fully_fold's
@@ -1251,7 +1263,10 @@ nineteen programs run, and queue 885's beside them; `c.judge-test/link-884-run`)
   ((a ratio + b) / div) + ((b ratio - a) / div)i, else ratio = d / c, div = c + d ratio, and ((b ratio + a) / div) + ((b - a
   ratio) / div)i; a step's division by 0 folds none (p10 `(4 + 2i) / (1 + 1i)` is 3 - i, 140; clang keeps `nowhere`). Built on
   the rule and not yet answered (the VM's probes 885z): `__builtin_constant_p` of it is 1 (f3d; 2 before), and `(1 + 1i) / (1 +
-  3i)` (f3b, 0), `4 / (1 + 1i)` (f3e), an unsigned one (f3f) and `(-1 - 1i) / (-3 + 5i)` (f3g, 0) fold.
+  3i)` (f3b, 0), `4 / (1 + 1i)` (f3e), an unsigned one (f3f) and `(-1 - 1i) / (-3 + 5i)` (f3g, 0) fold. gcc 15.2's answers
+  data/885z settle the round's open rows as ci builds them: `__builtin_constant_p` of `1.0i == 1.0i` (f1a), of `1 ? 1.0i :
+  0.0i` (f2a) and of `(4 + 2i) / (1 + 1i)` (f3d) is 1, of `__builtin_nans ("") == 1.0` 1 (f5h, 9), and `case __builtin_isless
+  (1.0, 2.0):` is a case of 1 with no diagnostic (f4j, 11); clang gives the same five.
 - **Code no path reaches**: after `return`, `goto`, `break`, `continue`, a loop that has no exit (its condition folds true and no
   `break` of its own is reached), a `switch` or an `if`/`else` that never completes, a statement expression that does not
   complete, and a call of a function that does not return: abort, exit and `_Exit` by their names (gcc's builtins; x07), `_exit`
