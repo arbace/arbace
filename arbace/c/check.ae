@@ -1848,6 +1848,33 @@
     (nil? x) (do (feat! :cc-c23-constants) {:t t-nullptr :v 0})
     :else {:t t-invalid}))
 
+(defn- complex-cv
+  "Item 327 (decision 86: gcc 15.2's answers data/885f2, m1 to m6): a complex constant's parts, the constant results re and im
+  converted to the part type pt as a real constant is (conv-res: rounded once, an exact value kept), as [re im]; nil when either
+  part is no constant. A complex result's :cv: its :v stays nil (the readers of :v take a real value), and the builder's cfold
+  reads :cv, a complex condition being true when either part is not 0 (6.3.1.2, gcc's c_common_truthvalue_conversion). No
+  feature is noted (feat!): nothing but cfold reads these values."
+  [re im pt]
+  (binding [*cx* (dissoc *cx* :feats)]
+    (let [ps (mapv (fn [r] (when (some? (:v r)) (let [[v ld] (conv-res r pt)] (when (some? v) {:t pt :v v :ld ld})))) [re im])]
+      (when (every? some? ps) ps))))
+
+(defn- imaginary-cv
+  "Item 327: an imaginary constant's :cv (complex-cv), x its number (`(imaginary 2.0)`, `(lit (complex float) (imaginary 2.0))`)
+  or a lit of it (`(imaginary (lit float 2.0))`), ct its complex type: the real part 0, the imaginary part x (a BigDecimal its
+  exact value)."
+  [ct x]
+  (let [x (if (and (seq? x) (= 'lit (first x))) (nth x 2 nil) x)]
+    (when (number? x)
+      (complex-cv (lit-type 0)
+                  (if (instance? java.math.BigDecimal x) {:t t-double :v (.doubleValue ^java.math.BigDecimal x) :ld x} (lit-type x))
+                  (:of (unq ct))))))
+
+(defn- with-cv
+  "The result r with its :cv when cv is one (item 327)."
+  [r cv]
+  (if cv (assoc r :cv cv) r))
+
 (defn- byte-string-len [parts]
   (reduce + (map #(if (string? %) (alength (.getBytes ^String % "UTF-8")) 1) parts)))
 
@@ -2529,7 +2556,8 @@
     (cond
       (or (string? v) (and (seq? v) ('#{code-units byte-string} (first v))))
       (do (feat! :cc-prefixed-string) (res (arr t (inc (code-unit-count (unq t) v))) :str true))
-      (and (seq? v) (= 'imaginary (first v))) (res t)
+      ;; an imaginary constant's parts (item 327), cfold's
+      (and (seq? v) (= 'imaginary (first v))) (with-cv (res t) (imaginary-cv t (second v)))
       (instance? Character v) (res t :v (wrap (long (int (char v))) t))
       (integer? v) (res t :v (if (int-type? t) (wrap v t) v))
       ;; CS174 (b): a decimal constant keeps its digits and exponent (the quantum), :v is its double
@@ -3270,9 +3298,13 @@
                    ;; CS235 (a): a long double keeps its exact value through a cast to long double (a double's or an integer's is exact);
                    ;; review 110's finding 2: through a cast to any wide kind, rounded to its format ((long double)0.1F128 is 0.1L);
                    ;; queue 836: a cast from one with an exact value converts that value, rounded once (`conv-res`)
-                   (let [[v ld] (conv-res r t)]
-                     (emit! (res (unq t) :v v :vla-expr (:vla-expr r) :ld ld
-                                 :nfp (or (:nfp r) (float-type? (unq (:t r))))))))
+                   ;; item 327: to a complex type, a constant's parts (complex-cv), a real one's imaginary part 0
+                   (let [[v ld] (conv-res r t)
+                         ut (unq t)
+                         cv (when (= :complex (:k ut))
+                              (cond (:cv r) (complex-cv (first (:cv r)) (second (:cv r)) (:of ut))
+                                    (and (some? (:v r)) (not= :complex (:k (unq (:t r))))) (complex-cv r (lit-type 0) (:of ut))))]
+                     (emit! (with-cv (res ut :v v :vla-expr (:vla-expr r) :ld ld :nfp (or (:nfp r) (float-type? (unq (:t r))))) cv))))
             sizeof (let [r (unevaluated (comp var-size? :t) (ex (first args)))]
                      (when (bit-field? r) (err! "'sizeof' applied to a bit-field"))
                      (emit! (if (var-size? (:t r)) (res t-ulong) (sizeof-res (:t r)))))
@@ -3331,11 +3363,13 @@
             byte-string (emit! (res (arr t-char (inc (byte-string-len args))) :str true))
             imaginary (do (when (< (std-num) 124) (pedwarn-c2y! "imaginary constants are a C2Y feature or GCC extension"))
                           ;; the complex type of the constant's part (GNU's 2i is _Complex int, 2.0fi _Complex float, CS105)
-                          (emit! (res {:k :complex :of (let [a (first args)]
-                                                         (cond
-                                                           (integer? a) (if (<= -2147483648 a 2147483647) t-int t-long)
-                                                           (and (seq? a) (= 'lit (first a))) (unq (parse-type (second a)))
-                                                           :else t-double))})))
+                          (let [ct {:k :complex :of (let [a (first args)]
+                                                      (cond
+                                                        (integer? a) (if (<= -2147483648 a 2147483647) t-int t-long)
+                                                        (and (seq? a) (= 'lit (first a))) (unq (parse-type (second a)))
+                                                        :else t-double))}]
+                            ;; its parts (item 327), cfold's
+                            (emit! (with-cv (res ct) (imaginary-cv ct (first args))))))
             va-arg (let [[ap tf] args
                          t (unq (parse-type tf))]
                      ;; cc's Builtin: (*(T*)__builtin_va_arg_impl(ap))

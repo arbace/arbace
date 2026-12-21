@@ -41,12 +41,21 @@ command with each row's `-std`):
   `ugw * 0`), e2 (`if ((ug, 0.0))`), e5 (`(ug, 0.0) ? 1 : 6`), e6 (`while ((ug, 0.0))`) and e9 (a `_BitInt(200)` `ugb * 0`)
   read address 0 on ci until then (status 139), gcc and clang taking the constant's branch; e4 (`(ug, 0)`) and e7 (a
   `long long` `ugl * 0`) are the int-like controls ci built as their constant since queue 885 (clang keeps e7's `ugl`).
+- f*.c, w*.c and m*.c, data/885f2 (885's F2 round, written on the VM; the main host ran them with gcc 15.2 and clang 23,
+  data/885f2/answers-amd64.txt, 2026-12-21, the same command at gnu23): more folded conditions naming an undefined object.
+  The f's and w's are item 318's too: `while ((ug, 0.0f))`, `do { } while ((ug, 0.0))`, a long double (`(ug, 0.0L)`, and
+  `(ug, 1.0L) ? 16 : 1`), a `_Float128` (`(ug, 0.0f128)`, whose suffix clang refuses), an `__int128` (`(ug, (__int128) 1)`)
+  and an `unsigned _BitInt(100)` `ugu & 0` in `for`; ci read address 0 on each (139) before item 318. The m's are item 327's
+  (decision 86, the user's "drop what gcc 15.2 drops at -O0, and only that"): a complex constant condition, an imaginary
+  constant (`(ug, 0.0i)`, `(ug, 1.0i) ? 13 : 1`) or a constant converted to a complex type (`(_Complex double) 0`, `1`,
+  `(_Complex int) 0`, `(_Complex float) 0`), which gcc folds (its parts' truth values: c_common_truthvalue_conversion) and
+  ci kept, its link refusing `ug`, until item 327 (doc/c/SPEC.md §7.8).
 
 `answers.tsv`: each program, its `-std` (and its other options), gcc's answer, clang's, ci's, and a note: `status N` (the exit
 status), `link NAMES` (the link refuses the names; gcc's and clang's columns hold the first undefined reference their link
 printed, the command's grep -m1), `error` (the compiler's error; ci's checker refuses r14 as gcc does). clang's is recorded,
 never followed: it differs from gcc's on twelve of 884's nineteen, on five of queue 885's twenty, on one of queue 891's
-four and on one of item 318's seven (doc/c/SPEC.md §7.8).
+four, on one of item 318's seven and on one of data/885f2's thirteen (w3, `error`) (doc/c/SPEC.md §7.8).
 
 `c.judge-test/link-884-run` (bin/ci judge-test) reads each, links it with musl under its id (arbace.c.runtime/check-unresolved),
 runs it on cirun, and requires ci's column, and gcc's on every row gcc answered.

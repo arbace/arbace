@@ -954,7 +954,8 @@ nineteen programs run, and queue 885's beside them; `c.judge-test/link-884-run`)
 - **The arm or operand a folded condition excludes**: of `?:` (and GNU's `?:` of two), `&&`, `||`, `__builtin_choose_expr`, `if`,
   `while`, `for` (its body and its step), `do`'s condition, and a `switch` on a constant (the cases it does not select, and what
   precedes its first label). A condition folds when it is an integer constant (the checker's value, when it reads no object but a
-  `constexpr` one: a `const` object is no constant, s04 and s09), a floating one, `nullptr`, `false`, an enumeration constant, a
+  `constexpr` one: a `const` object is no constant, s04 and s09), a floating one, a complex one (item 327, below), `nullptr`,
+  `false`, an enumeration constant, a
   string, the address of an object or a function no declaration makes weak (gcc's decl_with_nonnull_addr_p: one the unit defines,
   e19 to e21, s13; one it only declares, x05; a local, x11; a weak one's is not, x06), `n == n`, `n != n` and `n >= n` of an
   integer object (x12; `<=`, `<` and `>` by the same rule of gcc's match.pd), `n && 0` and `n || 1` after any operands, which are
@@ -971,12 +972,20 @@ nineteen programs run, and queue 885's beside them; `c.judge-test/link-884-run`)
   `if (!&ug)` refers to no ug (884-run's obj-addr-cond). Of any arithmetic type (item 318, the non-author review's F2: gcc's
   and clang's answers e1, e2, e5, e6 and e9, an `__int128` or `_BitInt(200)` `ugw * 0`, `(ug, 0.0)` in `if`, `?:` and `while`,
   which ci's program read at address 0 before, status 139; e4 and e7 the int-like controls): an integer-like condition's
-  constant is 1 or 0 of its type, a floating, wide or `_BitInt` one's that int converted to its type (`ex`). A complex one's
-  would be the same, its real part 1 or 0 and its imaginary 0 (built, and checked by a probe that made cfold fold one), but
-  **no complex condition folds yet**: the checker gives a complex constant no value, so cfold folds neither
-  `if ((ug, (_Complex double) 0))` nor `(ug, 0.0i)` (and `effects?` would count `imaginary` as an effect), their references
-  are kept, and C's link refuses `ug` where gcc's c_common_truthvalue_conversion folds a complex constant (from its source;
-  gcc's run owed). Open, for the user: ci's recommendation is to fold a complex constant condition once gcc answers.
+  constant is 1 or 0 of its type, a floating, wide or `_BitInt` one's that int converted to its type (`ex`; data/885f2's f's
+  and w's too: float, long double, `_Float128`, `__int128`, `unsigned _BitInt(100)`), a complex one's real part 1 or 0 and
+  its imaginary 0. **A complex constant condition** (item 327) folds under decision 86 (the user's "drop what gcc 15.2 drops
+  at -O0, and only that"), gcc 15.2's answers in data/885f2: m1 to m6, `(ug, 0.0i)`, `(ug, 1.0i) ? 13 : 1`,
+  `(ug, (_Complex double) 0)` and `1`, `(_Complex int) 0`, `(_Complex float) 0`, where gcc takes the constant's branch and
+  refers to no ug (c_common_truthvalue_conversion: the parts' truth values; clang 23 the same). The checker gives an imaginary
+  constant (`(imaginary 0.0)`, `(lit (complex float) (imaginary 2.0))`) and a constant converted to a complex type (`conv`)
+  their parts, `:cv` (`complex-cv`: each converted to the part type as a real constant is, rounded once, its exact value kept;
+  `:v` stays nil, its readers taking a real value), cfold takes one as not 0 when either part is not (6.3.1.2: `(_Complex
+  float) 1e-50`, `(_Complex int) 0.5` and `(_Complex char) 256` are 0, `(_Complex long double) 1e-400L` is not), and
+  `effects?` counts an imaginary constant as no effect. Only constants fold: a complex value read from an object (a `const`
+  one too, s04's rule), a volatile one or a call's stays, and a `constexpr` object converted folds as the object does (s05's
+  rule). No NaN part reaches a condition (the checker values a NaN only in a static initializer). Not folded, gcc's answers
+  owed: arithmetic on complex constants (`-1.0i`, `2.0 * 1.0i`) and `__builtin_complex (0.0, 0.0)`.
 - **Code no path reaches**: after `return`, `goto`, `break`, `continue`, a loop that has no exit (its condition folds true and no
   `break` of its own is reached), a `switch` or an `if`/`else` that never completes, a statement expression that does not
   complete, and a call of a function that does not return: abort, exit and `_Exit` by their names (gcc's builtins; x07), `_exit`
