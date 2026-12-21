@@ -1,6 +1,7 @@
 #!/bin/bash
 # repr/mlir's read and lexical levels' judge (test/mlir/read_judge.ae, bin/repr-mlir roundtrip and check) held to queue 871's
-# rules (test/judges/lib.bash): rule 2, every planned section has its row (the --only list's, the run's list). Rule 1 does not apply: check-section compares in one process the source section with
+# rules (test/judges/lib.bash): rule 2, every planned section has its row (the --only list's, the run's list); rule 3, a
+# recorded non-pass keeps its class. Rule 1 does not apply: check-section compares in one process the source section with
 # its print and reread (no side another step wrote; an empty section is an empty program). JUDGES_BASE=REV: REV's judge.
 here=$(cd "$(dirname "$0")/../.." && pwd)
 . "$here/test/judges/lib.bash"
@@ -30,5 +31,6 @@ run() { # ROWS ONLY [PLAN]: the judge's exit status (the base's takes no plan: i
 judge "rule 2: --only names IR/c.mlir#0, the run has no line for it" "$([ "$(run "$d/part.tsv" "$d/only.txt")" != 0 ]; echo $?)"
 judge "rule 2: --only names three sections, the run wrote no row" "$([ "$(run "$d/empty.tsv" "$d/only.txt")" != 0 ]; echo $?)"
 judge "rule 2: the run's list plans IR/d.mlir#0 (recorded nowhere), no line for it" "$([ "$(run "$d/whole.tsv" "" "$d/plan.tsv")" != 0 ]; echo $?)"
+judge "rule 3: IR/b.mlir#0 recorded :custom-syntax fails now as :read-error" "$([ "$(run "$d/other.tsv" "")" != 0 ]; echo $?)"
 judge "control: the run as recorded passes" "$([ "$(run "$d/whole.tsv" "$d/only.txt")" = 0 ]; echo $?)"
 judges_end
