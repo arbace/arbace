@@ -6,7 +6,9 @@
 
   The rungs (§15.2) from census's facts: a machine cause of setjmp, asm, a frame builtin or an unraised form refused and classed
   (c2r-setjmp, c2r-asm, c2r-frame, c2r-unraised; a program defining abort with external linkage c2r-reserved, queue 883; an asm statement of an empty template and alloca printed, queue 767; a wide type the printer meets c2r-wide, a VLA of more than one variable length (or in a struct, a typedef's, a static) c2r-vla, a nested function
-  needing a frame per activation or jumping to its enclosing function's label c2r-nested); a case in a nested
+  needing a frame per activation or jumping to its enclosing function's label, or named as another nested function or a
+  file-scope name, c2r-nested; an object's symbol made in module asm, an alias of an object or a weak object, c2r-symbol,
+  queue 864); a case in a nested
   block, a jump out of a statement expression or a computed goto D; a variadic definition V (round 10, below). Slice 3 prints S, V
   and U (census's P1, an object escaping: a Rust local addressed by &raw mut, never a reference), any other construct the
   function's \"not yet\" with its cause:
@@ -3598,7 +3600,13 @@
           caps (get (:fcaps *p*) top)
           _ (when-let [[c w] (get (:fbad *p*) top)] (machine! c w))
           _ (when-let [[c w] (get (:fesc *p*) name)] (machine! c w))
-          _ (when (contains? (:ndup *p*) name) (machine! :shape (str "the nested function " name "'s name defined twice, or another file-scope name's")))]
+          ;; queue 864 (round 15): refused by name, classed c2r-nested (not yet before): two Rust items of one name (rustc's
+          ;; E0428), and of a library function's name GNU C's scope calls the nested one where ci's builder calls the library's
+          ;; (768b's n18), so no print is ci's and C's both
+          _ (when (contains? (:ndup *p*) name)
+              (machine! :nested
+                        (str "the nested function " name "'s name defined twice, or another file-scope name's (one Rust item each, "
+                             "rustc's E0428; a library function's, GNU C's scope calling the nested one, ci's builder the library's)")))]
       (binding [*f* (atom (cond-> {:names (into {} (for [[v cp] caps] [v (:sym cp)])) :mut #{} :n 0 :labels 0 :used #{} :unsafe 0 :raw 0
                                    :decls {} :callees #{} :slocals (set (keys caps)) :frames (set (keys caps))
                                    :fname (str (get (:rname *p*) name)) :cname name
@@ -3831,14 +3839,14 @@
   (count (filter unsafe-block? (tree-seq coll? seq forms))))
 
 (def ^:private d-causes #{:computed-goto :case-in-nested-block :goto-into-block :jump-out-of-stmt-expr})
-(def ^:private refusals {:reserved "c2r-reserved" :unraised "c2r-unraised" :asm "c2r-asm" :setjmp "c2r-setjmp" :frame-builtin "c2r-frame" :wide "c2r-wide" :vla "c2r-vla" :va "c2r-va" :nested "c2r-nested" :escape "c2r-escape"})
+(def ^:private refusals {:reserved "c2r-reserved" :unraised "c2r-unraised" :asm "c2r-asm" :setjmp "c2r-setjmp" :frame-builtin "c2r-frame" :wide "c2r-wide" :vla "c2r-vla" :va "c2r-va" :nested "c2r-nested" :escape "c2r-escape" :symbol "c2r-symbol"})
 
 (def ^:private refusal-order
   "The refusal classes' precedence (768b's L1): a function's or a program's class the first of its causes here, never by the
   causes' or the functions' names. The program's own first (queue 883: a reserved name defined, reserved-abort), census's
   whole-function causes next (unraised, setjmp, asm, a frame builtin), the printer's after (a wide type, a VLA, va, a nested
-  function's frame)."
-  [:reserved :unraised :setjmp :asm :frame-builtin :wide :vla :va :nested :escape])
+  function's frame), an object's symbol made in module asm last (queue 864)."
+  [:reserved :unraised :setjmp :asm :frame-builtin :wide :vla :va :nested :escape :symbol])
 
 (defn- first-refusal "The first of causes ms in refusal-order, or nil." [ms]
   (first (filter (set ms) refusal-order)))
@@ -4690,11 +4698,13 @@
                                         (if (fault? "attr-weak-nomangle") [(str ".weak " n)] [(str ".weak " n) (str ".set " n ", " (weak-sym n))])
                                         (machine! :shape (str "the weak function " n " not external (its symbol mangled)"))))
                                     (for [[n r] (sort-by key printed) :when (weak-printed? shape (get gattrs n))] [n r]))
+                            ;; an object's symbol made in module asm, a weak object's or an alias of an object (queue 831's fix
+                            ;; round, M4: a declaration of no function): refused by name, classed c2r-symbol (queue 864, round
+                            ;; 15; not yet before): ci's lowering of module asm (module-asm-symbols) takes a `.set` for a function alone
                             (for [[nm _] (sort-by key vars) :when (weak-printed? shape (get gattrs nm))]
-                              (machine! :shape (str "the weak object " nm ", not yet")))
-                            ;; (queue 831's fix round, M4: an alias of an object, a declaration of no function, not yet)
+                              (machine! :symbol (str "the weak object " nm ": an object's symbol made in module asm, which ci's lowering of module asm takes for a function alone")))
                             (for [[nm ga] (sort-by key gattrs) :when (and (contains? ga "alias") (not (contains? fn-alias-names nm)))]
-                              (machine! :shape (str "the alias " nm " of the object " (first (get ga "alias")) ", not yet")))
+                              (machine! :symbol (str "the alias " nm " of the object " (first (get ga "alias")) ": an object's symbol made by `.set`, which ci's lowering of module asm takes for a function alone")))
                             ;; (a hosted program's alias no function of it calls: its one unit never names it, nothing printed)
                             (mapcat (fn [[a target]]
                                       (cond
@@ -4705,13 +4715,13 @@
                                                                (weak-sym target) target))]
                                         :else (machine! :shape (str "the alias " a " of " target ", which the unit does not define external"))))
                                     aliases)))
-                           (catch arbace.lang.ExceptionInfo e (if (:c2r/machine (ex-data e)) {:asm-why (.getMessage e)} (throw e))))
+                           (catch arbace.lang.ExceptionInfo e (if-let [c (:c2r/machine (ex-data e))] {:asm-why (.getMessage e) :asm-class (refusals c)} (throw e))))
             asm-forms (when (and (vector? asm-lines) (seq asm-lines)) [(apply list 'rs/macro-call 'core.arch/global_asm! asm-lines)])
             why (into (sorted-map) (for [[f r] results :when (not (or (:fname r) (:shim r)))]
                                      [(:name f) [(or (:class r) (str (name (:rung r)) (when (:not-yet r) ", not yet"))) (:why r)]]))
             why (if (map? sforms) (assoc why "(statics)" ["S, not yet" (:static-why sforms)]) why)
             why (if (map? tforms) (assoc why "(structs)" ["S, not yet" (:struct-why tforms)]) why)
-            why (if (map? asm-lines) (assoc why "(attributes)" ["S, not yet" (:asm-why asm-lines)]) why)
+            why (if (map? asm-lines) (assoc why "(attributes)" [(or (:asm-class asm-lines) "S, not yet") (:asm-why asm-lines)]) why)
             ;; queue 883: a program defining abort with external linkage, refused by name (reserved-abort)
             why (if-let [w (reserved-abort all-fns vars)] (assoc why "(abort)" ["c2r-reserved" w]) why)
             ok (and (seq fns) (empty? why) (or shape (some #(= "main" (:name %)) fns)))
