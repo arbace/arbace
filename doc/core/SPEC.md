@@ -3274,7 +3274,15 @@ the task's, and each construct has its fixture, refused at the base and equal to
    reason pinned by a `c2r-expect:` line. c2r-nested-var-name.c's `tick` and c2r-nested-libc-name.c's `abs`: a nested
    function named as another nested function or a file-scope name, a library function's among them, is `c2r-nested` by
    name (not yet before): two Rust items of one name (rustc's E0428), and for a library function's name GNU C's scope calls
-   the nested one where ci's builder calls the library's (768b's n18), so no print is both ci's and C's. c2r-tu-alias-obj.c:
+   the nested one where ci's builder calls the library's (768b's n18), so no print is both ci's and C's.
+   **Ruled by the user (2026-12-21), after the non-author review's finding 3: "keep them 'not yet'".** `c2r-nested` means a
+   shape that cannot be translated: the library-name case alone (a declared function's or a builtin's name, c2r-nested-libc-
+   name.c's `abs`). A nested function whose name is only another's (defined twice in different owners, c2r-nested-twice.c; a
+   file-scope object's, c2r-nested-var-name.c's `tick`; hidden by its owner's local, c2r-nested-hidden.c) fails only Rust's
+   one item a name (rustc's E0428, E0618) and goes back to `not yet` (`:kind :rung`, work owed) until c2r renames it
+   (`ndup` in arbace/kernel/c2r.ae, :lib or :name; queue 887's fix round). Each pinned by `c2r-expect: F not-yet ...`
+   (c2r_expect's class `not-yet`, the function's rung's "not yet"); with every clash classed as 864 did, the three not-yet
+   lines fail and the library one holds (887's fix round, a hand mutant, 06:39:56-06:40:03 UTC). c2r-tu-alias-obj.c:
    an object's symbol made in module asm (an alias of an object; a weak object likewise) is the new class `c2r-symbol`
    (test/core/c2r-divergences.edn), last in refusal-order: ci's lowering of module asm (module-asm-symbols, §15.15)
    takes a `.set` for a function alone, so a print would leave the harness's write undefined. Options: (a) this; (b) the

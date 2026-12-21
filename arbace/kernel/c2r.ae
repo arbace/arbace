@@ -6,8 +6,8 @@
 
   The rungs (§15.2) from census's facts: a machine cause of setjmp, asm, a frame builtin or an unraised form refused and classed
   (c2r-setjmp, c2r-asm, c2r-frame, c2r-unraised; a program defining abort with external linkage c2r-reserved, queue 883; an asm statement of an empty template and alloca printed, queue 767; a wide type the printer meets c2r-wide, a VLA of more than one variable length (or in a struct, a typedef's, a static) c2r-vla, a nested function
-  needing a frame per activation or jumping to its enclosing function's label, or named as another nested function or a
-  file-scope name, c2r-nested; an object's symbol made in module asm, an alias of an object or a weak object, c2r-symbol,
+  needing a frame per activation or jumping to its enclosing function's label, or named as a library function, c2r-nested
+  (one named as another nested function or a file-scope object, not yet: 864-D5 as the user ruled it); an object's symbol made in module asm, an alias of an object or a weak object, c2r-symbol,
   queue 864); a case in a nested
   block, a jump out of a statement expression or a computed goto D; a variadic definition V (round 10, below). Slice 3 prints S, V
   and U (census's P1, an object escaping: a Rust local addressed by &raw mut, never a reference), any other construct the
@@ -3685,13 +3685,18 @@
           caps (get (:fcaps *p*) top)
           _ (when-let [[c w] (get (:fbad *p*) top)] (machine! c w))
           _ (when-let [[c w] (get (:fesc *p*) name)] (machine! c w))
-          ;; queue 864 (round 15): refused by name, classed c2r-nested (not yet before): two Rust items of one name (rustc's
-          ;; E0428), and of a library function's name GNU C's scope calls the nested one where ci's builder calls the library's
-          ;; (768b's n18), so no print is ci's and C's both
-          _ (when (contains? (:ndup *p*) name)
-              (machine! :nested
-                        (str "the nested function " name "'s name defined twice, or another file-scope name's (one Rust item each, "
-                             "rustc's E0428; a library function's, GNU C's scope calling the nested one, ci's builder the library's)")))]
+          ;; 864-D5 as the user ruled it (2026-12-21; 887's fix round): a nested function named as a library function's is
+          ;; refused by name, classed c2r-nested: GNU C's scope calls the nested one where ci's builder calls the library's
+          ;; (768b's n18), so no print is ci's and C's both; a name defined twice, a file-scope object's or hidden by its
+          ;; owner's local fails only Rust's one item a name (rustc's E0428, E0618): not yet, until c2r renames it
+          _ (case (get (:ndup *p*) name)
+              :lib (machine! :nested
+                             (str "the nested function " name " named as a library function (GNU C's scope calls the nested one, "
+                                  "ci's builder the library's: no print is both)"))
+              :name (machine! :shape
+                              (str "the nested function " name "'s name defined twice, a file-scope object's or its owner's local's "
+                                   "(one Rust item a name, rustc's E0428 or E0618): not yet, until c2r renames it"))
+              nil)]
       (binding [*f* (atom (cond-> {:names (into {} (for [[v cp] caps] [v (:sym cp)])) :mut #{} :n 0 :labels 0 :used #{} :unsafe 0 :raw 0
                                    :decls {} :callees #{} :slocals (set (keys caps)) :frames (set (keys caps))
                                    :fname (str (get (:rname *p*) name)) :cname name
@@ -4638,24 +4643,25 @@
                                                  y (loop [b base] (if (contains? @used b) (recur (str b "_")) b))]
                                              (swap! used conj y)
                                              [v (assoc cp :sym (symbol y))])))])))
-        ;; a nested function's name defined twice in the unit (two enclosing functions' `bar`), or another file-scope name's: a
-        ;; file-scope object's (one Rust item each, rustc's E0428; 768b's H2), a declared function's (libc's `abs`), or a
-        ;; builtin's a call names (ci and c2r resolve `abs(x)` to the builtin, not the nested definition GNU C's scope gives;
-        ;; 768b's M3): not yet
+        ;; a nested function's name another's (864-D5 as the user ruled it, 2026-12-21), a map name -> :lib or :name: a
+        ;; declared function's (libc's `abs`) or a builtin's a call names (ci and c2r resolve `abs(x)` to the builtin, not the
+        ;; nested definition GNU C's scope gives; 768b's M3) :lib, c2r-nested; defined twice in the unit (two enclosing
+        ;; functions' `bar`), a file-scope object's (one Rust item each, rustc's E0428; 768b's H2) or a name its top-level
+        ;; function's tree declares (an owner's local hiding it: rustc's E0618, 777's M6) :name, not yet until a rename
         ndup (let [nested (set (for [f all-fns :let [i (:id (k/op-opts (:op f)))] :when (and (contains? (:ftop nf) i) (not= i (get (:ftop nf) i)))] (:name f)))
-                   other (set (concat (keys vars)
-                                      (for [t tus [o ps] (#'census/walk t)
-                                            :let [n (oname o) a (attrs o)]
-                                            x (cond (and (= "unit.declare" n) (not-any? #(= "unit.defn" (oname %)) ps)) [(get-in a [:c.sub [1] :name])]
-                                                    (= "core.builtin" n) [(get-in a [:c.sub [0] :builtin])
-                                                                          (let [h (un (:c.head a))] (when (symbol? h) (name h)))])
-                                            :when x]
-                                        x)))]
-               ;; or a name its top-level function's tree declares (an owner's local hiding it: rustc's E0618, 777's M6)
-               (into (set (for [[n k] (frequencies (map :name all-fns)) :when (and (nested n) (or (> (long k) 1) (other n)))] n))
-                     (for [f all-fns :let [i (:id (k/op-opts (:op f))) top (get (:ftop nf) i)]
-                           :when (and top (not= i top) (contains? (get (:tlocals nf) top) (:name f)))]
-                       (:name f))))
+                   lib (set (for [t tus [o ps] (#'census/walk t)
+                                  :let [n (oname o) a (attrs o)]
+                                  x (cond (and (= "unit.declare" n) (not-any? #(= "unit.defn" (oname %)) ps)) [(get-in a [:c.sub [1] :name])]
+                                          (= "core.builtin" n) [(get-in a [:c.sub [0] :builtin])
+                                                                (let [h (un (:c.head a))] (when (symbol? h) (name h)))])
+                                  :when x]
+                              x))
+                   other (into (set (keys vars)) lib)
+                   dups (into (set (for [[n k] (frequencies (map :name all-fns)) :when (and (nested n) (or (> (long k) 1) (other n)))] n))
+                              (for [f all-fns :let [i (:id (k/op-opts (:op f))) top (get (:ftop nf) i)]
+                                    :when (and top (not= i top) (contains? (get (:tlocals nf) top) (:name f)))]
+                                (:name f)))]
+               (into {} (for [n dups] [n (if (contains? lib n) :lib :name)])))
         ;; an alloca block's pointer returned by its function, stored outside its locals (777's L6): c2r-escape
         ;; a variable length array's returned by its function (queue 799; a store of its address stays printed: vla-dealloc-1's
         ;; `p = x`, defined while it is not read after the array's scope)
