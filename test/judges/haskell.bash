@@ -43,4 +43,23 @@ cmp_known() { # KNOWN-VALUE: cmd-compare's exit status with p/M.hs listed so
 judge "rule 3: a row listed by its reason alone (no status) does not hide :no-original" "$([ "$(cmp_known '"the reason"')" = 1 ]; echo $?)"
 judge "rule 3: a row known as :differs does not hide :no-original" "$([ "$(cmp_known '{:status :differs :reason "r"}')" = 1 ]; echo $?)"
 judge "control: a row known as :no-original passes" "$([ "$(cmp_known '{:status :no-original :reason "r"}')" = 0 ]; echo $?)"
+# F4 (queue 871's round 3, item 300; decision (a)'s addition, the user 2026-12-21): a known row may name the result's :detail
+# (a regular expression), and every "known" line prints the result's detail. Module p/M.hs's conversion in mode :full refuses
+# with a NEW error (the review's p300 reproduction: the text level's :convert row, which no other level covers at the gate)
+d4=$scratch/hs-f4; mkdir -p "$d4/src/p" "$d4/cand/p" "$d4/views" "$d4/trees"
+echo 'module M where' > "$d4/src/p/M.hs"; cp "$d4/src/p/M.hs" "$d4/cand/p/M.hs"
+echo '{:packages [{:name "p" :dir "p" :modules {M "M.hs"}}]}' > "$d4/corpus.edn"
+echo '{:modules {"p/M.hs" {:status :error :error "a NEW failure: the converter drops a deriving clause and its check throws"}}}' > "$d4/forms.edn"
+text_known() { # KNOWN-VALUE: compare-text's exit status with p/M.hs listed so, its output in $d4/out
+  echo "{\"p/M.hs\" $1}" > "$d4/known.edn"
+  ae -m arbace.repr.haskell compare-text --corpus "$d4/corpus.edn" --src "$d4/src" --views "$d4/views" --cand "$d4/cand" \
+    --trees "$d4/trees" --known "$d4/known.edn" --forms-report "$d4/forms.edn" > "$d4/out" 2>&1
+  echo $?
+}
+judge "F4: a row known as :error with the old error's :detail does not hide a new error of that status" \
+  "$([ "$(text_known '{:status :error :reason "r" :detail "the module.s text is another file.s"}')" = 1 ] && grep -q '^KNOWN WITH :detail' "$d4/out"; echo $?)"
+judge "F4: the known line prints the result's detail (a row known by its status alone)" \
+  "$([ "$(text_known '{:status :error :reason "r"}')" = 0 ] && grep -q '^known p/M.hs .*a NEW failure: the converter drops' "$d4/out"; echo $?)"
+judge "control: a row whose :detail the new error matches passes" \
+  "$([ "$(text_known '{:status :error :reason "r" :detail #"^a NEW failure"}')" = 0 ]; echo $?)"
 judges_end

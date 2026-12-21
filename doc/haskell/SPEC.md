@@ -1166,7 +1166,10 @@ listed one that no longer occurs.
 
 **Queue 871 (after-tag 212 and 214; the VM's recommendation, 2026-12-21, for the user to rule):** a known
 row names the status it expects, `{:status S :reason R}`: a module listed with another status, or with a
-bare reason, fails (`known-as?`), so a death on a listed module is not hidden. The 14 rows of
+bare reason, fails (`known-as?`), so a death on a listed module is not hidden. A row may also name the result's
+detail, `{:status S :reason R :detail RE}` (RE a string or a `#"..."` pattern, found in the result's `:detail`
+by `re-find`; meant for the refusals, `:error` and `:not-printed`): a listed module refused otherwise fails
+(`KNOWN WITH :detail`), and every `known` line prints the result's detail (871's round 3, F4, item 300). The 14 rows of
 `roundtrip-ghc-9.14.1-text-tree-known.edn` (the helper's verdict, the oracle tier) were given their status
 from their reasons, not by a run: `:differs` (the tree in mode :full) and `:error` (the conversion in mode
 :full); the oracle tier's next run confirms them. And a side another step wrote (GHC's trees and lines, an
