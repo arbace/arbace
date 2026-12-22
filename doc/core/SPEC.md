@@ -16123,6 +16123,130 @@ a10fi.FiFn; do ARBACE_PATH=$p:$PWD JAVA_TOOL_OPTIONS=-Darbace.spec.skip-macros=t
 (`stGlobalGet`'s `dyn`, `stCall`, java.ae's `obj.is`, `obj.get`, `obj.call`, `obj.cast`, `core.const`). Every earlier probe's
 run now loads a10var and a10fi too (the probes' directory is one root).
 
+### 24.22 The classes the core's own (CR9b-1 (b); branch cr9b-klass-1222 from 9c54e9251; this host: amd64, stage 0, no build)
+
+**What there was.** The brief of this slice took the declarations as already in the unit (CR9b-2 (a)); they were not:
+`unit.java` had `:name` and `:methods [[CLASS KEY] ...]`, and everything else about a class was read by interp's `define!` from
+the analysis. The census of what `define!` and `make-klass` take, and where each now is (arbace.kernel.java writes it,
+arbace.kernel.javaklass reads it):
+
+| what a class needs | in `:classes`' declaration |
+|---|---|
+| its name, kind, access flags, superclass, interfaces | `:name :kind :flags :super :interfaces` |
+| its fields: type, flags, a constant's value (a float's or a double's as text, so NaN and -0.0 survive) | `:fields [{:name :desc :flags :const}]` |
+| `this$0` and the captured values, fields after the declared ones and the constructors' implicit parameters | `:outer-instance`, `:captures` |
+| its methods and constructors: descriptor, flags | `:methods [{:name :desc :flags}]`; a body is the region of [CLASS KEY] |
+| its static initializer | the region `<clinit>()V` |
+| its nest: a member's enclosing class and simple name | `:member` |
+| an enum constant's body, a Clojure fn's class, a sealed class's list | `:enum-body`, `:fn`, `:permits` |
+| what reflection reads: generic signatures, exceptions, annotations; javac's `lambda$m$N` | `:annotations` (interp's text), `:synthetic` |
+| the default serialVersionUID | `:suid`, computed from the declaration |
+| a lambda's or a method reference's class | `:lambdas`: `:name :host :iface :markers :sam :bridges :params :ret :body`, `:fields :serial` when serializable |
+
+Derived, not carried: the vtable (JLS 8.4.8, 9.4.1.3), the layout, the frames' slots, the record's and enum's members (methods
+like any other in the unit since the pilot).
+
+**As built.** The two attributes make `unit` version 17 (no operation is added). `define!` analyzes a compilation as before
+(interp's `analyze-forms`: the front end stays), lowers each class's bodies, writes one unit a nest, judges it, and then
+`load-units!` makes the classes **from the units' text read back**, not from the analysis: `define-classes!` orders the
+declarations supertypes first, makes each Klass, lays it out, builds its vtable, defines it on the host (Dyn) and publishes its
+members. A member's type that a later form defines is published as Object and again once it exists. `obj.closure :lambda`
+names its class (a process counter before), and that class is made at the site's first run, as the JVM links an invokedynamic.
+A serializable lambda's *site* is registered with SerialLambdas when the units load (`register-lambda!`), its factory making the
+class when an object is read back before the site has run: the JVM asks the capturing class's `$deserializeLambda$`, there once
+the class is loaded (JLS 15.27.4). Its object is `obj.new {:class "C$$Lambda/N"}` and an `obj.set` a captured value. A region's parameters
+are compared with those its declaration gives when it is lowered; a difference is an error.
+
+**Item 467** (a class extending `arbace.lang.AFn` fails to load) was not interp's: test/java/run.ae's `libraries` took
+`arbace.lang`, named in the class's text, for a package to load from ARBACE_PATH, defining `IFn` a second time. It skips
+`arbace.lang` now; p5k.Sib's last class is the probe.
+
+**What still leans on interp:** the front end; the registry (CR9b-51); the lookups `world` makes (`klass`, `method-of`,
+`real-method`, `find-method`, `find-field`, `find-static`, `field-index`, `private-method`, `ctor-meth`, `desc->class`,
+`internal->class`). None of them makes a class. A compilation with a kind not made (today one: a field's constant that is
+neither a number nor a string, which no Java text gives) is interp's whole, counted `[:klass KIND]` and `[:interp NAME]`.
+
+### 24.23 The judge
+
+`bin/core-kernel java-klass judge [PACKAGE...]` (arbace.kernel.javaklass-check): each compilation is defined by interp (its
+bodies stubbed: no program runs) and then by the core, and each class compared member by member: the Klass (flags,
+supertypes, layout, defaults, statics' first values, constructors, methods, the vtable's owners) and the Class as reflection
+and serialization see it. The first difference is named with both values; a class of interp's is printed by name. All classes
+are compared again at the end, after the later forms' publishing.
+
+On stage 0, over the probes' packages and the 8 jls programs, p748 with them: 163 classes, no difference (annotation 1, anonymous 7,
+Clojure fn 8, enum 5, enum constant's body 4, interface 19, lambda 37, serializable lambda 5, local 2, member 29, method
+reference 7, record 8, top-level 31), none interp's.
+
+**Its bounds.** It compares what interp gives, so a fault both share is not seen. An enum constructor's parameter types are
+not compared (interp sets them with the body, stubbed here); the lowering's check covers them. Nor are annotations' element
+values, but as the text of the declaration, which jrt decodes. A sealed class's list (`isSealed`, `getPermittedSubclasses`) is
+compared on a host that has `permits`; stage 0's has not, and the judge's last line says so. Of the whole Java set only these
+packages were judged.
+
+**Since the review of 2026-12-22** the judge also compares what a serializable lambda's object writes in its place (the eight
+fields of its SerializedLambda), reads the oracle's back before the core has made the lambda's class and asks that the object be
+of the core's class, and asks each enum class for its constants (its `values()` made to answer an empty array, its initializer
+none, at the end of the run: no program runs).
+
+**Controls** (`java-klass controls`, on p5k and p748): 17 faults of the maker (`klass:vtable const capture implicit dispatch
+bridge member suid serial enum defaults annotations synthetic republish enum-values serial-site serial-kind`), each found, its
+first difference named; `klass:permits` on t03218's sealed Shape, skipped by name on a host without `permits`; and
+`klass-refuse:enum`, two enums counted interp's by name. `bridge` and `republish` were not found by the first probes: Sib got a
+lambda of an interface with two erased descriptors, and a form between two `defclass`es.
+
+### 24.24 The probes
+
+p5k.Kinds (Java text read natively) holds one class of each kind with the constants, bridges, defaults, generic signatures,
+annotations and default serialVersionUIDs that tell a wrong class from a right one, printed through reflection; p5k.Sib (forms
+by hand) a `do` of siblings and item 467. Their `.out` files are the core's with `ARBACE_CORE_KLASS=interp`, not a JVM's.
+
+- At `core` on stage 0, the output equal to the probe's `.out`: p5k.Kinds, p5k.Sib, p738.Clone, Serial, Multi, PatLambda,
+  Protected, p725.Counter, Dflt, ThisVsMethod, p776.DeepAgain (its `.core.out`), a10fi.FiFn, a10var.VarCall.
+- p802.Frames and Refl differ from their `.out` (interp's level) on stage 0, whose jrt predates CR9b-45; their output is the
+  one interp's classes give, line for line. At first Frames was not: an entry fn made in arbace.kernel.javaklass is a frame
+  of a namespace jrt does not drop, so those fns are made in arbace.kernel.java.
+- p748.Des (forms by hand; its `.out` interp's): a SerializedLambda of a method reference written and read back before the
+  reference's site has run, and after; and a constructor called by a deserialization, which looks for frames of
+  `arbace.kernel.javaklass` in its stack trace. It failed on both at first (an InvalidObjectException; one frame). The functions
+  the host calls (`:serial-new`, `:factory`, `:replace`, `:stub`) are made in arbace.kernel.java (`host-fns`), as `:apply` was.
+- **From the units alone** (`java-klass units`): p5k.Kinds, p5k.Sib and p748.Des run at `core` with `ARBACE_CORE_UNITS`, then again in a new
+  process from the units written (4, the package's), `define!` and `analyze-forms` made to throw: the same output. This is what a
+  compiled level (CR9b-15) starts from.
+
+**The compiled units of the other branches.** §32.3 (branch mc-scheme-1222: a machine behind a target interface, a package a
+`unit.*` operation) and §33 (branch clj-emit-1222: a region a method's body, a closure a fn class, names and facts from the
+unit) are agreed with: the declarations are data in the unit, the maker knows no analyzer, and what it asks of the runtime is a
+resolver, a map of functions. One difference: a Java closure's class is declared (`:lambdas`) rather than derived from its
+`obj.closure`, because the program sees it (its name, markers, bridges, serialized form).
+
+### 24.25 Decisions CR9b-51 to CR9b-55, not ruled: what is built carries the recommended option
+
+**DECISION CR9b-51: whose registry.** (a) **interp's, shared**; (b) the core's own. *Recommended: (a)* while the front end and the
+lookups read it: with two, a class of a compilation left to interp could not see the core's.
+
+**DECISION CR9b-52: which classes the `core` level runs.** (a) **The core's own, `ARBACE_CORE_KLASS=interp` for the oracle's**; (b)
+interp's until the 428 are run on the core's. *Recommended: (a)*: the judge finds no difference, and a fallback is counted;
+the 428's run (owed) decides whether it stays.
+
+**DECISION CR9b-53: where the declarations are.** (a) **Two attributes of `unit.java`**; (b) an operation a class (`unit.class`),
+with its methods' regions inside it. *Recommended: (a)*: the regions and their order stay, so no earlier unit's reader changes. §33's
+CLJE-2 has a `unit.class`; one shape for both crops is a later question.
+
+**DECISION CR9b-54: when a lambda's class is made.** (a) **At its site's first run**; (b) with the nest's classes. *Recommended:
+(a)*, the JVM's: an interface a later form defines is there by then, and a site never run makes nothing. A serializable one is
+registered when the units load all the same, and its class made at the first of a run and a reading back.
+
+**DECISION CR9b-55: the grain of a fallback.** (a) **The compilation**; (b) the class. *Recommended: (a)*: the classes of one
+compilation name each other before any is defined, and a mixed set would need each maker to wait on the other.
+
+**The main host's runs:**
+1. `bin/core-kernel corejrt-build` (the twin's LoadJava gives `:classes` and `:lambdas`: go/arbace/corejrt/java.ae; read
+   only, not compiled here), then `ARBACE_HOST_EXE=$PWD/.tmp/core-corejrt/corejrtrun bin/core-kernel java-klass units`: three rows ok.
+2. The 428 at `core` with the own classes: the verdicts of test/java/check-core.edn; a census with no `[:klass ...]` key.
+3. `bin/core-kernel java-klass judge` and `controls` on the gate's executable, whose host has `permits`: no difference (t03218's
+   Shape is sealed), its last line without "permits not compared", and `ok klass:permits`.
+
 ## 25. CR11: Go's round trip (slice 1, queue 708)
 
 Go is CR11's third crop. Its first slice is the round trip (CR11-3 (a)) of the checked Go forms: each program of goi's corpus
