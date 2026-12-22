@@ -23806,8 +23806,7 @@ Not in the plan: a free-threaded Python, Lib's modules in a side, a second Pytho
 
 ### 36.22 A mixed program compiled whole (cr8-mc-1222): the design
 
-(Numbered 36.22 so that cr8-types-1222's sections, written beside Python's under the same numbers, can be renumbered into 36.19
-to 36.21 without a collision; main renumbers both.) Until here every managed side of `duo`, `trio` and `quartet` ran on an
+(cr8-types-1222's sections are §36.19 to §36.21, Haskell's managed world §36.25 on.) Until here every managed side of `duo`, `trio` and `quartet` ran on an
 evaluator (the core run) or on its crop's reference machine (the composed run), while §32 compiles Scheme, OCaml and Python units
 to Go over the very machines those evaluators run on (MC-2 (a)). This section makes the two meet: the same program text, each managed
 side's lowered unit compiled by managed-compile's own functions, linked into one executable with the boundary, judged by the
@@ -23830,6 +23829,13 @@ code between two calls was produced:
   the closure. What a compiled package keeps in its own variables (constants, primitives, locations; §32.2's `memo!`) holds no
   value made at run time, so it is no root of a crossed function or a handle. A handle held only by a compiled closure is held as
   long as that closure is reachable, and its cell by the table until its drop (§36.3).
+  **The rule for a target** (main's review of the design, 2026-12-22): a compiled world needs no collector's check of its own when
+  its machine has no root but Go's, so that every reference a compiled closure's code names is a Go pointer Go's collector follows,
+  and when its package variables hold only what is made before the program runs. Scheme, OCaml and Python meet it. **Its exception
+  by name: Haskell.** hsi has roots of its own (its constant applicative forms, reset past a floor; the scheduler's threads, judged
+  blocked by the globals their code names), so a reference named only by a compiled closure's code is lost to hsi though Go still
+  sees it (§32.32, the review's finding); Haskell as a compiled world at the boundary needs its compiler's own check (`check-refs`),
+  not this argument.
 - **Tail calls** (§36.7): a crossing is still never a tail call; a compiled call of an import is a call of the world's primitive
   (Scheme), external (OCaml) or built-in (Python), which waits for the adapter as the evaluator's call does. Within a side the
   target's own rule holds (Scheme's transfers, OCaml's trampoline, Python's frames). The limit of 10,000 calls in flight is the
@@ -23861,8 +23867,9 @@ the log's `ran` lines), its frames left to pyi's loop by `corepy.Left`.
 **Left to the evaluator, by name and counted.** A side whose unit the compiler refuses is left whole to its evaluator, its
 refusal printed by the build and named in the run's facts (`scheme refused: MESSAGE: the lowered unit on CR7's evaluator`); there is
 no fallback inside a unit (MC-7 (a)), but Python's, whose module refused is pyi's loop's whole (§32.23) and whose frames a tool
-watches go to the loop, counted. **JavaScript** has no target yet (mc-js-1222): its side stays the core run's, its lowered unit
-on corejs's evaluator over jsi's machine, said so in the output. **C** stays the core run's flat unit on CR3's evaluator (the flat
+watches go to the loop, counted. **JavaScript** has no target yet (mc-js-1222, being built on main's host): its side stays the
+core run's, its lowered unit on corejs's evaluator over jsi's machine, said so in the output; when that target lands, JavaScript's
+side joins by the same entry (CR8-C1 (a)), its functions counted as the others'. **C** stays the core run's flat unit on CR3's evaluator (the flat
 compiler, §12.5, is not this slice's).
 
 **The build.** `bin/core-kernel bound-build --compiled`: the core run's build first (`--ensure`), then for each program each
@@ -23875,9 +23882,10 @@ evaluator's build and this one are made from the same program files.
 **The judge.** `bin/core-kernel bound-sample compiled` (CR8-C6): for each of `duo`, `trio` and `quartet` the compiled run judged as
 the core run is (the expectation's standard output, standard error, status and refused kinds; 0 fallbacks, no handle live, no call
 in flight), its runtime controls (`--controls`, their closures now compiled), and a line a side: `scheme: N of T functions ran
-compiled, 0 elsewhere`. A side meant to be compiled whole fails the row when a function of it ran elsewhere or when fewer ran
-compiled than the record says (`test/core/bound/compiled.edn`: the count a side for each program, written from the first run and
-read against the code: the functions the program never calls are named there).
+compiled, 0 elsewhere`. A side meant to be compiled whole fails the row when a function of it ran elsewhere, or when the number
+that ran compiled is not the record's, fewer or more (`test/core/bound/compiled.edn`: the count a side for each program, written
+from the first run and read against the code): more fails too, so the record is raised on purpose and a later fall back to the
+old number cannot hide.
 
 **The controls** (CR8-C7), each to fail first:
 - *the count's own mutant*: a compiled side silently not entered (`CORE_BOUND_CONTROL=skip-SIDE`: the side's unit run on its
@@ -23895,6 +23903,8 @@ call a crossing) and Python to C, the program's functions called from the driver
 (the core run's executable) and compiled; the host's load said beside the times.
 
 ### 36.23 Decisions (CR8-C1 to CR8-C8), not ruled: what is built carries the recommended option
+
+Main's review of the design (2026-12-22): build each as recommended; they stand on the user's list as open decisions.
 
 **DECISION CR8-C1: the entry a compiled unit gives the boundary.**
 - (a) The crop's own function value, which the machine enters as any other: the adapters and the worlds do not change, compiled and
@@ -23921,7 +23931,8 @@ call a crossing) and Python to C, the program's functions called from the driver
 **DECISION CR8-C4: a side the compiler refuses.**
 - (a) Left whole to its evaluator, named by the build and in the run's facts, and the judge fails the row unless the record says so.
 - (b) The build fails.
-- *Recommended: (a)*: the other sides still run compiled and are judged; (b) hides what they would show.
+- *Recommended: (a)*: the other sides still run compiled and are judged; (b) hides what they would show. JavaScript's side is
+  left so until its target (mc-js-1222) lands, then joins by CR8-C1 (a).
 
 **DECISION CR8-C5: what is counted.**
 - (a) Each function the compiler made (a closure's clause, a Go function of a closure; a Python code object) marks its first
@@ -23932,7 +23943,8 @@ call a crossing) and Python to C, the program's functions called from the driver
 - *Recommended: (a).* The flag is one store a call, compiled only for a boundary's units.
 
 **DECISION CR8-C6: the judge's reference.**
-- (a) The programs' own hand-written expectations, as the core and composed runs are judged, and a record of the counts a side.
+- (a) The programs' own hand-written expectations, as the core and composed runs are judged, and a record of the counts a side,
+  held exactly (fewer and more both fail: main's review, 2026-12-22).
 - (b) The core run's output: two runs of one boundary agreeing judge nothing by themselves (§36.9).
 - *Recommended: (a).*
 
