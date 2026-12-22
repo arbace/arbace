@@ -1,0 +1,342 @@
+(ns arbace.kernel.store
+  "The core's stores of units (CR6's second half, CRS21 (b); doc/core/SPEC.md §39): what a stage gave for a unit, kept by a key
+  that holds everything the stage read, so that a unit whose key did not move is not made again. One interface for every stage
+  (arbace.kernel.flatc, arbace.kernel.native.store, arbace.kernel.cgo, arbace.kernel.c2r, arbace.kernel.goprint): (open STAGE
+  OPTS), then (through STORE NAME PARTS EMIT). Off unless ARBACE_UNIT_STORE names a directory: open gives nil then, and a
+  stage given nil does what it did without a store.
+
+  A key is the SHA-256 of
+  - the code: every namespace loaded when the store is opened, from its source (arbace.build.running: the bytes that were loaded, by
+    the stamp taken before the program started, ARBACE_CODE_STAMP; without one there is no store), and the executable that
+    embeds the others, by its path, size and time;
+  - the switches: every environment variable of the tools' prefixes but those known to choose no output (quiet-env), and every
+    dynamic var of the stage's namespaces but those the stage names as the parts' own: a switch added later is in the key
+    before anyone thinks of it;
+  - the parts the stage gives, each a label and a value: the unit's form, and each fact of the program it consults (a callee's
+    type, a static's kind, ...).
+
+  What a stage reads of its program and cannot say beforehand it says afterwards: with :asked in PARTS' place of a fact, an entry
+  holds the questions the stage asked and the digests of their answers (arbace.kernel.asked), and is taken only when the
+  present program answers each the same.
+
+  A file DIR/STAGE/KK/KEY (KEY.1 ... KEY.3 other answers to the questions): `arbace-unit 1 STAGE KEY SHA-256-OF-THE-REST`, the parts (a line
+  each, LABEL TAB DIGEST), an empty line, the value. Written under another name and renamed: a reader finds a whole entry or none. One that is
+  not what it says is broken: made again, counted. Beside them DIR/STAGE/names/KK/SHA-256-OF-THE-NAME, the key last written for a unit's
+  name, and DIR/STAGE/code/SALT, the code's and the switches' lines: from the two a miss says which part moved (ARBACE_UNIT_STORE_WHY=1).
+
+  ARBACE_UNIT_STORE_CHECK=1: each kept unit is made again and compared; a difference removes the entry and stops the run by name."
+  (:require [arbace.string :as str]
+            [arbace.java.io :as io]
+            [arbace.build.running :as running]
+            [arbace.kernel :as k])
+  (:import (java.io File)
+           (java.nio.file CopyOption Files StandardCopyOption)))
+
+(set! *warn-on-reflection* true)
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; data as a text no two values share
+
+(defn sha-bytes "The SHA-256 of bytes, in hex." ^String [^bytes b]
+  (let [^bytes d (.digest (java.security.MessageDigest/getInstance "SHA-256") b) sb (StringBuilder.)]
+    (dotimes [i (alength d)]
+      (let [x (bit-and (long (aget d i)) 0xff)]
+        (.append sb (Character/forDigit (int (bit-shift-right x 4)) 16))
+        (.append sb (Character/forDigit (int (bit-and x 15)) 16))))
+    (.toString sb)))
+
+(defn sha "The SHA-256 of a text, in hex." ^String [^String s] (sha-bytes (.getBytes s "UTF-8")))
+
+(def ^:private positions "A reader's places, which no value kept holds." #{:line :column :file :end-line :end-column})
+
+(defn bare
+  "x as a kept value gives it back: without the places a reader leaves in metadata (its forms' quoted in the stage's own source), an Integer
+  or a BigInteger the equal number the reader gives. A value just made is given so too, so that made and kept are one value."
+  [x]
+  (let [m (meta x)
+        y (cond (seq? x) (apply list (map bare x))
+                (vector? x) (mapv bare x)
+                (map? x) (if (instance? arbace.lang.IRecord x) x (into (empty x) (map (fn [[a b]] [(bare a) (bare b)])) x))
+                (set? x) (into (empty x) (map bare) x)
+                (instance? Integer x) (long x)
+                (instance? BigInteger x) (if (< (.bitLength ^BigInteger x) 64) (.longValue ^BigInteger x) (bigint x))
+                :else x)]
+    (if (and m (instance? arbace.lang.IObj y)) (with-meta y (not-empty (reduce dissoc (bare m) positions))) y)))
+
+(defn never "What cannot be kept: why, counted by its reason." [& why] (throw (ex-info (apply str why) {::never (apply str why)})))
+(defn wrong? "Whether an exception is the check's: an entry that is not what the stage gives." [e] (some? (::wrong (ex-data e))))
+(defn never? "Whether an exception is never's." [e] (some? (::never (ex-data e))))
+
+(defn put!
+  "x written to sb: each atom its kind's letter, its length and its text, so that no two values write the same (an Integer is not a
+  Long, a symbol not a string); metadata with it. op-key?: (K VALUE) false for an operation's or a
+  block's key to leave out; ref: (OP-NAME ATTRS) the operation's attributes to write in place of its own. A map writes in its own order:
+  an equal map of another order costs a hit, never gives one."
+  [^StringBuilder sb x op-key? ref]
+  (letfn [(txt [^String mark ^String s] (.append sb mark) (.append sb (.length s)) (.append sb ":") (.append sb s) nil)
+          (kv [m] (reduce-kv (fn [_ a b] (w a) (w b) nil) nil m))
+          (mt [x] (when-let [m (meta x)] (when (pos? (count m)) (.append sb "^{") (kv m) (.append sb "}"))))
+          (w [x]
+            (cond
+              (symbol? x) (do (mt x) (txt "'" (str x)))
+              (keyword? x) (txt "k" (str x))
+              (nil? x) (.append sb "n")
+              (instance? Long x) (do (.append sb "l") (.append sb (.longValue ^Long x)) (.append sb " "))
+              (string? x) (txt "s" x)
+              (instance? Boolean x) (.append sb (if x "T" "F"))
+              (seq? x) (do (mt x)
+                           (if (and op-key? (k/op? x))
+                             (op! x)
+                             (do (.append sb "(") (run! w x) (.append sb ")"))))
+              (vector? x) (do (mt x) (.append sb "[") (run! w x) (.append sb "]"))
+              (instance? arbace.lang.IRecord x) (never "a record")
+              (map? x) (do (mt x) (.append sb "{") (kv x) (.append sb "}"))
+              (set? x) (do (mt x) (.append sb "#{") (run! w x) (.append sb "}"))
+              (instance? Double x) (txt "d" (str (Double/doubleToRawLongBits (double x))))
+              (instance? Float x) (txt "f" (str (Float/floatToRawIntBits (float x))))
+              (or (number? x) (instance? Character x)) (txt (str "o" (.getSimpleName (class x)) " ") (str x))
+              :else (never "a " (.getName (class x))))
+            nil)
+          (op! [x]
+            (.append sb "<") (w (nth x 1)) (w (nth x 2)) (w (nth x 3))
+            (loop [ps (seq (drop 4 x))]
+              (when ps
+                (let [kk (first ps) v (second ps)]
+                  (when (op-key? kk v)
+                    (w kk)
+                    (cond (identical? kk :regions) (run! region! v)
+                          (and ref (identical? kk :attrs)) (w (ref (nth x 2) v))
+                          :else (w v)))
+                  (recur (nnext ps)))))
+            (.append sb ">"))
+          (region! [r]
+            (.append sb "r")
+            (doseq [b (rest r)]
+              (.append sb "b") (w (nth b 1)) (w (nth b 2))
+              (doseq [[kk v] (k/block-pairs b) :when (op-key? kk v)] (w kk) (w v))
+              (run! w (k/block-ops b))
+              (.append sb "e")))]
+    (w x)))
+
+(defn text "x's text (put!), every operation whole." ^String [x] (let [sb (StringBuilder.)] (put! sb x nil nil) (.toString sb)))
+
+(defn unit-text
+  "A unit's form as a stage reads it that reads no operation's :loc, :id or :from. ref as put!'s."
+  (^String [form] (unit-text form nil))
+  (^String [form ref] (let [sb (StringBuilder.)] (put! sb form (fn [kk _] (not (or (identical? kk :loc) (identical? kk :id) (identical? kk :from)))) ref) (.toString sb))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the code and the switches
+
+(def ^:private env-prefixes "The prefixes of the environment variables the tools read." ["ARBACE_" "CGO_" "C2R_" "CI_" "CORE_" "FLAT" "GO" "REPR_"])
+
+(def quiet-env
+  "The variables of those prefixes that choose no stage's output: where things are kept, how many run, what is said."
+  #{"ARBACE_UNIT_STORE" "ARBACE_UNIT_STORE_CHECK" "ARBACE_UNIT_STORE_WHY" "ARBACE_NATIVE_STORE" "ARBACE_NATIVE_STORE_CHECK"
+    "ARBACE_CODE_STAMP" "ARBACE_HOST_EXE" "ARBACE_KERNEL_JOBS" "ARBACE_PATH" "ARBACE_ROOT" "ARBACE_HEAVY_CMD" "CGO_DEBUG" "C2R_DEBUG"
+    "CORE_KERNEL_THREADS" "CORE_KERNEL_JOBS" "CORE_KERNEL_WORK" "GOMEMLIMIT" "GOGC" "GOMAXPROCS" "GOCACHE" "GOTMPDIR" "GOTRACEBACK"})
+
+(defn- env-lines []
+  (for [[^String n v] (sort-by key (System/getenv)) :when (and (some #(.startsWith n ^String %) env-prefixes) (not (quiet-env n)))] (str "env " n "\t" v)))
+
+(defn- flag-lines
+  "The dynamic vars of the namespaces nss (symbols) with their values, those of the set known left out."
+  [nss known]
+  (for [n nss [s v] (sort-by (comp str key) (ns-interns n)) :when (and (:dynamic (meta v)) (not (known s)))]
+    (str "flag " n "/" s "\t" (let [x @v] (pr-str (if (or (map? x) (set? x)) (vec (sort-by pr-str x)) x))))))
+
+(defn- ns-path [n] (str (-> (str n) (.replace "." "/") (.replace "-" "_")) ".ae"))
+
+(defn code-lines
+  "The code that runs: {:lines [TEXT ...] :moved F} (arbace.build.running/code's :moved), or a string: why it is not to be told."
+  []
+  (let [entries (remove str/blank? (str/split (or (System/getenv "ARBACE_PATH") "") #":"))
+        there? (fn [p] (some #(.isFile (io/file (str % "/" p))) entries))
+        nss (sort (map (comp str ns-name) (all-ns)))
+        r (running/code (vec (filter there? (map ns-path nss))) [])
+        exe (File. (.getCanonicalPath (File. "/proc/self/exe")))]
+    (if (string? r)
+      r
+      {:moved (:moved r)
+       :lines (vec (concat [(str "executable\t" (.getPath exe) " " (.length exe) " " (.lastModified exe))]
+                           ;; (one no path holds is the executable's, or made by the run: its name)
+                           (for [n nss :when (not (there? (ns-path n)))] (str "embedded " n "\t"))
+                           (for [[p b] (:sources r)] (str "source " p "\t" (if b (sha-bytes b) "none")))))})))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the store
+
+(defn- write-whole! [^File f ^String s]
+  (.mkdirs (.getParentFile f))
+  (let [t (File/createTempFile "new-" ".tmp" (.getParentFile f))]
+    (try (spit t s)
+         (Files/move (.toPath t) (.toPath f) (into-array CopyOption [StandardCopyOption/ATOMIC_MOVE StandardCopyOption/REPLACE_EXISTING]))
+         (finally (.delete t)))))
+
+(defn env-dir "The directory ARBACE_UNIT_STORE names; nil without it, and for 0." []
+  (let [d (System/getenv "ARBACE_UNIT_STORE")] (when-not (contains? #{nil "" "0"} d) d)))
+
+(defn open
+  "STAGE's store, or nil: without ARBACE_UNIT_STORE (:dir's), or when the code that runs is not to be told (said once on stderr).
+  opts: :nss the stage's namespaces, whose dynamic vars are switches; :known those of them that the parts hold; :data files the stage
+  reads; :cut a part of the key left out (\"code\", \"switches\" or a part's label: the controls'); :dir the directory, :check, :why (default the environment's). Every namespace
+  the stage may load must be loaded: one loaded later keeps what is made after it out of the store."
+  [stage {:keys [nss known data cut] :as opts}]
+  (when-let [dir (if (contains? opts :dir) (:dir opts) (env-dir))]
+    (let [code (code-lines)]
+      (if (string? code)
+        (binding [*out* *err*] (println (str "units' store (" stage "): not used: " code)))
+        (let [clines (into (:lines code) (for [d data] (str "data " d "\t" (sha-bytes (Files/readAllBytes (.toPath (io/file d)))))))
+              slines (vec (concat (env-lines) (flag-lines nss (or known #{}))))
+              t (str/join "\n" (concat [(str "stage " stage)] (when-not (= cut "code") clines) (when-not (= cut "switches") slines)))
+              salt (sha t)
+              f (io/file dir stage "code" salt)]
+          (when-not (.exists f) (write-whole! f (str t "\n")))
+          {:stage stage :dir dir :salt salt :cut cut :moved (:moved code) :loaded (count (all-ns))
+           :check (if (contains? opts :check) (:check opts) (= "1" (System/getenv "ARBACE_UNIT_STORE_CHECK")))
+           :why (if (contains? opts :why) (:why opts) (= "1" (System/getenv "ARBACE_UNIT_STORE_WHY")))
+           :n (atom {:kept 0 :made 0 :broken 0 :never 0}) :made (atom []) :stopped (atom nil) :asked-at (long-array 1)})))))
+
+(def max-answers "The entries one key may have, each with its own answers." 4)
+
+(defn- entry-file ^File [st ^String key ^long i] (io/file (:dir st) (:stage st) (subs key 0 2) (if (zero? i) key (str key "." i))))
+(defn- name-file ^File [st nm] (io/file (:dir st) (:stage st) "names" (sha (text nm))))
+
+(defn- read-entry
+  "The i-th entry of key: {:parts [[LABEL DIGEST] ...] :value TEXT}, nil when there is none, :broken when it is not one."
+  [st key i]
+  (let [f (entry-file st key i)]
+    (when-let [b (try (Files/readAllBytes (.toPath f)) (catch java.io.IOException _ nil))]
+      (let [s (String. ^bytes b "UTF-8") a (.indexOf s "\n") body (when (pos? a) (subs s (inc a)))]
+        (if (and body (= (subs s 0 a) (str "arbace-unit 1 " (:stage st) " " key " " (sha body))))
+          (let [e (.indexOf ^String body "\n\n") now (System/currentTimeMillis)]
+            (when (< (.lastModified f) (- now 3600000)) (.setLastModified f now))
+            {:parts (mapv #(str/split % #"\t" -1) (str/split-lines (subs body 0 e))) :value (subs body (+ e 2))})
+          :broken)))))
+
+(defn- stopped
+  "Why nothing more is written: the sources moved since the program started, a namespace loaded since the store was opened. Asked at most
+  once a second for the sources."
+  [st]
+  (or @(:stopped st)
+      (let [^longs at (:asked-at st) now (System/nanoTime)
+            why (or (when-not (= (:loaded st) (count (all-ns))) "a namespace was loaded after the store was opened")
+                    (when (or (zero? (aget at 0)) (> (- now (aget at 0)) 1000000000)) (aset at 0 now) ((:moved st))))]
+        (when why
+          (when (compare-and-set! (:stopped st) nil why) (binding [*out* *err*] (println (str "units' store (" (:stage st) "): nothing more is written: " why))))
+          why))))
+
+(defn- write-entry! [st nm key i parts ^String value]
+  (when-not (stopped st)
+    (try
+      (let [body (str (str/join "\n" (map #(str/join "\t" %) parts)) "\n\n" value)]
+        (write-whole! (entry-file st key i) (str "arbace-unit 1 " (:stage st) " " key " " (sha body) "\n" body))
+        (write-whole! (name-file st nm) (str key (when (pos? (long i)) (str "." i)) "\n")))
+      (catch java.io.IOException x
+        (when (compare-and-set! (:stopped st) nil (str x)) (binding [*out* *err*] (println (str "units' store (" (:stage st) "): cannot be written, the run going on: " x))))))))
+
+(defn- code-moved "Which lines of the code's and the switches' files of two salts differ." [st a b]
+  (let [rd (fn [s] (try (into {} (map #(let [i (.indexOf ^String % "\t")] (if (neg? i) [% ""] [(subs % 0 i) (subs % i)]))) (str/split-lines (slurp (io/file (:dir st) (:stage st) "code" s))))
+                        (catch java.io.IOException _ nil)))
+        x (rd a) y (rd b)]
+    (if (and x y) (vec (sort (filter #(not= (get x %) (get y %)) (distinct (concat (keys x) (keys y)))))) ["the code"])))
+
+(defn- why-made
+  "Why the unit nm was made: the labels of the parts, and of the questions (answers: the present program's), that moved since its last
+  entry, or that it has none."
+  [st nm parts answers]
+  (let [last-key (try (str/trim (slurp (name-file st nm))) (catch java.io.IOException _ nil))
+        [_ kk i] (when last-key (re-matches #"([0-9a-f]{64})(?:\.(\d+))?" last-key))
+        e (when kk (read-entry st kk (if i (Long/parseLong i) 0)))]
+    (cond (nil? e) ["no entry"]
+          (= :broken e) ["its entry broken"]
+          :else (let [old (into {} (map (fn [[l d]] [l d])) (:parts e)) new (into {} (map (fn [[l d]] [l d])) parts)
+                      new (if answers (into new (for [[l] (:parts e) :when (not (contains? new l))] [l (answers l)])) new)
+                      moved (filter #(not= (get old %) (get new %)) (distinct (concat (map first parts) (map first (:parts e)))))]
+                  (vec (mapcat (fn [l] (if (= l "code and switches") (code-moved st (get old l) (get new l)) [l])) moved))))))
+
+(defn- wrong! [st nm key i]
+  (let [f (entry-file st key i)]
+    (.delete f)
+    (throw (ex-info (str "the store's " (:stage st) " entry of " (pr-str nm) " is not what the stage gives: " f
+                         (if (.exists f) ", which could not be removed" ", removed") "; what else " (:dir st) " holds may be wrong too: remove it")
+                    {::wrong true}))))
+
+(defn- value-text
+  "v as the reader gives it back, its metadata always as a map: pr writes {:tag (ptr T)} as ^(ptr T), which the reader refuses."
+  [v]
+  (let [sb (StringBuilder.)]
+    (binding [*print-meta* false *print-length* nil *print-level* nil *print-namespace-maps* false *print-dup* false *print-readably* true]
+      (letfn [(all [xs] (reduce (fn [sp x] (when sp (.append sb " ")) (w x) true) false xs))
+              (kvs [m] (.append sb "{") (all (mapcat identity m)) (.append sb "}"))
+              (w [x]
+                (when-let [m (not-empty (meta x))] (.append sb "^") (kvs m) (.append sb " "))
+                (cond (instance? arbace.lang.IRecord x) (never "a record")
+                      (map? x) (kvs x)
+                      (vector? x) (do (.append sb "[") (all x) (.append sb "]"))
+                      (set? x) (do (.append sb "#{") (all x) (.append sb "}"))
+                      (seq? x) (do (.append sb "(") (all x) (.append sb ")"))
+                      :else (.append sb (pr-str x)))
+                nil)]
+        (w v)))
+    (str sb)))
+(defn- text-value [^String s] (binding [*read-eval* false] (read-string s)))
+
+(defn through
+  "(emit)'s value for the unit nm: the store's, when it has an entry by the parts, else (emit)'s, then kept. parts: [[LABEL TEXT] ...], TEXT the part's
+  text (text, unit-text) or its digest as [:sha HEX]. A value is data the reader gives back with its metadata, and is given
+  as it gives it back (bare); one that is not is never kept, counted. opts: :answers, a stage that asks its questions: (emit) gives [VALUE QUESTIONS], QUESTIONS [[LABEL DIGEST] ...] or a function that gives them,
+  and (answers LABEL) the digest of the present program's answer, nil for one it cannot answer."
+  ([st nm parts emit] (through st nm parts emit nil))
+  ([st nm parts emit {:keys [answers]}]
+   (if (nil? st)
+     (if answers (first (emit)) (emit))
+     (let [cut (:cut st)
+           digests (into [["code and switches" (:salt st)]]
+                         (for [[l t] parts :when (not= l cut)] [l (if (vector? t) (second t) (sha t))]))
+           key (sha (str/join "\n" (cons (:stage st) (map #(str/join "\t" %) digests))))
+           broken (volatile! false)
+           free (volatile! nil)
+           fixed (count digests)
+           ;; the entry whose questions the present program answers as it did
+           hit (loop [i 0]
+                 (when (< i (long (if answers max-answers 1)))
+                   (let [e (read-entry st key i)]
+                     (cond (nil? e) (do (when-not @free (vreset! free i)) nil)
+                           (= :broken e) (do (vreset! broken true) (when-not @free (vreset! free i)) (recur (inc i)))
+                           (every? (fn [[l d]] (or (= cut "answers") (= d (answers l)))) (subvec (:parts e) fixed)) [i e]
+                           :else (recur (inc i))))))
+           made (fn [] (if answers (emit) [(emit) nil]))]
+       (if hit
+         (let [[i e] hit v (text-value (:value e))]
+           (when (:check st)
+             (when-not (= (text v) (text (bare (first (made))))) (wrong! st nm key i)))
+           (swap! (:n st) update :kept inc)
+           v)
+         (let [why (when (:why st) (why-made st nm digests answers))
+               [v qs] (made)
+               b (bare v)
+               never-why (try (let [all (into digests (if (fn? qs) (qs) qs)) s (value-text b)]
+                                (if (= (text b) (text (text-value s)))
+                                  (do (write-entry! st nm key (or @free 0) all s) nil)
+                                  "a value its text does not give back"))
+                              (catch arbace.lang.ExceptionInfo e (or (::never (ex-data e)) (throw e))))]
+           (swap! (:n st) (fn [n] (cond-> (update n :made inc) @broken (update :broken inc) never-why (update :never inc))))
+           (when (:why st)
+             (swap! (:made st) conj [nm (cond-> (if @broken (conj why "a broken entry") why)
+                                          (and answers (empty? why)) (conj "an answer")
+                                          never-why (conj (str "never kept: " never-why)))]))
+           b))))))
+
+(defn report "What the store gave, in a line." ^String [st]
+  (let [{:keys [kept made broken never]} @(:n st)]
+    (str (:stage st) ": " kept " kept" (when (:check st) " (each made again, the same)") ", " made " made"
+         (when (pos? (long broken)) (str ", " broken " of them broken files")) (when (pos? (long never)) (str ", " never " never kept")))))
+
+(defn report!
+  "The stores' reports on stderr, and with ARBACE_UNIT_STORE_WHY=1 each unit made with what moved."
+  [& sts]
+  (binding [*out* *err*]
+    (doseq [st sts :when st]
+      (println (str "units' store: " (report st)))
+      (doseq [[nm why] (sort-by (comp pr-str first) @(:made st))] (println (str "   made " (:stage st) " " (pr-str nm) ": " (str/join ", " (take 6 why)) (when (> (count why) 6) (str " and " (- (count why) 6) " more"))))))))
