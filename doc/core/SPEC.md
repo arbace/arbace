@@ -4579,6 +4579,7 @@ on the rung or keeps today's raw pointer with its cause. c2r's row says each par
 | `:ref` | `p: &T` | `Option<&T>` | `*p`, `p.m`; `p.unwrap().m`, `p.is_none()` | `&x`, `&s.m`, `&a[k]`, `p`; `Some(&x)`, `None` |
 | `:ref-mut`, `:out` | `p: &mut T` | `mut p: Option<&mut T>` | the same; `*p.as_deref_mut().unwrap()` | `&mut x`, `&mut s.m`, `p`; `p.as_deref_mut()` |
 | `:slice`, `:slice-mut` | `v: &[T]`, `&mut [T]` | `Option<&[T]>` | `v[i as usize]`, `v[0]` for `*v` | `&a`, `&a[k as usize ..]`, `&v[1 ..]`, `&[1, 2]`, `core::slice::from_ref(&x)` |
+| two names, one object | `p: &Cell<T>`, `v: &[Cell<T>]` | raw | `p.get()`, `p.set(e)`, `p.get().m` | `Cell::from_mut(&mut x)`; `let c = ..; f(c, c)` |
 | `:unused` | none | | | the argument dropped, `let _ = e` where it has an effect |
 
 A test of a parameter no call gives null is the constant it is. A static lent `&` alone and written nowhere is a plain `static`; one
@@ -4588,6 +4589,14 @@ is a static of its own, its bytes made C's signed char by `c2r_rt::chars` at com
 **Rust's borrow, met by the text.** An argument that names an object lent `&mut` in the call, that writes one lent at all, or that has
 an effect beside a static lent, is computed into a temporary before, in ci's order (right to left); so are a borrowed place's
 computed indexes. rustc is never asked.
+
+**Two names.** A parameter whose `:borrow` rests on `:two-names` alone, its own or a callee's or caller's (it has one, and none when
+that rule is off: `:borrow` says the first obstacle only, so the second question is asked), is a `&Cell<T>`, a slice a `&[Cell<T>]`:
+C's own meaning, each access whole and in its place. T is a scalar or a structure read and written whole; a member is read as
+`p.get().m`. A member written, its address or an array in it would need Cell's projection to a field, which stable Rust has not: the
+parameter keeps the raw pointer (`declined a member written through a Cell`), and so does a null-able one. A call lends an object
+once: one Cell for all the arguments that name it, `c, c` or `&c[i], &c[j]`; two members of a structure are two Cells; two places of
+which one may hold the other are refused. A parameter that is a Cell is passed on as it is.
 
 **What is not taken from the facts.** The slice is the object the call names, never `:length`: the count stays a parameter and every
 index keeps its check; `:least` is not read. `:out` is a reference stored through where C stores, so a way that never returns has
@@ -4608,6 +4617,7 @@ pointer read or wrote a neighbour; a null read through stops at `unwrap`. A prog
 | r3 `halvings` | `e: &mut i32` | the same | |
 | r3 `scan` | `-> (f64, i32)` | `bound: &mut f64, count: &mut i32` | RR3 below |
 | r3 `c`, `x`; r4 the tree | `Vec`, `Box`, slices of them | raw | a pointer read from memory (`:source`, PP3) |
+| r5 `swap`, `pairs` | `&mut`, and `swap_cells(a: &Cell<i32>, ..)`, `pairs_cells(base: &[Cell<i32>])` | the two Cell forms, `n` beside `base` | every call of the unit takes one form: a unit that never gives one object twice has `&mut` |
 | r6 `two_rows` | `&[[i32; 2]]` | the same | |
 | r6 `rows` | `&mut [u8]`, `chunks_exact_mut` | raw | a cursor copied (F4), which the facts do not give |
 
@@ -4615,13 +4625,14 @@ pointer read or wrote a neighbour; a null read through stops at `unwrap`. A prog
 give fewer than the object has, and the function may use the count otherwise. **RR2, a null-able parameter.** (a) `Option`; (b) the
 raw pointer. *Built: (a).* **RR3, `:out`.** (a) `&mut T`; (b) a result, a tuple with the function's own. *Built: (a)*: it holds on a
 way that never returns and needs no order between the out value and the result. **RR4, a parameter without a use.** (a) Dropped; (b)
-kept raw. *Built: (a).* **RR5, a written static lent.** (a) One `unsafe` at the call; (b) the parameter left raw. *Built: (a).*
+kept raw. *Built: (a).* **RR5, a written static lent.** (a) One `unsafe` at the call; (b) the parameter left raw. *Built: (a).* **RR6, a member written through a
+Cell.** (a) The raw pointer; (b) the structure read, changed and set whole. *Built: (a)*: (b) writes bytes C does not.
 
 **The check**: `bin/core-kernel c2r-refs` (eight minutes; `--faults none` three): test/core/kernel/c2r-refs.c, each parameter's word
-pinned beside it; c2r-refs-str.c, literals; c2r-refs-union.c, unions; c2r-refs-oob.c and c2r-refs-null.c, which must stop; and four programs of the rungs; each
+pinned beside it; c2r-refs-str.c, literals; c2r-refs-union.c, unions; c2r-refs-cell.c, one object given twice; c2r-refs-oob.c and c2r-refs-null.c, which must stop; and five programs of the rungs; each
 built by rustc at its pin, debug and -O, and run against ci. The mutants: `ref-shared` (a written parameter lent `&`), `ref-null` (a
 null-able one printed as none), `ref-order` (an argument left beside the borrow of its object), `ref-offset` (a slice's offset
-dropped), `ref-union` (two members of a static union lent apart: a wrong answer at -O), `ref-long` (a slice of one element too many: the program runs on where it must stop).
+dropped), `ref-union` (two members of a static union lent apart: a wrong answer at -O), `ref-cell` (two `&mut` of one object), `ref-long` (a slice of one element too many: the program runs on where it must stop).
 
 ### 15.8 The proof and the sample
 

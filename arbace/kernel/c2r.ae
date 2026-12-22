@@ -1752,6 +1752,8 @@
     (when (vector? t) (machine! :aggregate "an array value"))
     (cond-> {:e (cond ;; a va_list read as a value: its clone (§15.3's variadics; a decayed one too, item 423)
                       (va-t? t) (cond-> (list '.clone (:p p)) (:unsafe p) in-unsafe)
+                      ;; (SPEC §15.7.2) behind a `&Cell<T>`
+                      (:cell p) (list '.get (:p p))
                       ;; a static mut read whole through its raw pointer's read() (§15.3, G1's vocabulary)
                       (:sbase p) (in-unsafe (list '.read (list '&raw 'const (:sbase p))))
                       ;; a bit-field: its getter on its run's bytes (a copy)
@@ -1796,6 +1798,7 @@
   (when (and (:bit p) (:fx p)) (machine! :bit-field "a bit-field's place with effects"))
   (let [f (cond (:sbase p) (list '.write (list '&raw 'mut (:sbase p)) e)
                 (:bit p) (list '= (:p p) (list (:set (:bit p)) (:p p) e))
+                (:cell p) (list '.set (:p p) e)
                 :else (list '= (:p p) e))
         f (if (and (:sbase p) (fault? "static-write")) (list 'let '_ e) f)]   ; C2R_FAULT: a static mut's write dropped
     (if (:unsafe p) (in-unsafe f) f)))
@@ -1818,8 +1821,8 @@
 (defn- store
   "The statements setting place p to value v (converted to its type), and the value (when used)."
   [p v used]
-  (mark-mut! p)
   (let [p (if (:refs *p*) (refs/stored (refs-env) p) p)
+        _ (mark-mut! p)
         t (:t p)
         rt (place-r p)
         _ (when (vector? rt) (machine! :aggregate "an array stored whole"))
@@ -1834,7 +1837,7 @@
     (cond
       vptr {:stmt (vptr (:e v))}
       used
-      (if (and (symbol? (:p p)) (not (:unsafe p)))
+      (if (and (symbol? (:p p)) (not (:unsafe p)) (not (:cell p)))
         {:e (list 'do (list '= (:p p) (:e v)) (:p p)) :t rt :fx true}
         (let [tmp (fresh! "t")]
           ;; a bit-field's value is the field's after the store: its low bits, read back
@@ -1858,6 +1861,7 @@
 (defn- update-place
   "C's compound assignment, ++ and --: {:stmt FORM} or, used, the value. A place with effects is evaluated once (bind-place)."
   [op p v used]
+  (when (:refs *p*) (refs/stored (refs-env) p))
   (mark-mut! p)
   (let [[pre p] (bind-place p)
         r (update-place* op p v used)]
