@@ -26234,8 +26234,22 @@ rough; reading the program, starting the process and opening the store are not i
   the entries costs what the stage does. An edit of flatc's 25 took half the storeless time, one of native's 23 twice it.
 - **cgo gains 29 to 42% warm, 14 to 43% at an edit**: what is kept, the raising and the printing, is that much of it. The rest is §39.11's.
 - **c2r gains nothing at these sizes**: its functions are a sixth of its time, and asking costs what translating them does.
-- **A program a process gains little**: the table is the stage alone, in a process that has run it. @@PROC@@
-- **c2r over units the size of a kernel's**: @@S6@@
+- **A program a process gains little**: the table is the stage alone, in a process that has run it. `flatc compile` of native-sample.core
+  (59 units) as a whole process, with its start, the sources' stamp, the store's opening and the reading, two runs each at a load of 25 to 31:
+  off 8.5 and 7.8 s, cold 7.0 and 8.9, warm 7.2 and 6.7. The 6 times of the table is a gain for many programs in one process.
+- **c2r over units the size of a kernel's**: `c2r objects` over musl's regcomp.c (2953 lines, 40 functions reached), regexec.c and vfprintf.c,
+  60 functions, one run each, the host's load from 20 to 94 as given, so the CPU time says more than the wall's:
+
+  | run (load at its start) | regcomp s | regexec s | vfprintf s | the process s | its CPU s | kept, made |
+  |---|---|---|---|---|---|---|
+  | off (77) | 88.5 | 33.5 | 38.8 | 202 | 242 | |
+  | cold (60) | 124.3 | 39.7 | 38.9 | 242 | 267 | 0, 60 |
+  | warm (94) | 57.9 | 19.3 | 26.9 | 130 | 188 | 60, 0 |
+  | one function edited in regcomp and in vfprintf, off (31) | 72.9 | 31.1 | 38.6 | 174 | 244 | |
+  | the same through the store (21) | 79.0 | 24.2 | 30.7 | 169 | 228 | 53, 7 |
+
+  The Rust and the tables are the storeless ones. Warm takes 22% less CPU, an edit 6%, a cold run 10% more. Of the 7 made again 2 were the
+  edited, one (vfprintf's fmt_fp) is translated as it stands and had other numbers, and 4 asked the file-scope objects (:vars), whose entries moved.
 - A callee's type makes again the callee and its callers; a record's member, in cgo the one function that reads its layout (every function
   when a file-scope object has the record: the structs' table is then filled before any function, and is a part), in c2r every function; a static's type, the functions that use it (in c2r also the first translated, which reads every object).
 
@@ -26252,8 +26266,9 @@ rough; reading the program, starting the process and opening the store are not i
   `.tmp/core-kernel/unit-store`, trimmed as c2j's units are (the layout, two levels, fits that trim; not run on it here).
 - **CR6-S5, the environment.** The tools' prefixes but a named few, against a list of the variables a stage reads. Built the first; a variable of
   another prefix that a stage came to read would not be seen.
-- **CR6-S6, c2r's store.** It is right, and at these sizes it saves nothing (§39.9). Recommended: keep it for the kernel's translation units,
-  where it is not measured, and leave it out of any default until §39.11's analyses have theirs.
+- **CR6-S6, c2r's store.** It is right, and at the samples' sizes it saves nothing (§39.9). Built and kept, off. Measured since over units of a kernel's
+  size (§39.9): a warm run saves a fifth of the CPU, an edit about a twentieth, less than the third the review asks of it. Recommended: leave
+  it out of any default until §39.11's analyses, the rest of its time, have theirs.
 
 ### 39.11 The ruling's second half: summaries in place of whole-program analyses (the plan, no code)
 
