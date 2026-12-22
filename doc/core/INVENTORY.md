@@ -59,7 +59,9 @@ The universe shapes, in the end: `:def`, `:edn`, `:calls`, `:fields`, `:case`, `
 
 ## 2. In numbers
 
-Eighteen crops, 115 levels, **40,365 heads**: 37,130 core (92%), 1,220 front, 937 syntax, 1,078 library. They take about 3,070
+Every count here is summed from §9's generated tables, the entries counted from test/core/inventory/; regenerate §9, then this.
+
+Eighteen crops, 115 levels, **40,369 heads**: 37,192 core (92%), 1,221 front, 937 syntax, 1,019 library. They take about 3,070
 entries; the large levels are tables classified by family patterns (LLVM's 16,423 intrinsics, arm64's 7,484 instruction records,
 MLIR's 3,460 operations, RISC-V's 3,122 records, x86-64's 2,591 mnemonics). Only 276 heads (0.7%) come from explicit lists, each
 with its reason; three entries are catch-all patterns (§6).
@@ -70,13 +72,13 @@ with its reason; three entries are catch-all patterns (§6).
 | Java | 5 | 197 | 167 | 29 | 1 | | 13 special forms, 19 macros: 16 and 20 |
 | Go | 8 | 834 | 785 | 13 | 30 | 6 | about 107: 123 (declarations, statements, expressions, builtins, types), with goi's 51 node kinds and 660 operations |
 | C | 5 | 261 | 223 | 26 | 11 | 1 | about 115: 147, with the node program's 114 |
-| C++ | 8 | 371 | 291 | 58 | 16 | 6 | C's plus about 70: 202 (its printer takes C's heads too), sema's 111 |
-| LLVM IR | 8 | 16,825 | 16,620 | 43 | 80 | 82 | about 85: 76 instructions and 17 items |
-| Rust | 17 | 347 | 294 | 35 | 18 | | about 65: 139, with MIR's 130 and 78 intrinsics |
+| C++ | 8 | 372 | 296 | 59 | 16 | 1 | C's plus about 70: 203 (its printer takes C's heads too), sema's 111 |
+| LLVM IR | 8 | 16,825 | 16,640 | 43 | 80 | 62 | about 85: 76 instructions and 17 items |
+| Rust | 17 | 350 | 297 | 35 | 18 | | about 65: 139, with MIR's 130 and 81 intrinsics |
 | Scheme | 2 | 482 | 255 | 5 | | 222 | 10 core forms: 10, and 472 primitives |
 | OCaml | 9 | 331 | 257 | 53 | 7 | 14 | about 108: 118, Lambda's 22, 191 primitives and externals |
 | Python | 4 | 392 | 257 | 5 | 9 | 121 | 112 ASDL nodes, about 80 IR operations: 88 and 100 |
-| Haskell | 8 | 962 | 790 | 81 | 26 | 65 | about 30 top heads, STG about 36: 124, STG's 38, 762 primops |
+| Haskell | 8 | 962 | 824 | 81 | 26 | 31 | about 30 top heads, STG about 36: 124, STG's 38, 762 primops |
 | WebAssembly | 4 | 601 | 592 | 4 | 5 | | 15 items, 493 instructions: 23 and 567 |
 | x86-64 asm | 4 | 2,744 | 2,706 | 11 | 27 | | open: 2,591 mnemonics |
 | arm64 asm | 4 | 7,702 | 7,660 | 11 | 31 | | open: 7,484 records, a64i's 128 operations |
@@ -85,9 +87,9 @@ with its reason; three entries are catch-all patterns (§6).
 | JVM class files | 5 | 278 | 164 | 77 | 37 | | the opcodes: 202 |
 | JavaScript | 9 | 469 | 311 | 83 | 11 | 64 | about 70 node kinds: 73, TypeScript's 77, the IR's 125 |
 
-**The vocabulary.** 140 candidates and 32 proposed (§3): 172. `core/const` serves all eighteen crops; `num/int`, `num/float`,
-`num/conv` and `core/call-indirect` seventeen; 29 candidates serve one crop, and three serve none (`bound/lift`, `bound/lower`,
-`type/handle`). Of the 83 axis values one is touched by no head: `undefined no-ub`.
+**The vocabulary.** 140 candidates and the 32 proposed (§3, adopted by D1): 172. `core/const` serves all eighteen crops; `num/int`, `num/float`,
+`num/conv` and `core/call-indirect` seventeen; 26 candidates serve one crop, and three serve none (`bound/lift`, `bound/lower`,
+`type/handle`). Of the 94 axis values two are touched by no head: `concurrency global-lock` and `undefined no-ub`.
 
 ## 3. The proposals: the vocabulary's growth, for D1
 
@@ -202,7 +204,8 @@ them honest), and CR1 starts from it.
 
 ## 9. The tables (generated)
 
-`bin/core-inventory report` at the commit that added this file; every count above is taken from them.
+`bin/core-inventory report` as regenerated at 5f91b7dd7, with main's repr/cpp printer (its pack-index head); every count above is
+taken from them.
 
 <!-- generated: bin/core-inventory report (test/core/inventory.ae); regenerate, do not edit -->
 
@@ -236,7 +239,7 @@ them honest), and CR1 starts from it.
 | cpp | expressions | case, list | 83 | 60 | 19 | 4 | 0 |
 | cpp | statements | case, list | 26 | 21 | 4 | 1 | 0 |
 | cpp | declarations | case, list | 41 | 17 | 21 | 3 | 0 |
-| cpp | types | case, def, list | 52 | 37 | 14 | 1 | 0 |
+| cpp | types | case, def, list | 53 | 37 | 15 | 1 | 0 |
 | cpp | sema-expressions | case | 78 | 73 | 0 | 5 | 0 |
 | cpp | sema-statements | case | 20 | 19 | 0 | 1 | 0 |
 | cpp | sema-initializers | case | 13 | 12 | 0 | 1 | 0 |
@@ -325,9 +328,9 @@ them honest), and CR1 starts from it.
 | js | object-protocol | list | 13 | 13 | 0 | 0 | 0 |
 | js | jobs | consts | 3 | 3 | 0 | 0 | 0 |
 | js | intrinsics | consts | 141 | 76 | 0 | 1 | 64 |
-| all | 115 levels | | 40368 | 37192 | 1220 | 937 | 1019 |
+| all | 115 levels | | 40369 | 37192 | 1221 | 937 | 1019 |
 
-Crops with an inventory: 18 of 18. Heads taken from an explicit list (the weakest kind), 276 of 40368, by level: java operators 18 of 81, go decls 5 of 10, go statements 2 of 28, go expressions 4 of 46, go types 1 of 13, c expressions 4 of 56, c types 4 of 53, cpp expressions 4 of 83, cpp statements 2 of 26, cpp declarations 4 of 41, cpp types 12 of 52, haskell expressions 1 of 41, rust items 1 of 20, rust mir-unwind 1 of 4, rust mir-operators 20 of 46, rust mir-callees 11 of 11, llvm instructions 5 of 76, llvm constants 25 of 57, llvm types 2 of 23, llvm items 1 of 17, llvm properties 54 of 87, asm-amd64 items 11 of 17, asm-arm64 items 11 of 17, asm-riscv64 items 11 of 17, mlir structure 2 of 2, mlir types 24 of 32, mlir attributes 6 of 21, jvm items 16 of 16, js forms 1 of 73, js object-protocol 13 of 13.
+Crops with an inventory: 18 of 18. Heads taken from an explicit list (the weakest kind), 276 of 40369, by level: java operators 18 of 81, go decls 5 of 10, go statements 2 of 28, go expressions 4 of 46, go types 1 of 13, c expressions 4 of 56, c types 4 of 53, cpp expressions 4 of 83, cpp statements 2 of 26, cpp declarations 4 of 41, cpp types 12 of 53, haskell expressions 1 of 41, rust items 1 of 20, rust mir-unwind 1 of 4, rust mir-operators 20 of 46, rust mir-callees 11 of 11, llvm instructions 5 of 76, llvm constants 25 of 57, llvm types 2 of 23, llvm items 1 of 17, llvm properties 54 of 87, asm-amd64 items 11 of 17, asm-arm64 items 11 of 17, asm-riscv64 items 11 of 17, mlir structure 2 of 2, mlir types 24 of 32, mlir attributes 6 of 21, jvm items 16 of 16, js forms 1 of 73, js object-protocol 13 of 13.
 
 ### The candidates and the crops whose heads lower to them
 
@@ -542,7 +545,7 @@ Candidates no head lowers to: `bound/lift`, `bound/lower`, `type/handle`.
 | typing | layout-bearing | 2 | llvm (15940), mlir (900) |
 | typing | hindley-milner | 1 | ocaml (40) |
 | typing | type-classes | 1 | haskell (34) |
-| typing | templates | 1 | cpp (23) |
+| typing | templates | 1 | cpp (24) |
 | typing | traits | 1 | rust (7) |
 | typing | untyped | 8 | asm-amd64 (474), asm-arm64 (75), asm-riscv64 (65), llvm (21), c (5), cpp (1), rust (1), mlir (1) |
 | typing | erased-gradual | 1 | js (54) |
