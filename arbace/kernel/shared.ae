@@ -1,0 +1,416 @@
+(ns arbace.kernel.shared
+  "Places two worlds share (doc/core/SPEC.md §20.7.1; D4's CRS11 (a): under Go's memory model, any difference a recorded class). A
+  boundary unit declares each (bound.shared: its name, its type, the flat world whose static it is, and for each world the
+  accesses it may make, each with the order it is given: :seq-cst, or :race for plain ones). Then:
+
+  decl-problems   a declaration against Go's memory model: a type sync/atomic has, an order it has
+  lower-flat      the flat unit with each access to a declared place made the boundary's (a core.call of a function
+                  coreshared answers, its name the access), the accesses found, and the problems: an access of a kind, a width or
+                  an order the declaration does not give, an address that leaves the accesses the check can follow
+  go-accesses     the same of the Go unit, which is not rewritten: its accesses are sync/atomic's functions already
+  classes         an access's class of difference between its language's meaning and Go's (test/core/bound/shared/classes.edn)
+
+  -main check ROOT           the declarations, both sides' accesses and the classes against the record; the static controls
+  -main lower ROOT OUT       the flat world's unit lowered into OUT, for the runs (its header's :shared the places)
+  -main go-lower ROOT OUT    the Go world's forms (its :forms, bin/repr-go read's) lowered into the unit OUT"
+  (:require [arbace.kernel :as k]
+            [arbace.kernel.bound :as bound]
+            [arbace.kernel.c :as kc]
+            [arbace.kernel.go :as kg]
+            [arbace.go.check :as ck]
+            [arbace.go.check.load :as ld]
+            [arbace.string :as str]))
+
+(def program {:name "shared" :file "test/core/bound/shared/shared.core"})
+(def classes-file "test/core/bound/shared/classes.edn")
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the declaration
+
+(def widths "The types of a shared place, their bytes; u128 has no atomic access, so plain ones alone." '{i32 4 u32 4 i64 8 u64 8 u128 16})
+
+(def kinds "The accesses a declaration may give." #{:load :store :rmw :wait :wake})
+
+(defn decl-problems
+  "The problems of a boundary's shared places (the attributes of its bound.shared), worlds its worlds by name, statics the flat
+  world's flat.static by name (nil: not read)."
+  [places worlds statics]
+  (vec (for [{:keys [sym_name world type access]} places
+             p (concat
+                 (when-not (= :c (:crop (get worlds world))) [(str "its world " world " is no flat world")])
+                 (when-not (contains? widths type)
+                   [(str "a place of type " (k/pr-data type) ": Go's sync/atomic has none (i32 u32 i64 u64; u128 for plain accesses)")])
+                 (when statics
+                   (let [s (get statics sym_name)]
+                     (cond (nil? s) [(str "the flat world has no static " sym_name)]
+                           (not= 0 (:ro s)) [(str "the flat world's static " sym_name " is " (if (= 2 (:ro s)) "each thread's own" "read-only"))]
+                           (and (contains? widths type) (not= (widths type) (:size s)))
+                           [(str "declared " (k/pr-data type) ", " (widths type) " bytes; the flat world's static has " (:size s))])))
+                 (when-not (and (map? access) (seq access)) ["no :access"])
+                 (for [w (keys access) :when (not (contains? worlds w))] (str "its :access names the world " w ", declared by no bound.world"))
+                 (for [[w m] access [kd given] m
+                       p (cond
+                           (not (contains? kinds kd)) [(str "an access " (k/pr-data kd) " of " w ": one of " (k/pr-data kinds))]
+                           (= :race given) (when-not (contains? #{:load :store} kd) [(str w "'s " (name kd) " given :race: a plain access is a load or a store")])
+                           (= :seq-cst given) (when (= 'u128 type) [(str w "'s " (name kd) " of 16 bytes given :seq-cst: Go's sync/atomic has none")])
+                           (contains? #{:relaxed :acquire :release :acq-rel} given)
+                           [(str w "'s " (name kd) " given " given ": Go's memory model has one atomic order, the sequentially consistent: give :seq-cst")]
+                           :else [(str w "'s " (name kd) " given " (k/pr-data given) ": two worlds' accesses with no order are a race: declare :race")])]
+                   p))]
+         (str "bound.shared " sym_name ": " p))))
+
+(defn- access-problem
+  "Why the declaration of place p does not take world w's access a ({:kind :ty :asked}, :asked :plain, :volatile or C's order's word),
+  or nil."
+  [p w {:keys [kind ty asked]}]
+  (let [given (get-in p [:access w kind]) plain? (contains? #{:plain :volatile} asked)]
+    (cond
+      (not= (str (:type p)) ty) (str "an access of " ty " to a place declared " (:type p))
+      (nil? given) (str w " may not " (name kind) " it: the declaration gives " w " " (k/pr-data (set (keys (get-in p [:access w])))))
+      (and plain? (= :seq-cst given)) "a plain access to a shared place: make it atomic, or declare it :race"
+      (and (not plain?) (= :race given)) (str "the access asks " asked ", and the declaration gives :race, weaker"))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the flat world
+
+(defn- where [op] (let [l (:loc (k/op-opts op))] (if (seq? l) (str (nth l 1) ":" (nth l 2)) "?")))
+
+(defn- op-kinds "An access operation's {:kind :ty :asked :op}, nil for another." [op]
+  (let [{:keys [ty order volatile] o :op} (bound/attrs op) plain (if (= 1 volatile) :volatile :plain)]
+    (case (str (k/op-name op))
+      "flat.load" {:kind :load :ty ty :asked plain}
+      "flat.store" {:kind :store :ty ty :asked plain}
+      "flat.atomic-load" {:kind :load :ty ty :asked order}
+      "flat.atomic-store" {:kind :store :ty ty :asked order}
+      "flat.atomic-rmw" {:kind :rmw :ty ty :asked order :op o}
+      "flat.atomic-cas" {:kind :rmw :ty ty :asked order :op :cas}
+      nil)))
+
+(defn- flow
+  "Which values and slots of one code's operations ops hold a shared place's address: {VALUE PLACE}, a slot written with one only.
+  params the slots its parameters fill. A value or a slot that may hold a place's address or something else is ::mixed."
+  [ops params place-of]
+  (loop [vals {} slots (into {} (map (fn [s] [s ::other]) params))]
+    (let [join (fn [m k p] (let [q (get m k)] (assoc m k (cond (or (nil? q) (= p q)) p :else ::mixed))))
+          [v s] (reduce
+                  (fn [[v s] op]
+                    (let [r (first (nth op 1)) xs (nth op 3) at (bound/attrs op)
+                          yields (fn [] (for [g (:regions (k/op-opts op)) :let [y (last (k/block-ops (second g)))]
+                                              :when (= "scf.yield" (str (k/op-name y)))]
+                                          (get v (first (nth y 3)) ::other)))]
+                      (case (str (k/op-name op))
+                        "flat.global" (if-let [p (place-of (:static at))] [(assoc v r p) s] [v s])
+                        "place.set" (let [p (get v (first xs) ::other)] [(if (= p ::other) v (assoc v r p)) (join s (:slot at) p)])
+                        "place.get" (let [p (get s (:slot at) ::other)] [(if (= p ::other) v (assoc v r p)) s])
+                        ("scf.seq" "scf.if") (let [ps (when r (set (yields)))]
+                                               (cond (or (empty? ps) (= ps #{::other})) [v s]
+                                                     (= 1 (count ps)) [(assoc v r (first ps)) s]
+                                                     :else [(assoc v r ::mixed) s]))
+                        [v s])))
+                  [vals slots] ops)]
+      (if (= [v s] [vals slots]) v (recur v s)))))
+
+(defn lower-flat
+  "The flat unit u of world w with its accesses to the places (a bound.shared's attributes each) the boundary's: {:unit :accesses
+  :problems}. waits: the names of the functions a flat world waits and wakes by, {NAME KIND}, their first argument a place."
+  [u w places]
+  (let [forms (:forms u)
+        statics (into {} (for [op forms :when (= "flat.static" (str (k/op-name op)))] [(:static (bound/attrs op)) (:name (bound/attrs op))]))
+        by-name (into {} (map (juxt :sym_name identity) places))
+        place-of (fn [n] (get by-name (get statics n)))
+        fns (into {} (for [op forms :when (= "core.func" (str (k/op-name op)))] [(:fn (bound/attrs op)) (:sym_name (bound/attrs op))]))
+        waits {"shared_wait" :wait "shared_wake" :wake}
+        next-fn (volatile! (inc (reduce max -1 (keys fns))))
+        natives (volatile! (array-map))
+        native (fn [nm] (or (get @natives nm) (let [n @next-fn] (vswap! next-fn inc) (vswap! natives assoc nm n) n)))
+        found (java.util.ArrayList.) ps (java.util.ArrayList.)
+        code (fn [op]
+               (let [fname (get fns (:fn (bound/attrs op)))
+                     ops (mapv second (k/all-ops [op]))
+                     vals (flow ops (keep (fn [q] (when (= :slot (first q)) (second q))) (:params (bound/attrs op))) place-of)
+                     bad (fn [p why] (.add ps (str "bound.shared " (if (map? p) (:sym_name p) "?") ": " fname " (" (where op) "): " why)))]
+                 (first
+                   (k/map-ops
+                     (fn [o]
+                       (let [xs (nth o 3) at (bound/attrs o) nm (str (k/op-name o))
+                             held (keep-indexed (fn [i x] (when-let [p (get vals x)] [i p])) xs)
+                             call (fn [p kd ty op']
+                                    (let [n (native (str "bound.shared " (:sym_name p) " " kd " " ty " " (name (get-in p [:access w (if (= kd "cas") :rmw (keyword kd))]))
+                                                         (when op' (str " " op'))))]
+                                      (kc/mk-op (nth o 1) 'core.call xs :attrs {:fn n} :type (:type (k/op-opts o)) :id (:id (k/op-opts o)))))]
+                         (if (empty? held)
+                           o
+                           (let [[i p] (first held)
+                                 a (or (op-kinds o)
+                                       (when-let [kd (and (= nm "core.call") (waits (get fns (:fn at))))] (when (map? p) {:kind kd :ty (str (:type p)) :asked "seq_cst"})))]
+                             (cond
+                               (contains? #{"place.set" "scf.yield"} nm) o
+                               (= ::mixed p) (do (bad p (str nm " of a value that may be a shared place's address or another's")) o)
+                               (or (next held) (not= 0 i) (nil? a))
+                               (do (bad p (str "its address goes to " nm (when (= nm "core.call") (str " (" (get fns (:fn at)) ")"))
+                                               ", where the check cannot follow it"))
+                                   o)
+                               :else
+                               (if-let [why (access-problem p w a)]
+                                 (do (bad p why) o)
+                                 (do (.add found (assoc a :place (:sym_name p) :world w :fn fname))
+                                     (call p (if (= :cas (:op a)) "cas" (name (:kind a))) (:ty a) (when (string? (:op a)) (:op a))))))))))
+                     [op]))))
+        ;; outside a function: the static initializers write a place before either world runs; nothing else may name it
+        other (fn [op]
+                (doseq [[_ o] (k/all-ops [op]) :let [at (bound/attrs o)]]
+                  (when (and (= "flat.static-alias" (str (k/op-name o))) (place-of (:of at)))
+                    (.add ps (str "bound.shared " (get statics (:of at)) ": the flat world gives it another name"))))
+                (when (= "unit.init" (str (k/op-name op)))
+                  (let [ops (mapv second (k/all-ops [op])) vals (flow ops [] place-of)]
+                    (doseq [o ops [i x] (map-indexed vector (nth o 3)) :let [p (get vals x)]
+                            :when (and p (not (and (= 0 i) (contains? #{"flat.store" "flat.atomic-store"} (str (k/op-name o))))) (not= "place.set" (str (k/op-name o))))]
+                      (.add ps (str "bound.shared " (if (map? p) (:sym_name p) "?") ": its address is a static object's initial value")))))
+                op)
+        forms' (mapv #(if (= "core.code" (str (k/op-name %))) (code %) (other %)) forms)
+        [decls nid] (k/assign-ids (vec (for [[nm n] (sort-by val @natives)] (kc/mk-op [] 'core.func [] :attrs {:fn n :sym_name nm}))) (:next-id (:header u)))
+        table (vec (for [[n nm] (sort statics) :let [p (get by-name nm)] :when p]
+                     [nm n (str (:type p)) (boolean (some #{:race} (mapcat vals (vals (:access p)))))]))]
+    {:unit {:header (assoc (:header u) :next-id nid :shared table) :forms (vec (concat decls forms'))}
+     :accesses (vec found) :problems (vec ps)}))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the Go world
+
+(def getters "coreshared.World's methods that give a place's pointer, the types each is for." '{"Int32" i32 "Uint32" u32 "Int64" i64 "Uint64" u64 "Pair" u128})
+
+(defn- atomic-kind "The access of sync/atomic's function named callee, nil for none." [^String callee]
+  (when-let [[_ f] (re-matches #"atomic/(Load|Store|Swap|CompareAndSwap|Add|And|Or)(?:Int32|Uint32|Int64|Uint64)" (str callee))]
+    (case f "Load" :load "Store" :store :rmw)))
+
+;; a declaration's surface without its locations: (core.go/meta M X) is X
+(defn- surface [f]
+  (cond (and (seq? f) (= 'core.go/meta (first f))) (recur (nth f 2))
+        (seq? f) (apply list (map surface f))
+        (vector? f) (mapv surface f)
+        :else f))
+
+(defn- var-inits "The variables of a go/var each region of its operation initializes: {REGION NAME}." [form]
+  (let [xs (rest (surface form))]
+    (into {} (for [[v init] (if (vector? (first xs)) xs [xs])
+                   :when (and (symbol? v) (seq? init) (= 'core.go/yield (first init)))]
+               [(second init) (str v)]))))
+
+(defn go-accesses
+  "The accesses of the Go unit u (world w) to the places: {:accesses :problems}. A place's pointer is a package variable
+  initialized by a getter of coreshared.World; the variable may be read only as the pointer of sync/atomic's functions, of
+  Wait32 and Wake32, or dereferenced; the World only calls Call and those."
+  [u w places]
+  (let [by-name (into {} (map (juxt :sym_name identity) places))
+        found (java.util.ArrayList.) ps (java.util.ArrayList.)
+        forms (:forms u)
+        line (fn [o] (let [f (:form (bound/attrs o))] (or (when (and (seq? f) (map? (second f))) (:line (second f))) "?")))
+        ;; the package variables that are places' pointers: {VARIABLE PLACE}, and the getters' calls that make them
+        made (into {} (for [d forms :when (and (= "unit.go" (str (k/op-name d))) (:var (bound/attrs d)))
+                            :let [names (var-inits (:form (bound/attrs d)))]
+                            [i g] (map-indexed vector (:regions (k/op-opts d)))
+                            :let [ops (filterv k/op? (k/block-ops (second g)))
+                                  defs (into {} (for [o ops r (nth o 1)] [r o]))
+                                  call (get defs (first (nth (last ops) 3)))
+                                  at (when call (bound/attrs call))]
+                            :when (and call (contains? names i) (= "coreshared.World" (:recv at)) (contains? getters (:method at)))]
+                        (let [nm (:val (bound/attrs (get defs (second (nth call 3))))) v (get names i) p (get by-name nm)]
+                          (cond
+                            (nil? p) (.add ps (str "bound.shared " (pr-str nm) ": " w " (" (line call) "): declared by no bound.shared"))
+                            (not= (:type p) (getters (:method at)))
+                            (.add ps (str "bound.shared " nm ": " w " (" (line call) "): " (:method at) " of a place declared " (:type p))))
+                          [(:id (k/op-opts call)) [v p]])))
+        vars (into {} (keep (fn [[v p]] (when p [v p]))) (vals made))]
+    (doseq [f forms
+            :let [fname (if (= "core.func" (str (k/op-name f))) (str (second (surface (:form (bound/attrs f))))) "a declaration")
+                  ops (mapv second (k/all-ops [f]))
+                  uses (reduce (fn [m o] (reduce (fn [m [i x]] (update m x (fnil conj []) [i o])) m (map-indexed vector (nth o 3)))) {} ops)
+                  bad (fn [p o why] (.add ps (str "bound.shared " (:sym_name p) ": " fname " (" w ":" (line o) "): " why)))
+                  take! (fn [p o a] (if-let [why (access-problem p w a)] (bad p o why)
+                                      (.add found (assoc a :place (:sym_name p) :world w :fn fname))))
+                  ty (fn [p] (str (:type p)))]
+            o ops
+            :let [at (bound/attrs o) nm (str (k/op-name o)) r (first (nth o 1))]]
+      ;; the World itself
+      (when (and (string? (:type at)) (str/includes? (:type at) "coreshared.") (not= "unit.global-get" nm) (not= "coreshared/Open" (:callee at)))
+        (.add ps (str "bound.shared: " fname " (" w ":" (line o) "): " nm " of a " (:type at) ", which the check cannot follow")))
+      (when (and (= "unit.global-get" nm) (string? (:type at)) (str/includes? (:type at) "coreshared."))
+        (doseq [[i x] (get uses r) :let [xa (bound/attrs x)]]
+          (when-not (and (= 0 i) (= "core.call" (str (k/op-name x)))
+                         (or (contains? #{"Call" "Wait32" "Wake32"} (:method xa)) (contains? made (:id (k/op-opts x)))))
+            (.add ps (str "bound.shared: " fname " (" w ":" (line x) "): the flat world goes to " (k/op-name x)
+                          (when (:method xa) (str " (" (:method xa) ")")) ", where the check cannot follow it")))))
+      ;; a place's variable
+      (when-let [p (and (not= "unit.global-get" nm) (get vars (or (:global at) (when (str/starts-with? nm "unit.global") (:name at)))))]
+        (bad p o (str "its pointer's variable goes to " nm ", where the check cannot follow it")))
+      (when-let [p (and (= "unit.global-get" nm) (get vars (:name at)))]
+        (doseq [[i x] (get uses r)
+                :let [xa (bound/attrs x) xn (str (k/op-name x)) kd (atomic-kind (:callee xa))]]
+          (cond
+            (and (= "core.call" xn) kd (= 0 i)) (take! p x {:kind kd :ty (ty p) :asked "seq_cst"})
+            (and (= "core.call" xn) (= "coreshared.World" (:recv xa)) (= 1 i) (contains? #{"Wait32" "Wake32"} (:method xa)))
+            (take! p x {:kind (if (= "Wait32" (:method xa)) :wait :wake) :ty (ty p) :asked "seq_cst"})
+            (and (= "obj.cast" xn) (:non-null xa))
+            (doseq [[_ y] (get uses (first (nth x 1))) :let [ya (bound/attrs y) yn (str (k/op-name y))]]
+              (cond
+                (and (= "place.cell-get" yn) (:deref ya)) (take! p y {:kind :load :ty (ty p) :asked :plain})
+                (and (= "place.ref" yn) (:deref ya))
+                (doseq [[j z] (get uses (first (nth y 1)))]
+                  (if (and (= 0 j) (= "place.cell-set" (str (k/op-name z))))
+                    (do (when (:with (bound/attrs z)) (take! p z {:kind :load :ty (ty p) :asked :plain}))
+                        (take! p z {:kind :store :ty (ty p) :asked :plain}))
+                    (bad p z (str "its address goes to " (k/op-name z) ", where the check cannot follow it"))))
+                :else (bad p y (str "its address goes to " yn ", where the check cannot follow it"))))
+            :else (bad p x (str "its address goes to " xn (when-let [c (or (:callee xa) (:method xa))] (str " (" c ")")) ", where the check cannot follow it"))))))
+    {:accesses (vec found) :problems (vec ps)}))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the classes
+
+(defn class-of "The class (classes.edn) of an access of a world of the crop, to place p." [crop p {:keys [kind asked]}]
+  (cond
+    (contains? #{:wait :wake} kind) (if (= :c crop) :c-wait :go-wait)
+    (not= :c crop) (if (= :plain asked) :go-race :go-atomic)
+    (= "relaxed" asked) :c-relaxed
+    (= "seq_cst" asked) :c-seq-cst
+    (contains? #{"consume" "acquire" "release" "acq_rel"} asked) :c-acquire-release
+    ;; the flat unit does not tell a volatile access from a plain one yet (c-volatile-1222, SPEC §12.10): the declared C type does
+    (or (= :volatile asked) (some->> (:c.type p) (re-find #"\bvolatile\b"))) :c-volatile
+    (= 'u128 (:type p)) :c-plain-race-wide
+    (= :plain asked) :c-plain-race
+    :else (keyword (str "unknown-" asked))))
+
+(defn class-problems "The counted accesses {CLASS N} against the record." [counts record]
+  (let [want (into {} (for [r record :when (not= :reading (:by r))] [(:class r) (:accesses r)]))]
+    (vec (concat
+           (for [[c n] (sort counts) :when (not (contains? want c))] (str "class " c ": " n " accesses, not recorded in " classes-file))
+           (for [[c n] (sort want) :when (not= n (get counts c 0))] (str "class " c ": " (get counts c 0) " accesses, the record has " n))
+           (for [r record :when (not (contains? #{:none :stronger :defined} (:difference r)))] (str "class " (:class r) ": no :difference"))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the check
+
+(defn load-shared
+  "The program: {:text :unit :worlds :places :c :go :flat :go-unit}, the flat world raised, the Go world's unit read; units?
+  false: neither."
+  ([root] (load-shared root true))
+  ([root units?]
+  (let [text (slurp (str root "/" (:file program)))
+        u (bound/boundary-unit (k/read-units text)) b (bound/parse u)
+        worlds (into {} (map (juxt :sym_name identity) (:worlds b)))
+        one (fn [crop] (first (filter #(= crop (:crop %)) (:worlds b))))]
+    {:text text :unit u :worlds worlds :places (mapv #(dissoc % :op) (:shared b))
+     :c (one :c) :go (one :go)
+     :flat (when units? (bound/raise-world root (one :c)))
+     :go-unit (when units? (first (k/read-units (slurp (str root "/" (:unit (one :go)))))))})))
+
+(defn lower-go
+  "The Go world w's forms lowered (arbace.kernel.go, §17), its imports of arbace/... the checkout's go/, the others the standard
+  library's of the checker's session."
+  [root w]
+  (let [dir (str root "/" (:forms w)) std (ck/std kg/*std*)
+        s (assoc (ck/session (fn [path _] (ld/package-source {:dir root} path kg/*cfg*)))
+                 :delegate std :local (fn [path] (str/starts-with? path "arbace/")))]
+    (with-redefs [ck/std (fn [_] s)]
+      (kg/lower-program dir (kg/check-program dir (java.io.File. (str dir "/go/arbace/shared.ae"))) "shared"))))
+
+(defn judge "The problems of the program p (load-shared's, or a control's), its lowered unit and its accesses' classes." [p]
+  (let [{:keys [worlds places flat go-unit]} p
+        statics (into {} (for [op (:forms flat) :when (= "flat.static" (str (k/op-name op)))] [(:name (bound/attrs op)) (bound/attrs op)]))
+        dp (decl-problems places worlds statics)
+        by-name (into {} (map (juxt :sym_name identity) places))
+        f (lower-flat flat (:sym_name (:c p)) places)
+        g (go-accesses go-unit (:sym_name (:go p)) places)
+        count-of (fn [crop xs] (frequencies (map #(class-of crop (by-name (:place %)) %) xs)))]
+    {:problems (vec (concat dp (:problems f) (:problems g)))
+     :unit (:unit f)
+     :classes (merge-with + (count-of :c (:accesses f)) (count-of :go (:accesses g)))}))
+
+(defn- edit-first "Unit u with its first operation (in the text's order) that f changes changed." [u f]
+  (let [done (volatile! false)]
+    (assoc u :forms (k/map-ops (fn [o] (if @done o (let [o' (f o)] (when-not (identical? o o') (vreset! done true)) o'))) (:forms u)))))
+
+(defn- with-attrs [o f] (kc/mk-op (nth o 1) (k/op-name o) (nth o 3) :regions (:regions (k/op-opts o)) :attrs (f (bound/attrs o))
+                                  :type (:type (k/op-opts o)) :loc (:loc (k/op-opts o)) :id (:id (k/op-opts o))))
+
+(defn- place-edit "Program p with the declaration of place nm changed by f." [p nm f]
+  (update p :places (fn [ps] (mapv #(if (= nm (:sym_name %)) (f %) %) ps))))
+
+(def controls
+  "[NAME WHAT-IT-BREAKS EDIT WANT]: the program edited, a problem that matches WANT the only proof of it."
+  [["relaxed-given" "x's C stores given :relaxed" #(place-edit % "x" (fn [p] (assoc-in p [:access "c" :store] :relaxed)))
+    #"bound.shared x: c's store given :relaxed: Go's memory model has one atomic order"]
+   ["plain-given" "x's C stores given :plain" #(place-edit % "x" (fn [p] (assoc-in p [:access "c" :store] :plain)))
+    #"bound.shared x: c's store given :plain: two worlds' accesses with no order are a race: declare :race"]
+   ["race-given" "y's C loads given :race, the program's atomic" #(place-edit % "y" (fn [p] (assoc-in p [:access "c" :load] :race)))
+    #"bound.shared y: sb_rlx \(.*\): the access asks relaxed, and the declaration gives :race, weaker"]
+   ["plain-c" "C's first atomic store a plain one"
+    #(update % :flat edit-first (fn [o] (if (= "flat.atomic-store" (str (k/op-name o)))
+                                          (kc/mk-op (nth o 1) 'flat.store (nth o 3) :attrs {:ty (:ty (bound/attrs o))} :type (:type (k/op-opts o)) :loc (:loc (k/op-opts o)) :id (:id (k/op-opts o)))
+                                          o)))
+    #"a plain access to a shared place: make it atomic, or declare it :race"]
+   ["plain-go" "Go's plain read of d one of x"
+    #(update % :go-unit edit-first (fn [o] (if (and (= "unit.global-get" (str (k/op-name o))) (= "d" (:name (bound/attrs o)))) (with-attrs o (fn [a] (assoc a :name "x"))) o)))
+    #"bound.shared x: mp \(go:.*\): a plain access to a shared place: make it atomic, or declare it :race"]
+   ["c-may-not" "C's stores of x not declared" #(place-edit % "x" (fn [p] (update-in p [:access "c"] dissoc :store)))
+    #"bound.shared x: sb_rlx \(.*\): c may not store it: the declaration gives c #\{:load\}"]
+   ["go-may-not" "Go's stores of y not declared" #(place-edit % "y" (fn [p] (update-in p [:access "go"] dissoc :store)))
+    #"bound.shared y: rounds \(go:.*\): go may not store it"]
+   ["width-static" "x declared i64, C's static an int" #(place-edit % "x" (fn [p] (assoc p :type 'i64)))
+    #"bound.shared x: declared i64, 8 bytes; the flat world's static has 4"]
+   ["width-access" "x declared u32, C's accesses i32" #(place-edit % "x" (fn [p] (assoc p :type 'u32)))
+    #"bound.shared x: sb_rlx \(.*\): an access of i32 to a place declared u32"]
+   ["width-go" "sum declared u64, Go's pointer an *int64" #(place-edit % "sum" (fn [p] (assoc p :type 'u64)))
+    #"bound.shared sum: go \(\d+\): Int64 of a place declared u64"]
+   ["width-none" "d declared u8" #(place-edit % "d" (fn [p] (assoc p :type 'u8)))
+    #"bound.shared d: a place of type u8: Go's sync/atomic has none"]
+   ["wide-atomic" "wide's stores given :seq-cst" #(place-edit % "wide" (fn [p] (assoc-in p [:access "c" :store] :seq-cst)))
+    #"bound.shared wide: c's store of 16 bytes given :seq-cst: Go's sync/atomic has none"]
+   ["escape-call" "C gives turn's address to a function no declaration knows"
+    #(update % :flat edit-first (fn [o] (if (= "shared_wake" (:sym_name (bound/attrs o))) (with-attrs o (fn [a] (assoc a :sym_name "helper"))) o)))
+    #"bound.shared turn: pingpong \(.*\): its address goes to core.call \(helper\), where the check cannot follow it"]
+   ["escape-value" "C stores x's address"
+    #(update % :flat edit-first (fn [o] (if (= "flat.atomic-store" (str (k/op-name o)))
+                                          (kc/mk-op (nth o 1) (k/op-name o) (vec (reverse (nth o 3))) :attrs (bound/attrs o) :type (:type (k/op-opts o)) :loc (:loc (k/op-opts o)) :id (:id (k/op-opts o)))
+                                          o)))
+    #"its address goes to flat.atomic-store, where the check cannot follow it"]
+   ["escape-go" "Go gives x's pointer to a function of its own"
+    #(update % :go-unit edit-first (fn [o] (if (= "atomic/LoadInt32" (:callee (bound/attrs o))) (with-attrs o (fn [a] (assoc a :callee "leak"))) o)))
+    #"bound.shared ready: rounds \(go:.*\): its address goes to core.call \(leak\), where the check cannot follow it"]
+   ["go-world" "Go calls a method of the flat world the check does not know"
+    #(update % :go-unit edit-first (fn [o] (if (= "Call" (:method (bound/attrs o))) (with-attrs o (fn [a] (assoc a :method "Place"))) o)))
+    #"the flat world goes to core.call \(Place\), where the check cannot follow it"]
+   ["undeclared" "v declared by no bound.shared" (fn [p] (update p :places (fn [ps] (filterv #(not= "v" (:sym_name %)) ps))))
+    #"bound.shared \"v\": go \(\d+\): declared by no bound.shared"]])
+
+(defn check "The rows [NAME OK? TEXT] of the check." [root]
+  (let [p (load-shared root) j (judge p)
+        record (first (k/read-forms (slurp (str root "/" classes-file))))
+        known (set (map :name (:ops (read-string (slurp (str root "/test/core/bound.edn"))))))
+        cp (class-problems (:classes j) record)
+        dropped (class-problems (:classes j) (vec (remove #(= :c-relaxed (:class %)) record)))]
+    (concat
+      [["unit" (and (= (:text p) (k/print-unit (:unit p))) (every? #(contains? known (k/op-name %)) (:forms (:unit p))))
+        (str (:file program) ": its text canonical, its operations defined (test/core/bound.edn)")]
+       ["accesses" (empty? (:problems j)) (if (seq (:problems j)) (str/join "\n        " (:problems j))
+                                            (str (count (:places p)) " places, " (reduce + (vals (:classes j))) " accesses, each as declared"))]
+       ["classes" (empty? cp) (if (seq cp) (str/join "\n        " cp) (str/join ", " (for [[c n] (sort (:classes j))] (str (name c) " " n))))]
+       ["control class-dropped" (boolean (some #(str/includes? % "class :c-relaxed: ") dropped)) (str (first dropped))]]
+      (for [[nm _ f want] controls]
+        (let [ps (:problems (judge (f p))) hit (first (filter #(re-find want %) ps))]
+          [(str "control " nm) (boolean hit) (or hit (str "not refused" (when (seq ps) (str "; instead: " (first ps)))))])))))
+
+(defn -main [& args]
+  (let [[verb root out] args]
+    (case verb
+      "check" (let [rows (check root)]
+                (doseq [[nm ok? text] rows] (println (if ok? "   ok  " "   FAIL") (str nm ":") text))
+                (println (str "shared: " (count (filter second rows)) " of " (count rows)))
+                (when-not (every? second rows) (System/exit 1)))
+      "lower" (let [j (judge (load-shared root))]
+                (when (seq (:problems j)) (doseq [p (:problems j)] (println p)) (System/exit 1))
+                (spit out (k/print-unit (:unit j)))
+                (println (str "shared: lowered into " out)))
+      "go-lower" (do (spit out (k/print-unit (lower-go root (:go (load-shared root false)))))
+                     (println (str "shared: lowered the Go world into " out)))
+      (do (println "arbace.kernel.shared: check ROOT | lower ROOT OUT | go-lower ROOT OUT") (System/exit 2)))))
