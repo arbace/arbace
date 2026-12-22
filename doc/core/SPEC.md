@@ -20801,21 +20801,24 @@ amd64; the host shared with other agents' runs (load about 28 to 45).
   called where they are. `bin/core-kernel managed-compile python [run|essential|sample|speed]`.
 - **Compiled, nothing run**: of the 29 units py-own-1222 left in its store, 28; the other is §26's probe of a stack changed below its
   prompt's depth, refused by name as it must be.
-- **Run**: the essential list, 21 of 21 programs with CPython's recorded output and status, 278 code objects of their own compiled, no fallback to pyi. The four
-  fixtures as pyi's loop; in `managed_python` nine frames go to the loop, counted: the ones a tool set by `sys.settrace` watches. The five mutants are found.
-- **Speed**, `python_run_speed.py`, the least of five interleaved runs, wall milliseconds:
+- **Run**: the essential list, 21 of 21 programs with CPython's recorded output and status; of their own 278 code objects 277 ran compiled,
+  counted at each one's first run (the other is never called), no fallback to pyi. The four fixtures as pyi's loop: 23 of 23 code
+  objects ran, 85 of 90, 50 of 55 and 1 of 1; in `managed_python` 23 frames go to the loop, counted: the ones a tool set by
+  `sys.settrace` watches. The ten mutants are found. `managed_python` by pyi's own AOT is pyi's loop's output too, but for the row
+  32.20 names.
+- **Speed**, `python_run_speed.py`, the least of five interleaved runs, wall milliseconds, load 25:
 
-| | compiled | the evaluator | pyi's loop |
-|---|---:|---:|---:|
-| the program | 486 | 706 | 607 |
-| an empty program (the start) | 124 | 142 | 127 |
+| | compiled | the evaluator | pyi's loop | pyi's own AOT |
+|---|---:|---:|---:|---:|
+| the program | 429 | 697 | 515 | 427 |
+| an empty program (the start) | 93 | 80 | 93 | 102 |
 
-  Without the start: 0.64 of the evaluator's time, 0.75 of the loop's. **Not measured against pyi's own AOT**: this branch changes pyi's runtime, so its AOT module, C
-  libraries included, has to be built again first. The essential list's programs are nearly all start and measure nothing.
+  Without the start: 0.54 of the evaluator's time, 0.80 of the loop's, 1.03 of pyi's own AOT's. The essential list's programs are
+  nearly all start and measure nothing.
 - **No specialisation** (int, float, a list's index): the essential list asks for none. Every operation is pyi's generic function, so
   that is where a next step for speed would look; no profile was taken.
-- **Not compiled**: the standard library's modules (pyi's loop runs them, as under the evaluator), source compiled while the program runs. A module with one code object
-  the walk refuses is not compiled at all.
+- **Not compiled**: the standard library's modules (pyi's loop runs them, as under the evaluator), source compiled while the program runs. A module with a code object
+  the walk refuses is named with it and left to pyi's loop whole; the build's other modules are compiled.
 - **Early events** (32.12's, asked by OCaml's review): none here. The line is one store at the instruction, after its operands, and is never left.
 
 ## 33. CR9: the emitter, core to Java forms (`arbace.kernel.cljemit`, c2j's successor)
