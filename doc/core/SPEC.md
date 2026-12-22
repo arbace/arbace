@@ -11613,7 +11613,8 @@ follows a branch, a return or `unreachable` in its region is not emitted.
 function that accesses memory holds the base and the length in two slots (the window), read at entry and again after what may
 grow it: `memory.grow`, and a call from which one can be reached. An access of N bytes at address `a` and offset `o` traps unless
 `a + o + N <= length`, computed in 64 bits (`a` and `o` are 32-bit, so nothing wraps); then it is a `flat.load` or `flat.store` at
-`base + a + o`. `memory.grow` allocates, copies and moves the base; at most 16384 pages, wai's bound. `memory.fill`, `copy` and
+`base + a + o`. `memory.grow` allocates, copies and moves the base; at most 16384 pages, wai's bound. The first storage of a small
+memory or table is a static object (CR11-W32). `memory.fill`, `copy` and
 `init` check their whole range before the first byte, in the layer.
 
 **Globals** are objects of 8 bytes; an imported global is the exporting module's object. **Tables** are instances as memories are
@@ -11638,18 +11639,23 @@ conversions compositions of comparisons and `num.conv`. `abs`, `neg` and `copysi
 under every NaN rule. The rule for a NaN that arithmetic gives is **one definition**, `nan-result` (CR11-W27).
 
 **Imports.** A function, global, table or memory exported by a module of the same script, or by the layer's `spectest`, is that
-module's symbol, resolved by the lowering; any other import is refused (`import`). Host functions through §20's boundary dialect
-are a later slice's (CR11-W31).
+module's symbol, resolved by the lowering, a function's by its signature and a global's by its type too; any other import is refused
+(`import`). Limits and mutability are not compared (assert_unlinkable's subject, refused as `link`). Host functions through
+§20's boundary dialect are a later slice's (CR11-W31).
 
 **Refused by name** (`(ex-info ... {:wasmflat/class CLASS})`, the module never lowered in part): `simd`, `gc` (struct, array,
-i31, casts, typed references, subtyping), `exceptions`, `atomics` (and shared memories), `tail-call`, `memory64` (and table64),
+i31, casts, recursion groups, subtyping; a reference to a module's own function type is taken, but not in a signature that is
+compared), `exceptions`, `atomics` (and shared memories), `tail-call`, `memory64` (and table64),
 `wide-arithmetic`, `import`, `instance` (a module instantiated twice).
 
 **The judge.** A script's modules and commands become one program: each module's fragment, each command a row of a table (a
 thunk, its arguments), the layer's `main` running the rows in order and printing each one's status and result bits. The rows are
-compared with the script's expected values, and each verdict with wai's recorded one.
+compared with the script's expected values, and each verdict with wai's recorded one. Where the script allows a class of NaNs
+(`nan:canonical`, `nan:arithmetic`: an instruction generated it) this side's result must be the one the rule gives, bit for bit;
+wai's own was judged by the class. Any other NaN is compared bit for bit, as is an integer a NaN's bits reached. A command that
+gives results no assertion expects is `unjudged`, a class counted apart, never equal.
 
-### 22.11 Decisions this slice adds (CR11-W22 to CR11-W31), not ruled: what is built carries the recommended option
+### 22.11 Decisions this slice adds (CR11-W22 to CR11-W32), not ruled but W27: what is built carries the recommended option
 
 **CR11-W22: what Wasm needs that the flat dialect lacks.** Checked memory access, traps with a message, an f32 whose bits stay,
 rounding to an integral value, bit counts.
@@ -11723,6 +11729,14 @@ On arm64 FPCR.DN set gives the ruled one with no test, a mode the process would 
 - (a) **Symbols, resolved by the lowering among the script's modules and spectest.**
 - (b) §20's boundary declarations: right for a host's C functions, needless between two modules of the core.
 - *Recommended: (a) now; (b) when a program imports a host's function (WASI).*
+
+**CR11-W32: where a memory's first storage is.** The native back end reads and writes the stack, the static data and the brk heap
+in its windows; an access anywhere else is a step of the evaluator, and musl's allocator maps (mmap).
+- (a) **A static object of the module**, up to 16 pages for a memory and 65536 elements for a table; larger ones, and any that
+  has grown, the allocator's.
+- (b) Always the allocator's: every access of a linear memory is a step (the sieve's 173 thousand).
+- (c) A native window over the mapping used last, set by the step that misses: CR12's to build, and it serves C's large blocks too.
+- *Recommended: (a) now, (c) in CR12*, after which (a) is not needed.
 
 ## 23. CR11: OCaml's round trip (slice 1, queue 703)
 

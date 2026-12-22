@@ -50,6 +50,11 @@
 (def max-pages 16384)     ; wai's maxPages, maxTableSize and MaxDepth (go/arbace/wai)
 (def max-table 10000000)
 (def max-depth 20000)
+(def static-pages
+  "The largest initial memory, in pages, and table, in elements, whose first storage is a static object (CR11-W32): the native
+  code reads and writes static data in its own window, where memory the allocator maps is a step of the evaluator an access."
+  16)
+(def static-elements 65536)
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; types
@@ -94,7 +99,7 @@
 (def ^:dynamic *m* nil)   ; the module: {:c CONTEXT :funcs [{:sym :type [PS RS]}] :mems [SYM] :tables [SYM] :globals [{:sym :t}] ...}
 (def ^:dynamic *s* nil)   ; the function's emission: {:out ATOM of ArrayList, :vals HashMap, :pend LinkedHashSet, :free ATOM, ...}
 
-(defn- obj [sym] (list 'g (obj-ph sym 24 16)))
+(defn- obj [sym] (list 'g (obj-ph sym nil nil)))
 (defn- off [a n] (if (zero? (long n)) a (list 'adds a (list 'i n) 1)))
 (defn- str-ph
   "The placeholder of a read-only static holding the bytes hx (the builder's string: a byte 0 after them)."
@@ -676,18 +681,24 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the module
 
+(defn- first-storage
+  "The bytes of a memory's or a table's static first storage, or nil (none, or too large: the layer allocates it)."
+  [o]
+  (let [n (long (:min (:decl (:attrs (k/op-opts o))))) mem? (= 'flat.memory (k/op-name o))]
+    (when (<= 1 n (long (if mem? static-pages static-elements))) (* n (if mem? 65536 8)))))
+
 (defn- instantiate
   "The instantiation's statements: globals, memories, tables, the element segments, the data segments, the start function."
   [by]
   (let [px (:prefix *m*) const-value (fn [r] (let [v (volatile! nil)] (region! r [] (fn [es] (vreset! v (settle! (bits-entry (first es)))))) @v))
         idx (fn [o] (:index (:attrs (k/op-opts o))))]
     (doseq [o (by "flat.memory") :let [d (:decl (:attrs (k/op-opts o)))]]
-      (stmt! (ecall "wf$mem_new" (obj (nth (:mems *m*) (idx o))) (list 'i (:min d)) (list 'i (min (long (or (:max d) max-pages)) (long max-pages))))))
+      (stmt! (ecall "wf$mem_new" (obj (nth (:mems *m*) (idx o))) (if (first-storage o) (obj (str (nth (:mems *m*) (idx o)) "b")) '(i 0)) (list 'i (:min d)) (list 'i (min (long (or (:max d) max-pages)) (long max-pages))))))
     ;; (a global's initializer may name a function's record, never the tables)
     (doseq [o (by "place.cell") :let [g (nth (:globals *m*) (idx o)) e (const-value (first (:regions (k/op-opts o))))]]
       (eff! (list 'x (if (= :f (:c e)) (list 'ef (list 'fst "f64" (obj (:sym g)) (:n e))) (list 'ei (list 'st "u64" (obj (:sym g)) (:n e))))) e))
     (doseq [o (by "obj.array-new") :let [d (:decl (:attrs (k/op-opts o))) r (first (:regions (k/op-opts o))) e (if r (const-value r) (const :ref '(i 0)))]]
-      (eff! (ecall "wf$tab_new" (obj (nth (:tables *m*) (idx o))) (list 'i (:min d)) (list 'i (min (long (or (:max d) max-table)) (long max-table))) (:n e)) e))
+      (eff! (ecall "wf$tab_new" (obj (nth (:tables *m*) (idx o))) (if (first-storage o) (obj (str (nth (:tables *m*) (idx o)) "b")) '(i 0)) (list 'i (:min d)) (list 'i (min (long (or (:max d) max-table)) (long max-table))) (:n e)) e))
     ;; the elements first, every segment's, then each active one's copy (the start of its table's writes), in order
     (let [els (for [o (by "core.const") :let [{:keys [elem mode]} (:attrs (k/op-opts o))]] [elem mode (:regions (k/op-opts o))])]
       (doseq [[i mode rs] els
@@ -810,8 +821,9 @@
             stores (fn [sym size xs] (own-obj sym size (item (fn [] (let [g (list 'g (obj-ph sym nil nil))]
                                                                       (list 'init 0 0 (list 'x (list 'ei (list 'seq (vec (for [[o ty n] (xs)] (list 'ei (list 'st ty (off g o) n)))) '(i 0))))))))))
             objs (vec (concat
-                        (for [o (by "flat.memory")] (own-obj (str prefix "m" (:index (ats o))) 24 nil))
-                        (for [o (by "obj.array-new")] (own-obj (str prefix "t" (:index (ats o))) 24 nil))
+                        (for [[op base] [["flat.memory" "m"] ["obj.array-new" "t"]] o (by op) :let [s (str prefix base (:index (ats o))) n (first-storage o)]
+                              x (cond-> [(own-obj s 32 nil)] n (conj (own-obj (str s "b") n nil)))]
+                          x)
                         (for [o (by "place.cell")] (own-obj (str prefix "g" (:index (ats o))) 8 nil))
                         (mapcat (fn [o] (let [{:keys [elem mode]} (ats o) n (if (:funcs mode) (count (:funcs mode)) (long (or (:exprs mode) 0))) s (str prefix "ev" elem) sz (* 8 (max 1 n))]
                                           [(own-obj s sz nil)

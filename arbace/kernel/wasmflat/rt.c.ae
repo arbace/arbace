@@ -2,8 +2,8 @@
 ;; The runtime layer of Wasm on the flat dialect (doc/core/SPEC.md §22.10; arbace.kernel.wasmflat): the traps' one exit, the
 ;; memories' and tables' instances with their growth and bulk instructions, the testsuite's host module (spectest), and the
 ;; harness that runs a script's commands. C forms written by hand, linked as arbace/llvm/rt/none.c.ae is.
-;; An instance is three words: a memory's base, length in bytes and largest page count; a table's elements' address, count and
-;; largest count. A segment is two: its address and its length, 0 once dropped.
+;; An instance is four words: a memory's base, length in bytes, largest page count, and whether the base is the allocator's; a
+;; table's elements' address, count, largest count, the same. The first storage may be a static object the module gives (CR11-W32). A segment is two: its address and its length, 0 once dropped.
 
 (c/declare calloc ^{:tag (* void)} [^unsigned-long n ^unsigned-long size])
 (c/declare free ^void [^{:tag (* void)} p])
@@ -72,8 +72,9 @@
 (c/defn wf$alloc ^long [^unsigned-long n]
   (let [^{:tag (* void)} p (calloc 1 (? (== n 0) 8 n))]
     (return (conv long p))))
-(c/defn wf$mem_new ^void [^{:tag (* long)} m ^long min ^long max]
-  (set! (aget m 0) (wf$alloc (<< (conv unsigned-long min) 16)))
+(c/defn wf$mem_new ^void [^{:tag (* long)} m ^long first ^long min ^long max]
+  (set! (aget m 0) (? (!= first 0) first (wf$alloc (<< (conv unsigned-long min) 16))))
+  (set! (aget m 3) (== first 0))
   (when (== (aget m 0) 0) (wf$flush) (write 2 "wasmflat: no memory\n" 20) (_exit 71))
   (set! (aget m 1) (<< min 16))
   (set! (aget m 2) max))
@@ -85,7 +86,8 @@
       (let [^long p (wf$alloc (<< (conv unsigned-long (+ old n)) 16))]
         (when (== p 0) (return 0xffffffff))
         (memcpy (conv (* void) p) (conv (* void) (aget m 0)) (conv unsigned-long (aget m 1)))
-        (free (conv (* void) (aget m 0)))
+        (when (aget m 3) (free (conv (* void) (aget m 0))))
+        (set! (aget m 3) 1)
         (set! (aget m 0) p)
         (set! (aget m 1) (<< (+ old n) 16))))
     (return old)))
@@ -102,8 +104,10 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; tables
 
-(c/defn wf$tab_new ^void [^{:tag (* long)} t ^long min ^long max ^long ref]
-  (let [^{:tag (* long)} p (conv (* long) (wf$alloc (* 8 (conv unsigned-long min))))]
+(c/defn wf$tab_new ^void [^{:tag (* long)} t ^long first ^long min ^long max ^long ref]
+  (let [^{:tag (* long)} p (conv (* long) (? (!= first 0) first (wf$alloc (* 8 (conv unsigned-long min)))))]
+    (when (== p 0) (wf$flush) (write 2 "wasmflat: no memory\n" 20) (_exit 71))
+    (set! (aget t 3) (== first 0))
     (when (!= ref 0) (for [^long i 0] (< i min) (set! i (+ i 1)) (set! (aget p i) ref)))
     (set! (aget t 0) (conv long p))
     (set! (aget t 1) min)
@@ -115,7 +119,8 @@
       (let [^{:tag (* long)} p (conv (* long) (wf$alloc (* 8 (conv unsigned-long (+ old n)))))]
         (when (== p 0) (return 0xffffffff))
         (memcpy p (conv (* void) (aget t 0)) (* 8 (conv unsigned-long old)))
-        (free (conv (* void) (aget t 0)))
+        (when (aget t 3) (free (conv (* void) (aget t 0))))
+        (set! (aget t 3) 1)
         (for [^long i old] (< i (+ old n)) (set! i (+ i 1)) (set! (aget p i) ref))
         (set! (aget t 0) (conv long p))
         (set! (aget t 1) (+ old n))))
@@ -146,8 +151,8 @@
 (c/var ^long wf$spectest$global_i64 666)
 (c/var ^long wf$spectest$global_f32 0x4426a666)
 (c/var ^double wf$spectest$global_f64 666.6)
-(c/var ^{:tag (array 3 long)} wf$spectest$memory)
-(c/var ^{:tag (array 3 long)} wf$spectest$table)
+(c/var ^{:tag (array 4 long)} wf$spectest$memory)
+(c/var ^{:tag (array 4 long)} wf$spectest$table)
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the harness: wf$words the commands one after another, THUNK NARGS NRESULTS ARG... (THUNK an index into wf$thunks, -1 the
@@ -167,8 +172,8 @@
   (return 0))
 
 (c/defn main ^int [void]
-  (wf$mem_new wf$spectest$memory 1 2)
-  (wf$tab_new wf$spectest$table 10 20 0)
+  (wf$mem_new wf$spectest$memory 0 1 2)
+  (wf$tab_new wf$spectest$table 0 10 20 0)
   (let [^{:tag (* long)} p wf$words]
     (while (>= (aget p 0) 0)
       (for [^long j 0] (< j (aget p 1)) (set! j (+ j 1)) (set! (aget wf$buf j) (aget p (+ 3 j))))
