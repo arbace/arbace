@@ -297,24 +297,26 @@
   (if (and p (.isPrimitive p)) (assoc env :want (:prim (node x))) env))
 
 (defn- typed-arg
-  "Argument x as parameter type p (c2j's typed-args, MethodExpr.emitTypedArgs)."
+  "Argument x as parameter type p (c2j's typed-args, MethodExpr.emitTypedArgs), a conversion the parameter makes, not the source,
+  marked :clojure.placed (*facts*)."
   [env x ^Class p]
-  (let [[ops v pc :as l] (lower (taking env x p) x)]
+  (let [[ops v pc :as l] (lower (taking env x p) x)
+        placed (fn [l] (if *facts* (update l 0 (fn [ops] (let [ops (vec ops)] (conj (pop ops) (with-attr (peek ops) :clojure.placed true))))) l))]
     (cond
       (terminated? v) l
       (and pc (= pc p)) l
-      (and (= pc Integer/TYPE) (= p Long/TYPE)) (conv l pc p)
-      (and (= pc Float/TYPE) (= p Double/TYPE)) (conv l pc p)
+      (and (= pc Integer/TYPE) (= p Long/TYPE)) (placed (conv l pc p))
+      (and (= pc Float/TYPE) (= p Double/TYPE)) (placed (conv l pc p))
       (and (= pc Long/TYPE) (= p Integer/TYPE))
-      (if (:unchecked env) (conv l pc p) (then l (fn [v] (static-call "arbace.lang.RT/intCast" "(J)I" [v] p))))
-      (and (= pc Double/TYPE) (= p Float/TYPE)) (conv l pc p)
+      (placed (if (:unchecked env) (conv l pc p) (then l (fn [v] (static-call "arbace.lang.RT/intCast" "(J)I" [v] p)))))
+      (and (= pc Double/TYPE) (= p Float/TYPE)) (placed (conv l pc p))
       ;; a char's expression tagged int (.indexOf's): widened, as c2j's typed-args gives it (its node's type the tag's)
-      (and (= pc Character/TYPE) (= p Integer/TYPE) (= p (:prim (node x)))) (conv l pc p)
+      (and (= pc Character/TYPE) (= p Integer/TYPE) (= p (:prim (node x)))) (placed (conv l pc p))
       ;; a call by reflection typed int (float) given as a long (double): unboxed as its type, then widened, as c2j's
-      (and (nil? pc) (widened [(:prim (node x)) p])) (conv (unbox-arg (box l) (:prim (node x)) (:unchecked env)) (:prim (node x)) p)
+      (and (nil? pc) (widened [(:prim (node x)) p])) (placed (conv (unbox-arg (box l) (:prim (node x)) (:unchecked env)) (:prim (node x)) p))
       ;; a call's value converted because the place takes it so: its site may give it unboxed (c2j's prim-call), which it does not
       ;; for a conversion the source writes, (long (f x))
-      (.isPrimitive p) (cond-> (unbox-arg (box l) p (:unchecked env))
+      (.isPrimitive p) (cond-> (placed (unbox-arg (box l) p (:unchecked env)))
                          (and *facts* (#{Long/TYPE Double/TYPE} p) (= "invoke" (:op (node x))))
                          (update 0 (fn [ops] (let [ops (vec ops)] (conj (pop ops) (with-attr (peek ops) :clojure.taken true))))))
       :else (let [jc (:class (node x))]
@@ -376,11 +378,12 @@
 
 (defn- by-other-names
   "The attributes of a call of the arguments xs, their values vs: :clojure.renamed, which of them are a parameter of the method by
-  another name than its own (a destructured one's temporary, a do's): no parameter to c2j's spec-mask, which reads names, and one to
-  who reads values (*facts*; CLJE-18); {} for none."
+  another name than its own (a destructured one's temporary, a do's), or are given by a name or a block and not by the operation that
+  made them: none c2j's spec-mask counts, which reads the argument's node, and one to who reads values (*facts*; CLJE-18); {} for none."
   [env xs vs]
   (if-let [ps (:own-params env)]
-    (let [is (vec (keep-indexed (fn [i [x v]] (when-let [lb (get ps v)] (let [xn (node x)] (when-not (and (= "local" (:op xn)) (identical? lb (:b xn))) i))))
+    (let [is (vec (keep-indexed (fn [i [x v]] (let [lb (get ps v) xn (node x)]
+                                               (when-not (if lb (and (= "local" (:op xn)) (identical? lb (:b xn))) (not (#{"local" "do" "let"} (:op xn)))) i)))
                                 (map vector xs vs)))]
       (if (seq is) {:clojure.renamed is} {}))
     {}))
