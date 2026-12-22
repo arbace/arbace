@@ -120,10 +120,13 @@
         (.isDirectory f) (mapcat files-under (sort-by #(.getName ^java.io.File %) (seq (.listFiles f))))
         :else []))
 
+(declare crop!)
+
 (defn source-key
   "The SHA-256 (hex) of a crop's sources in the checkout at root: each file's path relative to root and its bytes, in path
   order."
   ^String [crop ^String root]
+  (crop! crop)
   (let [fs (sort-by first (for [p (crop-sources crop) ^java.io.File f (files-under (java.io.File. root ^String p))]
                             [(subs (.getPath f) (inc (count root))) f]))]
     (enc/hex (apply enc/sha256 (mapcat (fn [[p ^java.io.File f]]
@@ -170,6 +173,23 @@
 
 (defn refuse [crop cls ^String msg & [data]]
   (throw (ex-info (str "attach " crop ": " msg) (merge {:attach/crop crop :attach/class cls} data))))
+
+(def in-process
+  "The crops read in the REPL's own process by design, never attached (queue 793, CR10-CL1; doc/core/SPEC.md §17.11's
+  Clojure): {CROP WHY}. Each crop of test/crops/crops.edn is attached (crop-sources) or here, by name."
+  {:clojure (str "Clojure is read in the REPL's own process by design (CR10-CL1, doc/core/SPEC.md §17.11's Clojure): its reader "
+                 "is the runtime's (arbace.core/read, read-string), in every executable; a read depends on the reading namespace "
+                 "and on what loading the file evaluated before it (::alias/kw, syntax-quote, record literals), which a server "
+                 "has not; and its forms hold values CR6 does not encode (regex patterns, UUIDs, instants)")})
+
+(defn crop!
+  "crop, when it is an attached crop (crop-sources'); else refused by name: a crop read in process by design (in-process,
+  :attach/class :in-process), any other (:unknown-crop)."
+  [crop]
+  (cond (contains? crop-sources* crop) crop
+        (contains? in-process crop) (refuse crop :in-process (in-process crop))
+        :else (refuse crop :unknown-crop (str "no such crop (the attached: " (str/join ", " (map name (sort (keys crop-sources*))))
+                                              "; in process by design: " (str/join ", " (map name (sort (keys in-process)))) ")"))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the frames (§17.2)
@@ -433,6 +453,7 @@
   hello checked (§17.3, CR10-A9); an attachment already there is stopped first. Returns the hello's head."
   ([crop] (attach crop {}))
   ([crop opts]
+   (crop! crop)
    (detach crop)
    (let [reg (enc/registry (root))
          exe (or (:exe opts) (crop-exe crop))
@@ -520,6 +541,7 @@
   "A crop's read in process: the server's own function, its read verb's (read-verbs), or the one args' :verb names (a crop of
   several readers: Wasm's :read-text, :read-wast)."
   [crop args]
+  (crop! crop)
   (if-let [v (:verb args)]
     ;; an unknown verb refused as the server refuses it, the same message and class (review 769b's L7)
     ((or (get @(requiring-resolve (symbol (str "arbace.attach." (name crop)) "verbs")) v)
@@ -534,6 +556,7 @@
   :args :full}, Python's {:path :main :full :minor}, Haskell's {:path :file :flags :inst :hspp :full}; with :verb, another read verb of the crop's.
   Attached, its deadline is :deadline-ms, else read-deadline's (scaled by the input's size)."
   [crop args]
+  (crop! crop)
   (if (get @attachments crop)
     (request crop (cond-> (update args :verb #(or % (read-verbs crop))) (not (:deadline-ms args)) (assoc :deadline-ms (read-deadline args))))
     (read-local crop args)))
