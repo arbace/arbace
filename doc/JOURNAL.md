@@ -1011,3 +1011,11 @@ that check gives 4 judged, 0 failed, for each processor. core-native-sample and 
 
 rt-controls-1222 (9232c112f): three negative controls of C's print round trip paired files of two corpora while each part of the step runs one, so they never judged anything. They judge now, each found on stage 0; two of them change the reference's own text by a stated edit, because their corpus has no honest partner. rotation-controls-test fails on a
 C control that no part can judge. One C++ control is paired again (not run). Not cured: C's :gcc-digest control and C++'s no-elide2-vs-io, which no step judges. Found by the review of the crops' steps (fail-open-1222).
+
+## 2026-12-22 17:03 UTC: fail-open-1222 and mlir-mask-1222 land
+
+fail-open-1222 (2233239e2; test/gate/fail-open-*-test.bash, 15 of them): gate steps of eleven crops could pass without judging anything: a listed test that the corpus lacks was dropped without a word, a run of no rows gave status 0, a control whose subject never ran was not missed. Each case fails by name now, with a small test of its own. No record changed. The
+non-author review found no right run that would now fail, and four more holes of the same kind, cured. The sweep behind it (its report is in the queue) lists others, which fail-open-2-1222 takes. The 15 tests pass on the merged tree; the changed steps have not run in a gate yet, so a wrong new refusal would show there first.
+
+mlir-mask-1222 (63c67bbf3; doc/core/SPEC.md §35.11): a wrong result on main, on the core's evaluator: MLIR's vector.constant_mask of no dimensions was always on, [0] as well as [1]. It came with the sparse and scalable vectors of this morning (4f8ace8b3) and was found when that slice's programs were run natively. The other operations that walk an attribute's list beside a type's dimensions were read and are sound. The new
+program passes on both FileCheck and its mutant fails (arm64). Owed: the whole mlir-flat sample.
