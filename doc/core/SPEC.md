@@ -24467,7 +24467,8 @@ index and its Go text kept with the marks, filled in at the link: a string more 
 "Without looking into them" is not trusted. A command made is compiled by its real indices too, and that text is what the cold run gives;
 the marked one is kept only when, filled in, it is the same. The first form of this rule asked that every mark be found in the text, and
 gave a wrong program: frame-sample.core's function pointer is computed from the function's index ((0x40000 + n) * 16), and the
-same command calls the function, so the mark was found and the computed number passed. Such a command, one whose text gofmt pads (as
+same command calls the function, so the mark was found and the computed number passed. Over the 32 flat programs of
+test/core/kernel swept by hand (native-*.core and four samples) the stage's text is flatc's, cold and warm; without the comparison 12 are not. Such a command, one whose text gofmt pads (as
 wide as what stands beside it) and one holding the marks' digits are kept by their exact indices.
 `goprint` keeps the Go text of a declaration whose text is its own whatever stands beside it.
 
