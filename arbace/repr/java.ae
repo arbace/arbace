@@ -239,7 +239,9 @@
     (if (some #(.exists (io/file dir (str base %))) [".clj" ".ae"]) (str base "_class") base)))
 
 (defn write-output
-  "Write the converted `units` under directory `out`. Returns [{:path p :text t}]."
+  "Write the converted `units` under directory `out`. Returns [{:path p :text t}]. Each package's files with its
+  namespace file p.ae beside p/; the unnamed package's files at the top with theirs, `_.ae` (queue 871, item 338),
+  which loads them but a module's file."
   [out units]
   (vec
    (for [[pkg us] (group-by :package units)
@@ -249,16 +251,22 @@
                last-seg (last (str/split pkg #"\."))
                files (for [u ordered]
                        (let [nm (out-file-name u)
+                             ;; a file _.java of the unnamed package: _.ae is its namespace file (item 338), so
+                             ;; _class appended, as out-file-name does for a name that is taken
+                             nm (if (and (empty? pkg) (= nm names/unnamed-package)) (str nm "_class") nm)
                              text (names/unit-text table pkg u)
                              text (if *full*
                                     (full/record-hashes text #(binding [*read-eval* false] (read-forms %)))
                                     text)
                              path (str (if (seq pkg) (str pkg-path "/") "") nm ".ae")]
-                         {:path path :text text :load (str last-seg "/" nm)}))]
+                         {:path path :text text
+                          :load (cond (seq pkg) (str last-seg "/" nm)
+                                      ;; the namespace _'s directory is the top: (load "D") is D.ae there
+                                      (not (names/module-unit? u)) nm)}))]
          f (concat files
-                   (when (seq pkg)
-                     [{:path (str pkg-path ".ae")
-                       :text (names/package-text pkg (map :load files))}]))]
+                   (when-let [loads (seq (keep :load files))]
+                     [{:path (str (if (seq pkg) pkg-path names/unnamed-package) ".ae")
+                       :text (names/package-text pkg loads)}]))]
      (let [o (io/file out (:path f))]
        (io/make-parents o)
        (spit o (:text f))

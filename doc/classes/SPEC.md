@@ -1448,7 +1448,18 @@ for every file): a package's `(in-ns 'p)`, a module's `(defmodule m)`, and for a
 comment-only one included, `(in-ns '_)`, which the printer reads back as the unnamed package. The shape `_` is a
 recommendation, for the user (doc/classes/PRINTER-NOTES.md, "Item 324"): it names no Java package, where `user` would.
 `_` is the forms' marker only: arbace.classes gives the namespace `_` the package `""` (§4.1; item 335, ruled by the user
-2026-12-21).
+2026-12-21). Clojure's own `deftype` and `defrecord` in the namespace `_` keep Clojure's naming, `_.T` and `_.R`, as on the
+JVM: only Java forms take the unnamed package (item 337, ruled by the user 2026-12-21, "Keep Clojure's naming").
+
+The unnamed package has its namespace file, as every package has (item 338, ruled by the user 2026-12-21, "A `_` namespace
+file"): `_.ae` at the top of the read's output, beside the unnamed package's files, `(ns _)` then a `(load "F")` per file in
+the order a package's are loaded, as `p.ae` beside `p/` is package `p`'s. So a file under `(in-ns '_)` loads through it
+(`load-file` of `_.ae` or `(require '_)`, the output on the path; `arbace.repr.java.load/load-java`, which defined
+nothing of the unnamed package before), with no `(ns _)` beforehand, as a package's file loads through its own; loaded
+alone, its `(in-ns '_)` makes a namespace that refers nothing ("Unable to resolve symbol: defclass"). A module's file
+(`module-info.java`, whose unit form is its `defmodule`) is of no package: no namespace file loads it, and a module's file
+alone gets none. A file `_.java` of the unnamed package, whose name the namespace file takes, becomes `__class.ae`, as
+`_class` is appended to a taken name above; that one is a recommendation, for the user.
 
 ### 9.2 Declarations before code, and cycles
 

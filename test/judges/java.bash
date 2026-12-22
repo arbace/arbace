@@ -2,11 +2,13 @@
 # repr/java's round-trip judge held to queue 871's rules (test/judges/lib.bash; after-tag 214 and 215): compare-forms (F1's
 # converted files against F2's, the forms and ae levels), compare-text's record level, and -main's verdict against the
 # reference (CORPUS.edn) and the known rows (CORPUS-known.edn); (c)'s guard, and the reader's unit form for every file
-# (queue 871, item 324, ruled by the user 2026-12-21), with repr/java's read without javac and its printer on stage 0.
-# JUDGES_BASE=REV: the cases against REV's arbace/repr/java/roundtrip.ae, names.ae (the unit form's writer) and print.ae.
+# (queue 871, item 324, ruled by the user 2026-12-21), with repr/java's read without javac and its printer on stage 0; the
+# unnamed package's namespace file `_.ae` (item 338, ruled by the user 2026-12-21), its files loaded through it.
+# JUDGES_BASE=REV: the cases against REV's arbace/repr/java/roundtrip.ae, names.ae (the unit form's writer), print.ae and
+# arbace/repr/java.ae (write-output, which writes the namespace files).
 here=$(cd "$(dirname "$0")/../.." && pwd)
 . "$here/test/judges/lib.bash"
-judges_overlay arbace/repr/java/roundtrip.ae arbace/repr/java/names.ae arbace/repr/java/print.ae
+judges_overlay arbace/repr/java/roundtrip.ae arbace/repr/java/names.ae arbace/repr/java/print.ae arbace/repr/java.ae
 d=$scratch/java; mkdir -p "$d/e1" "$d/e2" "$d/f1" "$d/f2" "$d/g1" "$d/g2" "$d/full" "$d/lines"
 printf ';; read from p/A.java\n' > "$d/e1/A.ae"; cp "$d/e1/A.ae" "$d/e2/A.ae"
 printf ';; read from p/A.java\n(in-ns (quote p))\n(defclass A)\n' > "$d/f1/A.ae"; cp "$d/f1/A.ae" "$d/f2/A.ae"; cp "$d/f1/A.ae" "$d/g1/A.ae"
@@ -75,10 +77,46 @@ for n in Empty Comment D; do
   judge "item 324: $n.java reads to the unnamed package's unit form" "$(grep -qx "(in-ns '_)" "$r/f1/$n.ae"; echo $?)"
 done
 s=$(ev "(into (sorted-map) (for [[p r] (arbace.repr.java.roundtrip/compare-forms \"$r/f1\" \"$r/f2\")] [p (:forms r)]))")
-judge "item 324: the three round-trip at the forms level: $s" \
-  "$([ "$s" = '{"Comment.ae" :pass, "D.ae" :pass, "Empty.ae" :pass}' ]; echo $?)"
+judge "item 324: the three, and their namespace file _.ae (item 338), round-trip at the forms level: $s" \
+  "$([ "$s" = '{"Comment.ae" :pass, "D.ae" :pass, "Empty.ae" :pass, "_.ae" :pass}' ]; echo $?)"
 for n in Empty Comment; do
   judge "item 324: mode :full prints $n.java back byte for byte" "$(cmp -s "$r/src/$n.java" "$r/fjava/$n.java"; echo $?)"
 done
 judge "control: mode :full prints D.java back byte for byte" "$(cmp -s "$r/src/D.java" "$r/fjava/D.java"; echo $?)"
+# item 338 (ruled by the user 2026-12-21, "A `_` namespace file"): the reader writes the unnamed package's namespace file,
+# `_.ae` at the top, `(ns _)` then a load per file, as it writes a package's `p.ae`; so a file under `(in-ns '_)` loads
+# through it with no `(ns _)` beforehand, as a package's file through its own (without it, "Unable to resolve symbol:
+# defclass"). A file `_.java` of the unnamed package keeps its forms, `__class.ae` (the name taken, as out-file-name's
+# `_class`); a module's file is of no package, and no namespace file loads it.
+l=$d/l; mkdir -p "$l/src/p" "$l/m"
+printf 'package p;\npublic class A {\n    public static int one() { return 1; }\n}\n' > "$l/src/p/A.java"
+printf 'public class D {\n    public static int two() { return 2; }\n}\n' > "$l/src/D.java"
+printf 'class U {\n    public static int three() { return 3; }\n}\n' > "$l/src/_.java"
+printf 'module m {\n}\n' > "$l/m/module-info.java"
+ae -m arbace.repr.java read --no-javac "$l/f" "$l/src" > "$l/read.log" 2>&1
+ae -m arbace.repr.java read --no-javac "$l/fm" "$l/m" > "$l/read-m.log" 2>&1
+# call NS CLASS METHOD: load-file of NS's namespace file in a fresh stage 0, the read's forms on the path, then the class
+# NS maps called (a public static method without arguments, through reflection)
+call() {
+  ARBACE_PATH=$l/f:$apath "$exe" -e "(load-file \"$l/f/$1.ae\") (let [c (ns-resolve '$1 '$2)] (prn (if (class? c)
+    (.invoke (.getMethod ^Class c \"$3\" (make-array Class 0)) nil (object-array 0)) [:unresolved c])))" 2>&1 | tail -1
+}
+s=$(call p A one)
+judge "control: a package's file loads through its namespace file p.ae, with no (ns p) beforehand: A.one() is $s" \
+  "$([ "$s" = 1 ]; echo $?)"
+s=$(call _ D two)
+judge "item 338: a file of the unnamed package loads through its namespace file _.ae, with no (ns _) beforehand: D.two() is $s" \
+  "$([ "$s" = 2 ]; echo $?)"
+s=$(call _ U three)
+judge "item 338: a file _.java of the unnamed package keeps its forms, __class.ae, loaded by _.ae: U.three() is $s" \
+  "$([ "$s" = 3 ]; echo $?)"
+# load-java (arbace.repr.java.load: each package defined through its namespace file) of a file of the unnamed package:
+# the namespaces it defined, and D.two()
+mkdir -p "$l/tmp"
+s=$(TMPDIR=$l/tmp ae -e "(require 'arbace.repr.java.load) (let [n (arbace.repr.java.load/load-java \"$l/src/D.java\")
+  c (some-> (find-ns '_) (ns-resolve 'D))] (prn [n (when (class? c) (.invoke (.getMethod ^Class c \"two\" (make-array Class 0))
+  nil (object-array 0)))]))" 2>&1 | tail -1)
+judge "item 338: load-java of a file of the unnamed package defines its class through _.ae: $s" "$([ "$s" = '[[_] 2]' ]; echo $?)"
+s=$(cd "$l/fm" && ls *.ae | tr '\n' ' ')
+judge "control: a module's file alone gets no namespace file: $s" "$([ "$s" = 'module-info.ae ' ]; echo $?)"
 judges_end

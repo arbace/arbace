@@ -19,7 +19,7 @@ bin/repr-java roundtrip [--corpus baseline,samples,jdk] [--no-classes] [--text |
 `FORMS` are converted files or directories of them (`read`'s output). Every file holding Java
 forms (`defclass`, `defpackage`, `defmodule`) becomes `OUT/<package path>/<Name>.java`, the name
 taken from the file's header (`;; Converted from .../Name.java`); a package's namespace file
-(`ns` and `load`s) has no Java. `--index DIR` adds converted files whose declarations the
+(`ns` and `load`s; the unnamed package's is `_.ae`, item 338) has no Java. `--index DIR` adds converted files whose declarations the
 printer consults without printing them (which classes are generic, the methods' signatures);
 the round trip passes `jdk/forms`.
 
@@ -202,7 +202,19 @@ never a package. Loading such forms with `arbace.classes` gives their classes th
 Java's `Class.getPackageName()` answers for them (SPEC §4.1, `:package ""`): `D` and `D$E`, not `_.D`, and j2g's world
 names them alike (`arbace.classes.analyze/ns-class-name`). Before item 335 they had the package `_`, and before item 324
 the loading namespace's. No record loads a file of the unnamed package. Fixture: `test/j2g/unit.ae`'s
-`test-unnamed-package-marker`.
+`test-unnamed-package-marker`. Clojure's own `deftype` and `defrecord` in `_` keep Clojure's naming, `_.T` and `_.R`
+(item 337, ruled by the user 2026-12-21, "Keep Clojure's naming"; SPEC §9.1).
+
+**Item 338, ruled by the user (2026-12-21, "A `_` namespace file"):** the reader writes the unnamed package's namespace
+file as it writes every package's (`arbace.repr.java/write-output`, `arbace.repr.java.names/package-text`): `_.ae` at the
+top of the output, beside the unnamed package's files, `(ns _)` then a `(load "F")` per file. A file under `(in-ns '_)`
+loaded alone made a namespace that referred nothing ("Unable to resolve symbol: defclass"); it now loads through `_.ae`
+with no `(ns _)` beforehand, as a package's file through `p.ae` (and `load-java` of a file of the unnamed package, which
+loads each package through its namespace file, now defines its classes). A module's file is of no package: no namespace
+file loads it, and a module's file alone (samples' `module` corpus) gets none. A file `_.java` of the unnamed package is
+written `__class.ae`, the namespace file taking `_.ae` (a recommendation, for the user). The printer gives `_.ae` no Java,
+as any namespace file; the round trip compares it as it compares `p.ae` (its unit form is its `ns`). No record moves: none
+of their files is in the unnamed package, so no read of theirs writes a `_.ae`. Planted cases: `test/judges/java.bash`.
 
 ### Results (2026-10-17)
 
