@@ -456,6 +456,22 @@ cmd_stdlib() {
   if [ "$OI_STDLIB" = ocamlc ]; then cmd_stdlib_ocamlc; else cmd_stdlib_native; fi
 }
 
+# stdlib_locked KEY BUILD: the library built by BUILD under .tmp/oi/stdlib.lock, one build at a time, the key read again once the lock is
+# ours, removed before the build and written after it (queue 742, the review of 723: two unlocked builds, each beginning with rm -rf of
+# stdlib-native-build and LIB, failed each other's or keyed a library the other was still writing; ocaml-full's and ocaml-ppx-expect's
+# chains both run cmd_stdlib). BUILD runs as a plain statement, so errexit stops it at its first failing step; its status is checked
+# again for a caller where errexit is off. A reader of stdlib-native-build outside bin/oi (bin/repr-ocaml's rt_types) takes the lock shared.
+stdlib_current() { [ -f "$LIB/key" ] && [ "$(cat "$LIB/key")" = "$1" ]; }
+stdlib_locked() {
+  local key=$1 build=$2
+  stdlib_current "$key" && { echo "oi: stdlib up to date ($LIB)"; return 0; }
+  ( flock 9
+    stdlib_current "$key" && { echo "oi: stdlib up to date ($LIB), built by another run"; exit 0; }
+    rm -f "$LIB/key"
+    "$build"; s=$?; [ "$s" = 0 ] || exit "$s"
+    echo "$key" > "$LIB/key" ) 9> "$OI_DIR/stdlib.lock"
+}
+
 # the stdlib's sources prepared as stdlib/Makefile does (sys.ml from sys.ml.in, the module aliases of stdlib.ml and the *Labels.mli expanded)
 # in the directory B, no compiler
 stdlib_prepare() {
@@ -486,7 +502,9 @@ native_key() {
 cmd_stdlib_native() {
   mkdir -p "$OI_DIR"; need_source
   local key; key=$(native_key)
-  if [ -f "$LIB/key" ] && [ "$(cat "$LIB/key")" = "$key" ]; then echo "oi: stdlib up to date ($LIB)"; return 0; fi
+  stdlib_locked "$key" cmd_stdlib_native_locked
+}
+cmd_stdlib_native_locked() {
   local b=$OI_DIR/stdlib-native-build
   stdlib_prepare "$b"
   rm -rf "$LIB" "$TESTLIB"; mkdir -p "$LIB" "$TESTLIB"
@@ -496,14 +514,15 @@ cmd_stdlib_native() {
   typer_ns stdlib-build --debug --dir "$b" --out "$LIB" --bases "$b/bases.txt" --testing testing --testing-out "$TESTLIB" > "$OI_DIR/stdlib-build.log" || { tail -20 "$OI_DIR/stdlib-build.log" >&2; die "stdlib: native build failed"; }
   tail -1 "$OI_DIR/stdlib-build.log"
   libs_native
-  echo "$key" > "$LIB/key"
   echo "oi: stdlib: $(wc -l < "$LIB/order.txt") units, $(du -sh "$LIB" | cut -f1) of Lambda, in $LIB (native)"
 }
 
 cmd_stdlib_ocamlc() {
   mkdir -p "$OI_DIR"; need_tree
   local key; key=$(stdlib_key)
-  if [ -f "$LIB/key" ] && [ "$(cat "$LIB/key")" = "$key" ]; then echo "oi: stdlib up to date ($LIB)"; return 0; fi
+  stdlib_locked "$key" cmd_stdlib_ocamlc_locked
+}
+cmd_stdlib_ocamlc_locked() {
   local b=$OI_DIR/stdlib-build
   stdlib_prepare "$b"
   rm -rf "$LIB" "$TESTLIB"; mkdir -p "$LIB" "$TESTLIB"
@@ -550,7 +569,6 @@ cmd_stdlib_ocamlc() {
   cp "$TOP/testsuite/lib/testing.ml" "$TOP/testsuite/lib/testing.mli" "$TESTLIB/"
   (cd "$TESTLIB" && ocamlc -w -a -c testing.mli testing.ml && "$OCD" --mode lambda --simplify -I . --prefix testing --file testing.ml testing.ml > Testing.ae)
   libs_ocamlc
-  echo "$key" > "$LIB/key"
   echo "oi: stdlib: $(wc -l < "$LIB/order.txt") units, $(du -sh "$LIB" | cut -f1) of Lambda, in $LIB"
 }
 
@@ -744,19 +762,32 @@ forms_key() {
   fi
 }
 
+# one build at a time under .tmp/oi/bin/oi.lock, the key read again once the lock is ours (queue 723: two unlocked builds, each
+# beginning with rm -rf .tmp/oi/mod, failed each other's, as rv64i's light in GG5's fourth clean run; ocaml-full's and
+# ocaml-ppx-expect's chains both build it)
+oi_current() { [ -x "$EXE" ] && [ -d "$OI_DIR/mod/oi" ] && [ "$(cat "$OI_DIR/bin/key" 2>&1)" = "$1" ]; }
 cmd_build() {
   mkdir -p "$OI_DIR/bin"
   local key; key=$(forms_key)
-  if [ -x "$EXE" ] && [ "$(cat "$OI_DIR/bin/key" 2>&1)" = "$key" ]; then return 0; fi
+  oi_current "$key" && return 0
+  ( flock 9
+    oi_current "$key" && exit 0
+    rm -f "$OI_DIR/bin/key"
+    cmd_build_locked; s=$?; [ "$s" = 0 ] || exit "$s"
+    echo "$key" > "$OI_DIR/bin/key" ) 9> "$OI_DIR/bin/oi.lock"
+}
+# (queue 742, the review of 723's L7) the build runs as a plain statement, so errexit stops it at its first failing step, and its status
+# is checked again; its steps are guarded each, so a caller where errexit is off (cmd_build under an `if` or `||`) keys no broken build.
+# `cmd_build_locked && echo KEY` would turn errexit off inside it for every caller.
+cmd_build_locked() {
   local mod=$OI_DIR/mod
-  rm -rf "$mod"; mkdir -p "$mod/oi/cmd/oi" "$mod/oicapi" "$mod/ci" "$mod/crt"
-  printf 'module arbace\n\ngo 1.27\n' > "$mod/go.mod"
+  rm -rf "$mod" && mkdir -p "$mod/oi/cmd/oi" "$mod/oicapi" "$mod/ci" "$mod/crt" || die "the module's directories"
+  printf 'module arbace\n\ngo 1.27\n' > "$mod/go.mod" || die "go.mod"
   if [ -n "${OI_GO_SRC:-}" ]; then
-    cp "$OI_GO_SRC"/oi/*.go "$mod/oi/"; rm -f "$mod"/oi/*_test.go
-    cp "$OI_GO_SRC"/oi/cmd/oi/*.go "$mod/oi/cmd/oi/"
-    for p in oicapi ci crt; do cp "$OI_GO_SRC/$p"/*.go "$mod/$p/"; rm -f "$mod/$p"/*_test.go; done
+    { cp "$OI_GO_SRC"/oi/*.go "$mod/oi/" && rm -f "$mod"/oi/*_test.go && cp "$OI_GO_SRC"/oi/cmd/oi/*.go "$mod/oi/cmd/oi/"; } || die "copy $OI_GO_SRC"
+    for p in oicapi ci crt; do { cp "$OI_GO_SRC/$p"/*.go "$mod/$p/" && rm -f "$mod/$p"/*_test.go; } || die "copy $OI_GO_SRC/$p"; done
   else
-    local exe; exe=$(arbace_exe)
+    local exe; exe=$(arbace_exe) || die "no stage 0"
     ARBACE_HOST_EXE=$exe GOMAXPROCS=4 "$root/bin/repr-go" print "$root/go/arbace/oi.ae" "$mod/oi" > "$OI_DIR/print.log" 2>&1 || { cat "$OI_DIR/print.log" >&2; die "print go/arbace/oi"; }
     ARBACE_HOST_EXE=$exe GOMAXPROCS=4 "$root/bin/repr-go" print "$root/test/ocaml/oi/cmd.ae" "$mod/oi/cmd/oi" >> "$OI_DIR/print.log" 2>&1 || { cat "$OI_DIR/print.log" >&2; die "print the driver"; }
     local p
@@ -764,9 +795,8 @@ cmd_build() {
       ARBACE_HOST_EXE=$exe GOMAXPROCS=4 "$root/bin/repr-go" print "$root/go/arbace/$p.ae" "$mod/$p" >> "$OI_DIR/print.log" 2>&1 || { cat "$OI_DIR/print.log" >&2; die "print go/arbace/$p"; }
     done
   fi
-  mkdir -p "$mod/oi/testdata"; cp "$root/test/ocaml/oi/testdata/"* "$mod/oi/testdata/"
+  { mkdir -p "$mod/oi/testdata" && cp "$root/test/ocaml/oi/testdata/"* "$mod/oi/testdata/"; } || die "copy the testdata"
   (cd "$mod" && GOCACHE=$OI_DIR/gocache GOFLAGS=-p=4 GOMAXPROCS=4 CGO_ENABLED=0 GOTOOLCHAIN=local GOENV=off "$GO" build -trimpath -o "$EXE" ./oi/cmd/oi) || die "go build"
-  echo "$key" > "$OI_DIR/bin/key"
 }
 
 # the package's own tests (its _test files' forms), go vet and go test on the printed package
@@ -1374,7 +1404,8 @@ own_verdicts() {
     # native-only test (`native;`, no `bytecode`) is judged at oi's level by its .reference too, those that test what the native
     # back end alone does listed in test/ocaml/own-verdict.edn
     hdr=$(awk '!t && /^\(\* TEST([ \t]|$)/ { t = 1 } t { print } t && /\*\)/ { exit }' "$(test_src "$id")")
-    st=$(printf '%s\n' "$hdr" | awk '/exit_status *= *"[0-9]+"/ { match($0, /"[0-9]+"/); print substr($0, RSTART + 1, RLENGTH - 2); exit }')
+    # (a here-string, not `printf | awk`: awk's exit broke the pipe under pipefail when printf wrote a block over 1 KB in two writes)
+    st=$(awk '/exit_status *= *"[0-9]+"/ { match($0, /"[0-9]+"/); print substr($0, RSTART + 1, RLENGTH - 2); exit }' <<< "$hdr")
     ref=$TESTS/$id.reference
     # a test whose check is its hook (OC203 (a)): the hook's pass, as hook_check writes it
     if [ -f "$TESTS/$id.check-program-output" ]; then
@@ -1800,7 +1831,7 @@ o2j_shard() {
     if [ "$st" = 3 ]; then
       local tid; tid=$(awk -F'\t' '$2 == "timeout" { id = $1 } END { print id }' "$res")
       if [ -n "$tid" ]; then
-        local tl; tl=$(awk -F'\t' -v id="$tid" '$1 == id' "$list" | head -1)
+        local tl; tl=$(awk -F'\t' -v id="$tid" '$1 == id { print; exit }' "$list")
         grep -v -F "$tid$(printf '\t')timeout" "$res" > "$res.new" || true; mv "$res.new" "$res"
         local tid2 out files argv0 args
         IFS=$'\t' read -r tid2 out files argv0 args <<< "$tl"
@@ -1926,8 +1957,8 @@ cmd_check_aot() {
     fi
     if [ -n "$hw" ]; then printf '%s\t-\t-\t0\t0\t%s\n' "$id" "$hw" >> "$out.new"; continue; fi
     if [ -s "$d/cstubs.why" ]; then printf '%s\t-\t-\t0\t0\t%s\n' "$id" "$(cat "$d/cstubs.why")" >> "$out.new"; continue; fi
-    st=$(awk -F'\t' -v id="$id" '$1 == id {print $2}' "$O2J/results.tsv" | head -1)
-    secs=$(awk -F'\t' -v id="$id" '$1 == id {print $3}' "$O2J/results.tsv" | head -1)
+    st=$(awk -F'\t' -v id="$id" '$1 == id {print $2; exit}' "$O2J/results.tsv")
+    secs=$(awk -F'\t' -v id="$id" '$1 == id {print $3; exit}' "$O2J/results.tsv")
     [ -f "$d/o2j.out" ] || : > "$d/o2j.out"
     note=$(grep -a -m1 -o 'o2j: .*' "$d/o2j.out" | head -c 300 | tr '\t' ' ' || true)
     case $st in timeout) note="timeout ${TIMEOUT}s of CPU"; st=124 ;; crash*) note="$st"; st=125 ;; "") note="no result"; st=125 ;; esac
@@ -2095,15 +2126,15 @@ c2_programs() {
   while IFS=$'\037' read -r id p d args env a0 hasu hps capi; do
     if [ -s "$d/helper.why" ]; then printf '%s\t-\t-\t0\t0\t%s\n' "$id" "$(cat "$d/helper.why")" >> "$outnew"; continue; fi
     r=$(grep -m1 -F "refused	$d/out	" "$C2/translate.log" | cut -f3 || true)
-    [ -n "$r" ] || r=$(awk -F'\t' -v p="$p" '$1 == p {print $2}' "$C2/refused.tsv" | head -1)
+    [ -n "$r" ] || r=$(awk -F'\t' -v p="$p" '$1 == p {print $2; exit}' "$C2/refused.tsv")
     for hp in $hps; do
       [ -n "$r" ] && break
       r=$(grep -m1 -F "refused	$d/helper/${hp#*:}/out	" "$C2/translate.log" | cut -f3 || true)
-      [ -n "$r" ] || r=$(awk -F'\t' -v p="${hp%%:*}" '$1 == p {print $2}' "$C2/refused.tsv" | head -1)
+      [ -n "$r" ] || r=$(awk -F'\t' -v p="${hp%%:*}" '$1 == p {print $2; exit}' "$C2/refused.tsv")
       [ -n "$r" ] && r="helper ${hp#*:}: $r"
     done
     if [ -n "$r" ]; then printf '%s\t-\t-\t0\t0\trefused: %s\n' "$id" "$r" >> "$outnew"; continue; fi
-    prog=$(awk -F'\t' -v p="$p" '{ n = split($2, a, " "); for (i = 1; i <= n; i++) if (a[i] == p) print $1 }' "$C2/built.tsv" | head -1)
+    prog=$(awk -F'\t' -v p="$p" '{ n = split($2, a, " "); for (i = 1; i <= n; i++) if (a[i] == p) { print $1; exit } }' "$C2/built.tsv")
     # each helper the test's directory's executable: the shard's program, O2J_PROG naming the helper's package (OC206 (a))
     for hp in $hps; do
       printf '#!/bin/sh\nO2J_ARGV0=$0; export O2J_ARGV0\nexec env O2J_PROG=%q GOMAXPROCS=1 GOMEMLIMIT=%q %q "$@"\n' "${hp%%:*}" "${O2J_GOMEMLIMIT:-900MiB}" "$prog" > "$d/${hp#*:}"

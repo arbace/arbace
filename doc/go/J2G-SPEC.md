@@ -4402,7 +4402,8 @@ Every row of classes/SPEC.md §5.1's table is in §7.1. Further:
 
 ### 14.3 The analyzer's nodes
 
-The node kinds `arbace.classes.analyze` produces (the `:op`s of `emit` and `emit-extra`):
+The node kinds `arbace.classes.analyze` produces (the `:op`s of `emit` and `emit-extra`; checked against the analyzer's
+source for queue 709, 2026-12-17: these 52 kinds and no others, `:truth`, `:deser-indy` and `:param0` no longer among them):
 
 | `:op` | Go forms |
 |---|---|
@@ -4417,16 +4418,15 @@ The node kinds `arbace.classes.analyze` produces (the `:op`s of `emit` and `emit
 | `:new-array`, `:array-init`, `:aget`, `:aset`, `:alength` | §5.9 |
 | `:arith`, `:compare`, `:convert` | §7.4 |
 | `:cast`, `:instance?`, `:null-checked` | §5.7; `Objects.requireNonNull` as called |
-| `:not`, `:and`, `:or`, `:nil?`, `:identical?`, `:bool=`, `:truth` | `not`, `and`, `or`, `(== x nil)`, §5.8's identity, `==`, nil and `Boolean` tests |
+| `:not`, `:and`, `:or`, `:nil?`, `:identical?`, `:bool=` | `not`, `and`, `or`, `(== x nil)`, §5.8's identity, `==` (a test of a non-boolean, Clojure's truth, is the condition's: code.ae's `cond-expr`, nil and `Boolean` tests) |
 | `:if`, `:do`, `:let`, `:loop`, `:recur`, `:label`, `:break`, `:return` | §7.2, §7.3, §7.7 |
 | `:try`, `:throw`, `:monitor` | §7.9, §8.1 |
 | `:switch`, `:if-instance` | §7.8 |
 | `:for-each` | §7.7 |
 | `:java-str` | §7.5 |
 | `:assert` | §7.13 |
-| `:lambda`, `:method-ref`, `:fi-adapter` | §7.11 (`:fi-adapter`, Clojure's conversion of a `fn` to a functional interface, is `F_Fn` around the `FnInvokers` invoker the analyzer chose, amendment E5) |
+| `:lambda`, `:method-ref`, `:fi-adapter` | §7.11 (`:fi-adapter`, Clojure's conversion of a `fn` to a functional interface, is `F_Fn` around the `FnInvokers` invoker the analyzer chose, amendment E5); a serializable one is the same node with `:serializable` (its class implements `java.io.Serializable`, registered with `SerialLambdas` as javac's `$deserializeLambda$` would find it when that class is translated: code.ae's serial lambdas, JCS169) |
 | `:var-deref`, `:var-invoke` | calls of `Var`'s methods on the class's synthetic var fields (§7.14) |
-| `:deser-indy`, `:param0` | serialization: out of scope (§12) |
 | `:none` | nothing (a form that does not complete) |
 
 ### 14.4 Class file attributes and flags

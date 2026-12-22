@@ -531,10 +531,16 @@
                                 (list 'wasm/data i m bs))
                               segs)))))
 
+(defn- ordered-map
+  "m's entries in an array map, in the order of (sort-by key cmp m): a plain map (CR10-A15 (a), the user 2026-12-18: no sorted map
+  crosses CR10's pipe) that prints as the sorted map it replaces printed; its writers sort (index-order)."
+  ([m] (ordered-map compare m))
+  ([cmp m] (apply array-map (mapcat identity (sort-by key cmp m)))))
+
 (defn- apply-names
   "The items with the name section's names on the functions (imported and defined): :name, :local-names."
   [items {:keys [funcs locals]}]
-  (let [fnames (into {} funcs) lnames (into {} (map (fn [[i ls]] [i (into (sorted-map) ls)]) locals))]
+  (let [fnames (into {} funcs) lnames (into {} (map (fn [[i ls]] [i (ordered-map (into {} ls))]) locals))]
     (mapv (fn [it]
             (cond
               (and (seq? it) (= 'wasm/func (first it)))
@@ -585,7 +591,7 @@
                       ;; an empty section a custom section is placed after is the forms' (encode writes it): not the layer's
                       (seq (remove (set (keep #(when (#{'wasm/custom 'wasm/names} (kind-of %)) (:after (nth % 2 nil))) items)) @empty))
                       (assoc :empty (vec (remove (set (keep #(when (#{'wasm/custom 'wasm/names} (kind-of %)) (:after (nth % 2 nil))) items)) @empty)))
-                      (seq flags) (assoc :flags (into (sorted-map-by (fn [a b] (compare (str a) (str b)))) flags))))})
+                      (seq flags) (assoc :flags (ordered-map (fn [a b] (compare (str a) (str b))) flags))))})
         (let [at (pos r) id (u8 r)
               _ (when (> id 13) (malformed "malformed section id" at))
               size (len32 r) start (pos r) saved (end r)]
@@ -613,7 +619,7 @@
 (defn- widths-of
   "A reader's noted LEB128 widths as the layer keeps them: {width [ordinal ...]}."
   [r]
-  (reduce (fn [m [o n]] (update m n (fnil conj []) o)) (sorted-map) (vec (.toArray ^java.util.ArrayList (:w r)))))
+  (ordered-map (reduce (fn [m [o n]] (update m n (fnil conj []) o)) {} (vec (.toArray ^java.util.ArrayList (:w r))))))
 
 (declare write-section)
 
@@ -803,8 +809,16 @@
     (wasm/custom wasm/names) nil
     (bad "not a module's item" it)))
 
+(defn- index-order
+  "A function's :local-names, [INDEX NAME] by index: the name section's order, whatever the map's order (the reader builds an
+  array map in index order; one that crossed CR10's pipe is an array map in CR6's order or a hash map, doc/core/SPEC.md §17.11,
+  review 769b's H1)."
+  [m]
+  (sort-by key m))
+
 (defn- names-of
-  "The name section's {:module :funcs :locals} from the items' :name and :local-names (nil parts absent)."
+  "The name section's {:module :funcs :locals} from the items' :name and :local-names (nil parts absent), each function's local
+  names in index order (index-order)."
   [items module]
   (let [fs (for [it items
                  :let [k (kind-of it)
@@ -814,7 +828,7 @@
              [i m])
         fs (sort-by first fs)
         funcs (vec (for [[i m] fs :when (:name m)] [i (:name m)]))
-        locals (vec (for [[i m] fs :when (:local-names m)] [i (vec (:local-names m))]))]
+        locals (vec (for [[i m] fs :when (:local-names m)] [i (vec (index-order (:local-names m)))]))]
     {:module module :funcs (when (seq funcs) funcs) :locals (when (seq locals) locals)}))
 
 (defn- write-section [w id f]

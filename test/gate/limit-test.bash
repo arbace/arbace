@@ -143,7 +143,8 @@ if sel log-reset; then
 fi
 # the memory cap (ARBACE_MEM_GIB, 2026-11-03): a program over it fails alone, the default leaves room, 0 lifts it
 ( . "$root/bin/lib/limit.bash"
-  ARBACE_MEM_GIB=1 limited_cpu 30 60 python3 -c 'b = bytearray(2 * 1024**3)' 2>"$T/mem.err"; echo "over $?" > "$T/mem.st"
+  # over the cap: dd's 2 GiB input buffer (no host interpreter since queue 762, python3 before)
+  ARBACE_MEM_GIB=1 limited_cpu 30 60 dd if=/dev/zero of=/dev/null bs=2G count=1 2>"$T/mem.err"; echo "over $?" > "$T/mem.st"
   v=$(limited_cpu 30 60 bash -c 'ulimit -v'); g=$(limited_cpu 30 60 bash -c 'echo $GOMEMLIMIT'); z=$(ARBACE_MEM_GIB=0 limited_cpu 30 60 bash -c 'ulimit -v')
   echo "$v $g $z" >> "$T/mem.st" )
 grep -q '^over [1-9]' "$T/mem.st" && ck "mem-cap: a program over ARBACE_MEM_GIB fails alone" ok || ck "mem-cap: over the cap" "$(cat "$T/mem.st")"

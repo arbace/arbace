@@ -70,6 +70,16 @@ host_compiles() {
     return 1
   fi
 }
+# embedded_nss HOST: the embedded namespaces as j2g lists them (namespaces.txt), one a line, in their order: arbace/'s
+# namespaces of arbace.j2g.embed/sources (the files embed.ae's excluded leaves in), as HOST reads the checkout. host_compile
+# requires each, and c2j compiles every unit that loads; bin/lib/attach/program.bash's attach_embedded (queue 807, doc/core/SPEC.md
+# §17.12, CR10-A28) loads them as host_compile does and refuses a namespace of arbace_crop_paths among those they load
+embedded_nss() {
+  (cd "$root" && ARBACE_PATH=$root "$1" -e '(require (quote arbace.j2g.embed) (quote arbace.string))
+(doseq [[p text] (sort (arbace.j2g.embed/sources "."))
+        :when (and (arbace.string/starts-with? p "arbace/") (arbace.string/ends-with? p ".ae") (re-find #"(?m)^\(ns( |$)" text))]
+  (println (-> (subs p 0 (- (count p) 3)) (arbace.string/replace "/" ".") (arbace.string/replace "_" "-"))))')
+}
 host_compile() {
   local host=$1 out=$2 nss t0
   t0=$(date +%s)
@@ -78,10 +88,7 @@ host_compile() {
   # the embedded namespaces as j2g lists them (namespaces.txt)
   # HOST_COMPILE_NSS, HOST_COMPILE_PATH: other namespaces and a source root before the checkout (bin/arbace-go --host-compile-check)
   nss=${HOST_COMPILE_NSS:-}
-  [ -n "$nss" ] || nss=$(cd "$root" && ARBACE_PATH=$root "$host" -e '(require (quote arbace.j2g.embed) (quote arbace.string))
-(doseq [[p text] (sort (arbace.j2g.embed/sources "."))
-        :when (and (arbace.string/starts-with? p "arbace/") (arbace.string/ends-with? p ".ae") (re-find #"(?m)^\(ns( |$)" text))]
-  (println (-> (subs p 0 (- (count p) 3)) (arbace.string/replace "/" ".") (arbace.string/replace "_" "-"))))' | tr '
+  [ -n "$nss" ] || nss=$(embedded_nss "$host" | tr '
 ' ' ') || return 1
   rm -rf "$out"
   # a namespace that does not load, or a source c2j does not compile, fails the compiling (status 2): jcs127's day test (2026-11-15),

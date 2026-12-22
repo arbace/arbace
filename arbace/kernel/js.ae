@@ -1,0 +1,842 @@
+(ns arbace.kernel.js
+  "JavaScript onto the core, CR11's JavaScript slice 1 (J-S1, queue 782; doc/core/SPEC.md §29, doc/core/JS-BRIEF.md; CR11-J1
+  to CR11-J12 (a), the user 2026-12-18): jsi's IR (the js dialect, doc/js/SPEC.md §11.2, as `jsi lower` prints a unit) lowered
+  into one core unit a source text (J2), each js.func one unit.js operation (test/core/cr11.edn) whose one region holds its
+  body:
+
+  - every js op one core operation (the table below), `:js NAME` the op it came from (the lift's key), the js op's own
+    attributes under their names but a control op's :id and :target, its :label; doubles (float \"TEXT\" f64), kernel data
+    having none; :loc [:js START END];
+  - property access, operators and iteration's steps obj.send (user code may run), the descriptor model obj.property, the
+    prototype link obj.proto, a class obj.class (J3); names resolved at run time through records place.lookup (J4); a catch a
+    dc.prompt {:tag \"js\"} with its handler region, a finally dc.wind (before, body, after), a try with both a wind whose body
+    is the prompt alone, a throw dc.abort {:tag \"js\"} (J5); for-in and for-of scf.loop {:over :keys} and {:over :iterator}
+    (J10); generator-start, yield and await one-shot captures to \"js-gen\" or \"js-async\" (J6), each the suspend of §19.1
+    (its continuation carried out by an abort to its own tag, the value packed with it by an obj.new);
+  - the unit's header {:source {:crop :js :unit ID :goal G :strictness S :key K}}: jsi's goal and strictness (the IR's, a
+    \"use strict\" directive's included) and, when the source text is known, K jsi's unit key (rt.MakeUnitKey: the SHA-256 of
+    the goal, the strictness's byte and the text), so that a unit is keyed as jsi keys it (the pilot's finding, JS-BRIEF §10).
+
+  The judge: the IR read and verified by arbace.js.dialect, lowered, printed, read back by arbace.kernel with no problem,
+  printed again to the same bytes, every operation defined by a table of the core, the control checker (a capture's :tag and
+  :shots, its continuation linear), every operand defined before its use in its block or a block around it and every value
+  defined once in its function, lifted back to the js dialect and printed by arbace.js.dialect to the IR's bytes, the unit its
+  lift's lowering, and the header's :key the source's.
+
+  -main sample ROOT             test/core/kernel/js_sample*.ir lowered to their .core byte for byte and judged, the table
+                                against the dialect, then the controls; exit 1 on a failure
+  -main judge ROOT LIST PRINTS OUT [CORE-DIR]
+                                LIST a line a unit (ID TAB GOAL TAB SOURCE), PRINTS jsi lower --batch's output for them (each
+                                unit after a line ';; unit ID'): a row a unit in OUT (ID RESULT CLASS MS DETAIL), RESULT pass
+                                or fail, each unit held to its GOAL (a unit with no print in PRINTS is not judged here, its
+                                row the driver's); the census in OUT.census; each unit's core text in CORE-DIR/ID.core when
+                                given; the counts on stdout, their trailer last; exit 1 on a failure
+  -main lower IR [ID [SOURCE]]  an IR text's unit (its :key when SOURCE is given), from the checkout (test/js/dialect.edn)
+  -main lift CORE               a unit's IR text, from the checkout"
+  (:require [arbace.kernel :as k]
+            [arbace.kernel.control :as ctl]
+            [arbace.js.dialect :as jd]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(defn- refuse [cls & msg] (throw (ex-info (apply str msg) {:core/js cls})))
+
+(def any-t '(type-alias "any"))
+(def any-alias (list 'type-alias-def "any" '(dialect-type "obj" "any" {})))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the table (SPEC §29.2): each js op a core operation and the attributes that are the core's, not the js op's
+
+(def table
+  {"const" ['core.const {}]
+   "regexp" ['obj.new {:class "RegExp"}]
+   "template-object" ['obj.new {:class "TemplateObject" :once :site}]
+   "concat" ['str.concat {}]
+   ;; static bindings: a frame slot, a cell the slot holds, a closure's captured cell
+   "get-local" ['place.get {}]
+   "set-local" ['place.set {}]
+   "init-local" ['place.set {:init true}]
+   "new-cell" ['place.cell {:unassigned true}]
+   "get-cell" ['place.cell-get {}]
+   "set-cell" ['place.cell-set {}]
+   "init-cell" ['place.cell-set {:init true}]
+   "get-captured" ['place.cell-get {:captured true}]
+   "set-captured" ['place.cell-set {:captured true}]
+   ;; the global record and the records of run time (J4)
+   "global-declare" ['unit.global-declare {}]
+   "global-get" ['unit.global-get {}]
+   "global-set" ['unit.global-set {}]
+   "global-typeof" ['unit.global-get {:typeof true}]
+   "global-init" ['unit.global-set {:init true}]
+   "scope-record" ['scf.scope {:record :declarative}]
+   "with" ['scf.scope {:record :object}]
+   "name-get" ['place.lookup {}]
+   "name-set" ['place.lookup {:write true}]
+   "name-init" ['place.lookup {:write true :init true}]
+   "name-typeof" ['place.lookup {:typeof true}]
+   "name-delete" ['place.lookup {:delete true}]
+   "name-callee" ['place.lookup {:callee true}]
+   "name-ref" ['place.lookup {:ref true}]
+   "ref-get" ['place.lookup {:deref true}]
+   "ref-set" ['place.lookup {:deref true :write true}]
+   "var-set" ['place.lookup {:write true :var true}]
+   "eval-declare" ['core.eval {:declare true}]
+   "annexb-set" ['place.lookup {:write true :annexb true}]
+   ;; operators: messages (user code may run: ToPrimitive, valueOf, Symbol.toPrimitive)
+   "binary" ['obj.send {}]
+   "unary" ['obj.send {}]
+   "typeof" ['obj.tag {}]
+   "to-numeric" ['obj.send {}]
+   "inc" ['num.generic {:op "inc"}]
+   "dec" ['num.generic {:op "dec"}]
+   "to-property-key" ['obj.send {}]
+   "to-string" ['obj.send {}]
+   "require-object-coercible" ['obj.send {}]
+   ;; short circuits and choices
+   "and" ['scf.and {:truth :js}]
+   "or" ['scf.or {:truth :js}]
+   "coalesce" ['scf.elvis {:on :nullish}]
+   "cond" ['scf.if {:truth :js}]
+   "default" ['scf.elvis {:on :undefined}]
+   "optional" ['scf.elvis {:on :nullish :chain true}]
+   ;; properties (J3)
+   "get-named" ['obj.send {}]
+   "get" ['obj.send {}]
+   "set-named" ['obj.send {}]
+   "set" ['obj.send {}]
+   "delete-named" ['obj.send {}]
+   "delete" ['obj.send {}]
+   "super-base" ['obj.proto {:home true}]
+   "super-get-named" ['obj.send {:super true}]
+   "super-get" ['obj.send {:super true}]
+   "super-set-named" ['obj.send {:super true}]
+   "super-set" ['obj.send {:super true}]
+   ;; literals
+   "object" ['obj.new {:class "Object"}]
+   "define-field" ['obj.property {:define :data}]
+   "define-method" ['obj.property {:define :method}]
+   "set-prototype" ['obj.proto {:set true}]
+   "copy-data-properties" ['obj.send {}]
+   "object-rest" ['obj.send {}]
+   "array" ['obj.new {:class "Array"}]
+   "array-append" ['obj.send {}]
+   "array-spread" ['obj.send {}]
+   "array-hole" ['obj.send {}]
+   ;; iteration
+   "get-iterator" ['obj.send {}]
+   "iterator-step" ['obj.send {}]
+   "iterator-rest" ['obj.send {}]
+   "iterator-close" ['obj.send {}]
+   "iterator-guard" ['dc.wind {:close :iterator}]
+   ;; control (J5, J10)
+   "if" ['scf.if {:truth :js}]
+   "loop" ['scf.loop {}]
+   "for-in" ['scf.loop {:over :keys}]
+   "for-of" ['scf.loop {:over :iterator}]
+   "switch" ['scf.switch {:match :strict-equal}]
+   "label" ['scf.block {}]
+   "break" ['scf.break {}]
+   "continue" ['scf.continue {}]
+   "block" ['scf.scope {}]
+   ;; "try": dc.prompt and dc.wind (lower-try)
+   "dispose-scope" ['dc.wind {:dispose true}]
+   "using" ['obj.send {}]
+   "throw" ['dc.abort {:tag "js"}]
+   "throw-error" ['dc.abort {:tag "js" :new true}]
+   "return" ['core.return {}]
+   "derived-return" ['core.return {:derived true}]
+   "result" ['scf.yield {}]
+   "completion" ['place.set {:completion true}]
+   "debugger" ['core.hint {}]
+   ;; functions ("func": unit.js, lower-func)
+   "closure" ['obj.closure {:apply :js}]
+   "method" ['obj.closure {:apply :js :home true}]
+   "set-function-name" ['obj.property {:define :name}]
+   "call" ['core.call-indirect {:apply :js}]
+   "new" ['core.call-indirect {:apply :js :construct true}]
+   "super-constructor" ['obj.proto {:constructor true}]
+   "super-call" ['core.call-indirect {:apply :js :construct true :super true}]
+   "init-fields" ['obj.send {}]
+   "this" ['place.get {:frame :this}]
+   "new-target" ['place.get {:frame :new-target}]
+   "callee" ['place.get {:frame :callee}]
+   "arguments" ['obj.new {:class "Arguments"}]
+   "param" ['place.get {:frame :param}]
+   "rest" ['place.get {:frame :rest}]
+   "eval" ['core.eval {:apply :js}]
+   "class" ['obj.class {}]
+   "class-extends" ['obj.class {:extends true}]
+   "class-fields" ['obj.property {:define :fields}]
+   "private-name" ['obj.new {:class "PrivateName"}]
+   "private-get" ['obj.get {:private true}]
+   "private-set" ['obj.set {:private true}]
+   "private-in" ['obj.send {:private true}]
+   "private-field-add" ['obj.set {:private true :add :field}]
+   "private-method-add" ['obj.set {:private true :add :method}]
+   "private-accessor-add" ['obj.set {:private true :add :accessor}]
+   "import-call" ['unit.import {:dynamic true}]
+   "import-meta" ['unit.import {:meta true}]
+   "module-body" ['unit.init {}]
+   ;; suspension (J6): one-shot captures, each §19.1's suspend (lower-suspend)
+   "generator-start" ['dc.capture {:shots :one :tag "js-gen"}]
+   "yield" ['dc.capture {:shots :one :tag "js-gen"}]
+   "await" ['dc.capture {:shots :one :tag "js-async"}]
+   "pending" ['core.trap {}]})
+
+(def suspends
+  "a suspension's packed value: the class of the obj.new its abort carries (with the continuation and the op's operands)"
+  {"generator-start" "js-start" "yield" "js-yield" "await" "js-await"})
+
+(def winds
+  "the js ops lowered to a dc.wind of three regions with their one region the body (iterator-guard: the iterator closed on an
+  abrupt exit, dispose-scope: a using scope's resources disposed): the before and after regions empty, the close or the
+  disposal the after action the wind's attribute names (SPEC §29.2, the review's M5)"
+  #{"iterator-guard" "dispose-scope"})
+
+(def renames
+  "a control op's attributes renamed in the core: its :id or :target a :label"
+  {"label" {:id :label} "loop" {:id :label} "for-in" {:id :label} "for-of" {:id :label} "switch" {:id :label}
+   "break" {:target :label} "continue" {:target :label}})
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; values and data
+
+(def ^:dynamic *n* "the unit's count of suspensions (their continuations' and packed values' names)" nil)
+(def ^:dynamic *dropped* "the faulty lowering's: an operation dropped already" nil)
+(def ^:dynamic *fault*
+  "a faulty lowering, for the controls: :drop-op (the first obj.send left out), :swap-args (a call's arguments reversed),
+  :drop-finally (a finally's region emptied), :wind-one (an iterator-guard's wind of its one region), :wind-before (an
+  operation in an iterator-guard's before region), :no-escape (the kept text written with no escape, so UTF-8 loses a lone
+  surrogate, queue 797d)"
+  nil)
+
+(defn- vsym [n] (symbol (str "%" n)))
+(defn- vnum [s] (let [m (name s)] (if (re-matches #"%\d+" m) (Long/parseLong (subs m 1)) (refuse :lift "a value of no IR number: " m))))
+
+(defn- to-data [v]
+  (cond (double? v) (list 'float (pr-str v) 'f64)
+        (vector? v) (mapv to-data v)
+        (map? v) (into {} (map (fn [[a b]] [a (to-data b)]) v))
+        :else v))
+
+(defn- from-data [v]
+  (cond (and (seq? v) (= 'float (first v)))
+        (let [t (second v)]
+          (case t "##NaN" Double/NaN "##Inf" Double/POSITIVE_INFINITY "##-Inf" Double/NEGATIVE_INFINITY (Double/parseDouble t)))
+        (vector? v) (mapv from-data v)
+        (map? v) (into {} (map (fn [[a b]] [a (from-data b)]) v))
+        :else v))
+
+(defn- mk-op [res nm args regions attrs loc]
+  (apply list (concat ['op (vec res) nm (vec args)]
+                      (when (seq regions) [:regions (vec regions)])
+                      (when (seq attrs) [:attrs attrs])
+                      (when loc [:loc (into [:js] loc)]))))
+
+(defn- mk-region [args ops] (list 'region (apply list 'block nil (mapv (fn [a] [a any-t]) args) ops)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; lowering
+
+(declare lower-op)
+
+(defn- lower-region [{:keys [args ops]}] (mk-region (mapv vsym args) (vec (mapcat lower-op ops))))
+
+(defn- short-name [nm] (let [s (str nm)] (when-not (str/starts-with? s "js.") (refuse :op "not a js op: " s)) (subs s 3)))
+
+(defn- lower-try
+  "js.try as the control dialect (J5): a catch a prompt tagged \"js\" over the body with the handler region (CR9b-7 (a)'s
+  shape), a finally a dc.wind (its after region the finally block); both: the wind's body the prompt alone"
+  [{:keys [attrs loc regions]}]
+  (let [[body handler fin] (map lower-region regions)
+        fin (if (and (= *fault* :drop-finally) (:finally attrs)) (mk-region [] []) fin)
+        {:keys [catch finally]} attrs
+        a (into {:js :try :tag "js"} attrs)
+        none (mk-region [] [])]
+    (cond (and catch finally)
+          (mk-op [] 'dc.wind [] [none (mk-region [] [(mk-op [] 'dc.prompt [] [body handler] {:js :try-catch :tag "js"} nil)]) fin] a loc)
+          catch (mk-op [] 'dc.prompt [] [body handler] a loc)
+          finally (mk-op [] 'dc.wind [] [none body fin] a loc)
+          :else (refuse :shape "a js.try without catch or finally"))))
+
+(defn- lower-suspend
+  "generator-start, yield and await (J6): a one-shot capture to its tag whose region aborts to the same tag with the
+  continuation and the op's operands packed by an obj.new {:class \"js-start\", \"js-yield\" or \"js-await\"} (§19.1's
+  suspend, as Python's yield); the capture's value the value sent in"
+  [s {:keys [res args attrs loc]}]
+  (let [[_ fixed] (table s)
+        i (vswap! *n* inc)
+        kk (symbol (str "%k" i)) p (symbol (str "%y" i))
+        own (to-data attrs)]
+    (doseq [[kw _] own] (when (or (contains? fixed kw) (= kw :js)) (refuse :collision "js." s "'s attribute " kw " is the core's")))
+    (mk-op (mapv vsym res) 'dc.capture []
+           [(mk-region [kk] [(mk-op [] 'dc.abort []
+                                    [(mk-region [] [(mk-op [p] 'obj.new (into [kk] (map vsym args)) nil {:class (suspends s)} nil)
+                                                    (mk-op [] 'scf.yield [p] nil nil nil)])]
+                                    {:tag (:tag fixed)} nil)])]
+           (into (assoc fixed :js (keyword s)) own) loc)))
+
+(defn lower-op
+  "a js op's core operations (one, or none for the faulty lowering's dropped op)"
+  [{:keys [name res args attrs loc regions] :as op}]
+  (let [s (short-name name)]
+    (cond
+      (= s "try") [(lower-try op)]
+      (suspends s) [(lower-suspend s op)]
+      :else
+      (let [[core fixed] (or (get table s) (refuse :op "no core operation for js." s))
+            ren (get renames s {})
+            own (map (fn [[kw v]] [(get ren kw kw) (to-data v)]) attrs)
+            args (if (and (= *fault* :swap-args) (= s "call") (> (count args) 3))
+                   (into (vec (take 2 args)) (reverse (drop 2 args)))
+                   args)]
+        (doseq [[kw _] own] (when (or (contains? fixed kw) (= kw :js)) (refuse :collision "js." s "'s attribute " kw " is the core's")))
+        (if (and (= *fault* :drop-op) (= core 'obj.send) (not @*dropped*))
+          (do (vreset! *dropped* true) [])
+          (let [rs (map lower-region regions)
+                rs (if (winds s)
+                     (do (when-not (= 1 (count rs)) (refuse :shape "js." s " with " (count rs) " regions"))
+                         (case (when (= s "iterator-guard") *fault*)
+                           :wind-one rs
+                           :wind-before [(mk-region [] [(mk-op [] 'core.hint [] nil {:js :debugger} nil)]) (first rs) (mk-region [] [])]
+                           [(mk-region [] []) (first rs) (mk-region [] [])]))
+                     rs)]
+            [(mk-op (mapv vsym res) core (mapv vsym args) rs (into (assoc fixed :js (keyword s)) own) loc)]))))))
+
+(defn- lower-func [{:keys [attrs loc regions]}]
+  (mk-op [] 'unit.js [] (map lower-region regions) (to-data attrs) loc))
+
+(defn- utf8 ^bytes [^String s] (.getBytes s java.nio.charset.StandardCharsets/UTF_8))
+
+(defn unit-key
+  "jsi's unit key (go/arbace/js/rt's MakeUnitKey) of a source's bytes: the SHA-256 of the goal's name, a byte 1 strict or 0, and
+  the text, in hex"
+  ^String [goal strict ^bytes src]
+  (let [md (java.security.MessageDigest/getInstance "SHA-256")]
+    (.update md (utf8 (name goal)))
+    (.update md (byte-array [(if strict 1 0)]))
+    (.update md src)
+    (apply str (map #(format "%02x" (bit-and (long %) 0xff)) (.digest md)))))
+
+(defn lower-unit
+  "a unit's js forms (its header (js/ir {...}) and its js.func ops, parsed by arbace.js.dialect) lowered: {:header H :forms
+  [...]}; SRC the source's bytes when known (the header's :key)"
+  ([header ops id] (lower-unit header ops id nil))
+  ([header ops id src]
+   (let [m (second header)
+         [fs nid] (binding [*n* (volatile! 0) *dropped* (volatile! false)]
+                    (k/assign-ids (into [any-alias] (mapv lower-func ops)) 1))]
+     {:header {:next-id nid
+               :source (cond-> {:crop :js :unit id :goal (:goal m) :strictness (if (:strict m) :strict :sloppy)}
+                         src (assoc :key (unit-key (:goal m) (:strict m) src)))}
+      :forms (vec fs)})))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; lifting: a unit back to the js dialect
+
+(def ^:private inverse (into {} (for [[s ren] renames] [s (into {} (map (fn [[a b]] [b a]) ren))])))
+
+(defn- opts [o] (k/op-opts o))
+(defn- oattrs [o] (or (:attrs (opts o)) {}))
+(defn- oregions [o] (or (:regions (opts o)) []))
+
+(declare lift-op)
+
+(defn- one-block [r what]
+  (when-not (and (seq? r) (= 'region (first r)) (= 2 (count r))) (refuse :lift what ": a region not of one block"))
+  (second r))
+
+(defn- lift-region [r]
+  (let [b (one-block r "a js region")]
+    {:args (mapv (comp vnum first) (nth b 2)) :ops (mapv lift-op (k/block-ops b))}))
+
+(def ^:private empty-region {:args [] :ops []})
+
+(defn- jloc [o] (when-let [l (:loc (opts o))] (when-not (and (vector? l) (= :js (first l))) (refuse :lift "a :loc not js's")) (vec (rest l))))
+
+(defn- lift-try [o a]
+  (let [rs (oregions o)
+        own (not-empty (dissoc a :js :tag))
+        base {:name 'js.try :res [] :args [] :attrs own :loc (jloc o)}]
+    (when-not (= "js" (:tag a)) (refuse :lift "a try's " (k/op-name o) " tagged " (pr-str (:tag a))))
+    (cond (and (:catch a) (:finally a))
+          (let [[_ body fin] rs
+                inner (k/block-ops (one-block body "a try's wind"))
+                p (first inner)]
+            (when-not (and (= 1 (count inner)) (= 'dc.prompt (k/op-name p)) (= {:js :try-catch :tag "js"} (oattrs p)))
+              (refuse :lift "a try's wind does not hold its catch's prompt alone"))
+            (let [[pb ph] (oregions p)]
+              (assoc base :regions [(lift-region pb) (lift-region ph) (lift-region fin)])))
+          (:catch a) (let [[body handler] rs] (assoc base :regions [(lift-region body) (lift-region handler) empty-region]))
+          (:finally a) (let [[_ body fin] rs] (assoc base :regions [(lift-region body) empty-region (lift-region fin)]))
+          :else (refuse :lift "a try without catch or finally"))))
+
+(defn- lift-suspend
+  "a capture back to its js op: its operands the packed value's after the continuation (the rest of its shape the unit's
+  lowering of its lift checks)"
+  [o s a]
+  (let [kb (one-block (first (oregions o)) "a suspension's capture")
+        ab (first (k/block-ops kb))
+        pb (when ab (one-block (first (oregions ab)) "a suspension's abort"))
+        pk (when pb (first (k/block-ops pb)))]
+    (when-not (and (= 'dc.abort (and ab (k/op-name ab))) (= 'obj.new (and pk (k/op-name pk))))
+      (refuse :lift "js." s ": a capture not a suspend (no abort carrying an obj.new)"))
+    {:name (symbol (str "js." s)) :res (mapv vnum (nth o 1)) :args (mapv vnum (rest (nth pk 3)))
+     :attrs (not-empty (into {} (for [[kw v] (apply dissoc a :js (keys (second (table s))))] [kw (from-data v)])))
+     :loc (jloc o)}))
+
+(defn lift-op [o]
+  (let [[_ res nm args] o
+        a (oattrs o)
+        j (:js a)
+        s (when (keyword? j) (name j))]
+    (when-not s (refuse :lift (k/op-name o) " without :js"))
+    (cond
+      (= s "try") (do (when-not (#{'dc.prompt 'dc.wind} nm) (refuse :lift "js.try from " nm)) (lift-try o a))
+      :else
+      (let [[core fixed] (or (get table s) (refuse :lift "no js op " s))
+            inv (get inverse s {})]
+        (when-not (= core nm) (refuse :lift "js." s " from " nm ", the table's " core))
+        (doseq [[kw v] fixed] (when-not (= v (get a kw)) (refuse :lift "js." s "'s " kw " is " (pr-str (get a kw)) ", the table's " (pr-str v))))
+        (if (suspends s)
+          (lift-suspend o s a)
+          {:name (symbol (str "js." s)) :res (mapv vnum res) :args (mapv vnum args)
+           :attrs (not-empty (into {} (for [[kw v] (apply dissoc a :js (keys fixed))] [(get inv kw kw) (from-data v)])))
+           :loc (jloc o)
+           :regions (not-empty (mapv lift-region (if (winds s)
+                                                   (let [[b body f :as rs] (oregions o)]
+                                                     (when-not (and (= 3 (count rs)) (empty? (k/block-ops (one-block b "a wind's before")))
+                                                                    (empty? (k/block-ops (one-block f "a wind's after"))))
+                                                       (refuse :lift "js." s ": a wind not of an empty before, its body, an empty after"))
+                                                     [body])
+                                                   (oregions o))))})))))
+
+(defn lift-unit
+  "a unit read by arbace.kernel back to [HEADER OPS] of the js dialect"
+  [{:keys [header forms]}]
+  (let [src (:source header)
+        fs (filter k/op? forms)]
+    (when-not (= :js (:crop src)) (refuse :lift "a unit of crop " (pr-str (:crop src))))
+    (when-not (#{:strict :sloppy} (:strictness src)) (refuse :lift "a unit of strictness " (pr-str (:strictness src))))
+    (doseq [f fs] (when-not (= 'unit.js (k/op-name f)) (refuse :lift "a top-level " (k/op-name f))))
+    [(list 'js/ir {:goal (:goal src) :strict (= :strict (:strictness src)) :funcs (count fs)})
+     (vec (for [f fs]
+            {:name 'js.func :res [] :args [] :attrs (from-data (oattrs f)) :loc (jloc f)
+             :regions (mapv lift-region (oregions f))}))]))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the judge
+
+(defn- slurp-text ^String [^String path]
+  (String. (java.nio.file.Files/readAllBytes (.toPath (java.io.File. path))) java.nio.charset.StandardCharsets/UTF_8))
+
+(defn- slurp-bytes ^bytes [^String path] (java.nio.file.Files/readAllBytes (.toPath (java.io.File. path))))
+
+(defn- spit-bytes [^String path ^bytes b]
+  (let [f (java.io.File. path)] (when-let [d (.getParentFile f)] (.mkdirs d))
+    (with-open [o (java.io.FileOutputStream. f)] (.write o b))))
+
+(defn- spit-text [^String path ^String s] (spit-bytes path (utf8 s)))
+
+(defn- msg [^Throwable e] (str/replace (or (.getMessage e) (str (class e))) #"[\t\n\r]" " "))
+
+(defn- first-diff [^String a ^String b]
+  (or (first (filter #(not= (.charAt a (int %)) (.charAt b (int %))) (range (min (count a) (count b))))) (min (count a) (count b))))
+
+(defn escape-lone
+  "A unit's text with each unpaired surrogate written as the escape \\uXXXX (queue 797d, H1 of 797's review). The kernel's
+  printer leaves one as it is and UTF-8 cannot carry it (Java's encoder writes ?), but the reader takes the escape back to the
+  same code unit; a pair stays as it is, UTF-8's four bytes. Every string of a unit is a literal of its text, so the escape is
+  inside one. CR6's binary is WTF-8 and carries a lone surrogate as it is (arbace.kernel.enc)."
+  ^String [^String s]
+  (let [n (.length s) sb (StringBuilder. n)]
+    (loop [i 0]
+      (if (< i n)
+        (let [c (.charAt s i)]
+          (cond (and (Character/isHighSurrogate c) (< (inc i) n) (Character/isLowSurrogate (.charAt s (inc i))))
+                (do (.append sb c) (.append sb (.charAt s (inc i))) (recur (+ i 2)))
+                (or (Character/isHighSurrogate c) (Character/isLowSurrogate c))
+                (let [h (str/upper-case (Integer/toHexString (int c)))] (.append sb "\\u") (.append sb h) (recur (inc i)))
+                :else (do (.append sb c) (recur (inc i)))))
+        (.toString sb)))))
+
+(defn file-problem
+  "The text the evaluator reads judged (queue 797d): T, the unit's text, written as the kept file holds it (escape-lone, then
+  UTF-8) to PATH (nil: in memory) and read back from it, must be read to the unit T prints, byte for byte; nil, or why not."
+  [^String t path]
+  (let [ft (if (= *fault* :no-escape) t (escape-lone t))
+        b (utf8 ft)
+        back (if path (do (spit-bytes path b) (slurp-text path)) (String. ^bytes b java.nio.charset.StandardCharsets/UTF_8))
+        ru (k/read-unit back)]
+    (cond (seq (:problems ru)) (str "file: the text the evaluator reads: " (first (:problems ru)))
+          (not= t (k/print-unit ru))
+          (str "file: the text the evaluator reads is another unit (at character " (first-diff (k/print-unit ru) t)
+               "; a string the file does not carry, a lone surrogate?)")
+          :else nil)))
+
+(defn defs [root] (ctl/defs root))
+
+(defn census [u] (frequencies (for [[_ o] (k/all-ops (filter k/op? (:forms u)))] (str (k/op-name o)))))
+
+(defn- undefined-ops [defs u]
+  (distinct (for [[_ o] (k/all-ops (filter k/op? (:forms u))) :let [nm (str (k/op-name o))] :when (not (contains? defs nm))] nm)))
+
+(defn flow-problems
+  "The unit's values (SPEC §29.3): every operand defined before its use in its block or in a block around it (an op's results
+  after its regions), every value defined once in its function."
+  [u]
+  (let [out (transient [])]
+    (letfn [(def1 [seen v o]
+              (when (contains? @seen v) (conj! out (str (k/op-name o) " (id " (:id (opts o)) "): " v " is defined twice")))
+              (vswap! seen conj v))
+            (region [r defs seen owner]
+              (doseq [b (rest r)]
+                (let [args (map first (nth b 2))]
+                  (doseq [a args] (def1 seen a owner))
+                  (reduce (fn [d o]
+                            (doseq [v (nth o 3) :when (not (contains? d v))]
+                              (conj! out (str (k/op-name o) " (id " (:id (opts o)) "): " v " is used before it is defined")))
+                            (doseq [ri (oregions o)] (region ri d seen o))
+                            (doseq [v (nth o 1)] (def1 seen v o))
+                            (into d (nth o 1)))
+                          (into defs args) (k/block-ops b)))))]
+      (doseq [f (filter k/op? (:forms u))]
+        (let [seen (volatile! #{})] (doseq [r (oregions f)] (region r #{} seen f)))))
+    (persistent! out)))
+
+(defn shape-problems
+  "The control dialect's shapes (SPEC §29.3): a dc.wind of three regions (before, body, after; none with :defer), a dc.prompt
+  of one or two, a dc.capture of one (the suspend's)."
+  [u]
+  (for [[_ o] (k/all-ops (filter k/op? (:forms u)))
+        :let [nm (k/op-name o) n (count (oregions o)) a (oattrs o)
+              want (case nm dc.wind (if (:defer a) #{0} #{3}) dc.prompt #{1 2} dc.capture #{1} nil)]
+        :when (and want (not (want n)))]
+    (str nm " (id " (:id (opts o)) ") has " n " regions, not " (str/join " or " (sort want)))))
+
+(defn directive-strict?
+  "A source text's directive prologue holds \"use strict\" (ECMA-262 §11.2.1): its first statements string literals, after
+  white space, line terminators, comments and a hashbang; the directive exactly 'use strict' or \"use strict\", no escape."
+  [^bytes src]
+  (let [t (String. src java.nio.charset.StandardCharsets/UTF_8)
+        skip (fn [^long i]
+               (loop [i i]
+                 (cond
+                   (>= i (count t)) i
+                   (Character/isWhitespace (.charAt t (int i))) (recur (inc i))
+                   (= (int (.charAt t (int i))) 0xFEFF) (recur (inc i))
+                   (.startsWith t "//" (int i)) (let [j (.indexOf t "\n" (int i))] (if (neg? j) (count t) (recur j)))
+                   (.startsWith t "/*" (int i)) (let [j (.indexOf t "*/" (int (+ i 2)))] (if (neg? j) (count t) (recur (+ j 2))))
+                   :else i)))
+        i0 (if (.startsWith t "#!") (let [j (.indexOf t "\n")] (if (neg? j) (count t) j)) 0)]
+    (loop [i (long (skip i0))]
+      (if (and (< i (count t)) (#{\' \"} (.charAt t (int i))))
+        (let [q (.charAt t (int i))
+              j (loop [j (inc i)] (cond (>= j (count t)) -1 (= (.charAt t (int j)) \\) (recur (+ j 2)) (= (.charAt t (int j)) q) j :else (recur (inc j))))]
+          (if (neg? j)
+            false
+            (if (= "use strict" (subs t (inc i) j))
+              true
+              (let [k (skip (inc j)) k (if (and (< k (count t)) (= \; (.charAt t (int k)))) (skip (inc k)) k)]
+                (recur (long k))))))
+        false))))
+
+(defn goal-problem
+  "The unit's header against the list's GOAL (sloppy, strict or module; the review's M2): :goal :module exactly when GOAL is
+  module, :strictness :strict when GOAL is strict or module, and a sloppy unit strict only by its source's directive."
+  [goal header ^bytes src]
+  (let [{g :goal st :strictness} (:source header)]
+    (cond
+      (nil? goal) nil
+      (not= (= goal "module") (= g :module)) (str "goal: listed " goal ", the unit's :goal " (pr-str g))
+      (and (#{"strict" "module"} goal) (not= st :strict)) (str "goal: listed " goal ", the unit's :strictness " (pr-str st))
+      (and (= goal "sloppy") (= st :strict) (not (and src (directive-strict? src))))
+      "goal: listed sloppy, the unit strict with no \"use strict\" directive in its source"
+      :else nil)))
+
+
+(defn judge-text
+  "A unit's text judged against its IR (TBL the dialect's table, INPUT the IR's text, SRC the source's bytes or nil): nil, or the
+  first reason it fails."
+  [tbl defs ^String text ^String input id src]
+  (let [ru (k/read-unit text)]
+    (cond
+      (seq (:problems ru)) (str "unit: " (first (:problems ru)))
+      (not= text (k/print-unit ru)) "unit: printed again, other bytes"
+      (seq (undefined-ops defs ru)) (str "check: " (first (undefined-ops defs ru)) " is defined by no table of the core")
+      (seq (ctl/unit-problems defs ru)) (str "control: " (first (ctl/unit-problems defs ru)))
+      (seq (shape-problems ru)) (str "shape: " (first (shape-problems ru)))
+      (seq (flow-problems ru)) (str "flow: " (first (flow-problems ru)))
+      :else
+      (let [l (try (lift-unit ru) (catch Exception e (str "lift: " (msg e))))]
+        (if (string? l)
+          l
+          (let [[h ops] l
+                back (jd/print-unit tbl h ops)
+                hs (:source (:header ru))]
+            (cond
+              (not= back input) (str "bytes: the lift prints other bytes than jsi's at character " (first-diff back input))
+              (and src (not= (:key hs) (unit-key (:goal hs) (= :strict (:strictness hs)) src)))
+              "key: the header's :key is not jsi's key of the source at the header's goal and strictness"
+              (not= text (k/print-unit (lower-unit h (jd/verify-unit tbl (read-string (str "[" back "\n]"))) id src)))
+              "check: the unit is not its lift's lowering (an operand's order, a value or an attribute changed)"
+              :else nil)))))))
+
+(defn judge-ir
+  "One IR text judged through the core: [RESULT CLASS DETAIL CENSUS TEXT], RESULT :pass or :fail (CLASS its reason's: the IR
+  not read, :not-read, or not valid, :invalid; the lowering's :op, :collision, :shape, :lower; :goal the list's GOAL not the
+  unit's; :core a check of the unit). GOAL the list's (nil: not held); every failure on the core's side is a failure, never
+  a refusal (the review's M1)."
+  [tbl defs id ^String input src goal]
+  (let [forms (try (read-string (str "[" input "\n]")) (catch Throwable e (str "read: " (msg e))))
+        ops (when (vector? forms) (try (jd/verify-unit tbl forms) (catch Throwable e (str "verify: " (msg e)))))]
+    (cond
+      (string? forms) [:fail :not-read forms nil nil]
+      (string? ops) [:fail :invalid ops nil nil]
+      :else
+      (let [u (try (lower-unit (first forms) ops id src)
+                   (catch Throwable e (if-let [c (:core/js (ex-data e))] [c (msg e)] [:lower (msg e)])))]
+        (if (vector? u)
+          [:fail (first u) (second u) nil nil]
+          (let [t (k/print-unit u)
+                gp (goal-problem goal (:header u) src)
+                why (try (judge-text tbl defs t input id src) (catch Throwable e (str "crash: " (msg e))))]
+            (cond gp [:fail :goal gp nil t]
+                  why [:fail :core why nil t]
+                  :else [:pass :- "" (census u) t])))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the sample and its controls (SPEC §29.4)
+
+(defn- swap1 [^String s ^String a ^String b]
+  (let [i (.indexOf s a)] (when (neg? i) (refuse :control "control: no " a)) (str (subs s 0 i) b (subs s (+ i (count a))))))
+
+(defn- drop-line [^String s ^String sub]
+  (let [i (.indexOf s sub)
+        _ (when (neg? i) (refuse :control "control: no " sub))
+        a (inc (.lastIndexOf s "\n" i)) b (.indexOf s "\n" i)]
+    (str (subs s 0 a) (subs s (inc b)))))
+
+(defn- re1 [^String s re f]
+  (let [m (re-matcher re s)]
+    (when-not (.find m) (refuse :control "control: no " re))
+    (str (subs s 0 (.start m)) (f (re-groups m)) (subs s (.end m)))))
+
+(defn table-problems
+  "The table against the dialect (test/js/dialect.edn): every js op an entry (js.func and js.try lowered apart), every entry
+  an op of the dialect."
+  [tbl]
+  (let [ops (set (map #(subs (str %) 3) (keys tbl)))
+        apart #{"func" "try"}]
+    (concat
+      (for [op (sort ops) :when (not (or (table op) (apart op)))] (str "js." op " has no entry"))
+      (for [op (sort (keys table)) :when (not (ops op))] (str op " is no op of the dialect")))))
+
+(def raise-by-attribute
+  "the core operations a js operation that may throw lowers to with no :unwind in their mark (J-S1-D11): definitions the C
+  and flat crops share, whose JavaScript forms raise by an attribute (place.get and place.set :tdz or :const, core.return
+  :derived, scf.loop :over :iterator or :keys, scf.scope :record :object, dc.capture's await or yield in a function that
+  rejects it), the attribute what tells a transformation; the mark is the definition's, never widened for one crop"
+  #{"place.get" "place.set" "core.return" "scf.loop" "scf.scope" "dc.capture"})
+
+(defn raising-problems
+  "The js operations that may throw (the dialect's :throws) against their core operation's mark (the review's M6): marked
+  :unwind, or one of raise-by-attribute; never a speculatable one (a transformation may hoist it)."
+  [tbl ds]
+  (for [[op [core]] (sort-by key table)
+        :let [js (get tbl (symbol (str "js." op)))
+              d (ds (str core))]
+        :when (and js (contains? (:trait-set js) :throws))
+        :let [why (cond (nil? d) "no definition"
+                        (:speculatable d) "speculatable"
+                        (contains? (:control d) :unwind) nil
+                        (raise-by-attribute (str core)) nil
+                        :else (str "its mark " (pr-str (:control d)) " without :unwind"))]
+        :when why]
+    (str "js." op " may throw, its core operation " core ": " why)))
+
+(def samples
+  "the samples, [NAME GOAL] (test/core/kernel/NAME.js its source at the list's GOAL, NAME.ir its IR as `jsi lower` prints it,
+  --module for a module's, NAME.core its unit): a sloppy script, a strict one by its directive, a module, and a sloppy script
+  of the winds (an iterator closed by a destructuring and a for-of's break, a using scope disposed)"
+  [["js_sample" "sloppy"] ["js_sample_strict" "sloppy"] ["js_sample_module" "module"] ["js_sample_wind" "sloppy"]])
+
+(defn- control-row
+  "A control's row: M its message must begin with the check's prefix W and a colon (the review's M3), and hold PHRASE when
+  given."
+  [nn doc f w phrase]
+  (let [m (try (f) (catch Exception e (str "threw: " (.getMessage e))))]
+    [:control nn (boolean (and m (str/starts-with? m (str w ":")) (or (nil? phrase) (str/includes? m phrase))))
+     (str doc " [" w (when phrase (str ", " phrase)) "]: " (or m "accepted"))]))
+
+(defn check-sample
+  "The samples' checks and the controls: [[KIND NAME OK DETAIL] ...]."
+  [root]
+  (let [tbl (jd/read-table (str root "/test/js/dialect.edn"))
+        ds (defs root)
+        dir (str root "/test/core/kernel/")
+        rows (vec (for [[nm goal] samples]
+                    (let [input (slurp-text (str dir nm ".ir"))
+                          src (slurp-bytes (str dir nm ".js"))
+                          [v c d st t] (judge-ir tbl ds nm input src goal)
+                          want (slurp-text (str dir nm ".core"))]
+                      {:nm nm :goal goal :input input :src src :t t
+                       :rows [[:sample (str nm ".core") (= t want) (if (= t want) "the lowering byte for byte" "the lowering gives other bytes than the .core")]
+                              [:sample nm (= v :pass) (str (name v) (when (not= v :pass) (str " " (name c) ": " d))
+                                                           (when st (str " " (reduce + (vals st)) " operations, "
+                                                                         (count (filter #(= 'unit.js (k/op-name %)) (filter k/op? (:forms (k/read-unit t))))) " functions")))]]
+                       :used (set (keys st))})))
+        by (into {} (map (juxt :nm identity) rows))
+        {:keys [input src t] nm :nm} (by "js_sample")
+        jt (fn [s] (judge-text tbl ds s input nm src))
+        faulty (fn faulty ([f] (faulty f (by "js_sample")))
+                 ([f {:keys [input src nm]}]
+                  (k/print-unit (binding [*fault* f] (lower-unit (first (read-string (str "[" input "\n]")))
+                                                                 (jd/verify-unit tbl (read-string (str "[" input "\n]"))) nm src)))))
+        wind (by "js_sample_wind")
+        jw (fn [s] (judge-text tbl ds s (:input wind) (:nm wind) (:src wind)))
+        hdr (fn [r] (:header (k/read-unit (:t r))))
+        used (reduce into #{} (map :used rows))
+        tp (table-problems tbl)
+        rp (raising-problems tbl ds)
+        ;; js_sample's unit with a lone surrogate and a pair in its first string (queue 797d): the file must carry both
+        lt (str/replace-first t ":value \"" (str ":value \"" (char 0xD800) "a" (char 0xDFFF) (char 0xD83D) (char 0xDE00)))
+        winds-seen (frequencies (for [[_ o] (k/all-ops (filter k/op? (:forms (k/read-unit (:t wind))))) :when (= 'dc.wind (k/op-name o))]
+                                  (:js (oattrs o))))
+        controls
+        [["garbled" "the unit's text garbled (a parenthesis added)" #(jt (swap1 t ":js :binary" ":js :binary (")) "unit" "read"]
+         ["strictness" "the header's :strictness :sloppy made :strict" #(jt (swap1 t ":strictness :sloppy" ":strictness :strict")) "bytes" nil]
+         ["strictness-key" "the header's :strictness and the lift's :strict both changed, the key kept (the IR's text strict too)"
+          #(judge-text tbl ds (swap1 t ":strictness :sloppy" ":strictness :strict") (swap1 input ":strict false :funcs" ":strict true :funcs") nm src) "key" nil]
+         ["op-dropped" "an operation's line removed from the unit (the first obj.send)" #(jt (drop-line t " obj.send ")) "flow" "used before it is defined"]
+         ["drop-op" "a lowering that drops an operation (the first obj.send)" #(jt (faulty :drop-op)) "flow" "used before it is defined"]
+         ["swap-args" "a lowering that passes a call's arguments reversed" #(jt (faulty :swap-args)) "bytes" nil]
+         ["op-undefined" "an operation renamed to one no table defines" #(jt (swap1 t " obj.send " " obj.sendx ")) "check" "defined by no table"]
+         ["operand-undefined" "an operand renamed to a value defined nowhere"
+          #(jt (re1 t #"(core\.call-indirect \[)(%\d+)" (fn [[_ a _]] (str a "%999999")))) "flow" "used before it is defined"]
+         ["operands-swapped" "a binary operator's operands swapped"
+          #(jt (re1 t #"obj\.send \[(%\d+) (%\d+)\] :attrs \{:js :binary" (fn [[_ a b]] (str "obj.send [" b " " a "] :attrs {:js :binary")))) "bytes" nil]
+         ["operator-changed" "a binary operator changed (=== made !==)" #(jt (swap1 t ":op \"===\"" ":op \"!==\"")) "bytes" nil]
+         ["js-changed" "an operation's :js changed (get-named made set-named: another op of the same core operation)"
+          #(jt (swap1 t ":js :get-named" ":js :set-named")) "bytes" nil]
+         ["truth-changed" "an if's :truth :js made :ocaml" #(jt (swap1 t ":attrs {:js :if :truth :js}" ":attrs {:js :if :truth :ocaml}")) "lift" ":truth"]
+         ["fixed-changed" "a fixed attribute changed (a for-of's :over :iterator made :keys)" #(jt (swap1 t ":over :iterator" ":over :keys")) "lift" ":over"]
+         ["label-moved" "a break's :label changed" #(jt (re1 t #"(scf\.break \[\] :attrs \{:js :break :label )(\d+)" (fn [[_ a l]] (str a (+ 7 (Long/parseLong l)))))) "bytes" nil]
+         ["catch-tag" "a catch's prompt tagged \"ocaml\"" #(jt (swap1 t ":js :try :tag \"js\"" ":js :try :tag \"ocaml\"")) "lift" "tagged"]
+         ["throw-tag" "a throw's abort to another prompt" #(jt (swap1 t ":js :throw :tag \"js\"" ":js :throw :tag \"ocaml\"")) "lift" ":tag"]
+         ["shots-multi" "a yield's capture made :shots :multi" #(jt (swap1 t ":shots :one :tag \"js-gen\"" ":shots :multi :tag \"js-gen\"")) "lift" ":shots"]
+         ["continuation-twice" "a yield's continuation used twice (its suspend's yield made to pass it on as well)"
+          #(jt (re1 t #"scf\.yield \[%y(\d+)\]" (fn [[_ n]] (str "scf.yield [%k" n "]")))) "control" "used 2 times"]
+         ["suspend-tag" "a yield's abort to the async tag" #(jt (swap1 t ":attrs {:tag \"js-gen\"}" ":attrs {:tag \"js-async\"}")) "control" "not resumed"]
+         ["packed-class" "a yield's packed value's class made \"js-await\" (what only check 7 holds, the review's M4)"
+          #(jt (swap1 t "{:class \"js-yield\"}" "{:class \"js-await\"}")) "check" "not its lift's lowering"]
+         ["finally-dropped" "a lowering that empties a finally's region" #(jt (faulty :drop-finally)) "bytes" nil]
+         ["loc-changed" "an operation's :loc moved" #(jt (re1 t #":loc \[:js (\d+) " (fn [[_ i]] (str ":loc [:js " (inc (Long/parseLong i)) " ")))) "bytes" nil]
+         ["goal-changed" "the header's :goal :script made :module" #(jt (swap1 t ":goal :script" ":goal :module")) "bytes" nil]
+         ["key-changed" "the header's :key changed" #(jt (re1 t #":key \"(.)" (fn [[_ c]] (str ":key \"" (if (= c "0") "1" "0"))))) "key" nil]
+         ["spacing" "a space added" #(jt (swap1 t "(op " "(op  ")) "unit" "printed again"]
+         ["bytes" "the IR's text with a space more (its forms equal)" #(judge-text tbl ds t (str/replace-first input ":funcs" ":funcs ") nm src) "bytes" nil]
+         ["wind-one-region" "a lowering that gives an iterator-guard its one region (the pilot's, the review's M5)"
+          #(jw (faulty :wind-one wind)) "shape" "dc.wind"]
+         ["wind-before" "a lowering that puts an operation in an iterator-guard's before region" #(jw (faulty :wind-before wind)) "lift" "an empty before"]
+         ["unmarked-raise" "place.cell-set's :unwind dropped from its definition (the marks of 185e5e5a0, the review's M6)"
+          #(first (map (partial str "marks: ") (raising-problems tbl (assoc-in ds ["place.cell-set" :control] #{})))) "marks" "set-captured"]
+         ["speculatable-raise" "private-in lowered to obj.is again (speculatable)"
+          (fn [] (some (fn [m] (when (str/starts-with? m "js.private-in ") (str "marks: " m))) (raising-problems tbl (assoc ds "obj.send" (ds "obj.is")))))
+          "marks" "js.private-in may throw, its core operation obj.send: speculatable"]
+         ["listed-module" "js_sample listed as a module" #(goal-problem "module" (hdr (by "js_sample")) src) "goal" "listed module"]
+         ["listed-strict" "js_sample listed strict" #(goal-problem "strict" (hdr (by "js_sample")) src) "goal" "listed strict"]
+         ["sloppy-strict" "a sloppy-listed unit strict with no directive (js_sample's source under js_sample_strict's header)"
+          #(goal-problem "sloppy" (hdr (by "js_sample_strict")) src) "goal" "no \"use strict\" directive"]
+         ["no-escape" "js_sample's unit with a lone surrogate written with no escape (UTF-8 writes ?)"
+          #(binding [*fault* :no-escape] (file-problem lt nil)) "file" "another unit"]
+         ["module-script" "js_sample_module listed sloppy" #(goal-problem "sloppy" (hdr (by "js_sample_module")) (:src (by "js_sample_module"))) "goal" "listed sloppy"]]]
+    (vec (concat
+           (mapcat :rows rows)
+           [[:sample "the table" (empty? tp) (str (count table) " entries for " (count tbl) " ops of the dialect; " (or (first tp) "one to one (js.func and js.try apart)"))]
+            [:sample "the raising ops' marks" (empty? rp)
+             (str (count (filter #(contains? (:trait-set (get tbl (symbol (str "js." %)))) :throws) (keys table)))
+                  " js operations that may throw, each to a core operation marked :unwind or raising by attribute"
+                  (when (seq rp) (str ": " (count rp) " not: " (str/join "; " rp))))]
+            [:sample "ids' order" (let [u (k/read-unit t) [fs nid] (k/assign-ids (k/strip-ids (:forms u)) 1)] (and (= (vec fs) (:forms u)) (= nid (:next-id (:header u)))))
+             "k/assign-ids over the forms stripped gives the same ids"]
+            [:sample "the winds" (and (pos? (get winds-seen :iterator-guard 0)) (pos? (get winds-seen :dispose-scope 0)))
+             (str "js_sample_wind's dc.wind operations by :js: " (pr-str (into (sorted-map) winds-seen)))]
+            [:sample "the directive" (nil? (goal-problem "sloppy" (hdr (by "js_sample_strict")) (:src (by "js_sample_strict"))))
+             "js_sample_strict listed sloppy, strict by its directive: accepted"]
+            [:sample "lone surrogates" (and (not= lt t) (nil? (file-problem lt nil)) (str/includes? (escape-lone lt) "\\uD800a\\uDFFF"))
+             (str "js_sample's first string given a lone \\uD800, a lone \\uDFFF and a pair: the kept file reads back to the unit; "
+                  (or (file-problem lt nil) "carried"))]
+            [:sample "operations used" (every? ds used) (str (count used) " operations of the core's tables: " (str/join " " (sort used)))]]
+           (for [[nn doc f w phrase] controls] (control-row nn doc f w phrase))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the batch
+
+(defn- batch-units
+  "jsi lower --batch's output, read a unit at a time: a lazy seq of [ID TEXT]"
+  [^String path]
+  (let [r (java.io.BufferedReader. (java.io.InputStreamReader. (java.io.FileInputStream. path) java.nio.charset.StandardCharsets/UTF_8))
+        mark ";; unit "]
+    (letfn [(step [id ^StringBuilder sb]
+              (lazy-seq
+                (let [l (.readLine r)]
+                  (cond
+                    (nil? l) (do (.close r) (when id [[id (str sb)]]))
+                    (str/starts-with? l mark) (let [nid (subs l (count mark))]
+                                                (if id (cons [id (str sb)] (step nid (StringBuilder.))) (step nid (StringBuilder.))))
+                    :else (do (.append sb l) (.append sb "\n") (step id sb))))))]
+      (step nil (StringBuilder.)))))
+
+(defn judge-batch
+  "LIST's units (ID GOAL SOURCE) whose prints PRINTS holds judged, each at its GOAL with its source's key: rows in OUT, the
+  census in OUT.census; the counts on stdout, their line last (the driver's trailer: \"core.js: N units: ...\"). 1 when a
+  unit fails."
+  [root list prints out core-dir]
+  (let [tbl (jd/read-table (str root "/test/js/dialect.edn"))
+        ds (defs root)
+        units (into {} (for [l (str/split-lines (slurp-text list)) :when (seq l) :let [[id g p] (str/split l #"\t")]] [id [g p]]))
+        sb (StringBuilder.) tot (atom {}) cls (atom {}) cen (atom {}) t00 (System/nanoTime)]
+    (doseq [[id input] (batch-units prints)]
+      (let [t0 (System/nanoTime)
+            [goal p] (units id)
+            src (when p (try (slurp-bytes p) (catch Exception _ nil)))
+            [v c d st t] (cond (nil? goal) [:fail :unlisted "a print of a unit LIST does not hold" nil nil]
+                               (nil? src) [:fail :source (str "the source " p " not read") nil nil]
+                               :else (judge-ir tbl ds id input src goal))
+            ;; the kept file is judged too: the text the evaluator reads (queue 797d); without CORE-DIR, as it would be written
+            fp (when (and t (= v :pass)) (try (file-problem t (when core-dir (str core-dir "/" id ".core"))) (catch Throwable e (str "file: " (msg e)))))
+            [v c d] (if fp [:fail :core fp] [v c d])
+            ms (quot (- (System/nanoTime) t0) 1000000)]
+        (swap! tot update v (fnil inc 0))
+        (when (not= v :pass) (swap! cls update [v c] (fnil inc 0)))
+        (when st (swap! cen #(merge-with + % st)))
+        (when (= v :fail) (println (str "   FAIL " id ": " d)))
+        (when (and core-dir t (not= v :pass)) (spit-bytes (str core-dir "/" id ".core") (utf8 (escape-lone t))))
+        (.append sb (str id "\t" (name v) "\t" (name c) "\t" ms "\t" (str/replace (str d) #"[\t\n]" " ") "\n"))))
+    (spit-text out (str sb))
+    (spit-text (str out ".census") (apply str (for [[nn c] (sort-by (comp - val) @cen)] (str nn "\t" c "\t" (if (contains? ds nn) "defined" "new") "\n"))))
+    (doseq [[[v c] nn] (sort-by key @cls)] (println (str "   " (name v) " " (name c) ": " nn)))
+    (println (str "core.js: " (reduce + (vals @tot)) " units: " (:pass @tot 0) " equal, " (:fail @tot 0) " failed; "
+                  (reduce + (vals @cen)) " operations; " (quot (- (System/nanoTime) t00) 1000000) " ms"))
+    (if (pos? (long (:fail @tot 0))) 1 0)))
+
+(defn -main [& args]
+  (case (first args)
+    "sample" (let [rs (check-sample (second args)) bad (remove #(nth % 2) rs)]
+               (doseq [[kk nn ok d] rs] (println (str "   " (if ok "ok  " "FAIL") " " (name kk) " " nn ": " d)))
+               (println (str "core.js sample: " (count rs) " judged, " (count bad) " failed"))
+               (when (seq bad) (System/exit 1)))
+    "judge" (let [[_ root lst prints out core-dir] args]
+              (System/exit (judge-batch root lst prints out core-dir)))
+    "lower" (let [[_ ir id src] args
+                  tbl (jd/read-table "test/js/dialect.edn")
+                  forms (read-string (str "[" (slurp-text ir) "\n]"))]
+              (print (k/print-unit (lower-unit (first forms) (jd/verify-unit tbl forms) (or id ir) (when src (slurp-bytes src)))))
+              (flush))
+    "lift" (let [tbl (jd/read-table "test/js/dialect.edn")
+                 [h ops] (lift-unit (k/read-unit (slurp-text (second args))))]
+             (print (jd/print-unit tbl h ops)) (flush))
+    (do (println "arbace.kernel.js: sample ROOT | judge ROOT LIST PRINTS OUT [CORE-DIR] | lower IR [ID [SOURCE]] | lift CORE")
+        (System/exit 2))))

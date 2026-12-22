@@ -1,0 +1,782 @@
+;; coremanaged: a unit loaded (doc/core/SPEC.md §19.8). Every operation becomes a step of its block (opc), a region a block
+;; (blk), a region that runs as a procedure (a closure's clause, a wind's three, a thunk's, a unit's form) a function (fnc)
+;; whose frame holds every value its operations define: its entry block's arguments first, then each result and each block
+;; argument of its inline regions (scf's, a prompt's, a capture's, an abort's), one slot each. A value is used through its
+;; frame's depth and slot (ref): the functions between the use and the definition, each one frame. A region inline in the
+;; same function (scf.if, scf.seq, scf.scope, scf.elvis) yields into its operation's result and its block's step continues; a
+;; region that runs on the machine (a function's, a prompt's, a capture's, an abort's) returns its value to the frame below.
+;; Two facts are computed per result: single (its value lands where one value is due, si's single-value contexts) and tail
+;; (its value is the function's or the region's return: a call there pushes no frame).
+(in-ns 'go.arbace.coremanaged)
+
+(go/file "load.go"
+  :imports [[fmt "fmt"] [strings "strings"] [scm "arbace/scm"]])
+
+(go/const [^{:tag uint8} kConst iota] [kLit] [kPl] [kMissing] [kUndef] [kGlobalGet] [kGlobalSet] [kCell] [kCellGet] [kCellSet]
+  [kClosure] [kIf] [kElvis] [kSeq] [kScope] [kYield] [kReturn] [kCall]
+  [kPrompt] [kCapture] [kAbort] [kResume] [kWind] [kThunk] [kForce] [kValue]
+  [kNew] [kGet] [kSet] [kField] [kArrayNew] [kArrayGet] [kArraySet] [kArrayLen] [kIs] [kEq] [kPrim])
+
+(go/type ref "ref is a value's place: d frames up, slot i; x, when not nil, the operand's fused steps instead (expr.ae), d then
+-1.\n"
+  (struct ^int d ^int i ^expr x))
+
+(go/type opc "opc is an operation as a step: its kind, result slot (-1: none), operands, the result's two facts, its integer and
+string attributes (n, n2, s), its payload (x: a value, a lambda, an object's mutable fields), its regions and functions, its
+place (b, i) and its unit; a call's last plain primitive and its fast path (fp, fop: si's PrimApp1 and PrimApp2's; a kPrim's
+primitive, known when the unit loads); lv, the frame reads of its fused operands (their slots shared as the others); ex, its
+operands as the step evaluates them (a slot's read, an outer frame's, a fused tree); pe, a kPrim's application of them.\n"
+  (struct ^uint8 kind ^string name ^int res ^string rname ^{:tag (slice ref)} args ^{:tag (slice string)} anames
+          ^bool single ^bool tail ^int n ^int n2 ^string s ^string s2 ^any x ^{:tag (* scm/Loc)} loc
+          ^{:tag (* scm/Prim)} fp ^uint8 fop
+          ^{:tag (slice (* blk))} regs ^{:tag (slice (* fnc))} fns ^{:tag (* blk)} b ^int i ^{:tag (* SUnit)} u
+          ^{:tag (slice (* ref))} lv ^{:tag (slice expr)} ex ^expr pe))
+
+(go/type blk "blk is a region's block: its steps, its block arguments' slots, and where its yield goes (parent nil: to the
+machine; else the result of the parent's step pidx, its region ridx), and its function.\n"
+  (struct ^{:tag (slice opc)} ops ^{:tag (slice int)} args ^{:tag (* blk)} parent ^int pidx ^int ridx ^{:tag (* fnc)} fn))
+
+(go/type fnc "fnc is a region run as a procedure: the function around it, its frame's size, its parameters, its entry block and,
+for a region with no parameters (a wind's, a thunk's), its lambda; self: its frame is taken over by its own tail call (the
+one clause of a closure of 1 to 4 parameters whose body leaves no reference to its frame, si's frameSafe and markSelf).\n"
+  (struct ^{:tag (* fnc)} up ^int size ^int nparams ^{:tag (* blk)} entry ^{:tag (* scm/Lambda)} lam ^bool self))
+
+(go/type SUnit "SUnit is a unit.scheme operation: a dumped unit (a library's invoke code or the program), its constants, the
+dumper's :info, :late and :refused, its forms and its visit code as functions, and the steps whose locations the unit's setup
+finds.\n"
+  (struct ^string Kind ^string Name ^{:tag (slice any)} K ^string Late ^int Info ^string Refused
+          ^{:tag (slice (* fnc))} Forms ^{:tag (slice (* fnc))} Visit ^{:tag (slice (* opc))} locs))
+
+(go/type Unit "Unit is a loaded unit: its dumped units in order, the program's settings, whether psyntax runs beside it (a late
+constant or a psyntax location, as si's AOT decides), its count of operations, and the tags of the one-shot route (CoroTags:
+those every capture of the unit takes :one, §19.3).\n"
+  (struct ^{:tag (slice (* SUnit))} Units ^bool R7RS ^bool ExpSign ^bool NeedsPsyntax ^int Ops ^{:tag (map string bool)} CoroTags))
+
+(go/type defsite (struct ^{:tag (* fnc)} fn ^int slot ^{:tag (* blk)} b ^int i))
+(go/type usesite (struct ^{:tag (* blk)} b ^int i))
+
+(go/type loader (struct ^{:tag (map string defsite)} defs ^{:tag (map string (slice usesite))} uses ^{:tag (* SUnit)} u
+                        ^{:tag (* Unit)} unit ^{:tag (slice (* blk))} blocks ^{:tag (map string int)} shots
+                        ^{:tag (slice (* fnc))} fns ^{:tag (slice (* opc))} gx))
+
+(go/type form "form is an operation's text: results, name, operands, regions, attributes.\n"
+  (struct ^{:tag (slice string)} res ^string name ^{:tag (slice string)} args ^{:tag (slice any)} regions ^Map attrs))
+
+(go/type refusal "refusal is a unit the evaluator refuses: the message.\n" (struct ^string msg))
+
+(go/func fail "fail refuses the unit." [^string format & ^{:tag (slice any)} a]
+  (panic (addr (lit refusal :msg (fmt/Sprintf format (spread a))))))
+
+(go/func names ^{:tag (slice string)} [^any x ^string what]
+  (let [(values v ok) (assert Vec x)
+        ^{:tag (slice string)} out nil]
+    (when (not ok)
+      (fail "%s: not a vector" what))
+    (range [_ e v]
+      (let [(values s ok2) (assert Sym e)]
+        (when (not ok2)
+          (fail "%s: %v is no value's name" what e))
+        (set! out (append out (conv string s)))))
+    out))
+
+(go/func parseOp ^form [^any x]
+  (let [(values l ok) (assert List x)]
+    (when (or (not ok) (< (len l) 4) (!= (aget l 0) (conv any (conv Sym "op"))))
+      (fail "not an operation: %v" x))
+    (let [(values nm ok2) (assert Sym (aget l 2))]
+      (when (not ok2)
+        (fail "an operation's name is no symbol: %v" (aget l 2)))
+      (let [f (lit form :res (names (aget l 1) "results") :name (conv string nm) :args (names (aget l 3) "operands"))]
+        (for [i 4] (< (+ i 1) (len l)) (set! i + 2)
+          (switch (aget l i)
+            (case [(conv any (conv Kw "regions"))]
+              (let [(values rs ok3) (assert Vec (aget l (+ i 1)))]
+                (when (not ok3)
+                  (fail "%s: :regions is no vector" (.-name f)))
+                (set! (.-regions f) rs)))
+            (case [(conv any (conv Kw "attrs"))]
+              (let [(values m ok3) (assert Map (aget l (+ i 1)))]
+                (when (not ok3)
+                  (fail "%s: :attrs is no map" (.-name f)))
+                (set! (.-attrs f) m)))))
+        f))))
+
+(go/func attr "attr is the attribute k of m, nil when absent.\n" ^any [^Map m ^string k]
+  (range [i x (.-K m)]
+    (when (== x (conv any (conv Kw k)))
+      (return (aget (.-V m) i))))
+  nil)
+
+(go/func attrInt ^int [^Map m ^string k ^int dflt]
+  (let [v (attr m k)]
+    (when (== v nil)
+      (return dflt))
+    (let [(values n ok) (assert int64 v)]
+      (when (not ok)
+        (fail "attribute :%s is no integer: %v" k v))
+      (conv int n))))
+
+(go/func attrStr ^string [^Map m ^string k]
+  (let [v (attr m k)]
+    (type-switch [s v]
+      (case [string] (return s))
+      (case [Kw] (return (conv string s)))
+      (case [Sym] (return (conv string s))))
+    ""))
+
+(go/func attrTrue ^bool [^Map m ^string k] (== (attr m k) (conv any true)))
+
+(go/func Load
+  "Load reads and loads unit text s; a unit the evaluator does not take is refused (the error).\n"
+  [^string s] :results [^{:tag (* Unit)} u ^error err]
+  (defer ((fn []
+            (when [r (recover)] (!= r nil)
+              (type-switch [x r]
+                (case [(* refusal)] (set! u nil) (set! err (fmt/Errorf "%s" (.-msg x))))
+                (case [(* scm/Raise)] (set! u nil) (set! err (fmt/Errorf "a constant does not read: %s" (scm/ConditionMessage (.-Obj x)))))
+                (default (panic r)))))))
+  (let [(values forms rerr) (Read s)]
+    (when (!= rerr nil)
+      (return nil rerr))
+    (let [l (addr (lit loader :defs (make (map string defsite)) :uses (make (map string (slice usesite))) :unit (addr (lit Unit))
+                       :shots (make (map string int))))]
+      (range [_ x forms]
+        (let [(values lx ok) (assert List x)]
+          (when (and ok (> (len lx) 0) (== (aget lx 0) (conv any (conv Sym "op"))))
+            (let [o (parseOp x)]
+              (switch (.-name o)
+                (case ["unit.scheme-dump"]
+                  (set! (.-R7RS (.-unit l)) (attrTrue (.-attrs o) "r7rs"))
+                  (set! (.-ExpSign (.-unit l)) (attrTrue (.-attrs o) "exp-sign")))
+                (case ["unit.scheme"]
+                  (set! (.-Units (.-unit l)) (append (.-Units (.-unit l)) (.unitOf l o))))
+                (default (fail "a unit's top level holds unit.scheme and unit.scheme-dump, not %s" (.-name o))))))))
+      (when (== (len (.-Units (.-unit l))) 0)
+        (fail "no unit.scheme"))
+      (.analyse l)
+      (.frameSafe l)
+      (.fuse l)
+      (.allocate l)
+      (.operands l)
+      (set! (.-CoroTags (.-unit l)) (make (map string bool)))
+      (range [t sh (.-shots l)]
+        (when (== sh 1)
+          (aset (.-CoroTags (.-unit l)) t true)))
+      (return (.-unit l) nil))))
+
+(go/method unitOf ^{:tag (* SUnit)} [^{:tag (* loader)} l ^form o]
+  (let [a (.-attrs o)
+        su (addr (lit SUnit :Kind (attrStr a "kind") :Name (attrStr a "name") :Info (attrInt a "info" -1)
+                      :Late (attrStr a "late") :Refused (attrStr a "refused")))
+        ^{:tag (slice string)} consts nil]
+    (when [(values cv ok) (assert Vec (attr a "consts"))] ok
+      (range [_ c cv]
+        (let [(values cs ok2) (assert string c)]
+          (when (not ok2)
+            (fail "unit.scheme: a constant is no string: %v" c))
+          (set! consts (append consts cs)))))
+    (when (> (len consts) 0)
+      (set! (.-K su) (scm/ReadAOT (strings/Join consts "\n")))
+      (when (!= (len (.-K su)) (len consts))
+        (fail "unit.scheme %q: %d constants read back as %d" (.-Name su) (len consts) (len (.-K su)))))
+    (when (!= (.-Late su) "")
+      (set! (.-NeedsPsyntax (.-unit l)) true))
+    (let [nf (attrInt a "forms" (len (.-regions o)))]
+      (when (or (< nf 0) (> nf (len (.-regions o))))
+        (fail "unit.scheme %q: :forms %d of %d regions" (.-Name su) nf (len (.-regions o))))
+      (set! (.-u l) su)
+      (range [i r (.-regions o)]
+        (let [f (.fn l r nil)]
+          (if (< i nf)
+            (set! (.-Forms su) (append (.-Forms su) f))
+            (set! (.-Visit su) (append (.-Visit su) f))))))
+    su))
+
+(go/method fn "fn loads region r as a function inside up: its frame, its entry block, and a lambda of no parameters.\n"
+  ^{:tag (* fnc)} [^{:tag (* loader)} l ^any r ^{:tag (* fnc)} up]
+  (let [f (addr (lit fnc :up up))]
+    (set! (.-fns l) (append (.-fns l) f))
+    (set! (.-entry f) (.region l r f nil 0 0 true))
+    (set! (.-lam f) (addr (lit scm/Lambda :Clauses (lit (slice (* scm/Clause)) (addr (lit scm/Clause :Req (.-nparams f) :Body (addr (lit clauseNode :fn f))))))))
+    f))
+
+(go/method region "region loads region r's one block into function f: its arguments' slots (f's parameters when entry), its
+steps; parent the block its yield returns into (nil: the machine).\n"
+  ^{:tag (* blk)} [^{:tag (* loader)} l ^any r ^{:tag (* fnc)} f ^{:tag (* blk)} parent ^int pidx ^int ridx ^bool entry]
+  (let [(values rl ok) (assert List r)]
+    (when (or (not ok) (!= (len rl) 2) (!= (aget rl 0) (conv any (conv Sym "region"))))
+      (fail "a region of one block expected: %v" r))
+    (let [(values bl ok2) (assert List (aget rl 1))]
+      (when (or (not ok2) (< (len bl) 3) (!= (aget bl 0) (conv any (conv Sym "block"))))
+        (fail "a block expected: %v" (aget rl 1)))
+      (let [b (addr (lit blk :parent parent :pidx pidx :ridx ridx :fn f))
+            (values as ok3) (assert Vec (aget bl 2))]
+        (when (not ok3)
+          (fail "a block's arguments are no vector"))
+        (set! (.-blocks l) (append (.-blocks l) b))
+        (range [_ x as]
+          (let [(values av ok4) (assert Vec x)]
+            (when (or (not ok4) (== (len av) 0))
+              (fail "a block argument is [NAME TYPE]: %v" x))
+            (let [(values nm ok5) (assert Sym (aget av 0))]
+              (when (not ok5)
+                (fail "a block argument's name is no symbol: %v" x))
+              (let [slot (.-size f)]
+                (inc! (.-size f))
+                (aset (.-defs l) (conv string nm) (lit defsite :fn f :slot slot :i -1))
+                (set! (.-args b) (append (.-args b) slot))))))
+        (when entry
+          (set! (.-nparams f) (len as)))
+        (for [j 3] (< j (len bl)) (inc! j)
+          (when [(values _ isKw) (assert Kw (aget bl j))] isKw
+            (inc! j)
+            (continue))
+          (.op l (parseOp (aget bl j)) f b))
+        (range [i _ (.-ops b)]
+          (let [c (addr (aget (.-ops b) i))]
+            (set! (.-b c) b)
+            (set! (.-i c) i)
+            (when (or (== (.-kind c) kGlobalGet) (== (.-kind c) kGlobalSet) (== (.-kind c) kPl))
+              (set! (.-locs (.-u l)) (append (.-locs (.-u l)) c)))))
+        b))))
+
+(go/method ref ^ref [^{:tag (* loader)} l ^string name ^{:tag (* fnc)} f]
+  (let [(values ds ok) (aget (.-defs l) name)]
+    (when (not ok)
+      (fail "%s is used before its definition" name))
+    (let [d 0 g f]
+      (while (!= g (.-fn ds))
+        (set! g (.-up g))
+        (inc! d)
+        (when (== g nil)
+          (fail "%s is used out of its scope" name)))
+      (lit ref :d d :i (.-slot ds)))))
+
+(go/func primValue "primValue is si's primitive value named name; ok false when si has none.\n" [^string name] :results [^any v ^bool ok]
+  (defer ((fn []
+            (when [r (recover)] (!= r nil)
+              (set! v nil)
+              (set! ok false)))))
+  (return (scm/PrimValue name) true))
+
+(go/method op "op loads operation o of function f as the next step of block b.\n" [^{:tag (* loader)} l ^form o ^{:tag (* fnc)} f ^{:tag (* blk)} b]
+  (let [c (lit opc :name (.-name o) :res -1 :n -1 :n2 -1 :u (.-u l))
+        idx (len (.-ops b))
+        a (.-attrs o)
+        rs (.-regions o)
+        nregs (fn [^int n]
+                (when (!= (len rs) n)
+                  (fail "%s: %d regions, not %d" (.-name o) (len rs) n)))
+        nargs (fn [^int n]
+                (when (!= (len (.-args o)) n)
+                  (fail "%s: %d operands, not %d" (.-name o) (len (.-args o)) n)))]
+    (inc! (.-Ops (.-unit l)))
+    (range [_ nm (.-args o)]
+      (set! (.-args c) (append (.-args c) (.ref l nm f)))
+      (set! (.-anames c) (append (.-anames c) nm))
+      (aset (.-uses l) nm (append (aget (.-uses l) nm) (lit usesite :b b :i idx))))
+    (when (> (len (.-res o)) 1)
+      (fail "%s: %d results" (.-name o) (len (.-res o))))
+    (switch (.-name o)
+      (case ["core.const"]
+        (nargs 0)
+        (let [k (attrInt a "k" -1)]
+          (if (>= k 0)
+            (do
+              (when (>= k (len (.-K (.-u l))))
+                (fail "core.const :k %d: the unit has %d constants" k (len (.-K (.-u l)))))
+              (set! (.-kind c) kConst)
+              (set! (.-n c) k))
+            (let [ds (scm/ReadAOT (attrStr a "datum"))]
+              (when (!= (len ds) 1)
+                (fail "core.const: :datum %q is not one datum" (attrStr a "datum")))
+              (set! (.-kind c) kLit)
+              (set! (.-x c) (aget ds 0))))))
+      (case ["core.fn-ref"]
+        (nargs 0)
+        (let [(values pv ok) (assert Vec (attr a "prim"))]
+          (when (or (not ok) (< (len pv) 2))
+            (fail "core.fn-ref: :prim [HEAD NAME ...] expected"))
+          (let [(values hd _) (assert string (aget pv 0))
+                (values nm _) (assert string (aget pv 1))]
+            (set! (.-s c) nm)
+            (switch hd
+              (case ["pp" "pc"]
+                (let [p (scm/LookupPrim nm)]
+                  (when (== p nil)
+                    (fail "core.fn-ref: si has no primitive %s" nm))
+                  (set! (.-kind c) kLit)
+                  (set! (.-x c) p)))
+              (case ["pv"]
+                (let [(values v ok2) (primValue nm)]
+                  (when (not ok2)
+                    (fail "core.fn-ref: si has no primitive value %s" nm))
+                  (set! (.-kind c) kLit)
+                  (set! (.-x c) v)))
+              (case ["pm"] (set! (.-kind c) kMissing))
+              (case ["pl"]
+                (set! (.-kind c) kPl)
+                (set! (.-NeedsPsyntax (.-unit l)) true))
+              (default (fail "core.fn-ref: no primitive head %s" hd))))))
+      (case ["core.undef"] (nargs 0) (set! (.-kind c) kUndef))
+      (case ["unit.global-get" "unit.global-set"]
+        (if (== (.-name o) "unit.global-get")
+          (do (nargs 0) (set! (.-kind c) kGlobalGet))
+          (do (nargs 1) (set! (.-kind c) kGlobalSet)))
+        (set! (.-s c) (attrStr a "name"))
+        (set! (.-s2 c) (attrStr a "uid"))
+        (when (== (.-s c) "")
+          (fail "%s: no :name" (.-name o))))
+      (case ["place.cell"]
+        (set! (.-kind c) kCell)
+        (when (attrTrue a "unassigned")
+          (nargs 0)
+          (set! (.-n c) 1))
+        (when (not (attrTrue a "unassigned"))
+          (nargs 1)))
+      (case ["place.cell-get"] (nargs 1) (set! (.-kind c) kCellGet) (set! (.-n c) (attrInt a "checked" -1)))
+      (case ["place.cell-set"] (nargs 2) (set! (.-kind c) kCellSet))
+      (case ["obj.closure"]
+        (nargs 0)
+        (set! (.-kind c) kClosure)
+        (let [(values cv ok) (assert Vec (attr a "clauses"))
+              lam (addr (lit scm/Lambda))]
+          (when (or (not ok) (!= (len cv) (len rs)) (== (len rs) 0))
+            (fail "obj.closure: :clauses [[REQUIRED REST?] ...], one a region"))
+          (range [i r rs]
+            (let [(values cl ok2) (assert Vec (aget cv i))]
+              (when (or (not ok2) (!= (len cl) 2))
+                (fail "obj.closure: a clause is [REQUIRED REST?]"))
+              (let [(values req _) (assert int64 (aget cl 0))
+                    rest (== (aget cl 1) (conv any true))
+                    cf (.fn l r f)
+                    want (conv int req)]
+                (when rest
+                  (inc! want))
+                (when (!= (.-nparams cf) want)
+                  (fail "obj.closure: a clause of %d parameters has %d block arguments" want (.-nparams cf)))
+                (set! (.-Clauses lam) (append (.-Clauses lam) (addr (lit scm/Clause :Req (conv int req) :Rest rest :Body (addr (lit clauseNode :fn cf)))))))))
+          (when (and (== (len (.-Clauses lam)) 1) (not (.-Rest (aget (.-Clauses lam) 0))))
+            (let [cf (.-fn (assert (* clauseNode) (.-Body (aget (.-Clauses lam) 0))))]
+              (when (and (>= (.-nparams cf) 1) (<= (.-nparams cf) 4))
+                (set! (.-self cf) true))))
+          (set! (.-x c) lam)))
+      (case ["scf.if"]
+        (nargs 1) (nregs 2)
+        (set! (.-kind c) kIf)
+        (set! (.-regs c) (lit (slice (* blk)) (.region l (aget rs 0) f b idx 0 false) (.region l (aget rs 1) f b idx 1 false))))
+      (case ["scf.elvis"]
+        (nargs 1) (nregs 1)
+        (set! (.-kind c) kElvis)
+        (set! (.-regs c) (lit (slice (* blk)) (.region l (aget rs 0) f b idx 0 false))))
+      (case ["scf.seq" "scf.scope"]
+        (nargs 0)
+        (when (== (len rs) 0)
+          (fail "%s: no region" (.-name o)))
+        (when (and (== (.-name o) "scf.scope") (!= (len rs) 1))
+          (fail "scf.scope: %d regions" (len rs)))
+        (set! (.-kind c) kSeq)
+        (when (== (.-name o) "scf.scope")
+          (set! (.-kind c) kScope))
+        (range [i r rs]
+          (set! (.-regs c) (append (.-regs c) (.region l r f b idx i false)))))
+      (case ["scf.yield"] (nargs 1) (set! (.-kind c) kYield))
+      (case ["core.return"] (nargs 1) (set! (.-kind c) kReturn))
+      (case ["core.call-indirect"]
+        (when (== (len (.-args o)) 0)
+          (fail "core.call-indirect: no callee"))
+        (set! (.-kind c) kCall)
+        ;; a callee that is a plain primitive's fn-ref, its arity right: a kPrim, which pushes no frame (as callPrim's path),
+        ;; its primitive known (the fn-ref's step then has no use)
+        (let [cn (aget (.-args o) 0)
+              ds (aget (.-defs l) cn)]
+          (when (>= (.-i ds) 0)
+            (let [dc (addr (aget (.-ops (.-b ds)) (.-i ds)))
+                  (values p ok) (assert (* scm/Prim) (.-x dc))]
+              (when (and ok (== (.-kind dc) kLit) (== (.-Ctl p) nil) (primArity p (- (len (.-args o)) 1)))
+                (set! (.-kind c) kPrim)
+                (set! (.-fp c) p)
+                (set! (.-fop c) (scm/PrimOp p))
+                (set! (.-args c) (subslice (.-args c) 1))
+                (set! (.-anames c) (subslice (.-anames c) 1))
+                (let [us (aget (.-uses l) cn)]
+                  (aset (.-uses l) cn (subslice us 0 (- (len us) 1)))))))))
+      (case ["dc.prompt" "dc.abort"]
+        (nargs 0) (nregs 1)
+        (set! (.-kind c) kPrompt)
+        (when (== (.-name o) "dc.abort")
+          (set! (.-kind c) kAbort))
+        (set! (.-s c) (attrStr a "tag"))
+        (when (== (.-s c) "")
+          (fail "%s: no :tag" (.-name o)))
+        (set! (.-regs c) (lit (slice (* blk)) (.region l (aget rs 0) f nil 0 0 false))))
+      (case ["dc.capture"]
+        (nargs 0) (nregs 1)
+        (set! (.-kind c) kCapture)
+        (set! (.-s c) (attrStr a "tag"))
+        (switch (attrStr a "shots")
+          (case ["one"] (set! (.-n c) 1))
+          (case ["multi"] (set! (.-n c) 0))
+          (default (fail "dc.capture: :shots :one or :multi")))
+        (when (== (.-s c) "")
+          (fail "dc.capture: no :tag"))
+        ;; the tag's shots: 1 every capture :one, 2 or 3 some :multi
+        (if (== (.-n c) 1)
+          (aset (.-shots l) (.-s c) (bit-or (aget (.-shots l) (.-s c)) 1))
+          (aset (.-shots l) (.-s c) (bit-or (aget (.-shots l) (.-s c)) 2)))
+        (let [rb (.region l (aget rs 0) f nil 0 0 false)]
+          (when (!= (len (.-args rb)) 1)
+            (fail "dc.capture: its region's block takes one argument, the continuation"))
+          (set! (.-n2 c) (aget (.-args rb) 0))
+          (set! (.-regs c) (lit (slice (* blk)) rb))))
+      (case ["dc.resume"]
+        (when (== (len (.-args o)) 0)
+          (fail "dc.resume: no continuation"))
+        (set! (.-kind c) kResume)
+        (when (attrTrue a "spread")
+          (set! (.-n c) 1)))
+      (case ["dc.wind"]
+        (nargs 0) (nregs 3)
+        (set! (.-kind c) kWind)
+        (range [_ r rs]
+          (set! (.-fns c) (append (.-fns c) (.fn l r f)))))
+      (case ["lazy.thunk"]
+        (nargs 0) (nregs 1)
+        (set! (.-kind c) kThunk)
+        (set! (.-fns c) (lit (slice (* fnc)) (.fn l (aget rs 0) f))))
+      (case ["lazy.force"]
+        (nargs 1)
+        (set! (.-kind c) kForce)
+        (when (== (attrStr a "non-thunk") "trap")
+          (set! (.-n c) 1)))
+      (case ["lazy.value"] (nargs 1) (set! (.-kind c) kValue))
+      (case ["obj.new"]
+        (set! (.-kind c) kNew)
+        (set! (.-s c) (attrStr a "class"))
+        (let [mut (make (slice bool) (len (.-args o)))]
+          (when [(values mv ok) (assert Vec (attr a "mutable"))] ok
+            (range [_ x mv]
+              (let [(values i ok2) (assert int64 x)]
+                (when (or (not ok2) (< i 0) (>= (conv int i) (len mut)))
+                  (fail "obj.new: :mutable names no field: %v" x))
+                (aset mut i true))))
+          (set! (.-x c) mut)))
+      (case ["obj.get" "obj.field"]
+        (nargs 1)
+        (set! (.-kind c) kGet)
+        (when (== (.-name o) "obj.field")
+          (set! (.-kind c) kField))
+        (set! (.-n c) (attrInt a "field" -1)))
+      (case ["obj.set"] (nargs 2) (set! (.-kind c) kSet) (set! (.-n c) (attrInt a "field" -1)))
+      (case ["obj.array-new"]
+        (set! (.-kind c) kArrayNew)
+        (when (attrTrue a "fill")
+          (nargs 2)
+          (set! (.-n c) 1)))
+      (case ["obj.array-get"] (nargs 2) (set! (.-kind c) kArrayGet))
+      (case ["obj.array-set"] (nargs 3) (set! (.-kind c) kArraySet))
+      (case ["obj.array-len"] (nargs 1) (set! (.-kind c) kArrayLen))
+      (case ["obj.is"] (nargs 1) (set! (.-kind c) kIs) (set! (.-s c) (attrStr a "class")))
+      (case ["obj.eq"] (nargs 2) (set! (.-kind c) kEq))
+      (default (fail "the evaluator has no step for %s" (.-name o))))
+    (when (and (== (len (.-res o)) 0) (!= (.-kind c) kYield) (!= (.-kind c) kReturn) (!= (.-kind c) kAbort))
+      (fail "%s: no result" (.-name o)))
+    (when (== (len (.-res o)) 1)
+      (let [slot (.-size f)]
+        (inc! (.-size f))
+        (set! (.-res c) slot)
+        (set! (.-rname c) (aget (.-res o) 0))
+        (aset (.-defs l) (aget (.-res o) 0) (lit defsite :fn f :slot slot :b b :i idx))))
+    (set! (.-ops b) (append (.-ops b) c))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; steps fused into their operands (expr.ae; §19.8): a step without control effects whose one use is an operand of the step
+;; right after it (its own operands fused first) becomes that operand's tree. The operands are taken from the last back: an
+;; operand whose step is the block's last kept step is fused and that step dropped, so the steps the operands' trees hold
+;; ran, before, in the order the trees now evaluate them, and an operand that is a frame read is passed over (a read has no
+;; effect). A constant no step uses is dropped. The operand kinds of the control dialect (a resume's, a force's, a capture's)
+;; take no trees: an abort's region resumed at once is told by its first step.
+
+(go/func primArity "primArity is whether plain primitive p takes n operands by a function it has (callPrim's paths).\n"
+  ^bool [^{:tag (* scm/Prim)} p ^int n]
+  (when (or (< n (.-Min p)) (and (>= (.-Max p) 0) (> n (.-Max p))))
+    (return false))
+  (or (and (== n 1) (!= (.-F1 p) nil)) (and (== n 2) (!= (.-F2 p) nil)) (and (== n 3) (!= (.-F3 p) nil)) (!= (.-Fn p) nil)))
+
+(go/func consumer "consumer is whether step c's operands may be fused steps.\n" ^bool [^{:tag (* opc)} c]
+  (switch (.-kind c)
+    (case [kPrim kCall kIf kElvis kYield kReturn kCellSet kCellGet kGlobalSet kCell kEq] (return true)))
+  false)
+
+(go/func fusable "fusable is whether step c may be an operand's tree: no control effect, one value.\n" ^bool [^{:tag (* opc)} c]
+  (switch (.-kind c)
+    (case [kConst kLit kUndef kGlobalGet kPl kCellGet kEq kPrim kClosure] (return (>= (.-res c) 0))))
+  false)
+
+(go/method frameSafe "frameSafe keeps self on a function only when its body leaves no reference to its frame: no closure, wind,
+thunk, prompt, capture, abort, resume or force, no call but in tail position (a kPrim pushes no frame).\n" [^{:tag (* loader)} l]
+  (range [_ f (.-fns l)]
+    (when (.-self f)
+      (range [_ c (.opsOf l f)]
+        (switch (.-kind c)
+          (case [kClosure kThunk kWind kPrompt kCapture kAbort kResume kForce] (set! (.-self f) false))
+          (case [kCall] (when (not (.-tail c)) (set! (.-self f) false))))))))
+
+(go/method fuse "fuse fuses steps into their operands in every block, then renumbers the steps and finds the unit's locations
+again.\n" [^{:tag (* loader)} l]
+  (range [_ b (.-blocks l)]
+    (let [^{:tag (slice opc)} kept nil]
+      (range [i _ (.-ops b)]
+        (let [c (aget (.-ops b) i)]
+          (when (and (or (== (.-kind c) kConst) (== (.-kind c) kLit) (== (.-kind c) kUndef)) (>= (.-res c) 0)
+                     (== (len (aget (.-uses l) (.-rname c))) 0))
+            (continue))
+          (when (consumer (addr c))
+            (for [j (- (len (.-args c)) 1)] (>= j 0) (dec! j)
+              (let [r (aget (.-args c) j)
+                    n (len kept)]
+                (when (or (!= (.-d r) 0) (!= (.-x r) nil) (== n 0))
+                  (continue))
+                (let [last (aget kept (- n 1))]
+                  (when (or (!= (.-res last) (.-i r)) (not (fusable (addr last)))
+                            (!= (len (aget (.-uses l) (.-rname last))) 1) (!= (.-rname last) (aget (.-anames c) j)))
+                    (continue))
+                  (let [lv (.-lv c)
+                        x (.exprOf l (addr last) (addr lv))]
+                    (set! (.-lv c) lv)
+                    (set! (.-x (addr (aget (.-args c) j))) x)
+                    (set! (.-d (addr (aget (.-args c) j))) -1)
+                    (set! kept (subslice kept 0 (- n 1))))))))
+          (set! kept (append kept c))))
+      (set! (.-ops b) kept)
+      (range [i _ (.-ops b)]
+        (let [c (addr (aget (.-ops b) i))]
+          (set! (.-b c) b)
+          (set! (.-i c) i)
+          (range [_ rb (.-regs c)]
+            (set! (.-pidx rb) i))))))
+  ;; the units' locations: their kept steps' and their fused reads'
+  (range [_ su (.-Units (.-unit l))]
+    (set! (.-locs su) nil))
+  (range [_ b (.-blocks l)]
+    (range [i _ (.-ops b)]
+      (let [c (addr (aget (.-ops b) i))]
+        (when (or (== (.-kind c) kGlobalGet) (== (.-kind c) kGlobalSet) (== (.-kind c) kPl))
+          (set! (.-locs (.-u c)) (append (.-locs (.-u c)) c))))))
+  (range [_ c (.-gx l)]
+    (set! (.-locs (.-u c)) (append (.-locs (.-u c)) c))))
+
+(go/method analyse "analyse sets every result's single and tail.\n" [^{:tag (* loader)} l]
+  (range [_ b (.-blocks l)]
+    (range [i _ (.-ops b)]
+      (let [c (addr (aget (.-ops b) i))]
+        (when (>= (.-res c) 0)
+          (set! (.-single c) (.single l (.-rname c)))
+          (set! (.-tail c) (.tail l (.-rname c))))))))
+
+(go/method single "single is whether value name lands where one value is due: an operand of a step, or (through yields) the
+result of a step that does; not a function's or a machine region's return (the frame below decides), not a seq's earlier
+region (its value dropped).\n"
+  ^bool [^{:tag (* loader)} l ^string name]
+  (range [_ us (aget (.-uses l) name)]
+    (let [uo (addr (aget (.-ops (.-b us)) (.-i us)))]
+      (switch (.-kind uo)
+        (case [kReturn] (continue))
+        (case [kYield]
+          (when (== (.-parent (.-b us)) nil)
+            (continue))
+          (let [owner (addr (aget (.-ops (.-parent (.-b us))) (.-pidx (.-b us))))]
+            (when (and (== (.-kind owner) kSeq) (< (.-ridx (.-b us)) (- (len (.-regs owner)) 1)))
+              (continue))
+            (when (.single l (.-rname owner))
+              (return true))))
+        (default (return true)))))
+  false)
+
+(go/method tail "tail is whether value name is its function's or its machine region's return, through yields alone.\n"
+  ^bool [^{:tag (* loader)} l ^string name]
+  (let [us (aget (.-uses l) name)]
+    (when (!= (len us) 1)
+      (return false))
+    (let [u (aget us 0)
+          uo (addr (aget (.-ops (.-b u)) (.-i u)))]
+      (switch (.-kind uo)
+        (case [kReturn] (return true))
+        (case [kYield]
+          (when (== (.-parent (.-b u)) nil)
+            (return true))
+          (let [owner (addr (aget (.-ops (.-parent (.-b u))) (.-pidx (.-b u))))]
+            (when (and (== (.-kind owner) kSeq) (< (.-ridx (.-b u)) (- (len (.-regs owner)) 1)))
+              (return false))
+            (switch (.-kind owner)
+              (case [kIf kSeq kScope kElvis] (return (.tail l (.-rname owner)))))
+            (return false))))
+      false)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; slots shared (§19.8): a function's frame holds every value of its body, one slot each as loaded; two values whose ranges
+;; (definition to last use, in the body's order, inline regions in place) do not meet share a slot, as a register allocator's
+;; linear scan does, so a call's frame is the size of what is live at once. A value keeps its slot to itself (pinned) when it
+;; is a parameter, when a nested function reads it (a closure's, a wind's, a thunk's), or when it is live across a step that
+;; pushes a frame (a call, a prompt, a capture, a resume, a wind, a force): there a continuation may be re-entered later, the
+;; frame copied as it then stands (resumeCall), so a slot written after the step must not be one the step's continuation reads.
+
+(go/type span "span is a slot's range in its function's order: its definition, its last use, pinned.\n"
+  (struct ^int def ^int end ^bool pin))
+
+(go/type fslots "fslots is a function's slots: their spans, the steps that push a frame (their places), the new slots.\n"
+  (struct ^{:tag (slice span)} sp ^{:tag (slice int)} calls ^{:tag (slice int)} at ^{:tag (slice int)} nw ^int size))
+
+(go/func pushes "pushes is whether step c may push a frame its continuation is resumed through.\n" ^bool [^{:tag (* opc)} c]
+  (switch (.-kind c)
+    (case [kCall kPrompt kCapture kResume kWind kForce kAbort] (return true)))
+  false)
+
+(go/method walk "walk numbers block b's arguments and steps of function f in order (inline regions in place), recording spans.\n"
+  [^{:tag (* fslots)} fs ^{:tag (* blk)} b ^{:tag (* int)} pos ^bool entry]
+  (range [_ a (.-args b)]
+    (set! (.-def (addr (aget (.-sp fs) a))) (deref pos))
+    (set! (.-end (addr (aget (.-sp fs) a))) (deref pos))
+    (when entry
+      (set! (.-pin (addr (aget (.-sp fs) a))) true))
+    (set! (.-at fs) (append (.-at fs) a))
+    (set! (deref pos) (+ (deref pos) 1)))
+  (range [i _ (.-ops b)]
+    (let [c (addr (aget (.-ops b) i))
+          p (deref pos)
+          ;; a tail call's value is returned, never written: no slot, nor a tail if's, seq's or scope's (its regions' yields
+          ;; return it); another if's, seq's or scope's is written by its regions' yields: defined after them
+          region (or (== (.-kind c) kIf) (== (.-kind c) kSeq) (== (.-kind c) kScope))
+          tailres (and (>= (.-res c) 0) (.-tail c) (or (== (.-kind c) kCall) (== (.-kind c) kPrim) region))
+          late (and (>= (.-res c) 0) region (not tailres))]
+      (if (or tailres late)
+        (set! (.-at fs) (append (.-at fs) -1))
+        (set! (.-at fs) (append (.-at fs) (.-res c))))
+      (set! (deref pos) (+ p 1))
+      (range [_ r (.-args c)]
+        (when (and (== (.-d r) 0) (== (.-x r) nil) (> p (.-end (aget (.-sp fs) (.-i r)))))
+          (set! (.-end (addr (aget (.-sp fs) (.-i r)))) p)))
+      (range [_ r (.-lv c)]
+        (when (and (== (.-d r) 0) (> p (.-end (aget (.-sp fs) (.-i r)))))
+          (set! (.-end (addr (aget (.-sp fs) (.-i r)))) p)))
+      (when (and (>= (.-res c) 0) (not tailres) (not late))
+        (set! (.-def (addr (aget (.-sp fs) (.-res c)))) p)
+        (when (< (.-end (aget (.-sp fs) (.-res c))) p)
+          (set! (.-end (addr (aget (.-sp fs) (.-res c)))) p)))
+      (when (pushes c)
+        (set! (.-calls fs) (append (.-calls fs) p)))
+      (range [_ rb (.-regs c)]
+        (.walk fs rb pos false))
+      (when late
+        (let [q (deref pos)]
+          (set! (.-at fs) (append (.-at fs) (.-res c)))
+          (set! (deref pos) (+ q 1))
+          (set! (.-def (addr (aget (.-sp fs) (.-res c)))) q)
+          (when (< (.-end (aget (.-sp fs) (.-res c))) q)
+            (set! (.-end (addr (aget (.-sp fs) (.-res c)))) q)))))))
+
+(go/method allocate "allocate shares slots between values whose ranges do not meet, in every function of the unit.\n" [^{:tag (* loader)} l]
+  (let [all (make (map (* fnc) (* fslots)))]
+    (range [_ f (.-fns l)]
+      (let [fs (addr (lit fslots :sp (make (slice span) (.-size f))))
+            pos 0]
+        (range [j _ (.-sp fs)]
+          (set! (.-def (addr (aget (.-sp fs) j))) -1)
+          (set! (.-end (addr (aget (.-sp fs) j))) -1))
+        (.walk fs (.-entry f) (addr pos) true)
+        (aset all f fs)))
+    ;; a nested function's reads pin the slots they read
+    (range [_ f (.-fns l)]
+      (range [_ c (.opsOf l f)]
+        (range [_ r (.reads c)]
+          (when (> (.-d r) 0)
+            (let [g f]
+              (for [d (.-d r)] (> d 0) (dec! d)
+                (set! g (.-up g)))
+              (set! (.-pin (addr (aget (.-sp (aget all g)) (.-i r)))) true))))))
+    (range [_ f (.-fns l)]
+      (let [fs (aget all f)
+            n (len (.-sp fs))]
+        ;; a value live across a step that pushes a frame is pinned
+        (range [j sp (.-sp fs)]
+          (when (not (.-pin sp))
+            (range [_ q (.-calls fs)]
+              (when (and (< (.-def sp) q) (< q (.-end sp)))
+                (set! (.-pin (addr (aget (.-sp fs) j))) true)
+                (break)))))
+        ;; the linear scan: slots freed after their last use, taken again by a later definition
+        (set! (.-nw fs) (make (slice int) n))
+        (let [^{:tag (slice int)} free nil
+              expire (make (map int (slice int)))
+              next 0]
+          (range [p s (.-at fs)]
+            (when [ex (aget expire (- p 1))] (> (len ex) 0)
+              (set! free (append free (spread ex)))
+              (delete expire (- p 1)))
+            (when (>= s 0)
+              (let [sp (aget (.-sp fs) s)
+                    k 0]
+                (if (and (not (.-pin sp)) (> (len free) 0))
+                  (do (set! k (aget free (- (len free) 1)))
+                      (set! free (subslice free 0 (- (len free) 1))))
+                  (do (set! k next)
+                      (inc! next)))
+                (aset (.-nw fs) s k)
+                (when (not (.-pin sp))
+                  (aset expire (.-end sp) (append (aget expire (.-end sp)) k))))))
+          (set! (.-size fs) next))))
+    ;; the steps rewritten to the new slots
+    (range [_ f (.-fns l)]
+      (let [fs (aget all f)]
+        (range [_ c (.opsOf l f)]
+          (when (>= (.-res c) 0)
+            (set! (.-res c) (aget (.-nw fs) (.-res c))))
+          (when (and (== (.-kind c) kCapture) (>= (.-n2 c) 0))
+            (set! (.-n2 c) (aget (.-nw fs) (.-n2 c))))
+          (range [_ r (.reads c)]
+            (let [g f]
+              (for [d (.-d r)] (> d 0) (dec! d)
+                (set! g (.-up g)))
+              (set! (.-i r) (aget (.-nw (aget all g)) (.-i r))))))
+        (range [_ b (.blocksOf l f)]
+          (range [j a (.-args b)]
+            (aset (.-args b) j (aget (.-nw fs) a))))
+        (set! (.-size f) (.-size fs))))))
+
+(go/method reads "reads is step c's frame reads: its operands that are no fused steps, and its fused steps' reads.\n"
+  ^{:tag (slice (* ref))} [^{:tag (* opc)} c]
+  (let [^{:tag (slice (* ref))} out nil]
+    (range [j _ (.-args c)]
+      (when (== (.-x (aget (.-args c) j)) nil)
+        (set! out (append out (addr (aget (.-args c) j))))))
+    (append out (spread (.-lv c)))))
+
+(go/method operands "operands sets every step's ex from its operands, their slots final.\n" [^{:tag (* loader)} l]
+  (range [_ b (.-blocks l)]
+    (range [i _ (.-ops b)]
+      (let [c (addr (aget (.-ops b) i))]
+        (set! (.-ex c) (make (slice expr) (len (.-args c))))
+        (range [j r (.-args c)]
+          (cond
+            (!= (.-x r) nil) (aset (.-ex c) j (.-x r))
+            (== (.-d r) 0) (aset (.-ex c) j (addr (lit exSlot :i (.-i r))))
+            (== (.-d r) 1) (aset (.-ex c) j (addr (lit exUp :i (.-i r))))
+            :else (aset (.-ex c) j (addr (lit exRef :r (lit ref :d (.-d r) :i (.-i r)))))))
+        (when (== (.-kind c) kPrim)
+          (set! (.-pe c) (primExpr c (.-ex c))))))))
+
+(go/method blocksOf "blocksOf is function f's blocks: its entry and the inline regions' within, in order.\n"
+  ^{:tag (slice (* blk))} [^{:tag (* loader)} l ^{:tag (* fnc)} f]
+  (let [^{:tag (slice (* blk))} out (lit (slice (* blk)) (.-entry f))]
+    (for [i 0] (< i (len out)) (inc! i)
+      (range [j _ (.-ops (aget out i))]
+        (range [_ rb (.-regs (addr (aget (.-ops (aget out i)) j)))]
+          (set! out (append out rb)))))
+    out))
+
+(go/method opsOf "opsOf is function f's steps, every block's.\n" ^{:tag (slice (* opc))} [^{:tag (* loader)} l ^{:tag (* fnc)} f]
+  (let [^{:tag (slice (* opc))} out nil]
+    (range [_ b (.blocksOf l f)]
+      (range [j _ (.-ops b)]
+        (set! out (append out (addr (aget (.-ops b) j))))))
+    out))

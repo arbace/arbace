@@ -1,0 +1,96 @@
+(ns arbace.attach.go
+  "CR10's Go reader (doc/core/SPEC.md §17.11, queue 789): repr/go's native reader through its one public entry,
+  arbace.repr.go.annotate/read (what bin/repr-go read runs: the loader, go/parser and the dumper, goi's checker's annotations,
+  the converter; the final forms written as the forms files bin/repr-go read writes and read back), and its printer
+  (arbace.repr.go.print), as the attached server's verbs, and `read-local`, the same function in process. Nothing here names a
+  path of tamago/ or go/arbace/repr/go/internal/: the reader's own default stands (CR10-G1; the box's resolution, BX1-BX10 (a),
+  moves what it reads to golang/std and cmd after the tag and the re-seed).
+
+  :read is one package or one program {:package | :path, :with, :dir, :goroot, :goos, :goarch, :full}: `:package` an import
+  path of the standard library (the loader's mode :packages, in GOROOT/src), or `:path` a Go file read as a program (mode
+  :files, as bin/repr-go reads $GOROOT/test's), with the files `:with` names (more files of the program, relative to the
+  file's directory, as a test's action line names them: cmplxdivide.go's cmplxdivide1.go), the load's directory `:dir`
+  (default the file's; $GOROOT/test's programs are read from GOROOT/test, as bin/repr-go reads them, CR10-G2; from its own
+  directory a program of $GOROOT/test converts alike since queue 812); `:goroot` the Go tree (default
+  ARBACE_GOROOT, else /root/tamago-go, bin/repr-go's), `:goos` and `:goarch` the configuration (default tamago and amd64),
+  `:full` mode :full (every token's position, the comments and the space: bin/repr-go read --full). Its value {:forms FORMS}
+  (with :checker-errors N and :first-error MESSAGE when goi's checker reports type errors, as the summary line has them), FORMS
+  the package file's forms but its load forms and then each file's, as read gives them; or {:error (go/error :syntax TEXT)}
+  when go/parser rejects a file, TEXT gc's syntax errors as gc prints them (bin/repr-go syntax-errors), else go/parser's
+  message. A conversion that fails throws (a reader's failure, checked by name against repr/go's record where a corpus runs it);
+  a :package the loader cannot find is refused by name (queue 812), and so is a request the loader finds no package of; a
+  :package that is a pattern (\"...\", std, cmd, all) is refused before any read ({:class :request}). :print {:forms FORMS}
+  is the package's Go files, [[NAME TEXT] ...] in their names' order: mode :full's the original text, mode :lines's each
+  form on its recorded line (bin/repr-go print). No sorted map or set and no record: the forms are the forms files' read
+  back (CR10-A15 (a))."
+  (:require [arbace.repr.go.annotate :as an]
+            [arbace.repr.go.print :as rp]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(defn- refuse [^String msg] (throw (ex-info (str "attach go: " msg) {:class :request})))
+
+(defn goroot
+  "The Go tree a request reads: its :goroot, else ARBACE_GOROOT, else bin/repr-go's default."
+  ^String [args]
+  (or (:goroot args) (System/getenv "ARBACE_GOROOT") "/root/tamago-go"))
+
+(def request-keys
+  "The keys a :read takes; any other is refused (queue 790's review, L1: a misspelt key was ignored, Go's as Rust's)."
+  #{:package :path :with :dir :goroot :goos :goarch :full})
+
+(defn spec
+  "The corpus spec of a request: one load, the package's in GOROOT/src or the program's in its :dir."
+  [{:keys [package path with dir goos goarch] :as args}]
+  (when-let [k (first (remove request-keys (keys args)))]
+    (refuse (str "a :read takes " (str/join " " (sort request-keys)) ", not " (pr-str k))))
+  (let [g (goroot args)
+        cfg {:goroot g :goos (or goos "tamago") :goarch (or goarch "amd64")}]
+    (when-not (= 1 (count (filter some? [package path])))
+      (refuse "a read names one :package or one :path"))
+    {:name "attach"
+     :loads [(if package
+               (do (when-not (string? package) (refuse ":package is an import path, a string"))
+                   ;; a pattern is refused before any read (queue 789's review, L3): the loader would read every package it
+                   ;; matches, std's 379 in minutes, before the count refused them
+                   (when (or (str/includes? package "...") (#{"std" "cmd" "all"} package))
+                     (refuse (str ":package " (pr-str package) " is a pattern, not one import path")))
+                   (assoc cfg :mode :packages :cwd (str g "/src") :args [package]))
+               (let [f (.getAbsoluteFile (java.io.File. (str path)))
+                     d (.getAbsoluteFile (java.io.File. (str (or dir (.getParent f)))))
+                     rp (.normalize (.relativize (.toPath d) (.toPath f)))
+                     rel (str rp)]
+                 (when-not (.isFile f) (refuse (str ":path " path " is not a file")))
+                 ;; its first segment not .. (queue 790's review, L4, Go's as Rust's: a file named ..x.go is under :dir)
+                 (when (or (.isAbsolute rp) (zero? (.getNameCount rp)) (= ".." (str (.getName rp 0))))
+                   (refuse (str ":path " path " is not under :dir " dir)))
+                 (when-not (and (sequential? (or with [])) (every? string? with))
+                   (refuse ":with is the program's other files, a vector of strings"))
+                 (assoc cfg :mode :files :cwd (.getPath d) :args [(str/join "," (cons rel with))])))]}))
+
+(defn read-local
+  "repr/go's native read of {:package | :path, :with :dir :goroot :goos :goarch :full}: {:forms FORMS} or {:error ERROR}."
+  [args]
+  (let [r (try
+            (binding [*out* (java.io.StringWriter.)] (an/read (spec args) {:full (boolean (:full args))}))
+            (catch arbace.lang.ExceptionInfo ex
+              (if (= :not-found (:refused (ex-data ex)))
+                (refuse (str "read: :package " (pr-str (:package args)) ": " (:msg (ex-data ex))))
+                (throw ex))))
+        js (:jobs r)
+        j (if (= 1 (count js)) (first js) (refuse (str "the loader finds " (count js) " packages for " (pr-str (select-keys args [:package :path])) ", not one")))]
+    (cond
+      (:rejected j) {:error (list 'go/error :syntax (or (not-empty (:syntax-errors j)) (:rejected j)))}
+      (:fail j) (throw (ex-info (str "attach go: " (:key j) ": the conversion failed: " (:fail j)) {:class :reader}))
+      :else (let [[_ _ _ _ _ n msg] (str/split (:tsv j) #"\t" -1)]
+              (cond-> {:forms (:forms j)}
+                (pos? (long (:errors j 0))) (assoc :checker-errors (:errors j) :first-error msg))))))
+
+(defn print-local
+  "repr/go's print of {:forms FORMS}: the package's Go files, [[NAME TEXT] ...] in their names' order."
+  [{:keys [forms]}]
+  (let [pkg (rp/collect-forms forms)]
+    (vec (for [[n t] (rp/print-forms pkg {:layout (when (= :full (:positions (:package pkg))) :full)})] [n t]))))
+
+(def verbs {:read read-local :print print-local})

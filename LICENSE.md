@@ -1019,6 +1019,10 @@ Origin: GHC 9.14.1, https://downloads.haskell.org/ghc/9.14.1/ghc-9.14.1-src.tar.
 - `go/arbace/hs/alloclimit.ae` (rules from GHC 9.14.1's `rts/Schedule.c` schedulePostRunThread and `rts/PrimOps.cmm`),
   `test/haskell/hsi/cmd/rtsflags.ae` (ports `rts/RtsFlags.c`'s option parsing) and `rtsusage.ae` (transcribes its `usage_text[]`):
   the Glasgow Haskell Compiler License; the rest Arbace's own.
+- `test/core/kernel/haskell_sample.stg.ae`, `haskell_sample_{err,io,mvar,storable,debug}.stg.ae` (and `haskell_sample.core`,
+  the first's lowering): GHC 9.14.1's STG at -O0 of `libraries/ghc-internal`'s modules GHC.Internal.Unicode.Bits, Err, IO, MVar,
+  Storable and Debug, members of the pinned pack haskell-stg-libs-O0-ghc-9.14.1 (`test/haskell/records/`): the Glasgow Haskell
+  Compiler License. `arbace/kernel/haskell.ae` is Arbace's own.
 - The Hackage packages of Haskell's eval corpora: `test/haskell/hackage.edn` pins the source tarballs (and Hackage's revised
   `.cabal` files) of old-locale 1.0.0.7, old-time 1.1.1.0, splitmix 0.1.3.2, random 1.3.1, parallel 3.3.0.0, primitive 0.9.1.0 and
   unboxed-ref 0.4.0.0 from https://hackage.haskell.org, which `bin/hsi hackage fetch` extracts into `.tmp/`; nothing is committed.
@@ -1246,7 +1250,11 @@ stored. Files named "own" are Arbace's own (EPL 1.0).
   `Ptr/IR/PtrOps.td`, `mlir/test/lib/Dialect/Test/TestOps.td`, `TestOpsSyntax.td`); the oracle's bytecode level
   `arbace/mlir/oracle_bytecode.ae`, `bin/lib/repr-mlir/oracle-bytecode.bash`, `oracle-run-v2.sh`, `oracle-README-v2.txt`,
   `test/mlir/controls-oracle-bytecode.edn`, `divergences-oracle-bytecode.edn` (`MlirOptMain.cpp`, `BytecodeWriter.cpp`,
-  `Parser.cpp`).
+  `Parser.cpp`); the varints of the core's encoding, `emit-varint!` and `read-varint!` in `arbace/kernel/enc.ae` (CR6, after
+  `bytecode_io.ae`'s port of `BytecodeReader.cpp`'s `parseVarInt` and `BytecodeWriter.cpp`'s `emitVarInt`), and its file's
+  section framing, an id byte, a varint length and the bytes, without alignment (`emit-section!` and `read-file-index` there,
+  after `bytecode_io.ae`'s `section!` and `emit-section!`, `BytecodeReader.cpp`'s `parseSection` and `BytecodeWriter.cpp`'s
+  `emitSection`); the rest of the file, `arbace/kernel/units.ae` and `test/core/dialects.edn` are Arbace's own.
 - Tablegen-driven: `arbace/mlir/linalg_yaml.ae` and `arbace/mlir/yaml.ae` (the Linalg YAML generator;
   `test/mlir/linalg-yamlgen.sha256`, `test/mlir/linalg-yamlgen-ops.txt` pin the generator's output, never committed;
   `test/mlir/linalg_yaml_oracle.py` by hand; the opdsl names rule of
@@ -1260,7 +1268,8 @@ stored. Files named "own" are Arbace's own (EPL 1.0).
   `test/mlir/preds-results.edn`, `test/mlir/controls-preds.edn` (`test/mlir/preds-values.mlir` own);
   `arbace/repr/mlir/affine_simplify.ae`, `test/mlir/affine-units.edn`, `test/mlir/controls-affine.edn`,
   `test/mlir/affine-results.edn` (`test/mlir/affine_check.ae` own); `test/mlir/verify-ods-results.edn`,
-  `test/mlir/controls-verify-ods.edn` (`test/mlir/verify_ods_check.ae` own).
+  `test/mlir/controls-verify-ods.edn` (`test/mlir/verify_ods_check.ae` own); `test/mlir/attach-parse-time.edn` (five sections of
+  the pinned `mlir/test`, each citing its file).
 - Translation to LLVM IR: `arbace/mlir/llvm.ae` and `arbace/mlir/llvm/{ir,writer,tool,debug,intrinsics,intrinsics_td}.ae`,
   `arbace/mlir/llvm/{vcix,nvvm,gpu,omp,ptr}.ae`, `arbace/mlir/llvm/{omp_kinds,cfg,ompb}.ae`, `arbace/mlir/llvm/acc.ae`,
   `arbace/mlir/llvm/rocdl.ae` (from `mlir/lib/Target/LLVMIR/` including `ModuleTranslation.cpp`,

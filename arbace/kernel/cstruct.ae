@@ -1253,7 +1253,7 @@
                          b (.group m 1) sb (.start m 1) eb (.end m 1)]
                      (str (subs text 0 sa) b (subs text ea sb) a (subs text eb))))))
 
-(defn- judge-built
+(defn- judge-built*
   [tus ^String pname ^HashMap census text-of ^String want]
   (let [u (raise tus pname census)
         _ (when census (doseq [[_ o] (k/all-ops (:forms u))] (let [kk (str (k/op-name o))] (.put census kk (inc (long (or (.get census kk) 0)))))))
@@ -1295,6 +1295,41 @@
                     (seq sp) [:fail (str "ids: the unit read back is no later version of the raised one: " (first sp)) text]
                     (or (:musl (meta tus)) (:link (meta tus))) (linked-judge tus pname lowered (:musl (meta tus)) text)
                     :else [:pass "" text {:nodes got}])))))))))))
+
+(defn units-on?
+  "CR6's judge per program on (bin/core-kernel cstruct --units, cstruct-musl --units, cstruct-sample --units: the env
+  CORE_KERNEL_CSTRUCT_UNITS). Not CORE_KERNEL_UNITS, c --units' flat judge, which CR2's judge inside judge 4's linked half
+  would then also run over each program linked with musl (55 s a program here)."
+  []
+  (boolean (System/getenv "CORE_KERNEL_CSTRUCT_UNITS")))
+
+(def ^:dynamic *units-control*
+  "A control of judge-top's (:drop, :flip, :swap) for the wiring's own control in check-sample; nil in every run."
+  nil)
+
+(defn- units-judged
+  "A passing program's unit (its text) also judged per unit (arbace.kernel.units/judge-top, CR6, SPEC.md §16.8): split per
+  top-level operation, encoded to one .aeb, decoded and linked back byte for byte. A failing or missing split fails the
+  program's row; a program that does not pass keeps its verdict. The census takes :units-units, :units-aeb, :units-text and
+  :units-ms."
+  [[v _ text :as r] ^HashMap census]
+  (if (and (= v :pass) (units-on?))
+    (let [root (or (System/getenv "ARBACE_ROOT") ".")
+          t0 (System/currentTimeMillis)
+          [uv uwhy st] ((requiring-resolve 'arbace.kernel.units/judge-top)
+                        ((requiring-resolve 'arbace.kernel.enc/registry) root) (k/read-unit text) *units-control*)]
+      (if (= uv :pass)
+        (do (when census
+              (doseq [[kk c] {:units-units (:units st) :units-aeb (:aeb st) :units-text (:text st)
+                              :units-ms (- (System/currentTimeMillis) t0)}]
+                (.put census kk (+ (long (or (.get census kk) 0)) (long c)))))
+            r)
+        (assoc r 0 :fail 1 (str "units: " uwhy))))
+    r))
+
+(defn- judge-built
+  [tus ^String pname ^HashMap census text-of ^String want]
+  (units-judged (judge-built* tus pname census text-of want) census))
 
 (defn judge
   "A program judged (SPEC.md §11.5): [verdict reason unit-text extra]. tus its read-tu results, its metadata :library (musl's
@@ -1368,7 +1403,7 @@
                                    ;; CSTRUCT_PROGRESS: a line a job as it ends, so a run that dies says where it was
                                    (when (System/getenv "CSTRUCT_PROGRESS")
                                      (binding [*out* *err*]
-                                       (println (str "cstruct: " id " " (name v) " " (- (System/currentTimeMillis) t0) " ms")) (flush)))))
+                                       (println (str "cstruct: " id " " (name v) " " (nth row 4) " ms")) (flush)))))
                                (recur))))))]
     (doseq [w workers] @w)
     (mapv #(.get out %) (range (count jobs)))))
@@ -1460,23 +1495,41 @@
                                               (str "every emitted operation defined; not in the sample: " (str/join " " unseen)))]
      ["judge 5" true (str (get cen :type-checks 0) " type rules checked, none broken")]
      ["cstruct-cases.c" (= cv :pass) (if (= cv :pass) (str "musl's regression cases (a function type's parameter forms, NaN's bits), a tag of one shape in nested blocks (records by identity), void expressions returned and enumerators in expressions judged by their fragment; " (get ccen "core.enum-ref") " core.enum-ref, none a place.ref") (str (name cv) ": " cwhy))]]
+    (when (units-on?)
+      (let [reg ((requiring-resolve 'arbace.kernel.enc/registry) root)
+            u (k/read-unit text)]
+        (for [[nm ok d] ((requiring-resolve 'arbace.kernel.units/top-controls) reg u)]
+          [(str "units control " nm) ok (str "CR6's judge per program on c-sample.c's unit: " d)])))
+    (when (units-on?)
+      ;; the wiring: c-sample judged whole with a unit dropped in its judge per unit is a failing row of its own
+      (let [[wv wwhy] (binding [*units-control* :drop] (judge [t] "c-sample"))]
+        [["units control the row" (and (= wv :fail) (str/starts-with? (str wwhy) "units: "))
+          (str "c-sample.c judged with a unit dropped from its units: " (name wv) ": " wwhy)]]))
     (for [[kind what expect] controls]
       (let [[cv cwhy] (try (judge (with-meta [t] {:control kind}) "c-sample")
                            (catch arbace.lang.ExceptionInfo e [:throw (.getMessage e)]))]
         [(str "control " (name kind)) (and (= cv :fail) (str/includes? cwhy expect))
          (str what ": " (name cv) ": " (subs (str cwhy) 0 (min 160 (count (str cwhy)))))])))))
 
+(defn raise-file
+  "One C file of ROOT raised alone, as -main's raise raises it (CR6's units, arbace.kernel.units, judge it)."
+  [^String root ^String path]
+  (let [h (host/load-host (str root "/test/c/host"))
+        t (read-tu h [] root path)]
+    (when-not (= :ok (:status t)) (throw (ex-info (str (name (:status t)) ": " (:message t)) {:core/cstruct true})))
+    (raise [t] (str/replace (str (last (str/split path #"/"))) #"\.c$" ""))))
+
 (defn -main [& args]
   (case (first args)
     "sample" (let [rows (check-sample (second args))]
                (doseq [[nm ok detail] rows] (println (str (if ok "   ok   " "   FAIL ") nm ": " detail)))
                (System/exit (if (every? second rows) 0 1)))
-    ;; c ROOT WORK LIST THREADS [--resume] [--units] [--library]: the list's programs (bin/core-kernel run_c's list.tsv: ID BASE
-    ;; STD ARGS FILE), each program's row appended to WORK/rows.tsv as it is done (read-rows); --resume judges only the programs
-    ;; it has no row of, else it starts empty. The report and WORK/cstruct.tsv are of every row of the list, old and new, in the
-    ;; list's order. --units: each passing program's node program and flat unit written as WORK/units/ID.nodes and ID.core
+    ;; c ROOT WORK LIST THREADS [--units] [--library] [--resume]: the list's programs (bin/core-kernel run_c's list.tsv: ID BASE
+    ;; STD ARGS FILE); --units: each passing program's node program and flat unit written as WORK/units/ID.nodes and ID.core
     ;; (SPEC.md §13.4); --library: each judged by its fragment (arbace.c.build/unit-fragment, as musl's sources), no musl linked
-    ;; (a program whose runtime is not here: C++'s and Rust's lowered C, §13.4)
+    ;; (a program whose runtime is not here: C++'s and Rust's lowered C, §13.4). Each program's row appended to WORK/rows.tsv as
+    ;; it is done (read-rows); --resume judges only the programs it has no row of, else it starts empty. The report and
+    ;; WORK/cstruct.tsv are of every row of the list, old and new, in the list's order
     "c" (let [[_ root work list threads & flags] args
               units (when (some #{"--units"} flags) (let [d (str work "/units")] (.mkdirs (java.io.File. d)) d))
               library? (boolean (some #{"--library"} flags))
@@ -1503,6 +1556,42 @@
           (doseq [p dp] (println (str "   DEFS " p)))
           (doseq [id missing] (println (str "   NO ROW " id)))
           (System/exit (if (and (empty? dp) (empty? missing) (every? #(not= :fail (second %)) rows) (every? #(not= :throw (second %)) rows)) 0 1)))
+    ;; lowered ROOT OUT LIST THREADS: the list's programs (run_c's list.tsv) judged as "c" judges them, linked with musl, and
+    ;; each passing program's lowered node program raised by CR2 (flat-text) into OUT/nodes/ID.core: the flat unit CR4a's
+    ;; lowering gives, for CR12's native judge (bin/core-kernel native --cstruct). OUT/lowered.tsv: ID RESULT REASON
+    "lowered" (let [[_ root out list threads] args
+                    h (host/load-host (str root "/test/c/host"))
+                    lines (vec (remove str/blank? (str/split-lines (slurp list))))
+                    lib (when-not (System/getenv "CI_NO_MUSL") ((requiring-resolve 'arbace.c.runtime/library) h root))
+                    q (java.util.concurrent.ConcurrentLinkedQueue. ^java.util.Collection (vec (map-indexed vector lines)))
+                    res (java.util.concurrent.ConcurrentHashMap.)
+                    ws (doall (for [_ (range (Long/parseLong threads))]
+                                (future
+                                  (loop []
+                                    (when-let [[i l] (.poll q)]
+                                      (let [[id base std argstr rdn] (str/split l #"\t" -1)
+                                            opts (vec (cons (str "-std=" std) (remove str/blank? (str/split (or argstr "") #" "))))
+                                            row (try
+                                                  (let [t (read-tu h opts base rdn)]
+                                                    (if (= :ok (:status t))
+                                                      (let [[v why _ extra] (judge (with-meta [t] {:musl lib}) id)]
+                                                        (if (and (= v :pass) (:nodes extra))
+                                                          (let [f (java.io.File. (str out "/nodes/" id ".core"))]
+                                                            (.mkdirs (.getParentFile f))
+                                                            (spit f (flat-text (:nodes extra) id))
+                                                            [id "pass" ""])
+                                                          [id (name v) why]))
+                                                      [id (name (:status t)) (str (:message t))]))
+                                                  (catch Throwable e [id "throw" (str (.getName (class e)) ": " (.getMessage e))]))]
+                                        (.put res i row))
+                                      (recur))))))
+                    _ (doseq [w ws] @w)
+                    rows (mapv #(.get res %) (range (count lines)))]
+                (spit (str out "/lowered.tsv") (apply str (for [r rows] (str (str/join "\t" (map tsv-esc r)) "\n"))))
+                (println (str "core.cstruct lowered: " (count rows) " programs, " (count (filter #(= "pass" (second %)) rows))
+                              " passed and raised to their flat units"))
+                (flush)
+                (System/exit (if (every? #(#{"pass" "refused"} (second %)) rows) 0 1)))
     ;; musl ROOT WORK THREADS [STEP]: musl's sources (arbace.c.musl/sources, CI_MUSL's tree), each a unit of one translation
     ;; unit judged by its fragment; STEP: every STEP-th source; CSTRUCT_ONLY: a list of sources (src/math/j0.c,...) alone
     "musl" (let [[_ root work threads step] args
@@ -1523,4 +1612,4 @@
               (if bad
                 (do (binding [*out* *err*] (println (name (:status bad)) (:message bad))) (System/exit 1))
                 (print (k/print-unit (raise tus (str/replace (str (last (str/split (last (rest args)) #"/"))) #"\.c$" ""))))))
-    (do (println "cstruct: sample ROOT | c ROOT WORK LIST THREADS [--resume] [--units] [--library] | musl ROOT WORK THREADS [STEP] | raise FILE...") (System/exit 2))))
+    (do (println "cstruct: sample ROOT | c ROOT WORK LIST THREADS [--units] [--library] [--resume] | musl ROOT WORK THREADS [STEP] | raise FILE...") (System/exit 2))))

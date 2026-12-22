@@ -1,0 +1,586 @@
+# CR11's JavaScript evaluator on the core (J-S2, queue 797; doc/core/SPEC.md §29.8-§29.13), sourced by bin/core-kernel after
+# bin/lib/core/js (its $root, $work) for `bin/core-kernel js-run [--essential] [--jobs N] [--record]` and
+# `bin/core-kernel js-run-sample`.
+#
+# js-run: jsi's essential eval plan (bin/lib/jsi/check.bash's jsi_check_plan, test/js/essential-eval.txt's IDs: test262's runs,
+# QuickJS's, jsi's own cases) run twice, on jsi (its own verdict, the oracle) and on the evaluator (bin/lib/core/js-build's
+# jscore: jsi's command with each unit of the runs attached to the core), and each run judged by jsi's: the outcome, the missing
+# column and QuickJS's caller or an async test's last line equal. The units of a run: its file at its goal and strictness, the
+# harness files it evaluates (assert.js, sta.js, doneprintHandle.js for an async test, its includes) at its strictness, and
+# the modules its file imports, followed through their imports (J-S2-D4), as modules; each lowered by jsi and onto the core by
+# arbace.kernel.js (bin/lib/core/js's js_shards, §29.3's judge), a unit the judge fails left to jsi's machine with its class.
+# No silent fallback (J-S2-D2, J-S2-D3): every unit a run leaves to jsi's machine is named in its row by class and operation
+# (CLASS/OP: a unit the lowering or the evaluator refused; absent/- a unit no index entry holds; unattached/- a registered unit
+# not attached; run-time/core.eval or run-time/- code made at run time, a direct eval's or a built-in's; nocount/- a row with no
+# count), the functions jsi's machine ran counted (run-batch's interp-static and interp-dynamic), and a row with any is
+# refused, its class the first one's, never equal; a run whose file jsi's front end rejects has no unit: refused no-unit when
+# its test expects that rejection (its plan line's negative phase parse, its type the error's: W/expect.tsv, queue 866,
+# J-S4-D10), its cause the error, counted by message; else refused rejected, which fails the run. A test262 run whose outcome is
+# not the one its plan line says (a harness file or an imported module rejected, a negative test accepted) is refused
+# unexpected, which fails the run too: both sides alike, yet jsi no oracle for it. Code made at
+# run time (a direct eval's, an indirect eval's, a Function's body, $262.evalScript's) is lowered onto the core then, by corejs's
+# lowering at run time (queue 821, §29.15), and run by the evaluator; that lowering is held to arbace.kernel.js's on every unit
+# lowered ahead (jscore lower-check) and on every unit made at run time (CORE_JS_DUMP's units judged by J-S1's judge after the
+# run, js_run_runtime); a unit it refuses is left to jsi's machine, counted run-time. Rows in $work/js-run/rows.tsv: ID RESULT
+# CLASS FALLBACKS FALLBACK-LIST STEPS JSI-US CORE-US JSI-OUTCOME CORE-OUTCOME (RESULT equal, different, refused; STEPS = when the evaluator counted jsi's steps, else
+# JSI/CORE). The counts on stdout; --record writes test/core/kernel/js-run-results.edn after a run with no difference; an
+# essential run is held to the whole record, which must exist. 1 on a difference, a shard's failure or the record.
+#
+# js-run-sample: jsi's own run cases, §29.4's four samples, the lone surrogates', the agents and the run-time case on both sides (each equal,
+# no fallback, its steps and printed output jsi's), and the controls (§29.10), each failing first and held to its check's
+# prefix and the phrase that pins its cause.
+
+js_run_imports() { # FILE...: each FILE's relative module specifiers (from '...', import '...', import('...')), resolved
+  # against its directory, as FILE<TAB>MODULE lines
+  grep -oHE "(from|import)[[:space:]]*[(]?[[:space:]]*['\"][.]{1,2}/[^'\"]+['\"]" "$@" 2>/dev/null |
+    sed -E "s/^([^:]*):.*['\"]([^'\"]+)['\"]$/\1\t\2/" |
+    while IFS=$'\t' read -r f m; do printf '%s\t%s\n' "$f" "$(realpath -m "$(dirname "$f")/$m")"; done
+}
+
+js_run_units() { # W T262 RUNS: RUNS's runs' units (run-batch's lines), W/units.tsv (ID GOAL SOURCE, ID uN by the sorted GOAL
+  # and SOURCE) and W/run-units.tsv (RUN UNIT); the modules a run's file imports (statically or by import()), followed through
+  # their imports, its units at the goal module (J-S2-D4); W/agent-units.tsv's (RUN GOAL SOURCE), when the caller gives it, the
+  # scripts a run's agents evaluate ($262.agent.start's text is a string, not found here: a worker's units are the caller's)
+  local w=$1 t262=$2 runs=$3 new
+  cut -f3 "$runs" | LC_ALL=C sort -u > "$w/imp.files"
+  cp "$w/imp.files" "$w/imp.seen"; : > "$w/imports.tsv"
+  while [ -s "$w/imp.files" ]; do
+    xargs -d '\n' -a "$w/imp.files" bash -c "$(declare -f js_run_imports); js_run_imports \"\$@\"" _ > "$w/imp.new"
+    cat "$w/imp.new" >> "$w/imports.tsv"
+    cut -f2 "$w/imp.new" | LC_ALL=C sort -u | while read -r new; do [ -f "$new" ] && echo "$new"; done |
+      LC_ALL=C comm -23 - "$w/imp.seen" > "$w/imp.files"
+    LC_ALL=C sort -u -o "$w/imp.seen" "$w/imp.seen" "$w/imp.files"
+  done
+  # a run's modules: its file's imports, closed
+  awk -F'\t' 'NR == FNR { if ((getline x < $2) >= 0) { e[$1] = e[$1] "\t" $2 }; close($2); next }
+    { delete seen; n = 0; q[++n] = $3; out = ""
+      for (i = 1; i <= n; i++) { k = split(substr(e[q[i]], 2), ms, "\t")
+        for (j = 1; j <= k; j++) if (!(ms[j] in seen) && ms[j] != $3) { seen[ms[j]] = 1; q[++n] = ms[j]; out = out "\t" ms[j] } }
+      print $1 out }' "$w/imports.tsv" "$runs" > "$w/run-modules.tsv"
+  awk -F'\t' -v H="$t262/harness" '
+    FILENAME ~ /run-modules.tsv$/ { for (i = 2; i <= NF; i++) mods[$1] = mods[$1] "\t" $i; next }
+    { n = split($2, m, ","); base = m[1]; async = 0; for (i = 2; i <= n; i++) if (m[i] == "async") async = 1
+      g = (base == "strict") ? "strict" : (base == "module" || base == "quickjs-module") ? "module" : "sloppy"
+      print $1 "\t" g "\t" $3
+      if (base != "raw" && base != "quickjs" && base != "quickjs-module" && $1 !~ /^own:/) {
+        hg = (base == "strict") ? "strict" : "sloppy"
+        k = 0; h[++k] = "assert.js"; h[++k] = "sta.js"; if (async) h[++k] = "doneprintHandle.js"
+        if ($4 != "-" && $4 != "") { c = split($4, inc, ","); for (i = 1; i <= c; i++) h[++k] = inc[i] }
+        for (i = 1; i <= k; i++) print $1 "\t" hg "\t" H "/" h[i]
+      }
+      c = split(substr(mods[$1], 2), ms, "\t"); for (i = 1; i <= c; i++) print $1 "\tmodule\t" ms[i]
+    }' "$w/run-modules.tsv" "$runs" > "$w/run-units0.tsv"
+  [ ! -s "$w/agent-units.tsv" ] || cat "$w/agent-units.tsv" >> "$w/run-units0.tsv"
+  cut -f2,3 "$w/run-units0.tsv" | LC_ALL=C sort -u | awk -F'\t' '{ print "u" NR "\t" $1 "\t" $2 }' > "$w/units.tsv"
+  awk -F'\t' 'NR == FNR { id[$2 "\t" $3] = $1; next } { print $1 "\t" id[$2 "\t" $3] }' "$w/units.tsv" "$w/run-units0.tsv" > "$w/run-units.tsv"
+}
+
+js_run_index() { # W: W/index.tsv, the evaluator's index from the lowering's rows: a unit judged pass its core text, one the judge
+  # or jsi's lower failed left to jsi's machine with its class (OP -: the lowering names none); one jsi's front end rejects none
+  local w=$1
+  cat "$w"/s/*.rows | awk -F'\t' -v C="$w/core" '
+    NR == FNR { g[$1] = ($2 == "sloppy") ? "script" : $2; src[$1] = $3; next }
+    $2 == "pass" { print src[$1] "\t" g[$1] "\t" C "/" $1 ".core"; next }
+    { d = $5; gsub(/\t/, " ", d); print src[$1] "\t" g[$1] "\t-\t" $3 "\t-\t" d }' "$w/units.tsv" - > "$w/index.tsv"
+  cat "$w"/s/*.lower | awk -F'\t' 'NR == FNR { g[$1] = ($2 == "sloppy") ? "script" : $2; src[$1] = $3; next }
+    $2 == "fail" { d = $5; gsub(/\t/, " ", d); print src[$1] "\t" g[$1] "\t-\tlower\t-\t" d }' "$w/units.tsv" - >> "$w/index.tsv"
+}
+
+js_run_clean() { # every CORE_JS_* of the caller's environment unset (queue 797d, M2 of 797's review), in a run's subshell:
+  # the evaluator gets only what the driver gives it (CORE_JS_UNITS, CORE_JS_LOG and a control's), never a caller's
+  # CORE_JS_STEP or CORE_JS_TRACE; jsi reads none
+  local v
+  for v in $(compgen -e | grep '^CORE_JS_'); do unset "$v"; done
+}
+
+js_run_dump_env() { # the evaluator's dump of the units it makes at run time (CORE_JS_DUMP, js-run's JS_RUN_DUMP) and, for the
+  # driver's by-hand control, the faulty lowering at run time (JS_RUN_LOWER_FAULT: CORE_JS_LOWER_FAULT, §29.15)
+  [ -z "${JS_RUN_DUMP:-}" ] || export CORE_JS_DUMP=$JS_RUN_DUMP
+  [ -z "${JS_RUN_LOWER_FAULT:-}" ] || export CORE_JS_LOWER_FAULT=$JS_RUN_LOWER_FAULT
+}
+
+js_run_batch() { # EXE LIST OUT T262 [INDEX LOG]: run-batch of LIST on EXE (the evaluator when INDEX is given), each run of a
+  # shard that died retried alone (as jsi's check: a CPU limit, a crash), a row a run; 1 when a run has no row
+  local exe=$1 list=$2 out=$3 t262=$4 idx=${5:-} log=${6:-} line id st
+  ( ulimit -v 4194304; ulimit -t "${JS_RUN_SHARD_CPU:-1200}"
+    js_run_clean; if [ -n "$idx" ]; then export CORE_JS_UNITS=$idx CORE_JS_LOG=$log; js_run_dump_env; fi
+    exec "$exe" run-batch --harness "$t262/harness" "$list" ) > "$out" 2> "$out.err" || true
+  awk -F'\t' 'NR == FNR { done[$1] = 1; next } !($1 in done)' "$out" "$list" > "$out.left"
+  while IFS= read -r line; do
+    id=${line%%$'\t'*}
+    printf '%s\n' "$line" > "$out.retry-list"
+    # its CPU limit, and four times it of wall time (jsi's check's limited_cpu: a run blocked without spending CPU ends too)
+    ( ulimit -v 4194304; ulimit -t "${JS_RUN_RUN_CPU:-60}"
+      js_run_clean; if [ -n "$idx" ]; then export CORE_JS_UNITS=$idx CORE_JS_LOG=$log.retry; js_run_dump_env; fi
+      exec timeout -s KILL $((4 * ${JS_RUN_RUN_CPU:-60})) "$exe" run-batch --harness "$t262/harness" "$out.retry-list" ) \
+      > "$out.retry-row" 2>/dev/null && st=0 || st=$?
+    if [ $st = 0 ] && [ -s "$out.retry-row" ]; then cat "$out.retry-row" >> "$out"
+    else printf '%s\taborted: the run alone, status %s\t-\t0\t0\n' "$id" "$st" >> "$out"; fi
+  done < "$out.left"
+  [ "$(cut -f1 "$out" | LC_ALL=C sort -u | wc -l)" = "$(wc -l < "$list")" ] ||
+    { echo "   FAIL run-batch of $list on $exe: $(wc -l < "$out") rows for $(wc -l < "$list") runs"; return 1; }
+}
+
+js_run_own() { # EXE OUT [INDEX LOG]: jsi's own run cases (test/js/jsi/run/*.js), a row each in run-batch's columns: own:NAME,
+  # the output's text (a line, | between lines), -, 0, 0, then (the evaluator) -, interp-static, interp-dynamic, the unit
+  local exe=$1 out=$2 idx=${3:-} log=${4:-} f n o e
+  : > "$out"
+  for f in "$root"/test/js/jsi/run/*.js; do
+    n=$(basename "$f" .js)
+    grep -qx "own:$n" "$W_ESS" 2>/dev/null || [ -z "${W_ESS:-}" ] || continue
+    o=$( (cd "$root" && ulimit -v 4194304
+          js_run_clean; if [ -n "$idx" ]; then export CORE_JS_UNITS=$idx CORE_JS_LOG=$log; js_run_dump_env; fi
+          exec "$exe" run --zone utc "test/js/jsi/run/$n.js") 2> "$out.err" | tr '\n\t' '| ')
+    if [ -n "$idx" ]; then
+      e=$(sed -n 's/^jsi aot: interp-static \([0-9]*\) interp-dynamic \([0-9]*\) unit \(.*\)$/\1\t\2\t\3/p' "$out.err" | tail -1)
+      [ -n "$e" ] || e=$'?\t?\tno count'
+      printf 'own:%s\t%s\t-\t0\t0\t-\t%s\n' "$n" "$o" "$e"
+    else printf 'own:%s\t%s\t-\t0\t0\n' "$n" "$o"; fi >> "$out"
+  done
+}
+
+js_run_judge() { # W: W/rows.tsv from W/jsi.out and W/core.out (run-batch's rows), W/run-units.tsv and the evaluator's log
+  # W/units.log (a unit left to jsi: "jsi SOURCE GOAL CLASS OP WHY"), W/eval-units.txt (the units holding a direct eval) and
+  # W/expect.tsv (ID PHASE TYPE: the error a negative test expects, jsi's plan's; none when absent)
+  local w=$1
+  [ -f "$w/expect.tsv" ] || : > "$w/expect.tsv"
+  awk -F'\t' -v OFS='\t' '
+    function expected(i, o,   w) { # the outcome the plan says of run I: none of an error, completed (as arbace.js.check judges it)
+      w = (ep[i] == "parse") ? "rejected " et[i] : (ep[i] == "runtime") ? "threw " et[i] : (ep[i] == "resolution") ? "unresolved " et[i] : ""
+      return w == "" ? o == "completed" : (o == w || index(o, w ":") == 1) }
+    FILENAME ~ /expect.tsv$/ { ep[$1] = $2; et[$1] = $3; next }
+    FILENAME ~ /units.tsv$/ && FILENAME !~ /run-units/ { g = ($2 == "sloppy") ? "script" : $2; uid[g "\t" $3] = $1; next }
+    FILENAME ~ /units.log$/ { if ($0 ~ /^jsi /) { split($0, a, " "); left[uid[a[3] "\t" a[2]]] = a[4] "/" a[5] } ; next }
+    FILENAME ~ /eval-units.txt$/ { ev[$1] = 1; next }
+    FILENAME ~ /run-units.tsv$/ { ru[$1] = ru[$1] " " $2; next }
+    FILENAME ~ /jsi.out$/ { jo[$1] = $2; jm[$1] = $3; js[$1] = $4; ju[$1] = $5; jx[$1] = (NF >= 6) ? $6 : ""; next }
+    { id = $1; same = (jo[id] == $2 && jm[id] == $3 && (jx[id] == "" || jx[id] == $6))
+      st = $7 + 0; dy = $8 + 0; list = ""; n = split(substr(ru[id], 2), us, " ")
+      for (i = 1; i <= n; i++) if (us[i] in left) list = list "," left[us[i]]
+      if (st > 0 && list == "") {
+        # the first unit whose function the machine ran (run-batch: the unit column): one the evaluator left, named so, one
+        # no index entry holds, or a registered unit not attached (its shapes not the programs, --aot-disable)
+        if ($9 ~ /^jsi /) { split($9, a, " "); list = "," a[2] "/" a[3] }
+        else if ($9 == "a unit not registered") list = ",absent/-"
+        else list = ",unattached/-"
+      }
+      # code made at run time: core.eval when a unit of the run holds a direct eval, else a built-in (Function, an
+      # indirect eval, $262.evalScript)
+      if (dy > 0) { e = "-"; for (i = 1; i <= n; i++) if (us[i] in ev) e = "core.eval"; list = list ",run-time/" e }
+      # a row with no count (fewer columns, the evaluator registered nothing: jsi'"'"'s machine alone, unseen) is a fallback
+      if (NF < 9 || $7 !~ /^[0-9]+$/ || $8 !~ /^[0-9]+$/) list = list ",nocount/-"
+      list = substr(list, 2); nf = st + dy
+      if (!same) { r = "different"; c = "-" }
+      else if (jo[id] ~ /^rejected / && st == 0 && dy == 0) {
+        # nothing to lower: the rejection the test expects (at phase parse, of its type; a failed link is "unresolved") or one it does not
+        t = jo[id]; sub(/^rejected /, "", t); sub(/:.*/, "", t)
+        r = "refused"; c = (ep[id] == "parse" && et[id] == t) ? "no-unit" : "rejected" }
+      # a test262 run whose outcome on both sides is not the one its test expects (a harness file or an imported module the front
+      # end rejects, a negative test it accepts): jsi is no oracle for it, never equal
+      else if (id ~ /^test262/ && !expected(id, jo[id])) { r = "refused"; c = "unexpected" }
+      else if (list != "") { r = "refused"; split(list, l1, ","); split(l1[1], l2, "/"); c = l2[1] }
+      else { r = "equal"; c = "-" }
+      steps = (js[id] == $4) ? "=" : js[id] "/" $4
+      print id, r, c, nf, (list == "" ? "-" : list), steps, ju[id], $5, jo[id], $2 }' \
+    "$w/expect.tsv" "$w/units.tsv" "$w/units.log" "$w/eval-units.txt" "$w/run-units.tsv" "$w/jsi.out" "$w/core.out" | LC_ALL=C sort > "$w/rows.tsv"
+}
+
+js_run_census() { # W WHICH: the counts of W/rows.tsv on stdout, the classes (a row without a unit or with an unexpected outcome by its message too) and
+  # fallbacks under their lines
+  awk -F'\t' -v which="$2" '
+    { n++; r[$2]++; if ($2 == "refused") c[$3]++; if ($4 > 0 || $5 != "-") fr++
+      if ($3 == "no-unit" || $3 == "rejected" || $3 == "unexpected") { t = $9; sub(/^rejected /, "", t); w[$3 ", " t]++ }
+      if ($5 != "-") { k = split($5, l, ","); delete seen; for (i = 1; i <= k; i++) if (!(l[i] in seen)) { seen[l[i]] = 1; fb[l[i]]++ } }
+      if ($6 == "=") se++; ju += $7; cu += $8 }
+    END { printf "0\tcore.js run: %d runs (%s): %d equal, %d different, %d refused; steps jsi'"'"'s in %d of %d; jsi %d us, the evaluator %d us summed\n", n, which, r["equal"], r["different"], r["refused"], se, n, ju, cu
+          for (k in c) printf "1\t   refused %s: %d\n", k, c[k]
+          for (k in w) printf "1\t   refused %s: %d\n", k, w[k]
+          printf "2\tcore.js run: fallbacks: %d rows with a unit or a function left to jsi'"'"'s machine\n", fr
+          for (k in fb) printf "3\t   fallback %s: %d rows\n", k, fb[k] }' "$1/rows.tsv" | LC_ALL=C sort -t$'\t' -k1,1n -k2,2 | cut -f2-
+}
+
+js_run_record_line() { # W: the record, {:runs :equal :different :refused {CLASS N} :fallbacks {"ROW" {"CLASS" N}}}: the shape every
+  # crop shares (queue 797c, as OCaml's CR11-O27 (a)): a row only when it left something to jsi's machine, N its fallback list's
+  # entries of the class (rows.tsv's FALLBACK-LIST: a unit, or a kind of function run there); :fallback-rows and the sums by
+  # class derived from it, never stored
+  awk -F'\t' '
+    function sorted(a, ks,   x, m, i, j, t) { m = 0; for (x in a) ks[++m] = x
+      for (i = 1; i <= m; i++) for (j = i + 1; j <= m; j++) if (ks[j] < ks[i]) { t = ks[i]; ks[i] = ks[j]; ks[j] = t }; return m }
+    { n++; r[$2]++; if ($2 == "refused") c[$3]++
+      if ($5 != "-") { delete k1; k = split($5, l, ","); for (i = 1; i <= k; i++) { split(l[i], q, "/"); k1[q[1]]++ }
+        m = sorted(k1, kk); t = ""; for (i = 1; i <= m; i++) t = t (i > 1 ? " " : "") "\"" kk[i] "\" " k1[kk[i]]
+        fb[$1] = "{" t "}" } }
+    END { printf "{:runs %d :equal %d :different %d :refused {", n, r["equal"], r["different"]
+          m = sorted(c, ks); for (i = 1; i <= m; i++) printf "%s:%s %d", (i > 1 ? " " : ""), ks[i], c[ks[i]]
+          printf "}\n :fallbacks {"
+          m = sorted(fb, ks2); for (i = 1; i <= m; i++) printf "\n  \"%s\" %s", ks2[i], fb[ks2[i]]
+          printf "}}\n" }' "$1/rows.tsv"
+}
+
+js_run_record_hold() { # GOT REC: the run's record GOT held to REC, all of it; 1 when REC is missing or differs, its first lines
+  # that differ shown
+  [ -f "$2" ] || { echo "   FAIL no record ${2#$root/} (its run with --record)"; return 1; }
+  [ "$1" = "$(grep -v '^;;' "$2")" ] && return 0
+  echo "   FAIL the run's record is not ${2#$root/}'s (< the record's, > the run's):"
+  diff <(grep -v '^;;' "$2") <(printf '%s\n' "$1") | grep '^[<>]' | head -8 | sed 's/^/      /'
+  return 1
+}
+
+js_run_runtime() { # W CORE: the units the evaluator lowered at run time (W/rt, CORE_JS_DUMP's: each one's IR, text, goal,
+  # strictness and key, its lowering's canonical text; queue 821, §29.15), the distinct ones judged by J-S1's judge (arbace.kernel.js
+  # judge: round trip, lift, flow, table, the header's :key jsi's key of the text at its goal and strictness) and the lowering at
+  # run time held to the kernel's lowering of the same IR, operation for operation (CORE's core-canon); 1 when one fails or differs
+  local w=$1 core=$2 d=$1/rt j=$1/rtj f b h g st key n=0 m=0 bad=0 id
+  mkdir -p "$j/core"; : > "$j/list"; : > "$j/prints"; : > "$j/seen"
+  for f in "$d"/*.ir; do
+    [ -f "$f" ] || continue
+    b=${f%.ir}; n=$((n + 1))
+    h=$(cat "$f" "$b.src" | sha256sum | cut -c1-16)
+    grep -qx "$h" "$j/seen" && continue
+    echo "$h" >> "$j/seen"; id=r$h
+    read -r g st key < "$b.goal"
+    # the judge's GOAL (sloppy, strict or module; queue 821's review, M1): a module made at run time (the Bun host's CommonJS
+    # and data modules' texts) is listed module, any other unit by its strictness
+    [ "$g" = module ] && st=module
+    printf '%s	%s	%s
+' "$id" "$st" "$b.src" >> "$j/list"
+    { printf ';; unit %s
+' "$id"; cat "$f"; } >> "$j/prints"
+    cp "$b.canon" "$j/$id.canon"
+  done
+  m=$(wc -l < "$j/list")
+  [ "$m" -gt 0 ] || { echo "core.js run: no unit made at run time"; return 0; }
+  (cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-2GiB} arbace_tool -m arbace.kernel.js judge "$root" "$j/list" "$j/prints" "$j/rows" "$j/core") \
+    > "$j/judge" 2> "$j/judge.err" || true
+  tail -1 "$j/judge" | grep -q '^core\.js: [0-9]* units: ' || { echo "   FAIL the judge of the units made at run time: no trailer"; tail -3 "$j/judge.err"; return 1; }
+  grep '^   FAIL' "$j/judge" | head -20
+  while IFS=$'\t' read -r id v _; do
+    if [ "$v" != pass ]; then bad=$((bad + 1)); continue; fi
+    "$core" core-canon "$j/core/$id.core" | tail -n +2 > "$j/$id.kernel"
+    cmp -s "$j/$id.kernel" "$j/$id.canon" || { bad=$((bad + 1)); echo "   FAIL run-time unit $id: the lowering at run time is not the kernel's ($(diff "$j/$id.kernel" "$j/$id.canon" | grep -m1 '^[<>]' | cut -c1-160))"; }
+  done < "$j/rows"
+  echo "core.js run: $n units lowered at run time ($m distinct): $(grep -c $'\tpass\t' "$j/rows") passed J-S1's judge, the lowering at run time the kernel's in $((m - bad)) of $m"
+  [ $bad = 0 ] && [ "$(wc -l < "$j/rows")" = "$m" ]
+}
+
+run_js_run() {
+  local which=essential jobs=3 record= w t262 exe core i rc=0 lrc=0 n t0 got rec=$root/test/core/kernel/js-run-results.edn st
+  local -a pids
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --essential) which=essential; shift ;;
+      --jobs) jobs=$2; shift 2 ;;
+      --record) record=1; shift ;;
+      *) echo "core-kernel js-run: [--essential] [--jobs N] [--record]" >&2; return 2 ;;
+    esac
+  done
+  t0=$(date -u +%s)
+  . "$root/bin/lib/repr-js/corpora.bash"
+  . "$root/bin/lib/repr-js/build.bash"
+  jsi_build || return 1; exe=$(jsi_exe)
+  if [ -n "${CORE_JS_EXE:-}" ]; then core=$CORE_JS_EXE; else "$root/bin/lib/core/js-build" --ensure || return 1; core=$root/.tmp/core-js/jscore; fi
+  w=$work/js-run; rm -rf "${w:?}"; mkdir -p "$w/s" "$w/plan"
+  t262=$(jscorp_root test262) || return 1
+  # the plan: jsi's check's, its essential IDs (jsi's own cases apart)
+  ( work=$w/plan; . "$root/bin/lib/jsi/check.bash"; jsi_check_plan "$t262" ) > "$w/plan.tsv" || return 1
+  grep -v '^#' "$root/test/js/essential-eval.txt" | awk 'NF { print $1 }' | LC_ALL=C sort -u > "$w/essential.txt"
+  awk -F'\t' -v R="$t262" 'NR == FNR { want[$1] = 1; next } ($1 in want) && $2 == "run" { print $1 "\t" $4 "\t" ($3 ~ /^\// ? $3 : R "/" $3) "\t" $5 }' \
+    "$w/essential.txt" "$w/plan.tsv" > "$w/runs.tsv"
+  # the error each negative test of the runs expects (the plan's NEG-PHASE and NEG-TYPE)
+  awk -F'\t' -v OFS='\t' 'NR == FNR { want[$1] = 1; next } ($1 in want) && $2 == "run" && $6 != "" { print $1, $6, $7 }' \
+    "$w/essential.txt" "$w/plan.tsv" > "$w/expect.tsv"
+  grep '^own:' "$w/essential.txt" | while read -r i; do printf '%s\tsloppy\t%s\t-\n' "$i" "$root/test/js/jsi/run/${i#own:}.js"; done > "$w/own-runs.tsv"
+  n=$(( $(wc -l < "$w/runs.tsv") + $(wc -l < "$w/own-runs.tsv") ))
+  [ "$n" = "$(wc -l < "$w/essential.txt")" ] || { echo "   FAIL the plan: $n runs for $(wc -l < "$w/essential.txt") essential IDs"; return 1; }
+  # the units, lowered and judged (§29.3), the index
+  cat "$w/runs.tsv" "$w/own-runs.tsv" > "$w/all-runs.tsv"
+  js_run_units "$w" "$t262" "$w/all-runs.tsv"
+  js_shards "$w" "$jobs" "$w/core" || return 1
+  js_run_index "$w"
+  (cd "$w/core" && grep -l ':js :eval[ }]' -- *.core 2>/dev/null | sed 's/\.core$//') > "$w/eval-units.txt" || true
+  echo "core.js run: $(wc -l < "$w/units.tsv") units for $n runs: $(grep -c $'\t-\t' "$w/index.tsv" || true) left to jsi's machine by the lowering, $(( $(wc -l < "$w/units.tsv") - $(wc -l < "$w/index.tsv") )) rejected by jsi's front end"
+  # the lowering at run time (queue 821, §29.15) held to the kernel's on every unit lowered ahead, operation for operation
+  ( ulimit -v 4194304; js_run_clean; js_run_dump_env; exec "$core" lower-check "$w/index.tsv" ) > "$w/lower-check.txt" 2>&1 && st=0 || st=$?
+  echo "core.js run: the lowering at run time the kernel's on $(grep -c '^same ' "$w/lower-check.txt") of $(awk -F'\t' 'NF == 3 && $3 != "-"' "$w/index.tsv" | wc -l) units lowered ahead"
+  [ $st = 0 ] || { grep -v '^same ' "$w/lower-check.txt" | head -5 | sed 's/^/   FAIL lower-check: /' | cut -c1-240; lrc=1; }
+  mkdir -p "$w/rt"; export JS_RUN_DUMP=$w/rt
+  # the runs: test262's and QuickJS's in JOBS shards, each on jsi and on the evaluator; jsi's own cases apart
+  awk -v j="$jobs" -v d="$w/s" '{ print > (d "/r" (NR % j) ".tsv") }' "$w/runs.tsv"
+  pids=()
+  for ((i = 0; i < jobs; i++)); do
+    [ -s "$w/s/r$i.tsv" ] || continue
+    js_run_batch "$exe" "$w/s/r$i.tsv" "$w/s/j$i.out" "$t262" > "$w/s/j$i.status" & pids+=($!)
+    js_run_batch "$core" "$w/s/r$i.tsv" "$w/s/c$i.out" "$t262" "$w/index.tsv" "$w/s/c$i.log" > "$w/s/c$i.status" & pids+=($!)
+  done
+  for i in "${pids[@]}"; do wait "$i" || rc=1; done
+  cat "$w"/s/*.status
+  W_ESS=$w/essential.txt js_run_own "$exe" "$w/s/jown.out"
+  W_ESS=$w/essential.txt js_run_own "$core" "$w/s/cown.out" "$w/index.tsv" "$w/s/cown.log"
+  [ $rc = 0 ] || { echo "core.js run: a shard failed, no counts"; return 1; }
+  unset JS_RUN_DUMP
+  cat "$w"/s/j*.out | LC_ALL=C sort > "$w/jsi.out"
+  cat "$w"/s/c*.out | LC_ALL=C sort > "$w/core.out"
+  sort -u "$w"/s/c0.log > "$w/units.log"
+  [ "$(wc -l < "$w/core.out")" = "$n" ] && [ "$(wc -l < "$w/jsi.out")" = "$n" ] ||
+    { echo "   FAIL rows: jsi $(wc -l < "$w/jsi.out"), the evaluator $(wc -l < "$w/core.out"), for $n runs"; return 1; }
+  js_run_judge "$w"
+  awk -F'\t' '$2 == "different" { print "   DIFF " $1 ": jsi " $9 ", the evaluator " $10 }' "$w/rows.tsv" | head -40
+  js_run_census "$w" "$which"
+  js_run_runtime "$w" "$core" || rc=1
+  [ $lrc = 0 ] || rc=1
+  echo "core.js run: $n runs ($which, $jobs jobs), $(( $(date -u +%s) - t0 )) s"
+  awk -F'\t' '$2 == "different" { e = 1 } END { exit e }' "$w/rows.tsv" || rc=1
+  # a run whose outcome on both sides its test does not expect, its file rejected or (test262's) any other: no verdict (queue 866)
+  awk -F'\t' '$3 == "rejected" || $3 == "unexpected" { print "   FAIL " $1 ": " $9 ", which its test does not expect"; e = 1 } END { exit e }' "$w/rows.tsv" || rc=1
+  # the steps held (queue 797d, M2 of 797's review): every row's step count jsi's, else the run fails (the record is written only
+  # after a run that holds them all)
+  awk -F'\t' '$6 != "=" { split($6, p, "/"); print "   STEPS " $1 ": jsi " p[1] " steps, the evaluator " p[2] }' "$w/rows.tsv" | head -20
+  awk -F'\t' '$6 != "=" { e = 1 } END { exit e }' "$w/rows.tsv" || rc=1
+  got=$(js_run_record_line "$w")
+  if [ -n "$record" ]; then
+    [ $rc = 0 ] || { echo "core.kernel js-run: not recorded: the run failed"; return 1; }
+    { printf '%s\n' ";; CR11's JavaScript evaluator on the core over jsi's essential eval plan (doc/core/SPEC.md §29.8; bin/core-kernel" \
+        ";; js-run --essential --record): each run on jsi and on the evaluator, judged by jsi's verdict. Generated: :runs, :equal," \
+        ";; :different, :refused CLASS -> runs, :fallbacks ROW -> CLASS -> its units or kinds of function left to jsi's machine (a row" \
+        ";; only when it left one; the rows with one and the sums by class derived, never stored: the shape every crop shares)."
+      echo "$got"; } > "$rec"
+    echo "core.kernel js-run: recorded test/core/kernel/js-run-results.edn"
+  else
+    js_run_record_hold "$got" "$rec" || rc=1
+  fi
+  return $rc
+}
+
+js_run_ran() { # LOG SOURCE: whether the evaluator entered a function of SOURCE's unit (corejs's "ran SOURCE GOAL" line)
+  grep -q "^ran $2 " "$1" 2>/dev/null
+}
+
+js_run_printed_diff() { # JSI CORE: the first line the two printed outputs differ at, "printed: jsi \"X\", the evaluator \"Y\""
+  awk 'NR == FNR { a[FNR] = $0; n = FNR; next } { b[FNR] = $0; m = FNR }
+       END { k = (n > m ? n : m); for (i = 1; i <= k; i++) if (!(i in a) || !(i in b) || a[i] != b[i]) {
+               printf "printed: jsi \"%s\", the evaluator \"%s\"\n", (i in a ? a[i] : "<none>"), (i in b ? b[i] : "<none>"); exit } }' "$1" "$2"
+}
+
+js_run_one() { # W SUB CASE INDEX [ENV=V...] [-- ARGS...]: CASE's run (a line of W/runs.tsv) on the evaluator with INDEX (and the
+  # environment and run-batch's arguments given), judged against jsi's row in W/jsi.out: "RESULT:FALLBACKS STEPS" on stdout
+  local w=$1 sub=$2 id=$3 idx=$4 c; shift 4
+  local -a env=() args=()
+  while [ $# -gt 0 ] && [ "$1" != -- ]; do env+=("$1"); shift; done
+  [ "${1:-}" = -- ] && { shift; args=("$@"); }
+  c=$w/$sub; rm -rf "$c"; mkdir -p "$c"
+  awk -F'\t' -v id="$id" '$1 == id' "$w/runs.tsv" > "$c/runs.tsv"
+  cp "$w/units.tsv" "$w/eval-units.txt" "$c/"
+  awk -F'\t' -v id="$id" '$1 == id' "$w/expect.tsv" > "$c/expect.tsv"
+  awk -F'\t' -v id="$id" '$1 == id' "$w/run-units.tsv" > "$c/run-units.tsv"
+  awk -F'\t' -v id="$id" '$1 == id' "$w/jsi.out" > "$c/jsi.out"
+  ( ulimit -v 4194304; js_run_clean; export CORE_JS_UNITS=$idx CORE_JS_LOG=$c/units.log; [ ${#env[@]} = 0 ] || export "${env[@]}"
+    exec "$core" run-batch --harness "$t262/harness" ${args[@]+"${args[@]}"} "$c/runs.tsv" ) > "$c/core.out" 2> "$c/core.err" || true
+  [ -s "$c/core.out" ] || { echo "norow:-"; return; }
+  touch "$c/units.log"; sort -u -o "$c/units.log" "$c/units.log"
+  js_run_judge "$c"
+  # the printed output too (jsi run --zone utc against jsi's, W/out/CASE.jsi): a run that prints otherwise is different
+  local f g=
+  f=$(cut -f3 "$c/runs.tsv"); [ "$(cut -f2 "$c/runs.tsv")" = quickjs-module ] && g=--module
+  ( cd "$root" && ulimit -v 4194304; js_run_clean; export CORE_JS_UNITS=$idx CORE_JS_LOG=$c/run.log; [ ${#env[@]} = 0 ] || export "${env[@]}"
+    exec "$core" run --zone utc $g ${args[@]+"${args[@]}"} "$f" ) > "$c/printed" 2>/dev/null || true
+  local why=
+  if ! cmp -s "$c/printed" "$w/out/$id.jsi"; then
+    awk -F'\t' -v OFS='\t' '$2 == "equal" || $2 == "refused" { $2 = "different"; $5 = "-" } { print }' "$c/rows.tsv" > "$c/rows.p"
+    mv "$c/rows.p" "$c/rows.tsv"
+    why=" $(js_run_printed_diff "$w/out/$id.jsi" "$c/printed")"
+  fi
+  # the cause (queue 797d, L3 of 797's review): the evaluator's outcome when it is not jsi's, the printed output's first line
+  # that differs
+  WHY=$why awk -F'\t' '{ print $2 ":" ($2 == "refused" ? $5 : "-") " " $6 ($9 != $10 ? " outcome: " $10 : "") ENVIRON["WHY"] }' "$c/rows.tsv"
+}
+
+js_run_rejected() { # W: the rule of a run without a unit (queue 866, J-S4-D10), on both sides: one program the front end rejects,
+  # listed as the test that expects it (refused no-unit), as one that expects nothing, another type or the error at run time or at
+  # resolution (each refused rejected), and a program it takes whose harness file it rejects (refused unexpected); 1 when a row is
+  # classed otherwise
+  local c=$1/c-rejected rc=0 id phase type want got e
+  rm -rf "$c"; mkdir -p "$c"; printf 'var x = ;\nprint("never");\n' > "$c/rejected.js"
+  : > "$c/runs.tsv"; : > "$c/expect.tsv"; : > "$c/eval-units.txt"; : > "$c/units.tsv"; : > "$c/run-units.tsv"; : > "$c/want.tsv"
+  # a harness whose file the front end rejects, for a program it takes: nothing of the test runs, on either side
+  mkdir -p "$c/t262/harness"; cp "$t262/harness/assert.js" "$t262/harness/sta.js" "$c/t262/harness/"
+  printf 'function broken( {\n' > "$c/t262/harness/broken.js"; printf 'var x = 1;\n' > "$c/valid.js"
+  printf 'test262:harness\tsloppy\t%s\tbroken.js\n' "$c/valid.js" >> "$c/runs.tsv"; printf 'test262:harness\tunexpected\n' >> "$c/want.tsv"
+  while read -r id phase type want; do
+    printf '%s\traw\t%s\t-\n' "$id" "$c/rejected.js" >> "$c/runs.tsv"; printf '%s\t%s\n' "$id" "$want" >> "$c/want.tsv"
+    [ "$phase" = - ] || printf '%s\t%s\t%s\n' "$id" "$phase" "$type" >> "$c/expect.tsv"
+  done <<'REJECTED'
+expected parse SyntaxError no-unit
+expected-nothing - - rejected
+expected-type parse ReferenceError rejected
+expected-phase runtime SyntaxError rejected
+expected-resolution resolution SyntaxError rejected
+REJECTED
+  : > "$c/index.tsv"
+  js_run_batch "$exe" "$c/runs.tsv" "$c/jsi.out" "$c/t262" || return 1
+  js_run_batch "$core" "$c/runs.tsv" "$c/core.out" "$c/t262" "$c/index.tsv" "$c/units.log" || return 1
+  touch "$c/units.log"; js_run_judge "$c"
+  while IFS=$'\t' read -r id want; do
+    got=$(awk -F'\t' -v id="$id" '$1 == id { print $2 " " $3 }' "$c/rows.tsv"); e="refused $want"
+    if [ "$got" = "$e" ]; then printf '   ok   control rejected, %s: %s\n' "$id" "$got"
+    else printf '   FAIL control rejected, %s: %s [%s]\n' "$id" "${got:-no row}" "$e"; rc=1; fi
+  done < "$c/want.tsv"
+  return $rc
+}
+
+run_js_run_sample() {
+  local w t262 exe core rc=0 f n g ok got want cs u
+  . "$root/bin/lib/repr-js/corpora.bash"
+  . "$root/bin/lib/repr-js/build.bash"
+  jsi_build || return 1; exe=$(jsi_exe)
+  if [ -n "${CORE_JS_EXE:-}" ]; then core=$CORE_JS_EXE; else "$root/bin/lib/core/js-build" --ensure || return 1; core=$root/.tmp/core-js/jscore; fi
+  w=$work/js-run-sample; rm -rf "${w:?}"; mkdir -p "$w/s" "$w/out"
+  t262=$(jscorp_root test262) || return 1
+  # the cases: jsi's own run cases and §29.4's samples, each run without the harness (run-batch's raw, a module quickjs-module)
+  for f in "$root"/test/js/jsi/run/*.js; do printf 'own:%s\traw\t%s\t-\n' "$(basename "$f" .js)" "$f"; done > "$w/runs.tsv"
+  for n in js_sample js_sample_strict js_sample_wind js_sample_runtime; do printf '%s\traw\t%s\t-\n' "$n" "$root/test/core/kernel/$n.js"; done >> "$w/runs.tsv"
+  printf 'js_sample_module\tquickjs-module\t%s\t-\n' "$root/test/core/kernel/js_sample_module.js" >> "$w/runs.tsv"
+  # the lone surrogates' case (queue 797d, H1 of 797's review): strings, a key and a template holding unpaired surrogates, every
+  # code unit printed: the kept text must carry them to the evaluator (the kernel's escape, corejs's reader)
+  printf 'js_sample_lone\traw\t%s\t-\n' "$root/test/core/kernel/js_sample_lone.js" >> "$w/runs.tsv"
+  # the agents case (CR11-J9 (a)): a worker agent spinning in a loop of the evaluator's with no call, its 100 statements a
+  # turn; the main agent starts it and ends (no wait: its steps its own, not the worker's timing), the run's end stops the
+  # cluster, and the worker, which no check stops before its 1,024th step, reaches its loop and must stop there (rt.AOTStep's
+  # check), else jsi's join gives up after 10 s ("aborted: the run's agents did not stop"). The worker's text written in $w/s,
+  # the main's literal the same text, the worker a unit of the run (W/agent-units.tsv)
+  local body i
+  body=; for i in $(seq 100); do body+='x = (x * 31 + 7) % 1000003; '; done
+  printf 'var x = 1; for (;;) { %s}\n' "$body" > "$w/s/js_sample_agents_worker.js"
+  { echo "// js-run-sample's agents case (doc/core/SPEC.md §29.10): a worker agent spinning in a loop with no call, stopped at the"
+    echo "// run's end by the cluster's stop (CR11-J9 (a)); src is js_sample_agents_worker.js's text, byte for byte"
+    printf "var src = '%s\\\\n';\n" "$(cat "$w/s/js_sample_agents_worker.js")"
+    echo '$262.agent.start(src);'
+    echo "print('a worker started: ' + src.length + ' characters');"; } > "$w/s/js_sample_agents.js"
+  printf 'js_sample_agents\traw\t%s\t-\n' "$w/s/js_sample_agents.js" >> "$w/runs.tsv"
+  printf 'js_sample_agents\tsloppy\t%s\n' "$w/s/js_sample_agents_worker.js" > "$w/agent-units.tsv"
+  js_run_units "$w" "$t262" "$w/runs.tsv"
+  js_shards "$w" 2 "$w/core" > "$w/shards.out" || { cat "$w/shards.out"; return 1; }
+  js_run_index "$w"
+  (cd "$w/core" && grep -l ':js :eval[ }]' -- *.core 2>/dev/null | sed 's/\.core$//') > "$w/eval-units.txt" || true
+  ( ulimit -v 4194304; exec "$exe" run-batch --harness "$t262/harness" "$w/runs.tsv" ) > "$w/jsi.out" 2> "$w/jsi.err" || true
+  # the evaluator's run dumps the units it makes at run time (queue 821's review, M1), judged after the cases
+  mkdir -p "$w/rt"
+  ( ulimit -v 4194304; js_run_clean; export CORE_JS_UNITS=$w/index.tsv CORE_JS_LOG=$w/units.log; JS_RUN_DUMP=$w/rt js_run_dump_env
+    exec "$core" run-batch --harness "$t262/harness" "$w/runs.tsv" ) > "$w/core.out" 2> "$w/core.err" || true
+  sort -u -o "$w/units.log" "$w/units.log"
+  [ "$(wc -l < "$w/core.out")" = "$(wc -l < "$w/runs.tsv")" ] && [ "$(wc -l < "$w/jsi.out")" = "$(wc -l < "$w/runs.tsv")" ] ||
+    { echo "   FAIL rows: jsi $(wc -l < "$w/jsi.out"), the evaluator $(wc -l < "$w/core.out"), for $(wc -l < "$w/runs.tsv") cases"; return 1; }
+  js_run_judge "$w"
+  # each case: its row (equal, its steps jsi's; js_sample's direct eval and js_sample_runtime's code made at run time lowered
+  # then, queue 821: equal, J-S2's refused run-time/core.eval no more) and its printed output on both sides (jsi run --zone utc
+  # [--module])
+  while IFS=$'\t' read -r n r c nf fl st _; do
+    want=equal
+    got=$r; [ "$r" = refused ] && got="refused $fl"
+    f=$(awk -F'\t' -v id="$n" '$1 == id { print $3 }' "$w/runs.tsv")
+    g=; [ "$n" = js_sample_module ] && g=--module
+    (cd "$root" && ulimit -v 4194304 && exec "$exe" run --zone utc $g "$f") > "$w/out/$n.jsi" 2>/dev/null || true
+    (cd "$root" && ulimit -v 4194304 && js_run_clean && CORE_JS_UNITS=$w/index.tsv CORE_JS_LOG=$w/out/$n.log exec "$core" run --zone utc $g "$f") \
+      > "$w/out/$n.core" 2> "$w/out/$n.err" || true
+    # the printed output is the verdict's too (queue 797d): a run that prints otherwise is different, never equal
+    cmp -s "$w/out/$n.jsi" "$w/out/$n.core" || got="different ($(js_run_printed_diff "$w/out/$n.jsi" "$w/out/$n.core"))"
+    # the agents case's worker ran on the evaluator (queue 797d, M3 of 797's review): its unit's "ran" line, since rt counts the
+    # main agent's functions alone
+    [ "$n" = js_sample_agents ] && ! js_run_ran "$w/out/$n.log" "$w/s/js_sample_agents_worker.js" && got="$got, its worker not on the evaluator"
+    # the code made at run time on the evaluator (queue 821): its units lowered and attached then ("run-time GOAL STRICTNESS KEY
+    # N" lines), none left to jsi's machine (rt's count of the functions it ran, the row's, is 0 besides)
+    case $n in js_sample|js_sample_runtime)
+      grep -q '^run-time ' "$w/out/$n.log" 2>/dev/null || got="$got, no unit made at run time on the evaluator"
+      ! grep -q '^jsi-run-time ' "$w/out/$n.log" 2>/dev/null || got="$got, a unit made at run time left to jsi's machine" ;;
+    esac
+    ok=1; [ "$got" = "$want" ] && [ "$st" = = ] || ok=0
+    [ $ok = 1 ] || rc=1
+    printf '   %s case %s: %s (%s), steps %s, the printed output %s\n' "$([ $ok = 1 ] && echo 'ok  ' || echo FAIL)" "$n" "$got" "$want" \
+      "$([ "$st" = = ] && echo "jsi's" || echo "$st")" "$(cmp -s "$w/out/$n.jsi" "$w/out/$n.core" && echo "jsi's" || echo DIFFERS)"
+  done < "$w/rows.tsv"
+  # the units made at run time (the run-batch run's dump): each distinct one judged by J-S1's judge and the lowering at run time
+  # held to the kernel's (queue 821's review, M1: every verb, not the essential run alone)
+  js_run_runtime "$w" "$core" || rc=1
+  # the controls (§29.10): each changes the evaluator's input or its run, must be found, and is held to its check's prefix
+  cs=$w/ctl; mkdir -p "$cs"
+  u() { awk -F'\t' -v id="$1" 'NR == FNR { if ($1 == id && !k) k = $2; next } $1 == k { print $3 }' "$w/run-units.tsv" "$w/units.tsv" | head -1; }
+  local cc tc ctl_src
+  cc=$w/core/$(awk -F'\t' -v s="$(u own:control)" '$3 == s { print $1 }' "$w/units.tsv").core
+  tc=$w/core/$(awk -F'\t' -v s="$(u own:tail-calls)" '$3 == s { print $1 }' "$w/units.tsv").core
+  ctl_src=$(u own:control)
+  grep -q ':op "==="} :loc \[:js 262 269\]' "$cc" || { echo "   FAIL control.js's unit is not the one the controls know"; return 1; }
+  mkidx() { awk -F'\t' -v OFS='\t' -v s="$1" -v c="$2" '$1 == s { if (c == "") next; $3 = c } { print }' "$w/index.tsv" > "$3"; }
+  sed 's/\(:op \)"==="\(} :loc \[:js 262 269\]\)/\1"!=="\2/' "$cc" > "$cs/op.core"
+  sed 's/obj.send \[%23 %30\]/obj.send [%30 %23]/' "$cc" > "$cs/swap.core"
+  # the finally's region: the block holding control.js's print("cleanup") (its finally clause), emptied (queue 797d, L3: found
+  # by its content, not by an id the lowering may move)
+  local fid
+  fid=$(awk '/\(block nil \[\] :id [0-9]+$/ { b = $NF } /:value "cleanup"/ { print b; exit }' "$cc")
+  awk -v id="$fid" '$0 ~ "\\(block nil \\[\\] :id " id "$" { skip = 1; print; next } skip && /^ *\)$/ { skip = 0 } !skip' "$cc" > "$cs/finally.core"
+  grep -q ':value "cleanup"' "$cs/finally.core" && { echo "   FAIL control finally: the finally's region (print(\"cleanup\")) not emptied"; rc=1; }
+  # swapped (M1 of 797's review): control.js's index line given closures.js's core text, another source's unit
+  awk -F'\t' -v s="$(u own:closures)" '$1 == s { print $3 }' "$w/index.tsv" > "$cs/swapped.path"
+  # unescaped (H1): the lone case's kept text with its escapes made ?, the text the old writer wrote
+  local lc
+  lc=$w/core/$(awk -F'\t' -v s="$(u js_sample_lone)" '$3 == s { print $1 }' "$w/units.tsv").core
+  sed 's/\\u[dD][89abAB][0-9a-fA-F][0-9a-fA-F]/?/g; s/\\u[dD][c-fC-F][0-9a-fA-F][0-9a-fA-F]/?/g' "$lc" > "$cs/unescaped.core"
+  sed 's/ :tail true//' "$tc" > "$cs/tail.core"
+  sed 's/(op \[%0\] core.const /(op [%0] core.constant /' "$cc" > "$cs/unknown.core"
+  sed '1s/:strictness :sloppy/:strictness :strict/' "$cc" > "$cs/key.core"
+  local name case_ idx expect res
+  local phrase
+  while IFS='|' read -r name case_ expect phrase; do
+    case $name in
+      op|swap|finally|unknown|key) cmp -s "$cs/$name.core" "$cc" && { echo "   FAIL control $name changed nothing"; rc=1; continue; }
+                                   mkidx "$ctl_src" "$cs/$name.core" "$cs/$name.idx"; res=$(js_run_one "$w" "c-$name" "$case_" "$cs/$name.idx") ;;
+      tail) cmp -s "$cs/tail.core" "$tc" && { echo "   FAIL control tail changed nothing"; rc=1; continue; }
+            mkidx "$(u own:tail-calls)" "$cs/tail.core" "$cs/tail.idx"; res=$(js_run_one "$w" c-tail "$case_" "$cs/tail.idx") ;;
+      withheld) mkidx "$ctl_src" "" "$cs/withheld.idx"; res=$(js_run_one "$w" c-withheld "$case_" "$cs/withheld.idx") ;;
+      lowering) awk -F'\t' -v OFS='\t' -v s="$ctl_src" '$1 == s { $3 = "-"; $4 = "lift"; $5 = "-"; $6 = "a control: the lowering refused" } { print }' \
+                  "$w/index.tsv" > "$cs/lowering.idx"; res=$(js_run_one "$w" c-lowering "$case_" "$cs/lowering.idx") ;;
+      aot-disable) res=$(js_run_one "$w" c-aot-disable "$case_" "$w/index.tsv" -- --aot-disable) ;;
+      unregistered) res=$(js_run_one "$w" c-unregistered "$case_" "$w/index.tsv" CORE_JS_UNITS=) ;;
+      swapped) mkidx "$ctl_src" "$(cat "$cs/swapped.path")" "$cs/swapped.idx"; res=$(js_run_one "$w" c-swapped "$case_" "$cs/swapped.idx") ;;
+      unescaped) cmp -s "$cs/unescaped.core" "$lc" && { echo "   FAIL control unescaped changed nothing"; rc=1; continue; }
+                 mkidx "$(u js_sample_lone)" "$cs/unescaped.core" "$cs/unescaped.idx"; res=$(js_run_one "$w" c-unescaped "$case_" "$cs/unescaped.idx") ;;
+      agents-withheld) mkidx "$w/s/js_sample_agents_worker.js" "" "$cs/agents.idx"
+                       (cd "$root" && ulimit -v 4194304 && js_run_clean && CORE_JS_UNITS=$cs/agents.idx CORE_JS_LOG=$cs/agents.log \
+                         exec "$core" run --zone utc "$w/s/js_sample_agents.js") > "$cs/agents.out" 2>&1 || true
+                       if js_run_ran "$cs/agents.log" "$w/s/js_sample_agents_worker.js"; then res="ran: the worker on the evaluator"
+                       else res="not-ran: the worker not on the evaluator (the case fails)"; fi ;;
+      # the lowering at run time (queue 821, §29.15): off (J-S2's behavior), its mutants (a call's arguments reversed, a finally
+      # dropped), and a refusal, which must leave the unit to jsi's machine counted and named, never silent
+      runtime-off) res=$(js_run_one "$w" c-runtime-off "$case_" "$w/index.tsv" CORE_JS_RUNTIME=off) ;;
+      runtime-swap) res=$(js_run_one "$w" c-runtime-swap "$case_" "$w/index.tsv" CORE_JS_LOWER_FAULT=swap-args) ;;
+      runtime-finally) res=$(js_run_one "$w" c-runtime-finally "$case_" "$w/index.tsv" CORE_JS_LOWER_FAULT=drop-finally) ;;
+      runtime-refused) res=$(js_run_one "$w" c-runtime-refused "$case_" "$w/index.tsv" CORE_JS_LOWER_FAULT=refuse)
+                       grep -q '^jsi-run-time .* op js.func ' "$w/c-runtime-refused/units.log" || res="unnamed: $res" ;;
+      step-off) res=$(js_run_one "$w" c-step-off "$case_" "$w/index.tsv" CORE_JS_STEP=off)
+                [ "${res##* }" = = ] || res="steps-differ: $res" ;;
+    esac
+    if [ "${res#"$expect"}" != "$res" ] && { [ -z "$phrase" ] || [ "${res#*"$phrase"}" != "$res" ]; }; then
+      printf '   ok   control %s: %s [%s%s]\n' "$name" "$res" "$expect" "${phrase:+, $phrase}"
+    else printf '   FAIL control %s: %s [%s%s]\n' "$name" "$res" "$expect" "${phrase:+, $phrase}"; rc=1; fi
+  done <<'CONTROLS'
+op|own:control|different:|printed: jsi "00 10 20", the evaluator "30"
+swap|own:control|different:|printed: jsi "00 10 20", the evaluator "10 00 20"
+finally|own:control|different:|printed: jsi "cleanup"
+tail|own:tail-calls|different:|outcome: threw RangeError: Maximum call stack size exceeded
+unknown|own:control|refused:op/core.constant
+key|own:control|refused:key/unit.js
+withheld|own:control|refused:absent/-
+lowering|own:control|refused:lift/-
+aot-disable|own:control|refused:unattached/-
+unregistered|own:control|refused:nocount/-
+step-off|own:control|steps-differ: equal:-
+swapped|own:control|refused:key/unit.js|
+unescaped|js_sample_lone|different:|printed: jsi "1 55296 57343
+agents-withheld|js_sample_agents|not-ran:|
+runtime-off|js_sample_runtime|refused:run-time/core.eval|
+runtime-swap|js_sample_runtime|different:|printed: jsi "21,20,1-2,function|undefined|19:14|0f1ffe3f|123/xyz|
+runtime-finally|js_sample_runtime|different:|printed: jsi "21,20,1-2,function|undefined|19:14|0f1ffe3f|
+runtime-refused|js_sample_runtime|refused:run-time/core.eval|
+CONTROLS
+  js_run_rejected "$w" || rc=1
+  echo "core.js run sample: $(wc -l < "$w/rows.tsv") cases, 24 controls: $([ $rc = 0 ] && echo ok || echo FAIL)"
+  return $rc
+}

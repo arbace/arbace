@@ -1,0 +1,42 @@
+#!/bin/bash
+# The core's evaluator over wai's machine (doc/core/SPEC.md §22.6; CR11-4 (a)) built as wai's check --aot builds its AOT
+# programs (bin/lib/wai/aot.bash): wai's light driver's printed module (bin/wai light: go/arbace/wai with its twin surface,
+# go/arbace/wai/twin.ae, and test/wasm/wai-driver) copied, the Go forms of go/arbace/corewasm printed by repr/go (lines layout)
+# beside it and imported by the driver's package main, built by TamaGo's go (CGO_ENABLED=0) into .tmp/core-wasm/waicore: the
+# light driver whose modules' functions come from their units (CORE_WASM_UNITS). Keyed: .tmp/core-wasm/key holds the digest
+# of what the build is made from; --ensure keeps the build when the key is the checkout's.
+# Usage: bin/lib/core/wasm-build [--ensure]
+set -euo pipefail
+root=$(cd "$(dirname "$0")/../../.." && pwd)
+. "$root/bin/lib/tmpdir.bash"
+out=$root/.tmp/core-wasm
+goroot=${ARBACE_GOROOT:-/root/tamago-go}
+go=$goroot/bin/go
+mkdir -p "$out"; exec 9>"$out/build.lock"; flock 9
+WAI_EXE= "$root/bin/wai" light >&2
+key() {
+  (cd "$root" && {
+     find go/arbace/corewasm.ae go/arbace/corewasm bin/repr-go bin/lib/repr-go-host.bash arbace/repr/go.ae arbace/repr/go \
+       bin/lib/core/wasm-build -type f 2>"$TMPDIR/wasm-key.err" | LC_ALL=C sort | xargs -d '\n' sha256sum
+     cat .tmp/wai/key
+     printf 'go %s %s\n' "$goroot" "$(head -1 "$goroot/VERSION" 2>"$TMPDIR/wasm-key.err")"; } | sha256sum | cut -c1-64)
+}
+if [ "${1:-}" = --ensure ]; then
+  if [ -x "$out/waicore" ] && [ "$(cat "$out/key" 2>"$TMPDIR/wasm-key.err")" = "$(key)" ]; then
+    echo "kept $out/waicore (its key the checkout's)" >&2; exit 0
+  fi
+elif [ -n "${1:-}" ]; then echo "usage: bin/lib/core/wasm-build [--ensure]" >&2; exit 2
+fi
+k=$(key)
+rm -f "$out/key"
+rm -rf "$out/mod"
+cp -R "$root/.tmp/wai/print/mod" "$out/mod"
+mkdir -p "$out/mod/corewasm"
+"$root/bin/repr-go" print --layout lines --no-line-directives "$root/go/arbace/corewasm.ae" "$out/mod/corewasm" > "$out/print.log" 2>&1 \
+  || { cat "$out/print.log" >&2; exit 1; }
+printf 'package main\n\nimport _ "arbace/corewasm"\n' > "$out/mod/waidriver/zz_corewasm.go"
+(cd "$out/mod" && export GOROOT="$goroot" GOTOOLCHAIN=local GOFLAGS= GOWORK=off GO111MODULE=on GOPROXY=off CGO_ENABLED=0 \
+   GOCACHE="${WAI_GOCACHE:-$root/.tmp/wai/gocache}" GOMAXPROCS=${GOMAXPROCS:-2} &&
+   "$go" build -p 2 -trimpath -o "$out/waicore" ./waidriver/)
+printf '%s\n' "$k" > "$out/key"
+echo "built $out/waicore" >&2

@@ -1,0 +1,220 @@
+(ns arbace.kernel.control
+  "The control mark and the control dialect's checker (CR7, doc/core/SPEC.md §19.2, §19.3; D4 CRS7 (b), the user 2026-12-17):
+  every operation's definition in the core's tables carries :control, a set of :terminator :unwind :suspend :capture :join;
+  a pass's two versions of a unit keep every operation's order against every control point unless it is a value operation
+  with no mark (move-problems); a capture names its :tag and its :shots, and a :one continuation is linear (unit-problems).
+
+  -main check ROOT   the tables' marks, test/core/kernel/control-sample.core read and judged, and the controls (a move across
+                     a capture with and without the moved operation's mark, a place moved across it, a one-shot continuation
+                     used twice or escaping, a capture without :shots, a table without a mark); exit 1 on a failure"
+  (:require [arbace.kernel :as k]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(def tables ["test/core/flat.edn" "test/core/cstruct.edn" "test/core/managed.edn" "test/core/control.edn" "test/core/cr11.edn"])
+
+(def marks #{:terminator :unwind :suspend :capture :join})
+
+(defn read-table [root t] (first (k/read-forms (slurp (str root "/" t)))))
+
+(defn marks-problems
+  "Every definition of every table with its :control mark, a set of the marks; a name two tables define with one mark."
+  ([root] (marks-problems root (into {} (for [t tables] [t (read-table root t)]))))
+  ([_ by-table]
+   (let [seen (atom {})]
+     (vec (concat
+            (for [t tables o (:ops (by-table t))
+                  p (let [c (:control o) nm (str (:name o))]
+                      (cond
+                        (not (contains? o :control)) [(str t ": " nm " has no :control mark")]
+                        (not (and (set? c) (every? marks c))) [(str t ": " nm "'s :control is not a set of " (k/pr-data marks) ": " (k/pr-data c))]
+                        :else (let [prev (@seen nm)]
+                                (swap! seen assoc nm [t c])
+                                (when (and prev (not= (second prev) c))
+                                  [(str nm "'s mark " (k/pr-data c) " in " t ", " (k/pr-data (second prev)) " in " (first prev))]))))]
+              p))))))
+
+(defn defs
+  "The definitions of the core's tables by name (a string), the later table's where two define a name."
+  [root]
+  (into {} (for [t tables o (:ops (read-table root t))] [(str (:name o)) o])))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; marks where an operation stands
+
+(defn- attrs [o] (or (:attrs (k/op-opts o)) {}))
+(defn- regions [o] (or (:regions (k/op-opts o)) []))
+(defn- region-ops [o] (for [r (regions o) b (rest r) x (k/block-ops b)] x))
+
+(defn mark
+  "An operation's control mark where it stands: its definition's (none: every mark), with its regions' when it is :recursive
+  (a region's scf.yield falls through to it, so not counted)."
+  [defs o]
+  (let [d (defs (str (k/op-name o)))]
+    (cond
+      (or (nil? d) (not (contains? d :control))) marks
+      (:recursive d) (into (:control d) (mapcat #(mark defs %) (remove #(= 'scf.yield (k/op-name %)) (region-ops o))))
+      :else (:control d))))
+
+(defn pure?
+  "A value operation with no mark where it stands: it may move across a control point."
+  [defs o]
+  (let [d (defs (str (k/op-name o)))]
+    (boolean (and d (= :value (:family d)) (contains? d :control) (empty? (mark defs o))
+                  (every? #(or (= 'scf.yield (k/op-name %)) (pure? defs %)) (if (:recursive d) (region-ops o) []))))))
+
+(defn- why-not [defs o]
+  (let [d (defs (str (k/op-name o)))]
+    (cond (nil? d) "no definition (every mark assumed)"
+          (not (contains? d :control)) "no :control mark (every mark assumed)"
+          (not= :value (:family d)) "a place operation"
+          :else (str "the mark " (k/pr-data (mark defs o))))))
+
+(defn- op-id [o] (:id (k/op-opts o)))
+(defn- nm-id [o] (str (k/op-name o) " (id " (op-id o) ")"))
+
+(defn- blocks
+  "Every block of the forms, the top level as block :top: {BLOCK-ID [OP ...]}."
+  [forms]
+  (let [acc (atom {})]
+    (letfn [(walk [bid ops]
+              (swap! acc assoc bid (vec ops))
+              (doseq [o ops r (regions o) b (rest r)] (walk (:id (k/block-opts b)) (k/block-ops b))))]
+      (walk :top (filter k/op? forms)))
+    @acc))
+
+(defn move-problems
+  "A pass's NEW version of OLD judged by the rule (§19.2): every operation live in both, in the same block in both, keeps its
+  order against each control point there, unless it may move (pure?); two control points keep theirs; an operation that
+  changed its block is pure."
+  [defs old new]
+  (let [bo (blocks (:forms old)) bn (blocks (:forms new))
+        where (fn [bs] (into {} (for [[b ops] bs o ops] [(op-id o) b])))
+        wo (where bo) wn (where bn)]
+    (vec (concat
+           (for [[b ops] bn o ops :let [i (op-id o)]
+                 :when (and (contains? wo i) (not= b (wo i)) (not (pure? defs o)))]
+             (str (nm-id o) " moved to another block: " (why-not defs o)))
+           (for [[b nops] bn :when (contains? bo b)
+                 :let [oops (bo b)
+                       common (set (filter (set (map op-id oops)) (map op-id nops)))
+                       ord (fn [ops] (vec (filter #(common (op-id %)) ops)))
+                       oo (ord oops) no (ord nops)
+                       pos (into {} (map-indexed (fn [i o] [(op-id o) i]) no))]
+                 x (range (count oo)) y (range (inc x) (count oo))
+                 :let [a (oo x) c (oo y)]
+                 :when (> (long (pos (op-id a))) (long (pos (op-id c))))
+                 :let [ca (seq (mark defs a)) cc (seq (mark defs c))]
+                 :let [um (fn [o] (let [d (defs (str (k/op-name o)))] (or (nil? d) (not (contains? d :control)))))]
+                 p (cond
+                     (um a) [(str (nm-id a) " has " (why-not defs a) " and moved across " (nm-id c))]
+                     (um c) [(str (nm-id c) " has " (why-not defs c) " and moved across " (nm-id a))]
+                     (and ca cc) [(str (nm-id a) " and " (nm-id c) ", two control points, swapped")]
+                     (and cc (not (pure? defs a))) [(str (nm-id a) " moved across " (nm-id c) ": " (why-not defs a))]
+                     (and ca (not (pure? defs c))) [(str (nm-id c) " moved across " (nm-id a) ": " (why-not defs c))]
+                     :else nil)]
+             p)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; captures: :tag and :shots, a one-shot continuation linear (§19.3)
+
+(def ^:private escape-ops '#{obj.closure lazy.thunk scf.loop scf.for})
+
+(defn- uses
+  "Every use of value v under the operations xs: [[OP ANCESTORS] ...], ANCESTORS the operations between xs and it."
+  [v xs anc]
+  (mapcat (fn [o] (concat (when (some #{v} (nth o 3)) [[o anc]])
+                          (uses v (region-ops o) (conj anc o))))
+          xs))
+
+(defn capture-problems [unit]
+  (for [[_ o] (k/all-ops (filter k/op? (:forms unit))) :when (= 'dc.capture (k/op-name o))
+        :let [a (attrs o) sh (:shots a)]
+        p (cond
+            (not (string? (:tag a))) [(str (nm-id o) " has no :tag")]
+            (not (#{:one :multi} sh)) [(str (nm-id o) " has no :shots (:one or :multi): " (k/pr-data sh))]
+            (= :multi sh) nil
+            :else (let [b (second (first (regions o)))
+                        kv (ffirst (nth b 2))
+                        us (uses kv (k/block-ops b) [])
+                        [u anc] (first us)]
+                    (cond
+                      (not= 1 (count us)) [(str (nm-id o) " :shots :one: its continuation " kv " is used " (count us) " times, not once")]
+                      (some #(escape-ops (k/op-name %)) anc)
+                      [(str (nm-id o) " :shots :one: its continuation " kv " escapes: used under " (nm-id (first (filter #(escape-ops (k/op-name %)) anc))))]
+                      ;; CR7-E4 (§19.8): the suspend, the continuation carried out by an abort to the capture's own tag (a
+                      ;; yield's, §19.1), its one resume then counted at run time (CR7-C5's trap)
+                      (not (or (and (= 'dc.resume (k/op-name u)) (= kv (first (nth u 3))))
+                               (some #(and (= 'dc.abort (k/op-name %)) (= (:tag (attrs %)) (:tag a))) anc)))
+                      [(str (nm-id o) " :shots :one: its continuation " kv " is used by " (nm-id u) ", not resumed nor carried out by an abort to " (pr-str (:tag a)))]
+                      :else nil)))]
+    p))
+
+(defn unit-problems
+  "A unit's control problems: an operation no table defines, a capture's :tag or :shots, a one-shot continuation not linear."
+  [defs unit]
+  (vec (concat
+         (for [nm (sort (set (for [[_ o] (k/all-ops (filter k/op? (:forms unit)))] (str (k/op-name o)))))
+               :when (not (defs nm))]
+           (str nm " is no operation of the core's tables"))
+         (capture-problems unit))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the sample and the controls
+
+(defn- move-before
+  "The unit's text with the line holding A moved to just before the line holding B."
+  [^String t ^String a ^String b]
+  (let [ls (vec (str/split-lines t))
+        ia (first (keep-indexed (fn [i ^String l] (when (str/includes? l a) i)) ls))
+        ls2 (vec (concat (subvec ls 0 ia) (subvec ls (inc ia))))
+        ib (first (keep-indexed (fn [i ^String l] (when (str/includes? l b) i)) ls2))]
+    (str (str/join "\n" (concat (subvec ls2 0 ib) [(ls ia)] (subvec ls2 ib))) "\n")))
+
+(defn check
+  "The tables' marks, the sample and the controls: [[KIND NAME OK DETAIL] ...]."
+  [root]
+  (let [mp (marks-problems root)
+        ds (defs root)
+        f (str root "/test/core/kernel/control-sample.core")
+        t (slurp f)
+        u (k/read-unit t)
+        judge (fn [defs t2] (let [u2 (k/read-unit t2)]
+                              (or (first (:problems u2)) (first (unit-problems defs u2)) (first (move-problems defs u u2)))))
+        no-mark (update ds "obj.eq" dissoc :control)
+        ;; the rule a place operation with no mark keeps to (it never moves across a control point), held on place.cell-set
+        ;; as the sample was written: since queue 782's review (M6) its own mark is #{:unwind} (JavaScript's raising writes),
+        ;; which makes the same move two control points swapped
+        place-unmarked (assoc-in ds ["place.cell-set" :control] #{})
+        controls
+        ;; [NAME DOC DEFS TEXT WANT]: WANT nil, the change accepted; else the message's text
+        [["pure-moved" "obj.eq (no mark) moved above the capture: accepted" ds (move-before t "(op [%e] obj.eq" "(op [%r] dc.capture") nil]
+         ["unmarked-moved" "the same move with obj.eq's :control dropped from its definition" no-mark (move-before t "(op [%e] obj.eq" "(op [%r] dc.capture") "no :control mark"]
+         ["place-moved" "place.cell-set (its mark #{} here) moved below the capture" place-unmarked (move-before t "(op [%1] place.cell-set" "(op [%e] obj.eq") "place.cell-set (id 5) moved across dc.capture (id 6)"]
+         ["controls-swapped" "the return moved above the capture" ds (move-before t "(op [] core.return" "(op [%r] dc.capture") "two control points"]
+         ["shots-missing" "a capture without :shots" ds (str/replace-first t ":shots :one " "") "has no :shots"]
+         ["one-shot-twice" "a one-shot continuation resumed twice"
+          ds (str/replace-first t "(op [%y] dc.resume [%k %x] :id 8)" "(op [%y] dc.resume [%k %x] :id 8)\n            (op [%z] dc.resume [%k %y] :id 12)") "used 2 times"]
+         ["one-shot-escapes" "a one-shot continuation captured by a closure"
+          ds (-> t (str/replace-first "(op [%y] dc.resume [%k %x] :id 8)" "(op [%y] obj.closure [] :regions [\n              (region\n                (block nil [] :id 13\n                  (op [%w] dc.resume [%k %x] :id 14)\n                  (op [] core.return [%w] :id 15)\n                )\n              )\n            ] :attrs {:clauses [[0 false]]} :id 8)")) "escapes"]
+         ["undefined" "an operation no table defines" ds (str/replace-first t "obj.eq" "obj.eqx") "no operation of the core's tables"]]]
+    (vec (concat
+           [[:tables "marks" (empty? mp) (if (empty? mp) (str (count tables) " tables, every definition marked") (first mp))]
+            [:sample "control-sample.core" (and (empty? (:problems u)) (= t (k/print-unit u)) (empty? (unit-problems ds u)))
+             (or (first (:problems u)) (first (unit-problems ds u)) "read, printed back byte for byte, no control problem")]]
+           (for [[nm doc defs t2 want] controls]
+             (let [m (try (judge defs t2) (catch Exception e (str "threw: " (.getMessage e))))]
+               [:control nm (if want (boolean (and m (str/includes? m want))) (nil? m)) (str doc ": " (or m "accepted"))]))
+           [(let [tb (into {} (for [t tables] [t (read-table root t)]))
+                  tb2 (update-in tb ["test/core/managed.edn" :ops 0] dissoc :control)
+                  m (first (marks-problems root tb2))]
+              [:control "table-unmarked" (boolean (and m (str/includes? m "obj.new has no :control mark"))) (str "obj.new's :control dropped from managed.edn: " m)])]))))
+
+(defn -main [& args]
+  (case (first args)
+    "check" (let [rs (check (second args)) bad (remove #(nth % 2) rs)]
+              (doseq [[kk n ok d] rs] (println (str "   " (if ok "ok  " "FAIL") " " (name kk) " " n ": " d)))
+              (println (str "core.control: " (count rs) " judged, " (count bad) " failed"))
+              (when (seq bad) (System/exit 1)))
+    (do (println "arbace.kernel.control: check ROOT") (System/exit 2))))

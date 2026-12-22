@@ -8,10 +8,10 @@ out0=$(ARBACE_HOST_EXE=/bin/true "$root/test/cpp/selftest/run" --accept-skips st
 [ $st0 = 0 ] && ok "--accept-skips: exit 0" || bad "--accept-skips: exit $st0: $out0"
 out1=$(ARBACE_HOST_EXE=/bin/true "$root/test/cpp/selftest/run" headers-pin 2>&1); st1=$?
 [ $st1 = 0 ] && ok "no skip: exit 0" || bad "no skip: exit $st1: $out1"
-out2=$(ARBACE_HOST_EXE=/bin/true "$root/test/cpp/selftest/run" cxxdump-version 2>&1); echo "$out2" | grep -q '^skip  cxxdump-version' && ok "cxxdump-version (it needs TamaGo's Go) is skipped in the dry mode" || bad "cxxdump-version: $out2"
-echo "$out" | grep -q '^skip  stale-norm' && ok "the host test is skipped, named" || bad "no skip line for stale-norm: $out"
-echo "$out" | grep -q '^pass  headers-pin' && ok "the host-free test runs" || bad "headers-pin not run: $out"
-echo "$out" | grep -q '1 skipped (dry mode): stale-norm' && ok "the summary names the skipped" || bad "summary: $out"
+out2=$(ARBACE_HOST_EXE=/bin/true "$root/test/cpp/selftest/run" cxxdump-version 2>&1); grep -q '^skip  cxxdump-version' <<< "$out2" && ok "cxxdump-version (it needs TamaGo's Go) is skipped in the dry mode" || bad "cxxdump-version: $out2"
+grep -q '^skip  stale-norm' <<< "$out" && ok "the host test is skipped, named" || bad "no skip line for stale-norm: $out"
+grep -q '^pass  headers-pin' <<< "$out" && ok "the host-free test runs" || bad "headers-pin not run: $out"
+grep -q '1 skipped (dry mode): stale-norm' <<< "$out" && ok "the summary names the skipped" || bad "summary: $out"
 # outside the dry mode nothing is skipped
 case "$(ARBACE_HOST_EXE=/bin/false "$root/test/cpp/selftest/run" headers-pin 2>&1)" in *skipped*) bad "a skip outside the dry mode" ;; *) ok "no skipped line outside the dry mode" ;; esac
 finish

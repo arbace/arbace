@@ -40,23 +40,33 @@ mliri_key() {
     head -1 "$goroot/VERSION"; } | sha256sum | cut -c1-64
 }
 
+# one build at a time under .tmp/mliri/mliri.lock, the key read again once the lock is ours (queue 723: two unlocked builds, each
+# beginning with rm -rf .tmp/mliri/print, failed each other's, as rv64i's in GG5's fourth clean run; mlir-full's and mlir-weekly's
+# chains both build it)
+mliri_current() { [ -x "$mliri_exe" ] && [ -d "$mliri_dir/print/mod" ] && [ "$(cat "$mliri_dir/key" 2>"$TMPDIR/mliri-key.err")" = "$1" ]; }
 mliri_build() {
   [ -z "${MLIRI_EXE:-}" ] || return 0
-  local key out=$mliri_dir/print src=$mliri_dir/print-root
-  key=$(mliri_key)
-  if [ -x "$mliri_exe" ] && [ "$(cat "$mliri_dir/key" 2>"$TMPDIR/mliri-key.err")" = "$key" ]; then return 0; fi
+  local key; key=$(mliri_key)
+  mliri_current "$key" && return 0
+  mkdir -p "$mliri_dir"
+  ( flock 9
+    mliri_current "$key" && exit 0
+    rm -f "$mliri_dir/key"
+    mliri_build_locked && echo "$key" > "$mliri_dir/key" ) 9> "$mliri_dir/mliri.lock"
+}
+mliri_build_locked() {
+  local out=$mliri_dir/print src=$mliri_dir/print-root
   rm -rf "$out" "$src"; mkdir -p "$src/go/arbace"
   # x86i with emu and crt (queue 633, N13): llvm.inline_asm's snippets run on x86i (go/arbace/mliri/ops_asm.go)
   ln -s "$root/go/arbace/mliri.ae" "$root/go/arbace/mliri" "$root/go/arbace/libm.ae" "$root/go/arbace/libm" \
     "$root/go/arbace/x86i.ae" "$root/go/arbace/x86i" "$root/go/arbace/emu.ae" "$root/go/arbace/emu" \
     "$root/go/arbace/crt.ae" "$root/go/arbace/crt" \
-    "$root/test/mlir/mliri-driver/go/arbace/mliridriver.ae" "$root/test/mlir/mliri-driver/go/arbace/mliridriver" "$src/go/arbace/"
-  ARBACE_PRINT_GOMEMLIMIT=${ARBACE_PRINT_GOMEMLIMIT:-2500MiB} "$root/bin/build-go" --print-only --module arbace --work "$out" "$src" >&2
+    "$root/test/mlir/mliri-driver/go/arbace/mliridriver.ae" "$root/test/mlir/mliri-driver/go/arbace/mliridriver" "$src/go/arbace/" || return 1
+  ARBACE_PRINT_GOMEMLIMIT=${ARBACE_PRINT_GOMEMLIMIT:-2500MiB} "$root/bin/build-go" --print-only --module arbace --work "$out" "$src" >&2 || return 1
   (cd "$out/mod" && export GOROOT="$goroot" GOTOOLCHAIN=local GOFLAGS= GOWORK=off GO111MODULE=on GOPROXY=off CGO_ENABLED=0 \
      GOCACHE="${MLIRI_GOCACHE:-${GOCACHE:-$mliri_dir/gocache}}" GOMAXPROCS=${GOMAXPROCS:-4} &&
-     "$goroot/bin/go" build -p 2 -trimpath -o "$mliri_exe.new" ./mliridriver/)
+     "$goroot/bin/go" build -p 2 -trimpath -o "$mliri_exe.new" ./mliridriver/) &&
   mv -f "$mliri_exe.new" "$mliri_exe"
-  echo "$key" > "$mliri_dir/key"
 }
 
 mliri_eval() {

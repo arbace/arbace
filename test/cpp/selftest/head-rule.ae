@@ -1,0 +1,94 @@
+;; queue 872 (doc/cpp/SPEC.md §3.4): the rule that compares a declaration's head in the source with its form's print
+;; (arbace.repr.cpp.convert/head-agrees). Each thing it normalizes is shown twice: a pair that must agree, and does so by that normalization
+;; alone, and a pair that differs in the same thing where it is another program, which must not agree. The other pairs are plain losses,
+;; gains and moves.
+(ns cpp-selftest-head-rule (:require [arbace.repr.cpp.convert :as cv] [arbace.repr.cpp.types :as ty]))
+
+(def bad (atom 0))
+(defn check [ok a b msg] (when-not ok (swap! bad inc)) (println (if ok "ok  " "BAD ") msg ":" a "|" b))
+(defn toks [s] (mapv second (ty/tokens s)))
+(defn agree? [a b o] (cv/head-agrees (toks a) (toks b) o))
+
+(def fnc {:nm "f" :keep? true :implicit-int? true})
+(def vrb {:nm "x"})
+(def rec {:canon :record :nm "S"})
+(def enu {:canon :enum :nm "E"})
+
+;; [normalization kind source print (they agree) ... pairs that do not]
+(def norms
+  [[:spelling fnc "static __inline__ int f ( )" "static inline int f()" [["static __inline__ int f()" "static int f()"]]]
+   [:order fnc "constexpr static int f()" "static constexpr int f()" [["static constexpr int f()" "static int f()"] ["void f() override" "void f() final"] ["int f(register int a)" "register int f(int a)"]]]
+   [:cv-order vrb "S const *x" "const S *x" [["const int *x" "int *const x"] ["int *const *x" "int **const x"] ["const int *x" "volatile int *x"]]]
+   [:cv-order fnc "void f() volatile const" "void f() const volatile" [["void f() const" "void f()"] ["const int f()" "int f() const"] ["int f(const int &a)" "int f(int &a) const"]]]
+   [:int vrb "unsigned int x" "unsigned x" [["unsigned long x" "unsigned x"] ["signed char x" "char x"] ["long long x" "long x"]]]
+   [:key vrb "struct S *x" "S *x" [["struct S *x" "S x"] ["struct n::S x" "struct S x"]]]
+   [:key fnc "template <class T> void f(T)" "template <typename T> void f(T)" [["template <class T> void f(T)" "template <int T> void f(T)"] ["template <class T> void f()" "template <class U> void f()"]
+                                                                            ["template <class... T> void f()" "template <class T> void f()"] ["template <class T = int> void f()" "template <class T> void f()"]]]
+   [:parens vrb "int (x)" "int x" [["int (*x)[3]" "int *x[3]"] ["int (*x)(int)" "int *x(int)"] ["Hog (Hog::x)" "Hog Hog::x"] ["int (&x)[2]" "int &x[2]"]]]
+   [:parens vrb "int (*x)" "int *x" [["int *(*x)[3]" "int **x[3]"]]]
+   [:param-names vrb "void (*x)(int a, S *b)" "void (*x)(int, S *)" [["void (*x)(int a)" "void (*x)(S)"] ["void (*x)(n::a)" "void (*x)(n)"] ["void (*x)(int (*a)(int))" "void (*x)(int *(int))"]
+                                                                             ["void (*x)(int a, decltype(a) b)" "void (*x)(int, decltype(a))"]]]
+   [:param-names fnc "void f(void (*p)(int a))" "void f(void (*p)(int))" [["void f(void (*p)(int a))" "void f(void (*)(int a))"]]]
+   [:void fnc "int f(void)" "int f()" [["int f(void *)" "int f()"] ["int f(int)" "int f()"] ["int f(...)" "int f()"]]]
+   [:enum-int enu "enum class E" "enum class E : int" [["enum E" "enum E : int"] ["enum class E" "enum class E : long"] ["enum class E" "enum E"]]]
+   [:constexpr-const vrb "constexpr int *x" "constexpr int *const x" [["constexpr const int *x" "constexpr int *const x"] ["int *x" "int *const x"] ["constexpr const int &x" "constexpr int &x"] ["constexpr volatile int x" "constexpr int x"]]]
+   [:constexpr-const fnc "static constexpr int f()" "static constexpr int f()" [["static constexpr const S f()" "static constexpr S f()"]]]
+   [:this fnc "void f() noexcept(noexcept(g()))" "void f() noexcept(noexcept(this->g()))" [["void f() noexcept(noexcept(this->g()))" "void f() noexcept(noexcept(g()))"]]]
+   [:implicit-int fnc "f()" "int f()" [["S f()" "int f()"] ["f()" "long f()"]]]
+   [:attr fnc "[[nodiscard]] int f()" "int f()" [["alignas(8) int f()" "int f()"] ["alignas(8) int f()" "alignas(16) int f()"]
+                                             ["[[gnu::noinline]] int f()" "int f()"] ["int f() __attribute__((weak))" "int f()"] ["[[foo::nodiscard]] int f()" "int f()"]
+                                             ["[[nodiscard, gnu::cold]] int f()" "[[nodiscard]] int f()"] ["[[gnu::noinline]] int f()" "[[noinline]] int f()"]
+                                             ["__attribute__((section(\"a\"))) int f()" "__attribute__((section(\"b\"))) int f()"]
+                                             ["int f(int a [[gnu::foo]])" "int f(int a)"] ["int *[[gnu::foo]] f()" "[[gnu::foo]] int *f()"]]]
+   [:attr fnc "__attribute__((unused, weak)) int f()" "int f() __attribute__((weak))" [["__attribute__((unused, weak)) int f()" "__attribute__((unused)) int f()"]]]
+   [:attr rec "struct [[nodiscard]] S" "struct S" [["struct [[gnu::packed]] S" "struct S"] ["struct __attribute__((packed)) S" "struct S"]]]
+   [:attr enu "enum [[deprecated]] E" "enum E" [["enum [[gnu::packed]] E" "enum E"]]]])
+(check (agree? "int f() __attribute__((__noinline__, cold))" "[[gnu::noinline]] __attribute__((cold)) int f()" fnc) "an attribute list" "its attributes" "one by one, GNU's and the standard's spelling")
+
+(doseq [[k o a b differ] norms]
+  (check (agree? a b o) a b (str (name k) " agrees"))
+  (when-not (= a b) (check (not (binding [cv/*head-norms* (disj cv/head-norms k)] (agree? a b o))) a b (str "by " (name k) " alone")))
+  (doseq [[a b] differ] (check (not (agree? a b o)) a b (str (name k) ", where it matters"))))
+(let [left (remove (set (map first norms)) cv/head-norms)] (check (empty? left) (vec left) "" "every normalization is here"))
+
+(doseq [[o a b] [[fnc "template <class T> requires C<T> int f(T)" "template <class T> int f(T)"]
+                 [fnc "template <class T> int f(T) requires C<T>" "template <class T> int f(T)"]
+                 [fnc "template <C T> int f(T)" "template <class T> int f(T)"]
+                 [fnc "template <class T> template <class U> int A<T>::f(U)" "template <class T> int A<T>::f(U)"]
+                 [fnc "auto f() -> int" "int f()"]
+                 [fnc "decltype(auto) f()" "auto f()"]
+                 [fnc "C auto f()" "auto f()"]
+                 [fnc "auto &f()" "auto f()"]
+                 [fnc "int f() noexcept" "int f()"]
+                 [fnc "int f() noexcept(false)" "int f() noexcept"]
+                 [fnc "int f() &&" "int f() &"]
+                 [fnc "int f() asm(\"g\")" "int f()"]
+                 [fnc "explicit f(int)" "f(int)"]
+                 [fnc "explicit(false) f(int)" "explicit f(int)"]
+                 [fnc "void f(int a = 1)" "void f(int a)"]
+                 [fnc "void f(int a)" "void f(int b)"]
+                 [fnc "void f(int *a)" "void *f(int a)"]
+                 [fnc "void f() = delete" "void f() = default"]
+                 [fnc "template <> void f<int>()" "template <> void f<long>()"]
+                 [vrb "extern \"C\" int x" "int x"]
+                 [vrb "__thread int x" "thread_local int x"]
+                 [vrb "B<true> x" "B<1> x"]
+                 [vrb "B<[](auto a) { return a; }> x" "B<[](auto a) {}> x"]
+                 [vrb "decltype([]() consteval { return 0; }()) x" "consteval decltype([]() { return 0; }()) x"]
+                 [vrb "int x[auto{10}]" "int x[auto]"]
+                 [vrb "int n::x" "int x"]
+                 [vrb "int ::x" "int n::x"]
+                 [rec "struct S final : public A" "struct S : public A"]
+                 [rec "struct S : A, B" "struct S : B, A"]
+                 [rec "struct S : virtual A" "struct S : A"]
+                 [rec "class S : public A" "class S : A"]
+                 [rec "const union" "union"]
+                 [rec "union" "static union"]
+                 [rec "struct alignas(8) S" "struct S"]
+                 [rec "template <class T> struct S<T *>" "template <class T> struct S"]
+                 [enu "template <class T> enum A<T>::E : int" "enum A<T>::E : int"]]]
+  (check (not (agree? a b o)) a b "differs") (check (not (agree? b a o)) b a "differs, the other way")
+  (check (agree? a a o) a a "agrees with itself"))
+(println "head-rule:" @bad "failing")
+(shutdown-agents)
+(System/exit (if (zero? (long @bad)) 0 1))

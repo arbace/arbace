@@ -524,6 +524,75 @@
 
 (declare cparts cmake complex? seq-node temp-i frame-temp new-slot!)
 
+(def ^:dynamic *static-init* false) ; building a static object's initializer (its own frame of slots)
+
+(defn- x87-value
+  "The value of a q80 constant's hex text (wty q80's: the sign and exponent above a 64-bit significand with its integer
+  bit): an exact BigDecimal, or a Double for an infinity or a NaN."
+  [^String h]
+  (let [b (BigInteger. (subs h 2) 16)
+        m (.and b (.subtract (.shiftLeft BigInteger/ONE 64) BigInteger/ONE))
+        se (.intValue (.shiftRight b 64))
+        e (bit-and se 0x7fff)
+        neg (bit-test se 15)]
+    (if (= e 0x7fff)
+      (if (= m (.shiftLeft BigInteger/ONE 63)) (if neg Double/NEGATIVE_INFINITY Double/POSITIVE_INFINITY) Double/NaN)
+      (let [k (- (max e 1) (+ 16383 63))
+            x (if (neg? k)
+                (.divide (java.math.BigDecimal. m) (java.math.BigDecimal. (.shiftLeft BigInteger/ONE (int (- k)))))
+                (java.math.BigDecimal. (.shiftLeft m (int k))))]
+        (if neg (.negate x) x)))))
+
+(defn- q128-value
+  "The value of a q128 constant's hex text (binary128's bits: the sign, 15 exponent bits, a 112-bit fraction): an exact
+  BigDecimal, or a Double for an infinity or a NaN (814's second review, M2)."
+  [^String h]
+  (let [b (BigInteger. (subs h 2) 16)
+        f (.and b (.subtract (.shiftLeft BigInteger/ONE 112) BigInteger/ONE))
+        se (.intValue (.shiftRight b 112))
+        e (bit-and se 0x7fff)
+        neg (bit-test se 15)]
+    (if (= e 0x7fff)
+      (if (zero? (.signum f)) (if neg Double/NEGATIVE_INFINITY Double/POSITIVE_INFINITY) Double/NaN)
+      (let [m (if (zero? e) f (.setBit f 112))
+            k (- (max e 1) (+ 16383 112))
+            x (if (neg? k)
+                (.divide (java.math.BigDecimal. m) (java.math.BigDecimal. (.shiftLeft BigInteger/ONE (int (- k)))))
+                (java.math.BigDecimal. (.shiftLeft m (int k))))]
+        (if neg (.negate x) x)))))
+
+(defn- const-float
+  "A floating constant node's value: a double's (f), a q80's or q128's (w), through a conversion that keeps it exactly (a
+  double or a q80 widened, f2w and w2w to q128; a double rounded to float, r32); else nil."
+  [n]
+  (when (seq? n)
+    (let [[h a b c] n]
+      (cond (and (= 'f h) (integer? a)) (Double/longBitsToDouble (long a))
+            (and (= 'w h) (= "q80" a) (string? b)) (x87-value b)
+            (and (= 'w h) (= "q128" a) (string? b)) (q128-value b)
+            (and (= 'f2w h) (#{"q80" "q128"} a)) (let [v (const-float b)] (when (instance? Double v) v))
+            (and (= 'w2w h) (= "q128" a) (= "q80" b)) (const-float c)
+            (= 'r32 h) (let [v (const-float a)] (when (instance? Double v) (double (float (double v)))))
+            :else nil))))
+
+(def ^:dynamic *fix-bits*
+  "The width of the bit-field whose initializer is being converted (814's second review, L2): gcc converts it to the
+  field's narrow type (gcc/c/c-decl.cc:9727-9736; c-typeck.cc:12056, 12167), so static-fix saturates to that width."
+  nil)
+
+(defn- static-fix
+  "A floating constant node x converted to the integer type t (not _Bool) as gcc folds a static initializer (queue 814,
+  review 814's H1; chk/fix-val saturating: an implicit conversion, `static int s = 1e10;`, as a cast's), when the node is
+  built for static storage (at file scope, or a static object's initializer); else nil, the conversion's node. The constant's
+  value: a double's, a q80's or a q128's (814's second review, M2: q80's alone until then, `static int a = 1e10F128;`
+  wrapped), the decimal types' not decoded; a bit-field's to its width (*fix-bits*, L2)."
+  [x t]
+  (when (and (or (nil? *f*) *static-init*) (not= :bool (:k (under t))) (seq? (:n x)))
+    (let [v (const-float (:n x))
+          ut (under t)]
+      (when (some? v)
+        (with-types (chk/fix-val v (if *fix-bits* {:k :bitint :n (long *fix-bits*) :u (not (second (chk/int-bits ut)))} ut) true))))))
+
 (defn conv
   "The node x converted to type t."
   [x t]
@@ -547,12 +616,12 @@
                   {:k :i :t t :n (if (or (= a b) (#{"i64" "u64" "p"} b) (and (#{"i64" "u64" "p"} a) (#{"i64" "u64" "p"} b))) n (list 'cv b n))})
         ;; to _Float16 through the double, exact for every integer whose binary16 is finite (|x| < 65520 < 2^53)
         [:i :f] {:k :f :t t :n (if (f16? t) (list 'r16 (list 'i2f (ity ft) 0 n)) (list 'i2f (ity ft) (if (f32? t) 1 0) n))}
-        [:f :i] {:k :i :t t :n (list 'f2i (ity t) n)}
+        [:f :i] (if-some [c (static-fix x t)] {:k :i :t t :n (int-const c t)} {:k :i :t t :n (list 'f2i (ity t) n)})
         [:f :f] {:k :f :t t :n (cond (and (f16? t) (not (f16? ft))) (list 'r16 n)
                                      (and (f32? t) (not (f32? ft)) (not (f16? ft))) (list 'r32 n)
                                      :else n)}
         [:i :w] {:k :w :t t :n (list 'i2w (wty t) (ity ft) n)}
-        [:w :i] {:k :i :t t :n (list 'w2i (ity t) (wty ft) n)}
+        [:w :i] (if-some [c (static-fix x t)] {:k :i :t t :n (int-const c t)} {:k :i :t t :n (list 'w2i (ity t) (wty ft) n)})
         [:w :w] {:k :w :t t :n (if (= (wty t) (wty ft)) n (list 'w2w (wty t) (wty ft) n))}
         ;; rounded once (queue 522): mode 0 double, 1 float, 2 _Float16
         [:w :f] {:k :f :t t :n (list 'w2f (wty ft) (cond (f32? t) 1 (f16? t) 2 :else 0) n)}
@@ -943,7 +1012,7 @@
 ;; ---------------------------------------------------------------------------------------------
 ;; Places: {:mode :slot-i|:slot-f|:mem, :k slot, :a address-node, :t type, :bits field}
 
-(declare ex ex-as build-stmt build-init-stores call-node member-place arrow-place ex-neg seq-node-eff compound-lit-place part-effects? folded-operands effects?)
+(declare ex ex-as build-stmt calls-setjmp? build-init-stores call-node member-place arrow-place ex-neg seq-node-eff compound-lit-place part-effects? folded-operands effects?)
 
 (defn- place-load [{:keys [mode k a t bits bitoff unit]}]
   (case mode
@@ -1592,7 +1661,12 @@
         (seq-node (conj pre save (effect (place-store pl2 nv2)))
                   {:k k :t pt :n saved})))))
 
-(def ^:dynamic *static-init* false) ; building a static object's initializer (its own frame of slots)
+
+;; building a statement expression's statements (queue 814, review 814's M2; ported at the merge, task 892): a setjmp in one is
+;; no setjmp statement of its own (ci's SjStmt and the evaluator find a longjmp's code among statements, never inside an
+;; expression), the enclosing statement's (its expressions call setjmp: has-setjmp?, calls-setjmp?) taking the code, the whole
+;; statement run again on a longjmp
+(def ^:dynamic *in-sx* false)
 
 (defn- init-cmd
   "A static initializer's command: (init NI NF STMT), run before the program starts in a frame of its slots."
@@ -1658,7 +1732,7 @@
         r (res-of f)
         t (:t r)]
     (if (= :v (kind t))
-      {:k :v :t t :n (list 'ei (list 'sx (build-stmt (apply list 'do items)) '(i 0)))}
+      {:k :v :t t :n (list 'ei (list 'sx (binding [*in-sx* true] (build-stmt (apply list 'do items))) '(i 0)))}
       (let [;; the value is computed by the last item into a slot
             k (kind t)
             ;; a wide value in a temporary of the frame (queue 164)
@@ -1670,11 +1744,20 @@
                            (if (and (seq? lst) (= 'let (first lst)))
                              (conj (pop items) (apply list 'let (second lst) (wv (vec (drop 2 lst)))))
                              (conj (pop items) setv))))
-            body (build-stmt (apply list 'do (with-value items)))]
+            body (binding [*in-sx* true] (build-stmt (apply list 'do (with-value items))))]
         {:k k :t t :n (case k
                         :f (list 'fsx body (list 'fl s))
                         :w (list 'wseq [(list 'ei (list 'sx body '(i 0)))] (list 'wld (wty t) s))
                         (list 'sx body (list 'il s)))}))))
+
+(defn- nan-builtin-form?
+  "Whether f calls __builtin_nan, nans or their float and long double spellings (queue 676, ported onto the C line at the merge,
+  task 892): its node is nan-node's, the payload as gcc folds it, not the checker's constant (a double, whose value the
+  comparisons fold: item 359's round A), which holds no float's, long double's or signaling NaN's payload."
+  [f]
+  (and (seq? f) (symbol? (first f))
+       (contains? #{"__builtin_nan" "__builtin_nanf" "__builtin_nanl" "__builtin_nans" "__builtin_nansf" "__builtin_nansl"}
+                  (name (first f)))))
 
 (defn- ex*
   "A form's node: {:k :n :t}."
@@ -1701,6 +1784,7 @@
       (if (and (some? (:v r)) (not (#{'set! 'aset 'inc! 'dec! 'pre-inc! 'pre-dec! 'comma 'c/call} h)) (not (and (seq? h) true))
                (not (and (= h 'conv) (vm? t))) ; a cast to a variably modified type evaluates its sizes (queue 165)
                (not (part-effects? f))         ; a part of a complex operand with a side effect (the omit round, v47)
+               (not (nan-builtin-form? f))     ; a NaN builtin's payload (queue 676, nan-node)
                (#{:i :f :w} (try (kind t) (catch Exception _ nil)))
                (not (and (symbol? h) (#{'and 'or} h) false)))
         {:k (kind t) :t t :n (const-node (:v r) t (or (:ld r) (:dec r)))}
@@ -2184,6 +2268,58 @@
                  :f (list 'ef (list 'fst (fty rt) (list 'fp (+ res 16)) (list 'fcall callee argns)))))]
     (seq-node (vec (concat fes bes [call])) {:k :i :t t :n (list 'fp res)})))
 
+;; queue 676: __builtin_nan (s) and __builtin_nans (s) with their payload, as gcc 15.2 folds them (fold-const-call.cc's
+;; fold_const_builtin_nan, real.cc's real_nan and encode_ieee_*)
+
+(defn- nan-payload
+  "real_nan's parse of a NaN's payload string s (real.cc 2569-2650): leading white space and one sign skipped (the sign
+  ignored), base 16 after 0x or 0X, 8 after 0, else 10, the digits accumulated modulo 2^192 (SIGNIFICAND_BITS on a 64-bit
+  host); the whole string consumed, else nil (not folded: gcc calls the library's nan, musl's NAN). An empty s is 0."
+  [^String s]
+  (let [n (count s)
+        i (loop [i 0] (if (and (< i n) (#{\space \tab \newline \return \formfeed (char 11)} (.charAt s i))) (recur (inc i)) i))
+        i (if (and (< i n) (#{\- \+} (.charAt s i))) (inc i) i)
+        [base i] (if (and (< i n) (= \0 (.charAt s i)))
+                   (if (and (< (inc i) n) (#{\x \X} (.charAt s (inc i)))) [16 (+ i 2)] [8 (inc i)])
+                   [10 i])
+        m (.subtract (.shiftLeft BigInteger/ONE 192) BigInteger/ONE)]
+    (loop [i i p BigInteger/ZERO]
+      (let [d (if (< i n) (Character/digit (.charAt s i) 16) -1)]
+        (if (and (<= 0 d) (< d base) (< (int (.charAt s i)) 128))
+          (recur (inc i) (.and (.add (.multiply p (biginteger base)) (biginteger d)) m))
+          (when (= i n) p))))))
+
+(defn- nan-arg
+  "A NaN builtin's argument as the string c_getstr gives (up to its first NUL), or nil when it is not a narrow string
+  literal."
+  [a]
+  (when (string-form? a)
+    (let [[units esize] (string-units a)]
+      (when (= 1 esize)
+        (apply str (map #(char (long %)) (take-while #(not (zero? (long %))) units)))))))
+
+(defn- nan-node
+  "The node of __builtin_nan (quiet) or __builtin_nans of type t on the argument form a: real_nan's payload placed in the
+  format's fraction (its low bits, the bits above the fraction dropped), the quiet bit (the fraction's top) set for nan and
+  cleared for nans, and a zero fraction then given the bit below it (encode_ieee_single, double, extended, quad and half);
+  x87's explicit integer bit set. A payload gcc does not fold (an invalid string, an argument not a string literal) is 0:
+  musl's nan gives the default NaN, the same bits. The sign is always clear. The decimal types' NaNs drop the payload
+  (dfp.cc's decimal_to_decnumber reads \"nan\" or \"snan\")."
+  [t quiet a]
+  (let [p (or (some-> (nan-arg a) nan-payload) BigInteger/ZERO)
+        frac (fn [f]
+               (let [x (.and ^BigInteger p (.subtract (.shiftLeft BigInteger/ONE (int f)) BigInteger/ONE))
+                     x (if quiet (.setBit x (int (dec f))) (.clearBit x (int (dec f))))]
+                 (if (zero? (.signum x)) (.setBit x (int (- f 2))) x)))
+        hex (fn [^BigInteger b] (str "0x" (.toString b 16)))]
+    (cond
+      (dec? t) (list 'w (wty t) (str (if quiet "0x7c" "0x7e") (apply str (repeat (quot (- (case (wty t) "d32" 32 "d64" 64 128) 8) 4) "0"))))
+      (and (q128? t) (= "q80" (wty t))) (list 'w "q80" (hex (-> (biginteger 0x7fff) (.shiftLeft 64) (.setBit 63) (.or (frac 63)))))
+      (q128? t) (list 'w "q128" (hex (.or (.shiftLeft (biginteger 0x7fff) 112) (frac 112))))
+      ;; float's and _Float16's NaN as the double whose fraction's top bits are theirs (crt's narrowing keeps them)
+      :else (let [[f sh] (cond (f32? t) [23 29] (f16? t) [10 42] :else [52 0])]
+              (list 'f (.longValue (.or (.shiftLeft (biginteger 0x7ff) 52) (.shiftLeft ^BigInteger (frac f) (int sh)))))))))
+
 (defn- builtin-return?
   "Whether the statement s is a call of __builtin_return (one argument)."
   [s]
@@ -2233,11 +2369,10 @@
           :else {:k :i :t chk/t-int :n (list 'seq es (list 'bin "shr" "u8" (list 'ld "u8" sb) (list 'i 7)))}))
     (if-let [[_ w] (re-matches #"__builtin_(inf|huge_val|nan|nans)(?:f16|f32|f64|f128|f32x|f64x|d32|d64|d128|d64x)" nm)]
       ;; queue 522: the _FloatN and decimal builtins' infinity and NaN, at the call's type (a q128 or dN constant)
-      {:k (kind t) :t t :n (cond (#{"inf" "huge_val"} w) (const-node Double/POSITIVE_INFINITY t)
-                                 (not= w "nans") (const-node Double/NaN t)
-                                 (q128? t) (list 'w (wty t) (if (= "q80" (wty t)) "0x7fffa000000000000000" "0x7fff4000000000000000000000000000"))
-                                 (dec? t) (list 'w (wty t) (str "0x7e" (apply str (repeat (quot (- (case (wty t) "d32" 32 "d64" 64 128) 8) 4) "0"))))
-                                 :else (list 'f 0x7ff4000000000000))}
+      ;; queue 676 (ported onto the C line at the merge, task 892): a NaN's payload as gcc folds it (nan-node)
+      {:k (kind t) :t t :n (if (#{"inf" "huge_val"} w)
+                             (const-node Double/POSITIVE_INFINITY t)
+                             (nan-node t (= w "nan") (first args)))}
     (if-let [wt (and (seq args) (re-matches #"__builtin_(fabs(l|f128|f64x|d32|d64|d128|d64x)|isnanl?|isinfl?|isfinite|finitel?|signbitl?)" nm)
                      (= :w (kind (:t (res-of (first args))))) (let [at (:t (res-of (first args)))] (when (or (q128? at) (dec? at)) at)))]
       ;; queue 522: fabs and the classification builtins of a _Float128 or decimal operand, inline (the natives take doubles)
@@ -2324,11 +2459,10 @@
       ;; (long double's a q80 constant since queue 522: const-node at the call's type)
       ("__builtin_inf" "__builtin_huge_val" "__builtin_infl" "__builtin_huge_vall") {:k (kind t) :t t :n (const-node Double/POSITIVE_INFINITY t)}
       ("__builtin_inff" "__builtin_huge_valf") {:k :f :t t :n (list 'f (fbits Double/POSITIVE_INFINITY))}
-      ("__builtin_nan" "__builtin_nanl" "__builtin_nanf") {:k (kind t) :t t :n (const-node Double/NaN t)}
-      ;; a signaling NaN (queue 522: kept signaling by crt's float conversions, FE_INVALID when an operand)
-      ("__builtin_nans" "__builtin_nansf" "__builtin_nansl") (if (= :w (kind t))
-                                                              {:k :w :t t :n (list 'w (wty t) "0x7fffa000000000000000")}
-                                                              {:k :f :t t :n (list 'f 0x7ff4000000000000)})
+      ;; queue 676 (ported at the merge, task 892): the payload as gcc folds it (nan-node); a signaling NaN (queue 522: kept
+      ;; signaling by crt's float conversions, FE_INVALID when an operand)
+      ("__builtin_nan" "__builtin_nanl" "__builtin_nanf") {:k (kind t) :t t :n (nan-node t true (first args))}
+      ("__builtin_nans" "__builtin_nansf" "__builtin_nansl") {:k (kind t) :t t :n (nan-node t false (first args))}
       ;; queue 126: its operand's value at its operand's type (the checker's); reassociation is not the builder's
       "__builtin_assoc_barrier" (conv (ex (first args)) t)
       ("__builtin_shuffle" "__builtin_shufflevector") (vec-shuffle nm args t)
@@ -2711,6 +2845,12 @@
       (let [[es x] (held (conv (ex (first args)) t))
             it (ity t)]
         {:k :i :t t :n (list 'seq es (list 'if (list 'cmp "lt" it (:n x) '(i 0)) (list 'neg it (:n x)) (:n x)))})
+      ;; queue 676 (ported at the merge, task 892): nan, nanf and nanl of a string literal gcc folds as their builtins (fold_const_builtin_nan, even at -O0),
+      ;; the payload kept where musl's nan ignores it; a string it does not fold calls musl's (the default NaN, the same bits)
+      (and nm e (= :fn (:kind e)) (not (:no-builtin *cfg*)) (= 1 (count args))
+           (= (get {"nan" :double "nanf" :float "nanl" :ldouble} nm) (:k (under t)))
+           (some-> (nan-arg (first args)) nan-payload))
+      {:k (kind t) :t t :n (nan-node t true (first args))}
       (and nm (or (nil? e) (str/starts-with? nm "__atomic_")) (atomic-name nm)) (atomic-call nm args r)
       (and nm (overflow-builtins nm)) (overflow-call nm args)
       (and nm (bitg-builtins nm)) (bitg-call nm args r)
@@ -2785,7 +2925,9 @@
   (let [pl (if (:bits mm)
              (member-place {:mode :mem :a a} mm t)
              {:mode :mem :a a :t t})]
-    [(effect (place-store pl (conv (let [v (ex x)] (if (and (= :array (:k (unq (:t v)))) (not= :array (:k (unq t)))) (assoc v :k :i :t (chk/decay (unq (:t v)))) v)) (:t pl))))]))
+    [(effect (place-store pl (let [v (ex x) v (if (and (= :array (:k (unq (:t v)))) (not= :array (:k (unq t)))) (assoc v :k :i :t (chk/decay (unq (:t v)))) v)]
+                               ;; 814's second review, L2: a bit-field's static initializer saturated to its width
+                               (binding [*fix-bits* (:bits mm)] (conv v (:t pl))))))]))
 
 (defn- addr+ [a off] (if (zero? (long off)) a (list 'adds a '(i 1) (long off))))
 
@@ -3019,8 +3161,14 @@
                                (let [st (list 'x (effect (place-store (if (= :slot-f (:loc loc)) {:mode :slot-f :k (:k loc) :t t} {:mode :slot-i :k (:k loc) :t t})
                                                                       (conv (ex x) t))))]
                                  (when (and vmt auto?) (set-rtt! e (rtt-of x)))
-                                 [st])))]
-                    (into es ss))))))
+                                 [st])))
+                        r (into es ss)]
+                    ;; an initializer that calls setjmp (`int r = setjmp(b);`, signal-sync.c's sigsetjmp; queue 814, review 805's
+                    ;; P1): the declaration is its own setjmp statement, so a longjmp resumes here, the block's earlier
+                    ;; declarations not run again (C11 7.13.2.1: their objects keep their values); without it the function's
+                    ;; body ran again from its start, every initializer before it with it
+                    ;; (inside a statement expression the enclosing statement is the setjmp statement: *in-sx*)
+                    (if (and (seq more) (not *in-sx*) (calls-setjmp? init)) [(list 'sj (fresh-code!) (list 'do r))] r))))))
     c/typedef (let [[_ nm tf] d
                     e (ex-res nm)
                     t (:t e)
@@ -3598,7 +3746,21 @@
                          (if (= c :else) (do-node [st]) (list 'when (truth (ex c)) (do-node [st]) else)))
                        nil (reverse pairs)))
         while (list 'loop (truth (ex (first args))) 'nil (loop-body (rest args)) 0)
-        do-while (list 'loop (truth (ex (first args))) 'nil (loop-body (rest args)) 1)
+        do-while (let [c (truth (ex (first args)))
+                       b (loop-body (rest args))]
+                   (if (and (not *in-sx*) (has-setjmp? (cons 'do-while args))) ; not inside a statement expression (814)
+                     ;; review 780's M2 (ported at the merge, task 892): setjmp in a do-while's controlling expression. ci's
+                     ;; loop entered again runs its body first when it is a do loop, so a longjmp ran the body before the rest
+                     ;; of the condition. Lowered as first = 1; while (first || c) { first = 0; body }, the while loop the
+                     ;; setjmp statement: entered again it evaluates the condition first, first (a slot of the frame) 0 after
+                     ;; the first turn, so c, whose setjmp then returns longjmp's value; continue still goes to the condition
+                     ;; (build-stmt leaves it).
+                     (let [k (new-slot! :i)]
+                       (list 'do [(list 'x (list 'ei (list 'is k '(i 1))))
+                                  (list 'sj (fresh-code!)
+                                        (list 'loop (list 'or (list 'il k) c) 'nil
+                                              (list 'do [(list 'x (list 'ei (list 'is k '(i 0)))) b]) 0))]))
+                     (list 'loop c 'nil b 1)))
         for (let [[init c step & body] args
                   ds (when (and (cleanups?) (not (and (= 1 (count init)) (not (decl-head? (first init)))))) (split-groups (let-decls init)))]
               (if (some decl-cleanup ds)
@@ -3720,7 +3882,16 @@
       '(do [])
       (binding [*owner* ::dead] (build-stmt s)))
     (let [n (stmt* s)]
-      (if (has-setjmp? s) (list 'sj (fresh-code!) n) n))))
+      ;; queues 778, 780 and 814 (ported at the merge, task 892)
+      (cond
+        ;; inside a statement expression the enclosing statement is the setjmp statement (queue 814's setjmp-sx: *in-sx*)
+        (or *in-sx* (not (has-setjmp? s))) n
+        ;; a do-while's setjmp in its controlling expression: guarded by stmt*'s lowering (review 780's M2)
+        (and (seq? s) (= 'do-while (first s))) n
+        ;; a for's setjmp in its controlling expression or step: the loop guarded, its first clause run once (queue 778)
+        (and (seq? s) (= 'for (first s)) (not (calls-setjmp? (second s))) (= 'do (first n)))
+        (let [ss (second n)] (list 'do (conj (pop ss) (list 'sj (fresh-code!) (peek ss)))))
+        :else (list 'sj (fresh-code!) n)))))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Functions
@@ -4497,6 +4668,7 @@
 (defn- build-code
   "A c/defn's (code ...) command (nf: a nested function's {:key :name :depth :g}, else nil)."
   [f nf]
+  (binding [*in-sx* false] ; a nested function's body is statements of its own, wherever it is defined
   (let [[_ nm ps & body] f
         body* body
         e (or (ex-res nm) (refuse :checker "no entry for the function " nm))
@@ -4585,7 +4757,7 @@
               (let [body (list 'do (-> (vec chain-pro) (into nl-pro) (into kr-convs) (into apply-pro) (into pvla) (into b)))]
                 (if (or (calls-setjmp? body*) (seq nl)) (list 'sjbody body) body)))))
       (catch arbace.lang.ExceptionInfo x
-        (throw (ex-info (str (:name e) ": " (.getMessage x)) (ex-data x))))))))
+        (throw (ex-info (str (:name e) ": " (.getMessage x)) (ex-data x)))))))))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Programs: units checked, linked by name, built

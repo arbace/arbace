@@ -1,10 +1,10 @@
 #!/bin/bash
-# bin/lib/hsi/check's wall_cap (smalls-1123, the VM's queue 541, finding 1): the wall cap a backstop, three times the CPU limit on an
+# bin/lib/hsi/plan.bash's wall_cap (bin/lib/hsi/check's, moved there by queue 732) (smalls-1123, the VM's queue 541, finding 1): the wall cap a backstop, three times the CPU limit on an
 # idle host, times the load per core on a loaded one; with its negative control, the old fixed rule (three times) on the VM's loaded
 # host, which must fall short of the wall time a run under its CPU cap took there. Run by hand: bash test/haskell/hsi/wall-cap-test.bash
 set -u
 root=$(cd "$(dirname "$0")/../../.." && pwd)
-eval "$(sed -n '/^wall_cap() {/,/^}/p' "$root/bin/lib/hsi/check")"
+eval "$(sed -n '/^wall_cap() {/,/^}/p' "$root/bin/lib/hsi/plan.bash")"
 unset HSI_WALL_FACTOR
 bad=0
 t() { local got; got=$(wall_cap "$1" "$2" "$3"); if [ "$got" = "$4" ]; then echo "ok   wall_cap $1 at load $2 on $3 cores: $got"; else echo "FAIL wall_cap $1 at load $2 on $3 cores: $got, not $4"; bad=1; fi; }

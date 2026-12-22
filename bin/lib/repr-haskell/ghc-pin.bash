@@ -25,10 +25,13 @@
 #
 #   ghc_pin_home          the tree's home: ARBACE_GHC_HOME, else the main checkout's .tmp/ghc-9.14.1
 #   ghc_pin_version       the pinned version, tools/hsdump/GHC_VERSION
-#   ghc_pin_at EXE        status 0 when EXE --numeric-version prints that version
-#   ghc_pin_env           the oracle named, PATH unchanged (bin/gate: the host :ghc's identity alone): ARBACE_GHC (the wrapper of the
-#                         taken tree, else the PATH's ghc when at the pin, else the missing name ghc-not-at-the-pin, which makes the
-#                         host :ghc absent: no key, no run); a value the caller set is kept
+#   ghc_pin_at EXE        status 0 when the apk that installed EXE is at that version (ghc_pin_apk_version): EXE is never run
+#   ghc_pin_env [--oracle]
+#                         the oracle named, PATH unchanged (bin/gate: the host :ghc's identity alone): ARBACE_GHC (the wrapper of the
+#                         taken tree, else with --oracle alone, the oracle tier's (bin/gate --oracle, bin/oracle-records), the PATH's
+#                         ghc when its apk is at the pin, else the missing name ghc-not-at-the-pin, which makes the host :ghc absent:
+#                         no key, no run); a value the caller set is kept. No GHC runs here (queue 762, after 759's gcc: CLAUDE.md,
+#                         no host toolchain at check time)
 #   ghc_pin_path          ghc_pin_env, and HOME/bin first on PATH when the tree is taken (the crop's scripts: their ghc, ghc-pkg,
 #                         runghc, hsc2hs are the pinned ones); no GHC run
 #   ghc_pin_have, ghc_pin_why   a GHC at the pin; the refusal's reason
@@ -38,13 +41,21 @@
 
 . "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 . "$root/bin/lib/crops/apk-pin.bash"
+# ghc_pin_apk_version FILE: the version of the apk whose files hold FILE (its links resolved), from apk's database (ARBACE_APK_DB, default
+# /lib/apk/db/installed: its F: directory and R: file lines), read and never run (queue 762, as 759's gcc_pin_apk_version); nothing
+# when no apk holds it
+ghc_pin_apk_version() {
+  local f; f=$(readlink -f "$1" 2>"$TMPDIR/ghc-pin.err") || return 0
+  awk -v t="${f#/}" '/^V:/ { v = substr($0, 3) } /^F:/ { d = substr($0, 3) } /^R:/ && d "/" substr($0, 3) == t { print v; exit } /^$/ { d = "" }' \
+    "${ARBACE_APK_DB:-/lib/apk/db/installed}" 2>"$TMPDIR/ghc-pin.err"
+}
 ghc_pin_file=${ARBACE_GHC_PIN:-$root/tools/hsdump/ghc-apks.sha256}
 ghc_pin_absent=ghc-not-at-the-pin
 ghc_pin_how="bin/repr-haskell ghc fetch"
 
 ghc_pin_home() { echo "${ARBACE_GHC_HOME:-$(crop_main)/.tmp/ghc-$(ghc_pin_version)}"; }
 ghc_pin_version() { cat "$root/tools/hsdump/GHC_VERSION"; }
-ghc_pin_at() { [ "$("$1" --numeric-version 2>"$TMPDIR/ghc-pin.err")" = "$(ghc_pin_version)" ]; }
+ghc_pin_at() { local v; v=$(ghc_pin_apk_version "$1"); [ -n "$v" ] && [ "${v%-r[0-9]*}" = "$(ghc_pin_version)" ]; }
 ghc_pin_wkey() { echo "$(apk_pin_key "$ghc_pin_file") $(ghc_pin_home)"; }
 ghc_pin_taken() {
   local h; h=$(ghc_pin_home)
@@ -56,6 +67,7 @@ ghc_pin_env() {
   [ -z "${ARBACE_GHC:-}" ] || { export ARBACE_GHC; return 0; }
   h=$(ghc_pin_home)
   if ghc_pin_taken; then ARBACE_GHC=$h/bin/ghc
+  elif [ "${1:-}" != --oracle ]; then ARBACE_GHC=$ghc_pin_absent # outside the oracle tier an absent tree is not taken: no host ghc
   else
     p=$(type -P ghc 2>"$TMPDIR/ghc-pin.err") || p=
     case $p in "$h"/*) p= ;; esac # a wrapper left on PATH by a caller, its tree since gone
@@ -66,7 +78,7 @@ ghc_pin_env() {
 
 ghc_pin_path() {
   local h
-  ghc_pin_env
+  ghc_pin_env "$@"
   # GHC's cc (CPP, hsc2hs) is the host's, as where the records were made: a caller's pinned gcc (bin/oracle-records' gcc_pin_path,
   # the main checkout's .tmp/gcc-15.2.0/path, whose wrappers' --sysroot names the gcc tree's headers by its paths) taken off PATH
   PATH=$(printf %s "$PATH" | awk -v RS=: -v ORS= '!/\/\.tmp\/gcc-[0-9][^\/]*\/path\n?$/ {sub(/\n$/, ""); printf "%s%s", s, $0; s = ":"}'); export PATH
@@ -102,15 +114,17 @@ ghc_pin_ns() {
   ghc_pin_taken && [ "${ARBACE_GHC:-}" = "$(ghc_pin_home)/bin/ghc" ] || return 0
   command -v unshare > /dev/null || return 0
   m=$(ghc_pin_ns_mount)
-  unshare -m sh -c "$m && [ \"\$(/usr/lib/ghc-$v/bin/ghc-$v -B/usr/lib/ghc-$v/lib --print-libdir)\" = /usr/lib/ghc-$v/lib ]" \
+  # the mount took (queue 762: read from the files the pin fixes, the tree's settings at the recorded libdir, no GHC run; before it
+  # ghc-V --print-libdir ran here in every Haskell step)
+  unshare -m sh -c "$m && cmp -s /usr/lib/ghc-$v/lib/settings '$t/usr/lib/ghc-$v/lib/settings' && [ -x /usr/lib/ghc-$v/bin/ghc-$v ]" \
     > "$TMPDIR/ghc-pin.err" 2>&1 || return 0
   ARBACE_GHC_NS=1 exec unshare -m sh -c "$m && exec \"\$0\" \"\$@\"" "$@"
 }
 
 ghc_pin_have() { [ -n "${ARBACE_GHC:-}" ] || ghc_pin_env; [ "$ARBACE_GHC" != "$ghc_pin_absent" ]; }
 ghc_pin_why() {
-  local v; v=$(ghc --numeric-version 2>"$TMPDIR/ghc-pin.err") || v="no ghc"
-  echo "the host's ghc is $v, not tools/hsdump/GHC_VERSION's $(ghc_pin_version); bin/repr-haskell ghc take, after $ghc_pin_how once in the main checkout"
+  local p v=; p=$(type -P ghc 2>"$TMPDIR/ghc-pin.err") && v=$(ghc_pin_apk_version "$p")
+  echo "GHC $(ghc_pin_version)'s tree is not taken (the host's ghc, its apk ${v:-none}, is the oracle tier's alone); bin/repr-haskell ghc take, after $ghc_pin_how once in the main checkout"
 }
 
 # ghc_pin_id: :ghc's identity (test/gate/steps.edn's :host-ids :ghc, oracle_ghc_id's recipe: ghc's --version line, then the

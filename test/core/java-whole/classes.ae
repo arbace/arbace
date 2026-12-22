@@ -1,0 +1,133 @@
+;; test/core/java-whole/classes.ae: queue 738's whole set at the core level (doc/core/SPEC.md §24.13, §24.15) classed by its evidence,
+;; review 776's M3: every test's last core row (rows.tsv: the slices' and reruns' last rows on this VM, stage 0, the native read;
+;; the 428 essential ones from their committed forms; the slow tier not run) in a class its rows bear, never by a list of ids.
+;;
+;; Run on stage 0 (ARBACE_PATH at the checkout): EXE test/core/java-whole/classes.ae ROOT [--evidence FILE] MODE
+;;   MODE --totals   §24.13's table of the whole set, its first two columns: "| CLASS | N |", a class the rows do not bear its own
+;;                   line (GAP VERDICT, REJECTED CLASS: WHY), then core-refused and the total
+;;        --table    §24.15's table of the evidence: one row a test of stage0.tsv (interp's row on stage 0, the same forms)
+;;        --ids      every class and its tests, one line each (CLASS TAB IDS)
+;;   --evidence FILE the core-only classes' members (default DIR/evidence.tsv; DIR/old-frames.tsv is the control's)
+;;
+;; The rules, in their order (a test takes the first that holds):
+;;  - pass (an essential test's from its committed forms; another's "forms unattested" when the native read's record,
+;;    test/java/check-nread.edn, is not a pass for it); not-run: the slow tier;
+;;  - the record a non-pass: interp's record row (test/java/check-interp.edn) a non-pass and the core's row the same (verdict and
+;;    first line, masked), or both timeouts, or interp's row on stage 0 the core's;
+;;  - stage 0's world: interp's record a pass and its row on stage 0 the core's;
+;;  - the harness's: a tool test, a test reading its class files (flags.tsv: bin/java-check's tool_listed, classes_test);
+;;  - unread: the core's row unread and the native read's record a non-pass;
+;;  - timeout: interp's record a pass (inconclusive on stage 0, CR9b-37);
+;;  - a core-only class (evidence: frames, core recursion depth): interp on stage 0 passes, the core's row bears the class's sign
+;;    (the depth a StackOverflowError, frames neither it nor an out of memory) and its first line the evidence's regex; else
+;;    REJECTED with the reason;
+;;  - anything else GAP.
+(require '[arbace.string :as str])
+
+(def ^:private args (vec *command-line-args*))
+(def ^:private root (first args))
+(def ^:private dir (str root "/test/core/java-whole"))
+(def ^:private mode (last args))
+(def ^:private evf (let [i (.indexOf args "--evidence")] (if (neg? i) (str dir "/evidence.tsv") (nth args (inc i)))))
+
+(defn- lines [f] (str/split-lines (slurp f)))
+(defn- tsv [f] (for [l (lines f) :when (and (seq l) (not (str/starts-with? l "#")))] (str/split l #"\t" -1)))
+
+(defn- edn-rows [f]
+  (into {} (for [l (lines f) :let [m (re-matches #" \[\"(t\d+)\" \"([^\"]*)\" :([a-z-]+) \"(.*)\"\]" l)] :when m]
+             [(nth m 1) [(nth m 3) (str/replace (nth m 4) "\\\"" "\"")]])))
+
+(def ^:private interp (edn-rows (str root "/test/java/check-interp.edn")))
+(def ^:private nread (edn-rows (str root "/test/java/check-nread.edn")))
+(def ^:private essential (set (for [l (lines (str root "/test/java/essential.txt")) :let [m (re-find #"^t\d+" l)] :when m] m)))
+(def ^:private rows (into (sorted-map) (for [[i v w] (tsv (str dir "/rows.tsv"))] [i [v (or w "")]])))
+(def ^:private stage0 (into (sorted-map) (for [[i v w] (tsv (str dir "/stage0.tsv"))] [i [v (or w "")]])))
+(def ^:private flags (reduce (fn [m [i f]] (update m i (fnil conj #{}) f)) {} (tsv (str dir "/flags.tsv"))))
+(def ^:private evidence (into {} (for [[i k _ rx] (tsv evf)] [i [k (or rx "")]])))
+
+(defn- mask [s]
+  (let [s (-> s
+              (str/replace "(the JDK's 0)" "(expected 0)")
+              (str/replace #"@[0-9a-f]{4,}" "@H")
+              (str/replace #"/[^ :]*/\.tmp/[^ :]*" "PATH")
+              (str/replace #"\b\d+(\.\d+)? s\b" "N s")
+              (str/replace #"\(\d+ in use\)" "(N in use)")
+              (str/replace #"/root/\.cache/arbace/java-home/[0-9a-f]+" "JAVA_HOME")
+              (str/replace #"fn__\d+" "fn__N")
+              (str/replace #"\.ae:\d+\)" ".ae:N)")
+              (str/replace #"\./\.tmp/[^ ]*" "PATH")
+              str/trim)]
+    (subs s 0 (min 160 (count s)))))
+
+(defn- same? [[v w] [v2 w2]] (and (= v v2) (= (mask w) (mask w2))))
+
+(def ^:private sign
+  {"core recursion depth" (fn [w] (str/includes? w "StackOverflowError"))
+   "frames" (fn [w] (not (or (str/includes? w "StackOverflowError") (str/includes? w "out of memory"))))})
+
+(defn- class-of [i [r w :as core]]
+  (let [ir (get interp i ["?" ""]) s0 (get stage0 i) nr (first (get nread i ["pass"])) fl (get flags i #{})]
+    (cond
+      (= r "pass") (if (or (essential i) (= nr "pass")) "pass" (str "pass (forms unattested: the native read's record " nr ")"))
+      (= r "not-run") "not run: the slow tier"
+      (and (not= (first ir) "pass") (or (same? core ir) (= (first ir) r "timeout"))) (str "the record a non-pass (interp " (first ir) ")")
+      (and (not= (first ir) "pass") s0 (same? core s0)) (str "the record a non-pass (interp " (first ir) "; stage 0 interp the same)")
+      (and (= (first ir) "pass") s0 (same? core s0)) "stage 0's world: interp on stage 0 the same"
+      (and (fl "tool") (not= r "core-refused")) "harness: a tool test (javac tool)"
+      (and (fl "classes") (not= r "core-refused")) "harness: reads its class files"
+      (= r "unread") (if (not= nr "pass") "unread: the native read falls back to javac" "GAP unread (the native read's record a pass)")
+      (and (= r "timeout") (= (first ir) "pass")) "timeout (interp passes): inconclusive on stage 0"
+      (evidence i)
+      (let [[k rx] (evidence i)]
+        (cond (not (sign k)) (str "REJECTED " k ": no such core-only class")
+              (not s0) (str "REJECTED " k ": no interp row on stage 0")
+              (not= (first s0) "pass") (str "REJECTED " k ": interp on stage 0 " (first s0))
+              (not ((sign k) w)) (str "REJECTED " k ": the core row does not bear its sign (" (subs (mask w) 0 (min 60 (count (mask w)))) ")")
+              (and (seq rx) (not (re-find (re-pattern rx) w)))
+              (str "REJECTED " k ": the core row is not the one the evidence names (" (subs (mask w) 0 (min 60 (count (mask w)))) ")")
+              :else k))
+      :else (str "GAP " r))))
+
+(def ^:private classes (into (sorted-map) (for [[i core] rows] [i (class-of i core)])))
+(def ^:private by-class (reduce (fn [m [i c]] (update m c (fnil conj []) i)) (sorted-map) classes))
+
+(def ^:private labels
+  ;; §24.13's rows, in its order: [LABEL the classes it counts]
+  [["**pass**" #(str/starts-with? % "pass")]
+   ["timeout, interp passing (CR9b-37)" #(str/starts-with? % "timeout")]
+   ["the record a non-pass (interp's row)" #(str/starts-with? % "the record a non-pass")]
+   ["a tool test: javac's tool (harness)" #(= % "harness: a tool test (javac tool)")]
+   ["not run to an end: the slow tier" #(= % "not run: the slow tier")]
+   ["stage 0's world: interp on stage 0 the same" #(= % "stage 0's world: interp on stage 0 the same")]
+   ["unread: the native read sends it to javac" #(= % "unread: the native read falls back to javac")]
+   ["frames: the core's stack frames (CR9b-42)" #(= % "frames")]
+   ["reads its class files (harness)" #(= % "harness: reads its class files")]
+   ["core recursion depth (CR9b-44)" #(= % "core recursion depth")]])
+
+(defn- totals []
+  (let [n (fn [p] (count (filter (comp p val) classes)))
+        known (fn [c] (some (fn [[_ p]] (p c)) labels))]
+    (doseq [[l p] labels]
+      (println (str "| " l " | " (if (= l "**pass**") (str "**" (n p) "**") (n p)) " |")))
+    (doseq [[c ids] by-class :when (not (known c))]
+      (println (str "| " c " | " (count ids) " |")))
+    (println (str "| core-refused | **" (count (filter #(= "core-refused" (first (val %))) rows)) "** |"))
+    (println (str "| **total** | **" (count classes) "** |"))))
+
+(defn- short* [w]
+  (let [w (-> (mask w) (str/replace #"^status \d+ \(expected 0\): " "") (str/replace "Exception in thread \"main\" " ""))]
+    (str/replace (subs w 0 (min 78 (count w))) "|" "/")))
+
+(defn- table []
+  (doseq [[i [v w :as s0]] stage0]
+    (let [c (classes i) core (rows i)
+          tag (cond (= c "frames") "frames" (= c "stage 0's world: interp on stage 0 the same") "stage 0"
+                    (= c "core recursion depth") "depth" (str/starts-with? c "the record") "record" :else c)]
+      (println (str "| " i " | " tag " | " (first core) ": " (short* (second core)) " | "
+                    (if (same? core s0) "the same" (str v " " (short* w))) " |")))))
+
+(case mode
+  "--totals" (totals)
+  "--table" (table)
+  "--ids" (doseq [[c ids] by-class] (println (str c "\t" (str/join " " ids))))
+  (binding [*out* *err*] (println "classes.ae: ROOT [--evidence FILE] --totals|--table|--ids") (System/exit 2)))

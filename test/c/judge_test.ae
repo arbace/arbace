@@ -1558,6 +1558,40 @@
     (is (= :not-judged (dg/control-result w dgs rds (assoc c :reference "g/z.c"))))
     (is (= :left (dg/control-result w (dissoc dgs "g") rds c)))))
 
+;; Queue 814: test/c/refused/'s programs. The control _control/ftoi-enum-mutated's rule on the real file and its real read: ftoi-enum's
+;; read passes against its own directives and fails, by its message, against them with one word changed; a FROM not once in the text
+;; is no mutation. The builder's refusals (test/c/dg-wording.edn's :builder-refusals): the refusal in the entry's words passes, a build
+;; not refused or refused in other words fails, and a checker's error on the line makes the entry stale.
+
+(deftest refused-mutated-message
+  (let [refused (str (System/getProperty "user.dir") "/test/c/refused")
+        h (host/load-host "test/c/host")
+        text (slurp (str refused "/ftoi-enum.c"))
+        d (dg/analyze text)
+        r (dg/read-file h refused {:name "ftoi-enum.c" :read (str refused "/ftoi-enum.c") :fc (host/file-config [] "gnu23")} :compile)
+        w (dg/load-wording)
+        md (dg/mutated-directives text ["is not an integer constant" "is not an integral constant"])]
+    (is (= [:pass] (dg/verdict d r)))
+    (is (nil? (dg/message-verdict w "ci-refused/ftoi-enum.c" d r)))
+    (is (= [:pass] (dg/verdict md r)))
+    (is (= :message (first (dg/message-verdict w "ci-refused/ftoi-enum.c" md r))))
+    (is (nil? (dg/mutated-directives text ["is not an octal constant" "is not an integral constant"])))
+    (is (nil? (dg/mutated-directives "a x a" ["a" "b"])))))
+
+(deftest builder-refusals
+  (let [d (dg/analyze "/* { dg-do compile } */\nint a[n]; /* { dg-error \"variably modified\" } */\nint b;\n")
+        e {:lines [2] :builder "^size of an incomplete type "}
+        refused {:status :refused :class :incomplete :message "size of an incomplete type [*]int"}]
+    (is (= [:pass "refused by the builder: size of an incomplete type [*]int"] (dg/builder-verdict e d (assoc (ok {}) :build refused))))
+    (is (= :builder (second (dg/builder-verdict e d (assoc (ok {}) :build {:status :built})))))
+    (is (= :builder (second (dg/builder-verdict e d (ok {})))))
+    (is (= :builder (second (dg/builder-verdict e d (assoc (ok {}) :build (assoc refused :message "an incomplete type"))))))
+    (is (= :stale (second (dg/builder-verdict e d (assoc (ok {2 1}) :texts {2 "2: variably modified 'a' at file scope"} :build refused)))))
+    ;; an error on a line no directive expects still fails
+    (is (= :extra (second (dg/builder-verdict e d (assoc (ok {3 1}) :texts {3 "3: e"} :build refused)))))
+    ;; a read that failed is judged as any file's
+    (is (= :crash (second (dg/builder-verdict e d nil))))))
+
 (deftest run-controls
   (let [dir (java.io.File. (str (System/getProperty "user.dir") "/.tmp/ci-judge-test-controls/c"))
         _ (.mkdirs dir)
@@ -4055,3 +4089,45 @@
     ;; a warning without -pedantic-errors, as gcc's
     (is (= {:status :ok :lines {} :message ""} (dg "-std=gnu23")))
     (is (= [:ok []] ((juxt :status :errors) (run/read-unit h ["-std=gnu23" "-pedantic-errors"] dir "discarded-const.c"))))))
+;; queue 811 (review 783's L4): a static of no name of its own (a block-scope static, a temporary, a compound literal) was
+;; named by its key's identity ("java.lang.Object@HEX"), so one program built twice gave two node programs as the process had
+;; allocated before; now by its place (arbace.c.build's place-name). Built without musl in two processes, the second after
+;; other allocations: the same node program, no identity in it, the names the places'.
+
+(deftest static-names-by-place
+  (let [root (System/getProperty "user.dir")
+        work (doto (java.io.File. (str root "/.tmp/judge-test-static-names")) (.mkdirs))
+        out-a (str work "/a.nodes") out-b (str work "/b.nodes")
+        run (fn [out pre]
+              (sh-status {"CI_NO_MUSL" "1" "root" root}
+                         "bash" "-c" (str "set -u; . \"$root/bin/lib/tools.bash\"; arbace_tool " pre
+                                          " -m arbace.c.run test/c/host nodes -o \"$0\" test/c/judge/static-names.c")
+                         out))]
+    (try
+      (is (= 0 (run out-a "")))
+      (is (= 0 (run out-b "-e '(do (def junk (vec (repeatedly 4099 (fn [] (Object.))))) (str (Object.)))'")))
+      (let [a (slurp out-a) b (slurp out-b)
+            names (set (map second (re-seq #"(?m)^\(static \d+ \d+ \d+ \d+ \"(.*)\"\)$" a)))]
+        (is (= a b) "the same node program from both processes")
+        (is (not (re-find #"Object@" a)) "no identity's name")
+        ;; the merge with the C line (task 892): the C line's anon-static (queue 885, after-tag 288) names these statics, by
+        ;; their item and a count in it (OWNER.LABEL.N: clit, temp or the static local's name; a nested function's static by
+        ;; its enclosing function's item), where queue 811's place-name gave OWNER.__compound_literal.K, OWNER.__temp.K,
+        ;; OWNER.NAME and a nested function's own name; the C line's code stays (main's rule), its names asserted here
+        (is (every? names ["origin.clit.1" "nums.clit.1" "z.temp.1" "u.temp.1" "counter.n.1"
+                           "shadows.n.1" "shadows.n.2" "shadows.n.3" "outer.calls.1" "lit.clit.1"])
+            (str "the places' names: " (pr-str (sort names)))))
+      (finally
+        (doseq [f (reverse (file-seq work))] (.delete ^java.io.File f))))))
+
+;; CR4a (2026-12-16): a function type's :proto is the boolean check.ae documents, not the parameter forms, so one function-pointer
+;; type declared twice gives two EQUAL type maps
+
+(deftest fn-type-proto-is-boolean
+  (let [mk (fn [] (binding [chk/*cx* (#'chk/new-cx :c23 {})]
+                    (#'chk/push-scope!)
+                    (chk/parse-type '(* (fn [int long] int)))))
+        a (mk) b (mk)]
+    (is (= :ptr (:k a)))
+    (is (true? (:proto (:to a))) ":proto is a boolean")
+    (is (= a b) "the same function-pointer type declared twice: equal type maps")))

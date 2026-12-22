@@ -97,7 +97,8 @@ as planned:
 - every operation named in `:core` is in `candidates.edn`, and every axis value is in `axes.edn`;
 - an entry that matches no head fails (a stale entry);
 - its negative controls, in the check's own test: a head removed from an inventory fails and is named; an unknown candidate fails;
-  a duplicate fails.
+  a duplicate fails; and the report's own (D4, 2026-12-17): on an exclusive axis an entry's stated value replaces its candidates'
+  defaults, an entry that states none keeps them, and a combining axis joins both.
 
 The gate step `core-inventory` is on the full tier: light, its inputs `test/core/` and every universe's file. It joins main with the
 rest of the branch after the tag.
@@ -185,6 +186,28 @@ inventory's own (INVENTORY.md §3-§5): the 32 proposals adopted with the two me
 **D2, ruled 2026-12-15** (doc/CORE-SURVEY.md, "Decided (the user, 2026-12-15)"): every recommendation of D2's row, and the choice
 §5 left to it: the structured flat dialect is raised right after CR2 (CR4a below), and K2's c2r is written over it as core passes
 from its first line, beside CR3; nothing of c2r is written over C forms to be ported later.
+
+**D3, ruled 2026-12-17** (doc/CORE-SURVEY.md, "Decided (the user, 2026-12-17)"): every recommendation of D3's row. CRS20 (b), an
+own binary encoding after MLIR's bytecode, the text canonical and text ↔ binary byte for byte; CRS21 (b) now, a content key per
+unit at every stage with per-unit summaries in place of whole-program analyses, then (c), structural sharing in memory (stable ids
+the identity, hashes the keys only, as go-whim measured); CRS19 (c), readers and printers as separately compiled crop programs
+speaking encoded forms over a pipe, (a) kept for development, (b) for the core and its evaluator, (d) research after the own back
+end. CR6 and CR10 build them.
+
+**D4, ruled 2026-12-17** (doc/CORE-SURVEY.md, "Decided (the user, 2026-12-17)"; the decision brief, kept in the queue as
+reports/d4/d4-brief-1217.md): every recommendation of the brief, which differs from D4's row above in four places. CRS7 (b),
+delimited control the core's one control primitive, plus a `:control` mark on the operations' definitions (terminator, may unwind,
+may suspend, may capture) and one-shot or multi-shot an attribute of `dc/capture`, one-shot compiled on Go's public `iter.Pull`
+(as go/arbace/js/rt/coro.ae), no runtime patch. CRS12 (a), split: `lazy/thunk` and `lazy/force` defined now (a thunk a write-once
+place) for CR7 and CR9, blackholing and STG's update frames at CR11. CRS11 (a), Go's memory model, plus boundary operations that
+declare the locks they hold and release (oicapi's rule made general), and a place shared by two crops under Go's model, any
+difference a recorded class. CRS4 (b), interface types at boundaries, values CR6's encoding carries (CR8's boundary and CR10's
+pipe one vocabulary). CRS5 (b), adapters generated per signature, keyed by the declaration's unit. CRS10 (b), each side's encoding
+explicit, the boundary's string type WTF-8 with a separate bytes type, and a defined trap when a crop that requires scalar values
+receives a lone surrogate. CRS6 (a), handles in a boundary table of two kinds, `own` (freed explicitly) and `borrow` (released when
+the call returns), pinned byte arrays the zero-copy case. The brief's data corrections are made in the inventory (INVENTORY.md
+§9's tables: on an exclusive axis, `:concurrency`, `:evaluation` and `:control`'s shots, an entry's own value replaces its
+candidates' defaults, by the user's ruling (b); asm-amd64's `monitor`/`mwait` under `:x86-tso`).
 
 ## 5. The stages after CR0
 

@@ -1,0 +1,182 @@
+(ns arbace.kernel.native.arm64-templates
+  "arm64's templates' test (queue 756, 745's method; doc/core/BACKEND-PILOT.md §9, §17.3): every instruction form
+  arbace.kernel.native.arm64 can emit, enumerated from its own source by arbace.kernel.native.templates, each encoded as the
+  emitter encodes it (its assemble: the asm crop's encoder, word by word) and written as one function of an image which the
+  loader's check (flatrun --native-check: a64i's decoder against the form's own lowering, the polls, the whitelist of
+  check_a64.go) judges. A64's unknowns: a register (X, Wr) its literals and two temporaries, a float register (D, S) two,
+  an immediate the values around each encoding's bounds, a width 1, 2, 4 and 8; the file's tables (ld-of, st-of, inverse,
+  cmp-conds, ...) and constants are read from the namespace itself, a local function called in a form is evaluated with its
+  arguments' values, and a parameter given a register's form by its callers (mem-access!'s fr) takes those forms. Kept out
+  of arbace.kernel.native.arm64 (whose privates it reads by var) so that the templates and their test change apart."
+  (:require [arbace.kernel.native.arm64]
+            [arbace.kernel.native.templates :as tpl]))
+
+(set! *warn-on-reflection* true)
+
+(def ^:private a64-ns (the-ns 'arbace.kernel.native.arm64))
+
+(def ^:private regs [9 15])
+(def ^:private fregs [16 23])
+(def ^:private imms [0 1 8 12 15 16 23 29 31 32 48 52 63 64 255 4095 4096 0xffff 0x10000 -1 -16])
+(def ^:private widths [1 2 4 8])
+;; a limb's offset from its base (limb-mem): the bounds of the page's window and of ldr's scaled reach
+(def ^:private limb-offs [0 8 16 128 4088 4096 4216 32752 32760])
+;; a condition the shared half gives bcond! (eq, lo, lt, ls, le: arbace.kernel.native's switch) or its inverse (a back edge's)
+(def ^:private conds (vec (sort (keys @#'arbace.kernel.native.arm64/inverse))))
+(def ^:private statics {'Long/MIN_VALUE Long/MIN_VALUE 'Long/MAX_VALUE Long/MAX_VALUE})
+
+(defn- a64 [s] (when-let [v (and (symbol? s) (nil? (namespace s)) (ns-resolve a64-ns s))] @v))
+
+(def ^:private ctors
+  "arm64's constructors of a form's parts: each takes its unknown (:?) as its representatives."
+  '#{X Wr D S FR imm mem ctx width-reg})
+
+(defn- table? [x] (or (map? x) (set? x)))
+
+(defn- unq [x] (if (and (seq? x) (= 'quote (first x))) (second x) x))
+
+(defn- case-results "A case's result expressions (its default too), as (case E K R ... [DEFAULT]) gives them." [as]
+  (concat (take-nth 2 (rest (rest as))) (when (odd? (count (rest as))) [(last as)])))
+
+(defn- leaves
+  "The constant leaves of a table's values or a case's results (a binding destructured from one: any of them), nil when x is
+  neither."
+  [x]
+  (when (seq? x)
+    (let [[h & as] x
+          h (if (and (seq? h) (= 'quote (first h))) (second h) h)
+          t (cond (map? h) h (symbol? h) (let [v (a64 h)] (when (map? v) v)))
+          lv (fn [xs] (set (filter #(or (symbol? %) (string? %) (number? %))
+                                   (tree-seq coll? seq (vec (for [y xs] (if (and (seq? y) (= 'quote (first y))) (second y) y)))))))]
+      (cond t (lv (vals t))
+            (= 'case h) (lv (case-results as))
+            :else nil))))
+
+(defn- dom
+  "A binding's domain the generic rules do not give: one bound to, or destructured from, a table's lookup or a case."
+  [b _ctx]
+  (case (:kind b)
+    :let (leaves (:init b))
+    :opaque (leaves (:from b))
+    nil))
+
+(defn- arg
+  "A form's part (a ctor's call) passed to a parameter: the expression itself, evaluated where the parameter is used."
+  [x env _ctx]
+  (when (and (seq? x) (ctors (first x))) #{{:expr x :env env}}))
+
+(defn- ev
+  "arm64's heads of a form (arbace.kernel.native.templates's :ev): x's possible values, nil for one the engine evaluates."
+  [x asg env ev]
+  (let [ev* #(ev % asg env)]
+    (cond
+      ;; a parameter bound to a caller's form (arg): that form, in the caller's environment
+      (and (symbol? x) (env x) (contains? asg (:id (env x))) (map? (asg (:id (env x)))) (:expr (asg (:id (env x)))))
+      (let [{e :expr cenv :env} (asg (:id (env x)))] (ev e asg cenv))
+      (and (symbol? x) (nil? (env x)) (contains? statics x)) [(statics x)]
+      (and (symbol? x) (nil? (env x)) (number? (a64 x))) [(a64 x)]
+      (vector? x) (vec (for [c (tpl/cart (map ev* x))] (vec c)))
+      (not (seq? x)) nil
+      :else
+      (let [[h & as] x
+            hv (cond (and (seq? h) (= 'quote (first h))) (second h) (map? h) h)
+            b (when (symbol? h) (env h))]
+        (cond
+          ;; a table literal called: its value at the key (any value for an unknown key), or the default
+          hv (let [hv (into {} (for [[k v] hv] [(unq k) (unq v)]))]
+               (vec (distinct (for [k (ev* (first as))
+                                    y (cond (= :? k) (concat (vals hv) (when (second as) (ev* (second as))))
+                                            (contains? hv k) [(hv k)]
+                                            (second as) (ev* (second as))
+                                            :else [nil])]
+                                y))))
+          ;; a local function called: its body's last form with its parameters bound to the arguments' values
+          (= :localfn (:kind b))
+          (let [[ps & body] (:fn b)]
+            (vec (distinct (for [c (tpl/cart (map ev* as))
+                                 y (ev (last body) asg (reduce (fn [e [p v]] (assoc e p {:kind :const :val v :id -1})) (:env b) (map vector ps c)))]
+                             y))))
+          b nil
+          ;; a wide register's limb (queue 737's limb-mem): its address is area!'s state, x17 or a page's temporary, the
+          ;; offset a multiple of 8 within ldr's and str's reach (page 0's registers up to 32760, a page's within 4095 plus
+          ;; its limbs); k and i are not followed
+          (= 'limb-mem h) (vec (for [r (cons 17 regs) o limb-offs] ((a64 'mem) ((a64 'X) r) ((a64 'imm) o))))
+          (= 'case h) (vec (distinct (mapcat ev* (case-results as))))
+          (= 'apply h) (let [[f & xs] as]
+                         (when (= 'list f)
+                           (vec (for [c (tpl/cart (map ev* (butlast xs))) tail (conj (ev* (last xs)) nil)
+                                      :when (or (nil? tail) (sequential? tail))]
+                                  (apply list (concat c tail))))))
+          (= 'symbol h) (vec (for [v (ev* (first as))] (if (string? v) (symbol v) :?)))
+          ;; a branch's condition unknown (the shared half's bcond!): each of conds
+          (= 'str h) (vec (for [c (tpl/cart (map-indexed (fn [i a] (let [vs (ev* a)]
+                                                                      (if (and (pos? i) (= "b." (first as)) (some #{:?} vs))
+                                                                        (into (vec (remove #{:?} vs)) conds) vs)))
+                                                         as))]
+                            (if (some #{:?} c) :? (apply str (map #(if (symbol? %) (name %) %) c)))))
+          (= 'long h) (ev* (first as))
+          (symbol? h)
+          (let [v (a64 h)]
+            (cond
+              (table? v) (vec (distinct (for [k (ev* (first as)) y (if (= :? k) (if (map? v) (vals v) (seq v)) [(get v k)])] y)))
+              (and (fn? v) (ctors h))
+              (let [f v
+                    reps (fn [i] (case h (X Wr) regs (D S) fregs imm imms ctx [1] width-reg (if (zero? i) widths regs) nil))]
+                (vec (distinct
+                       (for [c (tpl/cart (map-indexed (fn [i a] (let [vs (ev* a) r (reps i)]
+                                                                  (if (and r (some #{:?} vs)) (into (vec (remove #{:?} vs)) r) vs)))
+                                                      as))
+                             :let [y (cond (= 'FR h) (let [[v] c] (if (= :? v) :? (try (f v) (catch Exception _ :?))))
+                                           (some #{:?} c) :?
+                                           :else (try (apply f c) (catch Exception _ :?)))]
+                             :when (not= :? y)]
+                         y))))
+              :else nil))
+          :else nil)))))
+
+(defn- imm-ok?
+  "Whether the form's immediates are in the range its template gives them: a shift's or bit field's positions in 0-63, a
+  field's width 1-64 (the encoder takes some the emitter never gives)."
+  [f]
+  (let [mn (name (first f)) ims (vec (keep #(when (and (seq? %) (= 'imm (first %)) (number? (second %))) (second %)) (rest f)))]
+    (cond (#{"ubfx" "sbfx" "bfi"} mn) (let [[p n] ims] (and p n (<= 0 p 63) (<= 1 n 64) (<= (+ p n) 64)))
+          (#{"lsl" "lsr" "asr"} mn) (every? #(<= 0 % 63) ims)
+          :else true)))
+
+(def ^:private spec
+  {:ctors (into ctors '#{symbol str case apply long}) :width-heads '#{width-reg ld-of st-of} :widths widths
+   :ctl-syms #{} :ev ev :dom dom :arg arg :roots-localfn true :imm-ok? imm-ok?})
+
+(def controls
+  "The image's controls, each refused by its own rule of the check: a name no template emits, and the registers the
+  templates never name (BACKEND-PILOT.md §9: x18 the platform's, x28 Go's g, x30 the link register, sp)."
+  [["control-name" '(svc (imm 0))]
+   ["control-x18" '(mov (reg x18) (reg x0))]
+   ["control-x28" '(movz (reg x28) (imm 0))]
+   ["control-x30" '(mov (reg x30) (reg x0))]
+   ["control-sp" '(sub (reg sp) (reg sp) (imm 16))]])
+
+(defn templates
+  "arm64's templates' image (queue 756): [IMAGE-TEXT {:sites :forms :unencodable :functions :unresolved [LINE ...] :names
+  [NAME ...]}], each form of the source src its own function (named L<line>), and the controls."
+  [^String src]
+  (let [{:keys [sites forms unresolved]} (tpl/enumerate src spec)
+        assemble @#'arbace.kernel.native.arm64/assemble
+        code-lines @#'arbace.kernel.native.arm64/code-lines
+        all (into forms (for [[nm f] controls] [[:ins f] {:name nm}]))
+        sb (StringBuilder. "arbace-native 3 arm64\n")
+        st (atom {:sites sites :forms (count forms) :unencodable 0 :functions 0 :unresolved unresolved :names (sorted-set)})]
+    (doseq [[[kind f] site] all]
+      (let [items (if (= :br kind)
+                    [[:br :T (fn [off] (tpl/subst f off))] [:label :T] [:ins '(ret)]]
+                    [[:ins f] [:ins '(ret)]])
+            code (try (first (assemble items)) (catch Exception _ nil))]
+        (if-not code
+          (swap! st update :unencodable inc)
+          (let [fid (:functions @st)]
+            (swap! st update :functions inc)
+            (when-not (:name site) (swap! st update :names conj (name (first f))))
+            (.append sb (str "fn " fid " 0 " (count code) " 0 0 " (or (:name site) (str "L" (:line site))) "\n"))
+            (code-lines sb code)
+            (.append sb "end\n")))))
+    [(.toString sb) (update @st :names vec)]))

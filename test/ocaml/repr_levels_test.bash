@@ -8,7 +8,7 @@ OCD=$root/.tmp/ocdump/ocdump
 W=$root/.tmp/w/rl; rm -rf "$W"; mkdir -p "$W/o" "$W/c" "$W/p" "$W/l" "$W/d1" "$W/d2"
 bad=0
 expect() { # NAME WANT-STATUS REGEX OUTPUT STATUS
-  if [ "$5" = "$2" ] && echo "$4" | grep -Eq "$3"; then echo "ok   $1"; else echo "FAIL $1: exit $5 (want $2), want /$3/"; echo "$4" | head -4; bad=1; fi
+  if [ "$5" = "$2" ] && grep -Eq "$3" <<< "$4"; then echo "ok   $1"; else echo "FAIL $1: exit $5 (want $2), want /$3/"; echo "$4" | head -4; bad=1; fi
 }
 tool() { ARBACE_PATH=$root GOMEMLIMIT=1500MiB GOMAXPROCS=4 "$exe" -m arbace.repr.ocaml "$@" 2>&1; }
 

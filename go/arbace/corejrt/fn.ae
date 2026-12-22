@@ -1,0 +1,547 @@
+;; corejrt: closures and the entry Arbace calls (doc/core/SPEC.md §21.6). obj.closure is an IFn of the runtime: a
+;; Compiler$AOTRestFn (lang's class for compiled variadic fns, its required arity 0) around a body of this package (clo), as
+;; corejrt.ae's closure is a RestFn of no required arguments (fn closure [& args] ...). A call of a fixed arity the closure
+;; has goes to its clause straight from invoke, its arguments written into the clause's frame (no seq, no array); any other
+;; call takes the RestFn's road: the arguments a seq (ArraySeq.create, or applyTo's seq as given), the clause chosen by their
+;; bounded count (a fixed arity before the variadic one; a rest parameter the seq after the required ones, nil when none),
+;; else ArityException naming the fn by its :class demunged, as corejrt.ae raises it. A top-level form is a Compiler$AOTFn of
+;; no arguments. Install interns arbace.kernel.corejrt-go/load-unit, the twin of arbace.kernel.corejrt/load-unit.
+(in-ns 'go.arbace.corejrt)
+
+(go/file "fn.go"
+  :imports [[os "os"] [utf8 "unicode/utf8"] [jrt "arbace/jrt"] [lang "arbace/lang"]])
+
+(go/type clause "clause is a region run as a procedure: its frame's size, its parameters' slots (self, the required, the rest;
+-1: none), its block, and for a top-level form the slot of its value.\n"
+  (struct ^int size ^int self ^{:tag (slice int)} ps ^int req ^int rest ^{:tag (* blk)} body ^int res))
+
+(go/method enter "enter is a call's frame inside up, the fn itself in its slot.\n" ^{:tag (* frame)} [^{:tag (* clause)} k ^{:tag (* frame)} up ^any self]
+  (let [f (newFrame up (.-size k))]
+    (when (>= (.-self k) 0)
+      (aset (.-s f) (.-self k) self))
+    f))
+
+(go/method exit "exit runs the clause's block in f: its return value.\n" ^any [^{:tag (* clause)} k ^{:tag (* frame)} f]
+  (when (!= (.run (.-body k) f) sReturn)
+    (raise (refused "a clause ended with no core.return")))
+  (.-ret f))
+
+(go/type cdef "cdef is obj.closure loaded: its fixed clauses by arity, its variadic one, the bound of the arities' count, its
+name for an arity's error.\n"
+  (struct ^{:tag (array 21 (* clause))} fixed ^{:tag (* clause)} variadic ^int limit ^string fname))
+
+(go/type clo "clo is a closure's body inside the Compiler$AOTRestFn: its definition and the frame it closes over (the first
+word the header jrt's objects begin with).\n"
+  (struct ^uint64 hdr ^{:tag (* cdef)} d ^{:tag (* frame)} up))
+
+(go/func newFn "newFn is closure d over frame up: an IFn of the runtime.\n" ^any [^{:tag (* cdef)} d ^{:tag (* frame)} up]
+  (.Ref (lang/Compiler_AOTRestFn_New_O_Class_IPersistentMap_I (addr (lit clo :d d :up up)) nil nil 0)))
+
+(go/func restOf "restOf is the seq RestFn's invoke makes of its arguments.\n" ^any [^{:tag (* jrt/RefArray)} a]
+  (.Ref (lang/ArraySeq_Create_O1__ArraySeq a)))
+
+(go/func boundedCount "boundedCount is (bounded-count n args).\n" ^int [^int n ^any args]
+  (when (lang/Counted_InstanceOf args)
+    (return (conv int (lang/RT_Count_O__I args))))
+  (let [i 0
+        s (lang/RT_Seq_O__ISeq args)]
+    (while (and (!= s nil) (< i n))
+      (inc! i)
+      (set! s (.Next__ISeq s)))
+    i))
+
+(go/method DoInvoke_O_O__O "DoInvoke_O_O__O is the RestFn's doInvoke of every argument as the seq args.\n"
+  ^any [^{:tag (* clo)} c ^any self ^any args]
+  (let [d (.-d c)
+        n (boundedCount (.-limit d) args)
+        ^{:tag (* clause)} k nil]
+    (when (< n (len (.-fixed d)))
+      (set! k (aget (.-fixed d) n)))
+    (when (and (== k nil) (!= (.-variadic d) nil) (>= n (.-req (.-variadic d))))
+      (set! k (.-variadic d)))
+    (when (== k nil)
+      (raise (lang/ArityException_New_I_String (lang/RT_Count_O__I args) (jrt/Str (.-fname d)))))
+    (let [f (.enter k (.-up c) self)
+          s (lang/RT_Seq_O__ISeq args)]
+      (range [_ p (.-ps k)]
+        (aset (.-s f) p (lang/RT_First_O__O s))
+        (set! s (lang/RT_Next_O__ISeq s)))
+      (when (>= (.-rest k) 0)
+        (if (== s nil)
+          (aset (.-s f) (.-rest k) nil)
+          (aset (.-s f) (.-rest k) s)))
+      (.exit k f))))
+
+(go/method Invoke_O__O ^any [^{:tag (* clo)} c ^any self]
+  (when [k (aget (.-fixed (.-d c)) 0)] (!= k nil)
+    (return (.exit k (.enter k (.-up c) self))))
+  (.DoInvoke_O_O__O c self nil))
+
+(go/method Invoke_O_O__O ^any [^{:tag (* clo)} c ^any self ^any a0]
+  (when [k (aget (.-fixed (.-d c)) 1)] (!= k nil)
+    (let [f (.enter k (.-up c) self)]
+      (aset (.-s f) (aget (.-ps k) 0) a0)
+      (return (.exit k f))))
+  (.DoInvoke_O_O__O c self (restOf (jrt/RefArrayOf jrt/Object_class a0))))
+
+(go/method Invoke_O_O_O__O ^any [^{:tag (* clo)} c ^any self ^any a0 ^any a1]
+  (when [k (aget (.-fixed (.-d c)) 2)] (!= k nil)
+    (let [f (.enter k (.-up c) self)]
+      (aset (.-s f) (aget (.-ps k) 0) a0)
+      (aset (.-s f) (aget (.-ps k) 1) a1)
+      (return (.exit k f))))
+  (.DoInvoke_O_O__O c self (restOf (jrt/RefArrayOf jrt/Object_class a0 a1))))
+
+(go/method Invoke_O_O_O_O__O ^any [^{:tag (* clo)} c ^any self ^any a0 ^any a1 ^any a2]
+  (when [k (aget (.-fixed (.-d c)) 3)] (!= k nil)
+    (let [f (.enter k (.-up c) self)]
+      (aset (.-s f) (aget (.-ps k) 0) a0)
+      (aset (.-s f) (aget (.-ps k) 1) a1)
+      (aset (.-s f) (aget (.-ps k) 2) a2)
+      (return (.exit k f))))
+  (.DoInvoke_O_O__O c self (restOf (jrt/RefArrayOf jrt/Object_class a0 a1 a2))))
+
+(go/method Invoke_O_O_O_O_O__O ^any [^{:tag (* clo)} c ^any self ^any a0 ^any a1 ^any a2 ^any a3]
+  (when [k (aget (.-fixed (.-d c)) 4)] (!= k nil)
+    (let [f (.enter k (.-up c) self)]
+      (aset (.-s f) (aget (.-ps k) 0) a0)
+      (aset (.-s f) (aget (.-ps k) 1) a1)
+      (aset (.-s f) (aget (.-ps k) 2) a2)
+      (aset (.-s f) (aget (.-ps k) 3) a3)
+      (return (.exit k f))))
+  (.DoInvoke_O_O__O c self (restOf (jrt/RefArrayOf jrt/Object_class a0 a1 a2 a3))))
+
+(go/method Invoke_O_O_O_O_O_O__O ^any [^{:tag (* clo)} c ^any self ^any a0 ^any a1 ^any a2 ^any a3 ^any a4]
+  (when [k (aget (.-fixed (.-d c)) 5)] (!= k nil)
+    (let [f (.enter k (.-up c) self)]
+      (aset (.-s f) (aget (.-ps k) 0) a0)
+      (aset (.-s f) (aget (.-ps k) 1) a1)
+      (aset (.-s f) (aget (.-ps k) 2) a2)
+      (aset (.-s f) (aget (.-ps k) 3) a3)
+      (aset (.-s f) (aget (.-ps k) 4) a4)
+      (return (.exit k f))))
+  (.DoInvoke_O_O__O c self (restOf (jrt/RefArrayOf jrt/Object_class a0 a1 a2 a3 a4))))
+
+(go/method Invoke_O_O_O_O_O_O_O__O ^any [^{:tag (* clo)} c ^any self ^any a0 ^any a1 ^any a2 ^any a3 ^any a4 ^any a5]
+  (when [k (aget (.-fixed (.-d c)) 6)] (!= k nil)
+    (let [f (.enter k (.-up c) self)]
+      (aset (.-s f) (aget (.-ps k) 0) a0)
+      (aset (.-s f) (aget (.-ps k) 1) a1)
+      (aset (.-s f) (aget (.-ps k) 2) a2)
+      (aset (.-s f) (aget (.-ps k) 3) a3)
+      (aset (.-s f) (aget (.-ps k) 4) a4)
+      (aset (.-s f) (aget (.-ps k) 5) a5)
+      (return (.exit k f))))
+  (.DoInvoke_O_O__O c self (restOf (jrt/RefArrayOf jrt/Object_class a0 a1 a2 a3 a4 a5))))
+
+(go/method Invoke_O_O_O_O_O_O_O_O__O ^any [^{:tag (* clo)} c ^any self ^any a0 ^any a1 ^any a2 ^any a3 ^any a4 ^any a5 ^any a6]
+  (when [k (aget (.-fixed (.-d c)) 7)] (!= k nil)
+    (let [f (.enter k (.-up c) self)]
+      (aset (.-s f) (aget (.-ps k) 0) a0)
+      (aset (.-s f) (aget (.-ps k) 1) a1)
+      (aset (.-s f) (aget (.-ps k) 2) a2)
+      (aset (.-s f) (aget (.-ps k) 3) a3)
+      (aset (.-s f) (aget (.-ps k) 4) a4)
+      (aset (.-s f) (aget (.-ps k) 5) a5)
+      (aset (.-s f) (aget (.-ps k) 6) a6)
+      (return (.exit k f))))
+  (.DoInvoke_O_O__O c self (restOf (jrt/RefArrayOf jrt/Object_class a0 a1 a2 a3 a4 a5 a6))))
+
+(go/method Invoke_O_O_O_O_O_O_O_O_O__O ^any [^{:tag (* clo)} c ^any self ^any a0 ^any a1 ^any a2 ^any a3 ^any a4 ^any a5 ^any a6 ^any a7]
+  (when [k (aget (.-fixed (.-d c)) 8)] (!= k nil)
+    (let [f (.enter k (.-up c) self)]
+      (aset (.-s f) (aget (.-ps k) 0) a0)
+      (aset (.-s f) (aget (.-ps k) 1) a1)
+      (aset (.-s f) (aget (.-ps k) 2) a2)
+      (aset (.-s f) (aget (.-ps k) 3) a3)
+      (aset (.-s f) (aget (.-ps k) 4) a4)
+      (aset (.-s f) (aget (.-ps k) 5) a5)
+      (aset (.-s f) (aget (.-ps k) 6) a6)
+      (aset (.-s f) (aget (.-ps k) 7) a7)
+      (return (.exit k f))))
+  (.DoInvoke_O_O__O c self (restOf (jrt/RefArrayOf jrt/Object_class a0 a1 a2 a3 a4 a5 a6 a7))))
+
+(go/method Invoke_O_O_O_O_O_O_O_O_O_O__O ^any [^{:tag (* clo)} c ^any self ^any a0 ^any a1 ^any a2 ^any a3 ^any a4 ^any a5 ^any a6 ^any a7 ^any a8]
+  (when [k (aget (.-fixed (.-d c)) 9)] (!= k nil)
+    (let [f (.enter k (.-up c) self)]
+      (aset (.-s f) (aget (.-ps k) 0) a0)
+      (aset (.-s f) (aget (.-ps k) 1) a1)
+      (aset (.-s f) (aget (.-ps k) 2) a2)
+      (aset (.-s f) (aget (.-ps k) 3) a3)
+      (aset (.-s f) (aget (.-ps k) 4) a4)
+      (aset (.-s f) (aget (.-ps k) 5) a5)
+      (aset (.-s f) (aget (.-ps k) 6) a6)
+      (aset (.-s f) (aget (.-ps k) 7) a7)
+      (aset (.-s f) (aget (.-ps k) 8) a8)
+      (return (.exit k f))))
+  (.DoInvoke_O_O__O c self (restOf (jrt/RefArrayOf jrt/Object_class a0 a1 a2 a3 a4 a5 a6 a7 a8))))
+
+(go/method Invoke_O_O_O_O_O_O_O_O_O_O_O__O ^any [^{:tag (* clo)} c ^any self ^any a0 ^any a1 ^any a2 ^any a3 ^any a4 ^any a5 ^any a6 ^any a7 ^any a8 ^any a9]
+  (when [k (aget (.-fixed (.-d c)) 10)] (!= k nil)
+    (let [f (.enter k (.-up c) self)]
+      (aset (.-s f) (aget (.-ps k) 0) a0)
+      (aset (.-s f) (aget (.-ps k) 1) a1)
+      (aset (.-s f) (aget (.-ps k) 2) a2)
+      (aset (.-s f) (aget (.-ps k) 3) a3)
+      (aset (.-s f) (aget (.-ps k) 4) a4)
+      (aset (.-s f) (aget (.-ps k) 5) a5)
+      (aset (.-s f) (aget (.-ps k) 6) a6)
+      (aset (.-s f) (aget (.-ps k) 7) a7)
+      (aset (.-s f) (aget (.-ps k) 8) a8)
+      (aset (.-s f) (aget (.-ps k) 9) a9)
+      (return (.exit k f))))
+  (.DoInvoke_O_O__O c self (restOf (jrt/RefArrayOf jrt/Object_class a0 a1 a2 a3 a4 a5 a6 a7 a8 a9))))
+
+(go/method Invoke_O_O_O_O_O_O_O_O_O_O_O_O__O ^any [^{:tag (* clo)} c ^any self ^any a0 ^any a1 ^any a2 ^any a3 ^any a4 ^any a5 ^any a6 ^any a7 ^any a8 ^any a9 ^any a10]
+  (when [k (aget (.-fixed (.-d c)) 11)] (!= k nil)
+    (let [f (.enter k (.-up c) self)]
+      (aset (.-s f) (aget (.-ps k) 0) a0)
+      (aset (.-s f) (aget (.-ps k) 1) a1)
+      (aset (.-s f) (aget (.-ps k) 2) a2)
+      (aset (.-s f) (aget (.-ps k) 3) a3)
+      (aset (.-s f) (aget (.-ps k) 4) a4)
+      (aset (.-s f) (aget (.-ps k) 5) a5)
+      (aset (.-s f) (aget (.-ps k) 6) a6)
+      (aset (.-s f) (aget (.-ps k) 7) a7)
+      (aset (.-s f) (aget (.-ps k) 8) a8)
+      (aset (.-s f) (aget (.-ps k) 9) a9)
+      (aset (.-s f) (aget (.-ps k) 10) a10)
+      (return (.exit k f))))
+  (.DoInvoke_O_O__O c self (restOf (jrt/RefArrayOf jrt/Object_class a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 a10))))
+
+(go/method Invoke_O_O_O_O_O_O_O_O_O_O_O_O_O__O ^any [^{:tag (* clo)} c ^any self ^any a0 ^any a1 ^any a2 ^any a3 ^any a4 ^any a5 ^any a6 ^any a7 ^any a8 ^any a9 ^any a10 ^any a11]
+  (when [k (aget (.-fixed (.-d c)) 12)] (!= k nil)
+    (let [f (.enter k (.-up c) self)]
+      (aset (.-s f) (aget (.-ps k) 0) a0)
+      (aset (.-s f) (aget (.-ps k) 1) a1)
+      (aset (.-s f) (aget (.-ps k) 2) a2)
+      (aset (.-s f) (aget (.-ps k) 3) a3)
+      (aset (.-s f) (aget (.-ps k) 4) a4)
+      (aset (.-s f) (aget (.-ps k) 5) a5)
+      (aset (.-s f) (aget (.-ps k) 6) a6)
+      (aset (.-s f) (aget (.-ps k) 7) a7)
+      (aset (.-s f) (aget (.-ps k) 8) a8)
+      (aset (.-s f) (aget (.-ps k) 9) a9)
+      (aset (.-s f) (aget (.-ps k) 10) a10)
+      (aset (.-s f) (aget (.-ps k) 11) a11)
+      (return (.exit k f))))
+  (.DoInvoke_O_O__O c self (restOf (jrt/RefArrayOf jrt/Object_class a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11))))
+
+(go/method Invoke_O_O_O_O_O_O_O_O_O_O_O_O_O_O__O ^any [^{:tag (* clo)} c ^any self ^any a0 ^any a1 ^any a2 ^any a3 ^any a4 ^any a5 ^any a6 ^any a7 ^any a8 ^any a9 ^any a10 ^any a11 ^any a12]
+  (when [k (aget (.-fixed (.-d c)) 13)] (!= k nil)
+    (let [f (.enter k (.-up c) self)]
+      (aset (.-s f) (aget (.-ps k) 0) a0)
+      (aset (.-s f) (aget (.-ps k) 1) a1)
+      (aset (.-s f) (aget (.-ps k) 2) a2)
+      (aset (.-s f) (aget (.-ps k) 3) a3)
+      (aset (.-s f) (aget (.-ps k) 4) a4)
+      (aset (.-s f) (aget (.-ps k) 5) a5)
+      (aset (.-s f) (aget (.-ps k) 6) a6)
+      (aset (.-s f) (aget (.-ps k) 7) a7)
+      (aset (.-s f) (aget (.-ps k) 8) a8)
+      (aset (.-s f) (aget (.-ps k) 9) a9)
+      (aset (.-s f) (aget (.-ps k) 10) a10)
+      (aset (.-s f) (aget (.-ps k) 11) a11)
+      (aset (.-s f) (aget (.-ps k) 12) a12)
+      (return (.exit k f))))
+  (.DoInvoke_O_O__O c self (restOf (jrt/RefArrayOf jrt/Object_class a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12))))
+
+(go/method Invoke_O_O_O_O_O_O_O_O_O_O_O_O_O_O_O__O ^any [^{:tag (* clo)} c ^any self ^any a0 ^any a1 ^any a2 ^any a3 ^any a4 ^any a5 ^any a6 ^any a7 ^any a8 ^any a9 ^any a10 ^any a11 ^any a12 ^any a13]
+  (when [k (aget (.-fixed (.-d c)) 14)] (!= k nil)
+    (let [f (.enter k (.-up c) self)]
+      (aset (.-s f) (aget (.-ps k) 0) a0)
+      (aset (.-s f) (aget (.-ps k) 1) a1)
+      (aset (.-s f) (aget (.-ps k) 2) a2)
+      (aset (.-s f) (aget (.-ps k) 3) a3)
+      (aset (.-s f) (aget (.-ps k) 4) a4)
+      (aset (.-s f) (aget (.-ps k) 5) a5)
+      (aset (.-s f) (aget (.-ps k) 6) a6)
+      (aset (.-s f) (aget (.-ps k) 7) a7)
+      (aset (.-s f) (aget (.-ps k) 8) a8)
+      (aset (.-s f) (aget (.-ps k) 9) a9)
+      (aset (.-s f) (aget (.-ps k) 10) a10)
+      (aset (.-s f) (aget (.-ps k) 11) a11)
+      (aset (.-s f) (aget (.-ps k) 12) a12)
+      (aset (.-s f) (aget (.-ps k) 13) a13)
+      (return (.exit k f))))
+  (.DoInvoke_O_O__O c self (restOf (jrt/RefArrayOf jrt/Object_class a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13))))
+
+(go/method Invoke_O_O_O_O_O_O_O_O_O_O_O_O_O_O_O_O__O ^any [^{:tag (* clo)} c ^any self ^any a0 ^any a1 ^any a2 ^any a3 ^any a4 ^any a5 ^any a6 ^any a7 ^any a8 ^any a9 ^any a10 ^any a11 ^any a12 ^any a13 ^any a14]
+  (when [k (aget (.-fixed (.-d c)) 15)] (!= k nil)
+    (let [f (.enter k (.-up c) self)]
+      (aset (.-s f) (aget (.-ps k) 0) a0)
+      (aset (.-s f) (aget (.-ps k) 1) a1)
+      (aset (.-s f) (aget (.-ps k) 2) a2)
+      (aset (.-s f) (aget (.-ps k) 3) a3)
+      (aset (.-s f) (aget (.-ps k) 4) a4)
+      (aset (.-s f) (aget (.-ps k) 5) a5)
+      (aset (.-s f) (aget (.-ps k) 6) a6)
+      (aset (.-s f) (aget (.-ps k) 7) a7)
+      (aset (.-s f) (aget (.-ps k) 8) a8)
+      (aset (.-s f) (aget (.-ps k) 9) a9)
+      (aset (.-s f) (aget (.-ps k) 10) a10)
+      (aset (.-s f) (aget (.-ps k) 11) a11)
+      (aset (.-s f) (aget (.-ps k) 12) a12)
+      (aset (.-s f) (aget (.-ps k) 13) a13)
+      (aset (.-s f) (aget (.-ps k) 14) a14)
+      (return (.exit k f))))
+  (.DoInvoke_O_O__O c self (restOf (jrt/RefArrayOf jrt/Object_class a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14))))
+
+(go/method Invoke_O_O_O_O_O_O_O_O_O_O_O_O_O_O_O_O_O__O ^any [^{:tag (* clo)} c ^any self ^any a0 ^any a1 ^any a2 ^any a3 ^any a4 ^any a5 ^any a6 ^any a7 ^any a8 ^any a9 ^any a10 ^any a11 ^any a12 ^any a13 ^any a14 ^any a15]
+  (when [k (aget (.-fixed (.-d c)) 16)] (!= k nil)
+    (let [f (.enter k (.-up c) self)]
+      (aset (.-s f) (aget (.-ps k) 0) a0)
+      (aset (.-s f) (aget (.-ps k) 1) a1)
+      (aset (.-s f) (aget (.-ps k) 2) a2)
+      (aset (.-s f) (aget (.-ps k) 3) a3)
+      (aset (.-s f) (aget (.-ps k) 4) a4)
+      (aset (.-s f) (aget (.-ps k) 5) a5)
+      (aset (.-s f) (aget (.-ps k) 6) a6)
+      (aset (.-s f) (aget (.-ps k) 7) a7)
+      (aset (.-s f) (aget (.-ps k) 8) a8)
+      (aset (.-s f) (aget (.-ps k) 9) a9)
+      (aset (.-s f) (aget (.-ps k) 10) a10)
+      (aset (.-s f) (aget (.-ps k) 11) a11)
+      (aset (.-s f) (aget (.-ps k) 12) a12)
+      (aset (.-s f) (aget (.-ps k) 13) a13)
+      (aset (.-s f) (aget (.-ps k) 14) a14)
+      (aset (.-s f) (aget (.-ps k) 15) a15)
+      (return (.exit k f))))
+  (.DoInvoke_O_O__O c self (restOf (jrt/RefArrayOf jrt/Object_class a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15))))
+
+(go/method Invoke_O_O_O_O_O_O_O_O_O_O_O_O_O_O_O_O_O_O__O ^any [^{:tag (* clo)} c ^any self ^any a0 ^any a1 ^any a2 ^any a3 ^any a4 ^any a5 ^any a6 ^any a7 ^any a8 ^any a9 ^any a10 ^any a11 ^any a12 ^any a13 ^any a14 ^any a15 ^any a16]
+  (when [k (aget (.-fixed (.-d c)) 17)] (!= k nil)
+    (let [f (.enter k (.-up c) self)]
+      (aset (.-s f) (aget (.-ps k) 0) a0)
+      (aset (.-s f) (aget (.-ps k) 1) a1)
+      (aset (.-s f) (aget (.-ps k) 2) a2)
+      (aset (.-s f) (aget (.-ps k) 3) a3)
+      (aset (.-s f) (aget (.-ps k) 4) a4)
+      (aset (.-s f) (aget (.-ps k) 5) a5)
+      (aset (.-s f) (aget (.-ps k) 6) a6)
+      (aset (.-s f) (aget (.-ps k) 7) a7)
+      (aset (.-s f) (aget (.-ps k) 8) a8)
+      (aset (.-s f) (aget (.-ps k) 9) a9)
+      (aset (.-s f) (aget (.-ps k) 10) a10)
+      (aset (.-s f) (aget (.-ps k) 11) a11)
+      (aset (.-s f) (aget (.-ps k) 12) a12)
+      (aset (.-s f) (aget (.-ps k) 13) a13)
+      (aset (.-s f) (aget (.-ps k) 14) a14)
+      (aset (.-s f) (aget (.-ps k) 15) a15)
+      (aset (.-s f) (aget (.-ps k) 16) a16)
+      (return (.exit k f))))
+  (.DoInvoke_O_O__O c self (restOf (jrt/RefArrayOf jrt/Object_class a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 a16))))
+
+(go/method Invoke_O_O_O_O_O_O_O_O_O_O_O_O_O_O_O_O_O_O_O__O ^any [^{:tag (* clo)} c ^any self ^any a0 ^any a1 ^any a2 ^any a3 ^any a4 ^any a5 ^any a6 ^any a7 ^any a8 ^any a9 ^any a10 ^any a11 ^any a12 ^any a13 ^any a14 ^any a15 ^any a16 ^any a17]
+  (when [k (aget (.-fixed (.-d c)) 18)] (!= k nil)
+    (let [f (.enter k (.-up c) self)]
+      (aset (.-s f) (aget (.-ps k) 0) a0)
+      (aset (.-s f) (aget (.-ps k) 1) a1)
+      (aset (.-s f) (aget (.-ps k) 2) a2)
+      (aset (.-s f) (aget (.-ps k) 3) a3)
+      (aset (.-s f) (aget (.-ps k) 4) a4)
+      (aset (.-s f) (aget (.-ps k) 5) a5)
+      (aset (.-s f) (aget (.-ps k) 6) a6)
+      (aset (.-s f) (aget (.-ps k) 7) a7)
+      (aset (.-s f) (aget (.-ps k) 8) a8)
+      (aset (.-s f) (aget (.-ps k) 9) a9)
+      (aset (.-s f) (aget (.-ps k) 10) a10)
+      (aset (.-s f) (aget (.-ps k) 11) a11)
+      (aset (.-s f) (aget (.-ps k) 12) a12)
+      (aset (.-s f) (aget (.-ps k) 13) a13)
+      (aset (.-s f) (aget (.-ps k) 14) a14)
+      (aset (.-s f) (aget (.-ps k) 15) a15)
+      (aset (.-s f) (aget (.-ps k) 16) a16)
+      (aset (.-s f) (aget (.-ps k) 17) a17)
+      (return (.exit k f))))
+  (.DoInvoke_O_O__O c self (restOf (jrt/RefArrayOf jrt/Object_class a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 a16 a17))))
+
+(go/method Invoke_O_O_O_O_O_O_O_O_O_O_O_O_O_O_O_O_O_O_O_O__O ^any [^{:tag (* clo)} c ^any self ^any a0 ^any a1 ^any a2 ^any a3 ^any a4 ^any a5 ^any a6 ^any a7 ^any a8 ^any a9 ^any a10 ^any a11 ^any a12 ^any a13 ^any a14 ^any a15 ^any a16 ^any a17 ^any a18]
+  (when [k (aget (.-fixed (.-d c)) 19)] (!= k nil)
+    (let [f (.enter k (.-up c) self)]
+      (aset (.-s f) (aget (.-ps k) 0) a0)
+      (aset (.-s f) (aget (.-ps k) 1) a1)
+      (aset (.-s f) (aget (.-ps k) 2) a2)
+      (aset (.-s f) (aget (.-ps k) 3) a3)
+      (aset (.-s f) (aget (.-ps k) 4) a4)
+      (aset (.-s f) (aget (.-ps k) 5) a5)
+      (aset (.-s f) (aget (.-ps k) 6) a6)
+      (aset (.-s f) (aget (.-ps k) 7) a7)
+      (aset (.-s f) (aget (.-ps k) 8) a8)
+      (aset (.-s f) (aget (.-ps k) 9) a9)
+      (aset (.-s f) (aget (.-ps k) 10) a10)
+      (aset (.-s f) (aget (.-ps k) 11) a11)
+      (aset (.-s f) (aget (.-ps k) 12) a12)
+      (aset (.-s f) (aget (.-ps k) 13) a13)
+      (aset (.-s f) (aget (.-ps k) 14) a14)
+      (aset (.-s f) (aget (.-ps k) 15) a15)
+      (aset (.-s f) (aget (.-ps k) 16) a16)
+      (aset (.-s f) (aget (.-ps k) 17) a17)
+      (aset (.-s f) (aget (.-ps k) 18) a18)
+      (return (.exit k f))))
+  (.DoInvoke_O_O__O c self (restOf (jrt/RefArrayOf jrt/Object_class a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 a16 a17 a18))))
+
+(go/method Invoke_O_O_O_O_O_O_O_O_O_O_O_O_O_O_O_O_O_O_O_O_O__O ^any [^{:tag (* clo)} c ^any self ^any a0 ^any a1 ^any a2 ^any a3 ^any a4 ^any a5 ^any a6 ^any a7 ^any a8 ^any a9 ^any a10 ^any a11 ^any a12 ^any a13 ^any a14 ^any a15 ^any a16 ^any a17 ^any a18 ^any a19]
+  (when [k (aget (.-fixed (.-d c)) 20)] (!= k nil)
+    (let [f (.enter k (.-up c) self)]
+      (aset (.-s f) (aget (.-ps k) 0) a0)
+      (aset (.-s f) (aget (.-ps k) 1) a1)
+      (aset (.-s f) (aget (.-ps k) 2) a2)
+      (aset (.-s f) (aget (.-ps k) 3) a3)
+      (aset (.-s f) (aget (.-ps k) 4) a4)
+      (aset (.-s f) (aget (.-ps k) 5) a5)
+      (aset (.-s f) (aget (.-ps k) 6) a6)
+      (aset (.-s f) (aget (.-ps k) 7) a7)
+      (aset (.-s f) (aget (.-ps k) 8) a8)
+      (aset (.-s f) (aget (.-ps k) 9) a9)
+      (aset (.-s f) (aget (.-ps k) 10) a10)
+      (aset (.-s f) (aget (.-ps k) 11) a11)
+      (aset (.-s f) (aget (.-ps k) 12) a12)
+      (aset (.-s f) (aget (.-ps k) 13) a13)
+      (aset (.-s f) (aget (.-ps k) 14) a14)
+      (aset (.-s f) (aget (.-ps k) 15) a15)
+      (aset (.-s f) (aget (.-ps k) 16) a16)
+      (aset (.-s f) (aget (.-ps k) 17) a17)
+      (aset (.-s f) (aget (.-ps k) 18) a18)
+      (aset (.-s f) (aget (.-ps k) 19) a19)
+      (return (.exit k f))))
+  (.DoInvoke_O_O__O c self (restOf (jrt/RefArrayOf jrt/Object_class a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 a16 a17 a18 a19))))
+
+;; core.call-indirect's invoke: by the arity up to 20, as compiled code invokes an IFn; past 20 applyTo of an ArraySeq (CR9-65)
+(go/func invoke ^any [^{:tag lang/IFn} g ^{:tag (slice expr)} as ^{:tag (* frame)} f]
+  (switch (len as)
+    (case [0] (return (.Invoke__O g)))
+    (case [1] (return (.Invoke_O__O g (.ev (aget as 0) f))))
+    (case [2] (return (.Invoke_O_O__O g (.ev (aget as 0) f) (.ev (aget as 1) f))))
+    (case [3] (return (.Invoke_O_O_O__O g (.ev (aget as 0) f) (.ev (aget as 1) f) (.ev (aget as 2) f))))
+    (case [4] (return (.Invoke_O_O_O_O__O g (.ev (aget as 0) f) (.ev (aget as 1) f) (.ev (aget as 2) f) (.ev (aget as 3) f))))
+    (case [5] (return (.Invoke_O_O_O_O_O__O g (.ev (aget as 0) f) (.ev (aget as 1) f) (.ev (aget as 2) f) (.ev (aget as 3) f) (.ev (aget as 4) f))))
+    (case [6] (return (.Invoke_O_O_O_O_O_O__O g (.ev (aget as 0) f) (.ev (aget as 1) f) (.ev (aget as 2) f) (.ev (aget as 3) f) (.ev (aget as 4) f) (.ev (aget as 5) f))))
+    (case [7] (return (.Invoke_O_O_O_O_O_O_O__O g (.ev (aget as 0) f) (.ev (aget as 1) f) (.ev (aget as 2) f) (.ev (aget as 3) f) (.ev (aget as 4) f) (.ev (aget as 5) f) (.ev (aget as 6) f))))
+    (case [8] (return (.Invoke_O_O_O_O_O_O_O_O__O g (.ev (aget as 0) f) (.ev (aget as 1) f) (.ev (aget as 2) f) (.ev (aget as 3) f) (.ev (aget as 4) f) (.ev (aget as 5) f) (.ev (aget as 6) f) (.ev (aget as 7) f))))
+    (case [9] (return (.Invoke_O_O_O_O_O_O_O_O_O__O g (.ev (aget as 0) f) (.ev (aget as 1) f) (.ev (aget as 2) f) (.ev (aget as 3) f) (.ev (aget as 4) f) (.ev (aget as 5) f) (.ev (aget as 6) f) (.ev (aget as 7) f) (.ev (aget as 8) f))))
+    (case [10] (return (.Invoke_O_O_O_O_O_O_O_O_O_O__O g (.ev (aget as 0) f) (.ev (aget as 1) f) (.ev (aget as 2) f) (.ev (aget as 3) f) (.ev (aget as 4) f) (.ev (aget as 5) f) (.ev (aget as 6) f) (.ev (aget as 7) f) (.ev (aget as 8) f) (.ev (aget as 9) f))))
+    (case [11] (return (.Invoke_O_O_O_O_O_O_O_O_O_O_O__O g (.ev (aget as 0) f) (.ev (aget as 1) f) (.ev (aget as 2) f) (.ev (aget as 3) f) (.ev (aget as 4) f) (.ev (aget as 5) f) (.ev (aget as 6) f) (.ev (aget as 7) f) (.ev (aget as 8) f) (.ev (aget as 9) f) (.ev (aget as 10) f))))
+    (case [12] (return (.Invoke_O_O_O_O_O_O_O_O_O_O_O_O__O g (.ev (aget as 0) f) (.ev (aget as 1) f) (.ev (aget as 2) f) (.ev (aget as 3) f) (.ev (aget as 4) f) (.ev (aget as 5) f) (.ev (aget as 6) f) (.ev (aget as 7) f) (.ev (aget as 8) f) (.ev (aget as 9) f) (.ev (aget as 10) f) (.ev (aget as 11) f))))
+    (case [13] (return (.Invoke_O_O_O_O_O_O_O_O_O_O_O_O_O__O g (.ev (aget as 0) f) (.ev (aget as 1) f) (.ev (aget as 2) f) (.ev (aget as 3) f) (.ev (aget as 4) f) (.ev (aget as 5) f) (.ev (aget as 6) f) (.ev (aget as 7) f) (.ev (aget as 8) f) (.ev (aget as 9) f) (.ev (aget as 10) f) (.ev (aget as 11) f) (.ev (aget as 12) f))))
+    (case [14] (return (.Invoke_O_O_O_O_O_O_O_O_O_O_O_O_O_O__O g (.ev (aget as 0) f) (.ev (aget as 1) f) (.ev (aget as 2) f) (.ev (aget as 3) f) (.ev (aget as 4) f) (.ev (aget as 5) f) (.ev (aget as 6) f) (.ev (aget as 7) f) (.ev (aget as 8) f) (.ev (aget as 9) f) (.ev (aget as 10) f) (.ev (aget as 11) f) (.ev (aget as 12) f) (.ev (aget as 13) f))))
+    (case [15] (return (.Invoke_O_O_O_O_O_O_O_O_O_O_O_O_O_O_O__O g (.ev (aget as 0) f) (.ev (aget as 1) f) (.ev (aget as 2) f) (.ev (aget as 3) f) (.ev (aget as 4) f) (.ev (aget as 5) f) (.ev (aget as 6) f) (.ev (aget as 7) f) (.ev (aget as 8) f) (.ev (aget as 9) f) (.ev (aget as 10) f) (.ev (aget as 11) f) (.ev (aget as 12) f) (.ev (aget as 13) f) (.ev (aget as 14) f))))
+    (case [16] (return (.Invoke_O_O_O_O_O_O_O_O_O_O_O_O_O_O_O_O__O g (.ev (aget as 0) f) (.ev (aget as 1) f) (.ev (aget as 2) f) (.ev (aget as 3) f) (.ev (aget as 4) f) (.ev (aget as 5) f) (.ev (aget as 6) f) (.ev (aget as 7) f) (.ev (aget as 8) f) (.ev (aget as 9) f) (.ev (aget as 10) f) (.ev (aget as 11) f) (.ev (aget as 12) f) (.ev (aget as 13) f) (.ev (aget as 14) f) (.ev (aget as 15) f))))
+    (case [17] (return (.Invoke_O_O_O_O_O_O_O_O_O_O_O_O_O_O_O_O_O__O g (.ev (aget as 0) f) (.ev (aget as 1) f) (.ev (aget as 2) f) (.ev (aget as 3) f) (.ev (aget as 4) f) (.ev (aget as 5) f) (.ev (aget as 6) f) (.ev (aget as 7) f) (.ev (aget as 8) f) (.ev (aget as 9) f) (.ev (aget as 10) f) (.ev (aget as 11) f) (.ev (aget as 12) f) (.ev (aget as 13) f) (.ev (aget as 14) f) (.ev (aget as 15) f) (.ev (aget as 16) f))))
+    (case [18] (return (.Invoke_O_O_O_O_O_O_O_O_O_O_O_O_O_O_O_O_O_O__O g (.ev (aget as 0) f) (.ev (aget as 1) f) (.ev (aget as 2) f) (.ev (aget as 3) f) (.ev (aget as 4) f) (.ev (aget as 5) f) (.ev (aget as 6) f) (.ev (aget as 7) f) (.ev (aget as 8) f) (.ev (aget as 9) f) (.ev (aget as 10) f) (.ev (aget as 11) f) (.ev (aget as 12) f) (.ev (aget as 13) f) (.ev (aget as 14) f) (.ev (aget as 15) f) (.ev (aget as 16) f) (.ev (aget as 17) f))))
+    (case [19] (return (.Invoke_O_O_O_O_O_O_O_O_O_O_O_O_O_O_O_O_O_O_O__O g (.ev (aget as 0) f) (.ev (aget as 1) f) (.ev (aget as 2) f) (.ev (aget as 3) f) (.ev (aget as 4) f) (.ev (aget as 5) f) (.ev (aget as 6) f) (.ev (aget as 7) f) (.ev (aget as 8) f) (.ev (aget as 9) f) (.ev (aget as 10) f) (.ev (aget as 11) f) (.ev (aget as 12) f) (.ev (aget as 13) f) (.ev (aget as 14) f) (.ev (aget as 15) f) (.ev (aget as 16) f) (.ev (aget as 17) f) (.ev (aget as 18) f))))
+    (case [20] (return (.Invoke_O_O_O_O_O_O_O_O_O_O_O_O_O_O_O_O_O_O_O_O__O g (.ev (aget as 0) f) (.ev (aget as 1) f) (.ev (aget as 2) f) (.ev (aget as 3) f) (.ev (aget as 4) f) (.ev (aget as 5) f) (.ev (aget as 6) f) (.ev (aget as 7) f) (.ev (aget as 8) f) (.ev (aget as 9) f) (.ev (aget as 10) f) (.ev (aget as 11) f) (.ev (aget as 12) f) (.ev (aget as 13) f) (.ev (aget as 14) f) (.ev (aget as 15) f) (.ev (aget as 16) f) (.ev (aget as 17) f) (.ev (aget as 18) f) (.ev (aget as 19) f))))
+    ;; past 20, applyTo of an ArraySeq of them all, as c2j's invoke node calls and corejrt.ae's invoke-arities (CR9-65, queue
+    ;; 752): a variadic fn's rest parameter an ArraySeq
+    (default
+      (let [all (jrt/NewRefArray jrt/Object_class (conv int32 (len as)))]
+        (range [i x as]
+          (aset (.-A all) i (.ev x f)))
+        (return (.ApplyTo_ISeq__O g (lang/ArraySeq_Create_O1__ArraySeq all))))))
+  nil)
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the entry: arbace.kernel.corejrt-go/load-unit
+
+(go/func kw ^any [^string s] (.Ref (lang/Keyword_Intern_String__Keyword (jrt/Str s))))
+
+;; the unit's text (queue 744): a String of the runtime, UTF-16, in which a Java string literal may hold a lone surrogate
+;; (t04676's); jrt's String to Go would make it U+FFFD (go/arbace/jrt/string.ae), so the twin reads WTF-8, which keeps every code
+;; unit, and makes a String of a constant's text by wstr, which gives each one back
+
+(go/func unitText "unitText is unit text t (a String of the runtime) as the twin reads it: WTF-8, UTF-8 for every scalar value
+(a surrogate pair its code point's four bytes) and a lone surrogate's code unit in the three bytes UTF-8 gives a unit of its
+size, so that no code unit is lost; the reader's bytes pass a string's units through, and wstr gives them back.\n"
+  ^string [^any t]
+  (let [v (.UTF16 (jrt/ToString t))
+        b (make (slice byte) 0 (len v))]
+    (for [i 0] (< i (len v)) (inc! i)
+      (let [c (aget v i)]
+        (cond
+          (< c 0x80) (set! b (append b (conv byte c)))
+          (and (>= c 0xD800) (<= c 0xDBFF) (< (+ i 1) (len v)) (>= (aget v (+ i 1)) 0xDC00) (<= (aget v (+ i 1)) 0xDFFF))
+          (do
+            (set! b (utf8/AppendRune b (+ (<< (- (conv rune c) 0xD800) 10) (- (conv rune (aget v (+ i 1))) 0xDC00) 0x10000)))
+            (inc! i))
+          :else (set! b (appendUnit b c)))))
+    (conv string b)))
+
+(go/func appendUnit "appendUnit appends code unit c (0x80 or more, a lone surrogate too) in the bytes UTF-8 gives a unit of its
+size (WTF-8).\n"
+  ^{:tag (slice byte)} [^{:tag (slice byte)} b ^uint16 c]
+  (when (< c 0x800)
+    (return (append b (conv byte (bit-or 0xC0 (>> c 6))) (conv byte (bit-or 0x80 (bit-and c 0x3F))))))
+  (append b (conv byte (bit-or 0xE0 (>> c 12))) (conv byte (bit-or 0x80 (bit-and (>> c 6) 0x3F))) (conv byte (bit-or 0x80 (bit-and c 0x3F)))))
+
+(go/func wstr "wstr is WTF-8 text s (unitText's, the reader's strings) as a String of the runtime: a surrogate's three bytes its
+code unit, the rest as jrt.Str reads UTF-8 (an invalid byte U+FFFD).\n"
+  ^{:tag (* jrt/String)} [^string s]
+  (let [v (make (slice uint16) 0 (len s))]
+    (for [i 0] (< i (len s)) _
+      (let [c (aget s i)]
+        (cond
+          (< c 0x80)
+          (do
+            (set! v (append v (conv uint16 c)))
+            (inc! i))
+          (and (== c 0xED) (< (+ i 2) (len s)) (>= (aget s (+ i 1)) 0xA0) (<= (aget s (+ i 1)) 0xBF) (== (bit-and (aget s (+ i 2)) 0xC0) 0x80))
+          (do
+            (set! v (append v (bit-or 0xD000 (<< (bit-and (conv uint16 (aget s (+ i 1))) 0x3F) 6) (bit-and (conv uint16 (aget s (+ i 2))) 0x3F))))
+            (set! i + 3))
+          :else
+          (let [(values r n) (utf8/DecodeRuneInString (subslice s i))]
+            (set! i + n)
+            (if (< r 0x10000)
+              (set! v (append v (conv uint16 r)))
+              (let [r2 (- r 0x10000)]
+                (set! v (append v (conv uint16 (+ 0xD800 (>> r2 10))) (conv uint16 (+ 0xDC00 (bit-and r2 0x3FF)))))))))))
+    (jrt/NewStringUTF16 v)))
+
+(go/func refused "refused is the ex-info of a refusal: message msg, data {:corejrt/refused true}.\n" ^{:tag jrt/Throwable_I} [^string msg]
+  (lang/ExceptionInfo_New_String_IPersistentMap (jrt/Str (+ "corejrt-go: " msg))
+    (lang/RT_Map_O1__IPersistentMap (jrt/RefArrayOf jrt/Object_class (kw "corejrt/refused") (boolv true)))))
+
+(go/type formFn "formFn is a top-level form's body inside its Compiler$AOTFn.\n" (struct ^uint64 hdr ^{:tag (* clause)} k))
+
+(go/method Invoke_O__O "Invoke_O__O runs the form: its value.\n" ^any [^{:tag (* formFn)} b ^any self]
+  (let [k (.-k b)
+        f (newFrame nil (.-size k))]
+    (when (!= (.run (.-body k) f) sYield)
+      (raise (refused "a form ended with no yield")))
+    (aget (.-s f) (.-res k))))
+
+(go/type loadFn "loadFn is load-unit's body: (load-unit TEXT MODE).\n" (struct ^uint64 hdr))
+
+(go/method Invoke_O_O_O__O
+  "Invoke_O_O_O__O loads unit text t in mode (:private or :install, or :live-frame, :private under the control live-frame,
+CR9-39, as ARBACE_CORE_CONTROL=live-frame makes any mode): {:name NS :forms [FN ...] :globals {NAME VAR}}, as
+arbace.kernel.corejrt/load-unit gives it; a unit refused raises the ex-info.\n"
+  ^any [^{:tag (* loadFn)} b ^any self ^any t ^any mode]
+  (let [m (.String (jrt/ToString mode))
+        (values u err) (Load (unitText t) (== m ":install") (or (== m ":live-frame") (== (os/Getenv "ARBACE_CORE_CONTROL") "live-frame")))]
+    (when (!= err nil)
+      (raise (refused (.Error err))))
+    (let [fs (jrt/NewRefArray jrt/Object_class (conv int32 (len (.-Forms u))))
+          gs (jrt/NewRefArray jrt/Object_class (conv int32 (* 2 (len (.-Order u)))))]
+      (range [i k (.-Forms u)]
+        (aset (.-A fs) i (.Ref (lang/Compiler_AOTFn_New_O_Class_IPersistentMap (addr (lit formFn :k k)) nil nil))))
+      (range [i nm (.-Order u)]
+        (aset (.-A gs) (* 2 i) (.Ref (jrt/Str nm)))
+        (aset (.-A gs) (+ (* 2 i) 1) (.Ref (aget (.-Globals u) nm))))
+      (conv any (lang/RT_Map_O1__IPersistentMap
+              (jrt/RefArrayOf jrt/Object_class (kw "name") (.Ref (jrt/Str (.-Name u)))
+                              (kw "forms") (lang/RT_Vector_O1__IPersistentVector fs)
+                              (kw "globals") (lang/RT_Map_O1__IPersistentMap gs)))))))
+
+(go/func Install
+  "Install gives Arbace the twin: the vars arbace.kernel.corejrt-go/load-unit and load-java-unit (queue 722, java.ae; arbace.kernel.java's
+load-entries! takes it when present), after RT.init (as Main.main begins; its own
+RT.init then finds the runtime started). cmd/corejrtrun's main (bin/lib/core/corejrt-build) calls it first. Under
+ARBACE_PREPARE (the build's run that prepares the image) nothing: the image holds stage 0's namespaces alone.\n" []
+  (when (!= (os/Getenv "ARBACE_PREPARE") "")
+    (return))
+  (lang/RT_Init__V)
+  (lang/RT_Var_String_String_O__Var (jrt/Str "arbace.kernel.corejrt-go") (jrt/Str "load-unit")
+    (.Ref (lang/Compiler_AOTFn_New_O_Class_IPersistentMap (addr (lit loadFn)) nil nil)))
+  (lang/RT_Var_String_String_O__Var (jrt/Str "arbace.kernel.corejrt-go") (jrt/Str "load-java-unit")
+    (.Ref (lang/Compiler_AOTFn_New_O_Class_IPersistentMap (addr (lit loadJavaFn)) nil nil))))

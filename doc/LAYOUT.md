@@ -367,7 +367,7 @@ Direction:
     `bin/lib/version.bash`'s `arbace_crop_paths` (the namespaces no executable embeds: repr/haskell, repr/rust, repr/ocaml, rsi's
     `arbace/rust`, llvmi's `arbace/llvm`, repr/asm, `arbace/asm/`, the shared TableGen `arbace/tablegen.ae` (MLS6 (a)), repr/wasm, `arbace/wasm/`, repr/js, `arbace/js/` (JS0, queue 658), and C++'s oracle check tools
     `arbace/repr/cpp/{ncheck,tcheck}.ae` and `arbace/repr/llvm/{mutate,expect}.ae`, W-P4 (a); the Go forms `go/arbace/{oicapi,expat,
-    pyexpat,hs,x86i,emu,mliri,rv64i,js,jsi,a64i,wai,cix86}`, pyi's lazy modules `go/arbace/{pyssl,pysqlite3}` (`go/arbace/{pybz2,pylzma,pyzstd}` listed in goi's table since py-speed-1126,
+    pyexpat,hs,x86i,emu,mliri,rv64i,js,jsi,a64i,wai,cix86,corewasm,coreocaml,corepy,corehs}`, pyi's lazy modules `go/arbace/{pyssl,pysqlite3}` (`go/arbace/{pybz2,pylzma,pyzstd}` listed in goi's table since py-speed-1126,
     out of `arbace_runtime_key` alone by `arbace_runtime_not`), OCaml's
     `jdk/ocaml/`, the crops' script libraries `bin/lib/{oi,repr-cpp,cppi,rsi,hsi,si,pyi,repr-haskell,repr-rust,repr-ocaml,repr-scheme,repr-python,repr-llvm,crops,repr-mlir,mliri,rv64i,rv64i-torture,repr-js,jsi,repr-wasm,wai}`), is left out by `gate_key`,
     `gate_rest_key`, `arbace_runtime_key`, `arbace_embedded_sources`, `arbace_javac_key` and `arbace_javac_rest_key`, and the audit's
@@ -680,7 +680,9 @@ Direction:
   `:clean`) and the builds published into the shared store and executables' directory (a pass there that is empty or
   does not read replaced, GTS80 (a); `record_pass` writes each file through a temporary name); `--clean --only
   STEP,...|failed|changed` reruns some steps into the record, a program host not built compared by its build's key
-  (GTS79 (b)); since GTS81 (a) each check family has a negative control, a case's run judged against another case's
+  (GTS79 (b)), and a clean run that stops before its end still writes its record so far from its EXIT trap (`:stopped`; the
+  user's ruling 3 of 2026-12-15, `test/gate/clean-resume-test.bash`), and goes on past a failed build, the steps that need it
+  recorded `:not-run :behind` it (GM-3 (b), 2026-12-17); since GTS81 (a) each check family has a negative control, a case's run judged against another case's
   reference by the family's own judge, that must fail (`test/java/controls.edn`, `test/goi/controls.txt`,
   `test/clojure/controls.edn`, `test/oracle/controls.edn`, `test/diffcheck/controls.edn`): one that passes fails the
   step (doc/GATE-SURVEY.md, "As built: GTS72, GTS79-GTS82 (write-ahead)"; since GTS84-GTS86 also Java's diagnostics and
@@ -703,7 +705,7 @@ Direction:
   every key with the planner and `bin/gate`'s header and summary not; the essential step `provenance`
   (`bin/provenance-check`) compares the provenance files' reader hash with repr/java's; each step's wall and CPU seconds and peak RSS
   (busybox `time -v`) in `.tmp/gate/NAME.mem`, a 5 s memory sampler's `.tmp/gate/mem.tsv`. The
-  steps: the Makefile's scripts (`make check-makefile`), no git conflict marker in a tracked file (`bin/markers-check`, queue 559), the seed's pin and places (its hash when cached; GG1), stage 0 built from
+  steps: the Makefile's scripts (`make check-makefile`) and `bin/`'s help against its header (`test/bin/help-header-test.bash`, queue 729), no git conflict marker in a tracked file (`bin/markers-check`, queue 559), the seed's pin and places (its hash when cached; GG1), stage 0 built from
   it (`bin/seed --build --no-aot`, kept by the seed's and Go's pins and its scripts' digest, GTS53 (a); under the heavy lock
   at its `:mem-gib` only when it builds, `bin/seed --kept` deciding, queue 655; in a linked worktree
   without a current one of its own the main checkout's when its pins are the worktree's, `bin/seed --kept`, hard-linked into
@@ -800,6 +802,10 @@ Direction:
   with one is INCOMPLETE, exit 3), "No space left on device" in a step's log or outputs a failure; each step admitted by the larger of
   its `:mem-gib` and 1.1 x its recorded peak (the plan prints UNDER), that figure its `GATE_STEP_MEM_GIB`, under which
   `bin/gate-policy mem` caps the tools' `GOMEMLIMIT` defaults, and `ARBACE_DISK_POLICY=gate`, under which their disk guards yield;
+  the memory sized from one number, the host's RAM floor (`bin/lib/mem-floor.bash`: 56 GiB; the budget, `GATE_MEM_BUDGET_GIB`,
+  52, `bin/heavy-lock`'s `HEAVY_MEM_GIB=all` 54, a cgroup cap of its own at that figure, one process killed past it, GM-1 (b); never the live MemTotal or MemAvailable, which the host's balloon moves: the
+  user's ruling of 2026-12-15, doc/GATE-SURVEY.md, "As built: the memory floor"), a step that may run and declares more than
+  the budget refused at plan time (`gate.plan`'s REFUSED lines);
   `bin/gate --nightly --concurrent` runs (`bin/night --concurrent`); `test/gate/caches.edn`, every cache with its rule, read by
   `bin/gate --prune [--dry-run] [--cheap] [--worktrees]` (the cheap rows at every gate's start; the essential `caches-table` holds
   every `.tmp` name of `bin/` to a row); musl's forms shared by key in the main checkout's `.tmp/shared`; the essential

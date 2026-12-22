@@ -343,11 +343,13 @@ rt_pack() {
       [ -f "$d/.ok" ] || { rm -rf "$d" "$d.$$"; mkdir -p "$d.$$" && xz -dc "$rt_ir/rt.tar.xz" | tar -xf - -C "$d.$$" && : > "$d.$$/.ok" && mv "$d.$$" "$d"; }
     ) 9> "$d.lock" || { rm -rf "$d.$$"; return 1; }
   fi
+  # (sed -n '1,Np' here and below, not head -N: head's early exit broke the pipe under pipefail when the writer had more to
+  # write, busybox awk one line a write; the script then ended with 141)
   bad=$(awk -F'\t' -v r="$root" -v hw="$root/test/llvm/hw.list" 'BEGIN { while ((getline l < hw) > 0) { split(l, a, "\t"); H[a[1]] = a[2] } }
       { p = ""; s = $2
         if (sub(/^checkout:/, "", s)) p = r "/" s
         else if (s ~ /^mutant-/) { sub(/^mutant-[^:]*:/, "", s); if (s in H) p = r "/" H[s] }
-        if (p != "") { c = "sha256sum < \"" p "\""; h = ""; c | getline h; close(c); split(h, a, " "); if (a[1] != $3) print $1 } }' "$rt_ir/rt.tsv" | head -5)
+        if (p != "") { c = "sha256sum < \"" p "\""; h = ""; c | getline h; close(c); split(h, a, " "); if (a[1] != $3 && n++ < 5) print $1 } }' "$rt_ir/rt.tsv")
   [ -z "$bad" ] || { echo "repr-llvm: the pack rt is stale for: $(echo $bad) (bin/llvmi ir-make rt; a hand-written module's mutants: ir-make rt --mutants)" >&2; return 1; }
   echo "$d"
 }
@@ -377,7 +379,10 @@ pins_check() {
   [ "$bin" != "$llvm_pin_absent" ] || { echo "  PIN no LLVM at the pin: $(llvm_pin_why)"; echo "llvm pins: NOT held" >&2; return 1; }
   for t in llvm-as opt lli FileCheck clang; do
     [ -x "$bin/$t" ] || { echo "  PIN $bin/$t is missing"; bad=1; continue; }
-    have=$("$bin/$t" --version 2>&1 | grep -o -m1 '[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*' | head -1)
+    # queue 764: the pinned tree's tools are its apks' version (llvm_pin_version: the tree extracted from exactly those, checked
+    # below), none run; a host's (llvm_pin_env --oracle's alone, the oracle tier) answers --version
+    if [ -n "${ARBACE_LLVM_ROOT:-}" ] && [ "$bin" = "$(llvm_pin_home)/bin" ]; then have=$(llvm_pin_version) # the tree's own (review 768c, L6)
+    else have=$("$bin/$t" --version 2>&1 | grep -o -m1 '[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*' | head -1); fi
     [ "$have" = "$want" ] || { echo "  PIN $t is $have, the pin is $want"; bad=1; }
   done
   arbace_tool -e "(doseq [p (get-in (read-string (slurp \"$root/test/cpp/corpora.edn\")) [:pins :alpine-clang23 :installed])] (println p))" > "$pk"
@@ -567,7 +572,7 @@ case ${1:-} in
         text) ctlf=${REPR_LLVM_TEXT_CONTROLS:-$root/test/repr/llvm/text-controls.txt} ;;
       esac
       printf '%s\n' "$only" | tr ',' '\n' | grep . > "$work/only.ids"
-      bad=$(awk -F'\t' 'FILENAME == ARGV[1] { h[$1] = 1; next } !($1 in h)' "$work/rel.list" "$work/only.ids" | head -3)
+      bad=$(awk -F'\t' 'FILENAME == ARGV[1] { h[$1] = 1; next } !($1 in h) && n++ < 3' "$work/rel.list" "$work/only.ids")
       [ -z "$bad" ] || { echo "repr-llvm check: --only: not a module of $fam: $(echo $bad)" >&2; exit 2; }
       awk -F'\t' -v ctl="$ctlf" 'BEGIN { while ((getline l < ctl) > 0) if (l !~ /^#/ && l != "") { split(l, c, " "); C[c[2]] = 1; C[c[3]] = 1 } }
         FILENAME == ARGV[1] { O[$1] = 1; next } ($1 in O) || ($1 in C)' "$work/only.ids" "$work/rel.list" > "$work/rel.new"
@@ -575,7 +580,7 @@ case ${1:-} in
     fi
     "$root/bin/llvm-corpus" resolve "$work/rel.list" "$work/abs.list"
     awk -F'\t' -v r="$root" 'FILENAME == ARGV[1] { a[$1] = $2; next } { print $1 "\t" ($2 ~ /^\// ? $2 : $2 ~ /^test\// ? r "/" $2 : a[$1]) }' "$work/abs.list" "$work/rel.list" > "$work/list"
-    missing=$(awk -F'\t' '{ if ((getline l < $2) < 0) print $1; close($2) }' "$work/list" | head -3)
+    missing=$(awk -F'\t' '{ if ((getline l < $2) < 0 && n++ < 3) print $1; close($2) }' "$work/list")
     [ -z "$missing" ] || { echo "repr-llvm check: not found: $missing ... (bin/llvm-corpus extract; the split sections: bin/llvm-corpus scan, or split-tests alone)" >&2; exit 2; }
     # the run's own exit status is not the check's: its non-passes are the record's to hold (bin/reap classes them); its
     # negative controls are: one that passes, or that is not judged, fails the check
@@ -763,7 +768,7 @@ case ${1:-} in
         rt_list "$f" "$rtd" > "$work/$f.list"
         REPR_LLVM_JUDGE=record "$0" mutants-oracle "$work/$f.list" "$work/mo-$f" > "$work/mo-$f.log" 2>&1 || st=1
         echo "records-verify mutants $f: $(grep '^mutants-oracle:' "$work/mo-$f.log" | sed 's/^mutants-oracle: //')"
-        grep -v '^  \|^mutants-oracle:' "$work/mo-$f.log" | sed 's/^/  /' | head -20
+        grep -v '^  \|^mutants-oracle:' "$work/mo-$f.log" | sed 's/^/  /' | sed -n '1,20p'
       done
     else echo "records-verify mutants: no pack rt (test/llvm/ir/rt.tar.xz, LLS31 (a)'s night): not run"; fi
     exit $st ;;
@@ -804,7 +809,7 @@ case ${1:-} in
     nown=$(awk -F'\t' '$3 != "unknown"' "$work/oracle.tsv" | wc -l)
     nbad=$(awk -F'\t' '$3 != "unknown" && ($5 != "same" || $6 == "differs")' "$work/oracle.tsv" | wc -l)
     echo "mutants-oracle: $nown own verdicts, $((nown - nbad)) as opt's ($judge_mode), $nbad differ; $(awk -F'\t' '$3 == "unknown"' "$work/oracle.tsv" | wc -l) unknown"
-    awk -F'\t' '$3 != "unknown" && ($5 != "same" || $6 == "differs")' "$work/oracle.tsv" | head -20
+    awk -F'\t' '$3 != "unknown" && ($5 != "same" || $6 == "differs")' "$work/oracle.tsv" | sed -n '1,20p'
     [ "$nbad" = 0 ] ;;
   rt-lists)
     # rt-lists DIR: the pack rt's families' lists, absolute (DIR/FAMILY.list), for the oracle tier's records (record-opt over verify-rt's
@@ -987,7 +992,7 @@ case ${1:-} in
     "$root/bin/llvm-corpus" resolve "$work/llvmtest.rel" "$work/llvmtest.abs"
     awk -F'\t' -v r="$root" -v tx="$work/tx" 'FILENAME == ARGV[1] { a[$1] = $2; next }
       { s = $2; print $1 "\t" (sub(/^tx:/, "", s) ? tx "/" s ".ll" : (s ~ /^test\// ? r "/" s : a[$1])) }' "$work/llvmtest.abs" "$work/bases.rel" > "$work/bases.list"
-    missing=$(awk -F'\t' '{ if ((getline l < $2) < 0) print $1; close($2) }' "$work/bases.list" | head -3)
+    missing=$(awk -F'\t' '{ if ((getline l < $2) < 0 && n++ < 3) print $1; close($2) }' "$work/bases.list")
     [ -z "$missing" ] || { echo "heldout-check: not found: $missing ... (bin/llvm-corpus extract)" >&2; exit 2; }
     : > "$work/mutants.list"
     for fam in intrinsics metadata debug; do
@@ -1009,7 +1014,7 @@ case ${1:-} in
     want_n=${REPR_LLVM_HELDOUT_N:-900}; min_own=${REPR_LLVM_HELDOUT_MIN_OWN:-880}
     if [ "$n" != "$want_n" ]; then echo "FAIL heldout-check: $n mutants, expected $want_n"; st=1; fi
     if [ "$own" -lt "$min_own" ]; then echo "FAIL heldout-check: $own own verdicts, fewer than the floor $min_own"; st=1; fi
-    if [ "$bad" != 0 ]; then echo "FAIL heldout-check: $bad own verdicts not met by Arbace's verifier ($work/disagree.tsv):"; cut -f1-7 "$work/disagree.tsv" | head -10 | cut -c1-300; st=1; fi
+    if [ "$bad" != 0 ]; then echo "FAIL heldout-check: $bad own verdicts not met by Arbace's verifier ($work/disagree.tsv):"; cut -f1-7 "$work/disagree.tsv" | sed -n '1,10p' | cut -c1-300; st=1; fi
     echo "heldout-check: $n mutants (seed $seed, 300 each of intrinsics, metadata, debug); $own own verdicts, $((own - bad)) met by Arbace's verifier, $((n - own)) unknown (left to opt); $nctl negative controls fail as they must"
     exit $st ;;
   *) sed -n '2,/^set -e/p' "$0" | sed '$d;s/^# \{0,1\}//' >&2; exit 2 ;;

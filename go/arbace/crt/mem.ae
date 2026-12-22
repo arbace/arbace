@@ -457,8 +457,13 @@
     (when (> (- end (.-Base (.-RO m))) (conv uint64 (cap (.-B (.-RO m)))))
       (panic "crt: read-only data beyond 64 MiB"))
 
-    (when (> (- end (.-Base (.-RO m))) (conv uint64 (len (.-B (.-RO m)))))
-      (set! (.-B (.-RO m)) (subslice (.-B (.-RO m)) _ (- end (.-Base (.-RO m))))))
+    ;; queue 781 (review 780): the slab ends on a page, as a machine maps its read-only segment, not at the last static's last
+    ;; byte: musl's word-at-a-time readers (memchr under printf's %s and strnlen, strlen) read the aligned word that holds a
+    ;; string's terminator whole, and a string literal as the last static faulted on the word's bytes past its end. The bytes
+    ;; are the reservation's already (its capacity; the host's demand-zero pages), never written, so zeros; roNext stays at the
+    ;; static's end, every address as before.
+    (when [l (pageUp (- end (.-Base (.-RO m))))] (> l (conv uint64 (len (.-B (.-RO m)))))
+      (set! (.-B (.-RO m)) (subslice (.-B (.-RO m)) _ l)))
 
     (set! (.-roNext m) end)
     (set! (values (.-last m) (.-prev m)) (values nil nil))
@@ -506,7 +511,7 @@
         (return v)))
     (math/Float64frombits (bit-or s (bit-or (<< (conv uint64 (+ (- e 15) 1023)) 52) (<< m 42))))))
 
-(go/func F64ToF16 "F64ToF16 is f rounded to the IEEE binary16 bits nearest it, ties to even (an infinity beyond 65504's range,\na NaN quiet with its payload's top bits).\n" ^uint16 [^float64 f]
+(go/func F64ToF16 "F64ToF16 is f rounded to the IEEE binary16 bits nearest it, ties to even (an infinity beyond 65504's range,\na NaN with its payload's top bits, a signaling NaN kept signaling, as F64ToF32).\n" ^uint16 [^float64 f]
   (let [b (math/Float64bits f)
         s (bit-and (conv uint16 (>> b 48)) 32768)
         e (conv int (bit-and (>> b 52) 2047))
@@ -514,7 +519,13 @@
     (when (== e 2047)
       (when (== m 0)
         (return (bit-or s 31744)))
-      (return (bit-or s (bit-or 32256 (conv uint16 (bit-and (>> m 42) 511))))))
+      ;; queue 678: the fraction's top 10 bits, the quiet bit among them, so that a signaling _Float16 held as a double (F16ToF64
+      ;; keeps it) stays signaling through its stores, arguments and returns, as queue 522 made F64ToF32; a payload wholly below
+      ;; them gives the quiet NaN, as F64ToF32 does (and soft-fp's __truncdfhf2: the fraction shifted, the quiet bit set)
+      (let [q (conv uint16 (bit-and (>> m 42) 1023))]
+        (when (== q 0)
+          (set! q 512))
+        (return (bit-or s (bit-or 31744 q)))))
     (when (== e 0)
       (return s))
     (let [mm (bit-or m 4503599627370496)

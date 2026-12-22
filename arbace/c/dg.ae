@@ -483,6 +483,55 @@
           [:message (str (count outside) " line" (when (> (count outside) 1) "s") " whose dg-error regex matches no message of the checker's, e.g. "
                          l ": expecting " (pr-str (first (or (seq miss) res))) ", got " (pr-str (first texts)))])))))
 
+;; Queue 814: test/c/dg-wording.edn's :builder-refusals, {FID {:lines [L ...] :builder RE :why REASON}}: a file whose dg-error lines
+;; Arbace refuses at the builder (arbace.c.build), not at the checker, in its own words; each entry a recorded difference with its
+;; reason. Such a file's read row carries the builder's result (:build, read-cmd), and the judge takes a builder's refusal whose
+;; message RE matches for an error on each of the lines; a checker's error on one of them makes the entry stale (a failure, so the
+;; entry is dropped), and a build that is not refused, or refused in other words, fails.
+
+(defn build-result
+  "A read file (a corpus entry, its directory `base`) checked as ci checks a program (arbace.c.run/read-unit, with the file's
+  dg-options) and built into its node program (arbace.c.run/nodes): {:status :built}, {:status :refused :class :message}, or the
+  read's or the check's failure {:status :message}."
+  [h ^String base e]
+  (let [rn (or (:read e) (:name e))
+        path (if (.startsWith ^String rn "/") rn (str base "/" rn))
+        opts (:opts (host/dg-options-info (slurp-latin1 path) (str/replace base #"/+$" "")))]
+    (try
+      (let [u ((requiring-resolve 'arbace.c.run/read-unit) h opts base rn)]
+        (if (not= :ok (:status u))
+          {:status (:status u) :message (one-line (:message u))}
+          (let [n ((requiring-resolve 'arbace.c.run/nodes) [u])]
+            (if (= :ok (:status n))
+              {:status :built}
+              {:status :refused :class (:class n) :message (one-line (:message n))}))))
+      (catch Throwable x {:status :crash :message (one-line x)}))))
+
+(defn builder-verdict
+  "A file of :builder-refusals judged: the entry's lines stand for errors when the builder refused with its :builder words,
+  then `verdict` over the directives: [:pass DETAIL] or [:fail kind detail], kind :stale (the checker refuses one of the lines
+  now) or :builder (the build was not refused in the entry's words)."
+  [{:keys [lines builder]} dg r]
+  (if (or (nil? r) (not= :ok (:status r)))
+    (verdict dg r)
+    (let [mine (filter #(contains? (:lines r) %) lines)
+          {st :status msg :message} (:build r)]
+      (cond
+        (seq mine) [:fail :stale (str "the checker refuses line " (first mine) " now (" (get (:texts r) (first mine))
+                                      "): its test/c/dg-wording.edn :builder-refusals entry is stale")]
+        (not= :refused st) [:fail :builder (str "expected the builder's refusal " (pr-str builder) " for lines " (vec lines) ", got "
+                                                (if st (name st) "no build") (when (seq msg) (str ": " msg)))]
+        (not (re-find (re-pattern builder) (str msg))) [:fail :builder (str "the builder refused in other words than " (pr-str builder) ": " msg)]
+        :else (let [v (verdict dg (assoc r :lines (into (:lines r) (map (fn [l] [l 1]) lines))))]
+                (if (= [:pass] v) [:pass (str "refused by the builder: " msg)] v))))))
+
+(defn mutated-directives
+  "A :dg control's :mutate [FROM TO] (queue 814): the directives of `text` with FROM, which must occur once, made TO; nil otherwise."
+  [^String text [^String from ^String to]]
+  (let [i (.indexOf text from)]
+    (when (and (>= i 0) (neg? (.indexOf text from (inc i))) (not= from to))
+      (analyze (str (subs text 0 i) to (subs text (+ i (count from))))))))
+
 ;; ---------------------------------------------------------------------------------------------
 ;; The commands
 
@@ -560,7 +609,13 @@
                  (into #{} (for [[fid r] (if (.exists f) (read-string (slurp f)) []) :when (= :pass r)] fid)))
         by-name (into {} (map (juxt :name identity) es))
         rs (retry-timeouts rs #(contains? passed (str id "/" %))
-                           (fn [nm] (read-file h base (get by-name nm) (:action (get dgs nm)))))]
+                           (fn [nm] (read-file h base (get by-name nm) (:action (get dgs nm)))))
+        ;; queue 814: the files of :builder-refusals built too (their refusal is the builder's)
+        built (:builder-refusals (load-wording))
+        rs (mapv (fn [[nm r]] (if (and (contains? built (str id "/" nm)) (= :ok (:status r)))
+                                [nm (assoc r :build (build-result h base (get by-name nm)))]
+                                [nm r]))
+                 rs)]
     (spit (str work "/" id "/read.edn") (str "[\n" (str/join "\n" (map pr-str rs)) "\n]\n"))
     (println (str id ": " (count rs) " files read " (pr-str (into (sorted-map) (frequencies (map (comp :status second) rs))))
                   ", " (Math/round (/ (- (System/nanoTime) t0) 1e9)) " s"))))
@@ -607,18 +662,31 @@
                   (if (= [:pass] v) :passes :differs)))))))
 
 (defn- control-rows
-  "Each :dg control's result printed; the failing ones as rows [ID :fail WHY]."
+  "Each :dg control's result printed; the failing ones as rows [ID :fail WHY]. A control with :mutate [FROM TO] (queue 814) takes
+  the reference's directives from its file with FROM made TO (one word of a dg-error message): the judge must fail the subject's
+  read against them, and the failure is printed; FROM not found once in the file fails the control."
   [work ids wording]
   (let [dgs (into {} (for [id ids] [id (into {} (read-string (slurp (str work "/" id "/dg.edn"))))]))
         rds (into {} (for [id ids] [id (into {} (read-string (slurp (str work "/" id "/read.edn"))))]))]
-    (vec (for [{:keys [id subject reference] :as c} (filter #(= :dg (:level %)) (read-string (slurp "test/c/controls.edn")))
-               :let [v (control-result wording dgs rds c)
+    (vec (for [{:keys [id subject reference mutate] :as c} (filter #(= :dg (:level %)) (read-string (slurp "test/c/controls.edn")))
+               :let [[rg rn] (let [i (.indexOf ^String reference "/")] [(subs reference 0 i) (subs reference (inc i))])
+                     md (when (and mutate (contains? dgs rg) (get-in dgs [rg rn]))
+                          (or (mutated-directives (slurp-latin1 (str (base-of work rg) "/" rn)) mutate) :unmutated))
+                     v (if (= md :unmutated) :unmutated (control-result wording (cond-> dgs md (assoc-in [rg rn] md)) rds c))
+                     why (when (and md (not= md :unmutated) (= v :differs))
+                           (let [[sg sn] (let [i (.indexOf ^String subject "/")] [(subs subject 0 i) (subs subject (inc i))])
+                                 r (get-in rds [sg sn])
+                                 w (verdict md r)
+                                 w (if-let [mv (and (= [:pass] w) (seq (:msgs md)) (message-verdict wording reference md r))] [:fail (first mv) (second mv)] w)]
+                             (str "FAIL " reference " with " (pr-str (first mutate)) " made " (pr-str (second mutate)) ": " (name (second w)) ": " (nth w 2))))
                      _ (println (case v
-                                  :differs (str "control " id " (" subject "'s read against " reference "'s directives): differs, as a control must (GTS81 (a))")
+                                  :unmutated (str "control " id ": " (pr-str (first mutate)) " is not once in " reference)
+                                  :differs (str "control " id " (" subject "'s read against " reference "'s directives" (when md ", mutated") "): differs, as a control must (GTS81 (a))"
+                                                (when why (str "; " why)))
                                   :passes (str "control passed: " id " (" subject "'s read against " reference "'s directives): the judge passes what differs")
                                   :not-judged (str "control not judged: " id ": " subject " or " reference " not in its group's run")
                                   :left (str "control " id ": left (" subject "'s or " reference "'s group not judged, or " subject " not read)")))]
-               :when (#{:passes :not-judged} v)]
+               :when (#{:passes :not-judged :unmutated} v)]
            [id :fail (str "control " (name v) " (test/c/controls.edn)")]))))
 
 (defn- classify [classes row]
@@ -651,9 +719,15 @@
                [nm d] (sort dg)]
            (let [r (get rd nm)
                  g (get gc nm)
-                 v (if (:unsupported d) [:unsupported] (verdict d r))
+                 ;; queue 814: a file whose lines the builder refuses (test/c/dg-wording.edn's :builder-refusals), its messages
+                 ;; the builder's: the other lines' messages judged as any file's
+                 be (get (:builder-refusals wording) (str id "/" nm))
+                 v (cond (:unsupported d) [:unsupported]
+                         be (builder-verdict be d r)
+                         :else (verdict d r))
+                 dm (if be (update d :msgs #(apply dissoc % (:lines be))) d)
                  ;; CS200 (a): a pass whose expected messages the checker's do not match is no pass
-                 v (if-let [mv (and (= [:pass] v) (seq (:msgs d)) r (message-verdict wording (str id "/" nm) d r))]
+                 v (if-let [mv (and (= :pass (first v)) (seq (:msgs dm)) r (message-verdict wording (str id "/" nm) dm r))]
                      [:fail (first mv) (second mv)]
                      v)
                  ;; the directives' own check: gcc's errors on the file against what they expect
@@ -661,7 +735,7 @@
                  ;; unsupported on the host (a dg-do target selector that does not hold): its own result, not a pass
                  ;; (review 006, finding 9)
                  base (case (first v)
-                        :pass [(str id "/" nm) :pass (str (name (:action d)))]
+                        :pass [(str id "/" nm) :pass (str (name (:action d)) (when (second v) (str " (" (second v) ")")))]
                         :unsupported [(str id "/" nm) :unsupported (str (name (:action d)) " (unsupported on this target)")]
                         [(str id "/" nm) :fail (str (name (second v)) ": " (nth v 2))])
                  kr (get known (str id "/" nm))

@@ -25,14 +25,17 @@
 #
 #   gcc_pin_home          the tree's home: ARBACE_GCC_HOME, else the main checkout's .tmp/gcc-15.2.0
 #   gcc_pin_version       the pinned version, from the apks' names (15.2.0)
-#   gcc_pin_env           the oracle named, PATH unchanged (bin/gate: the hosts :gcc's and :cxx's identities alone): ARBACE_GCC and
+#   gcc_pin_env [--oracle]
+#                         the oracle named, PATH unchanged (bin/gate: the hosts :gcc's and :cxx's identities alone): ARBACE_GCC and
 #                         ARBACE_GXX (what to run: the wrappers), ARBACE_GCC_BIN and ARBACE_GXX_BIN (the drivers whose bytes are the
 #                         identities'), ARBACE_GCC_ROOT (the tree; the identities' headers are read under it, by their recorded /usr
-#                         paths) when the tree is taken; else the host's gcc and g++ when both are at the pin (ARBACE_GCC_ROOT empty);
-#                         else the name gcc-not-at-the-pin in the four, which makes the hosts absent (no key, no run); a variable the
-#                         caller set is kept
-#   gcc_pin_path          gcc_pin_env, and HOME/path first on PATH when the tree is taken; no GCC run
-#   gcc_pin_have, gcc_pin_why     status 0 when gcc and g++ are at the pin; the refusal's reason
+#                         paths) when the tree is taken; else, with --oracle alone (the oracle tier: bin/gate --oracle,
+#                         bin/oracle-records), the host's gcc and g++ when both are at the pin (ARBACE_GCC_ROOT empty); else the name
+#                         gcc-not-at-the-pin in the four, which makes the hosts absent (no key, no run); a variable the caller set is
+#                         kept. No GCC runs here (queue 759: CLAUDE.md, host toolchains only in the oracle tier): the tree is known
+#                         by its marker and key, the host's gcc by the apk that installed it (gcc_pin_host_at), never by a run
+#   gcc_pin_path [--oracle]  gcc_pin_env, and HOME/path first on PATH when the tree is taken; no GCC run
+#   gcc_pin_have, gcc_pin_why     status 0 when gcc and g++ are at the pin; the refusal's reason (no GCC run either)
 #   gcc_pin_unroot        a filter: the tree's prefix taken off the lines that start with it, TREE/usr/bin/../ as /usr/ (the search
 #                         lists, -print-file-name), so that they read as the host's recorded ones
 #   gcc_pin_headers FILE  sha256sum -c's lines of FILE (a recorded headers.sha256 of /usr paths) with the paths under the tree
@@ -51,23 +54,34 @@ gcc_pin_taken() {
   local h; h=$(gcc_pin_home)
   apk_pin_fresh "$gcc_pin_file" "$h" && [ -x "$h/bin/gcc" ] && [ "$(cat "$h/bin.key" 2>"$TMPDIR/gcc-pin.err")" = "$(gcc_pin_wkey)" ]
 }
-# gcc_pin_at CMD: status 0 when CMD -dumpfullversion prints the pinned version
-gcc_pin_at() { [ "$("$1" -dumpfullversion 2>"$TMPDIR/gcc-pin.err")" = "$(gcc_pin_version)" ]; }
+# gcc_pin_apk_version FILE: the version (15.2.0-r9) of the apk that installed FILE (an absolute path, its links resolved), from
+# apk's database (ARBACE_APK_DB, default /lib/apk/db/installed: its F: directory and R: file lines), nothing when no apk owns it
+gcc_pin_apk_version() {
+  local f; f=$(readlink -f "$1" 2>"$TMPDIR/gcc-pin.err") || return 0
+  awk -v t="${f#/}" '/^V:/ { v = substr($0, 3) } /^F:/ { d = substr($0, 3) } /^R:/ && d "/" substr($0, 3) == t { print v; exit } /^$/ { d = "" }' \
+    "${ARBACE_APK_DB:-/lib/apk/db/installed}" 2>"$TMPDIR/gcc-pin.err"
+}
+# gcc_pin_host_at PATH: status 0 when the apk that installed PATH is at the pinned version (its release aside, as the version the
+# records name), read from files: PATH is never run (queue 759; before it, PATH -dumpfullversion ran outside the oracle tier)
+gcc_pin_host_at() { local v; v=$(gcc_pin_apk_version "$1"); [ -n "$v" ] && [ "${v%-r[0-9]*}" = "$(gcc_pin_version)" ]; }
 
 gcc_pin_env() {
-  local h c x
+  local h c x oracle=
+  [ "${1:-}" = --oracle ] && oracle=1
   if gcc_pin_taken; then
     h=$(gcc_pin_home)
     export ARBACE_GCC_ROOT=$h/root
     : "${ARBACE_GCC:=$h/bin/gcc}" "${ARBACE_GXX:=$h/bin/g++}" "${ARBACE_GCC_BIN:=$h/root/usr/bin/gcc}" "${ARBACE_GXX_BIN:=$h/root/usr/bin/g++}"
   else
     export ARBACE_GCC_ROOT=
-    if [ -z "${ARBACE_GCC:-}" ]; then
+    if [ -z "${ARBACE_GCC:-}" ] && [ -z "$oracle" ]; then # outside the oracle tier an absent tree is "not taken": no host gcc
+      ARBACE_GCC=$gcc_pin_absent ARBACE_GXX=$gcc_pin_absent ARBACE_GCC_BIN=$gcc_pin_absent ARBACE_GXX_BIN=$gcc_pin_absent
+    elif [ -z "${ARBACE_GCC:-}" ]; then
       h=$(gcc_pin_home)
       c=$(type -P gcc 2>"$TMPDIR/gcc-pin.err") || c=
       x=$(type -P g++ 2>"$TMPDIR/gcc-pin.err") || x=
       case $c$x in *"$h"/*) c= ;; esac # a wrapper left on PATH by a caller, its tree since gone
-      if [ -n "$c" ] && [ -n "$x" ] && gcc_pin_at "$c" && gcc_pin_at "$x"; then
+      if [ -n "$c" ] && [ -n "$x" ] && gcc_pin_host_at "$c" && gcc_pin_host_at "$x"; then
         ARBACE_GCC=$c ARBACE_GXX=$x ARBACE_GCC_BIN=$c ARBACE_GXX_BIN=$x
       else ARBACE_GCC=$gcc_pin_absent ARBACE_GXX=$gcc_pin_absent ARBACE_GCC_BIN=$gcc_pin_absent ARBACE_GXX_BIN=$gcc_pin_absent; fi
     fi
@@ -78,7 +92,7 @@ gcc_pin_env() {
 
 gcc_pin_path() {
   local h
-  gcc_pin_env
+  gcc_pin_env "$@"
   gcc_pin_taken || return 0
   h=$(gcc_pin_home)
   case ":$PATH:" in ":$h/path:"*) ;; *) PATH=$h/path:$(printf %s ":$PATH:" | sed "s|:$h/path:|:|g; s|^:||; s|:\$||") ;; esac
@@ -87,8 +101,8 @@ gcc_pin_path() {
 
 gcc_pin_have() { [ -n "${ARBACE_GCC:-}" ] || gcc_pin_env; [ "$ARBACE_GCC" != "$gcc_pin_absent" ] && [ "$ARBACE_GXX" != "$gcc_pin_absent" ]; }
 gcc_pin_why() {
-  local v; v=$(gcc -dumpfullversion 2>"$TMPDIR/gcc-pin.err") || v="no gcc"
-  echo "the host's gcc is $v, not $(gcc_pin_version); bin/repr-c gcc take, after $gcc_pin_how once in the main checkout"
+  local c v=; c=$(type -P gcc 2>"$TMPDIR/gcc-pin.err") && v=$(gcc_pin_apk_version "$c")
+  echo "GCC $(gcc_pin_version)'s tree is not taken (the host's gcc, its apk ${v:-none}, is the oracle tier's alone); bin/repr-c gcc take, after $gcc_pin_how once in the main checkout"
 }
 gcc_pin_unroot() { # the driver names its own directories through usr/bin/.. (its path's), the sysroot's without
   if [ -n "${ARBACE_GCC_ROOT:-}" ]; then sed -e "s|^$ARBACE_GCC_ROOT/usr/bin/\.\./lib/gcc/\.\./\.\./|/usr/|" -e "s|^$ARBACE_GCC_ROOT/usr/bin/\.\./|/usr/|" -e "s|^$ARBACE_GCC_ROOT/|/|"; else cat; fi

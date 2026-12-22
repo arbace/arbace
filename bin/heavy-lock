@@ -14,8 +14,9 @@
 #   next waiter), then takes the lowest free slot. It runs alone, with no memory rule, only when every other slot is free;
 #   a job that would run beside others is admitted only when its declared need fits: MemAvailable less 2 GiB, less what
 #   every other slot's holder declared and has not reached yet (their declared need less their process tree's RSS), above
-#   HEAVY_MEM_GIB (default 24: a gate build peaks at about 22 GiB; `all`: the host's MemTotal, a job that never runs beside
-#   another). The head that does not fit waits; a later ticket that fits passes it only to run beside a holder, and only
+#   HEAVY_MEM_GIB (default 24: a gate build peaks at about 22 GiB; `all`: the floor less 2, bin/lib/mem-floor.bash's 54 GiB of
+#   the 56 guaranteed, never the live MemTotal (the user's ruling of 2026-12-15): a job that never runs beside another, held to
+#   that figure by a cgroup of its own, GM-1 (b), below). The head that does not fit waits; a later ticket that fits passes it only to run beside a holder, and only
 #   when no earlier waiting ticket fits (backfill, since 2026-11-24). CMD runs with ARBACE_HEAVY_HELD=1 (the tools inside
 #   take no lock of their own: GTS31 (b), bin/lib/heavy.bash) and ARBACE_HEAVY_SLOT (1..N), holding its own slot's
 #   descriptor alone, its status the command's; the ticket goes when CMD ends.
@@ -34,7 +35,8 @@
 # is queued beside holders of slot 3..N it can over-admit (their unreached need ignored), until the old waiters run out.
 # The queue's state: `bin/heavy-lock --queue` lists the live tickets, each with its slot or "waiting", then each free slot.
 # Environment: ARBACE_HEAVY_LOCK, HEAVY_MEM_GIB, HEAVY_LOCK_POLL (seconds between looks at the queue, default 2),
-# HEAVY_LOCK_WAITS (a file the seconds waited are appended to), HEAVY_LOCK_MEMAVAIL_KIB (MemAvailable's stand-in: the tests).
+# HEAVY_LOCK_WAITS (a file the seconds waited are appended to), HEAVY_LOCK_MEMAVAIL_KIB (MemAvailable's stand-in: the tests),
+# HEAVY_LOCK_CGROUP, HEAVY_LOCK_CAP_PCT, HEAVY_LOCK_ALL_PIDS, HEAVY_LOCK_CGROUP_ROOT, HEAVY_LOCK_MEMTOTAL_KIB (the caps, below).
 set -uo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 main_root() {
@@ -82,17 +84,20 @@ tickets() {
     case $t in .*) continue ;; esac
     if live "$t"; then echo "$t"; else rm -f "${q:?}/$t"; fi
   done
-  for s in "$q"/.s-* "$q"/.v-*; do
+  for s in "$q"/.s-* "$q"/.v-* "$q"/.a-*; do
     [ -e "$s" ] || continue
-    t=${s##*/.[sv]-}
+    t=${s##*/.[sva]-}
     read -r st _ < "$s" 2>"$q/.err" || continue
     [ "$(starttime "${t##*-}")" = "$st" ] || rm -f "$s"
   done
 }
-memtotal_kib() { awk '/^MemTotal:/ {print $2}' /proc/meminfo; }
+# `all` (the whole host for one job): the floor's figure (bin/lib/mem-floor.bash: one number in the tree), never MemTotal,
+# which the host's balloon moves (the second clean run of GG5, 2026-12-15). MemAvailable is still read below, by the
+# admission of a job beside others (fits, the backfill): whether to wait now, never a size
+. "$root/bin/lib/mem-floor.bash"
 # the KiB a GiB figure ("24", "1.5", "all") stands for
 need_kib() {
-  if [ "$1" = all ]; then memtotal_kib; return; fi
+  if [ "$1" = all ]; then local a; a=$(mem_all_gib) || return 1; echo $(( a * 1048576 )); return; fi
   awk -v g="$1" 'BEGIN { if (g !~ /^[0-9]+(\.[0-9]+)?$/) exit 1; printf "%d\n", g * 1048576 }'
 }
 # the slots held by flocks seen in /proc/locks (the PIDs that took them, a line a slot: "SLOT PID"), slots 1..mslot
@@ -109,6 +114,7 @@ if [ "${1:-}" = --queue ]; then
     pid=${t##*-}
     read -r _ s nk <<< "$(state "$t")"
     ver=; [ -n "${s:-}" ] && ! marked "$t" && ver=", two-slot version"
+    [ -e "$q/.a-$t" ] && ver="$ver, HEAVY_MEM_GIB=all"
     case ${s:-} in
       wait) what="waiting (needs $(( nk / 1048576 )) GiB$ver)" ;;
       [1-9]|[1-9][0-9]) what="slot $s (needs $(( nk / 1048576 )) GiB$ver)" ;;
@@ -136,13 +142,26 @@ fi
 [ $# -gt 0 ] || { sed -n '2,/^set -uo/p' "$0" | sed '$d; s/^# \{0,1\}//' >&2; exit 2; }
 [ -n "${ARBACE_HEAVY_HELD:-}" ] && exec "$@"
 
-need=$(need_kib "${HEAVY_MEM_GIB:-24}") || { echo "heavy-lock: HEAVY_MEM_GIB=$HEAVY_MEM_GIB: a number of GiB or all" >&2; exit 2; }
+# `all` with a floor that is no whole number (ARBACE_MEM_FLOOR_GIB=28G) refused too (need_kib fails), never sized from the
+# default's 56 (the review of 2026-12-17)
+need=$(need_kib "${HEAVY_MEM_GIB:-24}") || {
+  if [ "${HEAVY_MEM_GIB:-}" = all ]; then echo "heavy-lock: HEAVY_MEM_GIB=all: ARBACE_MEM_FLOOR_GIB=${ARBACE_MEM_FLOOR_GIB:-} is not a whole number of GiB: not started" >&2
+  else echo "heavy-lock: HEAVY_MEM_GIB=${HEAVY_MEM_GIB:-}: a number of GiB or all" >&2; fi
+  exit 2; }
+all=
+if [ "${HEAVY_MEM_GIB:-24}" = all ]; then
+  all=1
+  memtotal=${HEAVY_LOCK_MEMTOTAL_KIB:-$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)}
+  [ "${memtotal:-0}" -ge "$need" ] || { echo "heavy-lock: HEAVY_MEM_GIB=all: MemTotal $(( ${memtotal:-0} / 1048576 )) GiB below the cap of $(( need / 1048576 )) GiB (the floor $(mem_floor_gib) less 2, bin/lib/mem-floor.bash): not started" >&2; exit 2; }
+fi
 t0=$(date +%s)
 me=$(date +%s%N)-$$
 st0=$(starttime $$) || exit 1
 put_state() { echo "$st0 $1 $need" > "$q/.t-$me" && mv -f "$q/.t-$me" "$q/.s-$me"; }
-trap 'rm -f "${q:?}/$me" "${q:?}/.s-$me" "${q:?}/.t-$me" "${q:?}/.v-$me" "${q:?}/.u-$me"' EXIT
+trap 'rm -f "${q:?}/$me" "${q:?}/.s-$me" "${q:?}/.t-$me" "${q:?}/.v-$me" "${q:?}/.u-$me" "${q:?}/.a-$me"' EXIT
 echo "$st0 $slots" > "$q/.u-$me" && mv -f "$q/.u-$me" "$q/.v-$me" || exit 1
+# `all`'s mark (GM-1 (b)): beside the state, so that the state's format stays the older versions'
+[ -z "$all" ] || echo "$st0" > "$q/.a-$me" || exit 1
 put_state wait || exit 1
 echo "$st0" > "$q/.$me" && mv "$q/.$me" "$q/$me" || exit 1
 trap 'exit 143' TERM INT HUP
@@ -187,8 +206,15 @@ others_free() {
 # hand: `mount -t cgroup2 cgroup2 /sys/fs/cgroup; echo +memory > /sys/fs/cgroup/cgroup.subtree_control`), each job runs in a group
 # of its own, arbace-lock/TICKET, with memory.max at HEAVY_LOCK_CAP_PCT (125) percent of HEAVY_MEM_GIB and memory.oom.group 1: a job
 # past its cap is killed whole by the kernel, the host and the other slot untouched; the memory rule then counts each holder, and
-# the job asking, at its cap. HEAVY_LOCK_CGROUP=0 runs without (as before); HEAVY_MEM_GIB=all runs without a cap.
-cg_root=/sys/fs/cgroup
+# the job asking, at its cap. HEAVY_LOCK_CGROUP=0 runs without (as before).
+# HEAVY_MEM_GIB=all (the user's ruling GM-1 (b) of 2026-12-17; doc/GATE-SURVEY.md, "As built: the memory floor"): the job runs
+# alone, as before, and in a group of its own capped at exactly the floor less 2 (mem_all_gib, 54 GiB: never a percentage), with
+# memory.oom.group 0 (one process past the cap killed by the kernel, never the whole job: a clean run's one step fails, the run
+# goes on) and pids.max HEAVY_LOCK_ALL_PIDS (40000): what .tmp/gg3/run-gg5.bash's own group arbace-capped/gg5 did around GG5's
+# clean runs. A host whose MemTotal is below that cap (HEAVY_LOCK_MEMTOTAL_KIB: its stand-in, the tests) refuses an `all` job
+# (a check, never a size: the cap would hold nothing); without the controller it runs uncapped, saying so.
+# HEAVY_LOCK_CGROUP_ROOT: the cgroup v2 root the groups are made under (default /sys/fs/cgroup; the tests' own parent)
+cg_root=${HEAVY_LOCK_CGROUP_ROOT:-/sys/fs/cgroup}
 cg_on() { [ "${HEAVY_LOCK_CGROUP:-1}" != 0 ] && grep -qw memory "$cg_root/cgroup.subtree_control" 2>/dev/null; }
 cap_pct() { if cg_on; then echo "${HEAVY_LOCK_CAP_PCT:-125}"; else echo 100; fi; }
 unreached_kib() {
@@ -208,9 +234,16 @@ unreached_kib() {
         c2 = int(x[2] * cp / 100); if (c2 > r) tot += c2 - r }
       printf "%d\n", tot }'
 }
-# the memory rule for a job beside another
+# the memory rule for a job beside another; `all` runs alone (GM-1 (b) kept that meaning, its figure now a cap, not the host):
+# a ticket of `all` never runs beside a holder, and no ticket beside a holder of `all`, whatever the memory
 fits() {
-  local avail un
+  local avail un t s
+  if [ -n "$all" ]; then memmsg="HEAVY_MEM_GIB=all runs alone"; return 1; fi
+  for t in "$@"; do
+    [ "$t" != "$me" ] && [ -e "$q/.a-$t" ] || continue
+    read -r _ s _ <<< "$(state "$t")"
+    case ${s:-} in [1-9]|[1-9][0-9]) memmsg="a job of HEAVY_MEM_GIB=all holds slot $s: it runs alone"; return 1 ;; esac
+  done
   avail=${HEAVY_LOCK_MEMAVAIL_KIB:-$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)}
   un=$(unreached_kib "$@")
   fitroom=$(( avail - 2097152 - un ))
@@ -301,21 +334,43 @@ flock -u "$fa"
 # the slot held: the seconds waited appended to HEAVY_LOCK_WAITS when set (bin/gate's step's .waits: the summary's "its
 # tools waited ... for the lock"), then CMD, which inherits the held slot's descriptor (as flock(1)'s child did), not the others'
 [ -z "${HEAVY_LOCK_WAITS:-}" ] || echo $(( $(date +%s) - t0 )) >> "$HEAVY_LOCK_WAITS"
+# from here a signal (TERM, INT, HUP) no longer exits at once: it is noted, the job (which has it too, when it went to the group)
+# ends, and its group is still read and removed below, then 143 (the trap's `exit 143` skipped the rmdir, a group left behind
+# in arbace-lock/: the review of 2026-12-17); a signal before the job starts ends here, its group removed
+hl_sig=
+trap 'hl_sig=1' TERM INT HUP
 cg=
-if cg_on && [ "${HEAVY_MEM_GIB:-24}" != all ]; then
+if cg_on; then
   mkdir -p "$cg_root/arbace-lock" 2>/dev/null
   grep -qw memory "$cg_root/arbace-lock/cgroup.subtree_control" 2>/dev/null || echo +memory > "$cg_root/arbace-lock/cgroup.subtree_control" 2>/dev/null
+  # `all`'s pids limit needs the pids controller in the parent's subtree (the root's has it on this host)
+  [ -z "$all" ] || grep -qw pids "$cg_root/arbace-lock/cgroup.subtree_control" 2>/dev/null || echo +pids > "$cg_root/arbace-lock/cgroup.subtree_control" 2>/dev/null
   cg=$cg_root/arbace-lock/$me
-  if mkdir "$cg" 2>/dev/null && echo $(( need * 1024 * $(cap_pct) / 100 )) > "$cg/memory.max" 2>/dev/null \
+  if [ -n "$all" ]; then
+    # GM-1 (b): the floor less 2 exactly, one process killed past it, a limit on the tasks; no group without all three
+    if mkdir "$cg" 2>/dev/null && echo $(( need * 1024 )) > "$cg/memory.max" 2>/dev/null && echo 0 > "$cg/memory.oom.group" 2>/dev/null \
+       && echo "${HEAVY_LOCK_ALL_PIDS:-40000}" > "$cg/pids.max" 2>/dev/null; then :; else rmdir "$cg" 2>/dev/null; cg=; fi
+  elif mkdir "$cg" 2>/dev/null && echo $(( need * 1024 * $(cap_pct) / 100 )) > "$cg/memory.max" 2>/dev/null \
      && echo 1 > "$cg/memory.oom.group" 2>/dev/null; then :; else rmdir "$cg" 2>/dev/null; cg=; fi
 fi
+[ -z "$all" ] || [ -n "$cg" ] || echo "heavy-lock: HEAVY_MEM_GIB=all runs uncapped: no cgroup v2 memory and pids controllers at $cg_root (or HEAVY_LOCK_CGROUP=0)" >&2
+if [ -n "$hl_sig" ]; then [ -z "$cg" ] || rmdir "$cg" 2>/dev/null; exit 143; fi
 ( [ -z "$cg" ] || echo "$BASHPID" > "$cg/cgroup.procs" || exit 125
   for k in "${!fd[@]}"; do [ "$k" = "$slot" ] || eval "exec ${fd[k]}>&-"; done; eval "exec $fa>&-"
   export ARBACE_HEAVY_HELD=1 ARBACE_HEAVY_LOCK="$lock" ARBACE_HEAVY_SLOT="$slot"; exec "$@" )
 st=$?
-if [ -n "$cg" ]; then
+if [ -n "$cg" ] && [ -n "$all" ]; then
+  k=$(awk '$1 == "oom_kill" {print $2}' "$cg/memory.events" 2>/dev/null)
+  [ "${k:-0}" -gt 0 ] 2>/dev/null \
+    && echo "heavy-lock: $k process(es) of the job passed the cap ($(( need / 1048576 )) GiB, HEAVY_MEM_GIB=all: the floor less 2) and were killed, the rest of the job going on" >&2
+  k=$(awk '$1 == "max" {print $2}' "$cg/pids.events" 2>/dev/null)
+  [ "${k:-0}" -gt 0 ] 2>/dev/null && echo "heavy-lock: the job reached its limit of ${HEAVY_LOCK_ALL_PIDS:-40000} tasks $k time(s) (a fork refused)" >&2
+elif [ -n "$cg" ]; then
   grep -q '^oom_kill [1-9]' "$cg/memory.events" 2>/dev/null \
     && echo "heavy-lock: the job passed its memory cap ($(( need * $(cap_pct) / 100 / 1048576 )) GiB, $(cap_pct)% of HEAVY_MEM_GIB=${HEAVY_MEM_GIB:-24}) and was killed: declare more" >&2
+fi
+if [ -n "$cg" ]; then
   for _ in 1 2 3 4 5; do rmdir "$cg" 2>/dev/null && break; sleep 1; done
 fi
+[ -z "$hl_sig" ] || exit 143
 exit "$st"

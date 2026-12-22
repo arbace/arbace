@@ -372,8 +372,8 @@ x86i_light() {
   local out=$x86i_dir/print src=$x86i_dir/print-root
   rm -rf "$out" "$src"; mkdir -p "$src/go/arbace"
   ln -s "$root/go/arbace/crt.ae" "$root/go/arbace/crt" "$root/go/arbace/emu.ae" "$root/go/arbace/emu" "$root/go/arbace/x86i.ae" \
-    "$root/go/arbace/x86i" "$root/test/asm/x86i-driver/go/arbace/x86idriver.ae" "$root/test/asm/x86i-driver/go/arbace/x86idriver" "$src/go/arbace/"
-  "$root/bin/build-go" --print-only --module arbace --work "$out" "$src" >&2
+    "$root/go/arbace/x86i" "$root/test/asm/x86i-driver/go/arbace/x86idriver.ae" "$root/test/asm/x86i-driver/go/arbace/x86idriver" "$src/go/arbace/" || return 1
+  "$root/bin/build-go" --print-only --module arbace --work "$out" "$src" >&2 || return 1
   (cd "$out/mod" && export GOROOT="$goroot" GOTOOLCHAIN=local GOFLAGS= GOWORK=off GO111MODULE=on GOPROXY=off CGO_ENABLED=0 \
      GOCACHE="${X86I_GOCACHE:-$x86i_dir/gocache}" GOMAXPROCS=${GOMAXPROCS:-4} &&
      "$goroot/bin/go" build -p 2 -trimpath -o "$x86i_exe" ./x86idriver/)
@@ -400,14 +400,23 @@ light_ensure() {
     "$build" && echo "$key" > "$d/$n.key"
   ) 9> "$d/$n.lock"
 }
-x86i_ensure() {
-  light_ensure x86i "$x86i_dir" "$x86i_exe" x86i_light "$root/go/arbace/crt.ae" "$root/go/arbace/crt" "$root/go/arbace/emu.ae" \
-    "$root/go/arbace/emu" "$root/go/arbace/x86i.ae" "$root/go/arbace/x86i" "$root/test/asm/x86i-driver/go/arbace"
+# light_force NAME DIR EXE BUILD SRC...: the light verbs' build, BUILD run again whatever the key, under the same lock, the key
+# written after (queue 723: `a64i light` and `x86i light` ran BUILD unlocked, its rm -rf of DIR/print under a locked ensure's
+# compile, as rv64i's light in GG5's fourth clean run)
+light_force() {
+  local n=$1 d=$2 build=$4 key; shift 4
+  key=$(light_digest "$@")
+  mkdir -p "$d"
+  ( flock 9; rm -f "$d/$n.key"; "$build" && echo "$key" > "$d/$n.key" ) 9> "$d/$n.lock"
 }
+x86i_srcs=("$root/go/arbace/crt.ae" "$root/go/arbace/crt" "$root/go/arbace/emu.ae" "$root/go/arbace/emu" "$root/go/arbace/x86i.ae"
+  "$root/go/arbace/x86i" "$root/test/asm/x86i-driver/go/arbace")
+x86i_ensure() { light_ensure x86i "$x86i_dir" "$x86i_exe" x86i_light "${x86i_srcs[@]}"; }
+a64i_srcs=("$root/go/arbace/crt.ae" "$root/go/arbace/crt" "$root/go/arbace/emu.ae" "$root/go/arbace/emu" "$root/go/arbace/a64i.ae"
+  "$root/go/arbace/a64i" "$root/test/asm/a64i-driver/go/arbace")
 a64i_ensure() {
   [ -z "${A64I_EXE:-}" ] || return 0
-  light_ensure a64i "$a64i_dir" "$a64i_exe" a64i_light "$root/go/arbace/crt.ae" "$root/go/arbace/crt" "$root/go/arbace/emu.ae" \
-    "$root/go/arbace/emu" "$root/go/arbace/a64i.ae" "$root/go/arbace/a64i" "$root/test/asm/a64i-driver/go/arbace"
+  light_ensure a64i "$a64i_dir" "$a64i_exe" a64i_light "${a64i_srcs[@]}"
 }
 
 # a64i's light driver (AR5): go/arbace/{crt,emu,a64i} and test/asm/a64i-driver printed by repr/go and built alone by TamaGo's
@@ -419,8 +428,8 @@ a64i_light() {
   local out=$a64i_dir/print src=$a64i_dir/print-root
   rm -rf "$out" "$src"; mkdir -p "$src/go/arbace"
   ln -s "$root/go/arbace/crt.ae" "$root/go/arbace/crt" "$root/go/arbace/emu.ae" "$root/go/arbace/emu" "$root/go/arbace/a64i.ae" \
-    "$root/go/arbace/a64i" "$root/test/asm/a64i-driver/go/arbace/a64idriver.ae" "$root/test/asm/a64i-driver/go/arbace/a64idriver" "$src/go/arbace/"
-  "$root/bin/build-go" --print-only --module arbace --work "$out" "$src" >&2
+    "$root/go/arbace/a64i" "$root/test/asm/a64i-driver/go/arbace/a64idriver.ae" "$root/test/asm/a64i-driver/go/arbace/a64idriver" "$src/go/arbace/" || return 1
+  "$root/bin/build-go" --print-only --module arbace --work "$out" "$src" >&2 || return 1
   (cd "$out/mod" && export GOROOT="$goroot" GOTOOLCHAIN=local GOFLAGS= GOWORK=off GO111MODULE=on GOPROXY=off CGO_ENABLED=0 \
      GOCACHE="${A64I_GOCACHE:-$a64i_dir/gocache}" GOMAXPROCS=${GOMAXPROCS:-4} &&
      "$goroot/bin/go" build -p 2 -trimpath -o "$a64i_exe" ./a64idriver/)
@@ -531,7 +540,7 @@ a64i_go_tool() {
       case $vn in ''|'#'*) continue ;; esac
       # -a: go vet keeps no configuration for a vet it finds in its cache
       (cd "$gw/r0/$vdir" && a64i_go_env "$goroot/bin/go" vet -a -work $vpat) > "$gw/vet-$vn.log" 2>&1
-      work=$(sed -n 's/^WORK=//p' "$gw/vet-$vn.log" | head -1)
+      work=$(sed -n 's/^WORK=//p' "$gw/vet-$vn.log" | sed -n 1p)
       [ -n "$work" ] && [ -f "$work/b001/vet.cfg" ] || { echo "FAIL: a64i go-check: $n: go vet $vpat: $(head -c 300 "$gw/vet-$vn.log")"; return 1; }
       mkdir -p "$gw/r0/work"; mv "$work" "$gw/r0/work/$vn"
       for b in "$gw/r0/work/$vn"/b*/vet.cfg; do
@@ -632,8 +641,10 @@ a64i_table_check() {
   local w=$a64i_dir/table pk key std gkey ctl id kind what rc=0 t0=$SECONDS
   mkdir -p "$w"
   a64i_ensure >&2
-  pk=$(cd "$a64i_dir/print/mod" && GOROOT="$goroot" GOTOOLCHAIN=local GOFLAGS= GOWORK=off GO111MODULE=on GOPROXY=off CGO_ENABLED=0 \
-         GOOS=linux GOARCH=arm64 GOCACHE="${A64I_GOCACHE:-$a64i_dir/gocache}" "$goroot/bin/go" list -deps -f '{{if .Standard}}{{.ImportPath}}{{end}}' ./a64i | grep . | LC_ALL=C sort) \
+  # print/mod read under a64i's build lock taken shared (queue 742, the review of 723's L5): `bin/a64i light` rebuilds it under the lock
+  pk=$( (flock -s 9; cd "$a64i_dir/print/mod" && GOROOT="$goroot" GOTOOLCHAIN=local GOFLAGS= GOWORK=off GO111MODULE=on GOPROXY=off CGO_ENABLED=0 \
+         GOOS=linux GOARCH=arm64 GOCACHE="${A64I_GOCACHE:-$a64i_dir/gocache}" "$goroot/bin/go" list -deps -f '{{if .Standard}}{{.ImportPath}}{{end}}' ./a64i) 9> "$a64i_dir/a64i.lock" \
+         | grep . | LC_ALL=C sort) \
     || { echo "FAIL: a64i table-check: go list -deps"; return 1; }
   gkey=$( { echo std; cat "$goroot/VERSION"
             (cd "$root" && find arbace/repr/go.ae arbace/repr/go arbace/go/check.ae arbace/go/check arbace/box/plan.ae tools/godump -type f | LC_ALL=C sort | xargs sha256sum); } \
@@ -871,10 +882,13 @@ obj_list() {
     [ -d "$d" ] || { echo "repr-asm: $d missing: bin/repr-asm corpus extract" >&2; return 1; }
     mkdir -p "$lists"; : > "$lists/mc-x86-obj.list"
     for f in $(grep -l -e 'filetype=obj' -e 'filetype obj' -r --include='*.s' "$d" | LC_ALL=C sort); do
-      r=$(grep 'RUN:' "$f" | head -3 | tr '\n' ' ')
-      printf '%s\n' "$r" | grep -q -e x86_64 -e x86-64 || continue
-      printf '%s\n' "$r" | grep -q -e split-file -e 'not llvm-mc' -e -x86-asm-syntax=intel -e -mcpu -e -mattr \
-        -e -relax-relocations -e -crel -e -x86-pad -e -x86-align -e gnux32 && continue
+      # (the first three RUN lines by grep -m, not `| head -3`: head's early exit broke the pipe under pipefail when grep wrote
+      # more than one buffer, x86_long_nop.s's 6.8 KB, and GT7's asm-amd64-essential stopped with 141; AR6's kind)
+      r=$(grep -m 3 'RUN:' "$f" | tr '\n' ' ')
+      # (here-strings, not `printf | grep -q`: that pipe held only while r went out in one write, at most 634 bytes over the 110 files)
+      grep -q -e x86_64 -e x86-64 <<< "$r" || continue
+      grep -q -e split-file -e 'not llvm-mc' -e -x86-asm-syntax=intel -e -mcpu -e -mattr \
+        -e -relax-relocations -e -crel -e -x86-pad -e -x86-align -e gnux32 <<< "$r" && continue
       n=${f##*/}; printf '%s\t%s\t\n' "${n%.s}" "$f" >> "$lists/mc-x86-obj.list"
       { grep 'RUN:' "$f" | grep -e 'filetype[= ]obj' | grep -e x86_64 -e x86-64 | grep -e -defsym | grep -v -e -x86-asm-syntax=intel || true; } |
         awk -v n="${n%.s}" -v f="$f" '
@@ -1459,7 +1473,10 @@ WRAP
     for c in "${corps[@]}"; do
       obj_list "$c" > "$asm_tmp/objrt-list.out"
       mkdir -p "$work/$c"
-      if printf '%s\n' "${sel[@]}" | grep -qx -- "$c"; then
+      # (the list fed by a here-string: bash's printf writes each element apart, and grep -q's early exit on an element before the
+      # last broke the pipe under pipefail, the corpus then judged not named)
+      printf -v sel_lines '%s\n' "${sel[@]}"
+      if grep -qx -- "$c" <<< "$sel_lines"; then
         rec=$root/test/asm/records/obj-$c-llvm-mc-23.1.5.edn
         [ -f "$rec" ] || { echo "repr-asm object-roundtrip: $c is not an object check's corpus (no ${rec#$root/})" >&2; exit 2; }
         grep -o '^  "[^"]*"' "$rec" | tr -d ' "' > "$work/$c/files.txt"
@@ -1812,7 +1829,7 @@ WRAP
   a64i)
     # AR5: a64i, arm64's machine (go/arbace/a64i over the frame go/arbace/emu)
     case ${2:-} in
-      light) a64i_light ;;
+      light) [ -n "${A64I_EXE:-}" ] || light_force a64i "$a64i_dir" "$a64i_exe" a64i_light "${a64i_srcs[@]}" ;;
       table-check) a64i_table_check ;;
       run|decode-text|forms-check|trace|claimed) v=$2; shift 2; a64i_ensure; rm -rf "$asm_tmp"; exec "$a64i_exe" "$v" "$@" ;;
       synth) shift 2; [ $# -ge 1 ] || { echo "repr-asm --arch arm64 a64i synth DIR [--record]" >&2; exit 2; }
@@ -1841,7 +1858,7 @@ WRAP
         arbace_tool -e "(do (load-file \"$root/test/asm/a64i/gen.ae\") nil)" -e "(asm.a64i-gen/main \"$dir\" \"$root/test/asm/a64i/lib/out.s\" \"$root/test/asm/a64i/synth-digests.edn\" \"$rec\")" ;;
       arbace-check) shift 2
         # queue 302: Arbace's own linux/arm64 executable on a64i, three runs against this CPU's (test/asm/a64i-arbace/)
-        [ -x "$a64i_exe" ] || a64i_light
+        a64i_ensure
         exec bash "$root/test/asm/a64i-arbace/check.bash" "$root" "$a64i_exe" "$@" ;;
       goroot-check) shift 2
         # AR24 (queue 299): goi's $GOROOT/test corpus built for linux/arm64 and run on this CPU and on a64i (test/asm/a64i-goroot/)
@@ -1999,9 +2016,9 @@ WRAP
         st=0; (cd "$work" && timeout "${REPR_ASM_RUN_TIMEOUT:-10}" "./$n" > "$n.out" 2> "$n.err") || st=$?
         echo "$st" > "$work/$n.status"
         (cd "$work" && GOMAXPROCS=1 timeout 120 "$a64i_exe" trace --mode sys "./$n" > "$n.sys" 2>&1) || true
-        lim=$(sed -n 's/^#[[:space:]]*step-limit:[[:space:]]*\([0-9]*\).*/\1/p' "$(awk -F'\t' -v n="$n" '$1==n{print $2}' "$lists/a64i.list")" | head -1)
+        lim=$(sed -n 's/^#[[:space:]]*step-limit:[[:space:]]*\([0-9]*\).*/\1/p' "$(awk -F'\t' -v n="$n" '$1==n{print $2}' "$lists/a64i.list")" | sed -n 1p)
         # queue 302: a header's `# lockstep: first-thread` states the lockstep's verdict EQUAL TO THE FIRST THREAD (a threaded program)
-        sed -n 's/^#[[:space:]]*lockstep:[[:space:]]*\([a-z-]*\).*/\1/p' "$(awk -F'\t' -v n="$n" '$1==n{print $2}' "$lists/a64i.list")" | head -1 > "$work/$n.lockstep"
+        sed -n 's/^#[[:space:]]*lockstep:[[:space:]]*\([a-z-]*\).*/\1/p' "$(awk -F'\t' -v n="$n" '$1==n{print $2}' "$lists/a64i.list")" | sed -n 1p > "$work/$n.lockstep"
         (cd "$work" && A64I_STEP_LIMIT=${lim:-0} GOMAXPROCS=1 timeout "${REPR_ASM_STEP_TIMEOUT:-600}" "$a64i_exe" trace --mode step "./$n" > "$n.step" 2>&1) || true
       fi
       while read -r cid kind subj ref; do
@@ -2051,7 +2068,7 @@ WRAP
   x86i)
     shift
     case ${1:-} in
-      light) x86i_light ;;
+      light) light_force x86i "$x86i_dir" "$x86i_exe" x86i_light "${x86i_srcs[@]}" ;;
       run) shift; x86i_ensure; rm -rf "$asm_tmp"; exec "$x86i_exe" run "$@" ;;
       decode-text) shift; x86i_ensure; rm -rf "$asm_tmp"; exec "$x86i_exe" decode-text "$@" ;;
       decode-hex) shift; x86i_ensure; rm -rf "$asm_tmp"; exec "$x86i_exe" decode-hex "$@" ;;
@@ -2127,7 +2144,7 @@ WRAP
       if [ -z "$nocpu" ] && [ -z "$traced" ]; then
         (cd "$work" && GOMAXPROCS=1 timeout 60 "$x86i_exe" trace --mode sys "./$n" > "$n.trace" 2>&1) || true
         # the step mode (AX5.3): every instruction compared; a program's header may bound it (`# step-limit: N`, the rest in sys mode)
-        lim=$(sed -n 's/^#[[:space:]]*step-limit:[[:space:]]*\([0-9]*\).*/\1/p' "$(awk -F'\t' -v n="$n" '$1==n{print $2}' "$lists/x86i.list")" | head -1)
+        lim=$(sed -n 's/^#[[:space:]]*step-limit:[[:space:]]*\([0-9]*\).*/\1/p' "$(awk -F'\t' -v n="$n" '$1==n{print $2}' "$lists/x86i.list")" | sed -n 1p)
         (cd "$work" && X86I_STEP_LIMIT=${lim:-0} GOMAXPROCS=1 timeout "${REPR_ASM_STEP_TIMEOUT:-600}" "$x86i_exe" trace --mode step "./$n" > "$n.step" 2>&1) || true
       fi
       while read -r cid kind subj ref; do

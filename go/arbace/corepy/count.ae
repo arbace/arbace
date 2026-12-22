@@ -1,0 +1,105 @@
+;; corepy's fallbacks counted (queue 795, doc/core/SPEC.md §31): an instruction the evaluator has no step of its own for runs as
+;; pyi's loop runs it (AotExec, the step xExec), and a frame a tracing tool watches goes on on pyi's loop (AotToLoop). Neither is
+;; silent: each compiled code object's xExec steps are logged when it is compiled ("exec QUAL HASH NAME*N,..."), and the run's
+;; executions of them, by instruction, and its hand-overs at the end ("execs TOTAL NAME*N,..." and "toloop N"). Queue 795c: a
+;; process's log opens with "start PID" and its count closes with "end PID" (a start with no end: a count lost, M2), written at
+;; AotMain's return and at os._exit (hookExit: posix._exit's function wrapped in place, M1); "traced 1" when the evaluator ever
+;; saw a tracing tool set (a frame started while one is set runs on pyi's loop and never reaches the evaluator: H2).
+(in-ns 'go.arbace.corepy) (go/file "count.go" :imports [
+    [os "os"]
+    [sort "sort"]
+    [strconv "strconv"]
+    [strings "strings"]
+    [sync "sync"]
+    [atomic "sync/atomic"]
+    [py "arbace/py"]])
+
+(go/var
+  [^{:tag sync/Mutex} execMu]
+  [^{:tag (map string (* int64))} execN]
+  [^int64 toLoopN]
+  ;; whether the evaluator saw a tracing tool set (py.AotTracing) at a native call, a hand-over or the run's end
+  [^int32 tracedSeen]
+  [^{:tag sync/Mutex} endMu]
+  [^bool ended]
+  [^bool exitHooked])
+
+(go/func execCounter "execCounter is the run's counter of instruction name's executions on pyi's loop (AotExec).\n" ^{:tag (* int64)} [^string name]
+  (.Lock execMu)
+  (defer (.Unlock execMu))
+  (when (== execN nil)
+    (set! execN (make (map string (* int64)))))
+  (let [(values c ok) (aget execN name)]
+    (when (not ok)
+      (set! c (new int64))
+      (aset execN name c))
+    (return c)))
+
+(go/func tally "tally is counts as NAME*N, comma separated, the most first (then by name); total their sum.\n" [^{:tag (map string int64)} counts] :results [^string s ^int64 total]
+  (let [names (make (slice string) 0 (len counts))]
+    (range [k v counts]
+      (when (> v 0)
+        (set! names (append names k))
+        (set! total (+ total v))))
+    (sort/Slice names (fn ^bool [^int i ^int j]
+                        (let [a (aget counts (aget names i)) b (aget counts (aget names j))]
+                          (when (!= a b)
+                            (return (> a b)))
+                          (return (< (aget names i) (aget names j))))))
+    (let [parts (make (slice string) 0 (len names))]
+      (range [_ k names]
+        (set! parts (append parts (+ k "*" (strconv/FormatInt (aget counts k) 10)))))
+      (set! s (strings/Join parts ","))
+      (return))))
+
+(go/func staticExecs "staticExecs is program p's xExec steps by instruction (tally's form), \"\" when none.\n" ^string [^{:tag (* prog)} p]
+  (let [counts (make (map string int64))]
+    (range [_ st (.-steps p)]
+      (when (== (.-x st) xExec)
+        (aset counts (.-op st) (+ (aget counts (.-op st)) 1))))
+    (let [(values s _) (tally counts)]
+      (return s))))
+
+(go/func logExecs "logExecs logs the run's executions on pyi's loop by instruction and its frames handed to pyi's loop.\n" []
+  (.Lock execMu)
+  (let [counts (make (map string int64))]
+    (range [k c execN]
+      (aset counts k (atomic/LoadInt64 c)))
+    (.Unlock execMu)
+    (let [(values s total) (tally counts)]
+      (logLine "execs %d %s" total s))
+    (logLine "toloop %d" (atomic/LoadInt64 (addr toLoopN)))))
+
+(go/func logEnd "logEnd logs the process's count once: its executions on pyi's loop, its hand-overs, whether it saw tracing, its end.\n" []
+  (.Lock endMu)
+  (defer (.Unlock endMu))
+  (when (or ended (== logf nil))
+    (return))
+  (set! ended true)
+  (when (py/AotTracing)
+    (atomic/StoreInt32 (addr tracedSeen) 1))
+  (logExecs)
+  (logLine "traced %d" (atomic/LoadInt32 (addr tracedSeen)))
+  (logLine "end %d" (os/Getpid)))
+
+(go/func hookExit "hookExit wraps posix._exit's function in place (the same builtin object, os._exit's too) so a process ending by it
+logs its count first (queue 795c, M1: Lib/test's driver ends with os._exit(0)); once, when pyi has made the posix module.\n" [^{:tag (* py/Thread)} t]
+  (when (or exitHooked (== logf nil))
+    (return))
+  (let [(values m err) (.Get (.-Modules (.-Interp t)) (py/NewStr "posix"))]
+    (when (or (!= err nil) (== m nil))
+      (return))
+    (let [(values mod ok) (assert (* py/Module) m)]
+      (when (not ok)
+        (return))
+      (let [(values b err2) (.Get (.-Dict mod) (py/NewStr "_exit"))]
+        (when (or (!= err2 nil) (== b nil))
+          (return))
+        (let [(values bi ok2) (assert (* py/Builtin) b)]
+          (when (not ok2)
+            (return))
+          (set! exitHooked true)
+          (let [orig (.-Fn bi)]
+            (set! (.-Fn bi) (fn [^{:tag (slice py/Object)} args ^{:tag (slice (* py/Str))} kw] :results [py/Object error]
+                              (logEnd)
+                              (return (orig args kw))))))))))

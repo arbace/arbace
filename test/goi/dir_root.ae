@@ -1,0 +1,121 @@
+(ns goi.dir-root
+  "bin/goi's aot_dir_root ROOT MAIN ORIG (RPS11, REAP2; queue 762: a python3 program before, the host's interpreter at check
+  time in goi-aot-essential): a directory test's forms, copied into the forms root ROOT, made a module for arbace.build.go,
+  MAIN (its package file, relative to ROOT) the only main package. Under Go's test driver's rundir the packages' paths are
+  the driver's -D prefix's (test/a for \"./a\": the forms' :local-imports) and the main package's main, so the module is test,
+  the main package at its root and every local import (\"./a\") printed as the path it resolves to (test/a); under runindir
+  the module is the directory's name, the forms' paths already. program.edn's go line is the main package's language version
+  (runindir's go.mod's). A package's other files (assembly: :other-files) are copied from the test's directory ORIG, where the
+  converter left them; a package's files named *_test.go, which Go's test driver compiles as any other and go build leaves
+  out, are renamed *_test_.go. Prints the module. The same files, edits and output as the python3 program it replaces, line
+  for line: its regular expressions under UNIX_LINES ((?d): only \\n ends a line, as for Python's re)."
+  (:require [arbace.string :as str]
+            [arbace.java.io :as io])
+  (:import (java.io File)))
+
+(defn- walk
+  "Python's os.walk, top-down: [DIR NAMES] for DIR and every directory under it, NAMES its files' names sorted, the
+  subdirectories in name order."
+  [^File d]
+  (let [fs (sort-by #(.getName ^File %) (seq (.listFiles d)))]
+    (cons [d (vec (sort (map #(.getName ^File %) (remove #(.isDirectory ^File %) fs))))]
+          (mapcat walk (filter #(.isDirectory ^File %) fs)))))
+
+(defn- sub
+  "Python's re.sub: every match of RE in S replaced by (F MATCH) (MATCH the whole match's string when RE has no group, else
+  the vector of the whole and its groups); with N, the first N alone."
+  ([re s f] (str/replace s re f))
+  ([re s f n]
+   (let [m (re-matcher re s) sb (StringBuilder.)]
+     (loop [i 0 k 0]
+       (if (and (< k n) (.find m))
+         (do (.append sb (subs s i (.start m)))
+             (.append sb (str (f (if (zero? (.groupCount m)) (.group m) (re-groups m)))))
+             (recur (.end m) (inc k)))
+         (do (.append sb (subs s i)) (str sb)))))))
+
+(defn- group1 [re s] (let [m (re-find re s)] (when m (if (string? m) m (second m)))))
+(defn- findall [re s] (map #(if (string? %) % (second %)) (re-seq re s)))
+
+(def ^:private re-package #"(?md)^\(go/package ")
+(def ^:private re-main #"(?md)^\(go/package main\b")
+(def ^:private re-other-files #"(?md)^  :other-files \[(.*)\]$")
+(def ^:private re-files #"(?md)^  :files \[(.*)\]$")
+(def ^:private re-files-line #"(?md)^  :files \[.*\]$")
+(def ^:private re-quoted #"(?d)\"([^\"]*)\"")
+(def ^:private re-test-go #"(?d)\"([^\"/]*)_test\.go\"")
+(def ^:private re-go-file #"(?md)^(\(in-ns [^)]*\) )?\(go/file \"[^\"]*\"")
+(def ^:private re-local-imports #"(?md)^  :local-imports \{(.*)\}$")
+(def ^:private re-string #"(?d)\"((?:[^\"\\]|\\.)*)\"")
+(def ^:private re-path #"(?md)^  :path \"([^\"]*)\"")
+(def ^:private re-lang #"(?d):lang \"go([0-9.]+)\"")
+(def ^:private re-path-main #"(?md)^  :path \"main\"")
+(def ^:private re-imports #"(?d):imports \[")
+(def ^:private re-local #"(?d)\"(\./[^\"]*)\"")
+
+(defn- ren [t] (sub re-test-go t (fn [[_ n]] (str "\"" n "_test_.go\""))))
+
+(defn- imports
+  "The :imports vectors of the go/file forms of T: their local paths (\"./a\") resolved by LOCAL."
+  [t local]
+  (let [m (re-matcher re-imports t) out (StringBuilder.)]
+    (loop [i 0]
+      (if (.find m)
+        (if (< (.start m) i)
+          (recur i)
+          (let [j (loop [j (.end m) depth 1]
+                    (if (zero? depth)
+                      j
+                      (let [c (.charAt t j)]
+                        (cond
+                          (= c \") (let [j (loop [j (inc j)]
+                                             (if (= (.charAt t j) \") j (recur (+ j (if (= (.charAt t j) \\) 2 1)))))]
+                                     (recur (inc j) depth))
+                          (= c \[) (recur (inc j) (inc depth))
+                          (= c \]) (recur (inc j) (dec depth))
+                          :else (recur (inc j) depth)))))
+                seg (sub re-local (subs t (.end m) j) (fn [[_ p]] (str "\"" (get local p p) "\"")))]
+            (.append out (subs t i (.end m)))
+            (.append out seg)
+            (recur j)))
+        (do (.append out (subs t i)) (str out))))))
+
+(defn -main [root main orig]
+  (let [files (vec (for [[^File d names] (walk (io/file root)) n names :when (str/ends-with? n ".ae")]
+                     (.getPath (io/file d n))))
+        text0 (into {} (map (fn [f] [f (slurp f :encoding "UTF-8")]) files))
+        mainf (.getPath (io/file root main))
+        pkg0 (filter #(re-find re-package (text0 %)) files)
+        gone (set (filter #(and (not= % mainf) (re-find re-main (text0 %))) pkg0))
+        _ (doseq [f gone] (io/delete-file f))
+        files (remove gone files)
+        pkgs (remove gone pkg0)
+        pkg? (set pkgs)]
+    (doseq [f pkgs :let [t (text0 f) others (some->> (group1 re-other-files t) (findall re-quoted))] :when others]
+      (let [gofiles (findall re-quoted (group1 re-files t))
+            want (concat others gofiles)
+            src (some (fn [[^File d names]] (when (every? (set names) want) d)) (walk (io/file orig)))]
+        (when-not src
+          (binding [*out* *err*] (println (str "no directory of " orig " holds " (str/join " " want))))
+          (System/exit 1))
+        (doseq [x others]
+          (io/copy (io/file src x) (io/file (subs f 0 (- (count f) 3)) x)))))
+    (let [text (into {} (map (fn [f] [f (if (pkg? f)
+                                          (sub re-files-line (text0 f) ren)
+                                          (sub re-go-file (text0 f) (fn [[m]] (ren m))))])
+                             files))
+          local (reduce (fn [l t]
+                          (if-let [kvs (group1 re-local-imports t)]
+                            (let [kv (vec (findall re-string kvs))]
+                              (into l (map vector (take-nth 2 kv) (take-nth 2 (rest kv)))))
+                            l))
+                        {} (map text0 pkgs))
+          mt (text mainf)
+          mpath (group1 re-path mt)
+          lang (group1 re-lang mt)
+          module (if (= mpath "main") "test" mpath)
+          text (if (= mpath "main") (assoc text mainf (sub re-path-main mt (constantly "  :path \"test\"") 1)) text)]
+      (doseq [f files :let [t (text f) t2 (if (pkg? f) t (imports t local))]]
+        (when (not= t2 (slurp f :encoding "UTF-8")) (spit f t2 :encoding "UTF-8")))
+      (spit (io/file root "program.edn") (str "{:module \"" module "\"" (when lang (str " :go \"" lang "\"")) "}\n") :encoding "UTF-8")
+      (println module))))

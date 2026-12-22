@@ -1,8 +1,9 @@
 # What stayed in arbace-2026
 
 The fresh repository began on 2026-12-14 as the tree of arbace-2026's tag `arbace-2026-final` (commit `f24b1345a3526401bb435204737429e77f9d41b3`, tree
-`955ca43229fb95baf7f20da1b4c025ac796c6215`; https://github.com/arbace/arbace-2026), with no history, then trimmed in its second commit (doc/JOURNAL.md, the
-cut's entry; doc/GREAT-GREAT-SURVEY.md §4, §5; GGS13-GGS16 (a)). This index lists the documents the trim left in arbace-2026, each
+`955ca43229fb95baf7f20da1b4c025ac796c6215`; https://github.com/arbace/arbace-2026), with no history, then trimmed in its second commit (the cut's entry in
+doc/JOURNAL.md at the tag `arbace-reaps-18-crops-v1`; doc/GREAT-GREAT-SURVEY.md §4, §5; GGS13-GGS16 (a)). This index lists the
+documents the trim left in arbace-2026, each
 readable at the final tag. A path that a kept document, record or comment cites and this tree lacks is one of these, or one of the
 box's files (below); a commit SHA cited in a kept document is an arbace-2026 commit (`bin/arbace-2026 show SHA:PATH`).
 

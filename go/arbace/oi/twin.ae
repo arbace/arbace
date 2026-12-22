@@ -1,0 +1,100 @@
+;; the core's evaluator over oi's machine (doc/core/SPEC.md §23.7, CR11-4 (a)): the small surface go/arbace/coreocaml uses. The
+;; evaluator builds oi's own nodes (Node, over oi's Frame, Code and Closure) from a unit of the core; a program's unit is compiled
+;; by it when TwinCompile takes it (Compile asks it first), else by oi's compiler from its Lambda.
+(in-ns 'go.arbace.oi) (go/file "twin.go" :imports [
+    [strings "strings"]])
+
+(go/var "TwinCompile, when set, is asked first by Compile for a unit's code: ok false leaves the unit to oi's compiler (the core's
+evaluator over oi's machine, go/arbace/coreocaml, sets it in a driver that links it).
+"
+  [^{:tag (func [(* Program) (* CompUnit)] [(* Code) bool error])} TwinCompile])
+
+(go/type ^:alias BtSlot "BtSlot is a debugging event's slot as a backtrace reads it (exn.go's btSlot).\n" btSlot)
+
+(go/func TailCall "TailCall is a call in tail position (an application node's): f and args in the frame's registers, the mark the caller's
+loop (Apply's) makes the call from.
+" ^Value [^{:tag (* Frame)} fr ^Value f ^{:tag (slice Value)} args]
+  (set! (values (.-tcF fr) (.-tcA fr)) (values f args))
+  tailMark)
+
+(go/func TailArgs "TailArgs is the slice a tail call's n arguments go in: the frame's own buffer when they fit (the callee may take the
+frame over, as oi's application node does).
+" ^{:tag (slice Value)} [^{:tag (* Frame)} fr ^int n]
+  (when (<= n (len (.-tbuf fr)))
+    (return (subslice (.-tbuf fr) _ n)))
+  (make (slice Value) n))
+
+(go/func IsTail "IsTail tells whether v is the tail call's mark.\n" ^bool [^Value v] (== v tailMark))
+
+(go/method CallExact "CallExact is the application node's call of f to the arguments a (a slice the caller does not use again).\n" ^Value [^{:tag (* Thread)} th ^Value f ^{:tag (slice Value)} a]
+  (.call th f a))
+
+(go/method Tick "Tick counts a loop's turn (the thread's poll point).\n" [^{:tag (* Thread)} th] (.tick th))
+
+(go/method BtPush "BtPush enters a call's or a primitive's slot (OC217 (a)).\n" [^{:tag (* Thread)} th ^{:tag (* BtSlot)} sl] (.btPush th sl))
+
+(go/method BtPop "BtPop leaves the slot entered last.\n" [^{:tag (* Thread)} th] (.btPop th))
+
+(go/func RunTry "RunTry runs b as a trywith's body: an OCaml exception it raises is ex (the thread's depth and the backtrace's slots
+restored as oi's trywith restores them).
+" [^Node b ^{:tag (* Frame)} fr] :results [Value (* Exn)]
+  (runTry b fr))
+
+(go/func Constant "Constant is a structured constant of Lambda (doc/ocaml/SPEC.md §11.2's), as oi's compiler makes it.\n" ^Value [^any f]
+  (.constant (addr (lit Compiler)) f))
+
+(go/func BytesOf "BytesOf is a dump's string or byte vector's bytes.\n" ^{:tag (slice byte)} [^any f] (bytesOf f))
+
+(go/func GlobalName "GlobalName is a global's identifier without its marks.\n" ^string [^string s] (globalName s))
+
+(go/method GlobalGet "GlobalGet is the node reading the global gname (a predefined exception's block, else the unit's module block).\n" ^Node [^{:tag (* Program)} p ^string gname]
+  (when [(values b ok) (aget Predefs gname)] ok
+    (return (fn ^Value [(* Frame)] b)))
+  (let [g (.global p gname)]
+    (fn ^Value [(* Frame)]
+      (when (not (.-set g))
+        (Internalf "global %s used before its unit was initialised" gname))
+      (.-V g))))
+
+(go/method GlobalSet "GlobalSet is the function setting the global gname (a unit's module block, as its setglobal does).\n" ^{:tag (func [Value])} [^{:tag (* Program)} p ^string gname]
+  (let [g (.global p gname)]
+    (fn [^Value v]
+      (set! (.-V g) v)
+      (set! (.-set g) true))))
+
+(go/method PrimOp "PrimOp is oi's implementation of the primitive name of nargs arguments, as unit's compiler takes it.\n" ^Op [^{:tag (* Program)} p ^string unit ^string name ^int nargs]
+  (.primOp (addr (lit Compiler :P p :Unit unit :Missing (.-Missing p))) name nargs))
+
+(go/func FastPrim "FastPrim is oi's node of a frequent primitive over its argument nodes (evaluated right to left), nil when it has none.\n" ^Node [^string name ^{:tag (slice Node)} args]
+  (when (or (strings/HasPrefix name "setglobal ") (strings/HasPrefix name "global "))
+    (return nil))
+  (fastPrim name args))
+
+(go/func EventSlot "EventSlot is the slot of a debugging event's information (the native typer's [KIND DEF FILE L1 C1 EOFF L2 C2]), nil
+without one; raise marks it a raise's (the event at a RAISE), prim a primitive's.
+" ^{:tag (* BtSlot)} [^any info ^bool raise ^bool prim]
+  (let [sl (btSlotOf (lit (slice any) nil info))]
+    (when (!= sl nil)
+      (when raise
+        (set! (.-raise sl) true))
+      (when prim
+        (set! (.-prim sl) true)))
+    sl))
+
+(go/func BtUnknown "BtUnknown is the slot of a pc without an event: a raise's (a compiler-inserted raise) or a call's.\n" ^{:tag (* BtSlot)} [^bool raise]
+  (newBtSlot nil)
+  (when raise
+    (return btUnknownRaise))
+  btUnknownPrim)
+
+(go/func EffectFn "EffectFn is the native closure oi's compiler applies for an effects' primitive (runstack, resume, reperform: applyFn,
+so that a handler's resume in tail position is a tail call), nil for any other name (queue 794, CR11-O24 (a)).
+" ^Value [^string name]
+  (switch name
+    (case ["runstack"]
+      (return runstackFn))
+    (case ["resume"]
+      (return resumeFn))
+    (case ["reperform"]
+      (return reperformFn)))
+  nil)
