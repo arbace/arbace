@@ -2268,6 +2268,13 @@ doc comments: no comment becomes a doc string. `:full` keeps them as data (§10.
 | `^:c/kr`, `^:c/implicit-int`, `^:c/grouped`, `c/group` | the declaration's shape |
 | positions, comments, spellings (`:full`) | the text |
 
+**The classifications of a wide operand** (c-byval-1222; test/c/judge/long-double-class-run.c, 117 rows of gcc 15.2's values and flags):
+`__builtin_isunordered`, `__builtin_isnormal`, `__builtin_isinf_sign` and `__builtin_fpclassify` of a `long double`, `_Float128` or decimal
+operand compare it in its own format, ordered comparisons only once it compares equal to itself, so nothing is raised for a quiet NaN,
+an overflow or an inexact value. ci's natives read a `double`: isunordered raised the conversion's exceptions, and the other three, whose
+argument was not converted, answered as for 0 (`fpclassify (1.0L / 3)` FP_ZERO). fpclassify evaluates only the class it answers. x87's
+denormal-operand flag (0x02, not in FE_ALL_EXCEPT) is not modelled.
+
 ### 11.2 Derived by a consumer (the checker, `arbace.c.check`, C4)
 
 gcc's pedwarns, errors under `-pedantic-errors`, are the checker's `:pedantic :errors` mode: the dg judge's reads
@@ -2489,6 +2496,17 @@ The SysV x86-64 psABI's, which gcc follows (cc's `abi.go` holds the same tables 
   `test/c/run/ms-struct.c`.
 - Padding bytes' values: zero in static storage; otherwise unspecified (6.2.6.1), and a struct
   assignment copies them (as gcc's `-O0` code does with `rep movs` or moves of the whole object).
+
+**An object aligned above 16** (c-byval-1222, 2026-12-22; test/c/judge/byval-align-run.c, gcc 15.2's answers at eight offsets of the
+stack). A frame of ci is 16-aligned, so such an object takes its alignment less 16 bytes more and its address is rounded up at each
+use (`frame-loc!`, `:align-up`). A parameter's bytes are stored by the call at an offset of the callee's frame, which cannot be rounded:
+an over-aligned one lands in a place of its own and is copied to the object at entry (`param-spec`, `:param-moves`; until then it was
+stored at the offset not rounded and read at the address rounded, so every member read 0 or the frame's bytes). It holds for structures,
+unions, 32- and 64-byte vectors, and scalars of a type with an `aligned` attribute whose address is taken; K&R, variadic and nested
+functions' too. A compound literal, a VLA and `__builtin_alloca_with_align`'s block have their alignment as well (they were 16-aligned).
+An aggregate above 16 bytes stands 8-aligned as a parameter, whatever its type (SysV's stack slot). Not aligned above 16, and seen only
+by an address: the temporary of a call's result (`&f ().a[0]`) and va_arg's storage. C++: a class the IR passes `byval` with an
+alignment above 8 is copied at entry to an object of that alignment (`arbace.cpp.lower`), its C type being a structure of bytes.
 
 ### 12.4 Values crossing into Arbace
 

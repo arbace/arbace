@@ -38,6 +38,7 @@
 #                fails, CR11-P-D6); the record's :fallbacks by row and class (M3), a block with it twice failing, the check
 #                against the run's own slice printing a rise, a new class or a row no longer counted (L3); own-off's control
 #                comparing the whole stderr and requiring each own operation, the probe failing a run with no log (L2)
+#   hs-aot-fn    (H42's fix round, O2) haskell-run's hs_aot_fn: hsi aot's keys unquoted from Go's %q (\\ and \")
 # RUN_JUDGING_LIB names another directory to source the four files from (the queue's demonstration: the files as before 743,
 # where every case must fail). Usage: test/core/kernel/run-judging-test.bash
 set -uo pipefail
@@ -83,14 +84,14 @@ case_fallbacks() {
   local d=$T/fallbacks got out
   mkdir -p "$d"
   declare -F py_fallbacks > /dev/null || { bad "fallbacks: no py_fallbacks (bin/lib/core/python-run)"; return; }
-  printf 'start 1\ncore <module> aaaa\nexec <module> aaaa match-class*2,format*1\nstart 2\nexecs 7 match-class*5,format*2\ntoloop 0\ntraced 0\nend 2\nexecs 3 match-class*1,with-enter*2\ntoloop 4\ntraced 1\nend 1\n' > "$d/two.log"
+  printf 'start 1\ncore <module> aaaa\nexec <module> aaaa match-class*2,format*1\nstart 2\nexecs 7 match-class*5,format*2\ntoloop 0\ntframes 0\ntraced 0\nend 2\nexecs 3 match-class*1,with-enter*2\ntoloop 4\ntframes 3\ntraced 1\nend 1\n' > "$d/two.log"
   printf 'start 1\ncore <module> aaaa\nstats native 1 loop 2\n' > "$d/lost.log"
   printf 'core <module> aaaa\n' > "$d/none.log"
   printf 'start 1\nexecs x match-class*1\ntoloop 0\ntraced 0\nend 1\n' > "$d/garbled.log"
   printf 'start 1\nexecs 3 match-class*1\ntoloop 0\ntraced 0\nend 1\n' > "$d/short.log"
   printf 'start 1\nexecs 0 \ntoloop 0\ntraced 1\nend 1\n' > "$d/traced.log"
-  got=$(py_fallbacks "$d" two); [ "$got" = "$(printf '14\tmatch-class*6,trace*4,format*2,with-enter*2')" ] \
-    && ok "fallbacks: two processes' execs and hand-overs summed, by operation, the most first" || bad "fallbacks: two gave '$got'"
+  got=$(py_fallbacks "$d" two); [ "$got" = "$(printf '17\ttrace*7,match-class*6,format*2,with-enter*2')" ] \
+    && ok "fallbacks: two processes' execs, hand-overs and traced frames summed, by operation, the most first" || bad "fallbacks: two gave '$got'"
   got=$(py_fallbacks "$d" none); [ "$(cut -f1 <<< "$got")" = - ] \
     && ok "fallbacks: a log with no start line is -, not 0" || bad "fallbacks: none gave '$got'"
   got=$(py_fallbacks "$d" lost); [ "$(cut -f1 <<< "$got")" = uncounted ] \
@@ -102,8 +103,8 @@ case_fallbacks() {
     && ok "fallbacks (H2): a process that saw a tracing tool set has a trace class, with no hand-over too" || bad "fallbacks: traced gave '$got'"
   # the class list (CR11-P-D6): an operation outside it, or an uncounted run, fails
   declare -F py_fallback_check > /dev/null || { bad "fallbacks: no py_fallback_check"; return; }
-  printf 'p/a\tx\t\t\t\t\t\t0\t0\t0\t0\t\t0\t0\tok\t3\tmatch-class*2,trace*1\n' > "$d/runs-ok.tsv"
-  printf 'p/a\tx\t\t\t\t\t\t0\t0\t0\t0\t\t0\t0\tok\t3\tmatch-class*2,new-op*1\np/b\t0\t\t\t\t\t\t0\t0\t0\t0\t\t0\t0\tok\tuncounted\t\n' > "$d/runs-bad.tsv"
+  printf 'p/a\tx\t\t\t\t\t\t0\t0\t0\t0\t\t0\t0\tok\t1\ttrace*1\n' > "$d/runs-ok.tsv"
+  printf 'p/a\tx\t\t\t\t\t\t0\t0\t0\t0\t\t0\t0\tok\t3\ttrace*2,new-op*1\np/b\t0\t\t\t\t\t\t0\t0\t0\t0\t\t0\t0\tok\tuncounted\t\n' > "$d/runs-bad.tsv"
   if py_fallback_check "$d/runs-ok.tsv" 16 17 > /dev/null && out=$(py_fallback_check "$d/runs-bad.tsv" 16 17); then bad "fallbacks: the class check passed new-op and an uncounted run"
   elif grep -q 'p/a: the fallback new-op is in no class' <<< "$out" && grep -q 'p/b: its fallbacks to pyi not counted' <<< "$out"; then
     ok "fallbacks (CR11-P-D6, M2): an operation outside python-fallback-classes.txt and an uncounted run fail; listed ones pass"
@@ -342,6 +343,22 @@ case_hs_cix() {
   [ "$got" = "cix 1 $(wc -c < "$d/n.core")" ] && ok "hs-cix: a unit without a final newline indexed at its size ($got) (L3)" || bad "hs-cix: no final newline: header [$got], the unit $(wc -c < "$d/n.core") bytes"
 }
 
+# hs-aot-fn (H42's fix round, O2): hsi aot's registrations made the index's fn lines with each key unquoted from Go's %q as hsi's
+# aotKey spells it: a `\\` operator's key with two backslashes (the sed before it wrote four, never looked up), \" a quote, UTF-8
+# kept, a key with another escape left out
+case_hs_aot_fn() {
+  local d=$T/aot-fn got
+  mkdir -p "$d"
+  declare -F hs_aot_fn > /dev/null || { bad "hs-aot-fn: no hs_aot_fn in $lib/haskell-run"; return; }
+  { printf '%s\n' 'func init() { hs.AOTRegister("ghc-internal:GHC.Internal.Data.OldList ghc-internal:GHC.Internal.Data.OldList/\\\\", 0x25f65dd882a3d92a, aot_a) }'
+    printf '%s\n' 'func init() { hs.AOTRegister("m:A a\"b", 0x1, aot_b) }' 'func init() { hs.AOTRegister("m:A tab\tx", 0x2, aot_c) }'
+    printf '%s\n' 'func init() { hs.AOTRegister("m:A λ", 0x3, aot_d) }' '// a line of its comment'; } > "$d/in.go"
+  printf 'fn\t%s\t%s\n' 'ghc-internal:GHC.Internal.Data.OldList ghc-internal:GHC.Internal.Data.OldList/\\' 0x25f65dd882a3d92a 'm:A a"b' 0x1 'm:A λ' 0x3 > "$d/want"
+  hs_aot_fn < "$d/in.go" > "$d/got" 2> "$d/err"
+  if cmp -s "$d/got" "$d/want" && grep -q 'left out: m:A tab\\tx$' "$d/err"; then ok "hs-aot-fn: a key unquoted as hsi spells it (\\\\ one backslash, \\\" a quote), another escape left out by name"
+  else bad "hs-aot-fn: [$(tr '\t\n' ' |' < "$d/got")] where [$(tr '\t\n' ' |' < "$d/want")], stderr [$(head -c 160 "$d/err")]"; fi
+}
+
 # hs-judge (queue 796c, L6): CR11-H27 end to end, hs_judge on a fake hscore whose two sides print alike and whose core side left a
 # closure to hsi's interpreter: the row is refused fallback:CLASS, never equal
 case_hs_judge() {
@@ -415,7 +432,7 @@ case_run_record() {
 }
 
 load python-run && { case_py_logs; case_lib_test; }
-load haskell-run && { case_hs_cover; case_hs_summary; case_hs_fallbacks; case_hs_judge; case_hs_lkey; case_hs_libidx; case_hs_cix; }
+load haskell-run && { case_hs_cover; case_hs_summary; case_hs_fallbacks; case_hs_judge; case_hs_lkey; case_hs_libidx; case_hs_cix; case_hs_aot_fn; }
 if [ -f "$lib/run-record" ]; then load run-record; fi
 case_run_record
 # ocaml-fallbacks (queue 794): no fallback to oi silent

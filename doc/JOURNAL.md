@@ -685,3 +685,73 @@ or more to __int128 (low); on main before this, a struct aligned above 16 and pa
 cr12-exe2-1222. The merge with main: bin/core-kernel's verbs; core-kernel-help-test ok; passes-sample's first 39 rows ok, then my
 time limit. CR12-P55, P57 to P73, P75 and P76 are built as recommended, not ruled. Owed: the list in reports/cr12-merge-1222.md (native-sample
 whole on both hosts, llvm-native, the corpora, go-build with c2j and j2g's run, ci-run's records).
+
+## 2026-12-22 11:55 UTC: hs-index-h42-1222 lands
+
+hs-index-h42-1222 (e52fb4a73; doc/core/SPEC.md §27.22, §27.23): the index of Haskell's closures that the core's evaluator registers at start is read
+in one pass (corehs's parseIndex) where two splits and fmt.Sscanf read it: 13 to 15 ms from 47 to 60, the same 44,960 keys; the old parser
+stays as the reference (`CORE_HASKELL_REGISTER=sscanf`). The reader is stricter: hex digits followed by other text are refused. The
+non-author review (item 497) found the parsers alike on every line the writers can make, and two faults of main's, fixed here:
+`haskell --run` never set the hash that says when a program's C is built (from the merge dbc67951f), so programs with C were refused on both
+sides; and the `\\\\` operators' keys were copied in Go's quoted spelling, which no lookup asks for. haskell-run-sample on the Mac: 11
+programs equal, 0 fallbacks, 26 controls, 0 failed. CR11-H43 (a) is built as recommended, not ruled. Owed: haskell-run-sample once here at
+the final head.
+
+## 2026-12-22 11:57 UTC: py-own-1222 lands, with the octal literals of item 473
+
+py-own-1222 (1b7cc0947; doc/core/SPEC.md §31.8): 32 Python instructions pyi did not export run on the core's evaluator by its own steps, so the
+essential programs no longer fall back for them (CR11-P-D2 (b) with CR11-P-D7 (a), ruled 2026-12-18; CR11-P-D9 built as recommended, not
+ruled). The non-author review (item 491): two low findings and two questions, which follow on py-own-f-1222. Item 473: ten files of
+pyi's runtime spelled Go's octal literals 0777 where repr/go now reads 8r777; rewritten by the runtime check's own print and read, and
+compared: 42 lines changed, only in that spelling. `bin/pyi runtime print` of the merged tree passed; `bin/pyi runtime read`, the way back,
+did not finish in 40 minutes on stage 0 (pyi's changed runtime is interpreted there) and is owed at the gate's build, with the records of
+§31.8's last paragraph.
+
+## 2026-12-22 12:00 UTC: mc-ocaml-1222 lands: Scheme and OCaml compiled through the core
+
+mc-ocaml-1222 (04fbae573, with mc-scheme-1222; doc/core/SPEC.md §32): the core's managed and control dialects compiled ahead of time to Go
+(arbace.kernel.managedc, its targets managedc.scheme and managedc.ocaml; `bin/core-kernel managed-compile`), where only the evaluator ran
+them. Off by default: a program is compiled when asked. Two non-author reviews: the first's F1 to F5 and the second's (item 485: a slot
+entered before the first of its operands and left by a break, a key that did not cover what the lowering loads, attributes the
+evaluator let pass) are fixed. At the branch: Scheme's 5 fixtures and 13 mutants, OCaml's 4 programs and 8 mutants, ocaml-run-sample's 3
+programs and 14 controls. At the merge: `bound-sample duo` (the program of Scheme and OCaml together), every case held and every control
+refused; the compile check of 45 sources, 0 failed; run-judging-test ok. The key of ocaml's library, written twice on two branches, is one now,
+with this branch's check that a lowering loaded nothing outside it (CR11-O-D-key). MC-10 to MC-14 are built as recommended, not ruled.
+Owed: `scheme --corpus check --run` and `--compiled`, `ocaml --run` (the evaluator now refuses attributes it has no rule for), the gate's
+build. mc-python-1222 and mc-haskell-1222 build on it.
+
+## 2026-12-22 12:29 UTC: mlir-core-1222 lands
+
+mlir-core-1222 (1f3c0465c; doc/core/SPEC.md §35): MLIR's standard dialects (arith, math, index, scf, cf, func, memref, vector, tensor, linalg, affine,
+complex, bufferization, and the llvm dialect's part) lowered to the core's flat dialect (arbace.kernel.mlirflat, `bin/core-kernel mlir-flat`):
+782 of the 1,240 runs, the others refused by name. The non-author review (reports/review-mlir-core-1222.md) found no recorded verdict wrong and four
+faults on inputs the corpora lack: arith's rounding mode dropped, linalg's casts taken as signed or as none, math.clampf of a NaN (in
+mliri too), refused runs lost from the judge's count. All fixed, and their general cause with them: arbace/kernel/mlirflat/attrs.ae says
+for every attribute of the 345 lowered operations whether it is read, dropped (for a named reason) or refused, a check holds the table to
+the pinned .td files, and an attribute no code read is a refusal. The branch's sample: 38 of 38 as recorded or refused as listed, 11 of 11
+controls (the last run apart, after a time limit). MLF-1 to MLF-6 are built as recommended, not ruled. Owed: the sample once whole; mliri's
+eval and AOT records after clampf's change. sparse_tensor and scalable vectors follow on mlir-core2-1222.
+
+## 2026-12-22 12:49 UTC: c-byval-1222 lands
+
+c-byval-1222 (406938029; doc/c/SPEC.md): three faults the review of cr12-merge-1222 found in C's builder, by gcc 15.2's answers at its pin. (1) A
+structure, union or vector aligned above 16 passed by value was stored at the frame's offset and read at the rounded address (every member 0):
+such a parameter now lands in a place of its own and is copied at entry; compound literals, VLAs and __builtin_alloca_with_align, right in
+value, are aligned too; C++'s by-value classes aligned above 8 (arbace/cpp/lower.ae). (2) __builtin_isunordered of wide operands compares in
+their own format; beside it, isnormal, isinf_sign and fpclassify of any long double, _Float128 or decimal had answered as for 0. (3) (__int128)x
+from 2^128 on raises FE_INEXACT. The change was read whole by the main session, not its author; 11 of 11 mutants caught, 36 torture programs.
+With it, a fault on main cured: fae897110 had moved x87-nan-tie.c into test/c/run/ without the corpus's count, so `bin/ci check` refused ci-run.
+The count is 70, the case is in both records and in REAP's list; it and twelve neighbours pass, five of them compiled too. C's cells: one pass more
+each. Owed: judge-test, check and check --aot whole; native-sample; codegen-gen; lower-corpus samples. Left: call results' temporaries and
+va_arg's storage aligned at 16 at most (values right).
+
+## 2026-12-22 12:53 UTC: mc-python-1222 lands
+
+mc-python-1222 (4fe13414e; doc/core/SPEC.md §32.20 to §32.23): Python as the managed dialect's third compiled crop, after Scheme and OCaml. A
+program's own module becomes a Go package of pyi's native functions, run by pyi's machine (`bin/core-kernel managed-compile python`): an error is
+a jump, a tried handler a block, a yield a split over pyi's own frame. 21 of 21 essential programs with CPython's recorded output, 277 of 278
+code objects counted at their first run, 0 fallbacks; 429 ms against 427 for pyi's own AOT and 697 for the evaluator (least of five, a loaded
+host). The non-author review found no wrong value and two MEDIUM (two instructions that left the frame's line stale, in pyi's own AOT too;
+fallbacks not counted), fixed with a mutant each; ten mutants in all, all found. Known and stated: a line event lost when a trace starts inside
+an operator (§32.20). MC-15 to MC-18 are built as recommended, not ruled. Owed: pyi's AOT's records (arbace/python/aot.ae changed); the sample and
+the essential list once at the final head. Haskell follows on mc-haskell-1222.
