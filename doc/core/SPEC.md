@@ -13291,6 +13291,11 @@ refusals as `bin/core-kernel`'s lowering reports them):
   protocol dispatch misses c2j's implementations (arbace.reflect's 107 probes).
 - (c) Each check in a fresh process, the lowering in another: the classes are still the runtime's anew in the check.
 - *Recommended: (a)*, until deftype and reify lower (CR9-9), when the unit defines its classes itself.
+- *Amended (clj-class-1222, 2026-12-22; main's word, built as recommended, not a user ruling):* CR9-49 was a recommendation,
+  not a ruling, and its (a) was set only until deftype and reify lower. They do now (§24.28): the refusal before analysis is
+  gone and a class-defining form is analysed after the others in both modes; `gen-interface`'s compiled interface stays. The
+  fault CR9-49 was written for, a protocol dispatch through c2j's code missing c2j's implementation (arbace.reflect's 107
+  probes), is §24.28's control on arbace.core.reducers' CollFold.
 
 **DECISION CR9-50: a namespace whose fns act outside the process.**
 - (a) **Not on the grid:** brought on with probes of their own only (no grid for those targets): commands of the check's own
@@ -22694,7 +22699,8 @@ With the facts two operations also exist, a region a method:
 
 Neither is in the core's tables (`test/core/managed.edn`): `arbace.kernel.control` refuses a unit holding one by name, "no operation
 of the core's tables". Without the facts the lowering refuses `new-instance` as before, so no evaluator meets them (CLJE-2). A
-form that defines a class is analyzed after all the others, since its analysis makes the class anew.
+form that defines a class is analyzed after all the others, since its analysis makes the class anew. (Since clj-class-1222, §24.28: both are in the core's tables, the obj and unit dialects raised, CLJE-2 (b); the lowering
+gives them without the facts too, and corejrt.ae makes the classes.)
 
 ### 33.3 The judge (`arbace.kernel.cljemit-check`)
 

@@ -482,16 +482,16 @@
     ;; the lowering before queue 733 lowered a loop's inits in its outer scope: loop-inits' (inc a) read as the outer a's
     ["loop-init-outer" "loop-inits' b init reads the outer a, not the loop's: a loop's inits in the outer scope (its texts found by the form's shape)"
      loop-inits-outer nil]]
-   ;; CR9-9 (a) (clj-class-1222, SPEC §24.26): the unit's classes made wrongly
+   ;; CR9-9 (a) (clj-class-1222, SPEC §24.28): the unit's classes made wrongly
    "cr9.classes"
    [["record-fields-swapped" "Pt's fields x and y swapped in its unit.class: the constructor's and the readers' order"
      "[\"x\" \"Ljava/lang/Object;\" \"final\"] [\"y\" \"J\" \"final\"]" "[\"y\" \"Ljava/lang/Object;\" \"final\"] [\"x\" \"J\" \"final\"]"]
     ["mutable-made-final" "Counter's mutable n made final: its field public to reflection"
      "[\"n\" \"Ljava/lang/Object;\" \"mutable\"]" "[\"n\" \"Ljava/lang/Object;\" \"final\"]"]
     ["reify-count-as-size" "counted-of's reify's count method named size: Counted's count unimplemented"
-     "[\"count\" \"()I\"" "[\"size\" \"()I\""]
+     "[\"count\" \"()I\" 56]" "[\"size\" \"()I\" 56]"]
     ["basis-swapped" "Pt's basis [x y] made [y x]: create takes the map's values in the wrong order"
-     ":basis \"[x ^{:tag long} y]\"" ":basis \"[^{:tag long} y x]\""]]
+     ":basis \"[x ^long y]\"" ":basis \"[^long y x]\""]]
    "cr9.unchecked"
    [["inc-wrap-as-trap" "inc-wrapped's inc (the first wrapping one) made a trapping one" ":attrs {:op \"inc\" :overflow \"wrap\" :ty \"i64\"}" ":attrs {:op \"inc\" :overflow \"trap\" :ty \"i64\"}"]
     ["int-unchecked-as-checked" "int-wrapped's uncheckedIntCast made intCast" ":member \"arbace.lang.RT/uncheckedIntCast\"" ":member \"arbace.lang.RT/intCast\""]
@@ -730,6 +730,41 @@
             :when (seq outside)]
       (.bindRoot pv (update p :impls (fn [im] (reduce (fn [m [c ms]] (assoc m c ms)) (or im {}) outside))))
       (arbace.core/-reset-methods (.getRawRoot pv)))))
+
+(defn- add-unit-class-impls!
+  "The runtime's protocols given the implementations a side's run added for the classes it made (a deftype's, a defrecord's:
+  CR9-9 (a), SPEC §24.28), a class no implementation of the runtime's protocol names: the run's own changes to the runtime are
+  put back after it (capture!), and the protocol's fns the side's code calls are the runtime's (a declared name's var, CR9-60),
+  whose dispatch then finds the side's classes' methods; the other side's classes keep theirs. vals: NAME to value, the
+  side's globals and effects."
+  [vals]
+  (doseq [[nm p] vals
+          :when (and (protocol? p) (not (.contains ^String nm "@")))
+          :let [rv (try (find-var (symbol nm)) (catch Throwable _ nil)) rp (when rv (root-of rv))]
+          :when (and (protocol? rp) (not (identical? p rp)))
+          :let [extra (filter (fn [[c _]] (and (class? c) (not (contains? (:impls rp) c)))) (:impls p))]
+          :when (seq extra)]
+    ;; the protocol's fns built over the implementations with the side's, its var's root kept (the reference's value)
+    (arbace.core/-reset-methods (update rp :impls (fn [im] (into (or im {}) extra))))))
+
+(defn- latest-impls!
+  "Each protocol a global of names (the runtime's var) holds, without the implementations of a class whose name a later class
+  has (the class its namespace's load made again: the sample's reference loaded again, CR9-9 (a)), as a namespace loaded once
+  has it."
+  [names]
+  (doseq [nm names
+          :let [rv (try (find-var (symbol nm)) (catch Throwable _ nil)) rp (when rv (root-of rv))]
+          :when (protocol? rp)
+          :let [latest (fn [^Class c] (try (identical? c (Class/forName (.getName c))) (catch Throwable _ true)))
+                stale (filter (fn [[c _]] (and (class? c) (not (latest c)))) (:impls rp))]
+          :when (seq stale)]
+    (.bindRoot ^arbace.lang.Var rv (update rp :impls (fn [im] (apply dissoc im (map first stale)))))
+    (arbace.core/-reset-methods (.getRawRoot ^arbace.lang.Var rv))))
+
+(defn- unit-classes?
+  "Whether unit text t defines a class (unit.class, obj.object: CR9-9 (a))."
+  [^String t]
+  (or (.contains t " unit.class [") (.contains t " obj.object [")))
 
 (defn- run-side
   "A unit loaded by load (its text to {:forms [THUNK ...] :globals {NAME VAR}}) and run with *ns* its namespace, as the load
@@ -1235,8 +1270,35 @@
       ;; explain-printer on the explain-data c2j's explain-data makes (explain-out prints with *explain-out*, the runtime's)
       (for [k ks x xs :let [ed (arbace.spec.alpha/explain-data k x)] :when ed] [(str n "explain-printer") [ed]]))))
 
+(defn- reducers-probes
+  "arbace.core.reducers' CollFold over c2j's own objects (CR9-9 (a)'s control for CR9-49's fault, SPEC §24.28): a Cat made by
+  c2j's cat, folded by each side's fold with a combining fn that tells Cat's own coll-fold (split, then combined) from the
+  extension to Object's (one reduce); the deftype Cat is defined again by the unit, and the dispatch through c2j's code (the
+  reference's probes) and through the core's must still find c2j's Cat's implementation."
+  []
+  (let [cat @(find-var 'arbace.core.reducers/cat)
+        comb (fn ([] [:z]) ([a b] [:c a b]))
+        c2j-cat (cat (cat [1 2] [3]) [4 5 6])
+        r "arbace.core.reducers/"
+        ;; a Cat of the side's own cat (the core's class on the core's side): c2j's protocol fns (coll-fold, coll-reduce, the
+        ;; runtime's vars) dispatch on it through the interface the core's Cat implements, c2j's compiled one
+        side-cat (fresh "the side's Cat" #(let [c (get *side-vals* (str r "cat"))] (c (c [1 2] [3]) [4 5 6])))]
+    [[(str r "fold") [1 comb conj side-cat]]
+     [(str r "fold") [comb conj side-cat]]
+     [(str r "reduce") [+ side-cat]]
+     [(str r "reduce") [conj [:i] side-cat]]
+     [(str r "foldcat") [side-cat]]
+     [(str r "fold") [1 comb conj c2j-cat]]
+     [(str r "fold") [comb conj c2j-cat]]
+     [(str r "fold") [1 comb conj (cat [1] [2])]]
+     [(str r "fold") [1 comb conj [1 2 3 4]]]
+     [(str r "foldcat") [c2j-cat]]
+     [(str r "cat") [[1 2] [3]]]
+     [(str r "cat") [c2j-cat [7]]]]))
+
 (defn- extra-probes [ns-sym]
   (case (str ns-sym)
+    "arbace.core.reducers" (reducers-probes)
     "arbace.spec.alpha" (spec-probes)
     ("arbace.main" "arbace.core.server" "arbace.java.process" "arbace.java.javadoc") (outside-probes ns-sym)
     "arbace.pprint" (pprint-probes)
@@ -1377,6 +1439,16 @@
         tload (when-not twin-classes tload)
         twin-run (when-not twin-classes twin-run)
         _ (when (string? twin-run) (refuse "the twin's unit: " twin-run))
+        ;; the unit's classes (CR9-9 (a), SPEC §24.28): a sample's reference loaded again, its classes then the latest of
+        ;; their names (the lowering's analysis and the core's load made classes of the same names, and the closure compiler's
+        ;; code names its own class when it runs: a record's equals casts to it by name), its interfaces kept (the ones the
+        ;; core's classes implement); the runtime's protocols given the core's (and the twin's) classes' methods
+        _ (when (unit-classes? t)
+            (when (sample-ns? ns-sym)
+              (binding [*ns* (the-ns ns-sym)] (#'cl/keep-compiled-interfaces #(require ns-sym :reload)))
+              (latest-impls! names))
+            (doseq [r [core-run twin-run] :when (map? r)]
+              (add-unit-class-impls! (merge (:globals r) (into {} (for [[nm e] (:effects r)] [nm (:value e)]))))))
         ;; the settable entries: the unit's vars (c2j's, their roots) and what the run changed in the runtime
         effects (into (sorted-map) (:effects core-run))
         settable (merge (into {} (for [[nm ^arbace.lang.Var v] vs] [nm {:get #(root-of v) :set #(set-root! v %)}]))
@@ -1527,6 +1599,9 @@
                     (if (string? run)
                       (say false (str "control " what label ": its unit refused: " run))
                       (let [cvals (side-values run)
+                            ;; the control's classes' methods in the runtime's protocols, as the core's own (CR9-9 (a))
+                            _ (when (unit-classes? t)
+                                (add-unit-class-impls! (merge (:globals run) (into {} (for [[nm e] (:effects run)] [nm (:value e)])))))
                             set2 (merge settable (into {} (for [[nm e] (:effects run) :when (not (contains? settable nm))] [nm (select-keys e [:get :set])])))
                             dd (:diffs (diff-count probes c2j-out (outcomes cvals probes)))
                             ts (if-not tests {} (without-inline vs #(with-values set2 cvals (fn [] (run-test-files tests)))))
