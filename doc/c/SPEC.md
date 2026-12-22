@@ -1405,7 +1405,7 @@ nineteen programs run, and queue 885's beside them; `c.judge-test/link-884-run`)
   a part the operand has none of is none (cfold judges part by part). Built on the rule and not yet answered (the VM's probes
   885z): `__builtin_constant_p (1 ? 1.0i : 0.0i)` is 1 (2 before), and `1 ? d + 1.0i : 0.0i` (f2b, by its imaginary 1.0), a
   real operand beside a complex one (f2c), `__imag__` of one (f2d), mixed complex types (f2e), `==` of one (f2f) and a complex
-  int one (f2h) fold. GNU's `?:` of two complex operands is still not built (`GNU ?: of a non-integer`, f2g, as before). An
+  int one (f2h) fold. GNU's `?:` of a complex operand is built since c-complex-1222 (§11.2; f2g). An
   integer complex quotient folds by const_binop's wide algorithm (C's flag_complex_method is 2, c-opts.cc), each step a
   TRUNC_DIV_EXPR, MULT_EXPR, PLUS_EXPR or MINUS_EXPR in the part type: when |c| < |d|, ratio = c / d, div = d + c ratio, and
   ((a ratio + b) / div) + ((b ratio - a) / div)i, else ratio = d / c, div = c + d ratio, and ((b ratio + a) / div) + ((b - a
@@ -2305,6 +2305,83 @@ ci's builder copies the old value into a frame temporary before the store (incde
 item 310: it saved the place's address, so every complex postfix's value was the new one, `_Complex int i =
 1i, a = i++;` giving `__real__ a` 1 where gcc gives 0). The judge test complex-postfix-run (`bin/ci
 judge-test`) checks 46 values against gcc's.
+
+**Complex arithmetic as gcc's** (c-complex-1222, 2026-12-22; the reference gcc 15.2 on x86-64, -O0 and -O2 alike; each rule a
+judge test of `bin/ci judge-test`, test/c/judge/):
+
+- **A real operand stays real** (complex-mixed-run; c-typeck.cc's build_binary_op, as `complex-arith-cv` folds constants): it is
+  converted to the part type and given no imaginary 0. `z + r`, `r + z` and `z - r` change the real part alone, `r - z` negates
+  the imaginary one, `z * r`, `r * z` and `z / r` take each part by itself; only `r / z` is the quotient of `r + 0i`. So an
+  imaginary -0 is kept, and `(inf + 1i) * 2` is `inf + 2i`, where ci gave `inf + nan i` (`carith`). `++` and `--` are a sum with
+  a real 1: they step the real part alone (an imaginary -0 became +0). Integer parts are `icarith`'s: the 0 changes no value there.
+- **Products and quotients of two complex operands are Annex G's** (complex-annexg-run: C23 G.5.2; gcc calls libgcc's `__mulsc3`,
+  `__muldc3`, `__mulxc3`, `__multc3` and the `__div?c3`): a result of two NaNs beside an operand with an infinite part, an
+  overflowed product or a divisor 0 is recovered as G.5.2.1 and G.5.2.2 say (`cx-mul`, `cx-div`, in the node program: every back
+  end takes them). A quotient's bits are gcc's: a float's (and a `_Float16`'s) parts in double by the textbook formula, rounded
+  once; a double's, a long double's and a `_Float128`'s by Smith's method (R. L. Smith, Algorithm 116, CACM 5(8), 1962) with M.
+  Baudin and R. L. Smith's scaling (A Robust Complex Division in Scilab, arXiv:1210.4539). The code is written from the
+  standard and the papers, no text of libgcc's; its thresholds (max / 2, least normal, epsilon, max / 2 * epsilon) are checked by
+  gcc's bits: a C model of the nodes equals gcc 15.2 on the test's table (7,840 pairs a type, every bit but a NaN's) and on 50
+  million random pairs over the exponents of float, double and long double. ci computed `(ac - bd) + (ad + bc)i` and
+  `((ac + bd) + (bc - ad)i) / (cc + dd)` alone, an infinity squared a NaN and `1e200 (1 + i)` over itself one too.
+- **The rule, for another back end to copy** (cgo's and c2r's own functions; test/c/judge/complex-bits-run.c is its table, 52 rows with
+  gcc's bits, one or more a branch). Every operation rounds to the part type but where said; `inf`, `nan` and `fin` ask one part.
+
+  ```
+  (a + bi) * (c + di):                       ; never fused: arm64's compiler may (Go's x*y + z), so round each product
+    ac = a*c, bd = b*d, ad = a*d, bc = b*c;  x = ac - bd, y = ad + bc
+    if nan(x) and nan(y):
+      r = inf(a) or inf(b) or inf(c) or inf(d) or inf(ac) or inf(bd) or inf(ad) or inf(bc)
+      if inf(a) or inf(b): a = box(a), b = box(b)          ; box(v) = 1 for +inf, -1 for -inf, else 0
+      if inf(c) or inf(d): c = box(c), d = box(d)
+      if r: each of a, b, c, d that is nan = 0;  x = inf * (a*c - b*d), y = inf * (a*d + b*c)
+
+  (a + bi) / (c + di), float and _Float16 parts: all in double, then rounded to float once
+    x = (a*c + b*d) / (c*c + d*d), y = (b*c - a*d) / (c*c + d*d)
+  double, long double and _Float128 parts:   ; s = |c| < |d|; h = s ? d : c the larger part, l = s ? c : d the smaller
+    if |h| >= BIG: a, b, c, d each * 0.5
+    if |h| < EPS, or |a| < MIN and |b| < BIGEPS and |h| < BIGEPS, or |b| < MIN and |a| < BIGEPS and |h| < BIGEPS:
+      a, b, c, d each * (1 / EPS)
+    q = l / h, t = l*q + h
+    |q| > MIN:  s: x = (a*q + b) / t, y = (b*q - a) / t        else: x = (b*q + a) / t, y = (b - a*q) / t
+    otherwise:  s: x = (c*(a/d) + b) / t, y = (c*(b/d) - a) / t  else: x = (d*(b/c) + a) / t, y = (b - d*(a/c)) / t
+  then, for every type, if nan(x) and nan(y) (a, b, c, d as scaled):
+    c = 0 and d = 0 and (a or b not nan):    x = copysign(inf, c) * a, y = copysign(inf, c) * b
+    (inf(a) or inf(b)) and fin(c) and fin(d): a = box(a), b = box(b); x = inf * (a*c + b*d), y = inf * (b*c - a*d)
+    (inf(c) or inf(d)) and fin(a) and fin(b): c = copysign(inf(c) ? 1 : 0, c), d alike; x = 0 * (a*c + b*d), y = 0 * (b*c - a*d)
+
+  BIG = max / 2, MIN = the least normal, EPS = the format's epsilon, BIGEPS = BIG * EPS:
+    double       BIG 7fdfffffffffffff  MIN 0010000000000000  EPS 3cb0000000000000 (2^-52)  BIGEPS 7c9fffffffffffff  1/EPS 2^52
+    long double  BIG 7ffd:ff..ff       MIN 0001:80..00       EPS 2^-63                     BIGEPS 7fbe:ff..ff       1/EPS 2^63
+  ```
+
+  A real operand first, before either: `r / z` alone takes the quotient with a = r, b = +0; the other mixed operations are the first
+  rule's. The branches and the constants are those of the pinned gcc 15.2's libgcc.a itself (_divsc3.o, _divdc3.o, _divxc3.o
+  disassembled, their read-only data read), beside the bits; `_Float128`'s constants are checked by the bits alone.
+- **A product or a quotient of constants** is folded, each part correctly rounded (complex-const-run: MPC's in const_binop, the
+  checker's `complex-arith-cv`; the builder takes it when the operands read no object and have no effect), in a static
+  initializer too: `(1.1 + 2.2i) * (3.3 + 4.7i)` differs from the run time's in both parts' last bits. One that overflows or
+  divides by 0 is computed at run time. A part that is 0 has the sign MPC gives it, IEEE's sum of its two products: `-1.0i * 1.0i`
+  is 1 - 0i, `-1.0i / (1.0 + 0.0i)` is -0 - 1i. `__builtin_complex(..)` is its parts, no call. An imaginary constant of a wider format is its decimal rounded once, as a real one is:
+  `0.1Li` was 0.1's double (`imaginary-cv`).
+- **GNU's `a ?: b`** of a complex, floating or wide operand (complex-elvis-run): evaluated once, tested as its own type (a complex
+  by either part), converted to the result's type. It was refused by name.
+- **The operands' order** (complex-order-run; C leaves it open, ci keeps gcc's -O0 order, §13.3): the left operand is read before the
+  right one is evaluated, `G * setg (z)` with G's old value. One exception is gcc's own (fold-const.cc's tree_swap_operands_p, a
+  variable last): a left operand that names a variable of the operation's own type is read AFTER the right one in `+`, `*`, `==` and
+  `!=` of two complex operands and in a floating variable + a complex; `-`, `/`, a member, an element or a converted variable are
+  read first. (gcc does so with scalars too, `G + f ()`: ci reads those left to right, not changed here.) A compound assignment's right
+  operand is evaluated, and its value kept, before the left one is read: a complex and a wide one as the others.
+- **An integer beside `_Complex _Float16`** is converted to float, in which the operation is computed (complex-mixed-run: `h + 2049` is
+  2050 as gcc's, not 2048).
+- **A function named only in an array size of a declared name** (vla-size-link-run), `char text[strlen (s) + 1]`, is linked:
+  `arbace.c.musl/refs` reads the array sizes in a declared name's type and in a definition's parameters'.
+
+Not gcc's yet: a chain of `_Complex _Float16` operations, which gcc evaluates in `_Complex float` until a conversion or an
+assignment (`h * g + h`), rounds each operation's parts to _Float16 here (complex-1); a constant product gcc
+folds within a longer chain, `1.1i * 2.2i * z`, or behind a comma's effect, `(i++, 1.1i) * 2.2i`, is computed at run time
+(complex-2). cgo's (branch cr4b-complex-1222) and c2r's own complex arithmetic (doc/core/SPEC.md §15.16's
+818-D2) prints the formulas ci had (complex-3).
 
 ## 12. The memory model
 
