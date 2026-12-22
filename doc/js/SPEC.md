@@ -4874,6 +4874,7 @@ regressed. Own case `own/bun-wasm` with the control `wasm-status-unchecked` and 
 held. The page world unchanged: shim 45 rows and 12 controls, page 5 and 18, wasm 112 and 8. Out of the slice: crypto-random's
 grown-memory randomFill (node:crypto), fuzzy-wuzzy's `node:tty`, fs-stats' `Stats.prototype` accessors, zlib's resizable-buffer
 messages, `.wasm` module loading.
+(Since js-shim-cure-1222 `GCObjects` and `Globals` are gone from the options: both worlds have them always, doc/wasm/WAI.md §10.4.)
 
 **As built: JS11.4c** (queue 663, 2026-12-12; js114c-1212 at 8cbb8434a, merged with JS11.4f). HTTP/2 refused by name (the user
 parked HTTP/2, HTTP/3 and QUIC, JSS81 (a)). The serve glue's `parkedError` refuses as node:http2 does: an Error with code
