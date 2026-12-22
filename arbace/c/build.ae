@@ -654,7 +654,7 @@
 
 (defn vec-type? [t] (= :vector (:k (unq t))))
 
-(declare temp-i frame-temp seq-node wcarith)
+(declare temp-i frame-temp seq-node)
 
 (defn- part-load
   "A complex part of type ft at the address a."
@@ -718,6 +718,22 @@
                                      (part-store ft (list 'adds tmp '(i 1) es) i)]))
               tmp)}))
 
+(defn- variable-marked
+  "The node x of the operand form f, marked :decl when f names a variable: reads-late? asks it."
+  [f x]
+  (cond-> x (or (symbol? f) (and (seq? f) (= 'c/id (first f)))) (assoc :decl true)))
+
+(defn- reads-late?
+  "Whether the left operand a of op (+, *, ==), a node, is read after the right one b is evaluated, as gcc 15.2 does a variable
+  of the operation's own type (its operands swapped, fold-const.cc's tree_swap_operands_p: a variable last): both complex, or a
+  floating one added to a complex. Any other is read before b's evaluation, which may change it (c-complex-1222, by gcc's runs)."
+  [op a b ot]
+  (let [ft (under (:of (under ot)))
+        own? (fn [t] (= (:k (under t)) (:k ft)))]
+    (boolean (and (:decl a) (#{'+ '* '==} op) (complex? (:t b))
+                  (if (complex? (:t a)) (and (own? (:of (under (:t a)))) (own? (:of (under (:t b)))))
+                      (and (= op '+) (not= :i (kind ft)) (own? (:t a))))))))
+
 (defn- icarith
   "A complex integer operator at the complex type ot (GNU's, CS105): gcc's tree-complex.cc lowering, the parts'
   arithmetic in the part type (+ and - by parts; * as (ac - bd) + (ad + bc)i; / gcc's wide method, below), each
@@ -757,55 +773,183 @@
                              (pick (q (ib "add" (ib "mul" A R) B) DD) (q (ib "add" (ib "mul" B R) A) DD)))
                        (pick (q (ib "sub" (ib "mul" B R) A) DD) (q (ib "sub" B (ib "mul" A R)) DD))])
                   (refuse :complex "the operator " op " on complex operands"))]
-    (cmake ot {:k :i :t ft :n re} {:k :i :t ft :n im} (vec (concat pa pb sets)))))
+    ;; the left operand's parts read before the right one's evaluation, but where gcc reads them after it (reads-late?)
+    (cmake ot {:k :i :t ft :n re} {:k :i :t ft :n im}
+           (vec (if (reads-late? op a b ot) (concat pa pb sets) (concat pa (take 2 sets) pb (drop 2 sets)))))))
+
+(defn- part-ops
+  "The arithmetic of the floating part type ft of a complex operation: {:bin (fn [op x y]) :neg :num (a constant) :cmp :if
+  :slot (a new place) :set (its store, an effect) :get :neg? (the sign bit, of a zero and a NaN too: read back from memory)},
+  over nodes. A _Float16 part's operations are float's (gcc evaluates them so on x86-64 without AVX512-FP16)."
+  [ft]
+  (let [num (fn [v] (const-node (double v) ft))]
+    (if (= :w (kind ft))
+      (let [w (wty ft)]
+        {:bin (fn [o x y] (list 'wbin o w x y)) :neg (fn [x] (list 'wneg w x)) :num num
+         :cmp (fn [o x y] (list 'wcmp o w x y)) :if (fn [c x y] (list 'wif c x y))
+         :slot (fn [] (frame-temp ft)) :set (fn [s x] (list 'ew (list 'wst w s x))) :get (fn [s] (list 'wld w s))
+         ;; q80's sign and exponent, and binary128's sign, stand in the last of the 10 and of the 16 bytes
+         :neg? (fn [s] (if (= "q80" w)
+                         (list 'cmp "lt" "i64" (list 'ld "i16" (list 'adds s '(i 8) 1)) '(i 0))
+                         (list 'cmp "lt" "i64" (list 'ld "i64" (list 'adds s '(i 8) 1)) '(i 0))))})
+      (let [f32 (if (or (f32? ft) (f16? ft)) 1 0)]
+        {:bin (fn [o x y] (list 'fbin o f32 x y)) :neg (fn [x] (list 'fneg x)) :num num
+         :cmp (fn [o x y] (list 'fcmp o x y)) :if (fn [c x y] (list 'fif c x y))
+         :slot (fn [] (new-slot! :f)) :set (fn [s x] (list 'ef (list 'fs s x))) :get (fn [s] (list 'fl s))
+         :neg? (fn [s] (let [m (frame-temp chk/t-double)]
+                         (list 'seq [(list 'ef (list 'fst "f64" m (list 'fl s)))]
+                               (list 'cmp "lt" "i64" (list 'ld "i64" m) '(i 0)))))}))))
+
+(defn- part-max
+  "The floating part type ft's [largest value, least normal value, epsilon] as constant nodes: C's DBL_MAX, DBL_MIN and
+  DBL_EPSILON of the format (double, x87's extended, binary128)."
+  [ft]
+  (let [two (biginteger 2)
+        [p emax] (cond (not= :w (kind ft)) [53 1023] (= "q80" (wty ft)) [64 16383] :else [113 16383])
+        pow (fn [e] (if (neg? (long e))
+                      (.divide java.math.BigDecimal/ONE (java.math.BigDecimal. (.pow two (int (- (long e))))))
+                      (java.math.BigDecimal. (.pow two (int e)))))
+        k (fn [^java.math.BigDecimal x] (const-node (.doubleValue x) ft x))
+        ^java.math.BigDecimal top (.multiply (java.math.BigDecimal. (.subtract (.pow two (int p)) BigInteger/ONE)) ^java.math.BigDecimal (pow (- (inc (long emax)) (long p))))]
+    [(k top) (k (pow (- 1 (long emax)))) (k (pow (- 1 (long p))))
+     ;; and what the quotient's scaling uses: max / 2, 1 / epsilon, max / 2 * epsilon
+     (k (.divide top (java.math.BigDecimal. two))) (k (pow (dec (long p))))
+     (k (.multiply (.divide top (java.math.BigDecimal. two)) ^java.math.BigDecimal (pow (- 1 (long p)))))]))
+
+(defn- cx-logic
+  "Annex G's tests over the part operations o: {:nan? :inf? :fin? :box}, :box a part as its infinity's sign (1 or -1), a
+  part that is no infinity 0 (its sign not kept: G.5.1's products of a 0 only decide whether a sum is one)."
+  [{:keys [cmp num neg?] pif :if :as o}]
+  (let [inf (num Double/POSITIVE_INFINITY) -inf (num Double/NEGATIVE_INFINITY) zero (num 0.0)
+        inf? (fn [x] (list 'or (cmp "eq" x inf) (cmp "eq" x -inf)))]
+    {:nan? (fn [x] (cmp "ne" x x)) :inf? inf?
+     :fin? (fn [x] (list 'and (cmp "gt" x -inf) (cmp "lt" x inf)))
+     :box (fn [x] (pif (cmp "eq" x inf) (num 1.0) (pif (cmp "eq" x -inf) (num -1.0) zero)))}))
+
+(defn- cx-mul
+  "(A + Bi)(C + Di) in the part operations o, from the slots of the four parts: [effects re im]. Each product and sum in the
+  part type, then C23 G.5.2.1's recovery where both parts are NaN: an operand with an infinite part is an infinity, whatever its
+  other part, and a product that overflowed is one (what gcc's __mulsc3, __muldc3, __mulxc3 and __multc3 answer, c-complex-1222)."
+  [{:keys [bin num slot get] pset :set :as o} [sa sb sc sd]]
+  (let [{:keys [nan? inf? box]} (cx-logic o)
+        [A B C D] (map get [sa sb sc sd])
+        [ac bd ad bc x y] (repeatedly 6 slot)
+        inf (num Double/POSITIVE_INFINITY) zero (num 0.0)
+        or* (fn [& xs] (reduce #(list 'or %1 %2) xs))
+        nn (fn [s] (pset s ((:if o) (nan? (get s)) zero (get s))))
+        boxed (fn [s t] [(pset s (box (get s))) (pset t (box (get t)))])
+        again [(pset x (bin "mul" inf (bin "sub" (bin "mul" A C) (bin "mul" B D))))
+               (pset y (bin "mul" inf (bin "add" (bin "mul" A D) (bin "mul" B C))))]
+        when* (fn [c es] (list 'ei (list 'if c (list 'seq (vec es) '(i 0)) '(i 0))))
+        recalc (temp-i)
+        it (list 'il recalc)]
+    [[(pset ac (bin "mul" A C)) (pset bd (bin "mul" B D)) (pset ad (bin "mul" A D)) (pset bc (bin "mul" B C))
+      (pset x (bin "sub" (get ac) (get bd))) (pset y (bin "add" (get ad) (get bc)))
+      (when* (list 'and (nan? (get x)) (nan? (get y)))
+             [(list 'ei (list 'is recalc (or* (inf? A) (inf? B) (inf? C) (inf? D) (inf? (get ac)) (inf? (get bd)) (inf? (get ad)) (inf? (get bc)))))
+              ;; an operand with an infinite part boxed on the infinity's square, every NaN left then 0 (alone where neither
+              ;; operand is an infinity and a product overflowed)
+              (when* (or* (inf? A) (inf? B)) (boxed sa sb))
+              (when* (or* (inf? C) (inf? D)) (boxed sc sd))
+              (when* it (concat (map nn [sa sb sc sd]) again))])]
+     (get x) (get y)]))
+
+(defn- cx-div
+  "(A + Bi) / (C + Di) in the part type ft, from the slots of the four parts: [effects re im], then C23 G.5.2.2's recovery where
+  both parts are NaN. The quotient is gcc 15.2's, so that its bits are: a float's (a _Float16's) parts in double, (ac + bd) / (cc +
+  dd) and (bc - ad) / (cc + dd) rounded once; a wider part's by R. L. Smith's method (CACM 5(8), 1962), its ratio the smaller part of
+  the divisor over the larger, with M. Baudin and R. L. Smith's corrections (A Robust Complex Division in Scilab, arXiv:1210.4539):
+  the operands scaled away from the format's ends first, and a product through the ratio reordered when the ratio is subnormal."
+  [ft {:keys [bin num cmp slot get neg?] pset :set pif :if :as o} [sa sb sc sd]]
+  (let [{:keys [nan? inf? fin? box]} (cx-logic o)
+        [A B C D] (map get [sa sb sc sd])
+        [x y] (repeatedly 2 slot)
+        inf (num Double/POSITIVE_INFINITY) zero (num 0.0)
+        or* (fn [& xs] (reduce #(list 'or %1 %2) xs))
+        and* (fn [& xs] (reduce #(list 'and %1 %2) xs))
+        when* (fn [c es & [es2]] (list 'ei (list 'if c (list 'seq (vec es) '(i 0)) (if es2 (list 'seq (vec es2) '(i 0)) '(i 0)))))
+        ab (fn [v] (pif (cmp "lt" v zero) ((:neg o) v) v))
+        m* (fn [a b] (bin "mul" a b)) p* (fn [a b] (bin "add" a b)) s* (fn [a b] (bin "sub" a b)) d* (fn [a b] (bin "div" a b))
+        quot (if (or (f32? ft) (f16? ft))
+               (let [db (fn [op a b] (list 'fbin op 0 a b))
+                     den (slot)]
+                 [(pset den (db "add" (db "mul" C C) (db "mul" D D)))
+                  (pset x (list 'r32 (db "div" (db "add" (db "mul" A C) (db "mul" B D)) (get den))))
+                  (pset y (list 'r32 (db "div" (db "sub" (db "mul" B C) (db "mul" A D)) (get den))))])
+               (let [[_ rmin eps big inveps big-eps] (part-max ft)
+                     scale (fn [k] (mapv #(pset % (m* (get %) k)) [sa sb sc sd]))
+                     ;; from a, b and the divisor's parts by size, the smaller `lo` and the larger `hi`
+                     half (fn [lo hi num-x num-y alt-x alt-y]
+                            (let [r (slot) den (slot) R (get r) H (get hi) L (get lo)
+                                  small? (fn [p q] (and* (cmp "lt" (ab p) rmin) (cmp "lt" (ab q) big-eps) (cmp "lt" (ab H) big-eps)))]
+                              [(when* (cmp "ge" (ab H) big) (scale (num 0.5)))
+                               (when* (cmp "lt" (ab H) eps) (scale inveps)
+                                      [(when* (or* (small? A B) (small? B A)) (scale inveps))])
+                               (pset r (d* L H))
+                               (pset den (p* (m* L R) H))
+                               (when* (cmp "gt" (ab R) rmin)
+                                      [(pset x (d* (num-x R) (get den))) (pset y (d* (num-y R) (get den)))]
+                                      [(pset x (d* (alt-x L H) (get den))) (pset y (d* (alt-y L H) (get den)))])]))]
+                 [(when* (cmp "lt" (ab C) (ab D))
+                         (half sc sd
+                               (fn [R] (p* (m* A R) B)) (fn [R] (s* (m* B R) A))
+                               (fn [L H] (p* (m* L (d* A H)) B)) (fn [L H] (s* (m* L (d* B H)) A)))
+                         (half sd sc
+                               (fn [R] (p* (m* B R) A)) (fn [R] (s* B (m* A R)))
+                               (fn [L H] (p* (m* L (d* B H)) A)) (fn [L H] (s* B (m* L (d* A H))))))]))
+        ;; the numerators of the recovery, from the parts boxed
+        nx (p* (m* A C) (m* B D)) ny (s* (m* B C) (m* A D))
+        ;; copysign (x an infinity ? 1 : 0, x): a zero's sign decides the quotient's
+        signed-box (fn [s] (let [v (get s)] (pset s (pif (inf? v) (box v) (pif (neg? s) (num -0.0) zero)))))]
+    [(conj quot
+           (when* (and* (nan? (get x)) (nan? (get y)))
+                  [(when* (and* (cmp "eq" C zero) (cmp "eq" D zero) (or* (list 'lnot (nan? A)) (list 'lnot (nan? B))))
+                          ;; a divisor 0: the infinity of its real part's sign
+                          [(pset x (m* (d* (num 1.0) C) A)) (pset y (m* (d* (num 1.0) C) B))]
+                          [(when* (and* (or* (inf? A) (inf? B)) (fin? C) (fin? D))
+                                  [(pset sa (box A)) (pset sb (box B)) (pset x (m* inf nx)) (pset y (m* inf ny))]
+                                  [(when* (and* (or* (inf? C) (inf? D)) (fin? A) (fin? B))
+                                          [(signed-box sc) (signed-box sd) (pset x (m* zero nx)) (pset y (m* zero ny))])])])]))
+     (get x) (get y)]))
 
 (defn- carith
-  "A complex operator at the complex type ot (gcc -O0's formulas; its __muldc3 and __divdc3 handle
-  infinities and NaNs more carefully: SPEC §13's class complex-edge when a program shows it)."
+  "The operator op of a and b at the complex type ot, one of them complex, as gcc 15.2 at -O0. Both complex: + and - by parts, * and /
+  Annex G's (cx-mul, cx-div). One of them real (c-typeck.cc's build_binary_op: the real operand converted to the part type, never
+  given an imaginary 0): + and - its real part alone, r - z's imaginary part negated; * each part; z / r each part; r / z the
+  quotient of r + 0i. Integer parts: icarith's, where the 0 changes nothing."
   [op a b ot]
-  (case (kind (under (:of (under ot))))
-    :i (icarith op a b ot)
-    :w (wcarith op a b ot)
-  (let [ft (under (:of (under ot)))
-        f32 (if (f32? ft) 1 0)
-        [pa ar ai] (cparts (conv a ot))
-        [pb br bi] (cparts (conv b ot))
-        ;; the parts in F slots: each read once
-        s (fn [] (new-slot! :f))
-        [s1 s2 s3 s4] [(s) (s) (s) (s)]
-        sets [(list 'ef (list 'fs s1 (:n ar))) (list 'ef (list 'fs s2 (:n ai))) (list 'ef (list 'fs s3 (:n br))) (list 'ef (list 'fs s4 (:n bi)))]
-        A (list 'fl s1) B (list 'fl s2) C (list 'fl s3) D (list 'fl s4)
-        fb (fn [o x y] (list 'fbin o f32 x y))
-        [re im] (case op
-                  + [(fb "add" A C) (fb "add" B D)]
-                  - [(fb "sub" A C) (fb "sub" B D)]
-                  * [(fb "sub" (fb "mul" A C) (fb "mul" B D)) (fb "add" (fb "mul" A D) (fb "mul" B C))]
-                  / (let [den (fb "add" (fb "mul" C C) (fb "mul" D D))]
-                      [(fb "div" (fb "add" (fb "mul" A C) (fb "mul" B D)) den)
-                       (fb "div" (fb "sub" (fb "mul" B C) (fb "mul" A D)) den)])
-                  (refuse :complex "the operator " op " on complex operands"))]
-    (cmake ot {:k :f :t ft :n re} {:k :f :t ft :n im} (vec (concat pa pb sets))))))
-
-(defn- wcarith
-  "carith at a complex type of _Float128 parts (queue 522): the same formulas in binary128, the parts in frame temporaries."
-  [op a b ot]
-  (let [ft (under (:of (under ot)))
-        w (wty ft)
-        [pa ar ai] (cparts (conv a ot))
-        [pb br bi] (cparts (conv b ot))
-        [s1 s2 s3 s4] (repeatedly 4 #(frame-temp ft))
-        sets (mapv (fn [s x] (list 'ew (list 'wst w s (:n x)))) [s1 s2 s3 s4] [ar ai br bi])
-        [A B C D] (map #(list 'wld w %) [s1 s2 s3 s4])
-        wb (fn [o x y] (list 'wbin o w x y))
-        [re im] (case op
-                  + [(wb "add" A C) (wb "add" B D)]
-                  - [(wb "sub" A C) (wb "sub" B D)]
-                  * [(wb "sub" (wb "mul" A C) (wb "mul" B D)) (wb "add" (wb "mul" A D) (wb "mul" B C))]
-                  / (let [den (wb "add" (wb "mul" C C) (wb "mul" D D))]
-                      [(wb "div" (wb "add" (wb "mul" A C) (wb "mul" B D)) den)
-                       (wb "div" (wb "sub" (wb "mul" B C) (wb "mul" A D)) den)])
-                  (refuse :complex "the operator " op " on complex operands"))]
-    (cmake ot {:k :w :t ft :n re} {:k :w :t ft :n im} (vec (concat pa pb sets)))))
+  (let [ft (under (:of (under ot)))]
+    (if (= :i (kind ft))
+      (icarith op a b ot)
+      (let [{:keys [bin neg num slot get] pset :set :as o} (part-ops ft)
+            ca (complex? (:t a)) cb (complex? (:t b))
+            ;; an operand's parts, each read once, in slots (a real one's imaginary part nil): [effects re im]
+            ;; an integer beside _Float16 parts goes to float, in which they are computed, not through _Float16 (h + 2049)
+            real-t (fn [x] (if (and (f16? ft) (= :i (:k x))) chk/t-float ft))
+            parts (fn [x c?]
+                    (if c?
+                      (let [[p re im] (cparts (conv x ot)) sr (slot) si (slot)]
+                        [p [(pset sr (:n re)) (pset si (:n im))] sr si])
+                      (let [s (slot)] [[] [(pset s (:n (conv x (real-t x))))] s nil])))
+            [pa ea sa sb] (parts a ca)
+            [pb eb sc sd] (parts b cb)
+            ;; left to right, the left operand read before the right one's evaluation, but where gcc reads it after (reads-late?)
+            pre (vec (if (reads-late? op a b ot) (concat pa pb ea eb) (concat pa ea pb eb)))
+            [A B C D] (map #(when % (get %)) [sa sb sc sd])
+            node (fn [n] {:k (kind ft) :t ft :n n})
+            make (fn [pre re im] (cmake ot (node re) (node im) pre))
+            whole (fn [f] (let [[es re im] f] (make (into pre es) re im)))]
+        (case op
+          (+ -) (let [k (if (= op '+) "add" "sub")]
+                  (make pre (bin k A C) (cond (nil? D) B (nil? B) (if (= op '+) D (neg D)) :else (bin k B D))))
+          * (cond (nil? D) (make pre (bin "mul" A C) (bin "mul" B C))
+                  (nil? B) (make pre (bin "mul" A C) (bin "mul" A D))
+                  :else (whole (cx-mul o [sa sb sc sd])))
+          / (cond (nil? D) (make pre (bin "div" A C) (bin "div" B C))
+                  (nil? B) (let [z (slot) [es re im] (cx-div ft o [sa z sc sd])]
+                             (make (vec (concat pre [(pset z (num 0.0))] es)) re im))
+                  :else (whole (cx-div ft o [sa sb sc sd])))
+          (refuse :complex "the operator " op " on complex operands"))))))
 
 (defn- unread?
   "Is the expression e, its value discarded, an object's name a nested function doesn't read (as gcc emits nothing for it)? One of
@@ -867,7 +1011,7 @@
   [^String n t]
   (or (contains? (:addressed @*f*) n) (#{:m :w} (kind t))))
 
-(declare flex-extra)
+(declare flex-extra int-of)
 
 (defn- obj-align
   "An object's alignment: its type's, raised by its alignment specifiers (the checker's :c/declared-align, 6.7.6;
@@ -875,13 +1019,23 @@
   ^long [e t]
   (max (long (align-of t)) (long (or (:c/declared-align (:m e)) 1)) (long (or (:dalign e) 1))))
 
+(defn- rounded-up
+  "The address node a rounded up to the alignment al (a itself when al is nil)."
+  [a al]
+  (if al (list 'bin "and" "u64" (list 'bin "add" "u64" a (list 'i (dec (long al)))) (list 'i (- (long al)))) a))
+
 (defn- mem-loc-addr
   "A frame object's address node: its offset's, rounded up to :align-up when the frame's 16 bytes are not enough."
   [loc]
-  (let [a (list 'fp (:off loc))]
-    (if-let [al (:align-up loc)]
-      (list 'bin "and" "u64" (list 'bin "add" "u64" a (list 'i (dec (long al)))) (list 'i (- (long al))))
-      a)))
+  (rounded-up (list 'fp (:off loc)) (:align-up loc)))
+
+(defn- frame-loc!
+  "A frame object's place of size bytes at the alignment al: the frame's base is 16-aligned (go/arbace/ci's Enter and Call), so an
+  object aligned more takes al - 16 bytes more and its address is rounded up at run time (queue 173)."
+  [^long size ^long al]
+  (if (> al 16)
+    {:loc :mem :off (frame-alloc! (+ size (- al 16)) 16) :align-up al}
+    {:loc :mem :off (frame-alloc! size al)}))
 
 (defn- bind-local!
   "A local object's place (6.2.4: automatic storage), or a static's, with the bytes its initializer gives a flexible array member."
@@ -894,14 +1048,10 @@
                                                                 (second (anon-static :local (:name e))))}
               (or (and (= :array (:k (unq t))) (:vla (unq t))) (var-size? t))
               (cond-> {:loc :vla :slot (new-slot! :i) :size (new-slot! :i)}
+                (> (obj-align e t) 16) (assoc :align-up (obj-align e t))
                 ;; a VLA a nested function uses (CS321 (a)): its address mirrored in the frame's memory
                 (contains? (:addressed @*f*) (:name e)) (assoc :mirror (frame-alloc! 8 8)))
-              (addressed? (:name e) t) (let [al (obj-align e t)]
-                                         ;; the frame's base is 16-aligned (go/arbace/ci's Enter and Call): an object aligned
-                                         ;; more takes al - 16 bytes more and its address is rounded up at run time (queue 173)
-                                         (if (> al 16)
-                                           {:loc :mem :off (frame-alloc! (+ (size-of t) (- al 16)) 16) :align-up al}
-                                           {:loc :mem :off (frame-alloc! (size-of t) al)}))
+              (addressed? (:name e) t) (frame-loc! (size-of t) (obj-align e t))
               :else (case (kind t)
                       :f {:loc :slot-f :k (new-slot! :f)}
                       {:loc :slot-i :k (new-slot! :i)}))]
@@ -979,9 +1129,7 @@
                   :static {:mode :mem :a (list 'g (:idx loc)) :t t}
                   :mem (let [base (chain-to d)
                              a (if (= base '(fp 0)) (list 'fp (:off loc)) (list 'adds base (list 'i (:off loc)) 1))
-                             a (if-let [al (:align-up loc)]
-                                 (list 'bin "and" "u64" (list 'bin "add" "u64" a (list 'i (dec (long al)))) (list 'i (- (long al))))
-                                 a)]
+                             a (rounded-up a (:align-up loc))]
                          {:mode :mem :a a :t t})
                   :vla (if-let [m (:mirror loc)]
                          (let [base (chain-to d)]
@@ -1446,7 +1594,11 @@
       {:k :i :t chk/t-int :n (list 'cmp o "p" (:n (conv a chk/t-ulong)) (:n (conv b chk/t-ulong)))}
       (let [ot (with-types (chk/usual (promoted ra) (promoted rb)))]
        (if (complex? ot)
-        (let [[pa ar ai] (cparts (conv a ot)) [pb br bi] (cparts (conv b ot))
+        ;; the left operand's value copied before the right one's evaluation (a real one's is, by conv; reads-late?)
+        (let [a (if (and (complex? (:t a)) (not (reads-late? '== a b ot)))
+                  (let [tmp (frame-temp (:t a))] (seq-node [(list 'ei (list 'copy tmp (:n a) (size-of (:t a))))] (assoc a :n tmp)))
+                  a)
+              [pa ar ai] (cparts (conv a ot)) [pb br bi] (cparts (conv b ot))
               eq (list 'and (part-eq ar br) (part-eq ai bi))]
           {:k :i :t chk/t-int :n (list 'seq (vec (concat pa pb)) (if (= o "eq") eq (list 'lnot eq)))})
        (let [a (conv a ot) b (conv b ot)]
@@ -1604,10 +1756,15 @@
             re (res-of e)
             ev0 (ex e)
             ;; gcc -O0 evaluates the right operand before it loads the left one (pr58943)
+            ;; (a complex one's value copied, and a wide one's held: c-complex-1222)
             [ev rpre] (case (:k ev0)
                         :i (let [s (temp-i)] [{:k :i :t (:t ev0) :n (list 'il s)} [(list 'ei (list 'is s (:n ev0)))]])
                         :f (let [s (new-slot! :f)] [{:k :f :t (:t ev0) :n (list 'fl s)} [(list 'ef (list 'fs s (:n ev0)))]])
-                        [ev0 []])
+                        :w (let [[es v] (held ev0)] [v es])
+                        (if (complex? (:t ev0))
+                          (let [tmp (frame-temp (:t ev0))]
+                            [(assoc ev0 :n tmp) [(list 'ei (list 'copy tmp (:n ev0) (size-of (:t ev0))))]])
+                          [ev0 []]))
             [pl pre] (if (= :mem (:mode pl))
                        (let [s (temp-i)] [(assoc pl :a (list 'il s)) (conj rpre (list 'ei (list 'is s (:a pl))))])
                        [pl rpre])
@@ -1703,7 +1860,7 @@
         a (if static?
             (let [[k nm] (anon-static :clit "clit")]
               (list 'g (static-idx k (+ (size-of t) (flex-extra t (apply list 'init els))) (align-of t) (if tls? :tls false) nm)))
-            (frame-temp t))
+            (mem-loc-addr (frame-loc! (size-of t) (align-of t))))
         stores (build-init-stores t a (apply list 'init els) (not static?))]
     (if static?
       (do (add-init! (init-cmd *f* stores))
@@ -1792,7 +1949,15 @@
           (call-node f h args r)
           (case h
             (+ - * / % << >> bit-and bit-or bit-xor)
-            (if (= 1 n)
+            (cond
+              ;; c-complex-1222: a product or a quotient of complex constants as gcc folds it, each part correctly rounded (the
+              ;; checker's :cv: complex-arith-cv), where the run time's steps round each: both parts (an object's, a const one's too, is
+              ;; none), no effect
+              (and (#{'* '/} h) (complex? t) (= 2 (count (:cv r))) (every? some? (:cv r)) (not (effects? f)))
+              (let [pt (:of (under t))
+                    part (fn [p] {:k (kind pt) :t pt :n (const-node (:v p) pt (:ld p))})]
+                (cmake t (part (first (:cv r))) (part (second (:cv r))) []))
+              (= 1 n)
               (let [x (ex (first args)) pt (promoted (res-of (first args)))]
                 (if (vec-type? (:t x)) (vec-unary h x)
                 (case h
@@ -1802,13 +1967,14 @@
                         (let [[p re im] (cparts x)] (cmake pt (part-neg re) (part-neg im) p))
                         (case (:k x) :f {:k :f :t pt :n (list 'fneg (:n x))} (ex-neg x))))
                   (refuse :forms "unary " h))))
-              (loop [acc (with-rtt (first args) (ex (first args))) racc (res-of (first args)) xs (next args)]
+              :else
+              (loop [acc (variable-marked (first args) (with-rtt (first args) (ex (first args)))) racc (res-of (first args)) xs (next args)]
                 (if xs
                   (let [y (with-rtt (first xs) (ex (first xs))) ry (res-of (first xs))
                         z (binary h acc y racc ry t)]
                     (recur z {:t (:t z)} (next xs)))
                   acc)))
-            (== != < <= > >=) (binary h (ex (first args)) (ex (second args)) (res-of (first args)) (res-of (second args)) t)
+            (== != < <= > >=) (binary h (variable-marked (first args) (ex (first args))) (ex (second args)) (res-of (first args)) (res-of (second args)) t)
             and (reduce (fn [acc y] {:k :i :t chk/t-int :n (list 'and (:n acc) (truth (ex y)))})
                         {:k :i :t chk/t-int :n (list 'cv "b" (truth (ex (first args))))} (rest args))
             or (reduce (fn [acc y] {:k :i :t chk/t-int :n (list 'or (:n acc) (truth (ex y)))})
@@ -1845,11 +2011,12 @@
                     (:v :m) (if-node cv (conv (ex a) t) (conv (ex b) t) t)
                     (if-node cv (conv (ex-as a :i) t) (conv (ex-as b :i) t) t)))
                 (let [[a b] args
-                      x (conv (ex a) t)]
-                  (if (= :i (:k x))
-                    {:k :i :t t :n (list 'elvis (:n x) (:n (conv (ex b) t)))}
-                    (let [s (if (= :f (:k x)) (new-slot! :f) (temp-i))]
-                      (refuse :forms "GNU ?: of a non-integer")))))
+                      x (ex a)]
+                  (if (and (= :i (:k x)) (= :i (kind t)))
+                    {:k :i :t t :n (list 'elvis (:n (conv x t)) (:n (conv (ex b) t)))}
+                    ;; a floating, wide or complex value (c-complex-1222): evaluated once, kept, tested, then converted
+                    (let [[es v] (held x)]
+                      (seq-node es (if-node (truth v) (conv v t) (conv (ex b) t) t))))))
             comma (let [xs (mapv ex args)]
                     (seq-node (mapv effect (pop xs)) (peek xs)))
             set! (assign f)
@@ -2373,6 +2540,29 @@
       {:k (kind t) :t t :n (if (#{"inf" "huge_val"} w)
                              (const-node Double/POSITIVE_INFINITY t)
                              (nan-node t (= w "nan") (first args)))}
+    (if-let [wt (when-let [x (case nm ("__builtin_isnormal" "__builtin_isinf_sign") (first args) "__builtin_fpclassify" (nth args 5 nil) nil)]
+                  (let [at (unq (:t (res-of x)))] (when (= :w (kind at)) at)))]
+      ;; c-byval-1222: isnormal, isinf_sign and fpclassify of a wide operand by its own format's comparisons, none with a NaN (gcc
+      ;; raises nothing): the natives read a double, which a wide argument does not have, so fpclassify (1.0L / 3) was FP_ZERO
+      (let [[es x] (held (ex (last args)))
+            w (wty wt) n (:n x)
+            ;; the least normal number: a decimal format's 10^(1 - emax), a binary one's part-max's
+            lo (if-let [d (case (:k (under wt)) :dec32 "1e-95" :dec64 "1e-383" (:dec128 :dec64x) "1e-6143" nil)]
+                 (let [b (java.math.BigDecimal. ^String d)] (const-node (.doubleValue b) wt b))
+                 (second (part-max wt)))
+            -lo (list 'wneg w lo)
+            inf (list 'wcmp "eq" w n (const-node Double/POSITIVE_INFINITY wt)) -inf (list 'wcmp "eq" w n (const-node Double/NEGATIVE_INFINITY wt))
+            ord (list 'wcmp "eq" w n n)
+            big (list 'or (list 'wcmp "ge" w n lo) (list 'wcmp "le" w n -lo))]
+        {:k :i :t chk/t-int
+         :n (list 'seq es
+                  (case nm
+                    "__builtin_isinf_sign" (list 'if inf '(i 1) (list 'if -inf '(i -1) '(i 0)))
+                    "__builtin_isnormal" (list 'and ord (list 'and (list 'lnot (list 'or inf -inf)) big))
+                    (let [[c-nan c-inf c-normal c-sub c-zero] (mapv #(:n (conv (ex %) chk/t-int)) (butlast args))]
+                      (list 'if (list 'lnot ord) c-nan
+                            (list 'if (list 'or inf -inf) c-inf
+                                  (list 'if big c-normal (list 'if (list 'wtest w n) c-sub c-zero)))))))})
     (if-let [wt (and (seq args) (re-matches #"__builtin_(fabs(l|f128|f64x|d32|d64|d128|d64x)|isnanl?|isinfl?|isfinite|finitel?|signbitl?)" nm)
                      (= :w (kind (:t (res-of (first args))))) (let [at (:t (res-of (first args)))] (when (or (q128? at) (dec? at)) at)))]
       ;; queue 522: fabs and the classification builtins of a _Float128 or decimal operand, inline (the natives take doubles)
@@ -2430,7 +2620,11 @@
          :n (list 'i (case (:k at)
                        :void 0 :bool 4 (:char :schar :uchar :short :ushort :int :uint :long :ulong :llong :ullong :int128 :uint128) 1
                        :bitint 18 :ptr 5 (:float :double :ldouble :float32 :float64) 8 :complex 9 :struct 12 :union 13 :fn 10 -1))})
-      ("__builtin_alloca" "__builtin_alloca_with_align" "alloca") {:k :i :t t :n (list 'alloca (:n (conv (ex (first args)) chk/t-ulong)))}
+      ("__builtin_alloca" "alloca") {:k :i :t t :n (list 'alloca (:n (conv (ex (first args)) chk/t-ulong)))}
+      ;; its alignment a constant, in bits (a VLA's rule: vla-alloc)
+      "__builtin_alloca_with_align"
+      (let [al (quot (int-of (second args)) 8) n (:n (conv (ex (first args)) chk/t-ulong))]
+        {:k :i :t t :n (if (> al 16) (rounded-up (list 'alloca (list 'bin "add" "u64" n (list 'i (- al 16)))) al) (list 'alloca n))})
       "__builtin_constant_p" {:k :i :t chk/t-int :n '(i 0)}
       "__builtin_object_size" {:k :i :t t :n (list 'i (if (#{0 1} (some-> (second args) lit-res :v)) -1 0))}
       "__builtin_dynamic_object_size" {:k :i :t t :n '(i -1)}
@@ -2482,9 +2676,12 @@
       ;; queue 126: always the checker's constant; __atomic_is_lock_free's when it folded, else the native's call
       "__atomic_always_lock_free" {:k :i :t chk/t-bool :n (list 'i (or (:v r) 0))}
       "__builtin_clear_padding" (clear-padding-call (first args))
-      ("__builtin_isgreater" "__builtin_isgreaterequal" "__builtin_isless" "__builtin_islessequal" "__builtin_islessgreater")
-      (let [[a b] args xa (ex a) xb (ex b)
-            ot (with-types (chk/usual (promoted (res-of a)) (promoted (res-of b))))
+      ("__builtin_isgreater" "__builtin_isgreaterequal" "__builtin_isless" "__builtin_islessequal" "__builtin_islessgreater"
+       "__builtin_isunordered")
+      (let [[a b] args
+            ot (with-types (chk/usual (promoted (res-of a)) (promoted (res-of b))))]
+       (when-not (and (= nm "__builtin_isunordered") (not= :w (kind ot))) ; of doubles: the native
+      (let [xa (ex a) xb (ex b)
             fa (:n (conv xa ot)) fb (:n (conv xb ot))]
        (if (= :w (kind ot))
         ;; a software format (queue 522): quiet, so ordered only after both compare equal to themselves (== raises nothing)
@@ -2494,18 +2691,20 @@
               c (fn [o] (list 'wcmp o w A B))]
           {:k :i :t chk/t-int
            :n (list 'seq (vec (concat ea eb))
+                    ;; isunordered too (c-byval-1222: the native's conversion to double raised its exceptions)
+                    (if (= nm "__builtin_isunordered") (list 'lnot ord)
                     (list 'and ord (case nm
                                      "__builtin_isgreater" (c "gt") "__builtin_isgreaterequal" (c "ge")
                                      "__builtin_isless" (c "lt") "__builtin_islessequal" (c "le")
-                                     (c "ne"))))})
+                                     (c "ne")))))})
         {:k :i :t chk/t-int
          :n (case nm
               "__builtin_isgreater" (list 'fcmp "gt" fa fb)
               "__builtin_isgreaterequal" (list 'fcmp "ge" fa fb)
               "__builtin_isless" (list 'fcmp "lt" fa fb)
               "__builtin_islessequal" (list 'fcmp "le" fa fb)
-              (list 'or (list 'fcmp "lt" fa fb) (list 'fcmp "gt" fa fb)))}))
-      nil))))))
+              (list 'or (list 'fcmp "lt" fa fb) (list 'fcmp "gt" fa fb)))}))))
+      nil)))))))
 
 (defn- seq-node-eff [es e] (if (empty? es) e (list 'ei (list 'seq (vec (conj es e)) '(i 0)))))
 
@@ -3095,8 +3294,10 @@
 (defn- vla-alloc [vsize loc]
   ;; the VLA's size in bytes (its type elaborated: elab's :vsize) on the stack; the storage of the declaration's
   ;; previous execution, and of its block's previous entry, freed (CS106: ci's VlaAlloc, VlaMark)
-  (let [size (list 'is (:size loc) vsize)
-        set (fn [x] (let [st (list 'is (:slot loc) x)]
+  ;; (the stack is 16-aligned: a VLA aligned more takes the difference, its address rounded up, as frame-loc!'s: c-byval-1222)
+  (let [al (:align-up loc)
+        size (cond->> (list 'is (:size loc) vsize) al (list 'bin "add" "u64" (list 'i (- (long (or al 16)) 16))))
+        set (fn [x] (let [st (list 'is (:slot loc) (rounded-up x al))]
                       (list 'x (list 'ei (if-let [m (:mirror loc)] (list 'st "u64" (list 'fp m) st) st)))))]
     (if *vla-block*
       (let [[_ l] (or @*vla-block* (reset! *vla-block* [(new-slot! :i) (new-slot! :i)]))
@@ -3607,6 +3808,7 @@
                            (contains? pure-heads h) (or (and ('#{aget arbace.core/deref} h) (vq? f)) (boolean (some eff args)))
                            (member? h) (or (vq? f) (eff (first args)))
                            (= "__builtin_constant_p" (name h)) false
+                           (= "__builtin_complex" (name h)) (boolean (some eff args)) ; gcc's COMPLEX_EXPR of its parts, no call
                            ;; item 359's round A, family 7 (decision 86, gcc 15.2's answer data/885z f6k, 11: `ud == __builtin_nan
                            ;; (\"\")` folded, ud never referenced): a NaN builtin the checker folds (a quiet NaN's value, a
                            ;; signaling one's :snan-const) is fold_const_builtin_nan's constant, which evaluates nothing
@@ -3919,16 +4121,28 @@
       (walk body))
     (set acc)))
 
-(defn- param-spec [e t]
-  (let [loc (bind-local! e t nil)]
+(defn- param-spec
+  "A parameter's place, where the call stores its argument: a slot, or an offset of the frame. An object aligned above 16 stands at
+  its offset rounded up (:align-up), which a call cannot name: its argument is stored in a place of its own and copied at entry
+  (:param-moves), c-byval-1222: it was stored at the offset not rounded, and read at the address rounded."
+  [e t]
+  ;; an aggregate SysV passes in memory (above 16 bytes) stands in a stack slot, 8-aligned whatever its type's alignment
+  (when (and (= :m (kind t)) (not (var-size? t)) (> (size-of t) 16)) (swap! *f* update :frame #(* 8 (quot (+ (long %) 7) 8))))
+  (let [loc (bind-local! e t nil)
+        off (when (= :mem (:loc loc))
+              (if (:align-up loc)
+                (let [o (frame-alloc! (max 8 (size-of t)) 16)]
+                  (swap! *f* update :param-moves (fnil conj []) (list 'x (list 'ei (list 'copy (mem-loc-addr loc) (list 'fp o) (size-of t)))))
+                  o)
+                (:off loc)))]
     (case (:loc loc)
       :slot-i (list 'pi (:k loc))
       :slot-f (list 'pf (:k loc) (if (f32? t) 1 0))
       :mem (case (kind t)
-             :m (list 'pm (:off loc) "" (size-of t))
-             :w (list 'pw (:off loc) (wty t))
-             :f (list 'pm (:off loc) (fty t) 8)
-             (list 'pm (:off loc) (ity t) 8))
+             :m (list 'pm off "" (size-of t))
+             :w (list 'pw off (wty t))
+             :f (list 'pm off (fty t) 8)
+             (list 'pm off (ity t) 8))
       (refuse :builder "a parameter's place"))))
 
 (def asm-natives
@@ -4116,8 +4330,10 @@
 
 (def ^:dynamic *dead-trace*
   "Item 433's instrumentation: bound to an atom (a vector), each of item 433's folds conj's its name when it decides: :switch-index
-  (a switch's index that folds but is no integer constant expression), :noreturn-433 (__builtin_longjmp, __builtin_return), and
-  :goto-known (a function whose computed gotos all name its own labels). Unbound (nil), nothing."
+  (a switch's index that folds but is no integer constant expression), :noreturn-433 (__builtin_longjmp, __builtin_return),
+  :goto-known (a function whose computed gotos all name its own labels, a label's address taken), :label-addr-only (q17: a
+  function with no computed goto, a label's address taken) and item 442's :case-outside (a reached switch's case label outside
+  its index's own type). Unbound (nil), nothing."
   nil)
 
 (defn- trace! [k] (when *dead-trace* (swap! *dead-trace* conj k)))
@@ -4496,6 +4712,28 @@
                   (when i (trace! :switch-index))
                   i))))
 
+(defn- switch-range
+  "Item 442 (decision 86, gcc 15.2's answers data/c442 q01 to q03): [min max pt] of a switch's controlling expression's own type,
+  before promotion (the SWITCH_EXPR's type, SWITCH_STMT_TYPE: gimplify.cc:2970-2972), when it is narrower than int: _Bool, char,
+  signed or unsigned char, short or unsigned short, neither a bit-field nor an enumeration (their own types gcc reads otherwise:
+  no answer); pt the promoted type, the case values' (c_add_case_label converts them to it). Else nil."
+  [e]
+  (let [r (ex-res e) t (when (:t r) (unq (:t r)))]
+    (when (and t (nil? (:bits r)) (#{:bool :char :schar :uchar :short :ushort} (:k t)))
+      (let [[bits signed] (if (= :bool (:k t)) [1 false] (with-types (chk/int-bits t)))
+            bits (long bits)]
+        [(if signed (- (bit-shift-left 1 (dec bits))) 0)
+         (if signed (dec (bit-shift-left 1 (dec bits))) (dec (bit-shift-left 1 bits)))
+         (promoted r)]))))
+
+(defn- case-outside?
+  "Item 442: whether the case lo ... hi (hi lo for one value), its values converted to the promoted type pt, lies wholly outside
+  [mn mx]: gimple.cc:3314-3380, preprocess_case_label_vec_for_gimple, removes such a label (a value or a range below min_value
+  or above max_value) and clips a range that overlaps the type (`case 250 ... 300` of an unsigned char is 250 ... 255)."
+  [[mn mx pt] lo hi]
+  (let [lo (with-types (chk/wrap lo pt)) hi (with-types (chk/wrap hi pt))]
+    (boolean (and (number? lo) (number? hi) (or (< hi mn) (> lo mx))))))
+
 (defn- dead-run
   "One pass of dead-forms over a function's body, the labels `labels` taken as reached: {:dead :live (IdentityHashMaps) :gotos}."
   [body labels]
@@ -4602,12 +4840,15 @@
                                  cv (when (every? (fn [[lo hi]] (and lo hi)) cs) (switch-index e))
                                  matched (boolean (and cv (some (fn [[lo hi]] (<= lo cv hi)) cs)))
                                  ob @brk os @sw b (volatile! false)]
-                             (vreset! brk b) (vreset! sw {:live l :cv cv :matched matched})
+                             (vreset! brk b) (vreset! sw {:live l :cv cv :matched matched :rng (switch-range e)})
                              (let [bo (blk body false)]
                                (vreset! brk ob) (vreset! sw os)
                                (or bo @b (and l (not dflt) (or (nil? cv) (not matched))))))
                     case (let [w @sw [a b] args lo (int-value a) hi (if b (int-value b) lo)
-                               l (or l (boolean (and w (:live w) (or (nil? (:cv w)) (and lo hi (<= lo (:cv w) hi))))))]
+                               ;; item 442: a label outside the index's own type is no case, reached only as code is
+                               out (and w (:rng w) lo hi (case-outside? (:rng w) lo hi))
+                               _ (when (and out (:live w)) (trace! :case-outside))
+                               l (or l (boolean (and w (:live w) (not out) (or (nil? (:cv w)) (and lo hi (<= lo (:cv w) hi))))))]
                            (mark s l) l)
                     default (let [w @sw l (or l (boolean (and w (:live w) (or (nil? (:cv w)) (not (:matched w))))))]
                               (mark s l) l)
@@ -4634,8 +4875,10 @@
   data/c134 q09): when the function has computed gotos and each names one of its own labels (`goto *&&a`, none in a nested
   function), a label's address taken no longer reaches it: each such goto is a plain edge to its label (tree-cfgcleanup.cc:276-318,
   cleanup_control_flow_bb), and no computed goto is left to reach the others (tree-cfg.cc's make_edges: only the computed gotos
-  reach the labels whose address is taken, FORCED_LABEL, through their factored dispatcher). Anything unexpected: nil (every
-  reference counts)."
+  reach the labels whose address is taken, FORCED_LABEL, through their factored dispatcher). Item 433's q17 (decision 86, gcc
+  15.2's answer data/c433 q17): so too in a function with no computed goto at all, where make_edges makes no dispatcher
+  (handle_abnormal_edges returns early: no block to reach it). A computed goto in a nested function counts as not known.
+  Anything unexpected: nil (every reference counts)."
   [body]
   (try
     (let [asm-goto (volatile! false) addrs (java.util.HashSet.) cgotos (java.util.ArrayList.) own (body-labels body)]
@@ -4650,8 +4893,8 @@
                                  (or (seq? x) (vector? x)) (doseq [y x] (walk y in))
                                  :else nil))]
         (doseq [x body] (walk x false)))
-      (let [known (and (not (.isEmpty cgotos)) (every? true? cgotos))]
-        (when known (trace! :goto-known))
+      (let [known (every? true? cgotos)]
+        (when (and known (not (.isEmpty addrs))) (trace! (if (.isEmpty cgotos) :label-addr-only :goto-known)))
         (loop [labels (cond-> (into (if known #{} (set addrs)) (nested-gotos body)) @asm-goto (into (body-labels body))) n 0]
           (let [{:keys [dead live gotos]} (dead-run body labels)]
             (cond
@@ -4805,7 +5048,7 @@
             _ (when *frames* (swap! *frames* assoc (or (:uname st) (:fn-name st)) (select-keys st [:frame :locals])))]
         (list 'code id (:ni st) (:nf st) (:frame st) (if (:variadic ft) 1 0) (if (f32? rt) 1 0)
               (vec (if sret (cons (list 'pi sret) pspecs) pspecs))
-              (let [body (list 'do (-> (vec chain-pro) (into nl-pro) (into kr-convs) (into apply-pro) (into pvla) (into b)))]
+              (let [body (list 'do (-> (vec chain-pro) (into (:param-moves st)) (into nl-pro) (into kr-convs) (into apply-pro) (into pvla) (into b)))]
                 (if (or (calls-setjmp? body*) (seq nl)) (list 'sjbody body) body)))))
       (catch arbace.lang.ExceptionInfo x
         (throw (ex-info (str (:name e) ": " (.getMessage x)) (ex-data x)))))))))

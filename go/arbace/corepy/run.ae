@@ -27,9 +27,7 @@
       (return s nil))))
 
 (go/method run "run runs frame f from its PC (py.NativeFunc's contract).\n" [^{:tag (* prog)} p ^{:tag (* py/Thread)} t ^{:tag (* py/Frame)} f] :results [py/Object error]
-  (let [(values s err) (.enter p f)
-        pc0 (.-PC f)
-        lasti0 (.-Lasti f)]
+  (let [(values s err) (.enter p f)]
     (when (!= err nil)
       (return nil err))
     (let [steps (.-steps p)]
@@ -192,33 +190,128 @@
                       (return nil err2))
                     (set! s e)))))
             (case [xYieldValue]
-              ;; a generator's yield (pyi's opYieldValue, gen.go): the value handed out, the frame suspended; a frame entered at its
-              ;; yield again (PC set back to Lasti: a generator thrown into or closed, gen.go's genThrow, unexported) runs pyi's
-              ;; instruction, which raises what genThrow holds: AotExec, counted. Queue 795c (L1): a frame resumed at PC Lasti+1
-              ;; onto another yield (x = yield (yield 1)) is no throw: its own step
-              (when (and (== (.-i st) pc0) (== lasti0 pc0))
-                (atomic/AddInt64 (.-cnt st) 1)
-                (return (py/AotExec t f (.-i st))))
+              ;; a generator's yield (pyi's opYieldValue, gen.go): the exception thrown into the frame at this yield raised, else
+              ;; the value handed out (an async generator's wrapped), the frame suspended
+              (when [thrown (py/AotThrown t f)] (!= thrown nil)
+                (return nil thrown))
               (let [v (py/AotPop f)]
+                (when (!= (.-b st) 0)
+                  (set! v (py/AotAsyncYield v)))
                 (set! (.-Suspended f) true)
                 (return v nil)))
+            (case [xYieldFrom]
+              ;; the value the delegate yields handed out, the frame suspended at this instruction; nil: the delegate done, its value
+              ;; on the stack
+              (let [(values y err) (OwnYieldFrom t f)]
+                (when (or (!= err nil) (!= y nil))
+                  (return y err))))
+            (case [xCallEx]
+              ;; as xCall: a Python function's frame pushed comes back as an error the loop runs
+              (when [err (OwnCallEx t f (.-a st))] (!= err nil)
+                (return nil err)))
             (case [xFormat]
-              (when [err (ownFormat f (.-a st) (.-b st))] (!= err nil)
+              (when [err (OwnFormat f (.-a st) (.-b st))] (!= err nil)
                 (return nil err)))
             (case [xBuildString]
-              (when [err (ownBuildString f (.-a st))] (!= err nil)
+              (when [err (OwnBuildString f (.-a st))] (!= err nil)
                 (return nil err)))
             (case [xGetLen]
-              (when [err (ownGetLen f)] (!= err nil)
+              (when [err (OwnGetLen f)] (!= err nil)
                 (return nil err)))
             (case [xLoadBuildClass]
-              (when [err (ownLoadBuildClass f)] (!= err nil)
+              (when [err (OwnLoadBuildClass f)] (!= err nil)
                 (return nil err)))
             (case [xUnpackEx]
-              (when [err (ownUnpackEx f (.-a st) (.-b st))] (!= err nil)
+              (when [err (OwnUnpackEx f (.-a st) (.-b st))] (!= err nil)
                 (return nil err)))
             (case [xGetAwaitable]
-              (when [err (ownGetAwaitable f (.-a st))] (!= err nil)
+              (when [err (OwnGetAwaitable f (.-a st))] (!= err nil)
+                (return nil err)))
+            (case [xGetYieldFromIter]
+              (when [err (OwnYieldFromIter f)] (!= err nil)
+                (return nil err)))
+            (case [xMatchMapping]
+              (py/AotPush f (py/NewBool (py/AotMatchMapping (aget (.-Stack f) (- (.-SP f) 1))))))
+            (case [xMatchSequence]
+              (py/AotPush f (py/NewBool (py/AotMatchSequence (aget (.-Stack f) (- (.-SP f) 1))))))
+            (case [xMatchKeys]
+              (when [err (OwnMatchKeys f)] (!= err nil)
+                (return nil err)))
+            (case [xCopyDictWithoutKeys]
+              (when [err (OwnCopyWithoutKeys f)] (!= err nil)
+                (return nil err)))
+            (case [xMatchClass]
+              (when [err (OwnMatchClass f (.-a st))] (!= err nil)
+                (return nil err)))
+            (case [xWithEnter]
+              (when [err (OwnEnter t f false)] (!= err nil)
+                (return nil err)))
+            (case [xAsyncWithEnter]
+              (when [err (OwnEnter t f true)] (!= err nil)
+                (return nil err)))
+            (case [xWithExcept]
+              (when [err (OwnWithExcept f)] (!= err nil)
+                (return nil err)))
+            (case [xExitInitCheck]
+              (when [err (OwnExitInitCheck f)] (!= err nil)
+                (return nil err)))
+            (case [xGetAiter]
+              (when [err (OwnGetAiter f)] (!= err nil)
+                (return nil err)))
+            (case [xGetAnext]
+              (when [err (OwnGetAnext f)] (!= err nil)
+                (return nil err)))
+            (case [xEndAsyncFor]
+              (when [err (OwnEndAsyncFor f)] (!= err nil)
+                (return nil err)))
+            (case [xCheckEgMatch]
+              (when [err (OwnCheckEgMatch t f)] (!= err nil)
+                (return nil err)))
+            (case [xPrepReraiseStar]
+              (when [err (OwnPrepReraise f)] (!= err nil)
+                (return nil err)))
+            (case [xImportName]
+              (when [err (OwnImportName t f (.-a st) (.-b st))] (!= err nil)
+                (return nil err)))
+            (case [xImportFrom]
+              (when [err (OwnImportFrom t f (.-a st))] (!= err nil)
+                (return nil err)))
+            (case [xImportStar]
+              (when [err (py/AotImportStar f (py/AotPop f))] (!= err nil)
+                (return nil err)))
+            (case [xLoadDictOrGlobal]
+              (when [err (OwnLoadDictGlobal t f (.-a st))] (!= err nil)
+                (return nil err)))
+            (case [xLoadDictOrDeref]
+              (when [err (OwnLoadDictDeref t f (.-a st))] (!= err nil)
+                (return nil err)))
+            (case [xSetupAnnotations]
+              (when [err (OwnSetupAnnotations f)] (!= err nil)
+                (return nil err)))
+            (case [xCallIntrinsic]
+              (when [err (OwnIntrinsic f (.-a st) (.-b st))] (!= err nil)
+                (return nil err)))
+            (case [xListExtend]
+              (when [err (OwnListExtend f (.-a st))] (!= err nil)
+                (return nil err)))
+            (case [xSetUpdate]
+              (when [err (OwnSetUpdate f (.-a st))] (!= err nil)
+                (return nil err)))
+            (case [xDictUpdate]
+              (when [err (OwnDictUpdate f (.-a st))] (!= err nil)
+                (return nil err)))
+            (case [xDictMerge]
+              (when [err (OwnDictMerge f (.-a st))] (!= err nil)
+                (return nil err)))
+            (case [xBuildInterpolation]
+              (OwnInterpolation f (.-a st) (.-b st)))
+            (case [xBuildTemplate]
+              (OwnTemplate f (.-a st)))
+            (case [xDeleteAttr]
+              (when [err (py/AotDeleteAttr f (.-i st) (py/AotPop f) (.-a st))] (!= err nil)
+                (return nil err)))
+            (case [xPrintExpr]
+              (when [err (py/AotPrintExpr t (py/AotPop f))] (!= err nil)
                 (return nil err)))
             (case [xReturn]
               (return (py/AotReturn f)))

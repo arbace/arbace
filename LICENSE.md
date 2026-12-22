@@ -1324,6 +1324,11 @@ stored. Files named "own" are Arbace's own (EPL 1.0).
   coefficients are the LLVM Project's, Cephes' and Eigen's as `PolynomialApproximation.cpp` credits them), with
   `test/mlir/math_passes_check.ae` (the driver built from track L's port of `7b83bcd66`); `test/mlir/math-passes.edn` and
   `test/mlir/math-passes/` are own.
+- MLIR on the core: `arbace/kernel/mlirflat/rt.c.ae` (`mlir/include/mlir/ExecutionEngine/RunnerUtils.h`,
+  `mlir/lib/ExecutionEngine/RunnerUtils.cpp`, `mlir/lib/Conversion/ComplexToStandard/ComplexToStandard.cpp`,
+  `mlir/lib/Conversion/ComplexCommon/DivisionConverter.cpp`) and the runtime verification's checks in `arbace/kernel/mlirflat.ae`
+  (`mlir/lib/Transforms/GenerateRuntimeVerification.cpp` and the dialects' `RuntimeOpVerification.cpp`), whose lowering is Arbace's
+  own.
 - m2g, mliri's AOT level: `go/arbace/mliri/m2g.ae`, `test/mlir/mliri-driver/go/arbace/mliridriver/m2gcases.ae`,
   `bin/lib/repr-mlir/aot.bash`, `test/mlir/mliri-own/branches.mlir` and
   `test/mlir/{controls-eval-aot.edn,controls-m2g.tsv,divergences-eval-aot.edn,eval-aot-essential.txt}` are Arbace's own;

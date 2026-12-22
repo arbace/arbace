@@ -16,8 +16,47 @@
 ;; ---------------------------------------------------------------------------------------------------------------------
 ;; the table
 
+(defn- in-thread
+  "f's value from a thread of its own, a delay to be forced for it. Not a future: the agents' pool keeps a program alive for a minute after its
+  end, and every tool that assembles would need shutdown-agents."
+  [f]
+  (let [p (promise) t (Thread. ^Runnable (bound-fn* (fn [] (deliver p (try [(f) nil] (catch Throwable e [nil e]))))))]
+    (.setDaemon t true)
+    (.start t)
+    (delay (let [[v e] @p] (if e (throw e) v)))))
+
+(defn- section-reads
+  "The table's text s cut into pieces read each by a thread, a vector a section, in the
+  file's order: [[KEY MAP? [DELAY-OF-ITS-ITEMS ...]] ...], nil when s is not laid
+  out as arbace.asm.amd64.gen writes it (a section's key on its line, its bracket on the next, an entry a line indented by
+  two, its closing bracket indented by one). A section's lines go in pieces of about half a MiB, each read as one vector."
+  [^String s]
+  (let [head (re-matcher #"\n[{ ](:[a-z-]+)\n ([\[{])\n" s)
+        size 524288]
+    (loop [out [] at 0]
+      (if (.find head (int at))
+        (let [map? (= "{" (.group head 2)) from (dec (.end head))
+              to (.indexOf s (if map? "\n }" "\n ]") from)]
+          (when-not (neg? to)
+            (recur (conj out [(keyword (subs (.group head 1) 1)) map?
+                              (loop [a from fs []]
+                                (if (>= a to) fs
+                                    (let [b (.indexOf s "\n  " (int (min to (+ a size)))) b (if (or (neg? b) (> b to)) to b)]
+                                      (recur (long b) (conj fs (in-thread (fn [] (read-string (str "[" (subs s a b) "\n]")))))))))])
+                   (long to))))
+        (when (and (seq out) (re-matches #"\s*[}\]]\}\s*" (subs s at))) out)))))
+
+(defn- read-table
+  "The table's map: its sections' pieces read side by side (45000 rows of 16 MB: the reader's 5 s are most of a small
+  program's emission, CR12-P75), or the text read whole when it is laid out otherwise."
+  [^String s]
+  (if-let [ss (section-reads s)]
+    (into {} (for [[k map? fs] ss]
+               [k (if map? (into {} (for [f fs p (partition 2 @f)] (vec p))) (into [] (mapcat deref) fs))]))
+    (read-string s)))
+
 (defn- load-table [^String path]
-  (let [t (read-string (slurp path))
+  (let [t (read-table (slurp path))
         classes (into {} (for [[k v] (:classes t)]
                            [k (cond (vector? v) (if (.startsWith ^String k "reg:") (set v) v) :else v)]))
         regs (:regs t)
@@ -30,10 +69,12 @@
 
 (def ^:private tables (atom {}))
 
+(defn table-path [] (or (System/getenv "REPR_ASM_TABLE") "asm/amd64/table.edn"))
+
 (defn table
   "The table at `path` (REPR_ASM_TABLE, else asm/amd64/table.edn), read once."
-  ([] (table (or (System/getenv "REPR_ASM_TABLE") "asm/amd64/table.edn")))
-  ([^String path] (or (get @tables path) (let [t (load-table path)] (swap! tables assoc path t) t))))
+  ([] (table (table-path)))
+  ([^String path] @(or (get @tables path) (get (swap! tables update path #(or % (delay (load-table path)))) path))))
 
 (def ^:dynamic *t* nil)
 ;; .code16gcc: 16-bit mode, matched as 32-bit (X86AsmParser's Code16GCC)
