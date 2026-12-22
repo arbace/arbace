@@ -19153,3 +19153,286 @@ The control, test/core/kernel/python-units-key-test.bash (run by python-run-samp
 edit to arbace/kernel.ae alone, and one to arbace/kernel/control.ae, each move the key and make the store again; an edit to a
 namespace not loaded (arbace/kernel/haskell.ae) moves nothing; another host's bytes move the digest. Before 795c the
 control.ae case fails (the key the hand list's).
+
+## 34. The passes over the flat dialect
+
+One representation is worth having when one transformation serves every crop. §7 gave the operations declared effects "so that a
+pass may move, merge or remove a value"; this section is the first use: `arbace.kernel.passes` (`arbace/kernel/passes.ae`), five
+passes over the flat dialect (§10), off everywhere by default. C is the crop it is measured on; any crop lowered to flat has it.
+
+### 34.1 What a pass is
+
+- **A pass is a function from a unit to a unit.** A pass list is composed over the units' files: the evaluator (§12),
+  arbace.kernel.flatc, arbace.kernel.native and the lowering to the node program read what it writes as any unit, and none of
+  them changes.
+- **What it may do is the operations' to say, never a list of names in the pass.** An operation's *facts* are read off its body
+  (arbace.kernel.flat's `bodies`, the static choices of its attributes taken): the slots it reads and writes, the memory read
+  (`:rd-mem`) and written (`:wr-mem`), a trap or a fault (`:trap`), a floating exception's sticky flag (`:fenv`), a value of its
+  frame's (`:frame`). An operation with no body has its definition's (test/core/flat.edn): a terminator or a join is `:control`,
+  one with regions its regions' facts when it is `:recursive`, and anything else `:unknown`, which is every effect. A loop has
+  `:loops`: it may not end. The one table is of the *bodies' vocabulary* (`head-facts`: what a Go operator or a runtime call of
+  the bodies may do), and a head it does not list is `:unknown`, so that a new body is never optimised by mistake.
+- **The two sources are held together**: every fact of a body must be declared by its operation's definition (`check`; 60 bodies),
+  the control a body with a load in `num.conv`.
+- **CRS9 (b)**: nothing is concluded from undefined behaviour. Integers wrap, a division by zero traps where it did, a load whose
+  value nothing uses may fault and so stays, a load is not moved over a store (no aliasing rule is assumed), and a loop with
+  nothing in it is not assumed to end.
+
+**Who may enter is never read off the commands that name a label.** A label's address is a number: a static's table holds it
+(written by the unit's `init` command, not the function's), memory or an argument carries it, a difference of two makes it again.
+So a `goto *` (cf.indirect-br) is taken to reach every label of its function, whatever takes their addresses; without one a
+label is entered only by the jumps and switches that name it, which are the function's own. The first version looked for a taken
+address in the function's own command, and `forward` miscompiled a loop entered through a static table (found by the non-author
+review; `direct-only` is that version, kept as a mutant). The other passes ask nothing of who enters: `sink` and the dead stores
+stop at any label, `fold` keeps any part with one, `inline` refuses a leaf with a label, a label's address or a `goto *`.
+
+Two questions decide everything: `droppable?` (a value nothing uses may go when its facts are only reads and its frame's) and
+`conflict?` (two evaluations keep their order when one writes what the other reads or writes; when both may trap, or one traps
+and the other writes memory or raises a flag; when one is unknown or may not end and the other is more than the frame's own;
+when either is control). A frame's slots are private to an activation, no operation yields a slot's address, so an unknown call
+does not touch them; a function that calls setjmp is entered again with them changed, and forward, sink and the dead places skip
+it (`:reentry`, counted).
+
+### 34.2 The passes
+
+A block is worked on as its expression trees: each value's operation under the one operation that uses it, the roots in order.
+
+| pass | what it does |
+|---|---|
+| `fold` | an operation of constants is evaluated by its own body, read by a small interpreter with Go's typed arithmetic; a trap, a NaN (its flag) and a head the interpreter does not know give no value, and the operation stays. A conversion to a type its operand is within goes. A branch, `scf.and`/`or`/`elvis` on a constant is its taken arm, a loop whose condition is false at entry goes, unless a label in the dropped part can be jumped to |
+| `forward` | a slot's known value (a constant, or a copy of another slot) at its reads, followed through the structured regions in the order they run: both arms meet, a loop starts from what it does not write, a label from nothing; a loop or a switch with a label a jump outside it may reach starts from nothing too, and in a function with a `goto *` every label may be reached |
+| `sink` | a slot written once and read once: the value at its read, when nothing evaluated between conflicts with it and the read is not in a branch or a loop |
+| `dead` | a value nothing uses, an operand kept for its effect alone, a store to a slot nothing reads, a store written over before it is read, empty branches, scopes in scopes |
+| `inline` | a call by index of a *leaf*: a function with no frame, memory, trap, unknown call, label, wide value or setjmp, at most 64 operations, its returns a value of nested `scf.if`s. Its slots are new ones of the caller, the parameters stored right to left as the call evaluates them, an `f32` rounded, a slot read before it is written zeroed, as a frame is. Every call that stays is counted by its reason |
+
+The first step's list: inline, dead, forward, fold, dead, sink, forward, fold, dead, sink. The second step adds `promote`, `cse` and
+`inline-untraced` (§34.9) and gives the default list its present form (§34.10).
+
+### 34.3 The contract
+
+What a list gives is held to four things, else refused by name:
+
+- the kernel's shape and identity (`unit-problems`, §3-§6);
+- a later version of the unit it took (`succession-problems`, §6): an operation that stays keeps its id, a new one takes a new
+  id above `:next-id` with `:from` the ids it stands for;
+- §10.4's order: values block-local, used once, in ci's evaluation order (by construction, the block being written from its
+  trees, the names numbered as the raising numbers them) and the regions' shapes (one statement in a branch, one effect in a
+  loop's step);
+- the lowering to the node program accepts it, so ci runs it as well.
+
+An empty list gives the unit's text byte for byte (`check`, c-sample and pass-sample).
+
+### 34.4 Provenance and the key
+
+The unit's header says what it went through: `:source {... :passes ["inline/1" "dead/1" ...]}`, name and version; a change of
+what a pass gives takes a new version. A stage's key is its input's key with that list. `inline` depends on the functions a
+command calls, so its key is by content (`:content`, the callees' included); the other four depend on the command alone
+(`:name`). `pass-key` gives both. No driver stores a passed unit yet.
+
+### 34.5 The commands
+
+`bin/core-kernel passes run ROOT UNIT OUT [--passes LIST]` (its usage the namespace's text), `passes-sample` (the judge), and
+`--passes LIST` on `flat` and `native`: each unit passed before it runs, then judged as without. `--record` with `--passes` is
+refused.
+
+### 34.6 The judge
+
+- **A program's runs** on the evaluator before and after, equal in status, output and fault line (the trace included):
+  pass-sample.c (a case a rule) with 4 arguments, native-sample.c with 7.
+- **The folds against the evaluator**: a generated unit compares 7,598 constant operations (each operator, type and edge value the
+  interpreter folds), evaluated, with the value it gives; an operation it leaves is not in the count.
+- **Twelve rules broken** (`mutants`), each caught by a run of pass-sample: `lost-wrap`, `fold-trap`, `drop-store`, `drop-trap`,
+  `store-over-load`, `stale-copy`, `loop-kill`, `label-keep`, `direct-only`, `closed-region`, `shared-slots`,
+  `param-order`.
+
+- **Three programs with their library** (musl), `flat --passes all --corpus compcert --only` fannkuch, lists and nbody: each equal
+  to ci's run of the program as raised and to gcc's record, their 26,327, 26,087 and 31,092 operations 18,958, 18,749 and 21,406.
+
+Equal runs show the cases they reach, not every unit's: the whole run corpora have not been run with `--passes`, and `native
+--passes` has not been run (native-sample, passed by hand, runs natively as before).
+
+### 34.7 Measured (2026-12-22, x86_64, a shared host, load 10 to 30)
+
+Operations, static: c-sample 295 to 227, pass-sample 1,163 to 979, native-sample 6,160 to 5,156 (14 calls inlined).
+native-sample's four compute-heavy programs, wall time in ms, the best of 5 runs, the unit's load included (about 60 for the
+evaluator, 100 natively, 9 for Go):
+
+| program | evaluator | flatc's Go | native |
+|---|---|---|---|
+| `k` (a sieve, array sums) | 3,043 to 2,213 | 105 to 110 | 196 to 175 |
+| `b` (the same with a leaf's call, fib) | 3,035 to 1,810 | 156 to 85 | 200 to 171 |
+| `f` (floating point) | 448 to 387 | 27 to 27 | 172 to 162 |
+| `c` (2,000,000 calls of a leaf) | 929 to 292 | 77 to 15 | 157 to 135 |
+
+Inlining is what pays in compiled code (`b`, `c`): Go's compiler already does the rest within a function (`k`, `f`: no gain, `k`
+within the noise). Natively each gains 10 to 30 ms, on a shared host, of which the loads are 100. The evaluator gains by every
+operation removed. The passes take about 5 s over native-sample's 6,160 operations on stage 0, and as much again for reading,
+checking and printing: too slow to be a default for a program with its library.
+
+### 34.8 Decisions (not ruled)
+
+- **PS1, the slot an operation with no body reads** (`core.return`'s `:slot`, the aggregate's result). (a) **A one-row table in
+  the namespace (`slot-attrs`)**; (b) a key of flat.edn's definition, its proper place, which moves the dialect's hash and every
+  record that holds it. *Recommended: (a) now, (b) with the next change of flat.edn.*
+- **PS2, a leaf that may trap or touches memory.** (a) **Not inlined: a fault's line names the functions called, and the inlined
+  one's name would be missing**; (b) inlined with the call's location kept for the trace, which needs the evaluator's trace to
+  read it. *Since §34.9 a leaf whose traps the call discharges is inlined; the rest is PS9.*
+  *Recommended: (a), then (b): 8 of native-sample's calls and 44 of an AES program's are refused by the trap, more by a
+  frame in memory.*
+- **PS3, the floating exceptions' flags.** The bodies' arithmetic sets a sticky flag no definition of flat.edn declares. (a) **The
+  flag is a fact of the body (`:fenv`), kept in order and never dropped**; (b) a resource `:fenv` declared in flat.edn.
+  *Recommended: (a) now, (b) with PS1 (b).*
+- **PS4, `core.va-start`** may fault through its operand, and its definition has no `:unwind`. *Recommended: declare it with PS1
+  (b)*; the check names it as the one known exception.
+- **PS5, the stack's end.** An inlined call no longer takes its 16 bytes of ci's stack nor counts in its depth, so a program that
+  overflows the stack does so later. (a) **Accepted: the depth a program faults at is no promise of the dialect**; (b) no
+  inlining in a function that may recurse. *Recommended: (a).*
+- **PS6, threads.** ci may switch threads at a call. (a) **A unit that names the thread-starting native (`__clone`) has nothing
+  inlined**; (b) inlining there too, the switch points not being promised. *Recommended: (a) until (b) is asked for.*
+
+Not built, by name (frame memory to slots and common subexpressions since then: §34.9): `scf.switch` on a constant;
+inlining of a leaf with a label, a loop with a return in it, a frame or memory; loop-invariant code.
+
+### 34.9 The second step: the rules, written before the code
+
+Three passes of arbace.kernel.passes: `promote` (frame memory to slots), `cse` (a value computed once), and `inline` for leaves
+that touch memory or may trap. All three read §34.1's facts and follow control with `forward`'s own walk (one function, `flow`), so
+that a label, a loop, a `goto *` mean the same to each.
+
+**What is assumed of a frame** (PS7): the address of a byte of a running frame is had only from that activation's `flat.frame`
+operations and arithmetic on what they give. When none of it is stored, passed, returned, compared or indexed, no load, store or
+call elsewhere reaches the frame. A program that reaches it by running off another object or by a number it made up is not
+covered. Nothing else is taken from undefined behaviour: no aliasing by type, no bounds of an object inside a frame (a unit does
+not say where one object ends), no "a loop ends".
+
+**`promote`** makes a slot of a *place*, an offset of the frame with a width. It is legal when:
+
+- *P1, no address escapes*: every `flat.frame` of the function is the address (or, with constants added, part of the address) of a
+  plain load or store that stays inside the frame. One other use, an indexed one included, and the whole function is left: from an
+  address in hand any byte of the frame is a constant away.
+- *P2, one width*: every access that overlaps the place has its offset, its width and its class (integer or float; there is no
+  operation from a float's bits to an integer's). The type may differ in its sign: the slot holds what was stored, wrapped to the
+  store's type, and a load wraps it to its own. A bit-field, a wide value, a copy or a clearing of memory is not a plain access.
+- *P3, no uninitialised read*: a store of the place comes before every load of it on every path. The memory would give what an
+  earlier call left there, a slot 0. A label starts from the stores no jump can have skipped (those before the function's first
+  control), a loop's body gives its exit nothing.
+- *P4, no second entry*: a function that calls setjmp is left.
+- *P5, no other writer*: a function with a parameter in memory, with a varargs area, or that allocates on the stack is left.
+- `volatile` is not in a unit. A place that passes P1 has no other observer (a handler or a thread would need its address), so it
+  loses nothing.
+- A function none of whose operations names its frame any more has `:frame 0`, and is a leaf for `inline` if the rest allows.
+
+**`cse`** keeps the first value of an expression in a slot and reads it where the same expression comes again. It is legal when:
+
+- *E1, the expression does nothing*: its facts are reads of slots and memory, traps, flags and its frame's values. No write, no
+  call, no region, no wide value.
+- *E2, it was evaluated on every path to here*, by `flow`: an arm's values end with the arm, a label starts from nothing, a loop
+  from what neither it nor its body can change.
+- *E3, nothing it read has changed*: a write of a slot it reads ends it; a write of memory ends it when one of its loads may
+  overlap (kept only when both addresses are the same expression plus constants and the byte ranges are disjoint); a call or
+  anything unknown ends it when it loads memory or raises flags (a call may clear them).
+- *E4, a trap may be shared, never moved*: the first evaluation stays where it was; it did not trap, or the second is not reached
+  (ci never resumes after a fault). With what it read unchanged the second would not trap either.
+- A store followed by a load of the same place and type gives the load the store's value, by the same rules.
+- *Other observers*: a thread or a handler of ci runs only at a call or at a fault, so between two calls a load repeated reads the
+  same. `volatile` gives no more than that under ci. A host that lets threads run in parallel would need the unit to say it.
+
+**`inline` and traps** (PS2). A trap or a fault keeps its place among outputs, writes and other traps by construction, since the
+body stands where the call stood and `conflict?` holds it there. What an inlined trap loses is the callee's name in the fault's
+line. So:
+
+- *L1, the default*: a leaf that loads, stores or divides is inlined at a call only when each of its traps is *discharged* there: the
+  address is a parameter the body never writes, plus a constant, and the argument is an address of the caller's frame with the
+  bytes inside it; a divisor is a constant other than 0 and -1. The trace cannot change, since nothing left can trap.
+- *L2, by name only* (`inline-untraced`, not in the default list): any leaf with loads, stores and divisions. Status, output, the
+  kind of fault and its address stay; the names of inlined functions are missing from the trace.
+
+### 34.10 As built
+
+`promote`, `cse`, `inline` (version 3) and `inline-untraced`, over one walk of control (`flow`) that `forward` uses too. `forward` now
+carries an address of the frame as it does a constant, and `fold` adds constants to one, so that a pointer to a local, passed to a
+leaf that is inlined, ends as a plain access of the local, which `promote` then takes. The default list: fold, forward, dead,
+promote, inline, dead, forward, fold, dead, promote, forward, fold, dead, cse, sink, forward, fold, dead, sink.
+
+`cse` shares an expression of at least 3 operations, reads the slot the value was already stored in when there is one, and gives a
+load the value of a store before it.
+
+The judge (`passes-sample`, 30 judged): pass2-sample.c beside the samples of §34.6, and a mutant for each rule: `promote-escape`
+(P1), `promote-width` and `promote-wrap` (P2), `promote-unset` (P3), `cse-arm` (E2), `cse-slot`, `cse-home`, `cse-store`, `cse-width`,
+`cse-call` (E3), `inline-trace` (L1); the walk's `loop-kill`, `label-keep`, `direct-only` and `closed-region` serve all three.
+Without a mutant, held by reading alone: P4 (the evaluator keeps a slot over a longjmp as it keeps memory, so no run of it can tell),
+P5, and a flag cleared by a call (E3's `:fenv`: it needs the library).
+
+LIST8's programs and TORTURE62's (69 in all, each with its library), passed whole and run on the evaluator: 69 equal in status, output
+and fault line to the unit as raised. The other corpora are not run.
+
+### 34.11 Measured (2026-12-22, x86_64, a shared host, load about 30)
+
+**What each pass is worth, by level**: test/core/kernel/pass-bench.c, four loops of 2,000,000 turns, one a case; wall ms, the best of
+5, the unit's load included (about 50 on the evaluator and natively, 10 for Go). "without" is the default list less that pass.
+
+| loop | level | as raised | first step's list | default | without promote | without cse | with inline-untraced |
+|---|---|---|---|---|---|---|---|
+| `p`, a struct's fields | evaluator | 1,115 | 713 | 403 | 673 | 396 | 416 |
+| | Go | 111 | 123 | 15 | 119 | 15 | 16 |
+| | native | 131 | 112 | 82 | 126 | 79 | 67 |
+| `e`, one address computed again | evaluator | 826 | 707 | 499 | 487 | 762 | 484 |
+| | Go | 54 | 51 | 38 | 36 | 59 | 40 |
+| | native | 91 | 82 | 91 | 75 | 83 | 86 |
+| `o`, a leaf over two locals | evaluator | 1,647 | 599 | 477 | 608 | 510 | 431 |
+| | Go | 122 | 76 | 17 | 90 | 15 | 16 |
+| | native | 108 | 100 | 77 | 82 | 61 | 70 |
+| `l`, a leaf that loads | evaluator | 1,066 | 943 | 1,006 | 954 | 950 | 362 |
+| | Go | 81 | 76 | 75 | 82 | 76 | 24 |
+| | native | 99 | 86 | 90 | 93 | 94 | 76 |
+
+- **promote** pays most where the unit goes on to Go, whose compiler keeps a slot in a register and cannot do so with ci's memory:
+  8 times on `p`, 5 on `o`. On the evaluator 1.7 and 1.3 times.
+- **cse** pays on the evaluator (1.5 times on `e`) and in Go (1.5).
+- **inline-untraced** is the only one that helps `l`: about 3 times on both. It is what PS9 decides.
+- **Natively** nothing but `p` is clear of the noise, which is some 15 ms here: a slot is still memory there until a register
+  allocator, and a load costs the same from either.
+
+**On programs**, the evaluator's user time, the best of 3: compcert/fft 21.6 s to 16.7, binary-trees 0.46 to 0.32,
+long-double-load 0.27 to 0.16; LIST8 but its torture program 23.1 s to 17.8; TORTURE62 7.2 s to 6.5, most of it the units' load.
+Operations over the 69 units: 711,429 to 561,071.
+
+**On those same units promote does almost nothing: 4 places.** They are mostly musl, and what keeps its frames in memory is (counted in
+both runs of the pass, so about twice the functions): a long double parameter or a varargs area 696, an address that escapes 544, a place
+read at another width or class 416 (`union { double f; uint64_t i; }`), a read that may come first 208. The first and third are the
+dialect's to change, not the pass's: there is no wide slot, and no operation from a double's bits to an integer.
+
+**Cost**: about 7 s for 8,400 operations on stage 0 and 6 more to read, check and print, at this load; a program with its library
+30 to 100 s. That is what stands between the passes and a default.
+
+### 34.12 What a register allocator may assume (CR12-P61 (b))
+
+- A slot is read and written only by the operations whose bodies have its hole (and `core.return`'s `:slot`, PS1). It has no address, so no
+  call, load, store or thread reaches it.
+- A shared value's slot (`cse`) has one store, which comes before each of its reads on every path; a promoted place's slot is stored
+  before each read. A slot the crop made may be read first, and is then 0.
+- In a function that calls setjmp nothing here was done to its slots, and a longjmp enters it again after any call: a slot live there must
+  be in the frame at every call. Every label of a function with a `goto *` may follow any of them.
+- Control does not come back after a fault, so no slot has to be in the frame for one, except as an operation run as its evaluator step
+  reads it (arbace.kernel.native's own rule).
+- A slot is 64 bits, its value's range not recorded; frame memory that is left was refused for one of §34.9's reasons, and may be kept in a
+  register only under the same rules.
+
+### 34.13 Decisions of the second step (not ruled)
+
+- **PS7, what reaches a frame.** (a) **Only addresses that come from the activation's own `flat.frame`; one that escapes keeps the whole
+  frame in memory**; (b) by object: an address of one object does not reach another, which needs the objects' extents in the unit and takes
+  running off an object as undefined (against CRS9 (b)); (c) nothing assumed, no promotion. *Recommended: (a).* It is itself an
+  assumption about pointers made from nothing or run off another object.
+- **PS8, a frame's size after promotion.** (a) **0 when nothing names the frame**, so the function is a leaf and later frames lie elsewhere
+  on the stack: addresses printed, and what uninitialised memory holds, may differ from the raised unit's; (b) the size kept.
+  *Recommended: (a)*, as PS5.
+- **PS9, a leaf's name in a fault's line.** (a) **Kept: only discharged leaves inlined by default, `inline-untraced` by name**; (b)
+  `inline-untraced` the default, the line naming fewer functions; (c) the trace taught to read the call's location. *Recommended: (a) now,
+  (c) next*, for the 3 times of `l`.
+- **PS10, memory between calls.** `cse` takes memory to change only at the function's own writes and at calls, as ci's threads and handlers
+  run; a unit does not say `volatile`. (a) **Accepted, ci's semantics being the dialect's**; (b) a mark on volatile accesses, raised from C.
+  *Recommended: (a), (b) before any level runs threads in parallel.*
+
+Not built: a wide slot, a bit cast, a parameter in memory made a slot, a copy or clearing of a struct split into its fields (each of
+these keeps functions out of `promote`), values shared between a loop's turns, stores dropped from memory.

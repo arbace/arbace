@@ -1,0 +1,63 @@
+# The core's passes (doc/core/SPEC.md §34, arbace.kernel.passes): sourced by bin/core-kernel, never run.
+
+# the samples' runs: FILE ARG... (- for none); native-sample's arguments are its traps, its bench's and fbench's sums
+passes_runs='pass-sample - d e l
+pass2-sample - n
+native-sample - d o s l J V'
+
+# passes_judge DIR NAME ARG...: DIR/NAME.core's runs on the evaluator against test/core/kernel/NAME.core's, their statuses,
+# outputs and fault lines (its trace included); the arguments whose runs differ
+passes_judge() {
+  local d=$1 f=$2 a out=; shift 2
+  for a in "$@"; do
+    [ -f "$work/passes/$f-$a.ev" ] || nat_one 60 "$root/test/core/kernel/$f.core" ${a#-} | cut -f1-4 > "$work/passes/$f-$a.ev"
+    [ "$(nat_one 60 "$d/$f.core" ${a#-} | cut -f1-4)" = "$(cat "$work/passes/$f-$a.ev")" ] || out="$out $a"
+  done
+  echo "$out"
+}
+
+# run_passes_sample: the light checks (passes check), each sample's runs before and after the whole list equal, the folds' own
+# judge, and every mutant caught by a run of pass-sample or pass2-sample (or, the folds' two, by the folds' judge as well)
+run_passes_sample() {
+  local pw=$work/passes n=0 bad=0 l f d m st
+  "$root/bin/lib/core/flat-build" --ensure >&2 || return 1
+  rm -rf "$pw"; mkdir -p "$pw/after" "$pw/mutant"
+  arbace_tool -p "$root/test" -m arbace.kernel.passes check "$root" || bad=$((bad + 1))
+  while read -r f l; do
+    n=$((n + 1))
+    m=$(arbace_tool -m arbace.kernel.passes run "$root" "$root/test/core/kernel/$f.core" "$pw/after/$f.core") || { echo "   FAIL $f: not passed"; bad=$((bad + 1)); continue; }
+    d=$(passes_judge "$pw/after" "$f" $l)
+    if [ -z "$d" ]; then echo "   ok   $f: its runs ($l) the same after the passes: ${m#*passes: }"; else echo "   FAIL $f: the runs$d differ after the passes"; bad=$((bad + 1)); fi
+  done <<< "$passes_runs"
+  for m in - lost-wrap fold-trap; do
+    n=$((n + 1))
+    d=$(arbace_tool -m arbace.kernel.passes folds "$root" "$pw/folds.core" $( [ $m = - ] || echo "--mutate $m" )) || { echo "   FAIL folds $m: not written"; bad=$((bad + 1)); continue; }
+    st=$(nat_one 60 "$pw/folds.core" | cut -f1)
+    case $m:$st in
+      -:0) echo "   ok   folds: ${d#*folds: }, each the evaluator's value" ;;
+      lost-wrap:1|fold-trap:136) echo "   ok   control folds $m: status $st" ;;
+      *) echo "   FAIL folds $m: status $st"; bad=$((bad + 1)) ;;
+    esac
+  done
+  for m in $(arbace_tool -m arbace.kernel.passes mutants); do
+    n=$((n + 1))
+    d=
+    while read -r f l; do
+      [ -z "$d" ] && [ "$f" != native-sample ] || continue
+      arbace_tool -m arbace.kernel.passes run "$root" "$root/test/core/kernel/$f.core" "$pw/mutant/$f.core" --mutate "$m" > "$pw/$m.log" 2>&1 \
+        || { echo "   FAIL control $m: $f not passed: $(head -1 "$pw/$m.log")"; bad=$((bad + 1)); continue; }
+      d=$(passes_judge "$pw/mutant" "$f" $l); [ -z "$d" ] || d=" $f$d"
+    done <<< "$passes_runs"
+    if [ -n "$d" ]; then echo "   ok   control $m: caught by$d"; else echo "   FAIL control $m: passed"; bad=$((bad + 1)); fi
+  done
+  # inline-untraced: a leaf's fault keeps its status, output, kind and address, and loses the leaf's name
+  n=$((n + 1))
+  arbace_tool -m arbace.kernel.passes run "$root" "$root/test/core/kernel/pass2-sample.core" "$pw/mutant/pass2-sample.core" \
+    --passes fold,forward,dead,promote,inline-untraced,dead,forward,fold,dead > "$pw/untraced.log" 2>&1
+  d=$(passes_judge "$pw/mutant" pass2-sample -)
+  l=$(nat_one 60 "$pw/mutant/pass2-sample.core" n | cut -f1-4)
+  if [ -z "$d" ] && [ "$l" = "$(sed 's/ in second < main$/ in main/' "$pw/pass2-sample-n.ev")" ]; then echo "   ok   inline-untraced: pass2-sample's runs the same but the leaf's name in the fault's line"
+  else echo "   FAIL inline-untraced:$d; the fault $(tr '\t' ' ' <<< "$l")"; bad=$((bad + 1)); fi
+  echo "core.kernel passes sample: $n judged, $bad bad"
+  [ $bad = 0 ]
+}
