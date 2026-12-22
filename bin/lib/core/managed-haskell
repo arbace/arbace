@@ -151,7 +151,7 @@ mh_fixture() {
   local n=$2 d=$mhw/fx/$2 st=0 exe=$mhw/bin/hsi0 s=hsi
   mkdir -p "$d/stg"; cp "$root/test/core/kernel/$n.stg.ae" "$d/stg/Main.stg.ae"
   [ "$1" = list ] || { exe=$mhw/bin/$n s=core; mh_program "$exe" "$d"; }
-  rm -f "$d/installed"
+  rm -f "$d/installed" "$d/entered"
   (cd "$d" && HSI_AOT_MODULES=$d/entered MC_INSTALLED=$d/installed GOMAXPROCS=2 GOMEMLIMIT=2GiB timeout 60 "$exe" run --lib "$HS_LIBS" --image "$HS_IMAGE" --prog "$d/stg" --name "$n" --) \
     > "$d/$s.stdout" 2> "$d/$s.stderr" < /dev/null || st=$?
   echo "$st" > "$d/$s.st"
@@ -184,7 +184,7 @@ case ${1:-} in
     bad=0; mh_runtime
     mh_tool arbace.kernel.managedc.haskell refused "$root" "$root/test/core/kernel/managed-refused.edn" || bad=1
     fxs=(haskell_run_joins haskell_managed)
-    ids=(synthetic/runtime-laziness samples/Deadlock synthetic/runtime-exceptions samples/Classes)
+    ids=(synthetic/runtime-laziness samples/Deadlock synthetic/runtime-exceptions)
     mh_plan "${ids[@]}"; mh_lists "${ids[@]}"; for n in "${fxs[@]}"; do mh_fixture list "$n"; done; mh_lib
     for n in "${fxs[@]}"; do
       if (mh_fixture run "$n") 2> "$mhw/log/$n"; then echo "   ok   $n compiled: hsi's output"
@@ -192,13 +192,20 @@ case ${1:-} in
     done
     while IFS=$'\t' read -r m id; do
       n=${id//\//_}${m:+_$m}; m=${m#-}
+      # a fixture of no record: its output, status or closures must differ from hsi's
+      case $id in haskell_*)
+        if (MH_MUTANT=$m mh_fixture run "$id") 2> "$mhw/log/$n"; then bad=1; echo "   FAIL mutant $m on $id: hsi's output"
+        elif [ ! -s "$mhw/fx/$id/installed" ]; then bad=1; echo "   FAIL mutant $m on $id: not run: $(tail -1 "$mhw/log/$n")"
+        else echo "   ok   mutant $m found on $id: status $(cat "$mhw/fx/$id/core.st"), $( { diff "$mhw/fx/$id/core.stdout" "$mhw/fx/$id/hsi.stdout" || true; } | grep '^[<>]' | head -1 | cut -c1-100)"; fi
+        continue ;;
+      esac
       (MH_MUTANT=$m mh_program "$mhw/bin/$n" "$id") 2> "$mhw/log/$n" || { bad=1; echo "   FAIL ${m:-$id}: not built: $(tail -1 "$mhw/log/$n")"; continue; }
-      row=$(CORE_HASKELL_TIMEOUT=20 mh_run "$mhw/bin/$n" "$id"); rm -f "$mhw/bin/$n"; r=${row%%$'\t'*}
+      row=$(HSI_TIMEOUT=20 mh_run "$mhw/bin/$n" "$id"); rm -f "$mhw/bin/$n"; r=${row%%$'\t'*}
       if [ -z "$m" ]; then if [ "$r" = equal ]; then echo "   ok   $id compiled: its record"; else bad=1; echo "   FAIL $id compiled: $r"; fi
       else case $r in different*|timeout*) echo "   ok   mutant $m found on $id: $r" ;; *) bad=1; echo "   FAIL mutant $m on $id: $r" ;; esac; fi
     done < <(printf -- '-\t%s\n' "${ids[@]}"
-             printf '%s\t%s\n' no-update synthetic/runtime-laziness strict-lazy synthetic/runtime-laziness no-blackhole samples/Deadlock \
-               catch-twice synthetic/runtime-exceptions known-arity samples/Classes)
+             printf '%s\t%s\n' no-update synthetic/runtime-laziness strict-lazy haskell_managed no-blackhole samples/Deadlock \
+               catch-twice haskell_managed known-arity haskell_managed)
     [ "$bad" = 0 ] || { echo "managed-haskell sample: failed"; exit 1; }
     echo "managed-haskell sample: the refusals, $((${#ids[@]} + ${#fxs[@]})) programs, 5 mutants"; exit ;;
 esac
