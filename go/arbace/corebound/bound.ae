@@ -527,8 +527,17 @@ longjmp leaving it is refused (§20.12).\n"
   [^{:tag (* World)} w ^string op ^string name ^{:tag (func [(* ci/Thread) (slice ci/Arg)] [ci/Arg])} fn]
   (set! (.-Native (.Fn w op name)) fn))
 
-(go/type Entry "Entry is an export's call in flight (Export): its operation, the flat world's name, and whether it has returned.\n"
-  (struct ^string op ^string flat ^bool live ^{:tag (* Boundary)} b))
+(go/type Entry "Entry is a managed world's procedure called from another world, in flight: an export's call (Export) or a call between
+managed worlds (Join.Enter, §36): its operation, the calling world's name, whether that world is managed, and whether it has
+returned.\n"
+  (struct ^string op ^string from ^bool managed ^bool live ^{:tag (* Boundary)} b))
+
+(go/method frames "frames is the calling world's frames, as the refusals name them.\n" ^string [^{:tag (* Entry)} e]
+  (when (.-managed e)
+    (return (+ (.-from e) "'s frames")))
+  (+ "the flat world " (.-from e) "'s frames"))
+
+(go/method Live "Live is whether the call has not returned.\n" ^bool [^{:tag (* Entry)} e] (.-live e))
 
 (go/method Entry "Entry is the innermost export's call in flight (nil: none): a managed world's glue takes it when its export's
 procedure starts, and calls its Reenter wherever control would come back into the call (a managed world's re-entry, §20.12).\n"
@@ -538,11 +547,11 @@ procedure starts, and calls its Reenter wherever control would come back into th
       (return nil))
     (aget (.-entries b) (- n 1))))
 
-(go/method Reenter "Reenter is the trap when the export's call has returned (CR8-M2): a continuation captured under the flat world's
+(go/method Reenter "Reenter is the trap when the call has returned (CR8-M2): a continuation captured under the calling world's
 frames re-entering them after they were left, refused (kind reentry).\n"
   [^{:tag (* Entry)} e]
   (when (not (.-live e))
-    (.refuse (.-b e) (.-op e) "reentry" "a continuation captured under the flat world %s's frames re-entered after its call returned: refused" (.-flat e))))
+    (.refuse (.-b e) (.-op e) "reentry" "a continuation captured under %s re-entered after its call returned: refused" (.frames e))))
 
 (go/method Export "Export makes the flat world's declared function name answer by adapter, an export's adapter into the managed
 world world (bound.export): each call an Entry in flight until it returns; a panic out of it goes on as crossing says (CR8-M2: a
@@ -550,7 +559,7 @@ non-local exit through the flat world's frames refused).\n"
   [^{:tag (* World)} w ^string op ^string world ^string name ^{:tag (func [(* ci/Thread) (slice ci/Arg)] [ci/Arg])} adapter]
   (.SetNative w op name (fn [^{:tag (* ci/Thread)} t ^{:tag (slice ci/Arg)} a] :results [ci/Arg]
                           (let [b (.-B w)
-                                e (addr (lit Entry :op op :flat (.-Name w) :live true :b b))
+                                e (addr (lit Entry :op op :from (.-Name w) :live true :b b))
                                 n (len (.-entries b))]
                             (set! (.-entries b) (append (.-entries b) e))
                             (defer ((fn []
