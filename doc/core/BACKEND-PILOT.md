@@ -3794,7 +3794,7 @@ start is refused by the check.
 Beyond the fixture, on amd64 with `block` and `loop`, each run equal to the evaluator in status, output and fault line: native-sample (-, d, o, s, l, k, b, f, J,
 V), c-sample, pass-sample, pass2-sample, frame-sample, rv-setjmp, rv-escape, rv-sret, LIST8, and llvm-time-matmul, llvm-time-sieve, llvm-bits. All with
 `loop` again, and rv-memparam, after the body's region was added. With the switch off, the images of regs-sample and native-sample are the base's (e64eb4a51) byte for byte on
-both ISAs. **arm64 is decoded, not run**: its runs are the Mac's.
+both ISAs, compared again on the final code. **arm64 is decoded, not run**: its runs are the Mac's.
 
 ### 30.7 Measured (2026-12-22, amd64, a shared host, load about 34)
 
@@ -3822,15 +3822,16 @@ User ms, the best of 5 interleaved runs, loading included (about 80 for the benc
 The evaluator's column is one run. The LLVM rows are one interleaved series, in which a small program linked with musl took 163 to 184 to load and run.
 gcc's times for these programs were not taken.
 
-The other programs of LIST8 and llvm-bits run under half a second, nearly all of it loading: nothing to see.
+The other programs of LIST8 and llvm-bits run under a second, most of it loading: nothing to see. compcert/fft and binary-trees were timed before the body's
+region was added.
 
-- **`block` is most of the gain**: 1.4 to 2.9 times on the bench. `loop` adds to n-body and matmul (some 25 and 12%); on the other three it is
+- **`block` is most of the gain**: 1.4 to 2.9 times on the bench. `loop` adds to n-body and matmul (22 and 11% less time); on the other three it is
   inside the noise, which is 10 to 20% here.
-- **Still 2 to 4 times gcc -O0, 5 to 16 times -O1**, loading left out. In the inner loops of matmul, the sieve and `av` no slot is left but the bound of `av`'s loop
+- **Still 1.5 to 2.5 times gcc -O0 and 4.5 to 10 times -O1**, the better of the two modes, loading (82) left out. In the inner loops of matmul, the sieve and `av` no slot is left but the bound of `av`'s loop
   and its vector's address. What is: a window's test and a taken jump over each slow path, a compare made 0 or 1 and tested again, a move
   before most operations.
 - binary-trees gains nothing: where its time goes was not established.
-- Code: 6 to 9% fewer instructions with `block`, 4 to 5% with `loop`, on whole programs.
+- Code, on LIST8 and the three LLVM programs: 5 to 8% fewer instructions with `block`, 4 to 5% with `loop`.
 
 ### 30.8 Decisions, after the proof (none ruled)
 
