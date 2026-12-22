@@ -92,8 +92,10 @@
     (when-let [l (and (instance? arbace.lang.IObj f) (:c2j/line (meta f)))] (vswap! (:lines S) assoc [(:lvl S) n] l))
     [:v (:lvl S) n]))
 
-(defn- block "f's code in a block of its own: [STEPS TERM]." [S f]
-  (let [S (assoc S :steps (volatile! [])) t (f S)] [@(:steps S) t]))
+(defn- uncast "A cast's object." [S t] (get @(:under S) t t))
+
+(defn- block "f's code in a block of its own: [STEPS TERM], the term the object a last cast gives back (N5; the cast is a step)." [S f]
+  (let [S (assoc S :steps (volatile! [])) t (f S)] [@(:steps S) (uncast S t)]))
 
 (defn- blk [S x] (block S #(nf % x)))
 
@@ -244,19 +246,21 @@
       (let [[ss t] (block S #(seq-nf % (rest fin)))] (step S f :finally (block S inner) [ss (if (= t none) none [:lit nil])]))
       (inner S))))
 
-(defn- uncast "A cast's object." [S t] (get @(:under S) t t))
-
-(defn- box-static "A static field's new value as a reference: a primitive's in its box, as Java boxes it where one is wanted (N5)." [place t]
-  (let [k (klass (namespace place)) ty (when (and k (not= "fn-class" (name place))) (.getType (.getField ^Class k (name place)))) b (when (and ty (.isPrimitive ^Class ty)) (e/type-sym ty))]
-    (if b [:box ('{boolean "java.lang.Boolean" long "java.lang.Long" int "java.lang.Integer" double "java.lang.Double"} b) t] t)))
+(defn- box-field
+  "Field nm of class k's new value as a reference: a primitive's in its box, as Java boxes it where one is wanted (N5)."
+  [k ^String nm t]
+  (let [ty (when (and k (not= "fn-class" nm)) (try (.getType (.getField ^Class k nm)) (catch NoSuchFieldException _ nil))) b (when (and ty (.isPrimitive ^Class ty)) (e/type-sym ty))]
+    (if b [:box ('{boolean "java.lang.Boolean" long "java.lang.Long" int "java.lang.Integer" double "java.lang.Double"
+                 char "java.lang.Character" float "java.lang.Float" short "java.lang.Short" byte "java.lang.Byte"} b) t] t)))
 
 (defn- set-nf [S f [_ place x]]
   (cond
     (and (symbol? place) (nil? (namespace place)))
     (let [t (nf S x)] (step S f :set (get (:env S) place) t) t)
-    (symbol? place) (let [t (nf S x)] (if (= t none) none (do (step S f :set-static (str place) t) (box-static place (uncast S t)))))
+    (symbol? place) (let [t (nf S x)] (if (= t none) none (do (step S f :set-static (str place) t) (box-field (klass (namespace place)) (name place) (uncast S t)))))
     (and (= 'this (second place)) (contains? (:caps S) (first place))) (let [t (nf S x)] (step S f :set-captured (get (:caps S) (first place)) t) t)
-    :else (let [o (nf S (second place)) t (nf S x)] (if (some #{none} [o t]) none (do (step S f :set-field (str (first place)) (class-of-term S o) o t) (uncast S t))))))
+    :else (let [o (nf S (second place)) t (nf S x)] (if (some #{none} [o t]) none (do (step S f :set-field (str (first place)) (class-of-term S o) o t)
+                                                                                 (box-field (some-> (class-of-term S o) str klass) (subs (name (first place)) 2) (uncast S t)))))))
 
 (defn- sym-nf [S s]
   (cond
