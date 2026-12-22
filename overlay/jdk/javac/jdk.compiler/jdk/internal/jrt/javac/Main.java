@@ -17,8 +17,10 @@ import com.sun.tools.javac.api.JavacTaskImpl;
 import com.sun.tools.javac.api.JavacTool;
 import com.sun.tools.javac.main.JavaCompiler;
 import com.sun.tools.javac.main.Option;
+import com.sun.tools.javac.main.OptionHelper;
 import com.sun.tools.javac.util.Context;
 import com.sun.tools.javac.util.Log;
+import com.sun.tools.javac.util.Options;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileWriter;
@@ -63,6 +65,9 @@ import jdk.internal.opt.CommandLine;
  * refused as javac refuses an existing non-directory ("not a directory"), -Xstdout FILE javac's: the diagnostics from
  * there on written to FILE; javac's file manager's options this command line does not serve are refused (unsupported on
  * Arbace). An option javac's API refuses is reported as javac's command line reports it: the error once, then the usage.
+ * The options that print and stop (INFO: --version, --full-version, --help, --help-extra and --help-lint, by every name)
+ * print to standard output where they stand, and with no source file end with status 0; no argument at all is --help's
+ * text with status 2, and no source file without them is javac's error once the options are judged.
  * The exit status is javac's: 0 when the compilation succeeds, 1 when it reports errors, 2 for a bad command line.
  */
 public final class Main {
@@ -99,6 +104,38 @@ public final class Main {
             case "-m" -> "--module";
             default -> a;
         };
+    }
+
+    /**
+     * javac's options that print and stop: of its INFO group those its API refuses and its command line serves (jdk26u
+     * Option.java:390-537; Arguments.validate, Arguments.java:459-468, then allows no source file).
+     */
+    static final Set<Option> INFO = Set.of(Option.VERSION, Option.FULLVERSION, Option.HELP, Option.X, Option.HELP_LINT);
+
+    /** What INFO's option o prints, as spelled, to out: Option.process over javac's messages (Main.compile's helper). */
+    static void info(Option o, String as, PrintWriter out) {
+        Log log = Log.instance(new Context());
+        log.setWriter(Log.WriterKind.STDOUT, out);
+        try {
+            o.process(new OptionHelper.GrumpyHelper(log) {
+                @Override
+                public String getOwnName() {
+                    return "javac";
+                }
+
+                @Override
+                public void put(String name, String value) { }
+            }, as);
+        } catch (Option.InvalidValueException e) {
+            throw new AssertionError(as, e);
+        }
+        out.flush();
+    }
+
+    /** JavaCompiler.explicitAnnotationProcessingRequested, of the options this command line serves (jdk26u JavaCompiler.java:1306). */
+    static boolean processingAsked(Options os) {
+        return os.isSet(Option.PROCESSOR) || os.isSet(Option.PROC, "only") || os.isSet(Option.PROC, "full")
+                || os.isSet(Option.A) || os.isSet(Option.XPRINT);
     }
 
     static List<File> path(String p) {
@@ -183,8 +220,17 @@ public final class Main {
         return out;
     }
 
-    /** javac's command line, its diagnostics to err; the exit status. */
-    public static int run(String[] argv, PrintWriter err) throws IOException {
+    /**
+     * A refused value (javac's InvalidValueException, a missing file's too) as usage says it; its status is 0 after an INFO
+     * option with no source file before it, for Arguments.error counts no error and validate then asks for no file.
+     */
+    static int refused(PrintWriter err, String msg, boolean shown, List<String> files) {
+        int st = usage(err, msg);
+        return shown && files.isEmpty() ? 0 : st;
+    }
+
+    /** javac's command line, its diagnostics to err, what --version and --help print to stdout; the exit status. */
+    public static int run(String[] argv, PrintWriter stdout, PrintWriter err) throws IOException {
         List<String> args;
         try {
             args = expand(argv);
@@ -203,6 +249,9 @@ public final class Main {
         String outV = null;
         String sourceOutV = null;
         String headerOutV = null;
+        // an INFO option has printed; an argument other than --platform, this command line's own, was given
+        boolean shown = false;
+        boolean any = false;
         // --module (-m): Arguments.validate's isEmpty allows no operand (jdk26u Arguments.java:459-468)
         boolean module = false;
         List<String[]> patches = new ArrayList<>();
@@ -213,6 +262,7 @@ public final class Main {
         for (int i = 0; i < args.size(); i++) {
             String a = args.get(i);
             boolean more = i + 1 < args.size();
+            any |= !a.equals("--platform") && !a.startsWith("--platform=");
             // an option parsed here or refused here: its value, --NAME=VALUE's or the next argument (javac's
             // Option.handleOption: none left is req.arg)
             String v = null;
@@ -222,7 +272,7 @@ public final class Main {
                 a = a.substring(0, eq);
             } else if (OWN.contains(a) || UNSERVED.contains(a)) {
                 if (!more) {
-                    return usage(err, primary(a) + " requires an argument");
+                    return refused(err, primary(a) + " requires an argument", shown, files);
                 }
                 v = args.get(++i);
             }
@@ -252,8 +302,9 @@ public final class Main {
                     // on FILE; one that cannot be opened is error.writing.file, an InvalidValueException (its usage after)
                     try {
                         err = new PrintWriter(new FileWriter(v), true);
+                        stdout = err;
                     } catch (IOException e) {
-                        return usage(err, "error writing " + v + "; " + e.getMessage());
+                        return refused(err, "error writing " + v + "; " + e.getMessage(), shown, files);
                     }
                 }
                 case "-sourcepath", "--source-path" -> sourcePath = path(v);
@@ -289,9 +340,12 @@ public final class Main {
                         return usage(err, "invalid flag: " + a);
                     }
                     module |= o == Option.MODULE;
-                    if (a.startsWith("-") && o != Option.SOURCEFILE) {
+                    if (INFO.contains(o == null ? Option.SOURCEFILE : o)) {
+                        info(o, a, stdout);
+                        shown = true;
+                    } else if (a.startsWith("-") && o != Option.SOURCEFILE) {
                         if (WITH_ARG.contains(a) && !more) {
-                            return usage(err, primary(a) + " requires an argument");
+                            return refused(err, primary(a) + " requires an argument", shown, files);
                         }
                         opts.add(a);
                         if (WITH_ARG.contains(a)) {
@@ -304,10 +358,10 @@ public final class Main {
                         // getPath normalizes it on Unix (a//X.java: a/X.java)
                         File file = new File(a);
                         if (!file.exists()) {
-                            return usage(err, "file not found: " + file.getPath());
+                            return refused(err, "file not found: " + file.getPath(), shown, files);
                         }
                         if (!file.isFile()) {
-                            return usage(err, "not a file: " + file.getPath());
+                            return refused(err, "not a file: " + file.getPath(), shown, files);
                         }
                         files.add(a);
                     } else if (className(a)) {
@@ -322,6 +376,11 @@ public final class Main {
                     }
                 }
             }
+        }
+        // javac's Main.compile: no argument at all is --help, a bad command line (jdk26u Main.java:206-218)
+        if (!any) {
+            info(Option.HELP, "-help", stdout);
+            return 2;
         }
         FileManager fm = new FileManager(sourcePath, classPath == null ? path(".") : classPath, out);
         for (File p : platforms) {
@@ -367,13 +426,6 @@ public final class Main {
                 }
             }
         }
-        // javac's Arguments.validate: no operand is allowed with --module, whose module's files javac gathers itself
-        // (jdk26u Arguments.java:424-468)
-        if (units.isEmpty() && classNames.isEmpty() && !module) {
-            err.println("error: no source files");
-            err.flush();
-            return 2;
-        }
         Boolean ok;
         boolean compiledRan;
         Log log;
@@ -386,6 +438,8 @@ public final class Main {
             task = (JavacTaskImpl) JavacTool.create().getTask(err, fm, null, opts,
                     classNames.isEmpty() ? null : classNames, units);
         } catch (IllegalArgumentException e) {
+            // (after an INFO option with no source file javac exits 0 for a refused value alone, refused's; the API does not
+            // tell one from the errors that Arguments counts: 2 for both)
             return usage(err, unprefixed(e.getMessage()));
         }
         try {
@@ -399,6 +453,16 @@ public final class Main {
                 fm.handleOption(Option.MODULE_PATH, modulePath);
             }
             log = Log.instance(context);
+            // javac's Arguments.validate, once every option is judged: no operand is allowed with an INFO option, nothing
+            // then compiled, and with --module, whose module's files javac gathers itself (jdk26u Arguments.java:424-481)
+            if (units.isEmpty() && classNames.isEmpty() && !module) {
+                if (shown) {
+                    return 0;
+                }
+                err.println("error: no source files" + (processingAsked(Options.instance(context)) ? " or class names" : ""));
+                err.flush();
+                return 2;
+            }
             // javac's Main.compile: Arguments.validate after the file manager's options, its checkDirectory over -d, -s
             // and -h (jdk26u Main.java:262-280, Arguments.java:483-491): log.error, no usage, status 2, nothing compiled
             String nd = notDirectory(outV, sourceOutV, headerOutV);
@@ -455,18 +519,18 @@ public final class Main {
     }
 
     public static int run(String[] argv) throws IOException {
-        return run(argv, new PrintWriter(System.err, true));
+        return run(argv, new PrintWriter(System.out, true), new PrintWriter(System.err, true));
     }
 
     /**
      * javac's command line against the platform javax.tools' system compiler attributes against
      * (SystemCompiler's property jdk.internal.jrt.javac.platform, each of its directories a
-     * --platform), its diagnostics to err: what com.sun.tools.javac.Main's compile methods do on
+     * --platform), its diagnostics to err, what --version and --help print to stdout: what com.sun.tools.javac.Main's compile methods do on
      * javac's tool (their variant, overlay/jdk/javac/variants/JavacMain.ae; F6,
      * doc/classes/JAVA-DEFERRED-TRIAGE.md, "As built: F6"). An I/O error is a bad command line's
      * status, 2, its message on err.
      */
-    public static int runOnPlatform(String[] argv, PrintWriter err) {
+    public static int runOnPlatform(String[] argv, PrintWriter stdout, PrintWriter err) {
         List<String> args = new ArrayList<>();
         String p = System.getProperty(SystemCompiler.PLATFORM);
         if (p != null && !p.isEmpty()) {
@@ -479,7 +543,7 @@ public final class Main {
             args.add(a);
         }
         try {
-            return run(args.toArray(new String[0]), err);
+            return run(args.toArray(new String[0]), stdout, err);
         } catch (IOException e) {
             err.println("error: " + e.getMessage());
             err.flush();
