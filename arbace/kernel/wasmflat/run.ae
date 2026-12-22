@@ -48,13 +48,15 @@
     (catch Throwable e {:invalid (str (.getMessage e))})))
 
 (defn- lower
-  "A module lowered: wf/lower-unit's map, or {:refused CLASS :why WHY} or {:invalid WHY}."
+  "A module lowered: wf/lower-unit's map, or {:refused CLASS :why WHY} or {:invalid WHY}. A fault of the lowering's own is the
+  class :threw, the module's alone: the list goes on, its rows count as different (census: threw)."
   [path id prefix imports wanted]
   (let [u (module-unit path id)]
     (if (:invalid u) u
         (try (wf/lower-unit u prefix imports wanted)
              (catch arbace.lang.ExceptionInfo e
-               (if-let [c (:wasmflat/class (ex-data e))] {:refused c :why (.getMessage e)} (throw e)))))))
+               (if-let [c (:wasmflat/class (ex-data e))] {:refused c :why (.getMessage e) :mismatch (:wasmflat/mismatch (ex-data e))} {:refused :threw :why (.getMessage e)}))
+             (catch Throwable e {:refused :threw :why (str (.getName (class e)) ": " (.getMessage e))})))))
 
 (def ^:private module-kinds {"module" 3 "definition" 3 "assert_trap_module" 2 "assert_uninstantiable" 2 "assert_unlinkable" 2})
 
@@ -95,7 +97,8 @@
                               "assert_return" (merge row (action fs) {:expect (vec (remove str/blank? (str/split (nth fs 4) #" ")))})
                               ("assert_trap" "assert_exhaustion") (merge row (action fs) {:msg (unhex (nth fs 4))})
                               ("assert_trap_module" "assert_uninstantiable") (let [r (lower! k (first fs))] (merge row (or (no-mod r) {:thunk (:init r) :args [] :types []}) {:msg (unhex (second fs))}))
-                              "assert_unlinkable" (assoc row :refused :link :why "the link's own check, no program")
+                              ;; an import of another type is refused here too; limits, mutability and absence are the link's own check
+                              "assert_unlinkable" (if (:mismatch (lower! k (first fs))) (assoc row :judged :pass) (assoc row :refused :link :why "the link's own check, no program"))
                               "assert_exception" (assoc row :refused :exceptions :why "assert_exception")
                               "valid" nil
                               (assoc row :refused :plan :why (str kind " " (first fs))))))
@@ -188,9 +191,10 @@
   (loop [rs (seq rows) ls (seq lines) out []]
     (if-not rs
       out
-      (let [{:keys [id kind expect msg refused why thunk types]} (first rs) t (str "testsuite/" id)]
+      (let [{:keys [id kind expect msg refused why thunk types judged]} (first rs) t (str "testsuite/" id)]
         (if-not thunk
-          (recur (next rs) ls (conj out [t :refused (str (name refused) ": " why)]))
+          (if judged (recur (next rs) ls (conj out [t judged ""]))
+          (recur (next rs) ls (conj out [t :refused (str (name refused) ": " why)])))
           (let [^String l (first ls) [st & vs] (when l (str/split l #" "))
                 got (when (= st "trap") (str/join " " (rest vs)))
                 r (cond
@@ -226,10 +230,12 @@
       (doseq [[slug nm] us
               :let [f (java.io.File. (str work "/" side "/" slug ".out"))
                     lines (if (.exists f) (remove str/blank? (str/split-lines (slurp f))) [])
-                    rows (judge-rows (read-string (slurp (str work "/" slug ".cmds"))) lines)
+                    ;; a control's script (no record) is lowered whole: a row refused is a row failed
+                    rows (cond->> (judge-rows (read-string (slurp (str work "/" slug ".cmds"))) lines)
+                           (= record "-") (mapv (fn [[id res why :as x]] (if (= res :refused) [id :fail why] x))))
                     ;; a script of ours wai's record lacks (test/...): its own expected values alone judge it, and it says so
                     own? (not-any? (comp rec first) rows)
-                    v (fn [[id res]] (cond (#{:refused :unjudged} res) res own? (if (= res :pass) :equal :different)
+                    v (fn [[id res why]] (cond (and (= res :refused) (str/starts-with? why "threw:")) :different (#{:refused :unjudged} res) res own? (if (= res :pass) :equal :different)
                                            (= res (rec id)) :equal :else :different))
                     c (frequencies (map v rows))
                     dif (filter #(= :different (v %)) rows)]]
@@ -250,6 +256,7 @@
                    rows (vec (mapcat (fn [p] (try (wast/with-profile (:name p)
                                                     #(doall (for [[id r] (:mods (walk p))]
                                                               (cond (:invalid r) [id "invalid" "-" (:invalid r) 0]
+                                                                    (= :threw (:refused r)) (do (vswap! threw inc) [id "threw" "-" (:why r) 0])
                                                                     (:refused r) [id "refused" (name (:refused r)) (:why r) 0]
                                                                     :else [id "lowered" "-" "" (:functions r)]))))
                                                   (catch Throwable e (vswap! threw inc) [[(:name p) "threw" "-" (str (.getName (class e)) ": " (.getMessage e)) 0]])))

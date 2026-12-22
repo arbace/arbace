@@ -1,6 +1,7 @@
 ;; Arbace's own script for the second step of Wasm on the flat dialect (doc/core/SPEC.md §22.13): tail calls, 64-bit addresses and
 ;; grown storage, what the testsuite does not reach. A script of bin/core-kernel wasm-flat --controls: wasm-flat-controls.txt names
-;; its rows more#K. Its native run is also held to a number of accesses left to the evaluator (more-accesses there).
+;; its rows more#K. Its native run is also held to a number of accesses
+;; and one of steps left to the evaluator (more-accesses and more-steps there).
 
 ;; a memory and a table of no size, the first storage the program asks the layer for
 (module $E
@@ -167,3 +168,46 @@
 (assert_return (invoke $R "grown") (i32.const 42))
 (assert_return (invoke $R "down" (i32.const 15000)) (i32.const 15000))
 (assert_exhaustion (invoke $R "down" (i32.const 25000)) "call stack exhausted")
+
+;; types by their structure: another module's numbers, a type that names itself
+(module $E
+  (type $z (func (result i32)))
+  (type $h (func (param (ref null $z)) (result i32)))
+  (type $s (func (param (ref null $s)) (result i32)))
+  (table (export "t") 2 externref)
+  (table (export "tz") 2 (ref null $z))
+  (global (export "g") externref (ref.null extern))
+  (global (export "gn") (ref func) (ref.func $f))
+  (func $f (export "f") (type $h) (ref.is_null (local.get 0)))
+  (func (export "s") (type $s) (i32.const 6)))
+(register "E" $E)
+(module $F
+  (type $other (func (param i32) (result i32)))
+  (type $z (func (result i32)))
+  (type $h (func (param (ref null $z)) (result i32)))
+  (type $s (func (param (ref null $s)) (result i32)))
+  (type $u (func (param (ref null $s)) (result i32)))
+  (import "E" "f" (func $f (type $h)))
+  (import "E" "s" (func $s (type $s)))
+  (import "E" "tz" (table 2 (ref null $z)))
+  (import "E" "gn" (global funcref))
+  (table $own 1 funcref)
+  (elem (table $own) (i32.const 0) func $u)
+  (func $u (type $u) (i32.const 8))
+  (func (export "go") (result i32) (i32.add (call $f (ref.null $z)) (call $s (ref.null $s))))
+  (func (export "other") (result i32) (call_indirect $own (type $s) (ref.null $s) (i32.const 0))))
+(assert_return (invoke $F "go") (i32.const 7))
+;; a function of a type that names itself, and one of a type that names that one, are two types
+(assert_trap (invoke $F "other") "indirect call type mismatch")
+(assert_unlinkable (module
+  (type $z (func (param i64) (result i64)))
+  (type $h (func (param (ref null $z)) (result i32)))
+  (import "E" "f" (func $f (type $h)))) "incompatible import type")
+(assert_unlinkable (module (import "E" "t" (table 2 funcref))) "incompatible import type")
+(assert_unlinkable (module (import "E" "g" (global funcref))) "incompatible import type")
+(module $S
+  (type $t (func (param i32 (ref null $t)) (result i32)))
+  (elem declare func $f)
+  (func $f (type $t) (if (result i32) (local.get 0) (then (return_call_ref $t (i32.sub (local.get 0) (i32.const 1)) (local.get 1) (local.get 1))) (else (i32.const 7))))
+  (func (export "go") (param i32) (result i32) (call $f (local.get 0) (ref.func $f))))
+(assert_return (invoke $S "go" (i32.const 1000000)) (i32.const 7))

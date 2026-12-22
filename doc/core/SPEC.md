@@ -13763,21 +13763,24 @@ has more mappings than windows, and stepped at six accesses a round. The layer n
 twice what it had when it last moved, and a growth within it changes the length alone. What a function keeps is as before (the
 window, §22.10): the base may move at any growth, so it is read again after one and after a call that may make one.
 
-**Tail calls** (CR11-W34). Three cases, by the module's graph of tail calls:
+**Tail calls** (CR11-W34). Four cases, by the module's graph of tail calls:
 
 | a tail call | is |
 |---|---|
 | to the function itself | its arguments made, then assigned to the parameters, the other locals cleared, a `cf.br` to its start |
 | in a function whose chain may have no end: one that reaches a call through a table or a reference, a direct cycle, or another module's function of this kind | the arguments stored in the layer's `wf$targs`, the callee's tail entry in `wf$tail`, a return |
-| any other | the call, its results returned as they come: the chain is no longer than the module's functions are many |
+| in a function on a cycle of calls, of another on one | the same chain: each round of the cycle would keep its frames otherwise |
+| any other | the call, its results returned as they come. Its frame stays, and so does its count (W30). In a module a function on no cycle is on the stack once, so these frames are at most the module's functions |
 
 A function of the second kind is two: the *tail entry*, its body, which takes its parameters from `wf$targs`; and the function that
 every other caller, table and export names, which stores the parameters and calls tail entries while there is a next one. So the
 stack is constant, the results and the hidden pointer for the further ones (W29) are the wrapper's, and a call that is no tail
 call costs what it did. A function record's third word is its tail entry, 0 for a function without one, which a tail call through
 a table calls as it is. The callee's window is its own, read at its entry; the caller of a function that makes a tail call reads
-its own again when the graph, tail calls in it, reaches a growth. The nested calls' count (W30) is given back before a tail
-call: the frame is gone. A trap happens before the callee is named, so none leaves a chain half made.
+its own again when the graph, tail calls in it, reaches a growth. The nested calls' count (W30) is given back before a
+chain's step: the frame is gone. A chain that crosses modules by calls of functions without a tail entry keeps its frames and
+their counts, so it meets "call stack exhausted" at 20,000 frames where wai, which counts one, would go on.
+A trap happens before the callee is named, so none leaves a chain half made.
 
 `call_ref`, `return_call_ref`, `ref.as_non_null`, `br_on_null` and `br_on_non_null` came with it, on references to functions. In
 the graph of calls a call through a reference is one through a table: it may reach any function, so a growth or a recursion
@@ -13790,7 +13793,11 @@ values; an import's width must be its export's. Tables of 64-bit indices came fo
 (16384 pages, 10,000,000 elements, wai's bounds) is refused as `limits`, as is a chain's function of more
 than the 1,024 parameters `wf$targs` holds (no row has one); a growth past them gives -1.
 
-**A signature with a typed reference** (CR11-W37) has a key: the referred type's own signature in brackets, hashed (W28).
+**A signature with a typed reference** (CR11-W37) has a key: the referred type's own signature in brackets, a type's reference to
+itself a mark, hashed (W28). Each module writes this text with its own numbers, and an import is compared with its export by it: a
+function's signature, a table's elements, a global's type (one that is not mutable may be a subtype's). A module that must not link
+for its types is refused, and `assert_unlinkable` judged where that is the reason; limits, mutability and absence stay the link's
+own check (§22.12). A fault of the lowering's own refuses its module alone, as `threw`, and its rows count as different.
 
 **The census** (`--census`): 2,647 modules, 1,932 lowered (6,808 functions; before, 1,711 and 5,955), 715 refused, 0 thrown:
 simd 420, gc 199, import 35, exceptions 34, atomics 12, page-size 9, limits 4, wide-arithmetic 2.
@@ -13803,7 +13810,7 @@ Lowered means lowered, as in §22.12.
 | simd | 420 | a v128 as two I values, 236 instructions as calls of a C layer (wai's leaves are Go), lanes' NaNs by CR11-W19 (c); then templates on both ISAs for the common ones | large: the layer about 1,500 lines; the templates a slice of CR12's own |
 | gc | 199 | structs and arrays need a collector the flat world does not have: §32's managed-C runtime, or objects of the managed dialect (§16) with the memory flat beside them; type identity for recursion groups and subtyping | large: a design first; recursion groups of function types alone, about 100 lines, would lower a part |
 | exceptions | 34 | `throw` and `try_table` over the layer's setjmp, or C++'s flag protocol (§13.7), a tag an object, a payload in `wf$targs` | medium: about 300 lines |
-| import | 35 | the testsuite's own hosts ("test", "m"): most of these modules are never meant to link; a host's functions are W31 (b) | small, with WASI |
+| import | 35 | 17 are valid modules that link once their provider is lowered: imports.wast's 10 and imports-compact.wast's 4 (its provider refused for a tag), custom-page-sizes.wast's 2, simd_linking.wast's 1. The other 18 are `module definition`s that import what no module gives: read and validated, never linked | nothing of its own |
 | atomics | 12 | one thread: the plain access with an alignment trap, `notify` 0, `wait` a trap or a time out; more threads: a shared instance whose window every growth of another thread moves | small for one thread, large for more |
 | page-size | 9 | a page's shift in the instance and in five places of the layer and the lowering | small: about 40 lines |
 | limits | 4 | nothing: the implementation's sizes | |
@@ -13817,21 +13824,28 @@ different, 44 refused; 421 functions entered, 0 refused by the loader; 3,699 ste
 
 **The speed script** (once each, a shared host): evaluated 4.9 s before, 4.3 s after; native 0.47 s before, 0.49 s after.
 
-**Controls** (`--controls`): wasm-flat-more.wast, 58 rows, on both sides, and beside §22.12's eight:
+**Controls** (`--controls`): wasm-flat-more.wast, 58 rows, on both sides, and wasm-flat-deep.wast's 3, and beside §22.12's eight:
 
 | mutant | what is faulty | rows failed |
 |---|---|---|
-| tail-as-call | a tail call an ordinary call | more#8, 9, 11, 13 |
+| tail-as-call | a tail call an ordinary call | more#8, 9, 11, 56, deep#2 |
 | tail-params | a function's tail call to itself assigns its parameters one after another | more#11, 18 |
 | tail-locals | such a call keeps the other locals | more#12 |
 | no-leave | a tail call's frame stays counted | more#8, 9, 13 |
 | ref-uncounted | a call through a reference reaches no function in the graph of calls | more#44, 46 |
+| chain-frames | a direct tail call on a cycle a call, its count given back while the frame stays (the review's F1) | deep#1 to 3: the process ends |
+| importer-types | an exported function's type read with the importer's numbers (F2) | more#49 to 52 |
+| self-type | a type's reference to itself followed (F3) | more#47, 49 to 56 |
+| any-ref | an imported table's or global's reference type not compared (F5) | more#53, 54 |
 | wrap-64 | a 64-bit address's bound by a sum | more#23, 27 |
 | low-32 | a 64-bit address cut to 32 bits | more#24 |
 
-The native run of wasm-flat-more.wast may leave at most 100 accesses of memory to the evaluator; it leaves 31. With the windows that
-do not move (`flatrun --native-windows off`) the same program leaves 2,390,458. Calls are not in that bound: a recursion 40,000
-calls deep through a reference takes 936 steps, all of them calls, where the native code's nesting ends.
+No row of the four scripts may be refused, and no function left to the evaluator. The native run of wasm-flat-more.wast may leave at
+most 100 accesses of memory to the evaluator; it leaves 31. With the windows that
+do not move (`flatrun --native-windows off`) the same program leaves 2,390,458. All steps have a bound of
+their own, 2,000: it takes @STEPS@, and with every call a step (`--native-calls off`) @CALLS@. A recursion 40,000 calls deep through
+a reference takes 936 of them, where the native code's nesting ends; wasm-flat-deep.wast, 19,900 rounds of 32 chained calls, takes
+about 369,000 there, so it is a script of its own.
 
 The same bound holds the one mapping (W36): before it, the program took 120,448 steps. The refusal of more than 1,024 parameters has
 no row.
@@ -13860,8 +13874,9 @@ test more. (c) The address cut to 48 bits and compared: wrong for the rest. *Rec
 - (d) More windows in the native code: every access that misses pays a test (CR12-P53 (b)).
 - *Recommended: (a).*
 
-**CR11-W37: the key of a signature with a typed reference.** (a) **The referred signature's text in its place, hashed.** With no
-recursion group and no declared supertype taken (gc), equal text is equal type in every module. (b) Refused, as before. When
+**CR11-W37: the key of a signature with a typed reference.** (a) **The referred signature's text in its place, a type's own name in
+its text a mark, hashed.** With no recursion group and no declared supertype taken (gc), equal text is equal type in every module.
+(b) Refused, as before. When
 recursion groups are taken, a group's own text must stand in the key. *Recommended: (a).*
 
 ## 23. CR11: OCaml's round trip (slice 1, queue 703)
