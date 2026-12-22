@@ -264,6 +264,23 @@ recorded, `--record` rewrites the run's corpora's rows).
 Since queue 633's D5 the core conversions' inputs are a corpus of the read level's default too, `Conversion/FILE#N`
 (test/mlir/corpus-conversion.tsv's; DECISION 633-D8 in doc/mlir/FORMAT.md).
 
+**Queue 871, ruled (the user, 2026-12-21, "accept with the additions"):** 871's decisions (a)-(f) stand, each with the
+review's addition: (a) the known-row form `{:status S :reason R}`, plus an optional `:detail RE` that the result's detail must
+match (F4, item 300); (b) a bare reason excuses nothing, Go's forms converted (f); (c) rule 1's exemptions (the source itself,
+the sides of one process), plus a "no form" guard where the read always yields a wrapper form (Haskell, Rust, C++; Java's read
+does not, doc/classes/PRINTER-NOTES.md); (d) each judge's plan as built, with the floor against an empty plan; (e) C's and
+Python's class -> levels tables moved into the known files, each class's `:levels`; (f) Go's level -> status map, with reap's
+reader, a reap self-test case and a check of the listed levels and statuses. F5, ruled "in each crop's fragment":
+`test/judges/mlir.bash` runs as the gate step `mlir-rt-judges` (test/gate/crops/mlir.edn and test/gate/steps.edn), when the
+crop's paths change.
+
+Queue 871's rules (after-tag 214 and 215; ruled by the user (2026-12-21, "accept with the additions")): every planned case has
+its row (the run's list, read.bash's run.tsv, and the ids of `--only`'s list: an id the corpora's lists lack, or a check
+that died without its line, fails as `no line: ID`; a run that planned cases and wrote no row fails; `--record` writes no
+record from such a run), and a recorded non-pass keeps its class (the class of its recorded reason): a non-pass of another
+class fails as `recorded as C, now C2`. Two empty sides cannot meet here: the judge compares in one process the source
+section with its print and reread, and an empty section is an empty program. Planted cases: test/judges/mlir.bash.
+
 ### 7.1 The read level (`bin/repr-mlir roundtrip`)
 
 A section passes when it reads in `:full`, its `.ae` text reads back to the same forms and layer, they print back byte for

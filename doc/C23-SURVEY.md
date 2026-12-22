@@ -6923,3 +6923,58 @@ the core's branch (620 s).
 gate plans them (`bin/gate --plan`); the generated libraries regenerated (bin/pyi-clib build for the 7, jsi's ccomp for brotli,
 then their checks); `bin/ci cinterp-check --regen` when convenient; on the core's branch, after both merge, c-statics' two node
 programs and the CR6 measurements again.
+
+## As built: queue 871's rules in C's round-trip judges (the VM, 2026-12-21; branch `judges-871-1220` from main `3bf08310f`)
+
+Queue 871's step 5 (after-tag items 212 to 215) holds every crop's round-trip judge to three rules. In C:
+
+- **Rule 1** (two empty or missing sides never compare equal): C's levels 1 and 2 compare in-process (the source read, printed
+  and read again by one process, `rtcheck/check-file`): no side another step wrote, so nothing changes. An empty source is an
+  empty translation unit and its round trip is judged as any other. Levels 3 and 4 compare gcc's objects and runs only when gcc
+  exited 0 on both sides.
+- **Rule 2** (a job that dies without its line fails the count):
+  - C23's judges (`arbace.repr.c.c23check/judge`, `test/c/c23records.ae`) plan the corpus's files, `test/c/c23/*.c`. A planned
+    file with no row in forms.tsv answers `0 no line` and fails. Before, a round trip that died before writing forms.tsv judged
+    0 files and passed.
+  - The corpora's levels 3 and 4 (the oracle tier's xargs jobs) hold their rows to gcc3.list. A planned file without its row is
+    `no-line`, a failing level no class accounts for.
+  - The fix round (the review's F7): the driver writes `run.tsv` only when level 4 runs (a `:run` corpus, not `--no-run`), so
+    an empty one is every run job dead (each file compiled on both sides `no-line`), and no `run.tsv` is level 4 not run.
+    Before, an empty `run.tsv` read as level 4 not run.
+- **Rule 3** (a known row names the status it expects):
+  - An expected C23 failure's reason names its judge, the leading number of its reason (`"1: musl ..."`). The file is expected
+    only at that judge, and any other fails.
+  - A known file of the corpora's round trip is known only when every level it fails is one its class accounts for: since
+    871's round 3 (decision (e)) the class's `:levels` in test/repr/c/roundtrip-known.edn, each class `{:levels [...] :what
+    TEXT}` (`rtcheck/class-levels` reads them; a table in rtcheck before). A class of no `:levels`, or one in the form
+    before (its text alone), accounts for none; `--record` keeps the `:levels` it does not write; bin/reap's C reader takes
+    a class's `:what` as its text.
+  - No record changes form.
+
+**Queue 871, ruled (the user, 2026-12-21, "accept with the additions"):** 871's decisions (a)-(f) stand, each with the
+review's addition: (a) the known-row form `{:status S :reason R}`, plus an optional `:detail RE` that the result's detail must
+match (F4, item 300); (b) a bare reason excuses nothing, Go's forms converted (f); (c) rule 1's exemptions (the source itself,
+the sides of one process), plus a "no form" guard where the read always yields a wrapper form (Haskell, Rust, C++; Java's read
+does not, doc/classes/PRINTER-NOTES.md); (d) each judge's plan as built, with the floor against an empty plan; (e) C's and
+Python's class -> levels tables moved into the known files, each class's `:levels`; (f) Go's level -> status map, with reap's
+reader, a reap self-test case and a check of the listed levels and statuses. F5, ruled "in each crop's fragment":
+`test/judges/c.bash` runs as the gate step `c-rt-judges` (test/gate/steps.edn, beside c-c2j; C has no fragment), when the crop's
+paths change. Here: (e) is built above (871-C3); 871-C1 to C4 below are the crop's part of (a)-(f).
+
+**Ruled by the user (2026-12-21, "accept with the additions"; built as recommended, with the additions):**
+- **871-C1:** C23's plan is the directory's `*.c` (corpus c23's `:select`), not forms.tsv's rows.
+- **871-C2:** an expected failure's judge is its reason's leading number.
+- **871-C3:** the classes' levels, each class's `:levels` in the known file (in `rtcheck/class-levels` until 871's round 3):
+  - `:objects`, `:objects-layout`, `:objects-macro-body`: level 3;
+  - `:run-address`: level 4;
+  - `:eval-limits` and `:converter-gap`: the read, the acceptance and levels 1-2;
+  - `:assembler`, `:cc-grammar`, `:self-include`, `:split-declaration`: the read and the acceptance;
+  - `:print-grammar`: levels 1 and 3;
+  - `:macro-context` and `:reexpansion`: levels 1 to 4.
+
+  Only `:eval-limits` (6 entries) and `:objects-layout` (2) are used today. Both results rows recorded `:known` (shell.c,
+  sqlite3.c: l3 differ) fit.
+- **871-C4:** a missing level-3 or level-4 row fails as `no-line`.
+
+The planted cases are in `test/judges/c.bash`. arbace/repr/c/ and bin/lib/repr-c/ are embedded (gate_key), so main's next build
+rekeys.

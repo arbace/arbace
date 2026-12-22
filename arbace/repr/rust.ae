@@ -251,9 +251,25 @@
 (defn- lines-eq? [ol cl]
   (and (= (count ol) (count cl)) (every? true? (map line-eq? ol cl))))
 
+(defn- no-text?
+  "No line of a tree's or lines' text, or no file: a whole one has at least the crate's and its spans'"
+  [ls]
+  (every? str/blank? ls))
+
+(defn crate-tree?
+  "Whether a tree's lines LS open with its root node, a crate's (Crate, every file's: an empty or comment-only one's too,
+  checked 2026-12-21) or an include! expression file's (Expr, RR6), as rsdump tree and the native reader write it (with
+  --depths, its depth 0 before it): a tree with text and no root is no reading (queue 871's decision (c) with its addition,
+  the user 2026-12-21: the \"no form\" guard, rule 1 in process)"
+  [ls]
+  (boolean (some->> ls (remove str/blank?) first (re-find #"^[0-9]*\((Crate|Expr)(\s|\)|$)"))))
+
 (defn compare-file
   "The tree level of one file: {:status :ok} or {:level :tree|:lines :status ...}; without
-  lines (the pretty layout's, which has its own), the trees alone"
+  lines (the pretty layout's, which has its own), the trees alone. A tree or lines with no text is no
+  reading (a process that died as it wrote them) and equal to nothing, the other side's included:
+  :original-empty, :printed-empty (861's review, F1); a tree with no root node (crate-tree?) likewise,
+  :original-no-crate, :printed-no-crate"
   [orig-tree cand-tree orig-lines cand-lines & [no-lines]]
   (let [ot (some-> (read-lines-file orig-tree) vec)
         ct (some-> (read-lines-file cand-tree) vec)
@@ -261,17 +277,52 @@
         cl (when-not no-lines (some-> (read-lines-file cand-lines) vec))]
     (cond
       (nil? ot) {:level :tree :status :no-original}
-      ;; the judges census (doc/JUDGES-CENSUS.md): an empty tree is no original (two empty trees were equal)
-      (every? str/blank? ot) {:level :tree :status :no-original :detail "the original's tree is empty"}
       (str/starts-with? (or (first ot) "") "rsdump/error") {:level :tree :status :original-fails-to-parse :detail (first ot)}
       (nil? ct) {:level :tree :status :not-printed}
       (str/starts-with? (or (first ct) "") "rsdump/error") {:level :tree :status :printed-fails-to-parse :detail (first ct)}
+      (no-text? ot) {:level :tree :status :original-empty}
+      (no-text? ct) {:level :tree :status :printed-empty}
+      (not (crate-tree? ot)) {:level :tree :status :original-no-crate}
+      (not (crate-tree? ct)) {:level :tree :status :printed-no-crate}
       (not= ot ct) (let [[i a b] (first-line-diff ot ct)]
                      {:level :tree :status :differs :at i :detail (context-of ot i) :cand (context-of ct i)})
+      (and (not no-lines) (no-text? ol)) {:level :lines :status :original-empty}
+      (and (not no-lines) (no-text? cl)) {:level :lines :status :printed-empty}
       (not (lines-eq? ol cl)) (let [[i a b] (first-line-diff ol cl)
                          n (count (filter (fn [[x y]] (not (line-eq? x y))) (map vector ol cl)))]
                      {:level :lines :status :differs :at i :orig a :cand b :count n})
       :else {:status :ok :spans (count (or ol (read-lines-file orig-lines)))})))
+
+(defn known-status
+  "The status a known row of KNOWN expects for K: its value's :status ({:status S :reason R}, S a keyword); nil when K is not
+  listed. A row that names no status (a bare reason, the form before queue 871) expects :unnamed, which no result has: it
+  excuses nothing (queue 871, after-tag 214: a known row names the status it expects, and any other status fails)"
+  [known k]
+  (when (contains? known k)
+    (let [v (get known k)] (or (when (map? v) (some-> (:status v) keyword)) :unnamed))))
+
+(defn known-detail
+  "The regular expression a known row of KNOWN names for K's :detail (queue 871, F4: decision (a)'s addition, the user
+  2026-12-21: {:status S :reason R :detail RE}, a string or a #\"...\" pattern), or nil when the row names none"
+  [known k]
+  (let [v (get known k)] (when (and (map? v) (some? (:detail v))) (re-pattern (str (:detail v))))))
+
+(defn known-as?
+  "A failing result [K R] excused by KNOWN: listed with R's status (known-status; R's :status a keyword or a string) and, when
+  the row names a :detail RE, R's :detail matching it (re-find; a result with no detail matches none): a refusal known by its
+  status alone hid any later refusal of that status (queue 871, F4, item 300)"
+  [known [k r]]
+  (and (= (keyword (:status r)) (known-status known k))
+       (if-let [re (known-detail known k)] (boolean (re-find re (str (:detail r)))) true)))
+
+(defn- print-known-other
+  "The failing results [K R] listed in KNOWN with another status (or none), or with the status but a :detail its row's RE
+  does not match: a line each, naming both"
+  [known failing & [side]]
+  (doseq [[k r] failing :let [s (known-status known k)] :when (and s (not (known-as? known [k r])))]
+    (if (not= s (keyword (:status r)))
+      (println "KNOWN AS" (if (= s :unnamed) "no status (a bare reason)" (pr-str s)) "-- NOW" (pr-str (keyword (:status r))) (str (when side (str side " ")) k))
+      (println "KNOWN WITH :detail" (pr-str (str (known-detail known k))) "-- NOW" (pr-str (:detail r)) (str (when side (str side " ")) k)))))
 
 (defn- judge-controls
   "The round trip's negative controls (GT9, doc/GATE-SURVEY.md, GTS81 (a), \"As built: GT9's controls\"; CONTROLS-FILE, test/rust/
@@ -384,7 +435,7 @@
                            files)
         ok (filter #(= :ok (:status (second %))) results)
         failing (remove #(= :ok (:status (second %))) results)
-        unexpected (remove #(contains? known (first %)) failing)
+        unexpected (remove #(known-as? known %) failing)
         fixed (filter #(and (contains? known (first %)) (= :ok (:status (second %)))) results)
         by-level (frequencies (map (comp :level second) failing))
         ;; the controls before the prune removes the trees they cross
@@ -405,11 +456,12 @@
         (when (:detail r) (println "  original:\n" (:detail r)))
         (when (:cand r) (println "  printed:\n" (:cand r)))))
     (doseq [[k _] fixed] (println "FIXED (listed as known, no longer differs)" k))
-    (doseq [[k r] failing :when (contains? known k)] (println "known" k (pr-str (select-keys r [:level :status])) "--" (get known k)))
+    (print-known-other known failing)
+    (doseq [[k r] failing :when (known-as? known [k r])] (println "known" k (pr-str (select-keys r [:level :status :detail])) "--" (get known k)))
     (println (format "repr-rust roundtrip (tree level): %d files, %d equal (%s; %d spans), %d differ (%s), %d known, %d unexpected, %d fixed%s"
                      (count results) (count ok) (if (get opts "--trees-only") "trees" "trees and lines")
                      (reduce + (keep (comp :spans second) ok)) (count failing) (pr-str by-level)
-                     (count (filter #(contains? known (first %)) failing)) (count unexpected) (count fixed)
+                     (count (filter #(known-as? known %) failing)) (count unexpected) (count fixed)
                      (if-let [t (get opts "--times")] (str "; seconds: " t) "")))
     (when-let [rep (get opts "--report")]
       (spit rep (with-out-str
@@ -469,7 +521,7 @@
                            files)
         ok (filter #(= :ok (:status (second %))) results)
         failing (remove #(= :ok (:status (second %))) results)
-        unexpected (remove #(contains? known (first %)) failing)
+        unexpected (remove #(known-as? known %) failing)
         fixed (filter #(and (contains? known (first %)) (= :ok (:status (second %)))) results)
         ctl (+ (judge-controls (get opts "--controls") :text results (fn [s r] (compare-text-file (str orig "/" r) (str cand "/" s))))
                (rejection-controls rejects results rjudge))]
@@ -479,10 +531,11 @@
         (when (:detail r) (println " " (:detail r)))
         (when (:orig r) (println "  original:\n" (:orig r) "\n  printed:\n" (:cand r)))))
     (doseq [[k _] fixed] (println "FIXED (listed as known, no longer differs)" k))
-    (doseq [[k r] failing :when (contains? known k)] (println "known" k (pr-str (select-keys r [:status])) "--" (get known k)))
+    (print-known-other known failing)
+    (doseq [[k r] failing :when (known-as? known [k r])] (println "known" k (pr-str (select-keys r [:status :detail])) "--" (get known k)))
     (println (format "repr-rust roundtrip (text level): %d files, %d byte-identical (%d bytes), %d differ, %d known, %d unexpected, %d fixed%s"
                      (count results) (count ok) (reduce + (keep (comp :bytes second) ok)) (count failing)
-                     (count (filter #(contains? known (first %)) failing)) (count unexpected) (count fixed)
+                     (count (filter #(known-as? known %) failing)) (count unexpected) (count fixed)
                      (if-let [t (get opts "--times")] (str "; seconds: " t) "")))
     (when-let [rep (get opts "--report")]
       (spit rep (with-out-str
@@ -594,7 +647,8 @@
 
 (defn compare-crate
   "The interface level of one crate: ORIG/C/C.json against CAND/C/C.json (rustdoc's logs
-  C.log beside them), spans removed; with C2 (a negative control, GT9) the candidate is crate C2's"
+  C.log beside them), spans removed; with C2 (a negative control, GT9) the candidate is crate C2's.
+  An empty JSON is no interface, equal to nothing (861's review, F1)"
   [orig cand c & [c2]]
   (let [c2 (or c2 c)
         jf (fn [d c] (File. (str d "/" c "/" c ".json")))
@@ -604,6 +658,8 @@
     (cond
       (not (.exists o)) {:status :original-fails :detail (log orig c)}
       (not (.exists k)) {:status :printed-fails :detail (log cand c2)}
+      (zero? (.length o)) {:status :original-empty :detail (log orig c)}
+      (zero? (.length k)) {:status :printed-empty :detail (log cand c2)}
       :else
       (let [a (strip-spans (slurp o))
             b (strip-spans (slurp k))]
@@ -631,7 +687,7 @@
         results (pmap-jobs 5 (fn [c] [c (compare-crate orig cand c)]) crates)
         ok (filter #(= :ok (:status (second %))) results)
         failing (remove #(= :ok (:status (second %))) results)
-        unexpected (remove #(contains? known (first %)) failing)
+        unexpected (remove #(known-as? known %) failing)
         fixed (filter #(and (contains? known (first %)) (= :ok (:status (second %)))) results)
         ;; the controls before the prune removes the JSON they cross
         ctl (judge-controls (get opts "--controls") :iface results (fn [s r] (compare-crate orig cand r s)))]
@@ -646,10 +702,11 @@
       (when (:orig r) (println "  original, item" (:id (:orig r)) ":\n" (:text (:orig r))))
       (when (:cand r) (println "  printed, item" (:id (:cand r)) ":\n" (:text (:cand r)))))
     (doseq [[c _] fixed] (println "FIXED (listed as known, no longer differs)" c))
-    (doseq [[c r] failing :when (contains? known c)] (println "known" c (pr-str (select-keys r [:status])) "--" (get known c)))
+    (print-known-other known failing)
+    (doseq [[c r] failing :when (known-as? known [c r])] (println "known" c (pr-str (select-keys r [:status :detail])) "--" (get known c)))
     (println (format "repr-rust roundtrip (interface level): %d crates, %d equal (%d items; rustdoc's JSON without spans), %d differ, %d known, %d unexpected, %d fixed%s"
                      (count results) (count ok) (reduce + (keep (comp :items second) ok)) (count failing)
-                     (count (filter #(contains? known (first %)) failing)) (count unexpected) (count fixed)
+                     (count (filter #(known-as? known %) failing)) (count unexpected) (count fixed)
                      (if-let [t (get opts "--times")] (str "; seconds: " t) "")))
     (when-let [rep (get opts "--report")]
       (spit rep (with-out-str
@@ -683,76 +740,130 @@
     (spit (get opts "-o") (run-plan corpus (some-> (get opts "--only") re-pattern)))
     0))
 
+(defn- plan-ids
+  "The ids of a plan's lines (run-plan's or code_plan's: fields separated by 0x1f, the id first), in order; nil without FILE"
+  [f]
+  (when f
+    (vec (for [l (str/split-lines (slurp f)) :when (not (str/blank? l))] (first (str/split l #"\u001f"))))))
+
 (defn- cmd-compare-run
   "The behaviour level's results (run-program's lines: STATUS SIDE ID DETAIL) against the known
-  differences of each side (KNOWN-SIDE-known.edn: a map from a program's id to its reason): a
-  program that differs, fails to build or was not printed fails unless listed, and a listed one
-  found the same is a failure; nondeterministic programs (their own runs differ) and those whose
-  baseline does not build or times out are counted, not judged"
+  differences of each side (KNOWN-SIDE-known.edn: a map from a program's id to {:status S :reason R},
+  S :differs, :build-fail or :missing): a program that differs, fails to build or was not printed
+  fails unless listed with that status, and a listed one found the same is a failure;
+  nondeterministic programs (their own runs differ) and those whose baseline does not build or
+  times out are counted, not judged. With --plan PLAN (run-plan's file) the rows are held to the
+  plan (queue 871, after-tag 214): a planned program with no skip and no row of a side (its job
+  died before it printed) is a row no-line, which no known row excuses; a row of a program the
+  plan lacks fails"
   [args]
-  (let [{:keys [opts]} (parse-args args #{"--results" "--known" "--report" "--times" "--sides" "--level"})
+  (let [{:keys [opts]} (parse-args args #{"--results" "--known" "--report" "--times" "--sides" "--level" "--plan"})
         lines (remove str/blank? (str/split-lines (slurp (get opts "--results"))))
-        rows (for [l lines :let [[st side id detail] (str/split l #"\t" -1)]] {:status st :side side :id id :detail detail})
-        skips (filter #(= "skip" (:status %)) rows)
+        rows0 (for [l lines :let [[st side id detail] (str/split l #"\t" -1)]] {:status st :side side :id id :detail detail})
+        skips (filter #(= "skip" (:status %)) rows0)
         sides (str/split (get opts "--sides") #",")
+        planned (plan-ids (get opts "--plan"))
+        unplanned (when planned (remove (set planned) (distinct (map :id rows0))))
+        no-lines (when planned
+                   (let [skipped (set (map :id skips)) have (set (map (juxt :side :id) rows0))]
+                     (for [id planned :when (not (skipped id)) side sides :when (not (have [side id]))]
+                       {:status "no-line" :side side :id id :detail "the job left no line (it died or was killed)"})))
+        rows (concat rows0 no-lines)
         level (get opts "--level" "behaviour level")
         reports
         (vec (for [side sides]
                (let [rs (filter #(= side (:side %)) rows)
                      kf (str (get opts "--known") "-" side "-known.edn")
                      known (if (.exists (File. ^String kf)) (read-string (slurp kf)) {})
-                     failing (filter #(contains? #{"differs" "build-fail" "missing"} (:status %)) rs)
-                     unexpected (remove #(contains? known (:id %)) failing)
+                     failing (filter #(contains? #{"differs" "build-fail" "missing" "no-line"} (:status %)) rs)
+                     known? (fn [r] (and (not= "no-line" (:status r)) (known-as? known [(:id r) r])))
+                     unexpected (remove known? failing)
                      fixed (filter #(and (contains? known (:id %)) (str/starts-with? (:status %) "same")) rs)
                      by (frequencies (map :status rs))]
+                 (print-known-other known (for [r failing] [(:id r) r]) side)
                  (doseq [[i r] (map-indexed vector unexpected)]
                    (println "DIFFERS" side (:id r) (:status r) (:detail r)))
                  (doseq [r fixed] (println "FIXED (listed as known, now the same)" side (:id r)))
-                 (doseq [r failing :when (contains? known (:id r))] (println "known" side (:id r) (:status r) "--" (get known (:id r))))
+                 (doseq [r failing :when (known? r)] (println "known" side (:id r) (:status r) (pr-str (:detail r)) "--" (get known (:id r))))
                  (println (format "repr-rust roundtrip (%s, %s): %d programs, %d the same (%d of them once the source locations' %s are normalized), %d nondeterministic, %d differ, %d fail to build, %d not printed, %d known, %d unexpected, %d fixed; %d not judged (their baseline does not build or times out)%s"
                                   level side (+ (count rs) (count skips))
                                   (+ (get by "same" 0) (get by "same-cols" 0) (get by "same-pos" 0)) (+ (get by "same-cols" 0) (get by "same-pos" 0))
                                   (if (pos? (get by "same-pos" 0)) "lines and columns" "columns")
                                   (get by "nondet" 0) (get by "differs" 0)
                                   (get by "build-fail" 0) (get by "missing" 0)
-                                  (count (filter #(contains? known (:id %)) failing)) (count unexpected) (count fixed) (count skips)
+                                  (count (filter known? failing)) (count unexpected) (count fixed) (count skips)
                                   (if-let [t (get opts "--times")] (str "; seconds: " t) "")))
                  {:side side :by-status by :unexpected (mapv :id unexpected) :fixed (mapv :id fixed)
                   :results (into (sorted-map) (for [r rs] [(:id r) (cond-> {:status (keyword (:status r))} (not (str/blank? (:detail r))) (assoc :detail (:detail r)))]))})))]
+    (doseq [id unplanned] (println "NOT PLANNED (a row of a program the plan lacks)" id))
+    (when planned
+      (println (format "repr-rust roundtrip (%s): the plan's %d programs, %d rows with no line" level (count planned) (count no-lines))))
     (when-let [rep (get opts "--report")]
       (spit rep (with-out-str
                   (prn {:times (get opts "--times")
                         :skipped (into (sorted-map) (for [r skips] [(:id r) (:detail r)]))
+                        :planned (count planned) :no-line (mapv (juxt :side :id) no-lines) :unplanned (vec unplanned)
                         :sides reports}))))
-    (if (every? #(and (empty? (:unexpected %)) (empty? (:fixed %))) reports) 0 1)))
+    (if (and (every? #(and (empty? (:unexpected %)) (empty? (:fixed %))) reports) (empty? unplanned)) 0 1)))
 
 ;;; The lowered and code levels (SPEC §11.1, 3 and 4; RR6)
 
 (defn- cmd-compare-code
   "The lowered and code levels' results (bin/lib/repr-rust/code-unit's lines: STATUS SIDE ID LEVEL
   DETAIL, LEVEL hir, mir, obj or -) against the known differences of each side
-  (KNOWN-SIDE-known.edn: a map from a unit's id to a map from a level, :hir, :mir, :obj or :build,
-  to its reason): a level that differs, a unit that fails to build or was not printed fails unless
-  listed, and a listed one found the same is a failure; the units whose baseline does not build
-  are counted, not judged"
+  (KNOWN-SIDE-known.edn: a map from a unit's id to a map from a level, :hir, :mir or :obj, whose one
+  failing status is differs, or from the status of a unit that did not build, :build-fail or
+  :missing, to its reason; queue 871: the bare :build of before names no status and excuses
+  nothing): a level that differs, a unit that fails to build or was not printed fails unless
+  listed so, and a listed one found the same is a failure (FIXED: a level listed as differing
+  found the same, or a unit listed :build-fail or :missing with a row of a level, so built and
+  printed); the units whose baseline does not build are counted, not judged. With --plan PLAN
+  (code_plan's file) the rows are held to the plan (queue 871, after-tag 214): a side of a
+  planned unit with no skip, no build row and not all of its hir, mir and obj rows (its job died
+  before it printed them) has a row no-line for each level it lacks, which no known row excuses;
+  a row of a unit the plan lacks fails"
   [args]
-  (let [{:keys [opts]} (parse-args args #{"--results" "--known" "--report" "--times" "--sides"})
+  (let [{:keys [opts]} (parse-args args #{"--results" "--known" "--report" "--times" "--sides" "--plan"})
         lines (remove str/blank? (str/split-lines (slurp (get opts "--results"))))
-        rows (for [l lines :let [[st side id level detail] (str/split l #"\t" -1)]]
-               {:status st :side side :id id :level (if (= "-" level) :build (keyword level)) :detail detail})
-        skips (filter #(= "skip" (:status %)) rows)
+        rows0 (for [l lines :let [[st side id level detail] (str/split l #"\t" -1)]]
+                {:status st :side side :id id :level (if (= "-" level) :build (keyword level)) :detail detail})
+        skips (filter #(= "skip" (:status %)) rows0)
         skipped (set (map :id skips))
         sides (str/split (get opts "--sides") #",")
+        planned (plan-ids (get opts "--plan"))
+        unplanned (when planned (remove (set planned) (distinct (map :id rows0))))
+        no-lines (when planned
+                   (let [have (group-by (juxt :side :id) rows0)]
+                     (for [id planned side sides
+                           :let [ls (set (map :level (get have [side id])))]
+                           :when (not (or (ls :build) (and (empty? ls) (skipped id))))
+                           lv (remove ls [:hir :mir :obj])]
+                       {:status "no-line" :side side :id id :level (if (empty? ls) :build lv)
+                        :detail "the job left no line (it died or was killed)"})))
+        no-lines (distinct no-lines)
+        rows (concat rows0 no-lines)
         names {:hir "lowered level (HIR)" :mir "code level (MIR)" :obj "code level (objects)"}
         reports
         (vec (for [side sides]
                (let [rs (filter #(= side (:side %)) rows)
                      kf (str (get opts "--known") "-" side "-known.edn")
                      known (if (.exists (File. ^String kf)) (read-string (slurp kf)) {})
-                     known? (fn [r] (contains? (get known (:id r)) (:level r)))
-                     failing (filter #(contains? #{"differs" "build-fail" "missing"} (:status %)) rs)
+                     ;; queue 871: a known row's key names the status it expects (a level's differs, or :build-fail, :missing)
+                     known-key (fn [r] (if (= :build (:level r)) (keyword (:status r)) (:level r)))
+                     known? (fn [r] (and (case (:level r) :build (contains? #{"build-fail" "missing"} (:status r)) (= "differs" (:status r)))
+                                         (contains? (get known (:id r)) (known-key r))))
+                     failing (filter #(contains? #{"differs" "build-fail" "missing" "no-line"} (:status %)) rs)
                      unexpected (remove known? failing)
-                     fixed (filter #(and (known? %) (str/starts-with? (:status %) "same")) rs)
+                     ;; a level known to differ found the same; a unit known not to build or not printed (:build-fail,
+                     ;; :missing) that has a row of a level on this side, so built (the review of 871, F6: its rows are
+                     ;; levels :hir, :mir and :obj, never the key :build-fail, so it was never FIXED)
+                     fixed-level (filter #(and (contains? (get known (:id %)) (:level %)) (str/starts-with? (:status %) "same")) rs)
+                     fixed-built (for [id (distinct (for [r rs :when (and (not= :build (:level r)) (not= "no-line" (:status r))
+                                                                          (let [k (get known (:id r))]
+                                                                            (and (map? k) (some #(contains? k %) [:build-fail :missing]))))]
+                                                      (:id r)))]
+                                   {:id id :level :build})
+                     fixed (concat fixed-level fixed-built)
                      units (count (distinct (map :id rs)))
                      per (fn [lv] (let [xs (filter #(= lv (:level %)) rs)]
                                     {:same (count (filter #(str/starts-with? (:status %) "same") xs))
@@ -761,9 +872,14 @@
                                      :differ (count (filter #(= "differs" (:status %)) xs))
                                      :known (count (filter #(and (known? %) (not= "same" (:status %))) xs))}))]
                  (doseq [r unexpected] (println "DIFFERS" side (:id r) (name (:level r)) (:status r) (:detail r)))
-                 (doseq [r fixed] (println "FIXED (listed as known, now the same)" side (:id r) (name (:level r))))
+                 (doseq [r fixed-level] (println "FIXED (listed as known, now the same)" side (:id r) (name (:level r))))
+                 (doseq [r fixed-built]
+                   (println "FIXED (listed as known" (pr-str (vec (filter #{:build-fail :missing} (keys (get known (:id r))))))
+                            "-- now built and printed)" side (:id r)))
                  (doseq [r failing :when (known? r)]
-                   (println "known" side (:id r) (name (:level r)) (:status r) "--" (get-in known [(:id r) (:level r)])))
+                   (println "known" side (:id r) (name (:level r)) (:status r) (pr-str (:detail r)) "--" (get-in known [(:id r) (known-key r)])))
+                 (doseq [r failing :when (and (not (known? r)) (seq (get known (:id r))))]
+                   (println "KNOWN AS" (pr-str (vec (keys (get known (:id r))))) "-- NOW" side (:id r) (name (:level r)) (:status r)))
                  (println (format "repr-rust roundtrip (lowered and code levels, %s): %d units built (%d more not judged: their baseline does not build), %d fail to build, %d not printed; %s; %d known, %d unexpected, %d fixed%s"
                                   side units (count (remove (set (map :id rs)) skipped))
                                   (count (filter #(= "build-fail" (:status %)) rs)) (count (filter #(= "missing" (:status %)) rs))
@@ -777,12 +893,16 @@
                   :unexpected (mapv (juxt :id :level) unexpected) :fixed (mapv (juxt :id :level) fixed)
                   :results (into (sorted-map) (for [[id xs] (group-by :id rs)]
                                                 [id (into {} (for [r xs] [(:level r) (cond-> {:status (keyword (:status r))} (not (str/blank? (:detail r))) (assoc :detail (:detail r)))]))]))})))]
+    (doseq [id unplanned] (println "NOT PLANNED (a row of a unit the plan lacks)" id))
+    (when planned
+      (println (format "repr-rust roundtrip (lowered and code levels): the plan's %d units, %d rows with no line" (count planned) (count no-lines))))
     (when-let [rep (get opts "--report")]
       (spit rep (with-out-str
                   (prn {:times (get opts "--times")
                         :skipped (into (sorted-map) (for [r skips] [(:id r) (:detail r)]))
+                        :planned (count planned) :no-line (mapv (juxt :side :id :level) no-lines) :unplanned (vec unplanned)
                         :sides reports}))))
-    (if (every? #(and (empty? (:unexpected %)) (empty? (:fixed %))) reports) 0 1)))
+    (if (and (every? #(and (empty? (:unexpected %)) (empty? (:fixed %))) reports) (empty? unplanned)) 0 1)))
 
 ;;; The round trips' negative controls (GTS81 (a); test/rust/roundtrip-edit-controls.edn)
 

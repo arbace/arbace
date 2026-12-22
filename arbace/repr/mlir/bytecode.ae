@@ -1258,25 +1258,39 @@
        ";; Classes in test/mlir/divergences-bytecode.edn. Written by `bin/repr-mlir bytecode roundtrip|check --record`.\n"
        ";; Read with the Clojure reader.\n"))
 
+(defn- of-kinds?
+  "A recorded row is of the run's kinds (`kinds` ID prefixes; a map {:pre P :in I :re R}: a partial run's, the rows of its
+  corpus, ID prefix I, whose ID less P the pattern finds): the run planned it. The corpus held as well as the pattern (the
+  review of 871, F3): an unanchored --only of one corpus finds other corpora's rows too, which that run neither planned nor
+  may rewrite under --record"
+  [kinds [^String id]]
+  (if (map? kinds)
+    (let [^String pre (:pre kinds) ^String in (or (:in kinds) pre)]
+      (boolean (and (.startsWith id in) (re-find (:re kinds) (subs id (count pre))))))
+    (boolean (some #(.startsWith id ^String %) kinds))))
+
 (defn write-results
-  "The record with the run's rows in place of its rows of the same kinds (`kinds` ID prefixes; a map {:pre P :re R}: a
-  partial run's, the rows whose ID less P the pattern finds), sorted by ID."
+  "The record with the run's rows in place of its rows of the same kinds (of-kinds?), sorted by ID."
   [^String path rows kinds]
   (let [old (or (read-edn path) [])
-        keep-old (if (map? kinds)
-                   (let [^String pre (:pre kinds)]
-                     (remove (fn [[^String id]] (and (.startsWith id pre) (re-find (:re kinds) (subs id (count pre))))) old))
-                   (remove (fn [[id]] (some #(.startsWith ^String id ^String %) kinds)) old))
+        keep-old (remove #(of-kinds? kinds %) old)
         all (sort-by first (concat keep-old rows))]
     (m/spit-latin1 path (str results-header "[\n" (apply str (map #(str (pr-str %) "\n") all)) "]\n"))))
 
 (defn judge
   "The run's rows against the record and the classes: {:fails [...] :lines [...]}: a row that passed and fails now, a
-  row whose result differs from the record's, a non-pass row in no class."
-  [rows ^String results-path ^String classes-path]
+  row whose result differs from the record's, a non-pass row in no class; with KINDS (the kinds a whole run planned,
+  of-kinds?: not a run of files named), a recorded row of those kinds that the run has not (queue 871, rule 2: a file or
+  section the run's list lost)."
+  [rows ^String results-path ^String classes-path & [kinds]]
   (let [rec (into {} (map (fn [[id r why]] [id [r why]]) (or (read-edn results-path) [])))
         classes (or (read-edn classes-path) [])
         fails (java.util.ArrayList.)]
+    (when kinds
+      (let [ran (set (map first rows))]
+        (doseq [[id :as row] (sort-by first (or (read-edn results-path) []))
+                :when (and (of-kinds? kinds row) (not (ran id)))]
+          (.add fails (str "recorded, not run: " id)))))
     (doseq [[id r why :as row] rows]
       (let [[r0 why0] (get rec id)]
         (cond
@@ -1400,7 +1414,7 @@
     (let [fails (if record
                   (vec (for [row rows :when (and (not (#{:pass :rejected} (second row))) (nil? (classify (or (read-edn classes) []) row)))]
                          (str "unclassed: " (pr-str row))))
-                  (judge rows results classes))
+                  (judge rows results classes (:planned opts)))
           cr (when controls (run-controls root controls))]
       (doseq [l (:lines cr)] (println l))
       (doseq [f fails] (println (str "FAIL: " f)))
@@ -1457,12 +1471,14 @@
                       (println (str "use-lists (version 3 or more): " (count us) " files, " (reduce + 0 (map :values us))
                                     " values of two uses or more, " (reduce + 0 (map :ordered us)) " ranges with orders in the files")))
                     (finish! rows {:record (flags "--record") :results results :classes classes :kinds ["mlirbc/"]
+                                   :planned (when-not (seq files) ["mlirbc/"])
                                    :root test-root
                                    :controls (filter #(#{:bytes :print :version} (:kind %)) (read-edn controls-path))}))
       "runs" (let [fs (or (seq files) (run-test-files test-root))
                    rows (binding [*trace* (boolean (flags "--trace"))] (vec (mapcat #(run-file-rows test-root %) fs)))]
                (doseq [[id r why] rows] (println (str id "\t" (name r) (when (seq why) (str "\t" why)))))
                (finish! rows {:record (flags "--record") :results results :classes classes :kinds ["run/"]
+                              :planned (when-not (seq files) ["run/"])
                               :root test-root
                               :controls (filter #(#{:filecheck :run} (:kind %)) (read-edn controls-path))}))
       "text" (let [;; the corpora: samples (test/mlir/*-samples.mlir: the read's, the oracle's, the bytecode's own), bytecode-tests (the RUN files' sections), core-tier (a list)
@@ -1489,8 +1505,11 @@
                              (.get ^java.util.concurrent.atomic.AtomicLong (second orders-seen)) " values ordered"))
                (finish! rows {:record (flags "--record") :results results :classes classes
                               :kinds (if-let [o (arg-val more "--only")]
-                                       {:pre pre :re (re-pattern o)}
+                                       {:pre pre :in (str pre corpus "/") :re (re-pattern o)}
                                        [(str pre corpus "/")])
+                              :planned (if-let [o (arg-val more "--only")]
+                                         {:pre pre :in (str pre corpus "/") :re (re-pattern o)}
+                                         [(str pre corpus "/")])
                               :root test-root
                               :controls (filter #(#{:text :uselist :row} (:kind %)) (read-edn controls-path))}))
       (do (binding [*out* *err*] (println (str "repr/mlir bytecode: unknown verb " verb))) (System/exit 2)))))

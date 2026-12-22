@@ -595,14 +595,19 @@ case ${1:-} in
     st=0
     if grep -q '^control passed\|^control not judged' "$work/run.out"; then echo "FAIL a negative control passes or is not judged"; st=1; fi
     nctl=$(grep -c '^control .* fails as it must' "$work/run.out" || true)
-    awk -v rec="$record" -v fam="$fam${ess:+ --essential}" -v nctl="$nctl" 'BEGIN { while ((getline l < rec) > 0) if (match(l, /^\["[^"]*" :[a-z-]+/)) { id = substr(l, 3, index(substr(l, 3), "\"") - 1); r = l; sub(/^\["[^"]*" /, "", r); sub(/ .*/, "", r); R[id] = r } }
+    # queue 871: the rows held to the plan (WORK/list: a planned module without its row, a job that died before its line, fails;
+    # a whole family's recorded module the plan no longer has fails), and a recorded non-pass to its status (another fails)
+    awk -v rec="$record" -v fam="$fam${ess:+ --essential}" -v nctl="$nctl" -v plan="$work/list" -v whole="$([ -n "$ess$only" ] || echo 1)" 'BEGIN { while ((getline l < rec) > 0) if (match(l, /^\["[^"]*" :[a-z-]+/)) { id = substr(l, 3, index(substr(l, 3), "\"") - 1); r = l; sub(/^\["[^"]*" /, "", r); sub(/ .*/, "", r); R[id] = r }
+        while ((getline l < plan) > 0) { split(l, a, "\t"); if (a[1] != "") P[a[1]] = 1 } }
       match($0, /^\["[^"]*" :[a-z-]+/) { id = substr($0, 3, index(substr($0, 3), "\"") - 1); r = $0; sub(/^\["[^"]*" /, "", r); sub(/ .*/, "", r)
-        n++; if (r == ":pass") p++
+        n++; G[id] = 1; if (r == ":pass") p++
         if (!(id in R)) { print "FAIL not recorded: " id " " r; f++ }
         else if (R[id] == ":pass" && r != ":pass") { print "FAIL recorded as a pass, does not pass: " $0; f++ }
         else if (R[id] != ":pass" && r == ":pass") { print "fixed (recorded " R[id] "): " id; x++ }
-        else if (R[id] != r) { print "changed (recorded " R[id] "): " $0 } }
-      END { printf "repr-llvm check %s: %d modules, %d pass; %d failing against the record, %d fixed; %d negative controls fail as they must\n", fam, n, p, f, x, nctl; exit (f > 0) }' "$work/rows.edn" || st=1
+        else if (R[id] != r) { print "FAIL recorded as " R[id] ", now another non-pass: " $0; f++ } }
+      END { for (id in P) if (!(id in G)) { print "FAIL no line: " id " (planned; the run wrote no row for it)"; f++; m++ }
+        if (whole == 1) for (id in R) if (!(id in P)) { print "FAIL recorded, not planned: " id; f++ }
+        printf "repr-llvm check %s: %d modules, %d pass; %d failing against the record (%d planned without a row), %d fixed; %d negative controls fail as they must\n", fam, n, p, f, m, x, nctl; exit (f > 0) }' "$work/rows.edn" || st=1
     if [ -n "$rec" ]; then
       if grep -q '^control passed\|^control not judged' "$work/run.out"; then echo "repr-llvm check: --record refused: a negative control passes" >&2; exit 1; fi
       if [ ! -f "$record" ]; then  # a family's first record (the pack rt's): its header

@@ -1653,6 +1653,64 @@
     (check "unnamed package: control: u/Named, its file's in-ns, is u/Named"
            (w/with-world world (and (a/decl "u/Named") (nil? (a/decl "Named")))))))
 
+;; Item 335 (the user's ruling, 2026-12-21, "\"\" as SPEC §4.1"): since item 324 repr/java writes a file of the unnamed package
+;; with the forms' marker (in-ns '_), and arbace.classes gives its classes the package "", Java's own answer
+;; (Class.getPackageName), where it gave them the package _ (_.Caller): `_` is the forms' marker only. The fixture
+;; test/j2g/unit/unnamed-marker, written by hand: Caller, Callee and Callee$Inner of the unnamed package, Caller reaching
+;; Callee's package-private method and Inner's package-private field, Callee a later form of the file (the source lookup's
+;; file being loaded, analyze/declares-top?). Loaded twice: by j2g's world (its names, world/top-names, are
+;; arbace.classes', analyze/ns-class-name; and a variant's, world/read-variants, over test/j2g/unit/unnamed-marker-variant)
+;; and at the REPL (load-file: the classes defined, their names and packages).
+
+(defn test-unnamed-package-marker []
+  (let [dir "test/j2g/unit/unnamed-marker"
+        e (edge/read-edge "jdk/edge.edn")
+        world (binding [m/*run* true env/*declared* (:classes e) edge/*edge* e a/*source-lookup* false]
+                (w/load-world [{:root dir :tree true}] :variant-files []))
+        ;; nil where Caller is not declared by its simple name (the base: _/Caller), so that each check fails on its own
+        body (fn [cls nm] (w/with-world world (some (fn [[[n _] b]] (when (= n nm) b)) (some-> (a/decl cls) :state deref :bodies))))
+        calls (filter #(= :invoke (:op %)) (nodes-of (body "Caller" "run")))]
+    (check "unnamed marker: the namespace _ has the package \"\" (analyze/ns-package); control: j2g.unit's is j2g/unit"
+           (and (= "" (a/ns-package (create-ns '_))) (= "j2g/unit" (a/ns-package (the-ns 'j2g.unit))))
+           (pr-str [(a/ns-package (create-ns '_)) (a/ns-package (the-ns 'j2g.unit))]))
+    (check "unnamed marker: j2g's world declares Caller, Callee and Callee$Inner by their simple names, nothing failed"
+           (and (w/with-world world (and (a/decl "Caller") (a/decl "Callee") (a/decl "Callee$Inner")
+                                         (nil? (a/decl "_/Caller")) (nil? (a/decl "_/Callee"))))
+                (empty? (:failed world)))
+           (pr-str (:failed world)))
+    (check "unnamed marker: j2g's world names its top-level classes as arbace.classes does (world/top-names): Caller and Callee from source"
+           (and (= #{"Caller" "Callee"} (set (:tops world))) ((:from-source world) "Callee$Inner"))
+           (pr-str (:tops world)))
+    (check "unnamed marker: a variant file in the marker names its class as arbace.classes does (world/read-variants): Caller"
+           (= ["Caller"] (keys (w/read-variants [(io/file "test/j2g/unit/unnamed-marker-variant/Caller.ae")])))
+           (pr-str (keys (w/read-variants [(io/file "test/j2g/unit/unnamed-marker-variant/Caller.ae")]))))
+    (check "unnamed marker: Caller's Callee.twice(20) resolves to the unnamed package's Callee"
+           (some #(and (= "Callee" (:owner %)) (= "twice" (:name %))) calls)
+           (pr-str (map #(select-keys % [:owner :name]) calls)))
+    (check "unnamed marker: package-private members are accessible in the unnamed package; control: not from package p"
+           (and (env/accessible? "Caller" {:owner "Callee" :flags 0})
+                (not (env/accessible? "p/Other" {:owner "Callee" :flags 0}))))
+    ;; at the REPL: the namespace _ made as a package's namespace file makes its own (ns p), then the file loaded
+    (let [r (try (binding [*ns* *ns*]
+                   (eval '(ns _))
+                   (load-file (str dir "/Caller.ae"))
+                   (let [c (ns-resolve '_ 'Caller) d (ns-resolve '_ 'Callee)]
+                     {:classes [c d (first (.getDeclaredClasses ^Class d))]
+                      :run (.invoke (.getMethod ^Class c "run" (make-array Class 0)) nil (object-array 0))
+                      :for-name (try (Class/forName "Caller" false (.getClassLoader ^Class c)) (catch Throwable _ nil))}))
+                 (catch Throwable t {:error (str t)}))
+          cs (:classes r)]
+      (check "unnamed marker: at the REPL, getName gives the simple names: Caller, Callee, Callee$Inner"
+             (= ["Caller" "Callee" "Callee$Inner"] (map #(some-> ^Class % .getName) cs))
+             (pr-str (or (:error r) (map #(some-> ^Class % .getName) cs))))
+      (check "unnamed marker: at the REPL, getPackageName gives \"\", getPackage the package \"\""
+             (and (seq cs) (every? #(= "" (.getPackageName ^Class %)) cs)
+                  (every? #(= "" (some-> (.getPackage ^Class %) .getName)) cs))
+             (pr-str (or (:error r) (map #(vector (.getPackageName ^Class %) (some-> (.getPackage ^Class %) .getName)) cs))))
+      (check "unnamed marker: at the REPL, Caller.run() reaches Callee's package-private members: 42, and Class.forName finds Caller"
+             (and (= 42 (:run r)) (some? (:for-name r)) (identical? (first cs) (:for-name r)))
+             (pr-str (or (:error r) [(:run r) (:for-name r)]))))))
+
 ;; B2 (2026-11-15): an accessor of an inherited protected static (DigestMD5Base's nested classes calling
 ;; AbstractSaslImpl.traceOutput): j2g's unaccess gives the call of the declaring class, the one with a Go function
 
@@ -4349,6 +4407,7 @@
   (test-outside-iface)
   (test-alloc)
   (test-unnamed-package)
+  (test-unnamed-package-marker)
   (test-inherited-static-accessor)
   (test-forname)
   (test-entries)

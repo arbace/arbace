@@ -21,7 +21,9 @@
       --known FILE            known differences [:file PATH [LEVEL ...] REASON] (expected)
       --known-out FILE        write the differences with their reasons there
       --javac-logs 'LOG ...'  javac's logs of the printed Java (the reasons of rejected files)
-      --reference FILE        an earlier result: fail only on regressions against it
+      --reference FILE        an earlier result: a non-pass fails unless it records the same status
+                              (queue 871: the known rows hold only so), and a file it has and the run
+                              lacks fails
       --record FILE           write the results as a reference (no times)
 
   The text level (bin/repr-java roundtrip --text; PRINTER-NOTES.md, \"Mode :full\"): Java -> forms
@@ -101,23 +103,25 @@
             (str (.relativize (.toPath base) (.toPath f)))))))
 
 (defn compare-forms
-  "{path {:ae :pass|:fail :forms :pass|:fail|:missing :why s}} for the files of F1."
+  "{path {:ae :pass|:fail :forms :pass|:fail|:missing :why s}} for the files of F1. A converted file with no forms
+  after its header is no reading (a read that died as it wrote it), equal to nothing, F2's empty one included
+  (queue 871, after-tag 215: two empty sides never compare equal)."
   [f1 f2]
   (into (sorted-map)
         (for [p (ae-files f1)]
           (let [a (io/file f1 p) b (io/file f2 p)]
-            [p (if-not (.exists b)
+            [p (cond
+                 (not (.exists b))
                  {:ae :missing :forms :missing :why "not in F2 (no Java file printed, or not read)"}
+                 (str/blank? (body-text (slurp a)))
+                 {:ae :fail :forms :fail :why "no forms in F1 (an empty side: no reading)"}
+                 :else
                  (let [ta (slurp a) tb (slurp b)
                        text? (= (body-text ta) (body-text tb))
-                       ;; the judges census (doc/JUDGES-CENSUS.md, item 215): F1's file with no form is no original (a read
-                       ;; that gave nothing, twice, was equal)
-                       none? (str/blank? (body-text ta))
                        d (when-not text?
                            (try (diff (pr/read-all ta) (pr/read-all tb))
                                 (catch Throwable t [[] (str "unreadable: " (.getMessage t)) nil])))]
-                   (cond-> {:ae (if text? :pass :fail) :forms (if (or none? (and (not text?) d)) :fail :pass)}
-                     (and none? (not d)) (assoc :why "no form in F1: the read of the original gave nothing")
+                   (cond-> {:ae (if text? :pass :fail) :forms (if (and (not text?) d) :fail :pass)}
                      d (assoc :why (str "at " (pr-str (first d)) ": " (shorten (second d)) " | " (shorten (nth d 2))))
                      ;; the same forms, another text: the only spellings the converter keeps are
                      ;; integers' radixes (the layout follows from the forms and their lengths)
@@ -156,11 +160,14 @@
 (defn compare-classes
   "{path {:classes :pass|:fail|:missing :why s}}: the class files of each converted file of F1
   (its top-level classes and their nested ones) in the two class trees; `rejected` the printed
-  Java files javac rejected (their classes come from the originals)."
+  Java files javac rejected (their classes come from the originals). A class file with no bytes
+  on either side fails (queue 871's rule 1, the review's F8: two javac runs' files, another
+  step's output)."
   [f1 c1 c2 rejected]
   (let [cs1 (class-files c1)
         cs2 (class-files c2)
-        of-stem (fn [cs stem] (set (filter #(or (= % (str stem ".class")) (str/starts-with? % (str stem "$"))) cs)))]
+        of-stem (fn [cs stem] (set (filter #(or (= % (str stem ".class")) (str/starts-with? % (str stem "$"))) cs)))
+        empty-class? (fn [c] (or (zero? (.length ^File (io/file c1 c))) (zero? (.length ^File (io/file c2 c)))))]
     (into (sorted-map)
           (for [p (ae-files f1)
                 :let [stems (top-classes f1 p)]
@@ -174,6 +181,10 @@
                    (empty? a) {:classes :missing :why "javac made no class of the original"}
                    (not= a b) {:classes :fail :why (str "classes " (sort (remove b a)) " only in the original, "
                                                          (sort (remove a b)) " only in the printed")}
+                   ;; queue 871's rule 1 (the review's F8): a class file is another step's output (two javac runs), and
+                   ;; one with no bytes is no reading: two empty ones are no equal pair
+                   (some empty-class? a)
+                   {:classes :fail :why (str "empty class files (no reading): " (str/join " " (take 4 (sort (filter empty-class? a)))))}
                    :else (let [bad (sort (remove (fn [c] (java.util.Arrays/equals ^bytes (io-bytes (io/file c1 c)) ^bytes (io-bytes (io/file c2 c))))
                                                  a))]
                            (if (seq bad)
@@ -320,10 +331,12 @@
         (pmap (fn [p]
                 (let [tf (slurp (io/file full-dir p))
                       lf (io/file lines-dir p)
-                      d (if (.exists lf)
+                      d (if (str/blank? (body-text tf))
+                          [[] "no forms in the file of mode :full (an empty side: no reading, queue 871)" nil]
+                          (if (.exists lf)
                           (try (diff (mapv full/strip (pr/read-all tf)) (pr/read-all (slurp lf)))
                                (catch Throwable t [[] (str "unreadable: " (.getMessage t)) nil]))
-                          [[] "no file of mode :lines" nil])
+                          [[] "no file of mode :lines" nil]))
                       u (pr/unit p tf)
                       jp (some-> u pr/out-path)
                       o (when jp (io/file originals jp))
@@ -372,13 +385,20 @@
         results (if (and known-out c1 c2 (not text?)) (classify-classes results c1 c2) results)
         km (known-map known)
         ref (reference-map reference)
+        ;; queue 871, after-tag 214 and 215 (rule 3): with a reference, a non-pass is expected only with the status the
+        ;; reference records for it (its known row and its record are written together, --record); a status the reference
+        ;; does not record, a file it lacks or a pass it records fails. Without one, the known rows as before.
         problems (for [[p r] results
                        l levels
                        :let [v (get r l)]
                        :when (and v (not= v :pass))
-                       :when (not (contains? (get-in km [p :levels]) l))
-                       :when (or (nil? ref) (= :pass (get-in ref [p l])) (nil? (get ref p)))]
-                   [p l v (:why r)])
+                       :let [e (when ref (get-in ref [p l]))]
+                       :when (if ref
+                               (not= v e)
+                               (not (contains? (get-in km [p :levels]) l)))]
+                   [p l v (str (or (:why r) "") (when (and e (not= e :pass)) (str " (recorded " (name e) ")")))])
+        ;; rule 2: every file the reference records is judged (a read or print that died leaves it out of F1 or FF)
+        gone (when ref (sort (remove #(contains? results %) (keys ref))))
         fixed (for [[p {ls :levels}] km, l ls
                     :when (= :pass (get-in results [p l]))]
                 [p l])]
@@ -395,9 +415,11 @@
     (doseq [[p l v why] (take 40 problems)]
       (println "  UNEXPECTED" (name l) (name v) p (or why "")))
     (when (> (count problems) 40) (println "  ..." (- (count problems) 40) "more"))
+    (doseq [p (take 40 gone)] (println "  RECORDED, NOT JUDGED (the reference has it, this run does not)" p))
+    (when (> (count gone) 40) (println "  ..." (- (count gone) 40) "more recorded, not judged"))
     (let [ctl (or text? (empty-control))]
       (when-not text?
         (println (if ctl "  control: two converted files of no form are no pass, as they must not be"
                      "  control FAILED: two converted files of no form pass compare-forms")))
       (shutdown-agents)
-      (System/exit (if (or (seq problems) (not ctl)) 1 0)))))))
+      (System/exit (if (or (seq problems) (seq gone) (not ctl)) 1 0)))))))

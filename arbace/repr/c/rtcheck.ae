@@ -342,8 +342,30 @@
   "The corpus judge-row judges (bound by judge with *base*), for own-verdict's file id; nil elsewhere."
   nil)
 
+(def ^:dynamic *classes*
+  "The known file's :classes (test/repr/c/roundtrip-known.edn), bound by judge for judge-row; nil elsewhere (no class then
+  accounts for a level)."
+  nil)
+
+(defn class-levels
+  "Queue 871, rule 3 (a known row names the status it expects): the failing levels (judge-row's :bad) the class C of the
+  known file accounts for, its :levels there (decision (e), the user 2026-12-21: the table moved from this namespace into
+  the known file, {CLASS {:levels [LEVEL ...] :what TEXT}}); #{} for a class of no :levels, or a class the file does not
+  name, so a file known by it fails (fail-safe)."
+  [classes c]
+  (let [v (get classes c)] (set (when (map? v) (:levels v)))))
+
+(defn known-fits?
+  "Whether the known entry K (its :class) accounts for every failing level of BAD: a file known by its class is known only
+  when every level it fails is one its class names (class-levels); a failure at another level (a crash where an object
+  difference is known, a level the class does not give) fails, and so does a class of no :levels. The evaluator's limits
+  stop a read, its reread or its print; the objects' and the run's classes are levels 3 and 4 (the oracle tier's)."
+  [classes k bad]
+  (boolean (and k (every? (class-levels classes (:class k)) bad))))
+
 (defn- judge-row
-  "A file's status at each level and overall: {:status pass|known|fail :levels {...} :class k}."
+  "A file's status at each level and overall: {:status pass|known|fail :levels {...} :class k}; known only when its known
+  entry's class accounts for every level it fails (known-fits?)."
   [[nm read l1 l2 detail] obj run gcc known run?]
   (let [[os ps cmp] obj
         [ro rp same] run
@@ -369,6 +391,8 @@
               (and (= read "ok") (not= l1 "equal")) (conj :l1)
               (and (= read "ok") (not= l2 "equal")) (conj :l2)
               (#{"differ" "print-rejected"} l3) (conj :l3)
+              (= l3 "no-line") (conj :no-line)
+              (= l4 "no-line") (conj :no-line)
               ;; c-rows (2026-11-21): the objects equal byte for byte (level 3) make the print's program the original's, so
               ;; their runs differing is the program's own nondeterminism (return-addr.c prints a return address, under
               ;; ASLR; reverse-complement-5.c reads before its buffer), not the print's: level 4 judges the print only where
@@ -376,7 +400,7 @@
               (and (= l4 "differ") (not= l3 "equal")) (conj :l4)
               (= accept "port-only-rejects") (conj :accept))]
     {:name nm :read read :l1 l1 :l2 l2 :l3 l3 :l4 l4 :accept accept :detail detail
-     :status (cond (empty? bad) "pass" known "known" :else "fail") :bad bad :class (:class known)}))
+     :status (cond (empty? bad) "pass" (known-fits? *classes* known bad) "known" :else "fail") :bad bad :class (:class known)}))
 
 ;; CS282 (a) (the user, 2026-11-08): the round trip's --record under each test's own verdict (no gcc). Levels 3 and 4 and gcc's
 ;; acceptance are the oracle tier's, recorded by hand under ARBACE_C_JUDGE=gcc; the default mode's record reruns levels 1 and 2
@@ -437,12 +461,25 @@
         lv (fn [r] (recorded-levels (get rec (first r)) (second r)))
         obj (if rec (into {} (for [r rows :let [o (first (lv r))] :when o] [(first r) o])) (read-tsv (str d "/obj.tsv")))
         run (if rec (into {} (for [r rows :let [o (second (lv r))] :when o] [(first r) o])) (read-tsv (str d "/run.tsv")))
+        ;; queue 871, rule 2 (a job that dies without its line fails the count): levels 3 and 4 are the driver's jobs' rows
+        ;; (xargs' parts); when it ran level 3 (obj.tsv written) every file of its plan, gcc3.list (the files read), has its
+        ;; row, and when it ran level 4 (a :run corpus whose run.tsv is written: the driver writes it only then, the review
+        ;; of 871's F7, where an empty one read as level 4 not run when every run job died) every file whose two objects
+        ;; were compiled has its run's: a file without one is "no-line", a failing level no class accounts for
+        obj (if (and (not rec) (.exists (java.io.File. (str d "/obj.tsv"))))
+              (merge (into {} (for [n (keys (read-tsv (str d "/gcc3.list"))) :when (not (contains? obj n))] [n ["0" "0" "no-line"]])) obj)
+              obj)
+        run (if (and (not rec) run? (.exists (java.io.File. (str d "/run.tsv"))))
+              (merge (into {} (for [[n [os ps cmp]] obj :when (and (= os "0") (= ps "0") (not= cmp "no-line") (not (contains? run n)))]
+                                [n ["-" "-" "no-line"]]))
+                     run)
+              run)
         gcc (if rec (load-gcc) (load-acceptance))
         ;; GT8: a partial run (--only) holds the known entries of its files alone to account for them
         names (results/partial-names work id)
         known (results/in-run (get-in known-all [:roundtrip (keyword id)] {}) names)
         base (let [f (java.io.File. (str d "/base.txt"))] (when (.exists f) (str/trim (slurp f))))
-        js (binding [*base* base *corpus* id]
+        js (binding [*base* base *corpus* id *classes* (:classes known-all)]
              (mapv (fn [r] (judge-row r (get obj (first r)) (get run (first r)) (get gcc [id (first r)]) (get known (first r)) run?)) rows))
         ;; CS282 (a): a file of no recorded level 3 (not read when the oracle tier recorded it) whose entry's class only levels 3
         ;; and 4 give stays known by it, as the driver's no-gcc judgment defers it: the oracle tier's to judge again
@@ -685,7 +722,9 @@
     (spit known-file
           (str ";; The files of the round trip (bin/repr-c roundtrip; doc/C23-SURVEY.md, \"As built: C3b\") that do not pass\n"
                ";; every level, by corpus, each with its class (the classes below). Written by bin/repr-c roundtrip --record,\n"
-               ";; the classes kept. Read with the Clojure reader.\n"
+               ";; the classes kept: each class's :levels, the failing levels it accounts for (queue 871, rule 3: a file known by\n"
+               ";; its class fails at a level its class does not name; a class of no :levels accounts for none), and :what. Read\n"
+               ";; with the Clojure reader.\n"
                "{:classes\n {" (str/join "\n  " (for [[k v] (sort-by key (:classes known))] (str k " " (pr-str v)))) "}\n"
                " :roundtrip\n {"
                (str/join "\n  " (for [[c es] (sort (:roundtrip known))]

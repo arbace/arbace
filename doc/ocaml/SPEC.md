@@ -1560,6 +1560,29 @@ waits for the next pass; the outputs under `.tmp/repr-ocaml/ty/CORPUS/cmi`), eac
 for the `.ml` files) twice; every dump read by Arbace's reader and shaped by §11.2's table; the second run byte for byte the first;
 a compiler error on a file `ocamlc` compiled is a failure unless classed in `test/ocaml/dumps-known.edn`.
 
+### 14.4 The round trip's judge, queue 871 (ruled by the user, 2026-12-21)
+
+**Queue 871, ruled (the user, 2026-12-21, "accept with the additions"):** 871's decisions (a)-(f) stand, each with the
+review's addition: (a) the known-row form `{:status S :reason R}`, plus an optional `:detail RE` that the result's detail must
+match (F4, item 300); (b) a bare reason excuses nothing, Go's forms converted (f); (c) rule 1's exemptions (the source itself,
+the sides of one process), plus a "no form" guard where the read always yields a wrapper form (Haskell, Rust, C++; Java's read
+does not, doc/classes/PRINTER-NOTES.md); (d) each judge's plan as built, with the floor against an empty plan; (e) C's and
+Python's class -> levels tables moved into the known files, each class's `:levels`; (f) Go's level -> status map, with reap's
+reader, a reap self-test case and a check of the listed levels and statuses. F5, ruled "in each crop's fragment":
+`test/judges/ocaml.bash` runs as the gate step `ocaml-rt-judges` (test/gate/crops/ocaml.edn and test/gate/steps.edn), when the
+crop's paths change.
+
+`compare` and `full` take the level's plan, `--list FILE` (the read's list, one path a line relative to the corpus's base;
+`bin/repr-ocaml roundtrip` passes it): a planned file with no dump of the original, or in mode `:full` no parse dump, is
+`:no-dump`, a failure the summary counts ("planned with no dump") and `--record` refuses, where the rows were the dumps found and a
+read that died left its files out of the totals (after-tag 214). A `--list` that names no file plans nothing, and the level fails
+(the review of 871, F7; `bin/repr-ocaml` runs no corpus whose `--only-list` part is empty, so an empty plan is a corpus whose
+files are absent). Rule 1 holds by the dump's reader: an empty dump is refused (EOF), so two empty dumps never compare
+equal, and the refused file is `:unreadable` alone, a failure `--record` refuses, the judge going on to its summary (the
+review of 871, F9: it crashed whole, with no summary and no id for the rotation); the source itself is never "no reading".
+A known row names the class it expects (`:diff`, `:not-printed`, ...) with its difference, and a failure of another class
+fails (rule 3, held before).
+
 ### 14.2 What comes after (the plan, survey §11)
 
 O2: the converter and the printer in `:lines`, the round trip forms → OCaml → forms equal and the AST equal to the

@@ -420,6 +420,16 @@ call with other arguments than an ImportExpression holds, and an export of what 
 
 ### 9.6 The check
 
+**Queue 871, ruled (the user, 2026-12-21, "accept with the additions"):** 871's decisions (a)-(f) stand, each with the
+review's addition: (a) the known-row form `{:status S :reason R}`, plus an optional `:detail RE` that the result's detail must
+match (F4, item 300); (b) a bare reason excuses nothing, Go's forms converted (f); (c) rule 1's exemptions (the source itself,
+the sides of one process), plus a "no form" guard where the read always yields a wrapper form (Haskell, Rust, C++; Java's read
+does not, doc/classes/PRINTER-NOTES.md); (d) each judge's plan as built, with the floor against an empty plan; (e) C's and
+Python's class -> levels tables moved into the known files, each class's `:levels`; (f) Go's level -> status map, with reap's
+reader, a reap self-test case and a check of the listed levels and statuses. F5, ruled "in each crop's fragment":
+`test/judges/js.bash` runs as the gate step `js-rt-judges` (test/gate/crops/js.edn and test/gate/steps.edn), when the crop's
+paths change. Here: (a) with `:detail` on `:strip-known` is built below.
+
 `bin/repr-js check typescript` reads every unit in its goal (jsi's dumps), round trips it in both modes, holds its verdict to §9.4's
 expectation, and strips each `.ts` unit that reads (`jsi strip --batch`): jsi's strip against the mirror's, form for form (a refusal
 the same StripError), the stripped forms printed in mode `:lines` and read again by JS1's reader to the same forms. A stripped print
@@ -433,7 +443,14 @@ is the unit's, not the line's (the stripped print's lines are not the original's
 satisfies it. The table's `:refused` lists the pairs seen on the units and not accepted, with the reason. A refusal both strippers
 give is classed `invalid-ts` when tsc reports, on the unit, a code the table's `:strip` pairs with the refusal's message: the construct
 the strip does not lower is one tsc rejects (JSS42, queue 663); the decorators' refusals stay `strip-error` (n/a, JSS42 (i)), and
-`:strip-known` holds a refusal too (tsc's own emit invalid JavaScript, with the reason). A unit whose source uses the deferred-imports
+`:strip-known` holds a refusal too (tsc's own emit invalid JavaScript, with the reason). Each `:strip-known` row names the status
+it expects, `{:status "reread" :reason R}` or `{:status "strip-error" :reason R}`, and a unit listed there with the other status fails
+as `known-changed` (queue 871, rule 3, after-tag 214: a known row names the status it expects; a bare reason names none). A row
+may also name the strip's message, `:detail RE` (a string or a `#"..."` pattern, found by `re-find`): a unit listed with its status
+but another message is `known-changed` too (871's round 3, F4, item 300); the `known` row prints the message, as before. *Ruled by the user
+(2026-12-21, "accept with the additions"):* the read level's `:known` rows keep their form, held to the status they expect by the record's counts by corpus,
+verdict and outcome (`fail/read`, `fail/rejected`; a known case that dies is `fail/fail` and the counts differ); what that leaves open
+is two known rows exchanging their outcomes in one run, and the `roundtrip` verb over files, which has no record. A unit whose source uses the deferred-imports
 proposal (`import defer`, `import.defer`; features.edn's import-defer, outside the pin) has its strip classed `import-defer`, not
 recorded (§6's rule for an excluded feature). The negative controls are data (queue 663): `test/js/controls-read.txt` (the read level's: a mutated original, a
 unit that reads presented as rejected, a fixture judged without JSS40's rule, a unit that passes by its rejection judged as if its

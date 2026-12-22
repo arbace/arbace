@@ -724,3 +724,36 @@ modular-format, `Missing funclet token on intrinsic call`, the logical-pointer a
 a few lexer cases (`*/` at the top, `u0x` integers), AutoUpgrade's rewrites beyond the old forms named above (x86
 intrinsics' signatures are not judged, targets' unknown implicit intrinsics are taken), and the order of opt's output where it
 depends on the use lists (two users of one intrinsic).
+
+### 6.3 Queue 871's rules in the check (the VM, 2026-12-21; branch `judges-871-1220` from main `3bf08310f`)
+
+Queue 871's step 5 (after-tag items 212 to 215), in `bin/repr-llvm check`'s record check:
+
+- **Rule 1** (two empty or missing sides never compare equal): the round trip compares in-process (the module read, printed and
+  read again by one process). The verifier's verdict of a print the round trip did not write is `none`. An empty module is an
+  empty program and is judged as any other.
+- **Rule 2** (a job that dies without its line fails the count): the run's rows were held to the record only for the rows the
+  run had.
+  - Now the plan (WORK/list) is read. A planned module without its row fails ("no line").
+  - In a whole run (neither `--essential` nor `--only`), a recorded module the plan no longer has fails.
+  - The families planned from the tree's lists hold the record's ids exactly: roundtrip-llvmtest and text-llvmtest (304),
+    verify-llvmtest (1009) and verify-probes (478), each compared with `comm -3`. The pack rt's four families (roundtrip-rt,
+    text-rt, verify-rt, verify-rt-heldout) are planned from the pack (`rt_list`), which is outside git, and were not compared.
+- **Rule 3** (a known row names the status it expects): a recorded non-pass that came back as another non-pass was only printed
+  as "changed". It now fails. Every check record of test/llvm/ holds `:pass` rows only, so no verdict moves.
+
+**Queue 871, ruled (the user, 2026-12-21, "accept with the additions"):** 871's decisions (a)-(f) stand, each with the
+review's addition: (a) the known-row form `{:status S :reason R}`, plus an optional `:detail RE` that the result's detail must
+match (F4, item 300); (b) a bare reason excuses nothing, Go's forms converted (f); (c) rule 1's exemptions (the source itself,
+the sides of one process), plus a "no form" guard where the read always yields a wrapper form (Haskell, Rust, C++; Java's read
+does not, doc/classes/PRINTER-NOTES.md); (d) each judge's plan as built, with the floor against an empty plan; (e) C's and
+Python's class -> levels tables moved into the known files, each class's `:levels`; (f) Go's level -> status map, with reap's
+reader, a reap self-test case and a check of the listed levels and statuses. F5, ruled "in each crop's fragment":
+`test/judges/llvm.bash` runs as the gate step `llvm-rt-judges` (test/gate/crops/llvm-rust.edn and test/gate/steps.edn), when the
+crop's paths change. 871-LL1 and LL2 below are the crop's part of (a)-(f).
+
+**Ruled by the user (2026-12-21, "accept with the additions"; built as recommended, with the additions):**
+- **871-LL1:** the check reads the plan, and in a whole run the record's ids too.
+- **871-LL2:** a recorded non-pass holds to its status.
+
+The planted cases are in `test/judges/llvm.bash`.

@@ -8,7 +8,7 @@
 v() { awk -F'\t' -v n="$2" '$1==n {print $2}' "$1/results.tsv"; }
 judge() { arbace_tool -m arbace.repr.cpp.rtcheck judge "$1" "$2" no-objects > "$1.log" 2>&1; }
 fd() { # fd WORK NAME [KEY]: NAME's forms differ (level 1), the list's key KEY
-  rt_file "$1" "$2"; echo "(other forms)" > "$1/forms2/$2.ae"; [ -z "${3:-}" ] || echo "$3" > "$1/list.key"
+  rt_file "$1" "$2"; echo "(in-ns (quote cpp.t)) (cpp/file \"t.C\") (other forms)" > "$1/forms2/$2.ae"; [ -z "${3:-}" ] || echo "$3" > "$1/list.key"
 }
 echo '{:files {"tc/x.C" :forms-differ "samples/coroutine.cpp" :forms-differ}}' > "$t/q.edn"
 echo '{:files {"x.C" :forms-differ}}' > "$t/bare.edn"

@@ -235,7 +235,11 @@ Java forms files and a jrt manifest:
 A Java forms file without an `in-ns` holds classes of Java's unnamed package (repr/java writes a unit without a package
 declaration so): its imports are entered in the namespace `arbace.j2g.unnamed-package` and its top-level classes get
 `:package ""`, named by their simple names (`arbace.j2g.world/unnamed-package`, 2026-11-30; until then such a file was
-dropped without a word: the Ghidra demo's `AntlrGradle` driver, "root class not found").
+dropped without a word: the Ghidra demo's `AntlrGradle` driver, "root class not found"). A file in the forms' marker of
+the unnamed package, `(in-ns '_)` (repr/java's since item 324), is a namespace's file like any other: arbace.classes gives
+the namespace `_` the package `""` (classes/SPEC.md §4.1, item 335, ruled by the user 2026-12-21), and the world names its
+classes and variants by arbace.classes' rule (`arbace.classes.analyze/ns-class-name`), so they too are named by their simple
+names.
 
 j2g enters all classes into one class environment (classes/SPEC.md §9.2: the compilation set,
 then sources), runs the analyzer over every class body (`resolve-members!`, `analyze-class!`,

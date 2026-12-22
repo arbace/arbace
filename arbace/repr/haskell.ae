@@ -17,8 +17,9 @@
             [--only REGEX] [--times TEXT] [--label TEXT]
         the round trip's tree level (SPEC §9.2): for each module of the corpus, the helper's tree
         and lines of the original (ORIG/PKG/FILE.tree, .lines) against the printed module's
-        (CAND/PKG.trees/FILE.tree, .lines); the known differences FILE (a map from PKG/FILE to its
-        reason) excuse a module, and a listed module that no longer differs is a failure.
+        (CAND/PKG.trees/FILE.tree, .lines); the known differences FILE (a map from PKG/FILE to
+        {:status S :reason R}) excuse a module whose result has status S, and a listed module that
+        no longer differs is a failure (every level's known FILE alike: known-as?).
     compare-text --corpus FILE --src DIR --views DIR --cand DIR --trees DIR --known FILE
             --report FILE [--forms-report FILE] [--only REGEX] [--times TEXT]
         the round trip's text level (SPEC §9.1, mode :full): for each module of the corpus, the
@@ -222,8 +223,46 @@
 (defn- context-of [lines i]
   (str/join "\n" (subvec lines (max 0 (- i 6)) (min (count lines) (+ i 3)))))
 
+(defn known-status
+  "The status a known row of KNOWN expects for K: its value's :status ({:status S :reason R}); nil when K is not listed. A
+  row that names no status (a bare reason, the form before queue 871) expects :unnamed, which no result has: it excuses
+  nothing (queue 871, after-tag 214: a known row names the status it expects, and any other status fails)"
+  [known k]
+  (when (contains? known k)
+    (let [v (get known k)] (or (when (map? v) (:status v)) :unnamed))))
+
+(defn known-detail
+  "The regular expression a known row of KNOWN names for K's :detail (queue 871, F4: decision (a)'s addition, the user
+  2026-12-21: {:status S :reason R :detail RE}, a string or a #\"...\" pattern), or nil when the row names none"
+  [known k]
+  (let [v (get known k)] (when (and (map? v) (some? (:detail v))) (re-pattern (str (:detail v))))))
+
+(defn known-as?
+  "A failing result [K R] excused by KNOWN: listed with R's status (known-status) and, when the row names a :detail RE, R's
+  :detail matching it (re-find; a result with no detail matches none): a refusal known by its status alone hid any later
+  refusal of that status (queue 871, F4, item 300)"
+  [known [k r]]
+  (and (= (:status r) (known-status known k))
+       (if-let [re (known-detail known k)] (boolean (re-find re (str (:detail r)))) true)))
+
+(defn- print-known-other
+  "The failing results listed in KNOWN with another status (or none), or with the status but a :detail its row's RE does not
+  match: each a line naming both"
+  [known failing]
+  (doseq [[k r] failing :let [s (known-status known k)] :when (and s (not (known-as? known [k r])))]
+    (if (not= s (:status r))
+      (println "KNOWN AS" (if (= s :unnamed) "no status (a bare reason)" (pr-str s)) "-- NOW" (pr-str (:status r)) k)
+      (println "KNOWN WITH :detail" (pr-str (str (known-detail known k))) "-- NOW" (pr-str (:detail r)) k))))
+
+(defn- no-text?
+  "No line of a tree's, lines' or interface's text, or no file: no reading (a helper that died as it wrote it), equal to
+  nothing, the other side's included (queue 871, after-tag 212: two empty or missing sides never compare equal)"
+  [ls]
+  (every? str/blank? ls))
+
 (defn compare-module
-  "The tree level of one module: {:tree :ok|:differs|:missing :lines :ok|:differs ...}"
+  "The tree level of one module: {:tree :ok|:differs|:missing :lines :ok|:differs ...}; a tree or lines with no text
+  :original-empty or :printed-empty (no-text?)"
   [orig-tree cand-tree orig-lines cand-lines]
   (let [ot (read-lines-file orig-tree)
         ct (read-lines-file cand-tree)
@@ -231,12 +270,14 @@
         cl (read-lines-file cand-lines)]
     (cond
       (nil? ot) {:level :tree :status :no-original}
-      ;; the judges census (doc/JUDGES-CENSUS.md, item 212): an empty tree is no original (two empty trees were equal)
-      (every? str/blank? ot) {:level :tree :status :no-original :detail "the original's tree is empty"}
       (nil? ct) {:level :tree :status :not-printed}
+      (no-text? ot) {:level :tree :status :original-empty}
+      (no-text? ct) {:level :tree :status :printed-empty}
       (str/starts-with? (first ct) "hsdump/error") {:level :tree :status :printed-fails-to-parse :detail (first ct)}
       (not= ot ct) (let [[i a b] (first-line-diff ot ct)]
                      {:level :tree :status :differs :at i :detail (context-of ot i) :cand (context-of ct i)})
+      (no-text? ol) {:level :lines :status :original-empty}
+      (no-text? cl) {:level :lines :status :printed-empty}
       (not= ol cl) (let [[i a b] (first-line-diff ol cl)
                          n (count (filter (fn [[x y]] (not= x y)) (map vector ol cl)))]
                      {:level :lines :status :differs :at i :orig a :cand b :count n})
@@ -267,7 +308,7 @@
                            mods)
         ok (filter #(= :ok (:status (second %))) results)
         failing (remove #(= :ok (:status (second %))) results)
-        unexpected (remove #(contains? known (first %)) failing)
+        unexpected (remove #(known-as? known %) failing)
         fixed (filter #(and (contains? known (first %)) (= :ok (:status (second %)))) results)
         by-level (frequencies (map (comp :level second) failing))]
     (doseq [[k r] unexpected]
@@ -275,10 +316,11 @@
       (when (:detail r) (println "  original:\n" (:detail r)))
       (when (:cand r) (println "  printed:\n" (:cand r))))
     (doseq [[k _] fixed] (println "FIXED (listed as known, no longer differs)" k))
-    (doseq [[k r] failing :when (contains? known k)] (println "known" k (pr-str (select-keys r [:level :status])) "--" (get known k)))
+    (print-known-other known failing)
+    (doseq [[k r] failing :when (known-as? known [k r])] (println "known" k (pr-str (select-keys r [:level :status :detail])) "--" (get known k)))
     (println (format "repr-haskell roundtrip (tree level%s): %d modules, %d equal (trees and lines), %d differ (%s), %d known, %d unexpected, %d fixed%s"
                      (if-let [l (get opts "--label")] (str ", " l) "") (count results) (count ok) (count failing) (pr-str by-level)
-                     (count (filter #(contains? known (first %)) failing)) (count unexpected) (count fixed)
+                     (count (filter #(known-as? known %) failing)) (count unexpected) (count fixed)
                      (if-let [t (get opts "--times")] (str "; seconds: " t) "")))
     (when-let [rep (get opts "--report")]
       (spit rep (with-out-str
@@ -316,6 +358,9 @@
     (cond
       (nil? a) {:level :text :status :no-reference}
       (nil? b) {:level :text :status :not-printed}
+      ;; a CPP module's view is the preprocessing's output, no reading when empty (no-text?); the source itself is the
+      ;; module, an empty one an empty module (queue 871)
+      (and (zero? (alength ^bytes a)) (str/ends-with? reference ".view")) {:level :text :status :original-empty}
       (not (java.util.Arrays/equals ^bytes a ^bytes b))
       (let [i (first-byte-diff a b)
             ctx (fn [^bytes x] (let [s (max 0 (- i 40)) e (min (alength x) (+ i 40))]
@@ -362,7 +407,7 @@
                            mods)
         ok (filter #(= :ok (:status (second %))) results)
         failing (remove #(= :ok (:status (second %))) results)
-        unexpected (remove #(contains? known (first %)) failing)
+        unexpected (remove #(known-as? known %) failing)
         fixed (filter #(and (contains? known (first %)) (= :ok (:status (second %)))) results)
         by-level (frequencies (map (comp :level second) failing))
         same-text (filter #(:size (second %)) results)
@@ -388,12 +433,13 @@
       (when (:detail r) (println "  original:\n" (:detail r)))
       (when (:cand r) (println "  printed:\n" (:cand r))))
     (doseq [[k _] fixed] (println "FIXED (listed as known, no longer differs)" k))
-    (doseq [[k r] failing :when (contains? known k)] (println "known" k (pr-str (select-keys r [:level :status])) "--" (get known k)))
+    (print-known-other known failing)
+    (doseq [[k r] failing :when (known-as? known [k r])] (println "known" k (pr-str (select-keys r [:level :status :detail])) "--" (get known k)))
     (println (format "repr-haskell roundtrip (text level): %d modules (%d with CPP: their module views), %d byte-identical (%d bytes), %d %s; %d differ (%s), %d known, %d unexpected, %d fixed%s"
                      (count results) (count (filter #(:cpp (second %)) results)) (count same-text) bytes (count ok)
                      (if bytes-only "equal by their own verdict (the bytes: no tree made)" "also with equal trees and lines of mode :full")
                      (count failing) (pr-str by-level)
-                     (count (filter #(contains? known (first %)) failing)) (count unexpected) (count fixed)
+                     (count (filter #(known-as? known %) failing)) (count unexpected) (count fixed)
                      (if-let [t (get opts "--times")] (str "; seconds: " t) "")))
     (when-let [rep (get opts "--report")]
       (spit rep (with-out-str
@@ -426,17 +472,29 @@
   (when-let [o (get-in report [:modules k :out])]
     (when (.isFile (File. ^String o)) (norm-forms (wr/read-all (slurp o))))))
 
+(defn module-forms?
+  "Whether FORMS hold a module's wrapper, its ns and its hs/module form: the native reader gives both for every module, an
+  empty or comment-only one included (hs/module nil); forms with neither, or one alone, are no module's reading (queue 871's
+  decision (c) with its addition, the user 2026-12-21: the \"no form\" guard, rule 1 in process)"
+  [forms]
+  (let [heads (set (keep #(when (seq? %) (first %)) forms))]
+    (boolean (and (heads 'ns) (heads 'hs/module)))))
+
 (defn compare-forms-module
   "The tree level of one module by its own verdict: the original's forms (the native reader's) against the printed
-  module's read again: {:status :ok} or {:level :reread :status ...}"
+  module's read again: {:status :ok} or {:level :reread :status ...}; a side with no forms :original-empty or
+  :printed-empty, a side without its ns and hs/module :original-no-module or :printed-no-module (queue 871: a module's
+  forms hold at least its namespace and hs/module, module-forms?)"
   [orig-report cand-report k]
   (let [a (forms-of orig-report k) b (forms-of cand-report k)]
     (cond
       (nil? a) {:level :reread :status :no-original}
-      ;; the judges census (doc/JUDGES-CENSUS.md): an original of no form is no original (two empty reads were equal)
-      (empty? a) {:level :reread :status :no-original :detail "the original's read has no form"}
       (nil? b) {:level :reread :status (if (get-in cand-report [:modules k]) :printed-fails-to-convert :printed-fails-to-read)
                 :detail (get-in cand-report [:modules k :error])}
+      (empty? a) {:level :reread :status :original-empty}
+      (empty? b) {:level :reread :status :printed-empty}
+      (not (module-forms? a)) {:level :reread :status :original-no-module}
+      (not (module-forms? b)) {:level :reread :status :printed-no-module}
       (not= a b) (let [i (first (keep-indexed (fn [i [x y]] (when (not= x y) i)) (map vector a b)))
                        i (or i (min (count a) (count b)))]
                    {:level :reread :status :differs :at i :detail (pr-str (get a i)) :cand (pr-str (get b i))})
@@ -495,7 +553,7 @@
                            mods)
         ok (filter #(= :ok (:status (second %))) results)
         failing (remove #(= :ok (:status (second %))) results)
-        unexpected (remove #(contains? known (first %)) failing)
+        unexpected (remove #(known-as? known %) failing)
         fixed (filter #(and (contains? known (first %)) (= :ok (:status (second %)))) results)
         by-level (frequencies (map (comp :level second) failing))
         fk-of (into {} mods)
@@ -510,12 +568,13 @@
       (when (:detail r) (println "  original:\n" (:detail r)))
       (when (:cand r) (println "  printed, read again:\n" (:cand r))))
     (doseq [[k _] fixed] (println "FIXED (listed as known, no longer differs)" k))
-    (doseq [[k r] failing :when (contains? known k)] (println "known" k (pr-str (select-keys r [:level :status])) "--" (get known k)))
+    (print-known-other known failing)
+    (doseq [[k r] failing :when (known-as? known [k r])] (println "known" k (pr-str (select-keys r [:level :status :detail])) "--" (get known k)))
     (doseq [[s r _] passed] (println "control FAILED:" s "read again equals" r "'s original forms: the judge does not tell modules apart"))
     (when-not ctl-bad (println (format "control: %d pairs (a module's reread forms against another's original forms) differ, as they must" njudged)))
     (println (format "repr-haskell roundtrip (tree level, native reader%s): %d modules, %d equal (the printed module read again gives the original's forms), %d differ (%s), %d known, %d unexpected, %d fixed%s"
                      (if-let [l (get opts "--label")] (str ", " l) "") (count results) (count ok) (count failing) (pr-str by-level)
-                     (count (filter #(contains? known (first %)) failing)) (count unexpected) (count fixed)
+                     (count (filter #(known-as? known %) failing)) (count unexpected) (count fixed)
                      (if-let [t (get opts "--times")] (str "; seconds: " t) "")))
     (when-let [rep (get opts "--report")]
       (spit rep (with-out-str
@@ -671,16 +730,17 @@
 
 (defn compare-iface-module
   "The interface level of one module: {:status :ok|:differs|...}; a difference at the index of
-  the first unit (line or token, iface-units) that differs, with the units around it"
+  the first unit (line or token, iface-units) that differs, with the units around it; an interface with no text
+  :original-empty or :printed-empty (queue 871, after-tag 212)"
   [orig-iface cand-iface printed log file mode]
   (let [o (when (.exists (File. ^String orig-iface)) (slurp orig-iface))
         c (when (.exists (File. ^String cand-iface)) (slurp cand-iface))]
     (cond
       (nil? o) {:level :iface :status :no-original}
-      ;; the judges census (doc/JUDGES-CENSUS.md, item 212): an empty interface is no original (two empty ones were equal)
-      (str/blank? o) {:level :iface :status :no-original :detail "the original's interface is empty"}
       (not (.exists (File. ^String printed))) {:level :iface :status :not-printed}
       (nil? c) {:level :iface :status :printed-fails-to-compile :detail (build-error log file)}
+      (str/blank? o) {:level :iface :status :original-empty}
+      (str/blank? c) {:level :iface :status :printed-empty}
       :else (let [a (iface-units (normalize-iface o mode) mode)
                   b (iface-units (normalize-iface c mode) mode)]
               (if (= a b)
@@ -715,7 +775,7 @@
                            mods)
         ok (filter #(= :ok (:status (second %))) results)
         failing (remove #(= :ok (:status (second %))) results)
-        unexpected (remove #(contains? known (first %)) failing)
+        unexpected (remove #(known-as? known %) failing)
         fixed (filter #(and (contains? known (first %)) (= :ok (:status (second %)))) results)
         by-status (frequencies (map (comp :status second) failing))
         ;; the negative controls (GTS81 (a)): a module's printed interface against another module's original, by the same judge
@@ -739,10 +799,11 @@
         (when (:detail r) (println "  original:\n" (:detail r)))
         (when (:cand-detail r) (println "  printed:\n" (:cand-detail r)))))
     (doseq [[k _] fixed] (println "FIXED (listed as known, no longer differs)" k))
-    (doseq [[k r] failing :when (contains? known k)] (println "known" k (pr-str (select-keys r [:status :at])) "--" (get known k)))
+    (print-known-other known failing)
+    (doseq [[k r] failing :when (known-as? known [k r])] (println "known" k (pr-str (select-keys r [:status :at :detail])) "--" (get known k)))
     (println (format "repr-haskell roundtrip (interface level%s, %s): %d modules, %d equal, %d differ (%s), %d known, %d unexpected, %d fixed; %d lines of interfaces compared%s"
                      (if-let [l (get opts "--label")] (str ", " l) "") (name mode) (count results) (count ok) (count failing) (pr-str by-status)
-                     (count (filter #(contains? known (first %)) failing)) (count unexpected) (count fixed)
+                     (count (filter #(known-as? known %) failing)) (count unexpected) (count fixed)
                      (reduce + (keep (comp :lines second) results))
                      (if-let [t (get opts "--times")] (str "; seconds: " t) "")))
     (when-let [rep (get opts "--report")]

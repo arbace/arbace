@@ -59,8 +59,9 @@
 #                        is a regression, and so is an entry missing here (default: none; any
 #                        failure fails the run)
 #   --record FILE        also write the results as a reference (without times or paths)
-#   --known FILE         the known differences, with their reasons (test/repr/go/roundtrip-known.edn):
-#                        failing levels listed there are expected (reported, not failures);
+#   --known FILE         the known differences, with their reasons (test/repr/go/roundtrip-tests-known.edn), entries
+#                        [KIND "PATH" {LEVEL STATUS ...} "reason"], STATUS :fail or :error (queue 871's decision (f)):
+#                        failing levels listed there with their status are expected (reported, not failures);
 #                        failing levels not listed are unexpected and fail the run (with
 #                        --reference too)
 #   --dirtests           the directory tests only (above); work directory GOOS-GOARCH-dirtests
@@ -371,6 +372,17 @@ results=$work/results.edn
 summary "$raw"
 echo "time: $elapsed s with $jobs jobs; results in ${results#$root/}, logs in ${work#$root/}/logs"
 
+# queue 871, rule 2: every entry of the corpus has its line. A worker killed before it printed one (out of memory, a kill)
+# left no row, and the counts above, the known differences and an entry new to the reference would not miss it: the run
+# fails, and records nothing. The rows are told from the corpus by the file's name, not by NR == FNR, which also holds over
+# the corpus when the rows are empty (the first worker killed under -j 1: no row at all, and nothing printed)
+nolines=$(awk -F'\t' 'FILENAME == ARGV[1] { r[$1 "\t" $2] = 1; next } !(($1 "\t" $2) in r) { print "  " $1 " " $2 }' "$raw" "$corpus")
+if [ -n "$nolines" ]; then
+  echo "$(echo "$nolines" | wc -l) of $total corpus entries have no line (their comparison died before it printed one); first ones:"
+  echo "$nolines" | head -10
+  exit 1
+fi
+
 # The negative controls: the subject's candidate against another entry's original, by gocmp, must fail
 ctl_status=0
 run_controls() {
@@ -465,10 +477,22 @@ run_controls() {
 run_controls
 trap 'rc=$?; [ "$rc" -eq 0 ] && [ "$ctl_status" -ne 0 ] && exit 1' EXIT
 
-# Known differences: lines "kind path level" of FILE's entries [KIND "PATH" [LEVEL ...] "reason"]
+# Known differences: lines "kind path level status" of FILE's entries [KIND "PATH" {LEVEL STATUS ...} "reason"]. Queue 871,
+# rule 3 (decision (f), the user 2026-12-21: the level -> status map, results.edn's shape): a level names the status it expects,
+# :fail (the comparison found a difference) or :error (gocmp could not compare)
 known_levels() {
-  sed -n 's/^ *\[:\([a-z]*\) "\([^"]*\)" \[\([^]]*\)\].*/\1 \2 \3/p' "$1" |
-    awk '{ for (i = 3; i <= NF; i++) print $1, $2, substr($i, 2) }'
+  sed -n 's/^ *\[:\([a-z]*\) "\([^"]*\)" {\([^}]*\)}.*/\1 \2 \3/p' "$1" |
+    awk '{ for (i = 3; i <= NF; i += 2) print $1, $2, substr($i, 2), substr($(i + 1), 2) }'
+}
+# The rows the judge cannot hold, one a line: an entry with a vector of levels, the form before 871's round 3 ([KIND "PATH"
+# [LEVEL ...] "reason"], :LEVEL then a failure and :LEVEL/error an error), which names no status and excuses nothing (decision
+# (b), strict); and a listed level or status the check does not know (a misspelled :tree :fial or :tre would excuse nothing,
+# silently: decision (f)'s check). Each fails the run
+known_bad() {
+  sed -n 's/^ *\[:\([a-z]*\) "\([^"]*\)" \[\([^]]*\)\].*/\1 \2 [\3]/p' "$1" |
+    awk '{ print "  " $1 " " $2 ": no status (a vector of levels, the form before; write {:LEVEL :fail|:error})" }'
+  known_levels "$1" | awk '$3 !~ /^(tree|export|code|run)$/ { print "  " $1 " " $2 ": the level :" $3 " is no level of the check (tree, export, code, run)" }
+                           $4 !~ /^(fail|error)$/ { print "  " $1 " " $2 " " $3 ": the status :" $4 " is no failing status (fail, error)" }'
 }
 
 # Regressions against a reference, else failures
@@ -493,20 +517,23 @@ fi
 unexpected=0
 if [ -n "$known" ]; then
   [ -f "$known" ] || { echo "no known differences file $known" >&2; exit 2; }
-  failing=$(key_status "$results" | awk '$4 == "fail" || $4 == "error" { print $1, $2, $3 }' | sort)
+  failing=$(key_status "$results" | awk '$4 == "fail" || $4 == "error" { print $1, $2, $3, $4 }' | sort)
   listed=$(known_levels "$known" | sort)
   echo "$failing" > "$work/known.failing"; echo "$listed" > "$work/known.listed"
   n_known=$(comm -12 "$work/known.failing" "$work/known.listed" | grep -c . || true)
   unexp=$(comm -23 "$work/known.failing" "$work/known.listed" | grep . || true)
   fixed=$(comm -13 "$work/known.failing" "$work/known.listed" |
-          while read -r k p l; do [ "$(key_status "$results" | grep -cxF "$k $p $l pass")" != 0 ] && echo "  $k $p $l"; done)
+          while read -r k p l _; do [ "$(key_status "$results" | grep -cxF "$k $p $l pass")" != 0 ] \&\& echo "  $k $p $l"; done)
   echo "known differences (${known#$root/}): $n_known failing levels as expected"
+  bad_known=$(known_bad "$known")
+  [ -z "$bad_known" ] || { echo "known differences the check cannot hold (${known#$root/}):"; echo "$bad_known"; }
   [ -n "$fixed" ] && { echo "known differences that now pass (update ${known#$root/}):"; echo "$fixed"; }
   if [ -n "$unexp" ]; then
     unexpected=$(echo "$unexp" | wc -l)
     echo "$unexpected unexpected failing entry levels; first ones:"
     echo "$unexp" | head -10 | sed 's/^/  /'
   fi
+  [ -z "$bad_known" ] || unexpected=$((unexpected + $(echo "$bad_known" | wc -l)))
 fi
 if [ -n "$reference" ]; then
   [ -f "$reference" ] || { echo "no reference $reference" >&2; exit 2; }
@@ -521,6 +548,11 @@ if [ -n "$reference" ]; then
                     if ($3 == "missing" && ((k[1] == "package" && !packages) || (k[1] == "test" && !tests) ||
                                             (only != "" && k[2] !~ only) || index(levels, "," k[3] ",") == 0)) next
                     print "  " k[1] " " k[2] " " k[3] ": " $2 " -> " $3
+                  }
+                  # queue 871, rule 3: a level recorded non-pass keeps its status (a recorded failure now an error, a skip
+                  # now a failure); a pass is no regression, and a level this run does not have is the case above
+                  $2 != "pass" && $3 != "pass" && $3 != "missing" && $3 != $2 {
+                    split($1, k, "|"); print "  " k[1] " " k[2] " " k[3] ": " $2 " -> " $3
                   }')
   if [ -n "$regressions" ]; then
     echo "regressions against ${reference#$root/}:"
