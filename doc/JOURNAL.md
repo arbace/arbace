@@ -791,3 +791,13 @@ too, three planted controls. The non-author review found nothing that makes a tr
 new: every build, debug and -O, equal to ci's run; gcc 15.2.0's answers as predicted. D1 to D5 are built as recommended, not ruled. Left: the whole
 sample is rc 1 by c2r-ldouble.c and c2r-complex.c, where gcc says ci is right and c2r wrong (item 481, c2r-481-1222). Owed: c2r-objects-judge,
 c2r-sample whole, c2r over the corpora, rustc on two new fixtures. The boot path's other 13 files follow with k3-path-1222 and k3-boot-1222.
+
+## 2026-12-22 13:20 UTC: go-refused-1222 lands
+
+go-refused-1222 (d5cd2446a; doc/core/SPEC.md §28.12), written on the Mac: the rows of Go's own tests the core's evaluator still refused after generics. A
+generic method's instance as a value, an index by a type parameter's array, an array's key written as a package constant, several variables from one
+region (a call's results, a comma-ok), an initializer's local types. Of 36 rows 29 run equal to goi, 0 different, 5 are refused by name, 2 skipped. The
+non-author review found one wrong output (two function literals on one line whose variables share a name: their types were mixed) and a stale line in
+runtime.Caller, both cured with a mutant each; 38 controls. Built as recommended, not ruled: issue29504 refused by name; two types under one name and
+line refused rather than keyed by column. go-run-sample passed at the tip on arm64 with main at 5e6e15c54 (0 failed). One merge commit has no trailers
+(227e39814). Owed: core-go-run-sample and one whole go --run at the final head.
