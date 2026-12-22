@@ -9,7 +9,10 @@
 ;; call of any of them, "mod HASH FILENAME" (queue 743: a text pyi loaded and did not attach, aotAttach's count of code objects not
 ;; the unit's, has none); and at the end of the run, from pyi's own count (PYI_AOT_STATS), "stats native N loop M": the code
 ;; objects pyi loaded with the evaluator's functions attached, and those it loaded with none (an IR text outside the index or
-;; without a unit, or whose count differs: every one of them on pyi's loop). CORE_PYTHON_DEBUG=1: what the evaluator installs on a
+;; without a unit, or whose count differs: every one of them on pyi's loop). Queue 795 (count.ae): a line a compiled code object
+;; with steps left to pyi's loop, "exec QUALNAME HASH NAME*N,...", and at the end "execs TOTAL NAME*N,..." (the instructions run by
+;; py.AotExec, by name; yield-value:throw and yield-value:async the yields left to it) and "toloop N" (py.AotToLoop's frames).
+;; CORE_PYTHON_OWN=off: the evaluator's own steps (own.ae) left out, their instructions pyi's. CORE_PYTHON_DEBUG=1: what the evaluator installs on a
 ;; code object, on stderr. Main is the driver: pycore IR FILE [ARGS...], FILE's program from its IR text, sys.path FILE's directory
 ;; then CORE_PYTHON_PATH's; pycore --count IR... (queue 743), each IR text's code objects counted as pyi's aotAttach counts them
 ;; (the code object, then its code constants', in preorder), a line each: COUNT, or "error WHY".
@@ -26,7 +29,10 @@
   [^{:tag (* os/File)} logf]
   [^bool verbose]
   ;; CORE_PYTHON_P4=run: CR11-P13's refusal left out (its probe: the evaluator runs the code object and finds the stack short)
-  [^bool p4Run])
+  [^bool p4Run]
+  ;; CORE_PYTHON_OWN=off (queue 795): the evaluator's own steps left out, their instructions pyi's (AotExec) as before them: the
+  ;; own operations' probe's control (python-run-sample: the probe must find them left to pyi)
+  [^bool ownOff])
 
 (go/func logLine [^string format & ^{:tag (slice any)} a]
   (when (!= logf nil)
@@ -85,6 +91,8 @@ f>\" split the line's fields).\n" ^string [^{:tag (* py/Code)} c]
         (logLine "pyi %s %s %s" (logName c) (.-class rf) (strings/ReplaceAll (.-why rf) "\n" " "))
         (return nil))
       (logLine "core %s %s" (logName c) (.-hash m))
+      (when [x (staticExecs p)] (!= x "")
+        (logLine "exec %s %s %s" (logName c) (.-hash m) x))
       (return p))))
 
 (go/func compileSafe "compileSafe is the unit.python operation of text read and compiled, its refusal returned.\n" [^{:tag (slice byte)} text ^{:tag (* py/Code)} c] :results [^{:tag (* prog)} p ^{:tag (* refusal)} rf]
@@ -103,6 +111,8 @@ f>\" split the line's fields).\n" ^string [^{:tag (* py/Code)} c]
     (return)))
 
 (go/method call "call is the native function: the code object's program run on its frame.\n" [^{:tag (* native)} n ^{:tag (* py/Thread)} t ^{:tag (* py/Frame)} f] :results [py/Object error]
+  (when (not exitHooked)
+    (hookExit t))
   (let [c (.-Code f)]
     (when (not (.-seen (.-m n)))
       (set! (.-seen (.-m n)) true)
@@ -185,11 +195,13 @@ f>\" split the line's fields).\n" ^string [^{:tag (* py/Code)} c]
       (os/Exit 2))
     (set! verbose (== (os/Getenv "CORE_PYTHON_DEBUG") "1"))
     (set! p4Run (== (os/Getenv "CORE_PYTHON_P4") "run"))
+    (set! ownOff (== (os/Getenv "CORE_PYTHON_OWN") "off"))
     (let [sp ""]
       (when [lp (os/Getenv "CORE_PYTHON_LOG")] (!= lp "")
         (let [(values lf lerr) (os/OpenFile lp (bit-or os/O_WRONLY os/O_CREATE os/O_APPEND) 0644)]
           (when (== lerr nil)
             (set! logf lf)
+          (logLine "start %d" (os/Getpid))
             ;; pyi's own count of the code objects it attached and left to its loop, written at AotMain's end (a file of this
             ;; process's own: a child pycore of the program names its own)
             (set! sp (+ lp ".stats." (strconv/Itoa (os/Getpid))))
@@ -204,5 +216,6 @@ f>\" split the line's fields).\n" ^string [^{:tag (* py/Code)} c]
         (let [st (py/AotMain (conv string ir) file (subslice os/Args 2) path)]
           (when (!= logf nil)
             (logStats sp)
+            (logEnd)
             (.Close logf))
           (os/Exit st))))))

@@ -8,6 +8,7 @@
 #   ;; slice NAME
 #    "NAME" {:rows N :outcomes {"equal" N "refused" N ...} :refused {"CLASS" N ...}
 #     :differing ["ID" ...]
+#     :fallbacks {"ID" {"CLASS" N ...} ...}
 #     :equals [
 #     "ID"
 #     ...]}
@@ -16,7 +17,14 @@
 # different, timeout, unstable, lost, missing); a refused row's CLASS the run's (python: nounit:CLASS, noattach, nocore, nolog;
 # haskell: cover:CLASS or its inputs' class, unrecorded, no-dump, ...). Every block's :equals binds every later run, whole or
 # sliced: a row recorded equal in any slice that the run judged and did not find equal fails it (run_record_check).
-# NORM, the run's rows normalized: ID TAB OUTCOME TAB CLASS (CLASS "-" unless refused).
+# NORM, the run's rows normalized: ID TAB OUTCOME TAB CLASS (CLASS "-" unless refused) [TAB FALLBACKS]. FALLBACKS (queue 795c,
+# the format every crop's record shares, doc/core/SPEC.md §30.6, CR11-P-D8): a row's fallbacks to the language's own interpreter
+# on the evaluator's side by class, CLASS*N comma separated (a CLASS holds no tab, comma, star or double quote), empty when
+# none, "-" when not counted. :fallbacks maps each row with any fallback (no other) to its classes' counts, row, then class,
+# then count; a block whose rows have none has no :fallbacks. Totals and summaries by class are derived from it, never stored
+# beside it. A later run of the slice (run_record_check's SLICE) prints a line, without failing (CR11-P-D4), for a row whose
+# total is more than its block records, that has a class its block does not record, or whose fallbacks its block records and
+# the run did not count; a block with :fallbacks twice fails the check.
 
 # run_record_write FILE SLICE COMMENT NORM: FILE with SLICE's block made from NORM, the other slices' blocks kept (sorted by name)
 run_record_write() {
@@ -26,14 +34,18 @@ run_record_write() {
     [ -f "$f" ] && awk -v s="$s" '/^;; slice / { on = ($3 != s) } on && !/^}$/' "$f"
     printf ';; slice %s\n' "$s"
     LC_ALL=C sort -t$'\t' -k1,1 "$n" | awk -F'\t' -v s="$s" '
-      { r++; o[$2]++; if ($2 == "refused") c[$3]++; if ($2 == "different") d = d (d == "" ? "" : " ") "\"" $1 "\""; if ($2 == "equal") e = e "\n  \"" $1 "\"" }
+      { r++; o[$2]++; if ($2 == "refused") c[$3]++; if ($2 == "different") d = d (d == "" ? "" : " ") "\"" $1 "\""; if ($2 == "equal") e = e "\n  \"" $1 "\""
+        if ($4 != "" && $4 != "-") { m = split($4, a, ","); q = ""; for (i = 1; i <= m; i++) { split(a[i], kv, "*"); q = q (q == "" ? "" : " ") "\"" kv[1] "\" " (kv[2] + 0) }
+                                    f = f "\n   \"" $1 "\" {" q "}" } }
       END { printf " \"%s\" {:rows %d :outcomes {", s, r; x = ""
             n = 0; for (k in o) ks[++n] = k; for (i = 1; i <= n; i++) for (j = i + 1; j <= n; j++) if (ks[j] < ks[i]) { y = ks[i]; ks[i] = ks[j]; ks[j] = y }
             for (i = 1; i <= n; i++) { printf "%s\"%s\" %d", x, ks[i], o[ks[i]]; x = " " }
             printf "} :refused {"; x = ""
             n = 0; for (k in c) cs[++n] = k; for (i = 1; i <= n; i++) for (j = i + 1; j <= n; j++) if (cs[j] < cs[i]) { y = cs[i]; cs[i] = cs[j]; cs[j] = y }
             for (i = 1; i <= n; i++) { printf "%s\"%s\" %d", x, cs[i], c[cs[i]]; x = " " }
-            printf "}\n  :differing [%s]\n  :equals [%s]}\n", d, e }'
+            printf "}\n  :differing [%s]\n", d
+            if (f != "") printf "  :fallbacks {%s}\n", f
+            printf "  :equals [%s]}\n", e }'
   } > "$t.blocks"
   {
     printf '%s\n' "$c" | sed 's/^/;; /'
@@ -46,11 +58,27 @@ run_record_write() {
   mv "$t" "$f"; rm -f "$t.blocks"
 }
 
-# run_record_check FILE NORM: each row NORM judges that a block of FILE records equal must be equal; prints one FAIL line a row
-# and returns 1 on one (a recorded equal now refused, timeout, lost, different or unstable: queue 743's rule)
+# run_record_check FILE NORM [SLICE]: each row NORM judges that a block of FILE records equal must be equal; prints one FAIL line
+# a row and returns 1 on one (a recorded equal now refused, timeout, lost, different or unstable: queue 743's rule); a block with
+# two :fallbacks keys fails (queue 795c, M3: the reader would refuse the map); with SLICE, each row's fallbacks against SLICE's
+# block alone (queue 795c, L3), the lines run_record_write's comment names printed
 run_record_check() {
   [ -f "$1" ] || return 0
-  awk -F'\t' 'NR == FNR { if (/^;; slice /) on = 0; if (/:equals \[/) on = 1
-                          if (on && match($0, /^  "[^"]*"/)) eq[substr($0, 4, RLENGTH - 4)] = 1; next }
-    $2 != "equal" && ($1 in eq) { print "   FAIL (equal in the record, now " $2 ($3 != "-" ? " " $3 : "") ") " $1; e = 1 } END { exit e }' "$1" "$2"
+  awk -F'\t' -v sl="${3:-}" 'NR == FNR { if (/^;; slice /) { on = fo = 0; bk = substr($0, 10) }
+                          if (/:equals \[/) { on = 1; fo = 0 }
+                          if (/^  :fallbacks \{/) { fo = 1; if (++nf[bk] == 2) { print "   FAIL the record'"'"'s block " bk " has :fallbacks twice"; e = 1 } }
+                          if (on && match($0, /^  "[^"]*"/)) eq[substr($0, 4, RLENGTH - 4)] = 1
+                          if (fo && bk == sl && match($0, /^   "[^"]*" \{/)) {
+                            id = substr($0, 5, RLENGTH - 7); rest = substr($0, RLENGTH + 1); fr[id] = 1
+                            while (match(rest, /"[^"]*" [0-9]+/)) { kv = substr(rest, RSTART + 1, RLENGTH - 1); k = kv; sub(/" [0-9]+$/, "", k); v = kv; sub(/.*" /, "", v)
+                                                                   fc[id, k] = v + 0; ft[id] += v; rest = substr(rest, RSTART + RLENGTH) } }
+                          next }
+    $2 != "equal" && ($1 in eq) { print "   FAIL (equal in the record, now " $2 ($3 != "-" ? " " $3 : "") ") " $1; e = 1 }
+    sl != "" && NF >= 4 {
+      if ($4 == "-") { if ($1 in fr) print "   fallbacks not counted, the record'"'"'s block " sl " holding " ft[$1] ": " $1; next }
+      m = split($4, a, ","); t = 0; nw = ""
+      for (i = 1; i <= m; i++) { split(a[i], kv, "*"); t += kv[2]; if (!(($1, kv[1]) in fc)) nw = nw " " kv[1] }
+      if (m && t > ft[$1] + 0) print "   more fallbacks than the record'"'"'s block " sl ": " $1 " " t " (recorded " (ft[$1] + 0) ")"
+      if (m && nw != "") print "   fallback classes the record'"'"'s block " sl " does not hold: " $1 ":" nw }
+    END { exit e }' "$1" "$2"
 }

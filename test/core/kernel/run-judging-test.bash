@@ -23,6 +23,12 @@
 #                another slice's kept and a slice written again in place; a row recorded equal in any block now refused, timeout
 #                or lost fails, a row of no block passes; py_record and hs_record normalize their rows (a refused row's class:
 #                python's OWN-STATE, a lib-test row's its module's, haskell's detail's first word)
+#   fallbacks    (queue 795, 795c) python-run's py_fallbacks: the logs' "execs" and "toloop" lines summed (each process's,
+#                by operation), "-" for a run that logged no start, uncounted for a start with no end or a garbled count (M2), a
+#                trace class when tracing was seen (H2); py_fallback_check (an operation outside python-fallback-classes.txt
+#                fails, CR11-P-D6); the record's :fallbacks by row and class (M3), a block with it twice failing, the check
+#                against the run's own slice printing a rise, a new class or a row no longer counted (L3); own-off's control
+#                comparing the whole stderr and requiring each own operation, the probe failing a run with no log (L2)
 # RUN_JUDGING_LIB names another directory to source the four files from (the queue's demonstration: the files as before 743,
 # where every case must fail). Usage: test/core/kernel/run-judging-test.bash
 set -uo pipefail
@@ -63,6 +69,68 @@ case_py_logs() {
     && ok "py-logs: a dotted module id (test.test_cf.test_pool) found by its file, test_cf/test_pool.py" || bad "py-logs: dotted gave '$got'"
 }
 
+# fallbacks (queue 795, 795c)
+case_fallbacks() {
+  local d=$T/fallbacks got out
+  mkdir -p "$d"
+  declare -F py_fallbacks > /dev/null || { bad "fallbacks: no py_fallbacks (bin/lib/core/python-run)"; return; }
+  printf 'start 1\ncore <module> aaaa\nexec <module> aaaa match-class*2,format*1\nstart 2\nexecs 7 match-class*5,format*2\ntoloop 0\ntraced 0\nend 2\nexecs 3 match-class*1,with-enter*2\ntoloop 4\ntraced 1\nend 1\n' > "$d/two.log"
+  printf 'start 1\ncore <module> aaaa\nstats native 1 loop 2\n' > "$d/lost.log"
+  printf 'core <module> aaaa\n' > "$d/none.log"
+  printf 'start 1\nexecs x match-class*1\ntoloop 0\ntraced 0\nend 1\n' > "$d/garbled.log"
+  printf 'start 1\nexecs 3 match-class*1\ntoloop 0\ntraced 0\nend 1\n' > "$d/short.log"
+  printf 'start 1\nexecs 0 \ntoloop 0\ntraced 1\nend 1\n' > "$d/traced.log"
+  got=$(py_fallbacks "$d" two); [ "$got" = "$(printf '14\tmatch-class*6,trace*4,format*2,with-enter*2')" ] \
+    && ok "fallbacks: two processes' execs and hand-overs summed, by operation, the most first" || bad "fallbacks: two gave '$got'"
+  got=$(py_fallbacks "$d" none); [ "$(cut -f1 <<< "$got")" = - ] \
+    && ok "fallbacks: a log with no start line is -, not 0" || bad "fallbacks: none gave '$got'"
+  got=$(py_fallbacks "$d" lost); [ "$(cut -f1 <<< "$got")" = uncounted ] \
+    && ok "fallbacks (M2): a process's start with no end is uncounted, not 0" || bad "fallbacks: lost gave '$got'"
+  got=$(py_fallbacks "$d" garbled); got2=$(py_fallbacks "$d" short)
+  [ "$(cut -f1 <<< "$got")" = uncounted ] && [ "$(cut -f1 <<< "$got2")" = uncounted ] \
+    && ok "fallbacks (M2): an execs line not a number, or whose parts do not sum to it, is uncounted" || bad "fallbacks: garbled gave '$got', short '$got2'"
+  got=$(py_fallbacks "$d" traced); [ "$got" = "$(printf '0\ttrace*0')" ] \
+    && ok "fallbacks (H2): a process that saw a tracing tool set has a trace class, with no hand-over too" || bad "fallbacks: traced gave '$got'"
+  # the class list (CR11-P-D6): an operation outside it, or an uncounted run, fails
+  declare -F py_fallback_check > /dev/null || { bad "fallbacks: no py_fallback_check"; return; }
+  printf 'p/a\tx\t\t\t\t\t\t0\t0\t0\t0\t\t0\t0\tok\t3\tmatch-class*2,trace*1\n' > "$d/runs-ok.tsv"
+  printf 'p/a\tx\t\t\t\t\t\t0\t0\t0\t0\t\t0\t0\tok\t3\tmatch-class*2,new-op*1\np/b\t0\t\t\t\t\t\t0\t0\t0\t0\t\t0\t0\tok\tuncounted\t\n' > "$d/runs-bad.tsv"
+  if py_fallback_check "$d/runs-ok.tsv" 16 17 > /dev/null && out=$(py_fallback_check "$d/runs-bad.tsv" 16 17); then bad "fallbacks: the class check passed new-op and an uncounted run"
+  elif grep -q 'p/a: the fallback new-op is in no class' <<< "$out" && grep -q 'p/b: its fallbacks to pyi not counted' <<< "$out"; then
+    ok "fallbacks (CR11-P-D6, M2): an operation outside python-fallback-classes.txt and an uncounted run fail; listed ones pass"
+  else bad "fallbacks: the class check: $(tr '\n' ';' <<< "$out")"; fi
+  # the record (M3, L3)
+  declare -F run_record_write > /dev/null || { bad "fallbacks: no run_record_write"; return; }
+  printf 'p/a\trefused\tfallback:match-class\tmatch-class*2,format*1\np/b\tequal\t-\t\np/c\trefused\tnocore\t-\n' > "$d/n1"
+  printf 'p/b\tequal\t-\t\np/a\trefused\tfallback:yield-from\tyield-from*9\n' > "$d/n0"
+  run_record_write "$d/r.edn" aot "a test record" "$d/n1" && run_record_write "$d/r.edn" essential "a test record" "$d/n0"
+  grep -q '^  :fallbacks {$' "$d/r.edn" && grep -q '^   "p/a" {"match-class" 2 "format" 1}}$' "$d/r.edn" && ! grep -q '"p/b" {' "$d/r.edn" && ! grep -q '"p/c" {' "$d/r.edn" \
+    && ok "fallbacks (M3): :fallbacks maps a row with any to its classes' counts, no row without, no total beside" || bad "fallbacks: the record: $(tr '\n' ';' < "$d/r.edn")"
+  printf 'p/a\trefused\tfallback:match-class\tmatch-class*5,with-enter*1\np/b\tequal\t-\t\n' > "$d/n2"
+  out=$(run_record_check "$d/r.edn" "$d/n2" aot); rc=$?
+  if [ $rc = 0 ] && grep -q "more fallbacks than the record's block aot: p/a 6 (recorded 3)" <<< "$out" && grep -q "classes the record's block aot does not hold: p/a: with-enter" <<< "$out" && ! grep -q 'p/b' <<< "$out" && ! grep -q 'recorded 9' <<< "$out"; then
+    ok "fallbacks (L3, CR11-P-D4): a rise and a new class printed against the run's own slice (not essential's 9), the check passing"
+  else bad "fallbacks: the check: rc $rc $(tr '\n' ';' <<< "$out")"; fi
+  printf 'p/a\trefused\tfallback:uncounted\t-\n' > "$d/n3"
+  out=$(run_record_check "$d/r.edn" "$d/n3" aot); grep -q "fallbacks not counted, the record's block aot holding 3: p/a" <<< "$out" \
+    && ok "fallbacks (L3): a row recorded with fallbacks and now not counted printed" || bad "fallbacks: the uncounted row: $(tr '\n' ';' <<< "$out")"
+  awk '{ print } /^  :fallbacks \{$/ && !x { print "   \"p/z\" {\"x\" 1}}"; print "  :fallbacks {"; x = 1 }' "$d/r.edn" > "$d/r2.edn"
+  if out=$(run_record_check "$d/r2.edn" "$d/n1" aot); then bad "fallbacks (M3): a block with :fallbacks twice passed the check"
+  elif grep -q 'has :fallbacks twice' <<< "$out"; then ok "fallbacks (M3): a block with :fallbacks twice fails the check"
+  else bad "fallbacks: the twice check: $(tr '\n' ';' <<< "$out")"; fi
+  # the own operations' control (L2): the whole stderr compared, each of the own operations required
+  declare -F py_own_off > /dev/null || { bad "fallbacks: no py_own_off"; return; }
+  local o=$d/own; mkdir -p "$o"
+  for x in ownoff.core own.loop; do printf '0' > "$o/$x.rc"; printf 'out\n' > "$o/$x.out"; printf 'warning\nlast\n' > "$o/$x.err"; done
+  { echo "start 1"; grep -v '^;;' "$root/test/core/kernel/python-run-own.txt" | awk 'NF { print "exec q" NR " h " $1 "*1" }'; echo "end 1"; } > "$o/ownoff.core.log"
+  py_own_off "$o" > /dev/null && ok "fallbacks (L2): own-off with each operation found and equal outputs passes" || bad "fallbacks: own-off's pass case: $(py_own_off "$o")"
+  printf 'other\nlast\n' > "$o/ownoff.core.err"
+  out=$(py_own_off "$o") && bad "fallbacks (L2): own-off passed a stderr differing above its last line" || ok "fallbacks (L2): own-off fails a stderr differing above its last line"
+  printf 'warning\nlast\n' > "$o/ownoff.core.err"; grep -v 'unpack-ex' "$o/ownoff.core.log" > "$o/l" && mv "$o/l" "$o/ownoff.core.log"
+  out=$(py_own_off "$o"); grep -q 'does not find unpack-ex' <<< "$out" && ok "fallbacks (L2): own-off fails when one own operation is not found left to pyi" || bad "fallbacks: own-off with one missing: $out"
+  out=$(py_own_probe "$o" ownoff.core speed.core); grep -q '^no-log speed.core' <<< "$out" && ok "fallbacks (L2): the probe fails a run with no log (the speed program's)" || bad "fallbacks: the probe with no speed log: $out"
+}
+
 # lib-test: W/runs.tsv (ID CORE-RC CORE-SHA CORE-ERR LOOP-RC LOOP-SHA LOOP-ERR CORE-MS LOOP-MS CORE-N PYI-N REFUSALS OWN-N LOOP-N
 # OWN-STATE) and W/lt.tsv (MODULE/TEST ROW CORE LOOP RECORDED)
 case_lib_test() {
@@ -84,6 +152,18 @@ case_lib_test() {
   printf 'test_d/t1\tequal\tok\tok\tpass\n' > "$w/lt.tsv"
   out=$(py_report "$w" lib-test 2>&1); rc=$?
   [ $rc = 1 ] && ok "lib-test: a module whose runs exit 1 and 0, its tests equal, fails the run" || bad "lib-test: status 1/0 gave rc $rc"
+  # queue 795c (CR11-P-D6): an equal test of a module whose run fell back to pyi is refused fallback:NAME, its record row the
+  # module's fallbacks by class
+  printf '%s\t0\ts\te\t0\ts\te\t10\t10\t5\t0\t\t5\t0\tok\t3\timport-name*2,match-class*1\n' test_e > "$w/runs.tsv"
+  printf '%s\t0\ts\te\t0\ts\te\t10\t10\t5\t0\t\t5\t0\tok\t0\t\n' test_f >> "$w/runs.tsv"
+  printf 'test_e/t1\tequal\tok\tok\tpass\ntest_f/t1\tequal\tok\tok\tpass\n' > "$w/lt.tsv"
+  out=$(py_report "$w" lib-test 2>&1); rc=$?
+  local r0=$root; root=$T/lib-test-root; mkdir -p "$root/test/core/kernel" "$root/bin/lib/core"; cp "$lib/run-record" "$root/bin/lib/core/"
+  py_record "$w" lib-test "" > /dev/null; root=$r0
+  grep -q '^test_e/t1	refused	' "$w/lt.tsv" && grep -q '^test_f/t1	equal	' "$w/lt.tsv" \
+    && [ "$(grep '^test_e/t1' "$w/norm.tsv")" = "$(printf 'test_e/t1\trefused\tfallback:import-name\timport-name*2,match-class*1')" ] \
+    && ok "lib-test (CR11-P-D6): an equal test of a module with fallbacks refused fallback:import-name, its row's classes in NORM; none: equal" \
+    || bad "lib-test: fallbacks: $(tr '\n' ';' < "$w/lt.tsv") / $(tr '\n' ';' < "$w/norm.tsv" 2>&1)"
 }
 
 # hs-cover: a work directory as hs_judge leaves it (units.tsv, map.tsv and its index, log/ID, entered/ID)
@@ -154,8 +234,11 @@ case_run_record() {
   mkdir -p "$d/py" "$d/hs"
   printf 'p/a\trefused\tx\tx\tx\tx\tx\t0\t0\t\t0\t-\tnounit:control\n' > "$d/py/rows.tsv"
   root=$d/root; mkdir -p "$root/test/core/kernel" "$root/bin/lib/core"; cp "$lib/run-record" "$root/bin/lib/core/"
-  py_record "$d/py" aot "" > /dev/null; [ "$(cat "$d/py/norm.tsv")" = "$(printf 'p/a\trefused\tnounit:control')" ] \
+  py_record "$d/py" aot "" > /dev/null; [ "$(cat "$d/py/norm.tsv")" = "$(printf 'p/a\trefused\tnounit:control\t-')" ] \
     && ok "run-record: py_record's row: a refused program's class its OWN-STATE" || bad "run-record: py_record: $(cat "$d/py/norm.tsv")"
+  printf 'p/a\trefused\tx\tx\tx\tx\tx\t0\t0\t\t0\t-\tfallback:match-class\t3\tmatch-class*2,format*1\np/b\tequal\tx\tx\tx\tx\tx\t0\t0\t\t0\t-\tok\t0\t\n' > "$d/py/rows.tsv"
+  py_record "$d/py" aot "" > /dev/null; [ "$(cat "$d/py/norm.tsv")" = "$(printf 'p/a\trefused\tfallback:match-class\tmatch-class*2,format*1\np/b\tequal\t-\t')" ] \
+    && ok "run-record: py_record's rows: a row refused for its fallbacks, its classes' counts; a row with none, empty" || bad "run-record: py_record fallbacks: $(tr '\n' ';' < "$d/py/norm.tsv")"
   printf 'h/a\trefused\tpass\tpass\t-\t0\t0\tcover:nocore the run hsi'"'"'s alone\nh/b\trefused\t-\t-\t-\t0\t0\tunrecorded h/b: no STG\n' > "$d/hs/rows.tsv"
   hs_record "$d/hs" "samples,synthetic" 1 > /dev/null; grep -q '^ "samples,synthetic" {:rows 2 :outcomes {"refused" 2} :refused {"cover:nocore" 1 "unrecorded" 1}$' "$root/test/core/kernel/haskell-run-results.edn" \
     && ok "run-record: hs_record's block: cover:CLASS and the inputs' class" || bad "run-record: hs_record: $(tr '\n' ';' < "$root/test/core/kernel/haskell-run-results.edn" 2>&1)"
@@ -215,6 +298,7 @@ case_ocaml_lib_key() {
   [ -n "$k2" ] && [ "$k0" != "$k2" ] && ok "ocaml-lib-key: a unit renamed with the same bytes, another key" || bad "ocaml-lib-key: a renamed unit left the key ($k0 $k2)"
 }
 
+case_fallbacks
 for f in ocaml-run go-run; do load $f; done
 case_ocaml_fallbacks
 case_ocaml_row_class

@@ -10475,3 +10475,259 @@ are made by the step's own command.
 - The records, on x86_64: `wasm --run --record`, `ocaml --run --record`, `go --run --record`, `python --run --record` (the AOT
   corpus) and `--lib-test --record`, `haskell --run --record` (samples,synthetic) and `--corpus testsuite-core --own --record`
   (and nofib's when its tree is fetched).
+
+## 30. CR11: Python's evaluator past its fallbacks (queue 795)
+
+Queue 743 made a Python row `equal` only when the program's own code objects ran on the evaluator; inside them, corepy still
+left instructions to pyi's loop's own code (`py.AotExec`, every instruction without an AOT helper) and, while a tracing tool is
+set, whole frames (`py.AotToLoop`), unlogged and uncounted. Queue 795 (branch cr11-python-eval-795-1218 from 59605a40c, this
+host: arm64, stage 0, light runs, GOMAXPROCS 4) counts them by operation, row by row, runs the largest classes on the evaluator
+itself, and classes the rest. No dialect, operation or lowering change (the unit already holds each of these operations:
+`str.concat`, `obj.send :format`, `dc.capture`, ...; test/core/dialects.edn unchanged); pyi unchanged (its records and keys
+stay).
+
+**Queue 795c** (the non-author review of 795, .tmp/worktrees/q/reports/795-review.md, and the coordinator's scope) corrects
+this section: a row with any fallback is now refused, `fallback:CLASS`, never equal (CR11-P-D6, as OCaml's CR11-O23 and
+Haskell's CR11-H27). **The `equal` counts 795 gave overstated the evaluator: 36 of the AOT corpus's 151 equal rows, and 8 of the
+essential slice's 21, ran instructions on pyi's loop; under CR11-P-D6 the AOT corpus is 115 equal, 36 refused, the essential
+slice 13 equal, 8 refused** (§30.3). The count misdescribed tracing (§30.1, CR11-P-D7), lost every `os._exit` run's count (all of
+`--lib-test`), read a partly logged run as complete, counted plain yields as thrown into, and its record's `:fallbacks` took
+the shape every crop now shares (CR11-P-D8). The units' cache is keyed by the lowering's loaded closure and the host (§30.7).
+
+### 30.1 The count
+
+- **corepy** (go/arbace/corepy/count.ae) logs, beside 743's lines (§29.1), `exec QUAL HASH NAME*N,...` for a compiled code
+  object with steps left to pyi (its xExec steps, by instruction), and at the run's end `execs TOTAL NAME*N,...` (each
+  `AotExec` executed, by instruction, the most first) and `toloop N` (each frame `AotToLoop` handed over). Two names are
+  yield-value's cases left to pyi (§30.2): `yield-value:throw` (a generator thrown into or closed, entered again at its yield:
+  PC set back to Lasti) and `yield-value:async` (an async generator's yield).
+- **Each process's count is closed** (795c, M1 and M2): its log opens with `start PID` and the count ends with `traced 0|1` and
+  `end PID`, written at AotMain's return and, since 795c, at `os._exit` too: corepy wraps posix's `_exit` builtin's function in
+  place (the same object, so `os._exit` too) when pyi has made the module (`hookExit`), so Lib/test's driver
+  (test/python/libtest_run.py, `os._exit(0)`) no longer loses it. A start with no end (killed, a fatal `os.Exit` inside pyi) or a
+  garbled `execs` line (its total not a number, its parts not summing to it) makes the row's count `uncounted`, never a smaller
+  number; such a row is refused `fallback:uncounted` and the run fails (`py_fallback_check`).
+- **Tracing** (795c, H2; CR11-P-D7). While a tracing tool is set (sys.settrace, or a sys.monitoring tool with LINE, INSTRUCTION
+  or JUMP events) pyi's `guardedStep` and `step` never call a code object's native function (go/arbace/py/trace.ae's comment;
+  printed eval.go), so **a frame of an evaluator's code object started or resumed while one is set runs wholly on pyi's loop and
+  is not counted**: the evaluator is never called for it. What is counted: a frame the evaluator was running when tracing began,
+  handed over at its next block start (`toloop`), and whether the evaluator ever saw a tracing tool set (`traced 1`, at a hand-over
+  or at the run's end). A row with either has the class `trace` (`trace*N`, N the hand-overs, `trace*0` when only seen) and is
+  refused `fallback:trace`, its count a lower bound. Counting the frames themselves needs pyi's step to report them: CR11-P-D7
+  (a), not built.
+- **A row's fallbacks** (bin/lib/core/python-run's `py_fallbacks`): the `execs` and `toloop` totals of its evaluator's run, every
+  process's summed, by operation (`trace` the hand-overs); `-` when no process logged a start (no log). runs.tsv gains
+  FALLBACKS and FALLBACK-OPS (columns 16 and 17), rows.tsv (arbace.kernel.python run-judge) the same as 14 and 15; the run
+  prints `fallbacks to pyi ...: N in M programs (by operation: ...)`; python-run-sample prints the sample's, the own operations'
+  program's and the speed program's.
+- **The verdict** (795c, CR11-P-D6): run-judge (arbace.kernel.python's `fallback-class`) refuses an otherwise equal row with
+  any fallback, `fallback:uncounted`, `fallback:trace`, else `fallback:NAME` of its commonest operation (ties by name); rows.tsv's
+  column 13 is the row's CLASS (OWN-STATE when the own text was not on the evaluator, else the fallback class, else `ok`).
+  `--lib-test`: an equal test of a module whose run fell back is refused with the module's class (`py_modclass`).
+- **The class list** (795c, H1): test/core/kernel/python-fallback-classes.txt names every operation a fallback may be (§30.4),
+  its class and why; `py_fallback_check` fails a run (python --run and python-run-sample) on an operation it does not name.
+- **The record** (§29.3, bin/lib/core/run-record): NORM's fourth column, the row's fallbacks by class (CLASS*N, comma
+  separated; empty none, `-` not counted); a block's `:fallbacks {"ROW" {"CLASS" N ...} ...}`, a row present only when it has any
+  (CR11-P-D8). A later run of the slice prints, against its own slice's block, a row whose total rose, that has a class the block
+  does not hold, or that the block records and the run did not count; it does not fail (CR11-P-D4). A block with `:fallbacks`
+  twice fails the check.
+- **Not counted here**: the code objects refused by name (PYI-N) and those pyi loaded with no unit attached (LOOP-N, the
+  stdlib's modules outside `--stdlib`): 743's columns, counted already.
+
+### 30.2 The evaluator's own operations
+
+Seven instructions run as the evaluator's own steps (go/arbace/corepy/own.ae and run.ae; step kinds xYieldValue, xFormat,
+xBuildString, xGetLen, xLoadBuildClass, xUnpackEx, xGetAwaitable), each a transcription of pyi's instruction over pyi's
+exported runtime (CR11-P-D2), its source named in the function's doc:
+
+| instruction | the unit's operation | pyi's code transcribed | exported API it uses |
+|---|---|---|---|
+| yield-value | `dc.capture` | gen.go `opYieldValue` | `AotPop`, `Frame.Suspended` |
+| format | `obj.send :format` | format.go `OpFormat`, `convert` | `Repr`, `StrOf`, `Ascii`, `Format` |
+| build-string | `str.concat` | format.go `OpBuildString` | `Str.String`, `NewStr` |
+| get-len | `obj.send :len` | match.go `opGetLen` | `Type.Slots.Len`, `NewInt` |
+| load-build-class | `unit.global-get :builtin` | class.go `OpLoadBuildClass`, eval.go `(*Frame).builtin` | `Frame.BuiltinsMap`, `Builtins`, `GetItemOrNil` |
+| unpack-ex | `obj.send :unpack :before` | aot.go `AotExec`'s `OpUnpackEx` | `ToSlice`, `Raised`, `NewList` |
+| get-awaitable | `obj.send :await` | coro.go `opGetAwaitable` | `GetAwaitable` |
+
+yield-value keeps two cases on pyi's code (CR11-P-D3), each counted: a frame entered again at its yield's own instruction, PC
+set back to Lasti (pyi's `genThrow`: the exception a throw or close delivers, raised by pyi's instruction; 795c, L1: a frame
+resumed at PC Lasti+1 onto another yield, `x = yield (yield 1)`, is no throw and runs the evaluator's step, where 795 counted it
+as `yield-value:throw`) and an async generator's yield (pyi wraps the value, `asyncGenWrapped`); both unexported. `CORE_PYTHON_OWN=off` leaves the seven steps out (their instructions pyi's, as
+before): the probe's control, and this section's "before" runs.
+
+**The probe** (CR11-P-D5): test/core/kernel/python-run-own.txt names the seven; python-run-sample runs
+test/core/kernel/python_run_own.py (each of them with its errors: conversions and specs, a bad spec, the unpack errors, a
+generator sent to, thrown into and returned, an awaitable, a non-awaitable, an async generator drained) on both sides, equal and
+its 16 code objects on the evaluator, and fails when a code object of the sample, the speed program or that program compiled one
+of them to a step left to pyi (`py_own_probe`, the `exec` lines). Control `own-off`: the same program with `CORE_PYTHON_OWN=off`
+must run equal and make the probe fail. Run on the logs of the build before the steps (14:38, the count alone): the probe
+failed (load-build-class, format, build-string, yield-value, get-len, unpack-ex in 11 code objects of the sample and the speed
+program); after: ok, and own-off's probe finds 17 code objects of the own program.
+
+### 30.3 Before and after (2026-12-18, this host)
+
+Before: the evaluator with the count and without the own steps (the 14:38 build; the AOT corpus with `CORE_PYTHON_OWN=off`).
+
+| run | rows | fallbacks before | after | programs with any, before / after |
+|---|---|---|---|---|
+| python-run-sample's sample | 1 (23 code objects) | 50 | 32 | |
+| the speed program | 1 | 117,985 (yield-value 117,984, load-build-class 1) | 0 | |
+| the own operations' program | 1 (16 code objects) | 175 (own-off) | 23 | |
+| `python --run --essential` | 21: 21 equal before and after | 219 | 146 | 13 / 8 |
+| `python --run --aot` | 151: 151 equal before and after | 497 | 320 | 78 / 36 |
+
+By operation, the AOT corpus (before → after): yield-from 84 → 84, load-build-class 66 → 0, yield-value 50 → 19
+(yield-value:async 14, yield-value:throw 5), format 29 → 0, match-class 26, get-awaitable 24 → 0, import-name 23, match-sequence
+21, call-intrinsic 19, get-anext 19, import-from 16, build-string 15 → 0, match-mapping 14, with-enter 12, load-dict-or-global 11,
+get-len 7 → 0, check-eg-match 6, unpack-ex 5 → 0, end-async-for 5, get-aiter 5, and 16 more of 4 or fewer (build-interpolation,
+prep-reraise-star, async-with-enter, call-ex, dict-update, get-yield-from-iter, list-extend, with-except, build-template,
+copy-dict-without-keys, delete-attr, import-star, load-dict-or-deref, match-keys, dict-merge, set-update). No hand-over
+(`toloop`) in any run (no tracing tool set). The essential slice's rows after, FALLBACKS by row: samples/functions.py 62
+(yield-from 37, get-anext 8, yield-value:async 6, ...), samples/patterns.py 39 (match-*), synth/constructs/match.py 27,
+synth/paths/coroutine-send-throw.py 6, synth/constructs/with.py 5, synth/constructs/try-star.py 3,
+synth/paths/gen-yield-from-delegation.py 3, synth/paths/sys-exit.py 1 (import-name), the 13 others 0. python-run-sample: ok
+(its 13 controls and the P4 probe as before, own-off beside; speed 1.07x).
+
+**Under CR11-P-D6 (795c, 2026-12-18, this host): the "equal" above overstated.** The rows equal before were judged on output
+alone, a row with fallbacks included; a row whose run fell back to pyi is now refused:
+
+| run | rows | equal | refused (by class) | different |
+|---|---|---|---|---|
+| `python --run --essential` | 21 | 13 | 8: fallback:yield-from 3, check-eg-match 1, import-name 1, match-class 1, match-sequence 1, with-enter 1 | 0 |
+| `python --run --aot` | 151 | 115 | 36: fallback:yield-from 8, import-name 6, call-intrinsic 3, with-enter 3, yield-value:throw 3, build-interpolation 2, check-eg-match 2, load-dict-or-global 2, match-class 2, call-ex 1, delete-attr 1, dict-update 1, import-from 1, match-sequence 1 | 0 |
+| python-run-sample's sample, own program | 1, 1 | 0, 0 | fallback:match-class, fallback:match-sequence | 0 |
+| the trace, os._exit and double-yield controls | 3 | 1 (dbl) | trace: fallback:trace; osexit: fallback:import-name | 0 |
+
+36 of the AOT corpus's 151 rows 795 called equal (and 8 of the essential slice's 21) are refused; the fallback totals are
+unchanged (146 and 320, no run traced). `--lib-test`, which 795 never counted (every module's run ends in `os._exit`): one
+module run by hand, test_keyword, fell back 3,178 times (with-enter 795, call-ex 721, dict-merge 509, import-name 386, ...: the
+unittest driver's code), so its 11 tests, equal before, are refused fallback:with-enter; the corpus's other modules are the main
+host's to count (§30.6). The essential slice's block in the new shape (CR11-P-D8), written here and not kept:
+`:fallbacks {"samples/functions.py" {"yield-from" 37 "get-anext" 8 ...} ... "synth/paths/sys-exit.py" {"import-name" 1}}`.
+
+### 30.4 The classes left to pyi
+
+Each instruction below stays on pyi's code because what it does reads state or helpers pyi keeps unexported (examined in pyi's
+printed Go, .tmp/core-python/mod/py):
+
+| instruction | AOT corpus | what pyi's instruction reads |
+|---|---|---|
+| yield-from, get-yield-from-iter | 84, 3 | gen.go: `genDone`, `genThrow`, `genSendTo`, sys.monitoring's `monEvents` and `monStopIteration` |
+| match-class | 26 | match.go: `matchTypeAttr`, `matchClassAttr`, `matchBuiltinIn` |
+| match-sequence, match-mapping | 21, 14 | match.go: `collectionFlag` (`explicitCollection`, the flags collections.abc's register sets; `isHeap`) |
+| match-keys | 2 | match.go: `matchGet`, `matchMissing` |
+| with-enter, async-with-enter | 12, 3 | with.go: `d5LookupSpecial`, `d5Ready`, `monEvents`, `monCallSite` |
+| load-dict-or-global | 11 | aot.go `AotExec`: `(*Thread).loadGlobal` |
+| yield-value:throw, yield-value:async | 5, 14 | gen.go: `genThrow`; `asyncGenWrapped` |
+| import-name, import-from, import-star, call-intrinsic, get-anext, get-aiter, end-async-for, check-eg-match, prep-reraise-star, with-except, and the rest of 4 or fewer | 23, 16, 2, 19, 19, 5, 5, 6, 4, 3, ... | pyi's import.go, typing.go, coro.go, excgroup.go and bytecode.go's instructions: not examined one by one; left for CR11-P-D2 (b) |
+
+### 30.5 Decisions (CR11-P-D1 to CR11-P-D8), not taken: what is built carries the recommended option
+
+**DECISION CR11-P-D1: what a fallback is, and its count.**
+- (a) **The run-time hand-overs: each instruction run by pyi's loop's own code (`AotExec`) and each frame handed to its loop
+  (`AotToLoop`), counted when executed, by instruction, summed over a row's processes; the compiled code objects' steps left to
+  pyi logged once each (`exec`)**.
+- (b) The static count alone (the steps compiled to `AotExec`): no counter on the hot path, but a step in a loop counts once (the
+  speed program's 117,984 would be 2).
+- (c) One number with 743's refusals and LOOP-N: mixes the program's own code with the library's not lowered (`--stdlib`'s
+  matter) and the code objects refused whole.
+- *Recommended: (a).* An atomic add a fallback; the speed program unchanged within noise (1.07x before and after).
+- *Corrected (795c):* (a) counts what the evaluator hands over, not every frame of its code objects run on pyi's loop: a frame
+  started or resumed while a tracing tool is set never reaches the evaluator and is not counted (§30.1, CR11-P-D7); a process
+  that never logs its end makes the row `uncounted`, not a smaller number.
+
+**DECISION CR11-P-D2: how the evaluator runs an instruction itself.**
+- (a) **The evaluator's own step, a transcription of pyi's instruction over its exported runtime, where the instruction reads
+  nothing pyi keeps unexported** (seven, §30.2).
+- (b) New exported helpers in pyi (`AotYieldFrom`, `AotMatchClass`, ...): every instruction coverable and one copy of each, but
+  go/arbace/py changes: bin/pyi's runtime key moves, its checks rerun and its records are the main host's to make again.
+- (c) The core's own Python semantics (match-class over obj operations, ...): CR11-P15 (c), a second copy of pyi's object model.
+- *Recommended: (a) now; (b) for §30.4's classes as one pyi change of its own, a queue task with the main host's re-records.*
+  A transcription is a second copy of a few lines each; its control is the run against pyi's loop (the sample, the own
+  operations' program, the essential and AOT slices).
+
+**DECISION CR11-P-D3: yield-value's cases.**
+- (a) **A generator's yield the evaluator's; a frame entered at its yield (thrown into or closed) and an async generator's yield
+  pyi's, counted as yield-value:throw and yield-value:async**.
+- (b) Every yield pyi's: the speed program's 117,984 fallbacks stay.
+- (c) pyi's `genThrow` and `asyncGenWrapped` exported (CR11-P-D2 (b)).
+- *Recommended: (a).* The entry test is pyi's own invariant (a thrown-into frame's first instruction run is its yield, gen.go's
+  `genThrow` comment); on that path pyi's instruction decides, so a frame entered there for any other reason is still right.
+  795c (L1): the test is the frame's PC at its yield *and* its Lasti there (gen.go sets PC to Lasti for a throw, Lasti+1 for a
+  send), so a frame resumed onto a second yield (`x = yield (yield 1)`) is the evaluator's and `yield-value:throw` counts only
+  throws and closes (test/core/kernel/python_run_dbl.py: 1,001 before, 0 after).
+
+**DECISION CR11-P-D4: the record's fallbacks.**
+- (a) **Each row's count in its block's `:fallbacks`; a later run prints a row with more, without failing**.
+- (b) A ratchet: more fails the run. The counts are a run's path (a timeout, a host's library), and the records are
+  x86_64's: a ratchet once the main host's records show them the same on both hosts.
+- (c) Not recorded: the rows and the run's summary only.
+- *Recommended: (a).* Kept in 795c, listed for the user: a rise is printed, not failed (the review's L3 asked it be named).
+  795c makes the comparison the run's own slice's block (an ID in two slices compared with the block it was run as), and prints
+  a row the block records that the run did not count, and a class the block does not hold.
+
+**DECISION CR11-P-D5: the probe.**
+- (a) **A list of the evaluator's own operations (test/core/kernel/python-run-own.txt); python-run-sample fails when a code
+  object of its programs compiled one to a step left to pyi; the control own-off (`CORE_PYTHON_OWN=off`) must make it fail**.
+- (b) A bound on the dynamic counts: a thrown-into generator's yield is a legitimate fallback, so a bound would be per program.
+- *Recommended: (a).* 795c (L2): own-off's control compares the whole stderr (not its last line) and requires the probe to find
+  each of the list's operations, and a run whose log is missing or empty (the speed program's) fails the probe.
+
+**DECISION CR11-P-D6: a row with fallbacks** (795c, H1).
+- (a) **Refused, `fallback:CLASS`: the row's commonest operation (`trace` before it when traced, `uncounted` when not counted);
+  every operation named in test/core/kernel/python-fallback-classes.txt, a run failing on one it does not name** (as OCaml's
+  CR11-O23 and Haskell's CR11-H27 refuse a row their interpreter ran).
+- (b) Equal with the count beside (795's): the "equal" counts then say nothing of the evaluator; the review's finding.
+- (c) Refused above a bound: a bound has no principle (one `import` is one fallback).
+- *Recommended: (a).* The cost, stated plainly: 36 of the AOT corpus's 151 equal rows and 8 of the essential slice's 21 become
+  refused (§30.3), and every `--lib-test` module whose run falls back (the unittest driver's `with`, `**kwargs`, imports): the
+  records' `:equals` lose those rows when the main host records again, the CR11 coverage the honest one.
+
+**DECISION CR11-P-D7: tracing** (795c, H2).
+- (a) A hook in pyi's `step` and `guardedStep`: when tracing skips a code object with a native function (an attached unit), count
+  the frame (one exported counter, `AotTracedFrames`). Exact; but go/arbace/py changes: bin/pyi's runtime then differs from stage
+  0's and runs from source under goi until stage 0 is rebuilt (about 50 s a start), every step with pyi's inputs runs again, and
+  pyi's records are the main host's to make again.
+- (b) **corepy alone: the hand-overs counted (`trace*N`) and whether tracing was ever seen (`traced 1`), the row refused
+  `fallback:trace`, its count a lower bound** (§30.1).
+- (c) Refuse every program that imports sys.settrace's users: by text, both too wide and too narrow.
+- *Recommended: (b) now, (a) with CR11-P-D2 (b)'s pyi change, one stage 0 for both.* The control,
+  test/core/kernel/python_run_trace.py (the review's trace1.py): equal and uncounted in 795, refused fallback:trace in 795c.
+
+**DECISION CR11-P-D8: one `:fallbacks` shape for every crop** (795c, M3).
+- (a) **`:fallbacks {"ROW-ID" {"CLASS" N ...} ...}`: row, then class, then count; a row present only when it has any; totals and
+  per-class summaries derived from it, never stored beside it; one key a block** (bin/lib/core/run-record writes it from NORM's
+  fourth column, CLASS*N,...; the check fails a block holding the key twice).
+- (b) Each crop its own (795's `{"ID" N}`, OCaml's and Haskell's by class): three readers for one question.
+- (c) Totals beside the map: two numbers that can disagree.
+- *Recommended: (a).* Python writes it; OCaml's and Haskell's runs move to it when they next record (their writers already pass
+  through run-record's NORM).
+
+### 30.6 The main host's
+
+- core-python-run-sample's and core-run-judging's first passes (their inputs moved: corepy, python-run, run-record, the probe's
+  files), under the gate's audit for the two new inputs.
+- `python --run --record` (the AOT corpus, `--essential`, `--lib-test`) on x86_64: the records' first `:fallbacks`.
+- 795c: core-python-run-sample and core-run-judging again (their inputs moved again: corepy's count, python-run, run-record,
+  arbace/kernel/python.ae's judge, the class list, the three controls' programs, the closure helper and the key test); pycore
+  rebuilt (its key now holds the printer's closure and executable). `python --run --record` for `--essential`, `--aot` and
+  `--lib-test` on x86_64: the first test/core/kernel/python-run-results.edn (none is in git yet), its `:equals` without the rows
+  CR11-P-D6 refuses (the essential slice 8, the AOT corpus 36, the lib-test modules' tests not yet counted), its `:fallbacks` in
+  CR11-P-D8's shape. A record made under 795's judge would bind those rows equal and fail every later run: record only at 795c.
+- Not fixed, noted (the review's L4, before 795): the corpus judge compares only stderr's last line of a row whose run raised.
+
+### 30.7 The units' key (795c)
+
+python-run's units store (`py_units`, under `.tmp/core-python/units`) was keyed by a hand list (arbace/kernel/python.ae,
+arbace/kernel.ae, arbace/python/ir.ae), which left out arbace/kernel/control.ae, which the lowering loads, and the tools' host.
+It is now keyed by the lowering's loaded closure: bin/lib/core/ns-closure asks the host executable which namespaces it has loaded
+once it required arbace.kernel.python (`*loaded-libs*`, sixteen: arbace.kernel, kernel.control, kernel.python, python.ir,
+string, walk, edn, spec.alpha, ... ), maps each to its file under the checkout and adds the files those `load`, and digests them
+with the host's bytes (a namespace with no file is the host's own, covered by its bytes). The units verb writes the namespaces it
+loaded (CORE_PYTHON_LOADED); a run that loaded one outside the key fails and removes its store. pycore's key
+(bin/lib/core/python-build) gains repr/go's printer's closure (arbace.repr.go.print, seventeen files) and its executable's bytes.
+The control, test/core/kernel/python-units-key-test.bash (run by python-run-sample), on a copy of the closure under .tmp/: an
+edit to arbace/kernel.ae alone, and one to arbace/kernel/control.ae, each move the key and make the store again; an edit to a
+namespace not loaded (arbace/kernel/haskell.ae) moves nothing; another host's bytes move the digest. Before 795c the
+control.ae case fails (the key the hand list's).
