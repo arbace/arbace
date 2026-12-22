@@ -1,0 +1,55 @@
+# K2-Q10 (a)'s check-time part (doc/core/SPEC.md §15.6, as built §15.6.1-§15.6.5; k2-idiom-1222), sourced by bin/core-kernel
+# (its c_list, $root, $work) for `bin/core-kernel c2r-idiom [--record] [--only LIST] [--jobs N]`.
+#
+# The idiom of the Rust c2r prints, counted on its forms by arbace.kernel.c2r.idiom, and the lint's six rules: first the
+# fixtures (test/core/k2/idiom/NAME.rs with NAME.edn, counts written by hand, and the namespace's mutants, each failing a row),
+# then c2r's own fixtures (test/core/kernel/c2r-*.c but the .main.c harnesses, a pair as c2r-sample takes it) and
+# test/core/kernel/cgo-sample.txt's programs (c2r-sample's corpus part, by c_list), each read, raised and translated by c2r
+# alone (no rust-front, no run, no host toolchain), its forms counted. Writes $work/c2r-idiom/: list.tsv, fns.tsv (a row a
+# function: ID FN KIND C2R FORMS OPS IN-UNSAFE UNSAFE-OPS BARE RAW-OPS UNTYPED PARAMS RAW-PARAMS LOCALS RAW-LOCALS CASTS
+# LABELS GOTO-BLOCKS GOTO-LOOPS DISPATCH LINT FINDINGS), programs.tsv (ID STATE MS), idiom.edn (the record's text). Prints a
+# line a corpus and the total, the functions whose forms' rung is not c2r's, the record's comparison. Against
+# test/core/kernel/c2r-idiom.edn: a program more unsafe than recorded fails (exit 1); less unsafe, another count changed, a
+# program new or gone asks for a new record. --record writes the record (not with --only). --only LIST: a file of ids or
+# checkout paths instead (no record compared). --jobs N threads (default 3).
+
+run_c2r_idiom() {
+  local only= record= jobs=3 cw t0 rec=$root/test/core/kernel/c2r-idiom.edn f rc
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --only) only=$(cd "$(dirname "$2")" && pwd)/$(basename "$2"); shift 2 ;;
+      --record) record=1; shift ;;
+      --jobs) jobs=$2; shift 2 ;;
+      *) echo "core-kernel c2r-idiom: [--record] [--only LIST] [--jobs N]" >&2; return 2 ;;
+    esac
+  done
+  [ -n "$record" ] && [ -n "$only" ] && { echo "core-kernel c2r-idiom: --record is the whole list's (not with --only)" >&2; return 2; }
+  t0=$(date +%s)
+  cw=$work/c2r-idiom; rm -rf "${cw:?}"; mkdir -p "$cw"
+  if [ -n "$only" ]; then grep -v '^#' "$only" | grep . > "$cw/all.txt"
+  else
+    { for f in "$root"/test/core/kernel/c2r-*.c; do case $f in *.main.c) ;; *) echo "${f#"$root"/}" ;; esac; done
+      grep -v '^#' "$root/test/core/kernel/cgo-sample.txt" | grep .; } > "$cw/all.txt"
+  fi
+  grep '^test/.*\.c$' "$cw/all.txt" > "$cw/paths.txt" || true
+  grep -v '^test/.*\.c$' "$cw/all.txt" > "$cw/ids.txt" || true
+  : > "$cw/list.tsv"
+  while IFS= read -r f; do printf '%s\t%s\tgnu23\t\t%s\n' "$f" "$root" "$f" >> "$cw/list.tsv"; done < "$cw/paths.txt"
+  if [ -s "$cw/ids.txt" ]; then
+    c_list "$cw/lists" "$(cut -d/ -f1 "$cw/ids.txt" | sort -u | paste -sd, -)" "$cw/ids.txt" || return 1
+    while IFS= read -r f; do awk -F'\t' -v i="$f" '$1 == i' "$cw/lists/list.tsv" >> "$cw/list.tsv"; done < "$cw/ids.txt"
+    awk -F'\t' 'NR == FNR { have[$1] = 1; next } !($1 in have) { print "   not listed " $1 " (not in the run corpora, or gcc did not build it)" }' "$cw/list.tsv" "$cw/ids.txt"
+  else
+    . "$root/bin/lib/repr-c/sysroot.bash"; c_sysroot || return 1
+    export REPR_ASM_TABLE=${REPR_ASM_TABLE:-$root/asm/amd64/table.edn}
+    . "$root/bin/lib/crops/musl-hold.bash"; ci_musl_hold || return 1
+  fi
+  echo "core-kernel c2r-idiom: $(wc -l < "$cw/list.tsv") programs$([ -n "$only" ] && echo " (--only ${only##*/})")"
+  # with --only no record is compared (-)
+  (cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-3GiB} arbace_tool -m arbace.kernel.c2r.idiom run "$root" "$cw" "$cw/list.tsv" "$jobs" \
+     "$([ -n "$only" ] && echo - || echo "$rec")" "$root/test/core/k2/idiom/" ${record:+--record}) \
+    2>&1 | { grep -v '^Reflection warning\|recur arg\|^Auto-boxing' || true; }
+  rc=${PIPESTATUS[0]}
+  echo "core-kernel c2r-idiom: $(( $(date +%s) - t0 )) s"
+  return "$rc"
+}
