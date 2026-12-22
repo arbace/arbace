@@ -150,6 +150,7 @@
     ^{:tag uint64} tlsSize
     ^{:tag (slice byte) :doc "tlsInit is the block's bytes after the static initializers: a new thread's.\n"} tlsInit
     ^{:tag int :doc "Signal is the signal that ended the run (a fault's, an abort's), 0 when it exited (tools/cirun dies by it).\n"} Signal
+    ^closures closures
     ^{:tag (slice string) :doc "Env is the environment RunMain gives the program (NAME=VALUE strings; none by default: tools/cirun --env\nand a compiled program's --env give the runner's, RES29 (a)).\n"} Env))
 
 
@@ -213,12 +214,66 @@
 ^{:go/end 171} (go/method Addr "Addr is a function's address.\n" ^uint64 [^{:tag (* Func)} f] (+ crt/Text (* 16 (conv uint64 (.-ID f)))))
 
 
-^{:go/end 182} (go/method FuncAt "FuncAt is the function at address a, or a SIGSEGV.\n" ^{:tag (* Func)} [^{:tag (* Prog)} p ^uint64 a]
+(go/const "nestedMagic is the first word of a nested function's trampoline (GNU C, SPEC §14.15 of doc/core): 32 bytes of its\nparent's frame that arbace.c.build's nested-addr writes where its address is taken.\n"
+  [^{:tag uint64 :val 7308895159715717490} nestedMagic 0x656e696c6f6d6172])
+
+
+(go/method nested "nested is the function a nested function's trampoline at a calls: its code with the frame that took the address as\nits hidden argument; nil when a holds none.\n" ^{:tag (* Func)} [^{:tag (* Prog)} p ^uint64 a]
+  (let [m (.-M p)
+        s (.Slab m a)]
+    (when (or (== s nil) (< (- (.End s) a) 32) (!= (.Load64 m a) nestedMagic))
+      (return nil))
+    (let [f (.FuncAt p (.Load64 m (+ a 8)))
+          chain (lit Arg :K \i :I (conv int64 (.Load64 m (+ a 16))))
+          at (conv int (.Load64 m (+ a 24)))]
+      (addr (lit Func :ID (.-ID f) :Name (.-Name f)
+              :Native (fn ^Arg [^{:tag (* Thread)} t ^{:tag (slice Arg)} args]
+                        (let [n (min at (len args))
+                              with (append (make (slice Arg) 0 (+ (len args) 1)) (spread (subslice args 0 n)))]
+                          (set! with (append (append with chain) (spread (subslice args n))))
+                          (.Call p t f with))))))))
+
+
+(go/type closures "closures is the Go closures called by an address: a compiled program's nested functions, each activation's its own\n(NewClosure); free the addresses given back.\n" (struct
+    ^{:tag (slice (* Func))} fs
+    ^{:tag (slice int64)} free))
+
+(go/const "closureBase is the first closure's address: no memory is mapped there (below crt.MapBase), 16 bytes each.\n"
+  [^{:tag uint64 :val 123145302310912} closureBase 0x0000700000000000])
+
+
+(go/method NewClosure "NewClosure is an address of its own for a closure SetClosure gives; DropClosure gives it back.\n" ^int64 [^{:tag (* Prog)} p]
+  (let [c (addr (.-closures p))]
+    (when [n (len (.-free c))] (> n 0)
+      (let [a (aget (.-free c) (- n 1))]
+        (set! (.-free c) (subslice (.-free c) _ (- n 1)))
+        (return a)))
+    (set! (.-fs c) (append (.-fs c) nil))
+    (conv int64 (+ closureBase (* 16 (conv uint64 (- (len (.-fs c)) 1)))))))
+
+
+(go/method SetClosure "SetClosure makes f the function called at a, an address NewClosure gave.\n" [^{:tag (* Prog)} p ^int64 a ^{:tag (func [(* Thread) (slice Arg)] [Arg])} f]
+  (aset (.-fs (.-closures p)) (/ (- (conv uint64 a) closureBase) 16) (addr (lit Func :ID -1 :Name "a nested function" :Native f))))
+
+
+(go/method DropClosure "DropClosure ends the closure at a: a call of it faults, its address is NewClosure's again.\n" [^{:tag (* Prog)} p ^int64 a]
+  (let [c (addr (.-closures p))]
+    (aset (.-fs c) (/ (- (conv uint64 a) closureBase) 16) nil)
+    (set! (.-free c) (append (.-free c) a))))
+
+
+^{:go/end 182} (go/method FuncAt "FuncAt is the function at address a, a nested function's with its frame or its closure included, or a SIGSEGV.\n" ^{:tag (* Func)} [^{:tag (* Prog)} p ^uint64 a]
   (when (and (>= a crt/Text) (< a crt/LabelBase) (== (% (- a crt/Text) 16) 0))
     (let [i (/ (- a crt/Text) 16)]
       (when (and (< i (conv uint64 (len (.-Funcs p)))) (!= (aget (.-Funcs p) i) nil))
         (return (aget (.-Funcs p) i)))))
 
+  (when (and (>= a closureBase) (== (% a 16) 0))
+    (when [i (/ (- a closureBase) 16)] (< i (conv uint64 (len (.-fs (.-closures p)))))
+      (when [f (aget (.-fs (.-closures p)) i)] (!= f nil)
+        (return f)))
+    (when [f (.nested p a)] (!= f nil)
+      (return f)))
 
   (panic (addr (lit crt/Fault :Sig crt/SIGSEGV :Addr a :Msg (fmt/Sprintf "call of a non-function at %#x" a)))))
 
