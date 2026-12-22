@@ -14,9 +14,9 @@
 #
 #   riscv_pin_home        the tree's home: ARBACE_RISCV_GCC_HOME, else the main checkout's .tmp/riscv-none-elf-gcc-16.2.0
 #   riscv_pin_version     the pinned GCC version, from the apk's name (16.2.0)
-#   riscv_pin_env         ARBACE_RISCV_GCC, when the caller named none, is the tree's riscv-none-elf-gcc when it is taken, else the
-#                         host's when at the pin, else the missing name riscv-gcc-not-at-the-pin; ARBACE_RISCV_GCC_ROOT the tree or empty
-#   riscv_pin_path        riscv_pin_env, and the tree's usr/bin first on PATH when it is taken (no GCC run)
+#   riscv_pin_env [--oracle]  ARBACE_RISCV_GCC, when the caller named none, is the tree's riscv-none-elf-gcc when it is taken, else the
+#                         host's when at the pin by its apk (with --oracle alone, queue 764), else the missing name riscv-gcc-not-at-the-pin; ARBACE_RISCV_GCC_ROOT the tree or empty
+#   riscv_pin_path [--oracle]  riscv_pin_env, and the tree's usr/bin first on PATH when it is taken (no GCC run)
 #   riscv_pin_have, riscv_pin_why
 #   riscv_pin_take        the tree from the store's apks (bin/rv64i-torture gcc take); riscv_pin_fetch downloads them first
 
@@ -29,8 +29,8 @@ riscv_pin_how="bin/rv64i-torture gcc fetch"
 riscv_pin_home() { echo "${ARBACE_RISCV_GCC_HOME:-$(crop_main)/.tmp/riscv-none-elf-gcc-16.2.0}"; }
 riscv_pin_version() { awk '$1 !~ /^#/ && NF == 2 && $2 ~ /\/gcc-riscv-none-elf-/ { n = $2; sub(/.*\/gcc-riscv-none-elf-/, "", n); sub(/-r[0-9]+\.apk$/, "", n); print n; exit }' "$riscv_pin_file"; }
 riscv_pin_taken() { local h; h=$(riscv_pin_home); apk_pin_fresh "$riscv_pin_file" "$h" && [ -x "$h/root/usr/bin/riscv-none-elf-gcc" ]; }
-# riscv_pin_at CMD: "riscv-none-elf-gcc (Alpine Linux) 16.2.0" names the pinned version
-riscv_pin_at() { "$1" --version 2>&1 | head -1 | grep -q -E "^riscv-none-elf-gcc .* $(riscv_pin_version)\$"; }
+# riscv_pin_at CMD: the apk that installed CMD is at the pinned version (before queue 764, CMD --version's "riscv-none-elf-gcc (Alpine Linux) 16.2.0")
+riscv_pin_at() { apk_pin_host_at "$1" "$(riscv_pin_version)"; } # by the apk that installed it, never run (queue 764)
 
 riscv_pin_env() {
   local h p
@@ -43,12 +43,13 @@ riscv_pin_env() {
     h=$(riscv_pin_home); export ARBACE_RISCV_GCC=$h/root/usr/bin/riscv-none-elf-gcc ARBACE_RISCV_GCC_ROOT=$h/root; return 0
   fi
   export ARBACE_RISCV_GCC_ROOT=
-  p=$(type -P riscv-none-elf-gcc 2>"$TMPDIR/riscv-pin.err") || p=
+  p= # the host's riscv-none-elf-gcc: the oracle tier's alone (queue 764: bin/rv64i-torture make, the producers' verb)
+  [ "${1:-}" = --oracle ] && { p=$(type -P riscv-none-elf-gcc 2>"$TMPDIR/riscv-pin.err") || p=; }
   if [ -n "$p" ] && riscv_pin_at "$p"; then export ARBACE_RISCV_GCC=$p; else export ARBACE_RISCV_GCC=$riscv_pin_absent; fi
 }
 riscv_pin_path() {
   local h
-  riscv_pin_env
+  riscv_pin_env "$@"
   [ -n "$ARBACE_RISCV_GCC_ROOT" ] || return 0
   h=$ARBACE_RISCV_GCC_ROOT
   case ":$PATH:" in ":$h/usr/bin:"*) ;; *) PATH=$h/usr/bin:$(printf %s ":$PATH:" | sed "s|:$h/usr/bin:|:|g; s|^:||; s|:\$||") ;; esac
@@ -56,8 +57,8 @@ riscv_pin_path() {
 }
 riscv_pin_have() { [ -n "${ARBACE_RISCV_GCC_ROOT+set}" ] || riscv_pin_env; [ "$ARBACE_RISCV_GCC" != "$riscv_pin_absent" ]; }
 riscv_pin_why() {
-  local v; v=$(riscv-none-elf-gcc --version 2>&1 | head -1) || v=
-  echo "the host's riscv-none-elf-gcc is ${v:-none}, not $(riscv_pin_version); bin/rv64i-torture gcc take, after $riscv_pin_how once in the main checkout"
+  local p v=; p=$(type -P riscv-none-elf-gcc 2>"$TMPDIR/riscv-pin.err") && v=$(apk_pin_host_version "$p")
+  echo "riscv-none-elf-gcc $(riscv_pin_version)'s tree is not taken (the host's, its apk ${v:-none}, is the oracle tier's alone); bin/rv64i-torture gcc take, after $riscv_pin_how once in the main checkout"
 }
 riscv_pin_take() { apk_pin_take "$riscv_pin_file" "$(riscv_pin_home)" "riscv-gcc" "$riscv_pin_how"; }
 riscv_pin_fetch() { apk_pin_fetch "$riscv_pin_file" "$(riscv_pin_home)" "riscv-gcc" "$riscv_pin_how"; }

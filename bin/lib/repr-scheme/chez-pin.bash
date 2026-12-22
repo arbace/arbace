@@ -11,10 +11,10 @@
 #
 #   chez_pin_home         the tree's home: ARBACE_CHEZ_HOME, else the main checkout's .tmp/chez-10.3.0
 #   chez_pin_version      the pinned version, from the apk's name (10.3.0)
-#   chez_pin_at EXE       status 0 when EXE --version prints that version
-#   chez_pin_env          CHEZ, when the caller named none (a CHEZ set is kept: the scripts' own override, and bin/gate's
+#   chez_pin_at EXE       status 0 when the apk that installed EXE is at that version (apk_pin_host_at: EXE never run, queue 764)
+#   chez_pin_env [--oracle]  CHEZ, when the caller named none (a CHEZ set is kept: the scripts' own override, and bin/gate's
 #                         choice reaching its steps), is the tree's chez when it is taken (ARBACE_CHEZ_ROOT the tree,
-#                         the boot files' prefix for the identity and the pins check), else the host's chez when at the
+#                         the boot files' prefix for the identity and the pins check), else with --oracle alone the host's chez when at the
 #                         pin (ARBACE_CHEZ_ROOT empty), else the missing name chez-not-at-the-pin, which makes the host
 #                         :chez absent (no key, no run)
 #   chez_pin_path         no chez run: CHEZ the tree's when the caller named none and the tree is taken (the crop's scripts)
@@ -30,7 +30,7 @@ chez_pin_how="bin/repr-scheme chez fetch"
 
 chez_pin_home() { echo "${ARBACE_CHEZ_HOME:-$(crop_main)/.tmp/chez-10.3.0}"; }
 chez_pin_version() { awk '$1 !~ /^#/ && NF == 2 { n = $2; sub(/.*\/chez-scheme-/, "", n); sub(/-r[0-9]+\.apk$/, "", n); print n; exit }' "$chez_pin_file"; }
-chez_pin_at() { [ "$("$1" --version 2>&1 | head -1)" = "$(chez_pin_version)" ]; }
+chez_pin_at() { apk_pin_host_at "$1" "$(chez_pin_version)"; } # by the apk that installed it, never run (queue 764)
 chez_pin_taken() { local h; h=$(chez_pin_home); apk_pin_fresh "$chez_pin_file" "$h" && [ -x "$h/root/usr/bin/chez" ]; }
 
 chez_pin_env() {
@@ -45,7 +45,8 @@ chez_pin_env() {
     h=$(chez_pin_home); export CHEZ=$h/root/usr/bin/chez ARBACE_CHEZ_ROOT=$h/root; return 0
   fi
   export ARBACE_CHEZ_ROOT=
-  p=$(command -v chez 2>"$TMPDIR/chez-pin.err") || p=
+  p= # the host's chez: the oracle tier's alone (queue 764)
+  [ "${1:-}" = --oracle ] && { p=$(command -v chez 2>"$TMPDIR/chez-pin.err") || p=; }
   if [ -n "$p" ] && chez_pin_at "$p"; then export CHEZ=chez; else export CHEZ=$chez_pin_absent; fi
 }
 
@@ -66,8 +67,8 @@ chez_pin_path() {
 chez_pin_bootdir() { echo "${ARBACE_CHEZ_ROOT:-}/usr/lib/csv$(chez_pin_version)/ta6le"; }
 chez_pin_have() { [ -n "${ARBACE_CHEZ_ROOT+set}" ] || chez_pin_env; [ "$CHEZ" != "$chez_pin_absent" ]; }
 chez_pin_why() {
-  local v; v=$(chez --version 2>&1 | head -1) || v=
-  echo "the host's chez is ${v:-none}, not $(chez_pin_version); bin/repr-scheme chez take, after $chez_pin_how once in the main checkout"
+  local p v=; p=$(command -v chez 2>"$TMPDIR/chez-pin.err") && v=$(apk_pin_host_version "$p")
+  echo "Chez $(chez_pin_version)'s tree is not taken (the host's chez, its apk ${v:-none}, is the oracle tier's alone); bin/repr-scheme chez take, after $chez_pin_how once in the main checkout"
 }
 # chez_pin_id: :chez's identity (test/gate/steps.edn's :host-ids :chez; test/oracle-records/oracle.bash's chez case, which
 # bin/repr-scheme points here) of the chez chez_pin_env names: the version line, the executable's bytes through its links, the

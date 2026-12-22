@@ -12,8 +12,8 @@
 # names the tree.
 #
 #   python_pin_home       the tree's home: ARBACE_PYTHON_HOME, else the main checkout's .tmp/python-3.14.10
-#   python_pin_at EXE     status 0 when EXE's sys.version is tools/pydump/PYTHON_VERSION's
-#   python_pin_env        the oracle named, PATH unchanged (bin/gate: the host :python's identity alone, every other tool's
+#   python_pin_at EXE     status 0 when the apk that installed EXE is tools/pydump/PYTHON_VERSION's, from apk's database (EXE never run)
+#   python_pin_env [--oracle]  the oracle named, PATH unchanged (bin/gate: the host :python's identity alone, every other tool's
 #                         python3 untouched): ARBACE_PYTHON (what to run), ARBACE_PYTHON_BIN (the executable whose bytes are
 #                         the identity's) and ARBACE_PYTHON_ROOT (the tree; empty for a host python3 at the pin) when the
 #                         tree is taken, else the host's python3 when at the pin, else the missing name python-not-at-the-pin
@@ -33,7 +33,10 @@ python_pin_how="bin/repr-python oracle fetch"
 
 python_pin_home() { echo "${ARBACE_PYTHON_HOME:-$(crop_main)/.tmp/python-3.14.10}"; }
 python_pin_want() { sed -n 's/^sys\.version //p' "$root/tools/pydump/PYTHON_VERSION"; }
-python_pin_at() { [ "$("$1" -I -S -c 'import sys; print(sys.version)' 2>"$TMPDIR/python-pin.err")" = "$(python_pin_want)" ]; }
+# python_pin_at EXE: status 0 when the apk that installed EXE is tools/pydump/PYTHON_VERSION's (its release too: the build the records
+# name), read from apk's database and never run (queue 764; before it EXE printed its sys.version)
+python_pin_apk() { sed -n 's/^apk python3-//p' "$root/tools/pydump/PYTHON_VERSION"; }
+python_pin_at() { [ "$(apk_pin_host_version "$1")" = "$(python_pin_apk)" ]; }
 python_pin_taken() { local h; h=$(python_pin_home); apk_pin_fresh "$python_pin_file" "$h" && [ -x "$h/bin/python3" ]; }
 
 python_pin_env() {
@@ -44,7 +47,8 @@ python_pin_env() {
     return 0
   fi
   export ARBACE_PYTHON_ROOT=
-  p=$(type -P python3 2>"$TMPDIR/python-pin.err") || p=
+  p= # the host's python3: the oracle tier's alone (queue 764)
+  [ "${1:-}" = --oracle ] && { p=$(type -P python3 2>"$TMPDIR/python-pin.err") || p=; }
   case $p in "$h"/*) p= ;; esac # a wrapper left on PATH by a caller, its tree since gone
   if [ -n "$p" ] && python_pin_at "$p"; then export ARBACE_PYTHON=$p ARBACE_PYTHON_BIN=$p
   else export ARBACE_PYTHON=$python_pin_absent ARBACE_PYTHON_BIN=$python_pin_absent; fi
@@ -55,8 +59,8 @@ python_pin_env() {
 python_pin_have() { [ -n "${ARBACE_PYTHON:-}" ] || python_pin_env; [ "$ARBACE_PYTHON" != "$python_pin_absent" ]; }
 python_pin_why() {
   local p v
-  p=$(type -P python3 2>"$TMPDIR/python-pin.err") && v=$("$p" --version 2>&1 | head -1) || v="no python3"
-  echo "the host's is ${v:-a python3 that prints no version}, not tools/pydump/PYTHON_VERSION's build; bin/repr-python oracle take, after $python_pin_how once in the main checkout"
+  p=$(type -P python3 2>"$TMPDIR/python-pin.err") && v=$(apk_pin_host_version "$p")
+  echo "CPython's tree is not taken (the host's python3, its apk ${v:-none}, is the oracle tier's alone; tools/pydump/PYTHON_VERSION pins $(python_pin_apk)); bin/repr-python oracle take, after $python_pin_how once in the main checkout"
 }
 
 python_pin_path() {  # no python3 run: the tree's wrapper first on PATH when it is taken, else nothing (python_pin_have decides)

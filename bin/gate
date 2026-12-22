@@ -667,6 +667,20 @@ gate_scrub_env() {
 if [ -z "${GATE_CLEAN_INNER:-}" ] && [ -z "$pins" ] && { [ -z "$clean" ] || [ -n "$plan_only" ]; }; then
   gate_scrub_env
 fi
+# queue 764 (review 768c, M2 (b)): outside --oracle the toolchains are the pinned trees' alone, whatever the mode (--pins and the
+# clean run's inner gate included, which skip the scrub above; CHEZ, CHIBI, LLVM_BIN and LLI are in none of its families): a
+# caller's choice of a toolchain is dropped, so that the pin libraries below name the trees, or none, and no step or pins verb runs
+# the caller's (CHEZ=chez bin/gate --pins ran the host's chez). With --oracle a caller's is kept, as the oracle tier's children rely on
+gate_pin_vars="CHEZ CHIBI ARBACE_CHEZ_ROOT ARBACE_CHIBI_ROOT ARBACE_CHIBI_BIN REPR_LLVM_BIN REPR_LLVM_AS REPR_LLVM_OPT LLVM_BIN LLI
+  LLVM_TBLGEN LLVM_SPLIT_FILE REPR_ASM_MC REPR_ASM_TBLGEN ARBACE_CLANG ARBACE_CLANGXX ARBACE_LLD ARBACE_LLVM_ROOT ARBACE_RUSTC ARBACE_GHC
+  ARBACE_GCC ARBACE_GXX ARBACE_GCC_BIN ARBACE_GXX_BIN ARBACE_GCC_ROOT ARBACE_OCAMLC ARBACE_OCAMLOPT ARBACE_OCAMLC_BIN ARBACE_OCAMLOPT_BIN
+  ARBACE_OCAML_LIB OCAMLLIB ARBACE_PYTHON ARBACE_PYTHON_BIN ARBACE_PYTHON_ROOT ARBACE_RISCV_GCC ARBACE_RISCV_GCC_ROOT"
+if [ -z "$oracle" ]; then
+  gate_pin_dropped=
+  for v in $gate_pin_vars; do [ -n "${!v+x}" ] && { unset "$v"; gate_pin_dropped="$gate_pin_dropped $v"; }; done
+  [ -z "$gate_pin_dropped" ] || [ -n "${GATE_CLEAN_INNER:-}" ] \
+    || echo "gate: outside --oracle the toolchains are the pinned trees' alone: the environment's$gate_pin_dropped dropped (queue 764)" >&2
+fi
 . "$root/bin/lib/gate-run.bash"
 . "$root/bin/lib/gate-cache.bash" # arbace_main_checkout, arbace_gate_exes
 . "$root/bin/lib/tools.bash"
@@ -677,20 +691,22 @@ fi
 # tools/schemedump/chez-apks.sha256's trees, else the host's when at the pin, else names no command has: the hosts absent), named
 # for the hosts :python's and :chez's recipes (ARBACE_PYTHON, ARBACE_PYTHON_BIN, ARBACE_PYTHON_ROOT; CHEZ, ARBACE_CHEZ_ROOT) and
 # the steps; PATH unchanged (every other tool's python3 stays the system's; the crop's scripts put the tree's first themselves)
-. "$root/bin/lib/repr-python/python-pin.bash"; python_pin_env
-. "$root/bin/lib/repr-scheme/chez-pin.bash"; chez_pin_env
+# queue 764 (CLAUDE.md: host toolchains run only in the oracle tier, at their pins): "the host's when at the pin" here and below is
+# --oracle's alone, the host's tool judged by its apk (bin/lib/crops/apk-pin.bash's apk_pin_host_at), never run; else the trees alone
+. "$root/bin/lib/repr-python/python-pin.bash"; python_pin_env ${oracle:+--oracle}
+. "$root/bin/lib/repr-scheme/chez-pin.bash"; chez_pin_env ${oracle:+--oracle}
 # the user, 2026-12-10: Chibi-Scheme 0.12 at its pin too (tools/schemedump/chibi-apks.sha256's tree's wrapper, else the host's when at the pin, else a
 # name no command has: the host :chibi absent), CHIBI and ARBACE_CHIBI_BIN (the real executable the identity hashes) for the host :chibi's recipe
-. "$root/bin/lib/repr-scheme/chibi-pin.bash"; chibi_pin_env
+. "$root/bin/lib/repr-scheme/chibi-pin.bash"; chibi_pin_env ${oracle:+--oracle}
 # and OCaml 5.5.0 (tools/ocdump/ocaml-apks.sha256's tree, else the host's when both of its compilers are at tools/ocdump/OCAML_VERSION,
 # else a name no command has: the host absent), named for the host :ocaml's recipe (ARBACE_OCAMLC, ARBACE_OCAMLOPT, their _BIN
 # executables, ARBACE_OCAML_LIB) and the steps; PATH unchanged (the crop's scripts put the tree's wrappers first themselves)
-. "$root/bin/lib/repr-ocaml/ocaml-pin.bash"; ocaml_pin_env
+. "$root/bin/lib/repr-ocaml/ocaml-pin.bash"; ocaml_pin_env ${oracle:+--oracle}
 
 # the user, 2026-12-10: LLVM, Clang and lld 23.1.5 at their pin (tools/llvm/llvm-apks.sha256's tree, else the host's when at the pin, else names no
 # command has: the hosts absent), named for the hosts :llvm's, :cxx's and :llvm-mc's recipes (REPR_LLVM_BIN, ARBACE_CLANGXX, ARBACE_LLD,
 # REPR_ASM_MC, REPR_ASM_TBLGEN, ARBACE_LLVM_ROOT); PATH unchanged (the crops' scripts put the tree's clang and ld.lld first themselves)
-. "$root/bin/lib/repr-llvm/llvm-pin.bash"; llvm_pin_env
+. "$root/bin/lib/repr-llvm/llvm-pin.bash"; llvm_pin_env ${oracle:+--oracle}
 # the user's ruling of 2026-12-10: GCC 15.2.0 at its pin (tools/gcc/gcc-apks.sha256's tree, else with --oracle alone the host's when gcc and g++ are
 # at the pin, by their apk, never run: queue 759; else
 # names no command has: the hosts absent), named for the hosts :gcc's (gate_gcc_id) and :cxx's recipes (ARBACE_GCC, ARBACE_GXX, their _BIN drivers,
@@ -751,15 +767,26 @@ gate_host_id() {  # gate_host_id RECIPE: a host's identity from its recipe (OP<T
       esac
     done 3< "$f"; } | sha256sum | cut -c1-64
 }
+# queue 764 (review 768c, M2 (a)): a toolchain host's identity runs its toolchain (its recipe's version, lines and prog items,
+# gate_gcc_id's gcc): outside --oracle a host every step (or part) naming which is :oracle names no planned step, so its
+# identity is none there, its recipe not run. gate_oracle_only_hosts TABLE: those hosts' names, none with --oracle
+gate_oracle_only_hosts() {
+  [ -z "${oracle:-}" ] || return 0
+  arbace_tool -p "$root/test" -e "(require 'gate.crops 'gate.plan) (let [ss (gate.plan/expand-parts (:steps (gate.crops/read-table \"$1\")))
+    need (set (for [s ss :when (not= :oracle (:phase s)) h (:hosts s)] h))] (doseq [h (distinct (for [s ss h (:hosts s)] h)) :when (not (need h))] (println (name h))))"
+}
 gate_host_ids() {  # gate_host_ids DIR: DIR/hosts.edn gains the :host-ids hosts a step names that plan_inputs does not write
-  local d=$1 f h add=
+  local d=$1 f h add= skip
   rm -rf "${d:?}/host-recipes"; mkdir -p "$d/host-recipes"
   arbace_tool -p "$root/test" -m gate.crops host-recipes "${GATE_STEPS:-$root/test/gate/steps.edn}" "$d/hosts.edn" \
     > "$d/host-recipes.tsv" 2> "$d/host-recipes.err" || { echo "gate: the hosts' recipes (test/gate/crops.ae):" >&2; cat "$d/host-recipes.err" >&2; return 1; }
   [ -s "$d/host-recipes.tsv" ] || return 0
+  [ -n "${gate_oracle_only+set}" ] && skip=$gate_oracle_only || skip=$(gate_oracle_only_hosts "${GATE_STEPS:-$root/test/gate/steps.edn}") || { echo "gate: the oracle tier's hosts (test/gate/plan.ae's expand-parts)" >&2; return 1; }
   awk -F'\t' -v o="$d/host-recipes" '{ f = o "/" $1 ".tsv"; sub(/^[^\t]*\t/, ""); print > f }' "$d/host-recipes.tsv"
   for f in "$d"/host-recipes/*.tsv; do
-    h=$(basename "$f" .tsv); add="$add :$h \"$(gate_host_id "$f")\""$'\n'
+    h=$(basename "$f" .tsv)
+    if [[ $'\n'$skip$'\n' == *$'\n'$h$'\n'* ]]; then add="$add :$h \"none\""$'\n'; continue; fi
+    add="$add :$h \"$(gate_host_id "$f")\""$'\n'
   done
   # the map's closing brace, the file's last character, after the new hosts
   { sed '$ s/}$//' "$d/hosts.edn"; printf '%s}\n' "$add"; } > "$d/hosts.edn.new" && mv "$d/hosts.edn.new" "$d/hosts.edn"
@@ -767,7 +794,16 @@ gate_host_ids() {  # gate_host_ids DIR: DIR/hosts.edn gains the :host-ids hosts 
 # --- gt9-hosts end
 # plan_inputs (bin/lib/gate-run.bash) followed by the table's hosts, for every plan (run_plan, the audit's, the clean run's)
 eval "gate_plan_inputs_base() $(declare -f plan_inputs | tail -n +2)"
-plan_inputs() { gate_plan_inputs_base "$@" && gate_host_ids "$1"; }
+# queue 764 (M2 (a)): :gcc's identity (gate_gcc_id, gate-run.bash's plan_inputs: gcc --version, -print-prog-name) none outside
+# --oracle when every :gcc step is :oracle; the runner's own function unchanged (it is in every key), wrapped here
+eval "gate_gcc_id_run() $(declare -f gate_gcc_id | tail -n +2)"
+gate_gcc_id() {
+  if [[ $'\n'${gate_oracle_only:-}$'\n' == *$'\n'gcc$'\n'* ]]; then echo none; else gate_gcc_id_run; fi
+}
+plan_inputs() {
+  gate_oracle_only=$(gate_oracle_only_hosts "${GATE_STEPS:-$root/test/gate/steps.edn}") || { echo "gate: the oracle tier's hosts (test/gate/plan.ae's expand-parts)" >&2; return 1; }
+  gate_plan_inputs_base "$@" && gate_host_ids "$1"
+}
 # GTS216 (a): the :full chains run beside the serial run (test/gate/crops.ae's concurrent): none in the clean run (serial, §7),
 # with GATE_FULL_PARALLEL (every chain at once already) or GATE_CROPS_CONCURRENT=0
 gate_crop_chains() {
@@ -843,7 +879,10 @@ clean_pins() {
   # it the JDK is reported when it is there, and none is no failure (no step of the clean run runs a JDK)
   jv=none jrel=none
   . "$root/bin/lib/java26.bash"
-  if arbace_use_java26 2>"$TMPDIR/pins-jdk.err" && c=$(command -v javac); then
+  # queue 764: without --oracle no JDK runs at all (neither java -version, arbace_use_java26's choice, nor javac -version): the
+  # system JDK is the oracle tier's alone, reported as such (:system-jdk {:version "oracle"})
+  if [ -z "$oracle" ]; then jv=oracle; echo "pins: the system JDK (the reference javac, the frozen jar's JVM): the oracle tier's alone, none run here (bin/gate --oracle --pins)"
+  elif arbace_use_java26 2>"$TMPDIR/pins-jdk.err" && c=$(command -v javac); then
     jv=$(javac -version 2>&1 | head -1); c=$(readlink -f "$c")
     [ -f "${c%/bin/javac}/release" ] && jrel=$(sha256sum < "${c%/bin/javac}/release" | cut -c1-64)
     echo "pins: the system JDK (the reference javac, the oracle tier's): $jv, ${c%/bin/javac}, its release file $(echo "$jrel" | cut -c1-16)"
@@ -917,7 +956,9 @@ clean_pins() {
   # ORS1 (a), ORS9 (a): no gate step reads gcc or its headers (the packs above); a host without gcc is no failure here, the
   # oracle tier's c-records-verify checks test/c/host/ against gcc where it is
   # (the user's ruling of 2026-12-10: the gcc at its pin, ARBACE_GCC, gcc_pin_env's; a gcc of another version is none here)
-  if ! command -v "${ARBACE_GCC:-gcc}" > "$TMPDIR/pins-gcc.out" 2>&1; then ch=absent; echo "pins: no gcc 15.2.0 here: test/c/host/'s answers are checked by the oracle tier (bin/gate --oracle's c-records-verify)"
+  # queue 764: without --oracle no gcc runs (bin/repr-c host check runs it): test/c/host/'s answers are the oracle tier's (:host-check :oracle)
+  if [ -z "$oracle" ]; then ch=:oracle; echo "pins: test/c/host/'s answers (the gcc at its pin): the oracle tier's alone, no gcc run here (bin/gate --oracle --pins, its c-records-verify)"
+  elif ! command -v "${ARBACE_GCC:-gcc}" > "$TMPDIR/pins-gcc.out" 2>&1; then ch=absent; echo "pins: no gcc 15.2.0 here: test/c/host/'s answers are checked by the oracle tier (bin/gate --oracle's c-records-verify)"
   elif ct=$("$root/bin/repr-c" host check 2>&1); then ch=true; echo "pins: the gcc at its pin ($("${ARBACE_GCC:-gcc}" --version 2>"$TMPDIR/pins.err" | head -1)): test/c/host/'s answers ($(ls "$root/test/c/host/predefined" | wc -l) standards, $(wc -l < "$root/test/c/host/headers.sha256") headers)"
   else echo "pins: FAILED: the host's gcc against test/c/host/ (bin/repr-c host check):"; printf '%s\n' "$ct" | grep -v ': OK$' | head -5 | sed 's/^/   /'; st=1; fi
   # GTS211 (a): the gated new crops' pins verbs, each run in the checkout; recorded as :crops (absent while no new crop is gated)
@@ -925,7 +966,8 @@ clean_pins() {
   esc() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
   gate_crop_pins_list "${GATE_STEPS:-$root/test/gate/steps.edn}" > "$pt/pins-crops.tsv"
   while IFS=$'\t' read -r crop what cmd; do
-    if (cd "$root" && bash -c "$cmd") > "$TMPDIR/pins-crop.$crop.log" 2>&1; then cok=true; echo "pins: $crop: $what ($cmd)"
+    # queue 764: GATE_ORACLE=1 with --oracle, else empty: a command runs its host toolchains' probes with it alone (C++'s)
+    if (cd "$root" && GATE_ORACLE=${oracle:+1} bash -c "$cmd") > "$TMPDIR/pins-crop.$crop.log" 2>&1; then cok=true; echo "pins: $crop: $what ($cmd)"
     else cok=false; st=1; echo "pins: FAILED: $crop: $what ($cmd; $TMPDIR/pins-crop.$crop.log):"; tail -5 "$TMPDIR/pins-crop.$crop.log" | sed 's/^/   /'; fi
     crops_edn="$crops_edn {:crop :$crop :what \"$(esc "$what")\" :cmd \"$(esc "$cmd")\" :ok $cok}"
   done < "$pt/pins-crops.tsv"

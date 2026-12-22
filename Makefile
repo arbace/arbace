@@ -552,7 +552,7 @@ repr-cpp-host-record: ## record g++ 15.2's and clang 23.1.5's answers under test
 	bin/repr-cpp host record
 repr-cpp-host-check: ## the host's compilers still give test/cpp/host/'s answers and libstdc++'s headers their digests (bin/repr-cpp host check)
 	bin/repr-cpp host check
-repr-cpp-pins-check: ## test/cpp/corpora.edn's pins against the tarballs and compilers on the host (bin/repr-cpp pins check)
+repr-cpp-pins-check: ## test/cpp/corpora.edn's pins against the tarballs on the host, the compilers' with --oracle alone (bin/repr-cpp pins check)
 	bin/repr-cpp pins check
 repr-cpp-target-gen: ## Arbace's own C++ target: cpp/target/host/'s predefined macros, option deltas and __has_ answers made from c/target/abi.edn, cpp/target/dialect.edn and clang's half cpp/target/clang.edn (bin/repr-cpp target gen)
 	bin/repr-cpp target gen
@@ -1367,8 +1367,8 @@ repr-ocaml-opam: ## O7: the opam set (fetched at pinned versions): read, round t
 	bin/repr-ocaml dumps opam-sexplib0 opam-fmt opam-astring opam-uutf opam-re opam-yojson opam-containers opam-pprint opam-cmdliner opam-base64
 repr-python-fetch: ## PY1: CPython 3.14.10's tarball and the site-packages apks fetched once into .tmp/repr-python/, checked by their pins, extracted (bin/repr-python pins --fetch)
 	bin/repr-python pins --fetch
-repr-python-pins: ## PY1: the oracle (python3 3.14.10's apk), the tarball, the apks and every corpus's measures of test/python/corpora.edn hold (bin/repr-python pins --check)
-	bin/repr-python pins --check
+repr-python-pins: ## PY1: the oracle (CPython 3.14.10 at its pin), the tarball, the apks and every corpus's measures of test/python/corpora.edn hold (bin/repr-python pins --check --oracle; without --oracle the files alone)
+	bin/repr-python pins --check --oracle
 repr-python-count: ## PY1: every Python corpus's files, lines, digest, test methods and rejected files as measured now (bin/repr-python pins --count)
 	bin/repr-python pins --count
 repr-python-spec-check: ## PY1: doc/python/SPEC.md's checklist against Parser/Python.asdl and the oracle's ast, its examples, its forms blocks read (bin/repr-python spec-check)
