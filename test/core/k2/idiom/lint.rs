@@ -108,6 +108,18 @@ fn ui_direct(mut v: V) -> V {
 fn ui_raw(v: *mut V) {
     unsafe { (*v).b[1] = 7 }
 }
+fn raw_u_index(mut v: V) -> *mut i32 {
+    unsafe { &raw mut v.b[1] }
+}
+fn raw_u_var_index(mut v: V, i: usize) -> *mut i32 {
+    unsafe { &raw mut v.b[i] }
+}
+fn raw_u_field(mut v: V) -> *mut i32 {
+    unsafe { &raw mut v.s.f }
+}
+fn raw_u_nested_index(mut v: V, i: usize) -> *mut i32 {
+    unsafe { &raw mut v.s.p[i] }
+}
 fn sc_pos(x: i32) -> i32 {
     x as i32
 }
