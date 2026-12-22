@@ -15954,6 +15954,15 @@ row so far differs); matching by file, line and name, and a group's specs by nam
   goi's, the rest the evaluator's, the output goi's. The mutant (the own type parameter taken unchecked) fails it: Shadow
   and Count on the evaluator.
 
+- **The review's F2: two blank variables of one line** (the follow-up, 2026-12-22). `var _, _ = note("a"), note("b")`
+  (and a group's two `_` specs written on one line) gave both of goi's trees the first entry of name `_` at that line:
+  goi `[a b c d] 3 4`, the evaluator `[a a c d] 3 4`. goi's tree of a package variable carries no column (pkg-obj's `:pos`
+  is the resolve mode's only), and the order of goi's trees is the initialization order, not the declaration's, so
+  neither tells two entries of one name and line apart: such a variable is now `ambiguous`, its initializer goi's, logged.
+  Fixture: go_refuse_sample's two lines (its refused.txt gains `var LINE CLASS` entries: `var 40 ambiguous`, `var 42
+  ambiguous`; go_sample_run checks the initializers goi keeps too, a region no tree took, `-`, aside); the mutant (the
+  first entry taken) fails it.
+
 ## 29. CR11: JavaScript's round trip (slice 1, J-S1, queue 782)
 
 JavaScript is CR11's sixth crop (doc/core/JS-BRIEF.md; CR11-J1 to CR11-J12 ruled (a) by the user, 2026-12-18). Its first slice

@@ -28,7 +28,23 @@ func Fails[error any](x error) string {
 	return fmt.Sprint(x, " ", e)
 }
 
+var order []string
+
+func note(s string) int {
+	order = append(order, s)
+	return len(order)
+}
+
+// Two blank variables of one spec on one line, and two blank specs of a group on one line: name and line do not tell
+// their values apart (goi's trees say no column), goi's.
+var _, _ = note("a"), note("b")
+
+var (_ = note("c"); _ = note("d"))
+
+var x, y = note("e"), note("f")
+
 func main() {
+	fmt.Println(order, x, y)
 	fmt.Println(Shadow(int64(7)))
 	fmt.Println(Shadow(int8(7)))
 	fmt.Println(Count([]int8{1, 2}))
