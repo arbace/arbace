@@ -166,7 +166,8 @@
    :strings (HashMap.)        ; [elt-size hex] -> idx
    :inits (ArrayList.)
    :defs (HashMap.)           ; fn key -> true once defined
-   :aliases (ArrayList.)      ; (fnalias ID TARGET), (alias IDX TARGET OFF)
+   :aliases (ArrayList.)      ; (alias IDX TARGET OFF)
+   :fn-alias (HashMap.)       ; key -> [key name]: the function an alias the link takes names (item 281, fn-target)
    :undefined (ArrayList.)    ; (at IDX 0): the objects no unit defines
    :entries (HashMap.)        ; [unit name] -> a file-scope entry (alias targets)
    :anon (atom 0)             ; anon-static's count outside an item
@@ -209,8 +210,20 @@
     (item-ref! [:b nm] [:b nm])
     (when *direct-refs* (.add ^ArrayList *direct-refs* [:b nm]))))
 
+(defn- fn-target
+  "Item 281: the function the link gives the key and name: a function alias's target, through a chain of aliases, as gcc's
+  and LLVM's alias names its target's symbol (`int dbl (int) __attribute__((alias (\"twice\")))`: one function, one id,
+  so `&dbl == &twice`), else the key and name themselves. [key name]."
+  [key nm]
+  (let [^HashMap al (:fn-alias *p*)]
+    (loop [k key n nm i 0]
+      (if-let [[k2 n2] (when (and al (< i 64)) (.get al k))]
+        (recur k2 n2 (inc i))
+        [k n]))))
+
 (defn fn-id
-  "The function of the key (a name, or [unit name] for a static one): its id, declared when new."
+  "The function of the key (a name, or [unit name] for a static one): its id, declared when new. At the link, an alias's key is
+  its target's function (fn-target)."
   [key ^String nm]
   (if (:frag *p*)
     (let [^HashMap ks (:fkeys *p*) ^ArrayList fs (:fns *p*)
@@ -218,8 +231,9 @@
       (item-ref! [:f l] [:f l])
       (when *fn-refs* (swap! *fn-refs* update *owner* (fnil conj #{}) l))
       (symbol (str "?f" l)))
-  (let [^HashMap fs (:fns *p*)]
-    (when *direct-refs* (.add ^ArrayList *direct-refs* [:f key]))
+  (let [^HashMap fs (:fns *p*)
+        _ (when *direct-refs* (.add ^ArrayList *direct-refs* [:f key]))
+        [key nm] (fn-target key nm)]
     (or (.get fs key)
         (let [id (.size ^ArrayList (:fn-names *p*))]
           (.add ^ArrayList (:fn-names *p*) nm)
@@ -5012,6 +5026,15 @@
           kept (when (seq prune) (reached frags prune roots rk))
           keep? (fn [i c] (or (nil? kept) (not (contains? prune i)) (.contains ^java.util.HashSet kept (rk i (:k c)))))
           cdtors (vec (for [i (range (count frags)) [k n x top] (:cdtors (frags i))] [(rk i k) n x (when top (rk i top))]))]
+      ;; the functions: static ones always, an external one's strong definition over a weak one (chosen before anything takes an
+      ;; id: item 281's aliases)
+      (doseq [i (range (count frags)) [j c] (map-indexed vector (:fcands (frags i))) :when (keep? i c)]
+        (let [k (rk i (:k c)) old (.get chosen k)]
+          (when (or (nil? old) (and (:weak old) (not (:weak c))))
+            (.put chosen k (assoc c :u i :j j)))))
+      ;; item 281: a function alias the link takes is its target's function, the alias's key the target's (fn-target)
+      (doseq [[k c] chosen :when (and (:alias c) (:fn c))]
+        (.put ^HashMap (:fn-alias *p*) k (if-let [te (:te c)] [(rk (:u c) (:k te)) (:name te)] [(:alias c) (:alias c)])))
       ;; the objects: each external one's defining declaration, allocated first, then their initializers
       (doseq [i (range (count frags)) [j c] (map-indexed vector (:objs (frags i))) :when (keep? i c)]
         (let [k (rk i (:k c)) old (.get defs k) has-init (:init c)]
@@ -5028,18 +5051,13 @@
           (let [text (replay (:u c) (:item c))]
             (when *link-trace* (.add tr-inits [(.size inits) (:u c) :o (:j c)]))
             (.add inits text))))
-      ;; the functions: static ones always, an external one's strong definition over a weak one
-      (doseq [i (range (count frags)) [j c] (map-indexed vector (:fcands (frags i))) :when (keep? i c)]
-        (let [k (rk i (:k c)) old (.get chosen k)]
-          (when (or (nil? old) (and (:weak old) (not (:weak c))))
-            (.put chosen k (assoc c :u i :j j)))))
       (doseq [[k c] chosen]
         (let [i (:u c)]
           (if (:alias c)
             (if (:fn c)
-              (let [a (fn-id (rk i (:k (:e c))) (:name (:e c)))
-                    b (if-let [te (:te c)] (fn-id (rk i (:k te)) (:name te)) (fn-id (:alias c) (:alias c)))]
-                (.add aliases (list 'fnalias a b)))
+              ;; item 281: no function of its own (no fnalias); its target's id taken here, where the alias took both before,
+              ;; so that a target no unit defines stays in the text, undefined (arbace.c.runtime's check-unresolved)
+              (fn-id (rk i (:k (:e c))) (:name (:e c)))
               ;; a weak alias of an object another unit defines is not taken
               (when (and (:te c) (not (.containsKey defs k)))
                 (let [ob (fn [{:keys [k size align err]}] (undefined-obj (rk i k) size align err))
@@ -5072,7 +5090,7 @@
                                [[:f (if-let [te (:te c)] (rk (:u c) (:k te)) (:alias c))]]
                                (item-refs frags rk (:u c) (:item c)))}))
        #(.containsKey chosen %))
-      (let [main (.get ^HashMap (:fns *p*) "main")]
+      (let [main (.get ^HashMap (:fns *p*) (first (fn-target "main" "main")))]
         (when-not main (refuse :no-main "no main"))
         (emit! (if libc-start
                  (list 'start (fn-id "__libc_start_main" "__libc_start_main") main)
@@ -5104,6 +5122,7 @@
   (binding [*p* (new-prog)]
     (let [units (vec (map-indexed (fn [i u] (assoc u :idx i :forms (unit-forms (:rd u)))) units))
           defs (HashMap.)
+          chosen (HashMap.)                  ; the functions the link takes, by key
           dcands (ArrayList.)                ; unimplemented-builtin's candidates
           decls (fn [u] (for [f (:forms u) :when (seq? f)
                               d (if (= 'c/group (first f)) (drop 2 f) [f])
@@ -5120,6 +5139,36 @@
             (when (map? e)
               (let [k [(:idx u) (:name e)] old (.get ^HashMap (:entries *p*) k)]
                 (when (or (nil? old) (= 'c/defn (first d))) (.put ^HashMap (:entries *p*) k e)))))))
+      ;; the functions: static ones always, an external one's strong definition over a weak one (chosen before anything takes an
+      ;; id: item 281's aliases)
+      (doseq [u units
+              f (:forms u)
+              :when (seq? f)
+              d (if (= 'c/group (first f)) (drop 2 f) [f])
+              :when (and (seq? d) ('#{c/defn c/var c/declare} (first d)))]
+        (binding [*u* u]
+          (let [e (ex-res (second d))
+                m (chk/decl-meta d)
+                [weak alias] (decl-attrs m)]
+            (when (and e (or (= 'c/defn (first d)) alias))
+              (let [k (global-key e)
+                    old (.get chosen k)
+                    cand {:u u :f d :weak weak :alias alias :e e}]
+                (when (or (nil? old) (and (:weak old) (not weak)))
+                  (.put chosen k cand)))))))
+      ;; queue 522c: the functions of each unit's file-scope asm, after its C ones (unit-fragment's order)
+      (doseq [u units]
+        (binding [*u* u *cfg* (assoc *cfg* :unsigned-char (:unsigned-char u) :no-builtin (:no-builtin u))]
+          (doseq [af (file-asm-funcs (:forms u))]
+            (let [e (let [x (.get ^HashMap (:entries *p*) [(:idx u) (:name af)])] (when (= :fn (:kind x)) x))
+                  k (if e (global-key e) (:name af))
+                  old (.get chosen k)]
+              (when (or (nil? old) (and (:weak old) (not (:weak af))))
+                (.put chosen k {:u u :asm af :weak (:weak af) :e e}))))))
+      ;; item 281: a function alias the link takes is its target's function, the alias's key the target's (fn-target)
+      (doseq [[k {:keys [u alias e]}] chosen :when (and alias (= :fn (:kind e)))]
+        (binding [*u* u]
+          (.put ^HashMap (:fn-alias *p*) k (if-let [te (ex-res-name u alias)] [(global-key te) (:name te)] [alias alias]))))
       (let [cdtors (vec (mapcat (fn [u] (binding [*u* u *cfg* (assoc *cfg* :unsigned-char (:unsigned-char u) :no-builtin (:no-builtin u))]
                                          (unit-cdtors u (nth inl (:idx u)) (decls u))))
                                 units))]
@@ -5156,31 +5205,7 @@
                 (.add dcands {:k k :obj true :refs (vec rs)})
                 (.add ^ArrayList (:inits *p*) (init-cmd fs stores)))))))
 ;; the functions: static ones always, an external one's strong definition over a weak one
-      (let [chosen (HashMap.)]
-        (doseq [u units
-                f (:forms u)
-                :when (seq? f)
-                d (if (= 'c/group (first f)) (drop 2 f) [f])
-                :when (and (seq? d) ('#{c/defn c/var c/declare} (first d)))]
-          (binding [*u* u]
-            (let [e (ex-res (second d))
-                  m (chk/decl-meta d)
-                  [weak alias] (decl-attrs m)]
-              (when (and e (or (= 'c/defn (first d)) alias))
-                (let [k (global-key e)
-                      old (.get chosen k)
-                      cand {:u u :f d :weak weak :alias alias :e e}]
-                  (when (or (nil? old) (and (:weak old) (not weak)))
-                    (.put chosen k cand)))))))
-        ;; queue 522c: the functions of each unit's file-scope asm, after its C ones (unit-fragment's order)
-        (doseq [u units]
-          (binding [*u* u *cfg* (assoc *cfg* :unsigned-char (:unsigned-char u) :no-builtin (:no-builtin u))]
-            (doseq [af (file-asm-funcs (:forms u))]
-              (let [e (let [x (.get ^HashMap (:entries *p*) [(:idx u) (:name af)])] (when (= :fn (:kind x)) x))
-                    k (if e (global-key e) (:name af))
-                    old (.get chosen k)]
-                (when (or (nil? old) (and (:weak old) (not (:weak af))))
-                  (.put chosen k {:u u :asm af :weak (:weak af) :e e}))))))
+      (do
         (doseq [[k {:keys [u f alias e asm]}] chosen]
           (binding [*u* u *cfg* (assoc *cfg* :unsigned-char (:unsigned-char u) :no-builtin (:no-builtin u))]
             (if asm
@@ -5189,7 +5214,8 @@
               (let [te (ex-res-name u alias)]
                 (.add dcands {:k k :refs [[:f (if te (global-key te) alias)]]})
                 (if (= :fn (:kind e))
-                  (.add ^ArrayList (:aliases *p*) (list 'fnalias (fn-ref e) (if te (fn-ref te) (fn-id alias alias))))
+                  ;; item 281: no function of its own (no fnalias); its target's id taken here (link-text's the same)
+                  (fn-ref e)
                   ;; a weak alias of an object another unit defines is not taken
                   (when (and te (not (and (.containsKey defs k) (not (:alias (.get defs k))))))
                     (.add ^ArrayList (:aliases *p*) (list 'alias (global-obj-idx e) (global-obj-idx te) 0)))))
@@ -5204,7 +5230,7 @@
       (doseq [a (:undefined *p*)] (emit! a))
       (doseq [a (:aliases *p*)] (emit! a))
       (doseq [i (:inits *p*)] (emit! i))
-      (let [main (.get ^HashMap (:fns *p*) "main")]
+      (let [main (.get ^HashMap (:fns *p*) (first (fn-target "main" "main")))]
         (when-not main (refuse :no-main "no main"))
         (emit! (if libc-start
                  (list 'start (fn-id "__libc_start_main" "__libc_start_main") main)

@@ -282,6 +282,15 @@ command with each row's `-std`):
   so the row is a guard. frexp-family.c, the VM's probe (c282, gcc's answer owed): the frexp, ldexp and modf builtins of
   double, float and long double, on constants (gcc folds them) and on volatile operands (the library's calls): a subnormal's
   exponent, a signed zero, an overflow to infinity, modf of an infinity.
+- alias-867.c, data/867's alias.c byte for byte (gcc 15.2's and clang 23's answers data/885b, main 2026-12-22 00:07 UTC),
+  item 281: a function `alias ("twice")` is twice, one function, one id and one address at C's link (`fn-target`, both
+  links), so `&dbl == &twice` is 1 (ci 0 at 4932d3980, the alias a function of its own, `fnalias`). The VM's probes (c282,
+  gcc's answers owed): a weak alias (0 at 4932d3980), one declared before its target (0), a static target and a static alias
+  (0, 0), an alias of an alias (cirun faulted at 4932d3980, "undefined function dbl2": fnalias's order), the alias's address
+  in a static initializer and a table (0 0; the link's ids are taken after the functions are chosen), `main` an alias of the
+  program's entry and an object's alias (`alias IDX TARGET 0`), both guards, and an alias of a function the unit does not
+  define, which gcc's front end refuses ("aliased to undefined symbol") and C's link refuses by the target's name (both
+  names at 4932d3980).
 
 `answers.tsv`: each program, its `-std` (and its other options), gcc's answer, clang's, ci's, and a note: `status N` (the exit
 status), `"OUT" status N` (the standard output too, a string as the reader reads it, its last newline dropped: the main

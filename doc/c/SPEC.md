@@ -324,6 +324,17 @@ the fresh object made it so (two temporaries never share a static), and both lin
 `build-program-direct`) name each static alike, so `CI_LINK_CHECK` compares their texts as they are.
 `c.judge-test/anon-statics-reproducible` (test/c/judge/reproducible/).
 
+**A function alias is its target** (item 281; gcc 15.2's and clang 23's answer to queue 867's alias.c). A function that an
+`alias ("f")` attribute declares and the link takes (a weak one no strong definition overrides) is f: one function, one id
+and one address, so `&alias == &f`, as gcc's and LLVM's alias names its target's symbol. Both links (`link-text` and
+`build-program-direct`) choose the functions before anything takes an id, then resolve an alias's key to its target's,
+through a chain of aliases (`fn-target`), wherever an id is taken: a call, an address in code or in a static initializer,
+the constructors' arrays, `main`. The alias has no function of its own and the text no `fnalias` (before, it had its own id,
+so `&dbl == &twice` was 0, and an alias of an alias faulted when its fnalias came first); a target no unit defines keeps its
+`(fn ID NAME)` line, undefined, and C's link refuses it by its name alone (gcc's front end refuses the program, "aliased to
+undefined symbol"). An object's alias was its target's address already (`alias IDX TARGET 0`). Rows in
+test/c/judge/884-run/ (`alias-*`).
+
 ## 5. Types
 
 ### 5.1 Type forms
