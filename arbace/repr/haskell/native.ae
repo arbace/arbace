@@ -803,10 +803,20 @@
     (when report (spit report (pr-str {:results results :counts counts})))
     counts))
 
+(defn- vm-error
+  "A module's read ended by a VirtualMachineError (after-tag 207): the line naming the module, the error's class and
+  its first frame; false, the module not read"
+  [f ^Throwable e]
+  (println (str "repr-haskell: native read: " f ": " (.getName (class e))
+                (when-let [m (.getMessage e)] (str ": " m))
+                (when-let [fr (some-> (.getStackTrace e) seq first)] (str " at " fr))))
+  false)
+
 (defn read-files
   "Reads modules natively into OUT/FILE.edn (the dump's form), each preprocessed natively; an .hsc
   module's hsc2hs output X.hs (the helper's), with its :hsc2hs record from HSPP/X.hs.hspp.edn. A
-  module that does not read is reported, its dump not written; returns the number read"
+  module that does not read is reported, its dump not written; returns the number read. A module
+  whose read overflows the stack is that module's failure alone (after-tag 207)"
   [out flags files & {:keys [hspp libdir full]}]
   (let [inst (drv/installation libdir)]
     (count
@@ -844,7 +854,12 @@
                    (catch Exception e
                      (println (str "repr-haskell: native read: " f ": " (ex-message e)
                                    (when-let [sp (:span (ex-data e))] (str " at " (pr-str (a/dump-span sp f))))))
-                     false))))))))
+                     false)
+                   ;; after-tag 207: an overflow (the evaluator's StackOverflowError) or an allocation the runtime refuses
+                   ;; (OutOfMemoryError: jrt throws it for an impossible size; Go's heap exhaustion is fatal and not
+                   ;; catchable) is this module's failure, by name; the job's other modules are read
+                   (catch StackOverflowError e (vm-error f e))
+                   (catch OutOfMemoryError e (vm-error f e)))))))))
 
 (defn -main [& args]
   (let [[verb & more] args

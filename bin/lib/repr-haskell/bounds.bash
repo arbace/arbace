@@ -103,6 +103,18 @@ if [ $rc != 0 ] && grep -q -F 'haskell: the PV values nest 1001 deep, past MAX-N
 else
   echo "FAIL the real tool on 1,000 lambdas (rc $rc): $(grep -v -E '^Reflection warning|recur arg|^Auto-boxing' <<< "$out" | tail -3)"; st=1
 fi
+# a job outlives one module's failure (after-tag 207): a head of 3,900 arrows, inside the bound (one level of parentheses; the
+# arrows a flat chain), first, then a plain module: the first refused by name, the second read and converted, rc 1. Before
+# 207 the head's message overflowed the stack (doc/one-liner) and the StackOverflowError ended the job
+{ echo 'module TArrows3900 where'; echo; echo "type (a$(rep ' -> a' 3900)) = b"; } > "$bw/TArrows3900.hs"
+{ echo 'module Plain where'; echo; echo 'x :: Int'; echo 'x = 1'; } > "$bw/Plain.hs"
+rc=0; out=$("$root/bin/repr-haskell" read --reader native -o "$bw/job" "$bw/TArrows3900.hs" "$bw/Plain.hs" 2>&1) || rc=$?
+if [ $rc != 0 ] && grep -q -F "repr-haskell: native read: $bw/TArrows3900.hs: " <<< "$out" && grep -q -x -F "read $bw/Plain.hs" <<< "$out" \
+  && grep -q -F 'repr-haskell read: 1 dumps, 1 converted, 0 misread, 0 failed' <<< "$out" && [ -f "$bw/job/forms/hs/Plain.ae" ]; then
+  echo "ok   the real tool: a job of two modules, the first's failure by name (a head of 3,900 arrows), the second read, rc $rc"
+else
+  echo "FAIL the real tool on the job of two modules (rc $rc): $(grep -v -E '^Reflection warning|recur arg|^Auto-boxing' <<< "$out" | cut -c1-300 | tail -3)"; st=1
+fi
 # the walks after the parse, each past the evaluator's depth (queue 859: one red zone removed fails here by name)
 arbace_tool -p "$root/test" -m haskell.walks-test 2>&1 | grep -v -E '^Reflection warning|recur arg|^Auto-boxing' || st=1
 # the bound of 1,000 through the real tool in mode :full (queue 859's review, F1 and F4)
@@ -112,5 +124,5 @@ w2 ConPats499 "f $(rep '(Just ' 499)a$(rep ')' 499) = a"
 w2hdk HdkForallChain999 '-- | a chain' "x :: $(rep 'forall a. a -> ' 999)a" 'x = x'
 w2hdk HdkArrows3993 '-- | arrows' 'x :: a -- ^ an argument' "$(rep $'  -> a -- ^ an argument\n' 3992)  -> a -- ^ an argument" 'x = x'
 full_and_back 1000
-if [ $st = 0 ]; then echo "repr-haskell bounds: the environment's 3 cases, the real tool's 2 and mode :full's 2, 0 failing"; else echo "repr-haskell bounds: FAIL"; fi
+if [ $st = 0 ]; then echo "repr-haskell bounds: the environment's 3 cases, the real tool's 3 and mode :full's 2, 0 failing"; else echo "repr-haskell bounds: FAIL"; fi
 [ $st = 0 ]
