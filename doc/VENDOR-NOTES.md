@@ -1201,6 +1201,25 @@ step 4 (2026-10-07); the others came with later work, as each says:
     up to 32 elements) and `cons`, `asTransient` and `pop` treat `EMPTY_NODE` as they treat the copy; no behaviour
     changes.
 
+37. **`requiring-resolve` waits for another thread's load of the var's namespace** (2026-12-16, `resolve-race-1216`;
+    upstream's CLJ-2735, open at the vendored revision). Upstream's `(or (resolve sym) (do (serialized-require ...)
+    (resolve sym)))` takes no lock for its first `resolve`, so while one thread loads a namespace another can find a
+    var interned and not yet bound: a compiled namespace's loader interns all its vars when its load starts (its
+    `__init`'s constants, `Compiler$AOT`; on the JVM likewise), and a source's `declare` does. core-fix-1216's
+    flat-compile met it on two workers ("Attempting to call unbound fn: #'arbace.c.cf2g/read-nodes", 3c31c879a's
+    workaround). `*loaded-libs*` cannot tell that a load has ended: the `ns` form adds the lib before the namespace's
+    definitions run. Now `load-one` marks the lib it loads (`loading-libs`: the loading thread and a latch released when
+    the load ends, in a `finally`), and `requiring-resolve`, when its first `resolve` finds a var whose namespace another
+    thread is loading, waits for that load (`await-load`) and resolves again; a var found otherwise is returned as
+    before, and the path through `serialized-require` is upstream's. It does not wait on the loading thread itself (a
+    load's own requiring-resolve, upstream's behaviour), nor while the caller holds the require lock (a load on another
+    thread is then not a serialized one, CLJ-1876's, and could itself wait for the lock). Alternatives: trusting the first
+    `resolve` only for a bound var (a bound fn that calls an unbound one of the same namespace still fails: the
+    reproduction's `early`); only for a lib in `*loaded-libs*` (the `ns` form adds it first); always taking the require
+    lock (every call waits for any load, unrelated namespaces' too, and a load that waits for a thread of its own which
+    requiring-resolves deadlocks); a namespace's vars visible to other threads only after its load (Namespace's tables
+    per thread, beyond a small change). The reproduction: `test/clojure/requiring-resolve-race.bash`.
+
 ## Dialect divergences
 
 Where Arbace behaves differently from upstream Clojure on purpose, beyond the renaming
