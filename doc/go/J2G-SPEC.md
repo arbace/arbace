@@ -2429,7 +2429,7 @@ right side (JLS 15.26: the array reference and index of `a[i] = f()` are evaluat
 `f()`).
 
 **As corrected (branch j2g-order-1222, 2026-12-22).** The two rules above decided from the nodes alone, and four orders of
-Java's were lost, in silence. The fixtures `test/j2g/fixtures/java/FxOrder*.java` hold the family (203 steps, each a string in
+Java's were lost, in silence. The fixtures `test/j2g/fixtures/java/FxOrder*.java` hold the family (212 steps, each a string in
 which every operand says its name, the answers java 26's); `bin/j2g-check order --controls` runs them, with each rule below
 taken back in a copy.
 
@@ -2456,9 +2456,21 @@ taken back in a copy.
   temporary, what is kept is the string, not the object.
 - **What a `finally` sees** when a `continue` leaves its `try`: §7.9.4.
 
-*Not j2g's*, found by the same fixtures and recorded in `test/j2g/order-known.edn`: the Java forms themselves put a `for` loop's update inside
-the `try` that a `continue` leaves, so before its `finally` (JLS 14.14.1.3), and evaluate a compound assignment's array after an
-index that reassigns it (JLS 15.26.2): `arbace.repr.java.convert`'s, at every level alike.
+- **A null array's index** that can throw where it stands (an element, a division: `throws-in-place?`; gc makes the calls
+  first in any case) goes to a temporary, since the array's load would fail before it (JLS 15.10.4: `index-first?`).
+- **A temporary is not copied** into another (`own-temporary?`): what `hoist` made for an operand is the operand's temporary.
+- A class's initialization is benign (§6.2) only when that of the superinterfaces initialized with it, those that declare a default
+  method, is too (`m/superinterfaces-benign?`): neither a `new` nor a static method leaves out the guard else.
+
+*Known, left so* (`test/j2g/order-known.edn`): **an interface's receiver that is null**, when an argument throws without a call,
+`q.m(a[9])`. gc evaluates the argument first, unless it sees that `q` holds null or one class only and calls the method directly: it then
+checks `q` first, and the `NullPointerException` wins. Which receivers gc sees through depends on its inliner, so the cure would be a
+temporary for each such argument of every interface call, for the choice between two exceptions.
+
+*Not j2g's*, found by the same fixtures and in the same file: the Java forms themselves put the update of a `for` loop inside the `try` that a
+`continue` leaves, so before its `finally` (JLS 14.14.1.3). It is seen whenever the update reads or writes what the `finally` does, or the
+loop's variable was assigned in the body: `i++` alone is enough. They also evaluate a compound assignment's array after an index that
+reassigns it (JLS 15.26.2). Both are `arbace.repr.java.convert`'s, at every level alike.
 
 ### 7.3 Locals
 

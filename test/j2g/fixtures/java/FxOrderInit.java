@@ -127,4 +127,12 @@ public class FxOrderInit {
   class I30 { I30(int v) { i("I30()", 0); } }
   static class X30 extends I30 { X30(FxOrderInit o) { o.super(i("arg", 1)); } }
   public static String tSuperOuterNull() { try { new X30(null); } catch (NullPointerException e) { i("NPE", 0); } return end(); }
+
+  // a superinterface that declares a default method is initialized with the class (12.4.1)
+  interface I31 { int K = i("I31!", 6); default int g() { return 1; } }
+  static class A31 implements I31 { A31(int v) { } }
+  public static String tNewLoudInterface() { new A31(i("arg", 1)); return end(); }
+  interface I32 { int K = i("I32!", 6); default int g() { return 1; } }
+  static class A32 implements I32 { static int id(int v) { i("id", 0); return v; } }
+  public static String tStaticLoudInterface() { int r = A32.id(i("arg", 1)); return end() + r; }
 }

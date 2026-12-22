@@ -11,6 +11,7 @@
             [arbace.java.io :as io]
             [arbace.j2g.main :as j2g]
             [arbace.j2g.code :as c]
+            [arbace.j2g.model :as m]
             [j2g.check :as check]))
 
 (def java-dir "test/j2g/fixtures/java")
@@ -20,14 +21,16 @@
 
 (def faults
   "The rules planted back: {the copy's name {:class the fixture copied, :steps those that must differ, :vars {var
-  (fn [rule] the old one)}}}, the old one used while a class of the copy is translated."
+  (fn [rule] the old one)}, :copies true when its Go must copy a temporary into another, which no other's may}}, the old
+  one used while a class of the copy is translated."
   {:FxInitLate {:class "FxOrderInit" :vars {#'c/init-before-operands? off}
     :steps '[tNewAfterRead tNewAmongOperands tNewArg tNewArgArray tNewArgConditional tNewArgDivides tNewArgInitializes
             tNewArgNullField tNewArgReadsElement tNewArgReadsStatic tNewArgThrows tNewInConditions tNewInitThrows
-            tNewInner tNewInnerNull tNewNested tNewReceiver tNewSuper tNewSuperOnly tNewVarargs tReturnNew tThrowNew]}
+            tNewInner tNewInnerNull tNewLoudInterface tNewNested tNewReceiver tNewSuper tNewSuperOnly tNewVarargs tReturnNew tThrowNew]}
    :FxNextSeen {:class "FxOrderFinally" :vars {#'c/finally-reads? off}
     :steps '[tContinue tContinueInCatch tContinueTwo tFinallyBreaks tFinallyLoops tFinallyThrows tLabelled tLabelledOutside
-            tNested tResources tReturn tSwitch tSynchronized tTwoLoopsTwoFinallies tUpdateCalls tUpdateReadsField]}
+            tNested tNodesUnlink tResources tReturn tSwitch tSynchronized tTwoLoopsTwoFinallies tUpdateArray tUpdateCalls
+            tUpdateLocalOfFinally tUpdateReadsField]}
    :FxNestedAhead {:class "FxOrderOperands" :vars {#'c/hoist-late? off}
     :steps '[tRightNested tRightNestedElement tRightNestedIndex tRightNestedThrows]}
    :FxNestedStore {:class "FxOrderAssign" :vars {#'c/hoist-late? off}
@@ -39,7 +42,17 @@
    :FxSelfFirst {:class "FxOrderAssign" :vars {#'c/check-comes-first? off}
     :steps '[tFieldStoreNullOpen]}
    :FxStringLate {:class "FxOrderOperands" :vars {#'c/string-made-in-place? off}
-    :steps '[tConcatConditional tConcatThrows tConcatToString]}})
+    :steps '[tConcatConditional tConcatThrows tConcatToString]}
+   :FxIndexLate {:class "FxOrderOperands" :vars {#'c/index-first? off}
+    :steps '[tNullArrayIndexThrows]}
+   :FxPrivateUnchecked {:class "FxOrderOperands" :vars {#'c/private-default-checks? off}
+    :steps '[tNullPrivateInterfaceReceiver]}
+   :FxValueFirst {:class "FxOrderAssign" :vars {#'c/stored-value-last? off}
+    :steps '[tBoundsAsValue tChained tFieldAsValue tFieldAsValueNull]}
+   :FxQuietInterface {:class "FxOrderInit" :vars {#'m/superinterfaces-benign? (constantly (constantly true))}
+    :steps '[tNewLoudInterface tStaticLoudInterface]}
+   ;; no answer changes, the text does: a temporary copied into another
+   :FxCopied {:class "FxOrderOperands" :vars {#'c/own-temporary? off} :steps [] :copies true}})
 
 (defn- names []
   (sort (for [^java.io.File f (.listFiles (io/file java-dir)) :when (str/ends-with? (.getName f) ".out")]
@@ -53,8 +66,15 @@
     {:op :static :class (str "j2g.fixtures." as) :name n :sig [] :src (str "(" as "/" n ")")
      :result {:type "java.lang.String" :value v}}))
 
-(defn- in-copy? [as]
-  (str/starts-with? (str (:class c/*f*)) (str "j2g/fixtures/" as)))
+(defn- in-copy?
+  "Is a rule asked, with args, for a class of the copy `as`: the class being translated, or the one it is asked of?"
+  [as args]
+  (some #(str/starts-with? (str %) (str "j2g/fixtures/" as)) (cons (:class c/*f*) (filter string? args))))
+
+(defn- copies-in
+  "How many temporaries the Go forms of the fixture or copy cn declare as copies of another."
+  [dir cn]
+  (count (re-seq #"(?:\^[^\s{}]+|\)\}) tmp\d+ tmp\d+(?=[\s\])])" (slurp (str dir "/gen/go/arbace/lang/J_j2g_fixtures_" cn ".ae")))))
 
 (defn- plant!
   "The rules of `faults` each back to what it was in the classes of its copy."
@@ -62,7 +82,7 @@
   (doseq [[k {:keys [vars]}] faults [vr f] vars]
     (alter-var-root vr (fn [new-rule]
                          (let [old-rule (f new-rule) as (name k)]
-                           (fn [& args] (apply (if (in-copy? as) old-rule new-rule) args)))))))
+                           (fn [& args] (apply (if (in-copy? as args) old-rule new-rule) args)))))))
 
 (defn- steps
   "The fixtures and with controls? their copies, [[class name]...], and the cases of all, numbered."
@@ -96,7 +116,7 @@
 
 (defn- judge
   "The program's output against the records: the number of failures."
-  [out {:keys [copies cases]}]
+  [dir out {:keys [copies cases]}]
   (let [known (if (.exists (io/file known-file)) (check/read-expected known-file) {})
         got (into {} (for [l (str/split-lines out) :when (str/starts-with? l "@@j2g ")]
                        (let [r (check/decode-line l)] [(:i r) r])))
@@ -113,12 +133,15 @@
         (and k (= v (:is k))) (println "known" (:src s) "--" (:why k))
         (not= v want) (fail (:src s) ": " (pr-str v) ", the JVM " (pr-str want))))
     (doseq [[cn as] copies
-            :let [want (set (map str (:steps (get faults (keyword as)))))
+            :let [n (copies-in dir as) copied? (boolean (:copies (get faults (keyword as))))
+                  want (set (map str (:steps (get faults (keyword as)))))
                   off (set (for [s cases :when (and (= as (fixture s)) (not= (value s) (by-src (str/replace (:src s) as cn))))] (:name s)))]]
-      (if (and (seq off) (= off want))
-        (println (str "ok   control " as ": " (count off) " steps differ: " (str/join " " (sort off))))
+      (if (and (or copied? (seq off)) (= off want) (= copied? (pos? n)))
+        (println (str "ok   control " as ": " (count off) " steps differ: " (str/join " " (sort off)) (when copied? (str n " temporaries copied"))))
         (fail "control " as ": differ " (str/join " " (sort off)) "; not as said: "
-              (str/join " " (sort (remove #(and (off %) (want %)) (concat off want)))))))
+              (str/join " " (sort (remove #(and (off %) (want %)) (concat off want)))) "; " n " temporaries copied")))
+    (doseq [cn (names) :let [n (copies-in dir cn)] :when (pos? n)]
+      (fail cn ": " n " temporaries copied into others"))
     (println (format "j2g-check order: %d steps, %d known, %d controls, %d failures" (count base) (count known) (count copies) @bad))
     @bad))
 
@@ -126,6 +149,6 @@
   (let [s (steps (some #{"--controls"} args))
         bad (case cmd
               "translate" (do (translate! dir s) 0)
-              "judge" (judge (slurp (str dir "/out.txt")) s))]
+              "judge" (judge dir (slurp (str dir "/out.txt")) s))]
     (shutdown-agents)
     (System/exit (if (zero? bad) 0 1))))

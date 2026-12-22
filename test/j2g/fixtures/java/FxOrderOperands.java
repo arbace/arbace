@@ -211,4 +211,19 @@ public class FxOrderOperands {
   }
   public static String tReturnRead() { reset(); int r = ret(); return end() + r; }
   static int ret() { return s + change("c", 1) * s; }
+
+  // an index that throws, of a null array: the index is evaluated first (15.10.4)
+  static int[] none(String n) { i(n, 0); return null; }
+  public static String tNullArrayIndexThrows() {
+    reset(); int[] n = null; int r = 0; try { r = n[a[9]]; } catch (RuntimeException e) { i(name(e), 0); }
+    try { r = none("n")[1 / (s - s)]; } catch (RuntimeException e) { i(name(e), 0); }
+    try { r = n[i("j", 4) / (s - s) + 1]; } catch (RuntimeException e) { i(name(e), 0); } return end() + r;
+  }
+  // an interface's receiver that gc knows to be null or of one class
+  interface Only { int only(int p); }
+  static class One implements Only { public int only(int p) { return p; } }
+  public static String tNullDevirtualized() {
+    reset(); Only q = s > 0 ? null : new One(); try { q.only(i("a", 1)); } catch (RuntimeException e) { i(name(e), 0); }
+    try { q.only(a[9]); } catch (RuntimeException e) { i(name(e), 0); } return end();
+  }
 }

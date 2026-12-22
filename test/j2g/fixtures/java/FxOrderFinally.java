@@ -92,4 +92,17 @@ public class FxOrderFinally {
   public static String tFinallyLoops() {
     for (int i = 0; i < 2; i++) { try { if (i < 9) continue; p("no"); } finally { for (int j = 0; j < 3; j++) { try { if (j == 1) continue; p("b"); } finally { p(i + ":" + j); } } } } return end();
   }
+
+  // the update runs after the finally, whatever it reads: the variable the body or the finally assigned, a local, an element, a field
+  public static String tMutatedBeforeContinue() { for (int i = 0; i < 6; i++) { try { if (i == 1) { i = 3; continue; } p("b"); } finally { p(i); } p("a"); } return end(); }
+  public static String tMutatedInFinally() {
+    for (int i = 0, j = 9; i < 6; i += 2, j -= i) { try { if (i == 2) { j++; continue; } p("b"); } finally { p(i + ":" + j); j--; if (i == 2) i--; } p("a"); } return end();
+  }
+  public static String tUpdateLocalOfFinally() { int k = 0; for (int i = 0; i < 9; i += k) { try { if (i < 9) continue; p("no"); } finally { k++; p(i); } } return end(); }
+  public static String tUpdateArray() { int[] b = {0}; for (int i = 0; i < 9; i += b[0]) { try { if (i < 9) continue; p("no"); } finally { b[0]++; p(i); } } return end(); }
+  static class Node { final int v; Node next; Node(int v, Node n) { this.v = v; next = n; } }
+  public static String tNodesUnlink() {
+    Node h = new Node(1, new Node(2, new Node(3, null))); int k = 0;
+    for (Node n = h; n != null && k < 9; n = n.next) { k++; try { if (n.v < 9) continue; p("no"); } finally { p(n.v); if (n.v == 1) n.next = n.next.next; } } return end();
+  }
 }
