@@ -1,0 +1,62 @@
+#!/bin/bash
+# Provenance across the stages (core-prov-1222, doc/core/SPEC.md §38; arbace.kernel.prov): from an operation of a passed unit, or an
+# address of its native code, back to the crop's form.
+# Usage: bin/core-kernel where UNIT WHAT... [--image FILE]     WHAT an operation's id, or with FILE's --pc table FUNCTION+OFFSET or 0xADDRESS
+#        bin/core-kernel where UNIT --image EXE --core CORE    where an executable stopped, from its core file (amd64)
+#        bin/core-kernel prov build OUT [--structured] [OPTION...] FILE.c...   OUT.core with OUT.core.from, the C program's origins
+#        bin/core-kernel prov census UNIT                      the unit's operations by the kind of origin they have
+#        bin/core-kernel prov sample                           the judge: three programs against gcc's recorded lines and faults, the
+#                                                             controls (linux/amd64: their executables are run)
+#        bin/core-kernel prov record                           test/core/kernel/prov-lines.edn again (the oracle tier, by hand: gcc at its pin)
+set -uo pipefail
+root=$(cd "$(dirname "$0")/../../.." && pwd)
+. "$root/bin/lib/tmpdir.bash"
+. "$root/bin/lib/tools.bash"
+export REPR_ASM_TABLE=${REPR_ASM_TABLE:-$root/asm/amd64/table.edn} GOMEMLIMIT=${GOMEMLIMIT:-3GiB}
+tool() { arbace_tool -m arbace.kernel.prov "$@" 2>&1 | { grep -v '^recur arg\|recur arg for primitive\|^Reflection warning\|Auto-boxing' || true; }; }
+programs="ops:test/core/exe/ops.c:d,r,n,s,t c-sample:test/core/kernel/c-sample.c: pass-sample:test/core/kernel/pass-sample.c:d,l prov-sample:test/core/kernel/prov-sample.c:c,d,t"
+
+record() { # DIR: each program built by gcc with its line table, its faults run, addr2line's answer for each
+  local w=$1 p name file args a pc ret at bin
+  . "$root/bin/lib/repr-c/gcc-pin.bash"; gcc_pin_env --oracle
+  gcc_pin_have || { echo "core-kernel prov record: $(gcc_pin_why)" >&2; return 2; }
+  bin() { LD_LIBRARY_PATH=$ARBACE_GCC_ROOT/usr/lib "$ARBACE_GCC_ROOT/usr/bin/$1" "${@:2}"; }
+  # what the programs call of Arbace's own musl, given to gcc's by the names both have
+  printf '%s\n' '#include <fenv.h>' '#include <unistd.h>' 'long __syscall3(long n, long a, long b, long c) { return syscall(n, a, b, c); }' \
+    'int __fesetround(int r) { return fesetround(r); }' > "$w/stub.c"
+  "$ARBACE_GCC" -O0 -c "$w/stub.c" -o "$w/stub.o" || return 1
+  : > "$w/programs"
+  for p in $programs; do
+    IFS=: read -r name file args <<< "$p"
+    (cd "$root" && "$ARBACE_GCC" -std=gnu23 -g -O0 -no-pie -w "$file" "$w/stub.o" -o "$w/$name") || return 1
+    bin objdump --dwarf=decodedline "$w/$name" > "$w/$name.lines" && bin objdump -t "$w/$name" > "$w/$name.syms" || return 1
+    echo "$name $file" >> "$w/programs"; : > "$w/$name.faults"
+    for a in ${args//,/ }; do
+      mkdir "$w/$name.$a"
+      (cd "$w/$name.$a" && ulimit -c unlimited && { "../$name" "$a" > out; } 2> err)
+      # (pass-sample's e is not here: gcc drops the division nothing uses, so it has no fault)
+      [ -f "$w/$name.$a/core" ] || { echo "core-kernel prov record: $name $a left no core file" >&2; return 1; }
+      read -r pc ret _ <<< "$(tool core-pc "$w/$name.$a/core")"
+      at=$(bin addr2line -f -e "$w/$name" "$pc")
+      # a call that landed on no code: its return address's
+      case $at in '??'*) at=$(bin addr2line -f -e "$w/$name" "$(printf '0x%x' $((ret - 1)))") ;; esac
+      echo "$a $(echo "$at" | head -1) $(echo "$at" | sed -n '2s/.*:\([0-9]*\).*/\1/p')" >> "$w/$name.faults"
+    done
+  done
+}
+
+cd "$root" || exit 1
+case ${1:-} in
+  where) shift; tool where "$@" ;;
+  build) shift; [ $# -ge 2 ] || { echo "core-kernel prov build: OUT [--structured] [OPTION...] FILE.c..." >&2; exit 2; }
+         tool build "$root" "$(basename "$1")" "$@" ;;
+  census) shift; tool census "$@" ;;
+  sample)
+    [ "$(uname -s)/$(uname -m)" = Linux/x86_64 ] || { echo "core-kernel prov sample: the executables are linux/amd64's; this host is $(uname -s)/$(uname -m)" >&2; exit 2; }
+    CI_NO_MUSL=1 tool check "$root" "$root/.tmp/core-kernel/prov" ;;
+  record)
+    w=$(mktemp -d "$TMPDIR/prov.XXXXXX"); record "$w" || exit
+    tool record "$w" > "$w/record.edn" || exit 1
+    cp "$w/record.edn" "$root/test/core/kernel/prov-lines.edn"; echo "test/core/kernel/prov-lines.edn (made in $w)" ;;
+  *) sed -n '4,12s/^# \{0,1\}//p' "$0" >&2; exit 2 ;;
+esac
