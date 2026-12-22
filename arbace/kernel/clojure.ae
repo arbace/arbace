@@ -70,12 +70,34 @@
 
 (defn- fresh [] (symbol (str "%" (vswap! *n* inc))))
 
+(def ^:dynamic *facts*
+  "The source's path (lower-ns sets it when this is true) to keep in the unit what the source says and no operation needs (SPEC §33.2, the emitter's facts; off, a unit's text is
+  as it was): an operation's place (:loc, §5), a parameter's, a loop local's and a caught exception's name (its block argument's
+  name-loc), a fn's primitive signatures (:clojure.sigs, §5's source type), a form's place (unit.clojure's :clojure.at)."
+  false)
+
+(def ^:private ^:dynamic *loc* nil)
+
+(def ^:dynamic *on-form*
+  "nil, or a fn of [REGION-INDEX FORM NODE UNCHECKED] called after each top-level form is lowered, in the lowering's bindings
+  (arbace.kernel.cljemit's judge: c2j's emitter run on the very node lowered)."
+  nil)
+
 (defn- mk-op [results nm operands & {:keys [regions attrs]}]
   (apply list (concat ['op (vec results) nm (vec operands)]
                       (when (seq regions) [:regions (vec regions)])
-                      (when (seq attrs) [:attrs attrs]))))
+                      (when (seq attrs) [:attrs attrs])
+                      (when *loc* [:loc *loc*]))))
 
-(defn- mk-region [args ops] (list 'region (apply list (concat ['block nil (mapv (fn [a] [a any-t]) args)] ops))))
+(defn- with-attr "Operation o with attribute k of value v too." [o k v]
+  (apply list (concat (take 4 o) (apply concat (assoc-in (into (array-map) (map vec (partition 2 (drop 4 o)))) [:attrs k] v)))))
+
+(defn- named "The fresh value v of LocalBinding lb, its name kept for its block argument's location (*facts*)." [v lb]
+  (if *facts* (with-meta v {::name (str (:name (node lb)))}) v))
+
+(defn- mk-region [args ops]
+  (list 'region (apply list (concat ['block nil (mapv (fn [a] (if-let [nm (::name (meta a))] [a any-t (list 'name-loc nm 'unknown-loc)] [a any-t])) args)]
+                                    ops))))
 
 (def ^:private none ::none)
 
@@ -117,6 +139,12 @@
 
 (declare static-call)
 
+(defn- as-constant
+  "l, a constant's value built by operations: its last operation marked :clojure.const (*facts*), so that an emitter makes it once,
+  as compiled code's pool does, and tells it from the source's own map or vector of the same operations."
+  [[ops v p :as l]]
+  (if *facts* [(update (vec ops) (dec (count ops)) with-attr :clojure.const true) v p] l))
+
 (defn- const
   "[OPS VALUE PRIM] of constant v: one core.const, or one that does not read back made as c2j's emit-value makes it (CR9-67,
   the JVM's emitValue): a record or a deftype read from its print-dup text; a map, a vector, a hash set or a seq built from
@@ -126,7 +154,7 @@
   [v & [prim]]
   (if-let [a (datum v)]
     (op1 'core.const [] a prim)
-    (let [build (fn [xs mem desc]
+    (as-constant (let [build (fn [xs mem desc]
                   (let [ls (map const xs)
                         [o1 arr] (op1 'obj.array-new (mapv second ls) {:class "java.lang.Object"})
                         [o2 r] (static-call mem desc [arr])]
@@ -155,7 +183,7 @@
         (vector? v) (with-meta-of (build v "arbace.lang.RT/vector" "([Ljava/lang/Object;)Larbace/lang/IPersistentVector;"))
         (instance? arbace.lang.PersistentHashSet v) (with-meta-of (build v "arbace.lang.RT/set" "([Ljava/lang/Object;)Larbace/lang/IPersistentSet;"))
         (seq? v) (with-meta-of (build v "arbace.lang.RT/arrayToList" "([Ljava/lang/Object;)Larbace/lang/ISeq;"))
-        :else (refuse "lower: a constant that does not read back: " (.getName (class v)) " " (pr-str v))))))
+        :else (refuse "lower: a constant that does not read back: " (.getName (class v)) " " (pr-str v)))))))
 
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -168,10 +196,17 @@
                        Boolean/TYPE "java.lang.Boolean" Character/TYPE "java.lang.Character" Float/TYPE "java.lang.Float"
                        Short/TYPE "java.lang.Short" Byte/TYPE "java.lang.Byte"})
 
+(defn- tail "l, the last expression's [OPS VALUE PRIM], after ops: still a literal's when l is one (box)." [ops l]
+  (with-meta (assoc l 0 (into ops (l 0))) (meta l)))
+
+(declare const)
+
 (defn- box
-  "l, [OPS VALUE PRIM], as a reference (c2j's box: valueOf; void as nil)."
+  "l, [OPS VALUE PRIM], as a reference (c2j's box: valueOf; void as nil). A literal the analysis types long and is an Integer
+  (Short, Byte) keeps its own box where it is given as a reference (CR9-69 as narrowed by SPEC §33.4: c2j's const node boxed)."
   [[ops v p :as l]]
   (cond
+    (::literal (meta l)) (let [[o r] (const (::literal (meta l)))] [(into (pop (vec ops)) o) r nil])
     (terminated? v) l
     (nil? p) l
     (= p Void/TYPE) [ops v nil]
@@ -218,6 +253,8 @@
       (and (= pc Long/TYPE) (= p Integer/TYPE))
       (if (:unchecked env) (conv l pc p) (then l (fn [v] (static-call "arbace.lang.RT/intCast" "(J)I" [v] p))))
       (and (= pc Double/TYPE) (= p Float/TYPE)) (conv l pc p)
+      ;; a char's expression tagged int (.indexOf's): widened, as c2j's typed-args gives it (its node's type the tag's)
+      (and (= pc Character/TYPE) (= p Integer/TYPE) (= p (:prim (node x)))) (conv l pc p)
       (.isPrimitive p) (unbox-arg (box l) p (:unchecked env))
       :else (let [jc (:class (node x))]
               (when (and (fi-param? p) (not (and jc (.isAssignableFrom p jc))))
@@ -365,10 +402,10 @@
   "Expressions xs in order, the last one's [OPS VALUE PRIM] (a throw ends them)."
   [env xs]
   (loop [xs (seq xs) ops []]
-    (let [[o v p] (lower env (first xs))]
+    (let [[o v :as l] (lower env (first xs))]
       (cond (terminated? v) [(into ops o) none nil]
             (next xs) (recur (next xs) (into ops o))
-            :else [(into ops o) v p]))))
+            :else (tail ops l)))))
 
 (defn- region-of
   "A region of block arguments args whose operations are l's, ended by (term VALUE) when l returns."
@@ -418,7 +455,7 @@
             (if (terminated? v)
               [(into ops o) none nil]
               (recur (next bis) (bind env lb {:v v :prim (:bindingPrim (node lb))}) (into ops o))))
-          (let [[o v p] (lower env (:body n))] [(into ops o) v p])))
+          (tail ops (lower env (:body n)))))
       ;; a loop: its inits the scf.loop's operands, its locals its region's block arguments (CR9-8); the inits sequential, as
       ;; let's: a later init sees an earlier local as its init's value (cl_format's justify-clauses: strs, then pad-only of it)
       (let [inits (loop [bis (seq bis) env env ops [] vs []]
@@ -432,7 +469,7 @@
         (if (terminated? (second inits))
           [(first inits) none nil]
           (let [lbs (mapv :binding bis)
-                args (vec (repeatedly (count lbs) fresh))
+                args (mapv #(named (fresh) %) lbs)
                 env' (-> (reduce (fn [e [lb a]] (bind e lb {:v a :prim (:bindingPrim (node lb))})) env (map vector lbs args))
                          (assoc :loop lbs) (dissoc :method-recur))
                 [bo bv bp] (lower env' (:body n))
@@ -492,7 +529,7 @@
         prompt
         (if (empty? catches)
           nil
-          (let [e (fresh)
+          (let [e (named (fresh) (:lb (first catches)))
                 ;; the catches in order, each a match of the throwable by its class; none: an abort outward
                 chain (reduce (fn [els c]
                                 (let [t (fresh) r2 (fresh)
@@ -614,9 +651,10 @@
           (let [[to tv] (box (lower env (:target tn)))
                 [os s] (const (str (:fieldName tn)))]
             (if (terminated? tv) [to none nil]
-              (then (box (lower env val))
-                    (fn [v] (let [[o r] (static-call "arbace.lang.Reflector/setInstanceField" "(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/Object;)Ljava/lang/Object;" [tv s v])]
-                              [(-> to (into os) (into o)) r nil])))))))
+              ;; the target's code before the value's
+              (tail (into (vec to) os)
+                    (then (box (lower env val))
+                          (fn [v] (static-call "arbace.lang.Reflector/setInstanceField" "(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/Object;)Ljava/lang/Object;" [tv s v]))))))))
       "static-field"
       (let [^java.lang.reflect.Field f (:field tn)]
         (when-not f (refuse "lower: set! of a static field by reflection"))
@@ -658,7 +696,7 @@
             dflt (fn [] (box (lower env (:defaultExpr n))))
             ;; k, an i32 value, as an i64 shifted and masked
             sm (fn [[ko kv]]
-                 (let [[o1 k64] (op1 'num.conv [kv] {:from "i32" :ty "i64"} Long/TYPE)]
+                 (let [[o1 k64] (op1 'num.conv [kv] (cond-> {:from "i32" :ty "i64"} *facts* (assoc :clojure.case true)) Long/TYPE)]
                    (if (zero? mask)
                      [(into (vec ko) o1) k64]
                      (let [[o2 sv] (const (long shift) Long/TYPE)
@@ -735,7 +773,7 @@
   (let [[oa a] (obj-array env xs)]
     (if (terminated? a) [oa none nil] (let [[o r] (static-call mem desc [a])] [(into oa o) r nil]))))
 
-(defn lower
+(defn- lower-node
   "Analyzed node x in env ({:locals {LocalBinding {:v NAME :prim CLASS}} :loop LOCALS ...}): [OPS VALUE PRIM], the operations
   to append to the block, the value (none: control leaves, a recur or a throw) and its primitive class (nil: a reference)."
   [env x]
@@ -745,8 +783,10 @@
       (let [v (arbace.lang.Compiler$AST/literal x)
             p (:prim n)
             ;; an Integer (Short, Byte) the analysis types long: its long, as c2j's unboxed literal is (CR9-69)
-            v (if (and (= p Long/TYPE) (typed-boxes (class v)) (not (instance? Float v))) (long v) v)]
-        (const v (when (and p (instance? Number v)) p)))
+            lit v
+            v (if (and (= p Long/TYPE) (typed-boxes (class v)) (not (instance? Float v))) (long v) v)
+            l (const v (when (and p (instance? Number v)) p))]
+        (if (identical? lit v) l (with-meta l {::literal lit})))
       "the-var" (const (:var n))
       "var" (let [^arbace.lang.Var v (:var n)]
               (op1 'unit.global-get [] (cond-> {:name (str (.-ns v) "/" (.-sym v))} (.isDynamic v) (assoc :dynamic true))))
@@ -807,10 +847,10 @@
       "try" (lower-try env n)
       "with-meta" (let [[eo ev] (box (lower env (:expr n)))]
                     (if (terminated? ev) [eo none nil]
-                      (then (box (lower env (:meta n)))
-                            (fn [m] (let [[o r] (op1 'obj.call [ev m] {:member "arbace.lang.IObj/withMeta"
-                                                                       :desc "(Larbace/lang/IPersistentMap;)Larbace/lang/IObj;" :dispatch :interface})]
-                                      [(into eo o) r nil])))))
+                      ;; the expression's code, then its metadata's (MetaExpr.emit)
+                      (tail (vec eo) (then (box (lower env (:meta n)))
+                                           (fn [m] (op1 'obj.call [ev m] {:member "arbace.lang.IObj/withMeta"
+                                                                          :desc "(Larbace/lang/IPersistentMap;)Larbace/lang/IObj;" :dispatch :interface}))))))
       "list" (coll env (:args n) "arbace.lang.RT/arrayToList" "([Ljava/lang/Object;)Larbace/lang/ISeq;")
       "vector" (let [args (:args n)]
                  (if (<= (count args) 6)
@@ -839,6 +879,14 @@
       "set!" (lower-assign env n)
       "case" (lower-case env n)
       (refuse "lower: no lowering yet of " (:op n) (when (:type n) (str " " (:type n)))))))
+
+(defn lower
+  "lower-node, the operations made for x at x's place (*facts*: the innermost node with a line)."
+  [env x]
+  (let [n (when *facts* (node x)) l (:line n)]
+    (if (and l (pos? (long l)))
+      (binding [*loc* (list 'file-loc (str *facts*) (long l) (long (or (:column n) 0)))] (lower-node env x))
+      (lower-node env x))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; fns (CR9-9)
@@ -881,7 +929,7 @@
         self (self-binding fnode m)
         self-v (fresh)
         self-used (atom false)
-        args (vec (repeatedly (count locals) fresh))
+        args (mapv #(named (fresh) %) locals)
         attempt
         (fn [looped]
           (let [rec (atom false)
@@ -894,7 +942,7 @@
                                                         (str "(Ljava/lang/Object;)" (desc-of p)) [a] p)]
                                  (swap! conv-ops into o) {:v r :prim p})
                                {:v a :prim nil})))
-                largs (when looped (vec (repeatedly (count locals) fresh)))
+                largs (when looped (mapv #(named (fresh) %) locals))
                 env0 (cond-> (assoc env :loop locals :method-recur rec)
                        self (bind self {:v self-v :self true :used self-used}))
                 env' (reduce (fn [e [lb en la]] (bind e lb (if looped (assoc en :v la) en)))
@@ -932,6 +980,16 @@
                   :else [ops (bind e lb b)])))
             [[] (assoc env :fn-id id)] (keys (:closes n)))))
 
+(defn- prim-sigs
+  "A fn's methods' primitive signatures (*facts*), a descriptor a clause: a ^long or ^double parameter J or D, any other L; the
+  return after the parenthesis; nil when no clause has one."
+  [n]
+  (let [d (fn [c] (cond (= c Long/TYPE) "J" (= c Double/TYPE) "D" :else "L"))
+        ss (mapv (fn [m] (let [mn (node m)]
+                           (str "(" (apply str (map #(d (:bindingPrim (node %))) (:reqParms mn))) ")" (d (:retClass mn)))))
+                 (:methods n))]
+    (when (some #(re-find #"[JD]" %) ss) ss)))
+
 (defn- lower-fn [env n]
   (let [[co env] (once-cells env n)
         ms (mapv #(lower-method env n %) (:methods n))
@@ -948,7 +1006,8 @@
                      :attrs (cond-> {:clauses (mapv first ms) :class (str (:name n))}
                               (pos? (or (:line n) 0)) (assoc :line (:line n))
                               self (assoc :self true)
-                              (:onceOnly n) (assoc :once true))))
+                              (:onceOnly n) (assoc :once true)
+                              (and *facts* (prim-sigs n)) (assoc :clojure.sigs (prim-sigs n)))))
      r nil]))
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -1024,7 +1083,10 @@
         dir (let [nf (ns-file ns-sym) i (.lastIndexOf ^String nf "/")] (if (neg? i) "" (subs nf 0 (inc i))))]
     (vec (mapcat (fn [x]
                    (if (load-form? x)
-                     (cons x (mapcat (fn [^String p] (read-file-forms ns-sym (str base "/" (if (.startsWith p "/") (subs p 1) (str dir p)) ".ae")))
+                     (cons x (mapcat (fn [^String p]
+                                       (let [fs (read-file-forms ns-sym (str base "/" (if (.startsWith p "/") (subs p 1) (str dir p)) ".ae"))]
+                                         ;; a file of a namespace of its own (arbace.core's load of core/protocols) is that namespace's
+                                         (when-not (and (seq? (first fs)) (= 'ns (ffirst fs)) (not= ns-sym (second (first fs)))) fs)))
                                      (rest x)))
                      [x]))
                  (read-file-forms ns-sym f)))))
@@ -1112,7 +1174,7 @@
         ;; *unchecked-math* as each form saw it (CR9-66): a (set! *unchecked-math* X) changes it for the forms after it, as
         ;; the load's binding of it does; the analysis's inline expansions and the lowering's casts take it
         um (volatile! false)]
-    (binding [*n* (volatile! -1)]
+    (binding [*n* (volatile! -1) *facts* (when *facts* (ns-file ns-sym))]
       (let [lowered (binding [*ns* (the-ns ns-sym)]
                       (keep-compiled-interfaces #(without-macro-specs (fn [] (with-arglists-as-loaded ns-sym fs (fn [] (vec (keep-indexed
                              (fn [i f]
@@ -1124,7 +1186,10 @@
                                    (try (binding [*once* (and (seq? f) (= 'defonce (first f)))]
                                         (when (and (seq? f) (class-defining-heads (first f)))
                                           (refuse "lower: no lowering yet of new-instance (" (first f) ": its class c2j's, not analyzed)"))
-                                        [i (binding [*unchecked-math* @um] (lower-form (analyze ns-sym f) (boolean @um)))])
+                                        [i (binding [*unchecked-math* @um]
+                                             (let [x (analyze ns-sym f) r (lower-form x (boolean @um))]
+                                               (when *on-form* (*on-form* i f x (boolean @um)))
+                                               r))])
                                         (catch arbace.lang.ExceptionInfo e
                                           (if (:core/clojure (ex-data e))
                                             (do (vreset! *n* save)
@@ -1135,7 +1200,9 @@
             refused (vec (keep #(nth % 2 nil) lowered))
             u (mk-op [] 'unit.clojure [] :regions rs
                      :attrs (cond-> {:kind "clojure" :name (str ns-sym) :forms (count rs) :setup setup :file (ns-file ns-sym)}
-                              (seq refused) (assoc :refused refused)))
+                              (seq refused) (assoc :refused refused)
+                              *facts* (assoc :clojure.at (mapv (fn [[i]] (let [m (meta (nth fs i))] [(:line m 0) (:column m 0)]))
+                                                               (filter second lowered)))))
             [fs2 nid] (k/assign-ids [any-alias u] 1)]
         {:header {:next-id nid :source {:crop :clojure :ns (str ns-sym)}} :forms (vec fs2)
          :refused-msgs (vec (keep #(nth % 3 nil) lowered))}))))
