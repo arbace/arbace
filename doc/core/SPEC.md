@@ -13763,21 +13763,24 @@ has more mappings than windows, and stepped at six accesses a round. The layer n
 twice what it had when it last moved, and a growth within it changes the length alone. What a function keeps is as before (the
 window, §22.10): the base may move at any growth, so it is read again after one and after a call that may make one.
 
-**Tail calls** (CR11-W34). Three cases, by the module's graph of tail calls:
+**Tail calls** (CR11-W34). Four cases, by the module's graph of tail calls:
 
 | a tail call | is |
 |---|---|
 | to the function itself | its arguments made, then assigned to the parameters, the other locals cleared, a `cf.br` to its start |
 | in a function whose chain may have no end: one that reaches a call through a table or a reference, a direct cycle, or another module's function of this kind | the arguments stored in the layer's `wf$targs`, the callee's tail entry in `wf$tail`, a return |
-| any other | the call, its results returned as they come: the chain is no longer than the module's functions are many |
+| in a function on a cycle of calls, of another on one | the same chain: each round of the cycle would keep its frames otherwise |
+| any other | the call, its results returned as they come. Its frame stays, and so does its count (W30). In a module a function on no cycle is on the stack once, so these frames are at most the module's functions |
 
 A function of the second kind is two: the *tail entry*, its body, which takes its parameters from `wf$targs`; and the function that
 every other caller, table and export names, which stores the parameters and calls tail entries while there is a next one. So the
 stack is constant, the results and the hidden pointer for the further ones (W29) are the wrapper's, and a call that is no tail
 call costs what it did. A function record's third word is its tail entry, 0 for a function without one, which a tail call through
 a table calls as it is. The callee's window is its own, read at its entry; the caller of a function that makes a tail call reads
-its own again when the graph, tail calls in it, reaches a growth. The nested calls' count (W30) is given back before a tail
-call: the frame is gone. A trap happens before the callee is named, so none leaves a chain half made.
+its own again when the graph, tail calls in it, reaches a growth. The nested calls' count (W30) is given back before a
+chain's step: the frame is gone. A chain that crosses modules by calls of functions without a tail entry keeps its frames and
+their counts, so it meets "call stack exhausted" at 20,000 frames where wai, which counts one, would go on.
+A trap happens before the callee is named, so none leaves a chain half made.
 
 `call_ref`, `return_call_ref`, `ref.as_non_null`, `br_on_null` and `br_on_non_null` came with it, on references to functions. In
 the graph of calls a call through a reference is one through a table: it may reach any function, so a growth or a recursion
@@ -13790,7 +13793,11 @@ values; an import's width must be its export's. Tables of 64-bit indices came fo
 (16384 pages, 10,000,000 elements, wai's bounds) is refused as `limits`, as is a chain's function of more
 than the 1,024 parameters `wf$targs` holds (no row has one); a growth past them gives -1.
 
-**A signature with a typed reference** (CR11-W37) has a key: the referred type's own signature in brackets, hashed (W28).
+**A signature with a typed reference** (CR11-W37) has a key: the referred type's own signature in brackets, a type's reference to
+itself a mark, hashed (W28). Each module writes this text with its own numbers, and an import is compared with its export by it: a
+function's signature, a table's elements, a global's type (one that is not mutable may be a subtype's). A module that must not link
+for its types is refused, and `assert_unlinkable` judged where that is the reason; limits, mutability and absence stay the link's
+own check (§22.12). A fault of the lowering's own refuses its module alone, as `threw`, and its rows count as different.
 
 **The census** (`--census`): 2,647 modules, 1,932 lowered (6,808 functions; before, 1,711 and 5,955), 715 refused, 0 thrown:
 simd 420, gc 199, import 35, exceptions 34, atomics 12, page-size 9, limits 4, wide-arithmetic 2.
@@ -13803,7 +13810,7 @@ Lowered means lowered, as in §22.12.
 | simd | 420 | a v128 as two I values, 236 instructions as calls of a C layer (wai's leaves are Go), lanes' NaNs by CR11-W19 (c); then templates on both ISAs for the common ones | large: the layer about 1,500 lines; the templates a slice of CR12's own |
 | gc | 199 | structs and arrays need a collector the flat world does not have: §32's managed-C runtime, or objects of the managed dialect (§16) with the memory flat beside them; type identity for recursion groups and subtyping | large: a design first; recursion groups of function types alone, about 100 lines, would lower a part |
 | exceptions | 34 | `throw` and `try_table` over the layer's setjmp, or C++'s flag protocol (§13.7), a tag an object, a payload in `wf$targs` | medium: about 300 lines |
-| import | 35 | the testsuite's own hosts ("test", "m"): most of these modules are never meant to link; a host's functions are W31 (b) | small, with WASI |
+| import | 35 | 17 are valid modules that link once their provider is lowered: imports.wast's 10 and imports-compact.wast's 4 (its provider refused for a tag), custom-page-sizes.wast's 2, simd_linking.wast's 1. The other 18 are `module definition`s that import what no module gives: read and validated, never linked | nothing of its own |
 | atomics | 12 | one thread: the plain access with an alignment trap, `notify` 0, `wait` a trap or a time out; more threads: a shared instance whose window every growth of another thread moves | small for one thread, large for more |
 | page-size | 9 | a page's shift in the instance and in five places of the layer and the lowering | small: about 40 lines |
 | limits | 4 | nothing: the implementation's sizes | |
@@ -13817,21 +13824,28 @@ different, 44 refused; 421 functions entered, 0 refused by the loader; 3,699 ste
 
 **The speed script** (once each, a shared host): evaluated 4.9 s before, 4.3 s after; native 0.47 s before, 0.49 s after.
 
-**Controls** (`--controls`): wasm-flat-more.wast, 58 rows, on both sides, and beside §22.12's eight:
+**Controls** (`--controls`): wasm-flat-more.wast, 58 rows, on both sides, and wasm-flat-deep.wast's 3, and beside §22.12's eight:
 
 | mutant | what is faulty | rows failed |
 |---|---|---|
-| tail-as-call | a tail call an ordinary call | more#8, 9, 11, 13 |
+| tail-as-call | a tail call an ordinary call | more#8, 9, 11, 56, deep#2 |
 | tail-params | a function's tail call to itself assigns its parameters one after another | more#11, 18 |
 | tail-locals | such a call keeps the other locals | more#12 |
 | no-leave | a tail call's frame stays counted | more#8, 9, 13 |
 | ref-uncounted | a call through a reference reaches no function in the graph of calls | more#44, 46 |
+| chain-frames | a direct tail call on a cycle a call, its count given back while the frame stays (the review's F1) | deep#1 to 3: the process ends |
+| importer-types | an exported function's type read with the importer's numbers (F2) | more#49 to 52 |
+| self-type | a type's reference to itself followed (F3) | more#47, 49 to 56 |
+| any-ref | an imported table's or global's reference type not compared (F5) | more#53, 54 |
 | wrap-64 | a 64-bit address's bound by a sum | more#23, 27 |
 | low-32 | a 64-bit address cut to 32 bits | more#24 |
 
-The native run of wasm-flat-more.wast may leave at most 100 accesses of memory to the evaluator; it leaves 31. With the windows that
-do not move (`flatrun --native-windows off`) the same program leaves 2,390,458. Calls are not in that bound: a recursion 40,000
-calls deep through a reference takes 936 steps, all of them calls, where the native code's nesting ends.
+No row of the four scripts may be refused, and no function left to the evaluator. The native run of wasm-flat-more.wast may leave at
+most 100 accesses of memory to the evaluator; it leaves 31. With the windows that
+do not move (`flatrun --native-windows off`) the same program leaves 2,390,458. All steps have a bound of
+their own, 2,000: it takes @STEPS@, and with every call a step (`--native-calls off`) @CALLS@. A recursion 40,000 calls deep through
+a reference takes 936 of them, where the native code's nesting ends; wasm-flat-deep.wast, 19,900 rounds of 32 chained calls, takes
+about 369,000 there, so it is a script of its own.
 
 The same bound holds the one mapping (W36): before it, the program took 120,448 steps. The refusal of more than 1,024 parameters has
 no row.
@@ -13860,8 +13874,9 @@ test more. (c) The address cut to 48 bits and compared: wrong for the rest. *Rec
 - (d) More windows in the native code: every access that misses pays a test (CR12-P53 (b)).
 - *Recommended: (a).*
 
-**CR11-W37: the key of a signature with a typed reference.** (a) **The referred signature's text in its place, hashed.** With no
-recursion group and no declared supertype taken (gc), equal text is equal type in every module. (b) Refused, as before. When
+**CR11-W37: the key of a signature with a typed reference.** (a) **The referred signature's text in its place, a type's own name in
+its text a mark, hashed.** With no recursion group and no declared supertype taken (gc), equal text is equal type in every module.
+(b) Refused, as before. When
 recursion groups are taken, a group's own text must stand in the key. *Recommended: (a).*
 
 ## 23. CR11: OCaml's round trip (slice 1, queue 703)
@@ -20758,7 +20773,7 @@ A known call of another number of arguments needs no mutant: Go's own compiler r
 
 `bin/core-kernel managed-compile sample` has 32.8's: a unit with `obj.eq :not` is refused by the compiler and by the evaluator, and the mutant
 `any-attr` compiles it; OCaml's evaluator has the control `attr-unknown` (`ocaml-run-sample`). Both samples hold the refusals,
-`test/core/kernel/managed-refused.edn`: seventeen units, one a message, each refused with it (the review's F5). A force of a value that is no thunk traps where `:non-thunk :trap` says so: Scheme's target had the attribute the wrong
+`test/core/kernel/managed-refused.edn`: a unit a message, each refused with it (the review's F5). A force of a value that is no thunk traps where `:non-thunk :trap` says so: Scheme's target had the attribute the wrong
 way round, found by checking the attribute's values, and si's lowering writes only `:identity`, so no program showed it. A trap in a compiled Scheme program now ends it as the evaluator's driver does, `trap: MESSAGE` and status 72
 (`coremanaged.Traps`); it was a Go panic.
 
@@ -20803,6 +20818,137 @@ Base 1c50e705e; amd64; the host shared with other agents' runs (load 30 to 65), 
   to be integers held as Go's `int` (the unit's `num.*` operations say which) are the next step for speed, **not built**.
 - **Not built**: the other libraries (unix, str, threads) as packages; unboxed integers and floats across operations; a known tail call
   without the trampoline.
+
+### 32.20 Python, the third crop (mc-python-1222; 32.17 to 32.19 are left to Haskell's)
+
+Written before the code; 32.23 says what was built.
+
+**What is different.** Scheme's and OCaml's units are structured (`scf.*`), so the walk splits a tree. Python's unit (§26) is already a
+graph: a region of blocks ended by `cf.br` and `cf.cond-br`, an exception table's rows as `dc.prompt`s whose `:succ` is a handler's block, and values
+that wait across blocks on what was the bytecode's stack. Nothing is left to split by continuation functions: a block is a Go label. So the
+third crop does not go through `arbace.kernel.managedc`'s walk but through a second one beside it, **`arbace.kernel.managedc.graph`: the walk of
+a region of blocks**, over the same emitter, mutants, keys, refusals and package writer. It names no crop: any unit read from a machine
+with a stack and an exception table has this shape (`.class` files' too). A target gives it an operation at a time.
+
+**The strategy is `:frames`, and the frame is pyi's.** A code object becomes one Go function of pyi's `NativeFunc` type, `func(t, f) (value, error)`,
+entered by the machine at `f.PC`, as its own AOT's functions and the evaluator's are.
+
+| where | what is there |
+|---|---|
+| the frame, always | the locals (`f.Fast`), the cells, `f.Lasti` (the instruction running: the line). `sys._getframe`, `f_locals`, tracebacks and closures read them at any moment |
+| the frame, only while it waits | the values waiting on the stack, laid out as pyi's loop has them, and `f.PC`: written when the function is left at a point where it will be entered again |
+| Go variables | the waiting values otherwise, across blocks: the value at depth K is the variable `sK`, so a branch moves nothing when both sides agree on the layout; the test's answer, the error |
+
+The function is left and entered again at four kinds of points, each an entry of the switch on `f.PC`: a call that goes the stack's way, a
+yield, a handler that pyi's loop unwound to, a frame handed over while tracing. At each the frame is exactly what pyi's loop would have, so a
+frame may change hands there in both directions. That is what keeps tracing's class pyi's: at a block's start and after a call the
+function looks at `AotTracing` and gives the frame to the loop.
+
+- **`:unwind :result`.** An operation that may raise gives `(value, error)`, and an error is a jump. With a handler (the prompt the operation's block is in) it
+  goes to a stub that asks pyi for the exception (`AotHandle`: the context chained, the traceback's entry added, what the loop does before a
+  handler), puts it and the row's lasti above the prompt's depth, and jumps to the handler's block: a `try` costs nothing until it raises and
+  raising to a handler of the same function never leaves it. Without a handler, or with a tool watching, the values are written back and the
+  error is returned; the loop then unwinds as for any frame. A **tried handler is a block**, no function.
+- **A test that is a control point.** `__bool__`, `__eq__` and `__lt__` may run Python, but pyi runs a slot's method as a nested call of Go
+  (`cdepth` counts it, as CPython's C recursion does), so a frame never has to wait inside a test. The entry is therefore `:test`, statements
+  and a condition with an error's edge, and not a split. A `:bool` or `:not` whose one use is the branch after it is the branch's test: no bool object.
+- **Calls.** `core.call-indirect {:apply :python}` takes the callable and its arguments from Go variables to `AotCallV`; `:kw K` is the index of the keywords' names, which
+  the runtime binds. It runs a compiled callee inside this Go call, up to a bound of nested ones, and answers `AotStackCall` otherwise: then the
+  values are written back, the callee's frame is pushed and the function left, entered again after the call. A method taken and called in
+  one block (`getattr`, used once, as the callee) is `AotLoadMethodV` and `AotCallMethodV`: no bound method unless the frame is given away in between, when
+  one is made. A call with a star (`:spread`) always writes the frame first: its callee is known only after the arguments are unpacked.
+- **Generators and coroutines: a split, not a goroutine.** A yield writes the waiting values back, sets the PC after it and returns the value;
+  the next entry goes on there. pyi's generator is a frame already: `gi_frame`, `throw`, `close`, `gi_yieldfrom` and the finalizer read it while it waits,
+  which a goroutine's Go stack would hide, and a goroutine costs two switches a value and leaks when a generator is dropped half way.
+  An exception thrown in enters at the yield itself.
+- **The line** is `f.Lasti`, stored before each instruction that may raise, call or be seen: an event as `:slot` was for OCaml, but one store and no leave. A
+  traceback's entry and a caller's `f_lineno` are read from it. An instruction that can do neither (a constant, a move) stores nothing; an unbound local stores it on its error's way.
+  Two cannot raise and store it all the same, since they may run Python that looks at its caller: `pop`, which closes the generator of a loop that is left (its
+  `finally`), and `make-function` (a watcher of new functions). The rest without a store were looked through one by one: none calls back.
+- **Tracing** is looked at at a block's start and after a call. A tool set *inside an operator, a test or an attribute* (an `__add__` that calls
+  `sys.settrace`) is therefore seen at the next of the two, and the `line` events between are lost; pyi's loop has them. pyi's own AOT loses
+  more: it looks after a call and at a jump's target, not at the block a test falls into. A look after every operator would be a load and a branch each for a program that no one writes: a difference, stated here.
+- **`finally` and `with`** need nothing: the bytecode has the body of a `finally` twice, on the way through and in a handler that raises again, and `with`'s exit is
+  two operations. What they rest on is that no exception's edge is lost.
+
+**The instructions.** One table, unit's operation to runtime call, in the target (`arbace.kernel.managedc.python`): the instruction is decoded from the
+operation by §26.2's table read backwards, so an attribute no entry has is refused by name. The runtime calls are those pyi exports by
+value (CR11-P-D9). The instructions §31.8 gave the evaluator are not written again: their functions (`go/arbace/corepy/own.ae`) become exported, and the
+compiled code puts their operands on the frame's stack, calls, and takes the results.
+
+**The judge.** 32.9's: the essential list's 21 programs, compiled, against CPython's records; the run sample; the speed program. As in the
+evaluator's runs a program's own module is what is compiled, the stdlib's modules stay on pyi's loop; every code object of the module must
+have its compiled function (pyi's own count at the load), and those that ran compiled are counted as they first run (`corepy.Logged`, the log's `ran`
+lines): the difference is what the program never calls, or calls only while a tool watches.
+
+### 32.21 Decisions (Python; not ruled, what is built carries the recommendation)
+
+**DECISION MC-15: the walk for a graph.** (a) **A second walk, `managedc.graph`, beside the structured one, sharing the emitter and the interface's
+ideas**; (b) the graph made structured first (a loop over a switch, or a relooper), then 32.4's walk: every `sK` a cell or a frame's slot, and handlers
+that enter loops from the side need copies of blocks; (c) cf's blocks as continuation functions of the walk: a call a branch. *Recommended: (a).*
+
+**DECISION MC-16: a handler in the same function.** (a) **Jumped to, after `AotHandle` does what pyi's loop does at a handler**; (b) always
+returned to the loop, which enters the function again at the handler: no line written twice (about ten are), and a `try` in a loop costs a write-back, a
+return and an entry each time. *Recommended: (a).*
+
+**DECISION MC-17: generators.** (a) **A split at each yield over pyi's frame**; (b) a goroutine, as Scheme's `dc.*` prompts. *Recommended: (a).*
+
+**DECISION MC-18: locals.** (a) **In the frame, always**; (b) in Go variables, written back at calls: any call may reach `sys._getframe`,
+`locals()` or a debugger, so nearly every instruction would write them back. *Recommended: (a)*, (b) for a local a proof shows no call can see.
+
+### 32.22 The controls (Python)
+
+`bin/lib/core/managed-python sample`: the refusals (`managed-refused.edn`'s `:python` units, eight); `python_run_sample`, `python_run_own`,
+`python_run_ir` (§31.8's fixtures) and `managed_python` compiled, their stdout, stderr and status against pyi's loop on the same IR, every code object of theirs with its
+compiled function and no frame entered with another number of values than it has; then `managed_python` with a fault in the compiler, each to be found:
+
+| mutant | the fault | found by |
+|---|---|---|
+| `drop-edge` | an error inside a `try` is not looked at | an `except` that is not entered |
+| `skip-handler` | an exception leaves the frame past its handlers | a `finally` that does not run |
+| `lose-value` | a yield writes None for the lowest waiting value | a generator's list whose parts waited over a yield |
+| `swap-args` | a call's first two arguments in the wrong order | the first call of two |
+| `swap-keywords` | a call's keywords' names in the wrong order | `f(1, c=3, b=4)` |
+| `no-poll` | the breaker not looked at at a loop's turn | a signal in `while True: pass`: the loop never ends |
+| `no-test-line` | a test stores no line | a `__bool__` that reads its caller's line |
+| `no-drop-line` | a dropped value stores no line | a generator closed by `break` and by `return`, its `finally` reading its caller's line |
+| `no-call-look` | tracing not looked at after a call | a tool set by a call in a function without a branch: its lines' events |
+| `no-block-look` | tracing not looked at at a block's start | a tool set inside `a + 1`, then a branch: the lines after it |
+
+The last five are the non-author review's: each fault was one no program of the first list showed, and `no-drop-line` was the compiler as it stood.
+`managed_python` is also run by **pyi's own AOT** (`managed-python`'s `mp_aot`: in pycore's module, without the C libraries' packages) against pyi's loop, which found two
+faults of `arbace.python.aot`, mended with it: the same missing line, and a method's pair left as two values in a frame that goes to pyi's loop
+(`x.m(enable_trace())`: "object is not callable"). The pair is now one value there, `AotBindMethod`'s, and no pair waits over an instruction of `AotExec`'s.
+
+`bin/lib/core/managed-python essential` judges the essential list by CPython's records.
+
+### 32.23 As built (Python)
+
+amd64; the host shared with other agents' runs (load about 28 to 45).
+
+- **Whole**: the walk of blocks (`managedc.graph`, 298 lines), the target (335), ten lines of the machine's steps beside pyi's (`py/aot_unit.go`), §31.8's 32 instructions
+  called where they are. `bin/core-kernel managed-compile python [run|essential|sample|speed]`.
+- **Compiled, nothing run**: of the 29 units py-own-1222 left in its store, 28; the other is §26's probe of a stack changed below its
+  prompt's depth, refused by name as it must be.
+- **Run**: the essential list, 21 of 21 programs with CPython's recorded output and status; of their own 278 code objects 277 ran compiled,
+  counted at each one's first run (the other is never called), no fallback to pyi. The four fixtures as pyi's loop: 23 of 23 code
+  objects ran, 85 of 90, 50 of 55 and 1 of 1; in `managed_python` 23 frames go to the loop, counted: the ones a tool set by
+  `sys.settrace` watches. The ten mutants are found. `managed_python` by pyi's own AOT is pyi's loop's output too, but for the row
+  32.20 names.
+- **Speed**, `python_run_speed.py`, the least of five interleaved runs, wall milliseconds, load 25:
+
+| | compiled | the evaluator | pyi's loop | pyi's own AOT |
+|---|---:|---:|---:|---:|
+| the program | 429 | 697 | 515 | 427 |
+| an empty program (the start) | 93 | 80 | 93 | 102 |
+
+  Without the start: 0.54 of the evaluator's time, 0.80 of the loop's, 1.03 of pyi's own AOT's. The essential list's programs are
+  nearly all start and measure nothing.
+- **No specialisation** (int, float, a list's index): the essential list asks for none. Every operation is pyi's generic function, so
+  that is where a next step for speed would look; no profile was taken.
+- **Not compiled**: the standard library's modules (pyi's loop runs them, as under the evaluator), source compiled while the program runs. A module with a code object
+  the walk refuses is named with it and left to pyi's loop whole; the build's other modules are compiled.
+- **Early events** (32.12's, asked by OCaml's review): none here. The line is one store at the instruction, after its operands, and is never left.
 
 ## 33. CR9: the emitter, core to Java forms (`arbace.kernel.cljemit`, c2j's successor)
 

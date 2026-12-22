@@ -1,0 +1,153 @@
+#!/bin/bash
+# Python programs compiled ahead of time through the core (doc/core/SPEC.md §32.20; arbace.kernel.managedc.python over
+# arbace.kernel.managedc.graph): each FILE.py's module compiled to its IR and lowered (§26), its unit to a Go package, printed by
+# repr/go into pycore's module (bin/lib/core/python-build) and linked with pyi's runtime into one driver, .tmp/core-python/mc/NAME, which runs a
+# program as pycore does (bin/lib/core/python-run's py_side): its own module compiled, the modules it imports on pyi's loop.
+#   managed-python [-o NAME] FILE.py|FILE.ir...  the driver of these programs; MANAGEDC_MUTANT=NAME a control's fault. A module refused is
+#                                           named with its code object and left to pyi's loop, the others compiled, and the status is 1
+#   managed-python run FILE.py [ARGS...]    built, then run
+#   managed-python essential [--reps R]     the essential list (test/python/essential-aot.txt), compiled, judged by CPython's records
+#   managed-python sample                   the fixtures against pyi's loop, the refusals, the mutants of §32.22 each found
+#   managed-python speed [R]                python_run_speed.py: compiled, on the evaluator, on pyi's loop, by pyi's own AOT
+set -euo pipefail
+root=$(cd "$(dirname "$0")/../../.." && pwd); main=$root; work=$root/.tmp/core-python/mc
+case $root in */.tmp/worktrees/*) main=${root%%/.tmp/worktrees/*} ;; esac
+. "$root/bin/lib/tmpdir.bash"; . "$root/bin/lib/tools.bash"; . "$root/bin/lib/host.bash"; . "$root/bin/lib/core/python-run"
+goroot=${ARBACE_GOROOT:-/root/tamago-go} mod=$root/.tmp/core-python/mod
+mp_die() { echo "managed-python: $1" >&2; [ -z "${2:-}" ] || tail -20 "$2" >&2; exit 1; }
+mp_tool() { arbace_tool -m arbace.kernel.managedc.python "$@" 2>&1 | { grep -v 'Reflection warning\|recur arg for primitive\|Auto-boxing' || true; }; }
+
+# mp_units W < LIST (ID TAB FILE.py|FILE.ir): W/ir.tsv (ID TAB IR) and W/units.tsv (IR TAB UNIT.core)
+mp_units() {
+  local w=$1 id f; mkdir -p "$w"; : > "$w/srcs"; : > "$w/irs"
+  while IFS=$'\t' read -r id f; do case $f in *.ir) printf '%s\t%s\n' "$id" "$f" >> "$w/irs" ;; *) printf '%s\t%s\n' "$id" "$f" >> "$w/srcs" ;; esac; done
+  py_ir "$w" < "$w/srcs" || return 1
+  [ ! -s "$w/noir.tsv" ] || mp_die "no IR: $(head -1 "$w/noir.tsv")"
+  cat "$w/irs" >> "$w/ir.tsv"
+  py_units "$py_store/units" "$w/index.tsv" < "$w/ir.tsv" || return 1
+  awk -F'\t' '$3 != "unit"' "$w/index.tsv" | grep . >&2 && mp_die "a module without a unit"
+  cut -f1 "$w/index.tsv" | awk -v s="$py_store/units" '{ print s "/" $1 ".ir\t" s "/" $1 ".core" }' > "$w/units.tsv"
+}
+
+# mp_ran LOG: how many code objects of the compiled module ran compiled (corepy's Logged)
+mp_ran() { awk '$1 == "ran" { r[$2] = 1 } END { print length(r) }' "$1"; }
+
+# mp_link W NAME: W/units.tsv compiled and linked: $work/NAME; W/refused the modules refused
+mp_link() {
+  local w=$1 name=$2 st=0
+  rm -rf "$w/src" "$w/print" "${mod:?}/pymc/prog"
+  mp_tool emit "$root" "$w/src" "$w/units.tsv" > "$w/emit.log" || { st=$?; mp_die "not compiled: $(tail -1 "$w/emit.log")"; }
+  sed -n 's/^refused\t/managed-python: not compiled: /p' "$w/emit.log" > "$w/refused"; cat "$w/refused" >&2
+  cut -f1 "$w/emit.log" | grep '^arbace/pymc/m' > "$w/packages" || mp_die "nothing compiled"
+  mp_tool main "$w/src" $(cat "$w/packages") > "$w/main.log" || mp_die "no main" "$w/main.log"
+  "$root/bin/build-go" --print-only --module arbace --layout lines --work "$w/print" "$w/src" > "$w/print.log" 2>&1 || mp_die "the Go forms do not print" "$w/print.log"
+  mkdir -p "$mod/pymc"; cp -r "$w/print/mod/pymc/." "$mod/pymc/"
+  mp_go "$name" ./pymc/prog "$w/build.log"
+  while read -r f; do rm -rf "${mod:?}/pymc/${f##*/}"; done < "$w/packages"
+}
+
+# mp_go NAME PACKAGE LOG: $work/NAME built from pycore's module
+mp_go() {
+  (cd "$mod" && env GOROOT="$goroot" GOTOOLCHAIN=local GOFLAGS= GOWORK=off GO111MODULE=on GOPROXY=off CGO_ENABLED=0 GOENV=off \
+     GOCACHE="${CORE_PYTHON_GOCACHE:-$py_store/gocache}" GOMAXPROCS="${GOMAXPROCS:-4}" "$goroot/bin/go" build -p 2 -trimpath -o "$work/$1" "$2") > "$3" 2>&1 \
+    || mp_die "go build" "$3"
+}
+
+# mp_aot FILE.py NAME: FILE by pyi's own AOT (arbace.python.aot program), in pycore's module, so without the C libraries' packages: $work/NAME
+mp_aot() {
+  local w=$work/$2.d f; rm -rf "$w"; mkdir -p "$w"
+  arbace_tool -m arbace.python.aot program "$1" "$w/src" p_core "$PY_LIB" "$w/cache" > "$w/aot.log" 2>&1 || mp_die "pyi's AOT" "$w/aot.log"
+  "$root/bin/build-go" --print-only --module arbace --layout lines --work "$w/print" "$w/src" > "$w/print.log" 2>&1 || mp_die "the Go forms do not print" "$w/print.log"
+  mkdir -p "$mod/pyaot"; cp -r "$w/print/mod/pyaot/." "$mod/pyaot/"
+  sed -i '/_ "arbace\/\(pybz2\|pylzma\|pyzstd\|pysqlite3\|pysqlite\|pyctypes\|pytls\|clib[^"]*\|pyssl\)"/d' "$mod"/pyaot/p_core/prog/*.go
+  mp_go "$2" ./pyaot/p_core/prog "$w/build.log"
+  for f in "$w"/print/mod/pyaot/*; do rm -rf "${mod:?}/pyaot/${f##*/}"; done
+}
+
+case ${1:-} in
+  run|essential|sample|speed) verb=$1; shift ;;
+  *) verb=build ;;
+esac
+mkdir -p "$work"; py_env
+case $verb in
+  build|run)
+    name=prog; [ "${1:-}" != -o ] || { name=$2; shift 2; }
+    [ $# -ge 1 ] || { sed -n 's/^#   //p' "$0" >&2; exit 2; }
+    n=$([ $verb = run ] && echo 1 || echo $#)
+    for f in "${@:1:$n}"; do printf '%s\t%s\n' "$(basename "$f")" "$(realpath "$f")"; done > "$work/$name.list"
+    mp_units "$work/$name.d" < "$work/$name.list"; mp_link "$work/$name.d" "$name"
+    if [ $verb = build ]; then echo "built $work/$name ($(wc -l < "$work/$name.d/packages") modules, $(wc -l < "$work/$name.d/refused") refused)"; [ ! -s "$work/$name.d/refused" ]; exit; fi
+    f=$(realpath "$1"); shift; st=0
+    PY_DRIVER=$work/$name py_side "$work/$name.d" run "" "$(cut -f2 "$work/$name.d/ir.tsv")" "$f" "$@"
+    cat "$work/$name.d/run.out"; cat "$work/$name.d/run.err" >&2; exit "$(cat "$work/$name.d/run.rc")" ;;
+  essential)
+    grep -v '^#' "$root/test/python/essential-aot.txt" | grep . | while read -r id; do
+      case $id in synth/*) f=$root/test/python/synth/${id#synth/} ;; *) f=$root/test/python/$id ;; esac; printf '%s\t%s\n' "$id" "$f"; done > "$work/essential.list"
+    w=$work/essential.d; mp_units "$w" < "$work/essential.list"; mp_link "$w" essential
+    mkdir -p "$w/runs"; : > "$w/runs.tsv"; : > "$w/ran.tsv"
+    while IFS=$'\t' read -r id f; do
+      nm=$(echo "$id" | tr / _) ir=$(awk -F'\t' -v i="$id" '$1 == i { print $2 }' "$w/ir.tsv")
+      n=$(cut -f2 "$py_store/units/$(sha256sum < "$ir" | cut -c1-32).idx")
+      PY_DRIVER=$work/essential py_side "$w/runs" "$nm" "" "$ir" "$f"
+      # its own code objects compiled: pyi's count of those it loaded with a function (a module refused: none); then those that ran
+      nat=$(awk '$1 == "stats" { if ($3 > n) n = $3 } END { print n + 0 }' "$w/runs/$nm.log"); own=ok; [ "$nat" -ge "$n" ] || own=noattach
+      printf '%s\t%s\t%s\n' "$id" "$n" "$(mp_ran "$w/runs/$nm.log")" >> "$w/ran.tsv"
+      o=$(py_outcome "$w/runs" "$nm"); t=$(cat "$w/runs/$nm.time")
+      printf '%s\t%s\t%s\t%s\t%s\t%s\t0\t\t%s\t0\t%s\t%s\n' "$id" "$o" "$o" "$t" "$t" "$nat" "$n" "$own" "$(py_fallbacks "$w/runs" "$nm")" >> "$w/runs.tsv"
+    done < "$work/essential.list"
+    (cd "$root" && arbace_tool -m arbace.kernel.python run-judge "$w/runs.tsv" "$root/test/python/ref-cpython314.edn" "$root/test/python/golden" \
+       "$root/test/python/check-aot-linux-amd64.edn" "$w/rows.tsv") > "$w/judge.out" 2> "$w/judge.err" || true
+    awk -F'\t' -v ran="$(awk -F'\t' '{ s += $3 } END { print s + 0 }' "$w/ran.tsv")" '{ n++; c += $11; if ($2 == "equal" && $3 == "pass") p++; else print "   " $1 ": " $3 ", " $2 " " $13 " " $14 " " $15 }
+      END { printf "managed-python essential: %d of %d programs compiled have their records'"'"' output and status, %d of their own %d code objects ran compiled (the others were not called), no other fallback to pyi\n", p, n, ran, c; exit p != n }' "$w/rows.tsv" ;;
+  sample)
+    # judged against pyi's loop (pycore, no units) on the same IR text; then a fault in the compiler, each to be found in managed_python.py
+    d=$root/test/core/kernel bad=0 w=$work/sample.d; mkdir -p "$w/runs"
+    mp_tool refused "$root" "$d/managed-refused.edn" || bad=1
+    for n in python_run_sample python_run_own python_run_ir managed_python; do
+      case $n in *_ir) printf '%s\t%s\n' "$n" "$d/$n.ir" ;; *) printf '%s\t%s\n' "$n" "$d/$n.py" ;; esac; done > "$work/sample.list"
+    mp_units "$w" < "$work/sample.list"; mp_link "$w" sample
+    while IFS=$'\t' read -r n ir; do
+      py_side "$w/runs" "$n.loop" "" "$ir" "$d/$n.py"; PY_DRIVER=$work/sample py_side "$w/runs" "$n" "" "$ir" "$d/$n.py"
+      c=$(cut -f2 "$py_store/units/$(sha256sum < "$ir" | cut -c1-32).idx") nat=$(awk '$1 == "stats" { if ($3 > n) n = $3 } END { print n + 0 }' "$w/runs/$n.log")
+      if [ "$(py_outcome "$w/runs" "$n")" = "$(py_outcome "$w/runs" "$n.loop")" ] && cmp -s "$w/runs/$n.err" "$w/runs/$n.loop.err" && [ "$nat" -ge "$c" ]; then
+        echo "   ok   $n compiled: pyi's loop's output, $(mp_ran "$w/runs/$n.log") of $c code objects ran; fallbacks $(py_fallbacks "$w/runs" "$n" | tr '\t' ' ')"
+      else bad=1; echo "   FAIL $n compiled: status $(cat "$w/runs/$n.rc"), not pyi's loop's (or $nat of $c code objects compiled)"; fi
+    done < "$w/ir.tsv"
+    ! grep -l misfit "$w"/runs/*.log || { bad=1; echo "   FAIL a frame entered with another number of values"; }
+    printf 'managed_python\t%s\n' "$d/managed_python.py" > "$work/mutant.list"; ir=$(awk -F'\t' '$1 == "managed_python" { print $2 }' "$w/ir.tsv")
+    for m in drop-edge skip-handler lose-value swap-args swap-keywords no-poll no-test-line no-drop-line no-call-look no-block-look; do
+      mp_units "$work/mutant.d" < "$work/mutant.list"; MANAGEDC_MUTANT=$m mp_link "$work/mutant.d" mutant
+      CORE_PYTHON_TIMEOUT=20 PY_DRIVER=$work/mutant py_side "$w/runs" "$m" "" "$ir" "$d/managed_python.py"
+      if [ "$(py_outcome "$w/runs" "$m")" = "$(py_outcome "$w/runs" managed_python.loop)" ]; then bad=1; echo "   FAIL mutant $m not found"
+      else echo "   ok   mutant $m found: status $(cat "$w/runs/$m.rc"), $({ diff "$w/runs/$m.out" "$w/runs/managed_python.loop.out" || true; } | grep '^[<>]' | head -1 | cut -c1-100)"; fi
+    done
+    rm -f "$work/mutant"
+    # pyi's own AOT of the same program: a method's pair while a tool is set, the line a dropped generator sees. The row of a tool set
+    # inside an operator is left out: pyi's AOT looks only at a jump's target, not at the block a test falls into (SPEC.md §32.20)
+    mp_aot "$d/managed_python.py" sampleaot
+    PY_DRIVER=$work/sampleaot py_side "$w/runs" aot "" "$d/managed_python.py"
+    for m in aot managed_python.loop; do sed -i "/^seen ('branch'/d" "$w/runs/$m.out"; done
+    if [ "$(py_outcome "$w/runs" aot)" = "$(py_outcome "$w/runs" managed_python.loop)" ]; then echo "   ok   managed_python by pyi's own AOT: pyi's loop's output"
+    else bad=1; echo "   FAIL managed_python by pyi's own AOT: $({ diff "$w/runs/aot.out" "$w/runs/managed_python.loop.out" || true; } | grep '^[<>]' | head -2 | cut -c1-200)"; fi
+    [ "$bad" = 0 ] || { echo "managed-python sample: failed"; exit 1; }
+    echo "managed-python sample: the refusals, 4 programs, 10 mutants, pyi's own AOT" ;;
+  speed)
+    # the least of R runs each, interleaved, wall milliseconds with the process's start (an empty program's beside them)
+    d=$root/test/core/kernel w=$work/speed.d r=${1:-5}; mkdir -p "$w/runs"; echo pass > "$w/empty.py"
+    printf 'speed\t%s\nempty\t%s\n' "$d/python_run_speed.py" "$w/empty.py" > "$work/speed.list"
+    mp_units "$w" < "$work/speed.list"; mp_link "$w" speed
+    py_units "$py_store/units" "$w/idx" < "$w/ir.tsv"
+    mp_aot "$d/python_run_speed.py" speedaot; mp_aot "$w/empty.py" emptyaot
+    for n in speed empty; do
+      f=$d/python_run_speed.py x=$work/speedaot; [ $n = speed ] || f=$w/empty.py x=$work/emptyaot
+      ir=$(awk -F'\t' -v n=$n '$1 == n { print $2 }' "$w/ir.tsv"); : > "$w/$n.times"
+      for _ in $(seq "$r"); do for s in compiled evaluator loop aot; do
+        case $s in compiled) PY_DRIVER=$work/speed py_side "$w/runs" $n.$s "" "$ir" "$f" ;; evaluator) py_side "$w/runs" $n.$s "$(py_store_index $n "$w/idx")" "$ir" "$f" ;;
+          loop) py_side "$w/runs" $n.$s "" "$ir" "$f" ;; aot) PY_DRIVER=$x py_side "$w/runs" $n.$s "" "$f" ;; esac
+        cmp -s "$w/runs/$n.$s.out" "$w/runs/$n.compiled.out" || echo "   FAIL $n on the $s: another output"
+        printf '%s\t%s\n' $s "$(cat "$w/runs/$n.$s.time")" >> "$w/$n.times"
+      done; done
+      awk -F'\t' -v n=$n '!($1 in m) || $2 < m[$1] { m[$1] = $2 } END { printf "   %s: compiled %d ms, the evaluator %d, pyi'"'"'s loop %d, pyi'"'"'s AOT %d\n", n, m["compiled"], m["evaluator"], m["loop"], m["aot"] }' "$w/$n.times"
+    done
+    echo "managed-python speed: the least of $r, load $(cut -d' ' -f1-3 /proc/loadavg)" ;;
+esac

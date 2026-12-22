@@ -1,0 +1,136 @@
+/* c-byval-1222: the quiet comparison __builtin_isunordered and the classifications (isnormal, isinf_sign, fpclassify; isnan, isinf,
+   isfinite and signbit beside them) of a long double, with the exceptions they raise: none, as gcc 15.2's. ci converted the operand to
+   double: LDBL_MAX was an infinity, 1e-320L no normal number, and FE_OVERFLOW, FE_UNDERFLOW and FE_INEXACT were raised.
+   A row's value is the call's times 100 plus FE_ALL_EXCEPT's bits. Status 0 when ci agrees with gcc 15.2 (x86-64, -O0, 2026-12-22),
+   else the first check that failed (no output: no libc but fenv's functions). */
+int feclearexcept(int), fetestexcept(int);
+static int fails, n, calls;
+static __attribute__((noinline)) void check(long got, long want) { n++; if (got != want && !fails) fails = n; }
+#define C(e, want) do { calls = 0; feclearexcept(0x3d); long v_ = (e); check(v_ * 100 + fetestexcept(0x3d), want); } while (0)
+#define CLASS(x) __builtin_fpclassify(1, 2, 3, 4, 5, x)
+static long double count(long double x) { calls++; return x; }
+
+int main(void) {
+  volatile long double ONE = 1.0L, MAX = __LDBL_MAX__, MIN = __LDBL_MIN__, SUB = 1e-4950L, TINY = 1e-320L, BIG = 1e400L, THIRD = 1.0L / 3, INF = __builtin_infl(), NAN_ = __builtin_nanl(""), ZERO = -0.0L;
+  volatile double d1 = 1.5, dn = __builtin_nan(""), ds = 1e-310;
+  volatile _Float128 q3 = 1.0F128 / 3, qm = __FLT128_MAX__, qn = __builtin_nanf128(""), qs = 1e-4960F128;
+  volatile _Decimal32 e32 = 1e-95DF; volatile _Decimal64 e64 = 1.5DD, t64 = 9e-384DD; volatile _Decimal128 e128 = 1e6144DL, t128 = 9e-6144DL;
+  C(__builtin_isunordered(ONE, ONE), 0);
+  C(__builtin_isunordered(MAX, ONE), 0);
+  C(__builtin_isunordered(ONE, MAX), 0);
+  C(__builtin_isunordered(SUB, THIRD), 0);
+  C(__builtin_isunordered(TINY, BIG), 0);
+  C(__builtin_isunordered(THIRD, THIRD), 0);
+  C(__builtin_isunordered(NAN_, MAX), 100);
+  C(__builtin_isunordered(MAX, NAN_), 100);
+  C(__builtin_isunordered(INF, NAN_), 100);
+  C(__builtin_isunordered(INF, INF), 0);
+  C(__builtin_isunordered(ZERO, SUB), 0);
+  C(__builtin_isunordered(MAX, 1.0), 0);
+  C(__builtin_isunordered(THIRD, 1), 0);
+  C(__builtin_isunordered(dn, MAX), 100);
+  C(__builtin_isunordered(dn, 1.0f), 100);
+  C(__builtin_isunordered(d1, d1), 0);
+  C(__builtin_isunordered(q3, ONE), 0);
+  C(__builtin_isunordered(qm, q3), 0);
+  C(__builtin_isunordered(qn, 1.0), 100);
+  C(__builtin_isunordered(1, dn), 100);
+  C(__builtin_isunordered(count(NAN_), count(ONE)) + 10 * calls, 2100);
+  C(__builtin_isnan(MAX), 0);
+  C(__builtin_isnan(MIN), 0);
+  C(__builtin_isnan(SUB), 0);
+  C(__builtin_isnan(TINY), 0);
+  C(__builtin_isnan(THIRD), 0);
+  C(__builtin_isnan(INF), 0);
+  C(__builtin_isnan(-INF), 0);
+  C(__builtin_isnan(NAN_), 100);
+  C(__builtin_isnan(ZERO), 0);
+  C(__builtin_isinf(MAX), 0);
+  C(__builtin_isinf(MIN), 0);
+  C(__builtin_isinf(SUB), 0);
+  C(__builtin_isinf(TINY), 0);
+  C(__builtin_isinf(THIRD), 0);
+  C(__builtin_isinf(INF), 100);
+  C(__builtin_isinf(-INF), 100);
+  C(__builtin_isinf(NAN_), 0);
+  C(__builtin_isinf(ZERO), 0);
+  C(__builtin_isfinite(MAX), 100);
+  C(__builtin_isfinite(MIN), 100);
+  C(__builtin_isfinite(SUB), 100);
+  C(__builtin_isfinite(TINY), 100);
+  C(__builtin_isfinite(THIRD), 100);
+  C(__builtin_isfinite(INF), 0);
+  C(__builtin_isfinite(-INF), 0);
+  C(__builtin_isfinite(NAN_), 0);
+  C(__builtin_isfinite(ZERO), 100);
+  C(__builtin_isnormal(MAX), 100);
+  C(__builtin_isnormal(MIN), 100);
+  C(__builtin_isnormal(SUB), 0);
+  C(__builtin_isnormal(TINY), 100);
+  C(__builtin_isnormal(THIRD), 100);
+  C(__builtin_isnormal(INF), 0);
+  C(__builtin_isnormal(-INF), 0);
+  C(__builtin_isnormal(NAN_), 0);
+  C(__builtin_isnormal(ZERO), 0);
+  C(__builtin_isinf_sign(MAX), 0);
+  C(__builtin_isinf_sign(MIN), 0);
+  C(__builtin_isinf_sign(SUB), 0);
+  C(__builtin_isinf_sign(TINY), 0);
+  C(__builtin_isinf_sign(THIRD), 0);
+  C(__builtin_isinf_sign(INF), 100);
+  C(__builtin_isinf_sign(-INF), -100);
+  C(__builtin_isinf_sign(NAN_), 0);
+  C(__builtin_isinf_sign(ZERO), 0);
+  C(!!__builtin_signbit(MAX), 0);
+  C(!!__builtin_signbit(MIN), 0);
+  C(!!__builtin_signbit(SUB), 0);
+  C(!!__builtin_signbit(TINY), 0);
+  C(!!__builtin_signbit(THIRD), 0);
+  C(!!__builtin_signbit(INF), 0);
+  C(!!__builtin_signbit(-INF), 100);
+  C(!!__builtin_signbit(NAN_), 0);
+  C(!!__builtin_signbit(ZERO), 100);
+  C(__builtin_isnormal(d1), 100);
+  C(__builtin_isnormal(dn), 0);
+  C(__builtin_isnormal(ds), 0);
+  C(__builtin_isnormal(q3), 100);
+  C(__builtin_isnormal(qm), 100);
+  C(__builtin_isnormal(qs), 0);
+  C(__builtin_isinf_sign(d1), 0);
+  C(__builtin_isinf_sign(dn), 0);
+  C(__builtin_isinf_sign(ds), 0);
+  C(__builtin_isinf_sign(q3), 0);
+  C(__builtin_isinf_sign(qm), 0);
+  C(__builtin_isinf_sign(qs), 0);
+  C(__builtin_isnormal(e64), 100);
+  C(__builtin_isnormal(e32), 100);
+  C(__builtin_isnormal(e128), 100);
+  C(__builtin_isnormal(t64), 0);
+  C(__builtin_isnormal(-__builtin_infd64()), 0);
+  C(__builtin_isinf_sign(e64), 0);
+  C(__builtin_isinf_sign(e32), 0);
+  C(__builtin_isinf_sign(e128), 0);
+  C(__builtin_isinf_sign(t64), 0);
+  C(__builtin_isinf_sign(-__builtin_infd64()), -100);
+  C(CLASS(e64), 300);
+  C(CLASS(t64), 400);
+  C(CLASS(t128), 400);
+  C(CLASS(e128 * 0), 500);
+  C(CLASS(-__builtin_infd32()), 200);
+  C(CLASS(__builtin_nand128("")), 100);
+  C(CLASS(MAX), 300);
+  C(CLASS(MIN), 300);
+  C(CLASS(SUB), 400);
+  C(CLASS(TINY), 300);
+  C(CLASS(THIRD), 300);
+  C(CLASS(INF), 200);
+  C(CLASS(NAN_), 100);
+  C(CLASS(ZERO), 500);
+  C(CLASS(d1), 300);
+  C(CLASS(ds), 400);
+  C(CLASS(dn), 100);
+  C(CLASS(q3), 300);
+  C(CLASS(qs), 400);
+  C(CLASS(qm), 300);
+  return fails > 255 ? 255 : fails;
+}
