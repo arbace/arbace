@@ -996,6 +996,10 @@ their Clojure meaning. New:
   `label`, `break`, `continue` and `return` remain for the rest.
 - `do`-`while`: `(loop [] body (when c (recur)))`; a `continue` in it goes to the test, so the
   body is wrapped: `(loop [] (label :body ... (break :body) ...) (when c (recur)))`.
+- A `for` whose `continue` leaves a `try` that has a `finally` or resources, or whose update can throw what the `try` catches, has its
+  body wrapped the same way and its update after it, since Java's update runs after the `finally` and outside the `catch` (JLS
+  14.14.1.3): `(loop [i 0] (when c (label :for-body ... (break :for-body) ...) (recur (unchecked-inc-int i))))`, or the `while` with
+  the update's forms after the label. A `continue` of an outer loop with the same label in reach makes the inner one `:for-body-2`.
 - **`for-each`** is Java's enhanced `for`. On an array it loops over the array with an index; on
   an `Iterable` it calls `iterator()`, `hasNext()` and `next()`, casting each element to the
   binding's type if that is not `Object`, as javac does. A primitive binding over an `Iterable`

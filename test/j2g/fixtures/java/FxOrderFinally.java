@@ -105,4 +105,45 @@ public class FxOrderFinally {
     Node h = new Node(1, new Node(2, new Node(3, null))); int k = 0;
     for (Node n = h; n != null && k < 9; n = n.next) { k++; try { if (n.v < 9) continue; p("no"); } finally { p(n.v); if (n.v == 1) n.next = n.next.next; } } return end();
   }
+
+  // a continue to an outer loop out of an inner one of the same shape; the finally's own continue; what the update throws, which no
+  // catch of the body may take
+  public static String tDeepLabels() {
+    a: for (int i = 0; i < 3; i++) {
+      b: for (int j = 0; j < 3; j++) {
+        try {
+          for (int k = 0; k < 3; k++) { try { if (k == 1) { if (j == 1) continue a; continue b; } p("k" + k); } finally { p(i + "" + j + "" + k); } }
+        } finally { p("j" + j + i); }
+      }
+      p("no");
+    }
+    return end();
+  }
+  public static String tFinallyOverridesContinue() {
+    int n = 0;
+    a: for (int i = 0; i < 3; i++) { for (int j = 0; j < 3; j++) { try { if (j == 0) continue a; } finally { p(i + ":" + j); if (n++ < 2) continue; } p("x"); } }
+    return end() + n;
+  }
+  public static String tDeepField() {
+    a: for (f = 0; f < 3; f++) { for (int j = 0; j < 3; j += f + 1) { try { if (j == f) continue a; if (j < 9) continue; p("no"); } finally { p(f + ":" + j); } } p("fell"); }
+    return end();
+  }
+  public static String tUpdateNotCaught() {
+    int z = 0; try { for (int i = 1; i < 6; i = i / z) { try { if (i < 9) continue; p("no"); } catch (ArithmeticException e) { p("caught"); break; } p("no2"); } }
+    catch (ArithmeticException e) { p("AE"); } return end();
+  }
+  public static String tUpdateNotCaughtField() {
+    Node h = new Node(1, null); try { for (Node n = h, m = h; n != null || m != null; n = n.next, m = n.next) { try { if (n.v < 9) continue; p("no"); } catch (NullPointerException e) { p("caught"); break; } p("no2"); } }
+    catch (NullPointerException e) { p("NPE"); } return end();
+  }
+  public static String tDoInDo() {
+    int i = 0, j; a: do { j = 0; do { try { if (j == 1) continue a; if (j < 9) continue; p("no"); } finally { p(i + ":" + j); } } while (j++ < 2); p("fell"); } while (i++ < 2); return end();
+  }
+  public static String tPatternFor() {
+    Object o = "a"; for (int n = 0; o instanceof String t && n < 4; o = n > 2 ? null : t + n, n++) { try { if (n < 2) continue; p("b" + t); } finally { p(t); } p("a"); } return end();
+  }
+  public static String tBreakBesideContinue() {
+    for (int i = 0; i < 9; i++) { try { if (i == 1) continue; if (i == 3) break; p("b"); } finally { p(i); } switch (i) { case 0: continue; case 2: p("two"); break; default: p("no"); } p("e"); } return end();
+  }
+  public static String tNoCondition() { for (int i = 0; ; i++) { try { if (i < 2) continue; if (i == 3) break; p("b"); } finally { p(i); } p("e"); } return end(); }
 }

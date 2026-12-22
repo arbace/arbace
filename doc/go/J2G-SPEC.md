@@ -2429,7 +2429,7 @@ right side (JLS 15.26: the array reference and index of `a[i] = f()` are evaluat
 `f()`).
 
 **As corrected (branch j2g-order-1222, 2026-12-22).** The two rules above decided from the nodes alone, and four orders of
-Java's were lost, in silence. The fixtures `test/j2g/fixtures/java/FxOrder*.java` hold the family (212 steps, each a string in
+Java's were lost, in silence. The fixtures `test/j2g/fixtures/java/FxOrder*.java` hold the family (229 steps, each a string in
 which every operand says its name, the answers java 26's); `bin/j2g-check order --controls` runs them, with each rule below
 taken back in a copy.
 
@@ -2467,10 +2467,12 @@ taken back in a copy.
 checks `q` first, and the `NullPointerException` wins. Which receivers gc sees through depends on its inliner, so the cure would be a
 temporary for each such argument of every interface call, for the choice between two exceptions.
 
-*Not j2g's*, found by the same fixtures and in the same file: the Java forms themselves put the update of a `for` loop inside the `try` that a
-`continue` leaves, so before its `finally` (JLS 14.14.1.3). It is seen whenever the update reads or writes what the `finally` does, or the
-loop's variable was assigned in the body: `i++` alone is enough. They also evaluate a compound assignment's array after an index that
-reassigns it (JLS 15.26.2). Both are `arbace.repr.java.convert`'s, at every level alike.
+*Not j2g's*, found by the same fixtures and cured in `arbace.repr.java.convert` (branch java-for-finally-1222, 2026-12-22), so at every
+level alike: the Java forms put the update of a `for` loop inside the `try` that a `continue` leaves, so before its `finally` (JLS
+14.14.1.3); now it stands after the body, `(label :for-body ...)`, whose break the `continue` is (doc/classes/SPEC.md, "Converter
+style"). They evaluated a compound assignment's array after an index that reassigns it (JLS 15.26.2); now a name the index can assign
+is read into a temporary first. Forms may still hold `(continue ARG ...)` inside a `try`: `FxOrderContinue.ae`, written as forms, keeps
+j2g's rule for them (§7.9.4).
 
 ### 7.3 Locals
 

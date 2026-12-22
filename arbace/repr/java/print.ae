@@ -4308,6 +4308,16 @@
                   0)]
         (recur (vec (concat (subvec todo 0 i) (subvec todo (inc i)))) (conj out (todo i)))))))
 
+(defn- for-body
+  "[KW FORMS MORE] of the forms xs of a for loop's body, (label :for-body FORM ...) MORE ...: the converter's of a loop with a
+  continue out of a try, (break :for-body) that continue and MORE the update. Else nil."
+  [xs]
+  (let [[l & more] xs]
+    (when (and (is? l 'label) (keyword? (second l)) (re-matches #"for-body(-\d+)?" (name (second l))))
+      [(second l) (drop 2 l) (vec more)])))
+
+(defn- for-body-env [env kw frame] (assoc-in env [:labels kw] {:java ::continue :frame frame}))
+
 (defn- recur-loop-lines [env [_ bv & body] frame]
   (let [pairs (partition 2 bv)
         jumps (loop-jumps body (:kw frame))
@@ -4336,9 +4346,11 @@
                                  (update-text env-b s a)))
             env' (push-loop env-b frame)
             inner (vec inner)
-            bl (if (seq inner)
-                 (vec (loop-tail env' (apply list 'do inner)))
-                 [])
+            [kw fb more] (for-body inner)
+            bl (cond
+                 (and kw (= 1 (count more)) (is? (first more) 'recur)) (vec (body-lines (for-body-env env' kw frame) fb :stmt))
+                 (seq inner) (vec (loop-tail env' (apply list 'do inner)))
+                 :else [])
             ;; a body ending in (recur ...) falls to the update: no trailing break needed
             head (str "for (" init "; " (when c (ex-text env-b c P-ASSIGN)) "; " upd ")")
             head (str/replace head #"; \)$" ";)")]
@@ -4467,6 +4479,8 @@
                                  0)))
                     [body upd] [(subvec body 0 (- (count body) nupd)) (subvec body (- (count body) nupd))]
                     env' (push-loop env frame)
+                    [kw fb more] (for-body body)
+                    [body upd env'] (if kw [(vec fb) (into more upd) (for-body-env env' kw frame)] [body upd env'])
                     bl (body-lines env' body :stmt)
                     ct (temp-numbers c) bt (temp-numbers body)
                     for? (or (seq upd) (and (seq ct) (seq bt) (> (apply min ct) (apply max bt))))]

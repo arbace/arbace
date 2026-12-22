@@ -1567,7 +1567,14 @@
       (let [aa t
             af (coerce env (ex env (tr/f aa :indexed)) (erasure (attr/type-of (tr/f aa :indexed) :types/expr)))
             if (coerce env (ex env (tr/f aa :index)) (int-type))
-            [af b1] (if (and want-pure? (not (pure? af))) (let [s (gensym! env "arr")] [s [s af]]) [af []])
+            ;; Java's array is the one read before the index (JLS 15.26.2): a name the index can assign is read once too, not
+            ;; a local never assigned nor a final field
+            again? (and (some #(#{:APPLY :NEWCLASS :ASSIGN} (tr/tag %)) (all-trees (tr/f aa :index)))
+                        (let [x (tr/skip-parens (tr/f aa :indexed))]
+                          (or (not (tr/is? x :IDENT))
+                              (let [s (attr/sym x :hoist)]
+                                (not (or (m/has-flag? s d/FINAL) (and (m/local? s) (not (mutable? s)))))))))
+            [af b1] (if (and want-pure? (or again? (not (pure? af)))) (let [s (gensym! env "arr")] [s [s af]]) [af []])
             [if b2] (if (and want-pure? (not (pure? if))) (let [s (gensym! env "i")] [s [s if]]) [if []])]
         {:get (list (h env 'aget) af if) :set (fn [v] (list (h env 'aset) af if v))
          :t (erasure (attr/type-of aa :types/expr)) :binds (into b1 b2)})
@@ -2701,9 +2708,19 @@
     (note! :form/while)
     (loop-done env ctx t (apply list (h env 'while) c body)))))
 
+(defn- body-label!
+  "The label of loop t's body, whose break is t's continue: default, or default-2, ... when a continue in t goes to an
+  enclosing loop whose body, or which itself, has the same."
+  [env t default]
+  (let [taken (set (for [li (:loops env) target [(:tree li) [:body (:tree li)]]
+                         :let [kw (:kw (get @(:lbl env) (norm-target target)))]
+                         :when (and kw (has-continue? t (:tree li)))]
+                     (name kw)))]
+    (label-kw! env [:body t] (first (remove taken (cons default (map #(str default "-" %) (iterate inc 2))))))))
+
 (defn- do-loop [env ctx t]
   (let [li {:tree t :kind :do}
-        _ (label-kw! env [:body t] "do-body")
+        _ (body-label! env t "do-body")
         env' (push-loop env li)
         body (stmts env' {:fall [] :jumps {[:continue t] []} :vpos nil} [(tr/f t :body)])
         body (if (label-used? env [:body t])
@@ -2726,6 +2743,38 @@
           lhs (some-> lhs tr/skip-parens)]
       (when (tr/is? lhs :IDENT)
         [(attr/local-of lhs :assigned) e]))))
+
+(defn- quiet-step?
+  "Can for-loop update expression statement s, of a primitive local alone, throw nothing?"
+  [s]
+  (let [[sym e] (step-update s)]
+    (and sym (prim? (m/stype sym))
+         (case (tr/tag e)
+           (:PREINC :PREDEC :POSTINC :POSTDEC) true
+           (:DIV_ASG :MOD_ASG) false
+           (eval-safe? (tr/f e :rhs))))))
+
+(defn- update-after-try?
+  "Must for loop t's update stand after its body, not at each continue: one leaves a try whose finally, or whose resources'
+  close, runs before the update (JLS 14.14.1.3, 14.20.2), or whose catches would catch what the update throws?"
+  [t]
+  (let [loud? (not-every? quiet-step? (tr/f t :step))]
+    (boolean
+      (and (seq (tr/f t :step))
+           (some #(and (tr/is? % :TRY)
+                       (or (and (or (tr/f % :finalizer) (seq (tr/f % :resources))) (has-continue? % t))
+                           (and loud? (seq (tr/f % :catchers)) (has-continue? (tr/f % :body) t))))
+                 (all-trees (tr/f t :body)))))))
+
+(defn- labelled-body
+  "The forms of the body of for loop t whose update stands after it (update-after-try?): (label K ...), a continue its break;
+  K :for-body, by which the printer knows the update, or :for_body, a Java label, where it prints the label itself."
+  [env t default]
+  (body-label! env t default)
+  (let [body (stmts (push-loop env {:tree t :kind :do}) {:fall [] :jumps {[:continue t] []} :vpos nil} [(tr/f t :body)])]
+    (if (label-used? env [:body t])
+      (do (note! :form/label) [(apply list (h env 'label) (label-kw! env [:body t] default) body)])
+      body)))
 
 (defn- recur-style? [t]
   (let [init (tr/f t :init)
@@ -2759,9 +2808,11 @@
                   (let [update (mapv #(ex-stmt e (tr/f % :expr)) (tr/f t :step))
                         next (conj update '(recur))
                         li {:tree t :kind :while :update update}]
-                    (do-form (stmts (push-loop e li)
-                                    {:fall next :jumps {[:continue t] next [:break t] []} :vpos nil}
-                                    [(tr/f t :body)]))))
+                    (do-form (if (update-after-try? t)
+                               (concat (labelled-body e t "for_body") next)
+                               (stmts (push-loop e li)
+                                      {:fall next :jumps {[:continue t] next [:break t] []} :vpos nil}
+                                      [(tr/f t :body)])))))
         l (wrap-label env t (list (h env 'loop) [] (cond-form env' (tr/f t :cond) body-fn (fn [_] nil))))]
     (note! :form/loop)
     (into (cond
@@ -2788,7 +2839,9 @@
           rec (apply list 'recur args)
           li {:tree t :kind :recur :args args}
           env'' (push-loop env' li)
-          body (stmts env'' {:fall [rec] :jumps {[:continue t] [rec] [:break t] []} :vpos nil} [(tr/f t :body)])
+          body (if (update-after-try? t)
+                 (conj (vec (labelled-body env' t "for-body")) rec)
+                 (stmts env'' {:fall [rec] :jumps {[:continue t] [rec] [:break t] []} :vpos nil} [(tr/f t :body)]))
           c (when (tr/f t :cond) (test-form env' (ex env' (tr/f t :cond))))]
       (note! :form/loop)
       (loop-done env ctx t (list (h env 'loop) bv
@@ -2807,7 +2860,9 @@
           update (mapv #(ex-stmt env' (tr/f % :expr)) (tr/f t :step))
           li {:tree t :kind :while :update update}
           env'' (push-loop env' li)
-          body (stmts env'' {:fall [] :jumps {[:continue t] []} :vpos nil} [(tr/f t :body)])
+          body (if (update-after-try? t)
+                 (vec (labelled-body env' t "for-body"))
+                 (stmts env'' {:fall [] :jumps {[:continue t] []} :vpos nil} [(tr/f t :body)]))
           body (if (or (cn? (tr/f t :body)) (has-continue? (tr/f t :body) t)) (into body update) body)
           c (if (tr/f t :cond) (test-form env' (ex env' (tr/f t :cond))) true)
           w (wrap-label env t (apply list (h env 'while) c body))]

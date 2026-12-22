@@ -83,7 +83,8 @@ comes back as Java:
   the rest (`(do (when c (return x)) ...)` stays as written);
 - `loop`/`recur` is a `for` (all declarators of one type; the updates ordered so that Java's
   sequential update gives recur's parallel values), `(loop [] ... (when c (recur)))` a
-  `do`-`while` (`(break :do-body)` its `continue`), a pattern condition a `while`; a `while`
+  `do`-`while` (`(break :do-body)` its `continue`), a body `(label :for-body ...)` with the update after it a `for`'s
+  (`(break :for-body)` its `continue`), a pattern condition a `while`; a `while`
   whose last statements hold increments the converter keeps unhoisted is a `for` with them as
   its update, and one whose condition's temporaries were made after its body's a `for` too
   (javac's order, which the temporaries' numbers record);
