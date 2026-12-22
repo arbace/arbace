@@ -4062,18 +4062,24 @@
             (throw (ex-info what {:what what :refused (keyword (str/lower-case (:code m)))}))))))))
 
 (defn- check-mutability!
-  "Item 312 (doc/core/SPEC.md §15.5, E0596 and E0594): within a run with no record, THIR (a function's, a closure's, a
+  "Item 312 (doc/core/SPEC.md §15.5, E0596 and E0594; item 424, E0381): within a run with no record, THIR (a function's, a closure's, a
   static's, a constant's or an inline const's body (item 426), with its PARAMS' patterns) of one of the program's own
   bodies (*unsafety-unit* bound): the first place borrowed mutably or assigned that rustc's borrow checker finds not
   mutable (arbace.rust.front.mutability) refuses the body with rustc's code, words and place (a macro's expansion's at its
   outermost call's site, *expn-sites*, as rustc's primary span), {:refused :e0596} or {:refused :e0594}, which build-run raises to the program's refusal; a record's run and the
-  library's bodies are not checked"
+  library's bodies are not checked. Item 424: and the first use of a binding not definitely initialized (E0381,
+  mutability/check-init), the first error by its place (rustc's borrowck emits its buffered errors sorted by span)"
   [thir params]
   (when (and *refuse-unresolved* *unsafety-unit*)
-    (when-let [e (first (mutability/check thir params))]
-      (let [sp (or (:span e) (when-let [m (:mark e)] (some-> (get *expn-sites* m) vec)) (:near e))
-            what (str (:code e) ": " (:words e) " --> " (span-at sp))]
-        (throw (ex-info what {:what what :refused (keyword (str/lower-case (:code e)))}))))))
+    (let [at (fn [e] (or (:span e) (when-let [m (:mark e)] (some-> (get *expn-sites* m) vec)) (:near e)))
+          es (concat (mutability/check thir params) (mutability/check-init thir (boolean (:check-overflow (st)))))
+          k (fn [e] (let [sp (at e)]
+                      (cond (and (vector? sp) (= 4 (count sp))) (into [0 ""] sp)
+                            (and (vector? sp) (= 5 (count sp))) (into [0 (str (first sp))] (subvec sp 1))
+                            :else [1 "" 0 0 0 0])))]
+      (when-let [e (first (sort-by k es))]
+        (let [what (str (:code e) ": " (:words e) " --> " (span-at (at e)))]
+          (throw (ex-info what {:what what :refused (keyword (str/lower-case (:code e)))})))))))
 
 (defn build-const
   "construct_const: a constant's or a static's body (its initializer into the return place), its temporaries without a

@@ -847,8 +847,9 @@ carry the notice where they port code):
     `rustc_trait_selection/src/traits/{select,project,fulfill}.rs`, `rustc_middle/src/ty/{typeck_results,adjustment}.rs`; judge
     `typeck_check.ae`.
   - `arbace/rust/front/unsafety.ae` (queue 827): `rustc_mir_build/src/{check_unsafety,diagnostics}.rs`.
-  - `arbace/rust/front/mutability.ae` (item 312): `rustc_borrowck/src/{lib,borrowck_errors}.rs`,
-    `rustc_borrowck/src/diagnostics/{mutability_errors,mod}.rs`.
+  - `arbace/rust/front/mutability.ae` (items 312 and 424): `rustc_borrowck/src/{lib,borrowck_errors}.rs`,
+    `rustc_borrowck/src/diagnostics/{mutability_errors,mod,conflict_errors}.rs`,
+    `rustc_mir_build/src/builder/{expr/as_operand,matches/mod}.rs`.
   - `arbace/rust/front/build.ae`, `arbace/rust/front/build_run.ae`, `arbace/rust/front/passes.ae`,
     `arbace/rust/front/capture_check.ae` and the helper's `--captures`: `rustc_hir_analysis/src/check/region.rs`,
     `rustc_middle/src/middle/region.rs`, `rustc_mir_build/src/{thir/cx,thir/pattern,builder}/`,

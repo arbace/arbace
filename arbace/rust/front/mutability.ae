@@ -4,7 +4,12 @@
 ;; compiler/rustc_borrowck/src/diagnostics/mutability_errors.rs (report_mutability_error's item and reason),
 ;; diagnostics/mod.rs (describe_place_with_options) and borrowck_errors.rs (cannot_borrow_path_as_mutable_because, E0596;
 ;; cannot_assign, E0594), over the THIR places compiler/rustc_mir_build's builder makes them from (a static's StaticRef,
-;; static_ptr_ty); item 312. rustc is dual-licensed MIT OR Apache-2.0 (LICENSE.md, "Rust (rustc 1.99.1)").
+;; static_ptr_ty); item 312. Item 424's initialization check (E0381): rustc_borrowck's lib.rs
+;; (check_if_full_path_is_moved, check_if_path_or_child_is_moved over MaybeUninitializedPlaces, InitializationRequiringAction's
+;; verbs, uninitialized_error_reported: one error a local), diagnostics/conflict_errors.rs (report_use_of_moved_or_uninitialized:
+;; E0381 where no move reaches; report_use_of_uninitialized's words, is_init_reachable, ConditionVisitor), the places from
+;; compiler/rustc_mir_build's builder (as_operand's temporary at the operand's span, expr_into_pattern, lower_scrutinee's
+;; PlaceMention, build_binary_op's Asserts) and rustc_mir_dataflow's move paths (a StorageDead a move). rustc is dual-licensed MIT OR Apache-2.0 (LICENSE.md, "Rust (rustc 1.99.1)").
 
 (ns arbace.rust.front.mutability
   "Item 312 (doc/core/SPEC.md §15.5, E0596 and E0594): the mutability of a place borrowed mutably or assigned, rustc's borrow
@@ -30,6 +35,18 @@
   main's rustc, data/rf312's m3), an assignment to a binding (E0384, the dataflow's), another crate's static. The caller
   checks functions', closures' and statics' bodies (a static's initializer is borrow-checked as a fn's: main's rustc,
   data/rf312's m1), constants' and inline consts' too (item 426: data/rf312's m4, E0596 alone).
+
+  Item 424 (E0381, check-init): a use (a read or a move at the operand's place, a shared, mutable or raw borrow at the
+  borrow's) of a binding declared by a `let` without an initializer where it may be uninitialized on a path reaching the use:
+  `used binding `x` isn't initialized` (no assignment of it), `.. isn't initialized on any path leading to this point` (none
+  reaching), `.. is possibly-uninitialized` (one reaching: on a path, or later in the use's basic block, is_init_reachable's
+  dominance). A flow over THIR's structured control: `if`, `match`, `&&` and `||` join their arms, a `break` its target's
+  state, `return`, `continue` and an expression of type `!` end the path (unreachable code is not judged). Left (SPEC §15.5,
+  decisions): a binding assigned inside a loop, captured by a closure, assigned in a match guard, a match's or an `if let`'s
+  scrutinee or a destructuring `let`'s or `let _`'s initializer, partially assigned or compound-assigned while uninitialized,
+  moved (E0382's), and a `let` without an initializer of any pattern but a binding.
+
+    (check-init THIR OVERFLOW)   the E0381 errors, as check's
 
     (check THIR PARAMS)   the errors found, in visiting order: [{:code \"E0596\"|\"E0594\" :words W :span SPAN :mark M :near N}]
                           (SPAN nil where the expression has no place of its own, a macro's expansion: M its expansion's
@@ -185,3 +202,267 @@
   (binding [*found* (atom []) *binds* (body-bindings thir params)]
     (walk thir)
     @*found*))
+
+;; ---------------------------------------------------------------------------------------------
+;; Item 424 (E0381): a use of a binding not definitely initialized
+
+(def ^:dynamic ^:private *st* nil)       ; atom: the flow state, nil where unreachable, else {var {:u maybe-uninit :m maybe-moved :i #{init span}}}
+(def ^:dynamic ^:private *tracked* nil)  ; atom: {var name}, the bindings declared by a `let` without an initializer, judged
+(def ^:dynamic ^:private *off* nil)      ; atom: the bindings the check leaves (a shape not judged: SPEC §15.5)
+(def ^:dynamic ^:private *bb* nil)       ; atom: the basic block's count (each terminator of MIR's ends one)
+(def ^:dynamic ^:private *ord* nil)      ; atom: the events' count
+(def ^:dynamic ^:private *breaks* nil)   ; atom: {break target, the state joined}
+(def ^:dynamic ^:private *inits* nil)    ; atom: {var [{:span S :bb B :ord O}]}: every assignment of the binding
+(def ^:dynamic ^:private *errs* nil)     ; atom: {var error}, the first use found uninitialized of each binding
+(def ^:dynamic ^:private *overflow* nil) ; whether `+`, `-`, `*`, shifts and negation assert (the body's overflow checks)
+
+(defn- peel [x] (if (= :scope (:k x)) (recur (:value x)) x))
+
+(defn- place-kind? [x] (contains? #{:var-ref :field :index :deref :upvar-ref} (:k (peel x))))
+
+(defn- place-root
+  "The binding at a place's root (a VarRef under field, index and deref projections), else nil"
+  [x]
+  (let [x (peel x)]
+    (case (:k x)
+      :var-ref (:id x)
+      (:field :index) (when (place-kind? (:lhs x)) (place-root (:lhs x)))
+      :deref (when (place-kind? (:arg x)) (place-root (:arg x)))
+      nil)))
+
+(defn- judged? [v] (and (some? v) (contains? @*tracked* v) (not (contains? @*off* v))))
+(defn- off! [v] (when (some? v) (swap! *off* conj v)))
+(defn- bump! [] (swap! *bb* inc))
+(defn- ord! [] (swap! *ord* inc))
+
+(defn- join
+  "Two states where control flow meets (nil: unreachable)"
+  [a b]
+  (cond (nil? a) b (nil? b) a
+        :else (merge-with (fn [p q] {:u (or (:u p) (:u q)) :m (or (:m p) (:m q)) :i (into (:i p) (:i q))}) a b)))
+
+(defn- int-ty? [t] (and (vector? t) (contains? #{:int :uint} (first t))))
+(defn- signed-ty? [t] (and (vector? t) (= :int (first t))))
+
+(defn- at-span
+  "The place an event of X is reported at: X's own span when it names one, else the nearest placed one"
+  [x]
+  (if (placed? (:span x)) (:span x) *near*))
+
+(defn- use!
+  "A use (a read, a move, a borrow) of place P, reported at X's place: E0381 where P's binding may be uninitialized on a path
+  here (MaybeUninitializedPlaces) and no move of it reaches (E0382's, not judged); a move of a non-Copy place marks it moved"
+  [p x move?]
+  (let [v (place-root p)]
+    (when (and (judged? v) @*st*)
+      (let [s (get @*st* v)]
+        (cond (nil? s) nil
+              (:m s) (off! v)
+              (:u s) (when-not (contains? @*errs* v)
+                       (swap! *errs* assoc v {:var v :span (when (placed? (:span x)) (:span x)) :mark (:expn-mark x) :near *near*
+                                              :at (at-span x) :i (:i s) :bb @*bb* :ord (ord!)}))
+              :else (when (and move? (not (try (tc/copy-type? (:ty (peel p))) (catch Throwable _ false))))
+                      (swap! *st* assoc-in [v :m] true)))))))
+
+(defn- init!
+  "An assignment X of the whole binding V"
+  [v x]
+  (let [sp (at-span x)]
+    (swap! *inits* update v (fnil conj []) {:span sp :bb @*bb* :ord (ord!)})
+    (when (and @*st* (contains? @*st* v))
+      (swap! *st* update v (fn [s] {:u false :m false :i (conj (:i s) sp)})))))
+
+(declare ev ev-block)
+
+(defn- ev-place-operands
+  "The operands a place's projections evaluate (an index, a deref's base that is no place), in as_place's order: an index's
+  bounds check ends its block"
+  [x]
+  (let [x (peel x)]
+    (case (:k x)
+      :field (if (place-kind? (:lhs x)) (ev-place-operands (:lhs x)) (ev (:lhs x)))
+      :index (do (if (place-kind? (:lhs x)) (ev-place-operands (:lhs x)) (ev (:lhs x))) (ev (:index x)) (bump!))
+      :deref (if (place-kind? (:arg x)) (ev-place-operands (:arg x)) (ev (:arg x)))
+      nil)))
+
+(defn- ev-scrutinee
+  "A match's or an `if let`'s scrutinee: a place is mentioned, and read only by the patterns' tests and bindings, whose places
+  are not judged: its binding left"
+  [s]
+  (if (place-kind? s)
+    (do (ev-place-operands s) (off! (place-root s)))
+    (ev s)))
+
+(defn- ev-assign-lhs
+  "An assignment's left side, after its right: the whole binding initialized; a projection's or a deref's of a binding that
+  may be uninitialized (E0381's partial assignment, or a use of the pointer) left"
+  [lhs x]
+  (let [p (peel lhs) v (place-root lhs)]
+    (cond (and (= :var-ref (:k p)) (judged? v)) (init! v x)
+          (judged? v) (do (ev-place-operands lhs) (when (some-> @*st* (get v) :u) (off! v)))
+          (place-kind? lhs) (ev-place-operands lhs)
+          :else (ev lhs))))
+
+(defn- asserts?
+  "Whether a binary operator OP of type T (or a negation) ends its block with an Assert (build_binary_op's checked operation,
+  a division's zero and overflow checks)"
+  [op t]
+  (and (int-ty? t) (or (contains? #{"Div" "Rem"} op) (and *overflow* (contains? #{"Add" "Sub" "Mul" "Shl" "Shr"} op)))))
+
+(defn- ev [x]
+  (when (map? x)
+    (binding [*near* (if (placed? (:span x)) (:span x) *near*)]
+      (case (:k x)
+        :scope (if (place-kind? x) (do (ev-place-operands x) (use! x x true)) (ev (:value x)))
+        (:var-ref :field :index :deref) (do (ev-place-operands x) (use! x x true))
+        (:borrow :raw-borrow) (let [a (:arg x)] (if (place-kind? a) (do (ev-place-operands a) (use! a x false)) (ev a)))
+        :assign (do (ev (:rhs x)) (ev-assign-lhs (:lhs x) x))
+        :assign-op (let [v (place-root (:lhs x))]
+                     (ev (:rhs x))
+                     (if (judged? v)
+                       (do (ev-place-operands (:lhs x))
+                           (if (some-> @*st* (get v) :u) (off! v) (when (= :var-ref (:k (peel (:lhs x)))) (init! v x))))
+                       (if (place-kind? (:lhs x)) (ev-place-operands (:lhs x)) (ev (:lhs x))))
+                     (when (asserts? (:op x) (:ty (peel (:lhs x)))) (bump!)))
+        :binary (do (ev (:lhs x)) (ev (:rhs x)) (when (asserts? (:op x) (:ty x)) (bump!)))
+        :unary (do (ev (:arg x)) (when (and *overflow* (= "Neg" (:op x)) (signed-ty? (:ty x))) (bump!)))
+        :logical (do (ev (:lhs x)) (bump!)
+                     (let [s1 @*st*] (ev (:rhs x)) (reset! *st* (join s1 @*st*)))
+                     (bump!))
+        :let (do (ev-scrutinee (:expr x)) (bump!))
+        :if (do (ev (:cond x)) (bump!)
+                (let [s0 @*st*]
+                  (ev (:then x))
+                  (let [s1 @*st*]
+                    (reset! *st* s0) (bump!)
+                    (when (:else x) (ev (:else x)))
+                    (reset! *st* (join s1 @*st*))
+                    (bump!))))
+        :match (do (ev-scrutinee (:scrutinee x)) (bump!)
+                   (let [s0 @*st*
+                         outs (mapv (fn [a] (reset! *st* s0) (bump!)
+                                      (when (:guard a) (ev (:guard a)))
+                                      (ev (:body a))
+                                      @*st*)
+                                    (:arms x))]
+                     (reset! *st* (reduce join nil outs))
+                     (bump!)))
+        :loop (let [t [(:tsi x) :node]]
+                (bump!) (ev (:body x))
+                (reset! *st* (get @*breaks* t)) (bump!))
+        :break (do (ev (:value x)) (swap! *breaks* update (:label x) join @*st*) (reset! *st* nil))
+        :continue (reset! *st* nil)
+        :return (do (ev (:value x)) (reset! *st* nil))
+        :block (let [b (:block x)]
+                 (ev-block b)
+                 (when (:targeted-by-break b)
+                   (reset! *st* (join @*st* (get @*breaks* (:region b))))
+                   (bump!)))
+        :adt (do (doseq [[_ f] (:fields x)] (ev f))
+                 (when-let [b (:base x)] (if (place-kind? b) (do (ev-place-operands b) (off! (place-root b))) (ev b))))
+        :closure nil
+        (:call :inline-asm :yield) (do (doseq [y (children x)] (ev y)) (bump!))
+        (doseq [y (children x)] (ev y)))
+      (when (= [:never] (:ty x)) (reset! *st* nil)))))
+
+(defn- declare!
+  "A `let` without an initializer: a binding pattern's binding uninitialized (judged), any other pattern's left"
+  [pat]
+  (if (and (= :binding (:k pat)) (some? (:var pat)) (= :no (:by-ref pat)) (nil? (:sub pat)))
+    (let [v (:var pat)]
+      (swap! *tracked* assoc v (str (:name pat)))
+      (when @*st* (swap! *st* assoc v {:u true :m false :i #{}})))
+    (doseq [v (keys (bindings pat))] (off! v))))
+
+(defn- ev-block [b]
+  (when (map? b)
+    (doseq [s (:stmts b)]
+      (binding [*near* (if (placed? (:span s)) (:span s) *near*)]
+        (case (:k s)
+          :expr (ev (:expr s))
+          :let (if-let [init (:init s)]
+                 (let [pat (:pattern s)]
+                   (cond (and (= :binding (:k pat)) (= :no (:by-ref pat)) (nil? (:sub pat))) (ev init)
+                         ;; (`let _ = x;` mentions its place, a destructuring reads it by its bindings' places: not judged)
+                         (place-kind? init) (do (ev-place-operands init) (off! (place-root init)))
+                         :else (ev init))
+                   (when (:else s)
+                     (bump!)
+                     (let [s0 @*st*] (ev-block (:else s)) (reset! *st* s0))))
+                 (declare! (:pattern s)))
+          nil)))
+    (ev (:expr b))))
+
+(defn- left-bindings
+  "The bindings the check leaves from the start (SPEC §15.5, decisions): assigned inside a loop (the loop's back edge),
+  captured by a closure, assigned in a match guard"
+  [thir]
+  (let [acc (atom #{})
+        assigned (fn [x] (for [y (tree-seq coll? seq x) :when (and (map? y) (#{:assign :assign-op} (:k y)))
+                               :let [v (place-root (:lhs y))] :when v] v))]
+    (doseq [y (tree-seq coll? seq thir) :when (map? y)]
+      (case (:k y)
+        :loop (swap! acc into (assigned (:body y)))
+        :closure (swap! acc into (keep place-root (concat (:upvars y) (map first (:fake-reads y)))))
+        :match (doseq [a (:arms y) :when (:guard a)] (swap! acc into (assigned (:guard a))))
+        nil))
+    @acc))
+
+(defn- span4 [sp] (cond (and (vector? sp) (= 4 (count sp))) [nil sp] (and (vector? sp) (= 5 (count sp))) [(first sp) (subvec sp 1)] :else nil))
+(defn- span-lt [a b] (let [[fa a] (span4 a) [fb b] (span4 b)] (and a b (= fa fb) (neg? (compare a b)))))
+(defn- span-contains [a b]
+  (let [[fa [al1 ac1 al2 ac2]] (span4 a) [fb [bl1 bc1 bl2 bc2]] (span4 b)]
+    (and al1 bl1 (= fa fb) (<= (compare [al1 ac1] [bl1 bc1]) 0) (<= (compare [bl2 bc2] [al2 ac2]) 0))))
+
+(defn- condition-errors
+  "ConditionVisitor's spans for binding V over THIR: the `if`s and `match`es with an arm assigning V and another not"
+  [thir v]
+  (let [inits? (fn [x] (boolean (some #(and (map? %) (= :assign (:k %)) (= :var-ref (:k (peel (:lhs %)))) (= v (:id (peel (:lhs %)))))
+                                      (tree-seq coll? seq x))))
+        lo-hi (fn [sp] (second (span4 sp)))]
+    (vec (for [y (tree-seq coll? seq thir) :when (map? y)
+               sp (case (:k y)
+                    :if (let [a (inits? (:then y)) b (and (:else y) (inits? (:else y)))
+                              [_ _ l2 c2] (lo-hi (:span y)) [_ _ tl2 tc2] (lo-hi (:span (:then y))) [el1 ec1] (lo-hi (:span (:else y)))
+                              f (first (span4 (:span y)))
+                              mk (fn [s] (if f (into [f] s) s))]
+                          (cond (and a (nil? (:else y))) [(:span (:cond y)) (when l2 (mk [l2 c2 l2 c2]))]
+                                (and a (not b)) [(when (and tl2 el1) (mk [tl2 tc2 el1 ec1]))]
+                                (and b (not a)) [(:span (:cond y))]
+                                :else []))
+                    :match (let [rs (mapv inits? (:arms y))]
+                             (if (and (some true? rs) (not (every? true? rs)))
+                               (for [[a r] (map vector (:arms y) rs) :when (and (not r) (not= :return (:k (peel (:body a)))))] (:span a))
+                               []))
+                    [])
+               :when sp]
+           sp))))
+
+(defn- init-words
+  "report_use_of_uninitialized's words for error E of binding V: `isn't initialized` (no assignment of it but one holding the
+  use), `isn't initialized on any path leading to this point` (assignments, none reaching the use), `is possibly-uninitialized`
+  (one reaching it: on a path to it, or after it in its basic block, is_init_reachable's dominance)"
+  [thir e]
+  (let [v (:var e) sp (:at e)
+        all (get @*inits* v)
+        later (for [i all :when (and (= (:bb i) (:bb e)) (> (:ord i) (:ord e)))] (:span i))
+        reach (into (set (filter placed? (:i e))) (filter placed? later))
+        all-spans (set (filter placed? (map :span all)))
+        filtered? (some #(and (span-lt sp %) (not (span-contains % sp))) (condition-errors thir v))
+        counted (if filtered? [] (remove #(span-contains % sp) reach))]
+    (str "used binding `" (get @*tracked* v) "` "
+         (cond (seq counted) "is possibly-uninitialized"
+               (and (some #(not (span-contains % sp)) all-spans) (empty? reach)) "isn't initialized on any path leading to this point"
+               :else "isn't initialized"))))
+
+(defn check-init
+  "Item 424: MaybeUninitializedPlaces' E0381 over THIR (a body's expression as build's mirror makes it): each use (a read, a
+  move, a shared, mutable or raw borrow) of a binding declared by a `let` without an initializer where it may be uninitialized
+  on a path reaching the use, the first of each binding, in the order of their places: [{:code \"E0381\" :words W :span SPAN
+  :mark M :near N}] (as check's). OVERFLOW: whether the body checks overflow (its Asserts end blocks)"
+  [thir overflow]
+  (binding [*st* (atom {}) *tracked* (atom {}) *off* (atom (left-bindings thir)) *bb* (atom 0) *ord* (atom 0)
+            *breaks* (atom {}) *inits* (atom {}) *errs* (atom {}) *overflow* overflow *near* nil]
+    (ev thir)
+    (vec (for [e (sort-by :ord (vals @*errs*)) :when (not (contains? @*off* (:var e)))]
+           {:code "E0381" :words (init-words thir e) :span (:span e) :mark (:mark e) :near (:near e)}))))
