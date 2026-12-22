@@ -67,3 +67,36 @@ let () = register "ml_box_free" (fun b -> scm_show "box freed"; b.n <- -1)
 type holder = { f : int -> int }
 let () = register "ml_hold" (fun f -> { f })
 let () = register "ml_held" (fun h x -> h.f x)
+
+(* the interface types of cr8-types (§36.19) for Python's column (§36.20, CR8-T12 to CR8-T18): trio's probes, OCaml's calls of
+   Python's, and a list of boxes *)
+external ( mod ) : int -> int -> int = "%modint"
+let () = register "ml_u64_succ" (fun (n : int) -> n + 1)
+let () = register "ml_f32_half" (fun (x : float) -> x /. 2.)
+let () = register "ml_char_succ" (fun (c : int) -> c + 1)
+type ('a, 'b) result = Ok of 'a | Error of 'b
+type color = Red | Green | Blue
+let () = register "ml_opt_succ" (fun (o : int option) -> match o with None -> None | Some n -> Some (n + 1))
+let () = register "ml_res_flip" (fun (r : (int, string) result) -> match r with Ok n -> Error n | Error s -> Ok s)
+let () = register "ml_color_next" (fun c -> match c with Red -> Green | Green -> Blue | Blue -> Red)
+type point = { x : int; label : string }
+let () = register "ml_point_move" (fun (p : point) -> { x = p.x + 1; label = p.label ^ "'" })
+type person = { name : string; nick : string option }
+let () = register "ml_greet" (fun (p : person) -> match p.nick with None -> p.name | Some n -> n)
+let () = register "ml_divmod" (fun (a : int) (b : int) -> (a / b, a mod b))
+let () = register "ml_num_str" (fun (n : int) -> (n + 1, "o"))
+external py_u64_succ : int -> int = "py_u64_succ"
+external py_f32_half : float -> float = "py_f32_half"
+external py_char_up : int -> int = "py_char_up"
+external py_opt_succ : int option -> int option = "py_opt_succ"
+external py_res_flip : (int, string) result -> (string, int) result = "py_res_flip"
+external py_color_next : color -> color = "py_color_next"
+external py_point_move : point -> point = "py_point_move"
+external py_divmod : int -> int -> int * int = "py_divmod"
+let () = register "ml_rows_py" (fun () ->
+  (py_u64_succ 41, py_f32_half 3., py_char_up 97, py_opt_succ (Some 1), py_opt_succ None, py_res_flip (Ok 2),
+   py_color_next Red, py_point_move { x = 1; label = "o" }, py_divmod 7 2))
+let rec boxes k c = if k = c + 1 then [] else { n = k } :: boxes (k + 1) c
+let () = register "ml_boxes" (fun (c : int) -> boxes 1 c)
+let rec boxes_sum l = match l with [] -> 0 | b :: r -> b.n + boxes_sum r
+let () = register "ml_boxes_sum" boxes_sum
