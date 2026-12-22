@@ -26708,7 +26708,7 @@ arbace.repr.asm.arm64.lenc's `assemble` fills), decoder and encoder: `arbace.ker
 record's operands; `encode-word` fills the same runs back. A word no record holds has a reason: `:unallocated` (no record has its
 fixed bits) or `:operand` (each record that has them refuses it: a register field with no register of its class at its number, a
 logical immediate that is none, or a decoder method that fails). The judge, `bin/repr-asm --arch arm64 decode-check`: a word of
-each encoding class (test/asm/decode-classes-arm64.edn, 278 classes, 278 words) and five pinned words decoded to their record and
+each encoding class (test/asm/decode-classes-arm64.edn, 278 classes, 278 words) and eight pinned words decoded to their record and
 operands and encoded back to the same word; every class with a word; twelve controls, each failing by name: a register changed, a
 wrong width (sf flipped: ADDWri, not ADDXri), an immediate cut, a fixed bit flipped (ADRP, not ADDXri), an unallocated word
 claimed, a tie broken, stp's offset as its field's bits (126, not -2), a logical immediate that is none, a logical immediate with
@@ -26725,15 +26725,33 @@ form, and all must differ. The step `asm-arm64-decode` (:full, 32 s, 2.2 GiB).
 
 ### 42.2 On the core
 
-Every instruction is a word of 4 bytes; a section's last bytes short of a word are data. `:ops` are the decoder's; a branch's
-operand (B, BL, B.cond, BC.cond, CBZ, CBNZ, TBZ, TBNZ and FEAT_CMPBR's CB<cc>, in words) is `:target`, its place
-`OFF + 4 IMM`; the relocations that stand for it are R_AARCH64_TSTBR14, _CONDBR19, _JUMP26 and _CALL26. `:flow`: B a jump, BL
-and BLR (and the PAuth BLRA*) a call, BR (and BRA*) indirect, RET, RETA*, ERET* and DRPS a return, UDF a stop, the branches
-above a branch, the rest next. The fixture test/core/kernel/asm-arm64-sum128.edn (sum128 of RISC-V's fixture, and a function that
-calls it with a frame: 14 instructions, 2 functions, 5 blocks) with its `.core`, and ten controls in `asm-sample`: a register
-changed, a flag dropped (ADDS made ADD), a wrong width (the add of W registers), a W register in an X record, a branch's
-successors swapped, a call's place moved, an immediate beyond its field, a broken tie, a register and a record the table does not
-have.
+Every instruction is a word of 4 bytes; a section's last bytes short of a word are data, and so are the bytes after a `$d` mapping symbol
+until a `$x` (`:marks`). The instruction set's map is §40's, each function taking one map (`isas` `:asm-arm64`; `machines` 183). `:ops`
+are the decoder's. A branch's operand (B, BL, B.cond, BC.cond, CBZ, CBNZ, TBZ, TBNZ and FEAT_CMPBR's CB<cc>, in words) is `:target`,
+`:flow`'s `:pc`; **adr's (bytes) and the literal loads' (ldr, ldrsw and prfm, in words) are `:target` too, `:flow`'s `:ref`**: they name a
+place and go on, and the unit holds the place by name (`:to b3`, a block of the function or `[FUNCTION ...]`). **adrp is a number of pages
+from its own page**, the first half of a pair: with no relocation it is `:relative`, and an edit that moves the text is refused by its
+name, as are the PAuth returns' and AUTI*SPPCi's offsets. `:reloc`: R_AARCH64_LD_PREL_LO19, _ADR_PREL_LO21, _TSTBR14, _CONDBR19,
+_JUMP26 and _CALL26 stand for the relative operand (`:pc`); those and ABS64/32/16, PREL64/32/16, MOVW_UABS_G0 to G3,
+ADR_PREL_PG_HI21 (and _NC), ADD_ABS_LO12_NC, LDST8 to LDST128_ABS_LO12_NC and PLT32 name their symbol's place plus the addend; the
+GOT's and TLS's name an entry. `:flow`: B a jump, BL and BLR (and the PAuth BLRA*) a call, BR (and BRA*) indirect, RET, RETA*, ERET* and
+DRPS a return, UDF a stop, the branches above a branch, the rest next (test/core/kernel/mach-flow.edn: 7,484 records, 7,411 next).
+
+The fixtures: test/core/kernel/asm-arm64-sum128.edn (sum128 of RISC-V's fixture, and a function that calls it with a frame: 14
+instructions, 2 functions, 5 blocks) with ten controls in `asm-sample`: a register changed, a flag dropped (ADDS made ADD), a wrong width
+(the add of W registers), a W register in an X record, a branch's successors swapped, a call's place moved to a block inside its
+function, an immediate beyond its field, a broken tie, a register and a record the table does not have; and asm-arm64-places.edn
+(adr of its function's end, a literal of its own among its instructions behind `$d`, adrp and add by relocations, an adrp by a number,
+a jump back), whose edits are: a nop before the end that adr, the literal load and cbz name comes back as itself once the bare adrp is
+gone; the same with it kept, and a nop at the front, are refused by adrp's name.
+
+**Measured** (2026-12-22, stage 0, one process): musl 1.2.6's aarch64 libc.a (Alpine's musl-dev-1.2.6-r7, the host's, sha256 5fcac2cb...
+86c1; 1,350 members, read as bytes), 3,190 code sections, 2,126 functions and 84,192 instructions, every section equal, none refused, no
+byte undecoded: 2 min 7 s, 1.0 GiB. Its 10,052 relocations: CALL26 5,028, ADR_PREL_PG_HI21 2,056, ADD_ABS_LO12_NC 1,435, LDST64 752,
+JUMP26 486, LDST32 110, ADR_GOT_PAGE and LD64_GOT_LO12_NC 64 each, LDST128 40, LDST8 15, CONDBR19 2; and 570 of other sections on the
+code. The edits: a nop before the first instruction of each section came back as itself in 1,853 of 1,853 (the other 1,337 have none):
+1 min 35 s. The round trip found the decoder's one fault there: a 32-bit integer's fixed point scale (scvtf d0, w0, #2, fcvtzs w0, d31, #2;
+bit 15 fixed in the W records) was refused; it is two of the pinned words now.
 
 ### 42.3 Decisions, built as recommended, not ruled
 
@@ -26746,8 +26764,8 @@ have.
   to the instruction's place (OPERAND_PCREL: branches, ldr's literal, adr, adrp, the PAuth returns' offset) and the simm types
   (simm9, simm7s8, ...), in the field's units (stp's -16 is -2 of simm7s8); the bits an operand's value has from its record's
   fixed bits where LLVM's decoder puts them in (arith_extendlsl64's UXTX and SXTX, tbz_imm32_63's b5 of TBZX and TBNZX); the
-  value the encoder's method takes where it is not the field's (a fixed point's scale 64 - field, refused under 32 in the W
-  records; a vector's right shift BITS - field; the SVE inc/dec's field + 1; a vector shifter's amount 8 field; MOVI's and MVNI's
+  value the encoder's method takes where it is not the field's (a fixed point's scale 64 - field, its bit 5 fixed in the W
+  records, so a scale of 32 or fewer; a vector's right shift BITS - field; the SVE inc/dec's field + 1; a vector shifter's amount 8 field; MOVI's and MVNI's
   msl as 264 + 8 field, LLVM's MSL above the amount); a tied operand its tie's value again; an
   operand with no field 0; Rm_and_shift and Rm_and_extend (no type in the table) as two, the register first (a shifted one of
   Rn's class, an extended one GPR32).
@@ -26768,9 +26786,9 @@ have.
   immediate's immr its element's size ignores (main's rule, 2026-12-22: the operand holds the immediate without them), only when
   not zero. They change nothing the instruction does: the encoder's choice, never `:mods`. arm64 has no modifiers: its `:encode`
   refuses any.
-- **CRS23-A3-B6, which operand is `:target`.** The branches' alone (am_b_target, am_bl_target, am_brcond, am_tbrcond,
-  am_brcmpcond). adr, adrp, ldr's literal and the PAuth returns' offset stay plain numbers (§40.2), in the field's units (bytes,
-  pages, words). Without a relocation such a number is `:relative` (§40.1): the section is refused by name once its text has moved.
+- **CRS23-A3-B6, which operand is `:target`.** The branches' (am_b_target, am_bl_target, am_brcond, am_tbrcond, am_brcmpcond), and
+  since A1's cure adr's and the literal loads' (adrlabel, am_ldrlit), which answer `:ref`. adrp and the PAuth offsets stay plain
+  numbers in their field's units (pages, words), `:relative`: their place is a page, or a key's, not a place of the unit.
 - **CRS23-A3-B7, a64i as the second judge.** a64i decodes the base instructions alone (no SIMD beyond its own, no SVE, SME or
   system registers' names): a word a64i calls undefined that Arbace decodes is counted as "a64i has not", never a pass; the
   system records (MRS, MSR, MRRS, MSRR, SYS*, MSRpstate*) and those with features (`:preds`) are marked so, and a word a64i
