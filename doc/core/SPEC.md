@@ -26590,10 +26590,10 @@ They are the decoder's own flags and, beside them, every prefix of these that th
 side: a modifier may say nothing (`rep ret`), but a prefix with a meaning is never in `:enc`. What is taken to have none: `66` beside a
 REX.W and in `66 90`, a second one of the same prefix, the segments CS, DS, ES and SS, which 64-bit mode ignores.
 
-**A leading `lock` belongs to the instruction after it**, though LLVM's decoder reads it as one of its own. `LOCK_PREFIX` stands alone only
-where it cannot be joined: something goes past it (`je 1f; lock; 1: cmpxchg`), or no instruction follows it that takes one (`f0 f0`, undecoded
-bytes, the section's end). Level 2 refuses it, or reads it with the instruction it falls into. `xacquire` and `xrelease`, hints, are
-always records alone.
+**A leading `lock`, `rep` or `repne` belongs to the instruction after it**, though LLVM's decoder reads some of them as instructions of their
+own (`f0` always, `f2` and `f3` before a `lock` or an exchange). `LOCK_PREFIX`, `REP_PREFIX` and `REPNE_PREFIX` stand alone only where they cannot
+be joined: something goes past it (`je 1f; lock; 1: cmpxchg`), or no instruction follows it that takes one (`f0 f0`, undecoded bytes, the
+section's end). Level 2 refuses such a one, or reads it with the instruction it falls into.
 
 ### 41.3 `:enc`: the encoder's choice
 
@@ -26604,16 +26604,28 @@ A map, left out when the encoder's own answer is the bytes; the least that gives
 | `:prefix` | the prefixes before REX as written, in hexadecimal, when the encoder writes others or in another order (`66 90`, `66 66 2e 0f 1f 84`) |
 | `:ext` | the REX, REX2, VEX, XOP or EVEX bytes as written, when the encoder writes others: a REX that says nothing, a 3-byte VEX, a bit the table says the record ignores |
 | `:disp` | 8 or 32: the displacement's width, when the encoder takes a shorter one |
+| `:reg` | 1 to 7: the ModRM byte's reg field where the record reads none (`setcc`, `nop`) and it is not 0 |
 
 Bytes that no `:enc` gives are refused by name (`enc`), the section never lowered in part. Each encoding is decoded again, so an `:ext` that
 says another register, or a `:prefix` that says a modifier, is refused too.
 
+Of 60,000 strings of random bytes that begin with prefixes or escapes, 11 are refused so and the rest come back (18,522 of them as bytes that
+are no instruction). The 11: the ignored low bits of `lfence`, `mfence` and `sfence`; `mov` between AL and an absolute address under `67`,
+where LLVM's decoder reads 4 bytes and its encoder writes 8; one REX2; one record whose register the decoder names wrongly. No compiler or
+assembler writes these.
+
 ### 41.4 The judge
 
 `bin/core-kernel asm-sample` takes the fixtures `asm-amd64-*`. A fixture may carry its own controls (`:controls [[NAME WHAT CHANGE REASON]
-...]`, CHANGE a replacement in the unit's text or a byte of the section); `asm-amd64-sum128` is the function A7 begins with,
-`asm-amd64-enc` holds the kinds of `:mods` and `:enc`.
+...]`, CHANGE a replacement in the unit's text or a byte of the section).
 
+| fixture | holds |
+|---|---|
+| `asm-amd64-sum128` | the function A7 begins with; the controls on instructions, operands, successors |
+| `asm-amd64-enc` | the kinds of `:mods` and `:enc`, a prefix that a branch goes past, relocated calls and branches; the controls on them |
+| `asm-amd64-records` | one instruction of each record busybox and musl's libc use, with each `:mods` and kind of `:enc` it has there (550), and 50 of further kinds: 116 of the table's 291 kinds of record (encoding, form, opcode map) |
+
+@@CORPORA@@
 ### 41.5 Decisions (built as recommended, not ruled)
 
 | | decision | instead of |
