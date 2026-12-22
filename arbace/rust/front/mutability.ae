@@ -12,9 +12,9 @@
   mirror-expr) for the places whose answer is MIR's whatever its dataflow says: a place of field and array-index projections
   over
 
-    an immutable static of the crate (not `static mut`, not an extern block's): its StaticRef a `&T`, whose deref is never
-      mutable (a `&raw mut S`, `&mut S`, `addr_of_mut!(S)`, a mutable autoref of S or of a field or element of it: E0596
-      `cannot borrow immutable static item `S` as mutable`, `cannot borrow `S.f` as mutable, as `S` is an immutable static
+    an immutable static of the crate (not `static mut`): its StaticRef a `&T` (an extern block's a `*const T`), whose deref
+      is never mutable (a `&raw mut S`, `&mut S`, `addr_of_mut!(S)`, a mutable autoref of S or of a field or element of it:
+      E0596 `cannot borrow immutable static item `S` as mutable`, `cannot borrow `S.f` as mutable, as `S` is an immutable static
       item`; an assignment or compound assignment to it: E0594 `cannot assign to immutable static item `S``, `cannot assign
       to `S.f`, as `S` is an immutable static item`);
     a binding not declared `mut` that is initialized where it is bound (a parameter's, a `let` with an initializer, a match
@@ -26,12 +26,15 @@
 
   A miss is better than a false refusal, so these are not judged: a place through any other deref (a reference's, a raw
   pointer's, a Box's), a closure's captured variable and a closure's capture borrows (limit_capture_mutability), a match
-  guard (its bindings by reference for the guard), a `let` without an initializer (E0381 where it is used uninitialized),
-  an assignment to a binding (E0384, the dataflow's), an extern block's static and another crate's, and the initializers of
-  constants and statics (probes for main's rustc, .tmp/for-main/rf312 of item 312's round).
+  guard (its bindings by reference for the guard), a `let` without an initializer (E0381 where it is used uninitialized:
+  main's rustc, data/rf312's m3), an assignment to a binding (E0384, the dataflow's), another crate's static. The caller
+  checks functions', closures' and statics' bodies (a static's initializer is borrow-checked as a fn's: main's rustc,
+  data/rf312's m1), not constants' nor inline consts' (not answered yet).
 
-    (check THIR PARAMS)   the errors found, in visiting order: [{:code \"E0596\"|\"E0594\" :words W :span SPAN}]; PARAMS the
-                          body's parameters [{:pat P}]"
+    (check THIR PARAMS)   the errors found, in visiting order: [{:code \"E0596\"|\"E0594\" :words W :span SPAN :mark M :near N}]
+                          (SPAN nil where the expression has no place of its own, a macro's expansion: M its expansion's
+                          mark, N the nearest placed expression's or statement's span); PARAMS the body's parameters
+                          [{:pat P}]"
   (:require [arbace.rust.front.collect :as c] [arbace.rust.front.typeck :as tc] [arbace.string :as str]))
 
 (set! *warn-on-reflection* true)
@@ -58,12 +61,12 @@
     @acc))
 
 (defn- static-name
-  "Of a StaticRef node X: the name of the static rustc's item_name gives when it is an immutable static of the crate that is not
-  an extern block's, else nil (not judged)"
+  "Of a StaticRef node X: the name of the static rustc's item_name gives when it is an immutable static of the crate (an extern
+  block's too), else nil (not judged)"
   [x]
   (let [d (:def x)
         n (when (number? d) (:node (c/def-of d)))]
-    (when (and n (= :static (:kind n)) (not (:mut x)) (not (:mutbl n)) (not (:foreign n)))
+    (when (and n (= :static (:kind n)) (not (:mut x)) (not (:mutbl n)))
       (str (:ident n)))))
 
 (defn- field-name
@@ -107,9 +110,10 @@
       :assign (str "cannot assign to " item reason))))
 
 (defn- found!
-  "Error E at X's place (an expression a macro made with none: the nearest placed one's, as `addr_of_mut!`'s let)"
+  "Error E at X's place; an expression a macro made with none: its expansion's mark and the nearest placed span, the caller's
+  to choose (rustc's primary span the outermost macro call's site, as for `addr_of_mut!(K)`)"
   [x code access e]
-  (swap! *found* conj {:code code :words (words e access) :span (if (placed? (:span x)) (:span x) *near*)}))
+  (swap! *found* conj {:code code :words (words e access) :span (when (placed? (:span x)) (:span x)) :mark (:expn-mark x) :near *near*}))
 
 (defn- children
   "The THIR expressions X's walk visits (thir::visit::walk_expr): a closure's captures and fake reads not (its capture borrows
