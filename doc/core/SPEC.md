@@ -16003,6 +16003,17 @@ From 682e39015, the rows §28.11's run left refused (11) and the initializers it
   steps' key `down` made `up`; mutants: the guard removed (shadowKey on the evaluator, `[0 0 9]`), the lookup removed
   (`init` refused): both caught.
 
+- **shape: an initializer of several values from one node** (fixedbugs/bug227 `a, aok = m["a"]`, bug244 `var x, y, z =
+  f()` and `var v, ok = m[g()]`, bug264 `var a, b = foo()`, `var _, _ = bal()`, issue53619 `var a, b any =
+  any(nil).(bool)`). The unit's one region yields several values; region-yield took one. goi's var-init tree has one
+  :rhs node a variable (a call's :result nodes, a comma-ok pair, each converted to the variable's type), so with several
+  variables and one region region-yield now gives its values' nodes, when they are one node's: a call's results, every
+  one in order, or a comma-ok pair (seen through a conversion to an interface); else still `shape`. Two `_` of one line
+  whose entries share one region (`var _, _ = bal()`) are no longer `ambiguous` (F2's case is two regions). Fixture:
+  go_more_vars.go's `pa, pb = pair()`, `mv, mok = map[...]...["k"]`, `av, aok any = any(4).(int)`, `_, _ = pair()`;
+  controls: the call made `other()`'s, the map's key "z", the assertion `string`, the blanks' call `other()`; mutants:
+  the call's results, the conversion's unwrapping, the one region's blanks ambiguous again: each caught by its control.
+
 ## 29. CR11: JavaScript's round trip (slice 1, J-S1, queue 782)
 
 JavaScript is CR11's sixth crop (doc/core/JS-BRIEF.md; CR11-J1 to CR11-J12 ruled (a) by the user, 2026-12-18). Its first slice

@@ -44,21 +44,21 @@ var steps = [4]int{down: 20, up: 10}
 
 func init() { fmt.Println(steps, [3]string{down: "d"}) }
 
+// several values of one node: a call's results, comma-ok pairs (typed any: converted), two blanks of one call
+func pair() (int, string) { return note("pair"), "p" }
+func other() (int, string) { return 9, "o" }
+
+var pa, pb = pair()
+
+var mv, mok = map[string]int{"k": 3}["k"]
+
+var av, aok any = any(4).(int)
+
+var _, _ = pair()
+
+func init() { _, o := other(); fmt.Println(pa, pb, mv, mok, av, aok, o) }
+
 // (lines kept so that the blank variable below is at the first file's last line)
-//
-//
-//
-//
-//
-//
-//
-//
-//
-//
-//
-//
-//
-//
 //
 //
 //

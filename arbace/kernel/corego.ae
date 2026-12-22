@@ -1124,13 +1124,24 @@
   (ops-stmts (rops r) 0 skip))
 
 (defn region-yield
-  "An expression region's value (its scf.yield's one operand) as a node."
-  [r]
+  "An expression region's value (its scf.yield's one operand) as a node; with several true, a region of several values
+  of one node (a call's results, every one in order, or a comma-ok pair: var v, ok = m[k]; SPEC §28.12): their nodes, a
+  vector, as goi's var-init tree's :rhs has them."
+  [r & [several]]
   (let [ss (region-stmts r)
         ys (get @*env* ::yield)]
     (when (seq ss) (refuse :shape "a statement in an expression's region"))
-    (when-not (= 1 (count ys)) (refuse :shape "an expression region of " (count ys) " values"))
-    (node-of (first ys))))
+    (if (and several (> (count ys) 1))
+      (let [ns (mapv node-of ys)
+            ;; each value as its variable's type takes it (var a, b any = x.(bool): converted, issue53619)
+            ms (mapv #(if (#{:convert :convert-iface} (:op %)) (:x %) %) ns)
+            c (:call (first ms))]
+        (cond
+          (and c (every? #(and (= :result (:op %)) (identical? c (:call %))) ms) (= (map :index ms) (range (count ms)))) ns
+          (and (= 2 (count ms)) (:comma-ok (first ms)) (= :ok (:op (second ms)))) ns
+          :else (refuse :shape "an expression region of " (count ys) " values not one node's")))
+      (do (when-not (= 1 (count ys)) (refuse :shape "an expression region of " (count ys) " values"))
+          (node-of (first ys))))))
 
 ;;; the function's facts: uses, the types of its variables, captured and addressed cells
 
@@ -1369,14 +1380,16 @@
               *own-types* nil *local-sels* nil *decl-types* nil *rtypes* nil
               *local-names* (set (map first (keys (decl-types {:body (:rhs tr)}))))
               *f* (assoc (facts v) :lang122 (lang122? (:lang (:unit @state))))]
-      (let [xs (mapv region-yield rgs)
+      (let [several (and (= 1 (count rgs)) (> (count (:lhs tr)) 1))
+            xs0 (mapv #(region-yield % several) rgs)
             lhs (:lhs tr)
-            xs (spread-tuples xs)]
+            ;; a region of several values: their nodes, one a variable, boxed to its type below (issue53619's any)
+            xs (if (vector? (first xs0)) (first xs0) (spread-tuples xs0))]
         (when-not (or (= (count xs) (count lhs)) (and (= 1 (count rgs)) (= 1 (count (:rhs tr)))))
           (refuse :shape "an initializer of " (count rgs) " values for " (count lhs) " variables"))
-        (if (and (= 1 (count rgs)) (> (count lhs) 1))
+        (if (and (= 1 (count rgs)) (> (count lhs) 1) (not (vector? (first xs0))))
           ;; a call of several values: the checker's one node, its results the variables'
-          [(let [c (region-yield (first rgs))] (if (= ::tuple (:op c)) (refuse :shape "a boxed initializer of several values") c))]
+          [(let [c (first xs0)] (if (= ::tuple (:op c)) (refuse :shape "a boxed initializer of several values") c))]
           (mapv (fn [x o] (boxed x (e/o o :type))) xs lhs))))))
 
 (defn- init-regions
@@ -1396,7 +1409,7 @@
                                                    es (filter #(and (= (:name %) (e/o x :name)) (= (:line %) xl)) sp)
                                                    ;; a /*line directives' file: goi's line a key (unit-line), the initializer goi's
                                                    es (if (and (empty? es) xl) (map #(assoc % :keyed true) (filter #(and (= (:name %) (e/o x :name)) (= (:line %) (key-line xl))) sp)) es)]
-                                               (if (next es) ::ambiguous (first es))))
+                                               (if (and (next es) (not (apply = (map :region es)))) ::ambiguous (first es))))
                                      xs)]
                     :when (every? some? hits)]
                 [v hits])]
