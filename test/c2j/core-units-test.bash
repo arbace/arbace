@@ -10,6 +10,8 @@
 #   (3) the key     the emitter changed: nothing kept, the tree the changed emitter's; with the emitter's sources left out of the key
 #                   (the mutant) every unit kept stale, and ARBACE_C2J_UNITS_CHECK refuses the run
 #   (4) known       the refused unit in no list: the run fails and names it
+#   (5) two classes an interface defined a second time: its user, whose class constant is then of neither, is taken from no entry;
+#                   the tree the edited sources' storeless one, and ARBACE_C2J_UNITS_CHECK passes the store
 # Not a gate step (by hand: test/c2j/core-units-test.bash); KEEP=1 keeps its directory.
 set -uo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
@@ -21,7 +23,7 @@ echo "core-units-test: $W"
 fail=0
 ok() { echo "ok   $*"; }
 bad() { echo "FAIL $*"; fail=1; }
-nss="arbace.walk arbace.units-fx-body arbace.units-fx-iface arbace.units-fx-macro arbace.units-fx-shift arbace.core-fx"
+nss="arbace.walk arbace.units-fx-body arbace.units-fx-iface arbace.units-fx-macro arbace.units-fx-shift arbace.units-fx-twice arbace.core-fx"
 srcs=$(for n in $nss; do n=${n//./\/}; printf '%s.ae ' "${n//-/_}"; done)
 core=ARBACE_C2J_CORE=${srcs// /,}
 src=$W/src; mkdir -p "$src/arbace"
@@ -76,6 +78,15 @@ grep -q "is not its emission's" "$W/mcheck/log" && ok "(3) ARBACE_C2J_UNITS_CHEC
 run unknown "$src" "$core" ARBACE_C2J_CORE_KNOWN=/dev/null && bad "(4) a unit left to c2j and in no list passed"
 grep -q 'the core refuses 1 units not known.*arbace/core_fx.ae arbace.core-fx/no-odd' "$W/unknown/log" \
   && ok "(4) a unit left to c2j and in no list fails the run: $(grep -o "c2j's: arbace/core_fx.ae.*" "$W/unknown/log" | head -1 | cut -c8-120)" || bad "(4) not named ($W/unknown/log)"
+
+# (5)
+mkdir -p "$W/twice/arbace"; { cat "$src/arbace/units_fx_twice.ae"; grep '^(definterface' "$src/arbace/units_fx_twice.ae"; } > "$W/twice/arbace/units_fx_twice.ae"
+must run tplain "$W/twice:$src" "$core"
+must run twarm "$W/twice:$src" "$core" ARBACE_C2J_UNITS="$st"
+must run tcheck "$W/twice:$src" "$core" ARBACE_C2J_UNITS="$st" ARBACE_C2J_UNITS_CHECK=1
+same tplain twarm && [ "$(count twarm kept)" -gt 60 ] && ! awk -F'\t' '$4 == "kept" {print $3}' "$W/twarm/units" | grep -qx arbace.units-fx-twice/overloaded \
+  && ok "(5) an interface defined twice: its user not kept, $(count twarm kept) others are, the storeless tree" \
+  || bad "(5) $(count twarm kept) kept, of units-fx-twice: $(awk -F'\t' '$1 ~ /twice/ {print $3, $4}' "$W/twarm/units" | tr '\n' ';') ($W/tplain-twarm.diff)"
 
 [ "$fail" = 0 ] && [ -z "${KEEP:-}" ] && rm -rf "$W"
 exit $fail

@@ -20345,8 +20345,9 @@ the conversion of each site, the kinds of a def's constants and the base of ever
 
 `operands-swapped` and `effects-exchanged` are found at a `link` now, not at an `IFn/invoke` or a cast.
 
-`test/c2j/core-units-test.bash` (by hand, about four minutes, one process) proves the store: core-made units kept and restored to the
-storeless tree, none taken for c2j's, none kept once the emitter changes. Its mutant leaves the emitter's sources out of the key:
+`test/c2j/core-units-test.bash` (by hand, about ten minutes on a loaded host, one process) proves the store: core-made units kept and
+restored to the storeless tree, none taken for c2j's, none kept once the emitter changes, none taken whose class constant two classes
+have the name of (DH2's review; a fn held in a constant collection, its other fault, the core refuses). Its mutant leaves the emitter's sources out of the key:
 every unit is kept stale, and `ARBACE_C2J_UNITS_CHECK` refuses the run.
 
 ### 33.10 The switch
