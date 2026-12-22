@@ -631,7 +631,7 @@ encoder covers c2j's units; DH1 after the tag.
 
 ## 13. DH2 as built, and what it teaches (2026-12-22, branch `dh2-1222`)
 
-c2j's units are kept by their keys on branch `dh2-1222`, not on main yet (arbace.c2j.units; doc/go/BUILD.md, "c2j's units kept by their keys", with its numbers, limits
+c2j's units can be kept by their keys (arbace.c2j.units; doc/go/BUILD.md, "c2j's units kept by their keys", with its numbers, limits
 and the decisions DH2-D1 to D4, ruled as built, the user, 2026-12-22 09:09 UTC). Off by default until the whole tree's proof. For the next stage:
 
 - **Holes instead of quieter names.** An entry leaves out what does not matter (ids, constants' numbers, base lines) and is

@@ -8,6 +8,8 @@
 
 . "${BASH_SOURCE[0]%/*}/root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 . "$root/bin/lib/version.bash"
+. "$root/bin/lib/c2j-units.bash"
+. "$root/bin/lib/code-stamp.bash"
 
 # the linker's flags of the executables' final links (image, pgo_build), set in ldflags by
 # link_flags: without the symbol table and DWARF (-s -w; amendment SZ1): Go's own tables
@@ -58,7 +60,9 @@ seed_aot() {
 # from the checkout's sources (ARBACE_PATH_FIRST, as embedded ones, analyzed afresh: no compiled
 # loader, no image), in the order the program's namespaces.txt lists them, then arbace.c2j
 # compiles the units (host_compiles first: status 1 when HOST's runtime differs); status 2 when
-# the compiling failed
+# the compiling failed. Its log's aot: lines say the prepare's and the emission's milliseconds apart (DH1's first
+# measurement, doc/DEFINITION-HASH-SURVEY.md §2.1, §11: the prepare the namespaces' loads and the units' analysis, the
+# emission c2j's load and run)
 host_compiles() {
   local host=$1 key hkey
   . "$root/bin/lib/version.bash"
@@ -95,26 +99,56 @@ host_compile() {
   # a syntax error at arbace/classes/interp.ae:537 left arbace.classes.interp and arbace.classes.native out ("159 sources compiled
   # ... 0 failed") of a build that exited 0
   printf '(def prepare-bad (atom []))
+(def prepare-t0 (System/currentTimeMillis))
 (doseq [n (quote [%s])]
   (try (require n) (catch Throwable e (println "image: not prepared:" n (.getMessage e)) (swap! prepare-bad conj n))))
 (when (seq @prepare-bad) (println "image:" (count @prepare-bad) "namespaces not prepared") (shutdown-agents) (System/exit 1))
+(def prepare-t1 (System/currentTimeMillis))
 (require (quote arbace.c2j.main))
 (let [r (arbace.c2j.main/run "%s" nil)]
+  (println "aot: the prepare" (- prepare-t1 prepare-t0) "ms, the emission" (- (System/currentTimeMillis) prepare-t1) "ms (c2j loaded and run)")
   (println "aot:" (count (:compiled r)) "sources compiled," (:classes r) "classes;" (count (:failed r)) "failed")
   (doseq [[s m] (:failed r)] (println "aot: not compiled:" s m))
   (when (seq (:failed r)) (shutdown-agents) (System/exit 1)))
 ' "$nss" "$out"     > "$dir/host-compile$variant.ae"
-  local mem; mem=$(compile_memlimit)
-  (cd "$root" && { [ -z "$mem" ] || export "$mem"; } && GOGC=${GOGC:-400} ARBACE_COMPILE=1 ARBACE_NO_AOT=1 ARBACE_NO_IMAGE=1 ARBACE_PATH_FIRST=1 \
-     ARBACE_PATH=${HOST_COMPILE_PATH:+$HOST_COMPILE_PATH:}$root ARBACE_AOT_ROOT=$root ARBACE_PREPARE=$dir/host-compile$variant.image \
-     "$host" "$dir/host-compile$variant.ae") > "$dir/host-compile$variant.log" 2>&1 \
-    || { tail -20 "$dir/host-compile$variant.log" >&2; echo "arbace-go: the host's compilation failed" >&2; return 2; }
+  local mem units stamp= path unsourced st=0; mem=$(compile_memlimit); units=$(c2j_units_dir)
+  path=${HOST_COMPILE_PATH:+$HOST_COMPILE_PATH:}$root
+  [ -z "$units" ] || stamp=$(arbace_code_stamp "$path" "$root/go/arbace/jrt") || return 2 # before the sources load: what the units' key names
+  rm -f "$dir/host-compile$variant.loads"
+  (cd "$root" && { [ -z "$mem" ] || export "$mem"; } && GOGC=${GOGC:-400} ARBACE_C2J_UNITS=$units ARBACE_CODE_STAMP=$stamp ARBACE_COMPILE=1 ARBACE_NO_AOT=1 ARBACE_NO_IMAGE=1 ARBACE_PATH_FIRST=1 \
+     ARBACE_PATH=$path ARBACE_AOT_ROOT=$root ARBACE_PREPARE=$dir/host-compile$variant.image \
+     ARBACE_LOADED_LOG=$dir/host-compile$variant.loads "$host" "$dir/host-compile$variant.ae") > "$dir/host-compile$variant.log" 2>&1 || st=$?
+  # the caller's own log of loads (the gate's audit: a step's :never-loads, test/gate/loads.edn) has this compile's too
+  if [ -n "${ARBACE_LOADED_LOG:-}" ] && [ -f "$dir/host-compile$variant.loads" ]; then cat "$dir/host-compile$variant.loads" >> "$ARBACE_LOADED_LOG" || return 2; fi
+  [ "$st" = 0 ] || { tail -20 "$dir/host-compile$variant.log" >&2; echo "arbace-go: the host's compilation failed" >&2; return 2; }
+  # every namespace loaded from a source of ARBACE_PATH (review dh4-1220, M2's sibling): one the checkout has no source of was
+  # read from the host's embedded copy, which a first build kept by its key (DH4) may hold from older sources, where a
+  # build from scratch fails
+  unsourced=$(host_compile_unsourced "$dir/host-compile$variant.loads" ${HOST_COMPILE_PATH:+"$HOST_COMPILE_PATH"} "$root")
+  if [ -n "$unsourced" ]; then
+    echo "arbace-go: the host's compilation loaded namespaces no source of ARBACE_PATH has (the host's embedded copies): $(echo $unsourced)" >&2
+    return 2
+  fi
   grep '^aot:' "$dir/host-compile$variant.log" >&2
   if grep -q '^image: not prepared:\|^aot: not compiled:' "$dir/host-compile$variant.log"; then
     echo "arbace-go: the host's compilation failed: a namespace not prepared or not compiled ($dir/host-compile$variant.log)" >&2; return 2
   fi
+  c2j_units_trim "$units" >&2
   [ -f "$out/packages.edn" ] || { echo "arbace-go: the host compiled nothing ($dir/host-compile$variant.log)" >&2; return 2; }
   echo "   compiled: $(since "$t0")" >&2
+}
+
+# host_compile_unsourced LOG DIR...: the scriptbases RT.load logged in LOG (ARBACE_LOADED_LOG) that none of the directories DIR
+# has a source of (.ae, .clj or .cljc), one a line
+host_compile_unsourced() {
+  local log=$1 s d e found; shift
+  [ -f "$log" ] || return 0
+  LC_ALL=C sort -u "$log" | while IFS= read -r s; do
+    [ -n "$s" ] || continue
+    found=
+    for d in "$@"; do for e in .ae .clj .cljc; do [ -f "$d/$s$e" ] && { found=1; break 2; }; done; done
+    [ -n "$found" ] || echo "$s"
+  done
 }
 
 # compile_memlimit: GOMEMLIMIT=... for the build's Arbace processes that prepare and compile the namespaces

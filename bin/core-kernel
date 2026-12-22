@@ -199,7 +199,7 @@
 #                                         (passes mutants) caught
 #        bin/core-kernel native-exe build UNIT OUT | census UNIT ID     the static linux/amd64 executable Arbace compiles alone
 #        bin/core-kernel native-exe-sample   (doc/core/BACKEND-PILOT.md §27; bin/lib/core/native-exe), its fixtures and controls
-#        bin/core-kernel native-sample [--isa arm64|amd64] [--decode-only | --only entry|store|regs]
+#        bin/core-kernel native-sample [--isa arm64|amd64] [--decode-only | --only entry|store|regs|temps|templates]
 #                                         CR12's pilot (doc/core/BACKEND-PILOT.md, arbace.kernel.native): c-sample.core and
 #                                         native-sample.core's code commands emitted as the host's code (arm64, or amd64 on
 #                                         x86_64; CORE_KERNEL_ISA), each instruction checked by the ISA's decoder (a64i,
@@ -237,8 +237,9 @@
 #                                         the poll and without). --decode-only (on any host, §17): the images checked by
 #                                         flatrun --native-check (amd64: x86i's decoder, the whitelist, the boundary set,
 #                                         the polls, and the polls' bytes; arm64: a64i's decoder, the whitelist, the polls),
-#                                         with the check's controls; and the templates' test (queue 745, arm64's queue 756):
-#                                         every form ISA.ae can emit, from its source, checked
+#                                         with the check's controls; and the templates' test (queue 745, arm64's queue 756;
+#                                         --only templates, on any host): every form ISA.ae can emit, from its source, checked,
+#                                         an executable's own apart
 #        bin/core-kernel native [--only LIST] [--corpus C,...] [--cstruct] [--stack-move]
 #                                         C's run corpora's programs built and raised as flat's (--cstruct: CR4a's lowering's,
 #                                         each program judged by cstruct's judge and its lowered node program raised by CR2),
@@ -359,6 +360,7 @@
 #        bin/core-kernel managed-compile [--keep] [--lib DIR]... [-o OUT] [--name FILE] FILE.sps|UNIT.core
 #        bin/core-kernel managed-compile sample|gen|check|census UNIT.core...|ocaml [-g] [-o OUT] FILE.ml...|ocaml sample|python [run|essential|sample|speed] [FILE.py...]
 #        bin/core-kernel managed-compile haskell [-o OUT] ID|DIR|haskell lib|census|judge [ID...]|sample
+#        bin/core-kernel managed-compile js [-o NAME] FILE.js...|js run FILE.js|own|essential|sample|speed
 #                                         the managed and control dialects compiled ahead of time (SPEC.md §32,
 #                                         arbace.kernel.managedc), piloted on Scheme: a program built; the fixtures and the
 #                                         mutants; the evaluator's table generated or compared; what is refused
@@ -1077,8 +1079,9 @@ nat_one() {
   local budget=$1 rd st; shift
   rd=$(mktemp -d "$TMPDIR/nat.XXXXXX")
   : > "$rd/in"
-  (cd "$rd" && /usr/bin/time -f '%e %M' -o "$rd/time" timeout "$budget" "$flat_exe" "$@" < "$rd/in" > out 2> err); st=$?
-  [ $st = 124 ] && st=timeout
+  # timeout's own line (-v) says that the time ran out: a program may end with its status, 124, itself
+  (cd "$rd" && /usr/bin/time -f '%e %M' -o "$rd/time" timeout -v "$budget" "$flat_exe" "$@" < "$rd/in" > out 2> err); st=$?
+  [ $st = 124 ] && grep -q '^timeout: sending signal' "$rd/err" && st=timeout
   printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$st" "$(sha256sum < "$rd/out" | cut -d' ' -f1)" "$(wc -c < "$rd/out")" \
     "$(grep -m1 '^flatrun: \(fault\|internal\)\|^fatal error: \|^runtime: \|^panic: \|^unexpected \|^SIGILL\|^SIGSEGV' "$rd/err" | cut -c1-200 | tr '\t' ' ')" \
     "$(tail -1 "$rd/time" | cut -d' ' -f1)" "$(tail -1 "$rd/time" | cut -d' ' -f2)"
@@ -1273,6 +1276,100 @@ nat_store_rows() {
   done
 }
 
+# nat_temps_rows DIR NW ISA: amd64's six temporaries (mlir-native-1222, SPEC.md §35.11; native-sample --only temps runs these alone):
+# native-temps.core, a call of a long double argument on the right side of || and of &&, nested two deep and as a branch's
+# condition, emitted for amd64 and arm64 in each register mode (off, block, loop) with no function refused and each image passing
+# the loader's check (flatrun --native-check, either ISA's on any host); each mode's image of
+# the host's ISA run natively, as the evaluator, whose run is native-temps.out's; the control: emit --andor-hold (the allocator
+# off) must refuse the five functions on amd64. Sets nat_temps_n and nat_temps_bad.
+nat_temps_rows() {
+  local dir=$1 nw=$2 isa=$3 core=$1/native-temps.core m i r ck ev nat want
+  nat_temps_n=0; nat_temps_bad=0
+  want="12"$'\t'"$(sha256sum < "$dir/native-temps.out" | cut -d' ' -f1)"$'\t'"$(wc -c < "$dir/native-temps.out")"$'\t'
+  ev=$(nat_one 60 "$core" | cut -f1-4); nat_temps_n=$((nat_temps_n + 1))
+  if [ "$ev" = "$want" ]; then echo "   ok   temps: the evaluator's run native-temps.out's, status 12"
+  else echo "   FAIL temps: the evaluator $(tr '\t' ' ' <<< "$ev"); native-temps.out's status 12, $(wc -c < "$dir/native-temps.out") bytes"; nat_temps_bad=$((nat_temps_bad + 1)); fi
+  for m in off block loop; do
+    for i in amd64 arm64; do
+      arbace_tool -m arbace.kernel.native emit "$core" "$nw/temps-$i-$m.img" --isa $i --regs $m > /dev/null || return 1
+      r=$(awk -F'\t' '$3 == "refused" { print $2 ": " $4 }' "$nw/temps-$i-$m.img.tsv"); nat_temps_n=$((nat_temps_n + 1))
+      # the loader's check of the image (on any host: the decoder, the whitelist, the polls)
+      ck=$("$flat_exe" --native-check "$nw/temps-$i-$m.img" 2>&1 | tail -1)
+      if [ -z "$r" ] && grep -q ' passed, 0 refused;' <<< "$ck"; then echo "   ok   temps $i $m: $(awk -F'\t' '$3 == "native"' "$nw/temps-$i-$m.img.tsv" | wc -l) functions native, none refused, the loader's check $(sed 's/;.*//' <<< "$ck")"
+      else echo "   FAIL temps $i $m: refused $(tr '\n' ';' <<< "$r" | cut -c1-300); $ck"; nat_temps_bad=$((nat_temps_bad + 1)); fi
+    done
+    nat=$(nat_one 60 --native "$nw/temps-$isa-$m.img" "$core" | cut -f1-4); nat_temps_n=$((nat_temps_n + 1))
+    if [ "$nat" = "$ev" ]; then echo "   ok   temps run $isa $m: native as the evaluator"
+    else echo "   FAIL temps run $isa $m: native $(tr '\t' ' ' <<< "$nat"); the evaluator $(tr '\t' ' ' <<< "$ev")"; nat_temps_bad=$((nat_temps_bad + 1)); fi
+  done
+  arbace_tool -m arbace.kernel.native emit "$core" "$nw/temps-hold.img" --isa amd64 --regs off --andor-hold > /dev/null || return 1
+  r=$(awk -F'\t' '$3 == "refused" { print $2 }' "$nw/temps-hold.img.tsv" | sort | paste -sd,); nat_temps_n=$((nat_temps_n + 1))
+  if [ "$r" = cond,deep,deep2,land,lor ]; then echo "   ok   control andor-hold: amd64 refuses $r ($(awk -F'\t' '$3 == "refused" { print $4; exit }' "$nw/temps-hold.img.tsv"))"
+  else echo "   FAIL control andor-hold: amd64 refuses '$r', not cond, deep, deep2, land and lor"; nat_temps_bad=$((nat_temps_bad + 1)); fi
+}
+
+# nat_templates_rows NW ISA: the templates' test (native-sample --only templates runs it alone, either ISA on any host): the loader's
+# images' forms, and those an executable's emitter alone has, with their controls. Sets nat_tpl_n and nat_tpl_bad.
+nat_templates_rows() {
+  local nw=$1 isa=$2 r why f st own got
+  nat_tpl_n=0; nat_tpl_bad=0
+  # the templates' test (queue 745; arm64's, queue 756): every instruction form arbace/kernel/native/ISA.ae can emit,
+  # enumerated from its source (arbace.kernel.native templates), one function each, checked as an image: none refused but its
+  # controls, each by its own rule (amd64: the red-zone's, write-r14's and x87-cw-store's templates by the ABI's and the x87's, control-name's pushq by the
+  # whitelist's names, control-exe by RSP; arm64: control-name's svc by the names, control-x18, -x28, -x30 and -sp by the registers kept, control-exe's ldur by the names); on
+  # arm64 the whitelist (check_a64.ae's a64Allowed) is the forms' names exactly: none missing, none dead
+  arbace_tool -m arbace.kernel.native templates "$root/arbace/kernel/native/$isa.ae" "$nw/templates.img" --isa $isa > "$nw/templates.log" \
+    || { cat "$nw/templates.log"; return 1; }
+  r=$("$flat_exe" --native-check "$nw/templates.img"); nat_tpl_n=$((nat_tpl_n + 1))
+  local nctl=5 names= wl= dead= missing=
+  if [ $isa = amd64 ]; then
+    why=$(awk -F'\t' '$3 == "refused" && !(($2 == "control-name" && $4 ~ /^whitelist: .*: PUSH64r is not a template.s instruction$/) || ($2 == "control-exe" && $4 ~ /^whitelist: .*: MOV64rr names RSP /) || ($2 ~ /^control-L/ && $4 ~ /^whitelist: .* names (RSP|R14) |^x87: .* reaches the control word.s place$/))' <<< "$r")
+  else
+    nctl=6
+    why=$(awk -F'\t' '$3 == "refused" && !(($2 == "control-name" && $4 ~ /^whitelist: .*: svc is not a template.s instruction$/) || ($2 == "control-exe" && $4 ~ /^whitelist: .*: ldur is not a template.s instruction$/) || ($2 ~ /^control-(x18|x28|x30|sp)$/ && index($4, "names " substr($2, 9) " ") > 0 && $4 ~ /^whitelist: /))' <<< "$r")
+    names=$(sed -n 's/^names: //p' "$nw/templates.log" | tr ' ' '\n' | LC_ALL=C sort)
+    wl=$(awk '/} a64Allowed$/ { on = 1; next } on && /^$/ { exit } on' "$root/go/arbace/corecheck/check_a64.ae" | grep -o '\["[^"]*" true\]' | cut -d'"' -f2 | LC_ALL=C sort)
+    dead=$(LC_ALL=C comm -23 <(echo "$wl") <(echo "$names") | paste -sd' '); missing=$(LC_ALL=C comm -13 <(echo "$wl") <(echo "$names") | paste -sd' ')
+  fi
+  f=$(grep -c '^fn .* control-' "$nw/templates.img"); st=$(grep -c $'\tcontrol-[^\t]*\trefused\t' <<< "$r")
+  if [ -z "$why" ] && [ "$f" = $nctl ] && [ "$st" = $nctl ] && [ -z "$dead$missing" ]; then
+    echo "   ok   templates: $(head -1 "$nw/templates.log" | sed 's/^core.kernel native templates ([a-z0-9]*): //'), each decoded and in the whitelist$( [ $isa = arm64 ] && echo " ($(wc -l <<< "$wl") names, each among the forms)"); its $nctl controls refused by their rules"
+  else echo "   FAIL templates: $(head -3 <<< "$why" | cut -f2,4 | tr '\t\n' '  ')($st of $f controls refused)$( [ -n "$missing" ] && echo " names not in the whitelist: $missing;")$( [ -n "$dead" ] && echo " dead entries: $dead;") $(tail -1 <<< "$r" | cut -c1-80)"; nat_tpl_bad=$((nat_tpl_bad + 1)); fi
+  # an executable's own forms (a branch *exe* alone takes, an ^:exe function): no image of the loader's has them and its whitelist
+  # does not name them. The check, which decodes before it asks the whitelist, takes each or refuses it by the whitelist alone,
+  # and those it refuses are the forms below, no more and no fewer
+  if [ $isa = amd64 ]; then own="MOV64rm RSP R12 1 - 32 -;MOV64rr R8 RSP;MOV64rr RDI RSP;MOV64rr RSP R8;MOV64rr RSP RDI;POP64r RAX;PUSH64r RAX"
+  else own="(add (reg sp) (reg x15) (imm 0));(add (reg sp) (reg x17) (imm 0));(add (reg sp) (reg x9) (imm 0));(add (reg x15) (reg sp) (imm 0));(add (reg x9) (reg sp) (imm 0));(ldur (reg w0) (mem (reg x20) (imm -32)));(ldur (reg w16) (mem (reg x20) (imm -32)));(ldur (reg x16) (mem (reg x20) (imm -32)))"; fi
+  # tpl_own SOURCE: SOURCE's own forms the check refuses, sorted, and any refusal that is not the whitelist's as it stands
+  tpl_own() {
+    arbace_tool -m arbace.kernel.native templates "$1" "$nw/templates-exe.img" --isa $isa --exe > "$nw/templates-exe.log" || { head -1 "$nw/templates-exe.log"; return; }
+    "$flat_exe" --native-check "$nw/templates-exe.img" > "$nw/templates-exe.tsv"
+    awk -F'\t' 'NR == FNR { if ($3 == "refused") { if ($4 ~ /^whitelist: /) on[$1] = 1; else print $4 } next }
+      { split($0, w, " ") } w[1] == "fn" { k = w[2] in on; next }
+      k && w[1] == "i" { sub(/.* \| /, ""); print; k = 0 } k && w[1] == "w" { sub(/^w [0-9a-f]* /, ""); print; k = 0 }' "$nw/templates-exe.tsv" "$nw/templates-exe.img" | LC_ALL=C sort | paste -sd';'
+  }
+  local src=$root/arbace/kernel/native/$isa.ae
+  got=$(tpl_own "$src"); nat_tpl_n=$((nat_tpl_n + 1))
+  if [ "$got" = "$own" ]; then echo "   ok   templates, an executable's own: $(grep -c '^fn ' "$nw/templates-exe.img") forms, each decoded; the loader's whitelist refuses $(tr ';' '\n' <<< "$own" | wc -l), the recorded ones"
+  else echo "   FAIL templates, an executable's own: refused $got; recorded $own"; nat_tpl_bad=$((nat_tpl_bad + 1)); fi
+  # controls, each on a copy of the source: such a form without its test of *exe* is one the loader's image would have, and is
+  # refused; an own form of a register no template may name is not a recorded one
+  if [ $isa = amd64 ]; then
+    sed "s/(when \*exe\* (ins! (list 'movq (R 'rsp) (R t3))))/(ins! (list 'movq (R 'rsp) (R t3)))/" "$src" > "$nw/unguarded.ae"
+    sed "s/(when \*exe\* (ins! (list 'movq (R 'rsp) (R t3))))/(when *exe* (ins! (list 'movq (R 'r14) (R t3))))/" "$src" > "$nw/own-reg.ae"; why='names RSP' f='MOV64rr R14 '
+  else
+    sed "s/^    (when (and \*exe\* pack-arg)/    (when pack-arg/" "$src" > "$nw/unguarded.ae"
+    sed "s/(if \*exe\* (list 'add SP (X r) (imm 0))/(if *exe* (list 'add (X 28) (X r) (imm 0))/" "$src" > "$nw/own-reg.ae"; why='ldur is not' f='(add (reg x28) '
+  fi
+  arbace_tool -m arbace.kernel.native templates "$nw/unguarded.ae" "$nw/unguarded.img" --isa $isa > "$nw/unguarded.log"
+  r=$("$flat_exe" --native-check "$nw/unguarded.img" | awk -F'\t' '$3 == "refused" && $2 !~ /^control-/'); nat_tpl_n=$((nat_tpl_n + 1))
+  if grep -q "$why" <<< "$r" && ! grep -v "$why" <<< "$r" | grep -q .; then echo "   ok   control unguarded: an executable's form in a loader's image refused: $(head -1 <<< "$r" | cut -f2,4 | tr '\t' ' ' | cut -c1-120)"
+  else echo "   FAIL control unguarded: $(head -2 <<< "$r")"; nat_tpl_bad=$((nat_tpl_bad + 1)); fi
+  got=$(tpl_own "$nw/own-reg.ae"); nat_tpl_n=$((nat_tpl_n + 1))
+  if [ "$got" != "$own" ] && grep -qF -- "$f" <<< "$got"; then echo "   ok   control own-reg: an executable's own form of a register it keeps is not a recorded one: $f..."
+  else echo "   FAIL control own-reg: $got"; nat_tpl_bad=$((nat_tpl_bad + 1)); fi
+}
+
 # run_native_sample: test/core/kernel/c-sample.core and native-sample.core emitted, each run natively against the evaluator (the
 # sample with each trap's argument and both benchmarks), the trap runs' trap function native; the controls: num.int out of the
 # template set (its units refused by name, the run the evaluator's), a word changed (the decoder refuses its function, the run
@@ -1283,16 +1380,28 @@ run_native_sample() {
     case $1 in
       --isa) isa=$2; shift 2 ;;
       --decode-only) decode=1; shift ;;
-      --only) only=$2; shift 2; [ "$only" = entry ] || [ "$only" = store ] || [ "$only" = regs ] || { echo "core-kernel native-sample: --only entry|store|regs" >&2; return 2; } ;;
-      *) echo "core-kernel native-sample: [--isa arm64|amd64] [--decode-only | --only entry|store|regs]" >&2; return 2 ;;
+      --only) only=$2; shift 2; [ "$only" = entry ] || [ "$only" = store ] || [ "$only" = regs ] || [ "$only" = temps ] || [ "$only" = templates ] || { echo "core-kernel native-sample: --only entry|store|regs|temps|templates" >&2; return 2; } ;;
+      *) echo "core-kernel native-sample: [--isa arm64|amd64] [--decode-only | --only entry|store|regs|temps|templates]" >&2; return 2 ;;
     esac
   done
   if [ -n "$decode" ]; then run_native_decode "$isa"; return; fi # after the loop: --decode-only --isa ISA checked the host's ISA
+  if [ "$only" = templates ]; then # nothing is run: either ISA's on any host
+    case $isa in amd64|arm64) ;; *) echo "core-kernel native-sample --only templates: amd64 or arm64" >&2; return 2 ;; esac
+    "$root/bin/lib/core/flat-build" --ensure >&2 || return 1
+    rm -rf "$nw"; mkdir -p "$nw"
+    local nat_tpl_n nat_tpl_bad
+    nat_templates_rows "$nw" $isa || return 1
+    echo "core.kernel native sample, the templates' forms alone ($isa): $nat_tpl_n judged, $nat_tpl_bad failed"; [ $nat_tpl_bad = 0 ]; return
+  fi
   if [ "$isa" != "$native_isa" ]; then echo "core-kernel native-sample: $isa's code runs on its own host (this one runs $native_isa's); --decode-only checks it here" >&2; return 2; fi
   "$root/bin/lib/core/flat-build" --ensure >&2 || return 1
   rm -rf "$nw"; mkdir -p "$nw"
-  local nat_entry_n nat_entry_bad nat_store_n nat_store_bad nat_regs_n nat_regs_bad
+  local nat_entry_n nat_entry_bad nat_store_n nat_store_bad nat_regs_n nat_regs_bad nat_temps_n nat_temps_bad
   . "$root/bin/lib/core/regs"
+  if [ "$only" = temps ]; then
+    nat_temps_rows "$dir" "$nw" $isa || return 1
+    echo "core.kernel native sample, the temporaries alone: $nat_temps_n judged, $nat_temps_bad failed"; [ $nat_temps_bad = 0 ]; return
+  fi
   if [ "$only" = regs ]; then
     nat_regs_rows "$dir" "$nw" $isa || return 1
     echo "core.kernel native sample, the register allocator alone: $nat_regs_n judged, $nat_regs_bad failed"; [ $nat_regs_bad = 0 ]; return
@@ -2001,6 +2110,13 @@ EOF9
   # the register allocator (§30.4) and emit's flags
   nat_regs_rows "$dir" "$nw" $isa || return 1
   n=$((n + nat_regs_n)); bad=$((bad + nat_regs_bad))
+  # the templates' test of the host's ISA: the gate's --decode-only is the other's
+  local nat_tpl_n nat_tpl_bad
+  nat_templates_rows "$nw" $isa || return 1
+  n=$((n + nat_tpl_n)); bad=$((bad + nat_tpl_bad))
+  # amd64's six temporaries (mlir-native-1222, SPEC.md §35.11)
+  nat_temps_rows "$dir" "$nw" $isa || return 1
+  n=$((n + nat_temps_n)); bad=$((bad + nat_temps_bad))
   # CR12-P9's probe: native-sample p (kernel's loops, about 2.5 s natively, no exit) beside a GC and a stop of the world every
   # 20 ms and a 1 ms ticker (flatrun --gc-probe): with the poll the stops go on; the same code with the countdown never
   # reaching zero (--native-poll-budget 2^64-1, the control) holds them for the loop's length
@@ -2033,7 +2149,7 @@ native_arm64_heads=(ldr str mul stp ldp fmul fcvtzs scvtf fcvt adc sbcs umulh sb
 # poll, the native entries without theirs, a store below RSP (the red zone Go does not have), a write of R14; and the
 # semantic control (an add made a sub in bytes and text) taken by the check (the judge's, on the ISA's host)
 run_native_decode() {
-  local isa=$1 dir=$root/test/core/kernel nw=$work/native-decode n=0 bad=0 f r why hd st heads
+  local isa=$1 dir=$root/test/core/kernel nw=$work/native-decode n=0 bad=0 f r why hd st heads nat_tpl_n nat_tpl_bad
   case $isa in amd64|arm64) ;; *) echo "core-kernel native-sample --decode-only: amd64 or arm64" >&2; return 2 ;; esac
   "$root/bin/lib/core/flat-build" --ensure >&2 || return 1
   rm -rf "$nw"; mkdir -p "$nw"
@@ -2057,28 +2173,9 @@ run_native_decode() {
     if [ "$1" -gt 0 ] && [ "$1" = "$2" ]; then echo "   ok   polls $f: $1 polls, each 49ffcd 0f85.rel32 b8.imm32 c3 ($3 of them native entries' 0f8506000000)"
     else echo "   FAIL polls $f: $1 dec r13, $2 with the poll's bytes"; bad=$((bad + 1)); fi
   done
-  # the templates' test (queue 745; arm64's, queue 756): every instruction form arbace/kernel/native/ISA.ae can emit,
-  # enumerated from its source (arbace.kernel.native templates), one function each, checked as an image: none refused but its
-  # controls, each by its own rule (amd64: the red-zone's, write-r14's and x87-cw-store's templates by the ABI's and the x87's, control-name's pushq by the
-  # whitelist's names; arm64: control-name's svc by the names, control-x18, -x28, -x30 and -sp by the registers kept); on
-  # arm64 the whitelist (check_a64.ae's a64Allowed) is the forms' names exactly: none missing, none dead
-  arbace_tool -m arbace.kernel.native templates "$root/arbace/kernel/native/$isa.ae" "$nw/templates.img" --isa $isa > "$nw/templates.log" \
-    || { cat "$nw/templates.log"; return 1; }
-  r=$("$flat_exe" --native-check "$nw/templates.img"); n=$((n + 1))
-  local nctl=4 names= wl= dead= missing=
-  if [ $isa = amd64 ]; then
-    why=$(awk -F'\t' '$3 == "refused" && !(($2 == "control-name" && $4 ~ /^whitelist: .*: PUSH64r is not a template.s instruction$/) || ($2 ~ /^control-L/ && $4 ~ /^whitelist: .* names (RSP|R14) |^x87: .* reaches the control word.s place$/))' <<< "$r")
-  else
-    nctl=5
-    why=$(awk -F'\t' '$3 == "refused" && !(($2 == "control-name" && $4 ~ /^whitelist: .*: svc is not a template.s instruction$/) || ($2 ~ /^control-(x18|x28|x30|sp)$/ && index($4, "names " substr($2, 9) " ") > 0 && $4 ~ /^whitelist: /))' <<< "$r")
-    names=$(sed -n 's/^names: //p' "$nw/templates.log" | tr ' ' '\n' | LC_ALL=C sort)
-    wl=$(awk '/} a64Allowed$/ { on = 1; next } on && /^$/ { exit } on' "$root/go/arbace/corecheck/check_a64.ae" | grep -o '\["[^"]*" true\]' | cut -d'"' -f2 | LC_ALL=C sort)
-    dead=$(LC_ALL=C comm -23 <(echo "$wl") <(echo "$names") | paste -sd' '); missing=$(LC_ALL=C comm -13 <(echo "$wl") <(echo "$names") | paste -sd' ')
-  fi
-  f=$(grep -c '^fn .* control-' "$nw/templates.img"); st=$(grep -c $'\tcontrol-[^\t]*\trefused\t' <<< "$r")
-  if [ -z "$why" ] && [ "$f" = $nctl ] && [ "$st" = $nctl ] && [ -z "$dead$missing" ]; then
-    echo "   ok   templates: $(head -1 "$nw/templates.log" | sed 's/^core.kernel native templates ([a-z0-9]*): //'), each decoded and in the whitelist$( [ $isa = arm64 ] && echo " ($(wc -l <<< "$wl") names, each among the forms)"); its $nctl controls refused by their rules"
-  else echo "   FAIL templates: $(head -3 <<< "$why" | cut -f2,4 | tr '\t\n' '  ')($st of $f controls refused)$( [ -n "$missing" ] && echo " names not in the whitelist: $missing;")$( [ -n "$dead" ] && echo " dead entries: $dead;") $(tail -1 <<< "$r" | cut -c1-80)"; bad=$((bad + 1)); fi
+  # the templates' test (queues 745 and 756), an executable's own forms beside it
+  nat_templates_rows "$nw" $isa || return 1
+  n=$((n + nat_tpl_n)); bad=$((bad + nat_tpl_bad))
   # ctl IMAGE KIND PATTERN: IMAGE's check must refuse, every refusal's reason matching PATTERN
   ctl() {
     local img=$1 kind=$2 pat=$3 out

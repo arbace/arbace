@@ -21957,10 +21957,10 @@ whose value is its function's is a transfer alone.
 - Under `:direct` a closure is Go's own closure over Go's variables and a cell is a Go variable, so `env` is Go's; a parameter is copied
   out of the arguments at each turn of a self tail call, so what a turn made holds its own. A tail call of anything but itself
   is the crop's trampoline's (`:tail-call`, 32.12).
-- **How the one-shot route enters** (designed, **not built**, and OCaml did not need it: 32.12; a capture under `:direct` is refused by
-  name)**:** the coroutine is not a property of calls but of `dc.prompt`: under `:direct` a prompt whose tag's
+- **How the one-shot route would enter** (designed, **not built**; a capture under `:direct` is refused by name; measured on 2026-12-22, no unit of a crop could take
+  it, 32.17, DECISION MC-50)**:** the coroutine is not a property of calls but of `dc.prompt`: under `:direct` a prompt whose tag's
   captures are all `:one` compiles to `coremanaged`'s pooled coroutine with the region as its body; a prompt whose region captures
-  nothing (an exception handler) needs none and is the crop's try. The measured bounds are §19.3's.
+  nothing (an exception handler) needs none and is the crop's try. The bounds are §19.3's.
 - **The general `dc.*`** (Scheme's pilot has them on the heap): a prompt a marked frame, a capture the frames down to it, an abort the
   frames dropped to it and their winds run, a resume the frames put back. They are the evaluator's own functions
   (`coremanaged`), called with compiled regions.
@@ -22237,7 +22237,57 @@ Base 1c50e705e; amd64; the host shared with other agents' runs (load 30 to 65), 
 - **Not built**: the other libraries (unix, str, threads) as packages; unboxed integers and floats across operations; a known tail call
   without the trampoline.
 
-### 32.20 Python, the third crop (mc-python-1222; 32.17 to 32.19 are left to Haskell's)
+### 32.17 The one-shot route measured (oneshot-1222)
+
+32.5 designs a route for one-shot captures, `iter.Pull` at a prompt under `:direct`, which MC-4 (a) rules and nobody built. Before building it: who would use it, and what would it gain?
+`tools/oneshot/compiled.sh` builds, runs and counts what follows.
+
+**Who holds a one-shot capture.**
+
+| crop | its captures in its units | compiled today |
+|---|---|---|
+| Scheme | every one `:multi` (`call/cc`) | `:frames`; `call/cc`'s shape is si's own `Cont`, taken in constant time |
+| OCaml | none: `perform`, `runstack` and `resume` are primitives (MC-10) | oi's fibers, a goroutine a stack |
+| Python, JavaScript | a yield's and an await's, `:one` | the frame split (MC-17, MC-44) |
+| Haskell | `control0#`, `:multi` | hsi's machine |
+
+Could Scheme's lowering prove some one-shot? `census.ae` asks it of each capture of 24 programs (the 12 of si's check, 3 of srfi's, 8 of ecraven's chosen because their text names `call/cc`, `guard` or a generator, and r7rs-tests; a
+library's captures counted once):
+
+| class | captures | what it means |
+|---|---:|---|
+| one-shot by §19.3's rule | 0 | |
+| the continuation is only called, while its receiver runs | 14 | an escape: nothing is resumed, so no coroutine is wanted |
+| never named | 1 | |
+| stored, passed or returned | 1624 | may be resumed later, and again: a generator's, and every `guard`'s |
+| the receiver is no closure made there | 2 | nothing is known |
+
+A generator by `call/cc` keeps its continuation in a variable. That it is resumed once is the program's habit and no fact of its unit; and an escape inside a receiver that another continuation enters again is used twice. So the
+proof is not there to be found by a better analysis of one unit.
+
+**What it would gain** (amd64, GOMAXPROCS 2, the least of 5 runs each, interleaved, the host's load 24 to 29 from other agents; nanoseconds a suspend and a resume; D frames between the prompt and the capture):
+
+| | D = 0 | D = 20 | D = 100 | a prompt entered and left |
+|---|---:|---:|---:|---:|
+| a `:one` capture compiled under `:frames` (`gen-core.py`'s generator, written by hand on the core) | 835 | 2081 | 7032 | 224 |
+| the route at its best (`direct/main.go`: Go by hand, no crop's machine, no pool) | 266 | 299 | 234 | 494 |
+| Scheme's generator by `call/cc`, compiled | 551 | 602 | 475 | - |
+| OCaml's by effects, compiled, on oi's fibers | 2212 | 2344 | 2188 | 2320 |
+
+Go alone: `iter.Pull` 87, oi's hand-off (two channels and its lock) 834. Two Scheme coroutines in turn: 458. A suspended generator of the route holds 3.0 KB at depth 0 and 5.0 KB at 20.
+
+- The gain is real where a `:one` capture is on `:frames`: 3 times at depth 0, 30 at 100, since a resume there copies the frames (`copySeg`) and a coroutine does not. **No crop writes such a unit.**
+- Against Scheme's own generators the best case is about twice, for captures that cannot take the route.
+- **OCaml is where one-shot switches cost most**, and there the route of 32.5 is not in the way of anything: its lowering has no `dc.capture`. About 750 of its 2200 ns are the hand-off by channels, which oi's `Fiber` could make on
+  `iter.Pull`, for its interpreter, its AOT and the compiled programs at once. That is a change of `go/arbace/oi/thread.ae`, not of the walk. What it would save is an estimate from Go's two figures, **not measured in oi**.
+
+**DECISION MC-50: the one-shot route of 32.5** (a proposal, **not ruled**; MC-4 (a) and D4's CRS7 (b) stand as ruled until it is).
+- (a) **Not built: `:frames` alone for `dc.*` captures, a capture under `:direct` refused by name as today; the design kept for the first crop whose units have `:one` captures under `:direct`.**
+- (b) Built now, as MC-4 (a) says: the walk, the pool and the proof at run time, tested by units written by hand, used by no program.
+- (c) OCaml's effects lowered to `dc.*` so that the route has a user: MC-10 (b), the lowering of §23.9 redone, and no handler shared with code oi interprets.
+- *Recommended: (a)*, and **oi's hand-off on `iter.Pull` measured as a slice of its own**: it is the one place where a program of a crop would gain.
+
+### 32.20 Python, the third crop (mc-python-1222; 32.17 is the one-shot route's)
 
 Written before the code; 32.23 says what was built.
 
@@ -22561,6 +22611,138 @@ time is hsi's machine and Go's allocator. A known call into another module still
 added by its own first run); known calls across modules (MC-35); the testsuite's programs of the essential list (their tree is not in the
 worktree); arm64, not run.
 
+### 32.40 JavaScript, the fifth crop (mc-js-1222; 32.30 to 32.32 are Haskell's)
+
+Written before the code; 32.42 says what was built.
+
+**The unit is not a graph.** Python's is one, read from a machine's code; JavaScript's (§29) is jsi's IR, which is structured: `scf.if`, `scf.loop`,
+`scf.switch`, a try as a `dc.prompt` with a handler region and a `dc.wind`, breaks by label. What asks for a graph is not its shape but
+its suspensions: a `yield` inside a `finally` inside a `for-of` has to be entered again in the middle, and Go can jump to a label only in a flat
+function. So the target **flattens** a function's regions into blocks and gives them to the graph walk (32.20): one form for a function that
+waits and one that does not (MC-40).
+
+**A function** is one Go function of jsi's `Region` type, `func(f *rt.Frame, _ rt.Value) (rt.Value, rt.Ctl)`, attached to jsi's unit by the unit's key, as js2g's
+and the evaluator's are. Frames, cells, calls, the trampoline, the job queue, the inspector's positions stay jsi's.
+
+| what | where | why |
+|---|---|---|
+| an SSA value | the variable `sK` of its depth among the values alive around it; a value is dropped at its last use | the walk's layouts; expressions nest, so few variables serve a long function and a branch moves nothing |
+| a static binding's slot | a Go variable when only a plain read, write or initialization and a block's `:holes` name it, all in one Go function; else the frame's `Slots` | no one else can see such a slot; its empty state is Go's nil, which is no JavaScript value |
+| a captured binding | jsi's `Cell` in the frame's slot, a new one where the unit says so (`place.cell`, a block's `:fresh`, a loop's `:per-iteration`) | the closures hold the cell; the lowering already made a cell only for what a closure captures |
+| the dead zone | a test only where the unit has `:tdz` | jsi's lowering proves the others; a second proof here would be a second text of it |
+| `this` before `super()`, `arguments`, `new.target` | the unit's: `%this` is a slot with `:tdz` and `:bind-this`; `obj.new {:class "Arguments" :mapped}`; `place.get {:frame}` | nothing left to decide |
+| a wait's values, and the entry's number | `f.Regs`, `f.PC`, written only when the function is left to be entered again | 32.20's |
+
+**An operation** without regions is jsi's own case, called by value: `rt.AOTCase_NAME(ag, f, &statics, operands...)`, the shape of the call read from jsi's
+dialect (`test/js/dialect.edn`: a case has statics when its operation has attributes, and may throw when it has the trait `:throws`). Its statics are made from **the unit's operation**, by the evaluator's reader (corejs), not from jsi's IR: what
+runs is the unit's. Two kinds are written here because they are the core's and not a case's: the slots that are Go variables, and all control.
+The position (`f.AOTAt(op)`) is stored before each operation that may throw, call or make a function.
+
+**Exceptions: jsi's route.** A throw is the agent's register, tested after each operation whose case may throw; the test is an edge to the handler's block or out of the function
+(`CtlThrow`). An abort (the step limit, a stop, an internal fault) is a Go panic, which no edge catches: the two cannot be taken for each other.
+
+**`finally` is a block** with two more values, the completion's kind and its value; each way into it (the end, a throw, a return, a break or continue of a target outside) is an edge
+with its own number, and after the region a chain of tests goes on to what the number says. The body is written once. A completion of the region itself drops the two values. The other
+things to be done on the way out (an iterator closed, `with`'s and a scope's record left, a `using` scope disposed) are one call each and are written on each edge that leaves, and in a handler's block.
+
+**Suspensions: a split, not a goroutine.** jsi runs a generator's body on `iter.Pull`; its object, state, queue and resumption (`coro.go`, `async.go`, `asyncgen.go`) do not depend on that: they
+call `next` and look at what was handed out. A compiled body's `next` is the function itself: at a suspension it writes its values and `f.PC` and returns `CtlSuspend`, and the next `next` enters
+it there. A goroutine would keep jsi's code as it is, but it costs two switches a value, holds a stack a generator dropped half way, and needs the collector's help to be released
+(jsi's `gone`, `drain`).
+What suspends more than once (`yield*`, an async generator's `yield`, `for await`'s next and close, `await using`) is in jsi a Go function that waits in the middle. It becomes a **step**: a small object
+whose `next` runs to the next suspension. jsi's machine runs the same steps on its coroutine, so there is one text of each.
+
+**Left to the evaluator**: code made while the program runs (a direct or indirect `eval`'s text, `Function`'s), which no build has seen: corejs lowers and runs it (§29.15), and the run counts it. `with`, a sloppy direct eval's
+caller and scopes by name are compiled: their records are run-time objects and jsi's cases look names up in them; only entering and leaving a record is control. A unit the compiler refuses is registered under the
+refusal's name, runs on jsi's machine, and is counted there (`interp-static`); a program that must be whole fails if the count is not zero.
+
+**Numbers and properties**: jsi's cases, without a specialised path, until a measurement asks for one (MC-47, MC-48).
+
+### 32.41 Decisions (JavaScript; not ruled, what is built carries the recommendation)
+
+**DECISION MC-40: the walk.** (a) **The regions flattened by the target, then the graph walk**; (b) the structured walk of 32.4 under `:direct`: `if` and `for` in Go, but a suspension inside a region then needs a goroutine, or a
+second form of every construct; (c) regions as function literals given to jsi's cases (js2g's): no control of its own, a closure call a region. *Recommended: (a).*
+
+**DECISION MC-41: static slots.** (a) **Go variables when no other operation names the slot**; (b) always the frame's. *Recommended: (a)*: a loop's counter is then a register.
+
+**DECISION MC-42: exceptions.** (a) **The agent's register tested after each case that may throw**; (b) Go panics: a `try` costs a deferred function and every case would have to raise. *Recommended: (a).*
+
+**DECISION MC-43: `finally`.** (a) **One block, the completion two values**; (b) the region copied to each exit: no test after it, code that doubles with each nesting. *Recommended: (a).*
+
+**DECISION MC-44: suspensions.** (a) **A split over jsi's own generator objects, its waiting functions made steps both sides run**; (b) `iter.Pull` as jsi's machine. *Recommended: (a).*
+
+**DECISION MC-45: `with`, direct eval's callers, scopes by name.** (a) **Compiled over jsi's records**; (b) the unit left to the evaluator. *Recommended: (a)*: (b) leaves a whole script for one `eval`.
+
+**DECISION MC-46: a case's statics.** (a) **From the unit's operation, through corejs's reader, when the unit is attached**; (b) from the live jsi operation: less to link, and a fault of the lowering's attributes would be hidden. *Recommended: (a).*
+
+**DECISION MC-47: numbers.** (a) **jsi's generic cases, a fast path only where a profile of the samples shows it**; (b) types inferred first. *Recommended: (a).*
+
+**DECISION MC-48: property access.** (a) **jsi's cases as they are** (they hold no inline cache: `getValue` walks shapes each time); (b) a cache a site. It belongs in jsi, where its machine and js2g would have it too. *Recommended: (a).*
+
+**DECISION MC-49: what checks the lowering.** (a) **Two checks apart from it, on what it produced**: what a wait keeps, read from the finished Go forms, and the slots kept in variables, asked of every
+operation again; (b) assertions inside the lowering, which share its mistakes. *Recommended: (a)*, after Haskell's `check-refs` (32.32).
+
+**DECISION MC-51: a function too large.** (a) **Past 3,000 blocks it stays on jsi's machine, named and counted, the rest of its unit compiled**; (b) no bound: the walk and Go's compiler take more than their share
+(2,551 blocks 70 s in all; 5,101 not in 150 s, Go alone 111 s and 5.7 GB); (c) its emission split over several Go functions, whose variables would then live in the frame or in a struct: a second form of every
+variable. *Recommended: (a)*, (c) when a program needs it: the largest function of `own` and of the slice of 32.42 has 78 blocks, `managed_js.js`'s 177 (`essential`'s were not
+counted).
+
+### 32.42 As built (JavaScript)
+
+**The files.** `arbace/kernel/managedc/js.ae` the flattening and the target; `go/arbace/corejs/compiled.ae` registers a compiled unit under jsi's key; `go/arbace/js/rt/split.ae` what a compiled body
+calls of jsi beside its cases; `bin/lib/core/managed-js` the driver, `bin/core-kernel managed-compile js ...`. The units are held to jsi's own dialect (`arbace.js.dialect`'s table and verifier) before
+anything is compiled.
+
+**What the walk gained** (`arbace/kernel/managedc/graph.ae`; Python's packages of three programs are the same bytes as before): `:blocks`, a target that gives the blocks itself; `:wait`, an operation the
+runtime may suspend more than once; `:kept`, variables of the target's own written behind the layout at a wait; `:failed`, `:raised`, a condition of its own for the errors; and what only Python's machine
+has (entries at handlers, the frame's stack, tracing, the poll) may be absent.
+
+**Pieces.** A function is one Go function, `code<I>`, but for two regions jsi enters later: a derived constructor's reading of `this` at its return and a module's body. Each is a Go function of its own, and one that
+reads a value of the function around it is refused.
+
+**What jsi gained.** Each function that waited in its middle is a step (`waitStep`): the generator's start and `yield`, `yield*`, the async generator's three, `await`, `for await`'s next and close, disposal. jsi's machine
+runs them on its coroutine; a split body's coroutine is entered by calling the body (`coroutine.begin`), so jsi's generator, async and module code is not told which it has. A split body holds no goroutine. Nor does JavaScript need the one-shot
+route of `:direct` (32.5's, designed): a `yield` or an `await` suspends only the function it is written in, so no frame of a callback, a getter or an iterator the engine closes stands between a body and its suspension; a
+wait in a function of the runtime that is no step is a fault by name. `iter.Pull` stays for the bodies jsi's machine and the evaluator run.
+
+**The checks.** `check-kept` reads the finished function: the variables live at each number it can be entered at, against what the wait of that number wrote and what the way in reads back, each from its own place
+and before the frame is emptied (`AOTTaken`); and no value waits at the start. `check-slots` asks every operation of a function whether it names, for a closure or in the frame, a slot kept in a variable
+(`js.arguments`' `:cells` are such names, though the table calls them numbers), and whether two pieces name one. Neither uses what the lowering computed for itself. The faults
+`lose-local`, `lose-value` and `lose-cell` are refused by them; `lose-local-run` is the first with the check taken away, and its program does not end.
+
+**The judge** (`managed-js`; every unit's functions attached or counted: `interp-static`):
+
+| list | runs | equal to jsi and to what the test expects | units, functions compiled | units refused | made at run time |
+|---|---|---|---|---|---|
+| `own`: jsi's 11 run cases, QuickJS's `test_closure`, `test_language`, `test_loop`, `test_bigint` | 15 | 15 | 15, 227 | 0 | 22 |
+| `essential`: `test/js/essential-aot.txt` | 1038 | 996, and 42 whose source is the parse error their test expects | 1049, 3535 | 0 | 640 |
+| `essential --list`: a slice of test262's generators, async functions, iteration, destructuring, `with`, disposal (every 36th) | 388 | 342, and 46 the same way | 362, 1622 | 0 | 5 |
+
+No function of a compiled unit ran on jsi's machine in any of them, and each run took as many of jsi's steps (its limit's count) as on jsi's machine. "Made at run time" are the units of `eval` and `Function`, run by the evaluator and counted
+from its log.
+
+**The faults** (`managed-js sample`, on `test/core/kernel/managed_js.js`), each found at the line named: `drop-edge` (bigmix), `skip-finally`, `value-first` (the order of `a[i()] = f()`), `no-tdz`, `one-cell` (a loop's
+`let` shared by its closures), `twice` (ToPrimitive twice), `lax-const` (an assignment to a constant dropped), `skip-close` (a pattern's iterator not closed at a generator's return), `skip-async-close` (nor `for
+await`'s at a throw), `keep-record` (`with`'s record kept by a throw), `lax-delete` (`delete o?.x`), and the four above. `taken-first` (the frame emptied before it is read), `const-slot` and `one-piece` are refused by the
+checks, the last on a unit of `managed-refused.edn`: jsi's lowering writes none that needs it.
+
+**What is left is said.** A unit refused, a source that does not parse, a function past MC-51's bound and an import that names no file are each a line of `managed-js`; the first three give status 1, the last is the
+program's own error as it runs. Builds at once wait
+for each other at `js-build`'s lock while their packages are in its module.
+
+**Speed** (`managed-js speed`, `managed_js_speed.js`, the least of 5, interleaved, load 27 to 32, milliseconds):
+
+| program | compiled | the evaluator | jsi's machine | jsi's AOT |
+|---|---|---|---|---|
+| calls (`fib(27)`) | 495 | 851 | 936 | 795 |
+| sieve | 626 | 899 | 889 | 723 |
+| bodies (objects, floats) | 1428 | 1676 | 1606 | 1562 |
+| words (a generator, a `Map`, strings) | 670 | 808 | 858 | 813 |
+
+A processor profile of the compiled run gives `op_binary` 15 % with all it calls (ToNumeric 10 %, the boxing of a double), and property access and allocation most of the rest (`OrdinarySet` 12 %, `OrdinaryGet` 8 %, Go's
+allocator 14 %). So no number path was built (MC-47): it would win less than a tenth; an inline cache in jsi (MC-48) is what the measurement asks for.
+
+**Not built.** Tail calls out of a region with something to do on its way out are refused (jsi's lowering makes none). Code made at run time is not compiled. The Bun driver and the page are not linked with compiled units.
 
 ## 33. CR9: the emitter, core to Java forms (`arbace.kernel.cljemit`, c2j's successor)
 
@@ -22794,6 +22976,9 @@ tests (§33.6); arbace.pprint's census after the next seed; the two operations i
 `arbace.c2j.emit/unit-method` makes every unit: its line, its namespace's events, its proxies. For a source `*unit-code*` takes,
 the code between them is `arbace.kernel.cljemit/unit-code`'s, or c2j's own where that answers nil. Nothing is wrapped.
 
+- **Lines** are relative as c2j's: the emitter's class records go through `unit-record`, its code is shifted with the method, a
+  constant's entry by its kind. Two constants of a def keep a kind of their own: its metadata map (`:def`: the metadata operand of a
+  `unit.global-set`) and the line of one made by code (`:line`: marked `:clojure.line`, a fact).
 - **Identity.** c2j's pools hold one entry an object, its links know a fn by its FnExpr. A unit is text and has none, so a build
   gives the emitter a table beside the unit, from the lowering's names to the analyzer's objects
   (`arbace.kernel.clojure/*live*`). It says which object, never which value: the judge works without it.
@@ -22816,21 +23001,22 @@ the code between them is `arbace.kernel.cljemit/unit-code`'s, or c2j's own where
 - **The packages' graph.** c2j.main's `form-refs` reads every value of a site but its var. It named the keys, `:parts` among them,
   which the sites had stopped setting: with the switch off too, a class named in an argument of a primitive's or worker's call was
   no edge of the graph, and two packages could import each other (the review's F1).
-- **The units' store and relative lines** (DH2, DHS5) are clj-build-1222's; here `unit-record`, `shift-lines` and `meta-line` leave
-  every line the source's, and a unit is emitted at each run.
+- **The units' store** (DH2) is not used while the switch is on, and says so: its key does not name the emitter yet (clj-build-1222
+  adds it). A unit from the core is emitted at each run.
 - **Refused before, compiled now**: a sorted set of the default order as a constant (made by `PersistentTreeSet/create`; its
   print-dup text, which c2j's code reads at run time, does not read back on this host, in c2j's build either); a primitive local
   whose value a `case` gives (the arms of its class, no longer boxed: arbace.repr.go.lit's `decode-rune`); a `case` whose arms all
   leave; the `ns` form that opens arbace/core.ae.
 
 The judge (§33.3) now runs both sides with sites and with the form's real line, and compares the var, the arguments, the guard and
-the conversion of each site. Three controls more here (`line-as-number`, a def's line kept relative, comes with the store):
+the conversion of each site, the kinds of a def's constants and the base of every constant and class. Four controls more:
 
 | control | the unit made wrong | found as |
 |---|---|---|
 | `link-lost` | a called root read for more than the call | `new: call ...Var/getRawRoot \| cast arbace.lang.IFn` |
 | `argument-boxed` | a long for a primitive fn boxed where it is made | `link: nothing \| static ...RT/longCast` |
 | `conversion-other` | a primitive fn's value converted unchecked | `link: :unbox \| :unbox-unchecked` |
+| `line-as-number` | the line of metadata made by code a plain number | `static ...RT/map: const \| const` |
 
 `operands-swapped` and `effects-exchanged` are found at a `link` now, not at an `IFn/invoke` or a cast.
 
@@ -23407,6 +23593,40 @@ leaves it undefined); the address of a function that depends on a length that ch
 - **MLF-9, the vector length.** Replaces MLF-5 (a). (a) Known at each point while lowering, a function lowered once a state; (b) read
   at run time, every lane loop's bound and every frame's size with it. (a) refuses what (b) would run (a length from an input); no
   program of the corpora does that. Built (a), its start 512 bits, the record's.
+
+**A 0-d constant_mask (mlir-mask-1222).** `vector.constant_mask [N] : vector<i1>` lowered all on whatever N was. The lowering
+walked mask_dim_sizes beside the type's dimensions, which a 0-d vector does not have, so the size was lost and mask-of! took its
+no-size arm. Integration/Dialect/Vector/CPU/0-d-vectors.mlir#1, recorded pass, failed its CHECK at line 75. Found by
+mlir-native-1222's runs. A 0-d mask now takes its one size from the attribute.
+- Fixture: test/core/kernel/mlir-flat/masks.mlir, 0-d constant and created masks beside 1-d and 2-d ones, and a 0-d select
+  by one. It is in mlir-flat-sample.list, with 0-d-vectors.mlir#1.
+- Control: the mutant `:mask-0d`, the old walk, rejected by masks.mlir's CHECK lines.
+- The other walks of an attribute's list beside a vector's shape were read for the same fault and keep their lists whole:
+  - create_mask: its sizes are its operands;
+  - extract and insert: `position` zips the shape only to check the range;
+  - transpose: the permutation beside the index, both empty at 0-d;
+  - bitcast: no list;
+  - broadcast: the source's shape beside the result's index, cut to the same length;
+  - extract_strided_slice and insert_strided_slice: by index.
+
+### 35.11 As machine code (mlir-native-1222)
+
+The lowered programs run natively by CR12's back end (arbace.kernel.native, doc/core/BACKEND-PILOT.md) with nothing of their own:
+`mlir-flat run LIST native` emits each linked program's functions for the host's ISA and runs them against the evaluator. A
+function the emitter refuses whole runs on the evaluator, so a refusal costs speed, not a result.
+
+**The temporaries of amd64 (scf.and, scf.or).** With the register allocator off (§30's `--regs off`, the default), scf.and and
+scf.or held the temporary of their left side's test across the region of their right side, where it is dead. amd64 has six
+integer temporaries, and a native call with a long double argument takes all six: the arena's three, the value's two limbs, the
+host address of the callee's C frame. So a function with such a call on the right side of `||` or `&&` was refused whole on amd64
+("core.call: an expression too deep for the temporaries"). musl's atan2 and atan2f are such functions: `isnan(x) || isnan(y)`,
+whose macro's long double arm is a call of `__fpclassifyl`, emitted though dead for a float or a double. So is every C program of
+that shape. The left side's temporary is now released before the right side and taken again after it; with the allocator on
+(`block`, `loop`) neither held one. The control `emit --andor-hold` holds it as before. The fixture
+test/core/kernel/native-temps.{c,nodes,core,out} (`native-sample --only temps`, and inside native-sample) has such calls on the
+right side of `||` and of `&&`, nested two deep, and as a branch's condition. It is emitted for both ISAs in the three modes with
+no function refused, and run natively in each mode against the evaluator, whose run is native-temps.out's. Under the control,
+amd64 refuses its five functions.
 
 ## 36. CR8 between managed worlds: Scheme and OCaml in one program (cr8-managed-1222)
 

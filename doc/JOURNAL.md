@@ -1001,3 +1001,43 @@ spec-fix-1222 (a97e60b85): of 23 places where the plan's audit found a document 
 
 Two landings of today had changed a dialect's definitions with its version unchanged, so `bin/core-kernel enc dialects` failed on main: flat by C's atomics (56826617d, the entry of 15:01) and scf by the cleanup scope of the kernel slices (967ecb54f). flat is 5 and scf 12 now
 (test/core/dialects.edn), and the check passes. Keys that hold a dialect's version move; every record over them is owed at the final head already. The local landing script runs the check from now on. The first was found by the author of cr8-types-1222, the second by running the check.
+
+## 2026-12-22 16:57 UTC: cr12-regs2-1222 and rt-controls-1222 land
+
+cr12-regs2-1222 (bdb252b2e; doc/core/BACKEND-PILOT.md §32): the register allocator's second step, still switched off by default (by the user's word it becomes the default when the whole native sample passes at the final head): slow paths out of line, a compare joined to its branch, windows for writable slabs.
+On arm64 hardware the benchmark binary-trees went from 7,010 to 670 ms, 46 rows passed and 800 random programs gave the same results two ways. The non-author review found no wrong result on amd64 (239 new random programs, 948 runs; windows under threads, signals and longjmp) and three small gaps in the checks, closed: the registers' check now follows the leaf register, and
+two rules have tests that see them broken. One case the check cannot see is written down in §32. The slice also cures the templates' check, which failed on main for both processors since cr12-exe2-1222: an executable's own instruction forms are enumerated apart from the loader's, whose list did not grow. On the merged tree
+that check gives 4 judged, 0 failed, for each processor. core-native-sample and core-native-decode name bin/lib/core/regs among their inputs now. Owed at the final head: native-sample whole on both processors, off and loop. Merged later: the cure of arm64's float slots (mlir-native-1222).
+
+rt-controls-1222 (9232c112f): three negative controls of C's print round trip paired files of two corpora while each part of the step runs one, so they never judged anything. They judge now, each found on stage 0; two of them change the reference's own text by a stated edit, because their corpus has no honest partner. rotation-controls-test fails on a
+C control that no part can judge. One C++ control is paired again (not run). Not cured: C's :gcc-digest control and C++'s no-elide2-vs-io, which no step judges. Found by the review of the crops' steps (fail-open-1222).
+
+## 2026-12-22 17:03 UTC: fail-open-1222 and mlir-mask-1222 land
+
+fail-open-1222 (2233239e2; test/gate/fail-open-*-test.bash, 15 of them): gate steps of eleven crops could pass without judging anything: a listed test that the corpus lacks was dropped without a word, a run of no rows gave status 0, a control whose subject never ran was not missed. Each case fails by name now, with a small test of its own. No record changed. The
+non-author review found no right run that would now fail, and four more holes of the same kind, cured. The sweep behind it (its report is in the queue) lists others, which fail-open-2-1222 takes. The 15 tests pass on the merged tree; the changed steps have not run in a gate yet, so a wrong new refusal would show there first.
+
+mlir-mask-1222 (63c67bbf3; doc/core/SPEC.md §35.11): a wrong result on main, on the core's evaluator: MLIR's vector.constant_mask of no dimensions was always on, [0] as well as [1]. It came with the sparse and scalable vectors of this morning (4f8ace8b3) and was found when that slice's programs were run natively. The other operations that walk an attribute's list beside a type's dimensions were read and are sound. The new
+program passes on both FileCheck and its mutant fails (arm64). Owed: the whole mlir-flat sample.
+
+## 2026-12-22 17:09 UTC: dh-line-1222 lands: the definition hashes DH1 to DH4, all reuse off
+
+By the user's ruling of 16:01 UTC (the line merges now with every reuse off, its proofs right after the core plan's engineering). dh-line-1222 (2c673eab2; doc/DEFINITION-HASH-SURVEY.md, doc/go/BUILD.md) holds four slices: DH1, c2j's lines relative to each unit, so that an edit above a definition does not change its text; DH2, c2j's store of
+translated units (arbace/c2j/units.ae); DH3's joints with j2g's store, which is on main since this afternoon; DH4, a first build that may take both from the last one. Reviewed by non-authors: DH1 and DH4 on 12-20, DH2 and DH3 today, each with its fix round.
+
+What is off: ARBACE_FIRST_BUILD is `off` by default and neither store gets a directory, so none is opened; no script, step or Makefile sets them. What is on from now, and unproven as compiled Go: the relative lines, and temporaries numbered per unit instead of per namespace. In a sample of 7 namespaces with their closures 22 of 88 sources have the same bytes as
+before and 66 differ in those numbers alone; the Go program and its executable change with them. Emission takes 9 to 10% longer. gate_key and every step that reads c2j move.
+
+Alternatives: to wait for the proofs (the ruling of 12-20, replaced today), which would hold clj-build-1222 and the builds from the core behind about ten hours of builds. Checks here: the author's (units-test, line-shift-test, first-build-test, the host compile check over the five namespaces, the core's judge of Clojure's namespaces in 269 s) and
+on the merged tree the three small gate tests. Owed, in this order: the gate's build with everything off, the fixpoint, the essential gate, line-shift-test on the new executable, the whole tree before and after; then the stores cold and warm. The exact list is in the author's report (the queue, dh-line-1222.md).
+
+## 2026-12-22 17:15 UTC: mc-js-1222 lands: JavaScript compiled through the core, the fourth managed world
+
+mc-js-1222 (60c3cb6bb; doc/core/SPEC.md §32.33 to §32.43): `bin/core-kernel managed-compile js` lowers a program's units by jsi onto the core and compiles each function into Go forms, linked with jsi's own runtime: closures, generators, async functions and generators, for-await, `with` and `using` included. The builder jsi's own ahead-of-time route
+uses for generators was split from its machine (go/arbace/js/rt), so that both routes share it. On its list of 1,038 test262 runs 996 equal jsi's and 42 fail to parse as their tests expect, none differs; on 388 more, every 36th of generators, async and iteration, none differs. Nothing runs on jsi's machine without being named.
+
+The non-author review found no wrong result of the new route in about 130 programs and one MEDIUM fault of jsi's own, older than the slice, cured in its own commit with three cases: import() of a module whose evaluation is asynchronous. The other findings were gaps in tests, closed with eight mutants. MC-51, a proposal: a function over 3,000 blocks
+stays on jsi's machine, named and counted, the rest of its unit compiled (the largest function in the lists has 78). On the merged tree: the 15 programs of its own list equal, none on jsi's machine; jsi's own ahead-of-time list 15 of 15 with its 10 controls. Owed at the final head: `managed-compile js essential`, js-run's essential list, the
+gate's builds. A gate step for the managed compilers is still missing for JavaScript and Python.
+
+With it oneshot-1222 (d9144e570; §32.17, tools/oneshot): the one-shot capture route that MC-4 (a) and CRS7 (b) ask for, measured and not built: of 1,641 captures by call/cc in 24 Scheme programs none could take it. Whether it waits is asked of the user (MC-50).
