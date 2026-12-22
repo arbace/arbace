@@ -323,6 +323,27 @@
         (control! "dotted-c-keys" "the emitted fragment's map from asm names to the builder's C names dropped"
                   #(let [[ps] (bar (vary-meta back dissoc :c-keys) cfr2 (:layer-keys ctx))] (if (seq ps) [:fail (str/join "; " ps)] [:pass ""]))
                   "object \"ti.A\": only the direct emission's")))
+    ;; SPEC.md §12.10: test/core/kernel/llvm-volatile.ll, its volatile loads and stores marked on both paths, the direct
+    ;; emission's functions the composed path's byte for byte; its control: the marks of one function dropped, the bar refuses
+    (let [fid "llvm-volatile" fll (str root "/test/core/kernel/llvm-volatile.ll")
+          lc ((requiring-resolve 'arbace.llvm.run/lower-one) fll (str fid ".c") (:layer ctx))
+          _ (when (:c lc) ((requiring-resolve 'arbace.repr.llvm/spit-latin1) (str work "/c/" fid ".c") (:c lc)))
+          tu (when (:c lc) (read-tu h ["-std=gnu23"] (str work "/c") (str fid ".c")))
+          cfr2 (when (= :ok (:status tu)) (unit-fragment (:unit tu)))
+          forms ((requiring-resolve 'arbace.llvm.run/normalize) ((requiring-resolve 'arbace.repr.llvm/read-ll) fll))
+          dfr (try ((em 'emit-module) forms) (catch arbace.lang.ExceptionInfo e {:refused (.getMessage e)}))
+          [dv dwhy _ back] (if (:refused dfr) [:refused (:refused dfr) 0 nil] (direct-side ctx fid dfr false))
+          marks (reduce + (for [c (:fcands back)] (count (re-seq #"\(vol \(" (str (get-in c [:item :text]))))))
+          [bp bn] (if (and back cfr2) (bar back cfr2 (:layer-keys ctx)) [[(str "no fragment to compare: " (name dv) " " (cut dwhy) " " (cut (:message lc)) (cut (:message tu)))] {}])
+          ok (and (= dv :pass) (empty? bp) (= 11 marks))
+          _ (row! "llvm-volatile.ll the bar" ok
+                  (if ok (str "its 11 volatile loads and stores marked, its " (:functions bn) " functions byte for byte the composed path's")
+                      (str (name dv) " " (cut dwhy) " " marks " marks; " (str/join "; " (take 3 bp)))))]
+      (when (and back cfr2)
+        (control! "volatile-mark" "the emitted fragment's ints with its first mark dropped"
+                  #(let [[ps] (bar (edit-item back "ints" (fn [s] (let [e (str/replace-first s #"\(vol (\(ld \"i32\" \([^()]*\)\))\)" "$1")] (if (= e s) (bad "no marked load") e)))) cfr2 (:layer-keys ctx))]
+                     (if (seq ps) [:fail (str/join "; " ps)] [:pass ""]))
+                  "function \"ints\"")))
     (let [uid "llvm-undef" ull (str root "/test/core/kernel/llvm-undef.ll")
           forms ((requiring-resolve 'arbace.llvm.run/normalize) ((requiring-resolve 'arbace.repr.llvm/read-ll) ull))
           dfr (try ((em 'emit-module) forms) (catch arbace.lang.ExceptionInfo e {:refused (.getMessage e)}))

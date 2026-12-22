@@ -1479,7 +1479,7 @@
 
 (defn- def-type "The C type of a file-scope object's definition (def-op's)." [os] (ct (get-in (attrs (def-op os)) [:c.sub [1] :t])))
 
-(defn- place-of
+(defn- place-of*
   "A place value's Rust place: {:p FORM :t C-TYPE :local PLACE-VALUE :unsafe (through a raw pointer or a static mut)}."
   [op args]
   (case (oname op)
@@ -1625,12 +1625,39 @@
                      (if (some place-cons (get *cons* (first (results op)))) m (read-place m)))))
     (machine! :shape (str "no place " (oname op)))))
 
+(def ^:private volatile-programs?
+  "C2R_VOLATILE=1: a program's volatile accesses printed read_volatile and write_volatile as a module's always are. Not a program's
+  default until rust-front's pack of core (rust-c2r-core) has `num-{impl#11}-is_power_of_two`, which their precondition checks
+  call: without it the front refuses the program (\"a local instance not collected\"), and it runs one thread (SPEC §12.10, CS-volatile-6)."
+  (= "1" (System/getenv "C2R_VOLATILE")))
+
+(defn- place-of
+  "place-of*'s place, :vol when the lvalue is volatile (SPEC §12.10): its C type says so, or the place it is a part of (a
+  member, an element, a lane, a part of a complex object). A value's part is no access; a va_list's is a VaList's own."
+  [op args]
+  (let [r (place-of* op args)
+        q? (fn q? [t] (let [t (un t)] (and (map? t) (or (contains? (:q t) :volatile) (and (= :array (:k t)) (q? (:of t)))))))]
+    (if (and (or volatile-programs? (= :module (:shape *p*))) (:p r) (not (:rvalue r)) (not (va-t? (:r r))) (or (:vol r) (:vol (:arr (first args))) (:vol (:vplace (first args))) (q? (:c.type (attrs op)))))
+      (assoc r :vol true)
+      r)))
+
+(defn- volatile-of
+  "Place p's address as a volatile access takes it: the pointer it goes through, or `&raw const` or `&raw mut` (MUT) of it."
+  [p mut]
+  (let [x (:p p)]
+    (cond (:sbase p) (list '&raw mut (:sbase p))
+          (and (seq? x) (= '* (first x)) (= 2 (count x))) (second x)
+          :else (list '&raw mut x))))
+
 (defn- read-place [p]
   (when (:fnval p) (machine! :shape "a function read"))
   (let [t (place-r p)]
     (when (vector? t) (machine! :aggregate "an array value"))
     (cond-> {:e (cond ;; a va_list read as a value: its clone (§15.3's variadics; a decayed one too, item 423)
                       (va-t? t) (cond-> (list '.clone (:p p)) (:unsafe p) in-unsafe)
+                      ;; a volatile object's: core::ptr::read_volatile (a bit-field's of its run)
+                      (:vol p)
+                      (in-unsafe (let [r (list 'core.ptr/read_volatile (volatile-of p 'const))] (if (:bit p) (list (:get (:bit p)) r) r)))
                       ;; a static mut read whole through its raw pointer's read() (§15.3, G1's vocabulary)
                       (:sbase p) (in-unsafe (list '.read (list '&raw 'const (:sbase p))))
                       ;; a bit-field: its getter on its run's bytes (a copy)
@@ -1638,7 +1665,7 @@
                       ;; (C2R_FAULT unsafe-bare, queue 827: an unsafe place read outside its unsafe block, rustc's E0133)
                       (:unsafe p) (if (fault? "unsafe-bare") (:p p) (in-unsafe (:p p)))
                       :else (:p p))
-             :t t :fx (:fx p)}
+             :t t :fx (or (:fx p) (:vol p))}
       (:cconst p) (assoc :cconst true)
       ;; its place kept for va_start, va_copy and va_arg
       (va-t? t) (assoc :vaplace p))))
@@ -1673,11 +1700,22 @@
   setter's bytes (the place twice: one with effects is not yet)."
   [p e]
   (when (and (:bit p) (:fx p)) (machine! :bit-field "a bit-field's place with effects"))
-  (let [f (cond (:sbase p) (list '.write (list '&raw 'mut (:sbase p)) e)
+  (let [f (cond (:vol p)
+                (list 'core.ptr/write_volatile (volatile-of p 'mut)
+                      (if (:bit p) (list (:set (:bit p)) (list 'core.ptr/read_volatile (volatile-of p 'const)) e) e))
+                (:sbase p) (list '.write (list '&raw 'mut (:sbase p)) e)
                 (:bit p) (list '= (:p p) (list (:set (:bit p)) (:p p) e))
                 :else (list '= (:p p) e))
         f (if (and (:sbase p) (fault? "static-write")) (list 'let '_ e) f)]   ; C2R_FAULT: a static mut's write dropped
-    (if (:unsafe p) (in-unsafe f) f)))
+    (if (or (:unsafe p) (:vol p)) (in-unsafe f) f)))
+
+(defn- stored-value
+  "The value of an assignment to place p whose value is TMP: TMP, a bit-field's the field's after the store, its low bits read
+  back; a volatile one's through the accessors alone, for a read back would be an access C does not make."
+  [p tmp]
+  (cond (not (:bit p)) tmp
+        (:vol p) (let [b (:bit p)] (list (:get b) (list (:set b) (list :repeat 0 (:n b)) tmp)))
+        :else (:e (read-place p))))
 
 (defn- va-ptr-store
   "A VaList stored through a `va_list *` (va_start or va_copy into `*p`, queue 864; refused before, 818-D5): the statement's
@@ -1712,11 +1750,11 @@
     (cond
       vptr {:stmt (vptr (:e v))}
       used
-      (if (and (symbol? (:p p)) (not (:unsafe p)))
+      (if (and (symbol? (:p p)) (not (:unsafe p)) (not (:vol p)))
         {:e (list 'do (list '= (:p p) (:e v)) (:p p)) :t rt :fx true}
         (let [tmp (fresh! "t")]
           ;; a bit-field's value is the field's after the store: its low bits, read back
-          {:e (list 'do (list 'let tmp (:e v)) (set-form p tmp) (if (:bit p) (:e (read-place p)) tmp)) :t rt :fx true}))
+          {:e (list 'do (list 'let tmp (:e v)) (set-form p tmp) (stored-value p tmp)) :t rt :fx true}))
       :else {:stmt (set-form p (:e v))})))
 
 (defn- bind-place
@@ -1729,7 +1767,7 @@
     (let [q (fresh! "q")
           f (list '&raw 'mut (:p p))]
       [(list 'let q (if (:unsafe p) (in-unsafe f) f))
-       (cond-> {:p (list '* q) :t (:t p) :r (place-r p) :unsafe true} (:bit p) (assoc :bit (:bit p)))])))
+       (cond-> {:p (list '* q) :t (:t p) :r (place-r p) :unsafe true} (:bit p) (assoc :bit (:bit p)) (:vol p) (assoc :vol true))])))
 
 (declare update-place*)
 (defn- update-place
@@ -1747,7 +1785,12 @@
         t (:t p) rt (place-r p)
         _ (when (and t (bool-c? t)) (machine! :bool-update "_Bool updated"))
         oh (if (= 'set! h) (get (:c.data a) 2) (case h (inc! pre-inc!) '+ (dec! pre-dec!) '-))
+        post? (and (#{'inc! 'dec!} h) (not (fault? "post-pre")))   ; C2R_FAULT: p++ printed as ++p
         cur (read-place p)
+        ;; a volatile object's old value read once: used in the new value and as the update's
+        old (when (and used post? (:vol p)) (fresh! "t"))
+        cur0 cur
+        cur (if old {:e old :t (:t cur)} cur)
         new (cond
               (ptr-t? rt)
               (do (when-not (#{'+ '-} oh) (machine! :pointer (str "a pointer updated by " oh)))
@@ -1765,15 +1808,14 @@
               (let [ot (if (:c.op-type a) (scalar-t (:c.op-type a)) (if (or (float-t? rt) (f80-t? rt)) rt (if (< (long (first (int-info rt))) 32) 'i32 rt)))
                     one (if (f80-t? ot) (f80-of 1 nil) (lit (if (float-t? ot) 1.0 1) ot))
                     v (if v (if (#{'<< '>>} oh) v (conv v ot)) one)]
-                (conv (binary oh (conv cur ot) v ot) rt)))
-        post? (and (#{'inc! 'dec!} h) (not (fault? "post-pre")))]   ; C2R_FAULT: p++ printed as ++p
+                (conv (binary oh (conv cur ot) v ot) rt)))]
     (if-not used
       {:stmt (set-form p (:e new))}
       (if post?
+        (let [tmp (or old (fresh! "t"))]
+          {:e (list 'do (list 'let tmp (:e cur0)) (set-form p (:e new)) tmp) :t rt :fx true})
         (let [tmp (fresh! "t")]
-          {:e (list 'do (list 'let tmp (:e cur)) (set-form p (:e new)) tmp) :t rt :fx true})
-        (let [tmp (fresh! "t")]
-          {:e (list 'do (list 'let tmp (:e new)) (set-form p tmp) (if (:bit p) (:e (read-place p)) tmp)) :t rt :fx true})))))
+          {:e (list 'do (list 'let tmp (:e new)) (set-form p tmp) (stored-value p tmp)) :t rt :fx true})))))
 
 (defn- string-value
   "A string literal's value {:str S}: S its bytes as a string, or a wide string's units (a vector) with :et its element's Rust
@@ -3359,6 +3401,8 @@
           (:void v) [(:e v)]
           ;; va_arg's value dropped (`va_arg(ap, int);`): read for its effect, the list's advance
           (and (= n "core.va-arg") (:p v)) [(list :semi (:e (read-place v)))]
+          ;; a volatile object an expression statement names is read (`v;`, `(void)*p;`), as ci's builder reads it
+          (and (:p v) (nil? (:e v)) (:vol v) (not (vector? (place-r v)))) [(list :semi (:e (read-place v)))]
           ;; a place dropped with effects (`"+r"(*bar())`, ci's lowered asm operand: its place evaluated once, not read):
           ;; its address computed for its effects
           (and (:p v) (nil? (:e v)) (:fx v)) [(list :semi (cond-> (list '&raw 'mut (or (:sbase v) (:p v))) (:unsafe v) in-unsafe))]
