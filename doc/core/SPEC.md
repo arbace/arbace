@@ -14106,9 +14106,10 @@ its text a mark, hashed.** With no recursion group and no declared supertype tak
 (b) Refused, as before. When
 recursion groups are taken, a group's own text must stand in the key. *Recommended: (a).*
 
-### 22.15 The third step (wasm-flat3-1222, 2026-12-22): v128, exceptions, pages, limits, wide arithmetic
+### 22.15 The third step (wasm-flat3-1222, 2026-12-22): v128, exceptions, pages, limits, wide arithmetic, function types
 
-What §22.13 refused as simd, exceptions, page-size, limits and wide-arithmetic lowers. No operation of the dialect is added.
+What §22.13 refused as simd, exceptions, page-size, limits and wide-arithmetic lowers, and of gc the function types. No
+operation of the dialect is added.
 
 **v128** (CR11-W38). The flat dialect's vectors are the lowerings' own: LLVM's and MLIR's put lanes in frame memory and run a
 scalar operation a lane (800-vec-1). So here: a value in transit (a slot, a parameter, a result, a global, a word of a chain's
@@ -14145,25 +14146,37 @@ before, and an import of another page is of another type. **Limits** (CR11-W41):
 implementation's (1 GiB, 10,000,000 elements) lowers, and its instantiation traps. **Wide arithmetic**: add128 and sub128 with the
 carry a comparison, mul_wide by the layer's high half. **`module instance`** of a definition instantiates it.
 
-**The census** (`--census`): 2,650 modules (an instance of a definition is one now), 2,417 lowered (8,642 functions; before, 1,932
-and 6,808), 233 refused, 0 thrown.
+**Function types** (CR11-W42). A type's identity is its recursion group's text, hashed, and its place in the group: each member's
+finality, supertypes and shape, a reference into the group the member's place, any other the referred type's identity. So it is the
+same in every module and its making is linear in the types (W37's text wrote a referred signature out each time it was named). A
+signature of digits stays for a type alone in its group, final and without supertypes. A module may define any types, structs and
+arrays too; what is refused is a value of one. A function's record holds after its tail entry the keys of its type's supertypes,
+the farthest first: a call through a table by a final type compares the key alone, by another type also the key at that type's own
+depth among the callee's supertypes, one load whatever the depth. ref.test, ref.cast, br_on_cast and br_on_cast_fail work the same
+way on references to functions, and on extern and exn, whose tests are of null alone. An import takes a function of a subtype, and a
+constant global one of a subtype; the function keeps its own type.
+
+**The census** (`--census`): 2,650 modules (an instance of a definition is one now), 2,508 lowered (8,761 functions; before, 1,932
+and 6,808), 142 refused, 0 thrown.
 
 **What is left** (nothing built; sizes estimated):
 
 | Class | Modules | Why, and what it would take |
 |---|---|---|
-| gc | 200: 129 of the standard's own scripts, 67 of custom-descriptors, 4 of extended-name-section | Half are recursion groups, half declare structs, arrays, declared supertypes or i31. The managed dialect has the objects (`obj.new`, `obj.get`, `obj.set`, `obj.cast`, arrays) and a collector; the flat one has neither. To take them: (1) types compared by recursion group with their supertypes, in place of W37's text, and a subtype test at run time (a display of supertypes, constant time); alone, on this path, it gains the modules whose groups hold functions only; (2) the bodies on the managed dialect's compiler (as Python's, §32.23), a reference a managed object, i31 unboxed; (3) linear memory and tables beside them, where a module has both: the flat accesses are not the managed dialect's, so this is its own decision. Large; (1) is small and stands alone |
+| gc | 107 | A value of a struct, an array, i31 or any, or an exact type: what W42 leaves. The managed dialect has the objects (`obj.new`, `obj.get`, `obj.set`, `obj.cast`, arrays) and a collector; the flat one has neither. To take them: (1) the bodies on the managed dialect's compiler (as Python's, §32.23), a reference a managed object, i31 unboxed, W42's identities the classes; (2) linear memory and tables beside them, where a module has both: the flat accesses are not the managed dialect's, so this is its own decision. Large |
 | atomics | 12 | c-atomics-1222's operations are what these need: `flat.atomic-load`, `-store`, `-rmw`, `-cas` and `flat.fence`, each with its `:order` (Wasm's are all sequentially consistent), over addresses this lowering makes already, with an alignment trap before each. wait and notify need a futex, and threads of one module's instances need the layer's globals (`wf$depth`, `wf$exn`, `wf$tail`, `wf$targs`) a thread's own. A shared memory cannot move, so it is reserved at its largest size. Medium, after that branch lands |
-| import | 21 | `module definition`s importing what no module gives: read and validated, never linked. Nothing |
+| import | 23 | 21 are `module definition`s importing what no module gives: read and validated, never linked. Two name a provider refused for gc. Nothing |
 
 **Judged.** Evaluator, while building: the 66 SIMD scripts 24,942 verdicts, 48 of them different at first (trunc_sat's unsigned
 lanes read signed; a negated NaN), none in the three scripts after their fix; nine scripts of exceptions, eleven of pages, limits,
-wide arithmetic, instances and imports. The run of all of them at the tip, on the evaluator and natively: not finished when this was written.
-Against wai, the two fixtures' expected values and those of wasm-flat-more.wast and wasm-flat-deep.wast: 142 rows pass and 3 differ,
+wide arithmetic, instances and imports. Natively, amd64: 16 scripts, one or more of each kind of lane and imports.wast, 5,341
+verdicts equal, 0 different; the type scripts (type-rec, -subtyping, -equivalence, -canon, tag) 145 equal on each side, 0 different,
+1 refused. The run of all of them at the tip, on both sides: not finished when this was written.
+Against wai, the three fixtures' expected values and those of wasm-flat-more.wast and wasm-flat-deep.wast: all agree but three rows,
 simd#15 and 18, whose NaN is W19's here and the operand's there, and exn#24, a message's words.
 
-**Controls**: wasm-flat-simd.wast's 20 verdicts and wasm-flat-exn.wast's 26, on both sides, every function native, and nine
-mutants more (nan-raw fails simd#15 and 18 besides its own):
+**Controls**: wasm-flat-simd.wast's 20 verdicts, wasm-flat-exn.wast's 26 and wasm-flat-types.wast's 31, on both sides, every
+function native, and twelve mutants more (nan-raw fails simd#15 and 18 besides its own):
 
 | Mutant | Rule | Fails |
 |---|---|---|
@@ -14176,8 +14189,11 @@ mutants more (nan-raw fails simd#15 and 18 besides its own):
 | stale-handler | the window not read again before a handler | exn#3 |
 | no-carry | add128 without its carry | exn#16 |
 | any-page | an imported memory's page not compared | exn#24 |
+| no-super | a type's supertypes not looked at | types#4, 5, 7, 13, 20, 22 to 24 |
+| no-place | the types of one recursion group alike | types#11, 27 |
+| cast-any | a cast that never fails | types#17, 18 |
 
-### 22.16 Decisions the third step adds (CR11-W38 to CR11-W41), not ruled: what is built carries the recommended option
+### 22.16 Decisions the third step adds (CR11-W38 to CR11-W42), not ruled: what is built carries the recommended option
 
 **CR11-W38: v128 on the flat dialect.**
 - (a) **Two halves in transit, lanes in frame memory, a scalar operation a lane**: the lowerings' form, nothing new in the
@@ -14200,6 +14216,12 @@ mutants more (nan-raw fails simd#15 and 18 besides its own):
 **CR11-W41: a size past the implementation's.** (a) **The module lowers and its instantiation traps**, as the standard lets an
 instantiation fail for want of resources. (b) Refused by name, as before: the module's other rows are lost with it.
 *Recommended: (a).*
+
+**CR11-W42: a function type's identity and its supertypes.** Replaces W37's text for every type that is not digits.
+- (a) **A hash of the recursion group, and the supertypes' keys in the function's record.** Modules need no common table of types;
+  two different groups are taken for one if 62 bits of SHA-256 agree.
+- (b) A table of types made when the program starts, a type an address in it: no hash, a pass over every module's types at the start.
+- *Recommended: (a).*
 
 ## 23. CR11: OCaml's round trip (slice 1, queue 703)
 

@@ -36,7 +36,8 @@
   not compared), :lane-order (a v128's lane counted from the top), :no-sat (saturation left out), :swizzle-wrap (an index past the
   lanes taken modulo 16), :unfused (relaxed_madd rounded twice), :no-unwind (a call's exception not tested), :any-tag (a clause
   taking every exception), :stale-handler (the window not read again before a handler), :no-carry (add128 without its carry),
-  :any-page (an imported memory's page's size not compared), :wrap-64 (a 64-bit address's bound computed as a sum), :low-32 (a
+  :any-page (an imported memory's page's size not compared), :no-super (a type's supertypes not looked at), :no-place (the types
+  of one recursion group alike), :cast-any (a cast that never fails), :wrap-64 (a 64-bit address's bound computed as a sum), :low-32 (a
   64-bit address cut to 32 bits), :keep-reads (a value read from a global or the memory kept over a call)."
   nil)
 
@@ -52,11 +53,13 @@
 (def ^:private int-binop @#'emit/int-binop)
 (def ^:private icmp-node @#'emit/icmp-node)
 (def ^:private v-func-type @#'valid/func-type)
+(def ^:private v-type-def @#'valid/type-def)
+(def ^:private v-map-heaps @#'valid/map-heaps)
 
 (def traps
   "The traps by code, the layer's wf$messages' order."
   {:unreachable 1 :div-zero 2 :overflow 3 :conversion 4 :memory 5 :table 6 :undefined 7 :uninitialized 8 :signature 9 :exhausted 10
-   :null-function 11 :null-reference 12 :null-exception 13 :limit 14})
+   :null-function 11 :null-reference 12 :null-exception 13 :limit 14 :cast 15})
 
 (def max-pages 16384)     ; of 64 KiB, 1 GiB whatever a page is: wai's maxPages, maxTableSize and MaxDepth (go/arbace/wai)
 (def max-table 10000000)
@@ -70,8 +73,11 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; types
 
-(def ^:dynamic *func-types* "The module's types that are function types, [PARAMETERS RESULTS] by index: a reference to one is a function's." {})
-(defn- func-heap? [t] (or (= 'func (last t)) (contains? *func-types* (last t))))
+(def ^:dynamic *types* "The module's types: the validator's context :c, and :ids, the types' identities made (type-id)." nil)
+(defn- func-heap?
+  "Whether a heap type holds functions: func, nofunc or a function type of the module."
+  [h]
+  (or (#{'func 'nofunc} h) (and (integer? h) (= :func (first (:comp (v-type-def (:c *types*) h)))))))
 
 (defn val-type
   "A value type (the module's form or the validator's) as this lowering holds it: :i32 :i64 :f32 :f64 :v128 or :ref."
@@ -79,8 +85,8 @@
   (cond
     (= t 'i32) :i32 (= t 'i64) :i64 (= t 'f32) :f32 (= t 'f64) :f64
     (= t 'v128) :v128
-    (#{'funcref 'externref} t) :ref
-    (and (or (and (seq? t) (= 'ref (first t))) (and (vector? t) (= :ref (first t)))) (or (= 'extern (last t)) (func-heap? t))) :ref
+    (#{'funcref 'externref 'nullfuncref 'nullexternref 'nullexnref} t) :ref
+    (and (or (and (seq? t) (= 'ref (first t))) (and (vector? t) (= :ref (first t)))) (or (#{'extern 'noextern} (last t)) (func-heap? (last t)))) :ref
     (or (= t 'exnref) (and (coll? t) (#{'exn 'noexn} (last t)))) :ref ; an exception's address
     :else (no :gc "a value of type " (pr-str t))))
 
@@ -90,36 +96,61 @@
   [ts]
   (vec (mapcat #(if (= % :v128) [:i64 :i64] [%]) ts)))
 
-(declare sig-codes leave!)
-(defn- type-code
-  "A type in a signature's text: a digit, or for a reference to a type of the module a digit and that type's own text in brackets, @
-  where it is the type self, whose text this is part of. No recursion group and no supertype is taken here (gc), so a type refers to
-  itself or to earlier ones, and equal text is equal type in every module; the numbers read are this module's."
-  [t self]
-  (case (val-type t) :i32 1 :i64 2 :f32 3 :f64 4 :v128 "v"
-    :ref (let [nullable (or (symbol? t) (if (vector? t) (second t) (= 'null (second t))))
-               h (if (symbol? t) (case t funcref 'func externref 'extern exnref 'exn) (last t))]
-           (if (integer? h)
-             (str (if nullable 8 9) (if (and (= h self) (not= *mutant* :self-type)) "@" (let [[ps rs] (get *func-types* h)] (str "(" (apply str (sig-codes ps rs h)) ")"))))
-             (case h func (if nullable 5 7) extern (if nullable 6 "6n") exn (if nullable "e" "en") noexn (if nullable "z" "zn"))))))
-(defn- sig-codes
-  "A signature's text, in parts: the parameters, a 0, the results. self: the number of its type in this module (nil: none)."
-  [ps rs self]
-  (vec (concat (mapv #(type-code % self) ps) [0] (mapv #(type-code % self) rs))))
-(defn- sub-code?
-  "Whether a value of the type a (its text) is one of the type b: the same, a non-null reference one that may be null, a reference
-  to a function's type one to a function."
-  [a b]
-  (or (= a b) (contains? #{[7 5] ["6n" 6] ["en" "e"] ["zn" "z"] ["z" "e"] ["zn" "en"] ["zn" "e"]} [a b])
-      (boolean (when (string? a) (case (subs a 0 1) "8" (= b 5) "9" (or (= b 5) (= b 7) (= b (str "8" (subs a 1)))) false)))))
+(declare leave!)
+(defn- type-id
+  "A type's identity, the same in every module (CR11-W37): the hash of its recursion group and its place in it. The group's text is
+  each member's finality, supertypes and shape, a reference into the group the member's place, one out of it that type's identity."
+  [^long x]
+  (let [{:keys [c ^HashMap ids]} *types*]
+    (or (.get ids x)
+        (let [[s n] (:group (v-type-def c x)) s (long s) n (long n)
+              ref (fn ref [h] (cond (coll? h) [(first h) (ref (second h))] ; (exact X)
+                                    (not (integer? h)) h
+                                    (and (<= s (long h) (+ s (dec n))) (not= *mutant* :self-type)) [:rec (- (long h) s)]
+                                    :else (type-id h)))
+              text (pr-str (vec (for [i (range s (+ s n)) :let [d (v-type-def c i)]]
+                                  [(:final d) (mapv ref (:supers d)) (v-map-heaps ref (:comp d)) (some-> (:describes d) ref) (some-> (:descriptor d) ref)])))
+              h (.toString (BigInteger. 1 (.digest (java.security.MessageDigest/getInstance "SHA-256") (.getBytes ^String text "UTF-8"))) 16)]
+          (doseq [i (range s (+ s n))] (.put ids i (str h "." (if (= *mutant* :no-place) 0 (- (long i) s)))))
+          (.get ids x)))))
+
+(defn- supers-of "A type's supertypes, the farthest first." [x]
+  (loop [x x acc ()] (if-let [y (first (:supers (v-type-def (:c *types*) x)))] (recur y (cons y acc)) (vec acc))))
+
+(defn- sig-of
+  "A function type's signature: digits (the parameters, a 0, the results) when it is a type of its own, final and without
+  supertypes, over types that have one; else its identity."
+  [x]
+  (let [d (v-type-def (:c *types*) x) [_ ps rs] (:comp d)
+        cs (vec (concat (map '{i32 1 i64 2 f32 3 f64 4 [:ref true func] 5 [:ref true extern] 6 [:ref false func] 7} ps) [0]
+                        (map '{i32 1 i64 2 f32 3 f64 4 [:ref true func] 5 [:ref true extern] 6 [:ref false func] 7} rs)))]
+    (if (and (= 1 (second (:group d))) (:final d) (empty? (:supers d)) (not (:describes d)) (not (:descriptor d)) (every? some? cs)) cs (type-id x))))
+(defn- sigs-of "The signatures a function of the type x can be taken by: its own and its supertypes'." [x] (into #{(sig-of x)} (map sig-of) (supers-of x)))
+
+(defn- rt-of "A reference type, the module's form or the validator's, as the validator's." [t] (if (vector? t) t (valid/vt t)))
+(defn- ref-code
+  "A reference type as every module reads it: :null, and :heap, an abstract heap type or a type's identity, then with :ups, its and
+  its supertypes'. nil for a type that is no reference."
+  [t]
+  (when (= :ref (val-type t))
+    (let [[_ n h] (rt-of t)]
+      (if (integer? h) {:null n :heap (type-id h) :ups (into #{(type-id h)} (map type-id) (supers-of h))} {:null n :heap h}))))
+(defn- sub-ref?
+  "Whether a reference of another module's type a (ref-code) is one of this module's type t."
+  [a t]
+  (let [[_ n h] (rt-of t)]
+    (and (or n (not (:null a)))
+         (cond (symbol? (:heap a)) (valid/match-heap (:c *types*) (:heap a) h)
+               (integer? h) (contains? (:ups a) (type-id h))
+               :else (= h 'func)))))
 
 (defn- sig-key
-  "A signature's key (CR11-W28) by its text: three bits a type, the parameters, a 0, the results; past 18 types, or with a reference
-  that has no such digit, 62 bits of the SHA-256 of the same text, bit 62 set."
+  "A signature's key (CR11-W28): of digits, three bits each, a 1 before them; past 18 types, or of a type's identity, 62 bits of the
+  SHA-256 of its text, bit 62 set."
   [cs]
-  (if (and (<= (count cs) 19) (every? number? cs))
+  (if (and (vector? cs) (<= (count cs) 19))
     (reduce (fn [a c] (+ (* 8 (long a)) (long c))) 1 cs)
-    (let [d (.digest (java.security.MessageDigest/getInstance "SHA-256") (.getBytes ^String (apply str cs) "UTF-8"))]
+    (let [d (.digest (java.security.MessageDigest/getInstance "SHA-256") (.getBytes (str (if (vector? cs) (apply str cs) cs)) "UTF-8"))]
       (bit-or (bit-shift-left 1 62) (bit-and (.longValue (BigInteger. 1 d)) (dec (bit-shift-left 1 62)))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -693,12 +724,29 @@
     (trap-when! (list 'cmp "ge" "u64" (:n i) (word sym 1)) kind (:n i))
     [(list 'adds (word sym 0) (:n i) 8) i]))
 
+(defn- rec-size [f] (+ 32 (* 8 (count (:supers f)))))
 (defn- rec-node
-  "A function's record's address: its signature's key, its code and its tail entry or 0 (made when named)."
+  "A function's record's address: its signature's key, its code, its tail entry or 0, how many supertypes its type has, and their
+  keys, the farthest first (made when named)."
   [i]
-  (let [{:keys [sym]} (nth (:funcs *m*) i)]
-    (swap! (:records *m*) conj i)
-    (list 'g (obj-ph (str (:prefix *m*) "r" i) 24 16))))
+  (do (swap! (:records *m*) conj i)
+      (list 'g (obj-ph (str (:prefix *m*) "r" i) (rec-size (nth (:funcs *m*) i)) 16))))
+
+(defn- typed?
+  "The node: whether the function whose record the node r names is one of the type x. A final type's functions have its own key; any
+  other's has its place among their supertypes."
+  [r x]
+  (let [key* (list 'i (sig-key (sig-of x)))]
+    (if (or (:final (v-type-def (:c *types*) x)) (= *mutant* :no-super))
+      (list 'cmp "eq" "u64" (list 'ld "u64" r) key*)
+      (call "wf$typed" r key* (list 'i (count (supers-of x)))))))
+
+(defn- is-node
+  "The node: whether the reference r is one of the type t, of its own hierarchy."
+  [r t]
+  (let [[_ n h] (rt-of t)
+        some? (cond (#{'func 'extern 'exn} h) '(i 1) (#{'nofunc 'noextern 'noexn} h) '(i 0) (func-heap? h) (typed? r h) :else (no :gc "a test for " (pr-str t)))]
+    (if n (list 'or (list 'lnot r) some?) (list 'and r some?))))
 
 (defn- fn-type [x] (let [[ps rs] (try (v-func-type (:c *m*) x) (catch arbace.lang.ExceptionInfo e (no :gc (.getMessage e))))] [(vec ps) (vec rs)]))
 
@@ -888,8 +936,13 @@
 
 (defn- break! [o]
   (let [opts (k/op-opts o) at (:attrs opts) outs (nth o 1) es (mapv take! (nth o 3))]
-    (when-not (contains? #{nil :null :non-null} (:on at)) (no :gc "a branch on a reference (" (:on at) ")"))
+    (when-not (contains? #{nil :null :non-null :cast :cast-fail} (:on at)) (no :gc "a branch on a reference (" (:on at) ")"))
     (cond
+      ;; the reference goes on either way
+      (#{:cast :cast-fail} (:on at))
+      (let [es (mapv (comp settle! bits-entry) es) is (is-node (:n (peek es)) (:cast-to at))]
+        (stmt! (list 'when (if (= :cast (:on at)) is (list 'lnot is)) (captured #(branch! (:depth at) es))))
+        (doseq [[v e] (map vector outs es)] (give! v e)))
       ;; the reference goes on where it is not null: past br_on_null, to br_on_non_null's label
       (:on at) (let [es (mapv (comp settle! bits-entry) es) r (peek es) vs (pop es) null? (= :null (:on at))]
                  (stmt! (list 'when (if null? (list 'lnot (:n r)) (:n r)) (captured #(branch! (:depth at) (if null? vs es)))))
@@ -994,7 +1047,7 @@
                  (if (:tail at) (tail-record! sl es*)
                    (do (call-result! (list 'ld "p" (off (slot-node sl) 8)) es* (mapv val-type rs) outs (:shared-growth *m*) *throws*)
                        (free! {:tmps [sl]})))))
-        :table (let [es (args) [ps rs] (fn-type (:typeidx at))
+        :table (let [es (args) [_ rs] (fn-type (:typeidx at))
                      ;; the arguments keep their places on the stack while the callee is checked
                      es* (pop es)
                      [p i] (table-place! (:table at) (peek es) :undefined)
@@ -1002,11 +1055,12 @@
                  (eff! (set-stmt r (list 'ld "u64" p)))
                  (trap-when! (list 'lnot (slot-node r)) :uninitialized (:n i))
                  (when-not (= *mutant* :no-sig)
-                   (trap-when! (list 'cmp "ne" "u64" (list 'ld "u64" (slot-node r)) (list 'i (sig-key (sig-codes ps rs (:typeidx at))))) :signature))
+                   (trap-when! (list 'lnot (typed? (slot-node r) (:typeidx at))) :signature))
                  (if (:tail at) (tail-record! r es*)
                    (call-result! (list 'ld "p" (off (slot-node r) 8)) es* (mapv val-type rs) outs (:shared-growth *m*) *throws*))
                  (free! i) (free! {:tmps [r]})))
-      obj.is (if (:null at) (let [[a] (args)] (give! out (pure :i32 (list 'lnot (:n a)) a))) (no :gc "ref.test"))
+      obj.is (if (:null at) (let [[a] (args)] (give! out (pure :i32 (list 'lnot (:n a)) a)))
+                 (let [[a] (args) a (settle! a)] (give! out (settle! (pure :i32 (is-node (:n a) (:ref at)) a)))))
       (obj.array-get obj.array-set obj.array-len obj.array-copy)
       (do
         (when-not (= :table (:of at)) (no :gc nm))
@@ -1024,8 +1078,11 @@
                                       es)))))
       num.vector (give! out (vec-op at (args)))
       conc.atomic (no :atomics "an atomic operation")
-      obj.cast (if-not (:non-null at) (no :gc "ref.cast")
-                 (let [[a] (args) a (settle! a)] (trap-when! (list 'lnot (:n a)) :null-reference) (give! out a)))
+      obj.cast (do (when (:desc at) (no :gc nm))
+                   (let [[a] (args) a (settle! a)]
+                     (if (:non-null at) (trap-when! (list 'lnot (:n a)) :null-reference)
+                       (trap-when! (list 'lnot (if (= *mutant* :cast-any) '(i 1) (is-node (:n a) (:ref at)))) :cast))
+                     (give! out a)))
       (obj.new obj.get obj.set obj.array-new obj.eq obj.box bound.handle) (no :gc nm)
       (no :lower "the operation " nm))))
 
@@ -1185,19 +1242,16 @@
   "The layer's spectest (rt.c.ae), as a module's exports."
   (into {"global_i32" {:kind 'global :sym "wf$spectest$global_i32" :t :i32} "global_i64" {:kind 'global :sym "wf$spectest$global_i64" :t :i64}
          "global_f32" {:kind 'global :sym "wf$spectest$global_f32" :t :f32} "global_f64" {:kind 'global :sym "wf$spectest$global_f64" :t :f64}
-         "memory" {:kind 'memory :sym "wf$spectest$memory"} "table" {:kind 'table :sym "wf$spectest$table" :code 5}
-         "table64" {:kind 'table :sym "wf$spectest$table64" :i64 true :code 5}}
+         "memory" {:kind 'memory :sym "wf$spectest$memory"} "table" {:kind 'table :sym "wf$spectest$table" :code {:null true :heap 'func}}
+         "table64" {:kind 'table :sym "wf$spectest$table64" :i64 true :code {:null true :heap 'func}}}
         (for [[n ps] {"print" [] "print_i32" '[i32] "print_i64" '[i64] "print_f32" '[f32] "print_f64" '[f64] "print_i32_f32" '[i32 f32] "print_f64_f64" '[f64 f64]}]
-          [n {:kind 'func :sym (str "wf$spectest$" n) :type [ps []] :sig (sig-codes ps [] nil)}])))
+          [n (let [sig (conj (mapv '{i32 1 i64 2 f32 3 f64 4} ps) 0)] {:kind 'func :sym (str "wf$spectest$" n) :type [ps []] :sig sig :sigs #{sig}})])))
 
 (defn- check-items!
   "The items this lowering does not take, refused by their class."
   [items]
   (doseq [it items]
     (case (when (seq? it) (first it))
-      wasm/type (let [t (nth it 2)] (when-not (and (seq? t) (= 'func (first t))) (no :gc "the type " (pr-str t)))
-                  (run! val-type (concat (nth t 1) (nth t 2))))
-      wasm/rec (no :gc "a recursion group")
       wasm/memory (let [d (nth it 2)] (cond (:shared d) (no :atomics "a shared memory")
 ))
       wasm/table (val-type (:type (nth it 2)))
@@ -1257,36 +1311,38 @@
     @out))
 
 (defn- same-type?
-  "Whether an import's declared type takes the export's: a function's signature, a table's elements, a global's type (one that is not
-  mutable a subtype's), each side's text made with its own module's numbers, a memory's page (limits and mutability are the link's own check,
+  "Whether an import's declared type takes the export's: a function's of the type or a subtype, a table's elements, a global's type
+  (one that is not mutable a subtype's), each side's identities made with its own module's numbers, a memory's page (limits and mutability are the link's own check,
   assert_unlinkable's, not made here)."
   [c kind d x]
-  (let [code (or (:code x) ({:i32 1 :i64 2 :f32 3 :f64 4} (:t x)))]
+  (let [ref= (fn [t] (= (:code x) (ref-code t)))]
     (case kind
-      func (let [[ps rs] (v-func-type c (:type d)) [xps xrs] (:type x)]
-             (= (sig-codes ps rs (:type d)) (if (= *mutant* :importer-types) (sig-codes xps xrs nil) (:sig x))))
-      tag (let [[ps rs] (v-func-type c (:type d))] (= (sig-codes ps rs (:type d)) (:sig x)))
+      func (cond (= *mutant* :importer-types) (= (v-func-type c (:type d)) (:type x))
+                 (or (:exact d) (= *mutant* :no-super)) (= (sig-of (:type d)) (:sig x))
+                 :else (contains? (:sigs x) (sig-of (:type d))))
+      tag (= (sig-of (:type d)) (:sig x))
       global (and (= (val-type (:type d)) (:t x))
-                  (or (= *mutant* :any-ref) ((if (:mut d) = sub-code?) code (type-code (:type d) nil))))
+                  (or (= *mutant* :any-ref) (not= :ref (:t x)) (if (:mut d) (ref= (:type d)) (sub-ref? (:code x) (:type d)))))
       memory (and (= (boolean (:i64 d)) (boolean (:i64 x))) (or (= *mutant* :any-page) (= (long (or (:page d) 16)) (long (or (:page x) 16)))))
-      table (and (= (boolean (:i64 d)) (boolean (:i64 x))) (or (= *mutant* :any-ref) (= code (type-code (:type d) nil))))
+      table (and (= (boolean (:i64 d)) (boolean (:i64 x))) (or (= *mutant* :any-ref) (ref= (:type d))))
       true)))
 
 (defn- lower-items [u items prefix imports wanted]
   (check-items! items)
-  (let [c (valid/context items)
+  (let [c (:c *types*)
         by (group-by #(str (k/op-name %)) (:forms u))
         ats #(:attrs (k/op-opts %))
         imps (for [o (by "unit.import") :let [{:keys [module name kind desc]} (ats o)]]
                (let [x (imports module name)]
                  (when-not (and x (= kind (:kind x))) (no :import "the import " (pr-str module) " " (pr-str name)))
                  (when-not (same-type? c kind desc x) (throw (ex-info (str "the import " (pr-str module) " " (pr-str name) " of another type") {:wasmflat/class :import :wasmflat/mismatch true})))
-                 [kind x]))
+                 ;; what a call passes and gets is this module's word for it
+                 [kind (if (#{'func 'tag} kind) (assoc x :type (mapv vec (v-func-type c (:type desc)))) x)]))
         imp (fn [kd] (vec (for [[k2 x] imps :when (= k2 kd)] x)))
         syms (fn [kd op base] (into (imp kd) (for [o (by op)] {:sym (str prefix base (:index (ats o))) :o o})))
         ftype (fn [x] (let [[ps rs] (v-func-type c x)] [(vec ps) (vec rs)]))
         fimps (imp 'func)
-        funcs (into (vec fimps) (for [o (by "core.func")] (let [ti (:type (:decl (ats o))) [ps rs :as t] (ftype ti)] {:sym (str prefix "f" (:index (ats o))) :type t :sig (sig-codes ps rs ti)})))
+        funcs (into (vec fimps) (for [o (by "core.func")] (let [ti (:type (:decl (ats o))) t (ftype ti)] {:sym (str prefix "f" (:index (ats o))) :type t :sig (sig-of ti) :sigs (sigs-of ti) :supers (mapv (comp sig-key sig-of) (supers-of ti))})))
         ;; the layer's functions (spectest's) call nothing back
         outside? (fn [i] (and (< (long i) (count fimps)) (not (str/starts-with? (:sym (fimps i)) "wf$"))))
         graph (into {} (for [o (by "core.func")] [(:index (ats o)) (callees o outside?)]))
@@ -1303,18 +1359,18 @@
         growers (when may-grow (let [g (reach graph (if (and (= *mutant* :own-growth) (not shared)) #{:grow :table} #{:grow :table :import}))]
                                  (into g (when (contains? g :import) (filter outside? (range (count fimps)))))))
         throwers (let [g (reach graph (if *throws* #{:throw :table :import} #{:throw}))] (if *throws* (into g (filter outside? (range (count fimps)))) g))
-        tags (into (imp 'tag) (for [it items :when (and (seq? it) (= 'wasm/tag (first it)))] {:sym (str prefix "tag" (nth it 1)) :type (ftype (:type (nth it 2))) :sig (let [t (:type (nth it 2)) [ps rs] (ftype t)] (sig-codes ps rs t)) :own true}))
+        tags (into (imp 'tag) (for [it items :when (and (seq? it) (= 'wasm/tag (first it)))] {:sym (str prefix "tag" (nth it 1)) :type (ftype (:type (nth it 2))) :sig (sig-of (:type (nth it 2))) :own true}))
         page (fn [xs] (mapv (fn [x] (long (or (if (:o x) (:page (:decl (ats (:o x)))) (:page x)) 16))) xs))
         wide (fn [xs] (mapv (fn [x] (boolean (if (:o x) (:i64 (:decl (ats (:o x)))) (:i64 x)))) xs))
         ms (syms 'memory "flat.memory" "m") ts (syms 'table "obj.array-new" "t")
         m {:c c :prefix prefix :funcs funcs :mems (mapv :sym ms) :tables (mapv :sym ts) :mem64 (wide ms) :tab64 (wide ts) :page (page ms) :tags tags :throwers throwers
-           :tcodes (mapv (fn [x] (if (:o x) (type-code (:type (:decl (ats (:o x)))) nil) (:code x))) ts)
-           :globals (mapv (fn [x] (if (:o x) (let [t (:type (:decl (ats (:o x))))] {:sym (:sym x) :t (val-type t) :code (type-code t nil)}) x)) (syms 'global "place.cell" "g"))
+           :tcodes (mapv (fn [x] (if (:o x) (ref-code (:type (:decl (ats (:o x))))) (:code x))) ts)
+           :globals (mapv (fn [x] (if (:o x) (let [t (:type (:decl (ats (:o x))))] {:sym (:sym x) :t (val-type t) :code (ref-code t)}) x)) (syms 'global "place.cell" "g"))
            :growers (or growers #{}) :shared-growth (boolean may-grow) :cyclic cyc :records (atom (sorted-set))}
         exports (into (array-map)
                       (for [o (by "unit.export") :let [{:keys [name kind index]} (ats o)]]
                         [name (merge {:kind kind}
-                                     (case kind func (select-keys (funcs index) [:sym :type :sig :tail]) memory {:sym ((:mems m) index) :i64 ((:mem64 m) index) :page ((:page m) index)}
+                                     (case kind func (select-keys (funcs index) [:sym :type :sig :sigs :supers :tail]) memory {:sym ((:mems m) index) :i64 ((:mem64 m) index) :page ((:page m) index)}
                                        table {:sym ((:tables m) index) :i64 ((:tab64 m) index) :code ((:tcodes m) index)} global (select-keys ((:globals m) index) [:sym :t :code]) tag (select-keys (tags index) [:sym :type :sig])))]))]
     (binding [*m* m emit/*fr* (new-frag)]
       (let [fcand (fn [sym it] {:k sym :weak false :item it})
@@ -1343,9 +1399,10 @@
                         (for [o (by "flat.data") :let [{:keys [data bytes]} (ats o) n (quot (count bytes) 2)]]
                           (stores (str prefix "d" data) 16
                                   #(vector [0 "p" (if (zero? n) '(i 0) (list 'g (str-ph bytes)))] [8 "i64" (list 'i n)])))))
-            recs (vec (for [i @(:records m) :let [{:keys [sym sig tail]} (funcs i)]]
-                        (stores (str prefix "r" i) 24 #(vector [0 "u64" (list 'i (sig-key sig))] [8 "p" (list 'fa (fn-ph sym sym))]
-                                                                   [16 "p" (if tail (list 'fa (fn-ph tail tail)) '(i 0))]))))]
+            recs (vec (for [i @(:records m) :let [{:keys [sym sig tail supers] :as f} (funcs i)]]
+                        (stores (str prefix "r" i) (rec-size f) #(into [[0 "u64" (list 'i (sig-key sig))] [8 "p" (list 'fa (fn-ph sym sym))]
+                                                                   [16 "p" (if tail (list 'fa (fn-ph tail tail)) '(i 0))] [24 "i64" (list 'i (count supers))]]
+                                                                 (map-indexed (fn [n k] [(+ 32 (* 8 (long n))) "u64" (list 'i k)]) supers)))))]
         {:fragment {:fns (vec (:fns emit/*fr*)) :sts (vec (:sts emit/*fr*)) :objs (into objs recs) :fcands (vec (concat fns (map #(nth % 2) thunks) [ini]))}
          :exports exports :init init :functions (count (by "core.func"))
          :thunks (into {} (for [[n s _ x] thunks] [n [s (if (= 'func (:kind x)) (mapv #(flat-ts (mapv val-type %)) (:type x)) [[] (flat-ts [(:t x)])])]]))}))))
@@ -1356,7 +1413,5 @@
   wanted: a function of an export's name, true when the harness calls it (a thunk PREFIX x NAME made). :throws false when no
   module of the program has a tag: no call is then tested for an exception."
   [u prefix imports wanted & [{:keys [throws] :or {throws true}}]]
-  (let [items (:items (kw/lift-unit u))
-        fts (into {} (for [it items :when (and (seq? it) (= 'wasm/type (first it)) (seq? (nth it 2)) (= 'func (first (nth it 2))))]
-                       [(nth it 1) [(nth (nth it 2) 1) (nth (nth it 2) 2)]]))]
-    (binding [*func-types* fts *throws* throws] (lower-items u items prefix imports wanted))))
+  (let [items (:items (kw/lift-unit u))]
+    (binding [*types* {:c (valid/context items) :ids (HashMap.)} *throws* throws] (lower-items u items prefix imports wanted))))
