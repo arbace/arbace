@@ -98,8 +98,13 @@ flight; past Max calls in flight the trap (kind depth).\n"
       (set! (.-entries b) (append (.-entries b) e))
       e)))
 
-(go/method Leave "Leave closes the call e, the innermost.\n" [^{:tag (* Join)} j ^{:tag (* Entry)} e]
+(go/method Leave "Leave closes the call e, the innermost: the own handles its result made inside another type freed unless they were
+handed out (Kept, §36.16).\n"
+  [^{:tag (* Join)} j ^{:tag (* Entry)} e]
   (let [b (.-B j)]
+    (when (not (.-kept e))
+      (range [_ h (.-news e)]
+        (.Unmade b h)))
     (set! (.-live e) false)
     (set! (.-entries b) (subslice (.-entries b) 0 (- (len (.-entries b)) 1)))
     (.Leave b)))
@@ -140,6 +145,68 @@ is: the flat adapter lends it).\n"
         (when (== (len (.-R im)) 0)
           (return nil))
         (return (.Lower from op (aget (.-R im) 0) r))))))
+
+(go/method HomeOf "HomeOf is the world the managed resource res lives in (\"\": none).\n" ^string [^{:tag (* Join)} j ^string res]
+  (aget (.-res j) res))
+
+(go/type Native "Native is an object of a managed resource's home world on its way into the table or out of it: a handle inside another
+type, lifted in its home world (§36.16), where a handle is made of it (bound.handle :each).\n"
+  (struct ^any V))
+
+(go/method Each "Each is bound.handle :each (§36.16): the handles inside v, an interface value of t, one by one in the value's order,
+each where it stands. A parameter's (result false), from world from to world to: a handle of to's resource taken back (an own
+handle lent to the call), an object of from's lent as a borrow; a result's, from to to from: an object of to's a new own handle,
+counted in e's news until Kept. Anything else is op's trap, and what was lent or made before it is released when the call
+returns (Leave): a borrow and a lent own handle by the call's frame, a new own handle by e's news.\n"
+  ^any [^{:tag (* Join)} j ^{:tag (* Entry)} e ^string op ^{:tag (* Itype)} t ^any v ^string from ^string to ^bool result]
+  (let [b (.-B j)
+        each (fn [^{:tag (* Itype)} et ^any x] :results [any] (return (.Each j e op et x from to result)))]
+    (switch (.-K t)
+      (case ["own" "borrow"]
+        (let [home (.HomeOf j (.-Res t))
+              who from]
+          (when result
+            (set! who to))
+          (type-switch [x v]
+            (case [Handle]
+              (when (and (not result) (== home to))
+                (return (lit Native :V (.Obj b op x (.-Res t)))))
+              (trap op "%s gave a handle where its own object of %s is due" who (.-Res t)))
+            (case [Native]
+              (when (and result (== home to) (== (.-K t) "own"))
+                (let [h (.New b (.-Res t) (.-V x) 0 0)]
+                  (set! (.-news e) (append (.-news e) h))
+                  (return h)))
+              (when (and (not result) (== home from) (== (.-K t) "borrow"))
+                (return (.Lend b op (.-Res t) (.-V x) 0 0)))
+              (trap op "an object of %s's at %s: no handle is made of it here" home (.-Text t))))
+          (return v)))
+      (case ["list" "tuple" "record" "results"]
+        (let [xs (assert (slice any) v)
+              out (make (slice any) (len xs))]
+          (range [i x xs]
+            (if (== (.-K t) "list")
+              (aset out i (each (aget (.-A t) 0) x))
+              (aset out i (each (aget (.-A t) i) x))))
+          (return out)))
+      (case ["option"]
+        (let [o (assert Option v)]
+          (when (.-Some o)
+            (set! (.-V o) (each (aget (.-A t) 0) (.-V o))))
+          (return o)))
+      (case ["result"]
+        (let [r (assert Result v)]
+          (if (.-Err r)
+            (set! (.-V r) (each (aget (.-A t) 1) (.-V r)))
+            (set! (.-V r) (each (aget (.-A t) 0) (.-V r))))
+          (return r))))
+    v))
+
+(go/method Kept "Kept is v, the result's lowered value, handed out (bound.handle :keep): the own handles its call made inside it are
+the caller's now (§36.16).\n"
+  ^any [^{:tag (* Join)} j ^{:tag (* Entry)} e ^any v]
+  (set! (.-kept e) true)
+  v)
 
 (go/method home "home is whether t is a handle of a resource of world world.\n" ^bool [^{:tag (* Join)} j ^{:tag (* Itype)} t ^string world]
   (and (!= (.-Res t) "") (== (aget (.-res j) (.-Res t)) world)))

@@ -17247,7 +17247,7 @@ world that joins later adds its column, and its `corebound.Managed` one case a r
 | `(record [[NAME T] ...])` | copied, each field by its T | a slice, the fields in order | an association list `((NAME . v) ...)`, any order (CR8-T7) | a record by position, the type's fields in the interface's order; a record of floats a float array | an ordinary object of the fields' own keys (CR8-T7, CR8-T8) |
 | `[R ...]`, a call's several results | copied, each by its R | a slice | Scheme's values (`values`, CR8-T9) | a tuple | an `Array` of that length |
 | `(fn [P ...] [R ...])` | **by reference** | a reference: home world, function, type | a procedure | a closure | a function (CR8-J7) |
-| `(own "R")`, `(borrow "R")` | by handle (§36.3) | the handle's word | the handle | a custom block | a frozen handle object |
+| `(own "R")`, `(borrow "R")` | by handle (§36.3), inside another type too (CR8-T10) | the handle's word; on its way from or to its home, the object (`Native`) | the handle | a custom block | a frozen handle object |
 
 - **Copying is chosen where the two worlds disagree on the object, not where bytes are needed.** Nothing is lowered to flat memory.
   A list cannot be shared: Scheme may `set-cdr!` a pair OCaml's typer proved immutable. A string cannot be shared: the two
@@ -17266,7 +17266,7 @@ world that joins later adds its column, and its `corebound.Managed` one case a r
   very function it was comes back (`eq?`, `==` hold), no layer added; it must go home at the type it left with, since its home
   world trusts that type (another type: the trap). A reference sent on to a third world keeps its first home.
 - **Refused by name at this stage** (the check's problem, not a run's surprise): `cstring` and `(pinned bytes)`, C's (a
-  string's address, an array's memory), which no managed world has; a handle inside another type.
+  string's address, an array's memory), which no managed world has; a handle inside a function's type (CR8-T11).
   A type a world has no form for is refused where that world is a side of the call (`world-forms`, CR8-T4).
 
 ### 36.3 Handles when both sides are collected
@@ -17794,7 +17794,30 @@ value of the type `[R ...]` (`:results`, `ty_M2_s64_s64`), a slice: Scheme's mul
 `call-with-values`), OCaml's tuple, JavaScript's Array of exactly that length. Any other count is the trap at the lift (one value
 of Scheme's where two are due, an Array of one). A flat world's import or export still has one result at most (§20).
 
-### 36.17 Decisions (CR8-T1 to CR8-T9), not ruled: what is built carries the recommended option
+**A handle inside another type** (CR8-T10, CR8-T11): a list, a tuple, an option, a result or a record of handles, at any depth.
+§36.3's rules hold for each handle as for one at the top: an own handle inside a parameter, a borrow inside a result, and an own
+handle of a resource the callee does not live with are refused by the check.
+
+- **Where each handle is made.** The value is lifted in the sending world, where a handle is the handle and an object of the
+  world's own resource is the object (`corebound.Native`: a world's `Lift` of an own or borrow type gives one only for a resource
+  whose home it is, `Join.HomeOf`). Then one pass over it, `bound.handle :each` (`Join.Each`), in the value's order: for a
+  parameter, a handle of the callee's resource is taken back (`:get`, an own handle lent to the call) and an object of the
+  caller's lent (`:lend`); for a result, an object of the callee's is a new own handle (`:new`). Then the value is lowered in
+  the receiving world, where a `Native` is the object itself.
+- **Ownership when the third element traps.** Whatever fails part way (the pass itself: a dropped handle, a handle where an
+  object is due; or a later lift or lower: a value the receiver cannot hold), nothing is left: a borrow lent and an own handle
+  lent by the pass are the call's frame's, released when the call returns as at the top (§20.5), so none is still lent and none
+  is lent twice; a new own handle the pass made is counted in the call (`Entry.news`) until the lowered result is handed out
+  (`bound.handle :keep`, `Join.Kept`), and freed when the call returns without it (`Boundary.Unmade`: the cell freed, the home's
+  drop not run, the object left to its home's collector). The same own handle twice in a list of borrows is lent twice, and both
+  lends end with the call.
+- **A drop for a handle inside a result.** A world that receives an own handle inside a result gets the resource's drop
+  (`drop_R`), as for one at the top.
+- **Not built**: a handle inside a function's type: a function type's adapter is the type's (§36.2), whose worlds are known only
+  when it is called, so where a handle's resource lives is not the adapter's to know (CR8-T11).
+- **The dialect `bound`** is at version 7: `bound.handle`'s `:op` has `:each` and `:keep` (test/core/bound.edn).
+
+### 36.17 Decisions (CR8-T1 to CR8-T11), not ruled: what is built carries the recommended option
 
 **DECISION CR8-T1: `u64` where the receiver's integers are narrower.**
 - (a) Exact both ways, the trap where the receiver cannot hold the value: OCaml's int past 2^62 − 1, JavaScript's Number past
@@ -17851,4 +17874,46 @@ of Scheme's where two are due, an Array of one). A flat world's import or export
 - (a) Scheme's values, OCaml's tuple, JavaScript's Array. (b) A list in Scheme: one value where R7RS has a form for several.
   (c) An object of keys in JavaScript: the results have no names.
 - *Recommended: (a).*
+
+**DECISION CR8-T10: handles inside another type, and a failure part way.**
+- (a) One pass after the lift, each handle where it stands; what the pass lent the call's frame's, what it made freed unless the
+  lowered result is handed out, the home's drop not run. (b) The same, the home's drop run for each new handle freed: a call into
+  the home world while the failure unwinds, for an object the home world still holds as its own. (c) A handle inside another type
+  refused, as before.
+- *Recommended: (a).* A drop is for an object its receiver held; these were never held.
+
+**DECISION CR8-T11: a handle inside a function's type.**
+- (a) Refused by the check. (b) Built: the function type's adapter told the worlds of each call (its reference's home and its
+  caller), so each handle's home is known when it crosses.
+- *Recommended: (a)* until a program needs it; (b) is the way when one does.
+
+### 36.18 As built (2026-12-22, arm64, stage 0)
+
+- **What crosses now**: every interface type of §36.2's table between any two of Scheme, OCaml and JavaScript, both ways; refused
+  by name only C's `cstring` and `(pinned bytes)` (the controls `duo-cstring`, `duo-pinned`) and a handle inside a function's type
+  (`duo-fn-handle`). One place per world and type: each world's `Lift` and `Lower` (`go/arbace/coreworlds/`) has one case per
+  type's kind, so a fourth world (Python, from its author) is a column of the table and two switches.
+- **The check's new problems, each a control of `bin/core-kernel bound`**: an enum's cases not names or one twice
+  (`duo-enum-names`), a record's fields the same (`duo-record-names`), an aggregate of no form, `(option)` (`duo-no-form`), an
+  option of an option where JavaScript is a side (`trio-js-option-option`), an own handle inside a parameter
+  (`duo-inner-own-param`), a borrow inside a result (`duo-inner-borrow-result`).
+- **The dialect `bound` at version 7** (test/core/dialects.edn): `bound.handle`'s `:each` and `:keep`; an adapter whose type has
+  a handle inside it carries `:each` after the lift (`:itype`, `:side`) and, for the result, `:keep` after the lower.
+- **trio** (`bin/core-kernel bound-sample trio`): 178 lines on the standard output, 113 of them this slice's rows, each type's in
+  both directions with its traps: u64, f32 and char (CR8-T1 to T3); option, result and enum; records (an extra key, a missing
+  one, an accessor, a Map, a field twice, a list that is no association list); several results (an Array of one, one value of
+  Scheme's); handles inside a list, an option, a tuple and a record of OCaml's new resource `cell`, and Scheme's `tally` lent
+  in a list. 0 fallbacks, no handle live at the end.
+- **Ownership when the third element traps**, three runtime controls of trio's (nine now, `bound-sample` counts them):
+  `inner-own-unmade` (own handles made for a result, then JavaScript's lower failing at the third, or the third no object of
+  OCaml's: no cell live after either), `inner-lend-released` (Scheme's objects lent in a list, JavaScript's lower failing at the
+  third: no tally live after), `inner-get-unlent` (a list of OCaml's cells lent back whose third was dropped: the trap, then the
+  first two drop, so neither was left lent).
+- **Mutants**, each a change of the printed Go against `trio.expect` and the nine runtime controls (`.tmp`'s runner, as cr8-js's):
+  f32 rounded, OCaml's u64 wrapped, a lone surrogate accepted, a negative u64 from JavaScript; `null` some, an extra key read,
+  a result's tags swapped, an enum's case off by one; a record's field twice kept, an accessor read, an option's field required,
+  a float record as a block; JavaScript's results of any length, Scheme's results a list, Scheme's results reversed; `Leave`
+  keeping a failed call's new handles, `:each` taking a handle back unchecked (no liveness check, no lend), `:keep` not marking.
+- **Different from the design**: an own handle lent back where a list of borrows is due is lent as the own handle it is (counted
+  in its cell's lends, so its drop is the trap during the call), as at a signature's top.
 

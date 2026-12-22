@@ -173,21 +173,35 @@
 
 (def ^:private managed-ints '#{s8 s16 s32 s64 u8 u16 u32 u64})
 
-(defn- type-problems "Interface type t's problems between managed worlds; inner? inside another type." [t inner?]
-  (case (managed-kind t)
-    :int (when-not (contains? managed-ints t) [(str (k/pr-data t) ": not built between managed worlds")])
-    (:bool :float :char :string :bytes) nil
-    :list (type-problems (second t) true)
-    :tuple (mapcat #(type-problems % true) (second t))
-    :option (type-problems (second t) true)
-    :result (mapcat #(type-problems % true) (rest t))
-    :enum (name-problems t "case" (second t))
-    :record (concat (name-problems t "field" (map first (second t))) (mapcat #(type-problems (second %) true) (second t)))
-    :aggregate [(str (k/pr-data t) " is no interface type's form")]
-    :fn (mapcat #(type-problems % true) (concat (second t) (nth t 2)))
-    :handle (when inner? [(str (k/pr-data t) ": a handle inside another type, not built between managed worlds")])
-    nil [(str (k/pr-data t) " is not an interface type")]
-    [(str (k/pr-data t) ": not built between managed worlds")]))
+(defn- type-problems
+  "Interface type t's problems between managed worlds; inner nil at a signature's top, true inside another type, :fn inside a
+  function's type."
+  [t inner]
+  (let [in (if (= inner :fn) :fn true)]
+    (case (managed-kind t)
+      :int (when-not (contains? managed-ints t) [(str (k/pr-data t) ": not built between managed worlds")])
+      (:bool :float :char :string :bytes) nil
+      (:list :option) (type-problems (second t) in)
+      :tuple (mapcat #(type-problems % in) (second t))
+      :result (mapcat #(type-problems % in) (rest t))
+      :enum (name-problems t "case" (second t))
+      :record (concat (name-problems t "field" (map first (second t))) (mapcat #(type-problems (second %) in) (second t)))
+      :aggregate [(str (k/pr-data t) " is no interface type's form")]
+      :fn (mapcat #(type-problems % :fn) (concat (second t) (nth t 2)))
+      ;; inside another type a handle is made, taken back or lent where it stands (§36.16); a function's type has no worlds
+      :handle (when (= inner :fn) [(str (k/pr-data t) ": a handle inside a function's type, not built between managed worlds")])
+      nil [(str (k/pr-data t) " is not an interface type")]
+      [(str (k/pr-data t) ": not built between managed worlds")])))
+
+(defn- value-types
+  "Interface type t and the types of the values inside it, a function type's parts not among them (a function crosses by
+  reference, §36.2)."
+  [t]
+  (cons t (mapcat value-types (case (managed-kind t) (:list :option) [(second t)] :tuple (second t) :results t :result (rest t)
+                                    :record (map second (second t)) nil))))
+
+(defn- inner-handles? "Whether a handle is inside interface type t (§36.16)." [t]
+  (some #(= :handle (managed-kind %)) (rest (value-types t))))
 
 (defn managed-sig-problems
   "The problems of the signature of an import of the managed world to by the managed world from; home gives a resource's world."
@@ -195,7 +209,8 @@
   (if-not (= :fn (managed-kind sig))
     [(str "its :sig " (k/pr-data sig) " is not (fn [PARAMS] [RESULTS])")]
     (let [[_ ps rs] sig
-          handles (fn [ts] (filter #(= :handle (managed-kind %)) ts))]
+          ;; a signature's handles, those inside another type too (§36.16)
+          handles (fn [ts] (filter #(= :handle (managed-kind %)) (mapcat value-types ts)))]
       (vec (concat
              (mapcat #(type-problems % false) (concat ps rs))
              (for [t (handles (concat ps rs)) :when (nil? (home (second t)))] (str (k/pr-data t) " names no resource of the boundary"))
@@ -226,7 +241,7 @@
   side each handle's resource lives on is the worlds')."
   [sig from to]
   (let [[_ ps rs] sig]
-    (str "man_" (when (some #(= :handle (managed-kind %)) (concat ps rs)) (str from "_" to "_"))
+    (str "man_" (when (some #(= :handle (managed-kind %)) (mapcat value-types (concat ps rs))) (str from "_" to "_"))
          (str/join "_" (map mangle ps)) "__" (str/join "_" (map mangle rs)))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -513,10 +528,16 @@
         ity (fn [t] (case (managed-kind t) :int 'i64 :bool 'i1 :float (if (= t 'f32) 'f32 'f64) :char 'i32 :handle (htype (first t) (second t)) (rtype {:itype t})))
         obj (fn [t] (if (= :handle (managed-kind t)) (rtype {:resource (second t)}) (rtype {:itype t})))
         home (fn [t] (:world (get res (second t))))
+        ;; a value lifted, its handles inside it made, taken back or lent (:each, §36.16), lowered
         cross (fn [x t src dst]
                 (let [v (fresh)]
                   (add [v] 'bound.lift [x] {:itype t :side src} (list 'fn [(obj t)] [(ity t)]))
-                  (let [l (fresh)] (add [l] 'bound.lower [v] {:itype t :side dst} (list 'fn [(ity t)] [(obj t)])) l)))
+                  (let [v (if (inner-handles? t)
+                            (let [w (fresh)] (add [w] 'bound.handle [v] {:op :each :itype t :side src} (list 'fn [(ity t)] [(ity t)])) w)
+                            v)
+                        l (fresh)]
+                    (add [l] 'bound.lower [v] {:itype t :side dst} (list 'fn [(ity t)] [(obj t)]))
+                    l)))
         args (vec (map-indexed (fn [i t] [(symbol (str "%a" i)) (obj t)]) ps))
         lowered (vec (for [[[a ty] t] (map vector args ps)]
                        (cond
@@ -541,7 +562,11 @@
                 (add [h] 'bound.handle [r] {:op :new :kind 'own :resource (second rt)} (list 'fn [(obj rt)] [(ity rt)]))
                 (add [v] 'bound.lower [h] {:itype rt :side :from} (list 'fn [(ity rt)] [(obj rt)]))
                 v)
-              (cross r rt :to :from)))]
+              ;; a result's own handles inside it handed out once it is lowered (:keep), else freed when the call returns
+              (let [l (cross r rt :to :from)]
+                (if (inner-handles? rt)
+                  (let [k (fresh)] (add [k] 'bound.handle [l] {:op :keep} (list 'fn [(obj rt)] [(obj rt)])) k)
+                  l))))]
     (add [] 'core.return (if l [l] []) nil (when l (list 'fn [(obj rt)] [])))
     (kc/mk-op [] 'bound.adapter [] :regions [(list 'region (apply list 'block nil args (vec ops)))]
               :attrs {:dir :managed :sig sig :sym_name (managed-adapter-name sig from to)})))
@@ -727,7 +752,9 @@
                    bound.handle (case (:op at)
                                   :get (str v " (.Obj (.-B j) op (assert Handle " (x' (first xs)) ") " (gq (:resource at)) ")")
                                   :lend (str v " (.Lend (.-B j) op " (gq (:resource at)) " " (x' (first xs)) " 0 0)")
-                                  :new (str v " (.New (.-B j) " (gq (:resource at)) " " (x' (first xs)) " 0 0)"))
+                                  :new (str v " (.New (.-B j) " (gq (:resource at)) " " (x' (first xs)) " 0 0)")
+                                  :each (str v " (.Each j e op " (itype-var t) " " (x' (first xs)) " (.Name from) (.Name to) " (= :to (:side at)) ")")
+                                  :keep (str v " (.Kept j e " (x' (first xs)) ")"))
                    bound.foreign-call (str (when v (str v " ")) "(.Apply j e to f (lit (slice any)" (apply str (map #(str " " (x' %)) xs)) "))")
                    core.return nil)))
         ret (first (nth (last ops) 3))
@@ -738,7 +765,7 @@
     (.append sb (str "(go/func " sym_name " "
                      (gq (str sym_name " is the adapter of " (k/pr-data sig) " between managed worlds; its operations the adapter units': "
                               (str/join ", " (map #(let [at (attrs %)] (str (k/op-name %) (when (:itype at) (str " " (k/pr-data (:itype at)) " " (:side at)))
-                                                                           (when (:op at) (str " " (k/pr-data (:op at)) " " (:resource at)))))
+                                                                           (when (:op at) (str " " (k/pr-data (:op at)) (when (:resource at) (str " " (:resource at)))))))
                                                   (butlast ops))) ".\n")) "\n"
                      "  ^any [^{:tag (* Join)} j ^string op ^Managed from ^Managed to ^any f ^{:tag (slice any)} a]\n"
                      "  (let [e (.Enter j op from to)]\n    (defer (.Leave j e))\n"))
@@ -760,7 +787,7 @@
         ims (:imports b)
         mims (filter #(managed-import? worlds %) ims)
         ;; a managed resource's drop, in each world an import hands its own handle to
-        drops (distinct (for [im mims t (nth (:sig im) 2) :when (= 'own (when (seq? t) (first t)))]
+        drops (distinct (for [im mims t (mapcat value-types (nth (:sig im) 2)) :when (and (= :handle (managed-kind t)) (= 'own (first t)))]
                           {:r (second t) :from (:from im) :held (:held (:locks im)) :home (:world im)}))
         held (fn [ls op] (apply str (map #(str "(.MustHold (.-B j) " op " " (gq %) ") ") ls)))]
     (line "(go/method Join " (gq (str "Join joins the managed worlds ws at the unit's boundary (§36): the managed resources' homes, the managed worlds' imports "
@@ -1201,7 +1228,9 @@
                ["duo-record-names" "ml_raw" #(assoc % :sig '(fn [s64] [(record [[x s64] [x string]])])) "(record [[x s64] [x string]]): its field x twice"]
                ["duo-cstring" "ml_kept" #(assoc % :sig '(fn [cstring] [s64])) "cstring: not built between managed worlds"]
                ["duo-pinned" "ml_kept" #(assoc % :sig '(fn [(pinned bytes)] [s64])) "(pinned bytes): not built between managed worlds"]
-               ["duo-inner-handle" "ml_counter" #(assoc % :sig '(fn [s64] [(list (own "counter"))])) "(own \"counter\"): a handle inside another type"]
+               ["duo-fn-handle" "ml_counter" #(assoc % :sig '(fn [(fn [(borrow "counter")] [s64])] [s64])) "(borrow \"counter\"): a handle inside a function's type"]
+               ["duo-inner-own-param" "ml_counter" #(assoc % :sig '(fn [(list (own "counter"))] [s64])) "(own \"counter\"): an own handle as a parameter"]
+               ["duo-inner-borrow-result" "ml_counter" #(assoc % :sig '(fn [s64] [(option (borrow "counter"))])) "(borrow \"counter\") as a result: a borrow lives for the call"]
                ["duo-borrow-result" "ml_counter" #(assoc % :sig '(fn [s64] [(borrow "counter")])) "(borrow \"counter\") as a result: a borrow lives for the call that lent it"]
                ["duo-foreign-own" "ml_counter" #(assoc % :sig '(fn [s64] [(own "tally")])) "tally is a resource of scheme, which ocaml cannot hand out"]
                ["duo-wrong-adapter" "ml_div" #(assoc % :adapter "man_s64__s64") "bound.import ml_div: its :adapter is man_s64__s64, its signature's man_s64_s64__s64"]

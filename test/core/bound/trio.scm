@@ -141,6 +141,23 @@
 (showw ((primitive call-with-values) (lambda () ((primitive ml_divmod) 7 2)) (primitive list)))
 (showw ((primitive call-with-values) (lambda () ((primitive js_divmod) 9 4)) (primitive list)))
 (show (caught (lambda () ((primitive js_pair_bad)))))
+;; a handle inside another type (§36.16): Scheme's tallies lent in a list, OCaml's cells handed out in one
+(define scm_lend_tallies
+  (lambda () ((primitive js_tallies_sum) ((primitive list) ((primitive list) 1) ((primitive list) 2) ((primitive list) 3)))))
+(define scm_check_tallies
+  (lambda ()
+    (caught (lambda () ((primitive js_tallies_check) ((primitive list) ((primitive vector) ((primitive list) 1) 1)
+                                                                       ((primitive vector) ((primitive list) 2) 2)
+                                                                       ((primitive vector) ((primitive list) 3) 1152921504606846976)))))))
+(define scm_cells_bad (lambda () (caught (lambda () ((primitive ml_cells_bad) ((primitive list) 0))))))
+((primitive js_rows_handles))
+(show (scm_check_tallies))
+(show (scm_cells_bad))
+(define cs ((primitive ml_cells) 2))
+(show ((primitive ml_cells_sum) cs))
+((primitive drop_cell) ((primitive car) cs))
+((primitive drop_cell) ((primitive car) ((primitive cdr) cs)))
+(show (caught (lambda () ((primitive ml_cells_sum) cs))))
 
 ;; a continuation captured under JavaScript's frames (in a callback of js_map's), re-entered after js_map returned: the program
 ;; ends with the refusal (status 255)

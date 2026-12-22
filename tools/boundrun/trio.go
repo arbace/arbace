@@ -358,5 +358,41 @@ func (t *trio) controls() bool {
 			fmt.Sprintf("Scheme's (exit 7) under js_apply's frames: the exit's code %d; js_square 3 after it: %v; the agent's depth %d, then %d; its realm the same: %v; js_depth %v, then %v",
 				code, sq, depth0, t.ag.Depth, t.ag.Realm == realm0, reach0, reach1))
 	}
+	// a handle inside another type (§36.16), the third element's trap: no handle left live, none left lent. OCaml's own handles a
+	// result made, then JavaScript's lower failing at the third (ml_cells_big), or the third no object of OCaml's (ml_cells_bad):
+	// freed; Scheme's objects lent in a list, JavaScript's lower failing at the third (js_tallies_check): released; a list of
+	// OCaml's handles lent back whose third was dropped (ml_cells_sum): the first two not lent after it, so they drop
+	text := func(v any) string {
+		if s, isStr := v.(*scm.String); isStr {
+			return string(s.R)
+		}
+		return fmt.Sprint(v)
+	}
+	cell0 := d.b.Live("cell")
+	_, big := t.jsCall(t.ag, t.global("ml_cells_big"), float64(3))
+	cell1 := d.b.Live("cell")
+	bad := text(d.scheme("scm_cells_bad"))
+	cell2 := d.b.Live("cell")
+	row("inner-own-unmade", strings.Contains(big, "no Number") && strings.Contains(bad, "its own object of cell") && cell1 == cell0 && cell2 == cell0,
+		fmt.Sprintf("own handles made for a result, then the trap at the third (%s; %s): cells live %d, then %d and %d", big, bad, cell0, cell1, cell2))
+	tally0 := d.b.Live("tally")
+	chk := text(d.scheme("scm_check_tallies"))
+	tally1 := d.b.Live("tally")
+	row("inner-lend-released", strings.Contains(chk, "no Number") && tally1 == tally0,
+		fmt.Sprintf("Scheme's objects lent in a list, the trap at the third (%s): tallies live %d, then %d", chk, tally0, tally1))
+	cs, _ := t.jsCall(t.ag, t.global("ml_cells"), float64(3))
+	arr, isArr := cs.(*rt.Array)
+	if !isArr {
+		row("inner-get-unlent", false, fmt.Sprintf("ml_cells gave %T", cs))
+		return ok
+	}
+	c := func(i uint32) rt.Value { return rt.Get(t.ag, arr, rt.IndexKey(i)) }
+	_, d2 := t.jsCall(t.ag, t.global("drop_cell"), c(2))
+	_, sum := t.jsCall(t.ag, t.global("ml_cells_sum"), arr)
+	_, d0 := t.jsCall(t.ag, t.global("drop_cell"), c(0))
+	_, d1 := t.jsCall(t.ag, t.global("drop_cell"), c(1))
+	cell3 := d.b.Live("cell")
+	row("inner-get-unlent", d2 == "" && strings.Contains(sum, "used after it was freed") && d0 == "" && d1 == "" && cell3 == cell0,
+		fmt.Sprintf("three cells lent back in a list, the third dropped first (%s): the first two drop after it (%q, %q); cells live %d, then %d", sum, d0, d1, cell0, cell3))
 	return ok
 }

@@ -226,6 +226,30 @@ function js_rows_results() {
   show(caught(() => scm_one_value(1)));
 }
 
+// a handle inside another type (§36.16): OCaml's cells handed out in a list, an option, a tuple and a record; Scheme's tallies
+// lent in a list, one kept
+let keptTally = null;
+function js_tallies_sum(l) { keptTally = l[0]; let s = 0; for (const t of l) s += scm_tally_add(t, 0); return s; }
+function js_tallies_check(l) { return l.length; }
+function js_rows_handles() {
+  const cs = ml_cells(3);
+  show(cs.length + " " + ml_cells_sum(cs));
+  show(ml_cells_sum([cs[1], cs[1]]));
+  drop_cell(cs[2]);
+  show(caught(() => ml_cells_sum(cs)));
+  show(caught(() => { drop_cell(cs[0]); drop_cell(cs[1]); return "both dropped"; }));
+  const o = ml_cell_opt(5);
+  show(ml_cells_sum([o]));
+  drop_cell(o);
+  show(text(ml_cell_opt(0)));
+  show(caught(() => ml_cells_big(3)));
+  const r = ml_cell_named(7);
+  show(r.label + " " + ml_cells_sum([r.c]));
+  drop_cell(r.c);
+  show(scm_lend_tallies());
+  show(caught(() => scm_tally_add(keptTally, 1)));
+}
+
 // whether f threw want itself (null: whether it threw a ForeignError, an Error too)
 function thrownIs(f, want) {
   try { f(); return "nothing"; } catch (e) { return want === null ? (e instanceof ForeignError) + " " + (e instanceof Error) : e === want; }

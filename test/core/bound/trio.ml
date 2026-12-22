@@ -83,3 +83,17 @@ let () = register "ml_greet" (fun (p : person) -> match p.nick with None -> p.na
 (* several results: a tuple, a function's too *)
 let () = register "ml_divmod" (fun (a : int) (b : int) -> (a / b, a mod b))
 let () = register "ml_apply2" (fun (f : int -> int * int) (x : int) -> let (a, b) = f x in a + b)
+
+(* a handle inside another type: cell, a resource of OCaml's, handed out in a list, an option, a tuple and a record *)
+type cell = { mutable v : int }
+let rec cells k n = if k = n + 1 then [] else { v = k } :: cells (k + 1) n
+let () = register "ml_cells" (fun (n : int) -> cells 1 n)
+let rec cells_sum l = match l with [] -> 0 | c :: r -> c.v + cells_sum r
+let () = register "ml_cells_sum" cells_sum
+let () = register "ml_cell_opt" (fun (n : int) -> if n = 0 then None else Some { v = n })
+let () = register "ml_cells_big" (fun (_ : int) -> [({ v = 1 }, 1); ({ v = 2 }, 2); ({ v = 3 }, 1152921504606846976)])
+type named = { c : cell; label : string }
+let () = register "ml_cell_named" (fun (n : int) -> { c = { v = n }; label = "named" })
+(* a tally of Scheme's, lent: its handle given back as the third cell *)
+type tally
+let () = register "ml_cells_bad" (fun (t : tally) -> [{ v = 1 }; { v = 2 }; magic t])
